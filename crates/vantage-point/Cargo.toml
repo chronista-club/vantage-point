@@ -212,6 +212,8 @@ windows = { version = "0.62", features = [
     "Win32_UI_HiDpi",
     "Win32_Graphics_Gdi",
     "Win32_System_Threading",
+    # CLI 探索で registry の Machine / User PATH を読み直す（RegGetValueW、lane/session_store.rs）
+    "Win32_System_Registry",
     "Win32_Storage_Xps",
     # Start Menu shortcut (.lnk) の COM 生成 — IShellLinkW + IPersistFile、
     # AUMID を焼くための IPropertyStore / PKEY_AppUserModel_ID。

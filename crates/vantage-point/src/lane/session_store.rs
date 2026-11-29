@@ -91,7 +91,8 @@ pub(crate) fn sanitize(part: &str) -> String {
 /// daemon は launchd 起動だと PATH が細く、Rust から直接 exec する経路（codex app-server の
 /// 常駐 spawn 等）は login shell を経由しない（slot の login shell 注入は tui にだけ効く）。
 ///
-/// 1. 現在の PATH で当たればそれ（unix は `which`、Windows は [`find_windows_executable`]）
+/// 1. 現在の PATH で当たればそれ（unix は `which`、Windows は [`find_windows_executable`] に
+///    registry の Machine / User PATH の読み直し分を足して探す）
 /// 2. `well_known`（インストール先の定番）に実在するものがあればそれ
 /// 3. どちらも無ければ素の name（PATH に委ねる）
 pub(crate) fn resolve_cli(name: &str, well_known: &[PathBuf]) -> String {
@@ -121,11 +122,107 @@ fn find_on_path(name: &str) -> Option<String> {
 }
 
 // Windows で `which` を叩くと Git 付属のものが `/c/Users/...` 形式を返し、そのままでは spawn できない。
+//
+// Windows の環境変数は「プロセス起動時の写し」なので、daemon 起動後に入れた CLI（installer が
+// User PATH に足す。例: agy の `%LOCALAPPDATA%\agy\bin`）は daemon の PATH に現れない。
+// そこで process PATH で外れた分を、registry の Machine / User PATH を読み直して補う
+// （daemon 再起動なしで拾える。2026-11-29、agy の `program not found` で踏んだ）。
 #[cfg(windows)]
 fn find_on_path(name: &str) -> Option<String> {
-    let path = std::env::var_os("PATH")?;
-    find_windows_executable(name, std::env::split_paths(&path))
-        .map(|p| p.to_string_lossy().into_owned())
+    let process = std::env::var_os("PATH");
+    let machine = registry_path(RegistryScope::Machine);
+    let user = registry_path(RegistryScope::User);
+    let dirs = candidate_dirs(process.as_deref(), machine.as_deref(), user.as_deref());
+    find_windows_executable(name, dirs).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// 探索する dir の並びを組む純粋関数: process PATH → Machine → User（Windows が PATH を
+/// 合成する順と同じ）。空要素と重複（完全一致での比較。大文字小文字や末尾 `\` の違いは別物扱いで、
+/// 同じ dir を二度見るだけで害はない）は落とす。registry 側は常に `;` 区切り。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn candidate_dirs(
+    process: Option<&std::ffi::OsStr>,
+    machine: Option<&str>,
+    user: Option<&str>,
+) -> Vec<PathBuf> {
+    let process_dirs = process.into_iter().flat_map(std::env::split_paths);
+    let registry_dirs = [machine, user]
+        .into_iter()
+        .flatten()
+        .flat_map(|s| s.split(';'))
+        .map(PathBuf::from);
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in process_dirs.chain(registry_dirs) {
+        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// registry 上の PATH の置き場。
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum RegistryScope {
+    /// `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`
+    Machine,
+    /// `HKCU\Environment`
+    User,
+}
+
+/// registry から PATH を読む（REG_EXPAND_SZ は `RegGetValueW` が展開済みで返す）。
+/// 値が無い / 読めない時は None — 呼び手は process PATH だけで続行する。
+#[cfg(windows)]
+fn registry_path(scope: RegistryScope) -> Option<String> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
+    };
+    use windows::core::w;
+
+    let (hkey, subkey) = match scope {
+        RegistryScope::Machine => (
+            HKEY_LOCAL_MACHINE,
+            w!(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        ),
+        RegistryScope::User => (HKEY_CURRENT_USER, w!("Environment")),
+    };
+    // 1 回目で必要 byte 数を測り、2 回目で読む。間に値が伸びたら ERROR_MORE_DATA で None
+    // （次の探索で読み直されるので retry はしない）。
+    let mut bytes: u32 = 0;
+    // SAFETY: data ptr は None（サイズ問い合わせのみ）、bytes は有効な u32 を指す。
+    let rc = unsafe {
+        RegGetValueW(
+            hkey,
+            subkey,
+            w!("Path"),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut bytes),
+        )
+    };
+    if rc != ERROR_SUCCESS || bytes == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+    // SAFETY: buf は bytes byte 以上の書き込み可能領域、bytes はその容量を表す。
+    let rc = unsafe {
+        RegGetValueW(
+            hkey,
+            subkey,
+            w!("Path"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]))
 }
 
 /// `dirs` を順に見て `<name>.exe` / `.cmd` / `.bat` の最初の実在を返す。
@@ -266,5 +363,79 @@ mod tests {
         let got = find_windows_executable("codex", [tmp.path().join("missing"), later.clone()]);
         assert_eq!(got, Some(later.join("codex.exe")));
         assert_eq!(find_windows_executable("grok", [npm, later]), None);
+    }
+
+    /// daemon 起動後に入れた CLI（User PATH だけに居る）も、registry の読み直し分で拾える。
+    /// 並びは「process PATH → Machine → User」で、process 側が先に当たればそちらを取る。
+    #[test]
+    fn windows_candidate_dirs_appends_fresh_registry_path_after_process_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let process = tmp.path().join("process");
+        let machine = tmp.path().join("machine");
+        let user = tmp.path().join("user");
+        for d in [&process, &machine, &user] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(user.join("agy.exe"), "").unwrap();
+
+        let process_path = std::env::join_paths([&process]).unwrap();
+        let machine_path = machine.to_string_lossy().into_owned();
+        let user_path = user.to_string_lossy().into_owned();
+        let dirs = candidate_dirs(
+            Some(process_path.as_os_str()),
+            Some(&machine_path),
+            Some(&user_path),
+        );
+        assert_eq!(dirs, vec![process.clone(), machine.clone(), user.clone()]);
+        assert_eq!(
+            find_windows_executable("agy", dirs),
+            Some(user.join("agy.exe"))
+        );
+
+        // process PATH に既に居るなら、そちらが先（従来の挙動を変えない）。
+        std::fs::write(process.join("agy.exe"), "").unwrap();
+        let dirs = candidate_dirs(
+            Some(process_path.as_os_str()),
+            Some(&machine_path),
+            Some(&user_path),
+        );
+        assert_eq!(
+            find_windows_executable("agy", dirs),
+            Some(process.join("agy.exe"))
+        );
+    }
+
+    /// registry 側の重複 / 空要素は落とし、process PATH と同じ dir を二度見ない。
+    #[test]
+    fn windows_candidate_dirs_skips_empty_and_duplicate_entries() {
+        // drive letter の `:` は unix の PATH 区切りと衝突するので、両 OS で同義な `/x` を使う。
+        let process_path = std::env::join_paths(["/a", "/b"]).unwrap();
+        let dirs = candidate_dirs(
+            Some(process_path.as_os_str()),
+            Some("/b;;/c"),
+            Some("/c;/d;"),
+        );
+        assert_eq!(dirs, ["/a", "/b", "/c", "/d"].map(PathBuf::from).to_vec());
+        // registry が読めない（None）時は process PATH だけ。
+        assert_eq!(
+            candidate_dirs(Some(process_path.as_os_str()), None, None),
+            ["/a", "/b"].map(PathBuf::from).to_vec()
+        );
+    }
+
+    /// 実機の registry を読む smoke: Machine PATH には必ず System32 が居る。
+    #[cfg(windows)]
+    #[test]
+    fn windows_registry_machine_path_is_readable() {
+        let machine = registry_path(RegistryScope::Machine).expect("Machine PATH が読めない");
+        assert!(
+            machine.to_ascii_lowercase().contains("system32"),
+            "System32 が無い: {machine}"
+        );
+        // REG_EXPAND_SZ は展開済みで返る（`%SystemRoot%` のまま残らない）。
+        assert!(
+            !machine.contains('%'),
+            "未展開の変数が残っている: {machine}"
+        );
     }
 }
