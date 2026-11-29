@@ -1744,6 +1744,24 @@ describe('agy の invoke_subagent — Claude の Agent と同じ Subagent 表示
     ])
   })
 
+  it('途中で attach した（起動の task を見ていない）時も、進捗の task で Dock に出る', () => {
+    // History は subagent の event を控えないので、attach の再生は tool 行（返り済み）だけ。
+    // agent-chat-acp は進捗の task にも backgrounded / description / subagent_type を毎回載せる
+    const s = fold([
+      invoke('s1'),
+      { kind: 'tool_call_update', tool_use_id: 's1', content: 'Created the following subagent: {}', is_error: false },
+      task('s1', 'running', {
+        backgrounded: true,
+        description: 'TeamB Purple Haze Researcher',
+        subagent_type: 'purple-haze',
+        tool_uses: 3,
+      }),
+    ])
+    const r = runningSubagents(s.items, false)
+    expect(r.map((x) => x.title)).toEqual(['TeamB Purple Haze Researcher'])
+    expect(r[0].task?.toolUses).toBe(3)
+  })
+
   it('task 情報が来る前でも、invoke_subagent は tool が返るまで Dock に出す', () => {
     const s = fold([invoke('s1', 'invoke_subagent')])
     expect(runningSubagents(s.items, true).map((x) => x.id)).toEqual(['s1'])
