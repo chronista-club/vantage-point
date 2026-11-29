@@ -947,7 +947,7 @@ mod tests {
         for engine in ["claude", "codex", "agy"] {
             let cmd = build_agent_command(
                 engine,
-                &LaneAddress::root(&format!("vptest-windows-{engine}")),
+                &LaneAddress::root(format!("vptest-windows-{engine}")),
                 state.path(),
             );
             let (mut slot, mut rx) = spawn_agent(&cmd, 120, 36).unwrap();
