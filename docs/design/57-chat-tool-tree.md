@@ -167,12 +167,17 @@ card の見出しに枝分かれの印（`ph:tree-structure`）を付けて suba
 ### 7.1 区切りの事実を見た側で閉じる
 
 開いたままの subagent（task が `running`、または task 情報なしで Agent tool が返っていない）を
-`closeOpenSubagents` が tool item の `interrupted` 印で閉じる。呼ぶのは 2 か所:
+`closeOpenSubagents` が tool item の `interrupted` 印で閉じる。呼ぶのは 4 か所:
 
 | 区切り | 何の事実か | 経路 |
 |---|---|---|
 | `engine_exited` | 親プロセスの stdout が閉じた = 中の subagent も全部死んだ | live（host の stdout ポンプが必ず送る） |
 | `user_message` | 結果の無い Agent の後に次の人間の発話 = その turn は切れている | replay 専用 event |
+| 停止した turn の `turn_completed`（2026-11-29） | 人が止めた turn の子は Dock から外す（agy の host は中断で子を閉じる） | live（`interruptRequested` の印がある時だけ） |
+| `error`（2026-11-29） | engine が失敗を告げた turn の子は、終了の行を運ばないまま途切れうる | live |
+
+後の 2 つは「死んだ」と言い切れない（claude が中断・失敗の後に background の子も止めるかは確かめていない）。それでも閉じるのは、
+閉じた後に task の行が来れば印を外して開き直せる（下記）から — 誤って閉じても戻り、閉じ損ねると永遠に残る。
 
 - **`session_init` は区切りに使わない。** claude は同じプロセスでも user message 1 通ごとに
   `system/init` を出す（実測 claude 2.1.296: 2 通送って init 2 回）。ここで閉じると、turn を
@@ -185,10 +190,32 @@ card の見出しに枝分かれの印（`ph:tree-structure`）を付けて suba
   host が最後の 1 件を保持して配り直すだけで、turn ごとには並ばない — `conversation_replay.rs`）
 - **live の user 発話では閉じない。** live の user 行は送信時に直接足すもので（chat-model の
   submit 経路）`user_message` event を通らず、background は turn をまたいで生きるのが正しい
-- **status は書き換えない。** `running` は claude の語彙で、「中断」は claude が言っていない。
+- **区切りでは status を書き換えない。** `running` は claude の語彙で、「中断」は claude が言っていない。
   最後に分かった status はそのまま残し、「もう走っていない」は `interrupted` 印で表す。表示は
-  ToolRow の状態が「中断」、task 詳細の見出しが `task · running · 中断（engine 終了で停止）`
+  ToolRow の状態が「中断」、task 詳細の見出しが `task · running · 中断`（区切りの種類は問わない）
 - 閉じた後に task の行が来たら、生きている証拠として印を外す（新しい事実を優先）
 - **時間で消さない。** 長い background 作業を誤って閉じる。閉じる根拠は「死んだ / 切れた」事実だけ
 - 塊（activity run）の root / ToolGroupRow の spinner は `done` だけを数えるので、親の死で結果の
   来ない tool（Agent 以外も）は今も「実行中」に数える。本節の範囲外（float の幽霊だけを閉じる）
+
+### 7.2 tool の結果で task を揃える（2026-11-29）
+
+区切りと違い、tool の結果（`tool_call_update`）は engine 自身が言った事実なので、task の `running` を
+それに揃える（後から task の行が来れば、その status が上書きする）:
+
+- **tool 自体が失敗**（`is_error`）: background でも `failed`。子は起動していないか死んでいる
+- **foreground の Agent が返った**: `completed`（失敗なら `failed`）。子の仕事は Agent の結果として
+  返っている。`task_notification` が来ない・遅れると、float からは `streaming` で消えても ToolRow を
+  開くと `task · running` が残っていた
+- background の Agent が返った: 触らない（tool は起動を告げて即返るだけ）
+
+### 7.3 agy の子 — 結果に子の transcript が無い（2026-11-29）
+
+agy の `invoke_subagent` は agent-chat-acp が親の turn を跨いで子の `transcript.jsonl` を追い、
+`subagent_task` に写す。agy 1.5.19 / 1.5.20 の実機は起動の `tool_call_update` に `content` を載せず、
+子の transcript の場所が分からないまま float に `running` が残り続けていた。子の場所は親自身の
+transcript（`~/.gemini/antigravity-cli/brain/<親の sessionId>/.system_generated/logs/transcript.jsonl`）の
+起動の結果の行にあるので、agent-chat-acp（`subagent::SubagentFollower`）がそこから解決する。親の transcript に
+子からの配送（`sender=<子の会話 id>`）が現れたら、子を読み切って `completed` で閉じる。
+解決は期限つき（既定 10 秒）で、過ぎたら `failed` で閉じる。これは「時間で消さない」の例外ではない —
+期限が掛かるのは「子の場所を探す」間だけで、子を追い始めた後の長い作業には掛からない

@@ -135,8 +135,8 @@ function isOpenSubagent(it: ToolItem): boolean {
  * 見た側で閉じる。呼ぶのは 4 か所（doc 57 §7）:
  * - `engine_exited`: 親プロセスの stdout が閉じた = 中の subagent も全部死んだ
  * - replay の `user_message`: 結果の無い Agent の後に次の人間の発話 = その turn は切れている
- * - 停止を押した turn の `turn_completed`: 止めた turn の子は走らせない（agy の host は中断で子を
- *   閉じる。claude が中断の後も子を走らせていれば、次の `subagent_task` が印を外して開き直す）
+ * - 停止を押した turn の `turn_completed`: 止めた turn の子は Dock から外す（agy の host は中断で子を
+ *   閉じる。claude が中断の後も子を走らせていた時は、次の `subagent_task` が印を外して開き直す）
  * - `error`: engine が失敗を告げた turn の子は、終了の行を運ばないまま途切れうる（同上で開き直せる）
  */
 function closeOpenSubagents(s: ChatState): void {
