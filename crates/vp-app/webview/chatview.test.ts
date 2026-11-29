@@ -1705,6 +1705,91 @@ describe('終了を告げずに消えた subagent — engine の死と replay �
   })
 })
 
+describe('Dock に残り続ける subagent — 停止・エラー・tool の結果で閉じる（2026-11-29）', () => {
+  // mako「Claude の chat でも SubagentDock に残る時があった」。background は streaming を見ないので、
+  // 閉じる契機を見落とすと永遠に「進行中」になる
+  const AGENT_ID = 'toolu_bg'
+  const agentCall: ConversationEvent = {
+    kind: 'tool_call',
+    id: AGENT_ID,
+    name: 'Agent',
+    input: { description: '調べる', subagent_type: 'general-purpose' },
+  }
+  const task = (status: string, extra: Record<string, unknown> = {}): ConversationEvent =>
+    ({ kind: 'subagent_task', parent_tool_use_id: AGENT_ID, task_id: 't1', status, ...extra }) as ConversationEvent
+  const update = (is_error = false, content = 'Async agent launched successfully.'): ConversationEvent => ({
+    kind: 'tool_call_update',
+    tool_use_id: AGENT_ID,
+    content,
+    is_error,
+  })
+  const toolOf = (s: ReturnType<typeof emptyChatState>) => {
+    const t = s.items.find((i) => i.kind === 'tool')
+    if (t?.kind !== 'tool') throw new Error('tool item が無い')
+    return t
+  }
+
+  it('★ 停止した turn の終わりで background の subagent を閉じる', () => {
+    const s = fold([agentCall, task('running', { backgrounded: true }), update()])
+    s.interruptRequested = true
+    foldInto(s, { kind: 'turn_completed', session_id: 'sid' })
+    expect(runningSubagents(s.items, s.streaming)).toEqual([])
+    expect(toolOf(s).interrupted).toBe(true)
+  })
+
+  it('停止していない turn の終わりでは background の subagent を閉じない（turn をまたいで走る）', () => {
+    const s = fold([agentCall, task('running', { backgrounded: true }), update()])
+    foldInto(s, { kind: 'turn_completed', session_id: 'sid' })
+    expect(runningSubagents(s.items, s.streaming).map((x) => x.id)).toEqual([AGENT_ID])
+  })
+
+  it('★ engine error で background の subagent を閉じる', () => {
+    const s = fold([agentCall, task('running', { backgrounded: true }), update()])
+    foldInto(s, { kind: 'error', message: 'boom' })
+    expect(runningSubagents(s.items, s.streaming)).toEqual([])
+  })
+
+  it('閉じた後に task の行が来たら（子は生きていた）Dock に戻る', () => {
+    const s = fold([agentCall, task('running', { backgrounded: true }), update()])
+    s.interruptRequested = true
+    foldInto(s, { kind: 'turn_completed', session_id: 'sid' })
+    foldInto(s, task('running', { backgrounded: true, tool_uses: 4 }))
+    expect(runningSubagents(s.items, s.streaming).map((x) => x.id)).toEqual([AGENT_ID])
+  })
+
+  it('★ tool 自体が失敗したら、background でも task を failed にして Dock から外す', () => {
+    const s = fold([agentCall, task('running', { backgrounded: true }), update(true, 'Error: launch failed')])
+    expect(toolOf(s).task?.status).toBe('failed')
+    expect(runningSubagents(s.items, false)).toEqual([])
+  })
+
+  it('★ foreground の Agent が返ったら、task_notification が来なくても task を completed に収束させる', () => {
+    const s = fold([agentCall, task('running', { backgrounded: false }), update(false, '結果')])
+    expect(toolOf(s).task?.status).toBe('completed')
+    expect(runningSubagents(s.items, true)).toEqual([])
+    // 後から task_notification が来ても同じ所に落ち着く
+    foldInto(s, task('completed', { summary: '要約' }))
+    expect(toolOf(s).task?.status).toBe('completed')
+    expect(toolOf(s).task?.summary).toBe('要約')
+  })
+
+  it('★ foreground の Agent が失敗で返ったら failed', () => {
+    const s = fold([agentCall, task('running'), update(true, 'Error')])
+    expect(toolOf(s).task?.status).toBe('failed')
+  })
+
+  it('background の Agent は tool が返っても running のまま（task の完了まで Dock に残す）', () => {
+    const s = fold([agentCall, task('running', { backgrounded: true }), update()])
+    expect(toolOf(s).task?.status).toBe('running')
+    expect(runningSubagents(s.items, false).map((x) => x.id)).toEqual([AGENT_ID])
+  })
+
+  it('既に終わっている task の status は tool の結果で書き換えない', () => {
+    const s = fold([agentCall, task('running'), task('completed', { summary: '済' }), update(true, 'Error')])
+    expect(toolOf(s).task?.status).toBe('completed')
+  })
+})
+
 describe('agy の invoke_subagent — Claude の Agent と同じ Subagent 表示に載せる', () => {
   // agent-chat-acp の translate は title を優先するので、name は 'Run invoke_subagent'（title が無ければ 'invoke_subagent'）
   const invoke = (id: string, name = 'Run invoke_subagent'): ConversationEvent => ({

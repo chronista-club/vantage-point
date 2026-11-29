@@ -132,9 +132,12 @@ function isOpenSubagent(it: ToolItem): boolean {
  *
  * subagent は親 claude プロセスの中で動くので、プロセスをまたいで生き残れない。親が死ぬと
  * `task_notification`（終了の行）も tool_call_update も来ないまま止まるため、区切りの事実を
- * 見た側で閉じる。呼ぶのは 2 か所（doc 57 §7）:
+ * 見た側で閉じる。呼ぶのは 4 か所（doc 57 §7）:
  * - `engine_exited`: 親プロセスの stdout が閉じた = 中の subagent も全部死んだ
  * - replay の `user_message`: 結果の無い Agent の後に次の人間の発話 = その turn は切れている
+ * - 停止を押した turn の `turn_completed`: 止めた turn の子は走らせない（agy の host は中断で子を
+ *   閉じる。claude が中断の後も子を走らせていれば、次の `subagent_task` が印を外して開き直す）
+ * - `error`: engine が失敗を告げた turn の子は、終了の行を運ばないまま途切れうる（同上で開き直せる）
  */
 function closeOpenSubagents(s: ChatState): void {
   for (const it of s.items) {
@@ -557,6 +560,15 @@ export function foldInto(s: ChatState, ev: ConversationEvent): void {
         t.error = ev.is_error ?? false
         // 結果本文を保持。in-place 変異なので、開いたままの詳細にライブで流れ込む。
         t.result = ev.content
+        // subagent の task を tool の結果に揃える。終了の行（task_notification）が来ない・遅れても
+        // running のまま残さない（Dock と ToolRow の `task · running`）。
+        // - tool 自体が失敗: 子は起動していないか死んでいる。background でも failed
+        // - foreground が返った: 子の仕事は終わっている。background は tool が即返るので触らない
+        // 後から task の行が来れば、その status が上書きする（subagent_task は毎回 status を運ぶ）。
+        if (t.task?.status === 'running') {
+          if (t.error) t.task = { ...t.task, status: 'failed' }
+          else if (!t.task.backgrounded) t.task = { ...t.task, status: 'completed' }
+        }
         // 経過時間の材料（doc 57 §4.2）。replay では実時間を偽れないので刻まない。
         if (!s.replaying) t.doneAt = Date.now()
       } else {
@@ -629,9 +641,13 @@ export function foldInto(s: ChatState, ev: ConversationEvent): void {
         s.interruptRequested = false
         s.items.push({ kind: 'assistant', text: '_停止しました_' })
         sealLastAssistant(s)
+        // 止めた turn の子は閉じる。background は streaming を見ないので、閉じないと Dock に残り続ける
+        closeOpenSubagents(s)
       }
       break
     case 'error':
+      // 失敗した turn の子も閉じる（終了の行を運ばないまま途切れうる。生きていれば task の行で開き直す）
+      closeOpenSubagents(s)
       s.interruptRequested = false
       s.streaming = false
       s.replaying = false // replay window 中に error が割り込んでも再同期ローダーを固着させない（streaming と同じ防御）
