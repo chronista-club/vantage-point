@@ -4,6 +4,7 @@
 //! JSON-RPC を返す）。違いは、turn の中身をテストが 1 手ずつ進められること（[`Step`]）—
 //! 「turn の最中に履歴を配り直す」場面で、どこまで流れた時点かをテストが決める。
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::{Channel, RawJsonRpcMessage, RawJsonRpcParams, TransportFrame};
@@ -15,13 +16,20 @@ use tokio::sync::mpsc;
 pub(crate) enum Step {
     /// `session/update` を 1 件流す。
     Update(Value),
-    /// 待たせている `session/prompt` に応答する（turn の終わり）。
+    /// 待たせている `session/prompt` のうち、いちばん古い 1 本に応答する（turn の終わり。
+    /// steer で複数が待っている時は、engine が前の prompt から返すのと同じ並び）。
     EndTurn,
     /// 接続を閉じる（engine が終了した）。
     Close,
     /// 待たせている `session/set_config_option` に応答する（[`Script::hold_config`]）。
     ReleaseConfig,
+    /// agent から `elicitation/create`（構造化質問）を送る。`sessionId` は偽の agent が埋める。
+    /// client の応答は log に `elicitation/response` として残る。
+    Elicit(Value),
 }
+
+/// 偽の agent が送る `elicitation/create` の JSON-RPC id。
+const ELICIT_ID: &str = "elicit-1";
 
 /// 接続の台本。
 #[derive(Clone, Default)]
@@ -84,6 +92,10 @@ impl FakeAgent {
 
     pub(crate) fn release_config(&self) {
         self.steps.send(Step::ReleaseConfig).expect("偽の agent");
+    }
+
+    pub(crate) fn elicit(&self, form: Value) {
+        self.steps.send(Step::Elicit(form)).expect("偽の agent");
     }
 
     /// `method` の要求か通知が届くまで待つ（turn が始まる前に update を流さないため）。
@@ -172,7 +184,7 @@ async fn run(
     // 接続が生きている間、この接続が手を受ける（立て直しの後は次の接続が受ける）。
     let mut steps = steps.lock().await;
     let mut session = "new-1".to_string();
-    let mut pending_prompt = None;
+    let mut pending_prompts = VecDeque::new();
     let mut pending_config = None;
     loop {
         let frame = tokio::select! {
@@ -195,8 +207,18 @@ async fn run(
                         }
                     }
                     Step::Update(update) => send_update(&peer, &session, &update),
+                    Step::Elicit(mut form) => {
+                        form["sessionId"] = json!(session);
+                        let request = RawJsonRpcMessage::request(
+                            "elicitation/create".to_owned(),
+                            form,
+                            ELICIT_ID.to_string(),
+                        )
+                        .expect("elicitation");
+                        send(&peer, request);
+                    }
                     Step::EndTurn => {
-                        if let Some(id) = pending_prompt.take() {
+                        if let Some(id) = pending_prompts.pop_front() {
                             send(
                                 &peer,
                                 RawJsonRpcMessage::response(id, Ok(json!({"stopReason": "end_turn"}))),
@@ -258,7 +280,7 @@ async fn run(
                     }
                     "session/prompt" => {
                         // 応答はテストの `EndTurn` まで待たせる。
-                        pending_prompt = Some(request.id.clone());
+                        pending_prompts.push_back(request.id.clone());
                         continue;
                     }
                     _ => Err(agent_client_protocol::Error::method_not_found()),
@@ -270,16 +292,25 @@ async fn run(
                     notification.method.to_string(),
                     params(notification.params.as_ref()),
                 ));
-                if &*notification.method == "session/cancel"
-                    && let Some(id) = pending_prompt.take()
-                {
-                    send(
-                        &peer,
-                        RawJsonRpcMessage::response(id, Ok(json!({"stopReason": "cancelled"}))),
-                    );
+                if &*notification.method == "session/cancel" {
+                    for id in pending_prompts.drain(..) {
+                        send(
+                            &peer,
+                            RawJsonRpcMessage::response(id, Ok(json!({"stopReason": "cancelled"}))),
+                        );
+                    }
                 }
             }
-            RawJsonRpcMessage::Response(_) => {}
+            RawJsonRpcMessage::Response(response) => {
+                // 偽の agent が client へ送る要求は今は elicitation だけだが、名札は id で決める
+                // （別の要求を足した時に、テストが他の応答を拾わないように）。
+                let value = serde_json::to_value(&response).unwrap_or_default();
+                if value["id"] == ELICIT_ID {
+                    log.lock()
+                        .unwrap()
+                        .push(("elicitation/response".to_string(), value));
+                }
+            }
         }
     }
 }

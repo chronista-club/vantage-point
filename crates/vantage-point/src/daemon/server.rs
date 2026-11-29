@@ -186,7 +186,7 @@ pub struct DaemonState {
     /// writer = `repo/http/link.rs` の接続 task（hello / fields / values …）、reader = "link" channel
     /// （MCP editor_* の着地点）と `/api/health` の `services.link`。daemon に 1 つ、外部の結線は無い。
     pub(crate) link: Arc<crate::daemon::link::LinkHub>,
-    /// engine usage meter（4 エンジンのサブスク usage、machine scope）— "daemon-usage" channel の data plane。
+    /// engine usage meter（5 エンジンのサブスク usage、machine scope）— "daemon-usage" channel の data plane。
     ///
     /// writer = `UsageService::run`（周期 loop）/ 手動 refresh / 会話 host の受動通知
     /// （`usage::passive`）、reader = "daemon-usage" channel の購読者（vp-app）。`run_daemon` が作った
@@ -923,7 +923,7 @@ pub(crate) async fn handle_daemon_control(
                     .as_ref()
                     .ok_or("MIDI registry unavailable")?;
                 if let Some(request) = payload.get("set") {
-                    let request: midistage_client::SetEnabled =
+                    let request: lnx_client::SetEnabled =
                         serde_json::from_value(request.clone()).map_err(|e| e.to_string())?;
                     crate::midi_use::set_device(devices, request)
                         .await
@@ -2550,7 +2550,7 @@ pub(crate) async fn register_daemon_channels(server: &ProtocolServer, state: &Ar
             .await;
     }
 
-    // Daemon-Usage Channel（engine usage meter — 4 エンジンのサブスク usage を vp-app へ）
+    // Daemon-Usage Channel（engine usage meter — 5 エンジンのサブスク usage を vp-app へ）
     register_usage_channel(server, state.usage.clone()).await;
 
     // =========================================================================
@@ -3087,11 +3087,11 @@ mod tests {
             &actions,
             &devices,
             "devices/midi-use",
-            serde_json::json!({"set":{"device_id":"roto","enabled":true}}),
+            serde_json::json!({"set":{"gear_id":"roto","enabled":true}}),
         )
         .await;
         assert!(invalid.unwrap_err().contains("expected_revision"));
-        let disconnected = handle_daemon_control(&cap, &actions, &devices, "devices/midi-use", serde_json::json!({"set":{"device_id":"roto","enabled":true,"expected_revision":3,"takeover":true}})).await;
+        let disconnected = handle_daemon_control(&cap, &actions, &devices, "devices/midi-use", serde_json::json!({"set":{"gear_id":"roto","enabled":true,"expected_revision":3,"takeover":true}})).await;
         assert!(disconnected.is_err());
         assert!(registry.read().await.midi_snapshot.is_none());
     }

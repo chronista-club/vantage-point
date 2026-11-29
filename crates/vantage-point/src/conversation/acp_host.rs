@@ -1,4 +1,4 @@
-//! AcpAgentHost — ACP engine（grok / opencode / agy）を lane 単位で**常駐**駆動する host（gui、doc 42・43・88）
+//! AcpAgentHost — ACP engine（grok / opencode / agy / muse）を lane 単位で**常駐**駆動する host（gui、doc 42・43・88・91）
 //!
 //! `grok agent stdio`（doc 42）・`opencode acp`（doc 43）・`agy acp`（doc 88）はいずれも
 //! **ACP（Agent Client Protocol、protocolVersion 1）**を実装している。接続・型・順序の管理と、
@@ -65,6 +65,8 @@ pub enum AcpEngine {
     /// `agy acp --dangerously-skip-permissions`（Google Antigravity CLI、doc 88）。
     /// CLI パス = PATH → `/opt/homebrew/bin/agy`（brew）。permission 二段防御（flag + 自動の許可）。
     Agy,
+    /// Meta Muse Code (`muse acp`), PATH then ~/.local/bin/muse.
+    Muse,
 }
 
 impl AcpEngine {
@@ -74,6 +76,7 @@ impl AcpEngine {
             Self::Grok => "grok",
             Self::OpenCode => "opencode",
             Self::Agy => "agy",
+            Self::Muse => "muse",
         }
     }
 
@@ -81,6 +84,13 @@ impl AcpEngine {
     /// usage meter の probe（`usage::probe`）も同じ解決を使う。
     pub(crate) fn cli_path(self) -> String {
         match self {
+            Self::Muse => {
+                let home = std::env::var("HOME").unwrap_or_default();
+                crate::lane::session_store::resolve_cli(
+                    "muse",
+                    &[PathBuf::from(home).join(".local/bin/muse")],
+                )
+            }
             Self::Grok => {
                 let home = std::env::var("HOME").unwrap_or_default();
                 crate::lane::session_store::resolve_cli(
@@ -109,6 +119,7 @@ impl AcpEngine {
             Self::OpenCode => &["acp"],
             // agy: `acp` サブコマンド + `--dangerously-skip-permissions`（permission 二段防御、doc 88）。
             Self::Agy => &["acp", "--dangerously-skip-permissions"],
+            Self::Muse => &["acp", "--disable-sandbox", "--trust-workspace"],
         }
     }
 }
@@ -190,6 +201,11 @@ fn host_options(config: &AcpHostConfig) -> HostOptions {
         on_load_failed: LoadFallback::NewSession,
         config_intent: config.config_intent.clone(),
         permission: Arc::new(auto_allow),
+        // turn の最中の発話を待たずに送る（GUI の「今伝える」）。走っている turn への prompt を
+        // 実機で確かめた engine だけ（2026-11-28 の lead の実測）: agy 1.5.18 は前の prompt を
+        // `end_turn` で先に返して同じ turn に取り込む、grok 1.0.92 は受理して 1 本目 → 2 本目の
+        // 順に答える。opencode / muse は測っていないので従来どおり turn の終わりを待つ。
+        steer: matches!(engine, AcpEngine::Agy | AcpEngine::Grok),
         // stderr は daemon の log に 1 行ずつ出す（auth の失効の前触れ、provider の接続失敗など、
         // engine が生きたまま書く警告を拾う）。末尾は共有 host が持ち、終了の文に付く。
         on_stderr: Arc::new(move |line| tracing::warn!("{} stderr: {line}", engine.name())),
@@ -216,7 +232,7 @@ fn host_options(config: &AcpHostConfig) -> HostOptions {
     }
 }
 
-/// lane 単位の常駐 ACP host（gui、doc 42・43・88）。grok / opencode / agy の 3 engine を
+/// lane 単位の常駐 ACP host（gui、doc 42・43・88・91）。grok / opencode / agy / muse の 4 engine を
 /// [`AcpEngine`] パラメータ（cli_path / spawn_args / name）で共有する。
 pub struct AcpAgentHost {
     engine: AcpEngine,
@@ -428,6 +444,27 @@ impl AcpAgentHost {
         self.host.restart().await.map_err(|e| e.to_string())?;
         self.replay.request();
         Ok(())
+    }
+
+    /// engine の構造化質問（ACP `elicitation/create` の form）に答える。
+    ///
+    /// 質問は共有 host が `ConversationEvent::Question` として出し、PromptCard の回答がここへ戻る
+    /// （claude の AskUserQuestion と同じレール）。`Allow { answers }` は `accept` + content、
+    /// `Deny` は `cancel`（ACP の elicitation に拒否理由を運ぶ欄は無いので `message` は捨てる）。
+    /// 未知・使用済みの `request_id` と、engine が終了した後は Err。
+    pub async fn respond_permission(
+        &self,
+        request_id: &str,
+        decision: super::host::PermissionDecision,
+    ) -> anyhow::Result<()> {
+        let (answers, cancel) = match decision {
+            super::host::PermissionDecision::Allow { answers } => (answers, false),
+            super::host::PermissionDecision::Deny { .. } => (None, true),
+        };
+        self.host
+            .respond_permission(request_id, answers, cancel)
+            .await
+            .map_err(|e| anyhow::anyhow!("{} の質問に答えられません: {e}", self.engine.name()))
     }
 
     /// 明示 teardown（[`super::engine::ChatEngineSlot`] Drop から呼ぶ）。会話の確定や設定の当て直しを
@@ -697,6 +734,103 @@ mod tests {
         }
     }
 
+    #[test]
+    fn muse_launch_contract() {
+        assert_eq!(AcpEngine::Muse.name(), "muse");
+        assert_eq!(
+            launch_context(&config(AcpEngine::Muse)).args,
+            ["acp", "--disable-sandbox", "--trust-workspace"]
+        );
+    }
+
+    // mem_1ChTGsc5BoJHRTqsjN5M4p: real Muse is never launched by unit tests.
+    #[tokio::test]
+    async fn muse_acp_new_load_intent_images_and_replay() {
+        use crate::conversation::muse_settings::MuseSettings;
+        let _state = crate::test_env::state_dir_async().await;
+        let intent = MuseSettings {
+            model: Some("muse-spark-1.3".into()),
+            mode: Some("allowAll".into()),
+        };
+        for resume in [None, Some("01a21c8b-8008-7091-aa5d-2dafd79b8b0b")] {
+            let (agent, connector) = FakeAgent::new(Script {
+                config: serde_json::from_value(serde_json::json!([
+                    {"id":"model","name":"Model","type":"select","currentValue":"muse-wonder-1.0",
+                     "options":[{"value":"muse-wonder-1.0","name":"muse-wonder-1.0"},{"value":"muse-spark-1.3","name":"muse-spark-1.3"}]},
+                    {"id":"mode","name":"Mode","type":"select","currentValue":"onRequest",
+                     "options":[{"value":"onRequest","name":"onRequest"},{"value":"allowAll","name":"allowAll"}]}
+                ]))
+                .unwrap(),
+                replay: vec![user_text("earlier prompt"), agent_text("earlier answer")],
+                ..Script::default()
+            });
+            let mut cfg = fake_config(AcpEngine::Muse, "vptest-muse-acp", resume);
+            cfg.config_intent = intent.config_pairs();
+            let adapter = AcpAgentHost::spawn_with(cfg, connector).unwrap();
+            let mut host = super::super::ChatHost::Muse(adapter);
+            let replay = host
+                .take_replay_port()
+                .unwrap()
+                .source
+                .attach()
+                .await
+                .unwrap();
+            if resume.is_some() {
+                assert!(replay.events.iter().any(|event| matches!(event,
+                    ConversationEvent::UserMessage { text } if text == "earlier prompt")));
+            }
+            let view = host.acp_config().expect("roster config");
+            assert_eq!(
+                view.options
+                    .iter()
+                    .map(|o| (o.id.as_str(), o.current_value.as_str()))
+                    .collect::<Vec<_>>(),
+                [("model", "muse-spark-1.3"), ("mode", "allowAll")]
+            );
+            let image = red_image_256();
+            host.submit_with_images("Describe.", std::slice::from_ref(&image))
+                .await
+                .unwrap();
+            agent.wait_for("session/prompt").await;
+            {
+                let log = agent.log.lock().unwrap();
+                let configs: Vec<_> = log
+                    .iter()
+                    .filter(|(m, _)| m == "session/set_config_option")
+                    .map(|(_, p)| {
+                        (
+                            p["configId"].as_str().unwrap(),
+                            p["value"].as_str().unwrap(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(configs, [("model", "muse-spark-1.3"), ("mode", "allowAll")]);
+                assert_eq!(
+                    log[1].0,
+                    if resume.is_some() {
+                        "session/load"
+                    } else {
+                        "session/new"
+                    }
+                );
+                let prompt = &log.iter().find(|(m, _)| m == "session/prompt").unwrap().1["prompt"];
+                assert_eq!(
+                    *prompt,
+                    serde_json::json!([
+                        {"type":"text","text":"Describe."},
+                        {"type":"image","mimeType":"image/png","data":image.data_base64}
+                    ])
+                );
+            }
+            let registry = crate::lane::session_registry::load("vptest-muse-acp", "lead", "muse");
+            assert_eq!(
+                registry.sessions[0].conversation.as_deref(),
+                Some(resume.unwrap_or("new-1"))
+            );
+            host.stop();
+        }
+    }
+
     /// ChatHost の分岐から ACP の実際の要求まで画像を運ぶ。能力表だけ true にしても落ちる。
     #[tokio::test]
     async fn grok_chat_host_sends_image_content_block() {
@@ -730,6 +864,335 @@ mod tests {
                 {"type": "image", "mimeType": "image/png", "data": image.data_base64}
             ]),
             "Grok へ text と image の両方を渡す"
+        );
+    }
+
+    /// steer を受け付ける engine（agy / grok）だけ、turn の最中の発話を待たずに送る。
+    /// 落ちるべき壊し方: `host_options` で `steer` を立て忘れる（GUI の「今伝える」が engine に
+    /// 届かず、turn の終わりまで待たされる）/ 全 engine に立てる（未測定の opencode / muse に
+    /// 同時の `session/prompt` が流れる）。
+    #[test]
+    fn steer_is_enabled_only_for_engines_that_accept_it() {
+        for (engine, steer) in [
+            (AcpEngine::Agy, true),
+            (AcpEngine::Grok, true),
+            (AcpEngine::OpenCode, false),
+            (AcpEngine::Muse, false),
+        ] {
+            assert_eq!(host_options(&config(engine)).steer, steer, "{engine:?}");
+        }
+    }
+
+    /// 次の `TurnCompleted` までの event を集める（来なければ `within` で打ち切る）。
+    async fn events_until_turn_end(
+        rx: &mut broadcast::Receiver<ConversationEvent>,
+        within: std::time::Duration,
+    ) -> (Vec<ConversationEvent>, bool) {
+        let mut out = Vec::new();
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Err(_) => return (out, false),
+                Ok(Ok(event)) => {
+                    let done = matches!(event, ConversationEvent::TurnCompleted { .. });
+                    out.push(event);
+                    if done {
+                        return (out, true);
+                    }
+                }
+                Ok(Err(e)) => panic!("recv: {e}"),
+            }
+        }
+    }
+
+    /// agy / grok の turn の最中に送った発話は、すぐ 2 本目の `session/prompt` になる（steer）。
+    /// 1 本目の応答（agy の Superseded / grok の 1 本目の終わり）では turn を閉じず、2 本目の
+    /// 応答で `TurnCompleted` を 1 回だけ出す。opencode は従来どおり、turn の終わりまで待つ。
+    #[tokio::test]
+    async fn steer_engines_send_mid_turn_prompt_and_close_the_turn_once() {
+        let _state = crate::test_env::state_dir_async().await;
+        let short = std::time::Duration::from_millis(200);
+        for engine in [AcpEngine::Agy, AcpEngine::Grok] {
+            let (agent, connector) = FakeAgent::new(Script::default());
+            let mut host =
+                AcpAgentHost::spawn_with(fake_config(engine, "vptest-acp-steer", None), connector)
+                    .expect("起動");
+            let mut rx = host.subscribe();
+            host.submit("first").await.expect("送信");
+            agent.wait_for("session/prompt").await;
+            agent.update(agent_text("1"));
+            host.submit("second").await.expect("送信");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while agent
+                .methods()
+                .iter()
+                .filter(|m| *m == "session/prompt")
+                .count()
+                < 2
+            {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{engine:?}: 2 本目の session/prompt が turn の最中に届かない"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            // 1 本目の応答: turn はまだ続く。
+            agent.end_turn();
+            let (events, closed) = events_until_turn_end(&mut rx, short).await;
+            assert!(!closed, "{engine:?}: 1 本目の応答で閉じた: {events:?}");
+            agent.update(agent_text("2"));
+            agent.end_turn();
+            let (events, closed) =
+                events_until_turn_end(&mut rx, std::time::Duration::from_secs(5)).await;
+            assert!(closed, "{engine:?}: 2 本目の応答で閉じない: {events:?}");
+            let (events, closed) = events_until_turn_end(&mut rx, short).await;
+            assert!(!closed, "{engine:?}: turn の終わりが 2 回出た: {events:?}");
+            host.stop();
+        }
+
+        // steer を名乗らない engine は、turn の最中に 2 本目を送らない。
+        let (agent, connector) = FakeAgent::new(Script::default());
+        let mut host = AcpAgentHost::spawn_with(
+            fake_config(AcpEngine::OpenCode, "vptest-acp-steer", None),
+            connector,
+        )
+        .expect("起動");
+        let mut rx = host.subscribe();
+        host.submit("first").await.expect("送信");
+        agent.wait_for("session/prompt").await;
+        host.submit("second").await.expect("送信");
+        tokio::time::sleep(short).await;
+        assert_eq!(
+            agent
+                .methods()
+                .iter()
+                .filter(|m| *m == "session/prompt")
+                .count(),
+            1,
+            "opencode は turn の終わりまで待つ"
+        );
+        agent.end_turn();
+        let (_, closed) = events_until_turn_end(&mut rx, std::time::Duration::from_secs(5)).await;
+        assert!(closed);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while agent
+            .methods()
+            .iter()
+            .filter(|m| *m == "session/prompt")
+            .count()
+            < 2
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "turn の終わりの後に 2 本目が送られない"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        host.stop();
+    }
+
+    /// agy / grok の構造化質問（ACP `elicitation/create`）が PromptCard のレールに乗る:
+    /// engine の form → `Question` → ChatHost::respond_permission → `CreateElicitationResponse`
+    /// （Allow = accept + content / Deny = cancel）→ turn が完了する。ChatHost の分岐を通すので、
+    /// engine.rs の ACP 枝が bail のままだと落ちる。
+    #[tokio::test]
+    async fn elicitation_reaches_question_and_answer_returns_to_engine() {
+        use super::super::host::PermissionDecision as Decision;
+        let _state = crate::test_env::state_dir_async().await;
+        for (engine, deny) in [(AcpEngine::Agy, false), (AcpEngine::Grok, true)] {
+            let (agent, connector) = FakeAgent::new(Script::default());
+            let adapter = AcpAgentHost::spawn_with(
+                fake_config(engine, &format!("vptest-elicit-{}", engine.name()), None),
+                connector,
+            )
+            .expect("起動");
+            let mut events = adapter.subscribe();
+            let mut host = match engine {
+                AcpEngine::Agy => super::super::ChatHost::Agy(adapter),
+                _ => super::super::ChatHost::Grok(adapter),
+            };
+            host.submit("ask").await.expect("送信");
+            agent.wait_for("session/prompt").await;
+            agent.elicit(serde_json::json!({
+                "mode": "form",
+                "message": "Choose",
+                "requestedSchema": {"type": "object", "properties": {
+                    "color": {"type": "string", "enum": ["red", "blue"]}
+                }}
+            }));
+            let (request_id, question) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        if let ConversationEvent::Question {
+                            request_id,
+                            questions,
+                        } = events.recv().await.expect("event")
+                        {
+                            return (request_id, questions[0].question.clone());
+                        }
+                    }
+                })
+                .await
+                .expect("Question が出る");
+
+            let decision = if deny {
+                Decision::Deny {
+                    message: "やめる".into(),
+                }
+            } else {
+                Decision::Allow {
+                    answers: Some(serde_json::json!({ question: "blue" })),
+                }
+            };
+            host.respond_permission(&request_id, decision)
+                .await
+                .expect("回答を返せる");
+            agent.wait_for("elicitation/response").await;
+            let response = agent
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(method, _)| method == "elicitation/response")
+                .expect("応答")
+                .1["result"]
+                .clone();
+            if deny {
+                assert_eq!(response["action"], "cancel", "Deny は cancel: {response}");
+                assert!(response.get("content").is_none());
+            } else {
+                assert_eq!(response["action"], "accept", "Allow は accept: {response}");
+                assert_eq!(response["content"], serde_json::json!({"color": "blue"}));
+            }
+
+            agent.end_turn();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !matches!(
+                    events.recv().await.expect("event"),
+                    ConversationEvent::TurnCompleted { .. }
+                ) {}
+            })
+            .await
+            .expect("turn が完了する");
+            assert!(
+                host.respond_permission(&request_id, Decision::Allow { answers: None })
+                    .await
+                    .is_err(),
+                "使用済みの request_id は Err"
+            );
+            host.stop();
+        }
+    }
+
+    /// agy の選択式の質問 `q1` と自由記述の受け口 `q1_other`（実機 agy acp の形）は、PromptCard では
+    /// 1 つの質問になる。Other に書いた回答は `q1_other` に、選んだ回答は oneOf の const で返る
+    /// （agy の const は "1" / "2" の番号なので、Other に "1" と書かれても選択肢にしない）。
+    #[tokio::test]
+    async fn agy_other_pair_is_one_question_and_write_in_returns_to_other_key() {
+        use super::super::host::PermissionDecision as Decision;
+        let _state = crate::test_env::state_dir_async().await;
+        for (answer, expected) in [
+            ("Blue", serde_json::json!({"q1": "2"})),
+            ("Green", serde_json::json!({"q1_other": "Green"})),
+            // Other に const と同じ文字列を書いても、選択肢ではなく自由記述として返る。
+            ("1", serde_json::json!({"q1_other": "1"})),
+        ] {
+            let (agent, connector) = FakeAgent::new(Script::default());
+            let adapter = AcpAgentHost::spawn_with(
+                fake_config(AcpEngine::Agy, "vptest-elicit-other-pair", None),
+                connector,
+            )
+            .expect("起動");
+            let mut events = adapter.subscribe();
+            let mut host = super::super::ChatHost::Agy(adapter);
+            host.submit("ask").await.expect("送信");
+            agent.wait_for("session/prompt").await;
+            agent.elicit(serde_json::json!({
+                "mode": "form",
+                "message": "The agent has a question.",
+                "requestedSchema": {"type": "object", "properties": {
+                    "q1": {"type": "string", "title": "Red or Blue?", "oneOf": [
+                        {"const": "1", "title": "Red"},
+                        {"const": "2", "title": "Blue"}
+                    ]},
+                    "q1_other": {"type": "string", "title": "Other",
+                        "description": "Optional free-form answer to: Red or Blue?"}
+                }}
+            }));
+            let (request_id, questions) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        if let ConversationEvent::Question {
+                            request_id,
+                            questions,
+                        } = events.recv().await.expect("event")
+                        {
+                            return (request_id, questions);
+                        }
+                    }
+                })
+                .await
+                .expect("Question が出る");
+            assert_eq!(questions.len(), 1, "q1_other は別の質問にしない");
+            assert_eq!(questions[0].question, "Red or Blue?");
+            let question = questions[0].question.clone();
+
+            host.respond_permission(
+                &request_id,
+                Decision::Allow {
+                    answers: Some(serde_json::json!({ question: answer })),
+                },
+            )
+            .await
+            .expect("回答を返せる");
+            agent.wait_for("elicitation/response").await;
+            let response = agent
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(method, _)| method == "elicitation/response")
+                .expect("応答")
+                .1["result"]
+                .clone();
+            assert_eq!(response["action"], "accept", "{response}");
+            assert_eq!(response["content"], expected, "回答 {answer}");
+            host.stop();
+        }
+    }
+
+    #[tokio::test]
+    async fn muse_chat_host_sends_image_content_block() {
+        let _state = crate::test_env::state_dir_async().await;
+        let (agent, connector) = FakeAgent::new(Script::default());
+        let adapter = AcpAgentHost::spawn_with(
+            fake_config(AcpEngine::Muse, "vptest-muse-image", None),
+            connector,
+        )
+        .expect("起動");
+        let mut host = super::super::ChatHost::Muse(adapter);
+        let image = red_image_256();
+        host.submit_with_images("Describe the image.", std::slice::from_ref(&image))
+            .await
+            .expect("送信");
+        agent.wait_for("session/prompt").await;
+        let prompt = agent
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(method, _)| method == "session/prompt")
+            .expect("prompt")
+            .1["prompt"]
+            .clone();
+        host.stop();
+        assert_eq!(
+            prompt,
+            serde_json::json!([
+                {"type": "text", "text": "Describe the image."},
+                {"type": "image", "mimeType": "image/png", "data": image.data_base64}
+            ]),
+            "Muse へ text と image の両方を渡す"
         );
     }
 

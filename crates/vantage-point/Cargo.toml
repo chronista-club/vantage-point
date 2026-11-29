@@ -15,7 +15,7 @@ path = "src/lib.rs"
 # 旧 `gui` feature (tao / muda) は 2026-09-02 に撤去 — この crate 内に参照が 0 件の dead feature で、
 # default-on のため `cargo build -p vantage-point` が使わない GUI stack を毎回 compile していた。GUI は vp-app crate。
 default = ["midi"]
-midi = ["dep:midir", "dep:midistage-profiles", "dep:midistage-client"]
+midi = ["dep:midir", "dep:lnx-gear", "dep:lnx-client"]
 
 [dependencies]
 # VP / GFP 共有のチャット基盤（chronista-club/agent-chat を vendor/agent-chat に submodule で固定、design 86）。
@@ -25,8 +25,8 @@ agent-chat-host = { path = "../../vendor/agent-chat/crates/host" }
 # ⚠️ SDK が serde_json の `preserve_order` を有効にする — binary 全体で Value の key が「入れた順」になる。
 agent-chat-acp = { path = "../../vendor/agent-chat/crates/acp" }
 # agent-chat-acp と同じ SDK。permission の要求の型（注入する方針の引数）と、テストの偽の agent の接続に使う。
-# 版は agent-chat が検証した 5.3.0 に Cargo.lock で揃えてある（path 依存は相手の lock を連れてこない）。
-agent-client-protocol = "5.3"
+# 版は agent-chat が検証した 5.6.1 に Cargo.lock で揃えてある（path 依存は相手の lock を連れてこない）。
+agent-client-protocol = "5.6.1"
 agent-chat-protocol = { path = "../../vendor/agent-chat/crates/protocol" }
 vp-local-urls = { path = "../vp-local-urls" }
 # Async runtime
@@ -36,9 +36,9 @@ async-trait = { workspace = true }
 # Path / zone 解決 (XDG SSOT、 vp-app と共有。 Stage 3 で config.rs から抽出)
 vp-paths = { path = "../vp-paths" }
 
-# MIDI ランタイム制御プロトコル + 純粋計算 (DeviceProfile / DeviceInput / palette、 I/O なし)
-midistage-profiles = { git = "https://github.com/chronista-club/midistage.git", rev = "7dd38b905234675f69f0369144f7b56daff33777", optional = true }
-midistage-client = { git = "https://github.com/chronista-club/midistage.git", rev = "7dd38b905234675f69f0369144f7b56daff33777", optional = true }
+# MIDI ランタイム制御プロトコル + 純粋計算 (GearProfile / GearInput / palette、 I/O なし)
+lnx-gear = { git = "https://github.com/chronista-club/lnx.git", tag = "v0.3.0", optional = true }
+lnx-client = { git = "https://github.com/chronista-club/lnx.git", tag = "v0.3.0", optional = true }
 
 # Web server
 axum = { workspace = true, features = ["ws"] }

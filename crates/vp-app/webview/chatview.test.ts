@@ -413,6 +413,51 @@ describe('foldInto — ConversationEvent → ChatState 畳み込み (doc 33 C2)'
     expect(s.streaming).toBe(true)
   })
 
+  // 答え先が無くなったカードは閉じる。ただし閉じる合図は「閉じた側（host）が id で知らせる」
+  // permission_cancelled と、process が終わった engine_exited だけ。turn の終わりで一律に閉じると、
+  // turn をまたいで承認を待つ claude（background subagent の can_use_tool）のカードまで閉じてしまう。
+  const askBoth: ConversationEvent[] = [
+    { kind: 'question', request_id: 'q1', questions: [{ question: 'Q?', header: 'H', options: [{ label: 'A', description: '' }], multi_select: false }] },
+    { kind: 'permission_request', request_id: 'p1', tool_name: 'Bash', input: { command: 'ls' } },
+  ]
+  const promptOf = (s: ReturnType<typeof fold>, id: string) =>
+    s.items.find((i) => i.kind === 'prompt' && i.requestId === id) as Extract<(typeof s.items)[number], { kind: 'prompt' }>
+
+  it('permission_cancelled はその id のカードだけを打ち切りとして閉じる', () => {
+    const s = fold([...askBoth, { kind: 'permission_cancelled', request_id: 'q1' }])
+    expect(promptOf(s, 'q1').answered).toBe(true)
+    expect(promptOf(s, 'q1').expired).toBe(true)
+    expect(promptOf(s, 'q1').decision).toBeUndefined()
+    expect(promptOf(s, 'p1').answered).toBe(false)
+  })
+
+  for (const end of [{ kind: 'turn_completed' }, { kind: 'error', message: 'boom' }] as ConversationEvent[]) {
+    it(`${end.kind} だけでは未回答のカードを閉じない（turn をまたいで待つ engine がある）`, () => {
+      const s = fold([...askBoth, end])
+      expect(promptOf(s, 'q1').answered).toBe(false)
+      expect(promptOf(s, 'p1').answered).toBe(false)
+    })
+  }
+
+  it('engine_exited は未回答のカードを全部打ち切りとして閉じる', () => {
+    const s = fold([...askBoth, { kind: 'engine_exited', message: '切断しました' }])
+    for (const id of ['q1', 'p1']) {
+      expect(promptOf(s, id).answered).toBe(true)
+      expect(promptOf(s, id).expired).toBe(true)
+    }
+    expect(deriveStatus(s).label).not.toBe('質問待ち')
+  })
+
+  it('回答済みのカードは打ち切りにしない', () => {
+    const s = fold([askBoth[0]])
+    const p = promptOf(s, 'q1')
+    p.answered = true
+    p.answers = { 'Q?': 'A' }
+    foldInto(s, { kind: 'permission_cancelled', request_id: 'q1' } as ConversationEvent)
+    foldInto(s, { kind: 'engine_exited', message: 'x' } as ConversationEvent)
+    expect(p.expired).toBeUndefined()
+  })
+
   it('permission_request が allow/deny 用 permission prompt を積む（doc 35 PR3）', () => {
     const s = fold([
       { kind: 'message_chunk', text: 'Bash 実行前' },
@@ -1657,5 +1702,86 @@ describe('終了を告げずに消えた subagent — engine の死と replay �
     const s = fold([agentCall, started, launched, { kind: 'engine_exited', message: '休眠' }])
     foldInto(s, { ...started, tool_uses: 3 } as ConversationEvent)
     expect(runningSubagents(s.items, s.streaming).map((x) => x.id)).toEqual([AGENT_ID])
+  })
+})
+
+describe('agy の invoke_subagent — Claude の Agent と同じ Subagent 表示に載せる', () => {
+  // agent-chat-acp の translate は title を優先するので、name は 'Run invoke_subagent'（title が無ければ 'invoke_subagent'）
+  const invoke = (id: string, name = 'Run invoke_subagent'): ConversationEvent => ({
+    kind: 'tool_call',
+    id,
+    name,
+    input: { Prompt: '調べて\n詳しく', Role: 'TeamB Purple Haze Researcher', TypeName: 'purple-haze' },
+  })
+  const task = (id: string, status: string, extra: Record<string, unknown> = {}): ConversationEvent =>
+    ({ kind: 'subagent_task', parent_tool_use_id: id, task_id: id, status, ...extra }) as ConversationEvent
+
+  it('tool が即座に返っても、task が running の間は Dock に Role を名前にして残る', () => {
+    const s = fold([
+      invoke('s1'),
+      task('s1', 'running', { backgrounded: true, description: 'TeamB Purple Haze Researcher', subagent_type: 'purple-haze' }),
+      { kind: 'tool_call_update', tool_use_id: 's1', content: 'Created the following subagent: {}', is_error: false },
+    ])
+    const r = runningSubagents(s.items, false)
+    expect(r.map((x) => x.title)).toEqual(['TeamB Purple Haze Researcher'])
+    foldInto(s, task('s1', 'completed', { summary: '報告' }))
+    expect(runningSubagents(s.items, false)).toEqual([])
+  })
+
+  it('Role が無ければ task の説明 → TypeName → tool 名の順で名前を拾う', () => {
+    const s = fold([
+      { kind: 'tool_call', id: 'a', name: 'invoke_subagent', input: { TypeName: 'purple-haze' } },
+      task('a', 'running', { backgrounded: true, description: '子の説明' }),
+      { kind: 'tool_call', id: 'b', name: 'invoke_subagent', input: { TypeName: 'purple-haze' } },
+      task('b', 'running', { backgrounded: true }),
+      { kind: 'tool_call', id: 'c', name: 'invoke_subagent', input: {} },
+      task('c', 'running', { backgrounded: true }),
+    ])
+    expect(runningSubagents(s.items, false).map((x) => x.title)).toEqual([
+      '子の説明',
+      'purple-haze',
+      'invoke_subagent',
+    ])
+  })
+
+  it('途中で attach した（起動の task を見ていない）時も、進捗の task で Dock に出る', () => {
+    // History は subagent の event を控えないので、attach の再生は tool 行（返り済み）だけ。
+    // agent-chat-acp は進捗の task にも backgrounded / description / subagent_type を毎回載せる
+    const s = fold([
+      invoke('s1'),
+      { kind: 'tool_call_update', tool_use_id: 's1', content: 'Created the following subagent: {}', is_error: false },
+      task('s1', 'running', {
+        backgrounded: true,
+        description: 'TeamB Purple Haze Researcher',
+        subagent_type: 'purple-haze',
+        tool_uses: 3,
+      }),
+    ])
+    const r = runningSubagents(s.items, false)
+    expect(r.map((x) => x.title)).toEqual(['TeamB Purple Haze Researcher'])
+    expect(r[0].task?.toolUses).toBe(3)
+  })
+
+  it('task 情報が来る前でも、invoke_subagent は tool が返るまで Dock に出す', () => {
+    const s = fold([invoke('s1', 'invoke_subagent')])
+    expect(runningSubagents(s.items, true).map((x) => x.id)).toEqual(['s1'])
+  })
+
+  it('tool ピルの 1 ライナーは Role → TypeName → Prompt の先頭行', () => {
+    for (const name of ['invoke_subagent', 'Run invoke_subagent']) {
+      expect(toolOneLiner(name, { Prompt: 'p', Role: 'Researcher', TypeName: 't' })).toBe('Researcher')
+      expect(toolOneLiner(name, { Prompt: 'p', TypeName: 'purple-haze' })).toBe('purple-haze')
+      expect(toolOneLiner(name, { Prompt: '\n調べて\n詳しく' })).toBe('調べて')
+    }
+  })
+
+  it('activityRunStatus の agents に invoke_subagent も数える', () => {
+    const run = [
+      { kind: 'tool', id: 'a', name: 'Agent', done: true, error: false, input: {} },
+      { kind: 'tool', id: 'b', name: 'Run invoke_subagent', done: true, error: false, input: {} },
+      { kind: 'tool', id: 'c', name: 'invoke_subagent', done: true, error: false, input: {} },
+      { kind: 'tool', id: 'd', name: 'Bash', done: true, error: false, input: {} },
+    ] as never[]
+    expect(activityRunStatus(run).agents).toBe(3)
   })
 })
