@@ -1704,3 +1704,66 @@ describe('終了を告げずに消えた subagent — engine の死と replay �
     expect(runningSubagents(s.items, s.streaming).map((x) => x.id)).toEqual([AGENT_ID])
   })
 })
+
+describe('agy の invoke_subagent — Claude の Agent と同じ Subagent 表示に載せる', () => {
+  // agent-chat-acp の translate は title を優先するので、name は 'Run invoke_subagent'（title が無ければ 'invoke_subagent'）
+  const invoke = (id: string, name = 'Run invoke_subagent'): ConversationEvent => ({
+    kind: 'tool_call',
+    id,
+    name,
+    input: { Prompt: '調べて\n詳しく', Role: 'TeamB Purple Haze Researcher', TypeName: 'purple-haze' },
+  })
+  const task = (id: string, status: string, extra: Record<string, unknown> = {}): ConversationEvent =>
+    ({ kind: 'subagent_task', parent_tool_use_id: id, task_id: id, status, ...extra }) as ConversationEvent
+
+  it('tool が即座に返っても、task が running の間は Dock に Role を名前にして残る', () => {
+    const s = fold([
+      invoke('s1'),
+      task('s1', 'running', { backgrounded: true, description: 'TeamB Purple Haze Researcher', subagent_type: 'purple-haze' }),
+      { kind: 'tool_call_update', tool_use_id: 's1', content: 'Created the following subagent: {}', is_error: false },
+    ])
+    const r = runningSubagents(s.items, false)
+    expect(r.map((x) => x.title)).toEqual(['TeamB Purple Haze Researcher'])
+    foldInto(s, task('s1', 'completed', { summary: '報告' }))
+    expect(runningSubagents(s.items, false)).toEqual([])
+  })
+
+  it('Role が無ければ task の説明 → TypeName → tool 名の順で名前を拾う', () => {
+    const s = fold([
+      { kind: 'tool_call', id: 'a', name: 'invoke_subagent', input: { TypeName: 'purple-haze' } },
+      task('a', 'running', { backgrounded: true, description: '子の説明' }),
+      { kind: 'tool_call', id: 'b', name: 'invoke_subagent', input: { TypeName: 'purple-haze' } },
+      task('b', 'running', { backgrounded: true }),
+      { kind: 'tool_call', id: 'c', name: 'invoke_subagent', input: {} },
+      task('c', 'running', { backgrounded: true }),
+    ])
+    expect(runningSubagents(s.items, false).map((x) => x.title)).toEqual([
+      '子の説明',
+      'purple-haze',
+      'invoke_subagent',
+    ])
+  })
+
+  it('task 情報が来る前でも、invoke_subagent は tool が返るまで Dock に出す', () => {
+    const s = fold([invoke('s1', 'invoke_subagent')])
+    expect(runningSubagents(s.items, true).map((x) => x.id)).toEqual(['s1'])
+  })
+
+  it('tool ピルの 1 ライナーは Role → TypeName → Prompt の先頭行', () => {
+    for (const name of ['invoke_subagent', 'Run invoke_subagent']) {
+      expect(toolOneLiner(name, { Prompt: 'p', Role: 'Researcher', TypeName: 't' })).toBe('Researcher')
+      expect(toolOneLiner(name, { Prompt: 'p', TypeName: 'purple-haze' })).toBe('purple-haze')
+      expect(toolOneLiner(name, { Prompt: '\n調べて\n詳しく' })).toBe('調べて')
+    }
+  })
+
+  it('activityRunStatus の agents に invoke_subagent も数える', () => {
+    const run = [
+      { kind: 'tool', id: 'a', name: 'Agent', done: true, error: false, input: {} },
+      { kind: 'tool', id: 'b', name: 'Run invoke_subagent', done: true, error: false, input: {} },
+      { kind: 'tool', id: 'c', name: 'invoke_subagent', done: true, error: false, input: {} },
+      { kind: 'tool', id: 'd', name: 'Bash', done: true, error: false, input: {} },
+    ] as never[]
+    expect(activityRunStatus(run).agents).toBe(3)
+  })
+})

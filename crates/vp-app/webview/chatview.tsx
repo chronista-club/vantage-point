@@ -55,6 +55,7 @@ import {
   type LaneChat,
   type Submission,
   type ToolItem,
+  AGENT_TOOL_NAMES,
   beginSubmission,
   canDequeuePending,
   classifyToolRun,
@@ -631,6 +632,12 @@ export function toolOneLiner(name: string, input: unknown): string | null {
       const s = str('description') ?? str('prompt')
       return s ? firstLine(s) : null
     }
+    case 'invoke_subagent':
+    case 'Run invoke_subagent': {
+      // agy の子の起動。Role（人間向けの役名）→ TypeName（種別）→ Prompt の先頭行
+      const s = str('Role') ?? str('TypeName') ?? str('Prompt')
+      return s ? firstLine(s) : null
+    }
     case 'Skill':
       return str('skill')
     case 'WebFetch':
@@ -715,7 +722,7 @@ export function activityRunStatus(run: ChatItem[], tailStreaming = false): Activ
   const tools = run.filter((r): r is ToolItem => r.kind === 'tool')
   const doneTools = tools.filter((t) => t.done).length
   const running = doneTools < tools.length || tailStreaming
-  const agents = tools.filter((t) => t.name === 'Agent').length
+  const agents = tools.filter((t) => AGENT_TOOL_NAMES.has(t.name)).length
   const anyError = tools.some((t) => t.error)
   let liner: string | null = null
   if (running) {

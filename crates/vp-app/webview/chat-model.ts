@@ -104,8 +104,23 @@ function formatDuration(ms: number): string {
 /** 進行中の subagent 1 件（会話の流れから独立した float 表示用）。 */
 export type RunningSubagent = { id: string; title: string; task?: SubagentTaskView }
 
-/** subagent を回す tool 名（現行 `Agent`、旧名 `Task`）。 */
-const AGENT_TOOL_NAMES = new Set(['Agent', 'Task'])
+/**
+ * subagent を回す tool 名。claude は現行 `Agent`、旧名 `Task`。agy は `invoke_subagent`
+ * （agent-chat-acp の翻訳は title を優先するので `Run invoke_subagent` で来る。title が無ければ name）。
+ */
+export const AGENT_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'Agent',
+  'Task',
+  'invoke_subagent',
+  'Run invoke_subagent',
+])
+
+/** input の文字列 field（空なら null）。 */
+function inputText(input: unknown, key: string): string | null {
+  if (input === null || typeof input !== 'object') return null
+  const v = (input as Record<string, unknown>)[key]
+  return typeof v === 'string' && v.trim() ? v : null
+}
 
 /** 終了の行がまだ来ていない subagent か（task 情報なし = Agent tool が返っていない）。 */
 function isOpenSubagent(it: ToolItem): boolean {
@@ -147,9 +162,13 @@ export function runningSubagents(items: ChatItem[], streaming: boolean): Running
       ? it.task.status === 'running' && (bg || (!it.done && streaming))
       : AGENT_TOOL_NAMES.has(it.name) && !it.done && streaming
     if (!running) continue
-    const input = it.input as { description?: unknown } | undefined
+    // 人間向けの名前: claude は input.description、agy は input.Role。無ければ子の説明 → 種別 → tool 名
     const title =
-      typeof input?.description === 'string' && input.description ? input.description : it.name
+      inputText(it.input, 'description') ??
+      inputText(it.input, 'Role') ??
+      (it.task?.description || null) ??
+      inputText(it.input, 'TypeName') ??
+      it.name
     out.push({ id: it.id, title, task: it.task })
   }
   return out
