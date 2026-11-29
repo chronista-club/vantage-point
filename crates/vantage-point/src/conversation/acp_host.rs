@@ -102,10 +102,14 @@ impl AcpEngine {
                 "opencode",
                 &[PathBuf::from("/opt/homebrew/bin/opencode")],
             ),
-            Self::Agy => crate::lane::session_store::resolve_cli(
-                "agy",
-                &[PathBuf::from("/opt/homebrew/bin/agy")],
-            ),
+            Self::Agy => {
+                #[cfg(windows)]
+                let known = std::env::var_os("LOCALAPPDATA")
+                    .map(|dir| PathBuf::from(dir).join("agy/bin/agy.exe"));
+                #[cfg(not(windows))]
+                let known = Some(PathBuf::from("/opt/homebrew/bin/agy"));
+                crate::lane::session_store::resolve_cli("agy", known.as_slice())
+            }
         }
     }
 

@@ -197,6 +197,51 @@ fn login_shell() -> (String, Vec<String>) {
     (program, vec!["--login".to_string(), "-i".to_string()])
 }
 
+/// Windows の Shell と移行済みの Console だけを標準 PowerShell で開く。
+#[cfg(windows)]
+fn windows_shell(agent: &str, env: &mut Vec<(String, String)>) -> (String, Vec<String>) {
+    use crate::conversation::{AcpEngine, EngineKind};
+    use crate::lane::session_store::resolve_cli;
+    use std::path::PathBuf;
+
+    let cli = match EngineKind::from_agent(agent) {
+        Some(EngineKind::Claude) => {
+            let known = dirs::home_dir().map(|home| home.join(".local/bin/claude.exe"));
+            Some(resolve_cli("claude", known.as_slice()))
+        }
+        Some(EngineKind::Codex) => Some(crate::lane::codex_session::codex_cli_path()),
+        Some(EngineKind::Agy) => Some(AcpEngine::Agy.cli_path()),
+        None if agent == "shell" => None,
+        _ => return login_shell(),
+    };
+    let windows = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let program = windows.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut args = vec!["-NoLogo".into(), "-NoProfile".into()];
+    if let Some(path) = cli.filter(|path| Path::new(path).is_absolute()) {
+        // The path is data. Never splice an install directory into PowerShell source.
+        env.push(("VP_CONSOLE_CLI".into(), path));
+        args.extend([
+            "-NoExit".into(),
+            "-Command".into(),
+            format!("Set-Alias -Name {agent} -Value $env:VP_CONSOLE_CLI"),
+        ]);
+    }
+    (program.to_string_lossy().into_owned(), args)
+}
+
+/// Keep the compact inline hook JSON in one native argv element on Windows PowerShell 5.1.
+/// Its spaces occur inside JSON strings, so JSON unicode escapes preserve their values.
+#[cfg(windows)]
+fn windows_claude_settings_arg(settings: &str) -> String {
+    if settings == WIRE_HOOKS {
+        settings.replace(' ', r"\u0020").replace('"', r#"\""#)
+    } else {
+        settings.to_owned()
+    }
+}
+
 /// CC session id として安全な形式か（英数 + ハイフンのみ）。
 ///
 /// `--resume '<id>'` の single-quote 埋め込みが shell injection にならないための防壁。
@@ -298,7 +343,12 @@ fn claude_command(
         .into_iter()
         .map(|(flag, value)| format!("{flag} {value} "))
         .collect();
-    let fresh_cmd = format!("claude {}--settings '{}'", flags, settings_arg);
+    let settings_word = if cfg!(windows) {
+        "$env:VP_CLAUDE_SETTINGS".to_owned()
+    } else {
+        format!("'{settings_arg}'")
+    };
+    let fresh_cmd = format!("claude {flags}--settings {settings_word}");
     // `|| vp lane resume-failed '<x>' ||` の 3 連 chain: resume-failed は「記録して常に
     // exit 1」の中継専用コマンドで、失敗を伝播させて次の fresh fallback へ繋ぐ。
     // shell group `{ …; }` を使わないのは fish 互換のため（slot の shell は user の login shell）。
@@ -308,10 +358,15 @@ fn claude_command(
     // 「cwd の最新」は VP の帳簿の外で、sub 側では既に dashboard 罠として使っていな
     // かった（= 同じ罠を起点 lane にだけ許していた非対称でもあった）。
     match resume_id.filter(|id| is_safe_session_id(id)) {
-        Some(id) => format!(
-            "claude {}--resume '{}' --settings '{}' || vp lane resume-failed '{}' || {}",
-            flags, id, settings_arg, id, fresh_cmd
-        ),
+        Some(id) => {
+            let resume = format!("claude {flags}--resume '{id}' --settings {settings_word}");
+            let report = format!("vp lane resume-failed '{id}'");
+            if cfg!(windows) {
+                format!("{resume}; if (-not $?) {{ {report}; {fresh_cmd} }}")
+            } else {
+                format!("{resume} || {report} || {fresh_cmd}")
+            }
+        }
         None => fresh_cmd,
     }
 }
@@ -320,7 +375,19 @@ fn claude_command(
 /// marker は Codex コマンドだけに限定し、終了後の shell へ残さない。
 /// resume 失敗時は shell に戻る。新規会話への自動 fallback で元 ID を失わない。
 fn codex_command(resume_id: Option<&str>, shell: &str) -> String {
-    let command = match resume_id.filter(|id| crate::lane::codex_session::is_valid_thread_id(id)) {
+    let resume_id = resume_id.filter(|id| crate::lane::codex_session::is_valid_thread_id(id));
+    #[cfg(windows)]
+    if Path::new(shell).ends_with("powershell.exe") {
+        let invocation = match resume_id {
+            Some(id) => format!("codex resume --no-daemon '{id}'"),
+            None => "codex --no-daemon".into(),
+        };
+        // TOML literal strings survive Windows PowerShell 5.1 native argument passing.
+        return format!(
+            r#"& {{ $previous = $env:VP_HOOK_ENGINE; try {{ $env:VP_HOOK_ENGINE = 'codex'; {invocation} -c "tui.notifications=['agent-turn-complete']" -c "tui.notification_method='osc9'" -c "tui.notification_condition='always'" }} finally {{ $env:VP_HOOK_ENGINE = $previous }} }}"#
+        );
+    }
+    let command = match resume_id {
         Some(id) => format!("VP_HOOK_ENGINE=codex codex resume --no-daemon '{}'", id),
         None => "VP_HOOK_ENGINE=codex codex --no-daemon".to_string(),
     };
@@ -401,7 +468,8 @@ fn muse_command(resume_id: Option<&str>, model: Option<&str>) -> String {
 /// - `None`: `agy`（新規会話）
 fn agy_command(resume_id: Option<&str>) -> String {
     match resume_id.filter(|id| is_safe_session_id(id)) {
-        Some(id) => format!("agy --conversation '{}' || agy", id),
+        Some(id) if cfg!(windows) => format!("agy --conversation '{id}'; if (-not $?) {{ agy }}"),
+        Some(id) => format!("agy --conversation '{id}' || agy"),
         None => "agy".to_string(),
     }
 }
@@ -497,8 +565,6 @@ pub fn build_agent_command_for_session(
         }
     }
 
-    let (program, args) = login_shell();
-
     // doc 39 P1 → doc 40: resume id / 会話 id は **session registry の entry**（SSOT、doc 40 §5）。
     // 既定（`session=None`）で化身するのは root session（lane の人格）で、doc 46 P5 の producer
     // だけが非 root を名指しする。registry file 不在 = root=1 の N=1 特殊ケースで従来互換。
@@ -525,6 +591,10 @@ pub fn build_agent_command_for_session(
     // doc 46 P5 の producer）が この 1 箇所を通るため、engine 追従の修正点はここ一つで足りる。
     // entry 不在（registry 破損 / 指定 key が実在しない）は防御的に `agent_name` へ fallback。
     let effective_agent = entry.map(|s| s.agent.as_str()).unwrap_or(agent_name);
+    #[cfg(not(windows))]
+    let (program, args) = login_shell();
+    #[cfg(windows)]
+    let (program, args) = windows_shell(effective_agent, &mut env);
 
     // agent 名 → engine の対応表は EngineKind が SSOT（stringly 比較をここに散らさない）。
     // 選択鍵は effective_agent（= その session の engine、doc 39 P4-A）— lane 固定の agent_name
@@ -553,7 +623,15 @@ pub fn build_agent_command_for_session(
             // 起点 lane × id 無しに存在したため「Reset 直後（id を捨てた）」と「初回（まだ
             // id が無い）」を区別する 1 bit（`fresh`）が要っていた。`--continue` 退役で
             // 両者は同じ「VP が会話を知らない」に畳まれ、呼び手の 1 bit が消える。
-            let cmd = claude_command(resume_id.as_deref(), &settings, &wire_hooks_settings_arg());
+            let settings_arg = wire_hooks_settings_arg();
+            #[cfg(windows)]
+            // Windows PowerShell 5.1 strips unescaped double quotes in native argv.
+            // Paths contain no double quotes. The inline JSON fallback needs to keep them.
+            env.push((
+                "VP_CLAUDE_SETTINGS".into(),
+                windows_claude_settings_arg(&settings_arg),
+            ));
+            let cmd = claude_command(resume_id.as_deref(), &settings, &settings_arg);
             Some(format!("{}\r", cmd))
         }
         Some(crate::conversation::EngineKind::Codex) => {
@@ -816,6 +894,101 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_powershell_passes_claude_settings_as_one_native_argument() {
+        let (shell, _) = windows_shell("shell", &mut Vec::new());
+        // git's config round-trip exercises a native Windows argv parser.
+        for value in [WIRE_HOOKS, r"C:\a b\someone's settings.json"] {
+            let output = std::process::Command::new(&shell)
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    "git -c ('vp.probe=' + $env:VP_CLAUDE_SETTINGS) config --get vp.probe",
+                ])
+                .env("VP_CLAUDE_SETTINGS", windows_claude_settings_arg(value))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let actual = String::from_utf8(output.stdout).unwrap();
+            if value == WIRE_HOOKS {
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(actual.trim()).unwrap(),
+                    serde_json::from_str::<serde_json::Value>(value).unwrap()
+                );
+            } else {
+                assert_eq!(actual.trim_end(), value);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shell_and_primary_consoles_start_in_powershell() {
+        let _state = crate::test_env::state_dir();
+        for engine in ["shell", "claude", "codex", "agy"] {
+            let cmd = build_agent_command(engine, &LaneAddress::root(engine), Path::new("/tmp"));
+            assert!(
+                cmd.program.to_ascii_lowercase().ends_with("powershell.exe"),
+                "{engine}: {}",
+                cmd.program
+            );
+        }
+    }
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires installed Claude, Codex and agy CLIs"]
+    async fn windows_real_primary_console_launch() {
+        let state = crate::test_env::state_dir_async().await;
+        for engine in ["claude", "codex", "agy"] {
+            let cmd = build_agent_command(
+                engine,
+                &LaneAddress::root(&format!("vptest-windows-{engine}")),
+                state.path(),
+            );
+            let (mut slot, mut rx) = spawn_agent(&cmd, 120, 36).unwrap();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(35);
+            let mut terminal = crate::terminal::TerminalState::new(120, 36);
+            let mut screen = String::new();
+            let markers: &[&str] = match engine {
+                "claude" => &[
+                    "accessing workspace:",
+                    "do you trust",
+                    "welcome to claude code",
+                ],
+                "codex" => &["openai codex", "trust the contents", "sign in with chatgpt"],
+                _ => &[
+                    "antigravity cli",
+                    "sign in with google",
+                    "welcome to antigravity",
+                ],
+            };
+            loop {
+                let Ok(Ok(bytes)) = tokio::time::timeout_at(deadline, rx.recv()).await else {
+                    panic!("{engine} TUI did not appear:\n{screen}");
+                };
+                terminal.feed_bytes(&bytes);
+                screen = terminal
+                    .snapshot()
+                    .cells
+                    .iter()
+                    .map(|row| row.iter().map(|cell| cell.ch).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .to_lowercase();
+                if let Some(marker) = markers.iter().find(|marker| screen.contains(**marker)) {
+                    eprintln!("{engine}: TUI rendered ({marker})");
+                    break;
+                }
+            }
+            slot.write(b"\x03").unwrap();
+        }
+    }
+
     /// slot の shell は login shell、 cwd は repo dir（旧 install-root ダンスの廃止を固定）。
     #[test]
     fn build_stand_command_floor_is_login_shell_at_repo_dir() {
@@ -951,7 +1124,9 @@ mod tests {
         );
         let input = cmd.initial_input.expect("codex は initial_input あり");
         assert!(
-            input.contains("VP_HOOK_ENGINE=codex codex") && !input.contains("claude"),
+            input.contains("codex ")
+                && input.contains("VP_HOOK_ENGINE")
+                && !input.contains("claude"),
             "engine は #2 の agent（root の claude ではない）: {input}"
         );
         assert!(
@@ -1047,7 +1222,12 @@ mod tests {
             .expect("conversation は initial_input あり");
         assert!(input.starts_with("claude"), "claude 起動 command: {input}");
         assert!(
-            input.contains("--settings '") && input.contains("wire-hooks.json"),
+            input.contains("--settings ")
+                && (input.contains("wire-hooks.json")
+                    || cmd
+                        .env
+                        .iter()
+                        .any(|(k, v)| k == "VP_CLAUDE_SETTINGS" && v.ends_with("wire-hooks.json"))),
             "wire hook は settings file 経由で同梱: {input}"
         );
         assert!(input.ends_with('\r'), "Enter (CR) で submit: {input:?}");
@@ -1081,7 +1261,7 @@ mod tests {
         let resume = claude_command(Some("abc-123"), &Default::default(), WIRE_HOOKS);
         assert!(resume.contains("--resume 'abc-123'"), "{resume}");
         assert!(
-            resume.contains("||"),
+            resume.contains(if cfg!(windows) { "if (-not $?)" } else { "||" }),
             "session 消失時の fresh fallback: {resume}"
         );
         // F4 観測装置: fallback 進入は無音にしない（解剖 memory cc-session-pointer-self-destruction）
@@ -1144,7 +1324,11 @@ mod tests {
         );
         assert_eq!(
             only_effort,
-            format!("claude --effort max --settings '{WIRE_HOOKS}'")
+            if cfg!(windows) {
+                "claude --effort max --settings $env:VP_CLAUDE_SETTINGS".to_owned()
+            } else {
+                format!("claude --effort max --settings '{WIRE_HOOKS}'")
+            }
         );
         let bad = claude_command(
             None,
@@ -1167,7 +1351,11 @@ mod tests {
         let fresh = claude_command(None, &model("sonnet"), WIRE_HOOKS);
         assert_eq!(
             fresh,
-            format!("claude --model sonnet --settings '{WIRE_HOOKS}'"),
+            if cfg!(windows) {
+                "claude --model sonnet --settings $env:VP_CLAUDE_SETTINGS".to_owned()
+            } else {
+                format!("claude --model sonnet --settings '{WIRE_HOOKS}'")
+            },
             "fresh は --model 付き単一 claude: {fresh}"
         );
 
@@ -1297,7 +1485,12 @@ mod tests {
     fn agy_command_variants() {
         let resume = agy_command(Some("29fa9ed4-cd23-429f-9a63-a5d490b0d9b3"));
         assert_eq!(
-            resume, "agy --conversation '29fa9ed4-cd23-429f-9a63-a5d490b0d9b3' || agy",
+            resume,
+            if cfg!(windows) {
+                "agy --conversation '29fa9ed4-cd23-429f-9a63-a5d490b0d9b3'; if (-not $?) { agy }"
+            } else {
+                "agy --conversation '29fa9ed4-cd23-429f-9a63-a5d490b0d9b3' || agy"
+            },
             "id 有りは指名 resume + 素の agy fallback: {resume}"
         );
         assert_eq!(agy_command(None), "agy");
@@ -1326,7 +1519,13 @@ mod tests {
         let resumed = build_agent_command("agy", &addr, Path::new("/tmp"));
         assert_eq!(
             resumed.initial_input.as_deref(),
-            Some("agy --conversation '29fa9ed4-cd23-429f-9a63-a5d490b0d9b3' || agy\r")
+            Some(
+                format!(
+                    "{}\r",
+                    agy_command(Some("29fa9ed4-cd23-429f-9a63-a5d490b0d9b3"))
+                )
+                .as_str()
+            )
         );
     }
 
@@ -1370,7 +1569,9 @@ mod tests {
         let cmd = build_agent_command("claude", &addr, Path::new("/tmp"));
         let input = cmd.initial_input.expect("codex root は initial_input あり");
         assert!(
-            input.contains("VP_HOOK_ENGINE=codex codex") && !input.contains("claude"),
+            input.contains("codex ")
+                && input.contains("VP_HOOK_ENGINE")
+                && !input.contains("claude"),
             "root が codex なら slot は codex 起動（lane agent=conversation に引きずられない）: {input}"
         );
     }
@@ -1422,6 +1623,12 @@ mod tests {
         // 注入行が inline JSON より短いこと（本来の目的）
         let line = claude_command(Some("abc-123"), &Default::default(), &arg);
         let inline = claude_command(Some("abc-123"), &Default::default(), WIRE_HOOKS);
+        #[cfg(windows)]
+        assert_eq!(
+            line, inline,
+            "Windows passes settings through the environment"
+        );
+        #[cfg(not(windows))]
         assert!(
             !line.contains("hook-check") && line.len() < inline.len(),
             "{} vs {}",
