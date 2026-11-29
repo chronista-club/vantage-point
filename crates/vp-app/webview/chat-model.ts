@@ -130,9 +130,9 @@ function isOpenSubagent(it: ToolItem): boolean {
 /**
  * 開いたままの subagent を全部「中断」にする（純 mutation）。
  *
- * subagent は親 claude プロセスの中で動くので、プロセスをまたいで生き残れない。親が死ぬと
+ * claude の subagent は親 claude プロセスの中で動くので、プロセスをまたいで生き残れない。親が死ぬと
  * `task_notification`（終了の行）も tool_call_update も来ないまま止まるため、区切りの事実を
- * 見た側で閉じる。呼ぶのは 4 か所（doc 57 §7）:
+ * 見た側で閉じる（agy の子も同じ区切りで閉じる — 終了の行は agent-chat-acp が子の transcript から作る）。呼ぶのは 4 か所（doc 57 §7）:
  * - `engine_exited`: 親プロセスの stdout が閉じた = 中の subagent も全部死んだ
  * - replay の `user_message`: 結果の無い Agent の後に次の人間の発話 = その turn は切れている
  * - 停止を押した turn の `turn_completed`: 止めた turn の子は Dock から外す（agy の host は中断で子を

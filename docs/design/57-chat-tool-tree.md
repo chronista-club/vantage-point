@@ -205,17 +205,26 @@ card の見出しに枝分かれの印（`ph:tree-structure`）を付けて suba
 
 - **tool 自体が失敗**（`is_error`）: background でも `failed`。子は起動していないか死んでいる
 - **foreground の Agent が返った**: `completed`（失敗なら `failed`）。子の仕事は Agent の結果として
-  返っている。`task_notification` が来ない・遅れると、float からは `streaming` で消えても ToolRow を
+  返っている。`task_notification` が来ない・遅れると、float からは tool が返る（または `streaming` が終わる）と消えても ToolRow を
   開くと `task · running` が残っていた
 - background の Agent が返った: 触らない（tool は起動を告げて即返るだけ）
 
 ### 7.3 agy の子 — 結果に子の transcript が無い（2026-11-29）
 
 agy の `invoke_subagent` は agent-chat-acp が親の turn を跨いで子の `transcript.jsonl` を追い、
-`subagent_task` に写す。agy 1.5.19 / 1.5.20 の実機は起動の `tool_call_update` に `content` を載せず、
+`subagent_task` に写す。agy 1.5.20 の実機（2026-11-29 に wire を採取）は起動の `tool_call_update` に `content` を載せず、
 子の transcript の場所が分からないまま float に `running` が残り続けていた。子の場所は親自身の
 transcript（`~/.gemini/antigravity-cli/brain/<親の sessionId>/.system_generated/logs/transcript.jsonl`）の
 起動の結果の行にあるので、agent-chat-acp（`subagent::SubagentFollower`）がそこから解決する。親の transcript に
 子からの配送（`sender=<子の会話 id>`）が現れたら、子を読み切って `completed` で閉じる。
 解決は期限つき（既定 10 秒）で、過ぎたら `failed` で閉じる。これは「時間で消さない」の例外ではない —
 期限が掛かるのは「子の場所を探す」間だけで、子を追い始めた後の長い作業には掛からない
+
+- 親の transcript には ACP の toolCallId が載らない。起動の行は、直前の `PLANNER_RESPONSE` の
+  `tool_calls` と同じ順に並ぶ結果の行なので、その呼び出しの Role / TypeName で解決待ちと結ぶ。
+  起動の行と ACP の update はどちらが先に届いてもよい（先に読んだ行は控え、60 秒で忘れる）。
+  期限で閉じた呼び出しは 60 秒の間「墓標」として残し、遅れて来た自分の行を受け止める（同じ役名の
+  次の呼び出しに結ばない）
+- **配送は「完了」とは限らない。** agy の案内は「完了した時、**または指示が要る時**にメッセージを送る」。
+  指示を仰ぐ配送でも子を `completed` で閉じ、以後その子の動きは表示しない（子の transcript で
+  `send_message` の結果を完了とみなす従来の扱いと同じ割り切り）
