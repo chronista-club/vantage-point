@@ -10,6 +10,11 @@
  * - **actions**: `replayMotion` — dataset に 1 回分の印を書き、時間が来たら消す。見た目は全部 CSS
  *   （main_area.rs / 各 component の CSS 定数）が持つ
  *
+ * ## 数値の出典
+ *
+ * keyframe の数値・長さ（dive / unstow / prism flip / hinge / deck / カメラ 400ms）は lead の handoff の
+ * task text に従う。spec memory の本文とは一部違うが、handoff が後から決めた値を正とする。
+ *
  * ## 守る規律（doc 49 R1 / compositor hit-test）
  *
  * - DOM を reparent しない・pane の大きさを変えない。ここが触るのは `data-*` 属性だけで、

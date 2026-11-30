@@ -316,6 +316,12 @@ describe("② Origami Hinge — peek の開閉を立体に起こす", () => {
 		expect(SHELL_RAIL_CSS).toMatch(/\[data-expanded="true"\]\{[^}]*animation:vp-peek-hinge/);
 	});
 
+	it("⚠️ drag の状態で hinge を打ち消さない（animation:none が外れた瞬間に頭から鳴り直し、peek が消えて戻る）", () => {
+		// 左右どちらの境界を掴んでも body.shell-resizing が付く（shell-layout.ts）。1 回きりの hinge を
+		// drag の間だけ none にすると、離した瞬間に animation-name が戻って再生が始まる
+		expect(SHELL_RAIL_CSS).not.toMatch(/(?:shell-resizing|data-resizing)[^{]*\{[^}]*animation\s*:\s*none/);
+	});
+
 	it("⚠️ 静止した要素に perspective / transform を置かない（keyframe の中だけ）", () => {
 		const outsideKeyframes = SHELL_RAIL_CSS.replace(/@keyframes[^{]*\{(?:[^{}]*\{[^}]*\})*[^}]*\}/g, "");
 		expect(outsideKeyframes).not.toMatch(/(?:^|[{;\s])(?:perspective|transform)\s*:/);

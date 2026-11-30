@@ -8,7 +8,10 @@ import { createGearModel } from "./midi-gear-scene";
 import type { MidiUseStatus } from "./midi-use";
 import { type CameraPose, glideStep, prefersReducedMotion, samePose } from "./spatial-motion";
 
-/** ⑤ 選択の切替・「表示を整える」でカメラが新しい構図へ滑る時間（spec mem_1ChYVN1uqfTbkG5DyUgTSx）。 */
+/**
+ * ⑤ 選択の切替・「表示を整える」でカメラが新しい構図へ滑る時間。lead の handoff の task text の 400ms に
+ * 従う（spec memory mem_1ChYVN1uqfTbkG5DyUgTSx の本文は 420ms — handoff が後で決めた値を正とする）。
+ */
 const CAMERA_GLIDE_MS = 400;
 
 /** Static scenes only render on demand. Hiding cancels even an already queued frame. */
@@ -91,7 +94,7 @@ export function createMidiDeviceView(onSelect: (id: string) => void): MidiDevice
 	// 従来どおり即時 — 最初の表示が遠くから飛んでくる違和感を出さない
 	let glideNext = false;
 	let hasFitted = false;
-	let flight: { from: CameraPose; to: CameraPose; start: number } | undefined;
+	let flight: { from: CameraPose; to: CameraPose; start: number; minDistance: number; maxDistance: number } | undefined;
 	let disposed = false;
 	let loading = false;
 	let failed = false;
@@ -151,18 +154,36 @@ export function createMidiDeviceView(onSelect: (id: string) => void): MidiDevice
 			const startDistance = Math.hypot(from.position.x - from.target.x, from.position.y - from.target.y, from.position.z - from.target.z);
 			camera.far = Math.max(camera.far, startDistance * 20);
 			camera.updateProjectionMatrix();
-			flight = { from, to, start: performance.now() };
+			flight = {
+				from, to, start: performance.now(),
+				minDistance: controls?.minDistance ?? 0,
+				maxDistance: controls?.maxDistance ?? Number.POSITIVE_INFINITY,
+			};
+			// 補間中は出発点の遠さも距離の範囲に含める — 途中で user が掴んだ時、OrbitControls が新しい構図の
+			// 範囲（終点の 0.25〜3 倍）へ距離を引き戻して跳ばないように。着地で終点の範囲に戻す
+			if (controls) {
+				controls.minDistance = Math.min(controls.minDistance, startDistance);
+				controls.maxDistance = Math.max(controls.maxDistance, startDistance);
+			}
 			applyPose(from);
 		}
 		hasFitted = true;
 		fitNeeded = false;
 	};
-	/** 補間の 1 コマを当てる。着地したら OrbitControls を終点に同期し、補間を終える。 */
+	/**
+	 * 補間の 1 コマを当てる。着地したら距離の範囲を終点のものに戻し、OrbitControls を終点に同期して終える。
+	 * 途中のコマで `controls.update()` を呼ばないのは、update が距離・極角の制約で位置を補正し、補間の
+	 * 軌道を曲げるため（位置は glideStep の値をそのまま当て、OrbitControls は着地で 1 回だけ追いつかせる）。
+	 */
 	const stepFlight = () => {
 		if (!flight) return;
 		const step = glideStep(flight.from, flight.to, performance.now() - flight.start, CAMERA_GLIDE_MS);
 		applyPose(step);
 		if (step.done) {
+			if (controls) {
+				controls.minDistance = flight.minDistance;
+				controls.maxDistance = flight.maxDistance;
+			}
 			flight = undefined;
 			controls?.update();
 		}
@@ -183,7 +204,8 @@ export function createMidiDeviceView(onSelect: (id: string) => void): MidiDevice
 				controls.maxPolarAngle = Math.PI * 0.48;
 				controls.minPolarAngle = Math.PI * 0.08;
 				controls.addEventListener("change", queue.invalidate);
-				// user が掴んだら補間をやめる（指の操作と自動の動きを取り合わない）
+				// user が掴んだら補間をやめる（指の操作と自動の動きを取り合わない）。広げた距離の範囲は次の fit まで
+				// そのまま — 戻すと掴んだ位置が範囲の外になり、OrbitControls が引き戻して跳ぶ
 				controls.addEventListener("start", () => { flight = undefined; });
 			} catch {
 				failed = true;

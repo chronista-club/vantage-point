@@ -251,7 +251,8 @@ export function _resetForTest(): void {
 
 /**
  * `data-arrive` を消すまでの時間。animation は 1 回きりなので印が残っても再生はされず、消すのは
- * 次の回に頭から鳴らし直すため — `--frame-transition-ms`（既定 220ms）を伸ばしても途中で切れない長さにする。
+ * 次の回に頭から鳴らし直すため。depth は `--frame-transition-ms` の 1.3 倍で鳴るので、token（既定 220ms、
+ * 今は Editor の field に無い）を約 1150ms まで伸ばしても途中で切れない。
  */
 const ARRIVE_CLEAR_MS = 1500;
 
@@ -297,7 +298,11 @@ function renderAppPanes(root: ParentNode, resolved: ResolvedMap): void {
 		el.style.visibility = visible ? "visible" : "hidden";
 		el.style.zIndex = p.floating ? String(100 + Math.round(p.attention * 100)) : "0";
 		el.classList.toggle("active", id === primary);
-		// ① 訪問の出発点を奥へ退かせる印。見た目（transform）は CSS（main_area.rs）が持ち、上の
+		// ① 訪問の出発点を奥へ退かせる印。⚠️ spec memory の「訪問中も背面にうっすら見せる」
+		// （visibility:visible + opacity .32 + blur）は採らない — 見える pane は compositor の scroll hit-test に
+		// 残り（上の 2026-07-24 の根治を戻すことになる）、背面の xterm を毎 frame blur で合成し続ける。
+		// handoff の task text も「既存の投影を 1 件も壊さない形で」なので、退いた深さは戻る時の keyframe に使う。
+		// 見た目（transform）は CSS（main_area.rs）が持ち、上の
 		// hit-test の投影（visibility / pointer-events）はそのまま — 退いた pane は見えも触れもしない。
 		// この印は次の「現れた瞬間」に読まれ、✕ で出発点へ帰る時に退いた深さから戻る keyframe（depth）を選ぶ
 		if (!visible && id === pushedId && id !== primary) el.dataset.depthPushed = "true";

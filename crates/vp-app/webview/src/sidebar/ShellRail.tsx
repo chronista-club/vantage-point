@@ -151,9 +151,9 @@ export const SHELL_RAIL_CSS = `
 @keyframes vp-peek-hinge{
   from{opacity:0;transform:perspective(900px) rotateY(calc(var(--vp-rail-hinge-deg) * -1)) translateZ(-8px);}
   to{opacity:1;transform:perspective(900px) rotateY(0deg) translateZ(0);}}
-/* 境界の drag 中（creo-ui の data-resizing = body.shell-resizing）は peek を動かさない */
-#sidebar-root [data-region="leftEdge"] > [data-expanded][data-resizing="true"],
-body.shell-resizing #sidebar-root [data-region="leftEdge"] > [data-expanded]{animation:none !important;}
+/* ⚠️ 境界の drag 中（body.shell-resizing / data-resizing）に hinge を animation:none で止めない — 1 回きりの
+   keyframe は、none が外れた瞬間に頭から鳴り直す（左右どちらの境界を離しても peek が消えて戻る）。
+   hinge は data-expanded が true になった時だけ鳴り、width の transition とは独立なので drag と干渉しない。 */
 /* 3 相 Depth-Deck: 選んだ rail の peek（section[data-peek]）が奥から手前へせり出す。下の rail へ移る時は
    下から、上の rail へ戻る時は上から。machine 帯（peek の最下端の footer）は section でないので動かない。 */
 #sidebar-root [data-region="leftEdge"][data-deck-dir="down"] > [data-expanded="true"] > [data-peek]:not([hidden]){

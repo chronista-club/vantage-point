@@ -324,6 +324,8 @@ body.rsb-open #right-sidebar{display:flex;}
    - stage: 訪問先など、浅い所（-28px）から
    - depth: ✕ で戻る訪問の出発点。訪問中は data-depth-pushed で「奥へ退いた」扱いになっていて、
      退いた深さ（--vp-scene-depth-z）と傾き（--vp-scene-tilt-deg）から戻る
+   settings の場面（#app-shell[data-scene="settings"]）で作業面を退かせる形は入れない — 静止中も傾けて
+   おく必要があり、上の containing block の罠と xterm の文字の滲みを常時抱えるため。
    hit-test の投影（visibility / pointer-events / 全面サイズ）は app-panes.ts のまま変えない —
    ここで動かすのは transform だけで、layout を動かさないので xterm の fit は走らない。 */
 .pane[data-arrive]{animation:vp-pane-arrive var(--frame-transition-ms) var(--frame-transition-easing);}
@@ -374,7 +376,9 @@ body.rsb-open #right-sidebar{display:flex;}
   outline:1px solid var(--color-border,#2a3040);outline-offset:-1px;}
 /* 要件 3: フォーカスが**視認できる**。内側 ring なので幅を食わず、区切り線とも干渉しない。 */
 /* ③ 注目 pane の Elevation: 隣より一段手前に浮く（外側の影）。z-index は resizer（20）と浮いた board
-   （30）より下 — 境界の取っ手を覆わない。 */
+   （30）より下 — 境界の取っ手を覆わない。spec memory の translateZ(4px) は採らない — 静止中の transform は
+   pane 内の fixed popup の containing block になる（:root の 3D token の注記）。focus していない pane を
+   沈める演出も入れない — 並べた console を読み比べる時に、読んでいる側の文字が暗くなるため。 */
 #lane-panes > .pane-focused{z-index:2;
   box-shadow:inset 0 0 0 1px var(--sb-conn-auto,#22E0FF),0 10px 28px rgba(0,0,0,.42);}
 /* ③ lead ⇄ sub の Fractal Dive（lane-panes.ts の setActiveLane が data-dive を 1 回付ける）。
