@@ -39,6 +39,7 @@
 
 import { readPaneStowState, type PaneStowState } from "./pane-stow-state";
 import { repoOfAddress, subNameOfAddress } from "./lane-address";
+import { diveDirection, replayMotion } from "./spatial-motion";
 import {
 	type Layout,
 	resolve,
@@ -268,6 +269,12 @@ export function stowedIds(layout: Layout): string[] {
 		.flatMap((c) => c.panes)
 		.filter((id) => (layout.attention[id] ?? 0) <= 0);
 }
+
+/**
+ * ③ の 1 回きりの印（`data-dive` / `data-unstowing`）を消すまでの時間。keyframe（200〜220ms）より
+ * 長くとる — 印は animation の再生には要らず、消すのは次の回に頭から鳴らし直すため。
+ */
+const MOTION_CLEAR_MS = 260;
 
 /** 要件 3: フォーカスの視認 ring（CSS は main_area.rs `#lane-panes > .pane-focused`） */
 export const CLASS_FOCUSED = "pane-focused";
@@ -807,6 +814,10 @@ export function installLanePanes(deps: LanePanesDeps): LanePanesController {
 			}
 			dynDisposers.clear();
 			pendingFocus = null; // 保留は旧 lane の意図 — 新 lane は applyConsoleMode が当て直す
+			// ③ lead ⇄ sub の Fractal Dive。印を付けるのは器（#lane-panes）だけで、子の pane の親子と
+			// 配置は動かさない（R1）。見た目は main_area.rs の keyframe
+			const dive = diveDirection(activeLane, lane, (a) => subNameOfAddress(a) !== null);
+			if (dive) replayMotion(deps.container, "dive", dive, MOTION_CLEAR_MS);
 			activeLane = lane;
 			revealSidebarSelection();
 			lastStowedPush.delete(lane); // rail は lane 切替で空にする — 流し直す
@@ -837,6 +848,9 @@ export function installLanePanes(deps: LanePanesDeps): LanePanesController {
 			layoutEngine.settle(scope, "human");
 			focusById.set(activeLane, paneId); // 戻した pane に視線を移す
 			render();
+			// ③ 右端の rail から回り込んで開く（render の後 — 動的 host はここで生えている）
+			const host = deps.hostOf(paneId);
+			if (host) replayMotion(host, "unstowing", "true", MOTION_CLEAR_MS);
 			persistStow();
 		},
 		focusPane(paneId, reveal = true) {

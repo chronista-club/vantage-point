@@ -46,6 +46,7 @@ import {
 //  依存は lane-panes → LaneHeader の片方向になった）
 import { COMPONENT_ICON } from './icons/component'
 import { copyText } from './clipboard'
+import { createFlip } from './src/sidebar/flip-signal'
 
 // ---------------------------------------------------------------------------
 // 純関数（vitest 対象）
@@ -235,12 +236,15 @@ export function mountLaneHeader(mount: HTMLElement, vpConsole: VpConsole): LaneH
     if (d?.lane && d.lane === ctx()?.addr) setSummary(vpConsole.headerState(d.lane))
   })
 
-  const Header = () => (
+  const Header = () => {
+    // ④ lane が替わった瞬間だけ lane chip を 1 回 prism flip させる（最初の lane では回さない）
+    const laneFlipping = createFlip(() => ctx()?.addr ?? null)
+    return (
     <div class={["eh-root", { 'eh-empty': !ctx() }]} >
       <Show when={ctx()}>
         {(c) => (
           <>
-            <span class="eh-chip eh-lane" title={c().addr}>
+            <span class={["eh-chip eh-lane", { 'is-flipping': laneFlipping() }]} title={c().addr}>
               <CreoIcon name={COMPONENT_ICON.claude.default} size={13} />
               {c().name ?? laneShortName(c().addr)}
             </span>
@@ -363,7 +367,8 @@ export function mountLaneHeader(mount: HTMLElement, vpConsole: VpConsole): LaneH
         )}
       </Show>
     </div>
-  )
+    )
+  }
 
   render(() => <Header />, mount)
 
@@ -410,6 +415,13 @@ export const LANE_HEADER_CSS = `
 #lane-header button.eh-chip:hover{ background:var(--color-surface-bg-emphasis); color:var(--color-text-primary); }
 #lane-header .eh-chip.copied{ border-color:var(--color-brand-primary); color:var(--color-text-primary); }
 #lane-header .eh-lane{ color:var(--color-text-primary); border-color:transparent; padding-left:0; font-weight:500; }
+/* ④ lane が替わった瞬間の 3D Prism Flip（flip-signal.ts）。名簿の状態バッジと同じ回転を横長の chip 用に浅く */
+#lane-header .eh-lane.is-flipping{ animation:eh-lane-prism-flip 460ms cubic-bezier(.34,1.56,.64,1); }
+@keyframes eh-lane-prism-flip{
+  0%{ transform:perspective(240px) rotateX(0deg) scale(1); }
+  45%{ transform:perspective(240px) rotateX(180deg) scale(1.06); }
+  100%{ transform:perspective(240px) rotateX(360deg) scale(1); } }
+@media (prefers-reduced-motion:reduce){ #lane-header .eh-lane.is-flipping{ animation:none; } }
 #lane-header .eh-cwd, #lane-header .eh-session{
   font-family:var(--vp-font-mono),var(--typography-family-mono); font-size:10.5px; }
 /* Root picker は Portal で header の clipping から出し、popup 自身を CSS の基点にする。 */

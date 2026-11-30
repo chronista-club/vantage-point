@@ -25,6 +25,7 @@ import { build } from "esbuild";
 import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, dispatchDom } from '../../test-utils/solid'
 import { Window } from "happy-dom";
 import { fileURLToPath } from "node:url";
+import { SHELL_RAIL_CSS } from "./ShellRail";
 
 type Probe = Window & {
 	clicked: string[];
@@ -269,5 +270,60 @@ describe("drag 中は peek の幅の transition を止める（creo-ui の resiz
 			style: { getPropertyValue(n: string): string };
 		};
 		expect(root.style.getPropertyValue("--cu-rail-peek-width")).toContain("--vp-peek-w");
+	});
+});
+
+describe("② 3 相 Depth-Deck — rail を移る向き（data-deck-dir、spec mem_1ChYVN1uqfTbkG5DyUgTSx）", () => {
+	const region = (win: Probe) =>
+		win.document.querySelector('[data-region="leftEdge"]')!;
+
+	it("最初の表示では向きを持たない（mount 時に deck を鳴らさない）", () => {
+		const win = fixture();
+		expect(region(win).getAttribute("data-deck-dir")).toBeNull();
+	});
+
+	it("order の大きい rail へ移ると down、小さい rail へ戻ると up", () => {
+		const win = fixture();
+		callDom(win, () => win.setPath("/settings"));
+		expect(region(win).getAttribute("data-deck-dir")).toBe("down");
+		callDom(win, () => win.setPath("/actions"));
+		expect(region(win).getAttribute("data-deck-dir")).toBe("up");
+		// 同じ rail の中の移動（sub route）では向きを変えない
+		callDom(win, () => win.setPath("/actions/x"));
+		expect(region(win).getAttribute("data-deck-dir")).toBe("up");
+	});
+
+	it("⚠️ 向きは region に書くだけ — DOM 契約（leftEdge 直下に nav と peek）は変えない", () => {
+		const win = fixture();
+		callDom(win, () => win.setPath("/settings"));
+		const root = win.document.querySelector("#sidebar-root > [data-region=\"leftEdge\"]");
+		expect(root).not.toBeNull();
+		expect(root!.querySelector(':scope > nav[aria-label="Rail"]')).not.toBeNull();
+		expect(root!.querySelector(":scope > [data-expanded]")).not.toBeNull();
+	});
+});
+
+describe("② Origami Hinge — peek の開閉を立体に起こす", () => {
+	it("⚠️ 開いて静止した peek の transform は none（fixed の context menu の containing block にしない）", () => {
+		const win = fixture();
+		const peek = win.document.querySelector('[data-expanded="true"]')!;
+		const t = callDom(win, () => win.getComputedStyle(peek)).transform;
+		expect(t === "" || t === "none").toBe(true);
+	});
+
+	it("CSS は creo-ui の width の transition を上書きしない（hinge は 1 回きりの animation）", () => {
+		expect(SHELL_RAIL_CSS).not.toMatch(/\[data-expanded[^{]*\{[^}]*transition:/);
+		expect(SHELL_RAIL_CSS).toMatch(/\[data-expanded="true"\]\{[^}]*animation:vp-peek-hinge/);
+	});
+
+	it("⚠️ drag の状態で hinge を打ち消さない（animation:none が外れた瞬間に頭から鳴り直し、peek が消えて戻る）", () => {
+		// 左右どちらの境界を掴んでも body.shell-resizing が付く（shell-layout.ts）。1 回きりの hinge を
+		// drag の間だけ none にすると、離した瞬間に animation-name が戻って再生が始まる
+		expect(SHELL_RAIL_CSS).not.toMatch(/(?:shell-resizing|data-resizing)[^{]*\{[^}]*animation\s*:\s*none/);
+	});
+
+	it("⚠️ 静止した要素に perspective / transform を置かない（keyframe の中だけ）", () => {
+		const outsideKeyframes = SHELL_RAIL_CSS.replace(/@keyframes[^{]*\{(?:[^{}]*\{[^}]*\})*[^}]*\}/g, "");
+		expect(outsideKeyframes).not.toMatch(/(?:^|[{;\s])(?:perspective|transform)\s*:/);
 	});
 });
