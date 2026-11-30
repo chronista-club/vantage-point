@@ -144,7 +144,8 @@ export const SHELL_RAIL_CSS = `
    作る。今の peek の中に fixed の popup は無い（ContextMenu は Shell 直下、AtlasPicker は body へ portal）が、
    置かれた途端に region の原点ぶんずれる罠を残さない。だから奥行きは region の perspective でなく、
    1 回きりの keyframe の transform の perspective() に入れる。
-   Origami Hinge: peek が開いた瞬間（data-expanded が true になった時）に左端の蝶番から起き上がる。
+   Origami Hinge: peek が開いた瞬間（data-expanded が true になった時。開いたまま起動した時の mount も含む）に
+   左端の蝶番から起き上がる。
    creo-ui の width の transition には触れない。slim の間は中身が unmount されるので、閉じる側は幅だけ。 */
 #sidebar-root [data-region="leftEdge"] > [data-expanded="true"]{transform-origin:left center;
   animation:vp-peek-hinge var(--motion-duration-normal, 240ms) cubic-bezier(.2,.8,.2,1);}

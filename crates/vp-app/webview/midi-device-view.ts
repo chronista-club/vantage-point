@@ -174,6 +174,8 @@ export function createMidiDeviceView(onSelect: (id: string) => void): MidiDevice
 	 * 補間の 1 コマを当てる。着地したら距離の範囲を終点のものに戻し、OrbitControls を終点に同期して終える。
 	 * 途中のコマで `controls.update()` を呼ばないのは、update が距離・極角の制約で位置を補正し、補間の
 	 * 軌道を曲げるため（位置は glideStep の値をそのまま当て、OrbitControls は着地で 1 回だけ追いつかせる）。
+	 * ⚠️ この結線（select / reset だけが滑る・着地で RAF が止まる）は test が無い — view は WebGLRenderer が
+	 * 無いと failed 経路に落ちるので happy-dom では動かせない。純関数（glideStep）だけを spatial-motion.test.ts が固定する。
 	 */
 	const stepFlight = () => {
 		if (!flight) return;
