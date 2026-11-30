@@ -220,7 +220,7 @@ fn windows_shell(agent: &str, env: &mut Vec<(String, String)>) -> (String, Vec<S
     let program = windows.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let mut args = vec!["-NoLogo".into(), "-NoProfile".into()];
     if let Some(path) = cli.filter(|path| Path::new(path).is_absolute()) {
-        // The path is data. Never splice an install directory into PowerShell source.
+        // path は data として env で渡す。インストール先を PowerShell のソースへ埋め込まない（注入防止）。
         env.push(("VP_CONSOLE_CLI".into(), path));
         args.extend([
             "-NoExit".into(),
@@ -231,8 +231,8 @@ fn windows_shell(agent: &str, env: &mut Vec<(String, String)>) -> (String, Vec<S
     (program.to_string_lossy().into_owned(), args)
 }
 
-/// Keep the compact inline hook JSON in one native argv element on Windows PowerShell 5.1.
-/// Its spaces occur inside JSON strings, so JSON unicode escapes preserve their values.
+/// inline の hook JSON を、Windows PowerShell 5.1 でも native argv の 1 要素のまま渡す。
+/// 空白は JSON の文字列の中にしか無いので、JSON の unicode escape（` `）にしても値は変わらない。
 #[cfg(windows)]
 fn windows_claude_settings_arg(settings: &str) -> String {
     if settings == WIRE_HOOKS {
@@ -382,7 +382,7 @@ fn codex_command(resume_id: Option<&str>, shell: &str) -> String {
             Some(id) => format!("codex resume --no-daemon '{id}'"),
             None => "codex --no-daemon".into(),
         };
-        // TOML literal strings survive Windows PowerShell 5.1 native argument passing.
+        // TOML の literal string（単引用符）なら、Windows PowerShell 5.1 の native 引数渡しでも崩れない。
         return format!(
             r#"& {{ $previous = $env:VP_HOOK_ENGINE; try {{ $env:VP_HOOK_ENGINE = 'codex'; {invocation} -c "tui.notifications=['agent-turn-complete']" -c "tui.notification_method='osc9'" -c "tui.notification_condition='always'" }} finally {{ $env:VP_HOOK_ENGINE = $previous }} }}"#
         );
@@ -625,8 +625,8 @@ pub fn build_agent_command_for_session(
             // 両者は同じ「VP が会話を知らない」に畳まれ、呼び手の 1 bit が消える。
             let settings_arg = wire_hooks_settings_arg();
             #[cfg(windows)]
-            // Windows PowerShell 5.1 strips unescaped double quotes in native argv.
-            // Paths contain no double quotes. The inline JSON fallback needs to keep them.
+            // Windows PowerShell 5.1 は native argv の escape されていない二重引用符を落とす。
+            // path には二重引用符が無いが、inline JSON の fallback は二重引用符を残す必要がある。
             env.push((
                 "VP_CLAUDE_SETTINGS".into(),
                 windows_claude_settings_arg(&settings_arg),
@@ -898,7 +898,7 @@ mod tests {
     #[test]
     fn windows_powershell_passes_claude_settings_as_one_native_argument() {
         let (shell, _) = windows_shell("shell", &mut Vec::new());
-        // git's config round-trip exercises a native Windows argv parser.
+        // git の config 往復で、Windows の native argv の解析を実際に通す。
         for value in [WIRE_HOOKS, r"C:\a b\someone's settings.json"] {
             let output = std::process::Command::new(&shell)
                 .args([
