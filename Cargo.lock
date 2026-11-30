@@ -10736,6 +10736,7 @@ dependencies = [
  "dirs",
  "tempfile",
  "tracing",
+ "windows 0.62.2",
 ]
 
 [[package]]

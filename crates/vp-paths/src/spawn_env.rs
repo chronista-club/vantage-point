@@ -26,6 +26,9 @@
 //!
 //! PATH 区切りも OS 別 (`:` Unix / `;` Windows)。 home は `dirs::home_dir()` で解決するため
 //! Windows で `HOME` 未設定 (通常 `USERPROFILE` のみ) でも正しく引ける。
+//!
+//! Windows ではさらに、 registry の Machine / User PATH にあって base に無い dir を末尾に足す
+//! （daemon 起動後に入れた CLI を再起動なしで拾う。 [`with_registry_path`]）。
 
 use std::collections::HashSet;
 
@@ -98,17 +101,139 @@ fn home_string() -> Option<String> {
 ///
 /// 子プロセスを spawn する箇所で `Command::env("PATH", augmented_spawn_path())` の形で
 /// 使う、 補正の唯一の入口。 痩せた PATH が spawn chain を伝播するのをここで断つ。
+/// Windows では registry の PATH の読み直し分も末尾に足す（[`with_registry_path`]）。
 pub fn augmented_spawn_path() -> String {
     let base = std::env::var("PATH").unwrap_or_default();
-    augment_path(&base, home_string().as_deref())
+    with_registry_path(&augment_path(&base, home_string().as_deref()))
 }
 
 /// caller が明示した `base_path` を、 現ユーザの home で補強する。
 ///
 /// PtySlot のように「caller env の PATH override を base にしたい」経路用。 home は
 /// [`augmented_spawn_path`] と同じく `dirs::home_dir()` で解決する (`HOME` 非依存)。
+/// Windows では registry の PATH の読み直し分も末尾に足す（[`with_registry_path`]）。
 pub fn augment_path_env(base_path: &str) -> String {
-    augment_path(base_path, home_string().as_deref())
+    with_registry_path(&augment_path(base_path, home_string().as_deref()))
+}
+
+/// `base_path` に、 registry の Machine / User PATH にあって base に無い dir を末尾に足す。
+///
+/// ## なぜ要るか（Windows）
+///
+/// Windows の環境変数はプロセス起動時の写しなので、 daemon 起動後に installer が User PATH
+/// （registry）へ足した dir（例: agy の `%LOCALAPPDATA%\agy\bin`）は daemon にも、 daemon が
+/// spawn する login shell / engine にも見えない。 daemon を再起動するまで `agy: command not found`
+/// が続いた（2026-11-29 に踏んだ）。 spawn のたびに registry を読み直して足すことで、 再起動なしで拾う。
+///
+/// base の並びは変えず末尾に足すだけなので、 既に見えている tool の解決先は変わらない。
+/// Unix には registry が無いので base をそのまま返す。
+pub fn with_registry_path(base_path: &str) -> String {
+    #[cfg(windows)]
+    {
+        append_missing_dirs(base_path, &registry_path_dirs(), PATH_SEP)
+    }
+    #[cfg(not(windows))]
+    {
+        base_path.to_string()
+    }
+}
+
+/// 比較用の dir の鍵。 Windows の path は大文字小文字と末尾の区切りを区別しないので、 両方を落とす。
+fn dir_key(dir: &str) -> String {
+    dir.trim_end_matches(['\\', '/']).to_ascii_lowercase()
+}
+
+/// `base` に無い `extra` の dir を、 `extra` の並び順で base の末尾に足す純粋核
+/// （区切りを注入するので OS 非依存でテストできる）。 空要素と、 extra 同士の重複は足さない。
+/// 同じ dir かどうかは [`dir_key`]（Windows の流儀）で比べる — 呼ぶのは Windows だけ。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn append_missing_dirs(base: &str, extra: &[String], sep: char) -> String {
+    let mut seen: HashSet<String> = base.split(sep).map(dir_key).collect();
+    let mut out = base.to_string();
+    for dir in extra {
+        if dir.is_empty() || !seen.insert(dir_key(dir)) {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(sep);
+        }
+        out.push_str(dir);
+    }
+    out
+}
+
+/// registry の Machine → User の順で PATH の dir を並べる（Windows が PATH を合成する順と同じ）。
+/// 読めない値は飛ばす — 呼び手は base PATH だけで続行できる。
+#[cfg(windows)]
+fn registry_path_dirs() -> Vec<String> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    use windows::core::w;
+
+    [
+        (
+            HKEY_LOCAL_MACHINE,
+            w!(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        ),
+        (HKEY_CURRENT_USER, w!("Environment")),
+    ]
+    .into_iter()
+    .filter_map(|(hkey, subkey)| read_registry_path(hkey, subkey))
+    .flat_map(|path| {
+        path.split(PATH_SEP)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    })
+    .collect()
+}
+
+/// 1 つの key の `Path` 値を読む（REG_EXPAND_SZ は `RegGetValueW` が展開済みで返す）。
+/// 値が無い / 読めない時は None。
+#[cfg(windows)]
+fn read_registry_path(
+    hkey: windows::Win32::System::Registry::HKEY,
+    subkey: windows::core::PCWSTR,
+) -> Option<String> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{RRF_RT_REG_SZ, RegGetValueW};
+    use windows::core::w;
+
+    // 1 回目で必要 byte 数を測り、 2 回目で読む。 間に値が伸びたら ERROR_MORE_DATA で None
+    // （次の spawn で読み直されるので retry はしない）。
+    let mut bytes: u32 = 0;
+    // SAFETY: data ptr は None（サイズ問い合わせのみ）、 bytes は有効な u32 を指す。
+    let rc = unsafe {
+        RegGetValueW(
+            hkey,
+            subkey,
+            w!("Path"),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut bytes),
+        )
+    };
+    if rc != ERROR_SUCCESS || bytes == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+    // SAFETY: buf は bytes byte 以上の書き込み可能領域、 bytes はその容量を表す。
+    let rc = unsafe {
+        RegGetValueW(
+            hkey,
+            subkey,
+            w!("Path"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]))
 }
 
 /// 子プロセス（特に launchd 起動 daemon → repo → tmux）に渡す UTF-8 ロケールを返す。
@@ -357,6 +482,76 @@ mod tests {
     fn augment_path_windows_without_home_returns_base() {
         // Windows は home 無しだと prefix が空 → base をそのまま返す。
         assert_eq!(augment_path(r"C:\Windows", None), r"C:\Windows");
+    }
+
+    // ── registry PATH の読み直し分を末尾に足す (純粋核は OS 非依存) ──
+
+    /// base に無い dir だけを、base の後ろに registry の並び順で足す。base の並びは変えない。
+    #[test]
+    fn append_missing_dirs_appends_only_new_dirs_after_base() {
+        let extra = [r"C:\Windows\System32", r"C:\Users\x\AppData\Local\agy\bin"].map(String::from);
+        assert_eq!(
+            append_missing_dirs(r"C:\Users\x\.cargo\bin;C:\Windows\System32", &extra, ';'),
+            r"C:\Users\x\.cargo\bin;C:\Windows\System32;C:\Users\x\AppData\Local\agy\bin"
+        );
+    }
+
+    /// Windows の path は大文字小文字と末尾の `\` を区別しないので、その違いだけなら同じ dir とみなす。
+    /// 空要素と、extra 同士の重複も足さない。
+    #[test]
+    fn append_missing_dirs_ignores_case_trailing_separator_empty_and_duplicates() {
+        let extra = [r"c:\windows\system32\", "", r"C:\tools", r"C:\TOOLS"].map(String::from);
+        assert_eq!(
+            append_missing_dirs(r"C:\Windows\System32", &extra, ';'),
+            r"C:\Windows\System32;C:\tools"
+        );
+    }
+
+    /// base が空なら extra だけ、extra が空なら base そのまま。
+    #[test]
+    fn append_missing_dirs_handles_empty_sides() {
+        let extra = [r"C:\tools".to_string()];
+        assert_eq!(append_missing_dirs("", &extra, ';'), r"C:\tools");
+        assert_eq!(append_missing_dirs(r"C:\a", &[], ';'), r"C:\a");
+    }
+
+    /// Unix では registry が無いので、base をそのまま返す（macOS の PATH を変えない）。
+    #[cfg(not(windows))]
+    #[test]
+    fn with_registry_path_is_identity_on_unix() {
+        assert_eq!(with_registry_path("/usr/bin:/bin"), "/usr/bin:/bin");
+    }
+
+    /// 実機の registry を読む smoke: Machine PATH には必ず System32 が居て、展開済みで返る。
+    #[cfg(windows)]
+    #[test]
+    fn registry_path_dirs_reads_expanded_machine_path() {
+        let dirs = registry_path_dirs();
+        assert!(
+            dirs.iter()
+                .any(|d| d.to_ascii_lowercase().ends_with(r"\system32")),
+            "System32 が無い: {dirs:?}"
+        );
+        assert!(
+            dirs.iter().all(|d| !d.contains('%')),
+            "未展開の変数が残っている: {dirs:?}"
+        );
+    }
+
+    /// 起動後に registry へ足された dir（= process PATH に無い）が、補強後の PATH の末尾に現れる。
+    /// 空の base を渡せば registry の dir が全部足されるので、System32 が入ることで確かめる。
+    #[cfg(windows)]
+    #[test]
+    fn with_registry_path_adds_registry_dirs_missing_from_base() {
+        let got = with_registry_path(r"C:\only-in-base");
+        assert!(
+            got.starts_with(r"C:\only-in-base;"),
+            "base が先頭に残っていない: {got}"
+        );
+        assert!(
+            got.to_ascii_lowercase().contains(r"\system32"),
+            "registry の dir が足されていない: {got}"
+        );
     }
 
     // ── ロケール解決 (OS 非依存) ──
