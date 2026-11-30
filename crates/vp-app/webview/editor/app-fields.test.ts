@@ -116,6 +116,22 @@ describe("region の幅 — 持ち主は shell-layout.ts", () => {
 	});
 });
 
+describe("3D 空間の動き（spec mem_1ChYVN1uqfTbkG5DyUgTSx）", () => {
+	it("奥行き・退避の深さ・傾き・hinge 角の 4 本が :root の token として出る", () => {
+		expect(byId("shell.center.perspective")).toMatchObject({ cssVar: "--vp-stage-perspective", initial: 1400, group: "3D 空間の動き" });
+		expect(byId("shell.center.depthZ")).toMatchObject({ cssVar: "--vp-scene-depth-z", initial: -72, group: "3D 空間の動き" });
+		expect(byId("shell.center.depthTilt")).toMatchObject({ cssVar: "--vp-scene-tilt-deg", initial: 1.5, group: "3D 空間の動き" });
+		expect(byId("shell.leftEdge.hingeDeg")).toMatchObject({ cssVar: "--vp-rail-hinge-deg", initial: 14, group: "3D 空間の動き" });
+	});
+
+	it("角度は deg、長さは px で書く（CSS の単位が合わないと keyframe ごと無効になる）", () => {
+		expect(byId("shell.center.perspective")?.constraints).toMatchObject({ min: 600, max: 2400, unit: "px" });
+		expect(byId("shell.center.depthZ")?.constraints).toMatchObject({ min: -180, max: 0, unit: "px" });
+		expect(byId("shell.center.depthTilt")?.constraints).toMatchObject({ min: 0, max: 8, unit: "deg" });
+		expect(byId("shell.leftEdge.hingeDeg")?.constraints).toMatchObject({ min: 0, max: 30, unit: "deg" });
+	});
+});
+
 describe("registry が同梱した field", () => {
 	it("pane kind の lane 行が持つ端末の 3 本が出る（region = center）", () => {
 		const lane = APP_PANE_REGISTRY.find((p) => p.id === "lane")!;

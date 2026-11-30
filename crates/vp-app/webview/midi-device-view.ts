@@ -6,6 +6,10 @@ import { loadGear } from "./midi-gear-loader";
 import { gearLayout } from "./midi-gear";
 import { createGearModel } from "./midi-gear-scene";
 import type { MidiUseStatus } from "./midi-use";
+import { type CameraPose, glideStep, prefersReducedMotion, samePose } from "./spatial-motion";
+
+/** ⑤ 選択の切替・「表示を整える」でカメラが新しい構図へ滑る時間（spec mem_1ChYVN1uqfTbkG5DyUgTSx）。 */
+const CAMERA_GLIDE_MS = 400;
 
 /** Static scenes only render on demand. Hiding cancels even an already queued frame. */
 export function createVisibleFrame(
@@ -83,6 +87,11 @@ export function createMidiDeviceView(onSelect: (id: string) => void): MidiDevice
 	let selected: string | null = null;
 	let status: MidiUseStatus = {};
 	let fitNeeded = true;
+	// ⑤ 次の fit を「滑らせる」か（select / reset の user 操作だけが立てる）。初回・resize・model の読み込みは
+	// 従来どおり即時 — 最初の表示が遠くから飛んでくる違和感を出さない
+	let glideNext = false;
+	let hasFitted = false;
+	let flight: { from: CameraPose; to: CameraPose; start: number } | undefined;
 	let disposed = false;
 	let loading = false;
 	let failed = false;
@@ -111,7 +120,20 @@ export function createMidiDeviceView(onSelect: (id: string) => void): MidiDevice
 		}
 	};
 
+	const poseNow = (): CameraPose | undefined => controls && {
+		position: { x: camera.position.x, y: camera.position.y, z: camera.position.z },
+		target: { x: controls.target.x, y: controls.target.y, z: controls.target.z },
+	};
+	const applyPose = (pose: CameraPose) => {
+		camera.position.set(pose.position.x, pose.position.y, pose.position.z);
+		controls?.target.set(pose.target.x, pose.target.y, pose.target.z);
+		camera.lookAt(pose.target.x, pose.target.y, pose.target.z);
+		camera.updateMatrixWorld();
+	};
 	const fit = () => {
+		const glide = glideNext && hasFitted && !prefersReducedMotion();
+		glideNext = false;
+		const from = glide ? poseNow() : undefined;
 		bounds.setFromObject(fleet);
 		if (bounds.isEmpty()) bounds.set(new THREE.Vector3(-1, 0, -1), new THREE.Vector3(1, 1, 1));
 		const result = fitDeviceCamera(camera, bounds);
@@ -121,7 +143,29 @@ export function createMidiDeviceView(onSelect: (id: string) => void): MidiDevice
 			controls.maxDistance = result.distance * 3;
 			controls.update();
 		}
+		flight = undefined;
+		const to = poseNow();
+		if (from && to && !samePose(from, to)) {
+			// 終点は fitDeviceCamera が決めた構図。カメラは出発点へ戻し、描画のたびに終点へ寄せる。
+			// far は出発点の遠さも収める（遠くから寄る時に途中で機材が切れない）
+			const startDistance = Math.hypot(from.position.x - from.target.x, from.position.y - from.target.y, from.position.z - from.target.z);
+			camera.far = Math.max(camera.far, startDistance * 20);
+			camera.updateProjectionMatrix();
+			flight = { from, to, start: performance.now() };
+			applyPose(from);
+		}
+		hasFitted = true;
 		fitNeeded = false;
+	};
+	/** 補間の 1 コマを当てる。着地したら OrbitControls を終点に同期し、補間を終える。 */
+	const stepFlight = () => {
+		if (!flight) return;
+		const step = glideStep(flight.from, flight.to, performance.now() - flight.start, CAMERA_GLIDE_MS);
+		applyPose(step);
+		if (step.done) {
+			flight = undefined;
+			controls?.update();
+		}
 	};
 	const isVisible = () => !disposed && !failed && !contextLost && intersecting &&
 		!document.hidden && element.isConnected && viewport.getClientRects().length > 0 &&
@@ -139,6 +183,8 @@ export function createMidiDeviceView(onSelect: (id: string) => void): MidiDevice
 				controls.maxPolarAngle = Math.PI * 0.48;
 				controls.minPolarAngle = Math.PI * 0.08;
 				controls.addEventListener("change", queue.invalidate);
+				// user が掴んだら補間をやめる（指の操作と自動の動きを取り合わない）
+				controls.addEventListener("start", () => { flight = undefined; });
 			} catch {
 				failed = true;
 				notice.textContent = "3D 表示を利用できません。下の一覧から機材を確認できます。";
@@ -160,6 +206,7 @@ export function createMidiDeviceView(onSelect: (id: string) => void): MidiDevice
 		}
 		loadNext();
 		if (fitNeeded) fit();
+		stepFlight();
 		renderer.render(scene, camera);
 		for (const [id, { label, anchor }] of models) {
 			projected.copy(anchor).project(camera);
@@ -167,6 +214,9 @@ export function createMidiDeviceView(onSelect: (id: string) => void): MidiDevice
 			label.style.left = `${(projected.x * 0.5 + 0.5) * width}px`;
 			label.style.top = `${(-projected.y * 0.5 + 0.5) * height}px`;
 		}
+		// 補間中だけ次の frame を頼む。着地すれば頼まない = 静止時は RAF が止まり GPU は 0 に戻る。
+		// 隠れている間は createVisibleFrame が frame を出さない（見えたら続きから — 期限切れなら着地）
+		if (flight) queue.invalidate();
 	});
 	// One model at a time, only from a visible frame. Hidden tabs never initiate I/O.
 	const loadNext = () => {
@@ -219,7 +269,7 @@ export function createMidiDeviceView(onSelect: (id: string) => void): MidiDevice
 		labels.hidden = false;
 		visibility();
 	}, { signal: events.signal });
-	reset.onclick = () => { fitNeeded = true; queue.invalidate(); };
+	reset.onclick = () => { fitNeeded = true; glideNext = true; queue.invalidate(); };
 	let down: { id: number; x: number; y: number; moved: boolean } | null = null;
 	canvas.addEventListener("pointerdown", (event) => {
 		if (event.button === 0 && event.isPrimary) down = { id: event.pointerId, x: event.clientX, y: event.clientY, moved: false };
@@ -290,6 +340,7 @@ export function createMidiDeviceView(onSelect: (id: string) => void): MidiDevice
 				selected = next;
 				arrange();
 				fitNeeded = true;
+				glideNext = true;
 			}
 			appearance();
 		},

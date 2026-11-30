@@ -3,6 +3,7 @@ import type { LaneInfo } from '../generated/LaneInfo';
 import { clockNow } from './activity-freshness';
 import { laneAddressKey } from './lane';
 import { onAgentActivity, readAgentActivity, type AgentActivity } from '../../session-activity-bridge';
+import { createFlip } from './flip-signal';
 
 type ActivityProps = { lane?: LaneInfo; session?: number; connectorClass?: string; timestamp?: number | null; compact?: boolean; disabled?: boolean };
 export const ACTIVITY_LABEL: Record<AgentActivity, string> = {
@@ -45,6 +46,8 @@ export function createAgentActivity(props: ActivityProps) {
 /** The left-hand activity point also carries response freshness after Result. */
 export function ResponsePoint(props: ActivityProps) {
   const activity = createAgentActivity(props);
+  // ④ phase が変わった瞬間だけ 1 回 prism flip（mount 時の値では回さない）
+  const flipping = createFlip(activity.phase);
   const age = () => Math.max(0, clockNow() - (activity.timestamp() ?? clockNow()));
   const freshness = () => age() < 5 * 60_000 ? 'fresh' : age() < 60 * 60_000 ? 'recent' : 'old';
   const label = () => {
@@ -53,7 +56,7 @@ export function ResponsePoint(props: ActivityProps) {
     const elapsed = minutes < 1 ? '1分未満' : minutes < 60 ? `${minutes}分` : minutes < 1440 ? `${Math.floor(minutes / 60)}時間` : `${Math.floor(minutes / 1440)}日`;
     return `応答完了・次の指示待ち — 最終応答から${elapsed}`;
   };
-  return <span class={["vp-activity-point", { 'vp-response-point': activity.phase() === 'completed', 'vp-sub-point': props.compact }]}
+  return <span class={["vp-activity-point", { 'vp-response-point': activity.phase() === 'completed', 'vp-sub-point': props.compact, 'is-flipping': flipping() }]}
     role="img" data-activity={activity.phase()} data-freshness={activity.phase() === 'completed' ? freshness() : undefined}
     title={props.compact ? `${props.lane?.address.name} — ${label()}` : label()} aria-label={label()}
     style={{ background: ACTIVITY_COLOR[activity.phase()], opacity: activity.phase() === 'completed' ? (freshness() === 'fresh' ? 1 : freshness() === 'recent' ? 0.8 : 0.55) : undefined }} />;
@@ -64,5 +67,11 @@ export const ACTIVITY_POINT_CSS = `
 .vp-activity-point[data-activity="thinking"], .vp-activity-point[data-activity="working"] { animation:vp-agent-breathe 2.8s ease-in-out infinite; }
 .vp-activity-point[data-activity="idle"] { opacity:.45; }
 @keyframes vp-agent-breathe { 0%,100% { opacity:.4; } 50% { opacity:1; } }
+/* ④ 3D Prism Flip — phase が変わった瞬間の 1 回転（breathe より優先）。keyframe は名簿の状態バッジと同じ形 */
+.vp-activity-point.is-flipping { animation:vp-activity-prism-flip 460ms cubic-bezier(.34,1.56,.64,1); }
+@keyframes vp-activity-prism-flip {
+  0% { transform:perspective(240px) rotateX(0deg) scale(1); }
+  45% { transform:perspective(240px) rotateX(180deg) scale(1.22); }
+  100% { transform:perspective(240px) rotateX(360deg) scale(1); } }
 @media (prefers-reduced-motion:reduce) { .vp-activity-point { animation:none !important; } }
 `;

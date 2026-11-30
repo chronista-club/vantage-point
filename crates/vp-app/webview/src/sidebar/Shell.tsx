@@ -972,5 +972,12 @@ ${SHELL_RAIL_CSS}
 .vp-lane-count,.vp-repo-requests,.vp-sidebar-requests{font-size:var(--sb-text-micro,10px);white-space:nowrap;}
 .vp-lane-unread{border:0;border-radius:4px;padding:0 3px;background:var(--color-surface-bg-emphasis);color:var(--sb-activity-completed,#78a7ed);font:inherit;font-size:10px;cursor:pointer;}
 @keyframes vp-lane-spin{to{transform:rotate(360deg);}}
+/* ④ 3D Prism Flip: 状態が変わった瞬間だけ縦に 1 回転して知らせる（flip-signal.ts）。回転中は working の
+   spin より優先する。transform は animation の間だけ（静止中は none）。 */
+.vp-lane-status.is-flipping{animation:vp-prism-flip 460ms cubic-bezier(.34,1.56,.64,1);}
+@keyframes vp-prism-flip{
+  0%{transform:perspective(240px) rotateX(0deg) scale(1);}
+  45%{transform:perspective(240px) rotateX(180deg) scale(1.22);}
+  100%{transform:perspective(240px) rotateX(360deg) scale(1);}}
 @media(prefers-reduced-motion:reduce){.vp-lane-status{animation:none!important;}}
 `;

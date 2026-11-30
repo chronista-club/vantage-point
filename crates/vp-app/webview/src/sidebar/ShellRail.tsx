@@ -21,9 +21,10 @@
  * - **drag 中**（`body.shell-resizing`、main bundle の `shell-layout.ts` が付ける）は `resizing` で
  *   peek の transition を止める — 止めないと境界の drag に幅が遅れて付いてくる
  */
-import { createSignal, onCleanup, onSettled, type Component } from 'solid-js'
+import { createEffect, createSignal, onSettled, type Component } from 'solid-js'
 import type { JSX } from '@solidjs/web'
-import { CURail, type RailDef } from "@chronista-club/creo-ui/shells";
+import { CURail, type RailDef, selectRailId } from "@chronista-club/creo-ui/shells";
+import { deckDirection } from "../../spatial-motion";
 
 interface ShellRailProps {
 	/** app 供給の registry（PL-3 — primitive は rail を hardcode しない）。 */
@@ -58,8 +59,35 @@ function useShellResizing(): () => boolean {
 	return resizing;
 }
 
+/**
+ * ② 3 相 Depth-Deck: rail を移った向き（order が増える = down / 減る = up）を leftEdge の region に
+ * `data-deck-dir` で書く。peek の section が現れる時の keyframe の向きを CSS がこれで選ぶ。
+ *
+ * ⚠️ CURail を `<div>` で包まない — `#sidebar-root > [data-region="leftEdge"]` の直下 selector と DOM 契約
+ * （`ShellRail.dom.test.ts`）が崩れる。region は CURail が描くので、描いた後に探して属性だけ書く。
+ * 最初の表示（前の rail が無い）と同じ rail の中の移動では書かない。route が rail に当たらない間は
+ * 「前の rail」を覚えたままにする。
+ */
+function useDeckDirection(props: { registry: readonly RailDef[]; pathname: string }): void {
+	let lastOrder: number | undefined;
+	createEffect(
+		() => {
+			const id = selectRailId(props.pathname, props.registry as RailDef[]);
+			return props.registry.find((r) => r.id === id)?.order;
+		},
+		(order) => {
+			const dir = deckDirection(lastOrder, order);
+			if (order !== undefined) lastOrder = order;
+			if (!dir) return;
+			const region = document.querySelector<HTMLElement>('#sidebar-root [data-region="leftEdge"]');
+			if (region) region.dataset.deckDir = dir;
+		},
+	);
+}
+
 export const ShellRail: Component<ShellRailProps> = (props) => {
 	const resizing = useShellResizing();
+	useDeckDirection(props);
 	const railIdOf = (route: string) => props.registry.find((r) => r.route === route)?.id;
 	return (
 		<CURail
@@ -111,4 +139,34 @@ export const SHELL_RAIL_CSS = `
    creo-ui の border は外す（二重線にしない）。 */
 #sidebar-root [data-region="leftEdge"] > [data-expanded]{background:transparent;}
 #sidebar-root [data-region="leftEdge"] > [data-expanded="true"]{border-right:none;}
+/* ② 3D の動き（spec mem_1ChYVN1uqfTbkG5DyUgTSx）。
+   ⚠️ 静止中は transform / perspective を何も残さない — どちらも position:fixed の子孫の containing block を
+   作る。今の peek の中に fixed の popup は無い（ContextMenu は Shell 直下、AtlasPicker は body へ portal）が、
+   置かれた途端に region の原点ぶんずれる罠を残さない。だから奥行きは region の perspective でなく、
+   1 回きりの keyframe の transform の perspective() に入れる。
+   Origami Hinge: peek が開いた瞬間（data-expanded が true になった時）に左端の蝶番から起き上がる。
+   creo-ui の width の transition には触れない。slim の間は中身が unmount されるので、閉じる側は幅だけ。 */
+#sidebar-root [data-region="leftEdge"] > [data-expanded="true"]{transform-origin:left center;
+  animation:vp-peek-hinge var(--motion-duration-normal, 240ms) cubic-bezier(.2,.8,.2,1);}
+@keyframes vp-peek-hinge{
+  from{opacity:0;transform:perspective(900px) rotateY(calc(var(--vp-rail-hinge-deg) * -1)) translateZ(-8px);}
+  to{opacity:1;transform:perspective(900px) rotateY(0deg) translateZ(0);}}
+/* 境界の drag 中（creo-ui の data-resizing = body.shell-resizing）は peek を動かさない */
+#sidebar-root [data-region="leftEdge"] > [data-expanded][data-resizing="true"],
+body.shell-resizing #sidebar-root [data-region="leftEdge"] > [data-expanded]{animation:none !important;}
+/* 3 相 Depth-Deck: 選んだ rail の peek（section[data-peek]）が奥から手前へせり出す。下の rail へ移る時は
+   下から、上の rail へ戻る時は上から。machine 帯（peek の最下端の footer）は section でないので動かない。 */
+#sidebar-root [data-region="leftEdge"][data-deck-dir="down"] > [data-expanded="true"] > [data-peek]:not([hidden]){
+  animation:vp-peek-deck-down 220ms cubic-bezier(.2,.8,.2,1);}
+#sidebar-root [data-region="leftEdge"][data-deck-dir="up"] > [data-expanded="true"] > [data-peek]:not([hidden]){
+  animation:vp-peek-deck-up 220ms cubic-bezier(.2,.8,.2,1);}
+@keyframes vp-peek-deck-down{
+  from{opacity:.25;transform:perspective(900px) translate3d(0,14px,-22px) scale(.98);}
+  to{opacity:1;transform:perspective(900px) translate3d(0,0,0) scale(1);}}
+@keyframes vp-peek-deck-up{
+  from{opacity:.25;transform:perspective(900px) translate3d(0,-14px,-22px) scale(.98);}
+  to{opacity:1;transform:perspective(900px) translate3d(0,0,0) scale(1);}}
+@media (prefers-reduced-motion:reduce){
+  #sidebar-root [data-region="leftEdge"] > [data-expanded],
+  #sidebar-root [data-region="leftEdge"] > [data-expanded] > [data-peek]{animation:none !important;}}
 `;
