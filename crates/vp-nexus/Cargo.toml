@@ -58,7 +58,10 @@ clap = { workspace = true }
 # 偶然貰って動いていただけで、`cargo build -p vp-nexus` 単体（nexus hub の deploy 経路）では panic した。
 # 11 は surrealdb の 10 と別 major = 別 crate 実体になり偶発 unification が起きないので、自前で選ぶ。
 # rsa crate と同じ pure Rust の rust_crypto を採る（2026-09-02）。
-jsonwebtoken = { version = "11", features = ["rust_crypto"] }
+# 12 へ上げた（2026-11-30）: 11 の rust_crypto が引く curve25519-dalek 4.1.3（RUSTSEC-2026-0620）と
+# crypto-bigint 0.5.5（RUSTSEC-2026-0387）を、ed25519-dalek 3 / elliptic-curve 0.14 系で外すため。
+# vp-nexus が使う API（RS256 の encode / decode、JWKS）は 11 と同じ形のまま。
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 reqwest = { workspace = true }
 # Phase A3a (= dogfood 13): settings sync の unison QUIC transport。
 # club-unison は独立 crate なので vantage-point crate には依存しない (= 独立性維持)。
