@@ -9,6 +9,10 @@
 
 ---
 
+## Windows Console の起動（2026-11-30）
+
+Shell と Claude・Codex・agy の Console は ConPTY 上で Windows PowerShell 5.1 を開く。ユーザーの PowerShell profile は読み込まない。エンジンは session ごとに選び、VP が見つけた CLI をその Console 内で呼ぶ。agy は PATH と標準インストール先、Codex はデスクトップ版付属 CLI も探索する。CLI の終了後は同じ作業ディレクトリの PowerShell で操作を続けられる。Grok・OpenCode・Muse の Console は従来の Git Bash を使う。
+
 ## 0. 実機で確認済みの前提(2026-07-03、mito の Windows 11 機)
 
 | 項目 | 実測値 | 含意 |
