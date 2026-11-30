@@ -862,7 +862,7 @@ function ToolRow(props: {
           <Show when={props.task}>
             {(t) => (
               <ToolDetail
-                label={`task · ${t().status}${props.interrupted ? ' · 中断（engine 終了で停止）' : ''}`}
+                label={`task · ${t().status}${props.interrupted ? ' · 中断' : ''}`}
                 text={[subagentTaskLine(t()), t().summary].filter(Boolean).join('\n\n')}
               />
             )}
