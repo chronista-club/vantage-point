@@ -91,7 +91,8 @@ pub(crate) fn sanitize(part: &str) -> String {
 /// daemon は launchd 起動だと PATH が細く、Rust から直接 exec する経路（codex app-server の
 /// 常駐 spawn 等）は login shell を経由しない（slot の login shell 注入は tui にだけ効く）。
 ///
-/// 1. 現在の PATH で当たればそれ（unix は `which`、Windows は [`find_windows_executable`]）
+/// 1. 現在の PATH で当たればそれ（unix は `which`、Windows は [`find_windows_executable`] に
+///    registry の Machine / User PATH の読み直し分を足して探す）
 /// 2. `well_known`（インストール先の定番）に実在するものがあればそれ
 /// 3. どちらも無ければ素の name（PATH に委ねる）
 pub(crate) fn resolve_cli(name: &str, well_known: &[PathBuf]) -> String {
@@ -121,9 +122,17 @@ fn find_on_path(name: &str) -> Option<String> {
 }
 
 // Windows で `which` を叩くと Git 付属のものが `/c/Users/...` 形式を返し、そのままでは spawn できない。
+//
+// 探す PATH は `vp_paths::spawn_env::with_registry_path` で補強する — Windows の環境変数は
+// 「プロセス起動時の写し」なので、daemon 起動後に入れた CLI（installer が User PATH に足す。
+// 例: agy の `%LOCALAPPDATA%\agy\bin`）は daemon の PATH に現れない。registry の Machine / User
+// PATH の読み直し分を末尾に足して、daemon 再起動なしで拾う（2026-11-29、agy の
+// `program not found` で踏んだ）。子プロセスに渡す PATH も同じ関数で補強しているので、
+// ここで見つかる CLI と spawn 先の shell / engine から見える CLI が揃う。
 #[cfg(windows)]
 fn find_on_path(name: &str) -> Option<String> {
-    let path = std::env::var_os("PATH")?;
+    let base = std::env::var("PATH").unwrap_or_default();
+    let path = vp_paths::spawn_env::with_registry_path(&base);
     find_windows_executable(name, std::env::split_paths(&path))
         .map(|p| p.to_string_lossy().into_owned())
 }
