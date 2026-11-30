@@ -92,3 +92,22 @@ describe('root picker interaction above terminal panes', () => {
     expect(win.sent).toEqual([])
   })
 })
+
+describe('④ lane chip の 3D Prism Flip', () => {
+  const chip = (win: Window) => win.document.querySelector('.eh-lane')!
+  it('最初の lane では回らず、lane が替わった瞬間だけ is-flipping が付いて外れる', async () => {
+    const win = fixture()
+    expect(chip(win).classList.contains('is-flipping')).toBe(false)
+    callDom(win, () => win.header.setLane({ addr: 'vp/lane/other', sessionId: 'x', agent: 'claude' } as Parameters<LaneHeaderApi['setLane']>[0]))
+    await new Promise((r) => win.setTimeout(r, 0))
+    expect(chip(win).classList.contains('is-flipping')).toBe(true)
+    await new Promise((r) => win.setTimeout(r, 520))
+    expect(chip(win).classList.contains('is-flipping')).toBe(false)
+  })
+
+  it('⚠️ 静止中の lane chip に transform を残さない（keyframe の中だけ）', async () => {
+    const { LANE_HEADER_CSS } = await import('./LaneHeader')
+    const outside = LANE_HEADER_CSS.replace(/@keyframes[^{]*\{(?:[^{}]*\{[^}]*\})*[^}]*\}/g, '')
+    expect(outside).not.toMatch(/\.eh-lane[^{]*\{[^}]*transform\s*:/)
+  })
+})

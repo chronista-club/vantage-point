@@ -101,6 +101,11 @@ const BASE_FIELD_SPECS: readonly AppFieldSpec[] = [
 	// 境界（region と region の間の取っ手）— どの region にも属さない
 	{ id: "shell.resizer.breathe.ms", label: "境界の明滅周期", group: "境界の動き", cssVar: "--vp-resizer-breathe-ms", initial: 1694, constraints: { min: 300, max: 2000, step: 1, unit: "ms" } },
 	{ id: "shell.resizer.breathe.dip", label: "境界の沈み込み", group: "境界の動き", cssVar: "--vp-resizer-breathe-dip", initial: 0.775, constraints: { min: 0.2, max: 1, step: 0.025 } },
+	// 3D 空間の動き（spec mem_1ChYVN1uqfTbkG5DyUgTSx）。どれも animation の間だけ使う token（main_area.rs の :root）
+	{ id: "shell.center.perspective", label: "3D 奥行き遠近感", group: "3D 空間の動き", region: "center", cssVar: "--vp-stage-perspective", initial: 1400, constraints: px(600, 2400, 20) },
+	{ id: "shell.center.depthZ", label: "訪問時の背景退避の深さ", group: "3D 空間の動き", region: "center", cssVar: "--vp-scene-depth-z", initial: -72, constraints: px(-180, 0, 2) },
+	{ id: "shell.center.depthTilt", label: "訪問時の背景チルト角", group: "3D 空間の動き", region: "center", cssVar: "--vp-scene-tilt-deg", initial: 1.5, constraints: { min: 0, max: 8, step: 0.25, unit: "deg" } },
+	{ id: "shell.leftEdge.hingeDeg", label: "Peek 開閉の立体ヒンジ角", group: "3D 空間の動き", region: "leftEdge", cssVar: "--vp-rail-hinge-deg", initial: 14, constraints: { min: 0, max: 30, step: 1, unit: "deg" } },
 ];
 
 /** region の幅 1 本 — 持ち主は shell-layout.ts。Editor は読み（`read`）と書き口（`write`）だけを持つ。 */

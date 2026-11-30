@@ -17,6 +17,7 @@ import type { SubStatusWire } from "../generated/SubStatusWire";
 import type { LaneSessionEntryWire } from "../generated/LaneSessionEntryWire";
 import { sidebar } from "./store";
 import { ResponsePoint, createAgentActivity } from "./ResponsePoint";
+import { createFlip } from "./flip-signal";
 import { sessionNow } from "./session-now";
 import { activityElapsed, laneDisplayState, rootProgress, LANE_STATE_GLYPH, LANE_STATE_LABEL } from "./lane-progress";
 import { clockNow, quietAfterMs, quietLabel } from "./activity-freshness";
@@ -235,6 +236,8 @@ export function LaneRow(props: {
 	const progress = () => rootProgress(props.lane);
 	const displayState = () => laneDisplayState(props.lane, inbox()?.unread_count ?? 0,
         rootModeOf(props.lane) === 'gui' ? agentActivity.observedPhase() : agentActivity.phase());
+	// ④ 状態が変わった瞬間だけバッジを 1 回 prism flip させる（mount 時の値では回さない）
+	const statusFlipping = createFlip(displayState);
 	const nowText = () => (progress() ? progress()!.now : sessionNow[sessionNowKey(addr(), rootKey())]) ?? LANE_STATE_LABEL[displayState()];
 	// quiet 判定の活動時刻も root session の分（roster の last_activity_at）。
 	const rootActivity = () =>
@@ -454,7 +457,7 @@ export function LaneRow(props: {
 			<Show when={disclosure()}>
 				<span class="vp-lane-disclosure">{disclosure()}</span>
 			</Show>
-			<span class={["vp-lane-status", { 'has-error': !!progress()?.error }]} data-lane-state={displayState()}
+			<span class={["vp-lane-status", { 'has-error': !!progress()?.error, 'is-flipping': statusFlipping() }]} data-lane-state={displayState()}
 
                 role="img" aria-label={LANE_STATE_LABEL[displayState()]} title={LANE_STATE_LABEL[displayState()]}>
                 {LANE_STATE_GLYPH[displayState()]}

@@ -32,6 +32,7 @@ import {
 } from "@chronista-club/creo-ui-layout";
 import { APP_PANE_REGISTRY, appPaneById, appScenesOf, presetCycleOf } from "./app-pane-registry";
 import { layoutEngine } from "./layout-host";
+import { replayMotion } from "./spatial-motion";
 
 export const APP_SCOPE = "app";
 
@@ -143,9 +144,26 @@ export function visitAppPane(paneId: string): boolean {
 			sceneId: currentSceneId,
 		};
 	}
-	const ok = applyAppScene(sceneId);
-	transientVisit = ok;
-	return ok;
+	const scene = APP_SCENE_BY_ID.get(sceneId);
+	if (!scene) {
+		console.warn(`[app-panes] unknown scene: ${sceneId}`);
+		transientVisit = false;
+		return false;
+	}
+	// ⚠️ 訪問の印は engine に適用する**前**に立てる — engine の notify は同期で renderAppPanes を
+	// 呼ぶので、後から立てると最初の投影が「訪問でない」と読み、出発点を奥へ退かせ損ねる
+	transientVisit = true;
+	applySceneToEngine(scene);
+	currentSceneId = sceneId;
+	return true;
+}
+
+/**
+ * 訪問中に「奥へ退いている」pane = 出発点の主役（①、spec mem_1ChYVN1uqfTbkG5DyUgTSx）。
+ * 訪問中でなければ null。退くのは見た目だけで、hit-test と大きさの投影規則は変えない。
+ */
+export function pushedBackAppPane(): string | null {
+	return transientVisit && beforeVisit ? primaryAppPane(resolve(beforeVisit.layout)) : null;
 }
 
 /** 訪問を閉じて出発点の配置へ戻る（✕ ボタン）。訪問中でなければ lane-focus に倒す */
@@ -231,6 +249,13 @@ export function _resetForTest(): void {
 	beforeVisit = null;
 }
 
+/**
+ * `data-arrive` を消すまでの時間。animation は 1 回きりなので印が残っても再生はされず、消すのは
+ * 次の回に頭から鳴らし直すため。depth は `--frame-transition-ms` の 1.3 倍で鳴るので、token（既定 220ms、
+ * 今は Editor の field に無い）を約 1150ms まで伸ばしても途中で切れない。
+ */
+const ARRIVE_CLEAR_MS = 1500;
+
 /** resolved に居ない pane の投影（非表示扱い） */
 const ABSENT = { rect: { x: 0, y: 0, w: 0, h: 0 }, attention: 0, floating: false } as const;
 
@@ -246,12 +271,17 @@ export function installAppPanes(root: ParentNode = document): () => void {
 
 function renderAppPanes(root: ParentNode, resolved: ResolvedMap): void {
 	const primary = primaryAppPane(resolved);
+	const pushedId = pushedBackAppPane();
 	const elements = root.querySelectorAll<HTMLElement>(".pane[data-app-pane]");
 	elements.forEach((el) => {
 		const id = el.dataset.appPane;
 		if (!id) return;
 		const p = resolved[id] ?? ABSENT;
 		const visible = p.rect.w > 0 && p.rect.h > 0;
+		// 書き込む前の状態（① の「現れた瞬間」の判定に使う）。boot 時の #pane-lane は HTML の inline で
+		// visible なので、起動直後に animation は鳴らない
+		const wasVisible = el.style.visibility === "visible";
+		const wasPushed = el.dataset.depthPushed === "true";
 		// 投影規則: 非表示は「全面サイズ + 透明」（xterm の fit を 0×0 で壊さない — 冒頭 doc）
 		el.style.left = visible ? `${p.rect.x * 100}%` : "0%";
 		el.style.top = visible ? `${p.rect.y * 100}%` : "0%";
@@ -268,5 +298,18 @@ function renderAppPanes(root: ParentNode, resolved: ResolvedMap): void {
 		el.style.visibility = visible ? "visible" : "hidden";
 		el.style.zIndex = p.floating ? String(100 + Math.round(p.attention * 100)) : "0";
 		el.classList.toggle("active", id === primary);
+		// ① 訪問の出発点を奥へ退かせる印。⚠️ spec memory の「訪問中も背面にうっすら見せる」
+		// （visibility:visible + opacity .32 + blur）は採らない — 見える pane は compositor の scroll hit-test に
+		// 残り（上の 2026-07-24 の根治を戻すことになる）、背面の xterm を毎 frame blur で合成し続ける。
+		// handoff の task text も「既存の投影を 1 件も壊さない形で」なので、退いた深さは戻る時の keyframe に使う。
+		// 見た目（transform）は CSS（main_area.rs）が持ち、上の
+		// hit-test の投影（visibility / pointer-events）はそのまま — 退いた pane は見えも触れもしない。
+		// この印は次の「現れた瞬間」に読まれ、✕ で出発点へ帰る時に退いた深さから戻る keyframe（depth）を選ぶ
+		if (!visible && id === pushedId && id !== primary) el.dataset.depthPushed = "true";
+		else delete el.dataset.depthPushed;
+		// 隠れていた pane が現れた瞬間だけ 1 回、奥から手前へ来る keyframe を鳴らす。退いていた出発点は
+		// 深い所（--vp-scene-depth-z）から、それ以外は浅い所から。⚠️ transition でなく animation にするのは、
+		// 静止時の transform を `none` に保つため（spatial-motion.ts 冒頭 — fixed popup の containing block）
+		if (visible && !wasVisible) replayMotion(el, "arrive", wasPushed ? "depth" : "stage", ARRIVE_CLEAR_MS);
 	});
 }

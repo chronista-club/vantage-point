@@ -289,6 +289,16 @@ body.rsb-open #right-sidebar{display:flex;}
      未 install 環境は末尾 monospace に縮退するのでどの OS でも描画は壊れない。 */
   --terminal-font-family:'UDEV Gothic NF', monospace;
   --terminal-cursor-style:bar; /* "bar" / "block" / "underline" */
+  /* 二重 3x3 Frame の 3D 空間の動き（spec mem_1ChYVN1uqfTbkG5DyUgTSx）。Editor（Ctrl+Shift+E）の
+     「3D 空間の動き」で runtime 編集できる token（editor/app-fields.ts）。
+     ⚠️ どれも **animation の間だけ**使う — 静止中の要素の transform / perspective は `none` に保つ
+     （`none` 以外は position:fixed の子孫の containing block になり、#pane-lane 内の popup
+     `.eh-root-picker`（#pane-lane へ portal）/ `.er-menu`（#edge-rail の中）が pane の原点ぶんずれる）。
+     だから perspective も #host の property でなく、keyframe の transform の perspective() に入れる。 */
+  --vp-stage-perspective:1400px;
+  --vp-scene-depth-z:-72px;
+  --vp-scene-tilt-deg:1.5deg;
+  --vp-rail-hinge-deg:14deg;
 }
 .pane{
   position:absolute;
@@ -309,6 +319,29 @@ body.rsb-open #right-sidebar{display:flex;}
 }
 .pane.active{pointer-events:auto;}
 .pane.terminal{padding:0;}
+/* ① 中央ステージの奥行き（Z-Depth、spec mem_1ChYVN1uqfTbkG5DyUgTSx）。app-panes.ts が「隠れていた
+   pane が現れた瞬間」だけ data-arrive を付け、1 回きりの keyframe で奥から手前へ来る。
+   - stage: 訪問先など、浅い所（-28px）から
+   - depth: ✕ で戻る訪問の出発点。訪問中は data-depth-pushed で「奥へ退いた」扱いになっていて、
+     退いた深さ（--vp-scene-depth-z）と傾き（--vp-scene-tilt-deg）から戻る
+   settings の場面（#app-shell[data-scene="settings"]）で作業面を退かせる形は入れない — 静止中も傾けて
+   おく必要があり、上の containing block の罠と xterm の文字の滲みを常時抱えるため。
+   hit-test の投影（visibility / pointer-events / 全面サイズ）は app-panes.ts のまま変えない —
+   ここで動かすのは transform だけで、layout を動かさないので xterm の fit は走らない。 */
+.pane[data-arrive]{animation:vp-pane-arrive var(--frame-transition-ms) var(--frame-transition-easing);}
+.pane[data-arrive="depth"]{animation-name:vp-pane-return;
+  animation-duration:calc(var(--frame-transition-ms) * 1.3);}
+@keyframes vp-pane-arrive{
+  from{transform:perspective(var(--vp-stage-perspective)) translate3d(0,6px,-28px) scale(.98);}
+  to{transform:perspective(var(--vp-stage-perspective)) translate3d(0,0,0) scale(1);}}
+@keyframes vp-pane-return{
+  from{transform:perspective(var(--vp-stage-perspective)) translate3d(0,6px,var(--vp-scene-depth-z))
+    scale(.96) rotateX(var(--vp-scene-tilt-deg));}
+  to{transform:perspective(var(--vp-stage-perspective)) translate3d(0,0,0) scale(1) rotateX(0deg);}}
+/* 退いた pane の iframe を compositor の scroll hit-test から確実に外す（pane 自体も visibility:hidden
+   だが、iframe 側に visibility:visible が書かれても wheel を吸わないよう二重にする — 2026-07-24 の根治）。 */
+.pane[data-depth-pushed="true"] iframe{visibility:hidden!important;pointer-events:none!important;}
+@media (prefers-reduced-motion:reduce){.pane[data-arrive]{animation:none;}}
 /* Conversation 共通ヘッダ (操縦席、mem `vp-pane-common-header`): tui(xterm)/gui(chat) を跨いで
    載り続ける lane-local な情報 + 操作の strip。DOM の器だけを World A が用意し、中身は
    editor-host bundle の LaneHeader component が #lane-header に mount する
@@ -342,7 +375,33 @@ body.rsb-open #right-sidebar{display:flex;}
 #lane-panes > *{position:absolute;inset:0;background:var(--color-bg,#0f1115);
   outline:1px solid var(--color-border,#2a3040);outline-offset:-1px;}
 /* 要件 3: フォーカスが**視認できる**。内側 ring なので幅を食わず、区切り線とも干渉しない。 */
-#lane-panes > .pane-focused{box-shadow:inset 0 0 0 1px var(--sb-conn-auto,#22E0FF);}
+/* ③ 注目 pane の Elevation: 隣より一段手前に浮く（外側の影）。z-index は resizer（20）と浮いた board
+   （30）より下 — 境界の取っ手を覆わない。spec memory の translateZ(4px) は採らない — 静止中の transform は
+   pane 内の fixed popup の containing block になる（:root の 3D token の注記）。focus していない pane を
+   沈める演出も入れない — 並べた console を読み比べる時に、読んでいる側の文字が暗くなるため。 */
+#lane-panes > .pane-focused{z-index:2;
+  box-shadow:inset 0 0 0 1px var(--sb-conn-auto,#22E0FF),0 10px 28px rgba(0,0,0,.42);}
+/* ③ lead ⇄ sub の Fractal Dive（lane-panes.ts の setActiveLane が data-dive を 1 回付ける）。
+   lead → sub は奥から（in）、sub → lead は手前から（out）、同格は横から（lateral）。 */
+#lane-panes[data-dive]{animation:vp-lane-dive-in 200ms cubic-bezier(.2,.8,.2,1);}
+#lane-panes[data-dive="out"]{animation-name:vp-lane-dive-out;}
+#lane-panes[data-dive="lateral"]{animation-name:vp-lane-dive-lateral;}
+@keyframes vp-lane-dive-in{
+  from{opacity:.55;transform:perspective(var(--vp-stage-perspective)) translate3d(0,6px,-32px) scale(.975);}
+  to{opacity:1;transform:perspective(var(--vp-stage-perspective)) translate3d(0,0,0) scale(1);}}
+@keyframes vp-lane-dive-out{
+  from{opacity:.55;transform:perspective(var(--vp-stage-perspective)) translate3d(0,-6px,24px) scale(1.02);}
+  to{opacity:1;transform:perspective(var(--vp-stage-perspective)) translate3d(0,0,0) scale(1);}}
+@keyframes vp-lane-dive-lateral{
+  from{opacity:.7;transform:perspective(var(--vp-stage-perspective)) translate3d(14px,0,-12px) scale(.99);}
+  to{opacity:1;transform:perspective(var(--vp-stage-perspective)) translate3d(0,0,0) scale(1);}}
+/* ③ 右端の rail から pane を戻す（unstow）と、rail 側から回り込んで開く。 */
+#lane-panes > [data-unstowing="true"]{animation:vp-pane-unstow 220ms cubic-bezier(.2,.8,.2,1);}
+@keyframes vp-pane-unstow{
+  from{opacity:.3;transform:perspective(900px) translate3d(28px,0,-28px) rotateY(-14deg) scale(.94);}
+  to{opacity:1;transform:perspective(900px) translate3d(0,0,0) rotateY(0deg) scale(1);}}
+@media (prefers-reduced-motion:reduce){
+  #lane-panes[data-dive],#lane-panes > [data-unstowing="true"]{animation:none;}}
 #lane-panes > .pane-resizer{inset:0 auto 0 auto;width:8px;transform:translateX(-50%);
   z-index:20;background:transparent;cursor:col-resize;touch-action:none;outline:none;}
 #lane-panes > .pane-resizer::after{content:"";position:absolute;inset:0 3px;background:transparent;}
