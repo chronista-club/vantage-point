@@ -22,7 +22,7 @@ import { createStore } from 'solid-js'
 import { CreoIcon } from '@chronista-club/creo-ui-icons-web'
 import { isTurnClosingKind, REPLAY_WATCHDOG_MS } from './session-now-bridge'
 import { renderMermaidBlocks } from './mermaid-post'
-import { registerVoiceSink, sendVoice } from './voice'
+import { applyVoiceInsertion, registerVoiceSink, sendVoice, voiceSnapshot, type VoiceSnapshot } from './voice'
 import { registerRotoVoiceControl, stopRotoVoice, toggleFocusedVoice, visibleVoiceElement } from './roto-voice'
 import { installVoiceHotkey } from './voice-hotkey'
 import { Marked } from 'marked'
@@ -1600,47 +1600,77 @@ function SessionChatView(props: { lane: string; session: number }) {
   let inputRef: HTMLTextAreaElement | undefined // dequeue 後に composer へフォーカスを移すため
 
   // ---- 音声入力（push-to-talk、voice.ts / Rust の voice/）----------------------------
-  // 裁定（creo mem_1CfTjYYiCsiCUgazoGGugP）: 入力欄が空のときだけ録音できる（書きかけは
-  // 消さない）/ 録音中・認識中は入力欄を編集できない / 認識結果は入力欄に入れるだけで、
-  // 送信はユーザーが Enter で行う（誤認識を送る前に直せるように）。
+  // 裁定（creo mem_1CfTjYYiCsiCUgazoGGugP）: 録音中・認識中は入力欄を編集できない / 認識結果は
+  // 入力欄に入れるだけで、送信はユーザーが Enter で行う（誤認識を送る前に直せるように）。
+  // 書きかけ中でも録音でき、結果は録音を始めた時のカーソル位置に入る（範囲選択は置換）
+  // — creo mem_1ChaZV9XuQRmAjqLS2zPcD で初版の「入力欄が空のときだけ」を解除。
   const [voice, setVoice] = createSignal<'idle' | 'recording' | 'transcribing'>('idle')
   // dispose 中は signal の反映前に両方の音声 cleanup が呼ばれるため、同期フラグで閉じる。
   let voiceRecording = false
   const [voiceError, setVoiceError] = createSignal<string | null>(null)
-  const micDisabled = () => voice() === 'transcribing' || (voice() === 'idle' && draft() !== '')
+  const micDisabled = () => voice() === 'transcribing'
+  // 送れる draft があるか。録音中・認識中は入力欄と同じく送らない — 書きかけのまま録音できる
+  // ので、右 Option / ROTO の切り替え録音中に「送信」を押すと音声抜きで送れてしまう。
+  const draftSendable = () => voice() === 'idle' && draft().trim() !== ''
+  // IME 変換中（未確定文字がある間）は録音を始めない。録音で textarea が disabled になると
+  // 未確定文字が壊れるため。右 Option（voice-hotkey.ts）は変換中そもそも発火しない。
+  let composing = false
+  // 録音開始時の draft とカーソル位置。認識結果はここに差し込む。
+  let voiceAt: VoiceSnapshot | undefined
+  /** 入力欄が再び編集可能になった後で caret を置き、条件を満たすときだけ focus を戻す。 */
+  const placeVoiceCaret = (start: number, end: number) => {
+    queueMicrotask(() => {
+      if (!inputRef) return
+      autosize(inputRef)
+      inputRef.setSelectionRange(start, end)
+      // 他のペインを操作中ならフォーカスは奪わない。
+      const focused = sessionsOf(props.lane)?.focused ?? focusedOf(props.lane)
+      if (activeLane() === props.lane && focused === props.session &&
+          document.documentElement.dataset.midiTarget !== 'false' && visibleVoiceElement(inputRef)) {
+        inputRef.focus()
+        inputRef.setSelectionRange(start, end)
+      }
+    })
+  }
+  /** 認識が終わった（空 / 失敗）が draft は変えない — 録音前の選択範囲を戻す。 */
+  const restoreVoiceCaret = (at: VoiceSnapshot | undefined) => {
+    // 認識中に draft が変わっていたら、控えた index はもう別の文字列を指している。
+    if (at && draft() === at.baseDraft) placeVoiceCaret(at.start, at.end)
+  }
   onCleanup(registerVoiceSink(props.lane, props.session, {
     text: (text) => {
       voiceRecording = false
       setVoice('idle')
+      const at = voiceAt ?? voiceSnapshot(draft(), null, null)
+      voiceAt = undefined
       if (!text) {
         setVoiceError('聞き取れませんでした')
+        restoreVoiceCaret(at)
         return
       }
-      // 認識中に「送信待ち」等を押して入力欄に文字が戻っていることがある（録音中は draft が
-      // 空なのでそれらが押せる）。上書きして消さず、末尾に足す。
-      setDraft(draft() === '' ? text : `${draft()} ${text}`)
-      queueMicrotask(() => {
-        if (!inputRef) return
-        autosize(inputRef)
-        const focused = sessionsOf(props.lane)?.focused ?? focusedOf(props.lane)
-        if (activeLane() === props.lane && focused === props.session &&
-            document.documentElement.dataset.midiTarget !== 'false' && visibleVoiceElement(inputRef)) {
-          inputRef.focus()
-        }
-      })
+      // 入力欄が空のまま録音すると、認識中に「送信待ち」等を押して文字が戻っていることがある
+      // （それらは入力欄が空の時だけ押せる）。その場合は上書きせず末尾に足す（applyVoiceInsertion）。
+      const next = applyVoiceInsertion(at, draft(), text)
+      setDraft(next.draft)
+      placeVoiceCaret(next.caret, next.caret)
     },
     error: (message) => {
       voiceRecording = false
       setVoice('idle')
       setVoiceError(message)
+      const at = voiceAt
+      voiceAt = undefined
+      restoreVoiceCaret(at)
     },
   }))
   const beginVoice = (): boolean => {
     if (voiceRecording || voice() !== 'idle') return false
-    if (draft() !== '') {
-      setVoiceError('入力欄を空にしてから録音してください')
+    if (composing) {
+      setVoiceError('変換を確定してから録音してください')
       return false
     }
+    // ⚠️ setVoice('recording') で textarea が disabled になる前に控える。
+    voiceAt = voiceSnapshot(draft(), inputRef?.selectionStart, inputRef?.selectionEnd)
     setVoiceError(null)
     voiceRecording = true
     setVoice('recording')
@@ -1745,7 +1775,7 @@ function SessionChatView(props: { lane: string; session: number }) {
     sendCodexInputTo(lc, props.lane, props.session, action, text, images)
   const queueDraft = () => {
     const text = draft().trim()
-    if (!text) return
+    if (!text || !draftSendable()) return
     if (steerTurnActive()) {
       // type-ahead は画像を運ばない（従来どおり）— 添付は composer に残す
       queuePendingDraft(text)
@@ -1761,7 +1791,7 @@ function SessionChatView(props: { lane: string; session: number }) {
   const submit = () => {
     const lane = props.lane
     const text = draft().trim()
-    if (!text || lc.state.submission || codexInputBusy()) return
+    if (!text || !draftSendable() || lc.state.submission || codexInputBusy()) return
     if (codexTurnActive()) {
       const turn = lc.state.codexQueue?.turn_id
       if (!turn || !sendCodexInput({ kind: 'steer', text, turn_id: turn }, text, toWirePayload(attachments()))) return
@@ -2361,6 +2391,9 @@ function SessionChatView(props: { lane: string; session: number }) {
               setDraft(e.currentTarget.value)
               autosize(e.currentTarget)
             }}
+            onCompositionStart={() => { composing = true }}
+            onCompositionEnd={() => { composing = false }}
+            onBlur={() => { composing = false }}
             /* 画像の貼り付け / drop（2026-08-30）。画像を拾えた時だけ既定動作を止める
                — text の貼り付けは今まで通り textarea に入る。 */
             onPaste={(e) => {
@@ -2423,12 +2456,10 @@ function SessionChatView(props: { lane: string; session: number }) {
             {/* engine 別 settings（model / effort / permission …）: agent → panel の表で引く。 */}
             <EngineSettingsPanel lane={props.lane} session={props.session} lc={lc} rosterEntry={rosterEntry} />
             <div class="conversation-actions-spacer" />
-            {/* 音声入力: 押している間だけ録音し、離すと認識して入力欄に入れる */}
+            {/* 音声入力: 押している間だけ録音し、離すと認識してカーソル位置に入れる */}
             <button class={["conversation-mic", { recording: voice() === 'recording' }]}
               disabled={micDisabled()}
-              title={voice() === 'idle' && draft() !== ''
-                ? '音声入力は入力欄が空のときだけ使えます'
-                : '押している間だけ録音（離すと入力欄に入ります）'}
+              title="押している間だけ録音（離すとカーソル位置に入ります）"
               onPointerDown={startVoice} onPointerUp={stopVoice} onPointerCancel={stopVoice}
               onLostPointerCapture={stopVoice}>
               <CreoIcon name="ph:microphone" size={12} />
@@ -2443,7 +2474,7 @@ function SessionChatView(props: { lane: string; session: number }) {
                 「次に実行する」になる（mako 2026-09-23、agy / grok は 2026-11-28）。Codex は従来の並び（送信ボタン = 今伝える）。 */}
             <Show when={steerTurnActive()}>
               <button class="conversation-send" onClick={submit}
-                disabled={!draft().trim() || !!state().submission}
+                disabled={!draftSendable() || !!state().submission}
                 title="今の応答に差し込む（Enter）">
                 <CreoIcon name="ph:paper-plane-right" size={12} /> 今伝える
               </button>
@@ -2451,19 +2482,19 @@ function SessionChatView(props: { lane: string; session: number }) {
             <Show when={codexTurnActive()}>
               <button class="conversation-stop" onClick={queueDraft}
                 title="今の応答が終わってから送る"
-                disabled={!draft().trim() || !state().codexQueue?.ready || codexInputBusy()}>
+                disabled={!draftSendable() || !state().codexQueue?.ready || codexInputBusy()}>
                 次に実行する
               </button>
             </Show>
             <Show when={steerTurnActive()} fallback={
-              <button class="conversation-send" onClick={submit} disabled={!draft().trim() || !!state().submission || codexInputBusy()
+              <button class="conversation-send" onClick={submit} disabled={!draftSendable() || !!state().submission || codexInputBusy()
                 || (codexTurnActive() && (!state().codexQueue?.ready || !state().codexQueue?.turn_id))}
                 title={codexTurnActive() ? '今の応答に差し込む' : undefined}>
                 <CreoIcon name="ph:paper-plane-right" size={12} /> {codexTurnActive() ? '今伝える' : '送信'}
               </button>
             }>
               <button class="conversation-stop" onClick={queueDraft}
-                disabled={!draft().trim()}
+                disabled={!draftSendable()}
                 title="今の応答が終わってから送る">
                 次に実行する
               </button>

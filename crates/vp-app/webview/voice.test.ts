@@ -1,7 +1,9 @@
 // 音声入力（push-to-talk）: chat 入力欄の🎙。creo mem_1CfTjYYiCsiCUgazoGGugP（[音声入力 1]）。
-// 裁定: 入力欄が空のときだけ録音できる / 録音中・認識中は入力欄を編集できない /
-// 認識結果は入力欄に入れるだけ（送信はユーザーが Enter）。
-import { expect, it } from 'vitest'
+// 裁定: 録音中・認識中は入力欄を編集できない / 認識結果は入力欄に入れるだけ（送信はユーザーが Enter）。
+// 書きかけ中でも録音でき、結果はカーソル位置に入る（範囲選択は置換）— creo mem_1ChaZV9XuQRmAjqLS2zPcD
+// （初版の「入力欄が空のときだけ」を解除）。
+import { describe, expect, it } from 'vitest'
+import { applyVoiceInsertion, voiceSnapshot } from './voice'
 import { build } from 'esbuild'
 import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'
 import { Window, type HTMLButtonElement, type HTMLElement, type HTMLTextAreaElement } from 'happy-dom'
@@ -103,20 +105,127 @@ it('unmounting while recording sends voice:stop so the mic is not left open', as
   }
 }, 20000)
 
-it('the mic is only available while the composer is empty', async () => {
-  const { window, input, mic, press, voiceSent } = await mountChat()
+// ---- カーソル位置への挿入（純関数）----
+describe('voiceSnapshot / applyVoiceInsertion', () => {
+  it('clamps and normalizes the selection, falling back to the end', () => {
+    expect(voiceSnapshot('abc', 1, 2)).toEqual({ baseDraft: 'abc', start: 1, end: 2 })
+    expect(voiceSnapshot('abc', 3, 1)).toEqual({ baseDraft: 'abc', start: 1, end: 3 })
+    expect(voiceSnapshot('abc', -4, 99)).toEqual({ baseDraft: 'abc', start: 0, end: 3 })
+    expect(voiceSnapshot('abc', null, null)).toEqual({ baseDraft: 'abc', start: 3, end: 3 })
+    expect(voiceSnapshot('', undefined, undefined)).toEqual({ baseDraft: '', start: 0, end: 0 })
+  })
+  it('inserts at the caret without adding spaces, and replaces a selection', () => {
+    const base = 'こんにちは世界'
+    expect(applyVoiceInsertion(voiceSnapshot(base, 5, 5), base, '美しい')).toEqual({ draft: 'こんにちは美しい世界', caret: 8 })
+    expect(applyVoiceInsertion(voiceSnapshot(base, 0, 0), base, '美しい')).toEqual({ draft: '美しいこんにちは世界', caret: 3 })
+    expect(applyVoiceInsertion(voiceSnapshot(base, 7, 7), base, '美しい')).toEqual({ draft: 'こんにちは世界美しい', caret: 10 })
+    expect(applyVoiceInsertion(voiceSnapshot(base, 3, 7), base, 'X')).toEqual({ draft: 'こんにX', caret: 4 })
+  })
+  it('appends to text that changed while recognizing instead of trusting stale indices', () => {
+    expect(applyVoiceInsertion(voiceSnapshot('', 0, 0), '戻した文章', '続き')).toEqual({ draft: '戻した文章 続き', caret: 8 })
+    expect(applyVoiceInsertion(voiceSnapshot('abc', 1, 1), '', '続き')).toEqual({ draft: '続き', caret: 2 })
+  })
+})
+
+const typeDraft = (window: Window, input: HTMLTextAreaElement, value: string) => {
+  input.value = value
+  dispatchDom(input, new window.Event('input', { bubbles: true }))
+}
+
+it('the mic records while a draft is written and inserts at the caret', async () => {
+  const { window, h, input, mic, press, release, voiceSent } = await mountChat()
   try {
-    input.value = '書きかけ'
-    dispatchDom(input, new window.Event('input', { bubbles: true }))
-    expect(mic().disabled).toBe(true)
-    expect(mic().title).toContain('空')
+    typeDraft(window, input, 'こんにちは世界')
+    expect(mic().disabled).toBe(false)
+    expect(mic().title).toContain('カーソル位置')
+    input.setSelectionRange(5, 5)
     press()
-    expect(voiceSent()).toEqual([])
-    expect(input.value).toBe('書きかけ') // 書きかけは消さない
+    expect(voiceSent().map(m => m.t)).toEqual(['voice:start'])
+    expect(input.value).toBe('こんにちは世界') // 録音中も書きかけは残る
+    release()
+    callDom(h, () => h.voiceText('voice-test/main', 1, '美しい'))
+    await Promise.resolve()
+    expect(input.value).toBe('こんにちは美しい世界')
+    expect([input.selectionStart, input.selectionEnd]).toEqual([8, 8])
+    expect(h.sent.some(m => m.t === 'conversation:submit')).toBe(false)
   } finally {
     await window.happyDOM.close()
   }
-}, 20000) // esbuild bundle 込み（codex-queue.test.ts と同じ）
+}, 20000)
+
+it('right Option inserts at the caret too (head, tail and a replaced selection)', async () => {
+  const { window, h, input } = await mountChat()
+  const tap = () => {
+    dispatchDom(window, new window.KeyboardEvent('keydown', { code: 'AltRight', altKey: true }))
+    dispatchDom(window, new window.KeyboardEvent('keyup', { code: 'AltRight' }))
+  }
+  const say = async (start: number, end: number, text: string) => {
+    input.setSelectionRange(start, end)
+    tap(); tap()
+    callDom(h, () => h.voiceText('voice-test/main', 1, text))
+    await Promise.resolve()
+  }
+  try {
+    typeDraft(window, input, 'こんにちは世界')
+    await say(5, 5, '美しい')
+    expect(input.value).toBe('こんにちは美しい世界')
+    expect([input.selectionStart, input.selectionEnd]).toEqual([8, 8])
+    await say(0, 0, 'あ')
+    expect(input.value).toBe('あこんにちは美しい世界')
+    expect([input.selectionStart, input.selectionEnd]).toEqual([1, 1])
+    await say(11, 11, '。')
+    expect(input.value).toBe('あこんにちは美しい世界。')
+    expect([input.selectionStart, input.selectionEnd]).toEqual([12, 12])
+    await say(3, 6, 'X') // 「にちは」を置換
+    expect(input.value).toBe('あこんX美しい世界。')
+    expect([input.selectionStart, input.selectionEnd]).toEqual([4, 4])
+  } finally {
+    await window.happyDOM.close()
+  }
+}, 20000)
+
+it('empty recognition or an error keeps the draft and the caret', async () => {
+  const { window, h, input, press, release } = await mountChat()
+  const error = () => window.document.querySelector('.conversation-voice-error')?.textContent ?? ''
+  try {
+    typeDraft(window, input, '書きかけの文')
+    input.setSelectionRange(2, 4)
+    press(); release()
+    callDom(h, () => h.voiceText('voice-test/main', 1, ''))
+    await Promise.resolve()
+    expect(error()).toContain('聞き取れませんでした')
+    expect(input.value).toBe('書きかけの文')
+    expect([input.selectionStart, input.selectionEnd]).toEqual([2, 4])
+
+    input.setSelectionRange(3, 3)
+    press(); release()
+    callDom(h, () => h.voiceError('voice-test/main', 1, '認識モデルがありません'))
+    await Promise.resolve()
+    expect(error()).toContain('認識モデルがありません')
+    expect(input.value).toBe('書きかけの文')
+    expect([input.selectionStart, input.selectionEnd]).toEqual([3, 3])
+  } finally {
+    await window.happyDOM.close()
+  }
+}, 20000)
+
+it('the mic does not start while IME composition is in progress', async () => {
+  const { window, input, press, release, voiceSent } = await mountChat()
+  const error = () => window.document.querySelector('.conversation-voice-error')?.textContent ?? ''
+  try {
+    typeDraft(window, input, 'へんかん')
+    dispatchDom(input, new window.Event('compositionstart', { bubbles: true }))
+    press()
+    expect(voiceSent()).toEqual([])
+    expect(error()).toContain('変換を確定してから')
+    expect(input.value).toBe('へんかん')
+    dispatchDom(input, new window.Event('compositionend', { bubbles: true }))
+    press(); release()
+    expect(voiceSent().map(m => m.t)).toEqual(['voice:start', 'voice:stop'])
+  } finally {
+    await window.happyDOM.close()
+  }
+}, 20000)
 
 it('an error is shown and the composer is released; empty recognition is reported too', async () => {
   const { window, h, input, mic, press, release } = await mountChat()
@@ -205,22 +314,26 @@ it('right Option taps toggle start/stop and wait for recognition without sending
   } finally { await window.happyDOM.close() }
 },20000)
 
-it('right Option respects draft, console and hidden composer gates, then stops on blur', async () => {
-  const {window,input,voiceSent} = await mountChat()
+it('right Option records over a draft, respects console and hidden composer gates, then stops on blur', async () => {
+  const {window,h,input,voiceSent} = await mountChat()
+  let sent0 = 0
+  const later = () => voiceSent().slice(sent0)
   const tap = () => {
     dispatchDom(window, new window.KeyboardEvent('keydown',{code:'AltRight',altKey:true}))
     dispatchDom(window, new window.KeyboardEvent('keyup',{code:'AltRight'}))
   }
   try {
-    input.value='書きかけ';dispatchDom(input, new window.Event('input',{bubbles:true}));tap()
-    expect(voiceSent()).toEqual([])
-    expect(window.document.querySelector('.conversation-voice-error')?.textContent).toContain('入力欄を空に')
-    input.value='';dispatchDom(input, new window.Event('input',{bubbles:true}))
-    const term=window.document.createElement('div');term.className='term-session-host pane-focused';window.document.body.append(term)
-    tap();expect(voiceSent()).toEqual([]);term.remove()
-    input.parentElement!.setAttribute('hidden','');tap();expect(voiceSent()).toEqual([]);input.parentElement!.removeAttribute('hidden')
-    tap();dispatchDom(window, new window.Event('blur'))
+    // 書きかけがあっても録音できる（初版の「空のときだけ」は解除）
+    input.value='書きかけ';dispatchDom(input, new window.Event('input',{bubbles:true}));tap();tap()
     expect(voiceSent().map(m=>m.t)).toEqual(['voice:start','voice:stop'])
+    expect(input.value).toBe('書きかけ')
+    callDom(h, () => h.voiceText('voice-test/main',1,''))
+    sent0 = voiceSent().length
+    const term=window.document.createElement('div');term.className='term-session-host pane-focused';window.document.body.append(term)
+    tap();expect(later()).toEqual([]);term.remove()
+    input.parentElement!.setAttribute('hidden','');tap();expect(later()).toEqual([]);input.parentElement!.removeAttribute('hidden')
+    tap();dispatchDom(window, new window.Event('blur'))
+    expect(later().map(m=>m.t)).toEqual(['voice:start','voice:stop'])
   } finally { await window.happyDOM.close() }
 },20000)
 
@@ -254,3 +367,31 @@ it('a recording error releases the shared owner so the next tap starts immediate
     expect(voiceSent().map(m=>m.t)).toEqual(['voice:start','voice:start'])
   } finally { await window.happyDOM.close() }
 },20000)
+
+it('a draft cannot be sent while recording or transcribing (toggle hotkeys leave the hands free)', async () => {
+  // moody-blues #1（2026-12-01）: 書きかけのまま録音できるようになったので、録音中・認識中に
+  // 「送信」を押すと音声抜きで送れてしまう。入力欄と同じく、認識が返るまで送らない。
+  const { window, h, input } = await mountChat()
+  const send = () => [...window.document.querySelectorAll<HTMLButtonElement>('button.conversation-send')].at(-1)!
+  const tap = () => {
+    dispatchDom(window, new window.KeyboardEvent('keydown', { code: 'AltRight', altKey: true }))
+    dispatchDom(window, new window.KeyboardEvent('keyup', { code: 'AltRight' }))
+  }
+  try {
+    typeDraft(window, input, '書きかけ')
+    expect(send().disabled).toBe(false)
+    tap() // 録音中
+    expect(send().disabled).toBe(true)
+    clickDom(send())
+    tap() // 認識中
+    expect(send().disabled).toBe(true)
+    clickDom(send())
+    expect(h.sent.some(m => m.t === 'conversation:submit')).toBe(false)
+    callDom(h, () => h.voiceText('voice-test/main', 1, 'です'))
+    await Promise.resolve()
+    expect(input.value).toBe('書きかけです')
+    expect(send().disabled).toBe(false)
+  } finally {
+    await window.happyDOM.close()
+  }
+}, 20000)
