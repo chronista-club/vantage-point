@@ -1609,6 +1609,9 @@ function SessionChatView(props: { lane: string; session: number }) {
   let voiceRecording = false
   const [voiceError, setVoiceError] = createSignal<string | null>(null)
   const micDisabled = () => voice() === 'transcribing'
+  // 送れる draft があるか。録音中・認識中は入力欄と同じく送らない — 書きかけのまま録音できる
+  // ので、右 Option / ROTO の切り替え録音中に「送信」を押すと音声抜きで送れてしまう。
+  const draftSendable = () => voice() === 'idle' && draft().trim() !== ''
   // IME 変換中（未確定文字がある間）は録音を始めない。録音で textarea が disabled になると
   // 未確定文字が壊れるため。右 Option（voice-hotkey.ts）は変換中そもそも発火しない。
   let composing = false
@@ -1645,8 +1648,8 @@ function SessionChatView(props: { lane: string; session: number }) {
         restoreVoiceCaret(at)
         return
       }
-      // 認識中に「送信待ち」等を押して入力欄に文字が戻っていることがある（録音中も
-      // それらは押せる）。その場合は上書きして消さず、末尾に足す（applyVoiceInsertion）。
+      // 入力欄が空のまま録音すると、認識中に「送信待ち」等を押して文字が戻っていることがある
+      // （それらは入力欄が空の時だけ押せる）。その場合は上書きせず末尾に足す（applyVoiceInsertion）。
       const next = applyVoiceInsertion(at, draft(), text)
       setDraft(next.draft)
       placeVoiceCaret(next.caret, next.caret)
@@ -1772,7 +1775,7 @@ function SessionChatView(props: { lane: string; session: number }) {
     sendCodexInputTo(lc, props.lane, props.session, action, text, images)
   const queueDraft = () => {
     const text = draft().trim()
-    if (!text) return
+    if (!text || !draftSendable()) return
     if (steerTurnActive()) {
       // type-ahead は画像を運ばない（従来どおり）— 添付は composer に残す
       queuePendingDraft(text)
@@ -1788,7 +1791,7 @@ function SessionChatView(props: { lane: string; session: number }) {
   const submit = () => {
     const lane = props.lane
     const text = draft().trim()
-    if (!text || lc.state.submission || codexInputBusy()) return
+    if (!text || !draftSendable() || lc.state.submission || codexInputBusy()) return
     if (codexTurnActive()) {
       const turn = lc.state.codexQueue?.turn_id
       if (!turn || !sendCodexInput({ kind: 'steer', text, turn_id: turn }, text, toWirePayload(attachments()))) return
@@ -2471,7 +2474,7 @@ function SessionChatView(props: { lane: string; session: number }) {
                 「次に実行する」になる（mako 2026-09-23、agy / grok は 2026-11-28）。Codex は従来の並び（送信ボタン = 今伝える）。 */}
             <Show when={steerTurnActive()}>
               <button class="conversation-send" onClick={submit}
-                disabled={!draft().trim() || !!state().submission}
+                disabled={!draftSendable() || !!state().submission}
                 title="今の応答に差し込む（Enter）">
                 <CreoIcon name="ph:paper-plane-right" size={12} /> 今伝える
               </button>
@@ -2479,19 +2482,19 @@ function SessionChatView(props: { lane: string; session: number }) {
             <Show when={codexTurnActive()}>
               <button class="conversation-stop" onClick={queueDraft}
                 title="今の応答が終わってから送る"
-                disabled={!draft().trim() || !state().codexQueue?.ready || codexInputBusy()}>
+                disabled={!draftSendable() || !state().codexQueue?.ready || codexInputBusy()}>
                 次に実行する
               </button>
             </Show>
             <Show when={steerTurnActive()} fallback={
-              <button class="conversation-send" onClick={submit} disabled={!draft().trim() || !!state().submission || codexInputBusy()
+              <button class="conversation-send" onClick={submit} disabled={!draftSendable() || !!state().submission || codexInputBusy()
                 || (codexTurnActive() && (!state().codexQueue?.ready || !state().codexQueue?.turn_id))}
                 title={codexTurnActive() ? '今の応答に差し込む' : undefined}>
                 <CreoIcon name="ph:paper-plane-right" size={12} /> {codexTurnActive() ? '今伝える' : '送信'}
               </button>
             }>
               <button class="conversation-stop" onClick={queueDraft}
-                disabled={!draft().trim()}
+                disabled={!draftSendable()}
                 title="今の応答が終わってから送る">
                 次に実行する
               </button>

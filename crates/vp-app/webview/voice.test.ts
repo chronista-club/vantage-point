@@ -367,3 +367,31 @@ it('a recording error releases the shared owner so the next tap starts immediate
     expect(voiceSent().map(m=>m.t)).toEqual(['voice:start','voice:start'])
   } finally { await window.happyDOM.close() }
 },20000)
+
+it('a draft cannot be sent while recording or transcribing (toggle hotkeys leave the hands free)', async () => {
+  // moody-blues #1（2026-12-01）: 書きかけのまま録音できるようになったので、録音中・認識中に
+  // 「送信」を押すと音声抜きで送れてしまう。入力欄と同じく、認識が返るまで送らない。
+  const { window, h, input } = await mountChat()
+  const send = () => [...window.document.querySelectorAll<HTMLButtonElement>('button.conversation-send')].at(-1)!
+  const tap = () => {
+    dispatchDom(window, new window.KeyboardEvent('keydown', { code: 'AltRight', altKey: true }))
+    dispatchDom(window, new window.KeyboardEvent('keyup', { code: 'AltRight' }))
+  }
+  try {
+    typeDraft(window, input, '書きかけ')
+    expect(send().disabled).toBe(false)
+    tap() // 録音中
+    expect(send().disabled).toBe(true)
+    clickDom(send())
+    tap() // 認識中
+    expect(send().disabled).toBe(true)
+    clickDom(send())
+    expect(h.sent.some(m => m.t === 'conversation:submit')).toBe(false)
+    callDom(h, () => h.voiceText('voice-test/main', 1, 'です'))
+    await Promise.resolve()
+    expect(input.value).toBe('書きかけです')
+    expect(send().disabled).toBe(false)
+  } finally {
+    await window.happyDOM.close()
+  }
+}, 20000)
