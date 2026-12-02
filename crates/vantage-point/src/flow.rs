@@ -276,7 +276,12 @@ impl LatestMsgView {
     }
 
     fn direction(&self, sub_addr: &str) -> MsgDirection {
-        if self.from_addr == sub_addr {
+        let from_canon = crate::capability::wiremsg_store::WireMessage::canonicalize_query_agent(
+            &self.from_addr,
+        );
+        let sub_canon =
+            crate::capability::wiremsg_store::WireMessage::canonicalize_query_agent(sub_addr);
+        if from_canon == sub_canon {
             MsgDirection::FromSub
         } else {
             MsgDirection::FromLead
@@ -583,5 +588,37 @@ mod tests {
             serde_json::to_value(FlowState::HitlPending).unwrap(),
             serde_json::json!("hitl_pending")
         );
+    }
+
+    #[test]
+    fn derive_flow_state_recognizes_sub_aliases_as_from_sub() {
+        // latest_msg_for_agent が `from_addr INSIDE $aliases` で拾った非 `@` / 3 分節エイリアス発の
+        // メッセージも sub 自身の発信（FromSub）として判定され、Completed / HitlPending / Stuck 誤判定防止が成立する
+        for alias in ["vp/lane/feat", "vp/feat", "agent@vp/lane/feat"] {
+            let complete = LatestMsgView {
+                from_addr: alias.to_string(),
+                body_kind: Some("complete".to_string()),
+                created_at_ms: 3_000,
+            };
+            let d = derive_flow_state(Some(&complete), SubStatusView::default(), SUB_ADDR, None);
+            assert_eq!(d.state, FlowState::Completed, "alias={alias}");
+            assert!(d.control_surrender, "alias={alias}");
+
+            let acked_nu = LatestMsgView {
+                from_addr: alias.to_string(),
+                body_kind: Some("needs_user".to_string()),
+                created_at_ms: 3_100,
+            };
+            let dirty_no_commit = SubStatusView {
+                dirty: true,
+                has_commit: false,
+            };
+            let d2 = derive_flow_state(Some(&acked_nu), dirty_no_commit, SUB_ADDR, None);
+            assert_eq!(
+                d2.state,
+                FlowState::Working,
+                "sub 自身の送信が FromLead 誤判定で Stuck に化けてはならない (alias={alias})"
+            );
+        }
     }
 }

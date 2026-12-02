@@ -81,12 +81,11 @@ fn regenerates_agent_tools_bindings() {
         "named tool_router macro が無い"
     );
 
-    // body="custom"（complete / wire_recv）は手書き helper に委譲。
+    // body="custom"（complete / wire_recv / wire_inbox / wire_send）は手書き helper に委譲。
+    assert!(emitted.contains("self.wire_send_impl(params).await"));
     assert!(emitted.contains("self.wire_recv_impl(params).await"));
+    assert!(emitted.contains("self.wire_inbox_impl(params).await"));
     assert!(emitted.contains("self.complete_impl(params).await"));
-
-    // method override（wire_inbox → repo method wire_unread_count）。
-    assert!(emitted.contains("self.quic_call(\"wire_unread_count\", payload)"));
 
     // self_lane inject（from / agent / requester）。
     assert!(emitted.contains("let __self_lane = self.self_lane.from_address()?;"));

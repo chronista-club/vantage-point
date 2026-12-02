@@ -20,9 +20,13 @@
 
 use crate::capability::{WireNotifier, WiremsgStore};
 
-/// bare `"agent"` を reject する (daemon は repo 文脈が無く正規化できない)
+/// 空文字・空白のみ、および bare `"agent"` を reject する (daemon は repo 文脈が無く正規化できない)
 fn validate_addr(addr: &str) -> Result<(), String> {
-    if addr == "agent" {
+    let trimmed = addr.trim();
+    if trimmed.is_empty() {
+        return Err("wire: 空の agent address は指定できません".to_string());
+    }
+    if trimmed == "agent" {
         return Err(
             "wire: bare \"agent\" は中央 store では曖昧です。 repo (port 33000 台) 経由で送るか、 \
              qualified 形 (agent@<repo>) を指定してください"
@@ -34,25 +38,26 @@ fn validate_addr(addr: &str) -> Result<(), String> {
 
 /// wire message の `body` を JSON object に正規化する (unison_server から R2-a で移設)。
 ///
-/// MCP client が `body` の schema (typeless な `serde_json::Value`) を string と
-/// 解釈し、 JSON object を文字列化して送ってくることがある。 string で来た場合は
-/// JSON として parse し直して救済する。 最終的に object でなければ Err —
-/// `wire_messages.body` は SurrealDB 上 `TYPE object` なので、 ここで弾く方が
-/// SurrealDB の coerce エラーより分かりやすい。
+/// - `None` (省略時) → 空 object `{}`
+/// - `String(s)` → MCP client が JSON object を文字列化して送ってきた場合は parse して救済し、
+///   文字列化 JSON 配列 (`"[1, 2]"`) は Err で弾き、平文メッセージ文字列は `{"message": s}` に自動ラップする。
+/// - それ以外の非 object 値 (配列・数値・真偽値・null) → Err (`wire_messages.body` は SurrealDB 上 `TYPE object`)。
 pub(crate) fn coerce_wire_body(
     raw: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
     let body = match raw {
         // 省略時は空 object。
         None => return Ok(serde_json::json!({})),
-        // string で来たら JSON として parse し直す (typeless schema の救済)。
-        Some(serde_json::Value::String(s)) => serde_json::from_str::<serde_json::Value>(&s)
-            .map_err(|e| {
-                format!(
-                    "wire_send: body は JSON object であるべきですが、 string で受信し \
-                     JSON としても parse できません: {e}"
-                )
-            })?,
+        // string で来たら JSON object なら救済し、JSON 配列は弾き、平文文字列は { "message": s } に包む。
+        Some(serde_json::Value::String(s)) => match serde_json::from_str::<serde_json::Value>(&s) {
+            Ok(v @ serde_json::Value::Object(_)) => v,
+            Ok(serde_json::Value::Array(_)) => {
+                return Err(format!(
+                    "wire_send: body は JSON object またはメッセージ文字列であるべきですが配列を受信しました ({s})"
+                ));
+            }
+            _ => serde_json::json!({ "message": s }),
+        },
         Some(v) => v,
     };
     if !body.is_object() {
@@ -128,8 +133,18 @@ pub(crate) async fn wire_send_store(
                 .send_root(&from, &to, body)
                 .await
                 .map_err(|e| format!("wire_send (root) failed: {e}"))?;
-            // 受信者 (= to、 送信者自身は除く) を notify
-            for agent in to.iter().filter(|a| **a != from) {
+            // 受信者 (= msg.to、new_root で送信者の全エイリアスと重複は除外済) を notify
+            let from_canon =
+                crate::capability::wiremsg_store::WireMessage::canonicalize_query_agent(&from);
+            let recipients: Vec<&String> = msg
+                .to
+                .iter()
+                .filter(|a| {
+                    crate::capability::wiremsg_store::WireMessage::canonicalize_query_agent(a)
+                        != from_canon
+                })
+                .collect();
+            for agent in &recipients {
                 notifier.notify(agent).await;
             }
             Ok(serde_json::json!({
@@ -137,7 +152,7 @@ pub(crate) async fn wire_send_store(
                 "id": msg.id,
                 "prev": serde_json::Value::Null,
                 "local_seq": msg.local_seq,
-                "notified": to.iter().filter(|a| **a != from).count(),
+                "notified": recipients.len(),
             }))
         }
     }
@@ -236,14 +251,11 @@ pub(crate) async fn wire_thread_store(
     }))
 }
 
-/// wiremsg の per-agent 未読 count を取得する (read-only、 cursor 不触り)
-///
-/// payload: `{ agent }` → `{ status, total, by_thread }`
 /// wire history handler (read-only、 GUI inbox 表示用 — doc 34 §4 V1)
 ///
 /// payload: `{agent, limit?}`。 agent が関与する直近 message(送受信両方)を新しい順で返す。
 /// 各 message に GUI 描画用の derive flag を添える:
-/// - `inbound`: agent ∈ to(受信)か from == agent(送信)か
+/// - `inbound`: `to` に当該 lane のエイリアスが含まれるか(受信) / 送信か
 /// - `acked`: この agent が ack 済みか(command の「要 ack」badge 用)
 ///
 /// **cursor は一切動かさない** — wire_recv と違い、 GUI が覗いても lane の claude の未読は
@@ -277,6 +289,7 @@ pub(crate) async fn wire_history_store(
         .into_iter()
         .collect();
 
+    let (_, aliases) = crate::capability::wiremsg_store::WireMessage::wire_addr_aliases(&agent);
     let messages: Vec<serde_json::Value> = msgs
         .iter()
         .map(|m| {
@@ -288,7 +301,7 @@ pub(crate) async fn wire_history_store(
                 "body": m.body,
                 "created_at": m.created_at,
                 "local_seq": m.local_seq,
-                "inbound": m.to.contains(&agent),
+                "inbound": m.to.iter().any(|t| aliases.contains(t)),
                 "acked": acked.contains(&m.id),
             })
         })
@@ -296,6 +309,9 @@ pub(crate) async fn wire_history_store(
     Ok(serde_json::json!({ "agent": agent, "count": messages.len(), "messages": messages }))
 }
 
+/// wiremsg の per-agent 未読 count を取得する (read-only、 cursor 不触り)
+///
+/// payload: `{ agent }` → `{ status, total, by_thread }`
 pub(crate) async fn wire_unread_count_store(
     store: &WiremsgStore,
     payload: serde_json::Value,
@@ -321,7 +337,7 @@ pub(crate) async fn wire_unread_count_store(
 
 /// wiremsg の agent 関与最新 message を取得する (read-only、 cursor 不触り)
 ///
-/// payload: `{ agent }`。 「関与」 = `from_addr == agent` OR `to_addrs CONTAINS agent`。
+/// payload: `{ agent }`。 「関与」 = 当該 lane の全エイリアス集合に対する送受信一致。
 pub(crate) async fn wire_latest_msg_store(
     store: &WiremsgStore,
     payload: serde_json::Value,
@@ -412,14 +428,14 @@ pub(crate) async fn dispatch_wire(
 ) -> Result<serde_json::Value, String> {
     match method {
         "send" => {
-            // R2-b: command 着信なら delivery loop を即 wake。 判定は保存前の素の payload で行う —
-            // body が文字列化 JSON の場合 (coerce 救済経路) はここで拾えないが、 その場合も
-            // delivery loop の 30s tick が拾うため fail-open (旧 daemon_wire_send_handler から移植)。
-            let is_command = payload
-                .get("body")
-                .and_then(|b| b.get("category"))
-                .and_then(|c| c.as_str())
-                == Some("command");
+            let is_command = coerce_wire_body(payload.get("body").cloned())
+                .ok()
+                .and_then(|b| {
+                    b.get("category")
+                        .and_then(|c| c.as_str())
+                        .map(|s| s == "command")
+                })
+                .unwrap_or(false);
             let v = wire_send_store(store, notifier, payload).await?;
             if is_command {
                 delivery_notify.notify_one();
@@ -568,13 +584,98 @@ mod tests {
         assert_eq!(inbox["total"], 1, "history 後も未読 1 件のまま");
     }
 
-    /// coerce_wire_body: string で来た JSON object は救済、 非 object は Err (移設に伴う回帰確認)
+    /// coerce_wire_body: string で来た JSON object は救済、 平文 string は { message } に自動ラップ、
+    /// JSON 配列や数値は Err (mem_1ChaZwXSVoUDnD5H3udkEj)
     #[test]
-    fn coerce_wire_body_rescues_stringified_object() {
+    fn coerce_wire_body_rescues_stringified_object_and_wraps_plain_string() {
         let coerced = coerce_wire_body(Some(json!("{\"k\": 1}"))).expect("救済");
         assert_eq!(coerced, json!({"k": 1}));
+        let wrapped =
+            coerce_wire_body(Some(json!("完了しました。確認お願いします"))).expect("平文ラップ");
+        assert_eq!(
+            wrapped,
+            json!({"message": "完了しました。確認お願いします"})
+        );
         assert!(coerce_wire_body(Some(json!("[1, 2]"))).is_err());
         assert!(coerce_wire_body(Some(json!(42))).is_err());
         assert_eq!(coerce_wire_body(None).expect("省略は空 object"), json!({}));
+    }
+
+    /// 非 `@` エイリアス宛 thread への返信・自己宛 root・空アドレス検証・文字列化 command の delivery_notify 起床
+    #[tokio::test]
+    async fn alias_self_exclusion_history_flags_and_stringified_command_notify() {
+        let store = mem_store().await;
+        let notifier = WireNotifier::new();
+        let delivery_notify = tokio::sync::Notify::new();
+
+        // 空・空白のみのアドレスは validate_addr で弾かれる
+        assert!(
+            wire_recv_store(&store, &notifier, json!({"agent": "   ", "timeout": 0}))
+                .await
+                .is_err()
+        );
+
+        // 文字列化 JSON の command 送信で delivery_notify が即起床する
+        let wake_fut = delivery_notify.notified();
+        tokio::pin!(wake_fut);
+        let sent_root = dispatch_wire(
+            &store,
+            &notifier,
+            &delivery_notify,
+            "send",
+            json!({
+                "from": "agent@vp",
+                "to": ["creo-memories/lane/lead"],
+                "body": "{\"category\":\"command\",\"message\":\"review please\"}"
+            }),
+        )
+        .await
+        .expect("dispatch send");
+        tokio::time::timeout(std::time::Duration::from_millis(200), wake_fut)
+            .await
+            .expect("stringified command JSON wakes delivery_notify");
+        let root_id = sent_root["id"].as_str().expect("root id").to_string();
+
+        // 受信側 `agent@creo-memories` が返信しても自分に通知されず、history の inbound も false になる
+        let sent_reply = wire_send_store(
+            &store,
+            &notifier,
+            json!({
+                "from": "agent@creo-memories",
+                "to": [],
+                "reply_to": root_id,
+                "body": "了解しました"
+            }),
+        )
+        .await
+        .expect("send reply");
+        assert_eq!(sent_reply["notified"], 1, "相手 (agent@vp) 1 件のみ通知");
+
+        // 自分自身の別名宛 root 送信も自己除外され notified=0・未読にならない
+        let self_root = wire_send_store(
+            &store,
+            &notifier,
+            json!({
+                "from": "agent@creo-memories",
+                "to": ["creo-memories/lane/lead"],
+                "body": "self note"
+            }),
+        )
+        .await
+        .expect("self root");
+        assert_eq!(self_root["notified"], 0);
+
+        let hist = wire_history_store(&store, json!({"agent": "agent@creo-memories"}))
+            .await
+            .expect("history");
+        let msgs = hist["messages"].as_array().expect("messages");
+        assert_eq!(msgs.len(), 3);
+        // 新しい順: [0] = self_root (outbound), [1] = reply (outbound), [2] = root (inbound)
+        assert_eq!(msgs[0]["inbound"], false);
+        assert_eq!(
+            msgs[1]["inbound"], false,
+            "非 `@` alias thread への返信も outbound"
+        );
+        assert_eq!(msgs[2]["inbound"], true);
     }
 }

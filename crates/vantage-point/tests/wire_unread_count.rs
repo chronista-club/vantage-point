@@ -113,3 +113,200 @@ async fn unread_count_groups_by_thread_root() {
     assert_eq!(counts.len(), 1, "1 thread だけ");
     assert_eq!(*counts.get(&root.id).unwrap(), 3, "3 reply が root に集約");
 }
+
+/// mem_1ChaZwXSVoUDnD5H3udkEj (1): `<repo>`, `agent@<repo>`, `<repo>/lane/lead`,
+/// `agent@<repo>/lane/lead`（および sub の `<repo>/lane/<sub>`, `agent@<repo>/lane/<sub>`）宛てが
+/// 単一の canonical lane として `unread_count_by_thread` / `recv` で一括取得できること。
+#[tokio::test]
+async fn recv_and_unread_count_unify_all_lane_aliases() {
+    let store = make_store().await;
+
+    for addr in [
+        "creo-memories",
+        "agent@creo-memories",
+        "creo-memories/lane/lead",
+        "agent@creo-memories/lane/lead",
+    ] {
+        store
+            .send_root("agent@vantage-point", &[addr.to_string()], body(addr))
+            .await
+            .unwrap();
+    }
+
+    // どのエイリアス名で問い合わせても全 4 件の未読が見え、cursor は動かない
+    for query_alias in [
+        "agent@creo-memories",
+        "creo-memories",
+        "creo-memories/lane/lead",
+    ] {
+        let counts = store.unread_count_by_thread(query_alias).await.unwrap();
+        let total: u64 = counts.values().sum();
+        assert_eq!(total, 4, "alias={query_alias} で 4 件すべて見える");
+    }
+
+    // 1 回の recv で全 4 件を一括取得し、単一の canonical cursor が進む
+    let recvd = store.recv("agent@creo-memories").await.unwrap();
+    assert_eq!(recvd.len(), 4);
+
+    for query_alias in [
+        "agent@creo-memories",
+        "creo-memories",
+        "creo-memories/lane/lead",
+    ] {
+        let after = store.unread_count_by_thread(query_alias).await.unwrap();
+        assert_eq!(
+            after.values().sum::<u64>(),
+            0,
+            "recv 後は全エイリアスで未読 0"
+        );
+    }
+
+    // sub lane でも `<repo>/lane/<sub>` / `agent@<repo>/lane/<sub>` / `agent@<repo>/<sub>` が統合される
+    for sub_addr in [
+        "creo-memories/lane/purge-worker",
+        "agent@creo-memories/lane/purge-worker",
+        "agent@creo-memories/purge-worker",
+    ] {
+        store
+            .send_root(
+                "agent@vantage-point",
+                &[sub_addr.to_string()],
+                body(sub_addr),
+            )
+            .await
+            .unwrap();
+    }
+    let sub_counts = store
+        .unread_count_by_thread("creo-memories/lane/purge-worker")
+        .await
+        .unwrap();
+    assert_eq!(sub_counts.values().sum::<u64>(), 3);
+    let sub_recvd = store
+        .recv("agent@creo-memories/purge-worker")
+        .await
+        .unwrap();
+    assert_eq!(sub_recvd.len(), 3);
+}
+
+/// 同一時点で lead・通常 sublane・`"lane"` という名前の sublane・他 repo の未読が共存していても、
+/// 互いの未読数や read cursor を一切汚染しないこと。
+#[tokio::test]
+async fn recv_and_unread_count_isolate_sublanes_named_lane_and_other_repos() {
+    let store = make_store().await;
+
+    // 4 つの独立した同値類へ同時に投函する
+    for addr in [
+        "creo-memories",
+        "agent@creo-memories",
+        "creo-memories/lane/lead",
+        "agent@creo-memories/sub/main",
+    ] {
+        store
+            .send_root("agent@sender", &[addr.to_string()], body(addr))
+            .await
+            .unwrap();
+    }
+    for addr in [
+        "creo-memories/lane/purge-worker",
+        "agent@creo-memories/purge-worker",
+    ] {
+        store
+            .send_root("agent@sender", &[addr.to_string()], body(addr))
+            .await
+            .unwrap();
+    }
+    for addr in ["creo-memories/lane", "agent@creo-memories/lane"] {
+        store
+            .send_root("agent@sender", &[addr.to_string()], body(addr))
+            .await
+            .unwrap();
+    }
+    for addr in ["vantage-point", "vantage-point/lane/lead"] {
+        store
+            .send_root("agent@sender", &[addr.to_string()], body(addr))
+            .await
+            .unwrap();
+    }
+
+    // 同時点での在庫数が完全に分離されている
+    assert_eq!(
+        store
+            .unread_count_by_thread("creo-memories")
+            .await
+            .unwrap()
+            .values()
+            .sum::<u64>(),
+        4
+    );
+    assert_eq!(
+        store
+            .unread_count_by_thread("creo-memories/lane/purge-worker")
+            .await
+            .unwrap()
+            .values()
+            .sum::<u64>(),
+        2
+    );
+    assert_eq!(
+        store
+            .unread_count_by_thread("creo-memories/lane")
+            .await
+            .unwrap()
+            .values()
+            .sum::<u64>(),
+        2
+    );
+    assert_eq!(
+        store
+            .unread_count_by_thread("vantage-point")
+            .await
+            .unwrap()
+            .values()
+            .sum::<u64>(),
+        2
+    );
+
+    // lead が recv しても、sublane ("purge-worker" / "lane") と他 repo の未読は一切減らない
+    let lead_recvd = store.recv("creo-memories/lane/lead").await.unwrap();
+    assert_eq!(lead_recvd.len(), 4);
+    assert_eq!(
+        store
+            .unread_count_by_thread("agent@creo-memories")
+            .await
+            .unwrap()
+            .values()
+            .sum::<u64>(),
+        0
+    );
+    assert_eq!(
+        store
+            .unread_count_by_thread("agent@creo-memories/purge-worker")
+            .await
+            .unwrap()
+            .values()
+            .sum::<u64>(),
+        2
+    );
+    assert_eq!(
+        store
+            .unread_count_by_thread("creo-memories/lane")
+            .await
+            .unwrap()
+            .values()
+            .sum::<u64>(),
+        2
+    );
+    assert_eq!(
+        store
+            .unread_count_by_thread("agent@vantage-point")
+            .await
+            .unwrap()
+            .values()
+            .sum::<u64>(),
+        2
+    );
+
+    // sublane "lane" も独立して 2 件 drain できる
+    let sub_lane_recvd = store.recv("creo-memories/lane").await.unwrap();
+    assert_eq!(sub_lane_recvd.len(), 2);
+}

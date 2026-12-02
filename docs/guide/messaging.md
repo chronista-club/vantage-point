@@ -68,7 +68,7 @@ store が扱う table:
 
 ### 1.2 per-agent 単一 cursor（`local_seq` 厳密単調）
 
-- 既読管理は **per-agent 単一 cursor**（`agent_cursor`、1 agent 1 行）。「未読」は thread ごとの participation ではなく `agent ∈ to_addrs AND local_seq > last_read` で derive する（`fetch_unread`、`wiremsg_store.rs:340`）。
+- 既読管理は **per-agent 単一 cursor**（`agent_cursor`、1 agent 1 行）。「未読」は thread ごとの participation ではなく、自 lane の全エイリアス集合 `aliases`（例: `agent@<repo>` / `<repo>` / `<repo>/lane/lead` / `agent@<repo>/lane/lead`、sub なら `agent@<repo>/<sub>` / `<repo>/lane/<sub>` 等）に対して `to_addrs CONTAINSANY $aliases AND local_seq > last_read` で derive し、cursor は canonical な `agent@<repo>`（または `agent@<repo>/<sub>`）1 本で進める（`fetch_unread`、`wiremsg_store.rs`）。MCP `wire_recv` / `wire_inbox` は `agent_id` 省略時に自 lane、単一エイリアス指定時に対象 lane の全エイリアスを一括照会する。また `wire_send` の `body` は JSON Schema 上 object を明示しつつ、文字列化 JSON object の救済と平文文字列の `{"message": "..."}` 自動ラップに対応する。
 - `local_seq` は **ローカル accumulation の厳密単調 ingestion 順序**。`WiremsgStore` が持つ `Arc<AtomicU64>` の `fetch_add(1)` を INSERT 毎に採番し、起動時に `math::max(local_seq)` で復元する（`wiremsg_store.rs:194`）。
 - **なぜ `created_at`（epoch ms）でなく `local_seq` か**: 旧 cursor は `created_at` 比較で、同一 ms 衝突や cross-process clock skew で message を取りこぼした。`local_seq` はこれを構造的に防ぐ（R1、決定 F4-2）。`created_at` は thread 内の表示順のためだけに残り、cursor 比較には使わない。
 - `wire_recv` の 1 回で「未読取得 + cursor 前進」を行う（`recv_and_advance`、`wiremsg_store.rs:346`）。cursor は取得済 message の `local_seq` 最大値まで進む。未読が空なら cursor は触らない。
