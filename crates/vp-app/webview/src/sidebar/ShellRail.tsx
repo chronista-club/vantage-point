@@ -135,10 +135,14 @@ export const SHELL_RAIL_CSS = `
 /* rail icon の用事 dot（Lanes = input 待ちの lane が在る）— slim badge の awaiting と同じ語彙。 */
 .vp-rail-flag{position:absolute;top:3px;right:3px;width:7px;height:7px;border-radius:50%;
   background:var(--sb-conn-hitl,#FF4A2D);}
-/* peek の面は Light Grid の地（void）のまま。右の境界線は .vp-sidebar-shell の inset が引くので、
-   creo-ui の border は外す（二重線にしない）。 */
+/* peek の面は Light Grid の地（void）のまま。右の境界線は creo-ui の border-right（子要素の選択タブで
+   覆えない）を消し、inset box-shadow で引く — header から machine 帯下端まで貫通しつつ、選択タブの
+   不透明背景（margin-right:-12px）が右端をマスクしてメイン領域へ地続きにつながる。
+   .vp-sidebar-shell ではなく peek 側に置くことで、slim（data-expanded="false"）時に Rail 列の
+   border-right（--lg-hairline）と二重線・色干渉を起こさない。 */
 #sidebar-root [data-region="leftEdge"] > [data-expanded]{background:transparent;}
-#sidebar-root [data-region="leftEdge"] > [data-expanded="true"]{border-right:none;}
+#sidebar-root [data-region="leftEdge"] > [data-expanded="true"]{border-right:none;
+  box-shadow:inset calc(-1 * var(--sb-selection-width)) 0 0 var(--sb-selection-border);}
 /* ② 3D の動き（spec mem_1ChYVN1uqfTbkG5DyUgTSx）。
    ⚠️ 静止中は transform / perspective を何も残さない — どちらも position:fixed の子孫の containing block を
    作る。今の peek の中に fixed の popup は無い（ContextMenu は Shell 直下、AtlasPicker は body へ portal）が、
