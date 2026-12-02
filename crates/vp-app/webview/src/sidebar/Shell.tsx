@@ -56,9 +56,9 @@ export function Shell() {
 	// pseudo-route を作業の選択に追随させ、#app-shell に場面を映す（doc 87 §3）。
 	useRouteSync();
 
-	// Preserve the saved relative order within both lifecycle sections.
-	const ordered = createMemo(() =>
-		resolveRepoOrder(sidebar.processes, sidebar.currents_order),
+	// slim の badge 列は CURRENTs と同じく稼働中 repo のみを保存順で並べる（PAUSED は除外）。
+	const runningOrdered = createMemo(() =>
+		resolveRepoOrder(sidebar.processes, sidebar.currents_order).filter(isRunningProcess),
 	);
 
 	// 選んだ lane の行を見える位置へ寄せる（mako 2026-11-06「サイドバーも、表示されるように追随する」）。
@@ -132,7 +132,7 @@ export function Shell() {
 				onSelect={(id) => clickRail(id as ShellRailId)}
 				columnCenter={
 					<Show when={sidebarForm() === "slim"}>
-						<SlimBadges ordered={ordered()} />
+						<SlimBadges ordered={runningOrdered()} />
 					</Show>
 				}
 				columnBottom={
@@ -313,7 +313,7 @@ export const SHELL_RAIL_REGISTRY: readonly RailDef[] = SHELL_RAILS.map((r) => ({
 }));
 
 /**
- * slim の列に並ぶ repo badge（旧 SlimRail、sidebar view modes `[`）。
+ * slim の列に並ぶ稼働中 repo badge（旧 SlimRail、sidebar view modes `[`）。PAUSED（停止中 repo）は除外。
  *
  * 情報は「repo の存在 / presence / 用事（awaiting）」の 3 点に圧縮する。操作は
  * 「badge click = Lanes の peek を開いて該当 repo を flash」の 1 動詞だけ — slim は監視の形で、
@@ -447,7 +447,11 @@ html,body{margin:0;height:100%;overflow:hidden;}
 /* 面の色は選択行とメインで共有。輪郭は選択状態だけに属し、Editor の検査枠とは別。
    枠を疑似要素に重ねることで線幅変更・選択切替が行高を変えない。 */
 #host{--color-bg:var(--sb-selection-bg);background:var(--sb-selection-bg);}
-#shell-resizer-left:not(:hover):not(.dragging){background:var(--sb-selection-bg);}
+/* 左境界の取っ手は掴み幅 5px（margin:0 -2px → grid track 1px）。静止時は左右 2px を透明のまま残し、
+   peek 右端の縦境界線を塗り潰さず中央 1px の隙間だけを --sb-selection-bg で埋める。
+   :hover / .dragging ではこの規則が外れ、main_area.rs の 5px 全幅ハイライトがそのまま効く。 */
+#shell-resizer-left:not(:hover):not(.dragging){box-sizing:border-box;padding:0 2px;
+  background-color:var(--sb-selection-bg);background-clip:content-box;}
 #sidebar-root{height:100%;position:relative;
   /* Light Grid: 地は void。 sidebar スコープの再スキンはここから下の .vp-* 系にのみ効く。 */
   background:var(--lg-void,#05070A);color:var(--lg-hot,#EAFBFF);
@@ -474,9 +478,8 @@ html,body{margin:0;height:100%;overflow:hidden;}
    (PR #439 dogfood feedback — 当時は FileExplorer で踏んだ。 picker は code pane 化で退役)。
    (+ Light Grid: ::before の ambience grid より上に content を置く役も担う) */
 .vp-operation-error{color:var(--color-status-error,#f0a3a3);padding:8px;overflow-wrap:anywhere;font-size:12px;}
-/* 選択タブへつながる境界線は header / footer を含む全面に引く。 */
-.vp-sidebar-shell{position:relative;display:flex;flex-direction:column;height:100%;
-  box-shadow:inset calc(-1 * var(--sb-selection-width)) 0 0 var(--sb-selection-border);}
+/* 右端の縦境界線は ShellRail.tsx の peek（[data-expanded="true"]）側で inset 描画する（slim 時の二重線防止）。 */
+.vp-sidebar-shell{position:relative;display:flex;flex-direction:column;height:100%;}
 /* 横線ゼロ方針 (mako 019f50fe): 画面に残ってよい横線は session tap だけ。
    header 下線 / Daemon・Devices 上線 / detail 破線は全削除、 区切りは spacing で。 */
 .vp-sidebar-header{flex:0 0 auto;display:flex;align-items:center;gap:6px;

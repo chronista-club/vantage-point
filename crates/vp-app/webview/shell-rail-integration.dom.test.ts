@@ -19,6 +19,7 @@ type Probe = Window & {
 	sent: { t: string }[];
 	selectLane(addr: string): void;
 	setAwaiting(addr: string): void;
+	setProcesses(procs: { path: string; name: string; state?: string; expanded: boolean }[]): void;
 	SHELL_RAILS: { id: string; label: string; order: number; anchor: string }[];
 };
 
@@ -52,6 +53,7 @@ beforeAll(async () => {
           active_lane_address: addr });
         window.selectLane = addr => applySidebarState(base(addr, null));
         window.setAwaiting = addr => applySidebarState(base('vp/lane/lead', addr));
+        window.setProcesses = procs => applySidebarState({ ...base('vp/lane/lead', null), processes: procs });
         window.selectLane('vp/lane/lead');
         render(() => createComponent(Shell, {}), document.getElementById('sidebar-root'));
       `,
@@ -233,6 +235,36 @@ describe("slim（peek を畳む）", () => {
 		);
 		expect(Array.from(badges).map((b) => b.textContent)).toEqual(["V", "C"]);
 		expect(q(win, 'nav[aria-label="Rail"] .anchor-bottom .vp-slim-foot')).not.toBeNull();
+	});
+
+	it("PAUSED（stopped / error / state 未設定）の非稼働 repo は slim の .vp-slim-badge に出ない", () => {
+		const win = fixture();
+		callDom(win, () =>
+			win.setProcesses([
+				{ path: "/alpha", name: "alpha", state: "running", expanded: true },
+				{ path: "/paused", name: "paused", state: "stopped", expanded: false },
+				{ path: "/boot", name: "boot", state: "starting", expanded: false },
+				{ path: "/broken", name: "broken", state: "error", expanded: false },
+				{ path: "/closing", name: "closing", state: "stopping", expanded: false },
+				{ path: "/unknown", name: "unknown", expanded: false },
+			]),
+		);
+		click(win, "lanes");
+		const badges = Array.from(
+			win.document.querySelectorAll('nav[aria-label="Rail"] .anchor-center .vp-slim-badge'),
+		);
+		expect(badges.map((b) => b.getAttribute("title"))).toEqual(["alpha", "boot", "closing"]);
+		expect(badges.map((b) => b.textContent)).toEqual(["A", "B", "C"]);
+
+		// 全件停止中なら badge は 0 件になる
+		callDom(win, () =>
+			win.setProcesses([
+				{ path: "/paused", name: "paused", state: "stopped", expanded: false },
+			]),
+		);
+		expect(
+			win.document.querySelectorAll('nav[aria-label="Rail"] .anchor-center .vp-slim-badge'),
+		).toHaveLength(0);
 	});
 
 	it("full では badge 列を出さない（名簿と二重にしない）", () => {
