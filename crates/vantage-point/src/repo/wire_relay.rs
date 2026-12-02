@@ -29,6 +29,47 @@ fn normalize_agent_addr(addr: &str, self_repo: &str) -> String {
     }
 }
 
+/// `wire_recv` / `wire_unread_count` の payload から照会先 agent アドレスを取り出して正規化する。
+/// `agent_id` と `agent` の両方に `trim` + 非空判定をかけ（`agent` 指定があるときの `agent_id: "agent"` は
+/// sublane 文脈を潰さないよう `agent` に譲る）、空白のみの文字列で空アドレスが通るのを防ぐ。
+fn resolve_relay_query_agent(payload: &serde_json::Value, self_repo: &str) -> Option<String> {
+    let fallback_agent = payload
+        .get("agent")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_agent = payload
+        .get("agent_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && (*s != "agent" || fallback_agent.is_none()))
+        .or(fallback_agent)?;
+    if raw_agent == "vp-cli"
+        || raw_agent.chars().any(char::is_whitespace)
+        || raw_agent.starts_with('/')
+        || raw_agent.ends_with('/')
+        || raw_agent.starts_with('@')
+        || raw_agent.ends_with('@')
+        || raw_agent.contains("//")
+        || raw_agent.contains("@/")
+        || raw_agent.matches('@').count() > 1
+    {
+        return None;
+    }
+    let normalized = normalize_agent_addr(raw_agent, self_repo);
+    let canonical =
+        crate::capability::wiremsg_store::WireMessage::canonicalize_query_agent(&normalized);
+    if canonical.is_empty()
+        || canonical == "vp-cli"
+        || canonical.ends_with('@')
+        || canonical.ends_with('/')
+    {
+        None
+    } else {
+        Some(canonical)
+    }
+}
+
 /// wiremsg を送信する (R2-a: daemon 中央 store への proxy)
 ///
 /// payload: `{ from, to: [..], body, reply_to? }`
@@ -70,15 +111,13 @@ pub(crate) async fn handle_wire_send(
 
 /// wiremsg を受信する (R2-a: daemon 中央 store への proxy、 long-poll は daemon 側)
 ///
-/// payload: `{ agent, timeout? }` — timeout の clamp (default 5s / max 30s) も daemon 側。
+/// payload: `{ agent, agent_id?, timeout? }` — `agent_id` が非空なら優先し、無ければ `agent` を採用する。
+/// timeout の clamp (default 5s / max 30s) も daemon 側。
 pub(crate) async fn handle_wire_recv(
     state: &RepoState,
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let agent = payload
-        .get("agent")
-        .and_then(|v| v.as_str())
-        .map(|s| normalize_agent_addr(s, &state.repo_name))
+    let agent = resolve_relay_query_agent(&payload, &state.repo_name)
         .ok_or_else(|| "wire_recv: 'agent' required".to_string())?;
     let timeout = payload.get("timeout").and_then(|v| v.as_u64()).unwrap_or(5);
     super::daemon_wire::call(
@@ -147,15 +186,13 @@ pub(crate) async fn handle_wire_needs_user_pending(
 
 /// wiremsg の per-agent 未読 count を取得する (R2-a: daemon proxy、 read-only)
 ///
-/// payload: `{ agent }`。 `flow_progress` の集約 view / `wire_inbox` MCP tool で使う。
+/// payload: `{ agent, agent_id? }` — `agent_id` が非空なら優先し、無ければ `agent` を採用する。
+/// `flow_progress` の集約 view / `wire_inbox` MCP tool で使う。
 pub(crate) async fn handle_wire_unread_count(
     state: &RepoState,
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let agent = payload
-        .get("agent")
-        .and_then(|v| v.as_str())
-        .map(|s| normalize_agent_addr(s, &state.repo_name))
+    let agent = resolve_relay_query_agent(&payload, &state.repo_name)
         .ok_or_else(|| "wire_unread_count: 'agent' required".to_string())?;
     super::daemon_wire::call(
         "/api/wire/unread-count",
@@ -189,7 +226,8 @@ pub(crate) async fn handle_wire_ack(
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_agent_addr;
+    use super::{normalize_agent_addr, resolve_relay_query_agent};
+    use serde_json::json;
 
     #[test]
     fn normalize_bare_agent_to_qualified() {
@@ -202,5 +240,63 @@ mod tests {
         assert_eq!(normalize_agent_addr("agent@other", "vp"), "agent@other");
         assert_eq!(normalize_agent_addr("agent@vp/sub", "vp"), "agent@vp/sub");
         assert_eq!(normalize_agent_addr("board@vp", "vp"), "board@vp");
+    }
+
+    #[test]
+    fn resolve_relay_query_agent_trims_both_fields_and_prioritizes_agent_id() {
+        assert_eq!(
+            resolve_relay_query_agent(
+                &json!({"agent": "agent@vantage-point", "agent_id": "creo-memories/lane/lead"}),
+                "vantage-point"
+            )
+            .as_deref(),
+            Some("agent@creo-memories")
+        );
+        assert_eq!(
+            resolve_relay_query_agent(
+                &json!({"agent": "  creo-memories  ", "agent_id": "   "}),
+                "vantage-point"
+            )
+            .as_deref(),
+            Some("agent@creo-memories")
+        );
+        assert_eq!(
+            resolve_relay_query_agent(&json!({"agent": "agent"}), "vantage-point").as_deref(),
+            Some("agent@vantage-point")
+        );
+        assert_eq!(
+            resolve_relay_query_agent(
+                &json!({"agent": "agent@vantage-point/sub1", "agent_id": "agent"}),
+                "vantage-point"
+            )
+            .as_deref(),
+            Some("agent@vantage-point/sub1")
+        );
+        assert_eq!(
+            resolve_relay_query_agent(&json!({"agent": "   "}), "vantage-point"),
+            None
+        );
+        assert_eq!(
+            resolve_relay_query_agent(&json!({"agent_id": ""}), "vantage-point"),
+            None
+        );
+        for invalid in [
+            "vp-cli",
+            "/bad",
+            "bad/",
+            "@bad",
+            "bad@",
+            "a//b",
+            "agent@/lead",
+            "a@b@c",
+            "creo-memories /lead",
+            "foo bar",
+        ] {
+            assert_eq!(
+                resolve_relay_query_agent(&json!({"agent_id": invalid}), "vantage-point"),
+                None,
+                "invalid agent_id should be rejected: {invalid}"
+            );
+        }
     }
 }

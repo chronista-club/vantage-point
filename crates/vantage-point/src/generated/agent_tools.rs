@@ -18,7 +18,7 @@ pub struct WireSendParams {
     )]
     pub to: Vec<String>,
     #[schemars(
-        description = "Message body as a JSON object.",
+        description = "Message body as a JSON object (if a plain string is passed, it is automatically wrapped as {\"message\": \"...\"}).",
         with = "std::collections::HashMap<String, serde_json::Value>"
     )]
     pub body: serde_json::Value,
@@ -34,6 +34,10 @@ pub struct WireRecvParams {
         description = "Timeout in seconds to wait for unread messages (default: 5, max: 30). Returns immediately if unread messages exist."
     )]
     pub timeout: Option<u64>,
+    #[schemars(
+        description = "Optional target lane/agent alias (e.g. 'agent@creo-memories', 'creo-memories', 'creo-memories/lane/lead'). Omit to receive across all aliases of this lane."
+    )]
+    pub agent_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -45,7 +49,12 @@ pub struct WireThreadParams {
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct WireInboxParams {}
+pub struct WireInboxParams {
+    #[schemars(
+        description = "Optional target lane/agent alias (e.g. 'agent@creo-memories', 'creo-memories', 'creo-memories/lane/lead'). Omit to count unread messages across all aliases of this lane."
+    )]
+    pub agent_id: Option<String>,
+}
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct WireAckParams {
@@ -140,18 +149,9 @@ impl VantageMcp {
     )]
     async fn wire_inbox(
         &self,
-        rmcp::handler::server::wrapper::Parameters(_params): rmcp::handler::server::wrapper::Parameters<WireInboxParams>,
+        rmcp::handler::server::wrapper::Parameters(params): rmcp::handler::server::wrapper::Parameters<WireInboxParams>,
     ) -> Result<CallToolResult, McpError> {
-        let __self_lane = self.self_lane.from_address()?;
-        let payload = serde_json::json!({
-            "agent": __self_lane,
-        });
-        let resp = self.quic_call("wire_unread_count", payload).await?;
-        Ok(CallToolResult::success(vec![
-            rmcp::model::ContentBlock::text(
-                serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "null".to_string()),
-            ),
-        ]))
+        self.wire_inbox_impl(params).await
     }
 
     #[tool(
