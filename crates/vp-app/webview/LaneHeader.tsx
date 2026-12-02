@@ -31,9 +31,14 @@
  * 消えた。+ New は一時ここに住んだ後、doc 56 で edge rail へ移設（動線一本化）。
  */
 
-import { LEAD_DISPLAY_NAME, subNameOfAddress } from './lane-address'
+import {
+  LEAD_DISPLAY_NAME,
+  isLeadLaneName,
+  repoOfAddress,
+  subNameOfAddress,
+} from './lane-address'
 import { Portal, render } from '@solidjs/web'
-import { createSignal, For, Show } from 'solid-js'
+import { createMemo, createSignal, For, Show } from 'solid-js'
 import { CreoIcon } from '@chronista-club/creo-ui-icons-web'
 import {
   sessionListOf,
@@ -44,7 +49,6 @@ import {
 // （+ New の machinery — newPaneChoices / 相関 id / PaneStand 型 — は EdgeRail.tsx へ移設済み。
 //  副産物: 旧 lane-panes ↔ LaneHeader の循環 import は newPaneChoices の移動で解消し、
 //  依存は lane-panes → LaneHeader の片方向になった）
-import { COMPONENT_ICON } from './icons/component'
 import { copyText } from './clipboard'
 import { createFlip } from './src/sidebar/flip-signal'
 
@@ -73,6 +77,33 @@ export function middleEllipsis(s: string, maxLen = 42): string {
  */
 export function laneShortName(addr: string): string {
   return subNameOfAddress(addr) ?? LEAD_DISPLAY_NAME
+}
+
+/** 名札先頭 `<repo> / <lane>` 表示の構成要素。 */
+export type LaneIdentity = {
+  /** repo 名（取れない場合は空文字 = lane 名単体フォールバック） */
+  repo: string
+  /** lane 表示名（`lead` または `<sub-name>`） */
+  lane: string
+  /** 開発起点（lead）か — repo に対する視覚的な主従バランスの判定に使う */
+  isLead: boolean
+}
+
+/**
+ * address（と明示 name）から名札先頭 `<repo> / <lane>` の構成要素を導く。
+ *
+ * repo 名は `lane-address.ts` の `repoOfAddress` から取り、空文字のときは
+ * 先頭 `/` を出さず lane 名単体へフォールバックさせる。
+ */
+export function laneIdentityOf(addr: string, name?: string | null): LaneIdentity {
+  const repo = repoOfAddress(addr).trim()
+  const rawName = name?.trim()
+  const lane = rawName
+    ? isLeadLaneName(rawName)
+      ? LEAD_DISPLAY_NAME
+      : rawName
+    : laneShortName(addr)
+  return { repo, lane, isLead: isLeadLaneName(lane) }
 }
 
 /**
@@ -242,11 +273,28 @@ export function mountLaneHeader(mount: HTMLElement, vpConsole: VpConsole): LaneH
     return (
     <div class={["eh-root", { 'eh-empty': !ctx() }]} >
       <Show when={ctx()}>
-        {(c) => (
+        {(c) => {
+          const identity = createMemo(() => laneIdentityOf(c().addr, c().name))
+          return (
           <>
-            <span class={["eh-chip eh-lane", { 'is-flipping': laneFlipping() }]} title={c().addr}>
-              <CreoIcon name={COMPONENT_ICON.claude.default} size={13} />
-              {c().name ?? laneShortName(c().addr)}
+            <span
+              class={["eh-chip eh-lane", { 'is-flipping': laneFlipping(), 'is-solo': !identity().repo }]}
+              title={c().addr}
+            >
+              <span class="eh-lane-icon" aria-hidden="true">
+                <CreoIcon name={identity().repo ? 'ph:folder-simple' : 'ph:record'} size={13} />
+              </span>
+              <Show when={identity().repo}>
+                {(repo) => (
+                  <>
+                    <span class="eh-lane-repo">{repo()}</span>
+                    <span class="eh-lane-sep" aria-hidden="true">/</span>
+                  </>
+                )}
+              </Show>
+              <span class={["eh-lane-name", { 'is-lead': identity().isLead }]}>
+                {identity().lane}
+              </span>
             </span>
             <Show when={c().cwd}>
               <button
@@ -364,7 +412,8 @@ export function mountLaneHeader(mount: HTMLElement, vpConsole: VpConsole): LaneH
             {/* + New は edge rail（右端の帯）へ移設した（doc 56 prototype、mako 2026-07-30
                 「二つ動線は混乱する」— 動線一本化。lane 級動詞の家は rail、名札は読む帯へ純化）。 */}
           </>
-        )}
+          )
+        }}
       </Show>
     </div>
     )
@@ -414,7 +463,19 @@ export const LANE_HEADER_CSS = `
 #lane-header button.eh-chip{ cursor:pointer; }
 #lane-header button.eh-chip:hover{ background:var(--color-surface-bg-emphasis); color:var(--color-text-primary); }
 #lane-header .eh-chip.copied{ border-color:var(--color-brand-primary); color:var(--color-text-primary); }
-#lane-header .eh-lane{ color:var(--color-text-primary); border-color:transparent; padding-left:0; font-weight:500; }
+#lane-header .eh-lane{ color:var(--color-text-primary); border-color:transparent; border-radius:0;
+  padding:1px 4px 1px 0; margin-right:2px; gap:0; max-width:none; }
+#lane-header .eh-lane-icon{ flex:0 0 auto; display:inline-flex; align-items:center; margin-right:6px;
+  color:color-mix(in srgb,var(--color-brand-primary) 72%,var(--color-text-secondary)); }
+#lane-header .eh-lane-repo{ flex:0 0 auto; color:var(--color-text-primary); font-weight:600;
+  letter-spacing:-0.01em; white-space:nowrap; }
+#lane-header .eh-lane-sep{ flex:0 0 auto; margin:0 5px; color:var(--color-text-tertiary);
+  opacity:0.55; font-weight:300; white-space:nowrap; }
+#lane-header .eh-lane-name{ display:block; flex:0 1 auto; min-width:0; max-width:24ch;
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+  color:var(--color-text-primary); font-weight:400; }
+#lane-header .eh-lane-name.is-lead{ color:var(--color-text-secondary); font-weight:400; }
+#lane-header .eh-lane.is-solo .eh-lane-name{ color:var(--color-text-primary); font-weight:500; }
 /* ④ lane が替わった瞬間の 3D Prism Flip（flip-signal.ts）。名簿の状態バッジと同じ回転を横長の chip 用に浅く */
 #lane-header .eh-lane.is-flipping{ animation:eh-lane-prism-flip 460ms cubic-bezier(.34,1.56,.64,1); }
 @keyframes eh-lane-prism-flip{
