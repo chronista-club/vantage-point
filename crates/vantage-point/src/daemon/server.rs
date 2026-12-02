@@ -1736,8 +1736,29 @@ async fn handle_wire_channel(
         } else {
             Vec::new()
         };
-        let result =
-            crate::daemon::wire_ops::dispatch_wire(store, notifier, delivery, sub, payload).await;
+        let lanes_snapshot: Option<Vec<(String, crate::repo::lane::LaneInfo)>> = if sub == "send" {
+            match state.lane_registry.as_ref() {
+                Some(reg) => Some(
+                    reg.read()
+                        .await
+                        .iter()
+                        .flat_map(|(k, v)| v.iter().map(move |l| (k.clone(), l.clone())))
+                        .collect(),
+                ),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let result = crate::daemon::wire_ops::dispatch_wire_with_lanes(
+            store,
+            notifier,
+            delivery,
+            lanes_snapshot.as_deref(),
+            sub,
+            payload,
+        )
+        .await;
         if result.is_ok() {
             notify_lane_change_for_repos(state, &wire_repos).await;
         }

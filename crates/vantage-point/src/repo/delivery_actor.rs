@@ -10,12 +10,17 @@
 //!   Chat lane は PtySlot を持たず (nudge 不能)、 engine は lazy spawn + turn 中 submit を
 //!   自前 queue するため、 R3-a readiness とチャネル D は適用しない (常時 deliverable)。
 //!   台帳・再掲示パラメータはチャネル C と共有。
-//! - lane Running + CC idle/waiting (or poll 不能の degraded) → 即 nudge (チャネル C)
-//! - lane Running + CC busy → 待つ (idle 遷移を次 pulse で拾う、 台帳は進めない)
-//! - **lane Running + CC session 不在 (Some(None)) → headless bg dispatch (チャネル D、 R3-c)**
+//! - **lane Running + TUI 対話エージェント（Codex / Grok / OpenCode / Agy / Muse） → 即 nudge (チャネル C)**。
+//!   `claude agents --json` は Claude 専用のため非 Claude は `Some(None)` になるが、Offline に倒さず PtySlot へ送る。
+//!   一方 `"shell"` や TUI 時の `Vpcode`・未知 agent は素の login shell のため nudge・channel D とも対象外にする。
+//! - lane Running + Claude TUI + CC idle/waiting (or poll 不能の degraded) → 即 nudge (チャネル C)
+//! - lane Running + Claude TUI + CC busy → 待つ (idle 遷移を次 pulse で拾う、 台帳は進めない)
+//! - **lane Running + Claude TUI + CC session 不在 (Some(None)) → headless bg dispatch (チャネル D、 R3-c)**
 //!   前回 dispatch から BG_REDISPATCH_AFTER 経過 && 未 ack → 再 dispatch (MAX_BG_DISPATCHES まで)
 //! - lane 不在 / Dead → pending 保持 (チャネル D の対象外 = cwd/session_id の足場が無い)
-//! - 再掲示 (nudge): 前回 nudge から RENUDGE_AFTER 経過 && 未 ack → 再 nudge (MAX_NUDGES まで)
+//! - 起床確認・再掲示 (nudge): 初回 nudge から WAKE_VERIFY_AFTER (15s) 経過しても未読かつ非稼働なら 1 回即時再 nudge、
+//!   以後は前回 nudge から RENUDGE_AFTER (10m) 経過 && 未 ack → 再 nudge (MAX_NUDGES まで)。
+//!   forward 送出失敗時は ERROR_RETRY_AFTER (3s) で最大 MAX_ERROR_RETRIES (3) 回まで短期再試行し、以後は TICK (30s) に戻す。
 //!
 //! ## 台帳は in-memory (nudge / bg dispatch を別管理)
 //!
@@ -48,10 +53,16 @@ use crate::repo::lane::{LaneAddress, LaneInfo, LaneState};
 
 /// 配信 pulse の定期 tick (Notify wake の取りこぼし安全網)
 const TICK: Duration = Duration::from_secs(30);
+/// 初回 nudge 後に相手がまだ未読 & waiting のままだった場合の起床確認・再トリガー間隔
+const WAKE_VERIFY_AFTER: Duration = Duration::from_secs(15);
+/// forward 送出エラー（lazy spawn 直後の初期化中等）の短期リトライ間隔
+const ERROR_RETRY_AFTER: Duration = Duration::from_secs(3);
+/// 短期リトライ（`ERROR_RETRY_AFTER`）の連続上限回数（上限到達後は通常の `TICK = 30s` 周期へ戻す）
+const MAX_ERROR_RETRIES: u32 = 3;
 /// 未 ack command の再掲示間隔 (設計初期値 10min)
 const RENUDGE_AFTER: Duration = Duration::from_secs(600);
-/// 同一 (message, agent) への nudge 上限 (設計初期値 3 回)
-const MAX_NUDGES: u32 = 3;
+/// 同一 (message, agent) への nudge 上限 (最大 4 回: 15s 起床再トリガー発火時は初回 + 再トリガー 1 回 + 10 分再掲示 2 回、通常時は初回 + 10 分再掲示 3 回)
+const MAX_NUDGES: u32 = 4;
 /// R3-c: 同一 (message, agent) への bg dispatch 再試行間隔
 const BG_REDISPATCH_AFTER: Duration = Duration::from_secs(600);
 /// R3-c: 同一 (message, agent) への bg dispatch 上限 (誤起動の暴発防止、 nudge より控えめ)
@@ -89,9 +100,53 @@ fn decide_nudge(
     match record {
         None => NudgeDecision::Send,
         Some(r) if r.count >= max => NudgeDecision::Exhausted,
-        Some(r) if now.duration_since(r.last_at) >= renudge_after => NudgeDecision::Send,
+        Some(r) if now.saturating_duration_since(r.last_at) >= renudge_after => NudgeDecision::Send,
         Some(_) => NudgeDecision::Wait,
     }
+}
+
+/// 初回 nudge 後に相手が未読 & waiting のまま残っている場合の短期再トリガーを含む判定 (純関数)
+fn decide_nudge_with_wakeup(
+    record: Option<&NudgeRecord>,
+    now: Instant,
+    wake_verify_after: Duration,
+    renudge_after: Duration,
+    max: u32,
+    still_waiting_unread: bool,
+) -> NudgeDecision {
+    match record {
+        Some(r)
+            if r.count < max
+                && r.count == 1
+                && still_waiting_unread
+                && now.saturating_duration_since(r.last_at) >= wake_verify_after =>
+        {
+            NudgeDecision::Send
+        }
+        _ => decide_nudge(record, now, renudge_after, max),
+    }
+}
+
+/// 次の配信 pulse までの待機時間（初回 nudge 後の起床確認または送出失敗の短期リトライを反映）
+fn next_pulse_delay(
+    ledger: &HashMap<(String, String), NudgeRecord>,
+    now: Instant,
+    error_retry_at: Option<Instant>,
+) -> Duration {
+    let mut delay = TICK;
+    for rec in ledger.values() {
+        if rec.count == 1 {
+            let verify_at = rec.last_at + WAKE_VERIFY_AFTER;
+            if verify_at > now {
+                delay = delay.min(verify_at.duration_since(now));
+            }
+        }
+    }
+    if let Some(retry_at) = error_retry_at {
+        let rem = retry_at.saturating_duration_since(now);
+        delay = delay.min(rem.max(Duration::from_millis(100)));
+    }
+    delay.max(Duration::from_millis(100))
 }
 
 /// wire agent address → lane address の Display 形 (純関数)
@@ -136,6 +191,78 @@ pub(crate) struct NudgeTarget {
     pub cwd: String,
     /// R3-c の `claude -p --resume <id>` headless 再開に使う（None なら fresh headless）
     pub cc_session_id: Option<String>,
+    /// `LaneInfo.sessions` 上の root session key（投影前の旧スナップショットでは `None`）
+    pub root_key: Option<crate::lane::session_registry::SessionKey>,
+    /// root session の実効 engine 名（"claude" / "codex" / "grok" / "agy" 等）
+    pub root_agent: String,
+    /// `LaneInfo.sessions` 上の root session mode（無ければ既定 `SessionMode::Tui`）
+    pub root_mode: SessionMode,
+    /// `LaneInfo.sessions` 上の root session conversation（Reset 検知用）
+    pub root_conversation: Option<String>,
+    /// root session の現在 phase（Chat engine の起床確認用）
+    pub root_progress: Option<crate::conversation::progress::ProgressPhase>,
+}
+
+/// disk `session_registry` と `LaneInfo` 投影の分裂（torn read）を防いだ実効 root 情報。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EffectiveRoot {
+    pub agent: String,
+    pub mode: SessionMode,
+    pub cc_session_id: Option<String>,
+    pub progress: Option<crate::conversation::progress::ProgressPhase>,
+}
+
+/// `NudgeTarget` と disk `RootSessionSnapshot`（任意）から同一セッション由来の `(agent, mode, ...)` を合成する（純関数）。
+pub(crate) fn resolve_effective_root_with_snapshot(
+    target: &NudgeTarget,
+    snap: Option<crate::lane::session_registry::RootSessionSnapshot>,
+) -> EffectiveRoot {
+    use crate::conversation::engine::EngineKind;
+    if let Some(snap) = snap {
+        // disk `session_registry` が存在する場合は `snap.conversation` が会話 ID の唯一の真実源
+        // （enrich.rs:47-54 と同一。`reset_to_single` 直後に `snap.conversation == None` なのに
+        // 古い `target.cc_session_id` へフォールバックして破棄済み会話を resume するのを防ぐ）。
+        let cc_session_id = if EngineKind::from_agent(&snap.agent) == Some(EngineKind::Claude) {
+            snap.conversation.clone()
+        } else {
+            None
+        };
+        let same_projection = target.root_key == Some(snap.key)
+            && target.root_agent == snap.agent
+            && target.root_mode == snap.mode
+            && target.root_conversation == snap.conversation;
+        let progress = if same_projection {
+            target.root_progress
+        } else {
+            None
+        };
+        EffectiveRoot {
+            agent: snap.agent,
+            mode: snap.mode,
+            cc_session_id,
+            progress,
+        }
+    } else {
+        let cc_session_id =
+            if EngineKind::from_agent(&target.root_agent) == Some(EngineKind::Claude) {
+                target.cc_session_id.clone()
+            } else {
+                None
+            };
+        EffectiveRoot {
+            agent: target.root_agent.clone(),
+            mode: target.root_mode,
+            cc_session_id,
+            progress: target.root_progress,
+        }
+    }
+}
+
+/// 本番 `vp_state_dir` の `session_registry::root_snapshot` を 1 回読み、無ければ `NudgeTarget` に一体フォールバックする。
+pub(crate) fn resolve_effective_root(agent: &str, target: &NudgeTarget) -> EffectiveRoot {
+    let snap = lane_identity_from_agent(agent)
+        .and_then(|(p, l)| crate::lane::session_registry::root_snapshot(&p, &l));
+    resolve_effective_root_with_snapshot(target, snap)
 }
 
 /// forward する repo control method（channel 判別の純関数、doc 34 §3）。
@@ -170,11 +297,30 @@ pub(crate) fn pick_nudge_target(
         .find(|(_, l)| {
             l.address.to_string() == lane_display && matches!(l.state, LaneState::Running)
         })
-        .map(|(path_key, l)| NudgeTarget {
-            path_key: path_key.clone(),
-            lane_display: l.address.to_string(),
-            cwd: l.cwd.clone(),
-            cc_session_id: l.cc_session_id.clone(),
+        .map(|(path_key, l)| {
+            let root_session = l
+                .sessions
+                .as_ref()
+                .and_then(|sv| sv.sessions.iter().find(|s| s.key == sv.root));
+            let root_key = root_session.map(|s| s.key);
+            let root_agent = root_session
+                .map(|s| s.agent.clone())
+                .or_else(|| l.agent_name.clone())
+                .unwrap_or_else(|| l.agent.clone());
+            let root_mode = root_session.map(|s| s.mode).unwrap_or(SessionMode::Tui);
+            let root_conversation = root_session.and_then(|s| s.conversation.clone());
+            let root_progress = root_session.and_then(|s| s.progress.as_ref().map(|p| p.phase));
+            NudgeTarget {
+                path_key: path_key.clone(),
+                lane_display: l.address.to_string(),
+                cwd: l.cwd.clone(),
+                cc_session_id: l.cc_session_id.clone(),
+                root_key,
+                root_agent,
+                root_mode,
+                root_conversation,
+                root_progress,
+            }
         })
 }
 
@@ -185,8 +331,28 @@ enum Readiness {
     Ready,
     /// busy — 待つ (idle 遷移を次 pulse で拾う。 台帳は進めない)
     Busy,
-    /// lane 不在 / session 不在 — pending 保持 (Phase A 後にチャネル D で配信)
+    /// Claude TUI で interactive session 不在 — チャネル D (`claude -p`) で配信
     Offline,
+    /// `"shell"` / `Vpcode` TUI / 未知 agent 等、対話エージェントを持たない素の login shell — 配信対象外
+    Unsupported,
+}
+
+/// 当該 `(root_agent, root_mode)` が対話エージェントとして wire nudge の配信対象か（SSOT = [`EngineKind`]）。
+///
+/// - `SessionMode::Gui` → `EngineKind::chat_capable()`（`Claude | Codex | Grok | OpenCode | Agy | Muse | Vpcode`）
+/// - `SessionMode::Tui` → `EngineKind::tui_agent_capable()`（`Claude | Codex | Grok | OpenCode | Agy | Muse`）
+/// - `"shell"` / 退役 `"tmux"` / 未知 agent、および TUI 時の `"vpcode"`（素の login shell に倒れる）は `false`
+///   として PtySlot への生テキスト + `\r` 注入や `woken: true` 誤返却を構造的に防ぐ。
+pub(crate) fn is_target_deliverable(root_agent: &str, root_mode: SessionMode) -> bool {
+    // agent_spawner::build_agent_command_for_session / lane::pool と同じく EngineKind::from_agent の
+    // 完全一致を SSOT とする（大文字や前後空白を含む非正規文字列は起動側でも素の login shell に倒れるため弾く）。
+    let Some(kind) = crate::conversation::engine::EngineKind::from_agent(root_agent) else {
+        return false;
+    };
+    match root_mode {
+        SessionMode::Gui => kind.chat_capable(),
+        SessionMode::Tui => kind.tui_agent_capable(),
+    }
 }
 
 /// 受信者の readiness を判定する (純関数、 R3-a)
@@ -209,6 +375,73 @@ fn recipient_readiness(
         Some(Some(CcState::Idle)) | Some(Some(CcState::Waiting)) => Readiness::Ready,
         Some(Some(CcState::Busy)) => Readiness::Busy,
     }
+}
+
+/// engine 種別を考慮した TUI readiness 判定（純関数、SSOT = [`EngineKind::from_agent`]）。
+///
+/// `cc_activity` (`claude agents --json`) と `channel D` (`claude -p`) は `EngineKind::Claude` 専用。
+/// `EngineKind::tui_agent_capable()` を満たす非 Claude TUI lane（`Codex | Grok | OpenCode | Agy | Muse`）は
+/// `cc_activity` が `Some(None)` になるため Running なら `Ready` として PtySlot へ配送し、
+/// `Vpcode`（Chat 専用）や `"shell"`・未知 agent は素の login shell なので `Unsupported` として弾く。
+fn recipient_readiness_for_agent(
+    lane_nudgeable: bool,
+    root_agent: &str,
+    activity: Option<Option<crate::repo::cc_activity::CcState>>,
+) -> Readiness {
+    use crate::conversation::engine::EngineKind;
+    match EngineKind::from_agent(root_agent) {
+        Some(EngineKind::Claude) => recipient_readiness(lane_nudgeable, activity),
+        Some(kind) if kind.tui_agent_capable() => recipient_readiness(lane_nudgeable, None),
+        Some(_) | None => Readiness::Unsupported,
+    }
+}
+
+/// forward 送出失敗を記録し、上限（[`MAX_ERROR_RETRIES`]）以内のときだけ 3 秒短期リトライ時刻を返す（純関数）。
+fn record_forward_error(
+    err_counts: &mut HashMap<(String, String), u32>,
+    key: (String, String),
+    now: Instant,
+) -> Option<Instant> {
+    let count = err_counts
+        .entry(key)
+        .and_modify(|c| *c = c.saturating_add(1))
+        .or_insert(1);
+    if *count <= MAX_ERROR_RETRIES {
+        Some(now + ERROR_RETRY_AFTER)
+    } else {
+        None
+    }
+}
+
+/// `pulse` 自体の DB 取得エラー連続回数を更新し、上限（[`MAX_ERROR_RETRIES`]）以内のときだけ 3 秒再試行時刻を返す（純関数）。
+fn record_pulse_error(db_err_retries: &mut u32, now: Instant) -> Option<Instant> {
+    *db_err_retries = db_err_retries.saturating_add(1);
+    if *db_err_retries <= MAX_ERROR_RETRIES {
+        Some(now + ERROR_RETRY_AFTER)
+    } else {
+        None
+    }
+}
+
+/// 相手が既にターンを実行中か（起床確認の短期再トリガーを抑止するための純関数）。
+fn is_actively_working(
+    root_mode: SessionMode,
+    root_agent: &str,
+    activity: Option<Option<crate::repo::cc_activity::CcState>>,
+    root_progress: Option<crate::conversation::progress::ProgressPhase>,
+) -> bool {
+    use crate::conversation::progress::ProgressPhase;
+    use crate::repo::cc_activity::CcState;
+    if matches!(
+        root_progress,
+        Some(ProgressPhase::Working | ProgressPhase::Requesting)
+    ) {
+        return true;
+    }
+    root_mode == SessionMode::Tui
+        && crate::conversation::engine::EngineKind::from_agent(root_agent)
+            == Some(crate::conversation::engine::EngineKind::Claude)
+        && matches!(activity, Some(Some(CcState::Busy)))
 }
 
 /// nudge 文言 (受信→処理→ack の導線を 1 行で)
@@ -334,30 +567,50 @@ impl SpawnableService for DeliveryActor {
             let mut ledger: HashMap<(String, String), NudgeRecord> = HashMap::new();
             // R3-c: bg dispatch 台帳。 nudge と別管理 (offline 配信は別チャネル)
             let mut bg_ledger: HashMap<(String, String), NudgeRecord> = HashMap::new();
+            // forward 送出失敗の短期リトライ回数台帳（上限 MAX_ERROR_RETRIES 到達後は TICK=30s に戻す）
+            let mut err_counts: HashMap<(String, String), u32> = HashMap::new();
+            let mut db_err_retries: u32 = 0;
+            let mut error_retry_at: Option<Instant> = None;
             tracing::info!(
-                "wire delivery loop 起動 (tick={:?}, renudge_after={:?}, max={}, bg_max={})",
+                "wire delivery loop 起動 (tick={:?}, wake_verify={:?}, renudge_after={:?}, max={}, bg_max={})",
                 TICK,
+                WAKE_VERIFY_AFTER,
                 RENUDGE_AFTER,
                 MAX_NUDGES,
                 MAX_BG_DISPATCHES
             );
             loop {
-                // wake (command 着信) / tick / shutdown のいずれかで pulse
+                let sleep_for = next_pulse_delay(&ledger, Instant::now(), error_retry_at);
+                // wake (command 着信) / 起床確認・定期 tick / shutdown のいずれかで pulse
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
                     _ = wake.notified() => {}
-                    _ = tokio::time::sleep(TICK) => {}
+                    _ = tokio::time::sleep(sleep_for) => {}
                 }
-                if let Err(e) = pulse(
+                match pulse(
                     &store,
                     &lane_registry,
                     &control_channels,
                     &mut ledger,
                     &mut bg_ledger,
+                    &mut err_counts,
                 )
                 .await
                 {
-                    tracing::warn!("wire delivery pulse 失敗 (次 tick で再試行): {}", e);
+                    Ok(retry_at) => {
+                        db_err_retries = 0;
+                        error_retry_at = retry_at;
+                    }
+                    Err(e) => {
+                        error_retry_at = record_pulse_error(&mut db_err_retries, Instant::now());
+                        tracing::warn!(
+                            "wire delivery pulse 失敗 (retry={}/{}, short_retry={}): {}",
+                            db_err_retries,
+                            MAX_ERROR_RETRIES,
+                            error_retry_at.is_some(),
+                            e
+                        );
+                    }
                 }
             }
             tracing::info!("wire delivery loop: shutdown");
@@ -372,19 +625,22 @@ async fn pulse(
     control_channels: &ControlChannels,
     ledger: &mut HashMap<(String, String), NudgeRecord>,
     bg_ledger: &mut HashMap<(String, String), NudgeRecord>,
-) -> anyhow::Result<()> {
+    err_counts: &mut HashMap<(String, String), u32>,
+) -> anyhow::Result<Option<Instant>> {
+    use crate::conversation::engine::EngineKind;
     let pending = store.unacked_commands().await?;
 
-    // 台帳 GC: ack 済 (= pending から消えた) entry を落とす (nudge / bg 両方)
+    // 台帳 GC: ack 済 (= pending から消えた) entry を落とす (nudge / bg / err 全て)
     let live: std::collections::HashSet<(String, String)> = pending
         .iter()
         .flat_map(|(m, agents)| agents.iter().map(move |a| (m.id.clone(), a.clone())))
         .collect();
     ledger.retain(|k, _| live.contains(k));
     bg_ledger.retain(|k, _| live.contains(k));
+    err_counts.retain(|k, _| live.contains(k));
 
     if pending.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     // tmux decoupling PR1: (path_key, lane) ペアで収集する。 path_key は所有 repo の control
     // channel key（forward 先の特定に要る）= lane_registry の HashMap key。
@@ -396,12 +652,31 @@ async fn pulse(
         .collect();
     if lanes.is_empty() {
         // lane なし = nudge 先がない (daemon 起動直後等)。 poll の claude fork を省く
-        return Ok(());
+        return Ok(None);
     }
-    // R3-a: CC activity を pulse ごとに 1 回 poll。 None = poll 不能 (claude 不在 /
-    // timeout / schema 変動) で degraded fallback (R2-b 挙動) に落ちる。
-    let activity = crate::repo::cc_activity::poll_cc_activity().await;
+    // Claude TUI の Running 宛先が 1 件以上あるときだけ `claude agents --json` を 1 回 poll する
+    // （Chat lane や Codex TUI のみの pulse・短期リトライで無駄な外部 fork を回さない）。
+    let needs_cc_poll = pending
+        .iter()
+        .flat_map(|(_, agents)| agents.iter())
+        .any(|agent| {
+            let Some(lane_display) = wire_agent_to_lane_display(agent) else {
+                return false;
+            };
+            let Some(t) = pick_nudge_target(&lanes, &lane_display) else {
+                return false;
+            };
+            let eff = resolve_effective_root(agent, &t);
+            eff.mode == SessionMode::Tui
+                && EngineKind::from_agent(&eff.agent) == Some(EngineKind::Claude)
+        });
+    let activity = if needs_cc_poll {
+        crate::repo::cc_activity::poll_cc_activity().await
+    } else {
+        None
+    };
     let now = Instant::now();
+    let mut error_retry_at: Option<Instant> = None;
 
     for (msg, agents) in &pending {
         for agent in agents {
@@ -418,26 +693,24 @@ async fn pulse(
             let Some(t) = target else {
                 continue; // lane 不在 / Dead = offline (pending 保持)
             };
-            // 不変条件: target=Some が確定した後のみここに到達 = lane Running
-            // = lane_nudgeable は常に真 (target=None は直前の continue で排除済み)
-            //
-            // doc 53 R1: 配送 method の分水嶺は root session の mode = intent（registry 直読）。
-            // pulse ごとに現在値を読む = 代表の mode が変わっても次 pulse で正しい経路に乗る。
-            let root_mode = lane_identity_from_agent(agent)
-                .map(|(p, l)| crate::lane::session_registry::root_mode(&p, &l))
-                .unwrap_or_default();
+            // doc 53 R1: root session の (agent, mode, conversation) を同一 SessionEntry から一体取得する
+            // （disk 不在時は LaneInfo 投影へ一体フォールバックし、root 切替窓での torn read を防ぐ）。
+            let eff = resolve_effective_root(agent, &t);
+            // `"shell"` や TUI 時の `Vpcode`・未知 agent は素の login shell なので配信対象外（生文字注入防止）。
+            if !is_target_deliverable(&eff.agent, eff.mode) {
+                continue;
+            }
             let key = (msg.id.clone(), agent.clone());
             // channel E (doc 34 §3): chat lane は R3-a readiness と channel D を通らない。
             // engine は lazy spawn（Offline が無い）かつ turn 実行中の submit を自前 queue する
             // （Busy が無い、doc 34 Step 0 spike ①実測）ため常時 deliverable — PTY / CC-activity
             // の意味論は Tui 専用。channel D を踏ませないこと自体が、同一 session 二重 --resume
             // （main）/ fresh headless 文脈喪失（sub）の構造的排除でもある（doc 34 §2-3）。
-            if root_mode == SessionMode::Tui {
-                match recipient_readiness(true, act_view) {
+            if eff.mode == SessionMode::Tui {
+                match recipient_readiness_for_agent(true, &eff.agent, act_view) {
                     Readiness::Ready => {}
-                    // busy: 待つ (台帳は進めない — idle 遷移を次 pulse で拾う)。
-                    Readiness::Busy => continue,
-                    // R3-c (channel D, scope a): lane は Running だが interactive CC
+                    Readiness::Busy | Readiness::Unsupported => continue,
+                    // R3-c (channel D, scope a): Claude TUI lane が Running だが interactive CC
                     // session が落ちている (Some(None))。 nudge は届かないので headless
                     // `claude -p --resume` を detached 起動して wire を処理させる。
                     Readiness::Offline => {
@@ -451,13 +724,7 @@ async fn pulse(
                                 if let Some((repo, lane_label)) = lane_identity_from_agent(agent) {
                                     let count = bg_ledger.get(&key).map(|r| r.count).unwrap_or(0);
                                     let prompt = bg_dispatch_prompt(&msg.id);
-                                    // 継続判定 pre-flight（doc 40 §5 / moody 指摘）:
-                                    // headless `claude -p --resume` は `|| claude` fallback を
-                                    // 持たないため、stale/phantom id を渡すと配信が黙って失敗
-                                    // し続ける。他の resume 経路（slot spawn / chat spawn）と同じ
-                                    // filter で fresh headless に倒す。配信時のみ実行 = 常時
-                                    // tick 経路に fs walk を持ち込まない。
-                                    let resume = t.cc_session_id.as_deref().filter(|id| {
+                                    let resume = eff.cc_session_id.as_deref().filter(|id| {
                                         crate::lane::cc_session::transcript_has_conversation(id)
                                     });
                                     let args = build_bg_args(resume, &prompt);
@@ -490,35 +757,71 @@ async fn pulse(
                     }
                 }
             }
-            match decide_nudge(ledger.get(&key), now, RENUDGE_AFTER, MAX_NUDGES) {
+            let still_waiting_unread = if ledger.get(&key).is_some_and(|r| r.count == 1) {
+                let unread_yet = match store.get_cursor(agent).await {
+                    Ok(cur) => cur.is_none_or(|c| c < msg.local_seq),
+                    Err(err) => {
+                        tracing::warn!(
+                            "wire delivery: cursor 取得失敗のため短期再トリガーを見送り (agent={}): {}",
+                            agent,
+                            err
+                        );
+                        false
+                    }
+                };
+                unread_yet && !is_actively_working(eff.mode, &eff.agent, act_view, eff.progress)
+            } else {
+                false
+            };
+            match decide_nudge_with_wakeup(
+                ledger.get(&key),
+                now,
+                WAKE_VERIFY_AFTER,
+                RENUDGE_AFTER,
+                MAX_NUDGES,
+                still_waiting_unread,
+            ) {
                 NudgeDecision::Send => {
                     let count = ledger.get(&key).map(|r| r.count).unwrap_or(0);
                     let text = nudge_text(&msg.id, count);
-                    // 所有 repo の control channel へ forward。method は root の mode で分岐
-                    // （Tui = lane_nudge → PtySlot 直書き / Chat = conversation_nudge → engine 注入、
-                    // doc 34 §3。payload は共通 {lane, text}）。
+                    let nudge_payload = match eff.mode {
+                        SessionMode::Tui => serde_json::json!({
+                            "lane": t.lane_display,
+                            "text": text,
+                            "require_tui_agent": true,
+                        }),
+                        SessionMode::Gui => serde_json::json!({
+                            "lane": t.lane_display,
+                            "text": text,
+                        }),
+                    };
                     let forwarded = crate::daemon::server::forward_to_sp_control(
                         control_channels,
                         &t.path_key,
-                        nudge_method_for(root_mode),
-                        &serde_json::json!({ "lane": t.lane_display, "text": text }),
+                        nudge_method_for(eff.mode),
+                        &nudge_payload,
                     )
                     .await;
                     match forwarded {
                         Ok(_) => {
+                            err_counts.remove(&key);
+                            let activity_label = if eff.mode != SessionMode::Tui
+                                || EngineKind::from_agent(&eff.agent) != Some(EngineKind::Claude)
+                            {
+                                "n/a"
+                            } else if activity.is_some() {
+                                "precise"
+                            } else {
+                                "degraded"
+                            };
                             tracing::info!(
                                 "wire delivery: nudge 送出 (msg={}, agent={}, lane={}, method={}, count={}, activity={})",
                                 msg.id,
                                 agent,
                                 t.lane_display,
-                                nudge_method_for(root_mode),
+                                nudge_method_for(eff.mode),
                                 count + 1,
-                                // degraded か精密 (poll 成功) かを後から判別できるように
-                                if activity.is_some() {
-                                    "precise"
-                                } else {
-                                    "degraded"
-                                }
+                                activity_label
                             );
                             ledger.insert(
                                 key,
@@ -529,14 +832,25 @@ async fn pulse(
                             );
                         }
                         Err(err) => {
-                            // best-effort: 送出失敗は台帳を進めない (次 pulse で再試行)
+                            // 送出失敗は台帳を進めず最大 MAX_ERROR_RETRIES 回まで 3s リトライ（超過後は TICK=30s に戻す）
+                            let retry = record_forward_error(err_counts, key.clone(), now);
+                            let err_n = err_counts.get(&key).copied().unwrap_or(1);
                             tracing::warn!(
-                                "wire delivery: nudge 失敗 (msg={}, agent={}, lane={}): {}",
+                                "wire delivery: nudge 失敗 (msg={}, agent={}, lane={}, retry={}/{}, short_retry={}): {}",
                                 msg.id,
                                 agent,
                                 t.lane_display,
+                                err_n,
+                                MAX_ERROR_RETRIES,
+                                retry.is_some(),
                                 err
                             );
+                            if let Some(at) = retry {
+                                error_retry_at = Some(match error_retry_at {
+                                    Some(prev) => prev.min(at),
+                                    None => at,
+                                });
+                            }
                         }
                     }
                 }
@@ -544,7 +858,7 @@ async fn pulse(
             }
         }
     }
-    Ok(())
+    Ok(error_retry_at)
 }
 
 /// R3-c: headless `claude -p [--resume <id>] "<prompt>"` を detached 起動する。
@@ -829,5 +1143,376 @@ mod tests {
         assert!(p.contains("msg-42"));
         assert!(p.contains("wire_recv"));
         assert!(p.contains("wire_ack"));
+    }
+
+    /// mem_1ChaZwAzw6CGZXbst9Z3RK (1a): Codex / Grok / Agy 等の非 Claude TUI lane は
+    /// `claude agents --json` に載らない（`Some(None)`）が Offline 扱いせず lane_nudge で起こす。
+    #[test]
+    fn non_claude_tui_lane_is_ready_even_when_cc_activity_reports_none() {
+        let mut codex_sub = LaneInfo {
+            address: LaneAddress::sub("vp", "codex-worker"),
+            agent: "claude".to_string(),
+            // cross-engine root では agent_name が真の root engine を持つ
+            agent_name: Some("codex".to_string()),
+            ..test_lane(LaneState::Running)
+        };
+        let lanes = vec![("/repos/vp".to_string(), codex_sub.clone())];
+        let target = pick_nudge_target(&lanes, "vp/lane/codex-worker").expect("target");
+        assert_eq!(target.root_agent, "codex");
+        assert_eq!(
+            recipient_readiness_for_agent(true, &target.root_agent, Some(None)),
+            Readiness::Ready,
+            "Codex TUI lane は cc_activity 不在でも Ready（claude -p に奪わせない）"
+        );
+        // 一方 Claude TUI lane は従来通り Some(None) → Offline（channel D 対象）
+        codex_sub.agent_name = Some("claude".to_string());
+        let claude_target = pick_nudge_target(
+            &[("/repos/vp".to_string(), codex_sub)],
+            "vp/lane/codex-worker",
+        )
+        .expect("target");
+        assert_eq!(
+            recipient_readiness_for_agent(true, &claude_target.root_agent, Some(None)),
+            Readiness::Offline
+        );
+
+        // EngineKind::tui_agent_capable の全 6 TUI engine は Ready、
+        // 素の login shell に倒れる "shell" / "vpcode" (TUI) / 未知 agent は Unsupported で弾く
+        for tui_engine in ["codex", "grok", "opencode", "agy", "muse"] {
+            assert_eq!(
+                recipient_readiness_for_agent(true, tui_engine, Some(None)),
+                Readiness::Ready,
+                "TUI engine {tui_engine} should be Ready"
+            );
+            assert!(is_target_deliverable(tui_engine, SessionMode::Tui));
+            assert!(is_target_deliverable(tui_engine, SessionMode::Gui));
+        }
+        for raw_shell in [
+            "shell", "vpcode", "tmux", "zsh", "unknown", "", " Codex ", " Claude ", "CODEX",
+            "SHELL",
+        ] {
+            assert_eq!(
+                recipient_readiness_for_agent(true, raw_shell, Some(None)),
+                Readiness::Unsupported,
+                "raw shell / non-TUI agent '{raw_shell}' must NEVER receive TUI lane_nudge or channel D"
+            );
+            assert!(
+                !is_target_deliverable(raw_shell, SessionMode::Tui),
+                "TUI mode '{raw_shell}' must not be deliverable"
+            );
+        }
+        // vpcode は Gui (Chat) 専用なので Gui のみ deliverable、"shell" や前後空白・大文字混じりは Gui でも false
+        assert!(is_target_deliverable("vpcode", SessionMode::Gui));
+        assert!(!is_target_deliverable("shell", SessionMode::Gui));
+        assert!(!is_target_deliverable(" Codex ", SessionMode::Gui));
+        assert!(!is_target_deliverable(" Claude ", SessionMode::Gui));
+    }
+
+    /// mem_1ChaZwAzw6CGZXbst9Z3RK (1b): 初回 nudge 後も未読かつ waiting のままの sublane は
+    /// 10 分 (`RENUDGE_AFTER`) 待たず `WAKE_VERIFY_AFTER` で再トリガーし、既に読んだ/稼働中なら待つ。
+    #[test]
+    fn decide_nudge_retriggers_quickly_when_waiting_and_unread() {
+        let now = Instant::now();
+        let first = NudgeRecord {
+            count: 1,
+            last_at: now - WAKE_VERIFY_AFTER - Duration::from_secs(1),
+        };
+        assert_eq!(
+            decide_nudge_with_wakeup(
+                Some(&first),
+                now,
+                WAKE_VERIFY_AFTER,
+                RENUDGE_AFTER,
+                MAX_NUDGES,
+                true,
+            ),
+            NudgeDecision::Send,
+            "初回 nudge から WAKE_VERIFY_AFTER 経過しても未読 waiting のままなら再トリガー"
+        );
+        assert_eq!(
+            decide_nudge_with_wakeup(
+                Some(&first),
+                now,
+                WAKE_VERIFY_AFTER,
+                RENUDGE_AFTER,
+                MAX_NUDGES,
+                false,
+            ),
+            NudgeDecision::Wait,
+            "既に wire_recv 済み or working なら 10 分の再掲示間隔まで待つ"
+        );
+        assert!(
+            next_pulse_delay(
+                &HashMap::from([(
+                    ("m1".into(), "agent@vp/w1".into()),
+                    NudgeRecord {
+                        count: 1,
+                        last_at: now
+                    }
+                )]),
+                now,
+                None
+            ) <= WAKE_VERIFY_AFTER,
+            "count=1 の直後は TICK(30s) を待たず WAKE_VERIFY_AFTER 以内に起床確認 pulse が走る"
+        );
+
+        // count >= 2 では still_waiting_unread=true でも 15s 連射せず RENUDGE_AFTER (10分) まで待つ
+        let second = NudgeRecord {
+            count: 2,
+            last_at: now - WAKE_VERIFY_AFTER - Duration::from_secs(1),
+        };
+        assert_eq!(
+            decide_nudge_with_wakeup(
+                Some(&second),
+                now,
+                WAKE_VERIFY_AFTER,
+                RENUDGE_AFTER,
+                MAX_NUDGES,
+                true,
+            ),
+            NudgeDecision::Wait,
+            "count=2 以降は 15s 連射せず 10 分間隔に戻る（one-shot 保護）"
+        );
+
+        // error_retry_at 指定時は ERROR_RETRY_AFTER (3s) 以内に次 pulse が走る
+        assert!(
+            next_pulse_delay(&HashMap::new(), now, Some(now + ERROR_RETRY_AFTER))
+                <= ERROR_RETRY_AFTER,
+            "送出失敗時は TICK(30s) を待たず ERROR_RETRY_AFTER 以内に再試行する"
+        );
+
+        // WAKE_VERIFY_AFTER を既に過ぎた count=1 エントリ（既読だが未 ack 等）ではスピンせず TICK(30s) に戻る
+        assert_eq!(
+            next_pulse_delay(
+                &HashMap::from([(("m1".into(), "agent@vp/w1".into()), first)]),
+                now,
+                None
+            ),
+            TICK,
+            "verify_at <= now の後は 100ms スピンせず通常の TICK に戻る"
+        );
+
+        // ERROR_RETRY_AFTER (3s) の短期リトライは MAX_ERROR_RETRIES (3) 回までで打ち切り、4 回目以降は TICK(30s) に戻る
+        let mut err_counts = HashMap::new();
+        let key = ("m-err".to_string(), "agent@vp/broken".to_string());
+        for attempt in 1..=MAX_ERROR_RETRIES {
+            let retry = record_forward_error(&mut err_counts, key.clone(), now);
+            assert_eq!(
+                retry,
+                Some(now + ERROR_RETRY_AFTER),
+                "attempt {attempt} should schedule 3s retry"
+            );
+        }
+        let capped = record_forward_error(&mut err_counts, key.clone(), now);
+        assert_eq!(
+            capped, None,
+            "MAX_ERROR_RETRIES 超過後は短期リトライせず None (= TICK 30s)"
+        );
+        assert_eq!(
+            next_pulse_delay(&HashMap::new(), now, capped),
+            TICK,
+            "error_retry_at=None なら TICK(30s) で待機する"
+        );
+        // 一度成功して err_counts から消えれば再び短期リトライ枠が復活する
+        err_counts.remove(&key);
+        assert_eq!(
+            record_forward_error(&mut err_counts, key, now),
+            Some(now + ERROR_RETRY_AFTER)
+        );
+
+        let mut db_errs = 0u32;
+        for _ in 1..=MAX_ERROR_RETRIES {
+            assert_eq!(
+                record_pulse_error(&mut db_errs, now),
+                Some(now + ERROR_RETRY_AFTER)
+            );
+        }
+        assert_eq!(record_pulse_error(&mut db_errs, now), None);
+    }
+
+    #[test]
+    fn actively_working_and_root_session_extraction_cover_all_modes() {
+        use crate::conversation::progress::{ConversationProgressView, ProgressPhase};
+        use crate::repo::cc_activity::CcState;
+        use crate::repo::lane::info::{LaneSessionView, LaneSessionsView};
+
+        // 1. pick_nudge_target は sessions.root の agent と progress.phase を最優先で抽出する
+        let lane_with_sessions = LaneInfo {
+            address: LaneAddress::sub("vp", "chat-sub"),
+            agent: "claude".to_string(),
+            agent_name: Some("grok".to_string()),
+            sessions: Some(LaneSessionsView {
+                root: 2,
+                focused: 1,
+                sessions: vec![
+                    LaneSessionView {
+                        key: 1,
+                        agent: "claude".to_string(),
+                        mode: SessionMode::Tui,
+                        conversation: None,
+                        chat_capable: true,
+                        image_capable: false,
+                        model_choices: vec![],
+                        effort_choices: vec![],
+                        settings: None,
+                        permission_choices: vec![],
+                        last_activity_at: None,
+                        last_response_at: None,
+                        progress: Some(ConversationProgressView {
+                            phase: ProgressPhase::Waiting,
+                            now: None,
+                            error: false,
+                        }),
+                        acp_config: None,
+                    },
+                    LaneSessionView {
+                        key: 2,
+                        agent: "codex".to_string(),
+                        mode: SessionMode::Gui,
+                        conversation: None,
+                        chat_capable: true,
+                        image_capable: false,
+                        model_choices: vec![],
+                        effort_choices: vec![],
+                        settings: None,
+                        permission_choices: vec![],
+                        last_activity_at: None,
+                        last_response_at: None,
+                        progress: Some(ConversationProgressView {
+                            phase: ProgressPhase::Working,
+                            now: Some("testing".into()),
+                            error: false,
+                        }),
+                        acp_config: None,
+                    },
+                ],
+            }),
+            ..test_lane(LaneState::Running)
+        };
+        let target = pick_nudge_target(
+            &[("/repos/vp".to_string(), lane_with_sessions)],
+            "vp/lane/chat-sub",
+        )
+        .expect("target");
+        assert_eq!(
+            target.root_agent, "codex",
+            "focused(#1) や agent_name ではなく root(#2) の agent を見る"
+        );
+        assert_eq!(target.root_progress, Some(ProgressPhase::Working));
+
+        // 2. is_actively_working の全分岐
+        assert!(is_actively_working(
+            SessionMode::Gui,
+            "codex",
+            None,
+            Some(ProgressPhase::Working)
+        ));
+        assert!(is_actively_working(
+            SessionMode::Gui,
+            "codex",
+            None,
+            Some(ProgressPhase::Requesting)
+        ));
+        assert!(!is_actively_working(
+            SessionMode::Gui,
+            "codex",
+            None,
+            Some(ProgressPhase::Waiting)
+        ));
+        assert!(!is_actively_working(
+            SessionMode::Gui,
+            "codex",
+            None,
+            Some(ProgressPhase::Stopped)
+        ));
+        assert!(is_actively_working(
+            SessionMode::Tui,
+            "claude",
+            Some(Some(CcState::Busy)),
+            None
+        ));
+        assert!(!is_actively_working(
+            SessionMode::Tui,
+            "claude",
+            Some(Some(CcState::Waiting)),
+            None
+        ));
+        assert!(
+            !is_actively_working(SessionMode::Tui, "codex", Some(Some(CcState::Busy)), None),
+            "非 Claude TUI は cc_activity の Busy を自 lane と誤認しない"
+        );
+
+        // 3. torn read 防止: disk の RootSessionSnapshot と LaneInfo 投影の整合
+        use crate::lane::session_registry::RootSessionSnapshot;
+        let stale_claude_gui = NudgeTarget {
+            path_key: "/repos/vp".into(),
+            lane_display: "vp/lane/w1".into(),
+            cwd: "/repos/vp".into(),
+            cc_session_id: Some("gui-sess-1".into()),
+            root_key: Some(1),
+            root_agent: "claude".into(),
+            root_mode: SessionMode::Gui,
+            root_conversation: Some("gui-sess-1".into()),
+            root_progress: Some(ProgressPhase::Working),
+        };
+        // (a) disk 側で新 root #2 ("shell", Tui) に切り替わった直後の 800ms 窓:
+        //     旧 root #1 ("claude", Gui) と合成せず ("shell", Tui) として不配信にする
+        let eff_shell = resolve_effective_root_with_snapshot(
+            &stale_claude_gui,
+            Some(RootSessionSnapshot {
+                key: 2,
+                agent: "shell".into(),
+                mode: SessionMode::Tui,
+                conversation: None,
+            }),
+        );
+        assert_eq!(eff_shell.agent, "shell");
+        assert_eq!(eff_shell.mode, SessionMode::Tui);
+        assert_eq!(eff_shell.cc_session_id, None);
+        assert_eq!(eff_shell.progress, None);
+        assert!(!is_target_deliverable(&eff_shell.agent, eff_shell.mode));
+
+        // (b) N=1 lane の Reset (`reset_to_single`: key=1・同一 agent・同一 mode のまま conversation=None) でも
+        //     破棄済みの旧 cc_session_id ("gui-sess-1") や Working progress を復活させない
+        let eff_reset = resolve_effective_root_with_snapshot(
+            &stale_claude_gui,
+            Some(RootSessionSnapshot {
+                key: 1,
+                agent: "claude".into(),
+                mode: SessionMode::Gui,
+                conversation: None,
+            }),
+        );
+        assert_eq!(eff_reset.cc_session_id, None);
+        assert_eq!(eff_reset.progress, None);
+
+        // (b) disk 側で新 root #2 ("claude", Tui, conversation=None) に切り替わった場合も
+        //     旧 Gui root #1 の cc_session_id ("gui-sess-1") や progress を引き継がない
+        let eff_new_claude = resolve_effective_root_with_snapshot(
+            &stale_claude_gui,
+            Some(RootSessionSnapshot {
+                key: 2,
+                agent: "claude".into(),
+                mode: SessionMode::Tui,
+                conversation: None,
+            }),
+        );
+        assert_eq!(eff_new_claude.cc_session_id, None);
+        assert_eq!(eff_new_claude.progress, None);
+
+        // (c) disk に session_registry ファイルが無いときは LaneInfo 側の ("vpcode", Gui) を一体維持する
+        let vpcode_gui_target = NudgeTarget {
+            root_agent: "vpcode".into(),
+            root_mode: SessionMode::Gui,
+            cc_session_id: None,
+            ..stale_claude_gui
+        };
+        let eff_fallback = resolve_effective_root_with_snapshot(&vpcode_gui_target, None);
+        assert_eq!(eff_fallback.agent, "vpcode");
+        assert_eq!(eff_fallback.mode, SessionMode::Gui);
+        assert!(is_target_deliverable(
+            &eff_fallback.agent,
+            eff_fallback.mode
+        ));
     }
 }

@@ -117,10 +117,24 @@ class SwapReadinessTest < Minitest::Test
 end
 
 class SwapDetachedTest
-  def test_wire_uses_command_delivery
+  def test_wire_uses_command_for_result_and_event_for_pre_restart_announce
     args = nil
     SwapDetached.stub(:capture, ->(*a) { args = a }) { SwapDetached.send_wire('agent@vp', 'test') }
     assert_equal 'command', args[args.index('--category') + 1]
+
+    announce_calls = []
+    SwapDetached.stub(:capture, ->(*a) { announce_calls << a }) do
+      SwapDetached.announce(
+        {'to' => 'agent@vp'},
+        addresses: ['agent@vp', 'agent@creo-memories/sub1', 'agent@vp'],
+        wait: ->(_) {}
+      )
+    end
+    # 重複宛先は 1 回だけ送られ、予告はターン強制起床・再起動後の重複再掲示を起こさない event category を使う
+    assert_equal 2, announce_calls.size
+    announce_calls.each do |call|
+      assert_equal 'event', call[call.index('--category') + 1], '再起動予告は event で送る（command だと強制起床 + 再起動後の未ack再掲示になる）'
+    end
   end
 
   def test_plist_and_tmpdir

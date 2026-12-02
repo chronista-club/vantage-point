@@ -99,8 +99,8 @@ module SwapDetached
     out
   end
 
-  def send_wire(to, text)
-    capture('vp', 'wire', 'send', '--to', to, '--category', 'command', '--from', 'app:swap:detached', '--body', text)
+  def send_wire(to, text, category: 'command')
+    capture('vp', 'wire', 'send', '--to', to, '--category', category, '--from', 'app:swap:detached', '--body', text)
   end
 
   # CLI の repo list は name / path を表示する。未知の形式は再起動せず失敗させる。
@@ -122,7 +122,7 @@ module SwapDetached
     end.uniq
   end
 
-  def announce(job, addresses: self.addresses, send: method(:send_wire), wait: method(:sleep))
+  def announce(job, addresses: self.addresses, send: ->(to, body) { send_wire(to, body, category: 'event') }, wait: method(:sleep))
     text = "30 秒後に daemon を再起動します（app:swap、打ったのは #{job['to'] || '外部 terminal'}）"
     addresses.uniq.each { |address| send.call(address, text) }
     wait.call(30)

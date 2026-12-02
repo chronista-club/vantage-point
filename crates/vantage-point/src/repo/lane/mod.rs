@@ -39,4 +39,6 @@ pub(crate) mod spawn_actor;
 // 残り（LaneSessionsView / Diff は `lane::info::`、SlotInfo 等は `lane::pool::`）は module path で引く。
 pub use address::{LaneAddress, ROOT_LANE_NAME, parse_address};
 pub use info::{LaneInfo, LaneLifecycle, LaneState, SystemEvent};
-pub use pool::{LanePool, ResolvedSession, deliver_nudge, idle_teardown_after_minutes};
+pub use pool::{
+    LanePool, ResolvedSession, deliver_nudge, deliver_nudge_checked, idle_teardown_after_minutes,
+};
