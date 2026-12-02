@@ -29,10 +29,14 @@ pub(crate) async fn handle_lane_nudge(
     };
     // doc 46 P5: `session` 省略 = root（mailbox を名乗る住人）。明示指定で同居する別 slot に届く。
     let session = crate::repo::unison_server::payload_session_key("lane_nudge", &payload)?;
+    let require_tui_agent = payload
+        .get("require_tui_agent")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     // 宛先が chat（gui）session なら PtySlot は無いので engine へ 1 ターンとして注入する
     //（`conversation_nudge` と同じ sink）。CLI `vp lane nudge --session N` は mode を知らずに
     // この method を叩くため、振り分けは受け手のここで行う。
-    let (target, target_mode) = {
+    let (target, target_mode, target_agent) = {
         let pool = state.lane_pool.read().await;
         let info = pool
             .get(&addr)
@@ -56,7 +60,7 @@ pub(crate) async fn handle_lane_nudge(
                 "session {target} はこの lane にありません。今ある session: {available}"
             ));
         };
-        (target, entry.mode)
+        (target, entry.mode, entry.agent.clone())
     };
     if matches!(target_mode, crate::lane::session_registry::SessionMode::Gui) {
         if text.is_empty() {
@@ -74,9 +78,25 @@ pub(crate) async fn handle_lane_nudge(
         .await?;
         return Ok(serde_json::json!({"status": "ok", "lane": lane, "session": target}));
     }
-    crate::repo::lane::deliver_nudge(&state.lane_pool, &addr, session, text)
-        .await
-        .map_err(|e| format!("lane_nudge 失敗: {}", e))?;
+    if require_tui_agent
+        && !crate::conversation::engine::EngineKind::from_agent(&target_agent)
+            .is_some_and(|k| k.tui_agent_capable())
+    {
+        return Err(format!(
+            "lane_nudge 拒否: session {target} (agent={target_agent}) は対話 TUI エージェントを持たないため wire nudge を送れません"
+        ));
+    }
+    // 解決済みの `Some(target)` に束縛し、さらに `deliver_nudge_checked` の各 write lock 区間でも
+    // `require_tui_agent` を再検証して `nudge_lock` 待機や 50ms sleep 窓の TOCTOU を塞ぐ。
+    crate::repo::lane::deliver_nudge_checked(
+        &state.lane_pool,
+        &addr,
+        Some(target),
+        text,
+        require_tui_agent,
+    )
+    .await
+    .map_err(|e| format!("lane_nudge 失敗: {}", e))?;
     Ok(serde_json::json!({"status": "ok", "lane": lane, "session": session}))
 }
 
@@ -591,6 +611,33 @@ mod tests {
                 "chat session を PtySlot へ送った: {err}"
             );
         }
+
+        // wire delivery (`require_tui_agent: true`) は TUI モードの素の login shell ("shell" / "vpcode") を拒否する
+        let shell_key = session_registry::create(
+            "nudge-sub",
+            "lead",
+            "claude",
+            "shell",
+            SessionMode::Tui,
+            false,
+        )
+        .unwrap();
+        let err = dispatch_repo_method(
+            &state,
+            "lane_nudge",
+            serde_json::json!({
+                "lane": addrs[0].to_string(),
+                "session": shell_key,
+                "text": "x",
+                "require_tui_agent": true,
+            }),
+        )
+        .await
+        .expect_err("require_tui_agent=true では shell セッションを拒否する");
+        assert!(
+            err.contains("対話 TUI エージェントを持たない"),
+            "shell 拒否理由を返すこと: {err}"
+        );
     }
 
     /// 存在しない session を `--session` で指定した nudge は、console 経路に落として

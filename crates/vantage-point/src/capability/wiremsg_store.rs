@@ -1180,7 +1180,8 @@ impl WiremsgStore {
     }
 
     /// 指定 agent の per-agent cursor (`last_read` = local_seq) を返す (行が無ければ `None`)
-    async fn get_cursor(&self, agent: &str) -> Result<Option<u64>> {
+    pub async fn get_cursor(&self, agent: &str) -> Result<Option<u64>> {
+        let agent = &WireMessage::canonicalize_query_agent(agent);
         let mut res = self
             .db
             .query("SELECT last_read FROM agent_cursor WHERE agent = $agent LIMIT 1;")
@@ -1271,10 +1272,10 @@ impl WiremsgStore {
 /// したがって「notify → 後から wait」 の順だと取りこぼす。 これを避けるため
 /// `wire_recv` handler は必ず次の順序を守ること:
 ///
-/// 1. [`handle`](Self::handle) で agent の `Arc<Notify>` を取得
+/// 1. [`enter_wait`](Self::enter_wait) で待機者カウント guard と `Arc<Notify>` を取得
 /// 2. `notify.notified()` で **待機 future を先に生成** (この瞬間以降の notify を捕捉)
-/// 3. store を poll → 未読あれば即 return
-/// 4. 未読なければ step 2 の future を await
+/// 3. store を再 poll → 未読あれば guard を drop して即 return
+/// 4. 未読なければ step 2 の future を timeout 付きで await し、抜けたら直ちに guard を drop
 ///
 /// store poll の前に future を生成しておけば、 poll と await の隙間に来た `wire_send`
 /// も確実に拾える。
@@ -1282,6 +1283,27 @@ impl WiremsgStore {
 pub struct WireNotifier {
     /// agent address → Notify
     waiters: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+    /// 現在 long-poll 待機中の `wire_recv` 数（drop 時に非 async で減算するため std::sync::Mutex）
+    waiter_counts: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+}
+
+/// `wire_recv` long-poll 待機中であることを示す RAII guard（cancel-safe に減算）。
+pub(crate) struct WireWaiterGuard {
+    agent: String,
+    counts: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+}
+
+impl Drop for WireWaiterGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.counts.lock()
+            && let Some(cnt) = guard.get_mut(&self.agent)
+        {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                guard.remove(&self.agent);
+            }
+        }
+    }
 }
 
 impl WireNotifier {
@@ -1305,12 +1327,35 @@ impl WireNotifier {
             .clone()
     }
 
-    /// 指定 agent の待機中 `wire_recv` を全て起こす
+    /// `wire_recv` が long-poll 待機に入るときに呼ぶ（待機者カウント + Notify ハンドルを返す）。
+    pub(crate) async fn enter_wait(&self, agent: &str) -> (Arc<Notify>, WireWaiterGuard) {
+        let canonical = WireMessage::canonicalize_query_agent(agent);
+        let notify = self.handle(&canonical).await;
+        if let Ok(mut counts) = self.waiter_counts.lock() {
+            *counts.entry(canonical.clone()).or_insert(0) += 1;
+        }
+        (
+            notify,
+            WireWaiterGuard {
+                agent: canonical,
+                counts: self.waiter_counts.clone(),
+            },
+        )
+    }
+
+    /// 指定 agent の待機中 `wire_recv` を全て起こし、待機者が 1 人以上いたかを返す。
     ///
-    /// `wire_send` が宛先 agent ごとに呼ぶ。 待機者がいなければ no-op。
-    pub async fn notify(&self, agent: &str) {
-        let notify = self.handle(agent).await;
+    /// `wire_send` が宛先 agent ごとに呼ぶ。 待機者がいなければ `false`（no-op）。
+    pub async fn notify(&self, agent: &str) -> bool {
+        let canonical = WireMessage::canonicalize_query_agent(agent);
+        let had_waiter = self
+            .waiter_counts
+            .lock()
+            .ok()
+            .is_some_and(|g| g.get(&canonical).copied().unwrap_or(0) > 0);
+        let notify = self.handle(&canonical).await;
         notify.notify_waiters();
+        had_waiter
     }
 }
 

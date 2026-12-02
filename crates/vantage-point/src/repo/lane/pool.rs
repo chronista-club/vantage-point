@@ -1025,7 +1025,47 @@ impl LanePool {
         session: Option<SessionKey>,
         data: &[u8],
     ) -> anyhow::Result<()> {
+        self.write_to_lane_checked(addr, session, data, false)
+    }
+
+    /// `require_tui_agent=true` のとき、書き込み直前の同一 `LanePool` read lock 区間で
+    /// 宛先 session が `SessionMode::Tui` かつ対話 TUI エージェント（`EngineKind::tui_agent_capable`）
+    /// であることを検証し、並行 root 切替や再作成による素の login shell への生注入を防ぐ。
+    pub fn write_to_lane_checked(
+        &self,
+        addr: &LaneAddress,
+        session: Option<SessionKey>,
+        data: &[u8],
+        require_tui_agent: bool,
+    ) -> anyhow::Result<()> {
         let key = Self::slot_session(addr, session);
+        if require_tui_agent {
+            let default_agent = self
+                .lanes
+                .get(addr)
+                .map(|l| l.agent.as_str())
+                .unwrap_or("claude");
+            let reg = crate::lane::session_registry::load(
+                &addr.repo,
+                crate::repo::agent_spawner::lane_label(addr),
+                default_agent,
+            );
+            let entry =
+                reg.sessions.iter().find(|e| e.key == key).ok_or_else(|| {
+                    anyhow::anyhow!("session {key} はこの lane にありません: {addr}")
+                })?;
+            if entry.mode != SessionMode::Tui
+                || !crate::conversation::engine::EngineKind::from_agent(&entry.agent)
+                    .is_some_and(|k| k.tui_agent_capable())
+            {
+                anyhow::bail!(
+                    "lane_nudge 拒否: session {} (agent={}, mode={}) は対話 TUI エージェントを持たないため wire nudge を送れません",
+                    key,
+                    entry.agent,
+                    entry.mode.as_str()
+                );
+            }
+        }
         let slot_mutex = self
             .pty_slots
             .get(addr)
@@ -2292,6 +2332,19 @@ pub async fn deliver_nudge(
     session: Option<SessionKey>,
     text: &str,
 ) -> anyhow::Result<()> {
+    deliver_nudge_checked(pool, addr, session, text, false).await
+}
+
+/// `require_tui_agent=true`（wire delivery 由来）では、phase 1（本文）と phase 2（CR）の双方で
+/// 同一 `LanePool` read lock 下の [`LanePool::write_to_lane_checked`] を通し、50ms sleep 窓を跨ぐ
+/// 並行 root 切替・再作成でも素の login shell にテキストや `\r` が撃ち込まれないことを保証する。
+pub async fn deliver_nudge_checked(
+    pool: &std::sync::Arc<tokio::sync::RwLock<LanePool>>,
+    addr: &LaneAddress,
+    session: Option<SessionKey>,
+    text: &str,
+    require_tui_agent: bool,
+) -> anyhow::Result<()> {
     // 同一 lane への並行 nudge を直列化する per-lane lock を get-or-insert（内部可変性なので
     // read guard で足りる。handle 取得後は pool read lock を手放す）。
     let nudge_lock = pool.read().await.nudge_lock_handle(addr)?;
@@ -2302,11 +2355,13 @@ pub async fn deliver_nudge(
     let body = text.trim_end_matches(['\r', '\n']);
     pool.read()
         .await
-        .write_to_lane(addr, session, body.as_bytes())?;
+        .write_to_lane_checked(addr, session, body.as_bytes(), require_tui_agent)?;
     // paste 判定を跨ぐ猶予（best-effort nudge なので体感遅延にならない範囲）
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     // phase 2: Enter(CR) 単独 → 独立 keystroke として submit
-    pool.read().await.write_to_lane(addr, session, b"\r")
+    pool.read()
+        .await
+        .write_to_lane_checked(addr, session, b"\r", require_tui_agent)
 }
 
 #[cfg(test)]

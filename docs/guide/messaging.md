@@ -11,7 +11,7 @@
 | wire store | `crates/vantage-point/src/capability/wiremsg_store.rs` | store / cursor / thread / ack 台帳 |
 | repo→daemon transport | `crates/vantage-point/src/repo/daemon_wire.rs` | wire の中央化 transport（QUIC "wire" channel） |
 | dispatch | `crates/vantage-point/src/daemon/wire_ops.rs` / `src/daemon/server.rs` | channel method → store dispatch |
-| delivery loop | `crates/vantage-point/src/repo/delivery_actor.rs`（repo 受け口 = `unison_server.rs` の `lane_nudge` / `conversation_nudge`） | 未 ack command の再掲示（nudge、`console_mode` で channel C/D/E 分岐） |
+| delivery loop | `crates/vantage-point/src/repo/delivery_actor.rs`（repo 受け口 = `unison_server.rs` の `lane_nudge` / `conversation_nudge`） | 未 ack command の再掲示（nudge、`root_mode` で channel C/D/E 分岐） |
 | FSM | `crates/vantage-point/src/flow.rs` | FlowState と derive 規則 |
 | 投影 | `crates/vantage-point/src/daemon/server.rs`（enrich / "lanes" channel） | flow_state を vp-app へ届ける経路 |
 | federation | `crates/vantage-point/src/daemon/{hub_client,dialer}.rs` / `src/daemon/*` | register / discover / direct→relay |
@@ -120,16 +120,16 @@ store が扱う table:
 
 `delivery_actor.rs` の常駐 actor が、未 ack の `command` を受信者へ nudge する。
 
-- 周期パラメータ: `TICK` 30s、`RENUDGE_AFTER` 600s（= 10 分）、同一 `(message, agent)` への nudge 上限 `MAX_NUDGES` 3（`delivery_actor.rs:50-58`）。
+- 周期パラメータ: `TICK` 30s、初回 nudge 後に相手がまだ未読・`waiting` のままだった場合の起床確認再トリガー `WAKE_VERIFY_AFTER` 15s（送出失敗時の短期リトライ `ERROR_RETRY_AFTER` 3s × 最大 `MAX_ERROR_RETRIES` 3 回で以後は `TICK` 30s に戻る）、定常再掲示 `RENUDGE_AFTER` 600s（= 10 分）、同一 `(message, agent)` への nudge 上限 `MAX_NUDGES` 4（`delivery_actor.rs`）。また `wire_send` の応答には `notified` に加え、実効宛先が空でなく**全実効宛先**が待機中 `wire_recv` 起床または Running な配信可能 command 宛先 lane への到達を満たしたかを示す `woken: bool` を返す。
 - **pending の定義**（`wiremsg_store.rs` `unacked_commands`）: `to` − 送信者自身 − ack 済み − **離脱済（`thread_participant.status='left'`）**。
   - ⚠️ left 除外は #1019（2026-08-30）で追加。lane / repo を削除すると宛先を drain/ack できる主体が消えるため、旧実装では**削除済 lane 宛の未 ack が同報 command を他の受信者にも永久に鳴らし続けた**（実害 6 日間）。削除時に `leave_all_threads` が全 thread へ `left` を書く。`to` は不変（履歴であり reply の宛先継承が読む）。
-- **配送経路は受信者 lane の `console_mode` で分かれる**（分水嶺は `NudgeTarget::nudge_method()`、`delivery_actor.rs:142`。#738 / doc 34 §3）。pulse ループの `if console_mode == Tui`（`delivery_actor.rs:419`）一箇所が Tui と Chat を切り分ける:
-  - **Tui lane** — CC activity poll（`agents --json`）で readiness を判定（R3-a）してから配送:
+- **配送経路は受信者 lane の root session mode で分かれる**（分水嶺は `nudge_method_for(eff.mode)`、`delivery_actor.rs`。#738 / doc 34 §3）。`EngineKind::from_agent(&eff.agent)` が対話エージェントを持たない素の login shell（`"shell"` や TUI 時の `Vpcode`、未知 agent）は `lane_nudge` 対象外としてスキップする。pulse ループの `if eff.mode == SessionMode::Tui` 一箇所が Tui と Chat を切り分ける:
+  - **Tui lane** — Claude Code engine（`EngineKind::Claude`）のみ CC activity poll（`agents --json`、対象 0 件なら fork 自体を省略）で readiness を判定（R3-a）し、`EngineKind::tui_agent_capable()` を満たす非 Claude TUI lane（`Codex / Grok / OpenCode / Agy / Muse`）は `agents --json` に載らないため Running ならそのまま channel C（`lane_nudge`）へ配送する（誤って `claude -p` に流さない）:
     - idle / waiting（or poll 不能の degraded）→ **channel C** `lane_nudge` を所有 repo の control channel へ forward（`unison_server.rs:707` `handle_lane_nudge`）→ `deliver_nudge`（`lanes_state.rs:1017`）→ `write_to_lane` が **PtySlot に直書き**（`lanes_state.rs:781`）。**tmux 非依存**（tmux decoupling 後、lane = repo の PtySlot 直ホスト）。
     - busy → 待つ（台帳を進めず、次 pulse で idle 遷移を拾う）。
-    - CC interactive session 不在（`Some(None)`）→ **channel D** headless bg dispatch: `claude -p [--resume <cc_session_id>]` を detached 起動して wire を処理させる（`delivery_actor.rs:427-472` / `spawn_bg_dispatch:541`。`BG_REDISPATCH_AFTER` 600s × `MAX_BG_DISPATCHES` 2、別台帳 `bg_ledger`）。lane 不在 / Dead は channel D 対象外（cwd/session の足場が無い）で pending 保持。
+    - CC interactive session 不在（`Some(None)`）→ **channel D** headless bg dispatch: `claude -p [--resume <cc_session_id>]` を detached 起動して wire を処理させる（`delivery_actor.rs` の `spawn_bg_dispatch`。`BG_REDISPATCH_AFTER` 600s × `MAX_BG_DISPATCHES` 2、別台帳 `bg_ledger`）。lane 不在 / Dead は channel D 対象外（cwd/session の足場が無い）で pending 保持。
   - **Chat lane** — **channel E** `conversation_nudge` を forward（`unison_server.rs` `handle_conversation_nudge`）→ `ensure_and_submit_chat`（`unison_server.rs:547`）が engine（`ClaudeHost`）へ nudge 文言を **1 ターンとして submit**（`lanes_state.rs:957` `submit_chat`）。chat lane は **readiness も channel D も通らない（#738）**: engine は lazy spawn なので Offline が無く、turn 実行中の submit も engine 側が自前 queue するので Busy が無い → 常時 deliverable（doc 34 §3、Step 0 spike ①実測）。そもそも chat lane は PtySlot を持たず `lane_nudge` は構造的に `Err("Lane has no PtySlot")` になる（`lanes_state.rs:785`）ため、この分岐は同時にバグ修正でもある（旧: 30s ごとに無限リトライ）。payload は両 method とも `{lane, text}` 共通。
-  - **delegation reconcile も同じ `nudge_method()` 分岐**を使う（`delegation.rs:436`）。delegation record の re-nudge（`respond` / `complete` 待ち、[design/28](../design/28-agent-delegation.md)）も chat lane では engine 注入に載る。
+  - **delegation reconcile も同じ `nudge_method_for` 分岐**を使う（`delegation.rs`）。delegation record の re-nudge（`respond` / `complete` 待ち、[design/28](../design/28-agent-delegation.md)）も chat lane では engine 注入に載る。
 - nudge 回数・最終時刻の台帳（`ledger`）は **in-memory**、channel C と channel E で **共有**（同一 `RENUDGE_AFTER` / `MAX_NUDGES`。channel D だけ別台帳 `bg_ledger`）。daemon 再起動でリセットされ上限回が再付与されるが、**ack されれば pending から消えて止まる**（ack 台帳が真値、nudge 台帳は運用状態）。
 - 別チャネル（**channel B**）として、`vp wire hook-check`（claude hook 実体、`commands/wire.rs:136`）が SessionStart 等で未読 wire を `additionalContext` として stdout に出し、会話開始時に未読を気付かせる（fail-open = 失敗は silent 成功で会話を邪魔しない）。gui（chat lane）でも headless の SessionStart hook は走るため有効（doc 34 §2-5）。
 
