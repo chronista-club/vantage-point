@@ -481,7 +481,7 @@ fn user_settings_json(s: &crate::settings_file::SettingsFile) -> serde_json::Val
         }
     }
     // ⚠️ **能力の判定は daemon 側でやって結果だけ返す**。vp-app は engine の能力表明
-    // （`EngineKind::model_choices`）を知らない（重量 dep を持ち込まない方針で
+    // （`EngineKind::takes_model_intent`）を知らない（重量 dep を持ち込まない方針で
     // vantage-point crate に依存していない）ので、client 側に一覧を複製すると
     // engine が model を受けるようになった時に片方だけ古くなる。
     let effective_agent = s
@@ -495,6 +495,108 @@ fn user_settings_json(s: &crate::settings_file::SettingsFile) -> serde_json::Val
         serde_json::json!(crate::settings_file::agent_accepts_model(&effective_agent)),
     );
     serde_json::Value::Object(out)
+}
+
+/// `settings/set` の更新を純粋に適用する（テスト時は `~/.config/vp/settings.kdl` に依存しない）。
+///
+/// 途中で検証エラーになった場合は元の `settings` を一切変更しない。
+fn apply_settings_set(
+    settings: &mut crate::settings_file::SettingsFile,
+    payload: &serde_json::Value,
+) -> Result<(), String> {
+    let mut next = settings.clone();
+    if let Some(raw) = payload.get("log_level").filter(|v| !v.is_null()) {
+        let v = raw
+            .as_str()
+            .ok_or_else(|| format!("log_level が不正です: {raw}（文字列で指定してください）"))?
+            .trim();
+        if v.is_empty() {
+            // 空文字 = 未設定に戻す（消し方を別 method にしない）。
+            next.log_level = None;
+        } else {
+            // 綴り違いは**エラーで返す**。黙って捨てると「設定したのに効かない」に
+            // なり、user は file を見ても自分の値が入っていて原因に辿り着けない。
+            let candidate = crate::settings_file::SettingsFile {
+                log_level: Some(v.to_string()),
+                ..Default::default()
+            };
+            if candidate.log_level_valid().is_none() {
+                return Err(format!(
+                    "log_level が不正です: {v:?}（trace|debug|info|warn|error）"
+                ));
+            }
+            next.log_level = Some(v.to_ascii_lowercase());
+        }
+    }
+    if let Some(raw) = payload.get("idle_timeout_minutes") {
+        // 空文字 / null = 未設定に戻す（log_level と同じ消し方に揃える）。
+        if raw.is_null() || raw.as_str().is_some_and(|s| s.trim().is_empty()) {
+            next.idle_timeout_minutes = None;
+        } else {
+            // ⚠️ 0 はエラー。「無効化」の意味を持たせないため（1 つの値に時間と
+            // 有効/無効の 2 性質を兼ねさせない — 後から意味を思い出す必要が出る）。
+            let minutes = raw
+                .as_u64()
+                .filter(|m| *m > 0)
+                .ok_or_else(|| format!("idle_timeout_minutes が不正です: {raw}（1 以上の整数）"))?;
+            next.idle_timeout_minutes = Some(minutes);
+        }
+    }
+    // doc 59 P4: 既定 agent × model。**agent を先に確定してから model を検証する** —
+    // 順序が逆だと「codex / grok に claude の model」を弾けない。
+    let mut lane = next.default_lane.clone().unwrap_or_default();
+    let prev_effective_agent = lane.agent_effective().to_string();
+    let mut agent_updated = false;
+    let mut cleared_agent = false;
+    if let Some(raw) = payload.get("default_agent").filter(|v| !v.is_null()) {
+        let v = raw
+            .as_str()
+            .ok_or_else(|| format!("default_agent が不正です: {raw}（文字列で指定してください）"))?
+            .trim();
+        agent_updated = true;
+        if v.is_empty() {
+            lane.agent = None;
+            cleared_agent = true;
+        } else if crate::settings_file::SELECTABLE_AGENTS.contains(&v) {
+            lane.agent = Some(v.to_string());
+        } else {
+            return Err(format!(
+                "default_agent が不正です: {v:?}（{}）",
+                crate::settings_file::SELECTABLE_AGENTS.join(" | ")
+            ));
+        }
+    }
+    if let Some(raw) = payload.get("default_model").filter(|v| !v.is_null()) {
+        let v = raw
+            .as_str()
+            .ok_or_else(|| format!("default_model が不正です: {raw}（文字列で指定してください）"))?
+            .trim();
+        if v.is_empty() {
+            lane.model = None;
+        } else {
+            // ⚠️ **その agent が model を受け付けるか**を先に見る。受け付けないなら
+            // 保存しても無視されるだけなので、黙って書かずエラーで返す
+            // （「設定したのに効かない」を作らない）。
+            let agent = lane.agent_effective().to_string();
+            if !crate::settings_file::agent_accepts_model(&agent) {
+                return Err(format!(
+                    "{agent} は VP から model を指定できません（model は {agent} 側で選択します）"
+                ));
+            }
+            if !crate::lane::engine_model::is_valid_model(v) {
+                return Err(format!("default_model の形式が不正です: {v:?}"));
+            }
+            lane.model = Some(v.to_string());
+        }
+    } else if agent_updated && (cleared_agent || lane.agent_effective() != prev_effective_agent) {
+        // クロスハーネス汚染防止: `default_model` を明示せずに実効 agent を変更した場合
+        // （または `default_agent` を空文字で未設定に戻した場合）、旧 agent の model が残ると
+        // `claude` の `opus` が `agy` の `AgySettings { model: Some("opus") }` に漏れるためクリアする。
+        lane.model = None;
+    }
+    next.default_lane = (lane != crate::settings_file::DefaultLane::default()).then_some(lane);
+    *settings = next;
+    Ok(())
 }
 
 pub(crate) async fn handle_daemon_control(
@@ -799,78 +901,7 @@ pub(crate) async fn handle_daemon_control(
         // 構造的に消すのが目的で、file 自体は人が手で編集してもよい。
         "settings/set" => {
             let mut settings = crate::settings_file::SettingsFile::load();
-            if let Some(raw) = payload.get("log_level").and_then(|v| v.as_str()) {
-                let v = raw.trim();
-                if v.is_empty() {
-                    // 空文字 = 未設定に戻す（消し方を別 method にしない）。
-                    settings.log_level = None;
-                } else {
-                    // 綴り違いは**エラーで返す**。黙って捨てると「設定したのに効かない」に
-                    // なり、user は file を見ても自分の値が入っていて原因に辿り着けない。
-                    let candidate = crate::settings_file::SettingsFile {
-                        log_level: Some(v.to_string()),
-                        ..Default::default()
-                    };
-                    if candidate.log_level_valid().is_none() {
-                        return Err(format!(
-                            "log_level が不正です: {v:?}（trace|debug|info|warn|error）"
-                        ));
-                    }
-                    settings.log_level = Some(v.to_ascii_lowercase());
-                }
-            }
-            if let Some(raw) = payload.get("idle_timeout_minutes") {
-                // 空文字 / null = 未設定に戻す（log_level と同じ消し方に揃える）。
-                if raw.is_null() || raw.as_str().is_some_and(|s| s.trim().is_empty()) {
-                    settings.idle_timeout_minutes = None;
-                } else {
-                    // ⚠️ 0 はエラー。「無効化」の意味を持たせないため（1 つの値に時間と
-                    // 有効/無効の 2 性質を兼ねさせない — 後から意味を思い出す必要が出る）。
-                    let minutes = raw.as_u64().filter(|m| *m > 0).ok_or_else(|| {
-                        format!("idle_timeout_minutes が不正です: {raw}（1 以上の整数）")
-                    })?;
-                    settings.idle_timeout_minutes = Some(minutes);
-                }
-            }
-            // doc 59 P4: 既定 agent × model。**agent を先に確定してから model を検証する** —
-            // 順序が逆だと「codex に claude の model」を弾けない。
-            let mut lane = settings.default_lane.clone().unwrap_or_default();
-            if let Some(raw) = payload.get("default_agent").and_then(|v| v.as_str()) {
-                let v = raw.trim();
-                if v.is_empty() {
-                    lane.agent = None;
-                } else if crate::settings_file::SELECTABLE_AGENTS.contains(&v) {
-                    lane.agent = Some(v.to_string());
-                } else {
-                    return Err(format!(
-                        "default_agent が不正です: {v:?}（{}）",
-                        crate::settings_file::SELECTABLE_AGENTS.join(" | ")
-                    ));
-                }
-            }
-            if let Some(raw) = payload.get("default_model").and_then(|v| v.as_str()) {
-                let v = raw.trim();
-                if v.is_empty() {
-                    lane.model = None;
-                } else {
-                    // ⚠️ **その agent が model を受け付けるか**を先に見る。受け付けないなら
-                    // 保存しても無視されるだけなので、黙って書かずエラーで返す
-                    // （「設定したのに効かない」を作らない）。
-                    let agent = lane.agent_effective().to_string();
-                    if !crate::settings_file::agent_accepts_model(&agent) {
-                        return Err(format!(
-                            "{agent} は VP から model を指定できません（model は {agent} 側で選択します）"
-                        ));
-                    }
-                    if !crate::lane::engine_model::is_valid_model(v) {
-                        return Err(format!("default_model の形式が不正です: {v:?}"));
-                    }
-                    lane.model = Some(v.to_string());
-                }
-            }
-            settings.default_lane =
-                (lane != crate::settings_file::DefaultLane::default()).then_some(lane);
-
+            apply_settings_set(&mut settings, &payload)?;
             settings.save().map_err(|e| e.to_string())?;
             // 書き込み後の確定値を返す = 呼び手は楽観更新をしなくてよい。
             Ok(user_settings_json(&settings))
@@ -3823,6 +3854,208 @@ mod tests {
             collect_wire_repos(&serde_json::json!({"from": "bare-name"})).is_empty(),
             "@ 無しの address は repo を持たない"
         );
+    }
+
+    #[test]
+    fn settings_set_accepts_agy_and_grok_and_clears_stale_model_on_agent_change() {
+        // 旧 settings.kdl に claude + opus が保存されていた状態から agy へ変更したとき、
+        // default_model 未指定なら古い opus をクリアする（AgySettings に opus が残るのを防ぐ）。
+        let mut settings = crate::settings_file::SettingsFile {
+            default_lane: Some(crate::settings_file::DefaultLane {
+                agent: Some("claude".into()),
+                model: Some("opus".into()),
+            }),
+            ..Default::default()
+        };
+        apply_settings_set(
+            &mut settings,
+            &serde_json::json!({ "default_agent": "agy" }),
+        )
+        .expect("agy は受理される");
+        let lane = settings.default_lane.as_ref().expect("default_lane あり");
+        assert_eq!(lane.agent.as_deref(), Some("agy"));
+        assert_eq!(
+            lane.model, None,
+            "実効 agent が変わったら旧 agent の model はクリアする"
+        );
+        let json = user_settings_json(&settings);
+        assert_eq!(json["default_agent"], "agy");
+        assert!(json.get("default_model").is_none());
+        assert_eq!(json["default_agent_takes_model"], true);
+
+        // grok への変更（+ 空文字 default_model 同時指定）も成功する。
+        apply_settings_set(
+            &mut settings,
+            &serde_json::json!({ "default_agent": "grok", "default_model": "" }),
+        )
+        .expect("grok + empty model は受理される");
+        let json = user_settings_json(&settings);
+        assert_eq!(json["default_agent"], "grok");
+        assert!(json.get("default_model").is_none());
+        assert_eq!(json["default_agent_takes_model"], false);
+
+        // grok に非空 model は拒否される。
+        let err = apply_settings_set(
+            &mut settings,
+            &serde_json::json!({ "default_model": "grok-3" }),
+        )
+        .unwrap_err();
+        assert!(err.contains("grok"), "err={err}");
+    }
+
+    #[test]
+    fn settings_set_clears_model_when_agent_reset_to_empty() {
+        // default_agent を "" で未設定に戻した場合も（実効 agent が claude のままでも）model をクリア。
+        let mut settings = crate::settings_file::SettingsFile {
+            default_lane: Some(crate::settings_file::DefaultLane {
+                agent: Some("claude".into()),
+                model: Some("opus".into()),
+            }),
+            ..Default::default()
+        };
+        apply_settings_set(&mut settings, &serde_json::json!({ "default_agent": "" })).unwrap();
+        assert_eq!(
+            settings.default_lane, None,
+            "agent と model の両方が消えて default_lane 自体が None になる"
+        );
+    }
+
+    #[test]
+    fn settings_set_preserves_model_when_agent_unchanged_or_explicitly_paired() {
+        // 1. default_agent が payload に無い（他項目だけの変更）ときは既存 model を保持。
+        let mut settings = crate::settings_file::SettingsFile {
+            default_lane: Some(crate::settings_file::DefaultLane {
+                agent: Some("claude".into()),
+                model: Some("opus".into()),
+            }),
+            ..Default::default()
+        };
+        apply_settings_set(&mut settings, &serde_json::json!({ "log_level": "debug" })).unwrap();
+        assert_eq!(
+            settings
+                .default_lane
+                .as_ref()
+                .and_then(|l| l.model.as_deref()),
+            Some("opus")
+        );
+
+        // 2. 実効 agent が同じ値を再指定したとき（空文字ではない）も既存 model を保持。
+        apply_settings_set(
+            &mut settings,
+            &serde_json::json!({ "default_agent": "claude" }),
+        )
+        .unwrap();
+        assert_eq!(
+            settings
+                .default_lane
+                .as_ref()
+                .and_then(|l| l.model.as_deref()),
+            Some("opus")
+        );
+
+        // 3. default_agent と default_model を同時に渡す RPC 呼び出しは新しい組を保存。
+        apply_settings_set(
+            &mut settings,
+            &serde_json::json!({
+                "default_agent": "agy",
+                "default_model": "gemini-3-pro"
+            }),
+        )
+        .unwrap();
+        let lane = settings.default_lane.as_ref().unwrap();
+        assert_eq!(lane.agent.as_deref(), Some("agy"));
+        assert_eq!(lane.model.as_deref(), Some("gemini-3-pro"));
+
+        // 4. 対象外 agent はエラーになり既存設定を壊さない。
+        let err = apply_settings_set(
+            &mut settings,
+            &serde_json::json!({ "default_agent": "opencode" }),
+        )
+        .unwrap_err();
+        assert!(err.contains("agy"), "エラー文に候補一覧が出る: {err}");
+        assert!(err.contains("grok"), "エラー文に候補一覧が出る: {err}");
+        let lane = settings.default_lane.as_ref().unwrap();
+        assert_eq!(lane.agent.as_deref(), Some("agy"));
+        assert_eq!(lane.model.as_deref(), Some("gemini-3-pro"));
+    }
+
+    #[test]
+    fn settings_set_rejects_type_mismatches_and_handles_boundary_inputs_atomically() {
+        let initial = crate::settings_file::SettingsFile {
+            log_level: Some("info".into()),
+            default_lane: Some(crate::settings_file::DefaultLane {
+                agent: Some("claude".into()),
+                model: Some("opus".into()),
+            }),
+            ..Default::default()
+        };
+
+        // 1. 非文字列の型不一致は黙って無視せず Err を返し、元の設定を一切変更しない。
+        for bad_payload in [
+            serde_json::json!({ "log_level": 123 }),
+            serde_json::json!({ "default_agent": 123 }),
+            serde_json::json!({ "default_model": 123 }),
+            serde_json::json!({ "default_agent": "agy", "default_model": 123 }),
+        ] {
+            let mut settings = initial.clone();
+            assert!(
+                apply_settings_set(&mut settings, &bad_payload).is_err(),
+                "型不一致は Err: {bad_payload}"
+            );
+            assert_eq!(
+                settings, initial,
+                "失敗時に元の設定を壊さない: {bad_payload}"
+            );
+        }
+
+        // 2. 複合 payload の後半（model 検証）で失敗しても前半（default_agent=grok）は反映されない。
+        let mut settings = initial.clone();
+        assert!(
+            apply_settings_set(
+                &mut settings,
+                &serde_json::json!({ "default_agent": "grok", "default_model": "grok-3" }),
+            )
+            .is_err()
+        );
+        assert_eq!(settings, initial);
+
+        // 3. default_agent="" と default_model="opus" の同時指定は agent=None(実効 claude) + model=Some("opus")。
+        let mut settings = initial.clone();
+        apply_settings_set(
+            &mut settings,
+            &serde_json::json!({ "default_agent": "", "default_model": "opus" }),
+        )
+        .unwrap();
+        assert_eq!(
+            settings.default_lane,
+            Some(crate::settings_file::DefaultLane {
+                agent: None,
+                model: Some("opus".into()),
+            })
+        );
+
+        // 4. 前後空白は trim され、空白のみの default_agent は未設定リセット＋旧 model クリアになる。
+        let mut settings = initial.clone();
+        apply_settings_set(
+            &mut settings,
+            &serde_json::json!({ "default_agent": "  agy  " }),
+        )
+        .unwrap();
+        assert_eq!(
+            settings.default_lane,
+            Some(crate::settings_file::DefaultLane {
+                agent: Some("agy".into()),
+                model: None,
+            })
+        );
+
+        let mut settings = initial.clone();
+        apply_settings_set(
+            &mut settings,
+            &serde_json::json!({ "default_agent": "   " }),
+        )
+        .unwrap();
+        assert_eq!(settings.default_lane, None);
     }
 }
 
