@@ -1,5 +1,5 @@
 import { testPath } from '../../test-utils/paths'
-/** mem_1Cffk9CyL6uzCaHqQaT8Pi / mem_1Chc7y28v3X1hri93Jssv6 — 選択タブとメインの色・右端縦境界線・resizer 契約。 */
+/** mem_1Cffk9CyL6uzCaHqQaT8Pi / mem_1Chc7y28v3X1hri93Jssv6 / mem_1CheEv2UjtQH929Mzx16ir — 4 辺閉じた選択枠・右端 1px 縦境界線・resizer・細身スクロールバー契約。 */
 import { readFileSync } from "node:fs";
 import { Window } from "happy-dom";
 import { describe, expect, it } from "vitest";
@@ -96,7 +96,7 @@ describe("Lane の選択面", () => {
 		}
 	});
 
-	it("縦境界線は full 時の peek 右端に inset で引き、Editor live token に追従し、slim 時は Rail 右線と二重線にならない", () => {
+	it("縦境界線は full 時の peek 右端に 1px 実線で引き、Editor live token に追従し、slim 時は Rail 右線と二重線にならない", () => {
 		const window = new Window();
 		try {
 			const { document } = window;
@@ -117,33 +117,42 @@ describe("Lane の選択面", () => {
 			// creo-ui の border-right が確実に評価されるよう --color-surface-border を明示
 			document.documentElement.style.setProperty("--color-surface-border", "#334455");
 
-			// .vp-sidebar-shell 自体は inset 境界線を持たない（slim 時の二重線・色干渉防止）
-			expect(["", "none"]).toContain(window.getComputedStyle(shell).boxShadow);
+			// .vp-sidebar-shell 自体は右境界線を持たない（slim 時の二重線・色干渉防止）
+			const shellStyle = window.getComputedStyle(shell);
+			expect(["", "none"]).toContain(shellStyle.boxShadow);
+			expect(["", "none"]).toContain(shellStyle.borderRightStyle);
 
-			// full 時: peek 右端の creo-ui border-right（1px solid）を詳細度で打ち消し、inset で引く
+			// full 時: peek 右端に上から下まで通る 1px solid 縦境界線を引く（選択行線幅に影響されない）
+			document.documentElement.style.setProperty("--lg-hairline", "#1a2b36");
 			document.documentElement.style.setProperty("--sb-selection-border", "#7a889e");
-			document.documentElement.style.setProperty("--sb-selection-width", "2px");
+			document.documentElement.style.setProperty("--sb-selection-width", "3px");
 			const fullPeek = window.getComputedStyle(peek);
-			expect(fullPeek.borderRightStyle).toBe("none");
-			expect(fullPeek.boxShadow).toContain("inset");
-			expect(fullPeek.boxShadow).toContain("calc(-1 * 2px)");
-			// happy-dom は複数 var() の 2 つ目を未解決のまま返すことがあるため、解決値または token 名を確認
-			expect(
-				fullPeek.boxShadow.includes("#7a889e") || fullPeek.boxShadow.includes("var(--sb-selection-border)"),
-			).toBe(true);
+			expect(fullPeek.boxSizing).toBe("border-box");
+			expect(fullPeek.borderRightStyle).toBe("solid");
+			expect(fullPeek.borderRightWidth).toBe("1px");
+			// creo-ui の --color-surface-border を上書きし、--lg-hairline 基調（+ --sb-selection-border 25% 調和）に追従する
+			expect(fullPeek.borderRightColor).not.toBe("#334455");
+			expect(fullPeek.borderRightColor).toBe("#1a2b36");
+			expect(SHELL_RAIL_CSS).toContain(
+				"border-right-color:color-mix(in srgb,var(--sb-selection-border) 25%,var(--lg-hairline,#12222b));",
+			);
+			expect(["", "none"]).toContain(fullPeek.boxShadow);
 
 			// slim 時: peek は data-expanded="false" で境界線を持たず、Rail 列の solid --lg-hairline のみ残る
 			peek.setAttribute("data-expanded", "false");
-			expect(["", "none"]).toContain(window.getComputedStyle(peek).boxShadow);
+			const slimPeek = window.getComputedStyle(peek);
+			expect(["", "none"]).toContain(slimPeek.borderRightStyle);
+			expect(["", "none"]).toContain(slimPeek.boxShadow);
 			const railStyle = window.getComputedStyle(nav);
 			expect(railStyle.borderRightStyle).toBe("solid");
-			expect(railStyle.borderRightColor).toBe("#12222b");
+			expect(railStyle.borderRightWidth).toBe("1px");
+			expect(railStyle.borderRightColor).toBe("#1a2b36");
 		} finally {
 			window.happyDOM.abort();
 		}
 	});
 
-	it("選択タブは lead 行・sub 行どちらも .vp-proj 右余白（8px + 4px）を越えて peek 右端の縦境界線をマスクする", () => {
+	it("選択行は lead 行・sub 行どちらも .vp-proj 内に収まり、4 辺閉じた角丸枠で描画される", () => {
 		const window = new Window();
 		try {
 			const { document } = window;
@@ -161,6 +170,7 @@ describe("Lane の選択面", () => {
 											</div>
 											<div class="vp-proj-content creo-sidenav-list">
 												<div id="sub" class="vp-lane-row sub creo-sidenav-link" aria-current="page">sub</div>
+												<div id="idle" class="vp-lane-row sub creo-sidenav-link">idle</div>
 											</div>
 										</div>
 									</div>
@@ -173,19 +183,76 @@ describe("Lane の選択面", () => {
 			const proj = window.getComputedStyle(document.querySelector(".vp-proj")!);
 			expect(proj.marginRight).toBe("8px");
 			expect(proj.paddingRight).toBe("4px");
+			const idleRow = window.getComputedStyle(document.querySelector("#idle")!);
 
 			document.documentElement.style.setProperty("--sb-selection-bg", "#26334a");
 			for (const id of ["#lead", "#sub"]) {
 				const row = window.getComputedStyle(document.querySelector(id)!);
-				expect(row.marginRight, id).toBe("-12px");
+				// 右端へ突き出さず、padding-right も未選択行と揃えて文字位置を動かさない
+				expect(row.marginRight, id).toBe("0px");
+				expect(row.paddingRight, id).toBe(idleRow.paddingRight);
+				expect(row.borderTopLeftRadius, id).toBe("8px");
+				expect(row.borderTopRightRadius, id).toBe("8px");
+				expect(row.borderBottomRightRadius, id).toBe("8px");
+				expect(row.borderBottomLeftRadius, id).toBe("8px");
 				expect(row.backgroundColor, id).toBe("#26334a");
 			}
-			// 選択タブの輪郭（::after）も右辺を開け、peek 縦境界線と同じ live token を使う
-			expect(shellCss).toMatch(
-				/#sidebar-root \.creo-sidenav-link\[aria-current="page"\]::after\{[^}]*border:var\(--sb-selection-width\) solid var\(--sb-selection-border\);border-right:0;/,
+			// 選択行の輪郭（::after）は 4 辺すべて閉じた border（border-right:0 を持たない）
+			const afterRule = shellCss.match(
+				/#sidebar-root \.creo-sidenav-link\[aria-current="page"\]::after\{([^}]*)\}/,
 			);
+			expect(afterRule, "selection ::after rule").not.toBeNull();
+			expect(afterRule![1]).toContain("border:var(--sb-selection-width) solid var(--sb-selection-border)");
+			expect(afterRule![1]).toContain("border-radius:inherit");
+			expect(afterRule![1]).not.toMatch(/border-right\s*:\s*(?:0|none)/);
 		} finally {
 			window.happyDOM.abort();
+		}
+	});
+
+	it("左 peek のスクロール領域は細身（6px）・透明トラック・控えめな角丸 thumb に揃っている", () => {
+		const targets = [
+			".vp-sidebar-list",
+			".vp-settings-index",
+			".vp-actions-peek",
+			".vp-act-buckets",
+			".vp-act-list",
+		];
+		const strippedCss = shellCss.replace(/\/\*[\s\S]*?\*\//g, "");
+		const blockOf = (pseudo: string) => {
+			const rules = [...strippedCss.matchAll(/([^{}]+)\{([^{}]*)\}/g)];
+			return rules.filter(([_, sel]) => sel.includes(pseudo));
+		};
+		const scrollbarRules = blockOf("::-webkit-scrollbar");
+		for (const target of targets) {
+			const hasWidth = scrollbarRules.some(
+				([_, sel, body]) =>
+					sel.split(",").some((s) => s.trim() === `${target}::-webkit-scrollbar`) &&
+					/width\s*:\s*6px/.test(body),
+			);
+			expect(hasWidth, `${target}::-webkit-scrollbar width:6px`).toBe(true);
+
+			const hasTransparentTrack = scrollbarRules.some(
+				([_, sel, body]) =>
+					sel.split(",").some((s) => s.trim() === `${target}::-webkit-scrollbar-track`) &&
+					/background\s*:\s*transparent/.test(body),
+			);
+			expect(hasTransparentTrack, `${target}::-webkit-scrollbar-track transparent`).toBe(true);
+
+			const hasThumb = scrollbarRules.some(
+				([_, sel, body]) =>
+					sel.split(",").some((s) => s.trim() === `${target}::-webkit-scrollbar-thumb`) &&
+					/border-radius\s*:\s*3px/.test(body) &&
+					body.includes("var(--lg-mute-2"),
+			);
+			expect(hasThumb, `${target}::-webkit-scrollbar-thumb rounded subtle`).toBe(true);
+
+			const hasThumbHover = scrollbarRules.some(
+				([_, sel, body]) =>
+					sel.split(",").some((s) => s.trim() === `${target}::-webkit-scrollbar-thumb:hover`) &&
+					body.includes("var(--lg-mute"),
+			);
+			expect(hasThumbHover, `${target}::-webkit-scrollbar-thumb:hover`).toBe(true);
 		}
 	});
 });

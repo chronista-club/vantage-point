@@ -436,13 +436,11 @@ html,body{margin:0;height:100%;overflow:hidden;}
 #sidebar-root .creo-sidenav-link:hover{color:inherit;}
 #sidebar-root .creo-sidenav-link[aria-current="page"]{
   color:inherit;font-weight:inherit;
-  /* repo の右余白 8px + padding 4px を越え、メインの面に届く横タブ。
-     padding を同量増やすので文字の位置と折り返し幅は変えない。 */
-  margin-right:-12px;padding-right:calc(var(--spacing-sm,8px) + 12px);
-  border-radius:8px 0 0 8px;background:var(--sb-selection-bg);}
+  /* .vp-proj 内に収まる 4 辺閉じた角丸ハイライト（右端へ繋げないため、スクロールバー常時表示環境でも欠けない）。 */
+  border-radius:8px;background:var(--sb-selection-bg);}
 #sidebar-root .creo-sidenav-link[aria-current="page"]::after{
   content:"";position:absolute;inset:0;pointer-events:none;
-  border:var(--sb-selection-width) solid var(--sb-selection-border);border-right:0;
+  border:var(--sb-selection-width) solid var(--sb-selection-border);
   border-radius:inherit;}
 /* 面の色は選択行とメインで共有。輪郭は選択状態だけに属し、Editor の検査枠とは別。
    枠を疑似要素に重ねることで線幅変更・選択切替が行高を変えない。 */
@@ -478,7 +476,7 @@ html,body{margin:0;height:100%;overflow:hidden;}
    (PR #439 dogfood feedback — 当時は FileExplorer で踏んだ。 picker は code pane 化で退役)。
    (+ Light Grid: ::before の ambience grid より上に content を置く役も担う) */
 .vp-operation-error{color:var(--color-status-error,#f0a3a3);padding:8px;overflow-wrap:anywhere;font-size:12px;}
-/* 右端の縦境界線は ShellRail.tsx の peek（[data-expanded="true"]）側で inset 描画する（slim 時の二重線防止）。 */
+/* 右端の縦境界線は ShellRail.tsx の peek（[data-expanded="true"]）側で 1px border-right 描画する（slim 時の二重線防止）。 */
 .vp-sidebar-shell{position:relative;display:flex;flex-direction:column;height:100%;}
 /* 横線ゼロ方針 (mako 019f50fe): 画面に残ってよい横線は session tap だけ。
    header 下線 / Daemon・Devices 上線 / detail 破線は全削除、 区切りは spacing で。 */
@@ -495,6 +493,35 @@ html,body{margin:0;height:100%;overflow:hidden;}
 /* min-height は ACTIONS（doc 57）が伸びたときの床。scroll container の自動最小サイズは 0 なので、
    これが無いと下の区画が repo list を高さ 0 まで潰せる。 */
 .vp-sidebar-list{flex:1;min-height:96px;overflow-y:auto;padding:0 0 10px;}
+/* 左 peek 内のスクロール領域（名簿 / ACTIONS / 設定索引）を細身・透明トラックに揃える。
+   macOS の常時スクロールバー環境でも 15px の太帯が出ず、4 辺閉じた選択枠・右端 1px 縦境界線と調和する。 */
+.vp-sidebar-list::-webkit-scrollbar,
+.vp-settings-index::-webkit-scrollbar,
+.vp-actions-peek::-webkit-scrollbar,
+.vp-act-buckets::-webkit-scrollbar,
+.vp-act-list::-webkit-scrollbar{width:6px;height:6px;}
+.vp-sidebar-list::-webkit-scrollbar-track,
+.vp-settings-index::-webkit-scrollbar-track,
+.vp-actions-peek::-webkit-scrollbar-track,
+.vp-act-buckets::-webkit-scrollbar-track,
+.vp-act-list::-webkit-scrollbar-track{background:transparent;}
+.vp-sidebar-list::-webkit-scrollbar-thumb,
+.vp-settings-index::-webkit-scrollbar-thumb,
+.vp-actions-peek::-webkit-scrollbar-thumb,
+.vp-act-buckets::-webkit-scrollbar-thumb,
+.vp-act-list::-webkit-scrollbar-thumb{
+  background:color-mix(in srgb,var(--lg-mute-2,#38525b),transparent 45%);border-radius:3px;}
+.vp-sidebar-list::-webkit-scrollbar-thumb:hover,
+.vp-settings-index::-webkit-scrollbar-thumb:hover,
+.vp-actions-peek::-webkit-scrollbar-thumb:hover,
+.vp-act-buckets::-webkit-scrollbar-thumb:hover,
+.vp-act-list::-webkit-scrollbar-thumb:hover{
+  background:color-mix(in srgb,var(--lg-mute,#5C7A85),transparent 20%);}
+.vp-sidebar-list::-webkit-scrollbar-corner,
+.vp-settings-index::-webkit-scrollbar-corner,
+.vp-actions-peek::-webkit-scrollbar-corner,
+.vp-act-buckets::-webkit-scrollbar-corner,
+.vp-act-list::-webkit-scrollbar-corner{background:transparent;}
 .vp-sidebar-empty{padding:var(--spacing-sm,8px);color:var(--lg-mute,#5C7A85);
   font-size:var(--sb-text-meta,11px);}
 .vp-sidebar-empty-cta{margin:var(--spacing-sm,8px);padding:6px 10px;display:inline-flex;
@@ -597,8 +624,8 @@ html,body{margin:0;height:100%;overflow:hidden;}
   border-radius:8px;transition:background .1s ease;}
 /* row 間の旧 border は撤去 — 地は無地 (行を横切る線は作らない)。 */
 .vp-lane-row + .vp-lane-row{border-top:none;}
-/* active (= 選択中) lane — メイン領域に続く横タブ（2026-10-04 mako 承認）。
-   光や state 色は増やさず、共通の面と右辺を開いた輪郭で現在地を表す。 */
+/* active (= 選択中) lane — 4 辺閉じた角丸ハイライト（mem_1CheEv2UjtQH929Mzx16ir）。
+   光や state 色は増やさず、落ち着いた面と全周の輪郭で現在地を表す。 */
 /* active 背景は bridge の [aria-current="page"] が担う (LaneRow が属性を付与)。
    .active class は shortcut/cwd/icon の従属 selector 用に残る。 */
 .vp-lane-row.inactive{color:var(--lg-mute,#5C7A85);cursor:default;}
