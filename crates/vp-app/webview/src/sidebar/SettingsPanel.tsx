@@ -52,9 +52,9 @@ export type SettingsSnapshot = {
 	idleTimeoutMinutes: number;
 	/** 新しい lane の既定 agent（未設定は空文字 = claude 相当）。 */
 	defaultAgent: string;
-	/** 新しい lane の既定 model（未設定は空文字）。 */
+	/** 新しい lane の既定 model（未設定は空文字。既存プロトコル互換のため型に残す）。 */
 	defaultModel: string;
-	/** その agent が model 指定を受け付けるか。**daemon が判定した結果**。 */
+	/** その agent が model 指定を受け付けるか（既存プロトコル互換のため型に残す）。 */
 	defaultAgentTakesModel: boolean;
 };
 
@@ -82,8 +82,6 @@ const [daemonReachable, setDaemonReachable] = createSignal(false);
 const [logLevel, setLogLevel] = createSignal("");
 const [idleMinutes, setIdleMinutes] = createSignal(0);
 const [defaultAgent, setDefaultAgent] = createSignal("");
-const [defaultModel, setDefaultModel] = createSignal("");
-const [agentTakesModel, setAgentTakesModel] = createSignal(false);
 const [checkingUpdate, setCheckingUpdate] = createSignal(false);
 const [updateCheck, setUpdateCheck] = createSignal<UpdateCheckResult>();
 
@@ -169,8 +167,6 @@ function handleResult(s: SettingsSnapshot): void {
 	setLogLevel(s.logLevel);
 	setIdleMinutes(s.idleTimeoutMinutes);
 	setDefaultAgent(s.defaultAgent);
-	setDefaultModel(s.defaultModel);
-	setAgentTakesModel(s.defaultAgentTakesModel);
 	setLoaded(true);
 }
 
@@ -210,43 +206,18 @@ function saveIdleMinutes(raw: string): void {
 }
 
 /**
- * 既定 agent の保存（doc 59 P4）。
+ * 既定 agent の保存（doc 59 P4、2026-12-03 mako 裁定）。
  *
- * ⚠️ agent を変えると model の可否も変わる（codex は model を受け付けない）。
- * daemon が確定値と `default_agent_takes_model` を返すので、UI はそれに従うだけ。
+ * 全ハーネスともモデル選択は Chat 部のピッカーへ一本化したため、設定画面から既定 agent を
+ * 選んだら `default_model: ""` を併送して必ず engine 既定モデルで開始するようにする
+ * （旧 `settings.kdl` の `claude` 用 model が `agy` 等の新 agent に残る汚染も防ぐ）。
  */
 function saveDefaultAgent(value: string): void {
-	sendIpc({ t: "settings:save", default_agent: value });
+	sendIpc({ t: "settings:save", default_agent: value, default_model: "" });
 }
 
-/** 既定 model の保存。空 = 未設定に戻す。 */
-function saveDefaultModel(value: string): void {
-	sendIpc({ t: "settings:save", default_model: value.trim() });
-}
-
-/** 既定に選べる agent（doc 59 P4、mako 裁定 = claude と codex のみ）。空 = 未設定。 */
-const SELECTABLE_AGENTS = ["", "claude", "codex"];
-
-/**
- * claude の model 候補。空 = engine 既定に委ねる。
- *
- * ⚠️ 固有 id でなく**系列 alias**（claude CLI が常に最新へ解決する）。固有 id を並べると
- * 新 model のたびに古びる（Haiku 5.5 の時点で 4.5 のままだった）。server 側の
- * `EngineKind::model_choices` と同じ 4 つ。daemon は形式検証（`is_valid_model`）だけ通す
- * ので、特定の版に pin したい時は settings.kdl に固有 id を手で書ける。
- */
-const CLAUDE_MODELS = ["", "fable", "opus", "sonnet", "haiku"];
-
-/**
- * select に並べる候補。保存値が候補に無ければ**末尾に足す**（chat 側 `ModelSelect` と同じ扱い）。
- *
- * ⚠️ これが無いと、alias 化より前にこの面で選んだ固有 id（`claude-opus-5` 等）や、pin のために
- * settings.kdl に手書きした id が option に無く、DOM の select が空欄 /「engine 既定」に
- * 見える（実際の lane にはその id が注入されるので表示と実体が食い違う）。
- */
-function claudeModelOptions(current: string): string[] {
-	return current && !CLAUDE_MODELS.includes(current) ? [...CLAUDE_MODELS, current] : CLAUDE_MODELS;
-}
+/** 既定に選べる agent（doc 59 P4、2026-12-03 mako 裁定 = claude / codex / agy / grok）。空 = 未設定。 */
+const SELECTABLE_AGENTS = ["", "claude", "codex", "agy", "grok"];
 
 /** ログ詳細度の選択肢。空 = 未設定（VP の組み込み既定に従う）。 */
 const LOG_LEVELS = ["", "trace", "debug", "info", "warn", "error"];
@@ -427,27 +398,6 @@ export function SettingsPanel() {
 												<option value={a}>{a || "（既定: claude）"}</option>
 											))}
 										</select>
-										{/* ⚠️ model 欄は **その agent が受け付ける時だけ** 出す。
-										    codex は VP から model を渡さないので、出すと
-										    「選べるのに効かない」欄になる。 */}
-										<Show
-											when={agentTakesModel()}
-											fallback={
-												<span class="vp-settings-unit">
-													model は {defaultAgent() || "claude"} 側で選択
-												</span>
-											}
-										>
-											<select
-												class="vp-settings-input"
-												value={defaultModel()}
-												onChange={(e) => saveDefaultModel(e.currentTarget.value)}
-											>
-												{claudeModelOptions(defaultModel()).map((m) => (
-													<option value={m}>{m || "（engine 既定）"}</option>
-												))}
-											</select>
-										</Show>
 									</div>
 								</Show>
 							</label>
