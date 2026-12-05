@@ -1,6 +1,6 @@
 # 92. Daemon MIDI Luau Surface (`vp-midi-script`) & LNX 経由 KORG nanoKONTROL2 SysEx
 
-> **Status**: Draft（実装・単体／モック統合テスト完了、マージ＆swap 後の実機確認待ち）
+> **Status**: Active（2026-12-05 実機検証・`v0.95.0` 出荷）
 > **Task**: `mem_1ChiKQJ57bruFdAKrCkfyx`（Spec: `mem_1ChiKNKozvSXz1J8MKGM5H`、段 C）
 > **対象**: `crates/vp-midi-script/`, `crates/vantage-point/src/devices.rs`, `crates/vantage-point/src/midi_access.rs`, `crates/vantage-point/src/midi_use.rs`, `crates/vantage-point/src/nanokontrol_sysex.rs`, `crates/vantage-point/src/daemon/{protocol,server,client}.rs`, `crates/vantage-point/src/commands/midi.rs`, `crates/vp-app/src/{app/mod.rs,webview/editor_bridge.rs}`, `crates/vp-app/webview/{fleet.ts,midi-pins.ts,midi-use.ts,midi-device-layout.ts,gallery-panes.tsx,src/sidebar/midi-navigation.ts}`
 
@@ -168,3 +168,9 @@ KORG 公式 `nanoKONTROL2 MIDI Implementation Revision 1.00 (2010.12.14)` に準
 4. **component 表示中の `active_lane` を漏らさない**: Settings / Devices 等の component を開いているときは `FleetFeedback.active_lane` を `null` にする。直前の Lane を残すと、画面に Lane が映っていないのに S ボタンが点灯し続ける。
 5. **SysEx 往復中に `DeviceRegistry` の RwLock を持ち続けない**: 2 秒タイムアウトの SysEx 対話中に lock を保持すると `midi_use` の snapshot 適用と lease 解放（`Quiesced`）が詰まる。
 6. **パストラバーサルを許さない**: `gear_id` / `profile_id` に `..`・ヌル文字・先頭ドットが含まれる場合は解決を拒否し、`<scripts_dir>` の外にある `.luau` を決して読み込まない。
+
+---
+
+## Status log
+
+- **2026-12-05 (`v0.95.0`)**: PR #1320 マージ後、実機 nanoKONTROL2（LNX 経由）にて `vp midi nanokontrol status`・`led-mode external`（バックアップ保存＋readback 検証）・選択中 Lane の S ボタン点灯追従・`~/.config/vp/midi/nanokontrol2.luau` の無停止ホットリロード（M/S/R 点灯切替）を確認し Active 化。
