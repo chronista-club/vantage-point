@@ -36,12 +36,152 @@ fn validate_addr(addr: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 既知の配送ポリシー `category` を canonical 小文字文字列へ正規化する。
+fn canonical_delivery_category(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "command" => Some("command"),
+        "event" => Some("event"),
+        "state" => Some("state"),
+        "data" => Some("data"),
+        "log" => Some("log"),
+        _ => None,
+    }
+}
+
+/// アクション・応答要求 `kind`（相手に起床・確認を求める語彙）を canonical 形へ正規化する。
+/// 完了表記ゆれ同義語 (`completion` / `done` / `ready`) は `"complete"` に畳む。
+fn canonical_action_kind(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "task" => Some("task"),
+        "complete" | "completion" | "done" | "ready" => Some("complete"),
+        "question" => Some("question"),
+        "needs_user" => Some("needs_user"),
+        "request" => Some("request"),
+        "approve" => Some("approve"),
+        "modify" => Some("modify"),
+        "clarify" => Some("clarify"),
+        _ => None,
+    }
+}
+
+/// 既知の非アクション `kind`（静かな通知・進捗・判断ログ系）の canonical 形。
+/// `category`/`kind` 取り違え救済の判定にも使う（配送ポリシー語彙 `"log"` は含めない）。
+fn canonical_quiet_kind(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ack" => Some("ack"),
+        "decision" => Some("decision"),
+        "progress" => Some("progress"),
+        "status" => Some("status"),
+        "info" => Some("info"),
+        "fyi" => Some("fyi"),
+        _ => None,
+    }
+}
+
+fn is_known_non_policy_kind(raw: &str) -> bool {
+    canonical_action_kind(raw).is_some() || canonical_quiet_kind(raw).is_some()
+}
+
+/// 送信境界での `kind` / `category` 正規化（純粋関数）。
+///
+/// 1. `category` / `kind` 取り違え救済:
+///    - `kind` が配送ポリシー語彙かつ `category` が既知の非ポリシー `kind` 語彙なら入れ替える。
+///    - `category` が配送ポリシー 5 値以外の非空文字列かつ `kind` 未設定/空文字なら `kind` へ移す。
+/// 2. 配送ポリシー `category` の前後空白・大小文字を正規化（空白のみ・`null` は除去）。
+/// 3. 完了同義語 (`completion` / `done` / `ready`) を `"complete"` に正規化。
+/// 4. アクション要求 `kind`（`task`/`complete`/`question`/`needs_user`/`request`/`approve`/`modify`/`clarify`）は
+///    必ず `category = "command"` に昇格する。それ以外は明示された有効な `category` を尊重する。
+pub(crate) fn normalize_wire_body(mut body: serde_json::Value) -> serde_json::Value {
+    let Some(obj) = body.as_object_mut() else {
+        return body;
+    };
+
+    let raw_cat = obj
+        .get("category")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let raw_kind = obj.get("kind").and_then(|v| v.as_str()).map(str::to_string);
+    let kind_is_absent_or_blank = match obj.get("kind") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::String(s)) => s.trim().is_empty(),
+        _ => false,
+    };
+
+    match (raw_cat.as_deref(), raw_kind.as_deref()) {
+        (Some(cat), Some(kind))
+            if canonical_delivery_category(kind).is_some() && is_known_non_policy_kind(cat) =>
+        {
+            if let Some(canon_cat) = canonical_delivery_category(kind) {
+                obj.insert(
+                    "category".to_string(),
+                    serde_json::Value::String(canon_cat.to_string()),
+                );
+            }
+            obj.insert(
+                "kind".to_string(),
+                serde_json::Value::String(cat.trim().to_string()),
+            );
+        }
+        (Some(cat), _)
+            if !cat.trim().is_empty()
+                && canonical_delivery_category(cat).is_none()
+                && kind_is_absent_or_blank =>
+        {
+            obj.insert(
+                "kind".to_string(),
+                serde_json::Value::String(cat.trim().to_string()),
+            );
+            obj.remove("category");
+        }
+        _ => {}
+    }
+
+    match obj.get("category") {
+        Some(serde_json::Value::Null) => {
+            obj.remove("category");
+        }
+        Some(serde_json::Value::String(cat)) => {
+            let cat = cat.clone();
+            if cat.trim().is_empty() {
+                obj.remove("category");
+            } else if let Some(canon_cat) = canonical_delivery_category(&cat) {
+                obj.insert(
+                    "category".to_string(),
+                    serde_json::Value::String(canon_cat.to_string()),
+                );
+            }
+        }
+        _ => {}
+    }
+
+    if let Some(kind) = obj.get("kind").and_then(|v| v.as_str()).map(str::to_string) {
+        if let Some(canon_action) = canonical_action_kind(&kind) {
+            obj.insert(
+                "kind".to_string(),
+                serde_json::Value::String(canon_action.to_string()),
+            );
+            obj.insert(
+                "category".to_string(),
+                serde_json::Value::String("command".to_string()),
+            );
+        } else if let Some(canon_quiet) = canonical_quiet_kind(&kind) {
+            obj.insert(
+                "kind".to_string(),
+                serde_json::Value::String(canon_quiet.to_string()),
+            );
+        }
+    }
+
+    body
+}
+
 /// wire message の `body` を JSON object に正規化する (unison_server から R2-a で移設)。
 ///
 /// - `None` (省略時) → 空 object `{}`
 /// - `String(s)` → MCP client が JSON object を文字列化して送ってきた場合は parse して救済し、
 ///   文字列化 JSON 配列 (`"[1, 2]"`) は Err で弾き、平文メッセージ文字列は `{"message": s}` に自動ラップする。
 /// - それ以外の非 object 値 (配列・数値・真偽値・null) → Err (`wire_messages.body` は SurrealDB 上 `TYPE object`)。
+/// - 末尾で [`normalize_wire_body`] を通し、`kind`/`category` 取り違え・同義語・アクション自動昇格を適用する。
 pub(crate) fn coerce_wire_body(
     raw: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
@@ -65,7 +205,7 @@ pub(crate) fn coerce_wire_body(
             "wire_send: body は JSON object であるべきですが object でない値を受信しました ({body})"
         ));
     }
-    Ok(body)
+    Ok(normalize_wire_body(body))
 }
 
 /// wiremsg を送信する (= 新規 thread の root、 または `reply_to` 指定で reply)
@@ -83,16 +223,19 @@ pub(crate) async fn wire_send_store(
     notifier: &WireNotifier,
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    wire_send_store_with_lanes(store, notifier, None, payload).await
+    wire_send_store_inner(store, notifier, None, payload)
+        .await
+        .map(|(resp, _)| resp)
 }
 
-/// `lanes` が渡された場合は Running な配信可能 lane の有無も合わせて `woken: bool` を算出する。
-pub(crate) async fn wire_send_store_with_lanes(
+/// 送信境界の単一実装。正規化済み `body` の `is_command` を応答と一緒に返し、
+/// `dispatch_wire_with_lanes` の `delivery_notify` 起床判定・`woken` 計算・SQL 保存値を 100% 一致させる。
+async fn wire_send_store_inner(
     store: &WiremsgStore,
     notifier: &WireNotifier,
     lanes: Option<&[(String, crate::repo::lane::LaneInfo)]>,
     payload: serde_json::Value,
-) -> Result<serde_json::Value, String> {
+) -> Result<(serde_json::Value, bool), String> {
     let from = payload
         .get("from")
         .and_then(|v| v.as_str())
@@ -155,14 +298,17 @@ pub(crate) async fn wire_send_store_with_lanes(
                 }
             }
             let woken = !msg.to.is_empty() && woken_count == msg.to.len();
-            Ok(serde_json::json!({
-                "status": "ok",
-                "id": msg.id,
-                "prev": msg.prev,
-                "local_seq": msg.local_seq,
-                "notified": msg.to.len(),
-                "woken": woken,
-            }))
+            Ok((
+                serde_json::json!({
+                    "status": "ok",
+                    "id": msg.id,
+                    "prev": msg.prev,
+                    "local_seq": msg.local_seq,
+                    "notified": msg.to.len(),
+                    "woken": woken,
+                }),
+                is_command,
+            ))
         }
         // ---- new thread (root) ----
         None => {
@@ -189,14 +335,17 @@ pub(crate) async fn wire_send_store_with_lanes(
                 }
             }
             let woken = !recipients.is_empty() && woken_count == recipients.len();
-            Ok(serde_json::json!({
-                "status": "ok",
-                "id": msg.id,
-                "prev": serde_json::Value::Null,
-                "local_seq": msg.local_seq,
-                "notified": recipients.len(),
-                "woken": woken,
-            }))
+            Ok((
+                serde_json::json!({
+                    "status": "ok",
+                    "id": msg.id,
+                    "prev": serde_json::Value::Null,
+                    "local_seq": msg.local_seq,
+                    "notified": recipients.len(),
+                    "woken": woken,
+                }),
+                is_command,
+            ))
         }
     }
 }
@@ -535,15 +684,7 @@ pub(crate) async fn dispatch_wire_with_lanes(
 ) -> Result<serde_json::Value, String> {
     match method {
         "send" => {
-            let is_command = coerce_wire_body(payload.get("body").cloned())
-                .ok()
-                .and_then(|b| {
-                    b.get("category")
-                        .and_then(|c| c.as_str())
-                        .map(|s| s == "command")
-                })
-                .unwrap_or(false);
-            let v = wire_send_store_with_lanes(store, notifier, lanes, payload).await?;
+            let (v, is_command) = wire_send_store_inner(store, notifier, lanes, payload).await?;
             if is_command {
                 delivery_notify.notify_one();
             }
@@ -1166,5 +1307,299 @@ mod tests {
         .await
         .expect("send after timeout");
         assert_eq!(after_timeout["woken"], false);
+    }
+
+    #[test]
+    fn normalize_wire_body_rescues_swapped_fields_synonyms_and_promotes_action_kinds() {
+        // 1. 実ログの category / kind 取り違え救済
+        assert_eq!(
+            coerce_wire_body(Some(
+                json!({"category": "task", "kind": "command", "msg": "go"})
+            ))
+            .unwrap(),
+            json!({"category": "command", "kind": "task", "msg": "go"})
+        );
+        // 取り違え + 完了同義語 + 自動昇格
+        assert_eq!(
+            coerce_wire_body(Some(json!({"category": "completion", "kind": "event"}))).unwrap(),
+            json!({"category": "command", "kind": "complete"})
+        );
+        // 取り違えだが非アクション kind (ack) → event のまま尊重
+        assert_eq!(
+            coerce_wire_body(Some(json!({"category": "ack", "kind": "event"}))).unwrap(),
+            json!({"category": "event", "kind": "ack"})
+        );
+
+        // 2. category に非ポリシー文字列・kind 省略/空文字 → kind に移動 + 必要なら昇格
+        assert_eq!(
+            coerce_wire_body(Some(json!({"category": "task"}))).unwrap(),
+            json!({"category": "command", "kind": "task"})
+        );
+        assert_eq!(
+            coerce_wire_body(Some(json!({"category": "complete", "kind": "  "}))).unwrap(),
+            json!({"category": "command", "kind": "complete"})
+        );
+        assert_eq!(
+            coerce_wire_body(Some(json!({"category": "fyi"}))).unwrap(),
+            json!({"kind": "fyi"})
+        );
+
+        // 3. 完了同義語（前後空白・大小文字吸収）→ canonical "complete" + category="command"
+        for syn in [
+            "complete",
+            "completion",
+            "Completion",
+            " done ",
+            "READY",
+            "ready",
+        ] {
+            assert_eq!(
+                coerce_wire_body(Some(json!({"category": "event", "kind": syn}))).unwrap(),
+                json!({"category": "command", "kind": "complete"}),
+                "synonym={syn}"
+            );
+        }
+
+        // 4. 全アクション要求 kind は未指定・event 等いずれでも command に自動昇格
+        for kind in [
+            "task",
+            "complete",
+            "question",
+            "needs_user",
+            "request",
+            "approve",
+            "modify",
+            "clarify",
+        ] {
+            assert_eq!(
+                coerce_wire_body(Some(json!({"kind": kind}))).unwrap(),
+                json!({"category": "command", "kind": kind}),
+                "omitted category should promote: {kind}"
+            );
+            assert_eq!(
+                coerce_wire_body(Some(json!({"category": "event", "kind": kind}))).unwrap(),
+                json!({"category": "command", "kind": kind}),
+                "event category should promote: {kind}"
+            );
+            assert_eq!(
+                coerce_wire_body(Some(json!({"category": "log", "kind": kind}))).unwrap(),
+                json!({"category": "command", "kind": kind}),
+                "log category should promote: {kind}"
+            );
+        }
+
+        // 5. 文字列化 JSON でも同じ正規化が効く
+        assert_eq!(
+            coerce_wire_body(Some(json!(
+                "{\"category\":\"event\",\"kind\":\"Completion\",\"pr\":123}"
+            )))
+            .unwrap(),
+            json!({"category": "command", "kind": "complete", "pr": 123})
+        );
+
+        // 6. 非文字列・非 null の既存 kind は上書きしない / category: null は未指定扱いに除去する
+        assert_eq!(
+            coerce_wire_body(Some(json!({"category": "custom", "kind": 123}))).unwrap(),
+            json!({"category": "custom", "kind": 123})
+        );
+        assert_eq!(
+            coerce_wire_body(Some(json!({"category": "task", "kind": null}))).unwrap(),
+            json!({"category": "command", "kind": "task"})
+        );
+        assert_eq!(
+            coerce_wire_body(Some(json!({"category": null, "message": "done"}))).unwrap(),
+            json!({"message": "done"})
+        );
+    }
+
+    #[test]
+    fn normalize_wire_body_preserves_quiet_events_and_non_action_kinds() {
+        // app:swap 30 秒前予告（kind 省略）
+        assert_eq!(
+            coerce_wire_body(Some(
+                json!({"category": "event", "text": "30s before swap"})
+            ))
+            .unwrap(),
+            json!({"category": "event", "text": "30s before swap"})
+        );
+        // ビルド開始・終了報告（category=event, kind=ack）
+        assert_eq!(
+            coerce_wire_body(Some(json!({
+                "category": "event",
+                "kind": "ack",
+                "message": "cargo build start"
+            })))
+            .unwrap(),
+            json!({"category": "event", "kind": "ack", "message": "cargo build start"})
+        );
+        // 非アクション kind 群 × 非 command 配送ポリシーは勝手に command に昇格しない
+        for kind in [
+            "ack", "decision", "progress", "status", "info", "fyi", "log",
+        ] {
+            for cat in ["event", "state", "data", "log"] {
+                assert_eq!(
+                    coerce_wire_body(Some(json!({"category": cat, "kind": kind}))).unwrap(),
+                    json!({"category": cat, "kind": kind}),
+                    "quiet preservation failed for cat={cat} kind={kind}"
+                );
+            }
+        }
+        // 大文字・前後空白付きの配送ポリシーも正規化しつつ尊重
+        assert_eq!(
+            coerce_wire_body(Some(json!({"category": " EVENT ", "kind": "ack"}))).unwrap(),
+            json!({"category": "event", "kind": "ack"})
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_wire_normalized_command_wakes_delivery_and_matches_sql_unacked() {
+        use crate::repo::lane::{LaneAddress, LaneInfo, LaneState};
+        let _state = crate::test_env::state_dir_async().await;
+        let store = mem_store().await;
+        let notifier = WireNotifier::new();
+        let delivery_notify = tokio::sync::Notify::new();
+
+        let lead_lane = LaneInfo {
+            id: Default::default(),
+            address: LaneAddress::root("vp"),
+            state: LaneState::Running,
+            agent: "agy".to_string(),
+            created_at: "2026-12-06T00:00:00Z".to_string(),
+            pid: Some(4321),
+            cwd: "/tmp/vp".to_string(),
+            sub_status: None,
+            branch: None,
+            cc_session_id: None,
+            engine_session_id: None,
+            agent_name: Some("agy".to_string()),
+            sessions: Some(crate::repo::lane::info::LaneSessionsView {
+                root: 1,
+                focused: 1,
+                sessions: vec![crate::repo::lane::info::LaneSessionView {
+                    key: 1,
+                    agent: "agy".to_string(),
+                    mode: crate::lane::session_registry::SessionMode::Gui,
+                    conversation: None,
+                    chat_capable: true,
+                    image_capable: false,
+                    model_choices: vec![],
+                    effort_choices: vec![],
+                    settings: None,
+                    permission_choices: vec![],
+                    last_activity_at: None,
+                    last_response_at: None,
+                    progress: None,
+                    acp_config: None,
+                }],
+            }),
+            flow_state: None,
+        };
+        let lanes = vec![("/repos/vp".to_string(), lead_lane)];
+
+        // 1. event + completion → command + complete に正規化され、delivery_notify 起床 + woken=true + SQL unacked 一致
+        let wake_fut = delivery_notify.notified();
+        tokio::pin!(wake_fut);
+        let resp = dispatch_wire_with_lanes(
+            &store,
+            &notifier,
+            &delivery_notify,
+            Some(&lanes),
+            "send",
+            json!({
+                "from": "agent@vp/sub1",
+                "to": ["agent@vp"],
+                "body": {"category": "event", "kind": "completion", "summary": "done"}
+            }),
+        )
+        .await
+        .expect("send completion");
+        tokio::time::timeout(std::time::Duration::from_millis(200), wake_fut)
+            .await
+            .expect("promoted completion wakes delivery_notify");
+        assert_eq!(resp["woken"], true);
+
+        // 2. 取り違え {"category": "task", "kind": "command"} も起床 + SQL unacked に乗る
+        let wake_fut2 = delivery_notify.notified();
+        tokio::pin!(wake_fut2);
+        let resp2 = dispatch_wire_with_lanes(
+            &store,
+            &notifier,
+            &delivery_notify,
+            Some(&lanes),
+            "send",
+            json!({
+                "from": "agent@vp/sub1",
+                "to": ["agent@vp"],
+                "body": {"category": "task", "kind": "command"}
+            }),
+        )
+        .await
+        .expect("send swapped");
+        tokio::time::timeout(std::time::Duration::from_millis(200), wake_fut2)
+            .await
+            .expect("swapped task/command wakes delivery_notify");
+        assert_eq!(resp2["woken"], true);
+
+        // 3. 静かな event (ack / swap 予告) は delivery_notify を起こさず、woken=false、SQL unacked にも載らない
+        let quiet_wake = delivery_notify.notified();
+        tokio::pin!(quiet_wake);
+        let quiet1 = dispatch_wire_with_lanes(
+            &store,
+            &notifier,
+            &delivery_notify,
+            Some(&lanes),
+            "send",
+            json!({
+                "from": "agent@vp/sub1",
+                "to": ["agent@vp"],
+                "body": {"category": "event", "kind": "ack", "message": "build start"}
+            }),
+        )
+        .await
+        .expect("send quiet ack");
+        assert_eq!(quiet1["woken"], false);
+        let quiet2 = dispatch_wire_with_lanes(
+            &store,
+            &notifier,
+            &delivery_notify,
+            Some(&lanes),
+            "send",
+            json!({
+                "from": "agent@vp/sub1",
+                "to": ["agent@vp"],
+                "body": {"category": "event", "text": "swap in 30s"}
+            }),
+        )
+        .await
+        .expect("send quiet swap notice");
+        assert_eq!(quiet2["woken"], false);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), quiet_wake)
+                .await
+                .is_err(),
+            "quiet events must NOT wake delivery_notify"
+        );
+
+        let pending = store.unacked_commands().await.expect("unacked_commands");
+        assert_eq!(
+            pending.len(),
+            2,
+            "only promoted completion and swapped task are unacked commands"
+        );
+        let recvd = wire_recv_store(
+            &store,
+            &notifier,
+            json!({"agent": "agent@vp", "timeout": 0}),
+        )
+        .await
+        .expect("recv");
+        let msgs = recvd["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["body"]["category"], "command");
+        assert_eq!(msgs[0]["body"]["kind"], "complete");
+        assert_eq!(msgs[1]["body"]["category"], "command");
+        assert_eq!(msgs[1]["body"]["kind"], "task");
+        assert_eq!(msgs[2]["body"]["category"], "event");
+        assert_eq!(msgs[2]["body"]["kind"], "ack");
+        assert_eq!(msgs[3]["body"]["category"], "event");
     }
 }

@@ -80,7 +80,7 @@ pub enum WireCommands {
         /// reply 先 message id (指定時は新規 thread の root ではなく reply として送信)
         #[arg(short, long)]
         reply_to: Option<String>,
-        /// delivery policy selector (command|event|state|data|log)。
+        /// delivery policy selector (command|event|state|data|log)。省略時は MCP `wire_send` と同じく `"command"`。
         /// command は受信者が ack するまで delivery loop の再掲示対象 (R2-b)
         #[arg(long)]
         category: Option<String>,
@@ -381,7 +381,7 @@ async fn thread(message_id: &str) -> Result<()> {
 /// main → `agent@<repo>`、 sub → `agent@<repo>/<name>`
 /// (conversation task の lane_label と一致: main / sub 名 / unnamed)。
 /// env 不足/空 = VP 外で起動された claude → None (hook は何もしない)。
-fn wire_address_from_env(repo: Option<&str>, lane: Option<&str>) -> Option<String> {
+pub(crate) fn wire_address_from_env(repo: Option<&str>, lane: Option<&str>) -> Option<String> {
     let repo = repo.filter(|s| !s.is_empty())?;
     let lane = lane.filter(|s| !s.is_empty())?;
     // ⚠️ 旧世代の予約名（`main` / `root` / `conductor`）も lead とみなす。env は spawn 時に焼かれる
@@ -482,7 +482,7 @@ fn is_agy_hook_event(parsed: Option<&serde_json::Value>) -> bool {
 /// - doer 視点: `active`（task→complete）。
 ///
 /// push（reconcile の send-keys）取りこぼしをターン頭で拾う最終保険。read-only（配達 mark はしない）。
-fn delegation_summary(agent: &str, delegations: &[serde_json::Value]) -> Option<String> {
+pub(crate) fn delegation_summary(agent: &str, delegations: &[serde_json::Value]) -> Option<String> {
     let mut lines: Vec<String> = Vec::new();
     for d in delegations {
         let id = d.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -817,6 +817,19 @@ async fn ack(message_id: &str, agent: &str) -> Result<()> {
     .await
 }
 
+/// CLI `vp wire send` の送信 body を組む（純関数）。
+/// `--category` 省略時・空文字時は MCP `wire_send` と同じく `"command"` を既定にする。
+fn build_send_body(body: &str, category: Option<&str>) -> serde_json::Value {
+    let effective_category = category
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("command");
+    serde_json::json!({
+        "text": body,
+        "category": effective_category,
+    })
+}
+
 async fn send(
     to: &str,
     body: &str,
@@ -827,11 +840,8 @@ async fn send(
 ) -> Result<()> {
     // wire_send payload: to は配列、 body は任意 JSON。
     // CLI は ad-hoc test 用なので body string を `{"text": ...}` object に wrap して送る。
-    // R2-b: --category は delivery policy selector (command = ack されるまで再掲示対象)。
-    let mut body_obj = serde_json::json!({ "text": body });
-    if let Some(cat) = category {
-        body_obj["category"] = serde_json::Value::String(cat.to_string());
-    }
+    // --category 省略時は MCP wire_send と揃えて "command" を既定にする。
+    let body_obj = build_send_body(body, category);
     let mut payload = serde_json::json!({
         "from": from,
         "to": [to],
@@ -1035,6 +1045,22 @@ mod tests {
             }
             other => panic!("expected Send variant, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn build_send_body_defaults_category_to_command_and_honors_explicit() {
+        assert_eq!(
+            build_send_body("hello", None),
+            serde_json::json!({"text": "hello", "category": "command"})
+        );
+        assert_eq!(
+            build_send_body("blank", Some("  ")),
+            serde_json::json!({"text": "blank", "category": "command"})
+        );
+        assert_eq!(
+            build_send_body("fyi", Some("event")),
+            serde_json::json!({"text": "fyi", "category": "event"})
+        );
     }
 
     /// R2-a CLI parity: ack は message_id + agent の両方必須

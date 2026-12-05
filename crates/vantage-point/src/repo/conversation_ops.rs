@@ -40,12 +40,13 @@ pub(crate) async fn handle_conversation_codex_input(
             .filter(|text| !text.trim().is_empty())
             .ok_or("入力が空です")?;
         let images = parse_image_inputs(action.get("images"));
+        let effective_text = maybe_inject_wire_unread(state, &addr, Some(session), text).await;
         ensure_and_submit_chat(
             state,
             "conversation_codex_input",
             lane,
             Some(session),
-            text,
+            &effective_text,
             &images,
             action["client_id"].as_str(),
         )
@@ -87,12 +88,20 @@ pub(crate) async fn handle_conversation_submit(
     let client_id = payload
         .get("client_user_message_id")
         .and_then(serde_json::Value::as_str);
+    // Hook 非依存のインプロセス未読合流（doc 93）: root chat session 宛の送信時のみ、
+    // 未読 wire / delegation があれば <system-reminder> を前置して engine へ渡す。
+    // UI/Replay 記録には必ず元の `prompt` を使い、engine 側からの echo / replay も
+    // conversation_pump / conversation_replay で透過除去する。
+    let effective_prompt = match crate::repo::lane::parse_address(lane) {
+        Some(addr) => maybe_inject_wire_unread(state, &addr, session, prompt).await,
+        None => prompt.to_string(),
+    };
     ensure_and_submit_chat(
         state,
         "conversation_submit",
         lane,
         session,
-        prompt,
+        &effective_prompt,
         &images,
         client_id,
     )
@@ -101,8 +110,149 @@ pub(crate) async fn handle_conversation_submit(
     // engine の session は replay 源に user turn が残らない。submit 成功後にここで記録する。
     // ⚠️ nudge（下）では書かない — claude の transcript replay が origin.kind=="human" で VP 注入を
     // 間引くのと同じ規律。harness 注入（wire delivery / delegation）は会話として再生しない対称性。
+    // ⚠️ 必ず注入前の元の `prompt` を渡す（<system-reminder> を replay_log に残さない）。
     record_user_message_if_transcriptless(state, lane, session, prompt).await;
     Ok(serde_json::json!({"status": "ok", "lane": lane}))
+}
+
+/// インプロセス未読合流のタイムアウト上限（fail-open — Chat 送信を遅延・阻害しない）。
+const WIRE_UNREAD_INJECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// 未読 wire 件数および未配達 delegation 要約から `<system-reminder>` ブロックを組む（純関数）。
+fn build_wire_system_reminder(unread_total: u64, deleg_summary: Option<&str>) -> Option<String> {
+    let mut lines = Vec::new();
+    if unread_total > 0 {
+        lines.push(format!(
+            "[VP wire] 未読の wire メッセージが {unread_total} 件あります。mcp__vantage-point__wire_recv で受信し、command メッセージは処理後に mcp__vantage-point__wire_ack してください。"
+        ));
+    }
+    if let Some(summary) = deleg_summary.filter(|s| !s.trim().is_empty()) {
+        lines.push(summary.to_string());
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "<system-reminder>\n{}\n</system-reminder>",
+        lines.join("\n")
+    ))
+}
+
+/// 未読 wire / delegation がある場合のみ `<system-reminder>` を前置したプロンプトを返す（純関数）。
+fn prepend_wire_system_reminder(
+    prompt: &str,
+    unread_total: u64,
+    deleg_summary: Option<&str>,
+) -> String {
+    match build_wire_system_reminder(unread_total, deleg_summary) {
+        Some(reminder) => format!("{reminder}\n\n{prompt}"),
+        None => prompt.to_string(),
+    }
+}
+
+/// 対象 `(addr, session)` が当該 lane の **root chat session** である場合のみ、
+/// その lane の canonical wire address（`agent@<repo>` / `agent@<repo>/<sub>`）を返す。
+///
+/// - `session = None` は focused session を指す。focused が root と一致するときだけ許可する。
+/// - 非 root の補助タブ、存在しない lane、非 Gui session は `None`（root の wire 通知を混ぜない）。
+async fn resolve_root_wire_agent(
+    state: &RepoState,
+    addr: &crate::repo::lane::LaneAddress,
+    session: Option<crate::lane::session_registry::SessionKey>,
+) -> Option<String> {
+    let default_agent = {
+        let pool = state.lane_pool.read().await;
+        pool.get(addr)?.agent.clone()
+    };
+    let lane_label = crate::repo::agent_spawner::lane_label(addr);
+    let reg = crate::lane::session_registry::load(&addr.repo, lane_label, &default_agent);
+    let target_key = session.unwrap_or(reg.focused);
+    if target_key != reg.root {
+        return None;
+    }
+    let is_gui = reg
+        .sessions
+        .iter()
+        .find(|s| s.key == target_key)
+        .is_some_and(|s| s.mode == crate::lane::session_registry::SessionMode::Gui);
+    if !is_gui {
+        return None;
+    }
+    crate::commands::wire::wire_address_from_env(Some(&addr.repo), Some(lane_label))
+}
+
+/// 未読 wire と未配達 delegation をそれぞれ `timeout` 付きで並列照会する（完全 fail-open）。
+/// 片方がタイムアウト・失敗してももう片方の結果を活かす。
+async fn query_wire_unread_with<UF, DF>(
+    agent_addr: &str,
+    unread_fut: UF,
+    deleg_fut: DF,
+    timeout: std::time::Duration,
+) -> (u64, Option<String>)
+where
+    UF: std::future::Future<Output = Result<serde_json::Value, String>>,
+    DF: std::future::Future<Output = Result<serde_json::Value, String>>,
+{
+    let (unread_res, deleg_res) = tokio::join!(
+        tokio::time::timeout(timeout, unread_fut),
+        tokio::time::timeout(timeout, deleg_fut),
+    );
+    let total = unread_res
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|v| v.get("total").and_then(|t| t.as_u64()))
+        .unwrap_or(0);
+    let deleg_summary = deleg_res
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|v| v.get("delegations").and_then(|d| d.as_array().cloned()))
+        .and_then(|ds| crate::commands::wire::delegation_summary(agent_addr, &ds));
+    (total, deleg_summary)
+}
+
+async fn query_daemon_wire_unread(agent_addr: &str) -> (u64, Option<String>) {
+    let unread_fut = crate::repo::daemon_wire::call(
+        "/api/wire/unread-count",
+        serde_json::json!({ "agent": agent_addr }),
+    );
+    let deleg_fut = crate::repo::daemon_wire::call(
+        "/api/delegation/poll",
+        serde_json::json!({ "agent": agent_addr }),
+    );
+    query_wire_unread_with(
+        agent_addr,
+        unread_fut,
+        deleg_fut,
+        WIRE_UNREAD_INJECT_TIMEOUT,
+    )
+    .await
+}
+
+/// root chat session 送信時に daemon へインプロセス未読照会し、未読があれば `<system-reminder>` を前置する。
+async fn maybe_inject_wire_unread(
+    state: &RepoState,
+    addr: &crate::repo::lane::LaneAddress,
+    session: Option<crate::lane::session_registry::SessionKey>,
+    prompt: &str,
+) -> String {
+    let Some(agent_addr) = resolve_root_wire_agent(state, addr, session).await else {
+        return prompt.to_string();
+    };
+    #[cfg(test)]
+    let (total, deleg_summary) = {
+        let override_fn = state
+            .wire_unread_override
+            .lock()
+            .expect("wire_unread_override poisoned")
+            .clone();
+        match override_fn {
+            Some(fetcher) => fetcher(agent_addr).await,
+            None => query_daemon_wire_unread(&agent_addr).await,
+        }
+    };
+    #[cfg(not(test))]
+    let (total, deleg_summary) = query_daemon_wire_unread(&agent_addr).await;
+    prepend_wire_system_reminder(prompt, total, deleg_summary.as_deref())
 }
 
 /// native 履歴を使わない engine の session に、user 発話を replay log へ記録する。
@@ -2688,5 +2838,405 @@ mod tests {
         assert!(got_init, "SessionInit が topic に届く");
         assert!(got_done, "TurnCompleted が topic に届く");
         assert!(text.to_uppercase().contains("PONG"), "本文 PONG: {text:?}");
+    }
+
+    #[test]
+    fn prepend_wire_system_reminder_formats_unread_and_delegation() {
+        assert_eq!(
+            super::prepend_wire_system_reminder("元の質問", 0, None),
+            "元の質問"
+        );
+        let wire_only = super::prepend_wire_system_reminder("元の質問", 3, None);
+        assert_eq!(
+            wire_only,
+            "<system-reminder>\n[VP wire] 未読の wire メッセージが 3 件あります。mcp__vantage-point__wire_recv で受信し、command メッセージは処理後に mcp__vantage-point__wire_ack してください。\n</system-reminder>\n\n元の質問"
+        );
+        let both = super::prepend_wire_system_reminder(
+            "元の質問",
+            1,
+            Some("📋 未配達の委譲 1 件:\n委譲 dlg-1 → Done: ok。"),
+        );
+        assert!(
+            both.starts_with(
+                "<system-reminder>\n[VP wire] 未読の wire メッセージが 1 件あります。"
+            )
+        );
+        assert!(both.contains("📋 未配達の委譲 1 件:"));
+        assert!(both.ends_with("</system-reminder>\n\n元の質問"));
+
+        // 剥がしたら元プロンプトに完全復帰する
+        assert_eq!(
+            crate::conversation::transcript::clean_user_message_text(&both).as_deref(),
+            Some("元の質問")
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_submit_injects_wire_unread_only_for_root_and_strips_on_replay() {
+        use crate::conversation::acp_host::testing::{FakeAgent, Script};
+        use crate::conversation::{
+            AcpAgentHost, AcpEngine, AcpHostConfig, ChatEngineSlot, ChatHost, ConversationEvent,
+        };
+        use crate::lane::session_registry::{self, SessionMode};
+        use crate::protocol::RepoMessage;
+        use crate::repo::conversation_pump::spawn_recovering_conversation_pump;
+        use crate::repo::unison_server::dispatch_repo_method;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _isolated = crate::test_env::state_dir_async().await;
+        let state = crate::repo::state::build_test_app_state().await;
+        let addr = insert_test_lane(&state, "wire-inject-test", SessionMode::Gui).await;
+        // root の agent を agy に揃える（テスト用 FakeAgent を載せる）
+        session_registry::create_root(&addr.repo, "lead", "claude", "agy", SessionMode::Gui)
+            .unwrap();
+        let root_key = session_registry::load(&addr.repo, "lead", "claude").root;
+        // 非 root の補助タブを作成し、focused は非 root に向ける
+        let side_key =
+            session_registry::create(&addr.repo, "lead", "claude", "agy", SessionMode::Gui, true)
+                .unwrap();
+        assert_ne!(root_key, side_key);
+
+        let fetch_calls = Arc::new(AtomicUsize::new(0));
+        let seen_agents = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let fetch_calls_c = Arc::clone(&fetch_calls);
+        let seen_agents_c = Arc::clone(&seen_agents);
+        state.set_test_wire_unread_fetcher(Some(Arc::new(move |agent_addr: String| {
+            let fetch_calls = Arc::clone(&fetch_calls_c);
+            let seen_agents = Arc::clone(&seen_agents_c);
+            Box::pin(async move {
+                fetch_calls.fetch_add(1, Ordering::SeqCst);
+                seen_agents.lock().unwrap().push(agent_addr);
+                (2, None)
+            })
+        })));
+
+        // root / side それぞれに FakeAgent を登録（pump 付きで replay も検証）
+        let mount_fake = |session_key: u32, router: Arc<crate::repo::topic_router::TopicRouter>| {
+            let (agent, connector) = FakeAgent::new(Script::default());
+            let host = AcpAgentHost::spawn_with(
+                AcpHostConfig {
+                    engine: AcpEngine::Agy,
+                    cwd: "/tmp".into(),
+                    repo: addr.repo.clone(),
+                    lane: session_registry::session_label("lead", session_key),
+                    lane_label: "lead".into(),
+                    session_key,
+                    session_id: None,
+                    config_intent: vec![],
+                },
+                connector,
+            )
+            .unwrap();
+            let rx = host.subscribe();
+            let replay = host.take_replay_port();
+            let activity = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let turn_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let pump = spawn_recovering_conversation_pump(
+                addr.canonical(),
+                session_key,
+                rx,
+                router,
+                None,
+                Arc::clone(&activity),
+                Arc::clone(&turn_active),
+                None,
+                replay,
+            );
+            (
+                agent,
+                ChatEngineSlot {
+                    host: ChatHost::Agy(host),
+                    pump,
+                    last_event_at: activity,
+                    turn_active,
+                },
+            )
+        };
+
+        let (root_agent, root_slot) = mount_fake(root_key, Arc::clone(&state.topic_router));
+        let (side_agent, side_slot) = mount_fake(side_key, Arc::clone(&state.topic_router));
+        {
+            let mut pool = state.lane_pool.write().await;
+            pool.insert_chat_engine_for_test(&addr, root_key, root_slot);
+            pool.insert_chat_engine_for_test(&addr, side_key, side_slot);
+        }
+
+        // 1. session=None だが focused は side_key（非 root）→ 未読を混ぜない・fetcher も呼ばない
+        dispatch_repo_method(
+            &state,
+            "conversation_submit",
+            serde_json::json!({ "lane": addr.canonical(), "prompt": "補助タブの質問" }),
+        )
+        .await
+        .unwrap();
+        side_agent.wait_for("session/prompt").await;
+        side_agent.end_turn();
+        assert_eq!(fetch_calls.load(Ordering::SeqCst), 0);
+        let side_prompt_text = side_agent
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, _)| m == "session/prompt")
+            .unwrap()
+            .1["prompt"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(side_prompt_text, "補助タブの質問");
+
+        // 2. 明示 root session へ submit → 未読 2 件の <system-reminder> が前置される
+        dispatch_repo_method(
+            &state,
+            "conversation_submit",
+            serde_json::json!({
+                "lane": addr.canonical(),
+                "session": root_key,
+                "prompt": "本題をよろしく"
+            }),
+        )
+        .await
+        .unwrap();
+        root_agent.wait_for("session/prompt").await;
+        root_agent.end_turn();
+        assert_eq!(fetch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            seen_agents.lock().unwrap().as_slice(),
+            &["agent@wire-inject-test".to_string()]
+        );
+        let root_prompt_text = root_agent
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, _)| m == "session/prompt")
+            .unwrap()
+            .1["prompt"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(root_prompt_text.contains("<system-reminder>"));
+        assert!(root_prompt_text.contains("未読の wire メッセージが 2 件あります"));
+        assert!(root_prompt_text.ends_with("</system-reminder>\n\n本題をよろしく"));
+
+        // 3. ACP 控え replay を要求しても、TopicRouter に届く UserMessage に <system-reminder> は一切出ない
+        let topic = format!(
+            "repo/conversation/data/{}/event",
+            addr.canonical().replace('/', "~")
+        );
+        let (_id, mut topic_rx) = state.topic_router.subscribe(&topic).await;
+        dispatch_repo_method(
+            &state,
+            "conversation_demand_start",
+            serde_json::json!({ "lane": addr.canonical(), "session": root_key }),
+        )
+        .await
+        .unwrap();
+        let mut replayed_users = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some((_, RepoMessage::ConversationEvent { session, event, .. }))) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), topic_rx.recv()).await
+            {
+                if session != root_key {
+                    continue;
+                }
+                match event {
+                    ConversationEvent::UserMessage { text } => replayed_users.push(text),
+                    ConversationEvent::ReplayEnd { .. } => break,
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            replayed_users
+                .iter()
+                .all(|t| !t.contains("<system-reminder>")),
+            "replay に system-reminder が露出してはならない: {replayed_users:?}"
+        );
+        assert!(
+            replayed_users.iter().any(|t| t == "本題をよろしく"),
+            "元の発話自体は replay に残る: {replayed_users:?}"
+        );
+
+        // 4. Vpcode 向け record_user_message_if_transcriptless は素の prompt を書き、
+        //    万一 replay_log に <system-reminder> が混入しても conversation_replay が剥がして配信する
+        let vpcode_key = session_registry::create(
+            &addr.repo,
+            "lead",
+            "claude",
+            "vpcode",
+            SessionMode::Gui,
+            false,
+        )
+        .unwrap();
+        super::record_user_message_if_transcriptless(
+            &state,
+            &addr.canonical(),
+            Some(vpcode_key),
+            "素のプロンプト",
+        )
+        .await;
+        let vpcode_label = session_registry::session_label("lead", vpcode_key);
+        // 汚染された古いログ行も1件混ぜて防御的除去も証明する
+        crate::conversation::replay_log::append(
+            &addr.repo,
+            &vpcode_label,
+            &ConversationEvent::UserMessage {
+                text: "<system-reminder>\nold\n</system-reminder>\n\n古い発話".into(),
+            },
+        )
+        .unwrap();
+        let loaded = crate::conversation::replay_log::load(&addr.repo, &vpcode_label);
+        assert_eq!(
+            loaded[0],
+            ConversationEvent::UserMessage {
+                text: "素のプロンプト".into()
+            }
+        );
+
+        dispatch_repo_method(
+            &state,
+            "conversation_demand_start",
+            serde_json::json!({ "lane": addr.canonical(), "session": vpcode_key }),
+        )
+        .await
+        .unwrap();
+        let mut vpcode_users = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some((_, RepoMessage::ConversationEvent { session, event, .. }))) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), topic_rx.recv()).await
+            {
+                if session != vpcode_key {
+                    continue;
+                }
+                match event {
+                    ConversationEvent::UserMessage { text } => vpcode_users.push(text),
+                    ConversationEvent::ReplayEnd { .. } => break,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(vpcode_users, vec!["素のプロンプト", "古い発話"]);
+    }
+
+    #[tokio::test]
+    async fn resolve_root_wire_agent_guards_sub_lane_focus_and_mode() {
+        use crate::lane::session_registry::{self, SessionMode};
+        use crate::repo::lane::{LaneAddress, LaneInfo, LaneState};
+
+        let _isolated = crate::test_env::state_dir_async().await;
+        let state = crate::repo::state::build_test_app_state().await;
+
+        // sub lane を登録（root = Gui）
+        let sub_addr = LaneAddress::sub("myrepo", "feat-x");
+        session_registry::set_root_mode("myrepo", "feat-x", "claude", SessionMode::Gui).unwrap();
+        state.lane_pool.write().await.insert(LaneInfo {
+            id: Default::default(),
+            address: sub_addr.clone(),
+            state: LaneState::Running,
+            agent: "claude".to_string(),
+            created_at: "2026-12-06T00:00:00Z".to_string(),
+            pid: None,
+            cwd: "/tmp/feat-x".to_string(),
+            sub_status: None,
+            branch: Some("wip/feat-x".to_string()),
+            cc_session_id: None,
+            engine_session_id: None,
+            agent_name: Some("claude".to_string()),
+            sessions: None,
+            flow_state: None,
+        });
+
+        let root_key = session_registry::load("myrepo", "feat-x", "claude").root;
+        // session=None かつ focused == root → sub lane の canonical wire address が返る
+        assert_eq!(
+            super::resolve_root_wire_agent(&state, &sub_addr, None)
+                .await
+                .as_deref(),
+            Some("agent@myrepo/feat-x")
+        );
+        // 明示 Some(root_key) でも返る
+        assert_eq!(
+            super::resolve_root_wire_agent(&state, &sub_addr, Some(root_key))
+                .await
+                .as_deref(),
+            Some("agent@myrepo/feat-x")
+        );
+
+        // 非 root を作って focus を移すと session=None も Some(side) も None になる
+        let side = session_registry::create(
+            "myrepo",
+            "feat-x",
+            "claude",
+            "claude",
+            SessionMode::Gui,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            super::resolve_root_wire_agent(&state, &sub_addr, None).await,
+            None
+        );
+        assert_eq!(
+            super::resolve_root_wire_agent(&state, &sub_addr, Some(side)).await,
+            None
+        );
+        // root を明示指定すれば引き続き許可
+        assert_eq!(
+            super::resolve_root_wire_agent(&state, &sub_addr, Some(root_key))
+                .await
+                .as_deref(),
+            Some("agent@myrepo/feat-x")
+        );
+
+        // Tui mode の root には注入しない
+        let tui_addr = insert_test_lane(&state, "tui-only", SessionMode::Tui).await;
+        assert_eq!(
+            super::resolve_root_wire_agent(&state, &tui_addr, None).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn query_wire_unread_with_fails_open_on_error_and_timeout() {
+        use std::time::Duration;
+
+        // 1. 両方エラー → (0, None)
+        let (total, deleg) = super::query_wire_unread_with(
+            "agent@vp",
+            async { Err("daemon unreachable".to_string()) },
+            async { Err("daemon unreachable".to_string()) },
+            Duration::from_millis(50),
+        )
+        .await;
+        assert_eq!(total, 0);
+        assert_eq!(deleg, None);
+
+        // 2. delegation 側だけタイムアウトしても unread 側の結果は活かされる
+        let (total2, deleg2) = super::query_wire_unread_with(
+            "agent@vp",
+            async { Ok(serde_json::json!({ "total": 4 })) },
+            std::future::pending::<Result<serde_json::Value, String>>(),
+            Duration::from_millis(30),
+        )
+        .await;
+        assert_eq!(total2, 4);
+        assert_eq!(deleg2, None);
+
+        // 3. 両方タイムアウトでも deadline 付近で (0, None) を返してブロックしない
+        let start = std::time::Instant::now();
+        let (total3, deleg3) = super::query_wire_unread_with(
+            "agent@vp",
+            std::future::pending::<Result<serde_json::Value, String>>(),
+            std::future::pending::<Result<serde_json::Value, String>>(),
+            Duration::from_millis(30),
+        )
+        .await;
+        assert_eq!(total3, 0);
+        assert_eq!(deleg3, None);
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

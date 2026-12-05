@@ -360,7 +360,12 @@ pub fn derive_flow_state(
     };
 
     let dir = m.direction(sub_addr);
-    let kind = m.body_kind.as_deref().unwrap_or("");
+    let kind_normalized = m
+        .body_kind
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let kind = kind_normalized.as_str();
 
     // main spec の cascade match
     let (state, reason) = match (dir, kind, sub_status.dirty, sub_status.has_commit) {
@@ -369,8 +374,8 @@ pub fn derive_flow_state(
             FlowState::HitlPending,
             "sub posted question, awaiting root reply".to_string(),
         ),
-        // sub → main の complete = 完了
-        (MsgDirection::FromSub, "complete", _, _) => {
+        // sub → main の complete (および旧 DB / 未正規化経路向けの表記ゆれ同義語) = 完了
+        (MsgDirection::FromSub, "complete" | "completion" | "done" | "ready", _, _) => {
             (FlowState::Completed, "sub reported complete".to_string())
         }
         // main → sub の task = 作業中 (= 初手 handoff、 まだ sub 着手)
@@ -477,6 +482,16 @@ mod tests {
             d.control_surrender,
             "Completed は sub が control 保持したまま"
         );
+    }
+
+    #[test]
+    fn completed_accepts_case_and_whitespace_synonyms() {
+        for syn in ["completion", "Completion", " done ", "READY", "ready"] {
+            let m = sub_msg(syn);
+            let d = derive_flow_state(Some(&m), SubStatusView::default(), SUB_ADDR, None);
+            assert_eq!(d.state, FlowState::Completed, "synonym={syn}");
+            assert!(d.control_surrender, "synonym={syn}");
+        }
     }
 
     #[test]
