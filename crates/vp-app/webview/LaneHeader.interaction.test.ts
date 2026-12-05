@@ -111,3 +111,83 @@ describe('④ lane chip の 3D Prism Flip', () => {
     expect(outside).not.toMatch(/\.eh-lane[^{]*\{[^}]*transform\s*:/)
   })
 })
+
+describe('<repo> / <lane> 統合表示とフォールバック・幅あふれ耐性', () => {
+  it('lead lane では repo / lead を分離描画し、lead 側に is-lead と repo アイコンを付ける', () => {
+    const win = fixture()
+    const laneChip = win.document.querySelector('.eh-lane')!
+    expect(laneChip.classList.contains('is-solo')).toBe(false)
+    expect(laneChip.querySelector('.eh-lane-repo')?.textContent).toBe('vp')
+    expect(laneChip.querySelector('.eh-lane-sep')?.textContent).toBe('/')
+    expect(laneChip.querySelector('.eh-lane-sep')?.getAttribute('aria-hidden')).toBe('true')
+    const laneName = laneChip.querySelector('.eh-lane-name')!
+    expect(laneName.textContent).toBe('lead')
+    expect(laneName.classList.contains('is-lead')).toBe(true)
+    expect(laneChip.querySelector('.eh-lane-icon iconify-icon')?.getAttribute('icon')).toBe('ph:folder-simple')
+  })
+
+  it('sub lane では repo / <sub-name> を描画し、is-lead を外す', () => {
+    const win = fixture()
+    callDom(win, () =>
+      win.header.setLane({
+        addr: 'vantage-point/lane/chat-composer-voice-cursor-insert',
+        name: 'chat-composer-voice-cursor-insert',
+        cwd: '/Users/mako/repos/vantage-point/.vp/lanes/chat-composer-voice-cursor-insert',
+        branch: 'wip/chat-composer-voice-cursor-insert',
+        chat: true,
+        sessionId: 'claude-thread',
+        agent: 'claude',
+      }),
+    )
+    flushDom(win)
+    const laneChip = win.document.querySelector('.eh-lane')!
+    expect(laneChip.classList.contains('is-solo')).toBe(false)
+    expect(laneChip.querySelector('.eh-lane-repo')?.textContent).toBe('vantage-point')
+    expect(laneChip.querySelector('.eh-lane-sep')?.textContent).toBe('/')
+    const laneName = laneChip.querySelector('.eh-lane-name')!
+    expect(laneName.textContent).toBe('chat-composer-voice-cursor-insert')
+    expect(laneName.classList.contains('is-lead')).toBe(false)
+    expect(laneChip.querySelector('.eh-lane-icon iconify-icon')?.getAttribute('icon')).toBe('ph:folder-simple')
+  })
+
+  it('repoOfAddress が空文字のときは先頭 / を出さず lane 名単体にフォールバックする', () => {
+    const win = fixture()
+    callDom(win, () =>
+      win.header.setLane({
+        addr: '/lane/orphan-work',
+        name: null,
+        cwd: null,
+        branch: null,
+        chat: false,
+        sessionId: null,
+        agent: null,
+      }),
+    )
+    flushDom(win)
+    const laneChip = win.document.querySelector('.eh-lane')!
+    expect(laneChip.classList.contains('is-solo')).toBe(true)
+    expect(laneChip.querySelector('.eh-lane-repo')).toBeNull()
+    expect(laneChip.querySelector('.eh-lane-sep')).toBeNull()
+    expect(laneChip.textContent?.trim()).toBe('orphan-work')
+    expect(laneChip.querySelector('.eh-lane-icon iconify-icon')?.getAttribute('icon')).toBe('ph:record')
+  })
+
+  it('幅あふれ耐性: repo は潰れず（flex-shrink: 0）、lane 名側で ellipsis 省略する', () => {
+    const win = fixture()
+    const laneEl = win.document.querySelector<DomHTMLElement>('.eh-lane')!
+    const repoEl = win.document.querySelector<DomHTMLElement>('.eh-lane-repo')!
+    const nameEl = win.document.querySelector<DomHTMLElement>('.eh-lane-name')!
+    const laneStyle = callDom(win, () => win.getComputedStyle(laneEl))
+    const repoStyle = callDom(win, () => win.getComputedStyle(repoEl))
+    const nameStyle = callDom(win, () => win.getComputedStyle(nameEl))
+    expect(laneStyle.flexShrink).toBe('0')
+    expect(laneStyle.maxWidth).toBe('none')
+    expect(repoStyle.flexShrink).toBe('0')
+    expect(repoStyle.whiteSpace).toBe('nowrap')
+    expect(nameStyle.overflow).toBe('hidden')
+    expect(nameStyle.textOverflow).toBe('ellipsis')
+    expect(nameStyle.whiteSpace).toBe('nowrap')
+    expect(nameStyle.minWidth).toMatch(/^0(px)?$/)
+    expect(nameStyle.maxWidth).not.toBe('none')
+  })
+})

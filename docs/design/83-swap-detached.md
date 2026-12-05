@@ -23,7 +23,7 @@ GUI 起動（通常・復旧の `vp app start` と `open` fallback）は `close_
 
 macOS の `vp app start` は、選んだ実行ファイルが `.app/Contents/MacOS/` 内なら symlink を解決し、`open -a <bundle> --stdout <log> --stderr <log>` で LaunchServices に起動を頼む。親の job の QoS clamp を GUI へ継承させないためで、job の ProcessType は変えない。stdout/stderr は `app.stdout.log` へ追記し、環境（`VP_DAEMON_LOG_FILE`、`VP_PROFILE`、`XDG_*` 等）を保持する。`open` の非 0 はエラーとし、直接 spawn へ戻さない。受付成功は GUI ready の証拠ではなく、既存の `app.kdl.log` の ready 判定を続ける。bundle 外の開発用 `VP_APP_BIN` と他 OS は従来の直接 spawn を維持する。
 
-実行側は既存 `mise run app:swap` を呼ぶ。build・署名の後、GUI 停止・差し替えの前に既存 CLI `vp repos list` で稼働 repo を列挙し、それぞれの cwd で `vp lane ls --detail` を読む。全 lane へ wire command（ack 対象） を送り、配信要求が全件成功してから30秒待つ。列挙や配信が失敗したら GUI 停止も差し替えも行わない。稼働 repo が0件なら配信先は空とする。CLI の表示形式が変わり稼働 repo を列挙できなくなった場合も失敗として止まる。
+実行側は既存 `mise run app:swap` を呼ぶ。build・署名の後、GUI 停止・差し替えの前に既存 CLI `vp repos list` で稼働 repo を列挙し、それぞれの cwd で `vp lane ls --detail` を読む。全 lane へ wire event（非割り込み FYI — `command` にすると 30 秒後に落とす待機中 lane を強制起床させ、さらに daemon 再起動で delivery 台帳がリセットされた後に未 ack の過去予告が全 lane へ重複再掲示されるため `event` とする）を送り、配信要求が全件成功してから30秒待つ。列挙や配信が失敗したら GUI 停止も差し替えも行わない。稼働 repo が0件なら配信先は空とする。CLI の表示形式が変わり稼働 repo を列挙できなくなった場合も失敗として止まる。
 
 完了・失敗、対象 version / commit、ログの場所を起動元 lane へ送る。daemon / webview readiness の timeout は detached 経路では失敗にする。通知が失敗しても結果保存を試み、結果保存や lock 解放が失敗しても bootout を試みる。GUI 停止後に例外が出た場合は bundle の app start（CLI が無ければ open）を再試行し、元のエラーは失敗として返す。
 
@@ -43,3 +43,4 @@ macOS の `vp app start` は、選んだ実行ファイルが `.app/Contents/Mac
 
 - 2026-10-17: detached 受付と既存 swap 接続を追加。dummy と配信を確認。本番 swap は未実行。
 - 2026-10-21: `vp app start` の bundle 起動を LaunchServices に変更（`mem_1CgDrXvGhTr9k3kqbV4M2N`）。コマンド構築の単体テストと一時アプリのログ追記・環境継承 probe を用意。本番 swap 後の GUI QoS は lead が `~/.local/state/vp/tools/qos_probe.py app=<vp-app pid>` で測り、user_interactive が中心になることを確認する。
+- 2026-12-02: 再起動 30 秒前予告の wire category を `command` から `event` に変更（`mem_1ChaZwAzw6CGZXbst9Z3RK`）。待機中 lane の不要なターン強制起床と、daemon 再起動後の未 ack 再掲示（重複通知）を防ぐ。完了報告（起動元 `job['to']` 宛て単発）は従来どおり `command`。

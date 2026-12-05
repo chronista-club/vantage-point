@@ -9,6 +9,7 @@ import {
   tildify,
   middleEllipsis,
   laneShortName,
+  laneIdentityOf,
   sessionChipPrefix,
   rootPickerItems,
 } from './LaneHeader'
@@ -54,6 +55,74 @@ describe('laneShortName — address から表示短名', () => {
   it('legacy lead / wing も受理', () => {
     expect(laneShortName('vp/lead')).toBe('lead')
     expect(laneShortName('vp/wing/foo')).toBe('foo')
+  })
+})
+
+describe('laneIdentityOf — <repo> / <lane> 表示の分解とフォールバック', () => {
+  it('canonical lead address から repo と lead を導出する', () => {
+    expect(laneIdentityOf('vantage-point/lane/lead')).toEqual({
+      repo: 'vantage-point',
+      lane: 'lead',
+      isLead: true,
+    })
+  })
+  it('canonical sub address から repo と sub 名を導出する', () => {
+    expect(laneIdentityOf('vantage-point/lane/lane-header-repo-name')).toEqual({
+      repo: 'vantage-point',
+      lane: 'lane-header-repo-name',
+      isLead: false,
+    })
+  })
+  it('旧形式 address（root / sub / wing）も正規化する', () => {
+    expect(laneIdentityOf('vantage-point/root')).toEqual({
+      repo: 'vantage-point',
+      lane: 'lead',
+      isLead: true,
+    })
+    expect(laneIdentityOf('vantage-point/sub/chat-voice')).toEqual({
+      repo: 'vantage-point',
+      lane: 'chat-voice',
+      isLead: false,
+    })
+    expect(laneIdentityOf('vp/wing/foo')).toEqual({
+      repo: 'vp',
+      lane: 'foo',
+      isLead: false,
+    })
+  })
+  it('明示 name を優先しつつ、旧予約名（root/main）は lead に揃える', () => {
+    expect(laneIdentityOf('vantage-point/lane/foo', 'custom-name')).toEqual({
+      repo: 'vantage-point',
+      lane: 'custom-name',
+      isLead: false,
+    })
+    expect(laneIdentityOf('vantage-point/root', 'root')).toEqual({
+      repo: 'vantage-point',
+      lane: 'lead',
+      isLead: true,
+    })
+    expect(laneIdentityOf('vantage-point/lane/foo', '   ')).toEqual({
+      repo: 'vantage-point',
+      lane: 'foo',
+      isLead: false,
+    })
+  })
+  it('repoOfAddress が空文字になる address は repo="" でフォールバックする', () => {
+    expect(laneIdentityOf('/lane/orphan')).toEqual({
+      repo: '',
+      lane: 'orphan',
+      isLead: false,
+    })
+    expect(laneIdentityOf('')).toEqual({
+      repo: '',
+      lane: 'lead',
+      isLead: true,
+    })
+    expect(laneIdentityOf('   /lane/trim-me')).toEqual({
+      repo: '',
+      lane: 'trim-me',
+      isLead: false,
+    })
   })
 })
 

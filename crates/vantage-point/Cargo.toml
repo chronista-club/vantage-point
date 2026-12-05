@@ -15,7 +15,7 @@ path = "src/lib.rs"
 # 旧 `gui` feature (tao / muda) は 2026-09-02 に撤去 — この crate 内に参照が 0 件の dead feature で、
 # default-on のため `cargo build -p vantage-point` が使わない GUI stack を毎回 compile していた。GUI は vp-app crate。
 default = ["midi"]
-midi = ["dep:midir", "dep:lnx-gear", "dep:lnx-client"]
+midi = ["dep:midir", "dep:lnx-gear", "dep:lnx-client", "dep:vp-midi-script"]
 
 [dependencies]
 # VP / GFP 共有のチャット基盤（chronista-club/agent-chat を vendor/agent-chat に submodule で固定、design 86）。
@@ -39,6 +39,8 @@ vp-paths = { path = "../vp-paths" }
 # MIDI ランタイム制御プロトコル + 純粋計算 (GearProfile / GearInput / palette、 I/O なし)
 lnx-gear = { git = "https://github.com/chronista-club/lnx.git", tag = "v0.3.0", optional = true }
 lnx-client = { git = "https://github.com/chronista-club/lnx.git", tag = "v0.3.0", optional = true }
+# MIDI Luau スクリプティング層（mlua を隔離）
+vp-midi-script = { path = "../vp-midi-script", optional = true }
 
 # Web server
 axum = { workspace = true, features = ["ws"] }

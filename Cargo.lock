@@ -5083,6 +5083,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "luau0-src"
+version = "0.24.1+luau748"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab2f621c6f730cd6bce953ba86144e1c3acd1e7b4f0032bfac14d31ea2c9fb34"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "lz4"
 version = "1.28.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5192,6 +5201,12 @@ dependencies = [
  "autocfg",
  "rawpointer",
 ]
+
+[[package]]
+name = "maybe-dangling"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59dbb09ed53f8e4f314e353dc6c1853ae5b4c480a668a422657804a544ea9f65"
 
 [[package]]
 name = "maybe-rayon"
@@ -5331,6 +5346,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "536bfad37a309d62069485248eeaba1e8d9853aaf951caaeaed0585a95346f08"
 dependencies = [
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mlua"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9d9ed6deb2d17dbd89b71140f7fb8c6a3e5d897cd1bbc82ffaec1658bed6983"
+dependencies = [
+ "bstr",
+ "either",
+ "libc",
+ "maybe-dangling",
+ "mlua-sys",
+ "num-traits",
+ "parking_lot",
+ "rustc-hash",
+]
+
+[[package]]
+name = "mlua-sys"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8db86de232224cf3909104dd1a2b46eaf94f0f31e137dd15f1ff185a1e54a31f"
+dependencies = [
+ "cc",
+ "cfg-if",
+ "libc",
+ "luau0-src",
+ "pkg-config",
 ]
 
 [[package]]
@@ -10873,7 +10917,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vantage-point"
-version = "0.94.0"
+version = "0.95.0"
 dependencies = [
  "agent-chat-acp",
  "agent-chat-host",
@@ -10940,6 +10984,7 @@ dependencies = [
  "urlencoding",
  "uuid",
  "vp-local-urls",
+ "vp-midi-script",
  "vp-paths",
  "vte",
  "webbrowser",
@@ -10966,7 +11011,7 @@ checksum = "051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1"
 
 [[package]]
 name = "vp-app"
-version = "0.94.0"
+version = "0.95.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -11019,7 +11064,7 @@ dependencies = [
 
 [[package]]
 name = "vp-cli"
-version = "0.94.0"
+version = "0.95.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -11037,7 +11082,7 @@ dependencies = [
 
 [[package]]
 name = "vp-local-urls"
-version = "0.94.0"
+version = "0.95.0"
 dependencies = [
  "reqwest 0.13.5",
  "serde",
@@ -11047,8 +11092,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "vp-midi-script"
+version = "0.95.0"
+dependencies = [
+ "mlua",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "vp-paths",
+]
+
+[[package]]
 name = "vp-nexus"
-version = "0.94.0"
+version = "0.95.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -11072,7 +11130,7 @@ dependencies = [
 
 [[package]]
 name = "vp-paths"
-version = "0.94.0"
+version = "0.95.0"
 dependencies = [
  "dirs",
  "tempfile",

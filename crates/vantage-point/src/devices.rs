@@ -74,11 +74,12 @@ fn compute_diff(
     DiscoveryDiff { added, removed }
 }
 
-/// port name から対応する GearInput parser を生成する factory。
-/// 未対応の機材は None（parser なし = input 監視対象外）。
+/// port name から対応するレガシー GearInput parser を生成する factory。
+///
+/// ROTO / X-Touch / LPD8 は既存の Rust/TS 実装を維持する。
+/// nanoKONTROL2 および `~/.config/vp/midi/` に `.luau` を置いた機材は `vp-midi-script` が担う。
 fn create_device_input(port_name: &str) -> Option<Box<dyn GearInput + Send>> {
     use crate::gear_input::lpd8::Lpd8Input;
-    use crate::gear_input::nanokontrol::NanoKontrolInput;
     use crate::gear_input::xtouch::XTouchInput;
     use crate::roto_midi::RotoMidiInput;
 
@@ -88,8 +89,6 @@ fn create_device_input(port_name: &str) -> Option<Box<dyn GearInput + Send>> {
         Some(Box::new(XTouchInput))
     } else if port_name.contains("LPD8") {
         Some(Box::new(Lpd8Input))
-    } else if port_name.to_ascii_lowercase().contains("nanokontrol") {
-        Some(Box::new(NanoKontrolInput))
     } else {
         None
     }
@@ -97,22 +96,16 @@ fn create_device_input(port_name: &str) -> Option<Box<dyn GearInput + Send>> {
 
 // ─── actions（I/O）────────────────────────────────────────
 
-/// pattern 部分一致で MIDI output port を開く。複数候補は "INT" を含む名を優先
-/// （X-Touch INT = MCU の実 port / EXT = 物理 MIDI passthrough の別）。
-fn open_output(pattern: &str) -> Option<midir::MidiOutputConnection> {
+/// LNX が貸与した仮想 MIDI output port を名前完全一致で開く（物理ポートには接続しない）。
+fn open_output(native_name: &str) -> Option<midir::MidiOutputConnection> {
     crate::coremidi_notify::warn_if_not_started("feedback output");
     let midi_out = midir::MidiOutput::new("vp-devices-feedback").ok()?;
     let ports = midi_out.ports();
-    let named: Vec<(String, midir::MidiOutputPort)> = ports
+    let (name, port) = ports
         .into_iter()
         .filter_map(|p| midi_out.port_name(&p).ok().map(|n| (n, p)))
-        .filter(|(n, _)| n.contains(pattern))
-        .collect();
-    let (name, port) = named
-        .iter()
-        .find(|(n, _)| n.contains("INT"))
-        .or_else(|| named.first())?;
-    midi_out.connect(port, &format!("vp-feedback-{name}")).ok()
+        .find(|(n, _)| n == native_name)?;
+    midi_out.connect(&port, &format!("vp-feedback-{name}")).ok()
 }
 
 /// midir で input + output の全 port を enumeration し、displayName → (has_input, has_output) の map を返す。
@@ -279,6 +272,221 @@ struct OpenedInput {
 /// port を開く関数（本番 = midir、test = 「N 回目で現れる」等の差し替え）。
 type PortOpener = Arc<dyn Fn(&str) -> Result<OpenedInput, OpenError> + Send + Sync>;
 
+/// テスト用の MIDI 出力シンク（`None` 時は本番 midir 仮想ポート出力を使用）。
+type OutputSender = Arc<dyn Fn(&str, &[u8]) -> Result<(), String> + Send + Sync>;
+
+/// 前面 `midi_target` Window から `FleetFeedback` 経由で届く UI 状態（Luau スクリプト供給用）。
+#[derive(Debug, Default, Clone)]
+struct ScriptUiState {
+    active_lane: Option<String>,
+    currents: Vec<crate::daemon::protocol::ScriptLaneRef>,
+}
+
+/// `midi-pins.json` のパース済み 1 枠。
+#[derive(Debug, Clone)]
+struct ParsedPin {
+    address: String,
+    path: String,
+    color: String,
+}
+
+/// `midi-pins.json` のキャッシュ（破損時は直前の正常値を維持）。
+struct MidiPinsCache {
+    path: std::path::PathBuf,
+    last_bytes: Option<Vec<u8>>,
+    pins: [Option<ParsedPin>; 8],
+}
+
+impl MidiPinsCache {
+    fn new(state_dir: &std::path::Path) -> Self {
+        Self {
+            path: state_dir.join("midi-pins.json"),
+            last_bytes: None,
+            pins: std::array::from_fn(|_| None),
+        }
+    }
+
+    fn refresh(&mut self) -> [Option<ParsedPin>; 8] {
+        use std::io::Read;
+        let read = (|| -> std::io::Result<Vec<u8>> {
+            let file = match std::fs::File::open(&self.path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(b"null".to_vec()),
+                Err(e) => return Err(e),
+            };
+            let mut bytes = Vec::new();
+            file.take(16_385).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })();
+        if let Ok(bytes) = read
+            && self.last_bytes.as_ref() != Some(&bytes)
+        {
+            if bytes.len() <= 16_384
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && let Some(parsed) = parse_midi_pins_value(&val)
+            {
+                self.pins = parsed;
+            }
+            self.last_bytes = Some(bytes);
+        }
+        self.pins.clone()
+    }
+}
+
+fn parse_midi_pins_value(value: &serde_json::Value) -> Option<[Option<ParsedPin>; 8]> {
+    if value.is_null() {
+        return Some(std::array::from_fn(|_| None));
+    }
+    let slots = value.get("slots")?.as_array()?;
+    let colors = value.get("colors")?.as_array()?;
+    if !matches!(slots.len(), 4 | 8) || slots.len() != colors.len() {
+        return None;
+    }
+    let mut out: [Option<ParsedPin>; 8] = std::array::from_fn(|_| None);
+    for i in 0..slots.len() {
+        let color = colors[i].as_str()?;
+        if color.len() != 7
+            || !color.starts_with('#')
+            || !color.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+        {
+            return None;
+        }
+        if slots[i].is_null() {
+            continue;
+        }
+        let address = slots[i].get("address")?.as_str()?;
+        let path = slots[i].get("path")?.as_str()?;
+        if address.is_empty() || path.is_empty() {
+            return None;
+        }
+        out[i] = Some(ParsedPin {
+            address: address.to_string(),
+            path: path.to_string(),
+            color: color.to_string(),
+        });
+    }
+    Some(out)
+}
+
+fn split_lane_address(address: &str) -> (String, String) {
+    if let Some((repo, name)) = address.split_once("/lane/") {
+        return (repo.to_string(), name.to_string());
+    }
+    if let Some((repo, name)) = address.split_once('/') {
+        return (repo.to_string(), name.to_string());
+    }
+    (String::new(), address.to_string())
+}
+
+async fn build_vp_state(
+    lane_registry: Option<LaneRegistryHandle>,
+    ui_state: &ScriptUiState,
+    pins: &[Option<ParsedPin>; 8],
+) -> vp_midi_script::VpState {
+    let mut lane_map: HashMap<String, (String, String, bool)> = HashMap::new();
+    if let Some(reg) = lane_registry {
+        let map = reg.read().await;
+        for lane in map.values().flatten() {
+            let addr = lane.address.canonical();
+            let needs_you = crate::roto_surface::needs_you(lane);
+            lane_map.insert(
+                addr,
+                (
+                    lane.address.repo.clone(),
+                    lane.address.name.clone(),
+                    needs_you,
+                ),
+            );
+        }
+    }
+
+    let currents_set: HashSet<&str> = ui_state
+        .currents
+        .iter()
+        .map(|c| c.address.as_str())
+        .collect();
+
+    let active_lane = ui_state.active_lane.clone();
+    let pin_snapshots: [Option<vp_midi_script::PinSnapshot>; 8] = std::array::from_fn(|i| {
+        pins[i].as_ref().map(|p| {
+            let needs_you = lane_map
+                .get(&p.address)
+                .map(|(_, _, ny)| *ny)
+                .unwrap_or(false);
+            let present =
+                lane_map.contains_key(&p.address) || currents_set.contains(p.address.as_str());
+            vp_midi_script::PinSnapshot {
+                slot: (i + 1) as u8,
+                address: p.address.clone(),
+                path: p.path.clone(),
+                color: p.color.clone(),
+                present,
+                active: active_lane.as_deref() == Some(p.address.as_str()),
+                needs_you,
+            }
+        })
+    });
+
+    let lanes: Vec<vp_midi_script::LaneSnapshot> = if !ui_state.currents.is_empty() {
+        ui_state
+            .currents
+            .iter()
+            .map(|c| {
+                let (repo, name, needs_you) =
+                    lane_map.get(&c.address).cloned().unwrap_or_else(|| {
+                        let (r, n) = split_lane_address(&c.address);
+                        (r, n, false)
+                    });
+                vp_midi_script::LaneSnapshot {
+                    address: c.address.clone(),
+                    repo,
+                    name,
+                    active: active_lane.as_deref() == Some(c.address.as_str()),
+                    needs_you,
+                }
+            })
+            .collect()
+    } else {
+        let mut entries: Vec<_> = lane_map.into_iter().collect();
+        entries.sort_by(|a, b| {
+            a.1.0
+                .cmp(&b.1.0)
+                .then_with(|| {
+                    let a_sub = a.1.1 != "lead" && a.1.1 != "root";
+                    let b_sub = b.1.1 != "lead" && b.1.1 != "root";
+                    a_sub.cmp(&b_sub)
+                })
+                .then_with(|| a.1.1.cmp(&b.1.1))
+        });
+        entries
+            .into_iter()
+            .map(
+                |(address, (repo, name, needs_you))| vp_midi_script::LaneSnapshot {
+                    active: active_lane.as_deref() == Some(address.as_str()),
+                    address,
+                    repo,
+                    name,
+                    needs_you,
+                },
+            )
+            .collect()
+    };
+
+    vp_midi_script::VpState {
+        active_lane,
+        pins: pin_snapshots,
+        lanes,
+    }
+}
+
+/// 入力リスナーが持つ実行時ディスパッチャ。
+///
+/// 毎メッセージでスクリプト有無を再確認するため、lease 中に `~/.config/vp/midi/<gear>.luau` を
+/// 追加・削除しても再接続なしで Script ⇄ Legacy を無停止で切り替えられる。
+struct DynamicInputHandler {
+    legacy_parser: Option<Box<dyn GearInput + Send>>,
+}
+
 /// port 不在のときの開き直し方。
 ///
 /// CoreMIDI 通知 thread（`coremidi_notify`）が居れば、midistaged が lease で作った仮想 port は
@@ -304,11 +512,73 @@ struct ListenerDeps {
     event_bus: Arc<EventBus>,
     midi_enabled: Arc<AtomicBool>,
     access: Arc<std::sync::RwLock<crate::midi_access::MidiAccess>>,
+    script_host: Arc<std::sync::Mutex<vp_midi_script::MidiScriptHost>>,
+    script_ui_state: Arc<std::sync::RwLock<ScriptUiState>>,
+    pins_cache: Arc<std::sync::Mutex<MidiPinsCache>>,
+    lane_registry: Arc<std::sync::RwLock<Option<LaneRegistryHandle>>>,
+    /// 受信 SysEx のタップ（`(native_port_name, raw_sysex_bytes)`）
+    sysex_tx: tokio::sync::broadcast::Sender<(String, Vec<u8>)>,
     opener: PortOpener,
     retry: RetryPolicy,
 }
 
-/// parser 対応 device の input listener を冪等に張る。
+impl ListenerDeps {
+    fn gear_for_port(&self, port_name: &str) -> Option<(String, String)> {
+        self.access
+            .read()
+            .expect("MIDI access poisoned")
+            .gear_for_port(port_name)
+            .or_else(|| {
+                port_name
+                    .to_ascii_lowercase()
+                    .contains("nanokontrol")
+                    .then(|| ("nanokontrol".to_string(), "nanokontrol".to_string()))
+            })
+    }
+
+    fn is_port_supported(&self, port_name: &str) -> bool {
+        if let Some((gear_id, profile_id)) = self.gear_for_port(port_name)
+            && self
+                .script_host
+                .lock()
+                .expect("script host poisoned")
+                .has_script(&gear_id, &profile_id)
+        {
+            return true;
+        }
+        create_device_input(port_name).is_some()
+    }
+
+    fn create_dynamic_handler(&self, port_name: &str) -> Option<DynamicInputHandler> {
+        if !self.is_port_supported(port_name) {
+            return None;
+        }
+        Some(DynamicInputHandler {
+            legacy_parser: create_device_input(port_name),
+        })
+    }
+
+    async fn snapshot_vp_state(&self) -> vp_midi_script::VpState {
+        let lane_reg = self
+            .lane_registry
+            .read()
+            .expect("lane_registry lock poisoned")
+            .clone();
+        let ui_state = self
+            .script_ui_state
+            .read()
+            .expect("script_ui_state lock poisoned")
+            .clone();
+        let pins = self
+            .pins_cache
+            .lock()
+            .expect("pins_cache lock poisoned")
+            .refresh();
+        build_vp_state(lane_reg, &ui_state, &pins).await
+    }
+}
+
+/// parser または Luau スクリプト対応 device の input listener を冪等に張る。
 ///
 /// - **艦隊 OFF の間は張らない**（user が機材を他アプリへ譲っている）。ここが gate の要 —
 ///   agent の hot-plug 報告も discovery もこの 1 本を通るので、抜き差しで握り直さない
@@ -321,10 +591,6 @@ async fn ensure_input_listener(deps: &ListenerDeps, port_name: &str) {
     if !deps.midi_enabled.load(Ordering::Relaxed) {
         return;
     }
-    let Some(parser) = create_device_input(port_name) else {
-        // parser 無し = VP が最初から掴まない機材（unsupported）。通常の状態なので静か
-        return;
-    };
     // 許可表の更新・旧 task の join と直列化する。待機前に native 名を控えない。
     let mut map = deps.listeners.write().await;
     if !deps.midi_enabled.load(Ordering::Relaxed) {
@@ -338,6 +604,10 @@ async fn ensure_input_listener(deps: &ListenerDeps, port_name: &str) {
     else {
         return;
     };
+    let Some(handler) = deps.create_dynamic_handler(port_name) else {
+        // parser もスクリプトも無し = VP が最初から掴まない機材（unsupported）。通常の状態なので静か
+        return;
+    };
     if let Some(handle) = map.get(&native_name)
         && !handle.is_finished()
     {
@@ -348,7 +618,7 @@ async fn ensure_input_listener(deps: &ListenerDeps, port_name: &str) {
         deps.clone(),
         native_name.clone(),
         port_name.to_string(),
-        parser,
+        handler,
         connected.clone(),
     ));
     map.insert(native_name, InputListener { task, connected });
@@ -394,12 +664,12 @@ async fn publish_listener_hold_state(
         .await;
 }
 
-/// listener task 本体: port を開く（不在なら backoff で開き直す）→ parse して EventBus に emit。
+/// listener task 本体: port を開く（不在なら backoff で開き直す）→ parse / script 実行して EventBus に emit。
 async fn run_input_listener(
     deps: ListenerDeps,
     native_name: String,
     event_name: String,
-    mut parser: Box<dyn GearInput + Send>,
+    mut handler: DynamicInputHandler,
     connected: Arc<AtomicBool>,
 ) {
     publish_listener_hold_state(&deps, &event_name, false, "connecting").await;
@@ -451,7 +721,43 @@ async fn run_input_listener(
     tracing::info!("🧲 input listener started: {}", event_name);
 
     while let Some(msg) = opened.rx.recv().await {
-        if let Some(event) = parser.parse(&msg) {
+        // SysEx は全リスナー共通でタップ配信する（`vp midi nanokontrol` 等の LNX 経由 SysEx 対話用）
+        if msg.first() == Some(&0xF0) {
+            let _ = deps.sysex_tx.send((native_name.clone(), msg.clone()));
+        }
+        // スクリプト配置の動的追加・削除に無停止追随する（Script 優先、未配置時は Legacy へフォールバック）
+        let script_gear = deps
+            .gear_for_port(&event_name)
+            .filter(|(gear_id, profile_id)| {
+                deps.script_host
+                    .lock()
+                    .expect("script host poisoned")
+                    .has_script(gear_id, profile_id)
+            });
+        if let Some((gear_id, profile_id)) = script_gear {
+            let state = deps.snapshot_vp_state().await;
+            let actions = deps
+                .script_host
+                .lock()
+                .expect("script host poisoned")
+                .on_midi(&gear_id, &profile_id, &msg, &state);
+            for action in actions {
+                tracing::debug!(
+                    "🧲 script action from {} ({}): {:?}",
+                    event_name,
+                    gear_id,
+                    action
+                );
+                let cap_event = CapabilityEvent::new("devices.script_action", "devices")
+                    .with_payload(&serde_json::json!({
+                        "port_name": event_name,
+                        "action": action,
+                    }));
+                deps.event_bus.emit(cap_event).await;
+            }
+        } else if let Some(parser) = handler.legacy_parser.as_mut()
+            && let Some(event) = parser.parse(&msg)
+        {
             tracing::debug!("🧲 control event from {}: {:?}", event_name, event);
             let cap_event = CapabilityEvent::new("devices.control_event", "devices").with_payload(
                 &serde_json::json!({
@@ -472,8 +778,10 @@ async fn run_input_listener(
 /// midir で名前が完全一致する input port を開く（本番の [`PortOpener`]）。
 fn open_midir_input(native_name: &str) -> Result<OpenedInput, OpenError> {
     crate::coremidi_notify::warn_if_not_started("input listener");
-    let midi_in =
+    let mut midi_in =
         midir::MidiInput::new("vp-devices-input").map_err(|e| OpenError::Midir(e.to_string()))?;
+    // LNX 仮想ポート経由で SysEx 応答やスクリプト向け SysEx を受信するため Ignore::None が必須
+    midi_in.ignore(midir::Ignore::None);
     let ports = midi_in.ports();
     let names: Vec<String> = ports
         .iter()
@@ -539,6 +847,8 @@ pub struct DeviceRegistry {
     /// 必要時に開き、send 失敗で捨てて次回再接続する（X-Touch / LPD8 / ROTO の LED — ROTO は lease 中に
     /// service が作る仮想 port だけ、`roto_surface`）
     outputs: Arc<tokio::sync::Mutex<HashMap<String, midir::MidiOutputConnection>>>,
+    /// テスト用の出力シンク（本番は None）
+    output_override: Option<OutputSender>,
     /// LPD8 pad LED の shadow（RGB 一括 sysex は全 pad 分を持つため差分計算に要る）
     lpd8_profile: Arc<tokio::sync::Mutex<crate::gear_profile::lpd8::Lpd8Profile>>,
     /// 前回 apply した feedback（section 単位の dedupe — 変わらない sysex を機材に投げない）
@@ -552,23 +862,60 @@ pub struct DeviceRegistry {
     pub(crate) midi_snapshot: Option<lnx_client::Snapshot>,
     pub(crate) midi_client: Option<Arc<lnx_client::Client>>,
     pub(crate) midi_error: Option<String>,
+    /// Luau MIDI スクリプトランタイム（ホットリロード + LED reconciler）
+    script_host: Arc<std::sync::Mutex<vp_midi_script::MidiScriptHost>>,
+    /// 前面 Window の `active_lane` / `currents`（`FleetFeedback` 経由で更新）
+    script_ui_state: Arc<std::sync::RwLock<ScriptUiState>>,
+    /// `ListenerDeps` と共有する `lane_registry` ハンドル
+    lane_registry_shared: Arc<std::sync::RwLock<Option<LaneRegistryHandle>>>,
+    /// 受信 SysEx タップ（`vp midi nanokontrol` が LNX lease 入力から応答を購読する）
+    sysex_tx: tokio::sync::broadcast::Sender<(String, Vec<u8>)>,
+    /// 並行した `devices/midi-nanokontrol` 呼び出しの SysEx フレーム混線を防ぐ直列化ロック
+    sysex_op_lock: Arc<tokio::sync::Mutex<()>>,
+    /// state ディレクトリ（バックアップ保存先・`midi-pins.json` 読み込み元）
+    state_dir: std::path::PathBuf,
 }
 
 impl DeviceRegistry {
     /// 空の registry で構築
     pub fn new(event_bus: Arc<EventBus>) -> Self {
+        Self::with_dirs(
+            event_bus,
+            vp_midi_script::default_scripts_dir(),
+            vp_paths::vp_state_dir(),
+        )
+    }
+
+    /// スクリプト配置先と state ディレクトリを明示して構築（テスト隔離用）
+    pub(crate) fn with_dirs(
+        event_bus: Arc<EventBus>,
+        scripts_dir: std::path::PathBuf,
+        state_dir: std::path::PathBuf,
+    ) -> Self {
         let input_listeners: InputListeners = Arc::new(RwLock::new(HashMap::new()));
         let devices = Arc::new(RwLock::new(HashMap::new()));
         // 保存済みスイッチを初期値にする（daemon 再起動をまたいで OFF を保つ）。
         let midi_enabled = Arc::new(AtomicBool::new(load_midi_enabled()));
         let midi_access: Arc<std::sync::RwLock<crate::midi_access::MidiAccess>> =
             Arc::new(std::sync::RwLock::new(Default::default()));
+        let script_host = Arc::new(std::sync::Mutex::new(vp_midi_script::MidiScriptHost::new(
+            scripts_dir,
+        )));
+        let script_ui_state = Arc::new(std::sync::RwLock::new(ScriptUiState::default()));
+        let pins_cache = Arc::new(std::sync::Mutex::new(MidiPinsCache::new(&state_dir)));
+        let lane_registry_shared = Arc::new(std::sync::RwLock::new(None));
+        let (sysex_tx, _) = tokio::sync::broadcast::channel(64);
         let listener_deps = ListenerDeps {
             listeners: Arc::clone(&input_listeners),
             devices: Arc::clone(&devices),
             event_bus: Arc::clone(&event_bus),
             midi_enabled: Arc::clone(&midi_enabled),
             access: Arc::clone(&midi_access),
+            script_host: Arc::clone(&script_host),
+            script_ui_state: Arc::clone(&script_ui_state),
+            pins_cache: Arc::clone(&pins_cache),
+            lane_registry: Arc::clone(&lane_registry_shared),
+            sysex_tx: sysex_tx.clone(),
             opener: Arc::new(open_midir_input),
             retry: LISTENER_RETRY,
         };
@@ -582,6 +929,7 @@ impl DeviceRegistry {
             input_listeners,
             listener_deps,
             outputs: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            output_override: None,
             lpd8_profile: Arc::new(tokio::sync::Mutex::new(Default::default())),
             last_feedback: Arc::new(tokio::sync::Mutex::new(Default::default())),
             midi_enabled,
@@ -589,6 +937,12 @@ impl DeviceRegistry {
             midi_snapshot: None,
             midi_client: None,
             midi_error: None,
+            script_host,
+            script_ui_state,
+            lane_registry_shared,
+            sysex_tx,
+            sysex_op_lock: Arc::new(tokio::sync::Mutex::new(())),
+            state_dir,
         }
     }
 
@@ -598,6 +952,16 @@ impl DeviceRegistry {
     /// （knob だけ動いた frame で pad の RGB 一括 sysex を再送しない）。
     /// 出力接続は必要時に開き、send 失敗で捨てて次回再接続（hot-unplug 耐性）。
     pub async fn apply_feedback(&self, fb: &crate::daemon::protocol::FleetFeedback) {
+        // UI の active_lane / currents は純粋なメモリ状態（ハードウェア I/O なし）なので、
+        // MIDI OFF 中も最新値へ追従させ、次回 `vp midi on` 時に古い Lane が点灯するのを防ぐ。
+        {
+            let mut ui = self
+                .script_ui_state
+                .write()
+                .expect("script_ui_state lock poisoned");
+            ui.active_lane = fb.active_lane.clone();
+            ui.currents = fb.currents.clone();
+        }
         // 艦隊 OFF の間は出力側も握らない。ここを抜かすと、場の状態が動いた瞬間に
         // `send_output` が output port を開き直して他アプリから機材を奪う。
         if !self.midi_enabled.load(Ordering::Relaxed) {
@@ -635,49 +999,122 @@ impl DeviceRegistry {
             self.send_output("LPD8", &msgs).await;
         }
 
+        let script_state_changed =
+            fb.active_lane != last.active_lane || fb.currents != last.currents;
+
         *last = fb.clone();
+        drop(last);
+
+        if script_state_changed {
+            self.project_script_leds().await;
+        }
+    }
+
+    /// アクティブな LNX lease を持つ全スクリプト対象機材の `render_leds` → `LedReconciler` を回し、
+    /// 差分 MIDI バイト列を出力仮想ポートへ送出する。
+    ///
+    /// ホット追加された `.luau` ファイルがあれば、すでに lease 済みの入力ポートにもリスナーを自動確保する。
+    pub(crate) async fn project_script_leds(&self) {
+        if !self.midi_enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let owned = self
+            .midi_access
+            .read()
+            .expect("MIDI access poisoned")
+            .owned
+            .clone();
+        if owned.is_empty() {
+            return;
+        }
+        let state = self.listener_deps.snapshot_vp_state().await;
+        let mut ensured_any = false;
+
+        for ports in owned {
+            let has_script = {
+                let mut host = self.script_host.lock().expect("script host poisoned");
+                if host.has_script(&ports.device_id, &ports.profile_id) {
+                    true
+                } else {
+                    host.evict_gear(&ports.device_id);
+                    false
+                }
+            };
+            if !has_script {
+                continue;
+            }
+            // 新規 `.luau` 配置で未知機材が対象になった場合、既存 lease にリスナーを自動確保
+            for native_in in &ports.inputs {
+                let needs_listener = {
+                    let map = self.input_listeners.read().await;
+                    map.get(native_in).is_none_or(InputListener::is_finished)
+                };
+                if needs_listener
+                    && let Some((_, physical)) = native_in.split_once(" | ")
+                    && !physical.is_empty()
+                {
+                    ensure_input_listener(&self.listener_deps, physical).await;
+                    ensured_any = true;
+                }
+            }
+            let ready = !ports.outputs.is_empty();
+            let msgs = self
+                .script_host
+                .lock()
+                .expect("script host poisoned")
+                .render_leds(&ports.device_id, &ports.profile_id, ready, &state);
+            if let Some(out_port) = ports.outputs.first()
+                && !msgs.is_empty()
+                && let Err(err) = self.send_output_checked(out_port, &msgs).await
+            {
+                // CoreMIDI の仮想出力ポート出現待ち（~600ms）や一時的な送信失敗で LED 初期投影を
+                // 取りこぼさないよう reconciler をリセットし、次の 200ms tick で全件再送させる。
+                tracing::debug!(
+                    "🧲 script LED output retry scheduled ({}): {}",
+                    ports.device_id,
+                    err
+                );
+                self.script_host
+                    .lock()
+                    .expect("script host poisoned")
+                    .reset_leds(&ports.device_id);
+            }
+        }
+        if ensured_any {
+            self.republish_hold_state().await;
+        }
     }
 
     /// 出力接続を必要時に開いて送る。send 失敗は接続を捨てる（次回再接続）。
     /// port は displayName の部分一致（複数候補は "INT" 優先 — X-Touch INT/EXT の別）
     pub(crate) async fn send_output(&self, pattern: &str, msgs: &[Vec<u8>]) {
-        if msgs.is_empty() {
-            return;
+        if let Err(err) = self.send_output_checked(pattern, msgs).await {
+            tracing::debug!("🧲 feedback output skip ({pattern}): {err}");
         }
-        let Some(native_name) = self
+    }
+
+    /// LNX lease 仮想出力ポートへ送信し、失敗を Err で返す（SysEx 対話用）。
+    pub(crate) async fn send_output_checked(
+        &self,
+        pattern: &str,
+        msgs: &[Vec<u8>],
+    ) -> Result<(), String> {
+        if msgs.is_empty() {
+            return Ok(());
+        }
+        let native_name = self
             .midi_access
             .read()
             .expect("MIDI access poisoned")
             .output(pattern)
-        else {
-            return;
-        };
-        let pattern = native_name.as_str();
-        let mut outputs = self.outputs.lock().await;
-        if !outputs.contains_key(pattern) {
-            match open_output(pattern) {
-                Some(conn) => {
-                    outputs.insert(pattern.to_string(), conn);
-                    tracing::info!("🧲 feedback output opened: {}", pattern);
-                }
-                None => {
-                    tracing::debug!("🧲 feedback output 不在: {}", pattern);
-                    return;
-                }
-            }
-        }
-        if let Some(conn) = outputs.get_mut(pattern) {
-            for msg in msgs {
-                if conn.send(msg).is_err() {
-                    tracing::warn!(
-                        "🧲 feedback send 失敗 — 接続を捨てて次回再接続: {}",
-                        pattern
-                    );
-                    outputs.remove(pattern);
-                    return;
-                }
-            }
-        }
+            .ok_or_else(|| format!("LNX 出力ポートが lease されていません: {pattern}"))?;
+        send_to_owned_output(
+            &self.outputs,
+            self.output_override.as_ref(),
+            &native_name,
+            msgs,
+        )
+        .await
     }
 
     /// 起動時に既接続の艦隊 device へ input listener を張る（1 回の enumeration、polling なし）。
@@ -729,9 +1166,9 @@ impl DeviceRegistry {
     /// 特に `unsupported` は「VP が邪魔している」と誤読されやすいので明示的に分ける
     /// （実測: 登録 7 台のうち 4 台がここに落ちる = 元々競合していない）。
     pub async fn hold_state(&self, port_name: &str) -> (bool, &'static str) {
-        // 対応 parser が無い機材は、スイッチに関わらず最初から掴んでいない。
+        // 対応 parser / スクリプトが無い機材は、スイッチに関わらず最初から掴んでいない。
         // ⚠️ 判定を先にやる — 譲渡中でも「元々掴んでいない」の方が user にとって正しい説明。
-        if create_device_input(port_name).is_none() {
+        if !self.listener_deps.is_port_supported(port_name) {
             return (false, "unsupported");
         }
         if !self.midi_enabled.load(Ordering::Relaxed) {
@@ -841,6 +1278,11 @@ impl DeviceRegistry {
             map.clear();
             n
         };
+        // ③ Luau スクリプトの LED 投影キャッシュとボタン保持状態をリセット
+        self.script_host
+            .lock()
+            .expect("script host poisoned")
+            .reset_all();
         tracing::info!(
             "🧲 艦隊 OFF — MIDI を他アプリへ譲りました（input {} / output {} / ROTO 停止）",
             aborted,
@@ -867,6 +1309,10 @@ impl DeviceRegistry {
     /// active Lane cache の read handle（Device I/O dispatch / 外部クエリ用）
     /// daemon の lane_registry を繋ぐ（assemble 時に 1 回）。ROTO surface の needs-you 照合に使う
     pub(crate) fn set_lane_registry(&mut self, handle: LaneRegistryHandle) {
+        *self
+            .lane_registry_shared
+            .write()
+            .expect("lane_registry lock poisoned") = Some(handle.clone());
         self.lane_registry = Some(handle);
     }
 
@@ -1002,6 +1448,7 @@ impl DeviceRegistry {
                     })
                     .map(|d| OwnedPorts {
                         device_id: d.state.gear_id.clone(),
+                        profile_id: d.state.profile_id.clone(),
                         lease: d.state.lease.as_ref().unwrap().token.clone(),
                         inputs: d.native_ports.inputs.clone(),
                         outputs: d.native_ports.outputs.clone(),
@@ -1011,15 +1458,16 @@ impl DeviceRegistry {
             .unwrap_or_default();
         // 許可表の入れ替えから旧接続の解放まで、新しい ensure を待たせる。
         let mut listeners = self.input_listeners.write().await;
-        let revoked_ports: HashSet<String> = {
+        let (revoked_ports, released_gears): (HashSet<String>, Vec<String>) = {
             let mut access = self.midi_access.write().expect("MIDI access poisoned");
             let previous = access.owned.clone();
             let released = access.replace(owned);
-            previous
+            let ports = previous
                 .into_iter()
                 .filter(|ports| released.contains(&ports.device_id))
                 .flat_map(|ports| ports.inputs.into_iter().chain(ports.outputs))
-                .collect()
+                .collect();
+            (ports, released)
         };
         let old: Vec<_> = listeners
             .keys()
@@ -1044,6 +1492,14 @@ impl DeviceRegistry {
             let _ = handle.task.await;
         }
         drop(listeners);
+        // 旧 listener の join 完了後に VM 状態と LED reconciler をリセットする
+        // （終了直前の in-flight MIDI 入力がリセット済み VM の held 状態を汚すレースを防止）
+        if !released_gears.is_empty() {
+            let mut host = self.script_host.lock().expect("script host poisoned");
+            for gear_id in &released_gears {
+                host.reset_gear(gear_id);
+            }
+        }
         self.outputs.lock().await.retain(|name, _| {
             !revoked_ports.contains(name)
                 && self
@@ -1088,12 +1544,37 @@ impl DeviceRegistry {
                 ensure_input_listener(&self.listener_deps, &name).await;
             }
             self.republish_hold_state().await;
+            self.project_script_leds().await;
         }
     }
 
     pub fn midi_service_status(&self) -> serde_json::Value {
-        serde_json::json!({"enabled": self.midi_enabled(), "connected": self.midi_client.is_some(),
-            "error": self.midi_error, "snapshot": self.midi_snapshot})
+        let known_gears: Vec<(String, String)> = self
+            .midi_snapshot
+            .as_ref()
+            .map(|s| {
+                s.gears
+                    .iter()
+                    .map(|g| (g.state.gear_id.clone(), g.state.profile_id.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (supported_gears, scripts, scripts_dir) = {
+            let mut host = self.script_host.lock().expect("script host poisoned");
+            let supported = host.supported_gears(&known_gears);
+            let summaries = host.status_summaries(&known_gears);
+            let dir = host.scripts_dir().display().to_string();
+            (supported, summaries, dir)
+        };
+        serde_json::json!({
+            "enabled": self.midi_enabled(),
+            "connected": self.midi_client.is_some(),
+            "error": self.midi_error,
+            "snapshot": self.midi_snapshot,
+            "supported_gears": supported_gears,
+            "scripts": scripts,
+            "scripts_dir": scripts_dir,
+        })
     }
 
     // ─── agent device report 受け口（M2: doc 26 §2 `device` channel）──────
@@ -1167,6 +1648,225 @@ impl DeviceRegistry {
                 .with_payload(&serde_json::json!({ "port_name": port_name }));
             self.event_bus.emit(event).await;
         }
+    }
+}
+
+// ─── LNX 経由出力 / nanoKONTROL2 SysEx トランスポート ─────────
+
+/// LNX 仮想出力ポートへメッセージ列を送信する（物理ポートには絶対に接続しない）。
+async fn send_to_owned_output(
+    outputs: &Arc<tokio::sync::Mutex<HashMap<String, midir::MidiOutputConnection>>>,
+    output_override: Option<&OutputSender>,
+    native_name: &str,
+    msgs: &[Vec<u8>],
+) -> Result<(), String> {
+    if let Some(sink) = output_override {
+        for msg in msgs {
+            sink(native_name, msg)?;
+        }
+        return Ok(());
+    }
+    let mut map = outputs.lock().await;
+    if !map.contains_key(native_name) {
+        match open_output(native_name) {
+            Some(conn) => {
+                map.insert(native_name.to_string(), conn);
+                tracing::info!("🧲 feedback output opened: {}", native_name);
+            }
+            None => {
+                return Err(format!("仮想 MIDI 出力ポートを開けません: {native_name}"));
+            }
+        }
+    }
+    if let Some(conn) = map.get_mut(native_name) {
+        for msg in msgs {
+            if let Err(e) = conn.send(msg) {
+                tracing::warn!(
+                    "🧲 feedback send 失敗 — 接続を捨てて次回再接続: {}",
+                    native_name
+                );
+                map.remove(native_name);
+                return Err(format!("MIDI 出力送信失敗 ({native_name}): {e}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+struct RegistrySysexTransport {
+    outputs: Arc<tokio::sync::Mutex<HashMap<String, midir::MidiOutputConnection>>>,
+    output_override: Option<OutputSender>,
+    midi_access: Arc<std::sync::RwLock<crate::midi_access::MidiAccess>>,
+    input_native: String,
+    output_native: String,
+    rx: tokio::sync::broadcast::Receiver<(String, Vec<u8>)>,
+}
+
+#[async_trait::async_trait]
+impl crate::nanokontrol_sysex::SysexTransport for RegistrySysexTransport {
+    async fn send(&self, bytes: &[u8]) -> anyhow::Result<()> {
+        let permitted = self
+            .midi_access
+            .read()
+            .expect("MIDI access poisoned")
+            .permits_output(&self.output_native);
+        anyhow::ensure!(
+            permitted,
+            "nanoKONTROL2 の LNX lease が失われました（{}）",
+            self.output_native
+        );
+        send_to_owned_output(
+            &self.outputs,
+            self.output_override.as_ref(),
+            &self.output_native,
+            &[bytes.to_vec()],
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!(e))
+    }
+
+    async fn recv(&mut self, timeout: Duration) -> Option<Vec<u8>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let rem = deadline.checked_duration_since(Instant::now())?;
+            if rem.is_zero() {
+                return None;
+            }
+            match tokio::time::timeout(rem, self.rx.recv()).await {
+                Ok(Ok((port, bytes))) if port == self.input_native => return Some(bytes),
+                Ok(Ok(_)) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return None,
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+/// daemon-control `"devices/midi-nanokontrol"` の実体。
+///
+/// LNX が `vp-daemon` に貸与している `Lnx/vp/...` 仮想ポート経由のみで KORG SysEx を送受信する。
+/// 物理 CoreMIDI ポートは一切開かない。ロック保持による snapshot 更新遅延を避けるため、
+/// SysEx 往復中は `DeviceRegistry` の RwLock を解放する。
+pub async fn run_nanokontrol_sysex(
+    registry: &Arc<RwLock<DeviceRegistry>>,
+    payload: &serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
+    let op = payload
+        .get("op")
+        .and_then(|v| v.as_str())
+        .unwrap_or("status");
+
+    let (
+        gear_id,
+        input_native,
+        output_native,
+        connected,
+        outputs,
+        output_override,
+        midi_access,
+        sysex_tx,
+        sysex_op_lock,
+        state_dir,
+    ) = {
+        let reg = registry.read().await;
+        anyhow::ensure!(
+            reg.midi_enabled(),
+            "VP の MIDI 全体スイッチが OFF です。先に `vp midi on` を実行してください。"
+        );
+        let owned = {
+            let access = reg.midi_access.read().expect("MIDI access poisoned");
+            access
+                .owned
+                .iter()
+                .find(|p| p.device_id == "nanokontrol" || p.profile_id == "nanokontrol")
+                .cloned()
+        }
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "nanoKONTROL2 のアクティブな LNX lease が見つかりません（接続と Devices UI の「使用 ON」を確認してください）"
+            )
+        })?;
+        let input_native = owned.inputs.first().cloned().ok_or_else(|| {
+            anyhow::anyhow!("nanoKONTROL2 の LNX 入力ポートが lease されていません")
+        })?;
+        let output_native = owned.outputs.first().cloned().ok_or_else(|| {
+            anyhow::anyhow!("nanoKONTROL2 の LNX 出力ポートが lease されていません")
+        })?;
+        let connected = {
+            let map = reg.input_listeners.read().await;
+            map.get(&input_native)
+                .filter(|h| !h.is_finished())
+                .map(|h| Arc::clone(&h.connected))
+        }
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "nanoKONTROL2 の入力リスナーが稼働していません（接続状態を確認してください）"
+            )
+        })?;
+        (
+            owned.device_id,
+            input_native,
+            output_native,
+            connected,
+            Arc::clone(&reg.outputs),
+            reg.output_override.clone(),
+            Arc::clone(&reg.midi_access),
+            reg.sysex_tx.clone(),
+            Arc::clone(&reg.sysex_op_lock),
+            reg.state_dir.clone(),
+        )
+    };
+
+    // DeviceRegistry の RwLock を解放した状態で、接続完了待ちと SysEx 往復を直列化する。
+    // ⚠️ subscribe は必ず sysex_op_lock 取得と接続待ちの「後」に行う — 先に購読すると
+    // 先行する並行呼び出しの SysEx 応答が受信キューに溜まり、後続呼び出しが古い応答を誤読する。
+    let _op_guard = sysex_op_lock.lock().await;
+    let wait_deadline = Instant::now() + Duration::from_secs(1);
+    while !connected.load(Ordering::Acquire) && Instant::now() < wait_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    anyhow::ensure!(
+        connected.load(Ordering::Acquire),
+        "nanoKONTROL2 の入力リスナーがまだ接続完了していません"
+    );
+    let rx = sysex_tx.subscribe();
+
+    let mut transport = RegistrySysexTransport {
+        outputs,
+        output_override,
+        midi_access,
+        input_native,
+        output_native,
+        rx,
+    };
+
+    match op {
+        "status" => {
+            let status = crate::nanokontrol_sysex::read_scene_status(&mut transport).await?;
+            Ok(serde_json::to_value(status)?)
+        }
+        "led_mode" => {
+            let mode_str = payload
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("mode を指定してください（external | internal）"))?;
+            let target = crate::nanokontrol_sysex::LedMode::parse_str(mode_str)?;
+            let backup_dir = state_dir.join("backup");
+            let res =
+                crate::nanokontrol_sysex::set_led_mode(&mut transport, target, &backup_dir).await?;
+            // LED Mode 変更直後に reconciler をリセットして即時 LED 投影し、選択中 Lane の S ボタンを即点灯させる
+            {
+                let reg = registry.read().await;
+                reg.script_host
+                    .lock()
+                    .expect("script host poisoned")
+                    .reset_leds(&gear_id);
+                reg.project_script_leds().await;
+            }
+            Ok(serde_json::to_value(res)?)
+        }
+        other => anyhow::bail!("未知の op です: '{other}'（status | led_mode）"),
     }
 }
 
@@ -1347,33 +2047,550 @@ mod tests {
 
     #[test]
     fn factory_creates_fleet_parsers() {
-        // 机上の 3 台（doc 49 LE-19 fleet）: ROTO / X-Touch / LPD8
+        // レガシー Rust パーサーの 3 台（ROTO / X-Touch / LPD8）。nanoKONTROL2 は Luau スクリプト経路へ移行
         assert!(create_device_input("MIDI9 Roto Control").is_some());
         assert!(create_device_input("Roto").is_some());
         assert!(create_device_input("X-Touch Compact").is_some());
         assert!(create_device_input("LPD8 mk2").is_some());
+        assert!(create_device_input("nanoKONTROL2 SLIDER/KNOB").is_none());
     }
 
-    #[test]
-    fn nanokontrol_factory_decodes_owned_bridge_inputs() {
-        use crate::gear_input::ControlEvent;
-        for name in ["nanoKONTROL2 SLIDER/KNOB", "Lnx/vp/nanokontrol/input"] {
-            let mut parser = create_device_input(name).expect("nanoKONTROL2 parser");
+    #[tokio::test]
+    async fn nanokontrol_routes_through_luau_script_for_input_and_led_projection() {
+        let scripts_dir = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            state_dir.path().join("midi-pins.json"),
+            serde_json::json!({
+                "slots": [
+                    {"path": "/repos/vp", "address": "vp/lane/lead"},
+                    null,
+                    {"path": "/repos/vp", "address": "vp/lane/sub"},
+                    null, null, null, null, null
+                ],
+                "colors": [
+                    "#44c2b5", "#639af5", "#b78aee", "#f0b45a",
+                    "#c4d655", "#ef7b72", "#6fcf7e", "#e47ac9"
+                ],
+                "dimGain": 0.25
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(32);
+        let in_rx = Arc::new(std::sync::Mutex::new(Some(in_rx)));
+        type CapturedOutputs = Vec<(String, Vec<u8>)>;
+        let sent_outputs: Arc<std::sync::Mutex<CapturedOutputs>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_log = Arc::clone(&sent_outputs);
+
+        let mut registry = DeviceRegistry::with_dirs(
+            Arc::new(EventBus::new()),
+            scripts_dir.path().to_path_buf(),
+            state_dir.path().to_path_buf(),
+        );
+        registry.midi_enabled.store(true, Ordering::Relaxed);
+        registry.listener_deps.opener = Arc::new(move |_| {
+            let rx = in_rx.lock().unwrap().take().expect("single open");
+            Ok(OpenedInput {
+                _conn: Box::new(()),
+                rx,
+            })
+        });
+        registry.output_override = Some(Arc::new(move |port, bytes| {
+            sink_log
+                .lock()
+                .unwrap()
+                .push((port.to_string(), bytes.to_vec()));
+            Ok(())
+        }));
+
+        let mut events = crate::capability::eventbus::FilteredSubscription::new(
+            registry
+                .event_bus
+                .subscribe("nk-script-test", "devices.script_action")
+                .await,
+        );
+
+        let snapshot: lnx_client::Snapshot = serde_json::from_value(serde_json::json!({
+            "sequence": 1,
+            "protocol_version": 1,
+            "server_epoch": "test",
+            "session_id": "session",
+            "gears": [{
+                "gear_id": "nanokontrol",
+                "profile_id": "nanokontrol",
+                "name": "nanoKONTROL2",
+                "present": true,
+                "assignment": {"client_id": "vp", "revision": 1, "expected": true},
+                "phase": "active",
+                "lease": {"session_id": "session", "token": "tok-1"},
+                "controls": [],
+                "native_ports": {
+                    "inputs": ["Lnx/vp/1/1 | nanoKONTROL2 SLIDER/KNOB"],
+                    "outputs": ["Lnx/vp/1/2 | nanoKONTROL2 CTRL"]
+                }
+            }]
+        }))
+        .unwrap();
+        registry.apply_midi_snapshot(Some(snapshot)).await;
+
+        // 1. 入力 CC32 (S1 press) → devices.script_action { type: "select_pin", slot: 1 }
+        in_tx.send(vec![0xB0, 32, 127]).await.unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev.event_type, "devices.script_action");
+        assert_eq!(ev.payload["port_name"], "nanoKONTROL2 SLIDER/KNOB");
+        assert_eq!(
+            ev.payload["action"],
+            serde_json::json!({"type": "select_pin", "slot": 1})
+        );
+
+        // 2. 入力 CC0 (Fader 1 max) → set_pane_share (0-based pane_index=0)
+        in_tx.send(vec![0xB0, 0, 127]).await.unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ev.payload["action"],
+            serde_json::json!({"type": "set_pane_share", "pane_index": 0, "share": 1.0})
+        );
+
+        // 3. FleetFeedback で active_lane が pin #1 になったら S1 (CC 32) のみ 127 が LNX 出力ポートへ送られる
+        sent_outputs.lock().unwrap().clear();
+        let fb = crate::daemon::protocol::FleetFeedback {
+            active_lane: Some("vp/lane/lead".into()),
+            currents: vec![crate::daemon::protocol::ScriptLaneRef {
+                path: "/repos/vp".into(),
+                address: "vp/lane/lead".into(),
+            }],
+            ..Default::default()
+        };
+        registry.apply_feedback(&fb).await;
+        let out = sent_outputs.lock().unwrap().clone();
+        assert_eq!(
+            out,
+            vec![(
+                "Lnx/vp/1/2 | nanoKONTROL2 CTRL".to_string(),
+                vec![0xB0, 32, 127]
+            )]
+        );
+
+        // 4. active_lane が pin #3 に移ったら S1 消灯 + S3 点灯の差分 2 件だけ送られる
+        sent_outputs.lock().unwrap().clear();
+        let fb2 = crate::daemon::protocol::FleetFeedback {
+            active_lane: Some("vp/lane/sub".into()),
+            currents: fb.currents,
+            ..Default::default()
+        };
+        registry.apply_feedback(&fb2).await;
+        let out2 = sent_outputs.lock().unwrap().clone();
+        assert_eq!(
+            out2,
+            vec![
+                (
+                    "Lnx/vp/1/2 | nanoKONTROL2 CTRL".to_string(),
+                    vec![0xB0, 32, 0]
+                ),
+                (
+                    "Lnx/vp/1/2 | nanoKONTROL2 CTRL".to_string(),
+                    vec![0xB0, 34, 127]
+                ),
+            ]
+        );
+
+        // 5. midi_service_status に supported_gears と scripts が含まれる
+        let status = registry.midi_service_status();
+        assert!(
+            status["supported_gears"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "nanokontrol")
+        );
+        assert!(
+            status["scripts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["gear_id"] == "nanokontrol" && s["source"] == "builtin")
+        );
+
+        registry.release_fleet().await;
+    }
+
+    #[tokio::test]
+    async fn arbitrary_unknown_gear_with_user_luau_gets_listener_and_status() {
+        let scripts_dir = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            scripts_dir.path().join("zenith2.luau"),
+            "function on_midi(msg, state, act)\n  if msg.kind == 'cc' and msg.cc == 7 then act:step_lane(1) end\nend\n",
+        )
+        .unwrap();
+
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(16);
+        let in_rx = Arc::new(std::sync::Mutex::new(Some(in_rx)));
+        let mut registry = DeviceRegistry::with_dirs(
+            Arc::new(EventBus::new()),
+            scripts_dir.path().to_path_buf(),
+            state_dir.path().to_path_buf(),
+        );
+        registry.midi_enabled.store(true, Ordering::Relaxed);
+        registry.listener_deps.opener = Arc::new(move |_| {
+            let rx = in_rx.lock().unwrap().take().expect("single open");
+            Ok(OpenedInput {
+                _conn: Box::new(()),
+                rx,
+            })
+        });
+        let mut events = crate::capability::eventbus::FilteredSubscription::new(
+            registry
+                .event_bus
+                .subscribe("zenith-test", "devices.script_action")
+                .await,
+        );
+
+        let snapshot: lnx_client::Snapshot = serde_json::from_value(serde_json::json!({
+            "sequence": 1,
+            "protocol_version": 1,
+            "server_epoch": "test",
+            "session_id": "session",
+            "gears": [{
+                "gear_id": "zenith2",
+                "profile_id": "zenith2",
+                "name": "Zenith 2",
+                "present": true,
+                "assignment": {"client_id": "vp", "revision": 1, "expected": true},
+                "phase": "active",
+                "lease": {"session_id": "session", "token": "z1"},
+                "controls": [],
+                "native_ports": {
+                    "inputs": ["Lnx/vp/z1/1 | Zenith 2 USB"],
+                    "outputs": []
+                }
+            }]
+        }))
+        .unwrap();
+        registry.apply_midi_snapshot(Some(snapshot)).await;
+
+        assert_ne!(registry.hold_state("Zenith 2 USB").await.1, "unsupported");
+        in_tx.send(vec![0xB0, 7, 100]).await.unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ev.payload["action"],
+            serde_json::json!({"type": "step_lane", "delta": 1})
+        );
+
+        let status = registry.midi_service_status();
+        assert!(
+            status["supported_gears"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "zenith2")
+        );
+        registry.release_fleet().await;
+    }
+
+    #[tokio::test]
+    async fn run_nanokontrol_sysex_uses_lnx_ports_only_and_reprojects_leds_after_write() {
+        use crate::nanokontrol_sysex::{
+            SCENE_DUMP_SYSEX_LEN, SCENE_UNPACKED_LEN, UNIVERSAL_DEVICE_INQUIRY, build_scene_dump,
+            parse_scene_dump, scene_dump_request, scene_write_request,
+        };
+
+        let scripts_dir = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            state_dir.path().join("midi-pins.json"),
+            serde_json::json!({
+                "slots": [{"path": "/repos/vp", "address": "vp/lane/lead"}, null, null, null, null, null, null, null],
+                "colors": ["#44c2b5", "#639af5", "#b78aee", "#f0b45a", "#c4d655", "#ef7b72", "#6fcf7e", "#e47ac9"],
+                "dimGain": 0.25
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(32);
+        let in_rx = Arc::new(std::sync::Mutex::new(Some(in_rx)));
+        let mock_scene = Arc::new(std::sync::Mutex::new([0u8; SCENE_UNPACKED_LEN]));
+        let led_messages: Arc<std::sync::Mutex<Vec<Vec<u8>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let mut registry = DeviceRegistry::with_dirs(
+            Arc::new(EventBus::new()),
+            scripts_dir.path().to_path_buf(),
+            state_dir.path().to_path_buf(),
+        );
+        registry.midi_enabled.store(true, Ordering::Relaxed);
+        registry.listener_deps.opener = Arc::new(move |_| {
+            let rx = in_rx.lock().unwrap().take().expect("single open");
+            Ok(OpenedInput {
+                _conn: Box::new(()),
+                rx,
+            })
+        });
+
+        let responder_tx = in_tx.clone();
+        let responder_scene = Arc::clone(&mock_scene);
+        let led_log = Arc::clone(&led_messages);
+        registry.output_override = Some(Arc::new(move |port, bytes| {
             assert!(
-                matches!(parser.parse(&[0xB0, 0, 127]), Some(ControlEvent::Fader { index: 0, value }) if value == 1.0)
+                port.starts_with("Lnx/vp/"),
+                "must use LNX virtual port only: {port}"
             );
-            assert!(matches!(
-                parser.parse(&[0xB0, 16, 64]),
-                Some(ControlEvent::Knob { index: 0, .. })
-            ));
-            assert!(matches!(
-                parser.parse(&[0xB0, 32, 127]),
-                Some(ControlEvent::Button {
-                    index: 0,
-                    pressed: true
-                })
-            ));
-        }
+            if bytes == UNIVERSAL_DEVICE_INQUIRY {
+                let _ = responder_tx.try_send(vec![
+                    0xF0, 0x7E, 0x00, 0x06, 0x02, 0x42, 0x13, 0x01, 0x00, 0x00, 1, 0, 1, 0, 0xF7,
+                ]);
+            } else if bytes == scene_dump_request(0).as_slice() {
+                let sc = *responder_scene.lock().unwrap();
+                let _ = responder_tx.try_send(build_scene_dump(0, &sc));
+            } else if bytes.len() == SCENE_DUMP_SYSEX_LEN {
+                let parsed = parse_scene_dump(0, bytes).unwrap();
+                *responder_scene.lock().unwrap() = parsed;
+                let _ = responder_tx.try_send(vec![
+                    0xF0, 0x42, 0x40, 0x00, 0x01, 0x13, 0x00, 0x5F, 0x23, 0x00, 0xF7,
+                ]);
+            } else if bytes == scene_write_request(0).as_slice() {
+                let _ = responder_tx.try_send(vec![
+                    0xF0, 0x42, 0x40, 0x00, 0x01, 0x13, 0x00, 0x5F, 0x21, 0x00, 0xF7,
+                ]);
+            } else {
+                led_log.lock().unwrap().push(bytes.to_vec());
+            }
+            Ok(())
+        }));
+
+        let snapshot: lnx_client::Snapshot = serde_json::from_value(serde_json::json!({
+            "sequence": 1, "protocol_version": 1, "server_epoch": "test", "session_id": "session",
+            "gears": [{
+                "gear_id": "nanokontrol", "profile_id": "nanokontrol", "name": "nanoKONTROL2",
+                "present": true, "assignment": {"client_id": "vp", "revision": 1, "expected": true},
+                "phase": "active", "lease": {"session_id": "session", "token": "t1"},
+                "controls": [],
+                "native_ports": {
+                    "inputs": ["Lnx/vp/t1/1 | nanoKONTROL2 SLIDER/KNOB"],
+                    "outputs": ["Lnx/vp/t1/2 | nanoKONTROL2 CTRL"]
+                }
+            }]
+        }))
+        .unwrap();
+        registry.apply_midi_snapshot(Some(snapshot)).await;
+        registry
+            .apply_feedback(&crate::daemon::protocol::FleetFeedback {
+                active_lane: Some("vp/lane/lead".into()),
+                ..Default::default()
+            })
+            .await;
+
+        let shared = Arc::new(RwLock::new(registry));
+        led_messages.lock().unwrap().clear();
+
+        let resp = run_nanokontrol_sysex(
+            &shared,
+            &serde_json::json!({"op": "led_mode", "mode": "external"}),
+        )
+        .await
+        .expect("led_mode external succeeds via LNX");
+        assert_eq!(resp["changed"], true);
+        assert_eq!(resp["current"], "external");
+        assert_eq!(mock_scene.lock().unwrap()[2], 1);
+
+        // 変更直後に reconciler リセット + 全 8 本の S ボタン LED が即座に再投影される
+        let leds = led_messages.lock().unwrap().clone();
+        assert_eq!(leds.len(), 8);
+        assert_eq!(leds[0], vec![0xB0, 32, 127]);
+
+        // 並行した 2 回の SysEx 呼び出し（internal へ変更 + status 読み出し）が
+        // 古い broadcast 応答を誤読せず直列に完了すること（Santa Round 2 回帰）
+        let p1 = serde_json::json!({"op": "led_mode", "mode": "internal"});
+        let p2 = serde_json::json!({"op": "status"});
+        let (r1, r2) = tokio::join!(
+            run_nanokontrol_sysex(&shared, &p1),
+            run_nanokontrol_sysex(&shared, &p2)
+        );
+        let r1 = r1.expect("concurrent led_mode internal succeeds");
+        let r2 = r2.expect("concurrent status succeeds");
+        assert_eq!(r1["current"], "internal");
+        assert_eq!(mock_scene.lock().unwrap()[2], 0);
+        // どちらが先に lock を取っても、もう一方はフレッシュな応答を受け取る
+        assert!(
+            r2["led_mode"] == "internal" || r2["led_mode"] == "external",
+            "status must decode a valid fresh scene dump: {r2}"
+        );
+        let final_status = run_nanokontrol_sysex(&shared, &serde_json::json!({"op": "status"}))
+            .await
+            .expect("final status succeeds");
+        assert_eq!(final_status["led_mode"], "internal");
+
+        shared.write().await.release_fleet().await;
+    }
+
+    #[tokio::test]
+    async fn script_led_projection_retries_after_transient_output_port_failure() {
+        let scripts_dir = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            state_dir.path().join("midi-pins.json"),
+            serde_json::json!({
+                "slots": [{"path": "/repos/vp", "address": "vp/lane/lead"}, null, null, null, null, null, null, null],
+                "colors": ["#44c2b5", "#639af5", "#b78aee", "#f0b45a", "#c4d655", "#ef7b72", "#6fcf7e", "#e47ac9"],
+                "dimGain": 0.25
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let allow_output = Arc::new(AtomicBool::new(false));
+        let allow_ref = Arc::clone(&allow_output);
+        let delivered: Arc<std::sync::Mutex<Vec<Vec<u8>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let delivered_ref = Arc::clone(&delivered);
+
+        let mut registry = DeviceRegistry::with_dirs(
+            Arc::new(EventBus::new()),
+            scripts_dir.path().to_path_buf(),
+            state_dir.path().to_path_buf(),
+        );
+        registry.midi_enabled.store(true, Ordering::Relaxed);
+        registry.listener_deps.opener = appearing_opener(1).0;
+        registry.output_override = Some(Arc::new(move |_port, bytes| {
+            if !allow_ref.load(Ordering::SeqCst) {
+                return Err("CoreMIDI 仮想出力ポート未出現".into());
+            }
+            delivered_ref.lock().unwrap().push(bytes.to_vec());
+            Ok(())
+        }));
+
+        let snapshot: lnx_client::Snapshot = serde_json::from_value(serde_json::json!({
+            "sequence": 1, "protocol_version": 1, "server_epoch": "test", "session_id": "session",
+            "gears": [{
+                "gear_id": "nanokontrol", "profile_id": "nanokontrol", "name": "nanoKONTROL2",
+                "present": true, "assignment": {"client_id": "vp", "revision": 1, "expected": true},
+                "phase": "active", "lease": {"session_id": "session", "token": "t1"},
+                "controls": [],
+                "native_ports": {
+                    "inputs": ["Lnx/vp/t1/1 | nanoKONTROL2 SLIDER/KNOB"],
+                    "outputs": ["Lnx/vp/t1/2 | nanoKONTROL2 CTRL"]
+                }
+            }]
+        }))
+        .unwrap();
+        // 初回 projection は出力ポート未出現で失敗する
+        registry.apply_midi_snapshot(Some(snapshot)).await;
+        registry
+            .apply_feedback(&crate::daemon::protocol::FleetFeedback {
+                active_lane: Some("vp/lane/lead".into()),
+                ..Default::default()
+            })
+            .await;
+        assert!(delivered.lock().unwrap().is_empty());
+
+        // 仮想出力ポート出現後の次回 tick で全 8 本が確実に投影される（取りこぼさない）
+        allow_output.store(true, Ordering::SeqCst);
+        registry.project_script_leds().await;
+        let out = delivered.lock().unwrap().clone();
+        assert_eq!(out.len(), 8);
+        assert_eq!(out[0], vec![0xB0, 32, 127]);
+
+        registry.release_fleet().await;
+    }
+
+    #[tokio::test]
+    async fn live_listener_switches_between_legacy_and_script_on_file_add_and_remove() {
+        let scripts_dir = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(16);
+        let in_rx = Arc::new(std::sync::Mutex::new(Some(in_rx)));
+
+        let mut registry = DeviceRegistry::with_dirs(
+            Arc::new(EventBus::new()),
+            scripts_dir.path().to_path_buf(),
+            state_dir.path().to_path_buf(),
+        );
+        registry.midi_enabled.store(true, Ordering::Relaxed);
+        registry.listener_deps.opener = Arc::new(move |_| {
+            let rx = in_rx.lock().unwrap().take().expect("single open");
+            Ok(OpenedInput {
+                _conn: Box::new(()),
+                rx,
+            })
+        });
+
+        let mut control_events = crate::capability::eventbus::FilteredSubscription::new(
+            registry
+                .event_bus
+                .subscribe("lpd8-legacy", "devices.control_event")
+                .await,
+        );
+        let mut script_events = crate::capability::eventbus::FilteredSubscription::new(
+            registry
+                .event_bus
+                .subscribe("lpd8-script", "devices.script_action")
+                .await,
+        );
+
+        let snapshot: lnx_client::Snapshot = serde_json::from_value(serde_json::json!({
+            "sequence": 1, "protocol_version": 1, "server_epoch": "test", "session_id": "session",
+            "gears": [{
+                "gear_id": "lpd8", "profile_id": "lpd8", "name": "LPD8 mk2",
+                "present": true, "assignment": {"client_id": "vp", "revision": 1, "expected": true},
+                "phase": "active", "lease": {"session_id": "session", "token": "l1"},
+                "controls": [],
+                "native_ports": {
+                    "inputs": ["Lnx/vp/l1/1 | LPD8 mk2"],
+                    "outputs": []
+                }
+            }]
+        }))
+        .unwrap();
+        registry.apply_midi_snapshot(Some(snapshot)).await;
+
+        // 1. .luau 未配置 → レガシー Lpd8Input が control_event を出す
+        in_tx.send(vec![0x90, 36, 100]).await.unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(1), control_events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev.event_type, "devices.control_event");
+
+        // 2. lease 中に lpd8.luau を配置 → 再接続なしで script_action へ切り替わる
+        let script_path = scripts_dir.path().join("lpd8.luau");
+        std::fs::write(
+            &script_path,
+            "function on_midi(msg, state, act)\n  if msg.kind == 'note_on' then act:select_pin(5) end\nend\n",
+        )
+        .unwrap();
+        in_tx.send(vec![0x90, 36, 100]).await.unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(1), script_events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ev.payload["action"],
+            serde_json::json!({"type": "select_pin", "slot": 5})
+        );
+
+        // 3. lpd8.luau を削除 → 再接続なしでレガシー control_event へ戻る
+        std::fs::remove_file(&script_path).unwrap();
+        in_tx.send(vec![0x90, 36, 100]).await.unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(1), control_events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev.event_type, "devices.control_event");
+
+        registry.release_fleet().await;
     }
 
     #[test]
@@ -1389,16 +2606,27 @@ mod tests {
         let mut access = crate::midi_access::MidiAccess::default();
         access.replace(vec![crate::midi_access::OwnedPorts {
             device_id: "lpd8".into(),
+            profile_id: "lpd8".into(),
             lease: "a".into(),
             inputs: vec![native.into()],
             outputs: vec![],
         }]);
+        let (sysex_tx, _) = tokio::sync::broadcast::channel(16);
         ListenerDeps {
             listeners: Arc::new(RwLock::new(HashMap::new())),
             devices: Arc::new(RwLock::new(HashMap::new())),
             event_bus: Arc::new(EventBus::new()),
             midi_enabled: Arc::new(AtomicBool::new(true)),
             access: Arc::new(std::sync::RwLock::new(access)),
+            script_host: Arc::new(std::sync::Mutex::new(vp_midi_script::MidiScriptHost::new(
+                std::env::temp_dir().join("vp-midi-script-test-empty"),
+            ))),
+            script_ui_state: Arc::new(std::sync::RwLock::new(ScriptUiState::default())),
+            pins_cache: Arc::new(std::sync::Mutex::new(MidiPinsCache::new(
+                &std::env::temp_dir().join("vp-midi-script-test-empty"),
+            ))),
+            lane_registry: Arc::new(std::sync::RwLock::new(None)),
+            sysex_tx,
             opener,
             // 実時間で回すので短く（形は本番と同じ: 倍々 → 上限 → 断念）
             retry: RetryPolicy {
@@ -1731,6 +2959,7 @@ mod tests {
             .unwrap()
             .replace(vec![crate::midi_access::OwnedPorts {
                 device_id: "lpd8".into(),
+                profile_id: "lpd8".into(),
                 lease: "b".into(),
                 inputs: vec!["Lnx/vp/b:2/43 | LPD8 mk2".into()],
                 outputs: vec![],
@@ -1861,6 +3090,7 @@ mod midi_handoff_tests {
                 .into_iter()
                 .map(|id| OwnedPorts {
                     device_id: id.into(),
+                    profile_id: id.into(),
                     lease: id.into(),
                     inputs: vec![port(id)],
                     outputs: vec![],
@@ -1974,6 +3204,7 @@ mod roto_midi_tests {
             .unwrap()
             .replace(vec![crate::midi_access::OwnedPorts {
                 device_id: "roto".into(),
+                profile_id: "roto".into(),
                 lease: "test".into(),
                 inputs: vec![native.into()],
                 outputs: vec![],
@@ -2030,6 +3261,7 @@ mod roto_lifetime_tests {
             .unwrap()
             .replace(vec![OwnedPorts {
                 device_id: "roto".into(),
+                profile_id: "roto".into(),
                 lease: "old".into(),
                 inputs: vec![name.into()],
                 outputs: vec![],

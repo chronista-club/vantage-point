@@ -154,6 +154,35 @@ describe('settings in the main area', () => {
     clickDom(win.document.querySelector<HTMLElement>('.vp-settings-toggle')!)
     expect(win.sent.at(-1)).toEqual({ t: 'settings:save', developer_mode: true })
   })
+  it('offers claude/codex/agy/grok as default agents, resets default_model on save, and omits the model selector', () => {
+    const win = fixture()
+    callDom(win, () => win.vpSettings.open())
+    callDom(win, () => win.vpSettings.handleResult({ ...snapshot, defaultAgent: 'claude', defaultModel: 'opus', defaultAgentTakesModel: true }))
+    const row = win.document.querySelector('[data-setting="default-agent"]')!
+    const selects = Array.from(row.querySelectorAll('select'))
+    expect(selects).toHaveLength(1)
+    const agentSelect = selects[0] as unknown as HTMLInputElement
+    expect(agentSelect.id).toBe('vp-set-agent')
+    expect(Array.from(selects[0].querySelectorAll('option')).map(o => o.getAttribute('value'))).toEqual(['', 'claude', 'codex', 'agy', 'grok'])
+    expect(row.textContent).not.toContain('側で選択')
+    expect(row.textContent).not.toContain('engine 既定')
+
+    agentSelect.value = 'agy'
+    dispatchDom(agentSelect, new win.Event('change', { bubbles: true }))
+    expect(win.sent.at(-1)).toEqual({ t: 'settings:save', default_agent: 'agy', default_model: '' })
+
+    agentSelect.value = 'grok'
+    dispatchDom(agentSelect, new win.Event('change', { bubbles: true }))
+    expect(win.sent.at(-1)).toEqual({ t: 'settings:save', default_agent: 'grok', default_model: '' })
+
+    callDom(win, () => win.vpSettings.handleResult({ ...snapshot, defaultAgent: 'grok', defaultModel: '', defaultAgentTakesModel: false }))
+    expect(row.querySelectorAll('select')).toHaveLength(1)
+    expect(row.textContent).not.toContain('側で選択')
+
+    agentSelect.value = ''
+    dispatchDom(agentSelect, new win.Event('change', { bubbles: true }))
+    expect(win.sent.at(-1)).toEqual({ t: 'settings:save', default_agent: '', default_model: '' })
+  })
   it('restores inert state for new panes and cleans up on unmount', async () => {
     const win = fixture()
     callDom(win, () => win.vpSettings.open())

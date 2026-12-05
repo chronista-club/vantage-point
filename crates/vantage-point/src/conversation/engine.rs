@@ -128,6 +128,20 @@ impl EngineKind {
         )
     }
 
+    /// TUI（PtySlot 上の対話エージェント CLI）を持つ engine か。
+    ///
+    /// `Vpcode` は gui 専用（TUI slot では素の login shell に倒れる）であり、
+    /// `EngineKind::from_agent(_) == None`（`"shell"` や未知名）も素の login shell のため、
+    /// wire `lane_nudge`（PtySlot へのテキスト + Enter 注入）の対象にしてはならない。
+    pub fn tui_agent_capable(self) -> bool {
+        match self {
+            Self::Claude | Self::Codex | Self::Grok | Self::OpenCode | Self::Agy | Self::Muse => {
+                true
+            }
+            Self::Vpcode => false,
+        }
+    }
+
     /// user の投入に**画像**を混ぜられるか（chat 入力欄への貼り付け）。
     ///
     /// Claude は `-p --input-format stream-json` の user message に content 配列を渡す。
@@ -691,5 +705,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["manual", "auto"],
         );
+        // TUI 対話エージェントを持つのは Vpcode 以外の 6 engine のみ（Vpcode は Chat 専用）。
+        for k in EngineKind::ALL {
+            assert_eq!(k.tui_agent_capable(), k != EngineKind::Vpcode);
+        }
     }
 }

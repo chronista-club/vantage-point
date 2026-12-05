@@ -111,15 +111,15 @@ pub struct WireMessage {
 }
 
 impl WireMessage {
-    /// 新規 thread の root message を構築 (`prev = None`)
+    /// lead / sub lane の `@` 付き alias 綴りを正規形へ畳む（調査 = creo mem_1CeXGzBGyzaPXAjTUwZpBK）。
     ///
-    /// `local_seq` は 0 で構築し、 [`WiremsgStore::insert_message`] が INSERT 時に採番する。
-    /// lead lane の alias 綴りを bare 形へ畳む（調査 = creo mem_1CeXGzBGyzaPXAjTUwZpBK）。
-    ///
-    /// `agent@<repo>/lead`（+ 旧世代の予約名 `main` / `root` / `conductor`）→ `agent@<repo>`。
-    /// 予約名は 3 度改名されており（`conductor` → `root` → `main` → `lead`）、4 世代とも
-    /// sub lane 名として **作成禁止**（`validate_sub_name`）— つまりこの suffix は実 sub を
-    /// 指し得ないので、無条件に畳んで安全。実 sub（例 `/sampler`）は不変。
+    /// - 2 分節 `agent@<repo>/lead`（+ 旧世代の予約名 `main` / `root` / `conductor`）→ `agent@<repo>`。
+    ///   予約名は 4 世代とも sub lane 名として **作成禁止**（`validate_sub_name`）なので実 sub と衝突しない。
+    ///   実 sub（例 `agent@<repo>/sampler` や `agent@<repo>/lane`）は不変。
+    /// - 3 分節 `agent@<repo>/{lane|sub|wing}/<name>` は予約名なら `agent@<repo>`、それ以外なら `agent@<repo>/<name>` へ畳む。
+    /// - 4 分節 federation 形（例 `agent@<host>/<repo>/lane/lead`）は末尾が予約名のとき `<actor>@<host>/<repo>` へ畳む。
+    /// - `@` を含まない文字列（`foo/lead`、bare `<repo>` 等）は write 境界では不変とし、
+    ///   照会境界の [`canonicalize_query_agent`](Self::canonicalize_query_agent) / [`wire_addr_aliases`](Self::wire_addr_aliases) で統合する。
     ///
     /// ## なぜ store 境界か（memory `normalize-at-module-boundary`）
     ///
@@ -127,37 +127,178 @@ impl WireMessage {
     /// pending）。入口（daemon/wire_ops.rs）だけで畳むと、`expand_reply_recipients` が
     /// **既存 row の alias 入り to を継いで新 row に増殖させる**経路が残る。全 public API の
     /// 冒頭で畳めば、dispatch_wire も relay inbound も reply 展開も全部この内側になる。
-    ///
-    /// 綴りが 2 つ生まれた経緯: MCP 自己 identity / CLI hook は bare 一本だが、
-    /// federation 宛先規約（`vp wire send --node`）が `/main` 付きを使い、relay inbound が
-    /// envelope を素通ししていた。生文字列一致の照合と組み合わさって「ack しても
-    /// 再掲示が止まらない」（2026-09-02 creo-ui session、24h で数十回）を起こした。
     pub(crate) fn normalize_wire_addr(addr: &str) -> String {
-        // 現行 = ROOT_LANE_NAME ("lead")。旧世代（LEGACY_ROOT_LANE_NAMES = conductor / root / main）
-        // も畳む — 古い doc 例や他 node の旧 binary から届く綴りを弾かないため（federation は
-        // version 混在が常態）。⚠️ 手書きの一覧にしない — #1191 の rename で `main` が漏れた。
         fn is_lead_alias(lane: &str) -> bool {
             lane == vp_paths::ROOT_LANE_NAME || vp_paths::LEGACY_ROOT_LANE_NAMES.contains(&lane)
         }
-        if let Some((base, lane)) = addr.rsplit_once('/') {
-            // `@` を含む base だけが `agent@<repo>` 形。含まない場合（bare "agent" や
-            // 形式外）は wire address ではないので触らない（fail-safe）。
-            if base.contains('@') && is_lead_alias(lane) {
-                return base.to_string();
-            }
+        fn is_lane_segment(seg: &str) -> bool {
+            matches!(seg, "lane" | "sub" | "wing")
         }
-        addr.to_string()
+        fn normalize_once(trimmed: &str) -> String {
+            // `@` の無いもの、および内部空白を含む形式外文字列は write 境界では触らない
+            // （`normalize_wire_addr_folds_only_reserved_aliases` と冪等性の不変条件）。
+            // 非 `@` の `<repo>` / `<repo>/lane/lead` 等は読み出し境界の `canonicalize_query_agent` / `wire_addr_aliases` が統合する。
+            if !trimmed.contains('@') || trimmed.chars().any(char::is_whitespace) {
+                return trimmed.to_string();
+            }
+            if let Some(rest) = trimmed.strip_prefix("agent@") {
+                let parts: Vec<&str> = rest.split('/').collect();
+                return match parts.as_slice() {
+                    [repo] if !repo.is_empty() => format!("agent@{repo}"),
+                    [repo, lane] if !repo.is_empty() && !lane.is_empty() => {
+                        if is_lead_alias(lane) {
+                            format!("agent@{repo}")
+                        } else {
+                            format!("agent@{repo}/{lane}")
+                        }
+                    }
+                    [repo, seg, lane]
+                        if !repo.is_empty() && is_lane_segment(seg) && !lane.is_empty() =>
+                    {
+                        if is_lead_alias(lane) {
+                            format!("agent@{repo}")
+                        } else {
+                            format!("agent@{repo}/{lane}")
+                        }
+                    }
+                    _ => {
+                        if let Some((base, lane)) = trimmed.rsplit_once('/')
+                            && is_lead_alias(lane)
+                        {
+                            let candidate = base
+                                .rsplit_once('/')
+                                .filter(|(b, seg)| b.contains('@') && is_lane_segment(seg))
+                                .map(|(b, _)| b)
+                                .unwrap_or(base);
+                            if normalize_once(candidate) == candidate {
+                                return candidate.to_string();
+                            }
+                        }
+                        trimmed.to_string()
+                    }
+                };
+            }
+            if let Some((base, lane)) = trimmed.rsplit_once('/')
+                && base.contains('@')
+                && is_lead_alias(lane)
+            {
+                let candidate = base
+                    .rsplit_once('/')
+                    .filter(|(b, seg)| b.contains('@') && is_lane_segment(seg))
+                    .map(|(b, _)| b)
+                    .unwrap_or(base);
+                if normalize_once(candidate) == candidate {
+                    return candidate.to_string();
+                }
+            }
+            trimmed.to_string()
+        }
+        normalize_once(addr.trim())
     }
 
+    /// 受信・在庫照会・参加者照合用の agent 名正規化:
+    /// bare `<repo>` や `<repo>/{lane|sub|wing}/<name>` / `<repo>/<name>` も canonical な `agent@...` に解決する。
+    /// （送信元の `"vp-cli"` や自己参照トークン `"agent"`、非 agent アクター `"bob@vp"` 等は誤変換しない）
+    pub(crate) fn canonicalize_query_agent(addr: &str) -> String {
+        fn is_lead_alias(lane: &str) -> bool {
+            lane == vp_paths::ROOT_LANE_NAME || vp_paths::LEGACY_ROOT_LANE_NAMES.contains(&lane)
+        }
+        fn is_lane_segment(seg: &str) -> bool {
+            matches!(seg, "lane" | "sub" | "wing")
+        }
+        let norm = Self::normalize_wire_addr(addr);
+        if norm.is_empty()
+            || norm == "agent"
+            || norm == "vp-cli"
+            || norm.contains('@')
+            || norm.contains(':')
+            || norm.chars().any(char::is_whitespace)
+            || norm.starts_with('/')
+            || norm.ends_with('/')
+            || norm.contains("//")
+        {
+            return norm;
+        }
+        let parts: Vec<&str> = norm.split('/').collect();
+        match parts.as_slice() {
+            [repo] if !repo.is_empty() => format!("agent@{repo}"),
+            [repo, lane] if !repo.is_empty() && !lane.is_empty() => {
+                if is_lead_alias(lane) {
+                    format!("agent@{repo}")
+                } else {
+                    format!("agent@{repo}/{lane}")
+                }
+            }
+            [repo, seg, lane] if !repo.is_empty() && is_lane_segment(seg) && !lane.is_empty() => {
+                if is_lead_alias(lane) {
+                    format!("agent@{repo}")
+                } else {
+                    format!("agent@{repo}/{lane}")
+                }
+            }
+            _ => norm,
+        }
+    }
+
+    /// 自 lane が受け取るべき全エイリアス集合 `(canonical, aliases)` を返す。
+    ///
+    /// 既に DB に保存済みの未正規化宛先（bare `<repo>`, `<repo>/lane/lead`, `agent@<repo>/lane/lead` 等）も
+    /// 1 回の `wire_recv` / `wire_inbox` で漏れなく拾い、cursor・ack は `canonical` 1 本で管理する。
+    /// 各要素 `x ∈ aliases` は `canonicalize_query_agent(x) == canonical` の同値類を成し、
+    /// 他 repo や実在しうる sublane（`"lane"` 等）とは一切交差しない。
+    pub(crate) fn wire_addr_aliases(addr: &str) -> (String, Vec<String>) {
+        let canonical = Self::canonicalize_query_agent(addr);
+        let mut set = std::collections::BTreeSet::new();
+        set.insert(canonical.clone());
+        let mut push_cand = |cand: String| {
+            if Self::canonicalize_query_agent(&cand) == canonical {
+                set.insert(cand);
+            }
+        };
+        if let Some(rest) = canonical.strip_prefix("agent@") {
+            let parts: Vec<&str> = rest.split('/').collect();
+            match parts.as_slice() {
+                [repo] if !repo.is_empty() => {
+                    push_cand((*repo).to_string());
+                    for root_name in std::iter::once(vp_paths::ROOT_LANE_NAME)
+                        .chain(vp_paths::LEGACY_ROOT_LANE_NAMES.iter().copied())
+                    {
+                        push_cand(format!("{repo}/{root_name}"));
+                        push_cand(format!("agent@{repo}/{root_name}"));
+                        for seg in ["lane", "sub", "wing"] {
+                            push_cand(format!("{repo}/{seg}/{root_name}"));
+                            push_cand(format!("agent@{repo}/{seg}/{root_name}"));
+                        }
+                    }
+                }
+                [repo, sub] if !repo.is_empty() && !sub.is_empty() => {
+                    push_cand(format!("{repo}/{sub}"));
+                    for seg in ["lane", "sub", "wing"] {
+                        push_cand(format!("{repo}/{seg}/{sub}"));
+                        push_cand(format!("agent@{repo}/{seg}/{sub}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        (canonical, set.into_iter().collect())
+    }
+
+    /// 新規 thread の root message を構築 (`prev = None`)
+    ///
+    /// `local_seq` は 0 で構築し、 [`WiremsgStore::insert_message`] が INSERT 時に採番する。
+    /// 同一 canonical lane を指す重複宛先と送信者自身（別名含む）は除外する。
     pub fn new_root(from: impl Into<String>, to: Vec<String>, body: serde_json::Value) -> Self {
-        // alias 畳み後に同一 agent が 2 回並びうる（["agent@x", "agent@x/lead"]）ので
-        // 順序保持で dedup する（to の順序は表示に使われる）。
         let from = Self::normalize_wire_addr(&from.into());
+        let from_canon = Self::canonicalize_query_agent(&from);
         let mut seen = std::collections::HashSet::new();
         let to: Vec<String> = to
             .iter()
             .map(|a| Self::normalize_wire_addr(a))
-            .filter(|a| seen.insert(a.clone()))
+            .filter(|a| {
+                let canon = Self::canonicalize_query_agent(a);
+                canon != from_canon && seen.insert(canon)
+            })
             .collect();
         Self {
             id: new_message_id(),
@@ -180,13 +321,16 @@ impl WireMessage {
         body: serde_json::Value,
         prev_id: impl Into<String>,
     ) -> Self {
-        // new_root と同じ不変条件: store に入る row の address は常に正規化済み。
         let from = Self::normalize_wire_addr(&from.into());
+        let from_canon = Self::canonicalize_query_agent(&from);
         let mut seen = std::collections::HashSet::new();
         let to: Vec<String> = to
             .iter()
             .map(|a| Self::normalize_wire_addr(a))
-            .filter(|a| seen.insert(a.clone()))
+            .filter(|a| {
+                let canon = Self::canonicalize_query_agent(a);
+                canon != from_canon && seen.insert(canon)
+            })
             .collect();
         Self {
             id: new_message_id(),
@@ -350,28 +494,28 @@ impl WiremsgStore {
         use std::collections::BTreeSet;
 
         // prev の参加者 (from ∪ to) を継ぐ
-        // ⚠️ **正規化済み空間で set 演算する**。既存 row（正規化導入前に保存された分）の
-        // to には alias 綴りが残っており、素通しで継ぐと ①新 row に alias が増殖し
-        // ②下の remove(from)（bare）が alias と不一致で送信者が to に残る
-        // （= 自分の返信で自分が nudge される、実例 01a04e19）。
+        // ⚠️ **canonical query 空間で set 演算する**。既存 row や非 `@` 宛先（`<repo>`, `<repo>/lane/lead`,
+        // `<repo>/lane/<sub>`）を素通しで継ぐと ①新 row に alias が増殖し ②下の remove(from) / remove(left) が
+        // alias と不一致で送信者や離脱済 sublane が `reply.to` に残留する
+        // （= 自分の返信で自分が未読・inbound 扱いになり nudge される）。
         let mut set: BTreeSet<String> = BTreeSet::new();
-        set.insert(WireMessage::normalize_wire_addr(&prev_msg.from));
+        set.insert(WireMessage::canonicalize_query_agent(&prev_msg.from));
         for t in &prev_msg.to {
-            set.insert(WireMessage::normalize_wire_addr(t));
+            set.insert(WireMessage::canonicalize_query_agent(t));
         }
         // caller 指定 (新規参加者追加用) を union
         for e in extra {
-            set.insert(WireMessage::normalize_wire_addr(e));
+            set.insert(WireMessage::canonicalize_query_agent(e));
         }
         // left の agent を除外 (thread root id を walk して引く)。
         // left 強制は send 側の責務 (R1) — recv 側 filter は廃止。
         let root_id = self.walk_to_root(&prev_msg.id).await?;
         let left = self.left_agents(&root_id).await?;
         for l in &left {
-            set.remove(&WireMessage::normalize_wire_addr(l));
+            set.remove(&WireMessage::canonicalize_query_agent(l));
         }
         // 送信者自身は to に入れない (= 自分の reply を未読で見ない)
-        set.remove(&WireMessage::normalize_wire_addr(from));
+        set.remove(&WireMessage::canonicalize_query_agent(from));
         Ok(set.into_iter().collect())
     }
 
@@ -381,9 +525,9 @@ impl WiremsgStore {
 
     /// 指定 agent の未読 message を 1 回分取得 (long-poll はしない、 caller がループ制御)
     ///
-    /// `to` ベース配送 (決定 III / R1): `wire_messages` で `agent ∈ to_addrs` AND
-    /// `local_seq > cursor` (`cursor = None` なら全件) の message を `local_seq` 昇順で
-    /// 取得する。
+    /// `to` ベース配送 (決定 III / R1): 自 lane の全エイリアス集合 `aliases` に対して
+    /// `to_addrs CONTAINSANY $aliases` AND `local_seq > cursor` (`cursor = None` なら全件) の
+    /// message を `local_seq` 昇順で取得する。
     ///
     /// R1: cursor 比較は `local_seq`。 left thread の recv 側 filter は廃止された
     /// (left 強制は `send_reply` 側 — left agent は以後の reply の `to` に入らない)。
@@ -393,31 +537,33 @@ impl WiremsgStore {
     /// **取得した最新 message の `local_seq`** に前進させること。 本メソッドは cursor を
     /// 変更しない。
     pub async fn fetch_unread(&self, agent: &str) -> Result<Vec<WireMessage>> {
-        // alias 綴り（`/main` 等）の問い合わせも同一 agent として扱う（module doc の不変条件）。
-        let agent = &WireMessage::normalize_wire_addr(agent);
+        // 自 lane の全エイリアス（`<repo>`, `agent@<repo>`, `<repo>/lane/lead` 等）を一括照会し、
+        // cursor は canonical アドレス 1 本で管理する。
+        let (canonical, aliases) = WireMessage::wire_addr_aliases(agent);
 
         // 1. agent の per-agent cursor (last_read = local_seq) を取得
-        let cursor = self.get_cursor(agent).await?;
-        // 2. agent ∈ to_addrs かつ cursor 超過の message を取得 (local_seq 昇順)
-        self.messages_to_after(agent, cursor).await
+        let cursor = self.get_cursor(&canonical).await?;
+        // 2. aliases のいずれかが to_addrs に含まれ、かつ cursor 超過の message を取得 (local_seq 昇順)
+        self.messages_to_after(&aliases, cursor).await
     }
 
     /// `wire_recv` 1 回分の store 操作: 未読取得 + per-agent cursor 前進をまとめて行う
     ///
-    /// [`fetch_unread`](Self::fetch_unread) で未読を取得し、 単一 cursor を
-    /// 「取得した最新 message の `local_seq`」 まで前進させる。
+    /// [`fetch_unread`](Self::fetch_unread) で自 lane の全エイリアス宛て未読を取得し、
+    /// canonical アドレスの単一 cursor を「取得した最新 message の `local_seq`」まで前進させる。
     /// 未読が空なら cursor は触らない。
     ///
     /// cursor を取得済 message の `local_seq` 最大値に合わせる。 `local_seq` は厳密単調
     /// なので、 同一 ms 衝突や clock skew に影響されず取りこぼさない (R1 / moody #1)。
     pub async fn recv(&self, agent: &str) -> Result<Vec<WireMessage>> {
-        let unread = self.fetch_unread(agent).await?;
+        let (canonical, _) = WireMessage::wire_addr_aliases(agent);
+        let unread = self.fetch_unread(&canonical).await?;
         if unread.is_empty() {
             return Ok(unread);
         }
         // 取得済 message の local_seq 最大値まで単一 cursor を前進
         let max = unread.iter().map(|m| m.local_seq).max().unwrap_or(0);
-        self.advance_cursor(agent, max).await?;
+        self.advance_cursor(&canonical, max).await?;
         Ok(unread)
     }
 
@@ -425,14 +571,13 @@ impl WiremsgStore {
     ///
     /// `cursor` は [`fetch_unread`](Self::fetch_unread) で取得した最新 message の
     /// `local_seq` を渡す。 既存 cursor より小さい値は無視 (= 後退させない)。
-    /// 行が無ければ作成する。
+    /// 行が無ければ canonical アドレスで作成する。
     ///
     /// R1 / moody #2: SELECT→CREATE の non-atomic race (並行 recv の二重 CREATE で
     /// unique 制約エラー) を避けるため `UPSERT` 文を使う。 `agent` 一致の 1 行を
     /// atomic に upsert する。
     pub async fn advance_cursor(&self, agent: &str, cursor: u64) -> Result<()> {
-        // alias 綴り（`/main` 等）の問い合わせも同一 agent として扱う（module doc の不変条件）。
-        let agent = &WireMessage::normalize_wire_addr(agent);
+        let agent = &WireMessage::canonicalize_query_agent(agent);
 
         let now = now_ms();
         // UPSERT ... WHERE agent = $agent: agent 一致行があれば update、 無ければ create。
@@ -460,21 +605,20 @@ impl WiremsgStore {
 
     /// 指定 agent が関与する **最新** wire message を返す (read-only、 cursor 不触り)
     ///
-    /// 「関与」 = `from_addr == agent` OR `to_addrs CONTAINS agent`。 `flow_progress` の
+    /// 「関与」 = `from_addr INSIDE $aliases` OR `to_addrs CONTAINSANY $aliases`。 `flow_progress` の
     /// 5-state FSM derive (= sub の現状態 = 最新 wmsg の `from` / `body.kind` から推論) で使う。
     /// 1 件も無ければ `None`。 local_seq DESC LIMIT 1 で取得する。
     pub async fn latest_msg_for_agent(&self, agent: &str) -> Result<Option<WireMessage>> {
-        // alias 綴り（`/main` 等）の問い合わせも同一 agent として扱う（module doc の不変条件）。
-        let agent = &WireMessage::normalize_wire_addr(agent);
+        let (_, aliases) = WireMessage::wire_addr_aliases(agent);
 
         let mut res = self
             .db
             .query(
                 "SELECT * FROM wire_messages
-                     WHERE from_addr = $agent OR to_addrs CONTAINS $agent
+                     WHERE from_addr INSIDE $aliases OR to_addrs CONTAINSANY $aliases
                      ORDER BY local_seq DESC LIMIT 1;",
             )
-            .bind(("agent", agent.to_string()))
+            .bind(("aliases", aliases))
             .await
             .map_err(|e| anyhow::anyhow!("wiremsg latest_msg_for_agent failed: {e}"))?;
         let rows: Vec<serde_json::Value> = res
@@ -488,14 +632,13 @@ impl WiremsgStore {
 
     /// 指定 agent の per-thread 未読数を derive して返す (「derive できるものは store しない」)
     ///
-    /// [`fetch_unread`](Self::fetch_unread) と同じ未読集合を thread root id で GROUP BY
-    /// した count。 thread root id は各 message の `prev` を辿った先
+    /// [`fetch_unread`](Self::fetch_unread) と同じ全エイリアス統合済みの未読集合を
+    /// thread root id で GROUP BY した count。 thread root id は各 message の `prev` を辿った先
     /// ([`walk_to_root`](Self::walk_to_root))。 未読 0 の thread は HashMap に現れない。
     pub async fn unread_count_by_thread(&self, agent: &str) -> Result<HashMap<String, u64>> {
-        // alias 綴り（`/main` 等）の問い合わせも同一 agent として扱う（module doc の不変条件）。
-        let agent = &WireMessage::normalize_wire_addr(agent);
+        let (canonical, _) = WireMessage::wire_addr_aliases(agent);
 
-        let unread = self.fetch_unread(agent).await?;
+        let unread = self.fetch_unread(&canonical).await?;
         let mut counts: HashMap<String, u64> = HashMap::new();
         for m in &unread {
             // R1: thread_id 全廃 — root id は prev を辿って得る
@@ -509,23 +652,23 @@ impl WiremsgStore {
     ///
     /// cursor (agent_cursor) とは独立。 recv で cursor が進んでも、 command category は
     /// ack されるまで delivery loop (R2-b) の再掲示対象になる。
-    /// 戻り値: 新規 ack なら `true`、 既に ack 済 (冪等) なら `false`。
+    /// 同一 lane の別エイリアスで既に ack 済みの行がある場合も冪等 `false` とし、
+    /// 新規 ack 時は canonical アドレスで記録して `true` を返す。
     /// 存在しない `message_id` は Err (typo を黙って成功させない)。
     pub async fn ack(&self, message_id: &str, agent: &str) -> Result<bool> {
-        // alias 綴り（`/main` 等）の問い合わせも同一 agent として扱う（module doc の不変条件）。
-        let agent = &WireMessage::normalize_wire_addr(agent);
+        let (canonical, aliases) = WireMessage::wire_addr_aliases(agent);
 
         // message 実在確認 (誤 id の ack を黙って成功させない)
         if self.get_message(message_id).await?.is_none() {
             anyhow::bail!("wiremsg ack: message not found: {message_id}");
         }
 
-        // 既 ack なら冪等 false
+        // 既 ack なら冪等 false (過去 alias 行での既 ack も同一 lane として扱う)
         let mut res = self
             .db
-            .query("SELECT agent FROM wire_acks WHERE message_id = $id AND agent = $agent LIMIT 1;")
+            .query("SELECT agent FROM wire_acks WHERE message_id = $id AND agent INSIDE $aliases LIMIT 1;")
             .bind(("id", message_id.to_string()))
-            .bind(("agent", agent.to_string()))
+            .bind(("aliases", aliases))
             .await
             .map_err(|e| anyhow::anyhow!("wiremsg ack select failed: {e}"))?;
         let existing: Vec<serde_json::Value> = res
@@ -542,7 +685,7 @@ impl WiremsgStore {
                  };",
             )
             .bind(("id", message_id.to_string()))
-            .bind(("agent", agent.to_string()))
+            .bind(("agent", canonical))
             .bind(("now", now_ms()))
             .await
             .map_err(|e| anyhow::anyhow!("wiremsg ack create failed: {e}"))?
@@ -564,20 +707,19 @@ impl WiremsgStore {
     ///
     /// ## なぜ `to` を書き換えないか
     ///
-    /// `to` は履歴であり、かつ [`Self::reply_recipients`] が**返信の宛先継承**に読む。
+    /// `to` は履歴であり、かつ [`Self::expand_reply_recipients`] が**返信の宛先継承**に読む。
     /// 消すと以降の返信の宛先が変わってしまう。VP は既に「参加者が減る」を
     /// `thread_participant` の sparse 例外表で表しているので、その語彙に乗せる
     /// （= message は不変、除外は別表。証跡も残る）。
     pub async fn leave_all_threads(&self, agent: &str) -> Result<usize> {
-        // alias 綴り（`/main` 等）の問い合わせも同一 agent として扱う（module doc の不変条件）。
-        let agent = &WireMessage::normalize_wire_addr(agent);
+        let (canonical, aliases) = WireMessage::wire_addr_aliases(agent);
 
-        // 当該 agent が受信者に含まれる message の thread root を集める。
+        // 当該 agent（別名綴り含む）が受信者に含まれる message の thread root を集める。
         // root は `prev` を辿った先なので、message ごとに walk して重複を畳む。
         let mut res = self
             .db
-            .query("SELECT id FROM wire_messages WHERE $agent IN to_addrs;")
-            .bind(("agent", agent.to_string()))
+            .query("SELECT id FROM wire_messages WHERE to_addrs CONTAINSANY $aliases;")
+            .bind(("aliases", aliases.clone()))
             .await
             .map_err(|e| anyhow::anyhow!("wiremsg leave_all_threads select failed: {e}"))?;
         let rows: Vec<serde_json::Value> = res
@@ -598,9 +740,9 @@ impl WiremsgStore {
 
         let mut left = 0usize;
         for root in &roots {
-            // 既に例外行がある（muted / left）thread は触らない。mute を left に
+            // 既に例外行がある（muted / left、過去 alias 行含む）thread は触らない。mute を left に
             // 格上げしないのは、mute が **user の意思**表示だから（削除は agent 側の事情）。
-            let existing = self.participant_status(root, agent).await?;
+            let existing = self.participant_status(root, &aliases).await?;
             if existing.is_some() {
                 continue;
             }
@@ -611,7 +753,7 @@ impl WiremsgStore {
                      };",
                 )
                 .bind(("thread", root.clone()))
-                .bind(("agent", agent.to_string()))
+                .bind(("agent", canonical.clone()))
                 .bind(("now", now_ms()))
                 .await
                 .map_err(|e| anyhow::anyhow!("wiremsg leave create failed: {e}"))?
@@ -622,20 +764,20 @@ impl WiremsgStore {
         Ok(left)
     }
 
-    /// thread × agent の例外行の status を引く（無ければ `None` = active）。
+    /// thread × agent（全エイリアス集合）の例外行の status を引く（無ければ `None` = active）。
     async fn participant_status(
         &self,
         thread: &str,
-        agent: &str,
+        aliases: &[String],
     ) -> Result<Option<ParticipantStatus>> {
         let mut res = self
             .db
             .query(
                 "SELECT status FROM thread_participant
-                     WHERE thread = $thread AND agent = $agent LIMIT 1;",
+                     WHERE thread = $thread AND agent INSIDE $aliases LIMIT 1;",
             )
             .bind(("thread", thread.to_string()))
-            .bind(("agent", agent.to_string()))
+            .bind(("aliases", aliases.to_vec()))
             .await
             .map_err(|e| anyhow::anyhow!("wiremsg participant_status failed: {e}"))?;
         let rows: Vec<serde_json::Value> = res
@@ -667,44 +809,40 @@ impl WiremsgStore {
 
     /// agent が関与する直近 message を返す (read-only、cursor 不触り — GUI inbox 表示用、doc 34 §4 V1)
     ///
-    /// 対象 = `agent ∈ to_addrs OR from_addr = agent`(送受信両方 — inbox は会話面なので自分の
+    /// 対象 = `to_addrs CONTAINSANY $aliases OR from_addr INSIDE $aliases`(送受信両方 — inbox は会話面なので自分の
     /// 送信も文脈として並べる)。`local_seq` 降順(新しい順)で最大 `limit` 件。
     ///
     /// **cursor を一切動かさない**のが wire_recv との決定的な違い: GUI が覗いても lane の claude
     /// の未読は減らない(per-agent 単一 cursor の横取り禁止 = V1 の必須制約)。
     /// `limit` は呼び手(route 層)で clamp 済みの前提だが、 injection 面では u64 の直埋めのみ。
     pub async fn history_for_agent(&self, agent: &str, limit: u64) -> Result<Vec<WireMessage>> {
-        // alias 綴り（`/main` 等）の問い合わせも同一 agent として扱う（module doc の不変条件）。
-        let agent = &WireMessage::normalize_wire_addr(agent);
+        let (_, aliases) = WireMessage::wire_addr_aliases(agent);
 
         // LIMIT は bind でなく整数直埋め (SurrealDB の LIMIT は bind 変数を受けないため。
         // u64 なので injection 面は無い)。
         let query = format!(
             "SELECT * FROM wire_messages
-                 WHERE to_addrs CONTAINS $agent OR from_addr = $agent
+                 WHERE to_addrs CONTAINSANY $aliases OR from_addr INSIDE $aliases
                  ORDER BY local_seq DESC LIMIT {limit};"
         );
         let mut res = self
             .db
             .query(query)
-            .bind(("agent", agent.to_string()))
+            .bind(("aliases", aliases))
             .await
             .map_err(|e| anyhow::anyhow!("wiremsg history_for_agent failed: {e}"))?;
-        // row は from_addr / to_addrs 列名なので直接 deserialize せず row_to_message で変換
-        // (latest_msg_for_agent と同じ作法)。
         let rows: Vec<serde_json::Value> = res
             .take(0)
             .map_err(|e| anyhow::anyhow!("wiremsg history_for_agent take failed: {e}"))?;
         rows.iter().map(Self::row_to_message).collect()
     }
 
-    /// `ids` のうち agent が ack 済の message id 群を返す (read-only、history の ack badge 用)
+    /// `ids` のうち agent（全エイリアス集合）が ack 済の message id 群を重複なく返す (read-only、history の ack badge 用)
     ///
     /// [`acks_for`](Self::acks_for) の agent 側からの逆引き。 1 query で済ませる
     /// (history 1 回分 = 高々 limit 件なので INSIDE の線形照合で十分)。
     pub async fn acked_ids_for_agent(&self, agent: &str, ids: &[String]) -> Result<Vec<String>> {
-        // alias 綴り（`/main` 等）の問い合わせも同一 agent として扱う（module doc の不変条件）。
-        let agent = &WireMessage::normalize_wire_addr(agent);
+        let (_, aliases) = WireMessage::wire_addr_aliases(agent);
 
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -713,29 +851,31 @@ impl WiremsgStore {
             .db
             .query(
                 "SELECT message_id FROM wire_acks
-                     WHERE agent = $agent AND message_id INSIDE $ids;",
+                     WHERE agent INSIDE $aliases AND message_id INSIDE $ids;",
             )
-            .bind(("agent", agent.to_string()))
+            .bind(("aliases", aliases))
             .bind(("ids", ids.to_vec()))
             .await
             .map_err(|e| anyhow::anyhow!("wiremsg acked_ids_for_agent failed: {e}"))?;
         let rows: Vec<serde_json::Value> = res
             .take(0)
             .map_err(|e| anyhow::anyhow!("wiremsg acked_ids_for_agent take failed: {e}"))?;
-        Ok(rows
+        let unique: std::collections::BTreeSet<String> = rows
             .iter()
             .filter_map(|r| {
                 r.get("message_id")
                     .and_then(|v| v.as_str())
                     .map(String::from)
             })
-            .collect())
+            .collect();
+        Ok(unique.into_iter().collect())
     }
 
     /// 未 ack の command category message を pending 受信者付きで返す (R2-b delivery loop 用)
     ///
     /// 戻り値: `(message, pending_agents)` の Vec (local_seq 昇順)。 pending = `to` から
-    /// ack 済 agent と送信者自身を除いた残り。 全員 ack 済の message は載らない。
+    /// ack 済 agent・離脱済 agent・送信者自身を canonical 空間で除き順序保持 dedup した残り。
+    /// 全員 ack 済の message は載らない。
     /// cursor (agent_cursor) とは独立 — recv 済でも ack されるまで載り続ける (決定 D3)。
     ///
     /// 注: `body.category` には index が無く、 ack 照合も message ごとに `acks_for` を
@@ -765,20 +905,39 @@ impl WiremsgStore {
         let mut out = Vec::new();
         for row in &rows {
             let msg = Self::row_to_message(row)?;
-            let acked = self.acks_for(&msg.id).await?;
+            let from_canon = WireMessage::canonicalize_query_agent(&msg.from);
+            let acked_canon: std::collections::HashSet<String> = self
+                .acks_for(&msg.id)
+                .await?
+                .into_iter()
+                .map(|a| WireMessage::canonicalize_query_agent(&a))
+                .collect();
             // 離脱済 agent は pending に数えない。**読む主体が居ない宛先を待ち続けると、
             // 同報 command が他の受信者にも永久に鳴り続ける**（削除済 lane 宛の未 ack が
             // 6 日間 nudge を撃ち続けた実害、2026-08-29）。root 解決に失敗したら
             // 「離脱者なし」に倒す = 従来どおり全員を待つ（安全側）。
-            let left = match self.walk_to_root(&msg.id).await {
-                Ok(root) => self.left_agents(&root).await.unwrap_or_default(),
-                Err(_) => std::collections::HashSet::new(),
-            };
+            let left_canon: std::collections::HashSet<String> =
+                match self.walk_to_root(&msg.id).await {
+                    Ok(root) => self
+                        .left_agents(&root)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|a| WireMessage::canonicalize_query_agent(&a))
+                        .collect(),
+                    Err(_) => std::collections::HashSet::new(),
+                };
+            let mut seen = std::collections::HashSet::new();
             let pending: Vec<String> = msg
                 .to
                 .iter()
-                .filter(|a| **a != msg.from && !acked.contains(a) && !left.contains(*a))
-                .cloned()
+                .map(|a| WireMessage::canonicalize_query_agent(a))
+                .filter(|ca| {
+                    *ca != from_canon
+                        && !acked_canon.contains(ca)
+                        && !left_canon.contains(ca)
+                        && seen.insert(ca.clone())
+                })
                 .collect();
             if !pending.is_empty() {
                 out.push((msg, pending));
@@ -790,25 +949,24 @@ impl WiremsgStore {
     /// 指定 agent **発** の未 ack `needs_user` wire のうち最新 1 件を返す (read-only)
     ///
     /// dev-flow FSM の `AwaitingUser` 判定入力 (`flow::derive_flow_state` の
-    /// `pending_needs_user`)。 判定 = `from_addr == agent` かつ `body.kind == 'needs_user'`
-    /// かつ pending 受信者 (= `to` から送信者自身と ack 済 agent を除いた残り) が 1 人でも
-    /// 残っている message。 ack 照合規則は [`unacked_commands`](Self::unacked_commands) と同一。
+    /// `pending_needs_user`)。 判定 = `from_addr INSIDE $aliases` かつ `body.kind == 'needs_user'`
+    /// かつ pending 受信者 (= `to` から送信者自身・ack 済 agent・離脱済 agent を canonical 空間で除いた残り) が
+    /// 1 人でも残っている message。 ack 照合規則は [`unacked_commands`](Self::unacked_commands) と同一。
     ///
     /// 注: `body.kind` には index が無く ack 照合も message ごとに `acks_for` を呼ぶが、
     /// needs_user は「ユーザ本人への相談」という設計上の低頻度 kind (性能トリアージは
     /// unacked_commands の note と同じ基準)。
     pub async fn pending_needs_user(&self, agent: &str) -> Result<Option<WireMessage>> {
-        // alias 綴り（`/main` 等）の問い合わせも同一 agent として扱う（module doc の不変条件）。
-        let agent = &WireMessage::normalize_wire_addr(agent);
+        let (_, aliases) = WireMessage::wire_addr_aliases(agent);
 
         let mut res = self
             .db
             .query(
                 "SELECT * FROM wire_messages
-                     WHERE from_addr = $agent AND body.kind = 'needs_user'
+                     WHERE from_addr INSIDE $aliases AND body.kind = 'needs_user'
                      ORDER BY local_seq DESC;",
             )
-            .bind(("agent", agent.to_string()))
+            .bind(("aliases", aliases))
             .await
             .map_err(|e| anyhow::anyhow!("wiremsg pending_needs_user failed: {e}"))?;
         let rows: Vec<serde_json::Value> = res
@@ -817,8 +975,28 @@ impl WiremsgStore {
 
         for row in &rows {
             let msg = Self::row_to_message(row)?;
-            let acked = self.acks_for(&msg.id).await?;
-            let has_pending = msg.to.iter().any(|a| *a != msg.from && !acked.contains(a));
+            let from_canon = WireMessage::canonicalize_query_agent(&msg.from);
+            let acked_canon: std::collections::HashSet<String> = self
+                .acks_for(&msg.id)
+                .await?
+                .into_iter()
+                .map(|a| WireMessage::canonicalize_query_agent(&a))
+                .collect();
+            let left_canon: std::collections::HashSet<String> =
+                match self.walk_to_root(&msg.id).await {
+                    Ok(root) => self
+                        .left_agents(&root)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|a| WireMessage::canonicalize_query_agent(&a))
+                        .collect(),
+                    Err(_) => std::collections::HashSet::new(),
+                };
+            let has_pending = msg.to.iter().any(|a| {
+                let ca = WireMessage::canonicalize_query_agent(a);
+                ca != from_canon && !acked_canon.contains(&ca) && !left_canon.contains(&ca)
+            });
             if has_pending {
                 return Ok(Some(msg)); // local_seq DESC なので最初の pending が最新
             }
@@ -961,27 +1139,25 @@ impl WiremsgStore {
         Ok(chain)
     }
 
-    /// `agent ∈ to_addrs` かつ `local_seq > cursor` の message を `local_seq` 昇順で取得
+    /// `to_addrs CONTAINSANY $aliases` かつ `local_seq > cursor` の message を `local_seq` 昇順で取得
     /// (`cursor = None` なら全件)
     ///
-    /// `to` ベース配送の中核 query (決定 III / R1)。 `to_addrs CONTAINS $agent` で
-    /// agent 宛 message を引き、 cursor 比較は `local_seq` で行う。
+    /// `to` ベース配送の中核 query (決定 III / R1)。 自 lane の全エイリアス集合 `aliases` に
+    /// マッチする message を引き、 cursor 比較は `local_seq` で行う。
     async fn messages_to_after(
         &self,
-        agent: &str,
+        aliases: &[String],
         cursor: Option<u64>,
     ) -> Result<Vec<WireMessage>> {
-        // cursor IS NONE と cursor 指定で query を分岐 (= bind の None を WHERE で扱うと
-        // SurrealDB の比較が意図せぬ挙動になりうるため、 明示的に 2 query に分ける)。
         let mut res = match cursor {
             Some(c) => {
                 self.db
                     .query(
                         "SELECT * FROM wire_messages
-                             WHERE to_addrs CONTAINS $agent AND local_seq > $cursor
+                             WHERE to_addrs CONTAINSANY $aliases AND local_seq > $cursor
                              ORDER BY local_seq ASC;",
                     )
-                    .bind(("agent", agent.to_string()))
+                    .bind(("aliases", aliases.to_vec()))
                     .bind(("cursor", c))
                     .await
             }
@@ -989,10 +1165,10 @@ impl WiremsgStore {
                 self.db
                     .query(
                         "SELECT * FROM wire_messages
-                             WHERE to_addrs CONTAINS $agent
+                             WHERE to_addrs CONTAINSANY $aliases
                              ORDER BY local_seq ASC;",
                     )
-                    .bind(("agent", agent.to_string()))
+                    .bind(("aliases", aliases.to_vec()))
                     .await
             }
         }
@@ -1004,7 +1180,8 @@ impl WiremsgStore {
     }
 
     /// 指定 agent の per-agent cursor (`last_read` = local_seq) を返す (行が無ければ `None`)
-    async fn get_cursor(&self, agent: &str) -> Result<Option<u64>> {
+    pub async fn get_cursor(&self, agent: &str) -> Result<Option<u64>> {
+        let agent = &WireMessage::canonicalize_query_agent(agent);
         let mut res = self
             .db
             .query("SELECT last_read FROM agent_cursor WHERE agent = $agent LIMIT 1;")
@@ -1095,10 +1272,10 @@ impl WiremsgStore {
 /// したがって「notify → 後から wait」 の順だと取りこぼす。 これを避けるため
 /// `wire_recv` handler は必ず次の順序を守ること:
 ///
-/// 1. [`handle`](Self::handle) で agent の `Arc<Notify>` を取得
+/// 1. [`enter_wait`](Self::enter_wait) で待機者カウント guard と `Arc<Notify>` を取得
 /// 2. `notify.notified()` で **待機 future を先に生成** (この瞬間以降の notify を捕捉)
-/// 3. store を poll → 未読あれば即 return
-/// 4. 未読なければ step 2 の future を await
+/// 3. store を再 poll → 未読あれば guard を drop して即 return
+/// 4. 未読なければ step 2 の future を timeout 付きで await し、抜けたら直ちに guard を drop
 ///
 /// store poll の前に future を生成しておけば、 poll と await の隙間に来た `wire_send`
 /// も確実に拾える。
@@ -1106,6 +1283,27 @@ impl WiremsgStore {
 pub struct WireNotifier {
     /// agent address → Notify
     waiters: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+    /// 現在 long-poll 待機中の `wire_recv` 数（drop 時に非 async で減算するため std::sync::Mutex）
+    waiter_counts: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+}
+
+/// `wire_recv` long-poll 待機中であることを示す RAII guard（cancel-safe に減算）。
+pub(crate) struct WireWaiterGuard {
+    agent: String,
+    counts: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+}
+
+impl Drop for WireWaiterGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.counts.lock()
+            && let Some(cnt) = guard.get_mut(&self.agent)
+        {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                guard.remove(&self.agent);
+            }
+        }
+    }
 }
 
 impl WireNotifier {
@@ -1120,8 +1318,8 @@ impl WireNotifier {
     /// (struct doc の取りこぼし防止プロトコル参照)。
     pub async fn handle(&self, agent: &str) -> Arc<Notify> {
         // 待機（recv）と通知（send の宛先）で綴りが違っても同じ Notify を掴む
-        // （alias で待機 + bare で notify だと永久に起こされず long-poll が timeout する）。
-        let agent = WireMessage::normalize_wire_addr(agent);
+        // （bare `<repo>` / `<repo>/lane/lead` / `agent@<repo>` を同一ハンドルへ集約）。
+        let agent = WireMessage::canonicalize_query_agent(agent);
         let mut guard = self.waiters.lock().await;
         guard
             .entry(agent)
@@ -1129,12 +1327,35 @@ impl WireNotifier {
             .clone()
     }
 
-    /// 指定 agent の待機中 `wire_recv` を全て起こす
+    /// `wire_recv` が long-poll 待機に入るときに呼ぶ（待機者カウント + Notify ハンドルを返す）。
+    pub(crate) async fn enter_wait(&self, agent: &str) -> (Arc<Notify>, WireWaiterGuard) {
+        let canonical = WireMessage::canonicalize_query_agent(agent);
+        let notify = self.handle(&canonical).await;
+        if let Ok(mut counts) = self.waiter_counts.lock() {
+            *counts.entry(canonical.clone()).or_insert(0) += 1;
+        }
+        (
+            notify,
+            WireWaiterGuard {
+                agent: canonical,
+                counts: self.waiter_counts.clone(),
+            },
+        )
+    }
+
+    /// 指定 agent の待機中 `wire_recv` を全て起こし、待機者が 1 人以上いたかを返す。
     ///
-    /// `wire_send` が宛先 agent ごとに呼ぶ。 待機者がいなければ no-op。
-    pub async fn notify(&self, agent: &str) {
-        let notify = self.handle(agent).await;
+    /// `wire_send` が宛先 agent ごとに呼ぶ。 待機者がいなければ `false`（no-op）。
+    pub async fn notify(&self, agent: &str) -> bool {
+        let canonical = WireMessage::canonicalize_query_agent(agent);
+        let had_waiter = self
+            .waiter_counts
+            .lock()
+            .ok()
+            .is_some_and(|g| g.get(&canonical).copied().unwrap_or(0) > 0);
+        let notify = self.handle(&canonical).await;
         notify.notify_waiters();
+        had_waiter
     }
 }
 
@@ -2220,12 +2441,126 @@ mod tests {
         assert_eq!(n("agent@creo-ui/main"), "agent@creo-ui");
         assert_eq!(n("agent@nexus/root"), "agent@nexus");
         assert_eq!(n("agent@vp/conductor"), "agent@vp");
-        // 実 sub lane は不変（畳むと誤配送になる）
+        // 3 分節の `<repo>/{lane|sub|wing}/<name>` 形
+        assert_eq!(n("agent@creo-ui/lane/lead"), "agent@creo-ui");
+        assert_eq!(n("agent@creo-ui/sub/main"), "agent@creo-ui");
+        assert_eq!(n("agent@creo-ui/wing/root"), "agent@creo-ui");
+        assert_eq!(n("agent@creo-ui/lane/sub1"), "agent@creo-ui/sub1");
+        assert_eq!(n("agent@creo-ui/sub/sub1"), "agent@creo-ui/sub1");
+        // 実 sub lane は不変（`lane` も `validate_sub_name` で許可される実 sub 名なので畳まない）
         assert_eq!(n("agent@vp/sampler"), "agent@vp/sampler");
-        // bare / 形式外は不変（fail-safe — `@` の無いものは wire address ではない）
+        assert_eq!(n("agent@vp/lane"), "agent@vp/lane");
+        // 4 分節 federation 形: 末尾が予約名のときだけ `<actor>@<host>/<repo>` へ畳む
+        assert_eq!(
+            n("agent@mako.chronista.club/vp/lane/lead"),
+            "agent@mako.chronista.club/vp"
+        );
+        assert_eq!(
+            n("bob@mako.chronista.club/vp/lane/lead"),
+            "bob@mako.chronista.club/vp"
+        );
+        assert_eq!(
+            n("agent@mako.chronista.club/vp/sub/objrec"),
+            "agent@mako.chronista.club/vp/sub/objrec"
+        );
+        // bare / 形式外は不変（fail-safe — `@` の無いものは write 境界では触らない）
         assert_eq!(n("agent@vp"), "agent@vp");
+        assert_eq!(n("bob@vp"), "bob@vp");
+        assert_eq!(n("vp-cli"), "vp-cli");
         assert_eq!(n("agent"), "agent");
         assert_eq!(n("foo/lead"), "foo/lead");
+    }
+
+    /// canonicalize_query_agent / wire_addr_aliases の同値類不変条件と sublane "lane" 分離を検証
+    #[test]
+    fn wire_addr_aliases_forms_disjoint_equivalence_classes() {
+        let (lead_canon, lead_aliases) = WireMessage::wire_addr_aliases("creo-memories");
+        assert_eq!(lead_canon, "agent@creo-memories");
+        for expected in [
+            "creo-memories",
+            "agent@creo-memories",
+            "creo-memories/lead",
+            "creo-memories/lane/lead",
+            "creo-memories/sub/lead",
+            "creo-memories/wing/lead",
+            "agent@creo-memories/lead",
+            "agent@creo-memories/lane/lead",
+            "agent@creo-memories/sub/main",
+        ] {
+            assert!(
+                lead_aliases.contains(&expected.to_string()),
+                "lead aliases missing {expected}: {lead_aliases:?}"
+            );
+        }
+        // 全要素が同じ canonical へ写り、実 sub 名 "lane" と交差しない
+        for alias in &lead_aliases {
+            assert_eq!(WireMessage::canonicalize_query_agent(alias), lead_canon);
+        }
+        assert!(!lead_aliases.contains(&"agent@creo-memories/lane".to_string()));
+        assert!(!lead_aliases.contains(&"creo-memories/lane".to_string()));
+
+        // "creo-memories/lane" は sublane "lane" として独立した同値類を作る
+        let (sub_lane_canon, sub_lane_aliases) =
+            WireMessage::wire_addr_aliases("creo-memories/lane");
+        assert_eq!(sub_lane_canon, "agent@creo-memories/lane");
+        assert!(sub_lane_aliases.contains(&"creo-memories/lane".to_string()));
+        assert!(sub_lane_aliases.contains(&"creo-memories/lane/lane".to_string()));
+        for alias in &sub_lane_aliases {
+            assert_eq!(WireMessage::canonicalize_query_agent(alias), sub_lane_canon);
+            assert!(
+                !lead_aliases.contains(alias),
+                "lead と sublane 'lane' が交差してはならない: {alias}"
+            );
+        }
+
+        // 予約トークン・他アクターは勝手に agent@... 化しない
+        assert_eq!(WireMessage::canonicalize_query_agent("vp-cli"), "vp-cli");
+        assert_eq!(WireMessage::canonicalize_query_agent("agent"), "agent");
+        assert_eq!(WireMessage::canonicalize_query_agent("bob@vp"), "bob@vp");
+
+        // `agent@vp-cli` / `agent@agent` / `agent@host:8080` / `agent@a@b` / 3+分節予約語混在でも
+        // 同値類不変条件 (`canonicalize_query_agent(alias) == canonical`) と冪等性が破れない
+        for special in [
+            "agent@vp-cli",
+            "agent@agent",
+            "agent@host:8080",
+            "agent@a@b",
+            "agent@mako.chronista.club/main/lead",
+            "agent@mako.chronista.club/main/lane/lead",
+            "bob@mako.chronista.club/main/lead",
+            "agent@vp /lead",
+            "agent@vp /lane/lead",
+            "agent@vp/ /lead",
+            "bob@mako.chronista.club/vp /lead",
+            "creo-memories /lead",
+            "foo bar",
+        ] {
+            let norm1 = WireMessage::normalize_wire_addr(special);
+            let norm2 = WireMessage::normalize_wire_addr(&norm1);
+            assert_eq!(
+                norm2, norm1,
+                "normalize_wire_addr must be idempotent: {special}"
+            );
+
+            let (canon, aliases) = WireMessage::wire_addr_aliases(special);
+            assert_eq!(
+                WireMessage::canonicalize_query_agent(&canon),
+                canon,
+                "canonicalize_query_agent must be idempotent: {special}"
+            );
+            for alias in &aliases {
+                assert_eq!(
+                    WireMessage::canonicalize_query_agent(alias),
+                    canon,
+                    "equivalence-class violation for {special}: alias={alias}"
+                );
+            }
+        }
+        let (_, vp_cli_aliases) = WireMessage::wire_addr_aliases("agent@vp-cli");
+        assert!(
+            !vp_cli_aliases.contains(&"vp-cli".to_string()),
+            "agent@vp-cli が CLI 送信元 'vp-cli' を巻き込んではならない"
+        );
     }
 
     /// ⚠️ 実バグ再現（2026-09-02、creo-ui session の再掲示ループ / mem_1CeXGzBGyzaPXAjTUwZpBK）:
@@ -2403,5 +2738,143 @@ mod tests {
                 .is_none(),
             "他 sub の needs_user は載らない"
         );
+    }
+
+    /// 非 `@` エイリアス（`<repo>` / `<repo>/lane/lead` / `<repo>/lane/<sub>`）宛の thread でも
+    /// 返信者の自己除外・離脱 sublane 除外・ack・needs_user・leave_all_threads・WireNotifier が一貫して動く
+    #[tokio::test]
+    async fn non_at_alias_reply_ack_needs_user_and_leave_stay_consistent() {
+        let store = make_test_store().await;
+
+        // 1. `<repo>/lane/lead` と `<repo>/lane/sub1` 宛の root に対し、sub1 が離脱した後に lead が返信
+        let root = store
+            .send_root(
+                "agent@vantage-point",
+                &[
+                    "creo-memories/lane/lead".to_string(),
+                    "creo-memories/lane/sub1".to_string(),
+                ],
+                serde_json::json!({"category": "command", "text": "check"}),
+            )
+            .await
+            .expect("send root");
+        // sub1 削除 (`leave_all_threads("agent@creo-memories/sub1")`) が非 `@` 宛先 row も拾って離脱記録する
+        let left_count = store
+            .leave_all_threads("agent@creo-memories/sub1")
+            .await
+            .expect("leave sub1");
+        assert_eq!(left_count, 1, "非 `@` 宛先の thread からも離脱できる");
+
+        // unacked_commands から離脱済 sub1 は消え、lead 1 件のみになる
+        let pending = store.unacked_commands().await.expect("unacked 1");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1, vec!["agent@creo-memories".to_string()]);
+
+        // lead が canonical 名で recv 後に send_reply → 自分の非 `@` alias も離脱済 sub1 も reply.to に残らない
+        let _ = store.recv("agent@creo-memories").await.expect("recv root");
+        let reply = store
+            .send_reply(
+                "agent@creo-memories",
+                &[],
+                serde_json::json!({"category": "event", "text": "done"}),
+                &root.id,
+            )
+            .await
+            .expect("send reply");
+        assert_eq!(
+            reply.to,
+            vec!["agent@vantage-point".to_string()],
+            "返信者自身の別名も離脱済 sub1 も除外され相手のみ残る"
+        );
+        assert!(
+            store
+                .fetch_unread("agent@creo-memories")
+                .await
+                .expect("self unread")
+                .is_empty(),
+            "返信者自身に自分の reply が未読配送されない"
+        );
+
+        // 2. ack のエイリアス冪等性と acked_ids_for_agent の重複排除
+        assert!(
+            store
+                .ack(&root.id, "creo-memories/lane/lead")
+                .await
+                .expect("ack via alias")
+        );
+        assert!(
+            !store
+                .ack(&root.id, "agent@creo-memories")
+                .await
+                .expect("re-ack via canonical"),
+            "別エイリアス経由の再 ack は冪等 false"
+        );
+        let acked_ids = store
+            .acked_ids_for_agent("creo-memories", std::slice::from_ref(&root.id))
+            .await
+            .expect("acked_ids");
+        assert_eq!(acked_ids, vec![root.id.clone()]);
+        assert!(
+            store
+                .unacked_commands()
+                .await
+                .expect("unacked 2")
+                .is_empty(),
+            "lead の ack で command pending が解消される"
+        );
+
+        // 3. pending_needs_user: `<repo>/lane/lead` 宛に送られた needs_user が canonical lead の ack で解消される
+        let nu = store
+            .send_root(
+                "creo-memories/lane/sub2",
+                &["creo-memories/lane/lead".to_string()],
+                serde_json::json!({"kind": "needs_user", "category": "command", "text": "help"}),
+            )
+            .await
+            .expect("send needs_user");
+        assert_eq!(
+            store
+                .pending_needs_user("agent@creo-memories/sub2")
+                .await
+                .expect("pending nu")
+                .map(|m| m.id),
+            Some(nu.id.clone())
+        );
+        store
+            .ack(&nu.id, "agent@creo-memories")
+            .await
+            .expect("lead acks needs_user");
+        assert!(
+            store
+                .pending_needs_user("agent@creo-memories/sub2")
+                .await
+                .expect("cleared nu")
+                .is_none(),
+            "canonical lead の ack で AwaitingUser が解消される"
+        );
+
+        // 4. latest_msg_for_agent / history_for_agent / WireNotifier も全エイリアスで一致する
+        assert_eq!(
+            store
+                .latest_msg_for_agent("agent@creo-memories/sub2")
+                .await
+                .expect("latest")
+                .map(|m| m.id),
+            Some(nu.id.clone())
+        );
+        let hist = store
+            .history_for_agent("creo-memories", 10)
+            .await
+            .expect("history");
+        assert_eq!(hist.len(), 3, "root + reply + needs_user の 3 件");
+
+        let notifier = WireNotifier::new();
+        let handle = notifier.handle("agent@creo-memories").await;
+        let notified = handle.notified();
+        tokio::pin!(notified);
+        notifier.notify("creo-memories/lane/lead").await;
+        tokio::time::timeout(std::time::Duration::from_millis(200), notified)
+            .await
+            .expect("alias 宛の notify で canonical 待機者が起床する");
     }
 }

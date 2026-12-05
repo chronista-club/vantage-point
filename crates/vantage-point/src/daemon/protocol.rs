@@ -142,6 +142,13 @@ pub enum DeviceEvent {
         /// `ControlEvent` の serde 値 (variant tag + fields)
         event: serde_json::Value,
     },
+    /// Luau MIDI スクリプト（`vp-midi-script`）が生成した論理アクション
+    ScriptAction {
+        /// 送信元 device の port name
+        port_name: String,
+        /// `vp_midi_script::ScriptAction` の serde 値（`{ "type": "select_pin", ... }` 等）
+        action: serde_json::Value,
+    },
 }
 
 impl DeviceEvent {
@@ -180,6 +187,10 @@ impl DeviceEvent {
                     .get("event")
                     .cloned()
                     .unwrap_or(serde_json::Value::Null),
+            }),
+            "devices.script_action" => Some(DeviceEvent::ScriptAction {
+                port_name: payload.get("port_name")?.as_str()?.to_string(),
+                action: payload.get("action")?.clone(),
             }),
             _ => None,
         }
@@ -226,6 +237,20 @@ pub struct FleetFeedback {
     /// Scene slot の占有状態（pad LED の点灯判断）
     #[serde(default)]
     pub pads: Vec<PadFeedback>,
+    /// 前面 `midi_target` Window が見ている lane canonical address（component 表示中・未選択時は None）
+    #[serde(default)]
+    pub active_lane: Option<String>,
+    /// 前面 `midi_target` Window の CURRENTs 順 lane 一覧（Luau スクリプトの `state.lanes` 供給用）
+    #[serde(default)]
+    pub currents: Vec<ScriptLaneRef>,
+}
+
+/// Luau スクリプトへ供給する CURRENTs 順 lane 参照（`FleetFeedback.currents` 要素）。
+#[cfg(feature = "midi")]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScriptLaneRef {
+    pub path: String,
+    pub address: String,
 }
 
 #[cfg(feature = "midi")]
@@ -366,6 +391,17 @@ mod tests {
                 event: json!({"Knob": {"index": 0, "value": 0.5}}),
             })
         );
+        // script_action: action を生 JSON で運ぶ
+        assert_eq!(
+            DeviceEvent::from_capability_event(
+                "devices.script_action",
+                &json!({"port_name": "nanoKONTROL2 SLIDER/KNOB", "action": {"type": "select_pin", "slot": 1}}),
+            ),
+            Some(DeviceEvent::ScriptAction {
+                port_name: "nanoKONTROL2 SLIDER/KNOB".into(),
+                action: json!({"type": "select_pin", "slot": 1}),
+            })
+        );
         // 未知 event_type → None
         assert_eq!(
             DeviceEvent::from_capability_event("other.event", &json!({})),
@@ -391,5 +427,19 @@ mod midi_color_tests {
         assert_eq!(serde_json::to_value(pad).unwrap(), color);
         let old: super::PadFeedback = serde_json::from_str(r#"{"index":0,"filled":true}"#).unwrap();
         assert_eq!(serde_json::to_value(old).unwrap()["filled"], true);
+
+        let fb: super::FleetFeedback = serde_json::from_str(
+            r#"{"knobs":[],"fader":null,"pads":[],"active_lane":"vp/lane/lead","currents":[{"path":"/vp","address":"vp/lane/lead"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(fb.active_lane.as_deref(), Some("vp/lane/lead"));
+        assert_eq!(fb.currents.len(), 1);
+        assert_eq!(fb.currents[0].address, "vp/lane/lead");
+
+        // 旧クライアント（active_lane / currents 欠落）も後方互換でデコード可能
+        let legacy: super::FleetFeedback =
+            serde_json::from_str(r#"{"knobs":[],"fader":null,"pads":[]}"#).unwrap();
+        assert_eq!(legacy.active_lane, None);
+        assert!(legacy.currents.is_empty());
     }
 }

@@ -6,7 +6,7 @@ members = ["crates/*"]
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.94.0"
+version = "0.95.0"
 edition = "2024"
 rust-version = "1.96" # = rust-toolchain.toml channel (基本 stable 追随、 minor pin)
 authors = ["Chronista Club"]
@@ -92,3 +92,6 @@ crossterm = "0.29"
 
 # Database (DB は SurrealDB に一本化、 sqlx / rusqlite は dead dep として撤去 — PR 457)
 surrealdb = { version = "3.3", default-features = false, features = ["kv-mem", "kv-surrealkv"] }
+
+# MIDI Luau スクリプティング層（crates/vp-midi-script に隔離）
+mlua = { version = "0.12", features = ["luau", "send"] }

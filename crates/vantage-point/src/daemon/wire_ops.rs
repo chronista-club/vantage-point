@@ -20,9 +20,13 @@
 
 use crate::capability::{WireNotifier, WiremsgStore};
 
-/// bare `"agent"` を reject する (daemon は repo 文脈が無く正規化できない)
+/// 空文字・空白のみ、および bare `"agent"` を reject する (daemon は repo 文脈が無く正規化できない)
 fn validate_addr(addr: &str) -> Result<(), String> {
-    if addr == "agent" {
+    let trimmed = addr.trim();
+    if trimmed.is_empty() {
+        return Err("wire: 空の agent address は指定できません".to_string());
+    }
+    if trimmed == "agent" {
         return Err(
             "wire: bare \"agent\" は中央 store では曖昧です。 repo (port 33000 台) 経由で送るか、 \
              qualified 形 (agent@<repo>) を指定してください"
@@ -34,25 +38,26 @@ fn validate_addr(addr: &str) -> Result<(), String> {
 
 /// wire message の `body` を JSON object に正規化する (unison_server から R2-a で移設)。
 ///
-/// MCP client が `body` の schema (typeless な `serde_json::Value`) を string と
-/// 解釈し、 JSON object を文字列化して送ってくることがある。 string で来た場合は
-/// JSON として parse し直して救済する。 最終的に object でなければ Err —
-/// `wire_messages.body` は SurrealDB 上 `TYPE object` なので、 ここで弾く方が
-/// SurrealDB の coerce エラーより分かりやすい。
+/// - `None` (省略時) → 空 object `{}`
+/// - `String(s)` → MCP client が JSON object を文字列化して送ってきた場合は parse して救済し、
+///   文字列化 JSON 配列 (`"[1, 2]"`) は Err で弾き、平文メッセージ文字列は `{"message": s}` に自動ラップする。
+/// - それ以外の非 object 値 (配列・数値・真偽値・null) → Err (`wire_messages.body` は SurrealDB 上 `TYPE object`)。
 pub(crate) fn coerce_wire_body(
     raw: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
     let body = match raw {
         // 省略時は空 object。
         None => return Ok(serde_json::json!({})),
-        // string で来たら JSON として parse し直す (typeless schema の救済)。
-        Some(serde_json::Value::String(s)) => serde_json::from_str::<serde_json::Value>(&s)
-            .map_err(|e| {
-                format!(
-                    "wire_send: body は JSON object であるべきですが、 string で受信し \
-                     JSON としても parse できません: {e}"
-                )
-            })?,
+        // string で来たら JSON object なら救済し、JSON 配列は弾き、平文文字列は { "message": s } に包む。
+        Some(serde_json::Value::String(s)) => match serde_json::from_str::<serde_json::Value>(&s) {
+            Ok(v @ serde_json::Value::Object(_)) => v,
+            Ok(serde_json::Value::Array(_)) => {
+                return Err(format!(
+                    "wire_send: body は JSON object またはメッセージ文字列であるべきですが配列を受信しました ({s})"
+                ));
+            }
+            _ => serde_json::json!({ "message": s }),
+        },
         Some(v) => v,
     };
     if !body.is_object() {
@@ -72,9 +77,20 @@ pub(crate) fn coerce_wire_body(
 /// - `reply_to` なし → `WiremsgStore::send_root` (root message を INSERT、 `prev = None`)
 /// - `reply_to` あり → `WiremsgStore::send_reply` (reply message を INSERT、 reply-all 展開)
 /// - 送信後、 notify 対象の待機中 long-poll ([`wire_recv_store`]) を `WireNotifier` で起こす
+#[cfg(test)]
 pub(crate) async fn wire_send_store(
     store: &WiremsgStore,
     notifier: &WireNotifier,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    wire_send_store_with_lanes(store, notifier, None, payload).await
+}
+
+/// `lanes` が渡された場合は Running な配信可能 lane の有無も合わせて `woken: bool` を算出する。
+pub(crate) async fn wire_send_store_with_lanes(
+    store: &WiremsgStore,
+    notifier: &WireNotifier,
+    lanes: Option<&[(String, crate::repo::lane::LaneInfo)]>,
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let from = payload
@@ -97,10 +113,30 @@ pub(crate) async fn wire_send_store(
         validate_addr(addr)?;
     }
     let body = coerce_wire_body(payload.get("body").cloned())?;
+    let is_command = body.get("category").and_then(|c| c.as_str()) == Some("command");
     let reply_to = payload
         .get("reply_to")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+
+    let is_lane_deliverable = |agent: &str| -> bool {
+        if !is_command {
+            return false;
+        }
+        let Some(ls) = lanes else {
+            return false;
+        };
+        let canonical =
+            crate::capability::wiremsg_store::WireMessage::canonicalize_query_agent(agent);
+        let Some(disp) = crate::repo::delivery_actor::wire_agent_to_lane_display(&canonical) else {
+            return false;
+        };
+        let Some(target) = crate::repo::delivery_actor::pick_nudge_target(ls, &disp) else {
+            return false;
+        };
+        let eff = crate::repo::delivery_actor::resolve_effective_root(&canonical, &target);
+        crate::repo::delivery_actor::is_target_deliverable(&eff.agent, eff.mode)
+    };
 
     match reply_to {
         // ---- reply ----
@@ -111,15 +147,21 @@ pub(crate) async fn wire_send_store(
                 .map_err(|e| format!("wire_send (reply) failed: {e}"))?;
             // notify 対象 = reply の to。 send_reply の carry-forward で確定済の参加者集合で、
             // 送信者と left は既に除外済。 thread 全走査は不要 (prev carry-forward の帰結)。
+            let mut woken_count = 0usize;
             for agent in &msg.to {
-                notifier.notify(agent).await;
+                let waiter_woken = notifier.notify(agent).await;
+                if waiter_woken || is_lane_deliverable(agent) {
+                    woken_count += 1;
+                }
             }
+            let woken = !msg.to.is_empty() && woken_count == msg.to.len();
             Ok(serde_json::json!({
                 "status": "ok",
                 "id": msg.id,
                 "prev": msg.prev,
                 "local_seq": msg.local_seq,
                 "notified": msg.to.len(),
+                "woken": woken,
             }))
         }
         // ---- new thread (root) ----
@@ -128,16 +170,32 @@ pub(crate) async fn wire_send_store(
                 .send_root(&from, &to, body)
                 .await
                 .map_err(|e| format!("wire_send (root) failed: {e}"))?;
-            // 受信者 (= to、 送信者自身は除く) を notify
-            for agent in to.iter().filter(|a| **a != from) {
-                notifier.notify(agent).await;
+            // 受信者 (= msg.to、new_root で送信者の全エイリアスと重複は除外済) を notify
+            let from_canon =
+                crate::capability::wiremsg_store::WireMessage::canonicalize_query_agent(&from);
+            let recipients: Vec<&String> = msg
+                .to
+                .iter()
+                .filter(|a| {
+                    crate::capability::wiremsg_store::WireMessage::canonicalize_query_agent(a)
+                        != from_canon
+                })
+                .collect();
+            let mut woken_count = 0usize;
+            for agent in &recipients {
+                let waiter_woken = notifier.notify(agent).await;
+                if waiter_woken || is_lane_deliverable(agent) {
+                    woken_count += 1;
+                }
             }
+            let woken = !recipients.is_empty() && woken_count == recipients.len();
             Ok(serde_json::json!({
                 "status": "ok",
                 "id": msg.id,
                 "prev": serde_json::Value::Null,
                 "local_seq": msg.local_seq,
-                "notified": to.iter().filter(|a| **a != from).count(),
+                "notified": recipients.len(),
+                "woken": woken,
             }))
         }
     }
@@ -173,29 +231,30 @@ pub(crate) async fn wire_recv_store(
         .min(30);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
 
+    // 1. まず待機登録なしで即時未読を確認する。
+    //    既に未読がある場合や timeout=0（非ブロッキング確認）で waiter_counts を一時的にも増やさない
+    //    （並行する event 等の wire_send が誤って woken=true を返す窓を構造的にゼロにする）。
+    let initial = store
+        .recv(&agent)
+        .await
+        .map_err(|e| format!("wire_recv failed: {e}"))?;
+    if !initial.is_empty() {
+        let value = serde_json::to_value(&initial)
+            .map_err(|e| format!("wire_recv serialize failed: {e}"))?;
+        return Ok(serde_json::json!({
+            "messages": value,
+            "count": initial.len(),
+        }));
+    }
+    if timeout_secs == 0 {
+        return Ok(serde_json::json!({
+            "messages": [],
+            "count": 0,
+            "reason": "timeout",
+        }));
+    }
+
     loop {
-        // 取りこぼし防止: poll の前に待機 future を準備しておく
-        // (poll と await の隙間に来た wire_send notify も拾えるようにする)。
-        let notify = notifier.handle(&agent).await;
-        let notified = notify.notified();
-        tokio::pin!(notified);
-
-        // 未読 message を取得 + read_cursor 前進 (store.recv が両方まとめて実施)。
-        let unread = store
-            .recv(&agent)
-            .await
-            .map_err(|e| format!("wire_recv failed: {e}"))?;
-
-        if !unread.is_empty() {
-            let value = serde_json::to_value(&unread)
-                .map_err(|e| format!("wire_recv serialize failed: {e}"))?;
-            return Ok(serde_json::json!({
-                "messages": value,
-                "count": unread.len(),
-            }));
-        }
-
-        // 未読なし: deadline まで notify を待つ
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
             return Ok(serde_json::json!({
@@ -204,8 +263,60 @@ pub(crate) async fn wire_recv_store(
                 "reason": "timeout",
             }));
         }
-        // notify が来たら再 poll、 timeout したら次ループで deadline 判定 → timeout 返却。
-        let _ = tokio::time::timeout(remaining, notified).await;
+
+        // 取りこぼし防止: 再 poll の前に待機 future と waiter_guard を準備しておく
+        // (initial poll と enter_wait の隙間に来た wire_send も直後の再 poll か notified で確実に拾う)。
+        let (notify, waiter_guard) = notifier.enter_wait(&agent).await;
+        let notified = notify.notified();
+        tokio::pin!(notified);
+
+        let unread = store
+            .recv(&agent)
+            .await
+            .map_err(|e| format!("wire_recv failed: {e}"))?;
+        if !unread.is_empty() {
+            drop(waiter_guard);
+            let value = serde_json::to_value(&unread)
+                .map_err(|e| format!("wire_recv serialize failed: {e}"))?;
+            return Ok(serde_json::json!({
+                "messages": value,
+                "count": unread.len(),
+            }));
+        }
+
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            drop(waiter_guard);
+            return Ok(serde_json::json!({
+                "messages": [],
+                "count": 0,
+                "reason": "timeout",
+            }));
+        }
+
+        // timeout 到達時は再ループして enter_wait を踏み直さず、直ちに guard を落として返却する。
+        if tokio::time::timeout(remaining, notified).await.is_err() {
+            drop(waiter_guard);
+            return Ok(serde_json::json!({
+                "messages": [],
+                "count": 0,
+                "reason": "timeout",
+            }));
+        }
+        drop(waiter_guard);
+
+        let woken_unread = store
+            .recv(&agent)
+            .await
+            .map_err(|e| format!("wire_recv failed: {e}"))?;
+        if !woken_unread.is_empty() {
+            let value = serde_json::to_value(&woken_unread)
+                .map_err(|e| format!("wire_recv serialize failed: {e}"))?;
+            return Ok(serde_json::json!({
+                "messages": value,
+                "count": woken_unread.len(),
+            }));
+        }
     }
 }
 
@@ -236,14 +347,11 @@ pub(crate) async fn wire_thread_store(
     }))
 }
 
-/// wiremsg の per-agent 未読 count を取得する (read-only、 cursor 不触り)
-///
-/// payload: `{ agent }` → `{ status, total, by_thread }`
 /// wire history handler (read-only、 GUI inbox 表示用 — doc 34 §4 V1)
 ///
 /// payload: `{agent, limit?}`。 agent が関与する直近 message(送受信両方)を新しい順で返す。
 /// 各 message に GUI 描画用の derive flag を添える:
-/// - `inbound`: agent ∈ to(受信)か from == agent(送信)か
+/// - `inbound`: `to` に当該 lane のエイリアスが含まれるか(受信) / 送信か
 /// - `acked`: この agent が ack 済みか(command の「要 ack」badge 用)
 ///
 /// **cursor は一切動かさない** — wire_recv と違い、 GUI が覗いても lane の claude の未読は
@@ -277,6 +385,7 @@ pub(crate) async fn wire_history_store(
         .into_iter()
         .collect();
 
+    let (_, aliases) = crate::capability::wiremsg_store::WireMessage::wire_addr_aliases(&agent);
     let messages: Vec<serde_json::Value> = msgs
         .iter()
         .map(|m| {
@@ -288,7 +397,7 @@ pub(crate) async fn wire_history_store(
                 "body": m.body,
                 "created_at": m.created_at,
                 "local_seq": m.local_seq,
-                "inbound": m.to.contains(&agent),
+                "inbound": m.to.iter().any(|t| aliases.contains(t)),
                 "acked": acked.contains(&m.id),
             })
         })
@@ -296,6 +405,9 @@ pub(crate) async fn wire_history_store(
     Ok(serde_json::json!({ "agent": agent, "count": messages.len(), "messages": messages }))
 }
 
+/// wiremsg の per-agent 未読 count を取得する (read-only、 cursor 不触り)
+///
+/// payload: `{ agent }` → `{ status, total, by_thread }`
 pub(crate) async fn wire_unread_count_store(
     store: &WiremsgStore,
     payload: serde_json::Value,
@@ -321,7 +433,7 @@ pub(crate) async fn wire_unread_count_store(
 
 /// wiremsg の agent 関与最新 message を取得する (read-only、 cursor 不触り)
 ///
-/// payload: `{ agent }`。 「関与」 = `from_addr == agent` OR `to_addrs CONTAINS agent`。
+/// payload: `{ agent }`。 「関与」 = 当該 lane の全エイリアス集合に対する送受信一致。
 pub(crate) async fn wire_latest_msg_store(
     store: &WiremsgStore,
     payload: serde_json::Value,
@@ -410,17 +522,28 @@ pub(crate) async fn dispatch_wire(
     method: &str,
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    dispatch_wire_with_lanes(store, notifier, delivery_notify, None, method, payload).await
+}
+
+pub(crate) async fn dispatch_wire_with_lanes(
+    store: &WiremsgStore,
+    notifier: &WireNotifier,
+    delivery_notify: &tokio::sync::Notify,
+    lanes: Option<&[(String, crate::repo::lane::LaneInfo)]>,
+    method: &str,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
     match method {
         "send" => {
-            // R2-b: command 着信なら delivery loop を即 wake。 判定は保存前の素の payload で行う —
-            // body が文字列化 JSON の場合 (coerce 救済経路) はここで拾えないが、 その場合も
-            // delivery loop の 30s tick が拾うため fail-open (旧 daemon_wire_send_handler から移植)。
-            let is_command = payload
-                .get("body")
-                .and_then(|b| b.get("category"))
-                .and_then(|c| c.as_str())
-                == Some("command");
-            let v = wire_send_store(store, notifier, payload).await?;
+            let is_command = coerce_wire_body(payload.get("body").cloned())
+                .ok()
+                .and_then(|b| {
+                    b.get("category")
+                        .and_then(|c| c.as_str())
+                        .map(|s| s == "command")
+                })
+                .unwrap_or(false);
+            let v = wire_send_store_with_lanes(store, notifier, lanes, payload).await?;
             if is_command {
                 delivery_notify.notify_one();
             }
@@ -568,13 +691,480 @@ mod tests {
         assert_eq!(inbox["total"], 1, "history 後も未読 1 件のまま");
     }
 
-    /// coerce_wire_body: string で来た JSON object は救済、 非 object は Err (移設に伴う回帰確認)
+    /// coerce_wire_body: string で来た JSON object は救済、 平文 string は { message } に自動ラップ、
+    /// JSON 配列や数値は Err (mem_1ChaZwXSVoUDnD5H3udkEj)
     #[test]
-    fn coerce_wire_body_rescues_stringified_object() {
+    fn coerce_wire_body_rescues_stringified_object_and_wraps_plain_string() {
         let coerced = coerce_wire_body(Some(json!("{\"k\": 1}"))).expect("救済");
         assert_eq!(coerced, json!({"k": 1}));
+        let wrapped =
+            coerce_wire_body(Some(json!("完了しました。確認お願いします"))).expect("平文ラップ");
+        assert_eq!(
+            wrapped,
+            json!({"message": "完了しました。確認お願いします"})
+        );
         assert!(coerce_wire_body(Some(json!("[1, 2]"))).is_err());
         assert!(coerce_wire_body(Some(json!(42))).is_err());
         assert_eq!(coerce_wire_body(None).expect("省略は空 object"), json!({}));
+    }
+
+    /// 非 `@` エイリアス宛 thread への返信・自己宛 root・空アドレス検証・文字列化 command の delivery_notify 起床
+    #[tokio::test]
+    async fn alias_self_exclusion_history_flags_and_stringified_command_notify() {
+        let store = mem_store().await;
+        let notifier = WireNotifier::new();
+        let delivery_notify = tokio::sync::Notify::new();
+
+        // 空・空白のみのアドレスは validate_addr で弾かれる
+        assert!(
+            wire_recv_store(&store, &notifier, json!({"agent": "   ", "timeout": 0}))
+                .await
+                .is_err()
+        );
+
+        // 文字列化 JSON の command 送信で delivery_notify が即起床する
+        let wake_fut = delivery_notify.notified();
+        tokio::pin!(wake_fut);
+        let sent_root = dispatch_wire(
+            &store,
+            &notifier,
+            &delivery_notify,
+            "send",
+            json!({
+                "from": "agent@vp",
+                "to": ["creo-memories/lane/lead"],
+                "body": "{\"category\":\"command\",\"message\":\"review please\"}"
+            }),
+        )
+        .await
+        .expect("dispatch send");
+        tokio::time::timeout(std::time::Duration::from_millis(200), wake_fut)
+            .await
+            .expect("stringified command JSON wakes delivery_notify");
+        let root_id = sent_root["id"].as_str().expect("root id").to_string();
+
+        // 受信側 `agent@creo-memories` が返信しても自分に通知されず、history の inbound も false になる
+        let sent_reply = wire_send_store(
+            &store,
+            &notifier,
+            json!({
+                "from": "agent@creo-memories",
+                "to": [],
+                "reply_to": root_id,
+                "body": "了解しました"
+            }),
+        )
+        .await
+        .expect("send reply");
+        assert_eq!(sent_reply["notified"], 1, "相手 (agent@vp) 1 件のみ通知");
+
+        // 自分自身の別名宛 root 送信も自己除外され notified=0・未読にならない
+        let self_root = wire_send_store(
+            &store,
+            &notifier,
+            json!({
+                "from": "agent@creo-memories",
+                "to": ["creo-memories/lane/lead"],
+                "body": "self note"
+            }),
+        )
+        .await
+        .expect("self root");
+        assert_eq!(self_root["notified"], 0);
+
+        let hist = wire_history_store(&store, json!({"agent": "agent@creo-memories"}))
+            .await
+            .expect("history");
+        let msgs = hist["messages"].as_array().expect("messages");
+        assert_eq!(msgs.len(), 3);
+        // 新しい順: [0] = self_root (outbound), [1] = reply (outbound), [2] = root (inbound)
+        assert_eq!(msgs[0]["inbound"], false);
+        assert_eq!(
+            msgs[1]["inbound"], false,
+            "非 `@` alias thread への返信も outbound"
+        );
+        assert_eq!(msgs[2]["inbound"], true);
+    }
+
+    /// mem_1ChaZwAzw6CGZXbst9Z3RK (1c): wire_send 応答の `woken` が実態（待機中 wire_recv または
+    /// Running な配信可能 command 宛先 lane の有無）を正直に返すこと。
+    #[tokio::test]
+    async fn wire_send_reports_woken_truthfully() {
+        use crate::repo::lane::{LaneAddress, LaneInfo, LaneState};
+        let _state = crate::test_env::state_dir_async().await;
+        let store = mem_store().await;
+        let notifier = WireNotifier::new();
+        let delivery_notify = tokio::sync::Notify::new();
+
+        // 1. Running lane も待機中 wire_recv も無い場合: notified=1 だが woken=false
+        let unwoken = dispatch_wire_with_lanes(
+            &store,
+            &notifier,
+            &delivery_notify,
+            Some(&[]),
+            "send",
+            json!({
+                "from": "agent@vp",
+                "to": ["agent@vp/sub1"],
+                "body": {"category": "command", "message": "ping"}
+            }),
+        )
+        .await
+        .expect("send unwoken");
+        assert_eq!(unwoken["notified"], 1);
+        assert_eq!(unwoken["woken"], false);
+
+        // 2. Running な対象 lane が居る command の場合: delivery_notify 起床対象なので woken=true
+        //    （非 `@` エイリアス `"vp/lane/sub1"` 宛でも canonical 化されて woken=true になる）
+        let running_lane = LaneInfo {
+            id: Default::default(),
+            address: LaneAddress::sub("vp", "sub1"),
+            state: LaneState::Running,
+            agent: "codex".to_string(),
+            created_at: "2026-12-02T00:00:00Z".to_string(),
+            pid: Some(1234),
+            cwd: "/tmp/sub1".to_string(),
+            sub_status: None,
+            branch: None,
+            cc_session_id: None,
+            engine_session_id: None,
+            agent_name: Some("codex".to_string()),
+            sessions: None,
+            flow_state: None,
+        };
+        let shell_lane = LaneInfo {
+            address: LaneAddress::sub("vp", "shell-sub"),
+            agent: "shell".to_string(),
+            agent_name: Some("shell".to_string()),
+            ..running_lane.clone()
+        };
+        let vpcode_tui_lane = LaneInfo {
+            address: LaneAddress::sub("vp", "vpcode-tui"),
+            agent: "vpcode".to_string(),
+            agent_name: Some("vpcode".to_string()),
+            ..running_lane.clone()
+        };
+        let vpcode_gui_lane = LaneInfo {
+            address: LaneAddress::sub("vp", "vpcode-gui"),
+            agent: "vpcode".to_string(),
+            agent_name: Some("vpcode".to_string()),
+            sessions: Some(crate::repo::lane::info::LaneSessionsView {
+                root: 1,
+                focused: 1,
+                sessions: vec![crate::repo::lane::info::LaneSessionView {
+                    key: 1,
+                    agent: "vpcode".to_string(),
+                    mode: crate::lane::session_registry::SessionMode::Gui,
+                    conversation: None,
+                    chat_capable: true,
+                    image_capable: false,
+                    model_choices: vec![],
+                    effort_choices: vec![],
+                    settings: None,
+                    permission_choices: vec![],
+                    last_activity_at: None,
+                    last_response_at: None,
+                    progress: None,
+                    acp_config: None,
+                }],
+            }),
+            ..running_lane.clone()
+        };
+        let lanes = vec![
+            ("/repos/vp".to_string(), running_lane),
+            ("/repos/vp".to_string(), shell_lane),
+            ("/repos/vp".to_string(), vpcode_tui_lane),
+            ("/repos/vp".to_string(), vpcode_gui_lane),
+        ];
+        let woken_cmd = dispatch_wire_with_lanes(
+            &store,
+            &notifier,
+            &delivery_notify,
+            Some(&lanes),
+            "send",
+            json!({
+                "from": "agent@vp",
+                "to": ["vp/lane/sub1"],
+                "body": {"category": "command", "message": "wake"}
+            }),
+        )
+        .await
+        .expect("send woken cmd");
+        assert_eq!(woken_cmd["woken"], true);
+
+        // 2b. Running でも `agent="shell"` や TUI 時の `"vpcode"` は素の login shell なので woken=false
+        for non_deliverable in ["agent@vp/shell-sub", "agent@vp/vpcode-tui"] {
+            let shell_resp = dispatch_wire_with_lanes(
+                &store,
+                &notifier,
+                &delivery_notify,
+                Some(&lanes),
+                "send",
+                json!({
+                    "from": "agent@vp",
+                    "to": [non_deliverable],
+                    "body": {"category": "command", "message": "do not inject into raw shell"}
+                }),
+            )
+            .await
+            .expect("send to non-deliverable TUI");
+            assert_eq!(
+                shell_resp["woken"], false,
+                "{non_deliverable} must not report woken=true"
+            );
+        }
+
+        // 2c. disk session_registry 未作成でも LaneInfo.sessions が ("vpcode", Gui) なら woken=true、
+        //     逆に disk 側で ("shell", Tui) へ root 切替された直後は LaneInfo が古くても woken=false
+        let vpcode_gui_resp = dispatch_wire_with_lanes(
+            &store,
+            &notifier,
+            &delivery_notify,
+            Some(&lanes),
+            "send",
+            json!({
+                "from": "agent@vp",
+                "to": ["agent@vp/vpcode-gui"],
+                "body": {"category": "command", "message": "chat wake"}
+            }),
+        )
+        .await
+        .expect("send to vpcode Gui");
+        assert_eq!(vpcode_gui_resp["woken"], true);
+
+        crate::lane::session_registry::create_root(
+            "vp",
+            "vpcode-gui",
+            "vpcode",
+            "shell",
+            crate::lane::session_registry::SessionMode::Tui,
+        )
+        .expect("switch vpcode-gui root to shell on disk");
+        let switched_shell_resp = dispatch_wire_with_lanes(
+            &store,
+            &notifier,
+            &delivery_notify,
+            Some(&lanes),
+            "send",
+            json!({
+                "from": "agent@vp",
+                "to": ["agent@vp/vpcode-gui"],
+                "body": {"category": "command", "message": "must see disk shell root"}
+            }),
+        )
+        .await
+        .expect("send after disk root switch to shell");
+        assert_eq!(
+            switched_shell_resp["woken"], false,
+            "disk root=shell に切り替わった窓では古い LaneInfo(vpcode Gui) と合成せず woken=false"
+        );
+
+        // 3. Running lane が居ても event category（nudge 非対象）かつ wire_recv 待機者なしなら woken=false
+        let event_resp = dispatch_wire_with_lanes(
+            &store,
+            &notifier,
+            &delivery_notify,
+            Some(&lanes),
+            "send",
+            json!({
+                "from": "agent@vp",
+                "to": ["agent@vp/sub1"],
+                "body": {"category": "event", "message": "fyi"}
+            }),
+        )
+        .await
+        .expect("send event");
+        assert_eq!(event_resp["woken"], false);
+
+        // 4. wire_recv で実際に long-poll 待機中の相手には非 `@` alias 宛 event でも woken=true
+        let store_recv = store.clone();
+        let notifier_recv = notifier.clone();
+        let waiter = tokio::spawn(async move {
+            wire_recv_store(
+                &store_recv,
+                &notifier_recv,
+                json!({"agent": "agent@vp/waiter", "timeout": 5}),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let woken_waiter = dispatch_wire_with_lanes(
+            &store,
+            &notifier,
+            &delivery_notify,
+            Some(&[]),
+            "send",
+            json!({
+                "from": "agent@vp",
+                "to": ["vp/lane/waiter"],
+                "body": {"category": "event", "message": "live wake"}
+            }),
+        )
+        .await
+        .expect("send to active waiter");
+        assert_eq!(woken_waiter["woken"], true);
+        let recv_res = waiter.await.expect("join").expect("recv ok");
+        assert_eq!(recv_res["count"], 1);
+
+        // 5. waiter 終了後は WireWaiterGuard::drop でカウントが 0 に戻り、後続 event は woken=false
+        let after_waiter_exit = dispatch_wire_with_lanes(
+            &store,
+            &notifier,
+            &delivery_notify,
+            Some(&[]),
+            "send",
+            json!({
+                "from": "agent@vp",
+                "to": ["agent@vp/waiter"],
+                "body": {"category": "event", "message": "after exit"}
+            }),
+        )
+        .await
+        .expect("send after waiter exit");
+        assert_eq!(
+            after_waiter_exit["woken"], false,
+            "waiter 終了後は guard drop により woken=false に戻る"
+        );
+        // 未読を掃除してから abort キャンセル耐性を検証
+        let _ = wire_recv_store(
+            &store,
+            &notifier,
+            json!({"agent": "agent@vp/waiter", "timeout": 0}),
+        )
+        .await
+        .expect("drain");
+
+        // 6. long-poll 待機タスクが abort（キャンセル）された場合も Drop でカウントが漏れない
+        let store_abort = store.clone();
+        let notifier_abort = notifier.clone();
+        let aborted_waiter = tokio::spawn(async move {
+            let _ = wire_recv_store(
+                &store_abort,
+                &notifier_abort,
+                json!({"agent": "agent@vp/waiter", "timeout": 10}),
+            )
+            .await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        aborted_waiter.abort();
+        let _ = aborted_waiter.await;
+        let after_abort = dispatch_wire_with_lanes(
+            &store,
+            &notifier,
+            &delivery_notify,
+            Some(&[]),
+            "send",
+            json!({
+                "from": "agent@vp",
+                "to": ["agent@vp/waiter"],
+                "body": {"category": "event", "message": "after abort"}
+            }),
+        )
+        .await
+        .expect("send after abort");
+        assert_eq!(
+            after_abort["woken"], false,
+            "abort キャンセル後も waiter_counts がリークしない"
+        );
+
+        // 7. reply_to 経路の woken 判定 + 複数宛先の部分起床 (1 running + 1 offline -> woken=false)
+        //    + 自己宛て除外 (notified=0, woken=false)
+        let root_id = woken_cmd["id"].as_str().expect("root id").to_string();
+        let reply_woken = dispatch_wire_with_lanes(
+            &store,
+            &notifier,
+            &delivery_notify,
+            Some(&lanes),
+            "send",
+            json!({
+                "from": "agent@vp",
+                "to": [],
+                "reply_to": root_id,
+                "body": {"category": "command", "message": "reply to running sub1"}
+            }),
+        )
+        .await
+        .expect("reply woken");
+        assert_eq!(reply_woken["notified"], 1);
+        assert_eq!(reply_woken["woken"], true);
+
+        let partial = dispatch_wire_with_lanes(
+            &store,
+            &notifier,
+            &delivery_notify,
+            Some(&lanes),
+            "send",
+            json!({
+                "from": "agent@vp",
+                "to": ["agent@vp/sub1", "agent@vp/offline-sub"],
+                "body": {"category": "command", "message": "partial"}
+            }),
+        )
+        .await
+        .expect("partial");
+        assert_eq!(partial["notified"], 2);
+        assert_eq!(
+            partial["woken"], false,
+            "一部でも未起床の宛先があれば woken=false"
+        );
+
+        let self_only = dispatch_wire_with_lanes(
+            &store,
+            &notifier,
+            &delivery_notify,
+            Some(&lanes),
+            "send",
+            json!({
+                "from": "agent@vp",
+                "to": ["vp/lane/lead"],
+                "body": {"category": "command", "message": "self"}
+            }),
+        )
+        .await
+        .expect("self only");
+        assert_eq!(self_only["notified"], 0);
+        assert_eq!(self_only["woken"], false);
+
+        // 8. 文字列化 JSON body (coerce 経路) でも command と判定され woken=true になる
+        let stringified_cmd = dispatch_wire_with_lanes(
+            &store,
+            &notifier,
+            &delivery_notify,
+            Some(&lanes),
+            "send",
+            json!({
+                "from": "agent@vp",
+                "to": ["agent@vp/sub1"],
+                "body": "{\"category\":\"command\",\"message\":\"stringified\"}"
+            }),
+        )
+        .await
+        .expect("stringified cmd");
+        assert_eq!(stringified_cmd["woken"], true);
+
+        // 9. long-poll が自然 timeout した後に waiter_counts が残らず woken=false になる
+        let timed_out = wire_recv_store(
+            &store,
+            &notifier,
+            json!({"agent": "agent@vp/timeout-agent", "timeout": 1}),
+        )
+        .await
+        .expect("recv timeout");
+        assert_eq!(timed_out["reason"], "timeout");
+        let after_timeout = dispatch_wire_with_lanes(
+            &store,
+            &notifier,
+            &delivery_notify,
+            Some(&[]),
+            "send",
+            json!({
+                "from": "agent@vp",
+                "to": ["agent@vp/timeout-agent"],
+                "body": {"category": "event", "message": "after natural timeout"}
+            }),
+        )
+        .await
+        .expect("send after timeout");
+        assert_eq!(after_timeout["woken"], false);
     }
 }

@@ -541,13 +541,28 @@ fn clear_lane_state_files(repo_root: &Path, lane: &str) {
     clear_lane_state_files_in(&crate::config::vp_state_dir(), repo_root, lane);
 }
 
+/// CLI の `vp lane new` / `vp lane fork` 向けに実効 model を解決する純関数。
+///
+/// ⚠️ [`persist_lane_model_in`] は `"claude"` 固定で session 1 へ記録する経路のため、
+/// 既定 agent が `"claude"` 以外（例: `"agy"`）のときに `default_lane_pair` の既定 model を
+/// 流用すると、`ClaudeSettings` へのクロスハーネス汚染と session 1 agent の `"claude"` 上書きが
+/// 起きる（`repo/lane/lifecycle.rs` の `agent == default_agent` ガードと同じ規律）。
+fn resolve_cli_lane_model(
+    explicit_model: Option<&str>,
+    default_agent: &str,
+    default_model: Option<&str>,
+) -> Option<String> {
+    let claude_default = default_model.filter(|_| default_agent == "claude");
+    super::engine_model::resolve_default(explicit_model, claude_default)
+}
+
 /// lane の claude model を session registry へ永続する (co-evolution #1、CLI `vp lane new/fork --model`)。
 ///
 /// repo key は `clear_lane_state_files` / repo `create_sub_orchestrated` と同一
 /// derivation (repo_root basename) — CLI で書いた model を repo spawn 経路が読めるようにする。
-/// 明示 `--model` が無ければ config の `default-lane-model` に、それも未設定なら**無記録**
-/// （engine 側の user 既定に委ねる、doc 54 §8-11）に倒す（内部 helper `persist_lane_model_in`
-/// は従来通り None=no-op、既定解決はこの wrapper が担う）。
+/// 明示 `--model` が無ければ `settings.kdl` の既定（既定 agent が `claude` の場合のみ）に、
+/// それも未設定なら**無記録**（engine 側の user 既定に委ねる、doc 54 §8-11）に倒す
+/// （内部 helper `persist_lane_model_in` は従来通り None=no-op、既定解決はこの wrapper が担う）。
 /// 不正な model 名は Err で早期に弾く (worktree は作成済だが spawn 前に失敗を返す方が silent degrade より良い)。
 ///
 /// `repo_root` は [`config::find_repo_root`] 由来で **常に main worktree root** に正規化される
@@ -557,13 +572,11 @@ fn persist_lane_model(repo_root: &Path, lane: &str, model: Option<&str>) -> Resu
     // doc 54 §8-11: 明示 `--model` > settings.kdl の既定 > 無記録（engine 側の user 既定に
     // 委ねる）。mcp / sidebar 経路（create_sub_orchestrated）と同じ既定規則。
     //
-    // ⚠️ doc 59 P4: 既定は **agent と組で**引く。CLI の `vp lane new` は claude 前提で
-    // model を記録する経路なので、既定 agent が model を受け付けない（codex 等）なら
-    // 既定 model は当てない（`default_lane_pair` が組で解決済み）。
-    let effective = super::engine_model::resolve_default(
-        model,
-        crate::settings_file::default_lane_pair().1.as_deref(),
-    );
+    // ⚠️ doc 59 P4: 既定は **agent と組で**引く。CLI の `vp lane new` は claude 固定で
+    // model を記録する経路なので、既定 agent が claude 以外（codex / agy / grok 等）なら
+    // 既定 model は当てない（後段の `lane_watcher` → `repo/lane/lifecycle.rs` が既定 agent で解決する）。
+    let (default_agent, default_model) = crate::settings_file::default_lane_pair();
+    let effective = resolve_cli_lane_model(model, &default_agent, default_model.as_deref());
     persist_lane_model_in(
         &crate::config::vp_state_dir(),
         repo_root,
@@ -2182,6 +2195,26 @@ mod tests {
         let err =
             persist_lane_model_in(base, &repo_root, "feat", Some("opus; rm -rf /")).unwrap_err();
         assert!(err.contains("不正"), "injection 形は Err: {err}");
+    }
+
+    #[test]
+    fn resolve_cli_lane_model_does_not_leak_non_claude_default_model() {
+        // agy が既定 agent で model を持っていても、claude 固定の CLI 経路には流用しない
+        // （ClaudeSettings 汚染および session 1 の agent=claude 上書きを防ぐ）。
+        assert_eq!(
+            resolve_cli_lane_model(None, "agy", Some("gemini-3-pro")),
+            None
+        );
+        // claude が既定 agent のときは既定 model を適用する。
+        assert_eq!(
+            resolve_cli_lane_model(None, "claude", Some("opus")).as_deref(),
+            Some("opus")
+        );
+        // 明示 `--model` は既定 agent に関係なく優先される。
+        assert_eq!(
+            resolve_cli_lane_model(Some("sonnet"), "agy", Some("gemini-3-pro")).as_deref(),
+            Some("sonnet")
+        );
     }
 
     // --- test helpers ---

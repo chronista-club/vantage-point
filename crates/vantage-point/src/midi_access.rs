@@ -2,6 +2,7 @@
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OwnedPorts {
     pub device_id: String,
+    pub profile_id: String,
     pub lease: String,
     pub inputs: Vec<String>,
     pub outputs: Vec<String>,
@@ -27,17 +28,29 @@ impl MidiAccess {
     pub fn output(&self, name: &str) -> Option<String> {
         self.port(name, false)
     }
+    fn matches_port(port: &str, name: &str) -> bool {
+        port == name
+            || port
+                .split_once(" | ")
+                .is_some_and(|(_, physical)| physical == name)
+    }
     fn port(&self, name: &str, input: bool) -> Option<String> {
         self.owned
             .iter()
             .flat_map(|p| if input { &p.inputs } else { &p.outputs })
-            .find(|port| {
-                port.as_str() == name
-                    || port
-                        .split_once(" | ")
-                        .is_some_and(|(_, physical)| physical == name)
-            })
+            .find(|port| Self::matches_port(port.as_str(), name))
             .cloned()
+    }
+    /// ポート名（仮想名または物理表示名）から所有中の `(gear_id, profile_id)` を引く。
+    pub fn gear_for_port(&self, name: &str) -> Option<(String, String)> {
+        self.owned.iter().find_map(|p| {
+            let matched = p
+                .inputs
+                .iter()
+                .chain(p.outputs.iter())
+                .any(|port| Self::matches_port(port.as_str(), name));
+            matched.then(|| (p.device_id.clone(), p.profile_id.clone()))
+        })
     }
     /// device の出力 port（lease 中に service が作る仮想 port の名）。lease 外 / 未知の device は空
     pub fn outputs_for(&self, device_id: &str) -> Vec<String> {
@@ -67,6 +80,7 @@ mod tests {
         let mut access = MidiAccess::default();
         access.replace(vec![OwnedPorts {
             device_id: "roto".into(),
+            profile_id: "roto".into(),
             lease: "t".into(),
             inputs: vec!["Lnx/vp/x:3/1 | Roto-Control".into()],
             outputs: vec!["Lnx/vp/x:3/2 | Roto-Control".into()],
@@ -74,6 +88,10 @@ mod tests {
         assert_eq!(
             access.outputs_for("roto"),
             vec!["Lnx/vp/x:3/2 | Roto-Control".to_string()]
+        );
+        assert_eq!(
+            access.gear_for_port("Roto-Control"),
+            Some(("roto".into(), "roto".into()))
         );
         assert!(access.outputs_for("lpd8").is_empty());
     }
@@ -84,12 +102,14 @@ mod tests {
         access.replace(vec![
             OwnedPorts {
                 device_id: "lpd8".into(),
+                profile_id: "lpd8".into(),
                 lease: "a".into(),
                 inputs: vec!["Lnx/vp/a/1 | LPD8".into()],
                 outputs: vec!["Lnx/vp/a/2 | LPD8".into()],
             },
             OwnedPorts {
                 device_id: "xtouch".into(),
+                profile_id: "xtouch".into(),
                 lease: "b".into(),
                 inputs: vec!["Lnx/vp/b/3 | X-Touch INT".into()],
                 outputs: vec![],
@@ -109,6 +129,7 @@ mod tests {
     fn changed_generation_or_ports_requires_releasing_old_connections() {
         let old = OwnedPorts {
             device_id: "roto".into(),
+            profile_id: "roto".into(),
             lease: "a".into(),
             inputs: vec!["Lnx/vp/a/1 | Roto".into()],
             outputs: vec!["Lnx/vp/a/2 | Roto".into()],

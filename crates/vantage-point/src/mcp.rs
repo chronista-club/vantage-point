@@ -24,10 +24,10 @@ use crate::protocol::RepoMessage;
 // schema/vp-agent.kdl を SSOT に生成（cargo test -p vantage-point --test agent_tools_codegen）。
 // 生成された #[tool_router(router = agent_tool_router)] impl VantageMcp を constructor で
 // 手書き router と `Self::tool_router() + Self::agent_tool_router()` で合流する。
-// complete / wire_recv の imperative 本体だけは下の *_impl に手書きで残し、生成 wrapper が委譲する。
+// complete / wire_recv / wire_inbox / wire_send の imperative 本体だけは下の *_impl に手書きで残し、生成 wrapper が委譲する。
 #[path = "generated/agent_tools.rs"]
 mod agent_tools_generated;
-use agent_tools_generated::{CompleteParams, WireRecvParams, WireSendParams};
+use agent_tools_generated::{CompleteParams, WireInboxParams, WireRecvParams, WireSendParams};
 
 mod canvas;
 mod editor;
@@ -506,17 +506,17 @@ impl VantageMcp {
     // wiremsg / delegation の imperative helper（生成 tool wrapper から委譲）。
     //
     // tool 定義本体は schema/vp-agent.kdl → generated/agent_tools.rs に移行済
-    // （rebuild Epic L2 第二手、doc 27 §5）。ここに残すのは「宣言に落ちない」3 本:
-    //   - wire_recv: server が最大 timeout 秒ブロックするため outer timeout に +5s 余裕が要る（VP-163）。
-    //   - complete : outcome string → typed {kind, ...} の wire shape 変換 + validation。
-    //   - wire_send: body.category 省略時の default="command" 注入（body-field default が宣言に落ちない、B1）。
+    // （rebuild Epic L2 第二手、doc 27 §5）。ここに残すのは「宣言に落ちない」4 本:
+    //   - wire_recv : timeout clamp + outer timeout +5s 余裕（VP-163）+ agent_id 解決。
+    //   - wire_inbox: wire_recv と対称な agent_id 解決（省略時・"agent" 時のみ self_lane を引く）。
+    //   - complete  : outcome string → typed {kind, ...} の wire shape 変換 + validation。
+    //   - wire_send : body.category 省略時の default="command" 注入（B1）+ string body 自動ラップ。
     // ========================================================================
 
     /// wire_recv の本体（生成 tool wrapper `wire_recv` から委譲）。
     async fn wire_recv_impl(&self, params: WireRecvParams) -> Result<CallToolResult, McpError> {
         let timeout = params.timeout.unwrap_or(5).min(30);
-        // agent は wire_send の from と同じ self_lane 由来 address
-        let agent = self.self_lane.from_address()?;
+        let agent = resolve_mcp_query_agent(&self.self_lane, params.agent_id.as_deref())?;
         let payload = serde_json::json!({
             "agent": agent,
             "timeout": timeout,
@@ -530,6 +530,20 @@ impl VantageMcp {
                 std::time::Duration::from_secs(timeout + 5),
             )
             .await?;
+        Ok(CallToolResult::success(vec![
+            rmcp::model::ContentBlock::text(
+                serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "null".to_string()),
+            ),
+        ]))
+    }
+
+    /// wire_inbox の本体（生成 tool wrapper `wire_inbox` から委譲、repo 側 method は `wire_unread_count`）。
+    async fn wire_inbox_impl(&self, params: WireInboxParams) -> Result<CallToolResult, McpError> {
+        let agent = resolve_mcp_query_agent(&self.self_lane, params.agent_id.as_deref())?;
+        let payload = serde_json::json!({
+            "agent": agent,
+        });
+        let resp = self.quic_call("wire_unread_count", payload).await?;
         Ok(CallToolResult::success(vec![
             rmcp::model::ContentBlock::text(
                 serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "null".to_string()),
@@ -574,12 +588,7 @@ impl VantageMcp {
     /// 巻き込まない（= CC 限定 scope、global 反転による予期せぬ nudge を回避）。
     async fn wire_send_impl(&self, params: WireSendParams) -> Result<CallToolResult, McpError> {
         let __self_lane = self.self_lane.from_address()?;
-        // category 省略時のみ "command" を注入（明示された category は温存）。
-        let mut body = params.body;
-        if let Some(obj) = body.as_object_mut() {
-            obj.entry("category")
-                .or_insert_with(|| serde_json::Value::String("command".to_string()));
-        }
+        let body = prepare_mcp_wire_body(params.body)?;
         let payload = serde_json::json!({
             "from": __self_lane,
             "to": params.to,
@@ -594,6 +603,65 @@ impl VantageMcp {
             ),
         ]))
     }
+}
+
+/// MCP `wire_recv` / `wire_inbox` の照会先 agent アドレスを対称に解決する。
+///
+/// - `agent_id` が省略・空・空白のみ、または自己参照トークン `"agent"` の場合は `self_lane.from_address()`
+///   を使う（sublane ではその sublane 自身を指し、未登録 cwd では fail-closed で拒否する）。
+/// - 明示指定時は不正トークン（`"vp-cli"`、先頭/末尾の `/`・`@`、空セグメント `//`）を弾いたうえで
+///   [`WireMessage::canonicalize_query_agent`](crate::capability::wiremsg_store::WireMessage::canonicalize_query_agent) で正規化する。
+pub(crate) fn resolve_mcp_query_agent(
+    self_lane: &SelfLane,
+    agent_id: Option<&str>,
+) -> Result<String, McpError> {
+    let explicit = agent_id.map(str::trim).filter(|s| !s.is_empty());
+    match explicit {
+        None | Some("agent") => self_lane.from_address(),
+        Some(raw) => {
+            if raw == "vp-cli"
+                || raw.chars().any(char::is_whitespace)
+                || raw.starts_with('/')
+                || raw.ends_with('/')
+                || raw.starts_with('@')
+                || raw.ends_with('@')
+                || raw.contains("//")
+                || raw.contains("@/")
+                || raw.matches('@').count() > 1
+            {
+                return Err(McpError::invalid_params(
+                    format!("不正な agent_id です: '{raw}'"),
+                    None,
+                ));
+            }
+            let canonical =
+                crate::capability::wiremsg_store::WireMessage::canonicalize_query_agent(raw);
+            if canonical.is_empty()
+                || canonical == "agent"
+                || canonical == "vp-cli"
+                || canonical.ends_with('@')
+                || canonical.ends_with('/')
+            {
+                return Err(McpError::invalid_params(
+                    format!("不正な agent_id です: '{raw}'"),
+                    None,
+                ));
+            }
+            Ok(canonical)
+        }
+    }
+}
+
+/// MCP `wire_send` の body 正規化: 平文 string は `{"message": ...}` に包み、
+/// 文字列化 JSON object は展開したうえで、`category` 省略時に `"command"` を補う。
+pub(crate) fn prepare_mcp_wire_body(raw: serde_json::Value) -> Result<serde_json::Value, McpError> {
+    let mut body = crate::daemon::wire_ops::coerce_wire_body(Some(raw))
+        .map_err(|e| McpError::invalid_params(e, None))?;
+    if let Some(obj) = body.as_object_mut() {
+        obj.entry("category")
+            .or_insert_with(|| serde_json::Value::String("command".to_string()));
+    }
+    Ok(body)
 }
 
 // router は combined router を持つ `self.tool_router` field を指す（new() で
@@ -1129,5 +1197,109 @@ mod tests {
         assert_eq!(rpc_response_error(&serde_json::json!(null)), None);
         assert_eq!(rpc_response_error(&serde_json::json!([1, 2, 3])), None);
         assert_eq!(rpc_response_error(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn prepare_mcp_wire_body_wraps_string_and_injects_default_command_category() {
+        let from_plain = prepare_mcp_wire_body(serde_json::json!("PR #1295 ready")).expect("plain");
+        assert_eq!(
+            from_plain,
+            serde_json::json!({"message": "PR #1295 ready", "category": "command"})
+        );
+
+        let from_str_obj =
+            prepare_mcp_wire_body(serde_json::json!("{\"kind\":\"ready\"}")).expect("str obj");
+        assert_eq!(
+            from_str_obj,
+            serde_json::json!({"kind": "ready", "category": "command"})
+        );
+
+        let explicit_event =
+            prepare_mcp_wire_body(serde_json::json!({"message": "fyi", "category": "event"}))
+                .expect("event");
+        assert_eq!(
+            explicit_event,
+            serde_json::json!({"message": "fyi", "category": "event"})
+        );
+        let str_event = prepare_mcp_wire_body(serde_json::json!(
+            "{\"message\":\"fyi\",\"category\":\"event\"}"
+        ))
+        .expect("str event");
+        assert_eq!(
+            str_event,
+            serde_json::json!({"message": "fyi", "category": "event"})
+        );
+        assert!(prepare_mcp_wire_body(serde_json::json!("[1, 2]")).is_err());
+    }
+
+    #[test]
+    fn resolve_mcp_query_agent_is_symmetric_and_preserves_sublane_and_fail_closed() {
+        let lead = SelfLane {
+            lane_name: crate::repo::lane::ROOT_LANE_NAME.to_string(),
+            sub_parent: None,
+            root_repo: Some("creo-memories".to_string()),
+        };
+        let sub = SelfLane {
+            lane_name: "purge-worker".to_string(),
+            sub_parent: Some("creo-memories".to_string()),
+            root_repo: None,
+        };
+        let unresolved = SelfLane {
+            lane_name: crate::repo::lane::ROOT_LANE_NAME.to_string(),
+            sub_parent: None,
+            root_repo: None,
+        };
+
+        // 省略・空・空白・"agent" は self_lane を使う（sublane では sublane 自身、未登録 cwd は fail-closed）
+        for omitted in [None, Some(""), Some("   "), Some("agent")] {
+            assert_eq!(
+                resolve_mcp_query_agent(&lead, omitted).expect("lead self"),
+                "agent@creo-memories"
+            );
+            assert_eq!(
+                resolve_mcp_query_agent(&sub, omitted).expect("sub self"),
+                "agent@creo-memories/purge-worker"
+            );
+            assert!(
+                resolve_mcp_query_agent(&unresolved, omitted).is_err(),
+                "未登録 cwd で {omitted:?} は fail-closed であるべき"
+            );
+        }
+
+        // 明示エイリアス指定時は未登録 cwd でも対称に canonical へ解決する
+        for alias in [
+            "creo-memories",
+            "agent@creo-memories",
+            "creo-memories/lane/lead",
+        ] {
+            assert_eq!(
+                resolve_mcp_query_agent(&unresolved, Some(alias)).expect("explicit lead"),
+                "agent@creo-memories"
+            );
+        }
+        assert_eq!(
+            resolve_mcp_query_agent(&unresolved, Some("creo-memories/lane/purge-worker"))
+                .expect("explicit sub"),
+            "agent@creo-memories/purge-worker"
+        );
+
+        // 不正な agent_id は invalid_params で拒否
+        for invalid in [
+            "vp-cli",
+            "/bad",
+            "bad/",
+            "@bad",
+            "bad@",
+            "a//b",
+            "agent@/lead",
+            "a@b@c",
+            "creo-memories /lead",
+            "foo bar",
+        ] {
+            assert!(
+                resolve_mcp_query_agent(&lead, Some(invalid)).is_err(),
+                "invalid agent_id should error: {invalid}"
+            );
+        }
     }
 }

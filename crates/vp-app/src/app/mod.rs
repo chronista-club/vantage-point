@@ -329,7 +329,10 @@ pub fn run() -> anyhow::Result<()> {
                     // Each window has its own device subscription. Consume only the target's
                     // copy; forwarding other copies would execute one physical gesture twice.
                     if let AppEvent::DeviceEvent { ref payload } = event
-                        && payload.get("kind").and_then(|v| v.as_str()) == Some("control_event")
+                        && matches!(
+                            payload.get("kind").and_then(|v| v.as_str()),
+                            Some("control_event" | "script_action")
+                        )
                         && !midi_target.accepts(id)
                     {
                         return;

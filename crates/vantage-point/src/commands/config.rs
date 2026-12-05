@@ -99,7 +99,7 @@ const SETTABLE_KEYS: [(&str, KeyKind, &str); 4] = [
     (
         "default-agent",
         KeyKind::Str,
-        "新しい lane の既定 agent（claude | codex）。空文字で未設定に戻す",
+        "新しい lane の既定 agent（claude | codex | agy | grok）。空文字で未設定に戻す",
     ),
     (
         "default-model",

@@ -91,26 +91,29 @@ pub const DEFAULT_IDLE_TIMEOUT_MINUTES: u64 = 5;
 /// `default-lane-model "claude-opus-5"` という **意味のない組み合わせが表現できて**しまった。
 /// 1 つの node にすれば、その穴が設定の形そのもので塞がる。
 ///
-/// ## 対象 agent を絞る理由
+/// ## 対象 agent
 ///
-/// mako 裁定 2026-08-31「まずは対象は **claude と codex** のみで良い」。
-/// grok / opencode / vpcode も lane では使えるが、**既定にはしない**（使う時に選ぶ）。
+/// mako 裁定 2026-12-03: 既定に選べる対象は **`claude` / `codex` / `agy` / `grok`** の 4 エンジン。
+/// `opencode` / `vpcode` 等も lane では使えるが、既定にはしない（使う時に選ぶ）。
+/// なお、全ハーネスともモデル選択は Chat 部のピッカーへ一本化したため設定 UI の model 欄は撤去したが、
+/// 既存 `settings.kdl`・CLI・プロトコル互換のため `model` フィールド自体は維持する。
 #[derive(Debug, Clone, Default, PartialEq, KdlDeserialize, KdlSerialize)]
 #[kdl(name = "default-lane")]
 pub struct DefaultLane {
-    /// 既定の agent（`claude` / `codex`）。未設定なら `claude`。
+    /// 既定の agent（`claude` / `codex` / `agy` / `grok`）。未設定なら `claude`。
     #[kdl(property)]
     pub agent: Option<String>,
     /// 既定の model alias。**agent が受け付ける場合のみ意味を持つ**。
     ///
-    /// ⚠️ codex は VP から model を渡していない（`EngineKind::model_choices` が空）ので、
-    /// ここに値があっても無視される。設定する側（`settings/set` / GUI）が先に弾く。
+    /// ⚠️ `codex` / `grok` は既定 model の単独指定（[`agent_accepts_model`] /
+    /// `EngineKind::takes_model_intent`）を受け付けないため、ここに値があっても無視される。
+    /// 設定する側（`settings/set`）が先に弾く。
     #[kdl(property)]
     pub model: Option<String>,
 }
 
-/// 既定 agent に選べるもの（doc 59 P4、mako 裁定 = claude と codex のみ）。
-pub const SELECTABLE_AGENTS: [&str; 2] = ["claude", "codex"];
+/// 既定 agent に選べるもの（doc 59 P4、2026-12-03 mako 裁定 = claude / codex / agy / grok）。
+pub const SELECTABLE_AGENTS: [&str; 4] = ["claude", "codex", "agy", "grok"];
 
 /// 既定 agent の fallback。
 pub const DEFAULT_AGENT: &str = "claude";
@@ -376,8 +379,10 @@ mod tests {
     }
 
     #[test]
-    fn selectable_agents_are_claude_and_codex_only() {
-        // mako 裁定 2026-08-31。grok / opencode / vpcode も lane では使えるが既定にはしない。
+    fn selectable_agents_are_claude_codex_agy_and_grok() {
+        // mako 裁定 2026-12-03。claude / codex / agy / grok を既定に選べる。
+        // opencode / vpcode 等は lane では使えるが既定にはしない。
+        assert_eq!(SELECTABLE_AGENTS, ["claude", "codex", "agy", "grok"]);
         for a in SELECTABLE_AGENTS {
             let l = DefaultLane {
                 agent: Some(a.into()),
@@ -385,40 +390,50 @@ mod tests {
             };
             assert_eq!(l.agent_effective(), a, "agent={a}");
         }
-        let grok = DefaultLane {
-            agent: Some("grok".into()),
-            model: None,
-        };
-        assert_eq!(
-            grok.agent_effective(),
-            "claude",
-            "既定に選べるのは 2 つだけ"
-        );
+        for rejected in ["opencode", "vpcode", "nonexistent"] {
+            let l = DefaultLane {
+                agent: Some(rejected.into()),
+                model: None,
+            };
+            assert_eq!(
+                l.agent_effective(),
+                "claude",
+                "対象外 agent={rejected} は claude に fallback"
+            );
+        }
     }
 
     #[test]
     fn model_is_dropped_when_the_agent_cannot_take_one() {
         // ⚠️ **P4 の核心**。旧実装は agent を見ずに model を返したため、
-        // codex の session に claude の model 名が載る組み合わせが作れた。
-        let bad = DefaultLane {
-            agent: Some("codex".into()),
-            model: Some("claude-opus-5".into()),
-        };
-        assert_eq!(bad.agent_effective(), "codex");
-        assert_eq!(
-            bad.model_effective(),
-            None,
-            "codex は model を受け付けないので落とす"
-        );
+        // codex / grok の session に claude の model 名が載る組み合わせが作れた。
+        for agent in ["codex", "grok"] {
+            let bad = DefaultLane {
+                agent: Some(agent.into()),
+                model: Some("claude-opus-5".into()),
+            };
+            assert_eq!(bad.agent_effective(), agent);
+            assert_eq!(
+                bad.model_effective(),
+                None,
+                "{agent} は model を受け付けないので落とす"
+            );
+        }
     }
 
     #[test]
     fn model_survives_for_an_agent_that_takes_one() {
-        let good = DefaultLane {
+        let good_claude = DefaultLane {
             agent: Some("claude".into()),
             model: Some("claude-opus-5".into()),
         };
-        assert_eq!(good.model_effective(), Some("claude-opus-5"));
+        assert_eq!(good_claude.model_effective(), Some("claude-opus-5"));
+
+        let good_agy = DefaultLane {
+            agent: Some("agy".into()),
+            model: Some("gemini-3-pro".into()),
+        };
+        assert_eq!(good_agy.model_effective(), Some("gemini-3-pro"));
     }
 
     #[test]
@@ -488,12 +503,17 @@ mod tests {
 
     #[test]
     fn agent_accepts_model_follows_the_engine_capability() {
-        // 一覧を独自に持たず `EngineKind::model_choices` を見る = engine が model を
+        // 一覧を独自に持たず `EngineKind::takes_model_intent` を見る = engine が model を
         // 受けるようになった時に片方だけ古くならない。
         assert!(agent_accepts_model("claude"));
         assert!(
             !agent_accepts_model("codex"),
-            "codex は今 model_choices が空"
+            "codex は model 単独指定を受け付けない"
+        );
+        assert!(agent_accepts_model("agy"), "agy は model 指定を受け付ける");
+        assert!(
+            !agent_accepts_model("grok"),
+            "grok は engine 側で model を選択する"
         );
         assert!(!agent_accepts_model("nonexistent"));
     }

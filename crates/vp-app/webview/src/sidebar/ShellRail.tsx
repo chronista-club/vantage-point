@@ -128,17 +128,22 @@ export const SHELL_RAIL_CSS = `
   border:1px solid transparent;border-radius:8px;background:transparent;color:var(--lg-mute,#5C7A85);
   transition:background .12s ease,color .12s ease,border-color .12s ease;}
 #sidebar-root button[data-rail]:hover{color:var(--lg-hot,#EAFBFF);background:var(--lg-veil-3);}
-/* 選択中の rail は選択行（横タブ）と同じ面の色で示す — 光らせない（光 = 注意は needs-you の専有）。 */
+/* 選択中の rail は選択行と同じ面の色・輪郭色で示す — 光らせない（光 = 注意は needs-you の専有）。 */
 #sidebar-root button[data-rail][aria-current="page"]{color:var(--lg-hot,#EAFBFF);
   background:var(--sb-selection-bg);border-color:var(--sb-selection-border);}
 #sidebar-root button[data-rail]:focus-visible{outline:1px solid var(--sb-selection-border);outline-offset:1px;}
 /* rail icon の用事 dot（Lanes = input 待ちの lane が在る）— slim badge の awaiting と同じ語彙。 */
 .vp-rail-flag{position:absolute;top:3px;right:3px;width:7px;height:7px;border-radius:50%;
   background:var(--sb-conn-hitl,#FF4A2D);}
-/* peek の面は Light Grid の地（void）のまま。右の境界線は .vp-sidebar-shell の inset が引くので、
-   creo-ui の border は外す（二重線にしない）。 */
+/* peek の面は Light Grid の地（void）のまま。右端の縦境界線は header〜MachineStrip 下端まで
+   スッと通る控えめな 1px 実線（--lg-hairline を基調に --sb-selection-border を 25% だけ混ぜ、
+   void とメイン背景 #151c27 の境でも沈みすぎず選択枠より静かに収まる色調）。
+   .vp-sidebar-shell ではなく peek（[data-expanded="true"]）側に置くことで、slim（data-expanded="false"）
+   時に Rail 列の border-right（--lg-hairline）と二重線・色干渉を起こさない。 */
 #sidebar-root [data-region="leftEdge"] > [data-expanded]{background:transparent;}
-#sidebar-root [data-region="leftEdge"] > [data-expanded="true"]{border-right:none;}
+#sidebar-root [data-region="leftEdge"] > [data-expanded="true"]{box-sizing:border-box;
+  border-right:1px solid var(--lg-hairline,#12222b);
+  border-right-color:color-mix(in srgb,var(--sb-selection-border) 25%,var(--lg-hairline,#12222b));}
 /* ② 3D の動き（spec mem_1ChYVN1uqfTbkG5DyUgTSx）。
    ⚠️ 静止中は transform / perspective を何も残さない — どちらも position:fixed の子孫の containing block を
    作る。今の peek の中に fixed の popup は無い（ContextMenu は Shell 直下、AtlasPicker は body へ portal）が、

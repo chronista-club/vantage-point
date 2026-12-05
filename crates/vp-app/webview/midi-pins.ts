@@ -2,10 +2,23 @@ import type { LaneTarget } from './midi-navigation';
 import type { FleetPayload } from './fleet';
 import type { FleetFeedback } from './fleet';
 
-export interface NavigationFeedback { enabled: boolean; pads: {index:number;filled:boolean;color:number[]}[] }
+export interface NavigationFeedback {
+  enabled: boolean;
+  pads: {index:number;filled:boolean;color:number[]}[];
+  active_lane?: string | null;
+  currents?: LaneTarget[];
+}
 export function navigationFeedback(gallery: FleetFeedback, navigation: NavigationFeedback): FleetFeedback | null {
   // LPD8 の pad 1〜8 はすべてピン。gallery の Scene slot 点灯は投影しない。
-  return navigation.enabled ? {...gallery,pads:[...navigation.pads]} : null;
+  // Luau MIDI スクリプト用に前面 Window の active_lane と CURRENTs 順 lane 一覧も載せる。
+  return navigation.enabled
+    ? {
+        ...gallery,
+        pads: [...navigation.pads],
+        active_lane: navigation.active_lane ?? null,
+        currents: navigation.currents ? [...navigation.currents] : [],
+      }
+    : null;
 }
 
 /** LPD8 の pad 1〜8（内部 index 0〜7）がそのままピン #1〜#8。 */

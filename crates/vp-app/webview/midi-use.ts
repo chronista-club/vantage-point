@@ -1,5 +1,13 @@
-import { midiControlProfiles as supported } from "./midi-device-layout";
+import { isDeviceSupported } from "./midi-device-layout";
 import { createMidiDeviceView, type MidiDeviceView } from "./midi-device-view";
+
+/** daemon の `midi_service_status()` が返す 1 機材分の Luau スクリプト状態 */
+export interface ScriptStatusSummary {
+	gear_id: string;
+	path: string;
+	source: "user" | "builtin";
+	error?: string | null;
+}
 
 /** Per-device use settings. The daemon owns the client and all MIDI I/O. */
 export interface Device {
@@ -18,6 +26,9 @@ export interface MidiUseStatus {
 	error?: string | null;
 	request_error?: string;
 	snapshot?: { sequence: number; session_id: string; gears: Device[] } | null;
+	supported_gears?: string[];
+	scripts?: ScriptStatusSummary[];
+	scripts_dir?: string;
 }
 type Send = (payload: Record<string, unknown>) => void;
 let root: HTMLElement | null = null;
@@ -124,7 +135,7 @@ function stateLabel(device: Device): string {
 		return device.assignment.client_id === "vp"
 			? "使用 ON・未接続（接続すると再開）"
 			: "未接続";
-	if (!supported.has(device.profile_id)) return "VP の操作割り当て未対応";
+	if (!isDeviceSupported(device, status)) return "VP の操作割り当て未対応";
 	if (!status.enabled && device.assignment.client_id === "vp")
 		return "全体 OFF・使用設定は保持";
 	if (
@@ -252,7 +263,20 @@ function draw() {
 		select.dataset.midiSelect = d.gear_id;
 		name.append(select);
 		const detail = element("span", stateLabel(d));
-		if (d.profile_id === "nanokontrol") detail.append(" · 標準 CC (ch1)、LED 表示は未対応");
+		const script = status.scripts?.find(
+			(s) => s.gear_id === d.gear_id || s.gear_id === d.profile_id,
+		);
+		if (script) {
+			if (script.error) {
+				const errSpan = element("span", ` · Luau エラー: ${script.error}`);
+				errSpan.className = "midi-use-error";
+				detail.append(errSpan);
+			} else if (script.source === "user") {
+				detail.append(` · Luau スクリプト適用中 (${script.path})`);
+			} else {
+				detail.append(" · Luau スクリプト適用中 (builtin)");
+			}
+		}
 		detail.className = "midi-use-caption";
 		name.append(detail);
 		const label = element("label");
@@ -264,7 +288,7 @@ function draw() {
 		input.disabled =
 			!status.enabled ||
 			!status.connected ||
-			!supported.has(d.profile_id) ||
+			!isDeviceSupported(d, status) ||
 			d.phase === "releasing";
 		input.onchange = () => {
 			if (

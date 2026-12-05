@@ -960,23 +960,43 @@ pub fn root_in(base: &Path, repo: &str, lane: &str) -> SessionKey {
     }
 }
 
+/// root session の `(key, agent, mode, conversation)` を 1 回の disk read で一体取得したスナップショット。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootSessionSnapshot {
+    pub key: SessionKey,
+    pub agent: String,
+    pub mode: SessionMode,
+    pub conversation: Option<String>,
+}
+
+/// **root session の `(key, agent, mode, conversation)`** を 1 回の read でアトミックに読む。
+///
+/// file 不在 / 破損は `None` を返し、呼び手（`delivery_actor` / `wire_ops`）が `LaneInfo` 側の
+/// スナップショットへ一体でフォールバックすることで、`root_agent`（`LaneInfo`）と `root_mode`（disk）の
+/// 情報源分裂（torn read）を防ぐ。
+pub fn root_snapshot_in(base: &Path, repo: &str, lane: &str) -> Option<RootSessionSnapshot> {
+    let raw = std::fs::read_to_string(registry_file_in(base, repo, lane)).ok()?;
+    let reg = serde_json::from_str::<SessionRegistry>(&raw).ok()?;
+    if !reg.is_valid() {
+        return None;
+    }
+    let entry = reg.sessions.iter().find(|s| s.key == reg.root)?;
+    Some(RootSessionSnapshot {
+        key: entry.key,
+        agent: entry.agent.clone(),
+        mode: entry.mode,
+        conversation: entry.conversation.clone(),
+    })
+}
+
 /// **root session の mode** だけを軽量に読む（file 不在 / 破損は Tui = 従来の既定）。
 ///
 /// doc 47 §4: 旧 `console_mode::last()` の後継。lane の器（slot / mailbox）に化身するのは
 /// root なので、「PTY を立てるか」「nudge をどちらの method で送るか」は root の mode で決まる。
 pub fn root_mode_in(base: &Path, repo: &str, lane: &str) -> SessionMode {
-    let Ok(raw) = std::fs::read_to_string(registry_file_in(base, repo, lane)) else {
-        return SessionMode::Tui;
-    };
-    match serde_json::from_str::<SessionRegistry>(&raw) {
-        Ok(reg) if reg.is_valid() => reg
-            .sessions
-            .iter()
-            .find(|s| s.key == reg.root)
-            .map(|s| s.mode)
-            .unwrap_or_default(),
-        _ => SessionMode::Tui,
-    }
+    root_snapshot_in(base, repo, lane)
+        .map(|s| s.mode)
+        .unwrap_or(SessionMode::Tui)
 }
 
 /// root session の mode を書き替える（doc 47 §4 — 旧 `console_mode::record()` の後継）。
@@ -1138,6 +1158,11 @@ pub fn create_root(
         agent,
         mode,
     )
+}
+
+/// 本番 base での root_snapshot。
+pub fn root_snapshot(repo: &str, lane: &str) -> Option<RootSessionSnapshot> {
+    root_snapshot_in(&crate::config::vp_state_dir(), repo, lane)
 }
 
 /// 本番 base での root_mode（旧 `console_mode::last` の後継）。

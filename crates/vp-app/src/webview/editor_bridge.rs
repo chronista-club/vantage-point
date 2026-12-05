@@ -138,7 +138,7 @@ pub(crate) fn fleet_dispatch_js(payload: &serde_json::Value) -> Option<String> {
             "window.dispatchEvent(new CustomEvent('vp:midi-unavailable',{{detail:{body}}}))"
         ));
     }
-    if kind != Some("control_event") {
+    if !matches!(kind, Some("control_event" | "script_action")) {
         return None;
     }
     // serde_json::to_string の出力はそのまま JS literal として合法 (JSON ⊂ JS)
@@ -164,6 +164,20 @@ mod fleet_dispatch_js_tests {
         assert!(js.contains("window.vpFleet"));
         assert!(js.contains("\"port_name\":\"ROTO-CONTROL\""));
         assert!(js.contains("\"type\":\"knob\""));
+    }
+
+    #[test]
+    fn script_action_becomes_dispatch_call() {
+        let payload = json!({
+            "kind": "script_action",
+            "port_name": "nanoKONTROL2 SLIDER/KNOB",
+            "action": {"type": "select_pin", "slot": 1},
+        });
+        let js = fleet_dispatch_js(&payload).expect("script_action は転送される");
+        assert!(js.contains("vp:midi-navigation"));
+        assert!(js.contains("window.vpFleet"));
+        assert!(js.contains("\"kind\":\"script_action\""));
+        assert!(js.contains("\"type\":\"select_pin\""));
     }
 
     #[test]

@@ -22,11 +22,19 @@ export interface FleetControlEvent {
 	velocity?: number;
 }
 
-/** DeviceEvent::ControlEvent の payload（app.rs `fleet_dispatch_js` が転送する形） */
+/** Luau MIDI スクリプト（`DeviceEvent::ScriptAction`）が発行するアクション形 */
+export type ScriptAction =
+	| { type: "select_pin"; slot: number }
+	| { type: "step_lane"; delta: number }
+	| { type: "select_lane"; address: string }
+	| { type: "set_pane_share"; pane_index: number; share: number };
+
+/** DeviceEvent::ControlEvent / ScriptAction の payload（editor_bridge.rs `fleet_dispatch_js` が転送する形） */
 export interface FleetPayload {
 	kind?: string;
 	port_name?: string;
 	event?: FleetControlEvent;
+	action?: ScriptAction;
 }
 
 /**
@@ -42,14 +50,13 @@ export type FleetOp =
 	| { op: "scrub"; t: number }
 	| { op: "pad"; slot: number; pressed: boolean };
 
-export type FleetDevice = "roto" | "xtouch" | "lpd8" | "nanokontrol";
+export type FleetDevice = "roto" | "xtouch" | "lpd8";
 
 /** port 名 → 機材種別（Devices の port pattern と同じ部分一致規約） */
 export function deviceOf(portName: string): FleetDevice | null {
 	if (portName.includes("Roto")) return "roto";
 	if (portName.includes("X-Touch")) return "xtouch";
 	if (portName.includes("LPD8")) return "lpd8";
-	if (portName.toLowerCase().includes("nanokontrol")) return "nanokontrol";
 	return null;
 }
 
@@ -65,6 +72,8 @@ export interface FleetFeedback {
 	knobs: { index: number; value: number }[];
 	fader: number | null;
 	pads: { index: number; filled: boolean; color?: number[] }[];
+	active_lane?: string | null;
+	currents?: { path: string; address: string }[];
 }
 
 /** Scene slot 数（nanoKONTROL の button 8 個。LPD8 の pad は Lane ピン — doc 81） */
@@ -96,6 +105,25 @@ export function computeFeedback(opts: {
 	return { knobs, fader, pads };
 }
 
+/** Luau スクリプト由来の `ScriptAction` → gallery 操作（純 calculation）。 */
+export function mapScriptAction(action: ScriptAction): FleetOp | null {
+	if (
+		action.type === "set_pane_share" &&
+		Number.isInteger(action.pane_index) &&
+		action.pane_index >= 0 &&
+		action.pane_index < 8 &&
+		typeof action.share === "number" &&
+		Number.isFinite(action.share)
+	) {
+		return {
+			op: "share",
+			paneIndex: action.pane_index,
+			share: Math.min(clamp01(action.share), MAX_KNOB_SHARE),
+		};
+	}
+	return null;
+}
+
 /** 物理入力 1 件 → 論理操作（対応が無ければ null = 無視）。純 calculation */
 export function mapControl(portName: string, event: FleetControlEvent): FleetOp | null {
 	const device = deviceOf(portName);
@@ -112,21 +140,6 @@ export function mapControl(portName: string, event: FleetControlEvent): FleetOp 
 			}
 			if (event.type === "fader_touch" && event.index === 0) {
 				return { op: "touch", source: "xtouch:fader0", pressed: event.pressed === true };
-			}
-			return null;
-		case "nanokontrol":
-			if (
-				(event.type === "knob" || event.type === "fader") &&
-				event.index >= 0 && event.index < 8 &&
-				typeof event.value === "number"
-			) {
-				return {
-					op: "share", paneIndex: event.index,
-					share: Math.min(clamp01(event.value), MAX_KNOB_SHARE),
-				};
-			}
-			if (event.type === "button" && event.index >= 0 && event.index < 8) {
-				return { op: "pad", slot: event.index, pressed: event.pressed === true };
 			}
 			return null;
 		case "lpd8":
