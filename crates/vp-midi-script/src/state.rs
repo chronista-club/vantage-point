@@ -1,0 +1,68 @@
+//! Luau へ渡す読み取り専用スナップショット `VpState` と、`on_midi` が収集する `ScriptAction`。
+
+use serde::{Deserialize, Serialize};
+
+/// Luau スクリプトの `on_midi` / `render_leds` に渡す VP 状態スナップショット（読み取り専用）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpState {
+    /// 前面 `midi_target` Window が見ている lane canonical address。
+    /// Settings / Devices 等の component 表示中や未選択時は `None`。
+    pub active_lane: Option<String>,
+    /// ピン #1〜#8 のスナップショット（配列添字 0..8 が Luau 側 1..8 に対応）。
+    pub pins: [Option<PinSnapshot>; 8],
+    /// 全稼働 lane の配列（CURRENTs 順）。
+    pub lanes: Vec<LaneSnapshot>,
+}
+
+/// ピン 1 枠分の読み取り専用情報。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinSnapshot {
+    /// 1-based スロット番号（`1..=8`）。
+    pub slot: u8,
+    /// lane canonical address（例: `"vantage-point/lane/lead"`）。
+    pub address: String,
+    /// 所属 repo のパス。
+    pub path: String,
+    /// ピン色（`"#rrggbb"`）。
+    pub color: String,
+    /// 現在稼働中の lane に存在するか。
+    pub present: bool,
+    /// 前面 Window の `active_lane` と一致するか。
+    pub active: bool,
+    /// ユーザ入力待ち（`AwaitingUser` または `ProgressPhase::Requesting`）か。
+    pub needs_you: bool,
+}
+
+/// 稼働中 lane 1 件の読み取り専用情報。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneSnapshot {
+    /// lane canonical address。
+    pub address: String,
+    /// repo 名。
+    pub repo: String,
+    /// lane 名。
+    pub name: String,
+    /// 前面 Window の `active_lane` と一致するか。
+    pub active: bool,
+    /// ユーザ入力待ちか。
+    pub needs_you: bool,
+}
+
+/// Luau の `on_midi(msg, state, act)` が発行する論理アクション。
+///
+/// `DeviceEvent::ScriptAction` の `action` フィールドとして wire 配信される。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ScriptAction {
+    /// ピン #1〜#8 を選択（1-based `slot: 1..=8`）。
+    SelectPin { slot: u8 },
+    /// CURRENTs 上で `delta` 分だけ前後移動（例: `-1` / `1`）。
+    StepLane { delta: i32 },
+    /// 指定 canonical address の lane を直接選択。
+    SelectLane { address: String },
+    /// gallery の pane share を変更。
+    ///
+    /// Luau API `act:set_pane_share(pane_index, share)` は 1-based (`1..=8`) を受け取るが、
+    /// 内部 wire では `vpFleet` と整合させるため 0-based (`0..=7`) に変換し、`share` は `0.0..=1.0` にクランプする。
+    SetPaneShare { pane_index: u8, share: f32 },
+}

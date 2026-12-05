@@ -9,7 +9,10 @@ it('only the MIDI target sends feedback and the pins own all eight pad LEDs', ()
   const pads = [{index:0,filled:true,color:[1,2,3]}];
   expect(pins.navigationFeedback(gallery,{enabled:false,pads})).toBeNull();
   // Scene slot の点灯（gallery の pads）は残さない — pad 1〜8 は全部ピン
-  expect(pins.navigationFeedback(gallery,{enabled:true,pads})).toEqual({...gallery,pads});
+  expect(pins.navigationFeedback(gallery,{enabled:true,pads})).toEqual({...gallery,pads,active_lane:null,currents:[]});
+  expect(pins.navigationFeedback(gallery,{enabled:true,pads,active_lane:'a/root',currents:[a,b]})).toEqual({
+    ...gallery,pads,active_lane:'a/root',currents:[a,b],
+  });
 });
 
 it('moves a pin without duplicates, replaces slots, and preserves custom colors and brightness', () => {

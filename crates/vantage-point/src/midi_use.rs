@@ -198,6 +198,10 @@ async fn run(
                 setups.tick(&statuses).await;
                 // ROTO surface: needs-you を LED に写す（design 84 §LED）。setup 同期と同じ tick に相乗り
                 project_needs_you(registry, &mut surfaces, &statuses, setups.pin_addresses()).await;
+                // Luau MIDI スクリプト面: 200ms tick でピン変化・needs_you・ホットリロードを LED 投影へ反映
+                if let Some(devices) = registry.upgrade() {
+                    devices.read().await.project_script_leds().await;
+                }
             }
             tokio::select! {
                 _ = shutdown.cancelled() => break,

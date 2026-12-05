@@ -1,6 +1,13 @@
 import type { Device, MidiUseStatus } from "./midi-use";
 
 export const midiControlProfiles = new Set(["roto", "lpd8", "xtouch", "nanokontrol"]);
+
+/** 既存ビルトイン機材、または daemon が報告する Luau スクリプト対応機材であれば true。 */
+export function isDeviceSupported(d: Device, status: MidiUseStatus): boolean {
+	if (midiControlProfiles.has(d.profile_id)) return true;
+	const dynamic = status.supported_gears;
+	return Array.isArray(dynamic) && (dynamic.includes(d.gear_id) || dynamic.includes(d.profile_id));
+}
 export type DeviceAppearance = "held" | "released" | "idle" | "unsupported";
 export type ControlKind = "knob" | "fader" | "pad" | "button" | "lcd";
 export interface DeviceControl {
@@ -27,14 +34,14 @@ export function deviceGrid(count: number, aspect: number): { columns: number; ro
 /** Ownership alone does not prove a live lease. Never light a stale snapshot. */
 export function deviceAppearance(d: Device, status: MidiUseStatus): DeviceAppearance {
 	if (!status.connected || !d.present || d.error) return "idle";
-	if (!midiControlProfiles.has(d.profile_id)) return "unsupported";
+	if (!isDeviceSupported(d, status)) return "unsupported";
 	if (status.enabled && d.phase === "active" && d.assignment.client_id === "vp" &&
 		d.lease?.session_id === status.snapshot?.session_id && !!d.lease?.session_id) return "held";
 	return "released";
 }
 
 /** Display geometry, not a MIDI parser. Protocol counts: midistage-profiles/device_profile.rs.
- * Coordinates are schematic (not measured CAD); nanoKONTROL remains unsupported by VP. */
+ * Coordinates are schematic (not measured CAD); nanoKONTROL2 uses built-in nanokontrol2.luau. */
 export function deviceLayout(profile: string): DeviceLayout {
 	const controls: DeviceControl[] = [];
 	const add = (id: string, kind: ControlKind, x: number, z: number, width = 0.22, depth = width) =>

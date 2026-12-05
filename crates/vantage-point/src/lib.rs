@@ -73,3 +73,5 @@ pub mod usage;
 mod midi_access;
 #[cfg(feature = "midi")]
 pub mod midi_use;
+#[cfg(feature = "midi")]
+pub mod nanokontrol_sysex;

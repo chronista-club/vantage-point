@@ -289,6 +289,9 @@ const DAEMON_CONTROL_OMITTED_BY_DESIGN: &[&str] = &[
     "devices/midi",
     // Per-device handoff has the same human-operated boundary as the master switch.
     "devices/midi-use",
+    // KORG nanoKONTROL2 の Flash 書き込み（LED Mode 切替）を含む機材設定 RPC。
+    // 実機書き込み系は人間の明示 CLI (`vp midi nanokontrol`) に留め、agent へは露出しない。
+    "devices/midi-nanokontrol",
     // ACTIONS の永続化（doc 57 Phase 4、vp-app sidebar 専用）。**agent には露出しない** —
     // 一覧まるごとの書き込み + `removed` の明示削除を持つので、形の違う 1 回の呼び出しが
     // user の memory を消しうる。agent が Action を足したいなら creo の MCP（`remember` 等）で

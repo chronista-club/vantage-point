@@ -2,7 +2,7 @@
 
 > **Status**: Active
 > **Created**: 2025-12-16
-> **Updated**: 2026-07-27
+> **Updated**: 2026-12-05
 
 ---
 
@@ -93,6 +93,17 @@ wiremsg は agent 間メッセージングの substrate。 message は中央 sto
 - [ ] MIDI 入力で PTY にテキスト送信
 - [ ] MIDI 入力でチャットキャンセル
 - [ ] LED で Agent 状態表示
+
+### REQ-CAP-022: MIDI Luau スクリプティング層（`vp-midi-script`）& LNX 一本道
+
+**実装**: `crates/vp-midi-script/` + `crates/vantage-point/src/devices.rs` + `crates/vantage-point/src/nanokontrol_sysex.rs` + `crates/vantage-point/src/commands/midi.rs` + `crates/vp-app/webview/`
+**設計**: [design/92-midi-luau-surface.md](../design/92-midi-luau-surface.md) / **ガイド**: [guide/midi-luau-scripts.md](../guide/midi-luau-scripts.md)
+
+- [x] **LNX 100% 一本道**: すべての MIDI 入出力・LED 投影・KORG nanoKONTROL2 SysEx 送受信は `vp-daemon` が `lnx-server` から lease した専用仮想ポート（`Lnx/vp/...`）のみを経由し、物理 CoreMIDI ポートへの直接接続・フォールバックを行わない
+- [x] **サンドボックス化 Luau ランタイム（`vp-midi-script`）**: `mlua`（Luau）を専用クレートに隔離し、`midi` feature 配下の optional 依存として `--no-default-features` ビルドを壊さない。メモリ上限・命令割り込み上限・読み取り専用 `state` で無限ループや暴走から daemon を守る
+- [x] **ビルドレス拡張と無停止ホットリロード**: `~/.config/vp/midi/<gear_id>.luau` を配置・編集するだけで、`vp-daemon` / `vp-app` の再ビルド・再起動なしに Devices UI のトグル解放・入力リスナー確保・LED 投影が自動追随する。構文エラー・実行時エラー時は直前の正常 VM を保持しエラーを UI / CLI に表示する
+- [x] **`nanokontrol2.luau` ビルトイン**: KORG nanoKONTROL2 の S1〜S8（ピン選択・選択中 Lane 点灯）、TRACK ◀/▶（CURRENTs 前後移動）、フェーダー/ノブ 1〜8（gallery pane share）をビルトイン Luau スクリプトで提供し、`vp midi scripts eject` / `check` でユーザーや AI Agent が安全にカスタマイズできる
+- [x] **KORG Kontrol Editor 不要の `led-mode` CLI**: `vp midi nanokontrol status` / `led-mode external|internal` で LNX lease 仮想ポート経由のバックアップ・1 バイト書き換え・ACK 確認・readback 検証・即時 LED 再投影を行える
 
 ---
 

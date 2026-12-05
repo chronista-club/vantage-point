@@ -172,6 +172,7 @@ async fn daemon_shutdown_closes_midistage_session() {
         state.midi_client = Some(Arc::new(client));
         state.midi_access.write().unwrap().replace(vec![OwnedPorts {
             device_id: "test".into(),
+            profile_id: "test".into(),
             lease: "test".into(),
             inputs: vec!["test-input".into()],
             outputs: vec![],
@@ -242,6 +243,7 @@ async fn shutdown_joins_task_before_releasing_local_ports() {
         .unwrap()
         .replace(vec![OwnedPorts {
             device_id: "test".into(),
+            profile_id: "test".into(),
             lease: "test".into(),
             inputs: vec!["test-input".into()],
             outputs: vec![],

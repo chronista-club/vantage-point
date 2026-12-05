@@ -967,6 +967,24 @@ pub(crate) async fn handle_daemon_control(
                 Err("MIDI feature is unavailable".into())
             }
         }
+        // KORG nanoKONTROL2 の LNX 経由 SysEx 操作（status 読み出し / LED Mode 書き換え）。
+        // 物理 CoreMIDI ポートは開かず、daemon が lease している Lnx/vp/... 仮想ポート経由のみで対話する。
+        "devices/midi-nanokontrol" => {
+            #[cfg(feature = "midi")]
+            {
+                let devices = machine_devices
+                    .as_ref()
+                    .ok_or("MIDI registry unavailable")?;
+                crate::devices::run_nanokontrol_sysex(devices, &payload)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            #[cfg(not(feature = "midi"))]
+            {
+                let _ = payload;
+                Err("MIDI feature is unavailable".into())
+            }
+        }
         "devices/midi" => {
             #[cfg(feature = "midi")]
             {

@@ -1,0 +1,18 @@
+[package]
+name = "vp-midi-script"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Sandboxed Luau scripting runtime and LED reconciler for Vantage Point MIDI surfaces"
+
+[dependencies]
+mlua = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+vp-paths = { path = "../vp-paths" }
+
+[dev-dependencies]
+tempfile = "3"

@@ -293,6 +293,10 @@ impl DaemonControlClient {
         self.call("devices/midi-use", payload).await
     }
 
+    pub async fn midi_nanokontrol(&self, payload: serde_json::Value) -> Result<serde_json::Value> {
+        self.call("devices/midi-nanokontrol", payload).await
+    }
+
     /// 登録 repo 一覧 (RepoInfo の JSON 配列、 ord = sidebar 並び順)。
     pub async fn repos_list(&self) -> Result<Vec<serde_json::Value>> {
         let resp = self.call("repos/list", serde_json::json!({})).await?;
