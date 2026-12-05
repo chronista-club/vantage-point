@@ -29,6 +29,12 @@ describe("ownership appearance", () => {
 	it("does not confuse a modeled device with a supported MIDI mapping", () => {
 		expect(deviceAppearance({ ...device, profile_id: "nanokontrol" }, status)).toBe("held");
 		expect(deviceAppearance({ ...device, profile_id: "new-device" }, status)).toBe("unsupported");
+		expect(
+			deviceAppearance(
+				{ ...device, gear_id: "zenith2", profile_id: "zenith2" },
+				{ ...status, supported_gears: ["zenith2"] },
+			),
+		).toBe("held");
 	});
 });
 

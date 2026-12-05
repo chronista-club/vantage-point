@@ -38,7 +38,7 @@ import {
 import { PaneStage, useEngineResolved } from "@chronista-club/creo-ui-layout/solid";
 import { onCleanup, onSettled } from "solid-js";
 import { render } from "@solidjs/web";
-import { type FleetOp, type FleetPayload, computeFeedback, mapControl } from "./fleet";
+import { type FleetOp, type FleetPayload, computeFeedback, mapControl, mapScriptAction } from "./fleet";
 import { layoutEngine } from "./layout-host";
 import { registerLayoutScope } from "./layout-mcp";
 import {
@@ -327,6 +327,11 @@ function applyFleetOp(op: FleetOp): void {
 (window as unknown as { vpFleet?: unknown }).vpFleet = {
 	dispatch(payload: unknown): void {
 		const p = (payload ?? {}) as FleetPayload;
+		if (p.kind === "script_action" && p.action) {
+			const op = mapScriptAction(p.action);
+			if (op) applyFleetOp(op);
+			return;
+		}
 		if (!p.port_name || !p.event) return;
 		const op = mapControl(p.port_name, p.event);
 		if (op) applyFleetOp(op);

@@ -4,7 +4,7 @@
 */
 
 import { describe, expect, it } from "vitest";
-import { computeFeedback, deviceOf, mapControl } from "./fleet";
+import { computeFeedback, deviceOf, mapControl, mapScriptAction } from "./fleet";
 
 describe("deviceOf", () => {
 	it("port 名の部分一致で 3 台を識別（Devices の pattern 規約と同一）", () => {
@@ -125,18 +125,29 @@ describe("computeFeedback — 場 → 機材の投影（LE-19 フィードバッ
 	});
 });
 
-describe("nanoKONTROL2 standard CC controls", () => {
-	it("maps knobs and faders to pane shares", () => {
-		expect(deviceOf("nanoKONTROL2 SLIDER/KNOB")).toBe("nanokontrol");
-		for (const type of ["knob", "fader"]) {
-			expect(mapControl("nanoKONTROL2 SLIDER/KNOB", { type, index: 3, value: 0.5 })).toEqual({op:"share", paneIndex:3, share:0.5});
-			expect(mapControl("nanoKONTROL2 SLIDER/KNOB", { type, index: 7, value: 1 })).toEqual({op:"share", paneIndex:7, share:0.95});
-		}
+describe("mapScriptAction — Luau スクリプト由来の gallery pane share", () => {
+	it("maps 0-based set_pane_share to share op with 0.95 ceiling", () => {
+		expect(mapScriptAction({ type: "set_pane_share", pane_index: 3, share: 0.5 })).toEqual({
+			op: "share",
+			paneIndex: 3,
+			share: 0.5,
+		});
+		expect(mapScriptAction({ type: "set_pane_share", pane_index: 7, share: 1 })).toEqual({
+			op: "share",
+			paneIndex: 7,
+			share: 0.95,
+		});
+		expect(mapScriptAction({ type: "set_pane_share", pane_index: 0, share: -0.2 })).toEqual({
+			op: "share",
+			paneIndex: 0,
+			share: 0,
+		});
 	});
-	it("maps only S buttons to Scene press/release", () => {
-		for (const pressed of [true, false]) {
-			expect(mapControl("nanoKONTROL2 SLIDER/KNOB", { type:"button", index:2, pressed })).toEqual({op:"pad", slot:2, pressed});
-		}
-		for (const index of [8, 16, 24]) expect(mapControl("nanoKONTROL2 SLIDER/KNOB", { type:"button", index, pressed:true })).toBeNull();
+	it("rejects out-of-range pane indices and non-gallery script actions", () => {
+		expect(mapScriptAction({ type: "set_pane_share", pane_index: 8, share: 0.5 })).toBeNull();
+		expect(mapScriptAction({ type: "set_pane_share", pane_index: -1, share: 0.5 })).toBeNull();
+		expect(mapScriptAction({ type: "select_pin", slot: 1 })).toBeNull();
+		expect(mapScriptAction({ type: "step_lane", delta: 1 })).toBeNull();
+		expect(mapScriptAction({ type: "select_lane", address: "vp/lane/lead" })).toBeNull();
 	});
 });

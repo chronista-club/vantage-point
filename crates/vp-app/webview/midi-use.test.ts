@@ -227,3 +227,28 @@ it("allows nanoKONTROL2 takeover through the same revision confirmation", () => 
 	(document.querySelector("[data-midi-confirm]") as HTMLButtonElement).click();
 	expect(send).toHaveBeenLastCalledWith({set:{ gear_id:"nanokontrol", enabled:true, expected_revision:3, takeover:true }});
 });
+
+it("unlocks arbitrary gears dynamically via supported_gears and shows Luau script status and errors", () => {
+	vi.useFakeTimers();
+	const send = vi.fn();
+	document.body.innerHTML = '<div id="device-list"></div>';
+	mountMidiUse(document.querySelector("#device-list")!, send);
+	const next = {
+		...state(),
+		supported_gears: ["roto", "lpd8", "xtouch", "nanokontrol", "zenith2"],
+		scripts: [
+			{ gear_id: "zenith2", path: "/Users/me/.config/vp/midi/zenith2.luau", source: "user" as const, error: null },
+			{ gear_id: "nanokontrol", path: "/Users/me/.config/vp/midi/nanokontrol2.luau", source: "user" as const, error: "syntax error at line 3" },
+		],
+	};
+	next.snapshot.gears = [
+		{ ...next.snapshot.gears[0], gear_id: "zenith2", profile_id: "zenith2", name: "Zenith 2", assignment: { client_id: null as unknown as string, revision: 1 } },
+		{ ...next.snapshot.gears[0], gear_id: "nanokontrol", profile_id: "nanokontrol", name: "nanoKONTROL2" },
+	];
+	renderMidiUse(next);
+	const zenithToggle = document.querySelector('[data-midi-device="zenith2"]') as HTMLInputElement;
+	expect(zenithToggle.disabled).toBe(false);
+	expect(document.body.textContent).toContain("Luau スクリプト適用中 (/Users/me/.config/vp/midi/zenith2.luau)");
+	expect(document.body.textContent).toContain("Luau エラー: syntax error at line 3");
+	expect(document.body.textContent).not.toContain("LED 表示は未対応");
+});
