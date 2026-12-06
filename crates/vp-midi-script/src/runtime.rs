@@ -997,6 +997,19 @@ mod tests {
             vec![ScriptAction::StepEditorBank { delta: 1 }]
         );
 
+        // ◀◀ を押したまま閉じ、閉じている間に離しても、開き直した最初の押下は効く
+        //（閉じている間も押下状態だけは追う — 追わないと held が残って 1 回飲まれる）
+        assert_eq!(
+            nk(&mut host, 43, 127, &open),
+            vec![],
+            "直前の押下が続いている間は発火しない"
+        );
+        assert!(nk(&mut host, 43, 0, &closed).is_empty());
+        assert_eq!(
+            nk(&mut host, 43, 127, &open),
+            vec![ScriptAction::StepEditorBank { delta: -1 }]
+        );
+
         // 常時有効: フェーダー / S ボタン / TRACK は Editor が開いていても従来どおり
         assert_eq!(
             nk(&mut host, 0, 127, &open),

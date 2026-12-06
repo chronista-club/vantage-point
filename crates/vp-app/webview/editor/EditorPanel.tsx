@@ -138,7 +138,7 @@ export function EditorPanel(props: PanelProps) {
   const [rect, setRect] = createSignal<DOMRect | null>(null)
   const highlighted = () => props.picking() ? host.hover() : host.selection()
   // ResizeObserver refreshes selection geometry; keep controls mounted while typing.
-  const selectedFields = createMemo(() => host.fields().filter(field => host.selection()?.fieldIds.includes(field.id)), {
+  const selectedFields = createMemo(() => fieldsForSection('COMPONENT', host.fields(), host.selection()?.fieldIds), {
     equals: (previous, next) => previous.length === next.length && previous.every((field, index) => field === next[index]),
   })
   // タブは field の region から導く（field-spec.ts の editorSectionOf — 左右の edge = SIDEBAR / chat.* = CHAT /

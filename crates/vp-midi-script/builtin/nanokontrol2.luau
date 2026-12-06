@@ -88,23 +88,23 @@ local function edge_press(cc: number, value: number): boolean
 	return false
 end
 
--- 押下エッジで 1 回だけ action を呼ぶボタンの表（Editor が開いている時だけ効く分）
+-- Editor 用の左側ボタン（Editor が開いている時だけ action を出す）
 -- MARKER ◀ (CC 61) / MARKER ▶ (CC 62): Editor のタブ移動
 -- ◀◀ (CC 43) / ▶▶ (CC 44): ノブ 1〜8 のバンク移動（8 個ずつ）
-local function handle_editor_button(cc: number, value: number, act: VpActions): boolean
-	if cc == 61 or cc == 62 then
-		if edge_press(cc, value) then
-			act:step_editor_tab(if cc == 61 then -1 else 1)
-		end
-		return true
+-- 閉じている間も押下状態（held）だけは追う — 押したまま閉じて離した時に held が残り、
+-- 開き直した最初の押下が飲まれるのを防ぐ
+local function handle_editor_button(cc: number, value: number, editor_open: boolean, act: VpActions): boolean
+	if cc ~= 61 and cc ~= 62 and cc ~= 43 and cc ~= 44 then
+		return false
 	end
-	if cc == 43 or cc == 44 then
-		if edge_press(cc, value) then
+	if edge_press(cc, value) and editor_open then
+		if cc == 61 or cc == 62 then
+			act:step_editor_tab(if cc == 61 then -1 else 1)
+		else
 			act:step_editor_bank(if cc == 43 then -1 else 1)
 		end
-		return true
 	end
-	return false
+	return true
 end
 
 function on_midi(msg: MidiMsg, state: VpState, act: VpActions)
@@ -126,7 +126,7 @@ function on_midi(msg: MidiMsg, state: VpState, act: VpActions)
 		return
 	end
 
-	if editor_open and handle_editor_button(cc, value, act) then
+	if handle_editor_button(cc, value, editor_open, act) then
 		return
 	end
 

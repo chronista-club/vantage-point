@@ -22,10 +22,15 @@ it('carries the Editor state, even before the pins are ready (the Editor LEDs mu
   expect(pins.navigationFeedback(gallery,{enabled:true,pads,active_lane:'a/root',currents:[a]},editor)).toEqual({
     ...gallery,pads,active_lane:'a/root',currents:[a],editor,
   });
-  // ピン未準備（enabled=false）でも Editor が載っていれば送る。pad は空 = LPD8 を触らない
-  expect(pins.navigationFeedback(gallery,{enabled:false,pads,active_lane:'a/root',currents:[a]},editor)).toEqual({
-    ...gallery,pads:[],active_lane:'a/root',currents:[a],editor,
+  // ピン未準備（enabled=false）でも Editor が載っていれば送る。送るのは Editor と sidebar が配った lane 状態だけ —
+  // pad は空（LPD8 を触らない）、gallery の fader / knob も載せない（ピンの準備を待つ従来の扱いのまま）
+  const galleryWithFader = {knobs:[{index:0,value:0.5}],fader:0.3,pads:[{index:0,filled:true}]};
+  expect(pins.navigationFeedback(galleryWithFader,{enabled:false,pads,active_lane:'a/root',currents:[a]},editor)).toEqual({
+    knobs:[],fader:null,pads:[],active_lane:'a/root',currents:[a],editor,
   });
+  // sidebar がまだ一度も配っていない既定値（active_lane 無し）では送らない — 送ると daemon の lane 状態を空で上書きして
+  // S1〜S8 の LED と state.lanes が一瞬消える
+  expect(pins.navigationFeedback(gallery,{enabled:false,pads:[]},editor)).toBeNull();
   // MIDI target でない window（呼ぶ側が editor を渡さない）は従来どおり送らない
   expect(pins.navigationFeedback(gallery,{enabled:false,pads},null)).toBeNull();
 });

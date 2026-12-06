@@ -27,7 +27,7 @@ function fixture(midiTarget?: 'true' | 'false') {
   const win = new Window({ url: 'http://localhost:12889', settings: { enableJavaScriptEvaluation: true, suppressInsecureJavaScriptEnvironmentWarning: true } }) as Win
   windows.push(win)
   win.editorEvents = []
-  win.addEventListener('vp:midi-editor', e => win.editorEvents.push((e as CustomEvent).detail))
+  win.addEventListener('vp:midi-editor', e => win.editorEvents.push((e as unknown as CustomEvent).detail))
   win.document.documentElement.dataset.theme = 'contrast-dark'
   if (midiTarget) win.document.documentElement.dataset.midiTarget = midiTarget
   win.document.body.innerHTML = '<div id="editor-root"></div>'
@@ -219,7 +219,8 @@ it('別の window が MIDI target になったら、捕捉していたノブは�
   await tick()
   expect(badgeOf(first).dataset.armed).toBe('true')
   win.document.documentElement.dataset.midiTarget = 'false'
-  dispatchDom(win, new win.CustomEvent('vp:midi-target', { detail: false }))
+  // Rust（app/midi_target.rs）と同じく detail は素の boolean。happy-dom の型は detail を object に絞るので外す
+  dispatchDom(win, new win.CustomEvent('vp:midi-target', { detail: false as unknown as object }))
   await tick()
   expect(badgeOf(first).dataset.armed).toBe('false')
 })
