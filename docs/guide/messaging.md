@@ -26,6 +26,7 @@
 | [`design/28-agent-delegation.md`](../design/28-agent-delegation.md) | `delegate` / `respond` / `complete`（委譲、wire とは別系統） |
 | [`design/tmux-decoupling.md`](../design/tmux-decoupling.md) | lane console の PtySlot 直ホスト（**Tui lane の** nudge 着地先 = channel C。chat lane は channel E で engine に注入、§1.7） |
 | [`design/34-wire-act2-delivery.md`](../design/34-wire-act2-delivery.md) | channel E（chat lane への構造化配送）と wire 可視化（Wire Inbox）の epic 設計 |
+| [`design/93-wire-native-delivery.md`](../design/93-wire-native-delivery.md) | Hook 非依存の Wire ネイティブ配送（送信境界正規化 + Chat 送信時インプロセス未読合流） |
 
 ---
 
@@ -88,8 +89,13 @@ store が扱う table:
 | `event` | fire-and-forget の FYI（nudge しない） |
 | `state` / `data` / `log` | 同じく非 nudge（用途別ラベル） |
 
-- **default = `command`**、ただし **MCP `wire_send` 経路のみ**が注入する（`wire_send_impl` が `body` に `category` を `or_insert("command")`、`mcp.rs:962`）。**CLI `vp wire send` は default を注入しない** — `--category` を明示した時だけ `body.category` が付く（`commands/wire.rs:690`）。この非対称は「CC 限定 scope に default を閉じる」意図的な設計で、delegation やサーバ内部 sender を巻き込まないため（`mcp.rs` コメント）。
-- 消費側: daemon の `dispatch_wire("send")` が `body.category == "command"` を見て delivery loop を即 wake する（`daemon/wire_ops.rs:361`）。
+- **既定値と送信境界の正規化（[design/93](../design/93-wire-native-delivery.md)）**:
+  - **MCP `wire_send`**（`mcp.rs` `prepare_mcp_wire_body`）および **CLI `vp wire send`**（`commands/wire.rs` `build_send_body`）の両方で、`category` 省略時は **`"command"`** が既定になる（`--category event` 等の明示指定は尊重）。
+  - さらに daemon の単一送信境界 `daemon/wire_ops.rs`（`coerce_wire_body` → `normalize_wire_body`）で以下を正規化する:
+    - **取り違え救済**: `{"category": "task", "kind": "command"}` のように `kind` が配送ポリシー語彙かつ `category` が既知の非ポリシー `kind` 語彙なら入れ替える。`category` に非ポリシー文字列が入っていて `kind` が未設定/空文字なら `kind` へ移す。
+    - **完了同義語正規化**: `kind` の `completion` / `done` / `ready`（前後空白・大小文字吸収）を canonical な `"complete"` に畳む。
+    - **アクション要求 `kind` の `command` 自動昇格**: 正規化後の `body.kind` が `{"task", "complete", "question", "needs_user", "request", "approve", "modify", "clarify"}` のいずれかなら、`category` が未指定でも誤って `"event"` 等が付いていても **必ず `category = "command"`** に正規化する。一方、`ack` / `decision` / `progress` / `status` / `info` / `fyi` / `log` や `kind` 省略時は、明示された有効な `category`（`event` / `state` / `data` / `log` / `command`）をそのまま尊重する（ビルド通知や swap 予告を騒がしくしない）。
+- 消費側: daemon の `dispatch_wire_with_lanes("send")` は `wire_send_store_inner` が正規化した 1 回の結果から `is_command` を受け取って `delivery_notify.notify_one()` を撃つため、Push 起床判定・`woken`・SQL 保存値（`unacked_commands`）が 100% 一致する（federation relay inbound も同経路）。
 
 ### 1.5 kind taxonomy
 
@@ -131,7 +137,8 @@ store が扱う table:
   - **Chat lane** — **channel E** `conversation_nudge` を forward（`unison_server.rs` `handle_conversation_nudge`）→ `ensure_and_submit_chat`（`unison_server.rs:547`）が engine（`ClaudeHost`）へ nudge 文言を **1 ターンとして submit**（`lanes_state.rs:957` `submit_chat`）。chat lane は **readiness も channel D も通らない（#738）**: engine は lazy spawn なので Offline が無く、turn 実行中の submit も engine 側が自前 queue するので Busy が無い → 常時 deliverable（doc 34 §3、Step 0 spike ①実測）。そもそも chat lane は PtySlot を持たず `lane_nudge` は構造的に `Err("Lane has no PtySlot")` になる（`lanes_state.rs:785`）ため、この分岐は同時にバグ修正でもある（旧: 30s ごとに無限リトライ）。payload は両 method とも `{lane, text}` 共通。
   - **delegation reconcile も同じ `nudge_method_for` 分岐**を使う（`delegation.rs`）。delegation record の re-nudge（`respond` / `complete` 待ち、[design/28](../design/28-agent-delegation.md)）も chat lane では engine 注入に載る。
 - nudge 回数・最終時刻の台帳（`ledger`）は **in-memory**、channel C と channel E で **共有**（同一 `RENUDGE_AFTER` / `MAX_NUDGES`。channel D だけ別台帳 `bg_ledger`）。daemon 再起動でリセットされ上限回が再付与されるが、**ack されれば pending から消えて止まる**（ack 台帳が真値、nudge 台帳は運用状態）。
-- 別チャネル（**channel B**）として、`vp wire hook-check`（claude hook 実体、`commands/wire.rs:136`）が SessionStart 等で未読 wire を `additionalContext` として stdout に出し、会話開始時に未読を気付かせる（fail-open = 失敗は silent 成功で会話を邪魔しない）。gui（chat lane）でも headless の SessionStart hook は走るため有効（doc 34 §2-5）。
+- **Chat lane でのインプロセス未読合流（Pull セーフティネット、[design/93](../design/93-wire-native-delivery.md)）**: Chat 送信時（`conversation_ops.rs` の `handle_conversation_submit` および休眠 Codex 起床時の `handle_conversation_codex_input` `add`/`steer`）に、送信先が **root chat session**（`session = None` は focused と照合し、非 root タブには混ぜない）であれば、外部 CLI hook を介さずインプロセスで `/api/wire/unread-count` と `/api/delegation/poll` を並列・500ms timeout（fail-open）で照会する。未読があれば `<system-reminder>...</system-reminder>` を前置して engine へ渡し、`record_user_message_if_transcriptless`（Vpcode）には元の `prompt` を渡す。さらに `conversation_pump.rs`（live `received` / `CodexHistory` / ACP `deliver_replay`）・`conversation_replay.rs`・`transcript.rs` で `UserMessage` から `<system-reminder>` ブロックを透過除去（空になればスキップ）するため、全 7 エンジンで UI や履歴再生に `<system-reminder>` は露出しない。
+- **レガシー TUI 互換チャネル（channel B）**: `vp wire hook-check`（`commands/wire.rs`）はレガシー TUI Claude の `--settings`（および既存 CLI hook 互換）として残存し、SessionStart / UserPromptSubmit で未読 wire を `additionalContext` として stdout に出す（fail-open）。Chat lane の未読合流は上のインプロセス経路が担うため、外部 CLI の hook 実装には依存しない。
 
 ---
 
@@ -164,7 +171,7 @@ match (latest_msg, dirty, has_commit) {
     (None, _, _)                                            => Idle,
     Some(m) if m.from==main && kind=="task"            => Working,
     Some(m) if m.from==sub && kind=="question"        => HitlPending,
-    Some(m) if m.from==sub && kind=="complete"        => Completed,
+    Some(m) if m.from==sub && kind∈{complete,completion,done,ready} => Completed,
     Some(m) if m.from==main && dirty && !has_commit    => Stuck,
     Some(m) if m.from==sub && kind∈{ack,decision,request}      => Working,
     Some(m) if m.from==main && kind∈{approve,modify,clarify}    => Working,
@@ -319,7 +326,7 @@ FSM derive を支える read-only method（`flow_progress` / enrich が使う。
 
 - **MCP は repo "process" channel を 1 段挟む**: `SelfLane`（main = `agent<repo>`、sub = `agent@<parent>/<name>`）から `from` / `agent` を注入し、`normalize_agent_addr` で防御する。repo 未解決の main は fail-closed。
 - **CLI は daemon 直結**（`world_wire::call`）で、address は qualified 前提（`from` の default は `"vp-cli"`）。
-- **category default の非対称**（§1.4）: MCP `wire_send` は `command` を注入、CLI `vp wire send` は注入しない。
+- **category default は両経路とも `"command"` で統一**（§1.4）: MCP `wire_send`・CLI `vp wire send` いずれも省略時は `"command"` を設定し、さらに daemon 送信境界の `normalize_wire_body` がアクション要求 `kind` の自動昇格と取り違え救済を行う。
 - 共通下層: writer = `WiremsgStore`（daemon、local_seq を AtomicU64 採番）、transport 集約点 = `world_wire::call`、dispatch 分岐 = `handle_wire_channel`（`wire/` vs `delegation/`）。
 
 ---

@@ -242,6 +242,8 @@ pub(crate) async fn start_repo(
         system_event_tx: tokio::sync::broadcast::channel::<super::lane::SystemEvent>(64).0,
         terminal_pumps: Arc::new(RwLock::new(std::collections::HashMap::new())),
         editor_pending: Default::default(),
+        #[cfg(test)]
+        wire_unread_override: std::sync::Mutex::new(None),
     });
 
     // Phase review fix #2: LanePool::with_root は内部で PtySlot::spawn (openpty + spawn_command)

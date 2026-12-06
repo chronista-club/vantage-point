@@ -114,6 +114,19 @@ impl ReplayFlights {
     }
 }
 
+/// テスト専用: `conversation_submit` のインプロセス未読問い合わせを差し替える hook。
+/// 既存ユニットテストがホスト上の実 daemon (`[::1]:32000`) に干渉されないようにしつつ、
+/// 未読注入シナリオを決定論的に検証するために使う。
+#[cfg(test)]
+pub(crate) type WireUnreadFetcher = Arc<
+    dyn Fn(
+            String,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = (u64, Option<String>)> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// repo runtime の共有状態（1 repo = 1 実体、daemon が `RepoRuntimes` に抱える）。
 ///
 /// daemon 側の対は [`crate::daemon::server::DaemonState`]。棚卸し 9-2 で daemon 専用 field と
@@ -173,9 +186,20 @@ pub(crate) struct RepoState {
     /// （応答 / timeout / future の途中 drop のいずれでも）で remove するので、遅延到着した
     /// stale 応答は不在 key として無視される (idempotent)。
     pub editor_pending: Arc<super::editor_bridge::EditorPending>,
+    /// テスト専用の未読 wire 問い合わせ差し替え（本番ビルドには存在しない）。
+    #[cfg(test)]
+    pub(crate) wire_unread_override: std::sync::Mutex<Option<WireUnreadFetcher>>,
 }
 
 impl RepoState {
+    #[cfg(test)]
+    pub(crate) fn set_test_wire_unread_fetcher(&self, fetcher: Option<WireUnreadFetcher>) {
+        *self
+            .wire_unread_override
+            .lock()
+            .expect("wire_unread_override poisoned") = fetcher;
+    }
+
     /// board 操作に渡す借用 context（doc 63 §2 段階 2）。board の handler は `RepoState` を
     /// 受け取らず、これだけを受け取る（`repo/board.rs`）。
     pub(crate) fn board(&self) -> super::board::BoardContext<'_> {
@@ -381,6 +405,10 @@ pub(crate) async fn build_test_app_state_with(
         system_event_tx: tokio::sync::broadcast::channel::<super::lane::SystemEvent>(64).0,
         terminal_pumps: Arc::new(RwLock::new(std::collections::HashMap::new())),
         editor_pending: Default::default(),
+        // 既定で即時 no-op fetcher を入れ、ユニットテストが実 daemon に触れないようにする。
+        wire_unread_override: std::sync::Mutex::new(Some(Arc::new(|_| {
+            Box::pin(async { (0, None) })
+        }))),
     })
 }
 

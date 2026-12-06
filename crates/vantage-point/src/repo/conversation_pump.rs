@@ -21,6 +21,42 @@ use crate::conversation::replay_source::{AttachFuture, ReplayAttach, ReplayPort}
 use crate::protocol::RepoMessage;
 use crate::repo::topic_router::TopicRouter;
 
+/// UI / Replay 境界で `UserMessage` から `<system-reminder>` 等の注入ブロックを除去する（純関数）。
+///
+/// - `UserMessage { text }`: 除去・trim 後に空ならイベント自体をスキップ（`None`）。
+///   非空ならクリーンなユーザー発話へ正規化する（`<system-reminder>` タグを持たない
+///   `conversation_nudge` 素テキストはそのまま通る）。
+/// - `CodexHistory { events, .. }`: 内包する全イベントへ再帰的に適用し、Codex の履歴復元でも
+///   注入ブロックが UI に露出しないことを保証する。
+pub(crate) fn sanitize_conversation_event(event: ConversationEvent) -> Option<ConversationEvent> {
+    match event {
+        ConversationEvent::UserMessage { text } => {
+            crate::conversation::transcript::clean_user_message_text(&text)
+                .map(|text| ConversationEvent::UserMessage { text })
+        }
+        ConversationEvent::CodexHistory {
+            thread_id,
+            events,
+            user_message_ids,
+            in_flight,
+            truncated,
+        } => {
+            let events = events
+                .into_iter()
+                .filter_map(sanitize_conversation_event)
+                .collect();
+            Some(ConversationEvent::CodexHistory {
+                thread_id,
+                events,
+                user_message_ids,
+                in_flight,
+                truncated,
+            })
+        }
+        other => Some(other),
+    }
+}
+
 pub type HistoryRecovery = Arc<dyn Fn() + Send + Sync>;
 
 #[cfg(test)]
@@ -131,7 +167,10 @@ pub fn spawn_recovering_conversation_pump(
                 }
             };
             match received {
-                Ok(event) => {
+                Ok(raw_event) => {
+                    let Some(event) = sanitize_conversation_event(raw_event) else {
+                        continue;
+                    };
                     // 履歴を再配送する経路ではなく、実 engine の出力でだけ現在値を進める。
                     topic_router
                         .conversation_progress
@@ -349,7 +388,7 @@ fn replay_batch(
             message: "会話が長いため、古い部分と長い出力の一部を省いて表示しています".to_string(),
         });
     }
-    batch.extend(events);
+    batch.extend(events.into_iter().filter_map(sanitize_conversation_event));
     batch.push(ConversationEvent::ReplayEnd { in_flight });
     batch
 }
@@ -1539,6 +1578,114 @@ mod tests {
                 ConversationEvent::ReplayStart,
                 ConversationEvent::ReplayEnd { in_flight: false }
             ]
+        );
+    }
+
+    /// live UserMessage / CodexHistory / ACP deliver_replay(replay_batch) の全経路で
+    /// `<system-reminder>` が完全に除去され、タグのみ発話はスキップされ、
+    /// `conversation_nudge`（タグ無し素テキスト）は壊されないことを証明する。
+    #[tokio::test]
+    async fn pump_and_replay_strip_system_reminder_and_preserve_nudge() {
+        let injected = "<system-reminder>\n[VP wire] 未読の wire メッセージが 2 件あります。\n</system-reminder>\n\nこんにちは";
+        let only_tag = "<system-reminder>\n[VP wire] 未読のみ\n</system-reminder>";
+        let nudge =
+            "📨 wire: command が届いています。 mcp__vantage-point__wire_recv で受信してください。";
+
+        // 1. ACP replay_batch (deliver_replay が使用)
+        let batch = replay_batch(
+            None,
+            vec![
+                ConversationEvent::UserMessage {
+                    text: injected.into(),
+                },
+                ConversationEvent::UserMessage {
+                    text: only_tag.into(),
+                },
+                ConversationEvent::UserMessage { text: nudge.into() },
+                chunk("reply"),
+            ],
+            false,
+            false,
+        );
+        assert_eq!(
+            batch,
+            vec![
+                ConversationEvent::ReplayStart,
+                ConversationEvent::UserMessage {
+                    text: "こんにちは".into()
+                },
+                ConversationEvent::UserMessage { text: nudge.into() },
+                chunk("reply"),
+                ConversationEvent::ReplayEnd { in_flight: false },
+            ]
+        );
+
+        // 2. live received ルート（UserMessage & CodexHistory）
+        let router = Arc::new(TopicRouter::new());
+        let (_id, mut topic) = router.subscribe(TOPIC).await;
+        let (tx, rx) = broadcast::channel::<ConversationEvent>(16);
+        let _pump = spawn_lane_conversation_pump(
+            "vp/root".into(),
+            1,
+            rx,
+            router.clone(),
+            None,
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+
+        tx.send(ConversationEvent::UserMessage {
+            text: only_tag.into(),
+        })
+        .unwrap();
+        tx.send(ConversationEvent::UserMessage {
+            text: injected.into(),
+        })
+        .unwrap();
+        tx.send(ConversationEvent::UserMessage { text: nudge.into() })
+            .unwrap();
+        tx.send(ConversationEvent::CodexHistory {
+            thread_id: "t-1".into(),
+            events: vec![
+                ConversationEvent::UserMessage {
+                    text: injected.into(),
+                },
+                ConversationEvent::UserMessage {
+                    text: only_tag.into(),
+                },
+                ConversationEvent::UserMessage { text: nudge.into() },
+            ],
+            user_message_ids: vec!["cid-1".into()],
+            in_flight: false,
+            truncated: false,
+        })
+        .unwrap();
+
+        // タグのみの UserMessage はスキップされ、最初の受信は剥がれた "こんにちは"
+        assert_eq!(
+            next_event(&mut topic).await,
+            ConversationEvent::UserMessage {
+                text: "こんにちは".into()
+            }
+        );
+        assert_eq!(
+            next_event(&mut topic).await,
+            ConversationEvent::UserMessage { text: nudge.into() }
+        );
+        assert_eq!(
+            next_event(&mut topic).await,
+            ConversationEvent::CodexHistory {
+                thread_id: "t-1".into(),
+                events: vec![
+                    ConversationEvent::UserMessage {
+                        text: "こんにちは".into()
+                    },
+                    ConversationEvent::UserMessage { text: nudge.into() },
+                ],
+                user_message_ids: vec!["cid-1".into()],
+                in_flight: false,
+                truncated: false,
+            }
         );
     }
 }
