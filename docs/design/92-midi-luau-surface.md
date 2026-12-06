@@ -204,4 +204,4 @@ KORG 公式 `nanoKONTROL2 MIDI Implementation Revision 1.00 (2010.12.14)` に準
 ## Status log
 
 - **2026-12-05 (`v0.95.0`)**: PR #1320 マージ後、実機 nanoKONTROL2（LNX 経由）にて `vp midi nanokontrol status`・`led-mode external`（バックアップ保存＋readback 検証）・選択中 Lane の S ボタン点灯追従・`~/.config/vp/midi/nanokontrol2.luau` の無停止ホットリロード（M/S/R 点灯切替）を確認し Active 化。
-- **2026-12-06**: §3.7 nanoKONTROL2 × VP Editor（`state.editor`・Editor 4 action・B案 8 個区切り・Pickup・ノブ番号バッジ）を追加（Action `mem_1Chjh6ZNCHDayqESbyo1dQ`）。CC 46 / 61 / 62 / 43 / 44 は KORG の CC Mode 既定値（TRACK 58 / 59 と同じ表）で、実機での押下・LED は未確認。
+- **2026-12-06 (`v0.96.0`)**: PR #1322 にて §3.7 nanoKONTROL2 × VP Editor（`state.editor`・Editor 4 action・B案 8 個区切り・Pickup・ノブ番号バッジ）を追加（Action `mem_1Chjh6ZNCHDayqESbyo1dQ`）。CC 46 / 61 / 62 / 43 / 44 は実機 `.syx` バックアップの展開テーブル（offset 263〜293）と一致確認済み（物理押下・LED 点灯は `v0.96.0` swap 後に最終確認）。

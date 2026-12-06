@@ -1,6 +1,6 @@
 # 93. Hook 非依存の Wire ネイティブ配送
 
-> **Status**: Draft
+> **Status**: Active（2026-12-06 実機検証・`v0.96.0` 出荷）
 > **Related**: `mem_1ChjLFxYXR2UFsnKqjwkQf`（Spec）、`mem_1ChjLJ38QACdi9F1hMJFcz`（Todo）、[messaging guide](../guide/messaging.md)、[design/34-wire-act2-delivery](./34-wire-act2-delivery.md)
 > **対象**: `crates/vantage-point/src/daemon/wire_ops.rs`, `crates/vantage-point/src/flow.rs`, `crates/vantage-point/src/commands/wire.rs`, `crates/vantage-point/src/repo/conversation_ops.rs`, `crates/vantage-point/src/repo/conversation_pump.rs`, `crates/vantage-point/src/repo/conversation_replay.rs`, `crates/vantage-point/src/conversation/transcript.rs`
 
@@ -101,3 +101,4 @@
 ## Status log
 
 - 2026-12-06: Draft 作成・実装（`wire-native-delivery` lane）。
+- 2026-12-06 (`v0.96.0`): PR #1321 マージ・`app:swap` 後、実機 `nk2-editor-knobs` サブレーンからの完了報告 wire が自動正規化・起床配送されることを確認し Active 化。
