@@ -2450,9 +2450,9 @@ mod tests {
         assert_eq!(resp["current"], "external");
         assert_eq!(mock_scene.lock().unwrap()[2], 1);
 
-        // 変更直後に reconciler リセット + 全 8 本の S ボタン LED が即座に再投影される
+        // 変更直後に reconciler リセット + 宣言した全 LED（S1〜S8 の 8 本 + CYCLE / ◀◀ / ▶▶）が即座に再投影される
         let leds = led_messages.lock().unwrap().clone();
-        assert_eq!(leds.len(), 8);
+        assert_eq!(leds.len(), 11);
         assert_eq!(leds[0], vec![0xB0, 32, 127]);
 
         // 並行した 2 回の SysEx 呼び出し（internal へ変更 + status 読み出し）が
@@ -2540,11 +2540,11 @@ mod tests {
             .await;
         assert!(delivered.lock().unwrap().is_empty());
 
-        // 仮想出力ポート出現後の次回 tick で全 8 本が確実に投影される（取りこぼさない）
+        // 仮想出力ポート出現後の次回 tick で全 11 本（S1〜S8 + CYCLE / ◀◀ / ▶▶）が確実に投影される（取りこぼさない）
         allow_output.store(true, Ordering::SeqCst);
         registry.project_script_leds().await;
         let out = delivered.lock().unwrap().clone();
-        assert_eq!(out.len(), 8);
+        assert_eq!(out.len(), 11);
         assert_eq!(out[0], vec![0xB0, 32, 127]);
 
         registry.release_fleet().await;

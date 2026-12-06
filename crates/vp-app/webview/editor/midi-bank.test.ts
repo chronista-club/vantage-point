@@ -83,6 +83,9 @@ describe('上りの Editor 状態（Luau の state.editor）', () => {
     })
     expect(editorFeedbackOf(true, 'THEME', { ...first, index: 1 })).toMatchObject({ bank_index: 2, has_prev_bank: true, has_next_bank: false })
   })
+  it('daemon の u8 に収める（範囲外だと FleetFeedback ごと読めなくなる）', () => {
+    expect(editorFeedbackOf(true, 'THEME', { fields: [], index: 299, count: 300 })).toMatchObject({ bank_index: 255, bank_count: 255 })
+  })
   it('数値フィールドが 0 件のタブは bank 0', () => {
     expect(editorFeedbackOf(true, 'MIDI', { fields: [], index: 0, count: 0 })).toMatchObject({
       open: true, section: 'MIDI', bank_index: 0, bank_count: 0, has_prev_bank: false, has_next_bank: false,

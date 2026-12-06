@@ -75,10 +75,12 @@ export function stepBank(bankIndex: number, delta: number, count: number): numbe
 /** Luau の `state.editor` に上げる形（daemon `vp_midi_script::EditorSnapshot` と同じ形）。 */
 export function editorFeedbackOf(open: boolean, section: EditorSection, bank: Bank): EditorFeedback {
   if (!open) return { open: false, section: null, bank_index: 0, bank_count: 0, has_prev_bank: false, has_next_bank: false }
-  const bankIndex = bank.count > 0 ? bank.index + 1 : 0
+  // daemon 側は u8 — 範囲外を送ると FleetFeedback ごとデコードに失敗して LED 全体が止まるので、ここで収める
+  const bankCount = Math.min(255, bank.count)
+  const bankIndex = bankCount > 0 ? Math.min(bankCount, bank.index + 1) : 0
   return {
-    open: true, section, bank_index: bankIndex, bank_count: bank.count,
-    has_prev_bank: bankIndex > 1, has_next_bank: bankIndex > 0 && bankIndex < bank.count,
+    open: true, section, bank_index: bankIndex, bank_count: bankCount,
+    has_prev_bank: bankIndex > 1, has_next_bank: bankIndex > 0 && bankIndex < bankCount,
   }
 }
 
