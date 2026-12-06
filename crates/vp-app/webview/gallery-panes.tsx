@@ -38,7 +38,7 @@ import {
 import { PaneStage, useEngineResolved } from "@chronista-club/creo-ui-layout/solid";
 import { onCleanup, onSettled } from "solid-js";
 import { render } from "@solidjs/web";
-import { type FleetOp, type FleetPayload, computeFeedback, mapControl, mapScriptAction } from "./fleet";
+import { type EditorFeedback, type FleetOp, type FleetPayload, computeFeedback, mapControl, mapScriptAction } from "./fleet";
 import { layoutEngine } from "./layout-host";
 import { registerLayoutScope } from "./layout-mcp";
 import {
@@ -354,6 +354,14 @@ window.addEventListener('vp:midi-pads', e => {
   scheduleFleetFeedback();
 });
 
+// VP Editor の状態（nk2 の CYCLE / ◀◀ / ▶▶ の LED と Luau の state.editor）。正本は editor/VpEditor.tsx。
+// 先に mount された Editor の分は __vpMidiEditor に残っている（bundle の読み込み順に依らない）
+let editorFeedback: EditorFeedback | null = (window as unknown as {__vpMidiEditor?:EditorFeedback}).__vpMidiEditor ?? null;
+window.addEventListener('vp:midi-editor', e => {
+  editorFeedback = (e as CustomEvent<EditorFeedback>).detail;
+  scheduleFleetFeedback();
+});
+
 function sendFleetFeedback(): void {
 	const gallery = computeFeedback({
 		memberOrder: memberIds(engine.current(SCOPE).structure),
@@ -362,7 +370,9 @@ function sendFleetFeedback(): void {
 		filledSlots: new Set(sceneSlots.keys()),
 		touched: fleetTouches,
 	});
-	const fb = navigationFeedback(gallery, navigationPads);
+	// Editor の状態は MIDI target の window だけが上げる（別 window の Editor で LED を奪わない）
+	const editor = document.documentElement.dataset.midiTarget === 'false' ? null : editorFeedback;
+	const fb = navigationFeedback(gallery, navigationPads, editor);
 	if (!fb) return;
 	const json = JSON.stringify(fb);
 	if (json === lastFeedbackJson) return; // 変化なしは送らない（機材への無駄 sysex 防止）

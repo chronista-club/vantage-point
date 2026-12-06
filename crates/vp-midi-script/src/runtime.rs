@@ -114,7 +114,58 @@ impl UserData for VpActionsHandle {
                 Ok(())
             },
         );
+
+        methods.add_method("toggle_editor", |_, this, ()| {
+            this.push(ScriptAction::ToggleEditor);
+            Ok(())
+        });
+
+        methods.add_method("step_editor_tab", |_, this, delta: i64| {
+            let delta = delta_to_i32("step_editor_tab", delta)?;
+            this.push(ScriptAction::StepEditorTab { delta });
+            Ok(())
+        });
+
+        methods.add_method("step_editor_bank", |_, this, delta: i64| {
+            let delta = delta_to_i32("step_editor_bank", delta)?;
+            this.push(ScriptAction::StepEditorBank { delta });
+            Ok(())
+        });
+
+        methods.add_method("set_editor_knob", |_, this, (slot, value): (i64, f64)| {
+            // slot はノブ番号バッジ [1]〜[8] と同じ 1-based のまま wire に出す
+            if !(1..=8).contains(&slot) {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "set_editor_knob: slot must be 1..=8, got {slot}"
+                )));
+            }
+            if !value.is_finite() {
+                return Err(mlua::Error::RuntimeError(
+                    "set_editor_knob: value must be a finite number".into(),
+                ));
+            }
+            this.push(ScriptAction::SetEditorKnob {
+                slot: slot as u8,
+                value: (value as f32).clamp(0.0, 1.0),
+            });
+            Ok(())
+        });
     }
+}
+
+impl VpActionsHandle {
+    fn push(&self, action: ScriptAction) {
+        self.actions
+            .lock()
+            .expect("actions lock poisoned")
+            .push(action);
+    }
+}
+
+/// Luau の整数 `delta` を wire の `i32` に収める（範囲外はスクリプトのエラーにする）。
+fn delta_to_i32(name: &str, delta: i64) -> mlua::Result<i32> {
+    i32::try_from(delta)
+        .map_err(|_| mlua::Error::RuntimeError(format!("{name}: delta out of i32 range: {delta}")))
 }
 
 /// `render_leds` へ渡す出力宣言ハンドル（Luau UserData）。
@@ -404,6 +455,19 @@ fn vp_state_to_lua(lua: &Lua, state: &VpState) -> mlua::Result<Table> {
     }
     lanes.set_readonly(true);
     root.set("lanes", lanes)?;
+
+    let editor = &state.editor;
+    let et = lua.create_table()?;
+    et.set("open", editor.open)?;
+    if let Some(ref section) = editor.section {
+        et.set("section", section.as_str())?;
+    }
+    et.set("bank_index", editor.bank_index)?;
+    et.set("bank_count", editor.bank_count)?;
+    et.set("has_prev_bank", editor.has_prev_bank)?;
+    et.set("has_next_bank", editor.has_next_bank)?;
+    et.set_readonly(true);
+    root.set("editor", et)?;
 
     root.set_readonly(true);
     Ok(root)
@@ -798,7 +862,7 @@ impl MidiScriptHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{LaneSnapshot, PinSnapshot};
+    use crate::state::{EditorSnapshot, LaneSnapshot, PinSnapshot};
 
     fn sample_state(active: Option<&str>) -> VpState {
         let mut pins: [Option<PinSnapshot>; 8] = Default::default();
@@ -839,6 +903,231 @@ mod tests {
                     needs_you: true,
                 },
             ],
+            editor: EditorSnapshot::default(),
+        }
+    }
+
+    fn editor_state(bank_index: u8, bank_count: u8) -> VpState {
+        let mut state = sample_state(Some("vp/lane/lead"));
+        state.editor = EditorSnapshot {
+            open: true,
+            section: Some("THEME".into()),
+            bank_index,
+            bank_count,
+            has_prev_bank: bank_index > 1,
+            has_next_bank: bank_index > 0 && bank_index < bank_count,
+        };
+        state
+    }
+
+    fn nk(host: &mut MidiScriptHost, cc: u8, value: u8, state: &VpState) -> Vec<ScriptAction> {
+        host.on_midi("nanokontrol", "nanokontrol", &[0xB0, cc, value], state)
+    }
+
+    #[test]
+    fn builtin_nanokontrol2_routes_knobs_and_left_buttons_by_editor_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = MidiScriptHost::new(dir.path().to_path_buf());
+        let closed = sample_state(Some("vp/lane/lead"));
+        let open = editor_state(1, 2);
+
+        // CYCLE (CC 46) は Editor の開閉に関わらず toggle_editor（押下エッジで 1 回）
+        assert_eq!(
+            nk(&mut host, 46, 127, &closed),
+            vec![ScriptAction::ToggleEditor]
+        );
+        assert!(
+            nk(&mut host, 46, 127, &closed).is_empty(),
+            "押しっぱなしは無視"
+        );
+        assert!(nk(&mut host, 46, 0, &open).is_empty());
+        assert_eq!(
+            nk(&mut host, 46, 127, &open),
+            vec![ScriptAction::ToggleEditor]
+        );
+        nk(&mut host, 46, 0, &open);
+
+        // 閉じている時: ノブは従来どおり pane share、MARKER / ◀◀▶▶ は何もしない
+        assert_eq!(
+            nk(&mut host, 16, 127, &closed),
+            vec![ScriptAction::SetPaneShare {
+                pane_index: 0,
+                share: 1.0
+            }]
+        );
+        for cc in [61, 62, 43, 44] {
+            assert!(
+                nk(&mut host, cc, 127, &closed).is_empty(),
+                "CC {cc} は閉じている時は無反応"
+            );
+            nk(&mut host, cc, 0, &closed);
+        }
+
+        // 開いている時: ノブ 1〜8 は set_editor_knob（slot は 1-based のまま）
+        assert_eq!(
+            nk(&mut host, 16, 127, &open),
+            vec![ScriptAction::SetEditorKnob {
+                slot: 1,
+                value: 1.0
+            }]
+        );
+        assert_eq!(
+            nk(&mut host, 23, 0, &open),
+            vec![ScriptAction::SetEditorKnob {
+                slot: 8,
+                value: 0.0
+            }]
+        );
+        // MARKER ◀▶ = タブ、◀◀▶▶ = バンク（押下エッジで 1 回）
+        assert_eq!(
+            nk(&mut host, 61, 127, &open),
+            vec![ScriptAction::StepEditorTab { delta: -1 }]
+        );
+        assert!(nk(&mut host, 61, 127, &open).is_empty());
+        assert_eq!(
+            nk(&mut host, 62, 127, &open),
+            vec![ScriptAction::StepEditorTab { delta: 1 }]
+        );
+        assert_eq!(
+            nk(&mut host, 43, 127, &open),
+            vec![ScriptAction::StepEditorBank { delta: -1 }]
+        );
+        assert_eq!(
+            nk(&mut host, 44, 127, &open),
+            vec![ScriptAction::StepEditorBank { delta: 1 }]
+        );
+
+        // ◀◀ を押したまま閉じ、閉じている間に離しても、開き直した最初の押下は効く
+        //（閉じている間も押下状態だけは追う — 追わないと held が残って 1 回飲まれる）
+        assert_eq!(
+            nk(&mut host, 43, 127, &open),
+            vec![],
+            "直前の押下が続いている間は発火しない"
+        );
+        assert!(nk(&mut host, 43, 0, &closed).is_empty());
+        assert_eq!(
+            nk(&mut host, 43, 127, &open),
+            vec![ScriptAction::StepEditorBank { delta: -1 }]
+        );
+
+        // 常時有効: フェーダー / S ボタン / TRACK は Editor が開いていても従来どおり
+        assert_eq!(
+            nk(&mut host, 0, 127, &open),
+            vec![ScriptAction::SetPaneShare {
+                pane_index: 0,
+                share: 1.0
+            }]
+        );
+        assert_eq!(
+            nk(&mut host, 33, 127, &open),
+            vec![ScriptAction::SelectPin { slot: 2 }]
+        );
+        assert_eq!(
+            nk(&mut host, 59, 127, &open),
+            vec![ScriptAction::StepLane { delta: 1 }]
+        );
+    }
+
+    #[test]
+    fn builtin_nanokontrol2_lights_cycle_and_bank_leds_from_editor_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = MidiScriptHost::new(dir.path().to_path_buf());
+        let led = |frames: &[Vec<u8>], cc: u8| -> Option<u8> {
+            frames
+                .iter()
+                .find(|f| f.len() == 3 && f[0] == 0xB0 && f[1] == cc)
+                .map(|f| f[2])
+        };
+
+        // 閉じている: S1..S8 の 8 本 + CYCLE / ◀◀ / ▶▶ の 3 本、全部消灯（S1 以外）
+        let closed = sample_state(Some("vp/lane/lead"));
+        let first = host.render_leds("nanokontrol", "nanokontrol", true, &closed);
+        assert_eq!(first.len(), 11);
+        assert_eq!(led(&first, 46), Some(0));
+        assert_eq!(led(&first, 43), Some(0));
+        assert_eq!(led(&first, 44), Some(0));
+
+        // 開いて 1/2 バンク: CYCLE と ▶▶ だけ点く（差分は reconciler の key 順）
+        let diff = host.render_leds("nanokontrol", "nanokontrol", true, &editor_state(1, 2));
+        assert_eq!(diff, vec![vec![0xB0, 44, 127], vec![0xB0, 46, 127]]);
+
+        // 2/2 バンク: ◀◀ 点灯、▶▶ 消灯
+        let diff = host.render_leds("nanokontrol", "nanokontrol", true, &editor_state(2, 2));
+        assert_eq!(diff, vec![vec![0xB0, 43, 127], vec![0xB0, 44, 0]]);
+
+        // 閉じたら 3 本とも消える
+        let diff = host.render_leds("nanokontrol", "nanokontrol", true, &closed);
+        assert_eq!(diff, vec![vec![0xB0, 43, 0], vec![0xB0, 46, 0]]);
+    }
+
+    #[test]
+    fn editor_actions_validate_arguments_and_state_editor_is_readonly() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = editor_state(2, 3);
+        let ok = r#"
+function on_midi(msg, state, act)
+  assert(state.editor.open == true)
+  assert(state.editor.section == "THEME")
+  assert(state.editor.bank_index == 2 and state.editor.bank_count == 3)
+  assert(state.editor.has_prev_bank and state.editor.has_next_bank)
+  act:toggle_editor()
+  act:step_editor_tab(-1)
+  act:step_editor_bank(1)
+  act:set_editor_knob(8, 1.7)
+  act:set_editor_knob(1, -0.5)
+end
+"#;
+        std::fs::write(dir.path().join("ok.luau"), ok).unwrap();
+        let mut host = MidiScriptHost::new(dir.path().to_path_buf());
+        assert_eq!(
+            host.on_midi("ok", "ok", &[0xB0, 1, 1], &state),
+            vec![
+                ScriptAction::ToggleEditor,
+                ScriptAction::StepEditorTab { delta: -1 },
+                ScriptAction::StepEditorBank { delta: 1 },
+                ScriptAction::SetEditorKnob {
+                    slot: 8,
+                    value: 1.0
+                },
+                ScriptAction::SetEditorKnob {
+                    slot: 1,
+                    value: 0.0
+                },
+            ],
+            "value は 0..=1 にクランプされる"
+        );
+
+        // 閉じている state では section が nil、数値は 0
+        let closed_check = r#"
+function on_midi(msg, state, act)
+  assert(state.editor.open == false)
+  assert(state.editor.section == nil)
+  assert(state.editor.bank_index == 0 and state.editor.bank_count == 0)
+  act:toggle_editor()
+end
+"#;
+        std::fs::write(dir.path().join("closed.luau"), closed_check).unwrap();
+        assert_eq!(
+            host.on_midi("closed", "closed", &[0xB0, 1, 1], &sample_state(None)),
+            vec![ScriptAction::ToggleEditor]
+        );
+
+        for (name, body) in [
+            ("slot0", "act:set_editor_knob(0, 0.5)"),
+            ("slot9", "act:set_editor_knob(9, 0.5)"),
+            ("nan", "act:set_editor_knob(1, 0/0)"),
+            ("inf", "act:set_editor_knob(1, math.huge)"),
+            ("tab_big", "act:step_editor_tab(4294967296)"),
+            ("bank_big", "act:step_editor_bank(-4294967296)"),
+            ("mutate", "state.editor.open = false"),
+        ] {
+            let src = format!("function on_midi(msg, state, act)\n  {body}\nend\n");
+            std::fs::write(dir.path().join(format!("{name}.luau")), src).unwrap();
+            assert!(
+                host.on_midi(name, name, &[0xB0, 1, 1], &state).is_empty(),
+                "{name} は action を出さない"
+            );
+            assert!(host.last_error(name).is_some(), "{name} はエラーとして残る");
         }
     }
 
@@ -906,9 +1195,9 @@ mod tests {
                 .is_empty()
         );
 
-        // LED 初回投影: S1 のみ 127、S2..S8 は 0（計 8 本）
+        // LED 初回投影: S1 のみ 127、S2..S8 は 0、Editor の 3 本は消灯（計 11 本）
         let leds = host.render_leds("nanokontrol", "nanokontrol", true, &state);
-        assert_eq!(leds.len(), 8);
+        assert_eq!(leds.len(), 11, "S1..S8 + CYCLE / ◀◀ / ▶▶");
         assert_eq!(leds[0], vec![0xB0, 32, 127]);
         for (i, led) in leds.iter().enumerate().take(8).skip(1) {
             assert_eq!(*led, vec![0xB0, 32 + i as u8, 0]);
@@ -936,8 +1225,8 @@ mod tests {
         assert_eq!(
             host.render_leds("nanokontrol", "nanokontrol", true, &next_state)
                 .len(),
-            8,
-            "reset_gear 後は全 8 本を再送する"
+            11,
+            "reset_gear 後は全 11 本を再送する"
         );
     }
 

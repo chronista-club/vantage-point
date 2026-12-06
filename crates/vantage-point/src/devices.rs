@@ -280,6 +280,8 @@ type OutputSender = Arc<dyn Fn(&str, &[u8]) -> Result<(), String> + Send + Sync>
 struct ScriptUiState {
     active_lane: Option<String>,
     currents: Vec<crate::daemon::protocol::ScriptLaneRef>,
+    /// VP Editor の開閉・タブ・ノブのバンク（正本は webview、ここは写し）
+    editor: vp_midi_script::EditorSnapshot,
 }
 
 /// `midi-pins.json` のパース済み 1 枠。
@@ -476,6 +478,7 @@ async fn build_vp_state(
         active_lane,
         pins: pin_snapshots,
         lanes,
+        editor: ui_state.editor.clone(),
     }
 }
 
@@ -952,7 +955,7 @@ impl DeviceRegistry {
     /// （knob だけ動いた frame で pad の RGB 一括 sysex を再送しない）。
     /// 出力接続は必要時に開き、send 失敗で捨てて次回再接続（hot-unplug 耐性）。
     pub async fn apply_feedback(&self, fb: &crate::daemon::protocol::FleetFeedback) {
-        // UI の active_lane / currents は純粋なメモリ状態（ハードウェア I/O なし）なので、
+        // UI の active_lane / currents / editor は純粋なメモリ状態（ハードウェア I/O なし）なので、
         // MIDI OFF 中も最新値へ追従させ、次回 `vp midi on` 時に古い Lane が点灯するのを防ぐ。
         {
             let mut ui = self
@@ -961,6 +964,7 @@ impl DeviceRegistry {
                 .expect("script_ui_state lock poisoned");
             ui.active_lane = fb.active_lane.clone();
             ui.currents = fb.currents.clone();
+            ui.editor = fb.editor.clone();
         }
         // 艦隊 OFF の間は出力側も握らない。ここを抜かすと、場の状態が動いた瞬間に
         // `send_output` が output port を開き直して他アプリから機材を奪う。
@@ -999,8 +1003,9 @@ impl DeviceRegistry {
             self.send_output("LPD8", &msgs).await;
         }
 
-        let script_state_changed =
-            fb.active_lane != last.active_lane || fb.currents != last.currents;
+        let script_state_changed = fb.active_lane != last.active_lane
+            || fb.currents != last.currents
+            || fb.editor != last.editor;
 
         *last = fb.clone();
         drop(last);
@@ -2203,6 +2208,45 @@ mod tests {
             ]
         );
 
+        // 4b. editor だけが変わった feedback でも LED 投影が走る:
+        //     Editor が開き 1/2 バンク → CYCLE (CC 46) と ▶▶ (CC 44) が点く（差分は key 順）
+        sent_outputs.lock().unwrap().clear();
+        let mut fb3 = fb2.clone();
+        fb3.editor = vp_midi_script::EditorSnapshot {
+            open: true,
+            section: Some("THEME".into()),
+            bank_index: 1,
+            bank_count: 2,
+            has_prev_bank: false,
+            has_next_bank: true,
+        };
+        registry.apply_feedback(&fb3).await;
+        let out3 = sent_outputs.lock().unwrap().clone();
+        assert_eq!(
+            out3,
+            vec![
+                (
+                    "Lnx/vp/1/2 | nanoKONTROL2 CTRL".to_string(),
+                    vec![0xB0, 44, 127]
+                ),
+                (
+                    "Lnx/vp/1/2 | nanoKONTROL2 CTRL".to_string(),
+                    vec![0xB0, 46, 127]
+                ),
+            ]
+        );
+
+        // 4c. Editor が開いている間はノブ 1 (CC 16) が set_editor_knob（slot は 1-based）
+        in_tx.send(vec![0xB0, 16, 127]).await.unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ev.payload["action"],
+            serde_json::json!({"type": "set_editor_knob", "slot": 1, "value": 1.0})
+        );
+
         // 5. midi_service_status に supported_gears と scripts が含まれる
         let status = registry.midi_service_status();
         assert!(
@@ -2406,9 +2450,9 @@ mod tests {
         assert_eq!(resp["current"], "external");
         assert_eq!(mock_scene.lock().unwrap()[2], 1);
 
-        // 変更直後に reconciler リセット + 全 8 本の S ボタン LED が即座に再投影される
+        // 変更直後に reconciler リセット + 宣言した全 LED（S1〜S8 の 8 本 + CYCLE / ◀◀ / ▶▶）が即座に再投影される
         let leds = led_messages.lock().unwrap().clone();
-        assert_eq!(leds.len(), 8);
+        assert_eq!(leds.len(), 11);
         assert_eq!(leds[0], vec![0xB0, 32, 127]);
 
         // 並行した 2 回の SysEx 呼び出し（internal へ変更 + status 読み出し）が
@@ -2496,11 +2540,11 @@ mod tests {
             .await;
         assert!(delivered.lock().unwrap().is_empty());
 
-        // 仮想出力ポート出現後の次回 tick で全 8 本が確実に投影される（取りこぼさない）
+        // 仮想出力ポート出現後の次回 tick で全 11 本（S1〜S8 + CYCLE / ◀◀ / ▶▶）が確実に投影される（取りこぼさない）
         allow_output.store(true, Ordering::SeqCst);
         registry.project_script_leds().await;
         let out = delivered.lock().unwrap().clone();
-        assert_eq!(out.len(), 8);
+        assert_eq!(out.len(), 11);
         assert_eq!(out[0], vec![0xB0, 32, 127]);
 
         registry.release_fleet().await;
