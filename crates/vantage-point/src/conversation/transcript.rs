@@ -331,19 +331,23 @@ fn user_events(content: &Value, is_human: bool) -> Vec<ConversationEvent> {
     }
 }
 
-/// user 発話 text を [`ConversationEvent::UserMessage`] へ。 空 / 内部注入のみの行は捨てる。
-///
-/// `<system-reminder>` や `<local-command-*>` は harness が注入する内部文で、user が打った
-/// 言葉ではない。 ChatView に出すと会話が汚れるので除去し、残りが空なら event を作らない。
-fn user_text_event(text: &str) -> Option<ConversationEvent> {
+/// user 発話 text から内部注入ブロックを取り除いて trim する（純関数）。
+/// 空 / 内部注入のみなら `None`。
+pub(crate) fn clean_user_message_text(text: &str) -> Option<String> {
     let cleaned = strip_injected_blocks(text);
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return None;
     }
-    Some(ConversationEvent::UserMessage {
-        text: trimmed.to_string(),
-    })
+    Some(trimmed.to_string())
+}
+
+/// user 発話 text を [`ConversationEvent::UserMessage`] へ。 空 / 内部注入のみの行は捨てる。
+///
+/// `<system-reminder>` や `<local-command-*>` は harness が注入する内部文で、user が打った
+/// 言葉ではない。 ChatView に出すと会話が汚れるので除去し、残りが空なら event を作らない。
+fn user_text_event(text: &str) -> Option<ConversationEvent> {
+    clean_user_message_text(text).map(|text| ConversationEvent::UserMessage { text })
 }
 
 /// harness が注入するブロックを取り除く。
@@ -354,7 +358,7 @@ fn user_text_event(text: &str) -> Option<ConversationEvent> {
 ///
 /// 開始タグから対応する終了タグまでを丸ごと落とす。 終了タグが無い（切れた）場合は
 /// そこから末尾までを落とす（部分的な注入文を残さない）。
-fn strip_injected_blocks(text: &str) -> String {
+pub(crate) fn strip_injected_blocks(text: &str) -> String {
     const TAGS: [&str; 7] = [
         "system-reminder",
         "task-notification",

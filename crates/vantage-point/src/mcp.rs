@@ -1211,7 +1211,34 @@ mod tests {
             prepare_mcp_wire_body(serde_json::json!("{\"kind\":\"ready\"}")).expect("str obj");
         assert_eq!(
             from_str_obj,
-            serde_json::json!({"kind": "ready", "category": "command"})
+            serde_json::json!({"kind": "complete", "category": "command"})
+        );
+        let promoted_completion = prepare_mcp_wire_body(serde_json::json!({
+            "kind": "completion",
+            "category": "event"
+        }))
+        .expect("promoted completion");
+        assert_eq!(
+            promoted_completion,
+            serde_json::json!({"kind": "complete", "category": "command"})
+        );
+        let quiet_ack = prepare_mcp_wire_body(serde_json::json!({
+            "kind": "ack",
+            "category": "event"
+        }))
+        .expect("quiet ack");
+        assert_eq!(
+            quiet_ack,
+            serde_json::json!({"kind": "ack", "category": "event"})
+        );
+        let null_category = prepare_mcp_wire_body(serde_json::json!({
+            "category": null,
+            "message": "done"
+        }))
+        .expect("null category defaults to command");
+        assert_eq!(
+            null_category,
+            serde_json::json!({"message": "done", "category": "command"})
         );
 
         let explicit_event =

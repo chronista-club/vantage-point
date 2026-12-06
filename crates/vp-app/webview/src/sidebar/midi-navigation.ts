@@ -97,6 +97,12 @@ function handleScriptAction(action: ScriptAction | undefined): boolean {
     case 'set_pane_share':
       // gallery の window.vpFleet へフォールスルーする
       return false;
+    case 'toggle_editor':
+    case 'step_editor_tab':
+    case 'step_editor_bank':
+    case 'set_editor_knob':
+      // VP Editor（main bundle の editor/VpEditor.tsx、同じ window の listener）が拾う
+      return false;
     default:
       return false;
   }

@@ -1,14 +1,14 @@
 import { THEME_IDS, THEME_INFO, exportSnapshot, type ComponentFieldResolver, type ComponentTreeNode, type EditorField, type EditorHost } from '@chronista-club/creo-ui-editor-host'
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from 'solid-js'
 import { themeValues, type ThemeLibrary } from './theme-store'
-import { editorSectionOf } from './field-spec'
-import { appFieldRegion } from './app-fields'
 import { MidiSection } from './MidiSection'
 import type { MidiSettings } from './midi-settings'
+import { SECTIONS, fieldsForSection, groupFields, type Bank } from './midi-bank'
 
 export type EditorSection = 'COMPONENT' | 'CHAT' | 'MIDI' | 'SIDEBAR' | 'THEME'
-const SECTIONS: EditorSection[] = ['THEME', 'SIDEBAR', 'CHAT', 'MIDI', 'COMPONENT']
-const GROUP_NAMES: Record<string, string> = { Global: '配色・Boardの文字', Surface: '背景と面' }
+/** nk2 のノブ番号バッジ（`slot` = 1..8、`armed` = ノブが値を捕まえて追従中）。 */
+export type KnobBadge = { slot: number; armed: boolean }
+type KnobOf = (fieldId: string) => KnobBadge | undefined
 const FIELD_NAMES: Record<string, string> = {
   'sb.text.hint': 'Lane名・メニュー・メモ入力',
   'sb.text.meta': '空欄の案内・接続情報',
@@ -23,7 +23,7 @@ const FIELD_NAMES: Record<string, string> = {
   'color.surface.scrim': '背景の暗幕', 'color.surface.scrim.modal': 'モーダルの暗幕',
 }
 
-function FieldControl(props: { field: EditorField; host: EditorHost }) {
+function FieldControl(props: { field: EditorField; host: EditorHost; knobOf?: KnobOf }) {
   const field = () => props.field
   const value = createMemo(() => props.host.getValue(field().id))
   const label = () => FIELD_NAMES[field().id] ?? field().label
@@ -62,7 +62,10 @@ function FieldControl(props: { field: EditorField; host: EditorHost }) {
     return '#000000'
   }
   return <div class="vp-editor-field" data-field={field().id}>
-    <div class="vp-editor-field-head"><label for={`vp-field-${field().id}`}>{label()}</label>
+    <div class="vp-editor-field-head"><label for={`vp-field-${field().id}`}>
+      <Show when={props.knobOf?.(field().id)}>{knob => <span class="vp-editor-knob-badge" data-armed={String(knob().armed)}
+        title={knob().armed ? `ノブ ${knob().slot} — 追従中` : `ノブ ${knob().slot} — 今の値まで回すと追従します`}>{knob().slot}</span>}</Show>
+      {label()}</label>
       <button type="button" class="vp-editor-reset" aria-label={`${label()}を初期値に戻す`} title="初期値に戻す"
         disabled={value() === field().initial} onClick={() => { setInvalid(false); props.host.setValue(field().id, field().initial) }}>↺</button>
     </div>
@@ -90,19 +93,25 @@ function FieldControl(props: { field: EditorField; host: EditorHost }) {
   </div>
 }
 
-function FieldGroups(props: { fields: EditorField[]; host: EditorHost }) {
-  const groups = createMemo(() => {
-    const groups = new Map<string, EditorField[]>()
-    for (const field of props.fields) {
-      const name = GROUP_NAMES[field.group ?? ''] ?? field.group ?? '調整'
-      groups.set(name, [...(groups.get(name) ?? []), field])
-    }
-    return [...groups]
-  })
+// 束ね方は midi-bank.ts の groupFields — ノブの割り当て（画面の上から 8 個ずつ）と同じ並びを使う
+function FieldGroups(props: { fields: EditorField[]; host: EditorHost; knobOf?: KnobOf }) {
+  const groups = createMemo(() => groupFields(props.fields))
   return <For each={groups()}>{([name, fields]) => <details class="vp-editor-group" open>
     <summary>{name}<span>{fields.length}</span></summary>
-    <For each={fields}>{field => <FieldControl field={field} host={props.host} />}</For>
+    <For each={fields}>{field => <FieldControl field={field} host={props.host} knobOf={props.knobOf} />}</For>
   </details>}</For>
+}
+
+/** nk2 のノブ 1〜8 が今どこに割り当たっているか。マウスでも ◀◀ / ▶▶ と同じバンクが動く。 */
+function KnobBankBar(props: { bank: Bank; step(delta: number): void }) {
+  const label = () => `KNOB 1–${props.bank.fields.length}` + (props.bank.count > 1 ? ` · ${props.bank.index + 1} / ${props.bank.count}` : '')
+  return <div class="vp-editor-bank" role="group" aria-label="nanoKONTROL2 のノブの割り当て">
+    <span>{label()}</span>
+    <Show when={props.bank.count > 1}>
+      <button type="button" aria-label="前の 8 個" title="前の 8 個（◀◀）" disabled={props.bank.index === 0} onClick={() => props.step(-1)}>◀</button>
+      <button type="button" aria-label="次の 8 個" title="次の 8 個（▶▶）" disabled={props.bank.index >= props.bank.count - 1} onClick={() => props.step(1)}>▶</button>
+    </Show>
+  </div>
 }
 
 function ComponentTree(props: { nodes: ComponentTreeNode[]; choose(node: ComponentTreeNode): void }) {
@@ -118,6 +127,7 @@ type PanelProps = {
   section: () => EditorSection; setSection(section: EditorSection): void;
   storageError: () => boolean; activate(id: string): void; save(name: string): string | undefined;
   updateSaved(): void; restoreSaved(): void; midi: MidiSettings;
+  knobOf?: KnobOf; knobBank?: () => Bank; stepKnobBank?(delta: number): void;
 }
 export function EditorPanel(props: PanelProps) {
   const { host, resolver } = props
@@ -128,15 +138,16 @@ export function EditorPanel(props: PanelProps) {
   const [rect, setRect] = createSignal<DOMRect | null>(null)
   const highlighted = () => props.picking() ? host.hover() : host.selection()
   // ResizeObserver refreshes selection geometry; keep controls mounted while typing.
-  const selectedFields = createMemo(() => host.fields().filter(field => host.selection()?.fieldIds.includes(field.id)), {
+  const selectedFields = createMemo(() => fieldsForSection('COMPONENT', host.fields(), host.selection()?.fieldIds), {
     equals: (previous, next) => previous.length === next.length && previous.every((field, index) => field === next[index]),
   })
   // タブは field の region から導く（field-spec.ts の editorSectionOf — 左右の edge = SIDEBAR / chat.* = CHAT /
   // 全体・center・境界 = THEME）。registry の行が同梱した field も、region に従って自分のタブに出る
-  const sectionOf = (field: EditorField) => editorSectionOf(field, appFieldRegion(field.id))
-  const sidebarFields = () => host.fields().filter(field => sectionOf(field) === 'SIDEBAR')
-  const chatFields = () => host.fields().filter(field => sectionOf(field) === 'CHAT')
-  const themeFields = () => host.fields().filter(field => sectionOf(field) === 'THEME')
+  // （割り当ては midi-bank.ts の fieldsForSection — nk2 のノブも同じ関数でタブの field を引く）
+  const sidebarFields = () => fieldsForSection('SIDEBAR', host.fields(), undefined)
+  const chatFields = () => fieldsForSection('CHAT', host.fields(), undefined)
+  const themeFields = () => fieldsForSection('THEME', host.fields(), undefined)
+  const knobOf = (fieldId: string) => props.knobOf?.(fieldId)
   const custom = () => props.library().custom.find(theme => theme.id === props.library().selected)
   const changed = () => Object.keys(themeValues(props.library())).length > 0
   const chooseTab = (section: EditorSection) => { props.setSection(section); props.setPicking(false); host.setHover(null) }
@@ -178,6 +189,8 @@ export function EditorPanel(props: PanelProps) {
               if (next) { event.preventDefault(); chooseTab(next); document.getElementById(`vp-editor-tab-${next}`)?.focus() }
             }}>{section}</button>}</For>
         </div>
+        <Show when={props.knobBank && props.knobBank().count > 0 ? props.knobBank() : undefined}>{bank =>
+          <KnobBankBar bank={bank()} step={delta => props.stepKnobBank?.(delta)} />}</Show>
         <div class="vp-editor-content" id="vp-editor-content" role="tabpanel" aria-labelledby={`vp-editor-tab-${props.section()}`}>
           <Show when={props.section() === 'COMPONENT'}>
             <div class="vp-editor-intro"><h3>画面の部品を調整</h3><p>調整したい場所を画面から選びます。</p>
@@ -191,7 +204,7 @@ export function EditorPanel(props: PanelProps) {
               <div class="vp-editor-selection"><strong>{host.selection()?.targetId}</strong><button type="button" onClick={() => host.clearSelection()}>選択解除</button>
                 <p>{host.selection()?.componentId ? '同じ種類のすべての部品に反映します。枠は選んだ場所を示しています。' : '選択した対象に登録された設定を調整します。'}</p>
               </div>
-              <Show when={selectedFields().length} fallback={<p class="vp-editor-empty">この部品には調整項目がありません。別の部品を選んでください。</p>}><FieldGroups fields={selectedFields()} host={host} /></Show>
+              <Show when={selectedFields().length} fallback={<p class="vp-editor-empty">この部品には調整項目がありません。別の部品を選んでください。</p>}><FieldGroups fields={selectedFields()} host={host} knobOf={knobOf} /></Show>
             </Show>
             <details class="vp-editor-discovery" onToggle={event => { if (event.currentTarget.open) setTree(resolver.tree()) }}>
               <summary>一覧から探す</summary><p>いま画面にある部品の階層です。</p>
@@ -200,11 +213,11 @@ export function EditorPanel(props: PanelProps) {
           </Show>
           <Show when={props.section() === 'SIDEBAR'}>
             <div class="vp-editor-intro"><h3>左右の edge</h3><p>選択は不要です。左（Lanes・Actions・設定）と右の幅、左の文字、背景、選択行と状態ポイントを調整します。</p></div>
-            <FieldGroups fields={sidebarFields()} host={host} />
+            <FieldGroups fields={sidebarFields()} host={host} knobOf={knobOf} />
           </Show>
           <Show when={props.section() === 'CHAT'}>
             <div class="vp-editor-intro"><h3>Chatの見た目</h3><p>返信、自分のメッセージ、ツールや状態表示の文字を調整します。すべてのChatに反映します。</p></div>
-            <FieldGroups fields={chatFields()} host={host} />
+            <FieldGroups fields={chatFields()} host={host} knobOf={knobOf} />
           </Show>
           <Show when={props.section() === 'MIDI'}>
             <MidiSection midi={props.midi} />
@@ -225,7 +238,7 @@ export function EditorPanel(props: PanelProps) {
               <button type="button" disabled={!changed()} onClick={props.restoreSaved}>{custom() ? '保存した状態に戻す' : 'プリセットの初期値に戻す'}</button>
               <Show when={saveError()}><p role="alert">{saveError()}</p></Show><Show when={notice()}><p role="status">{notice()}</p></Show>
             </div>
-            <FieldGroups fields={themeFields()} host={host} />
+            <FieldGroups fields={themeFields()} host={host} knobOf={knobOf} />
           </Show>
           <details class="vp-editor-export"><summary>調整値を書き出す</summary><p>AI への受け渡しやソースへの反映に使えます。</p><textarea aria-label="調整値 JSON" readonly value={exportSnapshot(host, { format: 'json', onlyChanged: true })} /></details>
         </div>

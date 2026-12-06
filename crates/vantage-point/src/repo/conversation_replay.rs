@@ -253,10 +253,13 @@ async fn replay_once(
         // 記録した replay log を replay 源にする（engine 非依存 replay log。判定は lanes_state の
         // replay_tap と同じ判定）。それ以外（claude で会話未開始 等）は log を読まず
         // 空 chat に収束させる。
-        let buffered = if crate::conversation::EngineKind::from_agent(&resolved.agent)
+        let buffered: Vec<_> = if crate::conversation::EngineKind::from_agent(&resolved.agent)
             == Some(crate::conversation::EngineKind::Vpcode)
         {
             crate::conversation::replay_log::load(&addr.repo, &label)
+                .into_iter()
+                .filter_map(super::conversation_pump::sanitize_conversation_event)
+                .collect()
         } else {
             Vec::new()
         };
@@ -460,7 +463,10 @@ async fn route_conversation(
     session: crate::lane::session_registry::SessionKey,
     events: Vec<crate::conversation::ConversationEvent>,
 ) {
-    for event in events {
+    for event in events
+        .into_iter()
+        .filter_map(super::conversation_pump::sanitize_conversation_event)
+    {
         state
             .topic_router
             .route(crate::protocol::RepoMessage::ConversationEvent {

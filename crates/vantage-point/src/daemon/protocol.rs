@@ -243,6 +243,10 @@ pub struct FleetFeedback {
     /// 前面 `midi_target` Window の CURRENTs 順 lane 一覧（Luau スクリプトの `state.lanes` 供給用）
     #[serde(default)]
     pub currents: Vec<ScriptLaneRef>,
+    /// 前面 `midi_target` Window の VP Editor の状態（Luau スクリプトの `state.editor` 供給用）。
+    /// 欠落（旧クライアント）は `Default` = 閉じている扱い。
+    #[serde(default)]
+    pub editor: vp_midi_script::EditorSnapshot,
 }
 
 /// Luau スクリプトへ供給する CURRENTs 順 lane 参照（`FleetFeedback.currents` 要素）。
@@ -441,5 +445,24 @@ mod midi_color_tests {
             serde_json::from_str(r#"{"knobs":[],"fader":null,"pads":[]}"#).unwrap();
         assert_eq!(legacy.active_lane, None);
         assert!(legacy.currents.is_empty());
+        assert_eq!(legacy.editor, vp_midi_script::EditorSnapshot::default());
+        assert!(!legacy.editor.open, "editor 欠落は閉じている扱い");
+
+        // webview の vp:midi-editor が載せる editor フィールド（snake_case）をそのまま読める
+        let with_editor: super::FleetFeedback = serde_json::from_str(
+            r#"{"editor":{"open":true,"section":"THEME","bank_index":1,"bank_count":2,"has_prev_bank":false,"has_next_bank":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            with_editor.editor,
+            vp_midi_script::EditorSnapshot {
+                open: true,
+                section: Some("THEME".into()),
+                bank_index: 1,
+                bank_count: 2,
+                has_prev_bank: false,
+                has_next_bank: true,
+            }
+        );
     }
 }

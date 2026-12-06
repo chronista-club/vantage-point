@@ -25,6 +25,19 @@ KORG nanoKONTROL2 の出荷時設定は `LED Mode = Internal`（本体だけで�
    vp midi nanokontrol led-mode internal
    ```
 
+### nanoKONTROL2 で VP Editor を操作する
+
+ビルトインの `nanokontrol2.luau` は、左側の空いているボタンで VP Editor を動かします:
+
+| ボタン | 動作 |
+|---|---|
+| CYCLE | Editor を開く / 閉じる（開いている間 CYCLE が点灯） |
+| MARKER ◀ / ▶ | タブを移る（THEME → SIDEBAR → CHAT → MIDI → COMPONENT、端からは反対側へ） |
+| ◀◀ / ▶▶ | ノブ 1〜8 の割り当てを前 / 次の 8 個へ（移れる方向だけ点灯） |
+| ノブ 1〜8 | Editor が開いている間は、スライダーの左に `1`〜`8` のバッジが付いた項目を調整。閉じている間は従来どおり pane の幅 |
+
+ノブはモーター付きではないので、**回してノブの位置が今の値に重なるまでは値は動きません**（バッジは破線のまま）。重なった瞬間にバッジが点灯し、そこからノブに追従します。マウスや数値入力で値を変えると、そのノブは再び「重なり待ち」に戻ります。
+
 ---
 
 ## 2. `nanokontrol2.luau` を書き出してカスタマイズする
@@ -124,10 +137,14 @@ vp midi scripts
   - `act:step_lane(delta)`（整数、例 `-1` / `1`）
   - `act:select_lane(address)`（canonical address 文字列）
   - `act:set_pane_share(pane_index, share)`（`pane_index: 1..=8`, `share: 0.0..=1.0`）
+  - `act:toggle_editor()`（VP Editor の開閉）
+  - `act:step_editor_tab(delta)` / `act:step_editor_bank(delta)`（整数。タブは循環、バンクは端で止まる）
+  - `act:set_editor_knob(slot, value)`（`slot: 1..=8` = Editor のノブ番号バッジ、`value: 0.0..=1.0`。今の値と重なるまで値は動かない）
 - **状態 `state`**（読み取り専用）:
   - `state.active_lane`: `string?`（Settings/Devices 表示中や未選択時は `nil`）
   - `state.pins[1..8]`: `nil` または `{ slot, address, path, color, present, active, needs_you }`
   - `state.lanes`: `{ { address, repo, name, active, needs_you }, ... }`
+  - `state.editor`: `{ open, section?, bank_index, bank_count, has_prev_bank, has_next_bank }`（閉じていれば `open = false`、`section = nil`、数値は `0`）
 - **出力 `render_leds(state, out)`**:
   - `out:cc(ch, cc, value)`（`ch: 1..=16`, `cc/value: 0..=127`）
   - `out:note(ch, note, velocity)` / `out:note_on(...)` / `out:note_off(ch, note, velocity?)`
