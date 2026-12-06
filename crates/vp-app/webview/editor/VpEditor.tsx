@@ -221,8 +221,8 @@ function EditorSession(props: SessionProps) {
 /**
  * nanoKONTROL2 のノブ 1〜8 × Editor（mem_1Chjh4usRFZUNtzKs7TqAU）。
  * - 割り当て: 開いているタブの数値フィールドを画面の上から 8 個ずつ（midi-bank.ts）
- * - 下り: Luau の Editor 系 ScriptAction（`vp:midi-navigation`）をここで拾う。値は host.setValue を通す
- *   （CSS 変数・スライダー・テーマ draft・Link hub が全部この 1 本で動く）
+ * - 下り: Luau の Editor 系 ScriptAction（`vp:midi-navigation`）をここで拾う。値はマウス操作（EditorPanel の
+ *   FieldControl）と同じ host.setValue に通す — その先（テーマ draft の保存など）はマウスと同じ道を通る
  * - 上り: { open, section, bank } を `vp:midi-editor`（+ `__vpMidiEditor`）で gallery の feedback に載せる
  */
 function createKnobBank(host: EditorHost, props: SessionProps, setPicking: (on: boolean) => void) {

@@ -86,7 +86,8 @@ it('THEME: 画面の上から 8 個の数値スライダーに 1〜8 のバッ�
   for (const el of fields.slice(0, 8)) expect(badgeOf(el).dataset.armed).toBe('false')
   // 色の field にはバッジが付かない
   const colorField = Array.from(win.document.querySelectorAll('.vp-editor-content .vp-editor-field')).find(el => el.querySelector('input[type=color]'))
-  if (colorField) expect(colorField.querySelector('.vp-editor-knob-badge')).toBeNull()
+  expect(colorField).toBeDefined()
+  expect(colorField!.querySelector('.vp-editor-knob-badge')).toBeNull()
   expect(win.document.querySelector('.vp-editor-bank')!.textContent).toContain('KNOB 1–8')
   expect(lastEditor(win)).toMatchObject({ bank_index: 1, bank_count: Math.ceil(fields.length / 8), has_prev_bank: false, has_next_bank: true })
 })
