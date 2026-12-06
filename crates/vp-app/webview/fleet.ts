@@ -27,7 +27,22 @@ export type ScriptAction =
 	| { type: "select_pin"; slot: number }
 	| { type: "step_lane"; delta: number }
 	| { type: "select_lane"; address: string }
-	| { type: "set_pane_share"; pane_index: number; share: number };
+	| { type: "set_pane_share"; pane_index: number; share: number }
+	// VP Editor（editor/VpEditor.tsx が拾う）。slot はノブ番号バッジと同じ 1-based、value は 0..1
+	| { type: "toggle_editor" }
+	| { type: "step_editor_tab"; delta: number }
+	| { type: "step_editor_bank"; delta: number }
+	| { type: "set_editor_knob"; slot: number; value: number };
+
+/** Editor 系の ScriptAction か（sidebar / gallery は拾わず Editor に任せる）。 */
+export function isEditorScriptAction(action: ScriptAction | undefined): boolean {
+	return (
+		action?.type === "toggle_editor" ||
+		action?.type === "step_editor_tab" ||
+		action?.type === "step_editor_bank" ||
+		action?.type === "set_editor_knob"
+	);
+}
 
 /** DeviceEvent::ControlEvent / ScriptAction の payload（editor_bridge.rs `fleet_dispatch_js` が転送する形） */
 export interface FleetPayload {
@@ -74,6 +89,18 @@ export interface FleetFeedback {
 	pads: { index: number; filled: boolean; color?: number[] }[];
 	active_lane?: string | null;
 	currents?: { path: string; address: string }[];
+	editor?: EditorFeedback;
+}
+
+/** VP Editor の状態（daemon `vp_midi_script::EditorSnapshot` と同じ形 — Luau の `state.editor`）。 */
+export interface EditorFeedback {
+	open: boolean;
+	section: string | null;
+	/** 1-based。数値フィールドが 0 件、または閉じていれば 0 */
+	bank_index: number;
+	bank_count: number;
+	has_prev_bank: boolean;
+	has_next_bank: boolean;
 }
 
 /** Scene slot 数（nanoKONTROL の button 8 個。LPD8 の pad は Lane ピン — doc 81） */

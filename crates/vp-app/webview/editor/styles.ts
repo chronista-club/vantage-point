@@ -54,6 +54,15 @@ export const EDITOR_CSS = `
 .vp-editor-field { margin:0 0 13px; }
 .vp-editor-field-head { display:flex; align-items:center; justify-content:space-between; margin-bottom:4px; }
 .vp-editor-field-head label { font-size:12px; }
+/* nk2 のノブ番号バッジ（mem_1Chjh4usRFZUNtzKs7TqAU）。待機 = 破線・控えめ / 追従中 = アクセントで点灯 */
+.vp-editor-knob-badge { display:inline-flex; align-items:center; justify-content:center; min-width:18px; height:16px; margin-right:6px; padding:0 4px;
+  border-radius:8px; font:600 10px/1 ui-monospace,monospace; vertical-align:1px; }
+.vp-editor-knob-badge[data-armed="false"] { border:1px dashed var(--ed-line); color:var(--ed-muted); background:var(--ed-panel); font-weight:500; }
+.vp-editor-knob-badge[data-armed="true"] { border:1px solid var(--ed-accent); background:var(--ed-accent); color:var(--ed-bg); font-weight:600; }
+.vp-editor-bank { display:flex; align-items:center; gap:6px; flex-shrink:0; padding:6px 18px; border-bottom:1px solid var(--ed-line);
+  color:var(--ed-muted); font:10px/1.4 ui-monospace,monospace; letter-spacing:.06em; }
+.vp-editor-bank span { flex:1; }
+.vp-editor .vp-editor-bank button { padding:1px 8px; font-size:10px; }
 .vp-editor .vp-editor-reset { border:0; background:transparent; padding:0 4px; color:var(--ed-muted); }
 .vp-editor-number { display:grid; grid-template-columns:1fr 65px 20px; align-items:center; gap:6px; }
 .vp-editor-number span { font-size:10px; color:var(--ed-muted); }

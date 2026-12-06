@@ -39,10 +39,20 @@ type LaneInfo = {
 	needs_you: boolean,
 }
 
+type EditorState = {
+	open: boolean,
+	section: string?,
+	bank_index: number,
+	bank_count: number,
+	has_prev_bank: boolean,
+	has_next_bank: boolean,
+}
+
 type VpState = {
 	active_lane: string?,
 	pins: { [number]: PinInfo? },
 	lanes: { LaneInfo },
+	editor: EditorState,
 }
 
 type VpActions = {
@@ -50,6 +60,10 @@ type VpActions = {
 	step_lane: (self: VpActions, delta: number) -> (),
 	select_lane: (self: VpActions, address: string) -> (),
 	set_pane_share: (self: VpActions, pane_index: number, share: number) -> (),
+	toggle_editor: (self: VpActions) -> (),
+	step_editor_tab: (self: VpActions, delta: number) -> (),
+	step_editor_bank: (self: VpActions, delta: number) -> (),
+	set_editor_knob: (self: VpActions, slot: number, value: number) -> (),
 }
 
 type MidiOut = {
@@ -74,13 +88,45 @@ local function edge_press(cc: number, value: number): boolean
 	return false
 end
 
-function on_midi(msg: MidiMsg, _state: VpState, act: VpActions)
+-- 押下エッジで 1 回だけ action を呼ぶボタンの表（Editor が開いている時だけ効く分）
+-- MARKER ◀ (CC 61) / MARKER ▶ (CC 62): Editor のタブ移動
+-- ◀◀ (CC 43) / ▶▶ (CC 44): ノブ 1〜8 のバンク移動（8 個ずつ）
+local function handle_editor_button(cc: number, value: number, act: VpActions): boolean
+	if cc == 61 or cc == 62 then
+		if edge_press(cc, value) then
+			act:step_editor_tab(if cc == 61 then -1 else 1)
+		end
+		return true
+	end
+	if cc == 43 or cc == 44 then
+		if edge_press(cc, value) then
+			act:step_editor_bank(if cc == 43 then -1 else 1)
+		end
+		return true
+	end
+	return false
+end
+
+function on_midi(msg: MidiMsg, state: VpState, act: VpActions)
 	if msg.kind ~= "cc" or msg.channel ~= 1 then
 		return
 	end
 	local cc = msg.cc
 	local value = msg.value
 	if cc == nil or value == nil then
+		return
+	end
+	local editor_open = state.editor ~= nil and state.editor.open
+
+	-- CYCLE (CC 46): VP Editor の開閉
+	if cc == 46 then
+		if edge_press(cc, value) then
+			act:toggle_editor()
+		end
+		return
+	end
+
+	if editor_open and handle_editor_button(cc, value, act) then
 		return
 	end
 
@@ -112,9 +158,14 @@ function on_midi(msg: MidiMsg, _state: VpState, act: VpActions)
 		return
 	end
 
-	-- ノブ 1〜8 (CC 16..23): gallery pane share
+	-- ノブ 1〜8 (CC 16..23): Editor が開いていれば今のバンクの数値フィールド、閉じていれば pane share
+	-- （Editor 側は Pickup: ノブが今の値と重なるまで値を動かさない）
 	if cc >= 16 and cc <= 23 then
-		act:set_pane_share(cc - 16 + 1, value / 127)
+		if editor_open then
+			act:set_editor_knob(cc - 16 + 1, value / 127)
+		else
+			act:set_pane_share(cc - 16 + 1, value / 127)
+		end
 		return
 	end
 end
@@ -126,6 +177,14 @@ function render_leds(state: VpState, out: MidiOut)
 		local is_active = pin ~= nil and state.active_lane ~= nil and pin.address == state.active_lane
 		out:cc(1, 31 + i, if is_active then 127 else 0)
 	end
+
+	-- CYCLE (CC 46): Editor が開いている間点灯
+	-- ◀◀ / ▶▶ (CC 43 / 44): そちらへバンクを移れる時だけ点灯
+	local editor = state.editor
+	local open = editor ~= nil and editor.open
+	out:cc(1, 46, if open then 127 else 0)
+	out:cc(1, 43, if open and editor.has_prev_bank then 127 else 0)
+	out:cc(1, 44, if open and editor.has_next_bank then 127 else 0)
 
 	-- ホットリロード実験例: R1〜R8（CC 64〜71）を needs_you で光らせる場合はここをアンコメント
 	-- for i = 1, 8 do

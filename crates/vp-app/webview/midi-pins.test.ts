@@ -15,6 +15,21 @@ it('only the MIDI target sends feedback and the pins own all eight pad LEDs', ()
   });
 });
 
+it('carries the Editor state, even before the pins are ready (the Editor LEDs must not wait for pins)', () => {
+  const gallery = {knobs:[],fader:null,pads:[{index:0,filled:true}]};
+  const pads = [{index:0,filled:true,color:[1,2,3]}];
+  const editor = {open:true,section:'THEME',bank_index:1,bank_count:2,has_prev_bank:false,has_next_bank:true};
+  expect(pins.navigationFeedback(gallery,{enabled:true,pads,active_lane:'a/root',currents:[a]},editor)).toEqual({
+    ...gallery,pads,active_lane:'a/root',currents:[a],editor,
+  });
+  // ピン未準備（enabled=false）でも Editor が載っていれば送る。pad は空 = LPD8 を触らない
+  expect(pins.navigationFeedback(gallery,{enabled:false,pads,active_lane:'a/root',currents:[a]},editor)).toEqual({
+    ...gallery,pads:[],active_lane:'a/root',currents:[a],editor,
+  });
+  // MIDI target でない window（呼ぶ側が editor を渡さない）は従来どおり送らない
+  expect(pins.navigationFeedback(gallery,{enabled:false,pads},null)).toBeNull();
+});
+
 it('moves a pin without duplicates, replaces slots, and preserves custom colors and brightness', () => {
   let state = {...pins.defaultPins(), dimGain: 0.5};
   state.colors[0] = '#123456';

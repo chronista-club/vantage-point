@@ -24,4 +24,4 @@ pub use runtime::{
     DEFAULT_INSTRUCTION_LIMIT, DEFAULT_MEMORY_LIMIT, MidiScriptHost, ScriptError,
     ScriptStatusSummary, check_script_source,
 };
-pub use state::{LaneSnapshot, PinSnapshot, ScriptAction, VpState};
+pub use state::{EditorSnapshot, LaneSnapshot, PinSnapshot, ScriptAction, VpState};

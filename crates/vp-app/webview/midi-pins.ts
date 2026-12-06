@@ -1,6 +1,6 @@
 import type { LaneTarget } from './midi-navigation';
 import type { FleetPayload } from './fleet';
-import type { FleetFeedback } from './fleet';
+import type { EditorFeedback, FleetFeedback } from './fleet';
 
 export interface NavigationFeedback {
   enabled: boolean;
@@ -8,17 +8,18 @@ export interface NavigationFeedback {
   active_lane?: string | null;
   currents?: LaneTarget[];
 }
-export function navigationFeedback(gallery: FleetFeedback, navigation: NavigationFeedback): FleetFeedback | null {
+export function navigationFeedback(gallery: FleetFeedback, navigation: NavigationFeedback, editor?: EditorFeedback | null): FleetFeedback | null {
   // LPD8 の pad 1〜8 はすべてピン。gallery の Scene slot 点灯は投影しない。
-  // Luau MIDI スクリプト用に前面 Window の active_lane と CURRENTs 順 lane 一覧も載せる。
-  return navigation.enabled
-    ? {
-        ...gallery,
-        pads: [...navigation.pads],
-        active_lane: navigation.active_lane ?? null,
-        currents: navigation.currents ? [...navigation.currents] : [],
-      }
-    : null;
+  // Luau MIDI スクリプト用に前面 Window の active_lane と CURRENTs 順 lane 一覧、VP Editor の状態も載せる。
+  // Editor の状態（nk2 の CYCLE / ◀◀ / ▶▶ の LED）はピンの準備を待たない — 呼ぶ側は MIDI target の
+  // window でだけ editor を渡す。ピン未準備の間の pads は空（daemon は空の pads で LPD8 を触らない）。
+  const lanes = {
+    active_lane: navigation.active_lane ?? null,
+    currents: navigation.currents ? [...navigation.currents] : [],
+  };
+  const withEditor = editor ? { editor: { ...editor } } : {};
+  if (navigation.enabled) return { ...gallery, pads: [...navigation.pads], ...lanes, ...withEditor };
+  return editor ? { ...gallery, pads: [], ...lanes, ...withEditor } : null;
 }
 
 /** LPD8 の pad 1〜8（内部 index 0〜7）がそのままピン #1〜#8。 */

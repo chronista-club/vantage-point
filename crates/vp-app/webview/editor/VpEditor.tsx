@@ -1,7 +1,9 @@
 import { EditorHostProvider, createComponentFieldResolver, useEditorHost, useEditorPicking, type EditorField, type EditorHost, type ThemeId } from '@chronista-club/creo-ui-editor-host'
-import { Show, createEffect, createSignal, getOwner, onCleanup, onSettled, untrack } from 'solid-js'
+import { Show, createEffect, createMemo, createSignal, getOwner, onCleanup, onSettled, untrack } from 'solid-js'
 import { AppTokenBinds, isEditorManagedVar, isShellLayoutField } from './app-fields'
-import { EditorPanel, type EditorSection } from './EditorPanel'
+import { EditorPanel, type EditorSection, type KnobBadge } from './EditorPanel'
+import { applyKnobInput, bankOf, editorFeedbackOf, fieldsForSection, knobFieldsOf, releaseOnExternalChange, slotFor, stepBank, stepSection, type PickupSlot } from './midi-bank'
+import { isEditorScriptAction, type EditorFeedback, type FleetPayload, type ScriptAction } from '../fleet'
 import { EDITOR_CSS } from './styles'
 import { createMidiSettings, type MidiSettings } from './midi-settings'
 import { linkOptionsFromWindow } from './link-config'
@@ -37,6 +39,8 @@ export function VpEditor() {
   const initial = readThemeLibrary(storage, isThemeId(current) ? current : 'contrast-dark')
   const [library, setLibrary] = createSignal(initial)
   const [section, setSection] = createSignal<EditorSection>('THEME')
+  // nk2 のノブのバンク。key（タブ / 選択）が変わったら 0 から — テーマを切り替えても（Provider を作り直しても）残す
+  const [bank, setBank] = createSignal<BankPosition>({ key: '', index: 0 })
   const [storageError, setStorageError] = createSignal(false)
   // テーマ切替で Provider を作り直しても、MIDI 設定は Editor の寿命で 1 つ（保存先は session）
   const midi = createMidiSettings()
@@ -90,16 +94,20 @@ export function VpEditor() {
     }}>
       <AppTokenBinds />
       <EditorSession library={library} persist={persist}
-        section={section} setSection={setSection} storageError={storageError}
+        section={section} setSection={setSection} bank={bank} setBank={setBank} storageError={storageError}
         activate={activate} save={save} updateSaved={updateSaved} restoreSaved={restoreSaved} midi={midi}
         expose={host => { activeHost = host }} />
     </EditorHostProvider>}</Show>
   </>
 }
 
+/** ノブのバンク位置。`key` はタブ（COMPONENT は選択した field も）— 変わったら `index` は読まずに 0 から。 */
+type BankPosition = { key: string; index: number }
+
 type SessionProps = {
   library: () => ThemeLibrary; persist(update: ThemeLibrary | ((current: ThemeLibrary) => ThemeLibrary)): void;
   section: () => EditorSection; setSection(section: EditorSection): void;
+  bank: () => BankPosition; setBank(bank: BankPosition): void;
   storageError: () => boolean; activate(id: string): void; save(name: string): string | undefined;
   updateSaved(): void; restoreSaved(): void; expose(host: EditorHost): void; midi: MidiSettings;
 }
@@ -205,5 +213,122 @@ function EditorSession(props: SessionProps) {
     window.addEventListener('keydown', cancelPick, true)
     return () => window.removeEventListener('keydown', cancelPick, true)
   })
-  return <EditorPanel {...props} picking={picking} setPicking={setPicking} host={host} resolver={resolver} />
+  const knobs = createKnobBank(host, props, setPicking)
+  return <EditorPanel {...props} picking={picking} setPicking={setPicking} host={host} resolver={resolver}
+    knobOf={knobs.knobOf} knobBank={knobs.bank} stepKnobBank={knobs.stepBank} />
+}
+
+/**
+ * nanoKONTROL2 のノブ 1〜8 × Editor（mem_1Chjh4usRFZUNtzKs7TqAU）。
+ * - 割り当て: 開いているタブの数値フィールドを画面の上から 8 個ずつ（midi-bank.ts）
+ * - 下り: Luau の Editor 系 ScriptAction（`vp:midi-navigation`）をここで拾う。値は host.setValue を通す
+ *   （CSS 変数・スライダー・テーマ draft・Link hub が全部この 1 本で動く）
+ * - 上り: { open, section, bank } を `vp:midi-editor`（+ `__vpMidiEditor`）で gallery の feedback に載せる
+ */
+function createKnobBank(host: EditorHost, props: SessionProps, setPicking: (on: boolean) => void) {
+  const selectedIds = () => host.selection()?.fieldIds
+  const bankKey = () => props.section() === 'COMPONENT' ? `COMPONENT:${(selectedIds() ?? []).join(',')}` : props.section()
+  const knobFields = createMemo(() => knobFieldsOf(fieldsForSection(props.section(), host.fields(), selectedIds())))
+  const bank = createMemo(() => bankOf(knobFields(), props.bank().key === bankKey() ? props.bank().index : 0))
+
+  // Pickup の正本は素の配列（同期で読み書きする）。Solid の signal は flush まで書き込みが読みに出ないので、
+  // host.setValue → onAnyChange が同期で戻った時に古い状態を読んで「外からの変更」と誤認しないようにする。
+  // 表示（バッジの armed）にだけ signal へ写す
+  let slots: PickupSlot[] = []
+  const [armed, setArmed] = createSignal<Record<string, boolean>>({})
+  const publish = () => setArmed(Object.fromEntries(slots.filter(slot => slot?.fieldId).map(slot => [slot.fieldId, slot.armed])))
+  const resetPickup = () => { slots = []; publish() }
+
+  // 割り当てが変わったら（タブ / バンク / 選択）、Editor を開閉したら、全スロットを待機に戻す
+  createEffect(() => `${host.mode()}\u0000${bank().fields.map(field => field.id).join('\u0000')}`, () => resetPickup())
+
+  // マウス・直接入力・↺・MCP の editor_set で値が動いたら、そのスロットだけ待機に戻す
+  onCleanup(host.onAnyChange((id, value) => {
+    let changed = false
+    slots = slots.map(slot => {
+      if (slot?.fieldId !== id) return slot
+      const next = releaseOnExternalChange(slot, value)
+      changed ||= next !== slot
+      return next
+    })
+    if (changed) publish()
+  }))
+
+  const moveBank = (delta: number) => {
+    const current = bank()
+    const index = stepBank(current.index, delta, current.count)
+    if (index === current.index) return
+    props.setBank({ key: bankKey(), index })
+    // 新しいバンクの先頭を見える所へ（要素は全部描画済み — 変わるのはバッジだけ）
+    const first = bankOf(knobFields(), index).fields[0]?.id
+    const element = first ? Array.from(document.querySelectorAll<HTMLElement>('.vp-editor-content .vp-editor-field')).find(el => el.dataset.field === first) : undefined
+    try { element?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' }) } catch { /* scrollIntoView の無い環境 */ }
+  }
+
+  const handle = (action: ScriptAction) => {
+    const open = host.mode() === 'on'
+    switch (action.type) {
+      case 'toggle_editor':
+        if (open) host.disable()
+        else host.enable()
+        return
+      case 'step_editor_tab':
+        if (!open || !Number.isInteger(action.delta) || action.delta === 0) return
+        props.setSection(stepSection(props.section(), action.delta))
+        setPicking(false)
+        host.setHover(null)
+        return
+      case 'step_editor_bank':
+        if (open && Number.isInteger(action.delta)) moveBank(action.delta)
+        return
+      case 'set_editor_knob': {
+        if (!open || !Number.isInteger(action.slot) || typeof action.value !== 'number') return
+        const index = action.slot - 1
+        const field = bank().fields[index]
+        if (!field) return
+        const result = applyKnobInput(slotFor(slots[index], field.id), field, host.getValue(field.id), action.value)
+        // 当てる前に保存する（当てた値の onAnyChange を外からの変更と見分けるため）
+        slots = [...slots]
+        slots[index] = result.slot
+        publish()
+        if (result.value !== null) host.setValue(field.id, result.value)
+        return
+      }
+    }
+  }
+
+  onSettled(() => {
+    const onNavigation = (event: Event) => {
+      const payload = (event as CustomEvent<FleetPayload>).detail
+      if (payload?.kind !== 'script_action' || !isEditorScriptAction(payload.action)) return
+      if (document.documentElement.dataset.midiTarget === 'false') return
+      event.preventDefault()
+      handle(payload.action!)
+    }
+    // 別の window が MIDI target になったら、戻ってきた時に値が飛ばないよう全部待機に戻す
+    const onTarget = (event: Event) => { if ((event as CustomEvent<boolean>).detail === false) resetPickup() }
+    window.addEventListener('vp:midi-navigation', onNavigation)
+    window.addEventListener('vp:midi-target', onTarget)
+    return () => {
+      window.removeEventListener('vp:midi-navigation', onNavigation)
+      window.removeEventListener('vp:midi-target', onTarget)
+    }
+  })
+
+  // 上り: 変わった時だけ配る（gallery が fleet:feedback の editor に載せる）
+  let lastJson = ''
+  createEffect(() => editorFeedbackOf(host.mode() === 'on', props.section(), bank()), feedback => {
+    const json = JSON.stringify(feedback)
+    if (json === lastJson) return
+    lastJson = json
+    const target = window as unknown as { __vpMidiEditor?: EditorFeedback }
+    target.__vpMidiEditor = feedback
+    window.dispatchEvent(new CustomEvent('vp:midi-editor', { detail: feedback }))
+  })
+
+  const knobOf = (fieldId: string): KnobBadge | undefined => {
+    const index = bank().fields.findIndex(field => field.id === fieldId)
+    return index < 0 ? undefined : { slot: index + 1, armed: armed()[fieldId] === true }
+  }
+  return { knobOf, bank, stepBank: moveBank }
 }
