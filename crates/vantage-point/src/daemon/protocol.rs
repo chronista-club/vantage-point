@@ -70,8 +70,8 @@ pub enum DeviceEvent {
         #[serde(default)]
         held: bool,
         /// 掴んでいない理由（`"unsupported"` = 対応外 / `"connecting"` = 仮想 port の接続待ち /
-        /// `"idle"` = lease 無し・停止中）。
-        /// **user への説明が変わる**ので bool に潰さない（`DeviceRegistry::hold_state` 参照）。
+        /// `"idle"` = lease 無し・停止中）。診断用（vp-app は `held` だけを読む）。
+        /// 原因が違うので bool に潰さない（`DeviceRegistry::hold_state` 参照）。
         #[serde(default)]
         hold_reason: String,
     },

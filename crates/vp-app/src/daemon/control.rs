@@ -358,14 +358,14 @@ impl DaemonControl {
 
 /// MIDI status carries `error` as service state, rather than an RPC error frame.
 /// Keep this exception scoped to the MIDI method and its complete status envelope.
+///
+/// ⚠️ `enabled` は判定に使わない — 全体スイッチ撤去（2026-12-07）後の daemon は返さない。
+/// 旧 daemon は返すが、`connected` / `snapshot` が揃っていれば状態応答として同じに扱える。
 fn control_response_error(channel: &str, method: &str, resp: &serde_json::Value) -> Option<String> {
     if channel == "daemon-control"
         && method == "devices/midi-use"
         && resp
             .get("connected")
-            .is_some_and(serde_json::Value::is_boolean)
-        && resp
-            .get("enabled")
             .is_some_and(serde_json::Value::is_boolean)
         && resp
             .get("snapshot")
@@ -420,14 +420,20 @@ mod tests {
             serde_json::Value::Null,
             serde_json::json!("service disconnected"),
         ] {
-            let status = serde_json::json!({
-                "connected": false, "enabled": true, "snapshot": null, "error": error
-            });
-            assert_eq!(
-                control_response_error("daemon-control", "devices/midi-use", &status),
-                None
-            );
-            assert!(control_response_error("daemon-control", "repos/list", &status).is_some());
+            // 現行 daemon の形（全体スイッチ撤去後 = `enabled` 無し）と、旧 daemon の形（`enabled` 付き）
+            for status in [
+                serde_json::json!({"connected": false, "snapshot": null, "error": error}),
+                serde_json::json!({
+                    "connected": false, "enabled": true, "snapshot": null, "error": error
+                }),
+            ] {
+                assert_eq!(
+                    control_response_error("daemon-control", "devices/midi-use", &status),
+                    None,
+                    "{status}"
+                );
+                assert!(control_response_error("daemon-control", "repos/list", &status).is_some());
+            }
         }
         for error in [serde_json::json!("stale revision"), serde_json::Value::Null] {
             let failure = serde_json::json!({"error": error});

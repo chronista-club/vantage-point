@@ -23,8 +23,8 @@ describe("ownership appearance", () => {
 		expect(deviceAppearance(device, { ...status, connected: false })).toBe("idle");
 		expect(deviceAppearance({ ...device, present: false }, status)).toBe("idle");
 		expect(deviceAppearance({ ...device, error: "lease expired" }, status)).toBe("idle");
-		// 撤去済みの全体スイッチ（旧 daemon の enabled: false）では消灯しない — lease だけが正本
-		expect(deviceAppearance(device, { ...status, enabled: false } as MidiUseStatus)).toBe("held");
+		// 旧 daemon の全体スイッチ OFF（版ズレ）では掴んでいない扱い（旧 daemon は lease を手放している）
+		expect(deviceAppearance(device, { ...status, enabled: false })).toBe("released");
 		expect(deviceAppearance({ ...device, phase: "releasing" }, status)).toBe("released");
 	});
 	it("does not confuse a modeled device with a supported MIDI mapping", () => {

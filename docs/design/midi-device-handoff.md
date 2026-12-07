@@ -37,7 +37,7 @@ service は物理送信 completion と後始末が終わるまで次の lease �
 
 ## 検証境界
 
-入力許可と解放順序のテスト、GUI の takeover 確認・revision 保持・全体 OFF・定期更新のテストを行う。
+入力許可と解放順序のテスト、GUI の takeover 確認・revision 保持・旧 daemon の全体 OFF（版ズレ）の案内・定期更新のテストを行う。
 ブラウザでは機材を開かない fixture で表示と操作を観察する。これを物理 MIDI や稼働中 VP の実証とは扱わない。
 共通 service 起動・Ladyland 反映・共有 VP daemon 更新後の音/LED/画面/往復切り替えは実機確認待ち。
 

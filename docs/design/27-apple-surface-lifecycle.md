@@ -1,4 +1,7 @@
 > ⚠️ **旧命名の歴史文書**: 本 doc は 2026-07-27 の命名エピック以前の語彙（JoJo 愛称 ほか）で書かれている。現行の対応は CLAUDE.md「アーキテクチャ命名体系」参照。
+>
+> ⚠️ **2026-12-07 撤去**: 下表の macOS menu bar agent（`VantagePointAgent`、`apple/`、`mr agent`）と daemon の
+> `device` channel は撤去済み。機材の hot-plug と使用権は lnx-server が担う（`midi-device-handoff.md`）。
 
 # 27 — Apple Surface Lifecycle ＋ L0 単一 endpoint 契約（SP-portless）
 

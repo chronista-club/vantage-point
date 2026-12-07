@@ -2440,12 +2440,12 @@ pub(crate) async fn register_daemon_channels(server: &ProtocolServer, state: &Ar
                         let mut filtered =
                             crate::capability::eventbus::FilteredSubscription::new(sub);
 
-                        // M2 follow-up: subscribe の「後」に現 registry を device_connected として snapshot
-                        // 送信する。 これで vp-app は (再)接続直後に device 一覧を即得る (従来は次の hot-plug
-                        // まで空)。 順序が subscribe→snapshot なので delta の取りこぼしは無く、 snapshot と
-                        // delta が重複し得るが、 vp-app の apply_device_event は port_name で retain-then-push
-                        // = 冪等なので吸収される。 registry lock は collect で解放してから送る (send を跨いで
-                        // 保持しない)。
+                        // subscribe の「後」に現 registry を snapshot として送る（順序が subscribe→snapshot
+                        // なので delta の取りこぼしは無い。重複は受け手が冪等に吸収する）。中身は 2 種:
+                        // - lease 中の port ごとの `device_connected(held)` — vp-app はこれで ROTO の
+                        //   押しっぱなし解除（`vp:midi-unavailable`）を判断する
+                        // - `gears` — lnx 上の機材要約。sidebar の Devices badge の正本（全量置換）
+                        // registry lock は collect で解放してから送る (send を跨いで保持しない)。
                         #[cfg(feature = "midi")]
                         if let Some(devices) = devices.as_ref() {
                             let devices_arc = {
@@ -2459,7 +2459,7 @@ pub(crate) async fn register_daemon_channels(server: &ProtocolServer, state: &Ar
                                     .collect()
                             };
                             // ⚠️ hold 状態を**この snapshot にも載せる**。載せないと、GUI を開き直した
-                            // 直後だけ計器が空になり、次の hot-plug まで「掴んでいるか」が出ない
+                            // 直後に掴んでいない ROTO を「掴んでいる」と誤認したまま次の変化まで残る
                             // （delta 側にだけ足すと再接続の窓で必ず抜ける）。
                             let mut snapshot: Vec<serde_json::Value> = Vec::new();
                             for (port_name, has_input, has_output) in entries {
@@ -2722,7 +2722,7 @@ pub(crate) async fn register_daemon_channels(server: &ProtocolServer, state: &Ar
         let daemon_cap = daemon_cap.clone();
         // ACTIONS の cache は `run_daemon` の 30s poller と同一 Arc（`assemble` で plumb 済）。
         let creo_actions = state.creo_actions.clone();
-        // 艦隊スイッチ（`devices/midi`）の宛先。midi 無し build では常に None。
+        // `devices/midi-use` / `devices/midi-nanokontrol` の宛先。midi 無し build では常に None。
         #[cfg(feature = "midi")]
         let machine_devices: MidiDevices = state.devices.clone();
         #[cfg(not(feature = "midi"))]

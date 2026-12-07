@@ -39,7 +39,7 @@ pub fn is_started() -> bool {
 
 /// daemon の MIDI 入口で呼ぶ。未起動なら 1 度だけ warn する。
 ///
-/// panic にしないのは、test（`attach_fleet_inputs` を直接呼ぶ）と短命 CLI が同じ関数を
+/// panic にしないのは、test（registry の listener / output を直接動かす）が同じ関数を
 /// 通るため。warn が出たら daemon の起動順が崩れている（＝仮想 port が見えなくなる）。
 pub fn warn_if_not_started(entry: &str) {
     if !is_started() && !WARNED.swap(true, Ordering::Relaxed) {

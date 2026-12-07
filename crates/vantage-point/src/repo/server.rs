@@ -1748,8 +1748,8 @@ mod tests {
 
     /// doc 45 §2 で HTTP に残すと決めた 2 本が、撤去の巻き添えで消えていないこと。
     ///
-    /// health は「他が壊れている時に動いてほしい」probe（`.mise/tasks/app/swap` の Ruby と
-    /// `apple/VantagePointAgent` の Swift という **VP 外の消費者**も居る）、shutdown は
+    /// health は「他が壊れている時に動いてほしい」probe（`.mise/tasks/app/swap` の Ruby という
+    /// **VP 外の消費者**も居る）、shutdown は
     /// 緊急停止。両方同時に失うと診断手段と止める手段が同時に消える。
     #[tokio::test]
     async fn daemon_router_keeps_health_and_shutdown() {

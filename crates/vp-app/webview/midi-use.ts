@@ -21,6 +21,11 @@ export interface Device {
 	error?: string | null;
 }
 export interface MidiUseStatus {
+	/**
+	 * 旧 daemon（全体スイッチ撤去前）だけが返す。`false` = 旧スイッチが OFF のままで、旧 daemon は
+	 * 機材ごとの切替を拒む。現行 daemon は返さない（使用権は lnx の lease だけ）。
+	 */
+	enabled?: boolean;
 	connected?: boolean;
 	error?: string | null;
 	request_error?: string;
@@ -126,9 +131,12 @@ function element<K extends keyof HTMLElementTagNameMap>(
 	node.textContent = text;
 	return node;
 }
+/** 旧 daemon の全体スイッチが OFF のまま（版ズレ）。新 daemon では常に false。 */
+const legacyMasterOff = () => status.enabled === false;
 function stateLabel(device: Device): string {
 	if (device.error) return `接続エラー: ${device.error}`;
 	if (!status.connected) return "状態未確認（サービス未接続）";
+	if (legacyMasterOff()) return "旧 daemon の MIDI 停止中（daemon を再起動すると再開）";
 	if (device.phase === "releasing") return "切り替え中…";
 	if (!device.present)
 		return device.assignment.client_id === "vp"
@@ -201,6 +209,14 @@ function draw() {
 		root.append(
 			element("p", status.error || "MIDI サービスに接続していません"),
 		);
+	if (legacyMasterOff()) {
+		const notice = element(
+			"p",
+			"稼働中の daemon が古い版で、旧 MIDI 全体スイッチが OFF のままです。daemon を再起動すると、機材ごとの使用設定だけで動きます。",
+		);
+		notice.className = "midi-use-error";
+		root.append(notice);
+	}
 	if (failure) {
 		const error = element("p", failure);
 		error.className = "midi-use-error";
@@ -265,6 +281,7 @@ function draw() {
 		input.setAttribute("aria-label", `${d.name} を VP で使用`);
 		input.disabled =
 			!status.connected ||
+			legacyMasterOff() ||
 			!isDeviceSupported(d, status) ||
 			d.phase === "releasing";
 		input.onchange = () => {

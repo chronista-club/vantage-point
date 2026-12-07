@@ -78,6 +78,18 @@ fn open_output(native_name: &str) -> Option<midir::MidiOutputConnection> {
     midi_out.connect(&port, &format!("vp-feedback-{name}")).ok()
 }
 
+/// この機材を VP の session が active な lease で握っているか（純粋関数）。
+///
+/// 許可表（`MidiAccess`）・registry の port・sidebar badge の `held` はすべてこの 1 つの判定から
+/// 作る — 判定が食い違うと「badge は掴んでいるのに port が開かない」が起きる。
+fn is_own_active_lease(state: &lnx_client::protocol::GearState, session_id: &str) -> bool {
+    state.phase == lnx_client::protocol::Phase::Active
+        && state
+            .lease
+            .as_ref()
+            .is_some_and(|lease| lease.session_id == session_id)
+}
+
 /// lnx が VP に貸与中の port の displayName（物理 port を直接開く経路の代わりではない）。
 fn snapshot_ports(snapshot: Option<&lnx_client::Snapshot>) -> HashMap<String, (bool, bool)> {
     let mut ports = HashMap::new();
@@ -85,13 +97,7 @@ fn snapshot_ports(snapshot: Option<&lnx_client::Snapshot>) -> HashMap<String, (b
         return ports;
     };
     for device in &snapshot.gears {
-        if device.state.phase != lnx_client::protocol::Phase::Active
-            || device
-                .state
-                .lease
-                .as_ref()
-                .is_none_or(|lease| lease.session_id != snapshot.session_id)
-        {
+        if !is_own_active_lease(&device.state, &snapshot.session_id) {
             continue;
         }
         for (names, input) in [
@@ -120,7 +126,7 @@ fn snapshot_ports(snapshot: Option<&lnx_client::Snapshot>) -> HashMap<String, (b
 
 /// lnx 上の機材を sidebar 用の要約に畳む（純粋関数）。
 ///
-/// `held` = VP の session が active な lease を持っている（[`snapshot_ports`] と同じ判定）。
+/// `held` = VP の session が active な lease を持っている（[`is_own_active_lease`]）。
 /// snapshot 無し（lnx 未接続）は空 = badge 非表示。
 pub(crate) fn gear_summaries(snapshot: Option<&lnx_client::Snapshot>) -> Vec<GearSummary> {
     let Some(snapshot) = snapshot else {
@@ -133,12 +139,7 @@ pub(crate) fn gear_summaries(snapshot: Option<&lnx_client::Snapshot>) -> Vec<Gea
             gear_id: gear.state.gear_id.clone(),
             name: gear.state.name.clone(),
             present: gear.state.present,
-            held: gear.state.phase == lnx_client::protocol::Phase::Active
-                && gear
-                    .state
-                    .lease
-                    .as_ref()
-                    .is_some_and(|lease| lease.session_id == snapshot.session_id),
+            held: is_own_active_lease(&gear.state, &snapshot.session_id),
         })
         .collect()
 }
@@ -1135,13 +1136,7 @@ impl DeviceRegistry {
             .map(|s| {
                 s.gears
                     .iter()
-                    .filter(|d| {
-                        d.state.phase == lnx_client::protocol::Phase::Active
-                            && d.state
-                                .lease
-                                .as_ref()
-                                .is_some_and(|l| l.session_id == s.session_id)
-                    })
+                    .filter(|d| is_own_active_lease(&d.state, &s.session_id))
                     .map(|d| OwnedPorts {
                         device_id: d.state.gear_id.clone(),
                         profile_id: d.state.profile_id.clone(),
