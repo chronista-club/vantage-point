@@ -1,21 +1,3 @@
-//! 能動の取得（actions 層）— engine ごとに 1 回問い合わせて [`EngineUsage`] を返す。
-//!
-//! [`UsageProbe`] は trait にしてある。daemon は [`CliProbe`]（本物の CLI / file を触る）を、
-//! test は偽物を注入する — **test が本物の `claude` / `codex` / `agy` / `grok` / `muse` を起動しない**ため
-//! （spec の副作用ガード 6）。`mise run test` はオフライン・決定論的に通る。
-//!
-//! どの経路も **turn を起こさない**（= 枠を 1 トークンも使わない）:
-//!
-//! | engine | 経路 | 1 回のコスト |
-//! |---|---|---|
-//! | claude | hook 無効の `get_usage` → kill（失敗時 cache） | 数秒 |
-//! | codex | `codex app-server` → `initialize` → `account/rateLimits/read` → kill | 数秒 |
-//! | muse | `muse usage --json` | 数秒 |
-//! | agy | `agy -p "/usage" --output-format json`（turn を起こさない — 実測 `num_turns` 0・token 0・0 秒） | 一瞬 |
-//! | grok | `grok agent stdio` → ACP `initialize` → `_x.ai/billing` → kill | MCP server まで立つので重い |
-//!
-//! いつ・どの engine を問い合わせるか（grok は手動の時だけ、等）は [`super::service`] の方針が決める。
-
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -27,13 +9,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use super::model::{EngineUsage, UsageEngine};
 use super::parse;
 
-/// engine 1 つ分を問い合わせる口。
 #[async_trait]
 pub trait UsageProbe: Send + Sync {
     async fn probe(&self, engine: UsageEngine) -> EngineUsage;
 }
 
-/// 何も起動しない probe（test 用の `DaemonState`、usage を使わない構成）。
 pub struct InertProbe;
 
 #[async_trait]
@@ -43,12 +23,9 @@ impl UsageProbe for InertProbe {
     }
 }
 
-/// 軽量 CLI の応答待ちの上限。
 const QUICK_TIMEOUT: Duration = Duration::from_secs(25);
-/// grok は MCP server の起動を待つことがあるので長め。
 const GROK_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// 本物の CLI / file に当たる probe（daemon 本番用）。
 #[derive(Default)]
 pub struct CliProbe;
 
@@ -94,7 +71,6 @@ impl CliProbe {
             Ok(c) => c,
             Err(e) => return EngineUsage::failed(UsageEngine::Agy, spawn_error("agy", &e)),
         };
-        // timeout で wait を捨てた時も、agy が起こした子まで process group ごと落とす。
         let _group = GroupKill(child.id());
         let output = match tokio::time::timeout(QUICK_TIMEOUT, child.wait_with_output()).await {
             Ok(Ok(o)) => o,
@@ -153,7 +129,6 @@ impl CliProbe {
     async fn grok(&self) -> EngineUsage {
         let program = crate::conversation::acp_host::AcpEngine::Grok.cli_path();
         let mut cmd = base_command(&program);
-        // session を作らないので `--always-approve` は要らない（tool を 1 つも走らせない）。
         cmd.args(["agent", "stdio"]);
         let steps = [
             RpcStep::Request {
@@ -175,7 +150,6 @@ impl CliProbe {
                     }
                 }),
             },
-            // 拡張 method は先頭の `_` が要る（`x.ai/billing` は Method not found、実測）。
             RpcStep::Request {
                 id: 1,
                 line: serde_json::json!({
@@ -203,7 +177,6 @@ impl UsageProbe for CliProbe {
     }
 }
 
-/// Claude Code の設定 file。`CLAUDE_CONFIG_DIR` があれば その下（CC と同じ解決）。
 fn claude_config_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
         return PathBuf::from(dir).join(".claude.json");
@@ -211,18 +184,8 @@ fn claude_config_path() -> PathBuf {
     dirs::home_dir().unwrap_or_default().join(".claude.json")
 }
 
-/// probe 用の子プロセスの共通設定。
-///
-/// - cwd = temp dir: repo の中で起動すると project 単位の設定（MCP server / hook）まで拾うため
-/// - 継承 env の剥がし: (1) daemon 自体が Claude Code の中から起動された時に継承する
-///   `CLAUDECODE` / `CLAUDE_CODE_*` 等（host と同じ `inherited_agent_host_env_to_strip`）と、
-///   (2) VP の identity env（[`IDENTITY_ENV`]）。daemon が lane の shell から起動されていると
-///   これを継承していて、probe の子（とその hook）が「自分はその lane の engine だ」と名乗って
-///   `vp now` / wire を撃ちうる
-/// - kill_on_drop: timeout で future を捨てたら子も道連れにする
-/// - unix は自前の process group で起こし、終わる時に [`GroupKill`] でグループごと落とす: grok は
-///   MCP server を孫として立ち上げるので、親だけ kill すると孫が孤児で残る。Windows は group を
-///   作らないので直接の子しか落とせない（Windows の整備は Windows 上で、CLAUDE.md の方針）
+// probe に lane identity を継承すると hook がその lane を名乗るため、取り除く。
+// Unix では MCP server の孫 process も残さないよう、process group ごと終了させる。
 fn base_command(program: &str) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(program);
     cmd.current_dir(std::env::temp_dir())
@@ -268,9 +231,6 @@ fn redact_emails(text: &str) -> String {
         .join(" ")
 }
 
-/// drop で子の process group ごと SIGKILL する（正常終了・timeout・future の破棄のどれでも）。
-/// group を作っていない子（[`base_command`] を通らない test 等）でも、自分の pid の group が
-/// 無ければ `killpg` が ESRCH で何もしないだけ。
 struct GroupKill(Option<u32>);
 
 impl Drop for GroupKill {
@@ -282,7 +242,7 @@ impl Drop for GroupKill {
                 libc::killpg(pid, libc::SIGKILL);
             }
         }
-        // Windows は process group を作っていない（直接の子は kill_on_drop が落とす）。
+        // Windows は process group を作らず、直接の子だけを kill_on_drop が終了させる。
         #[cfg(not(unix))]
         let _ = self.0;
     }
@@ -296,18 +256,11 @@ fn spawn_error(name: &str, e: &std::io::Error) -> String {
     }
 }
 
-/// stdio JSON-RPC の 1 手。
 enum RpcStep {
-    /// 送って、同じ id の応答を待つ。最後の Request の result が [`stdio_rpc`] の戻り値。
     Request { id: i64, line: Value },
-    /// 送るだけ（通知）。
     Notify(Value),
 }
 
-/// 子プロセスと stdio の JSON-RPC を順に交わし、最後の request の `result` を返す。
-///
-/// 相手から来る通知や、自分宛てでない応答は読み捨てる。`error` 応答・stdout の close・
-/// timeout はすべて Err。終わったら子を kill する（usage を読む以外のことはさせない）。
 async fn stdio_rpc(
     mut cmd: tokio::process::Command,
     steps: &[RpcStep],
@@ -316,7 +269,6 @@ async fn stdio_rpc(
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    // エラー文に出すので home は `~` に（grok の既定は `~/.grok/bin/grok` のような絶対 path）。
     let program = display_path(std::path::Path::new(cmd.as_std().get_program()));
     let mut child = cmd.spawn().map_err(|e| spawn_error(&program, &e))?;
     let group = GroupKill(child.id());
@@ -377,7 +329,6 @@ async fn stdio_rpc(
     result
 }
 
-/// hook / session を作らず、usage の制御リクエストだけを送る設定。
 fn claude_command(program: &str) -> tokio::process::Command {
     let mut cmd = base_command(program);
     cmd.args([
@@ -423,7 +374,6 @@ async fn claude_with_command(
     usage
 }
 
-/// stream-json の通知・別 request の応答を飛ばし、usage の応答を受け取ったら直ちに終了する。
 async fn claude_control_response(
     mut cmd: tokio::process::Command,
     timeout: Duration,
@@ -511,7 +461,6 @@ async fn muse_with_command(mut cmd: tokio::process::Command, timeout: Duration) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    // mem_1ChUDBkLpW2eUivtimWNNM: 本物の CLI に接続しない transport の契約テスト。
     #[test]
     fn claude_command_disables_hooks_and_session_persistence() {
         let cmd = claude_command("claude");
@@ -631,11 +580,6 @@ mod tests {
         );
     }
 
-    /// 本物の CLI を起動する smoke（**既定では走らない**）。手で確かめる時だけ:
-    /// `VP_USAGE_REAL_PROBE=1 cargo test -p vantage-point --lib usage::probe -- --ignored --nocapture`
-    ///
-    /// grok は MCP server まで立ち上がるので `VP_USAGE_REAL_PROBE=grok` を足した時だけ。
-    /// claude は hook 無効の制御リクエストだけを送る。
     #[tokio::test]
     #[ignore = "本物の CLI を起動する（手動の確認用）"]
     async fn real_cli_probe_smoke() {
@@ -653,8 +597,6 @@ mod tests {
         }
     }
 
-    /// stdio JSON-RPC の往復を、本物の CLI ではなく shell の偽サーバーで確かめる。
-    /// 通知と他 id の応答を読み捨て、目当ての id の result を返すこと。
     #[cfg(unix)]
     #[tokio::test]
     async fn stdio_rpc_skips_notifications_and_returns_last_result() {
@@ -732,7 +674,6 @@ mod tests {
         );
     }
 
-    /// grok は MCP server を孫として立ち上げる。終わったら孫まで残さないこと（process group ごと kill）。
     #[cfg(unix)]
     #[tokio::test]
     async fn stdio_rpc_kills_grandchildren_too() {
@@ -776,7 +717,6 @@ mod tests {
         assert_eq!(redact_emails("Method not found"), "Method not found");
     }
 
-    /// identity env（`VP_LANE` 等）を probe の子に渡さない。
     #[test]
     fn probe_children_do_not_inherit_lane_identity() {
         let cmd = base_command("/bin/sh");

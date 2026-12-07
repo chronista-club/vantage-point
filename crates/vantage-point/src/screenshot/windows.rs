@@ -1,23 +1,5 @@
-//! Windows backend: PrintWindow + GDI で WebView2 (DirectComposition) 含む window を capture。
-//!
-//! ## 設計
-//!
-//! ### 何を解決するか
-//! WebView2 / Chromium 系 webview は Direct Composition を使って GPU 直接合成するため、
-//! `BitBlt(GetWindowDC(hwnd), ...)` では合成前の空 HWND DC しか取れず、 黒画面になる。
-//! `PrintWindow` の `PW_RENDERFULLCONTENT` (0x02) flag は webview を含めて
-//! 合成済み content を render させる WM_PRINT 経由 path で、 Chromium も対応している。
-//!
-//! ### 速度目標 (~50-100ms / call)
-//! - DPI 設定: 一度だけ (lazy `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`、OnceLock)
-//! - EnumWindows + 可視 filter + PID 単位 process name cache: ~5-10ms (top-level 200 個想定)
-//! - PrintWindow: 30-50ms (window 合成サイズに依存)
-//! - DIB → BGRA → RGBA swap → PNG encode: ~10-30ms (window size 依存、 zlib default)
-//!
-//! ### 採用しなかった代替
-//! - **Windows.Graphics.Capture (WinRT)**: D3D11Device + frame pool で ~10ms 取れるが
-//!   ~400 LOC 増える。 単発 ~80ms で足りるので見送り。 連続 capture (>20fps) が必要になったら検討
-//! - **Desktop Duplication API**: whole desktop 単位、 multi-monitor 複雑
+//! WebView2 は GPU 合成するため、window DC の BitBlt だけでは黒画面になる。
+//! PrintWindow の PW_RENDERFULLCONTENT で合成済み content を取得する。
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -45,8 +27,7 @@ use super::{Capture, CaptureFilter, CaptureResult, Rect, WindowInfo};
 
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(0x00000002);
 
-/// プロセス全体で 1 回だけ DPI awareness を設定する。
-/// vp-cli は通常 console subsystem で起動、 manifest 不在のため明示設定が必要。
+// console 起動の CLI は manifest が無いため、DPI awareness を明示設定する。
 fn ensure_dpi_aware() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
@@ -57,8 +38,7 @@ fn ensure_dpi_aware() {
     });
 }
 
-/// `EnumWindows` callback の蓄積先。 raw pointer 渡しで unsafe だが、
-/// EnumWindows は同期 single-thread なので race は無い。
+// EnumWindows は同期で callback を呼ぶため、この蓄積先 pointer は呼び出し中だけ有効で足りる。
 struct EnumState {
     hwnds: Vec<HWND>,
 }
@@ -66,7 +46,6 @@ struct EnumState {
 unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
     unsafe {
         let state = &mut *(lparam.0 as *mut EnumState);
-        // 可視 + 非最小化 のみ collect (process exe lookup の n を絞る)
         if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
             state.hwnds.push(hwnd);
         }
@@ -74,8 +53,6 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> windows::core
     TRUE
 }
 
-/// HWND の owning process exe basename (拡張子無し) を取得。
-/// 失敗 / unknown は None。
 fn process_exe_name(pid: u32) -> Option<String> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -124,8 +101,6 @@ fn window_rect_physical(hwnd: HWND) -> Option<RECT> {
     }
 }
 
-/// Memory DC + DIB → BGRA bytes 抜き出し → R/B swap → PNG 保存。
-/// `hbm` の content は呼び出し前に PrintWindow / BitBlt で埋まってる前提。
 fn bitmap_to_png(
     hbm: windows::Win32::Graphics::Gdi::HBITMAP,
     width: u32,
@@ -143,7 +118,6 @@ fn bitmap_to_png(
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: width as i32,
-                // negative → top-down DIB (上から下へ row 並び、 PNG と同じ方向)
                 biHeight: -(height as i32),
                 biPlanes: 1,
                 biBitCount: 32,
@@ -167,7 +141,6 @@ fn bitmap_to_png(
             return Err("GetDIBits returned 0 lines".into());
         }
 
-        // GDI = BGRA、 image crate Rgba<u8> = RGBA。 inplace swap。
         for px in bytes.chunks_exact_mut(4) {
             px.swap(0, 2);
         }
@@ -182,7 +155,7 @@ fn bitmap_to_png(
         buf.save_with_format(output, image::ImageFormat::Png)
             .map_err(|e| format!("PNG save failed: {}", e))?;
 
-        let _ = HGDIOBJ::from(hbm); // (clippy 静音用、 caller が DeleteObject 担当)
+        let _ = HGDIOBJ::from(hbm);
         Ok(())
     }
 }
@@ -201,7 +174,6 @@ impl Capture for WindowsBackend {
         }
 
         let owner_lower = filter.owner.to_lowercase();
-        // PID 単位 cache: 同一 PID 複数 HWND の re-query 回避
         let mut pid_cache: std::collections::HashMap<u32, Option<String>> =
             std::collections::HashMap::new();
         let mut out = Vec::with_capacity(8);
@@ -291,7 +263,6 @@ impl Capture for WindowsBackend {
                 return Err("PrintWindow returned 0 (window unresponsive?)".into());
             }
 
-            // bitmap → PNG (mem_dc は GetDIBits 内部で使わず screen_dc 経由)
             let r = bitmap_to_png(hbm, target.width, target.height, &path);
 
             SelectObject(mem_dc, prev);

@@ -1,7 +1,3 @@
-//! Project-independent ACTIONS: daemon-owned Creo REST boundary (design 71).
-//! Membership uses the user-owned vp-actions label. Atlas is the explicit destination.
-//! Credentials never cross into WebView. Pending writes are scoped and durable.
-
 use anyhow::{Context, Result};
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,24 +5,17 @@ use std::time::Duration;
 #[path = "actions_api.rs"]
 mod api;
 
-/// creo-app-server の base URL の default。
-///
-/// env `VP_CREO_URL` で上書き可（staging / 別 tenant を試す用）。
 pub const DEFAULT_CREO_URL: &str = "https://app.creo-memories.in";
 
-/// ACTIONS の表示ラベル名。旧タグからの明示取り込みでも同じ名前を照合する。
 pub const ACTIONS_TAG: &str = "vp-actions";
 
-/// 1 回の取得で引く上限（creo の `limit` は 100 が上限）。
 const FETCH_LIMIT: u32 = 100;
 
 /// 外部 HTTP なので短めに切る（daemon の他の仕事を待たせない）。
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// token の期限をこの秒数切っていたら先に巻き直す（`credentials_refreshed_if_needed` の skew）。
 const REFRESH_SKEW_SECS: u64 = 60;
 
-/// creo-app-server の base URL を解決する（env 上書き > default、末尾 `/` は落とす）。
 pub fn creo_base_url() -> String {
     let raw = std::env::var("VP_CREO_URL")
         .ok()
@@ -36,19 +25,8 @@ pub fn creo_base_url() -> String {
     raw.trim_end_matches('/').to_string()
 }
 
-/// sidebar の ACTIONS 1 件（`/api/health` の `actions[]` 要素）。
-///
-/// vp-app 側 `crate::pane::ActionItem` と同形にしてあり、中間 mapping を持たない
-/// （`HubNodeInfo` / `HubNode` と同じ流儀）。
-///
-/// ⚠️ ここでは creo の言い分を**そのまま運ぶ**（`bucket` / `order` が空でも埋めない）。
-/// 正すのは webview の `normalizeActions` 1 箇所に閉じる — 両側で既定値を持つと
-/// 「どちらが正か」が二重になる。
-/// ⚠️ `Deserialize` も要る — 読み（creo → `/api/health`）だけでなく、書き
-/// （sidebar → `daemon-control.actions/save` の [`ActionsWrite`]）でも同じ形を受けるため。
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CreoAction {
-    /// creo の memory id（`mem_xxx`）。Action の同一性はこれ 1 本。
     pub id: String,
     #[serde(default)]
     pub atlas_id: Option<String>,
@@ -58,30 +36,19 @@ pub struct CreoAction {
     pub locked: Option<bool>,
     #[serde(default)]
     pub client_id: Option<String>,
-    /// タイトル + 内容。1 行目がタイトル、2 行目以降が内容（doc 57 §3）。
     #[serde(default)]
     pub text: String,
-    /// 完了（creo の `status == "done"`）。
-    ///
-    /// ⚠️ `default` が要る — webview の `ActionItem.done` は optional なので、まだ一度も
-    /// トグルしていない行の JSON には**この key が無い**。無いと書き込みが丸ごと弾かれる。
+    // webview の done は optional なので、未操作の行には key 自体が無い。
     #[serde(default)]
     pub done: bool,
-    /// 区画（`metadata.vp.bucket`）。未設定は空文字。
     #[serde(default)]
     pub bucket: String,
-    /// 区画内の並び（`metadata.vp.order`）。未設定は空文字。
     #[serde(default)]
     pub order: String,
 }
 
-/// ACTIONS 一覧の snapshot（版つき）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActionsSnapshot {
-    /// 版。**内容が変わった時だけ**上がる。`0` = 一度も取得していない。
-    ///
-    /// これがあるので webview は「同じ内容の再 push」を当てずに済む
-    /// （5s ごとに撃ち返すと、編集中の行を書き戻して caret が飛ぶ）。
     pub rev: u32,
     pub items: Vec<CreoAction>,
     pub atlases: Vec<CreoAtlas>,
@@ -110,31 +77,18 @@ pub struct CreoAtlas {
     pub owner: Option<String>,
 }
 
-/// ACTIONS の cache + creo との往復口（doc 57 Phase 3-4）。
-///
-/// `Option` にせず**常設**にするのは、poller を持たない repo / test mode が自然に「空」へ
-/// degrade するため（`HubNodesCache` と同じ理屈）。`Option` だと読み手側で
-/// 「不在 = 未取得 or 非対応」の 2 義が生まれる。
-///
-/// 外に見せる動詞は [`refresh`](Self::refresh)（読み）と [`save`](Self::save)（書き）の 2 つで、
-/// **どちらも同じ門（`gate`）を通る**。creo との往復は network 時間かかるので、直列化しないと
-/// 「poll が読んだ古い一覧」と「save が書いた新しい一覧」が交差して片方が消える。
+// poll と save の往復を直列化しないと、古い一覧で書き込み結果を上書きしてしまう。
 #[derive(Clone, Default)]
 pub struct CreoActionsCache {
     snapshot: Arc<std::sync::RwLock<ActionsSnapshot>>,
-    /// creo との往復（poll / save）を直列化する門。
     gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl CreoActionsCache {
-    /// 初期状態 = 空 + `rev: 0`（= 未取得）。
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 一覧を差し替える。**内容が変わった時だけ `rev` を上げ、`true` を返す**。
-    ///
-    /// 空 vec を渡せば clear（creo から logout した時に stale な Action を残さない）。
     pub fn set(&self, items: Vec<CreoAction>) -> bool {
         let mut g = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
         if g.items == items {
@@ -149,7 +103,6 @@ impl CreoActionsCache {
         true
     }
 
-    /// 現在の snapshot（reader = `/api/health` handler）。
     pub fn get(&self) -> ActionsSnapshot {
         self.snapshot
             .read()
@@ -157,7 +110,6 @@ impl CreoActionsCache {
             .clone()
     }
 
-    /// Publish items, catalog and account as one revision.
     fn replace(&self, mut next: ActionsSnapshot) {
         let mut current = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
         next.rev = current.rev;
@@ -180,7 +132,6 @@ impl CreoActionsCache {
         }
     }
 
-    /// Fetch every page and resume only this account's durable pending writes.
     pub async fn refresh(&self) -> Result<()> {
         let _gate = self.gate.lock().await;
         let api = match authenticated_api().await {
@@ -222,7 +173,6 @@ impl CreoActionsCache {
         result
     }
 
-    /// Persist intent before HTTP; keep failed intent visible and retryable.
     pub async fn save(&self, write: &ActionsWrite) -> Result<bool> {
         let _gate = self.gate.lock().await;
         let Some(api) = authenticated_api().await? else {
@@ -262,14 +212,12 @@ impl CreoActionsCache {
     }
 }
 
-/// `GET /api/memories` の応答（要る field だけ）。
 #[derive(Debug, serde::Deserialize)]
 struct ListResponse {
     #[serde(default)]
     memories: Vec<CreoMemory>,
 }
 
-/// memory 1 件（ACTIONS に要る field だけ。creo は他にも多数返すが serde が捨てる）。
 #[derive(Debug, serde::Deserialize)]
 struct CreoMemory {
     #[serde(default)]
@@ -282,7 +230,6 @@ struct CreoMemory {
     locked_at: Option<String>,
     #[serde(default)]
     content: String,
-    /// `"active"` | `"done"`。**付いていない memory もある**（IDEAs / EVENTs は付けない設計）。
     #[serde(default)]
     status: Option<String>,
     /// creo の `metadata` は FLEXIBLE object なので、形を決めつけず `Value` で受ける。
@@ -290,7 +237,6 @@ struct CreoMemory {
     metadata: Option<serde_json::Value>,
 }
 
-/// `metadata.vp` — VP の名前空間（doc 57 §3）。他 client が触らないことを名前で示す。
 #[derive(Debug, Default, serde::Deserialize)]
 struct VpMeta {
     #[serde(default)]
@@ -302,13 +248,10 @@ struct VpMeta {
 }
 
 impl CreoMemory {
-    /// memory → Action。id を持たないものは捨てる（同一性が無いと focus も更新も追えない）。
     fn into_action(self) -> Option<CreoAction> {
         if self.id.is_empty() {
             return None;
         }
-        // `metadata.vp` が無い / 形が違う（手で付けた tag 等）は既定値へ倒す。
-        // 表示を止めるより「TODOs の末尾に出る」方が data を失わない。
         let vp = self
             .metadata
             .as_ref()
@@ -330,7 +273,6 @@ impl CreoMemory {
     }
 }
 
-/// 応答 JSON → Action 一覧（**network を持たない純粋変換**、test はここを撃つ）。
 fn parse_actions(body: &str) -> Result<Vec<CreoAction>> {
     let resp: ListResponse =
         serde_json::from_str(body).context("creo /api/memories の JSON を parse できません")?;
@@ -342,22 +284,8 @@ fn parse_actions(body: &str) -> Result<Vec<CreoAction>> {
     Ok(items)
 }
 
-/// 直前の poll が「失効して巻き直し不能」だったか（遷移 warn の edge 用）。
-///
-/// ⚠️ 既存の warn（cache の `set` が変化を返した時だけ）は **ACTIONS が元々空だと
-/// 完全に沈黙する** — 2026-09-01 の障害で VP 側が 2.5 時間 1 行もログを出さなかった
-/// 一因。items でなく **credential 状態そのもの**の edge を持つ。
 static WAS_UNRECOVERABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// creo から ACTIONS を引く。
-///
-/// 戻り値の 3 値には**別々の意味**があり、呼び手の反応も違う:
-///
-/// - `Ok(Some(items))` — 取れた（cache を差し替える）
-/// - `Ok(None)` — **creo に未ログイン**（error ではない。cache は clear する —
-///   logout した user の Action を残さない）
-/// - `Err(_)` — 取得に失敗（network / creo 側）。**cache は据え置く** — 直前まで正しかった
-///   一覧を消すより、少し古いものを見せる方が嘘が小さい
 pub async fn fetch_actions() -> Result<Option<Vec<CreoAction>>> {
     match authenticated_api().await? {
         Some(api) => Ok(Some(api.read().await?)),
@@ -368,20 +296,14 @@ pub async fn fetch_actions() -> Result<Option<Vec<CreoAction>>> {
 async fn authenticated_api() -> Result<Option<api::Api>> {
     use std::sync::atomic::Ordering;
     let audience = crate::commands::auth::creo_audience();
-    // 期限が近ければ先に巻き直す（hub 接続が接続直前に同じことをしているのと同型）。
     let creds =
         match crate::commands::auth::credentials_refreshed_if_needed(&audience, REFRESH_SKEW_SECS)
             .await?
         {
             crate::commands::auth::CredentialState::Valid(c) => {
-                // 回復（login で file が更新された）。次に失効したらまた 1 回鳴らす。
                 WAS_UNRECOVERABLE.store(false, Ordering::Relaxed);
                 c
             }
-            // ⚠️ 完全失効 + 巻き直し不能。**HTTP を撃たない** — 撃つと 401 が確定で、
-            // 20〜30s poll × 数時間で相手側に 401 storm を作る（2026-09-01 実害: 24h 565 件）。
-            // `Ok(None)` に畳むのは「未ログイン」と同じ UI 帰結（ACTIONS を空に + 要 login）で
-            // 正しいから。warn は状態遷移の 1 回だけ（30s ごとに鳴らさない）。
             crate::commands::auth::CredentialState::ExpiredUnrecoverable => {
                 if !WAS_UNRECOVERABLE.swap(true, Ordering::Relaxed) {
                     tracing::warn!(
@@ -405,43 +327,24 @@ async fn authenticated_api() -> Result<Option<api::Api>> {
     }))
 }
 
-// =============================================================================
-// 書き（doc 57 Phase 4）
-// =============================================================================
-
-/// webview から届く「今の一覧」1 回分。
-///
-/// ⚠️ **`items` に無い = 消す、ではない**。webview の一覧は起動直後や push 到着前に
-/// 短く見えることがある（⌘b で 1 件だけ捕まえた直後など）ので、**不在から削除を推論すると
-/// 一瞬で memory を全部消す**。消すのは user が明示的に消した [`removed`](Self::removed) だけ。
+// 未到着の push で一覧が部分的な場合があるため、不在を削除の意図とみなさない。
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ActionsWrite {
     #[serde(default)]
     pub scope: Option<String>,
     #[serde(default)]
     pub import_legacy: bool,
-    /// 現在の一覧（差分ではなく全件）。
     #[serde(default)]
     pub items: Vec<CreoAction>,
-    /// user が明示的に消した id。**ここに無い id は決して消さない**。
     #[serde(default)]
     pub removed: Vec<String>,
 }
 
-/// VP が採番した local id か（webview の `newActionId` が `act-` を付ける）。
-///
-/// ⚠️ 判定を「`mem_` で始まるか」に**しない**のは、未知の形を踏んだときに倒れる方向が
-/// 逆になるから。`act-` 以外を既存扱いにすれば最悪 PUT が 404 で終わる（log が出るだけ）が、
-/// 逆にすると**同じ Action の memory が poll のたびに増える**。
 fn is_local_id(id: &str) -> bool {
     id.starts_with("act-")
 }
 
-/// creo に書く時の `metadata.vp`。
-///
-/// ⚠️ creo の update は metadata を **top-level だけ shallow merge** する
-/// （`services/memory.ts` の `mergedMetadata`）。`vp` の中身は**丸ごと置き換わる**ので、
-/// Phase 5 で `lane` を足す時は**ここに必ず載せる**こと（載せ忘れると書くたびに消える）。
+// metadata は top-level だけの shallow merge なので、vp 内の保持したい値はすべて送る。
 fn vp_metadata(item: &CreoAction) -> serde_json::Value {
     let mut value = serde_json::json!({ "vp": { "bucket": item.bucket, "order": item.order } });
     if let Some(client_id) = &item.client_id {
@@ -450,14 +353,6 @@ fn vp_metadata(item: &CreoAction) -> serde_json::Value {
     value
 }
 
-/// 区画 → creo の `status`（doc 57 §3 の線引き）。
-///
-/// `None` = status を触らない。IDEAs / EVENTs は task ではないので `active` を付けず、
-/// mako の `list_todos` を思いつきで埋めない。
-///
-/// ⚠️ **一度付いた status を creo API から外す手段は無い**（PUT の `status` は
-/// `active | done` の enum で、省略 = 変更なし）。NEXTs → IDEAs と移した Action は
-/// `active` を持ったまま残る。新規の IDEAs は綺麗なので、汚れるのは「移した時」だけ。
 fn status_for(item: &CreoAction) -> Option<&'static str> {
     if item.kind.as_deref() == Some("todo") {
         return Some(if item.done { "done" } else { "active" });
@@ -470,30 +365,18 @@ fn status_for(item: &CreoAction) -> Option<&'static str> {
     }
     match item.bucket.as_str() {
         "currents" | "nexts" | "waits" | "todos" => Some("active"),
-        // IDEAs / EVENTs / 未知の区画は付けない
         _ => None,
     }
 }
 
-/// 1 件をどう書くか。
-///
-/// ⚠️ **どの枝も `out` に 1 件残す**（= 書き方の分類であって、残すかの分類ではない）。
-/// 「creo に上げない」を `continue` で表していた頃、空の新規行が `out` から落ちて
-/// **cache ごと消え、足したばかりの行が画面から消滅**した（`⌘ hard b` → 数字で行が出ない、
-/// 2026-08-07）。分類を型にして `match` を網羅にすることで、push し忘れを構造的に塞ぐ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WritePlan {
-    /// 空の新規行 — creo には上げない（空の memory をゴミとして作らない）が local には残す。
     KeepLocal,
-    /// 新規 — POST する。
     Create,
-    /// 既存で変化なし — 撃たない（5s ごとの push で無駄な PUT を出さない）。
     Unchanged,
-    /// 既存で変化あり — PUT する。
     Update,
 }
 
-/// [`WritePlan`] の判定（純関数 — network を触らないのでここだけ test できる）。
 fn plan_write(item: &CreoAction, prev: Option<&CreoAction>) -> WritePlan {
     if is_local_id(&item.id) {
         return if item.text.trim().is_empty() {
@@ -509,12 +392,6 @@ fn plan_write(item: &CreoAction, prev: Option<&CreoAction>) -> WritePlan {
     }
 }
 
-/// creo に書く（create / update / delete）。**cache の持ち主だけが呼ぶ**。
-///
-/// 戻り値は**書いた後の一覧**（新規は creo の id に差し替わる）。`None` = 未ログイン。
-///
-/// 個々の失敗では全体を止めない（1 件の network 失敗で残りの編集を捨てない）。失敗した新規は
-/// local id のまま戻るので、cache に残って次の tick / 次の編集で再試行される。
 pub async fn save_actions(
     write: &ActionsWrite,
     prev: &[CreoAction],
@@ -548,9 +425,6 @@ async fn create_action(
         .await
 }
 
-/// creo が採番した id に、**user が今持っている形**（本文 / 区画 / 並び / 完了）を載せる。
-///
-/// POST の応答が metadata を含むかは creo 側の都合なので、当てにしない。
 fn adopt_local_intent(created: CreoAction, item: &CreoAction) -> CreoAction {
     CreoAction {
         id: created.id,
@@ -558,10 +432,7 @@ fn adopt_local_intent(created: CreoAction, item: &CreoAction) -> CreoAction {
     }
 }
 
-/// 既存 memory を更新する。`PUT` 1 本で content / metadata / status が書ける。
-///
-/// ⚠️ `tags` は**送らない**。creo の update は tags を配列ごと置換するので、送ると user が
-/// creo 側で付けた他の tag を消す（ゲートの付け外しは専用の atomic endpoint が別にある）。
+// tags は配列ごと置換されるため、送ると Creo 側で付けた別の tag を消してしまう。
 async fn update_action(
     client: &reqwest::Client,
     base: &str,
@@ -590,14 +461,7 @@ async fn update_action(
     Ok(())
 }
 
-/// memory を消す（mako 裁定 2026-08-04: ✕ は **memory ごと消す**）。
-///
-/// ⚠️ **取り消せない**。呼ぶのは [`ActionsWrite::removed`] に明示された id だけで、
-/// 一覧からの不在では決して呼ばない。404 は成功扱い（既に消えている = 望んだ状態）。
 async fn delete_action(client: &reqwest::Client, base: &str, token: &str, id: &str) -> Result<()> {
-    // ⚠️ **`?confirm=true` が必須**（creo の `deleteQuerySchema` が `z.literal('true')`）。
-    // 無いと **400 が返るだけで 1 件も消えない** — 2026-08-04 に付けずに撃って実測した。
-    // creo 自身が「削除は明示的な意図を要求する」設計なので、こちらもそれに従う。
     let resp = client
         .delete(format!("{base}/api/memories/{id}?confirm=true"))
         .header("authorization", format!("Bearer {token}"))
@@ -612,19 +476,7 @@ async fn delete_action(client: &reqwest::Client, base: &str, token: &str, id: &s
     anyhow::bail!("creo DELETE が {status} を返しました: {text}");
 }
 
-/// poll 結果と cache を合わせる。
-///
-/// **creo にまだ上がっていない local id の Action は残す**。これが無いと、作成が失敗した
-/// （あるいは書く前に poll が来た）捕捉が **30s 後の poll で無言で消える** — 差し込みを
-/// 受け止めるための面が、受け止めたものを捨てることになる。
-/// 書いた結果を cache に畳む。
-///
-/// ⚠️ **書いた結果で cache を置き換えてはいけない**。webview が送ってくる一覧は
-/// 「その時点で webview が知っている全件」であって「creo にある全件」ではない。push が
-/// 届く前（起動直後の最大 5s）に ⌘b で 1 件捕まえると、送られてくる `items` はその 1 件だけ —
-/// 置き換えると既存の Action が次の poll まで sidebar から消える。
-///
-/// `removed`（消す意図）と同じ規律をここにも効かせる: **送られてこなかった id は触らない**。
+// webview の一覧は部分的な場合があるため、書き込み結果で cache 全体を置き換えない。
 #[cfg(test)]
 fn merge_saved(
     saved: Vec<CreoAction>,
@@ -635,8 +487,6 @@ fn merge_saved(
     let removed: std::collections::HashSet<&str> =
         write.removed.iter().map(String::as_str).collect();
     let mut out = saved;
-    // webview がまだ知らなかった（= 送ってこなかった）ものは cache に残す。
-    // 消す意図が明示されたものだけは落とす。
     out.extend(
         prev.iter()
             .filter(|a| !sent.contains(a.id.as_str()) && !removed.contains(a.id.as_str()))
@@ -711,7 +561,6 @@ mod tests {
     }
     use super::*;
 
-    // mem_1Cf1r1bEcTcknGH3Xk3naa: preserve native ownership/classification at the boundary.
     #[test]
     fn capture_keeps_atlas_kind_and_lock() {
         let items = parse_actions(
@@ -739,8 +588,6 @@ mod tests {
         }
     }
 
-    /// 契約の写像（doc 57 §3）を固定する — content / status / metadata.vp が
-    /// そのまま Action の text / done / bucket / order に落ちること。
     #[test]
     fn maps_memory_to_action() {
         let body = r#"{
@@ -768,9 +615,6 @@ mod tests {
         );
     }
 
-    /// `status: "done"` だけが done。**status 不在を done 扱いしない**
-    /// （IDEAs / EVENTs は status を付けない設計なので、ここを取り違えると
-    /// 思いつきが全部「完了」で出る）。
     #[test]
     fn done_is_only_status_done() {
         let body = r#"{"total":3,"memories":[
@@ -785,8 +629,6 @@ mod tests {
         );
     }
 
-    /// creo の UI から手で tag を付けた memory（`metadata.vp` が無い）も落とさずに通す。
-    /// 区画は空のまま運び、webview の `normalizeActions` が TODOs 末尾へ丸める。
     #[test]
     fn hand_tagged_memory_survives_without_vp_metadata() {
         let body = r#"{"total":2,"memories":[
@@ -802,7 +644,6 @@ mod tests {
         );
     }
 
-    /// `metadata.vp` の形が違う（文字列 / 型違い）でも表示ごと止めない。
     #[test]
     fn malformed_vp_metadata_falls_back_to_empty() {
         let body = r#"{"total":2,"memories":[
@@ -814,7 +655,6 @@ mod tests {
         assert!(items.iter().all(|i| i.bucket.is_empty()));
     }
 
-    /// id を持たない memory は捨てる（同一性が無いと更新も focus も追えない）。
     #[test]
     fn drops_memories_without_id() {
         let body = r#"{"total":2,"memories":[{"id":"","content":"x"},{"id":"ok","content":"y"}]}"#;
@@ -823,8 +663,6 @@ mod tests {
         assert_eq!(items[0].id, "ok");
     }
 
-    /// ⚠️ **内容が変わった時だけ rev が上がる**。ここが崩れると webview が 5s ごとに
-    /// 同じ一覧を当て直し、編集中の行を書き戻して caret が飛ぶ。
     #[test]
     fn rev_advances_only_on_change() {
         let cache = CreoActionsCache::new();
@@ -849,14 +687,11 @@ mod tests {
         assert!(cache.set(two), "text の変化を拾う");
         assert_eq!(cache.get().rev, 2);
 
-        // logout 相当 = 空へ。stale な Action を残さない。
         assert!(cache.set(Vec::new()));
         assert_eq!(cache.get().rev, 3);
         assert!(cache.get().items.is_empty());
     }
 
-    /// 区画 → status の線引き（doc 57 §3）。**IDEAs / EVENTs には付けない** —
-    /// 付けると mako の `list_todos` が思いつきで埋まる。
     #[test]
     fn status_mapping_follows_bucket() {
         assert_eq!(status_for(&act("m", "nexts")), Some("active"));
@@ -865,16 +700,12 @@ mod tests {
         assert_eq!(status_for(&act("m", "todos")), Some("active"));
         assert_eq!(status_for(&act("m", "ideas")), None);
         assert_eq!(status_for(&act("m", "events")), None);
-        // 未知の区画も付けない（知らないものを task にしない）
         assert_eq!(status_for(&act("m", "")), None);
-        // done は区画に関わらず done
         let mut d = act("m", "ideas");
         d.done = true;
         assert_eq!(status_for(&d), Some("done"));
     }
 
-    /// ⚠️ **未知の id の形は「既存」に倒す**。逆に倒すと、同じ Action の memory が
-    /// 書くたびに増える（PUT の 404 は log が出るだけで済む）。
     #[test]
     fn only_vp_minted_ids_count_as_local() {
         assert!(is_local_id("act-018f-abcd"));
@@ -883,19 +714,14 @@ mod tests {
         assert!(!is_local_id(""));
     }
 
-    /// `metadata.vp` は creo 側で**丸ごと置き換わる**。Phase 5 で `lane` を足す時に
-    /// ここへ載せ忘れると書くたびに消えるので、形を test で見えるようにしておく。
     #[test]
     fn vp_metadata_carries_bucket_and_order() {
         let meta = vp_metadata(&act("m", "waits"));
         assert_eq!(meta["vp"]["bucket"], "waits");
         assert_eq!(meta["vp"]["order"], "a");
-        // top-level は creo 側が shallow merge するので、こちらは vp だけ送る。
         assert_eq!(meta.as_object().map(|o| o.len()), Some(1));
     }
 
-    /// ⚠️ **creo にまだ上がっていない捕捉を poll が消さない**。これが崩れると、
-    /// 作成に失敗した（あるいは書く前に poll が来た）Action が 30s 後に無言で消える。
     #[test]
     fn merge_keeps_unsaved_local_items() {
         let cached = vec![act("mem_1", "nexts"), act("act-new", "ideas")];
@@ -907,17 +733,11 @@ mod tests {
         );
     }
 
-    /// ⚠️ **「creo に上げない」は「消す」ではない**。
-    ///
-    /// `⌘ hard b` → 数字は空の行を 1 本足して focus する動線。この空行を `out` から
-    /// 落としていたため cache ごと消え、その snapshot が webview に返って
-    /// **行が画面から消滅**した（2026-08-07 の実害）。`KeepLocal` は「POST しない」だけで、
-    /// 呼び手は必ず 1 件 `out` に残す。
     #[test]
     fn empty_new_row_is_kept_local_not_dropped() {
         let empty = CreoAction {
             id: "act-new".into(),
-            text: "   ".into(), // 空白だけも「未記入」
+            text: "   ".into(),
             done: false,
             bucket: "nexts".into(),
             order: "0|h:".into(),
@@ -925,7 +745,6 @@ mod tests {
         };
         assert_eq!(plan_write(&empty, None), WritePlan::KeepLocal);
 
-        // 書き始めたら creo に上がる。
         let typed = CreoAction {
             text: "捕まえた".into(),
             ..empty.clone()
@@ -933,7 +752,6 @@ mod tests {
         assert_eq!(plan_write(&typed, None), WritePlan::Create);
     }
 
-    /// 既存行は「変わっていなければ撃たない」。5s ごとの push で無駄な PUT を出さないため。
     #[test]
     fn unchanged_remote_item_is_not_written() {
         let item = CreoAction {
@@ -951,13 +769,9 @@ mod tests {
             ..item.clone()
         };
         assert_eq!(plan_write(&edited, Some(&item)), WritePlan::Update);
-        // 手元に prev が無い（daemon 再起動直後など）なら、撃って合わせに行く。
         assert_eq!(plan_write(&item, None), WritePlan::Update);
     }
 
-    /// ⚠️ **creo の応答が metadata を落としても、区画 / 並びは手元の値が残る**。
-    /// ここが崩れると、作成直後の status PUT が空の区画で本文を組み
-    /// 「今書いた区画を消す + status を立てない」を同時にやる（2026-08-04 に実際に書いた形）。
     #[test]
     fn created_action_keeps_local_intent() {
         let item = CreoAction {
@@ -968,7 +782,6 @@ mod tests {
             order: "0|h:".into(),
             ..Default::default()
         };
-        // creo の応答は id だけ（metadata を含まない worst case）。
         let created = CreoAction {
             id: "mem_new".into(),
             text: String::new(),
@@ -982,12 +795,9 @@ mod tests {
         assert_eq!(adopted.bucket, "nexts");
         assert_eq!(adopted.order, "0|h:");
         assert_eq!(adopted.text, "捕まえた");
-        // 区画が残っているので status も正しく立つ。
         assert_eq!(status_for(&adopted), Some("active"));
     }
 
-    /// ⚠️ **起動直後の「短い一覧」で cache を潰さない**。push が届く前に ⌘b で 1 件捕まえると
-    /// webview は 1 件だけを送ってくる。置き換えると既存の Action が次の poll まで消える。
     #[test]
     fn merge_saved_keeps_items_the_webview_did_not_know_about() {
         let prev = vec![act("mem_1", "nexts"), act("mem_2", "nexts")];
@@ -1004,7 +814,6 @@ mod tests {
         );
     }
 
-    /// 明示された削除だけは cache からも落ちる（消したのに残って見えない）。
     #[test]
     fn merge_saved_drops_only_explicit_removals() {
         let prev = vec![act("mem_1", "nexts"), act("mem_2", "nexts")];
@@ -1020,7 +829,6 @@ mod tests {
         );
     }
 
-    /// creo で消された memory は poll で消える（local id だけが生き残る特別扱い）。
     #[test]
     fn merge_drops_remote_items_that_disappeared() {
         let cached = vec![act("mem_1", "nexts"), act("mem_2", "nexts")];
@@ -1029,7 +837,6 @@ mod tests {
         assert_eq!(merged[0].id, "mem_1");
     }
 
-    /// base URL は env で上書きでき、末尾の `/` は落ちる（URL 組み立てで `//` を作らない）。
     #[test]
     fn base_url_env_override_trims_slash() {
         // ⚠️ env は process global。この test は他と共有 var を触らないので単独で足りる。
@@ -1049,7 +856,6 @@ mod tests {
 
 #[cfg(test)]
 mod sidebar_live_test {
-    // mem_1Cg1m3LoeDu62UCKVT5UcA — read-only probe using the daemon's auth boundary.
     #[tokio::test]
     #[ignore = "requires local Creo credentials and network"]
     async fn sidebar_settings_live_auth() {

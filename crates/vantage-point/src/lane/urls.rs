@@ -1,4 +1,3 @@
-//! Named persistent Lane links. Local file access is shared with vp-app; no live daemon required.
 use crate::config::Config;
 use clap::Subcommand;
 use schemars::JsonSchema;
@@ -30,7 +29,6 @@ pub struct Target {
     pub lane: String,
 }
 
-/// cwd is authoritative, not a possibly inherited VP_REPO/VP_LANE from another worktree.
 pub fn resolve_target(
     config: &Config,
     cwd: &Path,

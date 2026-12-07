@@ -1,42 +1,8 @@
-//! DB の schema 定義と、起動時に DB を現行の形へ合わせる migration。
-//!
-//! [`VpDb::define_schema`] が [`SCHEMA_SQL`] を **1 クエリで**投げ、`.check()` で各
-//! ステートメントのエラーまで見る。その後に旧 address の正規化を best-effort で回す。
-//!
-//! ## なぜ `SCHEMA_SQL` を domain ごとに割らないか
-//!
-//! - 1 クエリ + `.check()` という実行の形が、分割すると実行順と冪等性の検証を増やす。
-//! - `wire_messages` / `agent_cursor` / `thread_participant` / `wire_acks` / `delegations`
-//!   の **5 table は [`VpDb`] に method が 1 つも無い**。wire 4 table の
-//!   owner は `capability/wiremsg_store.rs`、`delegations` は `capability/delegation_store.rs`。
-//!   どちらも生の handle を受け取るだけで、[`VpDb::inner`] を呼ぶのは **store を組み立てる側**
-//!   （`repo/server.rs` / `daemon/wire_ops.rs` 他）。ここが唯一の定義点なので、domain module に
-//!   割ると行き場を失う。
-//!
-//! ## 定義している table（14）
-//!
-//! グローバル: `node_identity` / `repos` / `active_lane` / `lane` /
-//! `lane_lifecycle` / `host_origin` / `host_lane_order` / `host_farewell`。
-//! repo 固有（`repo_path` 列で分離）: `pane_contents`。wire: `wire_messages` / `agent_cursor` /
-//! `thread_participant` / `wire_acks`。delegation: `delegations`。
-//!
-//! slim Step 3 で `processes` / `service_status` / `prompts` / `notifications` の DEFINE を外した。
-//! `processes` は daemon が書き、LIVE SELECT の bridge が変更を info ログに出すだけだった
-//! （lifecycle は `process_lifecycle_tx` の broadcast が別に担う）ので、書き手と bridge ごと撤去。
-//! 他の 3 table は本番の読み手が無かった。既存 DB の catalog と行は `REMOVE` せず残す
-//! （読まれないだけ、`db_written_by_old_schema_still_opens` が固定）。
-//!
-//! 設計は [doc 62](../../../../docs/design/62-db-module-layout.md)。
-
 use anyhow::Result;
 
 use super::VpDb;
 
 impl VpDb {
-    /// スキーマを定義（全テーブル）
-    ///
-    /// 冪等: 既にテーブルが存在しても安全に実行できる。
-    /// `.check()` で各ステートメントのエラーも検出する。
     pub async fn define_schema(&self) -> Result<()> {
         self.db
             .query(SCHEMA_SQL)
@@ -49,20 +15,7 @@ impl VpDb {
         Ok(())
     }
 
-    /// doc 44 P2: `lane` / `lane/lifecycle` の **address 文字列列**を新形へ正規化する（冪等）。
-    ///
-    /// フラット化で address の表示形が `<repo>/sub/<name>` → `<repo>/<name>` に
-    /// 変わった。descriptor（object 列）は `LaneAddress` の serde default が吸収するが、
-    /// **address を文字列 key として持つ列は吸収できない** — 旧形の行が残ると
-    /// upsert（DELETE+CREATE の WHERE が新形で当たらない）が重複行を作り、
-    /// lifecycle は照合できず孤児になる。
-    ///
-    /// 失敗しても起動は続ける（best-effort）。正規化できなかった行は旧形のまま残るだけで、
-    /// 次回起動で再試行される。
     async fn normalize_legacy_lane_addresses(&self) {
-        // ⚠️ **列名が table ごとに違う**。`active_lane` は `lane_address` なので、table 名だけの
-        // 列挙では網から漏れる（doc 44 P2 の時点で実際に漏れており、旧形が残っていた）。
-        // 「消えたか」でなく「address を持つ列が他に無いか」で数えること。
         for (table, column) in [
             ("lane", "address"),
             ("lane_lifecycle", "address"),
@@ -78,7 +31,6 @@ impl VpDb {
         }
     }
 
-    /// 1 テーブル分の address 正規化。戻り値は書き換えた行数。
     async fn normalize_lane_addresses_in(&self, table: &str, column: &str) -> Result<usize> {
         let mut result = self
             .db
@@ -87,9 +39,6 @@ impl VpDb {
             ))
             .await?;
         let mut rows: Vec<serde_json::Value> = result.take(0)?;
-        // ⚠️ 旧世代の address が並存する（`vp/lane/root` と `vp/lane/main` が両方残る）時、
-        // 新形は同じ `vp/lane/lead` になり UNIQUE で片方が落ちる。**新しい世代の行を先に**
-        // 通して現役が勝つようにする（state file の migration と同じ向き、#1191 review）。
         rows.sort_by_key(|row| {
             let name = row
                 .get("address")
@@ -112,18 +61,13 @@ impl VpDb {
             ) else {
                 continue;
             };
-            // parse_address は旧 3 分節形を受理して新形に正規化する。
             let Some(new) = crate::repo::lane::parse_address(old)
                 .map(|a| a.to_string())
                 .filter(|new| new != old)
             else {
                 continue;
             };
-            // 1 行の失敗で他行を巻き込まない。典型的な失敗は
-            // `(repo_path, address)` の UNIQUE 衝突（旧形と新形が同じ lane を指して
-            // 両方残っているケース）で、これは当該行だけの問題。`?` で抜けると同じ
-            // SELECT に載った**残り全行**の正規化が飛び、次回起動でも衝突源が在る限り
-            // 毎回巻き添えになる（= 恒久的に旧形が残る）。
+            // 旧形と新形の UNIQUE 衝突は行ごとに扱う。全体を中断すると後続の移行が毎回飛ばされる。
             let updated = self
                 .db
                 .query(format!(
@@ -149,11 +93,6 @@ impl VpDb {
     }
 }
 
-// =============================================================================
-// スキーマ定義 SQL
-// =============================================================================
-
-/// 全テーブルのスキーマ定義（冪等）
 const SCHEMA_SQL: &str = r#"
 -- =========================================================================
 -- グローバルテーブル
@@ -432,18 +371,10 @@ DEFINE INDEX IF NOT EXISTS delegations_state_idx ON delegations FIELDS state;
 mod tests {
     use crate::db::{VpDb, make_test_db};
 
-    /// slim Step 3 で撤去した table（`processes` / `service_status` / `prompts` / `notifications`）と
-    /// `repos.slot` 列を**旧版が定義・書き込み済みの DB**を、今の版が開けること。
-    ///
-    /// `SCHEMA_SQL` から DEFINE を外しても既存 DB の catalog と行は残る（`REMOVE` はしない）。
-    /// 本番と同じ surrealkv の data dir に旧版の状態を書き、**閉じて開き直して**から確かめる。
-    /// 落ちるべき壊し方: 今の schema が残骸と衝突して `define_schema` が Err になる、または
-    /// `repos` の upsert / export が残った `slot` 列で失敗する。
     #[tokio::test]
     async fn db_written_by_old_schema_still_opens() {
         let dir = tempfile::tempdir().unwrap();
         let db = VpDb::connect_embedded(dir.path()).await.unwrap();
-        // 旧版の DEFINE と行を再現（撤去前の SCHEMA_SQL の抜粋）
         db.inner()
             .query(
                 "DEFINE TABLE processes SCHEMAFULL;
@@ -468,7 +399,6 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        // 旧版の daemon が終了 → 今の版が同じ data dir を開く
         drop(db);
         let db = VpDb::connect_embedded(dir.path()).await.unwrap();
 
@@ -476,7 +406,6 @@ mod tests {
             .await
             .expect("旧 table / 旧列が残った DB でも schema 定義が通る");
 
-        // 旧 slot 入りの行を今の版が上書き・export できる
         db.upsert_repo("/repos/vp", "vp-renamed", None, 0)
             .await
             .expect("slot 列が残っていても upsert できる");
@@ -484,19 +413,11 @@ mod tests {
         assert_eq!(repos.len(), 1);
         assert_eq!(repos[0].name, "vp-renamed");
     }
-    /// doc 44 P2: 旧形の address 文字列（`<repo>/sub/<name>`）が起動時に新形へ
-    /// 正規化されること。
-    ///
-    /// これを怠ると実害が出る: `lane` は upsert（DELETE+CREATE）の WHERE が新形で当たらず
-    /// **旧形の行が残って重複**し、`lane/lifecycle` は照合できず**孤児**になる。
-    /// descriptor（object 列）は `LaneAddress` の serde default が吸収するが、
-    /// address を文字列 key として持つ列はそれでは救えない。
     #[tokio::test]
     async fn legacy_address_strings_are_normalized_on_schema_define() {
         let db = VpDb::connect_mem().await.unwrap();
         db.define_schema().await.unwrap();
 
-        // 旧形の行を直に流し込む（P2 以前の永続状態を再現）
         db.inner()
             .query(
                 "CREATE lane_lifecycle CONTENT {
@@ -513,13 +434,10 @@ mod tests {
             .check()
             .unwrap();
 
-        // define_schema が正規化を走らせる（冪等なので 2 度目も安全）
         db.define_schema().await.unwrap();
 
         let rows = db.list_lane_lifecycles().await.unwrap();
         let addrs: Vec<&str> = rows.iter().map(|(_, a, _)| a.as_str()).collect();
-        // ⚠️ canonical は `<repo>/lane/<name>`。旧 3 分節（sub）も旧 2 分節（フラット）も
-        // ここへ寄せる — 2 世代ぶんの旧形が永続に残っているため。
         assert!(
             addrs.contains(&"vp/lane/foo"),
             "旧形 vp/sub/foo は canonical へ正規化されるべき: {addrs:?}"
@@ -534,11 +452,6 @@ mod tests {
         );
     }
 
-    /// ⚠️ **`active_lane` も正規化の対象**（列名が `lane_address` で違う）。
-    ///
-    /// doc 44 P2 の migration は `for table in ["lane", "lane_lifecycle"]` で列名 `address`
-    /// 固定だったため、この table だけ**網から漏れて旧形が残っていた**。table を足すときは
-    /// 「address を持つ列が他に無いか」で数えること。
     #[tokio::test]
     async fn active_lane_address_is_normalized_too() {
         let db = VpDb::connect_mem().await.unwrap();
@@ -570,17 +483,10 @@ mod tests {
         assert!(db.health().await, "ヘルスチェック失敗");
     }
 
-    // =========================================================================
-    // define_schema 冪等性テスト
-    // =========================================================================
-
-    /// define_schema を2回呼び出しても失敗しない（IF NOT EXISTS を検証）
     #[tokio::test]
     async fn test_define_schema_idempotent() {
         let db = VpDb::connect_mem().await.unwrap();
-        // 1回目
         db.define_schema().await.unwrap();
-        // 2回目: DEFINE TABLE IF NOT EXISTS / DEFINE FIELD IF NOT EXISTS があるため再定義でもエラーにならない
         db.define_schema()
             .await
             .expect("2回目の define_schema が失敗してはいけない");

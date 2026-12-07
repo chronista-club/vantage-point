@@ -1,10 +1,7 @@
-//! VP の MIDI モード契約（design 84）。Serial 書き込みは lnx-server が担当する。
 use crate::gear_input::{ControlEvent, GearInput};
 
 pub(crate) struct MidiButtonSetup {
-    /// Human MIDI channel (1..=16).
     pub channel: u8,
-    /// 物理列順の switch CC。列1〜8 = pin #1〜#8。
     pub buttons: [u8; 8],
     pub press: u8,
     pub release: u8,
@@ -17,12 +14,6 @@ pub(crate) const VP_ROTO_SETUP: MidiButtonSetup = MidiButtonSetup {
     release: 0,
 };
 
-/// switch `index`（0〜7 = pin #1〜#8）の LED を灯す / 消す CC 1 本。
-///
-/// ROTO は MIDI mode でも、switch に割り当てた CC を**受信**すると値で LED の色を切り替える
-/// （`press` = `led_on` 色 / `release` = `led_off` 色。実測 2026-11-05、`mem_1CgjSvYj7p3jAE7zKLhMgR`）。
-/// 入力 parser と同じ定数から組むので、送った bytes を [`RotoMidiInput`] に通すと同じ index の
-/// press / release に戻る（契約は 1 か所）。
 pub(crate) fn switch_led(index: usize, on: bool) -> [u8; 3] {
     [
         0xb0 | (VP_ROTO_SETUP.channel - 1),
@@ -35,7 +26,6 @@ pub(crate) fn switch_led(index: usize, on: bool) -> [u8; 3] {
     ]
 }
 
-/// Input only: no handshake, mode switching, learning or feedback frames.
 pub(crate) struct RotoMidiInput;
 impl GearInput for RotoMidiInput {
     fn parse(&mut self, msg: &[u8]) -> Option<ControlEvent> {

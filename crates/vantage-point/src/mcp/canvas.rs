@@ -1,14 +1,6 @@
-//! MCP board family tools — show / clear / capture_window。
-//!
-//! mcp.rs から family module に分割（手書きのまま、description / signature を逐語保持）。
-//! doc 52 §7: 死んだ読み手（list_canvas / read_pane と helper CanvasPane / parse_show_payload /
-//! fetch_canvas_panes）は撤去した。board を読む口（中継台）は doc 52 §4 で別途新設する。
 use super::*;
 
-/// board scope の検証: **'lane' のみ**（mako 決定 2026-07-23 — board は注視中 lane に一本化）。
-/// 旧 'proj'（repo 共有 board、2026-07-15〜）と 'vp'（全体 board）構想は撤去。
-/// silent に lane 降格せず明示エラーで弾く（書けたつもりで表示されない board を作らない —
-/// GUI 側は scope != 'lane' の BoardUpdated を無視するため、通すと writer-without-reader になる）。
+// GUI は lane 以外の scope を無視するため、未知 scope を成功扱いにしない。
 fn validate_board_scope(scope: Option<&str>) -> Result<Option<String>, McpError> {
     match scope {
         None | Some("lane") => Ok(None),
@@ -113,7 +105,6 @@ impl VantageMcp {
             .content_type
             .unwrap_or_else(|| "markdown".to_string());
 
-        // content_type → protocol::Content enum 変換
         let content = match content_type.as_str() {
             "html" => crate::protocol::Content::Html(params.content),
             "log" => crate::protocol::Content::Log(params.content),
@@ -121,25 +112,19 @@ impl VantageMcp {
             _ => crate::protocol::Content::Markdown(params.content),
         };
 
-        // protocol layer の RepoMessage::Show.pane_id / append は wire 互換のため keep。
-        // doc 52 §7: MCP 面から pane_id を撤去したので内部固定 "main"（board は per-lane 1 枚）。
-        // board scope: "vp" は Phase 2 未実装なので fail-closed（silent lane 降格を避ける）。
+        // 古い wire consumer との互換のため pane_id と append は残し、MCP では main に固定する。
         let scope = validate_board_scope(params.scope.as_deref())?;
         let msg = RepoMessage::Show {
             pane_id: "main".to_string(),
             content,
             append: false,
             title: params.title,
-            // per-lane board: この MCP が属する Lane（cwd 由来、root/sub 語彙）を stamp。
-            // topic の lane segment になり、retained を lane 別に分離する。
             lane: Some(SelfLane::detect().lane_name),
             scope,
         };
 
         let res = self.process_call("show", &msg).await?;
 
-        // 貼った item の id を応答に載せる（repo 側 board.rs が採番して返す）。呼び手はこれで
-        // `read_board` を挟まずに `update` へ進める。旧 repo（id を返さない）相手でも文言は保つ。
         let text = match res.get("id").and_then(|v| v.as_str()) {
             Some(id) => format!("Content pinned to the board. id={id}"),
             None => "Content pinned to the board.".to_string(),
@@ -176,13 +161,10 @@ impl VantageMcp {
         rmcp::handler::server::wrapper::Parameters(params): rmcp::handler::server::wrapper::Parameters<UpdateParams>,
     ) -> Result<CallToolResult, McpError> {
         let scope = validate_board_scope(params.scope.as_deref())?;
-        // content_type は既定を入れない（None → null）。省略時は server 側が既存 item の type を
-        // 保つ（markdown 直書きで html→markdown に silent 降格させない、doc 52 §5 / team-b review）。
         let payload = serde_json::json!({
             "id": params.id,
             "content": params.content,
             "content_type": params.content_type,
-            // per-lane board: 呼び出し元 Lane（cwd 由来）を stamp（show / clear と同じ）
             "lane": SelfLane::detect().lane_name,
             "scope": scope,
         });
@@ -211,8 +193,6 @@ impl VantageMcp {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        // cursor = mako が今 main に出している item（doc 52 §5 注視可視化）。AI が「今どれを
-        // 見ているか」を知り、その item を優先して update / 中継できるようにマークする。
         let cursor = resp.get("cursor").and_then(|v| v.as_str());
         if items.is_empty() {
             return Ok(CallToolResult::success(vec![
@@ -231,7 +211,6 @@ impl VantageMcp {
                 .and_then(|v| v.as_str())
                 .unwrap_or("?");
             let content = it.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            // updatedAt は wave 3 以降の item のみ持つ（旧 item は createdAt に fallback）。
             let updated = it
                 .get("updatedAt")
                 .or_else(|| it.get("createdAt"))
@@ -274,7 +253,6 @@ impl VantageMcp {
     ) -> Result<CallToolResult, McpError> {
         use crate::screenshot::{CaptureFilter, default_backend};
 
-        // 出力 path: 指定が無ければ衝突回避のため timestamp 付き（旧 handler の既定命名を踏襲）。
         let output = params
             .path
             .map(std::path::PathBuf::from)
@@ -283,9 +261,6 @@ impl VantageMcp {
                 std::path::PathBuf::from(format!("/tmp/vp-canvas-{}.png", ts))
             });
 
-        // screencapture CLI は同期 blocking のため spawn_blocking で runtime を塞がない。
-        // filter.owner="vp-app"（default）は owner_candidates で .app の "Vantage Point" を
-        // alias 解決するので、cargo dev binary / brew .app どちらの GUI window も掴める。
         let result = tokio::task::spawn_blocking(move || {
             let backend = default_backend();
             let filter = CaptureFilter {
@@ -314,19 +289,12 @@ impl VantageMcp {
             )),
         ]))
     }
-
-    // doc 52 §7: list_canvas / read_pane は死んだ読み手として撤去（board モデル化で retained
-    // Show を読む経路ごと dead に。board を読む口 = 中継台は §4 で別途新設）。
 }
 
 #[cfg(test)]
 mod show_params_tests {
     use super::*;
 
-    // --- ShowParams serde (backward compat regression guards) ---
-
-    /// `append` field は ShowParams から omit 済み。旧クライアントが `append: true` を送っても
-    /// serde の unknown field として silent ignore され、 deserialize が成功すること。
     #[test]
     fn show_params_silently_ignores_append_true() {
         let json = r#"{"content":"hello","append":true}"#;
@@ -336,8 +304,6 @@ mod show_params_tests {
         assert!(params.title.is_none());
     }
 
-    /// doc 52 §7: `pane_id` を撤去済み。旧クライアントが送ってきても unknown field として
-    /// silent ignore され deserialize が成功すること（= backward compat）。
     #[test]
     fn show_params_silently_ignores_removed_pane_id() {
         let json = r#"{"content":"test","pane_id":"lead","append":false}"#;
@@ -345,7 +311,6 @@ mod show_params_tests {
         assert_eq!(params.content, "test");
     }
 
-    /// `append` が無くても (= 新クライアント形式) deserialize が成功すること。
     #[test]
     fn show_params_deserializes_without_append() {
         let json = r#"{"content":"world","content_type":"html","title":"My Page"}"#;
@@ -355,7 +320,6 @@ mod show_params_tests {
         assert_eq!(params.title.as_deref(), Some("My Page"));
     }
 
-    /// `content` フィールドが必須であることを確認 (= 省略時は deserialize error)。
     #[test]
     fn show_params_requires_content_field() {
         let json = r#"{"content_type":"markdown"}"#;

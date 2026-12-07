@@ -1,4 +1,3 @@
-// mem_1ChSjZ8945Y4MsvU4F2qEf
 use super::*;
 
 fn stat(path: &str, insertions: usize, deletions: usize) -> DiffFileStat {

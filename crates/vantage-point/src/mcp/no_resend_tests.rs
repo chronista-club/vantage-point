@@ -1,4 +1,3 @@
-// mem_1ChK5jmvVJTbLbZqvQawgk: 実 QUIC loopback で到着回数と次の call を検証する。
 use super::*;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -171,8 +170,6 @@ async fn stream_eof_is_not_resent_and_next_call_recovers() {
     }
 }
 
-// 子プロセスを強制終了して CONNECTION_CLOSE の無い再起動を再現する。
-// 通常実行では起動せず、下の親テストが一時 port/file を渡して呼ぶ。
 #[tokio::test]
 #[ignore = "abrupt restart test の隔離された子プロセス専用"]
 async fn abrupt_server_fixture() {
@@ -264,7 +261,6 @@ async fn abrupt_server(bind: &str) -> (AbruptServer, String) {
     (child, addr)
 }
 
-// 生の旧 stream の失敗を記録する。MCP の回復契約は別テストで検証する。
 #[tokio::test]
 #[ignore = "旧 stream の失敗型を調べる測定専用"]
 async fn abrupt_restart_observation() {
@@ -328,7 +324,6 @@ async fn known_dead_connection_is_replaced_before_first_request() {
         })
         .await
         .unwrap();
-        // shutdown は endpoint.close を呼ぶが UDP socket の解放完了までは待たない。
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if std::net::UdpSocket::bind(&addr).is_ok() {
@@ -505,7 +500,6 @@ async fn fresh_stream_latency_comparison() {
 #[tokio::test]
 async fn unavailable_peer_preparation_is_bounded() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    // UDP port は確保するが QUIC handshake には応じない。
     let blackhole = std::net::UdpSocket::bind("[::1]:0").unwrap();
     let mut mcp = VantageMcp::new("/test".into());
     mcp.test_quic_addr = Some(blackhole.local_addr().unwrap().to_string());

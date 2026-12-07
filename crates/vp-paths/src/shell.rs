@@ -1,23 +1,7 @@
-//! shell interpreter の探索 — Windows で git-bash を見つける共有ロジック。
-//!
-//! vantage-point (agent_spawner: agent script を bash 経由で exec / pty_slot) が git-bash の実在
-//! path を必要とする。 かつて vp-app 側にも別実装 (`shell_detect.rs`、2026-09 撤去) があり drift
-//! したため本 crate に集約する (spawn_env と同じ SSOT 方針)。
-
 #[cfg(windows)]
 use std::path::PathBuf;
 
-/// Git for Windows (git-bash) の `bash.exe` を探す。 見つからなければ `None`。
-///
-/// 探索順:
-/// 1. 標準 install path (`C:\Program Files\Git\bin\bash.exe` / `Program Files (x86)`)
-/// 2. PATH 上の `bash.exe` ── ただし **WSL stub を除外**:
-///    `C:\Windows\System32\bash.exe` (WSL launcher) と `...\WindowsApps\bash.exe`
-///    (Microsoft Store の WSL app execution alias)。 どちらも native binary を Linux 環境で
-///    動かす stub で git-bash とは別物。 これらを掴むと agent script が WSL 内で動いてしまい
-///    cwd / path / tool 解決が全て破綻する。
-///
-/// non-Windows では常に `None` (呼び出し側は Unix path を別途使う)。
+// WSL stub は Windows 向け script を Linux 側で実行して cwd・path・tool 解決を変えるため除外する。
 #[cfg(windows)]
 pub fn find_git_bash() -> Option<PathBuf> {
     use std::path::Path;
@@ -45,13 +29,11 @@ pub fn find_git_bash() -> Option<PathBuf> {
     None
 }
 
-/// non-Windows では git-bash 概念が無いので常に `None`。
 #[cfg(not(windows))]
 pub fn find_git_bash() -> Option<std::path::PathBuf> {
     None
 }
 
-/// `bash.exe` の path が WSL stub (System32 / WindowsApps) か判定する。
 #[cfg(windows)]
 fn is_wsl_stub(path: &std::path::Path) -> bool {
     let lower = path.to_string_lossy().to_lowercase();

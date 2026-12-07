@@ -1,20 +1,3 @@
-//! `vp daemon` コマンド (alias `vp daemon`) — daemon（常駐プロセス管理）
-//!
-//! - `vp daemon start` — daemon をフォアグラウンドで起動
-//! - `vp daemon stop` — daemon を停止 (idempotent)
-//! - `vp daemon status` — daemon の状態確認
-//! - `vp daemon restart` — daemon を ownership-agnostic に再起動
-//!
-//! restart は長らく意図的に提供しなかった（user 指示 2026-04-30「restart いらないかも」、
-//! 合成は `stop && start` で足りる想定）が、brew upgrade 後に daemon が旧 binary のまま残る
-//! 事象の根治（2026-07-14）で新設した。真因は「所有権分裂」— vp-app が直接 spawn した個体が
-//! daemon port を握ると、LaunchAgent(KeepAlive) の job は二重起動ガードで空回りし続け、
-//! cask postflight の `launchctl kickstart -k` は launchd job の個体しか叩けず実 holder に
-//! 届かない。`vp daemon restart` は pidfile や launchd の見立てではなく **実 port holder**
-//! （`/api/health`）を真実源に停止し、LaunchAgent 優先で立て直す（in-app update のエンジン兼務）。
-//!
-//! 注: `vp daemon ...` は後方互換 alias で同じ実装に dispatch される。
-
 use anyhow::Result;
 use clap::Subcommand;
 
@@ -30,8 +13,6 @@ pub enum DaemonCommands {
         /// 待ち受けポート番号
         #[arg(short, long, default_value_t = crate::cli::daemon_port())]
         port: u16,
-        // 旧 `--midi <arg>` flag は MidiCapability hosting 退役（fleet #877 系）で削除。
-        // device 管理は DeviceRegistry 🧲 が担い、単一 port の pick 指定は不要になった。
     },
     /// daemon を停止 (idempotent)
     Stop,
@@ -68,7 +49,6 @@ pub enum DaemonCommands {
     Uninstall,
 }
 
-/// `vp daemon` (= `vp daemon`) を実行
 pub fn execute(cmd: DaemonCommands) -> Result<()> {
     match cmd {
         DaemonCommands::Start { port } => start(port),
@@ -83,11 +63,7 @@ pub fn execute(cmd: DaemonCommands) -> Result<()> {
 }
 
 fn start(port: u16) -> Result<()> {
-    // 二重起動ガード: 既に daemon が稼働中なら讓って正常終了する。
-    // これが無いと LaunchAgent(KeepAlive) / vp-app auto-launch / 手動 `vp daemon` が
-    // 既存 daemon を確認せず run_daemon に突入し、SurrealDB daemon lock 衝突 → :port bind
-    // AddrInUse → 異常終了 → KeepAlive 再起動の無限ループに陥る (2026-07-09 二重起動事故)。
-    // is_daemon_running() は pidfile + port ping の二段確認なので pidfile 不整合でも検出できる。
+    // LaunchAgent の再起動と手動起動が重なると、DB lock・port bind 失敗の再起動ループになる。
     if let Some(pid) = process::is_daemon_running() {
         println!("👑 daemon は既に稼働中 (PID: {pid})。二重起動を避けて終了します。");
         return Ok(());
@@ -109,14 +85,9 @@ fn stop() -> Result<()> {
     Ok(())
 }
 
-/// restart: 起動確認 / 停止遷移の待ち上限（秒）。health 応答・pid 変化・停止完了の共通期限。
 const RESTART_HEALTH_TIMEOUT_SECS: u64 = 15;
 
-/// daemon port の実 holder に `/api/health` を問い合わせる（2s timeout、失敗 = 不在扱い）。
-///
-/// port は [`crate::cli::daemon_port`]（= `vp_paths::default_daemon_port()`、VP_PROFILE 準拠）
-/// を caller が渡す。pidfile ではなく HTTP を真実源にするのは、所有権分裂（pidfile の指す
-/// 個体 ≠ 実 port holder）でも正しい相手を掴むため。
+// pidfile と実際の port holder が食い違いうるため、health 応答で停止対象を特定する。
 fn fetch_health(port: u16) -> Option<crate::cli::HealthResponse> {
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(2))
@@ -130,23 +101,12 @@ fn fetch_health(port: u16) -> Option<crate::cli::HealthResponse> {
         .ok()
 }
 
-/// stop 後の daemon の遷移結果。
 enum StopTransition {
-    /// old_pid と別 pid の holder が既に応答している（LaunchAgent(KeepAlive) が clean case で
-    /// 即 respawn 済み）。同梱の health をそのまま成功として使える（明示起動は不要）。
     Respawned(crate::cli::HealthResponse),
-    /// old_pid が holder として消えた（health 応答なし）。後継が居ないので caller が明示起動する。
     Stopped,
 }
 
-/// stop 後の遷移を待つ（「port が free になる」を待たないのが要点）。
-///
-/// 旧実装は「port が free になる」を待っていたが、所有権が既に clean（分裂していない）な場合、
-/// SIGTERM 直後に LaunchAgent(KeepAlive) が fresh を即 respawn して port を再占有するため、
-/// free window が空かず spurious timeout で restart が Err に落ちた。ここでは代わりに:
-/// - health.pid が old_pid と変化 → [`StopTransition::Respawned`]（launchd が既に立て直し済み）
-/// - health 応答なし → [`StopTransition::Stopped`]（後継未起動 → caller が kickstart / spawn）
-/// - `RESTART_HEALTH_TIMEOUT_SECS` まで old_pid が holder のまま → Err（停止しきれず）
+// KeepAlive が即座に後継を起こすと port は空かないため、PID の変化も停止完了とみなす。
 fn wait_stop_transition(port: u16, old_pid: u32) -> Result<StopTransition> {
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(RESTART_HEALTH_TIMEOUT_SECS);
@@ -157,7 +117,6 @@ fn wait_stop_transition(port: u16, old_pid: u32) -> Result<StopTransition> {
                 return Ok(StopTransition::Respawned(health));
             }
             Some(_) => {
-                // まだ old_pid が holder。停止完了 or respawn を待つ。
                 if std::time::Instant::now() >= deadline {
                     anyhow::bail!(
                         "daemon (PID {old_pid}) が {RESTART_HEALTH_TIMEOUT_SECS}s 以内に停止しませんでした (port {port}、`vp daemon status` で確認してください)"
@@ -169,7 +128,6 @@ fn wait_stop_transition(port: u16, old_pid: u32) -> Result<StopTransition> {
     }
 }
 
-/// 起動した daemon が health 応答するまで待ち、レスポンスを返す。
 fn wait_health(port: u16) -> Result<crate::cli::HealthResponse> {
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(RESTART_HEALTH_TIMEOUT_SECS);
@@ -182,22 +140,10 @@ fn wait_health(port: u16) -> Result<crate::cli::HealthResponse> {
     anyhow::bail!("daemon が {RESTART_HEALTH_TIMEOUT_SECS}s 以内に応答しませんでした (port {port})")
 }
 
-/// macOS: LaunchAgent job が load 済みなら `launchctl kickstart`（-k なし）で起こす。
-///
-/// 戻り値 = 起動を launchd に委譲したか（false = job 未 load / dev profile / kickstart
-/// 失敗 → caller は detached spawn fallback へ進む）。
-///
-/// - `-k` なし kickstart は「停止中なら即起動 / 稼働中なら no-op」の冪等な意味論。
-///   KeepAlive の crash-restart throttle (~10s) を待たずに起こせる
-/// - `launchctl print` の exit 0 は「job が load 済み」しか意味しない（その job が port
-///   holder を所有している保証はない — 2026-07-14 の教訓）。caller が port 解放を確認して
-///   から呼ぶこと
-/// - 対 vp-app: `crates/vp-app/src/daemon/launcher.rs` の `try_kickstart_launch_agent` と
-///   同型（vp-app は vantage-point 非依存のため実装を共有できない。変更時は両方を同期）
+// kickstart の -k は生存中の job まで止めるため付けない。
 #[cfg(target_os = "macos")]
 fn try_kickstart_launch_agent() -> bool {
-    // VP_PROFILE=dev では踏まない: label は profile 非分離で、kickstart で起きるのは
-    // brew(release) 個体 (:32000) — dev(:32100) の再起動にはならない。dev は detached spawn で。
+    // LaunchAgent の label は profile 非分離なので、dev から kickstart すると release 個体が起きてしまう。
     if vp_paths::vp_profile().is_some() {
         return false;
     }
@@ -220,12 +166,7 @@ fn try_kickstart_launch_agent() -> bool {
         .unwrap_or(false)
 }
 
-/// Windows: LaunchAgent 相当の Task Scheduler task（`vp daemon install` が登録）を
-/// `schtasks /run` で起こす。task 名は profile 分離済み（`\VP\daemon` / `\VP\daemon-dev`）
-/// なので dev でも踏んでよい。未登録なら `/query` で false に落とし detached spawn 経路へ。
-///
-/// detached spawn に落とすと task 外の個体が port を握る「所有権分裂」になり、
-/// 次回以降の task keep-alive が IgnoreNew / bind 衝突で空回りする（mac と同じ敵）。
+// Task Scheduler 外で起動すると、task が実際の port holder を管理できなくなる。
 #[cfg(windows)]
 fn try_kickstart_launch_agent() -> bool {
     let task = process::scheduled_task_name();
@@ -239,10 +180,7 @@ fn try_kickstart_launch_agent() -> bool {
     if !registered {
         return false;
     }
-    // 直前に daemon を止めた直後は Task Scheduler が instance をまだ Running と見ていて、
-    // MultipleInstancesPolicy=IgnoreNew で `/run` が黙って無視される（実機で確認、次の毎分
-    // trigger まで最大 1 分 down）。ここに来るのは health 不応答 = 生きた daemon が居ない時
-    // なので、残った instance を `/end` で畳んでから起こす（未稼働なら no-op）。
+    // 停止直後は task が Running のまま残り、IgnoreNew で /run が無視されるため先に /end する。
     let _ = std::process::Command::new("schtasks")
         .args(["/end", "/tn", &task])
         .stdout(std::process::Stdio::null())
@@ -257,21 +195,12 @@ fn try_kickstart_launch_agent() -> bool {
         .unwrap_or(false)
 }
 
-/// macOS / Windows 以外: 常駐 supervisor は無いため常に false（detached spawn 経路へ）。
 #[cfg(not(any(target_os = "macos", windows)))]
 fn try_kickstart_launch_agent() -> bool {
     false
 }
 
-/// LaunchAgent plist を現 binary で焼き直して即時 reload する（self-heal、macOS のみ）。
-///
-/// plist の ProgramArguments は install 時点の CLI 語彙を焼き固めた「化石」で、subcommand の
-/// rename / 削除で黙って即死ループ化する（実例: `vp world`、2026-07-30）。`install_launch_agent`
-/// は idempotent（plist 書き出し + bootout → bootstrap、RunAtLoad で即起動）なので、現 binary の
-/// 語彙で焼き直せば修復できる。戻り値 = 修復を実施したか。
-///
-/// dev profile では触らない: LaunchAgent は profile 非分離で、焼き直すと release(:32000) の
-/// plist を dev binary で上書きしてしまう（`try_kickstart_launch_agent` の skip と同じ理由）。
+// LaunchAgent は profile 非分離なので、dev から修復すると release の plist を上書きしてしまう。
 #[cfg(target_os = "macos")]
 fn repair_launch_agent(port: u16) -> bool {
     if vp_paths::vp_profile().is_some() {
@@ -292,16 +221,12 @@ fn repair_launch_agent(port: u16) -> bool {
     }
 }
 
-/// 非 macOS: LaunchAgent が無いので修復も無い。
 #[cfg(not(target_os = "macos"))]
 fn repair_launch_agent(_port: u16) -> bool {
     false
 }
 
-/// 最終救済: detached spawn で起動する。
-///
-/// launchd 外の個体が port を握る = 所有権分裂が残る（次回 restart も kickstart 空振りになる）
-/// ため、可用性は確保しつつ恒久化の導線を表示する。
+// detached 個体は launchd の管理外なので、kickstart が実際の port holder に届かなくなる。
 fn rescue_detached_spawn(port: u16) -> Result<crate::cli::HealthResponse> {
     eprintln!(
         "⚠️ 最終救済: detached spawn で起動します（launchd 所有ではないため、恒久化は `vp daemon install` の再実行を推奨）"
@@ -310,18 +235,6 @@ fn rescue_detached_spawn(port: u16) -> Result<crate::cli::HealthResponse> {
     wait_health(port)
 }
 
-/// `vp daemon restart [--if-running]` — daemon を ownership-agnostic に再起動する。
-///
-/// 1. 実 holder の稼働確認（`/api/health` — pidfile / launchctl の見立てではなく port holder が真実源）
-/// 2. 稼働中なら graceful stop（`vp daemon stop` と同一実装 = SIGTERM → SIGKILL fallback）。停止後は
-///    「old_pid の消滅 or pid 変化」を待つ:
-///      - pid 変化 = LaunchAgent(KeepAlive) が clean case で即 respawn 済 → kickstart 不要で
-///        その health を成功報告して終了（`vp daemon` binary は既に入れ替わり済み）
-///      - health 応答なし = 後継未起動 → 手順3 で明示起動
-/// 3. macOS で LaunchAgent load 済みなら `launchctl kickstart`（-k なし）で即起こす / それ以外は
-///    detached spawn（`ensure_daemon_running` = repo auto-spawn と同じ既存経路）
-/// 4. health ping で起動確認。kickstart したのに up しない場合は plist を現 binary で焼き直して
-///    再試行（self-heal、[`repair_launch_agent`]）→ それでも駄目なら detached spawn を最終救済に
 pub(crate) fn restart(if_running: bool) -> Result<()> {
     let port = crate::cli::daemon_port();
 
@@ -338,10 +251,8 @@ pub(crate) fn restart(if_running: bool) -> Result<()> {
             old_pid, health.version
         );
         process::stop_daemon(old_pid)?;
-        // 「port free」ではなく「old_pid の消滅 / pid 変化」を待つ（clean-ownership case で
-        // KeepAlive の即時 respawn と競合しないため。詳細は wait_stop_transition の doc）。
+        // KeepAlive の即時 respawn と競合しないよう、port 解放ではなく旧 PID の消滅か交代を待つ。
         if let StopTransition::Respawned(new_health) = wait_stop_transition(port, old_pid)? {
-            // LaunchAgent が既に fresh を立て直した。kickstart せずそのまま成功。
             println!(
                 "👑 daemon restarted by LaunchAgent (PID: {}, version: {}, port: {})",
                 new_health.pid, new_health.version, port
@@ -358,17 +269,7 @@ pub(crate) fn restart(if_running: bool) -> Result<()> {
         process::ensure_daemon_running(port)?;
     }
 
-    // 起動確認。kickstart に委譲したのに up しない場合 = plist 陳腐化の疑い。実例（2026-07-30
-    // 実機）: 旧 install が焼いた `vp world` が subcommand 削除後 exit 2 の即死ループになり、
-    // 「job load 済み = kickstart 成功」なのに daemon は永遠に上がらなかった。他に
-    // ProgramArguments[0] の binary が古い/不在のケース（dev binary を焼いた事故の前例）。
-    //
-    // 従来はここで即 detached spawn に落としていたが、それは launchd 外の個体が port を握る
-    // 「所有権分裂」（#763 が潰した敵）の再生産で、以後の restart も kickstart 空振り →
-    // wait_health 全焼を繰り返す。まず plist を現 binary で焼き直して launchd 所有のまま
-    // 立て直し（self-heal）、それでも駄目な時だけ detached spawn を最終救済にする。
-    // 遅延 kickstart と detached spawn が競合しても #687 の二重起動ガード + bind AddrInUse で
-    // 片方が譲り自己解決する。
+    // 古い ProgramArguments で起動に失敗する場合は、detached spawn の前に plist を修復する。
     let health = match wait_health(port) {
         Ok(health) => health,
         Err(_) if kicked => {
@@ -393,10 +294,8 @@ pub(crate) fn restart(if_running: bool) -> Result<()> {
     Ok(())
 }
 
-/// `vp daemon install` — daemon を LaunchAgent 常駐化（macOS）。
 #[cfg(target_os = "macos")]
 fn install() -> Result<()> {
-    // plist の ProgramArguments に焼く binary = 今 install を呼んでいる vp 自身。
     let exe = std::env::current_exe()?;
     let plist = process::install_launch_agent(&exe, crate::cli::daemon_port())?;
     println!("👑 LaunchAgent を install しました: {}", plist.display());
@@ -407,10 +306,8 @@ fn install() -> Result<()> {
     Ok(())
 }
 
-/// `vp daemon install` — daemon を Task Scheduler 常駐化（Windows）。
 #[cfg(windows)]
 fn install() -> Result<()> {
-    // task の action に焼く binary = 今 install を呼んでいる vp 自身。
     let exe = std::env::current_exe()?;
     let task = process::install_scheduled_task(&exe, crate::cli::daemon_port())?;
     println!("👑 Task Scheduler task を install しました: {task}");
@@ -434,8 +331,6 @@ fn install() -> Result<()> {
             );
         }
     } else {
-        // KeepAlive 相当（RestartOnFailure）常駐化後は、TerminateProcess で落としても
-        // 次回ログオン以降 task が拾う。恒久停止は uninstall。
         println!(
             "   注: 既に daemon 稼働中。常駐は次回ログオンから。恒久停止は `vp daemon uninstall`。"
         );
@@ -450,7 +345,6 @@ fn install() -> Result<()> {
     )
 }
 
-/// `vp daemon uninstall` — LaunchAgent 常駐を解除（macOS）。
 #[cfg(target_os = "macos")]
 fn uninstall() -> Result<()> {
     process::uninstall_launch_agent()?;
@@ -458,7 +352,6 @@ fn uninstall() -> Result<()> {
     Ok(())
 }
 
-/// `vp daemon uninstall` — Task Scheduler 常駐を解除（Windows）。
 #[cfg(windows)]
 fn uninstall() -> Result<()> {
     let task = process::uninstall_scheduled_task()?;
@@ -471,10 +364,6 @@ fn uninstall() -> Result<()> {
     anyhow::bail!("常駐化は macOS / Windows のみ対応です")
 }
 
-/// VP-154 PR-2.5: `vp daemon processes [--watch]` 実装。
-///
-/// daemon-repo Unison channel に接続して list (snapshot) を出力。 `--watch` 時は subscribe に
-/// 進んで `register/unregister/disconnect` の lifecycle event を Ctrl-C まで stream する。
 fn processes(watch: bool) -> Result<()> {
     use crate::daemon::client::DaemonClient;
     use crate::daemon::protocol::ProcessLifecycleEvent;
@@ -487,7 +376,6 @@ fn processes(watch: bool) -> Result<()> {
                 anyhow::anyhow!("daemon 接続失敗: {} (= `vp daemon start` で起動済か?)", e)
             })?;
 
-        // snapshot を最初に出す (= list / watch 共通の冒頭)
         let snapshot = client.daemon_processes_list().await?;
         println!(
             "📋 Daemon 配下 Process snapshot ({} entries)",
@@ -541,9 +429,6 @@ fn processes(watch: bool) -> Result<()> {
     })
 }
 
-/// `vp daemon discover` — chronista-hub registry の daemon 一覧を daemon 経由で取得する。
-///
-/// SSOT: CLI は hub に直接接続せず、daemon の `hub/discover` RPC を叩く。
 fn discover() -> Result<()> {
     use crate::daemon::client::DaemonControlClient;
 
@@ -567,8 +452,6 @@ fn discover() -> Result<()> {
                     .get("registered_at")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                // connected = hub の relay registry に常駐接続が生きているか (hub v0.6.0)。
-                // 🟢 = relay 到達可 / ⚪ = registry には居るが offline (stale / 切断中)。
                 let dot = if w
                     .get("connected")
                     .and_then(|v| v.as_bool())
@@ -589,7 +472,6 @@ fn status() -> Result<()> {
     match process::is_daemon_running() {
         Some(pid) => {
             println!("👑 daemon is running (PID: {})", pid);
-            // ヘルスチェックで詳細情報を取得
             if let Ok(resp) = reqwest::blocking::get(format!(
                 "http://[::1]:{}/api/health",
                 crate::cli::daemon_port()
@@ -600,19 +482,10 @@ fn status() -> Result<()> {
                     json.get("version").and_then(|v| v.as_str()).unwrap_or("?")
                 );
                 println!("  Port: {}", crate::cli::daemon_port());
-                // hub federation 状態 (disabled/connecting/connected/disconnected)。
-                // dogfood で「federation が本当に ON か」を CLI だけで確認できるようにする
-                // (config.kdl hub-addr 永続化とペア、旧 daemon の health に hub field は無いので if let)。
                 if let Some(hub) = json.get("hub").and_then(|v| v.as_str()) {
                     println!("  Hub: {}", hub);
                 }
             }
-            // Process 一覧
-            //
-            // doc 45 段 2: 旧 `GET /api/daemon/processes` から Unison `registry.list` に差し替え。
-            // ⚠️ 旧経路はこの行を**一度も表示していなかった**: response は
-            // `{"processes": [...]}` なのに `json.as_array()` で受けていて、常に None に
-            // 落ちて丸ごと skip されていた（transport 移行のついでに直る類の取りこぼし）。
             if let Some(processes) = crate::daemon_client::list_processes_blocking() {
                 println!("  Processes: {}", processes.len());
                 for p in &processes {
@@ -624,9 +497,6 @@ fn status() -> Result<()> {
         }
         None => {
             println!("daemon is not running");
-            // script から `vp daemon status` の成否で分岐できるよう、停止中は非ゼロで返す
-            // (launchctl list / systemctl status と同じ流儀。従来は稼働中/停止中どちらも
-            //  exit 0 で判別不能だった)。表示は出し終えているので即 exit で問題ない。
             std::process::exit(1);
         }
     }

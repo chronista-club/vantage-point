@@ -1,5 +1,4 @@
 #![cfg(target_os = "macos")]
-// mem_1CgDiXr51YQzyg6Hoo4wp7: 実 launchctl と user の HOME を使わない install 回帰テスト。
 
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;

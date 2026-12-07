@@ -1,7 +1,3 @@
-//! コマンド実行モジュール
-//!
-//! 各サブコマンドの実行ロジックを分離して管理する。
-
 pub mod app;
 pub mod auth;
 pub mod config;

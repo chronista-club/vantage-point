@@ -1,24 +1,6 @@
-//! VP-local agent-tool codegen — `schema/vp-agent.kdl` → `src/generated/agent_tools.rs`。
-//!
-//! rebuild Epic L2 第二手（doc 27 §5-1/§5-2）。MCP の手書き tool zoo を、KDL を SSOT に
-//! した rmcp tool 定義の codegen へ畳む第一歩（wire/delegation family）。
-//!
-//! 配置: 生の `club-kdl`（KDL serde deserializer、vantage-point が既に依存）で自前の
-//! agent-tool 語彙を parse → 小さな IR → Rust emit。汎用 lib（club-kdl-codegen）には
-//! 触らない（VP 固有の `quic_call` / `self_lane` 知識を汎用 emitter に混ぜない layering）。
-//!
-//! 抽出の縫い目: [`emit_params_struct`]（app 非依存の tool-scaffold 生成）と
-//! [`emit_tool_method`]（VP forward glue）を分離してある。安定形が見えたら前者を
-//! club-kdl-codegen の 5th target として切り出せる。
-//!
-//! build-time tooling なので IR の一部フィールドは emit で未使用でも保持する（SSOT 完全性）。
 #![allow(dead_code)]
 
 use club_kdl::KdlDeserialize;
-
-// =============================================================================
-// raw — KDL-shaped 構造（club-kdl の KdlDeserialize derive で埋める）
-// =============================================================================
 
 #[derive(Debug, KdlDeserialize)]
 #[kdl(document)]
@@ -54,13 +36,10 @@ struct RawGroup {
 struct RawTool {
     #[kdl(argument)]
     name: String,
-    /// repo 側 method 名（省略時は tool 名）。
     #[kdl(property)]
     method: Option<String>,
-    /// resp の pretty-print 失敗時の代替テキスト（省略時 "null"）。
     #[kdl(property)]
     fallback: Option<String>,
-    /// "custom" のとき wrapper だけ生成し本体は手書き `self.<name>_impl(params)` に委譲。
     #[kdl(property)]
     body: Option<String>,
     #[kdl(child, unwrap_arg)]
@@ -93,10 +72,6 @@ struct RawField {
     description: Option<String>,
 }
 
-// =============================================================================
-// IR — validate 済みの target-agnostic 表現
-// =============================================================================
-
 pub struct ToolSchema {
     pub namespace: String,
     pub version: String,
@@ -109,19 +84,14 @@ pub struct ToolGroup {
     pub tools: Vec<Tool>,
 }
 
-/// group の転送機構。
 pub enum Forward {
-    /// `self.quic_call(method, payload)` で repo "process" channel へ。
     QuicProcess,
 }
 
 pub struct Tool {
     pub name: String,
-    /// repo method 名（resolve 済み: 既定は tool 名）。
     pub method: String,
-    /// pretty-print 失敗時の代替（resolve 済み: 既定 "null"）。
     pub fallback: String,
-    /// body="custom" → 本体を手書き helper に委譲。
     pub custom_body: bool,
     pub description: String,
     pub injects: Vec<Inject>,
@@ -134,7 +104,6 @@ pub struct Inject {
 }
 
 pub enum InjectSource {
-    /// `self.self_lane.from_address()?`（caller の wire address）。
     SelfLane,
 }
 
@@ -146,21 +115,12 @@ pub struct Field {
 }
 
 pub enum FieldTy {
-    /// Rust `String`。
     String,
-    /// Rust `u64`。
     U64,
-    /// Rust `Vec<String>`。
     ArrayString,
-    /// Rust `serde_json::Value`（JsonSchema は object を明示）。
     JsonObject,
 }
 
-// =============================================================================
-// parse — raw → IR（lower + validate）
-// =============================================================================
-
-/// `vp-agent.kdl` のテキストを [`ToolSchema`] に parse する。
 pub fn parse(src: &str) -> Result<ToolSchema, String> {
     let raw: RawSchema = club_kdl::from_str(src).map_err(|e| format!("KDL parse 失敗: {e}"))?;
     let raw_tools = raw
@@ -248,11 +208,6 @@ pub fn parse(src: &str) -> Result<ToolSchema, String> {
     })
 }
 
-// =============================================================================
-// emit — IR → Rust
-// =============================================================================
-
-/// `snake_case` → `PascalCase`。
 fn pascal(name: &str) -> String {
     name.split('_')
         .filter(|seg| !seg.is_empty())
@@ -266,24 +221,19 @@ fn pascal(name: &str) -> String {
         .collect()
 }
 
-/// tool 名 → params struct 名（`wire_send` → `WireSendParams`）。
 fn params_ty(tool: &str) -> String {
     format!("{}Params", pascal(tool))
 }
 
-/// Rust 文字列リテラル用の escape（`\` と `"` のみ。schema には制御文字なし）。
 fn rust_str(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// FieldTy → (Rust 型, schemars の `with=` 上書き)。
 fn rust_ty(ty: &FieldTy) -> (&'static str, Option<&'static str>) {
     match ty {
         FieldTy::String => ("String", None),
         FieldTy::U64 => ("u64", None),
         FieldTy::ArrayString => ("Vec<String>", None),
-        // Value のまま JsonSchema を導出すると型無し schema になり client が string で
-        // 送る。object 型を明示して object を送らせる（手書き mcp.rs と同じ救済）。
         FieldTy::JsonObject => (
             "serde_json::Value",
             Some("std::collections::HashMap<String, serde_json::Value>"),
@@ -291,13 +241,11 @@ fn rust_ty(ty: &FieldTy) -> (&'static str, Option<&'static str>) {
     }
 }
 
-/// app 非依存の tool-scaffold: params struct（club-kdl-codegen 抽出候補の縫い目）。
 fn emit_params_struct(tool: &Tool) -> String {
     let mut out = String::new();
     out.push_str("#[derive(Debug, Serialize, Deserialize, JsonSchema)]\n");
     let ty = params_ty(&tool.name);
     if tool.fields.is_empty() {
-        // MCP client の zod validation 対応で空構造体でも明示。
         out.push_str(&format!("pub struct {ty} {{}}\n"));
         return out;
     }
@@ -326,7 +274,6 @@ fn emit_params_struct(tool: &Tool) -> String {
 fn emit_tool_method(group: &ToolGroup, tool: &Tool) -> String {
     let mut out = String::new();
     let params = params_ty(&tool.name);
-    // params binding は、本体で参照しないなら `_params`（field 無し非-custom tool）。
     let bind = if tool.custom_body || !tool.fields.is_empty() {
         "params"
     } else {
@@ -344,7 +291,6 @@ fn emit_tool_method(group: &ToolGroup, tool: &Tool) -> String {
     out.push_str("    ) -> Result<CallToolResult, McpError> {\n");
 
     if tool.custom_body {
-        // 宣言に落ちない imperative ロジックは手書き helper に委譲。
         out.push_str(&format!("        self.{}_impl(params).await\n", tool.name));
         out.push_str("    }\n");
         return out;
@@ -378,7 +324,6 @@ fn emit_tool_method(group: &ToolGroup, tool: &Tool) -> String {
     out
 }
 
-/// 生成ファイル全体（header + params structs + #[tool_router] impl）。
 pub fn emit_rust(schema: &ToolSchema) -> String {
     let mut out = String::new();
     out.push_str(
@@ -394,7 +339,6 @@ pub fn emit_rust(schema: &ToolSchema) -> String {
          use crate::mcp::VantageMcp;\n\n",
     );
 
-    // params structs（source 順）。
     for group in &schema.groups {
         for tool in &group.tools {
             out.push_str(&emit_params_struct(tool));
@@ -402,8 +346,6 @@ pub fn emit_rust(schema: &ToolSchema) -> String {
         }
     }
 
-    // 単一の named router impl。手書き router と `Self::tool_router() +
-    // Self::agent_tool_router()` で合流する（rmcp の ToolRouter は Add 実装済）。
     out.push_str("#[tool_router(router = agent_tool_router, vis = \"pub(crate)\")]\n");
     out.push_str("impl VantageMcp {\n");
     let mut first = true;

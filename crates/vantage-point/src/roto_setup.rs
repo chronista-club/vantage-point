@@ -1,6 +1,3 @@
-//! Deterministic VP setup projection; Serial I/O belongs to lnx-server.
-//! LED は `led_off` = pin 色を暗く（待機）/ `led_on` = 赤（needs-you、design 84 §LED）。点け消しは
-//! `roto_surface` が CC で行い、setup は色だけを焼く。
 use crate::roto_midi::MidiButtonSetup;
 use lnx_gear::roto_palette::closest_index;
 use serde_json::{Value, json};
@@ -20,7 +17,6 @@ pub(crate) fn generate(
     labels: &BTreeMap<String, String>,
     midi: &MidiButtonSetup,
 ) -> Generated {
-    // 点灯 = needs-you の赤。pin 色は LCD と待機 LED に使い、点灯色は全席で同じ
     let red = closest_index(255, 0, 0);
     let switches: Vec<Value> = (0..8)
         .map(|i| {
@@ -69,12 +65,7 @@ pub(crate) fn generate(
     }
 }
 
-/// object の key を辞書順に並べ直した写しを返す（hash にかける bytes を build に依らず同じにする）。
-///
-/// `serde_json` の `Value` の object は、`preserve_order` が無ければ辞書順、有れば「入れた順」で
-/// 直列化される。feature は build 全体で 1 つにまとまるので、依存が 1 つ増えるだけで並びが変わる
-/// （2026-11-20、`agent-chat-acp` の SDK が有効にした）。hash は保存値と比べるので、並びを
-/// ここで決めて feature に預けない。辞書順に入れ直せば、どちらの build でも辞書順で出る。
+// serde_json の preserve_order は依存の feature 統合で変わるため、保存値と比べる hash の key 順を固定する。
 fn canonical(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
@@ -91,13 +82,10 @@ fn canonical(value: &Value) -> Value {
     }
 }
 
-/// pin ごとの lane address（`<repo>/lane/<name>`）。setup 生成と同じ「在る」規則
-/// （address と path が両方非空）で判定する。無い席は None。
 pub(crate) fn pin_addresses(pins: &Value) -> [Option<String>; 8] {
     std::array::from_fn(|i| present_address(&pins["slots"][i]).map(str::to_owned))
 }
 
-/// pin が「在る」= address と path が両方非空。表示名・色・LED の全てがこの 1 規則を見る
 fn present_address(pin: &Value) -> Option<&str> {
     let address = pin["address"].as_str().filter(|v| !v.is_empty())?;
     pin["path"]
@@ -114,11 +102,6 @@ fn parse_color(value: &str) -> Option<[u8; 3]> {
     Some([0, 2, 4].map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("validated hex")))
 }
 
-/// pin の address（`<repo>/lane/<lane>`）から ROTO に出す名前を決める。
-///
-/// lead lane（旧予約名 `root` も）は lane 名が全 repo で同じ「lead」になり区別できないので、**repo 名**を
-/// 名乗る — sidebar で lead lane が repo の行として見えるのと同じ。sub lane は lane 名のまま。
-/// `lane` 区切りの無い旧形式は末尾を使う。
 fn pin_name(address: &str) -> &str {
     let mut parts = address.split('/');
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
@@ -139,7 +122,6 @@ fn control_label(label: &str, slug: &str, slot: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    // Task: mem_1Cg9QiQeVsk7KD3fcwhXqh
     use super::*;
     use crate::roto_midi::VP_ROTO_SETUP;
     use lnx_gear::roto_palette::closest_index;
@@ -151,15 +133,7 @@ mod tests {
             "colors":["#44c2b5", "#639af5", "#b78aee", "#f0b45a", "#c4d655", "#ef7b72", "#6fcf7e", "#e47ac9"], "dimGain":0.25})
     }
 
-    /// hash は保存値（`roto-setup-hashes.json`）と比べて「書き直すか」を決める。同じ setup の hash が
-    /// build の違いで変わると、実機への書き込みが 1 回余計に走る。
-    ///
-    /// 固定している 2 つの値は、依存を足す前の構成（nightly `504859ba`、`preserve_order` 無し）で、
-    /// 並べ直さない元の式（`content` をそのまま `to_vec`）が出した実物（2026-11-20 に回して取った）。
-    /// `agent-chat-acp` の SDK が `preserve_order` を有効にすると `json!` の object は「入れた順」で
-    /// 出るので、並べ直さずに hash にかけるとこの値から外れる（pins 無しで `8ebdaa79…` になった）。
-    /// pins ありの入力は、switch ごとの入れ子の object の並びも通す。
-    /// 落ちるべき壊し方: `canonical` を通さずに `content` をそのまま `to_vec` する。
+    // 依存に preserve_order が加わる前の出力を固定し、build 構成による hash の変化を検出する。
     #[test]
     fn hash_does_not_depend_on_the_key_order_serde_json_emits() {
         let empty = generate(&Value::Null, &BTreeMap::new(), &VP_ROTO_SETUP);
@@ -179,9 +153,7 @@ mod tests {
         let generated = generate(&Value::Null, &BTreeMap::new(), &VP_ROTO_SETUP);
         let mut legacy = Sha256::new();
         legacy.update(b"vp-roto-setup-v1\0");
-        legacy.update([6]); // Retired internal index, deliberately not SETUP.
-        // 昔の hash と同じ bytes（辞書順）で計算する。並べ直さないと、存在したことの無い値と
-        // 比べることになり、index に関係なく常に通る。
+        legacy.update([6]);
         legacy.update(serde_json::to_vec(&canonical(&generated.content)).unwrap());
         let legacy_hash: String = legacy
             .finalize()
@@ -192,8 +164,6 @@ mod tests {
         assert_eq!(SETUP, 8, "VP occupies display SETUP 09 (index + 1)");
     }
 
-    /// lead lane の pin は repo 名を名乗る（全部「lead」では区別できない）。sub lane は lane 名のまま。
-    /// 落ちるべき壊し方: address の末尾をそのまま使う（旧挙動）と 8 個とも "lead" になる。
     #[test]
     fn lead_lane_pins_show_the_repo_name_and_sub_lanes_keep_their_lane_name() {
         assert_eq!(pin_name("vantage-point/lane/lead"), "vantage-point");
@@ -219,7 +189,6 @@ mod tests {
         let names: Vec<&str> = (0..3)
             .map(|i| content["switches"][i]["name"].as_str().expect("name"))
             .collect();
-        // ROTO の LCD は 12 字。長い repo 名は頭 12 字に切れる
         assert_eq!(names, ["creo-memorie", "vantage-poin", "editor-hub"]);
     }
 
@@ -244,7 +213,6 @@ mod tests {
         assert_eq!(switches[1]["name"], "#2");
         assert_eq!(switches[1]["color"], closest_index(16, 16, 16));
         assert_eq!(switches[7]["name"], "unused");
-        // 点灯 = needs-you の赤（design 84 §LED）。消灯は pin 色を暗くしたもの（従来どおり）
         assert_eq!(switches[7]["led_on"], closest_index(255, 0, 0));
         assert_eq!(switches[7]["led_off"], closest_index(57, 31, 50));
         assert!(

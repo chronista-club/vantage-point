@@ -1,6 +1,3 @@
-//! Machine-scoped connection to lnx-server（機材の使用権の SSOT）。
-//!
-//! VP は常に `client_id = "vp"` / `native_midi = true` で繋ぎ、機材ごとの使用権は lnx の lease に任せる。
 use crate::devices::DeviceRegistry;
 use crate::roto_setup_sync::Status;
 use crate::roto_surface::{RotoSurface, leds_for_pins, ready};
@@ -17,9 +14,7 @@ use std::{
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
-// The SDK bounds transport (5s), channel open (3s), and Hello response wait (3s),
-// but not the entire connect future (request send and failure cleanup can also wait).
-// This is VP's independent recovery deadline. Let Hello return its client when possible.
+// SDK の個別 timeout は connect future 全体を覆わないため、VP 側にも復帰期限を置く。
 const TASK_STOP_TIMEOUT: Duration = Duration::from_secs(12);
 const CLIENT_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -88,9 +83,6 @@ fn start_with_path(registry: Weak<RwLock<DeviceRegistry>>, path: Option<PathBuf>
     }
 }
 
-/// ROTO surface を実機に合わせる 1 tick。望む姿は daemon の lane_registry（全 repo の lane）から、
-/// 送り先は lease 中に service が作った仮想 port（`midi_access.outputs_for`）から引く。port が無い
-/// （lease 外）なら ready でない扱いにして、写した姿を忘れる。
 async fn project_needs_you(
     registry: &Weak<RwLock<DeviceRegistry>>,
     surfaces: &mut BTreeMap<String, RotoSurface>,
@@ -154,7 +146,6 @@ async fn run(
     .await?;
     let client = Arc::new(client);
     let mut setups = crate::roto_setup_sync::Sync::new(client.clone(), &vp_paths::vp_state_dir());
-    // ROTO surface（design 84 §LED）: device id → 実機に写した LED 姿
     let mut surfaces: BTreeMap<String, RotoSurface> = BTreeMap::new();
     let mut acknowledged = HashSet::new();
     let result: anyhow::Result<()> = async {
@@ -186,13 +177,9 @@ async fn run(
                     acknowledged.insert(lease.token.clone());
                 }
             }
-            // Setup requests run separately so a slow configuration RPC never delays
-            // revoking input listeners or acknowledging another device's handoff.
             let statuses = crate::roto_setup_lnx::statuses(&snapshot);
             setups.tick(&statuses).await;
-            // ROTO surface: needs-you を LED に写す（design 84 §LED）。setup 同期と同じ tick に相乗り
             project_needs_you(registry, &mut surfaces, &statuses, setups.pin_addresses()).await;
-            // Luau MIDI スクリプト面: 200ms tick でピン変化・needs_you・ホットリロードを LED 投影へ反映
             if let Some(devices) = registry.upgrade() {
                 devices.read().await.project_script_leds().await;
             }
@@ -210,10 +197,8 @@ async fn run(
     .await;
     drop(setups);
     if shutdown.is_cancelled() {
-        // The owner joins this task before releasing local ports and closing the session.
         return Ok(Some(client));
     }
-    // Release local work before closing the session; disconnect authorizes the service to drain.
     if let Some(devices) = registry.upgrade() {
         let mut state = devices.write().await;
         state.midi_client = None;
@@ -235,7 +220,6 @@ async fn shutdown_connection(registry: &Weak<RwLock<DeviceRegistry>>, client: Op
     } else {
         None
     };
-    // A just-completed Hello may not yet have published its client in the registry.
     if let Some(client) = client.or(registered) {
         match close_with_timeout(client.close()).await {
             Ok(()) => tracing::info!("lnx client closed"),
@@ -252,7 +236,6 @@ async fn close_with_timeout(
         .map_err(|_| anyhow::anyhow!("lnx client close timed out after 2s"))?
 }
 
-/// Called by daemon commands. Capture the connection without holding the registry across the RPC.
 pub async fn set_device(
     registry: &Arc<RwLock<DeviceRegistry>>,
     request: SetEnabled,

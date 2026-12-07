@@ -1,10 +1,7 @@
-//! `vp update` コマンドの実行ロジック
-
 use anyhow::Result;
 
 use crate::capability::update_capability::UpdateCapability;
 
-/// `vp update` を実行
 pub fn execute(check: bool) -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
@@ -30,7 +27,6 @@ pub fn execute(check: bool) -> Result<()> {
         println!("  → 更新が利用可能です！");
 
         if check {
-            // --check: チェックのみで終了
             if let Some(ref release) = result.release
                 && let Some(ref notes) = release.body
             {
@@ -39,7 +35,6 @@ pub fn execute(check: bool) -> Result<()> {
             return Ok(());
         }
 
-        // 更新を適用
         let release = result.release.as_ref().unwrap();
         println!("\n更新を適用中...");
 
@@ -55,7 +50,6 @@ pub fn execute(check: bool) -> Result<()> {
                 }
                 if apply.restart_required {
                     println!("\n新しいバージョンを使用するには再起動してください。");
-                    // Windows の常駐 daemon は退避した旧 exe で動き続けている。
                     #[cfg(windows)]
                     println!(
                         "  daemon: `vp daemon restart`（常駐 task 経由で新しい exe に入れ替え）"

@@ -1,4 +1,3 @@
-//! Effective settings are native-owned. Changing collaboration mode never changes permissions.
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -23,7 +22,6 @@ pub(super) fn parse(value: &Value) -> CodexRuntime {
         .flatten()
         .filter_map(text)
         .collect();
-    // workspaceWrite implicitly includes cwd as well as the explicit extra roots.
     if sandbox["type"] == "workspaceWrite"
         && let Some(cwd) = text(&value["cwd"])
         && !writable_roots.contains(&cwd)
@@ -50,7 +48,6 @@ pub(super) fn parse(value: &Value) -> CodexRuntime {
     }
 }
 
-// 全軸を確認できる組み込み設定だけをプリセット表示する。
 fn permission_preset(value: &Value) -> Option<&'static str> {
     let sandbox = value.get("sandboxPolicy").unwrap_or(&value["sandbox"]);
     let profile = value["activePermissionProfile"]["id"].as_str()?;
@@ -65,8 +62,6 @@ fn permission_preset(value: &Value) -> Option<&'static str> {
             if sandbox["networkAccess"] == false
                 && sandbox["excludeTmpdirEnvVar"] == false
                 && sandbox["excludeSlashTmp"] == false
-                // native の workspace profile は既存の追加作業フォルダを保持する。
-                // 範囲は詳細に表示し、追加 root だけで profile の確認結果を捨てない。
                 && sandbox["writableRoots"]
                     .as_array()
                     .is_some_and(|roots| roots.iter().all(Value::is_string)) =>
@@ -86,9 +81,7 @@ pub(super) async fn change_mode(
     thread: String,
     mode: String,
 ) -> anyhow::Result<()> {
-    // All RPCs and the effective-value notification share a budget below the daemon's 30s limit.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
-    // The operation survives loss of its GUI caller, just like native Queue mutations.
     tokio::spawn(async move {
         let (model, effort) = {
             let mut state = inner.state.lock().expect("rpc state lock");
