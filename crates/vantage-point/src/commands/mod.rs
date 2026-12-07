@@ -8,7 +8,6 @@ pub mod config;
 pub mod daemon;
 pub mod db;
 pub mod events;
-pub mod file;
 pub mod flow;
 pub mod lane_ctl;
 #[cfg(feature = "midi")]

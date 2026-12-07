@@ -569,8 +569,8 @@ impl LanePool {
         self.lanes.remove(addr)
     }
 
-    // 要確認（audit 2026-07-18、先行実装の可能性）: LanePool の debug/metrics helper。
-    #[allow(dead_code)]
+    /// 登録 lane 数（test 用）。
+    #[cfg(test)]
     pub fn count(&self) -> usize {
         self.lanes.len()
     }
@@ -970,8 +970,9 @@ impl LanePool {
     /// memory rule (mem_1CaTpCQH8iLJ2PasRcPjHv): Lane = Session Process。
     /// Phase 2 で vp-app が WS で attach する際、 既存 PtySlot に subscribe して
     /// 同じ PTY を複数 client が共有できる (broadcast channel ベース)。
-    // 要確認（audit 2026-07-18、先行実装の可能性）: Phase 2 WS attach 用の先行 API。
-    #[allow(dead_code)]
+    /// 本番の attach は replay 付きの [`Self::attach_output`] を使う。これは test が PtySlot の
+    /// 有無を確かめるための素の購読。
+    #[cfg(test)]
     pub fn subscribe_output(
         &self,
         addr: &LaneAddress,

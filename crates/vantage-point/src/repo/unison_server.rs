@@ -1,9 +1,9 @@
 //! repo "process" channel の受付（doc 61 §1）。
 //!
-//! `dispatch_repo_method` が 72 method の match 1 枚で、各 arm は owner / `*_ops` module の handler を
+//! `dispatch_repo_method` が全 method の match 1 枚で、各 arm は owner / `*_ops` module の handler を
 //! 呼ぶだけ（`board` / `editor_bridge` / `conversation_replay` / `conversation_ops` / `terminal_ops` /
-//! `lane/ops` / `process_ops` / `wire_relay` / `agents` / `delegation`）。ここに残るのは
-//! 受付の続き（`handle_process_message` = pane ops の generic relay）と、群ごとに `None` の意味が違う
+//! `lane/ops` / `wire_relay` / `agents` / `delegation`）。ここに残るのは
+//! 受付の続き（`handle_process_message` = `switch_lane` の relay）と、群ごとに `None` の意味が違う
 //! `payload_session_key`、および `QUIC_PORT_OFFSET`。
 //!
 //! 唯一の呼び手は `repo_registry.rs`（daemon の repo-proxy → in-process dispatch、doc 45 §5.2 の
@@ -19,7 +19,6 @@ use super::conversation_ops;
 use super::conversation_replay;
 use super::editor_bridge;
 use super::lane;
-use super::process_ops;
 use super::state::RepoState;
 use super::terminal_ops;
 use super::wire_relay;
@@ -116,11 +115,7 @@ pub(crate) async fn dispatch_repo_method(
             editor_bridge::handle_editor_command(state.editor(), method, payload).await
         }
         "editor_result" => editor_bridge::handle_editor_result(state.editor(), payload).await,
-        "toggle_pane" | "split_pane" | "close_pane" | "switch_lane" => {
-            handle_process_message(state, payload)
-        }
-        "watch_file" => process_ops::handle_watch_file(state, payload).await,
-        "unwatch_file" => process_ops::handle_unwatch_file(state, payload).await,
+        "switch_lane" => handle_process_message(state, payload),
         // S2: demand-driven terminal pump (Daemon demand hook → control reverse-route)
         // doc 53 R2: start / stop は同じ reconcile の契機（demand の今は level で読む）。
         "terminal_demand_start" | "terminal_demand_stop" => {
@@ -222,17 +217,6 @@ pub(crate) async fn dispatch_repo_method(
         }
         // tmux decoupling PR2: 旧 "tmux_*" dispatch (split/list/close/capture/agent_meta/
         // send_keys/resolve_pane) は退役。 後継は lane 語彙の "lane_nudge" / "lane_capture"。
-        // ProcessRunner
-        "process_run" => process_ops::handle_process_run(state, payload).await,
-        "process_stop" => process_ops::handle_process_stop(state, payload).await,
-        "process_inject" => process_ops::handle_process_inject(state, payload).await,
-        "process_list" => process_ops::handle_process_list(state).await,
-        // L0 portless Group B-3: Ruby VM (旧 SP HTTP /api/ruby/* を repo-proxy ask に移管)。
-        // ruby_list は process_registry.list() = process_list と同一なので handle_process_list 再利用。
-        "ruby_eval" => process_ops::handle_ruby_eval(state, payload).await,
-        "ruby_run" => process_ops::handle_ruby_run(state, payload).await,
-        "ruby_stop" => process_ops::handle_ruby_stop(state, payload).await,
-        "ruby_list" => process_ops::handle_process_list(state).await,
         // wiremsg threaded inbox (Phase A ①、 R2 で wire_thread 追加)
         "wire_send" => wire_relay::handle_wire_send(state, payload).await,
         "wire_recv" => wire_relay::handle_wire_recv(state, payload).await,

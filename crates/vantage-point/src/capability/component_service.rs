@@ -1,45 +1,15 @@
-//! ECS entity bound actor 用 `Agent` trait と singleton infra 用 `Service` trait の
-//! 受け皿 (VP-159 / VP-156 epic H1 段、 PR-1)。
+//! singleton infra 用 `Service` trait と、actor の scope を表す `LayerScope`（VP-159 PR-1 の受け皿）。
 //!
-//! VP-24 (Mailbox core) で「Agent に component bolt-on で msgbox 使える」 が original 設計
-//! 意図だったが、 後付けで infra actor (`mcp` / `notify` / `lane-spawn` / `repo-bootstrap`) が
-//! 混入し ECS 純度が崩れた。 VP-157 (PR #325) で `mcp` box 廃止 + agent observer 化が
-//! 第一歩、 本 PR で残 actor を **Agent** (= ECS entity bound) と **Service** (= singleton
-//! infra) の 2 trait に分離する受け皿を新設する。
-//!
-//! design-decision: creo-memories `mem_1CatjVq5NUsjn1EHjRcaPG` §E
-//! roadmap memory: creo-memories `mem_1CatuBTFNcEHgC3nfJJMke`
-//!
-//! ## VP-159 PR roadmap (sub-PR 5 段)
-//!
-//! | sub-PR | scope | status |
-//! |--------|-------|--------|
-//! | PR-1 | `Agent` / `Service` trait + `LayerScope` enum 受け皿 + `LaneComponent` → `LaneComponentHost` rename (後者は 2026-09 撤去) | 本 PR |
-//! | PR-2 | Agent migrate (`agent` + `protocol`、 observer/consumer pattern 形式化) | 未着手 |
-//! | PR-3 | Service migrate (`notify` + `lane-spawn` + `repo-bootstrap` + `devices`) | 未着手 |
-//! | PR-4 | supervisor 統一 (`ActorRegistry` / `SupervisorFactory` 集約) | 未着手 |
-//! | PR-5 | cleanup + guideline docs/spec + board / runner は将来 PR-γ | 未着手 |
-//!
-//! ## 設計分岐 (= i 路線採用、 PR-δ-1 同型)
-//!
-//! - **B 路線** (lifecycle 込み): trait に `mailbox()` / `handle()` async method を持たせ、
-//!   PR-1 段階で各 actor に impl 強制 (= 既存挙動への影響が出る)
-//! - **i 路線** (minimal marker first): passive marker trait のみ定義、 lifecycle method は
-//!   PR-2/3 で各 actor の現実 (= consumer / observer の非対称) に合わせて trait 拡張
-//!
-//! 本 PR は **i 路線** を採用 (PR-δ-1 と同 pattern)。 PR-2 で agent / protocol を Agent impl
-//! する際に observer / consumer pattern を trait 形式化、 PR-4 で supervisor 統一する際に
-//! lifecycle method を追加する段階的 path。
+//! VP-159 では actor を **Agent**（ECS entity bound）と **Service**（singleton infra）の 2 trait に
+//! 分ける計画だった（design-decision: creo-memories `mem_1CatjVq5NUsjn1EHjRcaPG` §E）。
+//! Service 側は `SpawnableService` まで育ち `ActorRegistry` が spawn / 停止を担うが、Agent 側
+//! （旧 `Component` trait）は本番 impl ゼロのまま残っていたため slim Step 3 で撤去した。
 //!
 //! ## 関連
 //!
 //! - parent: VP-156 (Mailbox routing 統一 + 永続化 first-class、 epic)
-//! - design-decision: `mem_1CatjVq5NUsjn1EHjRcaPG` §E (中期 framework 整理)
 //! - VP-24 (Mailbox core 2026-03-18) — original ECS 意図
-//! - VP-157 (PR #325) — `mcp` 廃止 + agent observer 化 (= ECS 純度回復の第一歩)
-//! - PR-α-1 (#265、 VP-111) — 受け皿 pattern 先例 (`MachineCapabilities`)
-//! - PR-β-1 (#274、 VP-119) — 受け皿 pattern 直近先例 (`LaneCapabilities`、 2026-09 撤去)
-//! - PR-δ-1 (#288、 VP-135) — minimal marker pattern 先例 (`LaneComponentHost`、 2026-09 撤去)
+//! - roadmap memory: creo-memories `mem_1CatuBTFNcEHgC3nfJJMke`
 
 use std::any::Any;
 
@@ -51,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 /// VP の 3 層 architecture (`docs/design/12-stand-architecture.md` LSCM):
 /// - **Daemon**: machine-wide singleton (daemon scope、 例: `devices@machine`)
 /// - **Repo**: repo 起動単位 (= 1 Process per repo、 例: `agent` / `protocol` / `notify`)
-/// - **Lane**: Repo 内 Lane 単位 (= 1 Lane per Agent instance、 例: `board`)
+/// - **Lane**: Repo 内 Lane 単位 (例: `board`)
 ///
 /// 既存 code は dev discipline 任せで scope を表現していたが、 本 enum で trait 内に
 /// 明示的に持たせる事で supervisor (PR-4) が scope 検証可能になる。
@@ -61,62 +31,14 @@ pub enum LayerScope {
     Machine,
     /// repo 起動単位 (= 1 Process per repo)。
     Repo,
-    /// Repo 内 Lane 単位 (= 1 Lane per Agent instance)。
+    /// Repo 内 Lane 単位。
     Lane,
-}
-
-/// ECS entity bound actor の **minimal marker trait** (PR-1 受け皿)。
-///
-/// `Agent` は VP-24 original 設計意図 「Agent に component bolt-on で msgbox 使える」 の
-/// 形式化。 Conversation (Claude CLI) / Protocol / 将来 board / runner 等の **能力
-/// (= ECS entity)** を表現する。
-///
-/// `Any` super-trait で downcast を支援 (caller が specific Agent state を取り出すため)。
-/// PR-1 は **passive marker** のみで、 actor lifecycle method は PR-2 で各 actor の
-/// observer / consumer pattern に合わせて追加する。
-///
-/// ## impl 例 (PR-2 で導入予定)
-///
-/// ```rust,ignore
-/// use vantage_point::capability::{Agent, LayerScope};
-///
-/// pub struct SomeCapability { /* ... */ }
-///
-/// impl Component for SomeCapability {
-///     fn name(&self) -> &str { "agent" }
-///     fn layer_scope(&self) -> LayerScope { LayerScope::Repo }
-///     fn as_any(&self) -> &dyn std::any::Any { self }
-/// }
-/// ```
-///
-/// ## 旧 `LaneComponentHost` との違い（歴史）
-///
-/// 旧 `LaneComponentHost` は **Lane に host される受動的 marker** (= passive、 `board` 等) だったが、
-/// 読み手の無い container として 2026-09 に撤去。 `Component` は **ECS entity bound actor** (= active)
-/// の側で、 現状 production の impl は無い（`Service` / `SpawnableService` が生きている側）。
-pub trait Component: Any + Send + Sync + 'static {
-    /// actor 名 (例: `"agent"` / `"protocol"`)。 mailbox address の actor 部分と一致する。
-    ///
-    /// `name` ではなく `actor_name` という命名は、 既存 `Capability::name()` (default method、
-    /// `info().name` を clone する shortcut) との衝突回避のため (PR-2 着手時に発覚、 PR-1 で
-    /// `name()` で landed したが caller 皆無で rename safe)。
-    fn actor_name(&self) -> &str;
-
-    /// actor の lifecycle / address scope (= LSCM 公理)。
-    fn layer_scope(&self) -> LayerScope;
-
-    /// `&dyn Any` への型強制 (downcast 用)。
-    ///
-    /// trait 自体に `Any` 制約があるが、 `&dyn Component` から `&dyn Any` への自動 cast は
-    /// Rust の trait object 制約により不可、 explicit な変換 method が必要 (`Any` 慣用句)。
-    fn as_any(&self) -> &dyn Any;
 }
 
 /// singleton infra actor の **minimal marker trait** (PR-1 受け皿)。
 ///
 /// `Service` は ECS entity に紐づかない **infra-side actor** (= 通信 / lifecycle / external
-/// integration の専属担当)。 VP-24 original 設計後に後付けで混入した actor 群を、 ECS Agent
-/// と区別する形式化。
+/// integration の専属担当)。
 ///
 /// 分類対象 (PR-3 で migrate 予定):
 /// - `notify` (= DistributedNotification bridge、 Repo scope)
@@ -124,13 +46,11 @@ pub trait Component: Any + Send + Sync + 'static {
 /// - `repo-bootstrap` (= repo startup bootstrap、 Repo scope)
 /// - `devices@machine` (= MIDI / external control、 machine scope)
 ///
-/// `Agent` 同様 `Any` super-trait で downcast 支援、 lifecycle method は PR-3 で各 Service の
-/// 現実に合わせて追加する。
+/// `Any` super-trait で downcast を支援する。
 pub trait Service: Any + Send + Sync + 'static {
     /// service 名 (例: `"notify"` / `"devices"`)。 mailbox address の actor 部分と一致する。
     ///
-    /// `Agent::actor_name()` と同じ命名規約 (= 既存 `Capability::name()` 衝突回避、 PR-2 で
-    /// rename された後)。
+    /// `name` ではなく `actor_name` なのは、既存 `Capability::name()` との衝突回避のため。
     fn actor_name(&self) -> &str;
 
     /// service の lifecycle / address scope。 多くは `Repo`、 `devices` のみ `Daemon`。
@@ -166,24 +86,6 @@ pub trait SpawnableService: Service {
 mod tests {
     use super::*;
 
-    /// test fixture: minimal `Agent` impl (= name / scope / Any のみ)
-    struct FixtureComponent {
-        name: &'static str,
-        scope: LayerScope,
-    }
-
-    impl Component for FixtureComponent {
-        fn actor_name(&self) -> &str {
-            self.name
-        }
-        fn layer_scope(&self) -> LayerScope {
-            self.scope
-        }
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-    }
-
     /// test fixture: minimal `Service` impl
     struct FixtureService {
         name: &'static str,
@@ -203,16 +105,6 @@ mod tests {
     }
 
     #[test]
-    fn stand_trait_can_be_implemented() {
-        let s = FixtureComponent {
-            name: "agent",
-            scope: LayerScope::Repo,
-        };
-        assert_eq!(s.actor_name(), "agent");
-        assert_eq!(s.layer_scope(), LayerScope::Repo);
-    }
-
-    #[test]
     fn service_trait_can_be_implemented() {
         let s = FixtureService {
             name: "notify",
@@ -220,18 +112,6 @@ mod tests {
         };
         assert_eq!(s.actor_name(), "notify");
         assert_eq!(s.layer_scope(), LayerScope::Repo);
-    }
-
-    #[test]
-    fn stand_supports_downcast_via_any() {
-        // Box<dyn Component> から `as_any()` 経由で specific 型に downcast できる事を確認
-        let boxed: Box<dyn Component> = Box::new(FixtureComponent {
-            name: "protocol",
-            scope: LayerScope::Repo,
-        });
-        let downcast = boxed.as_any().downcast_ref::<FixtureComponent>();
-        assert!(downcast.is_some(), "FixtureComponent への downcast は成立");
-        assert_eq!(downcast.unwrap().name, "protocol");
     }
 
     #[test]
@@ -259,60 +139,6 @@ mod tests {
         let scope = LayerScope::Repo;
         let copy = scope;
         assert_eq!(scope, copy);
-    }
-
-    #[test]
-    fn stand_and_service_can_coexist_for_same_layer() {
-        // 同じ LayerScope::Repo に Agent (agent) と Service (notify) が共存できる事
-        let agent: Box<dyn Component> = Box::new(FixtureComponent {
-            name: "agent",
-            scope: LayerScope::Repo,
-        });
-        let service: Box<dyn Service> = Box::new(FixtureService {
-            name: "notify",
-            scope: LayerScope::Repo,
-        });
-        assert_eq!(agent.layer_scope(), service.layer_scope());
-        assert_ne!(agent.actor_name(), service.actor_name());
-    }
-
-    #[test]
-    fn n_distinct_stands_coexist_in_collection() {
-        // PR-2 invariant (PR-δ-3 同型): 異なる name / scope の N 個 Agent impl が同じ
-        // Vec<Box<dyn Component>> で共存できる事 (= PR-4 supervisor 統一の foundation)。
-        // 実 impl (旧 AgentCapability / ProtocolCapability、2026-09 撤去) を fixture で代理、 actor_name と
-        // layer_scope の組合わせで supervisor が dispatch / filter できる pattern を検証。
-        let agents: Vec<Box<dyn Component>> = vec![
-            Box::new(FixtureComponent {
-                name: "agent",
-                scope: LayerScope::Repo,
-            }),
-            Box::new(FixtureComponent {
-                name: "protocol",
-                scope: LayerScope::Repo,
-            }),
-            Box::new(FixtureComponent {
-                name: "devices",
-                scope: LayerScope::Machine,
-            }),
-        ];
-        assert_eq!(agents.len(), 3);
-
-        // name が distinct で取り出せる
-        let names: Vec<&str> = agents.iter().map(|s| s.actor_name()).collect();
-        assert_eq!(names, vec!["agent", "protocol", "devices"]);
-
-        // layer_scope で filter できる (= PR-4 supervisor が scope 別に dispatch する pattern)
-        let repo_count = agents
-            .iter()
-            .filter(|s| s.layer_scope() == LayerScope::Repo)
-            .count();
-        let machine_count = agents
-            .iter()
-            .filter(|s| s.layer_scope() == LayerScope::Machine)
-            .count();
-        assert_eq!(repo_count, 2, "Repo scope の Agent は 2 個");
-        assert_eq!(machine_count, 1, "machine scope の Agent は 1 個");
     }
 
     #[test]

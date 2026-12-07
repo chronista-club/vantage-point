@@ -12,7 +12,7 @@
 //! - **user の「好み」（既定 agent × model / theme / アイドル時間 / ログ詳細度）は
 //!   settings.kdl** — daemon が所有して書く（doc 59 §3）。config.kdl とはキーを重複させない。
 //! - registered repos は repos.kdl が SSOT (VP-188)。 config.kdl には出さない。
-//! - kebab-case のキー名 (`default-port` 等) を採用。
+//! - kebab-case のキー名 (`claude-cli-path` 等) を採用。
 //!
 //! ## persistence restructure: XDG Base Directory 準拠 (全 OS 統一)
 //!
@@ -45,9 +45,7 @@ use std::path::PathBuf;
 // `vp-paths` crate に一本化し、 vantage-point と vp-app の双方がそれに依存
 // する (循環なし、 重量 dep を vp-app に持ち込まない)。 zone 表・migration
 // 仕様は `vp_paths` の module doc が canonical。
-pub use vp_paths::{
-    migrate_legacy_paths, vp_config_dir, vp_data_dir, vp_log_dir, vp_sessions_dir, vp_state_dir,
-};
+pub use vp_paths::{migrate_legacy_paths, vp_config_dir, vp_data_dir, vp_log_dir, vp_state_dir};
 
 /// Config directory for vp。
 ///
@@ -63,11 +61,6 @@ pub fn data_dir() -> PathBuf {
     vp_data_dir()
 }
 
-/// Scripts directory for Lua scripts (= `vp_config_dir()/scripts/`)。
-pub fn scripts_dir() -> PathBuf {
-    vp_config_dir().join("scripts")
-}
-
 /// Config file path (`config_dir()/config.kdl` ── VP-189 で config.toml から移行)
 fn config_file_path() -> PathBuf {
     config_dir().join("config.kdl")
@@ -76,7 +69,7 @@ fn config_file_path() -> PathBuf {
 /// Vantage Process configuration
 ///
 /// config.kdl は document スタイルの KDL。 各 scalar 設定は document 直下の
-/// 単一引数 node (`default-port 33000` 等)、 section は子 node (`startup { ... }`)。
+/// 単一引数 node (`hub-addr "..."` 等)、 section は子 node (`startup { ... }`)。
 #[derive(Debug, Clone, Serialize, Deserialize, Default, KdlDeserialize)]
 #[kdl(document)]
 pub struct Config {
@@ -84,15 +77,6 @@ pub struct Config {
     #[serde(default)]
     #[kdl(child, name = "default-repo-dir", unwrap_arg)]
     pub default_repo_dir: Option<String>,
-
-    /// Default port for vp
-    ///
-    /// 注: KDL derive の field-level `default` は型の `Default` 固定 (u16 → 0)。
-    /// config.kdl に `default-port` node が無いと 0 になるため、 `Config::load()`
-    /// が 0 を検出して `default_port()` (33000) に補正する。
-    #[serde(default = "default_port")]
-    #[kdl(child, name = "default-port", unwrap_arg, default)]
-    pub default_port: u16,
 
     /// Claude CLIのフルパス（mise/asdf等のGUI非対応環境用）
     /// 例: "/Users/user/.local/share/mise/installs/node/22.21.1/bin/claude"
@@ -119,15 +103,6 @@ pub struct Config {
     #[kdl(skip)]
     pub repos: Vec<RepoConfig>,
 
-    /// Port layout overrides (optional、default は PortLayout::default())
-    ///
-    /// VP-189: port layout の上書きは advanced 機能で dogfood でも未使用のため、
-    /// config.kdl からは設定不可とした (`#[kdl(skip)]`)。 必要になった時点で
-    /// 専用機構を足す (= config.kdl は「ミニマムな global 設定」に保つ方針)。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[kdl(skip)]
-    pub ports: Option<PortLayoutOverrides>,
-
     /// repo startup behavior — Sub spawn の concurrency 制限等 (I-b、 2026-04-30)
     #[serde(default)]
     #[kdl(child, default)]
@@ -147,7 +122,7 @@ pub struct StartupConfig {
     /// 同時 Lane spawn 数の上限 (= LaneSpawnActor 内部 `Semaphore::new(N)`)。
     /// default 1 = sequential。
     ///
-    /// 注: `default-port` と同様、 KDL field-level `default` は u32 → 0 になる。
+    /// 注: KDL field-level `default` は型の `Default` 固定（u32 → 0）になる。
     /// `Config::load()` が 0 を検出して 1 に補正する。
     #[serde(default = "default_max_concurrent_lane_spawn")]
     #[kdl(child, name = "max-concurrent-lane-spawn", unwrap_arg, default)]
@@ -166,23 +141,6 @@ fn default_max_concurrent_lane_spawn() -> u32 {
     1
 }
 
-/// PortLayout の config 上書き (全 field optional、未指定は default)
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
-pub struct PortLayoutOverrides {
-    pub daemon_port: Option<u16>,
-    pub repo_slot_base: Option<u16>,
-    pub repo_slot_size: Option<u16>,
-    pub max_repos: Option<u16>,
-    pub lane_base_offset: Option<u16>,
-    pub lane_size: Option<u16>,
-    #[serde(default)]
-    pub roles: Option<std::collections::BTreeMap<String, u16>>,
-}
-
-fn default_port() -> u16 {
-    33000
-}
-
 /// Repo-specific configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoConfig {
@@ -190,15 +148,9 @@ pub struct RepoConfig {
     pub name: String,
     /// Repo directory path
     pub path: String,
-    /// Preferred port for this repo (optional)
-    pub port: Option<u16>,
     /// repo 自動起動の有効/無効（デフォルト: true）
     #[serde(default = "default_enabled")]
     pub enabled: bool,
-    /// Port slot (VP Port Management Phase 1, deterministic layout 用)
-    /// 永続 assign: 一度割り当てたら repo の port は常にこの slot から計算
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slot: Option<u16>,
 }
 
 fn default_enabled() -> bool {
@@ -242,11 +194,8 @@ impl Config {
                 .map(|e| RepoConfig {
                     name: e.name.clone(),
                     path: e.path.clone(),
-                    // port は port_layout が slot から deterministic に計算する。
-                    // enabled / slot は repos.kdl の値 (= repos.kdl が SSOT)。
-                    port: None,
+                    // enabled は repos.kdl の値 (= repos.kdl が SSOT)。
                     enabled: e.is_enabled(),
-                    slot: e.slot,
                 })
                 .collect();
         }
@@ -257,13 +206,9 @@ impl Config {
     /// KDL field-level `default` の限界 (型 `Default` 固定 = 0) を補正する。
     ///
     /// club-kdl の `#[kdl(..., default)]` は node 不在時に **型の `Default`** を使う。
-    /// `default_port: u16` / `max_concurrent_lane_spawn: u32` は本来 33000 / 1 が
-    /// default だが、 KDL parse 直後は 0 になる。 `Config::load()` が KDL parse 後に
-    /// 本メソッドで 0 を検出して意味のある値に補正する。
+    /// `max_concurrent_lane_spawn: u32` は本来 1 が default だが、 KDL parse 直後は 0 になる。
+    /// `Config::load()` が KDL parse 後に本メソッドで 0 を検出して意味のある値に補正する。
     fn apply_load_defaults(&mut self) {
-        if self.default_port == 0 {
-            self.default_port = default_port();
-        }
         if self.startup.max_concurrent_lane_spawn == 0 {
             self.startup.max_concurrent_lane_spawn = default_max_concurrent_lane_spawn();
         }
@@ -271,8 +216,7 @@ impl Config {
 
     /// `config.repos` を repos.kdl に書き出す (VP-188)。
     ///
-    /// VP-165 の slot 永続化 (= `resolve::port_for_repo` の `ensure_slot`)
-    /// 等、 `config.repos` を mutate した後に呼ぶ。 repos の SSOT は
+    /// `config.repos` を mutate した後に呼ぶ。 repos の SSOT は
     /// repos.kdl なので、 `Config::save()` (config.toml) ではなく本 helper を使う。
     pub fn persist_repos_kdl(&self) -> Result<()> {
         let pf = crate::repos_file::ReposFile {
@@ -283,7 +227,6 @@ impl Config {
                     name: p.name.clone(),
                     path: p.path.clone(),
                     enabled: if p.enabled { None } else { Some(false) },
-                    slot: p.slot,
                 })
                 .collect(),
         };
@@ -333,39 +276,6 @@ impl Config {
             let normalized = Self::normalize_path(std::path::Path::new(&p.path));
             normalized == resolved_dir
         })
-    }
-
-    // =========================================================================
-    // VP Port Management — Phase 1 (memory mem_1CaKCbNE24KTQDuf9x4Eim)
-    // =========================================================================
-
-    /// 実効 PortLayout (default + config overrides)
-    pub fn port_layout(&self) -> crate::port_layout::PortLayout {
-        let mut layout = crate::port_layout::PortLayout::default();
-        if let Some(ov) = &self.ports {
-            if let Some(v) = ov.daemon_port {
-                layout.daemon_port = v;
-            }
-            if let Some(v) = ov.repo_slot_base {
-                layout.repo_slot_base = v;
-            }
-            if let Some(v) = ov.repo_slot_size {
-                layout.repo_slot_size = v;
-            }
-            if let Some(v) = ov.max_repos {
-                layout.max_repos = v;
-            }
-            if let Some(v) = ov.lane_base_offset {
-                layout.lane_base_offset = v;
-            }
-            if let Some(v) = ov.lane_size {
-                layout.lane_size = v;
-            }
-            if let Some(r) = &ov.roles {
-                layout.roles = r.clone();
-            }
-        }
-        layout
     }
 
     /// パスを正規化（相対パス→絶対パス変換）
@@ -469,7 +379,6 @@ mod tests {
     fn test_full_config_kdl_parses() {
         let kdl = r#"
 default-repo-dir "/home/user/repos/main"
-default-port 33001
 claude-cli-path "/opt/claude/bin/claude"
 default-agent "claude"
 hub-addr "hub.chronista.club:12879"
@@ -482,7 +391,6 @@ startup {
             config.default_repo_dir.as_deref(),
             Some("/home/user/repos/main")
         );
-        assert_eq!(config.default_port, 33001);
         assert_eq!(
             config.claude_cli_path.as_deref(),
             Some("/opt/claude/bin/claude")
@@ -541,8 +449,6 @@ startup {
         assert!(config.default_repo_dir.is_none());
         // hub-addr node 不在 → None (= federation off、 machine-local 動作)
         assert!(config.hub_addr.is_none());
-        // default-port node 不在 → KDL field default は 0 (load の post-process で 33000)
-        assert_eq!(config.default_port, 0);
     }
 
     /// VP-189: section を 1 つも持たない空 config.kdl でも parse できる
@@ -557,14 +463,12 @@ startup {
     #[test]
     fn test_apply_load_defaults_corrects_zero_values() {
         let mut config = Config {
-            default_port: 0,
             startup: StartupConfig {
                 max_concurrent_lane_spawn: 0,
             },
             ..Config::default()
         };
         config.apply_load_defaults();
-        assert_eq!(config.default_port, 33000);
         assert_eq!(config.startup.max_concurrent_lane_spawn, 1);
     }
 
@@ -575,6 +479,8 @@ startup {
     /// **黙って無視されて読める**（`Config::load` はパース失敗を Err にするので、
     /// ここが壊れると起動そのものが止まる）。
     ///
+    /// `default-port`（旧 33000 番台 slot の起点、slim Step 3 で撤去）も同じ扱い。
+    ///
     /// 裏返すと config.kdl の typo も静かに無視される（= 設定したのに効かない）。
     /// その代わり settings.kdl 側は `settings/set` が未知 key をエラーで返す。
     #[test]
@@ -583,6 +489,7 @@ startup {
 hub-addr "hub.chronista.club:12879"
 default-agent "codex"
 default-lane-model "claude-opus-5"
+default-port 33001
 "#;
         let config: Config = club_kdl::from_str(kdl).expect("旧キー入りでも parse できる");
         assert_eq!(config.hub_addr.as_deref(), Some("hub.chronista.club:12879"));
@@ -592,14 +499,12 @@ default-lane-model "claude-opus-5"
     #[test]
     fn test_apply_load_defaults_preserves_explicit_values() {
         let mut config = Config {
-            default_port: 33005,
             startup: StartupConfig {
                 max_concurrent_lane_spawn: 4,
             },
             ..Config::default()
         };
         config.apply_load_defaults();
-        assert_eq!(config.default_port, 33005);
         assert_eq!(config.startup.max_concurrent_lane_spawn, 4);
     }
 }

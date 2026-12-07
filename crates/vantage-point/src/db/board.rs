@@ -26,46 +26,6 @@ impl VpDb {
     // Pane Contents CRUD（Canvas ペイン状態の永続化）
     // =========================================================================
 
-    /// ペイン状態を保存（UPSERT: repo_path + pane_id で一意）
-    pub async fn upsert_pane_content(
-        &self,
-        repo_path: &str,
-        pane_id: &str,
-        content_type: &str,
-        content: &str,
-        title: Option<&str>,
-    ) -> Result<()> {
-        // lane_name='' (= main sentinel) の row として upsert。 新 schema (lane_name/stack/ui_state) は
-        // ON DUPLICATE KEY UPDATE 句で **触らない** — 旧 caller (= 純粋な content / title 更新)
-        // が board Canvas Stack の stack / ui_state を巻き戻さないようにする。
-        self.db
-            .query(
-                "INSERT INTO pane_contents {
-                    repo_path: $repo_path,
-                    pane_id: $pane_id,
-                    lane_name: '',
-                    content_type: $content_type,
-                    content: $content,
-                    title: $title,
-                    updated_at: time::now()
-                } ON DUPLICATE KEY UPDATE
-                    content_type = $input.content_type,
-                    content = $input.content,
-                    title = $input.title,
-                    updated_at = time::now()",
-            )
-            .bind(("repo_path", repo_path.to_string()))
-            .bind(("pane_id", pane_id.to_string()))
-            .bind(("content_type", content_type.to_string()))
-            .bind(("content", content.to_string()))
-            .bind(("title", title.map(|s| s.to_string())))
-            .await
-            .map_err(|e| anyhow::anyhow!("pane_content upsert 失敗: {}", e))?
-            .check()
-            .map_err(|e| anyhow::anyhow!("pane_content upsert エラー: {}", e))?;
-        Ok(())
-    }
-
     /// board Canvas Stack Model の lane scope な永続状態を upsert する (= doc 19 + pp-content-persist)。
     ///
     /// - `lane_name`: None なら main (= 内部で `''` sentinel)、 Some(name) なら sub。 UNIQUE INDEX は
@@ -457,83 +417,32 @@ mod tests {
     // Pane Contents CRUD テスト
     // =========================================================================
 
-    /// 基本的な INSERT → SELECT フロー
-    #[tokio::test]
-    async fn test_pane_contents_basic_crud() {
-        let db = make_test_db().await;
-
-        db.upsert_pane_content(
-            "/repos/vp",
-            "pane-1",
-            "markdown",
-            r##"{"Markdown":"# Hello"}"##,
-            Some("テストペイン"),
-        )
-        .await
-        .unwrap();
-
-        let panes = db.list_pane_contents("/repos/vp").await.unwrap();
-        assert_eq!(panes.len(), 1);
-        assert_eq!(panes[0]["pane_id"], "pane-1");
-        assert_eq!(panes[0]["content_type"], "markdown");
-        assert_eq!(panes[0]["content"], r##"{"Markdown":"# Hello"}"##);
-        assert_eq!(panes[0]["title"], "テストペイン");
-    }
-
-    /// 同一 (repo_path, pane_id) で再度 upsert → content が更新される（UPSERT 冪等性）
-    #[tokio::test]
-    async fn test_pane_contents_upsert_updates_content() {
-        let db = make_test_db().await;
-
-        db.upsert_pane_content(
-            "/repos/vp",
-            "pane-1",
-            "markdown",
-            r#"{"Markdown":"初回内容"}"#,
-            Some("初回タイトル"),
-        )
-        .await
-        .unwrap();
-
-        // 同じ pane_id で異なる content
-        db.upsert_pane_content(
-            "/repos/vp",
-            "pane-1",
-            "html",
-            r#"{"Html":"<h1>更新後</h1>"}"#,
-            Some("更新後タイトル"),
-        )
-        .await
-        .unwrap();
-
-        let panes = db.list_pane_contents("/repos/vp").await.unwrap();
-        // レコード数は1のまま（UPSERT）
-        assert_eq!(panes.len(), 1);
-        assert_eq!(panes[0]["content_type"], "html");
-        assert_eq!(panes[0]["content"], r#"{"Html":"<h1>更新後</h1>"}"#);
-        assert_eq!(panes[0]["title"], "更新後タイトル");
-    }
-
     /// 異なる repo_path のペインは list_pane_contents で見えない（repo分離）
     #[tokio::test]
     async fn test_pane_contents_repo_isolation() {
         let db = make_test_db().await;
 
-        db.upsert_pane_content(
+        db.upsert_board_state(
             "/repos/vp",
+            None,
             "pane-1",
             "markdown",
             r#"{"Markdown":"VP の内容"}"#,
+            None,
+            None,
             None,
         )
         .await
         .unwrap();
 
-        db.upsert_pane_content(
+        db.upsert_board_state(
             "/repos/creo",
+            None,
             "pane-1",
             "markdown",
             r#"{"Markdown":"Creo の内容"}"#,
+            None,
+            None,
             None,
         )
         .await
@@ -555,10 +464,10 @@ mod tests {
     async fn test_pane_contents_clear_isolates_repos() {
         let db = make_test_db().await;
 
-        db.upsert_pane_content("/repos/vp", "pane-1", "log", r#"{"Log":[]}"#, None)
+        db.upsert_board_state("/repos/vp", None, "pane-1", "log", "", None, None, None)
             .await
             .unwrap();
-        db.upsert_pane_content("/repos/creo", "pane-2", "log", r#"{"Log":[]}"#, None)
+        db.upsert_board_state("/repos/creo", None, "pane-2", "log", "", None, None, None)
             .await
             .unwrap();
 
@@ -692,48 +601,6 @@ mod tests {
         // 1 record だけ (UPSERT 冪等)
         let all = db.list_pane_contents("/repos/vp").await.unwrap();
         assert_eq!(all.len(), 1);
-    }
-
-    /// 旧 caller (upsert_pane_content) は lane_name=None で row を作る。 stack/ui_state を巻き戻さない。
-    #[tokio::test]
-    async fn test_board_state_legacy_upsert_keeps_stack() {
-        let db = make_test_db().await;
-        let stack = serde_json::json!({
-            "items": [{"id":"keep","content":"keep","contentType":"markdown","createdAt":"2026-05-28T00:00:00Z"}],
-            "cursor": "keep",
-            "capacity": 10
-        });
-
-        // 新 API で stack を先に保存
-        db.upsert_board_state(
-            "/repos/vp",
-            None,
-            "board",
-            "markdown",
-            "keep",
-            Some("t"),
-            Some(&stack),
-            None,
-        )
-        .await
-        .unwrap();
-
-        // 旧 API (content / title だけ更新)。 stack は触らないことを期待
-        db.upsert_pane_content("/repos/vp", "board", "markdown", "updated", Some("t2"))
-            .await
-            .unwrap();
-
-        let rec = db
-            .load_board_state("/repos/vp", None, "board")
-            .await
-            .unwrap()
-            .expect("record 不在");
-        assert_eq!(rec["content"], "updated", "content は旧 API で更新される");
-        assert_eq!(rec["title"], "t2");
-        assert_eq!(
-            rec["stack"]["cursor"], "keep",
-            "stack は旧 API で巻き戻されてはいけない"
-        );
     }
 
     /// load_board_state: 不在の (repo_path, lane_name, pane_id) は Ok(None)
@@ -960,29 +827,5 @@ mod tests {
         assert_eq!(proj["stack"]["items"][0]["id"], "P");
         // lane/proj は別 row
         assert_eq!(db.list_pane_contents("/repos/vp").await.unwrap().len(), 2);
-    }
-
-    /// title が None → NULL で保存・復元できる
-    #[tokio::test]
-    async fn test_pane_contents_title_null() {
-        let db = make_test_db().await;
-
-        db.upsert_pane_content(
-            "/repos/vp",
-            "pane-notitle",
-            "url",
-            r#"{"Url":"https://example.com"}"#,
-            None,
-        )
-        .await
-        .unwrap();
-
-        let panes = db.list_pane_contents("/repos/vp").await.unwrap();
-        assert_eq!(panes.len(), 1);
-        assert!(
-            panes[0]["title"].is_null(),
-            "title が NULL でない: {:?}",
-            panes[0]["title"]
-        );
     }
 }

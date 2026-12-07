@@ -82,7 +82,7 @@ async fn peer_at(addr: &str) -> Peer {
 }
 
 fn client(peer: &Peer) -> VantageMcp {
-    let mut mcp = VantageMcp::new(0, "/test/no-resend".into());
+    let mut mcp = VantageMcp::new("/test/no-resend".into());
     mcp.test_quic_addr = Some(peer.handle.local_addr().to_string());
     mcp
 }
@@ -418,7 +418,7 @@ async fn first_call_after_abrupt_restart(link: bool) {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     for gap in [Duration::ZERO, Duration::from_millis(500)] {
         let (old, addr) = abrupt_server("[::1]:0").await;
-        let mut mcp = VantageMcp::new(0, "/test/abrupt".into());
+        let mut mcp = VantageMcp::new("/test/abrupt".into());
         mcp.test_quic_addr = Some(addr.clone());
         call(&mcp, link, "ok").await.unwrap();
         drop(old);
@@ -507,7 +507,7 @@ async fn unavailable_peer_preparation_is_bounded() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // UDP port は確保するが QUIC handshake には応じない。
     let blackhole = std::net::UdpSocket::bind("[::1]:0").unwrap();
-    let mut mcp = VantageMcp::new(0, "/test".into());
+    let mut mcp = VantageMcp::new("/test".into());
     mcp.test_quic_addr = Some(blackhole.local_addr().unwrap().to_string());
     let started = std::time::Instant::now();
     let error = tokio::time::timeout(Duration::from_secs(3), call(&mcp, false, "ok"))

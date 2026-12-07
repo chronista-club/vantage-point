@@ -44,10 +44,9 @@ pub struct RepoEntry {
     /// `enabled=#false` の時だけ repos.kdl に明記される想定。
     #[kdl(property)]
     pub enabled: Option<bool>,
-    /// Port slot (VP-165: deterministic port layout)。 一度割り当てたら永続。
-    /// 未割当の repo は省略 (= `None`)。
-    #[kdl(property)]
-    pub slot: Option<u16>,
+    // 旧 `slot`（VP-165 の port slot）は fold-in で repo が portless になり読み手ゼロのため撤去。
+    // 既存 repos.kdl に残った `slot=N` は読み込み時に無視される
+    // （`reads_repos_kdl_written_by_club_kdl_012` が固定）。次の保存で消える。
 }
 
 impl RepoEntry {
@@ -283,13 +282,11 @@ mod tests {
                     name: "vantage-point".to_string(),
                     path: r"\\?\C:\Users\mito\repos\vantage-point".to_string(),
                     enabled: None,
-                    slot: Some(1),
                 },
                 RepoEntry {
                     name: "on-share".to_string(),
                     path: r"\\?\UNC\server\share\proj".to_string(),
                     enabled: None,
-                    slot: None,
                 },
             ],
         };
@@ -306,7 +303,6 @@ mod tests {
                 name: "vp".to_string(),
                 path: "/Users/makoto/repos/vp".to_string(),
                 enabled: None,
-                slot: None,
             }],
         };
         assert!(!clean.strip_verbatim_paths());
@@ -316,7 +312,6 @@ mod tests {
                 name: "vp".to_string(),
                 path: r"\\?\C:\vp".to_string(),
                 enabled: None,
-                slot: None,
             }],
         };
         assert!(dirty.strip_verbatim_paths());
@@ -332,13 +327,11 @@ mod tests {
                     name: "vantage-point".to_string(),
                     path: "/Users/makoto/repos/vantage-point".to_string(),
                     enabled: None,
-                    slot: Some(2),
                 },
                 RepoEntry {
                     name: "creo-memories".to_string(),
                     path: "/Users/makoto/repos/creo-memories".to_string(),
                     enabled: Some(false),
-                    slot: None,
                 },
             ],
         };
@@ -352,9 +345,6 @@ mod tests {
         // enabled: 省略 → is_enabled() = true、 明示 false は保持
         assert!(back.repos[0].is_enabled());
         assert!(!back.repos[1].is_enabled());
-        // slot: VP-165 port layout、 round-trip で保持されること
-        assert_eq!(back.repos[0].slot, Some(2));
-        assert_eq!(back.repos[1].slot, None);
     }
 
     /// 書式の互換で比べる 3 entry（引用符・バックスラッシュ・非 ASCII・タブ・`enabled` の有無を含む）。
@@ -365,19 +355,16 @@ mod tests {
                     name: "vantage-point".into(),
                     path: "/Users/makoto/repos/vantage-point".into(),
                     enabled: None,
-                    slot: Some(0),
                 },
                 RepoEntry {
                     name: "creo \"memories\"".into(),
                     path: r"C:\Users\mako\repos\creo".into(),
                     enabled: Some(false),
-                    slot: Some(3),
                 },
                 RepoEntry {
                     name: "日本語 repo".into(),
                     path: "/tmp/a b/tab\there".into(),
                     enabled: Some(true),
-                    slot: None,
                 },
             ],
         }
@@ -387,10 +374,7 @@ mod tests {
     fn assert_same_repos(got: &ReposFile, want: &ReposFile) {
         assert_eq!(got.repos.len(), want.repos.len());
         for (g, w) in got.repos.iter().zip(&want.repos) {
-            assert_eq!(
-                (&g.name, &g.path, g.enabled, g.slot),
-                (&w.name, &w.path, w.enabled, w.slot)
-            );
+            assert_eq!((&g.name, &g.path, g.enabled), (&w.name, &w.path, w.enabled));
         }
     }
 
@@ -407,7 +391,16 @@ mod tests {
         "repo name=\"日本語 repo\" path=\"/tmp/a b/tab\\there\" enabled=#true\n",
     );
 
+    /// 今の版が `compat_sample` を書き出した実物。0.12 版との差は撤去した `slot=N` が無いことだけ
+    /// （旧 binary は `slot` を `Option` で持つので、`slot` の無い file も読める）。
+    const WRITTEN_NOW: &str = concat!(
+        "repo name=vantage-point path=\"/Users/makoto/repos/vantage-point\"\n",
+        "repo name=\"creo \\\"memories\\\"\" path=\"C:\\\\Users\\\\mako\\\\repos\\\\creo\" enabled=#false\n",
+        "repo name=\"日本語 repo\" path=\"/tmp/a b/tab\\there\" enabled=#true\n",
+    );
+
     /// club-kdl 0.12 が書いた repos.kdl を今の版で読める（upgrade 直後の初回読み込み）。
+    /// 撤去済の `slot=N` property が残っていても parse エラーにならないこともここで固定する。
     #[test]
     fn reads_repos_kdl_written_by_club_kdl_012() {
         assert_same_repos(
@@ -416,12 +409,20 @@ mod tests {
         );
     }
 
-    /// 今の版が書く repos.kdl は 0.12 が書いたものと同じ = VP を 0.12 時代の版へ戻しても読める。
+    /// 今の版が書く repos.kdl は 0.12 の書式から `slot` を抜いたものと同じ = VP を 0.12 時代の版へ
+    /// 戻しても読める。
     ///
     /// ⚠️ club-kdl を上げてここが赤くなったら、新しい出力を旧版で読めるかを確かめてから更新すること。
     #[test]
     fn repos_kdl_output_matches_club_kdl_012() {
-        assert_eq!(compat_sample().to_kdl().unwrap(), WRITTEN_BY_CLUB_KDL_012);
+        assert_eq!(compat_sample().to_kdl().unwrap(), WRITTEN_NOW);
+        assert_eq!(
+            WRITTEN_NOW,
+            WRITTEN_BY_CLUB_KDL_012
+                .replace(" slot=0", "")
+                .replace(" slot=3", ""),
+            "0.12 版との差は slot の有無だけ"
+        );
     }
 
     /// 空 ReposFile の round-trip
@@ -442,19 +443,16 @@ mod tests {
                     name: "alive-a".into(),
                     path: "/repos/a".into(),
                     enabled: None,
-                    slot: Some(0),
                 },
                 RepoEntry {
                     name: "ghost".into(),
                     path: "/repos/gone".into(),
                     enabled: None,
-                    slot: Some(1),
                 },
                 RepoEntry {
                     name: "alive-b".into(),
                     path: "/repos/b".into(),
                     enabled: None,
-                    slot: None,
                 },
             ],
         };
@@ -475,7 +473,6 @@ mod tests {
                 name: "a".into(),
                 path: "/repos/a".into(),
                 enabled: None,
-                slot: None,
             }],
         };
         let removed = prune_ghosts_with(&mut pf, |_| true);

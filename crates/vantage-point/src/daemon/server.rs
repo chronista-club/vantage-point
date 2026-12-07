@@ -434,7 +434,7 @@ pub(crate) async fn registry_process_snapshot(
 /// ## doc 45 — control plane の唯一の入口
 ///
 /// 段 1 で `daemon/control_ops.rs`（旧 HTTP）にしか無かった操作をここへ出し
-/// （`repos/update` `repos/reload` `repos/sync` `repos/restart` `repos/pointview`
+/// （`repos/update` `repos/reload` `repos/sync` `repos/restart`
 /// `lanes/create` `lanes/set_active`、および `lanes/list` の filter/sort）、段 2 で CLI・
 /// 段 3 で vp-app を移設、**段 4 で HTTP route を撤去**した。repos CRUD / lifecycle / lanes を
 /// 触れる面は現在ここだけで、HTTP に残るのは `/api/health` `/api/shutdown` の 2 本のみ（§2）。
@@ -761,20 +761,6 @@ pub(crate) async fn handle_daemon_control(
             };
             let proc = cap.restart_process(name).await.map_err(|e| e.to_string())?;
             serde_json::to_value(&proc).map_err(|e| e.to_string())
-        }
-        // doc 45 段 1: HTTP `POST /api/daemon/processes/{name}/pointview` の Unison 版。
-        // repo の PointView を開く（未起動なら内部で start_process する）。
-        // restart と同じ理由で capability を clone してから await する。
-        "repos/pointview" => {
-            let name = payload["name"]
-                .as_str()
-                .ok_or_else(|| "name is required".to_string())?;
-            let cap = {
-                let guard = daemon_cap.read().await;
-                guard.clone()
-            };
-            cap.open_pointview(name).await.map_err(|e| e.to_string())?;
-            Ok(serde_json::json!({"status": "opened", "name": name}))
         }
         // 全 repo 横断の lane 一覧（read-only）。
         //
@@ -1440,7 +1426,7 @@ fn register_lane_demand(
 
 /// L0 SP-portless: repo 単位 channel 共通の subscribe handshake を待つ。
 ///
-/// lanes / gui / gui-ingest の client は接続後に
+/// lanes / gui の client は接続後に
 /// `request("subscribe", {repo_path})` を送る。 repo_path を path_key に正規化して返す。
 /// repo-proxy は最初の method request でも bind できる専用 handler に分離している。
 /// 接続断で `None`。
@@ -2205,66 +2191,6 @@ pub(crate) async fn register_daemon_channels(server: &ProtocolServer, state: &Ar
                                     }
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                            }
-                        }
-                        Ok(())
-                    }
-                }
-            })
-            .await;
-    }
-
-    // =========================================================================
-    // "gui-ingest" Channel（repo → daemon の GUI-bound content push 受け口。旧名 "canvas-ingest"）
-    // =========================================================================
-    // doc 44 P1 (fold-in) 以前は、各 repo の pusher (`discovery::spawn_daemon_uplink`) が
-    // board topic の RepoMessage をこの channel に push していた。fold-in 後は
-    // repo の TopicRouter を daemon が直接購読するため、この受け口に来る push は無い
-    // （`canvas_router_for` が repo 起動時に実 router へ差し替える）。channel 自体は
-    // 外部からの ingest 口として残置（doc 52 §6: 対の配信 channel は "gui"）。
-    //
-    // プロトコル: repo が open_channel("gui-ingest") → request("subscribe", {repo_path}) →
-    //   以降 send_event("pane", <RepoMessage JSON>) を流す。 daemon は route() するのみ (応答不要)。
-    {
-        let canvas_routers = state.canvas_routers.clone();
-        let control_channels = state.control_channels.clone();
-        server
-            .register_channel("gui-ingest", {
-                move |_ctx, stream| {
-                    let canvas_routers = canvas_routers.clone();
-                    let control_channels = control_channels.clone();
-                    async move {
-                        let channel = UnisonChannel::new(stream);
-                        let Some(path_key) = recv_subscribe_handshake(&channel).await else {
-                            return Ok(());
-                        };
-                        let router =
-                            canvas_router_for(&canvas_routers, &control_channels, &path_key).await;
-
-                        // repo から push される board RepoMessage を router に route。
-                        // event は method="pane"、 payload = RepoMessage JSON (repo の canvas
-                        // channel と同形)。
-                        loop {
-                            let msg = match channel.recv().await {
-                                Ok(m) => m,
-                                Err(_) => break, // repo 切断 (canvas pusher が backoff 再接続する)
-                            };
-                            if msg.msg_type != MessageType::Event || msg.method != "pane" {
-                                continue;
-                            }
-                            let value = match msg.payload_as_value() {
-                                Ok(v) => v,
-                                Err(_) => continue,
-                            };
-                            match serde_json::from_value::<crate::protocol::RepoMessage>(value) {
-                                Ok(pm) => router.route(pm).await,
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "canvas-ingest: RepoMessage decode 失敗 (key={}): {}",
-                                        path_key,
-                                        e
-                                    );
-                                }
                             }
                         }
                         Ok(())
@@ -3361,7 +3287,6 @@ mod tests {
         for (method, payload) in [
             ("repos/update", serde_json::json!({})),
             ("repos/restart", serde_json::json!({})),
-            ("repos/pointview", serde_json::json!({})),
             ("lanes/create", serde_json::json!({"path": "/tmp"})),
             ("lanes/set_active", serde_json::json!({"path": "/tmp"})),
         ] {

@@ -122,7 +122,6 @@ fn logging_child() {
     let role = configure_process(&command);
     vantage_point::cli::init_tracing(
         vantage_point::cli::parse_debug_env().unwrap_or_default(),
-        false,
         role,
     );
     tracing::error!(target: "vantage_point", "logging-error");

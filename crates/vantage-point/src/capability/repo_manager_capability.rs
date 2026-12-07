@@ -48,10 +48,6 @@ pub struct RepoInfo {
     /// repo 自動起動の有効/無効
     #[serde(default = "default_enabled")]
     pub enabled: bool,
-    /// Port slot (VP-165: deterministic port layout)。 一度割り当てたら永続。
-    /// VP-188: SSOT は repos.kdl。 capability は load/persist で round-trip するのみ。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slot: Option<u16>,
     /// active lane (presence、 Model Q): この repo の選択中 lane address。
     /// daemon-canonical。 `list_repos` で active_lanes map から enrich (構築時は None)。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -175,7 +171,6 @@ fn config_repos_to_entries(config: &Config) -> Vec<crate::repos_file::RepoEntry>
             name: p.name.clone(),
             path: p.path.clone(),
             enabled: if p.enabled { None } else { Some(false) },
-            slot: p.slot,
         })
         .collect()
 }
@@ -426,9 +421,8 @@ impl RepoManagerCapability {
                     name: e.name.clone(),
                     path: PathBuf::from(path),
                     process_status: RepoStatus::Stopped,
-                    port: None, // port は動的割当 (port_layout が slot から計算)
+                    port: None, // repo は portless（doc 44 P1 fold-in）
                     enabled: e.is_enabled(),
-                    slot: e.slot,
                     active_lane: None, // list_repos で enrich
                 },
             );
@@ -592,7 +586,6 @@ impl RepoManagerCapability {
                         path: p.path.to_string_lossy().to_string(),
                         // enabled=true は省略 (= repos.kdl をミニマムに)、 false のみ明記
                         enabled: if p.enabled { None } else { Some(false) },
-                        slot: p.slot,
                     })
                 })
                 .collect()
@@ -687,8 +680,8 @@ impl RepoManagerCapability {
                 .collect();
 
             // add/update: repos.kdl の各 repo を in-memory に反映。
-            // PR-C: 既存 key も kdl 値で name/enabled/slot を更新 (CLI が kdl 経由で更新した
-            // slot 等を取り込む)。 running process の process_status / port は触らない (安全側)。
+            // PR-C: 既存 key も kdl 値で name/enabled を更新 (CLI が kdl 経由で更新した値を
+            // 取り込む)。 running process の process_status / port は触らない (安全側)。
             for repo in &config.repos {
                 let key = normalize_path_key(&PathBuf::from(&repo.path));
                 repos
@@ -696,15 +689,13 @@ impl RepoManagerCapability {
                     .and_modify(|p| {
                         p.name = repo.name.clone();
                         p.enabled = repo.enabled;
-                        p.slot = repo.slot;
                     })
                     .or_insert_with(|| RepoInfo {
                         name: repo.name.clone(),
                         path: repo.path.clone().into(),
                         process_status: RepoStatus::Stopped,
-                        port: repo.port,
+                        port: None,
                         enabled: repo.enabled,
-                        slot: repo.slot,
                         active_lane: None,
                     });
                 if !order.contains(&key) {
@@ -722,7 +713,7 @@ impl RepoManagerCapability {
 
         // PR-C: vpdb=Some なら DB に同期する。 reload は kdl→in-memory→DB の向きで、
         // running 保護後の in-memory を書くので、 古い kdl で DB を盲目上書きせず取りこぼしも防ぐ。
-        // (= CLI が kdl 経由で更新した slot 等を db/machine に焼く合流点)
+        // (= CLI が kdl 経由で更新した値を db/machine に焼く合流点)
         if self.vpdb.is_some()
             && let Err(e) = self.persist_repos().await
         {
@@ -756,7 +747,6 @@ impl RepoManagerCapability {
             process_status: RepoStatus::Stopped,
             port: None,
             enabled: true,
-            slot: None, // 新規 repo は slot 未割当 (= repo 初回起動時に resolve が割当)
             active_lane: None,
         };
 
@@ -1246,21 +1236,6 @@ impl RepoManagerCapability {
         // 起動成功 = Connected で確定する（旧: registry handler の register→Connected）。
         self.set_presence(&key, RepoPresenceState::Connected).await;
 
-        // DB に書き込み（正規化パスで保存、 pid/port は registry entry の真実を使う）
-        if let Some(ref db) = self.vpdb
-            && let Err(e) = db
-                .upsert_process(
-                    &key,
-                    repo_name,
-                    running_process.port,
-                    running_process.pid,
-                    "running",
-                )
-                .await
-        {
-            tracing::warn!("DB process 登録失敗: {}", e);
-        }
-
         // doc 44 P1 (fold-in): lifecycle event を broadcast する（旧 registry handler の
         // register→Add の後継）。`vp daemon processes --watch` と event log の process.up が
         // これを購読する。receiver 不在（購読者ゼロ）は Err になるが無害なので握り潰す。
@@ -1344,13 +1319,6 @@ impl RepoManagerCapability {
         self.set_presence(&key, RepoPresenceState::Unregistered)
             .await;
 
-        // DB から削除（正規化パスで削除）
-        if let Some(ref db) = self.vpdb
-            && let Err(e) = db.delete_process(&key).await
-        {
-            tracing::warn!("DB process 削除失敗: {}", e);
-        }
-
         // doc 44 P1 (fold-in): lifecycle Remove を broadcast（旧 unregister→Remove の後継）。
         if let Some(ref tx) = self.process_lifecycle_tx {
             let _ = tx.send(crate::daemon::protocol::ProcessLifecycleEvent::Remove {
@@ -1386,37 +1354,6 @@ impl RepoManagerCapability {
             }
         }
         self.start_process(repo_name).await
-    }
-
-    /// PointViewを開く
-    pub async fn open_pointview(&self, repo_name: &str) -> CapabilityResult<()> {
-        let key = self.resolve_key_by_name(repo_name).await;
-
-        // Processが起動していなければ起動
-        let running = if let Some(ref key) = key {
-            let procs = self.running_repos.read().await;
-            procs.get(key).cloned()
-        } else {
-            None
-        };
-
-        let running = match running {
-            Some(s) => s,
-            None => self.start_process(repo_name).await?,
-        };
-
-        // POST /api/canvas/open を送信（将来的にはWebSocketで）
-        let client = reqwest::Client::new();
-        let url = format!("http://[::1]:{}/api/canvas/open", running.port);
-
-        client
-            .post(&url)
-            .timeout(std::time::Duration::from_secs(5))
-            .send()
-            .await
-            .map_err(|e| CapabilityError::Other(format!("Failed to open PointView: {}", e)))?;
-
-        Ok(())
     }
 
     /// 起動時設定の復帰: daemon 起動時に `enabled` な repo の repo を自動起動する。
@@ -1527,7 +1464,7 @@ impl RepoManagerCapability {
         use notify::EventKind;
 
         // notify event は std::sync::mpsc 風 closure callback で来る。 async loop で処理する
-        // ため tokio mpsc に bridge (file_watcher.rs:379 と同型 pattern)。
+        // ため tokio mpsc に bridge する。
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<notify::Event>();
         let mut watcher =
             match notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| {
@@ -2233,7 +2170,6 @@ mod tests {
             process_status: RepoStatus::Stopped,
             port: Some(33005),
             enabled: true,
-            slot: None,
             active_lane: None,
         };
         let json = serde_json::to_string(&info).unwrap();
@@ -2246,7 +2182,6 @@ mod tests {
             process_status: RepoStatus::Stopped,
             port: None,
             enabled: true,
-            slot: None,
             active_lane: None,
         };
         let json_no_port = serde_json::to_string(&info_no_port).unwrap();
@@ -2268,7 +2203,6 @@ mod tests {
             process_status: RepoStatus::Stopped,
             port,
             enabled: true,
-            slot: None,
             active_lane: None,
         }
     }

@@ -194,8 +194,8 @@ vp now "<一行>"        # session の「今なにを」を GUI の now-line に
 # その他
 vp port                # deterministic port layout の計算・表示
 vp db init|path|status # embedded SurrealDB 管理
-vp auth me|login|logout  # Creo ID 認証
-vp pane / vp file      # ペイン操作 / ファイル監視
+vp auth login|logout|status  # Creo ID 認証（status は local の token 状態を見るだけ）
+vp pane show|clear|delete  # board に貼る / クリア / item 削除
 vp midi devices        # 機材ごとの所有者・使用設定（lnx-server の snapshot、JSON）。feature = "midi" のみ
 vp midi use <gear> on|off --revision N [--takeover]  # 機材ごとの使用権の切替（lnx の lease）
                        # ⚠️ **使用権の SSOT は lnx-server**。VP 独自の全体スイッチ（旧 `vp midi off|on`）と

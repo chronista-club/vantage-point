@@ -224,7 +224,7 @@ impl VantageMcp {
 
     /// R5: 現 repo の repo に Sub Lane を新規作成 (lane clone + PtySlot spawn)。
     ///
-    /// - cwd ベースで自動的に local repo を解決 (`self.process_url`)。
+    /// - cwd ベースで自動的に local repo を解決 (`self.repo_path`)。
     /// - branch 省略時は server 側で `wip/<name>` を導出（branch-step）。
     /// - 名前重複は HTTP 409 CONFLICT、 lane clone 失敗は 500 で返ってくる。
     #[tool(

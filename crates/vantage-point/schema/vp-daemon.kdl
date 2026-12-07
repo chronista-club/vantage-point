@@ -108,7 +108,7 @@ protocol "vp-daemon" version="0.5.0" {
     // 無意識に決めてしまうことを防ぐ）。
     //
     // doc 45 段 1（2026-07-22）: HTTP `/api/daemon/*` にしか無かった面を handler へ移設した
-    // （repos/update・repos/sync・repos/reload・repos/restart・repos/pointview・
+    // （repos/update・repos/sync・repos/reload・repos/restart・
     // lanes/create・lanes/set_active）。全て mutation なので上記方針どおり omission 側に置く。
     channel "daemon-control" from="client" lifetime="persistent" {
         request "hub/discover" description="chronista-hub registry に登録された daemon 一覧を返す federation discovery。daemon が credential 付きで hub の nodes.Discover を叩く（SSOT: hub と話すのは daemon のみ）。各 entry の connected (bool) は hub との常駐接続が今生きているかの liveness — false は registry に居るが relay は offline を返す (stale / 切断中)。hub addr 未設定（env CHRONISTA_HUB_ADDR / config.kdl hub-addr）ならエラーを返す。引数なし。" {

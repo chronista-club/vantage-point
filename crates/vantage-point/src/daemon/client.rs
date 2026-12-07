@@ -218,8 +218,6 @@ pub struct DaemonControlClient {
     /// processes 一覧のために別接続を張らずに済ませるための同居で、古い daemon で
     /// channel 不在なら `None`（呼び出し時に error 化）。
     registry_ch: Option<UnisonChannel>,
-    #[allow(dead_code)]
-    addr: String,
 }
 
 impl DaemonControlClient {
@@ -240,11 +238,7 @@ impl DaemonControlClient {
                     })?;
                     // registry は best-effort（古い daemon で不在なら None）。
                     let registry_ch = client.open_channel("registry").await.ok();
-                    return Ok(Self {
-                        ch,
-                        registry_ch,
-                        addr,
-                    });
+                    return Ok(Self { ch, registry_ch });
                 }
                 Err(_) if attempt < retries - 1 => {
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -406,13 +400,6 @@ impl DaemonControlClient {
     pub async fn repos_restart(&self, name: &str) -> Result<serde_json::Value> {
         self.call("repos/restart", serde_json::json!({ "name": name }))
             .await
-    }
-
-    /// repo の PointView を開く（未起動なら daemon 側が起動してから開く）。
-    pub async fn repos_pointview(&self, name: &str) -> Result<()> {
-        self.call("repos/pointview", serde_json::json!({ "name": name }))
-            .await?;
-        Ok(())
     }
 
     /// 全 repo 横断の lane 一覧（`vp ps` の LANES / STATUS 列の source）。

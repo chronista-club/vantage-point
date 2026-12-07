@@ -20,7 +20,6 @@ use super::topic_router::TopicRouter;
 use crate::capability::component_service::LayerScope;
 use crate::capability::{RepoManagerCapability, UpdateCapability};
 use crate::daemon::server::DaemonState;
-use crate::file_watcher::FileWatcherManager;
 
 /// daemon が持つ「repo path_key → lane 一覧」集約 view の共有参照。
 ///
@@ -216,10 +215,6 @@ pub(crate) async fn start_repo(
         repo_name: repo_name_for_remote.clone(),
         // 常駐 task の台帳（bridge は登録済、lane-spawn / publish / lifecycle monitor / sweep は構築後に追加）
         actor_registry: actor_registry.clone(),
-        file_watchers: Arc::new(tokio::sync::Mutex::new(FileWatcherManager::new())),
-        process_registry: Arc::new(tokio::sync::Mutex::new(
-            crate::repo::process_runner::ProcessRegistry::new(),
-        )),
         topic_router: topic_router.clone(),
         vpdb: vpdb.clone(),
         // Phase A4-2b: Lane scope の Agent pool — lead lane 1 つ pre-populate
@@ -539,7 +534,7 @@ async fn spawn_idle_engine_sweep(state: Arc<RepoState>, shutdown: CancellationTo
         .map_err(anyhow::Error::msg)
 }
 
-/// [`start_repo`] で起動した repo の後始末（runner 停止 → 常駐 task の回収 → file watcher 停止）。
+/// [`start_repo`] で起動した repo の後始末（常駐 task の回収）。
 ///
 /// shutdown_token の cancel（= spawn 済 task への「止まれ」）は本関数が先頭で保証する（冪等
 /// なので呼び手が先に cancel していてもよい）。その上で終了を確認し、token では止まらない
@@ -551,14 +546,6 @@ pub(crate) async fn shutdown_repo(state: &Arc<RepoState>) {
     // pane 状態は webview が board state ask（repo-proxy）で逐次 pane_contents に保存済 (旧 DISC
     // shutdown snapshot は退役)。 shutdown 時の明示保存は不要。
 
-    // 棚卸し 9-2 段階 3: runner（`vp process run` / ruby）の子プロセスを止め、終了まで確認する。
-    // fold-in 前は repo プロセスの終了が子を道連れにしていたが、repo が daemon 内の task に
-    // なった今は誰かが畳まないと子が生き残る（doc 63 §8 の既知の穴 ①）。
-    let stopped = super::process_runner::stop_all(&state.process_registry).await;
-    if stopped > 0 {
-        tracing::info!("repo stop: runner {stopped} 本を停止して終了を確認");
-    }
-
     // 棚卸し 9-2 段階 3（PR-S3b）: [`start_repo`] が registry に預けた常駐 task（TopicRouter
     // bridge / lane-spawn actor / lanes publish / lifecycle monitor / idle sweep）の終了を待つ。
     // これらは `state.clone()` や `lane_pool` の Arc を握っているので、待たずに返すと
@@ -566,9 +553,6 @@ pub(crate) async fn shutdown_repo(state: &Arc<RepoState>) {
     // 決まらない（doc 63 §9「順序依存が暗黙」）。受付も閉じるので、以後の spawn は Err。
     let tasks = crate::capability::actor_registry::stop_all(&state.actor_registry).await;
     tracing::info!("repo stop: 常駐 task {tasks} 本の終了を確認");
-
-    // ファイル監視を全停止
-    state.file_watchers.lock().await.stop_all();
 
     // (tmux decoupling PR2: lane は PtySlot の子 — 親が落ちれば完全に落ちる)
 }
@@ -584,7 +568,7 @@ pub(crate) async fn shutdown_repo(state: &Arc<RepoState>) {
 ///   「他が壊れている時に動いてほしい」probe で、Unison 層が wedge した時に診断手段ごと
 ///   失わないよう HTTP に置く。`.mise/tasks/app/swap`（Ruby）という **VP 外の消費者**もいて、
 ///   Unison client を持たせる理由がない。
-/// - `/api/update/*` — self-update（doc 45 §3 で「churn が低いので後回しでよい」と判断）。
+/// - `/api/update/check` — vp-app の更新確認（doc 45 §3 で「churn が低いので後回しでよい」と判断）。
 /// - `/link` — Editor Link の WebSocket（doc 86）。consumer がブラウザ（creo-ui site / vp-app の
 ///   webview）で Unison を話せないため HTTP 外殻に乗せる 2 つ目の例外。守りは `daemon::link::admit`
 ///   （loopback peer + Origin allowlist）で、upgrade の前に 403 で断る。新しい listener は作らない。
@@ -622,18 +606,9 @@ fn build_daemon_router(daemon_state: Arc<DaemonState>) -> Router {
         .route("/api/shutdown", post(health::shutdown_handler))
         // doc 86: Editor Link。peer address は serve 側の `into_make_service_with_connect_info` が載せる
         .route("/link", get(link::link_handler))
-        // Update API routes (vp CLI)
+        // Update API（vp-app の更新確認）。適用は `vp update` CLI が capability を直接呼ぶ。
+        // 旧 apply / rollback / restart / mac/* は呼び手ゼロで撤去（slim Step 3）。
         .route("/api/update/check", get(update::update_check))
-        .route("/api/update/apply", post(update::update_apply))
-        .route("/api/update/rollback", post(update::update_rollback))
-        .route("/api/update/restart", post(update::update_restart))
-        // Update API routes (VantagePoint.app)
-        .route("/api/update/mac/check", get(update::update_mac_check))
-        .route("/api/update/mac/apply", post(update::update_mac_apply))
-        .route(
-            "/api/update/mac/rollback",
-            post(update::update_mac_rollback),
-        )
         .layer(CorsLayer::permissive())
         .with_state(daemon_state)
 }
@@ -1208,104 +1183,6 @@ pub async fn run_daemon(port: u16) -> Result<()> {
         )
         .map_err(anyhow::Error::msg)?;
 
-    // LIVE SELECT → 通知ブリッジ（VP-21 Phase 4）
-    // processes テーブルの変更を検知して DistributedNotification に変換
-    // DB 切断でストリームが終了した場合は再接続ループで自律復帰する
-    if let Some(db) = vpdb.clone() {
-        let shutdown = shutdown_token.clone();
-        let task = async move {
-            use futures::StreamExt;
-            tracing::info!("LIVE SELECT processes ブリッジ起動");
-            // 再接続ループ: ストリームが切断されたら 5秒待って再サブスクライブ
-            'reconnect: loop {
-                if shutdown.is_cancelled() {
-                    break 'reconnect;
-                }
-
-                let stream = match db.live_processes().await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::warn!("LIVE SELECT 起動失敗（5秒後に再試行）: {}", e);
-                        tokio::select! {
-                            _ = shutdown.cancelled() => break 'reconnect,
-                            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
-                        }
-                        continue 'reconnect;
-                    }
-                };
-
-                let mut stream = std::pin::pin!(stream);
-                let mut error_count: u32 = 0;
-                loop {
-                    tokio::select! {
-                        _ = shutdown.cancelled() => {
-                            tracing::info!("LIVE SELECT ブリッジ: shutdown");
-                            break 'reconnect;
-                        }
-                        item = stream.next() => {
-                            match item {
-                                Some(Ok(notification)) => {
-                                    error_count = 0; // 成功時にリセット
-                                    let action = notification.action;
-                                    let data = &notification.data;
-                                    let port_val = data["port"].as_u64().unwrap_or(0) as u16;
-                                    let repo_name = data["repo_name"]
-                                        .as_str()
-                                        .unwrap_or("unknown");
-
-                                    let event = match action {
-                                        crate::db::Action::Create => "started",
-                                        crate::db::Action::Update => "updated",
-                                        crate::db::Action::Delete => "stopped",
-                                        _ => "changed",
-                                    };
-
-                                    tracing::info!(
-                                        "LIVE SELECT: {} '{}' (port={})",
-                                        event,
-                                        repo_name,
-                                        port_val
-                                    );
-                                }
-                                Some(Err(e)) => {
-                                    error_count += 1;
-                                    tracing::warn!("LIVE SELECT エラー ({}/5): {}", error_count, e);
-                                    // 連続 5 回エラーで再接続ループに移行
-                                    if error_count >= 5 {
-                                        tracing::warn!("LIVE SELECT 連続エラー → 再接続...");
-                                        tokio::select! {
-                                            _ = shutdown.cancelled() => break 'reconnect,
-                                            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
-                                        }
-                                        continue 'reconnect;
-                                    }
-                                }
-                                None => {
-                                    // ストリーム終了（DB 再起動など）— 再接続を試みる
-                                    tracing::warn!(
-                                        "LIVE SELECT ストリーム切断、5秒後に再接続..."
-                                    );
-                                    tokio::select! {
-                                        _ = shutdown.cancelled() => break 'reconnect,
-                                        _ = tokio::time::sleep(
-                                            std::time::Duration::from_secs(5)
-                                        ) => {}
-                                    }
-                                    continue 'reconnect;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        };
-        actor_registry
-            .write()
-            .await
-            .spawn_task("live-select-bridge", LayerScope::Machine, task)
-            .map_err(anyhow::Error::msg)?;
-    }
-
     // シグナルハンドラ: Unix は SIGTERM、Windows は Ctrl-C を代替イベントに
     let shutdown_for_signal = shutdown_token.clone();
     tokio::spawn(async move {
@@ -1873,72 +1750,45 @@ mod tests {
         }
     }
 
-    /// `/api/update/*` 7 route が **`DaemonState.update` を読んで**応答すること（9-2 PR-2a で
-    /// `assert_ne!(NOT_FOUND)` から実応答の固定へ強化）。
+    /// `/api/update/check` が **`DaemonState.update` を読んで**応答すること、および
+    /// 撤去した update route が 404 であること（slim Step 3 — 呼び手ゼロの 6 route を撤去）。
     ///
-    /// 2 層:
-    /// - **`update: None` の DaemonState** → 7 route 全部が 503 `Update capability not available`
-    ///   （guard の形。network に出る check / apply と、実際に再起動 script を spawn する
-    ///   restart はこの層でしか叩けない）
-    /// - **`update: Some` の DaemonState** → param 検証で 400 を返す 4 route が 400
-    ///   （PR-2a 時点では `RepoState.update` を `None` にして「載せ替わった」の証明にしていた。
-    ///   PR-2c で `RepoState` は router に渡らなくなった）。check / apply は `Some` だと GitHub API に出るので
-    ///   ここには入れない。restart は `Some` だと `restart_self` が本当に走るので入れない
+    /// `update: Some` の check は GitHub API に出るのでここでは叩かない（param 検証で止まる
+    /// `force=true` 無し current_version は `manual_update_check_requires_the_calling_app_version`）。
     #[tokio::test]
-    async fn daemon_router_keeps_update_routes() {
-        let all = [
-            ("/api/update/check", "GET"),
+    async fn daemon_router_keeps_update_check_only() {
+        // update 不在 → 503。`DaemonState::new()` は update: None
+        let without_update = build_daemon_router(std::sync::Arc::new(
+            crate::daemon::server::DaemonState::new(),
+        ));
+        let (status, body) = route_json(
+            without_update,
+            "/api/update/check",
+            "GET",
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                Some("Update capability not available")
+            ),
+            "GET /api/update/check: update 不在は 503"
+        );
+
+        for (uri, method) in [
             ("/api/update/apply", "POST"),
             ("/api/update/rollback", "POST"),
             ("/api/update/restart", "POST"),
             ("/api/update/mac/check", "GET"),
             ("/api/update/mac/apply", "POST"),
             ("/api/update/mac/rollback", "POST"),
-        ];
-
-        // 層 1: update 不在 → 503。`DaemonState::new()` は update: None
-        let without_update = build_daemon_router(std::sync::Arc::new(
-            crate::daemon::server::DaemonState::new(),
-        ));
-        for (uri, method) in all {
-            let (status, body) =
-                route_json(without_update.clone(), uri, method, serde_json::json!({})).await;
-            assert_eq!(
-                (status, body["error"].as_str()),
-                (
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    Some("Update capability not available")
-                ),
-                "{method} {uri}: update 不在は 503"
-            );
-        }
-
-        // 層 2: DaemonState.update が Some → param 検証まで進んで 400
-        let with_update = daemon_router().await;
-        for (uri, method, error) in [
-            ("/api/update/rollback", "POST", "backup_path is required"),
-            (
-                "/api/update/mac/check",
-                "GET",
-                "current_version query parameter is required",
-            ),
-            (
-                "/api/update/mac/apply",
-                "POST",
-                "current_version is required",
-            ),
-            (
-                "/api/update/mac/rollback",
-                "POST",
-                "backup_path is required",
-            ),
         ] {
-            let (status, body) =
-                route_json(with_update.clone(), uri, method, serde_json::json!({})).await;
             assert_eq!(
-                (status, body["error"].as_str()),
-                (axum::http::StatusCode::BAD_REQUEST, Some(error)),
-                "{method} {uri}: DaemonState.update を読んでいれば param 検証まで進む"
+                route_status(uri, method).await,
+                axum::http::StatusCode::NOT_FOUND,
+                "{method} {uri} は撤去済み（呼び手ゼロ）"
             );
         }
     }

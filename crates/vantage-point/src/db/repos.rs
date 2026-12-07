@@ -32,7 +32,6 @@ impl VpDb {
         path: &str,
         name: &str,
         enabled: Option<bool>,
-        slot: Option<u16>,
         ord: i64,
     ) -> Result<()> {
         self.db
@@ -41,18 +40,15 @@ impl VpDb {
                     path: $path,
                     name: $name,
                     enabled: $enabled,
-                    slot: $slot,
                     ord: $ord
                 } ON DUPLICATE KEY UPDATE
                     name = $input.name,
                     enabled = $input.enabled,
-                    slot = $input.slot,
                     ord = $input.ord",
             )
             .bind(("path", path.to_string()))
             .bind(("name", name.to_string()))
             .bind(("enabled", enabled))
-            .bind(("slot", slot.map(|s| s as i64)))
             .bind(("ord", ord))
             .await
             .map_err(|e| anyhow::anyhow!("repo upsert 失敗: {}", e))?
@@ -101,7 +97,6 @@ impl VpDb {
                     .unwrap_or_default()
                     .to_string(),
                 enabled: v.get("enabled").and_then(|x| x.as_bool()),
-                slot: v.get("slot").and_then(|x| x.as_u64()).map(|n| n as u16),
             })
             .collect())
     }
@@ -109,7 +104,7 @@ impl VpDb {
     /// RepoEntry 列を DB に import（出現順を ord に焼く、 PoC: 復旧用）。
     pub async fn import_repos(&self, entries: &[crate::repos_file::RepoEntry]) -> Result<()> {
         for (i, e) in entries.iter().enumerate() {
-            self.upsert_repo(&e.path, &e.name, e.enabled, e.slot, i as i64)
+            self.upsert_repo(&e.path, &e.name, e.enabled, i as i64)
                 .await?;
         }
         Ok(())

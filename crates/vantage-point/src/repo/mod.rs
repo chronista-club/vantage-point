@@ -36,8 +36,6 @@ pub(crate) mod hub;
 /// registry の SSOT は `crate::lane`（doc 61 §1、項目 9-1）
 pub(crate) mod lane;
 /// process ops — file watch / process runner / ruby の Unison method handler（doc 61）
-pub(crate) mod process_ops;
-pub mod process_runner;
 /// Repo scope の Agent pool (board / runner ほか — 現在は縮退済)
 pub(crate) mod repo_registry;
 pub(crate) mod retained;

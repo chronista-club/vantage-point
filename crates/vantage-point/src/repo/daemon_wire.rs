@@ -52,11 +52,9 @@ struct WireLink {
 /// repo 1 プロセス = daemon への wire 接続 1 本 (lazy connect、 切断検知で再接続)。
 static WIRE_LINK: Mutex<Option<Arc<WireLink>>> = Mutex::const_new(None);
 
-/// daemon の port を解決する (config override → default 32000)
+/// daemon の port を解決する（`VP_PROFILE` に従う既定値。brew=32000 / dev=32100）
 pub(crate) fn daemon_port() -> u16 {
-    crate::config::Config::load()
-        .map(|c| c.port_layout().daemon_port)
-        .unwrap_or(crate::cli::daemon_port())
+    crate::cli::daemon_port()
 }
 
 /// 生きた cache 接続を返すか、 無ければ接続して cache する。

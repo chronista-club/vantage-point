@@ -196,8 +196,7 @@ pub enum TracingRole {
 /// VP_LOG > RUST_LOG > VANTAGE_DEBUG (debug_mode) > settings.kdl > 既定。
 /// settings.kdl は daemon のみ参照し、既定は daemon が info、CLI が warn。
 /// 環境を書き換えないため、daemon 用の directive は子プロセスへ漏れない。
-/// `tui_mode` は alternate screen を守るため stderr の代わりにファイルへ出す。
-pub fn init_tracing(debug_mode: DebugMode, tui_mode: bool, role: TracingRole) {
+pub fn init_tracing(debug_mode: DebugMode, role: TracingRole) {
     // panic を log に載せる hook。 subscriber より先に install してよい (hook が発火するのは
     // 実行時 = subscriber 設置後)。 tokio task 内 panic が無言で機能を殺す既存問題への
     // 最小の対処 — cf. `crate::panic_hook` の module doc。
@@ -263,112 +262,12 @@ pub fn init_tracing(debug_mode: DebugMode, tui_mode: bool, role: TracingRole) {
         return;
     }
 
-    if tui_mode {
-        // TUI モード: ファイルに出力（stderr 汚染を防止）
-        if let Some(path) = crate::trace_log::log_file_path() {
-            let tracing_path = path.with_file_name("tracing.log");
-            match std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&tracing_path)
-            {
-                Ok(file) => {
-                    tracing_subscriber::fmt()
-                        .with_env_filter(env_filter)
-                        .with_target(false)
-                        .with_ansi(false)
-                        .with_writer(file)
-                        .init();
-                    return;
-                }
-                Err(e) => {
-                    eprintln!("[vp] tracing ログファイル作成失敗: {e}, stderr にフォールバック");
-                }
-            }
-        }
-    }
-
-    // 通常モード: stderr に出力
+    // 既定: stderr に出力
     tracing_subscriber::fmt()
         .with_env_filter(env_filter)
         .with_target(false)
         .with_writer(std::io::stderr)
         .init();
-}
-
-/// vpバイナリのパスを取得
-pub fn which_vp() -> Option<std::path::PathBuf> {
-    // 1. ~/.cargo/bin/vp
-    if let Some(home) = dirs::home_dir() {
-        let cargo_path = home.join(".cargo/bin/vp");
-        if cargo_path.exists() {
-            return Some(cargo_path);
-        }
-    }
-
-    // 2. /usr/local/bin/vp
-    let usr_local = std::path::PathBuf::from("/usr/local/bin/vp");
-    if usr_local.exists() {
-        return Some(usr_local);
-    }
-
-    // 3. PATH経由
-    if let Ok(output) = std::process::Command::new("which").arg("vp").output()
-        && output.status.success()
-    {
-        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !path.is_empty() {
-            return Some(std::path::PathBuf::from(path));
-        }
-    }
-
-    None
-}
-
-/// VantagePoint.app のパスを検索
-pub fn find_vantage_point_app() -> Option<std::path::PathBuf> {
-    // 1. /Applications
-    let system_app = std::path::PathBuf::from("/Applications/VantagePoint.app");
-    if system_app.exists() {
-        return Some(system_app);
-    }
-
-    // 2. ~/Applications
-    if let Some(home) = dirs::home_dir() {
-        let user_app = home.join("Applications/VantagePoint.app");
-        if user_app.exists() {
-            return Some(user_app);
-        }
-    }
-
-    // 3. Xcode DerivedData（Xcodeビルド優先）
-    if let Some(home) = dirs::home_dir() {
-        let derived_data = home.join("Library/Developer/Xcode/DerivedData");
-        if let Ok(entries) = derived_data.read_dir() {
-            for entry in entries.filter_map(|e| e.ok()) {
-                if entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("VantagePoint-")
-                {
-                    let app_path = entry.path().join("Build/Products/Debug/VantagePoint.app");
-                    if app_path.exists() {
-                        return Some(app_path);
-                    }
-                }
-            }
-        }
-    }
-
-    // 4. 開発リポジトリ（~/repos/vantage-point-mac/）
-    if let Some(home) = dirs::home_dir() {
-        let dev_repo_app = home.join("repos/vantage-point-mac/VantagePoint/VantagePoint.app");
-        if dev_repo_app.exists() {
-            return Some(dev_repo_app);
-        }
-    }
-
-    None
 }
 
 #[cfg(test)]

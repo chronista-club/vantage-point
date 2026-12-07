@@ -38,13 +38,12 @@ mod rpc;
 #[cfg(test)]
 mod no_resend_tests;
 
-/// Parameters for the restart tool
+/// Parameters for the restart tool（引数なし）。
+///
+/// 旧 `open_viewer` は読み手ゼロで撤去した。古い MCP client が `open_viewer` などの未知 key を
+/// 送ってきても serde は既定で無視するので、`deny_unknown_fields` は付けない（付けると弾く）。
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct RestartParams {
-    /// Whether to open WebView after restart (default: false for headless)
-    #[schemars(description = "Open WebView window after restart (default: false)")]
-    pub open_viewer: Option<bool>,
-}
+pub struct RestartParams {}
 
 // doc 52 §7: CanvasPane / parse_show_payload は list_canvas / read_pane（死んだ読み手）と共に撤去。
 // board モデル化（2026-07-15）で show は board 経路に intercept され、retained Show を broadcast
@@ -177,7 +176,7 @@ impl SelfLane {
     ///
     /// identity を「繋いだ repo の正規化」依存から「自分 (MCP)」へ移した SSOT。
     /// 旧実装は main が bare `"agent"` を送り、接続先 repo の repo で正規化していたため、
-    /// 誤 repo 接続 (`resolve_process_port` の 33000 fallback 等) で identity が化け、ack が宛先と
+    /// 誤 repo 接続 (旧 port 解決の 33000 fallback 等) で identity が化け、ack が宛先と
     /// mismatch して command 再 nudge が止まらないバグの根だった。中央 store が SSOT なので
     /// canonical を送れば接続先 repo は無関係になる (`normalize_agent_addr` は `agent@x` を
     /// 冪等で素通しするので後方互換も保たれる)。
@@ -220,18 +219,11 @@ fn detect_repo_local_sub(cwd: &std::path::Path) -> Option<(String, std::path::Pa
     None
 }
 
-/// Unison QUIC で Process と通信する。
+/// Unison QUIC で daemon（repo-proxy / link）と通信する。
 /// QUIC 接続は lazy に保持し、stream は call ごとに開く。
-/// Ruby / capture 等の未対応メソッドは HTTP フォールバック。
 pub struct VantageMcp {
     #[cfg(test)]
     test_quic_addr: Option<String>,
-    /// HTTP クライアント（QUIC 未対応の API 用フォールバック）
-    client: reqwest::Client,
-    /// Process の HTTP ベース URL
-    process_url: Arc<Mutex<String>>,
-    /// Process の HTTP ポート番号（QUIC = port + QUIC_PORT_OFFSET）
-    process_port: Arc<Mutex<u16>>,
     /// Unison "repo-proxy" の接続（stream は call ごと、canvas 操作も含む）
     process_connection: Arc<Mutex<rpc::ConnectionCache>>,
     /// Unison "link" の接続（doc 86、stream は call ごと）。repo-proxy の handshake は要らない
@@ -250,9 +242,6 @@ impl Clone for VantageMcp {
         Self {
             #[cfg(test)]
             test_quic_addr: self.test_quic_addr.clone(),
-            client: self.client.clone(),
-            process_url: self.process_url.clone(),
-            process_port: self.process_port.clone(),
             process_connection: self.process_connection.clone(),
             link_connection: self.link_connection.clone(),
             repo_path: self.repo_path.clone(),
@@ -269,13 +258,10 @@ impl Clone for VantageMcp {
 
 #[tool_router]
 impl VantageMcp {
-    pub fn new(process_port: u16, repo_path: String) -> Self {
+    pub fn new(repo_path: String) -> Self {
         Self {
             #[cfg(test)]
             test_quic_addr: None,
-            client: reqwest::Client::new(),
-            process_url: Arc::new(Mutex::new(format!("http://[::1]:{}", process_port))),
-            process_port: Arc::new(Mutex::new(process_port)),
             process_connection: Arc::new(Mutex::new(rpc::ConnectionCache::default())),
             link_connection: Arc::new(Mutex::new(rpc::ConnectionCache::default())),
             repo_path: Arc::new(repo_path),
@@ -401,7 +387,7 @@ impl VantageMcp {
     // tmux decoupling PR1-2: `resolve_pane`（label/pane_id → tmux pane 解決 helper）は退役。
     // lane の宛先解決は lane address 直（`lane_nudge` / `lane_capture`）に一本化。
 
-    /// Process に QUIC で RepoMessage を送信（show/clear/toggle_pane/close_pane）
+    /// Process に QUIC で RepoMessage を送信（show/clear）
     async fn process_call(
         &self,
         method: &str,
@@ -451,9 +437,8 @@ impl VantageMcp {
     )]
     async fn restart(
         &self,
-        rmcp::handler::server::wrapper::Parameters(params): rmcp::handler::server::wrapper::Parameters<RestartParams>,
+        rmcp::handler::server::wrapper::Parameters(_params): rmcp::handler::server::wrapper::Parameters<RestartParams>,
     ) -> Result<CallToolResult, McpError> {
-        let _ = params;
         // L0 finale (Push-only): 旧 SP HTTP の手動 shutdown+respawn dance (`/api/health` poll +
         // `/api/shutdown` + `vp start` 子 spawn) を撤去し、 Daemon :32000 の restart API に委譲する。
         // daemon の `restart_process` が stop + `start_process`（registry-based launch verify）を
@@ -680,9 +665,7 @@ impl rmcp::ServerHandler for VantageMcp {
             "Vantage Point Process - Pin rich content (markdown, HTML, images) to the board (Board). \
              Use 'capture_window' to take a PNG screenshot of the GUI window (viewable with Read tool), \
              'show' to pin content to the board, 'clear' to clear the board, \
-             'close_pane' to close a pane, 'toggle_pane' to toggle panel visibility, \
-             'restart' to restart the Process, \
-             'watch_file' to monitor a log file in real-time, and 'unwatch_file' to stop monitoring.\n\n\
+             and 'restart' to restart the Process.\n\n\
              When using 'show', prefer content_type='markdown' as the default format. \
              Markdown renders well on the board and is easy to read. \
              Use content_type='html' only when you need precise visual layout (dashboards, diagrams with colors, interactive elements).".into()
@@ -718,46 +701,9 @@ fn target_repo_path(self_lane: &SelfLane, config: &crate::config::Config) -> Opt
         .map(|p| p.path.clone())
 }
 
-/// Process ポートを解決（MCP 通信先の決定）
-///
-/// VP-165 (doc 17 決定A): **discovery（= daemon、reconciliation の真実源）で live port を
-/// 引くのを最優先**にする。stale port を踏むと別 repo の repo に msg を投げ、その repo の
-/// `local_repo` で `from` が汚染される（VP-165 dogfood 症状 (1)）。
-///
-/// 優先度:
-/// 1. 明示的なポート引数（Some で指定された場合）
-/// 2. discovery:
-///    - SelfLane から解決した登録 repo path で `find_by_repo`、無ければ `find_for_cwd`
-/// 3. デフォルトポート 33000
-async fn resolve_process_port(explicit_port: Option<u16>) -> u16 {
-    // 1. 明示的なポート指定
-    if let Some(port) = explicit_port {
-        return port;
-    }
-
-    // 2. discovery で live port を引く
-    let self_lane = SelfLane::detect();
-    if let Some(repo_path) = crate::config::Config::load()
-        .ok()
-        .as_ref()
-        .and_then(|c| target_repo_path(&self_lane, c))
-        && let Some(info) = crate::discovery::find_by_repo(&repo_path).await
-    {
-        return info.port;
-    }
-    if self_lane.sub_parent.is_none()
-        && let Some(info) = crate::discovery::find_for_cwd().await
-    {
-        return info.port;
-    }
-
-    // 3. フォールバック
-    33000
-}
-
 /// L0 SP-portless: Daemon "repo-proxy" の addressing 用に、 この MCP が属する repo の
-/// path（正規化済 path_key と同形）を解決する。 `resolve_process_port` と同じ discovery 経路
-/// で running repo の `repo_dir` を引く。 repo 未起動などで引けない場合は config 上の
+/// path（正規化済 path_key と同形）を解決する。 discovery（daemon registry）で
+/// running repo の `repo_dir` を引く。 repo 未起動などで引けない場合は config 上の
 /// 登録 repo path（さらに未登録なら cwd の正規化 path）に fallback。
 async fn resolve_repo_path() -> String {
     let self_lane = SelfLane::detect();
@@ -849,15 +795,13 @@ async fn connect_quic(addr: &str) -> Result<Arc<rpc::Connection>, McpError> {
 }
 
 /// Run the MCP server over stdio
-pub async fn run_mcp_server(process_port: Option<u16>) -> anyhow::Result<()> {
+pub async fn run_mcp_server() -> anyhow::Result<()> {
     // rustls 0.23+ は CryptoProvider の明示的な設定が必要（QUIC 接続用）
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // トレースログファイルを早期初期化
     crate::trace_log::init_log_file();
 
-    // Resolve the actual port to use（HTTP フォールバック用に保持）
-    let resolved_port = resolve_process_port(process_port).await;
     // L0 SP-portless: QUIC 経路は Daemon "repo-proxy" を repo_path で addressing する。
     let repo_path = resolve_repo_path().await;
 
@@ -866,7 +810,7 @@ pub async fn run_mcp_server(process_port: Option<u16>) -> anyhow::Result<()> {
 
     // Note: In MCP mode, we should not use tracing to stdout
     // as it interferes with JSON-RPC communication
-    let service = VantageMcp::new(resolved_port, repo_path)
+    let service = VantageMcp::new(repo_path)
         .serve(stdio())
         .await
         .map_err(|e| anyhow::anyhow!("Failed to start MCP server: {}", e))?;
@@ -893,6 +837,17 @@ fn rpc_response_error(resp: &serde_json::Value) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 旧 client が撤去済の `open_viewer` を送っても restart が弾かれないこと
+    /// （`deny_unknown_fields` を付けると壊れる rolling 互換の固定）。
+    #[test]
+    fn restart_params_ignore_legacy_open_viewer() {
+        let parsed: Result<RestartParams, _> =
+            serde_json::from_value(serde_json::json!({ "open_viewer": true }));
+        assert!(parsed.is_ok(), "未知 key は無視される: {parsed:?}");
+        let parsed: Result<RestartParams, _> = serde_json::from_value(serde_json::json!({}));
+        assert!(parsed.is_ok());
+    }
 
     /// rebuild Epic L2 第二手: 生成 router（agent_tool_router）が手書き router と合流し、
     /// wire/delegation 8 tool が登録され、かつ手書き tool も消えていないことを検証する。
@@ -1060,9 +1015,7 @@ mod tests {
         cfg.repos.push(RepoConfig {
             name: "vantage-point".to_string(),
             path: "/Users/x/repos/vantage-point".to_string(),
-            port: None,
             enabled: true,
-            slot: None,
         });
 
         // sub → parent の path
@@ -1101,16 +1054,12 @@ mod tests {
         cfg.repos.push(RepoConfig {
             name: "go-fast-packing".to_string(),
             path: "/Users/x/repos/go-fast-packing".to_string(),
-            port: None,
             enabled: true,
-            slot: None,
         });
         cfg.repos.push(RepoConfig {
             name: "vantage-point".to_string(),
             path: "/Users/x/repos/vantage-point".to_string(),
-            port: None,
             enabled: true,
-            slot: None,
         });
 
         // 1. プラグインディレクトリ等の未登録 cwd + VP_REPO / VP_LANE あり (lead) → root_repo に fallback

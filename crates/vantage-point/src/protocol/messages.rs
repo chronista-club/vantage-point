@@ -12,35 +12,10 @@ pub enum Content {
     Log(String),
     /// Markdown content
     Markdown(String),
-    /// Base64-encoded image
-    ImageBase64 { data: String, mime_type: String },
     /// Raw HTML
     Html(String),
     /// 外部URLをiframeで表示
     Url(String),
-}
-
-impl Content {
-    /// 既存コンテンツに新しいコンテンツを追記
-    pub fn append_with(&self, other: &Content) -> Content {
-        match (self, other) {
-            (Content::Log(a), Content::Log(b)) => Content::Log(format!("{}{}", a, b)),
-            (Content::Html(a), Content::Html(b)) => Content::Html(format!("{}{}", a, b)),
-            (Content::Markdown(a), Content::Markdown(b)) => {
-                Content::Markdown(format!("{}{}", a, b))
-            }
-            // 型が異なる場合は新しいコンテンツで上書き
-            (_, other) => other.clone(),
-        }
-    }
-}
-
-/// Stored chat message for history
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HistoryMessage {
-    pub role: String,
-    pub content: String,
-    pub timestamp: u64,
 }
 
 /// board（board Canvas の scope 別永続リスト）の 1 item（board モデル 2026-07-15）。
@@ -63,9 +38,7 @@ pub struct BoardItem {
     pub updated_at: Option<String>,
 }
 
-/// Message from Process to browser (WebSocket)
-///
-/// Process: AI Agent server that wields capabilities on behalf of the user.
+/// repo runtime から GUI / CLI へ流れるメッセージ（Hub → TopicRouter → Unison の canvas channel）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RepoMessage {
@@ -133,73 +106,9 @@ pub enum RepoMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<String>,
     },
-    /// Split a pane
-    Split {
-        pane_id: String,
-        direction: SplitDirection,
-        new_pane_id: String,
-        /// 属する Lane（`None` = main）。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        lane: Option<String>,
-    },
-    /// Close a pane
-    Close {
-        pane_id: String,
-        /// 属する Lane（`None` = main）。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        lane: Option<String>,
-    },
-    /// Toggle side panel visibility
-    TogglePane {
-        pane_id: String,
-        /// Optional explicit state: true = show, false = hide, None = toggle
-        #[serde(default)]
-        visible: Option<bool>,
-        /// 属する Lane（`None` = main）。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        lane: Option<String>,
-    },
-    /// Ping for keepalive
-    Ping,
-    /// Chat message to display
-    ChatMessage { message: ChatMessage },
-    /// Chat streaming chunk (for real-time display)
-    ChatChunk { content: String, done: bool },
-    /// Session list response
-    SessionList {
-        sessions: Vec<SessionInfo>,
-        active_id: Option<String>,
-    },
-    /// Session switched notification
-    SessionSwitched { session_id: String, name: String },
-    /// Session created notification
-    SessionCreated { session: SessionInfo },
-    /// Session closed notification
-    SessionClosed { session_id: String },
-    /// Session history (for restoring chat on session switch)
-    SessionHistory {
-        session_id: String,
-        messages: Vec<HistoryMessage>,
-    },
-    /// Interactive component (AG-UI style)
-    ChatComponent {
-        component: ChatComponent,
-        /// If true, this component requires user interaction
-        #[serde(default)]
-        interactive: bool,
-    },
-    /// Component dismissed/resolved
-    ComponentDismissed { request_id: String },
-    /// ターミナルPTY出力（base64エンコード）
-    TerminalOutput { data: String },
-    /// ターミナルPTYセッション開始通知
-    TerminalReady,
-    /// ターミナルPTYセッション終了通知（子プロセス EOF）
-    TerminalExited,
     /// Lane PTY 出力（base64、 per-lane）。 doc 27 §4.1 S1: repo Lane PtySlot の出力を
     /// `process/terminal/{lane}/data/out` topic に乗せ、 daemon 経由で WebView に届ける
-    /// (raw WebSocket `/ws/terminal` 退役の置換)。 session 系 `TerminalOutput` とは別系統
-    /// (こちらは LanePool スコープ、 lane address を持つ)。
+    /// (raw WebSocket `/ws/terminal` 退役の置換)。 LanePool スコープで lane address を持つ。
     LaneTerminalOutput {
         lane: String,
         /// doc 50 §4.6 A6: 発生元 session の VP 採番 key（1 Lane = N term session）。
@@ -260,261 +169,9 @@ fn default_session_key() -> u32 {
     1
 }
 
-/// Session information for UI
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SessionInfo {
-    /// Claude CLI session ID
-    pub id: String,
-    /// Display name (user-defined or auto-generated)
-    pub name: String,
-    /// Whether this is the active session
-    pub is_active: bool,
-    /// Number of messages in session (approximate)
-    pub message_count: usize,
-    /// Model used in this session
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    /// Session creation timestamp (Unix millis)
-    #[serde(default)]
-    pub created_at: u64,
-}
-
-/// Split direction
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SplitDirection {
-    Horizontal,
-    Vertical,
-}
-
-/// Message from browser to Process (WebSocket)
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum BrowserMessage {
-    /// Browser is ready
-    Ready,
-    /// Pong response
-    Pong,
-    /// User action (future)
-    Action { pane_id: String, action: String },
-    /// Chat message from user
-    Chat { message: String },
-    /// Cancel current chat request
-    CancelChat,
-    /// Reset session (start new conversation)
-    ResetSession,
-    /// List all sessions
-    ListSessions,
-    /// Switch to a different session
-    SwitchSession { session_id: String },
-    /// Create a new session
-    NewSession,
-    /// Rename a session
-    RenameSession { session_id: String, name: String },
-    /// Close/delete a session
-    CloseSession { session_id: String },
-    /// Response to an interactive component
-    ComponentAction { action: ComponentAction },
-    /// ターミナル入力（base64エンコード）
-    TerminalInput { data: String },
-    /// ターミナルリサイズ
-    TerminalResize { cols: u16, rows: u16 },
-}
-
-/// Chat message for display
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChatMessage {
-    pub role: ChatRole,
-    pub content: String,
-}
-
-/// Chat message role
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChatRole {
-    User,
-    Assistant,
-    System,
-}
-
-/// Internal message for IPC (Unix Socket or internal channel)
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IpcMessage {
-    pub id: Option<String>,
-    pub payload: RepoMessage,
-}
-
-// =============================================================================
-// Chat Components (AG-UI inspired Generative UI)
-// =============================================================================
-
-/// Interactive chat component types
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "component", rename_all = "snake_case")]
-pub enum ChatComponent {
-    /// Permission request dialog (for --permission-prompt-tool)
-    PermissionRequest {
-        request_id: String,
-        tool_name: String,
-        #[serde(default)]
-        description: Option<String>,
-        /// Tool input parameters (JSON)
-        input: serde_json::Value,
-        /// Timeout in seconds (default: 30)
-        #[serde(default = "default_timeout")]
-        timeout_seconds: u32,
-    },
-    /// Todo list display
-    TodoList {
-        items: Vec<TodoItem>,
-        #[serde(default)]
-        title: Option<String>,
-    },
-    /// Progress indicator
-    Progress {
-        label: String,
-        #[serde(default)]
-        current: Option<u32>,
-        #[serde(default)]
-        total: Option<u32>,
-        status: ProgressStatus,
-    },
-    /// Choice buttons for user selection
-    ChoiceButtons {
-        request_id: String,
-        prompt: String,
-        choices: Vec<Choice>,
-        #[serde(default)]
-        allow_multiple: bool,
-    },
-    /// Code diff preview
-    CodeDiff {
-        request_id: String,
-        file_path: String,
-        before: String,
-        after: String,
-        #[serde(default)]
-        language: Option<String>,
-    },
-    /// Tool execution status indicator
-    ToolExecution {
-        tool_name: String,
-        status: String, // "running", "completed", "failed"
-        #[serde(default)]
-        result: Option<String>,
-    },
-}
-
-fn default_timeout() -> u32 {
-    30
-}
-
-/// Todo item for TodoList component
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TodoItem {
-    pub id: String,
-    pub content: String,
-    pub status: TodoStatus,
-    #[serde(default)]
-    pub active_form: Option<String>,
-}
-
-/// Todo item status
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TodoStatus {
-    Pending,
-    InProgress,
-    Completed,
-}
-
-/// Progress status
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProgressStatus {
-    Running,
-    Completed,
-    Error,
-}
-
-/// Choice option for ChoiceButtons
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Choice {
-    pub id: String,
-    pub label: String,
-    #[serde(default)]
-    pub description: Option<String>,
-}
-
-/// Response to a component interaction
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum ComponentAction {
-    /// Permission approved
-    PermissionApprove {
-        request_id: String,
-        #[serde(default)]
-        updated_input: Option<serde_json::Value>,
-    },
-    /// Permission denied
-    PermissionDeny {
-        request_id: String,
-        #[serde(default)]
-        message: Option<String>,
-    },
-    /// Choice selected
-    ChoiceSelect {
-        request_id: String,
-        selected_ids: Vec<String>,
-    },
-    /// Code diff approved
-    DiffApprove { request_id: String },
-    /// Code diff rejected
-    DiffReject {
-        request_id: String,
-        #[serde(default)]
-        reason: Option<String>,
-    },
-    /// User prompt response (REQ-PROMPT-005)
-    UserPromptSubmit {
-        request_id: String,
-        /// Response outcome: "approved", "rejected", "cancelled"
-        outcome: String,
-        /// Text response (for input type or optional comment)
-        #[serde(default)]
-        message: Option<String>,
-        /// Selected option IDs (for select/multi_select)
-        #[serde(default)]
-        selected_options: Option<Vec<String>>,
-    },
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_process_message_serialization() {
-        let msg = RepoMessage::ChatChunk {
-            content: "Hello".to_string(),
-            done: false,
-        };
-        let json = serde_json::to_string(&msg).unwrap();
-        assert!(json.contains(r#""type":"chat_chunk""#));
-        assert!(json.contains(r#""content":"Hello""#));
-    }
-
-    #[test]
-    fn test_browser_message_deserialization() {
-        let json = r#"{"type":"chat","message":"Hello, Claude!"}"#;
-        let msg: BrowserMessage = serde_json::from_str(json).unwrap();
-        match msg {
-            BrowserMessage::Chat { message } => {
-                assert_eq!(message, "Hello, Claude!");
-            }
-            _ => panic!("Expected Chat message"),
-        }
-    }
 
     #[test]
     fn test_show_with_title_serialization() {
@@ -544,47 +201,5 @@ mod tests {
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(!json.contains("title"));
-    }
-
-    #[test]
-    fn test_split_message_serialization() {
-        let msg = RepoMessage::Split {
-            pane_id: "main".to_string(),
-            direction: SplitDirection::Horizontal,
-            new_pane_id: "pane-1".to_string(),
-            lane: None,
-        };
-        let json = serde_json::to_string(&msg).unwrap();
-        assert!(json.contains(r#""type":"split""#));
-        assert!(json.contains(r#""direction":"horizontal""#));
-        assert!(json.contains(r#""new_pane_id":"pane-1""#));
-    }
-
-    #[test]
-    fn test_close_message_serialization() {
-        let msg = RepoMessage::Close {
-            pane_id: "pane-1".to_string(),
-            lane: None,
-        };
-        let json = serde_json::to_string(&msg).unwrap();
-        assert!(json.contains(r#""type":"close""#));
-        assert!(json.contains(r#""pane_id":"pane-1""#));
-    }
-
-    #[test]
-    fn test_session_info() {
-        let session = SessionInfo {
-            id: "abc123".to_string(),
-            name: "Test Session".to_string(),
-            is_active: true,
-            message_count: 5,
-            model: Some("claude-opus-4-5-20251101".to_string()),
-            created_at: 0,
-        };
-        let json = serde_json::to_string(&session).unwrap();
-        let parsed: SessionInfo = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.id, "abc123");
-        assert_eq!(parsed.name, "Test Session");
-        assert!(parsed.is_active);
     }
 }
