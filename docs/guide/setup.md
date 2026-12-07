@@ -43,7 +43,7 @@ WebView bundle は gitignore 対象の生成物で、Rust のビルド前に必�
 ```bash
 mise run app:bundle
 cargo build -p vp-cli -p vp-app
-cargo test --workspace --features vp-nexus/test-utils
+cargo test --workspace
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```

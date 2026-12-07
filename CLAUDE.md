@@ -124,8 +124,8 @@ vantage-point/
 │   ├── vp-paths/        # config/data/state path 解決 (XDG SSOT、 vantage-point + vp-app 共有)
 │   ├── vp-app/          # Rust GUI (wry + tao + xterm.js + creo-ui) — Mac 主軸 (2026-04-26 移行)
 │   ├── vp-cli/          # CLI binary (vp、 lane lib も内包)
-│   ├── midistage-profiles/ # MIDI デバイス profile
-│   └── vp-nexus/        # 認証・同期等のサービス
+│   ├── vp-local-urls/   # lane の local URL の保存と疎通確認 (app / CLI / MCP で共有)
+│   └── vp-midi-script/  # MIDI 面の Luau スクリプト runtime と LED reconciler
 ├── vendor/
 │   └── agent-chat/      # 共有チャット基盤 (submodule、chronista-club/agent-chat。VP / GFP が同じ revision を指す、design 86)
 ├── docs/

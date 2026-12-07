@@ -37,9 +37,6 @@ tray-icon = "0.24"
 # HTTP client (daemon API)
 reqwest = { workspace = true }
 
-# pp-content-persist(当時の epic 名): board state ask の query encode (lane / pane_id)
-urlencoding = "2"
-
 # Serialization
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -54,19 +51,6 @@ tracing-subscriber = { workspace = true }
 # Toast notifications (crossplat; WinRT on Windows, libnotify on Linux, NSUserNotificationCenter on macOS)
 notify-rust = "4"
 
-# PTY (pseudo-terminal) for shell sessions — ConPTY on Windows, forkpty on Unix
-portable-pty = "0.9"
-
-# Base64 encoding (for PTY binary I/O over wry IPC)
-base64 = "0.23"
-
-# VP_SHELL_ARGS のシェル風クォート split
-shell-words = "1.1"
-
-# VP-93 Step 2a: daemon 経由 terminal (WebSocket client)
-tokio-tungstenite = "0.30"
-futures-util = "0.3"
-
 # wiremsg Stage 1 consumer: repo の "lanes" Unison channel を QUIC 購読する。
 # workspace 共有 (vantage-point server crate と同一版)。設計 mem_1CbA198fsHJsoKpu2jDUCv。
 unison = { workspace = true }
@@ -77,9 +61,6 @@ rustls = { version = "0.23", features = ["aws-lc-rs"] }
 
 # Terminal clipboard (native OS clipboard fallback for WebView2)
 arboard = "3"
-
-# Pane id 用 UUID (VP-95)
-uuid = { version = "1", features = ["v4", "serde"] }
 
 # Settings 永続化 (VP-100 follow-up: 開発者モード等)
 toml = "1.1"

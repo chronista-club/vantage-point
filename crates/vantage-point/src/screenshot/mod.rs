@@ -13,7 +13,7 @@
 //!
 //! ## Backend
 //!
-//! - macOS: `objc2-core-graphics` で window 列挙 + `screencapture` CLI で capture (hybrid、 ~80ms)
+//! - macOS: `swift -e`（CGWindowList）で window 列挙 + `screencapture` CLI で capture（`macos.rs`）
 //! - Windows: 将来 `Windows.Graphics.Capture` API or BitBlt + GDI
 //! - Linux: 将来 X11 (`xwd`) / Wayland (`grim`) backend 切替
 

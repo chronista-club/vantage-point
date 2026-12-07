@@ -51,7 +51,6 @@ pin の役割は git blob から npm version + lockfile へ移った。
 |---|---|---|
 | `@chronista-club/creo-ui-editor-host` | chronista-club/creo-ui | tag `editor-host-vX.Y.Z` push（or workflow_dispatch） |
 | `@chronista-club/creo-ui-icons-web` | chronista-club/creo-ui | tag `icons-web-vX.Y.Z` push（or workflow_dispatch） |
-| `@chronista-club/unison-client` | chronista-club/club-unison | club-unison の publish フロー |
 
 **供給側を更新したら**: 供給 repo で version bump + publish → VP で
 `bun update @chronista-club/<pkg>`（lock 更新を commit）。

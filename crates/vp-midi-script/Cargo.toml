@@ -9,7 +9,6 @@ description = "Sandboxed Luau scripting runtime and LED reconciler for Vantage P
 [dependencies]
 mlua = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 vp-paths = { path = "../vp-paths" }

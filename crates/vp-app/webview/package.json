@@ -17,7 +17,6 @@
     "@chronista-club/creo-ui-editor-host": "^0.12.0",
     "@chronista-club/creo-ui-icons-web": "^0.1.0",
     "@chronista-club/creo-ui-layout": "^0.4.0",
-    "@chronista-club/unison-client": "^1.2.0",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/addon-progress": "^0.2.0",
     "@xterm/addon-unicode-graphemes": "^0.4.0",

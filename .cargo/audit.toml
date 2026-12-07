@@ -25,16 +25,15 @@ ignore = [
     "RUSTSEC-2024-0429", # glib VariantStrIter unsoundness
 
     # === quick-xml DoS 系 (修正版 >=0.41 への semver 互換 upgrade 経路なし、2026-07-02) ===
-    # 0.39.4 ← plist ← syntect ← tui-markdown: ローカルの信頼済み theme/plist 解析のみで
-    # 攻撃者制御 XML を読まない。0.37.5 ← tauri-winrt-notification ← notify-rust は
-    # Windows toast 用で macOS では未コンパイル。plist / tauri-winrt-notification が
-    # quick-xml >=0.41 に上がったら cargo update して本 2 件を削除する。
+    # 2026-12-07 時点の経路は 0.39.4 ← object_store 0.13 ← surrealdb-core 3.3 の 1 本
+    # （`cargo tree -i quick-xml@0.39.4 --target all`）。旧記載の plist ← syntect ← tui-markdown と
+    # tauri-winrt-notification（0.37.5）の経路は Cargo.lock から消えている。surrealdb 4.0 へ上げて
+    # object_store の版が上がったら、本 2 件が報告されなくなるかを見て削除する。
     "RUSTSEC-2026-0194", # quick-xml NsReader memory-exhaustion DoS
     "RUSTSEC-2026-0195", # quick-xml 重複属性チェックの quadratic time
 
     # === jsonwebtoken 10 の rust_crypto 系 (surrealdb 3.x 経由・wasm32 でだけ build される、2026-11-30) ===
-    # vp-nexus 自身は jsonwebtoken 12（elliptic-curve 0.14 / ed25519-dalek 3 / curve25519-dalek 5.1）に上げて
-    # 解消済み。Cargo.lock に残る旧版は surrealdb-core / surrealdb-expr 3.3 が引く jsonwebtoken 10.4 の
+    # Cargo.lock に残る旧版は surrealdb-core / surrealdb-expr 3.3 が引く jsonwebtoken 10.4 の
     # rust_crypto 側で、これは wasm32 の時だけ有効になる（macOS / Windows では aws-lc-rs 側）。
     # `cargo tree -i curve25519-dalek@4.1.3 --target aarch64-apple-darwin`（x86_64-pc-windows-msvc も）が空
     # = 配る binary には入らない。cargo audit は Cargo.lock 全体を見るので当たる。
@@ -56,10 +55,7 @@ ignore = [
 
     # === unmaintained な transitive 依存 (VP から直接制御不可) ===
     "RUSTSEC-2023-0089", # atomic-polyfill (transitive、portable-atomic へ未移行)
-    "RUSTSEC-2024-0320", # yaml-rust ← syntect ← tui-markdown
     "RUSTSEC-2024-0370", # proc-macro-error (transitive proc-macro dep)
-    "RUSTSEC-2024-0436", # paste ← image/rav1e ← arboard / ratatui-image
-    "RUSTSEC-2025-0134", # rustls-pemfile ← club-unison (自作 lib、将来 root-fix 可)
     "RUSTSEC-2025-0141", # bincode (transitive、1.x→2.x 未移行)
     # 以下 4 件は修正版なし (2026-11-15)。どれも `cargo tree -i <crate> --target aarch64-apple-darwin` が
     # 空 = macOS の build には入らない。cargo audit が Cargo.lock を走査するので当たっている。

@@ -10,7 +10,6 @@
         "@chronista-club/creo-ui-editor-host": "^0.12.0",
         "@chronista-club/creo-ui-icons-web": "^0.1.0",
         "@chronista-club/creo-ui-layout": "^0.4.0",
-        "@chronista-club/unison-client": "^1.2.0",
         "@solidjs/web": "^2.0.4",
         "@xterm/addon-fit": "^0.11.0",
         "@xterm/addon-progress": "^0.2.0",
@@ -46,8 +45,6 @@
 
     "@braintree/sanitize-url": ["@braintree/sanitize-url@7.1.2", "", {}, "sha512-jigsZK+sMF/cuiB7sERuo9V7N9jx+dhmHHnQyDSVdpZwVutaBu7WvNYqMDLSgFgfB30n452TP3vjDAvFC973mA=="],
 
-    "@bufbuild/protobuf": ["@bufbuild/protobuf@2.14.1", "", {}, "sha512-agRJn3+EJDUe8AvxTx/LnHA/GErvLE62pSaSk7+MwFOtOv8eWBu/qCq2qoZjBjVZ3C2aiFJCveuSs17KMkYGOw=="],
-
     "@chevrotain/types": ["@chevrotain/types@11.1.2", "", {}, "sha512-U+HFai5+zmJCkK86QsaJtoITlboZHBqrVketcO2ROv865xfCMSFpELQoz1GkX5GzME8pTa+3kbKrZHQtI0gdbw=="],
 
     "@chronista-club/agent-chat": ["@chronista-club/agent-chat@file:../../../vendor/agent-chat/packages/chat", { "peerDependencies": { "solid-js": "^1.9.0" } }],
@@ -59,8 +56,6 @@
     "@chronista-club/creo-ui-icons-web": ["@chronista-club/creo-ui-icons-web@0.1.0", "", { "peerDependencies": { "@solidjs/web": "^2.0.0", "iconify-icon": "^3.0.0", "solid-js": "^2.0.0" } }, "sha512-4jsBRyoXArvVRhhbN2vCfrIPFvV9Zz1Ue/T23gzeHSIDh4gsvAURvfTkD/oE6OngO0fvlVs2d0K/3CpkC2Q4Pg=="],
 
     "@chronista-club/creo-ui-layout": ["@chronista-club/creo-ui-layout@0.4.0", "", { "peerDependencies": { "@solidjs/web": "^2.0.0", "solid-js": "^2.0.0" } }, "sha512-O4dNxMBj5F29DdcHD9NBqgpy2WDkxnCGtFKintNDjyc7hSQwD6PBCkqx9eqziKE5q/dVywBM7R4AGDEhKg0s9Q=="],
-
-    "@chronista-club/unison-client": ["@chronista-club/unison-client@1.2.0", "", { "dependencies": { "@bufbuild/protobuf": "^2.12.0" } }, "sha512-X4wQJpU6w8R5UGgowH3uH1sh6NmygzaYNGH50++LuKgIs3lokAUi3gITqRsW5ZUzVzo3Nzt6lgT3HhQ0dLLmgg=="],
 
     "@dimforge/rapier3d-compat": ["@dimforge/rapier3d-compat@0.12.0", "", {}, "sha512-uekIGetywIgopfD97oDL5PfeezkFpNhwlzlaEYNOA0N6ghdsOvh/HYjSMek5Q2O1PYvRSDFcqFVJl4r4ZBwOow=="],
 
