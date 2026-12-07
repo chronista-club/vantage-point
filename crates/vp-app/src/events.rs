@@ -76,6 +76,9 @@ pub enum AppEvent {
     /// 「更新中…」表示に切り替える。false = キャンセル / 失敗で通常表示へ戻す
     /// （成功時はプロセスごと終了するので戻し event は来ない）。
     UpdateFlowPhase(bool),
+    /// ログイン待ちの開始 / 終了（世代付き）。sidebar / 設定画面の Login ボタンを
+    /// 「キャンセル」表示に切り替える（`flows::auth::apply_auth_phase` で当てる）。
+    AuthFlowPhase(crate::flows::auth::AuthPhase),
     UpdateCheckResult(crate::generated::sidebar_ipc::UpdateCheckResult),
     /// Wire inbox (doc 34 §4 V1): Daemon "wire" channel への read-only fetch 結果。
     /// event loop が `window.vpWire.handleResult(payload)` で sidebar に push back する。

@@ -118,6 +118,9 @@ pub(crate) struct SidebarIpcOutcome {
     /// caller が blocking pool で `flows::auth::run_logout_blocking` (確認ダイアログ →
     /// `vp auth logout [--for <target>]`) を実行し、成功後に `hub/reconnect` で即反映する。
     pub(crate) auth_logout_request: Option<String>,
+    /// ログイン待ちのキャンセル要求。caller が blocking pool で
+    /// `flows::auth::cancel_login_blocking`（待機中の `vp auth login` を kill → 回収）を実行する。
+    pub(crate) auth_cancel_request: bool,
     /// 設定 overlay の現在値要求（doc 59 P1）。caller が `settings:result` を push back する。
     pub(crate) settings_fetch_request: bool,
     /// 設定の保存要求（doc 59 P1）。**None の field は不変**（変えた分だけ送る契約）。
@@ -420,6 +423,11 @@ pub(crate) fn handle_sidebar_ipc(
             // Logout ボタン。caller が確認ダイアログ → `vp auth logout [--for …]` → hub/reconnect。
             // 空文字 = 宛先指定なし = 全部捨てる（CLI の `--for` 省略と同じ意味）。
             out.auth_logout_request = Some(m.target.unwrap_or_default());
+        }
+        IpcEnvelope::AuthCancel => {
+            // ログイン待ちの「キャンセル」ボタン。browser を閉じて放置された `vp auth login` を
+            // 畳み、callback port（既定 32800）を空ける（席は 1 つなので宛先は要らない）。
+            out.auth_cancel_request = true;
         }
         IpcEnvelope::SettingsFetch => {
             // 設定 overlay を開いた。現在値を引き直して push back する（開くたびに引くので、
@@ -1082,6 +1090,10 @@ mod tests {
         assert_eq!(out.auth_login_request.as_deref(), Some("creo"));
         let out = apply(r#"{"t":"auth:logout"}"#, &mut state, &mut session);
         assert_eq!(out.auth_logout_request.as_deref(), Some(""));
+        // キャンセルは宛先を持たない（席は 1 つ）。login / logout の要求は立てない
+        let out = apply(r#"{"t":"auth:cancel"}"#, &mut state, &mut session);
+        assert!(out.auth_cancel_request);
+        assert!(out.auth_login_request.is_none() && out.auth_logout_request.is_none());
 
         let out = apply(r#"{"t":"settings:fetch"}"#, &mut state, &mut session);
         assert!(out.settings_fetch_request);

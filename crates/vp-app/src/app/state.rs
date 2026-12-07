@@ -33,6 +33,9 @@ pub(super) struct UiState {
     /// in-app update: 適用フロー実行中フラグ（GUI local）。ActivitySnapshot は health poll で
     /// 定期上書きされるため、event loop 側で保持して毎回 snapshot に再適用する。
     pub(super) update_applying: bool,
+    /// ログイン待ちの宛先（GUI local、app の `AppResources::auth_in_flight` の写し）。
+    /// `update_applying` と同じく health poll の上書きから守る。
+    pub(super) auth_in_flight: Option<String>,
     /// R sidebar の debug log tail の世代カウンタ（sidebar view modes、2026-08-01）。
     /// watch / unwatch のたびに進め、旧世代の tail thread は次の poll で自然に退場する
     /// （= 最後の watch が勝つ単一 tail。join も channel 後始末も不要 — debug_log.rs 参照）。
@@ -154,6 +157,7 @@ impl UiState {
             persist,
             sidebar_state,
             update_applying: false,
+            auth_in_flight: None,
             debuglog_watch_gen: Arc::new(AtomicU64::new(0)),
             board_snapshots: HashMap::new(),
             dev_mode: initial_dev_mode,

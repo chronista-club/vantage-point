@@ -235,6 +235,17 @@ pub(crate) fn spawn_activity_poller(
     });
 }
 
+/// activity を 1 回だけ引き直して push する（5s poll の tick を待たない早期反映）。
+///
+/// login 成功直後に使う — credentials が書かれた瞬間に `auth_targets` を取りに行けば、
+/// Hub / Creo ID 行が次の tick を待たずに `valid` へ変わる。poll と同じ組み立て
+/// （[`collect_activity`]）を通すので、片方だけ field が欠ける差は生まれない。
+pub(crate) async fn push_activity_now(proxy: &EventLoopProxy<AppEvent>, conn: &SharedDaemonConn) {
+    let control = conn.control().await.ok();
+    let snap = collect_activity(&HealthProbe::default(), control.as_ref()).await;
+    let _ = proxy.send_event(AppEvent::ActivityUpdate(Box::new(snap)));
+}
+
 /// ACTIONS の永続化 1 回分（doc 57 Phase 4）。
 ///
 /// `items` = 現在の一覧全件 / `removed` = user が明示的に消した id。
