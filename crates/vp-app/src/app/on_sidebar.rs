@@ -90,10 +90,28 @@ pub(super) fn update_flow_phase(ui: &mut UiState, boot: &Boot, applying: bool) {
     push_sidebar_state(&boot.webview, &ui.sidebar_state);
 }
 
-pub(super) fn auth_flow_phase(ui: &mut UiState, boot: &Boot, phase: crate::flows::auth::AuthPhase) {
-    ui.auth_in_flight = crate::flows::auth::apply_auth_phase(ui.auth_in_flight.take(), phase);
-    ui.sidebar_state.activity.auth_in_flight = ui.auth_in_flight.as_ref().map(|f| f.target.clone());
-    push_sidebar_state(&boot.webview, &ui.sidebar_state);
+/// ログイン待ちの phase を app の値に当て、**全 window** の sidebar に写す。
+///
+/// 待てる席はプロセスに 1 つ（`flows::auth::LOGIN`）なので、表示も app に 1 つ。
+/// 押した window にだけ出すと、別 window は「ログイン」のままでキャンセルできない
+/// （`usage_updated` と同じ配り方）。
+pub(super) fn auth_flow_phase_all<K>(
+    app: &super::boot::AppResources,
+    windows: &mut std::collections::HashMap<K, (UiState, Boot)>,
+    phase: crate::flows::auth::AuthPhase,
+) {
+    let current = app.auth_in_flight.borrow_mut().take();
+    let next = crate::flows::auth::apply_auth_phase(current, phase);
+    let target = next.as_ref().map(|f| f.target.clone());
+    *app.auth_in_flight.borrow_mut() = next;
+    for (ui, boot) in windows.values_mut() {
+        if ui.auth_in_flight == target {
+            continue;
+        }
+        ui.auth_in_flight = target.clone();
+        ui.sidebar_state.activity.auth_in_flight = target.clone();
+        push_sidebar_state(&boot.webview, &ui.sidebar_state);
+    }
 }
 
 pub(super) fn settings_repo_root_picked(ui: &mut UiState, boot: &Boot, path: Option<String>) {
@@ -851,57 +869,85 @@ pub(super) fn sidebar_ipc(
     if let Some(payload) = outcome.actions_persist_request {
         let _ = boot.actions_persist_tx.send(Some(payload));
     }
+    // 認証の要求に、ここ（event loop = main thread）で受けた順の番号札を振る。blocking pool の
+    // 中で実行順が入れ替わっても、registry が「最後に受けた意図」だけを通す（flows/auth.rs）。
     // ログイン待ちのキャンセル。kill した子の回収を待つので blocking pool で。
     // 終了の phase は世代付きで流す（監視ループ側も同じ通知を流すが、当て方が冪等）。
     if outcome.auth_cancel_request {
+        let ticket = crate::flows::auth::next_ticket();
         let phase_proxy = proxy.clone();
         boot.rt_handle.spawn_blocking(move || {
-            crate::flows::auth::cancel_login_blocking(|phase| {
+            crate::flows::auth::cancel_login_blocking(ticket, |phase| {
                 let _ = phase_proxy.send_event(AppEvent::AuthFlowPhase(phase));
             });
         });
     }
     if outcome.auth_login_request.is_some() || outcome.auth_logout_request.is_some() {
+        let ticket = crate::flows::auth::next_ticket();
         let login_target = outcome.auth_login_request.clone();
         let logout_target = outcome.auth_logout_request.clone();
         let conn = boot.daemon_conn.clone();
         let rt = boot.rt_handle.clone();
         let phase_proxy = proxy.clone();
-        let activity_proxy = proxy.clone();
+        let after_proxy = proxy.clone();
         boot.rt_handle.spawn(async move {
             let flow = rt.spawn_blocking(move || {
                 let on_phase = |phase| {
                     let _ = phase_proxy.send_event(AppEvent::AuthFlowPhase(phase));
                 };
                 match login_target {
-                    Some(t) => crate::flows::auth::run_login_blocking(&t, on_phase),
-                    None => crate::flows::auth::run_logout_blocking(
-                        logout_target.as_deref().unwrap_or(""),
-                        on_phase,
+                    // Some(gen) = 成功。gen の終了 phase は下で反映を push した後に流す。
+                    Some(t) => match crate::flows::auth::run_login_blocking(&t, ticket, on_phase) {
+                        Some(generation) => (true, Some(generation)),
+                        None => (false, None),
+                    },
+                    None => (
+                        crate::flows::auth::run_logout_blocking(
+                            logout_target.as_deref().unwrap_or(""),
+                            ticket,
+                            on_phase,
+                        ),
+                        None,
                     ),
                 }
             });
-            // false = キャンセル / 失敗 / 連打 → credentials 不変なので反映不要。
-            if !matches!(flow.await, Ok(true)) {
-                return;
-            }
-            match conn.control().await {
-                Ok(control) => {
-                    if let Err(e) = control.hub_reconnect().await {
-                        tracing::warn!(
-                            "auth flow: hub/reconnect 要求に失敗（次の自然な再接続で反映される）: {}",
-                            e
-                        );
-                    }
+            // false = credentials が変わらなかった（失敗 / ダイアログのキャンセル / 連打 / 古い札）
+            // → 反映不要。ログイン待ちの cancel / 張り替えで外された試行も、外された時点で既に
+            // 成功していれば true で来る（flows/auth.rs の「成功の保全」）。
+            let (changed, generation) = match flow.await {
+                Ok(result) => result,
+                Err(e) => {
+                    tracing::warn!("auth flow: blocking task が異常終了: {}", e);
+                    (false, None)
                 }
-                Err(e) => tracing::warn!(
-                    "auth flow: daemon 接続に失敗（hub/reconnect 未送信）: {}",
-                    e
-                ),
+            };
+            if changed {
+                match conn.control().await {
+                    Ok(control) => {
+                        if let Err(e) = control.hub_reconnect().await {
+                            tracing::warn!(
+                                "auth flow: hub/reconnect 要求に失敗（次の自然な再接続で反映される）: {}",
+                                e
+                            );
+                        }
+                    }
+                    Err(e) => tracing::warn!(
+                        "auth flow: daemon 接続に失敗（hub/reconnect 未送信）: {}",
+                        e
+                    ),
+                }
+                // 5s 周期の health poll を待たずに、Hub / Creo ID 行の状態（`auth_targets`）を
+                // 引き直して出す。
+                crate::daemon::pollers::push_activity_now(&after_proxy, &conn).await;
             }
-            // 5s 周期の health poll を待たずに、Hub / Creo ID 行の状態（`auth_targets`）を
-            // 引き直して出す — 「キャンセル」表示が消えた直後に「ログイン」へ一瞬戻るのを避ける。
-            crate::daemon::pollers::push_activity_now(&activity_proxy, &conn).await;
+            // ログイン成功の「待機中」解除は、引き直した activity を push した**後**に流す。
+            // event loop は届いた順に当てるので、health が取れていればボタンは「キャンセル」から
+            // 直接「ログアウト」へ変わる（取れなければ次の 5s poll まで古い `auth_targets` のまま）。
+            if let Some(generation) = generation {
+                let _ = after_proxy.send_event(AppEvent::AuthFlowPhase(
+                    crate::flows::auth::AuthPhase::ended(generation),
+                ));
+            }
         });
     }
 }

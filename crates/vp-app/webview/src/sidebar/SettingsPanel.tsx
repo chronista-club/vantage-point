@@ -25,12 +25,6 @@ import { sidebar } from "./store";
 import { CreoIcon } from "@chronista-club/creo-ui-icons-web";
 import { sendIpc } from "./ipc";
 import { authAction, useActivity } from "./DaemonWidget";
-
-/** 設定画面の認証ボタンの文言（待機中 = キャンセル / 認証済み = ログアウト / 他 = ログイン）。 */
-function authButtonLabel(inFlight: string | null, target: "hub" | "creo", valid: boolean): string {
-	if (inFlight === target) return "キャンセル";
-	return valid ? "ログアウト" : "ログイン";
-}
 import type { UpdateCheckResult } from "../generated/SidebarIpc";
 import {
 	currentRoute,
@@ -40,6 +34,12 @@ import {
 	workspaceSelection,
 } from "./route-store";
 import { sectionOf, settingsRoute } from "./route";
+
+/** 設定画面の認証ボタンの文言（待機中 = キャンセル / 認証済み = ログアウト / 他 = ログイン）。 */
+function authButtonLabel(inFlight: string | null, target: "hub" | "creo", valid: boolean): string {
+	if (inFlight === target) return "キャンセル";
+	return valid ? "ログアウト" : "ログイン";
+}
 
 /** `settings:result` が運ぶ確定値（schema `vp-sidebar.kdl` の event 定義と 1:1）。 */
 export type SettingsSnapshot = {

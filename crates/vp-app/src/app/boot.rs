@@ -41,6 +41,9 @@ pub(super) struct AppResources {
     pub(super) tray: Option<crate::tray::Tray>,
     /// engine usage meter: daemon から届いた最新の snapshot（新しく開く window の初期値に使う）。
     pub(super) usage: std::cell::RefCell<Option<crate::usage::UsageSnapshot>>,
+    /// ログイン待ちの宛先と世代（app に 1 つ — 待てる席がプロセスに 1 つなのと対。
+    /// `flows::auth::LOGIN`）。全 window の sidebar はこの写しを出す（新しく開く window の初期値にも使う）。
+    pub(super) auth_in_flight: std::cell::RefCell<Option<crate::flows::auth::AuthInFlight>>,
     /// engine usage meter: 手動 Refresh の要求（値を進めると購読 session が daemon に `refresh` を上げる）。
     usage_refresh_tx: tokio::sync::watch::Sender<u64>,
     pub(super) daemon_conn: SharedDaemonConn,
@@ -184,6 +187,7 @@ pub(super) fn boot() -> anyhow::Result<(EventLoop<RoutedEvent<AppEvent>>, Rc<App
         _menu,
         tray,
         usage: std::cell::RefCell::new(None),
+        auth_in_flight: std::cell::RefCell::new(None),
         usage_refresh_tx,
         daemon_conn,
         rt_handle,
@@ -401,6 +405,13 @@ pub(super) fn open_window(
     );
     // engine usage meter: 後から開いた window も、届き済みの snapshot から始める（次の push を待たない）。
     ui.sidebar_state.engine_usage = app.usage.borrow().clone();
+    // ログイン待ちも同じ: 待機中に開いた window でも「キャンセル」から始める。
+    ui.auth_in_flight = app
+        .auth_in_flight
+        .borrow()
+        .as_ref()
+        .map(|f| f.target.clone());
+    ui.sidebar_state.activity.auth_in_flight = ui.auth_in_flight.clone();
 
     let boot = Boot {
         webview,

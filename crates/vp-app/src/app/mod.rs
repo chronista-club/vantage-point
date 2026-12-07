@@ -280,6 +280,11 @@ pub fn run() -> anyhow::Result<()> {
                     on_misc::usage_updated(&app, &mut windows, snapshot);
                     return;
                 }
+                // ログイン待ちも app 全体の状態（待てる席がプロセスに 1 つ）。全 window に配る。
+                if let AppEvent::AuthFlowPhase(phase) = event {
+                    on_sidebar::auth_flow_phase_all(&app, &mut windows, phase);
+                    return;
+                }
                 if let AppEvent::MenuClicked(ref id) = event {
                     if app
                         .tray
@@ -649,7 +654,9 @@ fn dispatch_window_event(event: AppEvent, ui: &mut state::UiState, boot: &boot::
         }
         AppEvent::ActivityUpdate(snap) => on_misc::activity_update(ui, boot, *snap),
         AppEvent::UpdateFlowPhase(applying) => on_sidebar::update_flow_phase(ui, boot, applying),
-        AppEvent::AuthFlowPhase(phase) => on_sidebar::auth_flow_phase(ui, boot, phase),
+        // event loop が window へ振り分ける前に拾って全 window に配る（`auth_flow_phase_all`）。
+        // ここへは来ない。
+        AppEvent::AuthFlowPhase(_) => {}
         AppEvent::UpdateCheckResult(result) => {
             crate::webview::push_sidebar::update_check_result(&boot.webview, result)
         }
