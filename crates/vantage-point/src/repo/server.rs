@@ -1753,8 +1753,8 @@ mod tests {
     /// `/api/update/check` が **`DaemonState.update` を読んで**応答すること、および
     /// 撤去した update route が 404 であること（slim Step 3 — 呼び手ゼロの 6 route を撤去）。
     ///
-    /// `update: Some` の check は GitHub API に出るのでここでは叩かない（param 検証で止まる
-    /// `force=true` 無し current_version は `manual_update_check_requires_the_calling_app_version`）。
+    /// `update: Some` で GitHub API に出る check はここでは叩かない（`force=true` で
+    /// `current_version` が欠けた時の 400 は `manual_update_check_requires_the_calling_app_version`）。
     #[tokio::test]
     async fn daemon_router_keeps_update_check_only() {
         // update 不在 → 503。`DaemonState::new()` は update: None
