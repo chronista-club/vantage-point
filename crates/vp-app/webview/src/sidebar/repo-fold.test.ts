@@ -1,4 +1,3 @@
-// mem_1ChNtdQKHrSB78Ppek2etg — lead 行の折りたたみ（sub lane 開閉）を見やすくする
 import { describe, expect, it } from "vitest";
 import { foldItemCount, foldedSummary, type FoldContent } from "./repo-fold";
 
@@ -23,7 +22,6 @@ describe("foldItemCount — lead 行の下に畳まれる物の数", () => {
 	});
 
 	it("hint（repo stopped など）を出している間は、その 1 行が中身", () => {
-		// hint の間は lane 行を描かない（RepoAccordion の Show fallback）ので、内訳は数えない
 		expect(foldItemCount(content({ hint: true }))).toBe(1);
 		expect(foldItemCount(content({ hint: true, subs: 2 }))).toBe(1);
 	});

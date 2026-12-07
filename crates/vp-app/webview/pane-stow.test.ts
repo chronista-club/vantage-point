@@ -1,5 +1,3 @@
-// Pane のしまうモード（creo mem_1CfbF4m1sGusje8oMouTu8）: 名札の「しまう」→ rail の縦中央 → click で戻す。
-// 裁定（mako 2026-10-01）: しまう動詞は名札（pane 級）/ 戻すは rail のアイコン（しまった一覧 = lane 級）。
 import { expect, it } from 'vitest'
 import { build } from 'esbuild'
 import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'
@@ -63,11 +61,8 @@ it('rail の縦中央に、しまった pane のアイコンが並び、click �
     expect(items[0]!.getAttribute('data-label')).toContain('claude#1')
     clickDom(items[0]!)
     expect((window as unknown as { unstowed: unknown[] }).unstowed).toEqual([{ lane: 'stow-test/main', id: 'chat-session-1' }])
-    // 別 lane の一覧は無視する（rail は表示 lane のもの）
     dispatchDom(doc, new window.CustomEvent('vp:stowed-panes', { detail: { lane: 'other/main', panes: [] } }))
     expect(doc.querySelectorAll('.rail-stowed').length).toBe(2)
-    // lane 切替: rail は自分から一覧を要求する（lane-panes が先に流していても落とさない）。
-    // 2026-10-02 実機: 切り替えて戻ると一覧が消え、しまった pane を戻せなくなった（順序依存）
     const h2 = window as unknown as { demanded: unknown[]; rail: { setLane(a: string | null): void } }
     h2.demanded = []
     doc.addEventListener('vp:stowed-panes-demand', e => h2.demanded.push((e as unknown as CustomEvent).detail))
@@ -84,7 +79,6 @@ it('rail の縦中央に、しまった pane のアイコンが並び、click �
       { id: 'lane-code', kind: 'code', label: 'Code' },
     ] } }))
     expect(doc.querySelectorAll('.rail-stowed').length).toBe(2)
-    // badge: しまった pane に動きがあれば点く
     dispatchDom(doc, new window.CustomEvent('vp:pane-activity', { detail: { lane: 'stow-test/main', id: 'lane-code' } }))
     expect(doc.querySelectorAll('.rail-stowed')[1]!.classList.contains('has-badge')).toBe(true)
     expect(doc.querySelectorAll('.rail-stowed')[0]!.classList.contains('has-badge')).toBe(false)

@@ -1,4 +1,3 @@
-// mem_1Cf1r1bEcTcknGH3Xk3naa — capture belongs to its chosen Atlas, not the active Project.
 import { expect, it } from 'vitest'
 import { build } from 'esbuild'
 import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'

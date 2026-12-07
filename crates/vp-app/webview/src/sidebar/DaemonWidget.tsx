@@ -1,26 +1,10 @@
-/**
- * sidebar 下部の 2 段（doc 58 ③ — 分け方 = アーキテクチャの scope 境界、mako 2026-08-19）:
- *
- * - [`CreoIdRow`] … **creo 段**の住人（cloud scope）。Shell が ACTIONS（BucketList）と
- *   同じ `.vp-creo-zone` に並べる。offline は段ごと dim = creo 依存を名札付きで隔離。
- * - [`MachineStrip`] … **machine 帯**（最下、machine scope = daemon ⚙️ + hub + devices 🧲）。
- *   健康なら 1 行サマリだけ、click で詳細（stats / hub nodes / devices 入口）が展開。
- *   非健康 signal（offline / update あり / 機材譲渡中）はサマリ行にも出す —
- *   「畳んであるから気づけない」を作らない。
- *
- * `ActivitySnapshot`（Rust が 5s 周期で push）を消費する。旧 DaemonWidget
- * （11 行 ≈ 340px 常時表示）はこの 2 export に分解されて退役。
- *
- * engine usage meter（spec mem_1ChMLKCMUvC73JHTLjG3xg）も machine scope の住人なので MachineStrip に
- * 置く: 畳んだ 1 行には最も逼迫しているエンジンの % だけ（`Cdx 95%`、severity で色）、展開すると
- * 5 エンジンのゲージ・窓ごとの %・リセットまでの時間・「更新」ボタン。値は `SidebarState.engine_usage`。
- */
 import { For, Show, createSignal, onCleanup } from "solid-js";
 import { CreoIcon } from "@chronista-club/creo-ui-icons-web";
 import type { EngineUsage } from "../generated/EngineUsage";
 import { sidebar } from "./store";
 import { sendIpc } from "./ipc";
 import { agentDisplayName, agentIcon } from "./lane";
+import { gearBadge } from "../../devices";
 import {
 	formatResetIn,
 	pctText,
@@ -30,7 +14,6 @@ import {
 	worstGauge,
 } from "./usage";
 
-/** ISO 8601 の `started_at` から相対 uptime 文字列を作る。 */
 function formatUptime(iso: string | null | undefined, nowMs: number): string {
 	if (!iso) return "—";
 	const t = Date.parse(iso);
@@ -43,7 +26,6 @@ function formatUptime(iso: string | null | undefined, nowMs: number): string {
 	return `${h}h ${m % 60}m ago`;
 }
 
-/** activity snapshot の共通導出（MachineStrip / CreoIdRow が共用）。 */
 export function useActivity() {
 	const a = () => sidebar.activity;
 	const online = () => a().node_online;
@@ -52,14 +34,8 @@ export function useActivity() {
 			? `daemon v${a().daemon_version ?? "?"} — P${a().repo_count} R${a().running_repo_count}`
 			: "daemon offline";
 
-	// chronista-hub federation 接続状態（Daemon 行の下に常時表示）。`/api/health` の `hub`:
-	// "connected" / "connecting" / "disconnected" / "disabled"、未取得 or 旧 daemon は空文字。
-	// connected のみ緑 dot、それ以外は .offline（赤）。disabled / 空 / daemon offline では非表示
-	// （federation を使っていない daemon にノイズを出さない）。
 	const hub = () => a().hub ?? "";
 	const hubConnected = () => hub() === "connected";
-	// hub の向こうの available nodes（daemon が 45s 周期 discover で更新、切断で空に戻る）。
-	// Hub 行の label に「· N nodes」を足し、行の直下に handle を常時リスト表示する。
 	const hubDaemons = () => a().hub_nodes ?? [];
 	const hubLabel = () => {
 		switch (hub()) {
@@ -78,44 +54,20 @@ export function useActivity() {
 		}
 	};
 	const showHub = () => online() && hub() !== "" && hub() !== "disabled";
-	// hub 接続の auth 状態（`/api/health` の `hub_auth`）: "credentialed" / "anonymous" / 空。
-	// 表示の SSOT は file でなく「接続がどう成立したか」— login 済み file があっても接続が
-	// 匿名なら Login を出す（再ログイン + 再接続が正しい復旧手順のため）。
 	const hubCredentialed = () => (a().hub_auth ?? "") === "credentialed";
 
-	// 宛先ごとの credential 状態（`/api/health` の `auth_targets`、local file の判定）。
-	// ⚠️ `hub_auth` とは別物 — あちらは hub 接続の副産物なので **hub を切ると読めない**。
-	// こちらは hub と無関係に「creo にログイン済みか」が言えるので、Creo ID 行の根拠になる。
+	// hub_auth は hub 接続の副産物で hub を切ると読めない。Creo ID のログイン判定は hub と無関係な auth_targets で行う。
 	const authState = (target: string) => a().auth_targets?.[target] ?? "none";
 	const creoValid = () => authState("creo") === "valid";
-	/** どれか 1 つでも token を持っていれば Creo ID にはログイン済み（identity は共通）。 */
 	const signedIn = () => authState("hub") !== "none" || authState("creo") !== "none";
 
 
-	// Devices 🧲 — machine scope の物理 device。 device 一覧は main area の Devices pane が render、
-	// ここ (Daemon レベルの Devices) は pane を開く入口 + 接続 device 数 badge。
-	const devices = () => sidebar.devices ?? [];
-	const devicesActive = () => sidebar.active_component?.kind === "devices";
-	// 艦隊スイッチ（`vp midi off`）で機材を他アプリへ譲っているか。
-	//
-	// ⚠️ `/api/health` の `services` ではなく **device 一覧そのもの**から導く。sidebar は
-	// `services` を一切読んでいないので、そちらに出しても読み手ゼロになる。device 一覧は
-	// daemon-device channel で既にリアルタイムに来ているので、新しい配管が要らない。
-	const released = () => devices().some((d) => d.hold_reason === "released");
-	// VP が実際に掴んでいる台数。「7 台見えているが掴んでいるのは 2 台」を言い分ける
-	// （残りは parser 対応外 = 最初から他アプリと取り合っていない）。
-	const heldCount = () => devices().filter((d) => d.held).length;
+	const devicesActive = () => sidebar.devices_active;
+	const deviceBadge = () => gearBadge(sidebar.devices ?? []);
 
-	// in-app update: daemon の定期チェック (起動時 + 24h) が検知した新 release。
-	// update_available 時のみ Daemon widget 直下に「更新する」CTA を出す。latest_version は
-	// ボタン label + `update:apply` IPC の payload (Rust 側の native ダイアログ文言に使う)。
 	const updateAvailable = () => a().update_available;
-	// 適用フロー実行中 (AppEvent::UpdateFlowPhase 由来の GUI local 状態、health 由来ではない)。
 	const updateApplying = () => a().update_applying;
 	const latestVersion = () => a().latest_version ?? undefined;
-	// ログイン待ち（browser の callback 待ち）の宛先。GUI local 状態（AppEvent::AuthFlowPhase）。
-	// 待っている間は Login ボタンを「キャンセル」にする — browser を閉じても押し直せるように
-	// （2026-12-07 mako 報告「ブラウザを閉じるとボタンが反応しなくなる」）。
 	const authInFlight = () => a().auth_in_flight ?? null;
 
 	return {
@@ -131,10 +83,8 @@ export function useActivity() {
 		authState,
 		creoValid,
 		signedIn,
-		devices,
 		devicesActive,
-		released,
-		heldCount,
+		deviceBadge,
 		updateAvailable,
 		updateApplying,
 		latestVersion,
@@ -142,12 +92,6 @@ export function useActivity() {
 	};
 }
 
-/**
- * 認証ボタン 1 個が送る IPC を決める（純関数 — sidebar と設定画面で同じ規則を使う）。
- *
- * - その宛先がログイン待ちなら **キャンセル**（待てる席は 1 つなので宛先は付けない）
- * - 認証済みならログアウト、それ以外はログイン（別宛先の待機中に押した場合は Rust 側が張り替える）
- */
 export function authAction(
 	inFlight: string | null,
 	target: "hub" | "creo",
@@ -157,10 +101,6 @@ export function authAction(
 	return valid ? { t: "auth:logout", target } : { t: "auth:login", target };
 }
 
-/**
- * Creo ID 行（doc 57 Phase 2 → doc 58 ③ で creo 段へ）— **identity の席**。
- * hub とは独立（identity は 1 つ、token は宛先ごと、service はそれを使う側）。
- */
 export function CreoIdRow() {
 	const v = useActivity();
 	return (
@@ -177,7 +117,6 @@ export function CreoIdRow() {
 				<span class="vp-daemon-line">
 					Creo ID{v.signedIn() ? "" : " — signed out"}
 				</span>
-				{/* creo（ACTIONS の同期先）の席。hub と独立に張り替えられる。 */}
 				<button
 					type="button"
 					class="vp-hub-auth-btn"
@@ -201,14 +140,8 @@ export function CreoIdRow() {
 	);
 }
 
-/**
- * machine 帯（doc 58 ③）— daemon ⚙️ + hub + devices 🧲 の 1 行サマリ + click 展開。
- */
 export function MachineStrip() {
 	const v = useActivity();
-	// uptime 表示を 30s 周期で tick させる (started_at は不変なので時計側を signal 化)。
-	// ⚠️ useActivity ではなくここに置く — now() の読み手は本 component の uptime 行だけで、
-	// CreoIdRow にまで timer を張るのは無駄 (review 2026-08-19)。
 	const [now, setNow] = createSignal(Date.now());
 	const timer = setInterval(() => setNow(Date.now()), 30_000);
 	onCleanup(() => clearInterval(timer));
@@ -217,12 +150,8 @@ export function MachineStrip() {
 			<summary class="vp-daemon-summary">
 				<span class={["vp-daemon-dot", { offline: !v.online() }]}  />
 				<span class="vp-daemon-line">{v.summary()}</span>
-				{/* 非健康 signal は畳んでいても見える（サマリ行の右端に集約） */}
 				<Show when={v.showHub() && !v.hubConnected()}>
 					<span class="vp-machine-flag" title={v.hubLabel()}>hub!</span>
-				</Show>
-				<Show when={v.released()}>
-					<span class="vp-machine-flag" title="vp midi off で機材を他アプリへ譲っています">譲渡中</span>
 				</Show>
 				<Show when={v.online() && v.updateAvailable()}>
 					<span class="vp-machine-flag update" title={`v${v.latestVersion() ?? "?"} が利用可能`}>
@@ -344,9 +273,7 @@ export function MachineStrip() {
 				<div
 					class={["vp-agent-row", { active: v.devicesActive() }]}
 
-					onClick={() =>
-						sendIpc({ t: "stand:select", path: "", kind: "devices" })
-					}
+					onClick={() => sendIpc({ t: "devices:select" })}
 				>
 					<span class="vp-agent-icon">
 						<CreoIcon
@@ -355,21 +282,15 @@ export function MachineStrip() {
 						/>
 					</span>
 					<span class="vp-agent-title">{agentDisplayName("devices")}</span>
-					<Show when={v.released()}>
-						<span
-							class="vp-agent-badge released"
-							title="vp midi off で機材を他アプリへ譲っています（`vp midi on` で戻す）"
-						>
-							譲渡中
-						</span>
-					</Show>
-					<Show when={v.devices().length > 0}>
-						<span
-							class="vp-agent-badge"
-							title={`${v.heldCount()} 台を掴んでいます（見えている ${v.devices().length} 台のうち）`}
-						>
-							{v.heldCount()}/{v.devices().length}
-						</span>
+					<Show when={v.deviceBadge()}>
+						{(badge) => (
+							<span
+								class="vp-agent-badge"
+								title={`VP で使用中 ${badge().held} 台（lnx に接続中の ${badge().present} 台のうち）`}
+							>
+								{badge().held}/{badge().present}
+							</span>
+						)}
 					</Show>
 				</div>
 			</div>
@@ -377,12 +298,7 @@ export function MachineStrip() {
 	);
 }
 
-/**
- * engine usage meter の展開部 — 5 エンジンのゲージと窓ごとの内訳、「更新」ボタン。
- *
- * 「更新」は daemon に refresh を上げるだけ（結果は push で届く）。grok は MCP server まで立ち上がる
- * ので daemon はこのボタン（と tray の Refresh Usage）の時だけ問い合わせる。連打は daemon がまとめる。
- */
+// grok は問い合わせで MCP server まで立ち上がるので、daemon はこのボタン（と tray）の時だけ usage を問い合わせる。
 function UsagePanel(props: { now: number }) {
 	const snapshot = () => sidebar.engine_usage ?? null;
 	return (
@@ -415,7 +331,6 @@ function UsagePanel(props: { now: number }) {
 	);
 }
 
-/** 1 エンジン分: 代表の枠のゲージ + 窓ごとの行（部分枠は 1 段静かに）+ 取得失敗の理由。 */
 function UsageEngineRow(props: { usage: EngineUsage; now: number }) {
 	const main = () => summaryWindow(props.usage);
 	const severity = () => {

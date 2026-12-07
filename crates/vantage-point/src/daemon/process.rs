@@ -1,16 +1,10 @@
-//! Daemon プロセスのライフサイクル管理
-//!
-//! PIDファイルによる生存確認、バックグラウンド自動起動、停止 (SIGTERM / HTTP graceful) を提供する。
-//! daemon 本体の起動は `crate::repo::run_daemon`（旧 `process::run_daemon` は呼び手が無く
-//! 棚卸し 9-2 PR-3 で削除）。
-
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "macos")]
 mod launch_agent;
 
-// MIDI task recovery (12s) + client close (2s) + scheduling margin.
+// MIDI task の回復 (12s) + client close (2s) + scheduling の余裕。
 pub(crate) const DAEMON_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 fn wait_until_stopped(timeout: std::time::Duration, mut is_running: impl FnMut() -> bool) -> bool {
@@ -25,37 +19,24 @@ fn wait_until_stopped(timeout: std::time::Duration, mut is_running: impl FnMut()
     true
 }
 
-/// Daemon の作業ディレクトリ（PIDファイル等を格納）
-///
-/// VP_PROFILE 分離: profile ごとに隔離する（brew=`vp` / dev=`vp-dev`、 [`vp_paths::app_dir_name`]）。
-/// これが無いと dev binary の `daemon status/stop` が固定 temp path 経由で brew（本番）の
-/// pidfile を読み、 誤って本番 daemon を掴む/停止する（2026-07-01 混在事故と同クラスの leak）。
-/// XDG state ではなく temp_dir 配下なのは「reboot で消える pidfile」慣習を維持するため。
+/// profile で分けないと dev binary が本番 daemon の pidfile を掴んで止めてしまう。
+/// temp_dir 配下なのは pidfile を reboot で消すため。
 pub fn daemon_dir() -> PathBuf {
     std::env::temp_dir().join(vp_paths::app_dir_name())
 }
 
-/// PIDファイルのパス
 pub fn pid_file() -> PathBuf {
     daemon_dir().join("daemon.pid")
 }
 
-/// Daemon が生きているか確認する
-///
-/// 1. PIDファイルを読み取り、`kill(pid, 0)` でプロセスの存在を確認
-/// 2. PIDファイルが無い/古い場合、ポート接続で実際の稼働を確認（フォールバック）
 pub fn is_daemon_running() -> Option<u32> {
-    // 1. PIDファイルベースの確認
     if let Some(pid) = check_pid_file() {
         return Some(pid);
     }
 
-    // 2. フォールバック: ポート接続で daemon の生存を確認
-    //    PIDファイルが壊れた・消えた場合でも制御可能にする
     check_daemon_port()
 }
 
-/// PIDファイルからデーモンの生存を確認
 fn check_pid_file() -> Option<u32> {
     let pid_path = pid_file();
     if !pid_path.exists() {
@@ -68,13 +49,11 @@ fn check_pid_file() -> Option<u32> {
     if alive {
         Some(pid)
     } else {
-        // プロセスが死んでいる場合、古いPIDファイルを掃除
         let _ = std::fs::remove_file(&pid_path);
         None
     }
 }
 
-/// daemon ポートに接続して PID を取得（PIDファイル不在時のフォールバック）
 fn check_daemon_port() -> Option<u32> {
     let url = format!("http://[::1]:{}/api/health", crate::cli::daemon_port());
     let client = reqwest::blocking::Client::builder()
@@ -84,7 +63,6 @@ fn check_daemon_port() -> Option<u32> {
     let resp = client.get(&url).send().ok()?;
     let health: crate::cli::HealthResponse = resp.json().ok()?;
 
-    // PIDファイルを復元する
     let dir = daemon_dir();
     if let Err(e) = std::fs::create_dir_all(&dir) {
         tracing::warn!("PIDファイルディレクトリ作成失敗: {}", e);
@@ -100,7 +78,6 @@ fn check_daemon_port() -> Option<u32> {
     Some(health.pid)
 }
 
-/// PIDファイルを書き出す
 pub fn write_pid_file() -> Result<()> {
     let dir = daemon_dir();
     std::fs::create_dir_all(&dir)?;
@@ -114,7 +91,6 @@ pub fn write_pid_file() -> Result<()> {
     Ok(())
 }
 
-/// PIDファイルを削除する
 pub fn remove_pid_file() {
     let path = pid_file();
     if path.exists() {
@@ -126,9 +102,6 @@ pub fn remove_pid_file() {
     }
 }
 
-/// daemon がまだ起動していなければバックグラウンドで自動起動する
-///
-/// `vp sp start` から呼ばれる。既に起動済みならそのPIDを返す。
 pub fn ensure_daemon_running(port: u16) -> Result<u32> {
     if let Some(pid) = is_daemon_running() {
         tracing::info!("daemon は既に起動中 (PID: {})", pid);
@@ -137,13 +110,11 @@ pub fn ensure_daemon_running(port: u16) -> Result<u32> {
 
     tracing::info!("daemon を自動起動します (port: {})", port);
 
-    // 自分自身の実行ファイルを `vp daemon` として起動
     let child = std::process::Command::new(std::env::current_exe()?)
         .args(["daemon", "--port", &port.to_string()])
         // GUI/launchd 起動の最小 PATH が daemon → repo へ伝播するのを spawn 最上流で断つ。
         .env("PATH", crate::spawn_env::augmented_spawn_path())
-        // LANG も PATH と対称に補強。 launchd の C ロケール伝播を daemon spawn 最上流で断ち、
-        // 子 PtySlot の utf8_locale() がこの LANG を継承して UTF-8 に解決できるようにする。
+        // LANG も同様に補強し、子 PtySlot が UTF-8 ロケールを継承できるようにする。
         .env("LANG", crate::spawn_env::utf8_locale())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -155,16 +126,8 @@ pub fn ensure_daemon_running(port: u16) -> Result<u32> {
     Ok(pid)
 }
 
-/// Windows 専用: daemon に HTTP graceful shutdown を要求し clean exit を待つ。
-///
-/// Windows の `process_terminate` は `TerminateProcess` = hard kill で SIGTERM 相当が無く、
-/// DETACHED_PROCESS の daemon には console-ctrl も届かない。daemon が既に listen している
-/// `POST /api/shutdown`（`shutdown_token.cancel()`）を叩いて `run_daemon` を正常終了させ、
-/// embedded surrealkv を Drop で flush/close させる。Unix は `process_terminate` = SIGTERM が
-/// 既に graceful なので不要（この関数は呼ばない）。
-///
-/// 戻り値: graceful に exit したか（false = RPC 不達 / timeout → caller が hard kill に移行）。
-/// surrealkv の stale LOCK は Windows では OS が自動解放するため、hard kill fallback でも安全。
+/// Windows には SIGTERM 相当が無く DETACHED_PROCESS には console-ctrl も届かないため、
+/// `/api/shutdown` で正常終了させて surrealkv を Drop で flush/close させる。
 #[cfg(windows)]
 fn try_graceful_shutdown(pid: u32) -> bool {
     let port = crate::cli::daemon_port();
@@ -193,19 +156,14 @@ fn try_graceful_shutdown(pid: u32) -> bool {
     false
 }
 
-/// PIDを指定してDaemonプロセスを停止する
 pub fn stop_daemon(pid: u32) -> Result<()> {
     tracing::info!("Daemon 停止要求 (PID: {})", pid);
 
     // u32 → i32 overflow は Unix の kill(2) で扱えないため早期 Err
-    // (Phase W1 で Windows 向け OpenProcess/TerminateProcess を導入する際は
-    //  Windows DWORD に合わせてこの制限を外す)
     if i32::try_from(pid).is_err() {
         anyhow::bail!("PID {} が i32 範囲外 — 停止対象として不正", pid);
     }
 
-    // Windows: SIGTERM 相当が無く TerminateProcess は hard kill のため、先に HTTP graceful
-    // shutdown を試して surrealkv を clean close させる。失敗/timeout 時は下の hard kill に移行。
     #[cfg(windows)]
     if try_graceful_shutdown(pid) {
         tracing::info!("Daemon graceful shutdown 完了 (PID: {})", pid);
@@ -213,17 +171,13 @@ pub fn stop_daemon(pid: u32) -> Result<()> {
         return Ok(());
     }
 
-    // SIGTERM を送信
     if !crate::platform::process_terminate(pid) {
         tracing::warn!("SIGTERM 送信失敗 (PID: {}) — 既に死んでいる可能性", pid);
         remove_pid_file();
         return Ok(());
     }
 
-    // PIDファイルはDaemon側のシャットダウン処理で削除される
-    // ただし、Daemonが応答しなかった場合のフォールバック
-    // 注: ポートフォールバック（check_daemon_port）は使わない。
-    //      シャットダウン中はポートがまだ開いていることがあり、誤検出で SIGKILL を送ってしまうため。
+    // port での生存確認は使わない。shutdown 中は port がまだ開いていて、誤検出で SIGKILL を送ってしまう。
     if !wait_until_stopped(DAEMON_STOP_TIMEOUT, || {
         check_pid_file().is_some_and(|running_pid| running_pid == pid)
     }) {
@@ -236,19 +190,8 @@ pub fn stop_daemon(pid: u32) -> Result<()> {
     Ok(())
 }
 
-// ============================================================================
-// L1 lifecycle (Phase C ⑤): macOS LaunchAgent 常駐化（login always-on + crash 自動再起動）
-// ============================================================================
-//
-// `vp daemon start` は foreground blocking、`ensure_daemon_running` は bg auto-spawn のみで、
-// login 永続も crash 自動復帰も無い。LaunchAgent（10+ 年 stable な launchd 機構、SMAppService
-// = macOS 13+ は L3）で daemon を always-on にする。plist を `~/Library/LaunchAgents/` に
-// 置くだけで次回 login から `RunAtLoad` が起こし、`KeepAlive=true` が crash を自動再起動する。
-
-/// LaunchAgent の Label（plist の Label key + launchctl の service 名）。
 pub const LAUNCH_AGENT_LABEL: &str = "club.chronista.vantage-point.daemon";
 
-/// XML 特殊文字を escape する（plist の動的文字列＝path / PATH env に `&` 等が混じっても壊さない）。
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -257,17 +200,8 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// LaunchAgent plist の中身を生成する（純関数: data → calculation、env/fs に触れない）。
-///
-/// - `ProgramArguments` = `[<vp_binary>, daemon, --port, <port>]`（`ensure_daemon_running` と同形）
-/// - `RunAtLoad=true`（login always-on）/ `KeepAlive=true`（crash 自動再起動）
-/// - `EnvironmentVariables.PATH` = `path_env`（GUI/launchd の痩せた PATH では mise/claude が
-///   解決不能なので augmented を渡す。SSOT は [`crate::spawn_env::augmented_spawn_path`]）
-/// - `EnvironmentVariables.LANG` / `LC_CTYPE` = `lang`（launchd は LANG を剥がして C ロケールに
-///   するため、配下の tmux client が utf8=0 → 日本語など CJK が `_` 化する。UTF-8 ロケールを
-///   焼いて断つ。SSOT は [`crate::spawn_env::utf8_locale`]。PATH/TERM と同根の launchd env stripping）
-/// - `StandardOut/ErrPath` = `log_dir` 配下（daemon は `vp daemon` 経路で自前 file log を持たないため、
-///   crash-restart loop の調査用に launchd へ stdout/stderr を捕捉させる）
+/// launchd は PATH を痩せさせ LANG を剥がす（C ロケールで CJK が化ける）ので、PATH と UTF-8 ロケールを焼く。
+/// stdout/stderr は crash-restart loop の調査用に launchd に捕捉させる。
 pub fn generate_launch_agent_plist(
     vp_binary: &Path,
     port: u16,
@@ -275,13 +209,8 @@ pub fn generate_launch_agent_plist(
     lang: &str,
     log_dir: &Path,
 ) -> String {
-    // daemon は入力・wire・lane 表示を支える開発エディタの半身。Standard では CPU 時間が
-    // 約 99% utility だった（2026-10-21 実測）ため、build と同段にせず Interactive とする。
-    // XNU task_compute_main_thread_qos は DAEMON_INTERACTIVE の main thread を LEGACY
-    // (= default) にするので、lane は通常 spawn に任せる。default の強制上限ではない。
-    // spawn 属性 DEFAULT は EINVAL、fork 後の pthread 指定は EPERM（小実験）。
-    // 出典・実験・反映後の実測手順は docs/design/85-build-priority.md。
-    // build は scripts/mise/vp.rb の utility 指定を維持する。
+    // Standard だと CPU 時間の大半が utility に落ちるので、build と同段にせず Interactive にする。
+    // XNU は DAEMON_INTERACTIVE の main thread を default QoS にするので lane は通常 spawn でよい。
     let exec = xml_escape(&vp_binary.to_string_lossy());
     let path_env = xml_escape(path_env);
     let lang = xml_escape(lang);
@@ -326,7 +255,6 @@ pub fn generate_launch_agent_plist(
     )
 }
 
-/// LaunchAgent plist のパス（`~/Library/LaunchAgents/<label>.plist`）。
 #[cfg(target_os = "macos")]
 pub fn launch_agent_plist_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| {
@@ -335,11 +263,6 @@ pub fn launch_agent_plist_path() -> Option<PathBuf> {
     })
 }
 
-/// LaunchAgent を install する（idempotent）。plist を書き出し、launchctl で即時 load する。
-///
-/// plist を `~/Library/LaunchAgents/` に置くだけで**次回 login から** `RunAtLoad` が起こすが、
-/// 今すぐ有効化するため bootout(既存)→登録解除待ち→bootstrap 再試行→health 確認を行う。
-/// install と restart の repair_launch_agent は、この確認を通った場合だけ成功を報告する。
 #[cfg(target_os = "macos")]
 pub fn install_launch_agent(vp_binary: &Path, port: u16) -> Result<PathBuf> {
     use anyhow::Context;
@@ -363,21 +286,18 @@ pub fn install_launch_agent(vp_binary: &Path, port: u16) -> Result<PathBuf> {
     std::fs::write(&plist_path, content)
         .with_context(|| format!("plist 書き出し失敗: {}", plist_path.display()))?;
 
-    // launchctl で即時 reload（modern API: bootout→bootstrap、gui/<uid> domain）。
     let uid = unsafe { libc::getuid() };
     let domain = format!("gui/{uid}");
     launch_agent::reload(&domain, &plist_path, port)?;
     Ok(plist_path)
 }
 
-/// LaunchAgent を uninstall する（idempotent）。launchctl で unload し plist を削除する。
 #[cfg(target_os = "macos")]
 pub fn uninstall_launch_agent() -> Result<()> {
     use anyhow::Context;
 
     let uid = unsafe { libc::getuid() };
     let service_target = format!("gui/{uid}/{LAUNCH_AGENT_LABEL}");
-    // 未 load でも error は無視（idempotent）。
     let _ = std::process::Command::new("launchctl")
         .args(["bootout", &service_target])
         .output();
@@ -390,21 +310,9 @@ pub fn uninstall_launch_agent() -> Result<()> {
     Ok(())
 }
 
-// ============================================================================
-// L1 lifecycle (Windows): Task Scheduler 常駐化（logon always-on + crash 自動再起動）
-// ============================================================================
-//
-// macOS の LaunchAgent 対応物。schtasks で「ログオン時トリガ + 失敗時再起動」の task を
-// 登録する。`vp daemon --port N`（foreground daemon = plist の ProgramArguments と同形）を
-// action に焼き、Task Scheduler が supervisor になる。run-as-user (InteractiveToken) 必須:
-// system/LocalSystem だと %USERPROFILE% / Creo credential / surrealkv data_dir を見失う。
-//
-// LaunchAgent との対応: LogonTrigger=RunAtLoad / RestartOnFailure=KeepAlive /
-// InteractiveToken+LeastPrivilege=user 実行(admin 不要)。Hidden は task の表示設定で QoS とは別。
-// surrealkv の stale LOCK は Windows では OS が TerminateProcess で自動解放するため
-// 再起動が self-heal する（実測確定 2026-07-05）→ clear_stale_lock の Windows 移植は不要。
+// run-as-user (InteractiveToken) 必須: LocalSystem だと %USERPROFILE% / Creo credential / data_dir を見失う。
+// surrealkv の stale LOCK は Windows では OS が自動解放するので、再起動で self-heal する。
 
-/// Task Scheduler の task 名（profile 分離: dev/brew を別 task に）。
 #[cfg(windows)]
 pub fn scheduled_task_name() -> String {
     match vp_paths::vp_profile() {
@@ -413,7 +321,6 @@ pub fn scheduled_task_name() -> String {
     }
 }
 
-/// task を実行する user（`USERDOMAIN\USERNAME`）。InteractiveToken の Principal / LogonTrigger 用。
 #[cfg(windows)]
 fn current_user() -> String {
     let user = std::env::var("USERNAME").unwrap_or_default();
@@ -423,13 +330,6 @@ fn current_user() -> String {
     }
 }
 
-/// Task Scheduler task 定義 XML を生成する（純関数: data → calculation、env/fs に触れない）。
-///
-/// - `Actions.Exec` = `<vp_binary> daemon --port <port>`（plist の ProgramArguments と同形）
-/// - `LogonTrigger`（logon always-on）/ `RestartOnFailure`（crash 自動再起動、KeepAlive 相当）
-/// - `Principal` = InteractiveToken + LeastPrivilege（run-as-user、admin 不要）
-/// - `ExecutionTimeLimit=PT0S`（daemon なので無制限）/ `Hidden`（コンソール窓なし）/
-///   `MultipleInstancesPolicy=IgnoreNew`（二重起動抑止）/ バッテリ時も停止しない
 #[cfg(windows)]
 pub fn generate_task_xml(vp_binary: &Path, port: u16, user: &str, task_uri: &str) -> String {
     let command = xml_escape(&vp_binary.to_string_lossy());
@@ -506,17 +406,13 @@ pub fn generate_task_xml(vp_binary: &Path, port: u16, user: &str, task_uri: &str
 /// UTF-8 だと "The task XML is malformed" 等で弾かれるため。
 #[cfg(windows)]
 fn write_utf16le_bom(path: &Path, s: &str) -> std::io::Result<()> {
-    let mut bytes: Vec<u8> = vec![0xFF, 0xFE]; // UTF-16LE BOM
+    let mut bytes: Vec<u8> = vec![0xFF, 0xFE];
     for unit in s.encode_utf16() {
         bytes.extend_from_slice(&unit.to_le_bytes());
     }
     std::fs::write(path, bytes)
 }
 
-/// Task Scheduler task を install する（idempotent、`/f` で既存を上書き）。
-///
-/// XML を temp に書き出し `schtasks /create /xml` で登録する（macOS の
-/// 「plist 書き出し + launchctl」と同型の file + shell-out）。戻り値 = 登録した task 名。
 #[cfg(windows)]
 pub fn install_scheduled_task(vp_binary: &Path, port: u16) -> Result<String> {
     use anyhow::Context;
@@ -541,7 +437,7 @@ pub fn install_scheduled_task(vp_binary: &Path, port: u16) -> Result<String> {
         ])
         .output()
         .context("schtasks /create 実行失敗（schtasks が PATH に無い？）")?;
-    let _ = std::fs::remove_file(&xml_path); // best-effort cleanup
+    let _ = std::fs::remove_file(&xml_path);
 
     if !out.status.success() {
         // schtasks の出力は console codepage のことがあるので lossy で best-effort 表示。
@@ -556,19 +452,13 @@ pub fn install_scheduled_task(vp_binary: &Path, port: u16) -> Result<String> {
     Ok(task_name)
 }
 
-/// Task Scheduler task を uninstall する（idempotent、未登録でも error にしない）。
-///
-/// macOS の `launchctl bootout`（稼働 daemon も停止）と parity を取るため、 `/end` で
-/// 稼働インスタンス（= 常駐中の daemon）を止めてから `/delete` する。 hard 停止で残る
-/// stale surrealkv LOCK は Windows では OS が自動解放するため次回起動が self-heal する。
+/// `launchctl bootout` と揃えるため、`/end` で稼働中の daemon を止めてから `/delete` する。
 #[cfg(windows)]
 pub fn uninstall_scheduled_task() -> Result<String> {
     let task_name = scheduled_task_name();
-    // 稼働中インスタンスを停止（未稼働なら no-op）。
     let _ = std::process::Command::new("schtasks")
         .args(["/end", "/tn", &task_name])
         .output();
-    // task 削除（未登録でも error は無視 = idempotent）。
     let _ = std::process::Command::new("schtasks")
         .args(["/delete", "/tn", &task_name, "/f"])
         .output();
@@ -579,13 +469,11 @@ pub fn uninstall_scheduled_task() -> Result<String> {
 mod tests {
     use super::*;
 
-    /// PIDファイルを共有するテスト間の競合を防ぐミューテックス
     static PID_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn test_daemon_dir_path() {
         let dir = daemon_dir();
-        // temp_dir 配下の app_dir_name (profile 準拠: brew "vp" / dev "vp-dev")。
         // "vp" 固定 assert だと VP_PROFILE=dev 環境の cargo test で偽陽性に落ちる。
         assert!(dir.starts_with(std::env::temp_dir()));
         assert_eq!(dir.file_name().unwrap(), vp_paths::app_dir_name());
@@ -595,7 +483,6 @@ mod tests {
     fn test_pid_file_path() {
         let path = pid_file();
         assert!(path.to_string_lossy().contains("daemon.pid"));
-        // daemon_dir() 配下であることを確認
         assert_eq!(path.parent().unwrap(), daemon_dir());
     }
 
@@ -608,17 +495,14 @@ mod tests {
             "ja_JP.UTF-8",
             Path::new("/tmp/vp-log"),
         );
-        // Label / 常駐 key / ProgramArguments / port / PATH / LANG / log path を含む。
         assert!(plist.contains("<string>club.chronista.vantage-point.daemon</string>"));
         assert!(plist.contains("<string>/usr/local/bin/vp</string>"));
         assert!(plist.contains("<string>daemon</string>"));
         assert!(plist.contains("<string>32000</string>"));
         assert!(plist.contains("<key>RunAtLoad</key>"));
         assert!(plist.contains("<key>KeepAlive</key>"));
-        // mem_1CgDj7Ks1Znq41SQqTkUg1: GUI の応答を支える daemon を build と同段にしない。
         assert!(plist.contains("<key>ProcessType</key>\n    <string>Interactive</string>"));
         assert!(plist.contains("/opt/homebrew/bin:/usr/bin"));
-        // CJK blackout 対策: LANG / LC_CTYPE が UTF-8 ロケールで焼かれている。
         assert!(plist.contains("<key>LANG</key>"));
         assert!(plist.contains("<key>LC_CTYPE</key>"));
         assert!(plist.contains("<string>ja_JP.UTF-8</string>"));
@@ -627,7 +511,6 @@ mod tests {
 
     #[test]
     fn test_launch_agent_plist_xml_escapes() {
-        // path / PATH に XML 特殊文字が混じっても plist を壊さない（生の & を残さない）。
         let plist = generate_launch_agent_plist(
             Path::new("/Users/a&b/vp"),
             32000,
@@ -640,8 +523,6 @@ mod tests {
         assert!(!plist.contains("a&b/vp"), "生の & が残ってはいけない");
     }
 
-    /// Task Scheduler XML の要点（action = daemon --port / LogonTrigger / RestartOnFailure /
-    /// run-as-user / 無制限実行）と XML escape を固定する。
     #[cfg(windows)]
     #[test]
     fn test_generate_task_xml_shape() {
@@ -651,10 +532,8 @@ mod tests {
             r"DOMAIN\user",
             r"\VP\daemon",
         );
-        // action = plist の ProgramArguments と同形（daemon --port N）
         assert!(xml.contains("<Arguments>daemon --port 32000</Arguments>"));
-        // keep-alive の主機構 = TimeTrigger + 無期限 Repetition + IgnoreNew（RestartOnFailure は
-        // 外部 kill に発火が不安定なため補助）。 logon always-on / run-as-user / daemon 無制限。
+        // keep-alive の主機構は TimeTrigger + 無期限 Repetition + IgnoreNew（RestartOnFailure は外部 kill に不安定なので補助）。
         assert!(xml.contains("<TimeTrigger>"));
         assert!(xml.contains("<Repetition>"));
         assert!(xml.contains("<Interval>PT1M</Interval>"));
@@ -663,7 +542,6 @@ mod tests {
         assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
         assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
         assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
-        // XML escape（Command path の & を壊さない）
         assert!(xml.contains(r"C:\Users\a&amp;b\vp.exe"));
         assert!(!xml.contains(r"a&b\vp.exe"), "生の & が残ってはいけない");
     }
@@ -671,26 +549,19 @@ mod tests {
     #[test]
     fn test_check_pid_file_stale_pid_cleanup() {
         let _lock = PID_FILE_LOCK.lock().unwrap();
-        // 存在しないPIDのPIDファイルが残っている場合、
-        // check_pid_file は None を返し、ファイルを掃除するべき
-        // 注: is_daemon_running() はポートフォールバックを含むため、
-        //      daemon 稼働中に誤検出する。PIDファイル単体のテストには check_pid_file を使う。
+        // is_daemon_running() は port でも確認するので、稼働中の daemon を誤検出する。ここでは check_pid_file を使う。
         let dir = daemon_dir();
         let _ = std::fs::create_dir_all(&dir);
         let path = pid_file();
 
-        // 既存のPIDファイルをバックアップ
         let backup = std::fs::read_to_string(&path).ok();
 
-        // ほぼ確実に存在しないPIDを書き込む
-        std::fs::write(&path, "2147483647").unwrap(); // i32::MAX
+        std::fs::write(&path, "2147483647").unwrap();
 
         let result = check_pid_file();
         assert!(result.is_none(), "存在しないPIDなのに Some が返った");
-        // PIDファイルが掃除されていること
         assert!(!path.exists(), "古いPIDファイルが削除されていない");
 
-        // バックアップを復元
         if let Some(content) = backup {
             let _ = std::fs::create_dir_all(&dir);
             std::fs::write(&path, content).unwrap();
@@ -700,26 +571,21 @@ mod tests {
     #[test]
     fn test_check_pid_file_overflow_pid() {
         let _lock = PID_FILE_LOCK.lock().unwrap();
-        // i32::MAX を超えるPIDがPIDファイルに書かれた場合、
-        // check_pid_file は安全に None を返すべき
         let dir = daemon_dir();
         let _ = std::fs::create_dir_all(&dir);
         let path = pid_file();
 
         let backup = std::fs::read_to_string(&path).ok();
 
-        // u32::MAX は i32::try_from で失敗する
         std::fs::write(&path, u32::MAX.to_string()).unwrap();
 
         let result = check_pid_file();
         assert!(result.is_none(), "オーバーフローPIDが Some を返した");
 
-        // バックアップを復元（PIDファイルが消えている場合に備え）
         if let Some(content) = backup {
             let _ = std::fs::create_dir_all(&dir);
             std::fs::write(&path, content).unwrap();
         } else {
-            // バックアップなし → ファイルを削除して元の状態に
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -734,9 +600,7 @@ mod tests {
     #[test]
     fn test_stop_daemon_nonexistent_pid() {
         let _lock = PID_FILE_LOCK.lock().unwrap();
-        // 存在しないPIDへの stop_daemon はエラーにならず正常終了すべき
-        // SIGTERM送信失敗 → PIDファイル掃除 → Ok
-        let result = stop_daemon(2147483647); // i32::MAX — まず存在しない
+        let result = stop_daemon(2147483647);
         assert!(
             result.is_ok(),
             "存在しないPIDへの stop_daemon がエラーを返した: {:?}",
@@ -746,7 +610,6 @@ mod tests {
 
     #[test]
     fn test_stop_daemon_overflow_pid() {
-        // i32 に収まらないPIDへの stop_daemon はエラーを返すべき
         let overflow_pid = i32::MAX as u32 + 1;
         let result = stop_daemon(overflow_pid);
         assert!(
@@ -755,7 +618,7 @@ mod tests {
         );
     }
 
-    // mem_1Cg8P1aoBWatWQaaVTMXo5: only disposable test processes receive signals.
+    // signal を送るのは使い捨ての test process だけ。
     #[test]
     fn graceful_wait_is_bounded_and_returns_early_after_exit() {
         let mut checks = 0;

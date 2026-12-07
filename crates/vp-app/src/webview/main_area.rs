@@ -1,119 +1,28 @@
-//! Main area — 単一 wry WebView 内で複数 Pane kind の content を切替表示
-//!
-//! ## VP-94 Phase 2 / VP-100
-//!
-//! Phase 1 (VP-95) では sidebar accordion + Pane state を Rust 側に整備した。
-//! Phase 2 では main area を **canvas + terminal の 2 WebView から、単一 WebView** に
-//! 統合する (β 戦略)。
-//!
-//! 単一 WebView 内に各 PaneKind の content を全部 mount しておき、
-//! `window.setActivePane({kind, paneId, previewUrl})` で表示切替する。
-//! 非表示 pane は `display:none` で隠すだけなので、xterm.js + PTY 接続は維持される。
-//!
-//! ## レイアウト
-//! ```text
-//! ┌──────────────────────────────────────────┐
-//! │ pane-host (relative container)            │
-//! │ ┌──────────────────────────────────────┐ │
-//! │ │ pane-lane (xterm.js, agent/shell) │ │
-//! │ │ ────────────────────────────────────  │ │
-//! │ │ pane-preview  (iframe)                │ │
-//! │ │ ────────────────────────────────────  │ │
-//! │ │ pane-empty    (no selection)          │ │
-//! │ └──────────────────────────────────────┘ │
-//! └──────────────────────────────────────────┘
-//! ```
-//!
-//! 同時に表示されるのは 1 つの pane のみ (Phase 2)。
-//! 複数 pane の同時表示 (split / overlay / tab) は Phase 3 で。
-//!
-//! ## IPC contract
-//! - **Rust → main**: `window.setActivePane({kind, paneId, previewUrl})`
-//! - **main → Rust**: 既存の terminal IPC (`{t:'in'/'resize'/'ready'/'copy'/'debug'}`) のみ
-//!
-//! ## PTY 接続
-//! Phase 2 時点では xterm.js 1 instance が PTY 1 つに接続。複数 agent/shell pane を
-//! 作っても全部同じ PTY を共有する。pane ごとの PTY 分離は Phase 3 で。
+use serde::Serialize;
 
-use serde::{Deserialize, Serialize};
-
-/// Rust から main area JS に渡す active pane の payload
 #[derive(Debug, Clone, Serialize)]
 pub struct ActivePaneInfo<'a> {
-    /// Pane kind ("lane" | "preview" | "board" | "runner" | "devices" | "empty" | null)
-    /// null = 何も active でない (空状態を表示)。
-    /// VP-142 cleanup (PR-ε-4): legacy "canvas" kind 削除 (PR-ε-3 で board body が Smart Canvas surface 物理化)
     pub kind: Option<&'a str>,
     pub pane_id: Option<&'a str>,
-    /// Preview kind の URL (preview kind 以外では None)
-    pub preview_url: Option<&'a str>,
-    /// この Lane が gui (root mode="gui"、sessions 由来 — doc 53 R1) か。terminal kind でのみ意味を持つ。
-    ///
-    /// chat lane は engine-less (pid=None) が正常形で **xterm instance を持たない**ため、
-    /// JS の `showLane` が「xterm が無い = 表示すべき内容が無い」と誤判定して
-    /// `#lane-empty` placeholder を ChatView の上に被せてしまう。 本 flag で
-    /// 「xterm は無いが ChatView が内容を持つ」を伝え、 placeholder を抑止する。
+    /// chat lane は xterm instance を持たないので、これが無いと JS の `showLane` が内容無しと誤判定し
+    /// `#lane-empty` placeholder が ChatView を覆う。
     pub chat: bool,
-    /// Conversation 共通ヘッダ (操縦席) の cwd chip 用: この lane の cwd (絶対 path)。
-    /// header は `~` 短縮 + 中略で表示し、click で full path を clipboard copy する。
-    /// terminal kind でのみ意味を持つ。None = lane 不明 / 非 lane pane (chip 非表示)。
-    ///
-    /// cwd は address (pane_id) から導出できない唯一の lane 情報なので、setActivePane に
-    /// 相乗りさせて運ぶ (新しい配信チャネルは増やさない — 既存 lane 状態配信経路)。
     pub cwd: Option<&'a str>,
-    /// Conversation 共通ヘッダの branch chip 用: sub lane の git branch
-    /// (`sub_status.branch` 由来、「安価に取れる場合のみ」)。
-    /// main / 取得不能時は None (chip 非表示)。
     pub branch: Option<&'a str>,
-    /// Conversation 共通ヘッダの lane 名 chip 用: `LaneInfo.name`（表示名）。
-    /// 現状 server 側は常に None のため JS 側は addr 由来の短縮名に fallback するが、
-    /// 将来 name が populate された時にヘッダだけ古い表示に取り残されないよう
-    /// cwd / branch と同じ経路で供給しておく（JS 側 entry.tsx は受け取り済み）。
     pub lane_name: Option<&'a str>,
-    /// Conversation 共通ヘッダの session chip 用: active engine の session id
-    /// （`LaneInfo.engine_session_id` 由来）。tui は ConversationEvent が流れないため
-    /// event 経路では供給されず、この setActivePane 相乗りが唯一の供給路になる
-    /// （gui では event 由来の真値が上書きする — LaneHeader 側で OR merge）。
+    /// tui は ConversationEvent が流れないので、session chip の供給路はこの相乗りだけ。
     pub session_id: Option<&'a str>,
-    /// Conversation 共通ヘッダの chip prefix 用: **root session の agent**（= slot に載る engine 種別、
-    /// "claude" / "codex" / "grok" 等）。session chip の engine 別 prefix 導出に使う。doc 39 P4-C:
-    /// 供給値は `LaneInfo.agent_name`（root の engine）優先で、無ければ lane 固定 `agent` に
-    /// fallback（push_active_view が解決済み — cross-engine root で chip prefix が正しく点く）。
     pub agent: Option<&'a str>,
 }
 
-/// `window.setActivePane(info)` を呼ぶ JS スニペットを生成
 pub fn build_set_active_pane_script(info: &ActivePaneInfo<'_>) -> String {
     let json = serde_json::to_string(info).unwrap_or_else(|_| "null".into());
     format!("window.setActivePane({})", json)
 }
 
-/// Pane slot の矩形 (CSS pixel、main area 左上原点)
-///
-/// VP-100 γ-light: HTML grid の slot 矩形を JS の ResizeObserver から
-/// IPC で Rust に push する。Phase 2 時点では store するだけ、Phase 4+ で
-/// native overlay が追加された時にこの値で `tao::Window::set_position` を
-/// 同期する。詳細は memory:vp_app_native_overlay_resize_ghost.md。
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct SlotRect {
-    pub x: f64,
-    pub y: f64,
-    pub w: f64,
-    pub h: f64,
-}
-
-/// 統合 HTML から外部 script 化した SolidJS bundle (doc 48 Phase 1)。
-/// `MAIN_VIEW_ASSETS` (app.rs) が `vp-asset://app/*.bundle.js` として baked 配信し、
-/// `VP_WEBVIEW_DEV=<assets dir>` 設定時は `web_assets::serve` の disk-read が優先される
-/// (= cargo build なしの bundle 差替え = HMR)。vendor 静的 JS/CSS は inline のまま
-/// (dev loop で変わるのは bundle だけ)。
 pub const EDITOR_HOST_BUNDLE_JS: &str = include_str!("../../assets/editor-host.bundle.js");
 pub const SIDEBAR_BUNDLE_JS: &str = include_str!("../../assets/sidebar.bundle.js");
 
-/// Main area の HTML (xterm.js + canvas placeholder + preview iframe + empty state)
-///
-/// 旧 `terminal::TERMINAL_HTML` を発展させたもの。xterm.js 周りの copy/paste / OSC 52 /
-/// Creo tokens 統一は維持。kind 切替を window.setActivePane で行う。
 pub const MAIN_AREA_HTML: &str = concat!(
     r#"<!doctype html>
 <html lang="en" data-theme="contrast-dark">
@@ -137,10 +46,8 @@ pub const MAIN_AREA_HTML: &str = concat!(
 </style>
 <style>
 "#,
-    // xterm.css は生成物 — build.mjs が node_modules/@xterm/xterm から複写する
-    // (*.bundle.js と同じ扱い、build.rs が存在を guard)。bundle 側から head へ注入せず
-    // ここに焼くのは、直後に続く app 側の上書き規則 (.xterm-viewport::-webkit-scrollbar 等) が
-    // **同じ <style> の後ろ**に来る cascade 順を保つため。
+    // xterm.css を bundle から注入せずここに焼くのは、直後の上書き規則（.xterm-viewport::-webkit-scrollbar 等）が
+    // 同じ <style> の後ろに来る cascade 順を保つため。
     include_str!("../../assets/xterm.css"),
     r#"
 html,body{margin:0;padding:0;height:100%;width:100%;background:var(--color-surface-bg-base);color:var(--color-text-primary);font-family:var(--vp-font-sans),var(--typography-family-sans);font-weight:300;}
@@ -250,7 +157,7 @@ body.rsb-open #right-sidebar{display:flex;}
    による visibility gating を廃止、 left/top/width/height/opacity を JS (Frame Engine renderer.ts) で
    制御する形に inversion。 Pane は分割で生まれるのではなく、 frame 全体に対する transform を持つ
    独立 portable object として配置される (LSCM 公理 A1 と同型構造)。
-   `.active` class は legacy 互換 (sendSlotRect / showLane gate) のため renderer が primary pane に
+   `.active` class は legacy 互換 (showLane gate) のため renderer が primary pane に
    付け替える、 表示制御自体は opacity が司る。 transition 速度は creo-ui-editor-host の token として
    `--frame-transition-ms` で runtime 編集可能 (Ctrl+Shift+E)。 */
 :root{
@@ -446,8 +353,7 @@ body.pane-resizing iframe{pointer-events:none;}
 /* VP-141 (PR-ε-2): Pane header chrome — pane に「ヘッダ + body」 構造を持たせる共通 chrome。
    icon + agent 名 + breadcrumb + actions (Clear 等) を提供。 terminal pane (Conversation、 xterm.js
    full-bleed) は header なしで除外。 .pane-header と .pane-body は両方 position:absolute なので
-   .pane.agent/empty の display:grid context から opt-out される (centering は body 側の
-   `.center` modifier で個別制御)。 */
+   .pane.agent/empty の display:grid context から opt-out される。 */
 .pane-header{
   position:absolute;
   top:0;left:0;right:0;height:var(--vp-nameplate-h);
@@ -511,8 +417,6 @@ iconify-icon{display:inline-flex;align-items:center;flex-shrink:0;vertical-align
   top:var(--vp-nameplate-h);left:0;right:0;bottom:0;
   overflow:auto;
 }
-.pane-body.center{display:grid;place-items:center;}
-.pane-body iframe{width:100%;height:100%;border:0;background:#fff;}
 /* board (board) pane — doc 52 §10 wave 0: lane tiling の 1 枚。#lane-panes > * の absolute inset を
    受けた上で、中身を plate / content / history-strip の縦並びにする。solid surface で載せて
    背後の xterm が透けないようにする（旧 pp-overlay の可読性対策の後継）。 */
@@ -611,25 +515,9 @@ body.rsb-open #edge-rail{display:none !important;}
   box-shadow:0 0 10px color-mix(in srgb, var(--color-brand-primary,#3b82f6) 55%, transparent);}
 @keyframes board-badge-pulse{50%{opacity:.35;}}
 @media (prefers-reduced-motion:reduce){#board-handle.has-badge #board-handle-badge{animation:none;}}
-/* Devices 🧲 pane: device 一覧の行。名前と IN/OUT バッジが素の連結で「Roto-ControlIN · OUT」に
-   見えていた（2026-07-23 実機）— gap + バッジの弱色化で読めるように。 */
+/* Devices 🧲 pane: 中身は lnx の機材設定（midi-use.ts が mount し、自前の style を持つ）。 */
 .device-list{display:flex;flex-direction:column;gap:2px;padding:10px 16px;}
-.devices-device{display:flex;align-items:baseline;gap:10px;}
-.devices-device-io{color:var(--color-text-tertiary,#8a8fa3);font-size:.78em;letter-spacing:.06em;}
-/* 計器: 掴んでいるか（● 掴んでいる / ◌ 譲渡中 / ○ 対応外）と、最後に触られた時刻。
-   name を伸ばして状態は右寄せにする — 一覧を縦に走査したとき dot が縦一列に揃う。 */
-.devices-device-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-.devices-device-hold{flex:0 0 auto;display:inline-flex;align-items:baseline;gap:4px;
-  font-size:.78em;color:var(--color-text-tertiary,#8a8fa3);}
-.devices-device-dot{font-size:.9em;line-height:1;}
-.devices-device-touch{flex:0 0 auto;min-width:5.5em;text-align:right;
-  font-size:.78em;color:var(--color-text-tertiary,#8a8fa3);font-variant-numeric:tabular-nums;}
-/* 掴んでいる = 生きている色。譲渡中は「user が意図してそうした」ので警告色にはしない
-   （壊れていない — 貸しているだけ）。対応外は最も静かに置く。 */
-.devices-device[data-hold="held"] .devices-device-hold{color:var(--lg-cyan-dim,#1C6C7C);}
-.devices-device[data-hold="released"] .devices-device-hold{color:var(--sb-conn-auto,#FFF76B);}
-.devices-device[data-hold="unsupported"] .devices-device-hold{opacity:.55;}
-.devices-empty{color:var(--color-text-tertiary,#8a8fa3);padding:10px 16px;margin:0;}
+.device-list:empty{display:none;}
 /* board markdown render 領域 (PR-ε-3 で mcp__show 経由 markdown が流れ込む rendering target)。
    font zero-start (2026-07-11): 旧 Mizolet/みぞれ 直指定を principal token に置換 (2 書体統一)。 */
 /* ink stage（doc 52 §3）: #board-content を充填 + overlay / palette の位置決め基準。 */
@@ -695,7 +583,6 @@ body.rsb-open #edge-rail{display:none !important;}
 .board-content table{border-collapse:collapse;margin:.5rem 0;}
 .board-content th,.board-content td{border:1px solid var(--color-surface-border-subtle);padding:4px 8px;}
 .board-content hr{border:0;border-top:1px solid var(--color-surface-border-subtle);margin:1rem 0;}
-.pp-placeholder{color:var(--color-text-tertiary);font-style:italic;}
 /* content_type=html: sandbox iframe を board pane いっぱいに広げる。
    renderBoard が container に .board-content-html を付与し full-bleed に切り替える。 */
 .board-content.board-content-html{padding:0;height:100%;}
@@ -707,14 +594,9 @@ body.rsb-open #edge-rail{display:none !important;}
 /* VP-140: display:none/active gate 廃止、 always display:grid。 visibility は opacity (Frame Engine) が司る. */
 /* VP-142 cleanup: .pane.canvas rules 削除 (pane-canvas HTML element 削除に伴い)。
    board body が Smart Canvas surface を物理化したため pane-canvas は vestigial。 */
-.pane.preview iframe{width:100%;height:100%;border:0;background:#fff;}
-/* Phase 5-A: Repo-scope Agent placeholder panes (board/runner ほか) */
+/* Devices pane（`.pane.agent`）。⚠️ `p` の規則は Devices の 3D 表示の notice（midi-device-view.ts）にも効く。 */
 .pane.agent{display:grid;place-items:center;}
-.pane.agent main{text-align:center;max-width:520px;padding:0 24px;}
-.pane.agent h1{font-weight:500;font-size:1.6rem;margin:0 0 .5rem;color:var(--color-text-primary);}
 .pane.agent p{color:var(--color-text-tertiary);margin:.25rem 0;font-size:.95rem;}
-.pane.agent .sub{font-size:.85rem;color:var(--color-text-tertiary);opacity:.85;margin-top:1rem;line-height:1.6;}
-.pane.agent .brand{color:var(--color-brand-primary);}
 .pane.empty{display:grid;place-items:center;}
 .pane.empty main{text-align:center;color:var(--color-text-tertiary);}
 .pane.empty h1{font-weight:400;font-size:1.1rem;margin:0;}
@@ -760,19 +642,14 @@ body.rsb-open #edge-rail{display:none !important;}
      aria-label="サイドバーの幅"></div>
 <div id="host" data-region="center">
   <!-- 各 .pane の attribute 規約 (VP-141 で 2 attribute に分離):
-       - data-kind="..."     : 静的 (HTML hardcode、 「lane」「preview」 等の kind classification)
+       - data-kind="..."     : 静的 (HTML hardcode、 「lane」「devices」 等の kind classification)
        - data-app-pane="..." : 静的 (HTML hardcode、 app scope の creo-ui-layout が配置を引く pane id、
                                app-pane-registry.ts の APP_PANE_REGISTRY と 1:1 — id / data-kind も同じ行が持つ。
                                pane を足す時は表とここの両方に置く (shell-registries.dom.test.ts が 1:1 を固定、
                                doc 87 §8.2)。旧 frame-engine の data-frame-id を doc 87 §1.1 で改名 —
                                「frame」は motion 層の語に残す、doc 49 §5)
-       - data-pane-id="..."  : 動的 (active pane 切替時に active-pane.ts が Lane address 等で
-                               setAttribute、 VP-100 γ-light native overlay sync 用 / Phase 4+ 同期 target)
-       配置の住所と legacy native overlay sync の attribute を分離しているのは、 Lane click で
-       legacy 側 setAttribute が静的な住所を hijack して配置の lookup が undefined
-       → 非表示投影 → pane が見えなくなる回帰を防ぐため (VP-141 fix)。 ⚠️ だから data-app-pane を
-       data-pane-id に寄せてはいけない。
-       VP-100 γ-light: ResizeObserver が slot rect を IPC で送る (Phase 4+ で native overlay 同期に使う)。 -->
+       ⚠️ data-app-pane は静的な住所なので、active 切替などで動的に書き換えてはいけない（VP-141 —
+       旧 data-pane-id の動的書き換えが住所を hijack して pane が見えなくなった回帰）。 -->
   <!-- Phase 2.5 (per-Lane instance) → doc 50 §4.6 A6: pane-lane 内の #lane-panes に
        (lane, session) ごとの xterm.js instance を mount。 active な instance だけ display:block。 -->
   <!-- VP-140 fail-safe: pane-lane は Frame Engine が apply される前から visible にしておく。
@@ -900,38 +777,8 @@ body.rsb-open #edge-rail{display:none !important;}
        (`pane-board` 内 `<div id="board-content">`) が Smart Canvas surface を物理化
        したため vestigial。 doc 13 §10 Q-3 (= Smart Canvas 配置) も PR-ε-3 で確定済。 -->
 
-  <div class="pane preview" id="pane-preview" data-kind="preview" data-app-pane="preview">
-    <div class="pane-header">
-      <div class="pane-title">
-        <span class="pane-icon"><iconify-icon icon="ph:magnifying-glass"></iconify-icon></span>
-        <span class="pane-name">Preview</span>
-        <span class="pane-breadcrumb" id="preview-breadcrumb">about:blank</span>
-      </div>
-    </div>
-    <div class="pane-body">
-      <iframe id="preview-frame" src="about:blank" sandbox="allow-same-origin allow-scripts"></iframe>
-    </div>
-  </div>
   <!-- doc 52 §10 wave 0: Board は app 層の pane を退役し、lane tiling の board pane
-       （#lane-board、上方 #lane-panes 内）へ引っ越した。runner / Devices / Preview は app pane のまま。 -->
-  <div class="pane agent" id="pane-runner" data-kind="runner" data-app-pane="runner">
-    <div class="pane-header">
-      <div class="pane-title">
-        <span class="pane-icon"><iconify-icon icon="ph:plant"></iconify-icon></span>
-        <span class="pane-name">Runner</span>
-        <span class="pane-breadcrumb">Code Runner</span>
-      </div>
-      <div class="pane-actions">
-        <button class="pane-action-btn" data-action="close-pane" title="閉じる — 元の配置に戻る"><iconify-icon icon="ph:x"></iconify-icon></button>
-      </div>
-    </div>
-    <div class="pane-body center">
-      <main>
-        <p>動的生命注入エンジン</p>
-        <p class="sub">Phase 6+ で <span class="brand">Ruby eval / process_runner</span> 結合、 inline result preview を実装予定</p>
-      </main>
-    </div>
-  </div>
+       （#lane-board、上方 #lane-panes 内）へ引っ越した。Devices は app pane のまま。 -->
   <div class="pane agent" id="pane-devices" data-kind="devices" data-app-pane="devices">
     <div class="pane-header">
       <div class="pane-title">
@@ -944,9 +791,7 @@ body.rsb-open #edge-rail{display:none !important;}
       </div>
     </div>
     <div class="pane-body">
-      <div class="device-list" id="device-list">
-        <p class="devices-empty">No devices connected</p>
-      </div>
+      <div class="device-list" id="device-list"></div>
     </div>
   </div>
   <!-- VP-140: 旧 active class を削除 (Frame Engine の empty Scene が opacity 制御するため)。 -->
@@ -1019,7 +864,7 @@ body.rsb-open #edge-rail{display:none !important;}
 <script src="sidebar.bundle.js"></script>
 <!-- 旧 World A（inline xterm JS 976 行）はここにあった。doc 53 §6.5 の畳み込みで
      webview bundle へ移設（`webview/term.ts` = xterm 配線 / `webview/active-pane.ts` =
-     pane 切替 + slot rect）。install は `entry.tsx` の module body 末尾で、実行順は
+     pane 切替）。install は `entry.tsx` の module body 末尾で、実行順は
      inline 時と同じ（bundle は classic blocking script なので文書順で走る）。
      Rust → JS の制御面は単一受け口 `window.vpDispatch` の envelope（SSOT = schema/vp-push.kdl、
      型は codegen が両側に出す）。受け側は webview/dispatch.ts。
@@ -1035,17 +880,11 @@ body.rsb-open #edge-rail{display:none !important;}
 mod tests {
     use super::*;
 
-    /// doc 33: chat lane (gui) は `chat: true` で JS に伝わる。
-    ///
-    /// これが落ちると `showLane` が「xterm instance 無し = 内容無し」と誤判定し、
-    /// `#lane-empty` placeholder が ChatView を覆って「Lane が選択されていません」で
-    /// 固着する（gui が選べない体感バグ）。
     #[test]
     fn active_pane_script_carries_chat_flag_for_gui_lane() {
         let script = build_set_active_pane_script(&ActivePaneInfo {
             kind: Some("lane"),
             pane_id: Some("vp/root"),
-            preview_url: None,
             chat: true,
             cwd: None,
             branch: None,
@@ -1057,13 +896,11 @@ mod tests {
         assert!(script.contains("\"pane_id\":\"vp/root\""));
     }
 
-    /// tui (tui) lane と非 terminal kind は `chat: false`（従来の xterm 判定に従う）。
     #[test]
     fn active_pane_script_chat_false_for_tui_and_stand() {
         let tui = build_set_active_pane_script(&ActivePaneInfo {
             kind: Some("lane"),
             pane_id: Some("vp/sub/x"),
-            preview_url: None,
             chat: false,
             cwd: Some("/Users/mako/repos/vp/.vp/lanes/x"),
             branch: Some("mako/x"),
@@ -1072,15 +909,11 @@ mod tests {
             agent: Some("claude"),
         });
         assert!(tui.contains("\"chat\":false"), "script={tui}");
-        // cwd / branch chip の供給が setActivePane 経由で JS に届くこと（header の情報源）。
         assert!(
             tui.contains("\"cwd\":\"/Users/mako/repos/vp/.vp/lanes/x\""),
             "script={tui}"
         );
         assert!(tui.contains("\"branch\":\"mako/x\""), "script={tui}");
-        // tui の session chip 供給路（engine_session_id 相乗り + engine 種別）。
-        // tui は ConversationEvent が流れないため、この経路が欠けると chip が出ない
-        //（bug mem_1Cd3icsvKiGsQ8TtX8t1FR の再発防止）。
         assert!(
             tui.contains("\"session_id\":\"0196-abcd-ef01\""),
             "script={tui}"
@@ -1090,7 +923,6 @@ mod tests {
         let agent = build_set_active_pane_script(&ActivePaneInfo {
             kind: Some("devices"),
             pane_id: None,
-            preview_url: None,
             chat: false,
             cwd: None,
             branch: None,
@@ -1099,20 +931,6 @@ mod tests {
             agent: None,
         });
         assert!(agent.contains("\"chat\":false"), "script={agent}");
-        // 非 lane pane は cwd/branch を持たない（chip 非表示）。
         assert!(agent.contains("\"cwd\":null"), "script={agent}");
     }
-
-    // ⚠️ 旧「HTML 文字列に対する assert」4 本（`embedded_show_lane_takes_is_chat_arg` /
-    // `embedded_terminal_api_is_session_keyed` / `term_host_is_keyed_by_session_and_never_static` /
-    // `xterm_globals_are_supplied_by_the_bundle`）は World A 畳み込みで撤去した。
-    // 対象の JS が HTML から消えたので assert が空振りするだけになったため。
-    //
-    // これらは doc 53 §6.5.1 が言う「**境界に型が無い**ので検証を HTML 文字列に対する assert で
-    // 代替している」状態そのものだった。
-    //
-    // Rust → JS の名前呼びも **制御面は型で塞いだ**（`schema/vp-push.kdl` を SSOT に codegen が
-    // 両側へ enum / union を出し、受け口は `window.vpDispatch` 1 本）。引数の数が食い違えば
-    // TS のコンパイルが落ちる。残るは高頻度 stream の `vpTerminal.handleOutput` だけで、
-    // これは buffer 方針を別に決める必要があるため移行は別 PR。
 }

@@ -5,7 +5,7 @@ vp-app の GUI は `crates/vp-app/webview/` の SolidJS 2 + xterm.js を esbuild
 
 ## Solid 2 の compiler と更新タイミング
 
-`solid-plugin.mjs` は esbuild で TypeScript の型を除去し、`@solidjs/compiler` で JSX を
+`crates/vp-app/webview/solid-plugin.mjs` は esbuild で TypeScript の型を除去し、`@solidjs/compiler` で JSX を
 DOM コードへ変換する。両段の source map を合成する。app bundle・preview・esbuild を使う
 DOM テストはこの plugin を共用し、Vitest の直接 import は `@solidjs/vite-plugin` を使う。
 DOM API と `JSX` 型は `@solidjs/web`、signal と store は `solid-js` から import する。
@@ -15,17 +15,18 @@ DOM API と `JSX` 型は `@solidjs/web`、signal と store は `solid-js` から
 関数で更新する。`Show keyed` は profile ごとの再マウントを保つため継続使用する。
 
 signal の更新はバッチ反映される。native callback や送信 guard が同じイベント内で更新後の
-状態を読む API は、その境界で `flush()` する。テストのイベント間では `test-utils/solid.ts`
+状態を読む API は、その境界で `flush()` する。テストのイベント間では `crates/vp-app/webview/test-utils/solid.ts`
 の helper で各 bundle の scheduler を反映する。別 bundle へ配る非同期通知は応答まで待つ。
-fixture のファイルパスは `test-utils/paths.ts` で解決し、Vite のブラウザ URL 変換を避ける。
+fixture のファイルパスは `crates/vp-app/webview/test-utils/paths.ts` で解決し、Vite のブラウザ URL 変換を避ける。
 
-`@chronista-club/agent-chat` は `vendor/agent-chat` submodule の `packages/chat` を参照する。
+`@chronista-club/agent-chat` は `vendor/agent-chat/packages/chat`（submodule 内） を参照する。
 新しい worktree では submodule を初期化してから `bun install --frozen-lockfile` を実行する。
 型チェック・DOM テスト・bundle 生成の成功と、WKWebView 上の実機確認は別に記録する。
 
 ## bundle は生成物（commit しない — 2026-07-19 転換）
 
-`assets/editor-host.bundle.js` / `assets/sidebar.bundle.js` は **gitignore の生成物**。
+bundle（例: editor-host.bundle.js / sidebar.bundle.js）は **gitignore の生成物**。
+出力先は `crates/vp-app/webview/build.mjs` が定義する。
 
 | 経路 | bundle 生成 |
 |---|---|
@@ -34,7 +35,7 @@ fixture のファイルパスは `test-utils/paths.ts` で解決し、Vite の�
 | 手元で cargo を直接叩く | 先に `mise run app:bundle`（不在なら vp-app の build.rs が手順を案内して fail） |
 
 bundle の再 embed は `crates/vp-app/build.rs` の `rerun-if-changed` が保証する
-（旧「`touch webview/main_area.rs` の儀式」は不要）。
+（旧「手動 touch の儀式」は不要）。
 
 ### 旧運用と転換理由
 
@@ -51,7 +52,6 @@ pin の役割は git blob から npm version + lockfile へ移った。
 |---|---|---|
 | `@chronista-club/creo-ui-editor-host` | chronista-club/creo-ui | tag `editor-host-vX.Y.Z` push（or workflow_dispatch） |
 | `@chronista-club/creo-ui-icons-web` | chronista-club/creo-ui | tag `icons-web-vX.Y.Z` push（or workflow_dispatch） |
-| `@chronista-club/unison-client` | chronista-club/club-unison | club-unison の publish フロー |
 
 **供給側を更新したら**: 供給 repo で version bump + publish → VP で
 `bun update @chronista-club/<pkg>`（lock 更新を commit）。
@@ -74,15 +74,15 @@ VP_WEBVIEW_DEV=~/repos/vantage-point/crates/vp-app/assets vp app start
 # 3. 編集 → 保存 → View メニュー「Reload WebView」(Cmd+R) で反映。cargo build 不要
 ```
 
-- Reload WebView は **View → Developer Mode ON の時だけ enabled**（Cmd+R も同 gate。
+- Reload WebView は **Settings → Developer Mode ON の時だけ enabled**（Cmd+R も同 gate。
   一般 user の Cmd+R を奪わない）。
 - 未設定 / read 失敗時は焼き込み bundle に fallback（= prod 挙動、壊れない）。
 - creo-ui 側を触る日は下の `bun link` と組み合わせる — 供給側 `bun run build` →
   watch が拾って bundle 再生成 → Cmd+R、で **cross-repo でも cargo 無しの秒ループ**になる。
-- 実装: `webview/assets.rs`（disk-read）+ `webview/main_area.rs`（bundle の外部 `<script src>` 化）。
+- 実装: `crates/vp-app/src/webview/assets.rs`（disk-read）+ `crates/vp-app/src/webview/main_area.rs`（bundle の外部 `<script src>` 化）。
   #494 の復活（#815 で撤去、外部 script 化で発火するようになった）。
 
-## dev loop: creo-ui / club-unison を同時開発する日（bun link）
+## dev loop: creo-ui を同時開発する日（bun link）
 
 npm 化で失った「隣の repo を直して即反映」は `bun link` で一時的に復元する:
 
@@ -114,9 +114,3 @@ sidebar の lane 作成は repo path と名前が一致する結果を待ち、�
 失敗時は入力を保つ。一般エラーは sidebar に表示し、ユーザーが閉じるまで残す。
 chat の受付結果は lane / session / request ID に照合し、本文・画像は失敗表示から入力欄へ戻せる。
 通信失敗で受付結果が不明な場合は、応答を確認してから再送する。
-
-旧生成ファイル `ActiveStand.ts` / `ProjectPaneState.ts` は各々 `ActiveComponent.ts` /
-`RepoPaneState.ts` に移行済みの重複のため撤去。旧 clone folder picker IPC は呼び出す UI と
-結果の消費者がなく、schema・dispatch・native picker をまとめて撤去する。
-公開 Rust adapter と lane component container の削除はこの整理に含めない。repo 内の参照不在だけでは
-外部 API 利用や MIDI runtime の不要性を証明できないため、別途境界を確認して扱う。

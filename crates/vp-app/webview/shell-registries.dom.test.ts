@@ -1,23 +1,5 @@
 // @vitest-environment happy-dom
-// ⚠️ happy-dom なのは route.ts が `@chronista-club/creo-ui/shells` を借りるため（module 評価時に window を引く）。
-/**
- * 3 つの registry（doc 87 §4 / §8.2）— 表と、表が指す実物が 1:1 であることを並べて固定する。
- *
- * | registry | 表 | 実物 |
- * |---|---|---|
- * | pane kind（center の種類） | `APP_PANE_REGISTRY`（app-pane-registry.ts） | `#host` の `.pane[data-app-pane]`（main_area.rs の静的 HTML） |
- * | edge resident（lane の右 edge の住人） | `EDGE_RESIDENT_REGISTRY`（edge-residents.ts） | `#edge-rail` の 3 起点の slot（同上）+ EdgeRail.tsx の描画 + R sidebar への付け替え |
- * | rail（左 edge の相） | `SHELL_RAILS`（src/sidebar/route.ts） | CURail の列と peek（ShellRail.tsx） |
- *
- * ## ⚠️ ここで守るのは PL §5.2 の open-closed
- *
- * どの検査も**表を反復して**書く — 表に 1 行足すと、その行の検査が自動で増える（足した行が実物に
- * 出ていなければここで落ちる）。rail は表に 1 行足した版でも同じ検査を回し、描画・選択・peek が
- * 表だけで決まることを確かめる。導出（場・巡回・kind 解決・並び・付け替え）の open-closed は
- * 各 module の test（`app-pane-registry.test.ts` / `edge-residents.test.ts` / `src/sidebar/route.test.ts`）。
- *
- * 静的 HTML は**ファイルからそのまま**読む（写しを持たない — 写しは本物が変わっても古いまま残る）。
- */
+// happy-dom なのは route.ts が `@chronista-club/creo-ui/shells` を借りるため（module 評価時に window を引く）。
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,7 +18,6 @@ import { SHELL_RAILS } from "./src/sidebar/route";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const rs = readFileSync(join(here, "../src/webview/main_area.rs"), "utf8");
-/** 額縁の静的 DOM（bundle の <script> は読み込まない）。 */
 const staticBody = rs.match(/<body>([\s\S]*?)<\/body>/)![1].replace(/<script[\s\S]*?<\/script>/g, "");
 
 type Probe = Window & {
@@ -112,7 +93,6 @@ beforeAll(async () => {
 	bundle = result.outputFiles[0].text;
 });
 
-/** 表に 1 行足す rail（拡張の契約を確かめる仮の相）。上起点の Actions の後に並ぶ。 */
 function EXTRA_RAIL_SPEC() {
 	return { id: "gallery", route: "/gallery", order: 1.5, label: "Gallery", anchor: "top" } as const;
 }
@@ -134,15 +114,10 @@ afterEach(async () => {
 	for (const win of windows.splice(0)) await win.happyDOM.abort();
 });
 
-/** happy-dom の NodeList は DOM lib の Iterable<Element> と型が合わないので、読む口だけを要求する。 */
 type ElList = { length: number; [i: number]: { id: string; getAttribute(n: string): string | null } };
 const idsOf = (els: ElList) => Array.from({ length: els.length }, (_, i) => els[i].id);
 const attrOf = (els: ElList, name: string) =>
 	Array.from({ length: els.length }, (_, i) => els[i].getAttribute(name));
-
-// ============================================================================
-// 1. pane kind — 表 ⇄ #host の静的 pane
-// ============================================================================
 
 describe("pane kind registry ⇄ #host の静的 pane（doc 49 R1: pane の DOM は作り直さない）", () => {
 	it("`.pane[data-app-pane]` の集合と表の住所は 1:1", () => {
@@ -159,15 +134,10 @@ describe("pane kind registry ⇄ #host の静的 pane（doc 49 R1: pane の DOM 
 			expect(el!.classList.contains("pane")).toBe(true);
 			expect(el!.parentElement!.id).toBe("host");
 			expect(el!.getAttribute("data-app-pane")).toBe(pane.id);
-			// slot rect の kind（active-pane.ts の sendSlotRect）は data-kind を読む
 			expect(el!.getAttribute("data-kind")).toBe(pane.kinds[0]);
 		});
 	}
 });
-
-// ============================================================================
-// 2. edge resident — 表 ⇄ #edge-rail の 3 起点 ⇄ EdgeRail の描画 ⇄ R sidebar の付け替え
-// ============================================================================
 
 describe("edge resident registry ⇄ #edge-rail の 3 起点（doc 82）", () => {
 	const slotIds = (win: Probe, anchor: string) =>
@@ -194,7 +164,6 @@ describe("edge resident registry ⇄ #edge-rail の 3 起点（doc 82）", () =>
 		it(`${r.id}: 静的 HTML の host は中身の持ち主（${r.content}）に合っている`, () => {
 			const win = fixture(staticBody);
 			const host = win.document.getElementById(r.hostId)!;
-			// static = 静的 HTML が中身ごと持つ / solid = 空の host（EdgeRail.tsx が描く）
 			if (r.content === "static") expect(host.children.length).toBeGreaterThan(0);
 			else expect(host.children.length).toBe(0);
 		});
@@ -206,7 +175,6 @@ describe("edge resident registry ⇄ EdgeRail の描画と R sidebar の付け�
 	const mounted = (): Probe => {
 		const win = fixture(staticBody);
 		callDom(win, () => win.mountEdge(LANE));
-		// しまった pane は lane-panes が流す一覧の鏡 — 1 枚しまってあることにする
 		dispatchDom(win.document, new win.CustomEvent("vp:stowed-panes", {
 				detail: { lane: LANE, panes: [{ id: "board", kind: "board", label: "Board" }] },
 			}));
@@ -245,10 +213,6 @@ describe("edge resident registry ⇄ EdgeRail の描画と R sidebar の付け�
 		}
 	});
 });
-
-// ============================================================================
-// 3. rail — 表（と 1 行足した表）⇄ CURail の描画・選択・peek（PL §5.2 の枠そのもの）
-// ============================================================================
 
 describe.each([
 	{ name: "表のまま", extra: false, rails: [...SHELL_RAILS] },

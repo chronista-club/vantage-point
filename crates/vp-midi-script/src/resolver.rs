@@ -1,32 +1,15 @@
-//! スクリプト配置の解決とパストラバーサル防御。
-//!
-//! 解決優先順位:
-//! - `nanokontrol`（`gear_id == "nanokontrol"` または `profile_id == "nanokontrol"`）:
-//!   1. `<scripts_dir>/nanokontrol2.luau`
-//!   2. `<scripts_dir>/nanokontrol.luau`
-//!   3. 同梱ビルトイン `builtin/nanokontrol2.luau`
-//! - その他の機材（`minilab`, `zenith2`, `fgdp`, `generic:...` 等）:
-//!   1. `<scripts_dir>/<gear_id>.luau` / `<scripts_dir>/<sanitized_gear_id>.luau`
-//!   2. `<scripts_dir>/<profile_id>.luau` / `<scripts_dir>/<sanitized_profile_id>.luau`
-//!
-//! `..` やディレクトリ区切りによるパストラバーサルはすべて拒否する。
-
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// 同梱ビルトイン `nanokontrol2.luau` の正規名。
 pub const BUILTIN_NANOKONTROL2_NAME: &str = "nanokontrol2";
 
-/// 同梱ビルトイン `nanokontrol2.luau` のソース本文。
 pub const BUILTIN_NANOKONTROL2_SOURCE: &str = include_str!("../builtin/nanokontrol2.luau");
 
-/// ユーザー設定ディレクトリ配下の既定スクリプト配置先（`~/.config/vp/midi/`）。
 pub fn default_scripts_dir() -> PathBuf {
     vp_paths::vp_config_dir().join("midi")
 }
 
-/// スクリプトの由来。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScriptSourceKind {
@@ -34,7 +17,6 @@ pub enum ScriptSourceKind {
     Builtin,
 }
 
-/// 解決されたスクリプトの所在。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScriptLocation {
     User(PathBuf),
@@ -44,7 +26,6 @@ pub enum ScriptLocation {
     },
 }
 
-/// 解決結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedScript {
     pub location: ScriptLocation,
@@ -70,7 +51,6 @@ fn is_nanokontrol_id(id: &str) -> bool {
     matches!(id, "nanokontrol" | "nanokontrol2")
 }
 
-/// 単一の安全なファイル名 stem としてそのまま使えるか（区切り・`..`・先頭ドットを禁止）。
 fn is_safe_raw_stem(id: &str) -> bool {
     !id.is_empty()
         && !id.trim().is_empty()
@@ -83,7 +63,6 @@ fn is_safe_raw_stem(id: &str) -> bool {
         && !id.chars().any(char::is_whitespace)
 }
 
-/// 機材 ID を安全なファイル名 stem に正規化する。パストラバーサル（`..` を含む等）は `None`。
 pub fn sanitize_gear_id(id: &str) -> Option<String> {
     if id.trim().is_empty() || id.contains("..") || id.contains('\0') || id.starts_with('.') {
         return None;
@@ -131,7 +110,6 @@ fn collect_stems(out: &mut Vec<String>, id: &str) {
     }
 }
 
-/// 指定機材に適用すべきスクリプトを優先順位どおりに解決する。
 pub fn resolve_script(
     scripts_dir: &Path,
     gear_id: &str,
@@ -144,7 +122,6 @@ pub fn resolve_script(
     for stem in candidates {
         let filename = format!("{stem}.luau");
         let path = scripts_dir.join(&filename);
-        // 防御的チェック: 必ず scripts_dir 直下の単一ファイル名であること
         if path.parent() != Some(scripts_dir)
             || path.file_name().and_then(|n| n.to_str()) != Some(filename.as_str())
         {
@@ -169,7 +146,6 @@ pub fn resolve_script(
     None
 }
 
-/// `<scripts_dir>` 直下の `*.luau` ファイルの stem 一覧を返す（昇順）。
 pub fn list_user_script_stems(scripts_dir: &Path) -> Vec<(String, PathBuf)> {
     let Ok(entries) = std::fs::read_dir(scripts_dir) else {
         return Vec::new();
@@ -195,7 +171,6 @@ pub fn list_user_script_stems(scripts_dir: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
-/// 同梱ビルトインを `<scripts_dir>/<name>.luau` へ書き出す（`vp midi scripts eject` 用）。
 pub fn eject_builtin(scripts_dir: &Path, name: &str, force: bool) -> Result<PathBuf, String> {
     let (canonical, source) = match name {
         "nanokontrol2" | "nanokontrol" => (BUILTIN_NANOKONTROL2_NAME, BUILTIN_NANOKONTROL2_SOURCE),
@@ -233,17 +208,14 @@ mod tests {
     #[test]
     fn nanokontrol_resolution_follows_priority_order() {
         let dir = tempfile::tempdir().unwrap();
-        // 1. ユーザーファイル無し → builtin
         let r = resolve_script(dir.path(), "nanokontrol", "nanokontrol").unwrap();
         assert_eq!(r.source_kind(), ScriptSourceKind::Builtin);
 
-        // 2. nanokontrol.luau だけある → nanokontrol.luau
         let nk = dir.path().join("nanokontrol.luau");
         std::fs::write(&nk, "-- fallback").unwrap();
         let r = resolve_script(dir.path(), "nanokontrol", "nanokontrol").unwrap();
         assert_eq!(r.location, ScriptLocation::User(nk));
 
-        // 3. nanokontrol2.luau が最優先
         let nk2 = dir.path().join("nanokontrol2.luau");
         std::fs::write(&nk2, "-- preferred").unwrap();
         let r = resolve_script(dir.path(), "nanokontrol", "nanokontrol").unwrap();
@@ -271,7 +243,6 @@ mod tests {
             ScriptLocation::User(generic)
         );
 
-        // 未配置の既存機材（roto / lpd8 / xtouch）はビルトインを持たない
         assert!(resolve_script(dir.path(), "roto", "roto").is_none());
         assert!(resolve_script(dir.path(), "lpd8", "lpd8").is_none());
         assert!(resolve_script(dir.path(), "xtouch", "xtouch").is_none());
@@ -311,16 +282,13 @@ mod tests {
             std::fs::read_to_string(&out).unwrap(),
             BUILTIN_NANOKONTROL2_SOURCE
         );
-        // 既存ファイルは force=false で拒否
         assert!(eject_builtin(dir.path(), "nanokontrol2", false).is_err());
-        // force=true で上書き成功
         std::fs::write(&out, "-- modified").unwrap();
         eject_builtin(dir.path(), "nanokontrol2", true).unwrap();
         assert_eq!(
             std::fs::read_to_string(&out).unwrap(),
             BUILTIN_NANOKONTROL2_SOURCE
         );
-        // 未知ビルトインはエラー
         assert!(eject_builtin(dir.path(), "unknown", false).is_err());
     }
 }

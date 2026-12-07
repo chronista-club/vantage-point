@@ -1,5 +1,4 @@
 import { testPath } from './test-utils/paths'
-// mem_1Cfgup9xPfPHvwJU2gSDUM — 中央の設定から作業へ戻る。
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { build } from 'esbuild'
 import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'
@@ -22,7 +21,7 @@ beforeAll(async () => {
         window.sent = [];
         window.ipc = { postMessage: m => window.sent.push(JSON.parse(m)) };
         window.selectLane = lane => applySidebarState({ ...emptyState(), active_lane_address: lane });
-        window.selectDevices = () => applySidebarState({ ...emptyState(), active_component: { repo_path: '/repos/vp', kind: 'devices' } });
+        window.selectDevices = () => applySidebarState({ ...emptyState(), devices_active: true });
         window.selectLane('vp/root');
         const style = document.createElement('style');
         style.textContent = SETTINGS_PANEL_CSS;
@@ -186,7 +185,6 @@ describe('settings in the main area', () => {
   it('restores inert state for new panes and cleans up on unmount', async () => {
     const win = fixture()
     callDom(win, () => win.vpSettings.open())
-    // Iconify の外部取得・再試行が未完了でも、pane の入力遮断だけは確認できる。
     const iconRetry = win.setTimeout(() => {}, 60_000)
     const pane = win.document.createElement('div')
     const shielded = new Promise<void>(resolve => {

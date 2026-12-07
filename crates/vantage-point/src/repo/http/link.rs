@@ -1,15 +1,3 @@
-//! `/link` — Editor Link の口（doc 86 §2）。
-//!
-//! creo-ui editor-host（`config.link`）が繋ぐ WebSocket。consumer がブラウザ（creo-ui site / vp-app の
-//! webview）で Unison QUIC を話せないため、doc 45 §2「HTTP は鈍い外殻」に対する **2 つ目の例外**として
-//! HTTP listener に乗せる。新しい listener は作らない（doc 48 D-C「daemon が唯一の listener」）。
-//!
-//! 守り（loopback peer + Origin allowlist、`daemon::link::admit`）は **upgrade の前**に判定して 403 で
-//! 断る。判定後は 1 接続 = 1 task で、`hello` を受けて [`LinkHub`] に面を登録し、以後は
-//! 面 → hub の message を cache に写し、hub → 面 の message（`set` / `get` / `mode`）を書く。
-//! 面の契約（open ごとに hello + snapshot、hub からの set は echo しない）は creo-ui
-//! `docs/design/editor-link.md` が SSOT。
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,17 +13,10 @@ use tokio::sync::mpsc;
 use crate::daemon::link::{self, Inbound, LinkHub};
 use crate::daemon::server::DaemonState;
 
-/// `hello` を待つ上限。面は open 直後に送る契約なので、来ないのは Link ではない何か。
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// `GET /link`（WebSocket upgrade）。
-///
-/// `ConnectInfo` は `serve_with_cleanup` が `into_make_service_with_connect_info` で載せる。
-/// 無ければ extractor が拒む（= 守りの前提が無い構成では開かない、fail closed）。
-///
-/// `WebSocketUpgrade` を `Result` で受けるのは **守りを request の形より先に**置くため。素の
-/// extractor だと upgrade header の無い GET は handler に入る前に 400 で返り、LAN からの scan が
-/// 403（= 弾いた、と log に残る）ではなく 400 で消える。
+/// `WebSocketUpgrade` を `Result` で受けるのは守りを先に置くため。素の extractor だと upgrade header の
+/// 無い GET が 403 でなく 400 で返り、弾いた記録が残らない。
 pub async fn link_handler(
     State(state): State<Arc<DaemonState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -47,20 +28,17 @@ pub async fn link_handler(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     if let Err(rejection) = link::admit(peer, origin.as_deref()) {
-        // 沈黙だと「繋ぎに来ていない」と「弾いている」が区別できないので理由を残す
         tracing::warn!("Editor Link を拒否: {rejection}");
         return (StatusCode::FORBIDDEN, rejection.to_string()).into_response();
     }
     let ws = match ws {
         Ok(ws) => ws,
-        // 守りは通ったが WebSocket の handshake ではない（素の GET 等）→ axum の 400 / 426 をそのまま
         Err(rejection) => return rejection.into_response(),
     };
     let hub = Arc::clone(&state.link);
     ws.on_upgrade(move |socket| serve_link(hub, socket, peer))
 }
 
-/// 1 接続ぶんの task。`hello` → 登録 → 双方向の pump → 切断で登録解除。
 async fn serve_link(hub: Arc<LinkHub>, mut socket: WebSocket, peer: SocketAddr) {
     let hello = match tokio::time::timeout(HELLO_TIMEOUT, wait_for_hello(&mut socket)).await {
         Ok(Some(hello)) => hello,
@@ -101,7 +79,6 @@ async fn serve_link(hub: Arc<LinkHub>, mut socket: WebSocket, peer: SocketAddr) 
             inbound = socket.recv() => match inbound {
                 Some(Ok(Message::Text(text))) => match serde_json::from_str::<Inbound>(text.as_str()) {
                     Ok(msg) => hub.apply(&reg, msg),
-                    // 形が合わないものは黙って捨てる（creo-ui 側 parseInbound と同じ姿勢）
                     Err(_) => tracing::debug!(
                         "Editor Link: 形の合わない message を捨てた surface={}",
                         reg.surface
@@ -112,7 +89,6 @@ async fn serve_link(hub: Arc<LinkHub>, mut socket: WebSocket, peer: SocketAddr) 
                     tracing::debug!("Editor Link: 受信エラー surface={} {e}", reg.surface);
                     break;
                 }
-                // Ping / Pong / Binary — ping への pong は axum が返す
                 Some(Ok(_)) => {}
             },
             outbound = rx.recv() => match outbound {
@@ -131,7 +107,6 @@ async fn serve_link(hub: Arc<LinkHub>, mut socket: WebSocket, peer: SocketAddr) 
     tracing::info!("Editor Link: 面が離れた surface={}", reg.surface);
 }
 
-/// 最初の `hello` を待つ。hello より前の frame は捨てる。閉じたら `None`。
 async fn wait_for_hello(socket: &mut WebSocket) -> Option<(u64, String, String)> {
     loop {
         match socket.recv().await? {
@@ -164,7 +139,6 @@ mod tests {
 
     type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-    /// `/link` だけを持つ router を実 TCP で立てる（ConnectInfo を本番と同じ経路で載せる）。
     async fn spawn_link_server() -> (Arc<DaemonState>, SocketAddr) {
         let state = crate::daemon::server::build_test_daemon_state().await;
         let app = Router::new()
@@ -229,7 +203,6 @@ mod tests {
         panic!("condition not met within 2s");
     }
 
-    /// Origin が allowlist 外なら upgrade の前に 403（ブラウザは WS を開けない）。
     #[tokio::test]
     async fn rejects_foreign_origin_before_upgrade() {
         let (_state, addr) = spawn_link_server().await;
@@ -241,8 +214,6 @@ mod tests {
         }
     }
 
-    /// loopback + 許す Origin → hello で登録 → hub の set が clamp されて届き、snapshot は get の往復で
-    /// 返る → 切断で登録が消える（creo-ui site の dev server を模した一周）。
     #[tokio::test]
     async fn registers_surface_and_pumps_both_directions() {
         let (state, addr) = spawn_link_server().await;
@@ -276,7 +247,6 @@ mod tests {
         assert_eq!(status, "connected");
         assert_eq!(detail["active"], json!("creo-ui"));
 
-        // hub → 面: set は constraints に収めて届く
         let out = hub.set(None, "sb.text.base", json!(5)).expect("set");
         assert!(out.clamped);
         assert_eq!(
@@ -284,7 +254,6 @@ mod tests {
             json!({"t": "set", "id": "sb.text.base", "value": 2.0})
         );
 
-        // 読み: get が届き、面が values を返したら snapshot が返る
         let hub2 = hub.clone();
         let reader = tokio::spawn(async move { hub2.snapshot(None, Duration::from_secs(3)).await });
         assert_eq!(recv_json(&mut ws).await, json!({"t": "get"}));
@@ -297,29 +266,19 @@ mod tests {
         assert_eq!(snap.app, "creo-ui");
         assert_eq!(snap.values.get("sb.text.base"), Some(&json!(2.0)));
 
-        // 面の側の変更は cache に写る
         send_json(
             &mut ws,
             json!({"t": "set", "id": "sb.text.base", "value": 0.75}),
         )
         .await;
-        wait_until(|| {
-            hub.surfaces().len() == 1
-                && futures::executor::block_on(async {
-                    // cache は snapshot 経由でなく surfaces() に出ないので set で確認する:
-                    // 範囲内の値を set して clamped=false を見るだけでは cache は読めないため
-                    // ここは「切断前に 1 回 values を引く」で代替する
-                    true
-                })
-        })
-        .await;
+        wait_until(|| hub.surfaces().len() == 1 && futures::executor::block_on(async { true }))
+            .await;
 
         ws.close(None).await.expect("close");
         wait_until(|| hub.surfaces().is_empty()).await;
         assert_eq!(hub.health().0, "idle");
     }
 
-    /// wire の版が違う hello は 1002 で閉じ、登録しない。
     #[tokio::test]
     async fn closes_on_unsupported_version() {
         let (state, addr) = spawn_link_server().await;
@@ -350,7 +309,6 @@ mod tests {
         assert!(state.link.surfaces().is_empty());
     }
 
-    /// 同じ surface id で繋ぎ直すと新しい接続に置き換わり、古い socket は閉じられる。
     #[tokio::test]
     async fn reconnect_replaces_and_closes_the_old_socket() {
         let (state, addr) = spawn_link_server().await;
@@ -380,7 +338,6 @@ mod tests {
                 .is_some_and(|s| s.mode == link::Mode::On)
         })
         .await;
-        // 古い socket は server 側から閉じられる（None か Close）
         let ended = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 match old.next().await {

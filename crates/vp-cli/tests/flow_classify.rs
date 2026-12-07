@@ -1,4 +1,3 @@
-// mem_1ChSjZ8945Y4MsvU4F2qEf
 use std::{fs, path::Path, process::Command};
 
 fn git(dir: &Path, args: &[&str]) {
@@ -51,7 +50,6 @@ fn classify_uses_target_repo_even_with_foreign_git_environment() {
     git(&target, &["add", "."]);
     git(&target, &["commit", "-m", "rules"]);
     git(&target, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
-    // Test both configured base-ref and origin/HEAD fallback. Neither may consult foreign refs.
     for configured in [true, false] {
         if !configured {
             fs::remove_file(target.join(".vp/sub-files.kdl")).unwrap();

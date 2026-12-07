@@ -1,6 +1,3 @@
-/**
- * spatial-motion — 3D 空間アニメーションの向き・補間・「一度だけ鳴らす」書き込みの検証。
- */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	type CameraPose,
@@ -68,7 +65,7 @@ describe("easeOutCubic / glideStep — カメラの補間", () => {
 	it("時間が来たら終点そのものを返して done（frame の遅れで行き過ぎない）", () => {
 		const s = glideStep(from, to, 999, 400);
 		expect(s).toEqual({ ...to, done: true });
-		expect(s.position).not.toBe(to.position); // 呼び手が書き換えても終点の元を汚さない
+		expect(s.position).not.toBe(to.position);
 	});
 
 	it("samePose は差が無い時だけ真", () => {
@@ -129,7 +126,7 @@ describe("replayMotion — 1 回分の印を書いて消す", () => {
 		replayMotion(el, "dive", "in", 260);
 		vi.advanceTimersByTime(200);
 		replayMotion(el, "dive", "in", 260);
-		vi.advanceTimersByTime(100); // 1 回目の timer の期限（260）を過ぎた
+		vi.advanceTimersByTime(100);
 		expect(el.dataset.dive).toBe("in");
 		vi.advanceTimersByTime(160);
 		expect(el.dataset.dive).toBeUndefined();

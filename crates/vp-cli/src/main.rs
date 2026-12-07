@@ -1,18 +1,3 @@
-//! Vantage Point CLI — AI協働開発プラットフォーム
-//!
-//! Usage:
-//!   vp            # 稼働中インスタンス一覧（vp ps）
-//!   vp sp start   # repo サーバーを起動
-//!   vp lane capture <lane>  # lane console を読む (tmux 非依存)
-//!   vp mcp        # MCPサーバーとして起動（stdio）
-//!   vp daemon     # daemon 管理
-//!
-//! Environment variables:
-//!   VANTAGE_DEBUG=none|simple|detail  # デバッグ表示モード
-//!   VANTAGE_PROJECT_DIR=/path/to/repo  # デフォルトrepoディレクトリ
-//!
-//! Config file: ~/.config/vp/config.kdl
-
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
@@ -21,10 +6,6 @@ use vantage_point::commands;
 use vantage_point::config::Config;
 use vantage_point::mcp;
 
-use commands::file::FileCommands;
-
-// Phase 2.x-e: 旧 Sub Lane crate を vp-cli の lib に統合。
-// `vp` binary が `vp lane` サブコマンド経由で `vp_cli::lane` lib を使う。
 #[cfg(feature = "midi")]
 use commands::midi::MidiCommands;
 use commands::pane::PaneCommands;
@@ -76,12 +57,9 @@ enum Commands {
         #[arg(long)]
         check: bool,
     },
-    /// ペイン操作（コンテンツ表示・レイアウト）
+    /// board 操作（コンテンツ表示・クリア・item 削除）
     #[command(subcommand)]
     Pane(PaneCommands),
-    /// ファイル監視
-    #[command(subcommand)]
-    File(FileCommands),
 
     /// daemon 管理 — 全 Process を統括する常駐プロセス
     ///
@@ -135,7 +113,7 @@ enum Commands {
     #[command(subcommand)]
     App(commands::app::AppCommands),
 
-    /// Creo ID 認証 — `vp auth me` / `vp auth login` / `vp auth logout` (= Phase A2 完成)
+    /// Creo ID 認証 — `vp auth login` / `vp auth logout` / `vp auth status`
     #[command(subcommand)]
     Auth(commands::auth::AuthCommands),
 
@@ -383,13 +361,7 @@ enum LaneCommands {
     },
 }
 
-/// runtime / tracing の起動前に、CLI と daemon の process-global な設定を分ける。
 fn configure_process(command: &Commands) -> cli::TracingRole {
-    // daemon server 本体 (`vp daemon start` / `vp daemon` / subcommand 省略) は stdout/stderr が
-    // spawn 経路依存で闇に落ちる (daemonize・restart-all の Stdio::null・launchd redirect の混在)
-    // ため、VP_DAEMON_LOG_FILE 未設定なら vp_log_dir()/daemon.kdl.log を default にして
-    // init_tracing の file appender 分岐 (rotate 付き) へ固定する。spawn 経路非依存の log SSOT。
-    // Stop/Status 等の短命 subcommand は対象外 (従来どおり stderr)。
     let is_daemon_server = matches!(
         command,
         Commands::Daemon { command: None, .. }
@@ -420,24 +392,18 @@ fn configure_process(command: &Commands) -> cli::TracingRole {
 }
 
 fn main() -> Result<()> {
-    // CLIパース（tracingより先に）
     let cli = Cli::parse();
-    // 引数なし → vp ps（稼働中インスタンス一覧）
     let command = cli.command.unwrap_or(Commands::Ps);
     let tracing_role = configure_process(&command);
 
-    // rustls CryptoProvider を初期化（reqwest/quinn が使う）
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    // VP-192: 旧 config/data パスからの冪等なデータ移行 (config 読み込み前に 1 回)
     vantage_point::config::migrate_legacy_paths();
 
-    // Load config
     let config = Config::load().unwrap_or_default();
 
-    // Initialize tracing
     let debug_mode_for_tracing = parse_debug_env().unwrap_or_default();
-    cli::init_tracing(debug_mode_for_tracing, false, tracing_role);
+    cli::init_tracing(debug_mode_for_tracing, tracing_role);
 
     match command {
         Commands::RestartAll => commands::restart_all::execute(),
@@ -449,11 +415,7 @@ fn main() -> Result<()> {
         } => commands::now::report(&text, lane.as_deref(), session, &config),
         Commands::Sync => commands::sync::execute(),
         Commands::Config { cmd } => match cmd {
-            // 従来の `vp config`（表示のみ、daemon 不要で動く）。
             None => commands::config::execute(&config),
-            // user 設定（settings.kdl）の読み書きは **daemon に頼む**（doc 59 §3 —
-            // 書き手を 1 人にして同時書き込みを構造的に消す）。repos と同じく
-            // per-command Runtime で block_on する。
             Some(cmd) => {
                 let rt = tokio::runtime::Runtime::new()?;
                 rt.block_on(commands::config::execute_settings(cmd))
@@ -461,36 +423,26 @@ fn main() -> Result<()> {
         },
         Commands::Mcp => {
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(mcp::run_mcp_server(None))
+            rt.block_on(mcp::run_mcp_server())
         }
         Commands::Update { check } => commands::update::execute(check),
         Commands::Pane(cmd) => commands::pane::execute(cmd, &config),
-        Commands::File(cmd) => commands::file::execute(cmd, &config),
 
         Commands::Daemon { port, command } => {
-            // subcommand 省略時 (`vp daemon --port N`) は Start にフォールバック。
             let cmd = command.unwrap_or(commands::daemon::DaemonCommands::Start { port });
             commands::daemon::execute(cmd)
         }
-        // doc 44 P1 (fold-in): `vp sp` は退役。repo は daemon プロセス内の
-        // `Arc<RepoState>` になり、外から起動する概念が消えた。lifecycle 操作は
-        // `vp repos start|stop`（名詞を repo から repo へ移した）。
-        // tmux decoupling PR2: `vp hd` / `vp tmux` は退役。 lane の console 操作は
-        // `vp lane capture` / `vp lane nudge` (lane 語彙の後継)。
         #[cfg(feature = "midi")]
         Commands::Midi(cmd) => commands::midi::execute(cmd),
         Commands::Db(cmd) => commands::db::execute(cmd),
 
         Commands::Lane(cmd) => execute_lane(cmd),
         Commands::Repos(cmd) => {
-            // repos 操作は daemon に直接 Unison RPC (async)。 auth/wire/flow と同じ
-            // per-command Runtime で block_on する。
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::repos::execute(cmd))
         }
         Commands::App(cmd) => commands::app::execute(cmd),
         Commands::Auth(cmd) => {
-            // Wire / Flow と同じ pattern — async handler を per-command Runtime で block_on
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::auth::execute(cmd))
         }
@@ -533,10 +485,6 @@ mod startup_tests;
 #[cfg(test)]
 mod logging_tests;
 
-/// `vp shot` ── canonical screenshot 機構の薄い wrapper。
-/// 実装本体は `vantage_point::screenshot` module (trait + 各 OS backend)。
-/// stdout に保存先 path 1 行を吐く (caller が grep / read しやすく)。
-/// 簡易 duration parser ("200ms" / "0.5s" / "1s" など)
 fn parse_duration(s: &str) -> Result<std::time::Duration, String> {
     let s = s.trim();
     if let Some(num) = s.strip_suffix("ms") {
@@ -587,9 +535,6 @@ fn execute_shot(
         title_match: title,
     };
 
-    // ── Phase 5-C v2: series mode ───────────────────────────────────────────
-    // 時系列 capture: 1 回 list_windows + Rect resolve、 以降 loop は capture_rect 直叩き。
-    // swift JIT は最初の 1 回だけ → frame 間 ~50ms / 20fps 上限の高速 capture が可能。
     if series {
         let interval_dur = parse_duration(&interval).map_err(|e| anyhow::anyhow!(e))?;
         let frame_count: u32 = match (count, duration.as_deref()) {
@@ -605,7 +550,6 @@ fn execute_shot(
             (None, None) => anyhow::bail!("--series は --count または --duration が必要"),
         };
 
-        // Rect resolve (rect / region / 全 window 全部 Rect 化で統一)
         let target_rect: Rect = if let Some(rs) = rect {
             Rect::parse(&rs).map_err(|e| anyhow::anyhow!(e))?
         } else {
@@ -631,7 +575,6 @@ fn execute_shot(
             }
         };
 
-        // 出力 dir resolve
         let dir = output_dir.unwrap_or_else(|| {
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -642,7 +585,6 @@ fn execute_shot(
         std::fs::create_dir_all(&dir)
             .map_err(|e| anyhow::anyhow!("mkdir {}: {}", dir.display(), e))?;
 
-        // capture loop
         let series_started = std::time::Instant::now();
         for i in 0..frame_count {
             let frame_path = dir.join(format!("frame-{:04}.png", i));
@@ -666,7 +608,6 @@ fn execute_shot(
             target_rect.y
         );
 
-        // ── layout 指定時: 全 frame を 1 枚に compose ─────────────────────
         if let Some(layout_str) = layout {
             let layout_spec = Layout::parse(&layout_str).map_err(|e| anyhow::anyhow!(e))?;
             let frame_paths: Vec<std::path::PathBuf> = (0..frame_count)
@@ -684,11 +625,9 @@ fn execute_shot(
                 compose_started.elapsed().as_millis(),
                 layout_str
             );
-            // stdout: composed image path (caller が parse しやすく、 frame dir は eprintln で報告)
             println!("{}", compose_output.display());
             eprintln!("(frames remain at {})", dir.display());
         } else {
-            // layout 無し: dir path を stdout に
             println!("{}", dir.display());
         }
         return Ok(());
@@ -715,7 +654,6 @@ fn execute_shot(
         return Ok(());
     }
 
-    // Phase 5-C v2: --rect / --region で sub-region capture
     if let Some(rect_str) = rect {
         let r = Rect::parse(&rect_str).map_err(|e| anyhow::anyhow!(e))?;
         let result = backend
@@ -729,7 +667,6 @@ fn execute_shot(
         return Ok(());
     }
     if let Some(region_name) = region {
-        // 名付き region は window 解決が必要 → list して候補から target を選ぶ → region_for_name で rect 計算
         let windows = backend
             .list_windows(&filter)
             .map_err(|e| anyhow::anyhow!(e))?;
@@ -755,7 +692,6 @@ fn execute_shot(
         return Ok(());
     }
 
-    // 通常: window 全体 capture
     let result = backend
         .capture(&filter, output)
         .map_err(|e| anyhow::anyhow!(e))?;
@@ -767,10 +703,6 @@ fn execute_shot(
     Ok(())
 }
 
-/// Sub Lane 操作を lane library に委譲
-///
-/// wiremsg R5-4: 旧 msgbox の registry サブシステム (sub 作成/削除時の
-/// `sub-{name}@{repo}` actor register/unregister) は撤去済。
 fn execute_lane(cmd: LaneCommands) -> Result<()> {
     use lane::commands as ws;
 
@@ -831,11 +763,6 @@ fn execute_lane(cmd: LaneCommands) -> Result<()> {
         }
         LaneCommands::Path { name } => ws::sub_path(&name).map_err(|e| anyhow::anyhow!(e)),
         LaneCommands::Rm { name, all, force } => {
-            // VP-124: repo-aware delete を試みる (orchestration: PTY kill + tmux kill +
-            // lane workspace rm + SystemEvent broadcast を 1 HTTP call で完結)。
-            // --all は filesystem-only fallback (一括削除は repo 経由する意味なし、 個別 Lane
-            // address が必要なため)。 repo 不在 / failure なら現挙動 (ws::remove_sub fs-only)
-            // に fallback して compat 維持。
             if let Some(ref sub_name) = name
                 && !all
                 && try_sp_delete_sub(sub_name)
@@ -851,10 +778,6 @@ fn execute_lane(cmd: LaneCommands) -> Result<()> {
         }
         LaneCommands::Switch { name } => switch_lane_via_quic(&name),
         LaneCommands::LastSession { repo, lane } => {
-            // R3-b → doc 40: 会話 id の SSOT は session registry（root session の conversation）。
-            // 旧 cc_session store 直読みは漏斗化で更新されなくなったため registry 経由に切替
-            // （load 内の backfill bridge が旧 store も拾う）。未記録 / env 不足は
-            // 「出力なし exit 0」 — caller の `[ -n "$RESUME_ID" ]` 判定で fallback させる。
             let repo = repo.or_else(|| std::env::var("VP_REPO").ok());
             let lane = lane.or_else(|| std::env::var("VP_LANE").ok());
             if let (Some(p), Some(l)) = (repo, lane) {
@@ -871,8 +794,6 @@ fn execute_lane(cmd: LaneCommands) -> Result<()> {
             Ok(())
         }
         LaneCommands::ResumeFailed { attempted } => {
-            // 記録して常に exit 1 = `||` chain の中継。この行は slot の scrollback に残り、
-            // 「無音で fresh になった」を user からも見えるようにする（観測装置 F4）。
             let repo = std::env::var("VP_REPO").unwrap_or_else(|_| "-".into());
             let lane = std::env::var("VP_LANE").unwrap_or_else(|_| "-".into());
             let _ = vantage_point::lane::resume_failure::append(&repo, &lane, &attempted);
@@ -909,17 +830,7 @@ fn execute_lane(cmd: LaneCommands) -> Result<()> {
     }
 }
 
-/// `vp lane ls --detail` 実装: daemon repo-proxy ask `lanes_list` を query して pretty JSON で出力。
-///
-/// lanes portless (doc 27 §3.4.5): 旧 SP `/api/lanes` 直叩きを撤去し Daemon :32000 の repo-proxy に
-/// 一本化 (`try_sp_delete_sub` と同型、 repo port 解決不要)。 repo 不在 (= daemon に未登録 /
-/// cwd が repo 外 / repo 未起動) なら daemon が control channel 逆引き失敗で error を返す。 `--detail` を
-/// 要求した時点で repo 稼働を前提とする (= fs-only fallback はせず、 明示的に user に repo 未起動を伝える)。
-///
-/// MCP `list_lanes` の mailbox_addresses 計算 / repo_addresses synthesis までは実装せず、
-/// dispatch `lanes_list` の生 JSON (`{lanes:[...]}`) を pretty print する (mailbox は SKILL.md doc 案内)。
 fn list_subs_detail() -> Result<()> {
-    // repo_root = repo_path (Daemon handshake の stable identifier)。 repo port は repo-proxy で不要。
     let repo_root = lane::config::find_repo_root()
         .map_err(|e| anyhow::anyhow!("repo root 解決失敗 (--detail は repo 内が前提): {}", e))?;
     let repo_path = repo_root
@@ -941,25 +852,12 @@ fn list_subs_detail() -> Result<()> {
     Ok(())
 }
 
-/// active Lane 切り替え CLI 実装 (= mcp__switch_lane の CLI pair)。
-///
-/// L0 portless: 現 repo の repo に `SwitchLane` RepoMessage を Daemon :32000 の repo-proxy
-/// ask で forward する（repo は listen しないので旧来の repo 直結 QUIC は撤去）。daemon が repo_path
-/// を path_key に正規化して当該 repo の control channel を逆引きし、`dispatch_repo_method`
-/// （"switch_lane" → `handle_process_message`）へ forward → hub.broadcast → topic
-/// `process/board/event/switch-lane`（非 retained）→ canvas channel 経由で vp-app が受信し、
-/// その lane を active 化する（lane-within-repo の per-repo 切替）。
-/// MCP 側も `process_call("switch_lane", …)`（mcp.rs、repo-proxy 経由）で同 dispatch に着地。
 fn switch_lane_via_quic(name: &str) -> Result<()> {
-    // lane token = "lead"（lead lane の予約名）or sub 名。server / vp-app 側で実在 lane と照合
-    // （unknown lane は vp-app 受信側で no-op）。
     let trimmed = name.trim();
     if trimmed.is_empty() {
         anyhow::bail!("lane token is required (空文字不可)");
     }
 
-    // repo_root = repo_path (daemon repo-proxy handshake の stable identifier)。
-    // L0 portless: repo port 解決は不要（daemon が path_key 逆引きで forward する）。
     let repo_root = lane::config::find_repo_root()
         .map_err(|e| anyhow::anyhow!("find_repo_root failed: {}", e))?;
     let (Some(repo_name), Some(repo_path)) = (
@@ -969,8 +867,6 @@ fn switch_lane_via_quic(name: &str) -> Result<()> {
         anyhow::bail!("repo path contains invalid UTF-8");
     };
 
-    // SwitchLane を daemon repo-proxy ask で repo へ forward（payload = RepoMessage JSON、
-    // `{"type":"switch_lane","lane":...}`）。repo 側 dispatch_repo_method が受けて broadcast。
     let msg = vantage_point::protocol::RepoMessage::SwitchLane {
         lane: trimmed.to_string(),
     };
@@ -996,13 +892,6 @@ fn switch_lane_via_quic(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// `vp lane origin [<name>]` 実装: Repo Host の帳簿にある開発起点ポインタを読む / 書く。
-///
-/// `switch_lane_via_quic` と同じ daemon repo-proxy ask 経路（repo port 解決不要）。
-/// 起点は repo 単位の 1 本なので lane address ではなく **lane 名**で受ける。
-///
-/// 表示は「どう決まったか」まで出す（D4 の既定フォールバックと、指した lane が消えた
-/// dangling を区別できないと、指定が失われたことに気付けない）。
 fn lane_origin(name: Option<&str>) -> Result<()> {
     let repo_root = lane::config::find_repo_root()
         .map_err(|e| anyhow::anyhow!("repo root 解決失敗 (repo 内で実行してください): {}", e))?;
@@ -1038,18 +927,7 @@ fn lane_origin(name: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// VP-124 Phase 1: repo-aware Sub Lane delete を試みる helper。
-///
-/// `vp lane rm <name>` (= 個別削除) で呼ばれ、 parent repo が稼働中なら daemon repo-proxy ask
-/// (`lane_delete`) 経由で `delete_lane_orchestrated` を発火 (= PTY kill + tmux kill + lane rm +
-/// SystemEvent broadcast を repo 側で atomically 実行)。 repo 不在 / failure なら false 返して
-/// filesystem-only fallback (= 現挙動の `ws::remove_sub`) に委譲。
-///
-/// F6② (doc 27 §3.4.5/§6): 旧 SP 直結 (`DELETE /api/lanes` reqwest) を撤去し Daemon :32000 の
-/// repo-proxy に一本化 (repo port 解決不要、 L1 portless 前進)。 best-effort: 全 failure
-/// (repo 不在 / lane not found / network) は warn print して false → fs-only に委譲。
 fn try_sp_delete_sub(sub_name: &str) -> bool {
-    // repo_root = repo_path (Daemon handshake の stable identifier)。 repo port は repo-proxy で不要。
     let repo_root = match lane::config::find_repo_root() {
         Ok(r) => r,
         Err(e) => {
@@ -1065,7 +943,6 @@ fn try_sp_delete_sub(sub_name: &str) -> bool {
         return false;
     };
 
-    // address 構築: `<repo>/sub/<name>` (repo 側 parse_address が逆変換)。
     let address = format!("{repo_name}/sub/{sub_name}");
     let payload = serde_json::json!({ "address": address, "cleanup": true });
 
@@ -1076,7 +953,6 @@ fn try_sp_delete_sub(sub_name: &str) -> bool {
         payload,
     ) {
         Ok(resp) => {
-            // 成功 body は DeletedLaneInfo JSON、 user 向けに要点だけ要約。
             let pid = resp.get("pid").and_then(|p| p.as_u64()).unwrap_or(0);
             let cleanup = resp
                 .get("cleanup")
@@ -1086,7 +962,6 @@ fn try_sp_delete_sub(sub_name: &str) -> bool {
             true
         }
         Err(e) => {
-            // repo 不在 / lane not found / network 等は全て fs-only fallback (旧 non-2xx 挙動踏襲)。
             eprintln!("  repo delete failed ({e}), falling back to fs-only");
             false
         }

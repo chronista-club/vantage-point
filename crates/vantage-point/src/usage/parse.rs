@@ -1,33 +1,13 @@
-//! 各エンジンの生 JSON → [`EngineUsage`] / [`UsageWindow`]（calculations 層、純関数）。
-//!
-//! 入力の形は 2026-11-24 の実測（creo `mem_1ChMJqaRP2SunfbmEd6h1n`、版 claude 2.1.330 /
-//! codex-cli 0.171.0 / agy 1.5.16 / grok 1.0.92）。fixture は `testdata/`（個人情報は偽値）。
-//!
-//! 単位の罠（ここで吸収する）:
-//!
-//! | 入力 | 使用率 | リセット |
-//! |---|---|---|
-//! | Claude `~/.claude.json` の `cachedUsageUtilization` | `utilization` / `percent` = 0–100 | ISO 8601 |
-//! | Claude stream-json の `rate_limit_event` | `utilization` = **0–1** | epoch **秒** |
-//! | Codex `account/rateLimits/*` | `usedPercent` = 0–100 | epoch **秒** |
-//! | agy `/usage` | `remaining_fraction` = **残量**の 0–1 | ISO 8601 |
-//! | Grok `_x.ai/billing` | `creditUsagePercent` = 0–100 | ISO 8601（期間の終わり） |
-//!
-//! 個人情報: どの関数も **読む field を名指し**で拾う（object を丸ごと写さない）。account id /
-//! email / team id は入力に在っても出力に出る経路が無い（`*_never_leaks_*` test で固定）。
-
 use serde_json::Value;
 
 use super::model::{EngineUsage, UsageEngine, UsageSource, UsageWindow};
 
-/// ISO 8601（RFC 3339）→ epoch ms。読めなければ None。
 pub fn iso_to_ms(value: &Value) -> Option<u64> {
     let s = value.as_str()?;
     let t = chrono::DateTime::parse_from_rfc3339(s).ok()?;
     u64::try_from(t.timestamp_millis()).ok()
 }
 
-/// epoch 秒 → epoch ms。
 pub fn epoch_secs_to_ms(value: &Value) -> Option<u64> {
     value.as_u64().map(|s| s.saturating_mul(1000)).or_else(|| {
         value
@@ -45,14 +25,6 @@ fn str_field(value: &Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-// ---------------------------------------------------------------------------
-// Claude
-// ---------------------------------------------------------------------------
-
-/// `cachedUsageUtilization.utilization` の名前付き窓（`/api/oauth/usage` の形）。
-///
-/// field 名にはコード名のような key（`cinder_cove` 等）が大量にあるが、意味が公開されて
-/// いないので頼らない。読むのはこの表と `limits[]` の既知の全体枠・model 別枠。
 const CLAUDE_NAMED_WINDOWS: [(&str, &str, &str, Option<&str>); 4] = [
     ("five_hour", "5h", "5h", None),
     ("seven_day", "weekly", "weekly", None),
@@ -70,11 +42,6 @@ const CLAUDE_NAMED_WINDOWS: [(&str, &str, &str, Option<&str>); 4] = [
     ),
 ];
 
-/// `~/.claude.json`（Claude Code 自身が書く設定 file）→ Claude の usage。
-///
-/// 使うのは `cachedUsageUtilization`（CC が usage を取るたびに書く cache、`fetchedAtMs` 付き）と
-/// `oauthAccount.planDisplayName` / `organizationRateLimitTier` だけ。能動取得が失敗した時の
-/// fallback。古い時刻もそのまま返し、service 側の期限切れ判定・新旧比較を通す。
 pub fn claude_from_config(config: &Value) -> EngineUsage {
     let mut usage = EngineUsage::empty(UsageEngine::Claude);
     let account = &config["oauthAccount"];
@@ -95,7 +62,6 @@ pub fn claude_from_config(config: &Value) -> EngineUsage {
     usage
 }
 
-/// get_usage と cache の同じ形式を共通で読む。
 fn claude_windows(util: &Value) -> Vec<UsageWindow> {
     let mut windows = Vec::new();
     for (key, id, label, scope) in CLAUDE_NAMED_WINDOWS {
@@ -110,7 +76,6 @@ fn claude_windows(util: &Value) -> Vec<UsageWindow> {
         });
     }
 
-    // 名前付き窓が無い時は limits の全体枠を補う。同じ id は先に入った方を残す。
     for limit in util["limits"].as_array().into_iter().flatten() {
         let Some(pct) = limit["percent"].as_f64() else {
             continue;
@@ -139,7 +104,6 @@ fn claude_windows(util: &Value) -> Vec<UsageWindow> {
             };
             UsageWindow::new(id, id, pct, reset)
         } else {
-            // 未知の scope を engine 全体の枠に昇格させない。
             continue;
         };
         if windows.iter().any(|w| w.id == window.id) {
@@ -150,11 +114,7 @@ fn claude_windows(util: &Value) -> Vec<UsageWindow> {
     windows
 }
 
-/// stream-json の `rate_limit_event` 行 → 窓 1 つ（受動の差分）。
-///
-/// `rate_limit_info.utilization` は **0–1 の割合**（`/usage` 系の 0–100 と単位が違う）。
-/// utilization を持たない event（`status` だけの古い形、testdata の `turn_plain.jsonl`）は
-/// 割合が分からないので None — 既存の値を上書きしない。
+// rate_limit_event の utilization は 0–1 の割合であり、usage cache の 0–100 と単位が異なる。
 pub fn claude_rate_limit_window(event: &Value) -> Option<UsageWindow> {
     if event["type"] != "rate_limit_event" {
         return None;
@@ -178,11 +138,6 @@ pub fn claude_rate_limit_window(event: &Value) -> Option<UsageWindow> {
     Some(window)
 }
 
-// ---------------------------------------------------------------------------
-// Codex
-// ---------------------------------------------------------------------------
-
-/// `windowDurationMins` → (id, label)。300 = 5h、10080 = weekly。
 fn codex_window_name(mins: Option<u64>, slot: &str) -> (String, String) {
     match mins {
         Some(300) => ("5h".into(), "5h".into()),
@@ -214,10 +169,8 @@ fn codex_snapshot_windows(snapshot: &Value, scope: Option<&str>) -> Vec<UsageWin
     out
 }
 
-/// 主 limit の id（2026-11-24 実測で `codex`）。これ以外の limit（model 別の枠）は部分枠にする。
 const CODEX_MAIN_LIMIT: &str = "codex";
 
-/// limit の名乗り: `limitName` → `normalModelSlug` → limit id の順（read / update で同じ）。
 fn codex_limit_name<'a>(snapshot: &'a Value, limit_id: &'a str) -> &'a str {
     snapshot["limitName"]
         .as_str()
@@ -225,10 +178,6 @@ fn codex_limit_name<'a>(snapshot: &'a Value, limit_id: &'a str) -> &'a str {
         .unwrap_or(limit_id)
 }
 
-/// `account/rateLimits/read` の result → Codex の usage（能動 poll の全量）。
-///
-/// `rateLimits` が engine 全体の枠。`rateLimitsByLimitId` に別の limit（model 別の枠）が
-/// あれば部分枠として足す（主 limit と同じ id は重複なので飛ばす）。
 pub fn codex_from_rate_limits_read(result: &Value) -> EngineUsage {
     let mut usage = EngineUsage::empty(UsageEngine::Codex);
     let main = &result["rateLimits"];
@@ -255,14 +204,7 @@ pub fn codex_from_rate_limits_read(result: &Value) -> EngineUsage {
     usage
 }
 
-/// `account/rateLimits/updated` の params → (窓の差分, plan)。
-///
-/// 通知は **sparse**（codex の型 doc: 「直前の read の結果に merge せよ。null の metadata は
-/// 以前の値を消さない」）。なので返すのは「在った窓」と「在った plan」だけ。
-///
-/// 主 limit（[`CODEX_MAIN_LIMIT`]、`limitId` 無しも主とみなす）以外の通知は、read 側の
-/// `rateLimitsByLimitId` と同じ id / scope の部分枠にする — engine 全体の `weekly` を別 limit の
-/// 値で上書きしない。
+// 通知は sparse な差分なので、欠けた metadata で以前の値を消さない。
 pub fn codex_rate_limits_update(params: &Value) -> Option<(Vec<UsageWindow>, Option<String>)> {
     let snapshot = &params["rateLimits"];
     if !snapshot.is_object() {
@@ -280,11 +222,6 @@ pub fn codex_rate_limits_update(params: &Value) -> Option<(Vec<UsageWindow>, Opt
     Some((windows, plan))
 }
 
-// ---------------------------------------------------------------------------
-// agy（Gemini）
-// ---------------------------------------------------------------------------
-
-/// group 名を短くする（`Gemini Models` → `Gemini`、`Claude and GPT models` → `Claude/GPT`）。
 fn agy_short_group(name: &str) -> String {
     let trimmed = name
         .strip_suffix(" Models")
@@ -293,11 +230,6 @@ fn agy_short_group(name: &str) -> String {
     trimmed.replace(" and ", "/")
 }
 
-/// `agy -p "/usage" --output-format json` の出力 → agy の usage。
-///
-/// `remaining_fraction` は **残量**の割合（0–1）なので `used = (1 - remaining) * 100`。
-/// group が 2 つある（Gemini 群 / Claude・GPT 群）。agy を「Gemini のエンジン」として見るので、
-/// `Gemini` で始まる group を engine 全体の枠、それ以外を部分枠にする。
 pub fn agy_from_usage(output: &Value) -> EngineUsage {
     let mut usage = EngineUsage::empty(UsageEngine::Agy);
     let Some(groups) = output["command"]["data"]["groups"].as_array() else {
@@ -340,11 +272,6 @@ pub fn agy_from_usage(output: &Value) -> EngineUsage {
     usage
 }
 
-// ---------------------------------------------------------------------------
-// Grok
-// ---------------------------------------------------------------------------
-
-/// `USAGE_PERIOD_TYPE_WEEKLY` → `weekly`。
 fn grok_period_name(period_type: Option<&str>) -> String {
     match period_type {
         Some(t) => t
@@ -355,10 +282,6 @@ fn grok_period_name(period_type: Option<&str>) -> String {
     }
 }
 
-/// ACP 拡張 `_x.ai/billing` の result → Grok の usage。
-///
-/// `subscription_tier` もこの応答に入っているので、メールアドレスを含む
-/// `_x.ai/auth/check_subscription` は呼ばない。
 pub fn grok_from_billing(result: &Value) -> EngineUsage {
     let mut usage = EngineUsage::empty(UsageEngine::Grok);
     usage.plan = str_field(result, "subscription_tier");
@@ -377,7 +300,6 @@ pub fn grok_from_billing(result: &Value) -> EngineUsage {
     usage
 }
 
-/// stream-json の control_response 全体 → Claude の usage。
 pub fn claude_from_get_usage(response: &Value, config: Option<&Value>) -> EngineUsage {
     let mut usage = EngineUsage::empty(UsageEngine::Claude);
     let envelope = &response["response"];
@@ -400,7 +322,6 @@ pub fn claude_from_get_usage(response: &Value, config: Option<&Value>) -> Engine
     usage
 }
 
-/// `muse usage --json` → Muse の usage。時刻はすべて epoch ms。
 pub fn muse_from_usage(output: &Value) -> EngineUsage {
     let mut usage = EngineUsage::empty(UsageEngine::Muse);
     let allowance = &output["allowance"];
@@ -450,7 +371,6 @@ mod tests {
             .unwrap_or_else(|| panic!("窓 {id} が無い: {:?}", usage.windows))
     }
 
-    /// fixture に埋めた偽の個人情報が出力の JSON に 1 つも出ないこと。
     fn assert_no_pii(usage: &EngineUsage, secrets: &[&str]) {
         let json = serde_json::to_string(usage).unwrap();
         for secret in secrets {
@@ -458,7 +378,6 @@ mod tests {
         }
     }
 
-    // mem_1ChUDBkLpW2eUivtimWNNM: active probe とキャッシュが同じ窓を読む。
     #[test]
     fn claude_get_usage_reads_limits_and_supplements_account_metadata() {
         let config = fixture("claude_config.json");
@@ -536,7 +455,6 @@ mod tests {
 
     #[test]
     fn iso_and_epoch_seconds_both_become_epoch_ms() {
-        // 2026-11-26T00:59:59Z = 1795654799 秒
         assert_eq!(
             iso_to_ms(&Value::from("2026-11-26T00:59:59.983079+00:00")),
             Some(1_795_654_799_983)
@@ -563,7 +481,6 @@ mod tests {
         assert_eq!(usage.tier.as_deref(), Some("default_claude_max_20x"));
         assert_eq!(usage.error, None);
 
-        // five_hour は null → 窓を作らない
         assert!(usage.windows.iter().all(|w| w.id != "5h"));
 
         let weekly = window(&usage, "weekly");
@@ -578,11 +495,9 @@ mod tests {
         assert_eq!(fable.label, "weekly · Fable");
         assert_eq!(fable.scope.as_deref(), Some("Fable"), "model 別枠は部分枠");
 
-        // weekly_all（scope なし）は seven_day と同じものなので二重に出さない
         assert_eq!(usage.windows.len(), 2, "{:?}", usage.windows);
     }
 
-    // mem_1ChUDBkLpW2eUivtimWNNM
     #[test]
     fn claude_limits_fallback_recovers_overall_windows() {
         let config = serde_json::json!({"cachedUsageUtilization":{"utilization":{
@@ -677,13 +592,11 @@ mod tests {
 
     #[test]
     fn claude_rate_limit_event_without_utilization_is_ignored() {
-        // testdata/turn_plain.jsonl:37 と同じ形（uuid / session_id は仮の値。status だけで割合が無い）
         let event: Value = serde_json::from_str(
             r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1783546200,"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false},"uuid":"ad6d04cc","session_id":"2f2020bf"}"#,
         )
         .unwrap();
         assert_eq!(claude_rate_limit_window(&event), None);
-        // 別 type の行も素通し
         assert_eq!(
             claude_rate_limit_window(&serde_json::json!({"type":"assistant"})),
             None
@@ -748,8 +661,6 @@ mod tests {
         assert_eq!(codex_rate_limits_update(&serde_json::json!({})), None);
     }
 
-    /// moody-blues #3: 主 limit（`codex`）以外の limit の通知は部分枠として重ねる — read 側の
-    /// `rateLimitsByLimitId` と同じ id / scope になり、engine 全体の `weekly` を上書きしない。
     #[test]
     fn codex_update_for_another_limit_is_scoped() {
         let params = serde_json::json!({
@@ -764,7 +675,6 @@ mod tests {
         assert_eq!(windows[0].id, "Spark:weekly");
         assert_eq!(windows[0].scope.as_deref(), Some("Spark"));
 
-        // limitName が無ければ normalModelSlug → limitId の順で名乗る（read 側と同じ）
         let unnamed = serde_json::json!({
             "rateLimits": { "limitId": "codex_x", "primary": { "usedPercent": 1, "windowDurationMins": 300 } }
         });
@@ -813,7 +723,6 @@ mod tests {
         let weekly = window(&usage, "weekly");
         assert_eq!(weekly.used_pct, 12.0);
         assert_eq!(weekly.severity, Severity::Normal);
-        // 2026-11-26T06:52:24.411665Z
         assert_eq!(weekly.resets_at_ms, Some(1_795_675_944_411));
     }
 

@@ -35,7 +35,7 @@ const blink = pinBlinker((slot, color) => setFlashes(previous => {
 const selectPin = pinPadHandler(selectLaneByNumber, {
   settings: pins,
   active: () => {
-    if (sidebar.active_component || !sidebar.active_lane_address) return null;
+    if (sidebar.devices_active || !sidebar.active_lane_address) return null;
     for (const [path, lanes] of Object.entries(sidebar.lanes_by_repo)) {
       if (lanes.some(l => laneAddressKey(l) === sidebar.active_lane_address)) {
         return {path, address: sidebar.active_lane_address};
@@ -47,7 +47,7 @@ const selectPin = pinPadHandler(selectLaneByNumber, {
   notify: (slot, notice) => {
     const configured = pins().colors[slot];
     const color = notice === 'unavailable' ? '#ff3030' : configured === '#000000' ? '#ffffff' : configured;
-    diagnosePin(slot, notice === 'registered' ? notice : sidebar.active_component ? 'component_active' :
+    diagnosePin(slot, notice === 'registered' ? notice : sidebar.devices_active ? 'devices_active' :
       !sidebar.active_lane_address ? 'no_active_lane' : 'lane_not_found', color);
     blink.flash(slot, [1,3,5].map(offset => parseInt(color.slice(offset, offset + 2),16)));
   },
@@ -67,7 +67,6 @@ if (restored !== undefined) restoreMidiPins(restored);
 
 const roto = createRoot(() => createRotoNavigation());
 
-/** Luau MIDI スクリプトからの論理アクション（`DeviceEvent::ScriptAction`）を処理する。 */
 function handleScriptAction(action: ScriptAction | undefined): boolean {
   if (!action || typeof action !== 'object') return false;
   switch (action.type) {
@@ -95,24 +94,21 @@ function handleScriptAction(action: ScriptAction | undefined): boolean {
       return true;
     }
     case 'set_pane_share':
-      // gallery の window.vpFleet へフォールスルーする
       return false;
     case 'toggle_editor':
     case 'step_editor_tab':
     case 'step_editor_bank':
     case 'set_editor_knob':
-      // VP Editor（main bundle の editor/VpEditor.tsx、同じ window の listener）が拾う
       return false;
     default:
       return false;
   }
 }
 
-// entry.tsx の console bridge → 既存の t=console → Rust tracing (target=webview)。
 function diagnosePin(slot: number, reason: string, color?: string): void {
   console.info('[midi:pin]', {
     pin: slot + 1, reason, target: target(), pinsReady: pinsReady(),
-    active_component: sidebar.active_component ? {...sidebar.active_component} : null,
+    devices_active: sidebar.devices_active,
     active_lane_address: sidebar.active_lane_address ?? null,
     repo_keys: Object.keys(sidebar.lanes_by_repo),
     assigned_address: pins().slots[slot]?.address ?? null,
@@ -120,7 +116,6 @@ function diagnosePin(slot: number, reason: string, color?: string): void {
   });
 }
 
-// This module belongs to the sidebar bundle, so it reads the same store as CURRENTs.
 window.addEventListener('vp:midi-navigation', event => {
   const payload = (event as CustomEvent<FleetPayload>).detail;
   const e = payload.event;
@@ -143,7 +138,7 @@ window.addEventListener('vp:midi-navigation', event => {
 // colors with the gallery's remaining controls. Retain the latest snapshot across load order.
 createRoot(() => createEffect(() => {
   const currents = currentLanes(sidebar);
-  const active_lane = sidebar.active_component ? null : (sidebar.active_lane_address ?? null);
+  const active_lane = sidebar.devices_active ? null : (sidebar.active_lane_address ?? null);
   const pads = pinFeedback(pins(), sidebar.active_lane_address ?? null,
     new Set(currents.map(l => l.address))).map(pad =>
       flashes()[pad.index] ? {...pad, filled:true, color:flashes()[pad.index]} : pad);

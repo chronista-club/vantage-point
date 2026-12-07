@@ -1,4 +1,3 @@
-// mem_1Cg1no4SEaGkCYaF3VtCDk
 import { expect, it } from "vitest";
 import { controlAddress, gearLayout, gearId } from "./midi-gear";
 
@@ -28,7 +27,7 @@ it("preserves node names, tags controls and fits GLB units to metadata", () => {
  const root = new THREE.Group();
  const knob = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.015, 0.02), new THREE.MeshStandardMaterial());
  knob.name = "encoder_1";
- knob.position.set(-0.2, 0.05, -0.04); // metadata overrides mismatched planar coordinates
+ knob.position.set(-0.2, 0.05, -0.04);
  root.add(knob);
  const metadata = { size: [400, 200, 50] as [number, number, number], parts: [{ name: "encoder_1", kind: "knob", center: [-100, 30] as [number, number], size: [20, 20, 15] as [number, number, number], control: "knob.0" }] };
  expect(createGearModel("missing-nodes", new THREE.Group(), metadata)).toBeNull();

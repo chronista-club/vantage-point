@@ -108,8 +108,8 @@ AI CLI 等の engine は子プロセスとして起動します。
 | `vp-cli` | `vp` コマンド入口 |
 | `vp-app` | ネイティブ GUI と SolidJS WebView |
 | `vp-paths` | config / data / state のパス解決 |
-| `midistage-profiles` | MIDI デバイス profile |
-| `vp-nexus` | 認証・同期等のサービス |
+| `vp-local-urls` | lane の local URL の保存と疎通確認 |
+| `vp-midi-script` | MIDI 面の Luau スクリプト runtime |
 
 ## 設定と保存先
 

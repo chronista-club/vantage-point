@@ -1,14 +1,3 @@
-/**
- * `lane-address.ts` — address の分解（webview で唯一の場所）。
- *
- * ⚠️ ここが崩れると **無音で劣化する**。旧実装は `/sub/` `/wing/` を**探す**形で、
- * address が `<repo>/lane/<name>` になった瞬間に 3 箇所が同時に外れ:
- *
- * - ヘッダに `vantage-point/lane/sampler` が丸ごと出る
- * - board が全 lane で lead のキーに集約される
- *
- * という壊れ方をした。例外は出ないので、実機で見るまで気づけない。
- */
 import { describe, expect, it } from "vitest";
 import {
 	LEAD_LANE_NAME,
@@ -20,7 +9,6 @@ import {
 
 describe("laneNameOfAddress（最後の分節）", () => {
 	it("⚠️ 世代を問わず lane 名が取れる（分節を探さない）", () => {
-		// canonical / 旧 3 分節 / 旧 2 分節 のどれでも同じ答え。
 		for (const addr of [
 			"vp/lane/sampler",
 			"vp/sub/sampler",
@@ -32,7 +20,6 @@ describe("laneNameOfAddress（最後の分節）", () => {
 	});
 
 	it("⚠️ 分節 1 つは address ではない — lane 名は無い", () => {
-		// repo 名を lane 名と誤ると、board が repo ごとに別キーへ散る。
 		expect(laneNameOfAddress("weird")).toBe("");
 		expect(laneNameOfAddress("")).toBe("");
 	});
@@ -65,7 +52,7 @@ describe("subNameOfAddress（lead は null の流儀）", () => {
 	it("Sub は名前、lead は null", () => {
 		expect(subNameOfAddress("vp/lane/sampler")).toBe("sampler");
 		expect(subNameOfAddress(`vp/lane/${LEAD_LANE_NAME}`)).toBeNull();
-		expect(subNameOfAddress("vp/main")).toBeNull(); // 旧予約名
+		expect(subNameOfAddress("vp/main")).toBeNull();
 	});
 
 	it("未知形は null（board は最悪 lead に出す側）", () => {

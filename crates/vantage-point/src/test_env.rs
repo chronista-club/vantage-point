@@ -1,27 +1,8 @@
-//! test 専用: process-global な env var を差し替える test の直列化 + RAII 復元。
-//!
-//! `vp_state_dir()` は呼び出しの都度 `$XDG_STATE_HOME` を読む (cache しない) ため、 これを
-//! 差し替える test が parallel runner で並ぶと、 別 test の `set_var` / `remove_var` が
-//! 割り込んで読み書きの向き先が入れ替わる (= intermittent failure)。
-//!
-//! **ロックは env var ごとに crate 全体で 1 個でなければ意味がない**。 module ごとに
-//! `static ENV_LOCK` を置くと、 Rust の static は module ごとに独立した実体なので、
-//! 名前とコメントが同じでも互いに排他しない (実際に一度そう書いて flake を作った)。
-//! 本 module がその唯一の置き場。
-//!
-//! 使い方:
-//! ```ignore
-//! let state = test_env::state_dir();          // sync test
-//! let state = test_env::state_dir_async().await;  // async test (.await 越しに保持可)
-//! // …test 本体… guard の drop で env が復元され、 lock が解放される
-//! ```
+//! 環境変数は process-global なので、module ごとに独立した lock では test 間の競合を防げない。
 
 use std::ffi::OsString;
 
-/// `XDG_STATE_HOME` を触る test を直列化する crate 唯一のロック。
-///
-/// `tokio::sync::Mutex` なのは async test が `.await` 越しに guard を保持するため
-/// (`clippy::await_holding_lock` を踏まない)。 sync test は `blocking_lock` で待つ。
+// async test が await 越しに guard を保つため、STATE_DIR_LOCK は tokio の Mutex にする。
 static STATE_DIR_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// `XDG_STATE_HOME` を tempdir に向けている間だけ生きる guard。
@@ -34,7 +15,6 @@ pub(crate) struct StateDirGuard {
 }
 
 impl StateDirGuard {
-    /// 差し替え先の state dir (= `vp_state_dir()` の親)。
     pub(crate) fn path(&self) -> &std::path::Path {
         self.tmp.path()
     }
@@ -64,20 +44,15 @@ impl Drop for StateDirGuard {
     }
 }
 
-/// sync test 用。 tokio runtime の外から呼ぶこと (`blocking_lock` は runtime 内で panic)。
+// blocking_lock は tokio runtime 内で panic するため、runtime の外から呼ぶ。
 pub(crate) fn state_dir() -> StateDirGuard {
     StateDirGuard::enter(STATE_DIR_LOCK.blocking_lock())
 }
 
-/// async test 用。 同じ `STATE_DIR_LOCK` を待つので sync test とも直列化される。
 pub(crate) async fn state_dir_async() -> StateDirGuard {
     StateDirGuard::enter(STATE_DIR_LOCK.lock().await)
 }
 
-/// `XDG_STATE_HOME` 以外の env var を差し替える test を直列化する crate 唯一のロック。
-///
-/// var ごとに分けない（分けると「module ごとの static」と同じ落とし穴 = 名前が同じでも排他しない）。
-/// 差し替える test は少ないので 1 本で足りる。
 static ENV_VAR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// 任意の env var を差し替えている間だけ生きる guard（sync test 用）。drop で元に戻す。
@@ -101,7 +76,6 @@ impl Drop for EnvVarGuard {
     }
 }
 
-/// sync test 用。`key` を `value` に差し替え、guard の drop で復元する。
 pub(crate) fn set_var(key: &'static str, value: &str) -> EnvVarGuard {
     let lock = ENV_VAR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let prev = std::env::var_os(key);

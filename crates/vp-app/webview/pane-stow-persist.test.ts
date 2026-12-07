@@ -84,7 +84,6 @@ it('復元通知より先に roster が届いても保存を上書きせず、�
  } finally {await w.happyDOM.close()}
 },20000)
 
-// mem_1CfkeiUePgFsbYoGtTeDpq — サイドバーから選んだ追加 session を実際に見せる。
 it('追加セッションの選択は対象 Lane の pane だけを戻し、遅い Lane 切替にも追従する', async () => {
  const w=await boot()
  try {

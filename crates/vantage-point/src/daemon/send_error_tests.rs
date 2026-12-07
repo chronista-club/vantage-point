@@ -1,13 +1,3 @@
-//! mem_1ChM9ambsYeZTn6gHmuMEt: daemon の handler の失敗は Error frame（`send_error`）で返る。
-//!
-//! 本物の channel 群（[`register_daemon_channels`]）を loopback の server に載せ、client の
-//! `request()` が成功の値ではなく `NetworkError::Protocol` で理由を受けることを確かめる。
-//! 断った後も同じ channel で次の request が通ること、断られた `wire/send` が store に何も
-//! 残さないこと、新旧の client（v0.88 の federation direct を写したもの / v0.89 の client）が
-//! 理由を読めることも、ここで固定する。
-//!
-//! daemon の常駐プロセス・実 repo・実機 MIDI は使わない（`build_test_daemon_state` の前提）。
-
 use super::*;
 use serde_json::{Value, json};
 use unison::{ProtocolClient, ServerHandle};
@@ -47,7 +37,6 @@ impl Fixture {
     }
 }
 
-/// request を 1 回送り、返事を待つ（黙って捨てられたら落とす）。
 async fn call(
     channel: &UnisonChannel,
     method: &str,
@@ -61,7 +50,6 @@ async fn call(
     .unwrap_or_else(|_| panic!("{method}: 応答が来ない（黙って捨てられた）"))
 }
 
-/// 断られた request の Error frame の文面を返す。成功の frame で返ったら落とす。
 async fn refused(channel: &UnisonChannel, method: &str, payload: Value) -> String {
     match call(channel, method, payload).await {
         Ok(v) => panic!("{method}: 失敗が成功の frame で返った: {v}"),
@@ -76,18 +64,15 @@ async fn refused(channel: &UnisonChannel, method: &str, payload: Value) -> Strin
     }
 }
 
-/// Error frame の payload は `{"error": 理由}`（旧形式の成功の frame と同じ JSON）。
 fn error_frame_text(reason: &str) -> String {
     format!("Request error: {}", json!({ "error": reason }))
 }
 
-/// 断られた後に同じ channel で通るはずの request（method, payload）。
 type FollowUp = Option<(&'static str, Value)>;
 
 #[tokio::test]
 async fn unknown_methods_are_refused_with_reason_and_the_channel_keeps_serving() {
     let fx = Fixture::start(build_test_daemon_state().await).await;
-    // (channel, 断られる理由, 断られた後に同じ channel で通る request)
     let cases: Vec<(&str, String, FollowUp)> = vec![
         (
             "registry",
@@ -115,8 +100,6 @@ async fn unknown_methods_are_refused_with_reason_and_the_channel_keeps_serving()
             Some(("list", json!({}))),
         ),
         ("wire", "不明な wire channel method: no_such".into(), None),
-        #[cfg(feature = "midi")]
-        ("device", "不明なメソッド: device.no_such".into(), None),
     ];
     for (name, reason, follow_up) in cases {
         let channel = fx.channel(name).await;
@@ -163,13 +146,6 @@ async fn handler_errors_are_refused_with_reason() {
             json!({ "value": 1 }),
             "editor_set: id 必須",
         ),
-        #[cfg(feature = "midi")]
-        (
-            "device",
-            "report_device",
-            json!({ "port_name": "x", "state": "weird" }),
-            "不明な device state: weird",
-        ),
     ];
     for (name, method, payload, reason) in cases {
         let channel = fx.channel(name).await;
@@ -189,14 +165,12 @@ async fn repo_proxy_and_gui_relay_the_dispatch_failure_as_an_error_frame() {
     let key = crate::capability::normalize_path_key(repo.path());
     let not_started = error_frame_text(&format!("repo 未起動 (key={key})"));
 
-    // repo-proxy: 最初の request に repo_path が無ければ断って handler を終える。
     let channel = fx.channel("repo-proxy").await;
     assert_eq!(
         refused(&channel, "lanes_list", json!({})).await,
         error_frame_text("repo-proxy: non-empty repo_path required on first request")
     );
 
-    // repo-proxy: 未起動の repo への forward は理由付きで断り、channel は次も応える。
     let channel = fx.channel("repo-proxy").await;
     for _ in 0..2 {
         assert_eq!(
@@ -205,7 +179,6 @@ async fn repo_proxy_and_gui_relay_the_dispatch_failure_as_an_error_frame() {
         );
     }
 
-    // gui の上り（surface → repo）も同じ forward を通る。
     let channel = fx.channel("gui").await;
     call(&channel, "subscribe", json!({ "repo_path": repo.path() }))
         .await
@@ -223,10 +196,6 @@ async fn repo_proxy_and_gui_relay_the_dispatch_failure_as_an_error_frame() {
     }
     fx.stop().await;
 }
-
-// =============================================================================
-// wire/send — federation の受け口（他の Mac の daemon が direct で叩く）
-// =============================================================================
 
 async fn mem_wire_store() -> crate::capability::WiremsgStore {
     let db = crate::db::VpDb::connect_mem().await.expect("connect_mem");
@@ -246,12 +215,8 @@ async fn stored_messages(store: &crate::capability::WiremsgStore) -> usize {
     rows.len()
 }
 
-/// 受信側の `wire/send` が断るのは「保存していない」時だけ。
-///
-/// federation の古い相手（v0.88 以前）は、断られると同じ envelope を relay でもう一度送る。
-/// それが二重配送にならないのは、断った時点で store に何も残っていないから。ここで固定するのは
-/// 下の 4 種類の拒否だけ（保存の後に条件付きで失敗する段は捕まえられない —
-/// `handle_wire_channel` の ⚠️）。
+/// 古い federation 相手は断られると同じ envelope を relay で送り直すので、
+/// 断った時点で store に何も残っていないことが二重配送を防ぐ。
 #[tokio::test]
 async fn refused_wire_send_leaves_nothing_in_the_store() {
     let store = mem_wire_store().await;
@@ -289,7 +254,6 @@ async fn refused_wire_send_leaves_nothing_in_the_store() {
         "断った wire/send が残っている"
     );
 
-    // 対照: 受け付けた送信は store に残る（数え方が正しいことの確認）。
     let sent = call(
         &channel,
         "wire/send",
@@ -302,10 +266,6 @@ async fn refused_wire_send_leaves_nothing_in_the_store() {
     fx.stop().await;
 }
 
-/// v0.88.0 の `dialer::wire_send_direct` の送信部分の写し（federation の古い相手）。
-///
-/// 旧形式（成功の frame の `{"error"}`）を期待するが、`request()` の Err も同じ Err にする。
-/// 古い相手はこの Err を受けると relay に回す（旧形式で断られた時も同じ）。
 async fn v088_direct_send(channel: &UnisonChannel, envelope: &Value) -> anyhow::Result<()> {
     use anyhow::Context;
     let resp: Value = channel
@@ -331,7 +291,6 @@ async fn old_federation_peer_reads_the_refusal_as_err_with_reason() {
     .await
     .expect_err("断られた送信は Err");
     assert!(format!("{error:#}").contains("bare"), "{error:#}");
-    // 受け付けられる送信は、古い相手でも成功として読める。
     v088_direct_send(
         &channel,
         &json!({ "from": "agent@vp", "to": ["agent@nexus"], "body": { "k": 1 } }),
@@ -361,7 +320,6 @@ async fn current_federation_direct_send_gets_after_send_with_reason() {
     )
     .await
     .expect_err("断られた送信は Err");
-    // 送った後の拒否 = relay に回さない側（#1279）。理由も届く。
     assert!(
         matches!(error, crate::daemon::dialer::DirectSendError::AfterSend(_)),
         "{error:?}"
@@ -371,16 +329,11 @@ async fn current_federation_direct_send_gets_after_send_with_reason() {
     fx.stop().await;
 }
 
-// =============================================================================
-// v0.89 の client × 新しい server — 理由がそのまま届く
-// =============================================================================
-
 #[tokio::test]
 async fn current_clients_receive_the_reason() {
     let fx = Fixture::start(build_test_daemon_state().await).await;
     let repo = tempfile::tempdir().unwrap();
 
-    // CLI の repo-proxy ask（`vp lane …` 系）。
     let error = crate::commands::process_client::daemon_repo_request(
         fx.port,
         repo.path().to_str().unwrap(),
@@ -391,7 +344,6 @@ async fn current_clients_receive_the_reason() {
     .expect_err("未起動 repo は Err");
     assert!(format!("{error:#}").contains("repo 未起動"), "{error:#}");
 
-    // CLI の daemon-control。
     let control = crate::daemon::client::DaemonControlClient::connect(fx.port, 1)
         .await
         .unwrap();
@@ -404,7 +356,6 @@ async fn current_clients_receive_the_reason() {
         "{error:#}"
     );
 
-    // CLI の events。旧形式では成功の frame に seq が無く、理由（kind は必須）を落としていた。
     let events = crate::daemon::client::DaemonClient::connect(fx.port, 1)
         .await
         .unwrap();

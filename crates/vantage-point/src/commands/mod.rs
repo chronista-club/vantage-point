@@ -1,14 +1,9 @@
-//! コマンド実行モジュール
-//!
-//! 各サブコマンドの実行ロジックを分離して管理する。
-
 pub mod app;
 pub mod auth;
 pub mod config;
 pub mod daemon;
 pub mod db;
 pub mod events;
-pub mod file;
 pub mod flow;
 pub mod lane_ctl;
 #[cfg(feature = "midi")]
@@ -18,8 +13,6 @@ pub mod pane;
 pub mod process_client;
 pub mod repos;
 pub mod restart_all;
-#[cfg(feature = "midi")]
-pub mod roto_control;
 pub mod sync;
 pub mod update;
 pub mod wire;

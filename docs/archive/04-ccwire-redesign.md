@@ -129,10 +129,10 @@ follow = "tail -f /tmp/vp.log"
 
 ## 既存「ccwire セッション登録簿」との関係
 
-VP 内の `crates/vantage-point/src/ccwire.rs` は **既存機能（register / heartbeat / list）を維持**。
-新 ccwire 機能は `crates/vantage-point/src/ccwire/` モジュール化して内部に追加（並存）。
+VP 内の [当時の ccwire.rs](https://github.com/chronista-club/vantage-point/blob/afb4dc31d6078c6ad36021cf0696aaae1f53a48f/crates/vantage-point/src/ccwire.rs) は **既存機能（register / heartbeat / list）を維持**。
+新 ccwire 機能は 旧 ccwire module（git 履歴） モジュール化して内部に追加（並存）。
 
 ## 関連
 
 - [03-msgbox-vs-ccwire.md](03-msgbox-vs-ccwire.md) — 役割分離の前提
-- [`docs/decisions/2026-04-19-strategy-summary.md`](../decisions/2026-04-19-strategy-summary.md) — 戦略総まとめ
+- 2026-04-19 の戦略総まとめ — 旧 decisions 文書（git 履歴に保全）

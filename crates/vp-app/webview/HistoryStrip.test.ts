@@ -1,18 +1,6 @@
-/**
- * HistoryStrip.tsx の pure function unit tests
- *
- * SolidJS component 本体は DOM 依存のため Medium/Large 領域だが、
- * `truncate` / `aliasOf` は DOM 非依存の pure calculation。
- * これらを Small Test として集中的に検証する。
- */
-
 import { describe, expect, it } from 'vitest'
 import { aliasOf, truncate } from './HistoryStrip'
 import type { BoardItem } from './board-handler'
-
-// ============================================================================
-// truncate — codepoint ベースの文字列切り詰め (doc 19 §5.1)
-// ============================================================================
 
 describe('truncate', () => {
   it('正常系: n 文字以内の文字列はそのまま返す', () => {
@@ -35,26 +23,16 @@ describe('truncate', () => {
   })
 
   it('正常系: マルチバイト文字 (日本語) も codepoint 単位でカウントされる', () => {
-    // "あいうえおかきく" = 8 codepoints → そのまま
     expect(truncate('あいうえおかきく', 8)).toBe('あいうえおかきく')
-    // 9 文字 → 8 + "…"
     expect(truncate('あいうえおかきくけ', 8)).toBe('あいうえおかきく…')
   })
 
   it('正常系: 絵文字も codepoint 単位でカウントされる', () => {
-    // 絵文字は通常 2 codepoint (surrogate pair) だが spread で 1 unit — 実装依存
-    // 「8 文字以内なら切らない」ことを確認
     const emoji = '🎉🎉🎉'
     const result = truncate(emoji, 8)
-    // 3 絵文字 <= 8 なのでそのまま (絵文字が 1 codepoint に見える場合)
-    // 実装の spread [...s] は surrogate pair を 1 unit として扱う
     expect(result).toBe(emoji)
   })
 })
-
-// ============================================================================
-// aliasOf — title / content fallback 解決 (doc 19 §5.1)
-// ============================================================================
 
 function makeItem(partial: Partial<BoardItem> & { content: string }): BoardItem {
   return {
@@ -97,7 +75,6 @@ describe('aliasOf', () => {
   })
 
   it('正常系: content の先頭に空行がある場合は最初の非空行を返す', () => {
-    // trim() してから split なので先頭の空白は除かれる
     const item = makeItem({ content: '\n\nactual content' })
     expect(aliasOf(item)).toBe('actual content')
   })

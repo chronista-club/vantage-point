@@ -1,10 +1,3 @@
-//! `LedReconciler` — `render_leds` が宣言した目標 LED 状態と前回投影の差分のみ返す純粋計算。
-//!
-//! `roto_surface.rs` と同じ不変条件:
-//! - 初回投影（`projected == None`）は宣言された全項目を送る。
-//! - 2 回目以降は前回投影から変化した項目だけを送る。
-//! - `reset()` または `ready == false` で `projected = None` に戻し、次回 `ready == true` で全宣言を再送する。
-
 use std::collections::BTreeMap;
 
 use crate::midi::{LedKey, MidiOutFrame};
@@ -16,13 +9,11 @@ pub struct LedReconciler {
 }
 
 impl LedReconciler {
-    /// 投影済みキャッシュを忘れる（lease 喪失 / `vp midi off` / ホットリロード / `led-mode` 変更直後）。
     pub fn reset(&mut self) {
         self.projected = None;
         self.projected_sysex = None;
     }
 
-    /// 望む出力フレームを前回投影と突き合わせ、実機へ送るべき差分バイト列だけを返す。
     pub fn reconcile(&mut self, ready: bool, desired: MidiOutFrame) -> Vec<Vec<u8>> {
         if !ready {
             self.reset();

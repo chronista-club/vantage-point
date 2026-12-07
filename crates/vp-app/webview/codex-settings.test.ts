@@ -1,4 +1,3 @@
-// mem_1CexxKRvy7R87G6RL6RzuX — 設定結果は会話の終了イベントではない。
 import { describe, expect, it } from 'vitest'
 import { emptyChatState, foldInto } from './chat-model'
 

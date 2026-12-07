@@ -1,4 +1,3 @@
-/** Agent activity shared by editor-host and sidebar bundles in the same document. */
 import type { ConversationEvent } from './console'
 import { sessionNowKey } from './session-now-bridge'
 

@@ -1,9 +1,8 @@
-/** now-line 鮮度（quiet N分）の境界 — 閾値・単位繰り上げ・不明値の沈黙。 */
 import { describe, expect, it } from "vitest";
 import { QUIET_AFTER_MS, quietLabel } from "./activity-freshness";
 
 describe("quietLabel (activity-freshness)", () => {
-	const NOW = 1_756_300_000_000; // 適当な epoch ms 基準点（値自体に意味はない）
+	const NOW = 1_756_300_000_000;
 
 	it("閾値未満 = 活動が新しい → null（黙る）", () => {
 		expect(quietLabel(NOW, NOW)).toBeNull();
@@ -27,8 +26,6 @@ describe("quietLabel (activity-freshness)", () => {
 	});
 
 	it("server の分粒度量子化（切り下げ）を通っても閾値判定が暴れない", () => {
-		// 実活動 4.5 分前 → server が分に切り下げて 5 分前として届くケース:
-		// 量子化誤差（最大 1 分）だけ早く quiet になるのは仕様（安全側 = 早めに気づく）。
 		const quantized = NOW - QUIET_AFTER_MS - (NOW % 60_000);
 		expect(quietLabel(quantized, NOW)).not.toBeNull();
 	});

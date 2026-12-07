@@ -1,4 +1,3 @@
-// mem_1CfkeiUePgFsbYoGtTeDpq
 use vp_local_urls::*;
 fn entry(id: &str, url: &str) -> Entry {
     Entry {

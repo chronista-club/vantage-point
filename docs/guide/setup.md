@@ -43,7 +43,7 @@ WebView bundle は gitignore 対象の生成物で、Rust のビルド前に必�
 ```bash
 mise run app:bundle
 cargo build -p vp-cli -p vp-app
-cargo test --workspace --features vp-nexus/test-utils
+cargo test --workspace
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
@@ -63,7 +63,7 @@ Rust のテストは KDL / ts-rs の生成型を更新します。テスト後�
 型や schema を変更した場合は生成物も同じ commit に含めます。CI は生成差分や未追跡ファイルが残れば失敗します。
 
 CLI だけインストールする場合は `cargo install --path crates/vp-cli --locked`。
-Homebrew と併用する開発機は [CLAUDE.md](../../CLAUDE.md) の dev profile 手順を参照してください。
+Homebrew と併用する開発機は [AGENTS.md](../../AGENTS.md) の dev profile 手順を参照してください。
 
 ## 起動
 

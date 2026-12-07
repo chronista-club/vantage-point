@@ -31,7 +31,7 @@ export function readThemeLibrary(storage: StoragePort | undefined, fallback: The
       for (let i = 0; i < storage.length; i++) {
         const key = storage.key(i)
         if (!key?.startsWith(prefix)) continue
-        try { Object.assign(values, valuesOf({ [key.slice(prefix.length)]: JSON.parse(storage.getItem(key)!) })) } catch { /* skip one damaged field */ }
+        try { Object.assign(values, valuesOf({ [key.slice(prefix.length)]: JSON.parse(storage.getItem(key)!) })) } catch { }
       }
       empty.drafts[fallback] = values
       return empty

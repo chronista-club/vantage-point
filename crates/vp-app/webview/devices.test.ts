@@ -1,26 +1,47 @@
 // @vitest-environment happy-dom
 import { afterEach, expect, it, vi } from "vitest";
-import { renderDevices } from "./devices";
+import { gearBadge, renderDevices } from "./devices";
 
 afterEach(() => {
 	document.body.innerHTML = "";
 	vi.useRealTimers();
 });
 
-it("keeps raw ports collapsed and preserves expansion across device updates", () => {
+const gear = (gear_id: string, present: boolean, held: boolean) => ({
+	gear_id,
+	name: gear_id.toUpperCase(),
+	present,
+	held,
+});
+
+it("mounts the lnx device settings exactly once and renders no raw port list", () => {
 	vi.useFakeTimers();
 	document.body.innerHTML = '<div id="device-list"></div>';
-	const ports = [{ port_name: "nanoKONTROL2 <CTRL>", has_input: true, has_output: false, hold_reason: "unsupported" }];
-	renderDevices(ports);
-	const details = document.querySelector<HTMLDetailsElement>("#device-list details");
-	expect(details).not.toBeNull();
-	expect(details!.open).toBe(false);
-	expect(details!.querySelector("summary")?.textContent).toBe("接続ポート詳細 · 1 ポート");
-	expect(details!.textContent).toContain("nanoKONTROL2 <CTRL>");
-	expect(details!.querySelector("ctrl")).toBeNull();
-	expect(details!.textContent).not.toContain("対応外");
-	details!.open = true;
-	renderDevices([...ports, { port_name: "ROTO", has_input: true, has_output: true }]);
-	expect(document.querySelector<HTMLDetailsElement>("#device-list details")!.open).toBe(true);
+	renderDevices([]);
 	expect(document.querySelectorAll(".midi-use-settings")).toHaveLength(1);
+	renderDevices([gear("roto", true, true)]);
+	expect(document.querySelectorAll(".midi-use-settings")).toHaveLength(1);
+	expect(document.querySelector("#device-list details")).toBeNull();
+	expect(document.body.textContent).not.toContain("接続ポート詳細");
+});
+
+it("does not throw when the pane target is missing", () => {
+	expect(() => renderDevices([])).not.toThrow();
+	expect(document.querySelector(".midi-use-settings")).toBeNull();
+});
+
+it("counts held over present gears and hides the badge when nothing is present", () => {
+	expect(gearBadge([])).toBeNull();
+	expect(gearBadge([gear("xtouch", false, false)])).toBeNull();
+	expect(
+		gearBadge([
+			gear("roto", true, true),
+			gear("lpd8", true, false),
+			gear("nk2", false, false),
+		]),
+	).toEqual({ held: 1, present: 2 });
+	expect(gearBadge([gear("roto", false, true), gear("lpd8", true, false)])).toEqual({
+		held: 0,
+		present: 1,
+	});
 });

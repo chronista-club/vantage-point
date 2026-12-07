@@ -1,37 +1,8 @@
-//! DB の schema 定義と、起動時に DB を現行の形へ合わせる migration。
-//!
-//! [`VpDb::define_schema`] が [`SCHEMA_SQL`] を **1 クエリで**投げ、`.check()` で各
-//! ステートメントのエラーまで見る。その後に旧 address の正規化を best-effort で回す。
-//!
-//! ## なぜ `SCHEMA_SQL` を domain ごとに割らないか
-//!
-//! - 1 クエリ + `.check()` という実行の形が、分割すると実行順と冪等性の検証を増やす。
-//! - `wire_messages` / `agent_cursor` / `thread_participant` / `wire_acks` / `delegations`
-//!   / `prompts` / `notifications` の **7 table は [`VpDb`] に method が 1 つも無い**。wire 4 table の
-//!   owner は `capability/wiremsg_store.rs`、`delegations` は `capability/delegation_store.rs`。
-//!   どちらも生の handle を受け取るだけで、[`VpDb::inner`] を呼ぶのは **store を組み立てる側**
-//!   （`repo/server.rs` / `daemon/wire_ops.rs` 他）。**`prompts` / `notifications` は誰も触って
-//!   いない**（dead schema）。いずれもここが唯一の定義点なので、domain module に割ると行き場を失う。
-//!
-//! ## 定義している table（18）
-//!
-//! グローバル: `processes` / `node_identity` / `repos` / `active_lane` / `lane` /
-//! `lane_lifecycle` / `host_origin` / `host_lane_order` / `host_farewell`。
-//! repo 固有（`repo_path` 列で分離）: `pane_contents` / `service_status` / `prompts` /
-//! `notifications`。wire: `wire_messages` / `agent_cursor` / `thread_participant` /
-//! `wire_acks`。delegation: `delegations`。
-//!
-//! 設計は [doc 62](../../../../docs/design/62-db-module-layout.md)。
-
 use anyhow::Result;
 
 use super::VpDb;
 
 impl VpDb {
-    /// スキーマを定義（全テーブル）
-    ///
-    /// 冪等: 既にテーブルが存在しても安全に実行できる。
-    /// `.check()` で各ステートメントのエラーも検出する。
     pub async fn define_schema(&self) -> Result<()> {
         self.db
             .query(SCHEMA_SQL)
@@ -44,20 +15,7 @@ impl VpDb {
         Ok(())
     }
 
-    /// doc 44 P2: `lane` / `lane/lifecycle` の **address 文字列列**を新形へ正規化する（冪等）。
-    ///
-    /// フラット化で address の表示形が `<repo>/sub/<name>` → `<repo>/<name>` に
-    /// 変わった。descriptor（object 列）は `LaneAddress` の serde default が吸収するが、
-    /// **address を文字列 key として持つ列は吸収できない** — 旧形の行が残ると
-    /// upsert（DELETE+CREATE の WHERE が新形で当たらない）が重複行を作り、
-    /// lifecycle は照合できず孤児になる。
-    ///
-    /// 失敗しても起動は続ける（best-effort）。正規化できなかった行は旧形のまま残るだけで、
-    /// 次回起動で再試行される。
     async fn normalize_legacy_lane_addresses(&self) {
-        // ⚠️ **列名が table ごとに違う**。`active_lane` は `lane_address` なので、table 名だけの
-        // 列挙では網から漏れる（doc 44 P2 の時点で実際に漏れており、旧形が残っていた）。
-        // 「消えたか」でなく「address を持つ列が他に無いか」で数えること。
         for (table, column) in [
             ("lane", "address"),
             ("lane_lifecycle", "address"),
@@ -73,7 +31,6 @@ impl VpDb {
         }
     }
 
-    /// 1 テーブル分の address 正規化。戻り値は書き換えた行数。
     async fn normalize_lane_addresses_in(&self, table: &str, column: &str) -> Result<usize> {
         let mut result = self
             .db
@@ -82,9 +39,6 @@ impl VpDb {
             ))
             .await?;
         let mut rows: Vec<serde_json::Value> = result.take(0)?;
-        // ⚠️ 旧世代の address が並存する（`vp/lane/root` と `vp/lane/main` が両方残る）時、
-        // 新形は同じ `vp/lane/lead` になり UNIQUE で片方が落ちる。**新しい世代の行を先に**
-        // 通して現役が勝つようにする（state file の migration と同じ向き、#1191 review）。
         rows.sort_by_key(|row| {
             let name = row
                 .get("address")
@@ -107,18 +61,13 @@ impl VpDb {
             ) else {
                 continue;
             };
-            // parse_address は旧 3 分節形を受理して新形に正規化する。
             let Some(new) = crate::repo::lane::parse_address(old)
                 .map(|a| a.to_string())
                 .filter(|new| new != old)
             else {
                 continue;
             };
-            // 1 行の失敗で他行を巻き込まない。典型的な失敗は
-            // `(repo_path, address)` の UNIQUE 衝突（旧形と新形が同じ lane を指して
-            // 両方残っているケース）で、これは当該行だけの問題。`?` で抜けると同じ
-            // SELECT に載った**残り全行**の正規化が飛び、次回起動でも衝突源が在る限り
-            // 毎回巻き添えになる（= 恒久的に旧形が残る）。
+            // 旧形と新形の UNIQUE 衝突は行ごとに扱う。全体を中断すると後続の移行が毎回飛ばされる。
             let updated = self
                 .db
                 .query(format!(
@@ -144,26 +93,10 @@ impl VpDb {
     }
 }
 
-// =============================================================================
-// スキーマ定義 SQL
-// =============================================================================
-
-/// 全テーブルのスキーマ定義（冪等）
 const SCHEMA_SQL: &str = r#"
 -- =========================================================================
 -- グローバルテーブル
 -- =========================================================================
-
--- プロセス状態（QUIC Registry + HTTP polling 代替）
-DEFINE TABLE IF NOT EXISTS processes SCHEMAFULL;
-DEFINE FIELD IF NOT EXISTS repo_path ON processes TYPE string;
-DEFINE FIELD IF NOT EXISTS repo_name ON processes TYPE string;
-DEFINE FIELD IF NOT EXISTS port ON processes TYPE int;
-DEFINE FIELD IF NOT EXISTS pid ON processes TYPE int;
-DEFINE FIELD IF NOT EXISTS status ON processes TYPE string;
-DEFINE FIELD IF NOT EXISTS started_at ON processes TYPE datetime;
-DEFINE FIELD IF NOT EXISTS agents ON processes TYPE option<object> FLEXIBLE;
-DEFINE INDEX IF NOT EXISTS idx_processes_path ON processes COLUMNS repo_path UNIQUE;
 
 -- home-node identity (federation L2、 ADR-020 D2): 位置独立な安定 id `nd_xxx`。
 -- daemon が初回起動で 1 度だけ発行し db/machine に永続する singleton (固定 record id
@@ -184,7 +117,6 @@ DEFINE TABLE IF NOT EXISTS repos SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS path ON repos TYPE string;
 DEFINE FIELD IF NOT EXISTS name ON repos TYPE string;
 DEFINE FIELD IF NOT EXISTS enabled ON repos TYPE option<bool>;
-DEFINE FIELD IF NOT EXISTS slot ON repos TYPE option<int>;
 DEFINE FIELD IF NOT EXISTS ord ON repos TYPE int DEFAULT 0;
 DEFINE INDEX IF NOT EXISTS idx_repos_path ON repos COLUMNS path UNIQUE;
 
@@ -342,36 +274,6 @@ DEFINE FIELD IF NOT EXISTS updated_at ON pane_contents TYPE datetime DEFAULT tim
 REMOVE INDEX IF EXISTS idx_pane_lane ON pane_contents;
 DEFINE INDEX IF NOT EXISTS idx_pane_scope ON pane_contents COLUMNS repo_path, scope, lane_name, pane_id UNIQUE;
 
--- Agent ステータス
-DEFINE TABLE IF NOT EXISTS service_status SCHEMAFULL;
-DEFINE FIELD IF NOT EXISTS repo_path ON service_status TYPE string;
-DEFINE FIELD IF NOT EXISTS agent_key ON service_status TYPE string;
-DEFINE FIELD IF NOT EXISTS status ON service_status TYPE string;
-DEFINE FIELD IF NOT EXISTS detail ON service_status TYPE option<object> FLEXIBLE;
-DEFINE FIELD IF NOT EXISTS updated_at ON service_status TYPE datetime DEFAULT time::now();
-DEFINE INDEX IF NOT EXISTS idx_stand ON service_status COLUMNS repo_path, agent_key UNIQUE;
-
--- User Prompt（2秒ポーリング廃止）
-DEFINE TABLE IF NOT EXISTS prompts SCHEMAFULL;
-DEFINE FIELD IF NOT EXISTS repo_path ON prompts TYPE string;
-DEFINE FIELD IF NOT EXISTS request_id ON prompts TYPE string;
-DEFINE FIELD IF NOT EXISTS prompt_type ON prompts TYPE string;
-DEFINE FIELD IF NOT EXISTS title ON prompts TYPE string;
-DEFINE FIELD IF NOT EXISTS description ON prompts TYPE option<string>;
-DEFINE FIELD IF NOT EXISTS options ON prompts TYPE option<array>;
-DEFINE FIELD IF NOT EXISTS timeout_seconds ON prompts TYPE int;
-DEFINE FIELD IF NOT EXISTS response ON prompts TYPE option<object> FLEXIBLE;
-DEFINE FIELD IF NOT EXISTS created_at ON prompts TYPE datetime DEFAULT time::now();
-DEFINE INDEX IF NOT EXISTS idx_request ON prompts COLUMNS request_id UNIQUE;
-
--- CC 通知（DistributedNotification 代替）
-DEFINE TABLE IF NOT EXISTS notifications SCHEMAFULL;
-DEFINE FIELD IF NOT EXISTS repo_path ON notifications TYPE string;
-DEFINE FIELD IF NOT EXISTS repo_name ON notifications TYPE string;
-DEFINE FIELD IF NOT EXISTS message ON notifications TYPE string;
-DEFINE FIELD IF NOT EXISTS read ON notifications TYPE bool DEFAULT false;
-DEFINE FIELD IF NOT EXISTS created_at ON notifications TYPE datetime DEFAULT time::now();
-
 -- =========================================================================
 -- wiremsg R5-3: 旧 VP-169 msgs table (file-backed msgbox) は撤去。
 -- msg messaging は下記 wiremsg threaded inbox (messages table) に一本化済。
@@ -468,19 +370,54 @@ DEFINE INDEX IF NOT EXISTS delegations_state_idx ON delegations FIELDS state;
 #[cfg(test)]
 mod tests {
     use crate::db::{VpDb, make_test_db};
-    /// doc 44 P2: 旧形の address 文字列（`<repo>/sub/<name>`）が起動時に新形へ
-    /// 正規化されること。
-    ///
-    /// これを怠ると実害が出る: `lane` は upsert（DELETE+CREATE）の WHERE が新形で当たらず
-    /// **旧形の行が残って重複**し、`lane/lifecycle` は照合できず**孤児**になる。
-    /// descriptor（object 列）は `LaneAddress` の serde default が吸収するが、
-    /// address を文字列 key として持つ列はそれでは救えない。
+
+    #[tokio::test]
+    async fn db_written_by_old_schema_still_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = VpDb::connect_embedded(dir.path()).await.unwrap();
+        db.inner()
+            .query(
+                "DEFINE TABLE processes SCHEMAFULL;
+                 DEFINE FIELD repo_path ON processes TYPE string;
+                 DEFINE FIELD port ON processes TYPE int;
+                 CREATE processes CONTENT { repo_path: '/repos/vp', port: 33000 };
+                 DEFINE TABLE service_status SCHEMAFULL;
+                 DEFINE FIELD repo_path ON service_status TYPE string;
+                 CREATE service_status CONTENT { repo_path: '/repos/vp' };
+                 DEFINE TABLE prompts SCHEMAFULL;
+                 DEFINE TABLE notifications SCHEMAFULL;
+                 DEFINE TABLE repos SCHEMAFULL;
+                 DEFINE FIELD path ON repos TYPE string;
+                 DEFINE FIELD name ON repos TYPE string;
+                 DEFINE FIELD enabled ON repos TYPE option<bool>;
+                 DEFINE FIELD slot ON repos TYPE option<int>;
+                 DEFINE FIELD ord ON repos TYPE int DEFAULT 0;
+                 DEFINE INDEX idx_repos_path ON repos COLUMNS path UNIQUE;
+                 CREATE repos CONTENT { path: '/repos/vp', name: 'vp', slot: 2, ord: 0 };",
+            )
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        drop(db);
+        let db = VpDb::connect_embedded(dir.path()).await.unwrap();
+
+        db.define_schema()
+            .await
+            .expect("旧 table / 旧列が残った DB でも schema 定義が通る");
+
+        db.upsert_repo("/repos/vp", "vp-renamed", None, 0)
+            .await
+            .expect("slot 列が残っていても upsert できる");
+        let repos = db.export_repos().await.unwrap();
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].name, "vp-renamed");
+    }
     #[tokio::test]
     async fn legacy_address_strings_are_normalized_on_schema_define() {
         let db = VpDb::connect_mem().await.unwrap();
         db.define_schema().await.unwrap();
 
-        // 旧形の行を直に流し込む（P2 以前の永続状態を再現）
         db.inner()
             .query(
                 "CREATE lane_lifecycle CONTENT {
@@ -497,13 +434,10 @@ mod tests {
             .check()
             .unwrap();
 
-        // define_schema が正規化を走らせる（冪等なので 2 度目も安全）
         db.define_schema().await.unwrap();
 
         let rows = db.list_lane_lifecycles().await.unwrap();
         let addrs: Vec<&str> = rows.iter().map(|(_, a, _)| a.as_str()).collect();
-        // ⚠️ canonical は `<repo>/lane/<name>`。旧 3 分節（sub）も旧 2 分節（フラット）も
-        // ここへ寄せる — 2 世代ぶんの旧形が永続に残っているため。
         assert!(
             addrs.contains(&"vp/lane/foo"),
             "旧形 vp/sub/foo は canonical へ正規化されるべき: {addrs:?}"
@@ -518,11 +452,6 @@ mod tests {
         );
     }
 
-    /// ⚠️ **`active_lane` も正規化の対象**（列名が `lane_address` で違う）。
-    ///
-    /// doc 44 P2 の migration は `for table in ["lane", "lane_lifecycle"]` で列名 `address`
-    /// 固定だったため、この table だけ**網から漏れて旧形が残っていた**。table を足すときは
-    /// 「address を持つ列が他に無いか」で数えること。
     #[tokio::test]
     async fn active_lane_address_is_normalized_too() {
         let db = VpDb::connect_mem().await.unwrap();
@@ -554,17 +483,10 @@ mod tests {
         assert!(db.health().await, "ヘルスチェック失敗");
     }
 
-    // =========================================================================
-    // define_schema 冪等性テスト
-    // =========================================================================
-
-    /// define_schema を2回呼び出しても失敗しない（IF NOT EXISTS を検証）
     #[tokio::test]
     async fn test_define_schema_idempotent() {
         let db = VpDb::connect_mem().await.unwrap();
-        // 1回目
         db.define_schema().await.unwrap();
-        // 2回目: DEFINE TABLE IF NOT EXISTS / DEFINE FIELD IF NOT EXISTS があるため再定義でもエラーにならない
         db.define_schema()
             .await
             .expect("2回目の define_schema が失敗してはいけない");

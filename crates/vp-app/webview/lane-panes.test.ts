@@ -1,13 +1,3 @@
-/**
- * lane-panes（doc 49 LE-P4 PR2 → doc 51 §1 A1）の検証 — 純 calculation と lane scope の意味論。
- *
- * 旧 pane-shell.test.ts の後継。doc 51 §1 A1（tiling 既定 + 帯撤去）で固定し直した要件:
- *   既定で並ぶ = initialLaneLayout + syncPaneColumns の可視入場（enterShare）/
- *   roster は mode × root で term / chat を排他にする（同じ session を 2 枚にしない）/
- *   構成は lane ごと = engine scope。
- * DOM 反映（installLanePanes の render）は node 環境のため対象外（薄い action 層）。
- */
-
 import { resolve, visibleIds, type Layout } from "@chronista-club/creo-ui-layout";
 import { describe, expect, it } from "vitest";
 import {
@@ -30,17 +20,13 @@ import {
 import { boardKey } from "./board-handler";
 import { layoutEngine } from "./layout-host";
 
-/** A6: term host も session 単位（旧 `lane-host` = root 専用の静的 host は退役）。 */
 const TERM = termHostId(1);
-/** doc 50 P1: 固定の Chat pane は退役 — session ↔ Pane 1:1。テストは session 1 の pane で行う */
 const CHAT = chatHostId(1);
 
 describe("initialLaneLayout（A6: boot は空 — host の身元が session になった）", () => {
 	it("pane ゼロ（session 一覧の到着まで id を作れない = 覆う host も存在しない）", () => {
 		const r = resolve(initialLaneLayout());
 		expect(Object.keys(r)).toEqual([]);
-		// 旧実装は静的 `lane-host` を 1 枚全面で置いていた（root 専用 host = role ベース命名の
-		// 産物）。A6 で root も session suffix になったため boot 時点では id が決まらない。
 		expect(r["lane-host"]).toBeUndefined();
 	});
 });
@@ -116,19 +102,14 @@ describe("lanePaneRefs（roster = session 一覧 × 各 mode、doc 50 §4.6 A6�
 			"lane-code",
 			"lane-board",
 		]);
-		// code だけ開いている（board 閉）
 		expect(lanePaneRefs(s, false, true).map((p) => p.id)).toEqual([
 			TERM,
 			"lane-code",
 		]);
-		// 既定（両方閉）は従来どおり
 		expect(lanePaneRefs(s).map((p) => p.id)).toEqual([TERM]);
 	});
 
 	it("kind が pane の種類を運ぶ（session の有無では判別できない）", () => {
-		// ⚠️ A6 以前は「session を持つ = chat pane」で判別できたが、term も session を持つ
-		// ようになったので壊れた。kind は「host を誰が作るか」（term = World A / chat =
-		// SolidJS）を決める分岐なので、取り違えると xterm の host を消しかねない。
 		const refs = lanePaneRefs(
 			[
 				{ key: 1, agent: "claude", root: true, mode: "tui" },
@@ -137,7 +118,6 @@ describe("lanePaneRefs（roster = session 一覧 × 各 mode、doc 50 §4.6 A6�
 			true,
 		);
 		expect(refs.map((p) => p.kind)).toEqual(["term", "chat", "board"]);
-		// term と chat の両方が session を持つ = session は kind の代用にならない。
 		expect(refs.filter((p) => p.session !== undefined).map((p) => p.kind)).toEqual([
 			"term",
 			"chat",
@@ -146,7 +126,6 @@ describe("lanePaneRefs（roster = session 一覧 × 各 mode、doc 50 §4.6 A6�
 });
 
 describe("renamePane（in-place 変身 — doc 50 §4.6 A6 ②）", () => {
-	/** 3 列・share が偏った layout（真ん中の pane を変身させる）。 */
 	const base = () => ({
 		structure: {
 			columns: [
@@ -160,16 +139,13 @@ describe("renamePane（in-place 変身 — doc 50 §4.6 A6 ②）", () => {
 
 	it("列の位置と share を保ったまま id だけ差し替える", () => {
 		const out = renamePane(base(), "chat-session-16", "term-session-16");
-		// 位置: 真ん中のまま（右端に飛ばない = 実機で踏んだ症状の固定）
 		expect(out.structure.columns.map((c) => c.panes)).toEqual([
 			["a"],
 			["term-session-16"],
 			["term-session-21"],
 		]);
-		// share: 引き継ぐ（enterShare で作り直されない）
 		expect(out.attention["term-session-16"]).toBe(0.5);
 		expect(out.attention["chat-session-16"]).toBeUndefined();
-		// 他の pane は無傷
 		expect(out.attention.a).toBe(0.2);
 		expect(out.attention["term-session-21"]).toBe(0.3);
 	});
@@ -189,8 +165,6 @@ describe("renamePane（in-place 変身 — doc 50 §4.6 A6 ②）", () => {
 
 describe("boardKeyOf（address → board キーの写像。'vp:board-view' / 'vp:board-presence' 突合の seam）", () => {
 	it("⚠️ board-handler の boardKey と同じ文字列を作る（対の写像を往復で固定）", () => {
-		// キーの合成は `boardKey` 1 本。ここは「address という別の入力形」からの adapter で、
-		// **両者が一致しなくなると board の中身と view 状態が無音で別々の箱を使い始める**。
 		expect(boardKeyOf("vantage-point/root")).toBe(boardKey("vantage-point", null));
 		expect(boardKeyOf("vantage-point/lead")).toBe(boardKey("vantage-point", null));
 		expect(boardKeyOf("vantage-point/sub/foo")).toBe(
@@ -200,7 +174,6 @@ describe("boardKeyOf（address → board キーの写像。'vp:board-view' / 'vp
 	});
 	it("⚠️ repo が違えば別のキー（root lane は全 repo が 'main' を名乗る）", () => {
 		expect(boardKeyOf("vantage-point/root")).not.toBe(boardKeyOf("nexus/root"));
-		// 同名の Sub lane も repo をまたげば別物
 		expect(boardKeyOf("repo-a/sub/stack-land")).not.toBe(
 			boardKeyOf("repo-b/sub/stack-land"),
 		);
@@ -228,14 +201,10 @@ describe("hostIdForMode（mode → host id の唯一の写像）", () => {
 	it("chat は chat host、それ以外（tui / 不明）は term host", () => {
 		expect(hostIdForMode(5, "gui")).toBe(chatHostId(5));
 		expect(hostIdForMode(5, "tui")).toBe(termHostId(5));
-		// 旧 SP wire（mode 欠落）は tui に倒す = 従来の既定。
 		expect(hostIdForMode(5, undefined)).toBe(termHostId(5));
 	});
 
 	it("**tui を chat に倒さない**（focus 側 2 箇所が chat 決め打ちだった退行の固定）", () => {
-		// team-b 8 回目: `applyLaneView` と pendingFocus の fallback が mode を読まず常に
-		// chat host を指していた → term が focused の lane で pane が見つからず、focus ring が
-		// 挿入順の先頭に誤爆した。写像を 1 本にしたので、ここが守れば全 call site が守れる。
 		for (const mode of ["tui", undefined] as const) {
 			expect(hostIdForMode(9, mode)).not.toBe(chatHostId(9));
 		}
@@ -246,7 +215,6 @@ describe("syncPaneColumns（layout 列 ↔ roster の同期、tiling 既定）",
 	it("新しい pane は右端に列 append、**可視で入場**（enterShare = 可視 raw 平均）", () => {
 		const l = syncPaneColumns(initialLaneLayout(), [TERM, CHAT]);
 		expect(l.structure.columns.map((c) => c.panes)).toEqual([[TERM], [CHAT]]);
-		// tiling 既定: 畳まれて生まれない。Console(1) と等しい share で並ぶ = 等分
 		expect(l.attention[CHAT]).toBe(1);
 		expect(l.attention[TERM]).toBe(1);
 		const r = resolve(l);
@@ -266,7 +234,6 @@ describe("syncPaneColumns（layout 列 ↔ roster の同期、tiling 既定）",
 	});
 
 	it("再入場も可視（roster から外れた pane が戻る = attention 記録は消えている → enterShare）", () => {
-		// mode 切替で Console が roster を出て（chat）、戻る（tui）往復の縮図
 		const noTerm = syncPaneColumns(initialLaneLayout(), [CHAT]);
 		expect(TERM in noTerm.attention).toBe(false);
 		const back = syncPaneColumns(noTerm, [TERM, CHAT]);
@@ -301,7 +268,6 @@ describe("lane scope（doc 47 §3: 構成は lane ごと）", () => {
 
 		layoutEngine.update(a, () => syncPaneColumns(initialLaneLayout(), [TERM, CHAT]));
 		layoutEngine.update(b, () => syncPaneColumns(initialLaneLayout(), [TERM, CHAT]));
-		// a だけ session 1 が閉じた（roster から消えた）
 		layoutEngine.update(a, (l) => syncPaneColumns(l, [TERM]));
 
 		expect(visibleIds(layoutEngine.current(a))).toEqual([TERM]);
@@ -318,7 +284,6 @@ describe("newPaneChoices（doc 46 P2 要件 4: Engine × Mode）", () => {
 		expect(choices).toEqual([
 			{ engine: "claude", engineLabel: "Claude", mode: "tui" },
 			{ engine: "claude", engineLabel: "Claude", mode: "gui" },
-			// shell は chat host を持たないので tui だけ
 			{ engine: "shell", engineLabel: "Shell", mode: "tui" },
 		]);
 	});
@@ -339,8 +304,6 @@ describe("newPaneChoices（doc 46 P2 要件 4: Engine × Mode）", () => {
 });
 
 describe("stowPane / unstowPane（Pane のしまうモード — creo mem_1CfbF4m1sGusje8oMouTu8）", () => {
-	// 2 枚並んだ lane から 1 枚をしまう → attention 0（display:none の既存投影）で残りが広がる。
-	// 構造（列）は保つので、戻したときに同じ位置に帰る。
 	const two = (): Layout =>
 		syncPaneColumns(initialLaneLayout(), [TERM, CHAT]);
 

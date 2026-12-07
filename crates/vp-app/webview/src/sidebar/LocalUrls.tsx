@@ -1,4 +1,3 @@
-/** R sidebar の Lane リンク。検出 URL と PR は一時表示、登録は native の保存結果だけを確定値にする。 */
 import { For, Show, createEffect, createSignal, onCleanup } from 'solid-js'
 import { requestLocalUrls, probeLabel, type LocalUrlEntry, type UrlAction, type UrlProbe, type UrlResult } from './local-urls'
 import { extractLoopbackUrls } from '../../lane-link-discovery'
@@ -69,7 +68,6 @@ export function LocalUrls(props: { repoPath: string; address: string; active?: b
       form.scrollIntoView({ block: 'nearest' })
     })
   }
-  // 登録の更新は編集中の draft を置き換えない。probe は登録・検出を一つの列で行う。
   async function refresh() {
     if (!visible() || !loaded() || busy() || editing() !== null || error()) return
     const result = await act({ action: 'load' })
@@ -81,7 +79,6 @@ export function LocalUrls(props: { repoPath: string; address: string; active?: b
     if (disposed || !visible() || !loaded() || probing) return
     probing = true
     try {
-      // 登録済みから順番に確認。切替中の要求が返るまで次を開始しない。
       for (;;) {
         if (disposed || !visible() || !loaded()) return
         const current = generation, snapshot = entries()
@@ -94,17 +91,14 @@ export function LocalUrls(props: { repoPath: string; address: string; active?: b
           const result = await requestLocalUrls(props.repoPath, props.address, action)
           probe = result.probe ?? { state: 'failed', message: '応答を確認できませんでした' }
         } catch (e) { probe = { state: 'failed', message: e instanceof Error ? e.message : String(e) } }
-        // 同名の登録を編集した場合も、古い URL の結果を新しい行へ戻さない。
         if (current !== generation || snapshot !== entries()) continue
         if (entry) setProbes(previous => ({ ...previous, [entry.id]: probe }))
         else setDiscoveredProbes(previous => ({ ...previous, [url]: probe }))
-        // 次の反復では、いま記録した結果を読めるようにする。
         await Promise.resolve()
       }
     } finally { probing = false }
   }
   createEffect(entries, () => { setProbes({}) })
-  // 結果のリセットもバッチ反映なので、確定したリセットを購読して再開する。
   createEffect(() => [props.discovered, props.address, props.repoPath, props.active, loaded(), entries(), probes(), discoveredProbes()], () => { void probeDiscovered() })
   createEffect(() => props.addRequest, request => { if (request) edit() })
   return <><style>{LOCAL_URLS_CSS}</style><div class="vp-local-urls" onClick={e => e.stopPropagation()} onContextMenu={e => e.stopPropagation()} onDragStart={e => e.stopPropagation()}>

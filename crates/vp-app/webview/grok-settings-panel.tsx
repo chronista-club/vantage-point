@@ -1,4 +1,3 @@
-/** Grok の model / reasoning_effort。候補と現在値は engine、保存も Grok が担う（design 42）。 */
 import { createSignal, For, onCleanup, Show } from 'solid-js'
 import { ReadonlyModel, postSettings, type SettingsContext } from './engine-settings-shared'
 import { nextRequestId } from './console'
@@ -63,7 +62,6 @@ export function GrokSettingsPanel(props: SettingsContext) {
     setPending(requestId)
     timer = setTimeout(() => {
       clearPending()
-      // 成否を推定せず、最後に engine が知らせた値に戻す。
       select.value = view()?.options.find((o) => o.id === opt.id)?.current_value ?? opt.current_value
       setLocalError('切替結果を確認できません。現在値を確認してください')
     }, PENDING_TIMEOUT_MS)

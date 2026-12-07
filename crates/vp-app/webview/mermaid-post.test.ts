@@ -1,13 +1,4 @@
 // @vitest-environment happy-dom
-/**
- * mermaid-post.ts — render 置換・cache・エラー枝の回帰保護（moody-blues 提案 2026-08-22）。
- *
- * ⚠️ このファイルだけ happy-dom（他は node env + 自前 DOM stub）。本 module の責務が
- * 「実 DOM の置換」そのものなので、stub では isConnected / replaceWith の実挙動を試せない。
- *
- * mermaid 本体は mock する（node env に SVG renderer は無い）。検証するのは本 module の
- * 責務だけ: 置換の対象選び / showErrors の出し分け / cache の同期復元 / 失敗時の掃除。
- */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const renderMock = vi.fn()
@@ -17,7 +8,6 @@ vi.mock('mermaid', () => ({
 
 import { renderMermaidBlocks } from './mermaid-post'
 
-/** marked が吐く形（<pre><code class="language-mermaid">）の container を作る。 */
 function containerWith(src: string): HTMLElement {
   const div = document.createElement('div')
   const pre = document.createElement('pre')
@@ -26,7 +16,7 @@ function containerWith(src: string): HTMLElement {
   code.textContent = src
   pre.appendChild(code)
   div.appendChild(pre)
-  document.body.appendChild(div) // isConnected を真にする（実環境と同じ前提）
+  document.body.appendChild(div)
   return div
 }
 
@@ -58,7 +48,7 @@ describe('renderMermaidBlocks', () => {
     renderMock.mockRejectedValue(new Error('parse error'))
     const streaming = containerWith('flowchart LR\n E-->')
     await renderMermaidBlocks(streaming, { showErrors: false })
-    expect(streaming.querySelector('code.language-mermaid')).not.toBeNull() // 温存
+    expect(streaming.querySelector('code.language-mermaid')).not.toBeNull()
     expect(streaming.querySelector('.creo-md-mermaid-error')).toBeNull()
 
     const sealed = containerWith('flowchart LR\n F-->')
@@ -71,10 +61,9 @@ describe('renderMermaidBlocks', () => {
     renderMock.mockReturnValue(new Promise((r) => (resolve = r)))
     const c = containerWith('flowchart LR\n G-->H')
     const done = renderMermaidBlocks(c, { showErrors: true })
-    c.remove() // MsgBody の innerHTML 全置換に相当
+    c.remove()
     resolve({ svg: '<svg></svg>' })
     await done
-    // 置換されず code のまま（detached tree に SVG を差し込まない）
     expect(c.querySelector('.creo-md-mermaid')).toBeNull()
     expect(c.querySelector('code.language-mermaid')).not.toBeNull()
   })
@@ -83,7 +72,7 @@ describe('renderMermaidBlocks', () => {
     renderMock.mockImplementation((id: string) => {
       const junk = document.createElement('div')
       junk.id = `d${id}`
-      document.body.appendChild(junk) // mermaid 実挙動の再現（suppressErrorRendering=false）
+      document.body.appendChild(junk)
       return Promise.reject(new Error('boom'))
     })
     const c = containerWith('flowchart LR\n I-->')

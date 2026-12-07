@@ -12,7 +12,6 @@ export function receiveActionsRefresh(result: ActionsRefreshResult): void {
   setActionsRefreshError(result.error ?? '')
   setActionsRefreshing(false)
 }
-/** App-wide single request: reload never touches drafts, selection, or the write outbox. */
 export function refreshActions(): void {
   if(pending) return
   setActionsRefreshError('')

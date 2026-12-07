@@ -1,4 +1,3 @@
-//! mem_1CfcoK3QjHurVQ173tZDuA — 共有化で GFP のイベント情報を失わない。
 use serde_json::json;
 use vantage_point::conversation::ConversationEvent;
 

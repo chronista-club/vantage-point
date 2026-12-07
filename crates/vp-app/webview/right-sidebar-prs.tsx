@@ -1,19 +1,3 @@
-/**
- * R sidebar の中央の節 = 表示中 lane の repo の open PR 一覧（doc 82）。
- *
- * - 行は 2 段: 1 段目 `#番号 タイトル` / 2 段目 draft・CI・review・head branch
- * - **この lane の PR（slug 一致）は先頭固定**で強調
- * - click = ブラウザで開く（既存 `open-url` IPC — http(s) 限定の検査は Rust 側）、
- *   右 click = URL を clipboard へ
- * - 空なら「open PR なし」。gh 不在（`available:false`）なら節ごと出さない — 判断は
- *   right-sidebar.ts（節の外枠の持ち主）が `available()` を見て行う
- *
- * ## 層の分離
- *
- * - **data**: lane / 応答（signal）。応答は lane ごとに Map で覚える（戻った lane で即出す）
- * - **calculations**: pr-list.ts（parse / 先頭固定 / 2 段目の語彙、vitest 済）
- * - **actions**: mountPrSection（Solid render + open / copy）
- */
 import { render } from "@solidjs/web";
 import { createSignal, flush, For, Show } from "solid-js";
 import { copyText } from "./clipboard";
@@ -21,9 +5,7 @@ import { type LanePrs, orderPrs, parseLanePrs, type Pr, prMeta } from "./pr-list
 
 export interface PrSectionApi {
 	setLane(addr: string | null): void;
-	/** push `lane:prs` の受け口。表示中でない lane の応答も覚えておく（rail の badge 用）。 */
 	handle(lane: string, payload: unknown): LanePrs;
-	/** 表示中 lane の最後の応答（未取得なら null）。 */
 	current(): LanePrs | null;
 }
 
@@ -113,7 +95,6 @@ export function mountPrSection(host: HTMLElement): PrSectionApi {
 		handle(l, payload) {
 			const parsed = parseLanePrs(payload);
 			setByLane((prev) => new Map(prev).set(l, parsed));
-			// 呼び手は戻った直後に current() を別の欄へ配る。
 			flush();
 			return parsed;
 		},
@@ -121,7 +102,6 @@ export function mountPrSection(host: HTMLElement): PrSectionApi {
 	};
 }
 
-/** PR 節の行スタイル（節の外枠 / accordion の CSS は main_area.rs の #right-sidebar 系）。 */
 export const PR_SECTION_CSS = `
 .pr-row{ display:flex; flex-direction:column; gap:3px; width:100%; text-align:left;
   padding:6px 10px; border:0; border-left:2px solid transparent; border-radius:6px;

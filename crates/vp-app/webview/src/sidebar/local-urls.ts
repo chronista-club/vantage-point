@@ -7,7 +7,6 @@ export type UrlAction = { action: 'load' } | { action: 'save'; expected: LocalUr
 export type UrlResult = { entries?: LocalUrlEntry[]; probe?: UrlProbe }
 const pending = new Map<string, (result: LocalUrlsResult) => void>()
 
-/** 応答は request ID で一つのフォームにだけ届ける。遅延・別 Lane の応答は混ぜない。 */
 export function receiveLocalUrls(result: LocalUrlsResult): void {
   pending.get(result.req)?.(result)
 }

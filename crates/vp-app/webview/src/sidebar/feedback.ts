@@ -8,7 +8,6 @@ export function reportSubCreateResult(repo: string, name: string, error: string 
   for (const receive of results) receive(repo, name, error)
 }
 
-/** One mounted form owns one outstanding request. Inputs stay with the form. */
 export function createLaneCreation(
   repo: string,
   send: (message: IpcEnvelope) => void,

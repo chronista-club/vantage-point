@@ -1,4 +1,3 @@
-//! Owned virtual ports only. No physical-name fallback when the service is absent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OwnedPorts {
     pub device_id: String,
@@ -41,7 +40,6 @@ impl MidiAccess {
             .find(|port| Self::matches_port(port.as_str(), name))
             .cloned()
     }
-    /// ポート名（仮想名または物理表示名）から所有中の `(gear_id, profile_id)` を引く。
     pub fn gear_for_port(&self, name: &str) -> Option<(String, String)> {
         self.owned.iter().find_map(|p| {
             let matched = p
@@ -52,7 +50,6 @@ impl MidiAccess {
             matched.then(|| (p.device_id.clone(), p.profile_id.clone()))
         })
     }
-    /// device の出力 port（lease 中に service が作る仮想 port の名）。lease 外 / 未知の device は空
     pub fn outputs_for(&self, device_id: &str) -> Vec<String> {
         self.owned
             .iter()

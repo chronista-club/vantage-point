@@ -2,15 +2,4 @@
 import type { AcpConfigNotice } from "./AcpConfigNotice";
 import type { AcpConfigOption } from "./AcpConfigOption";
 
-/**
- * roster に載せる ACP engine の設定面（`LaneSessionView.acp_config`）。
- */
-export type AcpConfigView = { options: Array<AcpConfigOption>, 
-/**
- * 直近の切替 / 当て直しの失敗（engine のエラー文）。次の成功で消える。
- */
-error?: string, 
-/**
- * 自動補正など、設定面に添える通知（VP host 内の揮発状態）。
- */
-notice?: AcpConfigNotice, };
+export type AcpConfigView = { options: Array<AcpConfigOption>, error?: string, notice?: AcpConfigNotice, };

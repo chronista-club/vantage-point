@@ -48,7 +48,6 @@ pub struct PaneStowRestore {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShellLayout {
     pub sidebar_width: i64,
-    pub right_sidebar_width: i64,
     pub sidebar_form: String,
     pub right_sidebar_open: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

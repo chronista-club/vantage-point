@@ -1,6 +1,3 @@
-//! Startup policy regression: mem_1CgDnqNUYT1Z5eWFs9QA1H.
-//! Run only startup configuration in child processes; never dispatch a daemon command.
-
 use super::{Cli, Commands, Parser, configure_process};
 use std::process::{Command, Output};
 
@@ -116,7 +113,7 @@ fn startup_child() {
         assert!(std::env::var_os("VP_DAEMON_LOG_FILE").is_none());
     }
     if std::env::var("VP_STARTUP_PANIC").unwrap() == "true" {
-        vantage_point::cli::init_tracing(vantage_point::cli::DebugMode::None, false, role);
+        vantage_point::cli::init_tracing(vantage_point::cli::DebugMode::None, role);
         assert!(std::panic::catch_unwind(|| panic!("startup panic probe")).is_err());
     }
 }

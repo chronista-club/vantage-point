@@ -1,5 +1,3 @@
-// Codex の agent-turn-complete を OSC 9 / always に限定して起動する。
-// 復元画面・別 session の通知を待機中の完了として扱わない。
 class CompletionOsc {
   private state = 0
   private code = ''
@@ -34,7 +32,6 @@ export function observeConsoleOutput(lane: string, session: number, bytes: Uint8
   if (current.parser.feed(bytes)) current.accept()
 }
 
-/** Console は turn 状態を配信しないため、今すぐ切替と次の完了待ちを明示的に選ぶ。 */
 export function confirmCodexConsoleHandoff(lane: string, session: number, accept: () => void): void {
   if (document.querySelector('[data-codex-handoff]')) return
   const previous = document.activeElement as HTMLElement | null

@@ -50,7 +50,6 @@ function DimGain(props: { midi: MidiSettings }) {
   </div>
 }
 
-/** Editor の MIDI タブ。保存先は THEME の localStorage ではなく window の session（doc 78 / 81）。 */
 export function MidiSection(props: { midi: MidiSettings }) {
   return <>
     <div class="vp-editor-intro"><h3>LPD8 のピン</h3>

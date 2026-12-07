@@ -1,15 +1,3 @@
-//! MCP editor family tools — editor_fields / editor_values / editor_set。
-//!
-//! doc 48 Phase 2: Editor Mode bridge (creo-ui editor-mode.md D-10「AI agent access」の
-//! VP 実装)。doc 86 で届け先が「vp-app の webview」から **Editor Link の面**（vp-app の webview と、
-//! Chrome で開いた creo-ui site など `/link` に繋いだ全ての面）に広がった。
-//!
-//! 経路: MCP → Daemon "link" channel（`link_call`）→ `daemon::link::handle_link_channel` → hub が
-//! active な面（または `surface` で指名した面）へ WebSocket で `set` / `get` を送る。旧経路（repo
-//! "process" channel → `EditorCommand` broadcast → vp-app が JS 評価）は撤去した。
-//!
-//! 書き戻し (調整値 → source) は専用 tool を持たない: agent が `editor_values` で読み、
-//! 自分の Edit で source に落とす (doc 48 D-B — 受け手 rewriter は作らない)。
 use super::*;
 
 /// editor_set が受ける値 — number slider / color・select 文字列 / bool toggle の union。
@@ -134,9 +122,6 @@ impl VantageMcp {
 mod editor_params_schema_tests {
     use super::EditorValue;
 
-    /// value が型付き union として schema に出る回帰を固定する（layout の #875 と対）。
-    /// 型なし（`serde_json::Value`）だと MCP client が数値を JSON 文字列で送り、
-    /// `editor_values` が `"1.75"` を返して doc 48 の書き戻しが source に文字列を焼く。
     #[test]
     fn set_params_value_declares_types() {
         let schema = serde_json::to_value(schemars::schema_for!(super::EditorSetParams))
@@ -147,8 +132,6 @@ mod editor_params_schema_tests {
         }
     }
 
-    /// untagged の**判定順**を固定する。Text を先頭に置くと数値まで文字列に飲まれ、
-    /// 型を付けた意味が消える（この bug そのものの再来）。
     #[test]
     fn value_deserializes_to_expected_variant() {
         let n: EditorValue = serde_json::from_str("1.75").expect("number");
@@ -161,8 +144,6 @@ mod editor_params_schema_tests {
         assert!(matches!(s, EditorValue::Text(ref t) if t == "#FF4A2D"));
     }
 
-    /// `surface` は 3 tool とも省略可（required に入らない）。入れると「active な面に書く」という
-    /// 既定の呼び方が壊れ、既存 agent の editor_set が全部 schema error になる。
     #[test]
     fn surface_is_optional_on_every_editor_tool() {
         for schema in [
@@ -178,8 +159,6 @@ mod editor_params_schema_tests {
         }
     }
 
-    /// serialize が untagged（値そのまま）であること — Link の `set` frame（`{"t":"set","id","value"}`）に
-    /// 値が型のまま乗り、creo-ui 側で `"1.75"` と文字列化されないことの担保。
     #[test]
     fn value_serializes_without_tag() {
         assert_eq!(

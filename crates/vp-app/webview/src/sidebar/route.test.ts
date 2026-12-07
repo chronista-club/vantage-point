@@ -170,7 +170,6 @@ describe("遷移 — 設定を解くと前の開発に戻る（doc 87 §3）", (
 		const inSettings = navigate(dev, "/settings");
 		expect(inSettings.route).toBe("/settings");
 		expect(inSettings.devReturn).toBe("/lanes/vp/root");
-		// 設定の中で section を移っても戻り先は動かない
 		const section = navigate(inSettings, "/settings/updates");
 		expect(section.devReturn).toBe("/lanes/vp/root");
 	});
@@ -282,11 +281,9 @@ describe("一時遷移（`b` の capture）からの戻り", () => {
 	});
 
 	it("⚠️ その間に作業の選択が変わっていたら、戻り先にも同じ規則を当てる", () => {
-		// Lanes から入った → 選んだ lane が route に載る
 		expect(restoreAfterTransient(placed, lanes, "/actions", "vp/sub/x", true).route).toBe(
 			"/lanes/vp/sub/x",
 		);
-		// 設定から入った → 作業を選んだので設定は開き直さない
 		const inSettings = navigate(lanes, "/settings");
 		const fromSettings = navigate(inSettings, "/actions");
 		const back = restoreAfterTransient(fromSettings, inSettings, "/actions", "vp/sub/x", true);

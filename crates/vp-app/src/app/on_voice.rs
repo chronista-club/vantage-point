@@ -1,7 +1,4 @@
-//! event handler: 音声入力（push-to-talk。録音の開始 / 停止 → 認識 → 入力欄へ返す）。
-//!
-//! webview の🎙は `voice:stop` を送った後「認識中」で待つ。**どの経路でも必ず
-//! `voice:text` か `voice:error` を 1 つ返す**こと — 返さないと入力欄が編集不可のまま残る。
+//! どの経路でも必ず voice:text か voice:error を 1 つ返すこと。返さないと入力欄が編集不可のまま残る。
 
 use crate::event_proxy::EventLoopProxy;
 
@@ -11,7 +8,6 @@ use crate::events::AppEvent;
 use crate::webview::push_main;
 
 pub(super) fn start(ui: &mut UiState, boot: &Boot, lane: String, session: u32) {
-    // 同じ欄からの二重の start（押し直し）は無視
     if ui
         .voice
         .as_ref()
@@ -19,9 +15,7 @@ pub(super) fn start(ui: &mut UiState, boot: &Boot, lane: String, session: u32) {
     {
         return;
     }
-    // 別の欄で押された = 前の録音はもう押されていない（ポインタは 1 つ）。pointerup の
-    // 取りこぼし等で残った録音なので捨てる（drop で録音 thread が止まる）。前の欄には
-    // 中断を返して🎙を戻す — 断る側に倒すと、残った録音が全部の欄を塞ぎ続ける。
+    // 別の欄で押された = 前の録音は pointerup の取りこぼし等の残り。捨てて前の欄には中断を返す（断る側に倒すと全部の欄を塞ぎ続ける）。
     if let Some(stale) = ui.voice.take() {
         push_main::voice_error(
             &boot.webview,
@@ -47,7 +41,6 @@ pub(super) fn stop(
     let active = match ui.voice.take() {
         Some(active) if active.lane == lane && active.session == session => active,
         other => {
-            // 別の欄の録音は続けたまま、この欄には「始まっていない」を返して🎙を戻す
             ui.voice = other;
             push_main::voice_error(
                 &boot.webview,

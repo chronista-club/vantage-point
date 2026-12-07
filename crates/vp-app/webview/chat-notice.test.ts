@@ -1,4 +1,3 @@
-// mem_1ChDPjq74fG87DYtSn3ns3 — 届いた notice の表示と寿命。
 import { describe, expect, it } from 'vitest'
 import * as model from './chat-model'
 
@@ -22,7 +21,7 @@ describe('chat notices', () => {
     const s = model.emptyChatState()
     model.foldInto(s, start)
     if (reason === 'error') model.foldInto(s, { kind: 'error', message: '過去のエラー' })
-    else s.replaying = false // focus 変更・watchdog が下ろす表示状態。
+    else s.replaying = false
     model.foldInto(s, notice('replay 内の知らせ'))
     model.foldInto(s, end)
     expect(s.replayNotices).toEqual(['replay 内の知らせ'])

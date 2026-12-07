@@ -1,5 +1,4 @@
 import { testPath } from './test-utils/paths'
-// mem_1Cg5i626zphsJ9iXXXWCTE
 import { afterEach, beforeAll, expect, it } from 'vitest';
 import { build } from 'esbuild';
 import { solidTestPlugin as solidPlugin, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'
@@ -7,7 +6,6 @@ import { Window } from 'happy-dom';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-// Generated and checked by tests/midi_sidebar_wire.rs using SidebarState serialization.
 const wire = JSON.parse(readFileSync(testPath(import.meta.url, './fixtures/midi-sidebar-wire.json'), 'utf8'));
 let bundle: string;
 const windows: Window[] = [];
@@ -21,7 +19,7 @@ beforeAll(async () => {
   bundle = result.outputFiles[0].text;
 });
 
-it.each(['component_active','no_active_lane','lane_not_found','settings_not_ready','target_inactive'])(
+it.each(['devices_active','no_active_lane','lane_not_found','settings_not_ready','target_inactive'])(
   'explains rejected registration: %s', reason => {
     const w = new Window({settings:{enableJavaScriptEvaluation:true,suppressInsecureJavaScriptEnvironmentWarning:true}});
     windows.push(w);
@@ -29,18 +27,18 @@ it.each(['component_active','no_active_lane','lane_not_found','settings_not_read
     if (reason !== 'target_inactive') evalDom(w, 'document.documentElement.dataset.midiTarget="true"');
     if (reason !== 'settings_not_ready') evalDom(w, 'window.__vpMidiSettings=null');
     evalDom(w, bundle);
-    const state = reason === 'component_active' ? wire.devices : reason === 'no_active_lane' ? wire.startup :
+    const state = reason === 'devices_active' ? wire.devices : reason === 'no_active_lane' ? wire.startup :
       reason === 'lane_not_found' ? {...wire.lane,lanes_by_repo:{}} : wire.lane;
     evalDom(w, `window.applySidebarState(${JSON.stringify(state)})`);
     dispatchDom(w, new w.CustomEvent('vp:midi-navigation',{
       cancelable:true,detail:{port_name:'LPD8 mk2',event:{type:'pad',index:3,velocity:127}},
     }));
     expect(evalDom(w, 'window.sent')).toEqual([]);
-    const diagnostics = evalDom(w, 'window.diagnostics') as [string,{reason:string;pin:number;pinsReady:boolean;active_component:unknown;active_lane_address:unknown;repo_keys:string[];color?:string}][];
+    const diagnostics = evalDom(w, 'window.diagnostics') as [string,{reason:string;pin:number;pinsReady:boolean;devices_active:unknown;active_lane_address:unknown;repo_keys:string[];color?:string}][];
     const diagnostic = diagnostics.find(([tag, data]) => tag === '[midi:pin]' && data.reason === reason)?.[1];
     expect(diagnostic).toEqual(expect.objectContaining({
       reason,pin:4,pinsReady:reason !== 'settings_not_ready',
-      active_component:state.active_component ?? null,
+      devices_active:state.devices_active,
       active_lane_address:state.active_lane_address ?? null,
       repo_keys:Object.keys(state.lanes_by_repo),
     }));

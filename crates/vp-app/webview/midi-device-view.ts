@@ -8,13 +8,8 @@ import { createGearModel } from "./midi-gear-scene";
 import type { MidiUseStatus } from "./midi-use";
 import { type CameraPose, glideStep, prefersReducedMotion, samePose } from "./spatial-motion";
 
-/**
- * ⑤ 選択の切替・「表示を整える」でカメラが新しい構図へ滑る時間。lead の handoff の task text の 400ms に
- * 従う（spec memory mem_1ChYVN1uqfTbkG5DyUgTSx の本文は 420ms — handoff が後で決めた値を正とする）。
- */
 const CAMERA_GLIDE_MS = 400;
 
-/** Static scenes only render on demand. Hiding cancels even an already queued frame. */
 export function createVisibleFrame(
 	draw: () => void,
 	request: typeof requestAnimationFrame = requestAnimationFrame,
@@ -90,8 +85,6 @@ export function createMidiDeviceView(onSelect: (id: string) => void): MidiDevice
 	let selected: string | null = null;
 	let status: MidiUseStatus = {};
 	let fitNeeded = true;
-	// ⑤ 次の fit を「滑らせる」か（select / reset の user 操作だけが立てる）。初回・resize・model の読み込みは
-	// 従来どおり即時 — 最初の表示が遠くから飛んでくる違和感を出さない
 	let glideNext = false;
 	let hasFitted = false;
 	let flight: { from: CameraPose; to: CameraPose; start: number; minDistance: number; maxDistance: number } | undefined;
@@ -149,8 +142,6 @@ export function createMidiDeviceView(onSelect: (id: string) => void): MidiDevice
 		flight = undefined;
 		const to = poseNow();
 		if (from && to && !samePose(from, to)) {
-			// 終点は fitDeviceCamera が決めた構図。カメラは出発点へ戻し、描画のたびに終点へ寄せる。
-			// far は出発点の遠さも収める（遠くから寄る時に途中で機材が切れない）
 			const startDistance = Math.hypot(from.position.x - from.target.x, from.position.y - from.target.y, from.position.z - from.target.z);
 			camera.far = Math.max(camera.far, startDistance * 20);
 			camera.updateProjectionMatrix();
@@ -159,8 +150,7 @@ export function createMidiDeviceView(onSelect: (id: string) => void): MidiDevice
 				minDistance: controls?.minDistance ?? 0,
 				maxDistance: controls?.maxDistance ?? Number.POSITIVE_INFINITY,
 			};
-			// 補間中は出発点の遠さも距離の範囲に含める — 途中で user が掴んだ時、OrbitControls が新しい構図の
-			// 範囲（終点の 0.25〜3 倍）へ距離を引き戻して跳ばないように。着地で終点の範囲に戻す
+			// 補間中は出発点の遠さも距離の範囲に含める — 途中で user が掴んだ時に OrbitControls が終点の範囲へ引き戻して跳ばないように
 			if (controls) {
 				controls.minDistance = Math.min(controls.minDistance, startDistance);
 				controls.maxDistance = Math.max(controls.maxDistance, startDistance);
@@ -170,13 +160,7 @@ export function createMidiDeviceView(onSelect: (id: string) => void): MidiDevice
 		hasFitted = true;
 		fitNeeded = false;
 	};
-	/**
-	 * 補間の 1 コマを当てる。着地したら距離の範囲を終点のものに戻し、OrbitControls を終点に同期して終える。
-	 * 途中のコマで `controls.update()` を呼ばないのは、update が距離・極角の制約で位置を補正し、補間の
-	 * 軌道を曲げるため（位置は glideStep の値をそのまま当て、OrbitControls は着地で 1 回だけ追いつかせる）。
-	 * ⚠️ この結線（select / reset だけが滑る・着地で RAF が止まる）は test が無い — view は WebGLRenderer が
-	 * 無いと failed 経路に落ちるので happy-dom では動かせない。純関数（glideStep）だけを spatial-motion.test.ts が固定する。
-	 */
+	// 途中のコマで controls.update() を呼ばない — 距離・極角の制約で位置を補正し補間の軌道を曲げる。着地で 1 回だけ追いつかせる。
 	const stepFlight = () => {
 		if (!flight) return;
 		const step = glideStep(flight.from, flight.to, performance.now() - flight.start, CAMERA_GLIDE_MS);
@@ -206,8 +190,7 @@ export function createMidiDeviceView(onSelect: (id: string) => void): MidiDevice
 				controls.maxPolarAngle = Math.PI * 0.48;
 				controls.minPolarAngle = Math.PI * 0.08;
 				controls.addEventListener("change", queue.invalidate);
-				// user が掴んだら補間をやめる（指の操作と自動の動きを取り合わない）。広げた距離の範囲は次の fit まで
-				// そのまま — 戻すと掴んだ位置が範囲の外になり、OrbitControls が引き戻して跳ぶ
+				// user が掴んだら補間をやめる。広げた距離の範囲は次の fit まで戻さない（戻すと掴んだ位置が範囲外になり引き戻されて跳ぶ）
 				controls.addEventListener("start", () => { flight = undefined; });
 			} catch {
 				failed = true;
@@ -238,11 +221,8 @@ export function createMidiDeviceView(onSelect: (id: string) => void): MidiDevice
 			label.style.left = `${(projected.x * 0.5 + 0.5) * width}px`;
 			label.style.top = `${(-projected.y * 0.5 + 0.5) * height}px`;
 		}
-		// 補間中だけ次の frame を頼む。着地すれば頼まない = 静止時は RAF が止まり GPU は 0 に戻る。
-		// 隠れている間は createVisibleFrame が frame を出さない（見えたら続きから — 期限切れなら着地）
 		if (flight) queue.invalidate();
 	});
-	// One model at a time, only from a visible frame. Hidden tabs never initiate I/O.
 	const loadNext = () => {
 		if (loading || !isVisible()) return;
 		const next = [...models.entries()].find(([id, item]) => !item.attempted && (selected === null || id === selected));
@@ -262,7 +242,7 @@ export function createMidiDeviceView(onSelect: (id: string) => void): MidiDevice
 			arrange();
 			fitNeeded = true;
 			appearance();
-		}).catch(() => { /* Keep the existing schematic on any decoding/model error. */ }).finally(() => {
+		}).catch(() => { }).finally(() => {
 			loading = false;
 			if (!disposed) queue.invalidate();
 		});

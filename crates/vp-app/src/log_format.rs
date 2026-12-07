@@ -1,28 +1,3 @@
-//! KDL 1-line ログ formatter (VP-100 follow-up)
-//!
-//! `tracing-subscriber` のデフォルト ANSI formatter は色付き複数行も出すので、
-//! 機械処理 + grep に向かない。KDL (Konfig Document Language) で 1 log = 1 node
-//! = 1 line にすることで:
-//!
-//! - **grep / awk しやすい** — 各行が完結したレコード
-//! - **構造化** — KDL の `key=value` プロパティで field を表現
-//! - **読みやすい** — JSON より人間にやさしい syntax
-//! - **将来 KDL parser で集計** — `club-kdl` 等で読み込んで分析可能
-//!
-//! ## 出力例
-//!
-//! ```text
-//! info ts="2026-04-25T12:34:56.789Z" target="vp_app::app" "vp-app 起動 (Creo UI mint-dark)"
-//! warn ts="2026-04-25T12:34:57.012Z" target="vp_app::client" "daemon fetch 失敗 (daemon 未起動?): connection refused"
-//! info ts="2026-04-25T12:34:58.123Z" target="vp_app::app" repo_count=3 "daemon online 復帰検知"
-//! ```
-//!
-//! - 第一トークン = log level (= KDL node 名)
-//! - `ts="..."` = ISO 8601 timestamp プロパティ
-//! - `target="..."` = tracing target プロパティ
-//! - 任意の `key=value` = tracing structured field
-//! - 末尾 `"..."` = log message (positional arg)
-
 use std::fmt;
 
 use tracing::{Event, Subscriber};
@@ -32,7 +7,6 @@ use tracing_subscriber::fmt::FormatFields;
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::registry::LookupSpan;
 
-/// KDL 1-line FormatEvent
 pub struct KdlFormatter;
 
 impl<S, N> FormatEvent<S, N> for KdlFormatter
@@ -63,7 +37,6 @@ where
             kdl_string(meta.target())
         )?;
 
-        // tracing field を visit して KDL property / 末尾 message に振り分ける
         let mut visitor = KdlVisitor {
             writer: &mut writer,
             message: None,
@@ -80,7 +53,6 @@ where
     }
 }
 
-/// tracing field の収集 + KDL 出力 (message は末尾の positional arg として保留)
 struct KdlVisitor<'a, 'w> {
     writer: &'a mut Writer<'w>,
     message: Option<String>,
@@ -152,7 +124,6 @@ impl tracing::field::Visit for KdlVisitor<'_, '_> {
     }
 }
 
-/// KDL string literal にエスケープ。改行・タブ・制御文字も `\u{HH}` で escape。
 fn kdl_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');

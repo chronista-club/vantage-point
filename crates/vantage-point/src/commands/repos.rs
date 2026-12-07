@@ -1,12 +1,3 @@
-//! `vp repos` subcommand — 登録 repo の管理（daemon に直接 Unison RPC）
-//!
-//! ## control plane 一元化 (creo `mem_1CbmWjCGNi9z49s3r21TwQ`)
-//!
-//! repos は daemon 権威 (db/machine) なので、 CLI は repos.kdl を直接書かず、 daemon の
-//! "daemon-control" Unison channel に **直接** RPC する (= repo を経由しない、 tier 構造で
-//! CLI=executor が Daemon=権威 に依頼)。 Daemon 不在なら操作できない (= repos 操作は
-//! daemon 起動が前提、 既知の制約)。
-
 use anyhow::Result;
 use clap::Subcommand;
 
@@ -51,8 +42,6 @@ pub enum ReposCommands {
     },
 }
 
-/// `vp repos` のエントリポイント。 async (Unison client は async) なので
-/// caller (main.rs) は per-command Runtime で `block_on` する。
 pub async fn execute(cmd: ReposCommands) -> Result<()> {
     let client = DaemonControlClient::connect(daemon_port(), 3)
         .await
@@ -73,7 +62,6 @@ pub async fn execute(cmd: ReposCommands) -> Result<()> {
                 for p in &list {
                     let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("?");
                     let path = p.get("path").and_then(|v| v.as_str()).unwrap_or("?");
-                    // enabled は省略時 true (= 有効)。
                     let enabled = p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
                     let status = p
                         .get("process_status")
@@ -135,11 +123,7 @@ pub async fn execute(cmd: ReposCommands) -> Result<()> {
     }
 }
 
-/// `path` (省略時 cwd) を絶対パスに解決する。 実在 dir なら canonicalize、 失敗時は
-/// そのまま送って daemon 側の `is_dir` チェックにエラーを委ねる (= 二重バリデーション回避)。
-///
-/// canonicalize は `dunce` 経由。 std の方は Windows で `\\?\C:\...` (verbatim prefix) を返し、
-/// それが repos.kdl と repo の spawn 引数まで伝播してしまう。
+// std の canonicalize は Windows で verbatim prefix を返し、永続値と spawn 引数に伝播する。
 fn resolve_dir(path: Option<String>) -> Result<String> {
     let raw = match path {
         Some(p) => std::path::PathBuf::from(p),
@@ -154,15 +138,11 @@ fn resolve_dir(path: Option<String>) -> Result<String> {
 mod tests {
     use super::*;
 
-    /// `vp repos add` が repos.kdl に verbatim prefix 付き path を渡さない。
-    /// Windows でのみ意味を持つ assertion (Mac/Linux では常に真)。
     #[test]
     fn resolve_dir_has_no_verbatim_prefix() {
-        // cwd (実在 dir → canonicalize 成功パス)
         let cwd = resolve_dir(None).expect("cwd");
         assert!(!cwd.starts_with(r"\\?\"), "verbatim prefix が付いた: {cwd}");
 
-        // 明示指定 (実在 dir)
         let explicit = resolve_dir(Some(".".to_string())).expect("explicit");
         assert!(
             !explicit.starts_with(r"\\?\"),

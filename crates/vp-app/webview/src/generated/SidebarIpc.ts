@@ -161,11 +161,8 @@ export interface AgentsFetch {
   path: string;
 }
 
-/** Request "stand:select" */
-export interface StandSelect {
-  path: string;
-  kind: string;
-}
+/** Request "devices:select" — empty payload */
+export interface DevicesSelect {}
 
 /** Request "wire:fetch" */
 export interface WireFetch {
@@ -274,7 +271,7 @@ export type IpcChannelRequestTypes = {
   LaneReorder: { request: LaneReorder; response: void };
   LaneAddSub: { request: LaneAddSub; response: void };
   AgentsFetch: { request: AgentsFetch; response: void };
-  StandSelect: { request: StandSelect; response: void };
+  DevicesSelect: { request: DevicesSelect; response: void };
   WireFetch: { request: WireFetch; response: void };
   WireAck: { request: WireAck; response: void };
   UpdateCheck: { request: UpdateCheck; response: void };
@@ -315,7 +312,7 @@ export const IpcChannelMeta = {
     LaneReorder: { request: "lane:reorder" as const, response: "void" as const },
     LaneAddSub: { request: "lane:add_sub" as const, response: "void" as const },
     AgentsFetch: { request: "agents:fetch" as const, response: "void" as const },
-    StandSelect: { request: "stand:select" as const, response: "void" as const },
+    DevicesSelect: { request: "devices:select" as const, response: "void" as const },
     WireFetch: { request: "wire:fetch" as const, response: "void" as const },
     WireAck: { request: "wire:ack" as const, response: "void" as const },
     UpdateCheck: { request: "update:check" as const, response: "void" as const },
@@ -352,7 +349,7 @@ export type IpcEnvelope =
   | ({ t: "lane:reorder" } & LaneReorder)
   | ({ t: "lane:add_sub" } & LaneAddSub)
   | ({ t: "agents:fetch" } & AgentsFetch)
-  | ({ t: "stand:select" } & StandSelect)
+  | ({ t: "devices:select" } & DevicesSelect)
   | ({ t: "wire:fetch" } & WireFetch)
   | ({ t: "wire:ack" } & WireAck)
   | ({ t: "update:check" } & UpdateCheck)

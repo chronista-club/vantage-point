@@ -1,69 +1,25 @@
-//! WebSocket connection hub
-
-use std::sync::Arc;
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::broadcast;
 
 use crate::protocol::RepoMessage;
 
-/// WebSocket hub for managing connections and broadcasting messages
 #[derive(Clone)]
 pub struct Hub {
-    /// Broadcast sender for messages to all connected clients
     tx: broadcast::Sender<RepoMessage>,
-    /// Connected client count
-    client_count: Arc<RwLock<usize>>,
 }
 
 impl Hub {
     pub fn new() -> Self {
-        // PTY出力は高速（4096バイト/回 × base64）なので十分なバッファが必要。
-        // 容量不足でメッセージがドロップされるとANSIシーケンスが壊れ、
-        // ターミナル表示が崩壊する。
+        // PTY 出力は高速なので容量に余裕が要る。drop されると ANSI シーケンスが壊れ表示が崩れる。
         let (tx, _) = broadcast::channel(10000);
-        Self {
-            tx,
-            client_count: Arc::new(RwLock::new(0)),
-        }
+        Self { tx }
     }
 
-    /// Subscribe to messages
     pub fn subscribe(&self) -> broadcast::Receiver<RepoMessage> {
         self.tx.subscribe()
     }
 
-    /// Broadcast a message to all connected clients
     pub fn broadcast(&self, msg: RepoMessage) {
-        // Ignore send errors (no receivers)
         let _ = self.tx.send(msg);
-    }
-
-    /// Increment client count
-    pub async fn client_connected(&self) {
-        let mut count = self.client_count.write().await;
-        *count += 1;
-        tracing::info!("Client connected (total: {})", *count);
-    }
-
-    /// Decrement client count
-    pub async fn client_disconnected(&self) {
-        let mut count = self.client_count.write().await;
-        *count = count.saturating_sub(1);
-        tracing::info!("Client disconnected (total: {})", *count);
-    }
-
-    /// Get current client count
-    pub async fn client_count(&self) -> usize {
-        *self.client_count.read().await
-    }
-
-    /// Check if any clients are connected
-    pub async fn has_clients(&self) -> bool {
-        *self.client_count.read().await > 0
-    }
-
-    /// Get the broadcast sender (for capability event bridge)
-    pub fn sender(&self) -> broadcast::Sender<RepoMessage> {
-        self.tx.clone()
     }
 }
 
@@ -78,10 +34,15 @@ mod tests {
     use super::*;
     use crate::protocol::Content;
 
+    fn ping() -> RepoMessage {
+        RepoMessage::SwitchLane {
+            lane: "lead".to_string(),
+        }
+    }
+
     #[test]
     fn test_hub_new() {
         let hub = Hub::new();
-        // Should be able to subscribe
         let _rx = hub.subscribe();
     }
 
@@ -91,50 +52,10 @@ mod tests {
         let _rx = hub.subscribe();
     }
 
-    #[tokio::test]
-    async fn test_client_count_initial() {
-        let hub = Hub::new();
-        assert_eq!(hub.client_count().await, 0);
-        assert!(!hub.has_clients().await);
-    }
-
-    #[tokio::test]
-    async fn test_client_connected_disconnected() {
-        let hub = Hub::new();
-
-        // Connect
-        hub.client_connected().await;
-        assert_eq!(hub.client_count().await, 1);
-        assert!(hub.has_clients().await);
-
-        // Connect another
-        hub.client_connected().await;
-        assert_eq!(hub.client_count().await, 2);
-
-        // Disconnect one
-        hub.client_disconnected().await;
-        assert_eq!(hub.client_count().await, 1);
-        assert!(hub.has_clients().await);
-
-        // Disconnect last
-        hub.client_disconnected().await;
-        assert_eq!(hub.client_count().await, 0);
-        assert!(!hub.has_clients().await);
-    }
-
-    #[tokio::test]
-    async fn test_client_disconnected_saturating() {
-        let hub = Hub::new();
-        // Disconnect when count is 0 should not underflow
-        hub.client_disconnected().await;
-        assert_eq!(hub.client_count().await, 0);
-    }
-
     #[test]
     fn test_broadcast_no_receivers() {
         let hub = Hub::new();
-        // Should not panic when no receivers
-        hub.broadcast(RepoMessage::Ping);
+        hub.broadcast(ping());
     }
 
     #[test]
@@ -142,11 +63,10 @@ mod tests {
         let hub = Hub::new();
         let mut rx = hub.subscribe();
 
-        hub.broadcast(RepoMessage::Ping);
+        hub.broadcast(ping());
 
-        // Should receive the message
         let msg = rx.try_recv().unwrap();
-        assert!(matches!(msg, RepoMessage::Ping));
+        assert!(matches!(msg, RepoMessage::SwitchLane { .. }));
     }
 
     #[test]
@@ -171,18 +91,5 @@ mod tests {
             }
             _ => panic!("Expected Show message"),
         }
-    }
-
-    #[test]
-    fn test_sender() {
-        let hub = Hub::new();
-        let sender = hub.sender();
-        let mut rx = hub.subscribe();
-
-        // Send via sender directly
-        sender.send(RepoMessage::Ping).unwrap();
-
-        let msg = rx.try_recv().unwrap();
-        assert!(matches!(msg, RepoMessage::Ping));
     }
 }

@@ -1,5 +1,4 @@
 import { testPath } from './test-utils/paths'
-// mem_1Cg7MpHWBdf6u9CYjyEAaf
 import { afterEach, beforeAll, expect, it } from 'vitest';
 import { build } from 'esbuild';
 import { solidTestPlugin as solidPlugin, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'
@@ -26,7 +25,6 @@ beforeAll(async () => {
     window.setRequesting = requesting => applySidebarState({...emptyState(),
       processes:[{path:'/project',name:'Project',state:'running',expanded:true}],
       lanes_by_repo:{'/project':[lane('lead','waiting'),lane('feature',requesting?'requesting':'working')]},
-      lane_inboxes:{'project/lane/feature':{unread_count:0,has_persistent:false}},
       active_lane_address:'project/lane/lead'});
     window.setDetached = () => applySidebarState({...emptyState(),
       processes:[{path:'/project',name:'Project',state:'running',expanded:true}],
@@ -116,11 +114,16 @@ it('shows a PR badge only for the branch reported by the right sidebar',()=>{
 });
 
 
-it('opens wire history even when all messages have been read',()=>{
+it('opens wire history from every lane row without waiting for an inbox snapshot',()=>{
   const win=fixture();
   const opened: string[]=[];
   (win as unknown as {vpWire:unknown}).vpWire={open:(lane:string)=>opened.push(lane)};
-  const row=win.document.querySelectorAll('.vp-lane-row')[1];
+  const rows=Array.from(win.document.querySelectorAll('.vp-lane-row'));
+  expect(rows.length).toBe(2);
+  for (const r of rows) {
+    expect(r.querySelector('button[title="wire inbox を開く"]')?.textContent?.trim()).toBe('✉');
+  }
+  const row=rows[1];
   const mailbox=row.querySelector('button[title="wire inbox を開く"]');
   expect(mailbox).not.toBeNull();
   clickDom((mailbox as unknown as {click():void}));

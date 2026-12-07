@@ -1,21 +1,3 @@
-//! macOS backend: `swift -e` で window 列挙 (CGWindowList 経由) + `screencapture` CLI で capture。
-//!
-//! ## 性能 (~250-300ms / call、 cold start)
-//!
-//! - swift -e JIT compile: ~150-200ms
-//! - CGWindowList traverse: ~10ms
-//! - screencapture spawn: ~50-70ms
-//! - 合計: ~250-300ms
-//!
-//! ## 将来の高速化 (Phase 2+)
-//!
-//! - **objc2-core-graphics で pure Rust 化**: swift JIT 排除で ~50ms に短縮
-//! - **ScreenCaptureKit (macOS 14+)**: Apple 推奨の最新 API、 ~30ms 可能
-//! - **persistent helper binary**: swift binary を `target/release/vp-window-finder`
-//!   等に pre-compile して再利用、 JIT 排除のみで ~80ms
-//!
-//! 今は trait 抽象が確立してるので、 backend 実装の差し替えは ~1 file の変更で済む。
-
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -25,7 +7,6 @@ pub struct MacOsBackend;
 
 impl Capture for MacOsBackend {
     fn list_windows(&self, filter: &CaptureFilter) -> Result<Vec<WindowInfo>, String> {
-        // owner 候補集合（dev binary "vp-app" ⇄ .app bundle "Vantage Point" の吸収、mod.rs）。
         let owners_swift = super::owner_candidates(&filter.owner)
             .iter()
             .map(|o| format!("\"{}\"", o.replace('"', "\\\"")))
@@ -137,7 +118,6 @@ for w in windows {{
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
         }
-        // screencapture -R <x>,<y>,<w>,<h> path
         let region_arg = format!("{},{},{},{}", rect.x, rect.y, rect.w, rect.h);
         let status = Command::new("screencapture")
             .args(["-x", "-o", "-R", &region_arg])
@@ -147,7 +127,6 @@ for w in windows {{
         if !status.success() {
             return Err(format!("screencapture exit status: {:?}", status.code()));
         }
-        // capture_rect は WindowInfo 持たないので zero-id placeholder で返す
         let placeholder = WindowInfo {
             id: 0,
             owner: String::new(),

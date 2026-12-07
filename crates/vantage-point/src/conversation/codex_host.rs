@@ -1,36 +1,3 @@
-//! CodexAgentHost — codex を lane 単位で**常駐**駆動する RpcHost（gui engine host、doc 41）
-//!
-//! 旧 turn-scoped（`codex exec` を turn ごと spawn する TurnHost）を、`codex app-server`
-//! 子プロセス 1 本 + JSONL JSON-RPC の常駐形に置き換えた（doc 39 §7「常駐型のみの一枚岩」の
-//! codex 実装、実測 de-risk = doc 41 §1 全 PASS）。プロセスモデルは **1 session = 1 app-server**
-//! （[`super::host::ClaudeHost`] と同型、doc 41 §2-1）。
-//!
-//! ## protocol（doc 41 §1、codex-cli 0.144.5 実測）
-//!
-//! - JSONL over stdio。JSON-RPC 2.0 だが `jsonrpc` field は wire で省略
-//! - handshake: `initialize` → response → `initialized` notification → thread 解禁
-//! - 会話: `thread/resume`（conversation あり）/ `thread/start` → `turn/start` → notification
-//!   stream → `turn/completed`。中断は `turn/interrupt`（**プロセスを殺さない** — TurnHost の
-//!   kill との最大の差。turn は status=interrupted で完了する）
-//! - approval / sandbox は native の設定に従う。逆方向の質問・承認は design 67 の台帳へ。
-//!
-//! ## 会話 id（thread id）は registry 直結（doc 40 §4）
-//!
-//! thread/start|resume の response で得た thread id は `session_registry::set_conversation` に
-//! 書く（旧 `codex_session` store には**書かない** — 新 host は registry 直結の規約）。
-//! resume の error response は元 ID を保持して利用者へ通知する。次の送信で host を
-//! 作り直し、同じ ID に再試行する。新規会話への自動 fallback は行わない（doc 41 §2-5）。
-//!
-//! ## 途絶検知（常駐の規律）
-//!
-//! stdout close = app-server 途絶。意図的 stop 以外では [`ConversationEvent::Error`] を broadcast する
-//! （[`super::host::ClaudeHost`] の #692 と同じ — chatview に途絶が見える）。
-//!
-//! data / calculations / actions:
-//! - calculations: request/notification line の組み立て（`build_*`、純関数）+
-//!   [`super::codex_rpc_translate::CodexRpcTranslator`]（item 層の純翻訳）
-//! - actions: プロセス spawn / stdin 書き込み / reader loop の応答処理 / registry 書き込み / broadcast
-
 use std::collections::{HashMap, VecDeque};
 #[cfg(test)]
 use std::process::Stdio;
@@ -54,25 +21,16 @@ mod permissions;
 #[path = "codex_runtime.rs"]
 mod runtime;
 
-/// CodexAgentHost の起動設定。
 #[derive(Debug, Clone)]
 pub struct CodexRpcHostConfig {
-    /// 会話の作業ディレクトリ（lane の repo dir）。thread の workspace 紐付けに効く。
     pub cwd: String,
-    /// registry 書き込みキー（repo 名）。
     pub repo: String,
-    /// registry 書き込みキー（session label: `main` / `main#2` …）。
-    /// ⚠️ env の `VP_LANE` には使わない — そちらは [`Self::lane_label`]（素の label）。
     pub lane: String,
-    /// identity env（`VP_LANE`）用の素の lane label（doc 51 §1 A3b — tui と同じ契約）。
     pub lane_label: String,
-    /// identity env（`VP_SESSION_KEY`）用の session key（doc 40 §4 の hook identity と同じ）。
     pub session_key: crate::lane::session_registry::SessionKey,
-    /// 再開する thread id（doc 40 registry の `conversation`）。None = 新規 thread。
     pub thread_id: Option<String>,
 }
 
-/// 送信済み request の種別（response 到着時の分岐に使う）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ReqKind {
     QueueRpc,
@@ -87,14 +45,12 @@ enum ReqKind {
     AsyncReplySteer,
 }
 
-/// 起動待ちの本文と添付を一組で保持する。
 struct PendingPrompt {
     text: String,
     client_id: Option<String>,
     images: Vec<super::host::ImageInput>,
 }
 
-/// reader task / host メソッドが共有する可変状態（std Mutex — await を跨がずに触る）。
 struct RpcState {
     native_queue: super::event::CodexQueueView,
     queue_busy: bool,
@@ -113,31 +69,17 @@ struct RpcState {
     startup_error: Option<String>,
     /// 初回 thread/read 待機中の対象。本文更新が競合した場合は復元を中断する。
     hydration_target: Option<String>,
-    /// 確定した thread id（handshake 完了まで None）。
     thread_id: Option<String>,
-    /// 実行中 turn の id（`turn/interrupt` の宛先。idle は None）。
     turn_id: Option<String>,
-    /// turn 実行中か（true の submit は queue へ）。
     turn_active: bool,
-    /// thread 未確定 or turn 実行中に来た submit の待ち行列。
     queue: VecDeque<PendingPrompt>,
-    /// disk にまだ載っていない増分 + commit 世代（[`super::host`] と同契約）。
     in_flight: InFlight,
-    /// app-server 子プロセスの pid。
     child_pid: Option<u32>,
-    /// JSON-RPC request id の採番（単調増加）。
     next_id: i64,
-    /// 送信済み request の台帳（response 到着で回収）。
     pending: HashMap<i64, ReqKind>,
-    /// 明示 stop 中か（reader loop 終端の途絶 Error を抑止）。
     stopping: bool,
-    /// app-server 途絶（stdout close / stdin 書込失敗）または起動 error を観測したか。true の submit は
-    /// **Err を返す** — `ensure_and_submit_chat` の自己修復（engine drop → 再 ensure →
-    /// 同一 message retry）に修復を委ねる（moody 指摘 #1: 常駐化で新たに背負った
-    /// プロセス死亡時の責務。旧 TurnHost は turn ごと spawn なのでこの問題自体が無かった）。
+    // 途絶時は Err を返し、呼び手の engine 再作成と同一 message retry を発火させる。
     dead: bool,
-    /// stderr の末尾数行（途絶 Error の診断材料 — 未ログイン / CLI 不整合の原因を
-    /// user に見せる。moody 指摘 #2: 旧 TurnHost の stderr 合成の常駐版）。
     stderr_tail: VecDeque<String>,
 }
 
@@ -162,7 +104,6 @@ impl RpcState {
     }
 }
 
-/// 送信前の設定拒否。transport failure と区別し、host を再起動しない。
 #[derive(Debug)]
 pub(crate) struct CodexSelectionRejected(pub String);
 impl std::fmt::Display for CodexSelectionRejected {
@@ -172,17 +113,14 @@ impl std::fmt::Display for CodexSelectionRejected {
 }
 impl std::error::Error for CodexSelectionRejected {}
 
-/// reader task と host が共有する不変部 + 状態。
 struct RpcInner {
     question_session: CodexQuestionSession,
     event_tx: broadcast::Sender<ConversationEvent>,
     repo: String,
     lane: String,
     cwd: String,
-    /// stdin writer（tokio Mutex — submit と reader task の書き込みを直列化）。
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     state: Mutex<RpcState>,
-    /// 子プロセス（kill_on_drop。stop で明示 kill、drop でも保険が効く）。
     child: Mutex<Option<Child>>,
 }
 
@@ -211,8 +149,6 @@ impl RpcInner {
             error: None,
         }
     }
-    /// 起動を待つ prompt を失敗として畳み、次の submit を host 再生成へ繋ぐ。
-    /// registry は触らず、再生成時も元の新規 / 再開の選択を保つ。
     fn fail_startup(&self, message: String) {
         let mut st = self.state.lock().expect("rpc state lock");
         self.fail_startup_locked(&mut st, message);
@@ -230,8 +166,6 @@ impl RpcInner {
         self.emit_locked(st, ConversationEvent::Error { message });
     }
 
-    /// JSONL 1 行を書く。失敗 = 途絶（Err を返す — submit 経路は自己修復に繋ぐため
-    /// 握り潰さない。reader task 内の呼び出しは log のみで握る = stdout close 検知に収束）。
     async fn write_line(&self, line: &str) -> std::io::Result<()> {
         let mut guard = self.stdin.lock().await;
         let Some(stdin) = guard.as_mut() else {
@@ -246,7 +180,6 @@ impl RpcInner {
         stdin.flush().await
     }
 
-    /// reader task 内からの write（失敗は log のみ — 途絶は stdout close 検知に収束させる）。
     async fn write_line_logged(&self, line: &str) {
         if let Err(e) = self.write_line(line).await {
             tracing::warn!("codex app-server stdin write 失敗（途絶疑い）: {e}");
@@ -259,8 +192,6 @@ impl RpcInner {
     }
 
     fn emit_locked(&self, st: &mut RpcState, event: ConversationEvent) {
-        // in-flight fold（[`super::host::fold_in_flight`] と同規律のローカル版）:
-        // 増分だけ tail に積み、会話が確定する event で世代を進めて捨てる。
         {
             match &event {
                 ConversationEvent::MessageChunk { .. }
@@ -281,7 +212,6 @@ impl RpcInner {
         let _ = self.event_tx.send(event);
     }
 
-    /// thread id 確定（start/resume の response）: registry 書き込み + SessionInit + queue 排出。
     async fn adopt_thread(&self, thread: &serde_json::Value, thread_id: &str) {
         let history = match CodexHistory::from_thread(thread, thread_id) {
             Ok(history) => history,
@@ -311,7 +241,6 @@ impl RpcInner {
             st.turn_active = st.turn_id.is_some();
             st.history = Some(history);
         }
-        // doc 40 §4: 新 host は registry 直結（codex_session store には書かない）。
         let (lane_label, key) = crate::lane::session_registry::parse_session_label(&self.lane);
         if let Err(e) = crate::lane::session_registry::set_conversation(
             &self.repo,
@@ -340,7 +269,6 @@ impl RpcInner {
         self.drain_queue().await;
     }
 
-    /// ready 前の demand は adopt_thread の snapshot に合流する。失敗時は表示を消さない。
     fn request_history(&self) {
         let mut st = self.state.lock().expect("rpc state lock");
         if let Some(history) = &st.history {
@@ -380,7 +308,6 @@ impl RpcInner {
         }
     }
 
-    /// queue の先頭を turn/start として送る（thread 確定済み && idle の時だけ）。
     async fn drain_queue(&self) {
         let line = {
             let mut st = self.state.lock().expect("rpc state lock");
@@ -425,7 +352,6 @@ impl RpcInner {
     }
 }
 
-/// lane 単位の常駐 codex host（gui、doc 41）。旧 `TurnHost<CodexEngine>` の置換。
 pub struct CodexAgentHost {
     inner: Arc<RpcInner>,
     reader: Option<JoinHandle<()>>,
@@ -454,7 +380,6 @@ impl CodexAgentHost {
         }
         native_queue::control(self.inner.clone(), thread.to_owned(), action.clone()).await
     }
-    /// 回答呼び出し元の切断で送信処理を途中破棄しない。成功確定は stdin 書込後。
     pub async fn respond_permission(
         &self,
         request_id: &str,
@@ -517,11 +442,6 @@ impl CodexAgentHost {
         })
         .await?
     }
-    /// app-server 子プロセスを起動し、handshake（initialize → thread start/resume）を開始する。
-    ///
-    /// [`super::host::ClaudeHost`] と同じく spawn は eager（ensure 時にプロセスが立つ）。
-    /// handshake は reader task 内で非同期に進み、完了前の submit は queue に積まれて
-    /// thread 確定後に自動送出される。
     pub fn spawn(config: CodexRpcHostConfig) -> anyhow::Result<Self> {
         Self::spawn_with_question_session(config, CodexQuestionSession::default())
     }
@@ -531,15 +451,11 @@ impl CodexAgentHost {
         question_session: CodexQuestionSession,
     ) -> anyhow::Result<Self> {
         let program = crate::lane::codex_session::codex_cli_path();
-        // 起動契約（app-server 引数 / piped stdio / kill-on-drop）は共有 codex_process が所有。
-        // CLI 探索・cwd・identity env・継承 env の剥がしはアプリ側（design 86）。
         let mut cmd = agent_chat_host::codex_process::command(std::ffi::OsStr::new(&program), &[]);
         for key in crate::spawn_env::inherited_agent_host_env_to_strip() {
             cmd.env_remove(key);
         }
         cmd.current_dir(&config.cwd)
-            // identity env（doc 51 §1 A3b）: engine（とその shell tool の子）が `vp now` /
-            // wire で自分を名乗る口。tui の agent_spawner / claude host と同じ契約。
             .env("VP_REPO", &config.repo)
             .env("VP_LANE", &config.lane_label)
             .env("VP_SESSION_KEY", config.session_key.to_string());
@@ -554,8 +470,6 @@ impl CodexAgentHost {
         let stderr = child.stderr.take();
         let child_pid = child.id();
 
-        // 自分の session の Codex settings だけ読む（他 engine の variant は None に落ちる —
-        // agent の文字列比較でなく variant で選ぶ）。
         let selection =
             crate::lane::session_registry::load(&config.repo, &config.lane_label, "codex")
                 .sessions
@@ -608,8 +522,6 @@ impl CodexAgentHost {
             child: Mutex::new(Some(child)),
             question_session,
         });
-        // stderr drain（moody 指摘 #2）: 未ログイン / CLI 不整合の原因を log + 末尾保持して
-        // 途絶 Error の診断材料にする（旧 TurnHost の stderr 合成の常駐版）。
         if let Some(stderr) = stderr {
             let drain = inner.clone();
             tokio::spawn(async move {
@@ -642,7 +554,6 @@ impl CodexAgentHost {
         })
     }
 
-    /// Idle の同一 host に次送信の設定を保存する。実行中の turn を中断しない。
     pub fn configure_selection(
         &self,
         selection: super::event::CodexSelection,
@@ -743,13 +654,6 @@ impl CodexAgentHost {
         self.inner.state.lock().expect("rpc state lock").child_pid
     }
 
-    /// ユーザープロンプトを投入する（idle なら即 turn/start、それ以外は queue）。
-    ///
-    /// **途絶・起動失敗時は Err を返す**: `ensure_and_submit_chat` の自己修復
-    /// （engine drop → 再 ensure → 同一 message retry）は submit の Err を条件に発火する。
-    /// 新 host は registry の conversation から `thread/resume` するため、復旧後も会話文脈は
-    /// 継がれる（= 途絶 Error の「次の送信で自動復旧」を実現する配線。旧 TurnHost は
-    /// turn ごと spawn でこの責務自体が無かった — 常駐化で新たに背負った責務）。
     pub async fn submit(&self, prompt: &str) -> anyhow::Result<()> {
         self.submit_with_client_id(prompt, None).await
     }
@@ -851,10 +755,6 @@ impl CodexAgentHost {
         Ok(())
     }
 
-    /// 実行中 turn を中断する（`turn/interrupt` — プロセスは殺さない、doc 41 §2-2）。
-    ///
-    /// server が turn を status=interrupted で完了させ `turn/completed` を流す → 通常の完了
-    /// 経路で streaming が畳まれる（TurnHost のような自前 TurnCompleted 偽装は不要）。
     pub async fn interrupt(&self) -> anyhow::Result<()> {
         let line = {
             let mut st = self.inner.state.lock().expect("rpc state lock");
@@ -864,20 +764,15 @@ impl CodexAgentHost {
                     let id = st.alloc(ReqKind::TurnInterrupt);
                     Some(build_turn_interrupt(id, &thread_id, &turn_id))
                 }
-                // turn_active && turn_id 未着（turn/start 直後の短い窓）は queue clear のみ —
-                // turn/started 到着後の再操作で止められる（moody #3 の窓、実害は小）。
                 _ => None,
             }
         };
         if let Some(line) = line {
-            // interrupt の書込失敗は lenient（途絶なら turn はもう走っていない — 途絶検知と
-            // submit 側 Err が復旧を担う）。
             self.inner.write_line_logged(&line).await;
         }
         Ok(())
     }
 
-    /// 明示 teardown（[`super::engine::ChatEngineSlot`] Drop から呼ぶ）。
     pub fn stop(&mut self) {
         {
             let mut st = self.inner.state.lock().expect("rpc state lock");
@@ -914,11 +809,6 @@ impl CodexAgentHost {
     }
 }
 
-// =============================================================================
-// calculations — JSON-RPC line 組み立て（純関数、単体テスト対象）
-// =============================================================================
-
-/// native の承認・sandbox 設定を尊重し、Chat から強制的な上書きをしない。
 fn thread_permission_fields() -> serde_json::Value {
     serde_json::json!({})
 }
@@ -1009,7 +899,6 @@ fn build_configured_turn_start(
     request.to_string()
 }
 
-/// Image inputs use inline data URLs; VP does not create image files.
 fn image_input(prompt: &str, images: &[super::host::ImageInput]) -> serde_json::Value {
     let mut input = vec![serde_json::json!({"type":"text","text":prompt,"text_elements":[]})];
     input.extend(images.iter().map(|image| {
@@ -1036,17 +925,12 @@ fn build_image_turn_start(
     request.to_string()
 }
 
-/// JSON-RPC error object から人間向け message を取り出す（形が崩れていても何か返す）。
 fn error_message(err: &serde_json::Value) -> String {
     err.get("message")
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .unwrap_or_else(|| err.to_string())
 }
-
-// =============================================================================
-// actions — reader loop（handshake 状態機械 + notification 配信）
-// =============================================================================
 
 async fn run_reader(
     inner: Arc<RpcInner>,
@@ -1056,7 +940,6 @@ async fn run_reader(
     let mut translator = CodexRpcTranslator::new();
     let mut lines = BufReader::new(stdout).lines();
 
-    // 初手: initialize（response 到着で handshake が進む）。
     let init_line = {
         let mut st = inner.state.lock().expect("rpc state lock");
         let id = st.alloc(ReqKind::Initialize);
@@ -1066,9 +949,8 @@ async fn run_reader(
 
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue; // 非 JSON 行は無視（JSONL 前提、doc 41 §1）
+            continue;
         };
-        // server → client request は現 host の未回答台帳へ。未知・不正要求だけ error を返す。
         if let (Some(id), Some(method)) =
             (msg.get("id"), msg.get("method").and_then(|m| m.as_str()))
         {
@@ -1100,16 +982,13 @@ async fn run_reader(
             }
             continue;
         }
-        // response（id のみ）
         if let Some(id) = msg.get("id").and_then(|v| v.as_i64()) {
             handle_response(&inner, id, &msg, &resume_target).await;
             native_queue::refresh(&inner);
             continue;
         }
-        // notification
         let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let params = msg.get("params").cloned().unwrap_or_default();
-        // usage meter（受動）: `account/rateLimits/updated` を daemon の集約へ（translator は無視する）。
         crate::usage::passive::observe_codex_notification(method, &params);
         if process_notification(&inner, &mut translator, method, &params) {
             inner.drain_queue().await;
@@ -1117,7 +996,6 @@ async fn run_reader(
         native_queue::refresh(&inner);
     }
 
-    // stdout close = 途絶。履歴を保持し、次の submit による再生成へ繋ぐ。
     let (stopping, stderr_tail) = {
         let mut st = inner.state.lock().expect("rpc state lock");
         st.dead = true;
@@ -1147,7 +1025,7 @@ async fn run_reader(
     }
 }
 
-/// 履歴反映と live enqueue を同じ lock で直列化し、snapshot の境界を守る。
+// 履歴反映と live enqueue を同じ lock で直列化し、snapshot の境界を守る。
 fn process_notification(
     inner: &RpcInner,
     translator: &mut CodexRpcTranslator,
@@ -1289,8 +1167,6 @@ fn process_notification(
                 st.turn_id = None;
                 st.thread_id.clone().unwrap_or_default()
             };
-            // status=interrupted も「turn の完了」（意図的中断はエラーではない、doc 41 §2-3）。
-            // error field が載っていれば Error を併発して chatview に見せる。
             if let Some(err) = params.pointer("/turn/error").filter(|v| !v.is_null()) {
                 inner.emit_locked(
                     &mut st,
@@ -1308,7 +1184,6 @@ fn process_notification(
                     context_window: None,
                 },
             );
-            // turn は完了しても、回答先の host は live 質問がある間保持する。
             let interactions = st.interaction_snapshot();
             inner.emit_locked(&mut st, interactions);
             return true;
@@ -1330,7 +1205,6 @@ fn process_notification(
     false
 }
 
-/// caller の切断で配送を中断しない。stdin 書込ではなく RPC 応答で受理を確定する。
 async fn respond_async_question(
     inner: Arc<RpcInner>,
     request_id: String,
@@ -1496,7 +1370,7 @@ async fn handle_response(
         st.pending.remove(&id)
     };
     let Some(kind) = kind else {
-        return; // 台帳に無い response（多重 or 未知）は無視
+        return;
     };
     let error = msg.get("error").filter(|v| !v.is_null());
     match kind {
@@ -1615,7 +1489,6 @@ async fn handle_response(
                 inner.drain_queue().await;
                 return;
             }
-            // turn id は response（result.turn.id）でも `turn/started` でも入る（冪等）。
             if let Some(turn_id) = msg.pointer("/result/turn/id").and_then(|v| v.as_str()) {
                 let mut st = inner.state.lock().expect("rpc state lock");
                 st.turn_id = Some(turn_id.to_string());
@@ -1753,7 +1626,6 @@ mod tests {
         );
     }
 
-    // mem_1CeySwxuoVc17bGLnU5Np3: native Queue の更新を現在の会話だけに投影する。
     #[tokio::test]
     async fn native_queue_change_invalidates_only_current_thread_view() {
         let host = response_test_host();
@@ -1935,7 +1807,6 @@ for n,line in enumerate(sys.stdin):
         assert_eq!(view.items[0].text, "LATEST");
     }
 
-    // mem_1CeySwxuoVc17bGLnU5Np3: 制御操作は native ACK を待ち、途絶時には再送しない。
     #[cfg(unix)]
     #[tokio::test]
     async fn native_queue_actions_wait_for_ack_and_never_retry() {
@@ -2226,7 +2097,6 @@ for line in sys.stdin: pass
         .unwrap();
     }
 
-    // mem_1CeySwxuoVc17bGLnU5Np3
     #[tokio::test]
     async fn interactions_stop_invalidates_pending_requests() {
         let mut host = response_test_host();
@@ -2336,7 +2206,6 @@ for line in sys.stdin: pass
                             if !replied.insert(request.request_id.clone()) {
                                 continue;
                             }
-                            // 再接続 snapshot も同じ未回答 ID を持つ。
                             host.request_history();
                             let decision = if request.kind == "question" {
                                 super::super::host::PermissionDecision::Allow {
@@ -2387,7 +2256,6 @@ for line in sys.stdin: pass
         }
     }
 
-    // mem_1CeySwxuoVc17bGLnU5Np3: effective permissions and native collaboration mode.
     #[tokio::test]
     async fn runtime_pending_operation_rejects_submit_without_retiring_host() {
         let host = response_test_host();
@@ -2481,7 +2349,6 @@ for line in sys.stdin: pass
         }
     }
 
-    // mem_1Cf4jdULqRjEXawJPqbxfS: 候補取得と変更を分け、native 通知で確定する。
     #[cfg(unix)]
     #[tokio::test]
     async fn permissions_options_are_read_only_and_explicit_change_is_confirmed() {
@@ -2740,7 +2607,6 @@ for line in sys.stdin:
         );
     }
 
-    // mem_1CeySwxuoVc17bGLnU5Np3: native JSONL -> card -> typed MCP response.
     #[cfg(unix)]
     #[tokio::test]
     async fn interactions_mcp_jsonl_roundtrip() {
@@ -3093,7 +2959,6 @@ for line in sys.stdin:
         );
     }
 
-    // mem_1CexxKRvy7R87G6RL6RzuX: native の設定を次送信の選択とは区別して運ぶ。
     #[tokio::test]
     async fn resume_preserves_native_model_and_effort_for_settings() {
         let _state = crate::test_env::state_dir_async().await;
@@ -3279,7 +3144,6 @@ for line in sys.stdin:
         assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|ev| matches!(ev, ConversationEvent::CodexHistory { events, .. } if events.contains(&ConversationEvent::CodexMessage { item_id: "old/a".into(), text:"復元".into(), questions: Vec::new(), append: false }))));
     }
 
-    // mem_1Cex9hm7knkwwNWrjqTEBu — Console の native 履歴が host の出力に届く。
     #[tokio::test]
     async fn resume_emits_native_history_without_a_new_turn() {
         let _state = crate::test_env::state_dir_async().await;
@@ -3320,7 +3184,6 @@ for line in sys.stdin:
         assert!(!host.inner.state.lock().unwrap().turn_active);
     }
 
-    // mem_1CeySwxuoVc17bGLnU5Np3: Console 切替で host を落としてもカードの ID を失わない。
     #[tokio::test]
     async fn async_question_teardown_keeps_a_disabled_card() {
         let mut host = response_test_host();
@@ -3340,7 +3203,6 @@ for line in sys.stdin:
         assert_eq!(event["requests"][0]["can_accept"], false);
     }
 
-    // mem_1CeySwxuoVc17bGLnU5Np3: 同じ pool/session、別 host で質問を引き取る。
     #[tokio::test]
     async fn async_question_handoff_survives_slot_drop_and_verified_resume() {
         let _state = crate::test_env::state_dir_async().await;
@@ -3384,7 +3246,6 @@ for line in sys.stdin:
                 last_event_at: Default::default(),
                 turn_active: Default::default(),
             };
-            // reconcile の mode 変更時と同じ ChatEngineSlot::drop → host.stop を通す。
             drop(slot);
             let stopped = serde_json::to_value(old_rx.try_recv().unwrap()).unwrap();
             assert_eq!(
@@ -3443,7 +3304,6 @@ for line in sys.stdin:
                 assert!(text.contains("回答: B"));
             }
             next.stop();
-            // 別会話へ移ったら元の質問を回答可能に戻さない。
             let different = response_test_host_with_questions(
                 pool.codex_question_session(&addr, 1),
                 Some("another-thread"),
@@ -3475,7 +3335,7 @@ for line in sys.stdin:
                 .to_string()
         };
         old.stop();
-        old.stop(); // 二度目の teardown で保管した回答権限を上書きしない。
+        old.stop();
         let mut failed = response_test_host_with_questions(session.clone(), Some("thread"));
         failed
             .inner
@@ -3552,7 +3412,6 @@ for line in sys.stdin:
         }
     }
 
-    // Task: mem_1Cex2VPFy3gQnXtpYqF1in
     fn response_test_host() -> CodexAgentHost {
         response_test_host_with_questions(CodexQuestionSession::default(), None)
     }
@@ -3729,7 +3588,6 @@ for line in sys.stdin:
         }
     }
 
-    /// request line の形を doc 41 §1 の実測 wire に固定する（protocol drift 検知）。
     #[test]
     fn request_lines_match_observed_wire_shapes() {
         let init: serde_json::Value = serde_json::from_str(&build_initialize(1)).unwrap();
@@ -3765,7 +3623,6 @@ for line in sys.stdin:
         assert_eq!(intr["params"]["turnId"], "turn-1");
     }
 
-    /// JSONL は 1 行 = 1 message（改行を含まない）— stdin 書き込みの前提条件。
     #[test]
     fn built_lines_are_single_line() {
         for line in [
@@ -3783,7 +3640,6 @@ for line in sys.stdin:
         }
     }
 
-    /// error object の message 抽出（形が崩れても何か返す）。
     #[test]
     fn error_message_extraction_is_lenient() {
         assert_eq!(
@@ -3796,14 +3652,10 @@ for line in sys.stdin:
         );
     }
 
-    /// 実機 E2E: 本物の `codex app-server` と handshake → turn → TurnCompleted まで。
-    /// doc 41 §1 の de-risk（bun script）の Rust host 版。CI では走らない（codex CLI +
-    /// ChatGPT auth + トークン消費があるため）— ローカルで
-    /// `cargo test -p vantage-point --lib e2e_real_app_server -- --ignored --nocapture` で実行。
     #[tokio::test]
     #[ignore = "実機 codex CLI + ChatGPT auth が必要（ローカル E2E 専用）"]
     async fn e2e_real_app_server_turn_roundtrip() {
-        let _state = crate::test_env::state_dir_async().await; // registry 書き込みを tempdir に隔離
+        let _state = crate::test_env::state_dir_async().await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut host = CodexAgentHost::spawn(CodexRpcHostConfig {
             cwd: tmp.path().to_string_lossy().into_owned(),
@@ -3847,7 +3699,6 @@ for line in sys.stdin:
         }
         assert!(!session_id.is_empty(), "SessionInit（thread id）を観測");
         assert!(text.contains("pong-rpc"), "answer: {text}");
-        // registry 直結の書き戻し（doc 40 §4）も実機で確認
         let reg = crate::lane::session_registry::load("vptest-rpc", "lead", "codex");
         assert_eq!(
             reg.sessions[0].conversation.as_deref(),
@@ -3855,9 +3706,6 @@ for line in sys.stdin:
             "thread id が registry に記録される"
         );
 
-        // phase 2（moody #3 → 実測に昇格）: turn/interrupt の実機行使。
-        // 長い turn を開始 → 最初の増分を観測してから interrupt → turn/completed で
-        // streaming が畳まれる（turn_active が下りて次の turn が受け付けられる）ことを確認。
         host.submit("Count from 1 to 500 slowly, one number per line. Do not stop early.")
             .await
             .expect("submit long turn");

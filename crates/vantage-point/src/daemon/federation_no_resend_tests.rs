@@ -1,4 +1,3 @@
-// mem_1ChK5jmvVJTbLbZqvQawgk: 実 QUIC の direct と relay の到着を数える。
 use super::*;
 use std::sync::atomic::AtomicUsize;
 use unison::ProtocolServer;
@@ -81,7 +80,6 @@ async fn delivery_case(mode: &'static str) {
     })
     .await;
     let handle = hub.listener("[::1]:0").spawn().await.unwrap();
-    // 認証 refresh や稼働 hub に触れず、送信処理を loopback 接続に渡す。
     let addr = handle.local_addr().to_string();
     let client = build_hub_client(&addr).unwrap();
     client.connect(&addr).await.unwrap();

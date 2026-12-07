@@ -1,4 +1,3 @@
-// mem_1Cg7MpHWBdf6u9CYjyEAaf
 import { describe, expect, it } from 'vitest';
 import type { LaneInfo } from '../generated/LaneInfo';
 import { activityElapsed, laneDisplayState, requestingLaneCount } from './lane-progress';

@@ -1,4 +1,3 @@
-/** nk2 × Editor: ノブ 1〜8 の割り当て（B案 = 表示順に 8 個ずつ）と Pickup（soft takeover）の純粋計算。 */
 import type { EditorField } from '@chronista-club/creo-ui-editor-host'
 import { describe, expect, it } from 'vitest'
 import {
@@ -30,7 +29,6 @@ describe('B案: 表示順の数値フィールドを 8 個ずつ', () => {
   })
 
   it('color などの数値以外は除き、並びは画面の group 順に従う', () => {
-    // 登録順は A, B, A だが、画面は group で束ねるので A, A, B
     const fields = [num('a1', 'A'), color('c', 'A'), num('b1', 'B'), num('a2', 'A')]
     expect(groupFields(fields).map(([name, fs]) => [name, fs.map(f => f.id)]))
       .toEqual([['A', ['a1', 'c', 'a2']], ['B', ['b1']]])
@@ -94,7 +92,7 @@ describe('上りの Editor 状態（Luau の state.editor）', () => {
 })
 
 describe('Pickup（ノブが今の値と重なるまで値を動かさない）', () => {
-  const field = num('f') // 0..100 step 1
+  const field = num('f')
   const at = (v: number) => v / 100
 
   it('未捕捉: 初回で離れていれば値は動かさず、ノブ位置だけ覚える', () => {
@@ -111,7 +109,6 @@ describe('Pickup（ノブが今の値と重なるまで値を動かさない）'
     expect(r.slot.armed).toBe(true)
     expect(r.value).toBe(55)
     expect(r.slot.lastAppliedValue).toBe(55)
-    // 捕捉後はそのまま追従
     r = applyKnobInput(r.slot, field, 55, at(10))
     expect(r.value).toBe(10)
   })

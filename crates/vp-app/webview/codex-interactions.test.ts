@@ -1,4 +1,3 @@
-// mem_1CeySwxuoVc17bGLnU5Np3 — 回答の成功を先取りしない。
 import { expect, it } from 'vitest'
 import { emptyChatState, foldInto, deriveStatus } from './chat-model'
 import { beginCodexResponse } from './codex-interaction-model'

@@ -7,7 +7,6 @@ export interface DeviceModel {
 	dispose: () => void;
 }
 
-/** All controls keep their semantic IDs; the renderer needn't know MIDI addresses. */
 export function createDeviceModel(deviceId: string, profile: string): DeviceModel {
 	const layout = deviceLayout(profile);
 	const group = new THREE.Group();
@@ -74,7 +73,6 @@ export function createDeviceModel(deviceId: string, profile: string): DeviceMode
 	};
 }
 
-/** Fit all eight corners in camera space; a sphere wastes space for wide fleets. */
 export function fitDeviceCamera(camera: THREE.PerspectiveCamera, bounds: THREE.Box3): { target: THREE.Vector3; distance: number } {
 	const vertical = THREE.MathUtils.degToRad(camera.fov / 2);
 	const horizontal = Math.atan(Math.tan(vertical) * camera.aspect);

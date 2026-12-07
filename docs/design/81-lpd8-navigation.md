@@ -68,6 +68,12 @@ LPD8 mk2 の RGB LED 更新（model 0x4C）は Program 設定の書き換えと�
 
 ## mk2 の program と SysEx
 
+> **2026-12-07 撤去**: 下記の `vp midi lpd8 write` / `switch`（物理 port を直接開く CLI、`midi::lpd8*`）は
+> 機材の使用権を lnx に一本化する際に削除した（action `mem_1ChnDmHuqsCuaud9ZHaie9`、mako 裁定「両方バッサリ」）。
+> 以下は当時の記録。pad i → note 36 + i の割り当ては機材側（書き込み済みの Program 1）が保持し、
+> VP の入力経路（lnx が貸与した仮想 port の listener）は割り当てを書き換えない。
+> lnx 経由の書き込みが要るなら nanoKONTROL2（`vp midi nanokontrol`）と同じ形で作り直す。
+
 初代 LPD8（model 0x75）と mk2（model 0x4C）は program 設定の SysEx が別物。`vp midi lpd8 write` / `switch` は identity request の reply で機種を見分けて経路を選ぶ（`midi::lpd8_identity`）。初代の経路（`midi::lpd8`）は残してある。
 
 mk2 の形（2026-10-12 に実機で probe、`midi::lpd8_mk2`）:

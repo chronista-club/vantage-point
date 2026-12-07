@@ -2,12 +2,8 @@ import { defineConfig } from 'vitest/config'
 import { resolve } from 'path'
 import solid from '@solidjs/vite-plugin'
 
-// solid-js を browser 条件で解決させる設定は 2 段構え:
-//   1. resolve.conditions / ssr.resolve.conditions — Vite が変換する module に効く条件
-//   2. server.deps.inline — vitest 4 は environment: 'happy-dom' で node_modules を Node のネイティブ
-//      解決に外出し (externalize) するため、1 の条件が届かず solid-js の **server build** が選ばれ
-//      「Client-only API called on the server side」で creo-ui-icons-web 経由の import が落ちる
-//      (vitest 3 → 4 で 6 file が全滅、2026-09-02)。solid-js と creo-ui 系を inline にして Vite に通す
+// vitest は happy-dom で node_modules を externalize し resolve.conditions が届かないため、
+// solid-js と creo-ui 系を inline にしないと solid-js の server build が選ばれて落ちる。
 const solidConditions = ['development', 'browser']
 
 export default defineConfig({

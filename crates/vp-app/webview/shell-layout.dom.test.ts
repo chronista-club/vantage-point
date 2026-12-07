@@ -1,16 +1,4 @@
 // @vitest-environment happy-dom
-/**
- * `shell-layout.ts` の DOM への当て方（doc 87 §8 slice 1 — 額縁が grid になった後の形）。
- *
- * ## ⚠️ 守るもの
- *
- * - L の保存値は **peek の幅**。DOM には `#sidebar-root` の `--vp-peek-w` として当て、creo-ui の
- *   `CURail` が `peekWidth` で受ける（`#sidebar-root` は中身の幅）。inline の `width` を書くと、
- *   slim（CURail が peek を畳む）でも peek 分の幅が残る
- * - R の幅（%）は `#app-shell` の `--vp-rsb-pct` に当てる（grid の right track が読む）。
- *   grid item の % 幅は track に対して解決され auto の track では効かないので、`#right-sidebar` の
- *   inline `width` には書かない
- */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	RIGHT_MAX_PCT,
@@ -32,7 +20,6 @@ beforeEach(() => {
 const restore = (over: Partial<Parameters<typeof applyShellLayout>[0]> = {}) =>
 	applyShellLayout({
 		sidebar_width: 300,
-		right_sidebar_width: 420,
 		sidebar_form: "full",
 		right_sidebar_open: true,
 		right_sidebar_pct: 30,
@@ -64,13 +51,6 @@ describe("復元の当て方", () => {
 	});
 });
 
-/**
- * Editor / MCP（editor_set）/ Link hub からの書き口（doc 87 §8.3）。
- *
- * ⚠️ Editor は値を `:root` の inline style に書くが、`#sidebar-root` / `#app-shell` は自分の inline style で
- * 同じ変数を持つので `:root` に書いても届かない。幅の field は cssVar を持たず、ここの書き口を通る —
- * drag と同じ箱（state）を動かし、同じ場所（#sidebar-root / #app-shell）に当て、同じ IPC で保存する。
- */
 describe("Editor / MCP からの書き口", () => {
 	const sent: Array<Record<string, unknown>> = [];
 	beforeEach(() => {
@@ -109,7 +89,7 @@ describe("Editor / MCP からの書き口", () => {
 		setRightPct(99);
 		expect(shellLayoutState().rightSidebarPct).toBe(RIGHT_MAX_PCT);
 		setRightPct(Number.NaN);
-		expect(shellLayoutState().rightSidebarPct).toBe(RIGHT_MAX_PCT); // 不正値は無視（今の幅のまま）
+		expect(shellLayoutState().rightSidebarPct).toBe(RIGHT_MAX_PCT);
 	});
 
 	it("保存は落ち着いてから 1 回 — slider を動かし続けても IPC は 1 本（drag の「確定時だけ」と同じ規律）", () => {

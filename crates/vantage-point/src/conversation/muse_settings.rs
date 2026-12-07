@@ -1,4 +1,3 @@
-//! Muse Code の Model / Mode 意図。候補は ACP configOptions が所有する。
 #[cfg(test)]
 use ts_rs::TS;
 

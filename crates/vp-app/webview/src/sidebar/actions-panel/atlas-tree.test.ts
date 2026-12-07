@@ -1,4 +1,3 @@
-// mem_1Cg1m3LoeDu62UCKVT5UcA
 import { expect, it } from 'vitest'
 import { buildAtlasTree } from './atlas-tree'
 const nodes = [

@@ -1,10 +1,3 @@
-/**
- * ③ 内側 3x3（#lane-panes）の空間の動き — lead ⇄ sub の Fractal Dive と、rail から戻した pane の展開。
- * spec mem_1ChYVN1uqfTbkG5DyUgTSx。
- *
- * 見た目は CSS（main_area.rs）が持つので、ここで固定するのは「いつ・どの印が付くか」と、
- * **印を付けても DOM の親子と配置を動かさない**こと（doc 49 R1）。下地は pane-stow-persist.test.ts と同じ。
- */
 import { afterEach, expect, it } from "vitest";
 import { build } from "esbuild";
 import { solidTestPlugin as solidPlugin, evalDom } from "./test-utils/solid";

@@ -1,5 +1,4 @@
 import { testPath } from './test-utils/paths'
-// mem_1CgBHtLEoHBUibQLBU3vbs / mem_1Cg4Mh2158eTTSiPPymwWp — 実物の 2 bundle と同じ境界で要求数 / lane 追従を確かめる。
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { build } from 'esbuild'
 import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'

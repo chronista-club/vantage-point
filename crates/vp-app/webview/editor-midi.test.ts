@@ -1,5 +1,4 @@
 import { testPath } from './test-utils/paths'
-/** mem_1CfvxBJqJvVjZk5FEqZ98b — Editor の MIDI タブ（LPD8 ピンの色・未選択の明るさ）。保存先は session（IPC）。 */
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'
@@ -59,7 +58,7 @@ it('shows 8 pin colors and the unselected brightness without a selection, restor
       .toBe(['#112233', '#445566', '#778899', '#aabbcc', ...DEFAULT_PIN_COLORS.slice(4)][i])
   }
   expect(q(win, '[data-midi-field="dim"] input[type=number]').value).toBe('25')
-  expect(win.sent).toEqual([]) // 開いただけでは保存しない
+  expect(win.sent).toEqual([])
 })
 
 it('does not write before the window settings arrive (would overwrite saved pins with defaults)', async () => {
@@ -70,7 +69,7 @@ it('does not write before the window settings arrive (would overwrite saved pins
   expect(dim.disabled).toBe(true)
   input(win, dim, '60')
   expect(win.sent).toEqual([])
-  native(win, null) // 新しい window（保存なし）
+  native(win, null)
   await tick()
   expect(q(win, '[data-midi-field="dim"] input[type=number]').disabled).toBe(false)
 })
@@ -111,11 +110,9 @@ it('follows changes made in the sidebar, and ignores a late echo of an older Edi
   await tick()
   openMidi(win)
   const dim = () => q(win, '[data-midi-field="dim"] input[type=number]').value
-  // sidebar の右クリック「色の変更」→ Rust → 配り直し
   native(win, { ...base, colors: ['#abcdef', ...base.colors.slice(1)] })
   await tick()
   expect(q(win, '[data-midi-field="pin.1.color"] input[type=text]').value).toBe('#abcdef')
-  // スライダーを動かし続けている間に、古い値の echo が後から届く
   input(win, q(win, '[data-midi-field="dim"] input[type=number]'), '40')
   input(win, q(win, '[data-midi-field="dim"] input[type=number]'), '50')
   native(win, JSON.parse(win.sent[0].settings!))

@@ -1,9 +1,3 @@
-/**
- * LaneHeader — 共通ヘッダの純関数 + console.ts の header summary 畳み込みのテスト。
- *
- * component 本体の DOM 操作は LaneHeader.interaction.test.ts で確かめる。
- * ここは presence-driven / copy 表示 / 途絶検知の判定を支える純関数だけを固める。
- */
 import { describe, it, expect } from 'vitest'
 import {
   tildify,
@@ -40,7 +34,6 @@ describe('middleEllipsis — 長い path を頭残し末尾厚めで中略', () 
     const out = middleEllipsis(long, 30)
     expect(out.length).toBeLessThanOrEqual(30)
     expect(out).toContain('…')
-    // 末尾（情報が濃い side）を保つ
     expect(out.endsWith('vp-app')).toBe(true)
   })
 })
@@ -127,8 +120,6 @@ describe('laneIdentityOf — <repo> / <lane> 表示の分解とフォールバ�
 })
 
 describe('foldHeaderState — session summary の畳み込み（変化検知）', () => {
-  // doc 50: 名札の縮約で summary は sessionId 1 本になった。model / perm は composer、
-  // engine 異常は status 行（deriveStatus）が別経路で担うので、ここでは畳まない。
   const sessionInit = (over: Partial<Extract<ConversationEvent, { kind: 'session_init' }>> = {}): ConversationEvent => ({
     kind: 'session_init',
     session_id: 'sid-1',
@@ -151,7 +142,6 @@ describe('foldHeaderState — session summary の畳み込み（変化検知）'
     const h: LaneHeaderState = { sessionId: 'sid-1' }
     expect(foldHeaderState(h, { kind: 'turn_completed', session_id: 'sid-2' })).toBe(true)
     expect(h.sessionId).toBe('sid-2')
-    // 同値なら冪等
     expect(foldHeaderState(h, { kind: 'turn_completed', session_id: 'sid-2' })).toBe(false)
   })
 
@@ -176,7 +166,6 @@ describe('sessionChipPrefix — session chip の engine 別 prefix（doc 37）',
     expect(sessionChipPrefix('muse')).toBe('muse')
   })
   it('撤去済み engine（cursor）と未知 / 欠落 agent は中立の sid（graceful degradation）', () => {
-    // sweep 6.5: cursor は engine として撤去。disk / wire に残る旧 agent 文字列は sid に倒れる。
     expect(sessionChipPrefix('cursor')).toBe('sid')
     expect(sessionChipPrefix('shell')).toBe('sid')
     expect(sessionChipPrefix(null)).toBe('sid')
@@ -214,7 +203,6 @@ describe('rootPickerItems — Root 切替 picker の行導出（doc 39 P3 → P4
       { key: 2, agent: 'codex', engine_session_id: 'bbbb2222', live: false, focused: false },
       { key: 3, agent: 'cursor', engine_session_id: null, live: false, focused: false },
     ])
-    // cross-engine（codex）は P4 で解禁 = enabled、legacy/撤去済み agent（cursor → prefix sid）のみ disabled。
     expect(items.map((i) => i.disabled)).toEqual([false, false, true])
   })
 })

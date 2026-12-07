@@ -1,22 +1,11 @@
-//! Topic パス: MQTT v5 inspired topic routing
-//!
-//! 命名規則: `{scope}/{capability}/{category}/{detail}`
-//! 例: `"repo/board/command/show"`
-//!
-//! ## ワイルドカード
-//! - `+` (または `*`): 1セグメントに一致（MQTT 互換）
-//! - `#`: 0個以上のセグメントに一致（末尾のみ、MQTT 互換）
-
 use std::fmt;
 
-/// Topic パス（具体的なメッセージの宛先）
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TopicPath {
     segments: Vec<String>,
 }
 
 impl TopicPath {
-    /// スラッシュ区切りの文字列からパース
     pub fn parse(s: &str) -> Self {
         let segments = s
             .split('/')
@@ -26,42 +15,34 @@ impl TopicPath {
         Self { segments }
     }
 
-    /// セグメントをスラッシュで結合して返す
     pub fn as_str(&self) -> String {
         self.segments.join("/")
     }
 
-    /// capability セグメント（2番目）を返す
     pub fn capability(&self) -> Option<&str> {
         self.segments.get(1).map(|s| s.as_str())
     }
 
-    /// category セグメント（3番目）を返す
     pub fn category(&self) -> Option<&str> {
         self.segments.get(2).map(|s| s.as_str())
     }
 
-    /// state または command カテゴリのトピックは retained（最新値を保持）
     pub fn is_retained(&self) -> bool {
         matches!(self.category(), Some("state") | Some("command"))
     }
 
-    /// パターンとのマッチング判定
     pub fn matches(&self, pattern: &TopicPattern) -> bool {
         pattern.matches(self)
     }
 
-    /// セグメント数を返す
     pub fn len(&self) -> usize {
         self.segments.len()
     }
 
-    /// セグメントが空かどうか
     pub fn is_empty(&self) -> bool {
         self.segments.is_empty()
     }
 
-    /// セグメントへの参照を返す
     pub fn segments(&self) -> &[String] {
         &self.segments
     }
@@ -79,29 +60,19 @@ impl From<&str> for TopicPath {
     }
 }
 
-/// パターンセグメント（リテラルまたはワイルドカード）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Segment {
-    /// 完全一致するリテラル文字列
     Literal(String),
-    /// 1セグメントに一致（`+` または `*`）
     SingleWildcard,
-    /// 0個以上のセグメントに一致（`#`、末尾のみ有効）
     MultiWildcard,
 }
 
-/// Topic パターン（ワイルドカード付きのフィルタ）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopicPattern {
     segments: Vec<Segment>,
 }
 
 impl TopicPattern {
-    /// スラッシュ区切りの文字列からパース
-    ///
-    /// - `+` または `*` → SingleWildcard
-    /// - `#` → MultiWildcard（末尾のみ）
-    /// - それ以外 → Literal
     pub fn parse(s: &str) -> Self {
         let segments = s
             .split('/')
@@ -115,39 +86,25 @@ impl TopicPattern {
         Self { segments }
     }
 
-    /// TopicPath がこのパターンに一致するか判定
-    ///
-    /// マッチングルール:
-    /// - Literal: 完全一致
-    /// - SingleWildcard (`+`/`*`): 任意の1セグメントに一致
-    /// - MultiWildcard (`#`): 残り全セグメント（0個以上）に一致（末尾のみ）
     pub fn matches(&self, topic: &TopicPath) -> bool {
         self.matches_recursive(&self.segments, &topic.segments)
     }
 
-    /// 再帰的マッチング
     fn matches_recursive(&self, pattern: &[Segment], topic: &[String]) -> bool {
         match (pattern.first(), topic.first()) {
-            // 両方消費完了 → 一致
             (None, None) => true,
-            // パターンのみ残り: # なら0個マッチで成功
             (Some(Segment::MultiWildcard), _) => true,
-            // パターン消費完了だがトピック残り → 不一致
             (None, Some(_)) => false,
-            // トピック消費完了だがパターン残り → 不一致
             (Some(_), None) => false,
-            // リテラル: 完全一致なら次へ
             (Some(Segment::Literal(lit)), Some(seg)) => {
                 lit == seg && self.matches_recursive(&pattern[1..], &topic[1..])
             }
-            // SingleWildcard: 任意の1セグメントに一致
             (Some(Segment::SingleWildcard), Some(_)) => {
                 self.matches_recursive(&pattern[1..], &topic[1..])
             }
         }
     }
 
-    /// セグメントへの参照を返す
     pub fn segments(&self) -> &[Segment] {
         &self.segments
     }
@@ -178,10 +135,6 @@ impl From<&str> for TopicPattern {
 mod tests {
     use super::*;
 
-    // =========================================================================
-    // TopicPath
-    // =========================================================================
-
     #[test]
     fn test_parse_and_as_str_roundtrip() {
         let path = TopicPath::parse("repo/board/command/show");
@@ -198,7 +151,6 @@ mod tests {
 
     #[test]
     fn test_parse_with_leading_trailing_slashes() {
-        // 先頭・末尾のスラッシュは空セグメントとしてフィルタされる
         let path = TopicPath::parse("/repo/debug/log/");
         assert_eq!(path.as_str(), "repo/debug/log");
         assert_eq!(path.len(), 3);
@@ -259,10 +211,6 @@ mod tests {
         assert_eq!(path.as_str(), "repo/debug/trace");
     }
 
-    // =========================================================================
-    // TopicPattern パース
-    // =========================================================================
-
     #[test]
     fn test_pattern_parse_literals() {
         let pattern = TopicPattern::parse("repo/board/command/show");
@@ -281,15 +229,10 @@ mod tests {
 
     #[test]
     fn test_pattern_parse_star_alias() {
-        // `*` は `+` のエイリアス
         let pattern = TopicPattern::parse("repo/board/command/*");
         assert_eq!(pattern.segments().len(), 4);
         assert!(matches!(pattern.segments()[3], Segment::SingleWildcard));
     }
-
-    // =========================================================================
-    // パターンマッチング
-    // =========================================================================
 
     #[test]
     fn test_match_exact_literal() {
@@ -321,7 +264,6 @@ mod tests {
 
     #[test]
     fn test_single_wildcard_does_not_match_multiple() {
-        // `+` は1セグメントのみ一致
         let topic = TopicPath::parse("repo/board/command/show/lead");
         let pattern = TopicPattern::parse("repo/board/command/+");
         assert!(!topic.matches(&pattern));
@@ -329,7 +271,6 @@ mod tests {
 
     #[test]
     fn test_match_multi_wildcard_zero_segments() {
-        // `#` は0セグメントにも一致
         let topic = TopicPath::parse("repo/board/command");
         let pattern = TopicPattern::parse("repo/board/command/#");
         assert!(topic.matches(&pattern));
@@ -351,7 +292,6 @@ mod tests {
 
     #[test]
     fn test_match_combined_wildcards() {
-        // `+` と `#` の組み合わせ
         let topic = TopicPath::parse("repo/conversation/state/session-list");
         let pattern = TopicPattern::parse("repo/+/state/#");
         assert!(topic.matches(&pattern));
@@ -366,7 +306,6 @@ mod tests {
 
     #[test]
     fn test_match_all_with_hash() {
-        // `#` だけで全トピックに一致
         let topic = TopicPath::parse("repo/debug/log");
         let pattern = TopicPattern::parse("#");
         assert!(topic.matches(&pattern));

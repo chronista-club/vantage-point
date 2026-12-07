@@ -112,7 +112,8 @@ cache を捨てて再適用する場合は、daemon 停止中にこの state zon
   merge 後の初回 lease で 1 回 Apply する。以後は pin の変更時に反映する。
 - ローカル hash は VP が最後に成功を確認した内容。外部ツールでの書き換えを検出するものではない。
 - この lane では実機 lease 取得・解放、Serial 書き込み、daemon 再起動、app swap を行わない。
-- midistage の実機検証と mako の GO の後、`vp midi on` → snapshot の `setup_owners.vp=[8]` /
+- midistage の実機検証と mako の GO の後、`vp midi use roto on --revision N`（2026-12-07 に全体スイッチ
+  `vp midi on` を撤去、使用権は lnx の機材単位）→ snapshot の `setup_owners.vp=[8]` /
   `current_setup=8`（画面 SETUP 09）→ ボタン 1–8 の lane jump、表示名・色の対応を確認する。
   MIDI 復帰と挿し直しの要否も記録する。
 

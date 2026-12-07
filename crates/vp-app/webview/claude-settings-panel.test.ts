@@ -1,4 +1,3 @@
-// model select の現在値 — intent 優先（実測は次の turn まで届かないため）。
 import { describe, expect, it } from 'vitest'
 import { claudeModelCurrent } from './claude-settings-panel'
 import type { ConversationSession } from './console'

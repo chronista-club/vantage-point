@@ -13,24 +13,26 @@ beforeAll(async () => {
     import { createComponent } from 'solid-js';
     import { Shell } from './src/sidebar/Shell';
     import { installConsole } from './console';
-    import { runCaptureMode } from './src/sidebar/actions/handlers';
+    import { runCaptureMode, runDelete, runRestart } from './src/sidebar/actions/handlers';
     import { applySidebarState, emptyState } from './src/sidebar/store';
     window.sent = [];
     window.ipc = { postMessage: m => window.sent.push(JSON.parse(m)) };
     const lane = (name, flow_state) => ({ address: { repo: 'project', name, key: 'project/' + name }, state: 'running', agent: 'codex', pid: 42, cwd: '/project', branch: 'wip/' + name, flow_state, sub_status: null, sessions: null });
-    const base = { ...emptyState(), processes: [{ path: '/project', name: 'Project', state: 'running', expanded: true, port: 123 }], lanes_by_repo: { '/project': [lane('main', 'working'), lane('one', 'working'), lane('two', 'awaiting_user')] }, active_lane_address: 'project/main' };
+    const base = { ...emptyState(), processes: [{ path: '/project', name: 'Project', state: 'running', expanded: true }], lanes_by_repo: { '/project': [lane('main', 'working'), lane('one', 'working'), lane('two', 'awaiting_user')] }, active_lane_address: 'project/main' };
     window.setRepo = patch => applySidebarState({ ...base, processes: [{ ...base.processes[0], ...patch }] });
     window.setRepo({});
     window.setState = patch => applySidebarState({ ...base, ...patch, processes: patch.processes ? patch.processes.map(p => ({ ...base.processes[0], ...p })) : base.processes });
     window.setResponse = (timestamp) => applySidebarState({ ...base, lanes_by_repo: { '/project': [{ ...base.lanes_by_repo['/project'][0], sessions: { root: 1, focused: 1, sessions: [{key: 1, agent:'codex', last_response_at: timestamp}, {key:2, agent:'codex', last_response_at: timestamp}] } }] } });
     window.con = installConsole();
     window.capture = runCaptureMode;
+    window.restart = runRestart;
+    window.del = runDelete;
     window.dispose = render(() => createComponent(Shell, {}), document.getElementById('sidebar-root'));
   `, loader: 'tsx', resolveDir: testPath(import.meta.url) }, bundle: true, write: false, format: 'iife', platform: 'browser', preserveSymlinks: true, plugins: [solidPlugin()], define: { 'process.env.NODE_ENV': '"production"' } })
   bundle = result.outputFiles[0].text
 })
 function fixture() {
-  const win = new Window({ settings: { enableJavaScriptEvaluation: true, suppressInsecureJavaScriptEnvironmentWarning: true } }) as Window & { sent: any[]; setRepo(patch: object): void; setState(patch: object): void; dispose(): void; capture(): void; setResponse(timestamp: number | null): void; con: any }
+  const win = new Window({ settings: { enableJavaScriptEvaluation: true, suppressInsecureJavaScriptEnvironmentWarning: true } }) as Window & { sent: any[]; setRepo(patch: object): void; setState(patch: object): void; dispose(): void; capture(): void; setResponse(timestamp: number | null): void; con: any; restart(): void; del(): void }
   windows.push(win)
   win.document.body.innerHTML = '<div id="sidebar-root"></div><div id="host"></div>'
   evalDom(win, bundle)
@@ -66,7 +68,7 @@ it('collapses children into one point per sub lane and preserves root selection'
 it('automatically groups stopped projects and returns starting ones to CURRENTs', () => {
   const win = fixture()
   expect(win.document.querySelector('[data-section="currents"] .vp-proj')).not.toBeNull()
-  callDom(win, () => win.setRepo({ state: 'stopped', port: null }))
+  callDom(win, () => win.setRepo({ state: 'stopped' }))
   expect(win.document.querySelector('[data-section="currents"] .vp-proj')).toBeNull()
   expect(win.document.querySelector('[data-section="stopped"] .vp-proj')).not.toBeNull()
   const stopped = win.document.querySelector('details[data-section="stopped"]') as any
@@ -75,14 +77,14 @@ it('automatically groups stopped projects and returns starting ones to CURRENTs'
   expect(stopped.querySelector('summary').textContent).toContain('PAUSED 1')
   stopped.open = true
   expect(stopped.querySelector('[aria-label="Project を再開"]')).not.toBeNull()
-  callDom(win, () => win.setRepo({ state: 'stopped', port: null }))
+  callDom(win, () => win.setRepo({ state: 'stopped' }))
   expect(stopped.open).toBe(true)
   callDom(win, () => win.setRepo({ state: 'starting' }))
   expect(win.document.querySelector('[data-section="currents"] .vp-proj')).not.toBeNull()
 })
 it('uses the same caret icon for the PAUSED header as the project fold caret (mem_1ChNtdQKHrSB78Ppek2etg)', () => {
   const win = fixture()
-  callDom(win, () => win.setRepo({ state: 'stopped', port: null }))
+  callDom(win, () => win.setRepo({ state: 'stopped' }))
   const caret = win.document.querySelector('details[data-section="stopped"] > summary .vp-stopped-caret') as any
   expect(caret).not.toBeNull()
   expect(caret.icon).toBe('ph:caret-right')
@@ -126,7 +128,7 @@ it('pauses the whole project and offers resume after it stops', () => {
   dispatchDom(pause, new win.MouseEvent('click', { bubbles: true }))
   expect(win.sent.at(-1)).toEqual({ t: 'process:stop', path: '/project' })
   expect(win.sent.some(m => m.t === 'lane:select')).toBe(false)
-  callDom(win, () => win.setRepo({ state: 'stopped', port: null }))
+  callDom(win, () => win.setRepo({ state: 'stopped' }))
   const resume = win.document.querySelector('[aria-label="Project を再開"]')!
   expect(resume.closest('[data-section="stopped"]')).not.toBeNull()
   dispatchDom(resume, new win.MouseEvent('click', { bubbles: true }))
@@ -148,9 +150,6 @@ it('shows pastel response freshness per session without inventing unknown times'
   expect(win.document.querySelectorAll('.vp-response-point')).toHaveLength(0)
 })
 
-// 2026-11-25（mem_1ChNtdQKHrSB78Ppek2etg）: 開閉は caret に戻し、activity ポイントは lead 行の leading に
-// 残して状態表示だけを受け持つ（旧 #1172: ポイント自体が開閉ボタンで、押せることも開閉の状態も見えなかった。
-// mako 実機「折り畳み、、、実装されてたね。見やすくできたらいいなぁ。」）。
 it('keeps the project activity point beside the fold caret and keeps Result visible', () => {
   const win = fixture()
   const point = () => win.document.querySelector('.vp-proj-summary .vp-lane-leading .vp-activity-point')!
@@ -175,7 +174,6 @@ it('keeps the project activity point beside the fold caret and keeps Result visi
   expect(point().getAttribute('data-activity')).toBe('completed')
   dispatchDom(win.document.querySelector('.vp-proj-toggle')!, new win.MouseEvent('click',{bubbles:true}))
   expect(win.sent.at(-1)).toEqual({t:'process:toggle',path:'/project',expanded:false})
-  // ポイントは開閉ボタンではない — 押すと親行本体と同じく lead lane の選択になる
   dispatchDom(point(), new win.MouseEvent('click',{bubbles:true}))
   expect(win.sent.at(-1)).toEqual({t:'lane:select',path:'/project',address:'project/main'})
 })
@@ -203,13 +201,10 @@ it('scrolls the newly active lane row into view — once per change, again when 
   const win = fixture()
   const calls: (string | null)[] = []
   win.HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) { calls.push(this.getAttribute('data-address')) }
-  // 折りたたみ中に選ぶ（ピン / pad / ⌘N は画面外の lane も選ぶ）→ 行を寄せる
   callDom(win, () => win.setState({ processes: [{ expanded: false }], active_lane_address: 'project/two' }))
   expect(calls).toEqual(['project/two'])
-  // 同じ選択のまま配り直し（progress の更新など）では寄せ直さない — user の scroll 位置を奪わない
   callDom(win, () => win.setState({ processes: [{ expanded: false }], active_lane_address: 'project/two' }))
   expect(calls).toEqual(['project/two'])
-  // 展開が届いたらもう 1 度寄せる（hidden の間は寄せられない）
   callDom(win, () => win.setState({ processes: [{ expanded: true }], active_lane_address: 'project/two' }))
   expect(calls).toEqual(['project/two', 'project/two'])
 })
@@ -218,4 +213,14 @@ it('carries no MIDI target marker in the header (mako 2026-11-06「MIDI は消�
   const win = fixture()
   expect(win.document.querySelector('.vp-sidebar-header')).not.toBeNull()
   expect(win.document.querySelector('.vp-midi-target')).toBeNull()
+})
+
+it('r / d do nothing once devices:select has cleared the active lane (no empty-path restart/delete)', () => {
+  const win = fixture()
+  callDom(win, () => win.setState({ active_lane_address: null, devices_active: true }))
+  win.sent.length = 0
+  callDom(win, () => win.restart())
+  callDom(win, () => win.del())
+  callDom(win, () => win.del())
+  expect(win.sent).toEqual([])
 })

@@ -1,62 +1,34 @@
-//! アプリケーション状態モジュール
-//!
-//! Process サーバーの共有状態と関連型を定義する。
-
 use std::sync::Arc;
 
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
 use super::hub::Hub;
-use super::process_runner::ProcessRegistry;
 use super::topic_router::TopicRouter;
 use crate::capability::ActorRegistry;
-use crate::file_watcher::FileWatcherManager;
 use crate::protocol::{Content, RepoMessage};
 
-/// board の overall canvas layout を pane_contents に畳む際の reserved pane_id。
-/// 通常 pane ではないので restore / pane 一覧から除外する (旧永続化レイヤー退役で導入)。
+/// 過去に書かれた canvas layout の reserved row。pane ではないので restore から除外する。
 pub(crate) const CANVAS_LAYOUT_PANE_ID: &str = "__canvas_layout__";
 
-/// demand-driven terminal pump の台帳（doc 50 §4.6 A6 → doc 53 R2 で reconcile 化）。
-/// 実体定義は pump module 側（`terminal_pump::TerminalPumps` — entry は JoinHandle に加え
-/// 照合キー `slot_pid` を持つ）。`pty_slots` と対称の入れ子。
 type TerminalPumps = super::terminal_pump::TerminalPumps;
 
-/// conversation replay の single-flight 台帳（replay 直列化、2026-07-27）。
-///
-/// 起動時の replay demand は意図的に 3 重で着火する（daemon の購読 0→1 hook / vp-app の
-/// subscribe 直後 / webview showLane — いずれも実在レースの傷跡で、冗長性そのものに意味が
-/// ある）。旧実装は 3 本の replay を**並行に** route し、「二重 replay は ReplayStart の
-/// clear-prefix で収束（無害）」の前提を破っていた — 収束論は**連続配送**の場合にのみ
-/// 成立し、並行 route は event 混線（孤児 ToolCallUpdate / ReplayEnd 欠落）と subscriber
-/// channel 溢れ（try_send の無音 drop）を生む（2026-07-27 fleetstage で実測 — chat が
-/// 会話の前半だけで復元された）。
-///
-/// per-(lane, session) で直列化する: 進行中に来た demand は「合流」して rerun 予約だけ残し、
-/// replay 完了時に予約があれば **1 回だけ**やり直す。進行中 replay の途中から購読した
-/// consumer が prefix を取りこぼしていても、直後の rerun 全量で回復する（= 3 重 demand の
-/// レース耐性は保ったまま、配送は常に連続 1 本）。
+/// replay demand は 3 経路から重複して来る。並行 route は event 混線と channel 溢れを生むので
+/// per-(lane, session) で直列化し、進行中に来た demand は完了後に 1 回だけ rerun する。
 #[derive(Default)]
 pub(crate) struct ReplayFlights {
-    /// key = (lane display 形, session key)。値 = rerun 予約 + 開始時刻（stale 奪取用）。
     flights: std::sync::Mutex<std::collections::HashMap<(String, u32), ReplayFlight>>,
 }
 
 struct ReplayFlight {
-    /// 進行中に合流した demand があるか（完了時に 1 回だけやり直す）。
     rerun: bool,
     started: std::time::Instant,
 }
 
-/// 進行中 entry を残骸と見なして奪い直す閾値。replay は数十 ms で終わる処理なので、これを
-/// 超えて残る entry は panic / cancel の leak — 放置すると当該 session の demand が永久に
-/// 合流扱いされ、chat が二度と復元されなくなる。fail-open で新しい flight に譲る。
+/// replay は数十 ms で終わるので、これを超えて残る entry は panic / cancel の leak。放置すると chat が二度と復元されないので奪い直す。
 const REPLAY_FLIGHT_STALE: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl ReplayFlights {
-    /// replay を開始してよいか。`true` = 開始（entry 登録済）/ `false` = 進行中に合流
-    /// （rerun 予約のみ残した — 呼び手は配送せず即返してよい）。
     pub fn begin(&self, lane: &str, session: u32) -> bool {
         self.begin_at(lane, session, std::time::Instant::now())
     }
@@ -66,7 +38,6 @@ impl ReplayFlights {
         match flights.entry((lane.to_string(), session)) {
             std::collections::hash_map::Entry::Occupied(mut e) => {
                 if now.duration_since(e.get().started) > REPLAY_FLIGHT_STALE {
-                    // 残骸（panic / cancel の leak）— 奪い直して新しい flight として走る。
                     e.insert(ReplayFlight {
                         rerun: false,
                         started: now,
@@ -87,8 +58,6 @@ impl ReplayFlights {
         }
     }
 
-    /// replay 1 本の配送完了。`true` = 合流分の rerun 予約あり（entry は Running のまま —
-    /// 呼び手はもう 1 周配送する）/ `false` = 終了（entry 除去）。
     pub fn finish(&self, lane: &str, session: u32) -> bool {
         let mut flights = self.flights.lock().expect("replay_flights poisoned");
         let key = (lane.to_string(), session);
@@ -105,7 +74,6 @@ impl ReplayFlights {
         }
     }
 
-    /// エラー中断。rerun 予約ごと破棄する（次の demand が素直に新規 flight で走れるように）。
     pub fn abort(&self, lane: &str, session: u32) {
         self.flights
             .lock()
@@ -114,9 +82,6 @@ impl ReplayFlights {
     }
 }
 
-/// テスト専用: `conversation_submit` のインプロセス未読問い合わせを差し替える hook。
-/// 既存ユニットテストがホスト上の実 daemon (`[::1]:32000`) に干渉されないようにしつつ、
-/// 未読注入シナリオを決定論的に検証するために使う。
 #[cfg(test)]
 pub(crate) type WireUnreadFetcher = Arc<
     dyn Fn(
@@ -127,66 +92,19 @@ pub(crate) type WireUnreadFetcher = Arc<
         + Sync,
 >;
 
-/// repo runtime の共有状態（1 repo = 1 実体、daemon が `RepoRuntimes` に抱える）。
-///
-/// daemon 側の対は [`crate::daemon::server::DaemonState`]。棚卸し 9-2 で daemon 専用 field と
-/// daemon 役の構築を全部そちらへ移し、残った repo 役だけの struct をこの名に改名した（PR-5）。
 pub(crate) struct RepoState {
-    /// conversation replay の single-flight 台帳（[`ReplayFlights`] — 3 重 demand の直列化）。
     pub replay_flights: ReplayFlights,
     pub hub: Hub,
-    /// Shutdown signal token
     pub shutdown_token: CancellationToken,
-    /// Repo directory for Claude agent
     pub repo_dir: String,
-    /// 解決済 repo 名 (config の `repos[].name`、 未登録ならディレクトリ名)
-    ///
-    /// R3 (wire cross-process delivery): `wire_send` の宛先分類で「自 repo の repo か否か」を
-    /// 判定するのに使う。 `agent@<repo>` の `<repo>` が本 field と異なれば remote repo。
     pub repo_name: String,
-    /// VP-159 PR-4b: Agent / Service actor の supervisor 受け皿。
-    ///
-    /// repo が spawn する常駐 task の台帳（lane-spawn actor + TopicRouter bridge / lanes publish /
-    /// lifecycle monitor / idle sweep）。 `shutdown_repo` が `actor_registry::stop_all` で
-    /// 終了を待つ（棚卸し 9-2 段階 3 PR-S3b）。 daemon 側の registry は `DaemonState.actor_registry`
-    /// （9-2 PR-3 で分離）。
     pub actor_registry: Arc<RwLock<ActorRegistry>>,
-    /// ファイル監視マネージャー
-    pub file_watchers: Arc<tokio::sync::Mutex<FileWatcherManager>>,
-    /// プロセスレジストリ（ProcessRunner）
-    pub process_registry: Arc<tokio::sync::Mutex<ProcessRegistry>>,
-    /// Topic ベースのメッセージルーター（Hub → Topic 振り分け）
     pub topic_router: Arc<TopicRouter>,
-    /// SurrealDB クライアント（VP-21: 状態管理の DB 統一）
     pub vpdb: Option<crate::db::SharedVpDb>,
-    /// Lane Pool (Main/Sub registry) — Lane scope の Agent container
-    /// 関連 memory: mem_1CaSsN7xj69aVQtLPQFJxQ (repo-as-Repo-Master 9 component #4)
     pub lane_pool: Arc<RwLock<super::lane::LanePool>>,
-    /// Phase 2 (Step E): repo の system 系 lifecycle event を 1 つの broadcast bus で配信。
-    /// caller (lane_spawn_actor / lane_lifecycle / restart_lane / lifecycle monitor) が
-    /// `state.system_event_tx.send(SystemEvent::Lane(LaneDiff::*))` 等で publish、
-    /// repo の lanes publish task (`publish_lanes`) が subscribe して daemon の集約 view を
-    /// 更新する経路（doc 44 P1 fold-in で旧 `spawn_daemon_uplink` の QUIC push から置換）。
-    /// 将来 Pane / Agent / Process 等の lifecycle event も同 bus に variant 追加で乗せる。
     pub system_event_tx: tokio::sync::broadcast::Sender<super::lane::SystemEvent>,
-    /// S2 (doc 27 §4.1): demand-driven terminal pump の lane → session → JoinHandle map。
-    ///
-    /// daemon の demand hook が control reverse-route で `terminal_demand_start {lane}` を撃つと、
-    /// repo は当該 Lane の**各 session** の PtySlot output を購読する pump を session ごとに spawn し、
-    /// 本 map に保持する (`repo/terminal/data/{lane}/out` topic に route、session は message
-    /// field で運ぶ = doc 50 §4.6 A6 Design B)。 `terminal_demand_stop {lane}` で lane の全 pump を
-    /// abort して除去する (= 購読者が居る間だけ pump を回す lazy production)。
-    /// 外側 key は LaneAddress の Display 形 (`"<repo>/root"` 等)、内側 key は session key。
-    /// `pty_slots` と対称の入れ子（lane 単位の teardown と session 単位の付け替えを両立）。
     pub terminal_pumps: Arc<RwLock<TerminalPumps>>,
-    /// doc 48 Phase 2: editor bridge の pending 応答 map (request_id → oneshot)。
-    ///
-    /// `handle_editor_command` が登録して `EditorCommand` を broadcast、GUI からの
-    /// `editor_result` (`handle_editor_result`) が解決する。登録側の `PendingGuard` が drop
-    /// （応答 / timeout / future の途中 drop のいずれでも）で remove するので、遅延到着した
-    /// stale 応答は不在 key として無視される (idempotent)。
     pub editor_pending: Arc<super::editor_bridge::EditorPending>,
-    /// テスト専用の未読 wire 問い合わせ差し替え（本番ビルドには存在しない）。
     #[cfg(test)]
     pub(crate) wire_unread_override: std::sync::Mutex<Option<WireUnreadFetcher>>,
 }
@@ -200,8 +118,6 @@ impl RepoState {
             .expect("wire_unread_override poisoned") = fetcher;
     }
 
-    /// board 操作に渡す借用 context（doc 63 §2 段階 2）。board の handler は `RepoState` を
-    /// 受け取らず、これだけを受け取る（`repo/board.rs`）。
     pub(crate) fn board(&self) -> super::board::BoardContext<'_> {
         super::board::BoardContext {
             repo_dir: &self.repo_dir,
@@ -210,7 +126,6 @@ impl RepoState {
         }
     }
 
-    /// editor bridge に渡す借用 context（doc 63 §2 段階 2、PR-S2b）。`repo/editor_bridge.rs`。
     pub(crate) fn editor(&self) -> super::editor_bridge::EditorContext<'_> {
         super::editor_bridge::EditorContext {
             pending: &self.editor_pending,
@@ -218,16 +133,6 @@ impl RepoState {
         }
     }
 
-    // tmux decoupling PR2: `ensure_tmux` / `primary_tmux_session` / `resolve_lane_session`
-    // (TmuxActor 遅延初期化 + LaneAddress ⇄ tmux session 名の翻訳層) は退役。
-    // lane の解決は `resolve_lane_address`、 console I/O は PtySlot (deliver_nudge / lane_capture)。
-
-    /// lane address 文字列（`<repo>/root` / `<repo>/sub/<name>`）を、
-    /// Running な lane の [`LaneAddress`](super::lane::LaneAddress) に解決する。
-    ///
-    /// nudge の宛先を `LaneAddress` で返し、
-    /// [`deliver_nudge`](super::lane::deliver_nudge) の入力にする。
-    /// parse 不能 / lane 不在 / 非 Running なら None。
     pub async fn resolve_lane_address(&self, query: &str) -> Option<super::lane::LaneAddress> {
         let addr = super::lane::parse_address(query)?;
         let pool = self.lane_pool.read().await;
@@ -238,27 +143,12 @@ impl RepoState {
         Some(addr)
     }
 
-    /// 論理 lane address（`agent@<repo>[/<name>]` or bare `<repo>/<lane>`）を実 tmux
-    /// session に解決し、literal text + Enter を送る（= wake）。
-    ///
-    /// 委譲（`repo/delegation.rs`）の `delegate` / `complete` が doer / requester を起こす
-    /// 共通 helper。resolution は [`Self::resolve_lane_address`] を介す
-    /// （federation 不変条件: `address → local lane` の翻訳層だけが swappable。後で
-    /// `daemon-handle:` 接頭の remote 分岐を足すだけで federation 化できる）。
-    ///
-    /// tmux decoupling PR1: 旧 `tmux send-keys`（`send_keys_to_session`）を repo-local な
-    /// [`deliver_nudge`](super::lane::deliver_nudge) 直書きに置換。 delegation handler は
-    /// repo プロセス内で走る（`&RepoState` を持つ）ため、 PtySlot に in-process で直接届く
-    /// （Daemon-side re-nudge は `lane_nudge` proxy 経由、 同じ `deliver_nudge` sink に収束）。
-    ///
-    /// 解決できない（lane 不在 / 非 Running / PtySlot 不在）場合は `false` を返し graceful に握る
-    /// （no-lane test や実機外で panic しない / wake 取りこぼしは reconcile・pull-hook が後で拾う）。
+    /// 解決できない場合は panic せず `false`（取りこぼしは reconcile・pull-hook が後で拾う）。
     pub async fn nudge_lane(&self, addr: &str, text: &str) -> bool {
         let query = super::delegation::lane_query_for(addr);
         let Some(lane_addr) = self.resolve_lane_address(&query).await else {
             return false;
         };
-        // session=None = root（wire mailbox `agent@<lane>` を名乗るのは root、doc 39/46 P5）。
         match super::lane::deliver_nudge(&self.lane_pool, &lane_addr, None, text).await {
             Ok(()) => true,
             Err(e) => {
@@ -270,17 +160,6 @@ impl RepoState {
         }
     }
 
-    // =========================================================================
-    // ペイン状態永続化（pane_contents / SurrealDB 経由、 旧 file-backed DISC 層は退役）
-    // =========================================================================
-
-    /// pane_contents (SurrealDB) から board pane 状態を RetainedStore に boot 復元する。
-    ///
-    /// 旧 DISC 層退役 → canonical な pane_contents を直接読む。 webview 自身は
-    /// board state ask（repo-proxy 経由、旧 `/api/pp/state`）で state を読むが、 retained `show` topic を購読する経路 (MCP show 等)
-    /// のため boot で RetainedStore も埋める (旧挙動保存)。 旧 DISC restore と同じく
-    /// **main scope のみ**復元する (sub は webview が lane 切替時に board state ask で読む)。
-    /// reserved な canvas-layout row は pane ではないので除外。
     pub async fn restore_pane_contents(&self) {
         let Some(vpdb) = self.vpdb.as_ref() else {
             return;
@@ -300,15 +179,11 @@ impl RepoState {
         let mut count = 0;
         for row in &rows {
             let pane_id = row.get("pane_id").and_then(|v| v.as_str()).unwrap_or("");
-            // lane_name '' sentinel = main。 main のみ復元 (旧挙動)。
             let lane_name = row.get("lane_name").and_then(|v| v.as_str()).unwrap_or("");
             if pane_id.is_empty() || pane_id == CANVAS_LAYOUT_PANE_ID || !lane_name.is_empty() {
                 continue;
             }
-            // pane_contents は content_type(str)+content(str) で持つ → Content enum に組み直す。
-            // image_base64 は data/mime を content 1 列に畳めず board Canvas でも現状未使用
-            // (mcp.rs: image_base64 は content 空文字保存) なので markdown fallback で可
-            // (旧 DISC 層も実経路では同等の dead path)。
+            // 未知の content_type は markdown に fallback する。
             let content_str = row
                 .get("content")
                 .and_then(|v| v.as_str())
@@ -346,40 +221,13 @@ impl RepoState {
             );
         }
     }
-
-    // doc 45 段 4: `save_canvas_layout` / `load_canvas_layout` は撤去。
-    // 呼び出し元は `/api/canvas/layout` の 2 handler だけで、その route ごと落ちたため
-    // 読み手も書き手も居なくなった（doc 45 §3.1 — end-to-end で dead）。
-    // [`CANVAS_LAYOUT_PANE_ID`] 自体は残す: 過去に書かれた reserved row が db に残っており、
-    // `restore_panes` が pane 一覧から除外し続ける必要がある。
 }
 
-// --- VP-13 sub-scope E: Medium 層 route test 用 fixture ---
-
-/// Test 用の minimal RepoState builder（repo 役）。 各 field は default / None / in-memory mock で構築。
-///
-/// 旧 `daemon` 引数は 9-2 PR-1.5 で落とした — 全 call site が `None` を渡していて、`Some` を
-/// 渡す「200 path」は 1 つも無かった。daemon 役は PR-2c で `RepoState` を持たなくなった —
-/// daemon 側の fixture は `daemon/server.rs` の `build_test_daemon_state()`。
-///
-/// 用途: `crates/vantage-point/src/repo/http/` の各 handler を Axum oneshot で
-/// smoke test する際の shared fixture。 重い field (vpdb)
-/// は None で軽量化。
-///
-/// Note: `pub(crate)` のため `crates/vantage-point/src/` 内 inline `#[cfg(test)]` mod
-/// からのみ使用可。 integration test (`crates/vantage-point/tests/`) は別 crate なので
-/// 不可 (= 必要なら pub 化検討、 PR 4b cleanup philosophy に従い API surface 拡大は控えめに)。
 #[cfg(test)]
 pub(crate) async fn build_test_app_state() -> Arc<RepoState> {
     build_test_app_state_with("", None).await
 }
 
-/// `build_test_app_state` の `repo_dir` / `vpdb` を差せる版。
-///
-/// lane 作成の intent-first bracket（descriptor + lifecycle の永続、doc 44 §9.4）のように
-/// **db への書き込みが振る舞いの一部**になっている経路は、vpdb=None の fixture では
-/// 「書けたつもり」を素通りさせてしまう（= guard never-fire と同型の緑）。そこだけ
-/// 実 db（in-memory surrealkv）を差せるようにする。
 #[cfg(test)]
 pub(crate) async fn build_test_app_state_with(
     repo_dir: &str,
@@ -395,8 +243,6 @@ pub(crate) async fn build_test_app_state_with(
         repo_dir: repo_dir.to_string(),
         repo_name: String::new(),
         actor_registry: Arc::new(RwLock::new(ActorRegistry::new())),
-        file_watchers: Arc::new(tokio::sync::Mutex::new(FileWatcherManager::new())),
-        process_registry: Arc::new(tokio::sync::Mutex::new(ProcessRegistry::new())),
         topic_router: topic_router.clone(),
         vpdb,
         lane_pool: Arc::new(RwLock::new(
@@ -405,16 +251,12 @@ pub(crate) async fn build_test_app_state_with(
         system_event_tx: tokio::sync::broadcast::channel::<super::lane::SystemEvent>(64).0,
         terminal_pumps: Arc::new(RwLock::new(std::collections::HashMap::new())),
         editor_pending: Default::default(),
-        // 既定で即時 no-op fetcher を入れ、ユニットテストが実 daemon に触れないようにする。
         wire_unread_override: std::sync::Mutex::new(Some(Arc::new(|_| {
             Box::pin(async { (0, None) })
         }))),
     })
 }
 
-/// テスト用の spawn 可能な shell。 `$SHELL` があればそれを、 無ければ OS 既定
-/// (Unix: `/bin/sh`、 Windows: `cmd.exe`) を使う。 Windows には `/bin/sh` が無いので
-/// OS 分岐が必須 (pty_slot の `default_test_shell` と同方針)。
 #[cfg(test)]
 pub(crate) fn default_test_shell() -> String {
     std::env::var("SHELL").unwrap_or_else(|_| {
@@ -426,7 +268,6 @@ pub(crate) fn default_test_shell() -> String {
     })
 }
 
-/// C1 test 用の chat-mode main LaneInfo を pool に登録する（claude 不要）。
 #[cfg(test)]
 pub(crate) async fn insert_test_lane(
     state: &crate::repo::state::RepoState,
@@ -435,8 +276,6 @@ pub(crate) async fn insert_test_lane(
 ) -> crate::repo::lane::LaneAddress {
     use crate::repo::lane::{LaneAddress, LaneInfo, LaneState};
     let addr = LaneAddress::root(repo);
-    // doc 53 R1: mode の SSOT は registry（pool cache は退役）。テストも registry に書いて
-    // 読み手（root_mode 直読）と同じ経路を通す。
     crate::lane::session_registry::set_root_mode(repo, "lead", "claude", mode)
         .expect("test registry へ root mode を書けること");
     state.lane_pool.write().await.insert(LaneInfo {
@@ -463,7 +302,6 @@ mod lane_resolve_tests {
     use super::build_test_app_state;
     use crate::repo::lane::{LaneAddress, LaneInfo, LaneState};
 
-    /// 指定 lane の Running な LaneInfo を作る test helper
     fn running_lane(addr: LaneAddress, agent: &str) -> LaneInfo {
         LaneInfo {
             id: Default::default(),
@@ -483,7 +321,6 @@ mod lane_resolve_tests {
         }
     }
 
-    /// Running な lane は LaneAddress に解決される（main / sub 両方）。
     #[tokio::test]
     async fn resolve_lane_address_returns_running_lane() {
         let state = build_test_app_state().await;
@@ -508,7 +345,6 @@ mod lane_resolve_tests {
         );
     }
 
-    /// lane address として parse できない query は None。
     #[tokio::test]
     async fn resolve_lane_address_none_for_non_lane_query() {
         let state = build_test_app_state().await;
@@ -516,7 +352,6 @@ mod lane_resolve_tests {
         assert_eq!(state.resolve_lane_address("some-label").await, None);
     }
 
-    /// Dead lane は nudge 不可なので None。
     #[tokio::test]
     async fn resolve_lane_address_none_for_dead_lane() {
         let state = build_test_app_state().await;
@@ -534,8 +369,6 @@ mod lane_resolve_tests {
 mod replay_flight_tests {
     use super::{REPLAY_FLIGHT_STALE, ReplayFlights};
 
-    /// single-flight の状態遷移: 開始 → 進行中は合流（rerun 予約は 1 bit）→ 完了時に
-    /// 1 周だけ rerun → 予約が無ければ終了（entry 除去 = 次は新規 flight）。
     #[test]
     fn serializes_and_coalesces_per_session() {
         let f = ReplayFlights::default();
@@ -554,7 +387,6 @@ mod replay_flight_tests {
         assert!(!f.finish("vp/root", 2), "session 2 も合流なしで終了");
     }
 
-    /// エラー中断（abort）は rerun 予約ごと破棄する — 次の demand が新規 flight で走れる。
     #[test]
     fn abort_discards_reservation() {
         let f = ReplayFlights::default();
@@ -567,8 +399,6 @@ mod replay_flight_tests {
         );
     }
 
-    /// 残骸 entry（panic / cancel の leak）は STALE 閾値超過で奪い直す。放置すると当該 session
-    /// の demand が永久に合流扱いされ chat が二度と復元されないため、fail-open で新規に譲る。
     #[test]
     fn steals_stale_entry() {
         let f = ReplayFlights::default();

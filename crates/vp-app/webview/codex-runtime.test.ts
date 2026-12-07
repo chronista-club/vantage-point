@@ -1,4 +1,3 @@
-// mem_1CeySwxuoVc17bGLnU5Np3 — native settings remain the source of displayed mode and permissions.
 import { expect, it } from 'vitest'
 import { build } from 'esbuild'
 import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'

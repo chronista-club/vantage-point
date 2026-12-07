@@ -1,10 +1,3 @@
-//! 構造化トレースログ基盤
-//!
-//! MCP プロセスと Process プロセスの両方から同一ファイルに
-//! JSON Lines 形式でログを書き出す。
-//!
-//! ログファイル: `vp_log_dir()/debug.log` (= XDG `~/.local/state/vp/log/debug.log`)
-
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -13,41 +6,25 @@ use std::sync::{Mutex, OnceLock};
 use chrono::Utc;
 use serde::Serialize;
 
-/// トレース ID 用のグローバルカウンター
 static TRACE_COUNTER: AtomicU32 = AtomicU32::new(0);
 
-/// ログファイルハンドル（プロセスごとに1つ）
 static LOG_FILE: OnceLock<Mutex<File>> = OnceLock::new();
 
-/// 構造化ログエントリ
-///
-/// 各フィールドは JSON Lines の1行として書き出される。
 #[derive(Debug, Serialize)]
 pub struct TraceEntry {
-    /// タイムスタンプ（RFC3339 ミリ秒精度 UTC）
     pub ts: String,
-    /// プロセス種別（"mcp" or "process"）
     pub process: &'static str,
-    /// トレース ID（`t-0001` 形式）
     pub trace_id: String,
-    /// ステップ名（処理の段階を示す）
     pub step: String,
-    /// ログレベル（"DEBUG", "INFO", "WARN", "ERROR"）
     pub level: &'static str,
-    /// メッセージ本文
     pub msg: String,
-    /// 任意の付加データ
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
-    /// 経過時間（ミリ秒）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
 }
 
 impl TraceEntry {
-    /// 新しいトレースエントリを生成
-    ///
-    /// タイムスタンプは呼び出し時点の UTC 時刻で自動設定される。
     pub fn new(
         process: &'static str,
         trace_id: impl Into<String>,
@@ -67,36 +44,25 @@ impl TraceEntry {
         }
     }
 
-    /// 付加データを設定（ビルダーパターン）
     pub fn with_data(mut self, data: serde_json::Value) -> Self {
         self.data = Some(data);
         self
     }
 
-    /// 経過時間を設定（ビルダーパターン）
     pub fn with_elapsed(mut self, elapsed_ms: u64) -> Self {
         self.elapsed_ms = Some(elapsed_ms);
         self
     }
 }
 
-/// 新しいトレース ID を生成（`t-0001` 形式）
-///
-/// AtomicU32 カウンターによりスレッドセーフ。
-/// プロセス内でユニークな連番を返す。
 pub fn new_trace_id() -> String {
     let n = TRACE_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("t-{:04}", n)
 }
 
-/// ログファイルのパスを返す
-///
-/// ディレクトリが存在しない場合は自動作成する。
-/// XDG restructure: log は state zone 配下に統一。 path = `vp_log_dir()/debug.log`。
 pub fn log_file_path() -> Option<std::path::PathBuf> {
     let log_dir = crate::config::vp_log_dir();
 
-    // ディレクトリがなければ作成
     if !log_dir.exists()
         && let Err(e) = fs::create_dir_all(&log_dir)
     {
@@ -107,18 +73,10 @@ pub fn log_file_path() -> Option<std::path::PathBuf> {
     Some(log_dir.join("debug.log"))
 }
 
-/// ログファイルを早期に初期化する（プロセス起動時呼び出し用）
-///
-/// `write_trace()` 内でも遅延初期化されるが、プロセス起動直後に
-/// 呼び出すことで初期化タイミングを明示的に制御できる。
 pub fn init_log_file() {
     ensure_log_file();
 }
 
-/// ログファイルを初期化（append モード）
-///
-/// OnceLock により、プロセス内で1回だけ実行される。
-/// パス取得失敗時は None を返す。
 fn ensure_log_file() -> Option<&'static Mutex<File>> {
     let path = log_file_path()?;
     Some(LOG_FILE.get_or_init(|| {
@@ -131,11 +89,6 @@ fn ensure_log_file() -> Option<&'static Mutex<File>> {
     }))
 }
 
-/// トレースエントリを JSON 1行としてファイルに書き出す
-///
-/// 書き出し後に flush を実行し、クラッシュ時のデータ損失を最小化する。
-/// エラー時は stderr に出力するが、呼び出し元には伝播しない
-/// （ログ書き込み失敗でアプリを止めない設計）。
 pub fn write_trace(entry: &TraceEntry) {
     let Some(file_mutex) = ensure_log_file() else {
         return;

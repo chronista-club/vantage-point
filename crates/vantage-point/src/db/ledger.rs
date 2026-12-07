@@ -1,36 +1,8 @@
-//! Repo Host 帳簿の永続層 — 開発起点 / lane の並び / 見送りの記録。
-//!
-//! 3 つとも **key が `lane_id`**（address ではない）。rename 耐性のためで、lane の名前が
-//! 変わっても帳簿は追従する。`db/lane.rs` の 3 table とは key の種類が違うので分けている。
-//!
-//! | table | 帳簿 | 何を持つか | 出典 |
-//! |---|---|---|---|
-//! | `host_origin` | ① | repo ごとの開発起点ポインタ | doc 44 D4 |
-//! | `host_lane_order` | ② | sidebar の lane 並び順 | doc 44 |
-//! | `host_farewell` | ③ | 見送りの記録（いつ何を見送ったか / AskHuman の滞留） | doc 44 §7.5 / §8.5 |
-//!
-//! ⚠️ 帳簿① の `host_origin` は `active_lane`（注視）と形が同じ 1-repo-1-row だが**意味が違う**。
-//! doc 44 D5 が「注視の切替」と「起点の再指定」を分けた結果で、片方をもう片方で代用しない。
-//!
-//! ③ は「survey では復元できないもの」だけを持つ。lane を消した後に「いつ何を見送ったか」を
-//! 答えられるのはここだけ。
-//!
-//! logic 側の owner は `host/ledger.rs`（`FarewellEntry` / `FarewellKind` もそこ）。
-//! 設計は [doc 62](../../../../docs/design/62-db-module-layout.md)。
-
 use anyhow::Result;
 
 use super::VpDb;
 
 impl VpDb {
-    // =========================================================================
-    // Repo Host 帳簿①: 開発起点ポインタ (doc 44 D4)。
-    //
-    // active_lane (注視) と形は同じ 1-repo-1-row だが意味が違う (D5 が分けた
-    // 「注視の切替」と「起点の再指定」)。値が **lane_id** なのは rename 耐性のため。
-    // =========================================================================
-
-    /// 開発起点ポインタを upsert する (repo_path → lane_id)。
     pub async fn upsert_host_origin(&self, repo_path: &str, lane_id: &str) -> Result<()> {
         self.db
             .query(
@@ -51,11 +23,6 @@ impl VpDb {
         Ok(())
     }
 
-    /// 開発起点ポインタを引く。
-    ///
-    /// `None` は「未指定」= 予約名フォールバック（[`crate::host::ledger::resolve_origin_name`]）。
-    /// 指す lane が既に消えている場合も呼び出し側の解決で予約名に落ちるので、ここでは
-    /// 実在検証をしない（DB は lane の生死を知らない）。
     pub async fn get_host_origin(&self, repo_path: &str) -> Result<Option<String>> {
         let mut result = self
             .db
@@ -71,10 +38,6 @@ impl VpDb {
             .map(|s| s.to_string()))
     }
 
-    /// lane の並び順を repo 単位で**全置換**する（doc 44 D5）。
-    ///
-    /// 並び順は集合なので replace 型（`replace_lanes` と同じ考え方）。差分 upsert にすると
-    /// 「並びから外れた lane の古い ord」が残り、次に現れた時に意図しない位置に挿さる。
     pub async fn replace_lane_order(&self, repo_path: &str, order: &[String]) -> Result<()> {
         self.db
             .query("DELETE host_lane_order WHERE repo_path = $p")
@@ -100,7 +63,6 @@ impl VpDb {
         Ok(())
     }
 
-    /// lane の並び順を引く（`lane_id` → `ord`）。未指定 repo は空。
     pub async fn list_lane_order(
         &self,
         repo_path: &str,
@@ -122,7 +84,6 @@ impl VpDb {
             .collect())
     }
 
-    /// lane の並び順を repo ごと回収する（`delete_host_origin` と対、§4.6 含有=所有=寿命）。
     pub async fn delete_lane_order_for_repo(&self, repo_path: &str) -> Result<()> {
         self.db
             .query("DELETE host_lane_order WHERE repo_path = $p")
@@ -134,17 +95,6 @@ impl VpDb {
         Ok(())
     }
 
-    // =========================================================================
-    // Repo Host 帳簿③: 見送りの記録 (doc 44 §7.5 / §8.5)。
-    //
-    // 「いつ何を見送ったか」(= lane を消したので survey では復元できない) と
-    // 「AskHuman がいつから何回続いているか」(= 観測の履歴なので計算できない) の 2 つ。
-    // key は host_origin / host_lane_order と同じ **lane_id**。
-    // =========================================================================
-
-    /// DB の 1 行を [`crate::host::ledger::FarewellEntry`] に写す (壊れた行は `None`)。
-    ///
-    /// 1 行の欠損で一覧全体を落とさない (帳簿は best-effort read)。
     fn farewell_row(v: &serde_json::Value) -> Option<crate::host::ledger::FarewellEntry> {
         Some(crate::host::ledger::FarewellEntry {
             lane_id: v.get("lane_id")?.as_str()?.to_string(),
@@ -174,7 +124,6 @@ impl VpDb {
         })
     }
 
-    /// 継続中の滞留を引く (repo × lane に高々 1 行)。
     pub async fn get_open_farewell(
         &self,
         repo_path: &str,
@@ -194,7 +143,6 @@ impl VpDb {
         Ok(rows.first().and_then(Self::farewell_row))
     }
 
-    /// 帳簿に 1 行足す (滞留の起票 / 見送りの記録)。
     pub async fn create_farewell_entry(
         &self,
         repo_path: &str,
@@ -223,10 +171,6 @@ impl VpDb {
         Ok(())
     }
 
-    /// 継続中の滞留を伸ばす (連続回数と直近観測時刻の更新)。
-    ///
-    /// `lane_name` は**更新しない** — 記録時点のスナップショットなので rename で動かさない
-    /// (doc 44 §8.5)。`first_seen_at` も同じ理由で不変。
     pub async fn extend_open_farewell(
         &self,
         repo_path: &str,
@@ -252,9 +196,6 @@ impl VpDb {
         Ok(())
     }
 
-    /// 継続中の滞留を閉じる (判定が判断待ちから外れた / lane を見送った)。
-    ///
-    /// 行は消さない — 「いつからいつまで判断待ちだったか」は履歴として残す。
     pub async fn close_open_farewell(&self, repo_path: &str, lane_id: &str) -> Result<()> {
         self.db
             .query(
@@ -270,7 +211,6 @@ impl VpDb {
         Ok(())
     }
 
-    /// 継続中の滞留を repo 単位で列挙する (`vp lane cleanup` の滞留表示)。
     pub async fn list_open_farewells(
         &self,
         repo_path: &str,
@@ -285,7 +225,6 @@ impl VpDb {
         Ok(rows.iter().filter_map(Self::farewell_row).collect())
     }
 
-    /// 帳簿を新しい順に読む (`vp lane history`)。`limit` 0 は無制限。
     pub async fn list_farewell_entries(
         &self,
         repo_path: &str,
@@ -306,7 +245,6 @@ impl VpDb {
         Ok(entries)
     }
 
-    /// 見送りの記録を repo ごと回収する (`delete_host_origin` と対、§4.6 含有=所有=寿命)。
     pub async fn delete_farewell_entries_for_repo(&self, repo_path: &str) -> Result<()> {
         self.db
             .query("DELETE host_farewell WHERE repo_path = $p")
@@ -318,7 +256,6 @@ impl VpDb {
         Ok(())
     }
 
-    /// 開発起点ポインタを削除する (repo remove 時の回収、`delete_active_lane` と対)。
     pub async fn delete_host_origin(&self, repo_path: &str) -> Result<()> {
         self.db
             .query("DELETE FROM host_origin WHERE repo_path = $path")
@@ -335,16 +272,10 @@ impl VpDb {
 mod tests {
     use crate::db::make_test_db;
 
-    /// doc 44 D4: 開発起点ポインタの round-trip（upsert → get → 上書き → 削除）。
-    ///
-    /// **削除まで見る**のは、`remove_repo` が repo namespace を倒す時にこの行を
-    /// 回収する契約だから（§4.6 含有=所有=寿命）。残ると同 path で再登録した時に旧 lane の
-    /// UUID を指す孤児ポインタが復活し、起点が `Dangling` に落ちる。
     #[tokio::test]
     async fn test_host_origin_round_trip() {
         let db = make_test_db().await;
 
-        // 未設定は None = 予約名フォールバック（`ledger::resolve_origin_name` が受ける形）
         assert!(db.get_host_origin("/repos/vp").await.unwrap().is_none());
 
         db.upsert_host_origin("/repos/vp", "id-alpha")
@@ -355,7 +286,6 @@ mod tests {
             Some("id-alpha")
         );
 
-        // repo ごとに独立（1 repo 1 ポインタ）
         db.upsert_host_origin("/repos/nexus", "id-beta")
             .await
             .unwrap();
@@ -365,7 +295,6 @@ mod tests {
             "他 repo の指定に引きずられない"
         );
 
-        // 起点の移動は行の上書き（増えない）
         db.upsert_host_origin("/repos/vp", "id-gamma")
             .await
             .unwrap();
@@ -375,7 +304,6 @@ mod tests {
             "UNIQUE index により上書きされる"
         );
 
-        // repo 回収でポインタも消える
         db.delete_host_origin("/repos/vp").await.unwrap();
         assert!(db.get_host_origin("/repos/vp").await.unwrap().is_none());
         assert_eq!(

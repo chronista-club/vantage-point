@@ -4,7 +4,6 @@ import { orderBetween } from './model'
 import { AtlasPicker } from './AtlasPicker'
 import type { ActionAtlas } from '../../generated/ActionAtlas'
 
-// App-wide draft. Project selection and sidebar mounting never choose its destination.
 const [draft, setDraft] = createSignal('')
 const [selectedAtlas, setSelectedAtlas] = createSignal('')
 
@@ -32,7 +31,6 @@ export function Capture(props: { atlases: ActionAtlas[]; scope: string; settings
       id, client_id: id, text: draft(), atlas_id: destination()!.id,
       kind: null, bucket: 'ideas', order: orderBetween(last?.order ?? null, null),
     }])
-    // The submitted row remains visible until the daemon returns its native receipt.
     setDraft('')
   }
   return <div class="vp-act-capture">

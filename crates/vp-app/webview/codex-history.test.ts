@@ -1,9 +1,7 @@
-// mem_1Cex9hm7knkwwNWrjqTEBu — Codex の履歴と送信が交差する表示契約。
 import { describe, expect, it } from 'vitest'
 import { beginSubmission, emptyChatState, foldInto } from './chat-model'
 import type { ConversationEvent } from './console'
 
-// 新しい wire の入力を JSON として与え、型生成より先に実際の表示の失敗を確認する。
 function snapshot(events: ConversationEvent[], ids: string[] = [], active = false): ConversationEvent {
   return JSON.parse(JSON.stringify({
     kind: 'codex_history', thread_id: 'codex-thread', events,

@@ -1,11 +1,3 @@
-//! `vp events` — event log（agent の episodic memory、rebuild Epic L2 / doc 27 §5-3）
-//!
-//! - `vp events [--since N] [--limit N] [--json]` — log を since cursor 以降で表示（古い順）
-//! - `vp events emit --kind K [--source S] [--data JSON]` — event を 1 件 push
-//!
-//! agent（Claude）は見た最大 seq を記録し、次回 `--since <それ>` で「前回の action から今までに
-//! 何が起きたか」だけを取る → 行動間 blind の解消。Daemon :32000 の "events" channel に直結する。
-
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 
@@ -44,14 +36,12 @@ pub enum EventsAction {
     },
 }
 
-/// `vp events` を実行する。
 pub async fn run(args: EventsArgs) -> Result<()> {
     let client = DaemonClient::connect(crate::cli::daemon_port(), 3)
         .await
         .map_err(|e| anyhow::anyhow!("daemon 接続失敗: {} (= `vp daemon start` で起動済か?)", e))?;
 
     match args.action {
-        // emit: event を 1 件 push。
         Some(EventsAction::Emit { kind, source, data }) => {
             let data_val = match data {
                 Some(s) => serde_json::from_str(&s)
@@ -63,7 +53,6 @@ pub async fn run(args: EventsArgs) -> Result<()> {
                 .await?;
             println!("📌 event emitted (seq={}, kind={})", seq, kind);
         }
-        // query（無指定）: since cursor 以降を古い順に表示。
         None => {
             let events = client.events_query(args.since, args.limit).await?;
             if args.json {

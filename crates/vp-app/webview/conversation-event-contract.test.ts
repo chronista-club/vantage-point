@@ -1,24 +1,11 @@
-/**
- * ConversationEvent の Rust ↔ TS 契約 test（棚卸し 項目 8 / 8-1）。
- *
- * fixture は Rust が実際に serialize した送信形（`src/generated/ConversationEventFixtures.ts` = 共有
- * package の re-export。再生成は agent-chat で `cargo test -p agent-chat-protocol --test fixtures`。
- * VP の `tests/conversation_event_fixtures.rs` は型の同一性 1 本だけ）。型検査（`satisfies`）は
- * tsc が担うので、ここでは
- *   1. kind の網羅（TS union の kind 集合 = fixture の kind 集合）
- *   2. 実行時 shape（kind ごとの必須 field と型）を any / 型断言を経由せずに検査
- *   3. 代表列（replay → live）が chat-model の foldInto で状態になる
- * を固定する。
- */
 import { describe, expect, it } from 'vitest'
-import { CONVERSATION_EVENT_FIXTURES } from './src/generated/ConversationEventFixtures'
+import { CONVERSATION_EVENT_FIXTURES } from '@chronista-club/agent-chat/fixtures'
 import type { EngineConversationEvent } from './console'
 import { emptyChatState, foldInto } from './chat-model'
 import { TURN_CLOSING_KINDS } from './session-now-bridge'
 
 type Kind = EngineConversationEvent['kind']
 
-/** TS union の kind 一覧。union に variant を足したら **ここにも足す**（fixture の網羅 assert が落ちる）。 */
 const ENGINE_KINDS = [
   'codex_permission_state', 'codex_permission_applied', 'codex_requests', 'codex_response',
   'notice', 'mcp_status', 'permission_cancelled', 'permission_mode',
@@ -47,12 +34,10 @@ const ENGINE_KINDS = [
   'permission_request',
 ] as const satisfies readonly Kind[]
 
-// union 側に ENGINE_KINDS に無い kind があれば型 error（網羅の逆向き）。
 type Missing = Exclude<Kind, (typeof ENGINE_KINDS)[number]>
 const _missing: Missing extends never ? true : never = true
 void _missing
 
-/** kind ごとの必須 field とその typeof。optional（Rust `skip_serializing_if`）は載せない。 */
 const REQUIRED: Record<Kind, Record<string, 'string' | 'boolean' | 'number' | 'object' | 'array' | 'null'>> = {
   codex_permission_state: { conversation_key: 'string', selected: 'string', effective: 'null', error: 'null' },
   codex_permission_applied: { mode: 'string' },
@@ -151,7 +136,6 @@ describe('ConversationEvent contract (Rust fixture ↔ TS mirror)', () => {
       F.turn_completed_full,
     ]
     for (const ev of seq) foldInto(s, ev)
-    // 状態の細部は chat-model の test が固定する。ここでは「全 variant が例外なく畳める」ことだけ。
     for (const [, ev] of fixtures) foldInto(emptyChatState(), ev)
     expect(s).toBeTruthy()
   })

@@ -1,5 +1,3 @@
-//! 設定からの read-only 手動確認。適用・再起動は既存 update flow だけが行う。
-//! 既存 daemon update API を利用し、GitHub 認証や配布元を GUI に複製しない。
 use crate::generated::sidebar_ipc::UpdateCheckResult;
 
 #[derive(serde::Deserialize)]

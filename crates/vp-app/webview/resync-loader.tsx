@@ -1,27 +1,9 @@
-/**
- * ResyncLoader — gui 会話の「再同期・復帰中」を画面隅で知らせるコーナーローディング。
- *
- * trigger: active lane の transcript replay（attach / reconnect / demand 再発火で engine が
- * 過去会話を冪等再送する `replay_start`→`replay_end` の window、chatview.ts の `replaying`）。
- * その間だけ右下にインク状の blob アニメを出す（Switch/Splatoon の画面隅ローディングの質感を、
- * アセット流用なしで VP の accent color で再現）。
- *
- * 実装方針:
- * - 描画は ThreeJS（WebGL）。fullscreen quad の fragment shader で metaball を閾値化した
- *   ink-blob を描き、`uTime` uniform で swirl させる。
- * - 出入りは anime.js（v4、named export）。opacity + scale を elastic で pop-in / quad で pop-out。
- * - RAF は可視中のみ回す（imperative な描画ループと SolidJS reactive の接続は「canvas は一度だけ
- *   生成し、start/stop だけを signal で駆動」が定石。毎回 re-mount すると WebGL context 生成が重い）。
- * - `prefers-reduced-motion` 時は WebGL を張らず、CSS の緩い opacity pulse に fallback。
- */
-
 import * as THREE from 'three'
 import { animate } from 'animejs'
 import { onSettled, onCleanup, createEffect, createSignal } from 'solid-js'
 import { render } from '@solidjs/web'
 import { activeLaneReplaying } from './chatview'
 
-/** canvas の論理サイズ（px）。DPR は renderer 側で掛ける。 */
 const SIZE = 50
 
 const VERT = /* glsl */ `
@@ -32,8 +14,6 @@ const VERT = /* glsl */ `
   }
 `
 
-// 六角形ローダー: hexagon SDF（iq 由来）で輪郭リングを描き、外周を回るコメット状の
-// ハイライトで loading の回転を表す。内側は淡くグロー。accent color で着彩し canvas 端は溶かす。
 const FRAG = /* glsl */ `
   precision mediump float;
   varying vec2 vUv;
@@ -78,15 +58,7 @@ const FRAG = /* glsl */ `
   }
 `
 
-/**
- * アクティブ theme の accent（creoui `--color-brand-primary`）を THREE.Color にする。
- *
- * `--color-brand-primary` は theme ごとに **oklch** で宣言される。probe 要素の `color` に `var()`
- * 経由で当てて computed `color` を読むと、WebKit では `oklab(...)` に解決され THREE.Color は
- * これをパースできない（白のまま無反応）。そこで **canvas 2d の fillStyle → 1px 描画 → ピクセル
- * rgb 読み** でブラウザに rgb 正規化させる。canvas が解決色を解せない場合は先に敷いた青が残るので、
- * いずれにせよ安全に着色される（最悪 = VP 既定青、最良 = 現 theme の brand primary）。
- */
+/** accent を THREE.Color にする。oklch の var を computed color で読むと WebKit は oklab() を返し THREE.Color が解せないため、canvas 2d の 1px 描画で rgb に正規化させる。 */
 function readAccent(host: HTMLElement): THREE.Color {
   const fallback = '#3b82f6'
   try {
@@ -99,8 +71,8 @@ function readAccent(host: HTMLElement): THREE.Color {
 
     const ctx = document.createElement('canvas').getContext('2d')
     if (!ctx) return new THREE.Color(fallback)
-    ctx.fillStyle = fallback // 未対応 color string でも fillStyle が無視され青が残る保険
-    ctx.fillStyle = resolved // 解せれば上書き（oklab/rgb どちらも WebKit は canvas で受ける）
+    ctx.fillStyle = fallback // 未対応の color string は fillStyle に無視されるので、先に fallback を入れておく
+    ctx.fillStyle = resolved
     ctx.fillRect(0, 0, 1, 1)
     const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data
     return new THREE.Color(r / 255, g / 255, b / 255)
@@ -121,8 +93,7 @@ export function ResyncLoader() {
   let material: THREE.ShaderMaterial | null = null
 
   const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
-  // WebGL が実際に初期化できたか（reduced or 失敗 = CSS pulse fallback）。ref は render 時点で
-  // 未代入なので classList で直接 `!canvasEl` を読むと恒久 no-webgl になる罠を避け、signal で確定。
+  // ref は render 時点で未代入なので classList で `!canvasEl` を読むと恒久 no-webgl になる — signal で確定させる。
   const [webglOk, setWebglOk] = createSignal(false)
 
   const loop = (now: number) => {
@@ -166,7 +137,7 @@ export function ResyncLoader() {
       ease: 'inQuad',
       onComplete: () => {
         wrapEl.style.visibility = 'hidden'
-        stopLoop() // 非可視の間は RAF を止め、WebGL を遊ばせない
+        stopLoop()
       },
     })
   }
@@ -174,7 +145,7 @@ export function ResyncLoader() {
   onSettled(() => {
     wrapEl.style.opacity = '0'
     wrapEl.style.visibility = 'hidden'
-    if (reduced) return // WebGL は張らず CSS pulse に委ねる
+    if (reduced) return
 
     try {
       renderer = new THREE.WebGLRenderer({ canvas: canvasEl, alpha: true, antialias: true })
@@ -194,14 +165,12 @@ export function ResyncLoader() {
         fragmentShader: FRAG,
       })
       scene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material))
-      setWebglOk(true) // canvas を表示（no-webgl を外す）
+      setWebglOk(true)
     } catch {
-      // WebGL 生成失敗（context 枯渇等）は CSS pulse fallback に degrade。
       renderer = null
     }
   })
 
-  // active lane の replaying に追従して出入り。単一 signal 駆動なので canvas は再生成されない。
   createEffect(activeLaneReplaying, active => { if (active) show(); else hide() })
 
   onCleanup(() => {
@@ -219,7 +188,6 @@ export function ResyncLoader() {
   )
 }
 
-/** body 直下に host を作って ResyncLoader を mount する（entry.tsx から呼ぶ）。 */
 export function mountResyncLoader(): void {
   const host = document.createElement('div')
   host.id = 'vp-resync-host'
@@ -227,7 +195,6 @@ export function mountResyncLoader(): void {
   render(() => <ResyncLoader />, host)
 }
 
-/** entry.tsx から head 注入する CSS。 */
 export const RESYNC_LOADER_CSS = /* css */ `
 .vp-resync {
   position: fixed; right: 20px; top: 56px; z-index: 9990;

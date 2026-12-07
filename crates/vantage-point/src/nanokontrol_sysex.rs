@@ -1,31 +1,15 @@
-//! KORG nanoKONTROL2 SysEx プロトコル実装（KORG MIDI Implementation Rev 1.00 準拠）。
-//!
-//! ## 責務分離
-//! - data / calculations:
-//!   - 7-bit ⇄ 8-bit 変換（NOTE 1 & 2: 339 bytes = `7*48+3` ⇄ 388 MIDI bytes = `8*48+4`）
-//!   - Universal Device Inquiry / Current Scene Data Dump / Scene Write Request / ACK・NAK の生成と解析
-//!   - Current Scene Data Dump の総バイト長は 402 bytes（7 byte ヘッダ + 6 byte `[7F, 7F, 02, 03, 05, 40]`
-//!     + 388 byte packed data + 1 byte EOX `F7`、`0x03<<7 | 0x05 = 389 = 1(Func=40) + 388(data)`）
-//! - actions:
-//!   - [`SysexTransport`] 経由の送受信（本番は `vp-daemon` の LNX lease 仮想ポートのみ。物理ポートは一切開かない）
-//!   - 書き換え前の生 SysEx バックアップ保存（`vp_state_dir()/backup/nanokontrol2-scene-<stamp>.syx`）
-
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-/// Unpacked Scene Parameter 総バイト数（TABLE 1: 0..=338）。
 pub const SCENE_UNPACKED_LEN: usize = 339;
 
-/// Packed 7-bit MIDI データ長（NOTE 1: `8 * 48 + (3 + 1) = 388`）。
 pub const SCENE_PACKED_LEN: usize = 388;
 
-/// Current Scene Data Dump SysEx フレーム長（13 prefix + 388 packed + 1 EOX = 402 bytes）。
 pub const SCENE_DUMP_SYSEX_LEN: usize = 402;
 
-/// Universal Device Inquiry Request（任意チャンネル `0x7F`）。
 pub const UNIVERSAL_DEVICE_INQUIRY: [u8; 6] = [0xF0, 0x7E, 0x7F, 0x06, 0x01, 0xF7];
 
 const KORG_ID: u8 = 0x42;
@@ -33,7 +17,6 @@ const NANOKONTROL2_PROJECT: [u8; 4] = [0x00, 0x01, 0x13, 0x00];
 const INQUIRY_TIMEOUT: Duration = Duration::from_millis(500);
 const SYSEX_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// nanoKONTROL2 の LED Mode（TABLE 1 offset 2）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LedMode {
@@ -75,20 +58,15 @@ impl LedMode {
     }
 }
 
-/// nanoKONTROL2 の Common Parameters（TABLE 1 offset 0..=2）要約。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SceneStatus {
-    /// Global MIDI Channel（0-based `0..=15`、機材表記は +1 の 1..=16）。
     pub global_channel: u8,
-    /// Control Mode（0 = CC Mode）。
     pub control_mode: u8,
-    /// LED Mode（`internal` / `external` / 未知値なら生数値）。
     pub led_mode: String,
     pub led_mode_raw: u8,
     pub raw_sysex_len: usize,
 }
 
-/// `led-mode` 書き換え結果。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LedModeResult {
     pub changed: bool,
@@ -99,7 +77,6 @@ pub struct LedModeResult {
     pub message: String,
 }
 
-/// KORG Packet Communication（Command `0x5F`）の応答。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PacketReply {
     DataLoadCompleted,
@@ -108,13 +85,6 @@ pub enum PacketReply {
     WriteError,
 }
 
-// ─── calculations（純粋）──────────────────────────────────
-
-/// KORG NOTE 2 の 8-bit → 7-bit パック変換。
-///
-/// 7 バイトごとに先頭 MSB バイト（bit 0 = `7n+0` の b7 〜 bit 6 = `7n+6` の b7、bit 7 = 0）を置き、
-/// 後続に各バイトの下位 7 bit を並べる。端数 `r` バイト（339 バイトなら `r = 3`）は
-/// 先頭 MSB バイト（bit `0..r` に各 b7）+ `r` バイト = `r + 1` バイトになる。
 pub fn pack_korg_7bit(unpacked: &[u8]) -> Vec<u8> {
     let full_sets = unpacked.len() / 7;
     let rem = unpacked.len() % 7;
@@ -135,7 +105,6 @@ pub fn pack_korg_7bit(unpacked: &[u8]) -> Vec<u8> {
     out
 }
 
-/// KORG NOTE 2 の 7-bit → 8-bit アンパック変換。
 pub fn unpack_korg_7bit(packed: &[u8], expected_unpacked_len: usize) -> Result<Vec<u8>> {
     let full_sets = expected_unpacked_len / 7;
     let rem = expected_unpacked_len % 7;
@@ -165,10 +134,7 @@ pub fn unpack_korg_7bit(packed: &[u8], expected_unpacked_len: usize) -> Result<V
     Ok(out)
 }
 
-/// Device Inquiry Reply（1-2）または Search Device Reply（1-4）から nanoKONTROL2 の Global MIDI Channel (`0..=15`) を抽出する。
 pub fn parse_device_inquiry_reply(bytes: &[u8]) -> Option<u8> {
-    // 1-2 Universal Device Inquiry Reply (15 bytes):
-    // F0 7E 0g 06 02 42 13 01 00 00 xx xx xx xx F7
     if bytes.len() == 15
         && bytes[0] == 0xF0
         && bytes[1] == 0x7E
@@ -180,8 +146,6 @@ pub fn parse_device_inquiry_reply(bytes: &[u8]) -> Option<u8> {
     {
         return Some(bytes[2]);
     }
-    // 1-4 Search Device Reply (15 bytes):
-    // F0 42 50 01 0g dd 13 01 00 00 xx xx xx xx F7
     if bytes.len() == 15
         && bytes[0..4] == [0xF0, 0x42, 0x50, 0x01]
         && bytes[4] < 0x10
@@ -205,7 +169,6 @@ fn header(global_ch: u8) -> [u8; 7] {
     ]
 }
 
-/// (1) Current Scene Data Dump Request: `F0 42 4g 00 01 13 00 1F 10 00 F7`
 pub fn scene_dump_request(global_ch: u8) -> Vec<u8> {
     let mut msg = Vec::with_capacity(11);
     msg.extend_from_slice(&header(global_ch));
@@ -213,7 +176,6 @@ pub fn scene_dump_request(global_ch: u8) -> Vec<u8> {
     msg
 }
 
-/// (2) Scene Write Request: `F0 42 4g 00 01 13 00 1F 11 00 F7`
 pub fn scene_write_request(global_ch: u8) -> Vec<u8> {
     let mut msg = Vec::with_capacity(11);
     msg.extend_from_slice(&header(global_ch));
@@ -221,14 +183,11 @@ pub fn scene_write_request(global_ch: u8) -> Vec<u8> {
     msg
 }
 
-/// (5) Current Scene Data Dump（402 bytes）を生成する。
 pub fn build_scene_dump(global_ch: u8, unpacked: &[u8; SCENE_UNPACKED_LEN]) -> Vec<u8> {
     let packed = pack_korg_7bit(unpacked);
     debug_assert_eq!(packed.len(), SCENE_PACKED_LEN);
     let mut msg = Vec::with_capacity(SCENE_DUMP_SYSEX_LEN);
     msg.extend_from_slice(&header(global_ch));
-    // 7F (Variable Data Dump), 7F (Over 0x7F Data), 02 (2Bytes structure),
-    // 03 05 (Num of Data = 1 + 388 = 389 = 0b11_0000101), 40 (Current Scene Data Dump)
     msg.extend_from_slice(&[0x7F, 0x7F, 0x02, 0x03, 0x05, 0x40]);
     msg.extend_from_slice(&packed);
     msg.push(0xF7);
@@ -236,7 +195,6 @@ pub fn build_scene_dump(global_ch: u8, unpacked: &[u8; SCENE_UNPACKED_LEN]) -> V
     msg
 }
 
-/// (5) Current Scene Data Dump（402 bytes）を検証し 339 バイトへアンパックする。
 pub fn parse_scene_dump(global_ch: u8, bytes: &[u8]) -> Result<[u8; SCENE_UNPACKED_LEN]> {
     if bytes.len() != SCENE_DUMP_SYSEX_LEN {
         bail!(
@@ -259,7 +217,6 @@ pub fn parse_scene_dump(global_ch: u8, bytes: &[u8]) -> Result<[u8; SCENE_UNPACK
     Ok(arr)
 }
 
-/// (6)〜(9) Packet Communication ACK / NAK（11 bytes）を解析する。
 pub fn parse_packet_reply(global_ch: u8, bytes: &[u8]) -> Option<PacketReply> {
     if bytes.len() != 11 {
         return None;
@@ -277,7 +234,6 @@ pub fn parse_packet_reply(global_ch: u8, bytes: &[u8]) -> Option<PacketReply> {
     }
 }
 
-/// 339 バイトの scene から LED Mode の 1 バイトだけ差し替える（他の 338 バイトは完全保持）。
 pub fn patch_led_mode(
     scene: &[u8; SCENE_UNPACKED_LEN],
     target: LedMode,
@@ -293,16 +249,12 @@ fn led_mode_label(raw: u8) -> String {
         .unwrap_or_else(|| format!("unknown({raw})"))
 }
 
-// ─── actions（抽象トランスポート経由の SysEx 対話）──────────
-
-/// nanoKONTROL2 との SysEx 送受信トランスポート（本番 = LNX lease 仮想ポート、テスト = モック）。
 #[async_trait::async_trait]
 pub trait SysexTransport: Send + Sync {
     async fn send(&self, bytes: &[u8]) -> Result<()>;
     async fn recv(&mut self, timeout: Duration) -> Option<Vec<u8>>;
 }
 
-/// Universal Device Inquiry で Global MIDI Channel (`0..=15`) を自動検出する。応答が無ければ `0` (Ch1)。
 pub async fn detect_global_channel(transport: &mut dyn SysexTransport) -> Result<u8> {
     transport
         .send(&UNIVERSAL_DEVICE_INQUIRY)
@@ -326,7 +278,6 @@ pub async fn detect_global_channel(transport: &mut dyn SysexTransport) -> Result
     Ok(0)
 }
 
-/// Current Scene Data Dump Request を送り、応答の生 SysEx とアンパック済み 339 バイトを返す。
 pub async fn read_current_scene(
     transport: &mut dyn SysexTransport,
     global_ch: u8,
@@ -403,7 +354,6 @@ fn save_scene_backup(backup_dir: &Path, raw_sysex: &[u8]) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// nanoKONTROL2 の現在の Scene 状態（Global Ch / Control Mode / LED Mode）を読み出す。
 pub async fn read_scene_status(transport: &mut dyn SysexTransport) -> Result<SceneStatus> {
     let global_ch = detect_global_channel(transport).await?;
     let (raw, unpacked) = read_current_scene(transport, global_ch).await?;
@@ -416,7 +366,6 @@ pub async fn read_scene_status(transport: &mut dyn SysexTransport) -> Result<Sce
     })
 }
 
-/// nanoKONTROL2 の LED Mode を安全に書き換える（バックアップ → 同値スキップ → 1 バイト改変 → Dump + ACK → Write + ACK → Readback 検証）。
 pub async fn set_led_mode(
     transport: &mut dyn SysexTransport,
     target: LedMode,
@@ -502,32 +451,25 @@ mod tests {
 
     #[test]
     fn korg_7bit_pack_unpack_matches_note2_bit_layout_and_roundtrips_339_bytes() {
-        // NOTE 2 の 1 セット（7 bytes → 8 MIDI bytes）のビット位置を直接検証
         let one_set = [0x80u8, 0x01, 0xFF, 0x7F, 0x81, 0x00, 0xFE];
         let packed = pack_korg_7bit(&one_set);
         assert_eq!(packed.len(), 8);
-        // bit 0 = b7(0)=1, bit 1 = b7(1)=0, bit 2 = b7(2)=1, bit 3 = b7(3)=0,
-        // bit 4 = b7(4)=1, bit 5 = b7(5)=0, bit 6 = b7(6)=1 → 0b0101_0101 = 0x55
         assert_eq!(packed[0], 0b0101_0101);
         assert_eq!(&packed[1..], &[0x00, 0x01, 0x7F, 0x7F, 0x01, 0x00, 0x7E]);
         assert_eq!(unpack_korg_7bit(&packed, 7).unwrap(), one_set);
 
-        // 端数 3 バイト（indices 336, 337, 338）のビット位置検証
         let trailing = [0x80u8, 0x02, 0xC3];
         let packed_rem = pack_korg_7bit(&trailing);
         assert_eq!(packed_rem.len(), 4);
-        // bit 0 = 1 (0x80), bit 1 = 0 (0x02), bit 2 = 1 (0xC3) → 0b0000_0101 = 0x05
         assert_eq!(packed_rem[0], 0b0000_0101);
         assert_eq!(&packed_rem[1..], &[0x00, 0x02, 0x43]);
         assert_eq!(unpack_korg_7bit(&packed_rem, 3).unwrap(), trailing);
 
-        // 339 bytes ⇄ 388 bytes の複数パターン roundtrip property テスト
         for seed in 0u8..=32 {
             let mut scene = [0u8; SCENE_UNPACKED_LEN];
             for (i, slot) in scene.iter_mut().enumerate() {
                 *slot = ((i as u16 * 37 + seed as u16 * 13) & 0xFF) as u8;
             }
-            // Custom DAW Assign (318..=322) の 255 や末尾バイトの MSB=1 も確実に通る
             scene[318] = 255;
             scene[336] = 0x80 | seed;
             scene[337] = 0x7F;
@@ -547,9 +489,9 @@ mod tests {
         for (i, b) in scene.iter_mut().enumerate() {
             *b = (i % 251) as u8;
         }
-        scene[0] = 3; // Global Ch 4
-        scene[1] = 0; // CC Mode
-        scene[2] = 0; // Internal
+        scene[0] = 3;
+        scene[1] = 0;
+        scene[2] = 0;
 
         let dump = build_scene_dump(3, &scene);
         assert_eq!(dump.len(), SCENE_DUMP_SYSEX_LEN);
@@ -564,7 +506,6 @@ mod tests {
         let parsed = parse_scene_dump(3, &dump).unwrap();
         assert_eq!(parsed, scene);
 
-        // LED Mode の 1 バイトだけ差し替え、他の 338 バイトは 1 ビットも変わらない
         let patched = patch_led_mode(&parsed, LedMode::External);
         assert_eq!(patched[2], 1);
         for i in 0..SCENE_UNPACKED_LEN {
@@ -630,7 +571,7 @@ mod tests {
                 *b = (i % 120) as u8;
             }
             scene[0] = global_ch;
-            scene[1] = 0; // CC Mode
+            scene[1] = 0;
             scene[2] = initial_led_mode;
             let (tx_to_host, rx_from_device) = mpsc::unbounded_channel();
             Self {
@@ -729,11 +670,9 @@ mod tests {
         assert_eq!(res.current, "external");
         assert_eq!(*mock.writes.lock().unwrap(), 1);
 
-        // バックアップファイルが元の生 SysEx (402 bytes) と完全一致する
         let backup_bytes = std::fs::read(&res.backup_path).unwrap();
         assert_eq!(backup_bytes, build_scene_dump(2, &original));
 
-        // 変更後のシーンは data[2] だけ 1 に変わり、他 338 バイトは不変
         let updated = *mock.scene.lock().unwrap();
         assert_eq!(updated[2], 1);
         for i in 0..SCENE_UNPACKED_LEN {
@@ -742,7 +681,6 @@ mod tests {
             }
         }
 
-        // 既に external なら Flash 書き込みをスキップする（writes は増えない）
         let skipped = set_led_mode(&mut mock, LedMode::External, dir.path())
             .await
             .expect("idempotent skip");

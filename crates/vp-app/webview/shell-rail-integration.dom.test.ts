@@ -1,11 +1,4 @@
 import { testPath } from './test-utils/paths'
-/**
- * 左 edge = Rail + peek の結線（doc 87 §8 slice 1、task mem_1ChNmWC2c12iRHNmGTtgHZ）。
- *
- * Shell を丸ごと mount し、route（選択の SSOT）・peek の開閉（form）・設定 Scene・
- * slim の repo badge 列が 1 本の筋で動くことを確かめる。個々の純関数は
- * `src/sidebar/route.test.ts`、Rail の DOM 契約は `src/sidebar/ShellRail.dom.test.ts`。
- */
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { build } from "esbuild";
 import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'
@@ -201,7 +194,7 @@ describe("設定 Scene（doc 87 §3）", () => {
 		clickDom(item);
 		const first = count();
 		expect(first).toBeGreaterThan(0);
-		clickDom(item); // route は同じ（signal は変わらない）
+		clickDom(item);
 		expect(count()).toBeGreaterThan(first);
 	});
 
@@ -256,7 +249,6 @@ describe("slim（peek を畳む）", () => {
 		expect(badges.map((b) => b.getAttribute("title"))).toEqual(["alpha", "boot", "closing"]);
 		expect(badges.map((b) => b.textContent)).toEqual(["A", "B", "C"]);
 
-		// 全件停止中なら badge は 0 件になる
 		callDom(win, () =>
 			win.setProcesses([
 				{ path: "/paused", name: "paused", state: "stopped", expanded: false },
@@ -318,14 +310,13 @@ describe("Lanes rail の用事 dot", () => {
 });
 
 describe("directive が rail に追随する", () => {
-	// ⚠️ 実際の打鍵と同じく body から撃つ — window の capture 段（mode の handler）と document の
-	// bubble 段（SettingsPanel の Esc）の**両方**を通る。window に直接撃つと後者を踏めない。
+	// body から撃つ — window の capture 段と document の bubble 段（SettingsPanel の Esc）の両方を通すため。
 	const key = (win: Probe, k: string) =>
 		dispatchDom(win.document.body, new win.KeyboardEvent("keydown", { key: k, bubbles: true }));
 
 	it("`b`（ACTIONS capture）は Actions の peek を開き、取り消すと元の rail と形に戻る", () => {
 		const win = fixture();
-		click(win, "lanes"); // slim にしておく
+		click(win, "lanes");
 		callDom(win, () => win.runCaptureMode());
 		expect(current(win)).toBe("actions");
 		expect(shown(win)).toEqual(["actions"]);
@@ -352,7 +343,6 @@ describe("directive が rail に追随する", () => {
 		expect(q(win, ".vp-settings-panel")).toBeNull();
 		key(win, "Escape");
 		expect(current(win)).toBe("settings");
-		// ⚠️ 取り消しの Esc は capture mode が消費する — 戻した設定を同じ Esc で閉じない
 		expect(q(win, "#host .vp-settings-panel")).not.toBeNull();
 	});
 
@@ -387,7 +377,6 @@ describe("directive が rail に追随する", () => {
 	it("capture 中に ACTIONS の入力欄へ打ち始めたら、Actions に留まる（打っている面を奪わない）", () => {
 		const win = fixture();
 		callDom(win, () => win.runCaptureMode());
-		// happy-dom の要素と event で揃える（q() は DOM 型に寄せて返すので、ここは素の querySelector）
 		const memo = win.document.querySelector('[data-peek="actions"] textarea')!;
 		dispatchDom(memo, new win.KeyboardEvent("keydown", { key: "x", bubbles: true }));
 		expect(current(win)).toBe("actions");

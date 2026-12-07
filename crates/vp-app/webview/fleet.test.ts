@@ -1,8 +1,3 @@
-/**
-* fleet — mapping registry（純 calculation）の検証。
-* wire 形（midistage-profiles の serde tag 形式）→ FleetOp の写像を固定する。
-*/
-
 import { describe, expect, it } from "vitest";
 import { computeFeedback, deviceOf, mapControl, mapScriptAction } from "./fleet";
 
@@ -67,7 +62,7 @@ describe("mapControl — 防御", () => {
 	it("未知 device / 未知 type / 値欠落は null", () => {
 		expect(mapControl("KeyStage", { type: "knob", index: 0, value: 0.5 })).toBeNull();
 		expect(mapControl("Roto", { type: "mystery", index: 0 })).toBeNull();
-		expect(mapControl("Roto", { type: "knob", index: 0 })).toBeNull(); // value 欠落
+		expect(mapControl("Roto", { type: "knob", index: 0 })).toBeNull();
 	});
 
 	it("範囲外の値は clamp（wire の壊れた値で場を汚さない）", () => {
@@ -85,26 +80,19 @@ describe("mapControl — 防御", () => {
 
 describe("computeFeedback — 場 → 機材の投影（LE-19 フィードバック方向）", () => {
 	const base = {
-		memberOrder: ["a", "b"] as const,
-		shares: { a: 0.55, b: 0.45 },
 		transitionT: null,
 		filledSlots: new Set<number>(),
 		touched: new Set<string>(),
 	};
 
-	it("knobs = structure 順の member share、pads は 8 slot 全部の占有状態", () => {
+	it("pads は 8 slot 全部の占有状態（knob は機材へ投影しない）", () => {
 		const fb = computeFeedback({ ...base, filledSlots: new Set([0, 3]) });
-		expect(fb.knobs).toEqual([]);
+		expect(fb).not.toHaveProperty("knobs");
 		expect(fb.pads).toHaveLength(8);
 		expect(fb.pads[0]).toEqual({ index: 0, filled: true });
 		expect(fb.pads[1]).toEqual({ index: 1, filled: false });
 		expect(fb.pads[3]).toEqual({ index: 3, filled: true });
 		expect(fb.fader).toBeNull();
-	});
-
-	it("touch 保持中の knob は省く（手とモーターを戦わせない — §9 Touch 中 = 指定）", () => {
-		const fb = computeFeedback({ ...base, touched: new Set(["roto:0"]) });
-		expect(fb.knobs).toEqual([]);
 	});
 
 	it("fader = transition の t。fader touch 中（human が握っている）は null", () => {
@@ -116,12 +104,6 @@ describe("computeFeedback — 場 → 機材の投影（LE-19 フィードバッ
 				touched: new Set(["xtouch:fader0"]),
 			}).fader,
 		).toBeNull();
-	});
-
-	it("member 9 枚以上は knob 8 本に切り詰め、欠落 share は 0", () => {
-		const many = Array.from({ length: 10 }, (_, i) => `p${i}`);
-		const fb = computeFeedback({ ...base, memberOrder: many, shares: { p0: 0.5 } });
-		expect(fb.knobs).toEqual([]);
 	});
 });
 

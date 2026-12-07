@@ -1,4 +1,3 @@
-//! Lane に明示登録するローカル URL。ネットワーク状態は保存しない。
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -9,7 +8,6 @@ pub struct Entry {
     pub label: String,
 }
 
-/// loopback HTTP(S) だけを許可する。localhost は probe で DNS を使わず固定する。
 pub fn validate_url(value: &str) -> Result<reqwest::Url, String> {
     let url = reqwest::Url::parse(value)
         .map_err(|_| "URL は http:// または https:// から入力してください".to_string())?;
@@ -76,7 +74,6 @@ fn update(
 ) -> Result<Vec<Entry>, String> {
     let parent = path.parent().ok_or("保存先がありません")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    // 同じアプリの複数 window と別プロセスの書き手を一つにする。
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -160,7 +157,6 @@ pub async fn probe(value: &str) -> Probe {
             status: response.status().as_u16(),
         },
         Err(error) => {
-            // refused 以外（timeout / TLS 等）から停止を推定しない。
             let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
             while let Some(cause) = source {
                 if cause
@@ -220,7 +216,6 @@ pub fn prepare(path: &Path, repo: &str, lane: &str, action: Action) -> Result<Pr
     }
 }
 
-/// Stable human-readable key; existing UUIDs already satisfy this syntax.
 pub fn validate_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name.len() > 64

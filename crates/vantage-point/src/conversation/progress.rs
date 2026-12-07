@@ -1,4 +1,3 @@
-//! 会話 stream から sidebar 用の現在値だけを畳む。本文や tool の結果は保持しない。
 use super::ConversationEvent;
 use crate::lane::session_registry::SessionKey;
 use serde::{Deserialize, Serialize};
@@ -169,7 +168,6 @@ impl ConversationProgress {
     }
 }
 
-/// Topic の購読数に依存しない、session ごとの揮発投影。lane snapshot が読み出す。
 #[derive(Default)]
 struct ProgressEntry {
     generation: u64,
@@ -184,7 +182,6 @@ pub struct ConversationProgressStore {
 }
 
 impl ConversationProgressStore {
-    /// 新しい engine だけが次の世代を開く。abort 済み pump の遅れた event は無効。
     pub fn begin(&self, lane: &str, session: SessionKey) -> u64 {
         let generation = self
             .next_generation
@@ -223,7 +220,6 @@ impl ConversationProgressStore {
         }
     }
 
-    /// `vp now` は engine の有無に依存しない自己申告。
     pub fn observe(&self, lane: &str, session: SessionKey, event: &ConversationEvent) {
         self.entries
             .lock()
@@ -273,7 +269,6 @@ impl ConversationProgressStore {
     }
 }
 
-// mem_1Cg7MpHWBdf6u9CYjyEAaf
 #[cfg(test)]
 mod tests {
     use super::*;

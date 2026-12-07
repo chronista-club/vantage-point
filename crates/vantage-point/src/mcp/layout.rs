@@ -1,15 +1,3 @@
-//! MCP layout family tools — layout_get / layout_set / layout_history。
-//!
-//! doc 49 LE-P2 PR2: Layout Engine bridge (creo-ui layout-engine.md LE-15「AI access」の
-//! VP 実装)。GUI (vp-app webview) の attention 連続場を AI agent が読み書きする口。
-//! doc 48 Phase 2 の editor bridge (editor.rs) と同じ配管 (`EditorCommand` request-response、
-//! 非 retained event topic) を op を変えて共用する。
-//!
-//! scope (LE-P4 PR3): 1 つの engine に複数の場が住む。公開 scope は
-//! "gallery"（既定 — component gallery mode、policy read = spring 適用）と
-//! "app"（main workspace の pane 配置、jump 適用 + CSS transition）。
-//! ⚠️ lane scope（work lane）は承認 UX が固まるまで非公開 — 公開する時は
-//! apply policy 既定を "write"（hitl gate）にすること（LE-16、team-b 申し送り）。
 use super::*;
 
 /// Parameters for the layout_get tool
@@ -133,10 +121,7 @@ impl VantageMcp {
 
 #[cfg(test)]
 mod layout_params_schema_tests {
-    /// attention / locks が型付き object として schema に出る回帰を固定する。
-    /// `serde_json::Value` のままだと schema が型なし（any）になり、MCP client が
-    /// object を JSON 文字列で送る → webview guard で `attention["22"] が不正` になる
-    /// （2026-07-23 実機で踏んだ初弾 bug）。
+    // schema が any だと client が JSON 文字列を送ってしまうため、object の形まで固定する。
     #[test]
     fn set_params_declare_typed_objects() {
         let schema = serde_json::to_value(schemars::schema_for!(super::LayoutSetParams))

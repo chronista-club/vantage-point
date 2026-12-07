@@ -81,8 +81,8 @@ protocol "vp-push" version="1.0.0" {
         // （memory `naming-stand-vs-code`）。旧 `vpBastet` / `bastet.ts` / `pane-bastet` は
         // この規約への歴史的な違反だったが、rename(devices)（2026-07-27）で解消済み。
 
-        // MIDI device 一覧を pane に render する（差分でなく**全量の置き換え** = level 駆動）。
-        // 要素の形の持ち主は Rust `pane::DeviceSnapshot` / TS 側 `devices.ts` の `DeviceInfo`。
+        // lnx 上の機材要約を pane に渡す（差分でなく**全量の置き換え** = level 駆動）。pane 側は
+        // `mountMidiUse` の mount 合図として受ける。要素の形の持ち主は Rust `pane::DeviceSnapshot`。
         // ここで `array<json>` にしているのは、その 1 つの形を **KDL にも書くと二重定義**に
         // なるため（wire 上は今までと同じ `serde_json::to_string(devices)`）。
         event "devices:render" {
@@ -101,11 +101,9 @@ protocol "vp-push" version="1.0.0" {
         // そのまま当てる。
         event "shell:layout" {
             field "sidebar_width" type="int"
-            field "right_sidebar_width" type="int"
             field "sidebar_form" type="string"
             field "right_sidebar_open" type="bool"
             // R sidebar の幅（shell 幅に対する %、doc 82）。未 drag なら省略 = webview 既定 25%。
-            // R の幅の正はこちら（`right_sidebar_width` は旧版向けの互換の写し）。
             field "right_sidebar_pct" type="int" optional=#true
         }
 

@@ -1,5 +1,3 @@
-//! 非同期質問は発話であり server request ではない（design 69）。
-//! 履歴の質問と live の回答権限を分離し、turn 終了だけでは未回答を消さない。
 use super::event::{CodexInteraction, ConversationEvent};
 use super::host::PermissionDecision;
 use serde_json::Value;
@@ -32,7 +30,6 @@ impl Default for AsyncQuestions {
 }
 
 impl AsyncQuestions {
-    /// 実行中の配送結果は host を越えて推測しない。
     pub fn for_handoff(&self) -> Self {
         let mut saved = self.clone();
         for (id, pending) in &self.pending {
@@ -43,7 +40,6 @@ impl AsyncQuestions {
         saved
     }
 
-    /// 同じ ID を UI に残すが、native thread の再開成功前は送信させない。
     pub fn waiting_for_resume(&self) -> Self {
         let mut view = self.clone();
         for pending in view.pending.values_mut() {
@@ -103,7 +99,6 @@ impl AsyncQuestions {
     pub fn clear(&mut self) {
         self.pending.clear();
     }
-    /// 送信中の回答も入力途中の下書きも、接続断だけでは画面から消さない。
     pub fn disconnect(&mut self) {
         for pending in self.pending.values_mut() {
             pending.view.can_accept = false;
@@ -120,7 +115,6 @@ impl AsyncQuestions {
         self.pending.remove(id);
     }
 
-    /// RPC に渡す前に検証・予約する。質問の同文をキーにせず順序 ID で対応づける。
     pub fn begin(
         &mut self,
         id: &str,

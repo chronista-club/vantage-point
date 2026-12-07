@@ -1,4 +1,3 @@
-//! Verified lnx gear assets. No caller-supplied filesystem paths.
 use sha2::{Digest, Sha256};
 use std::{io::Read, path::Path};
 
@@ -20,7 +19,6 @@ fn bounded_read(root: &Path, filename: &str, limit: u64) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
-/// Only a flat id + allowed extension (optionally pinned to a SHA-256) is accepted.
 pub fn read_asset(root: &Path, request: &str) -> Option<(Vec<u8>, &'static str)> {
     let fields: Vec<_> = request.split('.').collect();
     let (id, expected, extension) = match fields.as_slice() {

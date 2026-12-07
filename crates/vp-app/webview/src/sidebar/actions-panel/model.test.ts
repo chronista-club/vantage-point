@@ -1,11 +1,3 @@
-/**
- * ACTIONS の calculations の固定（doc 57）。
- *
- * ⚠️ この file は `model.ts` だけを import する。`model.ts` は creo-ui を `import type` でしか
- * 使っていないので、node 環境（vitest の既定）でも落ちない。値として import すると
- * `@chronista-club/creo-ui/controls` が module 評価時に `delegateEvents()` を呼び、
- * `window is not defined` で **import した瞬間に**失敗する。
- */
 import { describe, expect, it } from "vitest";
 import {
 	actionsFetchState,
@@ -33,7 +25,6 @@ const item = (over: Partial<ActionItem> = {}): ActionItem => ({
 	...over,
 });
 
-// mem_1Cf1r1bEcTcknGH3Xk3naa: Atlas belongs to the capture, never the selected Project.
 it("keeps the captured Atlas and Creo kind through daemon normalization", () => {
     const [capture] = normalizeActions([{
         id: "mem-note", text: "別件の思いつき", bucket: "ideas", order: "a",
@@ -49,7 +40,6 @@ describe("BUCKETS", () => {
 	});
 
 	it("IDEAs / EVENTs は creo status を持たない（list_todos を汚さない）", () => {
-		// doc 57 §3 の線引き。ここを active にすると mako の todo 一覧が思いつきで埋まる。
 		const statusOf = (id: string) => BUCKETS.find((b) => b.id === id)?.creoStatus;
 		expect(statusOf("ideas")).toBeNull();
 		expect(statusOf("events")).toBeNull();
@@ -134,7 +124,7 @@ describe("countUndone", () => {
 	const items = [
 		item({ id: "1", text: "やる", bucket: "nexts" }),
 		item({ id: "2", text: "済", bucket: "nexts", done: true }),
-		item({ id: "3", text: "", bucket: "nexts" }), // 書きかけ
+		item({ id: "3", text: "", bucket: "nexts" }),
 		item({ id: "4", text: "別区画", bucket: "ideas" }),
 	];
 
@@ -176,7 +166,6 @@ describe("orderBetween", () => {
 	});
 
 	it("隣り合っていて間が無くても、桁を伸ばして必ず作る", () => {
-		// ここが要。「間が作れない」を呼び手に扱わせないための性質。
 		const mid = orderBetween("a", "b");
 		expect(mid > "a").toBe(true);
 		expect(mid < "b").toBe(true);
@@ -197,9 +186,6 @@ describe("orderBetween", () => {
 	});
 
 	it("⚠️ 間が存在しない入力（next = prev+\"0\"）でも不変条件を壊さない", () => {
-		// `0` が最小桁なので "a" と "a0" の間に入る文字列は存在しない
-		// （reference 実装が末尾 0 の key を禁じている理由）。VP は「必ず作れる」契約なので、
-		// 事後条件が破れたら next の後ろへ回す — 並びは degrade するがソートは壊れない。
 		for (const [lo, hi] of [
 			["a", "a0"],
 			["ab", "ab0"],
@@ -208,7 +194,6 @@ describe("orderBetween", () => {
 		]) {
 			const mid = orderBetween(lo, hi);
 			expect(mid > lo, `${lo} < ${mid} が破れた`).toBe(true);
-			// hi の後ろに出るのは許容（間が無いので）。ただし hi 未満を騙って返してはいけない。
 			expect(mid !== hi, `${mid} が hi と同値`).toBe(true);
 		}
 	});
@@ -236,7 +221,6 @@ describe("orderBetween", () => {
 			made.push(mid);
 			lo = mid;
 		}
-		// 生成順にソート済みであること = 並びが壊れていない
 		expect([...made].sort()).toEqual(made);
 	});
 });
@@ -309,14 +293,11 @@ describe("actKeyIntent", () => {
 	});
 
 	it("Enter で確定、⌘Enter で改行（VP のチャット入力と同じ体系）", () => {
-		// 「Enter で送信 / Shift+Enter で改行」と同じ族。差し込みを捕まえる面では
-		// 「書いたら元の作業へ戻る」が支配的なので Enter がそこに就く。
 		expect(actKeyIntent(ev({ key: "Enter" }), true)).toBe("commit");
 		expect(actKeyIntent(ev({ key: "Enter", metaKey: true }), true)).toBe("newline");
 	});
 
 	it("⚠️ IME 変換中はどのキーも拾わない（変換確定の Enter で入力が終わらない）", () => {
-		// この gate が無いと日本語入力で 1 文字確定するたびに focus が抜ける。
 		expect(actKeyIntent(ev({ key: "Enter", composing: true }), true)).toBeNull();
 		expect(actKeyIntent(ev({ key: "ArrowUp", atStart: true, composing: true }), true)).toBeNull();
 		expect(
@@ -327,7 +308,6 @@ describe("actKeyIntent", () => {
 	it("⌥↑↓ で入れ替え（caret の位置に依らない）", () => {
 		expect(actKeyIntent(ev({ key: "ArrowUp", altKey: true }), true)).toBe("move-up");
 		expect(actKeyIntent(ev({ key: "ArrowDown", altKey: true }), true)).toBe("move-down");
-		// 途中に caret があっても入れ替えは効く
 		expect(
 			actKeyIntent(ev({ key: "ArrowUp", altKey: true, atStart: false }), true),
 		).toBe("move-up");
@@ -336,13 +316,11 @@ describe("actKeyIntent", () => {
 	it("素の ↑↓ は **端に居るときだけ** 行を移る（複数行の中を動けるように）", () => {
 		expect(actKeyIntent(ev({ key: "ArrowUp", atStart: true }), true)).toBe("focus-prev");
 		expect(actKeyIntent(ev({ key: "ArrowDown", atEnd: true }), true)).toBe("focus-next");
-		// 内容の途中では caret 移動を邪魔しない（2 行目から 1 行目へ戻れる）
 		expect(actKeyIntent(ev({ key: "ArrowUp", atStart: false }), true)).toBeNull();
 		expect(actKeyIntent(ev({ key: "ArrowDown", atEnd: false }), true)).toBeNull();
 	});
 
 	it("⌘↑↓ は入れ替えにしない（行頭 / 行末移動として OS に残す）", () => {
-		// creo-ui は altKey || metaKey で拾うが、VP は altKey のみ。
 		expect(actKeyIntent(ev({ key: "ArrowUp", metaKey: true, atStart: true }), true)).toBe(
 			"focus-prev",
 		);
@@ -360,7 +338,7 @@ describe("actKeyIntent", () => {
 	it("Esc も確定、無関係キーは null", () => {
 		expect(actKeyIntent(ev({ key: "Escape" }), true)).toBe("commit");
 		expect(actKeyIntent(ev({ key: "a" }), true)).toBeNull();
-		expect(actKeyIntent(ev({ key: "Tab" }), true)).toBeNull(); // 深さは区画が決めるので使わない
+		expect(actKeyIntent(ev({ key: "Tab" }), true)).toBeNull();
 	});
 
 	it("非 Mac では Ctrl が修飾（Cmd hold の折り畳み）", () => {
@@ -369,13 +347,6 @@ describe("actKeyIntent", () => {
 	});
 });
 
-/**
- * ⚠️ **「1 件も無い」と「まだ取れていない」は画面上まったく同じ姿になる。**
- *
- * 2026-08-07 に creo の token が失効し、sidebar は黙って空を出し続けた。`fetch_actions` は
- * 未ログインで `Ok(None)` を返して cache を据え置く（正しい設計）ので、UI にもログにも
- * 何も出ず、原因の特定に `/api/health` の curl が要った。ここはその言い分けを固定する。
- */
 describe("actionsFetchState（空 と 未取得 の言い分け）", () => {
 	it("一度でも取れていれば ready（以後の空は本当に空）", () => {
 		expect(actionsFetchState(1, "valid")).toBe("ready");
@@ -383,9 +354,6 @@ describe("actionsFetchState（空 と 未取得 の言い分け）", () => {
 	});
 
 	it("⚠️ daemon 再起動で rev は 1 に戻るが、それでも ready のまま", () => {
-		// cache は memory 上なので、再起動後の版は 7 → 1 と**下がる**。`>` で前回と
-		// 比べる判定にすると、ここで永久に未取得扱いになる（webview の取り込みが
-		// `!==` で比較しているのと同じ制約）。
 		expect(actionsFetchState(1, "valid")).toBe("ready");
 	});
 
@@ -400,8 +368,6 @@ describe("actionsFetchState（空 と 未取得 の言い分け）", () => {
 	});
 
 	it("⚠️ 使用中に失効した場合 — rev は高いが中身は空、これも未接続", () => {
-		// daemon の `refresh()` は未ログインを検出すると cache を**空にして rev を上げる**。
-		// rev から先に判定すると、この状態を「本当に空」と誤答して「まだ何もない」と嘘をつく。
 		expect(actionsFetchState(7, "expired")).toBe("disconnected");
 		expect(actionsFetchState(7, "none")).toBe("disconnected");
 	});

@@ -1,14 +1,12 @@
-// creo task: mem_1Cg4GtxcwASooxXLizqTJe
 import { afterEach, expect, it, vi } from 'vitest';
 import * as pins from './midi-pins';
 const a = {path:'/a',address:'a/root'};
 const b = {path:'/b',address:'b/sub'};
 
 it('only the MIDI target sends feedback and the pins own all eight pad LEDs', () => {
-  const gallery = {knobs:[{index:0,value:0.5}],fader:null,pads:[{index:0,filled:true},{index:4,filled:false}]};
+  const gallery = {fader:null,pads:[{index:0,filled:true},{index:4,filled:false}]};
   const pads = [{index:0,filled:true,color:[1,2,3]}];
   expect(pins.navigationFeedback(gallery,{enabled:false,pads})).toBeNull();
-  // Scene slot の点灯（gallery の pads）は残さない — pad 1〜8 は全部ピン
   expect(pins.navigationFeedback(gallery,{enabled:true,pads})).toEqual({...gallery,pads,active_lane:null,currents:[]});
   expect(pins.navigationFeedback(gallery,{enabled:true,pads,active_lane:'a/root',currents:[a,b]})).toEqual({
     ...gallery,pads,active_lane:'a/root',currents:[a,b],
@@ -16,22 +14,17 @@ it('only the MIDI target sends feedback and the pins own all eight pad LEDs', ()
 });
 
 it('carries the Editor state, even before the pins are ready (the Editor LEDs must not wait for pins)', () => {
-  const gallery = {knobs:[],fader:null,pads:[{index:0,filled:true}]};
+  const gallery = {fader:null,pads:[{index:0,filled:true}]};
   const pads = [{index:0,filled:true,color:[1,2,3]}];
   const editor = {open:true,section:'THEME',bank_index:1,bank_count:2,has_prev_bank:false,has_next_bank:true};
   expect(pins.navigationFeedback(gallery,{enabled:true,pads,active_lane:'a/root',currents:[a]},editor)).toEqual({
     ...gallery,pads,active_lane:'a/root',currents:[a],editor,
   });
-  // ピン未準備（enabled=false）でも Editor が載っていれば送る。送るのは Editor と sidebar が配った lane 状態だけ —
-  // pad は空（LPD8 を触らない）、gallery の fader / knob も載せない（ピンの準備を待つ従来の扱いのまま）
-  const galleryWithFader = {knobs:[{index:0,value:0.5}],fader:0.3,pads:[{index:0,filled:true}]};
+  const galleryWithFader = {fader:0.3,pads:[{index:0,filled:true}]};
   expect(pins.navigationFeedback(galleryWithFader,{enabled:false,pads,active_lane:'a/root',currents:[a]},editor)).toEqual({
-    knobs:[],fader:null,pads:[],active_lane:'a/root',currents:[a],editor,
+    fader:null,pads:[],active_lane:'a/root',currents:[a],editor,
   });
-  // sidebar がまだ一度も配っていない既定値（active_lane 無し）では送らない — 送ると daemon の lane 状態を空で上書きして
-  // S1〜S8 の LED と state.lanes が一瞬消える
   expect(pins.navigationFeedback(gallery,{enabled:false,pads:[]},editor)).toBeNull();
-  // MIDI target でない window（呼ぶ側が editor を渡さない）は従来どおり送らない
   expect(pins.navigationFeedback(gallery,{enabled:false,pads},null)).toBeNull();
 });
 
@@ -52,13 +45,12 @@ it('moves a pin without duplicates, replaces slots, and preserves custom colors 
 it('one source of numbers: pin #N ⇄ lane address (sidebar #N, ⌘N and pad N all read this)', () => {
   const state = pins.assignPin(pins.assignPin(pins.defaultPins(),0,a),7,b);
   expect(pins.pinNumberOf(state,'a/root')).toBe(1);
-  expect(pins.pinNumberOf(state,'b/sub')).toBe(8); // sub lane も登録できる
-  expect(pins.pinNumberOf(state,'c/root')).toBeNull(); // 未登録の行は番号を持たない
+  expect(pins.pinNumberOf(state,'b/sub')).toBe(8);
+  expect(pins.pinNumberOf(state,'c/root')).toBeNull();
   expect(pins.pinTargetOf(state,1)).toEqual(a);
   expect(pins.pinTargetOf(state,8)).toEqual(b);
   expect(pins.pinTargetOf(state,2)).toBeNull();
   for (const n of [0,9,1.5,-1]) expect(pins.pinTargetOf(state,n)).toBeNull();
-  // 登録を動かせば番号も動く（並び順は関係ない）
   expect(pins.pinNumberOf(pins.assignPin(state,3,a),'a/root')).toBe(4);
 });
 
@@ -165,7 +157,6 @@ it('the unselected brightness comes from dimGain, not a constant', () => {
   const state = {...pins.assignPin(pins.defaultPins(),0,a), dimGain: 0.5};
   expect(pins.pinFeedback(state,'other',new Set(['a/root']))[0].color).toEqual([34,97,91]);
   expect(pins.pinFeedback({...state,dimGain:0},'other',new Set(['a/root']))[0].color).toEqual([0,0,0]);
-  // 選択中は dimGain に関係なく設定色そのもの
   expect(pins.pinFeedback({...state,dimGain:0},'a/root',new Set(['a/root']))[0].color).toEqual([68,194,181]);
 });
 

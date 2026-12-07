@@ -1,19 +1,4 @@
 // @vitest-environment happy-dom
-/**
- * 額縁 = Principal Layout の 3x3（doc 87 §2 / §7 / §8 slices 1・4; mem_1ChP3kQTUGaY6sF5fNDDj7）— 実物の静的 DOM で確かめる。
- *
- * 額縁は Rust の静的 HTML（`src/webview/main_area.rs` の `MAIN_AREA_HTML`）にある。ここでは
- * その `<body>` と app の `<style>` を**ファイルからそのまま**読み込み、region の名札と
- * pane の住所が揃っていることを検査する（写しを持たない — 写しは本物が変わっても古いまま残る）。
- *
- * ## ⚠️ 守るもの
- *
- * - region は位置語彙の `data-region`（PL-2）で名乗る。`vp shot` / DOM 検査で 3x3 が読める
- *   （AI の address、doc 51）
- * - 各スケールで中身の無い edgeは **DOM を描かない**（PL: CUEdgeShell の `<Show>` と同じ）
- * - `#host` の中身は動かさない（doc 49 R1 — xterm は再生成できない）。額縁の改修は属性と CSS だけ
- * - 旧 frame-engine の語彙 `data-frame-id` は残っていない（doc 87 §1.1）
- */
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,7 +11,6 @@ import { _resetForTest, applyAppScene, installAppPanes } from "./app-panes";
 const here = dirname(fileURLToPath(import.meta.url));
 const rs = readFileSync(join(here, "../src/webview/main_area.rs"), "utf8");
 const body = rs.match(/<body>([\s\S]*?)<\/body>/)![1];
-/** app 側の `<style>`（xterm.css の直後に続く raw string — `html,body{` から始まる塊）。 */
 const appCss = rs.match(/r#"\n(html,body\{[\s\S]*?)<\/style>/)![1];
 
 let unsubscribe: (() => void) | null = null;
@@ -34,7 +18,6 @@ let unsubscribe: (() => void) | null = null;
 beforeEach(() => {
 	document.body.className = "";
 	document.head.innerHTML = `<style>${appCss}</style>`;
-	// bundle の <script> は読み込まない（DOM と CSS だけを見る）
 	document.body.innerHTML = body.replace(/<script[\s\S]*?<\/script>/g, "");
 	_resetForTest();
 });
@@ -73,7 +56,6 @@ describe("3x3 の region（PL-2 位置語彙）", () => {
 		expect(area("sidebar-root")).toMatch(/^left\b/);
 		expect(area("host")).toMatch(/^center\b/);
 		expect(area("right-sidebar")).toMatch(/^right\b/);
-		// 境界の取っ手は region ではないが、専用の track に載る（無いと自動配置で up の行に落ちる）
 		expect(area("shell-resizer-left")).toMatch(/^left-handle\b/);
 		expect(area("shell-resizer-right")).toMatch(/^right-handle\b/);
 	});
@@ -131,7 +113,6 @@ describe("lane の 3x3 額縁（app の center 内で自己相似）", () => {
 		if (state === "R 閉") document.body.classList.remove("rsb-open");
 		expect(style("edge-rail").display).toBe(state === "lane 無し" || state === "R 開" ? "none" : "flex");
 		for (const id of ["lane-header", "lane-panes"]) {
-			// happy-dom は track の px 計算をしない。ここは退避を持たず grid に任せる契約を検査。
 			expect(["", "auto"]).toContain(style(id).right);
 			expect(["", "auto"]).toContain(style(id).top);
 		}
@@ -154,12 +135,9 @@ describe("lane の 3x3 額縁（app の center 内で自己相似）", () => {
 
 describe("pane の住所（旧 data-frame-id → data-app-pane）", () => {
 	it("旧語彙 data-frame-id は残っていない", () => {
-		// 改名の経緯はコメントに残してよい — 生きた属性と CSS セレクタに残っていないことを見る
 		expect(document.querySelectorAll("[data-frame-id]")).toHaveLength(0);
 		expect(appCss.replace(/\/\*[\s\S]*?\*\//g, "")).not.toContain("data-frame-id");
 	});
-
-	// 住所と pane kind registry の 1:1 は shell-registries.dom.test.ts（3 つの registry を並べて固定）
 
 	it("配置の投影は data-app-pane を引く（lane-focus で lane だけが見える）", () => {
 		unsubscribe = installAppPanes(document);

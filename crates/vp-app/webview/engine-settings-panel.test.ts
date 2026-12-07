@@ -1,4 +1,3 @@
-// engine 別 settings panel の束ね役 — 表の中身と IPC の形を固定する。
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ENGINE_SETTINGS_PANELS } from './engine-settings-panel'
 import { postSettings } from './engine-settings-shared'

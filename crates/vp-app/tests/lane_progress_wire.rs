@@ -1,4 +1,3 @@
-// mem_1Cg7MpHWBdf6u9CYjyEAaf
 use vp_app::daemon_wire::LaneInfo;
 
 #[test]

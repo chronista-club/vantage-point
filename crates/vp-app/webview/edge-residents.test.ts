@@ -1,16 +1,3 @@
-/**
- * edge resident registry（doc 87 §4 / §8.2）— lane の右 edge（edge rail）の住人を 1 枚の表から導く。
- *
- * ## ⚠️ ここで守るのは「住人の顔ぶれと並びを知っているのは表だけ」であること
- *
- * 旧形は住人（+ New / しまった pane / board 取っ手 / PR）を main_area.rs の slot と、`entry.tsx` の
- * host の取り出し（→ `EdgeRail.tsx` の mount 引数）と、`entry.tsx` が R sidebar に渡す付け替え対象の列に
- * それぞれ書いていた。付け替え対象の列を直し忘れると、R を開いた時に住人が rail に取り残される
- * （rail は R の間 display:none なので消える）。
- *
- * 静的 DOM（main_area.rs の `#edge-rail`）との 1:1 と、mount / 付け替えの結線は
- * `shell-registries.dom.test.ts`。
- */
 import { describe, expect, it } from "vitest";
 import {
 	EDGE_ANCHORS,

@@ -1,25 +1,4 @@
 import { testPath } from '../../test-utils/paths'
-/**
- * 左 edge の Rail（doc 87 §2 / §8 slice 1）— creo-ui `CURail`（0.31.0〜）を VP に繋ぐ薄い wrapper。
- *
- * ## ⚠️ ここで守るのは「VP が頼っている DOM 契約」
- *
- * 0.30.0 の時点では CURail が VP の左 edge を表せず、同じ DOM 契約の仮実装を置いていた
- * （doc 87 §8.1）。要望が 0.31.0 に入ったので本物に差し替えた。契約はこのテストが引き続き固定する
- * — creo-ui 側が形を変えたら、VP の CSS / directive / AI の address が頼る所がここで落ちる。
- *
- * creo-ui 0.30.0 の `CURail` は peek 幅 240px 固定（doc 87 §6 要望②）・slim（選んだまま peek だけ畳む）不可・
- * 列に registry の icon 以外を置けない、の 3 点で VP の左 edge を表せない（後の 2 点は slice 1 の実装で
- * 見つけた追加の要望候補 — doc 87 §8.1）。
- * そこで VP 側に仮実装を置くが、**DOM の契約は CURail と同じ**にする:
- *
- * - root = `[data-region="leftEdge"]`
- * - 列 = `nav[aria-label="Rail"]`、icon = `button[data-rail]`、選択中だけ `aria-current="page"`
- * - peek = `[data-expanded]`
- *
- * 要望が creo-ui に着地したら CURail に差し替える。その時に AI / テスト / CSS が DOM を
- * 引き直さずに済むよう、契約をここで固定する。
- */
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { build } from "esbuild";
 import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, dispatchDom } from '../../test-utils/solid'
@@ -93,7 +72,6 @@ function fixture(): Probe {
 		},
 	}) as unknown as Probe;
 	windows.push(win);
-	// 本番と同じ mount 先（VP の上書き CSS は #sidebar-root 配下に効く）
 	win.document.body.innerHTML = '<div id="sidebar-root"></div>';
 	evalDom(win, bundle);
 	return win;
@@ -103,7 +81,6 @@ afterEach(async () => {
 	for (const win of windows.splice(0)) await win.happyDOM.abort();
 });
 
-/** happy-dom の NodeList は DOM lib の Iterable<Element> と型が合わないので、読む口だけを要求する。 */
 const ids = (els: { length: number; [i: number]: { getAttribute(n: string): string | null } }) =>
 	Array.from({ length: els.length }, (_, i) => els[i].getAttribute("data-rail"));
 
@@ -180,9 +157,7 @@ describe("peek（選択中 rail の中身）", () => {
 	});
 
 	it("⚠️ 選択外の peek は CSS でも消えている（hidden 属性だけでなく、表示が none）", () => {
-		// peek の section は author CSS で display:flex を持ち、UA の `[hidden]{display:none}` に勝つ。
-		// creo-ui の `[hidden]` の規則か、それを VP の上書きが打ち消すと、3 枚が縦に並んだまま
-		// 属性だけ正しい状態になる（属性だけ見るテストでは落ちない）
+		// peek の section は author CSS の display:flex で UA の [hidden] に勝つ。属性だけ見るテストでは崩れても落ちない。
 		const win = fixture();
 		const display = (id: string) =>
 			callDom(win, () => win.getComputedStyle(win.document.querySelector(`[data-peek="${id}"]`)!)).display;
@@ -224,7 +199,6 @@ describe("列の追加 slot（creo-ui への要望 — slim の repo badge 列�
 		const win = fixture();
 		const nav = win.document.querySelector('nav[aria-label="Rail"]')!;
 		expect(nav.querySelector(".anchor-center .slot-center")).not.toBeNull();
-		// 下端の slot は下起点の rail（歯車）より上 = 歯車が最下端に残る
 		const bottom = nav.querySelector(".anchor-bottom")!;
 		const order = Array.from(bottom.children).map(
 			(el) => el.getAttribute("data-rail") ?? el.className,
@@ -288,7 +262,6 @@ describe("② 3 相 Depth-Deck — rail を移る向き（data-deck-dir、spec m
 		expect(region(win).getAttribute("data-deck-dir")).toBe("down");
 		callDom(win, () => win.setPath("/actions"));
 		expect(region(win).getAttribute("data-deck-dir")).toBe("up");
-		// 同じ rail の中の移動（sub route）では向きを変えない
 		callDom(win, () => win.setPath("/actions/x"));
 		expect(region(win).getAttribute("data-deck-dir")).toBe("up");
 	});
@@ -317,8 +290,6 @@ describe("② Origami Hinge — peek の開閉を立体に起こす", () => {
 	});
 
 	it("⚠️ drag の状態で hinge を打ち消さない（animation:none が外れた瞬間に頭から鳴り直し、peek が消えて戻る）", () => {
-		// 左右どちらの境界を掴んでも body.shell-resizing が付く（shell-layout.ts）。1 回きりの hinge を
-		// drag の間だけ none にすると、離した瞬間に animation-name が戻って再生が始まる
 		expect(SHELL_RAIL_CSS).not.toMatch(/(?:shell-resizing|data-resizing)[^{]*\{[^}]*animation\s*:\s*none/);
 	});
 

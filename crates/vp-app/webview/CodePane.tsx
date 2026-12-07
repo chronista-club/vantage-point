@@ -1,38 +1,7 @@
-/**
- * CodePane — code pane（コードブラウザ P1）の中身。
- *
- * 旧 sidebar File Explorer（ephemeral overlay picker）の後継。overlay と違い **lane の
- * pane として常設**（kind "code"、lane に 1 枚・session 直交 — board と同族）。
- * 「探す・見る」を 1 つの場所で（board への投擲は**オミット** — 旧 picker の投擲経路は
- * board 化 #771 の時点で受け手が消えて無音で死んでおり、用途が見えたら repo の `show`
- * method 経由で作り直す。mako 2026-08-16「無駄なものは作らない」）:
- *
- * - 左列 = 検索 input + tree（▶/▼）/ fuzzy flat list（↑↓/Enter）
- * - 右列 = 選択 file の内容（行番号 gutter + escape 済み `<pre>`）
- * - 名札 = 開いている rel_path + ✕
- *
- * ## 配線（entry.tsx が結ぶ）
- *
- * - demand: pane open（`vp:code-view`）で `code:list`、file 選択で `code:read` を送る
- *   （⚠️ 2 tag とも webview/ipc_route.rs `is_main_ipc_tag` の allowlist と対）
- * - 供給: `code:entries` / `code:file` push が `handleEntries` / `handleFile` に届く
- *   （dispatch.ts → entry.tsx の配線）。⚠️ **lane 不一致の結果は捨てる** — 旧 FileExplorer
- *   の race 防御（他 lane の遅延到着が現 lane の表示を上書きする）を引き継ぐ
- *
- * ## P2（tree-sitter symbol outline）への備え
- *
- * entries の `kind` は switch + 未知 kind skip で受ける（種類が増えても無害に無視）。
- * symbol は別 event で届く予定なので、この component の受け口は増える方向で拡張する。
- */
-
 import { For, Show, createMemo, createSignal, flush, onCleanup } from "solid-js";
 import { render } from "@solidjs/web";
 import { boardKeyOf, CODE_PANE_REF } from "./lane-panes";
 import { toggleCodeOpen } from "./code-view";
-
-// ============================================================================
-// data（型 — 形の持ち主は Rust `file_explorer::Entry` / `read_file`）
-// ============================================================================
 
 export interface Entry {
 	rel_path: string;
@@ -40,7 +9,6 @@ export interface Entry {
 	size?: number;
 }
 
-/** `code:file` の payload（`{"text"} | {"error"}` の 2 択 — read_file の返り値）。 */
 export type FilePayload = { text?: string; error?: string };
 
 interface DisplayItem {
@@ -48,15 +16,6 @@ interface DisplayItem {
 	depth: number;
 }
 
-// ============================================================================
-// calculations（純関数 — vitest 対象。fuzzy / tree は旧 FileExplorer から移植）
-// ============================================================================
-
-/**
- * Fuzzy matcher。query の各文字を path に**順序保持の部分マッチ**で探す。
- * 連続マッチ / basename hit / path-separator/underscore/hyphen の境界 hit にボーナス。
- * 全文字マッチしなければ `null`。
- */
 export function fuzzyScore(q: string, path: string): number | null {
 	if (!q) return 0;
 	const ql = q.toLowerCase();
@@ -68,11 +27,11 @@ export function fuzzyScore(q: string, path: string): number | null {
 	for (let i = 0; i < pl.length && qi < ql.length; i++) {
 		if (pl[i] === ql[qi]) {
 			score += 10;
-			if (i === prev + 1) score += 8; // 連続
-			if (i >= basenameStart) score += 5; // basename
+			if (i === prev + 1) score += 8;
+			if (i >= basenameStart) score += 5;
 			const before = i === 0 ? "/" : pl[i - 1];
 			if (before === "/" || before === "-" || before === "_" || before === ".") {
-				score += 3; // boundary
+				score += 3;
 			}
 			prev = i;
 			qi++;
@@ -81,10 +40,6 @@ export function fuzzyScore(q: string, path: string): number | null {
 	return qi === ql.length ? score : null;
 }
 
-/**
- * ツリー表示用に entries を絞り込む: expanded 集合に含まれる dir 配下のみ visible。
- * 各 entry の祖先 dir をすべて expand していないと表示しない（典型的な tree expansion）。
- */
 export function buildTreeView(
 	all: Entry[],
 	expandedSet: Set<string>,
@@ -106,10 +61,6 @@ export function buildTreeView(
 	return out;
 }
 
-/**
- * Fuzzy 表示用: file entries を score 順にソートして上位 100 件を flat list で。
- * dir は除外（検索の文脈で dir を select する意味は薄い）。
- */
 export function buildFuzzyView(all: Entry[], q: string): DisplayItem[] {
 	const scored: { entry: Entry; score: number }[] = [];
 	for (const entry of all) {
@@ -121,7 +72,6 @@ export function buildFuzzyView(all: Entry[], q: string): DisplayItem[] {
 	return scored.slice(0, 100).map(({ entry }) => ({ entry, depth: 0 }));
 }
 
-/** 行番号 gutter の文字列（"1\n2\n…N"）。空文字は 1 行として数える（<pre> の見た目と一致）。 */
 export function gutterFor(text: string): string {
 	const n = text === "" ? 1 : text.split("\n").length;
 	let out = "";
@@ -129,11 +79,6 @@ export function gutterFor(text: string): string {
 	return out;
 }
 
-// ============================================================================
-// actions（mount + IPC）
-// ============================================================================
-
-/** main bundle → Rust の生 IPC（board-handler.ts と同じ薄い送り口）。 */
 function sendIpc(msg: Record<string, unknown>): void {
 	const ipc = (
 		window as unknown as { ipc?: { postMessage(m: string): void } }
@@ -142,16 +87,12 @@ function sendIpc(msg: Record<string, unknown>): void {
 	try {
 		ipc.postMessage(JSON.stringify(msg));
 	} catch {
-		// 送れない時に UI を壊さない（次の操作で再送される demand 型なので握り潰しで足る）
 	}
 }
 
 export interface CodePaneController {
-	/** 表示 lane の切替（address、null = lane 不在）。表示 cache を新 lane 用に張り替える。 */
 	setLane(address: string | null): void;
-	/** `code:entries` push の受け口。lane 不一致は捨てる。 */
 	handleEntries(lane: string, entries: Entry[], truncated: boolean): void;
-	/** `code:file` push の受け口。lane 不一致は捨てる。 */
 	handleFile(lane: string, relPath: string, payload: FilePayload): void;
 }
 
@@ -163,11 +104,8 @@ export function mountCodePane(host: HTMLElement): CodePaneController {
 	const [query, setQuery] = createSignal("");
 	const [expanded, setExpanded] = createSignal<Set<string>>(new Set());
 	const [selectedIndex, setSelectedIndex] = createSignal(0);
-	// 「root auto-expand を実施するか」の 1-shot flag。open のたびに arm し、初回の
-	// entries 受領で消費する（後着 result が user の expand 操作を上書きしない — 旧
-	// FileExplorer moody-blues PR #439 Issue 2 の防御を移植）。
+	// root auto-expand の 1-shot flag。open のたびに arm し初回 entries で消費する（後着 result が user の expand を上書きしないため）。
 	const [pendingAutoExpand, setPendingAutoExpand] = createSignal(true);
-	// 開いている file（右列）。
 	const [openedPath, setOpenedPath] = createSignal<string | null>(null);
 	const [payload, setPayload] = createSignal<FilePayload | null>(null);
 
@@ -180,7 +118,6 @@ export function mountCodePane(host: HTMLElement): CodePaneController {
 			: buildTreeView(entries(), expanded()),
 	);
 
-	/** pane が開いた（または開いた状態で lane が来た）時の demand。 */
 	const demand = (): void => {
 		const addr = lane();
 		if (addr === null) return;
@@ -191,8 +128,6 @@ export function mountCodePane(host: HTMLElement): CodePaneController {
 		setTimeout(() => inputRef?.focus(), 0);
 	};
 
-	// pane の開閉は code-view.ts が SSOT。自 lane の open=true を見たら demand する。
-	// （表示自体は lane-panes が host の display で行う — この component は中身だけ。）
 	const onViewEvent = (e: Event): void => {
 		const d = (e as CustomEvent<{ lane: string; open: boolean }>).detail;
 		const addr = lane();
@@ -206,7 +141,7 @@ export function mountCodePane(host: HTMLElement): CodePaneController {
 		const addr = lane();
 		if (addr === null) return;
 		setOpenedPath(relPath);
-		setPayload(null); // 前の file の内容を新 file に見せない（到着まで空）
+		setPayload(null);
 		sendIpc({ t: "code:read", lane: addr, rel_path: relPath });
 	};
 
@@ -229,7 +164,6 @@ export function mountCodePane(host: HTMLElement): CodePaneController {
 			items.length - 1,
 		);
 		setSelectedIndex(next);
-		// 選択が viewport 外へ消えないよう追随（100 件 fuzzy list で ↓ 連打する時）。
 		listRef
 			?.querySelector(`[data-idx="${next}"]`)
 			?.scrollIntoView({ block: "nearest" });
@@ -248,7 +182,6 @@ export function mountCodePane(host: HTMLElement): CodePaneController {
 			if (item) activate(item);
 		} else if (e.key === "Escape") {
 			e.preventDefault();
-			// query が残っていれば 1 段目 = 検索 clear、空なら 2 段目 = pane close。
 			if (query()) {
 				setQuery("");
 				setSelectedIndex(0);
@@ -262,8 +195,6 @@ export function mountCodePane(host: HTMLElement): CodePaneController {
 		setLane(address: string | null): void {
 			if (address === lane()) return;
 			setLaneSignal(address);
-			// 別 lane の表示を持ち越さない（cache は lane ごとに作り直す。
-			// 開いたままの lane へ戻った時は vp:code-view の再通知 → demand で復元）。
 			setEntries([]);
 			setTruncated(false);
 			setQuery("");
@@ -271,12 +202,10 @@ export function mountCodePane(host: HTMLElement): CodePaneController {
 			setSelectedIndex(0);
 			setOpenedPath(null);
 			setPayload(null);
-			// entry の直後の codeView.setActiveLane が同期で demand を通知する。
 			flush();
 		},
 		handleEntries(evLane: string, evEntries: Entry[], evTruncated: boolean) {
-			if (evLane !== lane()) return; // 他 lane の遅延到着は捨てる
-			// P2 で kind が増えても無害に無視する（未知 kind は skip）。
+			if (evLane !== lane()) return;
 			const known = evEntries.filter(
 				(e) => e.kind === "dir" || e.kind === "file",
 			);
@@ -294,7 +223,7 @@ export function mountCodePane(host: HTMLElement): CodePaneController {
 		},
 		handleFile(evLane: string, relPath: string, evPayload: FilePayload) {
 			if (evLane !== lane()) return;
-			if (relPath !== openedPath()) return; // 前の file の遅延到着を上書きさせない
+			if (relPath !== openedPath()) return;
 			setPayload(evPayload);
 		},
 	};
@@ -387,8 +316,6 @@ export function mountCodePane(host: HTMLElement): CodePaneController {
 									fallback={<div class="code-error">{p().error}</div>}
 								>
 									<div class="code-src-scroll">
-										{/* gutter は user-select:none — コピーに行番号が混ざらない。
-										    同一 scroll 容器内の 2 <pre> なので行位置は常に一致する。 */}
 										<pre class="code-gutter">{gutterFor(p().text ?? "")}</pre>
 										<pre class="code-src">{p().text ?? ""}</pre>
 									</div>
@@ -404,10 +331,6 @@ export function mountCodePane(host: HTMLElement): CodePaneController {
 	render(() => <Pane />, host);
 	return controller;
 }
-
-// ============================================================================
-// CSS（entry.tsx が <style> 注入 — LANE_HEADER_CSS と同 pattern）
-// ============================================================================
 
 export const CODE_PANE_CSS = `
 .code-pane {

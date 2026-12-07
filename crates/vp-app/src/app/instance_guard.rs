@@ -1,4 +1,3 @@
-//! 同じ state directory の GUI application を同時に起動しない。
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
@@ -24,7 +23,6 @@ pub(super) fn acquire(state_dir: &Path, _index: usize) -> io::Result<Option<File
 mod tests {
     use super::*;
 
-    // mem_1Cfd9HUeYqn4iKm5YXvgsj: window numbers must not create extra applications.
     #[test]
     fn different_window_numbers_share_one_application_lock() {
         let dir = tempfile::tempdir().unwrap();
