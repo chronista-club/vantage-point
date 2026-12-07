@@ -1,5 +1,3 @@
-//! LaunchAgent の登録解除・再登録・起動確認。OS と時計の境界をテストで差し替える。
-
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::process::{Command, Output};
@@ -53,7 +51,6 @@ impl Runtime for System {
 }
 
 pub(super) fn reload(domain: &str, plist: &Path, port: u16) -> Result<()> {
-    // client を作れない場合は bootout より前に失敗する。
     let mut runtime = System {
         started: Instant::now(),
         client: reqwest::blocking::Client::builder()
@@ -149,7 +146,6 @@ fn reload_inner(runtime: &mut impl Runtime, domain: &str, plist: &Path, port: u1
 
 #[cfg(test)]
 mod tests {
-    // mem_1CgDiXr51YQzyg6Hoo4wp7: OS 呼び出しと時計を差し替え、順序・失敗・待ち上限を固定する。
     use super::*;
     use std::collections::VecDeque;
     use std::os::unix::process::ExitStatusExt;

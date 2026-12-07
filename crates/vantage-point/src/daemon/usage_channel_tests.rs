@@ -1,9 +1,3 @@
-//! "daemon-usage" channel（engine usage meter）の振る舞い。
-//!
-//! 本物の channel 登録（[`register_usage_channel`] / [`register_daemon_channels`]）を loopback の
-//! server に載せ、client 側から「繋いだら snapshot が来る」「`refresh` event で probe が走り、
-//! 結果が下りの snapshot で届く」を確かめる。probe は偽物（本物の CLI は起動しない）。
-
 use super::*;
 use crate::usage::probe::UsageProbe;
 use crate::usage::{EngineUsage, UsageEngine, UsageService, UsageSnapshot, UsageWindow};
@@ -39,7 +33,6 @@ async fn start(register: impl AsyncFnOnce(&ProtocolServer)) -> (ServerHandle, Pr
     (handle, client)
 }
 
-/// 次の `snapshot` event を待つ（来なければ落とす）。
 async fn next_snapshot(channel: &UnisonChannel) -> UsageSnapshot {
     loop {
         let msg = tokio::time::timeout(Duration::from_secs(5), channel.recv())
@@ -76,7 +69,6 @@ async fn subscribe_gets_snapshot_and_refresh_event_runs_probe() {
         .send_event("refresh", &serde_json::json!({}))
         .await
         .unwrap();
-    // 5 engine 分が順に反映される — 最後の 1 通まで待つ
     let mut latest = next_snapshot(&channel).await;
     while latest.engines.iter().any(|e| e.windows.is_empty()) {
         latest = next_snapshot(&channel).await;

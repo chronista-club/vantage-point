@@ -1,10 +1,3 @@
-//! Update API ルートハンドラー — `GET /api/update/check` のみ（vp-app の更新確認）。
-//!
-//! 更新の適用は `vp update` CLI が `UpdateCapability::apply_update` を直接呼ぶ（HTTP を通らない）。
-//! 旧 `/api/update/{apply,rollback,restart}` と `/api/update/mac/*` は呼び手ゼロのため撤去した。
-//!
-//! state は `Arc<DaemonState>`。読むのは `update`（`MachineCapabilities.update` と同一 Arc）だけ。
-
 use std::sync::Arc;
 
 use axum::{
@@ -15,7 +8,6 @@ use axum::{
 
 use crate::daemon::server::DaemonState;
 
-/// GET /api/update/check - 更新をチェック
 pub async fn update_check(
     State(state): State<Arc<DaemonState>>,
     Query(params): Query<std::collections::HashMap<String, String>>,

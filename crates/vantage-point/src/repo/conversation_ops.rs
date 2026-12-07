@@ -1,19 +1,7 @@
-//! conversation ops — Unison method の handler で、owner は `lane/state` の facade と `conversation::engine`（doc 61）。
-//!
-//! submit / nudge / respond / interrupt / set_permission_mode / session_*（list / create / focus / remove /
-//! new_root / switch_root）/ session_set_mode / session_now / conversation_set_settings。payload を剥がして
-//! owner を呼び JSON を返すだけで、engine の起動と投入（`ensure_and_submit_chat`）と mode 切替
-//! （`apply_session_mode`）はここで束ねる。書き込みは漏斗（doc 40 §4）。受付は `unison_server::dispatch_repo_method`。
-
 use std::sync::Arc;
 
 use super::state::RepoState;
 
-/// Native input controls require an existing host. Unknown delivery is never retried.
-///
-/// 例外は入力（`add` / `steer`）で、idle sweep で寝た engine 宛なら起こして新しい turn として送る。
-/// 寝た engine には native queue も実行中 turn も無い（sweep は turn なしが条件）ので、
-/// 「次に実行する」も「今伝える」も今すぐ始める 1 ターンと同義になる。
 pub(crate) async fn handle_conversation_codex_input(
     state: &RepoState,
     payload: serde_json::Value,
@@ -63,12 +51,6 @@ pub(crate) async fn handle_conversation_codex_input(
     Ok(serde_json::json!({"status":"ok"}))
 }
 
-/// gui (doc 33): conversation プロンプト投入。
-///
-/// surface (vp-app) → daemon canvas channel → repo control → 本 dispatch。
-/// **mode=chat が前提**（法: 1 lane 高々 1 エンジン。tui のまま submit は Err で弾き、
-/// 生きた TUI を暗黙に殺さない）。engine は LanePool が lazy spawn（初回のみ）し、
-/// ConversationEvent は conversation_pump 経由で `repo/conversation/data/{lane}/event` に流れる。
 pub(crate) async fn handle_conversation_submit(
     state: &RepoState,
     payload: serde_json::Value,
@@ -82,16 +64,11 @@ pub(crate) async fn handle_conversation_submit(
         return Err("conversation_submit: prompt 未指定".to_string());
     }
     let session = super::unison_server::payload_session_key("conversation_submit", &payload)?;
-    // 添付画像（chat 入力欄への貼り付け、2026-08-30）。省略・空は従来どおり text だけ。
-    // ⚠️ VP は保存しない — engine に渡すだけで transcript / replay にも残さない（mako 裁定）。
+    // VP は画像を保存しない — engine に渡すだけで transcript / replay にも残さない。
     let images = parse_image_inputs(payload.get("images"));
     let client_id = payload
         .get("client_user_message_id")
         .and_then(serde_json::Value::as_str);
-    // Hook 非依存のインプロセス未読合流（doc 93）: root chat session 宛の送信時のみ、
-    // 未読 wire / delegation があれば <system-reminder> を前置して engine へ渡す。
-    // UI/Replay 記録には必ず元の `prompt` を使い、engine 側からの echo / replay も
-    // conversation_pump / conversation_replay で透過除去する。
     let effective_prompt = match crate::repo::lane::parse_address(lane) {
         Some(addr) => maybe_inject_wire_unread(state, &addr, session, prompt).await,
         None => prompt.to_string(),
@@ -106,19 +83,13 @@ pub(crate) async fn handle_conversation_submit(
         client_id,
     )
     .await?;
-    // user 発話は pump に流れない（GUI が optimistic bubble を出す設計）ので、transcript を持たない
-    // engine の session は replay 源に user turn が残らない。submit 成功後にここで記録する。
-    // ⚠️ nudge（下）では書かない — claude の transcript replay が origin.kind=="human" で VP 注入を
-    // 間引くのと同じ規律。harness 注入（wire delivery / delegation）は会話として再生しない対称性。
-    // ⚠️ 必ず注入前の元の `prompt` を渡す（<system-reminder> を replay_log に残さない）。
+    // nudge では書かない（harness 注入は会話として再生しない）。必ず注入前の元の `prompt` を渡す。
     record_user_message_if_transcriptless(state, lane, session, prompt).await;
     Ok(serde_json::json!({"status": "ok", "lane": lane}))
 }
 
-/// インプロセス未読合流のタイムアウト上限（fail-open — Chat 送信を遅延・阻害しない）。
 const WIRE_UNREAD_INJECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// 未読 wire 件数および未配達 delegation 要約から `<system-reminder>` ブロックを組む（純関数）。
 fn build_wire_system_reminder(unread_total: u64, deleg_summary: Option<&str>) -> Option<String> {
     let mut lines = Vec::new();
     if unread_total > 0 {
@@ -138,7 +109,6 @@ fn build_wire_system_reminder(unread_total: u64, deleg_summary: Option<&str>) ->
     ))
 }
 
-/// 未読 wire / delegation がある場合のみ `<system-reminder>` を前置したプロンプトを返す（純関数）。
 fn prepend_wire_system_reminder(
     prompt: &str,
     unread_total: u64,
@@ -150,11 +120,6 @@ fn prepend_wire_system_reminder(
     }
 }
 
-/// 対象 `(addr, session)` が当該 lane の **root chat session** である場合のみ、
-/// その lane の canonical wire address（`agent@<repo>` / `agent@<repo>/<sub>`）を返す。
-///
-/// - `session = None` は focused session を指す。focused が root と一致するときだけ許可する。
-/// - 非 root の補助タブ、存在しない lane、非 Gui session は `None`（root の wire 通知を混ぜない）。
 async fn resolve_root_wire_agent(
     state: &RepoState,
     addr: &crate::repo::lane::LaneAddress,
@@ -181,8 +146,6 @@ async fn resolve_root_wire_agent(
     crate::commands::wire::wire_address_from_env(Some(&addr.repo), Some(lane_label))
 }
 
-/// 未読 wire と未配達 delegation をそれぞれ `timeout` 付きで並列照会する（完全 fail-open）。
-/// 片方がタイムアウト・失敗してももう片方の結果を活かす。
 async fn query_wire_unread_with<UF, DF>(
     agent_addr: &str,
     unread_fut: UF,
@@ -228,7 +191,6 @@ async fn query_daemon_wire_unread(agent_addr: &str) -> (u64, Option<String>) {
     .await
 }
 
-/// root chat session 送信時に daemon へインプロセス未読照会し、未読があれば `<system-reminder>` を前置する。
 async fn maybe_inject_wire_unread(
     state: &RepoState,
     addr: &crate::repo::lane::LaneAddress,
@@ -255,11 +217,6 @@ async fn maybe_inject_wire_unread(
     prepend_wire_system_reminder(prompt, total, deleg_summary.as_deref())
 }
 
-/// native 履歴を使わない engine の session に、user 発話を replay log へ記録する。
-///
-/// claude は transcript が SSOT なので記録しない（二重化回避）。engine 解決に失敗しても submit は
-/// 既に成立済みなので warn に留める（配送と replay 記録は独立系統）。tap（pump）が assistant 側を
-/// 書くのと対になり、replay で user ⇄ assistant のターンが揃う。
 async fn record_user_message_if_transcriptless(
     state: &RepoState,
     lane: &str,
@@ -276,8 +233,6 @@ async fn record_user_message_if_transcriptless(
     let Ok(resolved) = resolved else {
         return;
     };
-    // 記録対象は pump の tap と揃える（replay_log を使うのは vpcode だけ）。Claude / Codex は
-    // native 履歴を読み、ACP engine（grok / opencode / agy）は host の控えが発話を持つ。
     if crate::conversation::EngineKind::from_agent(&resolved.agent)
         != Some(crate::conversation::EngineKind::Vpcode)
     {
@@ -296,11 +251,6 @@ async fn record_user_message_if_transcriptless(
     }
 }
 
-/// channel E（doc 34 §3）: wire delivery / delegation reconcile からの engine 直接注入。
-///
-/// `{lane, text}` — Tui の `lane_nudge`（PtySlot 直書き）の Chat 対応物。nudge 文言を 1 ターン
-/// として submit する。turn 実行中でも engine 側が queue するため任意時点で呼べる
-/// （doc 34 Step 0 spike ①実測）。
 pub(crate) async fn handle_conversation_nudge(
     state: &RepoState,
     payload: serde_json::Value,
@@ -313,10 +263,7 @@ pub(crate) async fn handle_conversation_nudge(
     if text.is_empty() {
         return Err("conversation_nudge: text 未指定".to_string());
     }
-    // doc 39 §3-1: wire 配送は常に **root**（lane の人格）に解決する。lane 宛の nudge を
-    // focused に注入すると「gui で別タブを見ている」だけで配送先が変わる誤配送になる
-    // （N=1 では root=focused=1 で従来と同一挙動）。lane パース失敗は session=None のまま
-    // ensure_and_submit_chat 側の同じパースが報告する（エラー文言の一元化）。
+    // wire 配送は常に root に解決する。focused に注入すると見ているタブ次第で誤配送になる。
     let session = crate::repo::lane::parse_address(lane).map(|addr| {
         crate::lane::session_registry::root(
             &addr.repo,
@@ -327,12 +274,6 @@ pub(crate) async fn handle_conversation_nudge(
     Ok(serde_json::json!({"status": "ok", "lane": lane}))
 }
 
-/// gui HITL (doc 35 PR1): PromptCard の回答を逆方向 `can_use_tool` へ書き戻す。
-///
-/// surface (vp-app) → daemon canvas channel → repo control → 本 dispatch。`request_id` は Question
-/// event 由来の control_response マッチング用。allow は `{lane, request_id, answers}`、deny は
-/// `{lane, request_id, behavior:"deny", message?}`。**ensure しない**（応答対象 engine 不在は Err —
-/// 質問した engine が死んでいたら応答先が無い、doc §2.3）。
 pub(crate) async fn handle_conversation_respond(
     state: &RepoState,
     payload: serde_json::Value,
@@ -348,7 +289,6 @@ pub(crate) async fn handle_conversation_respond(
     if request_id.is_empty() {
         return Err("conversation_respond: request_id 未指定".to_string());
     }
-    // behavior=="deny" のみ拒否、それ以外（既定 / "allow"）は許可 + answers を運ぶ。
     let decision = if payload.get("behavior").and_then(|v| v.as_str()) == Some("deny") {
         crate::conversation::PermissionDecision::Deny {
             message: payload
@@ -375,7 +315,6 @@ pub(crate) async fn handle_conversation_respond(
         .await
         .map_err(|e| format!("conversation_respond: {e}"))?;
     drop(pool);
-    // 書き戻し成功後だけ解除する。失敗時は回答可能な要求を残す。
     state
         .topic_router
         .conversation_progress
@@ -384,19 +323,6 @@ pub(crate) async fn handle_conversation_respond(
     Ok(serde_json::json!({"status": "ok", "lane": lane}))
 }
 
-/// doc 35 §5: 実行中 turn の中断（stop ボタン / Esc）。`{lane}` → `LanePool::interrupt_chat`。
-/// engine が中断に答えれば turn を止めるだけで process は生きたまま、次の submit を受けられる
-/// （中断に答えない ACP engine は共有 host が止める — [`crate::conversation::acp_host`]）。
-///
-/// **停止が engine に届かない時も Ok を返す**（2026-11-24）。`interrupt_chat` が Err になるのは、
-/// engine が居ない（未起動 / 寝かせた / 畳んだ）か、停止を受け取れない（ACP の host が終了済み、
-/// Claude の stdin に書けない）時で、どちらも turn は走っていない（Codex / vpcode の interrupt は
-/// 終了済みでも Ok を返すので、ここには来ない）。それでも GUI が「応答中」のまま残っていることが
-/// ある（終了を見逃した等）。GUI は応答中の間（Claude と Codex 以外の engine）、次の発話を
-/// 送信待ちに溜めて turn の終わりまで送らないので、残ったままだと停止も効かず次の発話も
-/// 送れない。そこで押された session の topic に `EngineExited` を流して下ろす（GUI は
-/// streaming を下ろし、送信待ちの発話を流す → その submit が engine を起こす）。
-/// 存在しない lane / session は従来どおり Err（どの会話を下ろすか決まらない）。
 pub(crate) async fn handle_conversation_interrupt(
     state: &RepoState,
     payload: serde_json::Value,
@@ -409,7 +335,6 @@ pub(crate) async fn handle_conversation_interrupt(
     let addr = crate::repo::lane::parse_address(lane)
         .ok_or_else(|| format!("conversation_interrupt: lane パース失敗: {lane}"))?;
     let pool = state.lane_pool.read().await;
-    // 押された session を先に決める（engine が居なくても、どの会話の「応答中」を下ろすかは決まる）。
     let session = pool
         .resolve_chat_session(&addr, session)
         .map_err(|e| format!("conversation_interrupt: {e}"))?
@@ -420,7 +345,6 @@ pub(crate) async fn handle_conversation_interrupt(
         tracing::info!(
             "conversation_interrupt: 停止が engine に届かない（{e}）→ EngineExited で応答中を下ろす"
         );
-        // route には pump と同じ canonical を流す（GUI はこの lane 名の topic を購読している）。
         state
             .topic_router
             .route(crate::protocol::RepoMessage::ConversationEvent {
@@ -435,7 +359,6 @@ pub(crate) async fn handle_conversation_interrupt(
     Ok(serde_json::json!({"status": "ok", "lane": lane}))
 }
 
-/// doc 35 §2.5 / PR3: permission mode の動的切替。`{lane, mode}` → LanePool::set_permission_mode_chat。
 pub(crate) async fn handle_conversation_set_permission_mode(
     state: &RepoState,
     payload: serde_json::Value,
@@ -462,9 +385,6 @@ pub(crate) async fn handle_conversation_set_permission_mode(
     Ok(serde_json::json!({"status": "ok", "lane": lane}))
 }
 
-/// doc 38: lane の session 一覧（registry + engine 生死 + 会話 id の view）。
-/// `{lane}` → `{lane, focused, sessions: [{key, agent, engine_session_id?, live, focused}]}`。
-/// Phase 2 の tab strip はこれを描くだけ（UI は state を持たない）。
 pub(crate) async fn handle_conversation_session_list(
     state: &RepoState,
     payload: serde_json::Value,
@@ -485,9 +405,6 @@ pub(crate) async fn handle_conversation_session_list(
     Ok(serde_json::json!({"lane": lane, "focused": focused, "sessions": sessions}))
 }
 
-/// doc 38: session を追加する（Phase 2 の chat header「+」の backend）。
-/// `{lane, agent?, focus?}` → `{lane, session}`。agent 省略 = lane の agent、focus 省略 = true
-/// （「+」で作った session にそのまま話しかける UX が既定）。engine は spawn しない（Draft）。
 pub(crate) async fn handle_conversation_session_create(
     state: &RepoState,
     payload: serde_json::Value,
@@ -509,17 +426,11 @@ pub(crate) async fn handle_conversation_session_create(
         .await
         .create_chat_session(&addr, agent, focus)
         .map_err(|e| format!("conversation_session_create: {e}"))?;
-    // doc 53 §12.4 R3c: 動詞は registry に書いた。実体を合わせるのは reconcile。
-    // Chat の engine は lazy なので普通は no-op — それでも呼ぶのは「**契機は判断を持たない**」
-    // ため（「今回は要らない」を動詞ごとに判断し始めると、要る場合を 1 つ取りこぼす）。
     state.reconcile_lane(&addr).await;
-    // doc 53 §11: roster が変わったので知らせる（GUI の pane 一覧は snapshot 1 本で供給される）。
     super::lane::lifecycle::emit_lane_update(state, &addr).await;
     Ok(serde_json::json!({"status": "ok", "lane": lane, "session": key}))
 }
 
-/// doc 38: focused session の切替。`{lane, session}`。registry 永続のみ（slot への注入 /
-/// eager resume spawn は Phase 3 の attach 状態機械で束ねて実装）。
 pub(crate) async fn handle_conversation_session_focus(
     state: &RepoState,
     payload: serde_json::Value,
@@ -539,16 +450,9 @@ pub(crate) async fn handle_conversation_session_focus(
         .await
         .focus_chat_session(&addr, session)
         .map_err(|e| format!("conversation_session_focus: {e}"))?;
-    // doc 53 §12.4 R3c: focused は intent の一部（registry）。実体側は reconcile。
     state.reconcile_lane(&addr).await;
     {
-        // doc 38 Phase 3（focused eager）: tab 切替 = その会話を見る宣言。新 focused の engine を
-        // eager に resume spawn する（切替後の初 submit を待たない）。mode=Tui の session（registry のみの
-        // 切替 = 正当）/ shell・legacy agent session（gui host なし）等は debug で飲む — 切替自体は成功。
-        //
-        // reconcile の**後**に置く: reconcile は「mode=Chat でない session の engine」を畳むので、
-        // 先に起こすと同じ lock 区間の外で畳まれ得る。順序は「intent を合わせる → 注視に応じて
-        // 起こす」（engine の eager は demand 側の判断 = reconcile の仕事ではない）。
+        // reconcile の後に置く: 先に起こすと mode=Chat でない session の engine として畳まれ得る。
         let mut pool = state.lane_pool.write().await;
         if let Err(e) = pool
             .ensure_chat_engine_reported(&addr, Some(session), &state.topic_router)
@@ -557,16 +461,10 @@ pub(crate) async fn handle_conversation_session_focus(
             tracing::debug!("conversation_session_focus: eager spawn せず（{e}）");
         }
     }
-    // doc 53 §11: focused も roster の一部（chip / tab の点灯先）なので知らせる。
     super::lane::lifecycle::emit_lane_update(state, &addr).await;
     Ok(serde_json::json!({"status": "ok", "lane": lane, "session": session}))
 }
 
-/// doc 38 Phase 3: session を取り除く（tab を閉じる）。`{lane, session}` →
-/// `{status, lane, session, focused}`（focused = 除去後の focus 先。GUI は list 再取得で追随）。
-/// status は `"ok"` / `"absent"`（session が既に無い = 冪等に成功、このとき focused は null）。
-/// root は registry が拒否（doc 39 §6 — 最後の 1 本の拒否を包含。GUI も root タブの × を
-/// 隠す = 多重防御）。lane を素に戻すのは Reset lane（fresh restart）の役目。
 pub(crate) async fn handle_conversation_session_remove(
     state: &RepoState,
     payload: serde_json::Value,
@@ -580,13 +478,6 @@ pub(crate) async fn handle_conversation_session_remove(
             .ok_or_else(|| "conversation_session_remove: session 未指定".to_string())?;
     let addr = crate::repo::lane::parse_address(lane)
         .ok_or_else(|| format!("conversation_session_remove: lane パース失敗: {lane}"))?;
-    // ✕ は**冪等**: 既に無い session の削除は Err でなく「既に無い（absent）」として成功させ、
-    // 名簿を push し直す。GUI は削除後の名簿 push で行 / tab を消す設計（doc 53 §11）だが、
-    // 何かの理由で push が反映されずに行が残ると、もう一度 ✕ を押した時に server の
-    // 「session が存在しません」がそのまま sidebar のエラーになっていた（2026-10-09 実機、
-    // creo-memories/lead #36: 1 回目の削除は成功、2 回目で Err）。冪等にすれば 2 回目は
-    // 名簿の再 push で取り残しが自己修復し、エラーも出ない。root の削除拒否（InvalidInput）
-    // と lane 不在は従来どおり Err。
     let focused = match state.lane_pool.read().await.remove_session(&addr, session) {
         Ok(f) => Some(f),
         Err(e) if is_session_not_found(&e) => {
@@ -597,18 +488,13 @@ pub(crate) async fn handle_conversation_session_remove(
         }
         Err(e) => return Err(format!("conversation_session_remove: {e:#}")),
     };
-    // doc 53 §12.4 R3c: registry から消えた session の実体（PtySlot / chat engine）は
-    // reconcile が畳む。旧実装は動詞が種類ごとに手で畳んでいて、A6 で term pane に ✕ が
-    // 出たとき **chat 側だけ畳んで PTY が孤児**になるバグを出した（doc 50 §4.6）。
     state.reconcile_lane(&addr).await;
-    // ⚠️ replay の破棄は reconcile の**後**。slot が生きている間に消すと `PtySlot::drop` の
-    // 最終 flush が書き戻して復活する（`restart_lane` の Reset 分岐が踏んだのと同じ罠）。
+    // replay の破棄は reconcile の後。slot が生きている間に消すと `PtySlot::drop` の最終 flush で復活する。
     state
         .lane_pool
         .read()
         .await
         .discard_session_traces(&addr, session);
-    // doc 53 §11: session が 1 本消えた = roster の変化。
     super::lane::lifecycle::emit_lane_update(state, &addr).await;
     Ok(serde_json::json!({
         "status": if focused.is_some() { "ok" } else { "absent" },
@@ -618,27 +504,12 @@ pub(crate) async fn handle_conversation_session_remove(
     }))
 }
 
-/// `remove_session` の Err が「session が既に無い」（registry の `NotFound`）か。
-/// `anyhow` の chain を辿って io::Error の kind で判定する（文言に依存しない）。
 fn is_session_not_found(e: &anyhow::Error) -> bool {
     e.chain()
         .filter_map(|c| c.downcast_ref::<std::io::Error>())
         .any(|io| io.kind() == std::io::ErrorKind::NotFound)
 }
 
-/// doc 39 §4: tui の ✨ New — 新 session を作って root をそれへ向ける。
-/// `{lane}` → `{lane, session}`。
-///
-/// R3c-2: 動詞は registry に書くだけで、新 root の実体は reconcile が立てる。
-/// **旧 root の pane はそのまま残る** — 旧実装は `restart_lane_orchestrated` で root slot を
-/// 張り替えていたので、代表が変わるたびに前の console が消えていた（doc 53 §12.4）。
-///
-/// ⚠️ **現在 client からの呼び手は無い**（doc 50 §4.6 A6）。picker の「✨ 新 ID から」は
-/// 「Add（Conversation を足す）+ Reborn（その場で始め直す）」の合成でしかないため撤去した。
-/// この verb は **Reborn の server 側の種**として残す — Reborn は「今の session を終えて
-/// 新しい session を同じ場所（Pane）で始める」操作で、root pane に適用したときの挙動が
-/// ちょうどこれ（旧 root を残すか閉じるかは Reborn の設計で決める）。
-/// A6 で lane 単位 mode の gate（旧「mode=Tui 限定」）は撤去済。
 pub(crate) async fn handle_conversation_session_new_root(
     state: &Arc<RepoState>,
     payload: serde_json::Value,
@@ -655,24 +526,11 @@ pub(crate) async fn handle_conversation_session_new_root(
         .await
         .create_root_session(&addr, payload.get("agent").and_then(|v| v.as_str()))
         .map_err(|e| format!("conversation_session_new_root: {e}"))?;
-    // doc 53 §12.4 R3c-2: **旧 root の console は残る**。旧実装は restart_lane_orchestrated で
-    // root slot を張り替えていたので、代表が変わるたびに前の pane が消えていた — session =
-    // Pane（doc 50）の今、代表の変更は pane の破棄ではない。reconcile は新 root の実体を
-    // 足すだけ（新 root は会話 id を持たないので bare で立つ）。
     state.reconcile_lane(&addr).await;
     super::lane::lifecycle::emit_lane_update(state, &addr).await;
     Ok(serde_json::json!({"status": "ok", "lane": lane, "session": key}))
 }
 
-/// doc 39 P3: Root 切替 picker — root（誰が lane の代表か）を既存 session へ向け替える
-/// （`{lane, session}` → `{lane, session}`）。
-///
-/// R3c-2: **実体には何も起きない**のが正しい — 対象 session の pane は既に在るので、
-/// reconcile から見て desired は変わらない（doc 53 §12.4）。旧実装は
-/// `restart_lane_orchestrated` で root slot を対象 session の会話に張り替えていた =
-/// 代表の変更を化身の置き換えと混同していた。
-///
-/// lane 単位 mode の gate は A6 で撤去（残る制限は既知 engine のみ — `switch_root_session` 参照）。
 pub(crate) async fn handle_conversation_session_switch_root(
     state: &Arc<RepoState>,
     payload: serde_json::Value,
@@ -694,26 +552,11 @@ pub(crate) async fn handle_conversation_session_switch_root(
         .await
         .switch_root_session(&addr, key)
         .map_err(|e| format!("conversation_session_switch_root: {e}"))?;
-    // doc 53 §12.4 R3c-2: 対象 session の pane は**既に在る**ので、reconcile から見て
-    // desired は変わらない = 実体には何も起きないのが正しい（旧実装は root slot を対象 session の
-    // 会話で張り替えていた = 代表の変更を化身の置き換えと混同していた）。呼ぶのは
-    // 「契機は判断を持たない」の規律と、代表値（pid / state）の導出をやり直すため。
     state.reconcile_lane(&addr).await;
     super::lane::lifecycle::emit_lane_update(state, &addr).await;
     Ok(serde_json::json!({"status": "ok", "lane": lane, "session": key}))
 }
 
-/// ensure（mode ガード + lazy spawn）→ submit（+ engine 死亡時 1 回の self-heal retry）の共通核。
-///
-/// `conversation_submit`（GUI 入力）と `conversation_nudge`（channel E）が共用する。`ctx` はエラー文言の
-/// 前置き（呼び出し元 method 名 — 嘘ログ防止のため呼び元を正しく名乗る）。
-/// payload の `images` を [`crate::conversation::ImageInput`] 列に写す（純関数）。
-///
-/// 形: `[{"media_type":"image/png","data":"<base64>"}, ...]`。不正な要素は**黙って落とす**
-/// （1 枚の取りこぼしで投入自体を失敗させない — text は届けたい）。省略 / 非配列は空。
-///
-/// ⚠️ base64 の妥当性はここでは検証しない。engine（claude）が弾いた場合は Error event として
-/// 会話面に出るので、VP 側で二重に検査しない（判定を 2 箇所に置かない）。
 fn parse_image_inputs(raw: Option<&serde_json::Value>) -> Vec<crate::conversation::ImageInput> {
     let Some(arr) = raw.and_then(|v| v.as_array()) else {
         return Vec::new();
@@ -745,7 +588,6 @@ pub(crate) async fn ensure_and_submit_chat(
     let addr = crate::repo::lane::parse_address(lane)
         .ok_or_else(|| format!("{ctx}: lane パース失敗: {lane}"))?;
 
-    // ensure（mode ガード + lazy spawn は LanePool = 法の番人が行う）。session=None は focused。
     state
         .lane_pool
         .write()
@@ -754,7 +596,6 @@ pub(crate) async fn ensure_and_submit_chat(
         .await
         .map_err(|e| format!("{ctx}: {e}"))?;
 
-    // submit（read lock — 他 lane の操作をブロックしない）。
     let submit_result = state
         .lane_pool
         .read()
@@ -767,7 +608,6 @@ pub(crate) async fn ensure_and_submit_chat(
         {
             return Err(format!("{ctx}: {e}"));
         }
-        // self-heal: engine が死んでいた場合は当該 session だけ落として 1 回だけ張り直す。
         tracing::warn!("{ctx} 失敗 → engine 再起動して retry: {e}");
         {
             let mut pool = state.lane_pool.write().await;
@@ -787,16 +627,7 @@ pub(crate) async fn ensure_and_submit_chat(
     Ok(())
 }
 
-/// session Mode（見え方）切替の共通実体（doc 50 §4.6 A6）。
-///
-/// 旧 `console_set_mode`（root 固定）と新 `session_set_mode`（session 明示）が共有する。
-/// 遷移の実体（旧エンジン stop → mode 永続 → 新エンジン起立）は `LanePool::set_session_mode`。
-/// 切替後の同一会話継続は cc_session `--resume` が担う。
-///
-/// **replay はここで撃たない** — client が新 pane を mount → topic を購読してから
-/// `conversation_demand_start`（chat）/ terminal subscribe（tui）で撃つ。動詞側で撃つと購読前
-/// replay の順序 race になる（非 retained topic で落ちる）。既存 `ConsoleNewSession` と同じ
-/// 「購読してから demand」の規律で、Reborn ⊃ replay（更新済 transcript の再読）を保証する。
+/// replay はここで撃たない。client が購読してから demand で撃つ（非 retained topic なので購読前に撃つと落ちる）。
 async fn apply_session_mode(
     state: &RepoState,
     lane: &str,
@@ -810,16 +641,8 @@ async fn apply_session_mode(
         .await
         .set_session_mode(addr, session, mode)
         .map_err(|e| format!("session_set_mode 失敗: {e}"))?;
-    // doc 53 §12.4 R3c: mode を書けば desired が変わる。**両方向を同じ 1 本が合わせる** —
-    // tui 方向は新 PtySlot が立って pump が張られ（「vp-app が購読を跨いで維持している」lane
-    // では demand が 1 のままで 0→1 hook が発火しないので、この契機が必須）、chat 方向は
-    // slot が畳まれて pump 台帳 entry が撤去される。健在な兄弟 pane は pid 照合で触られない
-    // （team-b 10 回目の「隣の pane の clear + 全 replay」は構造で再発しない）。
     state.reconcile_lane(addr).await;
     {
-        // doc 33 §9: chat へは engine を eager spawn（切替時に resume を開始 → session_init を
-        // 早く出す）。失敗しても切替自体は成功扱い（engine は次 submit で self-heal 再試行）。
-        // reconcile の後（`conversation_session_focus` と同じ「intent → 注視」の順序）。
         let mut pool = state.lane_pool.write().await;
         if mode == crate::lane::session_registry::SessionMode::Gui
             && let Err(e) = pool
@@ -831,17 +654,12 @@ async fn apply_session_mode(
             );
         }
     }
-    // doc 53 §11: mode は roster の一部（pane の kind を決める）ので知らせる。
     super::lane::lifecycle::emit_lane_update(state, addr).await;
     Ok(serde_json::json!({
         "status": "ok", "lane": lane, "session": session, "mode": mode.as_str()
     }))
 }
 
-/// doc 50 §4.6 A6: session = Pane の Mode 切替。`{lane, session, mode: "tui"|"gui"}`。
-///
-/// 名札の kind badge が任意 pane を切り替える経路（旧 lane 単位 `console_set_mode` の後継）。
-/// session は明示必須（root 決め打ちにしない）。replay は client が新 pane 購読後に撃つ。
 pub(crate) async fn handle_session_set_mode(
     state: &RepoState,
     payload: serde_json::Value,
@@ -860,16 +678,6 @@ pub(crate) async fn handle_session_set_mode(
     apply_session_mode(state, lane, &addr, session, mode).await
 }
 
-// doc 50 §4.6 A6: 旧 `console_set_mode`（lane 単位の Mode 切替）は撤去した。見え方は session の
-// 属性になり、切替は `session_set_mode {lane, session, mode}` 一本（名札 kind badge が撃つ）。
-// mode / mode の二語併存を PR 後に残さないため、GUI 移行と同じ PR で消している。
-
-/// doc 51 §1 A3b: session の「今なにを」自己申告を該当 session の conversation topic に注入する。
-///
-/// 発生源は AI 自身の `vp now` CLI（識別は spawn 時注入の `VP_REPO` / `VP_LANE` /
-/// `VP_SESSION_KEY` env）。daemon は値を保存しない — 非 retained topic への fire-and-forget
-/// （now-line は揮発。lane 行への掲揚で保持が要るのは Phase B の関心 — その時に retained 化を
-/// 判断する）。session 未指定は root（lane の代表）に読み替える。
 pub(crate) async fn handle_session_now(
     state: &RepoState,
     payload: serde_json::Value,
@@ -888,10 +696,8 @@ pub(crate) async fn handle_session_now(
     }
     let addr = crate::repo::lane::parse_address(lane)
         .ok_or_else(|| format!("session_now: lane パース失敗: {lane}"))?;
-    // ⚠️ route には **canonical を流す**（生の入力を流さない）。`vp now` は env（VP_LANE）
-    // 由来の lane 文字列を運ぶため、旧世代の spawn env（`root` 等）が混ざる。parse で
-    // 正規化した addr を捨てて raw を流すと、topic 上の lane が旧名のままになり、
-    // 新名 key で照合する GUI の now-line と一致せず**無音で表示されない**。
+    // route には parse で正規化した canonical を流す。env 由来の旧名 lane を流すと GUI の now-line が
+    // 一致せず無音で表示されない。
     let lane = addr.canonical();
     let session = match payload.get("session").and_then(serde_json::Value::as_u64) {
         Some(s) => s as crate::lane::session_registry::SessionKey,
@@ -917,22 +723,6 @@ pub(crate) async fn handle_session_now(
     Ok(serde_json::json!({ "ok": true, "lane": lane, "session": session }))
 }
 
-/// gui 設定切替: session の engine 別設定（model / effort 等）を **session 単位**で切替える
-/// （mako 裁定 2026-07-27 — doc 50 session=Pane。記録先は registry の `SessionEntry.settings`）。
-///
-/// `{lane, session, settings: EngineSettings | null}`。settings は externally tagged
-/// （`{"claude": {...}}` / `{"codex": {...}}` / `{"vpcode": {...}}`）。null / 省略 = 記録を消して
-/// engine 既定に戻す。
-///
-/// **engine の分岐は variant の match だけ**（mako 2026-09-21「if でエンジンを分けるのはやめよう」）:
-/// - Claude / vpcode: registry に intent を書き、稼働中 engine を drop → `ensure_chat_engine` で
-///   即再 spawn。`--resume` + 新 `--model` / `--effort` で**会話コンテキストを保ったまま**替わる（CC の
-///   `/model` の VP 版）。engine 不在（tui 中 / chat-idle）は記録のみ = 次 spawn から適用。
-///   ⚠️ 進行中の turn は engine drop で切れる（UI 側は streaming 中 picker を disable して抑止）。
-/// - Codex: 稼働中 host の runtime 設定を app-server RPC で変え、host が registry にも書く
-///   （host 不在なら Err — Codex は候補を host から引くため、開いてからでないと検証できない）。
-///
-/// settings の engine と session の agent の不一致は registry 書込（`set_settings`）が弾く。
 pub(crate) async fn handle_conversation_set_settings(
     state: &RepoState,
     payload: serde_json::Value,
@@ -961,9 +751,7 @@ pub(crate) async fn handle_conversation_set_settings(
     let addr = crate::repo::lane::parse_address(lane)
         .ok_or_else(|| format!("conversation_set_settings: lane パース失敗: {lane}"))?;
 
-    // agy / Muse: 稼働中 host に set_config_option を送り、engine の応答を待ってから registry に意図を
-    // 残す（doc 88 §6）。応答待ちの間 pool の lock を握らないよう、write lock を取る下の腕より
-    // 前で分ける。成否どちらでも roster（候補と現在値、失敗の文）を知らせる。
+    // 応答待ちの間 pool の lock を握らないよう、write lock を取る下の腕より前で分ける。
     if let Some(desired @ (EngineSettings::Agy(_) | EngineSettings::Muse(_))) = &settings {
         let result = apply_acp_intent_settings(state, &addr, session, desired).await;
         super::lane::lifecycle::emit_lane_update(state, &addr).await;
@@ -1003,10 +791,7 @@ pub(crate) async fn handle_conversation_set_settings(
                 unreachable!("ACP の設定は lock の前で処理済み")
             }
             Some(EngineSettings::Claude(_)) | Some(EngineSettings::Vpcode(_)) | None => {
-                // null（既定へ戻す）は「registry intent + respawn」で設定を運ぶ engine にだけ
-                // 意味がある。Codex（host の runtime 設定）/ Grok / OpenCode（engine 側で選ぶ）の
-                // session に null を送っても消す intent が無く、respawn だけが走ることになる
-                // （Codex なら runtime の mode / permission / queue が飛ぶ）ので弾く。
+                // null を送っても消す intent が無く respawn だけが走る（Codex なら runtime 設定が飛ぶ）ので弾く。
                 if settings.is_none() {
                     let reg = crate::lane::session_registry::load(
                         &addr.repo,
@@ -1035,10 +820,6 @@ pub(crate) async fn handle_conversation_set_settings(
                     settings.clone(),
                 )
                 .map_err(|e| format!("conversation_set_settings: 永続失敗: {e}"))?;
-                // 稼働中 engine の入替（drop → resume 付き eager 再 spawn）。spawn 失敗しても
-                // 記録は成功済みなので mode 切替と同様に成功扱い — 次 submit で self-heal される。
-                // 入替は当該 session の engine のみ（chat_engines は (lane, session) の 2 段 map）。
-                // disk が変わらなかった（同値 / 形式外で書かず）なら engine も触らない。
                 if changed
                     && pool.drop_chat_engine(&addr, Some(session))
                     && let Err(e) = pool
@@ -1053,26 +834,13 @@ pub(crate) async fn handle_conversation_set_settings(
             }
         }
     };
-    // settings は roster の一部（panel の effort picker の現在値 / model⇄effort の carry-over が
-    // `LaneSessionView.settings` を読む）ので、書き終えたら知らせる（doc 53 §11: session を変える
-    // 動詞の末尾で撃つ — 撃たないと次の定期 snapshot（5s）まで GUI が古い intent を見続け、
-    // 続けて片方を変えると古い intent で他方が上書きされる）。pool の write guard を離してから。
+    // 撃たないと次の定期 snapshot まで GUI が古い intent を見続け、続く変更で他方を上書きする。
     super::lane::lifecycle::emit_lane_update(state, &addr).await;
     tracing::info!("conversation_set_settings: lane={lane} session={session}");
     Ok(applied)
 }
 
-/// agy / Muse の設定切替（doc 88 §6・doc 91）: 軸ごとに engine へ当て、成功した軸だけを registry の意図に足す。
-///
-/// - model を先に当てる（[`AgySettings::config_pairs`] の順 — thought_level の候補は model で変わる）
-/// - 当てるたびに、選んである軸を engine の現在値に揃える（[`AgySettings::follow_engine`] —
-///   model の切替で thought_level が既定に戻ることがある、実測）
-/// - registry は 1 軸ごとに今の値を読んで書く（[`update_settings`] — 並んだ切替で軸を失わない）
-/// - 途中で弾かれたら、そこまでの成功は残して Err（engine の現在値と registry を食い違わせない）
-///
-/// [`AgySettings::config_pairs`]: crate::conversation::agy_settings::AgySettings::config_pairs
-/// [`AgySettings::follow_engine`]: crate::conversation::agy_settings::AgySettings::follow_engine
-/// [`update_settings`]: crate::lane::session_registry::update_settings
+/// model の切替で thought_level が既定に戻ることがあるので、当てるたびに engine の現在値へ揃える。
 async fn apply_acp_intent_settings(
     state: &RepoState,
     addr: &crate::repo::lane::LaneAddress,
@@ -1121,7 +889,6 @@ async fn apply_acp_intent_settings(
                     .unwrap_or_default();
                 match intent.with_value(&config_id, &value) {
                     Some(next) => Some(EngineSettings::Agy(next.follow_engine(&options))),
-                    // 知らない軸は意図に残さない（今の値をそのまま書き戻す = 変化なし）
                     None => current.cloned(),
                 }
             },
@@ -1135,7 +902,6 @@ async fn apply_acp_intent_settings(
 mod tests {
     use crate::repo::state::insert_test_lane;
 
-    // mem_1ChTGsc5BoJHRTqsjN5M4p: apply only successful axes to the correct session.
     #[tokio::test]
     async fn muse_settings_apply_and_partial_failure_preserve_registry() {
         use crate::conversation::acp_host::testing::{FakeAgent, Script};
@@ -1249,7 +1015,6 @@ mod tests {
         );
     }
 
-    // mem_1CeKURXkyMrGuvGzkzzfzE: RPC の成否とは別に起動失敗を対象 session へ配送する。
     #[tokio::test]
     async fn spawn_failure_from_chat_operations_reaches_the_conversation_topic() {
         use crate::conversation::ConversationEvent;
@@ -1288,7 +1053,6 @@ mod tests {
                 "session_set_mode",
             ] {
                 if method == "conversation_nudge" {
-                    // wire nudge は session payload ではなく root を解決する。
                     session_registry::set_root(&addr.repo, "lead", "claude", key).unwrap();
                 }
                 if method == "session_set_mode" {
@@ -1373,7 +1137,6 @@ mod tests {
         }
     }
 
-    // 実 engine の代わりに即終了するプロセスを置き、再 spawn だけを不在 cwd で失敗させる。
     #[cfg(unix)]
     #[tokio::test]
     async fn spawn_failure_on_settings_change_and_submit_retry_is_reported_once() {
@@ -1455,8 +1218,6 @@ mod tests {
         }
     }
 
-    /// Task mem_1Cex2VPFy3gQnXtpYqF1in: tests/fixtures/codex-chat-retry を PATH の
-    /// 先頭に置き、単独実行する。テスト用 peer は Codex の外部 JSONL 境界だけを置き換える。
     #[cfg(unix)]
     #[tokio::test]
     #[ignore = "requires the codex-chat-retry fixture on PATH and Python 3"]
@@ -1642,8 +1403,6 @@ mod tests {
                     break;
                 }
             }
-            // History demand publishes the cached Queue, then refreshes it from Codex.
-            // Model changes require that fresh Queue read to finish as well as the turn.
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 let mut cached_queue_seen = false;
                 loop {
@@ -1753,11 +1512,6 @@ mod tests {
             .drop_chat_engine(&addr, Some(session));
     }
 
-    /// channel E (doc 34): conversation_nudge dispatch の error 経路 4 種
-    /// (lane 未指定 / text 未指定 / parse 失敗 / lane 不在)。happy path は実 engine 要のため
-    /// conversation_host_roundtrip (ignored) と実機 dogfood で検証。
-    /// idle sweep で寝た Codex に「次に実行する / 今伝える」が来たら、未起動で弾かず起こして送る。
-    /// engine は存在しない cwd で起動させず、「未起動」で落ちていないこと（= 起こしに行ったこと）を見る。
     #[tokio::test]
     async fn codex_input_wakes_sleeping_engine_for_add_and_steer() {
         use crate::lane::session_registry::{self, SessionMode};
@@ -1810,7 +1564,6 @@ mod tests {
         use crate::repo::unison_server::dispatch_repo_method;
 
         let state = build_test_app_state().await;
-        // lane 未指定
         let res = dispatch_repo_method(
             &state,
             "conversation_nudge",
@@ -1818,7 +1571,6 @@ mod tests {
         )
         .await;
         assert!(res.is_err(), "lane 未指定は Err: {res:?}");
-        // text 未指定
         let res = dispatch_repo_method(
             &state,
             "conversation_nudge",
@@ -1826,7 +1578,6 @@ mod tests {
         )
         .await;
         assert!(res.is_err(), "text 未指定は Err: {res:?}");
-        // parse 失敗 (lane address 形式でない)
         let res = dispatch_repo_method(
             &state,
             "conversation_nudge",
@@ -1834,7 +1585,6 @@ mod tests {
         )
         .await;
         assert!(res.is_err(), "parse 不能 lane は Err: {res:?}");
-        // lane 不在 (ensure_chat_engine が Lane not found)
         let res = dispatch_repo_method(
             &state,
             "conversation_nudge",
@@ -1844,16 +1594,12 @@ mod tests {
         assert!(res.is_err(), "不在 lane への nudge は Err: {res:?}");
     }
 
-    /// doc 35 PR1: conversation_respond dispatch の error 経路 4 種
-    /// (lane 未指定 / request_id 未指定 / parse 失敗 / engine 不在)。happy path は実 engine 要のため
-    /// conversation_host_question_roundtrip (ignored) と実機 dogfood で検証。
     #[tokio::test]
     async fn conversation_respond_dispatch_error_paths() {
         use crate::repo::state::build_test_app_state;
         use crate::repo::unison_server::dispatch_repo_method;
 
         let state = build_test_app_state().await;
-        // lane 未指定
         let res = dispatch_repo_method(
             &state,
             "conversation_respond",
@@ -1861,7 +1607,6 @@ mod tests {
         )
         .await;
         assert!(res.is_err(), "lane 未指定は Err: {res:?}");
-        // request_id 未指定
         let res = dispatch_repo_method(
             &state,
             "conversation_respond",
@@ -1869,7 +1614,6 @@ mod tests {
         )
         .await;
         assert!(res.is_err(), "request_id 未指定は Err: {res:?}");
-        // parse 失敗 (lane address 形式でない)
         let res = dispatch_repo_method(
             &state,
             "conversation_respond",
@@ -1877,7 +1621,6 @@ mod tests {
         )
         .await;
         assert!(res.is_err(), "parse 不能 lane は Err: {res:?}");
-        // engine 不在 (respond_permission_chat が chat engine 未起動)。ensure しないので Err。
         let res = dispatch_repo_method(
             &state,
             "conversation_respond",
@@ -1887,8 +1630,6 @@ mod tests {
         assert!(res.is_err(), "engine 不在への respond は Err: {res:?}");
     }
 
-    /// doc 38: session registry RPC 3 本の error 経路（lane 未指定 / parse 失敗 / lane 不在 /
-    /// session 未指定）。happy path は LanePool 側のテスト（lanes_state）が持つ。
     #[tokio::test]
     async fn conversation_session_rpc_dispatch_error_paths() {
         use crate::repo::state::build_test_app_state;
@@ -1901,10 +1642,8 @@ mod tests {
             "conversation_session_focus",
             "conversation_session_remove",
         ] {
-            // lane 未指定
             let res = dispatch_repo_method(&state, method, serde_json::json!({})).await;
             assert!(res.is_err(), "{method}: lane 未指定は Err: {res:?}");
-            // parse 失敗
             let res = dispatch_repo_method(
                 &state,
                 method,
@@ -1912,7 +1651,6 @@ mod tests {
             )
             .await;
             assert!(res.is_err(), "{method}: parse 不能 lane は Err: {res:?}");
-            // lane 不在（pool 空）
             let res = dispatch_repo_method(
                 &state,
                 method,
@@ -1921,7 +1659,6 @@ mod tests {
             .await;
             assert!(res.is_err(), "{method}: 不在 lane は Err: {res:?}");
         }
-        // focus は session 必須。
         let res = dispatch_repo_method(
             &state,
             "conversation_session_focus",
@@ -1931,8 +1668,6 @@ mod tests {
         assert!(res.is_err(), "session 未指定の focus は Err: {res:?}");
     }
 
-    /// ✕ は冪等: 既に無い session の削除は Err でなく `status: "absent"` で成功し、root の削除と
-    /// lane 不在は従来どおり Err（2026-10-09 実機の「2 回目の ✕ で session が存在しません」対策）。
     #[tokio::test]
     async fn session_remove_is_idempotent_for_absent_session_but_still_rejects_root() {
         use crate::repo::lane::{LaneAddress, LaneInfo, LaneState};
@@ -1962,7 +1697,6 @@ mod tests {
                 flow_state: None,
             });
         }
-        // #2 を作って消す → 2 回目は absent で成功
         let res = dispatch_repo_method(
             &state,
             "lane_slot_new",
@@ -1988,7 +1722,6 @@ mod tests {
         .expect("2 回目は Err にしない（冪等）");
         assert_eq!(second["status"], "absent");
         assert!(second["focused"].is_null());
-        // root は従来どおり拒否（InvalidInput は NotFound ではない）
         let root = dispatch_repo_method(
             &state,
             "conversation_session_remove",
@@ -1996,7 +1729,6 @@ mod tests {
         )
         .await;
         assert!(root.is_err(), "root の削除は Err のまま: {root:?}");
-        // lane 不在も Err
         let missing = dispatch_repo_method(
             &state,
             "conversation_session_remove",
@@ -2006,15 +1738,6 @@ mod tests {
         assert!(missing.is_err());
     }
 
-    /// **✕ の end-to-end（dispatch → 動詞 → reconcile → replay 破棄）**（doc 53 §12.4 / R3c-1）。
-    ///
-    /// R3c で「動詞は registry に書くだけ / 実体は reconcile が畳む」に割れたので、**配線が
-    /// 繋がっているか**は handler を通してしか見えない（LanePool 単体テストは動詞と reconcile を
-    /// テストが手で並べるため、本番で片方を呼び忘れても緑になる）。
-    ///
-    /// 併せて**順序**も固定する: `PtySlot::drop` は最終 flush で replay を disk に書き戻すので、
-    /// replay 破棄が reconcile より前だと消したそばから復活する。ここでは slot に固有の目印を
-    /// 出力させ、✕ の後にそれが**残っていない**ことを見る（team-b 指摘 2026-07-26）。
     #[cfg(unix)]
     #[tokio::test]
     async fn session_remove_drops_slot_and_replay_through_dispatch() {
@@ -2029,7 +1752,6 @@ mod tests {
         let lane = addr.to_string();
         let cwd = std::env::temp_dir().to_string_lossy().to_string();
 
-        // agent="shell" の lane + root slot（root は ✕ できないので #2 を足して閉じる）。
         {
             let mut pool = state.lane_pool.write().await;
             pool.insert(LaneInfo {
@@ -2058,11 +1780,7 @@ mod tests {
         .expect("lane_slot_new");
         let session = res["session"].as_u64().expect("session") as u32;
 
-        // #2 の slot を **replay_path 付き**で立て直し、固有の目印を出力させる。
-        //
-        // ⚠️ ここが**順序の罠を検出できる形**にする鍵: replay を持たない test slot だと Drop が
-        // 何も書かないので、`discard_session_traces` を reconcile の**前**に動かしても緑のまま
-        // 通ってしまう（= 壊し方を先に決める規律。この test は逆順にすると赤くなる）。
+        // replay を持つ slot でないと Drop が何も書かず、`discard_session_traces` を reconcile の前に動かしても緑になる。
         let replay = crate::daemon::pty_slot::replay_file_path_session(
             &addr.repo,
             crate::repo::agent_spawner::lane_label(&addr),
@@ -2079,7 +1797,6 @@ mod tests {
                 Some(replay.clone()),
             )
             .expect("PTY spawn");
-            // 出力が replay buffer に入るまで待つ（空 buffer は Drop が書かない）。
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await;
             state
                 .lane_pool
@@ -2108,8 +1825,6 @@ mod tests {
                 .any(|s| s.key == session),
             "registry からも消える"
         );
-        // 「file が消えたか」ではなく「**旧画面が残っていないか**」を見る
-        // （[[verify-the-cleanup-not-just-the-disappearance]]）。
         let ghost = std::fs::read(&replay)
             .map(|b| String::from_utf8_lossy(&b).contains("GHOST_SCREEN"))
             .unwrap_or(false);
@@ -2120,10 +1835,6 @@ mod tests {
         );
     }
 
-    /// 停止を押した session に chat engine が居ない（未起動 / 寝かせた / 畳んだ）時は、その
-    /// session の conversation topic に `EngineExited` を流して Ok を返す。GUI に取り残された
-    /// 「応答中」を停止 1 回で下ろし、送信待ちの発話を流せるようにする（2026-11-24、agy の chat が
-    /// 止まらず次の発話も送れなくなった件。GUI は `engine_exited` で streaming を下ろし pending を流す）。
     #[tokio::test]
     async fn interrupt_without_engine_releases_the_streaming_left_in_the_gui() {
         use crate::conversation::ConversationEvent;
@@ -2157,8 +1868,6 @@ mod tests {
             .await;
         let lane = address.to_string();
 
-        // ⚠️ 入力はあえて**旧 3 分節形**（`vp/sub/stuck`）。route には parse で正規化した canonical を
-        // 流す契約（session_now と同じ）。生の入力を流すと GUI が購読する topic に届かない。
         let resp = dispatch_repo_method(
             &state,
             "conversation_interrupt",
@@ -2189,7 +1898,6 @@ mod tests {
             other => panic!("想定外の message: {other:?}"),
         }
 
-        // 存在しない session は従来どおり Err。どの会話を下ろすか決まらないので何も流さない。
         let err = dispatch_repo_method(
             &state,
             "conversation_interrupt",
@@ -2204,9 +1912,6 @@ mod tests {
         );
     }
 
-    /// slot は残っているが engine が終了している（ACP の host が終了済みで、停止を受け取れない）時も、
-    /// 押された session の topic に `EngineExited` を流して Ok を返す。
-    /// 落ちるべき壊し方: slot が無い時だけ流し、`host.interrupt()` の Err を Err のまま返す。
     #[tokio::test]
     async fn interrupt_to_an_exited_engine_also_releases_the_streaming() {
         use crate::conversation::acp_host::testing::{FakeAgent, Script};
@@ -2238,7 +1943,6 @@ mod tests {
             flow_state: None,
         });
 
-        // 偽の agent につないだ host を確定させてから、engine を終了させる。
         let (agent, connector) = FakeAgent::new(Script::default());
         let host = AcpAgentHost::spawn_with(
             AcpHostConfig {
@@ -2267,7 +1971,6 @@ mod tests {
             1,
             ChatEngineSlot {
                 host: ChatHost::Agy(host),
-                // pump は持たない（topic に出るのは handler が流す分だけ）。
                 pump: tokio::spawn(async {}),
                 last_event_at: Default::default(),
                 turn_active: Default::default(),
@@ -2302,10 +2005,6 @@ mod tests {
         }
     }
 
-    /// 生きている engine が停止を受け取った時（`interrupt_chat` が Ok）は、topic に何も流さない。
-    /// turn の終わりは engine が出す（普通の停止のたびに `EngineExited` を流すと、GUI が 💤 休眠を出し、
-    /// subagent を閉じ、送信待ちの発話を turn の終わりより先に流してしまう）。
-    /// 落ちるべき壊し方: `interrupt_chat` の結果を見ずに `EngineExited` を流す。
     #[tokio::test]
     async fn interrupt_to_a_live_engine_routes_nothing() {
         use crate::conversation::acp_host::testing::{FakeAgent, Script};
@@ -2336,7 +2035,6 @@ mod tests {
             flow_state: None,
         });
 
-        // 偽の agent につないだ host を確定させ、生かしたまま slot に差す。
         let (_agent, connector) = FakeAgent::new(Script::default());
         let host = AcpAgentHost::spawn_with(
             AcpHostConfig {
@@ -2386,9 +2084,6 @@ mod tests {
         );
     }
 
-    /// doc 51 §1 A3b: `session_now`（`vp now` の daemon 側）が NowLine event を該当 session の
-    /// conversation topic に注入する。session は message の別 field で運ぶ（doc 38 落とし穴① —
-    /// topic key は per-lane のまま）。非 retained なので subscribe が先。
     #[tokio::test]
     async fn session_now_routes_nowline_to_session_topic() {
         use crate::conversation::ConversationEvent;
@@ -2403,8 +2098,6 @@ mod tests {
             .subscribe("repo/conversation/data/vp~lane~lead/event")
             .await;
 
-        // ⚠️ 入力はあえて**旧世代の env 形**（`vp/root`）。session_now は parse で正規化した
-        // canonical を route する契約なので、旧 env の agent からでも新名 topic に届くことを固定。
         let resp = dispatch_repo_method(
             &state,
             "session_now",
@@ -2437,7 +2130,6 @@ mod tests {
             other => panic!("想定外の message: {other:?}"),
         }
 
-        // 空 text は明示エラー（無音の no-op にしない）。
         let err = dispatch_repo_method(
             &state,
             "session_now",
@@ -2448,22 +2140,15 @@ mod tests {
         assert!(err.contains("text"), "エラーが理由を運ぶ: {err}");
     }
 
-    /// conversation_set_settings は **settings の variant と当該 session の agent** で決まる
-    /// （旧 mako 裁定 2026-07-27 の session 単位を継承）。cross-engine lane（#812）で lane agent と
-    /// 食い違っても、**同一 lane 内で session ごとに可否が分かれる**ことを固定する。engine の
-    /// 分岐は文字列でなく variant（2026-09-21）。
     #[tokio::test]
     async fn conversation_set_settings_gates_on_session_agent() {
         use crate::repo::lane::{LaneAddress, LaneInfo, LaneState};
         use crate::repo::state::build_test_app_state;
         use crate::repo::unison_server::dispatch_repo_method;
 
-        // session_registry は vp_state_dir() を読む → tempdir に隔離。
         let _state_dir = crate::test_env::state_dir_async().await;
         let state = build_test_app_state().await;
 
-        // sub LaneInfo を組む（chat engine 不在なので drop→ensure の engine 入替は
-        // no-op — drop_chat_engine が false を返し ensure は走らない）。
         let build = |name: &str, agent: &str| LaneInfo {
             id: Default::default(),
             address: LaneAddress::sub("vp", name),
@@ -2481,7 +2166,6 @@ mod tests {
             flow_state: None,
         };
 
-        // cross-engine lane: lane 固定 agent=codex、session 1 = codex / session 2 = claude（root）。
         crate::lane::session_registry::create_root(
             "vp",
             "mixed",
@@ -2497,7 +2181,6 @@ mod tests {
             .insert(build("mixed", "codex"));
         let lane = LaneAddress::sub("vp", "mixed").to_string();
 
-        // claude session（key=2）に claude settings → 成功。永続先は **当該 session** の registry entry。
         dispatch_repo_method(
             &state,
             "conversation_set_settings",
@@ -2525,8 +2208,6 @@ mod tests {
             "他 session は無傷（per-session — 旧 lane 単位との違いの核）"
         );
 
-        // codex session（key=1）に claude settings → engine 不一致で Err（誤適用しない）。
-        // ⚠️ Codex の variant は host 経由（configure_codex）なのでこの test では host 不在 Err。
         let err = dispatch_repo_method(
             &state,
             "conversation_set_settings",
@@ -2536,8 +2217,6 @@ mod tests {
         .expect_err("codex session に claude settings は書けない");
         assert!(err.contains("一致しません"), "engine 不一致を指す: {err}");
 
-        // codex session に null（既定へ戻す）→ Codex の settings は VP からは戻せないので Err
-        //（旧実装も Codex に model 無しは Err — respawn だけが走る退行を作らない）。
         let err = dispatch_repo_method(
             &state,
             "conversation_set_settings",
@@ -2547,7 +2226,6 @@ mod tests {
         .expect_err("codex session に null は Err");
         assert!(err.contains("戻せません"), "{err}");
 
-        // 形式外の settings（未知の engine key）は deserialize で Err。
         let err = dispatch_repo_method(
             &state,
             "conversation_set_settings",
@@ -2566,7 +2244,6 @@ mod tests {
         .expect_err("Grok の実 host が無ければ registry には書かない");
         assert!(err.contains("grok の chat が起動していません"), "{err}");
 
-        // session 未指定は Err（root 決め打ちにしない — session_set_mode と同じ規律）。
         let err = dispatch_repo_method(
             &state,
             "conversation_set_settings",
@@ -2577,7 +2254,6 @@ mod tests {
         assert!(err.contains("session"), "{err}");
     }
 
-    /// conversation_submit の lane / prompt 欠落は graceful Err（claude 不要）。
     #[tokio::test]
     async fn conversation_submit_missing_fields_is_graceful() {
         use crate::repo::state::build_test_app_state;
@@ -2604,7 +2280,6 @@ mod tests {
             .is_err(),
             "prompt 欠落は Err"
         );
-        // pool 未登録 lane への submit も graceful Err（engine spawn は起きない）。
         assert!(
             dispatch_repo_method(
                 &state,
@@ -2617,8 +2292,6 @@ mod tests {
         );
     }
 
-    /// doc 33 の法: mode=tui の lane への conversation_submit は Err（暗黙切替しない）。
-    /// claude 不要 — mode ガードは engine spawn 前に弾く。
     #[tokio::test]
     async fn conversation_submit_rejected_in_tui_mode() {
         use crate::lane::session_registry::SessionMode;
@@ -2634,35 +2307,24 @@ mod tests {
         )
         .await
         .expect_err("tui mode は Err");
-        // ⚠️ 旧 assertion は `contains("console_set_mode") || contains("mode")` で、`||` の第 2 項が
-        // 何にでも当たるため **撤去済 verb を案内し続けていることを検知できなかった**（team-b review
-        // 2026-07-25）。案内する verb 名そのものを固定する（動詞を rename したらここが落ちる）。
         assert!(
             err.contains("session_set_mode"),
             "現役の切替 verb を案内するメッセージであること: {err}"
         );
     }
 
-    // doc 50 §4.6 A6: 旧 `console_set_mode_validates_and_transitions` は動詞ごと撤去した
-    // （検証内容は下の `session_set_act_*` が session 単位で引き継いでいる）。
-
-    /// doc 50 §4.6 A6: `session_set_mode` は session 明示必須で、その session の mode を切り替える。
-    /// 旧 `console_set_mode`（root 固定）と同じ実体に委譲されるが、session を省略できない。
     #[tokio::test]
     async fn session_set_mode_requires_session_and_switches_that_session() {
         use crate::lane::session_registry::{self, SessionMode};
         use crate::repo::state::build_test_app_state;
         use crate::repo::unison_server::dispatch_repo_method;
 
-        // set_session_mode は registry（disk = vp_state_dir）を読み書きする → tempdir に隔離。
-        // ⚠️ 隔離しないと実 state dir を汚染し、**2 回目以降の run で mode が既に chat のため
-        // no-op 早期 return して落ちる**（= 実行順・実行回数に依存する偽の緑/赤）。
+        // 隔離しないと実 state dir を汚染し、2 回目以降の run が no-op 早期 return で落ちる。
         let _state_dir = crate::test_env::state_dir_async().await;
         let state = build_test_app_state().await;
         let addr = insert_test_lane(&state, "vptest-ssa", SessionMode::Tui).await;
         let lane = "vptest-ssa/lead";
 
-        // session 省略は Err（root 決め打ちにしない = 誤配送を黙って起こさない）。
         assert!(
             dispatch_repo_method(
                 &state,
@@ -2673,7 +2335,6 @@ mod tests {
             .is_err(),
             "session 未指定は Err"
         );
-        // mode 不正も Err。
         assert!(
             dispatch_repo_method(
                 &state,
@@ -2685,7 +2346,6 @@ mod tests {
             "mode 不正は Err"
         );
 
-        // root session の tui→chat（engine-less でも registry が更新される）。
         let root = crate::repo::lane::LanePool::root_session_key(&addr);
         let res = dispatch_repo_method(
             &state,
@@ -2696,9 +2356,6 @@ mod tests {
         .expect("tui→chat ok");
         assert_eq!(res["mode"], "gui");
         assert_eq!(res["session"], root);
-        // registry（disk SSOT）に mode が永続し、読み手（root_mode 直読）が新しい値を見る。
-        // doc 53 R1: 旧 root cache は退役 — 「cache も追従する」の性質は「読み手が SSOT を
-        // 直読する」に言い直された（§8.6: テストの消滅 = 性質の消滅にしない）。
         assert_eq!(
             session_registry::root_mode(&addr.repo, "lead"),
             SessionMode::Gui,
@@ -2710,7 +2367,6 @@ mod tests {
             "boot spawn / nudge 配送が使う読み手（pool.root_mode）が新しい mode を見る"
         );
 
-        // 同一 mode への再切替は no-op Ok。
         dispatch_repo_method(
             &state,
             "session_set_mode",
@@ -2719,7 +2375,6 @@ mod tests {
         .await
         .expect("chat→chat no-op ok");
 
-        // 実在しない session は Err（registry の住人だけが切り替えられる）。
         assert!(
             dispatch_repo_method(
                 &state,
@@ -2732,11 +2387,6 @@ mod tests {
         );
     }
 
-    /// doc 50 §4.6 A6 ②: Chat 化の可否は **その session の agent** の能力で決まる。
-    ///
-    /// GUI 側 badge も同じ能力表（`chat_capable`）で gating するが、**server が最終的な門番**。
-    /// root 決め打ちにしないこと（非 root は engine が違いうる — shell の console を chat に
-    /// しようとしても、その session の agent で弾く）を固定する。
     #[tokio::test]
     async fn session_set_mode_gui_requires_chat_capable_agent() {
         use crate::lane::session_registry::{self, SessionMode};
@@ -2748,7 +2398,6 @@ mod tests {
         let addr = insert_test_lane(&state, "vptest-cap", SessionMode::Tui).await;
         let lane = "vptest-cap/lead";
 
-        // lane の agent は conversation（chat 可能）だが、**非 root に shell の session** を足す。
         let shell = session_registry::create(
             &addr.repo,
             "lead",
@@ -2759,7 +2408,6 @@ mod tests {
         )
         .expect("shell session 作成");
 
-        // その session を chat にしようとすると、**その session の agent（shell）**で弾かれる。
         let err = dispatch_repo_method(
             &state,
             "session_set_mode",
@@ -2772,8 +2420,6 @@ mod tests {
             "エラーは能力不足を説明する（got={err}）"
         );
 
-        // 逆向き（chat → tui）は engine を問わず可能（tui は login shell に流し込むだけ）。
-        // shell session は既に tui なので no-op Ok になることで「拒否されない」ことを示す。
         dispatch_repo_method(
             &state,
             "session_set_mode",
@@ -2783,9 +2429,6 @@ mod tests {
         .expect("tui 方向は engine を問わず通る");
     }
 
-    /// 実機統合: mode=chat の lane への conversation_submit が engine を lazy spawn し、ConversationEvent が
-    /// `repo/conversation/data/{lane}/event` topic に届く repo 終端 round-trip を検証する。
-    /// `cargo test -p vantage-point --ignored conversation_submit_roundtrip`（要 claude CLI）。
     #[tokio::test]
     #[ignore = "requires claude CLI + subscription"]
     async fn conversation_submit_roundtrip() {
@@ -2797,11 +2440,8 @@ mod tests {
         use std::time::Duration;
 
         let state = build_test_app_state().await;
-        // doc 33: submit には mode=chat の lane が pool に要る。
-        // repo 名はテスト固有にする — 実在 repo だと registry の会話 id が本物の
-        // session id を返し、temp cwd との不整合で resume が失敗する。
+        // 実在 repo だと registry の本物の会話 id で resume して temp cwd と食い違うので、repo 名はテスト固有にする。
         insert_test_lane(&state, "vptest-c1-rt", SessionMode::Gui).await;
-        // conversation data は非 retained なので submit 前に subscribe。
         let (_id, mut srx) = state
             .topic_router
             .subscribe("repo/conversation/data/vptest-c1-rt~lead/event")
@@ -2864,7 +2504,6 @@ mod tests {
         assert!(both.contains("📋 未配達の委譲 1 件:"));
         assert!(both.ends_with("</system-reminder>\n\n元の質問"));
 
-        // 剥がしたら元プロンプトに完全復帰する
         assert_eq!(
             crate::conversation::transcript::clean_user_message_text(&both).as_deref(),
             Some("元の質問")
@@ -2887,11 +2526,9 @@ mod tests {
         let _isolated = crate::test_env::state_dir_async().await;
         let state = crate::repo::state::build_test_app_state().await;
         let addr = insert_test_lane(&state, "wire-inject-test", SessionMode::Gui).await;
-        // root の agent を agy に揃える（テスト用 FakeAgent を載せる）
         session_registry::create_root(&addr.repo, "lead", "claude", "agy", SessionMode::Gui)
             .unwrap();
         let root_key = session_registry::load(&addr.repo, "lead", "claude").root;
-        // 非 root の補助タブを作成し、focused は非 root に向ける
         let side_key =
             session_registry::create(&addr.repo, "lead", "claude", "agy", SessionMode::Gui, true)
                 .unwrap();
@@ -2911,7 +2548,6 @@ mod tests {
             })
         })));
 
-        // root / side それぞれに FakeAgent を登録（pump 付きで replay も検証）
         let mount_fake = |session_key: u32, router: Arc<crate::repo::topic_router::TopicRouter>| {
             let (agent, connector) = FakeAgent::new(Script::default());
             let host = AcpAgentHost::spawn_with(
@@ -2962,7 +2598,6 @@ mod tests {
             pool.insert_chat_engine_for_test(&addr, side_key, side_slot);
         }
 
-        // 1. session=None だが focused は side_key（非 root）→ 未読を混ぜない・fetcher も呼ばない
         dispatch_repo_method(
             &state,
             "conversation_submit",
@@ -2986,7 +2621,6 @@ mod tests {
             .to_string();
         assert_eq!(side_prompt_text, "補助タブの質問");
 
-        // 2. 明示 root session へ submit → 未読 2 件の <system-reminder> が前置される
         dispatch_repo_method(
             &state,
             "conversation_submit",
@@ -3020,7 +2654,6 @@ mod tests {
         assert!(root_prompt_text.contains("未読の wire メッセージが 2 件あります"));
         assert!(root_prompt_text.ends_with("</system-reminder>\n\n本題をよろしく"));
 
-        // 3. ACP 控え replay を要求しても、TopicRouter に届く UserMessage に <system-reminder> は一切出ない
         let topic = format!(
             "repo/conversation/data/{}/event",
             addr.canonical().replace('/', "~")
@@ -3060,8 +2693,6 @@ mod tests {
             "元の発話自体は replay に残る: {replayed_users:?}"
         );
 
-        // 4. Vpcode 向け record_user_message_if_transcriptless は素の prompt を書き、
-        //    万一 replay_log に <system-reminder> が混入しても conversation_replay が剥がして配信する
         let vpcode_key = session_registry::create(
             &addr.repo,
             "lead",
@@ -3079,7 +2710,6 @@ mod tests {
         )
         .await;
         let vpcode_label = session_registry::session_label("lead", vpcode_key);
-        // 汚染された古いログ行も1件混ぜて防御的除去も証明する
         crate::conversation::replay_log::append(
             &addr.repo,
             &vpcode_label,
@@ -3130,7 +2760,6 @@ mod tests {
         let _isolated = crate::test_env::state_dir_async().await;
         let state = crate::repo::state::build_test_app_state().await;
 
-        // sub lane を登録（root = Gui）
         let sub_addr = LaneAddress::sub("myrepo", "feat-x");
         session_registry::set_root_mode("myrepo", "feat-x", "claude", SessionMode::Gui).unwrap();
         state.lane_pool.write().await.insert(LaneInfo {
@@ -3151,14 +2780,12 @@ mod tests {
         });
 
         let root_key = session_registry::load("myrepo", "feat-x", "claude").root;
-        // session=None かつ focused == root → sub lane の canonical wire address が返る
         assert_eq!(
             super::resolve_root_wire_agent(&state, &sub_addr, None)
                 .await
                 .as_deref(),
             Some("agent@myrepo/feat-x")
         );
-        // 明示 Some(root_key) でも返る
         assert_eq!(
             super::resolve_root_wire_agent(&state, &sub_addr, Some(root_key))
                 .await
@@ -3166,7 +2793,6 @@ mod tests {
             Some("agent@myrepo/feat-x")
         );
 
-        // 非 root を作って focus を移すと session=None も Some(side) も None になる
         let side = session_registry::create(
             "myrepo",
             "feat-x",
@@ -3184,7 +2810,6 @@ mod tests {
             super::resolve_root_wire_agent(&state, &sub_addr, Some(side)).await,
             None
         );
-        // root を明示指定すれば引き続き許可
         assert_eq!(
             super::resolve_root_wire_agent(&state, &sub_addr, Some(root_key))
                 .await
@@ -3192,7 +2817,6 @@ mod tests {
             Some("agent@myrepo/feat-x")
         );
 
-        // Tui mode の root には注入しない
         let tui_addr = insert_test_lane(&state, "tui-only", SessionMode::Tui).await;
         assert_eq!(
             super::resolve_root_wire_agent(&state, &tui_addr, None).await,
@@ -3204,7 +2828,6 @@ mod tests {
     async fn query_wire_unread_with_fails_open_on_error_and_timeout() {
         use std::time::Duration;
 
-        // 1. 両方エラー → (0, None)
         let (total, deleg) = super::query_wire_unread_with(
             "agent@vp",
             async { Err("daemon unreachable".to_string()) },
@@ -3215,7 +2838,6 @@ mod tests {
         assert_eq!(total, 0);
         assert_eq!(deleg, None);
 
-        // 2. delegation 側だけタイムアウトしても unread 側の結果は活かされる
         let (total2, deleg2) = super::query_wire_unread_with(
             "agent@vp",
             async { Ok(serde_json::json!({ "total": 4 })) },
@@ -3226,7 +2848,6 @@ mod tests {
         assert_eq!(total2, 4);
         assert_eq!(deleg2, None);
 
-        // 3. 両方タイムアウトでも deadline 付近で (0, None) を返してブロックしない
         let start = std::time::Instant::now();
         let (total3, deleg3) = super::query_wire_unread_with(
             "agent@vp",

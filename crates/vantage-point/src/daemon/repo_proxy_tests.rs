@@ -1,8 +1,3 @@
-//! mem_1ChFcDcS19UU6vAiWpq6x8: daemon や repo/agent を起動せず、実 channel の
-//! フレームと repo routing を検証する。空の runtime registry が返す path 付き error で、
-//! 選択した path が runtime dispatcher に届いたことを確認する。
-//! 実際の session mode 切替は別の実機確認で扱う。
-
 use super::*;
 use serde_json::{Value, json};
 use unison::{ProtocolClient, ServerHandle};
@@ -30,7 +25,6 @@ async fn fixture() -> (ServerHandle, ProtocolClient) {
     (handle, client)
 }
 
-/// 成功は `Ok(応答)`、断られたら `Err(Error frame の文面)`（doc 27 §3.4.7）。
 async fn request(channel: &UnisonChannel, method: &str, payload: Value) -> Result<Value, String> {
     match tokio::time::timeout(Duration::from_secs(2), channel.request(method, &payload))
         .await
@@ -74,13 +68,11 @@ async fn repo_proxy_first_request_is_dispatched_and_binding_is_retained() {
         .await,
         expected
     );
-    // 後続 request に別の path があっても、最初に固定した宛先を使う。
     assert_eq!(
         request(&channel, "lanes_list", json!({"repo_path": other.path()})).await,
         expected
     );
     assert_eq!(request(&channel, "lanes_list", json!({})).await, expected);
-    // 新しい channel での単発 read も、subscribe なしで宛先を固定できる。
     let read_channel = client.open_channel("test").await.unwrap();
     assert_eq!(
         request(
