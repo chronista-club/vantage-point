@@ -19,7 +19,6 @@ use crate::lane::conversation::LaneConversation;
 use crate::lane::terminal::LaneTerminal;
 use crate::pane::SidebarState;
 use crate::settings::Settings;
-use crate::webview::main_area::SlotRect;
 
 /// event loop の可変 state（所有者 = `run()` の閉包）。
 pub(super) struct UiState {
@@ -110,20 +109,11 @@ pub(super) struct WindowState {
     /// 上書きしないため、 復元 path 中は最初の Resized event を「正常な user-driven resize」
     /// 扱いにする。 default path (= restored_geometry None) では従来通り clamp logic を走らせる。
     pub(super) initial_size_clamp_done: bool,
-    /// 危険 D（doc 60 §8、b-6 = 実測）: 復元経路では最初の Resized を user 操作扱いで書き通す。
-    /// その size が復元 geometry と違うか（= macOS の restorableState が別の frame を当てているか）を
-    /// 1 nightly 分 log で観測する。`Some((w, h))` = boot 時の復元値、まだ最初の Resized を見ていない。
-    /// ⚠️ 基準は boot で clone した値を持つ — `session.window_geometry()` は直前の `record_window`
-    /// で live の frame に上書きされ得るので、log 時に読むと同語反復になる。
-    pub(super) restore_first_resized: Option<(f64, f64)>,
     /// Native key-window state; false until the OS reports focus.
     pub(super) is_focused: bool,
     /// Model B #2: 直近 daemon に報告した active_lane。 focus が高速に flip しても
     /// 同じ lane への重複報告 (= reqwest::Client 新規構築 + 無駄 POST) を抑止する。
     pub(super) last_focus_reported_lane: Option<String>,
-    /// VP-100 γ-light: pane_id → slot rect。Phase 2 では蓄積するだけ、Phase 4+ で
-    /// native overlay の `set_position` 同期に使う。
-    pub(super) slot_rects: HashMap<String, SlotRect>,
 }
 
 /// lane ごとの接続（daemon/conn を握る session の登録簿）。
@@ -171,10 +161,8 @@ impl UiState {
             },
             win: WindowState {
                 initial_size_clamp_done: restored_geometry.is_some(),
-                restore_first_resized: restored_geometry,
                 is_focused: false,
                 last_focus_reported_lane: None,
-                slot_rects: HashMap::new(),
             },
             sessions: LaneSessions {
                 terminal_sessions: HashMap::new(),

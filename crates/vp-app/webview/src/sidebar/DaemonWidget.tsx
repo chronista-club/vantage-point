@@ -97,7 +97,7 @@ export function useActivity() {
 	// ここ (Daemon レベルの Devices) は pane を開く入口 + 台数 badge。
 	// badge = lnx 上で present な機材のうち VP が lease 中の台数（held/present）。present 0 / lnx
 	// 未接続は null = 出さない。使用権の正本は lnx で、daemon の `gears` event が全量で届く。
-	const devicesActive = () => sidebar.active_component?.kind === "devices";
+	const devicesActive = () => sidebar.devices_active;
 	const deviceBadge = () => gearBadge(sidebar.devices ?? []);
 
 	// in-app update: daemon の定期チェック (起動時 + 24h) が検知した新 release。
@@ -333,9 +333,7 @@ export function MachineStrip() {
 				<div
 					class={["vp-agent-row", { active: v.devicesActive() }]}
 
-					onClick={() =>
-						sendIpc({ t: "stand:select", path: "", kind: "devices" })
-					}
+					onClick={() => sendIpc({ t: "devices:select" })}
 				>
 					<span class="vp-agent-icon">
 						<CreoIcon

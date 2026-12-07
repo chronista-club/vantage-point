@@ -629,40 +629,7 @@ pub(super) fn conversation_set_settings(
     });
 }
 
-/// doc 53 §11: 旧 `ConversationSessionsFetch`（webview → ask `conversation_session_list`）は退役。
-/// roster の供給は lanes snapshot 1 本（LanesLoaded の push）— fetch は GUI 自身の
-/// 動詞でしか撃たれず、CLI / MCP 由来の session 変化が pane に出なかった。
-///
-/// doc 38 Phase 2: 「+」からの新 session 作成。focus は送らない = backend 既定 true。
-/// 作成後に一覧を取り直して tab strip に新 session を即反映（1 task で直列）。
-pub(super) fn conversation_session_create(
-    ui: &mut UiState,
-    boot: &Boot,
-    lane: String,
-    agent: Option<String>,
-) {
-    let Some(path) = resolve_repo_path_for_lane(&ui.sidebar_state, &lane) else {
-        tracing::warn!("conversation:session_create skip — lane の repo 解決失敗 (lane={lane})");
-        return;
-    };
-    let conn = boot.daemon_conn.clone();
-    boot.rt_handle.spawn(async move {
-        let mut create = serde_json::json!({ "lane": &lane });
-        if let Some(s) = &agent {
-            create["agent"] = serde_json::Value::String(s.clone());
-        }
-        // doc 53 §11: 動詞を撃つだけ。roster の更新は server の `emit_lane_update`
-        // → lanes snapshot → LanesLoaded で届く（旧: ここで一覧を取り直していた）。
-        if let Err(e) =
-            daemon_repo_request(&conn, &path, "conversation_session_create", create).await
-        {
-            tracing::warn!("conversation_session_create 失敗 (lane={lane}): {e}");
-        }
-    });
-}
-
-/// doc 38 Phase 2: session tab click による focused 切替。focus → 一覧再取得 →
-/// demand_start（新 focused の transcript replay 発火）の順で直列に。
+/// 消費者主導の replay demand: ask `conversation_demand_start`（engine ensure + transcript replay）。
 pub(super) fn conversation_demand_start(ui: &mut UiState, boot: &Boot, lane: String) {
     // 消費者主導の replay demand（2026-07-24）: webview が renderer を張った直後に
     // 届く。attach 時 demand（run_conversation_session）の boot 窓取りこぼしを埋める第 2 弾

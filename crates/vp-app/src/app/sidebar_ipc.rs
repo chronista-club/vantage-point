@@ -10,7 +10,7 @@
 //! 挙動は `tests` の characterization test（A-1）で前後照合済。
 
 use crate::daemon::pollers::ActionsPersistPayload;
-use crate::pane::{ActiveComponent, SidebarState};
+use crate::pane::SidebarState;
 use crate::session_state::SessionState;
 
 /// sidebar IPC を解釈した結果
@@ -274,29 +274,15 @@ pub(crate) fn handle_sidebar_ipc(
                 out.list_stands_request = Some(m.path);
             }
         }
-        IpcEnvelope::StandSelect(m) => {
-            // Phase 5-A: Repo-scope Agent row click → main area に対応 pane を表示
-            // (Lane と mutually exclusive、 active_lane_address は preemptively clear)
-            // DeviceRegistry 🧲 は machine-scope Agent (device = daemon 共通) なので path="" で来る。
-            // machine-scope agent は path 空を許可、 それ以外 (Repo-scope) は path 必須。
-            if m.kind.is_empty() || (m.path.is_empty() && m.kind != "devices") {
-                tracing::warn!("stand:select with empty path/kind: {}", msg);
+        IpcEnvelope::DevicesSelect => {
+            // Devices 行 click → main area に Devices pane を出す（machine scope = repo を持たない）。
+            // lane とは mutually exclusive なので active_lane_address は排他で clear する。
+            if state.devices_active {
                 return out;
             }
-            let new_stand = ActiveComponent {
-                repo_path: m.path.clone(),
-                kind: m.kind.clone(),
-            };
-            // 既に同じ component が active なら no-op
-            if state.active_component.as_ref() == Some(&new_stand) {
-                return out;
-            }
-            tracing::info!("stand:select repo={} kind={}", m.path, m.kind);
-            state.active_component = Some(new_stand);
-            // Lane を排他で clear (= main area の active 軸を Agent に切替)
-            if state.active_lane_address.is_some() {
-                state.active_lane_address = None;
-            }
+            tracing::info!("devices:select");
+            state.devices_active = true;
+            state.active_lane_address = None;
             out.changed = true;
             out.active_changed = true;
         }
@@ -788,41 +774,28 @@ mod tests {
         assert!(out.delete_lane_request.is_none());
     }
 
-    // ===== stand:select =====
+    // ===== devices:select =====
 
     #[test]
-    fn stand_select_sets_component_and_clears_lane_exclusively() {
+    fn devices_select_activates_devices_and_clears_lane_exclusively() {
         let _env = crate::test_env::state_dir();
         let mut state = SidebarState {
             active_lane_address: Some("vp/root".to_string()),
             ..Default::default()
         };
         let mut session = SessionState::default();
-        let out = apply(
-            &format!(r#"{{"t":"stand:select","path":"{REPO}","kind":"board"}}"#),
-            &mut state,
-            &mut session,
-        );
-        assert_eq!(
-            state.active_component,
-            Some(ActiveComponent {
-                repo_path: REPO.to_string(),
-                kind: "board".to_string()
-            })
-        );
+        let out = apply(r#"{"t":"devices:select"}"#, &mut state, &mut session);
+        assert!(state.devices_active);
         assert_eq!(state.active_lane_address, None);
         assert!(out.changed && out.active_changed);
-        // 同じ component をもう一度 → no-op
-        let out = apply(
-            &format!(r#"{{"t":"stand:select","path":"{REPO}","kind":"board"}}"#),
-            &mut state,
-            &mut session,
-        );
+        // もう一度 → no-op
+        let out = apply(r#"{"t":"devices:select"}"#, &mut state, &mut session);
         assert!(!out.changed && !out.active_changed);
     }
 
+    /// 旧 `stand:select` は撤去済み — 送られても何も変えない（未知 tag として捨てる）。
     #[test]
-    fn stand_select_devices_allows_empty_path_but_others_do_not() {
+    fn retired_stand_select_is_ignored() {
         let _env = crate::test_env::state_dir();
         let mut state = SidebarState::default();
         let mut session = SessionState::default();
@@ -831,21 +804,8 @@ mod tests {
             &mut state,
             &mut session,
         );
-        assert!(out.changed);
-        assert_eq!(
-            state.active_component.as_ref().map(|c| c.kind.as_str()),
-            Some("devices")
-        );
-        let out = apply(
-            r#"{"t":"stand:select","path":"","kind":"board"}"#,
-            &mut state,
-            &mut session,
-        );
         assert!(!out.changed);
-        assert_eq!(
-            state.active_component.as_ref().map(|c| c.kind.as_str()),
-            Some("devices")
-        );
+        assert!(!state.devices_active);
     }
 
     // ===== lane 操作の要求（state は触らない） =====
@@ -1145,7 +1105,13 @@ mod midi_persistence_tests {
         assert!(!out.changed && !out.active_changed && out.activate_lane.is_none());
         // 保存先は app 全体の 1 組。この window の session は書かない
         assert_eq!(out.midi_settings_save, Some(settings));
-        assert!(!out.session_save && session.midi_navigation.is_null());
+        assert!(!out.session_save);
+        assert!(
+            serde_json::to_value(&session)
+                .unwrap()
+                .get("midi_navigation")
+                .is_none()
+        );
     }
 
     #[test]

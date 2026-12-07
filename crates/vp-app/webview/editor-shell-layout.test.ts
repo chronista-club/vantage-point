@@ -77,7 +77,6 @@ function fixture(opts: { storage?: Record<string, string>; restoreFirst?: Record
 }
 const layout = (over: Record<string, unknown> = {}) => ({
 	sidebar_width: 420,
-	right_sidebar_width: 420,
 	sidebar_form: "full",
 	right_sidebar_open: true,
 	right_sidebar_pct: 35,

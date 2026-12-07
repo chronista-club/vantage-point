@@ -8,7 +8,7 @@
  *
  * doc 52 §10 wave 0: pp（Board）は app pane を退役（board = lane tiling へ）。旧テストの
  * pp scene（side-review / pp-overlay / pp-focus）依存は撤去し、2 pane 形が要る箇所は AI layout
- * （lane + runner の 50/50）で組む。float は app scene が使わなくなったのでテスト対象外。
+ * （lane + devices の 50/50）で組む。float は app scene が使わなくなったのでテスト対象外。
  */
 
 import { type Layout, resolve } from "@chronista-club/creo-ui-layout";
@@ -41,10 +41,10 @@ const sceneById = (id: string) => {
 	return s;
 };
 
-/** lane / runner の 50/50 2 pane（旧 side-review の代役 — board scene 退役後に 2 pane 形を作る手段）。 */
+/** lane / devices の 50/50 2 pane（旧 side-review の代役 — board scene 退役後に 2 pane 形を作る手段）。 */
 const twoPaneLayout = (): Layout => ({
-	structure: { columns: [{ panes: ["lane"] }, { panes: ["runner"] }] },
-	attention: { lane: 1, runner: 1 },
+	structure: { columns: [{ panes: ["lane"] }, { panes: ["devices"] }] },
+	attention: { lane: 1, devices: 1 },
 });
 
 // ============================================================================
@@ -67,7 +67,7 @@ describe("preset Scene 群", () => {
 	it("lane-focus: lane（lane workbench）独占、他は面積 0", () => {
 		const r = resolve(sceneById("lane-focus").layout);
 		expect(r.lane?.rect).toEqual({ x: 0, y: 0, w: 1, h: 1 });
-		expect((r.runner?.rect.w ?? 0) * (r.runner?.rect.h ?? 0)).toBe(0);
+		expect((r.devices?.rect.w ?? 0) * (r.devices?.rect.h ?? 0)).toBe(0);
 	});
 
 	it("devices-focus が存在する（旧体系の欠落補充 — devices click が empty に落ちていた回帰 guard）", () => {
@@ -75,12 +75,14 @@ describe("preset Scene 群", () => {
 		expect(r.devices?.rect).toEqual({ x: 0, y: 0, w: 1, h: 1 });
 	});
 
-	it("kind bridge が使う focus 群 + empty が揃っている（pp-focus は退役）", () => {
+	it("kind bridge が使う focus 群 + empty が揃っている（pp / runner / preview は退役）", () => {
 		const ids = APP_SCENES.map((s) => s.id);
-		for (const id of ["runner-focus", "devices-focus", "preview-focus", "empty"]) {
+		for (const id of ["lane-focus", "devices-focus", "empty"]) {
 			expect(ids).toContain(id);
 		}
-		expect(ids).not.toContain("pp-focus");
+		for (const id of ["pp-focus", "runner-focus", "preview-focus"]) {
+			expect(ids).not.toContain(id);
+		}
 	});
 
 	it("pp scene（side-review / pp-overlay / pp-focus）は退役済み", () => {
@@ -96,8 +98,8 @@ describe("preset Scene 群", () => {
 
 describe("primaryAppPane", () => {
 	it("同格の tiled は後勝ち（旧 renderer の DOM 後勝ちと同じ結果）", () => {
-		// lane → runner の順で並ぶ 2 pane では、後の runner が主役
-		expect(primaryAppPane(resolve(twoPaneLayout()))).toBe("runner");
+		// lane → devices の順で並ぶ 2 pane では、後の devices が主役
+		expect(primaryAppPane(resolve(twoPaneLayout()))).toBe("devices");
 	});
 
 	it("empty scene では empty が主役", () => {
@@ -166,7 +168,7 @@ describe("lane 別の配置記憶", () => {
 
 		restoreAppStateFor("proj/root");
 		expect(layoutEngine.resolved(APP_SCOPE).lane?.rect.w).toBeCloseTo(0.5);
-		expect(layoutEngine.resolved(APP_SCOPE).runner?.rect.w).toBeCloseTo(0.5);
+		expect(layoutEngine.resolved(APP_SCOPE).devices?.rect.w).toBeCloseTo(0.5);
 	});
 
 	it("初訪問 lane は lane-focus", () => {
@@ -185,7 +187,7 @@ describe("lane 別の配置記憶", () => {
 	});
 
 	it("restore は settle log に刻まれる（author = scene の監査）", () => {
-		applyAppScene("runner-focus");
+		applyAppScene("devices-focus");
 		saveAppStateFor("proj/root");
 		restoreAppStateFor("proj/root");
 		const log = layoutEngine.history(APP_SCOPE);
@@ -205,28 +207,29 @@ describe("agent pane の訪問（sidebar click の一時 view — 2026-07-23 dog
 		expect(isAppPaneVisible("devices")).toBe(true);
 		closeAppPaneVisit();
 		expect(layoutEngine.resolved(APP_SCOPE).lane?.rect.w).toBeCloseTo(0.5);
-		expect(layoutEngine.resolved(APP_SCOPE).runner?.rect.w).toBeCloseTo(0.5);
+		expect(layoutEngine.resolved(APP_SCOPE).devices?.rect.w).toBeCloseTo(0.5);
 	});
 
 	it("訪問中の lane save は出発点を覚える（agent 画面を記憶に焼き込まない）", () => {
 		visitAppPane("devices");
 		saveAppStateFor("proj/root");
-		applyAppScene("runner-focus");
+		applyAppScene("devices-focus");
 		restoreAppStateFor("proj/root");
 		expect(layoutEngine.resolved(APP_SCOPE).lane?.rect.w).toBeCloseTo(0.5);
 	});
 
-	it("訪問の入れ子（Devices → runner）は最初の出発点を保つ", () => {
+	it("訪問の入れ子（Devices → lane）は最初の出発点を保つ", () => {
 		visitAppPane("devices");
-		visitAppPane("runner");
-		expect(isAppPaneVisible("runner")).toBe(true);
+		visitAppPane("lane");
+		expect(isAppPaneVisible("lane")).toBe(true);
+		expect(isAppPaneVisible("devices")).toBe(false);
 		closeAppPaneVisit();
 		expect(layoutEngine.resolved(APP_SCOPE).lane?.rect.w).toBeCloseTo(0.5);
 	});
 
 	it("明示の scene 選択（hotkey）は訪問を終える — 以後の ✕ は lane-focus に倒れる", () => {
 		visitAppPane("devices");
-		applyAppScene("runner-focus");
+		applyAppScene("devices-focus");
 		closeAppPaneVisit();
 		expect(currentAppSceneId()).toBe("lane-focus");
 	});
@@ -255,7 +258,7 @@ describe("agent pane の訪問（sidebar click の一時 view — 2026-07-23 dog
 
 	it("AI の layout_set（applyAppLayoutFromAi）は訪問を終える — 古い出発点で AI 配置を握り潰さない", () => {
 		visitAppPane("devices");
-		applyAppLayoutFromAi(sceneById("runner-focus").layout);
+		applyAppLayoutFromAi(sceneById("devices-focus").layout);
 		// 訪問はもう終わっているので、✕ は stale な beforeVisit へ戻さず lane-focus に倒れる
 		closeAppPaneVisit();
 		expect(currentAppSceneId()).toBe("lane-focus");
@@ -263,11 +266,11 @@ describe("agent pane の訪問（sidebar click の一時 view — 2026-07-23 dog
 
 	it("訪問中の AI layout_set 後の lane save は AI の配置を覚える（古い出発点を焼き込まない）", () => {
 		visitAppPane("devices");
-		applyAppLayoutFromAi(sceneById("runner-focus").layout);
+		applyAppLayoutFromAi(sceneById("devices-focus").layout);
 		saveAppStateFor("proj/root");
-		applyAppScene("devices-focus");
+		applyAppScene("lane-focus");
 		restoreAppStateFor("proj/root");
-		expect(isAppPaneVisible("runner")).toBe(true);
+		expect(isAppPaneVisible("devices")).toBe(true);
 	});
 });
 

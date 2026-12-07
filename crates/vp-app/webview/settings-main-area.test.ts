@@ -22,7 +22,7 @@ beforeAll(async () => {
         window.sent = [];
         window.ipc = { postMessage: m => window.sent.push(JSON.parse(m)) };
         window.selectLane = lane => applySidebarState({ ...emptyState(), active_lane_address: lane });
-        window.selectDevices = () => applySidebarState({ ...emptyState(), active_component: { repo_path: '/repos/vp', kind: 'devices' } });
+        window.selectDevices = () => applySidebarState({ ...emptyState(), devices_active: true });
         window.selectLane('vp/root');
         const style = document.createElement('style');
         style.textContent = SETTINGS_PANEL_CSS;

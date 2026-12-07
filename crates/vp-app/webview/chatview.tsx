@@ -1,5 +1,5 @@
 import { CodexInteractionCard } from './codex-interactions'
-import { CodexQueuePanel } from './codex-queue'
+import { CodexQueuePanel } from '@chronista-club/agent-chat/codex-queue'
 import { EngineSettingsPanel } from './engine-settings-panel'
 import { setPermissionMode as setClaudePermissionMode } from './claude-settings-panel'
 import { sendCodexInput as sendCodexInputTo } from './codex-input'

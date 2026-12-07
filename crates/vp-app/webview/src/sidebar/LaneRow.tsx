@@ -197,8 +197,6 @@ export function LaneRow(props: {
 	 * 見えている `#N` と飛び先がずれる（旧: CURRENTs の並び順で root lane に振っていた）。
 	 */
 	const shortcut = () => pinNumberOf(pins(), addr());
-	// mailbox inbox: entry がある Lane のみ icon 表示 (mailbox infra が active)。
-	const inbox = () => sidebar.lane_inboxes?.[addr()];
 	// Canvas (board) 着信 badge (bug: canvas 可観測性 D): 現在 active でない lane に show が
 	// 届くと点灯。 awaiting(magenta = 用事)とは別語彙の「絵が届いた」 info 信号で、
 	// active 化 (行 click) で reset される。
@@ -234,7 +232,7 @@ export function LaneRow(props: {
     onCleanup(() => document.removeEventListener('vp:lane-prs-count', receivePr));
     const prNumber = () => pr()?.branch === laneBranch(props.lane) ? pr()?.number : undefined;
 	const progress = () => rootProgress(props.lane);
-	const displayState = () => laneDisplayState(props.lane, inbox()?.unread_count ?? 0,
+	const displayState = () => laneDisplayState(props.lane, 0,
         rootModeOf(props.lane) === 'gui' ? agentActivity.observedPhase() : agentActivity.phase());
 	// ④ 状態が変わった瞬間だけバッジを 1 回 prism flip させる（mount 時の値では回さない）
 	const statusFlipping = createFlip(displayState);
@@ -482,12 +480,10 @@ export function LaneRow(props: {
 						title="Board に新しい内容が届きました"
 					>新着</span>
 				</Show>
-                <Show when={inbox()}>
-                    <button type="button" class="vp-lane-unread" title="wire inbox を開く"
-                        onClick={e => { e.stopPropagation(); window.vpWire?.open(addr()); }}>
-                        {inbox()!.unread_count > 0 ? inbox()!.unread_count : "✉"}
-                    </button>
-                </Show>
+                <button type="button" class="vp-lane-unread" title="wire inbox を開く"
+                    onClick={e => { e.stopPropagation(); window.vpWire?.open(addr()); }}>
+                    ✉
+                </button>
 				{/* Index: ピン #N（= ⌘N / LPD8 pad N）。登録した lane の行だけが持つ（doc 81）。
 				    一番右 = 行末尾に固定（mako 2026-08-19）— badge 群の増減で位置が揺れない。
 				    ⚠️ 番号の出どころはピン一本（`pinNumberOf`）— handlers.ts の宛先と同じピン。 */}

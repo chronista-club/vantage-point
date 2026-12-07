@@ -26,7 +26,6 @@ pub(crate) fn is_main_ipc_tag(body: &str) -> bool {
                 | "paste:request"
                 | "debug"
                 | "osc:notification"
-                | "slot:rect"
                 | "board:delete"
                 | "board:clear"
                 // cursor server 昇格（doc 52 §5）: thumbnail click / scrollback の注視 → repo。
@@ -43,7 +42,6 @@ pub(crate) fn is_main_ipc_tag(body: &str) -> bool {
                 // 足すだけでは届かない — この allowlist に無い tag は sidebar IPC に流れて
                 // 「unknown variant」で捨てられる（2026-07-16 dogfood で「+」無反応の根因）。
                 // 旧 `echoes:sessions_fetch` は doc 53 §11 で退役（roster は snapshot が運ぶ）。
-                | "conversation:session_create"
                 | "conversation:session_focus"
                 // doc 38 Phase 3: session tab の × による close（allowlist 漏れは sidebar IPC へ
                 // 流れて silent drop = 「×無反応」regression。tests でも固定）。
@@ -99,7 +97,6 @@ mod ipc_tag_tests {
     #[test]
     fn session_tab_tags_route_to_main_ipc() {
         for t in [
-            "conversation:session_create",
             "conversation:session_focus",
             "conversation:session_remove",
             "conversation:agents_fetch",

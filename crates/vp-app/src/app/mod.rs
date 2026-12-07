@@ -10,9 +10,9 @@
 //! │ ┌──────────┬───────────────────────────────────────┐ │
 //! │ │ sidebar  │   main area (単一 wry WebView)          │ │
 //! │ │ (Creo)   │   ┌─ pane-lane (xterm.js)─────┐   │ │
-//! │ │ repo  │   ├─ pane-canvas (placeholder)─────┤   │ │
-//! │ │ + Activ. │   ├─ pane-preview (iframe)─────────┤   │ │
-//! │ │ widget   │   └─ pane-empty   (no selection)───┘   │ │
+//! │ │ repo  │   ├─ pane-devices (機材)────────────┤   │ │
+//! │ │ + Activ. │   └─ pane-empty   (no selection)───┘   │ │
+//! │ │ widget   │                                        │ │
 //! │ │ (~280px) │   active pane を kind 別に切替表示       │ │
 //! │ └──────────┴───────────────────────────────────────┘ │
 //! └──────────────────────────────────────────────────────┘
@@ -23,8 +23,6 @@
 //! - **main area** は単一 wry WebView (β 戦略、VP-100 Phase 2)。
 //!   PaneKind 別の content を全部 mount しておき、`window.setActivePane` で表示切替
 //! - **Creo UI tokens.css (mint-dark)** を各 WebView に inline して token 統一
-//! - **γ-light readiness**: main area の slot rect を ResizeObserver 経由で Rust に
-//!   push (`AppEvent::SlotRect`)、Phase 4+ で native overlay の `set_position` 同期に使用
 
 /// 起動 = resource の構築（`Boot`）。`run()` が最後まで所有する。
 mod boot;
@@ -402,7 +400,6 @@ fn dispatch_window_event(event: AppEvent, ui: &mut state::UiState, boot: &boot::
             on_conversation::osc_notification(ui, boot, lane)
         }
         AppEvent::ResolveSessionTitles => on_misc::resolve_session_titles(ui, boot),
-        AppEvent::ResolveLaneInboxes => on_misc::resolve_lane_inboxes(ui, boot),
         AppEvent::ReposLoaded(repos) => {
             on_lanes::repos_loaded(ui, boot, &async_action_proxy, repos)
         }
@@ -446,7 +443,6 @@ fn dispatch_window_event(event: AppEvent, ui: &mut state::UiState, boot: &boot::
         }
         AppEvent::ShellLayout {
             sidebar_width,
-            right_sidebar_width,
             sidebar_form,
             right_sidebar_open,
             right_sidebar_pct,
@@ -454,7 +450,6 @@ fn dispatch_window_event(event: AppEvent, ui: &mut state::UiState, boot: &boot::
             ui,
             boot,
             sidebar_width,
-            right_sidebar_width,
             sidebar_form,
             right_sidebar_open,
             right_sidebar_pct,
@@ -605,9 +600,6 @@ fn dispatch_window_event(event: AppEvent, ui: &mut state::UiState, boot: &boot::
             settings,
             request_id,
         ),
-        AppEvent::ConversationSessionCreate { lane, agent } => {
-            on_conversation::conversation_session_create(ui, boot, lane, agent)
-        }
         AppEvent::ConversationDemandStart { lane } => {
             on_conversation::conversation_demand_start(ui, boot, lane)
         }
@@ -679,11 +671,6 @@ fn dispatch_window_event(event: AppEvent, ui: &mut state::UiState, boot: &boot::
         AppEvent::SidebarIpc(msg) => {
             on_sidebar::sidebar_ipc(ui, boot, &proxy, &respawn_proxy, &async_action_proxy, msg)
         }
-        AppEvent::SlotRect {
-            pane_id,
-            kind,
-            rect,
-        } => on_window::slot_rect(ui, boot, pane_id, kind, rect),
         AppEvent::MenuClicked(id) => on_window::menu_clicked(ui, boot, id),
     }
 }

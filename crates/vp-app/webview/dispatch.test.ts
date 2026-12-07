@@ -51,7 +51,7 @@ function recordingHandlers(): { calls: string[]; handlers: PushHandlers } {
 			lanePrs: (lane, _payload) => calls.push(`prs:${lane}`),
 			applyShellLayout: (l) =>
 				calls.push(
-					`shell:${l.sidebar_width}:${l.right_sidebar_width}:${l.sidebar_form}:${l.right_sidebar_open}`,
+					`shell:${l.sidebar_width}:${l.sidebar_form}:${l.right_sidebar_open}`,
 				),
 		},
 	};

@@ -331,7 +331,7 @@ pub(super) fn root_session_of(sidebar_state: &crate::pane::SidebarState, lane: &
 ///
 /// Phase 5-A 拡張: Lane と component が **mutually exclusive** な active 軸として扱われる。
 /// 優先順位:
-///   1. `active_component` Some → kind = "board" / "runner" / "devices"
+///   1. `devices_active` → kind = "devices"
 ///   2. `active_lane_address` Some → kind = "lane"、 pane_id = Lane address
 ///   3. 両方 None → kind=None で empty placeholder
 ///
@@ -528,13 +528,12 @@ pub(super) fn ensure_conversation_attach(
 }
 
 pub(super) fn push_active_view(main_view: &WebView, state: &SidebarState) {
-    let info = if let Some(agent) = state.active_component.as_ref() {
+    let info = if state.devices_active {
         ActivePaneInfo {
-            kind: Some(agent.kind.as_str()),
+            kind: Some("devices"),
             pane_id: None,
-            preview_url: None,
             chat: false,
-            // 非 lane pane (Agent) は Conversation ヘッダの lane 情報を持たない。
+            // 非 lane pane は Conversation ヘッダの lane 情報を持たない。
             cwd: None,
             branch: None,
             lane_name: None,
@@ -553,7 +552,6 @@ pub(super) fn push_active_view(main_view: &WebView, state: &SidebarState) {
         ActivePaneInfo {
             kind: Some("lane"),
             pane_id: Some(addr),
-            preview_url: None,
             // doc 33: chat lane は xterm を持たない (ChatView が内容)。 これを JS に伝えないと
             // showLane が「xterm 無し = 内容無し」と誤判定し placeholder が ChatView を覆う。
             chat: lane_is_chat(state, addr),
@@ -575,7 +573,6 @@ pub(super) fn push_active_view(main_view: &WebView, state: &SidebarState) {
         ActivePaneInfo {
             kind: None,
             pane_id: None,
-            preview_url: None,
             chat: false,
             cwd: None,
             branch: None,
@@ -664,7 +661,7 @@ pub(super) fn keeps_conversation_subscription(
 ///
 /// sidebar click / switch_lane (QUIC) / auto-select の 3 入口すべてがこの関数を呼ぶ。
 /// 副作用:
-///   1. `sidebar_state.active_lane_address` + `active_component` (排他 clear)
+///   1. `sidebar_state.active_lane_address` + `devices_active` (排他 clear)
 ///   2. session 永続化（`Persist::activate`）
 ///   3. notification / awaiting_input reset
 ///   4. sidebar UI push (`sidebar:state`)
@@ -683,17 +680,14 @@ pub(super) fn activate_lane(
 ) {
     // 1. State
     sidebar_state.active_lane_address = Some(address.to_string());
-    if sidebar_state.active_component.is_some() {
-        sidebar_state.active_component = None;
-    }
+    sidebar_state.devices_active = false;
 
     // 2. Session persistence（保存は Persist が 1 箇所で担う）
     persist.activate(address);
 
     // 3. Notification reset (同 lane click 連打でも badge を消す)
-    sidebar_state.unread_notifications.remove(address);
     sidebar_state.awaiting_input.remove(address);
-    // canvas 着信 badge (D) も active 化で消す (unread_notifications と同 lifecycle)。
+    // canvas 着信 badge (D) も active 化で消す (awaiting_input と同 lifecycle)。
     sidebar_state.canvas_unread.remove(address);
 
     // 4-6. UI push + dead lane respawn
@@ -808,14 +802,9 @@ pub(super) fn mark_lane_awaiting_input(
         tracing::debug!("{source} skip (active lane): lane={lane}");
         return;
     }
-    let count = sidebar_state
-        .unread_notifications
-        .entry(lane.to_string())
-        .or_insert(0);
-    *count += 1;
     // 「入力待ち」 = 行右端に黄 dot。 active 切替で reset される。
     sidebar_state.awaiting_input.insert(lane.to_string(), true);
-    tracing::info!("{source} lane={lane} unread={}", *count);
+    tracing::info!("{source} lane={lane} awaiting_input");
     push_sidebar_state(webview, sidebar_state);
 }
 

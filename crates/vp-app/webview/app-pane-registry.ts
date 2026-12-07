@@ -16,10 +16,8 @@
  * | `kinds` | Rust `push_active_view` が送る kind | entry.tsx / active-pane.ts（受け口の解決） |
  * | `scene` | その pane の独占の場（Scene） | app-panes.ts（preset / 訪問 / 巡回） |
  *
- * 旧形は `entry.tsx` と `active-pane.ts` が kind → 住所 / kind → DOM id の表を別々に持ち、
- * 「別の写像なので統合してはいけない」と注記していた。写像が別なのは正しい — だから表を 1 つにしても
- * 列は分けたままにする。分けていた理由は軸の違いで、行き先の pane の集合は同じだった（違っていたのは
- * kind の受け口 = 表の key で、旧名 "terminal" を片方だけが持っていた）。
+ * 列は軸ごとに分けたままにする（kind → 住所 / kind → DOM id は別の写像）。表を 1 つにしているのは
+ * 行き先の pane の集合を 1 箇所で決めるため。
  *
  * ## 静的 DOM との約束（doc 49 R1）
  *
@@ -50,8 +48,8 @@ export interface AppPaneDef {
 	/** DOM 要素の id（静的 HTML の `.pane` の `id`）。 */
 	readonly domId: string;
 	/**
-	 * `setActivePane` が受ける kind。先頭が正規名（= 静的 DOM の `data-kind`、slot rect の kind）、
-	 * 後ろは旧名の受け口。kind は表の中で 1 つの pane にしか属さない。
+	 * `setActivePane` が受ける kind。先頭が正規名（= 静的 DOM の `data-kind`）。
+	 * kind は表の中で 1 つの pane にしか属さない。
 	 */
 	readonly kinds: readonly string[];
 	/** この pane が独占する場。 */
@@ -75,9 +73,7 @@ export const APP_PANE_REGISTRY = [
 	{
 		id: "lane",
 		domId: "pane-lane",
-		// "terminal" は旧名。Rust の push_active_view（lane_view.rs）は lane には "lane" しか送らないが、
-		// 旧い呼び手を empty に落とさないために受け口だけ残す。
-		kinds: ["lane", "terminal"],
+		kinds: ["lane"],
 		scene: {
 			id: "lane-focus",
 			name: "Lead Focus",
@@ -115,28 +111,12 @@ export const APP_PANE_REGISTRY = [
 		],
 	},
 	{
-		id: "runner",
-		domId: "pane-runner",
-		kinds: ["runner"],
-		scene: { id: "runner-focus", name: "runner Focus", description: "Runner 単独" },
-		inCycle: true,
-		order: 1,
-	},
-	{
 		id: "devices",
 		domId: "pane-devices",
 		kinds: ["devices"],
 		scene: { id: "devices-focus", name: "Devices Focus", description: "Devices 単独" },
 		inCycle: true,
-		order: 2,
-	},
-	{
-		id: "preview",
-		domId: "pane-preview",
-		kinds: ["preview"],
-		scene: { id: "preview-focus", name: "Preview Focus", description: "Preview 単独" },
-		inCycle: true,
-		order: 3,
+		order: 1,
 	},
 	{
 		id: "empty",
@@ -145,7 +125,7 @@ export const APP_PANE_REGISTRY = [
 		scene: { id: "empty", name: "Empty", description: "何も選択していない — placeholder のみ" },
 		// 「何も選んでいない」は巡って行く場所ではない
 		inCycle: false,
-		order: 4,
+		order: 2,
 	},
 ] as const satisfies readonly AppPaneDef[];
 

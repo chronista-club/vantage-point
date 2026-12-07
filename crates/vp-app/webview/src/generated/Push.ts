@@ -56,7 +56,6 @@ export interface PaneStowRestore {
 /** Event "shell:layout" */
 export interface ShellLayout {
   sidebar_width: number;
-  right_sidebar_width: number;
   sidebar_form: string;
   right_sidebar_open: boolean;
   right_sidebar_pct?: number;

@@ -12,8 +12,6 @@
 //! - lead: `"vantage-point/lane/lead"`
 //! - Sub: `"vantage-point/lane/foo"`
 
-use std::fmt;
-
 // v1.0 柱 2 PR-1: ts-rs で sidebar wire 型を TS に export (test build 時のみ)。
 #[cfg(test)]
 use ts_rs::TS;
@@ -28,67 +26,12 @@ use ts_rs::TS;
 /// なので値がズレてもコンパイラは黙る。定義を共有 crate に畳んで構造的に不可能にした。
 pub use vp_paths::ROOT_LANE_NAME;
 
-/// Lane の address — Pool key として使う 2-tuple
-///
-/// 表示形 (`Display` 実装): `"<repo>/lane/<name>"`  例: `"vantage-point/lane/lead"` / `"vantage-point/lane/foo"`
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct LaneAddress {
-    pub repo: String,
-    /// lane 名（人間可読）。開発起点は [`ROOT_LANE_NAME`]。
-    pub name: String,
-}
-
-impl LaneAddress {
-    /// 任意の lane を構築する（フラット化後の canonical な構築子）。
-    pub fn new(repo: impl Into<String>, name: impl Into<String>) -> Self {
-        Self {
-            repo: repo.into(),
-            name: name.into(),
-        }
-    }
-
-    /// 開発起点 Lane を構築（予約名）
-    pub fn root(repo: impl Into<String>) -> Self {
-        Self::new(repo, ROOT_LANE_NAME)
-    }
-
-    /// 名前付き Lane を構築（旧 sub）
-    pub fn sub(repo: impl Into<String>, name: impl Into<String>) -> Self {
-        Self::new(repo, name)
-    }
-
-    /// 開発起点 lane か（= 予約名を持つか）
-    pub fn is_root(&self) -> bool {
-        self.name == ROOT_LANE_NAME
-    }
-}
-
-impl fmt::Display for LaneAddress {
-    /// ⚠️ **daemon の [`canonical`](../../vantage_point/repo/lane/struct.LaneAddress.html)
-    /// と同じ形**（`<repo>/lane/<name>`）。vp-app は `vantage-point` に依存しないので
-    /// 実装を共有できず、ここが 2 つ目の写像になる。
-    ///
-    /// ⚠️ **通常経路ではこれを使わない** — daemon が発行した [`LaneAddressWire::key`] を
-    /// そのまま運ぶのが正。ここは wire を経ずに domain 型から文字列が要る場面
-    /// （log / 比較の fallback）の保険で、`key_matches_display` が両者の一致を固定する。
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}/{}", self.repo, LANE_SEGMENT, self.name)
-    }
-}
-
 /// address の名前空間分節（daemon 側 `LANE_SEGMENT` と対）。
 pub const LANE_SEGMENT: &str = "lane";
 
 /// Lane address の **wire (JSON) 表現** — repo `/api/lanes` レスポンス要素の field
 ///
-/// `LaneAddress` (domain enum-based) と区別する役割:
-/// - **`LaneAddressWire`** = JSON 入口、 `kind` を String のまま保持 (vantage-point 側の
-///   "root"/"sub"/将来の任意値 をそのまま deserialize 受け)
-/// - **`LaneAddress`** = domain 型、 `LaneKind` enum で型安全な分岐
-///
-/// 比較・Display には:
-/// - 文字列直接ほしい時 → `LaneAddressWire::key()` (旧 `app.rs::lane_address_key` 互換)
-/// - 型安全な domain 形ほしい時 → `LaneAddress::from(&wire)` で変換
+/// 比較・Display には `LaneAddressWire::key()`（daemon が発行した文字列）を使う。
 ///
 /// R-0 (`docs/design/11-vp-app-refactor.md` § 3.0a / `mem_1CaaaDoXHZvhR46ZfLN6jx`):
 ///   従来 `client.rs` に居た定義を本 module に統合 (G2 解消、 3 重実装の 1 元化)。
@@ -112,7 +55,7 @@ pub struct LaneAddressWire {
     /// ⚠️ **client は組み立てない**。以前は Rust の `key()` と TS の `laneAddressKey()` が
     /// 同じ写像を各々持ち、doc に「byte-for-byte 一致させる」と書く運用だった
     /// （`key_matches_display` は**実際に食い違った**記録）。形式を知るのは daemon の
-    /// [`LaneAddress::canonical`] 1 箇所にして、ここは運ぶだけにする。
+    /// `LaneAddress::canonical` 1 箇所にして、ここは運ぶだけにする。
     ///
     /// `default` は旧 payload 互換。空で来た場合は [`Self::key`] が `{repo}/{name}` へ
     /// 縮退する（旧形なので `parse_address` が救済できる）。
@@ -148,9 +91,7 @@ impl LaneAddressWire {
     /// (active 比較に使うため、 byte-for-byte 同一が要件)。
     ///
     /// doc 44 P2 以前は kind に応じて 2 形（`<repo>/root` と
-    /// `<repo>/sub/<name>`）を出し分けており、`LaneAddress::Display` との
-    /// 微妙な差（unknown kind の扱い）も抱えていた。フラット化で両者は同一の 1 形に畳まれ、
-    /// この method と `LaneAddress::from(&wire).to_string()` は常に同じ文字列を返す。
+    /// `<repo>/sub/<name>`）を出し分けていた。
     pub fn key(&self) -> String {
         if self.key.is_empty() {
             // 旧 payload（key 未搭載の daemon / 永続 state）からの縮退。旧 2 分節形なので
@@ -162,19 +103,6 @@ impl LaneAddressWire {
     }
 }
 
-/// Wire (JSON) 形から domain 形への変換。
-///
-/// doc 44 P2: kind が消えたため、変換は純粋な field コピーになった（旧実装が抱えていた
-/// 「unknown kind は Main に collapse = 情報損失」も同時に消滅）。
-impl From<&LaneAddressWire> for LaneAddress {
-    fn from(wire: &LaneAddressWire) -> Self {
-        Self {
-            repo: wire.repo.clone(),
-            name: wire.name.clone(),
-        }
-    }
-}
-
 // `LaneComponent` enum は doc 11 PR-B で削除。 agent 識別子は wire 経由で String として
 // 受け取る (`crate::daemon_wire::LaneInfo.agent: String`)、 vp-app 内では直接文字列で扱う。
 // 表示用 mapping (旧 Display impl の "HD" / "TH") は app.rs の agentDisplayName JS 関数に
@@ -183,32 +111,6 @@ impl From<&LaneAddressWire> for LaneAddress {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn lane_address_display() {
-        let main = LaneAddress::root("vantage-point");
-        // ⚠️ 2026-08-16 の rename で予約名（識別子）も `main` になった（表示語とは
-        // 依然別概念 — 値が偶然一致しただけ）。
-        assert_eq!(main.to_string(), "vantage-point/lane/lead");
-        assert!(main.is_root());
-
-        let sub = LaneAddress::sub("vantage-point", "foo");
-        // canonical は `<repo>/lane/<name>`。⚠️ daemon 側 `LaneAddress::canonical` と
-        // 同じ形でなければならない（crate をまたぐので型では守れない — ここが検出器）。
-        assert_eq!(sub.to_string(), "vantage-point/lane/foo");
-        assert!(!sub.is_root());
-    }
-
-    #[test]
-    fn lane_address_eq_hash() {
-        // 同じ repo/name なら同一視 (HashMap key として使えること)
-        let a = LaneAddress::sub("vp", "foo");
-        let b = LaneAddress::sub("vp", "foo");
-        assert_eq!(a, b);
-
-        let c = LaneAddress::sub("vp", "bar");
-        assert_ne!(a, c);
-    }
 
     /// R-0 wire compat: `LaneAddressWire::key()` は JS 側 `laneAddressKey()` と
     /// byte-for-byte 同一でなければならない (active 比較で使うため)。
@@ -234,35 +136,6 @@ mod tests {
             key: String::new(),
         };
         assert_eq!(legacy.key(), "vp/foo");
-    }
-
-    /// doc 44 P2: `key()` と `LaneAddress::from(&wire).to_string()` が一致すること。
-    ///
-    /// 旧実装では両者が微妙に食い違っていた（`key()` は kind 文字列を素通し、
-    /// `Display` は unknown kind を Main に collapse）。フラット化でこの差は消えた。
-    #[test]
-    fn wire_key_and_domain_display_agree() {
-        for name in ["root", "foo", "feat-x"] {
-            let w = LaneAddressWire {
-                repo: "vp".into(),
-                name: name.into(),
-                key: format!("vp/lane/{name}"),
-            };
-            assert_eq!(w.key(), LaneAddress::from(&w).to_string());
-        }
-    }
-
-    #[test]
-    fn lane_address_from_wire() {
-        let w = LaneAddressWire {
-            repo: "vp".into(),
-            name: "foo".into(),
-            key: "vp/lane/foo".into(),
-        };
-        let addr = LaneAddress::from(&w);
-        assert_eq!(addr.repo, "vp");
-        assert_eq!(addr.name, "foo");
-        assert!(!addr.is_root());
     }
 
     /// P2 以前の payload（`name` を持たない lead lane）が予約名に落ちること。
@@ -329,7 +202,7 @@ pub(crate) fn lane_key_to_wire_agent(address: &str) -> Option<String> {
 #[cfg(test)]
 mod lane_key_wire_agent_tests {
     use super::lane_key_to_wire_agent;
-    use crate::lane_address::{LaneAddress, LaneAddressWire};
+    use crate::lane_address::LaneAddressWire;
 
     /// doc 44 P2: lane key (`<repo>/<name>`) → wire agent address。
     ///
@@ -365,8 +238,6 @@ mod lane_key_wire_agent_tests {
                 "key()={} が変換できること",
                 wire.key()
             );
-            // domain 型の Display も同じ形（P2 で両者は一致する）
-            assert_eq!(wire.key(), LaneAddress::new("vp", name).to_string());
         }
     }
 

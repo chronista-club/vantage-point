@@ -16,7 +16,7 @@ pub enum AppEvent {
     FleetFeedback(serde_json::Value),
     ActionsRefreshResult(crate::generated::sidebar_ipc::ActionsRefreshResult),
     LocalUrlsResult(crate::generated::sidebar_ipc::LocalUrlsResult),
-    /// daemon から Repo list 取得成功 (= `fetch_repos_with_ports` 経由で runtime port 込み)。
+    /// daemon から Repo list 取得成功 (`fetch_repos` 経由)。
     ReposLoaded(Vec<crate::daemon_wire::RepoInfo>),
     /// daemon への接続失敗 (= daemon 未起動 / network エラー)。
     ReposError(String),
@@ -37,16 +37,6 @@ pub enum AppEvent {
         field_id: Option<String>,
         value: Option<serde_json::Value>,
         resp: tokio::sync::mpsc::UnboundedSender<String>,
-    },
-    /// VP-100 γ-light: main area の active pane slot 矩形通知。
-    ///
-    /// Phase 2 時点では受け取って store するだけ。Phase 4+ で native pane が
-    /// 追加された時に native widget の `set_position` 同期に使う想定。
-    /// 詳細は memory:vp_app_native_overlay_resize_ghost.md。
-    SlotRect {
-        pane_id: Option<String>,
-        kind: String,
-        rect: crate::webview::main_area::SlotRect,
     },
     /// VP-100 follow-up: muda メニュー項目クリック (developer mode toggle / open devtools 等)
     MenuClicked(muda::MenuId),
@@ -172,15 +162,6 @@ pub enum AppEvent {
     /// `sidebar_state.lanes_by_repo` を walk して `session_title::resolve_title_for_cwd` を
     /// 呼び、 結果を `sidebar_state.session_titles` に diff/update + sidebar に push back する。
     ResolveSessionTitles,
-    /// VP-147 PR-P2-3: 全 lane の mailbox inbox 状況を再 resolve する周期 tick。
-    /// `spawn_lane_inbox_poller` (5s 間隔) が proxy 経由で send。 main thread は
-    /// `sidebar_state.lanes_by_repo` を walk して各 lane の MessageState を build し、
-    /// `sidebar_state.lane_inboxes` に diff/update + sidebar に push back する。
-    /// Phase 2 (icon visibility のみ) では active Lane に対して placeholder MessageState
-    /// (= 0 件 default) を populate し、 sidebar UI で `.vp-message-icon` を表示するための
-    /// signal として機能。 unread_count / has_persistent / last_msg_ts の actual 値は
-    /// 後続 PR で backend peek API + 永続 store query を実装して populate。
-    ResolveLaneInboxes,
     // ===== code pane（コードブラウザ P1）— demand は main webview 発（CodePane.tsx） =====
     /// `code:list` 要求。lane address から cwd を解決して blocking walk へ。
     CodeList {
@@ -388,13 +369,6 @@ pub enum AppEvent {
     // doc 53 §11: 旧 `ConversationSessionsFetch`（session 一覧の ask 要求）は退役。roster の供給は
     // lanes snapshot 1 本になった（fetch は GUI 自身の動詞でしか撃たれず、CLI / MCP 由来の
     // session 変化が pane grid に出なかった）。
-    /// doc 38 Phase 2: chat header「+」からの新 session 作成（`agent` 省略 = lane の agent）。
-    /// ask `conversation_session_create`（focus は送らない = backend 既定 true）。roster の更新は
-    /// server の `emit_lane_update` → lanes snapshot が運ぶ（doc 53 §11）。
-    ConversationSessionCreate {
-        lane: String,
-        agent: Option<String>,
-    },
     /// replay demand（2026-07-24）: webview の renderer 準備完了後に撃つ消費者主導 demand。
     /// ask `conversation_demand_start` → repo が engine ensure + transcript replay を配送する。
     ConversationDemandStart {
@@ -449,7 +423,6 @@ pub enum AppEvent {
     /// session.json を書くことになる（webview 側で pointerup まで抑えている）。
     ShellLayout {
         sidebar_width: f64,
-        right_sidebar_width: f64,
         /// `"full"` | `"slim"`。未知値は Rust 側で `full` に倒す。
         sidebar_form: String,
         right_sidebar_open: bool,

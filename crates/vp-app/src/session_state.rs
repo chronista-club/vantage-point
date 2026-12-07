@@ -82,13 +82,11 @@ pub struct RepoUiState {
 pub const GEOMETRY_MIN_WIDTH: f64 = 720.0;
 pub const GEOMETRY_MIN_HEIGHT: f64 = 480.0;
 
-/// L / R sidebar の幅の許容範囲 (LogicalPixel)。破損 file や暴走 drag で
+/// L sidebar の幅の許容範囲 (LogicalPixel)。破損 file や暴走 drag で
 /// 「幅 0 で二度と掴めない」「画面全部が sidebar」を構造的に防ぐ。
 /// L は **peek の幅**（doc 87 slice 1 — 左 edge = rail 列 48px + peek。列の幅は含まない）。
 pub const SIDEBAR_MIN_WIDTH: f64 = 180.0;
 pub const SIDEBAR_MAX_WIDTH: f64 = 640.0;
-pub const RIGHT_SIDEBAR_MIN_WIDTH: f64 = 240.0;
-pub const RIGHT_SIDEBAR_MAX_WIDTH: f64 = 900.0;
 /// R sidebar の幅（shell 幅に対する %）の許容範囲（doc 82）。既定 25% は webview 側の値
 /// （保存が無ければ Rust は撃たない = 既定を二重に書かない）。下限 px（320）は CSS の
 /// `min-width` が持つので、ここは比率の端だけを守る。
@@ -117,13 +115,13 @@ pub enum SidebarForm {
 ///
 /// 「window をどう開いていたか」を丸ごと再現するため、幅だけでなく **形 (full/slim) と
 /// R の開閉**も持つ。旧実装は毎回 full × R 閉で始まっていた。
+///
+/// ⚠️ 旧 field `right_sidebar_width`（R の幅の px、doc 82 以前の正）を持つ file も読める —
+/// 未知 key として無視する（`deny_unknown_fields` 禁止）。R の幅の正は `right_sidebar_pct`。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShellLayout {
     /// L の **peek の**幅 (LogicalPixel、doc 87 slice 1)。rail 列 (48px) と slim は webview 側の固定値なので含めない。
     pub sidebar_width: f64,
-    /// R sidebar の幅 (LogicalPixel)。閉じていても最後の幅を覚えておく
-    /// (次に開いたとき前回の幅で出る — 開くたびに既定幅へ戻らない)。
-    pub right_sidebar_width: f64,
     /// L sidebar の形 (full / slim)。
     #[serde(default)]
     pub sidebar_form: SidebarForm,
@@ -131,10 +129,7 @@ pub struct ShellLayout {
     #[serde(default)]
     pub right_sidebar_open: bool,
     /// R sidebar の幅（shell 幅に対する %、doc 82）。`None` = 未 drag（webview の既定 25%）。
-    ///
-    /// ⚠️ **R の幅の正はこちら**。`right_sidebar_width`（px）は doc 82 以前の版が読む互換の
-    /// 写しで、webview はもう R の幅に使わない — 旧版は R の開閉のたびに既定の 420px を
-    /// 保存していたので、px を正にすると全員が 25% 既定を見ないまま 420 に留まる。
+    /// 閉じていても最後の幅を覚えておく（開くたびに既定幅へ戻らない）。
     #[serde(default)]
     pub right_sidebar_pct: Option<f64>,
 }
@@ -144,10 +139,7 @@ impl ShellLayout {
     /// [`WindowGeometry::is_valid`] と同じ規律 — **読めない値で画面を壊さない**。
     pub fn is_valid(&self) -> bool {
         self.sidebar_width.is_finite()
-            && self.right_sidebar_width.is_finite()
             && (SIDEBAR_MIN_WIDTH..=SIDEBAR_MAX_WIDTH).contains(&self.sidebar_width)
-            && (RIGHT_SIDEBAR_MIN_WIDTH..=RIGHT_SIDEBAR_MAX_WIDTH)
-                .contains(&self.right_sidebar_width)
             && self
                 .right_sidebar_pct
                 .is_none_or(|p| (RIGHT_SIDEBAR_MIN_PCT..=RIGHT_SIDEBAR_MAX_PCT).contains(&p))
@@ -159,15 +151,9 @@ impl ShellLayout {
         if !self.sidebar_width.is_finite() {
             self.sidebar_width = SIDEBAR_MIN_WIDTH;
         }
-        if !self.right_sidebar_width.is_finite() {
-            self.right_sidebar_width = RIGHT_SIDEBAR_MIN_WIDTH;
-        }
         self.sidebar_width = self
             .sidebar_width
             .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
-        self.right_sidebar_width = self
-            .right_sidebar_width
-            .clamp(RIGHT_SIDEBAR_MIN_WIDTH, RIGHT_SIDEBAR_MAX_WIDTH);
         // 比率は「壊れていたら未 drag に戻す」— 端へ丸めると NaN が 15% の極細を生む
         self.right_sidebar_pct = self
             .right_sidebar_pct
@@ -238,13 +224,12 @@ impl WindowGeometry {
 ///
 /// 起動時に `load(instance_index)` で自分の file を復元、 IPC mutation 時に `save()` で
 /// 自分の file に書き戻す。 他 instance の file は触らない (= clobber free)。
+///
+/// ⚠️ 撤去した旧 field（`window_geometries` = PR #459 の multi-slot 形 / `midi_navigation` = doc 81 で
+/// `midi-pins.json` へ移った window 別ピン）を持つ file も読める — 未知 key として無視する
+/// （`deny_unknown_fields` 禁止）。旧ピンの移行は [`Self::legacy_midi_navigation_in`] が raw JSON から拾う。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionState {
-    /// 旧: window ごとの MIDI ピン（doc 81）。**読み込み専用**の移行元 — 正本は app 全体の
-    /// [`crate::midi_pins`]（`midi-pins.json`）。save では出さない（`skip_serializing`）ので、
-    /// window の file に書き戻す経路は構造的に無い。
-    #[serde(default, skip_serializing)]
-    pub midi_navigation: serde_json::Value,
     /// repo path → UI state (sidebar accordion 等)
     #[serde(default)]
     pub repos: HashMap<String, RepoUiState>,
@@ -272,12 +257,6 @@ pub struct SessionState {
     #[serde(default = "default_open")]
     pub open: bool,
 
-    /// 旧 multi-slot format (PR #459 `window_geometries: Vec`) の **読み込み専用** migration
-    /// field。 save では出さない (`skip_serializing`)。 `load()` 内で自 instance slot を
-    /// `window_geometry` に移植したら clear する。 1-2 release 後に削除候補。
-    #[serde(default, skip_serializing)]
-    pub window_geometries: Vec<WindowGeometry>,
-
     /// 自 instance index (= 0 primary / N≥1 secondary)。 file path 決定に使う。
     /// file 名で表現されるので **永続化しない** (`skip`)。
     #[serde(skip)]
@@ -287,7 +266,6 @@ pub struct SessionState {
 impl Default for SessionState {
     fn default() -> Self {
         Self {
-            midi_navigation: serde_json::Value::Null,
             repos: HashMap::new(),
             active_lane_address: None,
             currents_order: None,
@@ -295,7 +273,6 @@ impl Default for SessionState {
             shell_layout: None,
             pane_stow: HashMap::new(),
             open: true,
-            window_geometries: Vec::new(),
             instance_index: 0,
         }
     }
@@ -308,7 +285,7 @@ impl SessionState {
     }
 
     /// 指定 instance の session file を読み込む。 不在 / 壊れた JSON は default を返す
-    /// (= 起動を阻害しない)。 旧 `window_geometries` (Vec) format からは自 slot を移植。
+    /// (= 起動を阻害しない)。
     pub fn load(instance_index: usize) -> Self {
         let fallback = || Self {
             instance_index,
@@ -326,16 +303,6 @@ impl SessionState {
             Ok(s) => match serde_json::from_str::<SessionState>(&s) {
                 Ok(mut state) => {
                     state.instance_index = instance_index;
-                    // PR #459 → per-instance migration: 旧 `window_geometries` (Vec) しか
-                    // 無い file から、 自 instance slot を `window_geometry` に移植。
-                    // 新 file は `window_geometry` を直接持つので migration は no-op。
-                    if state.window_geometry.is_none()
-                        && let Some(g) = state.window_geometries.get(instance_index)
-                        && g.is_valid()
-                    {
-                        state.window_geometry = Some(g.clone());
-                    }
-                    state.window_geometries.clear(); // 以後 save では出さない
                     // ⚠️ **旧形の address は正規化しない**（mako 2026-08-10）。この値は daemon が
                     // 発行する key と**比較するだけ**で、一致しなければ「選択なし」で起動し、
                     // user が選び直した瞬間に新形が入る = 実害は初回 1 回。
@@ -672,28 +639,56 @@ mod tests {
         assert!(!parsed.open);
     }
 
+    /// ⚠️ 既存ユーザーの file に撤去済みの旧 field（`window_geometries` / `midi_navigation` /
+    /// `shell_layout.right_sidebar_width`）が残っていても、読み込みがエラーにならないこと。
+    /// ここが落ちると `load()` が file を `.corrupt-*` に退避し、window / lane / 幅が全部既定に戻る。
     #[test]
-    fn legacy_window_geometries_migrates_own_slot() {
-        // 旧 Vec format から自 instance slot を window_geometry に移植する migration。
-        // instance 1 として読むと slot[1] (= secondary) が採用される。
-        let json = r#"{
+    fn legacy_retired_fields_are_ignored_on_load() {
+        let json = r##"{
+            "midi_navigation": {"slots": [{"address": "vp/lane/lead"}], "colors": ["#abcdef"]},
             "window_geometries": [
                 {"width": 1200.0, "height": 800.0, "x": 0.0, "y": 0.0},
                 {"width": 1400.0, "height": 900.0, "x": 100.0, "y": 50.0}
-            ]
-        }"#;
-        let mut state: SessionState = serde_json::from_str(json).unwrap();
-        state.instance_index = 1;
-        // load() の migration を手で再現
-        if state.window_geometry.is_none()
-            && let Some(g) = state.window_geometries.get(1)
-            && g.is_valid()
-        {
-            state.window_geometry = Some(g.clone());
+            ],
+            "window_geometry": {"width": 1300.0, "height": 850.0, "x": 10.0, "y": 20.0},
+            "shell_layout": {"sidebar_width": 300.0, "right_sidebar_width": 420.0,
+                "sidebar_form": "slim", "right_sidebar_open": true, "right_sidebar_pct": 30.0},
+            "active_lane_address": "vp/lane/lead"
+        }"##;
+        let parsed: SessionState = serde_json::from_str(json).expect("旧 field 入りでも読める");
+        assert_eq!(parsed.window_geometry().map(|g| g.width), Some(1300.0));
+        let l = parsed
+            .shell_layout()
+            .expect("旧 px 幅があっても shell layout は valid");
+        assert_eq!(l.sidebar_width, 300.0);
+        assert_eq!(l.right_sidebar_pct, Some(30.0));
+        assert_eq!(parsed.active_lane_address.as_deref(), Some("vp/lane/lead"));
+        // 書き戻しには旧 field が出ない
+        let out = serde_json::to_string(&parsed).unwrap();
+        for retired in [
+            "midi_navigation",
+            "window_geometries",
+            "right_sidebar_width",
+        ] {
+            assert!(!out.contains(retired), "{retired} が保存に残った: {out}");
         }
-        let g = state.window_geometry().expect("slot 1 が移植される");
-        assert_eq!(g.width, 1400.0);
-        assert_eq!(g.height, 900.0);
+    }
+
+    /// `load()`（file 経由）でも同じ — `.corrupt-*` に退避されずに読めること。
+    #[test]
+    fn legacy_retired_fields_do_not_trigger_corrupt_backup() {
+        let _env = crate::test_env::state_dir();
+        let path = SessionState::path(0).expect("path");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"midi_navigation":null,"window_geometries":[],"active_lane_address":"vp/lane/x",
+                "shell_layout":{"sidebar_width":300.0,"right_sidebar_width":420.0}}"#,
+        )
+        .unwrap();
+        let state = SessionState::load(0);
+        assert_eq!(state.active_lane_address.as_deref(), Some("vp/lane/x"));
+        assert!(path.exists(), "file が退避されていない");
     }
 
     /// ⚠️ **drag の暴走や壊れた file で「掴めない幅」を作らない**。
@@ -702,8 +697,7 @@ mod tests {
     fn shell_layout_is_clamped_on_set() {
         let mut s = SessionState::default();
         s.set_shell_layout(ShellLayout {
-            sidebar_width: 0.0,          // 潰した
-            right_sidebar_width: 9999.0, // 画面を覆った
+            sidebar_width: 0.0, // 潰した
             sidebar_form: SidebarForm::Slim,
             right_sidebar_open: true,
             right_sidebar_pct: Some(99.0),
@@ -711,7 +705,6 @@ mod tests {
         let l = s.shell_layout().expect("clamp 後は valid");
         assert_eq!(l.right_sidebar_pct, Some(RIGHT_SIDEBAR_MAX_PCT));
         assert_eq!(l.sidebar_width, SIDEBAR_MIN_WIDTH);
-        assert_eq!(l.right_sidebar_width, RIGHT_SIDEBAR_MAX_WIDTH);
         // 形と開閉は幅と独立に保たれる
         assert_eq!(l.sidebar_form, SidebarForm::Slim);
         assert!(l.right_sidebar_open);
@@ -723,7 +716,6 @@ mod tests {
         let mut s = SessionState::default();
         s.set_shell_layout(ShellLayout {
             sidebar_width: f64::NAN,
-            right_sidebar_width: f64::INFINITY,
             sidebar_form: SidebarForm::Full,
             right_sidebar_open: false,
             right_sidebar_pct: Some(f64::NAN),
@@ -742,7 +734,6 @@ mod tests {
         let mut s = SessionState::default();
         s.set_shell_layout(ShellLayout {
             sidebar_width: 320.0,
-            right_sidebar_width: 420.0,
             sidebar_form: SidebarForm::Slim,
             right_sidebar_open: false,
             right_sidebar_pct: None,
@@ -758,7 +749,6 @@ mod tests {
         let s = SessionState {
             shell_layout: Some(ShellLayout {
                 sidebar_width: 5.0,
-                right_sidebar_width: 5.0,
                 sidebar_form: SidebarForm::Full,
                 right_sidebar_open: false,
                 right_sidebar_pct: None,

@@ -1,7 +1,6 @@
 import { createEffect, createSignal, For, Show } from 'solid-js'
 import { Portal } from '@solidjs/web'
-import type { CodexRuntime } from './src/generated/CodexRuntime'
-import type { CodexPermissionChoice } from './src/generated/CodexPermissionChoice'
+import type { CodexPermissionChoice, CodexRuntime } from '@chronista-club/agent-chat/protocol'
 
 const labels: Record<string, string> = {
   'read-only': '承認を求める', standard: '標準', 'auto-review': '代わりに承認', 'full-access': 'フルアクセス',

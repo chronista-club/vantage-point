@@ -42,10 +42,6 @@ pub struct RepoPaneState {
     /// sidebar JS が state badge 表示に使う
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
-    /// repo の listen port (Phase 2: Lane terminal connect で使う)。
-    /// running 時のみ Some、 dead 時は None。 RepoInfo.port を merge して保持。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub port: Option<u16>,
 }
 
 impl RepoPaneState {
@@ -56,23 +52,8 @@ impl RepoPaneState {
             name: name.into(),
             expanded: false,
             state: None, // ReposLoaded handler で fetch 後 merge
-            port: None,  // 同上
         }
     }
-}
-
-/// sidebar 上部 widget slot に表示する widget の種類
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
-pub enum WidgetKind {
-    /// D — Activity / Agent Status (MVP)
-    #[default]
-    Activity,
-    /// B — MsgBox / Inbox (P4 で実装、placeholder)
-    Msgbox,
-    /// C — Notes / Scratchpad (P4 で実装、placeholder)
-    Notes,
 }
 
 /// hub の向こうに居る available node 1 件（`/api/health` の `hub_nodes[]` 要素）。
@@ -250,13 +231,8 @@ pub struct ActivitySnapshot {
 #[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct SidebarState {
     /// Runtime Process (= 旧 "repos") の list
-    /// Architecture v4: mem_1CaTpCQH8iLJ2PasRcPjHv、JSON wire は serde alias で互換維持
-    #[serde(alias = "projects")]
     pub processes: Vec<RepoPaneState>,
-    /// 現在表示中の widget kind
-    #[serde(default)]
-    pub widget: WidgetKind,
-    /// Activity widget payload (widget == Activity の時のみ有効)
+    /// Activity widget payload
     #[serde(default)]
     pub activity: ActivitySnapshot,
     /// repo_path → Lane list (repo `/api/lanes` から fetch)
@@ -282,13 +258,11 @@ pub struct SidebarState {
     /// 空の時だけ省く（`session_titles` 等と同じ扱い）。
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub origin_by_repo: std::collections::HashMap<String, String>,
-    /// Phase 5-A: 現在 active な Repo-scope Agent kind
-    /// (`"board"` / `"runner"` / `"devices"`)。
-    /// `(repo_path, kind)` の tuple で repo ごとに区別。 app 全体で 1 つだけ active。
-    /// `active_lane_address` と **mutually exclusive** ── どちらか一方が None。
-    /// `stand:select` IPC で更新される。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_component: Option<ActiveComponent>,
+    /// main area に Devices pane（machine scope の機材）を出しているか。
+    /// `active_lane_address` と **mutually exclusive** ── true の間は lane を選んでいない。
+    /// `devices:select` IPC で立ち、lane を選ぶと倒れる（`activate_lane`）。
+    #[serde(default)]
+    pub devices_active: bool,
     /// Currents セクションの repo 表示順 (path の順)。
     ///
     /// `SessionState.currents_order` から push される。 sidebar JS は Currents
@@ -296,22 +270,15 @@ pub struct SidebarState {
     /// `None` なら順序指定なし (daemon registration 順)。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub currents_order: Option<Vec<String>>,
-    /// Phase 5-D Sprint C P2.1: per-Lane HD notification unread count。
-    /// Key: Lane address (Display 形 `"<repo>/root"` 等)、 Value: 未読 OSC 99 focus event 数。
-    /// `OscNotification` event で increment、 `lane:select` で対応 Lane を 0 reset。
-    /// disk persist 不要 (session 起動で 0 から)、 skip_serializing で軽量化。
-    #[serde(default)]
-    pub unread_notifications: std::collections::HashMap<String, u32>,
     /// Lane が cc の input 待ち状態かどうか (OSC 99 final-chunk 受信 = true)。
     /// Key: Lane address、 Value: true なら sidebar 行右端に黄 dot + pulse 表示。
     /// `OscNotification` event で `insert(addr, true)`、 `lane:select` で対応 Lane を `remove`。
-    /// `unread_notifications` (履歴 count) と分離した「現在の活動状態」 表現。
     #[serde(default)]
     pub awaiting_input: std::collections::HashMap<String, bool>,
     /// Canvas (Board) 着信の per-Lane 未読 count (bug: canvas 可観測性 D)。
     /// Key: Lane address (`"<repo>/root"` 等)、 Value: 現在 active でない lane に
     /// show が着いた回数。 `CanvasMessage`(show) で increment、 `lane:select` (activate_lane) で
-    /// 対応 Lane を 0 reset。 `unread_notifications` (HITL/OSC = 黄 dot) とは**別 sink** =
+    /// 対応 Lane を 0 reset。 `awaiting_input` (HITL/OSC = 黄 dot) とは**別 sink** =
     /// sidebar で Canvas 専用 icon (Phosphor easel) を出し「用事」と「絵が届いた」の語彙を分ける。
     /// disk persist 不要 (起動で 0)。
     #[serde(default)]
@@ -324,16 +291,6 @@ pub struct SidebarState {
     /// disk persist 不要 (起動時に再 resolve)、 skip_serializing で軽量化。
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub session_titles: std::collections::HashMap<String, String>,
-    /// VP-147 PR-P2-3: per-Lane の mailbox inbox 状況。
-    /// Key: Lane address (Display 形 `"<repo>/root"`)、 Value: [`MessageState`]。
-    /// `spawn_lane_inbox_poller` (5s 間隔) が `AppEvent::ResolveLaneInboxes` を発火、
-    /// main thread が active Lane に対して MessageState を populate する。
-    /// JS 側は entry が存在する Lane に `.vp-message-icon` を render (Conversation icon の右隣)。
-    /// disk persist 不要、 skip_serializing で軽量化。
-    /// Phase 2 PR-P2-3 では unread_count / has_persistent / last_msg_ts は default 値、
-    /// icon visibility のみ用途。 actual peek 値は後続 PR で backend API 経由で populate。
-    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
-    pub lane_inboxes: std::collections::HashMap<String, MessageState>,
     /// lnx 上の機材要約（daemon の `gears` event で全量置換）。sidebar の Devices badge が読む。
     /// disk persist 不要 (起動時 0)。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -355,37 +312,6 @@ pub struct SidebarState {
     /// なしなので `skip_serializing_if = is_empty` で初期は wire に出ない (disk 非永続なので実害なし)。
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub lane_sub_state: std::collections::HashMap<String, String>,
-}
-
-/// per-Lane mailbox inbox の summary state (VP-147 PR-P2-3)
-///
-/// sidebar UI で `.vp-message-icon` 表示と tooltip rendering に使う minimal struct。
-/// Phase 2 PR-P2-3 (icon visibility) では default 値で populate、 actual 値は後続 PR で
-/// backend peek API (`Router::inbox_state(actor, lane)`) を実装して populate する。
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
-pub struct MessageState {
-    /// 未読 message 数 (= inbox queue 内の未消費 msg count)
-    /// Phase 2 PR-P2-3 では default 0、 後続 PR で backend counter から populate。
-    #[serde(default)]
-    pub unread_count: u32,
-    /// 永続化メッセージの存在 (= 永続 store に persist された未消費 msg があるか)
-    /// Phase 2 PR-P2-3 では default false、 後続 PR で永続 store query から populate。
-    #[serde(default)]
-    pub has_persistent: bool,
-    /// 最新 msg の timestamp (ISO 8601、 Display 用)
-    /// Phase 2 PR-P2-3 では default None、 後続 PR で history tracker から populate。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_msg_ts: Option<String>,
-}
-
-/// Phase 5-A: Repo-scope component の active selection (sidebar の row click で発火)
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
-pub struct ActiveComponent {
-    pub repo_path: String,
-    /// `"board"` | `"runner"` | `"devices"`
-    pub kind: String,
 }
 
 /// lnx 上の 1 機材の要約（sidebar の Devices badge と Devices pane の mount 合図に使う）。
@@ -450,7 +376,6 @@ mod tests {
         let parsed: SidebarState = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.processes.len(), 1);
         assert!(parsed.activity.node_online);
-        assert_eq!(parsed.widget, WidgetKind::Activity);
         assert_eq!(parsed.active_lane_address.as_deref(), Some("alpha/root"));
     }
 
@@ -481,14 +406,19 @@ mod tests {
         }
     }
 
+    /// 撤去した field（`widget` / `unread_notifications` / `lane_inboxes` / `active_component` /
+    /// `RepoPaneState.port`）を持つ旧形の JSON も読めること（未知 key は無視 = `deny_unknown_fields` 禁止）。
     #[test]
-    fn sidebar_state_accepts_legacy_projects_alias() {
-        // 旧 disk persistence (key="projects") から読めること
-        let json = r#"{"projects":[{"path":"/x","name":"x","expanded":true}]}"#;
+    fn sidebar_state_ignores_retired_fields() {
+        let json = r#"{"processes":[{"path":"/x","name":"x","expanded":true,"port":33000}],
+            "widget":"activity","unread_notifications":{"x/lane/lead":2},
+            "lane_inboxes":{"x/lane/lead":{"unread_count":0}},
+            "active_component":{"repo_path":"","kind":"devices"},
+            "activity":{"node_online":false,"repo_count":0,"running_repo_count":0}}"#;
         let parsed: SidebarState = serde_json::from_str(json).unwrap();
         assert_eq!(parsed.processes.len(), 1);
-        assert_eq!(parsed.processes[0].path, "/x");
         assert!(parsed.processes[0].expanded);
+        assert!(!parsed.devices_active);
     }
 
     /// v1.0 柱 2 PR-1: ts-rs export が `webview/src/generated/` に `.ts` を吐くこと。

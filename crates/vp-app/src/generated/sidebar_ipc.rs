@@ -93,10 +93,7 @@ pub struct AgentsFetch {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StandSelect {
-    pub path: String,
-    pub kind: String,
-}
+pub struct DevicesSelect;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireFetch {
@@ -295,8 +292,8 @@ pub enum IpcEnvelope {
     LaneAddSub(LaneAddSub),
     #[serde(rename = "agents:fetch")]
     AgentsFetch(AgentsFetch),
-    #[serde(rename = "stand:select")]
-    StandSelect(StandSelect),
+    #[serde(rename = "devices:select")]
+    DevicesSelect,
     #[serde(rename = "wire:fetch")]
     WireFetch(WireFetch),
     #[serde(rename = "wire:ack")]

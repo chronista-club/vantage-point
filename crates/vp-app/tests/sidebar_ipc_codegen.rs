@@ -116,7 +116,7 @@ fn regenerates_sidebar_ipc_bindings() {
         "lane:restart",
         "lane:add_sub",
         "agents:fetch",
-        "stand:select",
+        "devices:select",
         // in-app update: sidebar footer の「更新する」ボタン。schema 編集で codegen から
         // 落ちると button → Rust dispatch が silently 壊れるので regression net を張る。
         "update:apply",

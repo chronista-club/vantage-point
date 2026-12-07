@@ -101,11 +101,9 @@ protocol "vp-push" version="1.0.0" {
         // そのまま当てる。
         event "shell:layout" {
             field "sidebar_width" type="int"
-            field "right_sidebar_width" type="int"
             field "sidebar_form" type="string"
             field "right_sidebar_open" type="bool"
             // R sidebar の幅（shell 幅に対する %、doc 82）。未 drag なら省略 = webview 既定 25%。
-            // R の幅の正はこちら（`right_sidebar_width` は旧版向けの互換の写し）。
             field "right_sidebar_pct" type="int" optional=#true
         }
 

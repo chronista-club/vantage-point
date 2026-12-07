@@ -7,8 +7,7 @@
  *
  * 受け口は 2 段ある: ①DOM の可視性（`applyPaneSwitch` — どの `.pane` に `.active` を付けるか）と
  * ②配置（entry.tsx の `applyActivePane` — どの場へ行くか。分岐は `activePaneRouteOf`）。
- * 旧形は両者が kind の表を別々に持ち、旧名 `terminal` を①は empty に、②は lane に解決していた
- * （①が `pane-empty` を active にしたまま、②が lane の場を開く）。表を 1 枚にしたので食い違えない。
+ * 両者は同じ表（APP_PANE_REGISTRY）から引くので、同じ kind を別の pane に解決しない。
  *
  * 静的 DOM は main_area.rs の `<body>` をファイルからそのまま読む。
  */
@@ -23,12 +22,9 @@ import { APP_PANE_REGISTRY } from "./app-pane-registry";
 // 文字列の import.meta.url から path を組む。
 const here = dirname(fileURLToPath(import.meta.url));
 const rs = readFileSync(join(here, "../src/webview/main_area.rs"), "utf8");
-/** iframe は同じ id の div に置き換える — happy-dom は iframe を挿すと src を読み込みに行く（applyPaneSwitch は
- *  src 属性を書くだけなので、要素の種類は問わない）。 */
 const body = rs
 	.match(/<body>([\s\S]*?)<\/body>/)![1]
-	.replace(/<script[\s\S]*?<\/script>/g, "")
-	.replace(/<iframe\b([^>]*)><\/iframe>/g, "<div$1></div>");
+	.replace(/<script[\s\S]*?<\/script>/g, "");
 
 const LANE = "vp/lane/lead";
 
@@ -43,11 +39,10 @@ describe("activePaneRouteOf — setActivePane の行き先（純関数）", () =
 		expect(activePaneRouteOf({ kind: "lane", pane_id: LANE })).toEqual({ to: "lane", address: LANE });
 	});
 
-	it("旧名 terminal も lane の別名として lane の切替になる", () => {
-		expect(activePaneRouteOf({ kind: "terminal", pane_id: LANE })).toEqual({
-			to: "lane",
-			address: LANE,
-		});
+	it("退役した kind（旧名 terminal / 死蔵 pane の runner・preview）は表に無い = unknown", () => {
+		for (const kind of ["terminal", "runner", "preview"]) {
+			expect(activePaneRouteOf({ kind, pane_id: LANE }), kind).toEqual({ to: "unknown", kind });
+		}
 	});
 
 	it("address の無い lane は lane pane の訪問（lane が無い時の placeholder が出る）", () => {
@@ -99,20 +94,21 @@ describe("applyPaneSwitch — DOM の可視性（main_area.rs の静的 pane）"
 		expect(active()).toEqual(["pane-empty"]);
 	});
 
-	it("⚠️ 旧名 terminal でも lane の xterm を出す（showLane に address が届く）", () => {
-		applyPaneSwitch({ kind: "terminal", pane_id: LANE, chat: true });
+	it("lane は xterm を出す（showLane に address と chat が届く）", () => {
+		applyPaneSwitch({ kind: "lane", pane_id: LANE, chat: true });
 		expect(active()).toEqual(["pane-lane"]);
 		expect(shown).toEqual([{ addr: LANE, isChat: true }]);
-		expect(document.getElementById("pane-lane")!.getAttribute("data-pane-id")).toBe(LANE);
 	});
 
-	it("preview は iframe に URL を載せる", () => {
-		applyPaneSwitch({ kind: "preview", preview_url: "http://localhost:3000/" });
-		expect(document.getElementById("preview-frame")!.getAttribute("src")).toBe("http://localhost:3000/");
+	it("死蔵 pane（runner / preview）は静的 DOM に無い", () => {
+		expect(document.getElementById("pane-runner")).toBeNull();
+		expect(document.getElementById("pane-preview")).toBeNull();
 	});
 
-	it("⚠️ 配置の住所 data-app-pane は書き換えない（VP-141 — data-pane-id とは別の属性）", () => {
+	it("⚠️ pane 要素の属性は書き換えない（VP-141 — 配置の住所 data-app-pane は静的）", () => {
 		applyPaneSwitch({ kind: "lane", pane_id: LANE });
-		expect(document.getElementById("pane-lane")!.getAttribute("data-app-pane")).toBe("lane");
+		const lane = document.getElementById("pane-lane")!;
+		expect(lane.getAttribute("data-app-pane")).toBe("lane");
+		expect(lane.hasAttribute("data-pane-id")).toBe(false);
 	});
 });

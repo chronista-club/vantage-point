@@ -39,9 +39,6 @@ pub(super) fn repos_loaded(
     //
     // VP-101 follow-up: register 後の auto-expand。
     // auto-select は LanesLoaded 側で扱う (Architecture v4: 真の selection unit は Lane)。
-    // 「prev (旧 sidebar_state.processes) には port があった、 新 repos には port が無い」
-    // 形の merge は port を不用意に消すので、 sidebar_state の port は新側 (port_by_name 反映済)
-    // で上書きされる。 retroactive ensureLane (= 後段) で None→Some 遷移を補う。
     let prev: std::collections::HashMap<String, RepoPaneState> = ui
         .sidebar_state
         .processes
@@ -49,9 +46,8 @@ pub(super) fn repos_loaded(
         .map(|p| (p.path.clone(), p))
         .collect();
     let is_initial_load = prev.is_empty();
-    // Phase A4-3b: drain 前に (path → port) を retain して fetch task に渡す
-    let repo_ports: Vec<(String, Option<u16>)> =
-        repos.iter().map(|p| (p.path.clone(), p.port)).collect();
+    // daemon の並び（= canonical order）を drain 前に控える（購読の起点と currents_order に使う）
+    let repo_paths: Vec<String> = repos.iter().map(|p| p.path.clone()).collect();
     // Model Q: daemon canonical の active lane (presence、 boot 復元用)。
     // 注: app の active_lane_address は単一 global (pane.rs) なので、 daemon の
     // per-repo active のうち **order 先頭の 1 つ**を採用する (意図的な単純化、
@@ -61,11 +57,9 @@ pub(super) fn repos_loaded(
     ui.sidebar_state.processes = repos
         .into_iter()
         .map(|p| {
-            // RepoInfo.state / .port を RepoPaneState に merge
-            // (sidebar JS が processStateMark で 🟢/🔴 badge 表示に使う、
-            //  port は Phase 2 で lane:select 時の WS 接続先決定に使う)
+            // RepoInfo.state を RepoPaneState に merge
+            // (sidebar JS が state badge / currents の振り分けに使う)
             let state_str = p.state.as_str().to_string();
-            let port = p.port;
             let mut pane_state = if let Some(existing) = prev.get(&p.path) {
                 existing.clone()
             } else {
@@ -88,14 +82,13 @@ pub(super) fn repos_loaded(
                 s
             };
             pane_state.state = Some(state_str);
-            pane_state.port = port;
             pane_state
         })
         .collect();
     // Phase 1 (doc 24): currents_order を daemon の repo_order (= fetch 順) の
     // mirror にする。これで currents_order は独立 SSOT ではなく canonical の派生となり、
     // JS resolveRepoOrder は実質 passthrough（sidebar = daemon = ROTO = CLI で一致）。
-    let canonical_order: Vec<String> = repo_ports.iter().map(|(path, _)| path.clone()).collect();
+    let canonical_order: Vec<String> = repo_paths.clone();
     ui.sidebar_state.currents_order = Some(canonical_order.clone());
     // b-4（危険 E）: 次回 boot 窓の仮表示が「最後に見た順」になるよう session の写しにも鏡す
     // （変わった時だけ file に書く。DnD 直後の再 fetch は同じ順なので no-op）。
@@ -110,7 +103,7 @@ pub(super) fn repos_loaded(
     // - Stage 2: "canvas" channel → main area の Board body
     // retained topic なので接続直後に現スナップショットが届き、以降変化のたび
     // push される。設計: creo-memories mem_1CbA198fsHJsoKpu2jDUCv。
-    for (path, _port) in &repo_ports {
+    for path in &repo_paths {
         // L0 SP-portless: lanes / canvas とも Daemon :32000 の集約 channel から購読する
         // (repo 直結を剥がす)。 どちらも daemon 側で per-repo に集約済
         // (lanes=lane_registry / canvas=TopicRouter) なので repo port 不問 = repo が down
@@ -221,9 +214,6 @@ pub(super) fn lanes_loaded(
         // conversation session も対で停止（terminal_sessions と同寿命）。remove が無いと
         // 削除済 lane の購読 task が demand を立てたまま永久残留する。
         ui.sessions.conversation_sessions.remove(addr);
-        // VP-147 PR-P2-3 Moody Blues fix #1: lane delete 検出時に lane_inboxes
-        // も即時 cleanup (= 5s polling tick 待たずに stale state 解消)。
-        ui.sidebar_state.lane_inboxes.remove(addr);
     }
     // 供給 push 根治（session chip 凍結、2026-07-17）: この snapshot で active lane の
     // header 相当 field（engine_session_id 等）が変わったかを差し替え前に判定して

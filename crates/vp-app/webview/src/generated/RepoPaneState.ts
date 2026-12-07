@@ -16,9 +16,4 @@ expanded: boolean,
  * Process state (running/dead/spawning 等、 daemon fetch から merge される)
  * sidebar JS が state badge 表示に使う
  */
-state?: string | null, 
-/**
- * repo の listen port (Phase 2: Lane terminal connect で使う)。
- * running 時のみ Some、 dead 時は None。 RepoInfo.port を merge して保持。
- */
-port?: number | null, };
+state?: string | null, };

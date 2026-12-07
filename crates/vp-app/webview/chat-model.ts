@@ -12,8 +12,7 @@
 import type { ConversationEvent, PlanEntry, QuestionSpec, SubagentRole } from './console'
 import type { toWirePayload } from './paste-image'
 import { foldCodexInteractions, type CodexInteractionState } from './codex-interaction-model'
-import type { CodexQuestion } from './src/generated/CodexQuestion'
-import type { CodexQueueView } from './src/generated/CodexQueueView'
+import type { CodexQuestion, CodexQueueView } from '@chronista-club/agent-chat/protocol'
 import type { StoreSetter } from 'solid-js'
 
 // ---------------------------------------------------------------------------

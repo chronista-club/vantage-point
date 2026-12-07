@@ -7,7 +7,7 @@
 //! 統合する (β 戦略)。
 //!
 //! 単一 WebView 内に各 PaneKind の content を全部 mount しておき、
-//! `window.setActivePane({kind, paneId, previewUrl})` で表示切替する。
+//! `window.setActivePane({kind, pane_id, ...})` で表示切替する。
 //! 非表示 pane は `display:none` で隠すだけなので、xterm.js + PTY 接続は維持される。
 //!
 //! ## レイアウト
@@ -17,7 +17,7 @@
 //! │ ┌──────────────────────────────────────┐ │
 //! │ │ pane-lane (xterm.js, agent/shell) │ │
 //! │ │ ────────────────────────────────────  │ │
-//! │ │ pane-preview  (iframe)                │ │
+//! │ │ pane-devices  (machine scope の機材)   │ │
 //! │ │ ────────────────────────────────────  │ │
 //! │ │ pane-empty    (no selection)          │ │
 //! │ └──────────────────────────────────────┘ │
@@ -28,25 +28,23 @@
 //! 複数 pane の同時表示 (split / overlay / tab) は Phase 3 で。
 //!
 //! ## IPC contract
-//! - **Rust → main**: `window.setActivePane({kind, paneId, previewUrl})`
+//! - **Rust → main**: `window.setActivePane({kind, pane_id, ...})`
 //! - **main → Rust**: 既存の terminal IPC (`{t:'in'/'resize'/'ready'/'copy'/'debug'}`) のみ
 //!
 //! ## PTY 接続
 //! Phase 2 時点では xterm.js 1 instance が PTY 1 つに接続。複数 agent/shell pane を
 //! 作っても全部同じ PTY を共有する。pane ごとの PTY 分離は Phase 3 で。
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Rust から main area JS に渡す active pane の payload
 #[derive(Debug, Clone, Serialize)]
 pub struct ActivePaneInfo<'a> {
-    /// Pane kind ("lane" | "preview" | "board" | "runner" | "devices" | "empty" | null)
+    /// Pane kind ("lane" | "devices" | "empty" | null)
     /// null = 何も active でない (空状態を表示)。
     /// VP-142 cleanup (PR-ε-4): legacy "canvas" kind 削除 (PR-ε-3 で board body が Smart Canvas surface 物理化)
     pub kind: Option<&'a str>,
     pub pane_id: Option<&'a str>,
-    /// Preview kind の URL (preview kind 以外では None)
-    pub preview_url: Option<&'a str>,
     /// この Lane が gui (root mode="gui"、sessions 由来 — doc 53 R1) か。terminal kind でのみ意味を持つ。
     ///
     /// chat lane は engine-less (pid=None) が正常形で **xterm instance を持たない**ため、
@@ -88,20 +86,6 @@ pub fn build_set_active_pane_script(info: &ActivePaneInfo<'_>) -> String {
     format!("window.setActivePane({})", json)
 }
 
-/// Pane slot の矩形 (CSS pixel、main area 左上原点)
-///
-/// VP-100 γ-light: HTML grid の slot 矩形を JS の ResizeObserver から
-/// IPC で Rust に push する。Phase 2 時点では store するだけ、Phase 4+ で
-/// native overlay が追加された時にこの値で `tao::Window::set_position` を
-/// 同期する。詳細は memory:vp_app_native_overlay_resize_ghost.md。
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct SlotRect {
-    pub x: f64,
-    pub y: f64,
-    pub w: f64,
-    pub h: f64,
-}
-
 /// 統合 HTML から外部 script 化した SolidJS bundle (doc 48 Phase 1)。
 /// `MAIN_VIEW_ASSETS` (app.rs) が `vp-asset://app/*.bundle.js` として baked 配信し、
 /// `VP_WEBVIEW_DEV=<assets dir>` 設定時は `web_assets::serve` の disk-read が優先される
@@ -110,7 +94,7 @@ pub struct SlotRect {
 pub const EDITOR_HOST_BUNDLE_JS: &str = include_str!("../../assets/editor-host.bundle.js");
 pub const SIDEBAR_BUNDLE_JS: &str = include_str!("../../assets/sidebar.bundle.js");
 
-/// Main area の HTML (xterm.js + canvas placeholder + preview iframe + empty state)
+/// Main area の HTML (xterm.js + Devices + empty state)
 ///
 /// 旧 `terminal::TERMINAL_HTML` を発展させたもの。xterm.js 周りの copy/paste / OSC 52 /
 /// Creo tokens 統一は維持。kind 切替を window.setActivePane で行う。
@@ -250,7 +234,7 @@ body.rsb-open #right-sidebar{display:flex;}
    による visibility gating を廃止、 left/top/width/height/opacity を JS (Frame Engine renderer.ts) で
    制御する形に inversion。 Pane は分割で生まれるのではなく、 frame 全体に対する transform を持つ
    独立 portable object として配置される (LSCM 公理 A1 と同型構造)。
-   `.active` class は legacy 互換 (sendSlotRect / showLane gate) のため renderer が primary pane に
+   `.active` class は legacy 互換 (showLane gate) のため renderer が primary pane に
    付け替える、 表示制御自体は opacity が司る。 transition 速度は creo-ui-editor-host の token として
    `--frame-transition-ms` で runtime 編集可能 (Ctrl+Shift+E)。 */
 :root{
@@ -446,8 +430,7 @@ body.pane-resizing iframe{pointer-events:none;}
 /* VP-141 (PR-ε-2): Pane header chrome — pane に「ヘッダ + body」 構造を持たせる共通 chrome。
    icon + agent 名 + breadcrumb + actions (Clear 等) を提供。 terminal pane (Conversation、 xterm.js
    full-bleed) は header なしで除外。 .pane-header と .pane-body は両方 position:absolute なので
-   .pane.agent/empty の display:grid context から opt-out される (centering は body 側の
-   `.center` modifier で個別制御)。 */
+   .pane.agent/empty の display:grid context から opt-out される。 */
 .pane-header{
   position:absolute;
   top:0;left:0;right:0;height:var(--vp-nameplate-h);
@@ -511,8 +494,6 @@ iconify-icon{display:inline-flex;align-items:center;flex-shrink:0;vertical-align
   top:var(--vp-nameplate-h);left:0;right:0;bottom:0;
   overflow:auto;
 }
-.pane-body.center{display:grid;place-items:center;}
-.pane-body iframe{width:100%;height:100%;border:0;background:#fff;}
 /* board (board) pane — doc 52 §10 wave 0: lane tiling の 1 枚。#lane-panes > * の absolute inset を
    受けた上で、中身を plate / content / history-strip の縦並びにする。solid surface で載せて
    背後の xterm が透けないようにする（旧 pp-overlay の可読性対策の後継）。 */
@@ -679,7 +660,6 @@ body.rsb-open #edge-rail{display:none !important;}
 .board-content table{border-collapse:collapse;margin:.5rem 0;}
 .board-content th,.board-content td{border:1px solid var(--color-surface-border-subtle);padding:4px 8px;}
 .board-content hr{border:0;border-top:1px solid var(--color-surface-border-subtle);margin:1rem 0;}
-.pp-placeholder{color:var(--color-text-tertiary);font-style:italic;}
 /* content_type=html: sandbox iframe を board pane いっぱいに広げる。
    renderBoard が container に .board-content-html を付与し full-bleed に切り替える。 */
 .board-content.board-content-html{padding:0;height:100%;}
@@ -691,14 +671,9 @@ body.rsb-open #edge-rail{display:none !important;}
 /* VP-140: display:none/active gate 廃止、 always display:grid。 visibility は opacity (Frame Engine) が司る. */
 /* VP-142 cleanup: .pane.canvas rules 削除 (pane-canvas HTML element 削除に伴い)。
    board body が Smart Canvas surface を物理化したため pane-canvas は vestigial。 */
-.pane.preview iframe{width:100%;height:100%;border:0;background:#fff;}
-/* Phase 5-A: Repo-scope Agent placeholder panes (board/runner ほか) */
+/* Devices pane（`.pane.agent`）。⚠️ `p` の規則は Devices の 3D 表示の notice（midi-device-view.ts）にも効く。 */
 .pane.agent{display:grid;place-items:center;}
-.pane.agent main{text-align:center;max-width:520px;padding:0 24px;}
-.pane.agent h1{font-weight:500;font-size:1.6rem;margin:0 0 .5rem;color:var(--color-text-primary);}
 .pane.agent p{color:var(--color-text-tertiary);margin:.25rem 0;font-size:.95rem;}
-.pane.agent .sub{font-size:.85rem;color:var(--color-text-tertiary);opacity:.85;margin-top:1rem;line-height:1.6;}
-.pane.agent .brand{color:var(--color-brand-primary);}
 .pane.empty{display:grid;place-items:center;}
 .pane.empty main{text-align:center;color:var(--color-text-tertiary);}
 .pane.empty h1{font-weight:400;font-size:1.1rem;margin:0;}
@@ -744,19 +719,14 @@ body.rsb-open #edge-rail{display:none !important;}
      aria-label="サイドバーの幅"></div>
 <div id="host" data-region="center">
   <!-- 各 .pane の attribute 規約 (VP-141 で 2 attribute に分離):
-       - data-kind="..."     : 静的 (HTML hardcode、 「lane」「preview」 等の kind classification)
+       - data-kind="..."     : 静的 (HTML hardcode、 「lane」「devices」 等の kind classification)
        - data-app-pane="..." : 静的 (HTML hardcode、 app scope の creo-ui-layout が配置を引く pane id、
                                app-pane-registry.ts の APP_PANE_REGISTRY と 1:1 — id / data-kind も同じ行が持つ。
                                pane を足す時は表とここの両方に置く (shell-registries.dom.test.ts が 1:1 を固定、
                                doc 87 §8.2)。旧 frame-engine の data-frame-id を doc 87 §1.1 で改名 —
                                「frame」は motion 層の語に残す、doc 49 §5)
-       - data-pane-id="..."  : 動的 (active pane 切替時に active-pane.ts が Lane address 等で
-                               setAttribute、 VP-100 γ-light native overlay sync 用 / Phase 4+ 同期 target)
-       配置の住所と legacy native overlay sync の attribute を分離しているのは、 Lane click で
-       legacy 側 setAttribute が静的な住所を hijack して配置の lookup が undefined
-       → 非表示投影 → pane が見えなくなる回帰を防ぐため (VP-141 fix)。 ⚠️ だから data-app-pane を
-       data-pane-id に寄せてはいけない。
-       VP-100 γ-light: ResizeObserver が slot rect を IPC で送る (Phase 4+ で native overlay 同期に使う)。 -->
+       ⚠️ data-app-pane は静的な住所なので、active 切替などで動的に書き換えてはいけない（VP-141 —
+       旧 data-pane-id の動的書き換えが住所を hijack して pane が見えなくなった回帰）。 -->
   <!-- Phase 2.5 (per-Lane instance) → doc 50 §4.6 A6: pane-lane 内の #lane-panes に
        (lane, session) ごとの xterm.js instance を mount。 active な instance だけ display:block。 -->
   <!-- VP-140 fail-safe: pane-lane は Frame Engine が apply される前から visible にしておく。
@@ -884,38 +854,8 @@ body.rsb-open #edge-rail{display:none !important;}
        (`pane-board` 内 `<div id="board-content">`) が Smart Canvas surface を物理化
        したため vestigial。 doc 13 §10 Q-3 (= Smart Canvas 配置) も PR-ε-3 で確定済。 -->
 
-  <div class="pane preview" id="pane-preview" data-kind="preview" data-app-pane="preview">
-    <div class="pane-header">
-      <div class="pane-title">
-        <span class="pane-icon"><iconify-icon icon="ph:magnifying-glass"></iconify-icon></span>
-        <span class="pane-name">Preview</span>
-        <span class="pane-breadcrumb" id="preview-breadcrumb">about:blank</span>
-      </div>
-    </div>
-    <div class="pane-body">
-      <iframe id="preview-frame" src="about:blank" sandbox="allow-same-origin allow-scripts"></iframe>
-    </div>
-  </div>
   <!-- doc 52 §10 wave 0: Board は app 層の pane を退役し、lane tiling の board pane
-       （#lane-board、上方 #lane-panes 内）へ引っ越した。runner / Devices / Preview は app pane のまま。 -->
-  <div class="pane agent" id="pane-runner" data-kind="runner" data-app-pane="runner">
-    <div class="pane-header">
-      <div class="pane-title">
-        <span class="pane-icon"><iconify-icon icon="ph:plant"></iconify-icon></span>
-        <span class="pane-name">Runner</span>
-        <span class="pane-breadcrumb">Code Runner</span>
-      </div>
-      <div class="pane-actions">
-        <button class="pane-action-btn" data-action="close-pane" title="閉じる — 元の配置に戻る"><iconify-icon icon="ph:x"></iconify-icon></button>
-      </div>
-    </div>
-    <div class="pane-body center">
-      <main>
-        <p>動的生命注入エンジン</p>
-        <p class="sub">Phase 6+ で <span class="brand">Ruby eval / process_runner</span> 結合、 inline result preview を実装予定</p>
-      </main>
-    </div>
-  </div>
+       （#lane-board、上方 #lane-panes 内）へ引っ越した。Devices は app pane のまま。 -->
   <div class="pane agent" id="pane-devices" data-kind="devices" data-app-pane="devices">
     <div class="pane-header">
       <div class="pane-title">
@@ -1001,7 +941,7 @@ body.rsb-open #edge-rail{display:none !important;}
 <script src="sidebar.bundle.js"></script>
 <!-- 旧 World A（inline xterm JS 976 行）はここにあった。doc 53 §6.5 の畳み込みで
      webview bundle へ移設（`webview/term.ts` = xterm 配線 / `webview/active-pane.ts` =
-     pane 切替 + slot rect）。install は `entry.tsx` の module body 末尾で、実行順は
+     pane 切替）。install は `entry.tsx` の module body 末尾で、実行順は
      inline 時と同じ（bundle は classic blocking script なので文書順で走る）。
      Rust → JS の制御面は単一受け口 `window.vpDispatch` の envelope（SSOT = schema/vp-push.kdl、
      型は codegen が両側に出す）。受け側は webview/dispatch.ts。
@@ -1027,7 +967,6 @@ mod tests {
         let script = build_set_active_pane_script(&ActivePaneInfo {
             kind: Some("lane"),
             pane_id: Some("vp/root"),
-            preview_url: None,
             chat: true,
             cwd: None,
             branch: None,
@@ -1045,7 +984,6 @@ mod tests {
         let tui = build_set_active_pane_script(&ActivePaneInfo {
             kind: Some("lane"),
             pane_id: Some("vp/sub/x"),
-            preview_url: None,
             chat: false,
             cwd: Some("/Users/mako/repos/vp/.vp/lanes/x"),
             branch: Some("mako/x"),
@@ -1072,7 +1010,6 @@ mod tests {
         let agent = build_set_active_pane_script(&ActivePaneInfo {
             kind: Some("devices"),
             pane_id: None,
-            preview_url: None,
             chat: false,
             cwd: None,
             branch: None,

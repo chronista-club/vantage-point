@@ -36,11 +36,11 @@ it.each(['component_active','no_active_lane','lane_not_found','settings_not_read
       cancelable:true,detail:{port_name:'LPD8 mk2',event:{type:'pad',index:3,velocity:127}},
     }));
     expect(evalDom(w, 'window.sent')).toEqual([]);
-    const diagnostics = evalDom(w, 'window.diagnostics') as [string,{reason:string;pin:number;pinsReady:boolean;active_component:unknown;active_lane_address:unknown;repo_keys:string[];color?:string}][];
+    const diagnostics = evalDom(w, 'window.diagnostics') as [string,{reason:string;pin:number;pinsReady:boolean;devices_active:unknown;active_lane_address:unknown;repo_keys:string[];color?:string}][];
     const diagnostic = diagnostics.find(([tag, data]) => tag === '[midi:pin]' && data.reason === reason)?.[1];
     expect(diagnostic).toEqual(expect.objectContaining({
       reason,pin:4,pinsReady:reason !== 'settings_not_ready',
-      active_component:state.active_component ?? null,
+      devices_active:state.devices_active,
       active_lane_address:state.active_lane_address ?? null,
       repo_keys:Object.keys(state.lanes_by_repo),
     }));

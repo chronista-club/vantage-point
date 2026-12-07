@@ -20,7 +20,7 @@
  *   HIDDEN_TRANSFORM（w1 h1 opacity 0）が守っていた xterm-friendly な hidden を継ぐ
  * - motion は CSS transition（`--frame-transition-ms` token、main_area.rs）が担う。
  *   scrub / driver を app scope に入れる時はこの CSS transition を外すこと（両立しない）
- * - `.active` class は legacy 互換（sendSlotRect）で primary 1 枚に付け替える
+ * - `.active` class は legacy 互換（showLane gate）で primary 1 枚に付け替える
  */
 
 import {
