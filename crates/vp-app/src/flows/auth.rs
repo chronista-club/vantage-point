@@ -795,7 +795,9 @@ mod tests {
                 ..
             }
         ));
-        reg.cancel(tk(3, later()));
+        // 後始末: 2 本目の起動（t0 + DEBOUNCE）から窓を過ぎた時刻で畳む
+        assert!(reg.cancel(tk(3, t0 + DEBOUNCE * 2)).is_some());
+        assert!(reg.is_idle());
     }
 
     #[cfg(unix)]
