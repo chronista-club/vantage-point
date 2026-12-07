@@ -75,9 +75,6 @@ function activeRepoPath(): string | undefined {
 	if (sidebar.active_lane_address) {
 		return resolveRepoPathFromAddress(sidebar.active_lane_address);
 	}
-	if (sidebar.active_component) {
-		return sidebar.active_component.repo_path;
-	}
 	return undefined;
 }
 
@@ -86,9 +83,8 @@ function activeRepoPath(): string | undefined {
 // =============================================================================
 const DELETE_CONFIRM_WINDOW_MS = 1000;
 
-type PendingDeleteTarget =
-	| { kind: "lane"; path: string; address: string }
-	| { kind: "repo"; path: string };
+/** `d` の対象は sub lane だけ（repo の削除は repo 行の context menu が持つ）。 */
+type PendingDeleteTarget = { path: string; address: string };
 
 let pendingDelete: { target: PendingDeleteTarget; expireAt: number } | null =
 	null;
@@ -107,11 +103,7 @@ function targetMatches(
 	a: PendingDeleteTarget,
 	b: PendingDeleteTarget,
 ): boolean {
-	if (a.kind !== b.kind) return false;
-	if (a.kind === "lane" && b.kind === "lane") {
-		return a.path === b.path && a.address === b.address;
-	}
-	return a.path === b.path;
+	return a.path === b.path && a.address === b.address;
 }
 
 // =============================================================================
@@ -272,7 +264,8 @@ export function runCodePane(): void {
 }
 
 
-/** `r` — restart context polymorphic: active_lane → lane:restart、 active_component → process:restart。 */
+/** `r` — active lane を restart。lane を選んでいない時（`devices:select` で Devices を出すと外れる）は何もしない。
+ *  ⚠️ `Ctrl+Shift+数字` の訪問で Devices を出しただけなら lane の選択は残り、その lane が対象になる。 */
 export function runRestart(): void {
 	const addr = sidebar.active_lane_address;
 	if (addr) {
@@ -287,11 +280,7 @@ export function runRestart(): void {
 		}
 		return;
 	}
-	if (sidebar.active_component) {
-		sendIpc({ t: "process:restart", path: sidebar.active_component.repo_path });
-		return;
-	}
-	console.debug("[directive r] active lane / agent なし、 skip");
+	console.debug("[directive r] active lane なし、 skip");
 }
 
 /** `n` — active repo の AddSub form を keyboard で open。 */
@@ -311,25 +300,20 @@ export function runNewSub(): void {
 	}
 }
 
-/** `d` — delete focused entity（2-click confirm: 1 秒以内に 2 回目で execute）。 */
+/** `d` — active な sub lane を削除（2-click confirm: 1 秒以内に 2 回目で execute）。 */
 export function runDelete(): void {
-	let target: PendingDeleteTarget | null = null;
 	const addr = sidebar.active_lane_address;
-	if (addr) {
-		const lane = findLaneByAddress(addr);
-		const path = resolveRepoPathFromAddress(addr);
-		if (lane && path && isSubLane(lane)) {
-			target = { kind: "lane", path, address: addr };
-		} else {
-			console.debug("[directive d] target が Sub でない or path 不明、 skip");
-			return;
-		}
-	} else if (sidebar.active_component) {
-		target = { kind: "repo", path: sidebar.active_component.repo_path };
-	} else {
-		console.debug("[directive d] active lane / agent なし、 skip");
+	if (!addr) {
+		console.debug("[directive d] active lane なし、 skip");
 		return;
 	}
+	const lane = findLaneByAddress(addr);
+	const path = resolveRepoPathFromAddress(addr);
+	if (!lane || !path || !isSubLane(lane)) {
+		console.debug("[directive d] target が Sub でない or path 不明、 skip");
+		return;
+	}
+	const target: PendingDeleteTarget = { path, address: addr };
 
 	if (
 		pendingDelete &&
@@ -338,21 +322,13 @@ export function runDelete(): void {
 	) {
 		const t = pendingDelete.target;
 		clearPendingDelete();
-		if (t.kind === "lane") {
-			sendIpc({ t: "lane:delete", path: t.path, address: t.address });
-		} else {
-			sendIpc({ t: "repo:delete", path: t.path });
-		}
+		sendIpc({ t: "lane:delete", path: t.path, address: t.address });
 		return;
 	}
 
 	if (pendingDeleteTimer !== null) clearTimeout(pendingDeleteTimer);
 	pendingDelete = { target, expireAt: Date.now() + DELETE_CONFIRM_WINDOW_MS };
-	const label =
-		target.kind === "lane"
-			? `⌘d again to delete sub: ${target.address}`
-			: `⌘d again to delete repo: ${target.path}`;
-	setDeleteHintLabel(label);
+	setDeleteHintLabel(`⌘d again to delete sub: ${target.address}`);
 	setDeleteHintVisible(true);
 	pendingDeleteTimer = setTimeout(clearPendingDelete, DELETE_CONFIRM_WINDOW_MS);
 }

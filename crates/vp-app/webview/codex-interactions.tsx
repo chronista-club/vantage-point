@@ -1,5 +1,5 @@
 import { For, Show, createSignal } from 'solid-js'
-import type { CodexInteraction } from './src/generated/CodexInteraction'
+import type { CodexInteraction } from '@chronista-club/agent-chat/protocol'
 import { McpElicitationPanel } from './mcp-elicitation'
 
 /** 質問 ID を選択状態のキーにする。親から session の下書きを受け取れる。 */

@@ -31,9 +31,6 @@ const COMPONENT_ICON: Record<string, { default: IconName; active: IconName }> = 
 		active: "material-symbols:antigravity",
 	},
 	shell: { default: "ph:terminal-window", active: "ph:terminal-window-fill" },
-	tmux: { default: "ph:presentation", active: "ph:presentation-fill" },
-	board: { default: "ph:compass", active: "ph:compass-fill" },
-	runner: { default: "ph:plant", active: "ph:plant-fill" },
 	devices: { default: "ph:magnet", active: "ph:magnet-fill" },
 	vpcode: { default: "ph:flask", active: "ph:flask-fill" },
 };
@@ -49,7 +46,6 @@ export function agentIcon(agent: string, active: boolean): IconName | null {
 export function agentDisplayName(agent: string): string {
 	switch (agent) {
 		case "claude":
-		case "hd": // legacy alias (旧 Heaven's Door)
 			return "Claude";
 		case "codex":
 			return "Codex";
@@ -63,12 +59,6 @@ export function agentDisplayName(agent: string): string {
 			return "Antigravity";
 		case "shell":
 			return "Shell";
-		case "tmux":
-			return "Tmux";
-		case "board":
-			return "Board";
-		case "runner":
-			return "Runner";
 		case "vpcode":
 			return "vpcode";
 		case "devices":

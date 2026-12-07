@@ -16,40 +16,7 @@ use crate::lane_address::LaneAddressWire;
 #[cfg(test)]
 use ts_rs::TS;
 
-/// Process kind (Architecture v4: mem_1CaSwJ?... Process Recursive)
-///
-/// 全 VP entity (daemon / repo / Lane / Agent) は `ProcessKind` を持つ Process として
-/// homogeneous に扱う。Display metaphor は UI / log の format string のみで使い、
-/// code 内 logic は kind 直値で switch する。
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProcessKind {
-    /// system 全体を supervise する root process (= daemon 👑)
-    Supervisor,
-    /// Repo に bind された runtime container (= 旧 SP / Repo Core ⭐)
-    /// daemon の repos 応答に kind field が無いケースは
-    /// Runtime (= Repo Process) 扱い (serde default)。
-    #[default]
-    Runtime,
-    /// PTY session を持つ stream-based process (= Lane: lead / sub)
-    Session,
-    /// 機能 service を提供する Agent process (= Conversation / Shell / board / runner ほか)
-    Agent,
-}
-
-impl ProcessKind {
-    /// Display 用 metaphor (UI / log の format string のみ、code logic では kind 直値で switch)
-    pub fn metaphor(&self) -> &'static str {
-        match self {
-            ProcessKind::Supervisor => "👑 daemon",
-            ProcessKind::Runtime => "⭐ repo",
-            ProcessKind::Session => "📍 Lane",
-            ProcessKind::Agent => "🦾 Agent",
-        }
-    }
-}
-
-/// Process state (全 ProcessKind 共通 state machine、Architecture v4 Idea 2)
+/// Process state (repo の lifecycle state machine、Architecture v4 Idea 2)
 ///
 /// daemon の repos 応答 (`daemon-control.repos/list`) の `process_status` の wire mirror。
 ///
@@ -100,19 +67,14 @@ impl RepoStatus {
 /// server 側 `RepoInfo` (`capability::repo_manager_capability::RepoInfo`) と
 /// 命名統一。 「list / identity 系 = Repo」 「runtime lifecycle 系 = Process」 の
 /// 階層 SSOT に従い、 vp-app の wire-deserialize 型は本 struct に集約する。
-/// runtime port は `registry.list` (= `RunningRepo`) との join で merge する。
+///
+/// ⚠️ daemon の応答に `kind` / `port` が載っていても読まない（未知 key は無視 = `deny_unknown_fields`
+/// 禁止）。repo は portless（doc 44 P1）で、生死は `state` が語る。
 #[derive(Debug, Clone, Default, serde::Serialize, Deserialize)]
 pub struct RepoInfo {
-    /// Process kind (default Runtime: daemon response 互換)
-    #[serde(default)]
-    pub kind: ProcessKind,
     pub name: String,
-    /// Runtime kind の場合は git directory binding
+    /// git directory binding
     pub path: String,
-    /// running の場合の port。 config の静的 port (= repos.kdl) を表す。
-    /// runtime の実ポートは `fetch_repos_with_ports` で `RunningRepo` から merge される。
-    #[serde(default)]
-    pub port: Option<u16>,
     /// Process state ── daemon の repos 応答の `process_status` が SSOT。
     /// daemon は `process_status` キーで送るため `alias` で受け、 WebView へは
     /// `state` キーで serialize する (sidebar JS が `p.state` を読む)。
@@ -211,8 +173,7 @@ pub struct RepoPresence {
 /// (= 稼働中 repo の lifecycle snapshot)。
 ///
 /// server 側 `RunningRepo` (= `capability::repo_manager_capability::RunningRepo`) の
-/// subset で、 命名も揃える。 vp-app では Activity widget の count と
-/// `fetch_repos_with_ports` での port join に使う。
+/// subset で、 命名も揃える。 vp-app では Activity widget の稼働数（`running_repo_count`）に使う。
 ///
 /// doc 45 段 3 で transport は `GET /api/daemon/processes` から `registry.list` に移ったが、
 /// daemon は同じ `running_repos` map を両面で共有しているので中身は同一。
@@ -445,6 +406,18 @@ mod tests {
         let json = r#"{"name":"vp","path":"/repos/vp","process_status":"running"}"#;
         let info: RepoInfo = serde_json::from_str(json).unwrap();
         assert_eq!(info.state, RepoStatus::Running);
+    }
+
+    /// 現行 daemon の `repos/list` 要素（`port` / `enabled` / `active_lane` 付き）と、旧 daemon が
+    /// 送り得た `kind` を含む JSON も、未知 key として無視して読めること（`port` / `kind` は撤去済み）。
+    #[test]
+    fn repo_info_ignores_retired_kind_and_port() {
+        let json = r#"{"kind":"runtime","name":"vp","path":"/repos/vp","process_status":"running",
+            "port":33000,"enabled":true,"active_lane":"vp/lane/lead"}"#;
+        let info: RepoInfo = serde_json::from_str(json).unwrap();
+        assert_eq!(info.name, "vp");
+        assert_eq!(info.state, RepoStatus::Running);
+        assert_eq!(info.active_lane.as_deref(), Some("vp/lane/lead"));
     }
 
     /// `process_status` が無い JSON は default の Stopped になること (= 安全側)。

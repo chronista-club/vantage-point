@@ -1,12 +1,12 @@
-//! event handler: **misc**（群を持たない小さな面 — session title / lane inbox / ink snapshot /
+//! event handler: **misc**（群を持たない小さな面 — session title / ink snapshot /
 //! debug log tail / device event / code pane / wire 履歴 / activity）。
 //!
 //! 旧 `run()` の match arm を fn ごとに移したもの（doc 60 §6 6-2 PR-5、2026-09-08）。本体は arm の
 //! 中身を 12 空白 dedent しただけ、arm の前のコメントは fn の doc へ移動。
 //!
-//! 触る state: `ui.sidebar_state`（titles / inboxes / devices / activity）、`ui.debuglog_watch_gen`、
+//! 触る state: `ui.sidebar_state`（titles / devices / activity）、`ui.debuglog_watch_gen`、
 //! `ui.update_applying`（read）。resource: `boot.webview` / `boot.rt_handle`。
-//! ⚠️ `resolve_session_titles` / `resolve_lane_inboxes` は `ui.sidebar_state.lanes_by_repo` を読む
+//! ⚠️ `resolve_session_titles` は `ui.sidebar_state.lanes_by_repo` を読む
 //! （書き手は LanesLoaded の arm。6-2 PR-7 で `on_lanes` へ）。
 
 use crate::event_proxy::EventLoopProxy;
@@ -79,50 +79,6 @@ pub(super) fn resolve_session_titles(ui: &mut UiState, boot: &Boot) {
         .collect();
     for k in stale {
         ui.sidebar_state.session_titles.remove(&k);
-        changed = true;
-    }
-    if changed {
-        push_sidebar_state(&boot.webview, &ui.sidebar_state);
-    }
-}
-
-pub(super) fn resolve_lane_inboxes(ui: &mut UiState, boot: &Boot) {
-    // VP-147 PR-P2-3: 全 lane の mailbox inbox 状況を resolve → sidebar に push。
-    //  poller (`spawn_lane_inbox_poller`) が 5s 間隔で tick を送ってここに来る。
-    //  Phase 2 (icon visibility のみ) では default MessageState を populate して
-    //  sidebar UI で `.vp-message-icon` 表示の signal とする。 backend peek API
-    //  + 永続 store query は後続 PR で実装、 actual 値で MessageState を populate。
-    use crate::pane::MessageState;
-    let mut changed = false;
-    let mut current_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for lanes in ui.sidebar_state.lanes_by_repo.values() {
-        for lane in lanes {
-            let address = lane.address.key();
-            current_keys.insert(address.clone());
-            // Phase 2 placeholder: default MessageState (= unread_count 0、 has_persistent false)
-            // 既存 entry が無い (= 初回 tick or 新規 lane) 場合のみ insert、 上書きしない。
-            // TODO 後続 PR (Phase 2.5): backend peek API を叩いて actual 値で update。
-            //   `Vacant` ガードを `entry().and_modify(|s| *s = fetched).or_insert_with(...)`
-            //   に書き換えて、 既存 entry の `unread_count` 等を refresh する。 現状 (Phase 2)
-            //   は actual 値が無いので Vacant のみ insert で sufficient (icon visibility のみ)。
-            if let std::collections::hash_map::Entry::Vacant(e) =
-                ui.sidebar_state.lane_inboxes.entry(address)
-            {
-                e.insert(MessageState::default());
-                changed = true;
-            }
-        }
-    }
-    // 既に消えた lane の stale entry 掃除
-    let stale: Vec<String> = ui
-        .sidebar_state
-        .lane_inboxes
-        .keys()
-        .filter(|k| !current_keys.contains(k.as_str()))
-        .cloned()
-        .collect();
-    for k in stale {
-        ui.sidebar_state.lane_inboxes.remove(&k);
         changed = true;
     }
     if changed {

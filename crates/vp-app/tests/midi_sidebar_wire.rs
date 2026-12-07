@@ -1,6 +1,6 @@
 // mem_1Cg5i626zphsJ9iXXXWCTE
 use vp_app::daemon_wire::LaneInfo;
-use vp_app::pane::{ActiveComponent, RepoPaneState, SidebarState};
+use vp_app::pane::{RepoPaneState, SidebarState};
 
 #[test]
 fn midi_sidebar_wire_fixture() {
@@ -15,15 +15,12 @@ fn midi_sidebar_wire_fixture() {
         "state":"running", "agent":"claude", "cwd":"/repos/vantage-point/.vp/lanes/roto-pins"
     })).unwrap();
     state.lanes_by_repo.insert(path.into(), vec![lane]);
-    state.active_component = Some(ActiveComponent {
-        repo_path: path.into(),
-        kind: "devices".into(),
-    });
+    state.devices_active = true;
     let devices = serde_json::to_value(&state).unwrap();
-    state.active_component = None;
+    state.devices_active = false;
     state.active_lane_address = Some("vantage-point/lane/roto-pins".into());
     let lane = serde_json::to_value(&state).unwrap();
-    assert!(lane.get("active_component").is_none());
+    assert_eq!(lane.get("devices_active"), Some(&serde_json::json!(false)));
     let fixture = serde_json::json!({"startup":startup,"devices":devices,"lane":lane});
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("webview/fixtures/midi-sidebar-wire.json");

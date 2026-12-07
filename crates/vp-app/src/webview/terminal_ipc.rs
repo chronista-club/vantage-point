@@ -11,8 +11,8 @@
 //! 一括撤去 (合計 -250 行)。 関連: Purple Haze 調査 (2026-04-27) の A6-a/e。
 //!
 //! 残った責務はとても薄い:
-//! - `handle_ipc_message`: main_area webview からの IPC で `ready` / `copy` / `debug` /
-//!   `slot:rect` の **non-PTY** event だけを処理 (Lane の input/output は browser native WS で完結)
+//! - `handle_ipc_message`: main_area webview からの IPC で `ready` / `copy` / `debug` 等の
+//!   **non-PTY** event だけを処理 (Lane の input/output は browser native WS で完結)
 //!
 //! 関連 memory: mem_1CaTpCQH8iLJ2PasRcPjHv (Architecture v4: Lane = Session Process)
 
@@ -25,7 +25,7 @@ use crate::events::AppEvent;
 /// Phase 2.x-d (per-Lane instance + browser native WS): `in` / `resize` は Lane WebSocket が
 /// browser native で repo に直接送信するので、 Rust 経路は使わない (silent no-op)。
 /// `ready` も per-Lane instance ごとに発火するが、 Rust 側で flush するものは無い (no-op)。
-/// 残り `copy` / `debug` / `slot:rect` を処理する thin wrapper。
+/// 残り `copy` / `debug` 等を処理する thin wrapper。
 /// chat 動詞の宛先 session を IPC payload から読む（doc 50 P2、additive）。
 /// 省略 / 型不正は None = lane の focused（repo 側 payload_session_key と同じ後方互換）。
 fn parse_session(parsed: &serde_json::Value) -> Option<u32> {
@@ -56,7 +56,7 @@ pub fn handle_ipc_message(msg: &str, proxy: &EventLoopProxy<AppEvent>) {
         }
         Some("ready") => {
             // webview の全 install が済んだ合図（`entry.tsx` が `openDispatch` →
-            // `installTerm` → `installSlotRect` の直後に 1 度だけ撃つ）。Rust は現在の状態を
+            // `installTerm` の後に 1 度だけ撃つ）。Rust は現在の状態を
             // 丸ごと撃ち直す（`AppEvent::WebviewReady` の handler が SSOT）。
             //
             // ⚠️ 外から「GUI が使える状態になった」を待つ信号は **webview 側の
@@ -250,21 +250,9 @@ pub fn handle_ipc_message(msg: &str, proxy: &EventLoopProxy<AppEvent>) {
             }
         }
         // doc 38 Phase 2: session tab strip。lane は常に別 field で運び、session を lane 名に
-        // 埋めない（doc 38 落とし穴①）。作成 / focused 切替 / agents 取得。
+        // 埋めない（doc 38 落とし穴①）。focused 切替 / agents 取得。新 session の作成は
+        // `console:new_session` が担う（旧 `conversation:session_create` は送り手ゼロで撤去）。
         // 一覧取得（`echoes:sessions_fetch`）は doc 53 §11 で退役 — roster は snapshot が運ぶ。
-        Some("conversation:session_create") => {
-            if let Some(lane) = parsed.get("lane").and_then(|v| v.as_str()) {
-                // agent 省略 = lane の agent（backend 既定）。
-                let agent = parsed
-                    .get("agent")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                let _ = proxy.send_event(AppEvent::ConversationSessionCreate {
-                    lane: lane.to_string(),
-                    agent,
-                });
-            }
-        }
         Some("conversation:session_focus") => {
             let lane = parsed.get("lane").and_then(|v| v.as_str());
             let session = parsed.get("session").and_then(|v| v.as_u64());
@@ -365,12 +353,9 @@ pub fn handle_ipc_message(msg: &str, proxy: &EventLoopProxy<AppEvent>) {
         // 値の検証（範囲外の clamp）は session_state 側の setter が持つ — ここは運ぶだけ。
         Some("shell:layout") => {
             let num = |k: &str| parsed.get(k).and_then(|v| v.as_f64());
-            if let (Some(sidebar_width), Some(right_sidebar_width)) =
-                (num("sidebar_width"), num("right_sidebar_width"))
-            {
+            if let Some(sidebar_width) = num("sidebar_width") {
                 let _ = proxy.send_event(AppEvent::ShellLayout {
                     sidebar_width,
-                    right_sidebar_width,
                     sidebar_form: parsed
                         .get("sidebar_form")
                         .and_then(|v| v.as_str())
@@ -456,31 +441,6 @@ pub fn handle_ipc_message(msg: &str, proxy: &EventLoopProxy<AppEvent>) {
             let code = parsed.get("code").and_then(|v| v.as_u64()).unwrap_or(99) as u32;
             if let Some(lane) = lane {
                 let _ = proxy.send_event(AppEvent::OscNotification { lane, code });
-            }
-        }
-        // VP-100 γ-light: main area の active slot 矩形通知 (ResizeObserver から)
-        Some("slot:rect") => {
-            let pane_id = parsed
-                .get("pane_id")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let kind = parsed
-                .get("kind")
-                .and_then(|v| v.as_str())
-                .unwrap_or("empty")
-                .to_string();
-            if let Some(rect_v) = parsed.get("rect") {
-                let rect = crate::webview::main_area::SlotRect {
-                    x: rect_v.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    y: rect_v.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    w: rect_v.get("w").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    h: rect_v.get("h").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                };
-                let _ = proxy.send_event(AppEvent::SlotRect {
-                    pane_id,
-                    kind,
-                    rect,
-                });
             }
         }
         Some("board:delete") => {

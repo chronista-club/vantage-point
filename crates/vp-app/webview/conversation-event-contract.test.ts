@@ -1,8 +1,8 @@
 /**
  * ConversationEvent の Rust ↔ TS 契約 test（棚卸し 項目 8 / 8-1）。
  *
- * fixture は Rust が実際に serialize した送信形（`src/generated/ConversationEventFixtures.ts` = 共有
- * package の re-export。再生成は agent-chat で `cargo test -p agent-chat-protocol --test fixtures`。
+ * fixture は Rust が実際に serialize した送信形（`@chronista-club/agent-chat/fixtures` = 共有
+ * package。再生成は agent-chat で `cargo test -p agent-chat-protocol --test fixtures`。
  * VP の `tests/conversation_event_fixtures.rs` は型の同一性 1 本だけ）。型検査（`satisfies`）は
  * tsc が担うので、ここでは
  *   1. kind の網羅（TS union の kind 集合 = fixture の kind 集合）
@@ -11,7 +11,7 @@
  * を固定する。
  */
 import { describe, expect, it } from 'vitest'
-import { CONVERSATION_EVENT_FIXTURES } from './src/generated/ConversationEventFixtures'
+import { CONVERSATION_EVENT_FIXTURES } from '@chronista-club/agent-chat/fixtures'
 import type { EngineConversationEvent } from './console'
 import { emptyChatState, foldInto } from './chat-model'
 import { TURN_CLOSING_KINDS } from './session-now-bridge'

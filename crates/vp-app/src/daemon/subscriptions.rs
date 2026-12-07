@@ -524,7 +524,7 @@ async fn run_device_session(
 }
 
 /// b-7（doc 60 §8 / doc 61 §5）: daemon の "daemon-repo" channel を購読し、`ReposChanged` が来るたびに
-/// `fetch_repos_with_ports` で repo 一覧を取り直して `AppEvent::ReposLoaded` を再送する。
+/// `fetch_repos` で repo 一覧を取り直して `AppEvent::ReposLoaded` を再送する。
 ///
 /// 旧来の再 fetch は count ベース（online 復帰 / 稼働数 / 登録数）だったので、並び替え / rename /
 /// enabled の変更は自 window しか知らず、他 window には永久に届かなかった。daemon 側は
@@ -629,8 +629,7 @@ async fn run_repos_session(
             }
             // 取り直しは共有 connection の control client で（購読 stream とは別 stream）。
             let repos = match conn.control().await {
-                Ok(control) => match crate::daemon::pollers::fetch_repos_with_ports(&control).await
-                {
+                Ok(control) => match crate::daemon::pollers::fetch_repos(&control).await {
                     Ok(r) => r,
                     Err(e) => {
                         tracing::warn!("ReposChanged 後の repos 再 fetch 失敗: {}", e);

@@ -94,11 +94,8 @@ protocol "sidebar" version="1.0.0" {
         request "agents:fetch" {
             field "path" type="string"
         }
-        // Repo-scope Agent row click → main area に対応 pane を表示
-        request "stand:select" {
-            field "path" type="string"
-            field "kind" type="string"
-        }
+        // Devices 行 click → main area に Devices pane（machine scope の機材）を出す
+        request "devices:select" {}
         // Wire inbox (doc 34 §4 V1): 選択 lane の wire 履歴を read-only で取得。
         // Rust が Daemon "wire" channel に wire/history + wire/unread-count を request し、
         // 結果を window.vpWire.handleResult で push back する (cursor 不触り)。

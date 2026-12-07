@@ -28,21 +28,23 @@ export type SessionMode = 'tui' | 'gui'
 
 // ---------------------------------------------------------------------------
 // ConversationEvent 型 — SSOT は共有 agent-chat の Rust `vendor/agent-chat/crates/protocol/src/event.rs`
-// （design 86）。ts-rs が package 側 `packages/chat/src/generated/ConversationEvent.ts` に生成し、VP の
-// `src/generated/ConversationEvent.ts` はそれを re-export する shim（手書きの mirror は無い）。
+// （design 86）。ts-rs が package 側 `packages/chat/src/generated/ConversationEvent.ts` に生成し、VP は
+// `@chronista-club/agent-chat/protocol` から直接 import する（手書きの mirror は無い）。
 // 再生成は agent-chat で: `cargo test -p agent-chat-protocol --test fixtures`（送信形 fixture）+
 // `cargo run -p agent-chat-protocol --features typescript --example export-types`（型）。
-// 契約の検査は `src/generated/ConversationEventFixtures.ts`（Rust の送信形）が `satisfies` で
+// 契約の検査は `@chronista-club/agent-chat/fixtures`（Rust の送信形）が `satisfies` で
 // 生成型に当たる + vitest（`conversation-event-contract.test.ts`）。
 // ---------------------------------------------------------------------------
 
 import type { AcpConfigView } from './src/generated/AcpConfigView'
 import type { EngineSettings } from './src/generated/EngineSettings'
-import type { ConversationEvent as EngineConversationEvent } from './src/generated/ConversationEvent'
-import type { PlanEntry } from './src/generated/PlanEntry'
-import type { QuestionOption } from './src/generated/QuestionOption'
-import type { QuestionSpec } from './src/generated/QuestionSpec'
-import type { SubagentRole } from './src/generated/SubagentRole'
+import type {
+  ConversationEvent as EngineConversationEvent,
+  PlanEntry,
+  QuestionOption,
+  QuestionSpec,
+  SubagentRole,
+} from '@chronista-club/agent-chat/protocol'
 
 export type { EngineConversationEvent, PlanEntry, QuestionOption, QuestionSpec, SubagentRole }
 

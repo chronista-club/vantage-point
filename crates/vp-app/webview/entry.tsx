@@ -144,7 +144,6 @@ import {
 	activePaneRouteOf,
 	applyPaneSwitch,
 	installBundleProbe,
-	installSlotRect,
 } from "./active-pane";
 
 console.info("[vp-bundle] imports resolved");
@@ -170,11 +169,10 @@ openDispatch();
 // data-app-pane 規約 (main_area.rs HTML 側で付与、旧 data-frame-id — doc 87 §1.1 で改名):
 //   住所（data-app-pane）/ DOM id / kind / 場の対応は pane kind registry（app-pane-registry.ts、
 //   doc 87 §8.2）1 枚が持つ — lane（lane workbench。console/chat/board の tiling を内包）/
-//   runner / devices / preview / empty。
+//   devices / empty。
 //   doc 52 §10 wave 0: pp（Board）は app pane を退役 → lane tiling の board pane (#lane-board)
-// 注: data-pane-id (active-pane.ts が Lane address 等に書き換える native overlay sync 用)
-// と attribute を分離。 同名にすると Lane click で legacy 側が hijack して配置 lookup が
-// undefined → 非表示投影で pane が見えなくなる回帰を起こすため (VP-141 fix)。
+// ⚠️ data-app-pane は静的な住所 — 動的に書き換えると配置 lookup が undefined → 非表示投影で
+// pane が見えなくなる (VP-141)。
 
 // DOM 反映（engine 購読）+ keybindings hook
 installAppPanes(document);
@@ -225,13 +223,13 @@ function laneNameFromAddress(addr: string | null): string | null {
  * 載せられる（早く載るほど、Rust からの呼びを取りこぼす窓が狭い）。
  *
  * per-Lane 配置の記憶 (VP-141 follow-up の後継):
- * - lane の切替時（kind = lane + address。旧名 terminal も同じ）に旧 Lane の配置 snapshot を save、
+ * - lane の切替時（kind = lane + address）に旧 Lane の配置 snapshot を save、
  *   新 Lane の保存済 snapshot (or default lane-focus) を restore する → user が Lane を跨いでも
  *   Side Review / board Overlay 等の選択 + share 調整の形が記憶される（app-panes.ts 所有）
- * - lane 以外 (runner/Devices/preview click 等) は Lane を跨がない fixed-Pane focus（訪問）、記憶は更新しない
+ * - lane 以外 (Devices click 等) は Lane を跨がない fixed-Pane focus（訪問）、記憶は更新しない
  */
 const applyActivePane = (info: ActivePaneInfo | null): void => {
-	// ① DOM の可視性（pane の active 切替 / preview iframe / showLane / slot rect）
+	// ① DOM の可視性（pane の active 切替 / showLane）
 	try {
 		applyPaneSwitch(info);
 	} catch (e) {
@@ -269,7 +267,7 @@ const applyActivePane = (info: ActivePaneInfo | null): void => {
 		}
 		activeLaneAddress = newLane;
 		// Conversation 共通ヘッダを当該 lane の文脈に更新（lane の切替以外 = 訪問 / 表に無い kind では
-		// 触らない = runner 等を眺めている間も直前の lane 文脈が載り続ける）。
+		// 触らない = Devices 等を眺めている間も直前の lane 文脈が載り続ける）。
 		laneHeader?.setLane({
 			addr: newLane,
 			name: info.lane_name ?? null,
@@ -320,7 +318,7 @@ const applyActivePane = (info: ActivePaneInfo | null): void => {
 		applyAppScene("empty");
 		return;
 	}
-	// lane 以外 (runner/Devices/preview click 等): agent pane の**訪問**（一時 view）。
+	// lane 以外 (Devices click 等): agent pane の**訪問**（一時 view）。
 	// Lane の配置記憶には焼き込まず、✕（close-pane）で出発点の配置に戻れる
 	visitAppPane(route.paneId);
 };
@@ -421,7 +419,7 @@ if (document.readyState === "loading") {
 } else {
 	applyDefaultScene();
 }
-// DevTools 検査用 (window.vpAppLayout.applyScene('runner-focus') 等で手動 trigger 可能)
+// DevTools 検査用 (window.vpAppLayout.applyScene('devices-focus') 等で手動 trigger 可能)
 (window as unknown as { vpAppLayout: unknown }).vpAppLayout = {
 	engine: layoutEngine,
 	applyScene: applyAppScene,
@@ -883,7 +881,6 @@ installDispatch({
 		codePane?.handleFile(lane, relPath, payload as FilePayload),
 	codeToggle: () => toggleCodeOpen(),
 });
-installSlotRect();
 const bootIpc = (window as unknown as { ipc?: { postMessage(m: string): void } })
 	.ipc;
 bootIpc?.postMessage(JSON.stringify({ t: "ready" }));

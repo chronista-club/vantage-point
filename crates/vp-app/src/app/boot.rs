@@ -17,8 +17,7 @@ use super::{
 use crate::daemon::conn::{SharedDaemonConn, spawn_daemon_conn_manager};
 use crate::daemon::pollers::{
     ActionsPersistPayload, spawn_actions_persist_writer, spawn_activity_poller,
-    spawn_lane_inbox_poller, spawn_menu_event_pump, spawn_processes_fetch,
-    spawn_session_title_poller,
+    spawn_menu_event_pump, spawn_processes_fetch, spawn_session_title_poller,
 };
 use crate::daemon::subscriptions::{
     spawn_device_subscription, spawn_repos_subscription, spawn_usage_subscription,
@@ -383,8 +382,6 @@ pub(super) fn open_window(
     spawn_activity_poller(&rt_handle, proxy.clone(), daemon_conn.clone());
     // VP-143: cc session display name (custom-title) の 5s 周期 resolve
     spawn_session_title_poller(&rt_handle, proxy.clone());
-    // VP-147 PR-P2-3: per-Lane mailbox inbox 状況の 5s 周期 resolve (sidebar message icon 用 signal)
-    spawn_lane_inbox_poller(&rt_handle, proxy.clone());
 
     let mut ui = UiState::new(
         settings,

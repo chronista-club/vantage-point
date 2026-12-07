@@ -25,9 +25,8 @@
  *
  * R sidebar は edge rail の伸びた形で、既定は **25%（下限 320px は CSS の min-width）**。
  * drag で変えた値も % で持つので、window を広げれば R も比例して広がる。
- * ⚠️ 保存 field の正は `right_sidebar_pct`。px の `right_sidebar_width` は旧版向けの写しで
- * 読まない — 旧版は R を開閉するたびに既定 420px を保存していたので、px を読むと
- * ほぼ全員が 25% 既定を見ないまま 420 に留まる。
+ * 保存 field は `right_sidebar_pct` だけ（旧 px の `right_sidebar_width` は撤去 — 旧版は R を開閉する
+ * たびに既定 420px を保存していたので、px を読むとほぼ全員が 25% 既定を見ないまま 420 に留まった）。
  *
  * ## L の保存値は **peek の幅**（doc 87 §8 slice 1）
  *
@@ -62,8 +61,8 @@
 /** L の peek の幅の許容範囲（Rust `SIDEBAR_MIN/MAX_WIDTH` と対の値）。 */
 export const SIDEBAR_MIN = 180;
 export const SIDEBAR_MAX = 640;
-/** R sidebar の幅（px）の許容範囲（Rust `RIGHT_SIDEBAR_MIN/MAX_WIDTH` と対の値）。
- *  互換の写し（`right_sidebar_width`）を送る時の丸めにだけ使う。 */
+/** R sidebar の幅（px）の端。`nextWidth("right")` だけが読む（本番の R の drag は `nextRightPct` = % 側で、
+ *  ここの端は効かない）。 */
 export const RIGHT_MIN = 240;
 export const RIGHT_MAX = 900;
 /** R sidebar の幅（%）の許容範囲（Rust `RIGHT_SIDEBAR_MIN/MAX_PCT` と対の値）。 */
@@ -185,12 +184,6 @@ function persist(): void {
 	sendIpc({
 		t: "shell:layout",
 		sidebar_width: state.sidebarWidth,
-		// 旧版向けの互換の写し（今の幅を px で）。R の幅の正は下の pct。
-		right_sidebar_width: clampWidth(
-			el("#right-sidebar")?.getBoundingClientRect().width || RIGHT_MIN,
-			RIGHT_MIN,
-			RIGHT_MAX,
-		),
 		sidebar_form: state.sidebarForm,
 		right_sidebar_open: state.rightSidebarOpen,
 		right_sidebar_pct: state.rightSidebarPct,
@@ -252,13 +245,12 @@ export function setRightPct(pct: number): void {
 /** Rust からの復元 push を当てる（`shell:layout` event）。保存が無ければ呼ばれない。 */
 export function applyShellLayout(l: {
 	sidebar_width: number;
-	right_sidebar_width: number;
 	sidebar_form: string;
 	right_sidebar_open: boolean;
 	right_sidebar_pct?: number;
 }): void {
 	state.sidebarWidth = clampWidth(l.sidebar_width, SIDEBAR_MIN, SIDEBAR_MAX);
-	// pct が無い = 未 drag（または doc 82 以前の保存）→ 既定 25%。px は読まない（冒頭の注記）
+	// pct が無い = 未 drag（または doc 82 以前の保存）→ 既定 25%（冒頭の注記）
 	state.rightSidebarPct =
 		typeof l.right_sidebar_pct === "number" && Number.isFinite(l.right_sidebar_pct)
 			? Math.min(RIGHT_MAX_PCT, Math.max(RIGHT_MIN_PCT, l.right_sidebar_pct))

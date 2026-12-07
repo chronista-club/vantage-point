@@ -166,9 +166,9 @@ export function RepoAccordion(props: { proc: RepoPaneState }) {
 				icon: "ph:arrow-clockwise",
 				onSelect: () => sendIpc({ t: "process:restart", path: proc.path }),
 			});
-			// Stop repo: repo が実際に listen 中 (port あり) の時のみ。 停止しても
+			// Stop repo: repo が稼働中 (state = running) の時のみ。 停止しても
 			// repo は registered のまま同じリストに残り、 起動 ▶ affordance が出る。
-			if (proc.port != null) {
+			if (proc.state === "running") {
 				items.push({
 					label: "Stop repo",
 					icon: "ph:stop",
@@ -300,7 +300,7 @@ export function RepoAccordion(props: { proc: RepoPaneState }) {
 					<button type="button" class="vp-proj-start"
 						aria-label={`${props.proc.name} を停止（sub lane を含む）`}
 						title="Pause — sub lane を含む repo 全体を停止（daemon を再起動しても止まったまま）"
-						disabled={props.proc.state !== "running" || props.proc.port == null}
+						disabled={props.proc.state !== "running"}
 						onClick={e => { e.stopPropagation(); sendIpc({ t: "process:stop", path: props.proc.path }); }}>
 						<CreoIcon name="ph:pause" size={12} />
 					</button>

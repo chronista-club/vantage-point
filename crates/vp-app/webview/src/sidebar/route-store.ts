@@ -53,9 +53,9 @@ export function leaveSettings(): void {
 	setRouteState((s) => closeSettings(s));
 }
 
-/** 今の active lane（lane 以外の component が選ばれている間は null）。 */
+/** 今の active lane（Devices を出している間は null）。 */
 function activeLane(): string | null {
-	if (sidebar.active_component) return null;
+	if (sidebar.devices_active) return null;
 	return sidebar.active_lane_address ?? null;
 }
 
@@ -114,15 +114,14 @@ export function leaveTransientRoute(t: TransientRoute): boolean {
 }
 
 /**
- * 作業の選択（Rust から配られた active lane / component）。同じ選択の配り直しでは値が変わらない。
+ * 作業の選択（Rust から配られた active lane / Devices）。同じ選択の配り直しでは値が変わらない。
  * route の追随（ここ）と設定面の focus 復帰（`SettingsPanel.tsx`）が同じ値で判断する — 片方だけ
  * field が増えて 2 つの判断がずれないよう、定義はここ 1 か所。
  */
 export function workspaceSelection(): string {
 	return JSON.stringify([
 		sidebar.active_lane_address ?? null,
-		sidebar.active_component?.repo_path ?? null,
-		sidebar.active_component?.kind ?? null,
+		sidebar.devices_active,
 	]);
 }
 

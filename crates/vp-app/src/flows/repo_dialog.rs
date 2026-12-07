@@ -77,7 +77,7 @@ pub(crate) fn resolve_default_repo_root(
 /// rfd の picker は blocking なので別スレッドで実行。folder 選択後:
 /// 1. `control.add_repo(name, path)` を呼ぶ (Unison `daemon-control.repos/add`)
 /// 2. `control.start_process(name)` で repo を起動し、即「稼働中」にする (VP-203)
-/// 3. `fetch_repos_with_ports` で runtime port 付きで再取得 → `AppEvent::ReposLoaded`
+/// 3. `fetch_repos` で再取得 → `AppEvent::ReposLoaded`
 ///
 /// User キャンセル / RPC 失敗時は何もしない (sidebar は変化しない)。
 /// `initial_dir` が `Some` なら picker の初期表示ディレクトリに設定。
@@ -128,9 +128,7 @@ pub(crate) fn spawn_add_repo_picker(
                     tracing::warn!("add_repo 後の start_process 失敗: {}", e);
                 }
                 tracing::info!("add_repo + start_process 完了 → repos 再 fetch");
-                // runtime port を merge する helper 経由で送る (= port を None で潰さない、
-                // restart / stop / delete callback と同じ invariant)。
-                match crate::daemon::pollers::fetch_repos_with_ports(&control).await {
+                match crate::daemon::pollers::fetch_repos(&control).await {
                     Ok(repos) => {
                         let _ = proxy.send_event(AppEvent::ReposLoaded(repos));
                     }
@@ -175,7 +173,7 @@ pub(crate) fn spawn_repo_root_picker(
 /// 1. `git clone <url> <target>` を実行 (target は override 優先、無ければ
 ///    `<default_root>/<repo_name>`)
 /// 2. 成功なら `add_repo` で daemon に register
-/// 3. `fetch_repos_with_ports` で runtime port 付きで再取得 → `AppEvent::ReposLoaded`
+/// 3. `fetch_repos` で再取得 → `AppEvent::ReposLoaded`
 ///
 /// `target_override` が `Some` ならそれを target とする (user が picker で選択した
 /// folder)。`None` なら `default_root` + repo 名で auto 決定。後者で `default_root`
@@ -248,8 +246,7 @@ pub(crate) fn spawn_clone_repo(
                     return;
                 }
                 tracing::info!("clone + add_repo 成功 → repos 再 fetch");
-                // runtime port を merge する helper 経由で送る (= add_repo picker 経路と同じ invariant)。
-                match crate::daemon::pollers::fetch_repos_with_ports(&control).await {
+                match crate::daemon::pollers::fetch_repos(&control).await {
                     Ok(repos) => {
                         let _ = proxy.send_event(AppEvent::ReposLoaded(repos));
                     }

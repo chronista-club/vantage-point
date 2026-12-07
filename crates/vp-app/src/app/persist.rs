@@ -438,7 +438,6 @@ mod tests {
         let mut p = Persist::from_session(SessionState::default());
         p.save_shell_layout(ShellLayout {
             sidebar_width: 300.0,
-            right_sidebar_width: 320.0,
             sidebar_form: crate::session_state::SidebarForm::Slim,
             right_sidebar_open: true,
             right_sidebar_pct: Some(30.0),

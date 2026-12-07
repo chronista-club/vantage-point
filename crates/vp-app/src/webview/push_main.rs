@@ -152,7 +152,6 @@ pub(crate) fn shell_layout(main_view: &WebView, l: &crate::session_state::ShellL
         main_view,
         &PushEventEnvelope::ShellLayout(ShellLayout {
             sidebar_width: l.sidebar_width as i64,
-            right_sidebar_width: l.right_sidebar_width as i64,
             sidebar_form: match l.sidebar_form {
                 SidebarForm::Slim => "slim".to_string(),
                 SidebarForm::Full => "full".to_string(),

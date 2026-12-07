@@ -13,13 +13,12 @@ import type { SidebarState } from "../generated/SidebarState";
 /**
  * `SidebarState` の空 state。 Rust 側 `#[derive(Default)]` と等価。
  *
- * 必須 field (processes / widget / activity / lanes_by_repo /
- * unread_notifications / awaiting_input) のみ埋め、 optional field は省略する。
+ * 必須 field (processes / activity / lanes_by_repo / devices_active /
+ * awaiting_input / canvas_unread) のみ埋め、 optional field は省略する。
  */
 export function emptyState(): SidebarState {
 	return {
 		processes: [],
-		widget: "activity",
 		activity: {
 			node_online: false,
 			repo_count: 0,
@@ -45,7 +44,7 @@ export function emptyState(): SidebarState {
 			actions_imported: false,
 		},
 		lanes_by_repo: {},
-		unread_notifications: {},
+		devices_active: false,
 		awaiting_input: {},
 		canvas_unread: {},
 	};

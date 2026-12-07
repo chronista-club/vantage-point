@@ -21,7 +21,7 @@ use super::lane_view::{activate_lane, ensure_conversation_attach, push_active_vi
 use super::sidebar_ipc::handle_sidebar_ipc;
 use super::state::UiState;
 use crate::daemon::conn::daemon_repo_request;
-use crate::daemon::pollers::{fetch_repos_with_ports, spawn_sp_start};
+use crate::daemon::pollers::{fetch_repos, spawn_sp_start};
 use crate::daemon::wire::wire_fetch_payload;
 use crate::events::AppEvent;
 use crate::flows::repo_dialog::{
@@ -348,11 +348,7 @@ pub(super) fn sidebar_ipc(
                 Ok(()) => {
                     tracing::info!("restart_process OK: {}", repo_name);
                     // 完了 → repos 再 fetch → sidebar state badge 更新。
-                    // 必ず `fetch_repos_with_ports` 経由 (= runtime port merge)
-                    // で送る。 list_repos() だけだと restart 直後に全 repo の
-                    // port が None で潰れ、 後続 LanesLoaded で ensureLane が
-                    // 全件 skip され main terminal が消失する。
-                    if let Ok(repos) = fetch_repos_with_ports(&control).await {
+                    if let Ok(repos) = fetch_repos(&control).await {
                         let _ = proxy.send_event(AppEvent::ReposLoaded(repos));
                     }
                 }
@@ -387,9 +383,7 @@ pub(super) fn sidebar_ipc(
                         tracing::warn!("set_repo_enabled(false) failed for {}: {}", repo_path, e);
                     }
                     // 完了 → repos 再 fetch → 停止 state を sidebar に反映。
-                    // restart と同じく `fetch_repos_with_ports` 経由で
-                    // 他 repo の runtime port を保つ。
-                    if let Ok(repos) = fetch_repos_with_ports(&control).await {
+                    if let Ok(repos) = fetch_repos(&control).await {
                         let _ = proxy.send_event(AppEvent::ReposLoaded(repos));
                     }
                 }
@@ -434,9 +428,7 @@ pub(super) fn sidebar_ipc(
                 Ok(()) => {
                     tracing::info!("remove_repo OK: {}", repo_path);
                     // 完了 → repos 再 fetch → sidebar から除去。
-                    // 削除対象以外の repo の runtime port を保つため
-                    // `fetch_repos_with_ports` 経由で送る。
-                    if let Ok(repos) = fetch_repos_with_ports(&control).await {
+                    if let Ok(repos) = fetch_repos(&control).await {
                         let _ = proxy.send_event(AppEvent::ReposLoaded(repos));
                     }
                 }
@@ -464,7 +456,7 @@ pub(super) fn sidebar_ipc(
                 Ok(()) => {
                     tracing::info!("reorder_repos OK");
                     // 完了 → repos 再 fetch → canonical 順で sidebar reconcile。
-                    if let Ok(repos) = fetch_repos_with_ports(&control).await {
+                    if let Ok(repos) = fetch_repos(&control).await {
                         let _ = proxy.send_event(AppEvent::ReposLoaded(repos));
                     }
                 }

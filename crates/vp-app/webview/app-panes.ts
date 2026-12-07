@@ -20,7 +20,7 @@
  *   HIDDEN_TRANSFORM（w1 h1 opacity 0）が守っていた xterm-friendly な hidden を継ぐ
  * - motion は CSS transition（`--frame-transition-ms` token、main_area.rs）が担う。
  *   scrub / driver を app scope に入れる時はこの CSS transition を外すこと（両立しない）
- * - `.active` class は legacy 互換（sendSlotRect）で primary 1 枚に付け替える
+ * - `.active` class は legacy 互換（showLane gate）で primary 1 枚に付け替える
  */
 
 import {
@@ -290,7 +290,7 @@ function renderAppPanes(root: ParentNode, resolved: ResolvedMap): void {
 		el.style.opacity = visible ? "1" : "0";
 		el.style.pointerEvents = visible ? "auto" : "none";
 		// ⚠️ visibility は opacity と別に必須（2026-07-24 実測の根治）: opacity:0 +
-		// pointer-events:none でも、pane 内の iframe（#preview-frame / board の sandbox）は
+		// pointer-events:none でも、pane 内の iframe（board の sandbox 等）は
 		// WebKit の **compositor 側 scroll hit-test に残り**、main area 上の wheel を
 		// 空の iframe に吸い込む（macOS 26.5 で顕在化 — click は main-thread 判定で
 		// 素通りするため「wheel だけ死ぬ」）。visibility:hidden は両スレッドの

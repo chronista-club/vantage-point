@@ -32,7 +32,6 @@ beforeEach(() => {
 const restore = (over: Partial<Parameters<typeof applyShellLayout>[0]> = {}) =>
 	applyShellLayout({
 		sidebar_width: 300,
-		right_sidebar_width: 420,
 		sidebar_form: "full",
 		right_sidebar_open: true,
 		right_sidebar_pct: 30,

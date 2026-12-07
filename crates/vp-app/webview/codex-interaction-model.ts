@@ -1,5 +1,5 @@
 import type { ConversationEvent } from './console'
-import type { CodexInteraction } from './src/generated/CodexInteraction'
+import type { CodexInteraction } from '@chronista-club/agent-chat/protocol'
 
 export type CodexInteractionState = {
   requests: CodexInteraction[]

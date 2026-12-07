@@ -1,7 +1,7 @@
 //! daemon へ定期的に問い合わせる poller と、起動時 / 操作時に一度だけ走る spawner。
 //!
-//! - repo 一覧 fetch（`fetch_repos_with_ports` = `repos/list` + `registry.list` の join）
-//! - activity poller（5 秒、`/api/health` + `repos/list` + `registry.list`）/ session title / lane inbox
+//! - repo 一覧 fetch（`fetch_repos` = `repos/list`）
+//! - activity poller（5 秒、`/api/health` + `repos/list` + `registry.list`）/ session title
 //! - actions persist writer（coalescing channel）/ repo start（`spawn_sp_start`）/ menu event handler
 //!
 //! 全部 `spawn_*(&tokio::runtime::Handle, EventLoopProxy<AppEvent>, …)` の形で、結果は `AppEvent` で
@@ -9,7 +9,7 @@
 //! メニュー通知だけは muda の callback から直接 event loop へ返す。
 //!
 //! 旧 `app/mod.rs` から移設（棚卸し 項目 6 / 6-1 #7、2026-09-08。本文は順序付き diff で一致、差分は
-//! `spawn_*` の `pub(crate)` のみ。`port_merge_tests` も一緒に移設）。
+//! `spawn_*` の `pub(crate)` のみ）。
 
 use std::time::Duration;
 
@@ -52,52 +52,16 @@ pub(crate) fn resolve_active_repo_path(state: &crate::pane::SidebarState) -> Opt
     None
 }
 
-pub(crate) fn merge_ports_from_running(
-    repos: &mut [crate::daemon_wire::RepoInfo],
-    running: &[crate::daemon_wire::RunningRepo],
-) {
-    let port_by_name: std::collections::HashMap<String, u16> = running
-        .iter()
-        .map(|r| (r.repo_name.clone(), r.port))
-        .collect();
-    for p in repos.iter_mut() {
-        if let Some(&port) = port_by_name.get(&p.name) {
-            p.port = Some(port);
-        }
-    }
-}
-
-/// 各 `RepoInfo.port` に runtime port を merge した list を返す。
+/// repo 一覧（`repos/list`）を引く。`ReposLoaded` を撃つ経路はこの 1 本を通す
+/// （activity の数え上げ `collect_activity` は件数だけなので `list_repos` を直に呼ぶ）。
 ///
-/// `list_repos()` を直接呼んでそのまま `ReposLoaded` に乗せると、 config に port を
-/// 書いていない repo (= 大多数) の port が `None` で来てしまい、 sidebar_state.processes
-/// の port を全潰しする。 これが起きると以降の `LanesLoaded` で `ensureLane` が skip され
-/// terminal が表示されなくなる (= restart / stop / delete 後の main console 消失 bug)。
-/// **全 fetch 経路はこのヘルパ 1 本に集約**して同じ join をかける。
-///
-/// `list_processes` 側のみエラーなら空 map 扱い (= port は config 値のまま) で degrade、
-/// `list_repos` 側エラーは bubble up する。
-pub(crate) async fn fetch_repos_with_ports(
-    control: &DaemonControl,
-) -> anyhow::Result<Vec<RepoInfo>> {
-    let (proj_res, run_res) = tokio::join!(control.list_repos(), control.list_processes());
-    let mut repos = proj_res?;
-    match run_res {
-        Ok(runs) => merge_ports_from_running(&mut repos, &runs),
-        Err(e) => {
-            tracing::warn!("list_processes 失敗 (port 不明、 config 値のみ): {}", e);
-        }
-    };
-    Ok(repos)
+/// repo は portless（doc 44 P1）なので、旧 `registry.list` との port join は持たない —
+/// 生死は daemon の `process_status`（= `RepoInfo.state`）が語る。
+pub(crate) async fn fetch_repos(control: &DaemonControl) -> anyhow::Result<Vec<RepoInfo>> {
+    control.list_repos().await
 }
 
 /// 起動時に daemon の Process list を別スレッドで fetch。
-///
-/// **Phase A4-3b bug fix (mem_1CaTpCQH8iLJ2PasRcPjHv Architecture v4)**:
-/// `fetch_repos_with_ports` で registered + running を join して、各 Process に
-/// `port` と `state` を解決した状態で `ReposLoaded` event に乗せる。
-///
-/// これにより handler 側で `if let Some(port) = p.port { spawn_lanes_subscription(...) }` が動く経路完成。
 ///
 /// doc 45 段 3: transport は HTTP から Unison (`daemon-control` / `registry`) に移った。
 /// 初回だけ `BOOT_CONTROL_WAIT` で待つ (daemon の auto-launch と競合するため)。
@@ -108,7 +72,7 @@ pub(crate) fn spawn_processes_fetch(
 ) {
     rt_handle.spawn(async move {
         let result = match conn.control_within(BOOT_CONTROL_WAIT).await {
-            Ok(control) => fetch_repos_with_ports(&control).await,
+            Ok(control) => fetch_repos(&control).await,
             Err(e) => Err(e),
         };
         match result {
@@ -219,11 +183,11 @@ pub(crate) fn spawn_activity_poller(
             // 再 fetch trigger (Architecture v4 fix、 mem_1CaTpCQH8iLJ2PasRcPjHv):
             // - daemon online 復帰 (false → true)
             // - running 数変化 (repo 起動 / 停止)
-            // どちらも port join 経由で ReposLoaded 再送 → sidebar state badge 更新
+            // どちらも repo 一覧を引き直して ReposLoaded 再送 → sidebar state badge 更新
             if (became_online || running_changed || registered_changed)
                 && snap.node_online
                 && let Some(control) = control.as_ref()
-                && let Ok(repos) = fetch_repos_with_ports(control).await
+                && let Ok(repos) = fetch_repos(control).await
             {
                 // polling tick で再 fetch → ReposLoaded を送るが、 log は omit
                 // (= loop で noise)。 失敗時のみ warn にして残す。
@@ -338,30 +302,6 @@ pub(crate) fn spawn_session_title_poller(
     });
 }
 
-/// VP-147 PR-P2-3: 5s 間隔で `AppEvent::ResolveLaneInboxes` を fire する background poller。
-///
-/// `spawn_session_title_poller` と同 pattern (tokio current_thread runtime + interval tick)。
-/// main thread が `sidebar_state.lanes_by_repo` を walk して各 lane の MessageState を
-/// build し、 sidebar に push back する trigger となる。 Phase 2 PR-P2-3 では default 値の
-/// placeholder を populate し、 sidebar UI で `.vp-message-icon` 表示の signal として動く。
-/// 後続 PR で backend peek API + 永続 store query を実装して actual 値を populate する。
-pub(crate) fn spawn_lane_inbox_poller(
-    rt_handle: &tokio::runtime::Handle,
-    proxy: EventLoopProxy<AppEvent>,
-) {
-    rt_handle.spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(5));
-        tick.tick().await;
-        loop {
-            tick.tick().await;
-            if proxy.send_event(AppEvent::ResolveLaneInboxes).is_err() {
-                tracing::debug!("EventLoop 終了、lane inbox poller も終了");
-                break;
-            }
-        }
-    });
-}
-
 /// `/api/health` (HTTP) + `repos/list` + `registry.list` (Unison) を集約して
 /// `ActivitySnapshot` を組み立てる。各面の失敗時は default で穏当に通す。
 ///
@@ -419,101 +359,4 @@ async fn collect_activity(
         }
     }
     snap
-}
-
-#[cfg(test)]
-mod port_merge_tests {
-    //! `fetch_repos_with_ports` の core logic (= `merge_ports_from_running`) の unit test。
-    //!
-    //! HTTP 呼び出しを含む `fetch_repos_with_ports` 自体は integration test の領域だが、
-    //! merge logic は pure calculation なので Small Test として検証する。
-
-    use super::*;
-    use crate::daemon_wire::{RepoInfo, RepoStatus, RunningRepo};
-
-    fn make_repo(name: &str, port: Option<u16>) -> RepoInfo {
-        RepoInfo {
-            name: name.to_string(),
-            path: format!("/repos/{name}"),
-            port,
-            state: RepoStatus::Running,
-            ..RepoInfo::default()
-        }
-    }
-
-    fn make_running(name: &str, port: u16) -> RunningRepo {
-        RunningRepo {
-            repo_name: name.to_string(),
-            port,
-        }
-    }
-
-    /// 正常系: running list の name と repo name が一致した場合に port が inject される。
-    #[test]
-    fn merge_injects_port_for_matched_repo() {
-        let mut repos = vec![make_repo("vp", None), make_repo("creo", None)];
-        let running = vec![make_running("vp", 33000), make_running("creo", 33001)];
-        merge_ports_from_running(&mut repos, &running);
-        assert_eq!(repos[0].port, Some(33000));
-        assert_eq!(repos[1].port, Some(33001));
-    }
-
-    /// 正常系: running list に無い repo は port を変更しない (= None のまま)。
-    #[test]
-    fn merge_leaves_unmatched_repo_port_unchanged() {
-        let mut repos = vec![make_repo("vp", None), make_repo("creo", None)];
-        let running = vec![make_running("vp", 33000)]; // creo は running にない
-        merge_ports_from_running(&mut repos, &running);
-        assert_eq!(repos[0].port, Some(33000), "vp は inject される");
-        assert_eq!(repos[1].port, None, "creo は変更されない");
-    }
-
-    /// 正常系: running list が空の場合、全 repo の port は変更されない。
-    /// (= list_processes がエラーの場合の degrade path と同等)
-    #[test]
-    fn merge_with_empty_running_leaves_all_ports_unchanged() {
-        let mut repos = vec![make_repo("vp", None), make_repo("creo", Some(33000))];
-        merge_ports_from_running(&mut repos, &[]);
-        assert_eq!(repos[0].port, None);
-        assert_eq!(repos[1].port, Some(33000), "config の static port は維持");
-    }
-
-    /// 正常系: repo list が空の場合、panic しない。
-    #[test]
-    fn merge_with_empty_repos_is_noop() {
-        let mut repos: Vec<RepoInfo> = vec![];
-        let running = vec![make_running("vp", 33000)];
-        merge_ports_from_running(&mut repos, &running);
-        assert!(repos.is_empty());
-    }
-
-    /// 正常系: running に同名 repo が複数あっても最後 (HashMap 上書き) で一意に決まる。
-    /// 実際の daemon は重複を持たないが、defensive に動作することを確認。
-    #[test]
-    fn merge_with_duplicate_running_entry_picks_one() {
-        let mut repos = vec![make_repo("vp", None)];
-        // HashMap なので同名は上書きされる — どちらかが選ばれれば OK
-        let running = vec![make_running("vp", 33000), make_running("vp", 33001)];
-        merge_ports_from_running(&mut repos, &running);
-        assert!(repos[0].port.is_some(), "どちらか一方の port が入る");
-    }
-
-    /// 境界値: port が既に Some の repo も running の port で上書きされる。
-    /// (= daemon の config port より runtime port が正確)
-    #[test]
-    fn merge_overwrites_existing_config_port_with_runtime_port() {
-        let mut repos = vec![make_repo("vp", Some(9999))]; // config に static port
-        let running = vec![make_running("vp", 33000)]; // runtime は別 port
-        merge_ports_from_running(&mut repos, &running);
-        assert_eq!(repos[0].port, Some(33000), "runtime port で上書きされる");
-    }
-
-    /// 異常系: name が大文字小文字違いの場合は match しない (= case-sensitive)。
-    #[test]
-    fn merge_is_case_sensitive() {
-        let mut repos = vec![make_repo("VP", None)];
-        let running = vec![make_running("vp", 33000)];
-        merge_ports_from_running(&mut repos, &running);
-        assert_eq!(repos[0].port, None, "大文字小文字違いは match しない");
-    }
 }

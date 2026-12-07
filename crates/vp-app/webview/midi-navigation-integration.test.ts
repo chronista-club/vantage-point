@@ -233,13 +233,13 @@ it('script_action select_pin, select_lane, and set_pane_share dispatch accuratel
 it('script_action step_lane steps through CURRENTs across repos, stops at edges, and publishes active_lane/currents', () => {
   const w = new Window({settings:{enableJavaScriptEvaluation:true,suppressInsecureJavaScriptEnvironmentWarning:true}}) as Window & {sent: unknown[]};
   windows.push(w); evalDom(w, bundle);
-  const state = (active:string|null, empty=false, activeComponent:unknown=null) => evalDom(w, `window.applyTestState({
+  const state = (active:string|null, empty=false, devicesActive=false) => evalDom(w, `window.applyTestState({
     processes:${empty ? '[]' : "[{path:'/a',name:'a',state:'running',expanded:true},{path:'/b',name:'b',state:'running',expanded:false}]"},
     currents_order:['/b','/a'],
     lanes_by_repo:{'/a':[{address:{repo:'a',name:'root',key:'a/root'}}],
       '/b':[{address:{repo:'b',name:'root',key:'b/root'}},{address:{repo:'b',name:'sub',key:'b/sub'}}]},
     active_lane_address:${JSON.stringify(active)},
-    active_component:${JSON.stringify(activeComponent)}
+    devices_active:${JSON.stringify(devicesActive)}
   })`);
   const step = (delta:number) => {
     w.sent.length=0;
@@ -265,8 +265,8 @@ it('script_action step_lane steps through CURRENTs across repos, stops at edges,
   state(null); step(-1);
   expect(w.sent).toEqual([{t:'lane:select',path:'/a',address:'a/root'}]);
   state(null,true); step(1); expect(w.sent).toEqual([]);
-  // component 表示中は active_lane を null として daemon に伝える
-  state('b/root', false, {repo_path:'/b', name:'devices'});
+  // Devices 表示中は active_lane を null として daemon に伝える
+  state('b/root', false, true);
   expect(evalDom(w, 'window.__vpMidiPads.active_lane')).toBeNull();
 });
 

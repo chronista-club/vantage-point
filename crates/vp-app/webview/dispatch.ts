@@ -48,7 +48,6 @@ export interface PushHandlers {
 	/** shell (L|main|R) の形の復元（boot の replay で 1 回だけ来る）。 */
 	applyShellLayout(layout: {
 		sidebar_width: number;
-		right_sidebar_width: number;
 		sidebar_form: string;
 		right_sidebar_open: boolean;
 		right_sidebar_pct?: number;

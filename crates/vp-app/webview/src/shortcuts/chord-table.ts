@@ -39,7 +39,7 @@ export const DIRECTIVE_TABLE: Record<string, DirectiveEntry> = {
   // v0.5 (PR 445) で実装 — lane 操作系
   r: {
     description:
-      'restart context polymorphic: active_lane あり → lane:restart、 active_component あり → process:restart',
+      'active lane を restart（lane:restart）。lane を選んでいない時は何もしない',
     semantic: 'focus-preserving',
   },
   n: {
@@ -87,7 +87,7 @@ export const DIRECTIVE_TABLE: Record<string, DirectiveEntry> = {
     semantic: 'layout',
   },
   // v0.8 (curation) で撤去:
-  //   e/g/h (Agent focus) — Scene hotkey `Ctrl+Shift+1..4` と役割重複のため Scene 側に一本化。
+  //   e/g/h (Agent focus) — Scene hotkey `Ctrl+Shift+数字` と役割重複のため Scene 側に一本化。
   //   w (daemon status)  — 将来の Unison WebView 直結 UI に status を委ねるため撤去。
   //   i (cheatsheet)       — directive を最小動詞に絞る方針で不要。SSOT は docs/design/18。
   // 2026-08-16 で撤去:

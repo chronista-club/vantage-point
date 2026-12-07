@@ -159,7 +159,7 @@ describe("pane kind registry ⇄ #host の静的 pane（doc 49 R1: pane の DOM 
 			expect(el!.classList.contains("pane")).toBe(true);
 			expect(el!.parentElement!.id).toBe("host");
 			expect(el!.getAttribute("data-app-pane")).toBe(pane.id);
-			// slot rect の kind（active-pane.ts の sendSlotRect）は data-kind を読む
+			// data-kind は表の正規 kind（kinds[0]）と同じ名前
 			expect(el!.getAttribute("data-kind")).toBe(pane.kinds[0]);
 		});
 	}

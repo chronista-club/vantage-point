@@ -65,19 +65,6 @@ pub(super) fn resized(ui: &mut UiState, boot: &Boot, size: tao::dpi::PhysicalSiz
             return;
         }
     }
-    // 危険 D の実測（b-6、1 nightly 分）: 復元経路の最初の Resized が復元値と一致するかを残す。
-    // 一致しなければ「restorableState の frame を user 操作として保存している」= D は実在。
-    if let Some((rw, rh)) = ui.win.restore_first_resized.take() {
-        let logical = size.to_logical::<f64>(scale);
-        tracing::info!(
-            "restore 経路の最初の Resized: {}x{} (復元 geometry {}x{}, fullscreen={}) — 危険 D の実測（doc 60 §8 b-6）",
-            logical.width,
-            logical.height,
-            rw,
-            rh,
-            boot.window.fullscreen().is_some()
-        );
-    }
     update_pane_bounds(&boot.webview, size, scale);
     // PR #459 throttled save: resize 中も 500ms throttle で geometry + 表示モードを save。
     // 全画面 enter/exit も Resized を撃つので、 helper 内の fullscreen 判定で mode が追従する。
@@ -126,7 +113,6 @@ pub(super) fn shell_layout(
     ui: &mut UiState,
     _boot: &Boot,
     sidebar_width: f64,
-    right_sidebar_width: f64,
     sidebar_form: String,
     right_sidebar_open: bool,
     right_sidebar_pct: Option<f64>,
@@ -137,7 +123,6 @@ pub(super) fn shell_layout(
     use crate::session_state::{ShellLayout, SidebarForm};
     ui.persist.save_shell_layout(ShellLayout {
         sidebar_width,
-        right_sidebar_width,
         // 未知の形は full に倒す（版ズレで「開けない sidebar」を作らない）
         sidebar_form: if sidebar_form == "slim" {
             SidebarForm::Slim
@@ -147,23 +132,6 @@ pub(super) fn shell_layout(
         right_sidebar_open,
         right_sidebar_pct,
     });
-}
-
-/// VP-100 γ-light: ResizeObserver からの slot 矩形通知を蓄積。
-/// Phase 4+ で native overlay の `set_position` 同期に使う。
-pub(super) fn slot_rect(
-    ui: &mut UiState,
-    _boot: &Boot,
-    pane_id: Option<String>,
-    kind: String,
-    rect: crate::webview::main_area::SlotRect,
-) {
-    if let Some(id) = pane_id {
-        ui.win.slot_rects.insert(id.clone(), rect);
-        tracing::trace!("slot:rect kind={} pane={} rect={:?}", kind, id, rect);
-    } else {
-        tracing::trace!("slot:rect kind={} (no pane_id) rect={:?}", kind, rect);
-    }
 }
 
 /// VP-100 follow-up: muda メニュー項目クリック処理

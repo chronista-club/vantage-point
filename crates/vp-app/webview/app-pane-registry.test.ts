@@ -32,13 +32,13 @@ const GALLERY: AppPaneDef = {
 	kinds: ["gallery"],
 	scene: { id: "gallery-focus", name: "Gallery Focus", description: "Gallery 単独" },
 	inCycle: true,
-	order: 3.5,
+	order: 1.5,
 };
 const extended = (): readonly AppPaneDef[] => [...APP_PANE_REGISTRY, GALLERY];
 
 describe("表そのもの", () => {
-	it("並びは lane / runner / devices / preview / empty（同格の主役は後勝ちなので並びが意味を持つ）", () => {
-		expect(appPaneIdsOf(APP_PANE_REGISTRY)).toEqual(["lane", "runner", "devices", "preview", "empty"]);
+	it("並びは lane / devices / empty（同格の主役は後勝ちなので並びが意味を持つ）", () => {
+		expect(appPaneIdsOf(APP_PANE_REGISTRY)).toEqual(["lane", "devices", "empty"]);
 	});
 
 	it("id / domId / scene id / kind はどれも表の中で重複しない（解決が 1 つに決まる）", () => {
@@ -75,10 +75,10 @@ describe("kind → pane の解決", () => {
 		}
 	});
 
-	it("旧名 terminal は lane の別名（Rust は lane には kind = lane しか送らないが、旧い呼び手を empty に落とさない）", () => {
-		const lane = appPaneOfKind(APP_PANE_REGISTRY, "terminal");
-		expect(lane?.id).toBe("lane");
-		expect(lane?.domId).toBe("pane-lane");
+	it("退役した kind（旧名 terminal / 死蔵 pane の runner・preview）は解決しない", () => {
+		for (const kind of ["terminal", "runner", "preview"]) {
+			expect(appPaneOfKind(APP_PANE_REGISTRY, kind), kind).toBeUndefined();
+		}
 	});
 
 	it("表に無い kind（退役した board 等）と空は undefined — 落ち先は呼び手が決める", () => {
@@ -119,21 +119,14 @@ describe("場（Scene）の導出", () => {
 		expect(a.layout.structure).not.toBe(b.layout.structure);
 	});
 
-	it("巡回は inCycle の場を表の並びで（旧 PRESET_CYCLE と同じ 4 つ）", () => {
-		expect(presetCycleOf(APP_PANE_REGISTRY)).toEqual([
-			"lane-focus",
-			"runner-focus",
-			"devices-focus",
-			"preview-focus",
-		]);
+	it("巡回は inCycle の場を表の並びで（死蔵の runner / preview には飛ばない）", () => {
+		expect(presetCycleOf(APP_PANE_REGISTRY)).toEqual(["lane-focus", "devices-focus"]);
 	});
 
-	it("Ctrl+Shift+数字 は巡回の順に 1 から（旧 keybindings の表と同じ写像）", () => {
+	it("Ctrl+Shift+数字 は巡回の順に 1 から", () => {
 		expect(sceneHotkeysOf(presetCycleOf(APP_PANE_REGISTRY))).toEqual({
 			Digit1: "lane-focus",
-			Digit2: "runner-focus",
-			Digit3: "devices-focus",
-			Digit4: "preview-focus",
+			Digit2: "devices-focus",
 		});
 	});
 
@@ -156,8 +149,8 @@ describe("open-closed — 表に 1 行足すと、場・巡回・kind の解決�
 		expect(lane.layout.attention.gallery).toBe(0);
 	});
 
-	it("order の位置に並ぶ（preview の後、empty の前）", () => {
-		expect(appPaneIdsOf(extended())).toEqual(["lane", "runner", "devices", "preview", "gallery", "empty"]);
+	it("order の位置に並ぶ（devices の後、empty の前）", () => {
+		expect(appPaneIdsOf(extended())).toEqual(["lane", "devices", "gallery", "empty"]);
 		expect(presetCycleOf(extended()).at(-1)).toBe("gallery-focus");
 	});
 
