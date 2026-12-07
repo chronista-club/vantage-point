@@ -1,216 +1,81 @@
-# Stand スモーク行列 — エンジン横断の動作チェック
+# Engine スモーク行列 — エンジン横断の動作チェック
 
-> **日付**: 2026-07-16（cursor 実機 dogfood 起点、bikeboy 一次メモから正式移設）  
-> **正本**: 本ファイル（agent 追加 PR の DoD がここを参照する）  
-> **進め方ノート**: `.note/multi-engine-advancement.md`（基板=面軸 / 差分=engine / 記録=セル。lane 作業用の非コミット文書）  
-> **関連 doc**: [doc 37](../design/37-echoes-two-axes.md)（engine × Act 直交格子）/ [doc 38](../design/38-lane-multi-session.md)（1 Lane = N session — 排他の単位は session に改定済み）  
-> **status**: living checklist（agent 追加のたびに列を足す）
+> **Updated**: 2026-12-08
+> **Status**: living checklist。実装上の対応と実機観測を分ける。
 
-## なぜ必要か
+ファイル名は既存リンクのため維持する。現行の呼称は agent / engine / mode。
+旧 engine の実測記録は git 履歴に保全し、現行能力表の根拠には使わない。
 
-Lane engine（agent）は増える一方:
+## コード上の対応表
 
-| agent | エンジン | 備考 |
-|-------|----------|------|
-| `claude` (cc) | Claude Code / claude CLI | 既定。tui + gui |
-| `cursor` | cursor-agent | 2026-07 dogfood 中 |
-| `codex` | OpenAI Codex CLI | |
-| `agy` | Antigravity CLI | tui のみ（chat 非対応） |
-| `xai` | （追加予定 / 追加済） | 行列に行を足す |
-| `shell` | 素 shell | engine なし（shell のみ） |
+正本は [conversation/engine.rs](../../crates/vantage-point/src/conversation/engine.rs) の
+`EngineKind::ALL` / `from_agent` / `chat_capable` / `tui_agent_capable` / `image_capable`。
+TUI 起動は [repo/agent_spawner.rs](../../crates/vantage-point/src/repo/agent_spawner.rs)、
+ACP は [conversation/acp_host.rs](../../crates/vantage-point/src/conversation/acp_host.rs)。
 
-unit test の `EngineKind::ALL` roundtrip は **名前対応の防壁**にはなるが、
-**実 console での tool 権限・MCP・PTY・session resume** は実機でしか壊れない。
-agent を足すたびに同じ穴を踏まないよう、**能力表 + スモーク手順 + 観測ログ**をここに集約する。
+| agent | TUI agent | GUI chat | GUI 画像入力 | GUI host |
+|---|:---:|:---:|:---:|---|
+| `claude` | 対応 | 対応 | 対応 | stream-json |
+| `codex` | 対応 | 対応 | 対応 | app-server |
+| `grok` | 対応 | 対応 | 対応 | ACP |
+| `opencode` | 対応 | 対応 | 非対応 | ACP |
+| `agy` | 対応 | 対応 | 対応 | ACP |
+| `muse` | 対応 | 対応 | 対応 | ACP |
+| `vpcode` | 非対応（shell） | 対応 | 非対応 | 内部 engine / VCP |
+| `shell` | shell のみ | 非対応 | 非対応 | engine なし |
 
-## 層分け
+この表は VP の能力表明であり、インストール済み CLI の version・認証・権限・実機動作の保証ではない。
+model / effort / permission の選択肢は engine 固有の設定・動的 catalog で確認する。
+mode を変えても同じ会話を再開できるかは engine ごとの resume 経路と実機の両方で確かめる。
 
-| 層 | 何を守るか | 誰が回すか |
-|----|-----------|-----------|
-| **A. 名前 / 能力表** | `from_agent` / `agent_name` / chat_capable 等 | `cargo test`（`engine.rs` 既存） |
-| **B. spawn / resume** | create-chat / --resume / fail-open / repo 再起動で agent 保持 | 半自動 + 実機 |
-| **C. Console 実機** | tui 対話・gui chat・入力・表示 | **手動 dogfood（本 doc の主戦場）** |
-| **D. Agent tool surface** | Shell / MCP / Read-Write / wire | **席の中の AI 本体が自己報告**（下記テンプレ） |
+## 検証する層
 
-C/D は CI に載せにくい。代わりに **agent 追加 PR の必須チェック**と**実機ログの追記**で回す。
+| 層 | 検証対象 | 証拠 |
+|---|---|---|
+| A. 名前・能力 | engine 名の roundtrip、chat / TUI / 画像の可否 | Rust の単体テスト |
+| B. 起動・再開 | engine command、session ID、休眠復帰、失敗時の状態 | fixture テストと実 CLI |
+| C. 表示・対話 | PTY / GUI chat、日本語、stream、中断、mode 切替 | 実機の手順・ログ・画面 |
+| D. tool | Shell / Read / Write / MCP / wire の実効権限 | その session 内での実行結果 |
 
-## 能力表（期待値・正）
+## 実機チェックリスト
 
-| 能力 | echoes | cursor | codex | agy | xai | shell |
-|------|:------:|:------:|:-----:|:---:|:---:|:-----:|
-| tui (TUI console) | ✅ | ✅ | ✅ | ✅ | ❓ | ✅（shell） |
-| gui (GUI chat) | ✅ | ✅ | ✅ | ❌ | ❓ | ❌ |
-| session 指名 resume | ✅ cc_session | ✅ chatId | ✅ thread | — | ❓ | — |
-| model 切替 (console_set_model) | ✅ | ❌（TUI 内） | ❓ | ❌ | ❓ | — |
-| MCP `CallMcpTool` (vp) | ✅ 想定 | ✅ II=`--force`要 | ❓ | ❓ | ❓ | — |
-| Shell tool | ✅ 想定 | ✅ II=`--force`要 | ❓ | ❓ | ❓ | n/a |
-| wire_send/recv | ✅ | ❓ | ❓ | ❓ | ❓ | — |
-| repo restart 後 agent 保持 | ✅ | ✅ 要確認 | ✅ 要確認 | ✅ | ❓ | ✅ |
+検証用 lane / session を使い、通常作業の再起動や削除を混ぜない。
 
-`❓` = 未計測。agent 追加時は必ず列を埋め、❌/制限は「仕様」か「バグ」かを注記する。
+- [ ] `vp lane new` または GUI から対象 agent の lane を作り、表示名と mode を確認する。
+- [ ] CLI 不在・認証待ち・起動失敗が、成功状態と区別できる。
+- [ ] 短い発話、長文、日本語、stream 応答、中断が期待どおり動く。
+- [ ] lane / session の切替後も対象の会話を再開する。新規 session は別の会話になる。
+- [ ] chat 対応 engine は TUI / GUI 往復時の会話・設定の扱いを記録する。
+- [ ] 許可された再起動確認では、engine 名・session ID・履歴が意図どおり復帰する。
+- [ ] GUI 画像入力は対応 engine だけで試し、認識結果とエラーを記録する。
+- [ ] command の wire を受信・処理し、元 message を ack する。補助 session に root の通知が混入しない。
 
-## C. Console 実機チェックリスト（agent ごと）
+## tool 自己診断
 
-新 agent / 大きな console 変更のたびに、対象 agent で全部通す。
-
-### 起動
-
-- [ ] `add_sub(agent="<name>")` または GUI「+」で lane が立つ
-- [ ] sidebar に正しい agent 名 / icon が出る
-- [ ] tui console に prompt / TUI が出る（login 待ちならその旨が分かる）
-- [ ] 未知 agent / CLI 不在時に **shell だけ残って死なない**（fail-open）
-
-### 対話
-
-- [ ] 短いユーザ発話 → 応答が console に見える
-- [ ] 長文・日本語が崩れない
-- [ ] 再送 / 中断（あれば）が期待どおり
-
-### Session
-
-- [ ] lane 切替 → 戻ってきても同一 session（指名 resume）
-- [ ] New Session / fresh で本当に新規になる
-- [ ] repo Restart 後も **agent が echoes に化けない**
-
-### gui（chat_capable な agent のみ）
-
-- [ ] console_set_mode(chat) できる
-- [ ] submit → ストリーム表示
-- [ ] chat → tui 往復で session がつながる
-
-## D. Agent tool surface 自己診断テンプレ
-
-agent 内の agent に次を投げ、結果を下表に転記する（コピペ可）。
+engine 内の agent に次を依頼する。MCP のホスト固有の呼び出し名は、その環境で見つかった名前を使う。
+認証操作や承認設定の変更は診断のために強制しない。
 
 ```text
-あなたは VP agent 実機スモーク中です。次を試し、OK/NG/メッセージを表で返してください。
-1. Shell: `echo stand-smoke-ok && pwd`
-2. Read: リポジトリ直下の何か 1 ファイル先頭数行
-3. Write → Delete: /tmp/vp-stand-smoke-<agent>.tmp を書いて消す
-4. GetMcpTools(server=vp) の serverStatus
-5. CallMcpTool vp/show（短い markdown ping）
-6. CallMcpTool vp/wire_inbox
-7. CallMcpTool vp/list_lanes
-8. creo-memories: GetMcpTools の auth 状態（認証は強制しない）
-拒否やエラーはそのまま原文で残すこと。「User rejected」と自動ブロックの区別が付かない場合はそう書く。
+VP の実機スモークです。各操作の成功・失敗・実際のエラーを記録してください。
+1. Shell で作業ディレクトリを確認する。
+2. repo の任意のテキストファイルを読む。
+3. 自分専用の一時ファイルを書き、読んでから削除する。
+4. VP の MCP 接続状態と利用可能な tool を調べる。
+5. show で検証用 board item を作り、確認後その item を削除する。
+6. wire_inbox と list_lanes を読む。
+7. Creo Memories の接続状態を確認する（再認証は開始しない）。
+拒否と通信失敗を分けてください。ユーザー拒否と自動拒否を区別できなければ不明と記録してください。
 ```
 
-### 転記用表
+## 記録テンプレート
 
-| # | 操作 | echoes | cursor | codex | agy | xai |
-|---|------|--------|--------|-------|-----|-----|
-| 1 | Shell | | | | | |
-| 2 | Read | | | | | |
-| 3 | Write/Delete | | | | | |
-| 4 | GetMcpTools(vp) | | | | | |
-| 5 | vp/show | | | | | |
-| 6 | vp/wire_inbox | | | | | |
-| 7 | vp/list_lanes | | | | | |
-| 8 | creo-memories auth | | | | | |
+| 日付 / commit / OS / CLI version | agent・session・mode | 項目 | 結果・実出力 | 制限か不具合か / 未確認 |
+|---|---|---|---|---|
+| 記入時に実測 | 対象を記入 | A〜D | 未実施 | 未確認 |
 
-## 観測ログ
+engine 追加・大きな console 変更では、能力表と fixture を更新し、実機結果をこの形式で添える。
+この文書更新自体は新しい実機スモーク結果を追加するものではない。
 
-### 2026-07-16 — cursor console（bikeboy / VP Cursor 実機）
-
-実行環境: VP Cursor agent コンソール（agent 経由）。対話応答自体は成立。
-
-| # | 操作 | 結果 | メモ |
-|---|------|------|------|
-| 1 | Shell（`echo` / `true` / `vp`） | **NG** | 常に `Rejected`（承認 UI か自動拒否か不明） |
-| 2 | Read / Grep / Glob | OK | |
-| 3 | Write | OK | |
-| 4 | Delete | **NG** | `File deletion rejected`。Write 可・Delete 不可の非対称 |
-| 5 | GetMcpTools(vp) | OK | `serverStatus: ready` |
-| 6 | CallMcpTool vp/* | **NG** | 全て `User rejected MCP: vp-<tool>`（show / list_lanes / wire_inbox / flow_progress / add_sub / capture_canvas） |
-| 7 | GetMcpTools と Call の乖離 | **バグ候補** | ready なのに call 全拒否 → 状態表示が嘘になる |
-| 8 | FetchMcpResource(vp) | **NG** | `-32601 resources/read`（未実装なら仕様として明記したい） |
-| 9 | Task（subagent） | OK | `probe-ok` |
-| 10 | creo-memories mcp_auth | **NG** | `Interactive MCP authentication is only available in the Cursor desktop IDE` — VP Cursor agent 環境では認証 UI 不可 |
-| 11 | 会話文脈 | 弱 | 「もう一回」の前履歴が transcript に無く、再実行対象が不明（session 切替？） |
-| 12 | skill 文書 drift | 注意 | vantage-point skill 0.18.0 は `tmux_*` 等を列挙するが実 MCP に無い |
-
-残置: `bikeboy/.cursor-console-hw-test.tmp`（Delete 拒否のため）
-
-**仮説（未検証）**
-
-1. VP Cursor 経由だと tool/MCP 承認がデスクトップ Cursor と別経路で、全部 User rejected に正規化されている
-2. Shell/Delete がポリシーで先に落ち、MCP だけ承認待ちに見えるが実際は即 reject
-3. 「ready」はプロセス接続のみで、lane の permission bridge は未配線
-
-### 2026-07-16 §2 — P0 切り分け（cursor gui headless の承認経路を実測で確定）
-
-> creo todo `mem_1Cd5ByZDv3hZmDNdoJh4nL` / lane `p0-approval`。cursor-agent `2026.07.09-a3815c0`。
-> 手法: scratch repo（`/tmp/p0-cursor-probe`、git init 済）で `cursor-agent -p … --output-format
-> stream-json --trust` に承認系 flag を差し替えて差分を取得。**§1（bikeboy）の 4 観測を baseline
-> （現行 gui command = `-p … --trust`）で文字列レベルまで完全再現**した = bikeboy の観測は tui
-> ではなく **gui（headless / stream-json）経路**だった（tool 拒否が `{"rejected":{"reason":…}}`
-> という stream-json 構造で出るのが動かぬ証拠）。
-
-**根本原因（1 つ）**: headless `-p` は `system/init` が `"permissionMode":"default"` 固定で、承認
-prompt を対話で出せない。よって `default` mode で承認を要する tool は**全て auto-block**される:
-
-- readonly（Read / Grep / Glob）: 承認不要 → **OK**
-- trusted workspace の edit / write: auto-approve → **OK**
-- 非 allowlist の **Shell** / **File deletion** / **MCP tool call**: 承認要 → prompt 不可 → **auto-block**
-
-**flag 別 差分表**（scratch repo・同一 prompt で実測）
-
-| 操作 | baseline（`--trust`） | `--trust --approve-mcps` | `--trust --force` |
-|------|:---:|:---:|:---:|
-| Shell `echo`（allowlist 済） | ✅ 実行 | ✅ | ✅ |
-| Shell `date +%s`（非 allowlist） | ❌ `{"rejected":{"reason":"","isReadonly":false}}` | ❌ 同左 | ✅ stdout 取得 |
-| File write（edit） | ✅ success | ✅ | ✅ |
-| File **delete** | ❌ `{"rejected":{"reason":"File deletion rejected"}}` | ❌ 同左 | ✅ deleted |
-| `GetMcpTools(vp)` | ✅ `serverStatus:ready` | ✅ | ✅ |
-| `CallMcpTool vp/list_lanes` | ❌ `{"rejected":{"reason":"User rejected MCP: vp-list_lanes"}}` | ❌ **同左（無効）** | ✅ server 到達（→ `-32603 SP未接続` = scratch が VP 未登録なだけの正常応答） |
-
-**項目ごとの判定**
-
-| # | §1 観測 | 原因 | 判定 | 対応 |
-|---|---------|------|:---:|------|
-| 1 | Shell 常時 Rejected | headless default mode は非 allowlist を auto-block。`echo`/`vp` 等 allowlist は通る | **(a)** | `--force` |
-| 2 | Write OK / Delete NG の非対称 | write は trusted で auto-approve、delete は高リスクで承認要 → headless で auto-block | **(a)** | `--force` |
-| 3 | GetMcpTools=ready なのに Call 全 "User rejected" | per-call 承認 gate の auto-block。**`--approve-mcps` は server 承認レベルで per-call に効かない**、`--force` で開放。`ready` は server 接続の真実であって嘘ではない（= VP バグではない） | **(a)** | `--force` |
-| 4 | FetchMcpResource(vp) `-32601` | vp MCP は `ServerCapabilities::builder().enable_tools()` のみ宣言（`mcp.rs:1009`）で **resources 非提供** → `resources/read` に `-32601 Method not found` を返すのが JSON-RPC 上正しい。cursor は無罪 | **(c)/spec（VP 側）** | 記録のみ（resources を出す予定が無い限り不対応が正） |
-
-**DoD:「User rejected」と auto-block の区別**: headless では**全て auto-block**であり、真の user
-rejection は存在しない（人間が居ないのに `--force` で flip する事実が証明）。判別法 = `reason` が空 or
-`"File deletion rejected"` のような定型文なら auto-block。MCP の `"User rejected MCP: …"` は文言が
-**誤解を招く**が実体は同じ auto-block（cursor-agent 側の表示バグ寄り、VP からは変えられない）。
-
-**適用した fix**: `crates/vantage-point/src/echoes/cursor_host.rs` の gui command に `--force` を
-追加（`--trust` の次）。これで cursor gui が claude（bypassPermissions）/ codex（full bypass）と
-tool 権限で parity。⚠️ 権限拡大（deny 空なら実質全許可）。tui（TUI slot）は対話承認が効くため**未付与**
-（§1 の観測は gui 経路と判明したので tui の即 Reject は未確認 = 別途 live dogfood 事項）。
-
-**副産物（記録のみ）**
-
-- **creo-memories MCP auth の Desktop 依存**（§1 観測 10）: creo-memories は OAuth 必須の HTTP MCP
-  （`~/.cursor/mcp.json` で `url: https://mcp.creo-memories.in/`）。cursor-agent CLI は
-  `Interactive MCP authentication is only available in the Cursor desktop IDE` を返し、CLI 単体で
-  認証できない = **判定 (c)**（cursor-agent CLI の仕様制限、VP から対処不能）。回避は Desktop Cursor で
-  事前認証 or API-key 系 MCP。
-- **判定 (b) は無し**: 今回の 4 観測はいずれも VP 基板の未配線ではなく cursor-agent の flag/仕様で説明が
-  付いた。VP の承認 bridge（doc 35 HITL）一般化は本 P0 では不要。ただし gui を `--force` で全許可に
-  倒したので、将来「cursor の tool を GUI で個別承認したい」となったら C4（control protocol）で
-  can_use_tool 相当を cursor stream に橋渡しする実装が別途要る（推奨アプローチ = §下記）。
-
-**承認 bridge 一般化（判定 (b) 相当、今回は実装しない）の推奨アプローチ**: cursor の
-`tool_call{subtype:started}` を interrupt して VP GUI に承認を問い、応答で continue/deny する双方向
-制御が要る。cursor-agent CLI は headless で per-call 承認の外部注入口を持たない（`--approve-mcps` は
-server 一括のみ）ため、claude の can_use_tool（doc 35）と同型の bridge は cursor では**現状不可能**
-＝ C4 で cursor 側 control protocol の対応状況を先に調査してから。それまでは `--force`（全許可）が唯一
-現実的な parity 手段。
-
-## agent 追加時の Definition of Done（短い）
-
-1. `EngineKind` / stand_store バリデーション / UI chip に名前を足す（層 A）
-2. 本 doc の能力表に列を足し、❓ を実測で潰す（層 C/D）
-3. 観測ログに 1 節追記（日付・環境・表）
-4. 失敗は「仕様で制限」か「バグ」かを一行で書く（曖昧禁止）
-
-## 自動化の次の一歩（まだやらない / やりたい）
-
-- [ ] 層 D を agent 内 agent が JSON で吐き、main が集約する smoke harness
-- [ ] CI では層 A のみ必須。層 C/D は release / dogfood checklist
-- [ ] `User rejected` と auto-block をエラー種別で分離（観測 6・仮説 1）
+参照: [design 37](../design/37-echoes-two-axes.md)、[design 38](../design/38-lane-multi-session.md)、
+[agy ACP](../design/88-agy-acp-host.md)、[Muse ACP](../design/91-muse-acp-host.md)、
+[wire delivery](../design/93-wire-native-delivery.md)。

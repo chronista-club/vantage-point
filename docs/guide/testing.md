@@ -1,203 +1,73 @@
 # テスト戦略
 
-Vantage Point repoのテスト方針とベストプラクティス。
+テストは公開契約・状態遷移・失敗時の振る舞いを守る。検証対象の層と結果を分けて記録する。
+CI の正本は [ci.yml](../../.github/workflows/ci.yml)。
 
-## テストピラミッド
+## CI
 
-```
-        ▲ E2E テスト（少）
-       ╱ ╲  CLI コマンド統合
-      ╱───╲
-     ╱ 統合 ╲ 統合テスト（中）
-    ╱ テスト ╲ Capability間連携
-   ╱───────────╲
-  ╱  単体テスト  ╲ 単体テスト（多）← 主力
- ╱───────────────╲ Protocol, データ構造
-```
+| job | OS | 検証内容 |
+|---|---|---|
+| Format | Ubuntu | Rust の整形 |
+| Clippy + Test | macOS | WebView bundle / test / typecheck、Rust lint / test、共有 agent-chat、生成物の差分 |
+| Check (Windows) | Windows | WebView bundle と workspace の全 target の compile check |
+| Security Audit | Ubuntu | cargo audit（許容 advisory は [.cargo/audit.toml](../../.cargo/audit.toml)） |
 
-## CI パイプライン
+main / nightly 宛 PR で 4 job が動く。Windows の job はテスト実行ではない。
+macOS job は通常の workspace テストに加え、fixture を使う Codex Console / Chat の回帰テストを実行する。
+共有 chat は workspace 外なので、[vendor/agent-chat](../../vendor/agent-chat/) のテストと型生成を別に実行する。
+テスト後に tracked diff / 未追跡ファイルが生じた場合も CI は失敗する。
 
-3 ジョブが**並列実行**:
+## ローカル標準コマンド
 
-```
-┌───────────────────────────────────┐
-│            push / PR               │
-└────────────────┬──────────────────┘
-                 │
-    ┌────────────┼────────────┐
-    ▼            ▼            ▼
-┌────────┐ ┌──────────┐ ┌─────────┐
-│  fmt   │ │  check   │ │  audit  │
-│(ubuntu)│ │ (macOS)  │ │(ubuntu) │
-│        │ │ clippy + │ │ cargo   │
-│        │ │  test    │ │  audit  │
-└────────┘ └──────────┘ └─────────┘
-```
-
-## 単体テスト
-
-### 配置場所
-
-```rust
-// 同一ファイル内に #[cfg(test)] モジュール
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_something() {
-        // ...
-    }
-}
-```
-
-### テスト対象の優先順位
-
-1. **Protocol** - シリアライズ/デシリアライズ
-2. **データ構造** - 状態遷移、バリデーション
-3. **Capability** - 初期化、状態管理
-4. **ビジネスロジック** - 計算、変換
-
-### テストの書き方
-
-```rust
-#[test]
-fn test_process_message_serialization() {
-    // Arrange
-    let msg = ProcessMessage::ChatChunk {
-        content: "Hello".to_string(),
-        done: false,
-    };
-
-    // Act
-    let json = serde_json::to_string(&msg).unwrap();
-
-    // Assert
-    assert!(json.contains(r#""type":"chat_chunk""#));
-    assert!(json.contains(r#""content":"Hello""#));
-}
-```
-
-## 統合テスト
-
-`tests/` ディレクトリに配置:
-
-```
-tests/
-├── capability_integration.rs  # Capability間連携
-└── protocol_roundtrip.rs      # Protocol往復テスト
-```
-
-### 例: Capability統合テスト
-
-```rust
-// tests/capability_integration.rs
-use vantage_point::capability::*;
-
-#[tokio::test]
-async fn test_capability_lifecycle() {
-    let registry = CapabilityRegistry::new();
-    // ...
-}
-```
-
-## テスト実行
+新規 worktree では submodule と WebView bundle を準備する。
 
 ```bash
-# 全テスト実行
-cargo test --workspace
-
-# 特定モジュールのテスト
-cargo test protocol::
-
-# 特定テストのみ
-cargo test test_process_message
-
-# 出力表示
-cargo test -- --nocapture
-
-# 並列度制限（CI向け）
-cargo test -- --test-threads=1
+git submodule update --init --recursive
+mise run app:bundle
+mise run check
+mise run test
+mise run claims
 ```
 
-## モック/スタブ
+`check` は mbx check、`test` は build priority の回帰チェックと mbx test。
+初回の cache 学習は高速化を保証しない。`claims` は散文の主張を抽出するだけなので、
+各項目をコード・設定・実測結果と照合する。exit 0 を「主張がすべて正しい」の意味に使わない。
 
-### トレイトを使ったモック
-
-```rust
-// プロダクションコード
-trait AgentRunner {
-    async fn run(&self, prompt: &str) -> Result<String>;
-}
-
-// テストコード
-struct MockAgent {
-    response: String,
-}
-
-impl AgentRunner for MockAgent {
-    async fn run(&self, _prompt: &str) -> Result<String> {
-        Ok(self.response.clone())
-    }
-}
-```
-
-## 非同期テスト
-
-```rust
-#[tokio::test]
-async fn test_async_capability() {
-    let cap = SomeCapability::new();
-    cap.initialize().await.unwrap();
-    assert!(cap.is_ready());
-}
-```
-
-## テストカバレッジ
-
-### 現在の状況
-
-```
-モジュール                    テスト数（目安）
-─────────────────────────────────────
-protocol/                    ~30
-capability/                  ~170
-process/                     ~150
-daemon/                      ~40
-その他                        多数
-─────────────────────────────────────
-合計（workspace cargo test）  ~690
-```
-
-> 数値は目安。正確な数は `cargo test --workspace` の `test result:` 行を集計して確認する。
-
-### カバレッジ計測（オプション）
+WebView:
 
 ```bash
-# cargo-tarpaulin をインストール
-cargo install cargo-tarpaulin
-
-# カバレッジ計測
-cargo tarpaulin --workspace --out Html
+cd crates/vp-app/webview
+bun run test
+bun run typecheck
 ```
 
-## ベストプラクティス
+Rust の CI 相当チェック（macOS）:
 
-1. **高速を維持** - 単体テストは0.1秒以内
-2. **独立性** - テスト間で状態を共有しない
-3. **明確な命名** - `test_<対象>_<条件>_<期待結果>`
-4. **AAA パターン** - Arrange, Act, Assert
-5. **エッジケース** - 境界値、空、null、エラー
+```bash
+cargo fmt --all -- --check
+taskpolicy -c utility cargo clippy --workspace --all-targets -- -D warnings
+taskpolicy -c utility cargo test --workspace
+```
 
-## 追加予定
+他の Unix で taskpolicy が無い場合は `nice -n 10`、Windows では直接実行する。
+重い build は lane 間で枠を調整し、開始・終了を wire で知らせる（[AGENTS.md](../../AGENTS.md)）。
+文書だけの修正は参照照合・差分・claims など、変更の影響に合う検証を選ぶ。
 
-- [ ] E2Eテスト（CLI実行）
-- [ ] WebSocket統合テスト
-- [ ] MIDI入力テスト（モック使用）
+## テストの置き方
 
-## 実機スモーク（CI に載らない層）
+- Rust の単体テストは対象 module の `#[cfg(test)]`、統合テストは各 crate の tests directory。
+  実在する一覧は [vantage-point/tests](../../crates/vantage-point/tests/) を参照する。
+- WebView の DOM / 状態遷移テストは [webview](../../crates/vp-app/webview/) に置く。
+  非同期更新は test helper で反映を待つ。固定 sleep で偶然の成功を作らない。
+- 入出力の契約、境界値、空・不正入力、失敗時の状態、再試行・再開を優先する。
+  実装をそのまま写す assertion より、利用側から観測できる結果を確かめる。
+- fixture / temporary directory / mock を使い、実ユーザーの state、実 engine、機材への書き込みを
+  通常テストの前提にしない。
 
-agent（engine）横断の実機チェックは [stand-smoke-matrix.md](./stand-smoke-matrix.md) が正本。
-層 A（agent 名 ↔ EngineKind の対応表・能力表）のみ `cargo test` で CI 必須、
-層 B〜D（spawn/resume・Console 実機・agent tool surface）は agent 追加 PR の DoD +
-dogfood 観測ログで回す（行列に「仕様制限かバグか」を必ず一行残す）。
+テスト数は固定値を本文に転記しない。実行したコマンドとその出力、対象 commit を記録する。
+
+## 実機の確認
+
+[engine スモーク行列](stand-smoke-matrix.md) は、コード上の対応表と実 engine の動作を分けて扱う。
+compile、DOM テスト、bundle の成功だけでは、PTY / WKWebView / 認証 / MIDI の成功を主張しない。
+実機操作は許可された lane・session・機材で行い、未実施なら手順と未確認点を報告する。

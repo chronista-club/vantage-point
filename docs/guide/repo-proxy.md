@@ -15,7 +15,7 @@
   engine を起動しない。発言時に起動するが、GUI が開いていると pane の attach や注視で
   発言前に起動することがある。console の session を作る口ではない。
 - `agent` は任意で、省略すると lane の agent を使う。指定可能なのは
-  `claude` / `codex` / `grok` / `opencode` / `agy` / `vpcode`。lane の agent が
+  `claude` / `codex` / `grok` / `opencode` / `agy` / `muse` / `vpcode`。lane の agent が
   `shell` など未対応なら省略時もエラーになるので、対応する agent を明示する。
 - `focus` は任意で既定 true。true は新 session に lane の注視を移し、false は作成操作では元の
   注視を保つ。ただし GUI 側の操作で後から注視が移ることがある。
