@@ -72,7 +72,7 @@ repo・lane・session を起点に AI と協働する開発環境のドキュメ
 | [webview.md](guide/webview.md) | webview（vp-app GUI の JS 層）開発ガイド |
 | [wire-address-usage.md](guide/wire-address-usage.md) | Guide: Wire address v3.1 — Usage |
 
-開発規約は [AGENTS.md](../AGENTS.md)、開発コマンドと実装入口は [CLAUDE.md](../CLAUDE.md)。
+開発規約・アーキテクチャ・検証コマンドの正本は [AGENTS.md](../AGENTS.md)。[CLAUDE.md](../CLAUDE.md) は `@AGENTS.md` で正本を参照する。
 
 ## Archive — 履歴・置換済み文書
 
