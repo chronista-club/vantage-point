@@ -27,9 +27,6 @@ pub struct ProcessInfo {
     pub pid: u32,
     /// repoディレクトリ（正規化済み）
     pub repo_dir: String,
-    /// Terminal チャネル認証トークン
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub terminal_token: Option<String>,
 }
 
 /// daemon `registry.list` が返す Process エントリ
@@ -138,7 +135,6 @@ async fn query_daemon() -> Option<Vec<ProcessInfo>> {
                 port: p.port,
                 pid: p.pid,
                 repo_dir: p.repo_path,
-                terminal_token: None, // daemon は token を持たない — 必要なら health API で取得
             })
             .collect(),
     )

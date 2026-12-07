@@ -225,9 +225,7 @@ mod tests {
                 .map(|(name, path)| RepoConfig {
                     name: name.to_string(),
                     path: path.to_string(),
-                    port: None,
                     enabled: true,
-                    slot: None,
                 })
                 .collect(),
             ..Default::default()

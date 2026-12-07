@@ -61,13 +61,13 @@ fn board_key(scope: Option<&str>, lane: Option<&str>) -> (String, String, Option
 }
 
 /// protocol::Content を board item の (contentType, content) に変換する。
-/// url / image は Phase 1 board 未対応（webview 側も未対応）なので None（= skip）。
+/// url は Phase 1 board 未対応（webview 側も未対応）なので None（= skip）。
 fn content_to_parts(content: &Content) -> Option<(&'static str, String)> {
     match content {
         Content::Markdown(s) => Some(("markdown", s.clone())),
         Content::Html(s) => Some(("html", s.clone())),
         Content::Log(s) => Some(("text", s.clone())),
-        Content::Url(_) | Content::ImageBase64 { .. } => None,
+        Content::Url(_) => None,
     }
 }
 
@@ -147,7 +147,7 @@ pub(crate) async fn handle_canvas_command(
             ..
         } => {
             let Some((content_type, content_str)) = content_to_parts(&content) else {
-                // url / image は Phase 1 board 未対応。 durable も broadcast もしない。
+                // url は Phase 1 board 未対応。 durable も broadcast もしない。
                 return Ok(
                     serde_json::json!({"status": "skipped", "reason": "unsupported content"}),
                 );

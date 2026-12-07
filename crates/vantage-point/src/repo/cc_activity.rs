@@ -33,9 +33,6 @@ pub(crate) enum CcState {
 pub(crate) struct CcSession {
     pub cwd: String,
     pub state: CcState,
-    /// `claude --resume <id>` 再利用の収穫経路 (R3-b で LaneInfo へ保存予定)
-    #[allow(dead_code)] // R3-b で保存・利用する (収穫だけ先行)
-    pub session_id: Option<String>,
 }
 
 /// agents --json の出力を parse する (純関数)。 interactive のみ返す。
@@ -62,10 +59,6 @@ pub(crate) fn parse_agents_json(raw: &str) -> Option<Vec<CcSession>> {
         out.push(CcSession {
             cwd: cwd.to_string(),
             state,
-            session_id: item
-                .get("sessionId")
-                .and_then(|s| s.as_str())
-                .map(String::from),
         });
     }
     Some(out)
@@ -120,7 +113,6 @@ mod tests {
         assert_eq!(sessions.len(), 4, "interactive のみ (background は対象外)");
         assert_eq!(sessions[0].cwd, "/r/vp");
         assert_eq!(sessions[0].state, CcState::Idle);
-        assert_eq!(sessions[0].session_id.as_deref(), Some("s-1"));
         assert_eq!(sessions[1].state, CcState::Busy);
         assert_eq!(sessions[2].state, CcState::Waiting);
         // 未知 status は Busy 扱い (保守的 = nudge しない方に倒す)
@@ -140,7 +132,6 @@ mod tests {
         let sessions = vec![CcSession {
             cwd: "/r/vp".into(),
             state: CcState::Idle,
-            session_id: Some("s-1".into()),
         }];
         assert_eq!(state_for_cwd(&sessions, "/r/vp"), Some(CcState::Idle));
         assert_eq!(state_for_cwd(&sessions, "/r/other"), None);

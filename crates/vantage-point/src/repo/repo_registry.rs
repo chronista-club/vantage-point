@@ -420,12 +420,15 @@ mod tests {
             "別個体の placeholder が居るので橋が張られること"
         );
 
-        live.route(RepoMessage::Ping).await;
+        live.route(RepoMessage::SwitchLane {
+            lane: "lead".to_string(),
+        })
+        .await;
         let (topic, _) = tokio::time::timeout(std::time::Duration::from_secs(2), orphan_rx.recv())
             .await
             .expect("relay が 2s 以内に届くこと")
             .expect("channel が生きていること");
-        assert_eq!(topic, "repo/runtime/event/ping");
+        assert_eq!(topic, "repo/board/event/switch-lane");
         token.cancel();
     }
 

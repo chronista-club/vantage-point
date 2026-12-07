@@ -145,27 +145,6 @@ impl TopicRouter {
                     pane_id
                 )
             }
-            RepoMessage::Split { pane_id, lane, .. } => {
-                format!(
-                    "repo/board/command/split/{}/{}",
-                    Self::lane_seg(lane),
-                    pane_id
-                )
-            }
-            RepoMessage::Close { pane_id, lane, .. } => {
-                format!(
-                    "repo/board/command/close/{}/{}",
-                    Self::lane_seg(lane),
-                    pane_id
-                )
-            }
-            RepoMessage::TogglePane { pane_id, lane, .. } => {
-                format!(
-                    "repo/board/command/toggle/{}/{}",
-                    Self::lane_seg(lane),
-                    pane_id
-                )
-            }
             // board モデル (2026-07-15): scope 別 board の snapshot。 category=state(seg2) で
             // retained され、 再接続/board 切替時の初期配信を兼ねる。 topic は
             // `.../state/board/{scope}/{lane}` で scope×lane ごとに retained を分離する
@@ -179,29 +158,7 @@ impl TopicRouter {
             RepoMessage::EditorCommand { request_id, .. } => {
                 format!("repo/board/event/editor/{}", request_id)
             }
-            // === Heaven's Door（AI Agent 能力）===
-            RepoMessage::ChatChunk { .. } => "repo/conversation/event/text-chunk".to_string(),
-            RepoMessage::ChatMessage { .. } => "repo/conversation/event/chat-message".to_string(),
-            RepoMessage::ChatComponent { .. } => "repo/conversation/event/component".to_string(),
-            RepoMessage::ComponentDismissed { .. } => {
-                "repo/conversation/event/component-dismissed".to_string()
-            }
-            RepoMessage::SessionList { .. } => "repo/conversation/state/session-list".to_string(),
-            RepoMessage::SessionSwitched { .. } => "repo/conversation/state/session".to_string(),
-            RepoMessage::SessionCreated { .. } => {
-                "repo/conversation/event/session-created".to_string()
-            }
-            RepoMessage::SessionClosed { .. } => {
-                "repo/conversation/event/session-closed".to_string()
-            }
-            RepoMessage::SessionHistory { .. } => {
-                "repo/conversation/event/session-history".to_string()
-            }
-
             // === Terminal（PTY 出力）===
-            RepoMessage::TerminalOutput { .. } => "repo/terminal/data/output".to_string(),
-            RepoMessage::TerminalReady => "repo/terminal/state/ready".to_string(),
-            RepoMessage::TerminalExited => "repo/terminal/state/exited".to_string(),
             // doc 27 §4.1: Lane PTY 出力は per-lane topic。 category(seg2)=data → 非 retained
             // (ephemeral stream)。 lane address ('/' 含む) は seg3 で 1 token 化する。
             RepoMessage::LaneTerminalOutput { lane, .. } => {
@@ -218,7 +175,6 @@ impl TopicRouter {
             }
 
             // === repo（Process 管理）===
-            RepoMessage::Ping => "repo/runtime/event/ping".to_string(),
             // switch_lane は一時コマンド（active Lane 切替）であり state ではない。
             // category=event にして **非 retained** にする（command にすると retained store に
             // 残り、canvas channel 再接続のたび「最後の switch」が replay され、ユーザーが別 lane
@@ -489,6 +445,21 @@ mod tests {
         }
     }
 
+    /// state カテゴリ（retained 対象）の代表 — `repo/runtime/state/lanes`
+    fn lanes_snapshot() -> RepoMessage {
+        RepoMessage::LanesSnapshot {
+            lanes: vec![],
+            origin: None,
+        }
+    }
+
+    /// event カテゴリ（非 retained）の代表 — `repo/board/event/switch-lane`
+    fn switch_lane(lane: &str) -> RepoMessage {
+        RepoMessage::SwitchLane {
+            lane: lane.to_string(),
+        }
+    }
+
     // =========================================================================
     // message_to_topic マッピング
     // =========================================================================
@@ -529,32 +500,6 @@ mod tests {
         };
         let topic = TopicRouter::message_to_topic(&msg);
         assert_eq!(topic, "repo/board/command/clear/lead/side");
-    }
-
-    #[test]
-    fn test_message_to_topic_chat_chunk() {
-        let msg = RepoMessage::ChatChunk {
-            content: "hello".to_string(),
-            done: false,
-        };
-        let topic = TopicRouter::message_to_topic(&msg);
-        assert_eq!(topic, "repo/conversation/event/text-chunk");
-    }
-
-    #[test]
-    fn test_message_to_topic_session_list() {
-        let msg = RepoMessage::SessionList {
-            sessions: vec![],
-            active_id: None,
-        };
-        let topic = TopicRouter::message_to_topic(&msg);
-        assert_eq!(topic, "repo/conversation/state/session-list");
-    }
-
-    #[test]
-    fn test_message_to_topic_terminal_ready() {
-        let topic = TopicRouter::message_to_topic(&RepoMessage::TerminalReady);
-        assert_eq!(topic, "repo/terminal/state/ready");
     }
 
     #[test]
@@ -628,12 +573,6 @@ mod tests {
     }
 
     #[test]
-    fn test_message_to_topic_ping() {
-        let topic = TopicRouter::message_to_topic(&RepoMessage::Ping);
-        assert_eq!(topic, "repo/runtime/event/ping");
-    }
-
-    #[test]
     fn test_switch_lane_is_event_not_retained() {
         // switch_lane は一時コマンド → event category → 非 retained（再接続 replay されない）
         let msg = RepoMessage::SwitchLane {
@@ -665,12 +604,12 @@ mod tests {
         let router = TopicRouter::new();
 
         // state カテゴリは retained
-        router.route(RepoMessage::TerminalReady).await;
+        router.route(lanes_snapshot()).await;
 
         let retained = router.retained.read().await;
-        let msg = retained.get("repo/terminal/state/ready");
+        let msg = retained.get("repo/runtime/state/lanes");
         assert!(msg.is_some());
-        assert!(matches!(msg.unwrap(), RepoMessage::TerminalReady));
+        assert!(matches!(msg.unwrap(), RepoMessage::LanesSnapshot { .. }));
     }
 
     #[tokio::test]
@@ -691,11 +630,7 @@ mod tests {
         let router = TopicRouter::new();
 
         // event カテゴリは retained 対象外
-        let msg = RepoMessage::ChatChunk {
-            content: "hello".to_string(),
-            done: false,
-        };
-        router.route(msg).await;
+        router.route(switch_lane("feat-api")).await;
 
         let retained = router.retained.read().await;
         assert!(retained.is_empty());
@@ -710,15 +645,15 @@ mod tests {
         let router = TopicRouter::new();
 
         // 先に retained に保存
-        router.route(RepoMessage::TerminalReady).await;
+        router.route(lanes_snapshot()).await;
         router.route(make_show("lead", "# Test")).await;
 
         // state を subscribe → retained から初期配信される
-        let (_id, mut rx) = router.subscribe("repo/terminal/state/#").await;
+        let (_id, mut rx) = router.subscribe("repo/runtime/state/#").await;
 
         let (topic, msg) = rx.try_recv().expect("初期配信があるはず");
-        assert_eq!(topic, "repo/terminal/state/ready");
-        assert!(matches!(msg, RepoMessage::TerminalReady));
+        assert_eq!(topic, "repo/runtime/state/lanes");
+        assert!(matches!(msg, RepoMessage::LanesSnapshot { .. }));
 
         // command は別 topic なので配信されない
         assert!(rx.try_recv().is_err());
@@ -733,18 +668,14 @@ mod tests {
         let router = TopicRouter::new();
 
         // 先に subscribe
-        let (_id, mut rx) = router.subscribe("repo/conversation/event/#").await;
+        let (_id, mut rx) = router.subscribe("repo/board/event/#").await;
 
         // route でメッセージ配信
-        let msg = RepoMessage::ChatChunk {
-            content: "hello".to_string(),
-            done: false,
-        };
-        router.route(msg).await;
+        router.route(switch_lane("feat-api")).await;
 
         let (topic, received) = rx.try_recv().expect("メッセージを受信できるはず");
-        assert_eq!(topic, "repo/conversation/event/text-chunk");
-        assert!(matches!(received, RepoMessage::ChatChunk { .. }));
+        assert_eq!(topic, "repo/board/event/switch-lane");
+        assert!(matches!(received, RepoMessage::SwitchLane { .. }));
     }
 
     #[tokio::test]
@@ -755,11 +686,7 @@ mod tests {
         let (_id, mut rx) = router.subscribe("repo/terminal/#").await;
 
         // 別 capability のメッセージを route
-        let msg = RepoMessage::ChatChunk {
-            content: "hello".to_string(),
-            done: false,
-        };
-        router.route(msg).await;
+        router.route(switch_lane("feat-api")).await;
 
         // 受信しないはず
         assert!(rx.try_recv().is_err());
@@ -776,14 +703,14 @@ mod tests {
         // 全メッセージを subscribe
         let (_id, mut rx) = router.subscribe("#").await;
 
-        router.route(RepoMessage::Ping).await;
-        router.route(RepoMessage::TerminalReady).await;
+        router.route(switch_lane("feat-api")).await;
+        router.route(lanes_snapshot()).await;
 
-        let (topic1, _) = rx.try_recv().expect("Ping を受信");
-        assert_eq!(topic1, "repo/runtime/event/ping");
+        let (topic1, _) = rx.try_recv().expect("SwitchLane を受信");
+        assert_eq!(topic1, "repo/board/event/switch-lane");
 
-        let (topic2, _) = rx.try_recv().expect("TerminalReady を受信");
-        assert_eq!(topic2, "repo/terminal/state/ready");
+        let (topic2, _) = rx.try_recv().expect("LanesSnapshot を受信");
+        assert_eq!(topic2, "repo/runtime/state/lanes");
     }
 
     #[tokio::test]
@@ -793,26 +720,23 @@ mod tests {
         // 全 capability の state を subscribe
         let (_id, mut rx) = router.subscribe("repo/+/state/#").await;
 
-        router.route(RepoMessage::TerminalReady).await;
+        router.route(lanes_snapshot()).await;
         router
-            .route(RepoMessage::SessionList {
-                sessions: vec![],
-                active_id: None,
+            .route(RepoMessage::BoardUpdated {
+                scope: "lane".to_string(),
+                lane: None,
+                items: vec![],
+                cursor: None,
             })
             .await;
         // event はマッチしない
-        router
-            .route(RepoMessage::ChatChunk {
-                content: "x".to_string(),
-                done: true,
-            })
-            .await;
+        router.route(switch_lane("feat-api")).await;
 
-        let (t1, _) = rx.try_recv().expect("TerminalReady を受信");
-        assert_eq!(t1, "repo/terminal/state/ready");
+        let (t1, _) = rx.try_recv().expect("LanesSnapshot を受信");
+        assert_eq!(t1, "repo/runtime/state/lanes");
 
-        let (t2, _) = rx.try_recv().expect("SessionList を受信");
-        assert_eq!(t2, "repo/conversation/state/session-list");
+        let (t2, _) = rx.try_recv().expect("BoardUpdated を受信");
+        assert_eq!(t2, "repo/board/state/board/lane/lead");
 
         // 3つ目はないはず
         assert!(rx.try_recv().is_err());
@@ -826,17 +750,17 @@ mod tests {
     async fn test_unsubscribe_stops_delivery() {
         let router = TopicRouter::new();
 
-        let (id, mut rx) = router.subscribe("repo/terminal/#").await;
+        let (id, mut rx) = router.subscribe("repo/runtime/#").await;
 
         // unsubscribe 前は受信できる
-        router.route(RepoMessage::TerminalReady).await;
+        router.route(lanes_snapshot()).await;
         assert!(rx.try_recv().is_ok());
 
         // unsubscribe
         router.unsubscribe(id).await;
 
         // unsubscribe 後は配信されない
-        router.route(RepoMessage::TerminalExited).await;
+        router.route(lanes_snapshot()).await;
         assert!(rx.try_recv().is_err());
     }
 
@@ -848,11 +772,11 @@ mod tests {
     async fn test_multiple_subscribers() {
         let router = TopicRouter::new();
 
-        let (_id1, mut rx1) = router.subscribe("repo/terminal/#").await;
+        let (_id1, mut rx1) = router.subscribe("repo/runtime/#").await;
         let (_id2, mut rx2) = router.subscribe("repo/+/state/#").await;
 
-        // TerminalReady は両方にマッチ
-        router.route(RepoMessage::TerminalReady).await;
+        // LanesSnapshot は両方にマッチ
+        router.route(lanes_snapshot()).await;
 
         assert!(rx1.try_recv().is_ok());
         assert!(rx2.try_recv().is_ok());

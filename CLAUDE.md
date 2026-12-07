@@ -192,10 +192,9 @@ vp now "<一行>"        # session の「今なにを」を GUI の now-line に
                        # env（VP_REPO/VP_LANE/VP_SESSION_KEY）から自動導出、日本語で書く
 
 # その他
-vp port                # deterministic port layout の計算・表示
 vp db init|path|status # embedded SurrealDB 管理
-vp auth me|login|logout  # Creo ID 認証
-vp pane / vp file      # ペイン操作 / ファイル監視
+vp auth login|logout|status  # Creo ID 認証（status は local の token 状態を見るだけ）
+vp pane show|clear|delete  # board に貼る / クリア / item 削除
 vp midi devices        # 機材ごとの所有者・使用設定（lnx-server の snapshot、JSON）。feature = "midi" のみ
 vp midi use <gear> on|off --revision N [--takeover]  # 機材ごとの使用権の切替（lnx の lease）
                        # ⚠️ **使用権の SSOT は lnx-server**。VP 独自の全体スイッチ（旧 `vp midi off|on`）と
@@ -272,8 +271,7 @@ VP_GC_DRY=1 mise run dev:gc                # 消さずに何がどれだけ減�
   - 起動時に旧パス（Application Support / Library/Logs / `dirs::config_dir()/vantage/` 等）から新 XDG zone へ冪等にデータ移行（`migrate_legacy_paths()`、旧データは残す）。
 - ポート割り当て:
   - daemon: 32000 (HTTP + QUIC) — **唯一の listener**
-  - Repo (repo): 33000〜（`PORT_RANGE` 33000-33024 の deterministic slot）— **portless**。repo は listen せず、この番号は registry 上の論理 identity（停止/特定に使う）
-  - repo → daemon の QUIC は **outbound のみ**（registry / canvas-ingest / control の自己登録接続）。repo 自身は per-process な QUIC listener を持たない
+  - Repo (repo): **portless**。doc 44 P1 fold-in で repo は daemon プロセス内の runtime になり、listen も daemon への自己登録接続もしない（registry 上の port は常に 0、旧 33000 番台の slot は撤去済み）
 - `vp ps` は daemon registry（:32000）に問い合わせて一覧化（ポートスキャンは廃止）
 
 ### VP_PROFILE — dev / brew の state 分離（#643）

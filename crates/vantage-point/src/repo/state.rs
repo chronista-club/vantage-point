@@ -8,10 +8,8 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
 use super::hub::Hub;
-use super::process_runner::ProcessRegistry;
 use super::topic_router::TopicRouter;
 use crate::capability::ActorRegistry;
-use crate::file_watcher::FileWatcherManager;
 use crate::protocol::{Content, RepoMessage};
 
 /// board の overall canvas layout を pane_contents に畳む際の reserved pane_id。
@@ -151,10 +149,6 @@ pub(crate) struct RepoState {
     /// 終了を待つ（棚卸し 9-2 段階 3 PR-S3b）。 daemon 側の registry は `DaemonState.actor_registry`
     /// （9-2 PR-3 で分離）。
     pub actor_registry: Arc<RwLock<ActorRegistry>>,
-    /// ファイル監視マネージャー
-    pub file_watchers: Arc<tokio::sync::Mutex<FileWatcherManager>>,
-    /// プロセスレジストリ（ProcessRunner）
-    pub process_registry: Arc<tokio::sync::Mutex<ProcessRegistry>>,
     /// Topic ベースのメッセージルーター（Hub → Topic 振り分け）
     pub topic_router: Arc<TopicRouter>,
     /// SurrealDB クライアント（VP-21: 状態管理の DB 統一）
@@ -306,9 +300,7 @@ impl RepoState {
                 continue;
             }
             // pane_contents は content_type(str)+content(str) で持つ → Content enum に組み直す。
-            // image_base64 は data/mime を content 1 列に畳めず board Canvas でも現状未使用
-            // (mcp.rs: image_base64 は content 空文字保存) なので markdown fallback で可
-            // (旧 DISC 層も実経路では同等の dead path)。
+            // 未知の content_type（旧 image_base64 行など）は markdown に fallback する。
             let content_str = row
                 .get("content")
                 .and_then(|v| v.as_str())
@@ -395,8 +387,6 @@ pub(crate) async fn build_test_app_state_with(
         repo_dir: repo_dir.to_string(),
         repo_name: String::new(),
         actor_registry: Arc::new(RwLock::new(ActorRegistry::new())),
-        file_watchers: Arc::new(tokio::sync::Mutex::new(FileWatcherManager::new())),
-        process_registry: Arc::new(tokio::sync::Mutex::new(ProcessRegistry::new())),
         topic_router: topic_router.clone(),
         vpdb,
         lane_pool: Arc::new(RwLock::new(

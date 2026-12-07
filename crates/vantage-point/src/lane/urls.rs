@@ -161,9 +161,7 @@ mod tests {
                 .map(|(name, path)| RepoConfig {
                     name: name.into(),
                     path: Config::normalize_path(path),
-                    port: None,
                     enabled: true,
-                    slot: None,
                 })
                 .collect(),
             ..Config::default()

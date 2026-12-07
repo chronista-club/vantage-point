@@ -107,9 +107,6 @@ pub struct HealthResponse {
 // (= `handle_wire_send` 等が normalize して `daemon_wire::call` で Daemon "wire" channel に relay) を
 // 使い、 CLI/flow は Daemon "wire" channel に QUIC 直結する (doc 27 §62)。
 
-// L0 portless: `/api/diagnose` (Agent 自己診断 HTTP) は consumer 消滅で撤去。 必要なら将来
-// Daemon channel / mailbox query (`devices@machine` 等) 経由で再設計する。
-
 pub async fn health_handler(State(state): State<Arc<DaemonState>>) -> Json<HealthResponse> {
     // services — machine 階層で観測できる service を報告する。
     //   devices = DeviceRegistry 🧲（midi feature の build だけ）
@@ -236,9 +233,9 @@ fn auth_target_states() -> std::collections::BTreeMap<String, String> {
         .collect()
 }
 
-// L0 portless Group B: pane HTTP handler (show/toggle/split/close) は CLI を repo-proxy ask
-// (`show`/`toggle_pane`/`split_pane`/`close_pane` → `handle_process_message`) に移管し撤去。
-// いずれも `state.hub.broadcast(RepoMessage)` するだけで、 QUIC dispatch が同じ broadcast を行う。
+// L0 portless Group B: pane HTTP handler (show/toggle/split/close) は撤去。show / clear は
+// repo-proxy の `show` / `clear`（`board::handle_canvas_command`）が担う。toggle / split / close は
+// 読み手ゼロのため slim Step 3 で QUIC dispatch からも撤去した。
 
 // doc 45 段 4: `/api/canvas/switch_lane` `/api/canvas/layout` の handler は撤去。
 // switch_lane の宛先 `RepoState.canvas_senders`（棚卸し 9-2 PR-2c で field ごと削除）は
@@ -247,10 +244,6 @@ fn auth_target_states() -> std::collections::BTreeMap<String, String> {
 // end-to-end で dead だった（doc 45 §3.1）。Unison に移すと「読み手のいない書き込み」を
 // 新設することになるので、移設先ではなく撤去に置いた。
 // CLI / MCP の `switch_lane` は repo-proxy 経由の別経路で、この route を通らない。
-
-// L0 portless Group B: file watch/unwatch HTTP handler は CLI を repo-proxy ask
-// (`watch_file`/`unwatch_file` → `handle_watch_file`/`handle_unwatch_file`) に移管し撤去。
-// core (`state.file_watchers`) は QUIC dispatch が同じく呼ぶので維持。
 
 // 旧 GET /wasm/{filename} (vp-mdast-wasm 配信 endpoint) は 2026-05-25 削除。
 // frontend (vp-app webview) は `marked` (npm) + `@chronista-club/creo-ui-editor-host`
@@ -271,12 +264,6 @@ pub async fn shutdown_handler(State(state): State<Arc<DaemonState>>) -> impl Int
 // 全て CLI/flow を repo-proxy ask (`tmux_*` dispatch) に移管し撤去 (send-keys/resolve-pane は
 // lanes portless で flow.rs(try_nudge) が dispatch 化したのが最後)。 `/api/tmux/agent-meta` は
 // consumer ゼロで dead 撤去済。
-
-// L0 portless Group B-3: Ruby VM HTTP handler (eval/run/stop/list) は唯一の consumer だった MCP を
-// repo-proxy ask (`process_ops::handle_ruby_*`、 同じ `process_runner::ruby_*` core) に移管し撤去。
-// L0 portless: `/api/process/*` (ProcessRunner 汎用 HTTP) handler 群は consumer 消滅で撤去。
-// 生きてる process 操作は QUIC `process` channel (`process_ops::handle_process_*`) が
-// 同じ `process_runner` core を呼ぶので、 HTTP 入口だけ落とせば core は維持される。
 
 #[cfg(test)]
 mod tests {
@@ -607,7 +594,6 @@ mod tests {
                     process_status: crate::capability::RepoStatus::Stopped,
                     port: None,
                     enabled: true,
-                    slot: None,
                     active_lane: None,
                 },
             );

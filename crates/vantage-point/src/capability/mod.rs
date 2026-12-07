@@ -21,13 +21,11 @@ pub mod update_capability;
 pub mod wiremsg_store;
 
 pub use actor_registry::{ActorKind, ActorRegistry, ActorRegistryEntry};
-pub use core::{
-    CapabilityContext, CapabilityEvent, CapabilityInfo, CapabilityState, DiagnosticReport,
-};
+pub use core::{CapabilityContext, CapabilityEvent, CapabilityInfo, CapabilityState};
 pub use eventbus::EventBus;
 // wiremsg R5-4: 旧 msgbox の registry サブシステム (`msgbox_registry` / `msgbox_remote`) を
 // 完全撤去。 msg messaging は wiremsg (`wiremsg_store`) に一本化済。
-pub use component_service::{Component, LayerScope, Service};
+pub use component_service::{LayerScope, Service};
 pub use repo_manager_capability::{
     RepoHealthInfo, RepoInfo, RepoManagerCapability, RepoPresenceState, RepoStatus, RunningRepo,
     normalize_path_key,

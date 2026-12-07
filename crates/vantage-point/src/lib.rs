@@ -37,7 +37,6 @@ pub mod conversation;
 #[cfg(feature = "midi")]
 pub mod coremidi_notify;
 pub mod discovery;
-pub mod file_watcher;
 pub mod flow;
 /// Repo Host — repo の面倒を見る決定的サービス（doc 44 D3 / §7）
 pub mod host;
@@ -46,7 +45,6 @@ pub mod lane;
 pub mod mcp;
 pub mod panic_hook;
 pub mod platform;
-pub mod port_layout;
 pub mod protocol;
 pub mod repo;
 pub mod repos_file;

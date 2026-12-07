@@ -282,8 +282,9 @@ pub fn vp_log_dir() -> PathBuf {
     vp_state_dir().join("log")
 }
 
-/// TUI SessionManager の per-port state file 置き場 (`vp_state_dir()/sessions/`)。
-pub fn vp_sessions_dir() -> PathBuf {
+/// 旧 TUI SessionManager の per-port state file 置き場 (`vp_state_dir()/sessions/`)。
+/// 読み手は無く、[`migrate_legacy_paths`] が旧 Application Support から移す先としてだけ使う。
+fn vp_sessions_dir() -> PathBuf {
     vp_state_dir().join("sessions")
 }
 
@@ -578,44 +579,6 @@ fn delete_dir_if_empty(path: &std::path::Path) {
     }
 }
 
-/// `legacy` ディレクトリの中身を `target` にコピーする (冪等ヘルパー)。
-///
-/// - `target` が存在して空でなければ skip (= 移行済み)。
-/// - `legacy` が存在しない、 または `legacy == target` (同一パス) なら skip。
-/// - コピーは再帰的。 失敗は warn ログのみで握り潰す (起動を止めない)。
-///
-/// 現状 production からの呼び出しは無く ([`migrate_legacy_paths`] は `move_*` 系を使う)、
-/// 旧 VP-192 世代の helper として保守 + test 維持のため公開している。
-pub fn migrate_dir_if_needed(legacy: &std::path::Path, target: &std::path::Path, label: &str) {
-    // 旧パスと新パスが同一 (= 既に正規パス) なら何もしない。
-    if legacy == target {
-        return;
-    }
-    // 旧データが無ければ移行不要。
-    if !legacy.is_dir() {
-        return;
-    }
-    // 新パスに既にデータがあれば移行済みとみなす (冪等)。
-    if dir_has_entries(target) {
-        return;
-    }
-    tracing::info!(
-        "VP-192 path migration ({}): {} → {}",
-        label,
-        legacy.display(),
-        target.display()
-    );
-    if let Err(e) = copy_dir_recursive(legacy, target) {
-        tracing::warn!(
-            "VP-192 path migration ({}) 失敗 ({} → {}): {} — 旧パスのまま継続",
-            label,
-            legacy.display(),
-            target.display(),
-            e
-        );
-    }
-}
-
 /// ディレクトリが存在し、 かつ 1 つ以上のエントリを持つか。
 fn dir_has_entries(dir: &std::path::Path) -> bool {
     std::fs::read_dir(dir)
@@ -624,6 +587,7 @@ fn dir_has_entries(dir: &std::path::Path) -> bool {
 }
 
 /// `src` の中身を `dst` に再帰コピーする。 `dst` は無ければ作成。
+/// [`move_dir_if_exists`] の rename 失敗時（別 volume 等）の fallback。
 fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
@@ -895,86 +859,5 @@ mod tests {
             "world"
         );
         let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn test_migrate_dir_if_needed_idempotent() {
-        // VP-192: migration は冪等 — 新パスに既存データがあれば旧データで上書きしない
-        let tmp = std::env::temp_dir().join(format!("vp192_mig_{}", std::process::id()));
-        let legacy = tmp.join("legacy");
-        let target = tmp.join("target");
-        let _ = std::fs::remove_dir_all(&tmp);
-
-        // 旧パスに古いデータ、新パスに既存データを置く
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::write(legacy.join("data.txt"), "OLD").unwrap();
-        std::fs::create_dir_all(&target).unwrap();
-        std::fs::write(target.join("data.txt"), "NEW").unwrap();
-
-        // 1 回目: 新パスに中身があるので skip されるはず
-        migrate_dir_if_needed(&legacy, &target, "test");
-        assert_eq!(
-            std::fs::read_to_string(target.join("data.txt")).unwrap(),
-            "NEW",
-            "既存データがあれば移行 skip (冪等)"
-        );
-
-        // 2 回目: 何度呼んでも変わらない
-        migrate_dir_if_needed(&legacy, &target, "test");
-        assert_eq!(
-            std::fs::read_to_string(target.join("data.txt")).unwrap(),
-            "NEW"
-        );
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn test_migrate_dir_if_needed_copies_to_empty_target() {
-        // VP-192: 新パスが空 (or 不在) なら旧データをコピーし、旧データは残す
-        let tmp = std::env::temp_dir().join(format!("vp192_migc_{}", std::process::id()));
-        let legacy = tmp.join("legacy");
-        let target = tmp.join("target");
-        let _ = std::fs::remove_dir_all(&tmp);
-
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::write(legacy.join("data.txt"), "OLD").unwrap();
-        // target は不在
-
-        migrate_dir_if_needed(&legacy, &target, "test");
-
-        assert_eq!(
-            std::fs::read_to_string(target.join("data.txt")).unwrap(),
-            "OLD",
-            "新パスへコピーされる"
-        );
-        assert!(
-            legacy.join("data.txt").exists(),
-            "旧データは残る (move ではなく copy)"
-        );
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn test_migrate_dir_if_needed_same_path_noop() {
-        // legacy == target なら何もしない
-        let tmp = std::env::temp_dir().join(format!("vp192_migs_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(tmp.join("data.txt"), "X").unwrap();
-        // パニックしないこと、データが壊れないことを確認
-        migrate_dir_if_needed(&tmp, &tmp, "test");
-        assert_eq!(std::fs::read_to_string(tmp.join("data.txt")).unwrap(), "X");
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn test_migrate_dir_if_needed_missing_legacy_noop() {
-        // 旧パスが存在しなければ何もしない
-        let tmp = std::env::temp_dir().join(format!("vp192_migm_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let legacy = tmp.join("nonexistent");
-        let target = tmp.join("target");
-        migrate_dir_if_needed(&legacy, &target, "test");
-        assert!(!target.exists(), "旧データ不在なら新パスは作られない");
     }
 }

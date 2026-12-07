@@ -7,19 +7,24 @@
 //!
 //! - 1 クエリ + `.check()` という実行の形が、分割すると実行順と冪等性の検証を増やす。
 //! - `wire_messages` / `agent_cursor` / `thread_participant` / `wire_acks` / `delegations`
-//!   / `prompts` / `notifications` の **7 table は [`VpDb`] に method が 1 つも無い**。wire 4 table の
+//!   の **5 table は [`VpDb`] に method が 1 つも無い**。wire 4 table の
 //!   owner は `capability/wiremsg_store.rs`、`delegations` は `capability/delegation_store.rs`。
 //!   どちらも生の handle を受け取るだけで、[`VpDb::inner`] を呼ぶのは **store を組み立てる側**
-//!   （`repo/server.rs` / `daemon/wire_ops.rs` 他）。**`prompts` / `notifications` は誰も触って
-//!   いない**（dead schema）。いずれもここが唯一の定義点なので、domain module に割ると行き場を失う。
+//!   （`repo/server.rs` / `daemon/wire_ops.rs` 他）。ここが唯一の定義点なので、domain module に
+//!   割ると行き場を失う。
 //!
-//! ## 定義している table（18）
+//! ## 定義している table（14）
 //!
-//! グローバル: `processes` / `node_identity` / `repos` / `active_lane` / `lane` /
+//! グローバル: `node_identity` / `repos` / `active_lane` / `lane` /
 //! `lane_lifecycle` / `host_origin` / `host_lane_order` / `host_farewell`。
-//! repo 固有（`repo_path` 列で分離）: `pane_contents` / `service_status` / `prompts` /
-//! `notifications`。wire: `wire_messages` / `agent_cursor` / `thread_participant` /
-//! `wire_acks`。delegation: `delegations`。
+//! repo 固有（`repo_path` 列で分離）: `pane_contents`。wire: `wire_messages` / `agent_cursor` /
+//! `thread_participant` / `wire_acks`。delegation: `delegations`。
+//!
+//! slim Step 3 で `processes` / `service_status` / `prompts` / `notifications` の DEFINE を外した。
+//! `processes` は daemon が書き、LIVE SELECT の bridge が変更を info ログに出すだけだった
+//! （lifecycle は `process_lifecycle_tx` の broadcast が別に担う）ので、書き手と bridge ごと撤去。
+//! 他の 3 table は本番の読み手が無かった。既存 DB の catalog と行は `REMOVE` せず残す
+//! （読まれないだけ、`db_written_by_old_schema_still_opens` が固定）。
 //!
 //! 設計は [doc 62](../../../../docs/design/62-db-module-layout.md)。
 
@@ -154,17 +159,6 @@ const SCHEMA_SQL: &str = r#"
 -- グローバルテーブル
 -- =========================================================================
 
--- プロセス状態（QUIC Registry + HTTP polling 代替）
-DEFINE TABLE IF NOT EXISTS processes SCHEMAFULL;
-DEFINE FIELD IF NOT EXISTS repo_path ON processes TYPE string;
-DEFINE FIELD IF NOT EXISTS repo_name ON processes TYPE string;
-DEFINE FIELD IF NOT EXISTS port ON processes TYPE int;
-DEFINE FIELD IF NOT EXISTS pid ON processes TYPE int;
-DEFINE FIELD IF NOT EXISTS status ON processes TYPE string;
-DEFINE FIELD IF NOT EXISTS started_at ON processes TYPE datetime;
-DEFINE FIELD IF NOT EXISTS agents ON processes TYPE option<object> FLEXIBLE;
-DEFINE INDEX IF NOT EXISTS idx_processes_path ON processes COLUMNS repo_path UNIQUE;
-
 -- home-node identity (federation L2、 ADR-020 D2): 位置独立な安定 id `nd_xxx`。
 -- daemon が初回起動で 1 度だけ発行し db/machine に永続する singleton (固定 record id
 -- node_identity:self、 index 不要)。machine/hostname/endpoint から独立で、 hub の routing
@@ -184,7 +178,6 @@ DEFINE TABLE IF NOT EXISTS repos SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS path ON repos TYPE string;
 DEFINE FIELD IF NOT EXISTS name ON repos TYPE string;
 DEFINE FIELD IF NOT EXISTS enabled ON repos TYPE option<bool>;
-DEFINE FIELD IF NOT EXISTS slot ON repos TYPE option<int>;
 DEFINE FIELD IF NOT EXISTS ord ON repos TYPE int DEFAULT 0;
 DEFINE INDEX IF NOT EXISTS idx_repos_path ON repos COLUMNS path UNIQUE;
 
@@ -342,36 +335,6 @@ DEFINE FIELD IF NOT EXISTS updated_at ON pane_contents TYPE datetime DEFAULT tim
 REMOVE INDEX IF EXISTS idx_pane_lane ON pane_contents;
 DEFINE INDEX IF NOT EXISTS idx_pane_scope ON pane_contents COLUMNS repo_path, scope, lane_name, pane_id UNIQUE;
 
--- Agent ステータス
-DEFINE TABLE IF NOT EXISTS service_status SCHEMAFULL;
-DEFINE FIELD IF NOT EXISTS repo_path ON service_status TYPE string;
-DEFINE FIELD IF NOT EXISTS agent_key ON service_status TYPE string;
-DEFINE FIELD IF NOT EXISTS status ON service_status TYPE string;
-DEFINE FIELD IF NOT EXISTS detail ON service_status TYPE option<object> FLEXIBLE;
-DEFINE FIELD IF NOT EXISTS updated_at ON service_status TYPE datetime DEFAULT time::now();
-DEFINE INDEX IF NOT EXISTS idx_stand ON service_status COLUMNS repo_path, agent_key UNIQUE;
-
--- User Prompt（2秒ポーリング廃止）
-DEFINE TABLE IF NOT EXISTS prompts SCHEMAFULL;
-DEFINE FIELD IF NOT EXISTS repo_path ON prompts TYPE string;
-DEFINE FIELD IF NOT EXISTS request_id ON prompts TYPE string;
-DEFINE FIELD IF NOT EXISTS prompt_type ON prompts TYPE string;
-DEFINE FIELD IF NOT EXISTS title ON prompts TYPE string;
-DEFINE FIELD IF NOT EXISTS description ON prompts TYPE option<string>;
-DEFINE FIELD IF NOT EXISTS options ON prompts TYPE option<array>;
-DEFINE FIELD IF NOT EXISTS timeout_seconds ON prompts TYPE int;
-DEFINE FIELD IF NOT EXISTS response ON prompts TYPE option<object> FLEXIBLE;
-DEFINE FIELD IF NOT EXISTS created_at ON prompts TYPE datetime DEFAULT time::now();
-DEFINE INDEX IF NOT EXISTS idx_request ON prompts COLUMNS request_id UNIQUE;
-
--- CC 通知（DistributedNotification 代替）
-DEFINE TABLE IF NOT EXISTS notifications SCHEMAFULL;
-DEFINE FIELD IF NOT EXISTS repo_path ON notifications TYPE string;
-DEFINE FIELD IF NOT EXISTS repo_name ON notifications TYPE string;
-DEFINE FIELD IF NOT EXISTS message ON notifications TYPE string;
-DEFINE FIELD IF NOT EXISTS read ON notifications TYPE bool DEFAULT false;
-DEFINE FIELD IF NOT EXISTS created_at ON notifications TYPE datetime DEFAULT time::now();
-
 -- =========================================================================
 -- wiremsg R5-3: 旧 VP-169 msgs table (file-backed msgbox) は撤去。
 -- msg messaging は下記 wiremsg threaded inbox (messages table) に一本化済。
@@ -468,6 +431,59 @@ DEFINE INDEX IF NOT EXISTS delegations_state_idx ON delegations FIELDS state;
 #[cfg(test)]
 mod tests {
     use crate::db::{VpDb, make_test_db};
+
+    /// slim Step 3 で撤去した table（`processes` / `service_status` / `prompts` / `notifications`）と
+    /// `repos.slot` 列を**旧版が定義・書き込み済みの DB**を、今の版が開けること。
+    ///
+    /// `SCHEMA_SQL` から DEFINE を外しても既存 DB の catalog と行は残る（`REMOVE` はしない）。
+    /// 本番と同じ surrealkv の data dir に旧版の状態を書き、**閉じて開き直して**から確かめる。
+    /// 落ちるべき壊し方: 今の schema が残骸と衝突して `define_schema` が Err になる、または
+    /// `repos` の upsert / export が残った `slot` 列で失敗する。
+    #[tokio::test]
+    async fn db_written_by_old_schema_still_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = VpDb::connect_embedded(dir.path()).await.unwrap();
+        // 旧版の DEFINE と行を再現（撤去前の SCHEMA_SQL の抜粋）
+        db.inner()
+            .query(
+                "DEFINE TABLE processes SCHEMAFULL;
+                 DEFINE FIELD repo_path ON processes TYPE string;
+                 DEFINE FIELD port ON processes TYPE int;
+                 CREATE processes CONTENT { repo_path: '/repos/vp', port: 33000 };
+                 DEFINE TABLE service_status SCHEMAFULL;
+                 DEFINE FIELD repo_path ON service_status TYPE string;
+                 CREATE service_status CONTENT { repo_path: '/repos/vp' };
+                 DEFINE TABLE prompts SCHEMAFULL;
+                 DEFINE TABLE notifications SCHEMAFULL;
+                 DEFINE TABLE repos SCHEMAFULL;
+                 DEFINE FIELD path ON repos TYPE string;
+                 DEFINE FIELD name ON repos TYPE string;
+                 DEFINE FIELD enabled ON repos TYPE option<bool>;
+                 DEFINE FIELD slot ON repos TYPE option<int>;
+                 DEFINE FIELD ord ON repos TYPE int DEFAULT 0;
+                 DEFINE INDEX idx_repos_path ON repos COLUMNS path UNIQUE;
+                 CREATE repos CONTENT { path: '/repos/vp', name: 'vp', slot: 2, ord: 0 };",
+            )
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        // 旧版の daemon が終了 → 今の版が同じ data dir を開く
+        drop(db);
+        let db = VpDb::connect_embedded(dir.path()).await.unwrap();
+
+        db.define_schema()
+            .await
+            .expect("旧 table / 旧列が残った DB でも schema 定義が通る");
+
+        // 旧 slot 入りの行を今の版が上書き・export できる
+        db.upsert_repo("/repos/vp", "vp-renamed", None, 0)
+            .await
+            .expect("slot 列が残っていても upsert できる");
+        let repos = db.export_repos().await.unwrap();
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].name, "vp-renamed");
+    }
     /// doc 44 P2: 旧形の address 文字列（`<repo>/sub/<name>`）が起動時に新形へ
     /// 正規化されること。
     ///

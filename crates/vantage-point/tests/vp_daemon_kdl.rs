@@ -141,8 +141,7 @@ const VP_DAEMON_KDL: &str = include_str!("../schema/vp-daemon.kdl");
 const DAEMON_CHANNELS: &[&str] = &[
     "daemon-repo",
     "lanes",
-    // doc 52 §6: canvas 語彙退去 — "canvas-ingest" → "gui-ingest" / "canvas" → "gui"
-    "gui-ingest",
+    // doc 52 §6: canvas 語彙退去 — "canvas" → "gui"（対の "gui-ingest" は fold-in 後に送り手ゼロで撤去）
     "gui",
     "repo-proxy",
     "daemon-device",
@@ -267,7 +266,6 @@ const DAEMON_CONTROL_OMITTED_BY_DESIGN: &[&str] = &[
     "repos/sync",
     "repos/reload",
     "repos/restart",
-    "repos/pointview",
     // lane mutation（descriptor は daemon-canonical truth なので手動注入させない）
     "lanes/create",
     "lanes/set_active",

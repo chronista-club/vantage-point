@@ -100,6 +100,14 @@ mod tests {
         }
     }
 
+    /// テスト用の LanesSnapshot（state カテゴリの代表）を生成
+    fn make_lanes(origin: Option<&str>) -> RepoMessage {
+        RepoMessage::LanesSnapshot {
+            lanes: vec![],
+            origin: origin.map(str::to_string),
+        }
+    }
+
     #[test]
     fn test_new_store_is_empty() {
         let store = RetainedStore::new();
@@ -126,11 +134,14 @@ mod tests {
     #[test]
     fn test_set_overwrites() {
         let mut store = RetainedStore::new();
-        store.set("repo/terminal/state/ready", RepoMessage::TerminalReady);
-        store.set("repo/terminal/state/ready", RepoMessage::TerminalExited);
+        store.set("repo/runtime/state/lanes", make_lanes(None));
+        store.set("repo/runtime/state/lanes", make_lanes(Some("lead")));
 
-        let msg = store.get("repo/terminal/state/ready").unwrap();
-        assert!(matches!(msg, RepoMessage::TerminalExited));
+        let msg = store.get("repo/runtime/state/lanes").unwrap();
+        assert!(matches!(
+            msg,
+            RepoMessage::LanesSnapshot { origin: Some(o), .. } if o == "lead"
+        ));
         assert_eq!(store.len(), 1);
     }
 
@@ -143,10 +154,10 @@ mod tests {
     #[test]
     fn test_remove() {
         let mut store = RetainedStore::new();
-        store.set("repo/terminal/state/ready", RepoMessage::TerminalReady);
+        store.set("repo/runtime/state/lanes", make_lanes(None));
         assert_eq!(store.len(), 1);
 
-        let removed = store.remove("repo/terminal/state/ready");
+        let removed = store.remove("repo/runtime/state/lanes");
         assert!(removed.is_some());
         assert!(store.is_empty());
     }
@@ -161,7 +172,7 @@ mod tests {
     #[test]
     fn test_clear() {
         let mut store = RetainedStore::new();
-        store.set("repo/terminal/state/ready", RepoMessage::TerminalReady);
+        store.set("repo/runtime/state/lanes", make_lanes(None));
         store.set("repo/board/command/show/lead", make_show("main", "Hi"));
         assert_eq!(store.len(), 2);
 
@@ -174,7 +185,7 @@ mod tests {
         let mut store = RetainedStore::new();
         store.set("repo/board/command/show/lead", make_show("main", "A"));
         store.set("repo/board/command/show/side", make_show("side", "B"));
-        store.set("repo/terminal/state/ready", RepoMessage::TerminalReady);
+        store.set("repo/runtime/state/lanes", make_lanes(None));
 
         // Board の command 配下を全取得
         let pattern = TopicPattern::parse("repo/board/command/#");
@@ -185,12 +196,14 @@ mod tests {
     #[test]
     fn test_get_matching_single_wildcard() {
         let mut store = RetainedStore::new();
-        store.set("repo/terminal/state/ready", RepoMessage::TerminalReady);
+        store.set("repo/runtime/state/lanes", make_lanes(None));
         store.set(
-            "repo/conversation/state/session-list",
-            RepoMessage::SessionList {
-                sessions: vec![],
-                active_id: None,
+            "repo/board/state/board/lane/lead",
+            RepoMessage::BoardUpdated {
+                scope: "lane".to_string(),
+                lane: None,
+                items: vec![],
+                cursor: None,
             },
         );
         store.set("repo/board/command/show/lead", make_show("main", "X"));
@@ -204,7 +217,7 @@ mod tests {
     #[test]
     fn test_get_matching_no_results() {
         let mut store = RetainedStore::new();
-        store.set("repo/terminal/state/ready", RepoMessage::TerminalReady);
+        store.set("repo/runtime/state/lanes", make_lanes(None));
 
         let pattern = TopicPattern::parse("repo/debug/#");
         let results = store.get_matching(&pattern);

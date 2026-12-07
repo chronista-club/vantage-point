@@ -26,20 +26,18 @@ async fn connect(dir: &std::path::Path) -> VpDb {
     db
 }
 
-/// 2 件の登録 repo サンプル（enabled None / Some(false)、slot あり で field 網羅）。
+/// 2 件の登録 repo サンプル（enabled None / Some(false) で field 網羅）。
 fn sample() -> Vec<RepoEntry> {
     vec![
         RepoEntry {
             name: "vantage-point".into(),
             path: "/repos/vantage-point".into(),
             enabled: None,
-            slot: Some(2),
         },
         RepoEntry {
             name: "creo-memories".into(),
             path: "/repos/creo-memories".into(),
             enabled: Some(false),
-            slot: Some(3),
         },
     ]
 }
@@ -79,7 +77,6 @@ async fn t2_export_roundtrip() {
     assert_eq!(back.repos.len(), 2);
     assert_eq!(back.repos[0].path, "/repos/vantage-point", "順序保持");
     assert_eq!(back.repos[1].enabled, Some(false), "enabled=#false 保持");
-    assert_eq!(back.repos[0].slot, Some(2), "slot 保持");
 
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
@@ -146,19 +143,16 @@ async fn b1a_replace_all_removes_stale_and_reorders() {
             name: "a".into(),
             path: "/r/a".into(),
             enabled: None,
-            slot: Some(0),
         },
         RepoEntry {
             name: "b".into(),
             path: "/r/b".into(),
             enabled: None,
-            slot: Some(1),
         },
         RepoEntry {
             name: "c".into(),
             path: "/r/c".into(),
             enabled: None,
-            slot: Some(2),
         },
     ];
     db.import_repos(&three).await.unwrap();
@@ -170,13 +164,11 @@ async fn b1a_replace_all_removes_stale_and_reorders() {
             name: "b".into(),
             path: "/r/b".into(),
             enabled: None,
-            slot: Some(1),
         },
         RepoEntry {
             name: "a".into(),
             path: "/r/a".into(),
             enabled: None,
-            slot: Some(0),
         },
     ];
     db.replace_all_repos(&two).await.unwrap();
@@ -222,13 +214,11 @@ async fn b1c_replace_all_dup_path_last_wins() {
             name: "first".into(),
             path: "/r/same".into(),
             enabled: None,
-            slot: Some(0),
         },
         RepoEntry {
             name: "second".into(),
             path: "/r/same".into(),
             enabled: None,
-            slot: Some(1),
         },
     ];
     db.replace_all_repos(&dups).await.unwrap();
@@ -267,7 +257,6 @@ async fn b2_replace_all_roundtrip_via_kdl() {
     assert_eq!(again.len(), 2, "round-trip で件数保持");
     assert_eq!(again[0].path, "/repos/vantage-point", "順序保持");
     assert_eq!(again[1].enabled, Some(false), "enabled=#false 保持");
-    assert_eq!(again[0].slot, Some(2), "slot 保持");
 
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);

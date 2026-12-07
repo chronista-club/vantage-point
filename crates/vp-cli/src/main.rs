@@ -21,8 +21,6 @@ use vantage_point::commands;
 use vantage_point::config::Config;
 use vantage_point::mcp;
 
-use commands::file::FileCommands;
-
 // Phase 2.x-e: 旧 Sub Lane crate を vp-cli の lib に統合。
 // `vp` binary が `vp lane` サブコマンド経由で `vp_cli::lane` lib を使う。
 #[cfg(feature = "midi")]
@@ -76,12 +74,9 @@ enum Commands {
         #[arg(long)]
         check: bool,
     },
-    /// ペイン操作（コンテンツ表示・レイアウト）
+    /// board 操作（コンテンツ表示・クリア・item 削除）
     #[command(subcommand)]
     Pane(PaneCommands),
-    /// ファイル監視
-    #[command(subcommand)]
-    File(FileCommands),
 
     /// daemon 管理 — 全 Process を統括する常駐プロセス
     ///
@@ -135,7 +130,7 @@ enum Commands {
     #[command(subcommand)]
     App(commands::app::AppCommands),
 
-    /// Creo ID 認証 — `vp auth me` / `vp auth login` / `vp auth logout` (= Phase A2 完成)
+    /// Creo ID 認証 — `vp auth login` / `vp auth logout` / `vp auth status`
     #[command(subcommand)]
     Auth(commands::auth::AuthCommands),
 
@@ -437,7 +432,7 @@ fn main() -> Result<()> {
 
     // Initialize tracing
     let debug_mode_for_tracing = parse_debug_env().unwrap_or_default();
-    cli::init_tracing(debug_mode_for_tracing, false, tracing_role);
+    cli::init_tracing(debug_mode_for_tracing, tracing_role);
 
     match command {
         Commands::RestartAll => commands::restart_all::execute(),
@@ -461,11 +456,10 @@ fn main() -> Result<()> {
         },
         Commands::Mcp => {
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(mcp::run_mcp_server(None))
+            rt.block_on(mcp::run_mcp_server())
         }
         Commands::Update { check } => commands::update::execute(check),
         Commands::Pane(cmd) => commands::pane::execute(cmd, &config),
-        Commands::File(cmd) => commands::file::execute(cmd, &config),
 
         Commands::Daemon { port, command } => {
             // subcommand 省略時 (`vp daemon --port N`) は Start にフォールバック。

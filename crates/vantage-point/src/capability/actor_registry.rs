@@ -18,7 +18,7 @@
 //! - `spawn_service`（mailbox を持つ Service）/ `spawn_task`（持たない loop）で spawn し、
 //!   `task: Option<JoinHandle<()>>` を保持する
 //! - [`stop_all`]: 受付を閉じ（`closing`）、lock 内で handle を取り出し、lock 外で並行に
-//!   終了を待つ（runner の `process_runner::stop_all` と同じ停止契約）
+//!   終了を待つ
 //!
 //! ## 関連
 //!
@@ -37,16 +37,14 @@ use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::component_service::{Component, LayerScope, Service, SpawnableService};
+use super::component_service::{LayerScope, Service, SpawnableService};
 
-/// actor の種類 (= Agent か Service か)。
+/// actor の種類 (= Service か Task か)。
 ///
-/// VP-159 PR-1 で定義した 2 trait に対応、 ActorRegistry が同 catalog で host する際の
-/// discriminator として機能する。
+/// ActorRegistry が同 catalog で host する際の discriminator。旧 `Agent`（ECS entity bound
+/// actor、`Component` trait）は本番 impl ゼロのまま残っていたため slim Step 3 で撤去した。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActorKind {
-    /// ECS entity bound actor (= agent / protocol / board 等)。 PR-2 で formalized。
-    Agent,
     /// singleton infra actor (= lane-spawn / delivery)。 PR-3 で formalized。
     Service,
     /// mailbox を持たない常駐 loop（TopicRouter bridge / lanes publish / periodic sweep 等）。
@@ -63,7 +61,7 @@ pub struct ActorRegistryEntry {
     pub name: String,
     /// actor の lifecycle / address scope (= `LayerScope`: Machine / Repo / Lane)
     pub scope: LayerScope,
-    /// actor の種類 (= Agent or Service)
+    /// actor の種類 (= Service or Task)
     pub kind: ActorKind,
     /// background task の JoinHandle（`spawn_service` / `spawn_task` で attach、
     /// `close_and_take_tasks` が取り出した後は `None`）。
@@ -123,18 +121,6 @@ impl ActorRegistry {
             name: name.clone(),
             scope: service.layer_scope(),
             kind: ActorKind::Service,
-            task: None,
-        };
-        self.entries.insert(name, entry);
-    }
-
-    /// `Agent` を registry に register する (= metadata only)。
-    pub fn register_component<S: Component>(&mut self, agent: &S) {
-        let name = agent.actor_name().to_string();
-        let entry = ActorRegistryEntry {
-            name: name.clone(),
-            scope: agent.layer_scope(),
-            kind: ActorKind::Agent,
             task: None,
         };
         self.entries.insert(name, entry);
@@ -217,7 +203,7 @@ impl ActorRegistry {
         self.entries.values().filter(|e| e.scope == scope).collect()
     }
 
-    /// `ActorKind` で filter (= Agent or Service 別の subset 取得)。
+    /// `ActorKind` で filter (= Service or Task 別の subset 取得)。
     pub fn list_by_kind(&self, kind: ActorKind) -> Vec<&ActorRegistryEntry> {
         self.entries.values().filter(|e| e.kind == kind).collect()
     }
@@ -288,24 +274,6 @@ mod tests {
     use super::*;
     use std::any::Any;
 
-    /// test fixture: minimal `Agent` impl
-    struct FixtureComponent {
-        name: &'static str,
-        scope: LayerScope,
-    }
-
-    impl Component for FixtureComponent {
-        fn actor_name(&self) -> &str {
-            self.name
-        }
-        fn layer_scope(&self) -> LayerScope {
-            self.scope
-        }
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-    }
-
     /// test fixture: minimal `Service` impl
     struct FixtureService {
         name: &'static str,
@@ -354,19 +322,6 @@ mod tests {
     }
 
     #[test]
-    fn register_stand_adds_entry() {
-        let mut r = ActorRegistry::new();
-        let s = FixtureComponent {
-            name: "agent",
-            scope: LayerScope::Repo,
-        };
-        r.register_component(&s);
-        assert_eq!(r.len(), 1);
-        let entry = r.get("agent").expect("agent entry exists");
-        assert_eq!(entry.kind, ActorKind::Agent);
-    }
-
-    #[test]
     fn register_same_name_overwrites() {
         // VP-159 PR-4a invariant: 同 name の re-register は上書き (caller の責務で重複回避)
         let mut r = ActorRegistry::new();
@@ -411,39 +366,41 @@ mod tests {
         assert_eq!(lane_entries.len(), 0, "Lane scope は 0 個");
     }
 
-    #[test]
-    fn list_by_kind_filters_correctly() {
+    /// Service と Task が同居する registry で、kind ごとの抽出が互いに混ざらないこと。
+    ///
+    /// 落ちるべき壊し方: `list_by_kind` が kind を見ずに全件 / 空を返す、または
+    /// `spawn_task` が kind を Service で登録する。
+    #[tokio::test]
+    async fn list_by_kind_filters_correctly() {
         let mut r = ActorRegistry::new();
-        r.register_component(&FixtureComponent {
-            name: "agent",
-            scope: LayerScope::Repo,
-        });
+        let shutdown = CancellationToken::new();
         r.register_service(&FixtureService {
             name: "notify",
             scope: LayerScope::Repo,
         });
+        let token = shutdown.clone();
+        r.spawn_task("sweep", LayerScope::Repo, async move {
+            token.cancelled().await;
+        })
+        .expect("停止前の spawn_task は成功する");
 
-        let agents = r.list_by_kind(ActorKind::Agent);
         let services = r.list_by_kind(ActorKind::Service);
-        assert_eq!(agents.len(), 1);
+        let tasks = r.list_by_kind(ActorKind::Task);
         assert_eq!(services.len(), 1);
-        assert_eq!(agents[0].name, "agent");
+        assert_eq!(tasks.len(), 1);
         assert_eq!(services[0].name, "notify");
+        assert_eq!(tasks[0].name, "sweep");
+        shutdown.cancel();
     }
 
-    #[test]
-    fn coexist_5_actors_in_registry() {
-        // VP-159 PR-4a invariant (= PR-2 / PR-3 invariant の延長): 5 actor (2 Agent + 3 Service)
-        // が 1 registry に coexist できる事。 PR-4b で旧 AgentCapability (Agent) + ProtocolCapability（2026-09 撤去）
-        // (Agent) + NotificationActor (Service) + LaneSpawnActor (Service) + DeviceRegistry
-        // (Service) を同 registry で host する path を fixture で代理検証。
+    /// VP-159 PR-4a invariant: 複数 actor（Service 4 + Task 1）が 1 registry に coexist できる事
+    /// （kind 別・scope 別の数え上げが混ざらないことを fixture で代理検証）。
+    #[tokio::test]
+    async fn coexist_5_actors_in_registry() {
         let mut r = ActorRegistry::new();
-        r.register_component(&FixtureComponent {
-            name: "agent",
-            scope: LayerScope::Repo,
-        });
-        r.register_component(&FixtureComponent {
-            name: "protocol",
+        let shutdown = CancellationToken::new();
+        r.register_service(&FixtureService {
+            name: "delivery",
             scope: LayerScope::Repo,
         });
         r.register_service(&FixtureService {
@@ -458,27 +415,33 @@ mod tests {
             name: "devices",
             scope: LayerScope::Machine,
         });
+        let token = shutdown.clone();
+        r.spawn_task("bridge", LayerScope::Repo, async move {
+            token.cancelled().await;
+        })
+        .expect("停止前の spawn_task は成功する");
 
         assert_eq!(r.len(), 5);
-        assert_eq!(r.list_by_kind(ActorKind::Agent).len(), 2);
-        assert_eq!(r.list_by_kind(ActorKind::Service).len(), 3);
+        assert_eq!(r.list_by_kind(ActorKind::Service).len(), 4);
+        assert_eq!(r.list_by_kind(ActorKind::Task).len(), 1);
         assert_eq!(r.list_by_scope(LayerScope::Repo).len(), 4);
         assert_eq!(r.list_by_scope(LayerScope::Machine).len(), 1);
         assert_eq!(r.list_by_scope(LayerScope::Lane).len(), 0);
+        shutdown.cancel();
     }
 
     #[test]
     fn actor_kind_variants_are_distinct() {
-        // 2 variant が PartialEq で区別される事 (supervisor が kind で dispatch する基盤)
-        assert_ne!(ActorKind::Agent, ActorKind::Service);
+        // variant が PartialEq で区別される事 (supervisor が kind で dispatch する基盤)
+        assert_ne!(ActorKind::Task, ActorKind::Service);
     }
 
     #[test]
     fn entries_iter_returns_all() {
         let mut r = ActorRegistry::new();
-        r.register_component(&FixtureComponent {
-            name: "agent",
-            scope: LayerScope::Repo,
+        r.register_service(&FixtureService {
+            name: "devices",
+            scope: LayerScope::Machine,
         });
         r.register_service(&FixtureService {
             name: "notify",
@@ -540,15 +503,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spawned_service_and_registered_stand_coexist() {
-        // VP-159 PR-4b invariant: spawn_service (task あり) と register_component (task なし) が
-        // 1 registry で coexist できる事 (= PR-4b で notify (spawned Service) + agent (Agent)
-        // が同 registry で host される path を fixture で代理検証)。
+    async fn spawned_and_registered_services_coexist() {
+        // VP-159 PR-4b invariant: spawn_service (task あり) と register_service (task なし) が
+        // 1 registry で coexist できる事 (= DeviceRegistry の hold pattern と spawned Service の同居)。
         let mut r = ActorRegistry::new();
         let shutdown = CancellationToken::new();
-        r.register_component(&FixtureComponent {
-            name: "agent",
-            scope: LayerScope::Repo,
+        r.register_service(&FixtureService {
+            name: "devices",
+            scope: LayerScope::Machine,
         });
         r.spawn_service(
             FixtureSpawnableService {
@@ -559,8 +521,11 @@ mod tests {
         )
         .expect("停止前の spawn_service は成功する");
         assert_eq!(r.len(), 2);
-        // Agent は task なし (= register_component)、 spawned Service は task あり (= spawn_service)
-        assert!(r.get("agent").unwrap().task.is_none(), "Agent は task なし");
+        // register_service は task なし、 spawned Service は task あり (= spawn_service)
+        assert!(
+            r.get("devices").unwrap().task.is_none(),
+            "register_service は task なし"
+        );
         assert!(
             r.get("notify").unwrap().task.is_some(),
             "spawned Service は task あり"

@@ -16,24 +16,21 @@
 //!
 //! 接続（[`VpDb::connect_embedded`] / [`VpDb::connect_mem`]）、LOCK の後始末
 //! （`clear_stale_lock`）、path 解決（[`db_data_dir_for_machine`] / [`reclaim_legacy_repo_dbs`]）、
-//! そして crate に開く面（[`VpDb`] / [`SharedVpDb`] / [`Action`]）。
+//! そして crate に開く面（[`VpDb`] / [`SharedVpDb`]）。
 //!
 //! ## table ごとの永続操作は domain module にある（doc 62）
 //!
 //! | module | table |
 //! |---|---|
-//! | `schema` | 全 18（table 定義と起動時 migration） |
+//! | `schema` | 全 14（table 定義と起動時 migration） |
 //! | `node` | `node_identity` |
-//! | `process` | `processes`（LIVE SELECT も） |
 //! | `repos` | `repos` |
 //! | `lane` | `lane` / `lane_lifecycle` / `active_lane` |
 //! | `ledger` | `host_origin` / `host_lane_order` / `host_farewell` |
 //! | `board` | `pane_contents` |
-//! | `service_status` | `service_status` |
 //!
-//! 表に出ている 11 table 以外の 7 つ（`prompts` / `notifications` / wire 4 / `delegations`）は
-//! `schema` が定義するだけで [`VpDb`] に method が無い。wire と delegation は
-//! `capability/` 側が [`VpDb::inner`] 経由で持ち、`prompts` / `notifications` は誰も触っていない。
+//! 表に出ている 9 table 以外の 5 つ（wire 4 / `delegations`）は `schema` が定義するだけで
+//! [`VpDb`] に method が無い。wire と delegation は `capability/` 側が [`VpDb::inner`] 経由で持つ。
 //!
 //! どれも `impl VpDb` を書き足すだけなので、[`VpDb`] は **1 型・接続も 1 本**のまま。
 //! 子 module は親の private field を見られるので、各 module は `self.db` を直接使う
@@ -52,13 +49,8 @@ mod board;
 mod lane;
 mod ledger;
 mod node;
-mod process;
 mod repos;
 mod schema;
-mod service_status;
-
-// LIVE SELECT の Action enum を caller に露出 (downstream が surrealdb 直接依存しなくて済むように)
-pub use surrealdb::types::Action;
 
 /// SurrealDB の名前空間
 const NS: &str = "vp";

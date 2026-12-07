@@ -1,9 +1,5 @@
 //! `vp auth` subcommand — Creo ID 認証 (= Phase A2、 vp-cli client integration)
 //!
-//! ## A2a (= dogfood 9): `vp auth me` skeleton
-//!
-//! 既存 credential を読んで nexus `/v1/auth/me` に Bearer 付き talk する path。
-//!
 //! ## A2b (= dogfood 10): `vp auth login` (= loopback OAuth Native App + PKCE) + refresh
 //!
 //! - RFC 8252 (= OAuth 2.0 for Native Apps) 準拠の loopback IP pattern
@@ -16,7 +12,6 @@
 //! - default browser を `webbrowser` crate で spawn、 authorize URL を開く
 //! - IdP redirect を loopback listener で 1 connection 受信、 GET line 自前 parse
 //! - token endpoint に form-urlencoded POST、 access/refresh token を保存
-//! - `vp auth me` は 401 検出時に refresh_token あれば auto-refresh、 失敗で re-login message
 
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -125,9 +120,6 @@ impl AuthTarget {
 /// `vp auth` subcommand 一覧。 A2c/d で AuthCommands を更に拡張予定 (= Logout 追加)。
 #[derive(Subcommand, Debug)]
 pub enum AuthCommands {
-    /// 現在 login しているユーザー情報を表示 (= nexus /v1/auth/me を叩く)
-    Me,
-
     /// Creo ID で login (= loopback OAuth Native App + PKCE flow)
     Login {
         /// browser を spawn せず authorize URL を print のみ (= headless / debug 用)
@@ -139,7 +131,7 @@ pub enum AuthCommands {
         target: AuthTarget,
     },
 
-    /// 認証情報を削除して logout (= nexus に best-effort 通知後 local credentials 削除)
+    /// 認証情報を削除して logout（local credentials を消すだけ。network を叩かない）
     Logout {
         /// 宛先を指定するとその token だけ捨てる。省略時は**全部**捨てる（= 完全 logout）
         #[arg(long = "for", value_enum)]
@@ -413,11 +405,6 @@ pub fn delete_credentials() -> Result<()> {
     }
 }
 
-/// nexus base URL — env `VP_NEXUS_URL` > default `http://127.0.0.1:9200`。
-fn nexus_url() -> String {
-    std::env::var("VP_NEXUS_URL").unwrap_or_else(|_| "http://127.0.0.1:9200".to_string())
-}
-
 /// PKCE pair 生成 — `(verifier, challenge)`。 RFC 7636 S256 method。
 fn pkce_pair() -> (String, String) {
     let chars = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
@@ -673,9 +660,8 @@ fn unrefreshable_state(creds: Credentials) -> CredentialState {
 /// `vp auth <subcommand>` のエントリ — main.rs から呼ばれる dispatch。
 pub async fn execute(cmd: AuthCommands) -> Result<()> {
     match cmd {
-        AuthCommands::Me => me().await,
         AuthCommands::Login { no_browser, target } => login(no_browser, target).await,
-        AuthCommands::Logout { target } => logout(target).await,
+        AuthCommands::Logout { target } => logout(target),
         AuthCommands::Status => status(),
     }
 }
@@ -717,74 +703,24 @@ fn status() -> Result<()> {
     Ok(())
 }
 
-/// `vp auth logout` — credentials を削除 + nexus に best-effort 通知。
-///
-/// ## flow
+/// `vp auth logout` — local credentials を削除する。**network を叩かない**。
 ///
 /// 1. credentials 不在なら "already logged out" + 終了
-/// 2. nexus `/v1/auth/logout` に POST (= best-effort、 failure は warn のみ)
-/// 3. `delete_credentials()` で local 削除 (= 必ず実行、 nexus call 結果に関わらず)
-/// 4. "Logged out" message
-///
-/// ## 設計 — best-effort nexus call
-///
-/// nexus が落ちている / network 断 でも local credentials は確実に削除。
-/// 「logout したつもりが token が残る」 の方が UX 最悪。 nexus side は idempotent
-/// stub (= A1d で実装済)、 重複 call も OK。
-async fn logout(target: Option<AuthTarget>) -> Result<()> {
+/// 2. 宛先指定があり、その席に token が無ければ "already logged out for …" + 終了
+/// 3. 宛先指定ならその席だけ、省略なら全部を local から削除
+fn logout(target: Option<AuthTarget>) -> Result<()> {
     let mut store = read_store()?;
     if store.is_empty() {
         println!("already logged out (= no credentials to delete)");
         return Ok(());
     }
-    // nexus への notify には**どれか 1 本**の token があればよい（identity は共通）。
-    // 宛先指定があればその席の token を、無ければ hub → 先頭の順で拾う。
-    let creds = match target {
-        Some(t) => match store.get(&t.audience()) {
-            Some(c) => c.clone(),
-            None => {
-                println!("already logged out for {} (= no token)", t.label());
-                return Ok(());
-            }
-        },
-        None => store
-            .get(DEFAULT_AUDIENCE)
-            .or_else(|| store.by_audience.values().next())
-            .cloned()
-            .expect("store が空でないので必ず 1 本ある"),
-    };
-
-    // nexus に best-effort で notify (= 失敗しても warn のみで続行)
-    let url = format!("{}/v1/auth/logout", nexus_url());
-    let result = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .ok()
-        .map(|client| async move {
-            client
-                .post(&url)
-                .header("authorization", format!("Bearer {}", creds.access_token))
-                .send()
-                .await
-        });
-    if let Some(fut) = result {
-        match fut.await {
-            Ok(resp) if resp.status().is_success() => {
-                // nexus が ack、 何も print しない (= 静かに成功)
-            }
-            Ok(resp) => {
-                eprintln!(
-                    "warning: nexus logout returned {} (= continuing local logout)",
-                    resp.status()
-                );
-            }
-            Err(e) => {
-                eprintln!("warning: nexus logout call failed: {e} (= continuing local logout)");
-            }
-        }
+    if let Some(t) = target
+        && store.get(&t.audience()).is_none()
+    {
+        println!("already logged out for {} (= no token)", t.label());
+        return Ok(());
     }
 
-    // local 削除は必ず実行
     let path = credentials_path()?;
     match target {
         // 宛先指定 = その席だけ捨てる（hub を残して creo だけ切る等）。
@@ -885,83 +821,6 @@ async fn login(no_browser: bool, target: AuthTarget) -> Result<()> {
     Ok(())
 }
 
-/// access_token を Bearer で nexus `/v1/auth/me` に投げる内部 helper。
-/// 401 は `Ok(None)`、 成功は `Ok(Some(body))`、 他失敗は `Err`。
-async fn try_me(access_token: &str) -> Result<Option<serde_json::Value>> {
-    let url = format!("{}/v1/auth/me", nexus_url());
-    let resp = reqwest::Client::new()
-        .get(&url)
-        .header("authorization", format!("Bearer {access_token}"))
-        .send()
-        .await
-        .with_context(|| format!("failed to call {url}"))?;
-    let status = resp.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Ok(None);
-    }
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("nexus returned {status}: {body}");
-    }
-    let body: serde_json::Value = resp
-        .json()
-        .await
-        .context("failed to parse /v1/auth/me JSON response")?;
-    Ok(Some(body))
-}
-
-fn print_me(body: &serde_json::Value) {
-    println!("sub: {}", body["sub"].as_str().unwrap_or("<unknown>"));
-    if let Some(scope) = body["scope"].as_str() {
-        println!("scope: {scope}");
-    }
-}
-
-/// `vp auth me` — refresh-aware。 401 検出 → refresh 試行 → 失敗で re-login message。
-async fn me() -> Result<()> {
-    // nexus の /v1/auth/me は identity を返すだけなので、宛先は hub の席を使う
-    // （identity は audience を跨いで同じ。宛先ごとの状態は `vp auth status`）。
-    let creds = match read_credentials_for(DEFAULT_AUDIENCE)? {
-        Some(c) => c,
-        None => {
-            eprintln!("error: not logged in (= ~/.vp/credentials.json なし)");
-            eprintln!("       run `vp auth login` first");
-            std::process::exit(1);
-        }
-    };
-
-    // 1 回目 try
-    if let Some(body) = try_me(&creds.access_token).await? {
-        print_me(&body);
-        return Ok(());
-    }
-
-    // 401: refresh_token あれば auto-refresh 試行
-    if let Some(refresh) = &creds.refresh_token {
-        // OidcConfig は refresh のために必要 (= unset なら fallthrough)
-        if let Ok(config) = OidcConfig::from_env() {
-            match refresh_tokens(&config, refresh).await {
-                Ok(new_tokens) => {
-                    let new_creds = new_tokens.into_credentials();
-                    save_credentials_for(DEFAULT_AUDIENCE, &new_creds)?;
-                    if let Some(body) = try_me(&new_creds.access_token).await? {
-                        print_me(&body);
-                        return Ok(());
-                    }
-                    // refresh で取った token もダメ (= rare、 IdP 側の問題)
-                }
-                Err(e) => {
-                    eprintln!("warning: refresh failed: {e}");
-                }
-            }
-        }
-    }
-
-    eprintln!("error: token invalid or expired");
-    eprintln!("       run `vp auth login` again");
-    std::process::exit(1);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1057,7 +916,7 @@ mod tests {
         }
     }
 
-    /// process-global な env var (`VP_CREDENTIALS_PATH` / `VP_NEXUS_URL` / `VP_OIDC_*`) を
+    /// process-global な env var (`VP_CREDENTIALS_PATH` / `VP_OIDC_*`) を
     /// 触る test を直列化する共有ロック。 parallel runner だと別 test の `set_var`/`remove_var`
     /// が割り込み、 save→read 間で値が変わって flake する (= dogfood 4/9/10/11 N4 trap の真因。
     /// 各 test は phase 統合で intra-test race を消していたが inter-test race が残っていた)。
@@ -1166,25 +1025,6 @@ mod tests {
                 "getpwuid フォールバックも無い環境では解決不可で旧新一致",
             ),
         }
-    }
-
-    #[test]
-    fn nexus_url_env_resolution() {
-        let _g = env_guard();
-        unsafe {
-            std::env::remove_var("VP_NEXUS_URL");
-        }
-        assert_eq!(nexus_url(), "http://127.0.0.1:9200");
-
-        unsafe {
-            std::env::set_var("VP_NEXUS_URL", "https://nexus.example.test");
-        }
-        assert_eq!(nexus_url(), "https://nexus.example.test");
-
-        unsafe {
-            std::env::remove_var("VP_NEXUS_URL");
-        }
-        assert_eq!(nexus_url(), "http://127.0.0.1:9200");
     }
 
     // === A2b tests (= dogfood 10 で追加) ===

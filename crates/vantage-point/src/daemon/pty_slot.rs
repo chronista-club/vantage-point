@@ -509,7 +509,9 @@ impl PtySlot {
         Ok((s.cols, s.rows))
     }
 
-    /// 出力ストリームを購読（broadcast receiver）
+    /// 出力ストリームを購読（broadcast receiver）。本番の attach は replay 付きの
+    /// [`Self::attach_output`]。これは test 用（`LanePool::subscribe_output` 経由）。
+    #[cfg(test)]
     pub fn subscribe_output(&self) -> broadcast::Receiver<Vec<u8>> {
         self.output_tx.subscribe()
     }
