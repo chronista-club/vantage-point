@@ -359,8 +359,9 @@ impl DaemonControl {
 /// MIDI status carries `error` as service state, rather than an RPC error frame.
 /// Keep this exception scoped to the MIDI method and its complete status envelope.
 ///
-/// ⚠️ `enabled` は判定に使わない — 全体スイッチ撤去（2026-12-07）後の daemon は返さない。
-/// 旧 daemon は返すが、`connected` / `snapshot` が揃っていれば状態応答として同じに扱える。
+/// ⚠️ `enabled` は判定に使わない — 全体スイッチは撤去済み（2026-12-07）。現行 daemon は旧 vp-app
+/// 互換の定数 `true` を返しているだけで、将来は省く可能性がある。`connected` / `snapshot` が
+/// 揃っていれば、`enabled` の有無に関わらず状態応答として扱う。
 fn control_response_error(channel: &str, method: &str, resp: &serde_json::Value) -> Option<String> {
     if channel == "daemon-control"
         && method == "devices/midi-use"
@@ -420,7 +421,7 @@ mod tests {
             serde_json::Value::Null,
             serde_json::json!("service disconnected"),
         ] {
-            // 現行 daemon の形（全体スイッチ撤去後 = `enabled` 無し）と、旧 daemon の形（`enabled` 付き）
+            // `enabled` を省いた応答（将来の daemon）と、`enabled` 付きの応答（現行の互換定数 / 旧 daemon）
             for status in [
                 serde_json::json!({"connected": false, "snapshot": null, "error": error}),
                 serde_json::json!({

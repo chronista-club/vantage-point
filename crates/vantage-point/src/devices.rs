@@ -2693,7 +2693,6 @@ mod tests {
         );
     }
 
-    /// `devices.gears` は要約が変わった時だけ配る。lnx を失ったら空で配り直す（badge を消す）。
     /// 旧 vp-app（全体スイッチ撤去前）は `devices/midi-use` の状態応答に boolean の `enabled` を
     /// 要求し、無いと正常応答を RPC エラーとして捨てる。daemon だけ先に更新された時に Devices が
     /// 止まらないよう、互換のため常に `true` を返す（新 vp-app は `false` 以外を読まない）。
@@ -2706,6 +2705,7 @@ mod tests {
         assert!(status["snapshot"].is_null());
     }
 
+    /// `devices.gears` は要約が変わった時だけ配る。lnx を失ったら空で配り直す（badge を消す）。
     #[tokio::test]
     async fn gears_event_is_published_on_change_only() {
         let bus = Arc::new(EventBus::new());

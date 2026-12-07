@@ -82,17 +82,6 @@ input listener は、通知が届くまでの数百 ms を吸う短い開き直�
 
 ## Status log
 
-### 2026-10-22 — Midistage snapshot と入力 registry の同期
-
-起票: `mem_1CgGt6gxJkCAeRMGg9LKRH`。daemon 起動時に機材が無く、後から接続すると、
-Midistage の使用権が active でも VP の registry が空のままで入力監視が始まらなかった。
-`vp midi off` → `on` の再列挙で復旧することを実機で確認した。
-
-active な自 session の `native_ports` から registry のポート情報も同期する。
-消えたポートは登録から外し、新しいポートは入力監視を開始する。同じ snapshot は二重接続しない。
-旧 lease の接続を abort/join してから新接続を許可する順序と、MIDI OFF の取得禁止は維持する。
-Swift agent の報告や定期的な物理ポート列挙を、後付け機材の入力開始の必須条件にしない。
-
 ### 2026-12-07 — lnx 一本化（全体スイッチ・生ポート列挙・Swift agent の撤去）
 
 action `mem_1ChnDmHuqsCuaud9ZHaie9`。Devices に出ていた「譲渡中」は VP 独自の全体スイッチ
@@ -108,6 +97,23 @@ action `mem_1ChnDmHuqsCuaud9ZHaie9`。Devices に出ていた「譲渡中」は 
   遅れて届いた登録は lease 無しとして弾かれる
 - ROTO の lease 喪失・切断時の `vp:midi-unavailable`（押しっぱなし解除）は port 単位の
   `device_connected(held=false)` / `device_disconnected` のまま変えていない
+- 版ズレ: 新 daemon は `devices/midi-use` に互換定数 `enabled: true` を返す（旧 vp-app が状態応答を
+  エラー扱いにしないため）。旧 vp-app の「MIDI を停止する」は撤去済みの `devices/midi` を呼んでエラーになるだけで
+  害は無い。新 vp-app ＋ 旧 daemon で旧スイッチが OFF なら、Devices は切替を出さず daemon の再起動を案内する
+- 検証: Rust の単体テスト（gear 要約・`devices.gears` の変化時だけの配信・終了時の解放・互換定数・
+  状態応答の判定）と WebView テスト（mount 導線・badge・全体スイッチ無し・旧 daemon の案内）。
+  実機（lnx 接続下の badge 表示・ROTO の lease 喪失時の押しっぱなし解除）は確認待ち
+
+### 2026-10-22 — Midistage snapshot と入力 registry の同期
+
+起票: `mem_1CgGt6gxJkCAeRMGg9LKRH`。daemon 起動時に機材が無く、後から接続すると、
+Midistage の使用権が active でも VP の registry が空のままで入力監視が始まらなかった。
+`vp midi off` → `on` の再列挙で復旧することを実機で確認した。
+
+active な自 session の `native_ports` から registry のポート情報も同期する。
+消えたポートは登録から外し、新しいポートは入力監視を開始する。同じ snapshot は二重接続しない。
+旧 lease の接続を abort/join してから新接続を許可する順序と、MIDI OFF の取得禁止は維持する。
+Swift agent の報告や定期的な物理ポート列挙を、後付け機材の入力開始の必須条件にしない。
 
 再現テストは空 registry への初回接続、同じ snapshot の再送、切断と再接続、他 session の
 lease、サービス切断を扱う。修正前は初回接続で登録数が 0 のまま失敗し、修正後は通過した。
