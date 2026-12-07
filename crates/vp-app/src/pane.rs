@@ -214,6 +214,11 @@ pub struct ActivitySnapshot {
     /// （`AppEvent::UpdateFlowPhase`）で、「更新する」ボタンを「更新中…」表示に切り替える。
     #[serde(default)]
     pub update_applying: bool,
+    /// ログイン待ち（browser の callback 待ち）の宛先（`"hub"` | `"creo"`、待っていなければ None）。
+    /// `update_applying` と同じく health 由来ではない GUI local 状態
+    /// （`AppEvent::AuthFlowPhase`）で、Login ボタンを「キャンセル」表示に切り替える。
+    #[serde(default)]
+    pub auth_in_flight: Option<String>,
     /// ACTIONS（doc 57 Phase 3）— daemon が creo-memories から 30s poll で温めた一覧。
     /// sidebar 下部の ACTIONS 区画に出る。repo mode / 未取得 / 旧 daemon は空。
     #[serde(default)]

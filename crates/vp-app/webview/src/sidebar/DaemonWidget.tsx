@@ -113,6 +113,10 @@ export function useActivity() {
 	// 適用フロー実行中 (AppEvent::UpdateFlowPhase 由来の GUI local 状態、health 由来ではない)。
 	const updateApplying = () => a().update_applying;
 	const latestVersion = () => a().latest_version ?? undefined;
+	// ログイン待ち（browser の callback 待ち）の宛先。GUI local 状態（AppEvent::AuthFlowPhase）。
+	// 待っている間は Login ボタンを「キャンセル」にする — browser を閉じても押し直せるように
+	// （2026-12-07 mako 報告「ブラウザを閉じるとボタンが反応しなくなる」）。
+	const authInFlight = () => a().auth_in_flight ?? null;
 
 	return {
 		a,
@@ -134,7 +138,23 @@ export function useActivity() {
 		updateAvailable,
 		updateApplying,
 		latestVersion,
+		authInFlight,
 	};
+}
+
+/**
+ * 認証ボタン 1 個が送る IPC を決める（純関数 — sidebar と設定画面で同じ規則を使う）。
+ *
+ * - その宛先がログイン待ちなら **キャンセル**（待てる席は 1 つなので宛先は付けない）
+ * - 認証済みならログアウト、それ以外はログイン（別宛先の待機中に押した場合は Rust 側が張り替える）
+ */
+export function authAction(
+	inFlight: string | null,
+	target: "hub" | "creo",
+	valid: boolean,
+): { t: "auth:cancel" } | { t: "auth:logout" | "auth:login"; target: "hub" | "creo" } {
+	if (inFlight === target) return { t: "auth:cancel" };
+	return valid ? { t: "auth:logout", target } : { t: "auth:login", target };
 }
 
 /**
@@ -161,21 +181,20 @@ export function CreoIdRow() {
 				<button
 					type="button"
 					class="vp-hub-auth-btn"
+					data-auth-target="creo"
 					title={
-						v.creoValid()
-							? "creo-memories の認証を解除する（ACTIONS の同期が止まる）"
-							: "creo-memories にログインする（Creo ID の session があれば素通りする）"
+						v.authInFlight() === "creo"
+							? "ブラウザで認証待ち中 — クリックでキャンセル"
+							: v.creoValid()
+								? "creo-memories の認証を解除する（ACTIONS の同期が止まる）"
+								: "creo-memories にログインする（Creo ID の session があれば素通りする）"
 					}
 					onClick={(e) => {
 						e.stopPropagation();
-						sendIpc(
-							v.creoValid()
-								? { t: "auth:logout", target: "creo" }
-								: { t: "auth:login", target: "creo" },
-						);
+						sendIpc(authAction(v.authInFlight(), "creo", v.creoValid()));
 					}}
 				>
-					{v.creoValid() ? "creo ✓" : "creo"}
+					{v.authInFlight() === "creo" ? "待機中… ×" : v.creoValid() ? "creo ✓" : "creo"}
 				</button>
 			</div>
 		</Show>
@@ -282,21 +301,20 @@ export function MachineStrip() {
 					<button
 						type="button"
 						class="vp-hub-auth-btn"
+						data-auth-target="hub"
 						title={
-							v.hubCredentialed()
-								? "Creo ID からログアウトする（hub 接続は匿名に落ちる）"
-								: "Creo ID にログインする（browser で認証 → hub 接続に即反映）"
+							v.authInFlight() === "hub"
+								? "ブラウザで認証待ち中 — クリックでキャンセル"
+								: v.hubCredentialed()
+									? "Creo ID からログアウトする（hub 接続は匿名に落ちる）"
+									: "Creo ID にログインする（browser で認証 → hub 接続に即反映）"
 						}
 						onClick={(e) => {
 							e.stopPropagation();
-							if (v.hubCredentialed()) {
-								sendIpc({ t: "auth:logout", target: "hub" });
-							} else {
-								sendIpc({ t: "auth:login", target: "hub" });
-							}
+							sendIpc(authAction(v.authInFlight(), "hub", v.hubCredentialed()));
 						}}
 					>
-						{v.hubCredentialed() ? "Logout" : "Login"}
+						{v.authInFlight() === "hub" ? "Cancel" : v.hubCredentialed() ? "Logout" : "Login"}
 					</button>
 				</div>
 				<Show when={v.hubConnected() && v.hubDaemons().length > 0}>

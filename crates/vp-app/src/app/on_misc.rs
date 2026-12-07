@@ -388,6 +388,7 @@ pub(super) fn activity_update(ui: &mut UiState, boot: &Boot, snap: crate::pane::
     ui.sidebar_state.activity = snap;
     // 適用中フラグは GUI local（health 由来ではない）ので poll 上書きから守る。
     ui.sidebar_state.activity.update_applying = ui.update_applying;
+    ui.sidebar_state.activity.auth_in_flight = ui.auth_in_flight.as_ref().map(|f| f.target.clone());
     push_sidebar_state(&boot.webview, &ui.sidebar_state);
 }
 

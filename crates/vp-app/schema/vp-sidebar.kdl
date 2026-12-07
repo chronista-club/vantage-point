@@ -142,6 +142,10 @@ protocol "sidebar" version="1.0.0" {
         request "auth:logout" {
             field "target" type="string" optional=#true
         }
+        // ログイン待ち（browser の callback 待ち）のキャンセル。待機中の `vp auth login` を
+        // kill → 回収して callback port（既定 32800）を空ける。宛先は持たない — 待てる席は 1 つだけ
+        // (flows/auth.rs の LoginRegistry)。待機中かは `ActivitySnapshot.auth_in_flight` で見える。
+        request "auth:cancel" {}
         // ── 設定ページ（doc 59 P1）─────────────────────────────────────────
         // 設定 overlay の現在値 fetch。応答は `settings:result`（WirePanel の
         // `wire:fetch` と同じ流儀 — 開いた時に取りに行き、常時 push はしない）。

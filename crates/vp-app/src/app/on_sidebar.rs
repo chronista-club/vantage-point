@@ -90,6 +90,12 @@ pub(super) fn update_flow_phase(ui: &mut UiState, boot: &Boot, applying: bool) {
     push_sidebar_state(&boot.webview, &ui.sidebar_state);
 }
 
+pub(super) fn auth_flow_phase(ui: &mut UiState, boot: &Boot, phase: crate::flows::auth::AuthPhase) {
+    ui.auth_in_flight = crate::flows::auth::apply_auth_phase(ui.auth_in_flight.take(), phase);
+    ui.sidebar_state.activity.auth_in_flight = ui.auth_in_flight.as_ref().map(|f| f.target.clone());
+    push_sidebar_state(&boot.webview, &ui.sidebar_state);
+}
+
 pub(super) fn settings_repo_root_picked(ui: &mut UiState, boot: &Boot, path: Option<String>) {
     // キャンセル (None) は**書かない**（既存値を保持）。ただし overlay の表示は
     // 現実に合わせたいので、選ばれた / 選ばれなかったに関わらず確定値を返す。
@@ -845,19 +851,37 @@ pub(super) fn sidebar_ipc(
     if let Some(payload) = outcome.actions_persist_request {
         let _ = boot.actions_persist_tx.send(Some(payload));
     }
+    // ログイン待ちのキャンセル。kill した子の回収を待つので blocking pool で。
+    // 終了の phase は世代付きで流す（監視ループ側も同じ通知を流すが、当て方が冪等）。
+    if outcome.auth_cancel_request {
+        let phase_proxy = proxy.clone();
+        boot.rt_handle.spawn_blocking(move || {
+            crate::flows::auth::cancel_login_blocking(|phase| {
+                let _ = phase_proxy.send_event(AppEvent::AuthFlowPhase(phase));
+            });
+        });
+    }
     if outcome.auth_login_request.is_some() || outcome.auth_logout_request.is_some() {
         let login_target = outcome.auth_login_request.clone();
         let logout_target = outcome.auth_logout_request.clone();
         let conn = boot.daemon_conn.clone();
         let rt = boot.rt_handle.clone();
+        let phase_proxy = proxy.clone();
+        let activity_proxy = proxy.clone();
         boot.rt_handle.spawn(async move {
-            let flow = rt.spawn_blocking(move || match login_target {
-                Some(t) => crate::flows::auth::run_login_blocking(&t),
-                None => crate::flows::auth::run_logout_blocking(
-                    logout_target.as_deref().unwrap_or(""),
-                ),
+            let flow = rt.spawn_blocking(move || {
+                let on_phase = |phase| {
+                    let _ = phase_proxy.send_event(AppEvent::AuthFlowPhase(phase));
+                };
+                match login_target {
+                    Some(t) => crate::flows::auth::run_login_blocking(&t, on_phase),
+                    None => crate::flows::auth::run_logout_blocking(
+                        logout_target.as_deref().unwrap_or(""),
+                        on_phase,
+                    ),
+                }
             });
-            // false = キャンセル / 失敗 / 二重起動 → credentials 不変なので反映不要。
+            // false = キャンセル / 失敗 / 連打 → credentials 不変なので反映不要。
             if !matches!(flow.await, Ok(true)) {
                 return;
             }
@@ -875,6 +899,9 @@ pub(super) fn sidebar_ipc(
                     e
                 ),
             }
+            // 5s 周期の health poll を待たずに、Hub / Creo ID 行の状態（`auth_targets`）を
+            // 引き直して出す — 「キャンセル」表示が消えた直後に「ログイン」へ一瞬戻るのを避ける。
+            crate::daemon::pollers::push_activity_now(&activity_proxy, &conn).await;
         });
     }
 }

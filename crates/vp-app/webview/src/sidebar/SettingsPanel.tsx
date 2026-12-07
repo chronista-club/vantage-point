@@ -24,7 +24,13 @@ import { Portal } from "@solidjs/web";
 import { sidebar } from "./store";
 import { CreoIcon } from "@chronista-club/creo-ui-icons-web";
 import { sendIpc } from "./ipc";
-import { useActivity } from "./DaemonWidget";
+import { authAction, useActivity } from "./DaemonWidget";
+
+/** 設定画面の認証ボタンの文言（待機中 = キャンセル / 認証済み = ログアウト / 他 = ログイン）。 */
+function authButtonLabel(inFlight: string | null, target: "hub" | "creo", valid: boolean): string {
+	if (inFlight === target) return "キャンセル";
+	return valid ? "ログアウト" : "ログイン";
+}
 import type { UpdateCheckResult } from "../generated/SidebarIpc";
 import {
 	currentRoute,
@@ -347,38 +353,32 @@ export function SettingsPanel() {
 							<div class="vp-settings-row" data-setting="hub">
 								<span class="vp-settings-label">hub</span>
 								<div class="vp-settings-inputrow">
-									<span class="vp-settings-status">{v.authState("hub")}</span>
+									<span class="vp-settings-status">
+										{v.authInFlight() === "hub" ? "ブラウザ待機中…" : v.authState("hub")}
+									</span>
 									<button
 										type="button"
 										class="vp-settings-btn"
 										onClick={() =>
-											sendIpc(
-												v.authState("hub") === "valid"
-													? { t: "auth:logout", target: "hub" }
-													: { t: "auth:login", target: "hub" },
-											)
+											sendIpc(authAction(v.authInFlight(), "hub", v.authState("hub") === "valid"))
 										}
 									>
-										{v.authState("hub") === "valid" ? "ログアウト" : "ログイン"}
+										{authButtonLabel(v.authInFlight(), "hub", v.authState("hub") === "valid")}
 									</button>
 								</div>
 							</div>
 							<div class="vp-settings-row" data-setting="creo-id">
 								<span class="vp-settings-label">Creo ID</span>
 								<div class="vp-settings-inputrow">
-									<span class="vp-settings-status">{v.authState("creo")}</span>
+									<span class="vp-settings-status">
+										{v.authInFlight() === "creo" ? "ブラウザ待機中…" : v.authState("creo")}
+									</span>
 									<button
 										type="button"
 										class="vp-settings-btn"
-										onClick={() =>
-											sendIpc(
-												v.creoValid()
-													? { t: "auth:logout", target: "creo" }
-													: { t: "auth:login", target: "creo" },
-											)
-										}
+										onClick={() => sendIpc(authAction(v.authInFlight(), "creo", v.creoValid()))}
 									>
-										{v.creoValid() ? "ログアウト" : "ログイン"}
+										{authButtonLabel(v.authInFlight(), "creo", v.creoValid())}
 									</button>
 								</div>
 							</div>

@@ -33,6 +33,10 @@ pub(super) struct UiState {
     /// in-app update: 適用フロー実行中フラグ（GUI local）。ActivitySnapshot は health poll で
     /// 定期上書きされるため、event loop 側で保持して毎回 snapshot に再適用する。
     pub(super) update_applying: bool,
+    /// ログイン待ちの宛先と世代（GUI local）。`update_applying` と同じく poll 上書きから守り、
+    /// 世代は古い試行の終了通知で新しい試行の表示を消さないために持つ
+    /// （`flows::auth::apply_auth_phase`）。
+    pub(super) auth_in_flight: Option<crate::flows::auth::AuthInFlight>,
     /// R sidebar の debug log tail の世代カウンタ（sidebar view modes、2026-08-01）。
     /// watch / unwatch のたびに進め、旧世代の tail thread は次の poll で自然に退場する
     /// （= 最後の watch が勝つ単一 tail。join も channel 後始末も不要 — debug_log.rs 参照）。
@@ -154,6 +158,7 @@ impl UiState {
             persist,
             sidebar_state,
             update_applying: false,
+            auth_in_flight: None,
             debuglog_watch_gen: Arc::new(AtomicU64::new(0)),
             board_snapshots: HashMap::new(),
             dev_mode: initial_dev_mode,

@@ -32,6 +32,7 @@ export function emptyState(): SidebarState {
 			idle_timeout_minutes: 0n,
 			update_available: false,
 			update_applying: false,
+			auth_in_flight: null,
 			// ACTIONS は `actions-panel/store.ts` の signal が持つ。ここは Rust mirror の
 			// 空値で、`actions_rev: 0` = 未取得 = **取り込まない**印（doc 57 Phase 3）。
 			actions: [],

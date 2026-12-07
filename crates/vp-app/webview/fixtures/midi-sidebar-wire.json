@@ -22,6 +22,7 @@
       "repo_count": 0,
       "running_repo_count": 0,
       "update_applying": false,
+      "auth_in_flight": null,
       "update_available": false
     },
     "awaiting_input": {},
@@ -79,6 +80,7 @@
       "repo_count": 0,
       "running_repo_count": 0,
       "update_applying": false,
+      "auth_in_flight": null,
       "update_available": false
     },
     "awaiting_input": {},
@@ -135,6 +137,7 @@
       "repo_count": 0,
       "running_repo_count": 0,
       "update_applying": false,
+      "auth_in_flight": null,
       "update_available": false
     },
     "awaiting_input": {},

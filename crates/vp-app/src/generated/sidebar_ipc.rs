@@ -135,6 +135,9 @@ pub struct AuthLogout {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthCancel;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SettingsFetch;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -308,6 +311,8 @@ pub enum IpcEnvelope {
     AuthLogin(AuthLogin),
     #[serde(rename = "auth:logout")]
     AuthLogout(AuthLogout),
+    #[serde(rename = "auth:cancel")]
+    AuthCancel,
     #[serde(rename = "settings:fetch")]
     SettingsFetch,
     #[serde(rename = "settings:save")]
