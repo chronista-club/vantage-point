@@ -875,7 +875,7 @@ pub(super) fn sidebar_ipc(
     // 終了の phase は世代付きで流す（監視ループ側も同じ通知を流すが、当て方が冪等）。
     if outcome.auth_cancel_request {
         let ticket = crate::flows::auth::next_ticket();
-        let phase_proxy = proxy.clone();
+        let phase_proxy = boot.app_proxy.clone();
         boot.rt_handle.spawn_blocking(move || {
             crate::flows::auth::cancel_login_blocking(ticket, |phase| {
                 let _ = phase_proxy.send_event(AppEvent::AuthFlowPhase(phase));
@@ -888,8 +888,9 @@ pub(super) fn sidebar_ipc(
         let logout_target = outcome.auth_logout_request.clone();
         let conn = boot.daemon_conn.clone();
         let rt = boot.rt_handle.clone();
-        let phase_proxy = proxy.clone();
-        let after_proxy = proxy.clone();
+        // app 宛ての proxy で送る（押した window を閉じても、残った window の表示が解ける）。
+        let phase_proxy = boot.app_proxy.clone();
+        let after_proxy = boot.app_proxy.clone();
         boot.rt_handle.spawn(async move {
             let flow = rt.spawn_blocking(move || {
                 let on_phase = |phase| {
@@ -904,7 +905,6 @@ pub(super) fn sidebar_ipc(
                     None => (
                         crate::flows::auth::run_logout_blocking(
                             logout_target.as_deref().unwrap_or(""),
-                            ticket,
                             on_phase,
                         ),
                         None,

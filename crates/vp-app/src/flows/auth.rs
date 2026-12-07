@@ -84,13 +84,30 @@ pub struct LoginRegistry {
     inner: Mutex<RegistryInner>,
 }
 
+/// 席から外した試行（cancel / 張り替え / logout）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retired {
+    pub generation: u64,
+    /// 外す前に自力で正常終了していた（credentials 保存済み）。この時は**外した側が終了の
+    /// phase を流さない** — 成功を拾う旧試行の監視ループが、反映を push した後に流す
+    /// （[`Retired::end_phase`]）。
+    pub succeeded: bool,
+}
+
+impl Retired {
+    /// 外した側が流すべき終了 phase（成功していた試行は監視ループに任せるので `None`）。
+    pub fn end_phase(self) -> Option<AuthPhase> {
+        (!self.succeeded).then(|| AuthPhase::ended(self.generation))
+    }
+}
+
 /// [`LoginRegistry::start`] の結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartOutcome {
-    /// 新しい試行を起動した。`replaced` = 張り替えで kill した旧試行の世代。
+    /// 新しい試行を起動した。`replaced` = 張り替えで kill した旧試行。
     Started {
         generation: u64,
-        replaced: Option<u64>,
+        replaced: Option<Retired>,
     },
     /// 同じ宛先への [`DEBOUNCE`] 未満の再 click。何もしない。
     Debounced,
@@ -99,7 +116,7 @@ pub enum StartOutcome {
     /// logout の確認ダイアログ表示中。login は始めない。
     Busy,
     /// 子プロセスの spawn に失敗した（旧試行は既に片付いている）。
-    SpawnFailed { replaced: Option<u64> },
+    SpawnFailed { replaced: Option<Retired> },
 }
 
 /// [`LoginRegistry::wait`] の結果。
@@ -201,11 +218,15 @@ fn kill_and_reap(child: &mut Child) -> bool {
 }
 
 /// 席から外した試行を片付ける（kill → 回収）。既に正常終了していたら成功を記録する。
-fn retire(inner: &mut RegistryInner, mut old: ActiveLogin) -> u64 {
-    if kill_and_reap(&mut old.child) {
+fn retire(inner: &mut RegistryInner, mut old: ActiveLogin) -> Retired {
+    let succeeded = kill_and_reap(&mut old.child);
+    if succeeded {
         inner.finished_ok.push(old.generation);
     }
-    old.generation
+    Retired {
+        generation: old.generation,
+        succeeded,
+    }
 }
 
 /// 要求の番号札が、既に適用した要求より古いか（古ければ捨てる）。適用するなら札を進める。
@@ -283,11 +304,24 @@ impl LoginRegistry {
         }
     }
 
-    /// 席の試行を kill → wait して空ける。空けた試行の世代を返す
-    /// （席が空 / 札が古い なら `None`）。
-    pub fn cancel(&self, ticket: u64) -> Option<u64> {
+    /// 席の試行を kill → wait して空ける。空けた試行を返す（席が空 / 札が古い なら `None`）。
+    pub fn cancel(&self, ticket: u64) -> Option<Retired> {
+        self.cancel_inner(Some(ticket))
+    }
+
+    /// logout 用: **札を見ずに**席を空ける。logout は「login 待ちと並べない」排他の約束で、
+    /// 意図の新旧を比べる対象ではない（札で弾くと、実行順が逆転した時に login を生かしたまま
+    /// credentials を消してしまう）。logout の確認ダイアログはモーダルなので、
+    /// 「logout の直後に押した login」を潰す実害は無い。
+    pub fn cancel_for_logout(&self) -> Option<Retired> {
+        self.cancel_inner(None)
+    }
+
+    fn cancel_inner(&self, ticket: Option<u64>) -> Option<Retired> {
         let mut inner = self.lock();
-        if !admit_ticket(&mut inner, ticket) {
+        if let Some(ticket) = ticket
+            && !admit_ticket(&mut inner, ticket)
+        {
             return None;
         }
         let old = inner.active.take()?;
@@ -393,8 +427,13 @@ pub fn run_login_blocking(target: &str, ticket: u64, on_phase: impl Fn(AuthPhase
             replaced,
         } => {
             if let Some(old) = replaced {
-                tracing::info!("auth login: 待機中の旧試行 (gen {old}) を張り替えた");
-                on_phase(AuthPhase::ended(old));
+                tracing::info!(
+                    "auth login: 待機中の旧試行 (gen {}) を張り替えた",
+                    old.generation
+                );
+                if let Some(end) = old.end_phase() {
+                    on_phase(end);
+                }
             }
             generation
         }
@@ -411,8 +450,8 @@ pub fn run_login_blocking(target: &str, ticket: u64, on_phase: impl Fn(AuthPhase
             return None;
         }
         StartOutcome::SpawnFailed { replaced } => {
-            if let Some(old) = replaced {
-                on_phase(AuthPhase::ended(old));
+            if let Some(end) = replaced.and_then(Retired::end_phase) {
+                on_phase(end);
             }
             return None;
         }
@@ -445,13 +484,13 @@ pub fn run_login_blocking(target: &str, ticket: u64, on_phase: impl Fn(AuthPhase
     None
 }
 
-/// `auth:cancel` 本体（blocking — kill した子の回収を待つ）。空けた世代の終了を `on_phase` に流す。
+/// `auth:cancel` 本体（blocking — kill した子の回収を待つ）。空けた試行の終了を `on_phase` に流す。
 ///
-/// 空けた試行が実は既に成功していた場合も、その監視ループが `Some(generation)` を返して
-/// caller が反映する（[`LoginRegistry::wait`]）。ここが流す終了と二重になるが、当て方は冪等。
+/// 空けた試行が実は既に成功していた場合は流さない — その監視ループが `Some(generation)` を
+/// 返し、caller が反映を push した後に流す（[`Retired::end_phase`]）。
 pub fn cancel_login_blocking(ticket: u64, on_phase: impl Fn(AuthPhase)) {
-    if let Some(generation) = LOGIN.cancel(ticket) {
-        on_phase(AuthPhase::ended(generation));
+    if let Some(end) = LOGIN.cancel(ticket).and_then(Retired::end_phase) {
+        on_phase(end);
     }
 }
 
@@ -477,7 +516,7 @@ impl Drop for LogoutGuard {
 
 /// Logout フロー本体（blocking）。待機中の login を先に畳む → 確認ダイアログ →
 /// `vp auth logout`。成功 = true。
-pub fn run_logout_blocking(target: &str, ticket: u64, on_phase: impl Fn(AuthPhase)) -> bool {
+pub fn run_logout_blocking(target: &str, on_phase: impl Fn(AuthPhase)) -> bool {
     let Some(_guard) = LogoutGuard::acquire() else {
         tracing::info!("auth logout: 既に確認ダイアログ表示中のため click を無視");
         return false;
@@ -485,7 +524,9 @@ pub fn run_logout_blocking(target: &str, ticket: u64, on_phase: impl Fn(AuthPhas
     // login 待ちと logout を並べない: 待っている間に credentials を消すと、直後に login が
     // 書き戻して「ログアウトしたのに戻っている」になる。ガード取得後なので、ここから
     // ダイアログを閉じるまで新しい login は Busy で弾かれる。
-    cancel_login_blocking(ticket, &on_phase);
+    if let Some(end) = LOGIN.cancel_for_logout().and_then(Retired::end_phase) {
+        on_phase(end);
+    }
     // 宛先ごとに何が起きるかを文面で正直に言い分ける（「全部消える」と「1 つ切れる」は別物）。
     let description = match target {
         "hub" => {
@@ -603,14 +644,14 @@ mod tests {
             panic!("起動できなかった");
         };
         let t = Instant::now();
-        assert_eq!(reg.cancel(2), Some(generation));
+        assert_eq!(reg.cancel(2).map(|r| r.generation), Some(generation));
         // cancel は kill → wait まで済ませて戻る（= `sleep 30` を待たない）
         assert!(t.elapsed() < Duration::from_secs(5));
         assert!(reg.is_idle());
         // 監視ループは外されたことを知って即座に抜ける
         assert_eq!(reg.wait(generation, LOGIN_TIMEOUT), LoginEnd::Superseded);
         // 空の席の cancel は何もしない
-        assert_eq!(reg.cancel(3), None);
+        assert_eq!(reg.cancel(3).map(|r| r.generation), None);
     }
 
     #[cfg(unix)]
@@ -638,7 +679,13 @@ mod tests {
         else {
             panic!("2 本目が起動できなかった: {outcome:?}");
         };
-        assert_eq!(replaced, Some(first));
+        assert_eq!(
+            replaced,
+            Some(Retired {
+                generation: first,
+                succeeded: false
+            })
+        );
         assert!(second > first);
         // 旧試行の監視ループは「外された」で抜け、2 本目の席には触れない
         assert_eq!(watcher.join().unwrap(), LoginEnd::Superseded);
@@ -646,7 +693,7 @@ mod tests {
             !reg.is_idle(),
             "旧試行の後始末が 2 本目の席を空けてはいけない"
         );
-        assert_eq!(reg.cancel(3), Some(second));
+        assert_eq!(reg.cancel(3).map(|r| r.generation), Some(second));
     }
 
     #[cfg(unix)]
@@ -671,7 +718,10 @@ mod tests {
         assert!(matches!(
             outcome,
             StartOutcome::Started {
-                replaced: Some(1),
+                replaced: Some(Retired {
+                    generation: 1,
+                    succeeded: false
+                }),
                 ..
             }
         ));
@@ -698,7 +748,7 @@ mod tests {
         assert_eq!(outcome, StartOutcome::Debounced);
         assert!(!spawned, "連打で子を起動してはいけない");
         // 1 本目は生きたまま
-        assert_eq!(reg.cancel(3), Some(1));
+        assert_eq!(reg.cancel(3).map(|r| r.generation), Some(1));
     }
 
     #[cfg(unix)]
@@ -708,7 +758,7 @@ mod tests {
         // cancel(3) が B の login(2) より先に走っても、B が後から起動してはいけない。
         let reg = LoginRegistry::default();
         reg.start("hub", 1, sleeper);
-        assert_eq!(reg.cancel(3), Some(1));
+        assert_eq!(reg.cancel(3).map(|r| r.generation), Some(1));
         let mut spawned = false;
         let outcome = reg.start("creo", 2, || {
             spawned = true;
@@ -718,7 +768,7 @@ mod tests {
         assert!(!spawned && reg.is_idle());
         // 古い札の cancel も、新しい試行を畳まない
         reg.start("hub", 5, sleeper);
-        assert_eq!(reg.cancel(4), None);
+        assert_eq!(reg.cancel(4).map(|r| r.generation), None);
         assert!(!reg.is_idle());
         reg.cancel(6);
     }
@@ -736,7 +786,16 @@ mod tests {
         };
         // 子が確実に終わるまで待つ（wait は呼ばない = 監視ループがまだ拾っていない状態）
         std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(reg.cancel(2), Some(generation));
+        let retired = reg.cancel(2).expect("席に試行がいたはず");
+        assert_eq!(
+            retired,
+            Retired {
+                generation,
+                succeeded: true
+            }
+        );
+        // 外した側は終了 phase を流さない（成功を拾う監視ループが反映の後に流す）
+        assert_eq!(retired.end_phase(), None);
         assert_eq!(reg.wait(generation, LOGIN_TIMEOUT), LoginEnd::Exited(true));
         // 記録は 1 回で取り出される（溜まらない）
         assert!(reg.lock().finished_ok.is_empty());
@@ -747,6 +806,21 @@ mod tests {
         };
         reg.cancel(4);
         assert_eq!(reg.wait(generation, LOGIN_TIMEOUT), LoginEnd::Superseded);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn logout_cancel_ignores_tickets() {
+        // 受けた順: logout(1) → login(2)、実行順: login(2) → logout(1)。logout は札を見ずに
+        // login を畳む（login を生かしたまま credentials を消さない）。
+        let reg = LoginRegistry::default();
+        let StartOutcome::Started { generation, .. } = reg.start("hub", 2, sleeper) else {
+            panic!()
+        };
+        let retired = reg.cancel_for_logout().expect("待機中の login を畳むはず");
+        assert_eq!(retired.generation, generation);
+        assert_eq!(retired.end_phase(), Some(AuthPhase::ended(generation)));
+        assert!(reg.is_idle());
     }
 
     #[cfg(unix)]

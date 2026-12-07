@@ -44,6 +44,11 @@ pub(super) struct AppResources {
     /// ログイン待ちの宛先と世代（app に 1 つ — 待てる席がプロセスに 1 つなのと対。
     /// `flows::auth::LOGIN`）。全 window の sidebar はこの写しを出す（新しく開く window の初期値にも使う）。
     pub(super) auth_in_flight: std::cell::RefCell<Option<crate::flows::auth::AuthInFlight>>,
+    /// window を持たない（app 全体宛ての）proxy。ログイン待ちの phase と、成功後の activity
+    /// 引き直しはこれで送る — 押した window の proxy だと、その window を閉じた時点で
+    /// `Boot::drop` が close して通知が消え、残った window の「待機中」が解けなくなる。
+    /// event loop が window へ振り分ける前に拾って全 window に配る（`app/mod.rs`）。
+    pub(super) app_proxy: EventLoopProxy<AppEvent>,
     /// engine usage meter: 手動 Refresh の要求（値を進めると購読 session が daemon に `refresh` を上げる）。
     usage_refresh_tx: tokio::sync::watch::Sender<u64>,
     pub(super) daemon_conn: SharedDaemonConn,
@@ -188,6 +193,7 @@ pub(super) fn boot() -> anyhow::Result<(EventLoop<RoutedEvent<AppEvent>>, Rc<App
         tray,
         usage: std::cell::RefCell::new(None),
         auth_in_flight: std::cell::RefCell::new(None),
+        app_proxy: EventLoopProxy::new(event_loop.create_proxy(), None),
         usage_refresh_tx,
         daemon_conn,
         rt_handle,
