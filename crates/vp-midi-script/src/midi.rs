@@ -1,8 +1,5 @@
-//! 生 MIDI バイト列 ⇄ 構造化メッセージ変換および出力フレーム（純粋データ / 計算）。
-
 use std::collections::BTreeMap;
 
-/// 構造化 MIDI 入力メッセージの種別。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MidiMsgKind {
     Cc,
@@ -16,7 +13,6 @@ pub enum MidiMsgKind {
 }
 
 impl MidiMsgKind {
-    /// Luau テーブルの `msg.kind` 文字列表現。
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Cc => "cc",
@@ -31,22 +27,15 @@ impl MidiMsgKind {
     }
 }
 
-/// 生 MIDI バイト列から変換した構造化メッセージ。
-///
-/// チャンネルは音楽機材・KORG 表記に合わせて 1-based（`1..=16`）に統一する。
-/// Note On with velocity 0 (`9n kk 00`) は `NoteOff` に正規化する。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MidiMsg {
     pub kind: MidiMsgKind,
-    /// 1-based MIDI チャンネル（`1..=16`）。SysEx は `None`。
     pub channel: Option<u8>,
     pub cc: Option<u8>,
     pub note: Option<u8>,
     pub value: Option<u8>,
     pub velocity: Option<u8>,
-    /// Pitch Bend（`-8192..=8191`）。
     pub bend: Option<i16>,
-    /// SysEx の生バイト列（`0xF0 .. 0xF7` 含む）。
     pub bytes: Option<Vec<u8>>,
 }
 
@@ -64,7 +53,6 @@ impl MidiMsg {
         }
     }
 
-    /// 生 MIDI バイト列を構造化メッセージへ変換する。未対応・不正長・リアルタイムメッセージは `None`。
     pub fn parse(raw: &[u8]) -> Option<Self> {
         let &status = raw.first()?;
         if status == 0xF0 {
@@ -155,19 +143,15 @@ impl MidiMsg {
     }
 }
 
-/// `LedReconciler` が差分比較に使う LED 出力キー（1-based チャンネル）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LedKey {
     Cc { channel: u8, cc: u8 },
     Note { channel: u8, note: u8 },
 }
 
-/// `render_leds(state, out)` が 1 tick で宣言した出力フレーム。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MidiOutFrame {
-    /// 宣言された LED 出力（キー昇順で決定的に送信される）。
     pub leds: BTreeMap<LedKey, [u8; 3]>,
-    /// 即時送出キューに積まれた SysEx 列。
     pub sysex: Vec<Vec<u8>>,
 }
 

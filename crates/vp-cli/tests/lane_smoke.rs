@@ -1,24 +1,9 @@
-//! `vp lane` subcommand の end-to-end smoke test (VP-13 sub-scope B)。
-//!
-//! lane refactor 5 PR で大量変更した CLI 経路の regression net。 read-only / pure CLI
-//! command を覆い、 setup-heavy な `lane new` / `lane fork` (= git clone + remote 要)
-//! は別 PR で integration test 化を検討。
-//!
-//! ## fixture 方針
-//!
-//! - `tempfile::TempDir` で隔離 fixture (= test 並列実行で衝突しない)
-//! - `git init` + initial commit + `.claude/sub-files.kdl` placeholder で最小 sub 環境
-//! - `<repo>/.vp/lanes/<name>/.git/HEAD` を仕込んで `list_subs_for_repo` が拾うかを test
-//! - `assert_cmd` で `Command::cargo_bin("vp")` を current_dir 指定で起動
-
 use assert_cmd::Command;
 use predicates::prelude::*;
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
 
-/// 最小 git repo fixture を作る (= `vp lane` の find_repo_root が拾える状態)。
-/// initial commit を持たないので push 系は失敗するが、 read-only path には十分。
 fn setup_minimal_repo() -> TempDir {
     let tmp = tempfile::tempdir().expect("tempdir 作成失敗");
     let repo_path = tmp.path();
@@ -51,15 +36,11 @@ fn setup_minimal_repo() -> TempDir {
     tmp
 }
 
-/// `<repo>/.vp/lanes/<name>/.git/HEAD` を仕込んで sub として認識される状態にする
-/// (= `list_subs_for_repo` が disk scan で拾う、 actual git clone は不要)。
 fn arm_sub_dir(repo: &Path, name: &str) {
     let sub = repo.join(".vp").join("lanes").join(name);
     fs::create_dir_all(sub.join(".git")).unwrap();
     fs::write(sub.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
 }
-
-// --- top-level CLI ---
 
 #[test]
 fn vp_help_exits_zero() {
@@ -86,11 +67,8 @@ fn vp_lane_help_lists_subcommands() {
         .stdout(predicate::str::contains("cleanup"));
 }
 
-// --- vp lane ls ---
-
 #[test]
 fn vp_lane_ls_in_non_git_dir_exits_zero_silently() {
-    // git repo でない dir では find_repo_root が早期 return、 空出力 + exit 0
     let tmp = tempfile::tempdir().unwrap();
     Command::cargo_bin("vp")
         .unwrap()
@@ -103,7 +81,6 @@ fn vp_lane_ls_in_non_git_dir_exits_zero_silently() {
 
 #[test]
 fn vp_lane_ls_in_empty_repo_exits_zero_silently() {
-    // git repo だが .vp/lanes/ 不在 → 空出力 + exit 0
     let repo = setup_minimal_repo();
     Command::cargo_bin("vp")
         .unwrap()
@@ -116,7 +93,6 @@ fn vp_lane_ls_in_empty_repo_exits_zero_silently() {
 
 #[test]
 fn vp_lane_ls_shows_armed_sub_dir() {
-    // <repo>/.vp/lanes/<name>/ を仕込めば ls に出る
     let repo = setup_minimal_repo();
     arm_sub_dir(repo.path(), "smoke-target");
     Command::cargo_bin("vp")
@@ -127,8 +103,6 @@ fn vp_lane_ls_shows_armed_sub_dir() {
         .success()
         .stdout(predicate::str::contains("smoke-target"));
 }
-
-// --- vp lane path ---
 
 #[test]
 fn vp_lane_path_nonexistent_exits_nonzero() {
@@ -146,8 +120,6 @@ fn vp_lane_path_nonexistent_exits_nonzero() {
 fn vp_lane_path_existing_prints_absolute_path() {
     let repo = setup_minimal_repo();
     arm_sub_dir(repo.path(), "found-sub");
-    // PathBuf::join はパス区切りに OS 既定を使う（Unix: /、Windows: \）。
-    // Windows では結合部が `.vp\lanes\found-sub` となるため期待値を分岐する。
     #[cfg(not(windows))]
     let expected = ".vp/lanes/found-sub";
     #[cfg(windows)]
@@ -160,8 +132,6 @@ fn vp_lane_path_existing_prints_absolute_path() {
         .success()
         .stdout(predicate::str::contains(expected));
 }
-
-// --- vp lane rm ---
 
 #[test]
 fn vp_lane_rm_nonexistent_exits_nonzero() {
@@ -205,8 +175,6 @@ fn vp_lane_rm_all_without_force_errors() {
         .stderr(predicate::str::contains("--force"));
 }
 
-// --- vp lane status ---
-
 #[test]
 fn vp_lane_status_empty_shows_help_hint() {
     let repo = setup_minimal_repo();
@@ -219,12 +187,8 @@ fn vp_lane_status_empty_shows_help_hint() {
         .stderr(predicate::str::contains("パフォーマーはありません"));
 }
 
-// --- vp lane cleanup ---
-
 #[test]
 fn vp_lane_cleanup_dryrun_in_empty_repo() {
-    // --force なしの cleanup は dry-run + 削除候補表示。 .vp/lanes/ 不在なら
-    // 「クリーンアップ対象はありません」 を返す
     let repo = setup_minimal_repo();
     Command::cargo_bin("vp")
         .unwrap()
@@ -236,17 +200,6 @@ fn vp_lane_cleanup_dryrun_in_empty_repo() {
         .stderr(predicate::str::contains("クリーンアップ対象はありません"));
 }
 
-/// 回帰固定（doc 44 P3）: `--force` は worktree だけでなく **共有 `.git` の branch も掃除する**。
-///
-/// P3 の Host 移管で `git branch -d` が **一度も実行されない**状態になっていた。
-/// `remove_sub_workspace` が worktree ディレクトリごと消すため、その後に
-/// `get_branch(&path)` を呼ぶと `git` の cwd が無く `output()` が Err → 常に `None` に落ちる。
-/// 修正は branch 名を `LaneFacts` に削除前から持たせること。
-///
-/// **この e2e が要る理由**: 単体テスト（`branch_cannot_be_read_after_ground_is_removed`）は
-/// 「消えた dir から引けない」という**前提**を固定するだけで、`cleanup_subs` が実際に
-/// facts 側を読んでいることは見ていない。将来また `get_branch(&path)` に戻しても単体は通る。
-/// ここは**壊れた経路そのもの**（cleanup --force → 親 repo の branch 一覧）を直接見る。
 #[test]
 fn vp_lane_cleanup_force_removes_merged_branch_from_shared_git() {
     let repo = setup_minimal_repo();
@@ -259,7 +212,6 @@ fn vp_lane_cleanup_force_removes_merged_branch_from_shared_git() {
             .expect("git 実行");
     };
 
-    // origin を用意（merged 判定は origin/<default> を見るため remote が要る）
     let origin = tempfile::tempdir().unwrap();
     git(&["init", "--quiet", "--bare"], origin.path());
     git(
@@ -269,7 +221,6 @@ fn vp_lane_cleanup_force_removes_merged_branch_from_shared_git() {
     git(&["push", "--quiet", "origin", "main"], root);
     git(&["remote", "set-head", "origin", "main"], root);
 
-    // lane worktree を作り、そこで 1 commit 積む
     let lane_dir = root.join(".vp/lanes/done");
     git(
         &[
@@ -286,7 +237,6 @@ fn vp_lane_cleanup_force_removes_merged_branch_from_shared_git() {
     git(&["add", "."], &lane_dir);
     git(&["commit", "--quiet", "-m", "work"], &lane_dir);
 
-    // main に取り込んで push（= Host が「見送ってよい」と判定する状態）
     git(
         &["merge", "--quiet", "--no-ff", "feat-done", "-m", "m"],
         root,
@@ -333,8 +283,6 @@ fn vp_lane_cleanup_force_removes_merged_branch_from_shared_git() {
     );
 }
 
-// --- name validation ---
-
 #[test]
 fn vp_lane_rm_with_invalid_name_errors() {
     let repo = setup_minimal_repo();
@@ -346,9 +294,6 @@ fn vp_lane_rm_with_invalid_name_errors() {
         .failure();
 }
 
-// --- lane new / fork（branch-step: 既定 branch = wip/<slug>、#1157 follow-up should-2）---
-
-/// `git -C <dir> branch --show-current`
 fn current_branch(dir: &Path) -> String {
     let out = std::process::Command::new("git")
         .args(["branch", "--show-current"])
@@ -360,7 +305,6 @@ fn current_branch(dir: &Path) -> String {
 
 #[test]
 fn vp_lane_new_defaults_to_wip_slug() {
-    // origin 無し → base は local main に落ちる（resolve_start_point の fallback）
     let repo = setup_minimal_repo();
     Command::cargo_bin("vp")
         .unwrap()

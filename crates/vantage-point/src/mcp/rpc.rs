@@ -1,4 +1,3 @@
-//! MCP の接続と stream の寿命を分ける。送信後の回復は次の call にだけ適用する。
 use super::*;
 use unison::{ProtocolClient, UnisonChannel};
 
@@ -6,7 +5,6 @@ pub(super) struct Connection(pub Arc<ProtocolClient>);
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        // ProtocolClient の drop だけでは accept task が接続を保持する。
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let client = self.0.clone();
             runtime.spawn(async move {
@@ -30,7 +28,6 @@ impl Channel {
 
 impl Drop for Channel {
     fn drop(&mut self) {
-        // この call 専用の stream を閉じる。cancel / timeout / handshake 失敗時も解放する。
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let channel = self.channel.clone();
             let connection = self.connection.clone();
@@ -42,7 +39,6 @@ impl Drop for Channel {
     }
 }
 
-// loopback の通常往復より余裕を取り、古い接続の open_ack 待ちを有界にする。
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(1);
 const PREPARE_ATTEMPTS: usize = 2;
 
@@ -60,7 +56,6 @@ impl ConnectionCache {
         request_timeout: Duration,
     ) -> Result<Channel, McpError> {
         for attempt in 0..PREPARE_ATTEMPTS {
-            // connect / open_ack / subscribe の全体を試行ごとの期限に収める。
             let result = tokio::time::timeout(
                 PREPARE_TIMEOUT,
                 self.open(addr, name, repo_path, request_timeout),
@@ -101,7 +96,6 @@ impl ConnectionCache {
             self.connection = Some(connect_quic(addr).await?);
         }
         let connection = self.connection.as_ref().unwrap().clone();
-        // stream は call ごとに新造。open_ack を受けるまで業務 request は送らない。
         let channel = connection.0.open_channel(name).await.map_err(|error| {
             McpError::internal_error(format!("Unison {name} channel error: {error}"), None)
         })?;

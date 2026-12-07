@@ -1,4 +1,3 @@
-//! Closed-pipe regression: mem_1CgDnqNUYT1Z5eWFs9QA1H.
 #![cfg(unix)]
 
 use std::os::unix::process::ExitStatusExt;

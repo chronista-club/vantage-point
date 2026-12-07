@@ -1,4 +1,3 @@
-//! Shared state-zone input and confirmed-content cache. Never opens a device.
 use crate::{
     roto_midi::VP_ROTO_SETUP,
     roto_setup::{Generated, SETUP, generate, pin_addresses},
@@ -14,7 +13,6 @@ pub(super) struct Pins {
     path: PathBuf,
     last_bytes: Option<Vec<u8>>,
     last_good: Option<Generated>,
-    /// 直近の正常な pins の lane address（`roto_surface` が lane と照合する）。`last_good` と同時に更新
     addresses: [Option<String>; 8],
     read_error: bool,
 }
@@ -30,7 +28,6 @@ impl Pins {
         }
     }
 
-    /// 直近の正常な pins の lane address（席順、無い席は None）
     pub fn addresses(&self) -> &[Option<String>; 8] {
         &self.addresses
     }

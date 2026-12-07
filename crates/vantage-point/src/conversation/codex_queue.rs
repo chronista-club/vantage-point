@@ -1,4 +1,3 @@
-//! Native Queue is the sole owner of accepted waiting input. VP only caches a view.
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -70,7 +69,6 @@ pub(super) async fn rpc_until(
     })
 }
 
-/// A cancelled write may leave a partial JSONL record. Never reuse that stream.
 fn retire_broken_writer(inner: &RpcInner) {
     {
         let mut state = inner.state.lock().expect("rpc state lock");
@@ -93,7 +91,6 @@ fn retire_broken_writer(inner: &RpcInner) {
             message: "Codex への書き込みが完了せず接続を終了しました。送信結果は不明です。待機一覧と会話履歴を確認してください。".into(),
         });
     }
-    // No await on stdin: another stalled writer may still own that mutex.
     if let Some(child) = inner.child.lock().expect("child lock").as_mut() {
         let _ = child.start_kill();
     }
@@ -246,7 +243,6 @@ fn input(action: &Value) -> anyhow::Result<Value> {
             .ok_or_else(|| anyhow::anyhow!("画像の形式が不正です"))?
         {
             let media_type = field(image, "media_type")?;
-            // Clipboard data is much larger than IDs/text. Match the composer's 5 MiB limit.
             const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
             let data = image["data"]
                 .as_str()
@@ -276,7 +272,6 @@ fn input(action: &Value) -> anyhow::Result<Value> {
     Ok(super::image_input(text, &images))
 }
 
-/// One refresh worker per host; notifications during pagination invalidate the whole read.
 pub(super) fn refresh(inner: &Arc<RpcInner>) {
     {
         let mut state = inner.state.lock().expect("rpc state lock");

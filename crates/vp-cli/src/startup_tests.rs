@@ -1,6 +1,3 @@
-//! Startup policy regression: mem_1CgDnqNUYT1Z5eWFs9QA1H.
-//! Run only startup configuration in child processes; never dispatch a daemon command.
-
 use super::{Cli, Commands, Parser, configure_process};
 use std::process::{Command, Output};
 

@@ -1,34 +1,8 @@
-//! lane の永続層 — descriptor / lifecycle / presence の 3 table。
-//!
-//! この 3 つは **key が lane の address**（文字列）で揃っているので同居させる。
-//! `db/schema.rs` の起動時 migration が旧形 address を正規化するのも、ちょうどこの 3 table。
-//!
-//! | table | 何を持つか | 出典 |
-//! |---|---|---|
-//! | `lane` | descriptor。repo push の cache ではなく **daemon-canonical な durable truth** | doc 24 §10 Phase 2 |
-//! | `lane_lifecycle` | `provisioning` / `ready` / `dead` の **軽量 WAL**。descriptor と別 table なので repo push に clobber されない | doc 24 §4.6 |
-//! | `active_lane` | repo ごとの注視（presence、Model Q） | doc 24 §4.2（Model Q）/ doc 44 D5（注視） |
-//!
-//! ## 触ってはいけないもの
-//!
-//! - [`VpDb::upsert_lane`] / [`VpDb::upsert_lane_lifecycle`] は **DELETE + CREATE**（UPDATE ではない）。
-//!   旧形 address の行が残っていると WHERE が当たらず重複するので、migration と対で効く
-//! - 列名が table ごとに違う（`lane.address` / `lane_lifecycle.address` / `active_lane.lane_address`）。
-//!   address を持つ列を数えるときは table 名だけの列挙で足りない（doc 44 P2 で実際に漏れた）
-//!
-//! 値側の owner は `repo/lane/`（address / info）、runtime は `repo/lane/pool.rs` 他。
-//! 設計は [doc 62](../../../../docs/design/62-db-module-layout.md)。
-
 use anyhow::Result;
 
 use super::VpDb;
 
 impl VpDb {
-    // =========================================================================
-    // Active lane (presence、 Model Q): repo ごとの選択中 lane を daemon-canonical に
-    // =========================================================================
-
-    /// active lane を upsert (repo_path → lane_address)。
     pub async fn upsert_active_lane(&self, repo_path: &str, lane_address: &str) -> Result<()> {
         self.db
             .query(
@@ -49,9 +23,7 @@ impl VpDb {
         Ok(())
     }
 
-    /// 全 active lane を (repo_path, lane_address) で返す (boot 時の load 用)。
     pub async fn list_active_lanes(&self) -> Result<Vec<(String, String)>> {
-        // list_processes と同じく serde_json::Value で受ける (surrealdb の SurrealValue 制約回避)。
         let mut result = self
             .db
             .query("SELECT repo_path, lane_address FROM active_lane")
@@ -68,7 +40,6 @@ impl VpDb {
             .collect())
     }
 
-    /// active lane を削除する (repo remove 時の presence 回収、 §4.6 含有=所有=寿命)。
     pub async fn delete_active_lane(&self, repo_path: &str) -> Result<()> {
         self.db
             .query("DELETE FROM active_lane WHERE repo_path = $path")
@@ -80,17 +51,6 @@ impl VpDb {
         Ok(())
     }
 
-    // =========================================================================
-    // Lane descriptor (doc 24 §10 Phase 2: LanePool authority 反転 repo→daemon)。
-    // repo push の cache だった lane_registry を daemon-canonical な durable truth に。
-    // repo disconnect では drop せず、 daemon 再起動は db から re-animate する (§3.3 / §4.1)。
-    // =========================================================================
-
-    /// 1 lane descriptor を upsert する (repo の Diff::Add / Diff::Update 反映)。
-    ///
-    /// (repo_path, address) 複合 key で一意。 ON DUPLICATE の composite 挙動に依存せず、
-    /// DELETE→CREATE を 1 query (= 中間状態を他読みに晒さない) で行う。 info は LaneInfo を
-    /// 丸ごと JSON object 化して持つ (descriptor truth)。
     pub async fn upsert_lane(
         &self,
         repo_path: &str,
@@ -119,7 +79,6 @@ impl VpDb {
         Ok(())
     }
 
-    /// 1 lane descriptor を削除する (repo の Diff::Remove 反映 / 単一 lane の destroy)。
     pub async fn delete_lane(&self, repo_path: &str, address: &str) -> Result<()> {
         self.db
             .query("DELETE lane WHERE repo_path = $p AND address = $a")
@@ -132,7 +91,6 @@ impl VpDb {
         Ok(())
     }
 
-    /// 1 repo の lane descriptor を全削除する (repo remove 時の回収、 §4.6 含有=所有=寿命)。
     pub async fn delete_lanes_for_repo(&self, repo_path: &str) -> Result<()> {
         self.db
             .query("DELETE lane WHERE repo_path = $p")
@@ -144,10 +102,6 @@ impl VpDb {
         Ok(())
     }
 
-    /// 1 repo の lane descriptor を snapshot で全置換する (repo register snapshot 反映)。
-    ///
-    /// snapshot は「その時点の repo の全 lane」なので、 既存を消してから入れ直す repo 単位
-    /// replace 型 (active_lane の高頻度 1 行 upsert と違い、 lane は集合なので全置換が自然)。
     pub async fn replace_lanes_for_repo(
         &self,
         repo_path: &str,
@@ -160,10 +114,6 @@ impl VpDb {
         Ok(())
     }
 
-    /// 全 lane descriptor を (repo_path, LaneInfo) で返す (boot 時の load 用)。
-    ///
-    /// list_processes と同じく serde_json::Value で受け、 info object を LaneInfo に
-    /// deserialize する。 壊れた行は warn して skip (boot を止めない、 §4.6 ゆるやか統治)。
     pub async fn list_lanes(&self) -> Result<Vec<(String, crate::repo::lane::LaneInfo)>> {
         let mut result = self
             .db
@@ -187,17 +137,6 @@ impl VpDb {
         Ok(out)
     }
 
-    // =========================================================================
-    // Lane lifecycle (doc 24 §4.6: durable lifecycle state machine、 軽量 WAL)。
-    // descriptor (lane table) とは別 table — repo push に clobber されない daemon-internal。
-    // =========================================================================
-
-    /// lane の lifecycle を upsert する (provisioning / ready / dead)。
-    ///
-    /// team-b #2: active_lane が `INSERT ON DUPLICATE KEY UPDATE` (単一 key) なのに対し、 lane 系は
-    /// **複合 key (repo_path, address)** で ON DUPLICATE の発火が不確実なため DELETE+CREATE を使う
-    /// (upsert_lane / lane table と同方針)。 2 statement は単一 `query()` = 1 transaction で
-    /// atomic に走る (DELETE 後 CREATE 前に row が消える窓は無い)。
     pub async fn upsert_lane_lifecycle(
         &self,
         repo_path: &str,
@@ -224,7 +163,6 @@ impl VpDb {
         Ok(())
     }
 
-    /// 全 lane lifecycle を (repo_path, address, lifecycle) で返す (boot reconcile 用)。
     pub async fn list_lane_lifecycles(&self) -> Result<Vec<(String, String, String)>> {
         let mut result = self
             .db
@@ -243,7 +181,6 @@ impl VpDb {
             .collect())
     }
 
-    /// 1 lane の lifecycle を削除 (lane destroy / lifecycle 回収)。
     pub async fn delete_lane_lifecycle(&self, repo_path: &str, address: &str) -> Result<()> {
         self.db
             .query("DELETE lane_lifecycle WHERE repo_path = $p AND address = $a")
@@ -256,7 +193,6 @@ impl VpDb {
         Ok(())
     }
 
-    /// 1 repo の lane lifecycle を全削除 (repo remove 時の回収、 §4.6 含有=所有=寿命)。
     pub async fn delete_lane_lifecycles_for_repo(&self, repo_path: &str) -> Result<()> {
         self.db
             .query("DELETE lane_lifecycle WHERE repo_path = $p")
@@ -275,13 +211,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_active_lane_upsert_and_list() {
-        // Model Q: active lane (presence) の daemon-canonical round-trip。
         let db = make_test_db().await;
 
-        // 初期は空
         assert!(db.list_active_lanes().await.unwrap().is_empty());
 
-        // repo ごとに upsert
         db.upsert_active_lane("/repos/vp", "vp/root").await.unwrap();
         db.upsert_active_lane("/repos/nexus", "nexus/sub/foo")
             .await
@@ -297,7 +230,6 @@ mod tests {
             ]
         );
 
-        // 同 repo の upsert は置換 (UNIQUE index、 per-repo に 1 つ)
         db.upsert_active_lane("/repos/vp", "vp/sub/bar")
             .await
             .unwrap();
@@ -305,12 +237,10 @@ mod tests {
         assert_eq!(rows.len(), 2, "同 repo は置換、 件数は増えない");
         assert!(rows.contains(&("/repos/vp".to_string(), "vp/sub/bar".to_string())));
 
-        // §4.6 含有=所有=寿命: repo remove 時の presence 回収 (delete_active_lane)。
         db.delete_active_lane("/repos/vp").await.unwrap();
         let rows = db.list_active_lanes().await.unwrap();
         assert_eq!(rows.len(), 1, "削除した repo の active_lane は消える");
         assert_eq!(rows[0].0, "/repos/nexus", "他 repo は残る");
-        // 不在 repo の削除は no-op (冪等)
         db.delete_active_lane("/repos/absent").await.unwrap();
         assert_eq!(db.list_active_lanes().await.unwrap().len(), 1);
     }
@@ -318,13 +248,10 @@ mod tests {
     #[tokio::test]
     async fn test_lane_upsert_list_and_delete() {
         use crate::repo::lane::{LaneAddress, LaneInfo, LaneState};
-        // doc 24 §10 Phase 2: lane descriptor の daemon-canonical durable round-trip。
         let db = make_test_db().await;
 
-        // 初期は空
         assert!(db.list_lanes().await.unwrap().is_empty());
 
-        // テスト用 LaneInfo builder (live 値 pid は埋めるが、 検証は descriptor 中心)。
         let mk = |repo: &str, name: &str| LaneInfo {
             id: Default::default(),
             address: LaneAddress::new(repo, name),
@@ -342,7 +269,6 @@ mod tests {
             flow_state: None,
         };
 
-        // 2 repo に lane を入れる
         db.upsert_lane("/repos/vp", &mk("vp", "lead"))
             .await
             .unwrap();
@@ -354,7 +280,6 @@ mod tests {
         let rows = db.list_lanes().await.unwrap();
         assert_eq!(rows.len(), 3, "3 lane descriptor が round-trip する");
 
-        // descriptor が round-trip する (address / agent)
         let vp_main = rows
             .iter()
             .find(|(p, l)| p == "/repos/vp" && l.address.is_root())
@@ -362,7 +287,6 @@ mod tests {
         assert_eq!(vp_main.1.address.to_string(), "vp/lane/lead");
         assert_eq!(vp_main.1.agent, "claude");
 
-        // 同 address の upsert は置換 (複合 UNIQUE、 件数は増えない)
         db.upsert_lane("/repos/vp", &mk("vp", "lead"))
             .await
             .unwrap();
@@ -372,7 +296,6 @@ mod tests {
             "同 address の upsert は置換"
         );
 
-        // 単一 lane の削除 (Diff::Remove)
         db.delete_lane("/repos/vp", "vp/lane/foo").await.unwrap();
         let rows = db.list_lanes().await.unwrap();
         assert_eq!(rows.len(), 2);
@@ -383,7 +306,6 @@ mod tests {
             "削除した lane は消える"
         );
 
-        // snapshot 全置換 (register snapshot): /repos/vp を sub 2 つに置換
         db.replace_lanes_for_repo("/repos/vp", &[mk("vp", "a"), mk("vp", "b")])
             .await
             .unwrap();
@@ -404,7 +326,6 @@ mod tests {
             "snapshot 後は root が消え sub のみ"
         );
 
-        // §4.6 含有=所有=寿命: repo remove 時の回収 (delete_lanes_for_repo)。
         db.delete_lanes_for_repo("/repos/vp").await.unwrap();
         let rows = db.list_lanes().await.unwrap();
         assert_eq!(rows.len(), 1, "削除した repo の lane は消える");
@@ -413,7 +334,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_lane_lifecycle_upsert_list_delete() {
-        // doc 24 §4.6: lane lifecycle (別 table) の round-trip。
         let db = make_test_db().await;
         assert!(db.list_lane_lifecycles().await.unwrap().is_empty());
 
@@ -428,7 +348,6 @@ mod tests {
             .unwrap();
         assert_eq!(db.list_lane_lifecycles().await.unwrap().len(), 3);
 
-        // 同 (repo, address) の upsert は置換 (複合 UNIQUE)。
         db.upsert_lane_lifecycle("/repos/vp", "vp/foo", "ready")
             .await
             .unwrap();
@@ -440,13 +359,11 @@ mod tests {
             "provisioning → ready に置換される"
         );
 
-        // 単一削除。
         db.delete_lane_lifecycle("/repos/vp", "vp/foo")
             .await
             .unwrap();
         assert_eq!(db.list_lane_lifecycles().await.unwrap().len(), 2);
 
-        // repo 単位削除 (§4.6 含有=所有=寿命)。
         db.delete_lane_lifecycles_for_repo("/repos/vp")
             .await
             .unwrap();

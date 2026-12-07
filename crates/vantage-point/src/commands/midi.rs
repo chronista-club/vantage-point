@@ -1,8 +1,3 @@
-//! `vp midi` コマンドの実行ロジック
-//!
-//! 機材の使用権は lnx-server が SSOT。CLI は daemon 経由で lnx の状態を読み・切り替え、
-//! Luau スクリプトと nanoKONTROL2 の SysEx 設定を扱う（物理 CoreMIDI ポートは直接開かない）。
-
 use anyhow::Result;
 use clap::Subcommand;
 
@@ -69,7 +64,6 @@ pub enum ScriptsCommands {
     },
 }
 
-/// `vp midi` を実行
 pub fn execute(cmd: MidiCommands) -> Result<()> {
     match cmd {
         MidiCommands::Devices => midi_use_command(serde_json::json!({})),
@@ -86,7 +80,6 @@ pub fn execute(cmd: MidiCommands) -> Result<()> {
     }
 }
 
-/// `vp midi nanokontrol` — daemon の LNX 仮想ポート経由で KORG SysEx を実行する。
 fn execute_nanokontrol(cmd: NanoKontrolCommands) -> Result<()> {
     let payload = match &cmd {
         NanoKontrolCommands::Status => serde_json::json!({ "op": "status" }),
@@ -161,12 +154,10 @@ fn execute_nanokontrol(cmd: NanoKontrolCommands) -> Result<()> {
     Ok(())
 }
 
-/// `vp midi scripts` の実行。
 fn execute_scripts(args: ScriptsArgs) -> Result<()> {
     let dir = vp_midi_script::default_scripts_dir();
     match args.command.unwrap_or(ScriptsCommands::List) {
         ScriptsCommands::List => {
-            // daemon が稼働していれば実行時エラーも含めた状態を取得、不在時はローカル解決へフォールバック
             let from_daemon = std::thread::spawn(move || -> Result<serde_json::Value> {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -238,7 +229,6 @@ fn execute_scripts(args: ScriptsArgs) -> Result<()> {
     }
 }
 
-/// ファイルパスまたはスクリプト名を解決し、`vp-midi-script` のサンドボックスで構文・ロード検証する。
 fn check_script_target(scripts_dir: &std::path::Path, target: &str) -> Result<String> {
     let as_path = std::path::Path::new(target);
     let has_sep = target.contains('/') || target.contains('\\');
@@ -287,7 +277,6 @@ fn check_script_target(scripts_dir: &std::path::Path, target: &str) -> Result<St
     Ok(display)
 }
 
-/// `vp midi devices` / `vp midi use` — daemon の `devices/midi-use` を呼び、lnx の状態を JSON で表示する。
 fn midi_use_command(payload: serde_json::Value) -> Result<()> {
     let response = std::thread::spawn(move || -> Result<serde_json::Value> {
         tokio::runtime::Builder::new_current_thread()
@@ -353,7 +342,6 @@ mod midi_use_cli_tests {
         ));
         assert!(Args::try_parse_from(["midi", "nanokontrol", "led-mode", "bogus"]).is_err());
 
-        // `vp midi scripts` (引数なし = list) / `eject` / `check`
         let parsed = Args::try_parse_from(["midi", "scripts"]).unwrap();
         assert!(matches!(
             parsed.command,
@@ -374,7 +362,6 @@ mod midi_use_cli_tests {
             }) if target == "nanokontrol2"
         ));
 
-        // check_script_target の実動作検証（ビルトイン OK / 構文エラーで Err）
         let dir = tempfile::tempdir().unwrap();
         assert!(check_script_target(dir.path(), "nanokontrol2").is_ok());
 

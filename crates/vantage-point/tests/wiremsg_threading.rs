@@ -1,21 +1,8 @@
-//! integration test — wiremsg threaded inbox を実 schema (VpDb) で verify
-//!
-//! `WiremsgStore` の unit test は wiremsg_store の inline test schema を使うが、
-//! 本 test は `VpDb::define_schema()` 経由 (= db/mod.rs SCHEMA_SQL) で wire_messages /
-//! agent_cursor / thread_participant table が正しく define され、 threading 操作が
-//! 通ることを確認する。
-//!
-//! 設計 memory: mem_1CbDLrECNZiNEZqjySLfSB
-//! (R1 — cursor local-seq 化 / thread_id 全廃、 R3 — cross-process wire delivery)
-
 use std::sync::Arc;
 
 use vantage_point::capability::WiremsgStore;
 use vantage_point::db::VpDb;
 
-/// kv-mem で VpDb 接続 + SCHEMA_SQL define + WiremsgStore build
-///
-/// R1: `WiremsgStore::new` は async (起動時に local_seq 採番を `math::max` で復元)。
 async fn make_store() -> WiremsgStore {
     let db = VpDb::connect_mem().await.expect("kv-mem connect");
     db.define_schema().await.expect("schema define");
@@ -28,7 +15,6 @@ fn body(text: &str) -> serde_json::Value {
     serde_json::json!({ "text": text })
 }
 
-/// SCHEMA_SQL 経由でも root 送信 → 受信者が未読として受け取れる
 #[tokio::test]
 async fn schema_sql_root_send_recv() {
     let store = make_store().await;
@@ -44,7 +30,6 @@ async fn schema_sql_root_send_recv() {
     assert_eq!(unread[0].local_seq, 1, "最初の message の local_seq は 1");
 }
 
-/// SCHEMA_SQL 経由で reply の thread 継続が動く
 #[tokio::test]
 async fn schema_sql_reply_threading() {
     let store = make_store().await;
@@ -53,24 +38,19 @@ async fn schema_sql_reply_threading() {
         .await
         .expect("send_root");
 
-    // bob が root を読む (cursor 前進)
     let _ = store.recv("bob@vp").await.expect("bob recv root");
 
-    // alice が reply
     let reply = store
         .send_reply("alice@vp", &["bob@vp".to_string()], body("a"), &root.id)
         .await
         .expect("send_reply");
-    // R1: thread_id 全廃 — thread の連続は prev 一本で表す
     assert_eq!(reply.prev.as_deref(), Some(root.id.as_str()), "prev = root");
 
-    // bob は reply を未読として受け取る
     let unread = store.recv("bob@vp").await.expect("bob recv reply");
     assert_eq!(unread.len(), 1, "reply 1 件");
     assert_eq!(unread[0].id, reply.id);
 }
 
-/// SCHEMA_SQL 経由で「送信者は起点を読まない / 受信者は読む」 の cursor 仕様を確認
 #[tokio::test]
 async fn schema_sql_cursor_semantics() {
     let store = make_store().await;
@@ -79,23 +59,16 @@ async fn schema_sql_cursor_semantics() {
         .await
         .expect("send_root");
 
-    // 送信者 alice は自分の root を読まない
     let alice = store.recv("alice@vp").await.expect("alice recv");
     assert!(alice.is_empty(), "送信者は自分の root message を読まない");
 
-    // 受信者 bob は読む
     let bob = store.recv("bob@vp").await.expect("bob recv");
     assert_eq!(bob.len(), 1, "受信者は起点 message を読む");
 
-    // 2 度目は空 (cursor 前進済)
     let bob2 = store.recv("bob@vp").await.expect("bob recv 2");
     assert!(bob2.is_empty(), "cursor 前進後は再配信なし");
 }
 
-/// SCHEMA_SQL 経由で thread 途中参加者は参加時点以降の message のみ受け取る
-///
-/// 決定 III: to ベース配送のため、 reply の to に入った carol は reply のみ受信し、
-/// 参加前の root は受信しない (参加前 backlog は wire_thread query の責務)。
 #[tokio::test]
 async fn schema_sql_new_participant_sees_messages_from_join() {
     let store = make_store().await;
@@ -113,7 +86,6 @@ async fn schema_sql_new_participant_sees_messages_from_join() {
         .await
         .expect("send_reply");
 
-    // carol は reply の to に入った時点以降 = reply の 1 件のみ
     let carol = store.recv("carol@vp").await.expect("carol recv");
     assert_eq!(
         carol.len(),
@@ -124,7 +96,6 @@ async fn schema_sql_new_participant_sees_messages_from_join() {
     assert!(carol[0].id != root.id, "参加前の root は受信しない");
 }
 
-/// SCHEMA_SQL 経由で reply-all 展開 (REQ-THREAD-005) が動く
 #[tokio::test]
 async fn schema_sql_reply_all_expansion() {
     let store = make_store().await;
@@ -137,7 +108,6 @@ async fn schema_sql_reply_all_expansion() {
         .await
         .expect("send_root");
 
-    // bob が to を空指定で reply — reply-all 展開で alice/carol に届く
     let reply = store
         .send_reply("bob@vp", &[], body("reply"), &root.id)
         .await
@@ -153,10 +123,6 @@ async fn schema_sql_reply_all_expansion() {
     );
 }
 
-/// SCHEMA_SQL 経由で wire_thread (ancestor_chain) が動く — 途中参加者の backlog 取得
-///
-/// R2 (mem_1CbDLrECNZiNEZqjySLfSB): thread に途中参加した agent が、 受け取った
-/// message に至る系譜 (root-first) を read-only で引けることを実 schema で確認する。
 #[tokio::test]
 async fn schema_sql_wire_thread_ancestor_chain() {
     let store = make_store().await;
@@ -168,7 +134,6 @@ async fn schema_sql_wire_thread_ancestor_chain() {
         .send_reply("bob@vp", &[], body("r1"), &root.id)
         .await
         .expect("r1");
-    // alice が carol を新規に巻き込んで reply
     let r2 = store
         .send_reply(
             "alice@vp",
@@ -179,11 +144,9 @@ async fn schema_sql_wire_thread_ancestor_chain() {
         .await
         .expect("r2");
 
-    // carol は r2 のみ未読で受信する (参加前の root / r1 は受信しない)
     let carol = store.recv("carol@vp").await.expect("carol recv");
     assert_eq!(carol.len(), 1, "途中参加者は参加時点以降のみ受信");
 
-    // carol が wire_thread (ancestor_chain) で r2 に至る backlog を取得
     let chain = store.ancestor_chain(&r2.id).await.expect("ancestor_chain");
     let ids: Vec<&str> = chain.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(
@@ -192,13 +155,9 @@ async fn schema_sql_wire_thread_ancestor_chain() {
         "系譜は root-first (chronological) で root→r1→r2"
     );
 
-    // wire_thread は read-only — carol の cursor を前進させない (再 recv は依然空)
     let carol_again = store.recv("carol@vp").await.expect("carol recv 2");
     assert!(
         carol_again.is_empty(),
         "ancestor_chain は cursor を触らない (read-only)"
     );
 }
-
-// R3 cross-process 受信 (`receive_forwarded`) のテストは R2-a (store 中央化) で
-// forward 概念ごと撤去された (設計 mem_1CbvcJj4ppU3QKH9d7xMpT 決定 D1-b)。

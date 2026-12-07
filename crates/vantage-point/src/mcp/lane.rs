@@ -1,9 +1,3 @@
-//! MCP lane / flow family tools — switch_lane / list_lanes / add_sub /
-//! delete_sub / flow_handoff / flow_progress。
-//!
-//! mcp.rs から family module に分割（手書きのまま、description / signature を逐語保持）。
-//! helper（resolve_pane / quic_call / process_call / flow_rollback_sub 等）は親
-//! mcp.rs に据え置き、子 module から呼ぶ。
 use super::*;
 
 /// Parameters for the switch_lane tool
@@ -16,11 +10,6 @@ pub struct SwitchLaneParams {
     pub lane: String,
 }
 
-/// lane JSON（`lanes_list` の要素）から lane 名を取り出す。
-///
-/// doc 44 P2: 名前の在処は `address.name` **のみ**（旧 `LaneInfo.kind` / 複製 `name` は撤去）。
-/// MCP は JSON を直に触るため型変更がコンパイル時に伝わらない — 旧 field を読んでいた箇所は
-/// 全て None に落ちて `"unknown"` / `"unnamed"` を返す壊れ方をしていた（doc 44 §6.4 の同型）。
 fn lane_name_of(lane: &serde_json::Value) -> String {
     lane.get("address")
         .and_then(|a| a.get("name"))
@@ -29,10 +18,7 @@ fn lane_name_of(lane: &serde_json::Value) -> String {
         .to_string()
 }
 
-/// lane JSON を旧 `kind` 語彙（`"root"` / `"sub"`）に射影する。
-///
-/// MCP tool の `kind` param は client との契約なので語彙は据え置き、判定だけ名前ベースにした
-/// （開発起点は予約名 `lead`、それ以外が sub）。
+// MCP client との契約上、filter の root/sub という語彙は lane の予約名と独立に保つ。
 fn lane_kind_label(lane: &serde_json::Value) -> &'static str {
     if lane_name_of(lane) == crate::repo::lane::ROOT_LANE_NAME {
         "root"
@@ -210,9 +196,6 @@ impl VantageMcp {
         &self,
         rmcp::handler::server::wrapper::Parameters(params): rmcp::handler::server::wrapper::Parameters<SwitchLaneParams>,
     ) -> Result<CallToolResult, McpError> {
-        // QUIC で local repo に SwitchLane を送る → hub → canvas channel → vp-app。
-        // 旧: daemon(:32000) HTTP に global broadcast（repo 切替意味論）。per-lane board 後は
-        // local repo への per-repo 経路に統一（lane-within-repo の active 切替）。
         let msg = RepoMessage::SwitchLane {
             lane: params.lane.clone(),
         };
@@ -253,14 +236,10 @@ impl VantageMcp {
         if let Some(m) = params.model.as_ref().filter(|s| !s.trim().is_empty()) {
             body["model"] = serde_json::Value::String(m.clone());
         }
-        // lanes portless (doc 27 §3.4.5): 旧 SP HTTP POST /api/lanes を daemon repo-proxy ask
-        // `lane_create` に移管。 lane clone は 数 sec ~ 数 10 sec かかるので outer timeout 60s。
-        // server Err (CONFLICT="already exists"/"既に存在" 等) は quic_call_with_timeout が
-        // McpError に変換して返す (= 旧 HTTP の非 2xx → McpError 経路と等価)。
+        // lane clone は数十秒かかる場合があるため、通常 RPC より長い timeout を設ける。
         let parsed = self
             .quic_call_with_timeout("lane_create", body, Duration::from_secs(60))
             .await?;
-        // 成功 body は LaneInfo JSON。 address だけ抽出して短い human 向け text を返す。
         let addr = parsed
             .get("address")
             .and_then(|v| v.as_str())
@@ -269,7 +248,6 @@ impl VantageMcp {
                 parsed.get("address").and_then(|a| {
                     let proj = a.get("repo")?.as_str()?;
                     let nm = a.get("name")?.as_str()?;
-                    // doc 44 P2: address 表示形は `<repo>/<name>`
                     Some(format!("{}/{}", proj, nm))
                 })
             })
@@ -299,10 +277,6 @@ impl VantageMcp {
             ));
         }
 
-        // F6②: 旧 SP 直結 (/api/health + DELETE /api/lanes reqwest) を daemon repo-proxy ask
-        // (lane_delete) に移管。 repo_name は self.repo_path の basename から取得する
-        // (repo health round-trip 不要、 port reshuffle で揺れない stable identifier)。 add_sub と
-        // 異なり full address を渡す design (DELETE は repo 側で repo 補完しない)。
         let repo_name = std::path::Path::new(self.repo_path.as_str())
             .file_name()
             .and_then(|s| s.to_str())
@@ -315,15 +289,12 @@ impl VantageMcp {
         let address = crate::repo::lane::LaneAddress::new(repo_name, params.name).canonical();
         let cleanup = params.cleanup.unwrap_or(true);
 
-        // daemon repo-proxy 経由で repo の lane_delete を ask (workspace cleanup 等 orchestration を
-        // 含むため outer timeout 30s)。 server Err は quic_call_with_timeout が McpError に変換して返す。
         let payload = serde_json::json!({ "address": address, "cleanup": cleanup });
         match self
             .quic_call_with_timeout("lane_delete", payload, Duration::from_secs(30))
             .await
         {
             Ok(resp) => {
-                // 成功 body は DeletedLaneInfo JSON。 human 向けに要点だけ要約。
                 let pid = resp
                     .get("pid")
                     .and_then(|v| v.as_u64())
@@ -341,9 +312,6 @@ impl VantageMcp {
                 ]))
             }
             Err(e) => {
-                // 冪等性: 既に無い Sub の delete は repo が DeleteLaneError::LaneNotFound
-                // ("Lane not found: ...") を返す → no-op 成功扱い。 真の異常と区別し、 AI agent が
-                // 「もう消えてる」 と判別できるようにする (旧 HTTP 404 idempotent path の置換)。
                 if e.to_string().contains("Lane not found") {
                     Ok(CallToolResult::success(vec![
                         rmcp::model::ContentBlock::text(format!(
@@ -370,14 +338,8 @@ impl VantageMcp {
         &self,
         rmcp::handler::server::wrapper::Parameters(params): rmcp::handler::server::wrapper::Parameters<ListLanesParams>,
     ) -> Result<CallToolResult, McpError> {
-        // lanes portless (doc 27 §3.4.5): repo 名は self.repo_path から導出 (旧 /api/health
-        // round-trip 撤去)。 config 登録名を SSOT とする (basename ではない)。 `vp repos rename`
-        // で name != basename になっても、wire store の識別子 (agent@<config名>) と list_lanes が
-        // 返す mailbox address を一致させる。旧 basename 由来だと rename 時に永続 mismatch し、その
-        // address 宛 command が誰の ack とも一致せず再 nudge する第2のバグ経路だった (identity SSOT)。
         let repo = match crate::config::Config::load() {
             Ok(config) => crate::resolve::repo_name_from_path(self.repo_path.as_str(), &config),
-            // config 読めない異常系のみ basename fallback (従来挙動)
             Err(_) => std::path::Path::new(self.repo_path.as_str())
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -385,7 +347,6 @@ impl VantageMcp {
                 .to_string(),
         };
 
-        // 全 lane を daemon repo-proxy ask `lanes_list` で取得 (旧 GET /api/lanes)。
         let resp = self.quic_call("lanes_list", serde_json::json!({})).await?;
 
         let lanes_in = resp
@@ -394,14 +355,8 @@ impl VantageMcp {
             .cloned()
             .unwrap_or_default();
 
-        // フィルタ + mailbox_addresses 注入
         let mut lanes_out: Vec<serde_json::Value> = Vec::new();
         for mut lane in lanes_in.into_iter() {
-            // kind / state filter
-            //
-            // doc 44 P2: lane に種別 field は無くなったため、判定は**名前**で行う
-            // （開発起点は予約名 "root"、それ以外が旧 sub）。
-            // tool の param 名 `kind` は MCP client との契約なので語彙は据え置き。
             if let Some(k) = &params.kind
                 && lane_kind_label(&lane) != k.as_str()
             {
@@ -413,18 +368,7 @@ impl VantageMcp {
                 continue;
             }
 
-            // mailbox_addresses 計算 (= per-Lane の wire address。VP-166 設計 doc 16)。
-            //
-            // 各 Lane (main / sub) は 2 つの box を持つ:
-            //   - `agent#<lane>` = その lane の Claude session 宛 (= coding-assistant inbox)
-            //   - `board#<lane>` = その lane の board / board 宛
-            // actor 名は `stands.rs` の `id` 体系 (`ECHOES.id = "agent"` / `BOARD.id = "board"`)。
-            // 愛称 (`conversation` / `board`) は表示専用なので wire には出さない。
-            // wire syntax は `<agent-id>@<repo>/<lane>` (main は `/lane` 省略可)。
-            // 旧実装の `<愛称>.<lane>@<repo>` (`.` 区切り) は `parse_address` で弾かれる不正形だった。
-            // doc 44 P2: lane 名は `address.name` が唯一の在処（旧 `kind` / 複製 `name` は撤去）。
             let lane_label = lane_name_of(&lane);
-            // main は `agent@<repo>` (lane 省略 = main)、sub は `agent@<repo>/<name>`
             let lane_suffix =
                 if vp_paths::canonical_lane_name(&lane_label) == vp_paths::ROOT_LANE_NAME {
                     String::new()
@@ -435,9 +379,6 @@ impl VantageMcp {
                 "agent": format!("agent@{}{}", repo, lane_suffix),
                 "board": format!("board@{}{}", repo, lane_suffix),
             });
-            // VP-166 PR-4: この MCP プロセスの lane と一致する entry に `is_self` を付与
-            // (repo は caller を知らないので MCP 側で post-process)。agent は自分の entry を
-            // 見つけて mailbox_addresses["agent"] = 自分の正規アドレス、を読める。
             let is_self = lane_label == self.self_lane.lane_name;
 
             if let Some(obj) = lane.as_object_mut() {
@@ -447,7 +388,6 @@ impl VantageMcp {
             lanes_out.push(lane);
         }
 
-        // top-level に repo / daemon Agent addresses を synthesize
         let result = serde_json::json!({
             "repo": repo,
             "lanes": lanes_out,
@@ -501,10 +441,6 @@ impl VantageMcp {
         }
         let nudge = params.nudge.unwrap_or(true);
 
-        // ── Step 1: Sub 作成 (= add_sub と同型 path、 daemon repo-proxy ask `lane_create`) ──
-        // lanes portless (doc 27 §3.4.5): 旧 SP HTTP POST /api/lanes を撤去。 lane clone は
-        // 数 sec ~ 数 10 sec かかるので outer timeout 60s。 server Err は quic_call_with_timeout が
-        // McpError に変換 (= 旧 HTTP 非 2xx → McpError と等価)。
         let mut create_body = serde_json::json!({ "name": params.name });
         if let Some(b) = params.branch.as_ref().filter(|s| !s.trim().is_empty()) {
             create_body["branch"] = serde_json::Value::String(b.clone());
@@ -522,8 +458,6 @@ impl VantageMcp {
             .quic_call_with_timeout("lane_create", create_body, Duration::from_secs(60))
             .await?;
 
-        // address は string 形式 (例: "vantage-point/sub/feat-api") を期待。
-        // 旧 add_sub と同型の fallback 経路で repo / name から合成も可能。
         let repo_name = lane_info
             .pointer("/address/repo")
             .and_then(|v| v.as_str())
@@ -548,7 +482,6 @@ impl VantageMcp {
         let repo_name = match repo_name {
             Some(p) => p,
             None => {
-                // sub 作成は成功したが address.repo が読めない → rollback
                 let _ = self.flow_rollback_sub("<unknown>", &sub_name).await;
                 return Err(McpError::internal_error(
                     "lane_create response に address.repo がありません".to_string(),
@@ -561,12 +494,8 @@ impl VantageMcp {
         let lane_address =
             crate::repo::lane::LaneAddress::new(repo_name.clone(), sub_name.clone()).canonical();
 
-        // ── Step 2: wire_send (initial task spec を root thread として送信) ──
-        // body は { task_spec, mode, priority?, scope_outs? } 等の自由 schema。
-        // mode を payload に同梱しておくと、 worker 側が後で判断材料に使える。
         let wire_body = serde_json::json!({
             "kind": "task",
-            // R2-b: category は delivery policy selector (command = ack されるまで再掲示対象)
             "category": "command",
             "task_spec": params.task_spec,
             "mode": mode,
@@ -581,7 +510,6 @@ impl VantageMcp {
         let send_resp = match self.quic_call("wire_send", send_payload).await {
             Ok(v) => v,
             Err(e) => {
-                // rollback: sub を削除して dirty state を残さない
                 let _ = self.flow_rollback_sub(&repo_name, &sub_name).await;
                 return Err(McpError::internal_error(
                     format!("flow_handoff: wire_send 失敗 (sub rollback 済): {}", e),
@@ -595,10 +523,6 @@ impl VantageMcp {
             .map(|s| s.to_string())
             .unwrap_or_default();
 
-        // ── Step 3: nudge — lane_nudge proxy で worker に wire_recv を促す ──
-        // tmux decoupling PR1: 旧 resolve_pane + tmux_send_keys の置換。 lane address を
-        // 直接渡し、 repo 側 write_nudge が PtySlot に書く。 best-effort — nudge 失敗で handoff
-        // 全体は失敗扱いにしない (= wire は届いており worker は自走可、 nudge は immediacy 向上目的)。
         let mut nudge_status = if nudge { "skipped" } else { "off" }.to_string();
         if nudge {
             let nudge_text = "root から task が届いています。 mcp__vantage-point__wire_recv で確認、 内容に従って着手してください。 質問は wire_send + reply_to で thread 返信。\n".to_string();
@@ -641,14 +565,8 @@ impl VantageMcp {
         &self,
         rmcp::handler::server::wrapper::Parameters(_params): rmcp::handler::server::wrapper::Parameters<FlowProgressParams>,
     ) -> Result<CallToolResult, McpError> {
-        // lanes portless (doc 27 §3.4.5): repo 名は self.repo_path から導出 (旧 /api/health
-        // round-trip 撤去)。 config 登録名を SSOT とする (basename ではない)。 `vp repos rename`
-        // で name != basename になっても、wire store の識別子 (agent@<config名>) と mailbox address を
-        // 一致させる。旧 basename 由来だと rename 時に永続 mismatch し、 ack が一致せず再 nudge する
-        // 第2のバグ経路だった (wiremsg identity SSOT 一本化)。 list_lanes と同型。
         let repo = match crate::config::Config::load() {
             Ok(config) => crate::resolve::repo_name_from_path(self.repo_path.as_str(), &config),
-            // config 読めない異常系のみ basename fallback (従来挙動)
             Err(_) => std::path::Path::new(self.repo_path.as_str())
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -656,8 +574,6 @@ impl VantageMcp {
                 .to_string(),
         };
 
-        // 全 lane (main + subs) を daemon repo-proxy ask `lanes_list` で取得
-        // (= sub_status 込み、 旧 GET /api/lanes)。
         let lanes_resp = self.quic_call("lanes_list", serde_json::json!({})).await?;
         let lanes_in = lanes_resp
             .get("lanes")
@@ -669,7 +585,6 @@ impl VantageMcp {
         let mut lead_unread: u64 = 0;
         let mut lead_unread_by_thread = serde_json::Value::Object(Default::default());
         for lane in lanes_in {
-            // doc 44 P2: 名前の在処は `address.name` のみ、開発起点は予約名で判る。
             let lane_label = lane_name_of(&lane);
             let kind = lane_kind_label(&lane);
             let agent_addr = if kind == "root" {
@@ -678,7 +593,6 @@ impl VantageMcp {
                 format!("agent@{}/{}", repo, lane_label)
             };
 
-            // wire unread count (cursor 不触り = read-only)
             let unread_resp = self
                 .quic_call(
                     "wire_unread_count",
@@ -701,7 +615,6 @@ impl VantageMcp {
                 continue;
             }
 
-            // sub entry を整形 (= sub_status を浅く展開)
             let state = lane
                 .get("state")
                 .and_then(|v| v.as_str())
@@ -718,8 +631,6 @@ impl VantageMcp {
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
 
-            // 5-state FSM derive (= 2026-05-28 main 説示 control surrender model)。
-            // 最新 wire activity + sub_status から flow_state を推論、 control_surrender も derive。
             let latest_resp = self
                 .quic_call(
                     "wire_latest_msg",
@@ -732,7 +643,6 @@ impl VantageMcp {
                 .and_then(|v| v.get("message"))
                 .and_then(crate::flow::LatestMsgView::from_json);
             let sub_status_view = crate::flow::SubStatusView::from_json(&sub_status);
-            // AwaitingUser 判定: 未 ack needs_user (best-effort、 失敗は None = 判定 off で degrade)
             let needs_user_view = self
                 .quic_call(
                     "wire_needs_user_pending",

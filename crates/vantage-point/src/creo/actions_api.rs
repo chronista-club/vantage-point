@@ -1,4 +1,3 @@
-//! Current Creo REST boundary. Membership is a label; Atlas is a destination.
 use super::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,7 +19,6 @@ pub(super) fn account_scope(base: &str, token: &str) -> Result<String> {
         .as_str()
         .filter(|s| !s.is_empty())
         .context("アカウントを識別できません")?;
-    // Partition only. The server validates the token and decides every permission.
     let digest = Sha256::digest(serde_json::to_vec(&(
         base.trim_end_matches('/'),
         issuer,
@@ -29,7 +27,6 @@ pub(super) fn account_scope(base: &str, token: &str) -> Result<String> {
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Creo catalog uses bare UUIDs; memory responses use EntId. Keep one identity on our wire.
 pub(super) fn canonical_atlas_id(id: &str) -> String {
     let raw = id
         .strip_prefix("atlas:")
@@ -78,7 +75,6 @@ struct LegacyImport {
     complete: bool,
 }
 
-/// Replace within one directory so a restart sees either complete version, never partial JSON.
 fn write_journal(path: &Path, journal: &impl Serialize) -> Result<()> {
     use std::io::Write;
     let parent = path.parent().context("保存先がありません")?;
@@ -106,7 +102,6 @@ pub(super) struct ActionsView {
 }
 
 impl Api {
-    /// One read boundary for startup, polling, and user reload. Settings failure is non-fatal.
     pub async fn view(&self) -> Result<ActionsView> {
         let (atlases, items, settings) =
             tokio::join!(self.catalog(), self.read(), self.sidebar_settings());
@@ -222,7 +217,6 @@ impl Api {
     pub fn journal_dir(&self) -> std::path::PathBuf {
         vp_paths::vp_state_dir().join("actions").join(&self.scope)
     }
-    /// Settings are optional presentation data, never a prerequisite for selecting an Atlas.
     pub async fn sidebar_settings(&self) -> Result<serde_json::Value> {
         let value = self
             .json(
@@ -379,7 +373,6 @@ impl Api {
         }
         for id in pending.removed.clone() {
             let result = if is_local_id(&id) {
-                // The UI waits for a native receipt before offering deletion.
                 Err(anyhow::anyhow!("保存結果の確認後に削除できます"))
             } else {
                 delete_action(&self.client, &self.base, &self.token, &id).await
@@ -435,7 +428,6 @@ impl Api {
             let value: serde_json::Value = response.json().await?;
             return Ok(Some(serde_json::from_value(value["label"].clone())?));
         }
-        // A second client may have created the same label concurrently. Resolve, never fall back to an unfiltered list.
         let value = self
             .json(self.client.get(format!("{}/api/labels", self.base)))
             .await?;
@@ -552,7 +544,6 @@ impl Api {
             journal.item.id == item.id && journal.item.atlas_id == item.atlas_id,
             "保存記録の帰属が一致しません"
         );
-        // Freeze creation intent until acknowledged. Later edits are a separate update.
         journal.item.client_id = Some(item.id.clone());
         write_journal(path, &journal)?;
         let slug = self.slug(&item.id);
@@ -563,7 +554,6 @@ impl Api {
                 if let Some(kind) = &journal.item.kind {
                     body["kind"] = serde_json::json!(kind);
                 }
-                // Even a lost response can only create this globally unique slug once.
                 let response = self
                     .json(
                         self.client
@@ -609,7 +599,6 @@ impl Api {
             },
             &journal.item,
         );
-        // Retain the receipt until the cache has incorporated it; stale app snapshots may resend the local ID.
         Ok(created)
     }
 }
@@ -848,7 +837,6 @@ mod tests {
         assert!(!catalog[1].writable);
     }
 
-    // mem_1Cg1m3LoeDu62UCKVT5UcA
     #[test]
     fn sidebar_settings_accept_default_and_normalize_ids_without_reading_placement() {
         let default =

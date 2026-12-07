@@ -1,19 +1,3 @@
-//! `vp flow` subcommand — dev-flow primitives の CLI 入口
-//!
-//! ## 概要
-//!
-//! lead × sub × Memory orchestration の core 操作を CLI から呼ぶための薄い wrapper。
-//! lanes portless (doc 27 §3.4.5): handoff / progress は Daemon :32000 の repo-proxy ask 経由で repo を
-//! 操作する (旧 SP HTTP 直結 `/api/lanes` `/api/tmux/*` `/api/health` を撤去)。 cwd から parent
-//! repo path を auto-resolve し、 Daemon handshake の identifier に使う。
-//!
-//! `vp flow handoff <name> --task-spec <file or '-'>` で新規 sub への atomic 手渡し、
-//! `vp flow progress` で parallel work 集約 view を表示。
-//! `vp flow classify` は local git のみで実物の diff を分類する（daemon 不要）。
-//!
-//! handoff / progress は MCP tool (`mcp__vantage-point__flow_handoff` / `flow_progress`) と同じ semantics、
-//! 両者は同 dispatch method (`lane_create` / `lanes_list` / `lane_delete` / `tmux_*`) を共有する。
-
 use anyhow::{Context, Result, anyhow};
 use clap::Subcommand;
 use std::io::Read;
@@ -70,7 +54,6 @@ pub enum FlowCommands {
     },
 }
 
-/// Entry point — main.rs から呼び出される (tokio runtime 経由)。
 pub async fn run(cmd: FlowCommands) -> Result<()> {
     match cmd {
         FlowCommands::Handoff {
@@ -107,15 +90,7 @@ pub async fn run(cmd: FlowCommands) -> Result<()> {
     }
 }
 
-/// cwd から parent repo path + config を解決（daemon repo-proxy handshake の identifier）。
-///
-/// 旧 `resolve_sp_base`（repo HTTP base URL）の置換。 repo port を引かず repo path を返すので、
-/// repo 未起動でも path は決まる（実際の操作は daemon repo-proxy が repo control channel に forward
-/// し、 repo 不在なら daemon 側で error になる）。
-///
-/// `resolve_repo_path_from_target` は内部で `find_for_cwd_blocking`（= `make_runtime().block_on`）
-/// を踏むので、 async context (handoff / progress) から直呼びすると nested-runtime panic になる。
-/// `spawn_blocking` で blocking thread に逃がして同期解決する。
+// 同期解決は内部で runtime を作るため、async context からは spawn_blocking に逃がす。
 async fn resolve_repo() -> Result<(String, crate::config::Config)> {
     tokio::task::spawn_blocking(|| {
         let config = crate::config::Config::load().unwrap_or_default();
@@ -126,7 +101,6 @@ async fn resolve_repo() -> Result<(String, crate::config::Config)> {
     .context("resolve_repo task join")?
 }
 
-/// stdin か file から task_spec を読む。 '-' は stdin、 それ以外はファイル path。
 fn read_task_spec(arg: &str) -> Result<String> {
     if arg == "-" {
         let mut buf = String::new();
@@ -140,10 +114,6 @@ fn read_task_spec(arg: &str) -> Result<String> {
     }
 }
 
-/// handoff orchestration: repo 経由で sub 作成 → wire_send → nudge を atomic に
-///
-/// 引数は `vp flow handoff` の CLI flag をそのまま流す薄い passthrough（構造体に束ねる
-/// メリットが薄く、 呼び出しは `run` の 1 箇所のみ）。
 #[allow(clippy::too_many_arguments)]
 async fn handoff(
     name: &str,
@@ -168,7 +138,6 @@ async fn handoff(
 
     let (repo_path, _config) = resolve_repo().await?;
 
-    // Step 1: Sub 作成 (daemon repo-proxy ask `lane_create`)
     let mut create_body = serde_json::json!({
         "kind": "sub",
         "name": name,
@@ -185,8 +154,7 @@ async fn handoff(
     if let Some(ref m) = model.as_ref().filter(|s| !s.trim().is_empty()) {
         create_body["model"] = serde_json::Value::String(m.to_string());
     }
-    // lane_create は repo 側で git clone を含み数 10 sec かかり得るので outer timeout 60s
-    // (MCP add_sub/flow_handoff の quic_call_with_timeout と揃える、 orphan lane race 回避)。
+    // lane 作成の途中で timeout → rollback が走ると、遅れて完了した clone が orphan になる。
     let lane_info = daemon_repo_request_with_timeout(
         crate::cli::daemon_port(),
         &repo_path,
@@ -222,10 +190,6 @@ async fn handoff(
     let lane_address =
         crate::repo::lane::LaneAddress::new(repo_name.as_str(), sub_name.as_str()).canonical();
 
-    // Step 2: wire_send (Daemon "wire" channel 直結、 L0 portless B-4)。 失敗時は sub rollback。
-    // `from` は main 相当 (= CLI から起動 = main context として送信、 qualified address)。
-    // `daemon_wire::call` が transport 失敗 / server error frame の両方を Err にするので、 旧 HTTP の
-    // 3 分岐 (send / parse / server error) は 1 つに畳まれる (atomic + rollback の意味論は不変)。
     let from = format!("agent@{}", repo_name);
     let send_payload = serde_json::json!({
         "from": from,
@@ -250,14 +214,12 @@ async fn handoff(
         .unwrap_or("")
         .to_string();
 
-    // Step 3: nudge (best-effort、 失敗で全体失敗扱いにしない)
     let nudge_status = if nudge {
         try_nudge(&repo_path, &lane_address).await
     } else {
         "off".to_string()
     };
 
-    // 結果を 1 行 JSON で出力 (機械処理しやすく)
     let result = serde_json::json!({
         "sub_address": sub_address,
         "lane_address": lane_address,
@@ -271,11 +233,6 @@ async fn handoff(
     Ok(())
 }
 
-/// nudge — lane_nudge proxy で sub の Claude session に wire_recv を促す (best-effort)。
-///
-/// tmux decoupling PR1: 旧 2 段 (`tmux_resolve_pane` で pane 解決 → `tmux_send_keys` で送信) を
-/// daemon repo-proxy ask `lane_nudge` の 1 発に置換。 lane address を直接渡し、 repo 側の
-/// `write_nudge` が PtySlot に literal text + Enter を書く (pane 解決の中間層が消える)。
 async fn try_nudge(repo_path: &str, lane_address: &str) -> String {
     let nudge_text = "root から task が届いています。 mcp__vantage-point__wire_recv で確認、 内容に従って着手してください。 質問は wire_send + reply_to で thread 返信。\n";
     match daemon_repo_request(
@@ -291,10 +248,6 @@ async fn try_nudge(repo_path: &str, lane_address: &str) -> String {
     }
 }
 
-/// Rollback: sub 削除 (best-effort、 失敗は stderr に log)。
-///
-/// lanes portless: 旧 SP HTTP (`DELETE /api/lanes`) を daemon repo-proxy ask (`lane_delete`) に
-/// 移管。 `lane_delete` は不在 sub に "Lane not found" を Err で返すので idempotent no-op 扱い。
 async fn rollback_sub(repo_path: &str, repo_name: &str, sub_name: &str) {
     let address = crate::repo::lane::LaneAddress::new(repo_name, sub_name).canonical();
     match daemon_repo_request(
@@ -321,18 +274,14 @@ async fn rollback_sub(repo_path: &str, repo_name: &str, sub_name: &str) {
     }
 }
 
-/// progress — 現 repo の parallel work 集約 view を返す
 async fn progress(format: &str) -> Result<()> {
     if format != "json" && format != "table" {
         anyhow::bail!("format は 'json' or 'table' のみ (got: {})", format);
     }
     let (repo_path, config) = resolve_repo().await?;
-    // repo 名は config 登録名を SSOT とする (basename ではない)。 旧 `/api/health.repo_dir`
-    // basename 導出は撤去 (lanes portless)。 rename 時の wire identity mismatch を避けるため MCP
-    // flow_progress / list_lanes と同型 (repo_name_from_path)。
+    // repo 名は登録名を使う。basename で導くと rename 後の wire identity と食い違う。
     let repo = crate::resolve::repo_name_from_path(&repo_path, &config);
 
-    // lanes (sub_status 込み) を取得 (daemon repo-proxy ask `lanes_list`)
     let lanes_resp = daemon_repo_request(
         crate::cli::daemon_port(),
         &repo_path,
@@ -369,7 +318,6 @@ async fn progress(format: &str) -> Result<()> {
             format!("agent@{}/{}", repo, label)
         };
 
-        // unread count (cursor 不触り、 Daemon "wire" channel 直結。 best-effort: 失敗は 0)
         let unread_total = match crate::repo::daemon_wire::call(
             "/api/wire/unread-count",
             serde_json::json!({ "agent": agent_addr }),
@@ -396,9 +344,6 @@ async fn progress(format: &str) -> Result<()> {
             .cloned()
             .unwrap_or(serde_json::Value::Null);
 
-        // 5-state FSM derive (= main 説示 control surrender model)。
-        // wire_latest_msg + sub_status から flow_state / control_surrender / state_reason を推論。
-        // Daemon "wire" channel 直結 (best-effort: 失敗は None → FSM は sub_status のみで derive)。
         let latest_view = match crate::repo::daemon_wire::call(
             "/api/wire/latest-msg",
             serde_json::json!({ "agent": agent_addr }),
@@ -411,7 +356,6 @@ async fn progress(format: &str) -> Result<()> {
             Err(_) => None,
         };
         let sub_status_view = crate::flow::SubStatusView::from_json(&sub_status);
-        // AwaitingUser 判定: 未 ack needs_user (best-effort、 失敗は None = 判定 off で degrade)
         let needs_user_view = match crate::repo::daemon_wire::call(
             "/api/wire/needs-user-pending",
             serde_json::json!({ "agent": agent_addr }),
@@ -461,7 +405,6 @@ async fn progress(format: &str) -> Result<()> {
     Ok(())
 }
 
-/// `--format table` の簡易テーブル出力 (機械処理向けじゃない、 human 用)
 fn print_table(view: &serde_json::Value) {
     print!("{}", render_table(view));
 }
@@ -485,8 +428,6 @@ fn render_table(view: &serde_json::Value) -> String {
         writeln!(out, "  (no subs)").unwrap();
         return out;
     }
-    // needs-you (awaiting_user) を先頭に浮かせる (= ユーザが見るべき行を最初に。 stable sort
-    // なので残りの順序は不変)
     subs.sort_by_key(|w| w.get("flow_state").and_then(|v| v.as_str()) != Some("awaiting_user"));
     let needs_you = subs
         .iter()
@@ -534,8 +475,6 @@ fn render_table(view: &serde_json::Value) -> String {
             .pointer("/sub_status/branch")
             .and_then(|v| v.as_str())
             .unwrap_or("-");
-        // flow_state を emoji label に変換 (serde 経由で FlowState に戻す — 手書き match は
-        // 状態追加時の漏れ源 (awaiting_user で発覚) なので撤去。 FSM 未 derive は "-")
         let mode_label = w
             .get("flow_state")
             .cloned()
@@ -576,10 +515,8 @@ mod tests {
         assert!(err.to_string().contains("task_spec ファイル読み込み失敗"));
     }
 
-    /// table 出力は repo + subs の最低限を含む (= flow_state MODE column 込み)
     #[test]
     fn print_table_smoke() {
-        // smoke: panic しないことだけ確認 (stdout は捕捉しない、 simple coverage)
         let v = serde_json::json!({
             "repo": "demo",
             "root": { "address": "agent@demo", "unread_wire_count": 0 },
@@ -603,7 +540,6 @@ mod tests {
                 "state_reason": "sub posted question, awaiting root reply",
                 "last_state_transition_at": 1_000_000_000_000_i64,
             }, {
-                // awaiting_user: serde 経由の label 変換 + needs-you 先頭 sort の経路を踏む
                 "name": "feat-b",
                 "address": "agent@demo/feat-b",
                 "state": "Running",

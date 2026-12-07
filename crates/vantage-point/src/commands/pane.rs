@@ -1,7 +1,3 @@
-//! `vp pane` サブコマンド
-//!
-//! board 操作（コンテンツ表示・クリア・item 削除）を CLI から実行する。
-
 use anyhow::Result;
 use clap::Subcommand;
 
@@ -54,7 +50,6 @@ pub enum PaneCommands {
     },
 }
 
-/// `vp pane` を実行
 pub fn execute(cmd: PaneCommands, config: &Config) -> Result<()> {
     match cmd {
         PaneCommands::Show {
@@ -80,7 +75,6 @@ pub fn execute(cmd: PaneCommands, config: &Config) -> Result<()> {
                 content: content_enum,
                 append,
                 title,
-                // CLI 実行 cwd の Lane を stamp（sub lane dir からならその board に届く）
                 lane: Some(crate::mcp::SelfLane::detect().lane_name),
                 scope: None,
             };
@@ -91,8 +85,6 @@ pub fn execute(cmd: PaneCommands, config: &Config) -> Result<()> {
                 serde_json::to_value(&msg)?,
             )?;
 
-            // 貼った item の id（repo 側が採番して返す）を出す — script / plugin の mod が
-            // これを控えて MCP `update` で 1 枚を差し替える経路。
             match res.get("id").and_then(|v| v.as_str()) {
                 Some(id) => println!("Content displayed in pane '{}' (id={})", pane_id, id),
                 None => println!("Content displayed in pane '{}'", pane_id),
@@ -119,8 +111,6 @@ pub fn execute(cmd: PaneCommands, config: &Config) -> Result<()> {
         }
         PaneCommands::Delete { item_id, target } => {
             let repo_path = resolve_repo_path_from_target(target.as_deref(), config)?;
-            // payload は repo 側 `board::handle_board_delete_item` の形（item_id + lane。scope 省略 = lane board）。
-            // lane は CLI 実行 cwd から stamp（`show` と同じ — sub lane dir からならその board）。
             let payload = serde_json::json!({
                 "item_id": item_id,
                 "lane": crate::mcp::SelfLane::detect().lane_name,

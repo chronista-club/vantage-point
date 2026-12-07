@@ -1,5 +1,3 @@
-//! サンドボックス化 Luau VM ランタイムと無停止ホットリロード管理。
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,13 +16,10 @@ use crate::resolver::{
 };
 use crate::state::{ScriptAction, VpState};
 
-/// 既定の Luau VM メモリ上限（4 MiB）。
 pub const DEFAULT_MEMORY_LIMIT: usize = 4 * 1024 * 1024;
 
-/// 既定の 1 呼び出しあたり命令割り込み上限（100,000 回）。
 pub const DEFAULT_INSTRUCTION_LIMIT: usize = 100_000;
 
-/// スクリプト実行・ロードのエラー。
 #[derive(Debug, Error)]
 pub enum ScriptError {
     #[error("{0}")]
@@ -37,7 +32,6 @@ pub enum ScriptError {
     },
 }
 
-/// Devices UI / `vp midi scripts` に返す 1 機材分のスクリプト状態サマリ。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptStatusSummary {
     pub gear_id: String,
@@ -46,7 +40,6 @@ pub struct ScriptStatusSummary {
     pub error: Option<String>,
 }
 
-/// `on_midi` へ渡すアクション収集ハンドル（Luau UserData）。
 #[derive(Clone, Default)]
 struct VpActionsHandle {
     actions: Arc<Mutex<Vec<ScriptAction>>>,
@@ -104,7 +97,6 @@ impl UserData for VpActionsHandle {
                         "set_pane_share: share must be a finite number".into(),
                     ));
                 }
-                // Luau 側は 1..=8、内部 wire は vpFleet と整合する 0..=7 に揃える
                 this.actions.lock().expect("actions lock poisoned").push(
                     ScriptAction::SetPaneShare {
                         pane_index: (pane_index - 1) as u8,
@@ -133,7 +125,6 @@ impl UserData for VpActionsHandle {
         });
 
         methods.add_method("set_editor_knob", |_, this, (slot, value): (i64, f64)| {
-            // slot はノブ番号バッジ [1]〜[8] と同じ 1-based のまま wire に出す
             if !(1..=8).contains(&slot) {
                 return Err(mlua::Error::RuntimeError(format!(
                     "set_editor_knob: slot must be 1..=8, got {slot}"
@@ -162,13 +153,11 @@ impl VpActionsHandle {
     }
 }
 
-/// Luau の整数 `delta` を wire の `i32` に収める（範囲外はスクリプトのエラーにする）。
 fn delta_to_i32(name: &str, delta: i64) -> mlua::Result<i32> {
     i32::try_from(delta)
         .map_err(|_| mlua::Error::RuntimeError(format!("{name}: delta out of i32 range: {delta}")))
 }
 
-/// `render_leds` へ渡す出力宣言ハンドル（Luau UserData）。
 #[derive(Clone, Default)]
 struct MidiOutHandle {
     frame: Arc<Mutex<MidiOutFrame>>,
@@ -245,7 +234,6 @@ impl UserData for MidiOutHandle {
     }
 }
 
-/// 1 スクリプト分のサンドボックス化 Luau VM。
 struct CompiledVm {
     lua: Lua,
     steps: Arc<AtomicUsize>,
@@ -473,9 +461,6 @@ fn vp_state_to_lua(lua: &Lua, state: &VpState) -> mlua::Result<Table> {
     Ok(root)
 }
 
-/// 単一スクリプトソースをサンドボックス内で構文・ロード検証する（`vp midi scripts check` 用）。
-///
-/// ロードに加えて空 `VpState` で `render_leds` が例外を投げないことも確認する。
 pub fn check_script_source(chunk_name: &str, source: &str) -> Result<(), ScriptError> {
     let vm = CompiledVm::compile(chunk_name, source)?;
     let _ = vm.call_render_leds(&VpState::default())?;
@@ -531,7 +516,6 @@ struct GearSlot {
     reconciler: LedReconciler,
     /// 直近でロードを試みたソースのスタンプ（同じ壊れたファイルを毎 tick 再コンパイルしないため）
     attempted_stamp: Option<SourceStamp>,
-    /// 直近の正常 VM と再初期化用ソース
     vm: Option<CompiledVm>,
     cached_source: Option<(String, String)>,
     load_error: Option<String>,
@@ -562,8 +546,6 @@ impl GearSlot {
             .or(self.render_leds_error.as_deref())
     }
 
-    /// ソース変化（mtime / len / Builtin⇄User 切替）を検知したら再コンパイルする。
-    /// エラー時は直前の正常 VM を保持し、`load_error` に記録する。
     fn ensure_loaded(&mut self, resolved: &ResolvedScript) {
         let stamp = match read_stamp(resolved) {
             Ok(s) => s,
@@ -600,7 +582,6 @@ impl GearSlot {
                 self.load_error = None;
                 self.on_midi_error = None;
                 self.render_leds_error = None;
-                // ホットリロード時は新スクリプトの LED 宣言を全件投影し直す
                 self.reconciler.reset();
             }
             Err(e) => {
@@ -610,7 +591,6 @@ impl GearSlot {
         }
     }
 
-    /// LED キャッシュとスクリプト内ローカル状態（`held` 等）をリセットする。
     fn reset_state(&mut self) {
         self.reconciler.reset();
         if let Some((ref chunk_name, ref source)) = self.cached_source
@@ -621,7 +601,6 @@ impl GearSlot {
     }
 }
 
-/// daemon が所有する全機材分の Luau スクリプトホスト。
 pub struct MidiScriptHost {
     scripts_dir: PathBuf,
     slots: BTreeMap<String, GearSlot>,
@@ -639,12 +618,10 @@ impl MidiScriptHost {
         &self.scripts_dir
     }
 
-    /// 指定機材がスクリプト対象か（ユーザー配置またはビルトインが解決できるか）。
     pub fn has_script(&self, gear_id: &str, profile_id: &str) -> bool {
         resolve_script(&self.scripts_dir, gear_id, profile_id).is_some()
     }
 
-    /// 生 MIDI バイト列を `on_midi(msg, state, act)` に渡し、収集したアクション列を返す。
     pub fn on_midi(
         &mut self,
         gear_id: &str,
@@ -682,7 +659,6 @@ impl MidiScriptHost {
         }
     }
 
-    /// `render_leds(state, out)` を呼び、`LedReconciler` で差分計算した送信バイト列を返す。
     pub fn render_leds(
         &mut self,
         gear_id: &str,
@@ -721,33 +697,28 @@ impl MidiScriptHost {
         }
     }
 
-    /// 1 機材の `LedReconciler` のみをリセットする（`led-mode` 変更直後など）。
     pub fn reset_leds(&mut self, gear_id: &str) {
         if let Some(slot) = self.slots.get_mut(gear_id) {
             slot.reconciler.reset();
         }
     }
 
-    /// 1 機材の `LedReconciler` と VM 内状態（`held` 等）をリセットする（lease 解放時）。
     pub fn reset_gear(&mut self, gear_id: &str) {
         if let Some(slot) = self.slots.get_mut(gear_id) {
             slot.reset_state();
         }
     }
 
-    /// スクリプトが存在しなくなった機材のスロットと VM を破棄する。
     pub fn evict_gear(&mut self, gear_id: &str) {
         self.slots.remove(gear_id);
     }
 
-    /// 全機材の `LedReconciler` と VM 内状態をリセットする（daemon 終了時の解放）。
     pub fn reset_all(&mut self) {
         for slot in self.slots.values_mut() {
             slot.reset_state();
         }
     }
 
-    /// 現在解決・ロードされているスクリプトの状態一覧を返す（UI / CLI 表示用）。
     pub fn status_summaries(
         &mut self,
         known_gears: &[(String, String)],
@@ -756,7 +727,6 @@ impl MidiScriptHost {
         let mut seen_paths = BTreeSet::new();
         let mut summaries = Vec::new();
 
-        // 1. 既知の LNX 機材（snapshot 由来）を優先してリフレッシュ
         for (gear_id, profile_id) in known_gears {
             if let Some(resolved) = resolve_script(&self.scripts_dir, gear_id, profile_id) {
                 let slot = self
@@ -776,7 +746,6 @@ impl MidiScriptHost {
             }
         }
 
-        // 2. snapshot に載っていないユーザー配置 `.luau` も列挙
         for (stem, _) in list_user_script_stems(&self.scripts_dir) {
             let normalized_gear = if stem == BUILTIN_NANOKONTROL2_NAME {
                 "nanokontrol".to_string()
@@ -808,7 +777,6 @@ impl MidiScriptHost {
             }
         }
 
-        // 3. ビルトイン nanokontrol2 がまだ出ていなければ常に表示
         if !seen.contains("nanokontrol")
             && !seen.contains(BUILTIN_NANOKONTROL2_NAME)
             && let Some(resolved) = resolve_script(&self.scripts_dir, "nanokontrol", "nanokontrol")
@@ -830,7 +798,6 @@ impl MidiScriptHost {
         summaries
     }
 
-    /// Devices UI トグル解放用の対応 `gear_id` / `profile_id` 一覧を返す。
     pub fn supported_gears(&self, known_gears: &[(String, String)]) -> Vec<String> {
         let mut set: BTreeSet<String> = ["roto", "lpd8", "xtouch", "nanokontrol"]
             .into_iter()
@@ -853,7 +820,6 @@ impl MidiScriptHost {
         set.into_iter().collect()
     }
 
-    /// 1 機材の最新エラーを返す（テスト・診断用）。
     pub fn last_error(&self, gear_id: &str) -> Option<&str> {
         self.slots.get(gear_id).and_then(GearSlot::last_error)
     }
@@ -931,7 +897,6 @@ mod tests {
         let closed = sample_state(Some("vp/lane/lead"));
         let open = editor_state(1, 2);
 
-        // CYCLE (CC 46) は Editor の開閉に関わらず toggle_editor（押下エッジで 1 回）
         assert_eq!(
             nk(&mut host, 46, 127, &closed),
             vec![ScriptAction::ToggleEditor]
@@ -947,7 +912,6 @@ mod tests {
         );
         nk(&mut host, 46, 0, &open);
 
-        // 閉じている時: ノブは従来どおり pane share、MARKER / ◀◀▶▶ は何もしない
         assert_eq!(
             nk(&mut host, 16, 127, &closed),
             vec![ScriptAction::SetPaneShare {
@@ -963,7 +927,6 @@ mod tests {
             nk(&mut host, cc, 0, &closed);
         }
 
-        // 開いている時: ノブ 1〜8 は set_editor_knob（slot は 1-based のまま）
         assert_eq!(
             nk(&mut host, 16, 127, &open),
             vec![ScriptAction::SetEditorKnob {
@@ -978,7 +941,6 @@ mod tests {
                 value: 0.0
             }]
         );
-        // MARKER ◀▶ = タブ、◀◀▶▶ = バンク（押下エッジで 1 回）
         assert_eq!(
             nk(&mut host, 61, 127, &open),
             vec![ScriptAction::StepEditorTab { delta: -1 }]
@@ -997,8 +959,6 @@ mod tests {
             vec![ScriptAction::StepEditorBank { delta: 1 }]
         );
 
-        // ◀◀ を押したまま閉じ、閉じている間に離しても、開き直した最初の押下は効く
-        //（閉じている間も押下状態だけは追う — 追わないと held が残って 1 回飲まれる）
         assert_eq!(
             nk(&mut host, 43, 127, &open),
             vec![],
@@ -1010,7 +970,6 @@ mod tests {
             vec![ScriptAction::StepEditorBank { delta: -1 }]
         );
 
-        // 常時有効: フェーダー / S ボタン / TRACK は Editor が開いていても従来どおり
         assert_eq!(
             nk(&mut host, 0, 127, &open),
             vec![ScriptAction::SetPaneShare {
@@ -1039,7 +998,6 @@ mod tests {
                 .map(|f| f[2])
         };
 
-        // 閉じている: S1..S8 の 8 本 + CYCLE / ◀◀ / ▶▶ の 3 本、全部消灯（S1 以外）
         let closed = sample_state(Some("vp/lane/lead"));
         let first = host.render_leds("nanokontrol", "nanokontrol", true, &closed);
         assert_eq!(first.len(), 11);
@@ -1047,15 +1005,12 @@ mod tests {
         assert_eq!(led(&first, 43), Some(0));
         assert_eq!(led(&first, 44), Some(0));
 
-        // 開いて 1/2 バンク: CYCLE と ▶▶ だけ点く（差分は reconciler の key 順）
         let diff = host.render_leds("nanokontrol", "nanokontrol", true, &editor_state(1, 2));
         assert_eq!(diff, vec![vec![0xB0, 44, 127], vec![0xB0, 46, 127]]);
 
-        // 2/2 バンク: ◀◀ 点灯、▶▶ 消灯
         let diff = host.render_leds("nanokontrol", "nanokontrol", true, &editor_state(2, 2));
         assert_eq!(diff, vec![vec![0xB0, 43, 127], vec![0xB0, 44, 0]]);
 
-        // 閉じたら 3 本とも消える
         let diff = host.render_leds("nanokontrol", "nanokontrol", true, &closed);
         assert_eq!(diff, vec![vec![0xB0, 43, 0], vec![0xB0, 46, 0]]);
     }
@@ -1097,7 +1052,6 @@ end
             "value は 0..=1 にクランプされる"
         );
 
-        // 閉じている state では section が nil、数値は 0
         let closed_check = r#"
 function on_midi(msg, state, act)
   assert(state.editor.open == false)
@@ -1143,7 +1097,6 @@ end
         let mut host = MidiScriptHost::new(dir.path().to_path_buf());
         let state = sample_state(Some("vp/lane/lead"));
 
-        // S1 押下エッジ: 1 回だけ発火、リピート無視、解放後の再押下で再発火
         assert_eq!(
             host.on_midi("nanokontrol", "nanokontrol", &[0xB0, 32, 127], &state),
             vec![ScriptAction::SelectPin { slot: 1 }]
@@ -1161,7 +1114,6 @@ end
             vec![ScriptAction::SelectPin { slot: 1 }]
         );
 
-        // TRACK ◀ / ▶ (CC 58 / 59)
         assert_eq!(
             host.on_midi("nanokontrol", "nanokontrol", &[0xB0, 58, 127], &state),
             vec![ScriptAction::StepLane { delta: -1 }]
@@ -1171,7 +1123,6 @@ end
             vec![ScriptAction::StepLane { delta: 1 }]
         );
 
-        // フェーダー 1 (CC 0) & ノブ 8 (CC 23) → 0-based pane_index 0 / 7
         let fader = host.on_midi("nanokontrol", "nanokontrol", &[0xB0, 0, 127], &state);
         assert_eq!(
             fader,
@@ -1189,13 +1140,11 @@ end
             }]
         );
 
-        // Ch2 は無視
         assert!(
             host.on_midi("nanokontrol", "nanokontrol", &[0xB1, 32, 127], &state)
                 .is_empty()
         );
 
-        // LED 初回投影: S1 のみ 127、S2..S8 は 0、Editor の 3 本は消灯（計 11 本）
         let leds = host.render_leds("nanokontrol", "nanokontrol", true, &state);
         assert_eq!(leds.len(), 11, "S1..S8 + CYCLE / ◀◀ / ▶▶");
         assert_eq!(leds[0], vec![0xB0, 32, 127]);
@@ -1203,18 +1152,15 @@ end
             assert_eq!(*led, vec![0xB0, 32 + i as u8, 0]);
         }
 
-        // 同状態なら差分 0
         assert!(
             host.render_leds("nanokontrol", "nanokontrol", true, &state)
                 .is_empty()
         );
 
-        // active_lane が pin #3 に移ったら S1 消灯 + S3 点灯の 2 本だけ
         let next_state = sample_state(Some("vp/lane/sub"));
         let diff = host.render_leds("nanokontrol", "nanokontrol", true, &next_state);
         assert_eq!(diff, vec![vec![0xB0, 32, 0], vec![0xB0, 34, 127]]);
 
-        // reset_gear で held 状態も LED 投影もリセットされる
         host.on_midi("nanokontrol", "nanokontrol", &[0xB0, 33, 127], &next_state);
         host.reset_gear("nanokontrol");
         assert_eq!(
@@ -1252,7 +1198,6 @@ end
 
     #[test]
     fn sandbox_blocks_memory_exhaustion_and_disallows_state_mutation_and_unsafe_io() {
-        // メモリ上限超過（4 MiB 超の巨大文字列確保）
         let oom = "function on_midi()\n  local s = 'x'\n  for i = 1, 30 do s = s .. s end\nend\n";
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("oom.luau"), oom).unwrap();
@@ -1261,7 +1206,6 @@ end
         assert!(host.on_midi("oom", "oom", &[0xB0, 1, 1], &state).is_empty());
         assert!(host.last_error("oom").is_some(), "メモリ上限超過を捕捉");
 
-        // io / os.execute 不在 & state 読み取り専用
         let io_check = r#"
 function on_midi(msg, state, act)
   assert(io == nil, "io must not exist")
@@ -1278,7 +1222,6 @@ end
             }]
         );
 
-        // state テーブルへの書き込みは拒否される
         let mutate_state =
             "function on_midi(msg, state, act)\n  state.active_lane = 'hacked'\nend\n";
         std::fs::write(dir.path().join("mut.luau"), mutate_state).unwrap();
@@ -1307,7 +1250,6 @@ end
         );
         assert_eq!(host.last_error("zenith2"), None);
 
-        // 壊れたスクリプトに書き換え（長さも変えて確実に変更検知）
         std::fs::write(&script, "function on_midi( BROKEN SYNTAX !!!").unwrap();
         assert_eq!(
             host.on_midi("zenith2", "zenith2", &[0xB0, 1, 127], &state),
@@ -1320,7 +1262,6 @@ end
             "エラーにファイル名を含む: {err}"
         );
 
-        // 正常スクリプトへ修正すると自動復帰してエラー解除
         std::fs::write(
             &script,
             "function on_midi(msg, state, act)\n  act:select_pin(4)\nend\n-- fixed",
@@ -1355,7 +1296,6 @@ end
         assert!(!gears.contains(&"generic".to_string()));
         assert!(!gears.contains(&"minilab".to_string()));
 
-        // generic:My Synth と generic_My_Synth.luau が重複サマリにならないこと
         let mut host = host;
         let summaries = host.status_summaries(&known);
         let generic_entries: Vec<_> = summaries

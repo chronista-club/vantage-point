@@ -1,5 +1,3 @@
-//! Codex の未回答 server request（design 67）。台帳（受理・許可可否・応答の形）は共有
-//! `agent-chat-host`（design 86）。ここは VP の表示語彙への射影と回答の読み替えだけを持つ。
 use agent_chat_host::codex_interactions::{
     self as shared, Decision, Interaction, InteractionKind, Notice,
 };
@@ -22,7 +20,6 @@ impl Interactions {
         self.0.clear();
     }
 
-    /// 未回答が減ったら true（snapshot の再送が要る）。
     pub fn observe(&mut self, method: &str, params: &Value) -> bool {
         self.0.observe(method, params)
     }
@@ -38,7 +35,6 @@ impl Interactions {
         self.0.receive(id, method, params, thread, turn).map(|_| ())
     }
 
-    /// 検証を終えるまでは要求を消費しない。回答本文は保存しない。
     pub fn begin_response(
         &mut self,
         request_id: &str,
@@ -51,13 +47,9 @@ impl Interactions {
             .kind;
         let decision = match decision {
             PermissionDecision::Deny { .. } => Decision::Deny,
-            // 権限要求に選択なしの許可は受けない（nightly の VP `codex_permissions::response` と同じ Err）。
-            // 共有台帳の `Allow{answers:None}` は「要求した権限を turn 一括で許可」= GFP が UI で明示する
-            // 経路で、VP の UI は必ず選択を送る。設定省略を full access の選択と読み替えない（design 86）。
             PermissionDecision::Allow { answers: None } if kind == InteractionKind::Permissions => {
                 return Err("権限の選択がありません".into());
             }
-            // MCP 手続きの UI は中断を `{"action":"cancel"}` の回答として送る。
             PermissionDecision::Allow { answers }
                 if kind.is_mcp() && answers.as_ref() == Some(&json!({"action":"cancel"})) =>
             {
@@ -85,9 +77,7 @@ fn copy(detail: &mut Map<String, Value>, view: &Interaction, keys: &[(&str, &str
     }
 }
 
-/// 共有台帳の要求を VP のカード（`codex_interactions` の語彙）へ写す。
 fn project(view: &Interaction) -> CodexInteraction {
-    // MCP のツール実行承認は、VP の UI では項目の無い MCP 手続きとして見せる（会話内許可は未表示）。
     let (kind, title) = match view.kind {
         InteractionKind::Question => ("question", "Codex からの質問"),
         InteractionKind::McpApproval | InteractionKind::McpElicitation => {
@@ -100,7 +90,6 @@ fn project(view: &Interaction) -> CodexInteraction {
     };
     let mut detail = Map::new();
     match view.kind {
-        // 専用の表示がサーバー名と検証済みの項目を持つ。
         InteractionKind::Question | InteractionKind::McpApproval => {}
         InteractionKind::McpElicitation => {
             if let Some(Notice::UnsupportedMcp(message)) = &view.notice {
@@ -166,7 +155,6 @@ fn project(view: &Interaction) -> CodexInteraction {
     }
 }
 
-// 台帳の判断（受理・許可可否・応答の形）は共有 crate のテストが持つ。ここは射影と読み替え。
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,7 +203,6 @@ mod tests {
         assert_eq!(views[1].title, "コマンド実行の承認");
         assert!(!views[1].can_accept);
         assert!(views[1].details.contains("承認対象を取得できない"));
-        // コマンド承認の詳細は従来どおり native の項目名。実行環境は出さない
         assert!(views[1].details.contains("\"cwd\""));
         assert!(!views[1].details.contains("environmentId"));
 
@@ -237,7 +224,6 @@ mod tests {
         assert_eq!(view.questions.len(), 2);
     }
 
-    /// ツール実行承認は VP では項目の無い MCP 手続きとして見せ、従来の回答で応答できる。
     #[test]
     fn interactions_tool_call_approval_keeps_the_mcp_card_and_answers() {
         let params = json!({"threadId":"thread","turnId":"turn","serverName":"docs",
@@ -287,9 +273,7 @@ mod tests {
         }
     }
 
-    /// 権限要求に選択なしの許可（`answers: None`）は受けない — nightly の VP（`codex_permissions::response`）
-    /// と同じ Err。共有台帳の `Allow{answers:None}` は「要求した権限を turn 一括で許可」（GFP が UI で
-    /// 明示する経路）なので、VP の射影で止めないと設定省略が full access の選択に化ける（design 86）。
+    // 選択なしの Allow は共有台帳で turn 全体への許可になるため、VP では明示選択を要求する。
     #[test]
     fn interactions_permissions_reject_allow_without_selection() {
         let mut pending = Interactions::default();
@@ -309,7 +293,6 @@ mod tests {
             .begin_response(&id, &PermissionDecision::Allow { answers: None })
             .expect_err("選択なしの許可は Err");
         assert!(err.contains("権限の選択がありません"), "{err}");
-        // 検証で止めた要求は消費されず、明示の選択で改めて応答できる。
         assert_eq!(
             reply(
                 &mut pending,
@@ -322,7 +305,6 @@ mod tests {
         );
     }
 
-    /// 一般の MCP 手続きは型付きの値と中断を従来の形で返す。未対応形式は理由を見せる。
     #[test]
     fn interactions_mcp_form_answers_and_unsupported_reason() {
         let mut pending = Interactions::default();
@@ -348,7 +330,6 @@ mod tests {
             ),
             json!({"id":"mcp-1","result":{"action":"accept","content":{"count":2},"_meta":null}})
         );
-        // 送信中は二重回答を受けない
         assert!(
             pending
                 .begin_response(

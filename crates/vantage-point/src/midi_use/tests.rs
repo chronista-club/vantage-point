@@ -1,4 +1,3 @@
-//! Regression coverage for mem_1Cg8P1aoBWatWQaaVTMXo5.
 use super::*;
 use crate::{capability::eventbus::EventBus, midi_access::OwnedPorts};
 use lnx_client::{Snapshot, protocol::wire::Reply};
@@ -131,7 +130,6 @@ impl Service {
                     break;
                 }
             }
-            // Stream handler cleanup and connection events are independent tasks.
             while !self.released_at_close.load(Ordering::SeqCst) {
                 tokio::task::yield_now().await;
             }

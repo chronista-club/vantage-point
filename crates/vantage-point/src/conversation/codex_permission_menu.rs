@@ -1,4 +1,3 @@
-//! 権限は native が所有する。候補取得では設定を書かず、明示選択だけを変更する。
 use super::super::event::{CodexPermissionChoice, ConversationEvent};
 use super::{RpcInner, native_queue};
 use serde_json::{Value, json};
@@ -163,7 +162,6 @@ pub(super) async fn control(
     action: Value,
 ) -> anyhow::Result<()> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
-    // GUI が切断しても書き込み途中で future を破棄しない。
     tokio::spawn(async move {
         let change = action["kind"] == "permissions";
         if change && action["choice"] == "full-access" {
@@ -245,8 +243,6 @@ pub(super) async fn control(
                     .runtime
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("実効権限が未確認です。"))?;
-                // 同値更新には native 通知が来ない。確認済みの選択は再送しない。
-                // 名前付き profile の再選択も、設定ファイルの再読込とは扱わない。
                 if runtime.preset.as_deref() == Some(choice.view.id.as_str())
                     || (choice.approval.is_none()
                         && runtime.profile.as_deref() == Some(choice.profile.as_str()))

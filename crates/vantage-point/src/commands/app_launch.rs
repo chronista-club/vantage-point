@@ -1,5 +1,3 @@
-//! macOS の bundle 起動コマンド。構築と実行を分け、GUI を立てずに検証する。
-
 use std::path::Path;
 use std::process::Command;
 
@@ -8,7 +6,6 @@ pub(crate) fn launch_services_command(
     stdout_log: &Path,
     daemon_log: &Path,
 ) -> std::io::Result<Option<Command>> {
-    // PATH の symlink や相対 VP_APP_BIN も、選ばれた実体の bundle に解決する。
     let bin = dunce::canonicalize(bin)?;
     let Some(macos) = bin.parent().filter(|p| p.ends_with("Contents/MacOS")) else {
         return Ok(None);
@@ -36,7 +33,6 @@ pub(crate) fn launch_services_command(
 
 #[cfg(test)]
 mod tests {
-    // task: mem_1CgDrXvGhTr9k3kqbV4M2N
     use super::*;
     use std::ffi::OsStr;
     use std::path::PathBuf;

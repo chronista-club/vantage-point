@@ -1,9 +1,3 @@
-//! 偽の ACP agent（メモリの中の JSON-RPC の相手）— 実 CLI 無しで [`super::AcpAgentHost`] と pump を確かめる。
-//!
-//! 共有 crate の `tests/fake_agent.rs` と同じ作り（SDK の `Channel::duplex()` の片側で、生の
-//! JSON-RPC を返す）。違いは、turn の中身をテストが 1 手ずつ進められること（[`Step`]）—
-//! 「turn の最中に履歴を配り直す」場面で、どこまで流れた時点かをテストが決める。
-
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -12,56 +6,35 @@ use futures::StreamExt as _;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-/// turn の中でテストが進める 1 手。
 pub(crate) enum Step {
-    /// `session/update` を 1 件流す。
     Update(Value),
-    /// 待たせている `session/prompt` のうち、いちばん古い 1 本に応答する（turn の終わり。
-    /// steer で複数が待っている時は、engine が前の prompt から返すのと同じ並び）。
     EndTurn,
-    /// 接続を閉じる（engine が終了した）。
     Close,
-    /// 待たせている `session/set_config_option` に応答する（[`Script::hold_config`]）。
     ReleaseConfig,
-    /// agent から `elicitation/create`（構造化質問）を送る。`sessionId` は偽の agent が埋める。
-    /// client の応答は log に `elicitation/response` として残る。
     Elicit(Value),
 }
 
-/// 偽の agent が送る `elicitation/create` の JSON-RPC id。
 const ELICIT_ID: &str = "elicit-1";
 
-/// 接続の台本。
 #[derive(Clone, Default)]
 pub(crate) struct Script {
-    /// `session/load` の応答の前に流す update（過去の会話）。
     pub replay: Vec<Value>,
-    /// `session/new` / `session/load` / `session/set_config_option` が返す configOptions。
     pub config: Vec<Value>,
-    /// `session/load` を失敗させる。
     pub load_error: bool,
-    /// `session/set_config_option` の応答を、テストの [`Step::ReleaseConfig`] まで待たせる
-    /// （設定の当て直しに時間がかかる engine）。
     pub hold_config: bool,
-    /// model の切替で返す別の設定面（Grok の候補依存を再現）。
     pub config_after_model: Option<Vec<Value>>,
-    /// 指定軸の切替を拒否する。
     pub reject_config: Option<String>,
-    /// 成功応答でも現在値を変えない engine を再現する。
     pub ignore_config: bool,
 }
 
-/// 偽の agent が受けた要求と通知（method, params）。
 pub(crate) type Log = Arc<Mutex<Vec<(String, Value)>>>;
 
-/// テストが握る側。
 pub(crate) struct FakeAgent {
     pub steps: mpsc::UnboundedSender<Step>,
     pub log: Log,
 }
 
 impl FakeAgent {
-    /// 偽の agent と、host に渡す connector を作る。
     pub(crate) fn new(script: Script) -> (Self, FakeConnector) {
         let (steps, rx) = mpsc::unbounded_channel();
         let log = Log::default();
@@ -98,7 +71,6 @@ impl FakeAgent {
         self.steps.send(Step::Elicit(form)).expect("偽の agent");
     }
 
-    /// `method` の要求か通知が届くまで待つ（turn が始まる前に update を流さないため）。
     pub(crate) async fn wait_for(&self, method: &str) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         while !self.methods().iter().any(|m| m == method) {
@@ -111,7 +83,6 @@ impl FakeAgent {
         }
     }
 
-    /// 受けた method の並び。
     pub(crate) fn methods(&self) -> Vec<String> {
         self.log
             .lock()
@@ -130,7 +101,6 @@ pub(crate) fn user_text(text: &str) -> Value {
     json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": text}})
 }
 
-/// host に渡す接続の作り方（立て直しのたびに新しい偽の agent をつなぐ）。
 pub(crate) struct FakeConnector {
     script: Script,
     steps: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Step>>>,
@@ -181,7 +151,6 @@ async fn run(
     steps: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Step>>>,
     log: Log,
 ) {
-    // 接続が生きている間、この接続が手を受ける（立て直しの後は次の接続が受ける）。
     let mut steps = steps.lock().await;
     let mut session = "new-1".to_string();
     let mut pending_prompts = VecDeque::new();
@@ -279,7 +248,6 @@ async fn run(
                         Ok(json!({"configOptions": script.config}))
                     }
                     "session/prompt" => {
-                        // 応答はテストの `EndTurn` まで待たせる。
                         pending_prompts.push_back(request.id.clone());
                         continue;
                     }
@@ -302,8 +270,6 @@ async fn run(
                 }
             }
             RawJsonRpcMessage::Response(response) => {
-                // 偽の agent が client へ送る要求は今は elicitation だけだが、名札は id で決める
-                // （別の要求を足した時に、テストが他の応答を拾わないように）。
                 let value = serde_json::to_value(&response).unwrap_or_default();
                 if value["id"] == ELICIT_ID {
                     log.lock()

@@ -1,4 +1,3 @@
-//! Adapter to the lnx setup contract; no physical port access.
 use crate::{
     roto_setup::{Generated, SETUP},
     roto_setup_sync::{Status, Transport},
@@ -62,7 +61,7 @@ impl Transport for Client {
         lease: &str,
         generated: Generated,
     ) -> anyhow::Result<Status> {
-        // KDL's content is JSON; decode with the upstream SDK before crossing the boundary.
+        // KDL の content は JSON なので、境界を越える前に upstream SDK で decode する。
         let content = serde_json::from_value(generated.content)?;
         let reply = self
             .apply_gear_setup(&ApplyGearSetup {
@@ -86,8 +85,6 @@ mod tests {
             "colors":vec!["#44c2b5"; 8], "dimGain":0.25})
     }
 
-    /// Run explicitly with the pinned upstream gear_fixture. It supplies fake
-    /// devices and never opens CoreMIDI/Serial; the endpoint lives only in TempDir.
     #[tokio::test]
     #[ignore = "requires LNX_TEST_SERVER built from the pinned SDK revision"]
     async fn isolated_sdk_loopback_registers_applies_and_caches_confirmed_content() {

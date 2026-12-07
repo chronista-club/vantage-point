@@ -1,6 +1,3 @@
-//! 起動時のログ詳細度と子プロセスへの環境継承を、daemon を起動せず検証する。
-//! Spec: mem_1CgEApaZrUnceK1YdA1fAX。
-
 use super::{Cli, Commands, Parser, configure_process};
 use std::process::Command;
 
@@ -129,7 +126,6 @@ fn logging_child() {
     tracing::info!(target: "vantage_point", "logging-info");
     tracing::debug!(target: "vantage_point", "logging-debug");
 
-    // PTY / chat と同じ OS の環境継承を使う。期待値の指定以外、環境を加工しない。
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",

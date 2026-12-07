@@ -1,40 +1,11 @@
-//! board（`pane_contents` table）の永続層。
-//!
-//! repo / lane の scope ごとに Canvas の item 列と cursor を持つ。**item の identity は
-//! repo が一元発行する**（doc 52 §5）ので、ここは read-modify-write を壊さないことだけを見る。
-//!
-//! ## 触ってはいけない順序
-//!
-//! - [`VpDb::append_board_item`]: 新 item を head に積んで capacity で trim した列を作り、
-//!   **その trim 後の列に対して** cursor を決める。cursor は既定で**据え置き**（scrollback）で、
-//!   NONE / 旧 head を見ていた（follow）/ trim で消える、の 3 場合だけ新 item へ昇格する。
-//!   trim の前に cursor を決めると evict 済みの item を指して主画面が無言で空白化する
-//!   （doc 52 §5「流されない」、regression は `test_board_cursor_survives_capacity_eviction`）。
-//!   cursor を動かすのは server 側の仕事で、view-local cursor は廃止済み
-//! - [`VpDb::update_board_item`]: **in-place**（read-modify-write）で cursor を動かさない
-//! - repo scope の隔離は `repo_path` 列が持つ（doc 44 §5.2）
-//!
-//! ⚠️ table 名 `pane_contents` は board への改名を保留してある（doc 47 の未決事項）。
-//! logic 側の owner は `repo/board.rs`。設計は [doc 62](../../../../docs/design/62-db-module-layout.md)。
+//! cursor は capacity で trim した後の列から決める。先に決めると evict 済みの item を指しうる。
 
 use anyhow::Result;
 
 use super::VpDb;
 
 impl VpDb {
-    // =========================================================================
-    // Pane Contents CRUD（Canvas ペイン状態の永続化）
-    // =========================================================================
-
-    /// board Canvas Stack Model の lane scope な永続状態を upsert する (= doc 19 + pp-content-persist)。
-    ///
-    /// - `lane_name`: None なら main (= 内部で `''` sentinel)、 Some(name) なら sub。 UNIQUE INDEX は
-    ///   (repo_path, lane_name, pane_id) のため root/sub は別 record として独立。
-    /// - `stack`: Canvas Stack (= items + cursor + capacity)。 None なら未保存。
-    /// - `ui_state`: visibility/collapsed/サイズ等。 None なら未保存。
-    /// - `content` / `content_type` / `title` は **現在 main pane で render 中の item の reflection**
-    ///   (= 旧 caller 互換)。 stack が主、 content は seek 用 fallback。
-    #[allow(clippy::too_many_arguments)] // pane_contents の field count に追従、 caller (route handler) も flat に展開する
+    #[allow(clippy::too_many_arguments)]
     pub async fn upsert_board_state(
         &self,
         repo_path: &str,
@@ -46,7 +17,6 @@ impl VpDb {
         stack: Option<&serde_json::Value>,
         ui_state: Option<&serde_json::Value>,
     ) -> Result<()> {
-        // IPC contract 上は lane_name: Option<&str> を維持しつつ、 DB row では '' sentinel に変換。
         let lane_sentinel = lane_name.unwrap_or("");
         self.db
             .query(
@@ -83,9 +53,6 @@ impl VpDb {
         Ok(())
     }
 
-    /// 特定 (repo_path, lane_name, pane_id) の board state を 1 件取得。 不在なら Ok(None)。
-    ///
-    /// 旧 record (= lane_name field なし) は schema DEFAULT '' で self-heal され、 main として読める。
     pub async fn load_board_state(
         &self,
         repo_path: &str,
@@ -111,23 +78,7 @@ impl VpDb {
         Ok(records.pop())
     }
 
-    // =========================================================================
-    // board モデル (2026-07-15): scope 別 Canvas board の CRUD
-    //
-    // board = board Canvas に show した item の scope 別永続リスト（repo が唯一の truth を持つ）。
-    // stack = { items: [...新→古], cursor: <id|NONE> } を pane_contents.stack に保存する。
-    // キーは (repo_path, scope, lane_name, pane_id)。 lane board は lane_name で lane ごとに
-    // 分離、 proj board は lane_name='' (repo 共有)。
-    // =========================================================================
-
-    /// board に item を atomic に head-push する（= mcp__show 着信 1 件）。
-    ///
-    /// - item を items の先頭に追加し（新→古）、 `capacity` を超えた末尾（最古）を切り、
-    ///   cursor を新 item に更新する。
-    /// - RMW を避け ON DUPLICATE KEY UPDATE 内の array 関数で atomic に行う
-    ///   （人/agent が連続 show した際の read-modify-write race を排除）。
-    /// - `item` は webview の BoardItem 形（camelCase: id/content/contentType/title/createdAt）。
-    ///   top-level content/content_type/title は「現在 main で見せる item の reflection」(seek fallback)。
+    // SQL 内で atomic に更新し、連続 show による read-modify-write の競合を避ける。
     pub async fn append_board_item(
         &self,
         repo_path: &str,
@@ -202,8 +153,6 @@ impl VpDb {
         Ok(())
     }
 
-    /// board から item を 1 件削除する（= thumbnail ✕）。 cursor が削除対象を指していたら
-    /// 削除後の先頭（最新）に fallback、 空なら NONE。
     pub async fn delete_board_item(
         &self,
         repo_path: &str,
@@ -212,7 +161,6 @@ impl VpDb {
         pane_id: &str,
         item_id: &str,
     ) -> Result<()> {
-        // SET 内の右辺は「更新前の stack」で評価されるため、 cursor 判定と items 更新は整合する。
         self.db
             .query(
                 "UPDATE pane_contents SET
@@ -236,15 +184,6 @@ impl VpDb {
         Ok(())
     }
 
-    /// board の item を id で **in-place 置換**する（= mcp__update、doc 52 §5）。
-    ///
-    /// stack 内の id 一致 item の content / contentType だけ差し替え、 id / title / createdAt は
-    /// 保つ（計器の更新 = 位置も生成時刻も動かさない。fresh 判定 createdAt<BOOT_TS のままなので
-    /// focus を奪わない）。cursor が対象を指していれば top-level reflection も更新する。
-    /// id 不一致は array::map が no-op（呼び出し側が事前に存在確認して loud error にする）。
-    // (repo_path, scope, lane_name, pane_id) の board-key 4 分割は sibling（append/delete）と
-    // 揃えているため、item_id + content + content_type を足すと 8 引数になる。bundle すると
-    // 兄弟と不整合になるので許容する。
     #[allow(clippy::too_many_arguments)]
     pub async fn update_board_item(
         &self,
@@ -283,8 +222,6 @@ impl VpDb {
             .bind(("item_id", item_id.to_string()))
             .bind(("content", content.to_string()))
             .bind(("content_type", content_type.to_string()))
-            // updatedAt は RFC3339 文字列で stamp（show の createdAt と型を揃える = 額縁が
-            // 一様に parse できる。time::now() の datetime 型だと read 時に型がばらつく）。
             .bind(("updated_at", chrono::Utc::now().to_rfc3339()))
             .await
             .map_err(|e| anyhow::anyhow!("board update 失敗: {}", e))?
@@ -293,12 +230,6 @@ impl VpDb {
         Ok(())
     }
 
-    /// board の cursor（= 注視 = main に出す item）を id で更新する（doc 52 §5 — cursor の
-    /// server 昇格。thumbnail click / scrollback で mako の注視を repo truth にする）。
-    ///
-    /// cursor が指す item の content / contentType を top-level reflection にも写す
-    /// （update_board_item の cursor 一致時と同じ扱い）。存在確認は呼び出し側が read-first で
-    /// 行う（無い id を渡すと WHERE の item 条件で no-op になり cursor は動かない = 安全側）。
     pub async fn set_board_cursor(
         &self,
         repo_path: &str,
@@ -330,7 +261,6 @@ impl VpDb {
         Ok(())
     }
 
-    /// board を空にする（= mcp__clear / Clear ボタン）。
     pub async fn clear_board(
         &self,
         repo_path: &str,
@@ -358,7 +288,6 @@ impl VpDb {
         Ok(())
     }
 
-    /// 特定 (repo_path, scope, lane_name, pane_id) の board を 1 件取得。 不在なら Ok(None)。
     pub async fn load_board(
         &self,
         repo_path: &str,
@@ -384,7 +313,6 @@ impl VpDb {
         Ok(records.pop())
     }
 
-    /// repoの全ペイン状態を取得
     pub async fn list_pane_contents(&self, repo_path: &str) -> Result<Vec<serde_json::Value>> {
         let mut result = self
             .db
@@ -396,7 +324,6 @@ impl VpDb {
         Ok(records)
     }
 
-    /// repoの全ペイン状態を削除
     pub async fn clear_pane_contents(&self, repo_path: &str) -> Result<()> {
         self.db
             .query("DELETE FROM pane_contents WHERE repo_path = $path")
@@ -413,11 +340,6 @@ impl VpDb {
 mod tests {
     use crate::db::make_test_db;
 
-    // =========================================================================
-    // Pane Contents CRUD テスト
-    // =========================================================================
-
-    /// 異なる repo_path のペインは list_pane_contents で見えない（repo分離）
     #[tokio::test]
     async fn test_pane_contents_repo_isolation() {
         let db = make_test_db().await;
@@ -448,18 +370,15 @@ mod tests {
         .await
         .unwrap();
 
-        // VP のペイン → VP の内容だけ見える
         let vp_panes = db.list_pane_contents("/repos/vp").await.unwrap();
         assert_eq!(vp_panes.len(), 1);
         assert_eq!(vp_panes[0]["content"], r#"{"Markdown":"VP の内容"}"#);
 
-        // Creo のペイン → Creo の内容だけ見える
         let creo_panes = db.list_pane_contents("/repos/creo").await.unwrap();
         assert_eq!(creo_panes.len(), 1);
         assert_eq!(creo_panes[0]["content"], r#"{"Markdown":"Creo の内容"}"#);
     }
 
-    /// clear_pane_contents は対象 repo_path のみ削除（他repoに影響なし）
     #[tokio::test]
     async fn test_pane_contents_clear_isolates_repos() {
         let db = make_test_db().await;
@@ -471,7 +390,6 @@ mod tests {
             .await
             .unwrap();
 
-        // VP のみクリア
         db.clear_pane_contents("/repos/vp").await.unwrap();
 
         let vp_panes = db.list_pane_contents("/repos/vp").await.unwrap();
@@ -481,11 +399,6 @@ mod tests {
         assert_eq!(creo_panes.len(), 1, "Creo のペインは残っている");
     }
 
-    // =========================================================================
-    // board Canvas Stack Model (lane scope) — pp-content-persist
-    // =========================================================================
-
-    /// 新 API: lane_name=None (main) と Some(name) (sub) が独立 record として共存できる
     #[tokio::test]
     async fn test_board_state_main_and_sub_independent() {
         let db = make_test_db().await;
@@ -528,7 +441,6 @@ mod tests {
         .await
         .unwrap();
 
-        // main 読み込み
         let main = db
             .load_board_state("/repos/vp", None, "board")
             .await
@@ -540,7 +452,6 @@ mod tests {
         );
         assert_eq!(main["stack"]["cursor"], "i1");
 
-        // sub 読み込み — main と独立した record
         let sub = db
             .load_board_state("/repos/vp", Some("foo"), "board")
             .await
@@ -549,12 +460,10 @@ mod tests {
         assert_eq!(sub["lane_name"], "foo");
         assert_eq!(sub["stack"]["cursor"], "i2");
 
-        // list_pane_contents は両方見える (repo scope)
         let all = db.list_pane_contents("/repos/vp").await.unwrap();
         assert_eq!(all.len(), 2, "root + sub で 2 record");
     }
 
-    /// upsert_board_state は同 (repo_path, lane_name, pane_id) で stack を上書きする (= roundtrip)
     #[tokio::test]
     async fn test_board_state_upsert_roundtrip() {
         let db = make_test_db().await;
@@ -598,12 +507,10 @@ mod tests {
         assert_eq!(rec["stack"]["cursor"], "a");
         assert_eq!(rec["stack"]["items"][0]["id"], "a");
 
-        // 1 record だけ (UPSERT 冪等)
         let all = db.list_pane_contents("/repos/vp").await.unwrap();
         assert_eq!(all.len(), 1);
     }
 
-    /// load_board_state: 不在の (repo_path, lane_name, pane_id) は Ok(None)
     #[tokio::test]
     async fn test_board_state_load_missing_returns_none() {
         let db = make_test_db().await;
@@ -614,8 +521,6 @@ mod tests {
         assert!(v.is_none());
     }
 
-    // ===== board モデル (2026-07-15): scope 別 board CRUD の SurrealQL 検証 =====
-
     fn mk_item(id: &str) -> serde_json::Value {
         serde_json::json!({
             "id": id, "content": id, "contentType": "markdown",
@@ -623,7 +528,6 @@ mod tests {
         })
     }
 
-    /// append は item を head-push し（新→古）、 cursor を新 item に更新、 capacity で最古を落とす。
     #[tokio::test]
     async fn test_board_append_head_push_cursor_and_cap() {
         let db = make_test_db().await;
@@ -637,14 +541,12 @@ mod tests {
             .await
             .unwrap()
             .expect("board 不在");
-        // head-push: 最新 c が先頭、 cap=2 で最古 a が落ちる → [c, b]
         assert_eq!(rec["stack"]["items"].as_array().unwrap().len(), 2);
         assert_eq!(rec["stack"]["items"][0]["id"], "c");
         assert_eq!(rec["stack"]["items"][1]["id"], "b");
         assert_eq!(rec["stack"]["cursor"], "c");
     }
 
-    /// delete: cursor が削除対象なら削除後の先頭に fallback、 非 cursor 削除は cursor 不変。
     #[tokio::test]
     async fn test_board_delete_item_cursor_fallback() {
         let db = make_test_db().await;
@@ -653,7 +555,6 @@ mod tests {
                 .await
                 .unwrap();
         }
-        // items=[c,b,a], cursor=c。 c を削除 → items=[b,a], cursor=b（先頭 fallback）。
         db.delete_board_item("/repos/vp", "lane", "wing", "board", "c")
             .await
             .unwrap();
@@ -667,7 +568,6 @@ mod tests {
         assert_eq!(items[0]["id"], "b");
         assert_eq!(rec["stack"]["cursor"], "b");
 
-        // items=[b,a], cursor=b。 a（非 cursor）削除 → cursor=b 不変。
         db.delete_board_item("/repos/vp", "lane", "wing", "board", "a")
             .await
             .unwrap();
@@ -683,24 +583,18 @@ mod tests {
         assert_eq!(rec["stack"]["items"].as_array().unwrap().len(), 1);
     }
 
-    /// scrollback で最古 item を pin した状態で show が来て、その item が capacity trim で
-    /// evict される場合、cursor は孤児化せず新 head に fallback する（team-b review、doc 52 §5
-    /// 「流されない」に反する孤児 cursor = 主画面が無言で空白化するのを防ぐ）。
     #[tokio::test]
     async fn test_board_cursor_survives_capacity_eviction() {
         let db = make_test_db().await;
-        // capacity=2 で a, b を貼る → items=[b,a]、cursor は head 追従で b。
         db.append_board_item("/repos/vp", "lane", "", "board", &mk_item("a"), 2)
             .await
             .unwrap();
         db.append_board_item("/repos/vp", "lane", "", "board", &mk_item("b"), 2)
             .await
             .unwrap();
-        // 最古の a を pin（scrollback で遡って見ている状態）。
         db.set_board_cursor("/repos/vp", "lane", "", "board", "a")
             .await
             .unwrap();
-        // c を貼る → items=[c,b]（a が evict）。cursor=a は消えるので新 head c に fallback。
         db.append_board_item("/repos/vp", "lane", "", "board", &mk_item("c"), 2)
             .await
             .unwrap();
@@ -721,8 +615,6 @@ mod tests {
         );
     }
 
-    /// update は id 一致 item の content/contentType を in-place 置換し、id/createdAt/位置は保つ。
-    /// cursor が対象を指していれば top-level content も反映する（doc 52 §5）。
     #[tokio::test]
     async fn test_board_update_item_in_place() {
         let db = make_test_db().await;
@@ -731,7 +623,6 @@ mod tests {
                 .await
                 .unwrap();
         }
-        // items=[c,b,a], cursor=c。 非 cursor の b を html で更新。
         db.update_board_item(
             "/repos/vp",
             "lane",
@@ -749,19 +640,15 @@ mod tests {
             .unwrap()
             .unwrap();
         let items = rec["stack"]["items"].as_array().unwrap();
-        // 位置不変（[c,b,a]）、b だけ content/contentType 差し替え、id/createdAt 保持。
         assert_eq!(items.len(), 3);
         assert_eq!(items[1]["id"], "b");
         assert_eq!(items[1]["content"], "updated-body");
         assert_eq!(items[1]["contentType"], "html");
         assert_eq!(items[1]["createdAt"], "2026-07-15T00:00:00Z");
-        // cursor(c) 非対象なので top-level reflection は不変。
         assert_eq!(rec["stack"]["cursor"], "c");
-        // 他 item は無傷。
         assert_eq!(items[0]["id"], "c");
         assert_eq!(items[0]["content"], "c");
 
-        // cursor(c) を更新 → top-level content も反映。
         db.update_board_item(
             "/repos/vp",
             "lane",
@@ -784,7 +671,6 @@ mod tests {
         );
     }
 
-    /// clear は board を空にする。
     #[tokio::test]
     async fn test_board_clear() {
         let db = make_test_db().await;
@@ -803,7 +689,6 @@ mod tests {
         assert!(rec["stack"]["cursor"].is_null());
     }
 
-    /// lane board と proj board は同 repo でも独立（scope 軸で分離）。
     #[tokio::test]
     async fn test_board_scope_isolation() {
         let db = make_test_db().await;
@@ -825,7 +710,6 @@ mod tests {
             .unwrap();
         assert_eq!(lane["stack"]["items"][0]["id"], "L");
         assert_eq!(proj["stack"]["items"][0]["id"], "P");
-        // lane/proj は別 row
         assert_eq!(db.list_pane_contents("/repos/vp").await.unwrap().len(), 2);
     }
 }

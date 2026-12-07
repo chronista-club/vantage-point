@@ -1,34 +1,22 @@
-//! Claude の settings — VP が spawn 時に注入する指定（Claude が所有する語彙）。
-//!
-//! 共有側（registry / RPC）は [`super::settings::EngineSettings::Claude`] の variant として
-//! これを運ぶだけ。中身の意味（`--model` / `--effort` の語彙）は本 module が閉じる。
-//! spawn への注入は gui host（`host.rs`）と tui（`agent_spawner::claude_command`）の 2 経路が
-//! あり、どちらも [`ClaudeSettings::flag_pairs`] を並べるだけ（語彙の表を 2 か所に持たない）。
-
 use super::engine::Choice;
 #[cfg(test)]
 use ts_rs::TS;
 
-/// `--effort` が受ける値（`claude --help` 2026-09-21: low, medium, high, xhigh, max）。
-/// 注入は shell 文字列にも乗るので、この表に無い値は書かない（injection 防壁）。
+// effort は shell 文字列にも入るため、許可した語彙だけを注入する。
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
-/// Claude の「次にどう走らせるか」。全 field が `None` = engine 既定に委譲（何も注入しない）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct ClaudeSettings {
-    /// `--model` に渡す id。None = engine 既定（注入しない）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub model: Option<String>,
-    /// `--effort` に渡す段。None = engine 既定（注入しない）。値は [`EFFORTS`] のいずれか。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub effort: Option<String>,
 }
 
 impl ClaudeSettings {
-    /// 永続前の形式検査（`--model` / `--effort` 引数への injection 防壁）。
     pub fn validate_shape(&self) -> Result<(), String> {
         if let Some(m) = &self.model
             && !crate::lane::engine_model::is_valid_model(m)
@@ -46,8 +34,6 @@ impl ClaudeSettings {
         Ok(())
     }
 
-    /// spawn に注入する `(flag, value)` の列。**形式外の値は黙って落とす**（validate_shape を
-    /// 通っていない古い file / 手編集を spawn 時にも弾く二重防壁）。順序は model → effort。
     pub fn flag_pairs(&self) -> Vec<(&'static str, &str)> {
         let mut pairs = Vec::new();
         if let Some(m) = self
@@ -63,8 +49,6 @@ impl ClaudeSettings {
         pairs
     }
 
-    /// effort picker の選択肢（先頭 "" = Default = 注入しない）。model と同じ catalog 駆動 —
-    /// client は並べるだけ。
     pub fn effort_choices() -> Vec<Choice> {
         std::iter::once(Choice {
             value: String::new(),

@@ -1,4 +1,3 @@
-//! Grok の設定切替と effort の候補合わせ（design 42 §7）。
 use std::sync::Mutex;
 
 use super::acp_config::{AcpConfigNotice, AcpConfigOption};
@@ -6,7 +5,6 @@ use super::acp_host::AcpConfigHandle;
 #[cfg(test)]
 use ts_rs::TS;
 
-/// 稼働中の Grok に適用する要求。registry に保存する intent ではない。
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 #[serde(deny_unknown_fields)]
@@ -47,7 +45,6 @@ pub(super) struct GrokFeedback {
     pub error: Option<String>,
 }
 
-/// host と同じ寿命。registry に意図は保存しない。
 #[derive(Default)]
 pub(super) struct GrokConfigState {
     gate: tokio::sync::Mutex<()>,
@@ -84,13 +81,11 @@ impl GrokConfigState {
             Err(error) => Err(error),
         };
         self.report(&result);
-        // 失敗した同じ設定面を観測して、自動で再送しない。手動の再試行は許す。
         *self.failed_surface.lock().unwrap() = result.as_ref().err().and_then(|_| handle.options());
         result.map(|_| ())
     }
 
     pub async fn normalize(&self, handle: &AcpConfigHandle) -> Result<(), String> {
-        // 切替中の model 通知を見ても、model→effort の間へ割り込まない。
         let Ok(_guard) = self.gate.try_lock() else {
             return Ok(());
         };
@@ -136,7 +131,6 @@ fn valid_effort(options: &[AcpConfigOption]) -> Result<&AcpConfigOption, String>
         .ok_or_else(|| "grok: effort の切替後も有効な現在値を確認できません".to_string())
 }
 
-/// model の応答を読んでから effort を決める。途中の成功は巻き戻さない。
 async fn apply_switch(
     handle: &AcpConfigHandle,
     desired: &GrokSettings,
@@ -188,9 +182,6 @@ async fn apply_switch(
     }))
 }
 
-/// acp-probe（mem_1ChEhaHVsXPkjVuqpuadCZ）の effort の意味順を Grok 内に閉じる。
-/// 候補は engine のものを使い、直近の下 → 直近の上 → 提示順の先頭で合わせる。
-/// 現値が有効、または候補が空なら補正を返さない（空候補の失敗は適用側が扱う）。
 pub(crate) fn aligned_effort(option: &AcpConfigOption) -> Option<String> {
     if option
         .choices
@@ -218,7 +209,6 @@ mod tests {
     use super::*;
     use crate::conversation::acp_config::AcpConfigChoice;
 
-    // Task mem_1ChKFNBY7VQYSwFseyxUs9
     #[test]
     fn effort_alignment_uses_only_engine_choices() {
         for (current, choices, expected) in [
@@ -318,7 +308,6 @@ mod host_tests {
             .collect()
     }
 
-    // Task mem_1ChKFNBY7VQYSwFseyxUs9
     #[tokio::test]
     async fn grok_model_then_effort_uses_new_candidates_and_reports_adjustment_without_intent() {
         let _state = crate::test_env::state_dir_async().await;
@@ -503,7 +492,6 @@ mod host_tests {
         assert!(host.config_view().unwrap().error.is_some());
     }
 
-    /// 実機 1 会話・0 turn。候補合わせと別 process の load を同じ試験会話で確かめる。
     #[tokio::test]
     #[ignore = "実機 grok CLI + auth が必要（ローカル E2E 専用）"]
     async fn e2e_real_grok_settings_survive_load_with_aligned_effort() {
@@ -549,7 +537,6 @@ mod host_tests {
             _ => panic!("SessionInit"),
         };
         println!("Grok test session: {session}, cwd={}", tmp.path().display());
-        // panic 時も、この試験で新しく作った会話だけを消す。
         struct Cleanup {
             cli: String,
             session: String,
@@ -661,7 +648,6 @@ mod host_tests {
                 .current_value,
             "high"
         );
-        // load の候補外 effort は attach 時に正規化される。notice は host の揮発状態。
         host.stop();
         drop(host);
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;

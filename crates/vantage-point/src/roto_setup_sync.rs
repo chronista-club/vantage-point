@@ -1,4 +1,3 @@
-//! Bounded, nonblocking setup RPCs alongside the MIDI lease loop.
 use crate::{
     roto_setup::Generated,
     roto_setup_files::{Hashes, Pins},
@@ -56,13 +55,10 @@ impl<T: Transport> Sync<T> {
             start: Instant::now(),
         }
     }
-    /// 今の pin の lane address（直近の `tick` で読んだ midi-pins.json 由来）。ROTO surface の照合に使う
     pub fn pin_addresses(&self) -> &[Option<String>; 8] {
         self.pins.addresses()
     }
     pub async fn tick(&mut self, statuses: &[Status]) {
-        // Revocation is processed even when pin input is unavailable. Dropping an entry
-        // cancels its request; the server remains responsible for validating the token.
         self.devices.retain(|id, entry| {
             statuses
                 .iter()
@@ -225,9 +221,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fake = Arc::new(Fake::default());
         let mut sync = Sync::new(fake.clone(), dir.path());
-        step(&mut sync, status(1, false)).await; // register
-        step(&mut sync, status(3, false)).await; // register completed; apply
-        step(&mut sync, status(3, false)).await; // stale snapshot predates apply acceptance
+        step(&mut sync, status(1, false)).await;
+        step(&mut sync, status(3, false)).await;
+        step(&mut sync, status(3, false)).await;
         assert_eq!(*fake.calls.lock().unwrap(), vec!["register", "apply"]);
         assert!(!dir.path().join("roto-setup-hashes.json").exists());
         step(&mut sync, status(5, false)).await;

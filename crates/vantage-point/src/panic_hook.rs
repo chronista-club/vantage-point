@@ -1,33 +1,10 @@
-//! panic の可視化（doc 44 P1 の露払い）。
-//!
-//! # なぜ必要か
-//!
-//! VP は `tokio::spawn` を 100 箇所超で使うが、`JoinHandle` の大半は捨てられており
-//! `is_panic()` を観測している箇所は無い。 Rust の default は unwind なので、
-//! **task 内 panic はその task だけを黙って殺し、プロセスは何事もなく動き続ける**。
-//! 結果として「pump が止まる」「lane の event 配信だけが消える」といった
-//! *機能だけが欠ける* 障害になり、log にも痕跡が残らない。
-//!
-//! doc 44 は「repo プロセス = repo 単位の障害隔壁」を前提に fold-in のリスクを見積もって
-//! いたが、上記のとおり **task panic に対して repo 境界は何も守っていない**（守るのは
-//! deadlock と OOM/abort のみ）。 隔壁を外す前に、まず「何が落ちているか」を見えるようにする。
-//!
-//! # やり方
-//!
-//! default hook を *置き換える* のではなく **前段に log を挿して default へ委譲する**。
-//! こうすると daemon（launchd 常駐で stderr が捨てられる）でも tracing 経由で
-//! `daemon.kdl.log` に残り、foreground 実行時の stderr 出力は従来どおり保たれる。
+//! task 内の panic だけでは process は止まらないため、stderr が見えない常駐時も tracing に残す。
 
 use std::any::Any;
 use std::sync::OnceLock;
 
 static INSTALLED: OnceLock<()> = OnceLock::new();
 
-/// panic payload から人が読めるメッセージを取り出す（calculation）。
-///
-/// `panic!("...")` の payload は文字列リテラルなら `&'static str`、 format! を伴えば
-/// `String` になる。 それ以外（`panic_any` で任意型を投げた場合）は型が判らないので
-/// プレースホルダを返す。
 fn describe_payload(payload: &(dyn Any + Send)) -> &str {
     if let Some(s) = payload.downcast_ref::<&'static str>() {
         s
@@ -38,10 +15,6 @@ fn describe_payload(payload: &(dyn Any + Send)) -> &str {
     }
 }
 
-/// 全 panic を tracing に記録する hook を install する（action）。
-///
-/// 多重呼び出しは無害（初回のみ有効）。 `init_tracing` が経路によって複数回呼ばれても
-/// hook が入れ子に積み上がらないよう [`OnceLock`] で守る。
 pub fn install() {
     if INSTALLED.set(()).is_err() {
         return;
@@ -88,22 +61,11 @@ mod tests {
 
     #[test]
     fn describe_payload_falls_back_for_unknown_type() {
-        // panic_any(42) 相当。 型が判らなくても hook が落ちないことを保証する。
         let payload: Box<dyn Any + Send> = Box::new(42u32);
         assert_eq!(describe_payload(payload.as_ref()), "<非文字列 payload>");
     }
 
-    /// hook の実発火を目視確認するための手動 test。
-    ///
-    /// panic hook は process-global なので、通常の test run で install すると他 test の
-    /// panic 出力まで乗っ取ってしまう。 よって `#[ignore]` で隔離し、明示実行のみとする:
-    ///
-    /// ```text
-    /// cargo test -p vantage-point panic_hook_logs_spawned_task_panic -- --ignored --nocapture
-    /// ```
-    ///
-    /// 期待: `panic 発生: ...` と backtrace が stderr に出て、**プロセスは生き延びる**
-    /// （= task panic が unwind で封じ込められている現状の挙動を変えていないことの確認）。
+    // panic hook は process-global なので、通常のテストと分けて明示実行する。
     #[test]
     #[ignore = "process-global な panic hook を install するため、明示実行時のみ"]
     fn panic_hook_logs_spawned_task_panic() {

@@ -1,4 +1,3 @@
-//! Pure per-device setup reconciliation. No device or filesystem I/O.
 use std::time::Duration;
 
 pub(super) const DEBOUNCE: Duration = Duration::from_secs(2);
@@ -127,7 +126,6 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    // Task: mem_1Cg9QiQeVsk7KD3fcwhXqh
     use super::*;
     fn obs<'a>(lease: Option<&'a str>, hash: &'a str, ms: u64) -> Observation<'a> {
         Observation {
@@ -196,7 +194,7 @@ mod tests {
         s.observe(obs(Some("lease"), "a", 0));
         let mut at = 0;
         for delay in [1000, 2000, 4000, 8000, 16000, 30000, 30000] {
-            at += 100; // 登録要求の完了時点から待つ。
+            at += 100;
             s.failed(Duration::from_millis(at));
             assert_eq!(s.observe(obs(Some("lease"), "edited", at + 1)), None);
             assert_eq!(
@@ -260,7 +258,7 @@ mod tests {
             Some(Action::Apply("c".into()))
         );
         assert_eq!(s.observe(obs(None, "d", 3200)), None);
-        s.accepted(true); // Late reply after revocation must do nothing.
+        s.accepted(true);
         assert_eq!(s.observe(obs(None, "d", 6000)), None);
         assert_eq!(
             s.observe(obs(Some("next"), "d", 6100)),

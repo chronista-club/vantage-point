@@ -1,25 +1,4 @@
-//! usage の集約（machine scope）— いつ問い合わせるかの方針、値の重ね方、配信。
-//!
-//! - calculations: [`due_engines`]（どの engine をいつ probe するか）/ [`merge_poll`] /
-//!   [`merge_partial`] / [`drop_expired`]（純関数、単体 test 対象）
-//! - actions: [`UsageService`]（probe の実行・`watch` での配信・state zone への保存）と
-//!   [`UsageService::run`]（daemon 起動時に 1 本 spawn する周期 loop）
-//!
-//! ## 問い合わせの方針（spec の副作用ガード）
-//!
-//! | engine | 起動時 | 定期（GUI が見ている間） | 手動 Refresh |
-//! |---|---|---|---|
-//! | claude / muse | spawn | 10 分ごと | 30 秒以内の連打は無視 |
-//! | codex | spawn | 15 分ごと | 30 秒以内の連打は無視 |
-//! | agy | spawn | 10 分ごと | 30 秒以内の連打は無視 |
-//! | grok | **しない** | **しない** | 60 秒以内の連打は無視 |
-//!
-//! - grok は MCP server まで立ち上がるので、人が押した時だけ。値は state zone に保存して
-//!   daemon 再起動後も cache として出す
-//! - 定期の spawn は **購読者（vp-app）がいる間だけ**。誰も見ていないのに 15 分ごとに
-//!   codex を起こさない
-//! - 受動の通知（Claude の `rate_limit_event` / Codex の `account/rateLimits/updated`）が来たら、
-//!   その engine の定期 poll の時計を進める（通知で足りている間は spawn しない）
+//! Grok は MCP server まで起動して重いため、手動 Refresh の時だけ問い合わせる。
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -33,31 +12,21 @@ use tokio::sync::watch;
 use super::model::{EngineUsage, UsageEngine, UsageSnapshot, UsageSource, UsageWindow};
 use super::probe::{InertProbe, UsageProbe};
 
-/// 周期 loop の刻み。各 engine の問い合わせ間隔は cadence で別に判定する。
 pub const TICK: Duration = Duration::from_secs(60);
 
-/// 定期 poll の間隔に持たせる余裕（tick の揺れの吸収、[`due_engines`]）。
 const PERIODIC_SLACK: Duration = Duration::from_secs(30);
 
-/// 何がきっかけの refresh か。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
-    /// daemon の起動直後に 1 回。
     Startup,
-    /// [`TICK`] ごと。`watched` = 購読者がいるか。
     Periodic { watched: bool },
-    /// 人が Refresh を押した（MachineStrip / tray）。
     Manual,
 }
 
-/// engine ごとの間隔。
 struct Cadence {
     startup: bool,
-    /// None = 定期では問い合わせない。
     periodic: Option<Duration>,
-    /// spawn を伴わない（file を読むだけ）か。購読者がいなくても定期で回してよい。
     cheap: bool,
-    /// 手動の連打をまとめる間隔。
     manual_gap: Duration,
 }
 
@@ -90,8 +59,6 @@ fn cadence(engine: UsageEngine) -> Cadence {
     }
 }
 
-/// `trigger` の時に問い合わせる engine。`last` = engine ごとの最後に問い合わせた（または受動で
-/// 値を得た）時刻 epoch ms。
 pub fn due_engines(
     trigger: Trigger,
     now_ms: u64,
@@ -118,16 +85,7 @@ pub fn due_engines(
         .collect()
 }
 
-/// 能動の結果（全量）を今の値に重ねる。
-///
-/// - 失敗（窓なし + error）: **前回の窓を残して** error だけ付ける（古い値でも無いよりよい）。
-///   plan / tier は取れていれば更新する（Claude は cache が無くても plan は読める）
-/// - 取得時刻が今の値より古い（Claude の file cache が、受動 event で得た値より古い）: 今の値を保つ
-/// - それ以外: 置き換える。取得時刻が無ければ `now_ms`
-///
-/// どの場合も、incoming のうち**リセット時刻を過ぎた窓は先に落とす**。CC が cache を書き直すまで
-/// `~/.claude.json` は同じ値を返し続けるので、落とさないと expire → 再読で復活 → expire … と
-/// 毎 tick チラつき、古い % が出続ける。
+// cache に期限切れの窓が残ると再読のたび復活するため、取り込む前に除外する。
 pub fn merge_poll(current: &EngineUsage, incoming: EngineUsage, now_ms: u64) -> EngineUsage {
     let incoming = drop_expired(&incoming, now_ms);
     if incoming.windows.is_empty() && incoming.error.is_some() {
@@ -149,7 +107,6 @@ pub fn merge_poll(current: &EngineUsage, incoming: EngineUsage, now_ms: u64) -> 
     }
 }
 
-/// 受動の差分（窓の一部 / plan）を今の値に重ねる。窓は id で置き換え、無ければ足す。
 pub fn merge_partial(
     current: &EngineUsage,
     windows: Vec<UsageWindow>,
@@ -181,12 +138,10 @@ pub fn drop_expired(usage: &EngineUsage, now_ms: u64) -> EngineUsage {
     next
 }
 
-/// 保存してあった snapshot を「cache 由来」として読み直す（error は持ち越さない）。
 pub fn restore_cached(mut snapshot: UsageSnapshot, now_ms: u64) -> UsageSnapshot {
     let mut restored = UsageSnapshot::default();
     let mut seen = HashSet::new();
     for usage in snapshot.engines.drain(..) {
-        // 未知の engine と重複は捨てる（file は人が触りうる — 最初の 1 件を正とする）
         let Some(engine) = UsageEngine::from_name(&usage.engine) else {
             continue;
         };
@@ -208,13 +163,11 @@ pub fn now_ms() -> u64 {
     u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
 }
 
-/// usage の集約点。daemon に 1 つ（[`super::passive::install`] で受動の通知もここへ集まる）。
 pub struct UsageService {
     probe: Arc<dyn UsageProbe>,
     tx: watch::Sender<UsageSnapshot>,
     last_probe: Mutex<HashMap<UsageEngine, u64>>,
     in_flight: Mutex<HashSet<UsageEngine>>,
-    /// 保存先（state zone）。None = 保存しない（test）。
     persist_path: Option<PathBuf>,
     /// 保存の直列化。受動通知（chat の stdout ポンプ）と poll は別 thread から同時に来るので、
     /// lock の中で**その時点の最新**を書く（古い snapshot が後から書かれて勝つことを防ぐ）。
@@ -222,7 +175,6 @@ pub struct UsageService {
 }
 
 impl UsageService {
-    /// `persist_path` に前回の snapshot があれば、cache として読み直して始める。
     pub fn new(probe: Arc<dyn UsageProbe>, persist_path: Option<PathBuf>) -> Self {
         let initial = persist_path
             .as_ref()
@@ -240,12 +192,10 @@ impl UsageService {
         }
     }
 
-    /// 何も起動しない service（test 用の `DaemonState`）。
     pub fn inert() -> Self {
         Self::new(Arc::new(InertProbe), None)
     }
 
-    /// 保存先の既定（`~/.local/state/vp/usage-snapshot.json`、dev は `vp-dev`）。
     pub fn default_persist_path() -> PathBuf {
         crate::config::vp_state_dir().join("usage-snapshot.json")
     }
@@ -258,12 +208,10 @@ impl UsageService {
         self.tx.borrow().clone()
     }
 
-    /// 購読者（vp-app）がいるか。
     pub fn watched(&self) -> bool {
         self.tx.receiver_count() > 0
     }
 
-    /// `trigger` に従って問い合わせる。終わった engine から順に反映して配る。
     pub async fn refresh(&self, trigger: Trigger) {
         let now = now_ms();
         let due: Vec<UsageEngine> = {
@@ -305,7 +253,6 @@ impl UsageService {
         }
     }
 
-    /// 能動の結果を反映する。
     pub fn apply_poll(&self, usage: EngineUsage) {
         let Some(engine) = UsageEngine::from_name(&usage.engine) else {
             return;
@@ -314,7 +261,6 @@ impl UsageService {
         self.update(engine, |current| merge_poll(current, usage, now));
     }
 
-    /// 受動の差分を反映する（その engine の定期 poll の時計も進める）。
     pub fn apply_partial(
         &self,
         engine: UsageEngine,
@@ -329,7 +275,6 @@ impl UsageService {
         self.update(engine, |current| merge_partial(current, windows, plan, now));
     }
 
-    /// リセット時刻を過ぎた窓を落とす（周期 loop が毎 tick 呼ぶ）。
     pub fn expire(&self) {
         let now = now_ms();
         for engine in UsageEngine::ALL {
@@ -358,9 +303,7 @@ impl UsageService {
         }
     }
 
-    /// daemon 起動時に 1 本 spawn する周期 loop。`shutdown` で畳む。
     pub async fn run(self: Arc<Self>, shutdown: tokio_util::sync::CancellationToken) {
-        // 起動時の probe（codex / agy は最大 25 秒）の途中でも shutdown を待たせない。
         tokio::select! {
             _ = shutdown.cancelled() => return,
             _ = self.refresh(Trigger::Startup) => {}
@@ -373,8 +316,6 @@ impl UsageService {
                 _ = shutdown.cancelled() => break,
                 _ = tick.tick() => {
                     self.expire();
-                    // probe（codex は最大 25 秒）の途中でも shutdown を待たせない。捨てた probe の
-                    // 子は kill_on_drop / process group の kill で道連れになる。
                     tokio::select! {
                         _ = shutdown.cancelled() => break,
                         _ = self.refresh(Trigger::Periodic { watched: self.watched() }) => {}
@@ -385,7 +326,6 @@ impl UsageService {
     }
 }
 
-/// probe 中の印。future が捨てられても（daemon 停止など）drop で必ず外れる。
 struct InFlight<'a> {
     service: &'a UsageService,
     engine: UsageEngine,
@@ -399,7 +339,6 @@ impl Drop for InFlight<'_> {
     }
 }
 
-/// tmp に書いて rename（読み手が書きかけを掴まない）。失敗は warn だけ（表示には響かない）。
 fn persist(path: &std::path::Path, snapshot: &UsageSnapshot) {
     let result = (|| -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
@@ -435,7 +374,6 @@ mod tests {
 
     const MIN: u64 = 60_000;
 
-    // mem_1ChUDBkLpW2eUivtimWNNM
     #[test]
     fn claude_and_muse_active_probes_are_debounced_and_require_a_watcher() {
         for engine in [UsageEngine::Claude, UsageEngine::Muse] {
@@ -575,19 +513,15 @@ mod tests {
         assert_eq!(merged.error, None);
     }
 
-    /// moody-blues #2: リセット時刻を過ぎた窓は、同じ cache を読み直しても戻らない
-    /// （CC が cache を書き直すまで、expire → 再読で復活 → expire … とチラつかない）。
     #[test]
     fn expired_windows_in_a_poll_result_do_not_come_back() {
-        let cache = usage_with(UsageEngine::Claude, 100.0, Some(1_000)); // resets_at 9_000
+        let cache = usage_with(UsageEngine::Claude, 100.0, Some(1_000));
         let after_expire = drop_expired(&cache, 10_000);
         let merged = merge_poll(&after_expire, cache, 10_000);
         assert!(merged.windows.is_empty(), "{:?}", merged.windows);
         assert_eq!(merged, after_expire, "変化なし = 配らない・保存しない");
     }
 
-    /// moody-blues #4: 周期 loop の tick は数 ms 揺れる。間隔ちょうどに 1 ms 足りないだけで
-    /// 1 tick（60 秒）遅れないこと。
     #[test]
     fn periodic_tolerates_tick_jitter() {
         let now = 100 * MIN;
@@ -608,9 +542,6 @@ mod tests {
         );
     }
 
-    /// moody-blues #5: 受動通知（chat の stdout ポンプ）と poll が同時に保存しても、file は
-    /// 壊れず最後の値になる。⚠️ 競合の再現は確率的（lock を外しても毎回は赤くならない）—
-    /// 守っているのは「lock の中でその時点の最新を書く」構造で、この test はその smoke。
     #[test]
     fn concurrent_saves_leave_the_latest_snapshot() {
         let dir = tempfile::tempdir().unwrap();
@@ -657,10 +588,10 @@ mod tests {
         grok.error = Some("古い失敗".into());
         saved.put(grok);
         saved.put(usage_with(UsageEngine::Codex, 50.0, Some(1_000)));
-        saved.engines[1].windows[0].resets_at_ms = Some(10); // 期限切れ
-        saved.engines.push(EngineUsage::empty(UsageEngine::Grok)); // 重複は最初の 1 件を正とする
+        saved.engines[1].windows[0].resets_at_ms = Some(10);
+        saved.engines.push(EngineUsage::empty(UsageEngine::Grok));
         saved.engines.push(EngineUsage {
-            engine: "someday-new".into(), // 未知の engine は捨てる
+            engine: "someday-new".into(),
             ..usage_with(UsageEngine::Claude, 1.0, None)
         });
         let restored = restore_cached(saved, 100);
@@ -672,7 +603,6 @@ mod tests {
         assert!(codex.windows.is_empty(), "期限切れの窓は戻さない");
     }
 
-    /// 呼ばれた engine を数える偽 probe（本物の CLI は起動しない）。
     struct CountingProbe {
         calls: Mutex<Vec<UsageEngine>>,
     }
@@ -681,7 +611,6 @@ mod tests {
     impl UsageProbe for CountingProbe {
         async fn probe(&self, engine: UsageEngine) -> EngineUsage {
             self.calls.lock().unwrap().push(engine);
-            // リセット時刻なし（`usage_with` の 9_000 = 1970 年は実時刻では期限切れで落ちる）
             EngineUsage {
                 windows: vec![UsageWindow::new("weekly", "weekly", 42.0, None)],
                 ..EngineUsage::empty(engine)
@@ -706,7 +635,6 @@ mod tests {
         }
         assert_eq!(probe.calls.lock().unwrap().len(), 5);
 
-        // すぐ押し直しても spawn する engine は問い合わせない
         service.refresh(Trigger::Manual).await;
         assert_eq!(
             probe.calls.lock().unwrap()[5..],
@@ -745,7 +673,6 @@ mod tests {
         let mut rx = service.subscribe();
         service.expire();
         assert!(!rx.has_changed().unwrap(), "変化が無ければ配らない");
-        // inert probe は失敗するが、窓が無いまま error が付くので 1 度は変わる
         service.refresh(Trigger::Manual).await;
         assert!(rx.has_changed().unwrap());
         rx.borrow_and_update();
@@ -756,7 +683,6 @@ mod tests {
         assert!(!rx.has_changed().unwrap());
     }
 
-    /// 返ってこない probe（codex が固まった時を写す）。
     struct HangingProbe;
 
     #[async_trait]
@@ -766,7 +692,6 @@ mod tests {
         }
     }
 
-    /// sticky-fingers: 起動時の refresh（codex / agy は最大 25 秒）の途中でも shutdown で畳める。
     #[tokio::test]
     async fn shutdown_does_not_wait_for_a_hanging_probe() {
         let service = Arc::new(UsageService::new(Arc::new(HangingProbe), None));
