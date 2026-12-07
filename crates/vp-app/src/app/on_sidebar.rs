@@ -942,8 +942,10 @@ pub(super) fn sidebar_ipc(
                 crate::daemon::pollers::push_activity_now(&after_proxy, &conn).await;
             }
             // ログイン成功の「待機中」解除は、引き直した activity を push した**後**に流す。
-            // event loop は届いた順に当てるので、health が取れていればボタンは「キャンセル」から
-            // 直接「ログアウト」へ変わる（取れなければ次の 5s poll まで古い `auth_targets` のまま）。
+            // event loop は届いた順に当てるので、health が取れていれば `auth_targets` を見る行
+            // （設定画面の hub / Creo ID、sidebar の creo）は「キャンセル」から直接「ログアウト」へ
+            // 変わる。sidebar の hub ボタンは `hub_auth`（hub 接続がどう成立したか）を見るので、
+            // reconnect が終わるまでは「Login」に戻り得る（次の health poll で追いつく）。
             if let Some(generation) = generation {
                 let _ = after_proxy.send_event(AppEvent::AuthFlowPhase(
                     crate::flows::auth::AuthPhase::ended(generation),

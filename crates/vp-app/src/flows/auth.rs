@@ -16,8 +16,8 @@
 //!
 //! 今は席を 1 つ持ち、次の規則で扱う:
 //! - **連打**: 同じ宛先への [`DEBOUNCE`] 未満の再 click だけを誤ダブルクリックとして捨てる。
-//!   起動から [`DEBOUNCE`] 未満の cancel も同じ扱い（UI が先に「キャンセル」へ変わると、
-//!   2 打目は cancel として届く）
+//!   起動から [`DEBOUNCE`] 未満の cancel と、cancel から [`DEBOUNCE`] 未満の login も同じ扱い
+//!   （UI が先に切り替わると、ダブルクリックの 2 打目は逆向きの要求として届く）
 //! - **張り替え**: それ以外の login 要求は、旧子プロセスを kill → wait（= port 解放）**してから**
 //!   新しい子を spawn する。kill から spawn までを registry の lock 内で行うので、
 //!   **GUI が起動した** 2 本の `vp auth login` が同時に port を取り合うことは無い
@@ -74,6 +74,9 @@ struct RegistryInner {
     last_generation: u64,
     /// 最後に適用した要求の番号札（[`next_ticket`]）。これより古い札の要求は捨てる。
     last_ticket: u64,
+    /// 最後に cancel で席を空けた時のクリック時刻。キャンセルのダブルクリックの 2 打目は、
+    /// UI が先に「ログイン」へ戻っていると `auth:login` として届くため、この直後の login を捨てる。
+    last_cancelled_at: Option<Instant>,
     active: Option<ActiveLogin>,
     /// 外された時点で既に正常終了していた試行の世代。その試行の監視ループが
     /// [`LoginRegistry::wait`] で取り出す（取り出されるまでの数件しか溜まらない）。
@@ -164,10 +167,23 @@ pub static LOGIN: LazyLock<LoginRegistry> = LazyLock::new(LoginRegistry::default
 /// 要求の番号札の払い出し元（[`next_ticket`]）。
 static TICKET: AtomicU64 = AtomicU64::new(0);
 
-/// 要求を受けた順の番号札を払い出す。**event loop（main thread）で IPC を受けた時点で**呼ぶ —
-/// blocking pool に入った後で振ると、受付順ではなく実行順の札になってしまう。
-pub fn next_ticket() -> u64 {
-    TICKET.fetch_add(1, Ordering::SeqCst) + 1
+/// 要求の番号札 = 受けた順（`seq`）と受けた時刻（`received_at`）。
+///
+/// registry の判定（古い要求を捨てる / 連打を捨てる）は、どちらも**クリックの時点**で行う。
+/// blocking pool に入った後の実行順・実行時刻で判定すると、スケジューリングの遅れで
+/// 判定が変わってしまう。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ticket {
+    pub seq: u64,
+    pub received_at: Instant,
+}
+
+/// 番号札を払い出す。**event loop（main thread）で IPC を受けた時点で**呼ぶ。
+pub fn next_ticket() -> Ticket {
+    Ticket {
+        seq: TICKET.fetch_add(1, Ordering::SeqCst) + 1,
+        received_at: Instant::now(),
+    }
 }
 
 /// logout の確認ダイアログの二重表示ガード（ダイアログはモーダルなので 1 枚まで）。
@@ -184,6 +200,11 @@ fn is_debounced(active: Option<(&str, Instant)>, target: &str, now: Instant) -> 
         }
         None => false,
     }
+}
+
+/// cancel の直後（[`DEBOUNCE`] 未満）の login か — キャンセルのダブルクリックの 2 打目。
+fn is_just_after_cancel(last_cancelled_at: Option<Instant>, now: Instant) -> bool {
+    last_cancelled_at.is_some_and(|t| now.saturating_duration_since(t) < DEBOUNCE)
 }
 
 /// phase 通知を現在の表示状態に当てる（純関数）。
@@ -243,11 +264,11 @@ fn retire_active(inner: &mut RegistryInner) -> Option<Retired> {
 }
 
 /// 要求の番号札が、既に適用した要求より古いか（古ければ捨てる）。適用するなら札を進める。
-fn admit_ticket(inner: &mut RegistryInner, ticket: u64) -> bool {
-    if ticket < inner.last_ticket {
+fn admit_ticket(inner: &mut RegistryInner, ticket: Ticket) -> bool {
+    if ticket.seq < inner.last_ticket {
         return false;
     }
-    inner.last_ticket = ticket;
+    inner.last_ticket = ticket.seq;
     true
 }
 
@@ -260,23 +281,17 @@ impl LoginRegistry {
     /// login 試行を始める。席に旧試行がいれば kill → wait してから `spawn` を呼ぶ。
     ///
     /// `spawn` は lock を持ったまま呼ぶ（= 旧子の回収から新子の spawn までに、別の start が
-    /// 割り込めない。新子の bind は lock の外だが、次の start は先にその新子を回収する）。本番は `vp auth login --for <target>`、テストは `sleep` を渡す。
+    /// 割り込めない。新子の bind は lock の外だが、次の start は先にその新子を回収する）。
+    /// 本番は `vp auth login --for <target>`、テストは `sleep` を渡す。
+    ///
+    /// 連打の判定と「起動時刻」はどちらも札の `received_at`（= クリックの時刻）で測る。
     pub fn start(
         &self,
         target: &str,
-        ticket: u64,
+        ticket: Ticket,
         spawn: impl FnOnce() -> std::io::Result<Child>,
     ) -> StartOutcome {
-        self.start_at(target, ticket, Instant::now(), spawn)
-    }
-
-    fn start_at(
-        &self,
-        target: &str,
-        ticket: u64,
-        now: Instant,
-        spawn: impl FnOnce() -> std::io::Result<Child>,
-    ) -> StartOutcome {
+        let now = ticket.received_at;
         let mut inner = self.lock();
         // ⚠️ logout ガードは lock の**内側**で見る。logout 側は「ガード取得 → cancel（lock を取る）」
         // の順なので、ここで false を見て spawn した試行は、必ずその後の cancel に畳まれる。
@@ -290,7 +305,7 @@ impl LoginRegistry {
             .active
             .as_ref()
             .map(|a| (a.target.as_str(), a.started_at));
-        if is_debounced(active, target, now) {
+        if is_debounced(active, target, now) || is_just_after_cancel(inner.last_cancelled_at, now) {
             return StartOutcome::Debounced;
         }
         // 張り替え: 旧子を必ず回収してから次を起動する（callback port の AddrInUse を避ける）。
@@ -322,21 +337,22 @@ impl LoginRegistry {
     /// 起動から [`DEBOUNCE`] 未満の cancel も捨てる — ダブルクリックの 2 打目は、UI が先に
     /// 「キャンセル」へ変わっていると `auth:login` ではなく `auth:cancel` として届くため
     /// （login 側の連打判定だけでは、起動したばかりの試行を 2 打目が畳んでしまう）。
-    pub fn cancel(&self, ticket: u64) -> Option<Retired> {
-        self.cancel_at(ticket, Instant::now())
-    }
-
-    fn cancel_at(&self, ticket: u64, now: Instant) -> Option<Retired> {
+    /// 「起動から」は、login と cancel それぞれのクリック時刻（札の `received_at`）の差で測る。
+    pub fn cancel(&self, ticket: Ticket) -> Option<Retired> {
         let mut inner = self.lock();
         let started_at = inner.active.as_ref().map(|a| a.started_at);
-        if started_at.is_some_and(|t| now.saturating_duration_since(t) < DEBOUNCE) {
+        if started_at.is_some_and(|t| ticket.received_at.saturating_duration_since(t) < DEBOUNCE) {
             tracing::info!("auth login: 起動直後の cancel のため無視（ダブルクリックの 2 打目）");
             return None;
         }
         if !admit_ticket(&mut inner, ticket) {
             return None;
         }
-        retire_active(&mut inner)
+        let retired = retire_active(&mut inner);
+        if retired.is_some() {
+            inner.last_cancelled_at = Some(ticket.received_at);
+        }
+        retired
     }
 
     /// logout 用: **札の新旧に関わらず**席を空け、札は進める。
@@ -345,10 +361,17 @@ impl LoginRegistry {
     ///   ない（札で弾くと、実行順が逆転した時に login を生かしたまま credentials を消してしまう）。
     ///   logout の確認ダイアログはモーダルなので、「logout の直後に押した login」を潰す実害は無い
     /// - 札は進める: logout より前に受けた login が、logout の**後に**実行されて蘇らないように
-    pub fn cancel_for_logout(&self, ticket: u64) -> Option<Retired> {
+    pub fn cancel_for_logout(&self, ticket: Ticket) -> Option<Retired> {
         let mut inner = self.lock();
-        inner.last_ticket = inner.last_ticket.max(ticket);
+        inner.last_ticket = inner.last_ticket.max(ticket.seq);
         retire_active(&mut inner)
+    }
+
+    /// 札だけを進める（2 つ目の logout がダイアログの二重表示ガードで弾かれた時）。
+    /// 弾かれた logout も「それより前に受けた login を蘇らせない」約束は守る。
+    pub fn advance_ticket(&self, ticket: Ticket) {
+        let mut inner = self.lock();
+        inner.last_ticket = inner.last_ticket.max(ticket.seq);
     }
 
     /// `generation` の試行が終わるまで待つ（超過で kill）。
@@ -424,7 +447,11 @@ impl LoginRegistry {
 ///
 /// `vp auth login` は default browser で authorize URL を開き、localhost callback で
 /// token を受けて `~/.vp/credentials.json` に保存して exit する。
-pub fn run_login_blocking(target: &str, ticket: u64, on_phase: impl Fn(AuthPhase)) -> Option<u64> {
+pub fn run_login_blocking(
+    target: &str,
+    ticket: Ticket,
+    on_phase: impl Fn(AuthPhase),
+) -> Option<u64> {
     let vp = locate_vp_binary();
     let outcome = LOGIN.start(target, ticket, || {
         tracing::info!(
@@ -506,7 +533,7 @@ pub fn run_login_blocking(target: &str, ticket: u64, on_phase: impl Fn(AuthPhase
 ///
 /// 空けた試行が実は既に成功していた場合は流さない — その監視ループが `Some(generation)` を
 /// 返し、caller が反映を push した後に流す（[`Retired::end_phase`]）。
-pub fn cancel_login_blocking(ticket: u64, on_phase: impl Fn(AuthPhase)) {
+pub fn cancel_login_blocking(ticket: Ticket, on_phase: impl Fn(AuthPhase)) {
     if let Some(end) = LOGIN.cancel(ticket).and_then(Retired::end_phase) {
         on_phase(end);
     }
@@ -537,9 +564,11 @@ impl Drop for LogoutGuard {
 ///
 /// `ticket` = 受付順の番号札。畳むのは札に関わらず行い、札は進める
 /// （[`LoginRegistry::cancel_for_logout`]）。
-pub fn run_logout_blocking(target: &str, ticket: u64, on_phase: impl Fn(AuthPhase)) -> bool {
+pub fn run_logout_blocking(target: &str, ticket: Ticket, on_phase: impl Fn(AuthPhase)) -> bool {
     let Some(_guard) = LogoutGuard::acquire() else {
         tracing::info!("auth logout: 既に確認ダイアログ表示中のため click を無視");
+        // 弾いても札は進める — この logout より前に受けた login が後から蘇らないように。
+        LOGIN.advance_ticket(ticket);
         return false;
     };
     // login 待ちと logout を並べない: 待っている間に credentials を消すと、直後に login が
@@ -597,7 +626,12 @@ pub fn run_logout_blocking(target: &str, ticket: u64, on_phase: impl Fn(AuthPhas
 mod tests {
     use super::*;
 
+    fn tk(seq: u64, received_at: Instant) -> Ticket {
+        Ticket { seq, received_at }
+    }
+
     /// 連打の窓を過ぎた時刻（cancel は起動直後だと誤クリックとして捨てられる）。
+    #[cfg(unix)]
     fn later() -> Instant {
         Instant::now() + DEBOUNCE
     }
@@ -666,12 +700,14 @@ mod tests {
     #[test]
     fn cancel_kills_and_reaps_waiting_child_immediately() {
         let reg = LoginRegistry::default();
-        let StartOutcome::Started { generation, .. } = reg.start("hub", 1, sleeper) else {
+        let StartOutcome::Started { generation, .. } =
+            reg.start("hub", tk(1, Instant::now()), sleeper)
+        else {
             panic!("起動できなかった");
         };
         let t = Instant::now();
         assert_eq!(
-            reg.cancel_at(2, later()).map(|r| r.generation),
+            reg.cancel(tk(2, later())).map(|r| r.generation),
             Some(generation)
         );
         // cancel は kill → wait まで済ませて戻る（= `sleep 30` を待たない）
@@ -680,7 +716,7 @@ mod tests {
         // 監視ループは外されたことを知って即座に抜ける
         assert_eq!(reg.wait(generation, LOGIN_TIMEOUT), LoginEnd::Superseded);
         // 空の席の cancel は何もしない
-        assert_eq!(reg.cancel_at(3, later()).map(|r| r.generation), None);
+        assert_eq!(reg.cancel(tk(3, later())).map(|r| r.generation), None);
     }
 
     #[cfg(unix)]
@@ -690,7 +726,7 @@ mod tests {
         let t0 = Instant::now();
         let StartOutcome::Started {
             generation: first, ..
-        } = reg.start_at("hub", 1, t0, sleeper)
+        } = reg.start("hub", tk(1, t0), sleeper)
         else {
             panic!("1 本目が起動できなかった");
         };
@@ -700,7 +736,7 @@ mod tests {
             std::thread::spawn(move || reg.wait(first, LOGIN_TIMEOUT))
         };
         // 別宛先の login は窓の内側でも張り替え
-        let outcome = reg.start_at("creo", 2, t0 + Duration::from_millis(10), sleeper);
+        let outcome = reg.start("creo", tk(2, t0 + Duration::from_millis(10)), sleeper);
         let StartOutcome::Started {
             generation: second,
             replaced,
@@ -725,7 +761,7 @@ mod tests {
         // 2 本目の起動時刻は t0 + 10ms で記録してあるので、窓はそこから測る
         let after_second = t0 + Duration::from_millis(10) + DEBOUNCE;
         assert_eq!(
-            reg.cancel_at(3, after_second).map(|r| r.generation),
+            reg.cancel(tk(3, after_second)).map(|r| r.generation),
             Some(second)
         );
     }
@@ -736,9 +772,9 @@ mod tests {
         // 旧子の pid が spawn の時点で既に存在しない（= 回収済み）ことを直接見る
         let reg = LoginRegistry::default();
         let t0 = Instant::now();
-        reg.start_at("hub", 1, t0, sleeper);
+        reg.start("hub", tk(1, t0), sleeper);
         let old_pid = reg.lock().active.as_ref().unwrap().child.id();
-        let outcome = reg.start_at("hub", 2, t0 + DEBOUNCE, || {
+        let outcome = reg.start("hub", tk(2, t0 + DEBOUNCE), || {
             // kill -0 は存在確認だけ。回収済みなら失敗する
             let alive = Command::new("kill")
                 .args(["-0", &old_pid.to_string()])
@@ -759,7 +795,7 @@ mod tests {
                 ..
             }
         ));
-        reg.cancel_at(3, later());
+        reg.cancel(tk(3, later()));
     }
 
     #[cfg(unix)]
@@ -768,21 +804,21 @@ mod tests {
         let reg = LoginRegistry::default();
         let t0 = Instant::now();
         assert!(matches!(
-            reg.start_at("hub", 1, t0, sleeper),
+            reg.start("hub", tk(1, t0), sleeper),
             StartOutcome::Started {
                 generation: 1,
                 replaced: None
             }
         ));
         let mut spawned = false;
-        let outcome = reg.start_at("hub", 2, t0 + Duration::from_millis(300), || {
+        let outcome = reg.start("hub", tk(2, t0 + Duration::from_millis(300)), || {
             spawned = true;
             sleeper()
         });
         assert_eq!(outcome, StartOutcome::Debounced);
         assert!(!spawned, "連打で子を起動してはいけない");
         // 1 本目は生きたまま
-        assert_eq!(reg.cancel_at(3, later()).map(|r| r.generation), Some(1));
+        assert_eq!(reg.cancel(tk(3, later())).map(|r| r.generation), Some(1));
     }
 
     #[cfg(unix)]
@@ -790,21 +826,24 @@ mod tests {
     fn requests_executed_out_of_order_keep_the_last_received_intent() {
         // 受けた順: A の login(1) → B の login(2) → cancel(3)。blocking pool で
         // cancel(3) が B の login(2) より先に走っても、B が後から起動してはいけない。
+        // 時刻は窓（DEBOUNCE）の倍数で離して置き、連打の判定に掛からないようにする。
         let reg = LoginRegistry::default();
-        reg.start("hub", 1, sleeper);
-        assert_eq!(reg.cancel_at(3, later()).map(|r| r.generation), Some(1));
+        let t0 = Instant::now();
+        let at = |n: u32| t0 + DEBOUNCE * n;
+        reg.start("hub", tk(1, at(0)), sleeper);
+        assert_eq!(reg.cancel(tk(3, at(1))).map(|r| r.generation), Some(1));
         let mut spawned = false;
-        let outcome = reg.start("creo", 2, || {
+        let outcome = reg.start("creo", tk(2, at(2)), || {
             spawned = true;
             sleeper()
         });
         assert_eq!(outcome, StartOutcome::Stale);
         assert!(!spawned && reg.is_idle());
         // 古い札の cancel も、新しい試行を畳まない
-        reg.start("hub", 5, sleeper);
-        assert_eq!(reg.cancel_at(4, later()).map(|r| r.generation), None);
+        reg.start("hub", tk(5, at(3)), sleeper);
+        assert_eq!(reg.cancel(tk(4, at(4))).map(|r| r.generation), None);
         assert!(!reg.is_idle());
-        reg.cancel_at(6, later());
+        reg.cancel(tk(6, at(5)));
     }
 
     #[cfg(unix)]
@@ -813,14 +852,28 @@ mod tests {
         // 子が exit 0（= credentials 保存済み）した後、監視ループが拾う前に cancel が入った。
         // 旧監視ループは「外された」ではなく成功を返す（caller の hub/reconnect が飛ばない）。
         let reg = LoginRegistry::default();
-        let StartOutcome::Started { generation, .. } = reg.start("hub", 1, || {
-            Command::new("sh").args(["-c", "exit 0"]).spawn()
-        }) else {
+        let StartOutcome::Started { generation, .. } =
+            reg.start("hub", tk(1, Instant::now()), || {
+                Command::new("sh").args(["-c", "exit 0"]).spawn()
+            })
+        else {
             panic!()
         };
-        // 子が確実に終わるまで待つ（wait は呼ばない = 監視ループがまだ拾っていない状態）
-        std::thread::sleep(Duration::from_millis(300));
-        let retired = reg.cancel_at(2, later()).expect("席に試行がいたはず");
+        // 子が確実に終わるまで待つ。監視ループ（wait）は呼ばない = まだ拾っていない状態。
+        // try_wait は終了ステータスを Child に控えるので、後の kill → wait も同じ exit 0 を返す。
+        while reg
+            .lock()
+            .active
+            .as_mut()
+            .unwrap()
+            .child
+            .try_wait()
+            .unwrap()
+            .is_none()
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let retired = reg.cancel(tk(2, later())).expect("席に試行がいたはず");
         assert_eq!(
             retired,
             Retired {
@@ -835,10 +888,12 @@ mod tests {
         assert!(reg.lock().finished_ok.is_empty());
 
         // kill が勝った（まだ待っていた）試行は成功扱いにしない
-        let StartOutcome::Started { generation, .. } = reg.start("hub", 3, sleeper) else {
+        // （cancel 直後の login は連打として捨てられるので、窓の外の時刻で受けたことにする）
+        let t1 = later() + DEBOUNCE;
+        let StartOutcome::Started { generation, .. } = reg.start("hub", tk(3, t1), sleeper) else {
             panic!()
         };
-        reg.cancel_at(4, later());
+        reg.cancel(tk(4, t1 + DEBOUNCE));
         assert_eq!(reg.wait(generation, LOGIN_TIMEOUT), LoginEnd::Superseded);
     }
 
@@ -848,10 +903,14 @@ mod tests {
         // 受けた順: logout(1) → login(2)、実行順: login(2) → logout(1)。logout は札を見ずに
         // login を畳む（login を生かしたまま credentials を消さない）。
         let reg = LoginRegistry::default();
-        let StartOutcome::Started { generation, .. } = reg.start("hub", 2, sleeper) else {
+        let StartOutcome::Started { generation, .. } =
+            reg.start("hub", tk(2, Instant::now()), sleeper)
+        else {
             panic!()
         };
-        let retired = reg.cancel_for_logout(1).expect("待機中の login を畳むはず");
+        let retired = reg
+            .cancel_for_logout(tk(1, Instant::now()))
+            .expect("待機中の login を畳むはず");
         assert_eq!(retired.generation, generation);
         assert_eq!(retired.end_phase(), Some(AuthPhase::ended(generation)));
         assert!(reg.is_idle());
@@ -864,15 +923,65 @@ mod tests {
         // 試行を畳まない。窓を過ぎた cancel は効く。
         let reg = LoginRegistry::default();
         let t0 = Instant::now();
-        let StartOutcome::Started { generation, .. } = reg.start_at("hub", 1, t0, sleeper) else {
+        let StartOutcome::Started { generation, .. } = reg.start("hub", tk(1, t0), sleeper) else {
             panic!()
         };
-        assert_eq!(reg.cancel_at(2, t0 + Duration::from_millis(300)), None);
+        assert_eq!(reg.cancel(tk(2, t0 + Duration::from_millis(300))), None);
         assert!(!reg.is_idle());
         assert_eq!(
-            reg.cancel_at(3, t0 + DEBOUNCE).map(|r| r.generation),
+            reg.cancel(tk(3, t0 + DEBOUNCE)).map(|r| r.generation),
             Some(generation)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_right_after_cancel_is_a_double_click() {
+        // キャンセルのダブルクリック: 1 打目で席が空き、UI が「ログイン」へ戻った所に 2 打目が
+        // auth:login として届く。browser を開き直さない。窓を過ぎた login は効く。
+        let reg = LoginRegistry::default();
+        let t0 = Instant::now();
+        reg.start("hub", tk(1, t0), sleeper);
+        let t1 = t0 + DEBOUNCE;
+        assert!(reg.cancel(tk(2, t1)).is_some());
+        let mut spawned = false;
+        let outcome = reg.start("hub", tk(3, t1 + Duration::from_millis(300)), || {
+            spawned = true;
+            sleeper()
+        });
+        assert_eq!(outcome, StartOutcome::Debounced);
+        assert!(!spawned && reg.is_idle());
+        assert!(matches!(
+            reg.start("hub", tk(4, t1 + DEBOUNCE), sleeper),
+            StartOutcome::Started { .. }
+        ));
+        reg.cancel(tk(5, t1 + DEBOUNCE + DEBOUNCE));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delayed_double_click_cancel_is_judged_by_receive_time() {
+        // 2 打目は起動の 200ms 後に受けたが、blocking pool で実行されたのは 900ms 後。
+        // 判定は受けた時刻で行うので、やはり誤クリックとして捨てる。
+        let reg = LoginRegistry::default();
+        let t0 = Instant::now();
+        reg.start("hub", tk(1, t0), sleeper);
+        std::thread::sleep(DEBOUNCE + Duration::from_millis(100));
+        assert_eq!(reg.cancel(tk(2, t0 + Duration::from_millis(200))), None);
+        assert!(!reg.is_idle());
+        reg.cancel(tk(3, later()));
+    }
+
+    #[test]
+    fn rejected_double_logout_still_advances_the_ticket() {
+        // 受けた順: logout(1) → login(2) → logout(3)。logout(3) がダイアログの二重表示ガードで
+        // 弾かれても札は進むので、後から走った login(2) は起動しない。
+        let reg = LoginRegistry::default();
+        reg.advance_ticket(tk(3, Instant::now()));
+        let outcome = reg.start("hub", tk(2, Instant::now()), || {
+            Err(std::io::Error::other("起動してはいけない"))
+        });
+        assert_eq!(outcome, StartOutcome::Stale);
     }
 
     #[test]
@@ -880,9 +989,9 @@ mod tests {
         // 受けた順: login(1) → logout(2)、実行順: logout(2) → login(1)。logout が札を進めるので、
         // 後から走った古い login は起動しない。
         let reg = LoginRegistry::default();
-        assert_eq!(reg.cancel_for_logout(2), None);
+        assert_eq!(reg.cancel_for_logout(tk(2, Instant::now())), None);
         let mut spawned = false;
-        let outcome = reg.start("hub", 1, || {
+        let outcome = reg.start("hub", tk(1, Instant::now()), || {
             spawned = true;
             Err(std::io::Error::other("起動してはいけない"))
         });
@@ -894,9 +1003,11 @@ mod tests {
     #[test]
     fn wait_reports_exit_and_kills_on_deadline() {
         let reg = LoginRegistry::default();
-        let StartOutcome::Started { generation, .. } = reg.start("hub", 1, || {
-            Command::new("sh").args(["-c", "exit 0"]).spawn()
-        }) else {
+        let StartOutcome::Started { generation, .. } =
+            reg.start("hub", tk(1, Instant::now()), || {
+                Command::new("sh").args(["-c", "exit 0"]).spawn()
+            })
+        else {
             panic!()
         };
         assert_eq!(
@@ -905,9 +1016,11 @@ mod tests {
         );
         assert!(reg.is_idle());
 
-        let StartOutcome::Started { generation, .. } = reg.start("creo", 2, || {
-            Command::new("sh").args(["-c", "exit 1"]).spawn()
-        }) else {
+        let StartOutcome::Started { generation, .. } =
+            reg.start("creo", tk(2, Instant::now()), || {
+                Command::new("sh").args(["-c", "exit 1"]).spawn()
+            })
+        else {
             panic!()
         };
         assert_eq!(
@@ -916,7 +1029,9 @@ mod tests {
         );
 
         // 期限超過は kill して TimedOut（席が永久に塞がらない）
-        let StartOutcome::Started { generation, .. } = reg.start("hub", 3, sleeper) else {
+        let StartOutcome::Started { generation, .. } =
+            reg.start("hub", tk(3, Instant::now()), sleeper)
+        else {
             panic!()
         };
         assert_eq!(
@@ -929,7 +1044,9 @@ mod tests {
     #[test]
     fn spawn_failure_leaves_seat_empty() {
         let reg = LoginRegistry::default();
-        let outcome = reg.start("hub", 1, || Err(std::io::Error::other("no vp")));
+        let outcome = reg.start("hub", tk(1, Instant::now()), || {
+            Err(std::io::Error::other("no vp"))
+        });
         assert_eq!(outcome, StartOutcome::SpawnFailed { replaced: None });
         assert!(reg.is_idle());
     }
