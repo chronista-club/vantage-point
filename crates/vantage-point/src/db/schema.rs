@@ -20,9 +20,11 @@
 //! repo 固有（`repo_path` 列で分離）: `pane_contents`。wire: `wire_messages` / `agent_cursor` /
 //! `thread_participant` / `wire_acks`。delegation: `delegations`。
 //!
-//! slim Step 3 で `processes` / `service_status` / `prompts` / `notifications`（読み手ゼロ）の
-//! DEFINE を外した。既存 DB の catalog と行は `REMOVE` せず残す（読まれないだけ、
-//! `db_written_by_old_schema_still_opens` が固定）。
+//! slim Step 3 で `processes` / `service_status` / `prompts` / `notifications` の DEFINE を外した。
+//! `processes` は daemon が書き、LIVE SELECT の bridge が変更を info ログに出すだけだった
+//! （lifecycle は `process_lifecycle_tx` の broadcast が別に担う）ので、書き手と bridge ごと撤去。
+//! 他の 3 table は本番の読み手が無かった。既存 DB の catalog と行は `REMOVE` せず残す
+//! （読まれないだけ、`db_written_by_old_schema_still_opens` が固定）。
 //!
 //! 設計は [doc 62](../../../../docs/design/62-db-module-layout.md)。
 

@@ -74,8 +74,10 @@ pub struct DaemonState {
     pub lane_change_tx: tokio::sync::broadcast::Sender<String>,
     /// L0 SP-portless (canvas slice): repo ごとの Canvas (Board) TopicRouter。
     ///
-    /// fold-in 後は repo 起動時に repo 自身の TopicRouter が入る（push 用の ingest channel は
-    /// 送り手ゼロで撤去済み）。 vp-app 向け "gui" channel はこの
+    /// 入るのは repo の live router か、repo 起動前の "gui" 購読が作った placeholder
+    /// （起動時に `RepoRuntimes::start` が repo の router として養子縁組する）。map への登録は
+    /// [`canvas_router_for`] だけが行い、placeholder が無いまま起動した repo は最初の "gui" 購読で
+    /// live router が登録される（push 用の ingest channel は送り手ゼロで撤去済み）。 vp-app 向け "gui" channel はこの
     /// TopicRouter を `subscribe("repo/board/#")` して retained 初期配信 + live delta を
     /// 配る。 repo の `RepoState.topic_router` と **同じ TopicRouter 型を再利用**
     /// することで、 retained/delta/atomicity を daemon 側で再実装せず委譲する (lanes の lane_registry
