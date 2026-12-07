@@ -74,13 +74,13 @@ pub struct DaemonState {
     pub lane_change_tx: tokio::sync::broadcast::Sender<String>,
     /// L0 SP-portless (canvas slice): repo ごとの Canvas (Board) TopicRouter。
     ///
-    /// 各 repo が "canvas-ingest" channel で board の RepoMessage を push し、 daemon は
-    /// それを repo の TopicRouter に `route()` する。 vp-app 向け "canvas" channel はこの
+    /// fold-in 後は repo 起動時に repo 自身の TopicRouter が入る（push 用の ingest channel は
+    /// 送り手ゼロで撤去済み）。 vp-app 向け "gui" channel はこの
     /// TopicRouter を `subscribe("repo/board/#")` して retained 初期配信 + live delta を
     /// 配る。 repo の "canvas" channel (`repo/unison_server.rs`) と **同じ TopicRouter 型を再利用**
     /// することで、 retained/delta/atomicity を daemon 側で再実装せず委譲する (lanes の lane_registry
     /// に相当する canvas 版の per-repo store)。 repo_path (path_key) → TopicRouter。
-    /// 初出 repo は ingest / subscribe のどちらか早い方が get-or-create する。
+    /// repo 起動より先に "gui" の subscribe が来たら placeholder を get-or-create する。
     ///
     /// ライフサイクル: lane_registry と同じく **repo 切断では drop しない** (= retained canvas を
     /// repo restart 越しに保持 = 「前回の続き」)。 entry の回収は repo remove (namespace ごと撤去)
@@ -1258,8 +1258,8 @@ async fn notify_lane_change_for_repos(state: &DaemonState, repos: &[String]) {
 
 /// L0 SP-portless (canvas slice): repo の Canvas TopicRouter を get-or-create する。
 ///
-/// "canvas-ingest" (repo push) と "canvas" (vp-app subscribe) のどちらが先でも、 同じ repo の
-/// TopicRouter を共有する (= repo push が router に route し、 vp-app subscribe が同 router を購読)。
+/// 呼び手は "gui" channel（vp-app subscribe）だけ。repo 起動済みなら repo の live router を、
+/// 未起動なら placeholder を返す（repo 起動時に live router へ差し替わる）。
 ///
 /// S2 (doc 27 §4.1): router 新規作成時に terminal demand hook を登録する。 surface が
 /// `repo/terminal/data/{lane}/out` を購読した瞬間 (0→1) / 最後に離れた瞬間 (1→0) に、

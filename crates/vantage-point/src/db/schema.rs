@@ -434,11 +434,13 @@ mod tests {
     /// `repos.slot` 列を**旧版が定義・書き込み済みの DB**を、今の版が開けること。
     ///
     /// `SCHEMA_SQL` から DEFINE を外しても既存 DB の catalog と行は残る（`REMOVE` はしない）。
+    /// 本番と同じ surrealkv の data dir に旧版の状態を書き、**閉じて開き直して**から確かめる。
     /// 落ちるべき壊し方: 今の schema が残骸と衝突して `define_schema` が Err になる、または
     /// `repos` の upsert / export が残った `slot` 列で失敗する。
     #[tokio::test]
     async fn db_written_by_old_schema_still_opens() {
-        let db = VpDb::connect_mem().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db = VpDb::connect_embedded(dir.path()).await.unwrap();
         // 旧版の DEFINE と行を再現（撤去前の SCHEMA_SQL の抜粋）
         db.inner()
             .query(
@@ -464,6 +466,9 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
+        // 旧版の daemon が終了 → 今の版が同じ data dir を開く
+        drop(db);
+        let db = VpDb::connect_embedded(dir.path()).await.unwrap();
 
         db.define_schema()
             .await

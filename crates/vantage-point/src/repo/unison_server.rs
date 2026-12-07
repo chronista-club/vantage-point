@@ -32,14 +32,10 @@ pub const QUIC_PORT_OFFSET: u16 = 0;
 // Process チャネル ハンドラー
 // =============================================================================
 
-/// RepoMessage を受け取って broadcast + Msgbox 配信する汎用ハンドラー
+/// `switch_lane` の RepoMessage を受けて Hub に broadcast する。
 ///
-/// MCP → QUIC → ここ の経路では、MCP が RepoMessage をそのままシリアライズして送る。
-/// HTTP ハンドラ（health.rs の show_handler 等）と同じ RepoMessage 形式を受ける。
-///
-/// 配信先:
-/// 1. Hub broadcast → WebSocket → Canvas（既存）
-/// 2. Msgbox "protocol" → board Capability（VP-24）
+/// MCP / CLI が RepoMessage をそのままシリアライズして送り、TopicRouter の bridge 経由で
+/// "gui" channel の購読者（vp-app）に届く。
 fn handle_process_message(
     state: &RepoState,
     payload: serde_json::Value,

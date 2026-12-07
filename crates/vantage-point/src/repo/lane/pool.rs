@@ -964,12 +964,9 @@ impl LanePool {
         out
     }
 
-    /// 既存 Lane の PtySlot に新しい subscriber を追加 (PTY output を WS に流す等の用途)。
+    /// 既存 Lane の PtySlot に新しい subscriber を追加する（test 用）。
     /// `None` = address に対応する Lane が無い、 もしくは PtySlot が無い (state=Dead 等)。
     ///
-    /// memory rule (mem_1CaTpCQH8iLJ2PasRcPjHv): Lane = Session Process。
-    /// Phase 2 で vp-app が WS で attach する際、 既存 PtySlot に subscribe して
-    /// 同じ PTY を複数 client が共有できる (broadcast channel ベース)。
     /// 本番の attach は replay 付きの [`Self::attach_output`] を使う。これは test が PtySlot の
     /// 有無を確かめるための素の購読。
     #[cfg(test)]
@@ -984,7 +981,7 @@ impl LanePool {
         Some(slot.subscribe_output())
     }
 
-    /// [`Self::subscribe_output`] の replay 付き版 — 直近出力 snapshot + 購読を原子的に取得。
+    /// PtySlot の出力を replay 付きで購読する — 直近出力 snapshot + 購読を原子的に取得。
     ///
     /// terminal pump の attach 経路が使う（vp-app 再起動後の新 xterm に前回画面を復元する
     /// replay-on-attach）。 snapshot と receiver の境界は

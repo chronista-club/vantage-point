@@ -35,7 +35,6 @@ pub(crate) mod hub;
 /// lane — repo 側の lane runtime（値型 / LanePool / reconcile / lifecycle / spawn actor / Unison handler）。identity と
 /// registry の SSOT は `crate::lane`（doc 61 §1、項目 9-1）
 pub(crate) mod lane;
-/// process ops — file watch / process runner / ruby の Unison method handler（doc 61）
 /// Repo scope の Agent pool (board / runner ほか — 現在は縮退済)
 pub(crate) mod repo_registry;
 pub(crate) mod retained;

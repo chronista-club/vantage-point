@@ -38,7 +38,7 @@ pub struct BoardItem {
     pub updated_at: Option<String>,
 }
 
-/// repo runtime から GUI / CLI へ流れるメッセージ（Hub → TopicRouter → Unison の canvas channel）。
+/// repo runtime から GUI / CLI へ流れるメッセージ（Hub → TopicRouter → daemon の Unison "gui" channel）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RepoMessage {
