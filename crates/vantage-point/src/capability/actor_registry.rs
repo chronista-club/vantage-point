@@ -366,32 +366,41 @@ mod tests {
         assert_eq!(lane_entries.len(), 0, "Lane scope は 0 個");
     }
 
-    #[test]
-    fn list_by_kind_filters_correctly() {
+    /// Service と Task が同居する registry で、kind ごとの抽出が互いに混ざらないこと。
+    ///
+    /// 落ちるべき壊し方: `list_by_kind` が kind を見ずに全件 / 空を返す、または
+    /// `spawn_task` が kind を Service で登録する。
+    #[tokio::test]
+    async fn list_by_kind_filters_correctly() {
         let mut r = ActorRegistry::new();
+        let shutdown = CancellationToken::new();
         r.register_service(&FixtureService {
             name: "notify",
             scope: LayerScope::Repo,
         });
+        let token = shutdown.clone();
+        r.spawn_task("sweep", LayerScope::Repo, async move {
+            token.cancelled().await;
+        })
+        .expect("停止前の spawn_task は成功する");
 
         let services = r.list_by_kind(ActorKind::Service);
         let tasks = r.list_by_kind(ActorKind::Task);
         assert_eq!(services.len(), 1);
-        assert_eq!(tasks.len(), 0);
+        assert_eq!(tasks.len(), 1);
         assert_eq!(services[0].name, "notify");
+        assert_eq!(tasks[0].name, "sweep");
+        shutdown.cancel();
     }
 
-    #[test]
-    fn coexist_5_actors_in_registry() {
-        // VP-159 PR-4a invariant: 複数 actor が 1 registry に coexist できる事
-        // （scope 別の数え上げが混ざらないことを fixture で代理検証）。
+    /// VP-159 PR-4a invariant: 複数 actor（Service 4 + Task 1）が 1 registry に coexist できる事
+    /// （kind 別・scope 別の数え上げが混ざらないことを fixture で代理検証）。
+    #[tokio::test]
+    async fn coexist_5_actors_in_registry() {
         let mut r = ActorRegistry::new();
+        let shutdown = CancellationToken::new();
         r.register_service(&FixtureService {
             name: "delivery",
-            scope: LayerScope::Repo,
-        });
-        r.register_service(&FixtureService {
-            name: "bridge",
             scope: LayerScope::Repo,
         });
         r.register_service(&FixtureService {
@@ -406,12 +415,19 @@ mod tests {
             name: "devices",
             scope: LayerScope::Machine,
         });
+        let token = shutdown.clone();
+        r.spawn_task("bridge", LayerScope::Repo, async move {
+            token.cancelled().await;
+        })
+        .expect("停止前の spawn_task は成功する");
 
         assert_eq!(r.len(), 5);
-        assert_eq!(r.list_by_kind(ActorKind::Service).len(), 5);
+        assert_eq!(r.list_by_kind(ActorKind::Service).len(), 4);
+        assert_eq!(r.list_by_kind(ActorKind::Task).len(), 1);
         assert_eq!(r.list_by_scope(LayerScope::Repo).len(), 4);
         assert_eq!(r.list_by_scope(LayerScope::Machine).len(), 1);
         assert_eq!(r.list_by_scope(LayerScope::Lane).len(), 0);
+        shutdown.cancel();
     }
 
     #[test]
