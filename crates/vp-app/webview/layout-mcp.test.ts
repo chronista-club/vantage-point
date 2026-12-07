@@ -1,10 +1,3 @@
-/**
- * layout-mcp（doc 49 LE-P4 PR3）の検証 — scope 振り分けと "app" scope handler。
- *
- * "gallery" handler の実体は gallery-panes.tsx（Solid 依存）なので、ここでは stub を
- * 登録して routing だけを固定する。"app" handler は本 module 所有なので実 engine で検証。
- */
-
 import { describe, expect, it } from "vitest";
 import { layoutEngine } from "./layout-host";
 import { type LayoutScopeMcp, layoutHostMcp, registerLayoutScope } from "./layout-mcp";
@@ -98,7 +91,5 @@ describe('"app" scope handler（本 module 所有 — 実 engine で検証）', 
 		if (res.error) {
 			expect(layoutEngine.current("app")).toBe(before);
 		}
-		// notation の寛容さは applyLayoutSpec（gallery.test.ts）の領分 — ここでは
-		// 「error 応答なら場が動いていない」の不変条件だけを固定する
 	});
 });

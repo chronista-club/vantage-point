@@ -2,7 +2,6 @@ import type { Device, MidiUseStatus } from "./midi-use";
 
 export const midiControlProfiles = new Set(["roto", "lpd8", "xtouch", "nanokontrol"]);
 
-/** 既存ビルトイン機材、または daemon が報告する Luau スクリプト対応機材であれば true。 */
 export function isDeviceSupported(d: Device, status: MidiUseStatus): boolean {
 	if (midiControlProfiles.has(d.profile_id)) return true;
 	const dynamic = status.supported_gears;
@@ -11,7 +10,6 @@ export function isDeviceSupported(d: Device, status: MidiUseStatus): boolean {
 export type DeviceAppearance = "held" | "released" | "idle" | "unsupported";
 export type ControlKind = "knob" | "fader" | "pad" | "button" | "lcd";
 export interface DeviceControl {
-	/** Stable within a profile; future live values address device_id + this id. */
 	id: string;
 	kind: ControlKind;
 	x: number;
@@ -40,8 +38,6 @@ export function deviceAppearance(d: Device, status: MidiUseStatus): DeviceAppear
 	return "released";
 }
 
-/** Display geometry, not a MIDI parser. Protocol counts: midistage-profiles/device_profile.rs.
- * Coordinates are schematic (not measured CAD); nanoKONTROL2 uses built-in nanokontrol2.luau. */
 export function deviceLayout(profile: string): DeviceLayout {
 	const controls: DeviceControl[] = [];
 	const add = (id: string, kind: ControlKind, x: number, z: number, width = 0.22, depth = width) =>

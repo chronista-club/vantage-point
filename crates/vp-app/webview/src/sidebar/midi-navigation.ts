@@ -67,7 +67,6 @@ if (restored !== undefined) restoreMidiPins(restored);
 
 const roto = createRoot(() => createRotoNavigation());
 
-/** Luau MIDI スクリプトからの論理アクション（`DeviceEvent::ScriptAction`）を処理する。 */
 function handleScriptAction(action: ScriptAction | undefined): boolean {
   if (!action || typeof action !== 'object') return false;
   switch (action.type) {
@@ -95,20 +94,17 @@ function handleScriptAction(action: ScriptAction | undefined): boolean {
       return true;
     }
     case 'set_pane_share':
-      // gallery の window.vpFleet へフォールスルーする
       return false;
     case 'toggle_editor':
     case 'step_editor_tab':
     case 'step_editor_bank':
     case 'set_editor_knob':
-      // VP Editor（main bundle の editor/VpEditor.tsx、同じ window の listener）が拾う
       return false;
     default:
       return false;
   }
 }
 
-// entry.tsx の console bridge → 既存の t=console → Rust tracing (target=webview)。
 function diagnosePin(slot: number, reason: string, color?: string): void {
   console.info('[midi:pin]', {
     pin: slot + 1, reason, target: target(), pinsReady: pinsReady(),
@@ -120,7 +116,6 @@ function diagnosePin(slot: number, reason: string, color?: string): void {
   });
 }
 
-// This module belongs to the sidebar bundle, so it reads the same store as CURRENTs.
 window.addEventListener('vp:midi-navigation', event => {
   const payload = (event as CustomEvent<FleetPayload>).detail;
   const e = payload.event;

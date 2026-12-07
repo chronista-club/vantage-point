@@ -1,15 +1,3 @@
-//! event handler: **window**（OS window の lifecycle = close / resize / move / focus、shell layout、
-//! slot rect、menu click と secondary window の起動）。
-//!
-//! 旧 `run()` の match arm を fn ごとに移したもの（doc 60 §6 6-2 PR-4、2026-09-08）。本体は arm の
-//! 中身を 12 空白 dedent しただけ、arm の前のコメントは fn の doc に。
-//! ⚠️ `resized` の途中 `return` は旧 arm の早期 return と同じ意味（match の後に共通処理は無い）:
-//! 起動時 clamp の直後は pane bounds の更新と geometry 保存を **次の Resized に譲る**。
-//!
-//! 触る state: `ui.persist`（close / geometry / shell layout の save） / `ui.win` / `ui.dev_mode`、`ui.sidebar_state`（read）。
-//! resource: `boot.window` / `boot.webview` / `boot.menu_ids` / menu item / `boot.daemon_conn` /
-//! `boot.rt_handle` / `boot.instance_index`。
-
 use tao::dpi::LogicalSize;
 
 use super::boot::Boot;
@@ -21,11 +9,7 @@ use crate::webview::push_main;
 
 pub(super) fn close_requested(ui: &mut UiState, boot: &Boot) {
     tracing::info!("Window close requested");
-    // この window は **明示的に閉じられた** → 次回 primary 起動時に auto-respawn
-    // しないよう自 instance file に open=false を記録する。 強制 kill (= SIGTERM /
-    // crash) では CloseRequested が来ないので open=true のまま残り、 復元される。
-    // window geometry + 表示モード (position/size/monitor/fullscreen) も自 instance file に
-    // save。 起動時に WindowBuilder + set_fullscreen で apply されて前回の配置に復元される。
+    // 明示的に閉じた window は open=false を記録する。強制 kill / crash では CloseRequested が来ないので open=true のまま復元される。
     if let Some(g) = ui.persist.save_on_close(&boot.window) {
         tracing::info!(
             "session save [instance={}]: window geometry ({}x{} @ {},{}, monitor={:?}, mode={:?}), open=false",
@@ -42,9 +26,7 @@ pub(super) fn close_requested(ui: &mut UiState, boot: &Boot) {
 
 pub(super) fn resized(ui: &mut UiState, boot: &Boot, size: tao::dpi::PhysicalSize<u32>) {
     let scale = boot.window.scale_factor();
-    // 初回 Resized = macOS state restoration 適用後の frame。 min 未満なら
-    // force-resize して default に揃える (#428 Moody Blues Issue #1 fix)。
-    // 2 回目以降は user resize / clamp 由来の通常 resize として update_pane_bounds 走らせる。
+    // 初回 Resized = macOS state restoration 適用後の frame。min 未満なら default に force-resize する。
     if !ui.win.initial_size_clamp_done {
         ui.win.initial_size_clamp_done = true;
         let logical = size.to_logical::<f64>(scale);
@@ -60,41 +42,26 @@ pub(super) fn resized(ui: &mut UiState, boot: &Boot, size: tao::dpi::PhysicalSiz
                 DEFAULT_WINDOW_WIDTH,
                 DEFAULT_WINDOW_HEIGHT,
             ));
-            // set_inner_size → 後続 Resized event で update_pane_bounds が正しく走る。
-            // この event は restoration の小 size なので bounds 更新 skip。
             return;
         }
     }
     update_pane_bounds(&boot.webview, size, scale);
-    // PR #459 throttled save: resize 中も 500ms throttle で geometry + 表示モードを save。
-    // 全画面 enter/exit も Resized を撃つので、 helper 内の fullscreen 判定で mode が追従する。
     ui.persist.save_geometry_throttled(&boot.window);
 }
 
 pub(super) fn moved(ui: &mut UiState, boot: &Boot) {
-    // PR #459 throttled save: window 移動中も 500ms throttle で geometry + 表示モードを save。
-    // Resized と pair (= drag による size 変更だけでなく位置変更も capture)。
     ui.persist.save_geometry_throttled(&boot.window);
 }
 
-/// Model B (focus = 操舵ポインタ): focus 状態を追跡する。OS の key window は全プロセス間で
-/// 1 つだけなので、ちょうど 1 つの instance が is_focused=true になる。これにより ROTO の
-/// switch_lane broadcast を「今見ている window」だけが適用し、focus を切り替えるだけで
-/// 操舵対象 window が移る (seamless)。
 pub(super) fn focused(ui: &mut UiState, boot: &Boot, focused: bool) {
     ui.win.is_focused = focused;
     tracing::debug!("window focus changed: is_focused={}", focused);
-    // Model B #2: focus を得た瞬間、 この window の display lane を daemon canonical の
-    // active_lane に報告する。 daemon active_lane が focused window に追従 → ROTO LCD
-    // follows focus (#4) が「active_lane を映すだけ」 で自動成立する。 focus-loss (false)
-    // は無視 ── 次に focus を得た window が上書きするため (lane 未選択 window も skip)。
+    // focus-loss は無視する（次に focus を得た window が上書きするため）。
     if focused
         && let Some(address) = ui.sidebar_state.active_lane_address.clone()
         && ui.win.last_focus_reported_lane.as_deref() != Some(address.as_str())
         && let Some(path) = resolve_repo_path_for_lane(&ui.sidebar_state, &address)
     {
-        // 重複報告抑止: 報告する lane を記録してから spawn。 同 lane への
-        // 連続 focus event は上の guard で弾かれ、 RPC は lane 切替時のみ。
         ui.win.last_focus_reported_lane = Some(address.clone());
         let conn = boot.daemon_conn.clone();
         boot.rt_handle.spawn(async move {
@@ -117,9 +84,6 @@ pub(super) fn shell_layout(
     right_sidebar_open: bool,
     right_sidebar_pct: Option<f64>,
 ) {
-    // shell の形（幅 / full-slim / R 開閉）を **この instance の** session file に保存。
-    // 「window をどう開いていたか」なので window_geometry と同じ箱に入れる。
-    // ⚠️ 値の検証は `set_shell_layout` の clamp が持つ（webview の値を信用しない）。
     use crate::session_state::{ShellLayout, SidebarForm};
     ui.persist.save_shell_layout(ShellLayout {
         sidebar_width,
@@ -134,21 +98,8 @@ pub(super) fn shell_layout(
     });
 }
 
-/// VP-100 follow-up: muda メニュー項目クリック処理
-///
-/// ⚠️ **"Developer Mode" の toggle は設定ページへ移設した**（doc 59 P1）。ここに
-/// 残るのは dev_mode で gate される 2 項目で、gate 自体の切替は
-/// `settings:save` の arm が担う（両 item の `set_enabled` もそちら）。
-///  - "Open Developer Tools" → dev_mode == true なら webview.open_devtools()
 pub(super) fn menu_clicked(ui: &mut UiState, boot: &Boot, id: muda::MenuId) {
     if id == boot.menu_ids.open_file {
-        // File menu → "Code Browser": code pane の toggle を webview に要求。
-        //
-        // menu click は OS-level で発火するため、 Pane (terminal / Canvas) focus 中
-        // でも到達する (これが要件の本質)。 active lane の有無は webview 側
-        // （code-view.ts — lane 不在なら no-op）に委譲し、 Rust に判定を持たない
-        // （旧 File Explorer は Rust 側で active 判定していたが、 判定が 2 箇所に
-        // なる & sidebar_state を menu 経路が読む結合が残るため一本化した）。
         tracing::info!("File menu: code pane toggle 要求");
         push_main::code_toggle(&boot.webview);
     } else if id == boot.menu_ids.open_devtools {
@@ -159,8 +110,6 @@ pub(super) fn menu_clicked(ui: &mut UiState, boot: &Boot, id: muda::MenuId) {
             tracing::warn!("Open DevTools clicked but dev_mode=false (gated)");
         }
     } else if id == boot.menu_ids.reload_webview {
-        // doc 48 Phase 1: HMR loop の reload 側。VP_WEBVIEW_DEV 設定時は
-        // reload で *.bundle.js が disk から fresh に取り直される。
         if ui.dev_mode {
             if let Err(e) = boot.webview.evaluate_script("location.reload()") {
                 tracing::warn!("Reload WebView 失敗: {}", e);

@@ -1,6 +1,3 @@
-/** Creo spec 33 read model. Portable: no VP types, stores, or runtime imports.
- * Preserve the catalog's input order for unordered siblings. Placement is deliberately ignored.
- */
 export interface AtlasNode { id: string; parentId?: string | null; isApps?: boolean }
 export interface AtlasRow<T> { node: T; depth: number; parent: string }
 const record = (value: unknown): value is Record<string, unknown> =>
@@ -16,7 +13,6 @@ export function buildAtlasTree<T extends AtlasNode>(nodes: readonly T[], setting
   const parents = new Map(nodes.map(node => [node.id,
     node.parentId && node.parentId !== node.id && byId.has(node.parentId) ? node.parentId : null]))
   const concealed = new Set<string>()
-  // Conceal before cutting cycles: a hidden ancestor hides every descendant in its ring too.
   for (const node of nodes) {
     const seen = new Set<string>()
     let id: string | null = node.id
@@ -26,7 +22,6 @@ export function buildAtlasTree<T extends AtlasNode>(nodes: readonly T[], setting
       id = parents.get(id) ?? null
     }
   }
-  // Match Creo: cut the smallest ID IN each ring, never its hanging descendants.
   for (const node of [...nodes].sort((a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)) {
     if (concealed.has(node.id)) continue
     const seen = new Set<string>([node.id])

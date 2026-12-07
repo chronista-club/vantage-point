@@ -1,7 +1,6 @@
 import type {FleetPayload} from '../../fleet';
 import {selectLaneByNumber} from './actions/handlers';
 
-/** The daemon validates the VP setup's channel/CC contract before emitting buttons. */
 export function createRotoNavigation() {
   const held = new Set<number>();
   window.addEventListener('vp:midi-target', () => held.clear());
@@ -16,7 +15,6 @@ export function createRotoNavigation() {
     if (e.pressed === held.has(e.index)) return true;
     if (e.pressed) held.add(e.index); else held.delete(e.index);
     if (e.pressed) {
-      // Same pin SSOT and jump action as LPD8 pads / ⌘1…⌘8.
       selectLaneByNumber(e.index + 1);
     }
     return true;

@@ -1,103 +1,28 @@
-//! Main area — 単一 wry WebView 内で複数 Pane kind の content を切替表示
-//!
-//! ## VP-94 Phase 2 / VP-100
-//!
-//! Phase 1 (VP-95) では sidebar accordion + Pane state を Rust 側に整備した。
-//! Phase 2 では main area を **canvas + terminal の 2 WebView から、単一 WebView** に
-//! 統合する (β 戦略)。
-//!
-//! 単一 WebView 内に各 PaneKind の content を全部 mount しておき、
-//! `window.setActivePane({kind, pane_id, ...})` で表示切替する。
-//! 非表示 pane は `display:none` で隠すだけなので、xterm.js + PTY 接続は維持される。
-//!
-//! ## レイアウト
-//! ```text
-//! ┌──────────────────────────────────────────┐
-//! │ pane-host (relative container)            │
-//! │ ┌──────────────────────────────────────┐ │
-//! │ │ pane-lane (xterm.js, agent/shell) │ │
-//! │ │ ────────────────────────────────────  │ │
-//! │ │ pane-devices  (machine scope の機材)   │ │
-//! │ │ ────────────────────────────────────  │ │
-//! │ │ pane-empty    (no selection)          │ │
-//! │ └──────────────────────────────────────┘ │
-//! └──────────────────────────────────────────┘
-//! ```
-//!
-//! 同時に表示されるのは 1 つの pane のみ (Phase 2)。
-//! 複数 pane の同時表示 (split / overlay / tab) は Phase 3 で。
-//!
-//! ## IPC contract
-//! - **Rust → main**: `window.setActivePane({kind, pane_id, ...})`
-//! - **main → Rust**: 既存の terminal IPC (`{t:'in'/'resize'/'ready'/'copy'/'debug'}`) のみ
-//!
-//! ## PTY 接続
-//! Phase 2 時点では xterm.js 1 instance が PTY 1 つに接続。複数 agent/shell pane を
-//! 作っても全部同じ PTY を共有する。pane ごとの PTY 分離は Phase 3 で。
-
 use serde::Serialize;
 
-/// Rust から main area JS に渡す active pane の payload
 #[derive(Debug, Clone, Serialize)]
 pub struct ActivePaneInfo<'a> {
-    /// Pane kind ("lane" | "devices" | "empty" | null)
-    /// null = 何も active でない (空状態を表示)。
-    /// VP-142 cleanup (PR-ε-4): legacy "canvas" kind 削除 (PR-ε-3 で board body が Smart Canvas surface 物理化)
     pub kind: Option<&'a str>,
     pub pane_id: Option<&'a str>,
-    /// この Lane が gui (root mode="gui"、sessions 由来 — doc 53 R1) か。terminal kind でのみ意味を持つ。
-    ///
-    /// chat lane は engine-less (pid=None) が正常形で **xterm instance を持たない**ため、
-    /// JS の `showLane` が「xterm が無い = 表示すべき内容が無い」と誤判定して
-    /// `#lane-empty` placeholder を ChatView の上に被せてしまう。 本 flag で
-    /// 「xterm は無いが ChatView が内容を持つ」を伝え、 placeholder を抑止する。
+    /// chat lane は xterm instance を持たないので、これが無いと JS の `showLane` が内容無しと誤判定し
+    /// `#lane-empty` placeholder が ChatView を覆う。
     pub chat: bool,
-    /// Conversation 共通ヘッダ (操縦席) の cwd chip 用: この lane の cwd (絶対 path)。
-    /// header は `~` 短縮 + 中略で表示し、click で full path を clipboard copy する。
-    /// terminal kind でのみ意味を持つ。None = lane 不明 / 非 lane pane (chip 非表示)。
-    ///
-    /// cwd は address (pane_id) から導出できない唯一の lane 情報なので、setActivePane に
-    /// 相乗りさせて運ぶ (新しい配信チャネルは増やさない — 既存 lane 状態配信経路)。
     pub cwd: Option<&'a str>,
-    /// Conversation 共通ヘッダの branch chip 用: sub lane の git branch
-    /// (`sub_status.branch` 由来、「安価に取れる場合のみ」)。
-    /// main / 取得不能時は None (chip 非表示)。
     pub branch: Option<&'a str>,
-    /// Conversation 共通ヘッダの lane 名 chip 用: `LaneInfo.name`（表示名）。
-    /// 現状 server 側は常に None のため JS 側は addr 由来の短縮名に fallback するが、
-    /// 将来 name が populate された時にヘッダだけ古い表示に取り残されないよう
-    /// cwd / branch と同じ経路で供給しておく（JS 側 entry.tsx は受け取り済み）。
     pub lane_name: Option<&'a str>,
-    /// Conversation 共通ヘッダの session chip 用: active engine の session id
-    /// （`LaneInfo.engine_session_id` 由来）。tui は ConversationEvent が流れないため
-    /// event 経路では供給されず、この setActivePane 相乗りが唯一の供給路になる
-    /// （gui では event 由来の真値が上書きする — LaneHeader 側で OR merge）。
+    /// tui は ConversationEvent が流れないので、session chip の供給路はこの相乗りだけ。
     pub session_id: Option<&'a str>,
-    /// Conversation 共通ヘッダの chip prefix 用: **root session の agent**（= slot に載る engine 種別、
-    /// "claude" / "codex" / "grok" 等）。session chip の engine 別 prefix 導出に使う。doc 39 P4-C:
-    /// 供給値は `LaneInfo.agent_name`（root の engine）優先で、無ければ lane 固定 `agent` に
-    /// fallback（push_active_view が解決済み — cross-engine root で chip prefix が正しく点く）。
     pub agent: Option<&'a str>,
 }
 
-/// `window.setActivePane(info)` を呼ぶ JS スニペットを生成
 pub fn build_set_active_pane_script(info: &ActivePaneInfo<'_>) -> String {
     let json = serde_json::to_string(info).unwrap_or_else(|_| "null".into());
     format!("window.setActivePane({})", json)
 }
 
-/// 統合 HTML から外部 script 化した SolidJS bundle (doc 48 Phase 1)。
-/// `MAIN_VIEW_ASSETS` (app.rs) が `vp-asset://app/*.bundle.js` として baked 配信し、
-/// `VP_WEBVIEW_DEV=<assets dir>` 設定時は `web_assets::serve` の disk-read が優先される
-/// (= cargo build なしの bundle 差替え = HMR)。vendor 静的 JS/CSS は inline のまま
-/// (dev loop で変わるのは bundle だけ)。
 pub const EDITOR_HOST_BUNDLE_JS: &str = include_str!("../../assets/editor-host.bundle.js");
 pub const SIDEBAR_BUNDLE_JS: &str = include_str!("../../assets/sidebar.bundle.js");
 
-/// Main area の HTML (xterm.js + Devices + empty state)
-///
-/// 旧 `terminal::TERMINAL_HTML` を発展させたもの。xterm.js 周りの copy/paste / OSC 52 /
-/// Creo tokens 統一は維持。kind 切替を window.setActivePane で行う。
 pub const MAIN_AREA_HTML: &str = concat!(
     r#"<!doctype html>
 <html lang="en" data-theme="contrast-dark">
@@ -121,10 +46,8 @@ pub const MAIN_AREA_HTML: &str = concat!(
 </style>
 <style>
 "#,
-    // xterm.css は生成物 — build.mjs が node_modules/@xterm/xterm から複写する
-    // (*.bundle.js と同じ扱い、build.rs が存在を guard)。bundle 側から head へ注入せず
-    // ここに焼くのは、直後に続く app 側の上書き規則 (.xterm-viewport::-webkit-scrollbar 等) が
-    // **同じ <style> の後ろ**に来る cascade 順を保つため。
+    // xterm.css を bundle から注入せずここに焼くのは、直後の上書き規則（.xterm-viewport::-webkit-scrollbar 等）が
+    // 同じ <style> の後ろに来る cascade 順を保つため。
     include_str!("../../assets/xterm.css"),
     r#"
 html,body{margin:0;padding:0;height:100%;width:100%;background:var(--color-surface-bg-base);color:var(--color-text-primary);font-family:var(--vp-font-sans),var(--typography-family-sans);font-weight:300;}
@@ -957,11 +880,6 @@ body.rsb-open #edge-rail{display:none !important;}
 mod tests {
     use super::*;
 
-    /// doc 33: chat lane (gui) は `chat: true` で JS に伝わる。
-    ///
-    /// これが落ちると `showLane` が「xterm instance 無し = 内容無し」と誤判定し、
-    /// `#lane-empty` placeholder が ChatView を覆って「Lane が選択されていません」で
-    /// 固着する（gui が選べない体感バグ）。
     #[test]
     fn active_pane_script_carries_chat_flag_for_gui_lane() {
         let script = build_set_active_pane_script(&ActivePaneInfo {
@@ -978,7 +896,6 @@ mod tests {
         assert!(script.contains("\"pane_id\":\"vp/root\""));
     }
 
-    /// tui (tui) lane と非 terminal kind は `chat: false`（従来の xterm 判定に従う）。
     #[test]
     fn active_pane_script_chat_false_for_tui_and_stand() {
         let tui = build_set_active_pane_script(&ActivePaneInfo {
@@ -992,15 +909,11 @@ mod tests {
             agent: Some("claude"),
         });
         assert!(tui.contains("\"chat\":false"), "script={tui}");
-        // cwd / branch chip の供給が setActivePane 経由で JS に届くこと（header の情報源）。
         assert!(
             tui.contains("\"cwd\":\"/Users/mako/repos/vp/.vp/lanes/x\""),
             "script={tui}"
         );
         assert!(tui.contains("\"branch\":\"mako/x\""), "script={tui}");
-        // tui の session chip 供給路（engine_session_id 相乗り + engine 種別）。
-        // tui は ConversationEvent が流れないため、この経路が欠けると chip が出ない
-        //（bug mem_1Cd3icsvKiGsQ8TtX8t1FR の再発防止）。
         assert!(
             tui.contains("\"session_id\":\"0196-abcd-ef01\""),
             "script={tui}"
@@ -1018,20 +931,6 @@ mod tests {
             agent: None,
         });
         assert!(agent.contains("\"chat\":false"), "script={agent}");
-        // 非 lane pane は cwd/branch を持たない（chip 非表示）。
         assert!(agent.contains("\"cwd\":null"), "script={agent}");
     }
-
-    // ⚠️ 旧「HTML 文字列に対する assert」4 本（`embedded_show_lane_takes_is_chat_arg` /
-    // `embedded_terminal_api_is_session_keyed` / `term_host_is_keyed_by_session_and_never_static` /
-    // `xterm_globals_are_supplied_by_the_bundle`）は World A 畳み込みで撤去した。
-    // 対象の JS が HTML から消えたので assert が空振りするだけになったため。
-    //
-    // これらは doc 53 §6.5.1 が言う「**境界に型が無い**ので検証を HTML 文字列に対する assert で
-    // 代替している」状態そのものだった。
-    //
-    // Rust → JS の名前呼びも **制御面は型で塞いだ**（`schema/vp-push.kdl` を SSOT に codegen が
-    // 両側へ enum / union を出し、受け口は `window.vpDispatch` 1 本）。引数の数が食い違えば
-    // TS のコンパイルが落ちる。残るは高頻度 stream の `vpTerminal.handleOutput` だけで、
-    // これは buffer 方針を別に決める必要があるため移行は別 PR。
 }

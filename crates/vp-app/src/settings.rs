@@ -1,51 +1,22 @@
-//! ユーザー設定の永続化 (VP-100 follow-up)
-//!
-//! XDG restructure: 全 OS で `vp_config_dir()/vp-app.toml` (= `~/.config/vp/vp-app.toml`、
-//! `$XDG_CONFIG_HOME` 優先)。 macOS の Application Support は廃止。
-//!
-//! `vp` daemon 側が使う `vp_config_dir()/config.kdl` とは別ファイル
-//! (vp-app 固有の UI 設定なので分離)。
-//!
-//! 例:
-//! ```toml
-//! developer_mode = true
-//! ```
-
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// Settings ファイル名
 const SETTINGS_FILE: &str = "vp-app.toml";
 
-/// vp-app の永続設定
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Settings {
-    /// 開発者モード (DevTools 有効化等)。
-    /// `None` = 未設定 (env var or `cfg!(debug_assertions)` にフォールバック)。
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub developer_mode: Option<bool>,
-    /// デフォルトのrepo ルートディレクトリ。
-    ///
-    /// - Add Repo ボタンの folder picker の初期ディレクトリ
-    /// - Clone Repository の clone 先親ディレクトリ
-    ///
-    /// `None` の時は `~/repos` (存在すれば) → home dir のフォールバック。
-    /// WSL2 上の Linux home を Windows-native の vp-app から指したい場合は
-    /// `\\\\wsl$\\<distro>\\home\\<user>\\repos` のような UNC path を入れる。
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub default_repo_root: Option<String>,
 }
 
 impl Settings {
-    /// Settings ファイルのフルパスを返す
-    ///
-    /// VP-192: vp-app.toml は設定ファイルなので `vp_config_dir()` 配下。
     pub fn path() -> Option<PathBuf> {
         Some(vp_paths::vp_config_dir().join(SETTINGS_FILE))
     }
 
-    /// 設定ファイルを読み込む。存在しなければ `Default`。
     pub fn load() -> Self {
         let Some(p) = Self::path() else {
             tracing::warn!("config dir 取得失敗、Settings::default() を使用");
@@ -80,7 +51,6 @@ impl Settings {
         }
     }
 
-    /// 設定ファイルを書き込む。親ディレクトリが無ければ作成する。
     pub fn save(&self) -> anyhow::Result<()> {
         let p = Self::path().ok_or_else(|| anyhow::anyhow!("config_dir が解決できない"))?;
         if let Some(parent) = p.parent() {

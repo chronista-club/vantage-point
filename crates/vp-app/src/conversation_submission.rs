@@ -1,4 +1,3 @@
-//! GUI-local submit acknowledgement. No prompt or attachment enters this event.
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use unison::network::NetworkError;

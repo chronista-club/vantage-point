@@ -1,4 +1,3 @@
-// mem_1Cf4jdULqRjEXawJPqbxfS — 明示選択だけで権限を変更する。
 import { expect, it } from 'vitest'
 import { build } from 'esbuild'
 import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'

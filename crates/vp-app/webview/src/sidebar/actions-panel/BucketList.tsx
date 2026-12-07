@@ -1,4 +1,3 @@
-/** Project-independent capture and cross-Atlas list (design 71). */
 import { CreoIcon } from "@chronista-club/creo-ui-icons-web";
 import { For, Show } from "solid-js";
 import { actionsFetchState } from "./model";
@@ -49,10 +48,6 @@ export function BucketList() {
   </details>;
 }
 
-/**
- * 区画の CSS。`Shell.tsx` の `SHELL_CSS` 末尾に連結する（WIRE_PANEL_CSS 等と同じ流儀）。
- * 色は Light Grid（`--lg-*`）、字は 4 段（`--sb-text-*`）だけを使う。
- */
 export const ACTIONS_CSS = `
 .vp-act-heading{list-style:none;cursor:pointer;align-items:center;gap:6px;display:flex;justify-content:space-between;padding:8px 12px 4px;
   font-size:var(--sb-text-micro,10px);letter-spacing:.14em;color:var(--lg-mute,#5C7A85);}

@@ -20,7 +20,6 @@ import { RIGHT_MAX_PCT, RIGHT_MIN_PCT, SIDEBAR_MAX, SIDEBAR_MIN } from "../shell
 import { APP_FIELD_REGISTRIES, SHELL_LAYOUT_FIELDS, appFieldRegion, appFieldSpecs, appFields, isEditorManagedVar } from "./app-fields";
 import { semanticOfRegion } from "./field-spec";
 
-/** slice 3 より前からある field（保存済みテーマのキー）。ここから消してはいけない。 */
 const LEGACY_IDS = [
 	"sb.text.base",
 	"sb.text.hint",
@@ -145,7 +144,6 @@ describe("registry が同梱した field", () => {
 	});
 
 	it("3 つの registry のどれに fields 付きの行を 1 行足しても、appFields() に出る", () => {
-		// 本物の 3 表がそれぞれの region で繋がっている（写しや空の表に差し替わっていない）
 		expect(APP_FIELD_REGISTRIES.map((r) => r.prefix)).toEqual(["rail", "resident", "pane"]);
 		expect(APP_FIELD_REGISTRIES.map((r) => r.region)).toEqual(["leftEdge", "rightEdge", "center"]);
 		expect(APP_FIELD_REGISTRIES[0].entries).toBe(SHELL_RAILS);
@@ -163,7 +161,6 @@ describe("registry が同梱した field", () => {
 				initial: 3,
 				semantic: semanticOfRegion(source.region),
 			});
-			// 足していない表（本物）には出ない
 			expect(appFields().some((f) => f.id === `${source.prefix}.probe.knob`)).toBe(false);
 		});
 	});
@@ -188,15 +185,6 @@ describe("isEditorManagedVar — テーマを切り替える時に :root の inl
 	});
 });
 
-/**
- * field の cssVar と stylesheet の約束（doc 87 §8.3）。Editor は値を `:root` の inline style に書くので:
- *
- * - 同じ変数を `:root` 以外（要素の selector・要素の inline style）で宣言していると、子孫には届かない
- *   （`#sidebar-root{--vp-peek-w:…}` がその形 — だから幅は cssVar を持たず shell-layout の書き口を通る）
- * - 数の field の `initial` は `:root` の既定値と同じ（違うと「初期値に戻す」が別の値を書く）
- *
- * CSS は**ファイルからそのまま**読む（main_area.rs の静的 HTML・webview の CSS 定数・assets の css）。
- */
 describe("field の cssVar と stylesheet の約束", async () => {
 	const { readFileSync, readdirSync } = await import("node:fs");
 	const { dirname, join } = await import("node:path");
@@ -212,9 +200,6 @@ describe("field の cssVar と stylesheet の約束", async () => {
 		...walk(webview).filter((f) => /\.tsx?$/.test(f) && !/\.test\.tsx?$/.test(f)),
 	].map((f) => [f.slice(webview.length - "webview".length), readFileSync(f, "utf8")]);
 	const esc = (s: string) => s.replace(/[-]/g, "\\-");
-	/** CSS の宣言 block（selector と中身）。`{` から始めて探す（selector 側から探すと大きな file で遅い）。 */
-	// ⚠️ コメントは先に除く — コメントの中の括弧（main_area.rs の :root にある `new Terminal({...})` など）が
-	// block を割ると、その block の宣言が見えなくなる（検査が黙って通る）
 	const uncomment = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, "");
 	const blocks = sources.map(([file, raw]) => ({ file, text: uncomment(raw) })).map(({ file, text }) => ({
 		file,
@@ -237,8 +222,6 @@ describe("field の cssVar と stylesheet の約束", async () => {
 		const shadowed: string[] = [];
 		for (const spec of appFieldSpecs()) {
 			const decl = new RegExp(`(?:^|[;{\\s])${esc(spec.cssVar)}\\s*:`);
-			// 要素への inline の書き込み: style.setProperty("--x", …)（整形で改行が入っても拾う）と、Solid の
-			// style={{ "--x": … }}。documentElement（= :root）への書き込みだけは許す
 			const inline = new RegExp(
 				`setProperty\\(\\s*["'\`]${esc(spec.cssVar)}["'\`]|["'\`]${esc(spec.cssVar)}["'\`]\\s*:`,
 				"g",
@@ -273,7 +256,6 @@ describe("field の cssVar と stylesheet の約束", async () => {
 			}
 		}
 		expect(drift).toEqual([]);
-		// 検査が空振りしていない（main_area.rs / Shell.tsx / chatview.tsx の :root を全部読めている）
 		for (const id of ["sb.text.hint", "chat.text.body", "shell.resizer.breathe.ms", "shell.center.nameplate.height", "pane.lane.terminal.font.size"]) {
 			expect(compared, id).toContain(id);
 		}

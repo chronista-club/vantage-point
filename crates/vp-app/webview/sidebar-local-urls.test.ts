@@ -1,5 +1,4 @@
 import { testPath } from './test-utils/paths'
-// mem_1CgBLigkfajejEpmcRn3v2 / mem_1CfkeiUePgFsbYoGtTeDpq / mem_1CgB31Xk419PtPkcK6yzLp / mem_1CgBHtLEoHBUibQLBU3vbs
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { build } from 'esbuild'
 import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'

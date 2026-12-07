@@ -1,18 +1,7 @@
-//! wire（agent 間 messaging）の inbox 取得 — daemon の "wire" channel への一発 ask。
-//!
-//! 旧 `app/mod.rs` の `wire_fetch_payload`（棚卸し 項目 6 / 6-1 #8、2026-09-08。本文は順序付き diff で一致、
-//! 差分は `pub(crate)` のみ）。lane address → wire agent address の変換は `crate::lane_address`。
-
 use crate::daemon::conn::SharedDaemonConn;
 use crate::lane_address::lane_key_to_wire_agent;
 
-/// Wire inbox (doc 34 §4 V1): Daemon "wire" channel に read-only request を投げて
-/// `{address, agent, history, unread}` payload を組み立てる (エラーは `{address, error}`)。
-///
-/// **wire/recv は使わない** — per-agent 単一 cursor を GUI が進めると lane の claude から
-/// 未読を横取りするため、 cursor 不触りの wire/history + wire/unread-count のみを叩く。
-/// `ack_message_id` が Some なら先に wire/ack を実行してから fetch する (ack → 最新状態の
-/// 再描画を 1 往復に畳む)。
+/// wire/recv は使わない — per-agent 単一 cursor を GUI が進めると lane の claude から未読を横取りする。
 pub(crate) async fn wire_fetch_payload(
     mut conn: SharedDaemonConn,
     address: String,
@@ -31,8 +20,6 @@ pub(crate) async fn wire_fetch_payload(
         }
     };
     if let Some(id) = ack_message_id {
-        // ack は台帳の意味論どおり「処理済み宣言」。 GUI からの手動 ack は dogfood の
-        // オペレーション手段 (needs_user relay 等の規約整合は doc 34 §7 で継続検討)。
         let _ = channel
             .request::<serde_json::Value, serde_json::Value>(
                 "wire/ack",

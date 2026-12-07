@@ -9,7 +9,6 @@ use tao::{event_loop::EventLoopClosed, window::WindowId};
 
 #[derive(Debug, Clone)]
 pub struct RoutedEvent<T> {
-    /// None is reserved for application-wide menu commands.
     pub window_id: Option<WindowId>,
     pub event: T,
     pub scope: u64,
@@ -65,7 +64,6 @@ impl<T: Send + 'static> EventLoopProxy<T> {
         scope == self.scope && !*self.closed.borrow()
     }
 
-    /// Invalidates every clone; a later window never inherits this sender.
     pub fn close(&self) {
         self.closed.send_replace(true);
     }
@@ -80,10 +78,8 @@ impl<T: Send + 'static> EventLoopProxy<T> {
 mod tests {
     use super::*;
 
-    // mem_1Cfd9HUeYqn4iKm5YXvgsj
     #[test]
     fn cloned_sender_retains_window_address_and_close_invalidates_all_clones() {
-        // Only compared, never passed to native APIs.
         let id = unsafe { WindowId::dummy() };
         let (tx, rx) = std::sync::mpsc::channel();
         let proxy = EventLoopProxy::with_sender(Some(id), move |e| {

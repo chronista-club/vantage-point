@@ -6,7 +6,6 @@ import type { MidiSettings } from './midi-settings'
 import { SECTIONS, fieldsForSection, groupFields, type Bank } from './midi-bank'
 
 export type EditorSection = 'COMPONENT' | 'CHAT' | 'MIDI' | 'SIDEBAR' | 'THEME'
-/** nk2 のノブ番号バッジ（`slot` = 1..8、`armed` = ノブが値を捕まえて追従中）。 */
 export type KnobBadge = { slot: number; armed: boolean }
 type KnobOf = (fieldId: string) => KnobBadge | undefined
 const FIELD_NAMES: Record<string, string> = {
@@ -27,8 +26,7 @@ function FieldControl(props: { field: EditorField; host: EditorHost; knobOf?: Kn
   const field = () => props.field
   const value = createMemo(() => props.host.getValue(field().id))
   const label = () => FIELD_NAMES[field().id] ?? field().label
-  // 打っている途中（input）は範囲の内の値だけ当て、確定（change）で範囲に丸める。毎打鍵で丸めると、制御された
-  // value が欄を書き換えて打てない（min 180 の欄で「4」が 180 に化け、続けて打つと 1800 → 640 になる）
+  // 打鍵中（input）は範囲内の値だけ当て、確定（change）で丸める — 毎打鍵で丸めると制御された value が欄を書き換えて打てない。
   const setNumber = (raw: string, commit: boolean) => {
     if (!raw.trim()) return undefined
     const n = Number(raw)
@@ -58,7 +56,7 @@ function FieldControl(props: { field: EditorField; host: EditorHost; knobOf?: Kn
         context.fillRect(0, 0, 1, 1)
         return '#' + Array.from(context.getImageData(0, 0, 1, 1).data).slice(0, 3).map(c => c.toString(16).padStart(2, '0')).join('')
       }
-    } catch { /* text editing remains available */ }
+    } catch { }
     return '#000000'
   }
   return <div class="vp-editor-field" data-field={field().id}>
@@ -93,7 +91,6 @@ function FieldControl(props: { field: EditorField; host: EditorHost; knobOf?: Kn
   </div>
 }
 
-// 束ね方は midi-bank.ts の groupFields — ノブの割り当て（画面の上から 8 個ずつ）と同じ並びを使う
 function FieldGroups(props: { fields: EditorField[]; host: EditorHost; knobOf?: KnobOf }) {
   const groups = createMemo(() => groupFields(props.fields))
   return <For each={groups()}>{([name, fields]) => <details class="vp-editor-group" open>
@@ -102,7 +99,6 @@ function FieldGroups(props: { fields: EditorField[]; host: EditorHost; knobOf?: 
   </details>}</For>
 }
 
-/** nk2 のノブ 1〜8 が今どこに割り当たっているか。マウスでも ◀◀ / ▶▶ と同じバンクが動く。 */
 function KnobBankBar(props: { bank: Bank; step(delta: number): void }) {
   const label = () => `KNOB 1–${props.bank.fields.length}` + (props.bank.count > 1 ? ` · ${props.bank.index + 1} / ${props.bank.count}` : '')
   return <div class="vp-editor-bank" role="group" aria-label="nanoKONTROL2 のノブの割り当て">
@@ -141,9 +137,6 @@ export function EditorPanel(props: PanelProps) {
   const selectedFields = createMemo(() => fieldsForSection('COMPONENT', host.fields(), host.selection()?.fieldIds), {
     equals: (previous, next) => previous.length === next.length && previous.every((field, index) => field === next[index]),
   })
-  // タブは field の region から導く（field-spec.ts の editorSectionOf — 左右の edge = SIDEBAR / chat.* = CHAT /
-  // 全体・center・境界 = THEME）。registry の行が同梱した field も、region に従って自分のタブに出る
-  // （割り当ては midi-bank.ts の fieldsForSection — nk2 のノブも同じ関数でタブの field を引く）
   const sidebarFields = () => fieldsForSection('SIDEBAR', host.fields(), undefined)
   const chatFields = () => fieldsForSection('CHAT', host.fields(), undefined)
   const themeFields = () => fieldsForSection('THEME', host.fields(), undefined)

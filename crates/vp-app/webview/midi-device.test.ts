@@ -1,4 +1,3 @@
-// mem_1CfsA67B5KTNTQgChBcFbM — scene/ownership tests require no WebGL or MIDI hardware.
 import { describe, expect, it } from "vitest";
 import * as THREE from "three";
 import { deviceAppearance, deviceLayout, deviceGrid } from "./midi-device-layout";
@@ -23,7 +22,6 @@ describe("ownership appearance", () => {
 		expect(deviceAppearance(device, { ...status, connected: false })).toBe("idle");
 		expect(deviceAppearance({ ...device, present: false }, status)).toBe("idle");
 		expect(deviceAppearance({ ...device, error: "lease expired" }, status)).toBe("idle");
-		// 旧 daemon の全体スイッチ OFF（版ズレ）では掴んでいない扱い（旧 daemon は lease を手放している）
 		expect(deviceAppearance(device, { ...status, enabled: false })).toBe("released");
 		expect(deviceAppearance({ ...device, phase: "releasing" }, status)).toBe("released");
 	});
@@ -121,7 +119,7 @@ it("coalesces redraws and cancels all frames while hidden or disposed", () => {
 	queue.setVisible(true);
 	flush();
 	expect(rendered).toBe(1);
-	expect(callbacks.size).toBe(0); // no perpetual animation loop
+	expect(callbacks.size).toBe(0);
 	queue.invalidate();
 	queue.dispose();
 	queue.setVisible(true);

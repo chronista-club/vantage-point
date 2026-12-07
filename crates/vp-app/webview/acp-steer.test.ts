@@ -1,4 +1,3 @@
-// mem_1ChV1bq3MjjazR9J8LH1qG — agy / grok の turn 中の送信 2 択（今伝える = Enter 既定 / 次に実行する）。
 import { expect, it } from 'vitest'
 import { build } from 'esbuild'
 import { solidTestPlugin as solidPlugin, callDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'
@@ -44,12 +43,10 @@ for (const agent of ['agy', 'grok']) {
       expect(submits()).toHaveLength(1)
       expect(submits()[0]).toMatchObject({ lane: 'steer-test/lead', session: 1, prompt: '今の補足' })
       callDom(window, () => sent.emit({ kind: 'submit_result', request_id: submits()[0].request_id, error: null }, 1))
-      // 次に実行する: 送らずに pending へ貯める。
       type('次の仕事')
       clickDom(button('次に実行する')!)
       expect(submits()).toHaveLength(1)
       expect(window.document.querySelector('.conversation-msg.user.pending')?.textContent).toContain('次の仕事')
-      // turn の終わりで送る。
       callDom(window, () => sent.emit({ kind: 'turn_completed', session_id: 's' }, 1))
       expect(submits()).toHaveLength(2)
       expect(submits()[1]).toMatchObject({ prompt: '次の仕事' })
@@ -69,10 +66,6 @@ it('steer を持たない engine（opencode）は、turn 中の Enter を従来�
   } finally { await window.happyDOM.close() }
 }, 20000)
 
-// 今伝えた後の吹き出しの並び。送った時点で user の吹き出しが末尾に入るので、その後に届く
-// chunk は新しい assistant の吹き出しになる。grok のように 1 本目の答えを言い切ってから 2 本目に
-// 答える engine では、1 本目の残りと 2 本目の答えが同じ吹き出しに続けて入る（turn の途中に
-// 区切りの event が無いため。turn 自体は 1 つで、閉じるのは最後の 1 回）。
 it('今伝えた後の chunk は、送った発話の後ろの吹き出しに入る', () => {
   const s = emptyChatState()
   foldInto(s, { kind: 'message_chunk', text: 'DONE' })

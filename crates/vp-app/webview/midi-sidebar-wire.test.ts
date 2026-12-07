@@ -1,5 +1,4 @@
 import { testPath } from './test-utils/paths'
-// mem_1Cg5i626zphsJ9iXXXWCTE
 import { afterEach, beforeAll, expect, it } from 'vitest';
 import { build } from 'esbuild';
 import { solidTestPlugin as solidPlugin, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'
@@ -7,7 +6,6 @@ import { Window } from 'happy-dom';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-// Generated and checked by tests/midi_sidebar_wire.rs using SidebarState serialization.
 const wire = JSON.parse(readFileSync(testPath(import.meta.url, './fixtures/midi-sidebar-wire.json'), 'utf8'));
 let bundle: string;
 const windows: Window[] = [];

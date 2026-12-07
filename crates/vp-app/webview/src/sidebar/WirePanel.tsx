@@ -1,23 +1,9 @@
-/**
- * Wire Inbox overlay panel (doc 34 §4 V1) — 選択 lane の wire 履歴表示 + ack。
- *
- * FileExplorer と同型の singleton overlay。 LaneRow の mailbox badge click で
- * `window.vpWire.open(address)` が呼ばれ、 Rust へ `wire:fetch` IPC → Daemon "wire"
- * channel の read-only request (wire/history + wire/unread-count、 **cursor 不触り** =
- * GUI が覗いても lane の claude の未読は減らない) → 結果が
- * `window.vpWire.handleResult(payload)` で push back される。
- *
- * 更新ループ: wire 活動 (send/ack) のたびに daemon が lanes snapshot を再 push する
- * (既存機構) ため、 panel 表示中に sidebar の lanes が更新されたら再 fetch する —
- * 専用の push 購読なしで「wire が動くと panel が追従する」。
- */
 import { For, Show, createEffect, createSignal, onCleanup, onSettled } from 'solid-js'
 import { CreoIcon } from "@chronista-club/creo-ui-icons-web";
 import { sidebar } from "./store";
 import { sendIpc } from "./ipc";
 import { laneAddressKey } from "./lane";
 
-/** wire/history の 1 message (daemon/wire_ops.rs `wire_history_store` の出力形) */
 interface WireMsg {
 	id: string;
 	prev: string | null;
@@ -30,7 +16,6 @@ interface WireMsg {
 	acked: boolean;
 }
 
-/** Rust `wire_fetch_payload` が push back する payload 形 */
 interface WireResult {
 	address: string;
 	agent?: string;
@@ -41,7 +26,6 @@ interface WireResult {
 
 declare global {
 	interface Window {
-		/** Wire Inbox panel の起動 (LaneRow mailbox badge) と Rust からの結果受け口。 */
 		vpWire?: {
 			open(address: string): void;
 			handleResult(result: WireResult): void;
@@ -49,8 +33,6 @@ declare global {
 	}
 }
 
-// Panel は singleton (sidebar 全体に 1 つの overlay)。 FileExplorer と同じく state は
-// module スコープに置き、 onSettled で window.vpWire に attach する。
 const [visible, setVisible] = createSignal(false);
 const [targetAddress, setTargetAddress] = createSignal("");
 const [loading, setLoading] = createSignal(false);
@@ -60,7 +42,6 @@ const [unread, setUnread] = createSignal(0);
 const [messages, setMessages] = createSignal<WireMsg[]>([]);
 const [expanded, setExpanded] = createSignal<Set<string>>(new Set());
 
-/** address → repo path の逆引き (FileExplorer の resolveRepoPath と同型)。 */
 function resolveRepoPath(address: string): string | undefined {
 	const map = sidebar.lanes_by_repo ?? {};
 	for (const [repoPath, lanes] of Object.entries(map)) {
@@ -99,7 +80,6 @@ function dismiss(): void {
 }
 
 function handleResult(result: WireResult): void {
-	// dismiss 後 / 他 lane の遅延到着結果は捨てる (FileExplorer と同じ二重防御)。
 	if (!visible()) return;
 	if (result.address !== targetAddress()) return;
 	setLoading(false);
@@ -123,7 +103,6 @@ function ackMessage(id: string): void {
 	const repoPath = resolveRepoPath(address);
 	if (!repoPath) return;
 	setLoading(true);
-	// Rust 側が「ack → 再 fetch」を 1 往復に畳むので、 結果は handleResult に戻ってくる。
 	sendIpc({ t: "wire:ack", path: repoPath, address, message_id: id });
 }
 
@@ -137,12 +116,10 @@ function toggleExpand(id: string): void {
 	setExpanded(next);
 }
 
-/** ack ボタンを出す条件: 受信 command で未 ack (= delivery loop の再掲示対象)。 */
 function needsAck(m: WireMsg): boolean {
 	return m.inbound && !m.acked && String(m.body?.category ?? "") === "command";
 }
 
-/** body から人間向け preview を選ぶ (wire body は自由 JSON — 頻出 field を優先)。 */
 function preview(m: WireMsg): string {
 	const b = (m.body ?? {}) as Record<string, unknown>;
 	for (const key of ["summary", "task_spec", "text", "message", "subject"]) {
@@ -174,8 +151,6 @@ function shortAddr(a: string): string {
 export function WirePanel() {
 	onSettled(() => {
 		window.vpWire = { open, handleResult };
-		// Esc で閉じる (他 overlay は検索 input の onKeyDown だが、 本 panel は input を
-		// 持たないため document listener を張る。 visible 時のみ反応)。
 		const onKeyDown = (e: KeyboardEvent) => {
 			if (visible() && e.key === "Escape") {
 				e.preventDefault();
@@ -191,7 +166,6 @@ export function WirePanel() {
 		};
 	});
 
-	// wire 活動 → daemon が lanes snapshot を再 push (既存) → 表示中なら追従 fetch。
 	createEffect(() => sidebar.lanes_by_repo, () => {
 				if (visible() && targetAddress()) fetchInbox(targetAddress());
 			}, { defer: true });
@@ -290,7 +264,6 @@ export function WirePanel() {
 	);
 }
 
-/** Shell.tsx の <style> に連結する CSS (LANE_PICKER_CSS と同じ流儀)。 */
 export const WIRE_PANEL_CSS = `
 /* LaneRow の mailbox badge は WirePanel の起動ボタンを兼ねる */
 .vp-lane-msg{cursor:pointer;}

@@ -1,9 +1,7 @@
-// agy の settings panel — engine が出した configOptions から描く軸と、送る settings の形（doc 88 §6）。
 import { describe, expect, it } from 'vitest'
 import { agyAxes, agySettingsFor } from './agy-settings-panel'
 import type { AcpConfigView } from './src/generated/AcpConfigView'
 
-/** 実測（agy 1.5.9）の configOptions を roster の形にしたもの（候補は一部）。 */
 const view = (extra: Partial<AcpConfigView> = {}): AcpConfigView => ({
   options: [
     { id: 'mode', name: 'Mode', current_value: 'default',

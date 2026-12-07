@@ -115,7 +115,6 @@ it("does not replace controls on unchanged polling snapshots", () => {
 	renderMidiUse(update);
 	expect(document.querySelector('[data-midi-device="roto"]')).toBe(control);
 });
-// mem_1CfsA67B5KTNTQgChBcFbM — selecting a model must never acquire a device.
 it("keeps a persistent 3D view above the settings and selects without MIDI commands", () => {
 	vi.useFakeTimers();
 	const send = vi.fn();
@@ -170,7 +169,6 @@ it("switches the main view and information with bottom tabs, including keyboard 
 	expect(send.mock.calls.length).toBe(calls);
 });
 
-// VP 独自の全体スイッチは撤去した（使用権は lnx に一本化）。全体 ON/OFF の操作は出さない。
 it("has no master switch", () => {
 	vi.useFakeTimers();
 	const send = vi.fn();
@@ -188,8 +186,6 @@ it("has no master switch", () => {
 	expect(send.mock.calls.some(([p]) => "master_enabled" in p)).toBe(false);
 });
 
-// 旧 daemon（全体スイッチ撤去前）が `enabled: false` を返す = 旧スイッチが OFF のまま。旧 daemon は
-// この状態で機材ごとの切替を拒むので、操作を出して失敗させず、daemon の再起動を案内する。
 it("explains a legacy daemon whose old master switch is off instead of offering failing toggles", () => {
 	vi.useFakeTimers();
 	document.body.innerHTML = '<div id="device-list"></div>';
@@ -198,7 +194,6 @@ it("explains a legacy daemon whose old master switch is off instead of offering 
 	expect(document.body.textContent).toContain("daemon を再起動");
 	expect(document.querySelector<HTMLInputElement>("[data-midi-device]")!.disabled).toBe(true);
 	expect(document.body.textContent).not.toContain("VP で使用中");
-	// 新 daemon（`enabled` 無し）や旧 daemon の ON では案内しない
 	renderMidiUse(state());
 	expect(document.body.textContent).not.toContain("daemon を再起動");
 	expect(document.querySelector<HTMLInputElement>("[data-midi-device]")!.disabled).toBe(false);

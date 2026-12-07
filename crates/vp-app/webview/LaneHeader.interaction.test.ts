@@ -6,9 +6,7 @@ import { Window, type HTMLElement as DomHTMLElement } from 'happy-dom'
 import type { LaneHeaderApi } from './LaneHeader'
 import { fileURLToPath } from 'node:url'
 
-// build.mjs と同じく実 Solid コンポーネントをコンパイルする。DOM click では
-// WebKit の compositor の hit test を再現できないため、背後の terminal canvas に
-// クリックが届いた問題の clipping 境界も配置の条件として検証する。
+// DOM click では WebKit compositor の hit test を再現できないので、clipping 境界を配置の条件として検証する。
 type ProbeWindow = Window & { sent: unknown[]; header: LaneHeaderApi }
 let bundle: string
 const windows: Window[] = []

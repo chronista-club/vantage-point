@@ -1,5 +1,4 @@
 import { testPath } from './test-utils/paths'
-// mem_1Cg7MpHWBdf6u9CYjyEAaf
 import { afterEach, beforeAll, expect, it } from 'vitest';
 import { build } from 'esbuild';
 import { solidTestPlugin as solidPlugin, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'
@@ -119,7 +118,6 @@ it('opens wire history from every lane row without waiting for an inbox snapshot
   const win=fixture();
   const opened: string[]=[];
   (win as unknown as {vpWire:unknown}).vpWire={open:(lane:string)=>opened.push(lane)};
-  // 旧 lane_inboxes（5s poller の空振り）は撤去 — ✉ は最初から全行に出る
   const rows=Array.from(win.document.querySelectorAll('.vp-lane-row'));
   expect(rows.length).toBe(2);
   for (const r of rows) {

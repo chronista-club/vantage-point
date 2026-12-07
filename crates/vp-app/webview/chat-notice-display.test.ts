@@ -1,4 +1,3 @@
-// mem_1ChDPjq74fG87DYtSn3ns3 — 実 ChatView の帯の位置・閉じる操作。
 import { expect, it } from 'vitest'
 import { build } from 'esbuild'
 import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'

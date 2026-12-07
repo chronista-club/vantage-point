@@ -1,4 +1,3 @@
-// engine のロゴ表（mako 2026-09-24: Pane ヘッダ / Lane リストでロゴで見分ける）。
 import { describe, expect, it } from 'vitest'
 import { agentDisplayName, agentIcon } from './lane'
 

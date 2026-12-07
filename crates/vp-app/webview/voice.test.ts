@@ -1,7 +1,3 @@
-// 音声入力（push-to-talk）: chat 入力欄の🎙。creo mem_1CfTjYYiCsiCUgazoGGugP（[音声入力 1]）。
-// 裁定: 録音中・認識中は入力欄を編集できない / 認識結果は入力欄に入れるだけ（送信はユーザーが Enter）。
-// 書きかけ中でも録音でき、結果はカーソル位置に入る（範囲選択は置換）— creo mem_1ChaZV9XuQRmAjqLS2zPcD
-// （初版の「入力欄が空のときだけ」を解除）。
 import { describe, expect, it } from 'vitest'
 import { applyVoiceInsertion, voiceSnapshot } from './voice'
 import { build } from 'esbuild'
@@ -49,33 +45,28 @@ it('press → voice:start, release → voice:stop, and the recognized text lands
 
     press()
     expect(voiceSent()).toEqual([{ t: 'voice:start', lane: 'voice-test/main', session: 1 }])
-    expect(input.disabled).toBe(true) // 録音中は編集できない
+    expect(input.disabled).toBe(true)
 
     release()
     expect(voiceSent().at(-1)).toEqual({ t: 'voice:stop', lane: 'voice-test/main', session: 1 })
-    expect(input.disabled).toBe(true) // 認識中も編集できない
-    expect(mic().disabled).toBe(true) // 認識が返るまで次を録らない
+    expect(input.disabled).toBe(true)
+    expect(mic().disabled).toBe(true)
 
-    // 別の session 宛ての結果は、この入力欄に入らない
     callDom(h, () => h.voiceText('voice-test/main', 2, '別の欄'))
     expect(input.value).toBe('')
 
     callDom(h, () => h.voiceText('voice-test/main', 1, 'board に今の差分を貼って'))
     expect(input.value).toBe('board に今の差分を貼って')
     expect(input.disabled).toBe(false)
-    // 入れるだけ — 送信はしない
     expect(h.sent.some(m => m.t === 'conversation:submit')).toBe(false)
   } finally {
     await window.happyDOM.close()
   }
-}, 20000) // esbuild bundle 込み（codex-queue.test.ts と同じ）
+}, 20000)
 
 it('text that came back into the composer while transcribing is kept — the result is appended, not overwritten', async () => {
-  // 録音中・認識中は draft が空なので「送信を戻す」等のボタンが押せる。戻した文章を
-  // 認識結果で上書きして消さない（moody-blues #1、2026-09-30）。
   const { window, h, input, press, release } = await mountChat()
   try {
-    // Claude の turn 中に「次に実行する」で溜め、認識中に「送信待ち」を押して入力欄に戻す
     callDom(h, () => h.emit({ kind: 'message_chunk', text: 'working' }, 1))
     input.value = '戻した文章'
     dispatchDom(input, new window.Event('input', { bubbles: true }))
@@ -97,7 +88,6 @@ it('unmounting while recording sends voice:stop so the mic is not left open', as
   try {
     press()
     expect(voiceSent().at(-1)?.t).toBe('voice:start')
-    // session が閉じると mountSession の戻り値（dispose）で unmount される
     callDom(h, () => h.unmount())
     expect(voiceSent().at(-1)).toEqual({ t: 'voice:stop', lane: 'voice-test/main', session: 1 })
   } finally {
@@ -105,7 +95,6 @@ it('unmounting while recording sends voice:stop so the mic is not left open', as
   }
 }, 20000)
 
-// ---- カーソル位置への挿入（純関数）----
 describe('voiceSnapshot / applyVoiceInsertion', () => {
   it('clamps and normalizes the selection, falling back to the end', () => {
     expect(voiceSnapshot('abc', 1, 2)).toEqual({ baseDraft: 'abc', start: 1, end: 2 })
@@ -141,7 +130,7 @@ it('the mic records while a draft is written and inserts at the caret', async ()
     input.setSelectionRange(5, 5)
     press()
     expect(voiceSent().map(m => m.t)).toEqual(['voice:start'])
-    expect(input.value).toBe('こんにちは世界') // 録音中も書きかけは残る
+    expect(input.value).toBe('こんにちは世界')
     release()
     callDom(h, () => h.voiceText('voice-test/main', 1, '美しい'))
     await Promise.resolve()
@@ -176,7 +165,7 @@ it('right Option inserts at the caret too (head, tail and a replaced selection)'
     await say(11, 11, '。')
     expect(input.value).toBe('あこんにちは美しい世界。')
     expect([input.selectionStart, input.selectionEnd]).toEqual([12, 12])
-    await say(3, 6, 'X') // 「にちは」を置換
+    await say(3, 6, 'X')
     expect(input.value).toBe('あこんX美しい世界。')
     expect([input.selectionStart, input.selectionEnd]).toEqual([4, 4])
   } finally {
@@ -237,20 +226,17 @@ it('an error is shown and the composer is released; empty recognition is reporte
     expect(input.disabled).toBe(false)
     expect(mic().disabled).toBe(false)
 
-    // 次の録音を始めたらエラー表示は消える
     press()
     expect(error()).toBe('')
     release()
-    // 無音などで何も認識できなかった
     callDom(h, () => h.voiceText('voice-test/main', 1, ''))
     expect(input.value).toBe('')
     expect(error()).toContain('聞き取れませんでした')
   } finally {
     await window.happyDOM.close()
   }
-}, 20000) // esbuild bundle 込み（codex-queue.test.ts と同じ）
+}, 20000)
 
-// mem_1CgAPJPpcCwy2s1QohP3Zj: ROTO no longer owns a voice input.
 it('retired ROTO events cannot start or stop keyboard voice; unload stops its owner once', async () => {
   const {window,h,voiceSent} = await mountChat()
   const ptt = (pressed:boolean) => dispatchDom(window, new window.CustomEvent('vp:roto-ptt',{detail:{pressed}}))
@@ -295,7 +281,6 @@ it('unmount stops the active keyboard recording exactly once', async () => {
   } finally { await window.happyDOM.close() }
 },20000)
 
-// mem_1CgANNcfXDjfnXyBQtSCsZ: right Option toggles the shared voice owner.
 it('right Option taps toggle start/stop and wait for recognition without sending the draft', async () => {
   const {window,h,input,voiceSent} = await mountChat()
   const tap = () => {
@@ -323,7 +308,6 @@ it('right Option records over a draft, respects console and hidden composer gate
     dispatchDom(window, new window.KeyboardEvent('keyup',{code:'AltRight'}))
   }
   try {
-    // 書きかけがあっても録音できる（初版の「空のときだけ」は解除）
     input.value='書きかけ';dispatchDom(input, new window.Event('input',{bubbles:true}));tap();tap()
     expect(voiceSent().map(m=>m.t)).toEqual(['voice:start','voice:stop'])
     expect(input.value).toBe('書きかけ')
@@ -369,8 +353,6 @@ it('a recording error releases the shared owner so the next tap starts immediate
 },20000)
 
 it('a draft cannot be sent while recording or transcribing (toggle hotkeys leave the hands free)', async () => {
-  // moody-blues #1（2026-12-01）: 書きかけのまま録音できるようになったので、録音中・認識中に
-  // 「送信」を押すと音声抜きで送れてしまう。入力欄と同じく、認識が返るまで送らない。
   const { window, h, input } = await mountChat()
   const send = () => [...window.document.querySelectorAll<HTMLButtonElement>('button.conversation-send')].at(-1)!
   const tap = () => {
@@ -380,10 +362,10 @@ it('a draft cannot be sent while recording or transcribing (toggle hotkeys leave
   try {
     typeDraft(window, input, '書きかけ')
     expect(send().disabled).toBe(false)
-    tap() // 録音中
+    tap()
     expect(send().disabled).toBe(true)
     clickDom(send())
-    tap() // 認識中
+    tap()
     expect(send().disabled).toBe(true)
     clickDom(send())
     expect(h.sent.some(m => m.t === 'conversation:submit')).toBe(false)

@@ -1,23 +1,3 @@
-/**
- * 設定ページ（doc 59 / doc 76）— app 級の設定を 1 箇所に集める。
- *
- * 左 edge の歯車（Settings rail）か `window.vpSettings.open()` で route が `/settings` に入ると
- * center に出て（doc 87 §3 の設定 Scene）、`settings:fetch` IPC で現在値を取りに行く。
- * 応答は `settings:result` → `window.vpSettings.handleResult` で push back される
- * （`WirePanel` と同じ流儀 — 常時 push はしない）。
- *
- * ## P1 に載っているものの性格
- *
- * 4 項目のうち **3 つは既に動いていた**（Add Repo のフォールバック解決 / Developer Mode の
- * menu / login の OAuth フロー）。つまりこの面の最初の価値は新機能ではなく、
- * **menu・sidebar・toml に散らばっていた操作を 1 箇所に集める**ことにある。
- *
- * ## 楽観更新をしない
- *
- * toggle / 入力の保存はすべて `settings:save` を撃ち、**Rust が書いた確定値**を
- * `settings:result` で受けて表示に反映する。client 側で先に state を進めないので、
- * 保存失敗時の巻き戻しを持たなくてよい（唯一の真実は vp-app.toml）。
- */
 import { createEffect, createSignal, onCleanup, onSettled, Show } from 'solid-js'
 import type { JSX } from '@solidjs/web'
 import { Portal } from "@solidjs/web";
@@ -35,32 +15,21 @@ import {
 } from "./route-store";
 import { sectionOf, settingsRoute } from "./route";
 
-/** 設定画面の認証ボタンの文言（待機中 = キャンセル / 認証済み = ログアウト / 他 = ログイン）。 */
 function authButtonLabel(inFlight: string | null, target: "hub" | "creo", valid: boolean): string {
 	if (inFlight === target) return "キャンセル";
 	return valid ? "ログアウト" : "ログイン";
 }
 
-/** `settings:result` が運ぶ確定値（schema `vp-sidebar.kdl` の event 定義と 1:1）。 */
 export type SettingsSnapshot = {
 	developerMode: boolean;
-	/** `VP_DEVELOPER_MODE` で固定されている = 設定ページで変えても効かない。 */
 	developerModeLocked: boolean;
-	/** vp-app.toml の明示値（未設定なら空文字）。 */
 	defaultRepoRoot: string;
-	/** 明示値が無いとき実際に使われるパス（placeholder 用）。 */
 	resolvedRepoRoot: string;
-	/** daemon に届いたか。false = settings.kdl 側は編集できない（doc 59 P3）。 */
 	daemonReachable: boolean;
-	/** ログ詳細度（settings.kdl 由来、未設定は空文字）。 */
 	logLevel: string;
-	/** アイドル判定の分数（settings.kdl 由来、0 = 未設定 = 既定 5 分）。 */
 	idleTimeoutMinutes: number;
-	/** 新しい lane の既定 agent（未設定は空文字 = claude 相当）。 */
 	defaultAgent: string;
-	/** 新しい lane の既定 model（未設定は空文字。既存プロトコル互換のため型に残す）。 */
 	defaultModel: string;
-	/** その agent が model 指定を受け付けるか（既存プロトコル互換のため型に残す）。 */
 	defaultAgentTakesModel: boolean;
 };
 
@@ -74,10 +43,6 @@ declare global {
 	}
 }
 
-// module スコープに置き、onSettled で window.vpSettings に attach する（WirePanel と同じ）。
-// ⚠️ 開閉は signal で持たない — route（`route-store.ts`）が `/settings` の間だけ開いている。
-// 入口は rail の歯車（`clickRail`）。`window.vpSettings.open()` も route を動かすだけの口として残すが、
-// 2026-11-25 時点で本番の呼び手は無い（旧 sidebar 下部の ⚙ 行が唯一の呼び手だった — test は使う）。
 const visible = () => currentScene() === "settings";
 const [loaded, setLoaded] = createSignal(false);
 const [devMode, setDevMode] = createSignal(false);
@@ -107,16 +72,10 @@ function open(): void {
 	navigateTo(settingsRoute());
 }
 
-/** 設定を閉じて直前の開発 route に戻る（Esc / 「作業に戻る」）。 */
 function dismiss(): void {
 	leaveSettings();
 }
 
-/**
- * 設定の項目の索引（Settings rail の peek、doc 87 §3）。順と label は設定面の行と 1:1 —
- * 行に `data-setting` で同じ id を振り、`settings-main-area.test.ts` が食い違いを止める。
- * 節見出しは置かない（mako 2026-11-07「ミニマムにしよう」）— 索引は行への近道で、分類ではない。
- */
 export const SETTINGS_ITEMS: readonly { id: string; label: string }[] = [
 	{ id: "repo-root", label: "Add Repo の初期フォルダ" },
 	{ id: "hub", label: "hub" },
@@ -129,14 +88,12 @@ export const SETTINGS_ITEMS: readonly { id: string; label: string }[] = [
 	{ id: "daemon-restart", label: "daemon の再起動" },
 ];
 
-/** 設定面の行（`data-setting`）へ寄せる。行は読み込み後にしか無いので、無ければ何もしない。 */
 function scrollToSetting(id: string): void {
 	Array.from(document.querySelectorAll<HTMLElement>("[data-setting]"))
 		.find((el) => el.dataset.setting === id)
 		?.scrollIntoView?.({ block: "nearest" });
 }
 
-/** Settings rail の peek — 設定面の行への索引。押すと route に section が載り、設定面がその行へ寄る。 */
 export function SettingsPeek() {
 	const section = () => sectionOf(currentRoute());
 	return (
@@ -152,8 +109,7 @@ export function SettingsPeek() {
 					aria-current={section() === item.id ? "page" : undefined}
 					onClick={() => {
 						navigateTo(settingsRoute(item.id));
-						// ⚠️ 同じ項目をもう一度押した時は route が変わらず（signal も動かず）下の effect が
-						// 走らない。手で scroll して離れた後の戻り道として、click でも直に寄せる。
+						// 同じ項目を再度押しても route が変わらず effect が走らないので、click でも直に寄せる。
 						scrollToSetting(item.id);
 					}}
 				>
@@ -176,63 +132,38 @@ function handleResult(s: SettingsSnapshot): void {
 	setLoaded(true);
 }
 
-/** Developer Mode の toggle。env で固定されている間は撃たない（押しても効かないため）。 */
 function toggleDevMode(): void {
 	if (devLocked()) return;
 	sendIpc({ t: "settings:save", developer_mode: !devMode() });
 }
 
-/**
- * 初期フォルダの保存。**空文字は「未設定に戻す」**を意味する（推定へフォールバックする）。
- * 入力欄を空にして blur すればリセットできる = 消し方を別 UI にしない。
- */
 function saveRepoRoot(value: string): void {
 	sendIpc({ t: "settings:save", default_repo_root: value.trim() });
 }
 
-/**
- * daemon 側（settings.kdl）の保存。**vp-app は書かない** — daemon に中継するだけで、
- * 書き手は daemon 唯一（doc 59 §3）。確定値は `settings:result` で戻る。
- */
 function saveLogLevel(value: string): void {
 	sendIpc({ t: "settings:save", log_level: value });
 }
 
-/**
- * アイドル判定の保存。空 / 0 は「未設定に戻す」= 既定に倒す。
- * ⚠️ 1 つの値が **now-line の「⏸N分」と engine 停止の両方**を決める（doc 59 §5.2）。
- */
 function saveIdleMinutes(raw: string): void {
 	const n = Number.parseInt(raw.trim(), 10);
-	// ⚠️ 空 / 数値でない / 0 以下は **何も送らない**（= 現状維持）。
-	// schema 上この field は int なので「消す」を表現できず、0 は daemon 側でエラーになる
-	// （0 に「無効化」の意味を持たせない方針 — doc 59）。既定に戻したい人は 5 を入れる。
+	// 空 / 非数値 / 0 以下は送らない: schema は int で「消す」を表せず、0 は daemon 側でエラーになる。
 	if (!Number.isFinite(n) || n <= 0) return;
 	sendIpc({ t: "settings:save", idle_timeout_minutes: n });
 }
 
-/**
- * 既定 agent の保存（doc 59 P4、2026-12-03 mako 裁定）。
- *
- * 全ハーネスともモデル選択は Chat 部のピッカーへ一本化したため、設定画面から既定 agent を
- * 選んだら `default_model: ""` を併送して必ず engine 既定モデルで開始するようにする
- * （旧 `settings.kdl` の `claude` 用 model が `agy` 等の新 agent に残る汚染も防ぐ）。
- */
+/** default_model: "" を併送して、旧 agent 用の model が新しい既定 agent に残らないようにする。 */
 function saveDefaultAgent(value: string): void {
 	sendIpc({ t: "settings:save", default_agent: value, default_model: "" });
 }
 
-/** 既定に選べる agent（doc 59 P4、2026-12-03 mako 裁定 = claude / codex / agy / grok）。空 = 未設定。 */
 const SELECTABLE_AGENTS = ["", "claude", "codex", "agy", "grok"];
 
-/** ログ詳細度の選択肢。空 = 未設定（VP の組み込み既定に従う）。 */
 const LOG_LEVELS = ["", "trace", "debug", "info", "warn", "error"];
 
-/** アイドル判定の既定（分）。daemon が 0 を返した時の表示用。 */
 const DEFAULT_IDLE_MINUTES = 5;
 
 
-/** pane を unmount / resize せず、一時的に入力対象から外す。 */
 function SettingsSurface(props: { children: JSX.Element }) {
 	const host = document.getElementById("host")!;
 	const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -270,23 +201,17 @@ export function SettingsPanel() {
 		return checked ? (checked.update_available ? checked.latest_version : undefined)
 			: (v.updateAvailable() ? v.latestVersion() : undefined);
 	};
-	// 設定 Scene に入るたびに現在値を引き直す（手で vp-app.toml を編集した後でも現実に追いつく）。
-	// 入口に依らず（歯車 / 索引 / `b` の取り消しで戻る時も）、route が設定に入った瞬間 1 回だけ撃つ。
 	createEffect(visible, (v) => {
 		if (v) sendIpc({ t: "settings:fetch" });
 	});
-	// 索引（Settings rail の peek）で選んだ行へ寄せる。行は読み込み後にしか無いので loaded も待つ。
 	createEffect(() => ({ id: sectionOf(currentRoute()), visible: visible(), loaded: loaded() }), ({ id, visible, loaded }) => {
 		if (!visible || !loaded || !id) return;
 		scrollToSetting(id);
 	});
-	// ⚠️ 作業の選択（lane / component）が変わったら閉じる、は route-store の
-	// `onWorkspaceSelected` が持つ（設定の開閉は route の 1 本で決まる）。
 	onCleanup(dismiss);
 
 	onSettled(() => {
 		window.vpSettings = { open, handleResult, handleUpdateCheckResult };
-		// Esc で閉じる（WirePanel と同じく document listener、visible 時のみ反応）。
 		const onKeyDown = (e: KeyboardEvent) => {
 			if (visible() && e.key === "Escape") {
 				e.preventDefault();
@@ -325,9 +250,6 @@ export function SettingsPanel() {
 							when={loaded()}
 							fallback={<div class="vp-settings-empty">読み込み中…</div>}
 						>
-							{/* 1 枚の平たいリスト: 行 = ラベル + 入力だけ（mako 2026-11-07「ミニマムにしよう」）。
-							    節見出しと hint は置かない — 説明は doc 59 §5 にある。状態（更新結果 / daemon 未接続）
-							    だけは入力の隣に短く出す。 */}
 							<label class="vp-settings-row" data-setting="repo-root" for="vp-set-reporoot">
 								<span class="vp-settings-label">Add Repo の初期フォルダ</span>
 								<div class="vp-settings-inputrow">
@@ -383,7 +305,6 @@ export function SettingsPanel() {
 								</div>
 							</div>
 
-							{/* daemon 側（settings.kdl）。未接続の間は入力を出さず状態だけ見せる。 */}
 							<label class="vp-settings-row" data-setting="default-agent" for="vp-set-agent">
 								<span class="vp-settings-label">新しい lane の既定</span>
 								<Show when={daemonReachable()} fallback={<span class="vp-settings-status">daemon 未接続</span>}>
@@ -514,7 +435,6 @@ export function SettingsPanel() {
 	);
 }
 
-/** Shell.tsx の <style> に連結する CSS（WIRE_PANEL_CSS と同じ流儀）。 */
 export const SETTINGS_PANEL_CSS = `
 .vp-settings-surface{position:absolute;inset:0;z-index:9000;display:flex;align-items:stretch;background:var(--color-surface-bg-base,#14171d);color:var(--color-text-primary,#eafbff);container-type:inline-size;}
 .vp-settings-panel{margin:24px auto;width:calc(100% - 48px);max-width:960px;min-width:0;display:flex;flex-direction:column;background:var(--vp-bg,#14171d);border:1px solid rgba(255,255,255,.09);border-radius:10px;overflow:hidden;min-height:0;}

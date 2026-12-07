@@ -7,7 +7,6 @@ import { isSubLane, laneAddressKey } from './src/sidebar/lane';
 export type LaneTarget = { path: string; address: string };
 type LaneState = Pick<SidebarState, 'processes' | 'currents_order' | 'lanes_by_repo'>;
 
-/** Same ordering and CURRENTs membership as Shell / RepoAccordion, including collapsed lanes. */
 export function currentLanes(state: LaneState): LaneTarget[] {
   return resolveRepoOrder(state.processes, state.currents_order).filter(isRunningProcess).flatMap(proc => {
     const lanes = state.lanes_by_repo[proc.path] ?? [];

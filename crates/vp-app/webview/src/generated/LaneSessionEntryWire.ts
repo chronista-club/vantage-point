@@ -2,69 +2,8 @@
 import type { ChoiceWire } from "./ChoiceWire";
 import type { LaneProgressWire } from "./LaneProgressWire";
 
+export type LaneSessionEntryWire = { key: number, agent: string, mode: string, conversation: string | null, chat_capable: boolean, image_capable: boolean, model_choices: Array<ChoiceWire>, effort_choices: Array<ChoiceWire>, settings: unknown, permission_choices: Array<ChoiceWire>, 
 /**
- * [`LaneSessionsWire`] の 1 session。
+ * `u64` にすると ts-rs が `bigint` を吐き JSON number と噛み合わない。
  */
-export type LaneSessionEntryWire = { key: number, 
-/**
- * engine 種別（agent 名）。
- */
-agent: string, 
-/**
- * この session の Mode（"tui" | "gui"）。serde default = "tui"（wire 後方互換）。
- */
-mode: string, 
-/**
- * engine の会話 id（Draft = None）。session chip / tab の表示用（doc 53 §11）。
- */
-conversation: string | null, 
-/**
- * この session を Chat にできるか（能力表は server が SSOT = `EngineKind`）。
- * 名札の kind badge がこれで gate する。旧 server は送らない → false（不可に倒す）。
- */
-chat_capable: boolean, 
-/**
- * user の投入に画像を混ぜられるか（chat 入力欄への貼り付け）。
- * 旧 server は送らない → false（貼り付け UI を出さない = 安全側）。
- */
-image_capable: boolean, 
-/**
- * model picker の選択肢（server 導出 catalog — client は並べるだけ）。
- * **空 = VP からの model 切替なし**（picker は read-only 表示 or 非表示に落ちる）。
- * 旧 server は送らない → 空（切替なしに倒す）。
- */
-model_choices: Array<ChoiceWire>, 
-/**
- * effort picker の選択肢（同上）。空 = effort の概念なし。旧 server は送らない → 空。
- */
-effort_choices: Array<ChoiceWire>, 
-/**
- * この session の engine 別設定（registry の intent、engine 所有の形 — vp-app は透過）。
- */
-settings: unknown, 
-/**
- * permission picker の選択肢（同上）。空 = 対話承認の概念なし。
- */
-permission_choices: Array<ChoiceWire>, 
-/**
- * 最終活動時刻 (epoch ms、server 側で分粒度に量子化済み)。tui = PTY 出力 /
- * gui = ConversationEvent。None = 実体なし（Draft / 停止中）or 旧 server。
- * sidebar はこれと client 時計の差で「quiet N 分」を導く。
- * `u64` にしないのは ts-rs が `bigint` を吐いて JSON number と噛み合わないため
- * （`ActivitySnapshot.actions_rev` と同型の判断）。
- */
-last_activity_at: number | null, 
-/**
- * 最終応答完了 (epoch ms)。未観測は None。
- */
-last_response_at: number | null, 
-/**
- * daemon が集約した会話の現在値。旧 server は欠落する。
- */
-progress?: LaneProgressWire, 
-/**
- * ACP engine の設定面（engine が出した configOptions + 直近の失敗、doc 88 §6）。
- * 形は server の `AcpConfigView` が所有し vp-app は透過する（`settings` と同じ規律）。
- * 設定面を持たない session / 旧 server は欠落 → None。
- */
-acp_config?: unknown, };
+last_activity_at: number | null, last_response_at: number | null, progress?: LaneProgressWire, acp_config?: unknown, };

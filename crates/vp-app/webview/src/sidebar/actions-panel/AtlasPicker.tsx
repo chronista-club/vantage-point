@@ -4,7 +4,6 @@ import type { ActionAtlas } from '../../generated/ActionAtlas'
 import { buildAtlasTree } from './atlas-tree'
 
 type Atlas = ActionAtlas
-/** Read-only counterpart of Creo AtlasRailPeek's LayerRow; no placement/edit controls. */
 export function AtlasPicker(props: { atlases: Atlas[]; settings?: unknown; selected: string; onSelect: (id: string) => void }) {
   const uid = createUniqueId()
   const [open,setOpen] = createSignal(false)
@@ -16,7 +15,6 @@ export function AtlasPicker(props: { atlases: Atlas[]; settings?: unknown; selec
   const rows = createMemo(()=>{
     const result = tree().rows
     const selected = props.atlases.find(a=>a.id===props.selected)
-    // Hidden is a view preference, never an instruction to silently change the destination.
     return selected && !result.some(r=>r.node.id===selected.id)
       ? [...result,{node:selected,depth:0,parent:'root'}] : result
   })

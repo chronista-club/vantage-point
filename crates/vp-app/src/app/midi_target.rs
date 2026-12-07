@@ -1,4 +1,3 @@
-/// Application-wide MIDI target. Losing OS focus does not change the target.
 pub(super) struct MidiTarget<T>(Option<T>);
 
 impl<T: Copy + Eq> MidiTarget<T> {

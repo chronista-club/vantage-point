@@ -1,4 +1,3 @@
-// mem_1Cf4jdULqRjEXawJPqbxfS — Codex への画像転送と失敗時の添付復元。
 import { expect, it } from 'vitest'
 import { build } from 'esbuild'
 import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'

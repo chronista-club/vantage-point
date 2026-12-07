@@ -1,4 +1,3 @@
-// mem_1CeySwxuoVc17bGLnU5Np3 — 実行中 Enter は今伝える、Queue は明示操作。
 import { expect, it } from 'vitest'
 import { build } from 'esbuild'
 import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'
@@ -28,7 +27,6 @@ it('Codex Enter steers the displayed turn and the separate button queues the nex
     const steer = sent.sent.find(m => m.t === 'conversation:codex_input')
     expect(steer).toMatchObject({ lane: 'queue-test/lead', session: 1, thread_id: 'thread', action: { kind: 'steer', turn_id: 'turn', text: '今の補足' } })
     callDom(window, () => sent.emit({ kind: 'codex_queue', queue: null, request_id: steer!.request_id, error: null }, 1))
-    // Native turn continues while a question pauses the visual typing indicator.
     callDom(window, () => sent.emit({kind:'question',request_id:'question',questions:[]},1))
     expect(window.document.querySelector('.conversation-send')!.textContent).toContain('今伝える')
     input.value = '次の仕事'

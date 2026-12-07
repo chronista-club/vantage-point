@@ -3,7 +3,6 @@ import { build } from 'esbuild'
 import { Window } from 'happy-dom'
 
 it('compiles typed JSX with reactive classes and disposes settled effects', async () => {
-  // compiler 未実装時も契約の失敗として示せるよう、動的に解決する。
   const plugin = await import('./solid-plugin.mjs').catch(() => null)
   expect(plugin, 'Solid 2 compiler integration must be available').not.toBeNull()
   const result = await build({

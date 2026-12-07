@@ -9,8 +9,6 @@ import { createMidiSettings, type MidiSettings } from './midi-settings'
 import { linkOptionsFromWindow } from './link-config'
 import { RUNTIME_NAMESPACE, clearRuntimeStorage, isThemeId, readThemeLibrary, themeBase, themeValues, writeThemeLibrary, type StoragePort, type ThemeLibrary, type Values } from './theme-store'
 
-// Editor が :root に書いた変数を消す（テーマの切替で前のテーマの調整を持ち越さない）。app の分は field の宣言から
-// 導く（app-fields.ts）— registry の行が同梱した field の変数も、行を足すだけで対象に入る（doc 87 §8.3）
 function clearEditorStyles(): void {
   const style = document.documentElement.style
   for (const name of Array.from(style)) if (isEditorManagedVar(name)) style.removeProperty(name)
@@ -34,15 +32,13 @@ export function VpEditor() {
   document.head.append(style)
   onCleanup(() => style.remove())
   let storage: StoragePort | undefined
-  try { storage = window.localStorage } catch { /* unavailable in some WebViews */ }
+  try { storage = window.localStorage } catch { }
   const current = document.documentElement.dataset.theme
   const initial = readThemeLibrary(storage, isThemeId(current) ? current : 'contrast-dark')
   const [library, setLibrary] = createSignal(initial)
   const [section, setSection] = createSignal<EditorSection>('THEME')
-  // nk2 のノブのバンク。key（タブ / 選択）が変わったら 0 から — テーマを切り替えても（Provider を作り直しても）残す
   const [bank, setBank] = createSignal<BankPosition>({ key: '', index: 0 })
   const [storageError, setStorageError] = createSignal(false)
-  // テーマ切替で Provider を作り直しても、MIDI 設定は Editor の寿命で 1 つ（保存先は session）
   const midi = createMidiSettings()
   const [mount, setMount] = createSignal({ id: initial.selected, base: themeBase(initial), open: false })
   let activeHost: EditorHost | undefined
@@ -86,11 +82,7 @@ export function VpEditor() {
   return <>
     <Show when={mount()} keyed>{profile => <EditorHostProvider config={{
       initialMode: profile.open ? 'on' : 'off', localStorageNamespace: RUNTIME_NAMESPACE,
-      // Editor Link (doc 86): Rust が置いた __VP_LINK__ があれば daemon の hub に面として繋ぐ。
-      // MCP の editor_* と机の機材はこの線で届く（旧 window.vpEditorHost 経由の JS 評価は撤去）
       link: linkOptionsFromWindow(),
-      // editor-host 0.9.0+: click の捕捉は provider 内部の picking が gate する（切替は useEditorPicking、
-      // 0.11.0 で export）。旧 0.8.x では selectionRoot を null に切替えて捕捉を止めていたが、その役は provider に移った
     }}>
       <AppTokenBinds />
       <EditorSession library={library} persist={persist}
@@ -101,7 +93,6 @@ export function VpEditor() {
   </>
 }
 
-/** ノブのバンク位置。`key` はタブ（COMPONENT は選択した field も）— 変わったら `index` は読まずに 0 から。 */
 type BankPosition = { key: string; index: number }
 
 type SessionProps = {
@@ -114,8 +105,6 @@ type SessionProps = {
 
 function EditorSession(props: SessionProps) {
   const host = useEditorHost()
-  // 「画面から選ぶ」の主語は provider の picking（editor-host 0.9.0+、useEditorPicking は 0.11.0 で export）。
-  // toggle は選択と hover も消し、選び終えると provider 側が自動で解除する（onSelected: cancelPicking）
   const pick = useEditorPicking()
   const picking = pick.active
   const setPicking = (on: boolean) => {
@@ -123,8 +112,6 @@ function EditorSession(props: SessionProps) {
     else pick.cancel()
   }
   const resolver = createComponentFieldResolver({ host, owner: getOwner(), root: () => document.body })
-  // window.vpEditorHost — DevTools と test（editor-theme.test.ts / editor-midi.test.ts）が host を触る手掛かり。
-  // Rust 側はこれを読まなくなった（doc 86: MCP editor_* は daemon の Link hub から WebSocket で届く）
   const bridgeWindow = window as unknown as { vpEditorHost?: EditorHost }
   bridgeWindow.vpEditorHost = host
   props.expose(host)
@@ -136,8 +123,7 @@ function EditorSession(props: SessionProps) {
       const values = themeValues(props.library())
       restoring = true
       try {
-        // 幅（shell.leftEdge.* / shell.rightEdge.*）はテーマではない — 持ち主は shell-layout で、Editor の値は
-        // bindShellLayoutFields が今の幅に合わせている。ここで初期値・保存値を当てると復元済みの幅を潰す
+        // 幅（shell.leftEdge.* / shell.rightEdge.*）はテーマではない — ここで初期値・保存値を当てると shell-layout が復元済みの幅を潰す。
         const added = fields.filter(field => !seen.has(field.id) && !isShellLayoutField(field.id))
         // Initialize the whole family first: a default surface field removes its inline color.
         // Doing this between saved hue/color writes would erase an earlier restored value.
@@ -157,7 +143,6 @@ function EditorSession(props: SessionProps) {
     if (restoring || isShellLayoutField(id)) return
     const field = host.getField(id)
     if (!field || !validValue(field, value)) return
-    // 同じ native patch 内の更新を、まだ未反映の draft にも積み重ねる。
     props.persist(library => {
       const values: Values = { ...themeValues(library) }
       if (value === field.initial) delete values[id]
@@ -180,7 +165,6 @@ function EditorSession(props: SessionProps) {
     })
   }))
 
-  // Restore lazy component fields as their elements appear, without requiring a pick first.
   onSettled(() => {
     const restoreComponents = () => {
       const values = themeValues(props.library())
@@ -218,31 +202,21 @@ function EditorSession(props: SessionProps) {
     knobOf={knobs.knobOf} knobBank={knobs.bank} stepKnobBank={knobs.stepBank} />
 }
 
-/**
- * nanoKONTROL2 のノブ 1〜8 × Editor（mem_1Chjh4usRFZUNtzKs7TqAU）。
- * - 割り当て: 開いているタブの数値フィールドを画面の上から 8 個ずつ（midi-bank.ts）
- * - 下り: Luau の Editor 系 ScriptAction（`vp:midi-navigation`）をここで拾う。値はマウス操作（EditorPanel の
- *   FieldControl）と同じ host.setValue に通す — その先（テーマ draft の保存など）はマウスと同じ道を通る
- * - 上り: { open, section, bank } を `vp:midi-editor`（+ `__vpMidiEditor`）で gallery の feedback に載せる
- */
 function createKnobBank(host: EditorHost, props: SessionProps, setPicking: (on: boolean) => void) {
   const selectedIds = () => host.selection()?.fieldIds
   const bankKey = () => props.section() === 'COMPONENT' ? `COMPONENT:${(selectedIds() ?? []).join(',')}` : props.section()
   const knobFields = createMemo(() => knobFieldsOf(fieldsForSection(props.section(), host.fields(), selectedIds())))
   const bank = createMemo(() => bankOf(knobFields(), props.bank().key === bankKey() ? props.bank().index : 0))
 
-  // Pickup の正本は素の配列（同期で読み書きする）。Solid の signal は flush まで書き込みが読みに出ないので、
-  // host.setValue → onAnyChange が同期で戻った時に古い状態を読んで「外からの変更」と誤認しないようにする。
-  // 表示（バッジの armed）にだけ signal へ写す
+  // Pickup の正本は素の配列（同期で読み書き）。Solid の signal は flush まで書き込みが読みに出ず、host.setValue → onAnyChange の
+  // 同期の戻りで古い状態を読んで「外からの変更」と誤認するため。signal には表示（armed）だけ写す。
   let slots: PickupSlot[] = []
   const [armed, setArmed] = createSignal<Record<string, boolean>>({})
   const publish = () => setArmed(Object.fromEntries(slots.filter(slot => slot?.fieldId).map(slot => [slot.fieldId, slot.armed])))
   const resetPickup = () => { slots = []; publish() }
 
-  // 割り当てが変わったら（タブ / バンク / 選択）、Editor を開閉したら、全スロットを待機に戻す
   createEffect(() => `${host.mode()}\u0000${bank().fields.map(field => field.id).join('\u0000')}`, () => resetPickup())
 
-  // マウス・直接入力・↺・MCP の editor_set で値が動いたら、そのスロットだけ待機に戻す
   onCleanup(host.onAnyChange((id, value) => {
     let changed = false
     slots = slots.map(slot => {
@@ -259,10 +233,9 @@ function createKnobBank(host: EditorHost, props: SessionProps, setPicking: (on: 
     const index = stepBank(current.index, delta, current.count)
     if (index === current.index) return
     props.setBank({ key: bankKey(), index })
-    // 新しいバンクの先頭を見える所へ（要素は全部描画済み — 変わるのはバッジだけ）
     const first = bankOf(knobFields(), index).fields[0]?.id
     const element = first ? Array.from(document.querySelectorAll<HTMLElement>('.vp-editor-content .vp-editor-field')).find(el => el.dataset.field === first) : undefined
-    try { element?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' }) } catch { /* scrollIntoView の無い環境 */ }
+    try { element?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' }) } catch { }
   }
 
   const handle = (action: ScriptAction) => {
@@ -305,7 +278,6 @@ function createKnobBank(host: EditorHost, props: SessionProps, setPicking: (on: 
       event.preventDefault()
       handle(payload.action!)
     }
-    // 別の window が MIDI target になったら、戻ってきた時に値が飛ばないよう全部待機に戻す
     const onTarget = (event: Event) => { if ((event as CustomEvent<boolean>).detail === false) resetPickup() }
     window.addEventListener('vp:midi-navigation', onNavigation)
     window.addEventListener('vp:midi-target', onTarget)
@@ -315,7 +287,6 @@ function createKnobBank(host: EditorHost, props: SessionProps, setPicking: (on: 
     }
   })
 
-  // 上り: 変わった時だけ配る（gallery が fleet:feedback の editor に載せる）
   let lastJson = ''
   createEffect(() => editorFeedbackOf(host.mode() === 'on', props.section(), bank()), feedback => {
     const json = JSON.stringify(feedback)

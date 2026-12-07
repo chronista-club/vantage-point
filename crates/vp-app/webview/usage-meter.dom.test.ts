@@ -1,11 +1,8 @@
-// engine usage meter（spec mem_1ChMLKCMUvC73JHTLjG3xg）— MachineStrip と sub lane 作成の engine 選択が
-// sidebar store の `engine_usage` を実際に描くこと（純関数の test は src/sidebar/usage.test.ts）。
 import { expect, it } from 'vitest'
 import { build } from 'esbuild'
 import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'
 import { Window, type HTMLSelectElement } from 'happy-dom'
 
-/** 2026-11-24 の実測に近い形（Fable 枠だけ 100%、grok は未取得で理由あり）。 */
 const SNAPSHOT = {
   engines: [
     { engine: 'claude', plan: 'Ultra', tier: 'default_claude_max_20x', fetched_at_ms: 1, source: 'cache', error: null,
@@ -57,7 +54,6 @@ it('MachineStrip: 畳んだ行に最も逼迫しているエンジン、展開�
 
     const rows = [...doc.querySelectorAll('.vp-usage-row')].map((r) => r.textContent)
     expect(rows).toEqual(['CC88%', 'Cdx95%', 'Gem17%', 'Grk—', 'Muse70%'])
-    // Fable 100% は部分枠として 1 段静かに出す（Claude 全体の % にはしない）
     const fable = [...doc.querySelectorAll('.vp-usage-window.scoped')].map((w) => w.textContent)
     expect(fable).toEqual(['weekly · Fable100%'])
     expect(doc.querySelector('.vp-usage-error')?.textContent).toBe('grok が見つかりません（未インストール）')

@@ -1,4 +1,3 @@
-// Task mem_1ChKFNBY7VQYSwFseyxUs9 — 共通 settings-result の追加が agy の完了判定を変えない。
 import { expect, it } from 'vitest'
 import { build } from 'esbuild'
 import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'

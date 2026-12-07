@@ -17,14 +17,8 @@ function activeTarget(): LaneTarget | null {
   return null;
 }
 
-/** 上段 = ピン #1〜#4、下段 = ピン #5〜#8（mako 2026-11-06「上から 1〜4、二段目 5〜8」）。LPD8 の物理配置（上段 = pad 5〜8）とは上下が逆だが、番号の読みやすさを取る。 */
 export const PIN_GRID_ORDER = [0,1,2,3,4,5,6,7];
 
-/**
- * ピン帯。ピン #N が sidebar の #N・⌘N・LPD8 pad N の出どころ（doc 81「番号はピンが出どころ」）。
- * 空枠 click = 今選んでいる lane を登録 / 登録済み枠 click = ⌘N と同じ関数で開く（Center が切り替わり、
- * sidebar の行も見える位置へ寄る）/ hover で右上に出る小さな ✕ = 解除。
- */
 export function MidiPins() {
   return <div class="vp-midi-pins" aria-label="LPD8 Lane ピン">
     <For each={PIN_GRID_ORDER}>{slot => {

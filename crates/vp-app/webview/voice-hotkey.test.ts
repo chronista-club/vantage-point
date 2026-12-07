@@ -1,4 +1,3 @@
-// mem_1CgANNcfXDjfnXyBQtSCsZ
 import { describe, expect, it, vi } from 'vitest'
 import { createRightOptionTap, installVoiceHotkey } from './voice-hotkey'
 

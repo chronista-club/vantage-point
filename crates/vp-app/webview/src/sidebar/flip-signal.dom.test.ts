@@ -1,7 +1,4 @@
 import { testPath } from '../../test-utils/paths'
-/**
- * ④ createFlip — 状態が変わった直後の一定時間だけ真になる signal。
- */
 import { afterEach, beforeAll, expect, it } from "vitest";
 import { build } from "esbuild";
 import { solidTestPlugin as solidPlugin, callDom, evalDom } from '../../test-utils/solid'
@@ -83,7 +80,7 @@ it("回転中の次の変化は回転を延ばす（前の timer で途中に止
 	callDom(win, () => win.set("a"));
 	await wait(win, 70);
 	callDom(win, () => win.set("b"));
-	await wait(win, 60); // 1 回目の期限（100ms）は過ぎた
+	await wait(win, 60);
 	expect(callDom(win, () => win.flipping())).toBe(true);
 	await wait(win, 70);
 	expect(callDom(win, () => win.flipping())).toBe(false);

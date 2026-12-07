@@ -1,4 +1,3 @@
-// Task mem_1ChKFNBY7VQYSwFseyxUs9
 import { describe, expect, it } from 'vitest'
 import { grokAxes, grokSettingsFor } from './grok-settings-panel'
 import type { AcpConfigView } from './src/generated/AcpConfigView'

@@ -1,25 +1,11 @@
 //! test 専用: process-global な env var を差し替える test の直列化 + RAII 復元。
-//!
-//! `SessionState::save()` は `vp_paths::vp_state_dir()` = `$XDG_STATE_HOME` を呼び出しの都度読む
-//! （cache しない）。これを差し替える test が parallel runner で並ぶと、別 test の `set_var` /
-//! `remove_var` が割り込んで書き先が入れ替わる（= intermittent failure）。Rust 2024 で `set_var`
-//! が unsafe になった理由そのもの（`lane/title.rs` の test note も参照）。
-//!
-//! **ロックは env var ごとに crate 全体で 1 個**。module ごとに static を置くと実体が別になり
-//! 排他しない。本 module がその唯一の置き場。server crate の `vantage_point::test_env` と同型。
-//!
-//! 使い方:
-//! ```ignore
-//! let state = crate::test_env::state_dir();   // guard の drop で env 復元 → lock 解放
-//! ```
+//! ⚠️ ロックは env var ごとに crate 全体で 1 個（module ごとに static を置くと実体が別になり排他しない）。
 
 use std::ffi::OsString;
 
-/// `XDG_STATE_HOME` を触る test を直列化する crate 唯一のロック。
 static STATE_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// `XDG_STATE_HOME` を tempdir に向けている間だけ生きる guard。
-/// drop で env を元に戻し、その後ロックを解放する（順序は field 宣言順）。
+/// drop で env を戻す。`_lock` は `Drop::drop` の後に破棄されるので、復元中もロックは保持されている。
 pub(crate) struct StateDirGuard {
     tmp: tempfile::TempDir,
     prev: Option<OsString>,
@@ -27,7 +13,6 @@ pub(crate) struct StateDirGuard {
 }
 
 impl StateDirGuard {
-    /// 差し替え先の state dir（= `vp_state_dir()` の親）。
     #[allow(dead_code)]
     pub(crate) fn path(&self) -> &std::path::Path {
         self.tmp.path()
@@ -47,7 +32,6 @@ impl Drop for StateDirGuard {
     }
 }
 
-/// sync test 用。前の test が panic して poison していても続行する（env は drop で復元済）。
 pub(crate) fn state_dir() -> StateDirGuard {
     let lock = STATE_DIR_LOCK
         .lock()

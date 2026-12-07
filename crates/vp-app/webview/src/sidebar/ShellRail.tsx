@@ -1,52 +1,20 @@
-/**
- * ShellRail — 左 edge の Rail 列 + peek（doc 87 §2 / §8 slice 1）。creo-ui の `CURail`（0.31.0〜）を
- * VP に繋ぐ薄い wrapper。
- *
- * ## 経緯
- *
- * creo-ui 0.30.0 の `CURail` は VP の左 edge を表せなかった（peek 幅 240px 固定 / slim を表せない /
- * 列に registry の icon しか置けない）ので、slice 1 では同じ DOM 契約の仮実装を置いた（doc 87 §8.1）。
- * 足りなかった口が 0.31.0 に入ったので本物に差し替えた。契約は `ShellRail.dom.test.ts` が固定している。
- *
- * ## この wrapper が VP 側で持つもの
- *
- * - **click → rail id**: `CURail` の `onNavigate` は rail の route を渡す。VP の rail click は「選択中の
- *   rail を押したら peek を畳む」toggle を含むので、route から rail id を引いて `onSelect` に渡し、
- *   遷移そのものは呼び手（`route-store.ts` の `clickRail`）が決める
- * - **peek を全 rail 分 mount したまま**（`keepPeeksMounted`）: rail を行き来しても名簿の AddSub form の
- *   開閉と入力・`n` directive の登録・PAUSED の開閉・一覧の scroll 位置が消えない
- * - **peek の幅** = VP の保存値（`--vp-peek-w`、`shell-layout.ts` が書く）を `peekWidth` に渡す。
- *   `#sidebar-root` は中身（列 + peek）の幅になるので、幅の動き（slim ⇄ full の transition）は
- *   creo-ui の peek の 1 か所だけが持つ
- * - **drag 中**（`body.shell-resizing`、main bundle の `shell-layout.ts` が付ける）は `resizing` で
- *   peek の transition を止める — 止めないと境界の drag に幅が遅れて付いてくる
- */
+/** creo-ui CURail を VP に繋ぐ wrapper。peek は全 rail 分 mount したまま（rail 移動で form 入力・scroll 位置を失わない）。
+ drag 中（body.shell-resizing）は peek の transition を止める — 止めないと境界の drag に幅が遅れて付いてくる。 */
 import { createEffect, createSignal, onSettled, type Component } from 'solid-js'
 import type { JSX } from '@solidjs/web'
 import { CURail, type RailDef, selectRailId } from "@chronista-club/creo-ui/shells";
 import { deckDirection } from "../../spatial-motion";
 
 interface ShellRailProps {
-	/** app 供給の registry（PL-3 — primitive は rail を hardcode しない）。 */
 	registry: readonly RailDef[];
-	/** 今の pseudo-route（PL-4: 選択の唯一の SSOT）。 */
 	pathname: string;
-	/** peek を開いているか（full = true / slim = false）。 */
 	peekOpen: boolean;
-	/** icon click。選択を変えるのは呼び手（route の持ち主）— ここは rail id を渡すだけ。 */
 	onSelect: (railId: string) => void;
-	/** 列の中央 slot（slim の repo badge 列）。 */
 	columnCenter?: JSX.Element;
-	/** 列の下端 slot（下起点の rail の直上 — slim の daemon dot）。 */
 	columnBottom?: JSX.Element;
-	/** peek の下端 slot（どの rail を選んでも同じ位置に残る帯 — machine 帯）。 */
 	peekFooter?: JSX.Element;
 }
 
-/**
- * 境界を drag している間か。drag の状態は別 bundle（main bundle の `shell-layout.ts`）が持ち、
- * body の class（`shell-resizing`）でしか見えないので、class の変化を見張って signal にする。
- */
 function useShellResizing(): () => boolean {
 	const [resizing, setResizing] = createSignal(false);
 	onSettled(() => {
@@ -59,15 +27,7 @@ function useShellResizing(): () => boolean {
 	return resizing;
 }
 
-/**
- * ② 3 相 Depth-Deck: rail を移った向き（order が増える = down / 減る = up）を leftEdge の region に
- * `data-deck-dir` で書く。peek の section が現れる時の keyframe の向きを CSS がこれで選ぶ。
- *
- * ⚠️ CURail を `<div>` で包まない — `#sidebar-root > [data-region="leftEdge"]` の直下 selector と DOM 契約
- * （`ShellRail.dom.test.ts`）が崩れる。region は CURail が描くので、描いた後に探して属性だけ書く。
- * 最初の表示（前の rail が無い）と同じ rail の中の移動では書かない。route が rail に当たらない間は
- * 「前の rail」を覚えたままにする。
- */
+// CURail を <div> で包まない: `#sidebar-root > [data-region="leftEdge"]` の直下 selector と DOM 契約が崩れる。
 function useDeckDirection(props: { registry: readonly RailDef[]; pathname: string }): void {
 	let lastOrder: number | undefined;
 	createEffect(
@@ -108,13 +68,7 @@ export const ShellRail: Component<ShellRailProps> = (props) => {
 	);
 };
 
-/**
- * Rail の VP 上書き（`SHELL_CSS` に連結される。creo-ui の shells の CSS は `sidebar.tsx` が先に入れる）。
- *
- * creo-ui の class は CSS module の hash 名なので、**属性セレクタ**（`[data-region]` /
- * `nav[aria-label="Rail"]` / `button[data-rail]` / `[data-expanded]`）で当て、`#sidebar-root` で
- * 詳細度を上げて上書きする。色は Light Grid（`--lg-*` / `--sb-*`）。
- */
+// creo-ui の class は CSS module の hash 名なので、属性セレクタ + #sidebar-root の詳細度で上書きする。
 export const SHELL_RAIL_CSS = `
 /* .vp-sidebar-shell（flex 列）の中で残りの高さを埋める（上にエラー帯が出ても溢れない）。
    creo-ui の既定は height:100% で、エラー帯の分だけ下に溢れる。 */

@@ -1,15 +1,3 @@
-/**
- * Editor field の宣言（pure data）と、そこからの導出（doc 87 §5 / §8.3）。
- *
- * ## ⚠️ ここで守るのは 2 つ
- *
- * - **registry の行が同梱した field は、collector を通るだけで Editor に出る**（open-closed）。
- *   field id は `<registry>.<行 id>.<key>` に collector が組み立てる — 行の書き手が id を手で書かないので、
- *   別の registry の似た名前の行（rail の `lanes` と pane の `lane`）や、将来別の表に同じ id の行が入っても衝突しない
- * - **region が Editor の置き場と D-2 の semantic を決める**。左 edge = source、右 edge = tool
- *   （creo-ui editor-mode.md D-2 の LEFT / RIGHT）。Editor の SIDEBAR タブは左右の edge を、
- *   THEME タブはそれ以外（全体・center・境界）を受ける
- */
 import { describe, expect, it } from "vitest";
 import {
 	type AppFieldSpec,

@@ -1,13 +1,3 @@
-/**
- * Lane / repo switcher picker overlay (= 規約 v0.4 §C.3 `s` directive)。
- *
- * `Cmd hold s` で発火、 sidebar 全面を覆う overlay に **全 lane + repo header の flat list**
- * を表示する。 fuzzy 検索 + ↑↓ で navigate、 Enter で:
- * - lane を選択 → `lane:select` IPC で main area を当該 Lane に切替
- * - repo header を選択 → `process:toggle` IPC で accordion を expand
- *
- * FileExplorer.tsx の構造を base に reduce: tree expand なし、 単純 flat list + fuzzy。
- */
 import {
 	For,
 	Show,
@@ -24,13 +14,9 @@ import { laneAddressKey, laneLabel } from "./lane";
 
 interface PickerEntry {
 	kind: "lane" | "repo";
-	/** lane なら `LaneAddressWire.key()` (例: `vantage-point/root`)、 repo なら path */
 	id: string;
-	/** 表示 label (`repo / Lane label` 等) */
 	label: string;
-	/** sendIpc 用 repo path */
 	path: string;
-	/** lane の時のみ存在 (= sendIpc address) */
 	address?: string;
 }
 
@@ -40,7 +26,6 @@ declare global {
 	}
 }
 
-// module-scope singleton state
 const [visible, setVisible] = createSignal(false);
 const [query, setQuery] = createSignal("");
 const [entries, setEntries] = createSignal<PickerEntry[]>([]);
@@ -83,10 +68,6 @@ function dismiss(): void {
 	setVisible(false);
 }
 
-/**
- * Fuzzy matcher (= FileExplorer.tsx と同じ簡易 score)。 query の各文字を順序保持で部分マッチ、
- * basename hit / 連続マッチ / 境界 hit にボーナス。 全文字マッチしなければ `null`。
- */
 function fuzzyScore(q: string, target: string): number | null {
 	if (!q) return 0;
 	const ql = q.toLowerCase();
@@ -134,13 +115,11 @@ export function LanePicker() {
 		if (window.vpLanePicker?.open === open) window.vpLanePicker = undefined;
 	});
 
-	// visible になったら input に focus
 	createEffect(visible, visible => {
 		if (!visible) return;
 		setTimeout(() => inputRef?.focus(), 0);
 	});
 
-	// selectedIndex 変化に追従して selected row を viewport に
 	createEffect(() => [selectedIndex(), visible()] as const, ([, visible]) => {
 		if (!visible || !bodyRef) return;
 		const sel = bodyRef.querySelector(
@@ -153,7 +132,6 @@ export function LanePicker() {
 		if (entry.kind === "lane" && entry.address) {
 			sendIpc({ t: "lane:select", path: entry.path, address: entry.address });
 		} else {
-			// repo header → accordion expand (process:toggle で repo auto-spawn も連動)
 			sendIpc({ t: "process:toggle", path: entry.path, expanded: true });
 		}
 		dismiss();
@@ -226,8 +204,6 @@ export function LanePicker() {
 										activate(entry);
 									}}
 								>
-									{/* 脱 TUI: 📁/◉ の text glyph を CreoIcon (Iconify ph:) に置換。
-									    ◉ の視覚的等価は ph:record (二重丸 = 稼働 lane)。 */}
 									<span class="vp-lp-icon">
 										<CreoIcon
 											name={
@@ -248,7 +224,6 @@ export function LanePicker() {
 	);
 }
 
-/** Shell.tsx の SHELL_CSS に concat する CSS。 FileExplorer の class prefix と分離 (= vp-lp-)。 */
 export const LANE_PICKER_CSS = `
 .vp-lane-picker{position:absolute;inset:0;z-index:10000;display:flex;}
 .vp-lp-backdrop{position:absolute;inset:0;background:rgba(0,0,0,.45);}

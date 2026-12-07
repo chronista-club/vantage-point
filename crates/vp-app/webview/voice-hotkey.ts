@@ -1,4 +1,3 @@
-/** Pure gesture detector: right Option alone, emitted on release. */
 type KeyEdge = Pick<KeyboardEvent, 'code'> & Partial<Pick<KeyboardEvent,
   'repeat' | 'isComposing' | 'shiftKey' | 'ctrlKey' | 'metaKey'>>
 

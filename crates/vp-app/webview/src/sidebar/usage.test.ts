@@ -1,4 +1,3 @@
-/** engine usage meter — MachineStrip / engine 選択の表示ロジック（spec mem_1ChMLKCMUvC73JHTLjG3xg）。 */
 import { describe, expect, it } from "vitest";
 import type { EngineUsage } from "../generated/EngineUsage";
 import type { UsageSnapshot } from "../generated/UsageSnapshot";
@@ -38,7 +37,6 @@ function eng(engine: string, windows: UsageWindow[], extra: Partial<EngineUsage>
 	};
 }
 
-/** 2026-11-24 の実測に近い形（Fable 枠だけ 100%、agy の Claude/GPT 枠は 0 残）。 */
 const SNAPSHOT: UsageSnapshot = {
 	engines: [
 		eng("claude", [win("weekly", 88), win("model:fable", 100, "Fable")]),

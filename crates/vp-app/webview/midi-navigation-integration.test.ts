@@ -55,7 +55,6 @@ it('restores shared pins, selects on release, and registers empty pads through I
   windows.push(w);
   evalDom(w, 'document.documentElement.dataset.midiTarget="true";window.__vpMidiSettings=null');
   evalDom(w, bundle);
-  // 旧 4 ピンの session — #1〜#4 は pad 1〜4 に載る
   dispatchDom(w, new w.CustomEvent('vp:midi-settings', {detail:{
     slots:[{path:'/vp',address:'vp/sub'},null,null,{path:'/gone',address:'gone/root'}],
     colors:['#112233','#445566','#778899','#aabbcc'],
@@ -76,7 +75,6 @@ it('restores shared pins, selects on release, and registers empty pads through I
   expect(w.sent).toHaveLength(3);
   send(7,127);
   expect(w.sent).toHaveLength(4);
-  // pad 5〜8 も gallery には流さない（ピン #5〜#8）
   expect(send(4,127)).toBe(false);
 });
 
@@ -94,8 +92,8 @@ it('registered pad N and ⌘N go to the same lane; missing lanes do nothing', ()
   const viaCmd = (n:number) => { w.sent.length = 0; evalDom(w, `window.selectLaneByNumber(${n})`); return [...w.sent]; };
   for (const n of [1,2,4]) expect(viaPad(n)).toEqual(viaCmd(n));
   expect(viaCmd(2)).toEqual([{t:'process:toggle',path:'/vp',expanded:true},{t:'lane:select',path:'/vp',address:'vp/sub'}]);
-  expect(viaCmd(3)).toEqual([]); // 未登録
-  expect(viaCmd(4)).toEqual([]); // 登録した lane が今いない — 別の lane に振り替えない
+  expect(viaCmd(3)).toEqual([]);
+  expect(viaCmd(4)).toEqual([]);
 });
 
 it('the strip registers the selected lane on an empty pin and unregisters with the hover ✕', () => {
@@ -107,15 +105,12 @@ it('the strip registers the selected lane on an empty pin and unregisters with t
   const root = evalDom(w, 'window.renderPins()') as HTMLElement;
   const pinButton = (n:number) => Array.from(root.querySelectorAll('.vp-midi-pin')).find(el => el.querySelector('button > span')?.textContent === `#${n}`)!;
   expect(pinButton(3).querySelector('.vp-midi-unpin')).toBeNull();
-  clickDom((pinButton(3).querySelector('button') as HTMLButtonElement)); // active = vp/root
+  clickDom((pinButton(3).querySelector('button') as HTMLButtonElement));
   expect(JSON.parse(w.sent.at(-1)!.settings!).slots[2]).toEqual({path:'/vp',address:'vp/root'});
   expect(pinButton(3).querySelector('.vp-midi-pin-label')!.textContent).toBe('vp');
-  // 登録済みの枠の空いた所を押す = ⌘3 と同じ（Center がその lane に切り替わる）。✕ は別の button。
   w.sent.length = 0;
   clickDom((pinButton(3).querySelector('button') as HTMLButtonElement));
   expect(w.sent).toEqual([{t:'process:toggle',path:'/vp',expanded:true},{t:'lane:select',path:'/vp',address:'vp/root'}]);
-  // ✕ は chip の装飾（幅 100% / 下線 / padding）を継がない — 右上の小さな角だけ（mako 2026-11-06「バツのエリアが右端で」）。
-  // CSS の selector を 1 つずつ ✕ に当て、✕ 自身の rule 以外が当たっていたら漏れ。
   const unpin = pinButton(3).querySelector('.vp-midi-unpin') as HTMLButtonElement;
   const selectors = (evalDom(w, 'window.MIDI_PINS_CSS') as string).split('}').map(r => r.split('{')[0]).flatMap(s => s.split(',')).map(s => s.trim()).filter(Boolean);
   expect(selectors.filter(s => !s.includes('vp-midi-unpin') && unpin.matches(s))).toEqual([]);
@@ -135,9 +130,8 @@ it('the sidebar pin strip and LED feedback follow settings re-broadcast from nat
   dispatchDom(w, new w.CustomEvent('vp:midi-settings', {detail:{slots,colors,dimGain:0.5}}));
   const pads = () => evalDom(w, 'window.__vpMidiPads') as {enabled:boolean;pads:{index:number;color:number[]}[]};
   expect(pads().enabled).toBe(true);
-  expect(pads().pads[0].color).toEqual([255,0,0]); // active = vp/root
-  expect(pads().pads[1].color).toEqual([0,128,0]); // 未選択 = dimGain 0.5
-  // Editor が変えた値が Rust 経由で戻ってくる — 同じ経路で LED が追随する
+  expect(pads().pads[0].color).toEqual([255,0,0]);
+  expect(pads().pads[1].color).toEqual([0,128,0]);
   dispatchDom(w, new w.CustomEvent('vp:midi-settings', {detail:{slots,colors,dimGain:0.1}}));
   expect(pads().pads[1].color).toEqual([0,26,0]);
 });
@@ -216,14 +210,11 @@ it('script_action select_pin, select_lane, and set_pane_share dispatch accuratel
   expect(send({type:'select_lane', address:'vp/sub5'})).toBe(false);
   expect(w.sent).toEqual([{t:'process:toggle',path:'/vp',expanded:true},{t:'lane:select',path:'/vp',address:'vp/sub5'}]);
   w.sent.length=0;
-  // set_pane_share falls through to window.vpFleet (not prevented)
   expect(send({type:'set_pane_share', pane_index:2, share:0.5})).toBe(true);
   expect(w.sent).toEqual([]);
-  // target=false suppresses all script actions
   evalDom(w, "window.dispatchEvent(new CustomEvent('vp:midi-target',{detail:false}))");
   expect(send({type:'select_pin', slot:1})).toBe(false);
   expect(w.sent).toEqual([]);
-  // Empty pin still consumes select_pin without falling through
   evalDom(w, "window.dispatchEvent(new CustomEvent('vp:midi-target',{detail:true}))");
   dispatchDom(w, new w.CustomEvent('vp:midi-settings',{detail:{slots:Array(8).fill(null),colors:Array(8).fill('#123456')}}));
   expect(send({type:'select_pin', slot:8})).toBe(false);
@@ -265,7 +256,6 @@ it('script_action step_lane steps through CURRENTs across repos, stops at edges,
   state(null); step(-1);
   expect(w.sent).toEqual([{t:'lane:select',path:'/a',address:'a/root'}]);
   state(null,true); step(1); expect(w.sent).toEqual([]);
-  // Devices 表示中は active_lane を null として daemon に伝える
   state('b/root', false, true);
   expect(evalDom(w, 'window.__vpMidiPads.active_lane')).toBeNull();
 });
@@ -274,7 +264,6 @@ it('holds through real IPC, shows rejection without a lane, and cancels on targe
   vi.useFakeTimers();
   const w = new Window({settings:{enableJavaScriptEvaluation:true,suppressInsecureJavaScriptEnvironmentWarning:true}}) as Window & {sent: {t:string;settings?:string}[]};
   windows.push(w);
-  // Timers used inside the bundled browser module are driven by the same fake clock.
   w.setTimeout = setTimeout as unknown as typeof w.setTimeout;
   w.clearTimeout = clearTimeout as unknown as typeof w.clearTimeout;
   evalDom(w, 'document.documentElement.dataset.midiTarget="true";window.__vpMidiSettings=null');

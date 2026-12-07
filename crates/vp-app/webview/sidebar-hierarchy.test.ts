@@ -150,9 +150,6 @@ it('shows pastel response freshness per session without inventing unknown times'
   expect(win.document.querySelectorAll('.vp-response-point')).toHaveLength(0)
 })
 
-// 2026-11-25（mem_1ChNtdQKHrSB78Ppek2etg）: 開閉は caret に戻し、activity ポイントは lead 行の leading に
-// 残して状態表示だけを受け持つ（旧 #1172: ポイント自体が開閉ボタンで、押せることも開閉の状態も見えなかった。
-// mako 実機「折り畳み、、、実装されてたね。見やすくできたらいいなぁ。」）。
 it('keeps the project activity point beside the fold caret and keeps Result visible', () => {
   const win = fixture()
   const point = () => win.document.querySelector('.vp-proj-summary .vp-lane-leading .vp-activity-point')!
@@ -177,7 +174,6 @@ it('keeps the project activity point beside the fold caret and keeps Result visi
   expect(point().getAttribute('data-activity')).toBe('completed')
   dispatchDom(win.document.querySelector('.vp-proj-toggle')!, new win.MouseEvent('click',{bubbles:true}))
   expect(win.sent.at(-1)).toEqual({t:'process:toggle',path:'/project',expanded:false})
-  // ポイントは開閉ボタンではない — 押すと親行本体と同じく lead lane の選択になる
   dispatchDom(point(), new win.MouseEvent('click',{bubbles:true}))
   expect(win.sent.at(-1)).toEqual({t:'lane:select',path:'/project',address:'project/main'})
 })
@@ -205,13 +201,10 @@ it('scrolls the newly active lane row into view — once per change, again when 
   const win = fixture()
   const calls: (string | null)[] = []
   win.HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) { calls.push(this.getAttribute('data-address')) }
-  // 折りたたみ中に選ぶ（ピン / pad / ⌘N は画面外の lane も選ぶ）→ 行を寄せる
   callDom(win, () => win.setState({ processes: [{ expanded: false }], active_lane_address: 'project/two' }))
   expect(calls).toEqual(['project/two'])
-  // 同じ選択のまま配り直し（progress の更新など）では寄せ直さない — user の scroll 位置を奪わない
   callDom(win, () => win.setState({ processes: [{ expanded: false }], active_lane_address: 'project/two' }))
   expect(calls).toEqual(['project/two'])
-  // 展開が届いたらもう 1 度寄せる（hidden の間は寄せられない）
   callDom(win, () => win.setState({ processes: [{ expanded: true }], active_lane_address: 'project/two' }))
   expect(calls).toEqual(['project/two', 'project/two'])
 })

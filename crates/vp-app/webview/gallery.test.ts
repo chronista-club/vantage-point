@@ -1,6 +1,3 @@
-// gallery.ts の純 data / 純 calculation テスト（vitest は node 環境なので DOM action は対象外 —
-// gallery-panes.tsx の syncGalleryDom / installGallery / PaneStage は実機 dogfood と
-// Cmd+R ループで確認する）。
 import { type Layout, parseNotation } from "@chronista-club/creo-ui-layout";
 import { describe, expect, it } from "vitest";
 import {
@@ -26,8 +23,6 @@ function layoutOf(
 
 describe("gallery css", () => {
 	it("Editor Mode パネル (#editor-root) を gallery overlay より上に明示する（同時使用が本義）", () => {
-		// gallery(500) < editor(600) の順序が崩れると Ctrl+Shift+E / editor_set の UI が
-		// 不透明 overlay に塗り潰される — その回帰を固定する
 		expect(GALLERY_CSS).toContain("#editor-root{position:relative;z-index:600;}");
 		expect(GALLERY_CSS).toContain("z-index:500");
 	});
@@ -45,7 +40,6 @@ describe("gallery hash", () => {
 	it("toggle は gallery ⇄ 素 の往復（往復テストで写像を固定）", () => {
 		expect(toggleGalleryHash("")).toBe(GALLERY_HASH);
 		expect(toggleGalleryHash(GALLERY_HASH)).toBe("");
-		// 往復で元に戻る
 		expect(toggleGalleryHash(toggleGalleryHash(""))).toBe("");
 	});
 });
@@ -89,7 +83,6 @@ describe("gallery css — pane 化（LE-P2）", () => {
 });
 
 describe("layout bridge — applyLayoutSpec（LE-P2 PR2、純 calculation）", () => {
-	// f は構造非所属 × 正値 = float
 	const base = layoutOf("a | b/c", { a: 0.5, b: 0.3, c: 0.2, f: 0.4 });
 
 	it("notation 省略 = 構造・float 維持で attention を部分 overlay（0 = 非表示も可）", () => {
@@ -114,8 +107,6 @@ describe("layout bridge — applyLayoutSpec（LE-P2 PR2、純 calculation）", (
 	});
 
 	it("attention 0 の既存 member は overlay 省略で 0 のまま（蘇生させない — app scope 実弾の回帰）", () => {
-		// app scope の常態: 大半の pane が 0。{lane:1, board:1} の overlay で他が mean に
-		// 蘇生して 6 分割になった実バグ（2026-07-23、LE-P4 実機答え合わせ初弾）を固定する
 		const app = layoutOf("lane | board | runner | devices", { lane: 1, board: 0, runner: 0, devices: 0 });
 		const next = applyLayoutSpec(app, { attention: { board: 1 } });
 		expect(next.attention).toEqual({ lane: 1, board: 1, runner: 0, devices: 0 });

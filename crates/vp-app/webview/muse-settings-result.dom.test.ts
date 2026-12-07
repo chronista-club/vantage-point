@@ -1,4 +1,3 @@
-// Task mem_1ChTGsc5BoJHRTqsjN5M4p — Muse の設定タグと roster 由来の成否表示。
 import { expect, it } from 'vitest'
 import { build } from 'esbuild'
 import { solidTestPlugin as solidPlugin, callDom, evalDom, dispatchDom } from './test-utils/solid'

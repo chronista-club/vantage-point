@@ -1,27 +1,18 @@
-//! マイク録音（cpal = CoreAudio）。既定の入力デバイスから、機材の形式のまま溜める。
-//!
-//! 録音は専用の thread に閉じ込める。デバイスを開く処理（初回はマイクの許可ダイアログが
-//! 絡む — どれだけ止まるかは未実測）を event loop から外すため。外（event loop）が持つのは
-//! 止める合図と結果の受け口だけ。
-
 use std::sync::mpsc;
 
-/// 録音で溜まったもの（機材の形式のまま。16 kHz への変換は [`super::audio`]）。
 pub struct Captured {
     pub samples: Vec<f32>,
     pub channels: u16,
     pub rate: u32,
 }
 
-/// 録音中の 1 本。[`Recording::stop`] で止めて中身を受け取る。
 pub struct Recording {
     stop_tx: mpsc::Sender<()>,
     done_rx: mpsc::Receiver<Result<Captured, String>>,
 }
 
 impl Recording {
-    /// 録音を止めて、溜まった音を返す。stream の後始末を待つので event loop では呼ばない
-    /// （`spawn_blocking` の中で呼ぶ）。
+    /// stream の後始末を待つので event loop では呼ばない（`spawn_blocking` の中で呼ぶ）。
     pub fn stop(self) -> Result<Captured, String> {
         let _ = self.stop_tx.send(());
         self.done_rx
@@ -30,10 +21,8 @@ impl Recording {
     }
 }
 
-/// 既定の入力デバイスで録音を始める。すぐ返る（デバイスを開くのは録音 thread 側）。
-///
-/// デバイスを開けなかった場合の error は [`Recording::stop`] で返る — 開くのを待つと、
-/// 初回のマイク許可ダイアログの間 event loop が止まる恐れがあるため。
+/// すぐ返る（デバイスを開くのは録音 thread 側。初回のマイク許可ダイアログで event loop を止めないため）。
+/// 開けなかった error は [`Recording::stop`] で返る。
 pub fn start() -> Recording {
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     let (done_tx, done_rx) = mpsc::channel();
@@ -93,7 +82,6 @@ fn record_until_stopped(stop_rx: &mpsc::Receiver<()>) -> Result<Captured, String
         .play()
         .map_err(|e| format!("録音を開始できません: {e}"))?;
 
-    // 止める合図（または送り手の消滅）まで待つ
     let _ = stop_rx.recv();
     drop(stream);
     let samples = std::mem::take(&mut *buf.lock().unwrap());

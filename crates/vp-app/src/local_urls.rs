@@ -1,7 +1,5 @@
-//! Shared persistent Lane URLs; implementation is also used by CLI and MCP.
 pub use vp_local_urls::*;
 
-/// UI の検出 URL は保存しない。名前を取る CLI / MCP の Action は変更しない。
 pub fn prepare_ui(
     path: &std::path::Path,
     repo: &str,
