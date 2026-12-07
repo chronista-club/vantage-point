@@ -21,7 +21,7 @@ beforeAll(async () => {
   bundle = result.outputFiles[0].text;
 });
 
-it.each(['component_active','no_active_lane','lane_not_found','settings_not_ready','target_inactive'])(
+it.each(['devices_active','no_active_lane','lane_not_found','settings_not_ready','target_inactive'])(
   'explains rejected registration: %s', reason => {
     const w = new Window({settings:{enableJavaScriptEvaluation:true,suppressInsecureJavaScriptEnvironmentWarning:true}});
     windows.push(w);
@@ -29,7 +29,7 @@ it.each(['component_active','no_active_lane','lane_not_found','settings_not_read
     if (reason !== 'target_inactive') evalDom(w, 'document.documentElement.dataset.midiTarget="true"');
     if (reason !== 'settings_not_ready') evalDom(w, 'window.__vpMidiSettings=null');
     evalDom(w, bundle);
-    const state = reason === 'component_active' ? wire.devices : reason === 'no_active_lane' ? wire.startup :
+    const state = reason === 'devices_active' ? wire.devices : reason === 'no_active_lane' ? wire.startup :
       reason === 'lane_not_found' ? {...wire.lane,lanes_by_repo:{}} : wire.lane;
     evalDom(w, `window.applySidebarState(${JSON.stringify(state)})`);
     dispatchDom(w, new w.CustomEvent('vp:midi-navigation',{

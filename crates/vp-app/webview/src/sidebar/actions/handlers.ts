@@ -264,7 +264,8 @@ export function runCodePane(): void {
 }
 
 
-/** `r` — active lane を restart。Devices（machine scope、repo を持たない）表示中は何もしない。 */
+/** `r` — active lane を restart。lane を選んでいない時（`devices:select` で Devices を出すと外れる）は何もしない。
+ *  ⚠️ `Ctrl+Shift+数字` の訪問で Devices を出しただけなら lane の選択は残り、その lane が対象になる。 */
 export function runRestart(): void {
 	const addr = sidebar.active_lane_address;
 	if (addr) {

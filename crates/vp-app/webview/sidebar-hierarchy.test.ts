@@ -222,7 +222,7 @@ it('carries no MIDI target marker in the header (mako 2026-11-06「MIDI は消�
   expect(win.document.querySelector('.vp-midi-target')).toBeNull()
 })
 
-it('r / d do nothing while Devices is shown (machine scope has no repo to restart or delete)', () => {
+it('r / d do nothing once devices:select has cleared the active lane (no empty-path restart/delete)', () => {
   const win = fixture()
   callDom(win, () => win.setState({ active_lane_address: null, devices_active: true }))
   win.sent.length = 0

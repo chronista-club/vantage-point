@@ -47,7 +47,7 @@ const selectPin = pinPadHandler(selectLaneByNumber, {
   notify: (slot, notice) => {
     const configured = pins().colors[slot];
     const color = notice === 'unavailable' ? '#ff3030' : configured === '#000000' ? '#ffffff' : configured;
-    diagnosePin(slot, notice === 'registered' ? notice : sidebar.devices_active ? 'component_active' :
+    diagnosePin(slot, notice === 'registered' ? notice : sidebar.devices_active ? 'devices_active' :
       !sidebar.active_lane_address ? 'no_active_lane' : 'lane_not_found', color);
     blink.flash(slot, [1,3,5].map(offset => parseInt(color.slice(offset, offset + 2),16)));
   },

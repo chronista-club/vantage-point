@@ -118,7 +118,13 @@ pub enum SidebarForm {
 ///
 /// ⚠️ 旧 field `right_sidebar_width`（R の幅の px、doc 82 以前の正）を持つ file も読める —
 /// 未知 key として無視する（`deny_unknown_fields` 禁止）。R の幅の正は `right_sidebar_pct`。
+///
+/// ⚠️ 保存時だけは `right_sidebar_width` を固定値で**書き出す**（[`ShellLayoutOnDisk`]）。v0.97.0 以前は
+/// この key が必須で、無い file を読むと session.json 全体を `.corrupt-*` に退避して既定で起動する —
+/// dogfood の「`app:swap` → `brew reinstall`」で公式版へ戻すたびに window / lane の状態が消える。
+/// 読む側はどこも使わない。旧版が出回らなくなったら写しごと消す。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(into = "ShellLayoutOnDisk")]
 pub struct ShellLayout {
     /// L の **peek の**幅 (LogicalPixel、doc 87 slice 1)。rail 列 (48px) と slim は webview 側の固定値なので含めない。
     pub sidebar_width: f64,
@@ -132,6 +138,33 @@ pub struct ShellLayout {
     /// 閉じていても最後の幅を覚えておく（開くたびに既定幅へ戻らない）。
     #[serde(default)]
     pub right_sidebar_pct: Option<f64>,
+}
+
+/// [`ShellLayout`] の保存形 = 本体 + 旧版向けの `right_sidebar_width`（書き出し専用の写し）。
+#[derive(Serialize)]
+struct ShellLayoutOnDisk {
+    sidebar_width: f64,
+    /// v0.97.0 以前の必須 key。旧版の `is_valid`（240〜900）を通る値なら何でもよい — 旧版の webview も
+    /// R の幅には `right_sidebar_pct` を使い、この px は読まない。
+    right_sidebar_width: f64,
+    sidebar_form: SidebarForm,
+    right_sidebar_open: bool,
+    right_sidebar_pct: Option<f64>,
+}
+
+/// 旧版向けに書き出す `right_sidebar_width`（旧既定の 420px）。
+const LEGACY_RIGHT_SIDEBAR_WIDTH: f64 = 420.0;
+
+impl From<ShellLayout> for ShellLayoutOnDisk {
+    fn from(l: ShellLayout) -> Self {
+        Self {
+            sidebar_width: l.sidebar_width,
+            right_sidebar_width: LEGACY_RIGHT_SIDEBAR_WIDTH,
+            sidebar_form: l.sidebar_form,
+            right_sidebar_open: l.right_sidebar_open,
+            right_sidebar_pct: l.right_sidebar_pct,
+        }
+    }
 }
 
 impl ShellLayout {
@@ -663,15 +696,36 @@ mod tests {
         assert_eq!(l.sidebar_width, 300.0);
         assert_eq!(l.right_sidebar_pct, Some(30.0));
         assert_eq!(parsed.active_lane_address.as_deref(), Some("vp/lane/lead"));
-        // 書き戻しには旧 field が出ない
+        // 書き戻しには撤去した field が出ない
         let out = serde_json::to_string(&parsed).unwrap();
-        for retired in [
-            "midi_navigation",
-            "window_geometries",
-            "right_sidebar_width",
-        ] {
+        for retired in ["midi_navigation", "window_geometries"] {
             assert!(!out.contains(retired), "{retired} が保存に残った: {out}");
         }
+    }
+
+    /// ⚠️ ダウングレード互換: 保存する shell layout には v0.97.0 以前が必須とする `right_sidebar_width`
+    /// が載ること（無いと旧版が session.json 全体を `.corrupt-*` に退避する）。値は旧版の is_valid
+    /// （240〜900）を通ること。新版の読み込みには影響しない。
+    #[test]
+    fn saved_shell_layout_keeps_legacy_right_width_for_downgrade() {
+        let mut s = SessionState::default();
+        s.set_shell_layout(ShellLayout {
+            sidebar_width: 300.0,
+            sidebar_form: SidebarForm::Full,
+            right_sidebar_open: true,
+            right_sidebar_pct: Some(30.0),
+        });
+        let v = serde_json::to_value(&s).unwrap();
+        let px = v["shell_layout"]["right_sidebar_width"]
+            .as_f64()
+            .expect("旧版の必須 key が書き出されていない");
+        assert!(
+            (240.0..=900.0).contains(&px),
+            "旧版の is_valid を外れる: {px}"
+        );
+        // 往復しても本体の値は保たれる
+        let back: SessionState = serde_json::from_value(v).unwrap();
+        assert_eq!(back.shell_layout().unwrap().right_sidebar_pct, Some(30.0));
     }
 
     /// `load()`（file 経由）でも同じ — `.corrupt-*` に退避されずに読めること。

@@ -61,7 +61,8 @@
 /** L の peek の幅の許容範囲（Rust `SIDEBAR_MIN/MAX_WIDTH` と対の値）。 */
 export const SIDEBAR_MIN = 180;
 export const SIDEBAR_MAX = 640;
-/** R sidebar の drag 中の幅（px）の許容範囲。保存は % なので、ここは drag の計算にだけ使う。 */
+/** R sidebar の幅（px）の端。`nextWidth("right")` だけが読む（本番の R の drag は `nextRightPct` = % 側で、
+ *  ここの端は効かない）。 */
 export const RIGHT_MIN = 240;
 export const RIGHT_MAX = 900;
 /** R sidebar の幅（%）の許容範囲（Rust `RIGHT_SIDEBAR_MIN/MAX_PCT` と対の値）。 */
