@@ -1,26 +1,26 @@
 /** Voice inputs own the composer selected at start time, never the one at stop. */
 export interface VoiceTarget { lane: string; session: number }
-export interface RotoVoiceControl {
+export interface VoiceFocusControl {
   start(): boolean
   stop(): void
   visible(): boolean
   reject(message: string): void
 }
 const key = (target: VoiceTarget) => `${target.lane}#${target.session}`
-const controls = new Map<string, RotoVoiceControl>()
-let recording: RotoVoiceControl | null = null
+const controls = new Map<string, VoiceFocusControl>()
+let recording: VoiceFocusControl | null = null
 
-export function stopRotoVoice(control?: RotoVoiceControl): void {
+export function stopActiveVoice(control?: VoiceFocusControl): void {
   if (!recording || (control && recording !== control)) return
   const owner = recording
   recording = null
   owner.stop()
 }
 
-export function registerRotoVoiceControl(target: VoiceTarget, control: RotoVoiceControl): () => void {
+export function registerVoiceFocusControl(target: VoiceTarget, control: VoiceFocusControl): () => void {
   controls.set(key(target), control)
   return () => {
-    stopRotoVoice(control)
+    stopActiveVoice(control)
     if (controls.get(key(target)) === control) controls.delete(key(target))
   }
 }
@@ -54,6 +54,6 @@ function startFocusedVoice(target: () => VoiceTarget | null): void {
 }
 
 export function toggleFocusedVoice(target: () => VoiceTarget | null): void {
-  if (recording) stopRotoVoice()
+  if (recording) stopActiveVoice()
   else startFocusedVoice(target)
 }

@@ -35,7 +35,7 @@ export function deviceGrid(count: number, aspect: number): { columns: number; ro
 export function deviceAppearance(d: Device, status: MidiUseStatus): DeviceAppearance {
 	if (!status.connected || !d.present || d.error) return "idle";
 	if (!isDeviceSupported(d, status)) return "unsupported";
-	if (status.enabled && d.phase === "active" && d.assignment.client_id === "vp" &&
+	if (status.enabled !== false && d.phase === "active" && d.assignment.client_id === "vp" &&
 		d.lease?.session_id === status.snapshot?.session_id && !!d.lease?.session_id) return "held";
 	return "released";
 }

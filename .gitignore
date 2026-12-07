@@ -44,9 +44,6 @@ DerivedData/
 .claude/scheduled_tasks.lock
 .gitnexus
 
-# xcodebuild 中間成果物
-/apple/VantagePoint/build/
-
 # Release 配布物（DMG 等）
 /dist/
 

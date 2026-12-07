@@ -740,7 +740,7 @@ impl MidiScriptHost {
         self.slots.remove(gear_id);
     }
 
-    /// 全機材の `LedReconciler` と VM 内状態をリセットする（`vp midi off` 時）。
+    /// 全機材の `LedReconciler` と VM 内状態をリセットする（daemon 終了時の解放）。
     pub fn reset_all(&mut self) {
         for slot in self.slots.values_mut() {
             slot.reset_state();

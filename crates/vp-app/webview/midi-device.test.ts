@@ -10,7 +10,7 @@ const device: Device = {
 	gear_id: "xtouch-1", profile_id: "xtouch", name: "X-Touch", present: true,
 	phase: "active", assignment: { client_id: "vp", revision: 1 }, lease: { session_id: "vp-1" },
 };
-const status: MidiUseStatus = { connected: true, enabled: true, snapshot: { sequence: 1, session_id: "vp-1", gears: [device] } };
+const status: MidiUseStatus = { connected: true, snapshot: { sequence: 1, session_id: "vp-1", gears: [device] } };
 
 describe("ownership appearance", () => {
 	it("lights only the current VP lease", () => {
@@ -19,10 +19,11 @@ describe("ownership appearance", () => {
 		expect(deviceAppearance({ ...device, assignment: { client_id: "ladyland", revision: 2 } }, status)).toBe("released");
 		expect(deviceAppearance({ ...device, lease: null }, status)).toBe("released");
 	});
-	it("never keeps a stale snapshot lit when service, presence, or master changes", () => {
+	it("never keeps a stale snapshot lit when service or presence changes", () => {
 		expect(deviceAppearance(device, { ...status, connected: false })).toBe("idle");
 		expect(deviceAppearance({ ...device, present: false }, status)).toBe("idle");
 		expect(deviceAppearance({ ...device, error: "lease expired" }, status)).toBe("idle");
+		// 旧 daemon の全体スイッチ OFF（版ズレ）では掴んでいない扱い（旧 daemon は lease を手放している）
 		expect(deviceAppearance(device, { ...status, enabled: false })).toBe("released");
 		expect(deviceAppearance({ ...device, phase: "releasing" }, status)).toBe("released");
 	});

@@ -107,8 +107,8 @@
 
 - 初回投影（`projected == None`）は宣言された全 LED（`BTreeMap<LedKey, [u8; 3]>` 昇順）と SysEx を送出する。
 - 2 回目以降は前回投影から値が変化したキー（および変化した SysEx 列）のみを送出する。
-- `ready == false` または `reset()`（lease 喪失 / `vp midi off` / スクリプトホットリロード / `led-mode` 変更直後）で `projected = None` に戻し、次の `ready` tick で全宣言を再送する。
-- lease 喪失・`vp midi off` では `reset_gear` / `reset_all` により VM も再生成し、スクリプト内のボタン保持状態（`local held = {}` 等）を必ずクリアする。
+- `ready == false` または `reset()`（lease 喪失 / daemon 終了時の解放 / スクリプトホットリロード / `led-mode` 変更直後）で `projected = None` に戻し、次の `ready` tick で全宣言を再送する。
+- lease 喪失・daemon 終了時の解放では `reset_gear` / `reset_all` により VM も再生成し、スクリプト内のボタン保持状態（`local held = {}` 等）を必ずクリアする。
 
 ### 3.6 サンドボックス・解決優先順位・既存 3 機材の扱い
 

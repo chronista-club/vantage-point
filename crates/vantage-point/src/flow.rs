@@ -157,10 +157,11 @@ fn risky_diff_path(path: &str) -> Option<&'static str> {
     } else if matches!(
         path,
         "crates/vantage-point/src/roto_setup_sync.rs"
+            | "crates/vantage-point/src/roto_setup_lnx.rs"
             | "crates/vantage-point/src/commands/midi.rs"
-            | "crates/vantage-point/src/commands/roto_control.rs"
             | "crates/vantage-point/src/roto_midi.rs"
-            | "crates/vantage-point/src/midi.rs"
+            | "crates/vantage-point/src/nanokontrol_sysex.rs"
+            | "crates/vantage-point/src/midi_use.rs"
             | "crates/vantage-point/src/devices.rs"
     ) {
         Some("実機への書き込み経路に触れている")

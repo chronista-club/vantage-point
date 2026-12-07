@@ -3,7 +3,7 @@
 //! ⚠️ CoreMIDI は process 内に endpoint 一覧の cache を持ち、その更新通知を
 //! **process で最初に `MIDIClientCreate` した時点の current run loop** にだけ届ける。
 //! daemon は tokio の worker thread で midir を呼ぶので run loop が回っておらず、
-//! 一覧は最初の client 作成の瞬間で凍る。midistaged の仮想 port は lease のたびに
+//! 一覧は最初の client 作成の瞬間で凍る。lnx-server の仮想 port は lease のたびに
 //! daemon 起動**後**に作られるので、凍った一覧からは毎回見えなかった（2026-10-14 実測、
 //! `docs/design/midi-device-handoff.md`「daemon が仮想ポートを見られる条件」）。
 //!
@@ -39,13 +39,13 @@ pub fn is_started() -> bool {
 
 /// daemon の MIDI 入口で呼ぶ。未起動なら 1 度だけ warn する。
 ///
-/// panic にしないのは、test（`attach_fleet_inputs` を直接呼ぶ）と短命 CLI が同じ関数を
+/// panic にしないのは、test（registry の listener / output を直接動かす）が同じ関数を
 /// 通るため。warn が出たら daemon の起動順が崩れている（＝仮想 port が見えなくなる）。
 pub fn warn_if_not_started(entry: &str) {
     if !is_started() && !WARNED.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             "🧲 CoreMIDI 通知 thread が未起動のまま MIDI に触れました（{entry}）— \
-             後から生えた port（midistaged の仮想 port 等）が見えません。\
+             後から生えた port（lnx-server の仮想 port 等）が見えません。\
              coremidi_notify::start() を daemon の MIDI 初期化の先頭に置いてください"
         );
     }

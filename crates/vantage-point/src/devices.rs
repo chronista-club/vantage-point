@@ -4,12 +4,13 @@
 //!
 //! 設計 SSOT: `docs/design/23-bastet-justice-stand-wiring.md`
 //!
-//! 責務 (doc 23 §5.3):
-//! - **registry**: 接続中 device を `HashMap<port_displayName, ConnectedDevice>` で hold
-//! - **hot-plug discovery**: midir enumeration polling (2〜3s) で接続/切断検出
-//! - **input parse**: device byte → `DeviceInput::parse` → `ControlEvent` 化
-//! - **routing policy**: `ControlEvent` を active Lane の Device I/O へ dispatch (E3)
-//! - **active Lane track**: repo の「lanes」QUIC channel を購読し cache 更新 (E3)
+//! 責務:
+//! - **registry**: lnx-server が VP に貸与した port を `HashMap<port_displayName, ConnectedDevice>` で hold。
+//!   登録元は lnx の snapshot（[`DeviceRegistry::apply_midi_snapshot`]）**だけ** — OS の CoreMIDI
+//!   port を列挙して載せる経路は持たない（使用権の SSOT は lnx）
+//! - **gear 要約**: lnx 上の機材（present / VP が lease 中か）を `devices.gears` で配る（sidebar の台数 badge）
+//! - **input parse**: lease 中の仮想 port の byte → parser / Luau スクリプト → `ControlEvent` / `ScriptAction`
+//! - **feedback**: 場の状態を lease 中の仮想出力 port に写す（LED / fader）
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
@@ -23,17 +24,14 @@ use tokio::task::JoinHandle;
 use crate::capability::component_service::{LayerScope, Service};
 use crate::capability::core::CapabilityEvent;
 use crate::capability::eventbus::EventBus;
+use crate::daemon::protocol::GearSummary;
 use crate::gear_input::GearInput;
-use crate::repo::lane::LaneAddress;
-
-/// hot-plug polling 間隔（doc 23 Q-4: 2〜3s、体感重視）
-const DISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
 
 // ─── data ──────────────────────────────────────────────────
 
-/// DeviceRegistry registry に登録される接続中の物理 device (doc 23 §5.2)。
+/// DeviceRegistry registry に登録される、lnx が VP に貸与中の機材 port。
 ///
-/// HashMap の value 型。key = CoreMIDI port の displayName。
+/// HashMap の value 型。key = 物理 port の displayName（lnx の仮想 port 名 `Lnx/… | <名前>` の後半）。
 #[derive(Debug)]
 pub struct ConnectedDevice {
     /// CoreMIDI port の displayName（HashMap key と一致）
@@ -44,34 +42,6 @@ pub struct ConnectedDevice {
     pub has_output: bool,
     /// registry に登録された時刻
     pub connected_at: Instant,
-}
-
-/// `compute_diff` の出力 — 前回 scan との差分
-struct DiscoveryDiff {
-    added: Vec<(String, bool, bool)>,
-    removed: Vec<String>,
-}
-
-// ─── calculations（純粋）──────────────────────────────────
-
-/// 既知の device map と最新 scan 結果の diff を計算（純粋関数）
-fn compute_diff(
-    known: &HashMap<String, ConnectedDevice>,
-    current: &HashMap<String, (bool, bool)>,
-) -> DiscoveryDiff {
-    let added: Vec<_> = current
-        .iter()
-        .filter(|(name, _)| !known.contains_key(*name))
-        .map(|(name, &(has_in, has_out))| (name.clone(), has_in, has_out))
-        .collect();
-
-    let removed: Vec<_> = known
-        .keys()
-        .filter(|name| !current.contains_key(*name))
-        .cloned()
-        .collect();
-
-    DiscoveryDiff { added, removed }
 }
 
 /// port name から対応するレガシー GearInput parser を生成する factory。
@@ -108,49 +78,26 @@ fn open_output(native_name: &str) -> Option<midir::MidiOutputConnection> {
     midi_out.connect(&port, &format!("vp-feedback-{name}")).ok()
 }
 
-/// midir で input + output の全 port を enumeration し、displayName → (has_input, has_output) の map を返す。
-/// 物理デバイスは同じ displayName で input/output 両方のポートを持つため、名前で merge する。
-fn enumerate_ports() -> HashMap<String, (bool, bool)> {
-    crate::coremidi_notify::warn_if_not_started("enumerate_ports");
-    let mut result: HashMap<String, (bool, bool)> = HashMap::new();
-
-    if let Ok(midi_in) = midir::MidiInput::new("vp-devices-scan") {
-        for port in midi_in.ports() {
-            if let Ok(name) = midi_in.port_name(&port)
-                && !name.starts_with("Lnx/")
-            {
-                result.entry(name).or_insert((false, false)).0 = true;
-            }
-        }
-    }
-
-    if let Ok(midi_out) = midir::MidiOutput::new("vp-devices-scan") {
-        for port in midi_out.ports() {
-            if let Ok(name) = midi_out.port_name(&port)
-                && !name.starts_with("Lnx/")
-            {
-                result.entry(name).or_insert((false, false)).1 = true;
-            }
-        }
-    }
-
-    result
+/// この機材を VP の session が active な lease で握っているか（純粋関数）。
+///
+/// 許可表（`MidiAccess`）・registry の port・sidebar badge の `held` はすべてこの 1 つの判定から
+/// 作る — 判定が食い違うと「badge は掴んでいるのに port が開かない」が起きる。
+fn is_own_active_lease(state: &lnx_client::protocol::GearState, session_id: &str) -> bool {
+    state.phase == lnx_client::protocol::Phase::Active
+        && state
+            .lease
+            .as_ref()
+            .is_some_and(|lease| lease.session_id == session_id)
 }
 
-/// Display names for ports granted by lnx-server, never a physical-port acquisition fallback.
+/// lnx が VP に貸与中の port の displayName（物理 port を直接開く経路の代わりではない）。
 fn snapshot_ports(snapshot: Option<&lnx_client::Snapshot>) -> HashMap<String, (bool, bool)> {
     let mut ports = HashMap::new();
     let Some(snapshot) = snapshot else {
         return ports;
     };
     for device in &snapshot.gears {
-        if device.state.phase != lnx_client::protocol::Phase::Active
-            || device
-                .state
-                .lease
-                .as_ref()
-                .is_none_or(|lease| lease.session_id != snapshot.session_id)
-        {
+        if !is_own_active_lease(&device.state, &snapshot.session_id) {
             continue;
         }
         for (names, input) in [
@@ -177,11 +124,29 @@ fn snapshot_ports(snapshot: Option<&lnx_client::Snapshot>) -> HashMap<String, (b
     ports
 }
 
-/// 共有の input listener 管理 map（port displayName → listener task）。
+/// lnx 上の機材を sidebar 用の要約に畳む（純粋関数）。
 ///
-/// listener の起点は 3 経路（起動時 attach / agent 報告 / polling discovery）あるが、
-/// spawn 判定はこの map を通す 1 本に畳む（[[one-edge-two-jobs]] — polling loop の
-/// local map に閉じていたせいで Model D 移行後に listener が誰からも張られなくなった）。
+/// `held` = VP の session が active な lease を持っている（[`is_own_active_lease`]）。
+/// snapshot 無し（lnx 未接続）は空 = badge 非表示。
+pub(crate) fn gear_summaries(snapshot: Option<&lnx_client::Snapshot>) -> Vec<GearSummary> {
+    let Some(snapshot) = snapshot else {
+        return Vec::new();
+    };
+    snapshot
+        .gears
+        .iter()
+        .map(|gear| GearSummary {
+            gear_id: gear.state.gear_id.clone(),
+            name: gear.state.name.clone(),
+            present: gear.state.present,
+            held: is_own_active_lease(&gear.state, &snapshot.session_id),
+        })
+        .collect()
+}
+
+/// 共有の input listener 管理 map（native port 名 → listener task）。
+///
+/// spawn 判定はこの map を通す 1 本に畳む（[[one-edge-two-jobs]]）。
 type InputListeners = Arc<RwLock<HashMap<String, InputListener>>>;
 
 /// task の生存と port の接続を分ける（retry 中は接続を保持していない）。
@@ -200,61 +165,10 @@ impl InputListener {
     }
 }
 
-// ============================================================================
-// 艦隊スイッチ — VP が MIDI 機材を握るか、他アプリへ譲るか
-// ============================================================================
-//
-// CoreMIDI の物理 port は**単一 owner**なので、daemon が握っている間は他アプリ
-// （ladyland 等）への譲渡は midistage の lease で調停する。
-// user が「今は ladyland で使う」と言えるスイッチを持たせる。
-//
-// ⚠️ OFF は「**握らない**」であって「**見えなくなる**」ではない。registry（device 一覧）は
-// そのまま保ち、hardware を掴む側だけを止める。`attach_fleet_inputs` /
-// `report_device_connected` は「registry に載せる」と「listener を張る」の 2 仕事を
-// 1 本の辺でやっているので、**gate は hardware を掴む側だけに置く**（辺ごと止めると
-// GUI の device 一覧が空になり「機材が消えた」に見える）。
-
-/// 艦隊 ON/OFF の永続先。state zone なので `VP_PROFILE` で dev / brew が自然に分かれる。
-fn midi_switch_path() -> std::path::PathBuf {
-    vp_paths::vp_state_dir().join("midi-switch.json")
-}
-
-/// 保存された艦隊スイッチを読む。**既定は ON**（file 不在 = 従来どおり握る）。
-///
-/// 壊れた file も ON に倒す — 「読めないから機材を握らない」より「読めないから従来どおり」
-/// の方が驚きが小さい（OFF は user が明示した時だけの状態）。
-pub fn load_midi_enabled() -> bool {
-    let Ok(text) = std::fs::read_to_string(midi_switch_path()) else {
-        return true;
-    };
-    serde_json::from_str::<serde_json::Value>(&text)
-        .ok()
-        .and_then(|v| v.get("enabled").and_then(|b| b.as_bool()))
-        .unwrap_or(true)
-}
-
-/// 艦隊スイッチを保存する（daemon 再起動をまたいで保つ）。
-///
-/// 失敗は warn 止まり — 保存できなくても**今の daemon では効いている**ので、
-/// ここで止めると「離せたのに離せなかったことにする」になる。
-pub fn save_midi_enabled(enabled: bool) {
-    let path = midi_switch_path();
-    if let Some(parent) = path.parent()
-        && let Err(e) = std::fs::create_dir_all(parent)
-    {
-        tracing::warn!("midi switch の保存先を作れません: {e}");
-        return;
-    }
-    let body = serde_json::json!({ "enabled": enabled }).to_string();
-    if let Err(e) = std::fs::write(&path, body) {
-        tracing::warn!("midi switch の保存に失敗（今の daemon では効いています）: {e}");
-    }
-}
-
 /// input port を開けなかった理由（log を分ける — 1 文に潰すと原因を取り違える）。
 #[derive(Debug)]
 enum OpenError {
-    /// 探した名前が列挙に無い。`candidates` = その時に見えていた仮想 port（`Midistage/…`）
+    /// 探した名前が列挙に無い。`candidates` = その時に見えていた仮想 port（`Lnx/…`）
     NotFound {
         listed: usize,
         candidates: Vec<String>,
@@ -492,7 +406,7 @@ struct DynamicInputHandler {
 
 /// port 不在のときの開き直し方。
 ///
-/// CoreMIDI 通知 thread（`coremidi_notify`）が居れば、midistaged が lease で作った仮想 port は
+/// CoreMIDI 通知 thread（`coremidi_notify`）が居れば、lnx-server が lease で作った仮想 port は
 /// 数百 ms で列挙に現れる（2026-10-14 実測 ~600ms）。その隙間を吸うだけの短い backoff。
 #[derive(Clone, Copy, Debug)]
 struct RetryPolicy {
@@ -507,13 +421,12 @@ const LISTENER_RETRY: RetryPolicy = RetryPolicy {
     give_up_after: Duration::from_secs(5),
 };
 
-/// input listener を張るのに要る持ち物一式（3 経路 + discovery task が clone して共有）。
+/// input listener を張るのに要る持ち物一式（registry と listener task が clone して共有）。
 #[derive(Clone)]
 struct ListenerDeps {
     listeners: InputListeners,
     devices: Arc<RwLock<HashMap<String, ConnectedDevice>>>,
     event_bus: Arc<EventBus>,
-    midi_enabled: Arc<AtomicBool>,
     access: Arc<std::sync::RwLock<crate::midi_access::MidiAccess>>,
     script_host: Arc<std::sync::Mutex<vp_midi_script::MidiScriptHost>>,
     script_ui_state: Arc<std::sync::RwLock<ScriptUiState>>,
@@ -583,22 +496,15 @@ impl ListenerDeps {
 
 /// parser または Luau スクリプト対応 device の input listener を冪等に張る。
 ///
-/// - **艦隊 OFF の間は張らない**（user が機材を他アプリへ譲っている）。ここが gate の要 —
-///   agent の hot-plug 報告も discovery もこの 1 本を通るので、抜き差しで握り直さない
+/// - **lnx が貸与した port だけ**に張る（`MidiAccess` に無い = 張らない）。ここが gate の要
 /// - ROTO も MIDI-mode の input-only listener（DAW handshake / output は無し）
 /// - 生存中の listener が既に居れば no-op（二重接続の防止）。**開き直し中の task も
 ///   同じ map に入る**ので、再試行中に ensure が重なっても 2 本目は立たない
 /// - port がまだ列挙に無ければ短い backoff で開き直す（[`RetryPolicy`]）。lease が変わる /
-///   艦隊 OFF / release で map から外されたら（= abort）そこで止まる
+///   release で map から外されたら（= abort）そこで止まる
 async fn ensure_input_listener(deps: &ListenerDeps, port_name: &str) {
-    if !deps.midi_enabled.load(Ordering::Relaxed) {
-        return;
-    }
     // 許可表の更新・旧 task の join と直列化する。待機前に native 名を控えない。
     let mut map = deps.listeners.write().await;
-    if !deps.midi_enabled.load(Ordering::Relaxed) {
-        return;
-    }
     let Some(native_name) = deps
         .access
         .read()
@@ -681,14 +587,13 @@ async fn run_input_listener(
     let mut attempts = 0u32;
     let mut opened = loop {
         // 開き直しの合間に状況が変わっていたら取りやめる（abort が届く前の窓を塞ぐ）
-        let still_ours = deps.midi_enabled.load(Ordering::Relaxed)
-            && deps
-                .access
-                .read()
-                .expect("MIDI access poisoned")
-                .permits_input(&native_name);
+        let still_ours = deps
+            .access
+            .read()
+            .expect("MIDI access poisoned")
+            .permits_input(&native_name);
         if !still_ours {
-            tracing::info!("🧲 input listener 取りやめ（lease 変更 / 艦隊 OFF）: {native_name}");
+            tracing::info!("🧲 input listener 取りやめ（lease 変更 / 解放）: {native_name}");
             return;
         }
         attempts += 1;
@@ -820,31 +725,26 @@ fn open_midir_input(native_name: &str) -> Result<OpenedInput, OpenError> {
 
 // ─── DeviceRegistry struct ─────────────────────────────────────────
 
-/// machine scope の物理 device 集約 registry（DeviceRegistry 🧲）。
-///
-/// key = CoreMIDI port の displayName（背骨 mem 準拠、doc 23 §5.2）。
-/// 旧 `MidiCapability`（single-device monitor、撤去済）を multi-device registry に発展させたもの。
 /// daemon の lane_registry（repo path_key → その repo の lanes）の購読 handle。SSOT は
 /// RepoManagerCapability（`lane_registry_ref`）で、devices は読むだけ（ROTO surface の needs-you 照合）
 pub(crate) type LaneRegistryHandle = Arc<RwLock<HashMap<String, Vec<crate::repo::lane::LaneInfo>>>>;
 
+/// machine scope の機材 registry（DeviceRegistry 🧲）。
+///
+/// key = lnx が VP に貸与した port の displayName。登録元は lnx の snapshot だけ。
 pub struct DeviceRegistry {
-    /// 接続中 device を port displayName で引く（polling task と共有）
+    /// lease 中の port を displayName で引く（listener task と共有）
     devices: Arc<RwLock<HashMap<String, ConnectedDevice>>>,
-    /// active Lane の購読 cache（SSOT は repo の lanes_state、DeviceRegistry は購読側。doc 23 Q-1）
-    active_lane: Arc<RwLock<Option<LaneAddress>>>,
+    /// 最後に配った lnx 上の機材要約（`devices.gears`。daemon-device 接続時の snapshot にも使う）
+    gears: Vec<GearSummary>,
     /// daemon の lane_registry（repo path_key → lanes）の購読 handle。ROTO surface（`roto_surface`）が
     /// needs-you を読む。None = 未注入（test / 単体利用）。SSOT は RepoManagerCapability、ここは読むだけ
     lane_registry: Option<LaneRegistryHandle>,
     /// Capability event bus（接続/切断イベント配信用）
     event_bus: Arc<EventBus>,
-    /// hot-plug polling task handle
-    discovery_task: Option<JoinHandle<()>>,
-    /// discovery cancel signal
-    cancel_tx: Option<mpsc::Sender<()>>,
-    /// input listener 管理（起動時 attach / agent 報告 / polling discovery の 3 経路で共有）
+    /// input listener 管理（native port 名 → listener task）
     input_listeners: InputListeners,
-    /// listener を張る持ち物一式（`input_listeners` / `midi_enabled` / `midi_access` と同じ Arc を指す）
+    /// listener を張る持ち物一式（`input_listeners` / `midi_access` と同じ Arc を指す）
     listener_deps: ListenerDeps,
     /// フィードバック方向（LE-19）の出力接続（port displayName → output conn）。
     /// 必要時に開き、send 失敗で捨てて次回再接続する（X-Touch / LPD8 / ROTO の LED — ROTO は lease 中に
@@ -856,11 +756,6 @@ pub struct DeviceRegistry {
     lpd8_profile: Arc<tokio::sync::Mutex<crate::gear_profile::lpd8::Lpd8Profile>>,
     /// 前回 apply した feedback（section 単位の dedupe — 変わらない sysex を機材に投げない）
     last_feedback: Arc<tokio::sync::Mutex<crate::daemon::protocol::FleetFeedback>>,
-    /// 艦隊を握るか（`false` = user が `vp midi off` で機材を他アプリへ譲っている）。
-    ///
-    /// spawn 済みの discovery task からも読むので `Arc<AtomicBool>`。**hardware を掴む
-    /// 入口**（input listener / output 接続）がこの 1 つを見る。
-    midi_enabled: Arc<AtomicBool>,
     pub(crate) midi_access: Arc<std::sync::RwLock<crate::midi_access::MidiAccess>>,
     pub(crate) midi_snapshot: Option<lnx_client::Snapshot>,
     pub(crate) midi_client: Option<Arc<lnx_client::Client>>,
@@ -897,8 +792,6 @@ impl DeviceRegistry {
     ) -> Self {
         let input_listeners: InputListeners = Arc::new(RwLock::new(HashMap::new()));
         let devices = Arc::new(RwLock::new(HashMap::new()));
-        // 保存済みスイッチを初期値にする（daemon 再起動をまたいで OFF を保つ）。
-        let midi_enabled = Arc::new(AtomicBool::new(load_midi_enabled()));
         let midi_access: Arc<std::sync::RwLock<crate::midi_access::MidiAccess>> =
             Arc::new(std::sync::RwLock::new(Default::default()));
         let script_host = Arc::new(std::sync::Mutex::new(vp_midi_script::MidiScriptHost::new(
@@ -912,7 +805,6 @@ impl DeviceRegistry {
             listeners: Arc::clone(&input_listeners),
             devices: Arc::clone(&devices),
             event_bus: Arc::clone(&event_bus),
-            midi_enabled: Arc::clone(&midi_enabled),
             access: Arc::clone(&midi_access),
             script_host: Arc::clone(&script_host),
             script_ui_state: Arc::clone(&script_ui_state),
@@ -924,18 +816,15 @@ impl DeviceRegistry {
         };
         Self {
             devices,
-            active_lane: Arc::new(RwLock::new(None)),
+            gears: Vec::new(),
             lane_registry: None,
             event_bus,
-            discovery_task: None,
-            cancel_tx: None,
             input_listeners,
             listener_deps,
             outputs: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             output_override: None,
             lpd8_profile: Arc::new(tokio::sync::Mutex::new(Default::default())),
             last_feedback: Arc::new(tokio::sync::Mutex::new(Default::default())),
-            midi_enabled,
             midi_access,
             midi_snapshot: None,
             midi_client: None,
@@ -956,7 +845,7 @@ impl DeviceRegistry {
     /// 出力接続は必要時に開き、send 失敗で捨てて次回再接続（hot-unplug 耐性）。
     pub async fn apply_feedback(&self, fb: &crate::daemon::protocol::FleetFeedback) {
         // UI の active_lane / currents / editor は純粋なメモリ状態（ハードウェア I/O なし）なので、
-        // MIDI OFF 中も最新値へ追従させ、次回 `vp midi on` 時に古い Lane が点灯するのを防ぐ。
+        // lease が無い間も最新値へ追従させ、次に lease を得た時に古い Lane が点灯するのを防ぐ。
         {
             let mut ui = self
                 .script_ui_state
@@ -966,11 +855,7 @@ impl DeviceRegistry {
             ui.currents = fb.currents.clone();
             ui.editor = fb.editor.clone();
         }
-        // 艦隊 OFF の間は出力側も握らない。ここを抜かすと、場の状態が動いた瞬間に
-        // `send_output` が output port を開き直して他アプリから機材を奪う。
-        if !self.midi_enabled.load(Ordering::Relaxed) {
-            return;
-        }
+        // 出力は lnx が貸与した仮想 port にしか送らない（`send_output_checked` が MidiAccess で弾く）。
         let mut last = self.last_feedback.lock().await;
 
         // X-Touch fader 1（index 0）= t の表示。transition 無し（None）は動かさない
@@ -1020,9 +905,6 @@ impl DeviceRegistry {
     ///
     /// ホット追加された `.luau` ファイルがあれば、すでに lease 済みの入力ポートにもリスナーを自動確保する。
     pub(crate) async fn project_script_leds(&self) {
-        if !self.midi_enabled.load(Ordering::Relaxed) {
-            return;
-        }
         let owned = self
             .midi_access
             .read()
@@ -1122,62 +1004,20 @@ impl DeviceRegistry {
         .await
     }
 
-    /// 起動時に既接続の艦隊 device へ input listener を張る（1 回の enumeration、polling なし）。
-    ///
-    /// Model D では hot-plug 検知が Swift agent の報告に移譲されたが、agent 不在 / 未接続の
-    /// 環境では報告が来ず、**daemon 起動前から挿さっている device の input が誰からも
-    /// 張られない**（fleet #877 の実機で顕在化した取り残し）。起動時の 1 回 enumeration で
-    /// 「机上に既にある艦隊」を確実に拾う。以降の抜き差しは agent 報告（`report_device_*`）が
-    /// 同じ `ensure_input_listener` を通して反映する。
-    pub async fn attach_fleet_inputs(&self) {
-        let ports = enumerate_ports();
-        for (name, (has_in, has_out)) in &ports {
-            // agent 報告と**同じ 1 本の辺**（registry 挿入 + 新規 emit + listener ensure）に
-            // 畳む。旧実装は ensure_input_listener 直呼びで listener だけ張り、registry が
-            // 空のまま — polling 停止 + agent 報告 0 件の環境では daemon-device snapshot が
-            // 常に空で、DeviceRegistry pane が「No devices connected」に固定されていた
-            // （discovery の辺の 2 仕事のうち片方だけ移管された取り残し、#878 の同型）
-            self.report_device_connected(name, *has_in, *has_out).await;
-        }
-        let listeners = self.input_listeners.read().await.len();
-        let registered = self.devices.read().await.len();
-        tracing::info!(
-            "🧲 fleet input attach: {} listener(s) / {} device(s) registered（enumeration {} ports）",
-            listeners,
-            registered,
-            ports.len()
-        );
-    }
-
-    // ─── 艦隊スイッチ（VP が機材を握るか、他アプリへ譲るか）──────
-
-    /// VP が艦隊を握っているか。`false` = user が `vp midi off` で譲っている。
-    pub fn midi_enabled(&self) -> bool {
-        self.midi_enabled.load(Ordering::Relaxed)
-    }
-
     /// この port を VP が今**掴んでいるか**と、その理由（Devices pane の計器表示用）。
     ///
-    /// ⚠️ **「掴んでいない」には性質の違う 3 つがある**。1 つの bool に潰すと、pane を見た人が
-    /// 「ROTO が反応しない」の原因を取り違える:
+    /// | reason | 意味 |
+    /// |---|---|
+    /// | `"listener"` | 掴んでいる |
+    /// | `"connecting"` | 仮想 port の接続待ち |
+    /// | `"unsupported"` | VP に parser / スクリプトが無い機材（最初から掴んでいない） |
+    /// | `"idle"` | lease が無い / listener が止まっている |
     ///
-    /// | reason | 意味 | user がすべきこと |
-    /// |---|---|---|
-    /// | `"listener"` | 掴んでいる | — |
-    /// | `"connecting"` | 仮想 port の接続待ち | 接続または再試行期限まで待つ |
-    /// | `"released"` | user が `vp midi off` で譲っている | `vp midi on` |
-    /// | `"unsupported"` | VP に parser が無い機材（最初から掴んでいない） | 何もない（取り合っていない） |
-    ///
-    /// 特に `unsupported` は「VP が邪魔している」と誤読されやすいので明示的に分ける
-    /// （実測: 登録 7 台のうち 4 台がここに落ちる = 元々競合していない）。
+    /// `held == false` の `device_connected` は vp-app 側で ROTO の押しっぱなし解除
+    /// （`vp:midi-unavailable`）の合図にもなる。
     pub async fn hold_state(&self, port_name: &str) -> (bool, &'static str) {
-        // 対応 parser / スクリプトが無い機材は、スイッチに関わらず最初から掴んでいない。
-        // ⚠️ 判定を先にやる — 譲渡中でも「元々掴んでいない」の方が user にとって正しい説明。
         if !self.listener_deps.is_port_supported(port_name) {
             return (false, "unsupported");
-        }
-        if !self.midi_enabled.load(Ordering::Relaxed) {
-            return (false, "released");
         }
         let Some(native_name) = self
             .midi_access
@@ -1185,7 +1025,7 @@ impl DeviceRegistry {
             .expect("MIDI access poisoned")
             .input(port_name)
         else {
-            return (false, "released");
+            return (false, "idle");
         };
         let listeners = self.input_listeners.read().await;
         match listeners.get(&native_name).filter(|h| !h.is_finished()) {
@@ -1197,7 +1037,7 @@ impl DeviceRegistry {
 
     /// 登録中の全 device について `device_connected` を**現在の hold 状態つきで**撃ち直す。
     ///
-    /// スイッチを切り替えた瞬間に Devices pane を追随させるための再配信。event は port_name で
+    /// lease が変わった瞬間に購読側（vp-app）を追随させるための再配信。event は port_name で
     /// 冪等に畳まれる（daemon-device bridge の snapshot と同じ性質）ので、重複しても害はない。
     async fn republish_hold_state(&self) {
         let entries: Vec<(String, bool, bool)> = {
@@ -1221,42 +1061,11 @@ impl DeviceRegistry {
         }
     }
 
-    /// 艦隊スイッチを切り替える。**状態が変わったときだけ `true`**（冪等）。
+    /// 握っている MIDI port を全部離す（daemon 終了時、lnx task を join した後に呼ぶ）。
     ///
-    /// - `false` へ: 握っている port を全部離す（ROTO を含む input listener / output 接続）
-    /// - `true` へ: 起動時と同じ手順で握り直す（enumeration + input listener）
-    ///
-    /// 切替は永続する（daemon 再起動をまたぐ）。ladyland 等の開発中に daemon を再起動
-    /// （`app:swap` 等）しても port を奪い返さないため。
-    pub async fn set_midi_enabled(&mut self, enabled: bool) -> bool {
-        if self.midi_enabled.load(Ordering::Relaxed) == enabled {
-            return false;
-        }
-        // ⚠️ 先に flag を倒してから release する。逆にすると、release 中に届いた
-        // agent の hot-plug 報告が「まだ ON」を見て listener を張り直す。
-        self.midi_enabled.store(enabled, Ordering::Relaxed);
-        save_midi_enabled(enabled);
-        if enabled {
-            self.acquire_fleet().await;
-        } else {
-            self.midi_access
-                .write()
-                .expect("MIDI access poisoned")
-                .replace(vec![]);
-            self.release_fleet().await;
-        }
-        // Devices pane を即追随させる（掴んだ / 譲った が次の hot-plug を待たずに出る）。
-        self.republish_hold_state().await;
-        true
-    }
-
-    /// 握っている MIDI port を全部離す（艦隊 OFF の実体）。
-    ///
-    /// registry（device 一覧）は**触らない** — 見えなくなるのではなく、握らなくなるだけ。
+    /// 先に許可表（`MidiAccess`）を空にする — 以降の ensure / 出力は lease 無しとして弾かれ、
+    /// 開き直し中の listener も次の確認で取りやめる。
     pub(crate) async fn release_fleet(&mut self) {
-        // Also used during daemon shutdown: close the acquisition gate first.
-        // This is runtime state only; do not persist the user's fleet switch here.
-        self.midi_enabled.store(false, Ordering::Relaxed);
         self.midi_access
             .write()
             .expect("MIDI access poisoned")
@@ -1289,21 +1098,10 @@ impl DeviceRegistry {
             .expect("script host poisoned")
             .reset_all();
         tracing::info!(
-            "🧲 艦隊 OFF — MIDI を他アプリへ譲りました（input {} / output {} / ROTO 停止）",
+            "🧲 MIDI port を解放しました（input {} / output {}）",
             aborted,
             outputs
         );
-    }
-
-    /// 艦隊を握り直す（OFF → ON）。ROTO を含めて input listener を張り直す。
-    async fn acquire_fleet(&mut self) {
-        self.attach_fleet_inputs().await;
-        tracing::info!("🧲 艦隊 ON — MIDI を握り直しました");
-    }
-
-    /// 接続中 device 数
-    pub async fn device_count(&self) -> usize {
-        self.devices.read().await.len()
     }
 
     /// devices registry の read handle
@@ -1311,7 +1109,6 @@ impl DeviceRegistry {
         &self.devices
     }
 
-    /// active Lane cache の read handle（Device I/O dispatch / 外部クエリ用）
     /// daemon の lane_registry を繋ぐ（assemble 時に 1 回）。ROTO surface の needs-you 照合に使う
     pub(crate) fn set_lane_registry(&mut self, handle: LaneRegistryHandle) {
         *self
@@ -1326,113 +1123,9 @@ impl DeviceRegistry {
         self.lane_registry.clone()
     }
 
-    pub fn active_lane(&self) -> &Arc<RwLock<Option<LaneAddress>>> {
-        &self.active_lane
-    }
-
     /// event bus の read handle
     pub fn event_bus(&self) -> &Arc<EventBus> {
         &self.event_bus
-    }
-
-    /// discovery が稼働中か
-    pub fn is_discovering(&self) -> bool {
-        self.discovery_task
-            .as_ref()
-            .is_some_and(|t| !t.is_finished())
-    }
-
-    /// hot-plug discovery を開始（2s 周期で port enumeration → diff → devices 更新 + input listener 管理）
-    pub async fn start_discovery(&mut self) {
-        if self.is_discovering() {
-            return;
-        }
-
-        let devices = Arc::clone(&self.devices);
-        let event_bus = Arc::clone(&self.event_bus);
-        // 艦隊 OFF の間は listener を張らない（task 側でも同じ 1 つの flag を見る）
-        let listener_deps = self.listener_deps.clone();
-        let (cancel_tx, mut cancel_rx) = mpsc::channel::<()>(1);
-        self.cancel_tx = Some(cancel_tx);
-
-        let task = tokio::spawn(async move {
-            tracing::info!(
-                "devices 🧲 discovery started (interval: {}s)",
-                DISCOVERY_INTERVAL.as_secs()
-            );
-
-            loop {
-                let current = enumerate_ports();
-
-                let mut devs = devices.write().await;
-                let diff = compute_diff(&devs, &current);
-
-                for (name, has_in, has_out) in &diff.added {
-                    tracing::info!(
-                        "🧲 device connected: {} (in={}, out={})",
-                        name,
-                        has_in,
-                        has_out
-                    );
-                    devs.insert(
-                        name.clone(),
-                        ConnectedDevice {
-                            port_name: name.clone(),
-                            has_input: *has_in,
-                            has_output: *has_out,
-                            connected_at: Instant::now(),
-                        },
-                    );
-                    let event = CapabilityEvent::new("devices.device_connected", "devices")
-                        .with_payload(&serde_json::json!({
-                            "port_name": name,
-                            "has_input": has_in,
-                            "has_output": has_out,
-                        }));
-                    event_bus.emit(event).await;
-
-                    // input port がある device は共有 map 経由で listener を冪等 ensure
-                    // （parser 判定 / 二重接続防止は ensure_input_listener が担う）
-                    if *has_in {
-                        ensure_input_listener(&listener_deps, name).await;
-                    }
-                }
-
-                for name in &diff.removed {
-                    tracing::info!("🧲 device disconnected: {}", name);
-                    stop_input_listener(&listener_deps, name).await;
-                    devs.remove(name);
-                    let event = CapabilityEvent::new("devices.device_disconnected", "devices")
-                        .with_payload(&serde_json::json!({ "port_name": name }));
-                    event_bus.emit(event).await;
-                }
-
-                // RwLock を release してから sleep
-                drop(devs);
-
-                tokio::select! {
-                    _ = cancel_rx.recv() => {
-                        // listener は DeviceRegistry 所有（共有 map）— discovery 停止 ≠ device 消滅
-                        // なのでここでは畳まない（切断報告 / process 終了が寿命を決める）
-                        tracing::info!("devices 🧲 discovery stopped");
-                        break;
-                    }
-                    _ = tokio::time::sleep(DISCOVERY_INTERVAL) => {}
-                }
-            }
-        });
-
-        self.discovery_task = Some(task);
-    }
-
-    /// hot-plug discovery を停止
-    pub async fn stop_discovery(&mut self) {
-        if let Some(tx) = self.cancel_tx.take() {
-            let _ = tx.send(()).await;
-        }
-        if let Some(task) = self.discovery_task.take() {
-            task.abort();
-        }
     }
 
     /// Revoke ports first, then join old listeners before acknowledging release.
@@ -1440,17 +1133,10 @@ impl DeviceRegistry {
         use crate::midi_access::OwnedPorts;
         let owned = snapshot
             .as_ref()
-            .filter(|_| self.midi_enabled())
             .map(|s| {
                 s.gears
                     .iter()
-                    .filter(|d| {
-                        d.state.phase == lnx_client::protocol::Phase::Active
-                            && d.state
-                                .lease
-                                .as_ref()
-                                .is_some_and(|l| l.session_id == s.session_id)
-                    })
+                    .filter(|d| is_own_active_lease(&d.state, &s.session_id))
                     .map(|d| OwnedPorts {
                         device_id: d.state.gear_id.clone(),
                         profile_id: d.state.profile_id.clone(),
@@ -1526,8 +1212,7 @@ impl DeviceRegistry {
         if changed {
             *self.last_feedback.lock().await = Default::default();
             *self.lpd8_profile.lock().await = Default::default();
-            // Startup enumeration and the optional Swift agent may never have seen these
-            // devices. Snapshot grants must be sufficient to start (and retire) listeners.
+            // lnx の snapshot が registry の唯一の登録元。貸与の増減で listener を張る / 畳む。
             for name in previous_ports
                 .keys()
                 .filter(|name| !next_ports.contains_key(*name))
@@ -1551,6 +1236,24 @@ impl DeviceRegistry {
             self.republish_hold_state().await;
             self.project_script_leds().await;
         }
+        self.publish_gears().await;
+    }
+
+    /// lnx 上の機材要約（sidebar の台数 badge）。daemon-device 接続時の snapshot 用。
+    pub fn gears(&self) -> &[GearSummary] {
+        &self.gears
+    }
+
+    /// 機材要約が変わった時だけ `devices.gears` を配る（`present` / `held` の変化だけを見る）。
+    async fn publish_gears(&mut self) {
+        let next = gear_summaries(self.midi_snapshot.as_ref());
+        if next == self.gears {
+            return;
+        }
+        self.gears = next;
+        let event = CapabilityEvent::new("devices.gears", "devices")
+            .with_payload(&serde_json::json!({ "gears": self.gears }));
+        self.event_bus.emit(event).await;
     }
 
     pub fn midi_service_status(&self) -> serde_json::Value {
@@ -1572,7 +1275,10 @@ impl DeviceRegistry {
             (supported, summaries, dir)
         };
         serde_json::json!({
-            "enabled": self.midi_enabled(),
+            // 互換用の定数（全体スイッチは撤去済み）。旧 vp-app は boolean の `enabled` が無いと
+            // この状態応答を RPC エラー扱いにするので、daemon だけ先に更新されても Devices が止まらないよう残す。
+            // 新 vp-app は `false` の時だけ旧 daemon の版ズレとして読む。
+            "enabled": true,
             "connected": self.midi_client.is_some(),
             "error": self.midi_error,
             "snapshot": self.midi_snapshot,
@@ -1582,24 +1288,12 @@ impl DeviceRegistry {
         })
     }
 
-    // ─── agent device report 受け口（M2: doc 26 §2 `device` channel）──────
-    //
-    // Model D（doc 25）: hot-plug 検知の authority を daemon の midir polling から
-    // macOS menu bar agent（Swift `CoreMIDIWatcher`、AppKit run loop で CoreMIDI 通知が
-    // 自然に効く）へ移した。agent が `device` stream channel で `ReportDevice` を送り、
-    // 下記メソッドが registry + EventBus に反映する（discovery loop の added/removed 分岐と
-    // 同一効果）。EventBus の `devices.device_*` は既存 daemon-device bridge が拾って vp-app に push。
+    // ─── registry 更新（登録元は apply_midi_snapshot だけ）──────
 
-    /// agent からの device 接続報告を registry に反映し、新規なら EventBus に emit する。
+    /// 貸与された port を registry に反映し、新規なら EventBus に emit する。
     ///
-    /// 冪等: agent が reconnect 時に現在の全 device を再報告しても、既知 device は
-    /// HashMap 上書きのみで重複 event を出さない（`is_new` gate）。
-    pub async fn report_device_connected(
-        &self,
-        port_name: &str,
-        has_input: bool,
-        has_output: bool,
-    ) {
+    /// 冪等: 同じ port の再登録は HashMap 上書きのみで重複 event を出さない（`is_new` gate）。
+    async fn report_device_connected(&self, port_name: &str, has_input: bool, has_output: bool) {
         if port_name.starts_with("Lnx/") {
             return;
         }
@@ -1626,7 +1320,7 @@ impl DeviceRegistry {
             ensure_input_listener(&self.listener_deps, port_name).await;
         }
         if is_new {
-            tracing::info!("🧲 device connected (agent report): {}", port_name);
+            tracing::info!("🧲 device connected (lnx lease): {}", port_name);
             let (held, reason) = self.hold_state(port_name).await;
             let event = CapabilityEvent::new("devices.device_connected", "devices").with_payload(
                 &serde_json::json!({
@@ -1641,14 +1335,13 @@ impl DeviceRegistry {
         }
     }
 
-    /// agent からの device 切断報告を registry に反映し、存在した場合のみ EventBus に emit する。
-    pub async fn report_device_disconnected(&self, port_name: &str) {
-        // input listener は registry の有無と独立に畳む（経路の欠けに対する防御 — 現行は
-        // 起動時 attach も report_device_connected 経由で registry に載る）
+    /// 貸与が外れた port を registry から外し、存在した場合のみ EventBus に emit する。
+    async fn report_device_disconnected(&self, port_name: &str) {
+        // input listener は registry の有無と独立に畳む（経路の欠けに対する防御）
         stop_input_listener(&self.listener_deps, port_name).await;
         let existed = self.devices.write().await.remove(port_name).is_some();
         if existed {
-            tracing::info!("🧲 device disconnected (agent report): {}", port_name);
+            tracing::info!("🧲 device disconnected (lnx lease): {}", port_name);
             let event = CapabilityEvent::new("devices.device_disconnected", "devices")
                 .with_payload(&serde_json::json!({ "port_name": port_name }));
             self.event_bus.emit(event).await;
@@ -1775,10 +1468,6 @@ pub async fn run_nanokontrol_sysex(
         state_dir,
     ) = {
         let reg = registry.read().await;
-        anyhow::ensure!(
-            reg.midi_enabled(),
-            "VP の MIDI 全体スイッチが OFF です。先に `vp midi on` を実行してください。"
-        );
         let owned = {
             let access = reg.midi_access.read().expect("MIDI access poisoned");
             access
@@ -1912,15 +1601,7 @@ mod tests {
         assert_eq!(devices.layer_scope(), LayerScope::Machine);
     }
 
-    #[tokio::test]
-    async fn active_lane_initially_none() {
-        let bus = Arc::new(EventBus::new());
-        let devices = DeviceRegistry::new(bus);
-        let lane = devices.active_lane().read().await;
-        assert!(lane.is_none());
-    }
-
-    // ─── agent device report（M2）──────────────────────
+    // ─── registry 更新（lnx lease 由来）──────────────────
 
     #[tokio::test]
     async fn report_device_connected_updates_registry_idempotently() {
@@ -1932,7 +1613,7 @@ mod tests {
             .await;
         assert_eq!(devices.device_count().await, 1);
 
-        // 同一 device の再報告（agent reconnect 時の initial 再送）は重複しない
+        // 同一 port の再登録（同じ snapshot の再適用）は重複しない
         devices
             .report_device_connected("X-Touch Compact", true, true)
             .await;
@@ -1968,84 +1649,6 @@ mod tests {
         let service: &dyn Service = &devices;
         let downcast = service.as_any().downcast_ref::<DeviceRegistry>();
         assert!(downcast.is_some());
-    }
-
-    // ─── compute_diff tests（pure）─────────────────────
-
-    #[test]
-    fn diff_detects_new_device() {
-        let known = HashMap::new();
-        let mut current = HashMap::new();
-        current.insert("X-Touch Compact".to_string(), (true, true));
-
-        let diff = compute_diff(&known, &current);
-        assert_eq!(diff.added.len(), 1);
-        assert_eq!(diff.added[0].0, "X-Touch Compact");
-        assert!(diff.added[0].1); // has_input
-        assert!(diff.added[0].2); // has_output
-        assert!(diff.removed.is_empty());
-    }
-
-    #[test]
-    fn diff_detects_removed_device() {
-        let mut known = HashMap::new();
-        known.insert(
-            "LPD8 mk2".to_string(),
-            ConnectedDevice {
-                port_name: "LPD8 mk2".to_string(),
-                has_input: true,
-                has_output: true,
-                connected_at: Instant::now(),
-            },
-        );
-        let current = HashMap::new();
-
-        let diff = compute_diff(&known, &current);
-        assert!(diff.added.is_empty());
-        assert_eq!(diff.removed.len(), 1);
-        assert_eq!(diff.removed[0], "LPD8 mk2");
-    }
-
-    #[test]
-    fn diff_no_change() {
-        let mut known = HashMap::new();
-        known.insert(
-            "ROTO".to_string(),
-            ConnectedDevice {
-                port_name: "ROTO".to_string(),
-                has_input: true,
-                has_output: true,
-                connected_at: Instant::now(),
-            },
-        );
-        let mut current = HashMap::new();
-        current.insert("ROTO".to_string(), (true, true));
-
-        let diff = compute_diff(&known, &current);
-        assert!(diff.added.is_empty());
-        assert!(diff.removed.is_empty());
-    }
-
-    #[test]
-    fn diff_simultaneous_add_and_remove() {
-        let mut known = HashMap::new();
-        known.insert(
-            "Old Device".to_string(),
-            ConnectedDevice {
-                port_name: "Old Device".to_string(),
-                has_input: true,
-                has_output: false,
-                connected_at: Instant::now(),
-            },
-        );
-        let mut current = HashMap::new();
-        current.insert("New Device".to_string(), (false, true));
-
-        let diff = compute_diff(&known, &current);
-        assert_eq!(diff.added.len(), 1);
-        assert_eq!(diff.added[0].0, "New Device");
-        assert_eq!(diff.removed.len(), 1);
-        assert_eq!(diff.removed[0], "Old Device");
     }
 
     // ─── create_device_input factory ──────────────────
@@ -2095,7 +1698,6 @@ mod tests {
             scripts_dir.path().to_path_buf(),
             state_dir.path().to_path_buf(),
         );
-        registry.midi_enabled.store(true, Ordering::Relaxed);
         registry.listener_deps.opener = Arc::new(move |_| {
             let rx = in_rx.lock().unwrap().take().expect("single open");
             Ok(OpenedInput {
@@ -2284,7 +1886,6 @@ mod tests {
             scripts_dir.path().to_path_buf(),
             state_dir.path().to_path_buf(),
         );
-        registry.midi_enabled.store(true, Ordering::Relaxed);
         registry.listener_deps.opener = Arc::new(move |_| {
             let rx = in_rx.lock().unwrap().take().expect("single open");
             Ok(OpenedInput {
@@ -2375,7 +1976,6 @@ mod tests {
             scripts_dir.path().to_path_buf(),
             state_dir.path().to_path_buf(),
         );
-        registry.midi_enabled.store(true, Ordering::Relaxed);
         registry.listener_deps.opener = Arc::new(move |_| {
             let rx = in_rx.lock().unwrap().take().expect("single open");
             Ok(OpenedInput {
@@ -2506,7 +2106,6 @@ mod tests {
             scripts_dir.path().to_path_buf(),
             state_dir.path().to_path_buf(),
         );
-        registry.midi_enabled.store(true, Ordering::Relaxed);
         registry.listener_deps.opener = appearing_opener(1).0;
         registry.output_override = Some(Arc::new(move |_port, bytes| {
             if !allow_ref.load(Ordering::SeqCst) {
@@ -2562,7 +2161,6 @@ mod tests {
             scripts_dir.path().to_path_buf(),
             state_dir.path().to_path_buf(),
         );
-        registry.midi_enabled.store(true, Ordering::Relaxed);
         registry.listener_deps.opener = Arc::new(move |_| {
             let rx = in_rx.lock().unwrap().take().expect("single open");
             Ok(OpenedInput {
@@ -2660,7 +2258,6 @@ mod tests {
             listeners: Arc::new(RwLock::new(HashMap::new())),
             devices: Arc::new(RwLock::new(HashMap::new())),
             event_bus: Arc::new(EventBus::new()),
-            midi_enabled: Arc::new(AtomicBool::new(true)),
             access: Arc::new(std::sync::RwLock::new(access)),
             script_host: Arc::new(std::sync::Mutex::new(vp_midi_script::MidiScriptHost::new(
                 std::env::temp_dir().join("vp-midi-script-test-empty"),
@@ -2713,7 +2310,6 @@ mod tests {
         registry.input_listeners = deps.listeners.clone();
         registry.devices = deps.devices.clone();
         registry.midi_access = deps.access.clone();
-        registry.midi_enabled = deps.midi_enabled.clone();
         registry.event_bus = deps.event_bus.clone();
         registry.listener_deps = deps;
         registry
@@ -3018,20 +2614,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), n);
     }
 
-    #[tokio::test]
-    async fn retry_stops_when_switched_off() {
-        let (opener, calls) = appearing_opener(usize::MAX);
-        let deps = test_deps(opener, NATIVE);
-        ensure_input_listener(&deps, "LPD8 mk2").await;
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        deps.midi_enabled.store(false, Ordering::Relaxed);
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        let n = calls.load(Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), n, "OFF の後は開き直さない");
-    }
-
-    /// 開き直し中に ensure が重なっても（agent 報告と snapshot が同時に来る等）2 本目は立たない。
+    /// 開き直し中に ensure が重なっても（snapshot の連続適用等）2 本目は立たない。
     #[tokio::test]
     async fn concurrent_ensure_does_not_double_spawn() {
         let (opener, calls) = appearing_opener(3);
@@ -3050,8 +2633,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_report_paths_do_not_panic_without_ports() {
-        // agent 報告経路が listener ensure / abort を通っても実機不在で安全に流れる
+    async fn registry_paths_do_not_panic_without_ports() {
+        // 登録経路が listener ensure / abort を通っても実機不在で安全に流れる
         let bus = Arc::new(EventBus::new());
         let devices = DeviceRegistry::new(bus);
         devices
@@ -3060,63 +2643,111 @@ mod tests {
         assert_eq!(devices.device_count().await, 1);
         devices.report_device_disconnected("X-Touch INT").await;
         assert_eq!(devices.device_count().await, 0);
-        // 起動時 attach も同様（CI では対象 port が無い前提で走るだけ）
-        devices.attach_fleet_inputs().await;
     }
 
-    // ─── 艦隊スイッチ（MIDI を握る / 譲る）──────────────
-    //
-    // ⚠️ ここの test は `midi-switch.json` を読まずに済むよう、構築後に flag を直接倒す。
-    // 永続の往復（file）は state zone を汚すので単体では触らない。
+    // ─── gear 要約（sidebar の Devices badge）──────────────
 
-    /// ⚠️ **OFF は「握らない」であって「device が消える」ではない**。
-    /// registry を空にしてしまうと GUI の一覧から機材が消え、「壊れた」に見える。
-    #[tokio::test]
-    async fn switch_off_keeps_registry_but_stops_acquiring() {
-        let bus = Arc::new(EventBus::new());
-        let devices = DeviceRegistry::new(bus);
-        devices.midi_enabled.store(false, Ordering::Relaxed);
+    fn gear(id: &str, present: bool, phase: &str, session: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "gear_id": id, "profile_id": id, "name": id.to_uppercase(), "present": present,
+            "assignment": {"client_id": "vp", "revision": 1, "expected": true},
+            "phase": phase,
+            "lease": session.map(|s| serde_json::json!({"session_id": s, "token": "t"})),
+            "controls": [], "native_ports": {"inputs": [], "outputs": []}
+        })
+    }
 
-        // OFF でも agent 報告は registry に載る（見えることは保つ）
-        devices
-            .report_device_connected("LPD8 mk2", true, false)
-            .await;
-        assert_eq!(devices.device_count().await, 1, "一覧からは消さない");
-        // hardware は掴まない（listener は 1 本も張らない）
+    fn gears_snapshot(gears: Vec<serde_json::Value>) -> lnx_client::Snapshot {
+        serde_json::from_value(serde_json::json!({
+            "sequence": 1, "protocol_version": 1, "server_epoch": "test",
+            "session_id": "mine", "gears": gears
+        }))
+        .unwrap()
+    }
+
+    /// held = 自分の session の active lease だけ。他アプリの lease / 解放中 / 未接続は held でない。
+    #[test]
+    fn gear_summaries_count_only_own_active_leases() {
         assert!(
-            devices.input_listeners.read().await.is_empty(),
-            "OFF の間は input を握らない"
+            gear_summaries(None).is_empty(),
+            "lnx 未接続は空（badge 非表示）"
+        );
+        let snapshot = gears_snapshot(vec![
+            gear("roto", true, "active", Some("mine")),
+            gear("lpd8", true, "active", Some("ladyland")),
+            gear("nk2", true, "releasing", Some("mine")),
+            gear("xtouch", false, "off", None),
+        ]);
+        let summary: Vec<(String, bool, bool)> = gear_summaries(Some(&snapshot))
+            .into_iter()
+            .map(|g| (g.gear_id, g.present, g.held))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("roto".into(), true, true),
+                ("lpd8".into(), true, false),
+                ("nk2".into(), true, false),
+                ("xtouch".into(), false, false),
+            ]
         );
     }
 
-    /// 同じ値への切替は no-op（冪等）。`vp midi off` を 2 回打っても離し直さない。
-    #[tokio::test]
-    async fn switch_is_idempotent() {
-        let bus = Arc::new(EventBus::new());
-        let mut devices = DeviceRegistry::new(bus);
-        let start = devices.midi_enabled();
-        assert!(!devices.set_midi_enabled(start).await, "同値は変化なし");
+    /// 旧 vp-app（全体スイッチ撤去前）は `devices/midi-use` の状態応答に boolean の `enabled` を
+    /// 要求し、無いと正常応答を RPC エラーとして捨てる。daemon だけ先に更新された時に Devices が
+    /// 止まらないよう、互換のため常に `true` を返す（新 vp-app は `false` 以外を読まない）。
+    #[test]
+    fn midi_service_status_keeps_enabled_true_for_old_apps() {
+        let registry = DeviceRegistry::new(Arc::new(EventBus::new()));
+        let status = registry.midi_service_status();
+        assert_eq!(status["enabled"], true);
+        assert!(status["connected"].is_boolean());
+        assert!(status["snapshot"].is_null());
     }
 
-    // ─── discovery lifecycle ───────────────────────────
-
+    /// `devices.gears` は要約が変わった時だけ配る。lnx を失ったら空で配り直す（badge を消す）。
     #[tokio::test]
-    async fn discovery_lifecycle() {
+    async fn gears_event_is_published_on_change_only() {
         let bus = Arc::new(EventBus::new());
-        let mut devices = DeviceRegistry::new(bus);
+        let mut registry = DeviceRegistry::new(Arc::clone(&bus));
+        let mut sub = crate::capability::eventbus::FilteredSubscription::new(
+            bus.subscribe("test-gears", "devices.gears").await,
+        );
+        async fn next(
+            sub: &mut crate::capability::eventbus::FilteredSubscription,
+        ) -> Option<serde_json::Value> {
+            tokio::time::timeout(Duration::from_millis(50), sub.recv())
+                .await
+                .ok()
+                .flatten()
+                .map(|e| e.payload["gears"].clone())
+        }
+        let snapshot = gears_snapshot(vec![gear("xtouch", true, "off", None)]);
+        registry.apply_midi_snapshot(Some(snapshot.clone())).await;
+        assert_eq!(
+            next(&mut sub).await,
+            Some(
+                serde_json::json!([{"gear_id":"xtouch","name":"XTOUCH","present":true,"held":false}])
+            )
+        );
+        assert_eq!(registry.gears().len(), 1);
+        registry.apply_midi_snapshot(Some(snapshot)).await;
+        assert_eq!(next(&mut sub).await, None, "同じ要約は配り直さない");
+        registry.apply_midi_snapshot(None).await;
+        assert_eq!(
+            next(&mut sub).await,
+            Some(serde_json::json!([])),
+            "lnx 喪失 = 空"
+        );
+        assert!(registry.gears().is_empty());
+    }
+}
 
-        assert!(!devices.is_discovering());
-
-        devices.start_discovery().await;
-        assert!(devices.is_discovering());
-
-        // 二重起動は no-op
-        devices.start_discovery().await;
-
-        devices.stop_discovery().await;
-        // task abort 後は is_discovering = false
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!devices.is_discovering());
+#[cfg(test)]
+impl DeviceRegistry {
+    /// 登録中の port 数（test 用）
+    async fn device_count(&self) -> usize {
+        self.devices.read().await.len()
     }
 }
 
@@ -3127,7 +2758,6 @@ mod midi_handoff_tests {
     #[tokio::test]
     async fn release_joins_only_revoked_device_tasks_before_acknowledgement() {
         let mut registry = DeviceRegistry::new(Arc::new(EventBus::new()));
-        registry.midi_enabled.store(true, Ordering::Relaxed);
         let port = |id: &str| format!("Lnx/vp/{id}/1 | {id}");
         registry.midi_access.write().unwrap().replace(
             ["roto", "lpd8"]
@@ -3242,7 +2872,6 @@ mod roto_midi_tests {
         let opened_signal = opened.clone();
         let registry = DeviceRegistry::new(Arc::new(EventBus::new()));
         let mut deps = registry.listener_deps.clone();
-        deps.midi_enabled.store(true, Ordering::Relaxed);
         deps.access
             .write()
             .unwrap()
@@ -3284,7 +2913,6 @@ mod roto_lifetime_tests {
     #[tokio::test]
     async fn lease_generation_change_closes_roto_even_when_port_name_is_reused() {
         let mut registry = DeviceRegistry::new(Arc::new(EventBus::new()));
-        registry.midi_enabled.store(true, Ordering::Relaxed);
         let name = "Lnx/vp/reused/1 | Roto-Control";
         let mut events = registry
             .event_bus
@@ -3387,13 +3015,28 @@ mod roto_lifetime_tests {
         registry.release_fleet().await;
     }
 
+    /// 終了時の release は許可表ごと空にする — 遅れて届いた登録で ROTO を開き直さない。
     #[tokio::test]
     async fn shutdown_release_closes_the_acquisition_gate() {
         let mut registry = DeviceRegistry::new(Arc::new(EventBus::new()));
-        registry.midi_enabled.store(true, Ordering::Relaxed);
+        registry
+            .midi_access
+            .write()
+            .unwrap()
+            .replace(vec![OwnedPorts {
+                device_id: "roto".into(),
+                profile_id: "roto".into(),
+                lease: "1".into(),
+                inputs: vec!["Lnx/vp/roto/1 | Roto-Control".into()],
+                outputs: vec![],
+            }]);
         registry.release_fleet().await;
+        assert!(registry.midi_access.read().unwrap().owned.is_empty());
+        registry
+            .report_device_connected("Roto-Control", true, false)
+            .await;
         assert!(
-            !registry.midi_enabled(),
+            registry.input_listeners.read().await.is_empty(),
             "shutdown cannot reopen ROTO from a late device report"
         );
     }

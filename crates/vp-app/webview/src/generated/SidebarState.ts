@@ -111,8 +111,8 @@ session_titles?: { [key in string]: string },
  */
 lane_inboxes?: { [key in string]: MessageState }, 
 /**
- * DeviceRegistry 🧲 接続中 device 一覧 (`devices.device_connected` / `disconnected` で更新)。
- * JS 側は DeviceRegistry pane に device list を render する。 disk persist 不要 (起動時 0)。
+ * lnx 上の機材要約（daemon の `gears` event で全量置換）。sidebar の Devices badge が読む。
+ * disk persist 不要 (起動時 0)。
  */
 devices?: Array<DeviceSnapshot>, 
 /**

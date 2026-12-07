@@ -16,7 +16,7 @@ pub struct LedReconciler {
 }
 
 impl LedReconciler {
-    /// 投影済みキャッシュを忘れる（lease 喪失 / `vp midi off` / ホットリロード / `led-mode` 変更直後）。
+    /// 投影済みキャッシュを忘れる（lease 喪失 / daemon 終了時の解放 / ホットリロード / `led-mode` 変更直後）。
     pub fn reset(&mut self) {
         self.projected = None;
         self.projected_sysex = None;

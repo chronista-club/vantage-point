@@ -13,7 +13,7 @@ use unison::network::{
     CertSource, MessageType, NetworkError, ProtocolServer, channel::UnisonChannel,
 };
 
-use super::protocol::{ChannelMessage, ProcessLifecycleEvent, ProcessSnapshot};
+use super::protocol::{ProcessLifecycleEvent, ProcessSnapshot};
 use crate::capability::{RepoPresenceState, RunningRepo};
 
 /// repo control channel registry（key = `path_key`、 value = repo の live control channel）。
@@ -128,11 +128,8 @@ pub struct DaemonState {
     /// daemon-device channel handler がこれを subscribe して `devices.*` event (device 接続/切断/
     /// 操作入力) を `DeviceEvent` に変換し、 vp-app に push する。
     pub devices_event_bus: Option<Arc<crate::capability::eventbus::EventBus>>,
-    /// DeviceRegistry 🧲 registry 本体の参照 — "device" Unison channel (agent → daemon) の data plane。
-    ///
-    /// M2 / doc 26 §2: macOS menu bar agent (Swift `CoreMIDIWatcher`) が hot-plug を `ReportDevice`
-    /// で報告する。`device` channel handler がこの handle 越しに `report_device_*` を呼び、registry
-    /// 更新 + `devices.*` emit を行う (emit は daemon-device bridge 経由で vp-app に届く)。
+    /// DeviceRegistry 🧲 registry 本体の参照（daemon-control の `devices/*` と daemon-device の
+    /// 接続時 snapshot / feedback が使う）。
     #[cfg(feature = "midi")]
     pub devices: Option<Arc<RwLock<crate::devices::DeviceRegistry>>>,
     /// L0 portless B-4 (wire-unison): daemon 中央 wire store の参照 — "wire" Unison channel の data plane。
@@ -351,8 +348,8 @@ impl DaemonState {
 ///
 /// - `update` は `Some(new_for_test())`（`new()` は `gh auth token` を subprocess で叩く）。
 ///   network に出る handler（check / apply）や restart を `Some` のまま叩かないこと
-/// - devices（feature = "midi"）は registry を手で置く。`with_devices` は `attach_fleet_inputs`
-///   が実機 MIDI を開けるので使わない
+/// - devices（feature = "midi"）は registry を手で置く。`with_devices` は CoreMIDI 通知 thread と
+///   lnx-server への接続 task を立てるので使わない
 /// - DB 系（`vpdb` / `wiremsg_store` / `delegation_store`）は `None`
 #[cfg(test)]
 pub(crate) async fn build_test_daemon_state() -> Arc<DaemonState> {
@@ -941,12 +938,8 @@ pub(crate) async fn handle_daemon_control(
             crate::daemon::hub_client::request_hub_reconnect();
             Ok(serde_json::json!({ "ok": true }))
         }
-        // 艦隊スイッチ（MIDI hold switch）— VP が機材を握るか、他アプリへ譲るか。
-        //
-        // CoreMIDI の物理 port は単一 owner なので、daemon が握っている間は ladyland 等が
-        // 同じ機材を開けない。`enabled` 省略 = 現状の読み取りだけ（status）。
-        //
-        // ⚠️ registry（device 一覧）は OFF でも保つ。**握らなくなるだけで、見えなくならない**。
+        // 機材ごとの使用権（lnx-server が SSOT）。`set` 省略 = 現状の読み取りだけ。
+        // 物理 port の調停は lnx の lease が担い、VP 独自の全体スイッチは持たない。
         "devices/midi-use" => {
             #[cfg(feature = "midi")]
             {
@@ -983,28 +976,6 @@ pub(crate) async fn handle_daemon_control(
             {
                 let _ = payload;
                 Err("MIDI feature is unavailable".into())
-            }
-        }
-        "devices/midi" => {
-            #[cfg(feature = "midi")]
-            {
-                let Some(devices) = machine_devices.as_ref() else {
-                    return Err("devices/midi: DeviceRegistry 不在（daemon mode のみ）".to_string());
-                };
-                if let Some(enabled) = payload.get("enabled").and_then(|v| v.as_bool()) {
-                    devices.write().await.set_midi_enabled(enabled).await;
-                }
-                let reg = devices.read().await;
-                Ok(serde_json::json!({
-                    "enabled": reg.midi_enabled(),
-                    "devices": reg.device_count().await,
-                }))
-            }
-            #[cfg(not(feature = "midi"))]
-            {
-                let _ = payload;
-                // midi 抜きの build は最初から握っていない = 常に「譲っている」と等価。
-                Ok(serde_json::json!({ "enabled": false, "devices": 0, "feature": false }))
             }
         }
         // Startup, poll, and manual reload share the same cache refresh boundary.
@@ -1078,55 +1049,6 @@ pub(crate) async fn send_refusal(
     channel
         .send_error(request_id, method, &serde_json::json!({ "error": reason }))
         .await
-}
-
-/// device.report_device: agent (Swift menu bar) からの CoreMIDI hot-plug 報告を DeviceRegistry registry に反映する。
-///
-/// doc 26 §2 `ReportDevice` request。`state` = "connected" | "disconnected" で分岐し、
-/// `DeviceRegistry::report_device_*` が registry 更新 + `devices.*` emit を行う (emit は既存 daemon-device
-/// bridge 経由で vp-app に届く)。
-#[cfg(feature = "midi")]
-async fn handle_device_report(
-    devices: &Arc<RwLock<crate::devices::DeviceRegistry>>,
-    id: u64,
-    payload: serde_json::Value,
-) -> ChannelMessage {
-    let req: super::protocol::ReportDeviceRequest = match serde_json::from_value(payload) {
-        Ok(r) => r,
-        Err(e) => return ChannelMessage::err(id, format!("Invalid payload: {}", e)),
-    };
-
-    let b = devices.read().await;
-    match req.state.as_str() {
-        "connected" => {
-            b.report_device_connected(&req.port_name, req.has_input, req.has_output)
-                .await;
-        }
-        "disconnected" => {
-            b.report_device_disconnected(&req.port_name).await;
-        }
-        other => return ChannelMessage::err(id, format!("不明な device state: {}", other)),
-    }
-
-    ChannelMessage::ok(id, serde_json::json!({ "ok": true }))
-}
-
-/// ChannelMessage を UnisonChannel 経由で送信する（device channel）。
-///
-/// `ChannelMessage::Response` は Response、`ChannelMessage::Error` は Error frame（[`send_refusal`]）。
-async fn send_channel_response(
-    channel: &UnisonChannel,
-    method: &str,
-    response: ChannelMessage,
-) -> Result<(), NetworkError> {
-    match response {
-        ChannelMessage::Response { id, payload } => {
-            channel.send_response(id, method, &payload).await
-        }
-        ChannelMessage::Error { id, message } => send_refusal(channel, id, method, &message).await,
-        // Event やその他の型はそのまま送信
-        _ => Ok(()),
-    }
 }
 
 /// `list_all_lanes` の cross-project join を純粋化した共有関数。
@@ -2518,12 +2440,12 @@ pub(crate) async fn register_daemon_channels(server: &ProtocolServer, state: &Ar
                         let mut filtered =
                             crate::capability::eventbus::FilteredSubscription::new(sub);
 
-                        // M2 follow-up: subscribe の「後」に現 registry を device_connected として snapshot
-                        // 送信する。 これで vp-app は (再)接続直後に device 一覧を即得る (従来は次の hot-plug
-                        // まで空)。 順序が subscribe→snapshot なので delta の取りこぼしは無く、 snapshot と
-                        // delta が重複し得るが、 vp-app の apply_device_event は port_name で retain-then-push
-                        // = 冪等なので吸収される。 registry lock は collect で解放してから送る (send を跨いで
-                        // 保持しない)。
+                        // subscribe の「後」に現 registry を snapshot として送る（順序が subscribe→snapshot
+                        // なので delta の取りこぼしは無い。重複は受け手が冪等に吸収する）。中身は 2 種:
+                        // - lease 中の port ごとの `device_connected(held)` — vp-app はこれで ROTO の
+                        //   押しっぱなし解除（`vp:midi-unavailable`）を判断する
+                        // - `gears` — lnx 上の機材要約。sidebar の Devices badge の正本（全量置換）
+                        // registry lock は collect で解放してから送る (send を跨いで保持しない)。
                         #[cfg(feature = "midi")]
                         if let Some(devices) = devices.as_ref() {
                             let devices_arc = {
@@ -2537,7 +2459,7 @@ pub(crate) async fn register_daemon_channels(server: &ProtocolServer, state: &Ar
                                     .collect()
                             };
                             // ⚠️ hold 状態を**この snapshot にも載せる**。載せないと、GUI を開き直した
-                            // 直後だけ計器が空になり、次の hot-plug まで「掴んでいるか」が出ない
+                            // 直後に掴んでいない ROTO を「掴んでいる」と誤認したまま次の変化まで残る
                             // （delta 側にだけ足すと再接続の窓で必ず抜ける）。
                             let mut snapshot: Vec<serde_json::Value> = Vec::new();
                             for (port_name, has_input, has_output) in entries {
@@ -2552,6 +2474,10 @@ pub(crate) async fn register_daemon_channels(server: &ProtocolServer, state: &Ar
                                     "hold_reason": reason,
                                 }));
                             }
+                            // lnx 上の機材要約（sidebar の Devices badge）も接続時に 1 回送る。
+                            // delta（`devices.gears`）は変化時にしか出ないので、無いと次の変化まで badge が出ない。
+                            let gears = devices.read().await.gears().to_vec();
+                            snapshot.push(serde_json::json!({ "kind": "gears", "gears": gears }));
                             for payload in snapshot {
                                 if channel.send_event("event", &payload).await.is_err() {
                                     return Ok(()); // client 切断
@@ -2622,59 +2548,6 @@ pub(crate) async fn register_daemon_channels(server: &ProtocolServer, state: &Ar
 
     // Daemon-Usage Channel（engine usage meter — 5 エンジンのサブスク usage を vp-app へ）
     register_usage_channel(server, state.usage.clone()).await;
-
-    // =========================================================================
-    // Device Channel（agent → daemon: CoreMIDI hot-plug 報告、doc 26 §2 channel_id=2）
-    // =========================================================================
-    // request-dispatch 型 channel。macOS menu bar agent (Swift
-    // `CoreMIDIWatcher`) が `ReportDevice` を送り、DeviceRegistry registry を更新する。
-    // Model D (doc 25): hot-plug authority = agent。daemon は polling を回さない。
-    #[cfg(feature = "midi")]
-    if let Some(ref devices) = state.devices {
-        let devices = devices.clone();
-        server
-            .register_channel("device", {
-                move |_ctx, stream| {
-                    let devices = devices.clone();
-                    async move {
-                        let channel = UnisonChannel::new(stream);
-                        loop {
-                            let msg = match channel.recv().await {
-                                Ok(msg) => msg,
-                                Err(_) => break,
-                            };
-
-                            if msg.msg_type != MessageType::Request {
-                                continue;
-                            }
-
-                            let payload = msg.payload_as_value().unwrap_or_default();
-                            let method = msg.method.clone();
-                            let request_id = msg.id;
-
-                            let response = match method.as_str() {
-                                "report_device" => {
-                                    handle_device_report(&devices, request_id, payload).await
-                                }
-                                _ => ChannelMessage::err(
-                                    request_id,
-                                    format!("不明なメソッド: device.{}", method),
-                                ),
-                            };
-
-                            if send_channel_response(&channel, &method, response)
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(())
-                    }
-                }
-            })
-            .await;
-    }
 
     // =========================================================================
     // Registry Channel（稼働 repo の read-only 照会）
@@ -2849,7 +2722,7 @@ pub(crate) async fn register_daemon_channels(server: &ProtocolServer, state: &Ar
         let daemon_cap = daemon_cap.clone();
         // ACTIONS の cache は `run_daemon` の 30s poller と同一 Arc（`assemble` で plumb 済）。
         let creo_actions = state.creo_actions.clone();
-        // 艦隊スイッチ（`devices/midi`）の宛先。midi 無し build では常に None。
+        // `devices/midi-use` / `devices/midi-nanokontrol` の宛先。midi 無し build では常に None。
         #[cfg(feature = "midi")]
         let machine_devices: MidiDevices = state.devices.clone();
         #[cfg(not(feature = "midi"))]
@@ -3744,7 +3617,7 @@ mod tests {
 
     /// DeviceRegistry 🧲 は `MachineCapabilities.devices` の実体をそのまま共有する（feature = "midi"）。
     ///
-    /// `with_devices` は使わない — `attach_fleet_inputs` が実機 MIDI を開ける
+    /// `with_devices` は使わない — CoreMIDI 通知 thread と lnx-server への接続 task を立てる
     /// （`build_test_daemon_state` と同じ理由）。registry を手で置いて結線だけを見る。
     #[cfg(feature = "midi")]
     #[tokio::test]

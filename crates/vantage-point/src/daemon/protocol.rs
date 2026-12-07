@@ -1,64 +1,9 @@
 //! Daemon IPC プロトコルのメッセージ型定義
 //!
-//! daemon の live channel（daemon-repo / events / device 等）の
+//! daemon の live channel（daemon-repo / daemon-device 等）の
 //! リクエスト・レスポンス・イベント型を定義する。
 
 use serde::{Deserialize, Serialize};
-
-// =============================================================================
-// Unified Channel メッセージ
-// =============================================================================
-
-/// Unison Channel 通信用メッセージ型
-///
-/// Daemon ↔ Console、Process ↔ MCP の双方で使用する共通エンベロープ。
-/// 1つのチャネル上で Request/Response/Error/Event を多重化する。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum ChannelMessage {
-    /// クライアント → サーバーのリクエスト
-    #[serde(rename = "request")]
-    Request {
-        id: u64,
-        method: String,
-        payload: serde_json::Value,
-    },
-    /// サーバー → クライアントのレスポンス
-    #[serde(rename = "response")]
-    Response { id: u64, payload: serde_json::Value },
-    /// サーバー → クライアントのエラーレスポンス
-    #[serde(rename = "error")]
-    Error { id: u64, message: String },
-    /// サーバー → クライアントの一方向イベント（PTY出力など）
-    #[serde(rename = "event")]
-    Event {
-        method: String,
-        payload: serde_json::Value,
-    },
-}
-
-impl ChannelMessage {
-    /// 成功レスポンスを作成
-    pub fn ok(id: u64, payload: serde_json::Value) -> Self {
-        Self::Response { id, payload }
-    }
-
-    /// エラーレスポンスを作成
-    pub fn err(id: u64, message: impl Into<String>) -> Self {
-        Self::Error {
-            id,
-            message: message.into(),
-        }
-    }
-
-    /// イベントを作成
-    pub fn event(method: impl Into<String>, payload: serde_json::Value) -> Self {
-        Self::Event {
-            method: method.into(),
-            payload,
-        }
-    }
-}
 
 // =============================================================================
 // daemon-repo Channel (VP-154 PR-2)
@@ -111,9 +56,9 @@ pub enum ProcessLifecycleEvent {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DeviceEvent {
-    /// 物理 MIDI device が接続された (hot-plug discovery 検出)
+    /// lnx が VP に port を貸与した（または貸与中の port の hold 状態が変わった）
     DeviceConnected {
-        /// CoreMIDI port の displayName (registry HashMap key と同値)
+        /// 物理 port の displayName (registry HashMap key と同値)
         port_name: String,
         has_input: bool,
         has_output: bool,
@@ -124,13 +69,13 @@ pub enum DeviceEvent {
         /// 旧 daemon は field 不在 → `false`（= 掴んでいない扱い、安全側）。
         #[serde(default)]
         held: bool,
-        /// 掴んでいない理由（`"released"` = 譲渡中 / `"unsupported"` = 対応外 /
-        /// `"connecting"` = 仮想 port の接続待ち / `"idle"`）。
-        /// **user への説明が変わる**ので bool に潰さない（`DeviceRegistry::hold_state` 参照）。
+        /// 掴んでいない理由（`"unsupported"` = 対応外 / `"connecting"` = 仮想 port の接続待ち /
+        /// `"idle"` = lease 無し・停止中）。診断用（vp-app は `held` だけを読む）。
+        /// 原因が違うので bool に潰さない（`DeviceRegistry::hold_state` 参照）。
         #[serde(default)]
         hold_reason: String,
     },
-    /// 物理 MIDI device が切断された
+    /// port の貸与が外れた（切断 / lease 喪失）
     DeviceDisconnected {
         /// 切断された device の port name
         port_name: String,
@@ -149,6 +94,20 @@ pub enum DeviceEvent {
         /// `vp_midi_script::ScriptAction` の serde 値（`{ "type": "select_pin", ... }` 等）
         action: serde_json::Value,
     },
+    /// lnx 上の機材の要約（全量置換）。sidebar の Devices badge（`held/present`）の正本。
+    /// lnx 未接続は空配列。
+    Gears { gears: Vec<GearSummary> },
+}
+
+/// lnx 上の 1 機材の要約（[`DeviceEvent::Gears`] の要素）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GearSummary {
+    pub gear_id: String,
+    pub name: String,
+    /// lnx が接続を確認している
+    pub present: bool,
+    /// VP の session が active な lease を持っている
+    pub held: bool,
 }
 
 impl DeviceEvent {
@@ -192,29 +151,12 @@ impl DeviceEvent {
                 port_name: payload.get("port_name")?.as_str()?.to_string(),
                 action: payload.get("action")?.clone(),
             }),
+            "devices.gears" => Some(DeviceEvent::Gears {
+                gears: serde_json::from_value(payload.get("gears")?.clone()).ok()?,
+            }),
             _ => None,
         }
     }
-}
-
-/// M2 / doc 26 §2: `device` channel の `ReportDevice` request payload。
-///
-/// macOS menu bar agent (Swift `CoreMIDIWatcher`) が CoreMIDI hot-plug を daemon に報告する。
-/// daemon の `handle_device_report` が `state` で接続/切断を分岐し DeviceRegistry registry に反映する。
-/// wire は既定 JSON codec のため、 Swift 側は CodingKeys で snake_case にマップする。
-#[cfg(feature = "midi")]
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ReportDeviceRequest {
-    /// CoreMIDI port の displayName (registry HashMap key と同値)
-    pub port_name: String,
-    /// "connected" | "disconnected"
-    pub state: String,
-    /// input port (device → VP) が存在するか
-    #[serde(default)]
-    pub has_input: bool,
-    /// output port (VP → device) が存在するか
-    #[serde(default)]
-    pub has_output: bool,
 }
 
 /// doc 49 LE-19 フィードバック方向: webview の場の状態 → 機材への投影指示
@@ -222,15 +164,12 @@ pub struct ReportDeviceRequest {
 ///
 /// 送り手 = gallery webview の mapping registry（fleet.ts `computeFeedback`、consumer 供給）。
 /// 受け手 = DeviceRegistry `apply_feedback` が各 device の出力 profile に写す:
-/// knobs は互換用フィールド（ROTO へ出力しない）/ fader → X-Touch fader 1（pitch bend）/
-/// pads → LPD8 RGB（Scene slot の filled 状態）。
+/// fader → X-Touch fader 1（pitch bend）/ pads → LPD8 RGB（Scene slot の filled 状態）。
+/// 旧クライアントが送る `knobs` は未知 field として読み捨てる（ROTO へは出力しない）。
 /// 値は正規化 0.0–1.0。頻度は webview 側 throttle + Rust 側 watch（latest-wins）で抑制。
 #[cfg(feature = "midi")]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct FleetFeedback {
-    /// knob index（structure 順の member 対応）→ share。touch 保持中の knob は送り手が省く
-    #[serde(default)]
-    pub knobs: Vec<KnobFeedback>,
     /// 進行中 transition の t。None = transition 無し（fader は動かさない）
     #[serde(default)]
     pub fader: Option<f32>,
@@ -259,13 +198,6 @@ pub struct ScriptLaneRef {
 
 #[cfg(feature = "midi")]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct KnobFeedback {
-    pub index: u8,
-    pub value: f32,
-}
-
-#[cfg(feature = "midi")]
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PadFeedback {
     pub index: u8,
     pub filled: bool,
@@ -289,26 +221,6 @@ pub struct ProcessSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // M2 / doc 26 §2: Swift agent が送る snake_case JSON が ReportDeviceRequest に decode できる。
-    #[cfg(feature = "midi")]
-    #[test]
-    fn test_report_device_request_deserialize_from_wire() {
-        // 接続報告（agent が CodingKeys で snake_case 化して送る形）
-        let wire = r#"{"port_name":"X-Touch Compact","state":"connected","has_input":true,"has_output":true}"#;
-        let req: ReportDeviceRequest = serde_json::from_str(wire).unwrap();
-        assert_eq!(req.port_name, "X-Touch Compact");
-        assert_eq!(req.state, "connected");
-        assert!(req.has_input);
-        assert!(req.has_output);
-
-        // 切断報告は has_input/has_output 省略 → default false
-        let wire = r#"{"port_name":"ROTO","state":"disconnected"}"#;
-        let req: ReportDeviceRequest = serde_json::from_str(wire).unwrap();
-        assert_eq!(req.state, "disconnected");
-        assert!(!req.has_input);
-        assert!(!req.has_output);
-    }
 
     #[test]
     fn test_process_lifecycle_event_add_serialize() {
@@ -406,6 +318,29 @@ mod tests {
                 action: json!({"type": "select_pin", "slot": 1}),
             })
         );
+        // gears: lnx 上の機材要約を全量で運び、wire は kind = "gears"
+        let gears = DeviceEvent::from_capability_event(
+            "devices.gears",
+            &json!({"gears": [{"gear_id": "roto", "name": "ROTO-CONTROL", "present": true, "held": false}]}),
+        )
+        .expect("gears は変換される");
+        assert_eq!(
+            gears,
+            DeviceEvent::Gears {
+                gears: vec![GearSummary {
+                    gear_id: "roto".into(),
+                    name: "ROTO-CONTROL".into(),
+                    present: true,
+                    held: false,
+                }],
+            }
+        );
+        assert_eq!(serde_json::to_value(&gears).unwrap()["kind"], "gears");
+        // gears の形が崩れていたら None（bridge が skip）
+        assert_eq!(
+            DeviceEvent::from_capability_event("devices.gears", &json!({"gears": "x"})),
+            None
+        );
         // 未知 event_type → None
         assert_eq!(
             DeviceEvent::from_capability_event("other.event", &json!({})),
@@ -433,14 +368,14 @@ mod midi_color_tests {
         assert_eq!(serde_json::to_value(old).unwrap()["filled"], true);
 
         let fb: super::FleetFeedback = serde_json::from_str(
-            r#"{"knobs":[],"fader":null,"pads":[],"active_lane":"vp/lane/lead","currents":[{"path":"/vp","address":"vp/lane/lead"}]}"#,
+            r#"{"fader":null,"pads":[],"active_lane":"vp/lane/lead","currents":[{"path":"/vp","address":"vp/lane/lead"}]}"#,
         )
         .unwrap();
         assert_eq!(fb.active_lane.as_deref(), Some("vp/lane/lead"));
         assert_eq!(fb.currents.len(), 1);
         assert_eq!(fb.currents[0].address, "vp/lane/lead");
 
-        // 旧クライアント（active_lane / currents 欠落）も後方互換でデコード可能
+        // 旧クライアント（active_lane / currents 欠落、撤去済みの knobs 付き）も後方互換でデコード可能
         let legacy: super::FleetFeedback =
             serde_json::from_str(r#"{"knobs":[],"fader":null,"pads":[]}"#).unwrap();
         assert_eq!(legacy.active_lane, None);

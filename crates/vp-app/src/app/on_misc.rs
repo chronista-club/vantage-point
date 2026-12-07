@@ -229,8 +229,8 @@ pub(super) fn debug_log_chunk(
 
 pub(super) fn device_event(ui: &mut UiState, boot: &Boot, payload: serde_json::Value) {
     tracing::debug!("🧲 device event: {}", payload);
-    // Phase 2: device 一覧を registry 更新 → sidebar (Devices badge) + main area
-    // (DeviceRegistry pane の device list) の両方に push。
+    // lnx 上の機材要約（`gears`）が変わった時だけ sidebar (Devices badge) と
+    // Devices pane（mount 合図）に push する。port 単位の event はここでは一覧に関与しない。
     if crate::pane::apply_device_event(&mut ui.sidebar_state.devices, &payload) {
         push_sidebar_state(&boot.webview, &ui.sidebar_state);
         push_main::render_devices(&boot.webview, &ui.sidebar_state.devices);
@@ -402,9 +402,6 @@ pub(super) fn midi_use_command(
     boot.rt_handle.spawn(async move {
         let result: anyhow::Result<serde_json::Value> = async {
             let control = connection.control().await?;
-            if let Some(enabled) = payload.get("master_enabled").and_then(|v| v.as_bool()) {
-                control.midi_master(enabled).await?;
-            }
             control.midi_use(payload).await
         }
         .await;

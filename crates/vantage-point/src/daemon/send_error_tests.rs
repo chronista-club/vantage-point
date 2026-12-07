@@ -115,8 +115,6 @@ async fn unknown_methods_are_refused_with_reason_and_the_channel_keeps_serving()
             Some(("list", json!({}))),
         ),
         ("wire", "不明な wire channel method: no_such".into(), None),
-        #[cfg(feature = "midi")]
-        ("device", "不明なメソッド: device.no_such".into(), None),
     ];
     for (name, reason, follow_up) in cases {
         let channel = fx.channel(name).await;
@@ -162,13 +160,6 @@ async fn handler_errors_are_refused_with_reason() {
             "editor_set",
             json!({ "value": 1 }),
             "editor_set: id 必須",
-        ),
-        #[cfg(feature = "midi")]
-        (
-            "device",
-            "report_device",
-            json!({ "port_name": "x", "state": "weird" }),
-            "不明な device state: weird",
         ),
     ];
     for (name, method, payload, reason) in cases {

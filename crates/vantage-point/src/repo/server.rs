@@ -582,8 +582,8 @@ pub(crate) async fn shutdown_repo(state: &Arc<RepoState>) {
 ///
 /// - `/api/health` `/api/shutdown` — **意図的に鈍い外殻**（doc 45 §2）。health は
 ///   「他が壊れている時に動いてほしい」probe で、Unison 層が wedge した時に診断手段ごと
-///   失わないよう HTTP に置く。`.mise/tasks/app/swap`（Ruby）と `apple/VantagePointAgent`
-///   （Swift）という **VP 外の消費者**もいて、彼らに Unison client を持たせる理由がない。
+///   失わないよう HTTP に置く。`.mise/tasks/app/swap`（Ruby）という **VP 外の消費者**もいて、
+///   Unison client を持たせる理由がない。
 /// - `/api/update/*` — self-update（doc 45 §3 で「churn が低いので後回しでよい」と判断）。
 /// - `/link` — Editor Link の WebSocket（doc 86）。consumer がブラウザ（creo-ui site / vp-app の
 ///   webview）で Unison を話せないため HTTP 外殻に乗せる 2 つ目の例外。守りは `daemon::link::admit`
@@ -1748,8 +1748,8 @@ mod tests {
 
     /// doc 45 §2 で HTTP に残すと決めた 2 本が、撤去の巻き添えで消えていないこと。
     ///
-    /// health は「他が壊れている時に動いてほしい」probe（`.mise/tasks/app/swap` の Ruby と
-    /// `apple/VantagePointAgent` の Swift という **VP 外の消費者**も居る）、shutdown は
+    /// health は「他が壊れている時に動いてほしい」probe（`.mise/tasks/app/swap` の Ruby という
+    /// **VP 外の消費者**も居る）、shutdown は
     /// 緊急停止。両方同時に失うと診断手段と止める手段が同時に消える。
     #[tokio::test]
     async fn daemon_router_keeps_health_and_shutdown() {

@@ -5,7 +5,7 @@
  *   同じ `.vp-creo-zone` に並べる。offline は段ごと dim = creo 依存を名札付きで隔離。
  * - [`MachineStrip`] … **machine 帯**（最下、machine scope = daemon ⚙️ + hub + devices 🧲）。
  *   健康なら 1 行サマリだけ、click で詳細（stats / hub nodes / devices 入口）が展開。
- *   非健康 signal（offline / update あり / 機材譲渡中）はサマリ行にも出す —
+ *   非健康 signal（offline / update あり）はサマリ行にも出す —
  *   「畳んであるから気づけない」を作らない。
  *
  * `ActivitySnapshot`（Rust が 5s 周期で push）を消費する。旧 DaemonWidget
@@ -21,6 +21,7 @@ import type { EngineUsage } from "../generated/EngineUsage";
 import { sidebar } from "./store";
 import { sendIpc } from "./ipc";
 import { agentDisplayName, agentIcon } from "./lane";
+import { gearBadge } from "../../devices";
 import {
 	formatResetIn,
 	pctText,
@@ -92,19 +93,12 @@ export function useActivity() {
 	const signedIn = () => authState("hub") !== "none" || authState("creo") !== "none";
 
 
-	// Devices 🧲 — machine scope の物理 device。 device 一覧は main area の Devices pane が render、
-	// ここ (Daemon レベルの Devices) は pane を開く入口 + 接続 device 数 badge。
-	const devices = () => sidebar.devices ?? [];
+	// Devices 🧲 — machine scope の機材。中身は main area の Devices pane（lnx の機材設定）、
+	// ここ (Daemon レベルの Devices) は pane を開く入口 + 台数 badge。
+	// badge = lnx 上で present な機材のうち VP が lease 中の台数（held/present）。present 0 / lnx
+	// 未接続は null = 出さない。使用権の正本は lnx で、daemon の `gears` event が全量で届く。
 	const devicesActive = () => sidebar.active_component?.kind === "devices";
-	// 艦隊スイッチ（`vp midi off`）で機材を他アプリへ譲っているか。
-	//
-	// ⚠️ `/api/health` の `services` ではなく **device 一覧そのもの**から導く。sidebar は
-	// `services` を一切読んでいないので、そちらに出しても読み手ゼロになる。device 一覧は
-	// daemon-device channel で既にリアルタイムに来ているので、新しい配管が要らない。
-	const released = () => devices().some((d) => d.hold_reason === "released");
-	// VP が実際に掴んでいる台数。「7 台見えているが掴んでいるのは 2 台」を言い分ける
-	// （残りは parser 対応外 = 最初から他アプリと取り合っていない）。
-	const heldCount = () => devices().filter((d) => d.held).length;
+	const deviceBadge = () => gearBadge(sidebar.devices ?? []);
 
 	// in-app update: daemon の定期チェック (起動時 + 24h) が検知した新 release。
 	// update_available 時のみ Daemon widget 直下に「更新する」CTA を出す。latest_version は
@@ -131,10 +125,8 @@ export function useActivity() {
 		authState,
 		creoValid,
 		signedIn,
-		devices,
 		devicesActive,
-		released,
-		heldCount,
+		deviceBadge,
 		updateAvailable,
 		updateApplying,
 		latestVersion,
@@ -220,9 +212,6 @@ export function MachineStrip() {
 				{/* 非健康 signal は畳んでいても見える（サマリ行の右端に集約） */}
 				<Show when={v.showHub() && !v.hubConnected()}>
 					<span class="vp-machine-flag" title={v.hubLabel()}>hub!</span>
-				</Show>
-				<Show when={v.released()}>
-					<span class="vp-machine-flag" title="vp midi off で機材を他アプリへ譲っています">譲渡中</span>
 				</Show>
 				<Show when={v.online() && v.updateAvailable()}>
 					<span class="vp-machine-flag update" title={`v${v.latestVersion() ?? "?"} が利用可能`}>
@@ -355,21 +344,15 @@ export function MachineStrip() {
 						/>
 					</span>
 					<span class="vp-agent-title">{agentDisplayName("devices")}</span>
-					<Show when={v.released()}>
-						<span
-							class="vp-agent-badge released"
-							title="vp midi off で機材を他アプリへ譲っています（`vp midi on` で戻す）"
-						>
-							譲渡中
-						</span>
-					</Show>
-					<Show when={v.devices().length > 0}>
-						<span
-							class="vp-agent-badge"
-							title={`${v.heldCount()} 台を掴んでいます（見えている ${v.devices().length} 台のうち）`}
-						>
-							{v.heldCount()}/{v.devices().length}
-						</span>
+					<Show when={v.deviceBadge()}>
+						{(badge) => (
+							<span
+								class="vp-agent-badge"
+								title={`VP で使用中 ${badge().held} 台（lnx に接続中の ${badge().present} 台のうち）`}
+							>
+								{badge().held}/{badge().present}
+							</span>
+						)}
 					</Show>
 				</div>
 			</div>

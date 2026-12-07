@@ -5,7 +5,7 @@ const a = {path:'/a',address:'a/root'};
 const b = {path:'/b',address:'b/sub'};
 
 it('only the MIDI target sends feedback and the pins own all eight pad LEDs', () => {
-  const gallery = {knobs:[{index:0,value:0.5}],fader:null,pads:[{index:0,filled:true},{index:4,filled:false}]};
+  const gallery = {fader:null,pads:[{index:0,filled:true},{index:4,filled:false}]};
   const pads = [{index:0,filled:true,color:[1,2,3]}];
   expect(pins.navigationFeedback(gallery,{enabled:false,pads})).toBeNull();
   // Scene slot の点灯（gallery の pads）は残さない — pad 1〜8 は全部ピン
@@ -16,17 +16,17 @@ it('only the MIDI target sends feedback and the pins own all eight pad LEDs', ()
 });
 
 it('carries the Editor state, even before the pins are ready (the Editor LEDs must not wait for pins)', () => {
-  const gallery = {knobs:[],fader:null,pads:[{index:0,filled:true}]};
+  const gallery = {fader:null,pads:[{index:0,filled:true}]};
   const pads = [{index:0,filled:true,color:[1,2,3]}];
   const editor = {open:true,section:'THEME',bank_index:1,bank_count:2,has_prev_bank:false,has_next_bank:true};
   expect(pins.navigationFeedback(gallery,{enabled:true,pads,active_lane:'a/root',currents:[a]},editor)).toEqual({
     ...gallery,pads,active_lane:'a/root',currents:[a],editor,
   });
   // ピン未準備（enabled=false）でも Editor が載っていれば送る。送るのは Editor と sidebar が配った lane 状態だけ —
-  // pad は空（LPD8 を触らない）、gallery の fader / knob も載せない（ピンの準備を待つ従来の扱いのまま）
-  const galleryWithFader = {knobs:[{index:0,value:0.5}],fader:0.3,pads:[{index:0,filled:true}]};
+  // pad は空（LPD8 を触らない）、gallery の fader も載せない（ピンの準備を待つ従来の扱いのまま）
+  const galleryWithFader = {fader:0.3,pads:[{index:0,filled:true}]};
   expect(pins.navigationFeedback(galleryWithFader,{enabled:false,pads,active_lane:'a/root',currents:[a]},editor)).toEqual({
-    knobs:[],fader:null,pads:[],active_lane:'a/root',currents:[a],editor,
+    fader:null,pads:[],active_lane:'a/root',currents:[a],editor,
   });
   // sidebar がまだ一度も配っていない既定値（active_lane 無し）では送らない — 送ると daemon の lane 状態を空で上書きして
   // S1〜S8 の LED と state.lanes が一瞬消える
