@@ -117,13 +117,14 @@ pub(crate) fn deliver_paste(main_view: &WebView, text: &str) {
     );
 }
 
-/// 計器盤 pane に MIDI device 一覧を render する（daemon-device bridge の出口）。
+/// Devices pane に lnx 上の機材要約を渡す（daemon-device bridge の出口。pane 側は受け取りを
+/// `mountMidiUse` の mount 合図として使う）。
 ///
 /// 差分ではなく**全量の置き換え**（level 駆動）なので、途中の 1 通を落としても次の 1 通で
 /// 正しい状態に戻る。`AppEvent::DeviceEvent` と webview 誕生時の replay の両方から呼ぶ。
 pub(crate) fn render_devices(main_view: &WebView, devices: &[crate::pane::DeviceSnapshot]) {
     // 1 件でも黙って消えると「device が 1 つ足りない」だけが残って原因が辿れない。
-    // 実路では起きない（`DeviceSnapshot` は平たい 3 field）が、**黙って落とさない**のが
+    // 実路では起きない（`DeviceSnapshot` は平たい 4 field）が、**黙って落とさない**のが
     // この経路の主題なので、省いたことは必ず言う。
     let devices = devices
         .iter()

@@ -82,8 +82,7 @@ impl Service {
                     if let Some(registry) = registry.upgrade() {
                         let state = registry.read().await;
                         released.store(
-                            !state.midi_enabled()
-                                && state.midi_client.is_none()
+                            state.midi_client.is_none()
                                 && state.midi_access.read().unwrap().owned.is_empty(),
                             Ordering::SeqCst,
                         );
@@ -151,7 +150,7 @@ fn registry() -> Arc<RwLock<DeviceRegistry>> {
 }
 
 #[tokio::test]
-async fn daemon_shutdown_closes_midistage_session() {
+async fn daemon_shutdown_closes_lnx_session() {
     let registry = registry();
     let service = Service::start(Arc::downgrade(&registry), false).await;
     let (client, _) = Client::connect(
@@ -228,7 +227,17 @@ async fn shutdown_without_service_stops_retries() {
     tokio::time::timeout(Duration::from_secs(1), task.shutdown())
         .await
         .unwrap();
-    assert!(!registry.read().await.midi_enabled());
+    assert!(
+        registry
+            .read()
+            .await
+            .midi_access
+            .read()
+            .unwrap()
+            .owned
+            .is_empty(),
+        "終了後は lease 由来の許可表が空（遅れた登録で port を開き直さない）"
+    );
     assert!(registry.read().await.midi_client.is_none());
 }
 
@@ -333,7 +342,17 @@ async fn unresponsive_task_is_aborted_and_joined_within_shutdown_budget() {
         dropped.load(Ordering::SeqCst),
         "abort must be joined before returning"
     );
-    assert!(!registry.read().await.midi_enabled());
+    assert!(
+        registry
+            .read()
+            .await
+            .midi_access
+            .read()
+            .unwrap()
+            .owned
+            .is_empty(),
+        "終了後は lease 由来の許可表が空（遅れた登録で port を開き直さない）"
+    );
 }
 
 #[test]

@@ -1,13 +1,14 @@
 # 機材ごとの MIDI 使用権
 
-VP の常駐 MIDI I/O は midistage の protocol / profiles / Rust SDK を利用する。
-物理ポートの所有は midistaged が行い、VP は現在の lease 専用の仮想ポートだけを開く。
+VP の常駐 MIDI I/O は lnx（midistage の後継。#1301 で切り替え）の protocol / profiles / Rust SDK を利用する。
+物理ポートの所有は lnx-server が行い、VP は現在の lease 専用の仮想ポートだけを開く。
+**使用権の正本は lnx だけ**。VP 独自の全体スイッチ・OS の生ポート列挙・Swift agent の報告は 2026-12-07 に撤去した（下の Status log）。
 設定・所有権・送信の正本は midistage repository の `schemas/midistage.kdl` と `docs/design/03-runtime-service.md`。
 
 ## 使用操作
 
-Devices 面で「MIDI を有効にする」を押し、対応機材の「使用」を切り替える。
-通常表示は Midistage の機材単位の一覧に統一する。OS の生ポート名と IN/OUT は「接続ポート詳細」に畳み、そこに旧直接接続の使用状態を重ねない。
+Devices 面で対応機材の「使用」を切り替える。表示は lnx の機材単位の一覧だけで、OS の生ポート一覧は持たない。
+sidebar の Devices 行の badge は `held/present`（lnx に接続中の機材のうち VP が lease 中の台数）。present が 0 台、または lnx 未接続なら出さない。
 別アプリの担当なら切り替え確認が出る。確認した revision を送り、確認後の所有者変更を上書きしない。
 現在の VP の操作対象は ROTO / LPD8 / X-Touch / nanoKONTROL2。nanoKONTROL2 は標準 CC モード（ch1）の入力を扱い、ノブ・フェーダーは pane 比率、S1〜S8 は ROTO と同じサイドバーのピン #1〜#8 の Lane 選択に対応する。S は押した瞬間に一度だけ選択し、未登録・不在の Lane は何もせず、Scene 操作には流さない。M/R・transport ボタンと nano の LED フィードバックは未対応。対応していない操作面は一覧に残して切り替えを無効にする。
 nanoKONTROL2 の TRACK ◀／▶（標準 CC58／59）は CURRENTs 順の前／次の Lane を選ぶ。畳まれた repo の Lane も対象で、選択時に repo を開く。先頭・末尾では停止し、選択中の Lane が一覧にない場合は ▶ で先頭、◀ で末尾を選ぶ。一押し一移動で、S1〜S8 のピン割当は変えない。
@@ -15,14 +16,12 @@ CLI は同じ daemon-control の窓口を使う。
 
 ```sh
 vp midi devices
-vp midi on
 vp midi use roto on --revision 3 --takeover
 vp midi use roto off --revision 4
-vp midi off
 ```
 
 revision は `vp midi devices` の最新応答から取得する。`--takeover` は他アプリからの変更を明示的に承認するときだけ付ける。
-全体 OFF は保存済みの機材割り当てを保持し、`vp-monitor` として状態だけを読む。全体 ON で `vp` の担当を再開する。
+VP は常に `client_id = "vp"` / `native_midi = true` で lnx に繋ぐ（旧「全体 OFF = `vp-monitor` で読むだけ」は撤去）。
 サービスが接続できないときは I/O を停止し、物理ポートへフォールバックしない。
 
 ## 解放順序
@@ -31,10 +30,10 @@ revision は `vp midi devices` の最新応答から取得する。`--takeover` 
 別機材の listener とアプリ固有の lane / scene 割り当ては保持する。
 service は物理送信 completion と後始末が終わるまで次の lease を与えない。
 
-`devices/midi-use` の状態応答は `connected` / `enabled` / `snapshot` と、サービス状態を示す nullable な `error` を持つ。この `error` は RPC 失敗ではない。GUI はこの method の状態応答に限ってデータとして受け取る。通常の RPC 失敗（revision 不一致など）は Error frame で届き、エラーとして扱う（Error frame 移行前の daemon は `{"error": ...}` だけの成功応答で返すので、GUI はそれもエラーとして扱う。doc 27 §3.4.7）。
+`devices/midi-use` の状態応答は `connected` / `snapshot` と、サービス状態を示す nullable な `error` を持つ。この `error` は RPC 失敗ではない。GUI はこの method の状態応答に限ってデータとして受け取る。通常の RPC 失敗（revision 不一致など）は Error frame で届き、エラーとして扱う（Error frame 移行前の daemon は `{"error": ...}` だけの成功応答で返すので、GUI はそれもエラーとして扱う。doc 27 §3.4.7）。
 
-新窓口 `devices/midi-use` は既存 `devices/midi` と同様、人の GUI/CLI 操作用であり MCP discovery には公開しない。
-既存の前景実機診断コマンド（`vp midi roto demo` など）はこの常駐経路の移行対象外。共有サービス稼働中に直接実行しない。
+`devices/midi-use` は人の GUI/CLI 操作用であり MCP discovery には公開しない。
+物理ポートを直接開く前景診断コマンド（旧 `vp midi roto demo` など）は 2026-12-07 に撤去した。
 
 ## 検証境界
 
@@ -93,6 +92,22 @@ active な自 session の `native_ports` から registry のポート情報も�
 消えたポートは登録から外し、新しいポートは入力監視を開始する。同じ snapshot は二重接続しない。
 旧 lease の接続を abort/join してから新接続を許可する順序と、MIDI OFF の取得禁止は維持する。
 Swift agent の報告や定期的な物理ポート列挙を、後付け機材の入力開始の必須条件にしない。
+
+### 2026-12-07 — lnx 一本化（全体スイッチ・生ポート列挙・Swift agent の撤去）
+
+action `mem_1ChnDmHuqsCuaud9ZHaie9`。Devices に出ていた「譲渡中」は VP 独自の全体スイッチ
+（`midi-switch.json`）由来で、lnx の lease と二重の使用権になっていた。badge の `1/13` は
+起動時に OS の全 CoreMIDI port（lnx の仮想 port 以外の生 port すべて）を registry に流し込んでいたため。
+
+- 撤去: `vp midi off|on|status` / `devices/midi` RPC / Devices の全体 ON/OFF ボタン / 「譲渡中」表示 /
+  起動時の生 port 列挙（`attach_fleet_inputs`）/ 呼ばれていない 2 秒 polling / Swift agent（`apple/`）と
+  `device` channel / 物理 port を直接開く旧 CLI（`src/midi.rs` / `commands/roto_control.rs`）
+- registry の登録元は lnx の snapshot（`apply_midi_snapshot`）だけ。daemon は `devices.gears`
+  （lnx 上の機材の present / VP が lease 中か）を配り、sidebar の badge はそこから `held/present` を数える
+- daemon 終了時の解放（`release_fleet`）は許可表（`MidiAccess`）を空にしてから listener / output を畳む。
+  遅れて届いた登録は lease 無しとして弾かれる
+- ROTO の lease 喪失・切断時の `vp:midi-unavailable`（押しっぱなし解除）は port 単位の
+  `device_connected(held=false)` / `device_disconnected` のまま変えていない
 
 再現テストは空 registry への初回接続、同じ snapshot の再送、切断と再接続、他 session の
 lease、サービス切断を扱う。修正前は初回接続で登録数が 0 のまま失敗し、修正後は通過した。

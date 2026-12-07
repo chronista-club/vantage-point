@@ -190,9 +190,9 @@ mod fleet_dispatch_js_tests {
     #[test]
     fn feedback_payload_extracts_only_fleet_tag() {
         use super::fleet_feedback_payload;
-        let body = r#"{"t":"fleet:feedback","feedback":{"knobs":[{"index":0,"value":0.5}],"fader":null,"pads":[]}}"#;
+        let body = r#"{"t":"fleet:feedback","feedback":{"fader":0.5,"pads":[]}}"#;
         let fb = fleet_feedback_payload(body).expect("fleet:feedback は抽出される");
-        assert_eq!(fb["knobs"][0]["value"], 0.5);
+        assert_eq!(fb["fader"], 0.5);
         // 他 tag / 非 JSON は None（通常の ipc dispatch へ）
         assert_eq!(
             fleet_feedback_payload(r#"{"t":"term:write","d":"x"}"#),

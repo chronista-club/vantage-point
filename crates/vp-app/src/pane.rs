@@ -334,8 +334,8 @@ pub struct SidebarState {
     /// icon visibility のみ用途。 actual peek 値は後続 PR で backend API 経由で populate。
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub lane_inboxes: std::collections::HashMap<String, MessageState>,
-    /// DeviceRegistry 🧲 接続中 device 一覧 (`devices.device_connected` / `disconnected` で更新)。
-    /// JS 側は DeviceRegistry pane に device list を render する。 disk persist 不要 (起動時 0)。
+    /// lnx 上の機材要約（daemon の `gears` event で全量置換）。sidebar の Devices badge が読む。
+    /// disk persist 不要 (起動時 0)。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<DeviceSnapshot>,
     /// engine usage meter（spec mem_1ChMLKCMUvC73JHTLjG3xg）: daemon "daemon-usage" の最新 snapshot。
@@ -388,104 +388,42 @@ pub struct ActiveComponent {
     pub kind: String,
 }
 
-/// DeviceRegistry 🧲 接続中 device の snapshot (sidebar webview に渡す)。
-/// `devices.device_connected` / `disconnected` event で `apply_device_event` が更新する。
+/// lnx 上の 1 機材の要約（sidebar の Devices badge と Devices pane の mount 合図に使う）。
+///
+/// 正本は daemon の `DeviceEvent::Gears`（lnx-server の snapshot から daemon が畳んだ値）。
+/// vp-app は全量置換で受けるだけで、OS の CoreMIDI port は扱わない。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct DeviceSnapshot {
-    /// CoreMIDI port の displayName (registry の一意キー)
-    pub port_name: String,
-    pub has_input: bool,
-    pub has_output: bool,
-    /// VP が今この port を**掴んでいるか**（艦隊スイッチ / parser 対応 / ROTO 常駐の合成）。
-    /// 旧 daemon は field 不在 → false（安全側 = 掴んでいない扱い）。
-    #[serde(default)]
+    pub gear_id: String,
+    pub name: String,
+    /// lnx が接続を確認している
+    pub present: bool,
+    /// VP の session が active な lease を持っている
     pub held: bool,
-    /// 掴んでいない理由。`"released"`（`vp midi off` で譲渡中）/ `"unsupported"`（VP に parser が
-    /// 無い = 最初から取り合っていない）/ `"idle"`。
-    ///
-    /// ⚠️ **bool に潰さない** — 「VP が邪魔している」と「元々関与していない」は user の次の
-    /// 一手が正反対になる（前者は `vp midi on`、後者は何もしなくていい）。
-    #[serde(default)]
-    pub hold_reason: String,
-    /// 最後にこの機材が**触られた**時刻（ISO 8601、秒精度）。`None` = 観測していない。
-    ///
-    /// ⚠️ **掴んでいない間は原理的に分からない**（listener が無い = 入力が届かない）。
-    /// 譲渡中に「触られていない」と表示すると嘘になるので、`held == false` の間は
-    /// 更新されないまま古い値が残る — 描画側はそれを「—（見ていない）」として扱う。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_input_at: Option<String>,
 }
 
-/// device event payload (wire `DeviceEvent` の生 JSON、 tag="kind") を device 一覧に適用する
+/// device event payload (wire `DeviceEvent` の生 JSON、 tag="kind") を機材一覧に適用する
 /// 純粋計算。 変更があれば true (= caller が push_sidebar_state する)。
 ///
-/// - `device_connected`: 同名 port を置換して追加 (重複させず has_input/output を最新化)
-/// - `device_disconnected`: 同名 port を削除 (対象 port 不在は変更なしで false)
-/// - それ以外 (`control_event` 等) / port_name 欠落: 無視 (false)
+/// - `gears`: lnx 上の機材要約で**全量置換**（同値なら false）
+/// - それ以外（port 単位の `device_connected` / `control_event` 等）: 一覧には関与しない (false)。
+///   port 単位の event は `editor_bridge::fleet_dispatch_js` が別に扱う（`vp:midi-unavailable` 等）
 pub fn apply_device_event(devices: &mut Vec<DeviceSnapshot>, payload: &serde_json::Value) -> bool {
-    match payload.get("kind").and_then(|v| v.as_str()) {
-        Some("device_connected") => {
-            let Some(port_name) = payload.get("port_name").and_then(|v| v.as_str()) else {
-                return false;
-            };
-            // ⚠️ 置換の前に「触られた時刻」を拾っておく。retain-then-push は snapshot 全体を
-            // 作り直すので、持ち越さないと **hold 状態が変わるたびに操作履歴が消える**
-            // （スイッチを 1 回叩くだけで全機材の「最後に触った」が飛ぶ）。
-            let carried = devices
-                .iter()
-                .find(|d| d.port_name == port_name)
-                .and_then(|d| d.last_input_at.clone());
-            devices.retain(|d| d.port_name != port_name);
-            devices.push(DeviceSnapshot {
-                port_name: port_name.to_string(),
-                has_input: payload
-                    .get("has_input")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
-                has_output: payload
-                    .get("has_output")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
-                held: payload
-                    .get("held")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
-                hold_reason: payload
-                    .get("hold_reason")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                last_input_at: carried,
-            });
-            true
-        }
-        // 機材が触られた（knob / pad / fader）。**秒精度で刻み、同じ秒なら push しない** —
-        // ROTO の knob は連続 CC なので、素通しすると 1 操作で数十回 SidebarState を撃つ。
-        Some("control_event") => {
-            let Some(port_name) = payload.get("port_name").and_then(|v| v.as_str()) else {
-                return false;
-            };
-            let now = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
-            let Some(dev) = devices.iter_mut().find(|d| d.port_name == port_name) else {
-                return false;
-            };
-            if dev.last_input_at.as_deref() == Some(now.as_str()) {
-                return false; // 同じ秒 = 既に出ている情報。撃たない
-            }
-            dev.last_input_at = Some(now);
-            true
-        }
-        Some("device_disconnected") => {
-            let Some(port_name) = payload.get("port_name").and_then(|v| v.as_str()) else {
-                return false;
-            };
-            let before = devices.len();
-            devices.retain(|d| d.port_name != port_name);
-            devices.len() != before
-        }
-        _ => false,
+    if payload.get("kind").and_then(|v| v.as_str()) != Some("gears") {
+        return false;
     }
+    let Some(next) = payload
+        .get("gears")
+        .and_then(|v| serde_json::from_value::<Vec<DeviceSnapshot>>(v.clone()).ok())
+    else {
+        return false;
+    };
+    if *devices == next {
+        return false;
+    }
+    *devices = next;
+    true
 }
 
 #[cfg(test)]
@@ -577,93 +515,39 @@ mod tests {
     }
 
     #[test]
-    fn apply_device_event_connect_disconnect() {
+    fn apply_device_event_replaces_gears_and_ignores_port_events() {
         use serde_json::json;
         let mut devs: Vec<DeviceSnapshot> = Vec::new();
-        // connect → 追加
-        assert!(apply_device_event(
+        let gears = json!({"kind":"gears","gears":[
+            {"gear_id":"roto","name":"ROTO-CONTROL","present":true,"held":true},
+            {"gear_id":"lpd8","name":"LPD8","present":true,"held":false}
+        ]});
+        assert!(apply_device_event(&mut devs, &gears));
+        assert_eq!(devs.len(), 2);
+        assert_eq!(devs[0].gear_id, "roto");
+        assert!(devs[0].held && !devs[1].held);
+        // 同値の再配信（daemon-device 再接続時の snapshot 等）は push しない
+        assert!(!apply_device_event(&mut devs, &gears));
+        // port 単位の event は一覧に関与しない（ノブ操作で SidebarState を撃たない）
+        for port_event in [
+            json!({"kind":"device_connected","port_name":"Roto-Control","has_input":true,"held":false}),
+            json!({"kind":"device_disconnected","port_name":"Roto-Control"}),
+            json!({"kind":"control_event","port_name":"Roto-Control","event":{}}),
+        ] {
+            assert!(!apply_device_event(&mut devs, &port_event), "{port_event}");
+        }
+        assert_eq!(devs.len(), 2);
+        // 形の崩れた gears は無視（一覧を壊さない）
+        assert!(!apply_device_event(
             &mut devs,
-            &json!({"kind":"device_connected","port_name":"ROTO","has_input":true,"has_output":true})
-        ));
-        assert_eq!(devs.len(), 1);
-        assert_eq!(devs[0].port_name, "ROTO");
-        // 同名 connect → 重複させず置換 (has_output が更新される)
-        assert!(apply_device_event(
-            &mut devs,
-            &json!({"kind":"device_connected","port_name":"ROTO","has_input":true,"has_output":false})
-        ));
-        assert_eq!(devs.len(), 1);
-        assert!(!devs[0].has_output);
-        // 別 device → 追加
-        assert!(apply_device_event(
-            &mut devs,
-            &json!({"kind":"device_connected","port_name":"LPD8","has_input":true,"has_output":false})
+            &json!({"kind":"gears","gears":"x"})
         ));
         assert_eq!(devs.len(), 2);
-        // disconnect → 削除
+        // lnx 喪失 = 空で全量置換 → badge が消える
         assert!(apply_device_event(
             &mut devs,
-            &json!({"kind":"device_disconnected","port_name":"ROTO"})
+            &json!({"kind":"gears","gears":[]})
         ));
-        assert_eq!(devs.len(), 1);
-        assert_eq!(devs[0].port_name, "LPD8");
-        // 不在 disconnect → 変更なし (false)
-        assert!(!apply_device_event(
-            &mut devs,
-            &json!({"kind":"device_disconnected","port_name":"NOPE"})
-        ));
-        // control_event → 「最後に触られた」を刻む（旧: 無視）。
-        assert!(apply_device_event(
-            &mut devs,
-            &json!({"kind":"control_event","port_name":"LPD8","event":{}})
-        ));
-        assert!(devs[0].last_input_at.is_some(), "触られた時刻が入る");
-        // ⚠️ **同じ秒では撃たない**。ROTO の knob は連続 CC なので、素通しすると
-        // 1 操作で SidebarState を数十回 push することになる。
-        assert!(
-            !apply_device_event(
-                &mut devs,
-                &json!({"kind":"control_event","port_name":"LPD8","event":{}})
-            ),
-            "同一秒の再入力は変化として扱わない"
-        );
-        // 未知 port の control_event は無視（一覧に居ないものは刻めない）
-        assert!(!apply_device_event(
-            &mut devs,
-            &json!({"kind":"control_event","port_name":"NOPE","event":{}})
-        ));
-        // port_name 欠落 → 無視 (false)
-        assert!(!apply_device_event(
-            &mut devs,
-            &json!({"kind":"device_connected"})
-        ));
-    }
-
-    /// ⚠️ **hold 状態の更新で「最後に触られた」を消さない**。
-    /// `device_connected` は retain-then-push で entry を作り直すので、持ち越しを忘れると
-    /// スイッチを 1 回叩くだけで全機材の操作履歴が飛ぶ。
-    #[test]
-    fn hold_state_update_keeps_last_input() {
-        use serde_json::json;
-        let mut devs = vec![];
-        assert!(apply_device_event(
-            &mut devs,
-            &json!({"kind":"device_connected","port_name":"LPD8","has_input":true,"has_output":true,"held":true,"hold_reason":"listener"})
-        ));
-        assert!(apply_device_event(
-            &mut devs,
-            &json!({"kind":"control_event","port_name":"LPD8","event":{}})
-        ));
-        let touched = devs[0].last_input_at.clone();
-        assert!(touched.is_some());
-
-        // `vp midi off` → hold 状態だけが変わる再配信
-        assert!(apply_device_event(
-            &mut devs,
-            &json!({"kind":"device_connected","port_name":"LPD8","has_input":true,"has_output":true,"held":false,"hold_reason":"released"})
-        ));
-        assert_eq!(devs[0].hold_reason, "released");
-        assert!(!devs[0].held);
-        assert_eq!(devs[0].last_input_at, touched, "操作履歴は持ち越す");
+        assert!(devs.is_empty());
     }
 }

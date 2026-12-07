@@ -611,25 +611,9 @@ body.rsb-open #edge-rail{display:none !important;}
   box-shadow:0 0 10px color-mix(in srgb, var(--color-brand-primary,#3b82f6) 55%, transparent);}
 @keyframes board-badge-pulse{50%{opacity:.35;}}
 @media (prefers-reduced-motion:reduce){#board-handle.has-badge #board-handle-badge{animation:none;}}
-/* Devices 🧲 pane: device 一覧の行。名前と IN/OUT バッジが素の連結で「Roto-ControlIN · OUT」に
-   見えていた（2026-07-23 実機）— gap + バッジの弱色化で読めるように。 */
+/* Devices 🧲 pane: 中身は lnx の機材設定（midi-use.ts が mount し、自前の style を持つ）。 */
 .device-list{display:flex;flex-direction:column;gap:2px;padding:10px 16px;}
-.devices-device{display:flex;align-items:baseline;gap:10px;}
-.devices-device-io{color:var(--color-text-tertiary,#8a8fa3);font-size:.78em;letter-spacing:.06em;}
-/* 計器: 掴んでいるか（● 掴んでいる / ◌ 譲渡中 / ○ 対応外）と、最後に触られた時刻。
-   name を伸ばして状態は右寄せにする — 一覧を縦に走査したとき dot が縦一列に揃う。 */
-.devices-device-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-.devices-device-hold{flex:0 0 auto;display:inline-flex;align-items:baseline;gap:4px;
-  font-size:.78em;color:var(--color-text-tertiary,#8a8fa3);}
-.devices-device-dot{font-size:.9em;line-height:1;}
-.devices-device-touch{flex:0 0 auto;min-width:5.5em;text-align:right;
-  font-size:.78em;color:var(--color-text-tertiary,#8a8fa3);font-variant-numeric:tabular-nums;}
-/* 掴んでいる = 生きている色。譲渡中は「user が意図してそうした」ので警告色にはしない
-   （壊れていない — 貸しているだけ）。対応外は最も静かに置く。 */
-.devices-device[data-hold="held"] .devices-device-hold{color:var(--lg-cyan-dim,#1C6C7C);}
-.devices-device[data-hold="released"] .devices-device-hold{color:var(--sb-conn-auto,#FFF76B);}
-.devices-device[data-hold="unsupported"] .devices-device-hold{opacity:.55;}
-.devices-empty{color:var(--color-text-tertiary,#8a8fa3);padding:10px 16px;margin:0;}
+.device-list:empty{display:none;}
 /* board markdown render 領域 (PR-ε-3 で mcp__show 経由 markdown が流れ込む rendering target)。
    font zero-start (2026-07-11): 旧 Mizolet/みぞれ 直指定を principal token に置換 (2 書体統一)。 */
 /* ink stage（doc 52 §3）: #board-content を充填 + overlay / palette の位置決め基準。 */
@@ -944,9 +928,7 @@ body.rsb-open #edge-rail{display:none !important;}
       </div>
     </div>
     <div class="pane-body">
-      <div class="device-list" id="device-list">
-        <p class="devices-empty">No devices connected</p>
-      </div>
+      <div class="device-list" id="device-list"></div>
     </div>
   </div>
   <!-- VP-140: 旧 active class を削除 (Frame Engine の empty Scene が opacity 制御するため)。 -->

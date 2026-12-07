@@ -18,10 +18,10 @@ export function navigationFeedback(gallery: FleetFeedback, navigation: Navigatio
   if (navigation.enabled) return { ...gallery, pads: [...navigation.pads], ...lanes, ...(editor ? { editor: { ...editor } } : {}) };
   // ピン未準備の間も、Editor の状態（nk2 の CYCLE / ◀◀ / ▶▶ の LED）だけは先に流す。呼ぶ側は MIDI target の window
   // でだけ editor を渡す。送るのは Editor と sidebar が配った lane 状態だけで、pads は空（daemon は空の pads で LPD8 を
-  // 触らない）、gallery の fader / knob は載せない。sidebar がまだ一度も配っていない（active_lane が undefined の
+  // 触らない）、gallery の fader は載せない。sidebar がまだ一度も配っていない（active_lane が undefined の
   // 既定値）間は送らない — 送ると daemon の lane 状態を空で上書きし、S1〜S8 の LED と state.lanes が一瞬消える
   if (!editor || navigation.active_lane === undefined) return null;
-  return { knobs: [], fader: null, pads: [], ...lanes, editor: { ...editor } };
+  return { fader: null, pads: [], ...lanes, editor: { ...editor } };
 }
 
 /** LPD8 の pad 1〜8（内部 index 0〜7）がそのままピン #1〜#8。 */

@@ -122,24 +122,22 @@ pub async fn health_handler(State(state): State<Arc<DaemonState>>) -> Json<Healt
         let mut map = std::collections::HashMap::new();
         #[cfg(feature = "midi")]
         if let Some(devices) = state.devices.as_ref() {
+            // 使用権の SSOT は lnx-server。ここは VP 側から見た投影だけを返す:
+            // devices = lnx が VP に貸与中の port 数 / gears_* = lnx 上の機材（sidebar badge と同じ数え方）
             let b = devices.read().await;
-            let count = b.device_count().await;
-            let discovering = b.is_discovering();
-            // 艦隊スイッチ: OFF は「device が居ない」ではなく「**握っていない**」。
-            // 一覧は保つので count は落とさず、status で区別する（他アプリへ譲っている状態）。
-            let enabled = b.midi_enabled();
+            let ports = b.devices().read().await.len();
+            let present = b.gears().iter().filter(|g| g.present).count();
+            let held = b.gears().iter().filter(|g| g.present && g.held).count();
+            let lnx_connected = b.midi_client.is_some();
             map.insert(
                 "devices".to_string(),
                 ServiceStatus {
-                    status: match (enabled, count > 0) {
-                        (false, _) => "released",
-                        (true, true) => "active",
-                        (true, false) => "idle",
-                    },
+                    status: if held > 0 { "active" } else { "idle" },
                     detail: Some(serde_json::json!({
-                        "devices": count,
-                        "discovering": discovering,
-                        "midi_enabled": enabled,
+                        "devices": ports,
+                        "gears_present": present,
+                        "gears_held": held,
+                        "lnx_connected": lnx_connected,
                     })),
                 },
             );
@@ -660,15 +658,7 @@ mod tests {
         );
     }
 
-    /// midi build では `services.devices` が出る。
-    ///
-    /// ⚠️ **これは「艦隊スイッチを agent から読む唯一の経路」**（doc 63 §7 /
-    /// `tests/vp_daemon_kdl.rs:176`）。`devices/midi` を agent に露出しない設計判断は
-    /// 「読み側は `/api/health` の `services.devices` で知れる」を根拠にしているので、
-    /// PR-2c が `machine_capabilities` の結線を落とすとその根拠ごと消える。
-    ///
-    /// `midi_enabled` は state zone の `midi-switch.json` 由来（daemon 再起動をまたいで
-    /// 保つ）なので machine 依存。値ではなく **status の domain** を固定する。
+    /// midi build では `services.devices` が出る（lnx 基準の投影。全体スイッチは撤去済み）。
     #[cfg(feature = "midi")]
     #[tokio::test]
     async fn daemon_health_reports_devices_service() {
@@ -677,14 +667,19 @@ mod tests {
             .as_object()
             .expect("midi build の daemon は services.devices を返す");
         let status = devices["status"].as_str().unwrap_or_default();
-        assert!(
-            matches!(status, "released" | "idle" | "active"),
-            "status は 3 値のいずれか（実際: {status}）"
-        );
+        assert_eq!(status, "idle", "lnx 未接続の registry は何も掴んでいない");
+        let detail = &devices["detail"];
         assert_eq!(
-            devices["detail"]["devices"].as_u64(),
+            detail["devices"].as_u64(),
             Some(0),
-            "hot-plug していない registry なので 0 台"
+            "貸与された port は無い"
+        );
+        assert_eq!(detail["gears_present"].as_u64(), Some(0));
+        assert_eq!(detail["gears_held"].as_u64(), Some(0));
+        assert_eq!(detail["lnx_connected"], false);
+        assert!(
+            detail.get("midi_enabled").is_none() && detail.get("discovering").is_none(),
+            "撤去した全体スイッチ / polling の field は出さない"
         );
     }
 

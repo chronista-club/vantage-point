@@ -19,7 +19,7 @@ mod roto_setup;
 #[cfg(feature = "midi")]
 mod roto_setup_files;
 #[cfg(feature = "midi")]
-mod roto_setup_midistage;
+mod roto_setup_lnx;
 #[cfg(feature = "midi")]
 mod roto_setup_state;
 #[cfg(feature = "midi")]
@@ -44,8 +44,6 @@ pub mod host;
 // lane lib 本体 (vp-cli の bin `vp lane` も `vantage_point::lane` を経由する)
 pub mod lane;
 pub mod mcp;
-#[cfg(feature = "midi")]
-pub mod midi;
 pub mod panic_hook;
 pub mod platform;
 pub mod port_layout;

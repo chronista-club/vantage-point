@@ -146,7 +146,6 @@ const DAEMON_CHANNELS: &[&str] = &[
     "gui",
     "repo-proxy",
     "daemon-device",
-    "device",
     "registry",
     "events",
     "daemon-control",
@@ -282,12 +281,10 @@ const DAEMON_CONTROL_OMITTED_BY_DESIGN: &[&str] = &[
     "hub/reconnect",
     // liveness probe（surface の共有 connection 用、観測面ではない）
     "ping",
-    // 艦隊スイッチ（MIDI hold switch）。**agent には露出しない** — mako の機材を session の
-    // 途中で取り上げる / 返す動詞なので、人が明示的に打つ（`vp midi off|on`）ものに留める。
-    // 読み側は read-safe な `/api/health` の `services.devices`（status = "released" / enabled）
-    // に出ているので、agent が「今 VP が握っているか」を知る手段は塞いでいない。
-    "devices/midi",
-    // Per-device handoff has the same human-operated boundary as the master switch.
+    // 機材ごとの使用権（lnx の lease）。**agent には露出しない** — mako の機材を session の
+    // 途中で取り上げる / 返す動詞なので、人が明示的に打つ（`vp midi use` / Devices pane）ものに留める。
+    // 読み側は read-safe な `/api/health` の `services.devices`（gears_present / gears_held）に
+    // 出ているので、agent が「今 VP が握っているか」を知る手段は塞いでいない。
     "devices/midi-use",
     // KORG nanoKONTROL2 の Flash 書き込み（LED Mode 切替）を含む機材設定 RPC。
     // 実機書き込み系は人間の明示 CLI (`vp midi nanokontrol`) に留め、agent へは露出しない。

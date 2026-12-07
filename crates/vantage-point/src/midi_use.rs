@@ -1,4 +1,6 @@
-//! Machine-scoped connection to lnx-server. A disabled VP observes without taking leases.
+//! Machine-scoped connection to lnx-server（機材の使用権の SSOT）。
+//!
+//! VP は常に `client_id = "vp"` / `native_midi = true` で繋ぎ、機材ごとの使用権は lnx の lease に任せる。
 use crate::devices::DeviceRegistry;
 use crate::roto_setup_sync::Status;
 use crate::roto_surface::{RotoSurface, leds_for_pins, ready};
@@ -33,11 +35,11 @@ impl MidiUseTask {
         let client = match tokio::time::timeout(TASK_STOP_TIMEOUT, &mut self.task).await {
             Ok(Ok(client)) => client,
             Ok(Err(error)) => {
-                tracing::warn!(%error, "midistage task failed during shutdown");
+                tracing::warn!(%error, "lnx task failed during shutdown");
                 None
             }
             Err(_) => {
-                tracing::warn!("midistage task shutdown timed out; aborting");
+                tracing::warn!("lnx task shutdown timed out; aborting");
                 self.task.abort();
                 let _ = self.task.await;
                 None
@@ -58,10 +60,7 @@ fn start_with_path(registry: Weak<RwLock<DeviceRegistry>>, path: Option<PathBuf>
     let weak = registry.clone();
     let task = tokio::spawn(async move {
         while !stop.is_cancelled() {
-            let Some(devices) = weak.upgrade() else { break };
-            let enabled = devices.read().await.midi_enabled();
-            drop(devices);
-            let result = run(&weak, enabled, path.as_deref(), &stop).await;
+            let result = run(&weak, path.as_deref(), &stop).await;
             if stop.is_cancelled() {
                 return result.ok().flatten();
             }
@@ -133,7 +132,6 @@ async fn project_needs_you(
 
 async fn run(
     registry: &Weak<RwLock<DeviceRegistry>>,
-    enabled: bool,
     path: Option<&std::path::Path>,
     shutdown: &CancellationToken,
 ) -> anyhow::Result<Option<Arc<Client>>> {
@@ -146,10 +144,10 @@ async fn run(
         &endpoint,
         Hello {
             protocol_version: PROTOCOL_VERSION,
-            client_id: if enabled { "vp" } else { "vp-monitor" }.into(),
+            client_id: "vp".into(),
             display_name: "Vantage Point".into(),
             auth_token: String::new(),
-            native_midi: enabled,
+            native_midi: true,
             initial_enabled_profiles: vec![],
         },
     )
@@ -166,9 +164,6 @@ async fn run(
             };
             {
                 let mut state = devices.write().await;
-                if state.midi_enabled() != enabled {
-                    break;
-                }
                 state.midi_client = Some(client.clone());
                 state.midi_error = None;
                 state.apply_midi_snapshot(Some(snapshot.clone())).await;
@@ -193,15 +188,13 @@ async fn run(
             }
             // Setup requests run separately so a slow configuration RPC never delays
             // revoking input listeners or acknowledging another device's handoff.
-            if enabled {
-                let statuses = crate::roto_setup_midistage::statuses(&snapshot);
-                setups.tick(&statuses).await;
-                // ROTO surface: needs-you を LED に写す（design 84 §LED）。setup 同期と同じ tick に相乗り
-                project_needs_you(registry, &mut surfaces, &statuses, setups.pin_addresses()).await;
-                // Luau MIDI スクリプト面: 200ms tick でピン変化・needs_you・ホットリロードを LED 投影へ反映
-                if let Some(devices) = registry.upgrade() {
-                    devices.read().await.project_script_leds().await;
-                }
+            let statuses = crate::roto_setup_lnx::statuses(&snapshot);
+            setups.tick(&statuses).await;
+            // ROTO surface: needs-you を LED に写す（design 84 §LED）。setup 同期と同じ tick に相乗り
+            project_needs_you(registry, &mut surfaces, &statuses, setups.pin_addresses()).await;
+            // Luau MIDI スクリプト面: 200ms tick でピン変化・needs_you・ホットリロードを LED 投影へ反映
+            if let Some(devices) = registry.upgrade() {
+                devices.read().await.project_script_leds().await;
             }
             tokio::select! {
                 _ = shutdown.cancelled() => break,
@@ -227,8 +220,8 @@ async fn run(
         state.apply_midi_snapshot(None).await;
     }
     match close_with_timeout(client.close()).await {
-        Ok(()) => tracing::info!("midistage client closed"),
-        Err(error) => tracing::warn!(%error, "midistage client close failed"),
+        Ok(()) => tracing::info!("lnx client closed"),
+        Err(error) => tracing::warn!(%error, "lnx client close failed"),
     }
     result.map(|()| None)
 }
@@ -245,8 +238,8 @@ async fn shutdown_connection(registry: &Weak<RwLock<DeviceRegistry>>, client: Op
     // A just-completed Hello may not yet have published its client in the registry.
     if let Some(client) = client.or(registered) {
         match close_with_timeout(client.close()).await {
-            Ok(()) => tracing::info!("midistage client closed"),
-            Err(error) => tracing::warn!(%error, "midistage client close failed during shutdown"),
+            Ok(()) => tracing::info!("lnx client closed"),
+            Err(error) => tracing::warn!(%error, "lnx client close failed during shutdown"),
         }
     }
 }
@@ -256,7 +249,7 @@ async fn close_with_timeout(
 ) -> anyhow::Result<()> {
     tokio::time::timeout(CLIENT_CLOSE_TIMEOUT, close)
         .await
-        .map_err(|_| anyhow::anyhow!("midistage client close timed out after 2s"))?
+        .map_err(|_| anyhow::anyhow!("lnx client close timed out after 2s"))?
 }
 
 /// Called by daemon commands. Capture the connection without holding the registry across the RPC.
@@ -266,10 +259,6 @@ pub async fn set_device(
 ) -> anyhow::Result<()> {
     let client = {
         let state = registry.read().await;
-        anyhow::ensure!(
-            state.midi_enabled(),
-            "VP の MIDI 全体スイッチが OFF です。先に ON にしてください。"
-        );
         state
             .midi_client
             .clone()

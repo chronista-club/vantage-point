@@ -84,7 +84,6 @@ const clamp01 = (n: number): number => Math.min(1, Math.max(0, n));
 
 /** wire 形（daemon/protocol.rs `FleetFeedback` と一致 — 正規化 0..1） */
 export interface FleetFeedback {
-	knobs: { index: number; value: number }[];
 	fader: number | null;
 	pads: { index: number; filled: boolean; color?: number[] }[];
 	active_lane?: string | null;
@@ -108,19 +107,14 @@ const PAD_COUNT = 8;
 
 /**
  * 場の状態 → 機材への投影指示（純 calculation）。
- * - knobs: structure 順の member share。**touch 保持中の knob は省く**（Touch 中 = 指定、
- *   release 後 = 表示 — §9。手とモーターを戦わせない）
  * - fader: 進行中 transition の t。無し / fader touch 中は null（動かさない）
  * - pads: Scene slot の占有状態（filled = 点灯）
  */
 export function computeFeedback(opts: {
-	memberOrder: readonly string[];
-	shares: Readonly<Record<string, number>>;
 	transitionT: number | null;
 	filledSlots: ReadonlySet<number>;
 	touched: ReadonlySet<string>;
 }): FleetFeedback {
-	const knobs: { index: number; value: number }[] = [];
 	const fader =
 		opts.transitionT != null && !opts.touched.has("xtouch:fader0")
 			? clamp01(opts.transitionT)
@@ -129,7 +123,7 @@ export function computeFeedback(opts: {
 		index,
 		filled: opts.filledSlots.has(index),
 	}));
-	return { knobs, fader, pads };
+	return { fader, pads };
 }
 
 /** Luau スクリプト由来の `ScriptAction` → gallery 操作（純 calculation）。 */

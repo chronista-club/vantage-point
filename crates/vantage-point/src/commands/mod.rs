@@ -18,8 +18,6 @@ pub mod pane;
 pub mod process_client;
 pub mod repos;
 pub mod restart_all;
-#[cfg(feature = "midi")]
-pub mod roto_control;
 pub mod sync;
 pub mod update;
 pub mod wire;

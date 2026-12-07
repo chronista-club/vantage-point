@@ -90,6 +90,9 @@ fn every_risky_boundary_requires_c_even_for_one_line() {
         "crates/vantage-point/src/roto_setup_sync.rs",
         "crates/vantage-point/src/commands/midi.rs",
         "crates/vantage-point/src/roto_midi.rs",
+        "crates/vantage-point/src/roto_setup_lnx.rs",
+        "crates/vantage-point/src/nanokontrol_sysex.rs",
+        "crates/vantage-point/src/midi_use.rs",
     ] {
         let c = classify_diff(&[stat(path, 1, 0), stat("docs/a.md", 1, 0)]).unwrap();
         assert_eq!(c.tier, DiffTier::C, "{path}");

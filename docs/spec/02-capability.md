@@ -79,7 +79,11 @@ wiremsg は agent 間メッセージングの substrate。 message は中央 sto
 > 害だけが残っていた（fleet dogfood で発覚）。現行の device 連携は **devices 🧲（machine scope の
 > multi-device registry）**。設計 SSOT = `design/23-bastet-justice-stand-wiring.md`（E2）、
 > 実装 = `crates/vantage-point/src/devices.rs` + `daemon/machine_capabilities.rs`。
-> **改訂 (2026-09-08)**: Lane scope の device_io 🌫️（doc 23 E3）は放棄・撤去（棚卸し 項目 5 PR-D）。CLI は `vp midi lpd8 write|switch` / `vp midi monitor|ports`。
+> **改訂 (2026-09-08)**: Lane scope の device_io 🌫️（doc 23 E3）は放棄・撤去（棚卸し 項目 5 PR-D）。
+> **改訂 (2026-12-07)**: 機材の使用権は lnx-server に一本化。VP 独自の全体スイッチ（`vp midi off|on|status` /
+> `devices/midi` RPC / 「譲渡中」表示）、物理 CoreMIDI port を直接開く旧 CLI（`vp midi monitor|ports|lpd8|xtouch|roto`）、
+> Swift menu bar agent と `device` channel は撤去。devices 🧲 の登録元は lnx の snapshot だけ。
+> CLI は `vp midi devices|use|nanokontrol|scripts`（設計 = `design/midi-device-handoff.md` / `design/92-midi-luau-surface.md`）。
 
 ### REQ-CAP-020: Canvas / TUI 連携
 

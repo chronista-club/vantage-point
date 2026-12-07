@@ -23,7 +23,7 @@ import { CreoIcon } from '@chronista-club/creo-ui-icons-web'
 import { isTurnClosingKind, REPLAY_WATCHDOG_MS } from './session-now-bridge'
 import { renderMermaidBlocks } from './mermaid-post'
 import { applyVoiceInsertion, registerVoiceSink, sendVoice, voiceSnapshot, type VoiceSnapshot } from './voice'
-import { registerRotoVoiceControl, stopRotoVoice, toggleFocusedVoice, visibleVoiceElement } from './roto-voice'
+import { registerVoiceFocusControl, stopActiveVoice, toggleFocusedVoice, visibleVoiceElement } from './voice-focus'
 import { installVoiceHotkey } from './voice-hotkey'
 import { Marked } from 'marked'
 import { confirmCodexConsoleHandoff } from './codex-mode-handoff'
@@ -1688,16 +1688,16 @@ function SessionChatView(props: { lane: string; session: number }) {
     setVoice('transcribing')
     sendVoice('stop', props.lane, props.session)
   }
-  const rotoVoiceControl = {
+  const voiceFocusControl = {
     start: beginVoice,
     stop: stopVoice,
     visible: () => visibleVoiceElement(inputRef),
     reject: (message: string) => setVoiceError(message),
   }
-  onCleanup(registerRotoVoiceControl(props, rotoVoiceControl))
+  onCleanup(registerVoiceFocusControl(props, voiceFocusControl))
   createEffect(() => ({ focused: sessionsOf(props.lane)?.focused ?? focusedOf(props.lane), voice: voice(), active: activeLane(), lane: props.lane, session: props.session }), ({ focused, voice, active, lane, session }) => {
     if (voice !== 'recording' || active !== lane || focused !== session) {
-      stopRotoVoice(rotoVoiceControl)
+      stopActiveVoice(voiceFocusControl)
     }
   })
   // 押している最中に session が閉じて unmount されると pointerup が届かず、Rust 側の録音が
@@ -2968,7 +2968,7 @@ export function installChatView(vpConsole: VpConsole): ChatViewApi {
     const lane = activeLane()
     return lane ? {lane, session: sessionsOf(lane)?.focused ?? focusedOf(lane)} : null
   }
-  installVoiceHotkey(() => toggleFocusedVoice(voiceTarget), () => stopRotoVoice())
+  installVoiceHotkey(() => toggleFocusedVoice(voiceTarget), () => stopActiveVoice())
   // session 一覧 bus → module signal（全 SessionChatView が共有）。install は起動時 1 回。
   document.addEventListener('vp:conversation-sessions', (e) => {
     const d = (

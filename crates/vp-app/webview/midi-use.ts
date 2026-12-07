@@ -21,7 +21,6 @@ export interface Device {
 	error?: string | null;
 }
 export interface MidiUseStatus {
-	enabled?: boolean;
 	connected?: boolean;
 	error?: string | null;
 	request_error?: string;
@@ -136,8 +135,6 @@ function stateLabel(device: Device): string {
 			? "使用 ON・未接続（接続すると再開）"
 			: "未接続";
 	if (!isDeviceSupported(device, status)) return "VP の操作割り当て未対応";
-	if (!status.enabled && device.assignment.client_id === "vp")
-		return "全体 OFF・使用設定は保持";
 	if (
 		device.phase === "active" &&
 		device.lease?.session_id === status.snapshot?.session_id
@@ -190,33 +187,14 @@ function draw() {
 	}
 	const css = element(
 		"style",
-		`.midi-use-settings{min-width:0}.midi-device-tabs{display:flex;gap:4px;overflow-x:auto;border-bottom:1px solid #ffffff24}.midi-device-tabs button{flex-shrink:0;padding:10px 14px;border:0;border-bottom:2px solid transparent;background:none;color:inherit;font:inherit;cursor:pointer}.midi-device-tabs button[aria-selected=true]{color:#81e6d9;border-bottom-color:#81e6d9;background:#81e6d90a}.midi-device-tabs button:focus-visible{outline:2px solid #81e6d9;outline-offset:-3px}.midi-use-row[hidden]{display:none}.midi-use-information{padding:14px 0}.midi-use-settings h3{margin:0 0 12px;font:inherit;font-weight:600}.midi-use-settings p{font-size:12px;opacity:.8;margin:8px 0}.midi-use-row{display:flex;gap:16px;align-items:center;padding:10px 8px;border-bottom:1px solid #ffffff18;border-left:2px solid transparent}.midi-use-row[data-selected=true]{border-left-color:#81e6d9;background:#81e6d911}.midi-use-row label{margin-left:auto;display:flex;gap:8px;align-items:center;min-height:36px;cursor:pointer}.midi-use-master{display:flex;align-items:center;gap:12px}.midi-use-master button{font:inherit;color:inherit;padding:8px 14px;border:1px solid #809bbd;border-radius:6px;background:#45648b55;cursor:pointer}.midi-use-master button:disabled{opacity:.5;cursor:wait}.midi-use-row input{width:18px;height:18px;accent-color:#80b9e8}.midi-use-row label:has(input:disabled){opacity:.4;cursor:not-allowed}.devices-port-details summary{cursor:pointer;padding:8px 0;opacity:.7}.midi-use-name{min-width:0;overflow-wrap:anywhere}.midi-use-name button{font:inherit;color:inherit;background:none;border:0;padding:0;text-align:left;cursor:pointer}.midi-use-name button:focus-visible{outline:2px solid #81e6d9;outline-offset:3px}.midi-use-caption{display:block;font-size:12px;opacity:.7;margin-top:4px}.midi-use-confirm{padding:12px;background:#8a66152b;border-radius:6px;margin:12px 0}.midi-use-confirm button{margin-right:8px}.midi-use-error{color:#eda47c}
+		`.midi-use-settings{min-width:0}.midi-device-tabs{display:flex;gap:4px;overflow-x:auto;border-bottom:1px solid #ffffff24}.midi-device-tabs button{flex-shrink:0;padding:10px 14px;border:0;border-bottom:2px solid transparent;background:none;color:inherit;font:inherit;cursor:pointer}.midi-device-tabs button[aria-selected=true]{color:#81e6d9;border-bottom-color:#81e6d9;background:#81e6d90a}.midi-device-tabs button:focus-visible{outline:2px solid #81e6d9;outline-offset:-3px}.midi-use-row[hidden]{display:none}.midi-use-information{padding:14px 0}.midi-use-settings h3{margin:0 0 12px;font:inherit;font-weight:600}.midi-use-settings p{font-size:12px;opacity:.8;margin:8px 0}.midi-use-row{display:flex;gap:16px;align-items:center;padding:10px 8px;border-bottom:1px solid #ffffff18;border-left:2px solid transparent}.midi-use-row[data-selected=true]{border-left-color:#81e6d9;background:#81e6d911}.midi-use-row label{margin-left:auto;display:flex;gap:8px;align-items:center;min-height:36px;cursor:pointer}.midi-use-row input{width:18px;height:18px;accent-color:#80b9e8}.midi-use-row label:has(input:disabled){opacity:.4;cursor:not-allowed}.midi-use-name{min-width:0;overflow-wrap:anywhere}.midi-use-name button{font:inherit;color:inherit;background:none;border:0;padding:0;text-align:left;cursor:pointer}.midi-use-name button:focus-visible{outline:2px solid #81e6d9;outline-offset:3px}.midi-use-caption{display:block;font-size:12px;opacity:.7;margin-top:4px}.midi-use-confirm{padding:12px;background:#8a66152b;border-radius:6px;margin:12px 0}.midi-use-confirm button{margin-right:8px}.midi-use-error{color:#eda47c}
 		.midi-device-viewport{position:relative;height:clamp(260px,48vh,520px);overflow:hidden;background:#141b22;border-radius:6px;isolation:isolate}.midi-device-viewport canvas{display:block;width:100%;height:100%;touch-action:none}.midi-device-labels{position:absolute;inset:0;pointer-events:none}.midi-device-labels button{position:absolute;transform:translate(-50%,-50%);max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;pointer-events:auto;background:#141b22dc;color:#c6d4df;border:1px solid #44515b;border-radius:4px;padding:4px 7px;font:inherit;font-size:11px;cursor:pointer}.midi-device-labels button[aria-pressed=true]{border-color:#81e6d9;color:#b9f6e8}.midi-device-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 0;font-size:11px;color:var(--text-secondary,#a1adb8)}.midi-device-toolbar button{flex-shrink:0;font:inherit;color:inherit;background:none;border:1px solid var(--border-subtle,#454545);border-radius:4px;padding:4px 8px;cursor:pointer}.midi-device-notice{position:absolute;inset:45% 16px auto;text-align:center;pointer-events:none}.midi-device-notice:empty{display:none}`,
 	);
 	root.append(css, element("h3", "このアプリで使う MIDI 機材"));
-	const master = element("div");
-	master.className = "midi-use-master";
-	const toggle = element("button", status.enabled ? "MIDI を停止する" : "MIDI を有効にする");
-	toggle.type = "button";
-	toggle.disabled = status.enabled === undefined;
-	toggle.dataset.midiMaster = "";
-	toggle.onclick = () => {
-		failure = "";
-		request({ master_enabled: !status.enabled });
-	};
-	master.append(
-		toggle,
-		document.createTextNode(
-			status.enabled ? "全体 ON" : "全体 OFF",
-		),
-	);
-	root.append(master);
 	root.append(
 		element(
 			"p",
-			status.enabled
-				? "使う機材の「使用」を ON にしてください。別アプリから切り替えるときは確認します。"
-				: "機材の「使用」を操作するには、先に MIDI を有効にしてください。",
+			"使う機材の「使用」を ON にしてください。別アプリから切り替えるときは確認します。",
 		),
 	);
 	if (!status.connected)
@@ -286,7 +264,6 @@ function draw() {
 		input.dataset.midiDevice = d.gear_id;
 		input.setAttribute("aria-label", `${d.name} を VP で使用`);
 		input.disabled =
-			!status.enabled ||
 			!status.connected ||
 			!isDeviceSupported(d, status) ||
 			d.phase === "releasing";

@@ -196,17 +196,13 @@ vp port                # deterministic port layout の計算・表示
 vp db init|path|status # embedded SurrealDB 管理
 vp auth me|login|logout  # Creo ID 認証
 vp pane / vp file      # ペイン操作 / ファイル監視
-vp midi monitor|ports  # MIDI（feature = "midi" ビルドのみ）
-vp midi off|on|status  # 艦隊スイッチ — VP が MIDI 機材を握るか、他アプリ（ladyland 等）へ譲るか。
-                       # CoreMIDI の物理 port は**単一 owner**なので、daemon が握っている間は
-                       # 他アプリが同じ機材を開けない。off で input listener / output 接続 /
-                       # ROTO 常駐を全部離す。⚠️ **状態は daemon 再起動をまたいで保つ**
-                       # （state zone の `midi-switch.json`）— 開発中に `app:swap` しても
-                       # port を奪い返さないため。現状は `/api/health` の
-                       # `services.devices`（status = "released" / `midi_enabled`）にも出る
-vp midi lpd8 write|switch|ports|demo  # demo = mk2 フル RGB pad 投影
-vp midi xtouch demo|wave  # X-Touch (MCU) 実機 smoke / フェーダー wave
-vp midi roto demo|anim|probe  # ROTO-CONTROL 実機 smoke / BPM 同期アニメ / handshake 観察
+vp midi devices        # 機材ごとの所有者・使用設定（lnx-server の snapshot、JSON）。feature = "midi" のみ
+vp midi use <gear> on|off --revision N [--takeover]  # 機材ごとの使用権の切替（lnx の lease）
+                       # ⚠️ **使用権の SSOT は lnx-server**。VP 独自の全体スイッチ（旧 `vp midi off|on`）と
+                       # 物理 CoreMIDI port を直接開く旧 CLI（monitor / ports / lpd8 / xtouch / roto）は
+                       # 2026-12-07 に撤去。VP は lnx が貸与した `Lnx/vp/...` 仮想 port だけを開く
+vp midi nanokontrol status|led-mode  # nanoKONTROL2 の設定（lnx の仮想 port 経由の SysEx）
+vp midi scripts [list|eject|check]   # Luau MIDI スクリプト
 ```
 
 > ⚠️ `vp start` / `vp stop` / `vp open` / `vp tray` / `vp sp` は**存在しない**（旧体系。start/stop は `vp repos` / `vp daemon` / `vp app` に分散。`vp sp` は doc 44 P1 fold-in で退役 — repo がプロセスでなくなったため）。UI は native vp-app（旧 localhost browser canvas は未使用のため撤去済）。

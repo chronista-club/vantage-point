@@ -364,8 +364,6 @@ window.addEventListener('vp:midi-editor', e => {
 
 function sendFleetFeedback(): void {
 	const gallery = computeFeedback({
-		memberOrder: memberIds(engine.current(SCOPE).structure),
-		shares: sharesFrom(engine.resolved(SCOPE)),
 		transitionT: engine.transition(SCOPE)?.t ?? null,
 		filledSlots: new Set(sceneSlots.keys()),
 		touched: fleetTouches,
