@@ -201,6 +201,9 @@ export interface AuthLogout {
   target?: string;
 }
 
+/** Request "auth:cancel" — empty payload */
+export interface AuthCancel {}
+
 /** Request "settings:fetch" — empty payload */
 export interface SettingsFetch {}
 
@@ -279,6 +282,7 @@ export type IpcChannelRequestTypes = {
   UpdateApply: { request: UpdateApply; response: void };
   AuthLogin: { request: AuthLogin; response: void };
   AuthLogout: { request: AuthLogout; response: void };
+  AuthCancel: { request: AuthCancel; response: void };
   SettingsFetch: { request: SettingsFetch; response: void };
   SettingsSave: { request: SettingsSave; response: void };
   SettingsPickRepoRoot: { request: SettingsPickRepoRoot; response: void };
@@ -319,6 +323,7 @@ export const IpcChannelMeta = {
     UpdateApply: { request: "update:apply" as const, response: "void" as const },
     AuthLogin: { request: "auth:login" as const, response: "void" as const },
     AuthLogout: { request: "auth:logout" as const, response: "void" as const },
+    AuthCancel: { request: "auth:cancel" as const, response: "void" as const },
     SettingsFetch: { request: "settings:fetch" as const, response: "void" as const },
     SettingsSave: { request: "settings:save" as const, response: "void" as const },
     SettingsPickRepoRoot: { request: "settings:pick_repo_root" as const, response: "void" as const },
@@ -355,6 +360,7 @@ export type IpcEnvelope =
   | ({ t: "update:apply" } & UpdateApply)
   | ({ t: "auth:login" } & AuthLogin)
   | ({ t: "auth:logout" } & AuthLogout)
+  | ({ t: "auth:cancel" } & AuthCancel)
   | ({ t: "settings:fetch" } & SettingsFetch)
   | ({ t: "settings:save" } & SettingsSave)
   | ({ t: "settings:pick_repo_root" } & SettingsPickRepoRoot)

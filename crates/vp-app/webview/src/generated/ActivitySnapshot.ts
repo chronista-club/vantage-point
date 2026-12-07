@@ -80,6 +80,12 @@ latest_version?: string | null,
  */
 update_applying: boolean, 
 /**
+ * ログイン待ち（browser の callback 待ち）の宛先（`"hub"` | `"creo"`、待っていなければ None）。
+ * `update_applying` と同じく health 由来ではない GUI local 状態
+ * （`AppEvent::AuthFlowPhase`）で、Login ボタンを「キャンセル」表示に切り替える。
+ */
+auth_in_flight: string | null, 
+/**
  * ACTIONS（doc 57 Phase 3）— daemon が creo-memories から 30s poll で温めた一覧。
  * sidebar 下部の ACTIONS 区画に出る。repo mode / 未取得 / 旧 daemon は空。
  */
