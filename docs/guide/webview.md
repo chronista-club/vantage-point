@@ -51,7 +51,6 @@ pin の役割は git blob から npm version + lockfile へ移った。
 |---|---|---|
 | `@chronista-club/creo-ui-editor-host` | chronista-club/creo-ui | tag `editor-host-vX.Y.Z` push（or workflow_dispatch） |
 | `@chronista-club/creo-ui-icons-web` | chronista-club/creo-ui | tag `icons-web-vX.Y.Z` push（or workflow_dispatch） |
-| `@chronista-club/unison-client` | chronista-club/club-unison | club-unison の publish フロー |
 
 **供給側を更新したら**: 供給 repo で version bump + publish → VP で
 `bun update @chronista-club/<pkg>`（lock 更新を commit）。
@@ -82,7 +81,7 @@ VP_WEBVIEW_DEV=~/repos/vantage-point/crates/vp-app/assets vp app start
 - 実装: `webview/assets.rs`（disk-read）+ `webview/main_area.rs`（bundle の外部 `<script src>` 化）。
   #494 の復活（#815 で撤去、外部 script 化で発火するようになった）。
 
-## dev loop: creo-ui / club-unison を同時開発する日（bun link）
+## dev loop: creo-ui を同時開発する日（bun link）
 
 npm 化で失った「隣の repo を直して即反映」は `bun link` で一時的に復元する:
 

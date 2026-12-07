@@ -421,32 +421,6 @@ if (document.readyState === "loading") {
 } else {
 	applyDefaultScene();
 }
-// Unison WebTransport echo probe (GUI redesign 北極星 step 2/3、 protocol close)。
-// DevTools console から手動 trigger: `await window.vpUnisonEcho('<CERT_HASH>')`。
-// echo server: `cargo run -p club-unison --example webtransport_echo_server -- '[::1]:4433'`。
-// 動的 import で SDK を遅延ロードし、 通常 boot path の bundle 初期化を汚さない。
-(
-	window as unknown as {
-		vpUnisonEcho: (certHash: string, url?: string) => Promise<unknown>;
-	}
-).vpUnisonEcho = async (certHash: string, url?: string) => {
-	const { runUnisonEchoProbe } = await import("./unison-echo-probe");
-	return runUnisonEchoProbe(certHash, url);
-};
-// auto-run: vp-app が VP_UNISON_ECHO_CERT 付きで起動すると init script が
-// window.__VP_ECHO_CERT__ を注入する。 検出したら probe を自動実行し、 結果を
-// console (= bridge 経由で app.kdl.log) に出す。 agent が log を読んで観測する。
-{
-	const echoCert = (window as unknown as { __VP_ECHO_CERT__?: string })
-		.__VP_ECHO_CERT__;
-	if (echoCert) {
-		(window as unknown as { vpUnisonEcho: (c: string) => Promise<unknown> })
-			.vpUnisonEcho(echoCert)
-			.then((r) => console.log("[echo-probe-result]", JSON.stringify(r)))
-			.catch((e) => console.error("[echo-probe-result] error", String(e)));
-	}
-}
-
 // DevTools 検査用 (window.vpAppLayout.applyScene('runner-focus') 等で手動 trigger 可能)
 (window as unknown as { vpAppLayout: unknown }).vpAppLayout = {
 	engine: layoutEngine,
