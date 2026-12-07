@@ -905,6 +905,7 @@ pub(super) fn sidebar_ipc(
                     None => (
                         crate::flows::auth::run_logout_blocking(
                             logout_target.as_deref().unwrap_or(""),
+                            ticket,
                             on_phase,
                         ),
                         None,
