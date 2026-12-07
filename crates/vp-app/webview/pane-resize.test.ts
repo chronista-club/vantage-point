@@ -1,5 +1,4 @@
 // @vitest-environment happy-dom
-// Task: mem_1Cf8LMoTvEnXtru3m1CmW9
 import { describe, expect, it } from "vitest";
 import { resolve, type Layout } from "@chronista-club/creo-ui-layout";
 import { resizeColumns, paneBoundaries, installPaneResizers } from "./pane-resize";

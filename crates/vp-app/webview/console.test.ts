@@ -1,21 +1,3 @@
-/**
- * console.ts — doc 38 Phase 2 の session routing テスト。
- *
- * 固めるのは 3 点（1 Lane = N session の要）:
- *  - handleEvent の session 既定（未指定 = 1 = focused = 旧 SP 互換）で renderer に渡す
- *  - handleSessionList の CustomEvent 中継（cache 取り込み + 'vp:conversation-sessions' 発火）
- *  - focusedOf の既定（未知 lane = 1）
- *
- * 加えて doc 47 §6（共有 bus の相関 id）: 'vp:conversation-agents' は複数の「+」menu が購読する
- * broadcast なので、**別の要求元の応答では発火しない**ことを固定する。
- *
- *
- * 純関数（normalizeSession / noteSessionList / noteFocus / focusedOf）は document 非依存。
- * CustomEvent を伴う facade メソッドは最小の DOM stub（document + window + CustomEvent）を
- * globalThis に据えて検証する（vitest = node env のため native DOM が無い）。
- * NB: module-level cache（laneSessions / lanes buffer）はテスト間で持続するので、各 it は
- * 一意な lane 名を使って相互汚染を避ける。
- */
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import {
   installConsole,
@@ -32,7 +14,6 @@ import {
   type AgentsDetail,
 } from './console'
 
-// --- 最小 DOM stub -----------------------------------------------------------------------------
 type Listener = (e: { type: string; detail?: unknown }) => void
 let listeners: Map<string, Listener[]>
 
@@ -66,8 +47,6 @@ function installDomStub(): void {
     document: unknown
     CustomEvent: unknown
   }
-  // window 側にも同じ listener 実装を据える（doc 58 ②-a: now-line tee は
-  // window event で bundle 間を渡るため。既存テストへは純増）。
   const winListeners = new Map<string, Listener[]>()
   g.window = {
     addEventListener(type: string, cb: Listener) {
@@ -161,14 +140,6 @@ describe('sessionModeOf / noteSessionMode — mode の読み手 cache', () => {
   })
 
   it('**API の setSessionMode 経由で即座に読める**（full fetch を待たない）', () => {
-    // ⚠️ 検証は必ず **`setSessionMode`（実際の書き手）** を通す。helper（`noteSessionMode`）を
-    // 直接呼ぶ形だと、`setSessionMode` が helper を呼び忘れていても緑になる — 実際に最初は
-    // そう書いてしまい、fix を外しても落ちなかった（罠を検出しないテスト、4 回目）。
-    //
-    // 落ちるべき壊し方 = `setSessionMode` から cache 更新を外す。それを検出する。
-    // `laneSessions` は `conversation_session_list` の full fetch でしか埋まらないが、mode 切替は
-    // その fetch を伴わない — 更新漏れは `ink.ts` の誤配送（畳まれた PtySlot へ term:write が
-    // 飛んで黙って消える）になる（team-b 9 回目 2026-07-25 score 92）。
     const con = installConsole()
     noteSessionList('proj/mode-lane', 5, [
       { key: 5, agent: 'claude', engine_session_id: null, live: false, focused: true, mode: 'tui' },
@@ -178,7 +149,6 @@ describe('sessionModeOf / noteSessionMode — mode の読み手 cache', () => {
     con.setSessionMode('proj/mode-lane', 5, 'gui')
     expect(sessionModeOf('proj/mode-lane', 5)).toBe('gui')
 
-    // 逆向きも（chat→tui の直後に ink を送ると conversation:submit が飛ぶ側）。
     con.setSessionMode('proj/mode-lane', 5, 'tui')
     expect(sessionModeOf('proj/mode-lane', 5)).toBe('tui')
   })
@@ -266,7 +236,6 @@ describe('handleAgents — vp:conversation-agents で中継', () => {
   })
 })
 
-// --- doc 47 §6: 共有 bus の相関 id ---------------------------------------------------------------
 describe('nextRequestId / isMyResponse — 共有 bus の要求元タグ', () => {
   it('採番は scope prefix 付きで毎回異なる', () => {
     const a = nextRequestId('pane-new')
@@ -282,7 +251,6 @@ describe('nextRequestId / isMyResponse — 共有 bus の要求元タグ', () =>
     expect(isMyResponse('pane-new#1', 'chat-add#2')).toBe(false)
   })
   it('要求していない購読側（pending=null）は req 無し応答でも反応しない', () => {
-    // 素の `===` にすると null === null で一致してしまう罠を固定する。
     expect(isMyResponse(null, null)).toBe(false)
     expect(isMyResponse(null, undefined)).toBe(false)
     expect(isMyResponse(null, 'pane-new#1')).toBe(false)
@@ -290,7 +258,6 @@ describe('nextRequestId / isMyResponse — 共有 bus の要求元タグ', () =>
 })
 
 describe('vp:conversation-agents — 別の要求元の応答では発火しない（#838 の凌ぎの根治）', () => {
-  /** 「+」menu 相当の購読側。要求を出し、自分の応答でだけ open する。 */
   function subscriber(scope: string) {
     const opened: unknown[][] = []
     let pending: BusRequestId | null = null
@@ -313,7 +280,7 @@ describe('vp:conversation-agents — 別の要求元の応答では発火しな�
     const con = installConsole()
     const paneNew = subscriber('pane-new')
     const chatAdd = subscriber('chat-add')
-    const req = paneNew.request() // 要求したのは Pane 側だけ
+    const req = paneNew.request()
     con.handleAgents('proj/lane-req-a', { agents: [{ name: 'claude' }] }, req)
     expect(paneNew.opened).toHaveLength(1)
     expect(chatAdd.opened).toHaveLength(0)
@@ -337,14 +304,14 @@ describe('vp:conversation-agents — 別の要求元の応答では発火しな�
     const chatReq = chatAdd.request()
     con.handleAgents('proj/lane-req-c', { agents: [] }, chatReq)
     expect(chatAdd.opened).toHaveLength(1)
-    expect(paneNew.opened).toHaveLength(0) // 要求中でも他人の応答では開かない
+    expect(paneNew.opened).toHaveLength(0)
   })
 
   it('同じ要求元でも古い id の応答は捨てる（連打の遅延応答）', () => {
     const con = installConsole()
     const paneNew = subscriber('pane-new')
     const stale = paneNew.request()
-    paneNew.request() // 2 回目の click で pending が更新される
+    paneNew.request()
     con.handleAgents('proj/lane-req-d', { agents: [] }, stale)
     expect(paneNew.opened).toHaveLength(0)
   })
@@ -361,14 +328,12 @@ describe('vp:conversation-agents — 別の要求元の応答では発火しな�
 describe('syncHeaderSessionId — chip は focused session の真値に追従（D1）', () => {
   it('draft (engine_session_id=null) を focus すると sessionId が消える', () => {
     const con = installConsole()
-    // 旧 session の session_init で chip が付いた状態を作る
     con.handleEvent(
       'proj/lane-sync-a',
       { kind: 'session_init', session_id: 'old-id' },
       1,
     )
     expect(con.headerState('proj/lane-sync-a').sessionId).toBe('old-id')
-    // 新 draft (key 2, id なし) を focus した list が届く
     noteSessionList('proj/lane-sync-a', 2, [
       { key: 1, agent: 'claude', engine_session_id: 'old-id', live: true, focused: false },
       { key: 2, agent: 'claude', engine_session_id: null, live: false, focused: true },
@@ -385,7 +350,6 @@ describe('syncHeaderSessionId — chip は focused session の真値に追従（
     ])
     expect(syncHeaderSessionId('proj/lane-sync-b')).toBe(true)
     expect(con.headerState('proj/lane-sync-b').sessionId).toBe('ccc')
-    // 同じ値への再同期は変化なし
     expect(syncHeaderSessionId('proj/lane-sync-b')).toBe(false)
   })
 
@@ -430,7 +394,6 @@ describe('now-line tee（doc 58 ②-a）— handleEvent が sidebar 名簿へ流
   it('renderer 不在（背景 lane）でも now_line は即 emit / turn_completed は null', () => {
     const con = installConsole()
     const got = catchNow()
-    // renderer を張らない = showLane していない背景 lane（初版が無音だった形）
     con.handleEvent('tee-bg/lane/main', { kind: 'now_line', text: '実機検証中' } as never, 13)
     expect(got).toEqual([{ lane: 'tee-bg/lane/main', session: 13, text: '実機検証中' }])
     con.handleEvent('tee-bg/lane/main', { kind: 'turn_completed' } as never, 13)
@@ -443,7 +406,7 @@ describe('now-line tee（doc 58 ②-a）— handleEvent が sidebar 名簿へ流
     con.handleEvent('tee-rp/lane/main', { kind: 'replay_start' } as never, 1)
     con.handleEvent('tee-rp/lane/main', { kind: 'now_line', text: '古い今' } as never, 1)
     con.handleEvent('tee-rp/lane/main', { kind: 'now_line', text: '新しい今' } as never, 1)
-    expect(got).toEqual([]) // replay 中は無音
+    expect(got).toEqual([])
     con.handleEvent('tee-rp/lane/main', { kind: 'replay_end' } as never, 1)
     expect(got).toEqual([{ lane: 'tee-rp/lane/main', session: 1, text: '新しい今' }])
   })
@@ -481,10 +444,9 @@ describe('now-line replay watchdog（replay_end 不着の安全網）', () => {
       )
       con.handleEvent('tee-wd/lane/main', { kind: 'replay_start' } as never, 1)
       con.handleEvent('tee-wd/lane/main', { kind: 'now_line', text: '中断前の今' } as never, 1)
-      expect(got).toEqual([]) // replay 中は飲み込む
-      vi.advanceTimersByTime(10_000) // replay_end は来ない
-      expect(got).toEqual([{ lane: 'tee-wd/lane/main', session: 1, text: '中断前の今' }]) // 強制 flush
-      // 飲み込みの根 (replayingSessions) も消えている = 以降は通常配送
+      expect(got).toEqual([])
+      vi.advanceTimersByTime(10_000)
+      expect(got).toEqual([{ lane: 'tee-wd/lane/main', session: 1, text: '中断前の今' }])
       con.handleEvent('tee-wd/lane/main', { kind: 'now_line', text: '復帰後の今' } as never, 1)
       expect(got[1]).toEqual({ lane: 'tee-wd/lane/main', session: 1, text: '復帰後の今' })
     } finally {

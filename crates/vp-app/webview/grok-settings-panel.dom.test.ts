@@ -1,4 +1,3 @@
-// Task mem_1ChKFNBY7VQYSwFseyxUs9 — 操作と中間 / 完了 roster の接続。
 import { expect, it } from 'vitest'
 import { build } from 'esbuild'
 import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'
@@ -59,7 +58,6 @@ it('切替全体の完了まで待ち、補正と失敗を engine の現在値�
     change('Model','model-a')
     const failed = callDom(app, () => app.current())
     failed.error = 'engine rejected model'
-    // RPC の拒否が roster より先に来ても、選択を engine の既知の値に戻す。
     expect(select('Model').disabled).toBe(true)
     callDom(app, () => app.ack({lane:'test/lead',session:99,request_id:app.sent.at(-1).request_id}))
     expect(select('Model').disabled).toBe(true)

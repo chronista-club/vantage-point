@@ -1,4 +1,3 @@
-/** lane 内の列境界。幅の正本は既存レイアウトの attention に一本化する。 */
 import { resolve, type Layout } from "@chronista-club/creo-ui-layout";
 
 export type PaneBoundary = { left: number; right: number; x: number };
@@ -19,14 +18,12 @@ export function paneBoundaries(layout: Layout): PaneBoundary[] {
 	});
 }
 
-/** 幅固定されていない隣接2列で幅を移し、列内の縦比率は維持する。 */
 export function resizeColumns(layout: Layout, left: number, right: number, delta: number, width: number): Layout {
 	if (!Number.isFinite(delta) || !Number.isFinite(width) || width <= 0) return layout;
 	if (!paneBoundaries(layout).some(b => b.left === left && b.right === right)) return layout;
 	const columns = columnsOf(layout);
 	const lw = columns.find(c => c.index === left)!.rect!.w;
 	const rw = columns.find(c => c.index === right)!.rect!.w;
-	// すでに狭い列も、境界をつかんだ瞬間に幅が跳ばないようにする。
 	const minimum = Math.min(120 / width, lw, rw);
 	const transfer = Math.max(minimum - lw, Math.min(rw - minimum, delta));
 	const attention = { ...layout.attention };
@@ -53,7 +50,6 @@ export function installPaneResizers(container: HTMLElement, update: (layout: Lay
 		if (commit && previous.changed) settle();
 	};
 	const sync = (nextScope: string, next: Layout) => {
-		// mode・構成・外部レイアウトの変更時は、古いドラッグ操作を解除する。
 		if (drag && (scope !== nextScope || JSON.stringify(next) !== drag.expected)) finish(false);
 		scope = nextScope;
 		layout = next;

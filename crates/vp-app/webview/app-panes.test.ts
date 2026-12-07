@@ -1,16 +1,3 @@
-/**
- * app-panes（doc 49 LE-P4 PR1 → doc 52 §10 wave 0）の検証 — preset data / 純 calculation /
- * scene 適用と lane 記憶。
- *
- * engine は layout-host の module singleton なので、テストは vitest の file 分離に乗り、
- * file 内は `_resetForTest` + applyScene の上書きで状態を作り直す。
- * DOM 反映（installAppPanes / renderAppPanes）は node 環境のため対象外（薄い action 層）。
- *
- * doc 52 §10 wave 0: pp（Board）は app pane を退役（board = lane tiling へ）。旧テストの
- * pp scene（side-review / pp-overlay / pp-focus）依存は撤去し、2 pane 形が要る箇所は AI layout
- * （lane + devices の 50/50）で組む。float は app scene が使わなくなったのでテスト対象外。
- */
-
 import { type Layout, resolve } from "@chronista-club/creo-ui-layout";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
@@ -41,15 +28,12 @@ const sceneById = (id: string) => {
 	return s;
 };
 
-/** lane / devices の 50/50 2 pane（旧 side-review の代役 — board scene 退役後に 2 pane 形を作る手段）。 */
 const twoPaneLayout = (): Layout => ({
 	structure: { columns: [{ panes: ["lane"] }, { panes: ["devices"] }] },
 	attention: { lane: 1, devices: 1 },
 });
 
-// ============================================================================
-// 初期状態（このブロックだけは file 先頭で走る必要がある — engine は module singleton）
-// ============================================================================
+// このブロックは file 先頭で走る必要がある（engine は module singleton）。
 
 describe("初期状態", () => {
 	it("何も apply される前は not-ready + 全 pane 非表示（auto-open 暴発 guard の前提）", () => {
@@ -58,10 +42,6 @@ describe("初期状態", () => {
 		expect(currentAppSceneId()).toBeNull();
 	});
 });
-
-// ============================================================================
-// preset data（純 data を resolve に通して形を固定）
-// ============================================================================
 
 describe("preset Scene 群", () => {
 	it("lane-focus: lane（lane workbench）独占、他は面積 0", () => {
@@ -92,13 +72,8 @@ describe("preset Scene 群", () => {
 	});
 });
 
-// ============================================================================
-// primaryAppPane（純 calculation）
-// ============================================================================
-
 describe("primaryAppPane", () => {
 	it("同格の tiled は後勝ち（旧 renderer の DOM 後勝ちと同じ結果）", () => {
-		// lane → devices の順で並ぶ 2 pane では、後の devices が主役
 		expect(primaryAppPane(resolve(twoPaneLayout()))).toBe("devices");
 	});
 
@@ -110,10 +85,6 @@ describe("primaryAppPane", () => {
 		expect(primaryAppPane({})).toBeNull();
 	});
 });
-
-// ============================================================================
-// scene 適用 / cycle / lane 記憶（engine を実駆動）
-// ============================================================================
 
 describe("applyAppScene / cycleAppScene", () => {
 	beforeEach(() => {
@@ -161,7 +132,6 @@ describe("lane 別の配置記憶", () => {
 	});
 
 	it("save → 別配置 → restore で share 調整込みの形が蘇る", () => {
-		// 2 pane の share 調整済みの形（旧 side-review 相当）を AI layout で作る
 		applyAppLayoutFromAi(twoPaneLayout());
 		saveAppStateFor("proj/root");
 		applyAppScene("devices-focus");
@@ -198,7 +168,6 @@ describe("lane 別の配置記憶", () => {
 describe("agent pane の訪問（sidebar click の一時 view — 2026-07-23 dogfood）", () => {
 	beforeEach(() => {
 		_resetForTest();
-		// 出発点 = 2 pane の share 調整済みの形（旧 side-review 相当）
 		applyAppLayoutFromAi(twoPaneLayout());
 	});
 
@@ -259,7 +228,6 @@ describe("agent pane の訪問（sidebar click の一時 view — 2026-07-23 dog
 	it("AI の layout_set（applyAppLayoutFromAi）は訪問を終える — 古い出発点で AI 配置を握り潰さない", () => {
 		visitAppPane("devices");
 		applyAppLayoutFromAi(sceneById("devices-focus").layout);
-		// 訪問はもう終わっているので、✕ は stale な beforeVisit へ戻さず lane-focus に倒れる
 		closeAppPaneVisit();
 		expect(currentAppSceneId()).toBe("lane-focus");
 	});
@@ -274,12 +242,7 @@ describe("agent pane の訪問（sidebar click の一時 view — 2026-07-23 dog
 	});
 });
 
-// ============================================================================
-// ① 訪問中の出発点を奥へ退かせる（Z-Depth Push-Back、spec mem_1ChYVN1uqfTbkG5DyUgTSx）
-// ============================================================================
-
 describe("訪問中の出発点 pane の奥行き退避（data-depth-pushed）", () => {
-	/** node 環境なので DOM の代わりに、投影が触る口（dataset / style / classList）だけを持つ偽物を使う。 */
 	const fakeRoot = () => {
 		const els = APP_PANE_REGISTRY.map((row) => ({
 			dataset: { appPane: row.id } as Record<string, string | undefined>,
@@ -341,7 +304,6 @@ describe("訪問中の出発点 pane の奥行き退避（data-depth-pushed）",
 		applyAppScene("lane-focus");
 		const lane = els.find((e) => e.dataset.appPane === "lane")!;
 		delete lane.dataset.arrive;
-		// lane-focus → lane-focus の再適用（lane は見えたまま）
 		applyAppScene("lane-focus");
 		expect(lane.dataset.arrive).toBeUndefined();
 	});

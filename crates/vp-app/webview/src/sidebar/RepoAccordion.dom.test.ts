@@ -1,17 +1,4 @@
 import { testPath } from '../../test-utils/paths'
-/**
- * lead 行（RepoAccordion）の折りたたみ — 開閉 caret と、畳んでいる間の見え方（mem_1ChNtdQKHrSB78Ppek2etg）。
- *
- * mako 2026-11-25 実機:「折り畳み、、、実装されてたね。見やすくできたらいいなぁ。」
- * 旧形は toggle の中身が活動ドット（ResponsePoint）だけで、押せることも開閉の状態も見えなかった。
- *
- * ここで固定する契約:
- * - toggle（`.vp-proj-toggle`）は caret（`ph:caret-right`）を持ち、`aria-expanded="true"` で 90° 回る
- * - caret は lead 行の最左（`.vp-lane-disclosure`）。活動ドットは toggle の外、従来の `.vp-lane-leading`
- * - 畳む中身が無い（lead 1 本だけ）時は toggle が `.is-empty`（控えめ）
- * - 畳んでいる間は `.vp-proj.folded`、lane 数の chip に sub の状態ドットと内訳の title
- * - 既存: `process:toggle` IPC / `aria-expanded` / `aria-label` / toggle の click は行の選択にならない
- */
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { build } from "esbuild";
 import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, dispatchDom } from '../../test-utils/solid'
@@ -100,7 +87,6 @@ afterEach(async () => {
 
 const q = (win: Probe, sel: string) =>
 	win.document.querySelector(sel) as unknown as HTMLElement | null;
-// q は DOM lib の HTMLElement を返す（読みやすさ優先）。happy-dom の getComputedStyle へ渡す時だけ型を戻す
 const css = (win: Probe, el: HTMLElement) =>
 	callDom(win, () => win.getComputedStyle(el as unknown as Parameters<Window["getComputedStyle"]>[0]));
 const toggle = (win: Probe) => q(win, ".vp-proj-summary .vp-proj-toggle")!;
@@ -171,8 +157,7 @@ describe("畳む中身の有無で caret の濃さを変える", () => {
 	it("lead 1 本だけ（子が 0 件）なら控えめ（.is-empty）", () => {
 		const win = fixture({ expanded: true });
 		expect(toggle(win).classList.contains("is-empty")).toBe(true);
-		// ⚠️ 「1 でない」では当てない — happy-dom は規則が無いと "" を返すので、規則を消しても緑になる。
-		// 値は宣言の文字列のまま（".35"）返るので数値で比べる
+		// 「1 でない」では当てない: happy-dom は規則が無いと "" を返す。値は宣言の文字列（".35"）なので数値で比べる。
 		expect(Number(css(win, toggle(win)).opacity)).toBe(0.35);
 	});
 
@@ -195,7 +180,6 @@ describe("畳んでいる間 — 中に sub が畳まれていると読める", 
 		const count = q(win, ".vp-lane-count")!;
 		expect(count.querySelectorAll(".vp-sub-points .vp-sub-point")).toHaveLength(3);
 		expect(count.getAttribute("title")).toBe("sub lane 3 本を畳んでいます");
-		// chip の形（hairline の pill）
 		expect(css(win, count).borderRadius).toBe("999px");
 	});
 
@@ -222,7 +206,6 @@ describe("hint の行（repo 停止中など）", () => {
 	});
 
 	it("停止中・起動処理中など、hint の間は sub のドットを出さない（畳んで隠れている lane は無い）", () => {
-		// 停止しても lanes_by_repo は残る。旧形はここでドットが「N lanes」の下へ折り返した（moody-blues 指摘）
 		for (const state of ["stopped", "stopping", "starting", "error"]) {
 			const win = fixture({ expanded: false, subs: 2, state });
 			expect(q(win, ".vp-proj")!.classList.contains("folded")).toBe(false);
@@ -231,7 +214,6 @@ describe("hint の行（repo 停止中など）", () => {
 	});
 
 	it("停止中の repo の caret は控えめ — 開くと起動要求が飛ぶので宣伝しない（再開は ▷）", () => {
-		// sidebar_ipc.rs: stopped の repo を展開すると repo_spawn_request（Resume を通らない起動）
 		const win = fixture({ expanded: false, subs: 2, state: "stopped" });
 		expect(toggle(win).classList.contains("is-empty")).toBe(true);
 		expect(toggle(win).getAttribute("title")).toContain("▷");

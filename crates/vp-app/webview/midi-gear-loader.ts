@@ -26,7 +26,6 @@ async function read(url: string): Promise<Response> {
 	return response;
 }
 
-/** The native protocol verifies SHA-256 and pins both requests to one manifest version. */
 export const loadGear = createGearCache(async (id): Promise<GearAsset> => {
 	manifest ??= read("vp-asset://app/gear/manifest.json").then((response) => response.json());
 	const index = await manifest;

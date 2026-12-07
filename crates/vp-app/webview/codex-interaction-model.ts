@@ -10,7 +10,6 @@ export type CodexInteractionState = {
 
 type Holder = { codexInteractions?: CodexInteractionState }
 
-/** 会話本文・streaming・type-ahead とは独立した制御状態。 */
 export function foldCodexInteractions(s: Holder, ev: ConversationEvent): boolean {
   if (ev.kind !== 'codex_interactions' && ev.kind !== 'codex_interaction_result') return false
   const state = s.codexInteractions ??= { requests: [], sending: [], errors: {} }
@@ -37,7 +36,6 @@ export function foldCodexInteractions(s: Holder, ev: ConversationEvent): boolean
   return true
 }
 
-/** クリックだけでは回答済みにしない。複数カードもそれぞれ一度だけ送信。 */
 export function beginCodexResponse(s: Holder, id: string): boolean {
   const state = s.codexInteractions
   if (!state?.requests.some(r => r.request_id === id) || state.sending.includes(id)) return false

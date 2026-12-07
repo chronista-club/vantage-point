@@ -1,7 +1,3 @@
-/**
- * board-view の calculations（doc 55: 投影と表示所有権）。
- * 状態機械（toggleOpen / toggleForm）と float 幾何（初回既定値 / clamp / 移動 / リサイズ）を固定する。
- */
 import { describe, expect, it } from "vitest";
 import {
 	DEFAULT_BOARD_VIEW,
@@ -33,7 +29,6 @@ describe("toggleOpen / toggleForm（doc 55 §7 — 2 動詞 × 各 1 操作）",
 	});
 
 	it("閉時の form toggle は「切替先の form で開く」に化ける（doc 55 §7）", () => {
-		// 閉 × float で N → docked で開く（B = 前回のまま開く、と役割が分かれる）
 		expect(toggleForm(DEFAULT_BOARD_VIEW)).toMatchObject({
 			open: true,
 			form: "docked",
@@ -54,14 +49,14 @@ describe("toggleOpen / toggleForm（doc 55 §7 — 2 動詞 × 各 1 操作）",
 describe("initialFloatRect（doc 55 §9 — 縦 92% / 横 = 縦 × 1/√2 A4 比率 / 右寄せ）", () => {
 	it("縦 = workbench の 92%、横は A4 縦置き比率", () => {
 		const r = initialFloatRect(WB);
-		expect(r.h).toBe(Math.round(900 * 0.92)); // 828
-		expect(r.w).toBe(Math.round(r.h * Math.SQRT1_2)); // ≈ 586
+		expect(r.h).toBe(Math.round(900 * 0.92));
+		expect(r.w).toBe(Math.round(r.h * Math.SQRT1_2));
 	});
 
 	it("右端に寄り、縦は中央", () => {
 		const r = initialFloatRect(WB);
 		expect(r.x + r.w).toBeLessThanOrEqual(WB.w);
-		expect(r.x + r.w).toBeGreaterThan(WB.w - 20); // margin 12 で右寄せ
+		expect(r.x + r.w).toBeGreaterThan(WB.w - 20);
 		expect(r.y).toBe(Math.round((WB.h - r.h) / 2));
 	});
 
@@ -103,7 +98,7 @@ describe("moveRect / resizeRect（doc 55 §7.1 — 移動・リサイズ）", ()
 		expect(wider.w).toBe(600);
 		const narrower = resizeRect(base, "w", 450, 0, WB);
 		expect(narrower.x + narrower.w).toBe(right);
-		expect(narrower.w).toBe(FLOAT_MIN_W); // 最小で止まる
+		expect(narrower.w).toBe(FLOAT_MIN_W);
 	});
 
 	it("下辺リサイズは上端 anchor + workbench 下端で止まる", () => {

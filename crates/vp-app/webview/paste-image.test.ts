@@ -1,4 +1,3 @@
-/** 画像貼り付けの純関数（`pickImageFiles` / `bytesToBase64` / `toWirePayload`）。 */
 import { describe, expect, it } from "vitest";
 import {
 	bytesToBase64,
@@ -7,7 +6,6 @@ import {
 	toWirePayload,
 } from "./paste-image";
 
-/** DataTransfer の最小 stub（items だけ見る実装なので、それだけ模す）。 */
 function dt(files: Array<{ type: string; name?: string }>): DataTransfer {
 	const items = files.map((f) => ({
 		kind: "file" as const,
@@ -29,8 +27,6 @@ describe("pickImageFiles", () => {
 	});
 
 	it("⚠️ 同一画像の多形式（Shottr 実測）は PNG だけを 1 枚選ぶ", () => {
-		// 実測 2026-08-30: PNG 75KB / AVIF 28KB / JPEG 51KB / TIFF 1.5MB … の 9 フレーバー。
-		// 全部拾うと同じ絵が 9 枚添付され、TIFF を掴むと 20 倍のデータが IPC に乗る。
 		const got = pickImageFiles(
 			dt([
 				{ type: "image/tiff" },
@@ -55,7 +51,6 @@ describe("pickImageFiles", () => {
 	});
 
 	it("同じ type が複数 = 別々の画像なので全部返す", () => {
-		// 「type が全部違う」= 同一画像の多形式、という判別なので、重複があれば別画像扱い。
 		const got = pickImageFiles(dt([{ type: "image/png" }, { type: "image/png" }]));
 		expect(got).toHaveLength(2);
 	});
@@ -68,9 +63,8 @@ describe("bytesToBase64", () => {
 	});
 
 	it("⚠️ chunk 境界を越えてもスタックを溢れさせず正しい（0x8000 の倍数付近）", () => {
-		// `btoa(String.fromCharCode(...bytes))` の一撃は数 MB で引数が数百万個になり落ちる。
 		const n = 0x8000 * 2 + 5;
-		const bytes = new Uint8Array(n).fill(65); // 'A'
+		const bytes = new Uint8Array(n).fill(65);
 		const got = bytesToBase64(bytes);
 		expect(got).toBe(btoa("A".repeat(n)));
 	});

@@ -1,4 +1,3 @@
-// mem_1Cg5i626zphsJ9iXXXWCTE
 use vp_app::daemon_wire::LaneInfo;
 use vp_app::pane::{RepoPaneState, SidebarState};
 

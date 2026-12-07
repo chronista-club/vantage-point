@@ -1,11 +1,3 @@
-/**
- * directive dispatcher の判定（`directiveKeyOf`）の固定。
- *
- * 特に守るのは **非 Mac での Scene cyclic との棲み分け**: 「Cmd hold」は非 Mac で
- * Ctrl に折り畳まれるため、shift を通すと既存の `Ctrl+Shift+[ / ]`（Scene cyclic、
- * keybindings.ts）が `[` `]` directive と二重発火する（moody-blues 指摘 #2）。
- * Mac のローカル検証では不可視の経路なので、ここで机上固定する。
- */
 import { describe, expect, it } from "vitest";
 import { laneShortcutKeyOf,directiveKeyOf, type DirectiveKeyInput } from "./chord";
 
@@ -32,7 +24,6 @@ describe("directiveKeyOf", () => {
 	});
 
 	it("非 Mac: Ctrl+Shift+[ / ] は Scene cyclic の領域 — directive は発火しない", () => {
-		// keybindings.ts の cycleAppScene と二重発火しないことの固定（指摘 #2 の核心）。
 		expect(
 			directiveKeyOf(ev({ key: "[", ctrlKey: true, shiftKey: true }), false),
 		).toBeNull();
@@ -55,17 +46,10 @@ describe("directiveKeyOf", () => {
 		expect(directiveKeyOf(ev({ key: "Meta", metaKey: true }), true)).toBeNull();
 		expect(directiveKeyOf(ev({ key: "z", metaKey: true }), true)).toBeNull();
 		expect(directiveKeyOf(ev({ key: "f" }), true)).toBeNull();
-		// Mac では ctrlKey は directive の修飾ではない
 		expect(directiveKeyOf(ev({ key: "f", ctrlKey: true }), true)).toBeNull();
 	});
 });
 
-/**
- * `Cmd + 1〜9` — sidebar の `#N` badge が指す lane へ直接飛ぶ chord。
- *
- * ⚠️ **DIRECTIVE_TABLE には入れない**（あの表は Command Palette の出典で、数字 9 個は
- * ノイズになる）。数字は「動詞」ではなく宛先の指定なので語彙としても別物。
- */
 describe('laneShortcutKeyOf（Cmd + 数字）', () => {
   const ev = (o: Partial<DirectiveKeyInput>): DirectiveKeyInput => ({
     metaKey: false,

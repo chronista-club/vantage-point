@@ -1,4 +1,3 @@
-//! 登録 URL の native 操作。repo/path と Lane registry を照合してから保存へ渡す。
 use super::{boot::Boot, state::UiState};
 use crate::events::AppEvent;
 use crate::generated::sidebar_ipc::{LocalUrlsRequest, LocalUrlsResult};

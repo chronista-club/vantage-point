@@ -1,7 +1,3 @@
-/**
- * pr-list の純関数（doc 82）— 応答の検証 / 「この lane の PR」の先頭固定 / 2 段目の語彙 /
- * 取り直しの時刻表（消費者主導の poll）。
- */
 import { describe, expect, it } from "vitest";
 import {
 	branchSlug,
@@ -89,7 +85,6 @@ describe("parseLanePrs", () => {
 });
 
 describe("createPrPoller", () => {
-	/** 手動で進める時計（setInterval / clearInterval の差し替え）。 */
 	function fakeTimers() {
 		let next = 1;
 		const live = new Map<number, () => void>();

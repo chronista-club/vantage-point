@@ -1,8 +1,3 @@
-/**
-* fleet — mapping registry（純 calculation）の検証。
-* wire 形（midistage-profiles の serde tag 形式）→ FleetOp の写像を固定する。
-*/
-
 import { describe, expect, it } from "vitest";
 import { computeFeedback, deviceOf, mapControl, mapScriptAction } from "./fleet";
 
@@ -67,7 +62,7 @@ describe("mapControl — 防御", () => {
 	it("未知 device / 未知 type / 値欠落は null", () => {
 		expect(mapControl("KeyStage", { type: "knob", index: 0, value: 0.5 })).toBeNull();
 		expect(mapControl("Roto", { type: "mystery", index: 0 })).toBeNull();
-		expect(mapControl("Roto", { type: "knob", index: 0 })).toBeNull(); // value 欠落
+		expect(mapControl("Roto", { type: "knob", index: 0 })).toBeNull();
 	});
 
 	it("範囲外の値は clamp（wire の壊れた値で場を汚さない）", () => {

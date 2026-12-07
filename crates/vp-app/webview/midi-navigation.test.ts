@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import * as navigation from './midi-navigation';
 import type { LaneInfo } from './src/generated/LaneInfo';
 
-// mem_1Cfq8x3H5HHVsLDmvhYSKf
 const lane = (repo: string, name: string) => ({
   address: { repo, name, key: `${repo}/${name}` },
 }) as LaneInfo;

@@ -1,4 +1,3 @@
-/** 左 edge（doc 87）: Rail 列（Lanes / Actions / 設定）+ peek（名簿 / ACTIONS / 設定の索引）+ machine 帯。 */
 import { MidiPins, MIDI_PINS_CSS } from './MidiPins';
 import { requestingLaneCount } from './lane-progress';
 import { For, Show, createEffect, createMemo, type Component } from 'solid-js'
@@ -32,12 +31,6 @@ import { ShellRail, SHELL_RAIL_CSS } from "./ShellRail";
 import { SHELL_RAILS, type ShellRailId } from "./route";
 import { clickRail, currentRail, currentRoute, showRail, useRouteSync } from "./route-store";
 
-/**
- * 指定 path の repo accordion を view にスクロールして一瞬 flash させる。
- * タブ切替後の DOM 反映を待つため requestAnimationFrame 越しに実行する。
- * path は slash や特殊文字を含むので querySelector 属性セレクタのエスケープを避け、
- * 全 `.vp-proj` を走査して `data-path` 一致で引く。
- */
 function flashProject(path: string): void {
 	requestAnimationFrame(() => {
 		const target = Array.from(
@@ -53,21 +46,13 @@ function flashProject(path: string): void {
 }
 
 export function Shell() {
-	// pseudo-route を作業の選択に追随させ、#app-shell に場面を映す（doc 87 §3）。
 	useRouteSync();
 
-	// slim の badge 列は CURRENTs と同じく稼働中 repo のみを保存順で並べる（PAUSED は除外）。
 	const runningOrdered = createMemo(() =>
 		resolveRepoOrder(sidebar.processes, sidebar.currents_order).filter(isRunningProcess),
 	);
 
-	// 選んだ lane の行を見える位置へ寄せる（mako 2026-11-06「サイドバーも、表示されるように追随する」）。
-	// ピン / pad / ⌘N は画面外の lane も選ぶ。key は文字列の memo なので、同じ選択のままの配り直し
-	// （progress の更新など）では値が変わらず、user が別の repo を見に scroll した位置を奪わない。
-	// owner の展開を key に含めるのは、折りたたみ中に選ぶと行が hidden で寄せられず、展開が届いた時に
-	// もう 1 度寄せるため。名簿が見えているか（Lanes rail の peek が開いているか）も同じ理由で含める —
-	// Actions / 設定 / slim の間に選んだ lane へ、名簿が見えた瞬間に寄せる（doc 87 slice 1 で peek が
-	// 隠れる経路が増えた）。path は特殊文字を含むので属性セレクタでなく走査で引く（flashProject と同じ）。
+	// key に owner の展開と名簿の可視を含める: hidden の間は寄せられないので、見えた瞬間にもう 1 度寄せるため。
 	const followKey = createMemo(() => {
 		const addr = sidebar.active_lane_address;
 		if (!addr) return "";
@@ -78,7 +63,6 @@ export function Shell() {
 		return `${addr}|${owner?.expanded ? 1 : 0}|${rosterShown ? 1 : 0}`;
 	});
 	createEffect(followKey, (key) => {
-			// 名簿が見えていない間は寄せない（寄せても hidden の中で何も起きない）
 			if (!key || key.endsWith("|0")) return;
 			// 接尾辞は常に `|展開|名簿` の 4 文字。address 側を split しない（`|` を含んでも割れない）
 			const addr = key.slice(0, -4);
@@ -87,19 +71,11 @@ export function Shell() {
 				?.scrollIntoView?.({ block: "nearest" });
 		});
 
-	// 新規追加 repo の discoverability: セッション途中で追加された repo を flash して
-	// 見失わせない (タブが無くなったので tab 切替は不要、 scroll + highlight だけ)。
-	//
-	// 初回 populate (= app 再起動時の一括ロード / 復元) は「追加」ではないので flash しない。
-	// prevPaths を跨いで持ち、 最初に repo 群を受け取った push を初期ロードとして素通り
-	// させ、 それ以降の push で現れた差分だけを「追加」と見なす。
 	let prevPaths = new Set<string>();
 	let sawProjects = false;
 	createEffect(() => sidebar.processes.map(p => ({ path: p.path })), procs => {
 		const cur = new Set(procs.map((p) => p.path));
 		if (!sawProjects) {
-			// 初回ロード確定は「非空の push を初めて受けた時」。 それまで (mount 直後の空 state
-			// や repo 0 件) は prev を更新して待つ。
 			if (cur.size > 0) sawProjects = true;
 			prevPaths = cur;
 			return;
@@ -107,7 +83,6 @@ export function Shell() {
 		const added = procs.filter((p) => !prevPaths.has(p.path));
 		prevPaths = cur;
 		if (added.length === 0) return;
-		// 複数同時追加は稀。 最後に現れた 1 件を代表として reveal する。
 		flashProject(added[added.length - 1].path);
 	});
 
@@ -119,12 +94,6 @@ export function Shell() {
           <button aria-label="エラーを閉じる" onClick={() => reportSidebarError(null)}>×</button>
         </div>
       </Show>
-			{/* 左 edge = Rail 列 + peek（doc 87 §2 / §8 slice 1）。旧 sidebar のフル形 3 段は
-			    Lanes rail の peek（名簿）と Actions rail の peek（ACTIONS）に分かれ、⚙ 設定は
-			    列の下起点の歯車になった。`[` の full / slim は「peek を開いているか」に写る —
-			    slim = 列だけ（旧 slim 帯の repo badge と daemon dot は列の中に残す）。
-			    overlay 群（ContextMenu / ⌘K 等）は形に依らず常時 mount — 形は
-			    「一覧の見せ方」であって機能の有効/無効ではない。 */}
 			<ShellRail
 				registry={SHELL_RAIL_REGISTRY}
 				pathname={currentRoute()}
@@ -145,33 +114,21 @@ export function Shell() {
 					</Show>
 				}
 				peekFooter={
-					/* machine 帯（doc 58 ③ — machine scope）: daemon ⚙️ + hub + devices 🧲。
-					   健康なら 1 行、詳細は click で展開。どの rail でも peek の下端に残る。 */
 					<MachineStrip />
 				}
 			/>
 
-			{/* 右クリック context menu (Lane 行 / repo ヘッダ 共通、 singleton、 VP-204 PR-1)。 */}
 			<ContextMenu />
 
 
-			{/* Wire Inbox overlay panel (doc 34 §4 V1、 singleton)。 LaneRow の mailbox badge click で
-          window.vpWire.open(address) が呼ばれ、 選択 lane の wire 履歴 (read-only) + ack を表示する。 */}
 			<WirePanel />
 
-			{/* 設定面 (doc 59 / doc 87 §3、singleton)。route が `/settings` の間だけ center
-          (#host) に出る — 開閉の SSOT は route（入口は rail の歯車）。 */}
 			<SettingsPanel />
 
-			{/* PR 445 `s` directive: Lane / repo switcher picker overlay (singleton)。
-          Cmd hold s で window.vpLanePicker.open() が呼ばれて出現、 lane / repo を fuzzy 検索 + 選択。 */}
 			<LanePicker />
 
-			{/* GPUI 借用 #2: Command Palette (⌘K)。 全 Action (directive registry) を fuzzy 検索 + 実行。 */}
 			<CommandPalette />
 
-			{/* PR 445 `d` directive: 2-click delete confirm hint bar。 pending state 中だけ
-          sidebar 下端に表示、 1 秒以内に 2 回目で execute、 timeout で auto-dismiss。 */}
 			<Show when={deleteHintVisible()}>
 				<div class="vp-delete-hint">
 					<span class="vp-delete-hint-icon">⚠️</span>
@@ -179,8 +136,6 @@ export function Shell() {
 				</div>
 			</Show>
 
-			{/* PR 447 `l` directive: lane number switcher mode hint bar。 mode 中だけ表示。
-          1-9 のキー押下で expanded repo 内 lane を上から N 番目で lane:select。 5 秒 timeout。 */}
 			<Show when={laneSelectHintVisible()}>
 				<div class="vp-lane-select-hint">
 					<span class="vp-lane-select-hint-icon">🔢</span>
@@ -189,9 +144,6 @@ export function Shell() {
 				</div>
 			</Show>
 
-			{/* doc 57 §0 `a` directive: ACTIONS capture mode。数字で区画を選ぶと 1 行足って focus。
-          lane number mode と同じ帯（.vp-lane-select-hint）に相乗りする — 同時に立つことはなく、
-          見た目を 2 種類に増やす理由が無い。 */}
 			<Show when={captureHintVisible()}>
 				<div class="vp-lane-select-hint">
 					<span class="vp-lane-select-hint-icon">📝</span>
@@ -203,7 +155,6 @@ export function Shell() {
 	);
 }
 
-/** Lanes rail の peek — 名簿（CURRENTs / PAUSED、doc 58）+ MIDI pins。旧 sidebar フル形の上 2 段。 */
 function LanesPeek() {
 	const ordered = createMemo(() =>
 		resolveRepoOrder(sidebar.processes, sidebar.currents_order),
@@ -215,10 +166,6 @@ function LanesPeek() {
 				<Show when={requestingLaneCount(Object.values(sidebar.lanes_by_repo).flat()) > 0}>
 					<span class="vp-sidebar-requests" role="status">◆ 要求中 {requestingLaneCount(Object.values(sidebar.lanes_by_repo).flat())}</span>
 				</Show>
-				{/* repo 追加: 産む動詞は**親の行**に住む（mako 2026-08-20 — 「repo 増やすのは
-				    CURRENTS に。lane 増やすのは repo に」）。左で産んで右（main area）に
-				    現れる、という操作の流れを生成の系譜と一致させる。
-				    repo:add IPC → Rust 側 native folder picker → 登録 (VP-203)。 */}
 				<button
 					class="vp-sidebar-add"
 					title="repo を登録"
@@ -233,11 +180,7 @@ function LanesPeek() {
 				<Show
 					when={sidebar.processes.length > 0}
 					fallback={
-						/* ⚠️ lane 非依存の最後の逃げ道（moody-blues 指摘 2026-08-20）:
-						   「repo を登録」の常設入口は edge rail の + New menu に移ったが、
-						   rail は lane 不在（= repo 0 件）で帯ごと隠れる。この CTA が無いと
-						   新規 install 直後 / 全 repo 削除後に GUI から復帰できない
-						   （scope-cut-reachable-states — X で代替と言うには X が消えない条件が要る）。 */
+						/* repo 0 件では rail ごと隠れるので、この CTA が GUI から repo を登録する最後の入口になる。 */
 						<button
 							type="button"
 							class="vp-sidebar-empty-cta"
@@ -262,10 +205,6 @@ function LanesPeek() {
 	);
 }
 
-/**
- * Actions rail の peek — ACTIONS（doc 57、creo 段 = cloud scope）。旧 sidebar フル形の下段。
- * creo 依存（cloud scope）はこの peek に閉じ込める — 名簿と machine 帯は常に local（doc 58 ③）。
- */
 function ActionsPeek() {
 	return (
 		<div class="vp-creo-zone vp-actions-peek">
@@ -274,7 +213,6 @@ function ActionsPeek() {
 	);
 }
 
-/** Lanes rail の icon。input 待ちの lane が在る間は用事 dot を付ける（peek を見ていなくても届く）。 */
 function LanesRailIcon() {
 	const needsYou = () => {
 		const lanes = Object.values(sidebar.lanes_by_repo).flat();
@@ -293,10 +231,6 @@ function LanesRailIcon() {
 	);
 }
 
-/**
- * 左 edge の rail registry（doc 87 §4 — 増やせる部品の 1 つ目）。route / 順 / 起点は
- * `route.ts` の `SHELL_RAILS`（純データ）が SSOT で、ここは描画用の component を足すだけ。
- */
 const RAIL_VIEW: Record<ShellRailId, { icon: Component; peek: Component }> = {
 	lanes: { icon: LanesRailIcon, peek: LanesPeek },
 	actions: { icon: () => <CreoIcon name="ph:tray" size={16} />, peek: ActionsPeek },
@@ -312,16 +246,7 @@ export const SHELL_RAIL_REGISTRY: readonly RailDef[] = SHELL_RAILS.map((r) => ({
 	...RAIL_VIEW[r.id],
 }));
 
-/**
- * slim の列に並ぶ稼働中 repo badge（旧 SlimRail、sidebar view modes `[`）。PAUSED（停止中 repo）は除外。
- *
- * 情報は「repo の存在 / presence / 用事（awaiting）」の 3 点に圧縮する。操作は
- * 「badge click = Lanes の peek を開いて該当 repo を flash」の 1 動詞だけ — slim は監視の形で、
- * 操作を続けたくなったら peek を開くのが正（右の edge rail が「lane 級動詞の家」なのと
- * 対照的に、この列は動詞を持たない）。
- */
 function SlimBadges(props: { ordered: RepoPaneState[] }) {
-	// repo 内のどれかの lane が input 待ち（フル形の黄 dot と同じ源 = awaiting_input）。
 	const awaiting = (path: string): boolean => {
 		const lanes = sidebar.lanes_by_repo[path] ?? [];
 		return lanes.some((l) => sidebar.awaiting_input[laneAddressKey(l)]);
@@ -351,10 +276,6 @@ function SlimBadges(props: { ordered: RepoPaneState[] }) {
 	);
 }
 
-/**
- * shell layout の CSS。 creoui token (`var(--color-*)` / `var(--spacing-*)`) は
- * SIDEBAR_HTML_V2 が `creo-tokens.css` を inline 済なので、 ここは layout のみ定義する。
- */
 export const SHELL_CSS = `
 /* sidebar Live Token (--sb-*) の定義は :root に置く。 適用 (use site) は #sidebar-root
    以下に閉じているので他 pane を汚染しない。 :root 定義にする理由 = creo-ui Editor Mode

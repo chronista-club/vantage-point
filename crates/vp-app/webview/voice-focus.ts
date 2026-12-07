@@ -40,7 +40,6 @@ function consoleFocused(): boolean {
     .some(visibleVoiceElement)
 }
 
-/** Start the visible focused composer through its existing voice gate. */
 function startFocusedVoice(target: () => VoiceTarget | null): void {
   if (recording) return
   const destination = target()

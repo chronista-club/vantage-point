@@ -1,14 +1,3 @@
-//! event handler: **misc**（群を持たない小さな面 — session title / ink snapshot /
-//! debug log tail / device event / code pane / wire 履歴 / activity）。
-//!
-//! 旧 `run()` の match arm を fn ごとに移したもの（doc 60 §6 6-2 PR-5、2026-09-08）。本体は arm の
-//! 中身を 12 空白 dedent しただけ、arm の前のコメントは fn の doc へ移動。
-//!
-//! 触る state: `ui.sidebar_state`（titles / devices / activity）、`ui.debuglog_watch_gen`、
-//! `ui.update_applying`（read）。resource: `boot.webview` / `boot.rt_handle`。
-//! ⚠️ `resolve_session_titles` は `ui.sidebar_state.lanes_by_repo` を読む
-//! （書き手は LanesLoaded の arm。6-2 PR-7 で `on_lanes` へ）。
-
 use crate::event_proxy::EventLoopProxy;
 
 use super::boot::Boot;
@@ -20,23 +9,13 @@ use crate::webview::push_main;
 use crate::webview::push_sidebar::{self, push_sidebar_state};
 
 pub(super) fn resolve_session_titles(ui: &mut UiState, boot: &Boot) {
-    // VP-143 → doc 58 ②-c: 全 lane の **session ごと**に cc custom-title を resolve
-    // → diff → sidebar に push。poller (`spawn_session_title_poller`) が 5s 間隔で
-    // tick を送ってここに来る。resolve は read-only file I/O なので main thread
-    // blocking は無視できる範囲。
-    //
-    // 鍵は `{address}#{session}`（webview 側 `sessionNowKey` と同形 — now-line と
-    // 同じ語彙で session を指す）。conversation id を持つ session は jsonl を直接
-    // 特定（相部屋で他人の title を拾わない）、持たない session（Draft / TUI の
-    // 旧 wire）は root に限り従来の cwd 推定に fallback する（新規に嘘を増やさない
-    // — 非 root の cwd 推定は「最新 mtime = root の会話」とぶつかりやすい）。
+    // conversation id を持つ session は jsonl を直接特定する。cwd 推定は最新 mtime の root の会話を拾いやすいので root に限る。
     let mut changed = false;
     let mut current_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     for lanes in ui.sidebar_state.lanes_by_repo.values() {
         for lane in lanes {
             let address = lane.address.key();
             let cwd = std::path::Path::new(&lane.cwd);
-            // sessions registry 欠落（旧 wire / boot 窓）は root=1 の 1 session とみなす
             let entries: Vec<(u32, Option<String>, bool)> = match &lane.sessions {
                 Some(reg) if !reg.sessions.is_empty() => reg
                     .sessions
@@ -69,7 +48,6 @@ pub(super) fn resolve_session_titles(ui: &mut UiState, boot: &Boot) {
             }
         }
     }
-    // 既に消えた lane の stale entry 掃除
     let stale: Vec<String> = ui
         .sidebar_state
         .session_titles
@@ -92,9 +70,6 @@ pub(super) fn ink_snapshot(
     proxy: &EventLoopProxy<AppEvent>,
     rect: crate::webview::ink_snapshot::InkRect,
 ) {
-    // ink（対話面, doc 52 §3）: board pane（#ink-stage）を WKWebView.takeSnapshot で
-    // PNG 化する。保存先 dir は active lane の flat key で分ける（board と同じ空間）。
-    // completion（main thread）は InkSnapshotReady で event loop に戻す（proxy.clone）。
     let lane_key = ui
         .sidebar_state
         .active_lane_address
@@ -128,8 +103,6 @@ pub(super) fn ink_snapshot_ready(
     path: Option<String>,
     error: Option<String>,
 ) {
-    // ink: snapshot 完了/失敗を webview に返す（ink.ts が会話へ一行 + 画像を送る）。
-    // 成功と失敗で受け手の振る舞いが別なので event も 2 本（schema 参照）。
     match path {
         Some(p) => push_main::ink_snapshot(&boot.webview, p),
         None => push_main::ink_snapshot_error(&boot.webview, error.unwrap_or_default()),
@@ -142,8 +115,6 @@ pub(super) fn debug_log_watch(
     proxy: &EventLoopProxy<AppEvent>,
     source: String,
 ) {
-    // R sidebar の debug log（sidebar view modes）: 世代を進めて旧 tail を退場させ、
-    // 新しい tail thread を起こす（最後の watch が勝つ = 単一 tail）。
     use std::sync::atomic::Ordering;
     let generation = ui.debuglog_watch_gen.fetch_add(1, Ordering::Relaxed) + 1;
     match crate::debug_log::log_path(&source) {
@@ -161,7 +132,6 @@ pub(super) fn debug_log_watch(
 }
 
 pub(super) fn debug_log_unwatch(ui: &mut UiState, _boot: &Boot) {
-    // 世代を進めるだけで tail は次の poll で止まる（見ていない log は読まない）。
     use std::sync::atomic::Ordering;
     ui.debuglog_watch_gen.fetch_add(1, Ordering::Relaxed);
 }
@@ -174,9 +144,7 @@ pub(super) fn debug_log_chunk(
     lines: Vec<String>,
     generation: u64,
 ) {
-    // tail thread からの行群を R sidebar へ。退場直前の旧世代 thread が送った
-    // 残 chunk はここで棄てる（新 backlog の後に旧行が 1 回混ざる race の封じ）。
-    // stream なので replay は持たない（次の watch が毎回 backlog から始まる）。
+    // 退場直前の旧世代 thread が送った残 chunk は棄てる（新 backlog の後に旧行が混ざる race を防ぐ）。
     use std::sync::atomic::Ordering;
     if generation == ui.debuglog_watch_gen.load(Ordering::Relaxed) {
         push_main::debuglog_lines(&boot.webview, &source, reset, lines);
@@ -185,14 +153,10 @@ pub(super) fn debug_log_chunk(
 
 pub(super) fn device_event(ui: &mut UiState, boot: &Boot, payload: serde_json::Value) {
     tracing::debug!("🧲 device event: {}", payload);
-    // lnx 上の機材要約（`gears`）が変わった時だけ sidebar (Devices badge) と
-    // Devices pane（mount 合図）に push する。port 単位の event はここでは一覧に関与しない。
     if crate::pane::apply_device_event(&mut ui.sidebar_state.devices, &payload) {
         push_sidebar_state(&boot.webview, &ui.sidebar_state);
         push_main::render_devices(&boot.webview, &ui.sidebar_state.devices);
     }
-    // fleet 配線 (doc 49 LE-19): 操作入力 (control_event) は webview の mapping
-    // registry へ fire-and-forget 転送。受け手 (window.vpFleet) は gallery-panes.tsx。
     if let Some(js) = fleet_dispatch_js(&payload)
         && let Err(e) = boot.webview.evaluate_script(&js)
     {
@@ -200,9 +164,6 @@ pub(super) fn device_event(ui: &mut UiState, boot: &Boot, payload: serde_json::V
     }
 }
 
-/// ===== code pane（コードブラウザ P1）=====
-/// demand（CodeList / CodeRead）は blocking I/O を spawn_blocking に
-/// 逃し、結果 event で main thread に戻して push する（旧 File Explorer と同型）。
 pub(super) fn code_list(
     ui: &mut UiState,
     boot: &Boot,
@@ -227,10 +188,7 @@ pub(super) fn code_list(
     }
 }
 
-/// R sidebar の PR 節（doc 82）: lane の cwd を解決して daemon-control `lane/prs` を引く。
-///
-/// ⚠️ **失敗も応答として返す**（daemon 不在 / RPC 失敗 = `{"available":true,"error":…}`）。
-/// 黙って捨てると GUI は「読み込み中」のまま止まる。gh 不在は daemon 側が `available:false`。
+/// ⚠️ 失敗も応答として返す。黙って捨てると GUI は読み込み中のまま止まる。
 pub(super) fn lane_prs_fetch(
     ui: &mut UiState,
     boot: &Boot,
@@ -305,7 +263,6 @@ pub(super) fn code_file_result(
     push_main::code_file(&boot.webview, &lane, &rel_path, &payload);
 }
 
-/// Wire inbox (doc 34 §4 V1): fetch 結果を sidebar の vpWire 受け口へ push back。
 pub(super) fn wire_history_result(
     _ui: &mut UiState,
     boot: &Boot,
@@ -316,10 +273,6 @@ pub(super) fn wire_history_result(
     push_sidebar::wire_result(&boot.webview, payload);
 }
 
-/// engine usage meter: daemon から届いた snapshot を tray と全 window の sidebar に配る。
-///
-/// 値は app に 1 つ（`AppResources::usage`）。window ごとの `sidebar_state.engine_usage` は
-/// その写しで、`sidebar:state` の全量 push に乗って MachineStrip / AddSub に届く。
 pub(super) fn usage_updated<K>(
     app: &super::boot::AppResources,
     windows: &mut std::collections::HashMap<K, (UiState, Boot)>,
@@ -334,7 +287,6 @@ pub(super) fn usage_updated<K>(
     *app.usage.borrow_mut() = Some(snapshot);
 }
 
-/// 1 window の sidebar に usage を反映する（[`usage_updated`] が全 window に対して呼ぶ）。
 pub(super) fn usage_window(ui: &mut UiState, boot: &Boot, snapshot: crate::usage::UsageSnapshot) {
     ui.sidebar_state.engine_usage = Some(snapshot);
     push_sidebar_state(&boot.webview, &ui.sidebar_state);

@@ -1,7 +1,6 @@
 import { For, Show } from 'solid-js'
 import type { CodexInteraction } from '@chronista-club/agent-chat/protocol'
 
-/** MCP の入力値は下書きでは文字列、型への変換と制約検証は host が所有する。 */
 export function McpElicitationPanel(props: {
   request: CodexInteraction
   sending: boolean

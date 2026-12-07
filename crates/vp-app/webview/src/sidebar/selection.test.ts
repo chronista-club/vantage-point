@@ -1,5 +1,4 @@
 import { testPath } from '../../test-utils/paths'
-/** mem_1Cffk9CyL6uzCaHqQaT8Pi / mem_1Chc7y28v3X1hri93Jssv6 / mem_1CheEv2UjtQH929Mzx16ir — 4 辺閉じた選択枠・右端 1px 縦境界線・resizer・細身スクロールバー契約。 */
 import { readFileSync } from "node:fs";
 import { Window } from "happy-dom";
 import { describe, expect, it } from "vitest";
@@ -7,7 +6,6 @@ import { SHELL_RAIL_CSS } from "./ShellRail";
 
 const shellSource = readFileSync(testPath(import.meta.url, "./Shell.tsx"), "utf8");
 const rawShellCss = shellSource.match(/export const SHELL_CSS = `([\s\S]*)`;/)![1];
-// Shell.tsx の template literal 内の ${SHELL_RAIL_CSS} 展開を本番と同じ順で再現する
 const shellCss = rawShellCss.replace("${SHELL_RAIL_CSS}", SHELL_RAIL_CSS);
 const creoTokensCss = readFileSync(
 	testPath(import.meta.url, "../../node_modules/@chronista-club/creo-ui/dist/tokens.css"),
@@ -20,12 +18,10 @@ const creoShellsCss = readFileSync(
 const mainAreaRs = readFileSync(testPath(import.meta.url, "../../../src/webview/main_area.rs"), "utf8");
 const appCss = mainAreaRs.match(/r#"\n(html,body\{[\s\S]*?)<\/style>/)![1];
 
-// creo-ui の CSS Module hash 名は更新で変わり得るため、実 CSS から抽出して当て込む（構造変化時は即 fail）。
 const creoRegionClass = creoShellsCss.match(/\.([a-zA-Z0-9_-]+)\[data-region=rightEdge\]\{flex-direction:row-reverse\}/)![1];
 const creoRailClass = creoShellsCss.match(/\.([a-zA-Z0-9_-]+)\{[^}]*width:48px[^}]*border-right:1px solid var\(--color-surface-border\)/)![1];
 const creoPeekClass = creoShellsCss.match(/\.([a-zA-Z0-9_-]+)\[data-expanded=true\]\{[^}]*border-right:1px solid var\(--color-surface-border\)/)![1];
 
-/** 本番（main_area.rs + sidebar.tsx）と同じ theme と cascade 順でスタイルを注入する。 */
 function mountProductionStyles(doc: Window["document"]): void {
 	doc.documentElement.setAttribute("data-theme", "mint-dark");
 	doc.head.innerHTML = `<style>${appCss}</style><style>${creoTokensCss}</style><style>${creoShellsCss}</style><style>${shellCss}</style>`;
@@ -72,7 +68,6 @@ describe("Lane の選択面", () => {
 			document.documentElement.style.setProperty("--sb-selection-bg", "#26334a");
 			document.documentElement.style.setProperty("--color-brand-primary", "#ff00aa");
 
-			// 静止時: 5px 掴み幅と -2px 負 margin（1px track）を維持しつつ、中央 1px だけ content-box で塗る
 			const idle = window.getComputedStyle(resizer);
 			expect(idle.width).toBe("5px");
 			expect(idle.marginLeft).toBe("-2px");
@@ -83,7 +78,6 @@ describe("Lane の選択面", () => {
 			expect(idle.backgroundClip).toBe("content-box");
 			expect(idle.backgroundColor).toBe("#26334a");
 
-			// dragging 中は :not(:hover):not(.dragging) が外れ、main_area.rs の 5px 全幅ハイライトに戻る
 			resizer.classList.add("dragging");
 			const dragging = window.getComputedStyle(resizer);
 			expect(dragging.width).toBe("5px");
@@ -114,15 +108,12 @@ describe("Lane の選択面", () => {
 			const shell = document.querySelector(".vp-sidebar-shell")!;
 			const nav = document.querySelector('nav[aria-label="Rail"]')!;
 			const peek = document.querySelector("#peek")!;
-			// creo-ui の border-right が確実に評価されるよう --color-surface-border を明示
 			document.documentElement.style.setProperty("--color-surface-border", "#334455");
 
-			// .vp-sidebar-shell 自体は右境界線を持たない（slim 時の二重線・色干渉防止）
 			const shellStyle = window.getComputedStyle(shell);
 			expect(["", "none"]).toContain(shellStyle.boxShadow);
 			expect(["", "none"]).toContain(shellStyle.borderRightStyle);
 
-			// full 時: peek 右端に上から下まで通る 1px solid 縦境界線を引く（選択行線幅に影響されない）
 			document.documentElement.style.setProperty("--lg-hairline", "#1a2b36");
 			document.documentElement.style.setProperty("--sb-selection-border", "#7a889e");
 			document.documentElement.style.setProperty("--sb-selection-width", "3px");
@@ -130,7 +121,6 @@ describe("Lane の選択面", () => {
 			expect(fullPeek.boxSizing).toBe("border-box");
 			expect(fullPeek.borderRightStyle).toBe("solid");
 			expect(fullPeek.borderRightWidth).toBe("1px");
-			// creo-ui の --color-surface-border を上書きし、--lg-hairline 基調（+ --sb-selection-border 25% 調和）に追従する
 			expect(fullPeek.borderRightColor).not.toBe("#334455");
 			expect(fullPeek.borderRightColor).toBe("#1a2b36");
 			expect(SHELL_RAIL_CSS).toContain(
@@ -138,7 +128,6 @@ describe("Lane の選択面", () => {
 			);
 			expect(["", "none"]).toContain(fullPeek.boxShadow);
 
-			// slim 時: peek は data-expanded="false" で境界線を持たず、Rail 列の solid --lg-hairline のみ残る
 			peek.setAttribute("data-expanded", "false");
 			const slimPeek = window.getComputedStyle(peek);
 			expect(["", "none"]).toContain(slimPeek.borderRightStyle);
@@ -188,7 +177,6 @@ describe("Lane の選択面", () => {
 			document.documentElement.style.setProperty("--sb-selection-bg", "#26334a");
 			for (const id of ["#lead", "#sub"]) {
 				const row = window.getComputedStyle(document.querySelector(id)!);
-				// 右端へ突き出さず、padding-right も未選択行と揃えて文字位置を動かさない
 				expect(row.marginRight, id).toBe("0px");
 				expect(row.paddingRight, id).toBe(idleRow.paddingRight);
 				expect(row.borderTopLeftRadius, id).toBe("8px");
@@ -197,7 +185,6 @@ describe("Lane の選択面", () => {
 				expect(row.borderBottomLeftRadius, id).toBe("8px");
 				expect(row.backgroundColor, id).toBe("#26334a");
 			}
-			// 選択行の輪郭（::after）は 4 辺すべて閉じた border（border-right:0 を持たない）
 			const afterRule = shellCss.match(
 				/#sidebar-root \.creo-sidenav-link\[aria-current="page"\]::after\{([^}]*)\}/,
 			);

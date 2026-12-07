@@ -13,7 +13,6 @@ export const ACTIVITY_COLOR: Record<AgentActivity, string> = {
   thinking: 'var(--sb-activity-thinking, #c3b4e8)', working: 'var(--sb-activity-working, #a7c9ec)', waiting: 'var(--sb-activity-waiting, #ef777d)', completed: 'var(--sb-activity-completed, #527ec6)', idle: 'var(--sb-activity-idle, #8c98a5)', error: 'var(--sb-activity-error, #ef777d)',
 };
 
-/** Subscribe per session, including events that arrived before the sidebar mounted. */
 export function createAgentActivity(props: ActivityProps) {
   const [revision, setRevision] = createSignal(0);
   const key = () => props.session ?? props.lane?.sessions?.root ?? 1;
@@ -38,15 +37,12 @@ export function createAgentActivity(props: ActivityProps) {
     if (current) return 'idle';
     return props.connectorClass === 'conn-auto' || props.connectorClass === 'conn-run' ? 'working' : 'idle';
   };
-  // 会話の実行判定には connector 由来の推測を渡さず、観測した event の phase だけ返す。
   const observedPhase = () => live()?.phase;
   return { phase, observedPhase, timestamp };
 }
 
-/** The left-hand activity point also carries response freshness after Result. */
 export function ResponsePoint(props: ActivityProps) {
   const activity = createAgentActivity(props);
-  // ④ phase が変わった瞬間だけ 1 回 prism flip（mount 時の値では回さない）
   const flipping = createFlip(activity.phase);
   const age = () => Math.max(0, clockNow() - (activity.timestamp() ?? clockNow()));
   const freshness = () => age() < 5 * 60_000 ? 'fresh' : age() < 60 * 60_000 ? 'recent' : 'old';

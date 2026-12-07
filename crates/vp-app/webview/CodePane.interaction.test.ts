@@ -21,7 +21,6 @@ it.each(['production', 'development'])('requests the reopened lane in the same n
   try {
     evalDom(win, `window.sent=[]; window.ipc={postMessage: m => window.sent.push(JSON.parse(m))};`)
     evalDom(win, result.outputFiles[0].text)
-    // entry.tsx と同じ順序。二つの呼び出しの間では scheduler を進めない。
     evalDom(win, `view.openFor('vp/one'); pane.setLane('vp/one'); view.setActiveLane('vp/one');`)
     expect(evalDom(win, 'sent')).toEqual([{ t: 'code:list', lane: 'vp/one' }])
     evalDom(win, `view.openFor('vp/two'); pane.setLane('vp/two'); view.setActiveLane('vp/two');`)

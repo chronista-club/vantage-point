@@ -1,4 +1,3 @@
-// mem_1ChKFMEwUYWj5Qs6VLVkU4 — Grok の roster 能力表から貼り付け・通常送信まで。
 import { expect, it } from 'vitest'
 import { build } from 'esbuild'
 import { solidTestPlugin as solidPlugin, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'

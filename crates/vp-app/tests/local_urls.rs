@@ -1,7 +1,5 @@
-// mem_1CfkeiUePgFsbYoGtTeDpq
 use vp_app::local_urls::*;
 
-// mem_1Cg4Mh2158eTTSiPPymwWp
 #[test]
 fn discovered_url_probe_is_validated_without_creating_a_registration() {
     let dir = tempfile::tempdir().unwrap();

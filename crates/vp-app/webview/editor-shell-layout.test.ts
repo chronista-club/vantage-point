@@ -1,14 +1,4 @@
 import { testPath } from './test-utils/paths'
-/**
- * Editor の region の幅（doc 87 §8.3）— 本物の VpEditor と shell-layout を 1 つの document で動かす。
- *
- * ## ⚠️ 守るもの
- *
- * - Editor / MCP（Link hub は `host.setValue` を呼ぶ）で幅を変えると、`#sidebar-root` / `#app-shell` に効く。
- *   `:root` には書かない（子の inline に負けて届かない）
- * - **幅はテーマに入らない**。持ち主は shell-layout（`session.json`）で、テーマを切り替えても幅は変わらない
- * - Editor の登録・テーマの復元が、復元済みの幅を初期値（280px / 25%）で潰さない。Editor は今の幅を指す
- */
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'
@@ -58,7 +48,6 @@ const SHELL =
 	'<div id="app-shell"><div id="sidebar-root"></div><div id="shell-resizer-left"></div>' +
 	'<div id="host"></div><div id="shell-resizer-right"></div><div id="right-sidebar"></div></div>';
 
-/** `restoreFirst` を渡すと、Editor を mount する前に shell-layout の復元を当てる（起動順の片方）。 */
 function fixture(opts: { storage?: Record<string, string>; restoreFirst?: Record<string, unknown> } = {}) {
 	const win = new Window({
 		url: "http://localhost:12889",
@@ -152,7 +141,6 @@ it("Editor の変更は shell-layout の IPC で 1 回保存し、テーマの�
 it("先に復元された幅を、Editor の登録とテーマの復元が初期値で潰さない", async () => {
 	const win = fixture({
 		restoreFirst: layout(),
-		// テーマの保存値に幅の key があっても（書き出し JSON を手で戻した等）、テーマからは読まない
 		storage: {
 			"vp:editor:themes:v1": JSON.stringify({ version: 1, selected: "contrast-dark", custom: [], drafts: { "contrast-dark": { "shell.leftEdge.peek.width": 222 } } }),
 		},
@@ -216,7 +204,6 @@ it("境界の drag を確定すると、Editor の値も確定した幅に追従
 	pointer("pointerdown", 300);
 	pointer("pointermove", 400);
 	pointer("pointerup", 400);
-	// rect は happy-dom で 0、rail 列は測れないので既定の 48px を引く: 400 - 48
 	expect(callDom(win, () => win.shellLayoutState()).sidebarWidth).toBe(352);
 	expect(callDom(win, () => win.vpEditorHost.getValue("shell.leftEdge.peek.width"))).toBe(352);
 });
@@ -249,7 +236,6 @@ it("数の欄に打っている途中の値（範囲の外）は当てず、確�
 	for (const typed of ["4", "40", "400"]) {
 		input.value = typed;
 		dispatchDom(input, new win.Event("input", { bubbles: true }));
-		// 打っている途中（4 / 40）は範囲の外 — 幅は 300 のまま、180 にも 640 にも跳ねない
 		if (typed !== "400") expect(peekW(win), typed).toBe("300px");
 	}
 	expect(peekW(win)).toBe("400px");

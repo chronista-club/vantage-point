@@ -1,4 +1,3 @@
-/** doc 58 ②-a — sidebar 側 now-line store の往復（set → 上書き → null 消去）。 */
 import { flush } from 'solid-js';
 import { describe, expect, it } from "vitest";
 import { sessionNowKey } from "../../session-now-bridge";

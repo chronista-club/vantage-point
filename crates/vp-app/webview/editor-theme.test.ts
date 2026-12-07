@@ -1,5 +1,4 @@
 import { testPath } from './test-utils/paths'
-/** mem_1CfjZnPVNMbQrVauwF6W4C — app Editor, theme isolation and named persistence. */
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'
@@ -81,7 +80,7 @@ it('offers horizontal THEME / SIDEBAR / CHAT / MIDI / COMPONENT with controls gr
   expect(win.document.querySelector('[data-field="typography.size.l"]')).not.toBeNull()
   for (const id of ['typography.size.xs', 'typography.size.s', 'typography.size.m', 'typography.size.xl', 'layout.gap.sibling']) {
     expect(win.document.querySelector(`[data-field="${id}"]`)).toBeNull()
-    expect(callDom(win, () => win.vpEditorHost.getField(id))).toBeDefined() // 保存済みテーマとの互換性。
+    expect(callDom(win, () => win.vpEditorHost.getField(id))).toBeDefined()
   }
   expect(win.document.querySelector('[data-field="chat.text.body"]')).toBeNull()
   expect(win.document.querySelector('[data-field="shell.resizer.breathe.ms"]')).not.toBeNull()

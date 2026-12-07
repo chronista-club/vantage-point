@@ -1,16 +1,3 @@
-/**
- * pane kind registry（doc 87 §4 / §8.2）— center の種類を 1 枚の表から導く。
- *
- * ## ⚠️ ここで守るのは「1 行足せば全部に出る」こと（PL §5.2 の open-closed）
- *
- * 旧形は同じ pane の顔ぶれを別々の表に書いていた: `APP_PANE_IDS`（配置の住所）/ `APP_SCENES`（場）/
- * `PRESET_CYCLE`（巡回）/ `keybindings.ts` の数字キー / `entry.tsx` の kind → 住所 / `active-pane.ts` の
- * kind → DOM id。どれかを直し忘れると片肺の状態が作れた（旧体系では devices が kind の表にも場にも無く、
- * Devices を選んでも empty に落ちていた — LE-P4 PR1 で両方に補充した）。表を 1 枚にし、導出は純関数に
- * して、表に無い pane を誰も知らない形にする。
- *
- * 静的 DOM（main_area.rs）との 1:1 は `shell-registries.dom.test.ts`。
- */
 import { resolve } from "@chronista-club/creo-ui-layout";
 import { describe, expect, it } from "vitest";
 import {
@@ -25,7 +12,6 @@ import {
 	sceneHotkeysOf,
 } from "./app-pane-registry";
 
-/** 表に 1 行足した registry（拡張の契約を確かめる仮の pane）。 */
 const GALLERY: AppPaneDef = {
 	id: "gallery",
 	domId: "pane-gallery",

@@ -1,17 +1,9 @@
-/**
- * Lane 表示ヘルパーの単体テスト。
- *
- * 主眼は `isLaneAlive` — 「lane の生死を pid で測る」癖が gui (chat lane は
- * engine-less が正常形) で崩れ、 context menu が Restart ではなく Respawn を出す
- * バグを生んだ。 その退行をここで塞ぐ。
- */
 import { describe, expect, it } from "vitest";
 import type { LaneInfo } from "../generated/LaneInfo";
 import {
 	laneAddressKey,
 	isLaneAlive, laneBranch, laneConnector, laneCwdLabel } from "./lane";
 
-/** 最小の LaneInfo。 テストが着目する field だけ上書きする。 */
 function lane(over: Partial<LaneInfo> = {}): LaneInfo {
 	return {
 		id: "",
@@ -25,8 +17,6 @@ function lane(over: Partial<LaneInfo> = {}): LaneInfo {
 	} as LaneInfo;
 }
 
-/** root session の mode を sessions（registry snapshot）で表現する（doc 53 R1 — 旧
- *  console_mode field は退役。mode は wire の sessions だけが運ぶ）。 */
 function withRootMode(mode: string): Partial<LaneInfo> {
 	return {
 		sessions: {
@@ -40,32 +30,25 @@ function withRootMode(mode: string): Partial<LaneInfo> {
 describe("isLaneAlive", () => {
 	it("tui lane は pid の有無で生死が決まる", () => {
 		expect(isLaneAlive(lane({ ...withRootMode("tui"), pid: 1234 }))).toBe(true);
-		// PTY spawn 失敗 = Dead lane (dim 表示 + Respawn menu)
 		expect(isLaneAlive(lane({ ...withRootMode("tui"), pid: null }))).toBe(false);
 	});
 
 	it("sessions 欠落（boot 窓の placeholder）は tui 扱い = pid が生死を決める", () => {
-		// doc 53 R1: 導出の fallback は旧 serde default（"tui"）と同値。
 		expect(isLaneAlive(lane({ pid: null }))).toBe(false);
 		expect(isLaneAlive(lane({ pid: 99 }))).toBe(true);
 	});
 
 	it("chat lane は engine-less (pid=null) でも生きている", () => {
-		// doc 33: chat engine は submit 契機の lazy spawn。 pid=null は正常形であって Dead ではない。
 		expect(isLaneAlive(lane({ ...withRootMode("gui"), pid: null }))).toBe(true);
 	});
 
 	it("chat lane の生死は engine の起動状態で揺れない", () => {
-		// engine 起動中 (pid あり) と idle (pid なし) で判定が変わると、
-		// 同じ lane の context menu が時間で Restart / Respawn に化ける。
 		const idle = isLaneAlive(lane({ ...withRootMode("gui"), pid: null }));
 		const running = isLaneAlive(lane({ ...withRootMode("gui"), pid: 4321 }));
 		expect(idle).toBe(running);
 	});
 
 	it("root の mode で判定する — 非 root に chat が居ても root=tui なら pid が真実", () => {
-		// doc 53 R1 の壊し方テスト（root=tui のまま非 root だけ chat の A6 正規構成）:
-		// lane 単位の要約に落ちると「chat が 1 枚でもあれば生存」に化ける。
 		const mixed = {
 			sessions: {
 				root: 1,
@@ -80,7 +63,6 @@ describe("isLaneAlive", () => {
 	});
 });
 
-/** sub の最小 LaneInfo (laneConnector 用)。 */
 function sub(over: Partial<LaneInfo> = {}): LaneInfo {
 	return lane({
 		address: { repo: "vp", name: "feat" },
@@ -93,9 +75,6 @@ describe("laneConnector (FSM 投影)", () => {
 		expect(laneConnector(lane(), false)).toBe("conn-root");
 	});
 
-	// ⚠️ 壊れ方を固定する: #1004 (root → main) で sidebar だけ独自定数 "root" を
-	// 持っていたため、daemon が main を発行した瞬間に全 main lane が Sub 誤判定された
-	// (2026-08-19 実機)。現行 main + 全旧世代の予約名が Main と判定されることを世代網羅で固定。
 	it("予約名は現行 lead も旧世代 (conductor/root/main) も lead = conn-root", () => {
 		for (const name of ["lead", "conductor", "root", "main"]) {
 			const l = lane({
@@ -106,7 +85,6 @@ describe("laneConnector (FSM 投影)", () => {
 	});
 
 	it("flow_state が一次 source: プロンプト待ちの TUI claude (pid あり + idle) は消える", () => {
-		// 偽 WORKING の根治対象: dep symlink lane 等、 wire 活動が無いのに pid が生きている lane。
 		expect(
 			laneConnector(sub({ pid: 1234, flow_state: "idle" }), false),
 		).toBe("conn-dead");
@@ -124,7 +102,6 @@ describe("laneConnector (FSM 投影)", () => {
 	});
 
 	it("awaiting_user = needs-you (盤面で唯一光る状態)", () => {
-		// pid や他の signal に関係なく magenta diamond。
 		expect(
 			laneConnector(
 				sub({ flow_state: "awaiting_user", pid: null }),
@@ -167,12 +144,10 @@ describe("laneCwdLabel — 絶対 path は repo が持ち、 lane は差分だ�
 		expect(laneCwdLabel("/Users/makoto/work/other-clone", proj)).toBe(
 			"~/work/other-clone",
 		);
-		// home 推定が効かない形はそのまま (実害なし — tooltip は常に完全な path)。
 		expect(laneCwdLabel("/opt/work/proj", proj)).toBe("/opt/work/proj");
 	});
 
 	it("prefix が途中まで一致するだけの兄弟 dir を誤って相対化しない", () => {
-		// `<proj>-old` は `<proj>/` 配下ではない。 startsWith の境界に `/` を要求する所以。
 		expect(laneCwdLabel(`${proj}-old`, proj)).toBe("~/repos/vantage-point-old");
 	});
 
@@ -181,14 +156,6 @@ describe("laneCwdLabel — 絶対 path は repo が持ち、 lane は差分だ�
 	});
 });
 
-/**
- * ⚠️ **address は daemon が発行する。client は組み立てない。**
- *
- * 旧実装は `${repo}/${name}` を自分で組み、doc に「Rust の `key()` と byte-for-byte
- * 一致させる」と書く**手動の契約**だった。同じ写像が Rust 2 + TS 2 の計 4 箇所にあり、
- * Rust 内ですら食い違った記録がある。ここが組み立てに戻ると、daemon が形式を変えた日に
- * **active lane の強調が無音で消える**（比較は byte 一致なので）。
- */
 describe("laneAddressKey（daemon 発行の key を運ぶ）", () => {
 	it("daemon が発行した key をそのまま返す", () => {
 		const l = lane({
@@ -198,7 +165,6 @@ describe("laneAddressKey（daemon 発行の key を運ぶ）", () => {
 	});
 
 	it("⚠️ 組み立て直さない — repo/name と食い違う key でも key が勝つ", () => {
-		// 組み立てに戻ると、この test が「vp/name」を返して落ちる。
 		const l = lane({
 			address: { repo: "vp", name: "name", key: "daemon/lane/issued" },
 		} as Partial<LaneInfo>);
@@ -206,8 +172,6 @@ describe("laneAddressKey（daemon 発行の key を運ぶ）", () => {
 	});
 
 	it("key が空 = 旧 daemon の payload。旧 2 分節へ縮退する", () => {
-		// ⚠️ ここで新形を組み直さないのが要点 — 形式の知識を client に持たせない。
-		// 旧形なので読み側の `parse_address` が救済する。
 		const l = lane({
 			address: { repo: "vp", name: "foo", key: "" },
 		} as Partial<LaneInfo>);

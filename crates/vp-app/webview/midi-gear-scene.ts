@@ -2,7 +2,6 @@ import * as THREE from "three";
 import type { DeviceModel } from "./midi-device-scene";
 import { controlAddress, gearLayout, type GearMetadata } from "./midi-gear";
 
-/** Clone per view; shared CPU image sources stay in the cache, GPU resources are disposable. */
 export function createGearModel(id: string, root: THREE.Group, metadata: GearMetadata): DeviceModel | null {
 	const layout = gearLayout(metadata);
 	if (!layout) return null;
@@ -46,7 +45,6 @@ export function createGearModel(id: string, root: THREE.Group, metadata: GearMet
 	for (const part of metadata.parts) {
 		const node = nodes.get(part.name);
 		if (!node) continue;
-		// Metadata owns planar placement; preserve the GLB's modeled height/rotation.
 		const position = node.getWorldPosition(new THREE.Vector3());
 		position.x = part.center[0] / 100;
 		position.z = part.center[1] / 100;

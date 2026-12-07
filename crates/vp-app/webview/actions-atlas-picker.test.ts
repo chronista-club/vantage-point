@@ -1,4 +1,3 @@
-// mem_1Cg1m3LoeDu62UCKVT5UcA — the real Solid components in a DOM.
 import { expect, it } from 'vitest'
 import { build } from 'esbuild'
 import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'

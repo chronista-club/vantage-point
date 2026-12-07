@@ -1,4 +1,3 @@
-// mem_1CfFDAworjWMfDtjW5sPud — 照合待ちを会話末尾へ再挿入しない。
 import { expect, it } from 'vitest'
 import { build } from 'esbuild'
 import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, dispatchDom } from './test-utils/solid'
@@ -44,7 +43,6 @@ it('keeps unmatched input outside the timeline without resending, and restores i
     callDom(app, () => app.emit({ kind: 'codex_history', thread_id: 'thread',
       events: [{ kind: 'user_message', text: '進めていこう' }], user_message_ids: [sent()[1].request_id],
       in_flight: true, truncated: false }, 1))
-    // Native history can confirm the input before the independent submit ACK arrives.
     expect(window.document.querySelector('.conversation-stream')?.textContent?.match(/進めていこう/g)).toHaveLength(1)
     callDom(app, () => app.emit({ kind: 'submit_result', request_id: sent()[1].request_id, error: null }, 1))
     callDom(app, () => app.emit({ kind: 'codex_history', thread_id: 'thread', events: [], user_message_ids: [],

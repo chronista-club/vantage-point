@@ -1,17 +1,8 @@
-/**
- * `dispatch.ts` — Rust → webview 押し込みの単一受け口。
- *
- * ここで守るのは **「押し込みが黙って落ちない」** という、この module の存在理由そのもの。
- * 旧来 `window.X && window.X.y(...)` は bundle 準備前なら no-op で「成功」し、VP はその穴を
- * feature ごとの pull（旧 `lanes:ensure-all` 等、退役済）で埋めてきた。保留と順序が壊れると
- * 同じ穴が戻る。
- */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { PushEventEnvelope } from "./src/generated/Push";
 import { installDispatch, openDispatch, type PushHandlers } from "./dispatch";
 
-/** 呼ばれた動詞を到着順に記録する handler。 */
 function recordingHandlers(): { calls: string[]; handlers: PushHandlers } {
 	const calls: string[] = [];
 	return {
@@ -83,14 +74,11 @@ describe("dispatch", () => {
     } finally { vi.useRealTimers(); }
   });
 	beforeEach(() => {
-		// vitest の environment は node（`vitest.config.ts`）。dispatch.ts が触るのは
-		// `window.vpDispatch` だけなので、jsdom を持ち込まず最小の stub で足りる。
 		(globalThis as unknown as { window: unknown }).window = globalThis;
 		vi.resetModules();
 	});
 
 	it("install 前に届いた push を到着順で流す", async () => {
-		// module state（pending / handlers）は module 単位なので毎回読み直す。
 		const mod = await import("./dispatch");
 		mod.openDispatch();
 
@@ -99,7 +87,6 @@ describe("dispatch", () => {
 		dispatch({ t: "term:paste", text: "hi" });
 
 		const { calls, handlers } = recordingHandlers();
-		// install 前は 1 件も実行されていない（= 落としてもいない）。
 		expect(calls).toEqual([]);
 
 		mod.installDispatch(handlers);
@@ -117,7 +104,6 @@ describe("dispatch", () => {
 		mod.installDispatch(handlers);
 
 		dispatch({ t: "term:remove_lane", lane: "vp/root" });
-		// 直通なので install を待たずその場で実行される。
 		expect(calls).toEqual(["removeLane:vp/root"]);
 
 		dispatch({ t: "term:remove_session", lane: "vp/root", session: 7 });
@@ -125,7 +111,6 @@ describe("dispatch", () => {
 	});
 
 	it("保留分と直通分が 1 本の順序に並ぶ", async () => {
-		// 保留を先に流してから直通へ切り替わること（= install 境界で順序が入れ替わらない）。
 		const mod = await import("./dispatch");
 		mod.openDispatch();
 		dispatch({ t: "term:paste", text: "queued" });
@@ -138,7 +123,6 @@ describe("dispatch", () => {
 	});
 
 	it("lane 省略は null として渡る（lane 未選択）", async () => {
-		// schema の `optional` field。旧実装の `window.showLane(null, false)` に対応する。
 		const mod = await import("./dispatch");
 		mod.openDispatch();
 		const { calls, handlers } = recordingHandlers();
@@ -149,9 +133,6 @@ describe("dispatch", () => {
 	});
 
 	it("catch-up pull で埋めていた 2 面も保留される", async () => {
-		// 旧 `bastet:devices_fetch` / `board:demand` は「boot 窓で押し込みが落ちる」ことへの
-		// feature 別 pull だった（両方とも `ready` の replay に畳んで退役）。install 前の窓は
-		// **この保留が引き継ぐ**ので、ここが落ちると畳んだぶんの穴がそのまま開く。
 		const mod = await import("./dispatch");
 		mod.openDispatch();
 
@@ -166,7 +147,6 @@ describe("dispatch", () => {
 	});
 
 	it("optional field の省略は null として渡る（agents の相関 id）", async () => {
-		// `req` 省略 = 「応答を誰も拾わない」。旧実装は JS へ `null` を直書きしていた。
 		const mod = await import("./dispatch");
 		mod.openDispatch();
 		const { calls, handlers } = recordingHandlers();
@@ -178,12 +158,6 @@ describe("dispatch", () => {
 	});
 
 	it("成功と失敗が別 arm に分かれる（ink の snapshot 往復）", async () => {
-		// 1 event に `path` / `error` を両方 optional で載せると「どちらでもない」が型に載る。
-		// 受け手の振る舞いも別（成功 = 会話へ送る / 失敗 = 注釈を残して再送可能）なので、
-		// **2 event に分けたこと自体**をここで固定する。
-		//
-		// ⚠️ この往復の end-to-end は実機で撃てない（送信すると実際の会話へ投稿される）。
-		// 自動検証はここが唯一。
 		const mod = await import("./dispatch");
 		mod.openDispatch();
 		const { calls, handlers } = recordingHandlers();
@@ -195,8 +169,6 @@ describe("dispatch", () => {
 	});
 
 	it("音声入力の結果は、押した入力欄（lane + session）の宛先つきで届く", async () => {
-		// ink と同じく成功（入力欄に入れる）と失敗（理由を出す）を 2 event に分けてある。
-		// session を落とすと別の欄に文字が入るので、宛先の 2 つを両方運ぶことを固定する。
 		const mod = await import("./dispatch");
 		mod.openDispatch();
 		const { calls, handlers } = recordingHandlers();
@@ -211,7 +183,6 @@ describe("dispatch", () => {
 	});
 
 	it("install 前に届いた分は二重に流れない", async () => {
-		// `pending` を null にしてから flush するので、flush 中に届いた分も直通に乗る。
 		const mod = await import("./dispatch");
 		mod.openDispatch();
 		dispatch({ t: "term:paste", text: "once" });
@@ -220,7 +191,6 @@ describe("dispatch", () => {
 		mod.installDispatch(handlers);
 		expect(calls).toEqual(["paste:once"]);
 
-		// 2 度目の install でも保留は空なので、過去分が再生されない。
 		mod.installDispatch(handlers);
 		expect(calls).toEqual(["paste:once"]);
 	});

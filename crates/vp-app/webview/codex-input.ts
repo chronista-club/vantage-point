@@ -1,20 +1,13 @@
-/**
- * Codex の native 入力（queue / mode / permission）を `conversation:codex_input` で送る。
- * chatview と codex-settings-panel の両方から呼ぶので store 操作ごと関数にしてある。
- */
-
 import { flush } from 'solid-js'
 import { foldInto, type LaneChat, type Submission } from './chat-model'
 import { nextRequestId } from './console'
 
 type Ipc = { postMessage(m: string): void }
 
-/** 送信中の入力があるか（= 次の入力を受けない）。 */
 export function codexInputBusy(lc: LaneChat): boolean {
   return !!lc.state.codexInput
 }
 
-/** 戻り値 = 送れたか。ready でない queue には `refresh` 以外を送らない。 */
 export function sendCodexInput(
   lc: LaneChat,
   lane: string,

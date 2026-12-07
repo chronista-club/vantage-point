@@ -1,7 +1,6 @@
 import { isDeviceSupported } from "./midi-device-layout";
 import { createMidiDeviceView, type MidiDeviceView } from "./midi-device-view";
 
-/** daemon の `midi_service_status()` が返す 1 機材分の Luau スクリプト状態 */
 export interface ScriptStatusSummary {
 	gear_id: string;
 	path: string;
@@ -9,7 +8,6 @@ export interface ScriptStatusSummary {
 	error?: string | null;
 }
 
-/** Per-device use settings. The daemon owns the client and all MIDI I/O. */
 export interface Device {
 	gear_id: string;
 	profile_id: string;
@@ -21,10 +19,7 @@ export interface Device {
 	error?: string | null;
 }
 export interface MidiUseStatus {
-	/**
-	 * 旧 daemon（全体スイッチ撤去前）の値。`false` = 旧スイッチが OFF のままで、旧 daemon は
-	 * 機材ごとの切替を拒む。現行 daemon は旧 vp-app 互換の定数 `true` を返す（使用権は lnx の lease だけ）。
-	 */
+	/** 旧 daemon の全体スイッチ。`false` = OFF のままで旧 daemon は機材ごとの切替を拒む。現行 daemon は旧 vp-app 互換で常に `true` を返す。 */
 	enabled?: boolean;
 	connected?: boolean;
 	error?: string | null;
@@ -131,7 +126,6 @@ function element<K extends keyof HTMLElementTagNameMap>(
 	node.textContent = text;
 	return node;
 }
-/** 旧 daemon の全体スイッチが OFF のまま（版ズレ）。新 daemon では常に false。 */
 const legacyMasterOff = () => status.enabled === false;
 function stateLabel(device: Device): string {
 	if (device.error) return `接続エラー: ${device.error}`;

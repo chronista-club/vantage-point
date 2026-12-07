@@ -1,59 +1,19 @@
-//! Main EventLoop + window lifecycle
-//!
-//! ## アーキテクチャ方針 (Mac 版と同等 + Creo UI 統一)
-//!
-//! 「ネイティブ層ベース + WebUI on top」のハイブリッド構成。
-//! デザインシステムは **Creo UI** (mint-dark theme) を全ペインで共有。
-//!
-//! ```text
-//! ┌─── tao ネイティブウィンドウ (native chrome, menu, tray) ──┐
-//! │ ┌──────────┬───────────────────────────────────────┐ │
-//! │ │ sidebar  │   main area (単一 wry WebView)          │ │
-//! │ │ (Creo)   │   ┌─ pane-lane (xterm.js)─────┐   │ │
-//! │ │ repo  │   ├─ pane-devices (機材)────────────┤   │ │
-//! │ │ + Activ. │   └─ pane-empty   (no selection)───┘   │ │
-//! │ │ widget   │                                        │ │
-//! │ │ (~280px) │   active pane を kind 別に切替表示       │ │
-//! │ └──────────┴───────────────────────────────────────┘ │
-//! └──────────────────────────────────────────────────────┘
-//! ```
-//!
-//! - **ウィンドウ・メニュー・トレイ・レイアウト境界** は Rust (tao + muda + tray-icon)
-//! - **sidebar** は wry WebView (accordion + Activity widget、VP-95)
-//! - **main area** は単一 wry WebView (β 戦略、VP-100 Phase 2)。
-//!   PaneKind 別の content を全部 mount しておき、`window.setActivePane` で表示切替
-//! - **Creo UI tokens.css (mint-dark)** を各 WebView に inline して token 統一
-
-/// 起動 = resource の構築（`Boot`）。`run()` が最後まで所有する。
 mod boot;
-/// boot 窓の catch-up（`WebviewReady` で state を 1 つの list で撃ち直す）。
 mod catch_up;
 mod instance_guard;
-/// lane の見え方の調整役（activate_lane / conversation attach / roster / 未読印）。
 mod lane_view;
 mod midi_target;
-/// event handler: board / canvas / editor（board snapshot の投影、switch_lane、editor bridge、board mutate）。
 mod on_board;
-/// event handler: conversation（chat の submit / respond / mode / session 操作 / console / agents / OSC）。
 mod on_conversation;
-/// event handler: lanes（repo 一覧 / lane snapshot の到着 = model 更新・購読・session reconcile）。
 mod on_lanes;
 mod on_local_urls;
-/// event handler: misc（session title / inbox / ink / debug log / device / code / wire / activity）。
 mod on_misc;
-/// event handler: sidebar（sidebar IPC の効果実行 / update phase / settings overlay）。
 mod on_sidebar;
-/// event handler: terminal（PTY 出力 / keystroke / resize / paste）。
 mod on_terminal;
-/// event handler: 音声入力（push-to-talk の録音開始 / 停止 → 認識 → 入力欄へ返す）。
 mod on_voice;
-/// event handler: window（close / resize / move / focus / shell layout / menu / secondary window）。
 mod on_window;
-/// 復元と保存の 1 箇所（`Persist` = SessionState の所有者、doc 60 §8）。
 mod persist;
-/// sidebar IPC の解釈（state 遷移 + 効果要求）。
 mod sidebar_ipc;
-/// event loop の可変 state（`UiState`）。
 mod state;
 
 use tao::event::{Event, WindowEvent};
@@ -64,27 +24,12 @@ use crate::events::AppEvent;
 use crate::settings::Settings;
 use crate::webview::main_area::{self, MAIN_AREA_HTML};
 
-/// 起動時の window default size (LogicalPixel)。 with_inner_size と clamp 矯正後の値で
-/// 共用するため定数化。
 const DEFAULT_WINDOW_WIDTH: f64 = 1200.0;
 const DEFAULT_WINDOW_HEIGHT: f64 = 800.0;
 
-/// 最低 window size (LogicalPixel)。 sidebar 幅 280 (HTML 側 CSS `#sidebar-root` が司る) + 余裕ある main 領域 (820+) を
-/// 構造的に確保。 これ未満になる window は使用に耐えないため、 OS の min 制約 (drag 防止)
-/// と起動時 clamp (state restoration 後の矯正) の両方で下限として参照する。
 const MIN_WINDOW_WIDTH: f64 = 1100.0;
 const MIN_WINDOW_HEIGHT: f64 = 700.0;
 
-/// 開発者モード判定 (起動時の初期値計算に使用、runtime 切替は menu 経由)
-///
-/// 優先順位 (1Password 風の挙動):
-/// 1. `VP_DEVELOPER_MODE` env var が `1`/`true`/`yes`/`on` → 強制 ON
-/// 2. `VP_DEVELOPER_MODE` env var が `0`/`false`/`no`/`off` → 強制 OFF
-/// 3. Settings ファイル (`vp_config_dir()/vp-app.toml`) の `developer_mode` フィールド
-/// 4. それ以外 (未設定) → `cfg!(debug_assertions)` (debug ビルドは ON、release は OFF)
-///
-/// 起動後の runtime 切替 (View → Developer Mode メニュー) は app.rs の event loop で
-/// settings ファイルを更新しつつ、対応する menu item の状態を即時反映する。
 fn initial_developer_mode(settings: &Settings) -> bool {
     if let Some(b) = developer_mode_env() {
         return b;
@@ -95,41 +40,17 @@ fn initial_developer_mode(settings: &Settings) -> bool {
     cfg!(debug_assertions)
 }
 
-/// `VP_DEVELOPER_MODE` の解釈。`Some` = **env が実効値を固定している**（= 設定ページで
-/// 変えても効かない）。
-///
-/// [`initial_developer_mode`] から切り出したのは、設定ページが「この toggle は今 env に
-/// 固定されているか」を知る必要があるため（doc 59 P1）。受理する綴りの一覧を 2 箇所に
-/// 書くと、片方だけ増やしたときに「env は効いているのに UI は編集可能に見える」がすぐ生える。
 pub(super) fn developer_mode_env() -> Option<bool> {
     let v = std::env::var("VP_DEVELOPER_MODE").ok()?;
     match v.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
-        // 綴り違いは「指定なし」に倒す（file / debug_assertions のフォールバックへ）。
         _ => None,
     }
 }
 
-/// Creo UI design tokens (CSS custom properties、mint-dark default)
-///
-/// <https://github.com/chronista-club/creo-ui> packages/web が source。
-/// vp-app の 3 ペインすべてに inline して共通 token で描画する。
 pub const CREO_TOKENS_CSS: &str = include_str!("../../assets/creo-tokens.css");
 
-/// WebView 統合 (step 3a) 後の唯一の webview が `vp-asset://` で配信する asset。
-/// `MAIN_AREA_HTML` を `app/index.html` で、SolidJS bundle 2 本を外部 script として配信
-/// (doc 48 Phase 1 で inline → `<script src>` 化。`VP_WEBVIEW_DEV` 設定時は
-/// `webview::assets::serve` の disk-read が baked より優先され、cargo build なしの HMR になる)。
-///
-/// ## なぜ with_html ではなく custom protocol か (統合 origin fix)
-/// `with_html` で load した document は **about:blank = 不透明 (opaque) オリジン**になり、
-/// `localStorage` 等 origin 依存 API が `SecurityError` を throw する。統合で sidebar bundle を
-/// 同 document に inline した結果、`Shell()` が render 時に踏む `localStorage.getItem`
-/// (タブ状態の永続) で sidebar bundle が boot 中に落ち、`<Shell/>` が mount されず sidebar が
-/// 空になっていた。custom protocol で load すれば document origin = `vp-asset://app` の
-/// 実オリジンになり、統合前 (sidebar が `vp-asset://app/sidebar.html` を load していた頃) と
-/// 同じく localStorage が使える。
 const MAIN_VIEW_ASSETS: &[(&str, &[u8], &str)] = &[
     (
         "app/index.html",
@@ -148,10 +69,6 @@ const MAIN_VIEW_ASSETS: &[(&str, &[u8], &str)] = &[
     ),
 ];
 
-/// Sidebar + Main area の bounds をウィンドウサイズから計算 (VP-100 Phase 2)
-///
-/// WebView 統合 (step 3a): sidebar + main を統合した 1 WebView を window 全面に張る。
-/// sidebar(280px) | main の横分割は HTML 側 CSS flex (#app-shell) が司る。
 fn update_pane_bounds(webview: &WebView, window_size: tao::dpi::PhysicalSize<u32>, scale: f64) {
     let logical = window_size.to_logical::<f64>(scale);
     let _ = webview.set_bounds(Rect {
@@ -160,24 +77,12 @@ fn update_pane_bounds(webview: &WebView, window_size: tao::dpi::PhysicalSize<u32
     });
 }
 
-// R-0 (`docs/design/11-vp-app-refactor.md` § 3.0a / `mem_1CaaaDoXHZvhR46ZfLN6jx`):
-//   旧 `lane_address_key(&LaneAddressWire) -> String` 関数は `lane_address.rs::LaneAddressWire::key()`
-//   メソッドに移管 (G2 解消、 3 重実装の 1 元化)。 caller は `wire.key()` で同等の文字列を取れる。
-
-/// App のエントリポイント
-/// MIDI ピン（app 全体で 1 組 — `crate::midi_pins`）を webview の両 bundle へ配る script。
-///
-/// 1 document に 2 bundle（main / sidebar）が居るので、受け口は `window` の CustomEvent
-/// `vp:midi-settings`。`__vpMidiSettings` は bundle 評価前に撃った分を後から拾うための置き場（doc 81）。
 fn midi_settings_script(settings: &serde_json::Value) -> String {
     format!(
         "window.__vpMidiSettings={settings};window.dispatchEvent(new CustomEvent('vp:midi-settings',{{detail:window.__vpMidiSettings}}));"
     )
 }
 
-/// 起動時（その window へ）と、`midi:navigation` で保存した直後（**開いている全 window へ**）に撃つ。
-/// どの window の Editor（main）/ sidebar が変えても、全 window の両 bundle がこの 1 本で同じ値に揃う
-/// （片方が他方の store を import しない — doc 81）。
 pub(super) fn push_midi_settings(webview: &WebView, settings: &serde_json::Value) {
     if let Err(e) = webview.evaluate_script(&midi_settings_script(settings)) {
         tracing::warn!("vp:midi-settings の配信に失敗: {e}");
@@ -272,19 +177,14 @@ pub fn run() -> anyhow::Result<()> {
                 event,
                 scope,
             }) => {
-                // engine usage meter: app 全体の event。tray と**全** window に配る（focused だけに
-                // 送ると、他の window の MachineStrip / engine 選択が古いまま残る）。
                 if let AppEvent::UsageUpdated(snapshot) = event {
                     on_misc::usage_updated(&app, &mut windows, snapshot);
                     return;
                 }
-                // ログイン待ちも app 全体の状態（待てる席がプロセスに 1 つ）。全 window に配る。
                 if let AppEvent::AuthFlowPhase(phase) = event {
                     on_sidebar::auth_flow_phase_all(&app, &mut windows, phase);
                     return;
                 }
-                // app 宛て（window_id = None）の activity は全 window に配る。送り手はログイン成功
-                // 直後の引き直し（`app_proxy`）だけ — 5s poll は window ごとの proxy で来る。
                 if window_id.is_none()
                     && let AppEvent::ActivityUpdate(snap) = event
                 {
@@ -355,7 +255,6 @@ pub fn run() -> anyhow::Result<()> {
                     }
                     dispatch_window_event(event, ui, boot);
                 }
-                // ピンは app 全体で 1 組: どの window で保存しても、開いている全 window に配る。
                 if let Some(settings) = app.midi_pins.borrow_mut().take_broadcast() {
                     for (_, boot) in windows.values() {
                         push_midi_settings(&boot.webview, settings);
@@ -465,8 +364,7 @@ fn dispatch_window_event(event: AppEvent, ui: &mut state::UiState, boot: &boot::
         AppEvent::MidiUseCommand { payload } => on_misc::midi_use_command(boot, &proxy, payload),
         AppEvent::MidiUseResult { payload } => on_misc::midi_use_result(boot, payload),
         AppEvent::DeviceEvent { payload } => on_misc::device_event(ui, boot, payload),
-        // 通常は event loop が window へ振り分ける前に拾って全 window + tray に配る（app 全体の
-        // event）。ここに来るのは window 宛てに送られた時だけ — その window にだけ反映する。
+        // 振り分け前に usage_updated が全 window + tray へ配るので、ここには来ない。
         AppEvent::UsageUpdated(snapshot) => on_misc::usage_window(ui, boot, snapshot),
         AppEvent::EditorCommand {
             op,
@@ -656,8 +554,7 @@ fn dispatch_window_event(event: AppEvent, ui: &mut state::UiState, boot: &boot::
         }
         AppEvent::ActivityUpdate(snap) => on_misc::activity_update(ui, boot, *snap),
         AppEvent::UpdateFlowPhase(applying) => on_sidebar::update_flow_phase(ui, boot, applying),
-        // event loop が window へ振り分ける前に拾って全 window に配る（`auth_flow_phase_all`）。
-        // ここへは来ない。
+        // 振り分け前に auth_flow_phase_all が全 window へ配るので、ここには来ない。
         AppEvent::AuthFlowPhase(_) => {}
         AppEvent::UpdateCheckResult(result) => {
             crate::webview::push_sidebar::update_check_result(&boot.webview, result)
@@ -677,12 +574,8 @@ fn dispatch_window_event(event: AppEvent, ui: &mut state::UiState, boot: &boot::
 
 #[cfg(test)]
 mod main_view_asset_tests {
-    //! 統合 WebView (step 3a) の単一 HTML が vp-asset:// で配信でき、SolidJS bundle を
-    //! 外部 script (vp-asset://app/*.bundle.js) として参照・配信できること (doc 48 Phase 1)。
-    //! Bundle font / serve handler のテストは `webview::assets` module 側に分離。
     use super::*;
 
-    /// `MAIN_VIEW_ASSETS` で統合 HTML が `vp-asset://app/index.html` から取れる。
     #[test]
     fn main_view_html_servable_via_vp_asset() {
         let html =
@@ -693,9 +586,6 @@ mod main_view_asset_tests {
         assert_eq!(bytes, MAIN_AREA_HTML.as_bytes());
     }
 
-    /// 統合 HTML が sidebar mount point を持ち、bundle を外部 script として参照する
-    /// (doc 48 Phase 1: inline → `<script src>` 化。相対 src は page origin
-    /// `vp-asset://app/` により `app/*.bundle.js` に解決される)。
     #[test]
     fn main_area_html_references_external_bundles() {
         assert!(
@@ -712,8 +602,6 @@ mod main_view_asset_tests {
         );
     }
 
-    /// 外部化した bundle が `vp-asset://app/*.bundle.js` から配信できる
-    /// (baked 経路 = `VP_WEBVIEW_DEV` 未設定時の prod 挙動)。
     #[test]
     fn bundles_servable_via_vp_asset() {
         for (path, marker) in [
@@ -736,7 +624,6 @@ mod main_view_asset_tests {
 mod midi_settings_push_tests {
     use super::midi_settings_script;
 
-    /// 保存値そのもの（JSON literal）を置き場と event の両方へ渡す。null（未設定）も同じ形で配る。
     #[test]
     fn script_sets_the_snapshot_and_notifies_both_bundles() {
         let settings = serde_json::json!({"slots":[null],"colors":["#112233"],"dimGain":0.4});

@@ -1,94 +1,46 @@
-//! Sidebar 表示用 data model (Architecture v4 Process recursive 移行版)
-//!
-//! 旧版 (~ 2026-04-26) では Mac 由来の `Pane` / `PaneKind` (Agent/Canvas/Preview/Shell) を
-//! RepoPaneState 内に持っていた。 Architecture v4 (mem_1CaTpCQH8iLJ2PasRcPjHv) で
-//! **repo `/api/lanes` が SSOT** になったので、 vp-app local の Pane data model は撤去し、
-//! このファイルは sidebar の accordion 状態 + widget payload + active selection だけを
-//! 保持する役に絞った。
-//!
-//! ## sidebar 描画
-//!
-//! - Repo (= Runtime Process) accordion: `RepoPaneState`
-//! - Lane (= Session Process / lead/sub): `SidebarState.lanes_by_repo` (repo fetch 結果)
-//! - Agent (= Agent process / Conversation/Shell/...): Lane の中身として並列 row
-//!
-//! つまり Pane は廃止、 階層は **Repo → Lane → Agent** に統一。
-//!
-//! ## active selection
-//!
-//! `SidebarState.active_lane_address` で 1 つだけ active な Lane を持つ。
-//! 形式は Lane address の Display 表現 (`"<repo>/root"` / `"<repo>/sub/<name>"`)。
-
 use serde::{Deserialize, Serialize};
 
-// v1.0 柱 2 PR-1: ts-rs で Rust → TS 型を生成 (sidebar bundle 用)。
-// `#[cfg_attr(test, ...)]` で test build 時のみ `TS` derive を効かせ、
-// `cargo test -p vp-app` で `webview/src/generated/*.ts` を export する。
-// 生成 path 詳細 → `pane.rs::ts_rs_export` test module 参照。
 #[cfg(test)]
 use ts_rs::TS;
 
-/// repo 単位の sidebar accordion 状態 (Architecture v4: Process kind=Runtime)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct RepoPaneState {
-    /// 正規化パス (HashMap key 兼)
     pub path: String,
     pub name: String,
-    /// accordion 開閉状態 (default = 閉じる)
     #[serde(default)]
     pub expanded: bool,
-    /// Process state (running/dead/spawning 等、 daemon fetch から merge される)
-    /// sidebar JS が state badge 表示に使う
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
 }
 
 impl RepoPaneState {
-    /// 新規 repo state (accordion は閉じた状態で生成)
     pub fn new(path: impl Into<String>, name: impl Into<String>) -> Self {
         Self {
             path: path.into(),
             name: name.into(),
             expanded: false,
-            state: None, // ReposLoaded handler で fetch 後 merge
+            state: None,
         }
     }
 }
 
-/// hub の向こうに居る available node 1 件（`/api/health` の `hub_nodes[]` 要素）。
-///
-/// daemon 側 `HubNodeInfo` と同形。deserialize（`/api/health` 受け）と serialize
-/// （sidebar への push）の両面で使うため中間 mapping を持たない。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct HubNode {
-    /// daemon の identity（hostname 由来、hub registry の一意キー相当）
     pub handle: String,
-    /// 位置独立 routing key `nd_xxx`（hub S2 前は空 = daemon 側が omit するため default で受ける）
     #[serde(default)]
     pub node_id: String,
-    /// direct 到達 endpoint 候補数（hub S2 前は 0）
     #[serde(default)]
     pub endpoints_count: usize,
-    /// hub との常駐接続が今生きているか（hub protocol v0.6.0、relay registry snapshot 由来）。
-    /// false = registry には居るが relay は offline（stale / 切断中）。旧 daemon / 旧 hub は false。
     #[serde(default)]
     pub connected: bool,
 }
 
-/// ACTIONS の 1 件（`/api/health` の `actions[]` 要素、doc 57 Phase 3）。
-///
-/// daemon 側 `CreoAction` と同形。deserialize（`/api/health` 受け）と serialize
-/// （sidebar への push）の両面で使うため中間 mapping を持たない（[`HubNode`] と同じ流儀）。
-///
-/// ⚠️ `bucket` / `order` を enum や必須にしないのは、**creo の言い分をそのまま運ぶ**ため。
-/// 空文字（creo の UI から手で tag を付けた memory 等）は webview の `normalizeActions` が
-/// TODOs 末尾へ丸める — 正す場所を 1 箇所に閉じる。
+/// ⚠️ `bucket` / `order` を enum や必須にしないのは creo の値をそのまま運ぶため（空文字は webview の `normalizeActions` が丸める）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct ActionItem {
-    /// creo の memory id（`mem_xxx`）。Action の同一性はこれ 1 本。
     pub id: String,
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
@@ -102,21 +54,16 @@ pub struct ActionItem {
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub client_id: Option<String>,
-    /// タイトル + 内容。1 行目がタイトル、2 行目以降が内容。
     #[serde(default)]
     pub text: String,
-    /// 完了（creo の `status == "done"`）。
     #[serde(default)]
     pub done: bool,
-    /// 区画（`metadata.vp.bucket`）。未設定は空文字。
     #[serde(default)]
     pub bucket: String,
-    /// 区画内の並び（`metadata.vp.order`）。未設定は空文字。
     #[serde(default)]
     pub order: String,
 }
 
-/// A destination offered by Creo; independent of the active Project.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct ActionAtlas {
@@ -136,79 +83,40 @@ pub struct ActionAtlas {
     pub owner: Option<String>,
 }
 
-/// Activity widget の payload
-///
-/// 5-10 秒間隔で Rust 側が `/api/health` (HTTP) + `repos/list` +
-/// `registry.list` (Unison、doc 45 段 3) を fetch して更新、sidebar に push する。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct ActivitySnapshot {
-    /// daemon 到達可否
     pub node_online: bool,
-    /// `/api/health` から取得 (オフライン時 None)
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub daemon_version: Option<String>,
-    /// daemon の起動時刻 (ISO 8601、オフライン時 None)
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub daemon_started_at: Option<String>,
-    /// 登録 repo数
     pub repo_count: usize,
-    /// 稼働中 process 数 (`registry.list`)
     pub running_repo_count: usize,
-    /// chronista-hub federation 接続状態（`/api/health` の `hub`、Daemon 横に表示）。
-    /// `"connected"` / `"connecting"` / `"disconnected"` / `"disabled"`、未取得 or 旧 daemon は空文字。
     #[serde(default)]
     pub hub: String,
-    /// hub の向こうに居る available nodes（`/api/health` の `hub_nodes`、自 daemon 除外・dedup 済）。
-    /// Hub 行の下に常時リスト表示する。未接続 / 旧 daemon は空。
     #[serde(default)]
     pub hub_nodes: Vec<HubNode>,
-    /// hub 接続の credential 提示結果（`/api/health` の `hub_auth`）。
-    /// `"credentialed"` / `"anonymous"`、未接続 / 旧 daemon は空文字。
-    /// Hub 行の Login / Logout ボタン切替に使う（file でなく接続の真実）。
     #[serde(default)]
     pub hub_auth: String,
-    /// 宛先ごとの credential 状態（`"hub"` / `"creo"` → `"valid"` | `"expired"` | `"none"`）。
-    ///
-    /// ⚠️ `hub_auth` と混同しないこと。あちらは **hub 接続がどう成立したか**なので hub を
-    /// 切っていると何も分からない。こちらは local file の判定なので、**hub と無関係に
-    /// 「creo にログイン済みか」が言える**（doc 57 Phase 2 の Creo ID 行が独立する根拠）。
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub auth_targets: std::collections::BTreeMap<String, String>,
-    /// L1 lifecycle: repo presence map（repo path → `"connected"`|`"unregistered"`
-    /// |`"unregistered"`、`/api/health` の `processes[]` 由来）。sidebar の repo 行が `proc.path`
-    /// で引いて ●◐○ dot を描く。daemon-canonical（doc 27 §3.2 / Model Q）。
     #[serde(default)]
     pub presence: std::collections::HashMap<String, String>,
-    /// in-app update: 新しい release が GitHub にあるか（`/api/health` の `update_available`）。
-    /// sidebar Daemon widget の「更新する」ボタンの表示 gate。旧 daemon は false。
     #[serde(default)]
     pub update_available: bool,
-    /// アイドルとみなすまでの分数（`/api/health` 由来、doc 59 P3）。
-    /// **0 = 未取得**（旧 daemon / オフライン）で、webview 側が既定 5 分に倒す。
     #[serde(default)]
     pub idle_timeout_minutes: u64,
-    /// 最新 release version（ボタン label「更新する ⤴ vX.Y.Z」用、未取得は None）。
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub latest_version: Option<String>,
-    /// in-app update: 適用フロー実行中か。health 由来ではなく GUI local 状態
-    /// （`AppEvent::UpdateFlowPhase`）で、「更新する」ボタンを「更新中…」表示に切り替える。
     #[serde(default)]
     pub update_applying: bool,
-    /// ログイン待ち（browser の callback 待ち）の宛先（`"hub"` | `"creo"`、待っていなければ None）。
-    /// `update_applying` と同じく health 由来ではない GUI local 状態
-    /// （`AppEvent::AuthFlowPhase`）で、Login ボタンを「キャンセル」表示に切り替える。
     #[serde(default)]
     pub auth_in_flight: Option<String>,
-    /// ACTIONS（doc 57 Phase 3）— daemon が creo-memories から 30s poll で温めた一覧。
-    /// sidebar 下部の ACTIONS 区画に出る。repo mode / 未取得 / 旧 daemon は空。
     #[serde(default)]
     pub actions: Vec<ActionItem>,
-    /// ACTIONS の版。**内容が変わった時だけ**上がる。`0` = 未取得（旧 daemon もここに落ちる）。
-    ///
-    /// ⚠️ webview はこの値が**変わった時だけ**当てる。5s ごとの push で毎回当て直すと、
-    /// 編集中の行が書き戻されて caret が飛ぶ。`u64` にしないのは ts-rs が `bigint` を吐いて
-    /// JSON の number と噛み合わなくなるため。
+    /// ACTIONS の版（内容が変わった時だけ上がる、`0` = 未取得）。
+    /// ⚠️ webview は変わった時だけ当てる（毎回当てると編集中の caret が飛ぶ）。`u64` にすると ts-rs が `bigint` を吐くので使わない。
     #[serde(default)]
     pub actions_rev: u32,
     #[serde(default)]
@@ -226,115 +134,47 @@ pub struct ActivitySnapshot {
     pub actions_imported: bool,
 }
 
-/// Sidebar 全体の state (sidebar webview に渡す)
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct SidebarState {
-    /// Runtime Process (= 旧 "repos") の list
     pub processes: Vec<RepoPaneState>,
-    /// Activity widget payload
     #[serde(default)]
     pub activity: ActivitySnapshot,
-    /// repo_path → Lane list (repo `/api/lanes` から fetch)
-    /// 関連 memory: mem_1CaSugEk1W2vr5TAdfDn5D (多 scope architecture)
-    /// 起動時に再 fetch されるので disk persistence は実質意味薄いが、Serialize は維持
     #[serde(default)]
     pub lanes_by_repo: std::collections::HashMap<String, Vec<crate::daemon_wire::LaneInfo>>,
-    /// 現在 active な Lane の address (Display 形 `"<repo>/root"` 等)
-    /// app 全体で 1 つだけ。 `lane:select` IPC で更新される。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_lane_address: Option<String>,
-    /// doc 44 D4: repo_path → **開発起点 lane 名**（Repo Host の帳簿が解決した値）。
-    ///
-    /// `active_lane_address`（注視 = 今見ている lane）とは**別物**。D5 が明示的に分けており、
-    /// 注視は click ごとに動くが起点は明示指定した時だけ動く。sidebar は起点 lane 行に
-    /// star icon を出し、context menu から再指定できる。
-    ///
-    /// 値は lane **名**（address ではない）— 起点は repo ごとに 1 本なので
-    /// `<repo>` 部分は key 側の path と冗長になる。
-    ///
-    /// ⚠️ `skip_serializing` にしてはいけない: この struct は webview への push payload
-    /// でもあるので、skip すると Rust 側だけ更新されて sidebar に永久に届かない。
-    /// 空の時だけ省く（`session_titles` 等と同じ扱い）。
+    /// ⚠️ `skip_serializing` にしてはいけない — webview への push payload でもあるので、sidebar に永久に届かなくなる。
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub origin_by_repo: std::collections::HashMap<String, String>,
-    /// main area に Devices pane（machine scope の機材）を出しているか。
-    /// `active_lane_address` と **mutually exclusive** ── true の間は lane を選んでいない。
-    /// `devices:select` IPC で立ち、lane を選ぶと倒れる（`activate_lane`）。
     #[serde(default)]
     pub devices_active: bool,
-    /// Currents セクションの repo 表示順 (path の順)。
-    ///
-    /// `SessionState.currents_order` から push される。 sidebar JS は Currents
-    /// rendering 時に this list の順で並び替える (list に無い path は末尾、 daemon order 維持)。
-    /// `None` なら順序指定なし (daemon registration 順)。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub currents_order: Option<Vec<String>>,
-    /// Lane が cc の input 待ち状態かどうか (OSC 99 final-chunk 受信 = true)。
-    /// Key: Lane address、 Value: true なら sidebar 行右端に黄 dot + pulse 表示。
-    /// `OscNotification` event で `insert(addr, true)`、 `lane:select` で対応 Lane を `remove`。
     #[serde(default)]
     pub awaiting_input: std::collections::HashMap<String, bool>,
-    /// Canvas (Board) 着信の per-Lane 未読 count (bug: canvas 可観測性 D)。
-    /// Key: Lane address (`"<repo>/root"` 等)、 Value: 現在 active でない lane に
-    /// show が着いた回数。 `CanvasMessage`(show) で increment、 `lane:select` (activate_lane) で
-    /// 対応 Lane を 0 reset。 `awaiting_input` (HITL/OSC = 黄 dot) とは**別 sink** =
-    /// sidebar で Canvas 専用 icon (Phosphor easel) を出し「用事」と「絵が届いた」の語彙を分ける。
-    /// disk persist 不要 (起動で 0)。
     #[serde(default)]
     pub canvas_unread: std::collections::HashMap<String, u32>,
-    /// VP-143: per-Lane の cc session display name (`/rename` で設定された custom-title)。
-    /// Key: Lane address、 Value: title 文字列。
-    /// `~/.claude/projects/<encoded-cwd>/<latest>.jsonl` の `custom-title` entry を polling
-    /// で抽出して populate (`session_title` module + `session_title_poller`)。
-    /// `/rename` 未実行 lane は entry なし → JS 側で branch 名 fallback。
-    /// disk persist 不要 (起動時に再 resolve)、 skip_serializing で軽量化。
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub session_titles: std::collections::HashMap<String, String>,
-    /// lnx 上の機材要約（daemon の `gears` event で全量置換）。sidebar の Devices badge が読む。
-    /// disk persist 不要 (起動時 0)。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<DeviceSnapshot>,
-    /// engine usage meter（spec mem_1ChMLKCMUvC73JHTLjG3xg）: daemon "daemon-usage" の最新 snapshot。
-    /// MachineStrip のゲージと sub lane 作成の engine 選択が読む。未取得 = None（UI は従来の表示に
-    /// 倒れる = fail-open）。app 全体で 1 つの値を全 window に配る（`AppEvent::UsageUpdated`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub engine_usage: Option<crate::usage::UsageSnapshot>,
-    /// doc 30 §5-3 / lanes 購読 self-heal: per-repo の Daemon "lanes" channel 購読フェーズ。
-    /// Key: repo_path。 Value は 3 値モデル (entry 有無 + 2 文字列):
-    ///
-    /// - entry なし (absent) = 初期 (購読開始〜初回 snapshot 未受信)。 `hintFor` は `📡 loading lanes…`
-    /// - `"stalled"` = open / subscribe / 初回 snapshot が timeout (Daemon lanes channel 無応答 or QUIC 未接続)。 `LanesError` で挿入。 `hintFor` は `⚠️ lane 接続が停滞 — daemon restart で復帰`
-    /// - `"ready"` = snapshot を 1 度でも受信 (`LanesLoaded` で挿入、 以後 entry は残る)。 lane 0 本なら `hintFor` は `📡 lane なし`
-    ///
-    /// stall→ready は復帰時の snapshot で上書きされ自動解消 (self-heal と連動)。 起動時は全 repo entry
-    /// なしなので `skip_serializing_if = is_empty` で初期は wire に出ない (disk 非永続なので実害なし)。
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub lane_sub_state: std::collections::HashMap<String, String>,
 }
 
-/// lnx 上の 1 機材の要約（sidebar の Devices badge と Devices pane の mount 合図に使う）。
-///
-/// 正本は daemon の `DeviceEvent::Gears`（lnx-server の snapshot から daemon が畳んだ値）。
-/// vp-app は全量置換で受けるだけで、OS の CoreMIDI port は扱わない。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct DeviceSnapshot {
     pub gear_id: String,
     pub name: String,
-    /// lnx が接続を確認している
     pub present: bool,
-    /// VP の session が active な lease を持っている
     pub held: bool,
 }
 
-/// device event payload (wire `DeviceEvent` の生 JSON、 tag="kind") を機材一覧に適用する
-/// 純粋計算。 変更があれば true (= caller が push_sidebar_state する)。
-///
-/// - `gears`: lnx 上の機材要約で**全量置換**（同値なら false）
-/// - それ以外（port 単位の `device_connected` / `control_event` 等）: 一覧には関与しない (false)。
-///   port 単位の event は `editor_bridge::fleet_dispatch_js` が別に扱う（`vp:midi-unavailable` 等）
 pub fn apply_device_event(devices: &mut Vec<DeviceSnapshot>, payload: &serde_json::Value) -> bool {
     if payload.get("kind").and_then(|v| v.as_str()) != Some("gears") {
         return false;
@@ -406,8 +246,6 @@ mod tests {
         }
     }
 
-    /// 撤去した field（`widget` / `unread_notifications` / `lane_inboxes` / `active_component` /
-    /// `RepoPaneState.port`）を持つ旧形の JSON も読めること（未知 key は無視 = `deny_unknown_fields` 禁止）。
     #[test]
     fn sidebar_state_ignores_retired_fields() {
         let json = r#"{"processes":[{"path":"/x","name":"x","expanded":true,"port":33000}],
@@ -421,17 +259,9 @@ mod tests {
         assert!(!parsed.devices_active);
     }
 
-    /// v1.0 柱 2 PR-1: ts-rs export が `webview/src/generated/` に `.ts` を吐くこと。
-    ///
-    /// `#[ts(export)]` を付けた型は ts-rs が自動 export test を生成するので、
-    /// `cargo test -p vp-app` を回せば binding は必ず最新化される。 本 test は
-    /// 「sidebar push の SSOT 型 = `SidebarState`」 の export 結果が実在することの
-    /// regression guard ── 出力先 path が壊れたら即座に気付ける。
     #[test]
     fn ts_rs_export_sidebar_state_generates_file() {
-        // ts-rs の自動生成 export test を明示的に呼んでファイルを書き出す。
-        // ts-rs 12 で `export_all` に Config が必須化。`from_env()` で `.cargo/config.toml` の
-        // `TS_RS_EXPORT_DIR`（= crates/vp-app）を効かせ、自動 export test と同じ出力先に揃える。
+        // ts-rs 12 の `export_all` は Config 必須。`from_env()` で `TS_RS_EXPORT_DIR` を効かせ、自動 export test と出力先を揃える。
         <SidebarState as TS>::export_all(&ts_rs::Config::from_env())
             .expect("SidebarState binding export 失敗");
         let manifest = env!("CARGO_MANIFEST_DIR");
@@ -456,9 +286,7 @@ mod tests {
         assert_eq!(devs.len(), 2);
         assert_eq!(devs[0].gear_id, "roto");
         assert!(devs[0].held && !devs[1].held);
-        // 同値の再配信（daemon-device 再接続時の snapshot 等）は push しない
         assert!(!apply_device_event(&mut devs, &gears));
-        // port 単位の event は一覧に関与しない（ノブ操作で SidebarState を撃たない）
         for port_event in [
             json!({"kind":"device_connected","port_name":"Roto-Control","has_input":true,"held":false}),
             json!({"kind":"device_disconnected","port_name":"Roto-Control"}),
@@ -467,13 +295,11 @@ mod tests {
             assert!(!apply_device_event(&mut devs, &port_event), "{port_event}");
         }
         assert_eq!(devs.len(), 2);
-        // 形の崩れた gears は無視（一覧を壊さない）
         assert!(!apply_device_event(
             &mut devs,
             &json!({"kind":"gears","gears":"x"})
         ));
         assert_eq!(devs.len(), 2);
-        // lnx 喪失 = 空で全量置換 → badge が消える
         assert!(apply_device_event(
             &mut devs,
             &json!({"kind":"gears","gears":[]})

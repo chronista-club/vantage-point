@@ -1,9 +1,3 @@
-/**
- * `code-view.ts` — code pane の view 状態（純関数部）。
- *
- * ⚠️ board-view と違い float が無いので、状態遷移は open 1 bit だけ。
- * ここが薄いのは設計どおり（「DOM に触らない / 形は 1 つ」を守る限り薄いまま）。
- */
 import { describe, expect, it } from "vitest";
 import { DEFAULT_CODE_VIEW, toggleOpen } from "./code-view";
 

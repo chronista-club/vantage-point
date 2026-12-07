@@ -1,10 +1,3 @@
-/**
- * Command Palette（⌘K）— GPUI 借用 epic #2 の visible payoff。
- *
- * `Cmd/Ctrl + K` で sidebar 全面 overlay を開き、 **全 Action（directive registry）** を
- * fuzzy 検索 + ↑↓ navigate + Enter で実行する。 各 Action の `run` は当面
- * `dispatchDirective(key)` に委譲（registry.ts）。 構造は LanePicker.tsx を踏襲（class prefix = `vp-cp-`）。
- */
 import {
 	For,
 	Show,
@@ -26,7 +19,6 @@ declare global {
 const isMac = navigator.platform.toUpperCase().includes("MAC");
 const MOD = isMac ? "⌘" : "Ctrl+";
 
-// module-scope singleton state
 const [visible, setVisible] = createSignal(false);
 const [query, setQuery] = createSignal("");
 const [selectedIndex, setSelectedIndex] = createSignal(0);
@@ -41,7 +33,6 @@ function dismiss(): void {
 	setVisible(false);
 }
 
-/** Fuzzy matcher（LanePicker / FileExplorer と同じ簡易 score）。 全文字マッチしなければ `null`。 */
 function fuzzyScore(q: string, target: string): number | null {
 	if (!q) return 0;
 	const ql = q.toLowerCase();
@@ -63,7 +54,6 @@ function fuzzyScore(q: string, target: string): number | null {
 	return qi === ql.length ? score : null;
 }
 
-/** title 優先で fuzzy、 無ければ description で低スコア。 */
 function actionScore(q: string, a: Action): number | null {
 	if (!q) return 0;
 	const t = fuzzyScore(q, a.title);
@@ -89,7 +79,6 @@ export function CommandPalette() {
 	let inputRef: HTMLInputElement | undefined;
 	let bodyRef: HTMLDivElement | undefined;
 
-	// ⌘K（Cmd/Ctrl + K）で open。 capture phase で xterm.js / inner input より先に取る。
 	const onGlobalKey = (event: Event) => {
 		const e = event as KeyboardEvent;
 		const mod = isMac ? e.metaKey : e.ctrlKey;
@@ -124,7 +113,6 @@ export function CommandPalette() {
 
 	const activate = (a: Action) => {
 		dismiss();
-		// dismiss 後に run（picker overlay と被らないよう / focus を handler 側に渡す）
 		a.run();
 	};
 
@@ -211,7 +199,6 @@ export function CommandPalette() {
 	);
 }
 
-/** Shell.tsx の SHELL_CSS に concat する CSS（class prefix = `vp-cp-`）。 */
 export const COMMAND_PALETTE_CSS = `
 .vp-command-palette{position:absolute;inset:0;z-index:10100;display:flex;justify-content:center;align-items:flex-start;}
 .vp-cp-backdrop{position:absolute;inset:0;background:rgba(0,0,0,.5);}

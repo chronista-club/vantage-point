@@ -1,74 +1,28 @@
-/**
- * ink（対話面、doc 52 §3）— board item の上に描いて、明示送信で「面の snapshot + 一行」を
- * focused session の会話へ渡す。
- *
- * ## 設計（doc 52 §3、2026-07-24 確定）
- *
- * - 読み方 = **合成画像 + item id**（semantic anchor は廃案）。annotation は構造データにせず
- *   pixel のまま届き、意味は受け手（claude / codex / grok = vision）が画像から汲む
- * - 撮影 = **WKWebView.takeSnapshot(rect = #ink-stage)**（Rust 側 webview/ink_snapshot.rs）。webview は
- *   rect を送り、Rust が PNG を書いて push envelope `ink:snapshot`（失敗時
- *   `ink:snapshot_error`）で返す。`window.vpInk` は DevTools 検分用に残っているだけで、
- *   **Rust は名前で呼ばない**（doc 53 §6.5.1.3）
- * - 送信後 = **残らない**（送信 = 手放す。update との anchor drift を構造的に回避）
- * - 送信先 = focused session。mode で経路分岐（chat = `conversation:submit` / tui = PTY `term:write`）
- * - **server 0 行**: 既存 IPC（conversation:submit / term:write）を撃つだけ。永続も購読もしない
- *
- * ## 層の分離（CLAUDE.md: data / calculations / actions）
- *
- * - **data**: module-local `annotations`（送信/クリアで消える ephemeral 状態）
- * - **calculations**: `inkSendLine` / `inkRoute` / `resolveTooSmall` — 純関数（vitest で固定）
- * - **actions**: `installInk`（overlay の pointer 配線 + palette + snapshot 往復 + IPC 送信）
- */
-
 import type { InkPushHandlers } from "./dispatch";
 
-/** 道具。select = 描かない（下の item を触れる）。 */
 export type InkTool = "select" | "line" | "arrow" | "text" | "free";
 
-/** 1 つの annotation（overlay 上の SVG 要素 + 幾何）。送信/クリアで破棄される。 */
 interface InkAnnotation {
 	kind: "line" | "arrow" | "text" | "freehand";
 	els: SVGElement[];
 }
 
-/** ink.ts が外から必要とする lane 文脈（entry.tsx が closure で注入）。 */
 export interface InkDeps {
-	/** 表示中 board item の id（board-handler の cursor）。null = 空 board。 */
 	getItemId: () => string | null;
-	/** 現 active lane の address（`<repo>/root` 等）。null = lane 未選択。 */
 	getLaneAddress: () => string | null;
-	/** lane の focused session key（console.focusedOf）。 */
 	getFocusedSession: (laneAddr: string) => number;
-	/** その session の mode（見え方）。doc 50 §4.6 A6 で lane 単位 console_mode から移行 —
-	 *  送り先は「focused session がどちらの面で生きているか」で決まる。 */
 	getSessionMode: (laneAddr: string, session: number) => "tui" | "gui";
 }
 
-/** IPC 送信の宛先（純関数 inkRoute の出力。actions が実際の postMessage に写す）。 */
 export type InkRoute =
 	| { kind: "gui"; lane: string; session: number; prompt: string }
-	// tui = PTY 直書き。data は「行 + CR」の生文字列（actions 側で UTF-8 → base64 化）。
-	// session は宛先 slot（doc 50 §4.6 A6 — xterm が (lane, session) になったので必須）。
 	| { kind: "tui"; lane: string; session: number; data: string };
 
-// ============================================================================
-// calculations（純関数 — vitest 対象）
-// ============================================================================
-
-/** 会話に入る一行。item id があれば「item <id>」を挟む。読み手（他 engine）が予備知識
- *  なしで分かる自然文にする（doc 52 §3 — 内輪語の規約を読み手に要求しない）。 */
 export function inkSendLine(itemId: string | null, path: string): string {
 	const where = itemId ? `item ${itemId} ` : "";
 	return `[対話面] board の ${where}に注釈を描いた。${path} の画像を見て意図を汲んでほしい`;
 }
 
-/** mode → 送信経路。**focused session の見え方**で決まる（doc 50 §4.6 A6 — 旧 lane 単位
- *  console_mode 依存から session 単位へ）。chat ならその session の会話へ、term ならその
- *  session の console（PTY）へ流す。
- *
- *  term 側が session を運ぶのは A6 で xterm が (lane, session) になったため — 旧実装は
- *  lane だけを送っており、非 root の console に描いても root へ流れていた。 */
 export function inkRoute(
 	mode: "tui" | "gui",
 	laneAddr: string,
@@ -81,14 +35,9 @@ export function inkRoute(
 	return { kind: "tui", lane: laneAddr, session, data: `${line}\r` };
 }
 
-/** 線/矢印が「点」レベルで短いか（誤タップの棄却）。freehand は点数で別判定。 */
 export function resolveTooSmall(from: [number, number], to: [number, number]): boolean {
 	return Math.hypot(to[0] - from[0], to[1] - from[1]) < 6;
 }
-
-// ============================================================================
-// actions
-// ============================================================================
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -111,7 +60,6 @@ function ipcSend(payload: Record<string, unknown>): void {
 	}
 }
 
-/** 生文字列 → UTF-8 bytes → base64（term:write の data 形式、main_area.rs xterm onData と同じ）。 */
 function toBase64Utf8(s: string): string {
 	const bytes = new TextEncoder().encode(s);
 	let bin = "";
@@ -119,7 +67,6 @@ function toBase64Utf8(s: string): string {
 	return btoa(bin);
 }
 
-/** InkRoute を実際の IPC に写す（chat = conversation:submit / tui = term:write）。 */
 function dispatchRoute(route: InkRoute): void {
 	if (route.kind === "gui") {
 		ipcSend({ t: "conversation:submit", lane: route.lane, session: route.session, prompt: route.prompt });
@@ -133,15 +80,9 @@ function dispatchRoute(route: InkRoute): void {
 	}
 }
 
-/**
- * ink を DOM に配線する。#ink-stage / #ink-overlay / #ink-palette / #ink-text / #ink-toast は
- * main_area.rs HTML 側で保証される。board pane が roster から外れると #lane-board が display:none
- * になり、overlay ごと自然に隠れる（別の可視 gate は不要）。
- */
 export function installInk(deps: InkDeps): InkPushHandlers | null {
 	const stage = document.getElementById("ink-stage");
-	// overlay = pointer を捕まえる div（box 全体）。canvas = 描画する svg（pointer-events:none）。
-	// svg root を直に armed にすると空白部分が visiblePainted で透過し、下の文字が text 選択される。
+	// svg root を直に armed にすると空白部分が visiblePainted で透過し、下の文字が text 選択されるので div で捕まえる。
 	const overlay = document.getElementById("ink-overlay");
 	const canvas = document.getElementById("ink-canvas") as unknown as SVGSVGElement | null;
 	const palette = document.getElementById("ink-palette");
@@ -149,7 +90,6 @@ export function installInk(deps: InkDeps): InkPushHandlers | null {
 	const toast = document.getElementById("ink-toast");
 	if (!stage || !overlay || !canvas || !palette || !textInput) {
 		console.warn("[ink] mount target 不在 — skip");
-		// 受け手が居ない = 消費者不在。呼び手（entry.tsx）が no-op を埋める。
 		return null;
 	}
 
@@ -159,10 +99,8 @@ export function installInk(deps: InkDeps): InkPushHandlers | null {
 		| { kind: "line" | "arrow"; el: SVGLineElement; from: [number, number]; to: [number, number] }
 		| { kind: "free"; el: SVGPathElement; points: [number, number][] }
 		| null = null;
-	/** 送信中に捕まえた lane（onSnapshot まで保持）。null = 送信中でない。 */
 	let pendingLane: string | null = null;
 
-	// ---- palette 構築 ----
 	const INK = "var(--vp-ink-color)";
 	const mkBtn = (id: string, title: string, inner: string): HTMLButtonElement => {
 		const b = document.createElement("button");
@@ -222,7 +160,6 @@ export function installInk(deps: InkDeps): InkPushHandlers | null {
 		free: btnFree,
 	};
 
-	// ---- 座標・ヘルパ ----
 	const pt = (e: PointerEvent): [number, number] => {
 		const r = overlay.getBoundingClientRect();
 		return [Math.round(e.clientX - r.left), Math.round(e.clientY - r.top)];
@@ -238,9 +175,7 @@ export function installInk(deps: InkDeps): InkPushHandlers | null {
 		window.setTimeout(() => toast.classList.remove("show"), 2200);
 	};
 
-	// 開いている text 入力を確定する（別道具に切替 / 別位置を置く / 送信 の前に呼ぶ）。
-	// const arrow で guard 後に定義することで overlay / textInput の non-null narrowing が効く
-	// （hoisted function declaration には narrowing が効かないため）。
+	// const arrow にしているのは guard 後の non-null narrowing を効かせるため（function 宣言は hoist され narrowing が効かない）。
 	const commitTextIfAny = (): void => {
 		if (textInput.style.display !== "block") return;
 		const v = textInput.value.trim();
@@ -268,11 +203,9 @@ export function installInk(deps: InkDeps): InkPushHandlers | null {
 		b.addEventListener("click", () => setTool(k as InkTool));
 	}
 
-	// ---- line / arrow / freehand ----
 	overlay.addEventListener("pointerdown", (e) => {
 		if (tool === "select") return;
-		// 送信の snapshot 往復中（pendingLane !== null）は描画を止める。ここで描くと撮影に
-		// 入らないのに onSnapshot の clearAll() で黙って消え「描いた線が消えた」になる（team-b）。
+		// snapshot 往復中は描かせない — 撮影に入らず onSnapshot の clearAll() で黙って消える。
 		if (pendingLane !== null) return;
 		if (tool === "text") {
 			placeTextInput(...pt(e));
@@ -337,7 +270,6 @@ export function installInk(deps: InkDeps): InkPushHandlers | null {
 	overlay.addEventListener("pointerup", finishStroke);
 	overlay.addEventListener("pointercancel", finishStroke);
 
-	// ---- text ----
 	const placeTextInput = (x: number, y: number): void => {
 		commitTextIfAny();
 		textInput.style.left = `${x}px`;
@@ -356,7 +288,6 @@ export function installInk(deps: InkDeps): InkPushHandlers | null {
 		}
 	});
 
-	// ---- undo / clear ----
 	const clearAll = (): void => {
 		while (annotations.length) {
 			const a = annotations.pop();
@@ -371,7 +302,6 @@ export function installInk(deps: InkDeps): InkPushHandlers | null {
 	});
 	btnClear.addEventListener("click", clearAll);
 
-	// ---- 明示送信: palette を隠す → snapshot 要求（Rust）→ onSnapshot で会話へ ----
 	btnSend.addEventListener("click", () => {
 		commitTextIfAny();
 		if (annotations.length === 0 || pendingLane !== null) return;
@@ -382,7 +312,6 @@ export function installInk(deps: InkDeps): InkPushHandlers | null {
 		}
 		pendingLane = laneAddr;
 		refreshSend();
-		// 撮影の一瞬 palette を隠す（写り込み防止）。DOM 反映を 1 フレーム跨いでから撮る。
 		palette.style.visibility = "hidden";
 		if (toast) toast.classList.remove("show");
 		requestAnimationFrame(() => {
@@ -394,7 +323,6 @@ export function installInk(deps: InkDeps): InkPushHandlers | null {
 		});
 	});
 
-	// ---- Rust 注入口: snapshot 完了 / 失敗 ----
 	const onSnapshot = (payload: { path?: string }): void => {
 		palette.style.visibility = "";
 		const laneAddr = pendingLane;
@@ -407,7 +335,6 @@ export function installInk(deps: InkDeps): InkPushHandlers | null {
 		}
 		const itemId = deps.getItemId();
 		const session = deps.getFocusedSession(laneAddr);
-		// doc 50 §4.6 A6: 送り先は focused **session の mode**（旧: lane 単位 console_mode）。
 		const mode = deps.getSessionMode(laneAddr, session);
 		const line = inkSendLine(itemId, path);
 		dispatchRoute(inkRoute(mode, laneAddr, session, line));
@@ -417,11 +344,9 @@ export function installInk(deps: InkDeps): InkPushHandlers | null {
 	const onSnapshotError = (payload: { message?: string }): void => {
 		palette.style.visibility = "";
 		pendingLane = null;
-		refreshSend(); // annotations は残す（再送できるように）
+		refreshSend();
 		showToast(`snapshot 失敗: ${payload?.message ?? "unknown"}`, true);
 	};
-	// Rust からの供給は **push envelope**（`ink:snapshot` / `ink:snapshot_error`）で、
-	// この window face は DevTools からの手動 trigger 用に残してある。
 	(window as unknown as { vpInk: { onSnapshot: typeof onSnapshot; onSnapshotError: typeof onSnapshotError } }).vpInk =
 		{ onSnapshot, onSnapshotError };
 	return {

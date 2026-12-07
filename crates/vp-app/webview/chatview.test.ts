@@ -53,7 +53,6 @@ it('native Queue acknowledgements keep rejected input and ignore stale acknowled
   expect(state).toMatchObject({ codexInput: { text: '追加指示', status: 'failed', error: '宛先ターンは終了しました' }, streaming: true })
 })
 
-// mem_1CeySwxuoVc17bGLnU5Np3: Queue は本文・送信待ちと独立した native snapshot。
 it('native Queue snapshots preserve drafts and never append waiting input to history', () => {
   const state = emptyChatState()
   state.pending = '別エンジンの下書き'
@@ -65,13 +64,11 @@ it('native Queue snapshots preserve drafts and never append waiting input to his
   expect(state).toMatchObject({ codexQueue: { ...queue, ready: false }, items: [] })
 })
 
-/** tool ChatItem を手軽に組む helper（classifyToolRun のテスト用）。 */
 let toolSeq = 0
 function tool(name: string, done = true, error = false) {
   return { kind: 'tool' as const, id: `${name}-${toolSeq++}`, name, done, error }
 }
 
-/** ConversationEvent 列を空 state に順に畳んで結果を返す helper。 */
 function fold(events: ConversationEvent[]) {
   const s = emptyChatState()
   for (const ev of events) foldInto(s, ev)
@@ -107,7 +104,6 @@ describe('foldInto — ConversationEvent → ChatState 畳み込み (doc 33 C2)'
       { kind: 'message_chunk', text: '答え' },
     ])
     expect(s.items).toEqual([
-      // at = live 受信時刻（doc 57 §4.2）。replay でなければ刻まれる。
       { kind: 'thinking', text: '考え中', at: expect.any(Number) },
       { kind: 'assistant', text: '答え' },
     ])
@@ -119,12 +115,9 @@ describe('foldInto — ConversationEvent → ChatState 畳み込み (doc 33 C2)'
   })
 
   it('replay_start で replaying=true、replay_end で false（再同期ローダーの trigger）', () => {
-    // 初期は false
     expect(emptyChatState().replaying).toBe(false)
-    // replay_start → 再同期中
     const mid = fold([{ kind: 'replay_start' }])
     expect(mid.replaying).toBe(true)
-    // replay_start→replay_end で戻る
     const done = fold([{ kind: 'replay_start' }, { kind: 'replay_end', in_flight: false }])
     expect(done.replaying).toBe(false)
   })
@@ -143,7 +136,6 @@ describe('foldInto — ConversationEvent → ChatState 畳み込み (doc 33 C2)'
         error: false,
         input: { command: 'ls' },
         result: 'file.txt',
-        // live 受信/settle 時刻（doc 57 §4.2 経過時間の材料）。
         at: expect.any(Number),
         doneAt: expect.any(Number),
       },
@@ -171,7 +163,7 @@ describe('foldInto — ConversationEvent → ChatState 畳み込み (doc 33 C2)'
       done: false,
       error: false,
       input: {},
-      at: expect.any(Number), // 孤児 update は doneAt を刻まない（done 化していない）
+      at: expect.any(Number),
     })
   })
 
@@ -205,10 +197,10 @@ describe('foldInto — ConversationEvent → ChatState 畳み込み (doc 33 C2)'
       { kind: 'user_message', text: 'q1' },
       { kind: 'message_chunk', text: 'A' },
       { kind: 'turn_completed', session_id: 's' },
-      { kind: 'message_chunk', text: 'B' }, // 別 turn = 新バブルになるべき
+      { kind: 'message_chunk', text: 'B' },
     ])
     const assistants = s.items.filter((i) => i.kind === 'assistant')
-    expect(assistants.length).toBe(2) // 融合していない
+    expect(assistants.length).toBe(2)
     expect(assistants[0]).toMatchObject({ text: 'A', sealed: true })
     expect(assistants[1]).toMatchObject({ text: 'B' })
   })
@@ -219,26 +211,20 @@ describe('foldInto — ConversationEvent → ChatState 畳み込み (doc 33 C2)'
     expect(deriveStatus(idle)).toMatchObject({ kind: 'idle', label: '待機中', pending: false })
     const streaming = fold([{ kind: 'message_chunk', text: 'hi' }])
     expect(deriveStatus(streaming)).toMatchObject({ kind: 'streaming', label: '応答中…' })
-    // 待機中 かつ pending = flush 失敗の兆候を status が拾える
     idle.pending = 'buf'
     expect(deriveStatus(idle)).toMatchObject({ kind: 'idle', pending: true })
-    // streaming なのに最終イベントから STALL_MS 超過 = 無反応(hang) を status が正直に暴く
     const stalled = fold([{ kind: 'message_chunk', text: 'hi' }])
     stalled.lastEventAt = 1000
     expect(deriveStatus(stalled, 1000 + 9000)).toMatchObject({ kind: 'streaming', stalled: true })
-    // 本物の異常(error)は待機ではなくエラーとして出す
     const errored = fold([{ kind: 'error', message: 'x' }])
     expect(deriveStatus(errored)).toMatchObject({ kind: 'error', label: 'エラー' })
-    // engine の休眠(engine_exited)は異常ではない = idle 扱いで「💤 休眠」と穏当に出す
     const dormant = fold([{ kind: 'engine_exited', message: '休眠' }])
     expect(deriveStatus(dormant)).toMatchObject({ kind: 'idle', label: '💤 休眠' })
   })
 
   it('lampOf: 灯 3 状態への畳み込み（doc 51 §1 A2 — 横目の視覚言語）', () => {
-    // 動いている = run（streaming / thinking / tool）
     expect(lampOf(deriveStatus(fold([{ kind: 'message_chunk', text: 'hi' }])))).toBe('run')
     expect(lampOf(deriveStatus(fold([{ kind: 'thought_chunk', text: '…' }])))).toBe('run')
-    // あなたが要る = need（HITL 質問/承認 + engine 異常 — 介入が要る側）
     const asking = fold([
       {
         kind: 'question',
@@ -248,42 +234,34 @@ describe('foldInto — ConversationEvent → ChatState 畳み込み (doc 33 C2)'
     ])
     expect(lampOf(deriveStatus(asking))).toBe('need')
     expect(lampOf(deriveStatus(fold([{ kind: 'error', message: 'x' }])))).toBe('need')
-    // 待っている = off（待機中 / 💤 休眠）— presence でなく活動の灯
     expect(lampOf(deriveStatus(emptyChatState()))).toBe('off')
     expect(lampOf(deriveStatus(fold([{ kind: 'engine_exited', message: '休眠' }])))).toBe('off')
-    // stalled は run のまま（8s 無イベントは平常でも起きる — 嘘の告発は status 行の文字の領分）
     const stalled = fold([{ kind: 'message_chunk', text: 'hi' }])
     stalled.lastEventAt = 1000
     expect(lampOf(deriveStatus(stalled, 1000 + 9000))).toBe('run')
   })
 
   it('deriveNowLine: 質問要旨 > 契約 > 機械導出 > null（doc 51 §1 A3）', () => {
-    // 待っている pane に「今」は無い — 空なら描かない
     expect(deriveNowLine(null)).toBeNull()
     expect(deriveNowLine(emptyChatState())).toBeNull()
-    // turn 中の頼まれごと（機械導出の最終段 = user prompt 先頭）
     const working = fold([
       { kind: 'user_message', text: 'resize の設計を検討して\n詳細は…' },
       { kind: 'message_chunk', text: '見ています' },
     ])
     expect(deriveNowLine(working)).toBe('resize の設計を検討して')
-    // 実行中 tool は頼まれごとより濃い
     const tooling = fold([
       { kind: 'user_message', text: '調査して' },
       { kind: 'tool_call', id: 't1', name: 'Grep', input: {} },
     ])
     expect(deriveNowLine(tooling)).toBe('Grep を実行中')
-    // 契約（nowLine — A3b の口）は機械導出より濃い
     tooling.nowLine = 'panic 箇所を特定中'
     expect(deriveNowLine(tooling)).toBe('panic 箇所を特定中')
-    // 契約の書き手 = `vp now` 発の now_line event（fold 経路）
     const reported = fold([
       { kind: 'user_message', text: '調査して' },
       { kind: 'message_chunk', text: 'x' },
       { kind: 'now_line', text: 'pty_slot の lock 順を確認中' },
     ])
     expect(deriveNowLine(reported)).toBe('pty_slot の lock 順を確認中')
-    // 質問の要旨は契約より濃い（ボールが人にある）
     const asking = fold([
       {
         kind: 'question',
@@ -293,7 +271,6 @@ describe('foldInto — ConversationEvent → ChatState 畳み込み (doc 33 C2)'
     ])
     asking.nowLine = '古い自己報告'
     expect(deriveNowLine(asking)).toBe('resize はどちらで束ねますか？')
-    // turn_completed で契約の「今」は消える
     const done = fold([{ kind: 'message_chunk', text: 'x' }])
     done.nowLine = '作業中'
     foldInto(done, { kind: 'turn_completed', session_id: 's1' })
@@ -308,11 +285,9 @@ describe('foldInto — ConversationEvent → ChatState 畳み込み (doc 33 C2)'
   })
 
   it('isTurnClosingEvent: pending flush の発火契機（doc 35 §5.1 + engine_exited の自己修復継承）', () => {
-    // turn を閉じる 3 種 = flush してよい（engine_exited は pending 送信が respawn トリガを兼ねる）
     expect(isTurnClosingEvent('turn_completed')).toBe(true)
     expect(isTurnClosingEvent('error')).toBe(true)
     expect(isTurnClosingEvent('engine_exited')).toBe(true)
-    // turn 継続中 / 特殊 window では流さない（順序が壊れる — foldEvent のコメント参照）
     expect(isTurnClosingEvent('message_chunk')).toBe(false)
     expect(isTurnClosingEvent('replay_start')).toBe(false)
     expect(isTurnClosingEvent('replay_end')).toBe(false)
@@ -321,20 +296,14 @@ describe('foldInto — ConversationEvent → ChatState 畳み込み (doc 33 C2)'
   })
 
   it('canDequeuePending: 送信待ちを入力欄へ戻せる条件（composer が空 かつ pending あり）', () => {
-    // 正常系: composer 空 + pending あり → 戻せる
     expect(canDequeuePending('', 'buffered')).toBe(true)
-    // composer に打ちかけ下書き → 潰さないため戻せない（MVP グレーアウト）
     expect(canDequeuePending('typing…', 'buffered')).toBe(false)
-    // 空白だけの下書きは「空」とみなす（trim）
     expect(canDequeuePending('   \n ', 'buffered')).toBe(true)
-    // pending が無ければ戻す対象が無い
     expect(canDequeuePending('', null)).toBe(false)
     expect(canDequeuePending('', '')).toBe(false)
   })
 
   it('replay 終端の replay_end で streaming が真値に確定する（応答中の永久居座り根治）', () => {
-    // replay は過去 assistant 発話を message_chunk で送るので streaming が立つ。
-    // 生成中 turn が無ければ replay_end{in_flight:false} が下ろす。
     const idle = fold([
       { kind: 'replay_start' },
       { kind: 'user_message', text: 'q' },
@@ -343,7 +312,6 @@ describe('foldInto — ConversationEvent → ChatState 畳み込み (doc 33 C2)'
     ])
     expect(idle.streaming).toBe(false)
     expect(deriveStatus(idle)).toMatchObject({ kind: 'idle', label: '待機中' })
-    // 本当に生成中なら in_flight:true で streaming は立ったまま
     const live = fold([
       { kind: 'replay_start' },
       { kind: 'message_chunk', text: '生成中…' },
@@ -362,7 +330,6 @@ describe('foldInto — ConversationEvent → ChatState 畳み込み (doc 33 C2)'
     })
     expect(s.contextTokens).toBe(38403)
     expect(s.contextWindow).toBe(200000)
-    // 値を運ばない turn（別 engine / 旧版）ではゲージを消さない。
     foldInto(s, { kind: 'turn_completed', session_id: 's' })
     expect(s.contextTokens).toBe(38403)
     expect(s.contextWindow).toBe(200000)
@@ -413,9 +380,6 @@ describe('foldInto — ConversationEvent → ChatState 畳み込み (doc 33 C2)'
     expect(s.streaming).toBe(true)
   })
 
-  // 答え先が無くなったカードは閉じる。ただし閉じる合図は「閉じた側（host）が id で知らせる」
-  // permission_cancelled と、process が終わった engine_exited だけ。turn の終わりで一律に閉じると、
-  // turn をまたいで承認を待つ claude（background subagent の can_use_tool）のカードまで閉じてしまう。
   const askBoth: ConversationEvent[] = [
     { kind: 'question', request_id: 'q1', questions: [{ question: 'Q?', header: 'H', options: [{ label: 'A', description: '' }], multi_select: false }] },
     { kind: 'permission_request', request_id: 'p1', tool_name: 'Bash', input: { command: 'ls' } },
@@ -489,7 +453,6 @@ describe('foldInto — ConversationEvent → ChatState 畳み込み (doc 33 C2)'
 })
 
 describe('transcript replay — gui replay-on-attach', () => {
-  /** repo が attach 時に送る replay 列（ReplayStart + 過去会話）。 */
   const replay: ConversationEvent[] = [
     { kind: 'replay_start' },
     { kind: 'user_message', text: '直して' },
@@ -518,8 +481,6 @@ describe('transcript replay — gui replay-on-attach', () => {
     expect(s.plan).toEqual([])
   })
 
-  /** terminal replay の clear-prefix と同じ教訓: backend は新規 attach と reconnect を
-   *  区別できないので、replay は冪等でなければならない。 */
   it('replay が二重に届いても会話は二重化しない（冪等 — reconnect / demand 再発火）', () => {
     const once = fold(replay)
     const twice = fold([...replay, ...replay])
@@ -552,20 +513,7 @@ describe('transcript replay — gui replay-on-attach', () => {
   })
 })
 
-/**
- * 生成中（in-flight）の replay 着地。
- *
- * claude は message を完了時にしか transcript へ flush しない。assistant が生成している最中に
- * WS/QUIC が瞬断して demand が再発火すると、replay は「生成中 message の直前まで」しか
- * disk から復元できない。conversation topic は非 retained なので、瞬断前に届いていた delta は
- * どこにも残っていない。
- *
- * そこで backend（ClaudeHost）は未 commit の増分を in-flight tail として保持し、
- * replay 列を `transcript(commit 済み) ++ tail(未 commit)` として送る。以下はその契約を
- * frontend 側から固定するテスト。
- */
 describe('replay が in-flight stream の途中に着地した場合', () => {
-  /** 瞬断前に GUI が既に描いていた状態（committed 部 + 生成中の途中まで）。 */
   function liveStateBeforeBlip() {
     const s = emptyChatState()
     foldInto(s, { kind: 'user_message', text: '直して' })
@@ -575,22 +523,17 @@ describe('replay が in-flight stream の途中に着地した場合', () => {
     return s
   }
 
-  /** backend が瞬断後に送る replay 列。tail が生成中 message の現在までを運ぶ。 */
   const replayWithTail: ConversationEvent[] = [
     { kind: 'replay_start' },
-    // --- transcript（commit 済み） ---
     { kind: 'user_message', text: '直して' },
     { kind: 'tool_call', id: 't1', name: 'Edit', input: {} },
     { kind: 'tool_call_update', tool_use_id: 't1', content: 'ok', is_error: false },
-    // --- in-flight tail（disk にまだ無い増分） ---
     { kind: 'message_chunk', text: '直しま' },
   ]
 
   it('tail が生成中の assistant バブルを復元する（瞬断前と同じ state に収束）', () => {
     const before = liveStateBeforeBlip()
     const restored = fold(replayWithTail)
-    // 時刻（at/doneAt）は意図した非対称: live は刻み、replay は刻まない（doc 57 §4.2 —
-    // 実時間を再現できないものに時刻を偽装しない）。収束の主張は構造なので時刻を除いて比較。
     const strip = (items: unknown[]) =>
       items.map((i) => {
         const { at: _a, doneAt: _d, ...rest } = i as { at?: number; doneAt?: number }
@@ -609,13 +552,12 @@ describe('replay が in-flight stream の途中に着地した場合', () => {
   })
 
   it('tail が無いまま chunk が続くと文が割れる（= tail が防いでいる退行の再現）', () => {
-    // tail を落とした replay 列（PR #699 時点の挙動）。
     const withoutTail = replayWithTail.filter((e) => e.kind !== 'message_chunk')
     const s = fold(withoutTail)
     foldInto(s, { kind: 'message_chunk', text: 'した' })
 
     const last = s.items[s.items.length - 1]
-    expect(last.kind === 'assistant' && last.text).toBe('した') // 「直しま」が失われる
+    expect(last.kind === 'assistant' && last.text).toBe('した')
   })
 
   it('tail の message_chunk が streaming を立て直す（カーソルが戻る）', () => {
@@ -627,7 +569,6 @@ describe('replay が in-flight stream の途中に着地した場合', () => {
     const s = fold([
       { kind: 'replay_start' },
       { kind: 'user_message', text: 'やって' },
-      // tail: 生成中の thinking 増分
       { kind: 'thought_chunk', text: '考え' },
       { kind: 'thought_chunk', text: '中' },
     ])
@@ -645,7 +586,6 @@ describe('replay が in-flight stream の途中に着地した場合', () => {
   })
 
   it('replay 直後に届く tool_call_update も id で結ばれる（tool 実行中に着地）', () => {
-    // 瞬断時に Edit が実行中 → transcript には tool_call だけが載っている。
     const s = fold([
       { kind: 'replay_start' },
       { kind: 'user_message', text: '直して' },
@@ -668,7 +608,6 @@ describe('replay が in-flight stream の途中に着地した場合', () => {
     const s = fold([
       { kind: 'replay_start' },
       { kind: 'message_chunk', text: '本文' },
-      // 結び先の tool_call が無い update（起きたら backend のバグ）
       { kind: 'tool_call_update', tool_use_id: 'ghost', content: 'x', is_error: false },
     ])
     expect(s.items).toEqual([{ kind: 'assistant', text: '本文' }])
@@ -734,10 +673,10 @@ describe('classifyToolRun — 連続同名 tool の accordion 集約 (描画時�
 
   it('異なる名前は run を分断する（Bash / Agent×2 / Bash）', () => {
     const items = [tool('Bash'), tool('Agent'), tool('Agent'), tool('Bash')]
-    expect(classifyToolRun(items, 0)).toEqual({ role: 'single' }) // 先頭 Bash 単発
-    expect(classifyToolRun(items, 1).role).toBe('head') // Agent run 先頭
-    expect(classifyToolRun(items, 2)).toEqual({ role: 'member' }) // Agent run 2件目
-    expect(classifyToolRun(items, 3)).toEqual({ role: 'single' }) // 末尾 Bash 単発
+    expect(classifyToolRun(items, 0)).toEqual({ role: 'single' })
+    expect(classifyToolRun(items, 1).role).toBe('head')
+    expect(classifyToolRun(items, 2)).toEqual({ role: 'member' })
+    expect(classifyToolRun(items, 3)).toEqual({ role: 'single' })
   })
 
   it('非 tool（assistant 等）が run を分断する', () => {
@@ -746,16 +685,13 @@ describe('classifyToolRun — 連続同名 tool の accordion 集約 (描画時�
       { kind: 'assistant' as const, text: '間の応答' },
       tool('Agent'),
     ]
-    // 前後の Agent は間に非 tool が挟まるので各々 single
     expect(classifyToolRun(items, 0)).toEqual({ role: 'single' })
     expect(classifyToolRun(items, 2)).toEqual({ role: 'single' })
   })
 
   it('append-only で single→head へ昇格する（stream 追記の再現）', () => {
-    // Agent 1 件時点は single
     const one = [tool('Agent')]
     expect(classifyToolRun(one, 0)).toEqual({ role: 'single' })
-    // 同名がもう 1 件 push されると先頭は head へ（描画側は reactive に再評価）
     const two = [...one, tool('Agent')]
     expect(classifyToolRun(two, 0).role).toBe('head')
   })
@@ -764,7 +700,7 @@ describe('classifyToolRun — 連続同名 tool の accordion 集約 (描画時�
     const items = [
       { kind: 'assistant' as const, text: 'やります' },
       tool('Agent', true),
-      tool('Agent', false), // 走行中
+      tool('Agent', false),
     ]
     expect(classifyToolRun(items, 1).role).toBe('head')
     expect(classifyToolRun(items, 2)).toEqual({ role: 'member' })
@@ -793,7 +729,6 @@ describe('toolGroupStatus — accordion header の集約 status（エンジン�
   })
 
   it('1 件 error で終わっても他が in-flight なら running を偽らない（moody-blues #2 の反例）', () => {
-    // [done+error, 走行中, 走行中] → error/✓ に落とさず「1/3 実行中」を維持する
     const s = toolGroupStatus([tool('Agent', true, true), tool('Agent', false), tool('Agent', false)])
     expect(s.running).toBe(true)
     expect(s.label).toBe('1/3')
@@ -845,14 +780,12 @@ describe('tool 詳細の保持 — accordion の個別展開の表示源（reduc
     const tools = s.items.filter((i) => i.kind === 'tool')
     expect(tools).toHaveLength(2)
     expect(tools.map((t) => (t.kind === 'tool' ? t.result : null))).toEqual(['r1', 'r2'])
-    // group 集約（描画時）とは独立に、各件の詳細が残っている
     expect(classifyToolRun(s.items, 0).role).toBe('head')
     expect(classifyToolRun(s.items, 1)).toEqual({ role: 'member' })
   })
 })
 
 describe('subagent_message — Agent の子の発話を親と取り違えない（--forward-subagent-text）', () => {
-  /** 親が Agent を呼び、子が thinking→text を返す最小の実 turn。 */
   const withSubagent = (): ConversationEvent[] => [
     { kind: 'message_chunk', text: '子に投げます' },
     { kind: 'tool_call', id: 'toolu_1', name: 'Agent', input: { prompt: '6x7 は?', subagent_type: 'general-purpose' } },
@@ -865,7 +798,6 @@ describe('subagent_message — Agent の子の発話を親と取り違えない�
 
   it('subagent の発話は親 tool にぶら下がる（item は増えない）', () => {
     const s = fold(withSubagent())
-    // assistant / tool の 2 種だけ。subagent 用の独立 item は生えない
     expect(s.items.map((i) => i.kind)).toEqual(['assistant', 'tool', 'assistant'])
     const t = s.items[1]
     expect(t.kind === 'tool' && t.subagent).toEqual([
@@ -879,14 +811,12 @@ describe('subagent_message — Agent の子の発話を親と取り違えない�
     const s = fold(withSubagent())
     const assistants = s.items.filter((i) => i.kind === 'assistant')
     const texts = assistants.map((a) => (a.kind === 'assistant' ? a.text : ''))
-    // 親の発話は 2 つとも自分の言葉だけ。子の "42" / "掛け算する" は入らない
     expect(texts).toEqual(['子に投げます', '答えは 42 です'])
     expect(texts.join('')).not.toContain('掛け算する')
   })
 
   it('★ subagent の prompt が user 発話として描かれない', () => {
     const s = fold(withSubagent())
-    // 子への指示は user bubble を作らない（人間が打ったように見せない）
     expect(s.items.some((i) => i.kind === 'user')).toBe(false)
   })
 
@@ -967,7 +897,6 @@ describe('subagent_message — Agent の子の発話を親と取り違えない�
       durationMs: 1122,
       summary: '要約',
     })
-    // item は増えない
     expect(s.items).toHaveLength(1)
   })
 
@@ -1014,11 +943,10 @@ describe('subagent_message — Agent の子の発話を親と取り違えない�
 
   it('subagent があれば tool は「詳細あり」扱いになる（caret が出る条件）', () => {
     const s = fold([
-      { kind: 'tool_call', id: 'toolu_1', name: 'Agent', input: {} }, // input 空 = それ単体では詳細なし
+      { kind: 'tool_call', id: 'toolu_1', name: 'Agent', input: {} },
       { kind: 'subagent_message', parent_tool_use_id: 'toolu_1', role: 'text', text: '42' },
     ])
     const t = s.items[0]
-    // input は {} で formatToolInput→null だが、subagent があるので開ける
     expect(t.kind === 'tool' && formatToolInput(t.input)).toBeNull()
     expect(t.kind === 'tool' && (t.subagent?.length ?? 0) > 0).toBe(true)
   })
@@ -1034,7 +962,6 @@ describe('formatToolInput / formatToolResult — 詳細の表示整形（純関�
   })
 
   it('空 input（{} / [] / 空文字 / null / undefined）は詳細なし = null', () => {
-    // 「開いても空」を作らないための判定 — caret を出すかがこれで決まる
     expect(formatToolInput({})).toBeNull()
     expect(formatToolInput([])).toBeNull()
     expect(formatToolInput('')).toBeNull()
@@ -1095,7 +1022,6 @@ describe('canSwitchTo — kind badge の gating（doc 50 §4.6 A6 ②）', () =>
   it('→tui は常に可（tui は login shell に流し込むだけ = §4.0 帰結 1）', () => {
     expect(canSwitchTo('tui', true)).toBe(true)
     expect(canSwitchTo('tui', false)).toBe(true)
-    // 能力の申告が無くても tui へは戻せる（term は engine 非依存）。
     expect(canSwitchTo('tui', undefined)).toBe(true)
   })
 
@@ -1105,21 +1031,14 @@ describe('canSwitchTo — kind badge の gating（doc 50 §4.6 A6 ②）', () =>
   })
 
   it('未申告（旧 SP）は不可に倒す — 行き止まりを出さない', () => {
-    // 押しても server に弾かれるだけの badge を出さない（newPaneChoices と同じ規律）。
     expect(canSwitchTo('gui', undefined)).toBe(false)
   })
 
   it('判定は server の申告 1 本で、engine 名の型分岐を持たない', () => {
-    // shell の chat host が実装された日、server が true を送るだけで badge が生える
-    // （client 側の gating を touch しない = 能力表の SSOT は server）。
     expect(canSwitchTo('gui', true)).toBe(true)
   })
 })
 
-
-// ---------------------------------------------------------------------------
-// chatKey — 会話 store の (lane, session) key（doc 50 §4.3 #1）
-// ---------------------------------------------------------------------------
 
 describe('chatKey — lane と session が衝突なく畳める', () => {
   it('lane と session を NUL で連結する', () => {
@@ -1134,8 +1053,6 @@ describe('chatKey — lane と session が衝突なく畳める', () => {
     expect(chatKey('vp/root', 1)).not.toBe(chatKey('vp/sub/a', 1))
   })
 
-  // key の分離が壊れる典型: 区切りが lane 名に現れうる文字だと、別の (lane, session) が
-  // 同じ key に潰れる。`#` や `:` を区切りに選ぶとこの組で衝突する。
   it('lane 名に区切り候補（# : / 空白）が入っても衝突しない', () => {
     const pairs: [string, number][] = [
       ['vp/root#2', 1],
@@ -1148,8 +1065,6 @@ describe('chatKey — lane と session が衝突なく畳める', () => {
     expect(new Set(keys).size).toBe(pairs.length)
   })
 
-  // prefix 走査（clearReplaying が lane の全 session を舐める経路）が、名前の前方一致で
-  // 隣の lane を巻き込まないこと。`vp/root` の prefix で `vp/root-2` を拾ってはいけない。
   it('lane prefix 走査が名前の前方一致で隣の lane を巻き込まない', () => {
     const prefix = `vp/root\u0000`
     expect(chatKey('vp/root', 3).startsWith(prefix)).toBe(true)
@@ -1163,15 +1078,11 @@ describe('resolveAnswer — 選択状態 → engine に送る回答文字列（O
     expect(resolveAnswer(['はい'], '', false)).toBe('はい')
   })
 
-  // Other は sentinel。engine には**入力欄の中身**が行く（sentinel が漏れると AI が
-  // 意味不明な文字列を回答として受け取る）。
   it('Other は sentinel でなく入力値に置換される', () => {
     expect(resolveAnswer([OTHER_LABEL], '自分で書いた答え', false)).toBe('自分で書いた答え')
     expect(resolveAnswer([OTHER_LABEL], '  前後に空白  ', false)).toBe('前後に空白')
   })
 
-  // 「Other を選んだだけ」で確定できると、AI には空欄が回答として届く。
-  // 空文字 = 未回答の signal として呼び手（canConfirm）が確定を止める契約。
   it('Other を選んで未入力なら空文字（= 未回答）を返す', () => {
     expect(resolveAnswer([OTHER_LABEL], '', false)).toBe('')
     expect(resolveAnswer([OTHER_LABEL], '   ', false)).toBe('')
@@ -1182,7 +1093,6 @@ describe('resolveAnswer — 選択状態 → engine に送る回答文字列（O
     expect(resolveAnswer(['A', OTHER_LABEL], 'C', true)).toBe('A, C')
   })
 
-  // multi で Other 未入力のとき、空要素が混じって "A, " のような壊れた回答にならないこと。
   it('multiSelect で Other 未入力なら空要素を落とす', () => {
     expect(resolveAnswer(['A', OTHER_LABEL], '', true)).toBe('A')
   })
@@ -1327,7 +1237,7 @@ describe('activityRunStatus — live root の集約 (doc 57 §4.2)', () => {
     ] as never[]
     expect(activityRunStatus(full).elapsedMs).toBe(8000)
     const partial = [
-      { kind: 'tool', id: 'a', name: 'A', done: true, error: false }, // replay 由来 = 時刻なし
+      { kind: 'tool', id: 'a', name: 'A', done: true, error: false },
       { kind: 'tool', id: 'b', name: 'B', done: true, error: false, at: 4000, doneAt: 9000 },
     ] as never[]
     expect(activityRunStatus(partial).elapsedMs).toBe(null)
@@ -1363,8 +1273,6 @@ describe('creo link — [[name]] を検索リンク化 (mako 2026-07-31)', () =>
     expect(mdToHtml('[[a]b]]')).not.toContain('conversation-creo-link')
   })
   it('拡張は chat 専用 instance に閉じる — グローバル marked（board-render 側）を汚染しない', () => {
-    // marked.use()（singleton）に戻すと board の描画へ波及し、click 配線の無い board で
-    // webview ごと遷移しうる（review 指摘 2026-07-31）。この赤で退行を検出する。
     expect(mdToHtml('[[x]]')).toContain('conversation-creo-link')
     expect(markedSingleton.parse('[[x]]') as string).not.toContain('conversation-creo-link')
   })
@@ -1417,12 +1325,9 @@ describe('raw HTML は文字として描く — 閉じ忘れ <h1> が message �
     expect(mdToHtml('`<h1>`')).toContain('&lt;h1&gt;')
   })
   it('inline の <code> が開いた後の raw HTML も素通りしない（marked の inRawBlock 経路、review 指摘）', () => {
-    // marked は未閉鎖の inline <pre>/<code>/<kbd>/<script> で inRawBlock を立て、以降の text token を
-    // escaped 扱いで生のまま吐く。属性前に空白が無い <img/src=…> は tag 正規表現に当たらず text 側を通る
     const html = mdToHtml('a <code> b <img/src=x onerror=alert(1)> c')
     expect(html).not.toContain('<img')
     expect(html).toContain('&lt;img/src=x onerror=alert(1)&gt;')
-    // state は段落を跨いで message 末尾まで残る
     const html2 = mdToHtml('a <code> b\n\n新しい段落 <svg/onload=alert(1)>')
     expect(html2).not.toContain('<svg')
   })
@@ -1516,8 +1421,6 @@ describe('停止した turn の表示（2026-09-23）', () => {
     foldInto(s, { kind: 'turn_completed', session_id: 'sid' })
     expect(s.items.map((i) => ('text' in i ? i.text : '')).some((t) => t.includes('停止しました'))).toBe(false)
   })
-  // 2026-11-24: 停止を押しても engine が居なかった（repo が engine_exited を流して「応答中」を下ろす）時。
-  // 停止の印を残すと、次の turn の終わりに「停止しました」が誤って出る。
   const stopped = (s: ReturnType<typeof emptyChatState>) =>
     s.items.map((i) => ('text' in i ? i.text : '')).filter((t) => t.includes('停止しました')).length
   it('停止を押した turn が engine_exited で閉じても「停止しました」を 1 行出し、次の turn に持ち越さない', () => {
@@ -1594,7 +1497,6 @@ describe('runningSubagents — 進行中の subagent を会話の流れから独
       { kind: 'tool_call_update', tool_use_id: 'a', content: 'started in background', is_error: false },
     ])
     expect(runningSubagents(s.items, false).map((x) => x.id)).toEqual(['a'])
-    // task が完了したら消える
     foldInto(s, task('a', 'completed'))
     expect(runningSubagents(s.items, false)).toEqual([])
   })
@@ -1605,7 +1507,6 @@ describe('runningSubagents — 進行中の subagent を会話の流れから独
   })
 
   it('turn が終わっている（streaming でない）なら foreground の取り残しは出さない', () => {
-    // engine が途中で死ぬと tool_call_update が来ず done=false のまま残る — 永遠に回るのを防ぐ
     const s = fold([agent('a'), task('a', 'running')])
     expect(runningSubagents(s.items, false)).toEqual([])
   })
@@ -1617,7 +1518,6 @@ describe('runningSubagents — 進行中の subagent を会話の流れから独
 })
 
 describe('終了を告げずに消えた subagent — engine の死と replay の区切りで閉じる', () => {
-  // testdata/turn_subagent.jsonl の形（id / task_id / description は実測値）を background にしたもの
   const AGENT_ID = 'toolu_01Jsj2pNjsT48vbozSnvjpsC'
   const agentCall: ConversationEvent = {
     kind: 'tool_call',
@@ -1646,14 +1546,12 @@ describe('終了を告げずに消えた subagent — engine の死と replay �
     expect(runningSubagents(s.items, s.streaming).map((x) => x.id)).toEqual([AGENT_ID])
     foldInto(s, { kind: 'engine_exited', message: '休眠' })
     expect(runningSubagents(s.items, s.streaming)).toEqual([])
-    // claude の語彙に無い status を発明しない — 最後に分かった status はそのまま
     const t = s.items.find((i) => i.kind === 'tool')
     expect(t?.kind === 'tool' && t.task?.status).toBe('running')
     expect(t?.kind === 'tool' && t.interrupted).toBe(true)
   })
 
   it('★ session_init は turn ごとに来るので、turn をまたぐ background subagent を閉じない', () => {
-    // 実測（claude 2.1.296）: 同じプロセスでも user message 1 通ごとに system/init が出る
     const s = fold([agentCall, started, launched, { kind: 'turn_completed', session_id: 'sid' }])
     foldInto(s, { kind: 'session_init', session_id: 'sid', model: 'claude-haiku-5-5' })
     foldInto(s, { kind: 'message_chunk', text: '次の turn' })
@@ -1661,7 +1559,6 @@ describe('終了を告げずに消えた subagent — engine の死と replay �
   })
 
   it('★ engine が死んだ後の新しい turn で、結果の来ない foreground Agent が蘇らない', () => {
-    // foreground は streaming で隠しているだけなので、次の turn が streaming を立てると回り出していた
     const s = fold([agentCall, { ...started, backgrounded: false } as ConversationEvent])
     foldInto(s, { kind: 'engine_exited', message: '休眠' })
     foldInto(s, { kind: 'session_init', session_id: 'sid', model: 'claude-haiku-5-5' })
@@ -1671,8 +1568,6 @@ describe('終了を告げずに消えた subagent — engine の死と replay �
   })
 
   it('★ replay: 結果の無い Agent の後に次の user 発話があれば、そこで閉じる', () => {
-    // replay は subagent_task を運ばない（transcript.rs は system 行を捨てる）ので、task の無い
-    // Agent 行として再構築される。生成中の turn（in_flight）に着地すると streaming が立つ。
     const s = fold([
       { kind: 'replay_start' },
       { kind: 'user_message', text: 'review して' },
@@ -1688,7 +1583,6 @@ describe('終了を告げずに消えた subagent — engine の死と replay �
   })
 
   it('replay: 区切りが来ていない末尾の Agent は生きている turn の一部なので出す', () => {
-    // reconnect がちょうど foreground subagent の実行中に着地した場合
     const s = fold([
       { kind: 'replay_start' },
       { kind: 'user_message', text: 'review して' },
@@ -1706,8 +1600,6 @@ describe('終了を告げずに消えた subagent — engine の死と replay �
 })
 
 describe('Dock に残り続ける subagent — 停止・エラー・tool の結果で閉じる（2026-11-29）', () => {
-  // mako「Claude の chat でも SubagentDock に残る時があった」。background は streaming を見ないので、
-  // 閉じる契機を見落とすと永遠に「進行中」になる
   const AGENT_ID = 'toolu_bg'
   const agentCall: ConversationEvent = {
     kind: 'tool_call',
@@ -1767,7 +1659,6 @@ describe('Dock に残り続ける subagent — 停止・エラー・tool の結�
     const s = fold([agentCall, task('running', { backgrounded: false }), update(false, '結果')])
     expect(toolOf(s).task?.status).toBe('completed')
     expect(runningSubagents(s.items, true)).toEqual([])
-    // 後から task_notification が来ても同じ所に落ち着く
     foldInto(s, task('completed', { summary: '要約' }))
     expect(toolOf(s).task?.status).toBe('completed')
     expect(toolOf(s).task?.summary).toBe('要約')
@@ -1791,7 +1682,6 @@ describe('Dock に残り続ける subagent — 停止・エラー・tool の結�
 })
 
 describe('agy の invoke_subagent — Claude の Agent と同じ Subagent 表示に載せる', () => {
-  // agent-chat-acp の translate は title を優先するので、name は 'Run invoke_subagent'（title が無ければ 'invoke_subagent'）
   const invoke = (id: string, name = 'Run invoke_subagent'): ConversationEvent => ({
     kind: 'tool_call',
     id,
@@ -1830,8 +1720,6 @@ describe('agy の invoke_subagent — Claude の Agent と同じ Subagent 表示
   })
 
   it('途中で attach した（起動の task を見ていない）時も、進捗の task で Dock に出る', () => {
-    // History は subagent の event を控えないので、attach の再生は tool 行（返り済み）だけ。
-    // agent-chat-acp は進捗の task にも backgrounded / description / subagent_type を毎回載せる
     const s = fold([
       invoke('s1'),
       { kind: 'tool_call_update', tool_use_id: 's1', content: 'Created the following subagent: {}', is_error: false },

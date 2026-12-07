@@ -1,10 +1,3 @@
-/**
- * ink.ts の unit tests（対話面、doc 52 §3）
- *
- * DOM を持つ描画本体（installInk）は dogfood で見る領分。ここは calculations 層の純関数
- * （送信一行 / mode routing / 微小ストロークの棄却）を固定する。
- */
-
 import { describe, expect, it } from "vitest";
 import { inkRoute, inkSendLine, resolveTooSmall } from "./ink";
 
@@ -14,7 +7,6 @@ describe("inkSendLine", () => {
 		expect(line).toContain("item d48a11e1");
 		expect(line).toContain("/tmp/ink/x.png");
 		expect(line).toContain("対話面");
-		// path と id が両方入る（受け手は画像を見て、必要なら read_board で本文を引く）
 		expect(line.startsWith("[対話面]")).toBe(true);
 	});
 
@@ -42,8 +34,6 @@ describe("inkRoute（送り先は focused session の mode、doc 50 §4.6 A6）"
 	});
 
 	it("tui も session ごとに宛先が違う（A6: xterm が (lane, session) になった）", () => {
-		// pre-A6 は「console は lane に 1 本」だったので session を無視していた。非 root の
-		// console に描いた注釈が root へ流れてしまうため、A6 で宛先を session まで運ぶ。
 		const a = inkRoute("tui", "p/root", 1, "hi");
 		const b = inkRoute("tui", "p/root", 9, "hi");
 		expect(a).not.toEqual(b);
@@ -54,10 +44,10 @@ describe("inkRoute（送り先は focused session の mode、doc 50 §4.6 A6）"
 
 describe("resolveTooSmall", () => {
 	it("6px 未満のストロークは誤タップとして棄却", () => {
-		expect(resolveTooSmall([10, 10], [12, 11])).toBe(true); // 距離 ~2.2
+		expect(resolveTooSmall([10, 10], [12, 11])).toBe(true);
 	});
 	it("6px 以上は有効", () => {
-		expect(resolveTooSmall([10, 10], [20, 20])).toBe(false); // 距離 ~14
+		expect(resolveTooSmall([10, 10], [20, 20])).toBe(false);
 	});
 	it("境界（ちょうど 6px）は有効側", () => {
 		expect(resolveTooSmall([0, 0], [6, 0])).toBe(false);

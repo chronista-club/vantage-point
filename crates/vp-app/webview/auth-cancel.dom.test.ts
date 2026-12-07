@@ -1,6 +1,4 @@
 import { testPath } from './test-utils/paths'
-// mem_1ChmZJucGP5i515ce9dMHr — ログイン待ち（browser の callback 待ち）を見せて、その場で
-// キャンセルできること。browser を閉じた後もボタンが「ログイン」のまま無反応にならない。
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { build } from 'esbuild'
 import { solidTestPlugin as solidPlugin, callDom, evalDom, clickDom } from './test-utils/solid'
@@ -93,7 +91,6 @@ describe('ログイン待ちの可視化とキャンセル', () => {
       clickDom(settingsRow(win, row).button())
       expect(win.sent).toEqual([{ t: 'auth:cancel' }])
 
-      // 待機が終われば即座に元の表示へ戻る
       callDom(win, () => win.setAuth(null, { hub: 'none', creo: 'none' }))
       expect(settingsRow(win, row).status()).toBe('none')
       expect(settingsRow(win, row).button().textContent).toBe('ログイン')
