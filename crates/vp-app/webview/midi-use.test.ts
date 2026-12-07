@@ -194,7 +194,7 @@ it("explains a legacy daemon whose old master switch is off instead of offering 
 	vi.useFakeTimers();
 	document.body.innerHTML = '<div id="device-list"></div>';
 	mountMidiUse(document.querySelector("#device-list")!, vi.fn());
-	renderMidiUse({ ...state(), enabled: false } as never);
+	renderMidiUse({ ...state(), enabled: false });
 	expect(document.body.textContent).toContain("daemon を再起動");
 	expect(document.querySelector<HTMLInputElement>("[data-midi-device]")!.disabled).toBe(true);
 	expect(document.body.textContent).not.toContain("VP で使用中");

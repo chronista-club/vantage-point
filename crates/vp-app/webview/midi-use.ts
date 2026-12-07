@@ -22,8 +22,8 @@ export interface Device {
 }
 export interface MidiUseStatus {
 	/**
-	 * 旧 daemon（全体スイッチ撤去前）だけが返す。`false` = 旧スイッチが OFF のままで、旧 daemon は
-	 * 機材ごとの切替を拒む。現行 daemon は返さない（使用権は lnx の lease だけ）。
+	 * 旧 daemon（全体スイッチ撤去前）の値。`false` = 旧スイッチが OFF のままで、旧 daemon は
+	 * 機材ごとの切替を拒む。現行 daemon は旧 vp-app 互換の定数 `true` を返す（使用権は lnx の lease だけ）。
 	 */
 	enabled?: boolean;
 	connected?: boolean;

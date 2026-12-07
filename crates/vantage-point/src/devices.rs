@@ -1275,6 +1275,10 @@ impl DeviceRegistry {
             (supported, summaries, dir)
         };
         serde_json::json!({
+            // 互換用の定数（全体スイッチは撤去済み）。旧 vp-app は boolean の `enabled` が無いと
+            // この状態応答を RPC エラー扱いにするので、daemon だけ先に更新されても Devices が止まらないよう残す。
+            // 新 vp-app は `false` の時だけ旧 daemon の版ズレとして読む。
+            "enabled": true,
             "connected": self.midi_client.is_some(),
             "error": self.midi_error,
             "snapshot": self.midi_snapshot,
@@ -2690,6 +2694,18 @@ mod tests {
     }
 
     /// `devices.gears` は要約が変わった時だけ配る。lnx を失ったら空で配り直す（badge を消す）。
+    /// 旧 vp-app（全体スイッチ撤去前）は `devices/midi-use` の状態応答に boolean の `enabled` を
+    /// 要求し、無いと正常応答を RPC エラーとして捨てる。daemon だけ先に更新された時に Devices が
+    /// 止まらないよう、互換のため常に `true` を返す（新 vp-app は `false` 以外を読まない）。
+    #[test]
+    fn midi_service_status_keeps_enabled_true_for_old_apps() {
+        let registry = DeviceRegistry::new(Arc::new(EventBus::new()));
+        let status = registry.midi_service_status();
+        assert_eq!(status["enabled"], true);
+        assert!(status["connected"].is_boolean());
+        assert!(status["snapshot"].is_null());
+    }
+
     #[tokio::test]
     async fn gears_event_is_published_on_change_only() {
         let bus = Arc::new(EventBus::new());
