@@ -233,9 +233,9 @@ fn auth_target_states() -> std::collections::BTreeMap<String, String> {
         .collect()
 }
 
-// L0 portless Group B: pane HTTP handler (show/toggle/split/close) は CLI を repo-proxy ask
-// (`show`/`toggle_pane`/`split_pane`/`close_pane` → `handle_process_message`) に移管し撤去。
-// いずれも `state.hub.broadcast(RepoMessage)` するだけで、 QUIC dispatch が同じ broadcast を行う。
+// L0 portless Group B: pane HTTP handler (show/toggle/split/close) は撤去。show / clear は
+// repo-proxy の `show` / `clear`（`board::handle_canvas_command`）が担う。toggle / split / close は
+// 読み手ゼロのため slim Step 3 で QUIC dispatch からも撤去した。
 
 // doc 45 段 4: `/api/canvas/switch_lane` `/api/canvas/layout` の handler は撤去。
 // switch_lane の宛先 `RepoState.canvas_senders`（棚卸し 9-2 PR-2c で field ごと削除）は

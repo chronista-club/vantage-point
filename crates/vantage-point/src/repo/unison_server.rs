@@ -43,12 +43,9 @@ fn handle_process_message(
     let msg: RepoMessage = serde_json::from_value(payload.clone())
         .map_err(|e| format!("Invalid RepoMessage: {}", e))?;
 
-    // 1. Hub broadcast → WebSocket → Canvas（既存経路）
-    // TopicRouter が Hub ブリッジ経由で自動的に retained に保存するため、
-    // 明示的なキャッシュは不要。Hub に broadcast するだけ。
+    // Hub → TopicRouter bridge → daemon "gui" channel。switch_lane は
+    // `repo/board/event/switch-lane`（event = 非 retained）なので保存も再配信もされない。
     state.hub.broadcast(msg);
-
-    // 現在は Hub broadcast のみで Canvas に配信。
 
     Ok(serde_json::json!({"status": "ok"}))
 }
@@ -95,7 +92,7 @@ pub(crate) async fn dispatch_repo_method(
     match method {
         // switch_lane も generic broadcast 経路に乗せる（B1: 遠隔 active Lane 制御）。
         // hub → topic `repo/board/event/switch-lane`（一時コマンド=非
-        // retained）→ canvas channel → vp-app が受信して active Lane を切り替える。
+        // retained）→ daemon "gui" channel → vp-app が受信して active Lane を切り替える。
         // board モデル (2026-07-15): show/clear は repo-authoritative な board 経路へ。
         // item を DB に durable append し、 更新後 board を BoardUpdated(retained) で broadcast する。
         "show" | "clear" => board::handle_canvas_command(state.board(), payload).await,
@@ -124,7 +121,7 @@ pub(crate) async fn dispatch_repo_method(
         "conversation_demand_stop" => {
             conversation_replay::handle_conversation_demand_stop(state, payload).await
         }
-        // S3: terminal 入力/resize (surface → canvas channel upstream → control reverse-route)
+        // S3: terminal 入力/resize (surface → daemon "gui" channel upstream → `forward_to_sp_control`)
         "terminal_write" => terminal_ops::handle_terminal_write(state, payload).await,
         "conversation_submit" => conversation_ops::handle_conversation_submit(state, payload).await,
         "conversation_codex_input" => {

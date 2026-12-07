@@ -77,7 +77,7 @@ pub struct DaemonState {
     /// fold-in 後は repo 起動時に repo 自身の TopicRouter が入る（push 用の ingest channel は
     /// 送り手ゼロで撤去済み）。 vp-app 向け "gui" channel はこの
     /// TopicRouter を `subscribe("repo/board/#")` して retained 初期配信 + live delta を
-    /// 配る。 repo の "canvas" channel (`repo/unison_server.rs`) と **同じ TopicRouter 型を再利用**
+    /// 配る。 repo の `RepoState.topic_router` と **同じ TopicRouter 型を再利用**
     /// することで、 retained/delta/atomicity を daemon 側で再実装せず委譲する (lanes の lane_registry
     /// に相当する canvas 版の per-repo store)。 repo_path (path_key) → TopicRouter。
     /// repo 起動より先に "gui" の subscribe が来たら placeholder を get-or-create する。
@@ -1259,7 +1259,9 @@ async fn notify_lane_change_for_repos(state: &DaemonState, repos: &[String]) {
 /// L0 SP-portless (canvas slice): repo の Canvas TopicRouter を get-or-create する。
 ///
 /// 呼び手は "gui" channel（vp-app subscribe）だけ。repo 起動済みなら repo の live router を、
-/// 未起動なら placeholder を返す（repo 起動時に live router へ差し替わる）。
+/// 未起動なら placeholder を返す。placeholder は repo 起動時に `RepoRuntimes::start` が repo 自身の
+/// router として養子縁組する（購読者はそのまま）。spawn 中に subscribe が割り込んだ狭い race でだけ、
+/// map 上の差し替えか `bridge_orphan_placeholder` の橋渡しになる。
 ///
 /// S2 (doc 27 §4.1): router 新規作成時に terminal demand hook を登録する。 surface が
 /// `repo/terminal/data/{lane}/out` を購読した瞬間 (0→1) / 最後に離れた瞬間 (1→0) に、
