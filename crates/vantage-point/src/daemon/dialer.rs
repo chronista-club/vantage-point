@@ -1,22 +1,3 @@
-//! federation direct dialer — ADR-020 §S6 の VP 消費側（discover → direct race → relay floor）。
-//!
-//! chronista-hub の `nodes.Discover` が返す direct 到達候補
-//! （[`NodeEntry::endpoints`]、`["[GUA]:port", ..]`）を club-unison の Happy Eyeballs v2
-//! dialer（`ProtocolClient::connect_race`、RFC 8305 staggered race）で並行 dial し、勝った
-//! 接続の `wire` channel に envelope を送る。送信前の失敗だけを caller
-//! （[`super::hub_client::federate_wire_send`]）が relay floor（§S4）に落とす。
-//! 送信後の失敗は成否不明なので、relay で同じ envelope を送り直さない。
-//!
-//! ## trust（現状と将来）
-//!
-//! - 全候補 loopback → `SkipVerification`（dev/test。unison 側が loopback 限定を enforce）。
-//! - 非 loopback を含む → `System`（webpki）。**現状の daemon は dev cert のため remote
-//!   direct はここで fast-fail → relay floor に落ちる（= 正しい degradation）**。mesh cert
-//!   （PR-3 InternalMeshKeypair）が入ると direct が勝ち始める。cert で挙動が変わるのは
-//!   dialer でなく trust の責務（S1 と同型）。
-//! - SNI = `node_id`（位置独立 identity、ADR-020 D2）。将来の mesh cert は SAN=node_id を
-//!   推奨 — 「どの機械に居るか」でなく「どの node か」を検証する（Skip 時は未使用）。
-
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -26,10 +7,6 @@ use unison::network::RaceCfg;
 
 use super::hub_client::NodeEntry;
 
-/// direct 試行の ops kill-switch。`VP_FEDERATION_DIRECT=0|false|off` で無効（default 有効）。
-///
-/// relay floor は常に生きているため、direct を切っても federation は degrade するだけで
-/// 止まらない（churn 調査等で direct を切り分けたい時のノブ）。
 pub fn direct_enabled() -> bool {
     match std::env::var("VP_FEDERATION_DIRECT") {
         Ok(v) => !matches!(
@@ -40,10 +17,6 @@ pub fn direct_enabled() -> bool {
     }
 }
 
-/// registry の endpoint 文字列（`"[GUA]:port"`）群を `SocketAddr` に解く純関数。
-///
-/// 不正 entry は warn + skip — endpoints は他 daemon の self-report（opaque、D2）なので
-/// 1 個の不正で全体を落とさない。
 pub fn parse_endpoints(endpoints: &[String]) -> Vec<SocketAddr> {
     endpoints
         .iter()
@@ -57,32 +30,22 @@ pub fn parse_endpoints(endpoints: &[String]) -> Vec<SocketAddr> {
         .collect()
 }
 
-/// federation 送信の direct 試行 race 設定。
-///
-/// `overall_deadline` を短く抑える（1.5s）のが要 — 全候補 blackhole（firewall drop）の
-/// 最悪ケースでも relay floor への追加遅延がこの値で有界になる。cert 不一致 / 接続拒否は
-/// handshake が即エラーを返すので deadline を待たない（≈1 RTT）。stagger は RFC 8305 既定。
+/// `overall_deadline` を短く抑えるのが要 — 全候補が firewall drop でも relay floor への追加遅延がこの値で有界になる。
 fn federation_race_cfg() -> RaceCfg {
     RaceCfg {
         stagger: Duration::from_millis(250),
-        // 現 cut の候補は direct のみ（relay は race 外の floor、hub relay は §S4 経路）。
         relay_handicap: Duration::from_millis(500),
         overall_deadline: Duration::from_millis(1500),
     }
 }
 
-/// `entry.endpoints` へ Happy Eyeballs v2 staggered race で direct QUIC 接続する。
-///
-/// 勝者の [`unison::ProtocolClient`] を返す。**caller は使用後 `disconnect()` を必ず呼ぶ**
-/// （drop 任せは quinn endpoint driver = UDP socket が解放されない。daemon_wire の
-/// 「1 call = 1 fd leak」と同じ罠）。
+/// caller は使用後 `disconnect()` を必ず呼ぶ（drop 任せだと quinn の UDP socket が解放されない）。
 pub async fn dial_direct(entry: &NodeEntry) -> Result<unison::ProtocolClient> {
     let addrs = parse_endpoints(&entry.endpoints);
     if addrs.is_empty() {
         anyhow::bail!("direct 候補なし（endpoints が空 / 全 entry parse 不能）");
     }
-    // trust 選択: 全候補 loopback = dev/test → SkipVerification（unison 側 loopback 限定）。
-    // 非 loopback を含む → System（現状 dev cert で fast-fail → caller が relay floor へ）。
+    // 全候補 loopback なら SkipVerification。非 loopback は System で、dev cert だと fast-fail して caller が relay へ落とす。
     let all_loopback = addrs.iter().all(|a| a.ip().is_loopback());
     let trust = if all_loopback {
         unison::network::TrustAnchors::SkipVerification
@@ -94,7 +57,6 @@ pub async fn dial_direct(entry: &NodeEntry) -> Result<unison::ProtocolClient> {
         .build()
         .context("QUIC client build 失敗")?;
     let client = unison::ProtocolClient::new(transport);
-    // SNI = node_id（位置独立 identity）。SkipVerification 時は名前検証に使われない。
     client
         .connect_race(addrs, &entry.node_id, federation_race_cfg())
         .await
@@ -116,8 +78,7 @@ pub enum DirectSendError {
     AfterSend(#[source] anyhow::Error),
 }
 
-/// direct 経由で wire envelope を送る（dial → `wire` channel → `wire/send`）。
-/// `request` を呼んだ後の失敗は成否不明。旧 error envelope の拒否も relay 対象にしない。
+/// `request` を呼んだ後の失敗は成否不明なので、relay で送り直さない（error envelope の拒否も同様）。
 pub async fn wire_send_direct(entry: &NodeEntry, envelope: &Value) -> Result<(), DirectSendError> {
     let client = dial_direct(entry)
         .await
@@ -141,7 +102,6 @@ pub async fn wire_send_direct(entry: &NodeEntry, envelope: &Value) -> Result<(),
         Ok(())
     }
     .await;
-    // 短命接続は成功・失敗とも明示的に閉じる。
     let _ = client.disconnect().await;
     result
 }
@@ -170,8 +130,7 @@ mod tests {
 
     #[test]
     fn direct_enabled_env_semantics() {
-        // 未設定 = 有効（default on）。他テストと env を共有しないよう 1 テストに集約し、
-        // 終了時に必ず remove する。
+        // env はプロセス共有なので、このテスト 1 つに集約し終了時に remove する。
         unsafe { std::env::remove_var("VP_FEDERATION_DIRECT") };
         assert!(direct_enabled(), "未設定は有効");
         for off in ["0", "false", "OFF", " off "] {

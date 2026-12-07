@@ -1,48 +1,35 @@
-//! Retained メッセージストア
-//!
-//! MQTT の retained message に相当する機能。
-//! Topic ごとに最新のメッセージを保持し、新規接続時に最新状態を配信する。
-//! `state` および `command` カテゴリのトピックが retained 対象。
-
 use std::collections::HashMap;
 
 use crate::protocol::RepoMessage;
 
 use super::topic::TopicPattern;
 
-/// Retained メッセージのエントリ
 #[derive(Debug, Clone)]
 struct RetainedEntry {
-    /// 保持しているメッセージ
     message: RepoMessage,
 }
 
-/// Topic ごとに最新メッセージを保持するストア
 #[derive(Debug)]
 pub struct RetainedStore {
     store: HashMap<String, RetainedEntry>,
 }
 
 impl RetainedStore {
-    /// 空のストアを作成
     pub fn new() -> Self {
         Self {
             store: HashMap::new(),
         }
     }
 
-    /// メッセージを保存（同じトピックは上書き）
     pub fn set(&mut self, topic: &str, msg: RepoMessage) {
         self.store
             .insert(topic.to_string(), RetainedEntry { message: msg });
     }
 
-    /// トピックに保存されたメッセージを取得
     pub fn get(&self, topic: &str) -> Option<&RepoMessage> {
         self.store.get(topic).map(|e| &e.message)
     }
 
-    /// パターンに一致する全エントリを返す
     pub fn get_matching(&self, pattern: &TopicPattern) -> Vec<(&str, &RepoMessage)> {
         use super::topic::TopicPath;
 
@@ -56,22 +43,18 @@ impl RetainedStore {
             .collect()
     }
 
-    /// 指定トピックのエントリを削除
     pub fn remove(&mut self, topic: &str) -> Option<RepoMessage> {
         self.store.remove(topic).map(|e| e.message)
     }
 
-    /// 全エントリを削除
     pub fn clear(&mut self) {
         self.store.clear();
     }
 
-    /// 保存されているエントリ数
     pub fn len(&self) -> usize {
         self.store.len()
     }
 
-    /// ストアが空かどうか
     pub fn is_empty(&self) -> bool {
         self.store.is_empty()
     }
@@ -88,7 +71,6 @@ mod tests {
     use super::*;
     use crate::protocol::{Content, RepoMessage};
 
-    /// テスト用の Show メッセージを生成
     fn make_show(pane_id: &str, text: &str) -> RepoMessage {
         RepoMessage::Show {
             pane_id: pane_id.to_string(),
@@ -100,7 +82,6 @@ mod tests {
         }
     }
 
-    /// テスト用の LanesSnapshot（state カテゴリの代表）を生成
     fn make_lanes(origin: Option<&str>) -> RepoMessage {
         RepoMessage::LanesSnapshot {
             lanes: vec![],
@@ -187,7 +168,6 @@ mod tests {
         store.set("repo/board/command/show/side", make_show("side", "B"));
         store.set("repo/runtime/state/lanes", make_lanes(None));
 
-        // Board の command 配下を全取得
         let pattern = TopicPattern::parse("repo/board/command/#");
         let results = store.get_matching(&pattern);
         assert_eq!(results.len(), 2);
@@ -208,7 +188,6 @@ mod tests {
         );
         store.set("repo/board/command/show/lead", make_show("main", "X"));
 
-        // 全 capability の state を取得
         let pattern = TopicPattern::parse("repo/+/state/#");
         let results = store.get_matching(&pattern);
         assert_eq!(results.len(), 2);

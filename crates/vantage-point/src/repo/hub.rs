@@ -1,33 +1,24 @@
-//! repo 内の RepoMessage broadcast hub（TopicRouter の bridge が購読する）。
-
 use tokio::sync::broadcast;
 
 use crate::protocol::RepoMessage;
 
-/// RepoMessage の broadcast hub
 #[derive(Clone)]
 pub struct Hub {
-    /// 購読者全員への broadcast sender
     tx: broadcast::Sender<RepoMessage>,
 }
 
 impl Hub {
     pub fn new() -> Self {
-        // PTY出力は高速（4096バイト/回 × base64）なので十分なバッファが必要。
-        // 容量不足でメッセージがドロップされるとANSIシーケンスが壊れ、
-        // ターミナル表示が崩壊する。
+        // PTY 出力は高速なので容量に余裕が要る。drop されると ANSI シーケンスが壊れ表示が崩れる。
         let (tx, _) = broadcast::channel(10000);
         Self { tx }
     }
 
-    /// Subscribe to messages
     pub fn subscribe(&self) -> broadcast::Receiver<RepoMessage> {
         self.tx.subscribe()
     }
 
-    /// Broadcast a message to all connected clients
     pub fn broadcast(&self, msg: RepoMessage) {
-        // Ignore send errors (no receivers)
         let _ = self.tx.send(msg);
     }
 }
@@ -43,7 +34,6 @@ mod tests {
     use super::*;
     use crate::protocol::Content;
 
-    /// 中身を問わない疎通確認用のメッセージ（現役の event 系 variant を 1 つ借りる）
     fn ping() -> RepoMessage {
         RepoMessage::SwitchLane {
             lane: "lead".to_string(),
@@ -53,7 +43,6 @@ mod tests {
     #[test]
     fn test_hub_new() {
         let hub = Hub::new();
-        // Should be able to subscribe
         let _rx = hub.subscribe();
     }
 
@@ -66,7 +55,6 @@ mod tests {
     #[test]
     fn test_broadcast_no_receivers() {
         let hub = Hub::new();
-        // Should not panic when no receivers
         hub.broadcast(ping());
     }
 
@@ -77,7 +65,6 @@ mod tests {
 
         hub.broadcast(ping());
 
-        // Should receive the message
         let msg = rx.try_recv().unwrap();
         assert!(matches!(msg, RepoMessage::SwitchLane { .. }));
     }

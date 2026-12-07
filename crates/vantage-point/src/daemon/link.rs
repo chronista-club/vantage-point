@@ -1,22 +1,5 @@
-//! Editor Link hub（doc 86）— creo-ui editor-host の Link を受けて、AI と机の機材に写す daemon 側の実体。
-//!
-//! wire の SSOT は creo-ui `docs/design/editor-link.md`。面 → hub は `hello` / `mode` / `fields`（全量）/
-//! `selection` / `values` / `set`、hub → 面は `set` / `mode` / `get`。creo-ui は MIDI を知らず、
-//! 値の clamp もしない（範囲に収めるのは相手 = ここ の責務）。この module が持つのは:
-//!
-//! - **面の registry**: 誰が繋がっているか（`hello` の名札 `app` / `surface`）、各面の mode /
-//!   fields / selection / values の cache
-//! - **調停**: active な面 = 最後に Editor ON した面（無ければ最後に繋いだ面）。Touch 中の切替保留は
-//!   機材が入る PR（doc 86 §4）で足す
-//! - **clamp**: hub から出す `set` を field の `constraints.min / max` に収める
-//! - **MCP の読み**: fields / values は `get` の往復で取る（面が `values` を返した瞬間の cache を
-//!   返す = authoritative）。cache 単体は健康表示と将来の mapping 用
-//! - **守りの判定** [`admit`]: loopback peer + Origin allowlist。判定だけをここに置き、WS の
-//!   upgrade より前に 403 で断るのは `repo/http/link.rs`
-//!
-//! 口（WS）は `repo/http/link.rs`、AI の口は MCP `editor_*` → daemon "link" channel →
-//! [`handle_link_channel`]。`std::sync::Mutex` なのは lock を持ったまま await する箇所が無いため
-//! （`get` の待ちは lock の外で `watch` を待つ）。
+//! creo-ui は値の clamp をしないので、範囲に収めるのはこの hub の責務。
+//! `std::sync::Mutex` なのは lock を持ったまま await する箇所が無いため（`get` の待ちは lock の外）。
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -28,17 +11,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
-/// wire の版（creo-ui `LINK_VERSION`）。違う版の `hello` は受けない（互換を壊す変更で上がる）。
 pub(crate) const LINK_VERSION: u64 = 1;
 
-/// vp-app webview の origin（`boot.rs` の統合 origin fix で `vp-asset://app/index.html` を load する）。
 pub(crate) const VP_APP_ORIGIN: &str = "vp-asset://app";
 
-/// `get` の往復を待つ上限。MCP 側の outer timeout（5s、`link_call`）より短くする
-/// （VP-163: server が client より長く待つと channel reset → 空振りリトライになる）。
+/// MCP 側の outer timeout（5s）より短くする。server が client より長く待つと channel reset → 空振りリトライになる。
 pub(crate) const GET_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Editor Mode の on / off。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Mode {
@@ -46,11 +25,9 @@ pub(crate) enum Mode {
     Off,
 }
 
-/// 面 → hub の 1 message。形が合わないものは黙って捨てる（creo-ui `parseInbound` と同じ姿勢）。
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(tag = "t", rename_all = "lowercase")]
 pub(crate) enum Inbound {
-    /// open 直後に 1 回。`v` = wire の版、`app` = 名札、`surface` = 面の id（tab ごと）
     Hello {
         v: u64,
         app: String,
@@ -59,26 +36,21 @@ pub(crate) enum Inbound {
     Mode {
         mode: Mode,
     },
-    /// **全量**（差分ではない）。register / unregister で一覧が変わるたびに届く
     Fields {
         fields: Vec<Value>,
     },
-    /// `null` = 選択なし（相手の `mode off` で消えた selection もこれで届く）
     Selection {
         selection: Option<Value>,
     },
-    /// open 直後と `get` への返答
     Values {
         values: serde_json::Map<String, Value>,
     },
-    /// 面の側で値が変わった（slider / console / AI）
     Set {
         id: String,
         value: Value,
     },
 }
 
-/// hub → 面 の 1 message。
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "t", rename_all = "lowercase")]
 pub(crate) enum Outbound {
@@ -86,27 +58,17 @@ pub(crate) enum Outbound {
         id: String,
         value: Value,
     },
-    /// 面の Editor Mode を外から切替える。送り手は §4 の機材（ROTO の Mode toggle ボタン）で生える —
-    /// wire の全量を型に持っておく（creo-ui `parseInbound` が受ける 3 種のうちの 1 つ）
     #[allow(dead_code)]
     Mode {
         mode: Mode,
     },
-    /// 面は `mode → fields → selection → values` を送り返す（`hello` は含まない）
     Get,
 }
 
-// =========================================================================
-// 守りの判定（純 calculation）
-// =========================================================================
-
-/// `/link` を断る理由。HTTP 層はこれを 403 の body に出し、warn log に残す
-/// （沈黙だと「繋ぎに来ていない」と「弾いている」が区別できない）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Rejection {
-    /// loopback 以外の peer。listener が dual-stack で LAN からも届くため、ここで切る
+    /// listener が dual-stack で LAN からも届くため、loopback 以外はここで切る
     NotLoopback(SocketAddr),
-    /// ブラウザが付けた Origin が allowlist 外（cross-site WebSocket hijacking の防ぎ）
     OriginNotAllowed(String),
 }
 
@@ -121,8 +83,7 @@ impl std::fmt::Display for Rejection {
     }
 }
 
-/// `/link` の入場判定。**Origin が無ければ通す**（ブラウザは必ず付け、CLI 等の非ブラウザは付けない
-/// — 非ブラウザは loopback 判定だけで `vp` CLI と同じ信頼）。Origin があれば allowlist に限る。
+/// Origin が無ければ通す（非ブラウザは付けないので loopback 判定だけで `vp` CLI と同じ信頼）。
 pub(crate) fn admit(peer: SocketAddr, origin: Option<&str>) -> Result<(), Rejection> {
     if !is_loopback(peer.ip()) {
         return Err(Rejection::NotLoopback(peer));
@@ -134,8 +95,7 @@ pub(crate) fn admit(peer: SocketAddr, origin: Option<&str>) -> Result<(), Reject
     }
 }
 
-/// `127.0.0.0/8`、`::1`、そして dual-stack listener が IPv4 client に見せる v4-mapped
-/// `::ffff:127.x.x.x` の 3 形。最後を忘れると Chrome からの接続が全部落ちる。
+/// dual-stack listener は IPv4 client を v4-mapped `::ffff:127.x.x.x` で見せる。これを忘れると Chrome からの接続が全部落ちる。
 fn is_loopback(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback(),
@@ -145,9 +105,7 @@ fn is_loopback(ip: IpAddr) -> bool {
     }
 }
 
-/// allowlist: vp-app webview（[`VP_APP_ORIGIN`]）と、loopback host の http(s) origin
-/// （creo-ui site の dev server 等。port は問わない）。`null`（opaque origin）は通さない —
-/// sandbox iframe 等から誰でも名乗れる値なので、入れると allowlist が意味を失う。
+/// `null`（opaque origin）は sandbox iframe 等から誰でも名乗れるので通さない。
 fn origin_allowed(origin: &str) -> bool {
     if origin == VP_APP_ORIGIN {
         return true;
@@ -158,12 +116,10 @@ fn origin_allowed(origin: &str) -> bool {
     else {
         return false;
     };
-    // Origin は scheme://host[:port] だけ。path 付きは形が違うので弾く
     if host_port.contains('/') {
         return false;
     }
     let host = if let Some(rest) = host_port.strip_prefix('[') {
-        // `[::1]:5173` — 閉じ括弧まで
         match rest.find(']') {
             Some(end) => &rest[..end],
             None => return false,
@@ -174,35 +130,29 @@ fn origin_allowed(origin: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1")
 }
 
-// =========================================================================
-// 面の registry と調停
-// =========================================================================
-
-/// 1 接続ぶんの登録票。`conn_id` は接続ごとに一意で、同じ `surface` id の再接続（reload）が
-/// 古い接続の後始末に巻き込まれないための鍵（古い task の `disconnect` は id が違えば no-op）。
+/// `conn_id` は同じ `surface` id の再接続（reload）が古い接続の後始末に巻き込まれないための鍵。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Registration {
     pub(crate) conn_id: u64,
     pub(crate) surface: String,
 }
 
-/// hub の操作が失敗する理由。MCP には `to_string()` がそのまま届く。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LinkError {
-    /// `hello.v` が [`LINK_VERSION`] と違う
     UnsupportedVersion(u64),
-    /// 面が 1 つも繋がっていない
     NoSurface,
-    /// `surface` 指定がどの面にも当たらない（id にも名札にも）
     UnknownSurface {
         target: String,
         available: Vec<String>,
     },
-    /// 面の fields に無い id へ `set` しようとした（host は知らない id を黙って捨てるので、ここで言う）
-    UnknownField { surface: String, id: String },
-    /// `get` を送ったが面が答えなかった
-    Timeout { surface: String },
-    /// 送る途中で面が消えた
+    /// host は知らない id を黙って捨てるので、ここで言う
+    UnknownField {
+        surface: String,
+        id: String,
+    },
+    Timeout {
+        surface: String,
+    },
     SurfaceGone(String),
 }
 
@@ -241,7 +191,6 @@ impl std::fmt::Display for LinkError {
     }
 }
 
-/// 1 面の状態（registry の値）。
 struct Surface {
     conn_id: u64,
     app: String,
@@ -250,15 +199,11 @@ struct Surface {
     selection: Option<Value>,
     values: serde_json::Map<String, Value>,
     connected_at: Instant,
-    /// 最後に Editor ON になった時刻（active の調停に使う。OFF では消さない）
     editor_on_at: Option<Instant>,
-    /// hub → 面 の送り口（WS task が受けて書く）
     outbound: mpsc::UnboundedSender<Outbound>,
-    /// `values` が届くたびに +1。`get` の往復待ちはこれを `watch` する
     snapshot_seq: watch::Sender<u64>,
 }
 
-/// 外に見せる 1 面の要約（`/api/health` と `surfaces` method）。
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub(crate) struct SurfaceInfo {
     pub(crate) surface: String,
@@ -268,7 +213,6 @@ pub(crate) struct SurfaceInfo {
     pub(crate) active: bool,
 }
 
-/// `get` 往復後の 1 面の全体像（MCP `editor_fields` / `editor_values` の材料）。
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Snapshot {
     pub(crate) surface: String,
@@ -279,7 +223,6 @@ pub(crate) struct Snapshot {
     pub(crate) values: serde_json::Map<String, Value>,
 }
 
-/// hub から出した `set` の結果。`value` は clamp 後の値（cache にもこれが入る）。
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SetOutcome {
     pub(crate) surface: String,
@@ -293,7 +236,6 @@ struct Inner {
     surfaces: HashMap<String, Surface>,
 }
 
-/// Editor Link の hub。`DaemonState::link` として daemon に 1 つ。
 pub(crate) struct LinkHub {
     inner: Mutex<Inner>,
     next_conn: AtomicU64,
@@ -318,7 +260,6 @@ impl LinkHub {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// `hello` を受けて面を登録する。同じ `surface` id が居れば置き換える（reload / 再接続）。
     pub(crate) fn connect(
         &self,
         v: u64,
@@ -347,8 +288,6 @@ impl LinkHub {
         Ok(Registration { conn_id, surface })
     }
 
-    /// 面からの 1 message を cache に写す。`conn_id` が今の登録と違えば（置き換え済み）無視。
-    /// 2 回目以降の `hello` は名札の更新として扱う。
     pub(crate) fn apply(&self, reg: &Registration, msg: Inbound) {
         let mut inner = self.lock();
         let Some(s) = inner.surfaces.get_mut(&reg.surface) else {
@@ -377,7 +316,6 @@ impl LinkHub {
         }
     }
 
-    /// 接続が閉じた。登録が自分のものなら外す（置き換えられていれば触らない）。
     pub(crate) fn disconnect(&self, reg: &Registration) {
         let mut inner = self.lock();
         if inner
@@ -389,19 +327,15 @@ impl LinkHub {
         }
     }
 
-    /// active な面の id。順位は (今 ON か, 最後に ON になった時刻, 繋いだ時刻) の降順。
     pub(crate) fn active_surface(&self) -> Option<String> {
         active_of(&self.lock())
     }
 
-    /// `target`（面の id か名札）を面の id に解く。省略は active。本番の呼び手は `set` / `snapshot` が
-    /// 内側で `resolve_in` を使うので、外に出すのは test の観測用だけ。
     #[cfg(test)]
     pub(crate) fn resolve(&self, target: Option<&str>) -> Result<String, LinkError> {
         resolve_in(&self.lock(), target)
     }
 
-    /// 繋がっている面の一覧（id 順、安定）。
     pub(crate) fn surfaces(&self) -> Vec<SurfaceInfo> {
         let inner = self.lock();
         let active = active_of(&inner);
@@ -420,7 +354,6 @@ impl LinkHub {
         out
     }
 
-    /// `/api/health` の `services.link`。`connected` = 面が 1 つ以上、`idle` = 無し。
     pub(crate) fn health(&self) -> (&'static str, Value) {
         let surfaces = self.surfaces();
         let active = surfaces.iter().find(|s| s.active).map(|s| s.app.clone());
@@ -432,8 +365,7 @@ impl LinkHub {
         (status, json!({ "surfaces": surfaces, "active": active }))
     }
 
-    /// 面へ `set` を送る。値は field の `constraints.min / max` に収めてから送り、cache も更新する
-    /// （面は hub からの `set` を echo しない契約なので、cache は自分で書く）。
+    /// 面は hub からの `set` を echo しない契約なので、cache は自分で書く。
     pub(crate) fn set(
         &self,
         target: Option<&str>,
@@ -470,13 +402,12 @@ impl LinkHub {
         })
     }
 
-    /// `get` を送り、面が `values` を返すまで待ってから cache を読む（= authoritative な読み）。
     pub(crate) async fn snapshot(
         &self,
         target: Option<&str>,
         timeout: Duration,
     ) -> Result<Snapshot, LinkError> {
-        // lock の中: 解決 + 送り口と watch の取り出し。await は lock の外
+        // await は lock の外
         let (surface, mut seq_rx) = {
             let inner = self.lock();
             let surface = resolve_in(&inner, target)?;
@@ -520,7 +451,6 @@ fn active_of(inner: &Inner) -> Option<String> {
         .map(|(id, _)| id.clone())
 }
 
-/// `target` の解き方: 面の id に一致 → それ。名札（大文字小文字を無視）に一致 → その中で順位最上位。
 fn resolve_in(inner: &Inner, target: Option<&str>) -> Result<String, LinkError> {
     let Some(target) = target.map(str::trim).filter(|t| !t.is_empty()) else {
         return active_of(inner).ok_or(LinkError::NoSurface);
@@ -548,15 +478,12 @@ fn resolve_in(inner: &Inner, target: Option<&str>) -> Result<String, LinkError> 
     })
 }
 
-/// number field だけ `constraints.min / max` に収める。他の型と、数でない値はそのまま。
-/// 戻りの bool = clamp で値が変わったか。
 fn clamp_to_constraints(field: &Value, value: Value) -> (Value, bool) {
     if field.get("type").and_then(Value::as_str) != Some("number") {
         return (value, false);
     }
-    // number field には**数で**届ける。MCP client が union 型の引数を文字列で送ってくる実例があり
-    // （2026-10-30 実機: editor_set 99 が "99" で届いた）、そのまま面へ流すと doc 48 の「"1.75" が
-    // source に焼き付く」が再演する。数値文字列は数に直し、数でも文字列でもなければ触らない。
+    // MCP client は union 型の引数を文字列で送ってくることがあり、そのまま流すと面の source に文字列が焼き付く。
+    // 数値文字列は数に直し、数でも文字列でもなければ触らない。
     let Some(n) = value
         .as_f64()
         .or_else(|| value.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
@@ -578,21 +505,12 @@ fn clamp_to_constraints(field: &Value, value: Value) -> (Value, bool) {
         out = out.min(max);
     }
     if out == n {
-        // 範囲内でも文字列で来た数は数に直して返す（clamped は範囲の話なので false のまま）
         (if value.is_number() { value } else { json!(n) }, false)
     } else {
         (json!(out), true)
     }
 }
 
-// =========================================================================
-// daemon "link" channel の method dispatch（MCP editor_* の着地点）
-// =========================================================================
-
-/// "link" channel の method を hub に振る。戻りは成功時 result JSON、失敗時 `Err(String)`
-/// （呼び手が Error frame で断る。doc 27 §3.4.7）。
-///
-/// payload の `surface`（任意）は面の id か名札。省略は active な面。
 pub(crate) async fn handle_link_channel(
     hub: &LinkHub,
     method: &str,
@@ -667,9 +585,6 @@ mod tests {
             .unwrap_or_else(|_| format!("[{ip}]:54321").parse().expect("addr"))
     }
 
-    // ---------- 守りの判定 ----------
-
-    /// loopback は 3 形（v4 / v6 / v4-mapped）とも通り、LAN は Origin が何でも断る。
     #[test]
     fn admit_requires_loopback_peer_in_all_three_shapes() {
         for ip in ["127.0.0.1", "127.0.0.2", "::1", "::ffff:127.0.0.1"] {
@@ -690,7 +605,6 @@ mod tests {
         }
     }
 
-    /// Origin 無し = 非ブラウザは通す。あれば vp-app と loopback host の http(s) だけ。
     #[test]
     fn admit_allows_only_vp_app_and_loopback_origins() {
         let lo = peer("127.0.0.1");
@@ -721,8 +635,6 @@ mod tests {
             );
         }
     }
-
-    // ---------- wire 型 ----------
 
     #[test]
     fn inbound_parses_every_wire_message_and_rejects_strangers() {
@@ -762,7 +674,6 @@ mod tests {
         assert!(serde_json::from_str::<Inbound>(r#"{"hello":1}"#).is_err());
     }
 
-    /// 出す側は creo-ui `parseInbound` が受ける形そのまま（`t` tag、値は型のまま = 文字列化しない）。
     #[test]
     fn outbound_serializes_in_the_shape_parse_inbound_accepts() {
         assert_eq!(
@@ -782,8 +693,6 @@ mod tests {
             json!({"t":"get"})
         );
     }
-
-    // ---------- registry と調停 ----------
 
     fn hello(
         hub: &LinkHub,
@@ -813,14 +722,12 @@ mod tests {
         assert!(hub.surfaces().is_empty());
     }
 
-    /// active = 今 ON の面が最優先、次に最後に ON になった面、どれも ON になっていなければ最後に繋いだ面。
     #[test]
     fn active_prefers_the_last_surface_that_turned_editor_on() {
         let hub = LinkHub::new();
         let (a, _ra) = hello(&hub, "creo-ui", "tab-a");
         std::thread::sleep(Duration::from_millis(2));
         let (b, _rb) = hello(&hub, "Vantage Point", "vp-app#0");
-        // 誰も ON していない → 最後に繋いだ b
         assert_eq!(hub.active_surface().as_deref(), Some("vp-app#0"));
         hub.apply(&a, Inbound::Mode { mode: Mode::On });
         assert_eq!(
@@ -852,7 +759,6 @@ mod tests {
         assert_eq!(hub.resolve(None), Err(LinkError::NoSurface));
     }
 
-    /// 同じ surface id の再接続は置き換え。古い接続の disconnect / apply は新しい登録を壊さない。
     #[test]
     fn reconnect_with_same_surface_id_replaces_and_old_connection_is_inert() {
         let hub = LinkHub::new();
@@ -865,8 +771,8 @@ mod tests {
         );
         let (new, _r2) = hello(&hub, "creo-ui", "tab-a");
         assert_ne!(old.conn_id, new.conn_id);
-        hub.apply(&old, Inbound::Mode { mode: Mode::On }); // 古い接続からの frame は無視
-        hub.disconnect(&old); // 古い接続の後始末は新しい登録を消さない
+        hub.apply(&old, Inbound::Mode { mode: Mode::On });
+        hub.disconnect(&old);
         let infos = hub.surfaces();
         assert_eq!(infos.len(), 1);
         assert_eq!(infos[0].mode, Mode::Off);
@@ -898,7 +804,6 @@ mod tests {
         }
     }
 
-    /// set は constraints に収めて送り、cache にも clamp 後の値を書く。知らない id は送らずに言う。
     #[test]
     fn set_clamps_numbers_to_constraints_and_updates_cache() {
         let hub = LinkHub::new();
@@ -988,7 +893,6 @@ mod tests {
         );
     }
 
-    /// snapshot は `get` を送り、面の `values` が届いた後の cache を返す。
     #[tokio::test]
     async fn snapshot_sends_get_and_returns_after_values_arrive() {
         let hub = std::sync::Arc::new(LinkHub::new());
@@ -996,7 +900,6 @@ mod tests {
         hub.apply(&a, Inbound::Mode { mode: Mode::On });
         let hub2 = hub.clone();
         let reg = a.clone();
-        // 面の代役: get を受けたら fields → selection → values を返す
         let face = tokio::spawn(async move {
             let msg = rx.recv().await.expect("get");
             assert_eq!(msg, Outbound::Get);
@@ -1032,7 +935,6 @@ mod tests {
         assert!(snap.selection.is_some());
     }
 
-    /// 面が答えなければ timeout を言う（lock を抱えて固まらない）。
     #[tokio::test]
     async fn snapshot_times_out_when_the_surface_stays_silent() {
         let hub = LinkHub::new();
@@ -1060,8 +962,6 @@ mod tests {
         gone.await.expect("gone");
         assert_eq!(err, Some(LinkError::SurfaceGone("tab-a".into())));
     }
-
-    // ---------- channel dispatch ----------
 
     #[tokio::test]
     async fn link_channel_dispatches_methods_and_names_missing_arguments() {
