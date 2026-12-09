@@ -26,11 +26,7 @@ pub async fn build_lanes_snapshot(state: &RepoState) -> Vec<LaneInfo> {
 
     // repo 再起動直後で pool にまだ居ない disk 上の sub を Spawning(pid=null) で載せる。
     // 載せないと vp-app が sub を「消えた」と判定して console を teardown する。
-    let repo = std::path::Path::new(&state.repo_dir)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unknown")
-        .to_string();
+    let repo = state.repo_name.clone();
     let present: std::collections::HashSet<String> =
         lanes.iter().map(|l| l.address.to_string()).collect();
     let default_agent = crate::settings_file::default_lane_agent();
@@ -215,6 +211,9 @@ pub(crate) async fn create_sub_orchestrated(
     state: &Arc<RepoState>,
     req: CreateLaneReq,
 ) -> Result<LaneInfo, String> {
+    if crate::resolve::is_world_dir(&state.repo_dir) {
+        return Err("world runtime では git worktree sub-lane を作成できません".into());
+    }
     if req.cwd.is_some() {
         crate::lane::config::validate_existing_sub_name(req.name.trim())?;
     } else {
@@ -226,11 +225,7 @@ pub(crate) async fn create_sub_orchestrated(
         return Err(format!("model 名が不正です: {:?}", model.trim()));
     }
 
-    let repo_id = std::path::Path::new(&state.repo_dir)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unknown")
-        .to_string();
+    let repo_id = state.repo_name.clone();
     let addr = LaneAddress::sub(&repo_id, &req.name);
     let agent: String = req
         .agent
@@ -908,8 +903,10 @@ mod core_tests {
 
     #[tokio::test]
     async fn create_rejects_second_when_reservation_present() {
-        let state = crate::repo::state::build_test_app_state().await;
-        let addr = LaneAddress::sub("unknown", "dup");
+        let mut state = crate::repo::state::build_test_app_state().await;
+        // basename ではなく runtime の登録名を衝突判定にも使う。
+        Arc::get_mut(&mut state).unwrap().repo_name = "registered-name".into();
+        let addr = LaneAddress::sub("registered-name", "dup");
         {
             let mut pool = state.lane_pool.write().await;
             pool.insert(LaneInfo {
@@ -954,6 +951,19 @@ mod core_tests {
         assert!(req.cwd.is_none(), "Daemon 入口は cwd を受け取らない");
         assert!(req.base.is_none(), "Daemon 入口は base を受け取らない");
         assert!(req.model.is_none(), "Daemon 入口は model を受け取らない");
+    }
+
+    #[tokio::test]
+    async fn world_refuses_sub_creation_before_any_side_effect() {
+        let _state_dir = crate::test_env::state_dir_async().await;
+        let dir = crate::config::Config::normalize_path(&vp_paths::vp_config_dir());
+        let state = crate::repo::state::build_test_app_state_with(&dir, None).await;
+        // cwd 指定でも同じ門を通る。session 追加は別の既存 API。
+        let mut request = req("world-child");
+        request.cwd = Some("/nonexistent/world-child".into());
+        let error = create_sub_orchestrated(&state, request).await.unwrap_err();
+        assert!(error.contains("world runtime"), "{error}");
+        assert!(state.lane_pool.read().await.list().is_empty());
     }
 
     #[tokio::test]

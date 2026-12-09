@@ -78,6 +78,7 @@ pub(super) fn repos_loaded(
             );
         }
     }
+    subscribe_world(ui, boot);
     // repo が running になった時点で spawn dedup から外す。spawning 中は外さない（重複 spawn を防ぐ）。
     for proc in &ui.sidebar_state.processes {
         if proc.state.as_deref() == Some("running")
@@ -87,6 +88,36 @@ pub(super) fn repos_loaded(
         }
     }
     push_sidebar_state(&boot.webview, &ui.sidebar_state);
+}
+
+/// World は repo 名簿へ入れず、health が知らせた runtime の購読だけを張る。
+/// health と repos の到着順に依存せず、guard で一度だけ開始する。
+pub(super) fn subscribe_world(ui: &mut UiState, boot: &Boot) {
+    let Some(path) = ui
+        .sidebar_state
+        .activity
+        .world_path
+        .as_ref()
+        .filter(|p| !p.is_empty())
+    else {
+        return;
+    };
+    if ui.guards.lanes_sub_active.insert(path.clone()) {
+        spawn_lanes_subscription(
+            &boot.rt_handle,
+            boot.proxy.clone(),
+            path.clone(),
+            boot.daemon_conn.clone(),
+        );
+    }
+    if ui.guards.canvas_sub_active.insert(path.clone()) {
+        spawn_canvas_subscription(
+            &boot.rt_handle,
+            boot.proxy.clone(),
+            path.clone(),
+            boot.daemon_conn.clone(),
+        );
+    }
 }
 
 pub(super) fn lanes_loaded(
@@ -109,6 +140,7 @@ pub(super) fn lanes_loaded(
     let first_active = lanes.iter().find(|l| l.pid.is_some());
     let auto_select = wants_auto_select(
         &ui.sidebar_state,
+        &repo_path,
         is_secondary,
         session_match.is_some(),
         first_active.is_some(),
@@ -246,11 +278,13 @@ pub(super) fn lanes_loaded(
 /// Devices を開いている間に届いた lanes snapshot が lane を選び、Devices から勝手に追い出す。
 fn wants_auto_select(
     state: &crate::pane::SidebarState,
+    repo_path: &str,
     is_secondary: bool,
     restoring: bool,
     has_running_lane: bool,
 ) -> bool {
-    !is_secondary
+    state.activity.world_path.as_deref() != Some(repo_path)
+        && !is_secondary
         && !state.devices_active
         && state.active_lane_address.is_none()
         && !restoring
@@ -295,26 +329,40 @@ mod tests {
     use crate::pane::SidebarState;
 
     #[test]
+    fn world_snapshot_does_not_steal_initial_repo_selection() {
+        let mut state = SidebarState::default();
+        state.activity.world_path = Some("/world-config".into());
+        assert!(!wants_auto_select(
+            &state,
+            "/world-config",
+            false,
+            false,
+            true
+        ));
+        assert!(wants_auto_select(&state, "/repo", false, false, true));
+    }
+
+    #[test]
     fn auto_select_fills_an_empty_selection_with_a_running_lane() {
         let state = SidebarState::default();
-        assert!(wants_auto_select(&state, false, false, true));
+        assert!(wants_auto_select(&state, "/repo", false, false, true));
         assert!(
-            !wants_auto_select(&state, true, false, true),
+            !wants_auto_select(&state, "/repo", true, false, true),
             "副 window は選ばない"
         );
         assert!(
-            !wants_auto_select(&state, false, true, true),
+            !wants_auto_select(&state, "/repo", false, true, true),
             "session 復元が優先"
         );
         assert!(
-            !wants_auto_select(&state, false, false, false),
+            !wants_auto_select(&state, "/repo", false, false, false),
             "動いている lane が無い"
         );
         let selected = SidebarState {
             active_lane_address: Some("vp/lane/lead".into()),
             ..Default::default()
         };
-        assert!(!wants_auto_select(&selected, false, false, true));
+        assert!(!wants_auto_select(&selected, "/repo", false, false, true));
     }
 
     /// devices:select は active lane を消すので、「lane 未選択」だけで判定すると Devices 中に届いた
@@ -325,6 +373,6 @@ mod tests {
             devices_active: true,
             ..Default::default()
         };
-        assert!(!wants_auto_select(&state, false, false, true));
+        assert!(!wants_auto_select(&state, "/repo", false, false, true));
     }
 }

@@ -22,6 +22,7 @@ pub struct HubNodeInfo {
 
 #[derive(serde::Serialize)]
 pub struct HealthResponse {
+    pub world_path: String,
     pub status: &'static str,
     pub version: &'static str,
     pub pid: u32,
@@ -112,6 +113,7 @@ pub async fn health_handler(State(state): State<Arc<DaemonState>>) -> Json<Healt
     let actions_snapshot = state.creo_actions.get();
 
     Json(HealthResponse {
+        world_path: crate::resolve::world_dir(),
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
         pid: std::process::id(),
@@ -264,6 +266,7 @@ mod tests {
             "status",
             "update_available",
             "version",
+            "world_path",
         ];
         if cfg!(feature = "midi") {
             expected.push("services");

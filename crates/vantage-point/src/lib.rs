@@ -40,6 +40,7 @@ pub mod repo;
 pub mod repos_file;
 pub mod resolve;
 pub mod settings_file;
+mod world;
 #[cfg(feature = "midi")]
 pub use lnx_gear::roto_palette;
 pub mod daemon_client;

@@ -223,11 +223,11 @@ describe("Devices rail（下段 = ユーザツール）", () => {
 	const route = (win: Probe) => q(win, "#app-shell")!.dataset.route;
 	const LEAD = { t: "lane:select", path: "/vp", address: "vp/lane/lead" };
 
-	it("上段は Lanes だけ、下段は Actions → Devices → 設定 の順", () => {
+	it("上段は Lanes → World、下段は Actions → Devices → 設定 の順", () => {
 		const win = fixture();
 		const ids = (sel: string) =>
 			Array.from(win.document.querySelectorAll(sel)).map((b) => b.getAttribute("data-rail"));
-		expect(ids('nav[aria-label="Rail"] .anchor-top button[data-rail]')).toEqual(["lanes"]);
+		expect(ids('nav[aria-label="Rail"] .anchor-top button[data-rail]')).toEqual(["lanes", "world"]);
 		expect(ids('nav[aria-label="Rail"] .anchor-bottom button[data-rail]')).toEqual([
 			"actions",
 			"devices",

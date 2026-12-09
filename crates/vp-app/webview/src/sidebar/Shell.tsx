@@ -21,6 +21,7 @@ import { SettingsPanel, SettingsPeek, SETTINGS_PANEL_CSS } from "./SettingsPanel
 import { LanePicker, LANE_PICKER_CSS } from "./LanePicker";
 import { CommandPalette, COMMAND_PALETTE_CSS } from "./CommandPalette";
 import { isRunningProcess } from "./classify";
+import { LaneRow, SessionRow } from "./LaneRow";
 import { RepoAccordion } from "./RepoAccordion";
 import { MachineStrip } from "./DaemonWidget";
 import { ACTIVITY_POINT_CSS } from "./ResponsePoint";
@@ -156,6 +157,55 @@ export function Shell() {
 	);
 }
 
+function repoLanes() {
+	return sidebar.processes.flatMap(p => sidebar.lanes_by_repo[p.path] ?? []);
+}
+
+function worldLanes() {
+	const path = sidebar.activity.world_path;
+	return path ? sidebar.lanes_by_repo[path] ?? [] : [];
+}
+
+function WorldRailIcon() {
+	const needsYou = () => requestingLaneCount(worldLanes()) > 0 ||
+		worldLanes().some(l => sidebar.awaiting_input[laneAddressKey(l)]);
+	return (
+		<>
+			<CreoIcon name="ph:globe-hemisphere-west" size={16} />
+			<Show when={needsYou()}><span class="vp-rail-flag" aria-hidden="true" /></Show>
+		</>
+	);
+}
+
+function WorldPeek() {
+	return (
+		<>
+			<header class="vp-sidebar-header">
+				<span class="vp-sidebar-title"><CreoIcon name="ph:globe-hemisphere-west" size={12} /> WORLD</span>
+			</header>
+			<div class="vp-sidebar-list">
+				<Show when={worldLanes().length} fallback={<div class="vp-hub-empty">World の接続を待っています</div>}>
+					<For each={worldLanes()}>{lane => <>
+						<LaneRow lane={lane} repoPath={sidebar.activity.world_path!} projectName="World" />
+						<For each={lane.sessions?.sessions.filter(s => s.key !== lane.sessions?.root) ?? []}>{session =>
+							<SessionRow lane={lane} repoPath={sidebar.activity.world_path!} session={session} />
+						}</For>
+					</>}</For>
+				</Show>
+				<div class="vp-sidebar-section-title">Connected Worlds</div>
+				<div class="vp-hub-nodes">
+					<Show when={sidebar.activity.hub_nodes.length} fallback={<div class="vp-hub-empty">接続先はありません</div>}>
+						<For each={sidebar.activity.hub_nodes}>{peer => <div class="vp-hub-daemon">
+							<span class={["vp-hub-daemon-dot", { offline: !peer.connected }]} title={peer.connected ? "online" : "offline"} />
+							<span class="k">{peer.handle}</span>
+						</div>}</For>
+					</Show>
+				</div>
+			</div>
+		</>
+	);
+}
+
 function LanesPeek() {
 	const ordered = createMemo(() =>
 		resolveRepoOrder(sidebar.processes, sidebar.currents_order),
@@ -164,8 +214,8 @@ function LanesPeek() {
 		<>
 			<header class="vp-sidebar-header">
 				<span class="vp-sidebar-title"><CreoIcon name="ph:tree-structure" size={12} /> CURRENTs</span>
-				<Show when={requestingLaneCount(Object.values(sidebar.lanes_by_repo).flat()) > 0}>
-					<span class="vp-sidebar-requests" role="status">◆ 要求中 {requestingLaneCount(Object.values(sidebar.lanes_by_repo).flat())}</span>
+				<Show when={requestingLaneCount(repoLanes()) > 0}>
+					<span class="vp-sidebar-requests" role="status">◆ 要求中 {requestingLaneCount(repoLanes())}</span>
 				</Show>
 				<button
 					class="vp-sidebar-add"
@@ -216,7 +266,7 @@ function ActionsPeek() {
 
 function LanesRailIcon() {
 	const needsYou = () => {
-		const lanes = Object.values(sidebar.lanes_by_repo).flat();
+		const lanes = repoLanes();
 		return (
 			requestingLaneCount(lanes) > 0 ||
 			lanes.some((l) => sidebar.awaiting_input[laneAddressKey(l)])
@@ -299,6 +349,7 @@ function DevicesPeek() {
 
 const RAIL_VIEW: Record<ShellRailId, { icon: Component; peek: Component }> = {
 	lanes: { icon: LanesRailIcon, peek: LanesPeek },
+	world: { icon: WorldRailIcon, peek: WorldPeek },
 	actions: { icon: () => <CreoIcon name="ph:tray" size={16} />, peek: ActionsPeek },
 	devices: { icon: () => <CreoIcon name="ph:magnet" size={16} />, peek: DevicesPeek },
 	settings: { icon: () => <CreoIcon name="ph:gear-six" size={16} />, peek: SettingsPeek },

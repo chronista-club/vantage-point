@@ -50,6 +50,8 @@ pub struct RepoInfo {
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct DaemonHealthInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_path: Option<String>,
     #[serde(default)]
     pub status: String,
     #[serde(default)]

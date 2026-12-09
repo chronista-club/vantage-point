@@ -245,7 +245,7 @@ hub と話すのは **daemon のみ**。CLI / repo は daemon の wire channel �
 ### 3.3 discover（相手 daemon の lane 列挙）
 
 ```bash
-vp wire discover --daemon <handle>     # 例: vp wire discover --daemon taro-box
+vp wire discover --node <handle>     # 例: vp wire discover --node taro-box
 ```
 
 - 宛先を知らないとき、相手 daemon の lane 一覧を relay 上の request-response で列挙する（在庫確認）。
@@ -255,11 +255,11 @@ vp wire discover --daemon <handle>     # 例: vp wire discover --daemon taro-box
 ### 3.4 send（cross-daemon 送信）
 
 ```bash
-vp wire send --daemon <handle> --to <logical addr> --body "..."
-# 例: vp wire send --daemon taro-box --to agent@nostos/main --body "hi"
+vp wire send --node <handle> --to <logical addr> --body "..."
+# 例: vp wire send --node taro-box --to agent@nostos/main --body "hi"
 ```
 
-- `--daemon` を付けると path が `/api/wire/federate` になり、daemon が hub relay 経由で遠方 daemon へ送る。**`--to` は「その daemon 内部の logical address」**として解釈される（自 daemon の address ではない）。
+- `--node` を付けると path が `/api/wire/federate` になり、daemon が hub relay 経由で遠方 daemon へ送る。**`--to` は「その daemon 内部の logical address」**として解釈される（自 daemon の address ではない）。
 
 ### 3.5 配送 = direct（HEv2）→ relay floor の 2 段
 
@@ -275,20 +275,20 @@ vp wire send --daemon <handle> --to <logical addr> --body "..."
 
 discovery は片方向 relay の上に request-response を作る。source を返信可能にするため、`federate_discover_lanes`（`hub_client.rs:673`）が **一時 wld_id `wld_disco-<uuid>`** を生成し、永続 registration を clobber しないよう**別接続で一時 register**する。`lanes-query` の `reply_to` に載せて target が `lanes-reply` をこの番地へ返し、**関数 scope 終了で connection が drop → hub から一時 register が除去**される。`vp wire discover` 実行のたびに 1 個新規生成。
 
-### 3.7 ⚠ 罠: `--daemon` 省略で「同名 repo のローカル宛」に silent 成功
+### 3.7 ⚠ 罠: `--node` 省略で「同名 repo のローカル宛」に silent 成功
 
-**最重要の落とし穴。** `--daemon` は `Option` で、`None` のとき path が `/api/wire/federate` ではなく `/api/wire/send`（ローカル中央 store）に落ちる（`commands/wire.rs:704`）:
+**最重要の落とし穴。** `--node` は `Option` で、`None` のとき path が `/api/wire/federate` ではなく `/api/wire/send`（ローカル中央 store）に落ちる（`commands/wire.rs`）:
 
 ```rust
-let path = if let Some(remote) = daemon {
-    payload["world"] = serde_json::Value::String(remote.to_string());
+let path = if let Some(remote) = node {
+    payload["node"] = serde_json::Value::String(remote.to_string());
     "/api/wire/federate"
 } else {
-    "/api/wire/send"          // ← --daemon 省略はここ。エラーにならない
+    "/api/wire/send"          // ← --node 省略はここ。エラーにならない
 };
 ```
 
-- 遠方 daemon へ送るつもりで `--daemon` を書き忘れると、**エラーにならず**、`--to` が**ローカルの同名 repo 宛**として解釈されて **silent に成功**する。宛先 daemon の実在検証は send 経路に無い。
+- 遠方 daemon へ送るつもりで `--node` を書き忘れると、**エラーにならず**、`--to` が**ローカルの同名 repo 宛**として解釈されて **silent に成功**する。宛先 daemon の実在検証は send 経路に無い。
 - 対策候補（未実装、issue 扱い）: origin daemon を継承する federation の `--reply-to` 相当があれば、返信で daemon を書き忘れる事故を防げる。
 
 ---
@@ -309,8 +309,8 @@ let path = if let Some(remote) = daemon {
 | 継続 watch | —（`wire_recv` の loop 相当） | `vp wire watch` / `watch-supervised` | `wire/recv` loop | Monitor の subscription source |
 | hook | —（hook 実体） | `vp wire hook-check` | `wire/unread-count` + `delegation/poll` | claude hook、fail-open |
 | GUI 履歴 / ack | — | —（vp-app sidebar Wire Inbox panel） | `wire/history` + `wire/unread-count`（fetch）→ `wire/ack` | **#742 / doc 34 §4 V1**。read-only 履歴（`inbound` / `acked` flag 付き）。**cursor 不触り**（`wire/recv` を使わず lane claude の未読を横取りしない）。ack は `wire/ack` を再利用し「ack → 再 fetch」を 1 往復に畳む。LaneRow の mailbox badge click → daemon "wire" channel を直接 open（`vp-app/src/app/mod.rs` の `wire_fetch_payload`） |
-| federation 送信 | — | `vp wire send --daemon` | `wire/federate` | §3.4（daemon 層が hub relay へ） |
-| federation 探索 | — | `vp wire discover --daemon` | `wire/discover-lanes` | §3.3 |
+| federation 送信 | — | `vp wire send --node` | `wire/federate` | §3.4（daemon 層が hub relay へ） |
+| federation 探索 | — | `vp wire discover --node` | `wire/discover-lanes` | §3.3 |
 
 FSM derive を支える read-only method（`flow_progress` / enrich が使う。直接叩く CLI/MCP は無い）: `wire/latest-msg`、`wire/needs-user-pending`。
 
@@ -341,3 +341,14 @@ FSM derive を支える read-only method（`flow_progress` / enrich が使う。
 ---
 
 _この doc に古い記述を見つけたら、コード（上表の一次資料）を正として直してください。_
+
+## World Agent とマシン間連絡
+
+マシン固有の World Agent の正本は `agent@world`（別名 `agent@daemon`）。代表 lane は `world/lane/lead`、cwd は VP の config ディレクトリ。通常 repo の登録一覧には含まれない。両アドレスは同じ inbox / cursor / ack 台帳を使う。
+
+```bash
+vp wire send --to agent@world --body '各 repo の状況を確認してください'
+vp wire send --node mito-mac.local --to agent@world --body '更新内容を確認し、このマシンへの適用方法を検討してください'
+```
+
+`--node` は相手の handle を指定する。相手 World は自分の OS と環境、許可範囲を確認して対応する。通知の受信だけでは更新や再起動を承認したことにはならない。World は個別 repo の編集を担当 lead に委譲する。詳細は [doc 94](../design/94-world-agent.md)。

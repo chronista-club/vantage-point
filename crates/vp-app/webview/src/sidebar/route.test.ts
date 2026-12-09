@@ -57,8 +57,8 @@ describe("rail の導出（route = 唯一の SSOT、PL-4）", () => {
 	});
 
 	it("registry は上段 = Agents 群（Lanes）、下段 = ユーザツール（Actions / Devices / Settings）", () => {
-		expect(SHELL_RAILS.map((r) => r.id)).toEqual(["lanes", "actions", "devices", "settings"]);
-		expect(SHELL_RAILS.filter((r) => r.anchor === "top").map((r) => r.id)).toEqual(["lanes"]);
+		expect(SHELL_RAILS.map((r) => r.id)).toEqual(["lanes", "world", "actions", "devices", "settings"]);
+		expect(SHELL_RAILS.filter((r) => r.anchor === "top").map((r) => r.id)).toEqual(["lanes", "world"]);
 		expect(
 			[...SHELL_RAILS]
 				.filter((r) => r.anchor === "bottom")
@@ -398,4 +398,23 @@ describe("一時遷移（`b` の capture）からの戻り", () => {
 		expect(sceneOf(back.route)).toBe("dev");
 		expect(back.route).toBe("/lanes/vp/sub/x");
 	});
+});
+
+// Action Memory: mem_1ChqEmwUBZ3HRR1VvdvffT
+describe("World workspace", () => {
+ it("World 選択は /world、Actions の peek は奪わない", () => {
+  expect(laneRoute("world/lane/lead")).toBe("/world");
+  expect(onWorkspaceSelected(initialRouteState(), "world/lane/lead").route).toBe("/world");
+  const actions = navigate(initialRouteState(), "/actions");
+  expect(onWorkspaceSelected(actions, "world/lane/lead")).toBe(actions);
+ });
+ it("World から設定・Devices を経て元の World へ戻る", () => {
+  const world = navigate(initialRouteState(), "/world");
+  expect(closeSettings(navigate(world, "/settings")).route).toBe("/world");
+  const devices = navigate(world, "/devices");
+  expect(devicesReturnLane(devices, null)).toBe("world/lane/lead");
+  expect(closeDevices(devices, "world/lane/lead").route).toBe("/world");
+  expect(onWorkspaceSelected(devices, "world/lane/lead").route).toBe("/world");
+  expect(onWorkspaceSelected(world, "repo/lane/lead").route).toBe("/lanes/repo/lane/lead");
+ });
 });

@@ -344,3 +344,35 @@ fn vp_lane_new_keeps_explicit_branch() {
         "exp/bar"
     );
 }
+
+// World を git 管理していても、CLI の直接作成経路で sub を作らない。
+#[test]
+fn world_cli_rejects_new_and_fork_before_worktree_creation() {
+    for operation in ["new", "fork"] {
+        for parent_git in [false, true] {
+            let source = setup_minimal_repo();
+            let isolated = tempfile::tempdir().unwrap();
+            let config_home = isolated.path().join("config");
+            fs::create_dir_all(&config_home).unwrap();
+            let world = config_home.join("vp");
+            let repo = if parent_git { &config_home } else { &world };
+            if parent_git {
+                fs::remove_dir(&config_home).unwrap();
+            }
+            fs::rename(source.path(), repo).unwrap();
+            fs::create_dir_all(&world).unwrap();
+            Command::cargo_bin("vp")
+                .unwrap()
+                .env_remove("VP_PROFILE")
+                .env("XDG_CONFIG_HOME", &config_home)
+                .env("XDG_STATE_HOME", isolated.path().join("state"))
+                .env("XDG_DATA_HOME", isolated.path().join("data"))
+                .current_dir(&world)
+                .args(["lane", operation, "world-child"])
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("world runtime"));
+            assert!(!repo.join(".vp/lanes/world-child").exists());
+        }
+    }
+}

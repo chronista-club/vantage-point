@@ -5,7 +5,7 @@
 import type { RailAnchor } from "@chronista-club/creo-ui/shells";
 import type { BundledFieldSpec } from "../../editor/field-spec";
 
-export type ShellRailId = "lanes" | "actions" | "devices" | "settings";
+export type ShellRailId = "lanes" | "world" | "actions" | "devices" | "settings";
 
 export interface ShellRailSpec {
 	id: ShellRailId;
@@ -18,13 +18,14 @@ export interface ShellRailSpec {
 }
 
 /**
- * Lrail の 2 段（doc 87 §8.5）: 上段（top）= Agents 群 — 作業している相手の居場所（Phase 2 で World が並ぶ）。
+ * Lrail の 2 段（doc 87 §8.5）: 上段（top）= Agents 群 — 作業している相手の居場所（Lanes / World）。
  * 下段（bottom）= ユーザツール — 自分の道具（Actions / Devices / 設定）。order は段をまたいだ通し番号で、
  * 段の中の並びもこの順になる。
  */
 export const SHELL_RAILS: readonly ShellRailSpec[] = [
 	{ id: "lanes", route: "/lanes", order: 0, label: "Lanes", anchor: "top" },
-	{ id: "actions", route: "/actions", order: 1, label: "Actions", anchor: "bottom" },
-	{ id: "devices", route: "/devices", order: 2, label: "Devices", anchor: "bottom" },
-	{ id: "settings", route: "/settings", order: 3, label: "設定", anchor: "bottom" },
+	{ id: "world", route: "/world", order: 1, label: "World", anchor: "top" },
+	{ id: "actions", route: "/actions", order: 2, label: "Actions", anchor: "bottom" },
+	{ id: "devices", route: "/devices", order: 3, label: "Devices", anchor: "bottom" },
+	{ id: "settings", route: "/settings", order: 4, label: "設定", anchor: "bottom" },
 ];
