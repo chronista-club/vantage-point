@@ -17,6 +17,7 @@ import {
 	primaryAppPane,
 	restoreAppStateFor,
 	saveAppStateFor,
+	settleLaneArrival,
 	visitAppPane,
 } from "./app-panes";
 import { APP_PANE_REGISTRY } from "./app-pane-registry";
@@ -223,6 +224,28 @@ describe("agent pane の訪問（sidebar click の一時 view — 2026-07-23 dog
 	it("未訪問時の ✕ は lane-focus（stale な出発点に飛ばない）", () => {
 		closeAppPaneVisit();
 		expect(currentAppSceneId()).toBe("lane-focus");
+	});
+
+	it("⚠️ Devices 訪問中に Rust が同じ lane を指したら訪問だけ閉じる（Lanes rail で戻った時に Devices に取り残さない）", () => {
+		visitAppPane("devices");
+		settleLaneArrival("proj/root", false);
+		expect(pushedBackAppPane()).toBeNull();
+		expect(layoutEngine.resolved(APP_SCOPE).lane?.rect.w).toBeCloseTo(0.5);
+		expect(layoutEngine.resolved(APP_SCOPE).devices?.rect.w).toBeCloseTo(0.5);
+	});
+
+	it("訪問していない時の同じ lane の配り直し（header refresh）は配置を動かさない", () => {
+		const before = layoutEngine.history(APP_SCOPE).length;
+		settleLaneArrival("proj/root", false);
+		expect(layoutEngine.history(APP_SCOPE).length).toBe(before);
+	});
+
+	it("lane が変わったら記憶から戻す（訪問も終わる）", () => {
+		saveAppStateFor("proj/root");
+		visitAppPane("devices");
+		settleLaneArrival("proj/root", true);
+		expect(pushedBackAppPane()).toBeNull();
+		expect(layoutEngine.resolved(APP_SCOPE).lane?.rect.w).toBeCloseTo(0.5);
 	});
 
 	it("AI の layout_set（applyAppLayoutFromAi）は訪問を終える — 古い出発点で AI 配置を握り潰さない", () => {

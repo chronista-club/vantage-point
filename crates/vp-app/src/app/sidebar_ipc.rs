@@ -142,6 +142,15 @@ pub(crate) fn handle_sidebar_ipc(
             out.changed = true;
             out.active_changed = true;
         }
+        IpcEnvelope::DevicesClose => {
+            if !state.devices_active {
+                return out;
+            }
+            tracing::info!("devices:close");
+            state.devices_active = false;
+            out.changed = true;
+            out.active_changed = true;
+        }
         IpcEnvelope::LaneSelect(m) => {
             if m.address.is_empty() {
                 tracing::warn!("lane:select with empty address: {}", msg);
@@ -586,6 +595,24 @@ mod tests {
         assert_eq!(state.active_lane_address, None);
         assert!(out.changed && out.active_changed);
         let out = apply(r#"{"t":"devices:select"}"#, &mut state, &mut session);
+        assert!(!out.changed && !out.active_changed);
+    }
+
+    /// Lrail の Lanes / ✕ で Devices を抜ける時、戻る lane が無い（lane 0 件・消えた lane）場合の口。
+    /// lane は選ばない — 選べる lane があれば webview は lane:select を送る（activate_lane が Devices を解く）。
+    #[test]
+    fn devices_close_releases_devices_without_picking_a_lane() {
+        let _env = crate::test_env::state_dir();
+        let mut state = SidebarState {
+            devices_active: true,
+            ..Default::default()
+        };
+        let mut session = SessionState::default();
+        let out = apply(r#"{"t":"devices:close"}"#, &mut state, &mut session);
+        assert!(!state.devices_active);
+        assert_eq!(state.active_lane_address, None);
+        assert!(out.changed && out.active_changed);
+        let out = apply(r#"{"t":"devices:close"}"#, &mut state, &mut session);
         assert!(!out.changed && !out.active_changed);
     }
 

@@ -96,6 +96,9 @@ pub struct AgentsFetch {
 pub struct DevicesSelect;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DevicesClose;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireFetch {
     pub path: String,
     pub address: String,
@@ -294,6 +297,8 @@ pub enum IpcEnvelope {
     AgentsFetch(AgentsFetch),
     #[serde(rename = "devices:select")]
     DevicesSelect,
+    #[serde(rename = "devices:close")]
+    DevicesClose,
     #[serde(rename = "wire:fetch")]
     WireFetch(WireFetch),
     #[serde(rename = "wire:ack")]
