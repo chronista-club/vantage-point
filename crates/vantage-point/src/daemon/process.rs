@@ -29,6 +29,46 @@ pub fn pid_file() -> PathBuf {
     daemon_dir().join("daemon.pid")
 }
 
+/// 単一起動ロックのファイル。port ごとに分ける（同じ profile でも別 port の daemon は並べられる）。
+pub fn instance_lock_file(port: u16) -> PathBuf {
+    daemon_dir().join(format!("daemon-{port}.lock"))
+}
+
+/// 単一起動ロックの取得結果。
+pub enum InstanceLock {
+    /// 取得できた。File を落とすとロックが外れるので、daemon の寿命の間保持する。
+    Acquired(std::fs::File),
+    /// 別の daemon が保持している。
+    HeldByOther,
+    /// ファイルを開けない等。起動は止めない（ロック無しでも以前の挙動に戻るだけ）。
+    Unavailable(std::io::Error),
+}
+
+/// pidfile と health は起動完了まで見えないので、同時に起きた 2 体は互いを見落とす
+/// （2026-12-10、PC 起動直後に Task と vp-app が 1 秒差で起動し、DB lock と port を分け合って 2 体とも残った）。
+/// OS のファイルロックは取得の瞬間に排他され、プロセスが死ねば OS が外す。
+pub fn try_acquire_instance_lock(path: &Path) -> InstanceLock {
+    if let Some(dir) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(dir)
+    {
+        return InstanceLock::Unavailable(e);
+    }
+    let file = match std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) => return InstanceLock::Unavailable(e),
+    };
+    match file.try_lock() {
+        Ok(()) => InstanceLock::Acquired(file),
+        Err(std::fs::TryLockError::WouldBlock) => InstanceLock::HeldByOther,
+        Err(std::fs::TryLockError::Error(e)) => InstanceLock::Unavailable(e),
+    }
+}
+
 pub fn is_daemon_running() -> Option<u32> {
     if let Some(pid) = check_pid_file() {
         return Some(pid);
@@ -484,6 +524,33 @@ mod tests {
         let path = pid_file();
         assert!(path.to_string_lossy().contains("daemon.pid"));
         assert_eq!(path.parent().unwrap(), daemon_dir());
+    }
+
+    #[test]
+    fn instance_lock_excludes_second_holder_until_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("daemon-32000.lock");
+
+        let first = match try_acquire_instance_lock(&path) {
+            InstanceLock::Acquired(f) => f,
+            _ => panic!("最初の取得は成功するはず（親ディレクトリも作る）"),
+        };
+        assert!(
+            matches!(try_acquire_instance_lock(&path), InstanceLock::HeldByOther),
+            "保持中は 2 体目が取れない"
+        );
+
+        drop(first);
+        assert!(
+            matches!(try_acquire_instance_lock(&path), InstanceLock::Acquired(_)),
+            "保持者が居なくなれば取り直せる"
+        );
+    }
+
+    #[test]
+    fn instance_lock_is_per_port() {
+        assert_ne!(instance_lock_file(32000), instance_lock_file(32100));
+        assert_eq!(instance_lock_file(32000).parent().unwrap(), daemon_dir());
     }
 
     #[test]
