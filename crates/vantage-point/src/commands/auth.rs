@@ -734,7 +734,7 @@ async fn login(no_browser: bool, target: AuthTarget) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn creds(token: &str) -> Credentials {
@@ -829,7 +829,7 @@ mod tests {
         ENV_LOCK.blocking_lock()
     }
 
-    pub(super) async fn env_guard_async() -> tokio::sync::MutexGuard<'static, ()> {
+    pub(crate) async fn env_guard_async() -> tokio::sync::MutexGuard<'static, ()> {
         ENV_LOCK.lock().await
     }
 
@@ -1280,4 +1280,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "auth_refresh_tests.rs"]
-mod refresh_tests;
+pub(crate) mod refresh_tests;

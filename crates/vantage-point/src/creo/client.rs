@@ -368,8 +368,9 @@ async fn authenticated_api() -> Result<Option<api::Api>> {
                 WAS_UNRECOVERABLE.store(false, Ordering::Relaxed);
                 c
             }
-            // refresh_token は生きているので未ログイン扱い（空の一覧で上書き）にせず、失敗として返して
-            // 背景 poll の据え置き（POLL_FAILURES_BEFORE_ERROR）に乗せる。次の poll で再試行される。
+            // refresh_token は生きているので未ログイン扱い（空の一覧で上書き）にしない。失敗として返し、
+            // 一覧は残したまま error だけ出す（scope 未確定の失敗なので背景 poll の据え置きには乗らない）。
+            // 次の取得で再試行される。
             crate::commands::auth::CredentialState::RefreshDeferred => {
                 anyhow::bail!(
                     "creo credential の refresh に一時的に失敗しました（次の取得で再試行）"
@@ -911,6 +912,31 @@ mod tests {
         let mut poll = fetched("account-a");
         poll.fail(RefreshKind::Background, None, poll.get());
         assert!(!poll.get().error.is_empty());
+    }
+
+    // refresh_token が生きているのに refresh が一時的に落ちたとき、未ログイン（Ok(None) = 空の一覧で上書き）に
+    // 化けない。/api/health はこの間も creo: "valid" を返すので、空一覧は「本当に 0 件」と誤表示される。
+    #[tokio::test]
+    async fn deferred_refresh_is_a_failure_not_a_logout() {
+        use crate::commands::auth::refresh_tests as rt;
+        let _g = crate::commands::auth::tests::env_guard_async().await;
+        let endpoint = rt::mock_token_endpoint(503, "").await;
+        let _env = rt::RefreshEnv::new(&endpoint.url);
+        // SAFETY: ENV_LOCK 保持中。
+        unsafe {
+            std::env::remove_var("VP_CREO_AUDIENCE");
+        }
+        crate::commands::auth::save_credentials_for(
+            crate::commands::auth::DEFAULT_CREO_AUDIENCE,
+            &rt::expired_creds("creo-old", Some("rt-creo")),
+        )
+        .expect("seed");
+
+        let got = authenticated_api().await;
+        assert!(
+            got.is_err(),
+            "一時的な refresh 失敗は Err（一覧を残して error を出す）で、Ok(None) ではない"
+        );
     }
 
     #[test]

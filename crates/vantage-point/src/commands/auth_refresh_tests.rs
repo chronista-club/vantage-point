@@ -10,7 +10,7 @@ fn unix_now_for_test() -> u64 {
         .as_secs()
 }
 
-fn expired_creds(access: &str, refresh: Option<&str>) -> Credentials {
+pub(crate) fn expired_creds(access: &str, refresh: Option<&str>) -> Credentials {
     Credentials {
         access_token: access.to_string(),
         token_type: Some("Bearer".to_string()),
@@ -23,8 +23,8 @@ fn expired_creds(access: &str, refresh: Option<&str>) -> Credentials {
 /// Auth0 の Rotation OFF 時の実応答と同じ key 集合（refresh_token を含まない）。
 const ROTATION_OFF_BODY: &str = r#"{"access_token":"new-at","expires_in":86400,"id_token":"idt","scope":"openid profile email offline_access","token_type":"Bearer"}"#;
 
-struct MockTokenEndpoint {
-    url: String,
+pub(crate) struct MockTokenEndpoint {
+    pub(crate) url: String,
     hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -41,7 +41,7 @@ impl Drop for MockTokenEndpoint {
     }
 }
 
-async fn mock_token_endpoint(status: u16, body: &'static str) -> MockTokenEndpoint {
+pub(crate) async fn mock_token_endpoint(status: u16, body: &'static str) -> MockTokenEndpoint {
     let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = hits.clone();
     let app = axum::Router::new().route(
@@ -71,12 +71,12 @@ async fn mock_token_endpoint(status: u16, body: &'static str) -> MockTokenEndpoi
 }
 
 /// credentials の置き場と token endpoint を test 用に差し替え、drop で戻す。ENV_LOCK 保持中に使う。
-struct RefreshEnv {
+pub(crate) struct RefreshEnv {
     _dir: tempfile::TempDir,
 }
 
 impl RefreshEnv {
-    fn new(token_endpoint: &str) -> Self {
+    pub(crate) fn new(token_endpoint: &str) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         // SAFETY: 呼び出し側が ENV_LOCK を保持している。
         unsafe {
