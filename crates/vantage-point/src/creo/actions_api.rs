@@ -391,14 +391,37 @@ impl Api {
         Ok((out, errors.join(" / ")))
     }
     async fn json(&self, request: reqwest::RequestBuilder) -> Result<serde_json::Value> {
-        let response = request
+        let request = request
             .bearer_auth(&self.token)
-            .send()
+            .build()
+            .context("Creo への要求を組み立てられません")?;
+        // query には label ID などが載るので、識別に使うのは path だけ。
+        let method = request.method().clone();
+        let path = request.url().path().to_string();
+        let response = self
+            .client
+            .execute(request)
             .await
-            .context("Creo に接続できません")?;
+            // reqwest の Display は query 付き URL を足すので剥がし、識別は path の context に任せる。
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("Creo に接続できません（{path}）"))?;
         let status = response.status();
-        anyhow::ensure!(status.is_success(), "Creo が HTTP {status} を返しました");
-        response.json().await.context("Creo の応答を読み取れません")
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            tracing::warn!(
+                %method,
+                %path,
+                %status,
+                body = %error_excerpt(&body, &self.token),
+                "Creo API が失敗を返しました"
+            );
+            anyhow::bail!("Creo が HTTP {status} を返しました（{path}）");
+        }
+        response
+            .json()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("Creo の応答を読み取れません（{path}）"))
     }
 
     async fn label(&self, create: bool) -> Result<Option<Label>> {
@@ -603,6 +626,28 @@ impl Api {
     }
 }
 
+const ERROR_EXCERPT_CHARS: usize = 120;
+
+// ログに残す応答 body の抜粋。改行・制御文字でログを崩さず、万一の token の反射も伏せる。
+fn error_excerpt(body: &str, token: &str) -> String {
+    let redacted = if token.is_empty() {
+        body.to_string()
+    } else {
+        body.replace(token, "[redacted]")
+    };
+    let flat = redacted
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if flat.chars().count() <= ERROR_EXCERPT_CHARS {
+        return flat;
+    }
+    let mut cut: String = flat.chars().take(ERROR_EXCERPT_CHARS).collect();
+    cut.push('…');
+    cut
+}
+
 fn parse_sidebar_settings(value: serde_json::Value) -> Result<serde_json::Value> {
     anyhow::ensure!(value["valid"] == true, "Creo の並び設定を読めませんでした");
     let settings = value
@@ -654,11 +699,19 @@ mod tests {
         queries: std::sync::Mutex<Vec<String>>,
         memory: std::sync::Mutex<Option<serde_json::Value>>,
         attached_ids: std::sync::Mutex<Vec<String>>,
+        failing: std::sync::Mutex<Option<String>>,
     }
 
     async fn route(State(state): State<Arc<Server>>, request: Request) -> axum::response::Response {
         let path = request.uri().path().to_string();
         let method = request.method().clone();
+        if state.failing.lock().unwrap().as_deref() == Some(path.as_str()) {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "boom\n\tat handler (token=test)",
+            )
+                .into_response();
+        }
         if path == "/api/app-settings/creo/sidebar" {
             return match state.settings.lock().unwrap().clone() {
                 Some(value) => Json(value).into_response(),
@@ -921,6 +974,78 @@ mod tests {
         };
         assert!(api.flush(&stale, &[], dir.path()).await.is_err());
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn http_failure_names_the_endpoint_but_not_query_or_body() {
+        let (api, state, handle) = server().await;
+        for path in ["/api/labels", "/api/memories"] {
+            *state.failing.lock().unwrap() = Some(path.into());
+            let error = api.read().await.unwrap_err().to_string();
+            assert!(error.contains(path), "{error}");
+            assert!(error.contains("500"), "{error}");
+            assert!(
+                !error.contains('?') && !error.contains("labelIds"),
+                "{error}"
+            );
+            assert!(
+                !error.contains("boom") && !error.contains("test"),
+                "{error}"
+            );
+        }
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn connection_failure_chain_names_path_without_query() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let api = Api {
+            base: base.clone(),
+            token: "tok".into(),
+            scope: "account-a".into(),
+            client: reqwest::Client::new(),
+        };
+        let error = api
+            .json(
+                api.client
+                    .get(format!("{base}/api/memories?labelIds=lbl-secret")),
+            )
+            .await
+            .unwrap_err();
+        // 背景 poll の warn は原因の連鎖ごと出すので、連鎖の側にも query を残さない。
+        let chain = format!("{error:#}");
+        assert!(chain.contains("/api/memories"), "{chain}");
+        assert!(
+            !chain.contains("lbl-secret") && !chain.contains('?'),
+            "{chain}"
+        );
+    }
+
+    #[test]
+    fn error_body_excerpt_is_short_single_line_and_redacted() {
+        let body = format!(
+            "oops\n\t{}  Bearer tok-123 {}",
+            "x".repeat(10),
+            "y".repeat(200)
+        );
+        let excerpt = error_excerpt(&body, "tok-123");
+        assert!(
+            !excerpt.contains('\n') && !excerpt.contains('\t'),
+            "{excerpt}"
+        );
+        assert!(!excerpt.contains("tok-123"), "{excerpt}");
+        assert!(
+            excerpt.starts_with("oops xxxxxxxxxx Bearer [redacted] y"),
+            "{excerpt}"
+        );
+        assert!(
+            excerpt.chars().count() <= ERROR_EXCERPT_CHARS + 1,
+            "{excerpt}"
+        );
+        assert!(excerpt.ends_with('…'));
+        assert_eq!(error_excerpt("  短い  ", "tok"), "短い");
     }
 
     #[tokio::test]

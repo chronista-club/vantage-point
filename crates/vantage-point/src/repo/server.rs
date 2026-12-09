@@ -499,9 +499,8 @@ pub async fn run_daemon(port: u16) -> Result<()> {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
                     _ = tick.tick() => {
-                        if let Err(e) = cache.refresh().await {
-                            tracing::debug!("ACTIONS 取得失敗（cache 据え置き、次 tick で再試行）: {e}");
-                        }
+                        // 据え置き・連続失敗の判断とログは poll_refresh 側が持つ。
+                        let _ = cache.poll_refresh().await;
                     }
                 }
             }

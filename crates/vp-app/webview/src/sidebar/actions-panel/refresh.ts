@@ -12,6 +12,15 @@ export function receiveActionsRefresh(result: ActionsRefreshResult): void {
   setActionsRefreshError(result.error ?? '')
   setActionsRefreshing(false)
 }
+let lastRev: number | undefined
+// 手動リロードの失敗は、その後に daemon が新しい版を正常に取れた時点で古くなる。
+// 同じ版の再送や失敗した版では消さない（rev 0 = 未取得も同様）。
+export function noteActionsSnapshot(rev: number | undefined, error: string | undefined): void {
+  const r = typeof rev === 'number' && Number.isFinite(rev) ? rev : 0
+  const changed = lastRev !== undefined && r !== lastRev
+  lastRev = r
+  if(changed && r !== 0 && !error) setActionsRefreshError('')
+}
 export function refreshActions(): void {
   if(pending) return
   setActionsRefreshError('')
