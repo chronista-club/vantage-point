@@ -43,3 +43,4 @@ daemon health の `world_path` を activity に渡し、通常 repo 一覧へ追
 ## Status log
 
 - 2026-12-09: Phase 2 の World runtime、文脈シード、wire 別名、World rail と選択復帰を実装（PR #1334、mako 承認済により Status を Active へ昇格）。
+- 2026-12-09: v0.99.0 として出荷。
