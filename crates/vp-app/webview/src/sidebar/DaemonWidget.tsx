@@ -3,8 +3,7 @@ import { CreoIcon } from "@chronista-club/creo-ui-icons-web";
 import type { EngineUsage } from "../generated/EngineUsage";
 import { sidebar } from "./store";
 import { sendIpc } from "./ipc";
-import { agentDisplayName, agentIcon } from "./lane";
-import { gearBadge } from "../../devices";
+import { hubConfigured, hubSummary } from "./hub-status";
 import {
 	formatResetIn,
 	pctText,
@@ -37,33 +36,12 @@ export function useActivity() {
 	const hub = () => a().hub ?? "";
 	const hubConnected = () => hub() === "connected";
 	const hubDaemons = () => a().hub_nodes ?? [];
-	const hubLabel = () => {
-		switch (hub()) {
-			case "connected": {
-				const n = hubDaemons().length;
-				return n > 0
-					? `Hub — connected · ${n} daemon${n > 1 ? "s" : ""}`
-					: "Hub — connected";
-			}
-			case "connecting":
-				return "Hub — connecting…";
-			case "disconnected":
-				return "Hub — disconnected";
-			default:
-				return `Hub — ${hub()}`;
-		}
-	};
-	const showHub = () => online() && hub() !== "" && hub() !== "disabled";
 	const hubCredentialed = () => (a().hub_auth ?? "") === "credentialed";
 
 	// hub_auth は hub 接続の副産物で hub を切ると読めない。Creo ID のログイン判定は hub と無関係な auth_targets で行う。
 	const authState = (target: string) => a().auth_targets?.[target] ?? "none";
 	const creoValid = () => authState("creo") === "valid";
 	const signedIn = () => authState("hub") !== "none" || authState("creo") !== "none";
-
-
-	const devicesActive = () => sidebar.devices_active;
-	const deviceBadge = () => gearBadge(sidebar.devices ?? []);
 
 	const updateAvailable = () => a().update_available;
 	const updateApplying = () => a().update_applying;
@@ -77,14 +55,10 @@ export function useActivity() {
 		hub,
 		hubConnected,
 		hubDaemons,
-		hubLabel,
-		showHub,
 		hubCredentialed,
 		authState,
 		creoValid,
 		signedIn,
-		devicesActive,
-		deviceBadge,
 		updateAvailable,
 		updateApplying,
 		latestVersion,
@@ -140,113 +114,122 @@ export function CreoIdRow() {
 	);
 }
 
+/**
+ * 足元の計器盤（全 rail 共通の peekFooter）。daemon 行と hub 行は同じ層の兄弟 2 行 — hub は daemon の中身ではなく、
+ * 隣に並ぶ計器（doc 87 §8.5）。Devices の入口は Lrail の下段（ユーザツール）へ移したので、ここには置かない。
+ */
 export function MachineStrip() {
 	const v = useActivity();
 	const [now, setNow] = createSignal(Date.now());
 	const timer = setInterval(() => setNow(Date.now()), 30_000);
 	onCleanup(() => clearInterval(timer));
 	return (
-		<details class="vp-daemon vp-machine-strip">
-			<summary class="vp-daemon-summary">
-				<span class={["vp-daemon-dot", { offline: !v.online() }]}  />
-				<span class="vp-daemon-line">{v.summary()}</span>
-				<Show when={v.showHub() && !v.hubConnected()}>
-					<span class="vp-machine-flag" title={v.hubLabel()}>hub!</span>
-				</Show>
-				<Show when={v.online() && v.updateAvailable()}>
-					<span class="vp-machine-flag update" title={`v${v.latestVersion() ?? "?"} が利用可能`}>
-						<CreoIcon name="ph:arrow-circle-up" size={12} />
-					</span>
-				</Show>
-				<Show when={worstGauge(sidebar.engine_usage)}>
-					{(g) => (
-						<span
-							class={`vp-usage-chip ${g().severity}`}
-							title="最も逼迫しているエンジンの使用率（展開で 5 エンジンの内訳）"
-						>
-							{g().short} {pctText(g().pct ?? 0)}%
+		<div class="vp-machine-strip">
+			<details class="vp-daemon" data-machine-row="daemon">
+				<summary class="vp-daemon-summary">
+					<span class={["vp-daemon-dot", { offline: !v.online() }]} />
+					<span class="vp-daemon-line">{v.summary()}</span>
+					<Show when={v.online() && v.updateAvailable()}>
+						<span class="vp-machine-flag update" title={`v${v.latestVersion() ?? "?"} が利用可能`}>
+							<CreoIcon name="ph:arrow-circle-up" size={12} />
 						</span>
-					)}
-				</Show>
-			</summary>
-
-			<div class="vp-daemon-detail">
-				<div class="vp-daemon-stat">
-					<span class="k">version</span>
-					<span class="v">{v.a().daemon_version ?? "—"}</span>
-				</div>
-				<div class="vp-daemon-stat">
-					<span class="k">uptime</span>
-					<span class="v">
-						<Show when={v.online()} fallback="—">
-							{formatUptime(v.a().daemon_started_at, now())}
-						</Show>
-					</span>
-				</div>
-				<div class="vp-daemon-stat">
-					<span class="k">repos</span>
-					<span class="v">{v.a().repo_count}</span>
-				</div>
-				<div class="vp-daemon-stat">
-					<span class="k">running</span>
-					<span class="v">{v.a().running_repo_count}</span>
-				</div>
-			</div>
-
-			<UsagePanel now={now()} />
-
-			<Show when={v.online() && v.updateAvailable()}>
-				<div
-					class={["vp-daemon-update", { applying: v.updateApplying() }]}
-
-					title={
-						v.updateApplying()
-							? "更新を適用しています…"
-							: `v${v.latestVersion() ?? "?"} が利用可能です。クリックで更新します`
-					}
-					onClick={() => {
-						if (v.updateApplying()) return;
-						const ver = v.latestVersion();
-						if (ver) sendIpc({ t: "update:apply", version: ver });
-					}}
-				>
-					<CreoIcon name="ph:arrow-circle-up" size={14} />
-					<span class="vp-daemon-update-label">
-						{v.updateApplying() ? "更新中…" : "更新する"}
-					</span>
-					<Show when={v.latestVersion()}>
-						<span class="vp-daemon-update-ver">v{v.latestVersion()}</span>
 					</Show>
-				</div>
-			</Show>
+					<Show when={worstGauge(sidebar.engine_usage)}>
+						{(g) => (
+							<span
+								class={`vp-usage-chip ${g().severity}`}
+								title="最も逼迫しているエンジンの使用率（展開で 5 エンジンの内訳）"
+							>
+								{g().short} {pctText(g().pct ?? 0)}%
+							</span>
+						)}
+					</Show>
+				</summary>
 
-			<Show when={v.showHub()}>
-				<div
-					class="vp-daemon-summary"
-					title={`chronista-hub federation: ${v.hub()}`}
-				>
-					<span class={["vp-daemon-dot", { offline: !v.hubConnected() }]}  />
-					<span class="vp-daemon-line">{v.hubLabel()}</span>
-					<button
-						type="button"
-						class="vp-hub-auth-btn"
-						data-auth-target="hub"
+				<div class="vp-daemon-detail">
+					<div class="vp-daemon-stat">
+						<span class="k">version</span>
+						<span class="v">{v.a().daemon_version ?? "—"}</span>
+					</div>
+					<div class="vp-daemon-stat">
+						<span class="k">uptime</span>
+						<span class="v">
+							<Show when={v.online()} fallback="—">
+								{formatUptime(v.a().daemon_started_at, now())}
+							</Show>
+						</span>
+					</div>
+					<div class="vp-daemon-stat">
+						<span class="k">repos</span>
+						<span class="v">{v.a().repo_count}</span>
+					</div>
+					<div class="vp-daemon-stat">
+						<span class="k">running</span>
+						<span class="v">{v.a().running_repo_count}</span>
+					</div>
+				</div>
+
+				<UsagePanel now={now()} />
+
+				<Show when={v.online() && v.updateAvailable()}>
+					<div
+						class={["vp-daemon-update", { applying: v.updateApplying() }]}
 						title={
-							v.authInFlight() === "hub"
-								? "ブラウザで認証待ち中 — クリックでキャンセル"
-								: v.hubCredentialed()
-									? "Creo ID からログアウトする（hub 接続は匿名に落ちる）"
-									: "Creo ID にログインする（browser で認証 → hub 接続に即反映）"
+							v.updateApplying()
+								? "更新を適用しています…"
+								: `v${v.latestVersion() ?? "?"} が利用可能です。クリックで更新します`
 						}
-						onClick={(e) => {
-							e.stopPropagation();
-							sendIpc(authAction(v.authInFlight(), "hub", v.hubCredentialed()));
+						onClick={() => {
+							if (v.updateApplying()) return;
+							const ver = v.latestVersion();
+							if (ver) sendIpc({ t: "update:apply", version: ver });
 						}}
 					>
-						{v.authInFlight() === "hub" ? "Cancel" : v.hubCredentialed() ? "Logout" : "Login"}
-					</button>
-				</div>
-				<Show when={v.hubConnected() && v.hubDaemons().length > 0}>
+						<CreoIcon name="ph:arrow-circle-up" size={14} />
+						<span class="vp-daemon-update-label">
+							{v.updateApplying() ? "更新中…" : "更新する"}
+						</span>
+						<Show when={v.latestVersion()}>
+							<span class="vp-daemon-update-ver">v{v.latestVersion()}</span>
+						</Show>
+					</div>
+				</Show>
+			</details>
+
+			<HubRow />
+		</div>
+	);
+}
+
+function HubRow() {
+	const v = useActivity();
+	const status = () => hubSummary(v.a());
+	// daemon が落ちている間の hub の値は古い — 設定の有無を語らない（「未設定」と言うと設定が消えたように読める）。
+	const hubEmptyText = () => {
+		if (!v.online()) return "daemon に繋がっていません";
+		return hubConfigured(v.a()) ? "remote node なし" : "hub は未設定";
+	};
+	return (
+		<details class="vp-daemon vp-hub" data-machine-row="hub">
+			<summary class="vp-daemon-summary" title={`chronista-hub federation: ${v.hub() || "未設定"}`}>
+				<span
+					class={[
+						"vp-daemon-dot",
+						{
+							offline: status().tone === "down",
+							pending: status().tone === "pending",
+							unset: status().tone === "off",
+						},
+					]}
+				/>
+				<span class="vp-hub-label">hub</span>
+				<span class="vp-daemon-line vp-hub-line">{status().text}</span>
+			</summary>
+			<div class="vp-daemon-detail vp-hub-detail">
+				<Show
+					when={v.online() && v.hubConnected() && v.hubDaemons().length > 0}
+					fallback={<div class="vp-hub-empty">{hubEmptyText()}</div>}
+				>
 					<div class="vp-hub-nodes">
 						<For each={v.hubDaemons()}>
 							{(w) => (
@@ -254,10 +237,7 @@ export function MachineStrip() {
 									class="vp-hub-daemon"
 									title={`${w.node_id ? `${w.handle} (${w.node_id})` : w.handle} — ${w.connected ? "connected" : "offline (stale registry entry)"}`}
 								>
-									<span
-										class={["vp-hub-daemon-dot", { offline: !w.connected }]}
-
-									/>
+									<span class={["vp-hub-daemon-dot", { offline: !w.connected }]} />
 									<span class="k">{w.handle}</span>
 									<Show when={w.endpoints_count > 0}>
 										<span class="v">{w.endpoints_count} ep</span>
@@ -267,32 +247,28 @@ export function MachineStrip() {
 						</For>
 					</div>
 				</Show>
-			</Show>
-
-			<div class="vp-devices">
-				<div
-					class={["vp-agent-row", { active: v.devicesActive() }]}
-
-					onClick={() => sendIpc({ t: "devices:select" })}
-				>
-					<span class="vp-agent-icon">
-						<CreoIcon
-							name={agentIcon("devices", v.devicesActive()) ?? "ph:magnet"}
-							size={14}
-						/>
-					</span>
-					<span class="vp-agent-title">{agentDisplayName("devices")}</span>
-					<Show when={v.deviceBadge()}>
-						{(badge) => (
-							<span
-								class="vp-agent-badge"
-								title={`VP で使用中 ${badge().held} 台（lnx に接続中の ${badge().present} 台のうち）`}
-							>
-								{badge().held}/{badge().present}
-							</span>
-						)}
-					</Show>
-				</div>
+				<Show when={hubConfigured(v.a())}>
+					<div class="vp-hub-auth">
+						<button
+							type="button"
+							class="vp-hub-auth-btn"
+							data-auth-target="hub"
+							title={
+								v.authInFlight() === "hub"
+									? "ブラウザで認証待ち中 — クリックでキャンセル"
+									: v.hubCredentialed()
+										? "Creo ID からログアウトする（hub 接続は匿名に落ちる）"
+										: "Creo ID にログインする（browser で認証 → hub 接続に即反映）"
+							}
+							onClick={(e) => {
+								e.stopPropagation();
+								sendIpc(authAction(v.authInFlight(), "hub", v.hubCredentialed()));
+							}}
+						>
+							{v.authInFlight() === "hub" ? "Cancel" : v.hubCredentialed() ? "Logout" : "Login"}
+						</button>
+					</div>
+				</Show>
 			</div>
 		</details>
 	);

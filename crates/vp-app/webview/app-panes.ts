@@ -156,6 +156,17 @@ export function restoreAppStateFor(lane: string): void {
 	currentSceneId = saved.sceneId;
 }
 
+/**
+ * Rust が lane を指した時の配置。lane が変われば記憶から戻し、同じ lane なら訪問（Devices 等）だけ閉じる。
+ * ⚠️ 同じ lane でも訪問は閉じる — Devices は active lane を消すので、Lrail の Lanes で同じ lane に戻ると
+ * 「lane は変わっていない」になり、閉じないと Main Canvas が #pane-devices に取り残される。
+ * 訪問していない同じ lane の配り直し（header refresh）では何もしない（hotkey で選んだ配置を巻き戻さない）。
+ */
+export function settleLaneArrival(lane: string, laneChanged: boolean): void {
+	if (laneChanged) restoreAppStateFor(lane);
+	else if (transientVisit) closeAppPaneVisit();
+}
+
 export function _resetForTest(): void {
 	currentSceneId = null;
 	laneStates.clear();

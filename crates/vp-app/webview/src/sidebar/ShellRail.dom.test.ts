@@ -35,9 +35,11 @@ beforeAll(async () => {
         const icon = (id) => () => { const s = document.createElement('i'); s.className = 'icon-' + id; return s; };
         const peek = (id) => () => { const d = document.createElement('div'); d.className = 'peek-' + id; d.textContent = id; return d; };
         const rails = [
-          { id: 'settings', route: '/settings', order: 2, labelKey: '設定', anchor: 'bottom', icon: icon('settings'), peek: peek('settings') },
+          // VP の Lrail と同じ形: 上段 = Agents 群（lanes）、下段 = ユーザツール（actions / devices / settings）。
+          { id: 'settings', route: '/settings', order: 3, labelKey: '設定', anchor: 'bottom', icon: icon('settings'), peek: peek('settings') },
           { id: 'lanes', route: '/lanes', order: 0, labelKey: 'Lanes', anchor: 'top', icon: icon('lanes'), peek: peek('lanes') },
-          { id: 'actions', route: '/actions', order: 1, labelKey: 'Actions', anchor: 'top', icon: icon('actions'), peek: peek('actions') },
+          { id: 'actions', route: '/actions', order: 1, labelKey: 'Actions', anchor: 'bottom', icon: icon('actions'), peek: peek('actions') },
+          { id: 'devices', route: '/devices', order: 2, labelKey: 'Devices', anchor: 'bottom', icon: icon('devices'), peek: peek('devices') },
         ];
         render(() => createComponent(ShellRail, {
           registry: rails,
@@ -99,13 +101,13 @@ describe("DOM 契約（CURail と同じ形）", () => {
 		expect(ids(nav.querySelectorAll("button[data-rail]"))).toEqual([
 			"lanes",
 			"actions",
+			"devices",
 			"settings",
 		]);
-		expect(ids(nav.querySelectorAll(".anchor-top button[data-rail]"))).toEqual([
-			"lanes",
-			"actions",
-		]);
+		expect(ids(nav.querySelectorAll(".anchor-top button[data-rail]"))).toEqual(["lanes"]);
 		expect(ids(nav.querySelectorAll(".anchor-bottom button[data-rail]"))).toEqual([
+			"actions",
+			"devices",
 			"settings",
 		]);
 	});
@@ -203,7 +205,7 @@ describe("列の追加 slot（creo-ui への要望 — slim の repo badge 列�
 		const order = Array.from(bottom.children).map(
 			(el) => el.getAttribute("data-rail") ?? el.className,
 		);
-		expect(order).toEqual(["slot-bottom", "settings"]);
+		expect(order).toEqual(["slot-bottom", "actions", "devices", "settings"]);
 	});
 });
 

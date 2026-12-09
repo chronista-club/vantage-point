@@ -58,10 +58,11 @@ import {
 	applyAppScene,
 	closeAppPaneVisit,
 	installAppPanes,
-	restoreAppStateFor,
 	saveAppStateFor,
+	settleLaneArrival,
 	visitAppPane,
 } from "./app-panes";
+import { emitDevicesClose } from "./devices-bridge";
 import { layoutEngine } from "./layout-host";
 import { installGallery } from "./gallery-panes";
 import { attachKeybindings } from "./keybindings";
@@ -170,7 +171,7 @@ const applyActivePane = (info: ActivePaneInfo | null): void => {
 			sessionId: info.session_id ?? null,
 			agent: info.agent ?? null,
 		});
-		if (laneChanged) restoreAppStateFor(newLane);
+		settleLaneArrival(newLane, laneChanged);
 		if (laneChanged) applyLaneView(newLane);
 		// ⚠️ repo も渡す — 全 repo の root lane が同じ予約名を名乗るので、lane 名だけだと前の repo の board が出続ける。
 		const laneName = laneNameFromAddress(newLane);
@@ -526,6 +527,8 @@ document.addEventListener(
 		const dataTarget = btn.dataset.target;
 		if (action === "close-pane") {
 			closeAppPaneVisit();
+			// Devices の ✕ は Rust の devices_active と sidebar の route も戻す（戻り先を知る sidebar に渡す）。
+			if (btn.closest("#pane-devices")) emitDevicesClose();
 			return;
 		}
 		if (action === "clear") {
