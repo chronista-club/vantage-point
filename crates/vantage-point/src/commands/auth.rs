@@ -119,6 +119,16 @@ impl Credentials {
             .unwrap_or(0);
         exp <= now + skew_secs
     }
+
+    pub fn has_refresh_token(&self) -> bool {
+        self.usable_refresh_token().is_some()
+    }
+
+    fn usable_refresh_token(&self) -> Option<&str> {
+        self.refresh_token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +195,51 @@ impl TokenResponse {
             expires_at,
             refresh_token: self.refresh_token,
             scope: self.scope,
+        }
+    }
+
+    /// Rotation OFF の応答は refresh_token を含まない（RFC 6749 §6: 元の値を使い続ける）。
+    /// 応答に無い項目は既存値を引き継ぎ、refresh が自分の refresh_token を消さないようにする。
+    fn into_refreshed_credentials(self, prev: &Credentials) -> Credentials {
+        let mut creds = self.into_credentials();
+        if !creds.has_refresh_token() {
+            creds.refresh_token = prev.refresh_token.clone();
+        }
+        if creds.token_type.is_none() {
+            creds.token_type = prev.token_type.clone();
+        }
+        if creds.scope.is_none() {
+            creds.scope = prev.scope.clone();
+        }
+        creds
+    }
+}
+
+/// refresh_token 自体の失効・取消（RFC 6749 §5.2 の `invalid_grant`）だけを恒久失効とみなす。
+/// 通信断・5xx・429・その他の error は一時障害で、refresh_token を残して次回に再試行する。
+fn is_revoked_refresh_failure(status: u16, body: &str) -> bool {
+    if !matches!(status, 400 | 401 | 403) {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("error")?.as_str().map(|e| e == "invalid_grant"))
+        .unwrap_or(false)
+}
+
+#[derive(Debug)]
+enum RefreshError {
+    Revoked(String),
+    Transient(anyhow::Error),
+}
+
+impl std::fmt::Display for RefreshError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Revoked(body) => {
+                write!(f, "refresh_token が失効しています (invalid_grant): {body}")
+            }
+            Self::Transient(e) => write!(f, "{e:#}"),
         }
     }
 }
@@ -421,7 +476,10 @@ async fn exchange_token(
         .context("failed to parse token endpoint JSON response")
 }
 
-async fn refresh_tokens(config: &OidcConfig, refresh_token: &str) -> Result<TokenResponse> {
+async fn refresh_tokens(
+    config: &OidcConfig,
+    refresh_token: &str,
+) -> std::result::Result<TokenResponse, RefreshError> {
     let body = form_urlencoded::Serializer::new(String::new())
         .append_pair("grant_type", "refresh_token")
         .append_pair("client_id", &config.client_id)
@@ -431,7 +489,8 @@ async fn refresh_tokens(config: &OidcConfig, refresh_token: &str) -> Result<Toke
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
-        .context("failed to build HTTP client")?;
+        .context("failed to build HTTP client")
+        .map_err(RefreshError::Transient)?;
     let resp = client
         .post(&config.token_endpoint)
         .header(
@@ -441,23 +500,37 @@ async fn refresh_tokens(config: &OidcConfig, refresh_token: &str) -> Result<Toke
         .body(body)
         .send()
         .await
-        .with_context(|| format!("failed to call {}", config.token_endpoint))?;
+        .with_context(|| format!("failed to call {}", config.token_endpoint))
+        .map_err(RefreshError::Transient)?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("refresh endpoint returned {status}: {body}");
+        if is_revoked_refresh_failure(status.as_u16(), &body) {
+            return Err(RefreshError::Revoked(body));
+        }
+        return Err(RefreshError::Transient(anyhow::anyhow!(
+            "refresh endpoint returned {status}: {body}"
+        )));
     }
     resp.json::<TokenResponse>()
         .await
         .context("failed to parse refresh endpoint JSON response")
+        .map_err(RefreshError::Transient)
 }
 
 #[derive(Debug)]
 pub enum CredentialState {
     Valid(Credentials),
+    /// access_token は切れたが、refresh が一時障害（通信断 / 5xx / 429 等）で失敗した。refresh_token は残っており、
+    /// 次の呼び出しで再試行する。利用側は「未ログイン」ではなく「一時的な取得失敗」として扱う。
+    RefreshDeferred,
     ExpiredUnrecoverable,
     Absent,
 }
+
+/// hub / creo の refresh が `credentials.json` の read-modify-write を同時に走らせると、片方の更新を
+/// 巻き戻しうる。process 内の check-refresh-save をこの lock で直列化する（process 間は対象外）。
+static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub async fn credentials_refreshed_if_needed(
     audience: &str,
@@ -469,19 +542,47 @@ pub async fn credentials_refreshed_if_needed(
     if !creds.is_expired(skew_secs) {
         return Ok(CredentialState::Valid(creds));
     }
-    let Some(refresh) = creds.refresh_token.as_deref() else {
+
+    let _guard = REFRESH_LOCK.lock().await;
+    // 待っている間に他の呼び出しが更新した可能性があるので読み直す（同じ refresh を 2 回叩かない）。
+    let Some(creds) = read_credentials_for(audience)? else {
+        return Ok(CredentialState::Absent);
+    };
+    if !creds.is_expired(skew_secs) {
+        return Ok(CredentialState::Valid(creds));
+    }
+    let Some(refresh) = creds.usable_refresh_token() else {
         return Ok(unrefreshable_state(creds));
     };
     let config = OidcConfig::from_env().context("refresh: OidcConfig 構築に失敗")?;
     match refresh_tokens(&config, refresh).await {
         Ok(new_tokens) => {
-            let new_creds = new_tokens.into_credentials();
+            let new_creds = new_tokens.into_refreshed_credentials(&creds);
             save_credentials_for(audience, &new_creds)?;
             Ok(CredentialState::Valid(new_creds))
         }
-        Err(e) => {
-            tracing::warn!("{audience} の credential refresh に失敗: {e}");
-            Ok(unrefreshable_state(creds))
+        Err(e @ RefreshError::Revoked(_)) => {
+            tracing::warn!(
+                "{audience} の refresh_token が失効したため破棄します（`vp auth login` で再ログイン）: {e}"
+            );
+            // 無限リトライを防ぐため、失効が確定した refresh_token だけを落として保存する。
+            let dead = Credentials {
+                refresh_token: None,
+                ..creds
+            };
+            save_credentials_for(audience, &dead)?;
+            Ok(unrefreshable_state(dead))
+        }
+        Err(e @ RefreshError::Transient(_)) => {
+            tracing::warn!(
+                "{audience} の credential refresh に一時的に失敗（refresh_token は保持し次回再試行）: {e}"
+            );
+            Ok(if creds.is_expired(0) {
+                CredentialState::RefreshDeferred
+            } else {
+                // skew 内でも寿命は残っているので、今の token をそのまま使わせる。
+                CredentialState::Valid(creds)
+            })
         }
     }
 }
@@ -517,14 +618,7 @@ fn status() -> Result<()> {
         let aud = target.audience();
         match store.get(&aud) {
             None => println!("{:<6} —        (no token)  {aud}", target.label()),
-            Some(c) => {
-                let state = match c.expires_at {
-                    None => "valid   (expiry unknown)".to_string(),
-                    Some(exp) if exp <= now => "EXPIRED".to_string(),
-                    Some(exp) => format!("valid   ({}m left)", (exp - now) / 60),
-                };
-                println!("{:<6} {state}  {aud}", target.label());
-            }
+            Some(c) => println!("{:<6} {}  {aud}", target.label(), status_label(c, now)),
         }
     }
     for aud in store.by_audience.keys() {
@@ -533,6 +627,16 @@ fn status() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn status_label(c: &Credentials, now: u64) -> String {
+    match c.expires_at {
+        None => "valid   (expiry unknown)".to_string(),
+        // access_token は切れても refresh_token があれば次の利用時に自動で巻き直す。
+        Some(exp) if exp <= now && c.has_refresh_token() => "valid   (refresh pending)".to_string(),
+        Some(exp) if exp <= now => "EXPIRED".to_string(),
+        Some(exp) => format!("valid   ({}m left)", (exp - now) / 60),
+    }
 }
 
 fn logout(target: Option<AuthTarget>) -> Result<()> {
@@ -630,7 +734,7 @@ async fn login(no_browser: bool, target: AuthTarget) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn creds(token: &str) -> Credentials {
@@ -725,7 +829,7 @@ mod tests {
         ENV_LOCK.blocking_lock()
     }
 
-    async fn env_guard_async() -> tokio::sync::MutexGuard<'static, ()> {
+    pub(crate) async fn env_guard_async() -> tokio::sync::MutexGuard<'static, ()> {
         ENV_LOCK.lock().await
     }
 
@@ -1173,3 +1277,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+#[cfg(test)]
+#[path = "auth_refresh_tests.rs"]
+pub(crate) mod refresh_tests;
