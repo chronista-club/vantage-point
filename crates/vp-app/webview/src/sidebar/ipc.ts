@@ -1,4 +1,4 @@
-import { receiveActionsRefresh } from './actions-panel/refresh'
+import { noteActionsSnapshot, receiveActionsRefresh } from './actions-panel/refresh'
 import { receiveLocalUrls } from './local-urls'
 import { reportSidebarError, reportSubCreateResult, reportAgentsResult } from './feedback'
 import { applySidebarState } from './store'
@@ -50,6 +50,7 @@ export function installIpcBridge(): void {
       applySidebarState(next)
       // ACTIONS は Rust mirror に混ぜると reconcile が編集中の行を差し戻すため、別 store に版が変わった時だけ取り込む。
       applyActionsFromDaemon(next.activity?.actions, next.activity?.actions_rev, next.activity?.actions_scope, next.activity?.actions_imported)
+      noteActionsSnapshot(next.activity?.actions_rev, next.activity?.actions_error)
     },
     error: (message) => reportSidebarError(message),
     subCreateResult: (repo_path, name, error) =>

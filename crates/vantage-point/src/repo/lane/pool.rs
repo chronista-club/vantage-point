@@ -112,26 +112,40 @@ impl LanePool {
     }
 
     pub fn with_root(repo_id: impl Into<String>, cwd: impl Into<String>) -> Self {
+        Self::with_root_agent(repo_id, cwd, &crate::settings_file::default_lane_agent())
+    }
+
+    /// `default_agent` は root session が未永続（新規 repo / world）の時だけ使う。
+    /// 永続済みなら、ユーザーが選んだ root の agent をそのまま尊重する。
+    pub(crate) fn with_root_agent(
+        repo_id: impl Into<String>,
+        cwd: impl Into<String>,
+        default_agent: &str,
+    ) -> Self {
         let repo_id = repo_id.into();
         let cwd = cwd.into();
         let mut pool = Self::new();
         let addr = LaneAddress::root(&repo_id);
-        let agent_name = "claude";
 
         let label = addr.name.as_str();
-        if !session_registry::exists(&repo_id, label) {
-            let mode = session_registry::default_mode_for_agent(agent_name);
-            if let Err(e) = session_registry::set_root_mode(&repo_id, label, agent_name, mode) {
+        let agent_name = if session_registry::exists(&repo_id, label) {
+            session_registry::root_snapshot(&repo_id, label)
+                .map(|root| root.agent)
+                .unwrap_or_else(|| default_agent.to_string())
+        } else {
+            let mode = session_registry::default_mode_for_agent(default_agent);
+            if let Err(e) = session_registry::set_root_mode(&repo_id, label, default_agent, mode) {
                 tracing::warn!(
                     "main 既定レンズの永続失敗（Tui 相当で継続）: repo={repo_id} err={e}"
                 );
             }
-        }
+            default_agent.to_string()
+        };
         let info = LaneInfo {
             id: crate::lane::lane_id::load_or_create(&repo_id, label),
             address: addr.clone(),
             state: LaneState::Running,
-            agent: agent_name.to_string(),
+            agent: agent_name,
             created_at: chrono::Utc::now().to_rfc3339(),
             pid: None,
             cwd,
@@ -2401,7 +2415,58 @@ mod tests {
         let lanes = pool.list();
         assert_eq!(lanes.len(), 1);
         assert!(lanes[0].address.is_root());
-        assert_eq!(lanes[0].agent, "claude");
+        assert_eq!(
+            lanes[0].agent,
+            crate::settings_file::default_lane_agent(),
+            "新規 root は settings.kdl の default-lane に追随する"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_root_first_boot_follows_default_agent_and_keeps_persisted_root() {
+        let _state = crate::test_env::state_dir_async().await;
+        let addr = LaneAddress::root("vptest-rootagent");
+
+        let pool = LanePool::with_root_agent("vptest-rootagent", "/tmp", "agy");
+        assert_eq!(pool.get(&addr).expect("root 登録").agent, "agy");
+        let root = session_registry::root_snapshot("vptest-rootagent", "lead").expect("永続");
+        assert_eq!(root.agent, "agy", "初回の root session は既定 agent で作る");
+        assert_eq!(root.mode, session_registry::default_mode_for_agent("agy"));
+        drop(pool);
+
+        let pool = LanePool::with_root_agent("vptest-rootagent", "/tmp", "codex");
+        let root = session_registry::root_snapshot("vptest-rootagent", "lead").expect("永続");
+        assert_eq!(
+            root.agent, "agy",
+            "既定を変えても永続済みの root は上書きしない"
+        );
+        assert_eq!(
+            pool.get(&addr).expect("root 登録").agent,
+            "agy",
+            "lane の agent も永続済みの root に合わせる"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_root_leaves_unreadable_registry_untouched() {
+        let _state = crate::test_env::state_dir_async().await;
+        let path = crate::config::vp_state_dir()
+            .join("conversation_sessions/vptest-rootbroken__lead.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ not json").unwrap();
+
+        let pool = LanePool::with_root_agent("vptest-rootbroken", "/tmp", "agy");
+        let addr = LaneAddress::root("vptest-rootbroken");
+        assert_eq!(
+            pool.get(&addr).expect("root 登録").agent,
+            "agy",
+            "読めなければ既定に倒す"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{ not json",
+            "既存 file は初回扱いで書き換えない"
+        );
     }
 
     #[test]
