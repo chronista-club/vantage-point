@@ -368,6 +368,13 @@ async fn authenticated_api() -> Result<Option<api::Api>> {
                 WAS_UNRECOVERABLE.store(false, Ordering::Relaxed);
                 c
             }
+            // refresh_token は生きているので未ログイン扱い（空の一覧で上書き）にせず、失敗として返して
+            // 背景 poll の据え置き（POLL_FAILURES_BEFORE_ERROR）に乗せる。次の poll で再試行される。
+            crate::commands::auth::CredentialState::RefreshDeferred => {
+                anyhow::bail!(
+                    "creo credential の refresh に一時的に失敗しました（次の取得で再試行）"
+                );
+            }
             crate::commands::auth::CredentialState::ExpiredUnrecoverable => {
                 if !WAS_UNRECOVERABLE.swap(true, Ordering::Relaxed) {
                     tracing::warn!(

@@ -254,18 +254,19 @@ async fn hub_credential() -> Option<Vec<u8>> {
             credential_from_creds(Some(creds))
         }
         // 失効 token を提示すると毎接続で拒否 → 降格の 2 手を踏むので、最初から匿名で繋ぐ。
+        // 復帰は run_hub_federation の匿名リトライ（anonymous_auth_retry_delay）が担う。
+        Ok(crate::commands::auth::CredentialState::RefreshDeferred) => {
+            tracing::warn!(
+                "hub credential が失効していて今は巻き直せません（refresh の一時的な失敗）— \
+                 匿名で接続し、後で自動的に再試行します"
+            );
+            None
+        }
         Ok(crate::commands::auth::CredentialState::ExpiredUnrecoverable) => {
-            if hub_credential_has_refresh_token() {
-                tracing::warn!(
-                    "hub credential が失効していて今は巻き直せません（refresh の一時的な失敗）— \
-                     匿名で接続し、後で自動的に再試行します"
-                );
-            } else {
-                tracing::warn!(
-                    "hub credential が失効していて巻き直せません（refresh_token 不在 / 失効）— \
-                     匿名で接続します。`vp auth login` で再ログインしてください"
-                );
-            }
+            tracing::warn!(
+                "hub credential が失効していて巻き直せません（refresh_token 不在 / 失効）— \
+                 匿名で接続します。`vp auth login` で再ログインしてください"
+            );
             None
         }
         Ok(crate::commands::auth::CredentialState::Absent) => None,
@@ -812,6 +813,8 @@ pub async fn run_hub_federation<F, Fut>(
                     HUB_REFRESH_SKEW_SECS,
                 );
                 // 一時的な refresh 失敗で匿名に降格したら、ネット復帰後に張り直して Credentialed に戻る。
+                // 判定に CredentialState でなく保存済み refresh_token を使うのは、credential 付き接続の
+                // 一時失敗（connect_and_open_nodes の降格）で匿名になった場合も同じく拾うため。
                 let anonymous_retry = anonymous_auth_retry_delay(
                     client.auth_state(),
                     hub_credential_has_refresh_token(),

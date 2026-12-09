@@ -1,5 +1,6 @@
 //! refresh_token の自動更新（Rotation OFF / ON、恒久失効と一時障害の分離、直列化）。
 
+use super::tests::env_guard_async;
 use super::*;
 
 fn unix_now_for_test() -> u64 {
@@ -310,8 +311,8 @@ async fn refresh_transient_failures_keep_refresh_token() {
             .await
             .expect("ok");
         assert!(
-            matches!(got, CredentialState::ExpiredUnrecoverable),
-            "{status}: {got:?}"
+            matches!(got, CredentialState::RefreshDeferred),
+            "{status}: 一時障害は恒久失効と区別して返す: {got:?}"
         );
         assert_eq!(
             stored(DEFAULT_AUDIENCE).refresh_token.as_deref(),
@@ -321,21 +322,17 @@ async fn refresh_transient_failures_keep_refresh_token() {
         assert_eq!(mock.hits(), 1);
     }
 
-    // 通信断（接続拒否）も一時障害。
-    let closed = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap()
-    };
+    // 通信断（接続拒否）も一時障害。listen しない socket を bind したままにして、他の test に port を取らせない。
+    let unlistened = tokio::net::TcpSocket::new_v4().unwrap();
+    unlistened.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let closed = unlistened.local_addr().unwrap();
     let _env = RefreshEnv::new(&format!("http://{closed}/oauth/token"));
     save_credentials_for(DEFAULT_AUDIENCE, &expired_creds("old-at", Some("rt-keep")))
         .expect("seed");
     let got = credentials_refreshed_if_needed(DEFAULT_AUDIENCE, 300)
         .await
         .expect("ok");
-    assert!(
-        matches!(got, CredentialState::ExpiredUnrecoverable),
-        "{got:?}"
-    );
+    assert!(matches!(got, CredentialState::RefreshDeferred), "{got:?}");
     assert_eq!(
         stored(DEFAULT_AUDIENCE).refresh_token.as_deref(),
         Some("rt-keep"),
@@ -368,6 +365,9 @@ async fn concurrent_refresh_of_same_audience_hits_endpoint_once() {
     );
 }
 
+// 各 audience が自分の refresh_token を保ったまま両方更新されること。current_thread では同期の
+// save が交錯しないので、lost update そのものではなく「並行に呼んでも結果が正しい」ことを固定する（lock の
+// 有無は concurrent_refresh_of_same_audience_hits_endpoint_once が検出する）。
 #[tokio::test]
 async fn concurrent_refresh_of_hub_and_creo_keeps_both_updates() {
     let _g = env_guard_async().await;

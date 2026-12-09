@@ -121,9 +121,13 @@ impl Credentials {
     }
 
     pub fn has_refresh_token(&self) -> bool {
+        self.usable_refresh_token().is_some()
+    }
+
+    fn usable_refresh_token(&self) -> Option<&str> {
         self.refresh_token
             .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
+            .filter(|s| !s.trim().is_empty())
     }
 }
 
@@ -517,6 +521,9 @@ async fn refresh_tokens(
 #[derive(Debug)]
 pub enum CredentialState {
     Valid(Credentials),
+    /// access_token は切れたが、refresh が一時障害（通信断 / 5xx / 429 等）で失敗した。refresh_token は残っており、
+    /// 次の呼び出しで再試行する。利用側は「未ログイン」ではなく「一時的な取得失敗」として扱う。
+    RefreshDeferred,
     ExpiredUnrecoverable,
     Absent,
 }
@@ -544,11 +551,7 @@ pub async fn credentials_refreshed_if_needed(
     if !creds.is_expired(skew_secs) {
         return Ok(CredentialState::Valid(creds));
     }
-    let Some(refresh) = creds
-        .refresh_token
-        .as_deref()
-        .filter(|_| creds.has_refresh_token())
-    else {
+    let Some(refresh) = creds.usable_refresh_token() else {
         return Ok(unrefreshable_state(creds));
     };
     let config = OidcConfig::from_env().context("refresh: OidcConfig 構築に失敗")?;
@@ -574,7 +577,12 @@ pub async fn credentials_refreshed_if_needed(
             tracing::warn!(
                 "{audience} の credential refresh に一時的に失敗（refresh_token は保持し次回再試行）: {e}"
             );
-            Ok(unrefreshable_state(creds))
+            Ok(if creds.is_expired(0) {
+                CredentialState::RefreshDeferred
+            } else {
+                // skew 内でも寿命は残っているので、今の token をそのまま使わせる。
+                CredentialState::Valid(creds)
+            })
         }
     }
 }
@@ -821,7 +829,7 @@ mod tests {
         ENV_LOCK.blocking_lock()
     }
 
-    async fn env_guard_async() -> tokio::sync::MutexGuard<'static, ()> {
+    pub(super) async fn env_guard_async() -> tokio::sync::MutexGuard<'static, ()> {
         ENV_LOCK.lock().await
     }
 
@@ -1268,6 +1276,8 @@ mod tests {
         }
         let _ = std::fs::remove_file(&path);
     }
-
-    mod refresh;
 }
+
+#[cfg(test)]
+#[path = "auth_refresh_tests.rs"]
+mod refresh_tests;
