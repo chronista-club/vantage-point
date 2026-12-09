@@ -187,6 +187,18 @@ async fn wire_send_store_inner(
     lanes: Option<&[(String, crate::repo::lane::LaneInfo)]>,
     payload: serde_json::Value,
 ) -> Result<(serde_json::Value, bool), String> {
+    let own = super::hub_client::resolve_handle(None);
+    let msg = prepare_wire_message(store, payload, &own).await?;
+    deliver_prepared(store, notifier, lanes, msg, &own, &Default::default()).await
+}
+
+pub(crate) async fn prepare_wire_message(
+    store: &WiremsgStore,
+    payload: serde_json::Value,
+    own: &str,
+) -> Result<crate::capability::wiremsg_store::WireMessage, String> {
+    let inbound = super::federation_wire::is_inbound(&payload, own);
+    let payload = super::federation_wire::normalize_inbound(payload, own);
     let from = payload
         .get("from")
         .and_then(|v| v.as_str())
@@ -207,12 +219,70 @@ async fn wire_send_store_inner(
         validate_addr(addr)?;
     }
     let body = coerce_wire_body(payload.get("body").cloned())?;
-    let is_command = body.get("category").and_then(|c| c.as_str()) == Some("command");
     let reply_to = payload
         .get("reply_to")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
+    let mut hosts: Vec<String> = payload
+        .get("federation_hosts")
+        .and_then(|v| v.as_array())
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    hosts.push(own.to_string());
+    for field in ["node", "federation_from"] {
+        if let Some(host) = payload
+            .get(field)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            hosts.push(host.to_string());
+        }
+    }
+    hosts.sort();
+    hosts.dedup();
+    let mut msg = store
+        .prepare_send(&from, &to, body, reply_to.as_deref(), !inbound, hosts)
+        .await
+        .map_err(|e| format!("wire_send prepare failed: {e}"))?;
+    if let Some(id) = payload.get("id") {
+        let id = id.as_str().ok_or("wire_send: id must be a UUID string")?;
+        uuid::Uuid::parse_str(id).map_err(|_| "wire_send: invalid message UUID")?;
+        msg.id = id.to_string();
+    }
+    Ok(msg)
+}
+
+pub(crate) async fn deliver_prepared(
+    store: &WiremsgStore,
+    notifier: &WireNotifier,
+    lanes: Option<&[(String, crate::repo::lane::LaneInfo)]>,
+    mut msg: crate::capability::wiremsg_store::WireMessage,
+    own: &str,
+    remote_hosts: &std::collections::BTreeSet<String>,
+) -> Result<(serde_json::Value, bool), String> {
+    msg.delivery_to = Some(
+        msg.to
+            .iter()
+            .filter(|addr| {
+                super::federation_wire::address_host_known(addr, &msg.federation_hosts)
+                    .is_none_or(|host| host == own)
+                    && !remote_hosts.iter().any(|host| {
+                        addr.split_once('@')
+                            .is_some_and(|(_, location)| location.starts_with(&format!("{host}/")))
+                    })
+            })
+            .cloned()
+            .collect(),
+    );
+    let (msg, inserted) = store.save_prepared(msg).await.map_err(|e| e.to_string())?;
+    let is_command =
+        inserted && msg.body.get("category").and_then(|c| c.as_str()) == Some("command");
     let is_lane_deliverable = |agent: &str| -> bool {
         if !is_command {
             return false;
@@ -232,68 +302,28 @@ async fn wire_send_store_inner(
         crate::repo::delivery_actor::is_target_deliverable(&eff.agent, eff.mode)
     };
 
-    match reply_to {
-        Some(prev_id) => {
-            let msg = store
-                .send_reply(&from, &to, body, &prev_id)
-                .await
-                .map_err(|e| format!("wire_send (reply) failed: {e}"))?;
-            let mut woken_count = 0usize;
-            for agent in &msg.to {
-                let waiter_woken = notifier.notify(agent).await;
-                if waiter_woken || is_lane_deliverable(agent) {
-                    woken_count += 1;
-                }
-            }
-            let woken = !msg.to.is_empty() && woken_count == msg.to.len();
-            Ok((
-                serde_json::json!({
-                    "status": "ok",
-                    "id": msg.id,
-                    "prev": msg.prev,
-                    "local_seq": msg.local_seq,
-                    "notified": msg.to.len(),
-                    "woken": woken,
-                }),
-                is_command,
-            ))
-        }
-        None => {
-            let msg = store
-                .send_root(&from, &to, body)
-                .await
-                .map_err(|e| format!("wire_send (root) failed: {e}"))?;
-            let from_canon =
-                crate::capability::wiremsg_store::WireMessage::canonicalize_query_agent(&from);
-            let recipients: Vec<&String> = msg
-                .to
-                .iter()
-                .filter(|a| {
-                    crate::capability::wiremsg_store::WireMessage::canonicalize_query_agent(a)
-                        != from_canon
-                })
-                .collect();
-            let mut woken_count = 0usize;
-            for agent in &recipients {
-                let waiter_woken = notifier.notify(agent).await;
-                if waiter_woken || is_lane_deliverable(agent) {
-                    woken_count += 1;
-                }
-            }
-            let woken = !recipients.is_empty() && woken_count == recipients.len();
-            Ok((
-                serde_json::json!({
-                    "status": "ok",
-                    "id": msg.id,
-                    "prev": serde_json::Value::Null,
-                    "local_seq": msg.local_seq,
-                    "notified": recipients.len(),
-                    "woken": woken,
-                }),
-                is_command,
-            ))
+    let recipients: Vec<&String> = msg
+        .delivery_to
+        .as_ref()
+        .unwrap_or(&msg.to)
+        .iter()
+        .filter(|_| inserted)
+        .collect();
+    let mut woken_count = 0usize;
+    for agent in &recipients {
+        if notifier.notify(agent).await || is_lane_deliverable(agent) {
+            woken_count += 1;
         }
     }
+    let woken = !recipients.is_empty() && woken_count == recipients.len();
+    Ok((
+        serde_json::json!({
+            "status": "ok", "id": msg.id, "prev": msg.prev,
+            "local_seq": msg.local_seq, "notified": recipients.len(), "woken": woken,
+            "duplicate": !inserted,
+        }),
+        is_command,
+    ))
 }
 
 /// 取りこぼし防止のため、`notified()` future を store poll の前に生成する。
@@ -568,6 +598,23 @@ pub(crate) async fn dispatch_wire(
     dispatch_wire_with_lanes(store, notifier, delivery_notify, None, method, payload).await
 }
 
+/// relay の送信元 label で旧 peer の未修飾 identity を補う。判明しない場合は envelope の情報を残す。
+pub(crate) async fn dispatch_relay(
+    store: &WiremsgStore,
+    notifier: &WireNotifier,
+    delivery_notify: &tokio::sync::Notify,
+    inbound: &super::hub_client::RelayInbound,
+) -> Result<serde_json::Value, String> {
+    let mut payload = inbound.payload.clone();
+    let object = payload
+        .as_object_mut()
+        .ok_or("wire relay: envelope must be an object")?;
+    if !inbound.from.trim().is_empty() {
+        object.insert("federation_from".into(), inbound.from.clone().into());
+    }
+    dispatch_wire(store, notifier, delivery_notify, "send", payload).await
+}
+
 pub(crate) async fn dispatch_wire_with_lanes(
     store: &WiremsgStore,
     notifier: &WireNotifier,
@@ -599,6 +646,64 @@ pub(crate) async fn dispatch_wire_with_lanes(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // Action Memory: mem_1ChqooXgc1iFTuXYMvxdWR
+    #[tokio::test]
+    async fn federation_delivery_qualifies_same_named_sender() {
+        let store = mem_store().await;
+        let response = wire_send_store(
+            &store,
+            &WireNotifier::new(),
+            json!({
+                "federation_from": "mito-mba.local",
+                "from": "agent@world", "to": ["agent@world"],
+                "body": {"message": "hello"}
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response["notified"], 1);
+        let messages = store.recv("agent@world").await.unwrap();
+        assert_eq!(messages[0].from, "agent@mito-mba.local/world");
+    }
+
+    #[tokio::test]
+    async fn federation_delivery_preserves_id_and_deduplicates() {
+        let store = mem_store().await;
+        let id = uuid::Uuid::now_v7().to_string();
+        let payload = json!({"id": id, "federation_from": "peer.local",
+            "from": "agent@peer.local/world", "to": ["agent@world"],
+            "body": {"message": "once"}});
+        let notifier = WireNotifier::new();
+        let first = wire_send_store(&store, &notifier, payload.clone())
+            .await
+            .unwrap();
+        let second = wire_send_store(&store, &notifier, payload).await.unwrap();
+        assert_eq!(first["id"], id);
+        assert_eq!(second["id"], id);
+        assert_eq!(store.recv("agent@world").await.unwrap().len(), 1);
+        assert_eq!(second["notified"], 0);
+    }
+
+    #[tokio::test]
+    async fn federation_delivery_rescues_unknown_reply() {
+        let store = mem_store().await;
+        let response = wire_send_store(
+            &store,
+            &WireNotifier::new(),
+            json!({
+                "from": "agent@peer.local/world", "to": ["agent@world"],
+                "reply_to": "lost-parent", "body": {"message": "keep me"}
+            }),
+        )
+        .await
+        .expect("親が不在でも配送する");
+        assert_eq!(response["notified"], 1);
+        let messages = store.recv("agent@world").await.unwrap();
+        assert_eq!(messages[0].prev, None);
+        assert_eq!(messages[0].body["reply_to_missing_prev"], "lost-parent");
+        assert_eq!(messages[0].body["message"], "keep me");
+    }
 
     async fn mem_store() -> WiremsgStore {
         let db = crate::db::VpDb::connect_mem().await.expect("connect_mem");

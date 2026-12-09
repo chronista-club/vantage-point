@@ -704,14 +704,8 @@ pub async fn run_daemon(port: u16) -> Result<()> {
                     );
                     return;
                 };
-                match crate::daemon::wire_ops::dispatch_wire(
-                    &store,
-                    &notifier,
-                    &notify,
-                    "send",
-                    inbound.payload,
-                )
-                .await
+                match crate::daemon::wire_ops::dispatch_relay(&store, &notifier, &notify, &inbound)
+                    .await
                 {
                     Ok(_) => tracing::info!(
                         from = %inbound.from,

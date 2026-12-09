@@ -21,6 +21,18 @@ fn new_message_id() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
+fn missing_parent_body(mut body: serde_json::Value, prev: &str) -> serde_json::Value {
+    // 呼び手の同名フィールドを上書きしない。object 化は wire API の入口で済んでいる。
+    if let Some(obj) = body.as_object_mut() {
+        let mut key = "reply_to_missing_prev".to_string();
+        while obj.contains_key(&key) {
+            key.push('_');
+        }
+        obj.insert(key, prev.into());
+    }
+    body
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WireMessage {
     pub id: String,
@@ -32,6 +44,15 @@ pub struct WireMessage {
     pub created_at: u64,
     #[serde(default)]
     pub local_seq: u64,
+    /// body の利用者フィールドと区別する、ローカル保存時の救済証跡。
+    #[serde(skip)]
+    pub(crate) rescued_from: Option<String>,
+    /// 宛先の記録とローカル配送先を分離する。旧 row の NONE は従来どおり全宛先。
+    #[serde(skip)]
+    pub(crate) delivery_to: Option<Vec<String>>,
+    /// 短い明示 node handle を repo / lane と取り違えないための住所文脈。
+    #[serde(skip)]
+    pub(crate) federation_hosts: Vec<String>,
 }
 
 impl WireMessage {
@@ -102,6 +123,15 @@ impl WireMessage {
             trimmed.to_string()
         }
         let trimmed = addr.trim();
+        if let Some((actor, location)) = trimmed.split_once('@')
+            && let Some((host, local)) = location.split_once('/')
+            && host.contains('.')
+        {
+            let local = Self::normalize_wire_addr(&format!("{actor}@{local}"));
+            if let Some((_, local)) = local.split_once('@') {
+                return format!("{actor}@{host}/{local}");
+            }
+        }
         // daemon は World の代表だけの別名。sub の daemon/worker や他 actor は触らない。
         if !trimmed.chars().any(char::is_whitespace) {
             let rest = trimmed.strip_prefix("agent@").unwrap_or(trimmed);
@@ -245,27 +275,30 @@ impl WireMessage {
         (canonical, set.into_iter().collect())
     }
 
-    pub fn new_root(from: impl Into<String>, to: Vec<String>, body: serde_json::Value) -> Self {
-        let from = Self::normalize_wire_addr(&from.into());
-        let from_canon = Self::canonicalize_query_agent(&from);
-        let mut seen = std::collections::HashSet::new();
-        let to: Vec<String> = to
-            .iter()
-            .map(|a| Self::normalize_wire_addr(a))
-            .filter(|a| {
-                let canon = Self::canonicalize_query_agent(a);
-                canon != from_canon && seen.insert(canon)
-            })
-            .collect();
-        Self {
-            id: new_message_id(),
-            prev: None,
-            from,
-            to,
-            body,
-            created_at: now_ms(),
-            local_seq: 0,
+    pub(crate) fn normalize_with_hosts(addr: &str, hosts: &[String]) -> String {
+        if let Some((actor, location)) = addr.trim().split_once('@')
+            && let Some((host, local)) = location.split_once('/')
+            && (host.contains('.') || hosts.iter().any(|known| known == host))
+        {
+            let local = Self::normalize_wire_addr(&format!("{actor}@{local}"));
+            if let Some((_, local)) = local.split_once('@') {
+                return format!("{actor}@{host}/{local}");
+            }
         }
+        Self::normalize_wire_addr(addr)
+    }
+
+    fn canonical_with_hosts(addr: &str, hosts: &[String]) -> String {
+        let normalized = Self::normalize_with_hosts(addr, hosts);
+        if normalized.contains('@') {
+            normalized
+        } else {
+            Self::canonicalize_query_agent(&normalized)
+        }
+    }
+
+    pub fn new_root(from: impl Into<String>, to: Vec<String>, body: serde_json::Value) -> Self {
+        Self::new_with_hosts(&from.into(), to, body, None, Vec::new())
     }
 
     pub fn new_reply(
@@ -274,25 +307,38 @@ impl WireMessage {
         body: serde_json::Value,
         prev_id: impl Into<String>,
     ) -> Self {
-        let from = Self::normalize_wire_addr(&from.into());
-        let from_canon = Self::canonicalize_query_agent(&from);
+        Self::new_with_hosts(&from.into(), to, body, Some(prev_id.into()), Vec::new())
+    }
+
+    fn new_with_hosts(
+        from: &str,
+        to: Vec<String>,
+        body: serde_json::Value,
+        prev: Option<String>,
+        federation_hosts: Vec<String>,
+    ) -> Self {
+        let from = Self::normalize_with_hosts(from, &federation_hosts);
+        let from_canon = Self::canonical_with_hosts(&from, &federation_hosts);
         let mut seen = std::collections::HashSet::new();
-        let to: Vec<String> = to
+        let to = to
             .iter()
-            .map(|a| Self::normalize_wire_addr(a))
+            .map(|a| Self::normalize_with_hosts(a, &federation_hosts))
             .filter(|a| {
-                let canon = Self::canonicalize_query_agent(a);
-                canon != from_canon && seen.insert(canon)
+                let canonical = Self::canonical_with_hosts(a, &federation_hosts);
+                canonical != from_canon && seen.insert(canonical)
             })
             .collect();
         Self {
             id: new_message_id(),
-            prev: Some(prev_id.into()),
+            prev,
             from,
             to,
             body,
             created_at: now_ms(),
             local_seq: 0,
+            rescued_from: None,
+            delivery_to: None,
+            federation_hosts,
         }
     }
 }
@@ -309,6 +355,7 @@ pub enum ParticipantStatus {
 pub struct WiremsgStore {
     db: Arc<Surreal<Any>>,
     seq: Arc<AtomicU64>,
+    federation_insert: Arc<Mutex<()>>,
 }
 
 impl WiremsgStore {
@@ -317,6 +364,7 @@ impl WiremsgStore {
         Ok(Self {
             db,
             seq: Arc::new(AtomicU64::new(max)),
+            federation_insert: Arc::new(Mutex::new(())),
         })
     }
 
@@ -358,11 +406,93 @@ impl WiremsgStore {
             anyhow::anyhow!("wiremsg send_reply: prev message '{prev_id}' not found")
         })?;
 
-        let expanded_to = self.expand_reply_recipients(&prev_msg, from, to).await?;
+        let expanded_to = self
+            .expand_reply_recipients(&prev_msg, from, to, &prev_msg.federation_hosts)
+            .await?;
 
-        let mut msg = WireMessage::new_reply(from, expanded_to, body, prev_id);
+        let mut msg = WireMessage::new_with_hosts(
+            from,
+            expanded_to,
+            body,
+            Some(prev_id.into()),
+            prev_msg.federation_hosts.clone(),
+        );
         self.insert_message(&mut msg).await?;
         Ok(msg)
+    }
+
+    /// 配送先を確定してから routing する。受信 envelope は送信側で確定済みなので展開しない。
+    pub(crate) async fn prepare_send(
+        &self,
+        from: &str,
+        to: &[String],
+        body: serde_json::Value,
+        prev_id: Option<&str>,
+        expand: bool,
+        mut hosts: Vec<String>,
+    ) -> Result<WireMessage> {
+        if let Some(prev_id) = prev_id {
+            if let Some(prev) = self.get_message(prev_id).await? {
+                hosts.extend(prev.federation_hosts.iter().cloned());
+                hosts.sort();
+                hosts.dedup();
+                let to = if expand {
+                    self.expand_reply_recipients(&prev, from, to, &hosts)
+                        .await?
+                } else {
+                    to.to_vec()
+                };
+                return Ok(WireMessage::new_with_hosts(
+                    from,
+                    to,
+                    body,
+                    Some(prev_id.into()),
+                    hosts,
+                ));
+            }
+            let mut rescued = WireMessage::new_with_hosts(
+                from,
+                to.to_vec(),
+                missing_parent_body(body, prev_id),
+                None,
+                hosts,
+            );
+            rescued.rescued_from = Some(prev_id.to_string());
+            return Ok(rescued);
+        }
+        Ok(WireMessage::new_with_hosts(
+            from,
+            to.to_vec(),
+            body,
+            None,
+            hosts,
+        ))
+    }
+
+    /// 指定 ID は一度だけ保存する。同じ内容の再着信は既存 row を返し、異なる内容は衝突として拒否。
+    pub(crate) async fn save_prepared(&self, mut msg: WireMessage) -> Result<(WireMessage, bool)> {
+        let _guard = self.federation_insert.lock().await;
+        if let Some(existing) = self.get_message(&msg.id).await? {
+            let same_content = existing.prev == msg.prev
+                && existing.body == msg.body
+                && existing.rescued_from == msg.rescued_from;
+            // 初回の救済後に親が到着しても、再着信で root を reply に書き換えない。
+            let is_rescue_of = |rescued: &WireMessage, original: &WireMessage| {
+                rescued.prev.is_none()
+                    && rescued.rescued_from.is_some()
+                    && rescued.rescued_from == original.prev
+                    && original.prev.as_deref().is_some_and(|prev| {
+                        rescued.body == missing_parent_body(original.body.clone(), prev)
+                    })
+            };
+            let rescued = is_rescue_of(&existing, &msg) || is_rescue_of(&msg, &existing);
+            if existing.from == msg.from && existing.to == msg.to && (same_content || rescued) {
+                return Ok((existing, false));
+            }
+            anyhow::bail!("wire message ID collision: {}", msg.id);
+        }
+        self.insert_message(&mut msg).await?;
+        Ok((msg, true))
     }
 
     async fn expand_reply_recipients(
@@ -370,25 +500,26 @@ impl WiremsgStore {
         prev_msg: &WireMessage,
         from: &str,
         extra: &[String],
+        hosts: &[String],
     ) -> Result<Vec<String>> {
         use std::collections::BTreeSet;
 
         // canonical query 空間で set 演算する — alias を素通しで継ぐと新 row に alias が増殖し、
         // remove(from) / remove(left) が alias と不一致になって送信者や離脱済 sublane が `reply.to` に残る。
         let mut set: BTreeSet<String> = BTreeSet::new();
-        set.insert(WireMessage::canonicalize_query_agent(&prev_msg.from));
+        set.insert(WireMessage::canonical_with_hosts(&prev_msg.from, hosts));
         for t in &prev_msg.to {
-            set.insert(WireMessage::canonicalize_query_agent(t));
+            set.insert(WireMessage::canonical_with_hosts(t, hosts));
         }
         for e in extra {
-            set.insert(WireMessage::canonicalize_query_agent(e));
+            set.insert(WireMessage::canonical_with_hosts(e, hosts));
         }
         let root_id = self.walk_to_root(&prev_msg.id).await?;
         let left = self.left_agents(&root_id).await?;
         for l in &left {
-            set.remove(&WireMessage::canonicalize_query_agent(l));
+            set.remove(&WireMessage::canonical_with_hosts(l, hosts));
         }
-        set.remove(&WireMessage::canonicalize_query_agent(from));
+        set.remove(&WireMessage::canonical_with_hosts(from, hosts));
         Ok(set.into_iter().collect())
     }
 
@@ -443,7 +574,7 @@ impl WiremsgStore {
             .db
             .query(
                 "SELECT * FROM wire_messages
-                     WHERE from_addr INSIDE $aliases OR to_addrs CONTAINSANY $aliases
+                     WHERE from_addr INSIDE $aliases OR (to_addrs CONTAINSANY $aliases AND (delivery_to = NONE OR delivery_to CONTAINSANY $aliases))
                      ORDER BY local_seq DESC LIMIT 1;",
             )
             .bind(("aliases", aliases))
@@ -514,7 +645,7 @@ impl WiremsgStore {
 
         let mut res = self
             .db
-            .query("SELECT id FROM wire_messages WHERE to_addrs CONTAINSANY $aliases;")
+            .query("SELECT id FROM wire_messages WHERE (to_addrs CONTAINSANY $aliases AND (delivery_to = NONE OR delivery_to CONTAINSANY $aliases));")
             .bind(("aliases", aliases.clone()))
             .await
             .map_err(|e| anyhow::anyhow!("wiremsg leave_all_threads select failed: {e}"))?;
@@ -606,7 +737,7 @@ impl WiremsgStore {
         // SurrealDB の LIMIT は bind 変数を受けないので整数直埋め（u64 なので injection 面は無い）。
         let query = format!(
             "SELECT * FROM wire_messages
-                 WHERE to_addrs CONTAINSANY $aliases OR from_addr INSIDE $aliases
+                 WHERE (to_addrs CONTAINSANY $aliases AND (delivery_to = NONE OR delivery_to CONTAINSANY $aliases)) OR from_addr INSIDE $aliases
                  ORDER BY local_seq DESC LIMIT {limit};"
         );
         let mut res = self
@@ -691,6 +822,11 @@ impl WiremsgStore {
             let pending: Vec<String> = msg
                 .to
                 .iter()
+                .filter(|a| {
+                    msg.delivery_to
+                        .as_ref()
+                        .is_none_or(|local| local.contains(a))
+                })
                 .map(|a| WireMessage::canonicalize_query_agent(a))
                 .filter(|ca| {
                     *ca != from_canon
@@ -763,7 +899,8 @@ impl WiremsgStore {
                 CREATE type::record('wire_messages', $id) CONTENT {
                     id: $id, prev: $prev,
                     from_addr: $from_addr, to_addrs: $to_addrs,
-                    body: $body, created_at: $created_at, local_seq: $local_seq
+                    body: $body, created_at: $created_at, local_seq: $local_seq,
+                    rescued_from: $rescued_from, delivery_to: $delivery_to, federation_hosts: $federation_hosts
                 }
                 "#,
             )
@@ -774,6 +911,9 @@ impl WiremsgStore {
             .bind(("body", msg.body.clone()))
             .bind(("created_at", msg.created_at))
             .bind(("local_seq", seq))
+            .bind(("rescued_from", msg.rescued_from.clone()))
+            .bind(("delivery_to", msg.delivery_to.clone()))
+            .bind(("federation_hosts", msg.federation_hosts.clone()))
             .await
             .map_err(|e| anyhow::anyhow!("wiremsg insert_message failed: {e}"))?
             .check()
@@ -845,7 +985,7 @@ impl WiremsgStore {
                 self.db
                     .query(
                         "SELECT * FROM wire_messages
-                             WHERE to_addrs CONTAINSANY $aliases AND local_seq > $cursor
+                             WHERE (to_addrs CONTAINSANY $aliases AND (delivery_to = NONE OR delivery_to CONTAINSANY $aliases)) AND local_seq > $cursor
                              ORDER BY local_seq ASC;",
                     )
                     .bind(("aliases", aliases.to_vec()))
@@ -856,7 +996,7 @@ impl WiremsgStore {
                 self.db
                     .query(
                         "SELECT * FROM wire_messages
-                             WHERE to_addrs CONTAINSANY $aliases
+                             WHERE (to_addrs CONTAINSANY $aliases AND (delivery_to = NONE OR delivery_to CONTAINSANY $aliases))
                              ORDER BY local_seq ASC;",
                     )
                     .bind(("aliases", aliases.to_vec()))
@@ -938,6 +1078,20 @@ impl WiremsgStore {
             body: row["body"].clone(),
             created_at: row["created_at"].as_u64().unwrap_or_default(),
             local_seq: row["local_seq"].as_u64().unwrap_or_default(),
+            rescued_from: row["rescued_from"].as_str().map(str::to_string),
+            delivery_to: row["delivery_to"].as_array().map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            }),
+            federation_hosts: row["federation_hosts"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
     }
 }
@@ -1026,6 +1180,9 @@ mod tests {
             DEFINE TABLE wire_messages SCHEMAFULL;
             DEFINE FIELD id ON wire_messages TYPE string;
             DEFINE FIELD prev ON wire_messages TYPE option<string>;
+            DEFINE FIELD rescued_from ON wire_messages TYPE option<string>;
+            DEFINE FIELD delivery_to ON wire_messages TYPE option<array<string>>;
+            DEFINE FIELD federation_hosts ON wire_messages TYPE option<array<string>>;
             DEFINE FIELD from_addr ON wire_messages TYPE string;
             DEFINE FIELD to_addrs ON wire_messages TYPE array<string>;
             DEFINE FIELD body ON wire_messages TYPE object FLEXIBLE;
@@ -1990,7 +2147,7 @@ mod tests {
         );
         assert_eq!(
             n("agent@mako.chronista.club/vp/sub/objrec"),
-            "agent@mako.chronista.club/vp/sub/objrec"
+            "agent@mako.chronista.club/vp/objrec"
         );
         assert_eq!(n("agent@vp"), "agent@vp");
         assert_eq!(n("bob@vp"), "bob@vp");

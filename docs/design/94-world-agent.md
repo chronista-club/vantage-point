@@ -24,6 +24,25 @@ daemon 起動時に `vp_paths::vp_config_dir()` を正規化し、既存 `RepoRu
 
 正本アドレスは `agent@world`。代表 lane を指す `agent@daemon` とその旧 root 名は同一の inbox、cursor、thread、ack identity に正規化する。`daemon/worker` のような通常 sub 名はこの別名に含めない。FQDN がある場合は host を保持して repo 部分のみ正規化する。
 
+## Federation wire の identity と thread
+
+`daemon/federation_wire.rs` が node 修飾と routing を担当する。通常 send と明示 node send を
+同じ入口に集約し、remote 宛先を host ごとに配送する。送信側の store に控えを残し、同じ UUIDv7 を
+direct / relay の envelope に載せる。受信側は sender host を保持し、自 node 宛先をローカル化する。
+
+`WiremsgStore::prepare_send` は送信側で返信参加者を確定し、未知の親を root として救済する。
+`save_prepared` は ID ごとの同内容再着信を冪等化し、異内容衝突は拒否する。
+救済の証跡 `rescued_from` はローカル DB の optional field に保持し、ユーザー本文の同名キーから推測しない。
+`delivery_to` はローカル inbox / 再通知の対象だけを保持し、`to_addrs` の全参加者・送信控えと分離する。
+旧 row はフィールド不在なら従来の全宛先配送を維持する。`federation_hosts` は短い明示 handle の住所文脈を保存・転送し、
+repo 名 `main` などを lane の予約名と誤認しないよう host と local 部分を分けて正規化する。
+受信側で参加者を再展開すると別 node の参加者への転送が循環するため、受信 envelope の宛先をそのまま使う。
+保存後の通信失敗は node 別の結果と保存 ID を返す。送信後の direct 失敗を relay に再送することはしない。
+送受信 payload の node label は routing 情報であり、認証済み本人性の証明ではない。
+
+操作と部分失敗の解釈は [messaging §3](../guide/messaging.md#3-federationcross-daemon--cross-pc) を参照。
+Action Memory: `mem_1ChqooXgc1iFTuXYMvxdWR`。
+
 ## Lrail と選択
 
 Lrail は上段 Agents 群（Lanes / World）、下段ユーザツール（Actions / Devices / Settings）の 5 本。World は既存 `LaneRow` と相部屋 session 行を再利用し、Connected Worlds を併記する。要求と入力待ちの flag は Lanes と World で独立する。
@@ -44,3 +63,5 @@ daemon health の `world_path` を activity に渡し、通常 repo 一覧へ追
 
 - 2026-12-09: Phase 2 の World runtime、文脈シード、wire 別名、World rail と選択復帰を実装（PR #1334、mako 承認済により Status を Active へ昇格）。
 - 2026-12-09: v0.99.0 として出荷。
+
+- 2026-12-09: Federation wire の node identity、共有 ID、未知親救済と自動 routing を追加。実機間検証は別ゲート。

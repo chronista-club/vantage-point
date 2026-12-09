@@ -14,7 +14,7 @@
 | delivery loop | `crates/vantage-point/src/repo/delivery_actor.rs`（repo 受け口 = `unison_server.rs` の `lane_nudge` / `conversation_nudge`） | 未 ack command の再掲示（nudge、`root_mode` で channel C/D/E 分岐） |
 | FSM | `crates/vantage-point/src/flow.rs` | FlowState と derive 規則 |
 | 投影 | `crates/vantage-point/src/daemon/server.rs`（enrich / "lanes" channel） | flow_state を vp-app へ届ける経路 |
-| federation | `crates/vantage-point/src/daemon/{hub_client,dialer}.rs` / `src/daemon/*` | register / discover / direct→relay |
+| federation | `crates/vantage-point/src/daemon/{federation_wire,hub_client,dialer}.rs` / `src/daemon/*` | register / discover / direct→relay |
 
 関連 doc（重複を避け、深掘りはそれぞれへリンク）:
 
@@ -255,11 +255,35 @@ vp wire discover --node <handle>     # 例: vp wire discover --node taro-box
 ### 3.4 send（cross-daemon 送信）
 
 ```bash
-vp wire send --node <handle> --to <logical addr> --body "..."
-# 例: vp wire send --node taro-box --to agent@nostos/main --body "hi"
+vp wire send --to agent@mito-mac.local/world --body "確認をお願いします"
+vp wire send --node taro-box --to agent@world --body "確認をお願いします"
 ```
 
-- `--node` を付けると path が `/api/wire/federate` になり、daemon が hub relay 経由で遠方 daemon へ送る。**`--to` は「その daemon 内部の logical address」**として解釈される（自 daemon の address ではない）。
+MCP `wire_send`、CLI / repo relay の論理 path `/api/wire/send`、Unison `wire/send` は同じ routing を使う。
+`agent@<host>/<repo>[/<lane>]` の host が `.` を含み、自 node と異なる場合は
+host ごとに federation 送信する。ローカル宛先との混在も可能。自 node の host prefix は
+剥がしてローカル inbox に届ける。初回の `.` のない handle は従来どおり `--node` で指定する。既存 thread の返信は保存された host 文脈を引き継ぐ。
+`--node` と明示 host が食い違う宛先は保存前に拒否する。
+
+CLI の `--from` 省略時は MCP と同じ `SelfLane` 解決を使う。登録 repo / lane、
+`VP_REPO` / `VP_LANE`、World の config directory から identity が得られない場合のみ
+`vp-cli` に戻る。明示 `--from` は優先する。
+
+送信側は UUIDv7 の ID と宛先をローカル store に保存してから通信する。受信側は同じ ID を保存し、
+送信元を `agent@<source-host>/<repo>[/<lane>]` として保持する（解決不能な CLI は `vp-cli@<host>`）。
+送信控えの遠方宛先をローカル inbox / 再通知へ配送しない。
+同名 World / repo 間でもローカル self-send と混同しない。relay の旧 peer は transport の
+送信元 handle で補完する。新版 direct は envelope の `federation_from` を使う。
+旧 direct で送信元 handle が一切届かない場合は補完できない。
+
+### 配送結果の読み方
+
+`id` / `prev` / `local_seq` はローカル保存の証拠。`notified` / `woken` はローカル通知だけを数える。
+`federated` 配列には node ごとの `sent` または `unknown_or_failed` と失敗理由が入る。
+`sent` は transport が送信を受け付けた意味であり、相手の ACK や処理完了を保証しない。
+保存後に一部の通信が失敗した場合は `status: "partial"` を返し、成功に見せない。
+送信済みか不明な要求を自動で再送しない。相手 inbox / thread と保存 ID を照合して判断する。
+hub 未設定など保存前の失敗は通常のエラーになる。
 
 ### 3.5 配送 = direct（HEv2）→ relay floor の 2 段
 
@@ -275,21 +299,22 @@ vp wire send --node <handle> --to <logical addr> --body "..."
 
 discovery は片方向 relay の上に request-response を作る。source を返信可能にするため、`federate_discover_lanes`（`hub_client.rs:673`）が **一時 wld_id `wld_disco-<uuid>`** を生成し、永続 registration を clobber しないよう**別接続で一時 register**する。`lanes-query` の `reply_to` に載せて target が `lanes-reply` をこの番地へ返し、**関数 scope 終了で connection が drop → hub から一時 register が除去**される。`vp wire discover` 実行のたびに 1 個新規生成。
 
-### 3.7 ⚠ 罠: `--node` 省略で「同名 repo のローカル宛」に silent 成功
+### 3.7 返信と復旧
 
-**最重要の落とし穴。** `--node` は `Option` で、`None` のとき path が `/api/wire/federate` ではなく `/api/wire/send`（ローカル中央 store）に落ちる（`commands/wire.rs`）:
+受信した `id` を `reply_to` / `--reply-to` に使う。送信側の控えと受信側の ID が一致するため、
+折り返しを同じ thread に接続できる。返信先の参加者は送信側で展開し、`.` を含む host 付き宛先は自動 routing する。旧 peer 由来で host 文脈が無い短い handle への返信は `--node` を明示する。
+受信側では参加者を再展開・他 node へ再転送せず、自 node 宛てだけを通知する。
+未修飾の `agent@world` は引き続きローカル宛先であり、相手マシンを推測する表記ではない。
 
-```rust
-let path = if let Some(remote) = node {
-    payload["node"] = serde_json::Value::String(remote.to_string());
-    "/api/wire/federate"
-} else {
-    "/api/wire/send"          // ← --node 省略はここ。エラーにならない
-};
-```
+親 ID がローカル DB に無い場合も、宛先を指定した返信を破棄しない。
+root として保存し、body の `reply_to_missing_prev` に参照 ID を残す。
+そのキーが既存なら `_` を足した未使用キーに記録し、既存本文を上書きしない。
+宛先が無く、親からも解決できない場合は通知先を復元できないため、明示 `to` を付ける。
 
-- 遠方 daemon へ送るつもりで `--node` を書き忘れると、**エラーにならず**、`--to` が**ローカルの同名 repo 宛**として解釈されて **silent に成功**する。宛先 daemon の実在検証は send 経路に無い。
-- 対策候補（未実装、issue 扱い）: origin daemon を継承する federation の `--reply-to` 相当があれば、返信で daemon を書き忘れる事故を防げる。
+同じ ID・同じ内容の再着信は同じ保存結果を返し、二度目の通知を行わない。
+送信側の控えへの重複要求は再配送せず、`status: "partial"` と node ごとの `not_replayed` を返す。
+以前の通信結果を保存成功から推測せず、相手側の受信・ACK を確認する。
+異なる内容が同じ ID を要求した場合は衝突エラーにし、既存のメッセージを上書きしない。
 
 ---
 
@@ -309,7 +334,7 @@ let path = if let Some(remote) = node {
 | 継続 watch | —（`wire_recv` の loop 相当） | `vp wire watch` / `watch-supervised` | `wire/recv` loop | Monitor の subscription source |
 | hook | —（hook 実体） | `vp wire hook-check` | `wire/unread-count` + `delegation/poll` | claude hook、fail-open |
 | GUI 履歴 / ack | — | —（vp-app sidebar Wire Inbox panel） | `wire/history` + `wire/unread-count`（fetch）→ `wire/ack` | **#742 / doc 34 §4 V1**。read-only 履歴（`inbound` / `acked` flag 付き）。**cursor 不触り**（`wire/recv` を使わず lane claude の未読を横取りしない）。ack は `wire/ack` を再利用し「ack → 再 fetch」を 1 往復に畳む。LaneRow の mailbox badge click → daemon "wire" channel を直接 open（`vp-app/src/app/mod.rs` の `wire_fetch_payload`） |
-| federation 送信 | — | `vp wire send --node` | `wire/federate` | §3.4（daemon 層が hub relay へ） |
+| federation 送信 | `wire_send`（host 付き宛先） | `vp wire send` / `--node` | `wire/send` / `wire/federate` | §3.4（共通 routing） |
 | federation 探索 | — | `vp wire discover --node` | `wire/discover-lanes` | §3.3 |
 
 FSM derive を支える read-only method（`flow_progress` / enrich が使う。直接叩く CLI/MCP は無い）: `wire/latest-msg`、`wire/needs-user-pending`。
@@ -325,7 +350,7 @@ FSM derive を支える read-only method（`flow_progress` / enrich が使う。
 ### MCP と CLI の差（重要）
 
 - **MCP は repo "process" channel を 1 段挟む**: `SelfLane`（main = `agent<repo>`、sub = `agent@<parent>/<name>`）から `from` / `agent` を注入し、`normalize_agent_addr` で防御する。repo 未解決の main は fail-closed。
-- **CLI は daemon 直結**（`world_wire::call`）で、address は qualified 前提（`from` の default は `"vp-cli"`）。
+- **CLI は daemon 直結**（`repo::daemon_wire::call`）で、address は qualified 前提（`from` は現在の lane から自動解決、解決不能時のみ `"vp-cli"`）。
 - **category default は両経路とも `"command"` で統一**（§1.4）: MCP `wire_send`・CLI `vp wire send` いずれも省略時は `"command"` を設定し、さらに daemon 送信境界の `normalize_wire_body` がアクション要求 `kind` の自動昇格と取り違え救済を行う。
 - 共通下層: writer = `WiremsgStore`（daemon、local_seq を AtomicU64 採番）、transport 集約点 = `world_wire::call`、dispatch 分岐 = `handle_wire_channel`（`wire/` vs `delegation/`）。
 
