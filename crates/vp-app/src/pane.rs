@@ -86,6 +86,8 @@ pub struct ActionAtlas {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct ActivitySnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_path: Option<String>,
     pub node_online: bool,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub daemon_version: Option<String>,

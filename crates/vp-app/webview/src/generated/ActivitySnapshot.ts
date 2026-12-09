@@ -3,7 +3,7 @@ import type { ActionAtlas } from "./ActionAtlas";
 import type { ActionItem } from "./ActionItem";
 import type { HubNode } from "./HubNode";
 
-export type ActivitySnapshot = { node_online: boolean, daemon_version?: string | null, daemon_started_at?: string | null, repo_count: number, running_repo_count: number, hub: string, hub_nodes: Array<HubNode>, hub_auth: string, auth_targets?: { [key in string]: string }, presence: { [key in string]: string }, update_available: boolean, idle_timeout_minutes: bigint, latest_version?: string | null, update_applying: boolean, auth_in_flight: string | null, actions: Array<ActionItem>, 
+export type ActivitySnapshot = { world_path?: string | null, node_online: boolean, daemon_version?: string | null, daemon_started_at?: string | null, repo_count: number, running_repo_count: number, hub: string, hub_nodes: Array<HubNode>, hub_auth: string, auth_targets?: { [key in string]: string }, presence: { [key in string]: string }, update_available: boolean, idle_timeout_minutes: bigint, latest_version?: string | null, update_applying: boolean, auth_in_flight: string | null, actions: Array<ActionItem>, 
 /**
  * ACTIONS の版（内容が変わった時だけ上がる、`0` = 未取得）。
  * ⚠️ webview は変わった時だけ当てる（毎回当てると編集中の caret が飛ぶ）。`u64` にすると ts-rs が `bigint` を吐くので使わない。

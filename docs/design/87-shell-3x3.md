@@ -423,3 +423,7 @@ Slice 1〜4 の実装が揃い、app / lane の 2 階層が Principal Layout の
   3x3 grid と `data-region` に載せ、手書きの退避を撤去。Slice 1〜4 の実装が揃った。実機確認待ち（§8.4）。
 - 2026-12-09: Lrail 再編 Phase 1（task `mem_1ChqEk1D712g3jwyiUQhYA`）。上段 = Agents 群 / 下段 = ユーザツールに分け、Devices を
   rail に昇格、hub を daemon と同じ層の行にした。`devices:close` IPC を新設。決めたことは §8.5
+
+### Phase 2: World Agent
+
+[doc 94](94-world-agent.md) に従い、上段 Agents 群へ World を追加し、Lanes / World / Actions / Devices / Settings の 5 本構成とする。World の runtime は通常 repo 名簿と独立し、Main Canvas は既存 Chat / Console / Board を使う。Lanes の最後の選択を World で上書きせず、Settings / Devices からの復帰先にも World を保持する。

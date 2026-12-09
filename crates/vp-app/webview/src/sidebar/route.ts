@@ -7,6 +7,9 @@ export type ShellScene = "dev" | "settings";
 
 export const DEFAULT_ROUTE = "/lanes";
 
+export const WORLD_LANE = "world/lane/lead";
+export const WORLD_ROUTE = "/world";
+
 const LANES = "/lanes";
 const SETTINGS = "/settings";
 export const DEVICES_ROUTE = "/devices";
@@ -36,6 +39,7 @@ function isAway(route: string): boolean {
 }
 
 export function laneOf(route: string): string | undefined {
+	if (railOf(route) === "world") return WORLD_LANE;
 	if (railOf(route) !== "lanes") return undefined;
 	const rest = route.slice(LANES.length + 1);
 	return rest.length > 0 ? rest : undefined;
@@ -48,7 +52,7 @@ export function sectionOf(route: string): string | undefined {
 }
 
 export function laneRoute(addr: string | null | undefined): string {
-	return addr ? `${LANES}/${addr}` : LANES;
+	return addr === WORLD_LANE ? WORLD_ROUTE : addr ? `${LANES}/${addr}` : LANES;
 }
 
 export function settingsRoute(section?: string): string {
@@ -118,7 +122,7 @@ export function onWorkspaceSelected(
 		const back = closeSettings(state);
 		return railOf(back.route) === "lanes" ? navigate(back, laneRoute(null)) : back;
 	}
-	if (rail === "lanes") return navigate(state, laneRoute(addr));
+	if (rail === "lanes" || rail === "world") return navigate(state, laneRoute(addr));
 	return state;
 }
 

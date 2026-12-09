@@ -608,6 +608,44 @@ mod tests {
             .expect("WiremsgStore::new")
     }
 
+    // direct / relay federation の双方が通る受信 dispatch。
+    #[tokio::test]
+    async fn world_federated_envelopes_resolve_both_local_names() {
+        let store = mem_store().await;
+        let notifier = WireNotifier::new();
+        let notify = tokio::sync::Notify::new();
+        for target in ["agent@world", "agent@daemon"] {
+            dispatch_wire(
+                &store,
+                &notifier,
+                &notify,
+                "send",
+                json!({
+                    "from": "agent@peer.local/world",
+                    "to": [target], "body": { "category": "event", "message": "follow up" }
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        let received = dispatch_wire(
+            &store,
+            &notifier,
+            &notify,
+            "recv",
+            json!({
+                "agent": "agent@world", "timeout": 0
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(received["count"], 2);
+        for msg in received["messages"].as_array().unwrap() {
+            assert_eq!(msg["to"], json!(["agent@world"]));
+            assert_eq!(msg["from"], "agent@peer.local/world");
+        }
+    }
+
     #[tokio::test]
     async fn send_store_rejects_bare_agent() {
         let store = mem_store().await;

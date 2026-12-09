@@ -294,6 +294,7 @@ pub(super) fn usage_window(ui: &mut UiState, boot: &Boot, snapshot: crate::usage
 
 pub(super) fn activity_update(ui: &mut UiState, boot: &Boot, snap: crate::pane::ActivitySnapshot) {
     ui.sidebar_state.activity = snap;
+    super::on_lanes::subscribe_world(ui, boot);
     // 適用中フラグは GUI local（health 由来ではない）ので poll 上書きから守る。
     ui.sidebar_state.activity.update_applying = ui.update_applying;
     ui.sidebar_state.activity.auth_in_flight = ui.auth_in_flight.clone();

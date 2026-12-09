@@ -101,7 +101,34 @@ impl WireMessage {
             }
             trimmed.to_string()
         }
-        normalize_once(addr.trim())
+        let trimmed = addr.trim();
+        // daemon は World の代表だけの別名。sub の daemon/worker や他 actor は触らない。
+        if !trimmed.chars().any(char::is_whitespace) {
+            let rest = trimmed.strip_prefix("agent@").unwrap_or(trimmed);
+            if !rest.contains('@') {
+                let parts: Vec<&str> = rest.split('/').collect();
+                let (host, local) = if parts.len() > 1 && parts[0].contains('.') {
+                    (Some(parts[0]), &parts[1..])
+                } else {
+                    (None, parts.as_slice())
+                };
+                if let Some(("daemon", suffix)) = local.split_first().map(|(r, s)| (*r, s)) {
+                    let root = match suffix {
+                        [] => true,
+                        [lane] => is_lead_alias(lane),
+                        [seg, lane] => is_lane_segment(seg) && is_lead_alias(lane),
+                        _ => false,
+                    };
+                    if root {
+                        return match host {
+                            Some(host) => format!("agent@{host}/world"),
+                            None => "agent@world".into(),
+                        };
+                    }
+                }
+            }
+        }
+        normalize_once(trimmed)
     }
 
     pub(crate) fn canonicalize_query_agent(addr: &str) -> String {
@@ -149,6 +176,41 @@ impl WireMessage {
         let canonical = Self::canonicalize_query_agent(addr);
         let mut set = std::collections::BTreeSet::new();
         set.insert(canonical.clone());
+        let world_host = canonical.strip_prefix("agent@").and_then(|rest| {
+            if rest == "world" {
+                Some("")
+            } else {
+                rest.strip_suffix("/world")
+                    .filter(|h| h.contains('.') && !h.contains('/'))
+            }
+        });
+        if let Some(host) = world_host {
+            for repo in ["world", "daemon"] {
+                let location = if host.is_empty() {
+                    repo.to_string()
+                } else {
+                    format!("{host}/{repo}")
+                };
+                let mut bases = vec![format!("agent@{location}")];
+                if host.is_empty() {
+                    bases.push(location);
+                }
+                for base in bases {
+                    set.insert(base.clone());
+                    for root in std::iter::once(vp_paths::ROOT_LANE_NAME)
+                        .chain(vp_paths::LEGACY_ROOT_LANE_NAMES.iter().copied())
+                    {
+                        set.insert(format!("{base}/{root}"));
+                        for seg in ["lane", "sub", "wing"] {
+                            set.insert(format!("{base}/{seg}/{root}"));
+                        }
+                    }
+                }
+            }
+            // 旧形式の候補も、canonicalize と同値になるものだけ query に含める。
+            set.retain(|a| Self::canonicalize_query_agent(a) == canonical);
+            return (canonical, set.into_iter().collect());
+        }
         let mut push_cand = |cand: String| {
             if Self::canonicalize_query_agent(&cand) == canonical {
                 set.insert(cand);
@@ -1848,6 +1910,62 @@ mod tests {
     }
 
     /// 予約名の全世代を畳めるのは `validate_sub_name` が作成禁止にしているから — 予約を外すならここも見直す。
+    #[tokio::test]
+    async fn world_daemon_share_inbox_thread_and_ack_ledger() {
+        let store = make_test_store().await;
+        let msg = store
+            .send_root("agent@repo", &["agent@daemon".into()], body("world task"))
+            .await
+            .unwrap();
+        let received = store.recv("agent@world").await.unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].id, msg.id);
+        assert!(store.recv("daemon/lane/lead").await.unwrap().is_empty());
+        assert!(store.ack(&msg.id, "agent@daemon").await.unwrap());
+        assert!(!store.ack(&msg.id, "agent@world").await.unwrap());
+        let reply = store
+            .send_reply("agent@daemon", &[], body("done"), &msg.id)
+            .await
+            .unwrap();
+        assert_eq!(reply.from, "agent@world");
+        assert_eq!(reply.prev.as_deref(), Some(msg.id.as_str()));
+        assert_eq!(reply.to, vec!["agent@repo"]);
+    }
+
+    #[test]
+    fn world_daemon_addresses_share_canonical_identity() {
+        for alias in [
+            "daemon",
+            "daemon/lead",
+            "daemon/lane/main",
+            "agent@daemon",
+            "agent@daemon/root",
+            "agent@daemon/lane/conductor",
+        ] {
+            assert_eq!(
+                WireMessage::canonicalize_query_agent(alias),
+                "agent@world",
+                "{alias}"
+            );
+        }
+        for alias in [
+            "agent@host.local/daemon",
+            "agent@host.local/daemon/lane/lead",
+        ] {
+            assert_eq!(
+                WireMessage::normalize_wire_addr(alias),
+                "agent@host.local/world"
+            );
+        }
+        let (_, aliases) = WireMessage::wire_addr_aliases("agent@world");
+        assert!(aliases.contains(&"agent@daemon".to_string()));
+        assert!(aliases.contains(&"daemon/lane/root".to_string()));
+        assert_eq!(
+            WireMessage::canonicalize_query_agent("agent@daemon/worker"),
+            "agent@daemon/worker"
+        );
+    }
+
     #[test]
     fn normalize_wire_addr_folds_only_reserved_aliases() {
         let n = WireMessage::normalize_wire_addr;

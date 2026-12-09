@@ -4,6 +4,7 @@ import { collapseSidebar, expandSidebar, sidebarForm } from "./form";
 import { sendIpc } from "./ipc";
 import { laneAddressKey } from "./lane";
 import {
+	WORLD_LANE,
 	type RouteState,
 	type ShellRailId,
 	type ShellScene,
@@ -24,6 +25,16 @@ const [routeState, setRouteState] = createSignal<RouteState>(initialRouteState()
 
 /** Devices に入る直前まで Rust が active にしていた lane。devices:select が active lane を消すので、ここで覚える。 */
 let lastLane: string | null = null;
+// World の選択は通常 repo の戻り先を更新しない。
+const LAST_REPO_LANE_KEY = "vp:last-repo-lane";
+// 同じ WebView の reload をまたぐ戻り先。保存不可の環境では通常の名簿へフォールバックする。
+function readLastRepoLane(): string | null {
+	try { return sessionStorage.getItem(LAST_REPO_LANE_KEY); } catch { return null; }
+}
+let lastRepoLane: string | null = readLastRepoLane();
+type WorkspaceRail = "lanes" | "world";
+let pendingWorkspace: WorkspaceRail | null = null;
+let sentWorkspaceLane: string | null = null;
 
 export function currentRoute(): string {
 	return routeState().route;
@@ -69,6 +80,7 @@ function returnLaneTarget(): { lane: string; path: string } | null {
 /** Rust の Devices を解く。戻る lane があれば lane:select（activate_lane が Devices を解く）、無ければ devices:close。 */
 function releaseDevices(): string | null {
 	const target = returnLaneTarget();
+	if (target && pendingWorkspace) sentWorkspaceLane = target.lane;
 	sendIpc(target ? { t: "lane:select", path: target.path, address: target.lane } : { t: "devices:close" });
 	return target?.lane ?? null;
 }
@@ -83,9 +95,42 @@ function syncDevicesSelection(next: RouteState): void {
 	}
 }
 
+/** 履歴の lane が消えた場合は、到着済みの名簿から戻り先を選ぶ。 */
+function workspaceTarget(rail: WorkspaceRail): { path: string; lane: string } | undefined {
+	const worldPath = sidebar.activity.world_path;
+	const preferred = rail === "world" ? WORLD_LANE : lastRepoLane;
+	const found = Object.entries(sidebar.lanes_by_repo)
+		.filter(([path]) => rail === "world" ? path === worldPath : path !== worldPath)
+		.flatMap(([path, lanes]) => (lanes ?? []).map(l => ({ path, lane: laneAddressKey(l) })))
+		.filter(t => rail === "world" ? t.lane === WORLD_LANE : t.lane !== WORLD_LANE);
+	return found.find(t => t.lane === preferred) ?? found[0];
+}
+
+/** Lanes / World の明示選択を応答まで保持する。Settings / Devices は戻り先を持つ訪問先。 */
+function selectRailWorkspace(rail: ShellRailId): string | null {
+	if (rail !== "lanes" && rail !== "world") {
+		if (rail === "actions") pendingWorkspace = null;
+		return activeLane();
+	}
+	const previousPending = pendingWorkspace;
+	pendingWorkspace = rail;
+	sentWorkspaceLane = null;
+	const target = workspaceTarget(rail);
+	if (target) {
+		// 前の選択の応答を待たず往復できるよう、rail が変わる時は同じ active lane でも送る。
+		if (currentRail() !== rail || sidebar.devices_active || activeLane() !== target.lane) {
+			sentWorkspaceLane = target.lane;
+			sendIpc({ t: "lane:select", path: target.path, address: target.lane });
+		}
+		if (!previousPending && !sidebar.devices_active && activeLane() === target.lane) pendingWorkspace = null;
+		return target.lane;
+	}
+	if (rail === "lanes" && sidebar.devices_active) sendIpc({ t: "devices:close" });
+	return null;
+}
+
 export function clickRail(rail: ShellRailId): void {
-	// Lanes を押したら Main Canvas も作業に戻す — Rust が Devices のままだと route だけ lane に進んで #pane-devices が残る。
-	const lane = rail === "lanes" && sidebar.devices_active ? releaseDevices() : activeLane();
+	const lane = selectRailWorkspace(rail);
 	const r = railClick(routeState(), sidebarForm(), rail, lane);
 	setRouteState(r.state);
 	syncDevicesSelection(r.state);
@@ -94,13 +139,12 @@ export function clickRail(rail: ShellRailId): void {
 
 export function showRail(rail: ShellRailId): void {
 	if (railOf(routeState().route) !== rail) {
-		const lane = rail === "lanes" && sidebar.devices_active ? releaseDevices() : activeLane();
+		const lane = selectRailWorkspace(rail);
 		const next = railClick(routeState(), "full", rail, lane).state;
 		setRouteState(next);
 		syncDevicesSelection(next);
 	}
 	expandSidebar();
-	// 呼び手が直後に表示された rail を検索・focus するため、ここで確定する。
 	flush();
 }
 
@@ -145,9 +189,33 @@ export function workspaceSelection(): string {
 }
 
 export function useRouteSync(): void {
+	// 両方向の明示選択を名簿の到着まで待つ。訪問先にいる間は Main Canvas を奪わない。
+	createEffect(() => {
+		const rail = currentRail();
+		return { rail, target: rail === "world" || rail === "lanes" ? workspaceTarget(rail) : undefined };
+	}, ({ rail, target }) => {
+		if (pendingWorkspace === rail && target && sentWorkspaceLane !== target.lane) {
+			sentWorkspaceLane = target.lane;
+			sendIpc({ t: "lane:select", path: target.path, address: target.lane });
+		}
+	});
 	createEffect(workspaceSelection, () => {
 		const lane = activeLane();
-		if (lane) lastLane = lane;
+		if (lane) {
+			lastLane = lane;
+			if (lane !== WORLD_LANE) {
+				lastRepoLane = lane;
+				try { sessionStorage.setItem(LAST_REPO_LANE_KEY, lane); } catch { /* 保存できない WebView でも選択は続ける。 */ }
+			}
+		}
+		const pending = pendingWorkspace;
+		const fulfilled = pending !== null && sentWorkspaceLane !== null && lane === sentWorkspaceLane;
+		if (fulfilled) pendingWorkspace = null;
+		// 応答より後に開いた Settings / Devices と、応答待ちの作業 rail を保つ。
+		if (pending && !sidebar.devices_active) {
+			const rail = currentRail();
+			if (rail === "settings" || rail === "devices" || (rail === pending && !fulfilled)) return;
+		}
 		setRouteState((s) => onWorkspaceSelected(s, lane, sidebar.devices_active));
 	});
 	createEffect(() => ({ route: currentRoute(), scene: currentScene() }), ({ route, scene }) => {

@@ -10,6 +10,8 @@
 // (tests/sidebar_ipc_codegen.rs)。 手書き側 (webview/src/sidebar/ipc.ts の
 // `SidebarIpcMsg` / app/sidebar_ipc.rs の `handle_sidebar_ipc`) の移行は PR-2 / PR-3。
 //
+// sidebar:state の state: json の内部（ActivitySnapshot.world_path を含む）は
+// src/pane.rs の ts-rs 型が正本。この schema は IPC envelope を定義する。
 // 全 request は client → server。 serde tag フィールド名 = "t"。
 
 protocol "sidebar" version="1.0.0" {
