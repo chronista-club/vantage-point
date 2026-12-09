@@ -207,7 +207,8 @@ function HubRow() {
 	// daemon が落ちている間の hub の値は古い — 設定の有無を語らない（「未設定」と言うと設定が消えたように読める）。
 	const hubEmptyText = () => {
 		if (!v.online()) return "daemon に繋がっていません";
-		return hubConfigured(v.a()) ? "remote node なし" : "hub は未設定";
+		if (!hubConfigured(v.a())) return "hub は未設定";
+		return v.hubConnected() ? "remote node なし" : "hub に繋がっていません";
 	};
 	return (
 		<details class="vp-daemon vp-hub" data-machine-row="hub">

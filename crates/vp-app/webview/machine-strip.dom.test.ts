@@ -122,6 +122,8 @@ describe('MachineStrip — daemon と hub は同じ層の 2 行', () => {
     const down = fixture({ ...CONNECTED, hub: 'disconnected' })
     expect(summaryText(down, 'hub')).toBe('disconnected')
     expect(row(down, 'hub').querySelector(':scope > summary .vp-daemon-dot')!.className).toContain('offline')
+    // 切れている間は「相手がいない」ではなく「繋がっていない」と言う（node 一覧も出さない）。
+    expect(row(down, 'hub').querySelector('.vp-hub-empty')!.textContent).toBe('hub に繋がっていません')
 
     const off = fixture({ hub: 'disabled' })
     expect(summaryText(off, 'hub')).toBe('未設定')

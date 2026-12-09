@@ -146,6 +146,9 @@ const applyActivePane = (info: ActivePaneInfo | null): void => {
 	const route = activePaneRouteOf(info);
 	if (route.to === "empty" || !info) {
 		applyAppScene("empty");
+		// 何も選ばれていない = lane も無い。覚えたままだと、同じ address の lane が戻った時（devices:close の後など）に
+		// 「lane は変わっていない」となり、配置を戻さず #pane-empty に残る。
+		activeLaneAddress = null;
 		laneHeader?.setLane(null);
 		boardView?.setActiveLane(null);
 		codeView.setActiveLane(null);

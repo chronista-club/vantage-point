@@ -39,6 +39,13 @@ describe("hubSummary", () => {
 		});
 	});
 
+	it("認証の判定前（hub_auth が空 = Unknown）は「未ログイン」と決めつけず、接続中として語る", () => {
+		expect(hubSummary({ ...base, hub_auth: "", hub_nodes: [node("a", true), node("b", true)] })).toEqual({
+			tone: "connected",
+			text: "2/2",
+		});
+	});
+
 	it("接続中は相手を語る — 1 台だけ届くならその名前と台数、複数なら台数", () => {
 		expect(hubSummary(base)).toEqual({ tone: "connected", text: "connected" });
 		expect(

@@ -369,6 +369,12 @@ Slice 1〜4 の実装が揃い、app / lane の 2 階層が Principal Layout の
   - Devices を開いたまま設定に入って閉じると `/devices` に戻る（`closeSettings(state, devicesActive)`）。
   - **editor-host 側の取り残し**: Devices は active lane を消すので、同じ lane に戻ると「lane は変わっていない」になる。
     `settleLaneArrival` は lane が同じでも訪問（Devices）を閉じる。訪問していない同じ lane の配り直し（header refresh）は何もしない。
+    empty（何も選ばれていない）に落ちたら覚えている lane も忘れる（同じ address の lane が戻った時に配置を戻すため）。
+  - **Rust 側の守り**: Devices は active lane を消すので、「lane 未選択なら先頭の lane を自動選択」（`on_lanes.rs` の
+    `wants_auto_select`）は Devices 中は選ばない — 選ぶと lane の変化ごとに届く snapshot で Devices から追い出される。
+    WebView の reload（`catch_up.rs`）でも Devices 中は setActivePane を撃ち直す（撃たないと Main Canvas が lane-focus に残る）。
+  - 既知の残り: Rust の返りが届く前に Lanes → Devices（またはその逆）と押すと、返りが route を先の操作の側に戻し、
+    後の 1 押しが消える。状態は揃ったまま（route と Main Canvas は食い違わない）なので、押し直せば済む。
 - **Devices の peek** は設定の索引と同じリズム: header + Gear の一覧（名前 + `held` / `present` / `absent`）。行を押すと
   `#device-list` の該当行（`[data-midi-row]`）へ `scrollIntoView({ block: "nearest" })`。0 件は静かな空状態。
   使用の切替などの操作は pane 側に置き、peek には置かない。dot は地の muted 語彙（glow は needs-you の専有）。

@@ -24,7 +24,8 @@ export function hubSummary(a: HubActivity): { tone: HubTone; text: string } {
 		case "disconnected":
 			return { tone: "down", text: "disconnected" };
 		case "connected": {
-			if (a.hub_auth !== "credentialed") return { tone: "connected", text: "未ログイン" };
+			// 空（Unknown = 認証の判定前・古い daemon）は未ログインと決めつけない。
+			if (a.hub_auth === "anonymous") return { tone: "connected", text: "未ログイン" };
 			const total = nodes.length;
 			if (total === 0) return { tone: "connected", text: "connected" };
 			const online = nodes.filter((n) => n.connected);
