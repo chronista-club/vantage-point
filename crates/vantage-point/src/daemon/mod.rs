@@ -3,6 +3,7 @@ pub(crate) mod control_ops;
 pub(crate) mod delegation_ops;
 pub mod dialer;
 pub mod event_log;
+pub(crate) mod federation_wire;
 pub mod hub_client;
 pub(crate) mod link;
 pub mod machine_capabilities;

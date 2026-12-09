@@ -414,4 +414,4 @@ A. **見えない** (Phase 4+)。 payload は receiver pubkey で NaCl `crypto_b
 
 `agent@world` は各マシンの組み込み World Agent。`agent@daemon`、`daemon/lead`、`daemon/lane/lead` と旧 root 名は同じ代表 inbox の別名となる。`daemon/worker` 等の sub 名は別名化しない。
 
-別マシンへは `vp wire send --node <peer-handle> --to agent@world --body '依頼内容'` を使う。`--to agent@daemon` でも同じ World に届く。FQDN 付きの `agent@<fqdn>/daemon/lane/lead` は host を維持した `agent@<fqdn>/world` に正規化する。詳しい操作は [messaging](messaging.md) の World Agent 節を参照。
+別マシンへは `vp wire send --to agent@mito-mac.local/world --body '依頼内容'`、または `vp wire send --node <peer-handle> --to agent@world --body '依頼内容'` を使う。MCP `wire_send` も host 付き宛先で同じ federation routing を使う。返信には受信した ID を `reply_to` に指定する。`--to agent@daemon` でも同じ World に届く。FQDN 付きの `agent@<fqdn>/daemon/lane/lead` は host を維持した `agent@<fqdn>/world` に正規化する。詳しい操作は [messaging](messaging.md) の World Agent 節を参照。
