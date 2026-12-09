@@ -389,6 +389,23 @@ Auth0 の Native app client（`KF9BRED9ZVWEI7YDqbncNQ0LhX9QoUYm`）に
 > 救い: identity は 1 つ（Creo ID）で Auth0 のセッション cookie を共有するので、**2 本目の
 > authorize はパスワード入力なしで素通りする**見込み。体感は「Login を押すとブラウザが一瞬開いて閉じる」。
 
+### token の自動更新（refresh_token の扱い、2026-12-10）
+
+Auth0 の Refresh Token Rotation は **OFF**（常駐 daemon と CLI が並行に refresh しても巻き添え失効しないため）。
+OFF の `grant_type=refresh_token` 応答には `refresh_token` が無い（RFC 6749 §6: 元の値を使い続ける）。
+
+- **引き継ぐ**: 応答に `refresh_token` / `token_type` / `scope` が無ければ保存済みの値を残す。以前は応答をそのまま
+  保存して `refresh_token` を消し、2 回目の refresh（48h 目）で必ず失効していた
+- **直列化**: `credentials_refreshed_if_needed` の check → refresh → save は process 内の lock で 1 本ずつ通し、
+  lock 取得後に読み直す（hub と creo が同時に走っても片方の更新を巻き戻さず、同じ refresh を 2 回叩かない）
+- **捨てるのは `invalid_grant` だけ**: 400 / 401 / 403 + `invalid_grant` のときだけ `refresh_token` を捨てて
+  `ExpiredUnrecoverable`（再ログイン待ち）。通信断・5xx・429・その他の error は `RefreshDeferred` で、
+  `refresh_token` を残して次の利用時に再試行する
+- **表示**: `/api/health` の `auth_targets` は access_token が切れていても `refresh_token` がある間は `valid`
+  （3 値の契約は不変）。`vp auth status` は `valid   (refresh pending)` と出す
+- **利用側**: creo は `RefreshDeferred` を失敗として返し、一覧を空で上書きしない。hub は匿名で繋ぎ、
+  `refresh_token` がある間は 60 秒から倍々（上限 15 分）で張り直して Credentialed に戻る
+
 ---
 
 ## 7. 語彙の出どころ — Actions by Bonobo（連携は不可、2026-08-02 調査）
