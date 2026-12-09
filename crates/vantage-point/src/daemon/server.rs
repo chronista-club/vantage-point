@@ -1163,31 +1163,13 @@ async fn handle_wire_channel(
         .await;
     }
     if let Some(sub) = method.strip_prefix("wire/") {
-        if sub == "federate" {
-            let daemon = payload
+        if sub == "federate"
+            && payload
                 .get("node")
                 .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "wire/federate: 'daemon' (宛先 daemon handle) required".to_string())?
-                .to_string();
-            let hub_addr = crate::daemon::hub_client::hub_addr().ok_or_else(|| {
-                "wire/federate: hub addr 未設定（env CHRONISTA_HUB_ADDR / config.kdl hub-addr）— federation 無効"
-                    .to_string()
-            })?;
-            let from_label = crate::daemon::hub_client::resolve_handle(None);
-            let mut envelope = payload;
-            if let Some(obj) = envelope.as_object_mut() {
-                obj.remove("node");
-            }
-            crate::daemon::hub_client::federate_wire_send(
-                &hub_addr,
-                &daemon,
-                &from_label,
-                &envelope,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            return Ok(serde_json::json!({ "status": "ok", "federated": daemon }));
+                .is_none_or(str::is_empty)
+        {
+            return Err("wire/federate: 'node' (宛先 daemon handle) required".into());
         }
         if sub == "discover-lanes" {
             let daemon = payload
@@ -1218,34 +1200,48 @@ async fn handle_wire_channel(
             .delivery_notify
             .as_ref()
             .ok_or_else(|| "wire delivery_notify not initialized".to_string())?;
-        let wire_repos = if matches!(sub, "send" | "ack") {
+        let wire_repos = if matches!(sub, "send" | "federate" | "ack") {
             collect_wire_repos(&payload)
         } else {
             Vec::new()
         };
-        let lanes_snapshot: Option<Vec<(String, crate::repo::lane::LaneInfo)>> = if sub == "send" {
-            match state.lane_registry.as_ref() {
-                Some(reg) => Some(
-                    reg.read()
-                        .await
-                        .iter()
-                        .flat_map(|(k, v)| v.iter().map(move |l| (k.clone(), l.clone())))
-                        .collect(),
-                ),
-                None => None,
-            }
+        let lanes_snapshot: Option<Vec<(String, crate::repo::lane::LaneInfo)>> =
+            if matches!(sub, "send" | "federate") {
+                match state.lane_registry.as_ref() {
+                    Some(reg) => Some(
+                        reg.read()
+                            .await
+                            .iter()
+                            .flat_map(|(k, v)| v.iter().map(move |l| (k.clone(), l.clone())))
+                            .collect(),
+                    ),
+                    None => None,
+                }
+            } else {
+                None
+            };
+        let result = if matches!(sub, "send" | "federate") {
+            crate::daemon::federation_wire::send(
+                store,
+                notifier,
+                delivery,
+                lanes_snapshot.as_deref(),
+                payload,
+                &crate::daemon::hub_client::resolve_handle(None),
+                crate::daemon::hub_client::hub_addr().as_deref(),
+            )
+            .await
         } else {
-            None
+            crate::daemon::wire_ops::dispatch_wire_with_lanes(
+                store,
+                notifier,
+                delivery,
+                lanes_snapshot.as_deref(),
+                sub,
+                payload,
+            )
+            .await
         };
-        let result = crate::daemon::wire_ops::dispatch_wire_with_lanes(
-            store,
-            notifier,
-            delivery,
-            lanes_snapshot.as_deref(),
-            sub,
-            payload,
-        )
-        .await;
         if result.is_ok() {
             notify_lane_change_for_repos(state, &wire_repos).await;
         }

@@ -70,6 +70,60 @@ fn error_frame_text(reason: &str) -> String {
 
 type FollowUp = Option<(&'static str, Value)>;
 
+// Action Memory: mem_1ChqooXgc1iFTuXYMvxdWR
+#[tokio::test]
+async fn federation_delivery_direct_localizes_own_host_and_keeps_id() {
+    let state = build_test_daemon_state_with_wire_store(Some(mem_wire_store().await)).await;
+    let fx = Fixture::start(state.clone()).await;
+    let channel = fx.channel("wire").await;
+    let own = crate::daemon::hub_client::resolve_handle(None);
+    let id = uuid::Uuid::now_v7().to_string();
+    let response = call(
+        &channel,
+        "wire/send",
+        json!({
+            "id": id, "federation_from": "peer.local", "from": "agent@world",
+            "to": [format!("agent@{own}/world")], "body": {"message": "direct"}
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response["id"], id);
+    assert_eq!(response["notified"], 1);
+    let messages = state
+        .wiremsg_store
+        .as_ref()
+        .unwrap()
+        .recv("agent@world")
+        .await
+        .unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].from, "agent@peer.local/world");
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn federation_delivery_auto_route_does_not_succeed_as_local_send() {
+    let state = build_test_daemon_state_with_wire_store(Some(mem_wire_store().await)).await;
+    let result = crate::daemon::federation_wire::send(
+        state.wiremsg_store.as_ref().unwrap(),
+        state.wire_notifier.as_ref().unwrap(),
+        state.delivery_notify.as_ref().unwrap(),
+        None,
+        json!({
+            "from": "agent@world", "to": ["agent@unregistered.invalid/world"],
+            "body": {"message": "remote"}
+        }),
+        "own.local",
+        None,
+    )
+    .await;
+    assert!(
+        result.is_err() || result.as_ref().unwrap()["status"] != "ok",
+        "遠方配送の失敗をローカル保存成功に化けさせない: {result:?}"
+    );
+}
+
 #[tokio::test]
 async fn unknown_methods_are_refused_with_reason_and_the_channel_keeps_serving() {
     let fx = Fixture::start(build_test_daemon_state().await).await;
@@ -239,9 +293,9 @@ async fn refused_wire_send_leaves_nothing_in_the_store() {
         (
             json!({
                 "from": "agent@vp", "to": ["agent@nexus"], "body": { "k": 1 },
-                "reply_to": "no-such-message"
+                "id": "invalid-message-id"
             }),
-            "not found",
+            "UUID",
         ),
     ];
     for (envelope, reason) in rejected {

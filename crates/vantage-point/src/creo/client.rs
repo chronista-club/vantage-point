@@ -16,6 +16,18 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 const REFRESH_SKEW_SECS: u64 = 60;
 
+/// 背景 poll の連続失敗がこの回数に達したら、取得済み cache があっても error を表に出す。
+/// 30 秒 tick なので約 1 分半落ち続けたら「本当に落ちている」と見なす。
+const POLL_FAILURES_BEFORE_ERROR: u32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshKind {
+    /// 手動リロード。失敗はその場でユーザーに見せる。
+    Explicit,
+    /// 30 秒の背景 poll。取得済み cache があれば単発の失敗は据え置く。
+    Background,
+}
+
 pub fn creo_base_url() -> String {
     let raw = std::env::var("VP_CREO_URL")
         .ok()
@@ -81,7 +93,8 @@ pub struct CreoAtlas {
 #[derive(Clone, Default)]
 pub struct CreoActionsCache {
     snapshot: Arc<std::sync::RwLock<ActionsSnapshot>>,
-    gate: Arc<tokio::sync::Mutex<()>>,
+    // 中身は背景 poll の連続失敗数。gate を握った者だけが数えられるように同居させる。
+    gate: Arc<tokio::sync::Mutex<u32>>,
 }
 
 impl CreoActionsCache {
@@ -132,19 +145,73 @@ impl CreoActionsCache {
         }
     }
 
+    fn settle(
+        &self,
+        streak: &mut u32,
+        kind: RefreshKind,
+        scope: Option<&str>,
+        mut next: ActionsSnapshot,
+        result: &Result<()>,
+    ) {
+        let Err(error) = result else {
+            *streak = 0;
+            self.replace(next);
+            return;
+        };
+        if kind == RefreshKind::Background {
+            *streak = streak.saturating_add(1);
+            let current = self.get();
+            // 取得済み cache = 同じアカウントで一度でも一覧を置いた snapshot（未ログインの空は除く）。
+            // scope が未確定（None）の失敗は、別アカウントへの切替を隠しうるので据え置かない。
+            let cached = current.rev != 0
+                && !current.scope.is_empty()
+                && scope == Some(current.scope.as_str());
+            let held = cached && *streak < POLL_FAILURES_BEFORE_ERROR;
+            // 落ち続けている間、この要約の warn は 30 秒ごとに積まない（endpoint ごとの warn は Api::json 側）。
+            if *streak <= POLL_FAILURES_BEFORE_ERROR {
+                let n = POLL_FAILURES_BEFORE_ERROR;
+                let action = if held {
+                    "cache 据え置き"
+                } else {
+                    "表示に出す"
+                };
+                tracing::warn!(
+                    "ACTIONS の背景取得に失敗（{action} {}/{n}）: {error:#}",
+                    *streak
+                );
+            } else {
+                tracing::debug!("ACTIONS の背景取得に失敗（{} 回連続）: {error:#}", *streak);
+            }
+            if held {
+                return;
+            }
+        }
+        next.error = error.to_string();
+        self.replace(next);
+    }
+
     pub async fn refresh(&self) -> Result<()> {
-        let _gate = self.gate.lock().await;
+        self.refresh_as(RefreshKind::Explicit).await
+    }
+
+    pub async fn poll_refresh(&self) -> Result<()> {
+        self.refresh_as(RefreshKind::Background).await
+    }
+
+    // 全ての結果を settle 一箇所に通す（成功時の連続失敗リセットを取りこぼさない）。
+    async fn refresh_as(&self, kind: RefreshKind) -> Result<()> {
+        let mut streak = self.gate.lock().await;
         let api = match authenticated_api().await {
             Ok(Some(api)) => api,
             Ok(None) => {
-                self.replace(ActionsSnapshot::default());
+                self.settle(&mut streak, kind, None, ActionsSnapshot::default(), &Ok(()));
                 return Ok(());
             }
             Err(error) => {
-                let mut next = self.get();
-                next.error = error.to_string();
-                self.replace(next);
-                return Err(error);
+                // scope を確かめる前の失敗なので、別アカウントへの切替を隠さないよう scope は渡さない。
+                let result = Err(error);
+                self.settle(&mut streak, kind, None, self.get(), &result);
+                return result;
             }
         };
         let mut next = self.for_account(&api.scope);
@@ -166,10 +233,7 @@ impl CreoActionsCache {
             Ok(())
         }
         .await;
-        if let Err(error) = &result {
-            next.error = error.to_string();
-        }
-        self.replace(next);
+        self.settle(&mut streak, kind, Some(&api.scope), next, &result);
         result
     }
 
@@ -690,6 +754,156 @@ mod tests {
         assert!(cache.set(Vec::new()));
         assert_eq!(cache.get().rev, 3);
         assert!(cache.get().items.is_empty());
+    }
+
+    // gate の中身（連続失敗数）を test 側で持って settle を直接駆動する。
+    struct Poll {
+        cache: CreoActionsCache,
+        streak: u32,
+    }
+
+    impl Poll {
+        fn ok(&mut self, scope: Option<&str>, next: ActionsSnapshot) {
+            self.cache.settle(
+                &mut self.streak,
+                RefreshKind::Background,
+                scope,
+                next,
+                &Ok(()),
+            );
+        }
+
+        fn fail(&mut self, kind: RefreshKind, scope: Option<&str>, next: ActionsSnapshot) {
+            let result = Err(anyhow::anyhow!(
+                "Creo が HTTP 500 Internal Server Error を返しました（/api/labels）"
+            ));
+            self.cache
+                .settle(&mut self.streak, kind, scope, next, &result);
+        }
+
+        fn get(&self) -> ActionsSnapshot {
+            self.cache.get()
+        }
+    }
+
+    fn fetched(scope: &str) -> Poll {
+        let mut poll = Poll {
+            cache: CreoActionsCache::new(),
+            streak: 0,
+        };
+        poll.ok(
+            Some(scope),
+            ActionsSnapshot {
+                items: vec![act("mem_1", "nexts")],
+                scope: scope.into(),
+                ..Default::default()
+            },
+        );
+        poll
+    }
+
+    const A: Option<&str> = Some("account-a");
+
+    #[test]
+    fn background_failure_keeps_fetched_cache_until_it_keeps_failing() {
+        let mut poll = fetched("account-a");
+        let before = poll.get();
+        assert_eq!(before.rev, 1);
+        for _ in 1..POLL_FAILURES_BEFORE_ERROR {
+            // 途中まで書きかけた next（atlases だけ空になった等）も cache に漏らさない。
+            let partial = ActionsSnapshot {
+                items: Vec::new(),
+                ..poll.get()
+            };
+            poll.fail(RefreshKind::Background, A, partial);
+            assert_eq!(
+                poll.get(),
+                before,
+                "単発の失敗は据え置き（rev も動かさない）"
+            );
+        }
+        poll.fail(RefreshKind::Background, A, poll.get());
+        let shown = poll.get();
+        assert!(shown.error.contains("/api/labels"), "{}", shown.error);
+        assert_eq!(shown.rev, 2, "落ち続けたら表に出す");
+        assert_eq!(
+            shown.items, before.items,
+            "見せるのは error だけで一覧は残す"
+        );
+    }
+
+    #[test]
+    fn any_success_resets_the_failure_streak() {
+        let mut poll = fetched("account-a");
+        for _ in 1..POLL_FAILURES_BEFORE_ERROR {
+            poll.fail(RefreshKind::Background, A, poll.get());
+        }
+        poll.ok(A, poll.get());
+        for _ in 1..POLL_FAILURES_BEFORE_ERROR {
+            poll.fail(RefreshKind::Background, A, poll.get());
+        }
+        assert!(poll.get().error.is_empty(), "成功を挟んだら数え直す");
+
+        poll.ok(None, ActionsSnapshot::default());
+        assert_eq!(poll.streak, 0, "未ログインの成功（Ok(None)）でも数え直す");
+    }
+
+    #[test]
+    fn explicit_failure_is_shown_even_with_fetched_cache() {
+        let mut poll = fetched("account-a");
+        poll.fail(RefreshKind::Explicit, A, poll.get());
+        assert!(!poll.get().error.is_empty());
+        assert_eq!(poll.get().rev, 2);
+    }
+
+    #[test]
+    fn background_failure_without_fetched_cache_is_shown() {
+        let mut first = Poll {
+            cache: CreoActionsCache::new(),
+            streak: 0,
+        };
+        let empty_a = ActionsSnapshot {
+            scope: "account-a".into(),
+            ..Default::default()
+        };
+        first.fail(RefreshKind::Background, A, empty_a);
+        assert!(!first.get().error.is_empty(), "初回取得の失敗は隠さない");
+
+        let mut switched = fetched("account-a");
+        let empty_b = ActionsSnapshot {
+            scope: "account-b".into(),
+            ..Default::default()
+        };
+        switched.fail(RefreshKind::Background, Some("account-b"), empty_b);
+        let shown = switched.get();
+        assert_eq!(shown.scope, "account-b");
+        assert!(
+            !shown.error.is_empty(),
+            "アカウント切替直後の失敗も隠さない"
+        );
+
+        let mut logged_out = Poll {
+            cache: CreoActionsCache::new(),
+            streak: 0,
+        };
+        logged_out.ok(None, ActionsSnapshot::default());
+        logged_out.fail(
+            RefreshKind::Background,
+            Some(""),
+            ActionsSnapshot::default(),
+        );
+        assert!(
+            !logged_out.get().error.is_empty(),
+            "未ログインの空 snapshot は取得済み cache ではない"
+        );
+    }
+
+    #[test]
+    fn background_failure_before_scope_is_known_is_shown() {
+        // credential の読み書きや scope の解決で落ちた等、どのアカウントか確かめられていない失敗は据え置かない。
+        let mut poll = fetched("account-a");
+        poll.fail(RefreshKind::Background, None, poll.get());
+        assert!(!poll.get().error.is_empty());
     }
 
     #[test]

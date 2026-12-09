@@ -38,9 +38,9 @@ pub enum WireCommands {
         /// 送信 body (string)
         #[arg(short, long)]
         body: String,
-        /// 送信元 (default: "vp-cli")
-        #[arg(short, long, default_value = "vp-cli")]
-        from: String,
+        /// 送信元（省略時は現在の lane / World、解決不能時のみ vp-cli）
+        #[arg(short, long)]
+        from: Option<String>,
         /// reply 先 message id (指定時は新規 thread の root ではなく reply として送信)
         #[arg(short, long)]
         reply_to: Option<String>,
@@ -50,7 +50,7 @@ pub enum WireCommands {
         category: Option<String>,
         /// 宛先 **remote daemon** の handle（federation 送信、flow ③）。指定すると daemon が
         /// hub relay 経由で遠方 node へ送る。`--to` はその node 内部の logical address になる。
-        /// 未指定ならローカル中央 store に送る（従来動作）。
+        /// 未指定でも host 修飾宛先は自動で federation 送信する。
         #[arg(long)]
         node: Option<String>,
     },
@@ -133,7 +133,7 @@ pub async fn run(cmd: WireCommands) -> Result<()> {
             send(
                 &to,
                 &body,
-                &from,
+                from.as_deref(),
                 reply_to.as_deref(),
                 category.as_deref(),
                 node.as_deref(),
@@ -691,11 +691,12 @@ fn build_send_body(body: &str, category: Option<&str>) -> serde_json::Value {
 async fn send(
     to: &str,
     body: &str,
-    from: &str,
+    from: Option<&str>,
     reply_to: Option<&str>,
     category: Option<&str>,
     node: Option<&str>,
 ) -> Result<()> {
+    let from = resolve_send_from(from, &crate::mcp::SelfLane::detect());
     let body_obj = build_send_body(body, category);
     let mut payload = serde_json::json!({
         "from": from,
@@ -715,7 +716,18 @@ async fn send(
 
     let resp = call_daemon(path, payload).await?;
     println!("{}", serde_json::to_string(&resp).unwrap_or_default());
+    if resp.get("status").and_then(|s| s.as_str()) == Some("partial") {
+        anyhow::bail!(
+            "wire: 保存済みだが遠方配送に未確認/失敗があるため、id と federated の結果を確認してください"
+        );
+    }
     Ok(())
+}
+
+fn resolve_send_from(explicit: Option<&str>, lane: &crate::mcp::SelfLane) -> String {
+    explicit
+        .map(str::to_string)
+        .unwrap_or_else(|| lane.from_address().unwrap_or_else(|_| "vp-cli".into()))
 }
 
 async fn discover_lanes(node: &str) -> Result<()> {
@@ -734,6 +746,49 @@ async fn discover_lanes(node: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn federation_delivery_cli_omitted_from_is_distinct_from_explicit_vp_cli() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Args {
+            #[command(subcommand)]
+            command: WireCommands,
+        }
+        let args =
+            Args::try_parse_from(["vp", "send", "--to", "agent@world", "--body", "hi"]).unwrap();
+        let WireCommands::Send { from, .. } = args.command else {
+            panic!("send")
+        };
+        assert_eq!(format!("{from:?}"), "None");
+    }
+
+    #[test]
+    fn federation_delivery_cli_identity_uses_lane_world_and_fallback() {
+        let config = crate::config::Config {
+            repos: vec![crate::config::RepoConfig {
+                name: "vp".into(),
+                path: "/projects/vp".into(),
+                enabled: true,
+            }],
+            ..Default::default()
+        };
+        for (cwd, repo, lane, expected) in [
+            ("/projects/vp", None, None, "agent@vp"),
+            ("/projects/vp/.vp/lanes/work", None, None, "agent@vp/work"),
+            ("/elsewhere", Some("vp"), Some("work"), "agent@vp/work"),
+            ("/elsewhere", Some("world"), Some("lead"), "agent@world"),
+            ("/elsewhere", None, None, "vp-cli"),
+        ] {
+            let identity =
+                crate::mcp::SelfLane::detect_from(std::path::Path::new(cwd), &config, repo, lane);
+            assert_eq!(resolve_send_from(None, &identity), expected);
+            assert_eq!(resolve_send_from(Some("vp-cli"), &identity), "vp-cli");
+        }
+        let world =
+            crate::mcp::SelfLane::detect_from(&vp_paths::vp_config_dir(), &config, None, None);
+        assert_eq!(resolve_send_from(None, &world), "agent@world");
+    }
 
     #[test]
     fn codex_console_hook_report_preserves_engine_and_session() {

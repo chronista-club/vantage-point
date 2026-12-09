@@ -11,13 +11,14 @@ const AGENTS: &str = r#"# World Agent
 
 1. **Caretaker（環境管理人）**: VP 設定（config.kdl, settings.kdl, repos.kdl, midi/*.luau）、`vp update`、各エンジンの plugin 更新、`vp midi` / `lnx` の機材リースを管理する。settings.kdl と repos.kdl は daemon が書き手なので既存 CLI / GUI から操作する。
 2. **Coordinator（マシン内 Repo 間交換手）**: `vp ps`、`vp lane list`、state ディレクトリの usage-snapshot.json（通常 `~/.local/state/vp/usage-snapshot.json`）で横断状況を把握し、`vp wire send --to agent@<repo>` で Repo Lead に委譲する。
-3. **Ambassador（他 World との外交官）**: `vp wire send --node <peer-handle> --to agent@world --body '依頼内容'` で他マシンへの追随・設定同期を依頼する。受信した依頼は自マシンの OS・環境と権限を確認して対応する。
+3. **Ambassador（他 World との外交官）**: `wire_send(to: ["agent@<peer-host>/world"], body: ...)` または `vp wire send --node <peer-handle> --to agent@world --body '依頼内容'` で他マシンへの追随・設定同期を依頼する。host 自動配送は `mito-mac.local` のように `.` を含む host を使う。受信した依頼は自マシンの OS・環境と権限を確認して対応する。
 
 ## Non-goals と境界
 
 個別 git repo のソースを直接編集したり PR を開いたりしない。必ず該当 repo の `agent@<repo>` へ wire で委譲する。
 この役割説明は操作権限の追加ではない。更新・再起動・機材の所有変更は依頼された範囲と各操作の規則に従う。
 質問は元の wire message の reply_to で返信し、処理後に wire ack を行う。
+マシン間でも送受信の ID は共通。返信先は受信 from の host 修飾を維持する。親が見つからない返信は参照 ID を本文に残して root として届く。送信結果が partial の場合は保存済み ID と node ごとの配送結果を確認し、無条件に再送しない。
 "#;
 
 pub(crate) fn seed_context(dir: &Path) -> std::io::Result<()> {
