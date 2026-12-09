@@ -110,7 +110,7 @@ fn try_kickstart_launch_agent() -> bool {
     }
 }
 
-/// `\VP\daemon` が登録済みなら起動を Task Scheduler に委ねる。登録が無ければ false。
+/// `\VP\daemon` が登録済みなら起動を Task Scheduler に委ねる。登録が無い・`/run` に失敗したら false。
 /// 直接 spawn した個体は console を持たず、port も task と取り合う（2026-12-10 にターミナル窓が量産された）。
 #[cfg(windows)]
 fn try_run_scheduled_task() -> bool {
@@ -133,10 +133,12 @@ fn try_run_scheduled_task() -> bool {
         return false;
     }
     // 起動途中の個体で task が Running なら、/run は IgnoreNew で無視されるだけで害はない。
-    if !schtasks(&["/run", "/tn", &task]) {
+    // 非ゼロ（task が無効化されている等）なら待っても起きないので、直接 spawn に進ませる。
+    let ran = schtasks(&["/run", "/tn", &task]);
+    if !ran {
         tracing::warn!("daemon auto-launch: schtasks /run {} が非ゼロ終了", task);
     }
-    true
+    ran
 }
 
 fn wait_daemon_up(node_url: &str, timeout: Duration) -> Result<()> {
