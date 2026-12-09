@@ -148,17 +148,23 @@ fn auth_target_states() -> std::collections::BTreeMap<String, String> {
     [AuthTarget::Hub, AuthTarget::Creo]
         .into_iter()
         .map(|t| {
-            let state = match store.get(&t.audience()) {
-                None => "none",
-                // expires_at 不明は valid 扱い（`Credentials::is_expired` と同じ規律）。
-                Some(c) => match c.expires_at {
-                    Some(exp) if exp <= now => "expired",
-                    _ => "valid",
-                },
-            };
+            let state = auth_target_state(store.get(&t.audience()), now);
             (t.label().to_string(), state.to_string())
         })
         .collect()
+}
+
+fn auth_target_state(creds: Option<&crate::commands::auth::Credentials>, now: u64) -> &'static str {
+    match creds {
+        None => "none",
+        // expires_at 不明は valid 扱い（`Credentials::is_expired` と同じ規律）。
+        // refresh_token が生きている間は次の poll で巻き直せるので valid。invalid_grant で
+        // refresh_token が捨てられたら expired に落ちる。
+        Some(c) => match c.expires_at {
+            Some(exp) if exp <= now && !c.has_refresh_token() => "expired",
+            _ => "valid",
+        },
+    }
 }
 
 pub async fn shutdown_handler(State(state): State<Arc<DaemonState>>) -> impl IntoResponse {
@@ -458,6 +464,39 @@ mod tests {
         assert!(
             detail.get("midi_enabled").is_none() && detail.get("discovering").is_none(),
             "撤去した全体スイッチ / polling の field は出さない"
+        );
+    }
+
+    #[test]
+    fn auth_target_state_keeps_refreshable_expired_token_valid() {
+        use crate::commands::auth::Credentials;
+        let now = 1_000_000;
+        let creds = |expires_at: Option<u64>, refresh: Option<&str>| Credentials {
+            access_token: "at".to_string(),
+            token_type: None,
+            expires_at,
+            refresh_token: refresh.map(str::to_string),
+            scope: None,
+        };
+        assert_eq!(auth_target_state(None, now), "none");
+        assert_eq!(
+            auth_target_state(Some(&creds(Some(now + 60), None)), now),
+            "valid"
+        );
+        assert_eq!(auth_target_state(Some(&creds(None, None)), now), "valid");
+        assert_eq!(
+            auth_target_state(Some(&creds(Some(now - 60), Some("rt"))), now),
+            "valid",
+            "access_token が切れても refresh_token が生きていれば次の poll で巻き直せる"
+        );
+        assert_eq!(
+            auth_target_state(Some(&creds(Some(now - 60), None)), now),
+            "expired"
+        );
+        assert_eq!(
+            auth_target_state(Some(&creds(Some(now - 60), Some(" "))), now),
+            "expired",
+            "空白だけの refresh_token は巻き直せない"
         );
     }
 

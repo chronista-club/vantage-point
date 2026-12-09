@@ -190,6 +190,37 @@ fn proactive_reconnect_delay(
     (remaining > 0).then(|| Duration::from_secs(remaining))
 }
 
+/// 一時的な refresh 失敗（スリープ復帰直後のオフライン等）で匿名に降格した接続を、自動で Credentialed に戻す周期。
+/// 匿名のままが続くなら倍々に広げ、hub 側が token を拒む状態でも再接続を打ち続けない。
+const ANONYMOUS_AUTH_RETRY: Duration = Duration::from_secs(60);
+const ANONYMOUS_AUTH_RETRY_MAX: Duration = Duration::from_secs(15 * 60);
+
+/// refresh_token が無い（未ログイン / 恒久失効）なら巻き直せないので `None`（再接続ループを起こさない）。
+fn anonymous_auth_retry_delay(
+    auth: HubAuthState,
+    has_refresh_token: bool,
+    streak: u32,
+) -> Option<Duration> {
+    if auth != HubAuthState::Anonymous || !has_refresh_token {
+        return None;
+    }
+    let factor = 1u32.checked_shl(streak).unwrap_or(u32::MAX);
+    Some(
+        ANONYMOUS_AUTH_RETRY
+            .checked_mul(factor)
+            .map_or(ANONYMOUS_AUTH_RETRY_MAX, |d| {
+                d.min(ANONYMOUS_AUTH_RETRY_MAX)
+            }),
+    )
+}
+
+fn hub_credential_has_refresh_token() -> bool {
+    crate::commands::auth::read_credentials_for(crate::commands::auth::DEFAULT_AUDIENCE)
+        .ok()
+        .flatten()
+        .is_some_and(|c| c.has_refresh_token())
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -224,10 +255,17 @@ async fn hub_credential() -> Option<Vec<u8>> {
         }
         // 失効 token を提示すると毎接続で拒否 → 降格の 2 手を踏むので、最初から匿名で繋ぐ。
         Ok(crate::commands::auth::CredentialState::ExpiredUnrecoverable) => {
-            tracing::warn!(
-                "hub credential が失効していて巻き直せません（refresh_token 不在 / refresh 失敗）— \
-                 匿名で接続します。`vp auth login` で再ログインしてください"
-            );
+            if hub_credential_has_refresh_token() {
+                tracing::warn!(
+                    "hub credential が失効していて今は巻き直せません（refresh の一時的な失敗）— \
+                     匿名で接続し、後で自動的に再試行します"
+                );
+            } else {
+                tracing::warn!(
+                    "hub credential が失効していて巻き直せません（refresh_token 不在 / 失効）— \
+                     匿名で接続します。`vp auth login` で再ログインしてください"
+                );
+            }
             None
         }
         Ok(crate::commands::auth::CredentialState::Absent) => None,
@@ -731,6 +769,8 @@ pub async fn run_hub_federation<F, Fut>(
     const DISCOVER_INTERVAL: Duration = Duration::from_secs(45);
     // QUIC が wedge して discover が返らなくても select loop（= Disconnected 検知）を塞がないための上限。
     const DISCOVER_TIMEOUT: Duration = Duration::from_secs(10);
+    // 匿名のまま繋がった連続回数。Credentialed に戻ったら 0 に戻す。
+    let mut anonymous_streak: u32 = 0;
 
     while !shutdown.is_cancelled() {
         let mut planned_reconnect = false;
@@ -766,11 +806,27 @@ pub async fn run_hub_federation<F, Fut>(
                 }
                 let mut events = client.subscribe_connection_events();
                 // refresh 点を connect 経路の 1 つに保つため、ここでは refresh せず失効 skew 前の再接続を促すだけ。
-                let proactive_deadline = proactive_reconnect_delay(
+                let expiry_deadline = proactive_reconnect_delay(
                     hub_credential_expires_at(),
                     unix_now(),
                     HUB_REFRESH_SKEW_SECS,
-                )
+                );
+                // 一時的な refresh 失敗で匿名に降格したら、ネット復帰後に張り直して Credentialed に戻る。
+                let anonymous_retry = anonymous_auth_retry_delay(
+                    client.auth_state(),
+                    hub_credential_has_refresh_token(),
+                    anonymous_streak,
+                );
+                anonymous_streak = if anonymous_retry.is_some() {
+                    anonymous_streak.saturating_add(1)
+                } else {
+                    0
+                };
+                let retrying_anonymous = anonymous_retry.is_some();
+                let proactive_deadline = match (expiry_deadline, anonymous_retry) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
                 .map(|d| tokio::time::Instant::now() + d);
                 let mut discover_tick = tokio::time::interval(DISCOVER_INTERVAL);
                 loop {
@@ -791,9 +847,15 @@ pub async fn run_hub_federation<F, Fut>(
                             }
                         }
                         _ = sleep_until_optional(proactive_deadline) => {
-                            tracing::info!(
-                                "chronista-hub credential 失効が近い — proactive に再接続して token を巻き直す"
-                            );
+                            if retrying_anonymous {
+                                tracing::info!(
+                                    "chronista-hub に匿名で接続中 — refresh_token があるので再接続して認証の復帰を試みる"
+                                );
+                            } else {
+                                tracing::info!(
+                                    "chronista-hub credential 失効が近い — proactive に再接続して token を巻き直す"
+                                );
+                            }
                             planned_reconnect = true;
                             break;
                         }
@@ -884,6 +946,39 @@ mod tests {
         assert_eq!(proactive_reconnect_delay(Some(now + skew), now, skew), None);
         assert_eq!(proactive_reconnect_delay(Some(now + 60), now, skew), None);
         assert_eq!(proactive_reconnect_delay(Some(now - 10), now, skew), None);
+    }
+
+    #[test]
+    fn anonymous_auth_retry_arms_only_when_refresh_can_restore_credentials() {
+        let base = ANONYMOUS_AUTH_RETRY;
+        assert_eq!(
+            anonymous_auth_retry_delay(HubAuthState::Anonymous, true, 0),
+            Some(base),
+            "一時的な refresh 失敗で匿名降格したら、ネット復帰を待って自動で張り直す"
+        );
+        assert_eq!(
+            anonymous_auth_retry_delay(HubAuthState::Anonymous, true, 1),
+            Some(base * 2),
+            "連続して匿名のままなら間隔を広げる"
+        );
+        assert_eq!(
+            anonymous_auth_retry_delay(HubAuthState::Anonymous, true, 64),
+            Some(ANONYMOUS_AUTH_RETRY_MAX),
+            "上限で頭打ち（桁あふれしない）"
+        );
+        assert_eq!(
+            anonymous_auth_retry_delay(HubAuthState::Anonymous, false, 0),
+            None,
+            "未ログイン / refresh_token なしの失効では再接続ループを起こさない"
+        );
+        assert_eq!(
+            anonymous_auth_retry_delay(HubAuthState::Credentialed, true, 0),
+            None
+        );
+        assert_eq!(
+            anonymous_auth_retry_delay(HubAuthState::Unknown, true, 0),
+            None
+        );
     }
 
     #[test]
