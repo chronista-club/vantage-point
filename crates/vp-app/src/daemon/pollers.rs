@@ -213,6 +213,7 @@ async fn collect_activity(
         }
         snap.hub = h.hub;
         snap.hub_nodes = h.hub_nodes;
+        snap.world_path = h.world_path;
         snap.hub_auth = h.hub_auth;
         snap.auth_targets = h.auth_targets;
         snap.update_available = h.update_available;

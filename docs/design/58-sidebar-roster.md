@@ -165,6 +165,9 @@ bikeboy-ladyland
 
 現 DaemonWidget の 11 行 ≈ 340px はこの 2 段（健康時 2〜3 行）に畳まれる。
 
+> 2026-12-09 更新（doc 87 §8.5）: devices は machine 帯を出て Lrail の下段（ユーザツール）の rail になった。machine 帯は
+> daemon 行と hub 行の**同じ層の 2 行**（hub は daemon の展開の中ではなく隣の行）。
+
 ---
 
 ## 5. 実装方針: 見た目が変わらない re-platform

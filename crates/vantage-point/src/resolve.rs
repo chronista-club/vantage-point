@@ -18,7 +18,20 @@ pub enum ResolvedTarget {
     },
 }
 
+pub const WORLD_REPO_NAME: &str = "world";
+
+pub fn world_dir() -> String {
+    Config::normalize_path(&vp_paths::vp_config_dir())
+}
+
+pub fn is_world_dir(path: &str) -> bool {
+    Config::normalize_path(std::path::Path::new(path)) == world_dir()
+}
+
 pub fn resolve_target(target: Option<&str>, config: &Config) -> Result<ResolvedTarget> {
+    if target == Some(WORLD_REPO_NAME) {
+        return Ok(ResolvedTarget::Cwd { path: world_dir() });
+    }
     match target {
         None => resolve_from_cwd(config),
         Some(s) => {
@@ -135,6 +148,9 @@ fn resolve_by_name(name: &str, config: &Config) -> Result<ResolvedTarget> {
 }
 
 pub fn repo_name_from_path(repo_dir: &str, config: &Config) -> String {
+    if is_world_dir(repo_dir) {
+        return WORLD_REPO_NAME.to_string();
+    }
     for repo in &config.repos {
         let normalized = Config::normalize_path(std::path::Path::new(&repo.path));
         if normalized == repo_dir {
@@ -151,6 +167,9 @@ pub fn repo_name_from_path(repo_dir: &str, config: &Config) -> String {
 
 // basename が同じ別 repo を名乗らないよう、登録の無い path は fallback せず失敗させる。
 pub(crate) fn match_repo_name_for_path(normalized_path: &str, config: &Config) -> Option<String> {
+    if is_world_dir(normalized_path) {
+        return Some(WORLD_REPO_NAME.to_string());
+    }
     if let Some(idx) = config.find_repo_index(normalized_path) {
         return Some(config.repos[idx].name.clone());
     }
@@ -169,6 +188,25 @@ pub(crate) fn match_repo_name_for_path(normalized_path: &str, config: &Config) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn world_config_path_has_stable_identity() {
+        let path = Config::normalize_path(&vp_paths::vp_config_dir());
+        let config = cfg_with(&[("wrong-name", &path)]);
+        assert_eq!(repo_name_from_path(&path, &config), "world");
+        assert_eq!(
+            match_repo_name_for_path(&path, &config).as_deref(),
+            Some("world")
+        );
+    }
+
+    #[test]
+    fn world_lane_cli_resolves_without_repo_registration() {
+        let path = Config::normalize_path(&vp_paths::vp_config_dir());
+        let actual =
+            crate::commands::lane_ctl::repo_path_for_lane("world/lane/lead", &cfg_with(&[]));
+        assert_eq!(actual.ok().as_deref(), Some(path.as_str()));
+    }
 
     fn cfg_with(repos: &[(&str, &str)]) -> Config {
         use crate::config::RepoConfig;

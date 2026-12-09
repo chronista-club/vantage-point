@@ -3,7 +3,7 @@
 > **改訂 (2026-05-21)**: 旧 msgbox 実装は 2026-05 の wiremsg 再設計 (R1〜R6、 PR #406〜#420) で全廃された。
 > 本 doc の **address syntax (`<actor>@<location>`) は wiremsg がそのまま継承**しており現行有効。
 > ただし CLI は `vp msg` → **`vp wire`** に、 MCP tool は `msg_send` / `msg_recv` → **`wire_send` / `wire_recv` / `wire_thread`** に置き換わった。 本 doc の CLI / MCP example は現行の wiremsg 系コマンドに更新済。
-> Ruby DSL / mDNS の example は将来計画。 **hub 経由の federation (cross-PC) は既に実装済** — `vp wire discover --daemon` / `vp wire send --daemon` の現行挙動と direct→relay 配送は [`messaging.md`](./messaging.md) §3 を参照 (本 doc の address 文法はその上で有効)。
+> Ruby DSL / mDNS の example は将来計画。 **hub 経由の federation (cross-PC) は既に実装済** — `vp wire discover --node` / `vp wire send --node` の現行挙動と direct→relay 配送は [`messaging.md`](./messaging.md) §3 を参照 (本 doc の address 文法はその上で有効)。
 
 > **Status**: address syntax は現行有効 (wiremsg が継承)。 旧称 "Msgbox address v3.1" (VP-144 Epic、 Phase 0 SDG)。
 > **Spec**: [docs/spec/wire-address-v3.md](../spec/wire-address-v3.md) (Why + What)
@@ -409,3 +409,9 @@ A. **見えない** (Phase 4+)。 payload は receiver pubkey で NaCl `crypto_b
 - **Design**: [docs/design/14-wire-address-v3.md](../design/14-wire-address-v3.md)
 - **Linear Epic**: `VP-144`
 - **Phase sub-issues**: `VP-145` `VP-146` `VP-147` `VP-148`
+
+## World / Daemon の代表アドレス
+
+`agent@world` は各マシンの組み込み World Agent。`agent@daemon`、`daemon/lead`、`daemon/lane/lead` と旧 root 名は同じ代表 inbox の別名となる。`daemon/worker` 等の sub 名は別名化しない。
+
+別マシンへは `vp wire send --node <peer-handle> --to agent@world --body '依頼内容'` を使う。`--to agent@daemon` でも同じ World に届く。FQDN 付きの `agent@<fqdn>/daemon/lane/lead` は host を維持した `agent@<fqdn>/world` に正規化する。詳しい操作は [messaging](messaging.md) の World Agent 節を参照。

@@ -83,7 +83,8 @@ impl SelfLane {
             };
         }
         if let Some(repo_name) = env_repo.map(str::trim).filter(|s| !s.is_empty())
-            && let Some(p) = config.repos.iter().find(|p| p.name == repo_name)
+            && (repo_name == crate::resolve::WORLD_REPO_NAME
+                || config.repos.iter().any(|p| p.name == repo_name))
         {
             let lane = env_lane
                 .map(str::trim)
@@ -95,12 +96,12 @@ impl SelfLane {
                 return SelfLane {
                     lane_name: crate::repo::lane::ROOT_LANE_NAME.to_string(),
                     sub_parent: None,
-                    root_repo: Some(p.name.clone()),
+                    root_repo: Some(repo_name.to_string()),
                 };
             } else {
                 return SelfLane {
                     lane_name: lane.to_string(),
-                    sub_parent: Some(p.name.clone()),
+                    sub_parent: Some(repo_name.to_string()),
                     root_repo: None,
                 };
             }
@@ -528,6 +529,9 @@ fn target_repo_path(self_lane: &SelfLane, config: &crate::config::Config) -> Opt
         .sub_parent
         .as_ref()
         .or(self_lane.root_repo.as_ref())?;
+    if repo_name == crate::resolve::WORLD_REPO_NAME {
+        return Some(crate::resolve::world_dir());
+    }
     config
         .repos
         .iter()
@@ -816,6 +820,24 @@ mod tests {
             root_repo: None,
         };
         assert_eq!(sub_parent_path(&unknown, &cfg), None);
+    }
+
+    #[test]
+    fn world_mcp_identity_uses_builtin_path_even_from_plugin_cwd() {
+        let config = crate::config::Config::default();
+        let lane = SelfLane::detect_from(
+            std::path::Path::new("/tmp/engine-plugin"),
+            &config,
+            Some("world"),
+            Some("lead"),
+        );
+        assert_eq!(lane.from_address().ok().as_deref(), Some("agent@world"));
+        assert_eq!(
+            target_repo_path(&lane, &config).as_deref(),
+            Some(crate::resolve::world_dir().as_str())
+        );
+        let by_cwd = SelfLane::detect_from(&vp_paths::vp_config_dir(), &config, None, None);
+        assert_eq!(by_cwd.from_address().ok().as_deref(), Some("agent@world"));
     }
 
     #[test]

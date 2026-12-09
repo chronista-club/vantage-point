@@ -93,8 +93,10 @@ beforeAll(async () => {
 	bundle = result.outputFiles[0].text;
 });
 
+// 上段（Agents 群）に 1 本足す形 — Phase 2 の World と同じ位置。order は段をまたいだ通し番号なので、
+// 上段の行は下段（actions = 1 以降）より小さい番号を持つ（doc 87 §8.5）。
 function EXTRA_RAIL_SPEC() {
-	return { id: "gallery", route: "/gallery", order: 1.5, label: "Gallery", anchor: "top" } as const;
+	return { id: "gallery", route: "/gallery", order: 0.5, label: "Gallery", anchor: "top" } as const;
 }
 
 function fixture(html: string): Probe {

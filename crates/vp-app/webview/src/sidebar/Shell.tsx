@@ -21,6 +21,7 @@ import { SettingsPanel, SettingsPeek, SETTINGS_PANEL_CSS } from "./SettingsPanel
 import { LanePicker, LANE_PICKER_CSS } from "./LanePicker";
 import { CommandPalette, COMMAND_PALETTE_CSS } from "./CommandPalette";
 import { isRunningProcess } from "./classify";
+import { LaneRow, SessionRow } from "./LaneRow";
 import { RepoAccordion } from "./RepoAccordion";
 import { MachineStrip } from "./DaemonWidget";
 import { ACTIVITY_POINT_CSS } from "./ResponsePoint";
@@ -28,6 +29,7 @@ import { BucketList, ACTIONS_CSS } from "./actions-panel/BucketList";
 import type { RepoPaneState } from "../generated/RepoPaneState";
 import type { RailDef } from "@chronista-club/creo-ui/shells";
 import { ShellRail, SHELL_RAIL_CSS } from "./ShellRail";
+import { gearBadge, type DeviceSnapshot } from "../../devices";
 import { SHELL_RAILS, type ShellRailId } from "./route";
 import { clickRail, currentRail, currentRoute, showRail, useRouteSync } from "./route-store";
 
@@ -155,6 +157,55 @@ export function Shell() {
 	);
 }
 
+function repoLanes() {
+	return sidebar.processes.flatMap(p => sidebar.lanes_by_repo[p.path] ?? []);
+}
+
+function worldLanes() {
+	const path = sidebar.activity.world_path;
+	return path ? sidebar.lanes_by_repo[path] ?? [] : [];
+}
+
+function WorldRailIcon() {
+	const needsYou = () => requestingLaneCount(worldLanes()) > 0 ||
+		worldLanes().some(l => sidebar.awaiting_input[laneAddressKey(l)]);
+	return (
+		<>
+			<CreoIcon name="ph:globe-hemisphere-west" size={16} />
+			<Show when={needsYou()}><span class="vp-rail-flag" aria-hidden="true" /></Show>
+		</>
+	);
+}
+
+function WorldPeek() {
+	return (
+		<>
+			<header class="vp-sidebar-header">
+				<span class="vp-sidebar-title"><CreoIcon name="ph:globe-hemisphere-west" size={12} /> WORLD</span>
+			</header>
+			<div class="vp-sidebar-list">
+				<Show when={worldLanes().length} fallback={<div class="vp-hub-empty">World の接続を待っています</div>}>
+					<For each={worldLanes()}>{lane => <>
+						<LaneRow lane={lane} repoPath={sidebar.activity.world_path!} projectName="World" />
+						<For each={lane.sessions?.sessions.filter(s => s.key !== lane.sessions?.root) ?? []}>{session =>
+							<SessionRow lane={lane} repoPath={sidebar.activity.world_path!} session={session} />
+						}</For>
+					</>}</For>
+				</Show>
+				<div class="vp-sidebar-section-title">Connected Worlds</div>
+				<div class="vp-hub-nodes">
+					<Show when={sidebar.activity.hub_nodes.length} fallback={<div class="vp-hub-empty">接続先はありません</div>}>
+						<For each={sidebar.activity.hub_nodes}>{peer => <div class="vp-hub-daemon">
+							<span class={["vp-hub-daemon-dot", { offline: !peer.connected }]} title={peer.connected ? "online" : "offline"} />
+							<span class="k">{peer.handle}</span>
+						</div>}</For>
+					</Show>
+				</div>
+			</div>
+		</>
+	);
+}
+
 function LanesPeek() {
 	const ordered = createMemo(() =>
 		resolveRepoOrder(sidebar.processes, sidebar.currents_order),
@@ -163,8 +214,8 @@ function LanesPeek() {
 		<>
 			<header class="vp-sidebar-header">
 				<span class="vp-sidebar-title"><CreoIcon name="ph:tree-structure" size={12} /> CURRENTs</span>
-				<Show when={requestingLaneCount(Object.values(sidebar.lanes_by_repo).flat()) > 0}>
-					<span class="vp-sidebar-requests" role="status">◆ 要求中 {requestingLaneCount(Object.values(sidebar.lanes_by_repo).flat())}</span>
+				<Show when={requestingLaneCount(repoLanes()) > 0}>
+					<span class="vp-sidebar-requests" role="status">◆ 要求中 {requestingLaneCount(repoLanes())}</span>
 				</Show>
 				<button
 					class="vp-sidebar-add"
@@ -215,7 +266,7 @@ function ActionsPeek() {
 
 function LanesRailIcon() {
 	const needsYou = () => {
-		const lanes = Object.values(sidebar.lanes_by_repo).flat();
+		const lanes = repoLanes();
 		return (
 			requestingLaneCount(lanes) > 0 ||
 			lanes.some((l) => sidebar.awaiting_input[laneAddressKey(l)])
@@ -231,9 +282,76 @@ function LanesRailIcon() {
 	);
 }
 
+type GearState = "held" | "present" | "absent";
+
+function gearState(g: DeviceSnapshot): GearState {
+	if (g.held) return "held";
+	return g.present ? "present" : "absent";
+}
+
+const GEAR_STATE_TITLE: Record<GearState, string> = {
+	held: "VP で使用中",
+	present: "lnx に接続中（VP では未使用）",
+	absent: "未接続（既知の機材）",
+};
+
+/** Devices pane（main area の #device-list）の該当 Gear 行へ寄せる。同じ document（単一 WebView）にある。 */
+function revealGear(gearId: string): void {
+	Array.from(document.querySelectorAll<HTMLElement>("#device-list [data-midi-row]"))
+		.find((el) => el.dataset.midiRow === gearId)
+		?.scrollIntoView?.({ block: "nearest" });
+}
+
+/** Devices rail の peek — 設定の索引と同じリズムの静かな一覧。操作（使用の切替）は Devices pane 側に置く。 */
+function DevicesPeek() {
+	const gears = () => sidebar.devices ?? [];
+	return (
+		<>
+			<header class="vp-sidebar-header">
+				<span class="vp-sidebar-title"><CreoIcon name="ph:magnet" size={12} /> Devices</span>
+				<Show when={gearBadge(gears())}>
+					{(badge) => (
+						<span
+							class="vp-gear-count"
+							title={`VP で使用中 ${badge().held} 台（lnx に接続中の ${badge().present} 台のうち）`}
+						>
+							{badge().held}/{badge().present}
+						</span>
+					)}
+				</Show>
+			</header>
+			<div class="vp-sidebar-list vp-gear-list">
+				<Show
+					when={gears().length > 0}
+					fallback={<div class="vp-sidebar-empty">機材はまだ見つかっていません</div>}
+				>
+					<For each={gears()}>
+						{(g) => (
+							<button
+								type="button"
+								class="vp-gear-row"
+								data-gear={g.gear_id}
+								data-gear-state={gearState(g)}
+								title={`${g.name} — ${GEAR_STATE_TITLE[gearState(g)]}`}
+								onClick={() => revealGear(g.gear_id)}
+							>
+								<span class="vp-gear-dot" aria-hidden="true" />
+								<span class="vp-gear-name">{g.name}</span>
+								<span class="vp-gear-state">{gearState(g)}</span>
+							</button>
+						)}
+					</For>
+				</Show>
+			</div>
+		</>
+	);
+}
+
 const RAIL_VIEW: Record<ShellRailId, { icon: Component; peek: Component }> = {
 	lanes: { icon: LanesRailIcon, peek: LanesPeek },
+	world: { icon: WorldRailIcon, peek: WorldPeek },
 	actions: { icon: () => <CreoIcon name="ph:tray" size={16} />, peek: ActionsPeek },
+	devices: { icon: () => <CreoIcon name="ph:magnet" size={16} />, peek: DevicesPeek },
 	settings: { icon: () => <CreoIcon name="ph:gear-six" size={16} />, peek: SettingsPeek },
 };
 
@@ -400,7 +518,7 @@ html,body{margin:0;height:100%;overflow:hidden;}
 /* 右端の縦境界線は ShellRail.tsx の peek（[data-expanded="true"]）側で 1px border-right 描画する（slim 時の二重線防止）。 */
 .vp-sidebar-shell{position:relative;display:flex;flex-direction:column;height:100%;}
 /* 横線ゼロ方針 (mako 019f50fe): 画面に残ってよい横線は session tap だけ。
-   header 下線 / Daemon・Devices 上線 / detail 破線は全削除、 区切りは spacing で。 */
+   header 下線 / Daemon・Hub 上線 / detail 破線は全削除、 区切りは spacing で。 */
 .vp-sidebar-header{flex:0 0 auto;display:flex;align-items:center;gap:6px;
   padding:12px 12px 8px;font-size:var(--sb-text-micro,10px);letter-spacing:.14em;
   text-transform:uppercase;font-weight:var(--typography-weight-semibold,600);
@@ -717,7 +835,11 @@ html,body{margin:0;height:100%;overflow:hidden;}
 
 /* Daemon widget (sidebar 最下部) — Light Grid foot: mono 面、 muted、 dot は cyan-dim。
    地の一部なので発光させない (online の緑 dot 廃止)。 offline だけ僅かに magenta。 */
-.vp-daemon{flex:0 0 auto;background:transparent;padding-top:4px;}
+/* 足元の計器盤 = daemon 行と hub 行の兄弟 2 行（doc 87 §8.5）。行の間は線で区切らず、同じ mono micro の
+   リズムで並べる（横線ゼロ）。2 行になった分、1 行の上下の余白は 8px → 6px に詰める。 */
+.vp-machine-strip{flex:0 0 auto;padding:4px 0 2px;}
+.vp-daemon{flex:0 0 auto;background:transparent;}
+.vp-machine-strip .vp-daemon-summary{padding-top:6px;padding-bottom:6px;}
 .vp-daemon-summary{list-style:none;display:flex;align-items:center;gap:8px;
   padding:8px var(--spacing-sm,10px);cursor:pointer;
   font-family:var(--vp-font-mono),var(--typography-family-mono);
@@ -727,6 +849,9 @@ html,body{margin:0;height:100%;overflow:hidden;}
 .vp-daemon-dot{width:6px;height:6px;border-radius:50%;flex:0 0 auto;
   background:var(--lg-cyan-dim,#1C6C7C);}
 .vp-daemon-dot.offline{background:color-mix(in srgb,var(--sb-conn-hitl,#FF4A2D),transparent 40%);}
+/* hub 行の dot: 接続待ちは mute（pulse しない — 光らせない）、未設定 / daemon 不在は中空で沈める。 */
+.vp-daemon-dot.pending{background:var(--lg-mute,#5C7A85);}
+.vp-daemon-dot.unset{background:transparent;box-sizing:border-box;border:1px solid var(--lg-mute-2,#38525b);}
 /* L1 lifecycle: repo 行の repo presence dot。 Light Grid では repo = 地なので発光させない
    (「発光ドット無し」)。 semantics は残しつつ muted 表現に落とす: connected = mute-2 定常、
    connecting = mute pulse、 disconnected = magenta 60% (要注意だけが僅かに彩度を持つ)、
@@ -747,11 +872,15 @@ html,body{margin:0;height:100%;overflow:hidden;}
 .vp-daemon-stat .k{color:var(--lg-mute-2,#38525b);}
 .vp-daemon-stat .v{color:var(--lg-mute,#5C7A85);font-weight:500;
   font-variant-numeric:tabular-nums;}
-/* Hub available nodes — Hub 行直下に常時リスト表示。地の一部なので発光なし、muted mono。
-   左 11px + dot(5px) + gap(8px) = handle が 24px（Hub 行 label の直下）に揃い、dot は Hub 行の
-   dot 列に載る。per-daemon dot = hub v0.6.0 の connected liveness（presence dot と同じ muted 語彙:
+/* Hub available nodes — hub 行を開いた中身。地の一部なので発光なし、muted mono。per-daemon dot = hub v0.6.0 の connected liveness（presence dot と同じ muted 語彙:
    connected = mute-2 定常 / offline = magenta 60% — registry に居るが relay 不達の stale）。 */
-.vp-hub-nodes{padding:0 var(--spacing-sm,10px) 4px 11px;}
+/* hub 行の 1 行: 「hub」は daemon 行の「daemon」と同じ見出しの語、続くサマリ（相手 / 未ログイン / 切断）は右の余白まで。 */
+.vp-hub-label{flex:0 0 auto;}
+/* 開いた中身 — node 一覧の dot は summary の dot の列に載る（detail の左 8px + 3px = summary の 10px + 1px 中心合わせ）。 */
+.vp-hub-nodes{padding:0 0 4px 3px;}
+.vp-hub-empty{padding:1px 0 4px 3px;font-size:var(--sb-text-meta,11px);
+  font-family:var(--vp-font-mono),var(--typography-family-mono);color:var(--lg-mute-2,#38525b);}
+.vp-hub-auth{display:flex;justify-content:flex-end;padding-top:2px;}
 .vp-hub-daemon{display:flex;align-items:center;gap:8px;
   font-size:var(--sb-text-meta,11px);font-family:var(--vp-font-mono),var(--typography-family-mono);
   padding:1px 0;}
@@ -762,7 +891,7 @@ html,body{margin:0;height:100%;overflow:hidden;}
   white-space:nowrap;}
 .vp-hub-daemon .v{color:var(--lg-mute-2,#38525b);flex:0 0 auto;
   font-variant-numeric:tabular-nums;}
-/* Hub 行右端の Login / Logout ボタン。地の muted 語彙のまま置き、hover でだけ持ち上げる
+/* hub 行を開いた中身の Login / Logout ボタン（Creo ID 行・usage の「更新」とも共有）。地の muted 語彙のまま置き、hover でだけ持ち上げる
    (頻度の低い操作なので常時アクセントは付けない)。 */
 .vp-hub-auth-btn{flex:0 0 auto;padding:1px 8px;border-radius:4px;cursor:pointer;
   font-size:var(--sb-text-meta,11px);font-family:var(--vp-font-mono),var(--typography-family-mono);
@@ -788,21 +917,30 @@ html,body{margin:0;height:100%;overflow:hidden;}
 .vp-daemon-update-ver{flex:0 0 auto;color:var(--lg-mute,#5C7A85);
   font-variant-numeric:tabular-nums;}
 
-/* Devices 🧲 — machine scope の Devices セクション (agent row + device count badge) */
-.vp-devices{flex:0 0 auto;padding-bottom:4px;}
-.vp-agent-row{position:relative;display:flex;align-items:center;gap:6px;
-  padding:5px var(--spacing-sm,10px);cursor:pointer;font-size:var(--sb-text-hint,12px);
-  color:var(--lg-mute,#5C7A85);}
-.vp-agent-row:hover{background:var(--lg-veil-2);}
-.vp-agent-row.active{background:color-mix(in srgb,var(--sb-conn-auto,#FFF76B),transparent 94%);
-  color:var(--sb-conn-auto,#FFF76B);}
+/* LaneRow の engine icon（行頭）。旧 Devices 行（machine 帯）と共有していた class の残り。 */
 .vp-agent-icon{display:flex;align-items:center;flex:0 0 auto;}
-.vp-agent-title{flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;
-  white-space:nowrap;}
-.vp-agent-badge{flex:0 0 auto;font-size:var(--sb-text-micro,10px);padding:1px 6px;border-radius:8px;
-  background:var(--lg-veil-3);color:var(--lg-mute,#5C7A85);
-  font-family:var(--vp-font-mono),var(--typography-family-mono);
-  font-variant-numeric:tabular-nums;}
+
+/* Devices rail の peek — 設定の索引と同じ静かなリズム。dot は地の muted 語彙（光らせない — 光 = 注意は
+   needs-you の専有）: held = cyan-dim のベタ、present = 中空、absent = mute-2 で沈める。状態文字は mono micro。 */
+.vp-gear-count{margin-left:auto;font-family:var(--vp-font-mono),var(--typography-family-mono);
+  font-size:var(--sb-text-micro,10px);letter-spacing:.02em;text-transform:none;
+  color:var(--lg-mute,#5C7A85);font-variant-numeric:tabular-nums;}
+.vp-gear-list{padding:0 8px 10px;}
+.vp-gear-row{display:flex;align-items:center;gap:8px;width:100%;box-sizing:border-box;
+  padding:6px 8px;border:none;border-radius:8px;background:transparent;cursor:pointer;
+  font:inherit;font-size:var(--sb-text-hint,12px);text-align:left;
+  color:color-mix(in srgb,var(--lg-hot,#EAFBFF),transparent 18%);transition:background .1s ease;}
+.vp-gear-row:hover{background:var(--lg-veil-2);}
+.vp-gear-row:focus-visible{outline:1px solid var(--sb-selection-border);outline-offset:-1px;}
+.vp-gear-dot{width:6px;height:6px;border-radius:50%;flex:0 0 auto;box-sizing:border-box;
+  border:1px solid var(--lg-cyan-dim,#1C6C7C);}
+.vp-gear-row[data-gear-state="held"] .vp-gear-dot{background:var(--lg-cyan-dim,#1C6C7C);}
+.vp-gear-row[data-gear-state="absent"] .vp-gear-dot{border-color:var(--lg-mute-2,#38525b);}
+.vp-gear-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.vp-gear-row[data-gear-state="absent"] .vp-gear-name{color:var(--lg-mute,#5C7A85);}
+.vp-gear-state{flex:0 0 auto;font-family:var(--vp-font-mono),var(--typography-family-mono);
+  font-size:var(--sb-text-micro,10px);letter-spacing:.04em;text-transform:uppercase;
+  color:var(--lg-mute-2,#38525b);}
 
 /* Lane 行 右クリック context menu (VP-204 PR-1、 singleton popup) */
 .vp-ctx-backdrop{position:fixed;inset:0;z-index:9998;}

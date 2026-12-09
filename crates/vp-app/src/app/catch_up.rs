@@ -55,7 +55,12 @@ pub(super) fn webview_ready(ui: &mut UiState, boot: &Boot) {
     if let Some(addr) = ui.sidebar_state.active_lane_address.clone() {
         let is_chat = lane_is_chat(&ui.sidebar_state, &addr);
         push_main::show_lane(&boot.webview, Some(&addr), is_chat);
-        // setActivePane も起動 race で落ちるが、JS 側の active lane を埋める唯一の経路。冪等なので毎回再発行する。
+    }
+    // setActivePane も起動 race で落ちるが、JS 側の active lane を埋める唯一の経路。冪等なので毎回再発行する。
+    // ⚠️ Devices 中（active lane = None）も撃つ — 撃たないと reload 後に sidebar は /devices に揃うのに Main Canvas は
+    // 既定の lane-focus のまま残り、Rust も「既に Devices」で devices:select を捨てるので戻せない。
+    // 何も選んでいない時は撃たない（既定の lane-focus の「Lane が選択されていません」を empty に替えない）。
+    if replays_active_view(&ui.sidebar_state) {
         push_active_view(&boot.webview, &ui.sidebar_state);
     }
     push_main::render_devices(&boot.webview, &ui.sidebar_state.devices);
@@ -71,5 +76,30 @@ pub(super) fn webview_ready(ui: &mut UiState, boot: &Boot) {
         for message in boards.values() {
             push_main::board_message(&boot.webview, message.clone());
         }
+    }
+}
+
+/// WebviewReady で setActivePane を撃ち直すか。lane か Devices を選んでいる時だけ。
+fn replays_active_view(state: &crate::pane::SidebarState) -> bool {
+    state.active_lane_address.is_some() || state.devices_active
+}
+
+#[cfg(test)]
+mod tests {
+    use super::replays_active_view;
+    use crate::pane::SidebarState;
+
+    #[test]
+    fn reload_replays_the_devices_pane_too() {
+        assert!(!replays_active_view(&SidebarState::default()));
+        assert!(replays_active_view(&SidebarState {
+            active_lane_address: Some("vp/lane/lead".into()),
+            ..Default::default()
+        }));
+        // Devices 中は active lane が None。撃たないと reload 後の Main Canvas が lane-focus に残る。
+        assert!(replays_active_view(&SidebarState {
+            devices_active: true,
+            ..Default::default()
+        }));
     }
 }

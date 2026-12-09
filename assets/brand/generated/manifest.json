@@ -4,13 +4,13 @@
   "source": "assets/brand/source.svg",
   "sourceSha256": "b5c3938a3d599e3a86d85fe39139a0839fdf17c0e6a16bf5e93d5aabe3ffc04e",
   "design": "docs/design/74-brand-identity.md",
-  "renderer": "0.48.1",
+  "renderer": "0.51.0",
   "files": {
     "mark.svg": "708ff719b7a6d76132b62ac5b2d5358fde829b7c02bf86a0b3e66179b2c3f456",
     "app-icon.svg": "bd03fd88e4a66eb5ca47767b218e21108deccf2a923221a449297f4343513cbe",
-    "app-icon.png": "5cd70f662f4598e91e64a263cccceb608e3c165d243d548e27c767aaa72a1a44",
-    "favicon.png": "03a6ec3c68a78759dcc7db12dc43c1732cacff6e42eb215b810742186b745881",
-    "apple-touch-icon.png": "758c7aedade0564c1d46ea3b8ed1fcba5c3b8a53629f45d030cec8dfb651b365",
+    "app-icon.png": "58316317fda4e1c9986ee86e8e750ab2d4277ddf754a6e50548953f2b6d7592a",
+    "favicon.png": "83ce0be56e4ab9eba3c902ec74b3e57822dd6772f7c1420a135d0172736ad32a",
+    "apple-touch-icon.png": "b83705032f6393e7ab55e101af58ba11ed163c739d3eeaf09d633f920f7aea48",
     "PHOSPHOR-LICENSE.txt": "b5b1f1da112d18ea2147decfd48ddc1bf2b5aeb6c265381579340e95b15a2bb2"
   }
 }

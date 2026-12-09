@@ -5,7 +5,7 @@ import { solidTestPlugin as solidPlugin, callDom, flushDom, evalDom, clickDom, d
 import { Window, type HTMLElement, type HTMLInputElement } from 'happy-dom'
 import { fileURLToPath } from 'node:url'
 
-type Probe = Window & { SETTINGS_ITEMS: { id: string; label: string }[]; sent: unknown[]; vpSettings: { open(): void; handleResult(s: unknown): void; handleUpdateCheckResult(s: unknown): void }; selectLane(lane: string): void; selectDevices(): void; dispose(): void }
+type Probe = Window & { SETTINGS_ITEMS: { id: string; label: string }[]; sent: unknown[]; vpSettings: { open(): void; handleResult(s: unknown): void; handleUpdateCheckResult(s: unknown): void }; selectLane(lane: string): void; selectDevices(): void; route(): string; dispose(): void }
 let bundle: string
 const windows: Window[] = []
 beforeAll(async () => {
@@ -16,7 +16,8 @@ beforeAll(async () => {
         import { createComponent } from 'solid-js';
         import { SettingsPanel, SETTINGS_ITEMS, SETTINGS_PANEL_CSS } from './src/sidebar/SettingsPanel';
         import { applySidebarState, emptyState } from './src/sidebar/store';
-        import { useRouteSync } from './src/sidebar/route-store';
+        import { useRouteSync, currentRoute } from './src/sidebar/route-store';
+        window.route = currentRoute;
         window.SETTINGS_ITEMS = SETTINGS_ITEMS;
         window.sent = [];
         window.ipc = { postMessage: m => window.sent.push(JSON.parse(m)) };
@@ -121,6 +122,16 @@ describe('settings in the main area', () => {
     callDom(win, () => win.vpSettings.open())
     dispatchDom(win.document, new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
     expect(win.document.querySelector('.vp-settings-panel')).toBeNull()
+  })
+  it('opened over Devices, closing settings returns to Devices (the main area still shows the Devices pane)', () => {
+    const win = fixture()
+    callDom(win, () => win.selectDevices())
+    expect(win.route()).toBe('/devices')
+    callDom(win, () => win.vpSettings.open())
+    expect(win.document.querySelector('.vp-settings-panel')).not.toBeNull()
+    dispatchDom(win.document, new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    expect(win.document.querySelector('.vp-settings-panel')).toBeNull()
+    expect(win.route()).toBe('/devices')
   })
   it('is one flat list: label + control per row, no section headings and no hints (mako 2026-11-07「ミニマムにしよう」)', () => {
     const win = fixture()

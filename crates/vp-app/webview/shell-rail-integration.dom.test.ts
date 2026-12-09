@@ -13,6 +13,9 @@ type Probe = Window & {
 	selectLane(addr: string): void;
 	setAwaiting(addr: string): void;
 	setProcesses(procs: { path: string; name: string; state?: string; expanded: boolean }[]): void;
+	push(patch: Record<string, unknown>): void;
+	selectDevices(): void;
+	emitDevicesClose(): void;
 	SHELL_RAILS: { id: string; label: string; order: number; anchor: string }[];
 };
 
@@ -29,7 +32,9 @@ beforeAll(async () => {
         import { applySidebarState, emptyState } from './src/sidebar/store';
         import { runCaptureMode, runNewSub } from './src/sidebar/actions/handlers';
         import { SHELL_RAILS } from './src/sidebar/route';
+        import { emitDevicesClose } from './devices-bridge';
         window.SHELL_RAILS = SHELL_RAILS;
+        window.emitDevicesClose = emitDevicesClose;
         window.runCaptureMode = runCaptureMode;
         window.runNewSub = runNewSub;
         window.sent = [];
@@ -47,6 +52,9 @@ beforeAll(async () => {
         window.selectLane = addr => applySidebarState(base(addr, null));
         window.setAwaiting = addr => applySidebarState(base('vp/lane/lead', addr));
         window.setProcesses = procs => applySidebarState({ ...base('vp/lane/lead', null), processes: procs });
+        window.push = patch => applySidebarState({ ...base('vp/lane/lead', null), ...patch });
+        // Rust の devices:select は active lane を消して devices_active を立てる（sidebar_ipc.rs）。
+        window.selectDevices = () => window.push({ active_lane_address: null, devices_active: true });
         window.selectLane('vp/lane/lead');
         render(() => createComponent(Shell, {}), document.getElementById('sidebar-root'));
       `,
@@ -141,6 +149,8 @@ describe("開発 Scene — Lanes / Actions", () => {
 		expect(strip).not.toBeNull();
 		click(win, "actions");
 		expect(q(win, "[data-expanded] > .vp-machine-strip")).toBe(strip);
+		// Devices は Lrail の下段へ移った — 足元の計器盤には入口を残さない。
+		expect(q(win, ".vp-machine-strip .vp-agent-row")).toBeNull();
 	});
 
 	it("旧 sidebar 下部の ⚙ 行は無い（rail の歯車が入口）", () => {
@@ -205,6 +215,183 @@ describe("設定 Scene（doc 87 §3）", () => {
 		expect(q(win, ".vp-settings-panel")).toBeNull();
 		expect(current(win)).toBe("lanes");
 		expect(q(win, "#app-shell")!.dataset.route).toBe("/lanes/vp/lane/other");
+	});
+});
+
+describe("Devices rail（下段 = ユーザツール）", () => {
+	const ipc = (win: Probe, t: string) => win.sent.filter((m) => m.t === t);
+	const route = (win: Probe) => q(win, "#app-shell")!.dataset.route;
+	const LEAD = { t: "lane:select", path: "/vp", address: "vp/lane/lead" };
+
+	it("上段は Lanes → World、下段は Actions → Devices → 設定 の順", () => {
+		const win = fixture();
+		const ids = (sel: string) =>
+			Array.from(win.document.querySelectorAll(sel)).map((b) => b.getAttribute("data-rail"));
+		expect(ids('nav[aria-label="Rail"] .anchor-top button[data-rail]')).toEqual(["lanes", "world"]);
+		expect(ids('nav[aria-label="Rail"] .anchor-bottom button[data-rail]')).toEqual([
+			"actions",
+			"devices",
+			"settings",
+		]);
+	});
+
+	it("Devices を押すと /devices、devices:select を 1 回送り、peek に機材の索引", () => {
+		const win = fixture();
+		click(win, "devices");
+		expect(current(win)).toBe("devices");
+		expect(route(win)).toBe("/devices");
+		expect(shown(win)).toEqual(["devices"]);
+		expect(ipc(win, "devices:select")).toHaveLength(1);
+		expect(q(win, '[data-peek="devices"] .vp-sidebar-header')).not.toBeNull();
+	});
+
+	it("Devices 中にもう一度押すと peek の開閉だけ（devices:select を重ねない）", () => {
+		const win = fixture();
+		click(win, "devices");
+		callDom(win, () => win.selectDevices());
+		win.sent.length = 0;
+		click(win, "devices");
+		expect(q(win, "#sidebar-root")!.classList.contains("slim")).toBe(true);
+		expect(route(win)).toBe("/devices");
+		click(win, "devices");
+		expect(q(win, "#sidebar-root")!.classList.contains("slim")).toBe(false);
+		expect(win.sent).toEqual([]);
+	});
+
+	it("⚠️ 外部（初期 state 等）から devices_active が来ても /devices に揃う", () => {
+		const win = fixture();
+		callDom(win, () => win.selectDevices());
+		expect(current(win)).toBe("devices");
+		expect(route(win)).toBe("/devices");
+		expect(ipc(win, "devices:select")).toHaveLength(0);
+	});
+
+	it("導線 A: Devices 中に Lanes を押すと、戻る lane へ lane:select を送り route も lane へ", () => {
+		const win = fixture();
+		click(win, "devices");
+		callDom(win, () => win.selectDevices());
+		win.sent.length = 0;
+		click(win, "lanes");
+		expect(win.sent).toContainEqual(LEAD);
+		expect(route(win)).toBe("/lanes/vp/lane/lead");
+		// Rust の返り（devices_active が解け、lane が active に戻る）でも route は動かない。
+		callDom(win, () => win.selectLane("vp/lane/lead"));
+		expect(route(win)).toBe("/lanes/vp/lane/lead");
+		expect(q(win, "#sidebar-root")!.classList.contains("slim")).toBe(false);
+	});
+
+	it("導線 A: Actions を経由して Devices に来ても、戻る lane は Devices 直前の lane", () => {
+		const win = fixture();
+		click(win, "actions");
+		click(win, "devices");
+		callDom(win, () => win.selectDevices());
+		win.sent.length = 0;
+		click(win, "lanes");
+		expect(win.sent).toContainEqual(LEAD);
+		expect(route(win)).toBe("/lanes/vp/lane/lead");
+	});
+
+	it("導線 A: 戻る lane が無ければ devices:close で Devices を閉じて /lanes", () => {
+		const win = fixture();
+		click(win, "devices");
+		callDom(win, () => win.push({ lanes_by_repo: {}, active_lane_address: null, devices_active: true }));
+		win.sent.length = 0;
+		click(win, "lanes");
+		expect(win.sent).toEqual([{ t: "devices:close" }]);
+		expect(route(win)).toBe("/lanes");
+	});
+
+	it("導線 B: ✕（vp:devices-close）で戻り先の lane へ。Rust にも lane:select を送る", () => {
+		const win = fixture();
+		click(win, "devices");
+		callDom(win, () => win.selectDevices());
+		win.sent.length = 0;
+		callDom(win, () => win.emitDevicesClose());
+		expect(win.sent).toEqual([LEAD]);
+		expect(current(win)).toBe("lanes");
+		expect(route(win)).toBe("/lanes/vp/lane/lead");
+	});
+
+	it("導線 B: Actions から来た Devices の ✕ は Actions に戻り、Main Canvas は lane に戻す", () => {
+		const win = fixture();
+		click(win, "actions");
+		click(win, "devices");
+		callDom(win, () => win.selectDevices());
+		win.sent.length = 0;
+		callDom(win, () => win.emitDevicesClose());
+		expect(win.sent).toEqual([LEAD]);
+		expect(route(win)).toBe("/actions");
+		callDom(win, () => win.selectLane("vp/lane/lead"));
+		expect(route(win)).toBe("/actions");
+	});
+
+	it("✕ は Devices を開いていない時は何も送らない（scene の切替で出た Devices pane）", () => {
+		const win = fixture();
+		callDom(win, () => win.emitDevicesClose());
+		expect(win.sent).toEqual([]);
+		expect(route(win)).toBe("/lanes/vp/lane/lead");
+	});
+
+	it("Devices 中に Actions を押しても Main Canvas は Devices のまま（lane:select / devices:close を送らない）", () => {
+		const win = fixture();
+		click(win, "devices");
+		callDom(win, () => win.selectDevices());
+		win.sent.length = 0;
+		click(win, "actions");
+		expect(route(win)).toBe("/actions");
+		expect(win.sent).toEqual([]);
+	});
+
+	it("Devices から設定を開いて閉じると Devices に戻る", () => {
+		const win = fixture();
+		click(win, "devices");
+		callDom(win, () => win.selectDevices());
+		click(win, "settings");
+		expect(current(win)).toBe("settings");
+		dispatchDom(win.document, new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+		expect(current(win)).toBe("devices");
+		expect(route(win)).toBe("/devices");
+	});
+
+	it("peek は Gear の名前と状態を一望し、行を押すと Devices pane の該当行へ寄せる", () => {
+		const win = fixture();
+		const list = win.document.createElement("div");
+		list.id = "device-list";
+		list.innerHTML = '<div data-midi-row="nk2"></div><div data-midi-row="lp"></div>';
+		win.document.body.appendChild(list);
+		const calls: string[] = [];
+		(win as unknown as { HTMLElement: { prototype: { scrollIntoView(o?: unknown): void } } }).HTMLElement.prototype.scrollIntoView =
+			function (this: { getAttribute(n: string): string | null }, opts?: unknown) {
+				const id = this.getAttribute("data-midi-row");
+				if (id) calls.push(`${id}:${JSON.stringify(opts)}`);
+			};
+		callDom(win, () =>
+			win.push({
+				devices: [
+					{ gear_id: "nk2", name: "nanoKONTROL2", present: true, held: true },
+					{ gear_id: "lp", name: "Launchpad", present: true, held: false },
+					{ gear_id: "old", name: "Old Synth", present: false, held: false },
+				],
+			}),
+		);
+		click(win, "devices");
+		const rows = Array.from(win.document.querySelectorAll('[data-peek="devices"] [data-gear]'));
+		expect(rows.map((r) => r.getAttribute("data-gear"))).toEqual(["nk2", "lp", "old"]);
+		expect(rows.map((r) => r.querySelector(".vp-gear-name")?.textContent)).toEqual([
+			"nanoKONTROL2",
+			"Launchpad",
+			"Old Synth",
+		]);
+		expect(rows.map((r) => r.getAttribute("data-gear-state"))).toEqual(["held", "present", "absent"]);
+		clickDom(rows[1] as unknown as HTMLElement);
+		expect(calls).toEqual(['lp:{"block":"nearest"}']);
+	});
+
+	it("Gear が 0 件なら静かな空状態", () => {
+		const win = fixture();
+		click(win, "devices");
+		expect(q(win, '[data-peek="devices"] [data-gear]')).toBeNull();
+		expect(q(win, '[data-peek="devices"] .vp-sidebar-empty')).not.toBeNull();
 	});
 });
 

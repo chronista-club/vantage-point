@@ -34,6 +34,21 @@ pub enum Isolation {
     Clone,
 }
 
+fn reject_world_source(path: &Path) -> Result<(), String> {
+    if crate::resolve::is_world_dir(&path.to_string_lossy()) {
+        return Err("world runtime では git worktree sub-lane を作成できません".into());
+    }
+    Ok(())
+}
+
+fn sub_creation_root() -> Result<PathBuf, String> {
+    // config ディレクトリを親 repo の一部として管理していても、World からは作らない。
+    reject_world_source(&std::env::current_dir().map_err(|e| e.to_string())?)?;
+    let root = config::find_repo_root().map_err(|e| e.to_string())?;
+    reject_world_source(&root)?;
+    Ok(root)
+}
+
 pub fn new_sub(
     name: &str,
     branch: &str,
@@ -42,7 +57,7 @@ pub fn new_sub(
     base: Option<&str>,
     model: Option<&str>,
 ) -> Result<(), String> {
-    let repo_root = config::find_repo_root().map_err(|e| e.to_string())?;
+    let repo_root = sub_creation_root()?;
     let sub_dir = setup_sub(name, branch, &repo_root, force, isolation, base)?;
     persist_lane_model(&repo_root, name, model)?;
     println!("{}", sub_dir.display());
@@ -82,7 +97,7 @@ pub fn fork_sub(
     base: Option<&str>,
     model: Option<&str>,
 ) -> Result<(), String> {
-    let repo_root = config::find_repo_root().map_err(|e| e.to_string())?;
+    let repo_root = sub_creation_root()?;
 
     let diff = capture_dirty_diff(&repo_root)?;
 
@@ -108,6 +123,7 @@ fn setup_sub(
     isolation: Isolation,
     base: Option<&str>,
 ) -> Result<PathBuf, String> {
+    reject_world_source(repo_root)?;
     config::validate_sub_name(name)?;
 
     let cfg = config::load_config(repo_root)?;

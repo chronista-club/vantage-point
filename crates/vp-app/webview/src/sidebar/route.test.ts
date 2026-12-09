@@ -16,7 +16,9 @@ import { describe, expect, it } from "vitest";
 import {
 	DEFAULT_ROUTE,
 	SHELL_RAILS,
+	closeDevices,
 	closeSettings,
+	devicesReturnLane,
 	initialRouteState,
 	laneOf,
 	laneRoute,
@@ -35,6 +37,7 @@ describe("rail の導出（route = 唯一の SSOT、PL-4）", () => {
 	it("各 rail の主 route はその rail を選ぶ", () => {
 		expect(railOf("/lanes")).toBe("lanes");
 		expect(railOf("/actions")).toBe("actions");
+		expect(railOf("/devices")).toBe("devices");
 		expect(railOf("/settings")).toBe("settings");
 	});
 
@@ -53,11 +56,15 @@ describe("rail の導出（route = 唯一の SSOT、PL-4）", () => {
 		expect(railOf("")).toBeUndefined();
 	});
 
-	it("registry は Lanes / Actions / Settings の 3 本、Settings だけが下起点", () => {
-		expect(SHELL_RAILS.map((r) => r.id)).toEqual(["lanes", "actions", "settings"]);
-		expect(SHELL_RAILS.filter((r) => r.anchor === "bottom").map((r) => r.id)).toEqual([
-			"settings",
-		]);
+	it("registry は上段 = Agents 群（Lanes）、下段 = ユーザツール（Actions / Devices / Settings）", () => {
+		expect(SHELL_RAILS.map((r) => r.id)).toEqual(["lanes", "world", "actions", "devices", "settings"]);
+		expect(SHELL_RAILS.filter((r) => r.anchor === "top").map((r) => r.id)).toEqual(["lanes", "world"]);
+		expect(
+			[...SHELL_RAILS]
+				.filter((r) => r.anchor === "bottom")
+				.sort((a, b) => a.order - b.order)
+				.map((r) => r.id),
+		).toEqual(["actions", "devices", "settings"]);
 	});
 });
 
@@ -70,6 +77,12 @@ describe("rail registry の契約 — 表を反復する（PL §5.2: 表に 1 �
 		]) {
 			expect(new Set(values).size, values.join(",")).toBe(values.length);
 		}
+	});
+
+	it("order は段をまたいだ通し番号 — 上段の行は下段のどの行より小さい（列の並び = order の並び）", () => {
+		const top = SHELL_RAILS.filter((r) => r.anchor === "top").map((r) => r.order);
+		const bottom = SHELL_RAILS.filter((r) => r.anchor === "bottom").map((r) => r.order);
+		expect(Math.max(...top)).toBeLessThan(Math.min(...bottom));
 	});
 
 	for (const rail of SHELL_RAILS) {
@@ -174,6 +187,21 @@ describe("遷移 — 設定を解くと前の開発に戻る（doc 87 §3）", (
 		expect(section.devReturn).toBe("/lanes/vp/root");
 	});
 
+	it("Devices に入っても戻り先は直前の開発 route のまま（設定と同じ）", () => {
+		const dev = navigate(initialRouteState(), "/lanes/vp/root");
+		const inDevices = navigate(dev, "/devices");
+		expect(inDevices).toEqual({ route: "/devices", devReturn: "/lanes/vp/root" });
+		const toSettings = navigate(inDevices, "/settings");
+		expect(toSettings.devReturn).toBe("/lanes/vp/root");
+		expect(navigate(toSettings, "/devices").devReturn).toBe("/lanes/vp/root");
+	});
+
+	it("⚠️ Devices を開いたまま設定を閉じると Devices に戻る（Main Canvas は Devices のまま）", () => {
+		const inSettings = navigate(navigate(navigate(initialRouteState(), "/lanes/vp/root"), "/devices"), "/settings");
+		expect(closeSettings(inSettings, true)).toEqual({ route: "/devices", devReturn: "/lanes/vp/root" });
+		expect(closeSettings(inSettings, false)).toEqual({ route: "/lanes/vp/root", devReturn: "/lanes/vp/root" });
+	});
+
 	it("設定を閉じると直前の開発 route に戻る", () => {
 		const s = closeSettings(navigate(navigate(initialRouteState(), "/actions"), "/settings"));
 		expect(s).toEqual({ route: "/actions", devReturn: "/actions" });
@@ -217,6 +245,48 @@ describe("作業の選択（lane / component）が route に及ぼすもの", ()
 	it("Actions にいる間は lane を選んでも Actions のまま（peek を奪わない）", () => {
 		const onActions = navigate(initialRouteState(), "/actions");
 		expect(onActions).toBe(onWorkspaceSelected(onActions, "vp/root"));
+	});
+
+	it("Devices が選ばれたら（外部・初期 state でも）Lanes から /devices へ。戻り先は今の lane", () => {
+		const lanes = navigate(initialRouteState(), "/lanes/vp/root");
+		expect(onWorkspaceSelected(lanes, null, true)).toEqual({
+			route: "/devices",
+			devReturn: "/lanes/vp/root",
+		});
+		expect(onWorkspaceSelected(initialRouteState(), null, true).route).toBe("/devices");
+	});
+
+	it("設定中に Devices が選ばれたら設定を抜けて /devices（戻り先は設定前の開発 route）", () => {
+		const inSettings = navigate(navigate(initialRouteState(), "/lanes/vp/root"), "/settings");
+		expect(onWorkspaceSelected(inSettings, null, true)).toEqual({
+			route: "/devices",
+			devReturn: "/lanes/vp/root",
+		});
+	});
+
+	it("Actions にいる間は Devices が選ばれても Actions のまま（peek を奪わない）", () => {
+		const onActions = navigate(initialRouteState(), "/actions");
+		expect(onWorkspaceSelected(onActions, null, true)).toBe(onActions);
+	});
+
+	it("Devices 中の配り直しは identity を保つ", () => {
+		const inDevices = navigate(navigate(initialRouteState(), "/lanes/vp/root"), "/devices");
+		expect(onWorkspaceSelected(inDevices, null, true)).toBe(inDevices);
+	});
+
+	it("⚠️ Devices 中に lane が選ばれたら（Devices が解けたら）その lane へ", () => {
+		const inDevices = navigate(navigate(initialRouteState(), "/actions"), "/devices");
+		expect(onWorkspaceSelected(inDevices, "vp/sub/x", false)).toEqual({
+			route: "/lanes/vp/sub/x",
+			devReturn: "/lanes/vp/sub/x",
+		});
+	});
+
+	it("⚠️ Devices が lane 無しで解けたら戻り先へ（Lanes なら古い lane を残さない）", () => {
+		const fromLanes = navigate(navigate(initialRouteState(), "/lanes/vp/root"), "/devices");
+		expect(onWorkspaceSelected(fromLanes, null, false).route).toBe("/lanes");
+		const fromActions = navigate(navigate(initialRouteState(), "/actions"), "/devices");
+		expect(onWorkspaceSelected(fromActions, null, false).route).toBe("/actions");
 	});
 
 	it("同じ選択の配り直しでは状態を作り直さない（identity が保たれる）", () => {
@@ -267,6 +337,44 @@ describe("rail の icon click（route と peek の開閉）", () => {
 	});
 });
 
+describe("Devices から作業へ戻る（導線 A = Lanes rail / 導線 B = ✕）", () => {
+	const fromLanes = navigate(navigate(initialRouteState(), "/lanes/vp/root"), "/devices");
+	const fromActions = navigate(navigate(initialRouteState(), "/actions"), "/devices");
+
+	it("戻る lane は「戻り先 route の lane」→「Devices 直前の lane」の順", () => {
+		expect(devicesReturnLane(fromLanes, "vp/other")).toBe("vp/root");
+		expect(devicesReturnLane(fromActions, "vp/other")).toBe("vp/other");
+		expect(devicesReturnLane(fromActions, null)).toBeNull();
+	});
+
+	it("✕ は戻り先へ。戻り先が Lanes なら戻る lane を route に載せる", () => {
+		expect(closeDevices(fromLanes, "vp/root")).toEqual({
+			route: "/lanes/vp/root",
+			devReturn: "/lanes/vp/root",
+		});
+		expect(closeDevices(fromLanes, null).route).toBe("/lanes");
+		expect(closeDevices(fromActions, "vp/root")).toEqual({ route: "/actions", devReturn: "/actions" });
+	});
+
+	it("Devices にいなければ何も変わらない", () => {
+		const dev = navigate(initialRouteState(), "/lanes/vp/root");
+		expect(closeDevices(dev, "vp/x")).toBe(dev);
+	});
+
+	it("Lanes rail は戻る lane を route に載せる（active lane が Devices で消えていても）", () => {
+		const r = railClick(fromActions, "full", "lanes", devicesReturnLane(fromActions, "vp/root"));
+		expect(r.state.route).toBe("/lanes/vp/root");
+		expect(r.form).toBe("full");
+	});
+
+	it("Devices の rail → /devices。戻り先は押す前の開発 route", () => {
+		const lanes = navigate(initialRouteState(), "/lanes/vp/root");
+		const r = railClick(lanes, "slim", "devices", "vp/root");
+		expect(r.state).toEqual({ route: "/devices", devReturn: "/lanes/vp/root" });
+		expect(r.form).toBe("full");
+	});
+});
+
 describe("一時遷移（`b` の capture）からの戻り", () => {
 	const lanes = navigate(initialRouteState(), "/lanes/vp/root");
 	const placed = navigate(lanes, "/actions");
@@ -290,4 +398,23 @@ describe("一時遷移（`b` の capture）からの戻り", () => {
 		expect(sceneOf(back.route)).toBe("dev");
 		expect(back.route).toBe("/lanes/vp/sub/x");
 	});
+});
+
+// Action Memory: mem_1ChqEmwUBZ3HRR1VvdvffT
+describe("World workspace", () => {
+ it("World 選択は /world、Actions の peek は奪わない", () => {
+  expect(laneRoute("world/lane/lead")).toBe("/world");
+  expect(onWorkspaceSelected(initialRouteState(), "world/lane/lead").route).toBe("/world");
+  const actions = navigate(initialRouteState(), "/actions");
+  expect(onWorkspaceSelected(actions, "world/lane/lead")).toBe(actions);
+ });
+ it("World から設定・Devices を経て元の World へ戻る", () => {
+  const world = navigate(initialRouteState(), "/world");
+  expect(closeSettings(navigate(world, "/settings")).route).toBe("/world");
+  const devices = navigate(world, "/devices");
+  expect(devicesReturnLane(devices, null)).toBe("world/lane/lead");
+  expect(closeDevices(devices, "world/lane/lead").route).toBe("/world");
+  expect(onWorkspaceSelected(devices, "world/lane/lead").route).toBe("/world");
+  expect(onWorkspaceSelected(world, "repo/lane/lead").route).toBe("/lanes/repo/lane/lead");
+ });
 });

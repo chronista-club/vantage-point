@@ -40,7 +40,8 @@ doc 50 が app の Edge Ring の縦軸を pane に再適用したので、VP の
 ```
 CUEdgeShell（app）
   upEdge    = 世界の 1 行（要求中 N / 更新あり / daemon・hub・MIDI lease）※住人の移設は別 PR
-  leftEdge  = CURail（起点）: Lanes / Actions、下起点に Settings。peek = 選択 rail の中身
+  leftEdge  = CURail（起点）: 上段 = Agents 群（Lanes、Phase 2 で World）/ 下段 = ユーザツール（Actions / Devices / Settings）。
+              peek = 選択 rail の中身、peekFooter = 足元の計器盤（daemon 行 + hub 行、§8.5）
   center    = creo-ui-layout（app scope: lane / runner / devices / preview / …）
   rightEdge = Rail（ツール）: PRs / Log。peek = 選択 tool の面
   downEdge  = 空（描かない）
@@ -85,7 +86,7 @@ primitive は意味づけせず、app が registry を渡す（PL-3）。VP の 
 
 | registry | 中身（最初） | 起票時（2026-11-05）の形 | slice 2 後の形（§8.2） |
 |---|---|---|---|
-| Rail（左 edge の相） | Lanes / Actions / Settings | sidebar に直書き（`Shell.tsx`） | `SHELL_RAILS`（`src/sidebar/route.ts`）+ 描画の `SHELL_RAIL_REGISTRY`（`Shell.tsx`）— slice 1 で作った |
+| Rail（左 edge の相） | Lanes / Actions / Devices / Settings（§8.5 で再編） | sidebar に直書き（`Shell.tsx`） | `SHELL_RAILS`（`src/sidebar/route.ts`）+ 描画の `SHELL_RAIL_REGISTRY`（`Shell.tsx`）— slice 1 で作った |
 | edge resident（右 edge の lane 級動詞） | + New / しまった pane / board 取っ手 / PR。entry は上・中央・下の 3 起点 slot を持つ（doc 82 の規約） | `EdgeRail.tsx` に 4 住人が直書き | `EDGE_RESIDENT_REGISTRY`（`edge-residents.ts`） |
 | pane kind（center の種類） | lane / runner / devices / preview / empty | `APP_PANE_IDS` の const が main_area.rs の静的 HTML と 1:1。1 種類足すのに Rust と TS の両方を触る | `APP_PANE_REGISTRY`（`app-pane-registry.ts`）。静的 HTML は Rust のまま（doc 49 R1）で、表との 1:1 を test が固定する |
 
@@ -341,13 +342,61 @@ Slice 1〜4 の実装が揃い、app / lane の 2 階層が Principal Layout の
 **やってはいけない**: document 全体の `[data-region="center"]` を単一要素とみなすこと。
 同じ位置語彙が各スケールで繰り返されるので、対象 shell の直下で解決する。
 
+### 8.5 Lrail の 2 段と足元の計器盤（2026-12-09、task `mem_1ChqEk1D712g3jwyiUQhYA`）
+
+> mako「DevicesをLrailに持って行ったり、hubをdaemonstatatusと同じレイヤーに置いたり」「Lane＆World / Actions&Device&Setting」
+> 「Agents群 / ユーザツール　って分け方」
+
+左 edge の空間を 3 層に純化した（Phase 1。Phase 2 で上段に World を足す）。
+
+| 層 | 住人 | 意味 |
+|---|---|---|
+| Lrail 上段（`anchor: "top"`） | Lanes（Phase 2 で World） | Agents 群 — 作業している相手の居場所 |
+| Lrail 下段（`anchor: "bottom"`） | Actions / Devices / Settings（上からこの順） | ユーザツール — 自分の道具 |
+| peekFooter（全 rail 共通） | daemon 行 / hub 行（兄弟の `<details>` 2 行） | 足元の計器盤 |
+
+- **`SHELL_RAILS` の order は段をまたいだ通し番号**（lanes 0 / actions 1 / devices 2 / settings 3）。段の中の並びもこの順。
+  下段の slot には slim の daemon dot（`columnBottom`）が先に入り、その下に Actions → Devices → 設定 が並ぶ。
+- **Devices rail（`/devices`）は Main Canvas を `#pane-devices` に替える rail**。route の上では設定と同じ「訪問」で、
+  `devReturn` に直前の作業 route を持ち越す（`navigate` の `isAway`）。Main Canvas の SSOT は Rust の `devices_active` のままなので、
+  sidebar の route と Rust の状態を次の規則で揃える（`route-store.ts`）:
+  - Devices rail を押す → `/devices` + `devices:select`（Rust が既に Devices なら送らない）。選択中に押すと peek の開閉だけ。
+  - Rust から `devices_active` が来たら（外部・初期 state でも）Lanes / 設定から `/devices` へ。Actions は peek だけの rail なので奪わない。
+  - **戻り道 A（Lanes rail）/ B（pane の ✕）**: 戻る lane =「`devReturn` の lane」→「Devices 直前に Rust が active にしていた lane」。
+    名簿に居れば `lane:select`（`activate_lane` が Devices を解く）、居なければ新設の `devices:close`（lane を選ばずに Devices だけ解く）。
+    ✕ は editor-host が受けるので、`devices-bridge.ts` の CustomEvent（`vp:devices-close`）で戻り先を知る sidebar に渡す。
+    route は A なら lane へ、B なら `devReturn` へ（Actions から来たなら Actions に戻る）。
+  - Devices を開いたまま設定に入って閉じると `/devices` に戻る（`closeSettings(state, devicesActive)`）。
+  - **editor-host 側の取り残し**: Devices は active lane を消すので、同じ lane に戻ると「lane は変わっていない」になる。
+    `settleLaneArrival` は lane が同じでも訪問（Devices）を閉じる。訪問していない同じ lane の配り直し（header refresh）は何もしない。
+    empty（何も選ばれていない）に落ちたら覚えている lane も忘れる（同じ address の lane が戻った時に配置を戻すため）。
+  - **Rust 側の守り**: Devices は active lane を消すので、「lane 未選択なら先頭の lane を自動選択」（`on_lanes.rs` の
+    `wants_auto_select`）は Devices 中は選ばない — 選ぶと lane の変化ごとに届く snapshot で Devices から追い出される。
+    WebView の reload（`catch_up.rs`）でも Devices 中は setActivePane を撃ち直す（撃たないと Main Canvas が lane-focus に残る）。
+  - 既知の残り: Rust の返りが届く前に Lanes → Devices（またはその逆）と押すと、返りが route を先の操作の側に戻し、
+    後の 1 押しが消える。状態は揃ったまま（route と Main Canvas は食い違わない）なので、押し直せば済む。
+- **Devices の peek** は設定の索引と同じリズム: header + Gear の一覧（名前 + `held` / `present` / `absent`）。行を押すと
+  `#device-list` の該当行（`[data-midi-row]`）へ `scrollIntoView({ block: "nearest" })`。0 件は静かな空状態。
+  使用の切替などの操作は pane 側に置き、peek には置かない。dot は地の muted 語彙（glow は needs-you の専有）。
+- **足元の計器盤**: hub は daemon の `<details>` の内側から出て、`.vp-machine-strip` 直下で daemon 行と並ぶ。
+  - daemon 行: dot + `daemon vX — P R` + 更新 icon + 使用率 chip。開くと version / uptime / repos、5 engine の usage、更新 CTA。
+    旧 `hub!` flag は hub 行が自分で語るので撤去。
+  - hub 行: dot（接続 / 接続待ち / 切断 / 未設定）+ `hub` + 1 行サマリ（`hubSummary`: 1 台だけ届くなら `名前 · 1/2`、
+    複数なら `2/3`、匿名接続は「未ログイン」、切断は `disconnected`、未設定は「未設定」、daemon 不在は「—」）。
+    開くと remote node 一覧（handle + dot）と Login / Logout（`authAction("hub", …)` のまま）。未設定・daemon 不在では操作を出さない。
+  - 旧 Devices 行（`vp-agent-row`）は撤去。2 行になった分、1 行の上下の余白を 8px → 6px に詰めた（横線は引かない）。
+
+**やってはいけない**: route だけ `/lanes/...` に進めて Rust の `devices_active` を残すこと。Main Canvas が `#pane-devices` のまま
+取り残され、次の `devices:select` は「既に active」で黙って捨てられる。
+
 ## 9. 切ったこと
 
 - creo-ui-frame の採用（3D morph）。optional の遷移実行系として後から載せられる
 - Editor panel を右の tool rail に収める（mako: float か別 Window）
 - 設定を別の額縁にする（羅針盤を変えない）
 - upEdge の住人の移設（要求中 N・更新あり・daemon / hub / MIDI lease）を slice 1 に入れる — 枠だけ作り、住人は別 PR
-- Devices を左の rail にする（doc 81 の 3D 表示は pane の広さが要るので center のまま）
+- ~~Devices を左の rail にする~~ → 2026-12-09 に入口だけ rail にした（§8.5）。doc 81 の 3D 表示は pane の広さが要るので、
+  機材の面は従来どおり center の `#pane-devices`。rail の peek は Gear の索引に留める
 
 ## 10. 検証
 
@@ -372,3 +421,10 @@ Slice 1〜4 の実装が揃い、app / lane の 2 階層が Principal Layout の
 
 - 2026-11-25: slice 4 実装（task `mem_1ChP3kQTUGaY6sF5fNDDj7`）。lane の名札・中身・右レールを
   3x3 grid と `data-region` に載せ、手書きの退避を撤去。Slice 1〜4 の実装が揃った。実機確認待ち（§8.4）。
+- 2026-12-09: Lrail 再編 Phase 1（task `mem_1ChqEk1D712g3jwyiUQhYA`）。上段 = Agents 群 / 下段 = ユーザツールに分け、Devices を
+  rail に昇格、hub を daemon と同じ層の行にした。`devices:close` IPC を新設。決めたことは §8.5
+
+### Phase 2: World Agent
+
+[doc 94](94-world-agent.md) に従い、上段 Agents 群へ World を追加し、Lanes / World / Actions / Devices / Settings の 5 本構成とする。World の runtime は通常 repo 名簿と独立し、Main Canvas は既存 Chat / Console / Board を使う。Lanes の最後の選択を World で上書きせず、Settings / Devices からの復帰先にも World を保持する。
+- 2026-12-09: v0.99.0 として出荷（PR #1333 / #1334）。

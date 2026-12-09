@@ -164,6 +164,9 @@ export interface AgentsFetch {
 /** Request "devices:select" — empty payload */
 export interface DevicesSelect {}
 
+/** Request "devices:close" — empty payload */
+export interface DevicesClose {}
+
 /** Request "wire:fetch" */
 export interface WireFetch {
   path: string;
@@ -272,6 +275,7 @@ export type IpcChannelRequestTypes = {
   LaneAddSub: { request: LaneAddSub; response: void };
   AgentsFetch: { request: AgentsFetch; response: void };
   DevicesSelect: { request: DevicesSelect; response: void };
+  DevicesClose: { request: DevicesClose; response: void };
   WireFetch: { request: WireFetch; response: void };
   WireAck: { request: WireAck; response: void };
   UpdateCheck: { request: UpdateCheck; response: void };
@@ -313,6 +317,7 @@ export const IpcChannelMeta = {
     LaneAddSub: { request: "lane:add_sub" as const, response: "void" as const },
     AgentsFetch: { request: "agents:fetch" as const, response: "void" as const },
     DevicesSelect: { request: "devices:select" as const, response: "void" as const },
+    DevicesClose: { request: "devices:close" as const, response: "void" as const },
     WireFetch: { request: "wire:fetch" as const, response: "void" as const },
     WireAck: { request: "wire:ack" as const, response: "void" as const },
     UpdateCheck: { request: "update:check" as const, response: "void" as const },
@@ -350,6 +355,7 @@ export type IpcEnvelope =
   | ({ t: "lane:add_sub" } & LaneAddSub)
   | ({ t: "agents:fetch" } & AgentsFetch)
   | ({ t: "devices:select" } & DevicesSelect)
+  | ({ t: "devices:close" } & DevicesClose)
   | ({ t: "wire:fetch" } & WireFetch)
   | ({ t: "wire:ack" } & WireAck)
   | ({ t: "update:check" } & UpdateCheck)

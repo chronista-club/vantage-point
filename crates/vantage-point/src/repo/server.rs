@@ -170,11 +170,7 @@ pub(crate) async fn start_repo(
             )
             .map_err(anyhow::Error::msg)?;
 
-        let subs_repo_id = std::path::Path::new(&state.repo_dir)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("unknown")
-            .to_string();
+        let subs_repo_id = state.repo_name.clone();
         let subs = crate::lane::commands::list_subs_for_repo(std::path::Path::new(&state.repo_dir));
         let total = subs.len();
         if total > 0 {
@@ -615,6 +611,10 @@ pub async fn run_daemon(port: u16) -> Result<()> {
     // disk state の整えは repo 起動前に同期で行う。spawn 側に置くと autostart と並走し、
     // 先に起動した repo の会話 id を置き去りにする。
     crate::daemon::server::prepare_state_dir_on_boot();
+    // World は組み込み runtime。repos.kdl / RepoManager の登録名簿には加えない。
+    let world_dir = crate::resolve::world_dir();
+    crate::world::seed_context(std::path::Path::new(&world_dir))?;
+    control_channels.start(&world_dir).await?;
     let daemon_handle = tokio::spawn(crate::daemon::server::start_daemon_server(
         daemon_state,
         port,
@@ -1175,6 +1175,26 @@ mod tests {
             route_status("/link-nope", "GET").await,
             StatusCode::NOT_FOUND,
             "無い route は 404 のまま"
+        );
+    }
+
+    #[tokio::test]
+    async fn world_health_path_is_separate_from_registered_processes() {
+        use tower::ServiceExt;
+        let request = axum::http::Request::builder()
+            .uri("/api/health")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = daemon_router().await.oneshot(request).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["world_path"], crate::resolve::world_dir());
+        assert!(
+            json["processes"]
+                .as_array()
+                .is_none_or(|items| items.is_empty())
         );
     }
 
