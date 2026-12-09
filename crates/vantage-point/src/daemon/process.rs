@@ -29,6 +29,60 @@ pub fn pid_file() -> PathBuf {
     daemon_dir().join("daemon.pid")
 }
 
+/// 単一起動ロックのファイル。守る資源（pidfile・DB）が profile 単位なので、ロックも profile 単位に 1 つ。
+pub fn instance_lock_file() -> PathBuf {
+    daemon_dir().join("daemon.lock")
+}
+
+/// 単一起動ロックの取得結果。
+pub enum InstanceLock {
+    /// 取得できた。File を落とすとロックが外れるので、daemon の寿命の間保持する。
+    Acquired(std::fs::File),
+    /// 別の daemon が保持している。
+    HeldByOther,
+    /// ファイルを開けない等。起動は止めない（ロック無しでも以前の挙動に戻るだけ）。
+    Unavailable(std::io::Error),
+}
+
+/// pidfile と health は起動完了まで見えないので、同時に起きた 2 体は互いを見落とす
+/// （2026-12-10、PC 起動直後に Task と vp-app が 1 秒差で起動し、DB lock と port を分け合って 2 体とも残った）。
+/// OS のファイルロックは取得の瞬間に排他され、プロセスが死ねば OS が外す。
+pub fn try_acquire_instance_lock(path: &Path) -> InstanceLock {
+    if let Some(dir) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(dir)
+    {
+        return InstanceLock::Unavailable(e);
+    }
+    let file = match std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) => return InstanceLock::Unavailable(e),
+    };
+    match file.try_lock() {
+        Ok(()) => InstanceLock::Acquired(file),
+        Err(std::fs::TryLockError::WouldBlock) => InstanceLock::HeldByOther,
+        Err(std::fs::TryLockError::Error(e)) => InstanceLock::Unavailable(e),
+    }
+}
+
+/// 保持者が退くのを `timeout` まで待って取り直す。restart 直後は旧個体が pidfile を消してから
+/// runtime の後片付けを終えるまでロックを持っているので、即座に諦めると後継が居なくなる。
+pub fn acquire_instance_lock_waiting(path: &Path, timeout: std::time::Duration) -> InstanceLock {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match try_acquire_instance_lock(path) {
+            InstanceLock::HeldByOther if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            other => return other,
+        }
+    }
+}
+
 pub fn is_daemon_running() -> Option<u32> {
     if let Some(pid) = check_pid_file() {
         return Some(pid);
@@ -126,7 +180,7 @@ pub fn ensure_daemon_running(port: u16) -> Result<u32> {
     Ok(pid)
 }
 
-/// Windows には SIGTERM 相当が無く DETACHED_PROCESS には console-ctrl も届かないため、
+/// Windows には SIGTERM 相当が無く、別 console / process group の daemon には console-ctrl も届かないため、
 /// `/api/shutdown` で正常終了させて surrealkv を Drop で flush/close させる。
 #[cfg(windows)]
 fn try_graceful_shutdown(pid: u32) -> bool {
@@ -484,6 +538,70 @@ mod tests {
         let path = pid_file();
         assert!(path.to_string_lossy().contains("daemon.pid"));
         assert_eq!(path.parent().unwrap(), daemon_dir());
+    }
+
+    #[test]
+    fn instance_lock_excludes_second_holder_until_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("daemon-32000.lock");
+
+        let first = match try_acquire_instance_lock(&path) {
+            InstanceLock::Acquired(f) => f,
+            _ => panic!("最初の取得は成功するはず（親ディレクトリも作る）"),
+        };
+        assert!(
+            matches!(try_acquire_instance_lock(&path), InstanceLock::HeldByOther),
+            "保持中は 2 体目が取れない"
+        );
+
+        drop(first);
+        assert!(
+            matches!(try_acquire_instance_lock(&path), InstanceLock::Acquired(_)),
+            "保持者が居なくなれば取り直せる"
+        );
+    }
+
+    #[test]
+    fn instance_lock_lives_next_to_pid_file() {
+        // pidfile と同じ profile 単位の置き場所でないと、別 profile の daemon と排他したり漏れたりする。
+        assert_eq!(instance_lock_file().parent(), pid_file().parent());
+    }
+
+    #[test]
+    fn waiting_acquire_gets_lock_once_holder_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.lock");
+        let InstanceLock::Acquired(holder) = try_acquire_instance_lock(&path) else {
+            panic!("最初の取得は成功するはず");
+        };
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(holder);
+        });
+        assert!(
+            matches!(
+                acquire_instance_lock_waiting(&path, std::time::Duration::from_secs(5)),
+                InstanceLock::Acquired(_)
+            ),
+            "保持者が待ち時間内に退けば取れる"
+        );
+        releaser.join().unwrap();
+    }
+
+    #[test]
+    fn waiting_acquire_gives_up_after_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.lock");
+        let InstanceLock::Acquired(_holder) = try_acquire_instance_lock(&path) else {
+            panic!("最初の取得は成功するはず");
+        };
+        assert!(
+            matches!(
+                acquire_instance_lock_waiting(&path, std::time::Duration::from_millis(300)),
+                InstanceLock::HeldByOther
+            ),
+            "保持者が居座れば待ち時間で諦める"
+        );
     }
 
     #[test]

@@ -5,11 +5,28 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
+/// Task 経由の daemon は起動直後に DB 初期化で 20s 前後かかる（2026-12-10 の実測）ので、直接 spawn より長く待つ。
+#[cfg(windows)]
+const TASK_LAUNCH_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// console を持たない子が console app を起動すると、孫ごとに新しい console 窓が開く。
+/// 窓なしの console を持たせて、daemon の子（engine / git / hook）をそこに収める。
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// `vantage-point` の `daemon/process.rs` の `LAUNCH_AGENT_LABEL` と同じ値を保つこと（vp-app はその crate に依存しない）。
 #[cfg(target_os = "macos")]
 const LAUNCH_AGENT_LABEL: &str = "club.chronista.vantage-point.daemon";
+
+/// `vantage-point` の `daemon::process::scheduled_task_name` と同じ値を保つこと（vp-app はその crate に依存しない）。
+#[cfg(any(windows, test))]
+fn scheduled_task_name_for(profile: Option<&str>) -> String {
+    match profile {
+        Some(profile) => format!(r"VP\daemon-{profile}"),
+        None => r"VP\daemon".to_string(),
+    }
+}
 
 pub(crate) fn locate_vp_binary() -> PathBuf {
     if let Ok(explicit) = std::env::var("VP_BINARY") {
@@ -93,8 +110,39 @@ fn try_kickstart_launch_agent() -> bool {
     }
 }
 
-fn wait_daemon_up(node_url: &str) -> Result<()> {
-    let deadline = Instant::now() + LAUNCH_TIMEOUT;
+/// `\VP\daemon` が登録済みなら起動を Task Scheduler に委ねる。登録が無い・`/run` に失敗したら false。
+/// 直接 spawn した個体は console を持たず、port も task と取り合う（2026-12-10 にターミナル窓が量産された）。
+#[cfg(windows)]
+fn try_run_scheduled_task() -> bool {
+    use std::os::windows::process::CommandExt;
+
+    // schtasks も console app なので、GUI から呼ぶと窓が一瞬出る。窓なしで呼ぶ。
+    let schtasks = |args: &[&str]| {
+        Command::new("schtasks")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    let task = scheduled_task_name_for(vp_paths::vp_profile());
+    if !schtasks(&["/query", "/tn", &task]) {
+        return false;
+    }
+    // 起動途中の個体で task が Running なら、/run は IgnoreNew で無視されるだけで害はない。
+    // 非ゼロ（task が無効化されている等）なら待っても起きないので、直接 spawn に進ませる。
+    let ran = schtasks(&["/run", "/tn", &task]);
+    if !ran {
+        tracing::warn!("daemon auto-launch: schtasks /run {} が非ゼロ終了", task);
+    }
+    ran
+}
+
+fn wait_daemon_up(node_url: &str, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if ping_health(node_url) {
             tracing::info!("daemon up after auto-launch");
@@ -105,7 +153,7 @@ fn wait_daemon_up(node_url: &str) -> Result<()> {
     anyhow::bail!(
         "daemon auto-launch: {} に {}s 以内に応答なし",
         node_url,
-        LAUNCH_TIMEOUT.as_secs()
+        timeout.as_secs()
     )
 }
 
@@ -125,13 +173,28 @@ pub fn ensure_daemon_ready(node_url: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     if try_kickstart_launch_agent() {
         tracing::info!("daemon auto-launch: LaunchAgent kickstart に委譲");
-        if wait_daemon_up(node_url).is_ok() {
+        if wait_daemon_up(node_url, LAUNCH_TIMEOUT).is_ok() {
             return Ok(());
         }
         // kickstart しても up しない = plist の binary が不在/古い疑い。直接 spawn を最後の救済として試す
         // （競合しても daemon の二重起動ガードと bind AddrInUse で片方が譲る）。
         tracing::warn!(
             "daemon auto-launch: LaunchAgent kickstart 後も {} が up せず — 直接 spawn で救済を試みる（plist 破損の疑い、恢復は `vp daemon install` 再実行）",
+            node_url
+        );
+    }
+
+    // Task が居るなら起動は Task Scheduler に委ねる（macOS の LaunchAgent kickstart と同じ形）。
+    // PC 起動直後は task の daemon が DB 初期化中で health が通らないだけのことが多い。
+    #[cfg(windows)]
+    if try_run_scheduled_task() {
+        tracing::info!("daemon auto-launch: Task Scheduler に委譲");
+        if wait_daemon_up(node_url, TASK_LAUNCH_TIMEOUT).is_ok() {
+            return Ok(());
+        }
+        // 直接 spawn は最後の救済。task の個体と重なっても daemon 側の単一起動ロックで片方が退く。
+        tracing::warn!(
+            "daemon auto-launch: Task 起動後も {} が up せず — 直接 spawn で救済を試みる（恢復は `vp daemon install` 再実行）",
             node_url
         );
     }
@@ -151,10 +214,10 @@ pub fn ensure_daemon_ready(node_url: &str) -> Result<()> {
         .stderr(Stdio::null());
     #[cfg(windows)]
     {
+        // DETACHED_PROCESS だと daemon が console を持たず、子の claude / git ごとに窓が開いてフォーカスを奪う。
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
     #[cfg(unix)]
     {
@@ -180,5 +243,17 @@ pub fn ensure_daemon_ready(node_url: &str) -> Result<()> {
     drop(child);
     tracing::info!("daemon spawned (pid={})", pid);
 
-    wait_daemon_up(node_url)
+    wait_daemon_up(node_url, LAUNCH_TIMEOUT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scheduled_task_name_matches_daemon_install() {
+        // `vp daemon install`（vantage-point の scheduled_task_name）と同じ名前でないと委譲が空振りする。
+        assert_eq!(scheduled_task_name_for(None), r"VP\daemon");
+        assert_eq!(scheduled_task_name_for(Some("dev")), r"VP\daemon-dev");
+    }
 }

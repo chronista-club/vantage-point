@@ -68,6 +68,28 @@ fn start(port: u16) -> Result<()> {
         println!("👑 daemon は既に稼働中 (PID: {pid})。二重起動を避けて終了します。");
         return Ok(());
     }
+    // 上の確認は起動完了済みの個体しか見えない。同時に起きた 2 体はここで片方が退く。
+    // 停止途中の旧個体がロックを手放すまでは待つ（restart の後継が退いてしまわないように）。
+    let lock_path = process::instance_lock_file();
+    let _instance_lock =
+        match process::acquire_instance_lock_waiting(&lock_path, process::DAEMON_STOP_TIMEOUT) {
+            process::InstanceLock::Acquired(file) => Some(file),
+            process::InstanceLock::HeldByOther => {
+                tracing::info!(
+                    "別の daemon が起動中（{} を保持）— 二重起動を避けて終了します",
+                    lock_path.display()
+                );
+                println!("👑 別の daemon が起動中です。二重起動を避けて終了します。");
+                return Ok(());
+            }
+            process::InstanceLock::Unavailable(e) => {
+                tracing::warn!(
+                    "単一起動ロックを取れません（{}）— ロック無しで起動を続けます: {e}",
+                    lock_path.display()
+                );
+                None
+            }
+        };
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(crate::repo::run_daemon(port))
 }
