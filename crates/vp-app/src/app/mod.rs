@@ -186,10 +186,10 @@ pub fn run() -> anyhow::Result<()> {
                     return;
                 }
                 if window_id.is_none()
-                    && let AppEvent::ActivityUpdate(snap) = event
+                    && let AppEvent::ActivityUpdate { snap, poll_gen } = event
                 {
                     for (ui, boot) in windows.values_mut() {
-                        on_misc::activity_update(ui, boot, (*snap).clone());
+                        on_misc::activity_update(ui, boot, (*snap).clone(), poll_gen);
                     }
                     return;
                 }
@@ -316,6 +316,7 @@ fn dispatch_window_event(event: AppEvent, ui: &mut state::UiState, boot: &boot::
             origin,
         ),
         AppEvent::WebviewReady => {
+            on_sidebar::reset_client_settings_seq(ui);
             push_midi_settings(&boot.webview, boot.midi_pins.borrow().value());
             catch_up::webview_ready(ui, boot);
         }
@@ -552,7 +553,9 @@ fn dispatch_window_event(event: AppEvent, ui: &mut state::UiState, boot: &boot::
         AppEvent::WireHistoryResult { address, payload } => {
             on_misc::wire_history_result(ui, boot, address, payload)
         }
-        AppEvent::ActivityUpdate(snap) => on_misc::activity_update(ui, boot, *snap),
+        AppEvent::ActivityUpdate { snap, poll_gen } => {
+            on_misc::activity_update(ui, boot, *snap, poll_gen)
+        }
         AppEvent::UpdateFlowPhase(applying) => on_sidebar::update_flow_phase(ui, boot, applying),
         // 振り分け前に auth_flow_phase_all が全 window へ配るので、ここには来ない。
         AppEvent::AuthFlowPhase(_) => {}
@@ -562,9 +565,11 @@ fn dispatch_window_event(event: AppEvent, ui: &mut state::UiState, boot: &boot::
         AppEvent::SettingsRepoRootPicked(path) => {
             on_sidebar::settings_repo_root_picked(ui, boot, path)
         }
-        AppEvent::SettingsDaemonFetched(fetched) => {
-            on_sidebar::settings_daemon_fetched(ui, boot, fetched)
-        }
+        AppEvent::SettingsDaemonFetched {
+            seq,
+            client_seq,
+            fetched,
+        } => on_sidebar::settings_daemon_fetched(ui, boot, seq, client_seq, fetched),
         AppEvent::SidebarIpc(msg) => {
             on_sidebar::sidebar_ipc(ui, boot, &proxy, &respawn_proxy, &async_action_proxy, msg)
         }

@@ -45,6 +45,12 @@ function fixture() {
   return win
 }
 const snapshot = { developerMode: false, developerModeLocked: false, defaultRepoRoot: '/repos', resolvedRepoRoot: '/repos', daemonReachable: true, logLevel: 'info', idleTimeoutMinutes: 5, defaultAgent: 'claude', defaultModel: '', defaultAgentTakesModel: true }
+const SLOTS = [
+  ...['claude', 'codex', 'grok', 'opencode', 'agy', 'muse'].flatMap(engine => [{ engine, mode: 'tui' }, { engine, mode: 'gui' }]),
+  { engine: 'shell', mode: 'tui' },
+]
+const ORDER = ['claude', 'codex', 'grok', 'opencode', 'agy', 'muse', 'shell']
+const newPane = (patch: object = {}) => ({ order: ORDER, hidden: [], quick: { engine: 'shell', mode: 'tui' }, quick_default: true, slots: SLOTS, ...patch })
 afterEach(async () => { for (const win of windows.splice(0)) await win.happyDOM.abort() })
 
 describe('settings in the main area', () => {
@@ -140,7 +146,7 @@ describe('settings in the main area', () => {
     const panel = win.document.querySelector('.vp-settings-panel')!
     expect(panel.querySelectorAll('.vp-settings-h, .vp-settings-section, .vp-settings-hint')).toHaveLength(0)
     const labels = Array.from(panel.querySelectorAll('.vp-settings-row > .vp-settings-label')).map(el => el.textContent)
-    expect(labels).toEqual(['Add Repo の初期フォルダ', 'hub', 'Creo ID', '新しい lane の既定', 'アイドルとみなす時間', 'ログの詳細度', 'Developer Mode', 'アップデート', 'daemon の再起動'])
+    expect(labels).toEqual(['Add Repo の初期フォルダ', 'hub', 'Creo ID', '新しい lane の既定', '+ メニューとショートカット', 'アイドルとみなす時間', 'ログの詳細度', 'Developer Mode', 'アップデート', 'daemon の再起動'])
   })
   it('the Settings rail index (doc 87 §3) lists exactly the rows, in order, with the same labels', () => {
     const win = fixture()
@@ -192,6 +198,141 @@ describe('settings in the main area', () => {
     agentSelect.value = ''
     dispatchDom(agentSelect, new win.Event('change', { bubbles: true }))
     expect(win.sent.at(-1)).toEqual({ t: 'settings:save', default_agent: '', default_model: '' })
+  })
+  it('new-pane: 7 engines × Chat / Console matrix, shell has no Chat, ⌘D marks exactly the quick slot', () => {
+    const win = fixture()
+    callDom(win, () => win.vpSettings.open())
+    callDom(win, () => win.vpSettings.handleResult({ ...snapshot, newPane: newPane() }))
+    const row = win.document.querySelector('[data-setting="new-pane"]')!
+    const rows = Array.from(row.querySelectorAll('tbody tr'))
+    expect(rows.map(r => r.querySelector('th')!.textContent)).toEqual(['Claude', 'Codex', 'Grok', 'OpenCode', 'Antigravity', 'Muse', 'Shell'])
+    expect(row.querySelectorAll('[data-slot]')).toHaveLength(13)
+    expect(rows.at(-1)!.querySelector('[data-slot="shell/gui"]')).toBeNull()
+    expect(rows.at(-1)!.textContent).toContain('—')
+    expect(row.querySelectorAll('.vp-np-toggle.on')).toHaveLength(13)
+    const quickOn = Array.from(row.querySelectorAll('.vp-np-kbd.on')).map(el => el.closest('[data-slot]')!.getAttribute('data-slot'))
+    expect(quickOn).toEqual(['shell/tui'])
+  })
+  it('new-pane: toggling sends the whole hidden list, ⌘D assigns / unassigns independently of visibility', () => {
+    const win = fixture()
+    callDom(win, () => win.vpSettings.open())
+    callDom(win, () => win.vpSettings.handleResult({ ...snapshot, newPane: newPane({ hidden: [{ engine: 'codex', mode: 'gui' }] }) }))
+    const cell = (slot: string) => win.document.querySelector(`[data-slot="${slot}"]`)!
+    expect(cell('codex/gui').querySelector('.vp-np-toggle')!.classList.contains('on')).toBe(false)
+    clickDom(cell('shell/tui').querySelector<HTMLElement>('.vp-np-toggle')!)
+    expect(win.sent.at(-1)).toEqual({ t: 'settings:save', seq: 1, new_pane_hidden: [{ engine: 'codex', mode: 'gui' }, { engine: 'shell', mode: 'tui' }] })
+    clickDom(cell('codex/gui').querySelector<HTMLElement>('.vp-np-toggle')!)
+    expect(win.sent.at(-1)).toEqual({ t: 'settings:save', seq: 2, new_pane_hidden: [{ engine: 'shell', mode: 'tui' }] })
+    clickDom(cell('codex/gui').querySelector<HTMLElement>('.vp-np-kbd')!)
+    expect(win.sent.at(-1)).toEqual({ t: 'settings:save', seq: 3, quick_pane: { engine: 'codex', mode: 'gui' } })
+    clickDom(cell('codex/gui').querySelector<HTMLElement>('.vp-np-kbd')!)
+    expect(win.sent.at(-1)).toEqual({ t: 'settings:save', seq: 4, quick_pane: 'none' })
+    callDom(win, () => win.vpSettings.handleResult({ ...snapshot, newPane: newPane({ quick: null, quick_default: false }) }))
+    expect(win.document.querySelectorAll('.vp-np-kbd.on')).toHaveLength(0)
+  })
+  it('new-pane: rows follow the daemon order and ↑ / ↓ send the whole new order (ends are disabled)', () => {
+    const win = fixture()
+    callDom(win, () => win.vpSettings.open())
+    callDom(win, () => win.vpSettings.handleResult({ ...snapshot, newPane: newPane({ order: ['shell', ...ORDER.filter(e => e !== 'shell')] }) }))
+    const rows = () => Array.from(win.document.querySelectorAll('[data-setting="new-pane"] tbody tr'))
+    expect(rows().map(r => r.getAttribute('data-engine'))).toEqual(['shell', 'claude', 'codex', 'grok', 'opencode', 'agy', 'muse'])
+    const disabled = (row: number, which: 0 | 1) => rows().at(row)!.querySelectorAll('.vp-np-arrow')[which].hasAttribute('disabled')
+    expect(disabled(0, 0)).toBe(true)
+    expect(disabled(-1, 1)).toBe(true)
+    expect(disabled(1, 0)).toBe(false)
+    expect(disabled(0, 1)).toBe(false)
+    clickDom(rows()[1].querySelectorAll<HTMLElement>('.vp-np-arrow')[0])
+    expect(win.sent.at(-1)).toEqual({ t: 'settings:save', seq: 1, new_pane_order: ['claude', 'shell', 'codex', 'grok', 'opencode', 'agy', 'muse'] })
+    expect(rows().map(r => r.getAttribute('data-engine'))).toEqual(['claude', 'shell', 'codex', 'grok', 'opencode', 'agy', 'muse'])
+    // 応答待ち（handleResult 未到着）のまま連続クリックしても前の移動を失わず積み上がる
+    clickDom(rows()[2].querySelectorAll<HTMLElement>('.vp-np-arrow')[0])
+    expect(win.sent.at(-1)).toEqual({ t: 'settings:save', seq: 2, new_pane_order: ['claude', 'codex', 'shell', 'grok', 'opencode', 'agy', 'muse'] })
+    clickDom(rows()[1].querySelectorAll<HTMLElement>('.vp-np-arrow')[0])
+    expect(win.sent.at(-1)).toEqual({ t: 'settings:save', seq: 3, new_pane_order: ['codex', 'claude', 'shell', 'grok', 'opencode', 'agy', 'muse'] })
+  })
+  it('new-pane: rapid consecutive toggles before settings:result arrives accumulate without dropping earlier clicks', () => {
+    const win = fixture()
+    callDom(win, () => win.vpSettings.open())
+    callDom(win, () => win.vpSettings.handleResult({ ...snapshot, newPane: newPane() }))
+    const cell = (slot: string) => win.document.querySelector(`[data-slot="${slot}"]`)!
+    clickDom(cell('claude/tui').querySelector<HTMLElement>('.vp-np-toggle')!)
+    clickDom(cell('codex/gui').querySelector<HTMLElement>('.vp-np-toggle')!)
+    expect(win.sent.at(-1)).toEqual({
+      t: 'settings:save',
+      seq: 2,
+      new_pane_hidden: [
+        { engine: 'claude', mode: 'tui' },
+        { engine: 'codex', mode: 'gui' },
+      ],
+    })
+    expect(cell('claude/tui').querySelector('.vp-np-toggle')!.classList.contains('on')).toBe(false)
+    expect(cell('codex/gui').querySelector('.vp-np-toggle')!.classList.contains('on')).toBe(false)
+    clickDom(cell('claude/gui').querySelector<HTMLElement>('.vp-np-kbd')!)
+    expect(cell('claude/gui').querySelector('.vp-np-kbd')!.classList.contains('on')).toBe(true)
+    clickDom(cell('claude/gui').querySelector<HTMLElement>('.vp-np-kbd')!)
+    expect(win.sent.at(-1)).toEqual({ t: 'settings:save', seq: 4, quick_pane: 'none' })
+    expect(win.document.querySelectorAll('.vp-np-kbd.on')).toHaveLength(0)
+  })
+  it('new-pane: late settings:result from an earlier save does not revert a newer click or drop it from subsequent saves', () => {
+    const win = fixture()
+    callDom(win, () => win.vpSettings.open())
+    callDom(win, () => win.vpSettings.handleResult({ ...snapshot, seq: 0, newPane: newPane() }))
+    const cell = (slot: string) => win.document.querySelector(`[data-slot="${slot}"]`)!
+    // 操作 A (seq=1): claude/tui を隠す
+    clickDom(cell('claude/tui').querySelector<HTMLElement>('.vp-np-toggle')!)
+    // 保存応答前にフォルダ選択が完了（confirmed_seq=0 の古い newPane キャッシュ付き）しても、repoRoot だけ反映して操作 A を失わない
+    callDom(win, () => win.vpSettings.handleResult({
+      ...snapshot,
+      defaultRepoRoot: '/picked/repos',
+      seq: 0,
+      newPane: newPane({ hidden: [] }),
+    }))
+    expect((win.document.getElementById('vp-set-reporoot') as HTMLInputElement).value).toBe('/picked/repos')
+    expect(cell('claude/tui').querySelector('.vp-np-toggle')!.classList.contains('on')).toBe(false)
+    // 操作 B (seq=2): 応答 A 到着前に codex/gui を隠す
+    clickDom(cell('codex/gui').querySelector<HTMLElement>('.vp-np-toggle')!)
+    // 応答 A (seq=1 < latest 2) が遅れて到着しても、操作 B の codex/gui 非表示を巻き戻さない
+    callDom(win, () => win.vpSettings.handleResult({
+      ...snapshot,
+      seq: 1,
+      newPane: newPane({ hidden: [{ engine: 'claude', mode: 'tui' }] }),
+    }))
+    expect(cell('codex/gui').querySelector('.vp-np-toggle')!.classList.contains('on')).toBe(false)
+    // さらに操作 C (seq=3): grok/gui を隠した時、A・B・C の 3 件すべてが保存 payload に残る
+    clickDom(cell('grok/gui').querySelector<HTMLElement>('.vp-np-toggle')!)
+    expect(win.sent.at(-1)).toEqual({
+      t: 'settings:save',
+      seq: 3,
+      new_pane_hidden: [
+        { engine: 'claude', mode: 'tui' },
+        { engine: 'codex', mode: 'gui' },
+        { engine: 'grok', mode: 'gui' },
+      ],
+    })
+    // 最終応答 C (seq=3) は確定値として反映される
+    callDom(win, () => win.vpSettings.handleResult({
+      ...snapshot,
+      seq: 3,
+      newPane: newPane({
+        hidden: [
+          { engine: 'claude', mode: 'tui' },
+          { engine: 'codex', mode: 'gui' },
+          { engine: 'grok', mode: 'gui' },
+        ],
+      }),
+    }))
+    expect(cell('grok/gui').querySelector('.vp-np-toggle')!.classList.contains('on')).toBe(false)
+  })
+  it('new-pane falls back to a status line when the daemon is away or too old', () => {
+    const win = fixture()
+    callDom(win, () => win.vpSettings.open())
+    callDom(win, () => win.vpSettings.handleResult({ ...snapshot, daemonReachable: false, newPane: null }))
+    const row = () => win.document.querySelector('[data-setting="new-pane"]')!
+    expect(row().textContent).toContain('daemon 未接続')
+    expect(row().querySelector('table')).toBeNull()
+    callDom(win, () => win.vpSettings.handleResult({ ...snapshot }))
+    expect(row().querySelector('table')).toBeNull()
+    expect(row().textContent).toContain('daemon')
   })
   it('restores inert state for new panes and cleans up on unmount', async () => {
     const win = fixture()

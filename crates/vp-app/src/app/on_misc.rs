@@ -292,12 +292,48 @@ pub(super) fn usage_window(ui: &mut UiState, boot: &Boot, snapshot: crate::usage
     push_sidebar_state(&boot.webview, &ui.sidebar_state);
 }
 
-pub(super) fn activity_update(ui: &mut UiState, boot: &Boot, snap: crate::pane::ActivitySnapshot) {
-    ui.sidebar_state.activity = snap;
-    super::on_lanes::subscribe_world(ui, boot);
+fn merge_activity_snapshot(
+    prev: &crate::pane::ActivitySnapshot,
+    mut snap: crate::pane::ActivitySnapshot,
+    poll_gen: u64,
+    current_gen: u64,
+    update_applying: bool,
+    auth_in_flight: Option<String>,
+) -> crate::pane::ActivitySnapshot {
+    // health 取得後（list_repos / list_processes 待ち中）に設定保存が走った場合や、
+    // 一時的な health 取得失敗（new_pane 未搭載の空 snapshot）では確定済み設定を巻き戻さない。
+    if poll_gen != current_gen || snap.new_pane.is_none() {
+        if prev.new_pane.is_some() {
+            snap.new_pane = prev.new_pane.clone();
+        }
+        if prev.idle_timeout_minutes > 0
+            && (poll_gen != current_gen || snap.idle_timeout_minutes == 0)
+        {
+            snap.idle_timeout_minutes = prev.idle_timeout_minutes;
+        }
+    }
     // 適用中フラグは GUI local（health 由来ではない）ので poll 上書きから守る。
-    ui.sidebar_state.activity.update_applying = ui.update_applying;
-    ui.sidebar_state.activity.auth_in_flight = ui.auth_in_flight.clone();
+    snap.update_applying = update_applying;
+    snap.auth_in_flight = auth_in_flight;
+    snap
+}
+
+pub(super) fn activity_update(
+    ui: &mut UiState,
+    boot: &Boot,
+    snap: crate::pane::ActivitySnapshot,
+    poll_gen: u64,
+) {
+    let current_gen = crate::daemon::pollers::current_settings_save_gen();
+    ui.sidebar_state.activity = merge_activity_snapshot(
+        &ui.sidebar_state.activity,
+        snap,
+        poll_gen,
+        current_gen,
+        ui.update_applying,
+        ui.auth_in_flight.clone(),
+    );
+    super::on_lanes::subscribe_world(ui, boot);
     push_sidebar_state(&boot.webview, &ui.sidebar_state);
 }
 
@@ -323,4 +359,59 @@ pub(super) fn midi_use_result(boot: &Boot, payload: serde_json::Value) {
     let _ = boot
         .webview
         .evaluate_script(&format!("window.vpDevices?.renderMidiUse({payload})"));
+}
+
+#[cfg(test)]
+mod activity_merge_tests {
+    use super::merge_activity_snapshot;
+    use crate::pane::{ActivitySnapshot, NewPanePrefs, PaneSlot};
+
+    #[test]
+    fn stale_poll_started_before_settings_save_does_not_revert_new_pane() {
+        let saved = NewPanePrefs {
+            order: vec!["agy".into(), "shell".into()],
+            hidden: vec![PaneSlot {
+                engine: "codex".into(),
+                mode: "gui".into(),
+            }],
+            quick: None,
+        };
+        let prev = ActivitySnapshot {
+            new_pane: Some(saved.clone()),
+            idle_timeout_minutes: 15,
+            ..Default::default()
+        };
+        let stale_poll = ActivitySnapshot {
+            new_pane: Some(NewPanePrefs {
+                order: vec!["claude".into(), "shell".into()],
+                hidden: vec![],
+                quick: Some(PaneSlot {
+                    engine: "shell".into(),
+                    mode: "tui".into(),
+                }),
+            }),
+            idle_timeout_minutes: 5,
+            ..Default::default()
+        };
+        let merged = merge_activity_snapshot(&prev, stale_poll.clone(), 1, 2, false, None);
+        assert_eq!(
+            merged.new_pane,
+            Some(saved),
+            "保存前の古い poll で巻き戻さない"
+        );
+        assert_eq!(merged.idle_timeout_minutes, 15);
+
+        let fresh = merge_activity_snapshot(&prev, stale_poll.clone(), 2, 2, false, None);
+        assert_eq!(
+            fresh.new_pane, stale_poll.new_pane,
+            "同世代の新しい poll は反映する"
+        );
+
+        let offline =
+            merge_activity_snapshot(&prev, ActivitySnapshot::default(), 2, 2, false, None);
+        assert_eq!(
+            offline.new_pane, prev.new_pane,
+            "一時的な health 取得失敗の空 snapshot でも quick=None を含む既知設定を失わない"
+        );
+    }
 }

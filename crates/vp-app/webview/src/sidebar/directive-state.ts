@@ -21,9 +21,6 @@ export function openAddSubFor(repoPath: string): boolean {
   return true
 }
 
-export const [deleteHintVisible, setDeleteHintVisible] = createSignal(false)
-export const [deleteHintLabel, setDeleteHintLabel] = createSignal('')
-
 export const [laneSelectHintVisible, setLaneSelectHintVisible] = createSignal(false)
 export const [laneSelectHintLabel, setLaneSelectHintLabel] = createSignal('')
 

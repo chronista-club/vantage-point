@@ -54,6 +54,8 @@ export type ConversationSessionListPayload = {
 
 export type AgentsPayload = {
   agents?: unknown[]
+  /** `+` メニューの設定（daemon の実効値）。旧 daemon は持たない。 */
+  new_pane?: unknown
 }
 
 export type BusRequestId = string
@@ -77,6 +79,8 @@ export type AgentsDetail<S = unknown> = {
   lane: string
   agents: S[]
   req: BusRequestId | null
+  /** 未整形のまま運ぶ（受け手が normalizeNewPanePrefs で揃える）。 */
+  newPane?: unknown
 }
 
 type LaneSessions = { focused: number; sessions: ConversationSession[] }
@@ -329,7 +333,7 @@ export function installConsole(): VpConsole {
     },
     handleAgents(lane, payload, req) {
       const agents = Array.isArray(payload?.agents) ? payload!.agents! : []
-      const detail: AgentsDetail = { lane, agents, req: req ?? null }
+      const detail: AgentsDetail = { lane, agents, req: req ?? null, newPane: payload?.new_pane }
       document.dispatchEvent(new CustomEvent('vp:conversation-agents', { detail }))
     },
     // property 名は method binding を作らないので module-level の focusedOf を指す（自己再帰にはならない）。

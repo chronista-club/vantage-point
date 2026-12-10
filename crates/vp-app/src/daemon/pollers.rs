@@ -1,4 +1,15 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static SETTINGS_SAVE_GEN: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn current_settings_save_gen() -> u64 {
+    SETTINGS_SAVE_GEN.load(Ordering::Acquire)
+}
+
+pub(crate) fn bump_settings_save_gen() -> u64 {
+    SETTINGS_SAVE_GEN.fetch_add(1, Ordering::AcqRel) + 1
+}
 
 use crate::event_proxy::EventLoopProxy;
 
@@ -104,6 +115,7 @@ pub(crate) fn spawn_activity_poller(
         let mut prev_registered: Option<usize> = None;
         loop {
             tick.tick().await;
+            let poll_gen = current_settings_save_gen();
             let control = conn.control().await.ok();
             let snap = collect_activity(&health, control.as_ref()).await;
             let became_online = matches!(prev_online, Some(false)) && snap.node_online;
@@ -113,7 +125,10 @@ pub(crate) fn spawn_activity_poller(
             prev_running = Some(snap.running_repo_count);
             prev_registered = Some(snap.repo_count);
             if proxy
-                .send_event(AppEvent::ActivityUpdate(Box::new(snap.clone())))
+                .send_event(AppEvent::ActivityUpdate {
+                    snap: Box::new(snap.clone()),
+                    poll_gen,
+                })
                 .is_err()
             {
                 tracing::debug!("EventLoop 終了、activity poller も終了");
@@ -132,9 +147,13 @@ pub(crate) fn spawn_activity_poller(
 }
 
 pub(crate) async fn push_activity_now(proxy: &EventLoopProxy<AppEvent>, conn: &SharedDaemonConn) {
+    let poll_gen = current_settings_save_gen();
     let control = conn.control().await.ok();
     let snap = collect_activity(&HealthProbe::default(), control.as_ref()).await;
-    let _ = proxy.send_event(AppEvent::ActivityUpdate(Box::new(snap)));
+    let _ = proxy.send_event(AppEvent::ActivityUpdate {
+        snap: Box::new(snap),
+        poll_gen,
+    });
 }
 
 #[derive(Debug, Clone)]
@@ -219,6 +238,7 @@ async fn collect_activity(
         snap.update_available = h.update_available;
         snap.latest_version = h.latest_version;
         snap.idle_timeout_minutes = h.idle_timeout_minutes;
+        snap.new_pane = h.new_pane;
         snap.actions = h.actions;
         snap.actions_rev = h.actions_rev;
         snap.actions_atlases = h.actions_atlases;

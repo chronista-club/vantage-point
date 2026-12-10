@@ -260,17 +260,7 @@ export const LANE_PICKER_CSS = `
   color:var(--color-text-tertiary);
   border-top:1px solid var(--color-surface-border,#1f2233);}
 
-/* PR 445 \`d\` directive — 2-click delete confirm hint bar (sidebar 下端、 absolute) */
-.vp-delete-hint{position:absolute;bottom:0;left:0;right:0;z-index:9000;
-  display:flex;align-items:center;gap:8px;padding:6px 10px;
-  background:var(--color-status-warning-subtle,#3a2c14);
-  color:var(--color-status-warning,#d49b3f);
-  border-top:1px solid var(--color-status-warning,#d49b3f);
-  font-size:var(--sb-text-meta,11px);}
-.vp-delete-hint-icon{flex:0 0 auto;}
-.vp-delete-hint-label{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-
-/* PR 447 \`l\` directive — lane number switcher mode hint bar (sidebar 下端、 \`d\` hint と排他想定) */
+/* PR 447 \`l\` directive — lane number switcher mode hint bar (sidebar 下端) */
 .vp-lane-select-hint{position:absolute;bottom:0;left:0;right:0;z-index:9100;
   display:flex;align-items:center;gap:8px;padding:6px 10px;
   background:var(--color-brand-primary-subtle,#1c2436);

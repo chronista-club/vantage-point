@@ -881,6 +881,17 @@ mod tests {
             "None の field は不変（変えた分だけ送る契約）"
         );
         let out = apply(
+            r#"{"t":"settings:save","new_pane_hidden":[{"engine":"codex","mode":"gui"}],"quick_pane":"none"}"#,
+            &mut state,
+            &mut session,
+        );
+        let save = out.settings_save_request.expect("settings_save new_pane");
+        assert_eq!(
+            save.new_pane_hidden,
+            Some(serde_json::json!([{ "engine": "codex", "mode": "gui" }]))
+        );
+        assert_eq!(save.quick_pane, Some(serde_json::json!("none")));
+        let out = apply(
             r#"{"t":"settings:pick_repo_root"}"#,
             &mut state,
             &mut session,

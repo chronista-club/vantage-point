@@ -239,6 +239,25 @@ pub(crate) type MidiDevices = Option<Arc<RwLock<crate::devices::DeviceRegistry>>
 #[cfg(not(feature = "midi"))]
 pub(crate) type MidiDevices = Option<()>;
 
+static SETTINGS_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn update_settings_with_store<L, S>(
+    lock: &std::sync::Mutex<()>,
+    load: L,
+    save: S,
+    payload: &serde_json::Value,
+) -> Result<crate::settings_file::SettingsFile, String>
+where
+    L: FnOnce() -> crate::settings_file::SettingsFile,
+    S: FnOnce(&crate::settings_file::SettingsFile) -> Result<(), String>,
+{
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut settings = load();
+    apply_settings_set(&mut settings, payload)?;
+    save(&settings)?;
+    Ok(settings)
+}
+
 /// 未設定の key は `null` でなく省略し、「未設定」と「明示的に空」を wire 上で区別する。
 fn user_settings_json(s: &crate::settings_file::SettingsFile) -> serde_json::Value {
     let mut out = serde_json::Map::new();
@@ -269,7 +288,110 @@ fn user_settings_json(s: &crate::settings_file::SettingsFile) -> serde_json::Val
         "default_agent_takes_model".into(),
         serde_json::json!(crate::settings_file::agent_accepts_model(&effective_agent)),
     );
+    // 実効値で返す。既定（全枠 ON・shell · Console）や能力表を client に複製させない。
+    let np = s.new_pane_effective();
+    out.insert(
+        "new_pane".into(),
+        serde_json::json!({
+            "order": np.order,
+            "hidden": np.hidden,
+            "quick": np.quick,
+            "quick_default": s.quick_pane_is_default(),
+            "slots": crate::settings_file::new_pane_slots(),
+        }),
+    );
     serde_json::Value::Object(out)
+}
+
+fn pane_slot_from_json(
+    field: &str,
+    raw: &serde_json::Value,
+) -> Result<crate::settings_file::PaneSlot, String> {
+    let text = |k: &str| raw.get(k).and_then(|v| v.as_str());
+    let (Some(engine), Some(mode)) = (text("engine"), text("mode")) else {
+        return Err(format!(
+            "{field} が不正です: {raw}（{{ engine, mode }} で指定してください）"
+        ));
+    };
+    crate::settings_file::validate_pane_slot(engine, mode).map_err(|e| format!("{field}: {e}"))
+}
+
+fn apply_new_pane_set(
+    next: &mut crate::settings_file::SettingsFile,
+    payload: &serde_json::Value,
+) -> Result<(), String> {
+    use crate::settings_file::{EngineOrder, HidePane, NewPane, QUICK_PANE_NONE, QuickPaneNode};
+    let mut np = next.new_pane.clone().unwrap_or_default();
+    if let Some(raw) = payload.get("new_pane_order") {
+        // 並びは丸ごと置き換える。null / 空文字 / 空配列 = 既定順に戻す。
+        let cleared = raw.is_null() || raw.as_str().is_some_and(|s| s.trim().is_empty());
+        let mut explicit: Vec<String> = Vec::new();
+        if let Some(items) = raw.as_array() {
+            let known = crate::settings_file::default_engine_order();
+            for item in items {
+                let e = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|e| known.iter().any(|k| k == e))
+                    .ok_or_else(|| {
+                        format!(
+                            "new_pane_order の engine が不正です: {item}（{}）",
+                            known.join(" | ")
+                        )
+                    })?;
+                explicit.push(e.to_string());
+            }
+        } else if !cleared {
+            return Err(format!(
+                "new_pane_order が不正です: {raw}（[\"claude\", ...] で指定してください）"
+            ));
+        }
+        let resolved = crate::settings_file::resolve_engine_order(&explicit);
+        // 既定順と同じなら書かない（将来 engine が増えた時に既定順へ自然に並ぶ）。
+        np.order = (resolved != crate::settings_file::default_engine_order())
+            .then_some(EngineOrder { engines: resolved });
+    }
+    if let Some(raw) = payload.get("new_pane_hidden") {
+        // 一覧は丸ごと置き換える。null / 空文字 / 空配列 = 全枠を出す（未設定に戻す）。
+        let mut hide: Vec<HidePane> = Vec::new();
+        let cleared = raw.is_null() || raw.as_str().is_some_and(|s| s.trim().is_empty());
+        if let Some(items) = raw.as_array() {
+            for item in items {
+                let slot = pane_slot_from_json("new_pane_hidden", item)?;
+                let h = HidePane::of(&slot);
+                if !hide.contains(&h) {
+                    hide.push(h);
+                }
+            }
+        } else if !cleared {
+            return Err(format!(
+                "new_pane_hidden が不正です: {raw}（[{{ engine, mode }}, ...] で指定してください）"
+            ));
+        }
+        np.hide = hide;
+    }
+    if let Some(raw) = payload.get("quick_pane") {
+        np.quick_pane = match raw.as_str().map(str::trim) {
+            Some("") => None,
+            Some(QUICK_PANE_NONE) => Some(QuickPaneNode::none()),
+            Some(other) => {
+                return Err(format!(
+                    "quick_pane が不正です: {other:?}（{{ engine, mode }} | \"none\" | \"\"）"
+                ));
+            }
+            // null は「割り当てなし」と「既定に戻す」のどちらにも読めるので引き受けない。
+            None if raw.is_object() => {
+                Some(QuickPaneNode::of(&pane_slot_from_json("quick_pane", raw)?))
+            }
+            None => {
+                return Err(format!(
+                    "quick_pane が不正です: {raw}（{{ engine, mode }} | \"none\"（割り当てなし）| \"\"（既定に戻す））"
+                ));
+            }
+        };
+    }
+    next.new_pane = (np != NewPane::default()).then_some(np);
+    Ok(())
 }
 
 fn apply_settings_set(
@@ -358,6 +480,7 @@ fn apply_settings_set(
         lane.model = None;
     }
     next.default_lane = (lane != crate::settings_file::DefaultLane::default()).then_some(lane);
+    apply_new_pane_set(&mut next, payload)?;
     *settings = next;
     Ok(())
 }
@@ -592,15 +715,22 @@ pub(crate) async fn handle_daemon_control(
             let prs = crate::lane::prs::list_open_prs(std::path::Path::new(path)).await;
             serde_json::to_value(&prs).map_err(|e| e.to_string())
         }
-        // daemon が唯一の書き手なので cache を持たず file を都度読む（古い値が返る窓を作らない）。
-        "settings/get" => Ok(user_settings_json(
-            &crate::settings_file::SettingsFile::load(),
-        )),
-        // settings.kdl の書き手はここだけ（同時書き込みで片方の変更が消える余地を消す）。
+        // daemon が唯一の書き手なので cache を持たず file を都度読む（書き込み中の途中状態と交差しないよう同じ lock を通す）。
+        "settings/get" => {
+            let settings = {
+                let _guard = SETTINGS_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                crate::settings_file::SettingsFile::load()
+            };
+            Ok(user_settings_json(&settings))
+        }
+        // settings.kdl の書き手はここだけ。並列 RPC の read-modify-write 競合で片方の部分更新が消えないよう直列化する。
         "settings/set" => {
-            let mut settings = crate::settings_file::SettingsFile::load();
-            apply_settings_set(&mut settings, &payload)?;
-            settings.save().map_err(|e| e.to_string())?;
+            let settings = update_settings_with_store(
+                &SETTINGS_FILE_LOCK,
+                crate::settings_file::SettingsFile::load,
+                |s| s.save().map_err(|e| e.to_string()),
+                &payload,
+            )?;
             Ok(user_settings_json(&settings))
         }
         "host/farewell_log" => {
@@ -3023,6 +3153,186 @@ mod tests {
         )
         .unwrap();
         assert_eq!(settings.default_lane, None);
+    }
+
+    #[test]
+    fn settings_get_reports_effective_new_pane_defaults() {
+        let json = user_settings_json(&crate::settings_file::SettingsFile::default());
+        let np = &json["new_pane"];
+        assert_eq!(np["hidden"], serde_json::json!([]));
+        assert_eq!(
+            np["quick"],
+            serde_json::json!({ "engine": "shell", "mode": "tui" })
+        );
+        assert_eq!(np["quick_default"], true);
+        assert_eq!(np["slots"].as_array().map(Vec::len), Some(13));
+    }
+
+    #[test]
+    fn settings_set_new_pane_hidden_and_quick_pane_roundtrip() {
+        let mut settings = crate::settings_file::SettingsFile::default();
+        apply_settings_set(
+            &mut settings,
+            &serde_json::json!({
+                "new_pane_hidden": [
+                    { "engine": "codex", "mode": "gui" },
+                    { "engine": "shell", "mode": "tui" },
+                    { "engine": "codex", "mode": "gui" }
+                ],
+                "quick_pane": { "engine": "claude", "mode": "gui" }
+            }),
+        )
+        .unwrap();
+        let np = &user_settings_json(&settings)["new_pane"];
+        assert_eq!(
+            np["hidden"],
+            serde_json::json!([
+                { "engine": "codex", "mode": "gui" },
+                { "engine": "shell", "mode": "tui" }
+            ]),
+            "重複は 1 つにまとめる"
+        );
+        assert_eq!(
+            np["quick"],
+            serde_json::json!({ "engine": "claude", "mode": "gui" })
+        );
+        assert_eq!(np["quick_default"], false);
+
+        apply_settings_set(&mut settings, &serde_json::json!({ "quick_pane": "none" })).unwrap();
+        let np = &user_settings_json(&settings)["new_pane"];
+        assert_eq!(np["quick"], serde_json::Value::Null, "none = 割り当てなし");
+        assert_eq!(np["quick_default"], false, "none は未設定と区別される");
+        assert_eq!(
+            np["hidden"].as_array().map(Vec::len),
+            Some(2),
+            "他の key は不変"
+        );
+
+        apply_settings_set(
+            &mut settings,
+            &serde_json::json!({ "quick_pane": "", "new_pane_hidden": [] }),
+        )
+        .unwrap();
+        assert_eq!(
+            settings.new_pane, None,
+            "両方を戻したら new-pane 節ごと消える（未設定 = 全枠 ON + shell · Console）"
+        );
+    }
+
+    #[test]
+    fn settings_set_new_pane_order_fills_the_tail_and_omits_the_default() {
+        let mut settings = crate::settings_file::SettingsFile::default();
+        apply_settings_set(
+            &mut settings,
+            &serde_json::json!({ "new_pane_order": ["shell", "agy", "shell"] }),
+        )
+        .unwrap();
+        assert_eq!(
+            user_settings_json(&settings)["new_pane"]["order"],
+            serde_json::json!([
+                "shell", "agy", "claude", "codex", "grok", "opencode", "muse"
+            ])
+        );
+        apply_settings_set(
+            &mut settings,
+            &serde_json::json!({
+                "new_pane_order": ["claude", "codex", "grok", "opencode", "agy", "muse", "shell"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(settings.new_pane, None, "既定順に戻したら order は書かない");
+        for bad in [
+            serde_json::json!({ "new_pane_order": ["nonexistent"] }),
+            serde_json::json!({ "new_pane_order": ["vpcode"] }),
+            serde_json::json!({ "new_pane_order": [1] }),
+            serde_json::json!({ "new_pane_order": "shell,agy" }),
+        ] {
+            let mut s = settings.clone();
+            assert!(apply_settings_set(&mut s, &bad).is_err(), "不正: {bad}");
+            assert_eq!(s, settings);
+        }
+    }
+
+    #[test]
+    fn settings_set_rejects_invalid_new_pane_values_atomically() {
+        let initial = crate::settings_file::SettingsFile {
+            log_level: Some("info".into()),
+            ..Default::default()
+        };
+        for bad in [
+            serde_json::json!({ "new_pane_hidden": [{ "engine": "nonexistent", "mode": "tui" }] }),
+            serde_json::json!({ "new_pane_hidden": [{ "engine": "shell", "mode": "gui" }] }),
+            serde_json::json!({ "new_pane_hidden": [{ "engine": "claude" }] }),
+            serde_json::json!({ "new_pane_hidden": "codex/gui" }),
+            serde_json::json!({ "new_pane_hidden": 1 }),
+            serde_json::json!({ "quick_pane": { "engine": "shell", "mode": "gui" } }),
+            serde_json::json!({ "quick_pane": { "engine": "vpcode", "mode": "tui" } }),
+            serde_json::json!({ "quick_pane": null }),
+            serde_json::json!({ "quick_pane": "shell" }),
+            serde_json::json!({ "log_level": "debug", "quick_pane": 3 }),
+        ] {
+            let mut settings = initial.clone();
+            let err = apply_settings_set(&mut settings, &bad);
+            assert!(err.is_err(), "不正な値は Err: {bad}");
+            assert_eq!(settings, initial, "失敗時に元の設定を壊さない: {bad}");
+        }
+        let mut settings = initial.clone();
+        let err = apply_settings_set(
+            &mut settings,
+            &serde_json::json!({ "quick_pane": { "engine": "shell", "mode": "gui" } }),
+        )
+        .unwrap_err();
+        assert!(err.contains("shell"), "理由が分かるエラー文: {err}");
+    }
+
+    #[test]
+    fn concurrent_partial_settings_set_preserves_both_fields() {
+        let lock = std::sync::Mutex::new(());
+        let store = std::sync::Mutex::new(String::new());
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let run = |payload: serde_json::Value| {
+                let lock = &lock;
+                let store = &store;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    update_settings_with_store(
+                        lock,
+                        || {
+                            let kdl = store.lock().unwrap().clone();
+                            crate::settings_file::SettingsFile::from_kdl(&kdl).unwrap()
+                        },
+                        |s| {
+                            *store.lock().unwrap() = s.to_kdl().map_err(|e| e.to_string())?;
+                            Ok(())
+                        },
+                        &payload,
+                    )
+                    .unwrap();
+                })
+            };
+            let a = run(serde_json::json!({
+                "new_pane_hidden": [{ "engine": "codex", "mode": "gui" }]
+            }));
+            let b = run(serde_json::json!({ "quick_pane": "none" }));
+            a.join().unwrap();
+            b.join().unwrap();
+        });
+        let final_kdl = store.lock().unwrap().clone();
+        let merged = crate::settings_file::SettingsFile::from_kdl(&final_kdl).unwrap();
+        let np = &user_settings_json(&merged)["new_pane"];
+        assert_eq!(
+            np["hidden"],
+            serde_json::json!([{ "engine": "codex", "mode": "gui" }]),
+            "並列の部分更新で hidden が消えない"
+        );
+        assert_eq!(
+            np["quick"],
+            serde_json::Value::Null,
+            "並列の部分更新で quick_pane=none も消えない"
+        );
+        assert_eq!(np["quick_default"], false);
     }
 }
 

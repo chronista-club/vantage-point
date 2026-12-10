@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { laneShortcutKeyOf,directiveKeyOf, type DirectiveKeyInput } from "./chord";
+import { laneShortcutKeyOf, directiveKeyOf, directiveShortcutLabel, type DirectiveKeyInput } from "./chord";
 
 function ev(partial: Partial<DirectiveKeyInput> & { key: string }): DirectiveKeyInput {
 	return {
@@ -47,6 +47,50 @@ describe("directiveKeyOf", () => {
 		expect(directiveKeyOf(ev({ key: "z", metaKey: true }), true)).toBeNull();
 		expect(directiveKeyOf(ev({ key: "f" }), true)).toBeNull();
 		expect(directiveKeyOf(ev({ key: "f", ctrlKey: true }), true)).toBeNull();
+	});
+});
+
+describe("directiveKeyOf — d（クイック追加）は Mac ⌘D / 非 Mac Ctrl+Shift+D", () => {
+	it("Mac: ⌘D だけが発火（Ctrl / Alt / Shift 併用は reject）", () => {
+		expect(directiveKeyOf(ev({ key: "d", metaKey: true }), true)).toBe("d");
+		expect(directiveKeyOf(ev({ key: "d", metaKey: true, ctrlKey: true }), true)).toBeNull();
+		expect(directiveKeyOf(ev({ key: "d", metaKey: true, altKey: true }), true)).toBeNull();
+		expect(directiveKeyOf(ev({ key: "D", metaKey: true, shiftKey: true }), true)).toBeNull();
+	});
+
+	it("Mac: 素の Ctrl+D は shell の EOF なので奪わない", () => {
+		expect(directiveKeyOf(ev({ key: "d", ctrlKey: true }), true)).toBeNull();
+	});
+
+	it("非 Mac: Ctrl+Shift+D で発火（Shift で key が大文字になっても拾う）", () => {
+		expect(directiveKeyOf(ev({ key: "D", ctrlKey: true, shiftKey: true }), false)).toBe("d");
+		expect(directiveKeyOf(ev({ key: "d", ctrlKey: true, shiftKey: true }), false)).toBe("d");
+	});
+
+	it("⚠️ 非 Mac: 素の Ctrl+D は必ず素通し（Console の EOF ^D を奪わない）", () => {
+		expect(directiveKeyOf(ev({ key: "d", ctrlKey: true }), false)).toBeNull();
+	});
+
+	it("非 Mac: Meta / Alt を足した Ctrl+Shift+D は reject", () => {
+		expect(
+			directiveKeyOf(ev({ key: "D", ctrlKey: true, shiftKey: true, metaKey: true }), false),
+		).toBeNull();
+		expect(
+			directiveKeyOf(ev({ key: "D", ctrlKey: true, shiftKey: true, altKey: true }), false),
+		).toBeNull();
+	});
+
+	it("d 以外の Ctrl+Shift+letter は従来どおり directive にしない", () => {
+		expect(directiveKeyOf(ev({ key: "F", ctrlKey: true, shiftKey: true }), false)).toBeNull();
+	});
+});
+
+describe("directiveShortcutLabel", () => {
+	it("Mac は ⌘ + 大文字、非 Mac は Ctrl+ + 大文字。d だけ非 Mac は Ctrl+Shift+D", () => {
+		expect(directiveShortcutLabel("f", true)).toBe("⌘F");
+		expect(directiveShortcutLabel("f", false)).toBe("Ctrl+F");
+		expect(directiveShortcutLabel("d", true)).toBe("⌘D");
+		expect(directiveShortcutLabel("d", false)).toBe("Ctrl+Shift+D");
 	});
 });
 

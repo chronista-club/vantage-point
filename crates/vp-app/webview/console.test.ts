@@ -234,6 +234,18 @@ describe('handleAgents — vp:conversation-agents で中継', () => {
     con.handleAgents('proj/lane-h3', { agents: [] })
     expect(detail!.req).toBeNull()
   })
+  it('new_pane（+ メニューの設定）を newPane として素通しする — 形を揃えるのは受け手', () => {
+    const con = installConsole()
+    let detail: AgentsDetail | null = null
+    document.addEventListener('vp:conversation-agents', (e) => {
+      detail = (e as CustomEvent).detail
+    })
+    const newPane = { hidden: [{ engine: 'codex', mode: 'gui' }], quick: null }
+    con.handleAgents('proj/lane-h4', { agents: [], new_pane: newPane })
+    expect(detail!.newPane).toEqual(newPane)
+    con.handleAgents('proj/lane-h5', { agents: [] })
+    expect(detail!.newPane).toBeUndefined()
+  })
 })
 
 describe('nextRequestId / isMyResponse — 共有 bus の要求元タグ', () => {

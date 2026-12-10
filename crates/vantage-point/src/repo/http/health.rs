@@ -52,6 +52,8 @@ pub struct HealthResponse {
     pub actions_imported: bool,
     /// client のアイドル表示閾値と daemon の engine 停止猶予は同値なので、client に定数を二重に持たせない。
     pub idle_timeout_minutes: u64,
+    /// `+` メニューの非表示枠と ⌘D の起動先。設定ページを開かなくても vp-app が起動直後から使えるように載せる。
+    pub new_pane: crate::settings_file::NewPaneEffective,
 }
 
 pub async fn health_handler(State(state): State<Arc<DaemonState>>) -> Json<HealthResponse> {
@@ -127,6 +129,7 @@ pub async fn health_handler(State(state): State<Arc<DaemonState>>) -> Json<Healt
         update_available,
         latest_version,
         idle_timeout_minutes: crate::repo::lane::idle_teardown_after_minutes(),
+        new_pane: crate::settings_file::SettingsFile::load().new_pane_effective(),
         actions: actions_snapshot.items,
         actions_rev: actions_snapshot.rev,
         actions_atlases: actions_snapshot.atlases,
@@ -266,6 +269,7 @@ mod tests {
             "hub",
             "hub_nodes",
             "idle_timeout_minutes",
+            "new_pane",
             "pid",
             "processes",
             "started_at",
@@ -340,6 +344,13 @@ mod tests {
             body["idle_timeout_minutes"].as_u64(),
             Some(crate::repo::lane::idle_teardown_after_minutes()),
             "idle_timeout_minutes は idle_teardown_after_minutes() の投影"
+        );
+
+        assert_eq!(
+            body["new_pane"],
+            serde_json::to_value(crate::settings_file::SettingsFile::load().new_pane_effective())
+                .unwrap(),
+            "new_pane は settings.kdl の実効値の投影（vp-app が起動直後から ⌘D に使う）"
         );
     }
 

@@ -14,11 +14,12 @@ export interface DirectiveKeyInput {
 }
 
 // 非 Mac では Cmd が Ctrl に折り畳まれるため、Shift を通すと Ctrl+Shift+[ / ]（Scene cyclic）と
-// 二重発火する。Shift 併用は一律 reject。
+// 二重発火する。Shift 併用は一律 reject（d だけ例外 — quickPaneKeyOf）。
 export function directiveKeyOf(
   e: DirectiveKeyInput,
   isMac: boolean,
 ): string | null {
+  if (quickPaneKeyOf(e, isMac)) return 'd'
   const mod = isMac ? e.metaKey : e.ctrlKey
   if (!mod) return null
   // Alt 修飾は terminal の Opt+letter 入力 (π 等) と被るので reject。
@@ -28,8 +29,25 @@ export function directiveKeyOf(
   if (e.key.length !== 1) return null
   if (e.shiftKey) return null
   const key = e.key.toLowerCase()
+  // d は quickPaneKeyOf だけが決める（非 Mac の素の Ctrl+D は Console の EOF ^D なので素通し）。
+  if (key === 'd') return null
 
   return DIRECTIVE_TABLE[key] ? key : null
+}
+
+/** クイック追加（d）: Mac は ⌘D、非 Mac は Ctrl+Shift+D。修飾の余りは全て reject。 */
+function quickPaneKeyOf(e: DirectiveKeyInput, isMac: boolean): boolean {
+  if (e.key.toLowerCase() !== 'd' || e.altKey) return false
+  return isMac
+    ? e.metaKey && !e.ctrlKey && !e.shiftKey
+    : e.ctrlKey && e.shiftKey && !e.metaKey
+}
+
+/** Command Palette 等の表記。d だけ非 Mac で Shift が要る。 */
+export function directiveShortcutLabel(key: string, isMac: boolean): string {
+  const upper = key.toUpperCase()
+  if (key === 'd' && !isMac) return 'Ctrl+Shift+D'
+  return isMac ? `⌘${upper}` : `Ctrl+${upper}`
 }
 
 // 数字は DIRECTIVE_TABLE に入れない（Command Palette の出典なので 9 個がノイズになる）。

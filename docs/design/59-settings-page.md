@@ -106,12 +106,13 @@ mako 裁定済みで、本 doc はその予約席に入るだけである。
 
 ---
 
-## 5. 項目 — 確定した 9 つと扱い
+## 5. 項目 — 確定した 10 項目と扱い
 
 | | 項目 | 層 | 裁定 |
 |---|---|---|---|
 | A1+A2 | 既定 agent | 好み | **2026-12-03 更新**: 対象は `claude` / `codex` / `agy` / `grok` の 4 エンジン。全ハーネスともモデル選択は Chat 部のピッカーへ一本化し、設定画面の model 欄は撤去（`settings.kdl` の `default-lane` 組構造と `model` フィールドは互換維持） |
 | A4 | Add Repo 初期フォルダ | 好み | そのまま |
+| A6 | `+` メニューとショートカット | 好み | **2026-12-10 新設**: Rrail `+` の候補（7 engine × Chat / Console = 13 枠）の表示、⌘D（非 Mac は Ctrl+Shift+D）の起動先 1 枠、engine の並び。daemon 再起動なしで反映（§5.4） |
 | B2 | theme | 好み | **terminal は触らない。sidebar は追随させる** |
 | B3+B4 | アイドル時間 | 好み | **1 つの設定に統合** |
 | B6 | Developer Mode | 好み | **設定ページへ移設**（View メニューから外す） |
@@ -159,6 +160,30 @@ repo は daemon プロセス内の `Arc<RepoState>`）。GUI から気軽に押�
 
 - 落ちる: すべての lane のプロセス
 - 戻る: 会話は `cc_session` の `--resume` で次回 spawn 時に継がれる
+
+### 5.4 `+` メニューとショートカット（A6）
+
+`settings.kdl` の `new-pane` 節。**書かなければ現行どおり**（全枠を出し、⌘D = shell · Console、
+並びは `list_agents()` の順）:
+
+```kdl
+new-pane {
+    order agy claude shell            // 書かなかった engine は既定順で後ろに続く
+    hide engine=codex mode=gui        // 隠す枠だけ書く（新しい engine は自動で出る）
+    quick-pane engine=shell mode=tui  // `quick-pane none` = 割り当てなし。省略 = 既定
+}
+```
+
+- 実効値（共通の `order` / `hidden` / `quick`）は daemon が解決し、`settings/get`・health・`agents_list` に `new_pane` として載せる
+  （設定編集用の `settings/get` には加えて選択可能枠 `slots` と `quick_default` も添える）。
+  vp-app は health を `ActivitySnapshot.new_pane` に投影し（§5.2 のアイドル時間と同じ経路）、
+  ⌘D はそこから読む（GUI 設定ページの保存時は応答で即座に `ActivitySnapshot.new_pane` も更新し、保存と交差した古い health poll の後着は世代番号で弾く。CLI `vp config set` や手編集時は最大 5 秒の health poll で GUI の ⌘D に追随）。`+` メニューは押した瞬間の `agents_list` 応答で描くので、設定ページを
+  一度も開かなくても設定どおりに動く。`agents_list` の `agents` 配列は並べ替えない（AddSub は不変）。
+- 表示と起動は独立。`+` で隠した枠も ⌘D の起動先にできる（「Shell は ⌘D で開くので `+` から消す」）。
+- 設定画面は engine 行 × Chat / Console の表。セルごとに表示スイッチと ⌘D チップ（再クリックで解除）、
+  行頭の ↑ / ↓ で並びを入れ替える（D&D は使わない — mako 裁定「上下矢印での入れ替えでもいい。むしろそっちか。」）。
+- 不正値（存在しない engine、shell × Chat）は `settings/set` がエラーで返す。手編集の不正値は無視して既定に倒す
+  （他の設定ごと消えないよう、property は全て省略可能で読む）。⌘D の扱いは [doc 18](./18-shortcut-convention.md) §C.2 `d`。
 
 ---
 
@@ -209,3 +234,4 @@ fallback が無いが、**terminal は触らない**ので現状のセレクタ�
 
 - 2026-11-07: 設定 overlay をミニマムに（mako「UIがとてもごちゃついてる。ミニマムにしよう」→ 案 1「減らす」で GO）。節見出し（repo / アカウント / 動作 / 開発者 / メンテナンス）と hint を全部外し、行 = ラベル + 入力の 2 列 grid の 1 枚のリストに。項目は §5 の 9 つのまま（hub と Creo ID は別行）。説明は本 doc §5 が持つ。状態（daemon 未接続 / 更新の結果 / Developer Mode の固定）だけ入力の隣に短く出す。
 - 2026-12-03: 既定 agent の対象を `claude` / `codex` / `agy` / `grok` の 4 エンジンに拡張し、全ハーネスともモデル選択は Chat 部のピッカーへ一本化（mako 裁定「ここは全部のハーネスでchat部のピッカーに任せたいかも。モデルが頻繁に変更があるし、いろいろモデル数が増えると、結構制御大変かなと。基本defaultで、変更する時はchat欄で設定する感じ」）。設定画面の「新しい lane の既定」行はエンジン選択 `<select>` 1 本のみとし、変更時は `default_model: ""` を併送して engine 既定モデルへ戻す。サーバ（`settings/set`）でも `default_model` 未指定で実効 agent が変化した場合・空文字で未設定に戻した場合に旧 `model` をクリアしてクロスハーネス汚染を防ぐ（`settings.kdl` / wire プロトコル / CLI の `default_model`・`default_agent_takes_model` フィールドは互換維持）。
+- 2026-12-10: 項目 A6「`+` メニューとショートカット」を新設（mako「Rrailにある"+"を押すと出てくる、chat/console一覧を設定で、有効無効+ショートカット(cmd+d)を実装したい」「あとshellをcmd+dで、すぐ追加したい」、並び替えは「上下矢印での入れ替えでもいい。むしろそっちか。」）。粒度 = 13 枠のマトリクス、⌘D = 固定キーの起動先を 1 枠選ぶ、旧 ⌘D（Sub 削除）は撤去。§5.4。
