@@ -29,6 +29,7 @@ pub mod midi_pins;
 pub mod pane;
 pub mod session_state;
 pub mod settings;
+pub mod terminal;
 #[cfg(test)]
 mod test_env;
 pub mod tray;

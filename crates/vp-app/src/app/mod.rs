@@ -373,7 +373,10 @@ pub(crate) fn dispatch_window_event(
             mode,
         ),
         AppEvent::ConsoleNewSession { lane, engine, mode } => {
-            on_conversation::console_new_session(ui, boot, lane, engine, mode)
+            on_conversation::console_new_session(ui, boot, &async_action_proxy, lane, engine, mode)
+        }
+        AppEvent::ConsoleNewSessionFailed { lane, error } => {
+            on_conversation::console_new_session_failed(ui, lane, error)
         }
         AppEvent::ConsoleSwitchRoot { lane, session } => {
             on_conversation::console_switch_root(ui, boot, lane, session)
@@ -396,7 +399,13 @@ pub(crate) fn dispatch_window_event(
             on_conversation::conversation_demand_start(ui, boot, lane)
         }
         AppEvent::ConversationSessionFocus { lane, session } => {
-            on_conversation::conversation_session_focus(ui, boot, lane, session)
+            on_conversation::conversation_session_focus(
+                ui,
+                boot,
+                &async_action_proxy,
+                lane,
+                session,
+            )
         }
         AppEvent::ConversationSessionRemove { lane, session } => {
             on_conversation::conversation_session_remove(ui, boot, lane, session)

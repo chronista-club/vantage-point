@@ -45,7 +45,7 @@ pub(crate) fn quick_shortcut_label() -> &'static str {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        "Ctrl+D"
+        "Ctrl+Shift+D"
     }
 }
 
@@ -361,35 +361,133 @@ pub(crate) fn render_workspace(
 
     let new_pane_popover = menu_open.then(|| render_new_pane_popover(shell, &addr, cx));
 
-    // 3. Main Session Body (Full GPUI Agent Chat or TUI Handoff Card)
+    // 3. Main Session Body (Full GPUI Agent Chat or Native GPUI PTY Console)
     let is_tui_only = focused_entry
         .as_ref()
         .is_some_and(|entry| entry.mode == "tui");
 
     let body: AnyElement = if is_tui_only {
         let entry = focused_entry.as_ref().expect("checked");
-        let switch_lane = addr.clone();
-        let switch_key = entry.key;
-        let term_cwd = cwd.clone();
-        let mut actions = div()
+        let font_size_px =
+            super::editor_host::read_editor_metrics(&shell.editor_host, cx).terminal_font_size;
+        let term_view = shell.ensure_terminal_view(&addr, entry.key, font_size_px, cx);
+        let (term_title, display_offset, has_selection) = {
+            let emu_arc = shell.ui.ensure_terminal_emulator(&addr, entry.key);
+            let emu = emu_arc.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                emu.title().map(str::to_string),
+                emu.display_offset(),
+                emu.has_selection(),
+            )
+        };
+
+        let mut toolbar_left = div()
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap(logical_px(tokens::SPACING_S))
+            .gap(logical_px(tokens::SPACING_XS))
+            .min_w_0()
             .child(
-                CreoButton::new("ws-tui-open-terminal", "Open in Terminal")
-                    .variant(CreoButtonVariant::Primary)
-                    .size(CreoButtonSize::M)
-                    .disabled(cwd.is_empty())
-                    .on_click(cx.listener(move |shell, _ev, _win, _cx| {
-                        shell.open_lane_in_terminal(term_cwd.clone());
-                    })),
+                CreoIcon::new(CreoIconName::Terminal)
+                    .size(CreoIconSize::Xs)
+                    .rgb(theme.brand_primary),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(to_rgba(theme.text_primary))
+                    .child(SharedString::from(format!(
+                        "#{} {}",
+                        entry.key, entry.agent
+                    ))),
             );
+
+        if let Some(title) = term_title {
+            toolbar_left = toolbar_left.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(theme.text_tertiary))
+                    .whitespace_nowrap()
+                    .truncate()
+                    .child(SharedString::from(format!("— {title}"))),
+            );
+        }
+
+        if display_offset > 0 {
+            let jump_view = term_view.clone();
+            toolbar_left = toolbar_left.child(
+                CreoButton::new(
+                    SharedString::from(format!("ws-term-bottom-{addr}-{}", entry.key)),
+                    SharedString::from(format!("↑ +{display_offset} 行 · 最新へ戻る")),
+                )
+                .variant(CreoButtonVariant::Primary)
+                .size(CreoButtonSize::S)
+                .on_click(move |_ev, _win, cx| {
+                    jump_view.update(cx, |v, cx| v.scroll_to_bottom(cx));
+                }),
+            );
+        }
+
+        let copy_view = term_view.clone();
+        let paste_view = term_view.clone();
+        let clear_view = term_view.clone();
+        let mut toolbar_right = div()
+            .flex()
+            .items_center()
+            .gap(logical_px(tokens::SPACING_XS))
+            .flex_shrink_0()
+            .child(
+                CreoButton::new(
+                    SharedString::from(format!("ws-term-copy-{addr}-{}", entry.key)),
+                    "Copy",
+                )
+                .variant(CreoButtonVariant::Ghost)
+                .size(CreoButtonSize::S)
+                .disabled(!has_selection)
+                .on_click(move |_ev, _win, cx| {
+                    copy_view.update(cx, |v, cx| {
+                        v.copy_selection(cx);
+                    });
+                }),
+            )
+            .child(
+                CreoButton::new(
+                    SharedString::from(format!("ws-term-paste-{addr}-{}", entry.key)),
+                    "Paste",
+                )
+                .variant(CreoButtonVariant::Ghost)
+                .size(CreoButtonSize::S)
+                .on_click(move |_ev, _win, cx| {
+                    paste_view.update(cx, |v, cx| {
+                        v.paste_from_clipboard(cx);
+                    });
+                }),
+            )
+            .child(
+                CreoButton::new(
+                    SharedString::from(format!("ws-term-clear-{addr}-{}", entry.key)),
+                    "Clear",
+                )
+                .variant(CreoButtonVariant::Ghost)
+                .size(CreoButtonSize::S)
+                .on_click(move |_ev, _win, cx| {
+                    clear_view.update(cx, |v, cx| {
+                        v.clear_scrollback_and_redraw(cx);
+                    });
+                }),
+            );
+
         if entry.chat_capable {
-            actions = actions.child(
-                CreoButton::new("ws-tui-switch-chat", "Chat (GUI) モードへ切替")
+            let switch_lane = addr.clone();
+            let switch_key = entry.key;
+            toolbar_right = toolbar_right.child(
+                CreoButton::new("ws-tui-switch-chat", "Chat (GUI) へ切替")
                     .variant(CreoButtonVariant::Secondary)
-                    .size(CreoButtonSize::M)
+                    .size(CreoButtonSize::S)
                     .on_click(cx.listener(move |shell, _ev, _win, cx| {
                         shell.set_session_mode(
                             switch_lane.clone(),
@@ -400,52 +498,38 @@ pub(crate) fn render_workspace(
                     })),
             );
         }
+
+        let console_toolbar = div()
+            .w_full()
+            .px(logical_px(tokens::SPACING_M))
+            .py(logical_px(tokens::SPACING_XS))
+            .bg(to_rgba(theme.surface_bg_subtle))
+            .border_b_1()
+            .border_color(to_rgba(theme.surface_border_subtle))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(logical_px(tokens::SPACING_S))
+            .child(toolbar_left)
+            .child(toolbar_right);
+
         div()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .w_full()
             .flex()
-            .items_center()
-            .justify_center()
-            .p(logical_px(tokens::SPACING_XL))
+            .flex_col()
+            .bg(to_rgba(theme.surface_bg_base))
+            .child(console_toolbar)
             .child(
-                CreoSurface::new()
-                    .elevation(SurfaceElevation::Card)
-                    .padding(SurfacePadding::L)
-                    .map_div(|d| {
-                        d.max_w(logical_px(520.0))
-                            .flex()
-                            .flex_col()
-                            .gap(logical_px(tokens::SPACING_S))
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(logical_px(tokens::SPACING_XS))
-                            .child(
-                                CreoIcon::new(CreoIconName::Terminal)
-                                    .size(CreoIconSize::M)
-                                    .rgb(theme.brand_primary),
-                            )
-                            .child(
-                                div()
-                                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_M))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(to_rgba(theme.text_primary))
-                                    .child(SharedString::from(format!(
-                                        "Session #{} ({}) — Console (TUI) モード",
-                                        entry.key, entry.agent
-                                    ))),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                            .text_color(to_rgba(theme.text_secondary))
-                            .child("組み込みネイティブ端末（PTY）は Wave 4 で統合予定です。外部ターミナルを開くか、Chat (GUI) モードへ切り替えて続行できます。"),
-                    )
-                    .child(actions),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .flex()
+                    .child(term_view),
             )
             .into_any_element()
     } else {

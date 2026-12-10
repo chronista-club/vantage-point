@@ -12,6 +12,7 @@ pub mod status_strip;
 pub mod workspace;
 pub mod world_panel;
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use creo_ui_gpui::{
@@ -19,9 +20,9 @@ use creo_ui_gpui::{
     SurfaceElevation, SurfacePadding, TextareaSubmitMode, logical_px, to_rgba, tokens,
 };
 use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyBinding, Menu, MenuItem, ParentElement, Render, ScrollHandle, SharedString, Styled, Window,
-    WindowBounds, actions, div,
+    App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyBinding, Menu, MenuItem, ParentElement, Render, ScrollHandle, SharedString,
+    Styled, Window, WindowBounds, actions, div,
 };
 
 use crate::app::boot::WindowRuntime;
@@ -42,6 +43,10 @@ actions!(
     [Quit, ToggleSidebar, ToggleRrail, ToggleBoard, QuickNewPane]
 );
 
+const SHELL_KEY_CONTEXT: &str = "VpShell";
+#[cfg(any(not(target_os = "macos"), test))]
+const NOT_TERMINAL_PANE_CONTEXT: &str = "!TerminalPane";
+
 /// Register top-level GPUI keyboard shortcuts (`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+Shift+B`, `Cmd+D`) and native macOS menus.
 pub fn bind_shell_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
@@ -52,13 +57,17 @@ pub fn bind_shell_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-b", ToggleBoard, None),
         KeyBinding::new("cmd-d", QuickNewPane, None),
     ]);
+    // On Windows/Linux, `Ctrl+D` (EOF), `Ctrl+[` (ESC), `Ctrl+]` (GS), and `Ctrl+Q` (XON)
+    // are vital terminal control sequences, so exclude `TerminalPane` from those shell bindings
+    // while keeping `Ctrl+Shift+D` / `Ctrl+Shift+B` available globally.
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
-        KeyBinding::new("ctrl-q", Quit, None),
-        KeyBinding::new("ctrl-[", ToggleSidebar, None),
-        KeyBinding::new("ctrl-]", ToggleRrail, None),
+        KeyBinding::new("ctrl-q", Quit, Some(NOT_TERMINAL_PANE_CONTEXT)),
+        KeyBinding::new("ctrl-[", ToggleSidebar, Some(NOT_TERMINAL_PANE_CONTEXT)),
+        KeyBinding::new("ctrl-]", ToggleRrail, Some(NOT_TERMINAL_PANE_CONTEXT)),
         KeyBinding::new("ctrl-shift-b", ToggleBoard, None),
-        KeyBinding::new("ctrl-d", QuickNewPane, None),
+        KeyBinding::new("ctrl-d", QuickNewPane, Some(NOT_TERMINAL_PANE_CONTEXT)),
+        KeyBinding::new("ctrl-shift-d", QuickNewPane, None),
     ]);
 
     cx.set_menus(vec![
@@ -100,6 +109,8 @@ pub struct VpShell {
     pub(crate) chat_scroll: ScrollHandle,
     pub(crate) chat_input: Entity<CreoTextarea>,
     pub(crate) chat_ui: crate::chat::view::ChatUiState,
+    pub(crate) terminal_views:
+        HashMap<(String, u32), Entity<crate::terminal::view::TerminalSessionView>>,
     pub(crate) board_ui: board_pane::BoardUiState,
     pub(crate) rrail_ui: rrail::RrailUiState,
     pub(crate) editor_host: Entity<creo_ui_gpui::CreoEditorHost>,
@@ -240,6 +251,7 @@ impl VpShell {
             chat_scroll: ScrollHandle::new(),
             chat_input,
             chat_ui: crate::chat::view::ChatUiState::default(),
+            terminal_views: HashMap::new(),
             board_ui,
             rrail_ui: rrail::RrailUiState::new(right_open),
             editor_host,
@@ -258,8 +270,15 @@ impl VpShell {
         let mut saw_settings_fetched = false;
         let mut saw_activity_update = false;
         let mut saw_gears_event = false;
+        let mut touched_terminals: Vec<(String, u32)> = Vec::new();
         for routed in batch {
             match &routed.event {
+                AppEvent::TerminalOutput { lane, session, .. } => {
+                    let key = (lane.clone(), *session);
+                    if !touched_terminals.contains(&key) {
+                        touched_terminals.push(key);
+                    }
+                }
                 AppEvent::MidiUseResult { payload } => {
                     self.devices_panel.on_midi_use_result(payload);
                 }
@@ -334,6 +353,22 @@ impl VpShell {
             self.ui.persist.save();
             cx.quit();
             return;
+        }
+        // Drain OSC 52 clipboard writes queued by live terminal output.
+        for clip_text in self.ui.pending_clipboard_writes.drain(..) {
+            cx.write_to_clipboard(ClipboardItem::new_string(clip_text));
+        }
+        // Prune GPUI terminal entities whose underlying emulator was removed or replaced.
+        self.terminal_views.retain(|k, view| {
+            self.ui
+                .terminal_emulators
+                .get(k)
+                .is_some_and(|emu| view.read(cx).shares_emulator(emu))
+        });
+        for key in touched_terminals {
+            if let Some(view) = self.terminal_views.get(&key) {
+                view.update(cx, |_, cx| cx.notify());
+            }
         }
         self.flush_pending_followups();
         self.sync_rrail_subscriptions();
@@ -494,6 +529,41 @@ impl VpShell {
         cx.notify();
     }
 
+    pub(crate) fn ensure_terminal_view(
+        &mut self,
+        lane: &str,
+        session: u32,
+        font_size_px: f32,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::terminal::view::TerminalSessionView> {
+        let key = (lane.to_string(), session);
+        let emulator = self.ui.ensure_terminal_emulator(lane, session);
+        if let Some(existing) = self.terminal_views.get(&key) {
+            if existing.read(cx).shares_emulator(&emulator) {
+                existing.update(cx, |view, cx| {
+                    if view.set_font_size(font_size_px) {
+                        cx.notify();
+                    }
+                });
+                return existing.clone();
+            }
+            self.terminal_views.remove(&key);
+        }
+        let lane_owned = lane.to_string();
+        let proxy = self.runtime.proxy.clone();
+        let rt_handle = self.runtime.rt_handle.clone();
+        let entity = cx.new(|cx| {
+            let mut view = crate::terminal::view::TerminalSessionView::new(
+                lane_owned, session, emulator, proxy, rt_handle, cx,
+            );
+            view.set_font_size(font_size_px);
+            view
+        });
+        cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+        self.terminal_views.insert(key, entity.clone());
+        entity
+    }
+
     pub(crate) fn open_lane_in_terminal(&self, cwd: String) {
         if cwd.trim().is_empty() {
             return;
@@ -593,6 +663,8 @@ impl Render for VpShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drain_voice_result(window, cx);
         let theme = cx.creo_theme();
+        self.ui.terminal_palette =
+            crate::terminal::emulator::TerminalPalette::from_creo_theme(&theme);
         let editor_metrics = editor_host::read_editor_metrics(&self.editor_host, cx);
         let lrail_width = editor_metrics.lrail_width;
         let sidebar_width = editor_metrics.sidebar_width;
@@ -676,6 +748,7 @@ impl Render for VpShell {
 
         div()
             .id("vp-shell-root")
+            .key_context(SHELL_KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_quit))
             .on_action(cx.listener(Self::on_toggle_sidebar))
@@ -767,5 +840,23 @@ mod tests {
     #[test]
     fn nav_section_defaults_to_lanes() {
         assert_eq!(NavSection::default(), NavSection::Lanes);
+    }
+
+    #[test]
+    fn not_terminal_pane_key_context_blocks_shell_ctrl_bindings_inside_terminal() {
+        let pred = gpui::KeyBindingContextPredicate::parse(NOT_TERMINAL_PANE_CONTEXT)
+            .expect("valid !TerminalPane predicate");
+        let shell_ctx = gpui::KeyContext::parse(SHELL_KEY_CONTEXT).expect("VpShell ctx");
+        let term_ctx =
+            gpui::KeyContext::parse(crate::terminal::TERMINAL_PANE_KEY_CONTEXT).expect("term ctx");
+
+        assert!(
+            pred.eval(std::slice::from_ref(&shell_ctx)),
+            "shell bindings must match outside TerminalPane"
+        );
+        assert!(
+            !pred.eval(&[shell_ctx, term_ctx]),
+            "shell Ctrl+D / Ctrl+[ / Ctrl+] bindings must NOT intercept keys inside TerminalPane"
+        );
     }
 }

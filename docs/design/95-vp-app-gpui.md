@@ -1,8 +1,8 @@
 # 95. `vp-app` の GPUI + `creo-ui-gpui` ネイティブ化設計
 
-> **Status**: Draft
+> **Status**: Active
 > **Date**: 2026-12-10
-> **Memory**: `mem_1ChsrGz6pp1Nb9ZGa9i8Vr`（親計画: `mem_1Chsq4M9tGVCfQYz1MAbwv` `[[vp-app-gpui-feasibility]]`）
+> **Memory**: `mem_1ChsrGz6pp1Nb9ZGa9i8Vr`（親計画: `mem_1Chsq4M9tGVCfQYz1MAbwv` `[[vp-app-gpui-feasibility]]` / Wave 4: `mem_1Cht9jhXfAoTDkYUPJNwUy`）
 > **Related**: [doc 60](60-vp-app-layout.md)、`creo-ui` repo `docs/design/04-gpui-native-layer.md`
 > **対象**: `crates/vp-app/**`
 
@@ -15,7 +15,7 @@
 1. **`crates/vp-app` 直接置換（二重クレート禁止）**: 旧 WebView フロントエンドは git 履歴に残るため並列クレートは作らず、`crates/vp-app` を直接置換する。純粋 Rust コア資産（`daemon/*`, `lane/*`, `flows/*`, `voice/*`, `file_explorer.rs`, `gear.rs`, `app/persist.rs`, `app/sidebar_ipc.rs` 等）はそのまま継承する。
 2. **Chat + Sidebar の純 GPUI 実装（Wave 1〜2）**: Lrail・Repo/Lane アコーディオン・Status/Usage Strip・Main Workspace・Chat・World・Actions・Devices・Settings を `creo-ui-gpui` プリミティブと DTCG 8 テーマで純 Rust 描画する。
 3. **Board の遅延子 WebView 方式（Wave 3 実装済）**: 任意の HTML / SVG / Mermaid を描画する Board ペイン（`src/ui/board_pane.rs`）は、Markdown / Text 系を純 GPUI（`render_markdown` + `CreoSelectableText`）で描画して子 WebView メモリ消費 0 を維持し、`html` / `svg` / `mermaid`（および ` ```mermaid ` を含む Markdown）の時だけ `gpui::Window`（`raw_window_handle::HasWindowHandle`）を親にして `wry::WebViewBuilder::build_as_child` で遅延マウントする。`gpui::canvas` から毎フレーム取得するウィンドウ相対論理矩形を量子化して `set_bounds` を差分同期し、`with_navigation_handler` / `with_new_window_req_handler` で `http(s)://`・`mailto:` を OS 外部ブラウザへ逃がし任意リモート遷移を遮断する。Board 閉鎖・ネイティブ描画への切替・別 Lrail セクション移動・Workspace の `+` ポップオーバー展開時は即座に `set_visible(false)` を呼び、OS 子 View の重なり貫通を防ぐ。ウィンドウクローズ（`on_window_should_close`）と `Quit` 時には子 WebView を確実に teardown / drop する。
-4. **Console（PTY）の最終段（Wave 4 予定）**: Wave 1〜3 の間は Workspace ヘッダの「Open in Terminal」ボタンから OS ネイティブ端末を直接開く導線を提供し、最終段で組み込みネイティブ端末（PTY レンダラ）を統合する。
+4. **Console（PTY）の組み込みネイティブ統合（Wave 4 実装済）**: `crates/vp-app/src/terminal/` に `alacritty_terminal 0.26`（Apache-2.0）+ `base64 0.22` を用いたクリーンルーム実装のネイティブ GPUI ターミナルコンソールを搭載。`repo/terminal/data/{lane_tilde}/out` の Base64 ストリームを `TerminalEmulator` へ流し、live 時の DSR/DA/OSC 4・10・11・12/CSI 14t 応答の即時書き戻し・OSC 52 クリップボード連携・OSC 9/99 通知（replay 時は副作用抑止）・`EntityInputHandler` 日本語 IME 変換オーバーレイ・背景 Quad バッチング・CJK セルスナップ描画・マウス範囲選択・スクロールバック・`Cmd/Ctrl+Click` URL オープン・Windows/Linux `Ctrl+D` EOF 衝突回避（`!TerminalPane` コンテキスト）を実装（実 OS ウィンドウでの IME・描画確認は dogfood で継続検証）。外部ターミナル併用用の「Open in Terminal」ボタンも維持する。
 
 ## 2. スレッド・非同期境界
 
@@ -59,16 +59,17 @@ flowchart LR
 
 Wave 2〜4 の並列開発（複数 Neon sub-lane による同時実装）でファイル競合を避けるため、UI 層を以下の境界で分割する。
 
-| モジュール | 責務 | 現行状態 (Wave 3) | 担当 Wave |
+| モジュール | 責務 | 現行状態 (Wave 4) | 担当 Wave |
 |---|---|---|---|
-| `src/ui/mod.rs` | `VpShell` ルート View、骨格レイアウト（Lrail + Sidebar Peek + Main Area + Rrail + Status Strip）、`async_channel` 受信ループ、ショートカット（`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+Shift+B`, `Cmd+D`）、`Persist` 接続、クローズ時の子 WebView teardown | **実働** | 共通フレーム |
+| `src/ui/mod.rs` | `VpShell` ルート View、骨格レイアウト（Lrail + Sidebar Peek + Main Area + Rrail + Status Strip）、`async_channel` 受信ループ、ショートカット（`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+Shift+B`, `Cmd+D` / 非 macOS `!TerminalPane` 分離 + `Ctrl+Shift+D`）、`Persist` 接続、クローズ時の子 WebView teardown | **実働** | 共通フレーム |
 | `src/ui/lrail.rs` | v0.99.0 準拠 2 段 Lrail（上段 Agents: `Lanes` 未読ドット付 / `World` 要注目ドット付、下段 User Tools: `Actions` / `Devices` / `Settings` + 開閉トグル） | **実働** | Wave 1〜2-B |
 | `src/ui/lanes_panel.rs` | Repo アコーディオン展開/折畳（`process:toggle`）、並べ替え・Start/Stop/Restart/Remove、`+ Sub` 作成、`lead` + sub-lane 一覧、`LocalUrls` プローブ・Wire Inbox・Active Lane 切替（`lane:select`） | **実働** | Wave 2-B (`#1344`) |
 | `src/ui/status_strip.rs` | Daemon 接続 `PresenceDot`、Hub 接続、`usage.rs` 5 エンジンのクォータ表示・手動 Refresh、Creo テーマ切替 | **実働** | Wave 1〜2-B |
-| `src/ui/workspace.rs` | Active Lane ヘッダ（Repo・Branch・Address・Engine・Board トグル・「Open in Terminal」ボタン）、セッション一覧タブ・Chat⇄TUI 切替・`+` 新規セッションポップオーバー、Agent Chat / TUI カードと Board ペインの分割・最大化レイアウト | **実働** | Wave 2-A (`#1343`) / Wave 3（Wave 4 で PTY 統合予定） |
+| `src/ui/workspace.rs` | Active Lane ヘッダ（Repo・Branch・Address・Engine・Board トグル・「Open in Terminal」ボタン）、セッション一覧タブ・Chat⇄TUI 切替・`+` 新規セッションポップオーバー、Agent Chat / 組み込みネイティブ GPUI Terminal Console と Board ペインの分割・最大化レイアウト | **実働** | Wave 2-A (`#1343`) / Wave 3 / Wave 4 |
+| `src/terminal/` | `alacritty_terminal 0.26` 純 Rust VT エミュレータ（`emulator.rs`: Base64 Unison PTY ブリッジ・`CreoTheme` ダーク/ライト調和パレット・スクロールバック 10,000 行・セル選択・`WRAPLINE` URL 検出・OSC 52/9/99）、キー＆ブラケットペーストエンコーダ（`input.rs`: `TermMode` 準拠・`\x1b[201~` 反復サニタイズ）、GPUI `TerminalSessionView`（`view.rs`: `EntityInputHandler` 日本語 IME・背景 Quad バッチング・CJK セルスナップ描画） | **実働** | Wave 4 |
 | `src/ui/board_pane.rs` | Board ペイン本体（アイテム履歴スタック・cursor 切替・個別削除・Clear・Copy・外部ブラウザエクスポート・50%/65%/最大化幅切替）。Markdown/Text は純 GPUI、HTML/SVG/Mermaid は `gpui::canvas` 矩形同期による遅延 `wry::build_as_child` 子 WebView + CSP/ナビゲーションガード + 重なり回避 `set_visible(false)` | **実働** | Wave 3 |
 | `src/ui/rrail.rs` | Right EdgeRail（36px スリムバー + `Cmd+]` ドロワー）。Board 未読バッジ付きトグルボタン + PRs / Code / Logs 3 タブ | **実働** | Wave 2-A (`#1343`) / Wave 3 |
-| `src/ui/editor_host.rs` | `CreoEditorHost` (`vp-app#0`) による `/link` ライブレイアウト・密度調整統合 | **実働** | Wave 2-B (`#1344`) |
+| `src/ui/editor_host.rs` | `CreoEditorHost` (`vp-app#0`) による `/link` ライブレイアウト・密度・`terminal.font_size` 調整統合 | **実働** | Wave 2-B (`#1344`) / Wave 4 |
 | `src/ui/world_panel.rs` | World 拠点・Hub ノード一覧と World Lane 選択・接続操作 | **実働** | Wave 2-B (`#1344`) |
 | `src/ui/actions_panel.rs` | Actions（Todo / Atlas）一覧・編集・同期面 | **実働** | Wave 2-B (`#1344`) |
 | `src/ui/devices_panel.rs` | MIDI / LNX Gear 状態カード（`Held` / `Present` / `Offline`、所有者・revision、`.glb`/`.json` マニフェスト検証、Lease ON/OFF `CreoSwitch` + 他プロセス所有時の Takeover 確認）、MIDI Lane Pins（#1〜#8、`midi-pins.json`）、Luau スクリプト・接続ポート・直近 HW 制御フィードバック | **実働** | Wave 3 |
@@ -91,3 +92,6 @@ Wave 2〜4 の並列開発（複数 Neon sub-lane による同時実装）でフ
 - 2026-12-10: Wave 3（`gpui-board-and-devices`）完了 — 普段使い MVP 完成：
   - Board ペイン（`src/ui/board_pane.rs`, `src/app/on_board.rs`, `src/ui/workspace.rs`, `src/ui/rrail.rs`）: 純 GPUI Markdown/Text 描画（子 WebView メモリ 0）と、`html` / `svg` / `mermaid` / ` ```mermaid ` 含有 Markdown 専用の遅延 `wry 0.56` `build_as_child` 子 WebView のハイブリッド切替を実装。`gpui::canvas` によるウィンドウ相対論理矩形同期、Creo テーマ同期 CSS 変数＆CSP 注入、`http(s)://`・`mailto:` クリックの外部ブラウザ委譲（任意リモート遷移遮断）、Board 閉鎖・ネイティブ切替・別セクション移動・`+` ポップオーバー表示時の即時 `set_visible(false)` 重なり保護、ウィンドウクローズ/`Quit` 時の確実な drop を完備。
   - Devices パネル（`src/ui/devices_panel.rs`, `src/app/on_misc.rs`）: `devices/midi-use` RPC 連携による Gear 稼働カード（`Held` / `Present` / `Offline`、所有者・revision、`.glb`/`.json` マニフェスト検証、Lease ON/OFF `CreoSwitch` と他クライアント所有時の明示的 Takeover 確認）、`midi-pins.json` 連携の MIDI Lane Pins（#1〜#8 割当・ジャンプ・解除）、Luau スクリプト状態・接続ポート・直近 HW 制御フィードバック表示を本実装。
+- 2026-12-10: Wave 4（`gpui-terminal-console`）完了 — 組み込みネイティブ GPUI PTY Console 統合：
+  - `crates/vp-app/src/terminal/`（`mod.rs`, `emulator.rs`, `input.rs`, `view.rs`）: `alacritty_terminal 0.26`（Apache-2.0）+ `base64 0.22` によるクリーンルーム実装。Base64 Unison PTY 出力の VTE 反映、live 時の DSR/DA/OSC 10・11/CSI 14t 即時応答・OSC 52 クリップボード・OSC 9/99 通知（replay 時は副作用抑止）、`CreoTheme` ダーク/ライト両対応パレット、10,000 行スクロールバック、セル範囲選択（`WRAPLINE` 結合・末尾空白トリム）・`Cmd/Ctrl+Click` URL 検出、`TermMode` 準拠キー＆反復サニタイズ付ブラケットペーストエンコード、`EntityInputHandler` 日本語 IME インライン変換オーバーレイ、背景 Quad バッチング＆CJK セルスナップ描画を実装。
+  - `src/ui/workspace.rs` / `src/ui/mod.rs` / `src/ui/editor_host.rs` / `src/app/on_terminal.rs` / `src/app/on_conversation.rs` / `src/app/on_lanes.rs`: TUI プレースホルダをネイティブコンソール＋コンパクトツールバー（タイトル・スクロール中ジャンプ・Copy/Paste/Clear・Chat 切替）へ置換。Chat 専用 lane への初回 `shell`/TUI 追加時の `terminal_sessions` 自動起動＆新規 slot 自動フォーカス、lane/session 削除時のエミュレータ・Entity 破棄、非 macOS の `!TerminalPane` コンテキストによる `Ctrl+D` EOF 衝突回避、`CreoEditorHost` の `terminal.font_size` ライブ調整ノブを統合。

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
 
 use super::on_sidebar::DaemonSettings;
 use super::persist::Persist;
@@ -9,6 +9,7 @@ use crate::lane::conversation::LaneConversation;
 use crate::lane::terminal::LaneTerminal;
 use crate::pane::SidebarState;
 use crate::settings::Settings;
+use crate::terminal::emulator::{DEFAULT_COLS, DEFAULT_ROWS, TerminalEmulator, TerminalPalette};
 
 pub(crate) struct UiState {
     pub(crate) settings: Settings,
@@ -48,6 +49,13 @@ pub(crate) struct UiState {
     pub(crate) connected_midi_ports: std::collections::BTreeMap<String, ConnectedMidiPort>,
     pub(crate) last_device_activity: Option<DeviceActivity>,
     pub(crate) last_terminal_bytes: HashMap<String, usize>,
+    // Wave 4: native GPUI PTY terminal emulators keyed by (lane, session)
+    pub(crate) terminal_emulators: HashMap<(String, u32), Arc<Mutex<TerminalEmulator>>>,
+    pub(crate) pending_clipboard_writes: Vec<String>,
+    pub(crate) terminal_palette: TerminalPalette,
+    /// Lanes with an in-flight `lane_slot_new` RPC so concurrent `LanesLoaded` won't drop the
+    /// newly spawned `terminal_sessions` subscription before the first TUI slot appears in roster.
+    pub(crate) pending_new_tui_lanes: HashSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +160,51 @@ impl UiState {
             connected_midi_ports: std::collections::BTreeMap::new(),
             last_device_activity: None,
             last_terminal_bytes: HashMap::new(),
+            terminal_emulators: HashMap::new(),
+            pending_clipboard_writes: Vec::new(),
+            terminal_palette: TerminalPalette::default(),
+            pending_new_tui_lanes: HashSet::new(),
         }
+    }
+
+    pub(crate) fn ensure_terminal_emulator(
+        &mut self,
+        lane: &str,
+        session: u32,
+    ) -> Arc<Mutex<TerminalEmulator>> {
+        self.terminal_emulators
+            .entry((lane.to_string(), session))
+            .or_insert_with(|| {
+                Arc::new(Mutex::new(TerminalEmulator::new(
+                    DEFAULT_COLS,
+                    DEFAULT_ROWS,
+                )))
+            })
+            .clone()
+    }
+
+    /// Returns `true` if `TerminalOutput` for `lane` should be accepted.
+    ///
+    /// Rejects delayed output arriving for a lane that has already been removed from
+    /// `lanes_by_repo`, while accepting all session output on live lanes (including GUI→TUI
+    /// transitions and brand-new UI/CLI slots whose initial daemon replay races ahead of
+    /// `LanesLoaded`).
+    pub(crate) fn accepts_terminal_output(&self, lane: &str) -> bool {
+        if self.sidebar_state.lanes_by_repo.is_empty() {
+            return true;
+        }
+        self.sidebar_state
+            .lanes_by_repo
+            .values()
+            .flatten()
+            .any(|l| l.address.key() == lane)
+    }
+
+    pub(crate) fn remove_terminal_emulator(&mut self, lane: &str, session: u32) {
+        self.terminal_emulators.remove(&(lane.to_string(), session));
+    }
+
+    pub(crate) fn remove_terminal_emulators_for_lane(&mut self, lane: &str) {
+        self.terminal_emulators.retain(|(l, _), _| l != lane);
     }
 }
