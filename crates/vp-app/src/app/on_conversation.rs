@@ -146,6 +146,12 @@ pub(super) fn conversation_codex_input(
     });
 }
 
+/// Codex interaction request IDs routed via `conversation_respond` RPC with
+/// `codex_interaction_result` feedback (`codex:` server requests + `codex-async:` async questions).
+pub(crate) fn is_codex_request_id(request_id: &str) -> bool {
+    request_id.starts_with("codex:") || request_id.starts_with("codex-async:")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn conversation_respond(
     ui: &mut UiState,
@@ -158,7 +164,7 @@ pub(super) fn conversation_respond(
     message: Option<String>,
     chat_session: Option<u32>,
 ) {
-    if request_id.starts_with("codex:") {
+    if is_codex_request_id(&request_id) {
         let Some(chat_session) = chat_session else {
             return;
         };
@@ -197,7 +203,9 @@ pub(super) fn conversation_respond(
         .conversation_sessions
         .entry(lane.clone())
         .or_insert_with(|| {
-            let repo_path = resolve_active_repo_path(&ui.sidebar_state).unwrap_or_default();
+            let repo_path = resolve_repo_path_for_lane(&ui.sidebar_state, &lane)
+                .or_else(|| resolve_active_repo_path(&ui.sidebar_state))
+                .unwrap_or_default();
             spawn_conversation_session(
                 &boot.rt_handle,
                 async_action_proxy.clone(),
@@ -764,6 +772,14 @@ mod tests {
             ui.sidebar_state.awaiting_input.get("vp/lane/lead"),
             Some(&true)
         );
+    }
+
+    #[test]
+    fn is_codex_request_id_matches_both_sync_and_async_prefixes() {
+        assert!(is_codex_request_id("codex:42"));
+        assert!(is_codex_request_id("codex-async:q-1"));
+        assert!(!is_codex_request_id("req-1"));
+        assert!(!is_codex_request_id(""));
     }
 
     #[test]

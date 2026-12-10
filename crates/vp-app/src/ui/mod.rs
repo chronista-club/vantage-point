@@ -141,6 +141,17 @@ impl VpShell {
             })
         });
 
+        let mut last_send_gate = (true, false);
+        cx.observe(&chat_input, move |_shell, textarea, cx| {
+            let ta = textarea.read(cx);
+            let next_gate = (ta.text().trim().is_empty(), ta.is_composing());
+            if next_gate != last_send_gate {
+                last_send_gate = next_gate;
+                cx.notify();
+            }
+        })
+        .detach();
+
         let focus_handle = cx.focus_handle();
 
         // Persist logical window bounds (throttled inside `Persist`) on resize / move.

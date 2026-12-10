@@ -23,8 +23,9 @@ use super::model::{
     AcpConfigView, ActivitySegment, AttachedImage, ChatItem, ChatState, CodexInteraction,
     CodexQueueView, ConversationStatusKind, MAX_TOOL_DISPLAY_CHARS, OTHER_LABEL, PermissionPrompt,
     PromptDecision, QuestionSpec, build_acp_settings_payload, build_claude_settings_payload,
-    build_codex_settings_payload, build_vpcode_settings_payload, clamp_display_text, format_bytes,
-    head_line, resolve_answer, segment_timeline, summarize_activity_group, tool_one_liner,
+    build_codex_settings_payload, build_vpcode_settings_payload, clamp_display_text,
+    evaluate_mcp_elicitation, format_bytes, head_line, resolve_answer, segment_timeline,
+    summarize_activity_group, tool_one_liner,
 };
 use crate::daemon_wire::LaneSessionEntryWire;
 use crate::ui::VpShell;
@@ -55,6 +56,8 @@ pub struct ChatUiState {
     pub voice_phase: VoiceUiPhase,
     pub voice_error: Option<String>,
     pub new_pane_menu_open: bool,
+    pub codex_perm_options_requested: HashSet<(String, u32)>,
+    pub pending_codex_full_access: Option<(String, u32, String)>,
 }
 
 impl Default for ChatUiState {
@@ -76,6 +79,8 @@ impl Default for ChatUiState {
             voice_phase: VoiceUiPhase::Idle,
             voice_error: None,
             new_pane_menu_open: false,
+            codex_perm_options_requested: HashSet::new(),
+            pending_codex_full_access: None,
         }
     }
 }
@@ -327,6 +332,15 @@ fn render_status_and_engine_bar(
         );
 
     if has_engine_controls {
+        let toggle_lane = lane.to_string();
+        let codex_needs_perm_options = chat
+            .codex_config
+            .as_ref()
+            .is_some_and(|c| c.permission_choices.is_none());
+        let codex_thread = chat
+            .history_thread_id
+            .clone()
+            .or_else(|| chat.header_session_id.clone());
         right_row = right_row.child(
             CreoButton::new(
                 "chat-toggle-engine-bar",
@@ -339,8 +353,25 @@ fn render_status_and_engine_bar(
             .variant(CreoButtonVariant::Ghost)
             .size(CreoButtonSize::S)
             .selected(expanded)
-            .on_click(cx.listener(|shell, _ev, _win, cx| {
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
                 shell.chat_ui.engine_bar_expanded = !shell.chat_ui.engine_bar_expanded;
+                if shell.chat_ui.engine_bar_expanded
+                    && codex_needs_perm_options
+                    && let Some(tid) = codex_thread.clone()
+                    && shell
+                        .chat_ui
+                        .codex_perm_options_requested
+                        .insert((toggle_lane.clone(), session_key))
+                {
+                    shell.send_codex_input(
+                        toggle_lane.clone(),
+                        session_key,
+                        tid,
+                        serde_json::json!({ "kind": "permission_options" }),
+                        cx,
+                    );
+                    return;
+                }
                 cx.notify();
             })),
         );
@@ -367,7 +398,8 @@ fn render_status_and_engine_bar(
         );
 
     if expanded
-        && let Some(panel) = render_engine_controls(lane, session_key, session_entry, chat, cx)
+        && let Some(panel) =
+            render_engine_controls(shell, lane, session_key, session_entry, chat, cx)
     {
         wrapper = wrapper.child(panel);
     } else if !cwd.is_empty() && chat.items.is_empty() {
@@ -394,6 +426,7 @@ fn session_has_engine_controls(entry: Option<&LaneSessionEntryWire>, chat: &Chat
 }
 
 fn render_engine_controls(
+    shell: &VpShell,
     lane: &str,
     session_key: u32,
     entry: Option<&LaneSessionEntryWire>,
@@ -752,49 +785,186 @@ fn render_engine_controls(
             }
             any_added = true;
         }
-        if let Some(choices) = cfg.permission_choices.as_ref()
-            && !choices.is_empty()
-            && let Some(thread_id) = chat
-                .history_thread_id
-                .clone()
-                .or_else(|| chat.header_session_id.clone())
+        if let Some(thread_id) = chat
+            .history_thread_id
+            .clone()
+            .or_else(|| chat.header_session_id.clone())
         {
-            let ids: Vec<String> = choices.iter().map(|c| c.id.clone()).collect();
-            let labels: Vec<String> = choices.iter().map(|c| c.label.clone()).collect();
-            let cur_perm = chat.permission_mode.as_deref().unwrap_or("");
-            let selected_idx = ids.iter().position(|id| id == cur_perm).unwrap_or(0);
-            let lane_owned = lane.to_string();
-            let weak = cx.weak_entity();
-            controls = controls.child(
-                CreoSelect::new(
-                    SharedString::from(format!("codex-perm-{session_key}")),
-                    labels,
-                    selected_idx,
-                )
-                .label("Codex Permissions")
-                .on_select(move |idx, _win, cx| {
-                    let Some(choice_id) = ids.get(*idx) else {
-                        return;
-                    };
-                    let mut action = serde_json::json!({
-                        "kind": "permissions",
-                        "choice": choice_id,
-                    });
-                    if choice_id == "full-access" {
-                        action["confirmed"] = serde_json::Value::Bool(true);
+            if let Some(choices) = cfg.permission_choices.as_ref()
+                && !choices.is_empty()
+            {
+                let active_id = cfg.current_permission_choice_id();
+                let mut perm_chips = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(logical_px(tokens::SPACING_XS));
+                let mut disabled_notes = Vec::new();
+                for choice in choices {
+                    let is_selected = active_id == Some(choice.id.as_str());
+                    let is_disabled = choice.disabled_reason.is_some();
+                    if let Some(reason) = choice.disabled_reason.as_deref() {
+                        disabled_notes.push(format!("{}: {reason}", choice.label));
                     }
-                    let _ = weak.update(cx, |shell, cx| {
+                    let choice_id = choice.id.clone();
+                    let lane_owned = lane.to_string();
+                    let tid = thread_id.clone();
+                    perm_chips = perm_chips.child(
+                        CreoButton::new(
+                            SharedString::from(format!("codex-perm-{session_key}-{}", choice.id)),
+                            SharedString::from(choice.label.clone()),
+                        )
+                        .variant(CreoButtonVariant::Secondary)
+                        .size(CreoButtonSize::S)
+                        .selected(is_selected)
+                        .disabled(is_disabled)
+                        .on_click(cx.listener(
+                            move |shell, _ev, _win, cx| {
+                                if choice_id == "full-access" {
+                                    shell.chat_ui.pending_codex_full_access =
+                                        Some((lane_owned.clone(), session_key, tid.clone()));
+                                    cx.notify();
+                                } else {
+                                    shell.chat_ui.pending_codex_full_access = None;
+                                    shell.send_codex_input(
+                                        lane_owned.clone(),
+                                        session_key,
+                                        tid.clone(),
+                                        serde_json::json!({
+                                            "kind": "permissions",
+                                            "choice": choice_id,
+                                        }),
+                                        cx,
+                                    );
+                                }
+                            },
+                        )),
+                    );
+                }
+
+                let mut perm_section = div()
+                    .flex()
+                    .flex_col()
+                    .gap(logical_px(4.0))
+                    .child(
+                        div()
+                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                            .text_color(to_rgba(theme.text_secondary))
+                            .child("Codex Permissions"),
+                    )
+                    .child(perm_chips);
+
+                if !disabled_notes.is_empty() {
+                    perm_section = perm_section.child(
+                        div()
+                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                            .text_color(to_rgba(theme.text_tertiary))
+                            .child(SharedString::from(disabled_notes.join(" / "))),
+                    );
+                }
+
+                if let Some((p_lane, p_sess, p_tid)) =
+                    shell.chat_ui.pending_codex_full_access.as_ref()
+                    && p_lane == lane
+                    && *p_sess == session_key
+                {
+                    let confirm_lane = p_lane.clone();
+                    let confirm_sess = *p_sess;
+                    let confirm_tid = p_tid.clone();
+                    perm_section = perm_section.child(
+                        CreoSurface::new()
+                            .elevation(SurfaceElevation::Emphasis)
+                            .padding(SurfacePadding::Xs)
+                            .map_div(|d| {
+                                d.w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(logical_px(tokens::SPACING_XS))
+                            })
+                            .child(
+                                CreoPill::new(
+                                    "フルアクセスはファイルとネットワークの制限を外します。適用しますか？",
+                                )
+                                .variant(CreoPillVariant::Warning)
+                                .size(CreoPillSize::S),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(logical_px(tokens::SPACING_XS))
+                                    .child(
+                                        CreoButton::new(
+                                            SharedString::from(format!(
+                                                "codex-full-access-confirm-{session_key}"
+                                            )),
+                                            "フルアクセスを適用",
+                                        )
+                                        .variant(CreoButtonVariant::Danger)
+                                        .size(CreoButtonSize::S)
+                                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                                            shell.chat_ui.pending_codex_full_access = None;
+                                            shell.send_codex_input(
+                                                confirm_lane.clone(),
+                                                confirm_sess,
+                                                confirm_tid.clone(),
+                                                serde_json::json!({
+                                                    "kind": "permissions",
+                                                    "choice": "full-access",
+                                                    "confirmed": true,
+                                                }),
+                                                cx,
+                                            );
+                                        })),
+                                    )
+                                    .child(
+                                        CreoButton::new(
+                                            SharedString::from(format!(
+                                                "codex-full-access-cancel-{session_key}"
+                                            )),
+                                            "キャンセル",
+                                        )
+                                        .variant(CreoButtonVariant::Ghost)
+                                        .size(CreoButtonSize::S)
+                                        .on_click(cx.listener(|shell, _ev, _win, cx| {
+                                            shell.chat_ui.pending_codex_full_access = None;
+                                            cx.notify();
+                                        })),
+                                    ),
+                            ),
+                    );
+                }
+
+                controls = controls.child(perm_section);
+                any_added = true;
+            } else {
+                let lane_load = lane.to_string();
+                let tid_load = thread_id.clone();
+                controls = controls.child(
+                    CreoButton::new(
+                        SharedString::from(format!("codex-load-perms-{session_key}")),
+                        "Codex 権限候補を読み込む",
+                    )
+                    .variant(CreoButtonVariant::Secondary)
+                    .size(CreoButtonSize::S)
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell
+                            .chat_ui
+                            .codex_perm_options_requested
+                            .insert((lane_load.clone(), session_key));
                         shell.send_codex_input(
-                            lane_owned.clone(),
+                            lane_load.clone(),
                             session_key,
-                            thread_id.clone(),
-                            action,
+                            tid_load.clone(),
+                            serde_json::json!({ "kind": "permission_options" }),
                             cx,
                         );
-                    });
-                }),
-            );
-            any_added = true;
+                    })),
+                );
+                any_added = true;
+            }
         }
     }
 
@@ -1304,17 +1474,14 @@ fn render_single_item(
 
             let prefix = format!("asst:{lane}:{session_key}:{id}");
             let copied_key = shell.chat_ui.copied_code_key.clone();
-            let weak = cx.weak_entity();
             let md = render_markdown(
                 &prefix,
                 text,
                 &mut shell.chat_ui.text_cache,
                 copied_key.as_deref(),
-                move |block_id, _code, cx| {
-                    let _ = weak.update(cx, |shell, cx| {
-                        shell.chat_ui.copied_code_key = Some(block_id);
-                        cx.notify();
-                    });
+                |shell, block_id, _code, cx| {
+                    shell.chat_ui.copied_code_key = Some(block_id);
+                    cx.notify();
                 },
                 cx,
             );
@@ -2188,17 +2355,14 @@ fn render_plan_approval_card(
 
     let prefix = format!("plan-card:{lane}:{session_key}:{request_id}");
     let copied_key = shell.chat_ui.copied_code_key.clone();
-    let weak = cx.weak_entity();
     let body = render_markdown(
         &prefix,
         &plan_text,
         &mut shell.chat_ui.text_cache,
         copied_key.as_deref(),
-        move |block_id, _code, cx| {
-            let _ = weak.update(cx, |shell, cx| {
-                shell.chat_ui.copied_code_key = Some(block_id);
-                cx.notify();
-            });
+        |shell, block_id, _code, cx| {
+            shell.chat_ui.copied_code_key = Some(block_id);
+            cx.notify();
         },
         cx,
     );
@@ -2509,23 +2673,13 @@ fn render_codex_interaction_card(
                 );
         }
 
-        let mut field_answers = BTreeMap::new();
-        let mut can_submit = req.can_accept;
-        if elic.url.is_some() {
-            can_submit &= drafts.get("url-complete").map(String::as_str) == Some("true");
-        }
+        let (field_answers, can_submit) = evaluate_mcp_elicitation(elic, &drafts, req.can_accept);
         for field in &elic.fields {
             let cur_val = drafts
                 .get(&field.id)
                 .cloned()
                 .or_else(|| field.default_value.clone())
                 .unwrap_or_default();
-            if field.required && cur_val.trim().is_empty() {
-                can_submit = false;
-            }
-            if !cur_val.is_empty() || field.kind == "string" {
-                field_answers.insert(field.id.clone(), cur_val.clone());
-            }
             let input_entity = shell.chat_ui.ensure_codex_field_input(
                 &req.request_id,
                 &field.id,
@@ -3004,10 +3158,11 @@ fn render_composer(
 ) -> AnyElement {
     let theme = cx.creo_theme();
     let is_composing = shell.chat_input.read(cx).is_composing();
+    let prompt_empty = shell.chat_input.read(cx).text().trim().is_empty();
     let voice_phase = shell.chat_ui.voice_phase;
     let is_recording = voice_phase == VoiceUiPhase::Recording;
     let is_transcribing = voice_phase == VoiceUiPhase::Transcribing;
-    let send_disabled = is_composing || is_recording || is_transcribing;
+    let send_disabled = is_composing || is_recording || is_transcribing || prompt_empty;
 
     let mut wrapper = div()
         .w_full()
@@ -3279,7 +3434,12 @@ impl VpShell {
         cx: &mut Context<Self>,
     ) {
         let trimmed = prompt.trim().to_string();
-        if trimmed.is_empty() && self.chat_ui.attached_images.is_empty() {
+        if trimmed.is_empty() {
+            if !self.chat_ui.attached_images.is_empty() {
+                self.chat_ui.attachment_error =
+                    Some("画像とあわせてメッセージを入力してください".to_string());
+                cx.notify();
+            }
             return;
         }
         let Some((lane, session)) = self.active_lane_and_session() else {

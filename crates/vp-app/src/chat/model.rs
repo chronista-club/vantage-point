@@ -533,6 +533,28 @@ pub struct CodexPermissionChoice {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexRuntime {
+    #[serde(default)]
+    pub approval: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub reviewer: Option<String>,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub sandbox: String,
+    #[serde(default)]
+    pub network_access: Option<bool>,
+    #[serde(default)]
+    pub writable_roots: Vec<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodexConfigView {
     #[serde(default)]
     pub models: Vec<CodexModel>,
@@ -545,7 +567,64 @@ pub struct CodexConfigView {
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
+    pub runtime: Option<Box<CodexRuntime>>,
+    #[serde(default)]
     pub permission_choices: Option<Vec<CodexPermissionChoice>>,
+}
+
+impl CodexConfigView {
+    /// Resolve the active Codex permission choice ID from `runtime.preset` or `runtime.profile`
+    /// (`Codex` does not emit `permission_mode` events).
+    #[must_use]
+    pub fn current_permission_choice_id(&self) -> Option<&str> {
+        let rt = self.runtime.as_deref()?;
+        if let Some(preset) = rt.preset.as_deref().filter(|s| !s.is_empty()) {
+            return Some(preset);
+        }
+        match rt.profile.as_deref() {
+            Some(":read-only") => Some("read-only"),
+            Some(":workspace") => {
+                if rt.reviewer.as_deref() == Some("auto_review") {
+                    Some("auto-review")
+                } else {
+                    Some("standard")
+                }
+            }
+            Some(":danger-full-access") => Some("full-access"),
+            Some(other) if !other.is_empty() => Some(other),
+            _ => None,
+        }
+    }
+}
+
+/// Evaluate MCP elicitation form fields into `(answers, can_submit)`.
+/// Optional unentered fields (empty string) are omitted so JSON Schema validation
+/// (`format`, `minLength`, `enum`) on the daemon does not reject `""`.
+#[must_use]
+pub fn evaluate_mcp_elicitation(
+    elic: &CodexElicitation,
+    drafts: &BTreeMap<String, String>,
+    can_accept: bool,
+) -> (BTreeMap<String, String>, bool) {
+    let mut answers = BTreeMap::new();
+    let mut can_submit = can_accept;
+    if elic.url.is_some() {
+        can_submit &= drafts.get("url-complete").map(String::as_str) == Some("true");
+    }
+    for field in &elic.fields {
+        let cur_val = drafts
+            .get(&field.id)
+            .cloned()
+            .or_else(|| field.default_value.clone())
+            .unwrap_or_default();
+        if field.required && cur_val.trim().is_empty() {
+            can_submit = false;
+        }
+        if field.required || !cur_val.is_empty() {
+            answers.insert(field.id.clone(), cur_val);
+        }
+    }
+    (answers, can_submit)
 }
 
 /// ACP dynamic configuration option mirrored from `crates/vantage-point/src/conversation/acp_config.rs`.
@@ -2016,8 +2095,11 @@ fn value_to_display_string(v: &Value) -> String {
 // Engine Settings JSON Builders (daemon `conversation_set_settings` contract)
 // ---------------------------------------------------------------------------
 
-/// Build an `EngineSettings` JSON payload for an ACP engine (`agy`, `muse`, `grok`, `opencode`)
-/// updating a single option id (`model`, `thought_level`, `mode`, `reasoning_effort`, ...).
+/// Build an `EngineSettings` JSON payload for an ACP engine (`agy`, `muse`, `grok`)
+/// updating a single option id (`model`, `thought_level`, `mode`, `reasoning_effort`).
+///
+/// Only engine-accepted keys are emitted (crucial for `GrokSettings`, which has
+/// `#[serde(deny_unknown_fields)]` and accepts only `model` and `reasoning_effort`).
 #[must_use]
 pub fn build_acp_settings_payload(
     agent: &str,
@@ -2025,29 +2107,41 @@ pub fn build_acp_settings_payload(
     changed_id: &str,
     changed_value: &str,
 ) -> Option<Value> {
-    let mut map = serde_json::Map::new();
-    for opt in current_options {
-        let val = if opt.id == changed_id {
-            changed_value
-        } else {
-            opt.current_value.as_str()
-        };
-        if !val.is_empty() {
-            map.insert(opt.id.clone(), Value::String(val.to_string()));
-        }
+    let (key, allowed_keys): (&str, &[&str]) = match agent {
+        "agy" => ("agy", &["model", "thought_level", "mode"]),
+        "muse" => ("muse", &["model", "mode"]),
+        "grok" => ("grok", &["model", "reasoning_effort"]),
+        _ => return None,
+    };
+    if !allowed_keys.contains(&changed_id) || changed_value.is_empty() {
+        return None;
     }
-    if !map.contains_key(changed_id) && !changed_value.is_empty() {
+
+    let mut map = serde_json::Map::new();
+    if agent == "grok" {
+        // Send only the changed axis for Grok so daemon-side effort normalization works cleanly
+        // and unknown ACP config options never trigger `deny_unknown_fields`.
         map.insert(
             changed_id.to_string(),
             Value::String(changed_value.to_string()),
         );
+    } else {
+        for opt in current_options {
+            if !allowed_keys.contains(&opt.id.as_str()) {
+                continue;
+            }
+            let val = if opt.id == changed_id {
+                changed_value
+            } else {
+                opt.current_value.as_str()
+            };
+            if !val.is_empty() {
+                map.insert(opt.id.clone(), Value::String(val.to_string()));
+            }
+        }
+        map.entry(changed_id.to_string())
+            .or_insert_with(|| Value::String(changed_value.to_string()));
     }
-    let key = match agent {
-        "agy" => "agy",
-        "muse" => "muse",
-        "grok" => "grok",
-        _ => return None,
-    };
     Some(serde_json::json!({ key: Value::Object(map) }))
 }
 
@@ -2517,15 +2611,114 @@ mod tests {
             build_codex_settings_payload("gpt-5", "medium"),
             json!({"codex": {"model": "gpt-5", "effort": "medium"}})
         );
-        let opts = vec![AcpConfigOption {
-            id: "thought_level".into(),
-            name: "Thinking".into(),
-            current_value: "low".into(),
-            choices: vec![],
-        }];
+        let opts = vec![
+            AcpConfigOption {
+                id: "thought_level".into(),
+                name: "Thinking".into(),
+                current_value: "low".into(),
+                choices: vec![],
+            },
+            AcpConfigOption {
+                id: "unknown_extra".into(),
+                name: "Extra".into(),
+                current_value: "foo".into(),
+                choices: vec![],
+            },
+        ];
         assert_eq!(
             build_acp_settings_payload("agy", &opts, "thought_level", "high"),
             Some(json!({"agy": {"thought_level": "high"}}))
+        );
+        // Grok uses `#[serde(deny_unknown_fields)]`: only `model` and `reasoning_effort` are allowed.
+        let grok_opts = vec![
+            AcpConfigOption {
+                id: "model".into(),
+                name: "Model".into(),
+                current_value: "grok-4".into(),
+                choices: vec![],
+            },
+            AcpConfigOption {
+                id: "mode".into(),
+                name: "Mode".into(),
+                current_value: "auto".into(),
+                choices: vec![],
+            },
+        ];
+        assert_eq!(
+            build_acp_settings_payload("grok", &grok_opts, "reasoning_effort", "high"),
+            Some(json!({"grok": {"reasoning_effort": "high"}}))
+        );
+        assert_eq!(
+            build_acp_settings_payload("grok", &grok_opts, "mode", "plan"),
+            None
+        );
+    }
+
+    #[test]
+    fn codex_config_runtime_resolves_active_permission_choice() {
+        let cfg: CodexConfigView = serde_json::from_value(json!({
+            "models": [],
+            "runtime": {
+                "approval": "on-request",
+                "sandbox": "workspace-write",
+                "profile": ":workspace",
+                "reviewer": "auto_review"
+            }
+        }))
+        .unwrap();
+        assert_eq!(cfg.current_permission_choice_id(), Some("auto-review"));
+
+        let preset_cfg: CodexConfigView = serde_json::from_value(json!({
+            "models": [],
+            "runtime": {
+                "approval": "never",
+                "sandbox": "danger-full-access",
+                "preset": "full-access",
+                "profile": ":danger-full-access"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            preset_cfg.current_permission_choice_id(),
+            Some("full-access")
+        );
+    }
+
+    #[test]
+    fn mcp_elicitation_omits_optional_empty_string_fields() {
+        let elic = CodexElicitation {
+            server_name: "demo".into(),
+            message: "fill form".into(),
+            url: None,
+            fields: vec![
+                CodexElicitationField {
+                    id: "req_name".into(),
+                    title: "Name".into(),
+                    description: String::new(),
+                    kind: "string".into(),
+                    required: true,
+                    options: vec![],
+                    default_value: None,
+                },
+                CodexElicitationField {
+                    id: "opt_email".into(),
+                    title: "Email".into(),
+                    description: String::new(),
+                    kind: "string".into(),
+                    required: false,
+                    options: vec![],
+                    default_value: None,
+                },
+            ],
+        };
+        let mut drafts = BTreeMap::new();
+        drafts.insert("req_name".into(), "Alice".into());
+        let (answers, can_submit) = evaluate_mcp_elicitation(&elic, &drafts, true);
+        assert!(can_submit);
+        assert_eq!(answers.get("req_name").map(String::as_str), Some("Alice"));
+        assert!(
+            !answers.contains_key("opt_email"),
+            "optional empty string must be omitted"
         );
     }
 

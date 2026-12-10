@@ -385,7 +385,7 @@ pub fn render_markdown<V: 'static>(
     src: &str,
     cache: &mut SelectableTextCache,
     copied_key: Option<&str>,
-    on_copy: impl Fn(String, String, &mut Context<V>) + Clone + 'static,
+    on_copy: impl Fn(&mut V, String, String, &mut Context<V>) + Clone + 'static,
     cx: &mut Context<V>,
 ) -> AnyElement {
     let theme = cx.creo_theme();
@@ -628,9 +628,9 @@ pub fn render_markdown<V: 'static>(
                         .variant(CreoButtonVariant::Ghost)
                         .size(CreoButtonSize::S)
                         .on_click(cx.listener(
-                            move |_view, _ev, _win, cx| {
+                            move |view, _ev, _win, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy_code.clone()));
-                                on_copy_cb(copy_id.clone(), copy_code.clone(), cx);
+                                on_copy_cb(view, copy_id.clone(), copy_code.clone(), cx);
                             },
                         )),
                     );
