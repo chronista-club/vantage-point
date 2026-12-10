@@ -1,11 +1,25 @@
 //! Address async results to their originating window, never the currently focused one.
+use std::fmt;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
 
 static NEXT_SCOPE: AtomicU64 = AtomicU64::new(1);
-use tao::{event_loop::EventLoopClosed, window::WindowId};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WindowId(pub u64);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventLoopClosed<T>(pub T);
+
+impl<T> fmt::Display for EventLoopClosed<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("event loop closed")
+    }
+}
+
+impl<T: fmt::Debug> std::error::Error for EventLoopClosed<T> {}
 
 #[derive(Debug, Clone)]
 pub struct RoutedEvent<T> {
@@ -25,14 +39,23 @@ pub struct EventLoopProxy<T> {
 }
 
 impl<T: Send + 'static> EventLoopProxy<T> {
-    pub fn new(
-        proxy: tao::event_loop::EventLoopProxy<RoutedEvent<T>>,
+    /// Create a reactive `(EventLoopProxy, async_channel::Receiver)` pair for GPUI event dispatch.
+    pub fn channel(window_id: Option<WindowId>) -> (Self, async_channel::Receiver<RoutedEvent<T>>) {
+        let (tx, rx) = async_channel::unbounded();
+        (Self::from_sender(tx, window_id), rx)
+    }
+
+    /// Bind an `EventLoopProxy` to an existing `async_channel::Sender` (e.g. shared app + window bus).
+    pub fn from_sender(
+        tx: async_channel::Sender<RoutedEvent<T>>,
         window_id: Option<WindowId>,
     ) -> Self {
         Self::with_sender(window_id, move |event| {
-            proxy
-                .send_event(event)
-                .map_err(|e| EventLoopClosed(e.0.event))
+            tx.try_send(event).map_err(|e| match e {
+                async_channel::TrySendError::Full(ev) | async_channel::TrySendError::Closed(ev) => {
+                    EventLoopClosed(ev.event)
+                }
+            })
         })
     }
 
@@ -80,7 +103,7 @@ mod tests {
 
     #[test]
     fn cloned_sender_retains_window_address_and_close_invalidates_all_clones() {
-        let id = unsafe { WindowId::dummy() };
+        let id = WindowId(1);
         let (tx, rx) = std::sync::mpsc::channel();
         let proxy = EventLoopProxy::with_sender(Some(id), move |e| {
             tx.send(e).unwrap();
@@ -98,7 +121,7 @@ mod tests {
 
     #[test]
     fn queued_reply_cannot_reach_a_replacement_window_with_the_same_native_id() {
-        let id = unsafe { WindowId::dummy() };
+        let id = WindowId(42);
         let (tx, rx) = std::sync::mpsc::channel();
         let old = EventLoopProxy::with_sender(Some(id), move |e| {
             tx.send(e).unwrap();
@@ -123,5 +146,18 @@ mod tests {
             .unwrap();
         let other = EventLoopProxy::<()>::with_sender(None, |_| Ok(()));
         assert!(other.send_event(()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn channel_delivers_routed_events_and_stops_when_receiver_drops() {
+        let id = WindowId(7);
+        let (proxy, rx) = EventLoopProxy::channel(Some(id));
+        proxy.send_event("hello").unwrap();
+        let routed = rx.recv().await.unwrap();
+        assert_eq!(routed.window_id, Some(id));
+        assert_eq!(routed.event, "hello");
+        assert!(proxy.accepts(routed.scope));
+        drop(rx);
+        assert_eq!(proxy.send_event("dropped"), Err(EventLoopClosed("dropped")));
     }
 }

@@ -47,7 +47,6 @@ pub enum AppEvent {
         client_seq: i64,
         fetched: Option<serde_json::Value>,
     },
-    PasteText(String),
     OscNotification {
         lane: String,
         code: u32,
@@ -60,16 +59,6 @@ pub enum AppEvent {
     AgentsResult {
         repo_path: String,
         agents: Vec<crate::daemon_wire::AgentInfo>,
-        error: Option<String>,
-    },
-    /// bundle 評価前に撃った push は届かないので、これを受けて現在の状態を丸ごと撃ち直す（全て idempotent）。
-    /// 新しい面の replay はここに足す。
-    WebviewReady,
-    InkSnapshot {
-        rect: crate::webview::ink_snapshot::InkRect,
-    },
-    InkSnapshotReady {
-        path: Option<String>,
         error: Option<String>,
     },
     VoiceStart {
@@ -95,7 +84,7 @@ pub enum AppEvent {
     },
     CodeEntriesResult {
         lane: String,
-        entries: Vec<crate::webview::file_explorer::Entry>,
+        entries: Vec<crate::file_explorer::Entry>,
         truncated: bool,
     },
     LanePrsFetch {

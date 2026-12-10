@@ -1,8 +1,8 @@
-//! Vantage Point native app — ライブラリ層。
+//! Vantage Point native app — ライブラリ層（GPUI + `creo-ui-gpui`）。
 //!
-//! ⚠️ tao の event loop が macOS main thread を専有し Tokio runtime context が無いので、bare `tokio::spawn` は
-//! 「no reactor running」で panic する。async work は `app::run()` の shared runtime の `rt_handle` 経由で投げる
-//! （`clippy.toml` の `disallowed-methods` で compile-time に禁止）。
+//! ⚠️ GPUI が main thread の UI イベントループを専有し Tokio runtime context が無いので、bare `tokio::spawn` は
+//! 「no reactor running」で panic する。async work は `app::run()` が専用スレッドで起動する shared runtime の
+//! `rt_handle` 経由で投げる（`clippy.toml` の `disallowed-methods` で compile-time に禁止）。
 
 #![deny(clippy::disallowed_methods)]
 
@@ -11,8 +11,11 @@ pub mod conversation_submission;
 pub mod daemon;
 pub mod daemon_wire;
 pub mod debug_log;
+pub mod event_proxy;
 pub mod events;
+pub mod file_explorer;
 pub mod flows;
+pub mod gear;
 pub mod generated;
 pub mod icon;
 pub mod lane;
@@ -28,8 +31,6 @@ pub mod settings;
 #[cfg(test)]
 mod test_env;
 pub mod tray;
+pub mod ui;
 pub mod usage;
 pub mod voice;
-pub mod webview;
-
-pub mod event_proxy;
