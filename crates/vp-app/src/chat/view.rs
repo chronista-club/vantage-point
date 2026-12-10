@@ -38,9 +38,297 @@ pub enum VoiceUiPhase {
     Transcribing,
 }
 
+/// Distance from the bottom (in logical pixels) within which the chat timeline
+/// is considered "near bottom" and eligible for automatic scroll follow.
+pub const CHAT_AUTOSCROLL_THRESHOLD_PX: f32 = 48.0;
+
+const CHAT_SCROLL_EPSILON_PX: f32 = 0.5;
+
+/// Sanitize and clamp GPUI `ScrollHandle` vertical metrics to valid prepaint bounds:
+/// - `max_offset_y`: clamped to `>= 0.0` (non-finite -> `0.0`)
+/// - `offset_y`: clamped to `[-sanitized_max_offset_y, 0.0]` (`NaN` -> `0.0`; `+/-Inf` clamped into bounds)
+///
+/// GPUI's `ScrollEvent` handler (`gpui/src/elements/div.rs:3503-3507`) mutates
+/// `scroll_offset.y += delta_y` unclamped and notifies the view before `prepaint`
+/// clamps `scroll_offset.y` into `[-scroll_max.y, 0.0]` (`div.rs:2599`). Clamping
+/// here prevents downward overscroll rebound from looking like an upward scroll.
+#[must_use]
+fn sanitize_scroll_metrics(offset_y: f32, max_offset_y: f32) -> (f32, f32) {
+    let clamped_max = if max_offset_y.is_finite() && max_offset_y > 0.0 {
+        max_offset_y
+    } else {
+        0.0
+    };
+    let clamped_offset = if offset_y.is_nan() {
+        0.0
+    } else {
+        offset_y.clamp(-clamped_max, 0.0)
+    };
+    (clamped_offset, clamped_max)
+}
+
+/// Returns `true` when the GPUI `ScrollHandle` vertical offset is within
+/// `threshold_px` of the bottom (or when the content is not vertically scrollable).
+///
+/// GPUI 0.3.0 `ScrollHandle` coordinate convention (`gpui/src/elements/div.rs`):
+/// - `max_offset.y >= 0.0` (`(padded_content_size - bounds.size).max(0.0)`).
+/// - `offset.y <= 0.0` at rest (`0.0` at top, `-max_offset.y` at bottom).
+/// - Between a wheel event and the next `prepaint`, `offset.y` may momentarily
+///   overshoot `0.0` or `-max_offset.y`, so we clamp it into `[-max_offset_y, 0.0]`.
+#[must_use]
+pub fn is_offset_near_bottom(offset_y: f32, max_offset_y: f32, threshold_px: f32) -> bool {
+    let (clamped_offset_y, clamped_max_offset_y) = sanitize_scroll_metrics(offset_y, max_offset_y);
+    if clamped_max_offset_y <= 1.0 {
+        return true;
+    }
+    let distance_from_bottom = (clamped_max_offset_y + clamped_offset_y).max(0.0);
+    let clamped_threshold = if threshold_px.is_finite() {
+        threshold_px.max(0.0)
+    } else if threshold_px == f32::INFINITY {
+        f32::INFINITY
+    } else {
+        0.0
+    };
+    distance_from_bottom <= clamped_threshold
+}
+
+/// Compact fingerprint of rendered chat timeline content used to detect
+/// streaming chunks, parallel tool/subagent updates, Codex interactions,
+/// and tail card changes between frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChatTimelineFingerprint {
+    pub content_rev: u64,
+    pub item_count: usize,
+    pub is_streaming: bool,
+    pub pending_followup_len: usize,
+}
+
+impl ChatTimelineFingerprint {
+    #[must_use]
+    pub fn from_state(chat: &ChatState) -> Self {
+        Self {
+            content_rev: chat.content_rev,
+            item_count: chat.items.len(),
+            is_streaming: chat.is_streaming,
+            pending_followup_len: chat.pending_followup.as_deref().map_or(0, str::len),
+        }
+    }
+}
+
+/// Returns `true` if a flushed pending follow-up belongs to the currently active `(lane, session)`.
+#[must_use]
+fn should_scroll_after_followup_flush(
+    active: Option<&(String, u32)>,
+    flushed_lane: &str,
+    flushed_session: u32,
+) -> bool {
+    active.is_some_and(|(active_lane, active_session)| {
+        active_lane == flushed_lane && *active_session == flushed_session
+    })
+}
+
+/// Per-frame scroll action computed by [`ChatAutoScrollState::sync_frame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatScrollDecision {
+    pub scroll_to_bottom: bool,
+    pub show_jump_to_bottom: bool,
+}
+
+/// Pure state machine driving smart bottom-pinned auto-scroll for the GPUI chat timeline.
+#[derive(Debug, Clone)]
+pub struct ChatAutoScrollState {
+    pub pinned_to_bottom: bool,
+    pub active_scroll_target: Option<(String, u32)>,
+    last_fingerprint: Option<ChatTimelineFingerprint>,
+    last_history_load_seq: u64,
+    last_offset_y: Option<f32>,
+    last_max_offset_y: Option<f32>,
+    force_scroll_next_frame: bool,
+    just_scrolled_to_bottom: bool,
+}
+
+impl Default for ChatAutoScrollState {
+    fn default() -> Self {
+        Self {
+            pinned_to_bottom: true,
+            active_scroll_target: None,
+            last_fingerprint: None,
+            last_history_load_seq: 0,
+            last_offset_y: None,
+            last_max_offset_y: None,
+            force_scroll_next_frame: false,
+            just_scrolled_to_bottom: false,
+        }
+    }
+}
+
+impl ChatAutoScrollState {
+    /// Unconditionally re-pin and request a scroll-to-bottom on the next render frame
+    /// (used for user prompt submission, pending follow-up flush, and the jump button).
+    pub fn request_scroll_to_bottom(&mut self) {
+        self.pinned_to_bottom = true;
+        self.force_scroll_next_frame = true;
+    }
+
+    /// Reconcile `active_scroll_target` on frames where `render_chat_view` does not run:
+    /// - `None`: no Chat timeline is active (e.g. TUI session or no active lane) -> clear target
+    ///   so returning to any Chat `(lane, session)` triggers a fresh scroll-to-bottom.
+    /// - `Some((lane, session_key))`: a Chat `(lane, session)` is still active but temporarily
+    ///   hidden (e.g. Board is maximized) -> preserve scroll state if it matches the existing
+    ///   target, or clear target if the user switched lane/session while hidden.
+    pub fn sync_inactive_target(&mut self, hidden_chat_target: Option<(&str, u32)>) {
+        match hidden_chat_target {
+            None => {
+                self.active_scroll_target = None;
+            }
+            Some((lane, session_key)) => {
+                if self
+                    .active_scroll_target
+                    .as_ref()
+                    .is_some_and(|(prev_lane, prev_sess)| {
+                        prev_lane != lane || *prev_sess != session_key
+                    })
+                {
+                    self.active_scroll_target = None;
+                }
+            }
+        }
+    }
+
+    /// Evaluate the current frame's target, timeline fingerprint, history load sequence,
+    /// and `ScrollHandle` metrics (`offset().y`, `max_offset().y`).
+    #[must_use]
+    pub fn sync_frame(
+        &mut self,
+        lane: &str,
+        session_key: u32,
+        fingerprint: ChatTimelineFingerprint,
+        history_load_seq: u64,
+        offset_y: f32,
+        max_offset_y: f32,
+    ) -> ChatScrollDecision {
+        let (clamped_offset_y, clamped_max_offset_y) =
+            sanitize_scroll_metrics(offset_y, max_offset_y);
+        let distance_from_bottom = (clamped_max_offset_y + clamped_offset_y).max(0.0);
+        let near_bottom = is_offset_near_bottom(
+            clamped_offset_y,
+            clamped_max_offset_y,
+            CHAT_AUTOSCROLL_THRESHOLD_PX,
+        );
+
+        let target_changed = self
+            .active_scroll_target
+            .as_ref()
+            .is_none_or(|(prev_lane, prev_sess)| prev_lane != lane || *prev_sess != session_key);
+
+        let prev_item_count = self.last_fingerprint.map_or(0, |fp| fp.item_count);
+        let history_loaded = !target_changed && history_load_seq != self.last_history_load_seq;
+        let populated_from_empty =
+            !target_changed && prev_item_count == 0 && fingerprint.item_count > 0;
+        let forced = std::mem::take(&mut self.force_scroll_next_frame);
+        let was_just_scrolled = std::mem::take(&mut self.just_scrolled_to_bottom);
+
+        let fingerprint_changed = self.last_fingerprint.is_none_or(|prev| prev != fingerprint);
+
+        let mut should_scroll = false;
+
+        if target_changed || history_loaded || populated_from_empty || forced {
+            self.pinned_to_bottom = true;
+            should_scroll = true;
+        } else {
+            if was_just_scrolled {
+                // Previous frame's prepaint applied `scroll_offset.y = -scroll_max.y` (distance 0).
+                // If the viewport is now away from exact bottom on a scrollable list, the user
+                // scrolled upward after prepaint — unpin immediately so streaming won't trap them.
+                let scrolled_up_after_jump =
+                    clamped_max_offset_y > 1.0 && distance_from_bottom > CHAT_SCROLL_EPSILON_PX;
+                self.pinned_to_bottom = !scrolled_up_after_jump;
+            } else {
+                let user_scrolled_up = distance_from_bottom > CHAT_SCROLL_EPSILON_PX
+                    && self
+                        .last_offset_y
+                        .is_some_and(|prev_o| clamped_offset_y > prev_o + CHAT_SCROLL_EPSILON_PX);
+                let user_scrolled_down = self
+                    .last_offset_y
+                    .is_some_and(|prev_o| clamped_offset_y + CHAT_SCROLL_EPSILON_PX < prev_o);
+                let content_grew = self
+                    .last_max_offset_y
+                    .is_some_and(|prev_m| clamped_max_offset_y > prev_m);
+
+                if clamped_max_offset_y <= 1.0 {
+                    self.pinned_to_bottom = true;
+                } else if user_scrolled_up {
+                    // Any explicit upward user scroll unpins immediately (even within 48px)
+                    // so fast streaming chunks cannot reset incremental scroll progress to 0px.
+                    self.pinned_to_bottom = false;
+                } else if near_bottom {
+                    // Re-pin when the user scrolls back down into the bottom band or reaches
+                    // exact bottom (not on partial layout shrink while paused unpinned).
+                    if self.pinned_to_bottom
+                        || user_scrolled_down
+                        || distance_from_bottom <= CHAT_SCROLL_EPSILON_PX
+                    {
+                        self.pinned_to_bottom = true;
+                    }
+                } else if self.pinned_to_bottom {
+                    // Pinned, not near bottom, and the user did NOT scroll up:
+                    // if `max_offset_y` grew (long chunk / layout growth), stay pinned & catch up.
+                    if content_grew {
+                        should_scroll = true;
+                    } else {
+                        self.pinned_to_bottom = false;
+                    }
+                }
+            }
+
+            if fingerprint_changed && self.pinned_to_bottom {
+                should_scroll = true;
+            }
+        }
+
+        if target_changed {
+            self.active_scroll_target = Some((lane.to_string(), session_key));
+        }
+        self.last_fingerprint = Some(fingerprint);
+        self.last_history_load_seq = history_load_seq;
+        // Treat `last_offset_y` as an anchor offset so repeated sub-epsilon ScrollEvents
+        // (e.g. +0.4px/frame) accumulate past `CHAT_SCROLL_EPSILON_PX` instead of drifting
+        // silently without tripping `user_scrolled_up` / `user_scrolled_down`.
+        if target_changed || history_loaded || populated_from_empty || forced || should_scroll {
+            self.last_offset_y = Some(clamped_offset_y);
+        } else if was_just_scrolled {
+            self.last_offset_y = Some(if distance_from_bottom <= CHAT_SCROLL_EPSILON_PX {
+                -clamped_max_offset_y
+            } else {
+                clamped_offset_y
+            });
+        } else if self
+            .last_offset_y
+            .is_none_or(|prev_o| (clamped_offset_y - prev_o).abs() > CHAT_SCROLL_EPSILON_PX)
+        {
+            self.last_offset_y = Some(clamped_offset_y);
+        } else if let Some(prev_o) = self.last_offset_y.as_mut() {
+            *prev_o = prev_o.clamp(-clamped_max_offset_y, 0.0);
+        }
+        self.last_max_offset_y = Some(clamped_max_offset_y);
+        if should_scroll {
+            self.just_scrolled_to_bottom = true;
+        }
+
+        let show_jump_to_bottom =
+            !self.pinned_to_bottom && !near_bottom && !should_scroll && fingerprint.item_count > 0;
+
+        ChatScrollDecision {
+            scroll_to_bottom: should_scroll,
+            show_jump_to_bottom,
+        }
+    }
+}
+
 /// UI-only transient state owned by `VpShell` for the Agent Chat view.
 pub struct ChatUiState {
     pub text_cache: SelectableTextCache,
+    pub scroll: ChatAutoScrollState,
     pub copied_code_key: Option<String>,
     pub expanded_thinking: HashSet<u64>,
     pub expanded_tools: HashSet<u64>,
@@ -64,6 +352,7 @@ impl Default for ChatUiState {
     fn default() -> Self {
         Self {
             text_cache: SelectableTextCache::default(),
+            scroll: ChatAutoScrollState::default(),
             copied_code_key: None,
             expanded_thinking: HashSet::new(),
             expanded_tools: HashSet::new(),
@@ -166,6 +455,19 @@ pub(crate) fn render_chat_view(
     let event_count = shell.ui.chat_event_counts.get(lane).copied().unwrap_or(0);
     let image_capable = session_entry.is_none_or(|s| s.image_capable || s.chat_capable);
 
+    let timeline_fp = ChatTimelineFingerprint::from_state(&chat);
+    let scroll_decision = shell.chat_ui.scroll.sync_frame(
+        lane,
+        session_key,
+        timeline_fp,
+        chat.history_load_seq,
+        f32::from(shell.chat_scroll.offset().y),
+        f32::from(shell.chat_scroll.max_offset().y),
+    );
+    if scroll_decision.scroll_to_bottom {
+        shell.chat_scroll.scroll_to_bottom();
+    }
+
     shell.chat_ui.text_cache.begin_frame();
 
     // 1. Compact Status & Engine Settings Bar
@@ -197,6 +499,11 @@ pub(crate) fn render_chat_view(
         .empty_text("会話イベント待機中 — 下の入力欄からメッセージを送信できます（Enter 送信 / Shift+Enter 改行）")
         .children(timeline_elements);
 
+    // 4.5. Jump-to-bottom bar when user scrolled up to read history
+    let jump_to_bottom_bar = scroll_decision
+        .show_jump_to_bottom
+        .then(|| render_jump_to_bottom_bar(&chat, cx));
+
     // 5. SubagentDock (running subagents)
     let subagent_dock = render_subagent_dock(&chat, cx);
 
@@ -223,6 +530,9 @@ pub(crate) fn render_chat_view(
         root = root.child(p);
     }
     root = root.child(chat_list);
+    if let Some(jump) = jump_to_bottom_bar {
+        root = root.child(jump);
+    }
     if let Some(sd) = subagent_dock {
         root = root.child(sd);
     }
@@ -230,6 +540,40 @@ pub(crate) fn render_chat_view(
         root = root.child(cd);
     }
     root.child(composer).into_any_element()
+}
+
+fn render_jump_to_bottom_bar(chat: &ChatState, cx: &mut Context<VpShell>) -> AnyElement {
+    let theme = cx.creo_theme();
+    let label = if chat.is_streaming {
+        "↓ 応答中… 最新へ移動"
+    } else {
+        "↓ 最新のメッセージへ移動"
+    };
+    let variant = if chat.is_streaming {
+        CreoButtonVariant::Primary
+    } else {
+        CreoButtonVariant::Secondary
+    };
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .px(logical_px(tokens::SPACING_M))
+        .py(logical_px(tokens::SPACING_XS))
+        .border_t_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .bg(to_rgba(theme.surface_bg_subtle))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            CreoButton::new("chat-scroll-to-bottom", label)
+                .variant(variant)
+                .size(CreoButtonSize::S)
+                .on_click(cx.listener(|shell, _ev, _win, cx| {
+                    shell.scroll_chat_to_bottom(cx);
+                })),
+        )
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3111,6 +3455,7 @@ fn render_codex_queue_bar(
                             .disabled(!can_start)
                             .on_click(cx.listener(
                                 move |shell, _ev, _win, cx| {
+                                    shell.request_chat_scroll_to_bottom();
                                     shell.send_codex_input(
                                         lane_start.clone(),
                                         session_key,
@@ -3490,6 +3835,7 @@ impl VpShell {
         });
         self.chat_ui.attached_images.clear();
         self.chat_ui.attachment_error = None;
+        self.request_chat_scroll_to_bottom();
 
         if is_in_flight {
             // For Codex with active native queue, steer or add directly to the queue.
@@ -3568,7 +3914,12 @@ impl VpShell {
                 }
             }
         }
+        let active = self.active_lane_and_session();
+        let mut flushed_active = false;
         for (lane, session, prompt) in ready_to_send {
+            if should_scroll_after_followup_flush(active.as_ref(), &lane, session) {
+                flushed_active = true;
+            }
             let request_id = self.next_chat_request_id("gpui-followup");
             crate::app::dispatch_window_event(
                 crate::events::AppEvent::ConversationSubmit {
@@ -3581,6 +3932,9 @@ impl VpShell {
                 &mut self.ui,
                 &self.runtime,
             );
+        }
+        if flushed_active {
+            self.request_chat_scroll_to_bottom();
         }
     }
 
@@ -4141,5 +4495,498 @@ mod tests {
         assert!(!st.engine_bar_expanded);
         assert!(st.attached_images.is_empty());
         assert!(!st.new_pane_menu_open);
+        assert!(st.scroll.pinned_to_bottom);
+        assert!(st.scroll.active_scroll_target.is_none());
+    }
+
+    fn make_fp(content_rev: u64, item_count: usize, is_streaming: bool) -> ChatTimelineFingerprint {
+        ChatTimelineFingerprint {
+            content_rev,
+            item_count,
+            is_streaming,
+            pending_followup_len: 0,
+        }
+    }
+
+    #[test]
+    fn is_offset_near_bottom_handles_gpui_negative_offset_and_positive_max_offset() {
+        // Non-scrollable or sub-pixel max_offset is always considered near bottom,
+        // even if a wheel event briefly pushed offset_y > 0 before prepaint clamps it.
+        assert!(is_offset_near_bottom(0.0, 0.0, 48.0));
+        assert!(is_offset_near_bottom(60.0, 0.0, 48.0));
+        assert!(is_offset_near_bottom(0.0, 1.0, 48.0));
+        assert!(is_offset_near_bottom(0.0, -5.0, 48.0));
+
+        // Exact bottom: offset_y == -max_offset_y -> distance == 0.
+        assert!(is_offset_near_bottom(-2400.0, 2400.0, 48.0));
+        // Overscroll past bottom before prepaint clamp.
+        assert!(is_offset_near_bottom(-2450.0, 2400.0, 48.0));
+        // Exact threshold boundary (48px above bottom).
+        assert!(is_offset_near_bottom(-2352.0, 2400.0, 48.0));
+        // Just beyond threshold (48.1px above bottom).
+        assert!(!is_offset_near_bottom(-2351.9, 2400.0, 48.0));
+        // Scrolled to top (2400px above bottom).
+        assert!(!is_offset_near_bottom(0.0, 2400.0, 48.0));
+        // Overscroll past top before prepaint clamp.
+        assert!(!is_offset_near_bottom(80.0, 2400.0, 48.0));
+        // Small total overflow within threshold.
+        assert!(is_offset_near_bottom(0.0, 20.0, 48.0));
+
+        // Non-finite and negative threshold edge cases never panic.
+        assert!(is_offset_near_bottom(f32::NAN, 0.0, 48.0));
+        assert!(!is_offset_near_bottom(f32::NAN, 2400.0, 48.0));
+        assert!(is_offset_near_bottom(-2400.0, f32::NAN, 48.0));
+        assert!(is_offset_near_bottom(-2400.0, f32::INFINITY, 48.0));
+        assert!(is_offset_near_bottom(f32::NEG_INFINITY, 2400.0, 48.0));
+        assert!(!is_offset_near_bottom(f32::INFINITY, 2400.0, 48.0));
+        assert!(is_offset_near_bottom(-2400.0, 2400.0, -10.0));
+        assert!(!is_offset_near_bottom(-2399.0, 2400.0, -10.0));
+        assert!(is_offset_near_bottom(0.0, 2400.0, f32::INFINITY));
+        assert!(!is_offset_near_bottom(0.0, 2400.0, f32::NAN));
+        assert!(is_offset_near_bottom(-2400.0, 2400.0, f32::NAN));
+        assert!(!is_offset_near_bottom(0.0, 2400.0, f32::NEG_INFINITY));
+    }
+
+    #[test]
+    fn autoscroll_initial_target_and_lane_or_session_switch_always_pins_and_scrolls() {
+        let mut sc = ChatAutoScrollState::default();
+        let fp = make_fp(50, 50, false);
+
+        // Initial render for lane-a / session 1 forces scroll to bottom.
+        let d1 = sc.sync_frame("lane-a", 1, fp, 1, 0.0, 2400.0);
+        assert!(d1.scroll_to_bottom);
+        assert!(!d1.show_jump_to_bottom);
+        assert!(sc.pinned_to_bottom);
+        assert_eq!(sc.active_scroll_target, Some(("lane-a".to_string(), 1)));
+
+        // Prepaint jumped to bottom (-2400), then user scrolls up to -200.
+        let d2 = sc.sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
+        assert!(!d2.scroll_to_bottom);
+        assert!(d2.show_jump_to_bottom);
+        assert!(!sc.pinned_to_bottom);
+
+        // Switching lane unconditionally re-pins and scrolls to bottom.
+        let d3 = sc.sync_frame("lane-b", 1, fp, 1, -200.0, 2400.0);
+        assert!(d3.scroll_to_bottom);
+        assert!(!d3.show_jump_to_bottom);
+        assert!(sc.pinned_to_bottom);
+        assert_eq!(sc.active_scroll_target, Some(("lane-b".to_string(), 1)));
+
+        // Scroll up on lane-b / session 1.
+        let d4 = sc.sync_frame("lane-b", 1, fp, 1, -300.0, 2400.0);
+        assert!(!d4.scroll_to_bottom);
+        assert!(d4.show_jump_to_bottom);
+        assert!(!sc.pinned_to_bottom);
+
+        // Switching session on the same lane also re-pins and scrolls to bottom.
+        let d5 = sc.sync_frame("lane-b", 2, fp, 0, -300.0, 2400.0);
+        assert!(d5.scroll_to_bottom);
+        assert!(!d5.show_jump_to_bottom);
+        assert!(sc.pinned_to_bottom);
+        assert_eq!(sc.active_scroll_target, Some(("lane-b".to_string(), 2)));
+    }
+
+    #[test]
+    fn autoscroll_inactive_target_invalidation_across_tui_no_lane_and_maximized_board() {
+        let mut sc = ChatAutoScrollState::default();
+        let fp = make_fp(50, 50, false);
+
+        // User is scrolled up on Chat (lane-a, 1).
+        let _ = sc.sync_frame("lane-a", 1, fp, 1, -2400.0, 2400.0);
+        let d_up = sc.sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
+        assert!(!sc.pinned_to_bottom);
+        assert!(d_up.show_jump_to_bottom);
+
+        // Maximizing & un-maximizing Board on the SAME Chat (lane-a, 1) preserves scroll state.
+        sc.sync_inactive_target(Some(("lane-a", 1)));
+        let d_same = sc.sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
+        assert!(!sc.pinned_to_bottom);
+        assert!(!d_same.scroll_to_bottom);
+        assert!(d_same.show_jump_to_bottom);
+
+        // Switching to a TUI lane/session or no-active-lane clears target so returning re-pins.
+        sc.sync_inactive_target(None);
+        let d_return_tui = sc.sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
+        assert!(sc.pinned_to_bottom);
+        assert!(d_return_tui.scroll_to_bottom);
+        assert!(!d_return_tui.show_jump_to_bottom);
+
+        // Scroll up again, maximize Board, switch to (lane-b, 1) and back to (lane-a, 1) while
+        // maximized, then un-maximize -> must re-pin and scroll to bottom!
+        let _ = sc.sync_frame("lane-a", 1, fp, 1, -2400.0, 2400.0);
+        let _ = sc.sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
+        assert!(!sc.pinned_to_bottom);
+        sc.sync_inactive_target(Some(("lane-b", 1)));
+        sc.sync_inactive_target(Some(("lane-a", 1)));
+        let d_return_board = sc.sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
+        assert!(sc.pinned_to_bottom);
+        assert!(d_return_board.scroll_to_bottom);
+        assert!(!d_return_board.show_jump_to_bottom);
+    }
+
+    #[test]
+    fn autoscroll_replay_end_and_empty_to_populated_scrolls_to_bottom() {
+        let mut sc = ChatAutoScrollState::default();
+
+        // Boot frame renders empty timeline before replay arrives.
+        let d0 = sc.sync_frame("lane-a", 1, make_fp(0, 0, false), 0, 0.0, 0.0);
+        assert!(d0.scroll_to_bottom);
+        assert!(!d0.show_jump_to_bottom);
+
+        // Isolated `0 -> N` item population WITHOUT history_load_seq changing must still scroll.
+        let fp10 = make_fp(10, 10, false);
+        let d_pop = sc.sync_frame("lane-a", 1, fp10, 0, 0.0, 0.0);
+        assert!(d_pop.scroll_to_bottom);
+        assert!(!d_pop.show_jump_to_bottom);
+        assert!(sc.pinned_to_bottom);
+
+        // Prepaint puts scroll at bottom (-5000, 5000), then user scrolls up.
+        let d2 = sc.sync_frame("lane-a", 1, fp10, 0, -1000.0, 5000.0);
+        assert!(!d2.scroll_to_bottom);
+        assert!(d2.show_jump_to_bottom);
+        assert!(!sc.pinned_to_bottom);
+
+        // A subsequent replay_end / codex_history reload re-pins and scrolls to bottom.
+        let fp510 = make_fp(510, 510, false);
+        let d3 = sc.sync_frame("lane-a", 1, fp510, 1, -1000.0, 5000.0);
+        assert!(d3.scroll_to_bottom);
+        assert!(!d3.show_jump_to_bottom);
+        assert!(sc.pinned_to_bottom);
+    }
+
+    #[test]
+    fn autoscroll_long_chunk_growth_and_downward_overscroll_do_not_unpin() {
+        let mut sc = ChatAutoScrollState::default();
+        let fp1 = make_fp(10, 10, true);
+
+        // Initial render + settled at bottom (-1000, 1000).
+        let _ = sc.sync_frame("lane-a", 1, fp1, 1, 0.0, 1000.0);
+        let settled = sc.sync_frame("lane-a", 1, fp1, 1, -1000.0, 1000.0);
+        assert!(!settled.scroll_to_bottom);
+        assert!(sc.pinned_to_bottom);
+
+        // Downward trackpad overscroll at bottom before GPUI prepaint clamps (`-1120` vs max `1000`).
+        let d_over = sc.sync_frame("lane-a", 1, fp1, 1, -1120.0, 1000.0);
+        assert!(sc.pinned_to_bottom);
+        assert!(!d_over.show_jump_to_bottom);
+
+        // Next frame: prepaint clamped offset back to `-1000` AND a large code block jumped
+        // `max_offset` by +300px (`1000 -> 1300`). Must NOT misclassify rebound as upward scroll!
+        let fp2 = make_fp(11, 10, true);
+        let d_chunk = sc.sync_frame("lane-a", 1, fp2, 1, -1000.0, 1300.0);
+        assert!(sc.pinned_to_bottom);
+        assert!(d_chunk.scroll_to_bottom);
+        assert!(!d_chunk.show_jump_to_bottom);
+
+        // Prepaint settles at (-1300, 1300).
+        let settled2 = sc.sync_frame("lane-a", 1, fp2, 1, -1300.0, 1300.0);
+        assert!(sc.pinned_to_bottom);
+        assert!(!settled2.scroll_to_bottom);
+
+        // Even if layout height grows (e.g. window resize / deferred layout) without fingerprint
+        // change (`max_offset` 1300 -> 1500 while `offset_y` stays -1300), pin stays true.
+        let d_grow = sc.sync_frame("lane-a", 1, fp2, 1, -1300.0, 1500.0);
+        assert!(sc.pinned_to_bottom);
+        assert!(d_grow.scroll_to_bottom);
+        assert!(!d_grow.show_jump_to_bottom);
+
+        // Prepaint settles at (-1500, 1500), then content shrinks (`max_offset` 1500 -> 900)
+        // and GPUI clamps offset to -900: staying at exact bottom must NOT unpin!
+        let _ = sc.sync_frame("lane-a", 1, fp2, 1, -1500.0, 1500.0);
+        let d_shrink = sc.sync_frame("lane-a", 1, fp2, 1, -900.0, 900.0);
+        assert!(sc.pinned_to_bottom);
+        assert!(!d_shrink.show_jump_to_bottom);
+    }
+
+    #[test]
+    fn autoscroll_non_scrollable_downward_overscroll_then_growth_stays_pinned() {
+        let mut sc = ChatAutoScrollState::default();
+        let fp1 = make_fp(1, 1, true);
+        let _ = sc.sync_frame("lane-a", 1, fp1, 0, 0.0, 0.0);
+        // Downward overscroll on a non-scrollable container (`-50` vs max `0`).
+        let _ = sc.sync_frame("lane-a", 1, fp1, 0, -50.0, 0.0);
+        assert!(sc.pinned_to_bottom);
+
+        // Prepaint clamps offset back to 0.0 and content grows to max_offset=200.0.
+        let fp2 = make_fp(2, 2, true);
+        let d = sc.sync_frame("lane-a", 1, fp2, 0, 0.0, 200.0);
+        assert!(sc.pinned_to_bottom);
+        assert!(d.scroll_to_bottom);
+        assert!(!d.show_jump_to_bottom);
+    }
+
+    #[test]
+    fn autoscroll_incremental_scroll_up_during_streaming_is_not_trapped_in_48px_band() {
+        let mut sc = ChatAutoScrollState::default();
+        let fp1 = make_fp(10, 10, true);
+        let _ = sc.sync_frame("lane-a", 1, fp1, 1, -1000.0, 1000.0);
+        let _ = sc.sync_frame("lane-a", 1, fp1, 1, -1000.0, 1000.0);
+        assert!(sc.pinned_to_bottom);
+
+        // User scrolls up just +15px (still inside 48px band) while streaming.
+        let d1 = sc.sync_frame("lane-a", 1, fp1, 1, -985.0, 1000.0);
+        assert!(!sc.pinned_to_bottom);
+        assert!(!d1.scroll_to_bottom);
+        assert!(!d1.show_jump_to_bottom); // Still within 48px, so jump button does not flicker.
+
+        // A streaming chunk arrives on the very next frame -> must NOT yank user back to -1000!
+        let fp2 = make_fp(11, 10, true);
+        let d2 = sc.sync_frame("lane-a", 1, fp2, 1, -985.0, 1015.0);
+        assert!(!sc.pinned_to_bottom);
+        assert!(!d2.scroll_to_bottom);
+
+        // User continues scrolling up +30px (now 60px from bottom > 48px) -> jump button shows.
+        let d3 = sc.sync_frame("lane-a", 1, fp2, 1, -955.0, 1015.0);
+        assert!(!sc.pinned_to_bottom);
+        assert!(!d3.scroll_to_bottom);
+        assert!(d3.show_jump_to_bottom);
+    }
+
+    #[test]
+    fn autoscroll_sub_epsilon_scroll_drift_accumulates_to_unpin_and_repin() {
+        let mut sc = ChatAutoScrollState::default();
+        let fp1 = make_fp(10, 10, true);
+        let _ = sc.sync_frame("lane-a", 1, fp1, 1, -1000.0, 1000.0);
+        let _ = sc.sync_frame("lane-a", 1, fp1, 1, -1000.0, 1000.0);
+        assert!(sc.pinned_to_bottom);
+
+        // Two sub-epsilon (+0.4px) upward steps accumulate to +0.8px > 0.5px -> must unpin.
+        let _ = sc.sync_frame("lane-a", 1, fp1, 1, -999.6, 1000.0);
+        let d_unpin = sc.sync_frame("lane-a", 1, fp1, 1, -999.2, 1000.0);
+        assert!(!sc.pinned_to_bottom);
+        assert!(!d_unpin.scroll_to_bottom);
+
+        // Streaming chunk + growth must NOT yank back down once unpinned by accumulated drift.
+        let fp2 = make_fp(11, 10, true);
+        let d_stream = sc.sync_frame("lane-a", 1, fp2, 1, -999.2, 1060.0);
+        assert!(!sc.pinned_to_bottom);
+        assert!(!d_stream.scroll_to_bottom);
+        assert!(d_stream.show_jump_to_bottom);
+
+        // Scroll back into the 48px band via sub-epsilon (-0.4px) downward steps -> must re-pin.
+        let _ = sc.sync_frame("lane-a", 1, fp2, 1, -1030.0, 1060.0);
+        assert!(sc.pinned_to_bottom);
+        // Unpin again inside the 48px band, then advance downward with -0.4px steps.
+        let _ = sc.sync_frame("lane-a", 1, fp2, 1, -1028.0, 1060.0);
+        assert!(!sc.pinned_to_bottom);
+        let _ = sc.sync_frame("lane-a", 1, fp2, 1, -1028.4, 1060.0);
+        assert!(!sc.pinned_to_bottom);
+        let _ = sc.sync_frame("lane-a", 1, fp2, 1, -1028.8, 1060.0);
+        assert!(sc.pinned_to_bottom);
+    }
+
+    #[test]
+    fn autoscroll_partial_content_shrink_does_not_repin_paused_user() {
+        let mut sc = ChatAutoScrollState::default();
+        let fp1 = make_fp(10, 10, true);
+        let _ = sc.sync_frame("lane-a", 1, fp1, 1, -1000.0, 1000.0);
+        let _ = sc.sync_frame("lane-a", 1, fp1, 1, -1000.0, 1000.0);
+
+        // User explicitly scrolls up 30px (paused inside 48px band).
+        let _ = sc.sync_frame("lane-a", 1, fp1, 1, -970.0, 1000.0);
+        assert!(!sc.pinned_to_bottom);
+
+        // Partial shrink (e.g. notice dismissed or SubagentDock closed: max 1000 -> 980,
+        // distance 10px) must NOT re-pin without downward user scroll.
+        let fp2 = make_fp(11, 10, true);
+        let d_shrink = sc.sync_frame("lane-a", 1, fp2, 1, -970.0, 980.0);
+        assert!(!sc.pinned_to_bottom);
+        assert!(!d_shrink.scroll_to_bottom);
+    }
+
+    #[test]
+    fn autoscroll_simultaneous_scroll_up_and_content_growth_respects_user_scroll_up() {
+        let mut sc = ChatAutoScrollState::default();
+        let fp1 = make_fp(10, 10, true);
+        let _ = sc.sync_frame("lane-a", 1, fp1, 1, -1000.0, 1000.0);
+        let _ = sc.sync_frame("lane-a", 1, fp1, 1, -1000.0, 1000.0);
+
+        // In the same frame: user scrolled up (-1000 -> -900) AND content grew (1000 -> 1200).
+        let fp2 = make_fp(11, 10, true);
+        let d = sc.sync_frame("lane-a", 1, fp2, 1, -900.0, 1200.0);
+        assert!(!sc.pinned_to_bottom);
+        assert!(!d.scroll_to_bottom);
+        assert!(d.show_jump_to_bottom);
+    }
+
+    #[test]
+    fn autoscroll_user_scroll_up_unpins_and_repins_when_returning_near_bottom() {
+        let mut sc = ChatAutoScrollState::default();
+        let fp1 = make_fp(10, 10, true);
+
+        let _ = sc.sync_frame("lane-a", 1, fp1, 1, -1000.0, 1000.0);
+        let _ = sc.sync_frame("lane-a", 1, fp1, 1, -1000.0, 1000.0);
+        assert!(sc.pinned_to_bottom);
+
+        // User scrolls up 200px (`offset_y` moves from -1000 toward 0 -> -800).
+        let d_up = sc.sync_frame("lane-a", 1, fp1, 1, -800.0, 1000.0);
+        assert!(!sc.pinned_to_bottom);
+        assert!(!d_up.scroll_to_bottom);
+        assert!(d_up.show_jump_to_bottom);
+
+        // Streaming chunks arrive while user is reading history -> MUST NOT yank back down.
+        let fp2 = make_fp(11, 10, true);
+        let d_stream = sc.sync_frame("lane-a", 1, fp2, 1, -800.0, 1400.0);
+        assert!(!sc.pinned_to_bottom);
+        assert!(!d_stream.scroll_to_bottom);
+        assert!(d_stream.show_jump_to_bottom);
+
+        // User scrolls back down within 48px of bottom (-1370 vs max 1400 -> distance 30px).
+        let d_back = sc.sync_frame("lane-a", 1, fp2, 1, -1370.0, 1400.0);
+        assert!(sc.pinned_to_bottom);
+        assert!(!d_back.show_jump_to_bottom);
+
+        // Next streaming chunk automatically follows to bottom again.
+        let fp3 = make_fp(12, 10, true);
+        let d_follow = sc.sync_frame("lane-a", 1, fp3, 1, -1370.0, 1400.0);
+        assert!(sc.pinned_to_bottom);
+        assert!(d_follow.scroll_to_bottom);
+        assert!(!d_follow.show_jump_to_bottom);
+    }
+
+    #[test]
+    fn autoscroll_scroll_up_right_after_jump_including_back_to_pre_scroll_offset_unpins() {
+        let mut sc = ChatAutoScrollState::default();
+        let fp = make_fp(5, 5, false);
+
+        // Short scrollable list (max_offset=60): user at top (0.0, 60.0) clicks Jump.
+        let _ = sc.sync_frame("lane-a", 1, fp, 1, -60.0, 60.0);
+        let _ = sc.sync_frame("lane-a", 1, fp, 1, 0.0, 60.0);
+        assert!(!sc.pinned_to_bottom);
+
+        sc.request_scroll_to_bottom();
+        let d_jump = sc.sync_frame("lane-a", 1, fp, 1, 0.0, 60.0);
+        assert!(d_jump.scroll_to_bottom);
+        assert!(!d_jump.show_jump_to_bottom);
+
+        // Prepaint moves to (-60.0, 60.0), then user scrolls right back up +60px to (0.0, 60.0).
+        // Must NOT get stuck pinned just because (0.0, 60.0) matches the pre-jump metrics!
+        let d_back_to_top = sc.sync_frame("lane-a", 1, fp, 1, 0.0, 60.0);
+        assert!(!sc.pinned_to_bottom);
+        assert!(!d_back_to_top.scroll_to_bottom);
+        assert!(d_back_to_top.show_jump_to_bottom);
+    }
+
+    #[test]
+    fn autoscroll_scroll_up_right_after_replay_scroll_to_bottom_unpins() {
+        let mut sc = ChatAutoScrollState::default();
+        let _ = sc.sync_frame("lane-a", 1, make_fp(0, 0, false), 0, 0.0, 0.0);
+
+        // Replay loads 500 items while offset/max_offset are still (0, 0).
+        let fp500 = make_fp(500, 500, false);
+        let d_replay = sc.sync_frame("lane-a", 1, fp500, 1, 0.0, 0.0);
+        assert!(d_replay.scroll_to_bottom);
+
+        // Prepaint teleports to (-5000, 5000), then user immediately scrolls up 120px to -4880.
+        let d_up = sc.sync_frame("lane-a", 1, fp500, 1, -4880.0, 5000.0);
+        assert!(!sc.pinned_to_bottom);
+        assert!(!d_up.scroll_to_bottom);
+        assert!(d_up.show_jump_to_bottom);
+    }
+
+    #[test]
+    fn autoscroll_request_scroll_to_bottom_repins_for_submit_and_jump_button() {
+        let mut sc = ChatAutoScrollState::default();
+        let fp = make_fp(20, 20, false);
+
+        let _ = sc.sync_frame("lane-a", 1, fp, 1, -2400.0, 2400.0);
+        let _ = sc.sync_frame("lane-a", 1, fp, 1, -2400.0, 2400.0);
+        let d_up = sc.sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
+        assert!(!sc.pinned_to_bottom);
+        assert!(d_up.show_jump_to_bottom);
+
+        // User submits a message or clicks the "↓ 最新へ" button.
+        sc.request_scroll_to_bottom();
+        let d_req = sc.sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
+        assert!(sc.pinned_to_bottom);
+        assert!(d_req.scroll_to_bottom);
+        assert!(!d_req.show_jump_to_bottom);
+
+        // Prepaint moves to bottom (-2400, 2400).
+        let d_after = sc.sync_frame("lane-a", 1, fp, 1, -2400.0, 2400.0);
+        assert!(sc.pinned_to_bottom);
+        assert!(!d_after.scroll_to_bottom);
+        assert!(!d_after.show_jump_to_bottom);
+    }
+
+    #[test]
+    fn autoscroll_jump_button_hidden_when_timeline_empty() {
+        let mut sc = ChatAutoScrollState::default();
+        let empty = make_fp(0, 0, false);
+        let _ = sc.sync_frame("lane-a", 1, empty, 0, 0.0, 0.0);
+        sc.pinned_to_bottom = false;
+        let d = sc.sync_frame("lane-a", 1, empty, 0, 0.0, 200.0);
+        assert!(!d.show_jump_to_bottom);
+    }
+
+    #[test]
+    fn followup_flush_only_scrolls_when_active_lane_and_session_match() {
+        let active = Some(("lane-a".to_string(), 2));
+        assert!(should_scroll_after_followup_flush(
+            active.as_ref(),
+            "lane-a",
+            2
+        ));
+        assert!(!should_scroll_after_followup_flush(
+            active.as_ref(),
+            "lane-a",
+            1
+        ));
+        assert!(!should_scroll_after_followup_flush(
+            active.as_ref(),
+            "lane-b",
+            2
+        ));
+        assert!(!should_scroll_after_followup_flush(None, "lane-a", 2));
+    }
+
+    #[test]
+    fn timeline_fingerprint_detects_streaming_parallel_tools_subagents_and_codex_interactions() {
+        let mut st = ChatState::new();
+        let fp0 = ChatTimelineFingerprint::from_state(&st);
+
+        st.fold_event(&serde_json::json!({"kind": "message_chunk", "text": "Hello"}));
+        let fp1 = ChatTimelineFingerprint::from_state(&st);
+        assert_ne!(fp0, fp1);
+
+        // Two parallel tool calls, then an update on the earlier (non-last) tool call.
+        st.fold_event(&serde_json::json!({"kind": "tool_call", "call_id": "t1", "name": "Read"}));
+        st.fold_event(&serde_json::json!({"kind": "tool_call", "call_id": "t2", "name": "Agent"}));
+        let fp_tools = ChatTimelineFingerprint::from_state(&st);
+        st.fold_event(&serde_json::json!({
+            "kind": "tool_call_update",
+            "call_id": "t1",
+            "status": "completed",
+            "result": "done"
+        }));
+        let fp_earlier_tool = ChatTimelineFingerprint::from_state(&st);
+        assert_ne!(fp_tools, fp_earlier_tool);
+
+        // Merged subagent_message text appended without growing subagent.len().
+        st.fold_event(&serde_json::json!({
+            "kind": "subagent_message",
+            "parent_tool_use_id": "t2",
+            "text": "part 1 "
+        }));
+        let fp_sub1 = ChatTimelineFingerprint::from_state(&st);
+        st.fold_event(&serde_json::json!({
+            "kind": "subagent_message",
+            "parent_tool_use_id": "t2",
+            "text": "part 2"
+        }));
+        let fp_sub2 = ChatTimelineFingerprint::from_state(&st);
+        assert_ne!(fp_sub1, fp_sub2);
+
+        // Codex interaction card arrival.
+        st.fold_event(&serde_json::json!({
+            "kind": "codex_interactions",
+            "requests": []
+        }));
+        let fp_codex = ChatTimelineFingerprint::from_state(&st);
+        assert_ne!(fp_sub2, fp_codex);
+
+        st.pending_followup = Some("next".to_string());
+        let fp_followup = ChatTimelineFingerprint::from_state(&st);
+        assert_ne!(fp_codex, fp_followup);
     }
 }

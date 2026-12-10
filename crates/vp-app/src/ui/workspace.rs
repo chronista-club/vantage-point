@@ -58,6 +58,7 @@ pub(crate) fn render_workspace(
     let Some((repo_path, lane)) = find_active_lane(shell).map(|(r, l)| (r.to_string(), l.clone()))
     else {
         shell.board_ui.hide_webview();
+        shell.chat_ui.scroll.sync_inactive_target(None);
         return div()
             .flex_1()
             .size_full()
@@ -362,11 +363,22 @@ pub(crate) fn render_workspace(
     let new_pane_popover = menu_open.then(|| render_new_pane_popover(shell, &addr, cx));
 
     // 3. Main Session Body (Full GPUI Agent Chat or Native GPUI PTY Console)
+    // Skip building the session body when Board is maximized so `render_chat_view`
+    // (and `ChatAutoScrollState::sync_frame`) only runs on frames where `CreoScrollList`
+    // is actually mounted and prepainted.
+    let render_body = should_render_workspace_body(shell.board_ui.open, shell.board_ui.width_mode);
     let is_tui_only = focused_entry
         .as_ref()
         .is_some_and(|entry| entry.mode == "tui");
 
-    let body: AnyElement = if is_tui_only {
+    let body: Option<AnyElement> = if !render_body {
+        shell
+            .chat_ui
+            .scroll
+            .sync_inactive_target((!is_tui_only).then_some((addr.as_str(), focused_key)));
+        None
+    } else if is_tui_only {
+        shell.chat_ui.scroll.sync_inactive_target(None);
         let entry = focused_entry.as_ref().expect("checked");
         let font_size_px =
             super::editor_host::read_editor_metrics(&shell.editor_host, cx).terminal_font_size;
@@ -513,27 +525,29 @@ pub(crate) fn render_workspace(
             .child(toolbar_left)
             .child(toolbar_right);
 
-        div()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .w_full()
-            .flex()
-            .flex_col()
-            .bg(to_rgba(theme.surface_bg_base))
-            .child(console_toolbar)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .w_full()
-                    .flex()
-                    .child(term_view),
-            )
-            .into_any_element()
+        Some(
+            div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .bg(to_rgba(theme.surface_bg_base))
+                .child(console_toolbar)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .w_full()
+                        .flex()
+                        .child(term_view),
+                )
+                .into_any_element(),
+        )
     } else {
-        render_chat_view(
+        Some(render_chat_view(
             shell,
             &addr,
             focused_key,
@@ -541,21 +555,12 @@ pub(crate) fn render_workspace(
             &cwd,
             window,
             cx,
-        )
+        ))
     };
 
     let main_content: AnyElement = if shell.board_ui.open {
         let board_el = super::board_pane::render_board_pane(shell, &repo_path, &lane, cx);
-        if shell.board_ui.width_mode == super::board_pane::BoardWidthMode::Maximized {
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .flex_row()
-                .child(board_el)
-                .into_any_element()
-        } else {
+        if let Some(body) = body {
             div()
                 .flex_1()
                 .min_h_0()
@@ -574,10 +579,19 @@ pub(crate) fn render_workspace(
                 )
                 .child(board_el)
                 .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_row()
+                .child(board_el)
+                .into_any_element()
         }
     } else {
         shell.board_ui.hide_webview();
-        body
+        body.expect("workspace body is always rendered when board is closed")
     };
 
     let mut root = div()
@@ -722,6 +736,14 @@ fn render_new_pane_popover(shell: &VpShell, lane: &str, cx: &mut Context<VpShell
         .into_any_element()
 }
 
+#[must_use]
+fn should_render_workspace_body(
+    board_open: bool,
+    width_mode: super::board_pane::BoardWidthMode,
+) -> bool {
+    !(board_open && width_mode == super::board_pane::BoardWidthMode::Maximized)
+}
+
 fn agents_from_info(list: &[crate::daemon_wire::AgentInfo]) -> Vec<PaneAgentSpec> {
     list.iter()
         .filter(|a| !a.name.is_empty())
@@ -771,5 +793,22 @@ mod tests {
         assert_eq!(specs.len(), 2);
         assert!(specs[0].chat_capable);
         assert!(!specs[1].chat_capable);
+    }
+
+    #[test]
+    fn workspace_body_is_skipped_only_when_board_is_open_and_maximized() {
+        use super::super::board_pane::BoardWidthMode;
+
+        assert!(should_render_workspace_body(false, BoardWidthMode::Split));
+        assert!(should_render_workspace_body(
+            false,
+            BoardWidthMode::Maximized
+        ));
+        assert!(should_render_workspace_body(true, BoardWidthMode::Split));
+        assert!(should_render_workspace_body(true, BoardWidthMode::Wide));
+        assert!(!should_render_workspace_body(
+            true,
+            BoardWidthMode::Maximized
+        ));
     }
 }

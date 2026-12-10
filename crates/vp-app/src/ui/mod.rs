@@ -589,6 +589,16 @@ impl VpShell {
         self.submit_chat_prompt_with_attachments(prompt, window, cx);
     }
 
+    pub(crate) fn request_chat_scroll_to_bottom(&mut self) {
+        self.chat_ui.scroll.request_scroll_to_bottom();
+        self.chat_scroll.scroll_to_bottom();
+    }
+
+    pub(crate) fn scroll_chat_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.request_chat_scroll_to_bottom();
+        cx.notify();
+    }
+
     pub(crate) fn request_usage_refresh(&self) {
         self.runtime.request_usage_refresh();
     }
