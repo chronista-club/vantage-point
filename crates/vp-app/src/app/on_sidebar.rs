@@ -1,8 +1,8 @@
 use crate::event_proxy::EventLoopProxy;
 
-use super::boot::Boot;
+use super::boot::WindowRuntime;
 use super::developer_mode_env;
-use super::lane_view::{activate_lane, ensure_conversation_attach, push_active_view};
+use super::lane_view::{activate_lane, ensure_conversation_attach};
 use super::sidebar_ipc::handle_sidebar_ipc;
 use super::state::UiState;
 use crate::daemon::conn::daemon_repo_request;
@@ -14,37 +14,27 @@ use crate::flows::repo_dialog::{
 };
 use crate::pane::SidebarState;
 use crate::settings::Settings;
-use crate::webview::push_main;
-use crate::webview::push_sidebar::{self, push_sidebar_state};
 
 #[derive(Debug, Clone, Default)]
-pub(super) struct DaemonSettings {
-    log_level: Option<String>,
-    idle_timeout_minutes: Option<i64>,
-    default_agent: Option<String>,
-    default_model: Option<String>,
-    default_agent_takes_model: bool,
-    new_pane: Option<serde_json::Value>,
-    /// このスナップショットを取得した時点で daemon に反映済みだった WebView 側の操作番号。
-    confirmed_seq: i64,
+pub(crate) struct DaemonSettings {
+    pub(crate) log_level: Option<String>,
+    pub(crate) idle_timeout_minutes: Option<i64>,
+    pub(crate) default_agent: Option<String>,
+    pub(crate) default_model: Option<String>,
+    pub(crate) default_agent_takes_model: bool,
+    pub(crate) new_pane: Option<serde_json::Value>,
+    pub(crate) confirmed_seq: i64,
 }
 
-pub(super) fn reset_client_settings_seq(ui: &mut UiState) {
-    ui.last_client_settings_seq = 0;
-    if let Some(d) = ui.last_daemon_settings.as_mut() {
-        d.confirmed_seq = 0;
-    }
-}
-
-fn confirmed_daemon_seq(daemon: Option<&DaemonSettings>) -> i64 {
+pub(crate) fn confirmed_daemon_seq(daemon: Option<&DaemonSettings>) -> i64 {
     daemon.map_or(0, |d| d.confirmed_seq)
 }
 
 #[derive(Debug)]
-pub(super) struct SettingsRpcJob {
-    pub(super) seq: u64,
-    pub(super) client_seq: i64,
-    pub(super) payload: Option<serde_json::Value>,
+pub(crate) struct SettingsRpcJob {
+    pub(crate) seq: u64,
+    pub(crate) client_seq: i64,
+    pub(crate) payload: Option<serde_json::Value>,
 }
 
 pub(super) async fn run_settings_rpc_worker<F, Fut>(
@@ -94,7 +84,7 @@ pub(super) fn spawn_settings_rpc_worker(
     tx
 }
 
-pub(super) fn settings_snapshot(
+pub(crate) fn settings_snapshot(
     settings: &Settings,
     sidebar_state: &SidebarState,
     dev_mode: bool,
@@ -118,48 +108,31 @@ pub(super) fn settings_snapshot(
     }
 }
 
-pub(super) fn update_flow_phase(ui: &mut UiState, boot: &Boot, applying: bool) {
+pub(super) fn update_flow_phase(ui: &mut UiState, applying: bool) {
     ui.update_applying = applying;
     ui.sidebar_state.activity.update_applying = applying;
-    push_sidebar_state(&boot.webview, &ui.sidebar_state);
 }
 
-pub(super) fn auth_flow_phase_all<K>(
-    app: &super::boot::AppResources,
-    windows: &mut std::collections::HashMap<K, (UiState, Boot)>,
+pub(super) fn auth_flow_phase(
+    ui: &mut UiState,
+    boot: &WindowRuntime,
     phase: crate::flows::auth::AuthPhase,
 ) {
-    let current = app.auth_in_flight.borrow_mut().take();
+    let current = boot.app().auth_in_flight.borrow_mut().take();
     let next = crate::flows::auth::apply_auth_phase(current, phase);
     let target = next.as_ref().map(|f| f.target.clone());
-    *app.auth_in_flight.borrow_mut() = next;
-    for (ui, boot) in windows.values_mut() {
-        if ui.auth_in_flight == target {
-            continue;
-        }
-        ui.auth_in_flight = target.clone();
-        ui.sidebar_state.activity.auth_in_flight = target.clone();
-        push_sidebar_state(&boot.webview, &ui.sidebar_state);
-    }
+    *boot.app().auth_in_flight.borrow_mut() = next;
+    ui.auth_in_flight = target.clone();
+    ui.sidebar_state.activity.auth_in_flight = target;
 }
 
-pub(super) fn settings_repo_root_picked(ui: &mut UiState, boot: &Boot, path: Option<String>) {
+pub(super) fn settings_repo_root_picked(ui: &mut UiState, path: Option<String>) {
     if let Some(p) = path {
         ui.settings.default_repo_root = Some(p);
         if let Err(e) = ui.settings.save() {
             tracing::warn!("Settings 保存失敗: {e}");
         }
     }
-    push_sidebar::settings_result(
-        &boot.webview,
-        settings_snapshot(
-            &ui.settings,
-            &ui.sidebar_state,
-            ui.dev_mode,
-            ui.last_daemon_settings.as_ref(),
-            Some(confirmed_daemon_seq(ui.last_daemon_settings.as_ref())),
-        ),
-    );
 }
 
 fn should_apply_fetched_settings(seq: u64, latest_seq: u64) -> bool {
@@ -168,7 +141,6 @@ fn should_apply_fetched_settings(seq: u64, latest_seq: u64) -> bool {
 
 pub(super) fn settings_daemon_fetched(
     ui: &mut UiState,
-    boot: &Boot,
     seq: u64,
     client_seq: i64,
     fetched: Option<serde_json::Value>,
@@ -191,8 +163,6 @@ pub(super) fn settings_daemon_fetched(
             confirmed_seq: client_seq,
         }
     });
-    // 保存した window の ⌘D・アイドル閾値を次の health poll（最大 5 秒）を待たずに切り替える。
-    let mut activity_changed = false;
     if let Some(minutes) = ui
         .last_daemon_settings
         .as_ref()
@@ -202,7 +172,6 @@ pub(super) fn settings_daemon_fetched(
         && ui.sidebar_state.activity.idle_timeout_minutes != minutes
     {
         ui.sidebar_state.activity.idle_timeout_minutes = minutes;
-        activity_changed = true;
     }
     if let Some(prefs) = ui
         .last_daemon_settings
@@ -212,26 +181,12 @@ pub(super) fn settings_daemon_fetched(
         && ui.sidebar_state.activity.new_pane.as_ref() != Some(&prefs)
     {
         ui.sidebar_state.activity.new_pane = Some(prefs);
-        activity_changed = true;
     }
-    if activity_changed {
-        push_sidebar_state(&boot.webview, &ui.sidebar_state);
-    }
-    push_sidebar::settings_result(
-        &boot.webview,
-        settings_snapshot(
-            &ui.settings,
-            &ui.sidebar_state,
-            ui.dev_mode,
-            ui.last_daemon_settings.as_ref(),
-            Some(client_seq),
-        ),
-    );
 }
 
-pub(super) fn sidebar_ipc(
+pub(crate) fn sidebar_ipc(
     ui: &mut UiState,
-    boot: &Boot,
+    boot: &WindowRuntime,
     proxy: &EventLoopProxy<AppEvent>,
     respawn_proxy: &EventLoopProxy<AppEvent>,
     async_action_proxy: &EventLoopProxy<AppEvent>,
@@ -287,7 +242,7 @@ pub(super) fn sidebar_ipc(
     }
     if let Some(settings) = outcome.midi_settings_save {
         tracing::info!(
-            window = ?boot.window.id(),
+            window = ?boot.window_id,
             slots = %settings.get("slots").unwrap_or(&serde_json::Value::Null),
             "midi:navigation save (slots in pin #1..#8 order)"
         );
@@ -298,7 +253,6 @@ pub(super) fn sidebar_ipc(
             &addr,
             &mut ui.sidebar_state,
             &mut ui.persist,
-            &boot.webview,
             &mut ui.guards.lane_respawn_triggered,
             &boot.rt_handle,
             respawn_proxy,
@@ -312,13 +266,6 @@ pub(super) fn sidebar_ipc(
             async_action_proxy,
             &boot.daemon_conn,
         );
-    } else {
-        if outcome.changed {
-            push_sidebar_state(&boot.webview, &ui.sidebar_state);
-        }
-        if outcome.active_changed {
-            push_active_view(&boot.webview, &ui.sidebar_state);
-        }
     }
     if let Some((name, path)) = outcome.repo_spawn_request {
         if ui.guards.repo_spawn_triggered.insert(path.clone()) {
@@ -403,7 +350,6 @@ pub(super) fn sidebar_ipc(
                     return;
                 }
             };
-            // stop が成功してから enabled=false を永続する。stop は登録名、set_enabled は path で引くので、改名 repo で stop が落ちた時に disable だけ残さない。
             match control.stop_process(&repo_name).await {
                 Ok(()) => {
                     tracing::info!("stop_process OK: {}", repo_name);
@@ -420,7 +366,6 @@ pub(super) fn sidebar_ipc(
             }
         });
     }
-    // daemon の remove_repo は稼働中 repo があるとエラーになるため、stop → grace → remove と chain する。
     if let Some((repo_name, repo_path)) = outcome.delete_repo_request {
         let proxy = async_action_proxy.clone();
         let conn = boot.daemon_conn.clone();
@@ -495,7 +440,6 @@ pub(super) fn sidebar_ipc(
         });
     }
     if let Some((repo_path, address)) = outcome.delete_lane_request {
-        push_main::remove_lane(&boot.webview, &address);
         let conn = boot.daemon_conn.clone();
         boot.rt_handle.spawn(async move {
             let payload = serde_json::json!({ "address": &address });
@@ -732,8 +676,6 @@ pub(super) fn sidebar_ipc(
         client_seq_override = save.seq;
         if let Some(dev) = save.developer_mode {
             ui.dev_mode = dev;
-            boot.open_devtools_item.set_enabled(dev);
-            boot.reload_webview_item.set_enabled(dev);
             ui.settings.developer_mode = Some(dev);
         }
         if let Some(root) = save.default_repo_root {
@@ -770,7 +712,6 @@ pub(super) fn sidebar_ipc(
         spawn_repo_root_picker(async_action_proxy.clone(), initial);
     }
     if outcome.settings_fetch_request || settings_saved {
-        // 単一 mpsc worker へ受信順に投入し、daemon への settings/set と settings/get の実行順をクリック順に厳密固定する。
         ui.settings_seq += 1;
         let seq = ui.settings_seq;
         if let Some(cseq) = client_seq_override {
@@ -807,7 +748,6 @@ pub(super) fn sidebar_ipc(
     if let Some(payload) = outcome.actions_persist_request {
         let _ = boot.actions_persist_tx.send(Some(payload));
     }
-    // blocking pool 内で実行順が入れ替わっても最後に受けた意図だけ通るよう、event loop で受けた順の番号札を振る。
     if outcome.auth_cancel_request {
         let ticket = crate::flows::auth::next_ticket();
         let phase_proxy = boot.app_proxy.clone();
@@ -823,7 +763,6 @@ pub(super) fn sidebar_ipc(
         let logout_target = outcome.auth_logout_request.clone();
         let conn = boot.daemon_conn.clone();
         let rt = boot.rt_handle.clone();
-        // app 宛ての proxy で送る（押した window を閉じても、残った window の表示が解ける）。
         let phase_proxy = boot.app_proxy.clone();
         let after_proxy = boot.app_proxy.clone();
         boot.rt_handle.spawn(async move {
@@ -870,7 +809,6 @@ pub(super) fn sidebar_ipc(
                 }
                 crate::daemon::pollers::push_activity_now(&after_proxy, &conn).await;
             }
-            // 待機中の解除は、引き直した activity を push した後に流す（行がキャンセルから直接ログアウトへ変わるように）。
             if let Some(generation) = generation {
                 let _ = after_proxy.send_event(AppEvent::AuthFlowPhase(
                     crate::flows::auth::AuthPhase::ended(generation),
@@ -902,7 +840,6 @@ mod settings_seq_tests {
             ..Default::default()
         };
         let sidebar = SidebarState::default();
-        // 保存前の古いキャッシュ（confirmed_seq=0）に未完了の save seq=1 を付けて返さないこと。
         let cached = DaemonSettings {
             new_pane: Some(serde_json::json!({ "hidden": [] })),
             confirmed_seq: 0,

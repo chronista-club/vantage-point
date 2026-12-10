@@ -49,6 +49,7 @@ repo・lane・session を起点に AI と協働する開発環境のドキュメ
 | [92-midi-luau-surface.md](design/92-midi-luau-surface.md) | 92. Daemon MIDI Luau Surface (`vp-midi-script`) & LNX 経由 KORG nanoKONTROL2 SysEx |
 | [93-wire-native-delivery.md](design/93-wire-native-delivery.md) | 93. Hook 非依存の Wire ネイティブ配送 |
 | [94-world-agent.md](design/94-world-agent.md) | 94. World Agent — daemon 固有の対話拠点 |
+| [95-vp-app-gpui.md](design/95-vp-app-gpui.md) | 95. `vp-app` の GPUI + `creo-ui-gpui` ネイティブ化設計 |
 
 - [全設計の一覧](design/) — 上表以外の設計もここから辿れる。
 - [初期 architecture](design/01-architecture.md) は歴史資料。現行のプロセス境界は設計 44 / 45 を読む。

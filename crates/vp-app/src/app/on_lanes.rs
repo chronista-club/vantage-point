@@ -1,22 +1,19 @@
 use crate::event_proxy::EventLoopProxy;
 
-use super::boot::Boot;
+use super::boot::WindowRuntime;
 use super::lane_view::{
-    activate_lane, ensure_conversation_attach, forget_roster_push, header_lane_fields_changed,
-    push_active_view, push_session_list, remember_roster_push, roster_push_needed,
-    session_list_payload, term_sessions_of,
+    activate_lane, ensure_conversation_attach, forget_roster_push, remember_roster_push,
+    roster_push_needed, session_list_payload, term_sessions_of,
 };
 use super::state::UiState;
 use crate::daemon::subscriptions::{spawn_canvas_subscription, spawn_lanes_subscription};
 use crate::events::AppEvent;
 use crate::lane::terminal::spawn_terminal_session;
 use crate::pane::RepoPaneState;
-use crate::webview::push_main;
-use crate::webview::push_sidebar::{self, push_sidebar_state};
 
 pub(super) fn repos_loaded(
     ui: &mut UiState,
-    boot: &Boot,
+    boot: &WindowRuntime,
     async_action_proxy: &EventLoopProxy<AppEvent>,
     repos: Vec<crate::daemon_wire::RepoInfo>,
 ) {
@@ -87,12 +84,11 @@ pub(super) fn repos_loaded(
             tracing::debug!("sp_spawn_triggered cleared (running): {}", proc.path);
         }
     }
-    push_sidebar_state(&boot.webview, &ui.sidebar_state);
 }
 
 /// World は repo 名簿へ入れず、health が知らせた runtime の購読だけを張る。
 /// health と repos の到着順に依存せず、guard で一度だけ開始する。
-pub(super) fn subscribe_world(ui: &mut UiState, boot: &Boot) {
+pub(super) fn subscribe_world(ui: &mut UiState, boot: &WindowRuntime) {
     let Some(path) = ui
         .sidebar_state
         .activity
@@ -122,7 +118,7 @@ pub(super) fn subscribe_world(ui: &mut UiState, boot: &Boot) {
 
 pub(super) fn lanes_loaded(
     ui: &mut UiState,
-    boot: &Boot,
+    boot: &WindowRuntime,
     respawn_proxy: &EventLoopProxy<AppEvent>,
     async_action_proxy: &EventLoopProxy<AppEvent>,
     repo_path: String,
@@ -137,7 +133,10 @@ pub(super) fn lanes_loaded(
     }
     let is_secondary = boot.instance_index != 0;
     let session_match: Option<String> = ui.persist.restore_active_lane(&lanes);
-    let first_active = lanes.iter().find(|l| l.pid.is_some());
+    let first_active = lanes
+        .iter()
+        .find(|l| l.pid.is_some())
+        .or_else(|| lanes.first());
     let auto_select = wants_auto_select(
         &ui.sidebar_state,
         &repo_path,
@@ -168,43 +167,24 @@ pub(super) fn lanes_loaded(
         .unwrap_or_default();
     for addr in &removed_addrs {
         tracing::info!("Lane removed (LanesLoaded diff): {}", addr);
-        push_main::remove_lane(&boot.webview, addr);
         ui.sessions.terminal_sessions.remove(addr);
         // conversation session も対で停止する。remove しないと削除済 lane の購読 task が demand を立てたまま残る。
         ui.sessions.conversation_sessions.remove(addr);
+        ui.chat_messages.remove(addr);
+        ui.chat_event_counts.remove(addr);
     }
-    // header field の変化は snapshot を差し替える前に判定しておく。
-    let active_header_refresh = ui
-        .sidebar_state
-        .active_lane_address
-        .as_deref()
-        .and_then(|addr| {
-            let prev = ui
-                .sidebar_state
-                .lanes_by_repo
-                .get(&path_key)?
-                .iter()
-                .find(|l| l.address.key() == addr)?;
-            let next = lanes.iter().find(|l| l.address.key() == addr)?;
-            Some(header_lane_fields_changed(prev, next))
-        })
-        .unwrap_or(false);
     ui.sidebar_state.lanes_by_repo.insert(repo_path, lanes);
     ui.sidebar_state
         .lane_sub_state
         .insert(path_key.clone(), "ready".to_string());
     if let Some(lanes_for_proj) = ui.sidebar_state.lanes_by_repo.get(&path_key) {
         for lane in lanes_for_proj {
-            // gate は lane の pid / root mode ではなく term session の有無。root が chat でも非 root の term が居うるので、lane ごと skip すると真っ黒になる。
             let terms = term_sessions_of(lane);
             if terms.is_empty() {
                 continue;
             }
             let addr_str = lane.address.key();
             ui.guards.lane_respawn_triggered.remove(&addr_str);
-            for (session, is_root) in terms {
-                push_main::ensure_lane(&boot.webview, &addr_str, session, is_root);
-            }
             ui.sessions
                 .terminal_sessions
                 .entry(addr_str.clone())
@@ -225,17 +205,11 @@ pub(super) fn lanes_loaded(
             &addr,
             &mut ui.sidebar_state,
             &mut ui.persist,
-            &boot.webview,
             &mut ui.guards.lane_respawn_triggered,
             &boot.rt_handle,
             respawn_proxy,
             &boot.daemon_conn,
         );
-    } else {
-        push_sidebar_state(&boot.webview, &ui.sidebar_state);
-    }
-    if active_header_refresh {
-        push_active_view(&boot.webview, &ui.sidebar_state);
     }
     let all_addrs: Vec<String> = ui
         .sidebar_state
@@ -261,11 +235,9 @@ pub(super) fn lanes_loaded(
             };
             let addr = lane.address.key();
             let payload = session_list_payload(&addr, sessions);
-            if !roster_push_needed(&ui.guards.last_roster_push, &addr, &payload) {
-                continue;
+            if roster_push_needed(&ui.guards.last_roster_push, &addr, &payload) {
+                remember_roster_push(&mut ui.guards.last_roster_push, &addr, &payload);
             }
-            remember_roster_push(&mut ui.guards.last_roster_push, &addr, &payload);
-            push_session_list(&boot.webview, &addr, &payload);
         }
     }
     for addr in &removed_addrs {
@@ -274,8 +246,6 @@ pub(super) fn lanes_loaded(
 }
 
 /// 何も選ばれていない時だけ、動いている先頭の lane を選ぶ。
-/// ⚠️ Devices 中は選ばない — devices:select は active lane を消すので、「lane 未選択」だけで判定すると
-/// Devices を開いている間に届いた lanes snapshot が lane を選び、Devices から勝手に追い出す。
 fn wants_auto_select(
     state: &crate::pane::SidebarState,
     repo_path: &str,
@@ -291,7 +261,7 @@ fn wants_auto_select(
         && has_running_lane
 }
 
-pub(super) fn lanes_error(ui: &mut UiState, boot: &Boot, repo_path: String, message: String) {
+pub(super) fn lanes_error(ui: &mut UiState, repo_path: String, message: String) {
     tracing::warn!(
         "AppEvent::LanesError: repo={} message={}",
         repo_path,
@@ -300,27 +270,32 @@ pub(super) fn lanes_error(ui: &mut UiState, boot: &Boot, repo_path: String, mess
     ui.sidebar_state
         .lane_sub_state
         .insert(repo_path, "stalled".to_string());
-    push_sidebar_state(&boot.webview, &ui.sidebar_state);
+    ui.last_error = Some(message);
 }
 
-pub(super) fn lane_respawn_failed(ui: &mut UiState, _boot: &Boot, address: String) {
+pub(super) fn lane_respawn_failed(ui: &mut UiState, address: String) {
     if ui.guards.lane_respawn_triggered.remove(&address) {
         tracing::info!("auto-respawn guard 解除 (restart 失敗): {}", address);
     }
 }
 
-pub(super) fn repos_error(_ui: &mut UiState, boot: &Boot, msg: String) {
-    push_sidebar::error(&boot.webview, &msg);
+pub(super) fn repos_error(ui: &mut UiState, msg: String) {
+    tracing::warn!("AppEvent::ReposError: {msg}");
+    ui.last_error = Some(msg);
 }
 
 pub(super) fn sub_create_result(
-    _ui: &mut UiState,
-    boot: &Boot,
+    ui: &mut UiState,
     repo_path: String,
     name: String,
     error: Option<String>,
 ) {
-    push_sidebar::sub_create_result(&boot.webview, repo_path, name, error);
+    if let Some(err) = error {
+        tracing::warn!("SubCreateResult error (repo={repo_path} name={name}): {err}");
+        ui.last_error = Some(format!("{name}: {err}"));
+    } else {
+        tracing::info!("SubCreateResult ok (repo={repo_path} name={name})");
+    }
 }
 
 #[cfg(test)]
@@ -365,8 +340,6 @@ mod tests {
         assert!(!wants_auto_select(&selected, "/repo", false, false, true));
     }
 
-    /// devices:select は active lane を消すので、「lane 未選択」だけで判定すると Devices 中に届いた
-    /// lanes snapshot（lane の変化ごとに来る）が先頭の lane を選び、Devices から勝手に追い出す。
     #[test]
     fn auto_select_does_not_pull_the_user_out_of_devices() {
         let state = SidebarState {

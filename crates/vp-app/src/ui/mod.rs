@@ -1,0 +1,573 @@
+//! Native GPUI root shell (`VpShell`) and modular Wave 2-ready panel views.
+
+pub mod actions_panel;
+pub mod devices_panel;
+pub mod lanes_panel;
+pub mod lrail;
+pub mod settings_panel;
+pub mod status_strip;
+pub mod workspace;
+pub mod world_panel;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use creo_ui_gpui::{
+    CreoAppThemeExt, CreoInput, CreoPill, CreoPillSize, CreoPillVariant, CreoSurface,
+    SurfaceElevation, SurfacePadding, logical_px, to_rgba, tokens,
+};
+use gpui::{
+    App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyBinding, Menu, MenuItem, ParentElement, Render, ScrollHandle, SharedString, Styled, Window,
+    WindowBounds, actions, div,
+};
+
+use crate::app::boot::WindowRuntime;
+use crate::app::midi_target::MidiTarget;
+use crate::app::persist::WindowMetrics;
+use crate::app::state::UiState;
+use crate::app::{DispatchOutcome, dispatch_routed_event, dispatch_window_event, on_window};
+use crate::event_proxy::{RoutedEvent, WindowId};
+use crate::events::AppEvent;
+use crate::session_state::SidebarForm;
+
+static NEXT_CHAT_REQ_ID: AtomicU64 = AtomicU64::new(1);
+
+const DEFAULT_SIDEBAR_WIDTH_PX: f32 = 280.0;
+const LRAIL_WIDTH_PX: f32 = 64.0;
+
+actions!(vp_shell, [Quit, ToggleSidebar]);
+
+/// Register top-level GPUI keyboard shortcuts (`Cmd+Q`, `Cmd+[`) and native macOS menus.
+pub fn bind_shell_keys(cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-[", ToggleSidebar, None),
+    ]);
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("ctrl-[", ToggleSidebar, None),
+    ]);
+
+    cx.set_menus(vec![
+        Menu {
+            name: "Vantage Point".into(),
+            items: vec![MenuItem::action("Quit Vantage Point", Quit)],
+            disabled: false,
+        },
+        Menu {
+            name: "View".into(),
+            items: vec![MenuItem::action("Toggle Sidebar", ToggleSidebar)],
+            disabled: false,
+        },
+    ]);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NavSection {
+    #[default]
+    Lanes,
+    World,
+    Actions,
+    Devices,
+    Settings,
+}
+
+pub struct VpShell {
+    pub(crate) runtime: WindowRuntime,
+    pub(crate) ui: UiState,
+    midi_target: MidiTarget<WindowId>,
+    pub(crate) active_section: NavSection,
+    pub(crate) sidebar_open: bool,
+    pub(crate) lanes_scroll: ScrollHandle,
+    pub(crate) chat_scroll: ScrollHandle,
+    pub(crate) chat_input: Entity<CreoInput>,
+    focus_handle: FocusHandle,
+}
+
+impl VpShell {
+    pub(crate) fn new(
+        runtime: WindowRuntime,
+        ui: UiState,
+        event_rx: async_channel::Receiver<RoutedEvent<AppEvent>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut midi_target = MidiTarget::new();
+        midi_target.focus(runtime.window_id);
+
+        let sidebar_open = ui
+            .persist
+            .session
+            .shell_layout()
+            .is_none_or(|layout| layout.sidebar_form != SidebarForm::Slim);
+
+        let weak = cx.weak_entity();
+        let chat_input = cx.new(|cx| {
+            CreoInput::new("アクティブ Lane へメッセージを送信（Enter で送信）…", cx).on_submit(
+                move |text, window, cx| {
+                    let prompt = text.to_string();
+                    let weak = weak.clone();
+                    // Defer past `CreoInput::submit`'s exclusive entity lease so `submit_chat_prompt`
+                    // can safely call `self.chat_input.update(...)` to clear the input without re-entrant panic.
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |shell, cx| {
+                            shell.submit_chat_prompt(prompt, window, cx);
+                        });
+                    });
+                },
+            )
+        });
+
+        let focus_handle = cx.focus_handle();
+
+        // Persist logical window bounds (throttled inside `Persist`) on resize / move.
+        cx.observe_window_bounds(window, |shell, window, _cx| {
+            let metrics = capture_window_metrics(window);
+            on_window::bounds_changed(&mut shell.ui, metrics);
+        })
+        .detach();
+
+        // Sync OS window focus state for daemon active-lane & MIDI target ownership.
+        cx.observe_window_activation(window, |shell, window, _cx| {
+            let active = window.is_window_active();
+            if active {
+                shell.midi_target.focus(shell.runtime.window_id);
+            }
+            on_window::focused(&mut shell.ui, &shell.runtime, active);
+        })
+        .detach();
+
+        // Save geometry + open=false when user closes the window explicitly.
+        let close_weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let metrics = capture_window_metrics(window);
+            let _ = close_weak.update(cx, |shell, _cx| {
+                shell.midi_target.close(shell.runtime.window_id);
+                on_window::close_requested(&mut shell.ui, &shell.runtime, metrics);
+            });
+            true
+        });
+
+        // 0ms reactive event consumer: directly awaits `async_channel::Receiver` with zero polling.
+        cx.spawn(async move |this, cx| {
+            while let Ok(first) = event_rx.recv().await {
+                let mut batch = vec![first];
+                while let Ok(next) = event_rx.try_recv() {
+                    batch.push(next);
+                }
+                let keep_going = this
+                    .update(cx, |shell, cx| {
+                        shell.handle_event_batch(batch, cx);
+                    })
+                    .is_ok();
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            runtime,
+            ui,
+            midi_target,
+            active_section: NavSection::Lanes,
+            sidebar_open,
+            lanes_scroll: ScrollHandle::new(),
+            chat_scroll: ScrollHandle::new(),
+            chat_input,
+            focus_handle,
+        }
+    }
+
+    fn handle_event_batch(&mut self, batch: Vec<RoutedEvent<AppEvent>>, cx: &mut Context<Self>) {
+        let mut should_quit = false;
+        for routed in batch {
+            if dispatch_routed_event(routed, &mut self.ui, &self.runtime, &mut self.midi_target)
+                == DispatchOutcome::Quit
+            {
+                should_quit = true;
+            }
+        }
+        if should_quit {
+            self.ui.persist.save();
+            cx.quit();
+            return;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_section(&mut self, section: NavSection, cx: &mut Context<Self>) {
+        let prev = self.active_section;
+        self.active_section = section;
+        if section == NavSection::Devices && prev != NavSection::Devices {
+            self.send_sidebar_ipc(r#"{"t":"devices:select"}"#);
+        } else if prev == NavSection::Devices && section != NavSection::Devices {
+            self.send_sidebar_ipc(r#"{"t":"devices:close"}"#);
+        }
+        if !self.sidebar_open {
+            self.sidebar_open = true;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        let width = self
+            .ui
+            .persist
+            .session
+            .shell_layout()
+            .map_or(f64::from(DEFAULT_SIDEBAR_WIDTH_PX), |l| l.sidebar_width);
+        let right_open = self
+            .ui
+            .persist
+            .session
+            .shell_layout()
+            .is_some_and(|l| l.right_sidebar_open);
+        let right_pct = self
+            .ui
+            .persist
+            .session
+            .shell_layout()
+            .and_then(|l| l.right_sidebar_pct);
+        dispatch_window_event(
+            AppEvent::ShellLayout {
+                sidebar_width: width,
+                sidebar_form: if self.sidebar_open {
+                    "full".into()
+                } else {
+                    "slim".into()
+                },
+                right_sidebar_open: right_open,
+                right_sidebar_pct: right_pct,
+            },
+            &mut self.ui,
+            &self.runtime,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_repo(
+        &mut self,
+        repo_path: String,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let msg = serde_json::json!({
+            "t": "process:toggle",
+            "path": repo_path,
+            "expanded": expanded,
+        })
+        .to_string();
+        self.send_sidebar_ipc(&msg);
+        cx.notify();
+    }
+
+    pub(crate) fn select_lane(
+        &mut self,
+        repo_path: String,
+        address: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_section = NavSection::Lanes;
+        let msg = serde_json::json!({
+            "t": "lane:select",
+            "path": repo_path,
+            "address": address,
+        })
+        .to_string();
+        self.send_sidebar_ipc(&msg);
+        cx.notify();
+    }
+
+    pub(crate) fn select_session(&mut self, lane: String, session: u32, cx: &mut Context<Self>) {
+        dispatch_window_event(
+            AppEvent::ConversationSessionFocus { lane, session },
+            &mut self.ui,
+            &self.runtime,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn open_lane_in_terminal(&self, cwd: String) {
+        if cwd.trim().is_empty() {
+            return;
+        }
+        self.runtime.rt_handle.spawn_blocking(move || {
+            if let Err(err) = launch_external_terminal(&cwd) {
+                tracing::warn!(cwd = %cwd, error = %err, "failed to launch external terminal");
+            }
+        });
+    }
+
+    pub(crate) fn submit_chat_prompt(
+        &mut self,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = prompt.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(lane) = self.ui.sidebar_state.active_lane_address.clone() else {
+            return;
+        };
+        let focused_session = self
+            .ui
+            .sidebar_state
+            .lanes_by_repo
+            .values()
+            .flatten()
+            .find(|l| l.address.key() == lane)
+            .and_then(|l| l.sessions.as_ref().map(|s| s.focused));
+        let req_seq = NEXT_CHAT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+        let request_id = format!("gpui-req-{req_seq}");
+
+        self.chat_input.update(cx, |input, cx| {
+            input.set_text("", window, cx);
+        });
+
+        dispatch_window_event(
+            AppEvent::ConversationSubmit {
+                request_id,
+                lane,
+                prompt: trimmed,
+                session: focused_session,
+                images: Vec::new(),
+            },
+            &mut self.ui,
+            &self.runtime,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn request_usage_refresh(&self) {
+        self.runtime.request_usage_refresh();
+    }
+
+    pub(crate) fn fetch_daemon_settings(&mut self, cx: &mut Context<Self>) {
+        self.send_sidebar_ipc(r#"{"t":"settings:fetch"}"#);
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_error(&mut self, cx: &mut Context<Self>) {
+        self.ui.last_error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn total_unread_lanes(&self) -> usize {
+        count_unread_lanes(
+            &self.ui.sidebar_state.awaiting_input,
+            &self.ui.sidebar_state.canvas_unread,
+            &self.ui.wire_unread_counts,
+        )
+    }
+
+    fn send_sidebar_ipc(&mut self, json_msg: &str) {
+        dispatch_window_event(
+            AppEvent::SidebarIpc(json_msg.to_string()),
+            &mut self.ui,
+            &self.runtime,
+        );
+    }
+
+    fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        let metrics = capture_window_metrics(window);
+        self.ui.persist.save_on_quit(metrics);
+        cx.quit();
+    }
+
+    fn on_toggle_sidebar(
+        &mut self,
+        _: &ToggleSidebar,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_sidebar(cx);
+    }
+}
+
+impl Focusable for VpShell {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for VpShell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.creo_theme();
+        let sidebar_width = self
+            .ui
+            .persist
+            .session
+            .shell_layout()
+            .map_or(DEFAULT_SIDEBAR_WIDTH_PX, |l| l.sidebar_width as f32);
+
+        let lrail = lrail::render_lrail(self, cx);
+        let sidebar_panel = match self.active_section {
+            NavSection::Lanes => lanes_panel::render_lanes_panel(self, cx),
+            NavSection::World => world_panel::render_world_panel(self, cx),
+            NavSection::Actions => actions_panel::render_actions_panel(self, cx),
+            NavSection::Devices => devices_panel::render_devices_panel(self, cx),
+            NavSection::Settings => settings_panel::render_settings_panel(self, cx),
+        };
+        let main_area = workspace::render_workspace(self, window, cx);
+        let status_strip = status_strip::render_status_strip(self, cx);
+
+        let mut body_row = div().flex_1().min_h_0().w_full().flex().flex_row().child(
+            div()
+                .w(logical_px(LRAIL_WIDTH_PX))
+                .h_full()
+                .flex_shrink_0()
+                .child(lrail),
+        );
+
+        if self.sidebar_open {
+            body_row = body_row.child(
+                div()
+                    .w(logical_px(sidebar_width))
+                    .h_full()
+                    .flex_shrink_0()
+                    .border_r_1()
+                    .border_color(to_rgba(theme.surface_border_subtle))
+                    .bg(to_rgba(theme.surface_bg_subtle))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(sidebar_panel),
+            );
+        }
+
+        let mut main_col = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(to_rgba(theme.surface_bg_base));
+
+        if let Some(err_msg) = self.ui.last_error.clone() {
+            main_col = main_col.child(
+                CreoSurface::new()
+                    .elevation(SurfaceElevation::Emphasis)
+                    .padding(SurfacePadding::Xs)
+                    .bordered(false)
+                    .map_div(|d| {
+                        d.w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(logical_px(tokens::SPACING_S))
+                    })
+                    .child(
+                        CreoPill::new(SharedString::from(err_msg))
+                            .variant(CreoPillVariant::Error)
+                            .size(CreoPillSize::S),
+                    )
+                    .child(
+                        creo_ui_gpui::CreoButton::new("dismiss-error", "✕")
+                            .variant(creo_ui_gpui::CreoButtonVariant::Ghost)
+                            .size(creo_ui_gpui::CreoButtonSize::S)
+                            .on_click(cx.listener(|shell, _ev, _win, cx| {
+                                shell.dismiss_error(cx);
+                            })),
+                    ),
+            );
+        }
+
+        main_col = main_col.child(main_area);
+        body_row = body_row.child(main_col);
+
+        div()
+            .id("vp-shell-root")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_quit))
+            .on_action(cx.listener(Self::on_toggle_sidebar))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(to_rgba(theme.surface_bg_base))
+            .text_color(to_rgba(theme.text_primary))
+            .child(body_row)
+            .child(status_strip)
+    }
+}
+
+fn capture_window_metrics(window: &Window) -> WindowMetrics {
+    let wb = window.window_bounds();
+    let (bounds, is_fullscreen) = match wb {
+        WindowBounds::Windowed(b) | WindowBounds::Maximized(b) => (b, false),
+        WindowBounds::Fullscreen(b) => (b, true),
+    };
+    WindowMetrics {
+        width: f64::from(f32::from(bounds.size.width)),
+        height: f64::from(f32::from(bounds.size.height)),
+        x: f64::from(f32::from(bounds.origin.x)),
+        y: f64::from(f32::from(bounds.origin.y)),
+        is_fullscreen,
+        monitor: None,
+    }
+}
+
+fn launch_external_terminal(cwd: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .args(["-a", "Terminal", cwd])
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "cmd", "/K", "cd", "/d", cwd])
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        std::process::Command::new("x-terminal-emulator")
+            .current_dir(cwd)
+            .spawn()?;
+        Ok(())
+    }
+}
+
+pub(crate) fn count_unread_lanes(
+    awaiting_input: &std::collections::HashMap<String, bool>,
+    canvas_unread: &std::collections::HashMap<String, u32>,
+    wire_unread: &std::collections::HashMap<String, usize>,
+) -> usize {
+    let awaiting = awaiting_input.values().filter(|&&v| v).count();
+    let canvas = canvas_unread.values().filter(|&&c| c > 0).count();
+    let wire = wire_unread.values().filter(|&&c| c > 0).count();
+    awaiting + canvas + wire
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn count_unread_lanes_aggregates_awaiting_canvas_and_wire() {
+        let awaiting = HashMap::from([("vp/lane/a".into(), true), ("vp/lane/b".into(), false)]);
+        let canvas = HashMap::from([("vp/lane/a".into(), 2), ("vp/lane/c".into(), 0)]);
+        let wire = HashMap::from([("vp/lane/d".into(), 3)]);
+        assert_eq!(count_unread_lanes(&awaiting, &canvas, &wire), 3);
+        assert_eq!(
+            count_unread_lanes(&HashMap::new(), &HashMap::new(), &HashMap::new()),
+            0
+        );
+    }
+
+    #[test]
+    fn nav_section_defaults_to_lanes() {
+        assert_eq!(NavSection::default(), NavSection::Lanes);
+    }
+}

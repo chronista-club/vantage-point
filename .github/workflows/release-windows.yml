@@ -63,20 +63,11 @@ jobs:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.96 # = rust-toolchain.toml channel
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.1"
 
       - uses: Swatinem/rust-cache@v2
-
-      # webview bundle は gitignore の生成物 — vp-app の include_str! が要求
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-
-      - name: Build webview bundle
-        working-directory: crates/vp-app/webview
-        run: |
-          bun install --frozen-lockfile
-          bun run build
 
       - name: Build release binaries
         run: cargo build --release --locked -p vp-cli -p vp-app -p vpw

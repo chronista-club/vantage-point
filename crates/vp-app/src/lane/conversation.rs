@@ -255,14 +255,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn interrupt_fallback_event_closes_the_turn_in_the_webview() {
-        let closing = include_str!("../../webview/session-now-bridge.ts")
-            .lines()
-            .find(|line| line.contains("export const TURN_CLOSING_KINDS"))
-            .expect("TURN_CLOSING_KINDS の定義");
-
+    fn interrupt_fallback_event_closes_the_turn() {
         let event = interrupt_undelivered_event("connection lost");
-        assert_eq!(event["kind"], "error", "届かなかった理由を見せる");
+        let kind = event["kind"].as_str().expect("kind string");
+        assert_eq!(kind, "error", "届かなかった理由を見せる");
         assert!(
             event["message"]
                 .as_str()
@@ -270,8 +266,8 @@ mod tests {
             "{event}"
         );
         assert!(
-            closing.contains(r#""error""#),
-            "error は turn を閉じる kind ではない: {closing}"
+            crate::app::on_conversation::TURN_CLOSING_KINDS.contains(&kind),
+            "error は turn を閉じる kind ではない"
         );
     }
 

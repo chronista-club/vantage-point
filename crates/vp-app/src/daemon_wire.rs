@@ -2,9 +2,6 @@ use serde::Deserialize;
 
 use crate::lane_address::LaneAddressWire;
 
-#[cfg(test)]
-use ts_rs::TS;
-
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RepoStatus {
@@ -113,7 +110,6 @@ pub struct RunningRepo {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct LaneInfo {
     pub address: LaneAddressWire,
     #[serde(default)]
@@ -145,7 +141,6 @@ fn default_mode() -> String {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct LaneSessionsWire {
     #[serde(default = "default_root_session")]
     pub root: u32,
@@ -156,7 +151,6 @@ pub struct LaneSessionsWire {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct LaneSessionEntryWire {
     pub key: u32,
     #[serde(default)]
@@ -174,25 +168,20 @@ pub struct LaneSessionEntryWire {
     #[serde(default)]
     pub effort_choices: Vec<ChoiceWire>,
     #[serde(default)]
-    #[cfg_attr(test, ts(type = "unknown"))]
     pub settings: Option<serde_json::Value>,
     #[serde(default)]
     pub permission_choices: Vec<ChoiceWire>,
-    /// `u64` にすると ts-rs が `bigint` を吐き JSON number と噛み合わない。
     #[serde(default)]
     pub last_activity_at: Option<f64>,
     #[serde(default)]
     pub last_response_at: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub progress: Option<LaneProgressWire>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional, type = "unknown"))]
     pub acp_config: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct LaneProgressWire {
     pub phase: String,
     pub now: Option<String>,
@@ -201,7 +190,6 @@ pub struct LaneProgressWire {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct ChoiceWire {
     pub value: String,
     pub label: String,
@@ -212,7 +200,6 @@ fn default_root_session() -> u32 {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct SubStatusWire {
     #[serde(default)]
     pub branch: Option<String>,

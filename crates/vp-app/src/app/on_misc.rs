@@ -1,16 +1,12 @@
 use crate::event_proxy::EventLoopProxy;
 
-use super::boot::Boot;
+use super::boot::WindowRuntime;
 use super::lane_view::lookup_lane_cwd_by_address;
 use super::state::UiState;
 use crate::events::AppEvent;
-use crate::webview::editor_bridge::fleet_dispatch_js;
-use crate::webview::push_main;
-use crate::webview::push_sidebar::{self, push_sidebar_state};
 
-pub(super) fn resolve_session_titles(ui: &mut UiState, boot: &Boot) {
+pub(super) fn resolve_session_titles(ui: &mut UiState) {
     // conversation id を持つ session は jsonl を直接特定する。cwd 推定は最新 mtime の root の会話を拾いやすいので root に限る。
-    let mut changed = false;
     let mut current_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     for lanes in ui.sidebar_state.lanes_by_repo.values() {
         for lane in lanes {
@@ -38,11 +34,9 @@ pub(super) fn resolve_session_titles(ui: &mut UiState, boot: &Boot) {
                     (None, None) => {}
                     (Some(new_title), _) => {
                         ui.sidebar_state.session_titles.insert(map_key, new_title);
-                        changed = true;
                     }
                     (None, Some(_)) => {
                         ui.sidebar_state.session_titles.remove(&map_key);
-                        changed = true;
                     }
                 }
             }
@@ -57,64 +51,10 @@ pub(super) fn resolve_session_titles(ui: &mut UiState, boot: &Boot) {
         .collect();
     for k in stale {
         ui.sidebar_state.session_titles.remove(&k);
-        changed = true;
-    }
-    if changed {
-        push_sidebar_state(&boot.webview, &ui.sidebar_state);
     }
 }
 
-pub(super) fn ink_snapshot(
-    ui: &mut UiState,
-    boot: &Boot,
-    proxy: &EventLoopProxy<AppEvent>,
-    rect: crate::webview::ink_snapshot::InkRect,
-) {
-    let lane_key = ui
-        .sidebar_state
-        .active_lane_address
-        .as_deref()
-        .map(crate::webview::ink_snapshot::lane_key_from_address)
-        .unwrap_or_else(|| vp_paths::ROOT_LANE_NAME.to_string());
-    match crate::webview::ink_snapshot::snapshot_path(&lane_key) {
-        Ok(out_path) => {
-            let ready_proxy = proxy.clone();
-            crate::webview::ink_snapshot::take_snapshot(
-                &boot.webview,
-                rect,
-                out_path,
-                move |path, error| {
-                    let _ = ready_proxy.send_event(AppEvent::InkSnapshotReady { path, error });
-                },
-            );
-        }
-        Err(e) => {
-            let _ = proxy.send_event(AppEvent::InkSnapshotReady {
-                path: None,
-                error: Some(format!("snapshot 保存先の作成に失敗: {e}")),
-            });
-        }
-    }
-}
-
-pub(super) fn ink_snapshot_ready(
-    _ui: &mut UiState,
-    boot: &Boot,
-    path: Option<String>,
-    error: Option<String>,
-) {
-    match path {
-        Some(p) => push_main::ink_snapshot(&boot.webview, p),
-        None => push_main::ink_snapshot_error(&boot.webview, error.unwrap_or_default()),
-    }
-}
-
-pub(super) fn debug_log_watch(
-    ui: &mut UiState,
-    _boot: &Boot,
-    proxy: &EventLoopProxy<AppEvent>,
-    source: String,
-) {
+pub(super) fn debug_log_watch(ui: &mut UiState, proxy: &EventLoopProxy<AppEvent>, source: String) {
     use std::sync::atomic::Ordering;
     let generation = ui.debuglog_watch_gen.fetch_add(1, Ordering::Relaxed) + 1;
     match crate::debug_log::log_path(&source) {
@@ -131,42 +71,40 @@ pub(super) fn debug_log_watch(
     }
 }
 
-pub(super) fn debug_log_unwatch(ui: &mut UiState, _boot: &Boot) {
+pub(super) fn debug_log_unwatch(ui: &mut UiState) {
     use std::sync::atomic::Ordering;
     ui.debuglog_watch_gen.fetch_add(1, Ordering::Relaxed);
 }
 
 pub(super) fn debug_log_chunk(
     ui: &mut UiState,
-    boot: &Boot,
     source: String,
     reset: bool,
     lines: Vec<String>,
     generation: u64,
 ) {
-    // 退場直前の旧世代 thread が送った残 chunk は棄てる（新 backlog の後に旧行が混ざる race を防ぐ）。
     use std::sync::atomic::Ordering;
     if generation == ui.debuglog_watch_gen.load(Ordering::Relaxed) {
-        push_main::debuglog_lines(&boot.webview, &source, reset, lines);
+        let entry = ui.last_debug_log.entry(source).or_default();
+        if reset {
+            entry.clear();
+        }
+        entry.extend(lines);
+        if entry.len() > 500 {
+            let overflow = entry.len() - 500;
+            entry.drain(0..overflow);
+        }
     }
 }
 
-pub(super) fn device_event(ui: &mut UiState, boot: &Boot, payload: serde_json::Value) {
-    tracing::debug!("🧲 device event: {}", payload);
-    if crate::pane::apply_device_event(&mut ui.sidebar_state.devices, &payload) {
-        push_sidebar_state(&boot.webview, &ui.sidebar_state);
-        push_main::render_devices(&boot.webview, &ui.sidebar_state.devices);
-    }
-    if let Some(js) = fleet_dispatch_js(&payload)
-        && let Err(e) = boot.webview.evaluate_script(&js)
-    {
-        tracing::warn!("fleet dispatch: evaluate_script 失敗: {}", e);
-    }
+pub(super) fn device_event(ui: &mut UiState, payload: serde_json::Value) {
+    tracing::debug!("device event: {}", payload);
+    let _ = crate::pane::apply_device_event(&mut ui.sidebar_state.devices, &payload);
 }
 
 pub(super) fn code_list(
     ui: &mut UiState,
-    boot: &Boot,
+    boot: &WindowRuntime,
     async_action_proxy: &EventLoopProxy<AppEvent>,
     lane: String,
 ) {
@@ -174,7 +112,7 @@ pub(super) fn code_list(
         Some(cwd) => {
             let proxy = async_action_proxy.clone();
             boot.rt_handle.spawn_blocking(move || {
-                let (entries, truncated) = crate::webview::file_explorer::list_entries(&cwd);
+                let (entries, truncated) = crate::file_explorer::list_entries(&cwd);
                 let _ = proxy.send_event(AppEvent::CodeEntriesResult {
                     lane,
                     entries,
@@ -188,10 +126,9 @@ pub(super) fn code_list(
     }
 }
 
-/// ⚠️ 失敗も応答として返す。黙って捨てると GUI は読み込み中のまま止まる。
 pub(super) fn lane_prs_fetch(
     ui: &mut UiState,
-    boot: &Boot,
+    boot: &WindowRuntime,
     async_action_proxy: &EventLoopProxy<AppEvent>,
     lane: String,
 ) {
@@ -214,13 +151,13 @@ pub(super) fn lane_prs_fetch(
     });
 }
 
-pub(super) fn lane_prs_result(boot: &Boot, lane: String, payload: serde_json::Value) {
-    push_main::lane_prs(&boot.webview, &lane, payload);
+pub(super) fn lane_prs_result(ui: &mut UiState, lane: String, payload: serde_json::Value) {
+    ui.last_prs_by_lane.insert(lane, payload);
 }
 
 pub(super) fn code_read(
     ui: &mut UiState,
-    boot: &Boot,
+    boot: &WindowRuntime,
     async_action_proxy: &EventLoopProxy<AppEvent>,
     lane: String,
     rel_path: String,
@@ -229,7 +166,7 @@ pub(super) fn code_read(
         Some(cwd) => {
             let proxy = async_action_proxy.clone();
             boot.rt_handle.spawn_blocking(move || {
-                let payload = crate::webview::file_explorer::read_file(&cwd, &rel_path);
+                let payload = crate::file_explorer::read_file(&cwd, &rel_path);
                 let _ = proxy.send_event(AppEvent::CodeFileResult {
                     lane,
                     rel_path,
@@ -244,52 +181,45 @@ pub(super) fn code_read(
 }
 
 pub(super) fn code_entries_result(
-    _ui: &mut UiState,
-    boot: &Boot,
+    ui: &mut UiState,
     lane: String,
-    entries: Vec<crate::webview::file_explorer::Entry>,
+    entries: Vec<crate::file_explorer::Entry>,
     truncated: bool,
 ) {
-    push_main::code_entries(&boot.webview, &lane, &entries, truncated);
+    ui.last_code_entries_by_lane
+        .insert(lane, (entries, truncated));
 }
 
 pub(super) fn code_file_result(
-    _ui: &mut UiState,
-    boot: &Boot,
+    ui: &mut UiState,
     lane: String,
     rel_path: String,
     payload: serde_json::Value,
 ) {
-    push_main::code_file(&boot.webview, &lane, &rel_path, &payload);
+    ui.last_code_file = Some((lane, rel_path, payload));
 }
 
-pub(super) fn wire_history_result(
-    _ui: &mut UiState,
-    boot: &Boot,
-    address: String,
-    payload: serde_json::Value,
-) {
+pub(super) fn wire_history_result(ui: &mut UiState, address: String, payload: serde_json::Value) {
     tracing::debug!("wire history 受領 (address={address})");
-    push_sidebar::wire_result(&boot.webview, payload);
+    if let Some(unread) = payload
+        .get("unread_count")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+    {
+        ui.wire_unread_counts.insert(address, unread);
+    }
 }
 
-pub(super) fn usage_updated<K>(
-    app: &super::boot::AppResources,
-    windows: &mut std::collections::HashMap<K, (UiState, Boot)>,
+pub(super) fn usage_updated(
+    ui: &mut UiState,
+    boot: &WindowRuntime,
     snapshot: crate::usage::UsageSnapshot,
 ) {
-    if let Some(tray) = app.tray.as_ref() {
+    if let Some(tray) = boot.app().tray.as_ref() {
         tray.apply_usage(&snapshot);
     }
-    for (ui, boot) in windows.values_mut() {
-        usage_window(ui, boot, snapshot.clone());
-    }
-    *app.usage.borrow_mut() = Some(snapshot);
-}
-
-pub(super) fn usage_window(ui: &mut UiState, boot: &Boot, snapshot: crate::usage::UsageSnapshot) {
-    ui.sidebar_state.engine_usage = Some(snapshot);
-    push_sidebar_state(&boot.webview, &ui.sidebar_state);
+    ui.sidebar_state.engine_usage = Some(snapshot.clone());
+    *boot.app().usage.borrow_mut() = Some(snapshot);
 }
 
 fn merge_activity_snapshot(
@@ -300,8 +230,6 @@ fn merge_activity_snapshot(
     update_applying: bool,
     auth_in_flight: Option<String>,
 ) -> crate::pane::ActivitySnapshot {
-    // health 取得後（list_repos / list_processes 待ち中）に設定保存が走った場合や、
-    // 一時的な health 取得失敗（new_pane 未搭載の空 snapshot）では確定済み設定を巻き戻さない。
     if poll_gen != current_gen || snap.new_pane.is_none() {
         if prev.new_pane.is_some() {
             snap.new_pane = prev.new_pane.clone();
@@ -312,7 +240,6 @@ fn merge_activity_snapshot(
             snap.idle_timeout_minutes = prev.idle_timeout_minutes;
         }
     }
-    // 適用中フラグは GUI local（health 由来ではない）ので poll 上書きから守る。
     snap.update_applying = update_applying;
     snap.auth_in_flight = auth_in_flight;
     snap
@@ -320,7 +247,7 @@ fn merge_activity_snapshot(
 
 pub(super) fn activity_update(
     ui: &mut UiState,
-    boot: &Boot,
+    boot: &WindowRuntime,
     snap: crate::pane::ActivitySnapshot,
     poll_gen: u64,
 ) {
@@ -334,11 +261,10 @@ pub(super) fn activity_update(
         ui.auth_in_flight.clone(),
     );
     super::on_lanes::subscribe_world(ui, boot);
-    push_sidebar_state(&boot.webview, &ui.sidebar_state);
 }
 
 pub(super) fn midi_use_command(
-    boot: &Boot,
+    boot: &WindowRuntime,
     proxy: &EventLoopProxy<AppEvent>,
     payload: serde_json::Value,
 ) {
@@ -355,10 +281,9 @@ pub(super) fn midi_use_command(
         let _ = proxy.send_event(AppEvent::MidiUseResult { payload });
     });
 }
-pub(super) fn midi_use_result(boot: &Boot, payload: serde_json::Value) {
-    let _ = boot
-        .webview
-        .evaluate_script(&format!("window.vpDevices?.renderMidiUse({payload})"));
+
+pub(super) fn midi_use_result(ui: &mut UiState, payload: serde_json::Value) {
+    ui.last_midi_use_result = Some(payload);
 }
 
 #[cfg(test)]

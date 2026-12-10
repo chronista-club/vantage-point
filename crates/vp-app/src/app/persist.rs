@@ -4,23 +4,34 @@ use crate::daemon_wire::LaneInfo;
 use crate::session_state::{DisplayMode, SessionState, ShellLayout, WindowGeometry};
 
 /// resize / move 中も throttle で save する。CloseRequested は SIGTERM / crash では来ないため。
-pub(super) const GEOMETRY_SAVE_THROTTLE: Duration = Duration::from_millis(500);
+pub(crate) const GEOMETRY_SAVE_THROTTLE: Duration = Duration::from_millis(500);
 
-pub(super) struct Persist {
-    pub(super) session: SessionState,
+/// Pure logical window geometry snapshot captured from GPUI `Window`.
+#[derive(Debug, Clone)]
+pub(crate) struct WindowMetrics {
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) is_fullscreen: bool,
+    pub(crate) monitor: Option<String>,
+}
+
+pub(crate) struct Persist {
+    pub(crate) session: SessionState,
     pending_active_lane: Option<String>,
     last_geometry_save: Instant,
 }
 
 impl Persist {
-    pub(super) fn boot(instance_index: usize) -> Self {
+    pub(crate) fn boot(instance_index: usize) -> Self {
         let mut session = SessionState::load(instance_index);
         session.set_open(true);
         session.save();
         Self::from_session(session)
     }
 
-    pub(super) fn from_session(session: SessionState) -> Self {
+    pub(crate) fn from_session(session: SessionState) -> Self {
         Self {
             pending_active_lane: session.active_lane_address.clone(),
             session,
@@ -30,11 +41,11 @@ impl Persist {
     }
 
     #[cfg(test)]
-    pub(super) fn pending_active_lane(&self) -> Option<&str> {
+    pub(crate) fn pending_active_lane(&self) -> Option<&str> {
         self.pending_active_lane.as_deref()
     }
 
-    pub(super) fn restore_active_lane(&mut self, lanes: &[LaneInfo]) -> Option<String> {
+    pub(crate) fn restore_active_lane(&mut self, lanes: &[LaneInfo]) -> Option<String> {
         let matched = self
             .pending_active_lane
             .as_ref()
@@ -46,7 +57,7 @@ impl Persist {
     }
 
     /// pending 未消費の間は session を書かない。書くと後続の throttle save や boot 窓の close が daemon 値を file に流し、user が最後に選んだ lane が消える。
-    pub(super) fn observe_daemon_active_lane(&mut self, addr: String) {
+    pub(crate) fn observe_daemon_active_lane(&mut self, addr: String) {
         if self.pending_active_lane.is_some() {
             tracing::debug!(
                 "daemon の active lane ({addr}) は session に書かない（復元待ち {:?} を優先）",
@@ -57,7 +68,7 @@ impl Persist {
         self.session.active_lane_address = Some(addr);
     }
 
-    pub(super) fn activate(&mut self, address: &str) {
+    pub(crate) fn activate(&mut self, address: &str) {
         self.session.active_lane_address = Some(address.to_string());
         self.session.save();
     }
@@ -71,25 +82,22 @@ impl Persist {
         }
     }
 
-    pub(super) fn save_geometry_throttled(&mut self, window: &tao::window::Window) {
+    pub(crate) fn save_geometry_throttled(&mut self, metrics: WindowMetrics) {
         if self.geometry_save_due(Instant::now()) {
-            self.record_window(window);
+            self.record_window(metrics);
             self.session.save();
         }
     }
 
-    pub(super) fn save_on_close(
-        &mut self,
-        window: &tao::window::Window,
-    ) -> Option<&WindowGeometry> {
-        self.record_window(window);
+    pub(crate) fn save_on_close(&mut self, metrics: WindowMetrics) -> Option<&WindowGeometry> {
+        self.record_window(metrics);
         self.finish_close();
         self.session.window_geometry()
     }
 
     /// Application quit preserves open=true, so all still-open windows restore next launch.
-    pub(super) fn save_on_quit(&mut self, window: &tao::window::Window) {
-        self.record_window(window);
+    pub(crate) fn save_on_quit(&mut self, metrics: WindowMetrics) {
+        self.record_window(metrics);
         self.finish_quit();
     }
 
@@ -102,16 +110,16 @@ impl Persist {
         self.session.save();
     }
 
-    pub(super) fn save_shell_layout(&mut self, layout: ShellLayout) {
+    pub(crate) fn save_shell_layout(&mut self, layout: ShellLayout) {
         self.session.set_shell_layout(layout);
         self.session.save();
     }
 
-    pub(super) fn save(&mut self) {
+    pub(crate) fn save(&mut self) {
         self.session.save();
     }
 
-    pub(super) fn note_repo_order(&mut self, order: Vec<String>) -> bool {
+    pub(crate) fn note_repo_order(&mut self, order: Vec<String>) -> bool {
         if self.session.currents_order.as_ref() == Some(&order) {
             return false;
         }
@@ -120,7 +128,7 @@ impl Persist {
         true
     }
 
-    pub(super) fn note_repo_expanded(&mut self, path: &str, expanded: bool) -> bool {
+    pub(crate) fn note_repo_expanded(&mut self, path: &str, expanded: bool) -> bool {
         if self.session.repo_expanded(path) == Some(expanded) {
             return false;
         }
@@ -129,32 +137,21 @@ impl Persist {
         true
     }
 
-    /// 全画面中の inner_size() は fullscreen frame を返し windowed 座標を潰すので、mode + monitor だけ更新して直前の windowed 座標を保持する。
-    fn record_window(&mut self, window: &tao::window::Window) {
-        let monitor_name = window.current_monitor().and_then(|m| m.name());
-        if window.fullscreen().is_some() {
+    /// 全画面中は fullscreen frame で windowed 座標を潰さず、mode + monitor だけ更新して直前の windowed 座標を保持する。
+    fn record_window(&mut self, metrics: WindowMetrics) {
+        if metrics.is_fullscreen {
             self.session
-                .set_display_mode(DisplayMode::Fullscreen, monitor_name);
+                .set_display_mode(DisplayMode::Fullscreen, metrics.monitor);
             return;
         }
-        let scale = window.scale_factor();
-        match window.outer_position() {
-            Ok(pos) => {
-                let inner = window.inner_size().to_logical::<f64>(scale);
-                let logical_pos = pos.to_logical::<f64>(scale);
-                self.session.set_window_geometry(WindowGeometry {
-                    width: inner.width,
-                    height: inner.height,
-                    x: logical_pos.x,
-                    y: logical_pos.y,
-                    monitor: monitor_name,
-                    display_mode: DisplayMode::Windowed,
-                });
-            }
-            Err(e) => {
-                tracing::warn!("outer_position() 取得失敗 (geometry save skip): {}", e);
-            }
-        }
+        self.session.set_window_geometry(WindowGeometry {
+            width: metrics.width,
+            height: metrics.height,
+            x: metrics.x,
+            y: metrics.y,
+            monitor: metrics.monitor,
+            display_mode: DisplayMode::Windowed,
+        });
     }
 }
 

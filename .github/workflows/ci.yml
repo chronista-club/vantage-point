@@ -26,15 +26,16 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.96 # = rust-toolchain.toml channel (基本 stable 追随、 minor pin・patch float)
+        uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: "1.100.1"
           components: rustfmt
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
   # ===========================================
-  # Clippy + テスト（macOS — wry/tao が macOS API に依存）
+  # Clippy + テスト（macOS — GPUI / macOS API を検証）
   # ===========================================
   check:
     name: Clippy + Test
@@ -57,32 +58,14 @@ jobs:
         run: brew install protobuf fish
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.96 # = rust-toolchain.toml channel (基本 stable 追随、 minor pin・patch float)
+        uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: "1.100.1"
           # rustfmt は agent_tools_codegen.rs の test が生成物整形に使う（Format job と同じく必要）。
           # 欠落していると rustfmt shim が非ゼロ終了し codegen test がパニック（#625 以来の CI 赤）。
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
-
-      # webview bundle は gitignore の生成物 (2026-07-19 に commit 運用を廃止)。
-      # vp-app の include_str! (main_area.rs) が要求するため cargo の前に生成する
-      # (ローカルの正は `mise run app:bundle` — CI に mise が無いので同内容を直接実行)。
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-
-      - name: Build webview bundle
-        working-directory: crates/vp-app/webview
-        run: |
-          bun install --frozen-lockfile
-          bun run build
-
-      - name: Test and typecheck webview
-        working-directory: crates/vp-app/webview
-        run: |
-          bun run test
-          bun run typecheck
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -149,20 +132,11 @@ jobs:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.96 # = rust-toolchain.toml channel (基本 stable 追随、 minor pin・patch float)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.1"
 
       - uses: Swatinem/rust-cache@v2
-
-      # webview bundle は gitignore の生成物 — vp-app の include_str! が要求 (check job と同様)。
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-
-      - name: Build webview bundle
-        working-directory: crates/vp-app/webview
-        run: |
-          bun install --frozen-lockfile
-          bun run build
 
       - name: Cargo check
         run: cargo check --workspace --all-targets

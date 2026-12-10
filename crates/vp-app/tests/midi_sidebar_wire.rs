@@ -22,7 +22,7 @@ fn midi_sidebar_wire_fixture() {
     assert_eq!(lane.get("devices_active"), Some(&serde_json::json!(false)));
     let fixture = serde_json::json!({"startup":startup,"devices":devices,"lane":lane});
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("webview/fixtures/midi-sidebar-wire.json");
+        .join("tests/fixtures/midi-sidebar-wire.json");
     if std::env::var_os("UPDATE_MIDI_WIRE_FIXTURE").is_some() {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(
