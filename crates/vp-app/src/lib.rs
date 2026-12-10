@@ -7,6 +7,7 @@
 #![deny(clippy::disallowed_methods)]
 
 pub mod app;
+pub mod chat;
 pub mod conversation_submission;
 pub mod daemon;
 pub mod daemon_wire;

@@ -1,18 +1,26 @@
-//! Main Area Workspace skeleton (Wave 1-A):
-//! - Active Lane header: Repo name, Branch, Lane address, Engine pill, and "Open in Terminal" button
-//! - Session list tabs (switching focused session via daemon RPC)
-//! - Live Chat preview stream + single-line IME-safe `CreoInput` composer for live end-to-end send
+//! Main Area Workspace (Wave 2-A):
+//! - Active Lane header (Repo / Lane, branch, address, engine, Open in Terminal)
+//! - Session tabs with focus switch, `×` close (when multiple non-root sessions), Chat⇄TUI mode switch
+//! - `+` new-session popover driven by `new_pane` (`order` / `hidden` / `quick` shortcut badge)
+//! - Full GPUI Agent Chat delegation (`crate::chat::view::render_chat_view`)
 
 use creo_ui_gpui::{
-    CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoListGap, CreoPill,
-    CreoPillShape, CreoPillSize, CreoPillVariant, CreoScrollList, CreoSurface, PresenceDot,
+    CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
+    CreoIconSize, CreoPill, CreoPillShape, CreoPillSize, CreoPillVariant, CreoSurface, PresenceDot,
     SurfaceElevation, SurfacePadding, logical_px, to_rgba, tokens,
 };
-use gpui::{AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, Window, div};
+use gpui::{
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div,
+};
 
 use super::VpShell;
 use super::lanes_panel::lane_presence;
 use crate::app::lane_view::lane_branch;
+use crate::chat::model::{
+    PaneAgentSpec, build_new_pane_choices, default_pane_agents, resolve_new_pane_prefs,
+};
+use crate::chat::view::render_chat_view;
 use crate::daemon_wire::LaneInfo;
 
 fn find_active_lane(shell: &VpShell) -> Option<(&str, &LaneInfo)> {
@@ -29,13 +37,26 @@ pub(crate) fn find_active_lane_in(state: &crate::pane::SidebarState) -> Option<(
     None
 }
 
+#[must_use]
+pub(crate) fn quick_shortcut_label() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "⌘D"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "Ctrl+D"
+    }
+}
+
 pub(crate) fn render_workspace(
-    shell: &VpShell,
-    _window: &mut Window,
+    shell: &mut VpShell,
+    window: &mut Window,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let theme = cx.creo_theme();
-    let Some((repo_path, lane)) = find_active_lane(shell) else {
+    let Some((repo_path, lane)) = find_active_lane(shell).map(|(r, l)| (r.to_string(), l.clone()))
+    else {
         return div()
             .flex_1()
             .size_full()
@@ -47,7 +68,12 @@ pub(crate) fn render_workspace(
                 CreoSurface::new()
                     .elevation(SurfaceElevation::Card)
                     .padding(SurfacePadding::L)
-                    .map_div(|d| d.max_w(logical_px(480.0)).flex().flex_col().gap(logical_px(tokens::SPACING_S)))
+                    .map_div(|d| {
+                        d.max_w(logical_px(480.0))
+                            .flex()
+                            .flex_col()
+                            .gap(logical_px(tokens::SPACING_S))
+                    })
                     .child(
                         div()
                             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_L))
@@ -74,7 +100,7 @@ pub(crate) fn render_workspace(
         .find(|p| p.path == repo_path)
         .map(|p| p.name.clone())
         .unwrap_or_else(|| lane.address.repo.clone());
-    let branch = lane_branch(lane).map(str::to_string);
+    let branch = lane_branch(&lane).map(str::to_string);
     let cwd = lane.cwd.clone();
     let agent_label = lane
         .agent_name
@@ -141,7 +167,7 @@ pub(crate) fn render_workspace(
                         .items_center()
                         .gap(logical_px(tokens::SPACING_XS))
                         .child(
-                            PresenceDot::new("ws-lane-dot", lane_presence(lane, awaiting))
+                            PresenceDot::new("ws-lane-dot", lane_presence(&lane, awaiting))
                                 .diameter(9.0),
                         )
                         .child(
@@ -167,7 +193,7 @@ pub(crate) fn render_workspace(
                 })),
         );
 
-    // 2. Session Tabs Row
+    // 2. Session Tabs Row + `+` New Session Menu
     let mut tabs_row = div()
         .w_full()
         .px(logical_px(tokens::SPACING_M))
@@ -179,27 +205,103 @@ pub(crate) fn render_workspace(
         .items_center()
         .gap(logical_px(tokens::SPACING_XS));
 
+    let focused_key = lane.sessions.as_ref().map(|reg| reg.focused).unwrap_or(1);
+    let focused_entry = lane
+        .sessions
+        .as_ref()
+        .and_then(|reg| reg.sessions.iter().find(|s| s.key == reg.focused))
+        .cloned();
+
     if let Some(reg) = lane.sessions.as_ref()
         && !reg.sessions.is_empty()
     {
+        let total_sessions = reg.sessions.len();
         for s in &reg.sessions {
             let is_focused = s.key == reg.focused;
+            let is_root = s.key == reg.root;
             let tab_lane = addr.clone();
             let tab_key = s.key;
             let mode_tag = if s.mode == "gui" { "Chat" } else { "TUI" };
             let label = format!("#{} {} · {}", s.key, s.agent, mode_tag);
-            tabs_row = tabs_row.child(
-                CreoButton::new(
-                    SharedString::from(format!("ws-sess-{addr}-{}", s.key)),
-                    SharedString::from(label),
-                )
-                .variant(CreoButtonVariant::Secondary)
-                .size(CreoButtonSize::S)
-                .selected(is_focused)
-                .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                    shell.select_session(tab_lane.clone(), tab_key, cx);
-                })),
-            );
+
+            let mut tab_group = div()
+                .flex()
+                .items_center()
+                .gap(logical_px(2.0))
+                .p(logical_px(2.0))
+                .rounded(logical_px(tokens::RADIUS_S))
+                .bg(to_rgba(if is_focused {
+                    theme.surface_surface
+                } else {
+                    theme.surface_bg_subtle
+                }))
+                .border_1()
+                .border_color(to_rgba(if is_focused {
+                    theme.brand_primary
+                } else {
+                    theme.surface_border_subtle
+                }))
+                .child(
+                    CreoButton::new(
+                        SharedString::from(format!("ws-sess-{addr}-{}", s.key)),
+                        SharedString::from(label),
+                    )
+                    .variant(if is_focused {
+                        CreoButtonVariant::Secondary
+                    } else {
+                        CreoButtonVariant::Ghost
+                    })
+                    .size(CreoButtonSize::S)
+                    .selected(is_focused)
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell.select_session(tab_lane.clone(), tab_key, cx);
+                    })),
+                );
+
+            if s.chat_capable {
+                let target_mode = if s.mode == "gui" { "tui" } else { "gui" };
+                let switch_label = if target_mode == "gui" {
+                    "→Chat"
+                } else {
+                    "→TUI"
+                };
+                let mode_lane = addr.clone();
+                let mode_key = s.key;
+                tab_group = tab_group.child(
+                    CreoButton::new(
+                        SharedString::from(format!("ws-mode-{addr}-{}", s.key)),
+                        switch_label,
+                    )
+                    .variant(CreoButtonVariant::Ghost)
+                    .size(CreoButtonSize::S)
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell.set_session_mode(
+                            mode_lane.clone(),
+                            mode_key,
+                            target_mode.to_string(),
+                            cx,
+                        );
+                    })),
+                );
+            }
+
+            if total_sessions > 1 && !is_root {
+                let rm_lane = addr.clone();
+                let rm_key = s.key;
+                tab_group = tab_group.child(
+                    CreoButton::new(
+                        SharedString::from(format!("ws-close-{addr}-{}", s.key)),
+                        "✕",
+                    )
+                    .variant(CreoButtonVariant::Ghost)
+                    .size(CreoButtonSize::S)
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell.remove_session(rm_lane.clone(), rm_key, cx);
+                    })),
+                );
+            }
+
+            tabs_row = tabs_row.child(tab_group);
         }
     } else {
         tabs_row = tabs_row.child(
@@ -210,143 +312,274 @@ pub(crate) fn render_workspace(
         );
     }
 
-    // 3. Live Chat Preview Area (Wave 2 will expand into full Rich Markdown / Tool Card Chat)
-    let is_attached = shell.ui.sessions.conversation_sessions.contains_key(&addr);
-    let event_count = shell.ui.chat_event_counts.get(&addr).copied().unwrap_or(0);
-    let messages = shell
-        .ui
-        .chat_messages
-        .get(&addr)
-        .cloned()
-        .unwrap_or_default();
+    // `+` button for New Session Popover
+    let plus_lane = addr.clone();
+    let menu_open = shell.chat_ui.new_pane_menu_open;
+    tabs_row = tabs_row.child(
+        CreoButton::new("ws-new-session-btn", "+")
+            .variant(if menu_open {
+                CreoButtonVariant::Primary
+            } else {
+                CreoButtonVariant::Secondary
+            })
+            .size(CreoButtonSize::S)
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                shell.toggle_new_pane_menu(plus_lane.clone(), cx);
+            })),
+    );
 
-    let status_bar = div()
-        .w_full()
-        .px(logical_px(tokens::SPACING_M))
-        .py(logical_px(tokens::SPACING_XS))
-        .flex()
-        .items_center()
-        .justify_between()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(logical_px(tokens::SPACING_XS))
-                .child(
-                    CreoPill::new(if is_attached {
-                        "Conversation: Attached"
-                    } else {
-                        "Conversation: Detached"
+    let new_pane_popover = menu_open.then(|| render_new_pane_popover(shell, &addr, cx));
+
+    // 3. Main Session Body (Full GPUI Agent Chat or TUI Handoff Card)
+    let is_tui_only = focused_entry
+        .as_ref()
+        .is_some_and(|entry| entry.mode == "tui");
+
+    let body: AnyElement = if is_tui_only {
+        let entry = focused_entry.as_ref().expect("checked");
+        let switch_lane = addr.clone();
+        let switch_key = entry.key;
+        let term_cwd = cwd.clone();
+        let mut actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(logical_px(tokens::SPACING_S))
+            .child(
+                CreoButton::new("ws-tui-open-terminal", "Open in Terminal")
+                    .variant(CreoButtonVariant::Primary)
+                    .size(CreoButtonSize::M)
+                    .disabled(cwd.is_empty())
+                    .on_click(cx.listener(move |shell, _ev, _win, _cx| {
+                        shell.open_lane_in_terminal(term_cwd.clone());
+                    })),
+            );
+        if entry.chat_capable {
+            actions = actions.child(
+                CreoButton::new("ws-tui-switch-chat", "Chat (GUI) モードへ切替")
+                    .variant(CreoButtonVariant::Secondary)
+                    .size(CreoButtonSize::M)
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell.set_session_mode(
+                            switch_lane.clone(),
+                            switch_key,
+                            "gui".to_string(),
+                            cx,
+                        );
+                    })),
+            );
+        }
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(logical_px(tokens::SPACING_XL))
+            .child(
+                CreoSurface::new()
+                    .elevation(SurfaceElevation::Card)
+                    .padding(SurfacePadding::L)
+                    .map_div(|d| {
+                        d.max_w(logical_px(520.0))
+                            .flex()
+                            .flex_col()
+                            .gap(logical_px(tokens::SPACING_S))
                     })
-                    .variant(if is_attached {
-                        CreoPillVariant::Success
-                    } else {
-                        CreoPillVariant::Neutral
-                    })
-                    .size(CreoPillSize::S),
-                )
-                .child(
-                    CreoPill::new(SharedString::from(format!("Events: {event_count}")))
-                        .variant(CreoPillVariant::Neutral)
-                        .size(CreoPillSize::S),
-                ),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(logical_px(tokens::SPACING_XS))
+                            .child(
+                                CreoIcon::new(CreoIconName::Terminal)
+                                    .size(CreoIconSize::M)
+                                    .rgb(theme.brand_primary),
+                            )
+                            .child(
+                                div()
+                                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_M))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(to_rgba(theme.text_primary))
+                                    .child(SharedString::from(format!(
+                                        "Session #{} ({}) — Console (TUI) モード",
+                                        entry.key, entry.agent
+                                    ))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                            .text_color(to_rgba(theme.text_secondary))
+                            .child("組み込みネイティブ端末（PTY）は Wave 4 で統合予定です。外部ターミナルを開くか、Chat (GUI) モードへ切り替えて続行できます。"),
+                    )
+                    .child(actions),
+            )
+            .into_any_element()
+    } else {
+        render_chat_view(
+            shell,
+            &addr,
+            focused_key,
+            focused_entry.as_ref(),
+            &cwd,
+            window,
+            cx,
         )
-        .child(
-            div()
-                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                .text_color(to_rgba(theme.text_tertiary))
-                .child(SharedString::from(cwd)),
-        );
+    };
 
-    let msg_elements: Vec<AnyElement> = messages
-        .into_iter()
-        .map(|item| {
-            let role_variant = match item.role.as_str() {
-                "user" => CreoPillVariant::Brand,
-                "assistant" => CreoPillVariant::Info,
-                "tool" => CreoPillVariant::Neutral,
-                "error" => CreoPillVariant::Error,
-                _ => CreoPillVariant::Success,
-            };
-            CreoSurface::new()
-                .elevation(SurfaceElevation::Card)
-                .padding(SurfacePadding::S)
-                .map_div(|d| {
-                    d.w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(logical_px(tokens::SPACING_XS))
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(logical_px(tokens::SPACING_XS))
-                        .child(
-                            CreoPill::new(SharedString::from(format!(
-                                "#{} {}",
-                                item.session, item.role
-                            )))
-                            .variant(role_variant)
-                            .size(CreoPillSize::S),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                        .text_color(to_rgba(theme.text_primary))
-                        .child(SharedString::from(item.text)),
-                )
-                .into_any_element()
-        })
-        .collect();
-
-    let chat_list = CreoScrollList::new("ws-chat-scroll")
-        .gap(CreoListGap::S)
-        .padding(SurfacePadding::M)
-        .aria_label("Live Conversation Preview")
-        .track_scroll(&shell.chat_scroll)
-        .empty_text("会話イベント待機中 — 下の入力欄からメッセージを送信できます（Wave 2 で完全 Chat UI へ拡張）")
-        .children(msg_elements);
-
-    let is_composing = shell.chat_input.read(cx).is_composing();
-    let composer = div()
-        .w_full()
-        .px(logical_px(tokens::SPACING_M))
-        .py(logical_px(tokens::SPACING_S))
-        .bg(to_rgba(theme.surface_bg_subtle))
-        .border_t_1()
-        .border_color(to_rgba(theme.surface_border_subtle))
-        .flex()
-        .items_center()
-        .gap(logical_px(tokens::SPACING_S))
-        .child(div().flex_1().child(shell.chat_input.clone()))
-        .child(
-            CreoButton::new("ws-chat-send", "送信")
-                .variant(CreoButtonVariant::Primary)
-                .size(CreoButtonSize::S)
-                .disabled(is_composing)
-                .on_click(cx.listener(|shell, _ev, window, cx| {
-                    if shell.chat_input.read(cx).is_composing() {
-                        return;
-                    }
-                    let text = shell.chat_input.read(cx).text().to_string();
-                    shell.submit_chat_prompt(text, window, cx);
-                })),
-        );
-
-    div()
+    let mut root = div()
         .flex_1()
         .min_h_0()
         .w_full()
         .flex()
         .flex_col()
         .child(header)
-        .child(tabs_row)
-        .child(status_bar)
-        .child(chat_list)
-        .child(composer)
+        .child(tabs_row);
+
+    if let Some(popover) = new_pane_popover {
+        root = root.child(popover);
+    }
+
+    root.child(body).into_any_element()
+}
+
+fn render_new_pane_popover(shell: &VpShell, lane: &str, cx: &mut Context<VpShell>) -> AnyElement {
+    let theme = cx.creo_theme();
+    let prefs = resolve_new_pane_prefs(
+        shell
+            .ui
+            .last_daemon_settings
+            .as_ref()
+            .and_then(|d| d.new_pane.as_ref()),
+        shell.ui.sidebar_state.activity.new_pane.as_ref(),
+    );
+    let repo_path = find_active_lane(shell).map(|(rp, _)| rp);
+    let agents = repo_path
+        .and_then(|rp| shell.ui.last_agents_by_repo.get(rp))
+        .and_then(|list| (!list.is_empty()).then(|| agents_from_info(list)))
+        .unwrap_or_else(default_pane_agents);
+    let choices = build_new_pane_choices(&agents, &prefs);
+    let kbd = quick_shortcut_label();
+
+    let mut rows = div().flex().flex_wrap().gap(logical_px(tokens::SPACING_XS));
+
+    if choices.is_empty() {
+        rows = rows.child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child("利用可能なエンジンがありません"),
+        );
+    } else {
+        let hover_bg = to_rgba(theme.surface_bg_emphasis);
+        for (idx, choice) in choices.into_iter().enumerate() {
+            let lane_click = lane.to_string();
+            let engine = choice.engine.clone();
+            let mode = choice.mode.to_string();
+            let mode_label = if choice.mode == "gui" {
+                "Chat"
+            } else {
+                "Console"
+            };
+            let icon = if choice.mode == "gui" {
+                CreoIconName::Chat
+            } else {
+                CreoIconName::Terminal
+            };
+            let mut item = div()
+                .id(SharedString::from(format!("new-pane-opt-{idx}")))
+                .cursor_pointer()
+                .px(logical_px(tokens::SPACING_S))
+                .py(logical_px(tokens::SPACING_XS))
+                .rounded(logical_px(tokens::RADIUS_XS))
+                .bg(to_rgba(theme.surface_surface))
+                .border_1()
+                .border_color(to_rgba(theme.surface_border))
+                .hover(move |s| s.bg(hover_bg))
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_XS))
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    shell.create_new_session(
+                        lane_click.clone(),
+                        Some(engine.clone()),
+                        Some(mode.clone()),
+                        cx,
+                    );
+                }))
+                .child(
+                    CreoIcon::new(icon)
+                        .size(CreoIconSize::Xs)
+                        .rgb(theme.brand_primary),
+                )
+                .child(
+                    div()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .text_color(to_rgba(theme.text_primary))
+                        .child(SharedString::from(format!(
+                            "{} · {mode_label}",
+                            choice.engine_label
+                        ))),
+                );
+
+            if choice.quick {
+                item = item.child(
+                    CreoPill::new(kbd)
+                        .variant(CreoPillVariant::Brand)
+                        .size(CreoPillSize::S),
+                );
+            }
+            rows = rows.child(item);
+        }
+    }
+
+    div()
+        .w_full()
+        .px(logical_px(tokens::SPACING_M))
+        .py(logical_px(tokens::SPACING_S))
+        .bg(to_rgba(theme.surface_bg_subtle))
+        .border_b_1()
+        .border_color(to_rgba(theme.surface_border))
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(to_rgba(theme.text_secondary))
+                        .child("新しいセッションを追加"),
+                )
+                .child(
+                    CreoButton::new("ws-new-pane-close", "閉じる")
+                        .variant(CreoButtonVariant::Ghost)
+                        .size(CreoButtonSize::S)
+                        .on_click(cx.listener(|shell, _ev, _win, cx| {
+                            shell.chat_ui.new_pane_menu_open = false;
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(rows)
         .into_any_element()
+}
+
+fn agents_from_info(list: &[crate::daemon_wire::AgentInfo]) -> Vec<PaneAgentSpec> {
+    list.iter()
+        .filter(|a| !a.name.is_empty())
+        .map(|a| PaneAgentSpec {
+            name: a.name.clone(),
+            label: a.name.clone(),
+            chat_capable: a.name != "shell",
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -369,5 +602,23 @@ mod tests {
         let (repo, found) = find_active_lane_in(&state).expect("active lane");
         assert_eq!(repo, "/repos/vp");
         assert_eq!(found.address.name, "gpui");
+    }
+
+    #[test]
+    fn agents_from_info_marks_shell_not_chat_capable() {
+        let list = vec![
+            crate::daemon_wire::AgentInfo {
+                name: "claude".into(),
+                description: "Claude".into(),
+            },
+            crate::daemon_wire::AgentInfo {
+                name: "shell".into(),
+                description: "Shell".into(),
+            },
+        ];
+        let specs = agents_from_info(&list);
+        assert_eq!(specs.len(), 2);
+        assert!(specs[0].chat_capable);
+        assert!(!specs[1].chat_capable);
     }
 }

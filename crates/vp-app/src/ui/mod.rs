@@ -4,6 +4,7 @@ pub mod actions_panel;
 pub mod devices_panel;
 pub mod lanes_panel;
 pub mod lrail;
+pub mod rrail;
 pub mod settings_panel;
 pub mod status_strip;
 pub mod workspace;
@@ -12,8 +13,8 @@ pub mod world_panel;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use creo_ui_gpui::{
-    CreoAppThemeExt, CreoInput, CreoPill, CreoPillSize, CreoPillVariant, CreoSurface,
-    SurfaceElevation, SurfacePadding, logical_px, to_rgba, tokens,
+    CreoAppThemeExt, CreoPill, CreoPillSize, CreoPillVariant, CreoSurface, CreoTextarea,
+    SurfaceElevation, SurfacePadding, TextareaSubmitMode, logical_px, to_rgba, tokens,
 };
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
@@ -35,19 +36,23 @@ static NEXT_CHAT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 const DEFAULT_SIDEBAR_WIDTH_PX: f32 = 280.0;
 const LRAIL_WIDTH_PX: f32 = 64.0;
 
-actions!(vp_shell, [Quit, ToggleSidebar]);
+actions!(vp_shell, [Quit, ToggleSidebar, ToggleRrail, QuickNewPane]);
 
-/// Register top-level GPUI keyboard shortcuts (`Cmd+Q`, `Cmd+[`) and native macOS menus.
+/// Register top-level GPUI keyboard shortcuts (`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+D`) and native macOS menus.
 pub fn bind_shell_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-[", ToggleSidebar, None),
+        KeyBinding::new("cmd-]", ToggleRrail, None),
+        KeyBinding::new("cmd-d", QuickNewPane, None),
     ]);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new("ctrl-[", ToggleSidebar, None),
+        KeyBinding::new("ctrl-]", ToggleRrail, None),
+        KeyBinding::new("ctrl-d", QuickNewPane, None),
     ]);
 
     cx.set_menus(vec![
@@ -58,7 +63,11 @@ pub fn bind_shell_keys(cx: &mut App) {
         },
         Menu {
             name: "View".into(),
-            items: vec![MenuItem::action("Toggle Sidebar", ToggleSidebar)],
+            items: vec![
+                MenuItem::action("Toggle Sidebar", ToggleSidebar),
+                MenuItem::action("Toggle Right Panel", ToggleRrail),
+                MenuItem::action("New Quick Session", QuickNewPane),
+            ],
             disabled: false,
         },
     ]);
@@ -82,7 +91,9 @@ pub struct VpShell {
     pub(crate) sidebar_open: bool,
     pub(crate) lanes_scroll: ScrollHandle,
     pub(crate) chat_scroll: ScrollHandle,
-    pub(crate) chat_input: Entity<CreoInput>,
+    pub(crate) chat_input: Entity<CreoTextarea>,
+    pub(crate) chat_ui: crate::chat::view::ChatUiState,
+    pub(crate) rrail_ui: rrail::RrailUiState,
     focus_handle: FocusHandle,
 }
 
@@ -103,22 +114,43 @@ impl VpShell {
             .shell_layout()
             .is_none_or(|layout| layout.sidebar_form != SidebarForm::Slim);
 
+        let right_open = ui
+            .persist
+            .session
+            .shell_layout()
+            .is_some_and(|layout| layout.right_sidebar_open);
+
         let weak = cx.weak_entity();
         let chat_input = cx.new(|cx| {
-            CreoInput::new("アクティブ Lane へメッセージを送信（Enter で送信）…", cx).on_submit(
-                move |text, window, cx| {
-                    let prompt = text.to_string();
-                    let weak = weak.clone();
-                    // Defer past `CreoInput::submit`'s exclusive entity lease so `submit_chat_prompt`
-                    // can safely call `self.chat_input.update(...)` to clear the input without re-entrant panic.
-                    window.defer(cx, move |window, cx| {
-                        let _ = weak.update(cx, |shell, cx| {
-                            shell.submit_chat_prompt(prompt, window, cx);
-                        });
-                    });
-                },
+            CreoTextarea::new(
+                "アクティブ Lane へメッセージを送信（Enter 送信 / Shift+Enter 改行）…",
+                cx,
             )
+            .with_submit_mode(TextareaSubmitMode::EnterSubmits)
+            .with_rows(2, Some(6))
+            .on_submit(move |text, window, cx| {
+                let prompt = text.to_string();
+                let weak = weak.clone();
+                // Defer past `CreoTextarea::emit_submit`'s exclusive entity lease so
+                // `submit_chat_prompt` can safely clear the textarea without re-entrant panic.
+                window.defer(cx, move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.submit_chat_prompt(prompt, window, cx);
+                    });
+                });
+            })
         });
+
+        let mut last_send_gate = (true, false);
+        cx.observe(&chat_input, move |_shell, textarea, cx| {
+            let ta = textarea.read(cx);
+            let next_gate = (ta.text().trim().is_empty(), ta.is_composing());
+            if next_gate != last_send_gate {
+                last_send_gate = next_gate;
+                cx.notify();
+            }
+        })
+        .detach();
 
         let focus_handle = cx.focus_handle();
 
@@ -178,6 +210,8 @@ impl VpShell {
             lanes_scroll: ScrollHandle::new(),
             chat_scroll: ScrollHandle::new(),
             chat_input,
+            chat_ui: crate::chat::view::ChatUiState::default(),
+            rrail_ui: rrail::RrailUiState::new(right_open),
             focus_handle,
         }
     }
@@ -196,6 +230,8 @@ impl VpShell {
             cx.quit();
             return;
         }
+        self.flush_pending_followups();
+        self.sync_rrail_subscriptions();
         cx.notify();
     }
 
@@ -263,6 +299,7 @@ impl VpShell {
         })
         .to_string();
         self.send_sidebar_ipc(&msg);
+        self.sync_rrail_subscriptions();
         cx.notify();
     }
 
@@ -280,6 +317,7 @@ impl VpShell {
         })
         .to_string();
         self.send_sidebar_ipc(&msg);
+        self.sync_rrail_subscriptions();
         cx.notify();
     }
 
@@ -303,46 +341,18 @@ impl VpShell {
         });
     }
 
+    pub(crate) fn next_chat_request_id(&self, prefix: &str) -> String {
+        let req_seq = NEXT_CHAT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}-{req_seq}")
+    }
+
     pub(crate) fn submit_chat_prompt(
         &mut self,
         prompt: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let trimmed = prompt.trim().to_string();
-        if trimmed.is_empty() {
-            return;
-        }
-        let Some(lane) = self.ui.sidebar_state.active_lane_address.clone() else {
-            return;
-        };
-        let focused_session = self
-            .ui
-            .sidebar_state
-            .lanes_by_repo
-            .values()
-            .flatten()
-            .find(|l| l.address.key() == lane)
-            .and_then(|l| l.sessions.as_ref().map(|s| s.focused));
-        let req_seq = NEXT_CHAT_REQ_ID.fetch_add(1, Ordering::Relaxed);
-        let request_id = format!("gpui-req-{req_seq}");
-
-        self.chat_input.update(cx, |input, cx| {
-            input.set_text("", window, cx);
-        });
-
-        dispatch_window_event(
-            AppEvent::ConversationSubmit {
-                request_id,
-                lane,
-                prompt: trimmed,
-                session: focused_session,
-                images: Vec::new(),
-            },
-            &mut self.ui,
-            &self.runtime,
-        );
-        cx.notify();
+        self.submit_chat_prompt_with_attachments(prompt, window, cx);
     }
 
     pub(crate) fn request_usage_refresh(&self) {
@@ -389,6 +399,19 @@ impl VpShell {
     ) {
         self.toggle_sidebar(cx);
     }
+
+    fn on_toggle_rrail(&mut self, _: &ToggleRrail, _window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_rrail(cx);
+    }
+
+    fn on_quick_new_pane(
+        &mut self,
+        _: &QuickNewPane,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.quick_new_pane(cx);
+    }
 }
 
 impl Focusable for VpShell {
@@ -399,6 +422,7 @@ impl Focusable for VpShell {
 
 impl Render for VpShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drain_voice_result(window, cx);
         let theme = cx.creo_theme();
         let sidebar_width = self
             .ui
@@ -416,6 +440,7 @@ impl Render for VpShell {
             NavSection::Settings => settings_panel::render_settings_panel(self, cx),
         };
         let main_area = workspace::render_workspace(self, window, cx);
+        let rrail = rrail::render_rrail(self, cx);
         let status_strip = status_strip::render_status_strip(self, cx);
 
         let mut body_row = div().flex_1().min_h_0().w_full().flex().flex_row().child(
@@ -481,13 +506,15 @@ impl Render for VpShell {
         }
 
         main_col = main_col.child(main_area);
-        body_row = body_row.child(main_col);
+        body_row = body_row.child(main_col).child(rrail);
 
         div()
             .id("vp-shell-root")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_quit))
             .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_toggle_rrail))
+            .on_action(cx.listener(Self::on_quick_new_pane))
             .size_full()
             .flex()
             .flex_col()

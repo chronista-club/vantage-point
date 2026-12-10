@@ -1,0 +1,2748 @@
+//! Pure Rust conversation state machine (`ChatState`) for GPUI Agent Chat.
+//!
+//! Folds raw `serde_json::Value` `ConversationEvent` payloads (all 31+ variants from
+//! `vendor/agent-chat/crates/protocol/src/event.rs` plus legacy aliases) into a structured
+//! timeline, interactive request queue, subagent dock, step plan, and engine config view.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::pane::{NewPanePrefs, PaneSlot};
+
+/// Maximum attachment size per image (5 MiB, matching `vendor/agent-chat/packages/chat/src/images.tsx`).
+pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
+/// Maximum displayed characters for expanded tool input/output before truncation.
+pub const MAX_TOOL_DISPLAY_CHARS: usize = 12_000;
+
+/// Maximum chat items retained per session to bound memory on long sessions.
+pub const MAX_CHAT_ITEMS: usize = 600;
+
+/// Internal sentinel for "Other" free-text choice in `ask_question` cards (never sent to engine).
+pub const OTHER_LABEL: &str = "__vp_other__";
+
+/// Tool names recognized as subagent runners (matching `chat-model.ts`).
+pub const AGENT_TOOL_NAMES: &[&str] = &["Agent", "Task", "invoke_subagent", "Run invoke_subagent"];
+
+/// Wire image payload matching `vendor/agent-chat/packages/chat/src/images.tsx::toWirePayload`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireImage {
+    pub media_type: String,
+    pub data: String,
+}
+
+/// Composer image attachment awaiting submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachedImage {
+    pub id: u64,
+    pub filename: String,
+    pub media_type: String,
+    pub data_base64: String,
+    pub bytes: usize,
+}
+
+impl AttachedImage {
+    #[must_use]
+    pub fn to_wire(&self) -> WireImage {
+        WireImage {
+            media_type: self.media_type.clone(),
+            data: self.data_base64.clone(),
+        }
+    }
+
+    #[must_use]
+    pub fn to_wire_json(&self) -> Value {
+        serde_json::json!({
+            "media_type": self.media_type,
+            "data": self.data_base64,
+        })
+    }
+}
+
+/// Pure Rust RFC 4648 standard Base64 encoder (zero external crate dependencies).
+#[must_use]
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Resolve supported image MIME type from a file extension.
+#[must_use]
+pub fn media_type_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+/// Load and base64-encode a local image file with 5 MiB limit enforcement.
+pub fn read_attached_image(id: u64, path: &Path) -> Result<AttachedImage, String> {
+    let media_type = media_type_for_path(path)
+        .ok_or_else(|| "対応していない画像形式です（PNG / JPEG / WebP / GIF のみ）".to_string())?;
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("画像ファイルの確認に失敗しました: {e}"))?;
+    if !meta.is_file() {
+        return Err("通常ファイルではありません".to_string());
+    }
+    if meta.len() as usize > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "画像サイズが上限（5 MB）を超えています（{:.1} MB）",
+            meta.len() as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("画像の読み込みに失敗しました: {e}"))?;
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err("画像サイズが上限（5 MB）を超えています".to_string());
+    }
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image")
+        .to_string();
+    Ok(AttachedImage {
+        id,
+        filename,
+        media_type: media_type.to_string(),
+        data_base64: base64_encode(&bytes),
+        bytes: bytes.len(),
+    })
+}
+
+/// Format a byte size compactly for attachment chips.
+#[must_use]
+pub fn format_bytes(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Clamp display text cleanly on a UTF-8 char boundary.
+#[must_use]
+pub fn clamp_display_text(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}\n…（長文のため省略しました）")
+    } else {
+        prefix
+    }
+}
+
+/// Extract a compact first-line summary capped to `max_chars`.
+#[must_use]
+pub fn head_line(text: &str, max_chars: usize) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    let mut chars = line.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+/// Shorten a file path to its last two segments (matching `chatview.tsx::shortenPath`).
+#[must_use]
+pub fn shorten_path(path: &str) -> String {
+    let segs: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    if segs.len() <= 2 {
+        segs.join("/")
+    } else {
+        segs[segs.len() - 2..].join("/")
+    }
+}
+
+/// Derive a 1-line summary for a tool call (matching `chatview.tsx::toolOneLiner`).
+#[must_use]
+pub fn tool_one_liner(name: &str, input: &Value) -> Option<String> {
+    if let Some(s) = input.as_str() {
+        let trimmed = s.trim();
+        return (!trimmed.is_empty()).then(|| head_line(trimmed, 80));
+    }
+    let obj = input.as_object()?;
+    let str_field = |key: &str| -> Option<String> {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    match name {
+        "Bash" | "run_command" => str_field("description")
+            .or_else(|| str_field("command"))
+            .or_else(|| str_field("CommandLine"))
+            .map(|s| head_line(&s, 80)),
+        "Edit" | "Write" | "Read" | "read_file" | "write_file" | "edit_file" => {
+            str_field("file_path")
+                .or_else(|| str_field("Path"))
+                .map(|p| shorten_path(&p))
+        }
+        "NotebookEdit" => str_field("notebook_path")
+            .or_else(|| str_field("file_path"))
+            .map(|p| shorten_path(&p)),
+        "Grep" | "Glob" => str_field("pattern").map(|s| head_line(&s, 80)),
+        "Agent" | "Task" => str_field("description")
+            .or_else(|| str_field("prompt"))
+            .map(|s| head_line(&s, 80)),
+        "invoke_subagent" | "Run invoke_subagent" => str_field("Role")
+            .or_else(|| str_field("TypeName"))
+            .or_else(|| str_field("Prompt"))
+            .map(|s| head_line(&s, 80)),
+        "Skill" => str_field("skill"),
+        "WebFetch" => str_field("url").map(|s| head_line(&s, 80)),
+        "WebSearch" => str_field("query").map(|s| head_line(&s, 80)),
+        _ => {
+            // Deterministic key order regardless of serde_json preserve_order feature.
+            let mut keys: Vec<&String> = obj.keys().collect();
+            keys.sort();
+            for key in keys {
+                if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return Some(head_line(trimmed, 80));
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Resolve selected labels + free-text "Other" input into the final answer string
+/// (matching `chatview.tsx::resolveAnswer` 1:1).
+#[must_use]
+pub fn resolve_answer(labels: &[String], other_text: &str, multi_select: bool) -> String {
+    let kept: Vec<&str> = labels
+        .iter()
+        .map(|label| {
+            if label == OTHER_LABEL {
+                other_text.trim()
+            } else {
+                label.as_str()
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    if multi_select {
+        kept.join(", ")
+    } else {
+        kept.first().copied().unwrap_or("").to_string()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionSpec {
+    pub question: String,
+    #[serde(default)]
+    pub header: String,
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+    #[serde(default, alias = "multiSelect", alias = "is_multi_select")]
+    pub multi_select: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanEntry {
+    pub content: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub active_form: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentEntry {
+    pub role: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SubagentTaskView {
+    pub task_id: String,
+    pub status: String,
+    pub description: Option<String>,
+    pub subagent_type: Option<String>,
+    pub backgrounded: Option<bool>,
+    pub last_tool_name: Option<String>,
+    pub total_tokens: Option<u64>,
+    pub tool_uses: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub summary: Option<String>,
+}
+
+impl SubagentTaskView {
+    #[must_use]
+    pub fn summary_line(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(t) = self.subagent_type.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(t.to_string());
+        }
+        if let Some(d) = self.description.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(head_line(d, 60));
+        }
+        if let Some(tool) = self.last_tool_name.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(tool.to_string());
+        }
+        if let Some(n) = self.tool_uses {
+            parts.push(format!("{n} tool{}", if n == 1 { "" } else { "s" }));
+        }
+        if let Some(tok) = self.total_tokens {
+            let formatted = if tok >= 1000 {
+                format!("{:.1}k tok", tok as f64 / 1000.0)
+            } else {
+                format!("{tok} tok")
+            };
+            parts.push(formatted);
+        }
+        if let Some(ms) = self.duration_ms {
+            let sec = ms as f64 / 1000.0;
+            let formatted = if sec < 60.0 {
+                format!("{sec:.1}s")
+            } else {
+                let total = sec.round() as u64;
+                format!("{}m {}s", total / 60, total % 60)
+            };
+            parts.push(formatted);
+        }
+        if self.backgrounded == Some(true) {
+            parts.push("background".to_string());
+        }
+        parts.join(" · ")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningSubagent {
+    pub call_id: String,
+    pub title: String,
+    pub task: Option<SubagentTaskView>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptDecision {
+    Allow,
+    AllowSession,
+    Deny,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PermissionPrompt {
+    pub tool_name: String,
+    pub input: Value,
+    pub display_name: Option<String>,
+    pub description: Option<String>,
+    pub can_allow_session: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexQuestion {
+    pub id: String,
+    #[serde(default)]
+    pub header: String,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+    #[serde(default, alias = "isSecret")]
+    pub is_secret: bool,
+    #[serde(default, alias = "isOther")]
+    pub is_other: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexElicitationOption {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexElicitationField {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub options: Vec<CodexElicitationOption>,
+    #[serde(default)]
+    pub default_value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexElicitation {
+    #[serde(default)]
+    pub server_name: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub fields: Vec<CodexElicitationField>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexInteraction {
+    #[serde(default)]
+    pub elicitation: Option<CodexElicitation>,
+    #[serde(default)]
+    pub cancel_on_deny: Option<bool>,
+    #[serde(default)]
+    pub item_id: Option<String>,
+    pub request_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub details: String,
+    #[serde(default)]
+    pub questions: Vec<CodexQuestion>,
+    #[serde(default)]
+    pub blocking: bool,
+    #[serde(default = "default_true")]
+    pub can_accept: bool,
+    #[serde(default)]
+    pub can_remember: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodexInteractionState {
+    pub requests: Vec<CodexInteraction>,
+    pub sending: HashSet<String>,
+    pub errors: HashMap<String, String>,
+    pub drafts: HashMap<String, BTreeMap<String, String>>,
+}
+
+impl CodexInteractionState {
+    pub fn begin_response(&mut self, request_id: &str) -> bool {
+        if !self.requests.iter().any(|r| r.request_id == request_id)
+            || self.sending.contains(request_id)
+        {
+            return false;
+        }
+        self.sending.insert(request_id.to_string());
+        self.errors.remove(request_id);
+        true
+    }
+
+    pub fn set_draft(&mut self, request_id: &str, key: &str, value: String) {
+        self.drafts
+            .entry(request_id.to_string())
+            .or_default()
+            .insert(key.to_string(), value);
+    }
+
+    #[must_use]
+    pub fn draft_for(&self, request_id: &str) -> BTreeMap<String, String> {
+        self.drafts.get(request_id).cloned().unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexQueuedInput {
+    pub id: String,
+    #[serde(default)]
+    pub client_id: String,
+    pub text: String,
+    #[serde(default)]
+    pub editable: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexQueueView {
+    #[serde(default)]
+    pub thread_id: String,
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub items: Vec<CodexQueuedInput>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexModel {
+    pub model: String,
+    pub label: String,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    #[serde(default)]
+    pub default_effort: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexSelection {
+    pub model: String,
+    pub effort: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexPermissionChoice {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub disabled_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexRuntime {
+    #[serde(default)]
+    pub approval: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub reviewer: Option<String>,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub sandbox: String,
+    #[serde(default)]
+    pub network_access: Option<bool>,
+    #[serde(default)]
+    pub writable_roots: Vec<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexConfigView {
+    #[serde(default)]
+    pub models: Vec<CodexModel>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub selection: Option<CodexSelection>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<Box<CodexRuntime>>,
+    #[serde(default)]
+    pub permission_choices: Option<Vec<CodexPermissionChoice>>,
+}
+
+impl CodexConfigView {
+    /// Resolve the active Codex permission choice ID from `runtime.preset` or `runtime.profile`
+    /// (`Codex` does not emit `permission_mode` events).
+    #[must_use]
+    pub fn current_permission_choice_id(&self) -> Option<&str> {
+        let rt = self.runtime.as_deref()?;
+        if let Some(preset) = rt.preset.as_deref().filter(|s| !s.is_empty()) {
+            return Some(preset);
+        }
+        match rt.profile.as_deref() {
+            Some(":read-only") => Some("read-only"),
+            Some(":workspace") => {
+                if rt.reviewer.as_deref() == Some("auto_review") {
+                    Some("auto-review")
+                } else {
+                    Some("standard")
+                }
+            }
+            Some(":danger-full-access") => Some("full-access"),
+            Some(other) if !other.is_empty() => Some(other),
+            _ => None,
+        }
+    }
+}
+
+/// Evaluate MCP elicitation form fields into `(answers, can_submit)`.
+/// Optional unentered fields (empty string) are omitted so JSON Schema validation
+/// (`format`, `minLength`, `enum`) on the daemon does not reject `""`.
+#[must_use]
+pub fn evaluate_mcp_elicitation(
+    elic: &CodexElicitation,
+    drafts: &BTreeMap<String, String>,
+    can_accept: bool,
+) -> (BTreeMap<String, String>, bool) {
+    let mut answers = BTreeMap::new();
+    let mut can_submit = can_accept;
+    if elic.url.is_some() {
+        can_submit &= drafts.get("url-complete").map(String::as_str) == Some("true");
+    }
+    for field in &elic.fields {
+        let cur_val = drafts
+            .get(&field.id)
+            .cloned()
+            .or_else(|| field.default_value.clone())
+            .unwrap_or_default();
+        if field.required && cur_val.trim().is_empty() {
+            can_submit = false;
+        }
+        if field.required || !cur_val.is_empty() {
+            answers.insert(field.id.clone(), cur_val);
+        }
+    }
+    (answers, can_submit)
+}
+
+/// ACP dynamic configuration option mirrored from `crates/vantage-point/src/conversation/acp_config.rs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpConfigChoice {
+    pub value: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpConfigOption {
+    pub id: String,
+    pub name: String,
+    pub current_value: String,
+    #[serde(default)]
+    pub choices: Vec<AcpConfigChoice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpConfigNotice {
+    pub message: String,
+    #[serde(default)]
+    pub occurred_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpConfigView {
+    #[serde(default)]
+    pub options: Vec<AcpConfigOption>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub notice: Option<AcpConfigNotice>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmissionStatus {
+    Sending,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Submission {
+    pub id: String,
+    pub text: String,
+    pub images: Vec<WireImage>,
+    pub status: SubmissionStatus,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnconfirmedCodexInput {
+    pub id: String,
+    pub text: String,
+    pub images: Vec<WireImage>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChatItem {
+    User {
+        id: u64,
+        text: String,
+        submission_id: Option<String>,
+        client_id: Option<String>,
+        image_count: usize,
+        images: Vec<WireImage>,
+    },
+    Assistant {
+        id: u64,
+        text: String,
+        sealed: bool,
+        codex_item_id: Option<String>,
+        codex_questions: Vec<CodexQuestion>,
+    },
+    Thinking {
+        id: u64,
+        text: String,
+    },
+    Tool {
+        id: u64,
+        call_id: String,
+        name: String,
+        done: bool,
+        error: bool,
+        input: Value,
+        result: Option<String>,
+        subagent: Vec<SubagentEntry>,
+        task: Option<SubagentTaskView>,
+        interrupted: bool,
+    },
+    Prompt {
+        id: u64,
+        request_id: String,
+        questions: Vec<QuestionSpec>,
+        answered: bool,
+        answers: BTreeMap<String, String>,
+        permission: Option<PermissionPrompt>,
+        decision: Option<PromptDecision>,
+        expired: bool,
+    },
+    Error {
+        id: u64,
+        message: String,
+    },
+}
+
+impl ChatItem {
+    #[must_use]
+    pub const fn item_id(&self) -> u64 {
+        match self {
+            Self::User { id, .. }
+            | Self::Assistant { id, .. }
+            | Self::Thinking { id, .. }
+            | Self::Tool { id, .. }
+            | Self::Prompt { id, .. }
+            | Self::Error { id, .. } => *id,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_activity(&self) -> bool {
+        matches!(self, Self::Thinking { .. } | Self::Tool { .. })
+    }
+}
+
+/// Timeline grouping role for consecutive Thinking/Tool activity runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivitySegment {
+    Single(usize),
+    Group { indices: Vec<usize> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivitySummary {
+    pub running: bool,
+    pub done_tools: usize,
+    pub total_tools: usize,
+    pub agents: usize,
+    pub any_error: bool,
+    pub liner: Option<String>,
+}
+
+/// Partition `items` into standalone items and grouped Thinking/Tool activity trees.
+#[must_use]
+pub fn segment_timeline(items: &[ChatItem]) -> Vec<ActivitySegment> {
+    let mut segments = Vec::new();
+    let mut i = 0;
+    while i < items.len() {
+        if !items[i].is_activity() {
+            segments.push(ActivitySegment::Single(i));
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut has_tool = false;
+        while i < items.len() && items[i].is_activity() {
+            if matches!(items[i], ChatItem::Tool { .. }) {
+                has_tool = true;
+            }
+            i += 1;
+        }
+        let len = i - start;
+        if len >= 2 && has_tool {
+            segments.push(ActivitySegment::Group {
+                indices: (start..i).collect(),
+            });
+        } else {
+            for idx in start..i {
+                segments.push(ActivitySegment::Single(idx));
+            }
+        }
+    }
+    segments
+}
+
+/// Summarize an activity group for collapsed display.
+#[must_use]
+pub fn summarize_activity_group(
+    items: &[ChatItem],
+    indices: &[usize],
+    tail_streaming: bool,
+) -> ActivitySummary {
+    let mut done_tools = 0;
+    let mut total_tools = 0;
+    let mut agents = 0;
+    let mut any_error = false;
+    let mut active_liner = None;
+    let mut last_tool_liner = None;
+
+    for &idx in indices {
+        if let Some(ChatItem::Tool {
+            name,
+            done,
+            error,
+            input,
+            ..
+        }) = items.get(idx)
+        {
+            total_tools += 1;
+            if *done {
+                done_tools += 1;
+            } else {
+                active_liner = Some(tool_one_liner(name, input).unwrap_or_else(|| name.clone()));
+            }
+            if *error {
+                any_error = true;
+            }
+            if AGENT_TOOL_NAMES.contains(&name.as_str()) {
+                agents += 1;
+            }
+            last_tool_liner = Some(tool_one_liner(name, input).unwrap_or_else(|| name.clone()));
+        }
+    }
+
+    let running = done_tools < total_tools || tail_streaming;
+    let liner = if running {
+        active_liner.or_else(|| {
+            indices.last().and_then(|&idx| match items.get(idx) {
+                Some(ChatItem::Thinking { text, .. }) => Some(head_line(text, 80)),
+                Some(ChatItem::Tool { name, input, .. }) => {
+                    Some(tool_one_liner(name, input).unwrap_or_else(|| name.clone()))
+                }
+                _ => None,
+            })
+        })
+    } else {
+        last_tool_liner
+    };
+
+    ActivitySummary {
+        running,
+        done_tools,
+        total_tools,
+        agents,
+        any_error,
+        liner,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConversationStatusKind {
+    Idle,
+    Streaming,
+    Thinking,
+    Tool,
+    Awaiting,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationStatus {
+    pub kind: ConversationStatusKind,
+    pub label: String,
+    pub detail: Option<String>,
+}
+
+/// Complete per-`(lane, session)` pure Rust conversation state machine.
+#[derive(Debug, Clone, Default)]
+pub struct ChatState {
+    pub items: Vec<ChatItem>,
+    next_item_id: u64,
+    pub header_model: Option<String>,
+    pub header_session_id: Option<String>,
+    pub permission_mode: Option<String>,
+    pub slash_commands: Vec<String>,
+    pub command_docs: HashMap<String, String>,
+    pub plan: Vec<PlanEntry>,
+    pub is_streaming: bool,
+    pub cost_usd: Option<f64>,
+    pub context_tokens: Option<u64>,
+    pub context_window: Option<u64>,
+    pub now_line: Option<String>,
+    pub replaying: bool,
+    pub notice_replay_active: bool,
+    pub replay_notices: Vec<String>,
+    pub live_notices: Vec<String>,
+    pub submission: Option<Submission>,
+    pub pending_followup: Option<String>,
+    pub interrupt_requested: bool,
+    pub last_event: Option<String>,
+    pub codex_queue: Option<CodexQueueView>,
+    pub codex_config: Option<CodexConfigView>,
+    pub codex_interactions: CodexInteractionState,
+    pub history_truncated: bool,
+    pub history_thread_id: Option<String>,
+    pub unconfirmed_codex_inputs: Vec<UnconfirmedCodexInput>,
+    pub codex_settings_request: Option<String>,
+    pub codex_settings_error: Option<String>,
+    pub codex_input_request: Option<String>,
+    pub codex_input_error: Option<String>,
+    pub mcp_statuses: BTreeMap<String, String>,
+}
+
+impl ChatState {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        self.next_item_id += 1;
+        self.next_item_id
+    }
+
+    fn push_item(&mut self, item: ChatItem) {
+        self.items.push(item);
+        if self.items.len() > MAX_CHAT_ITEMS {
+            let overflow = self.items.len() - MAX_CHAT_ITEMS;
+            self.items.drain(0..overflow);
+        }
+    }
+
+    fn seal_last_assistant(&mut self) {
+        if let Some(ChatItem::Assistant { sealed, .. }) = self.items.last_mut() {
+            *sealed = true;
+        }
+    }
+
+    fn close_open_subagents(&mut self) {
+        for item in &mut self.items {
+            if let ChatItem::Tool {
+                name,
+                done,
+                task,
+                interrupted,
+                ..
+            } = item
+            {
+                if *interrupted {
+                    continue;
+                }
+                let is_open = match task {
+                    Some(t) => t.status == "running",
+                    None => AGENT_TOOL_NAMES.contains(&name.as_str()) && !*done,
+                };
+                if is_open {
+                    *interrupted = true;
+                }
+            }
+        }
+    }
+
+    fn expire_open_prompts(&mut self, request_id: Option<&str>) {
+        for item in &mut self.items {
+            if let ChatItem::Prompt {
+                request_id: item_req,
+                answered,
+                expired,
+                ..
+            } = item
+                && !*answered
+                && request_id.is_none_or(|id| id == item_req)
+            {
+                *answered = true;
+                *expired = true;
+            }
+        }
+    }
+
+    /// Record an optimistic user submission before server ack (`submit_result`).
+    pub fn begin_submission(
+        &mut self,
+        request_id: String,
+        text: String,
+        images: Vec<WireImage>,
+        is_codex: bool,
+    ) -> bool {
+        if self.submission.is_some() {
+            return false;
+        }
+        if is_codex {
+            self.unconfirmed_codex_inputs.push(UnconfirmedCodexInput {
+                id: request_id.clone(),
+                text: text.clone(),
+                images: images.clone(),
+            });
+        }
+        self.submission = Some(Submission {
+            id: request_id.clone(),
+            text: text.clone(),
+            images: images.clone(),
+            status: SubmissionStatus::Sending,
+            error: None,
+        });
+        let id = self.alloc_id();
+        let image_count = images.len();
+        self.push_item(ChatItem::User {
+            id,
+            text,
+            submission_id: Some(request_id.clone()),
+            client_id: Some(request_id),
+            image_count,
+            images,
+        });
+        true
+    }
+
+    /// Mark an interactive prompt as answered (optimistic UI update right as RPC dispatches).
+    pub fn mark_prompt_answered(
+        &mut self,
+        request_id: &str,
+        answers: Option<BTreeMap<String, String>>,
+        decision: Option<PromptDecision>,
+    ) {
+        if let Some(ChatItem::Prompt {
+            answered,
+            answers: dst_answers,
+            decision: dst_decision,
+            ..
+        }) = self.items.iter_mut().find(
+            |item| matches!(item, ChatItem::Prompt { request_id: id, .. } if id == request_id),
+        ) {
+            *answered = true;
+            if let Some(a) = answers {
+                *dst_answers = a;
+            }
+            if let Some(d) = decision {
+                *dst_decision = Some(d);
+            }
+        }
+    }
+
+    /// Dismiss a live notice banner.
+    pub fn dismiss_notice(&mut self, message: &str) {
+        self.live_notices.retain(|m| m != message);
+        self.replay_notices.retain(|m| m != message);
+    }
+
+    /// Clear a failed submission after recovering its text/images into the composer.
+    pub fn take_failed_submission(&mut self) -> Option<Submission> {
+        if self
+            .submission
+            .as_ref()
+            .is_some_and(|s| s.status == SubmissionStatus::Failed)
+        {
+            self.submission.take()
+        } else {
+            None
+        }
+    }
+
+    /// Compute live running subagents for `SubagentDock` (matching `chat-model.ts::runningSubagents`).
+    #[must_use]
+    pub fn running_subagents(&self) -> Vec<RunningSubagent> {
+        let mut out = Vec::new();
+        for item in &self.items {
+            let ChatItem::Tool {
+                call_id,
+                name,
+                done,
+                input,
+                task,
+                interrupted,
+                ..
+            } = item
+            else {
+                continue;
+            };
+            if *interrupted {
+                continue;
+            }
+            let bg = task.as_ref().and_then(|t| t.backgrounded) == Some(true);
+            let running = match task {
+                Some(t) => t.status == "running" && (bg || (!*done && self.is_streaming)),
+                None => AGENT_TOOL_NAMES.contains(&name.as_str()) && !*done && self.is_streaming,
+            };
+            if !running {
+                continue;
+            }
+            let input_str = |key: &str| -> Option<String> {
+                input
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let title = input_str("description")
+                .or_else(|| input_str("Role"))
+                .or_else(|| {
+                    task.as_ref()
+                        .and_then(|t| t.description.clone())
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| input_str("TypeName"))
+                .unwrap_or_else(|| name.clone());
+            out.push(RunningSubagent {
+                call_id: call_id.clone(),
+                title,
+                task: task.clone(),
+            });
+        }
+        out
+    }
+
+    /// Derive compact conversation status pill (matching `chat-model.ts::deriveStatus`).
+    #[must_use]
+    pub fn derive_status(&self) -> ConversationStatus {
+        if let Some(waiting) = self.codex_interactions.requests.iter().find(|r| r.blocking) {
+            return ConversationStatus {
+                kind: ConversationStatusKind::Awaiting,
+                label: if waiting.kind == "question" {
+                    "質問待ち".into()
+                } else {
+                    "承認待ち".into()
+                },
+                detail: Some(waiting.title.clone()),
+            };
+        }
+        if let Some(ChatItem::Prompt { permission, .. }) = self.items.iter().find(|i| {
+            matches!(
+                i,
+                ChatItem::Prompt {
+                    answered: false,
+                    ..
+                }
+            )
+        }) {
+            return ConversationStatus {
+                kind: ConversationStatusKind::Awaiting,
+                label: if permission.is_some() {
+                    "承認待ち".into()
+                } else {
+                    "質問待ち".into()
+                },
+                detail: permission.as_ref().map(|p| p.tool_name.clone()),
+            };
+        }
+        if self.is_streaming {
+            return match self.items.last() {
+                Some(ChatItem::Thinking { .. }) => ConversationStatus {
+                    kind: ConversationStatusKind::Thinking,
+                    label: "考え中…".into(),
+                    detail: None,
+                },
+                Some(ChatItem::Tool {
+                    name, done: false, ..
+                }) => ConversationStatus {
+                    kind: ConversationStatusKind::Tool,
+                    label: "実行中".into(),
+                    detail: Some(name.clone()),
+                },
+                _ => ConversationStatus {
+                    kind: ConversationStatusKind::Streaming,
+                    label: "応答中…".into(),
+                    detail: None,
+                },
+            };
+        }
+        match self.last_event.as_deref() {
+            Some("engine_exited") => ConversationStatus {
+                kind: ConversationStatusKind::Idle,
+                label: "休眠".into(),
+                detail: None,
+            },
+            Some("error") => ConversationStatus {
+                kind: ConversationStatusKind::Error,
+                label: "エラー".into(),
+                detail: None,
+            },
+            _ => ConversationStatus {
+                kind: ConversationStatusKind::Idle,
+                label: "待機中".into(),
+                detail: None,
+            },
+        }
+    }
+
+    /// Context window usage percentage (`0..=100`) if both tokens and window are known.
+    #[must_use]
+    pub fn context_pct(&self) -> Option<u8> {
+        let tokens = self.context_tokens?;
+        let window = self.context_window.filter(|&w| w > 0)?;
+        let pct = ((tokens as f64 / window as f64) * 100.0).round() as u64;
+        Some(pct.min(100) as u8)
+    }
+
+    /// Fold a single `ConversationEvent` JSON payload into this session's state.
+    pub fn fold_event(&mut self, ev: &Value) {
+        let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
+        if kind.is_empty() {
+            return;
+        }
+
+        if kind == "engine_exited"
+            && let Some(queue) = self.codex_queue.as_mut()
+        {
+            queue.ready = false;
+            queue.turn_id = None;
+        }
+
+        match kind {
+            "codex_interactions" => {
+                self.fold_codex_interactions(ev);
+                return;
+            }
+            "codex_interaction_result" => {
+                self.fold_codex_interaction_result(ev);
+                return;
+            }
+            "codex_requests" => {
+                self.fold_codex_legacy_requests(ev);
+                return;
+            }
+            "codex_response" => {
+                self.fold_codex_interaction_result(ev);
+                return;
+            }
+            "codex_queue" => {
+                self.fold_codex_queue(ev);
+                return;
+            }
+            "codex_config" => {
+                self.fold_codex_config(ev);
+                return;
+            }
+            "submit_result" => {
+                self.fold_submit_result(ev);
+                return;
+            }
+            "codex_permission_applied" => {
+                if let Some(mode) = ev.get("mode").and_then(Value::as_str) {
+                    self.permission_mode = Some(mode.to_string());
+                }
+                return;
+            }
+            "codex_permission_state" => {
+                if let Some(mode) = ev
+                    .get("effective")
+                    .or_else(|| ev.get("selected"))
+                    .and_then(Value::as_str)
+                {
+                    self.permission_mode = Some(mode.to_string());
+                }
+                return;
+            }
+            "permission_mode" => {
+                if let Some(mode) = ev.get("mode").and_then(Value::as_str) {
+                    self.permission_mode = Some(mode.to_string());
+                }
+                return;
+            }
+            "mcp_status" => {
+                if let (Some(server), Some(status)) = (
+                    ev.get("server").and_then(Value::as_str),
+                    ev.get("status").and_then(Value::as_str),
+                ) {
+                    self.mcp_statuses
+                        .insert(server.to_string(), status.to_string());
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        self.last_event = Some(kind.to_string());
+
+        match kind {
+            "codex_history" => self.fold_codex_history(ev),
+            "notice" => {
+                if let Some(msg) = ev.get("message").and_then(Value::as_str) {
+                    if self.notice_replay_active {
+                        if !self.live_notices.iter().any(|m| m == msg)
+                            && !self.replay_notices.iter().any(|m| m == msg)
+                        {
+                            self.replay_notices.push(msg.to_string());
+                        }
+                    } else {
+                        self.replay_notices.retain(|m| m != msg);
+                        if !self.live_notices.iter().any(|m| m == msg) {
+                            self.live_notices.push(msg.to_string());
+                        }
+                    }
+                }
+            }
+            "replay_start" => {
+                self.items.clear();
+                self.history_truncated = false;
+                self.replay_notices.clear();
+                self.notice_replay_active = true;
+                self.plan.clear();
+                self.is_streaming = false;
+                self.cost_usd = None;
+                self.replaying = true;
+            }
+            "replay_end" => {
+                self.notice_replay_active = false;
+                self.replaying = false;
+                self.is_streaming = ev
+                    .get("in_flight")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            }
+            "user_message" | "user" => {
+                let text = pick_text(ev, &["text", "prompt", "content"]).unwrap_or_default();
+                let echo_client_id = ev
+                    .get("client_user_message_id")
+                    .or_else(|| ev.get("client_id"))
+                    .and_then(Value::as_str);
+                // Deduplicate against optimistic submission when not replaying.
+                if !self.replaying && self.matches_optimistic_user(&text, echo_client_id) {
+                    return;
+                }
+                self.close_open_subagents();
+                let image_count = ev
+                    .get("images")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                let id = self.alloc_id();
+                self.push_item(ChatItem::User {
+                    id,
+                    text,
+                    submission_id: None,
+                    client_id: echo_client_id.map(str::to_string),
+                    image_count,
+                    images: Vec::new(),
+                });
+            }
+            "session_init" => {
+                if let Some(model) = ev.get("model").and_then(Value::as_str) {
+                    self.header_model = Some(model.to_string());
+                }
+                if let Some(sid) = ev.get("session_id").and_then(Value::as_str) {
+                    self.header_session_id = Some(sid.to_string());
+                }
+                if let Some(pm) = ev.get("permission_mode").and_then(Value::as_str) {
+                    self.permission_mode = Some(pm.to_string());
+                }
+                if let Some(cmds) = ev.get("slash_commands").and_then(Value::as_array) {
+                    self.slash_commands = cmds
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                }
+                if let Some(docs) = ev.get("command_docs").and_then(Value::as_object) {
+                    self.command_docs = docs
+                        .iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect();
+                }
+                if let Some(servers) = ev.get("mcp_servers").and_then(Value::as_array) {
+                    for s in servers {
+                        if let Some(name) = s.as_str() {
+                            self.mcp_statuses.entry(name.to_string()).or_default();
+                        } else if let Some(name) = s.get("name").and_then(Value::as_str) {
+                            let status = s
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            self.mcp_statuses.insert(name.to_string(), status);
+                        }
+                    }
+                }
+            }
+            "codex_message" => {
+                self.is_streaming = true;
+                let item_id = ev
+                    .get("item_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let text = ev.get("text").and_then(Value::as_str).unwrap_or("");
+                let append = ev.get("append").and_then(Value::as_bool).unwrap_or(false);
+                let questions: Vec<CodexQuestion> = ev
+                    .get("questions")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                if let Some(ChatItem::Assistant {
+                    text: existing,
+                    sealed,
+                    codex_questions,
+                    ..
+                }) = self.items.iter_mut().find(|i| {
+                    matches!(i, ChatItem::Assistant { codex_item_id: Some(id), .. } if *id == item_id)
+                }) {
+                    if append {
+                        existing.push_str(text);
+                    } else {
+                        *existing = text.to_string();
+                        *codex_questions = questions;
+                    }
+                    *sealed = !append;
+                } else {
+                    let id = self.alloc_id();
+                    self.push_item(ChatItem::Assistant {
+                        id,
+                        text: text.to_string(),
+                        sealed: !append,
+                        codex_item_id: Some(item_id),
+                        codex_questions: questions,
+                    });
+                }
+            }
+            "message_chunk" | "text_delta" | "assistant_text" | "assistant_message" | "message" => {
+                let Some(text) = pick_text_raw(ev, &["text", "delta", "content"]) else {
+                    return;
+                };
+                let is_complete_msg = kind == "assistant_message";
+                self.is_streaming = !is_complete_msg || self.is_streaming;
+                if let Some(ChatItem::Assistant {
+                    text: existing,
+                    sealed: false,
+                    ..
+                }) = self.items.last_mut()
+                {
+                    existing.push_str(&text);
+                    if is_complete_msg {
+                        self.seal_last_assistant();
+                    }
+                } else {
+                    let id = self.alloc_id();
+                    self.push_item(ChatItem::Assistant {
+                        id,
+                        text,
+                        sealed: is_complete_msg,
+                        codex_item_id: None,
+                        codex_questions: Vec::new(),
+                    });
+                }
+            }
+            "thought_chunk" | "thinking" | "thinking_delta" => {
+                let Some(text) = pick_text_raw(ev, &["text", "delta", "content"]) else {
+                    return;
+                };
+                self.is_streaming = true;
+                if let Some(ChatItem::Thinking { text: existing, .. }) = self.items.last_mut() {
+                    existing.push_str(&text);
+                } else {
+                    let id = self.alloc_id();
+                    self.push_item(ChatItem::Thinking { id, text });
+                }
+            }
+            "tool_call" | "tool_use" => {
+                self.is_streaming = true;
+                let call_id = ev
+                    .get("id")
+                    .or_else(|| ev.get("call_id"))
+                    .or_else(|| ev.get("tool_use_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let name = ev
+                    .get("name")
+                    .or_else(|| ev.get("tool"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_string();
+                let input = ev.get("input").cloned().unwrap_or(Value::Null);
+                let id = self.alloc_id();
+                self.push_item(ChatItem::Tool {
+                    id,
+                    call_id,
+                    name,
+                    done: false,
+                    error: false,
+                    input,
+                    result: None,
+                    subagent: Vec::new(),
+                    task: None,
+                    interrupted: false,
+                });
+            }
+            "tool_call_update" | "tool_result" => {
+                let tool_use_id = ev
+                    .get("tool_use_id")
+                    .or_else(|| ev.get("call_id"))
+                    .or_else(|| ev.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let content = ev
+                    .get("content")
+                    .or_else(|| ev.get("output"))
+                    .map(value_to_display_string)
+                    .unwrap_or_default();
+                let is_error = ev.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                if let Some(ChatItem::Tool {
+                    done,
+                    error,
+                    result,
+                    task,
+                    ..
+                }) = self.items.iter_mut().rev().find(|i| {
+                    matches!(i, ChatItem::Tool { call_id, .. } if !tool_use_id.is_empty() && call_id == tool_use_id)
+                }) {
+                    *done = true;
+                    *error = is_error;
+                    *result = Some(content);
+                    if let Some(t) = task.as_mut()
+                        && t.status == "running"
+                    {
+                        if is_error {
+                            t.status = "failed".to_string();
+                        } else if t.backgrounded != Some(true) {
+                            t.status = "completed".to_string();
+                        }
+                    }
+                }
+            }
+            "subagent_message" => {
+                let parent_id = ev
+                    .get("parent_tool_use_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let role = ev
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("text")
+                    .to_string();
+                let text = ev
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(ChatItem::Tool { subagent, .. }) =
+                    self.items.iter_mut().rev().find(
+                        |i| matches!(i, ChatItem::Tool { call_id, .. } if call_id == parent_id),
+                    )
+                {
+                    let mergeable = role != "tool_use" && role != "tool_result";
+                    if mergeable
+                        && let Some(last) = subagent.last_mut()
+                        && last.role == role
+                    {
+                        last.text.push('\n');
+                        last.text.push_str(&text);
+                    } else {
+                        subagent.push(SubagentEntry { role, text });
+                    }
+                }
+            }
+            "subagent_task" => {
+                let parent_id = ev
+                    .get("parent_tool_use_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if let Some(ChatItem::Tool {
+                    task, interrupted, ..
+                }) =
+                    self.items.iter_mut().rev().find(
+                        |i| matches!(i, ChatItem::Tool { call_id, .. } if call_id == parent_id),
+                    )
+                {
+                    let mut next = task.clone().unwrap_or_default();
+                    if let Some(tid) = ev.get("task_id").and_then(Value::as_str) {
+                        next.task_id = tid.to_string();
+                    }
+                    if let Some(st) = ev.get("status").and_then(Value::as_str) {
+                        next.status = st.to_string();
+                    }
+                    if let Some(v) = ev.get("description").and_then(Value::as_str) {
+                        next.description = Some(v.to_string());
+                    }
+                    if let Some(v) = ev.get("subagent_type").and_then(Value::as_str) {
+                        next.subagent_type = Some(v.to_string());
+                    }
+                    if let Some(v) = ev.get("backgrounded").and_then(Value::as_bool) {
+                        next.backgrounded = Some(v);
+                    }
+                    if let Some(v) = ev.get("last_tool_name").and_then(Value::as_str) {
+                        next.last_tool_name = Some(v.to_string());
+                    }
+                    if let Some(v) = ev.get("total_tokens").and_then(Value::as_u64) {
+                        next.total_tokens = Some(v);
+                    }
+                    if let Some(v) = ev.get("tool_uses").and_then(Value::as_u64) {
+                        next.tool_uses = Some(v);
+                    }
+                    if let Some(v) = ev.get("duration_ms").and_then(Value::as_u64) {
+                        next.duration_ms = Some(v);
+                    }
+                    if let Some(v) = ev.get("summary").and_then(Value::as_str) {
+                        next.summary = Some(v.to_string());
+                    }
+                    *task = Some(next);
+                    *interrupted = false;
+                }
+            }
+            "plan" | "update_steps" | "todo" => {
+                if let Some(entries_val) = ev.get("entries").or_else(|| ev.get("steps"))
+                    && let Ok(entries) =
+                        serde_json::from_value::<Vec<PlanEntry>>(entries_val.clone())
+                {
+                    self.plan = entries;
+                } else if let Some(arr) = ev.get("steps").and_then(Value::as_array) {
+                    self.plan = arr
+                        .iter()
+                        .filter_map(|v| {
+                            let content = v
+                                .get("content")
+                                .or_else(|| v.get("title"))
+                                .and_then(Value::as_str)?
+                                .to_string();
+                            let status = v
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("pending")
+                                .to_string();
+                            Some(PlanEntry {
+                                content,
+                                status,
+                                active_form: v
+                                    .get("active_form")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string),
+                            })
+                        })
+                        .collect();
+                }
+            }
+            "now_line" => {
+                if let Some(text) = ev.get("text").and_then(Value::as_str) {
+                    self.now_line = (!text.trim().is_empty()).then(|| text.to_string());
+                }
+            }
+            "turn_completed" => {
+                self.is_streaming = false;
+                if let Some(cost) = ev.get("cost_usd").and_then(Value::as_f64) {
+                    self.cost_usd = Some(cost);
+                }
+                if let Some(tok) = ev.get("context_tokens").and_then(Value::as_u64) {
+                    self.context_tokens = Some(tok);
+                }
+                if let Some(win) = ev.get("context_window").and_then(Value::as_u64) {
+                    self.context_window = Some(win);
+                }
+                self.now_line = None;
+                self.seal_last_assistant();
+                if self.interrupt_requested {
+                    self.interrupt_requested = false;
+                    let id = self.alloc_id();
+                    self.push_item(ChatItem::Assistant {
+                        id,
+                        text: "_停止しました_".to_string(),
+                        sealed: true,
+                        codex_item_id: None,
+                        codex_questions: Vec::new(),
+                    });
+                    self.close_open_subagents();
+                }
+            }
+            "error" => {
+                self.close_open_subagents();
+                self.interrupt_requested = false;
+                self.is_streaming = false;
+                self.replaying = false;
+                self.seal_last_assistant();
+                let message =
+                    pick_text(ev, &["message", "error"]).unwrap_or_else(|| "Unknown error".into());
+                let id = self.alloc_id();
+                self.push_item(ChatItem::Error { id, message });
+            }
+            "engine_exited" => {
+                self.is_streaming = false;
+                self.replaying = false;
+                self.notice_replay_active = false;
+                self.expire_open_prompts(None);
+                self.seal_last_assistant();
+                if self.interrupt_requested {
+                    self.interrupt_requested = false;
+                    let id = self.alloc_id();
+                    self.push_item(ChatItem::Assistant {
+                        id,
+                        text: "_停止しました_".to_string(),
+                        sealed: true,
+                        codex_item_id: None,
+                        codex_questions: Vec::new(),
+                    });
+                }
+                self.close_open_subagents();
+            }
+            "question" => {
+                self.is_streaming = false;
+                let request_id = ev
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let questions: Vec<QuestionSpec> = ev
+                    .get("questions")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                let id = self.alloc_id();
+                self.push_item(ChatItem::Prompt {
+                    id,
+                    request_id,
+                    questions,
+                    answered: false,
+                    answers: BTreeMap::new(),
+                    permission: None,
+                    decision: None,
+                    expired: false,
+                });
+            }
+            "permission_cancelled" => {
+                let req = ev.get("request_id").and_then(Value::as_str);
+                self.expire_open_prompts(req);
+            }
+            "permission_request" => {
+                self.is_streaming = false;
+                let request_id = ev
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let tool_name = ev
+                    .get("tool_name")
+                    .or_else(|| ev.get("tool"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_string();
+                let input = ev.get("input").cloned().unwrap_or(Value::Null);
+                let display_name = ev
+                    .get("display_name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let description = ev
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let can_allow_session = ev
+                    .get("suggestions")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| !arr.is_empty());
+                let id = self.alloc_id();
+                self.push_item(ChatItem::Prompt {
+                    id,
+                    request_id,
+                    questions: Vec::new(),
+                    answered: false,
+                    answers: BTreeMap::new(),
+                    permission: Some(PermissionPrompt {
+                        tool_name,
+                        input,
+                        display_name,
+                        description,
+                        can_allow_session,
+                    }),
+                    decision: None,
+                    expired: false,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn matches_optimistic_user(&self, text: &str, client_id: Option<&str>) -> bool {
+        if let Some(cid) = client_id
+            && self.items.iter().any(|item| {
+                matches!(item, ChatItem::User { client_id: Some(existing), .. } if existing == cid)
+            })
+        {
+            return true;
+        }
+        if let Some(ChatItem::User {
+            text: last_text,
+            client_id: Some(_),
+            ..
+        }) = self.items.last()
+            && last_text == text
+        {
+            return true;
+        }
+        false
+    }
+
+    fn fold_submit_result(&mut self, ev: &Value) {
+        let request_id = ev.get("request_id").and_then(Value::as_str).unwrap_or("");
+        let Some(sub) = self.submission.as_mut() else {
+            return;
+        };
+        if sub.id != request_id || sub.status != SubmissionStatus::Sending {
+            return;
+        }
+        let error = ev.get("error").and_then(Value::as_str).map(str::to_string);
+        if let Some(err) = error {
+            sub.status = SubmissionStatus::Failed;
+            sub.error = Some(err);
+            self.replaying = false;
+            self.items.retain(|item| {
+                !matches!(
+                    item,
+                    ChatItem::User {
+                        submission_id: Some(sid),
+                        ..
+                    } if sid == request_id
+                )
+            });
+            self.unconfirmed_codex_inputs
+                .retain(|input| input.id != request_id);
+        } else {
+            for item in &mut self.items {
+                if let ChatItem::User {
+                    submission_id,
+                    images,
+                    ..
+                } = item
+                    && submission_id.as_deref() == Some(request_id)
+                {
+                    *submission_id = None;
+                    images.clear();
+                }
+            }
+            self.submission = None;
+        }
+    }
+
+    fn fold_codex_history(&mut self, ev: &Value) {
+        let thread_id = ev
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let included: HashSet<String> = ev
+            .get("user_message_ids")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut local: BTreeMap<String, UnconfirmedCodexInput> = self
+            .unconfirmed_codex_inputs
+            .iter()
+            .cloned()
+            .map(|i| (i.id.clone(), i))
+            .collect();
+        for item in &self.items {
+            if let ChatItem::User {
+                client_id: Some(cid),
+                text,
+                images,
+                ..
+            } = item
+            {
+                local
+                    .entry(cid.clone())
+                    .or_insert_with(|| UnconfirmedCodexInput {
+                        id: cid.clone(),
+                        text: text.clone(),
+                        images: images.clone(),
+                    });
+            }
+        }
+        self.unconfirmed_codex_inputs = if self
+            .history_thread_id
+            .as_deref()
+            .is_some_and(|prev| prev != thread_id)
+        {
+            Vec::new()
+        } else {
+            local
+                .into_values()
+                .filter(|input| !included.contains(&input.id))
+                .collect()
+        };
+
+        self.fold_event(&serde_json::json!({ "kind": "replay_start" }));
+        if let Some(events) = ev.get("events").and_then(Value::as_array) {
+            for sub_ev in events {
+                let k = sub_ev.get("kind").and_then(Value::as_str).unwrap_or("");
+                if matches!(
+                    k,
+                    "user_message"
+                        | "message_chunk"
+                        | "codex_message"
+                        | "thought_chunk"
+                        | "tool_call"
+                        | "tool_call_update"
+                        | "turn_completed"
+                ) {
+                    self.fold_event(sub_ev);
+                }
+            }
+        }
+        let in_flight = ev
+            .get("in_flight")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.fold_event(&serde_json::json!({ "kind": "replay_end", "in_flight": in_flight }));
+        self.history_thread_id = Some(thread_id.clone());
+        self.header_session_id = Some(thread_id);
+        self.history_truncated = ev
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.last_event = Some("codex_history".to_string());
+    }
+
+    fn fold_codex_interactions(&mut self, ev: &Value) {
+        let requests: Vec<CodexInteraction> = ev
+            .get("requests")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let ids: HashSet<String> = requests.iter().map(|r| r.request_id.clone()).collect();
+        self.codex_interactions.requests = requests;
+        let reqs_ref = &self.codex_interactions.requests;
+        self.codex_interactions.sending.retain(|id| {
+            reqs_ref
+                .iter()
+                .find(|r| r.request_id == *id)
+                .is_some_and(|r| !(r.kind == "async_question" && !r.can_accept))
+        });
+        self.codex_interactions
+            .drafts
+            .retain(|id, _| ids.contains(id));
+        self.codex_interactions
+            .errors
+            .retain(|id, _| ids.contains(id));
+    }
+
+    fn fold_codex_legacy_requests(&mut self, ev: &Value) {
+        let Some(arr) = ev.get("requests").and_then(Value::as_array) else {
+            return;
+        };
+        let mut requests = Vec::new();
+        for item in arr {
+            let Some(request_id) = item.get("request_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let kind = item
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("approval")
+                .to_string();
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Codex 要求")
+                .to_string();
+            let details = item
+                .get("detail")
+                .map(value_to_display_string)
+                .unwrap_or_default();
+            let questions: Vec<CodexQuestion> = item
+                .get("questions")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let can_accept = item
+                .get("can_accept")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let can_remember = item
+                .get("can_remember")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            requests.push(CodexInteraction {
+                elicitation: None,
+                cancel_on_deny: None,
+                item_id: None,
+                request_id: request_id.to_string(),
+                kind,
+                title,
+                details,
+                questions,
+                blocking: true,
+                can_accept,
+                can_remember,
+            });
+        }
+        let ids: HashSet<String> = requests.iter().map(|r| r.request_id.clone()).collect();
+        self.codex_interactions.requests = requests;
+        self.codex_interactions
+            .sending
+            .retain(|id| ids.contains(id));
+        self.codex_interactions
+            .drafts
+            .retain(|id, _| ids.contains(id));
+        self.codex_interactions
+            .errors
+            .retain(|id, _| ids.contains(id));
+    }
+
+    fn fold_codex_interaction_result(&mut self, ev: &Value) {
+        let request_id = ev.get("request_id").and_then(Value::as_str).unwrap_or("");
+        if !self.codex_interactions.sending.remove(request_id) {
+            return;
+        }
+        if let Some(err) = ev.get("error").and_then(Value::as_str) {
+            self.codex_interactions
+                .errors
+                .insert(request_id.to_string(), err.to_string());
+        } else {
+            self.codex_interactions
+                .requests
+                .retain(|r| r.request_id != request_id);
+            self.codex_interactions.drafts.remove(request_id);
+        }
+    }
+
+    fn fold_codex_queue(&mut self, ev: &Value) {
+        let req_id = ev.get("request_id").and_then(Value::as_str);
+        if req_id.is_none()
+            && let Some(queue_val) = ev.get("queue").filter(|v| !v.is_null())
+            && let Ok(queue) = serde_json::from_value::<CodexQueueView>(queue_val.clone())
+        {
+            self.codex_queue = Some(queue);
+        }
+        if let Some(req_id) = req_id
+            && self.codex_input_request.as_deref() == Some(req_id)
+        {
+            self.codex_input_request = None;
+            self.codex_input_error = ev.get("error").and_then(Value::as_str).map(str::to_string);
+        }
+    }
+
+    fn fold_codex_config(&mut self, ev: &Value) {
+        let req_id = ev.get("request_id").and_then(Value::as_str);
+        if let Some(req_id) = req_id
+            && self.codex_settings_request.as_deref() != Some(req_id)
+        {
+            return;
+        }
+        if let Some(cfg_val) = ev.get("config").filter(|v| !v.is_null())
+            && let Ok(cfg) = serde_json::from_value::<CodexConfigView>(cfg_val.clone())
+        {
+            self.codex_config = Some(cfg);
+        }
+        if req_id.is_some() {
+            self.codex_settings_request = None;
+            self.codex_settings_error = ev.get("error").and_then(Value::as_str).map(str::to_string);
+        }
+    }
+}
+
+fn pick_text(ev: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(s) = ev.get(*key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn pick_text_raw(ev: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(s) = ev.get(*key).and_then(Value::as_str)
+            && !s.is_empty()
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn value_to_display_string(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine Settings JSON Builders (daemon `conversation_set_settings` contract)
+// ---------------------------------------------------------------------------
+
+/// Build an `EngineSettings` JSON payload for an ACP engine (`agy`, `muse`, `grok`)
+/// updating a single option id (`model`, `thought_level`, `mode`, `reasoning_effort`).
+///
+/// Only engine-accepted keys are emitted (crucial for `GrokSettings`, which has
+/// `#[serde(deny_unknown_fields)]` and accepts only `model` and `reasoning_effort`).
+#[must_use]
+pub fn build_acp_settings_payload(
+    agent: &str,
+    current_options: &[AcpConfigOption],
+    changed_id: &str,
+    changed_value: &str,
+) -> Option<Value> {
+    let (key, allowed_keys): (&str, &[&str]) = match agent {
+        "agy" => ("agy", &["model", "thought_level", "mode"]),
+        "muse" => ("muse", &["model", "mode"]),
+        "grok" => ("grok", &["model", "reasoning_effort"]),
+        _ => return None,
+    };
+    if !allowed_keys.contains(&changed_id) || changed_value.is_empty() {
+        return None;
+    }
+
+    let mut map = serde_json::Map::new();
+    if agent == "grok" {
+        // Send only the changed axis for Grok so daemon-side effort normalization works cleanly
+        // and unknown ACP config options never trigger `deny_unknown_fields`.
+        map.insert(
+            changed_id.to_string(),
+            Value::String(changed_value.to_string()),
+        );
+    } else {
+        for opt in current_options {
+            if !allowed_keys.contains(&opt.id.as_str()) {
+                continue;
+            }
+            let val = if opt.id == changed_id {
+                changed_value
+            } else {
+                opt.current_value.as_str()
+            };
+            if !val.is_empty() {
+                map.insert(opt.id.clone(), Value::String(val.to_string()));
+            }
+        }
+        map.entry(changed_id.to_string())
+            .or_insert_with(|| Value::String(changed_value.to_string()));
+    }
+    Some(serde_json::json!({ key: Value::Object(map) }))
+}
+
+/// Build `EngineSettings::Claude` JSON payload preserving the other field.
+#[must_use]
+pub fn build_claude_settings_payload(
+    current_settings: Option<&Value>,
+    model: Option<Option<&str>>,
+    effort: Option<Option<&str>>,
+) -> Value {
+    let prev = current_settings
+        .and_then(|v| v.get("claude"))
+        .and_then(Value::as_object);
+    let mut next_model = prev
+        .and_then(|o| o.get("model"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mut next_effort = prev
+        .and_then(|o| o.get("effort"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if let Some(m) = model {
+        next_model = m.filter(|s| !s.is_empty()).map(str::to_string);
+    }
+    if let Some(e) = effort {
+        next_effort = e.filter(|s| !s.is_empty()).map(str::to_string);
+    }
+    let mut obj = serde_json::Map::new();
+    if let Some(m) = next_model {
+        obj.insert("model".into(), Value::String(m));
+    }
+    if let Some(e) = next_effort {
+        obj.insert("effort".into(), Value::String(e));
+    }
+    serde_json::json!({ "claude": Value::Object(obj) })
+}
+
+/// Build `EngineSettings::Codex` JSON payload (`{"codex": {"model": ..., "effort": ...}}`).
+#[must_use]
+pub fn build_codex_settings_payload(model: &str, effort: &str) -> Value {
+    serde_json::json!({
+        "codex": {
+            "model": model,
+            "effort": effort,
+        }
+    })
+}
+
+/// Build `EngineSettings::Vpcode` JSON payload.
+#[must_use]
+pub fn build_vpcode_settings_payload(model: &str) -> Value {
+    serde_json::json!({ "vpcode": { "model": model } })
+}
+
+// ---------------------------------------------------------------------------
+// Workspace `+` New-Pane Choice & `Cmd+D` Quick-Pane Resolution
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneAgentSpec {
+    pub name: String,
+    pub label: String,
+    pub chat_capable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewPaneChoice {
+    pub engine: String,
+    pub engine_label: String,
+    pub mode: &'static str,
+    pub quick: bool,
+}
+
+/// Built-in fallback engine catalog when `agents_list` hasn't returned yet.
+#[must_use]
+pub fn default_pane_agents() -> Vec<PaneAgentSpec> {
+    vec![
+        PaneAgentSpec {
+            name: "claude".into(),
+            label: "Claude".into(),
+            chat_capable: true,
+        },
+        PaneAgentSpec {
+            name: "codex".into(),
+            label: "Codex".into(),
+            chat_capable: true,
+        },
+        PaneAgentSpec {
+            name: "grok".into(),
+            label: "Grok".into(),
+            chat_capable: true,
+        },
+        PaneAgentSpec {
+            name: "opencode".into(),
+            label: "OpenCode".into(),
+            chat_capable: true,
+        },
+        PaneAgentSpec {
+            name: "agy".into(),
+            label: "Antigravity".into(),
+            chat_capable: true,
+        },
+        PaneAgentSpec {
+            name: "muse".into(),
+            label: "Muse".into(),
+            chat_capable: true,
+        },
+        PaneAgentSpec {
+            name: "shell".into(),
+            label: "Shell".into(),
+            chat_capable: false,
+        },
+    ]
+}
+
+/// Default `Cmd+D` quick slot when daemon `new_pane` has not been fetched yet.
+#[must_use]
+pub fn default_quick_slot() -> PaneSlot {
+    PaneSlot {
+        engine: "shell".to_string(),
+        mode: "tui".to_string(),
+    }
+}
+
+/// Resolve the effective `NewPanePrefs` from daemon settings or activity snapshot.
+#[must_use]
+pub fn resolve_new_pane_prefs(
+    daemon_new_pane: Option<&Value>,
+    activity_new_pane: Option<&NewPanePrefs>,
+) -> NewPanePrefs {
+    if let Some(raw) = daemon_new_pane
+        && let Ok(parsed) = serde_json::from_value::<NewPanePrefs>(raw.clone())
+    {
+        return parsed;
+    }
+    if let Some(prefs) = activity_new_pane {
+        return prefs.clone();
+    }
+    NewPanePrefs {
+        order: Vec::new(),
+        hidden: Vec::new(),
+        quick: Some(default_quick_slot()),
+    }
+}
+
+/// Compute the ordered, filtered `+` menu entries matching `lane-panes.ts::newPaneChoices`.
+#[must_use]
+pub fn build_new_pane_choices(
+    agents: &[PaneAgentSpec],
+    prefs: &NewPanePrefs,
+) -> Vec<NewPaneChoice> {
+    let mut ordered: Vec<&PaneAgentSpec> = agents.iter().collect();
+    if !prefs.order.is_empty() {
+        ordered.sort_by_key(|a| {
+            prefs
+                .order
+                .iter()
+                .position(|name| name == &a.name)
+                .unwrap_or(usize::MAX)
+        });
+    }
+
+    let is_hidden = |engine: &str, mode: &str| {
+        prefs
+            .hidden
+            .iter()
+            .any(|slot| slot.engine == engine && slot.mode == mode)
+    };
+    let is_quick = |engine: &str, mode: &str| {
+        prefs
+            .quick
+            .as_ref()
+            .is_some_and(|slot| slot.engine == engine && slot.mode == mode)
+    };
+
+    let mut out = Vec::new();
+    for agent in ordered {
+        if agent.name.is_empty() {
+            continue;
+        }
+        let label = if agent.label.is_empty() {
+            agent.name.clone()
+        } else {
+            agent.label.clone()
+        };
+        if !is_hidden(&agent.name, "tui") {
+            out.push(NewPaneChoice {
+                engine: agent.name.clone(),
+                engine_label: label.clone(),
+                mode: "tui",
+                quick: is_quick(&agent.name, "tui"),
+            });
+        }
+        if agent.chat_capable && !is_hidden(&agent.name, "gui") {
+            out.push(NewPaneChoice {
+                engine: agent.name.clone(),
+                engine_label: label,
+                mode: "gui",
+                quick: is_quick(&agent.name, "gui"),
+            });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn base64_encode_matches_rfc4648_test_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_encode(&[0x89, 0x50, 0x4E, 0x47]), "iVBORw==");
+    }
+
+    #[test]
+    fn read_attached_image_enforces_type_and_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("shot.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+        let att = read_attached_image(1, &png).expect("png ok");
+        assert_eq!(att.media_type, "image/png");
+        assert_eq!(att.filename, "shot.png");
+        assert_eq!(att.to_wire_json()["media_type"], "image/png");
+        assert!(!att.data_base64.is_empty());
+
+        let txt = dir.path().join("notes.txt");
+        std::fs::write(&txt, b"hello").unwrap();
+        assert!(read_attached_image(2, &txt).is_err());
+
+        let big = dir.path().join("huge.png");
+        std::fs::write(&big, vec![0u8; MAX_IMAGE_BYTES + 1]).unwrap();
+        assert!(read_attached_image(3, &big).is_err());
+    }
+
+    #[test]
+    fn optimistic_submission_deduplicates_server_echo_and_handles_failure() {
+        let mut state = ChatState::new();
+        assert!(state.begin_submission("req-1".into(), "こんにちは".into(), vec![], false));
+        assert_eq!(state.items.len(), 1);
+
+        // Server echo with matching client_user_message_id should not duplicate.
+        state.fold_event(&json!({
+            "kind": "user_message",
+            "text": "こんにちは",
+            "client_user_message_id": "req-1"
+        }));
+        assert_eq!(state.items.len(), 1);
+
+        // Ack clears pending submission while keeping the user bubble.
+        state.fold_event(&json!({
+            "kind": "submit_result",
+            "request_id": "req-1",
+            "error": null
+        }));
+        assert!(state.submission.is_none());
+        assert_eq!(state.items.len(), 1);
+
+        // Failed submission removes optimistic bubble and allows recovery.
+        assert!(state.begin_submission("req-2".into(), "retry me".into(), vec![], false));
+        assert_eq!(state.items.len(), 2);
+        state.fold_event(&json!({
+            "kind": "submit_result",
+            "request_id": "req-2",
+            "error": "network timeout"
+        }));
+        assert_eq!(state.items.len(), 1);
+        let failed = state.take_failed_submission().expect("failed submission");
+        assert_eq!(failed.text, "retry me");
+        assert_eq!(failed.error.as_deref(), Some("network timeout"));
+    }
+
+    #[test]
+    fn streaming_thinking_tools_subagents_plan_and_turn_completion() {
+        let mut state = ChatState::new();
+        state.fold_event(&json!({
+            "kind": "session_init",
+            "session_id": "sess-1",
+            "model": "claude-opus-4",
+            "permission_mode": "default"
+        }));
+        assert_eq!(state.header_model.as_deref(), Some("claude-opus-4"));
+        assert_eq!(state.permission_mode.as_deref(), Some("default"));
+
+        state.fold_event(&json!({"kind": "thought_chunk", "text": "step 1 "}));
+        state.fold_event(&json!({"kind": "thought_chunk", "text": "step 2"}));
+        assert!(state.is_streaming);
+        assert_eq!(state.derive_status().kind, ConversationStatusKind::Thinking);
+
+        state.fold_event(&json!({
+            "kind": "tool_call",
+            "id": "call-agent-1",
+            "name": "Agent",
+            "input": {"description": "Explore codebase"}
+        }));
+        state.fold_event(&json!({
+            "kind": "subagent_task",
+            "parent_tool_use_id": "call-agent-1",
+            "task_id": "task-42",
+            "status": "running",
+            "subagent_type": "research",
+            "tool_uses": 3,
+            "total_tokens": 1500
+        }));
+        state.fold_event(&json!({
+            "kind": "subagent_message",
+            "parent_tool_use_id": "call-agent-1",
+            "role": "text",
+            "text": "found 2 files"
+        }));
+        let running = state.running_subagents();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].title, "Explore codebase");
+        assert!(
+            running[0]
+                .task
+                .as_ref()
+                .unwrap()
+                .summary_line()
+                .contains("1.5k tok")
+        );
+
+        state.fold_event(&json!({
+            "kind": "tool_call_update",
+            "tool_use_id": "call-agent-1",
+            "content": "done",
+            "is_error": false
+        }));
+        assert!(state.running_subagents().is_empty());
+
+        state.fold_event(&json!({
+            "kind": "plan",
+            "entries": [
+                {"content": "Build state machine", "status": "completed"},
+                {"content": "Build view", "status": "in_progress", "active_form": "Building view"}
+            ]
+        }));
+        assert_eq!(state.plan.len(), 2);
+
+        state.fold_event(&json!({"kind": "message_chunk", "text": "Hello "}));
+        state.fold_event(&json!({"kind": "message_chunk", "text": "world!"}));
+        state.fold_event(&json!({
+            "kind": "turn_completed",
+            "session_id": "sess-1",
+            "cost_usd": 0.042,
+            "context_tokens": 50_000,
+            "context_window": 200_000
+        }));
+        assert!(!state.is_streaming);
+        assert_eq!(state.context_pct(), Some(25));
+        assert_eq!(state.cost_usd, Some(0.042));
+
+        let segments = segment_timeline(&state.items);
+        // Thinking + Tool should group into one ActivitySegment::Group, followed by Assistant Single.
+        assert_eq!(segments.len(), 2);
+        assert!(
+            matches!(segments[0], ActivitySegment::Group { ref indices } if indices.len() == 2)
+        );
+        assert!(matches!(segments[1], ActivitySegment::Single(2)));
+    }
+
+    #[test]
+    fn replay_resets_state_and_sets_streaming_from_in_flight() {
+        let mut state = ChatState::new();
+        state.fold_event(&json!({"kind": "message_chunk", "text": "old"}));
+        state.fold_event(&json!({"kind": "replay_start"}));
+        assert!(state.items.is_empty());
+        assert!(state.replaying);
+
+        state.fold_event(&json!({"kind": "user_message", "text": "q"}));
+        state.fold_event(&json!({"kind": "message_chunk", "text": "a"}));
+        state.fold_event(&json!({"kind": "replay_end", "in_flight": false}));
+        assert!(!state.replaying);
+        assert!(!state.is_streaming);
+        assert_eq!(state.items.len(), 2);
+    }
+
+    #[test]
+    fn interactive_question_permission_and_codex_interactions() {
+        let mut state = ChatState::new();
+        state.fold_event(&json!({
+            "kind": "question",
+            "request_id": "q-1",
+            "questions": [{
+                "header": "Approach",
+                "question": "Which option?",
+                "multi_select": true,
+                "options": [
+                    {"label": "A", "description": "Fast"},
+                    {"label": "B", "description": "Safe"}
+                ]
+            }]
+        }));
+        assert_eq!(state.derive_status().kind, ConversationStatusKind::Awaiting);
+
+        let resolved = resolve_answer(&["A".into(), OTHER_LABEL.into()], "Custom note", true);
+        assert_eq!(resolved, "A, Custom note");
+        assert_eq!(resolve_answer(&[OTHER_LABEL.into()], "   ", false), "");
+
+        state.mark_prompt_answered(
+            "q-1",
+            Some(BTreeMap::from([("Which option?".into(), resolved)])),
+            Some(PromptDecision::Allow),
+        );
+        assert_eq!(state.derive_status().kind, ConversationStatusKind::Idle);
+
+        state.fold_event(&json!({
+            "kind": "permission_request",
+            "request_id": "p-1",
+            "tool_name": "Bash",
+            "input": {"command": "cargo test"},
+            "suggestions": [{"type": "allow_session"}]
+        }));
+        assert_eq!(state.derive_status().label, "承認待ち");
+        state.fold_event(&json!({"kind": "permission_cancelled", "request_id": "p-1"}));
+        assert_eq!(state.derive_status().kind, ConversationStatusKind::Idle);
+
+        // Codex interactions lifecycle
+        state.fold_event(&json!({
+            "kind": "codex_interactions",
+            "requests": [{
+                "request_id": "codex:1",
+                "kind": "approval",
+                "title": "Run command",
+                "details": "ls -la",
+                "questions": [],
+                "blocking": true,
+                "can_accept": true
+            }]
+        }));
+        assert_eq!(state.derive_status().kind, ConversationStatusKind::Awaiting);
+        assert!(state.codex_interactions.begin_response("codex:1"));
+        state.fold_event(&json!({
+            "kind": "codex_interaction_result",
+            "request_id": "codex:1",
+            "error": null
+        }));
+        assert!(state.codex_interactions.requests.is_empty());
+    }
+
+    #[test]
+    fn tool_one_liner_and_settings_builders_match_contracts() {
+        assert_eq!(
+            tool_one_liner("Read", &json!({"file_path": "/a/b/c/model.rs"})).as_deref(),
+            Some("c/model.rs")
+        );
+        assert_eq!(
+            tool_one_liner("Bash", &json!({"command": "git status\nmore"})).as_deref(),
+            Some("git status")
+        );
+        assert_eq!(
+            build_claude_settings_payload(
+                Some(&json!({"claude": {"model": "opus", "effort": "low"}})),
+                None,
+                Some(Some("high")),
+            ),
+            json!({"claude": {"model": "opus", "effort": "high"}})
+        );
+        assert_eq!(
+            build_codex_settings_payload("gpt-5", "medium"),
+            json!({"codex": {"model": "gpt-5", "effort": "medium"}})
+        );
+        let opts = vec![
+            AcpConfigOption {
+                id: "thought_level".into(),
+                name: "Thinking".into(),
+                current_value: "low".into(),
+                choices: vec![],
+            },
+            AcpConfigOption {
+                id: "unknown_extra".into(),
+                name: "Extra".into(),
+                current_value: "foo".into(),
+                choices: vec![],
+            },
+        ];
+        assert_eq!(
+            build_acp_settings_payload("agy", &opts, "thought_level", "high"),
+            Some(json!({"agy": {"thought_level": "high"}}))
+        );
+        // Grok uses `#[serde(deny_unknown_fields)]`: only `model` and `reasoning_effort` are allowed.
+        let grok_opts = vec![
+            AcpConfigOption {
+                id: "model".into(),
+                name: "Model".into(),
+                current_value: "grok-4".into(),
+                choices: vec![],
+            },
+            AcpConfigOption {
+                id: "mode".into(),
+                name: "Mode".into(),
+                current_value: "auto".into(),
+                choices: vec![],
+            },
+        ];
+        assert_eq!(
+            build_acp_settings_payload("grok", &grok_opts, "reasoning_effort", "high"),
+            Some(json!({"grok": {"reasoning_effort": "high"}}))
+        );
+        assert_eq!(
+            build_acp_settings_payload("grok", &grok_opts, "mode", "plan"),
+            None
+        );
+    }
+
+    #[test]
+    fn codex_config_runtime_resolves_active_permission_choice() {
+        let cfg: CodexConfigView = serde_json::from_value(json!({
+            "models": [],
+            "runtime": {
+                "approval": "on-request",
+                "sandbox": "workspace-write",
+                "profile": ":workspace",
+                "reviewer": "auto_review"
+            }
+        }))
+        .unwrap();
+        assert_eq!(cfg.current_permission_choice_id(), Some("auto-review"));
+
+        let preset_cfg: CodexConfigView = serde_json::from_value(json!({
+            "models": [],
+            "runtime": {
+                "approval": "never",
+                "sandbox": "danger-full-access",
+                "preset": "full-access",
+                "profile": ":danger-full-access"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            preset_cfg.current_permission_choice_id(),
+            Some("full-access")
+        );
+    }
+
+    #[test]
+    fn mcp_elicitation_omits_optional_empty_string_fields() {
+        let elic = CodexElicitation {
+            server_name: "demo".into(),
+            message: "fill form".into(),
+            url: None,
+            fields: vec![
+                CodexElicitationField {
+                    id: "req_name".into(),
+                    title: "Name".into(),
+                    description: String::new(),
+                    kind: "string".into(),
+                    required: true,
+                    options: vec![],
+                    default_value: None,
+                },
+                CodexElicitationField {
+                    id: "opt_email".into(),
+                    title: "Email".into(),
+                    description: String::new(),
+                    kind: "string".into(),
+                    required: false,
+                    options: vec![],
+                    default_value: None,
+                },
+            ],
+        };
+        let mut drafts = BTreeMap::new();
+        drafts.insert("req_name".into(), "Alice".into());
+        let (answers, can_submit) = evaluate_mcp_elicitation(&elic, &drafts, true);
+        assert!(can_submit);
+        assert_eq!(answers.get("req_name").map(String::as_str), Some("Alice"));
+        assert!(
+            !answers.contains_key("opt_email"),
+            "optional empty string must be omitted"
+        );
+    }
+
+    #[test]
+    fn new_pane_choices_respects_order_hidden_and_quick() {
+        let agents = default_pane_agents();
+        let prefs = NewPanePrefs {
+            order: vec!["shell".into(), "agy".into()],
+            hidden: vec![PaneSlot {
+                engine: "agy".into(),
+                mode: "tui".into(),
+            }],
+            quick: Some(PaneSlot {
+                engine: "agy".into(),
+                mode: "gui".into(),
+            }),
+        };
+        let choices = build_new_pane_choices(&agents, &prefs);
+        assert_eq!(choices[0].engine, "shell");
+        assert_eq!(choices[0].mode, "tui");
+        assert!(!choices[0].quick);
+        assert_eq!(choices[1].engine, "agy");
+        assert_eq!(choices[1].mode, "gui");
+        assert!(choices[1].quick);
+        assert!(!choices.iter().any(|c| c.engine == "agy" && c.mode == "tui"));
+    }
+}

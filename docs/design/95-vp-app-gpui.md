@@ -83,3 +83,4 @@ Wave 2〜4 の並列開発（複数 Neon sub-lane による同時実装）でフ
 ## Status log
 
 - 2026-12-10: Wave 1-A 着手・初版作成（Rust `1.100.1` 統一、旧 WebView フロントエンド撤去、`EventLoopProxy` の `async-channel` 化、実 `vp-daemon` 接続の GPUI `VpShell` 基盤構築）。
+- 2026-12-10: Wave 2-A（`gpui-chat-core`）実装完了 — 純 Rust 会話状態機械（`src/chat/model.rs`）、選択コピー可能な GFM Markdown レンダラ（`src/chat/markdown.rs` + `CreoSelectableText` + コードブロック Copy ボタン）、対話カード一式（`ask_question` / Permission / `ExitPlanMode` / Codex 対話・MCP elicitation・Queue）・Engine 設定バー・`CreoTextarea` 複数行 Composer + 画像添付（5MB 上限 / 純 Rust RFC 4648 base64）+ 音声入力（`VoiceStart`/`VoiceStop`/`VoiceResult`）、Workspace ヘッダ強化（セッションタブ開閉・Chat⇄TUI 切替・`+` ポップオーバー・`⌘D` / `Ctrl+D`）、Right EdgeRail（`src/ui/rrail.rs`: 36px スリムバー + `⌘]` / `Ctrl+]` 開閉ドロワー、PRs / Code / Logs 3 タブ）を実装。
