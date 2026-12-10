@@ -336,6 +336,17 @@ pub(super) fn session_mode_applied(
             ),
         }
     } else {
+        ui.remove_terminal_emulator(&lane, session);
+        let has_other_tui = ui
+            .sidebar_state
+            .lanes_by_repo
+            .values()
+            .flatten()
+            .find(|l| l.address.key() == lane)
+            .is_some_and(|l| !super::lane_view::term_sessions_of(l).is_empty());
+        if !has_other_tui && !ui.pending_new_tui_lanes.contains(&lane) {
+            ui.sessions.terminal_sessions.remove(&lane);
+        }
         ensure_conversation_attach(
             &lane,
             &ui.sidebar_state,
@@ -365,9 +376,48 @@ pub(super) fn session_mode_applied(
     }
 }
 
+pub(crate) fn console_new_session_wants_chat(
+    state: &crate::pane::SidebarState,
+    lane: &str,
+    engine: Option<&str>,
+    mode: Option<&str>,
+) -> bool {
+    if engine == Some("shell") {
+        return false;
+    }
+    match mode {
+        Some("gui") => true,
+        Some("tui") => false,
+        _ => lane_is_chat(state, lane),
+    }
+}
+
+pub(crate) fn ensure_terminal_session_for_lane(
+    ui: &mut UiState,
+    rt_handle: &tokio::runtime::Handle,
+    proxy: &EventLoopProxy<AppEvent>,
+    conn: &crate::daemon::conn::SharedDaemonConn,
+    repo_path: &str,
+    lane: &str,
+) {
+    ui.sessions
+        .terminal_sessions
+        .entry(lane.to_string())
+        .or_insert_with(|| {
+            spawn_terminal_session(
+                rt_handle,
+                proxy.clone(),
+                conn.clone(),
+                repo_path.to_string(),
+                lane.to_string(),
+            )
+        });
+}
+
 pub(super) fn console_new_session(
     ui: &mut UiState,
     boot: &WindowRuntime,
+    async_action_proxy: &EventLoopProxy<AppEvent>,
     lane: String,
     engine: Option<String>,
     mode: Option<String>,
@@ -376,11 +426,12 @@ pub(super) fn console_new_session(
         tracing::warn!("console:new_session skip — lane の repo 解決失敗 (lane={lane})");
         return;
     };
-    let want_chat = match mode.as_deref() {
-        Some("gui") => true,
-        Some("tui") => false,
-        _ => lane_is_chat(&ui.sidebar_state, &lane),
-    };
+    let want_chat = console_new_session_wants_chat(
+        &ui.sidebar_state,
+        &lane,
+        engine.as_deref(),
+        mode.as_deref(),
+    );
     if want_chat {
         let conn = boot.daemon_conn.clone();
         boot.rt_handle.spawn(async move {
@@ -428,7 +479,19 @@ pub(super) fn console_new_session(
             }
         });
     } else {
+        // Ensure PTY stream subscription is running immediately even when adding the first
+        // TUI / shell console to a previously Chat-only lane.
+        ui.pending_new_tui_lanes.insert(lane.clone());
+        ensure_terminal_session_for_lane(
+            ui,
+            &boot.rt_handle,
+            async_action_proxy,
+            &boot.daemon_conn,
+            &path,
+            &lane,
+        );
         let conn = boot.daemon_conn.clone();
+        let proxy = async_action_proxy.clone();
         boot.rt_handle.spawn(async move {
             let mut payload = serde_json::json!({ "lane": &lane });
             if let Some(e) = &engine {
@@ -436,15 +499,40 @@ pub(super) fn console_new_session(
             }
             match daemon_repo_request(&conn, &path, "lane_slot_new", payload).await {
                 Ok(res) => {
-                    let session = res.get("session").and_then(serde_json::Value::as_u64);
+                    let session = res
+                        .get("session")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok());
                     tracing::info!(
                         "console:new_session ok（tui, new slot）: lane={lane} session={session:?}"
                     );
+                    if let Some(session) = session {
+                        let _ =
+                            proxy.send_event(AppEvent::ConversationSessionFocus { lane, session });
+                    }
                 }
-                Err(e) => tracing::warn!("console:new_session 失敗 (lane={lane}): {e}"),
+                Err(e) => {
+                    tracing::warn!("console:new_session 失敗 (lane={lane}): {e}");
+                    let _ = proxy.send_event(AppEvent::ConsoleNewSessionFailed { lane, error: e });
+                }
             }
         });
     }
+}
+
+pub(super) fn console_new_session_failed(ui: &mut UiState, lane: String, error: String) {
+    ui.pending_new_tui_lanes.remove(&lane);
+    let has_tui = ui
+        .sidebar_state
+        .lanes_by_repo
+        .values()
+        .flatten()
+        .find(|l| l.address.key() == lane)
+        .is_some_and(|l| !super::lane_view::term_sessions_of(l).is_empty());
+    if !has_tui {
+        ui.sessions.terminal_sessions.remove(&lane);
+    }
+    ui.last_error = Some(format!("{lane}: コンソール作成に失敗しました: {error}"));
 }
 
 pub(super) fn console_switch_root(
@@ -550,6 +638,7 @@ pub(super) fn conversation_demand_start(ui: &mut UiState, boot: &WindowRuntime, 
 pub(super) fn conversation_session_focus(
     ui: &mut UiState,
     boot: &WindowRuntime,
+    async_action_proxy: &EventLoopProxy<AppEvent>,
     lane: String,
     session: u32,
 ) {
@@ -557,13 +646,29 @@ pub(super) fn conversation_session_focus(
         tracing::warn!("conversation:session_focus skip — lane の repo 解決失敗 (lane={lane})");
         return;
     };
+    let mut focused_is_tui = false;
     // Optimistically update local focused session key for snappy tab feedback.
     for lanes in ui.sidebar_state.lanes_by_repo.values_mut() {
         if let Some(l) = lanes.iter_mut().find(|l| l.address.key() == lane)
             && let Some(reg) = l.sessions.as_mut()
         {
             reg.focused = session;
+            focused_is_tui = reg
+                .sessions
+                .iter()
+                .find(|s| s.key == session)
+                .is_some_and(|s| s.mode != "gui");
         }
+    }
+    if focused_is_tui {
+        ensure_terminal_session_for_lane(
+            ui,
+            &boot.rt_handle,
+            async_action_proxy,
+            &boot.daemon_conn,
+            &path,
+            &lane,
+        );
     }
     let conn = boot.daemon_conn.clone();
     boot.rt_handle.spawn(async move {
@@ -603,6 +708,8 @@ pub(super) fn conversation_session_remove(
         ));
         return;
     };
+    // Defer emulator/view teardown to daemon-confirmed `LanesLoaded` so a rejected removal
+    // (e.g. session became root) leaves the running console screen intact.
     let conn = boot.daemon_conn.clone();
     let proxy = boot.proxy.clone();
     boot.rt_handle.spawn(async move {
@@ -821,6 +928,71 @@ mod tests {
         assert_eq!(
             prefs.quick.as_ref().map(|s| s.engine.as_str()),
             Some("claude")
+        );
+    }
+
+    #[test]
+    fn console_new_session_for_shell_on_chat_only_lane_spawns_terminal_session() {
+        let mut ui = test_ui();
+        let lane: crate::daemon_wire::LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+            "cwd": "/repos/vp",
+            "sessions": {
+                "root": 1,
+                "focused": 1,
+                "sessions": [
+                    {"key": 1, "agent": "claude", "mode": "gui", "chat_capable": true}
+                ]
+            }
+        }))
+        .unwrap();
+        ui.sidebar_state
+            .lanes_by_repo
+            .insert("/repos/vp".into(), vec![lane]);
+
+        assert!(
+            !console_new_session_wants_chat(
+                &ui.sidebar_state,
+                "vp/lane/lead",
+                Some("shell"),
+                Some("tui")
+            ),
+            "explicit tui shell must take the TUI slot branch"
+        );
+        assert!(
+            !console_new_session_wants_chat(&ui.sidebar_state, "vp/lane/lead", Some("shell"), None),
+            "shell engine must never take the chat branch even on a chat-only lane"
+        );
+        assert!(
+            console_new_session_wants_chat(&ui.sidebar_state, "vp/lane/lead", None, None),
+            "unspecified engine/mode follows root chat mode"
+        );
+
+        assert!(
+            !ui.sessions.terminal_sessions.contains_key("vp/lane/lead"),
+            "chat-only lane starts without a terminal subscription"
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio test runtime");
+        let (tx, _rx) = async_channel::unbounded();
+        let proxy = EventLoopProxy::from_sender(tx, None);
+        let conn = crate::daemon::conn::SharedDaemonConn::disconnected_for_test();
+
+        ensure_terminal_session_for_lane(
+            &mut ui,
+            rt.handle(),
+            &proxy,
+            &conn,
+            "/repos/vp",
+            "vp/lane/lead",
+        );
+
+        assert!(
+            ui.sessions.terminal_sessions.contains_key("vp/lane/lead"),
+            "adding a TUI shell session must spawn terminal_sessions for the lane"
         );
     }
 }

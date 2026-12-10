@@ -168,22 +168,30 @@ pub(super) fn lanes_loaded(
     for addr in &removed_addrs {
         tracing::info!("Lane removed (LanesLoaded diff): {}", addr);
         ui.sessions.terminal_sessions.remove(addr);
+        ui.pending_new_tui_lanes.remove(addr);
+        ui.last_terminal_bytes.remove(addr);
+        ui.remove_terminal_emulators_for_lane(addr);
         // conversation session も対で停止する。remove しないと削除済 lane の購読 task が demand を立てたまま残る。
         ui.sessions.conversation_sessions.remove(addr);
         ui.chat_models.remove(addr);
         ui.chat_event_counts.remove(addr);
     }
+    prune_terminal_emulators_for_lanes(ui, &path_key, &lanes);
     ui.sidebar_state.lanes_by_repo.insert(repo_path, lanes);
     ui.sidebar_state
         .lane_sub_state
         .insert(path_key.clone(), "ready".to_string());
     if let Some(lanes_for_proj) = ui.sidebar_state.lanes_by_repo.get(&path_key) {
         for lane in lanes_for_proj {
+            let addr_str = lane.address.key();
             let terms = term_sessions_of(lane);
             if terms.is_empty() {
+                if !ui.pending_new_tui_lanes.contains(&addr_str) {
+                    ui.sessions.terminal_sessions.remove(&addr_str);
+                }
                 continue;
             }
-            let addr_str = lane.address.key();
+            ui.pending_new_tui_lanes.remove(&addr_str);
             ui.guards.lane_respawn_triggered.remove(&addr_str);
             ui.sessions
                 .terminal_sessions
@@ -298,10 +306,132 @@ pub(super) fn sub_create_result(
     }
 }
 
+/// Prune terminal emulators for sessions that disappeared from the previous roster or switched to
+/// `gui` mode, while preserving emulators for brand-new unseen session keys racing ahead of
+/// `LanesLoaded`.
+pub(crate) fn prune_terminal_emulators_for_lanes(
+    ui: &mut UiState,
+    repo_path: &str,
+    lanes: &[crate::daemon_wire::LaneInfo],
+) {
+    let prev_sessions_by_lane: std::collections::HashMap<String, Vec<u32>> = ui
+        .sidebar_state
+        .lanes_by_repo
+        .get(repo_path)
+        .map(|prev_lanes| {
+            prev_lanes
+                .iter()
+                .filter_map(|l| {
+                    let keys: Vec<u32> = l
+                        .sessions
+                        .as_ref()?
+                        .sessions
+                        .iter()
+                        .map(|s| s.key)
+                        .collect();
+                    Some((l.address.key(), keys))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for lane in lanes {
+        let Some(reg) = lane.sessions.as_ref() else {
+            continue;
+        };
+        let addr = lane.address.key();
+        let prev_keys = prev_sessions_by_lane.get(&addr);
+        ui.terminal_emulators.retain(|(l, s), _| {
+            if l != &addr {
+                return true;
+            }
+            match reg.sessions.iter().find(|entry| entry.key == *s) {
+                Some(entry) => entry.mode != "gui",
+                // Drop if it existed in the previous roster and disappeared; preserve unseen
+                // brand-new session keys whose initial output raced ahead of `LanesLoaded`.
+                None => !prev_keys.is_some_and(|keys| keys.contains(s)),
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::wants_auto_select;
+    use super::{prune_terminal_emulators_for_lanes, wants_auto_select};
+    use crate::app::persist::Persist;
+    use crate::app::state::UiState;
     use crate::pane::SidebarState;
+    use crate::session_state::SessionState;
+    use crate::settings::Settings;
+
+    #[test]
+    fn prune_terminal_emulators_drops_removed_and_gui_switched_but_preserves_brand_new_slot() {
+        let mut ui = UiState::new(
+            Settings::default(),
+            Persist::from_session(SessionState::default()),
+            false,
+            None,
+        );
+        let prev_lane: crate::daemon_wire::LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+            "cwd": "/repos/vp",
+            "sessions": {
+                "root": 1,
+                "focused": 1,
+                "sessions": [
+                    {"key": 1, "agent": "claude", "mode": "tui", "chat_capable": true},
+                    {"key": 2, "agent": "shell", "mode": "tui", "chat_capable": false},
+                    {"key": 3, "agent": "shell", "mode": "tui", "chat_capable": false}
+                ]
+            }
+        }))
+        .unwrap();
+        ui.sidebar_state
+            .lanes_by_repo
+            .insert("/repos/vp".into(), vec![prev_lane]);
+
+        ui.ensure_terminal_emulator("vp/lane/lead", 1);
+        ui.ensure_terminal_emulator("vp/lane/lead", 2);
+        ui.ensure_terminal_emulator("vp/lane/lead", 3);
+        // Session 4 arrived early from daemon pump (UI or CLI slot-new) before LanesLoaded.
+        ui.ensure_terminal_emulator("vp/lane/lead", 4);
+
+        let next_lane: crate::daemon_wire::LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+            "cwd": "/repos/vp",
+            "sessions": {
+                "root": 1,
+                "focused": 2,
+                "sessions": [
+                    {"key": 1, "agent": "claude", "mode": "gui", "chat_capable": true},
+                    {"key": 2, "agent": "shell", "mode": "tui", "chat_capable": false}
+                ]
+            }
+        }))
+        .unwrap();
+
+        prune_terminal_emulators_for_lanes(&mut ui, "/repos/vp", &[next_lane]);
+        assert!(
+            !ui.terminal_emulators
+                .contains_key(&("vp/lane/lead".to_string(), 1)),
+            "session switched to gui must drop its terminal emulator"
+        );
+        assert!(
+            ui.terminal_emulators
+                .contains_key(&("vp/lane/lead".to_string(), 2)),
+            "active tui session must keep its terminal emulator"
+        );
+        assert!(
+            !ui.terminal_emulators
+                .contains_key(&("vp/lane/lead".to_string(), 3)),
+            "session removed from previous roster must drop its terminal emulator"
+        );
+        assert!(
+            ui.terminal_emulators
+                .contains_key(&("vp/lane/lead".to_string(), 4)),
+            "brand-new unseen session racing ahead of LanesLoaded must NOT be pruned"
+        );
+    }
 
     #[test]
     fn world_snapshot_does_not_steal_initial_repo_selection() {

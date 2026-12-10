@@ -20,12 +20,14 @@ pub const FIELD_SIDEBAR_GAP: &str = "sidebar.list.gap";
 pub const FIELD_LRAIL_ICON_SIZE: &str = "lrail.icon.size";
 pub const FIELD_SHOW_NOW_LINE: &str = "sidebar.show.now_line";
 pub const FIELD_SHOW_BRANCH_META: &str = "sidebar.show.branch_meta";
+pub const FIELD_TERMINAL_FONT_SIZE: &str = "terminal.font_size";
 pub const FIELD_APP_VERSION: &str = "app.version";
 
 pub const DEFAULT_LRAIL_WIDTH_PX: f32 = 64.0;
 pub const DEFAULT_SIDEBAR_WIDTH_PX: f32 = 280.0;
 pub const DEFAULT_STATUS_HEIGHT_PX: f32 = 36.0;
 pub const DEFAULT_LRAIL_ICON_SIZE_PX: f32 = 18.0;
+pub const DEFAULT_TERMINAL_FONT_SIZE_PX: f32 = crate::terminal::view::DEFAULT_TERMINAL_FONT_SIZE_PX;
 
 pub const LRAIL_WIDTH_MIN: f64 = 48.0;
 pub const LRAIL_WIDTH_MAX: f64 = 96.0;
@@ -33,6 +35,8 @@ pub const SIDEBAR_WIDTH_MIN: f64 = 200.0;
 pub const SIDEBAR_WIDTH_MAX: f64 = 520.0;
 pub const STATUS_HEIGHT_MIN: f64 = 28.0;
 pub const STATUS_HEIGHT_MAX: f64 = 56.0;
+pub const TERMINAL_FONT_SIZE_MIN: f64 = crate::terminal::view::TERMINAL_FONT_SIZE_MIN;
+pub const TERMINAL_FONT_SIZE_MAX: f64 = crate::terminal::view::TERMINAL_FONT_SIZE_MAX;
 
 /// Live layout & display values sampled from [`CreoEditorHost`] during `VpShell::render`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -45,6 +49,7 @@ pub(crate) struct EditorMetrics {
     pub(crate) lrail_icon_size: f32,
     pub(crate) show_now_line: bool,
     pub(crate) show_branch_meta: bool,
+    pub(crate) terminal_font_size: f32,
 }
 
 impl Default for EditorMetrics {
@@ -58,6 +63,7 @@ impl Default for EditorMetrics {
             lrail_icon_size: DEFAULT_LRAIL_ICON_SIZE_PX,
             show_now_line: true,
             show_branch_meta: true,
+            terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE_PX,
         }
     }
 }
@@ -156,6 +162,18 @@ pub(crate) fn vp_editor_fields(initial_sidebar_width: f32) -> Vec<EditorFieldSpe
             .group("sidebar")
             .semantic("display")
             .order(8),
+        EditorFieldSpec::number(
+            FIELD_TERMINAL_FONT_SIZE,
+            "Terminal Font Size",
+            f64::from(DEFAULT_TERMINAL_FONT_SIZE_PX),
+            TERMINAL_FONT_SIZE_MIN,
+            TERMINAL_FONT_SIZE_MAX,
+            0.5,
+        )
+        .unit("px")
+        .group("terminal")
+        .semantic("typography")
+        .order(9),
         EditorFieldSpec::readonly_text(
             FIELD_APP_VERSION,
             "App Version",
@@ -163,7 +181,7 @@ pub(crate) fn vp_editor_fields(initial_sidebar_width: f32) -> Vec<EditorFieldSpe
         )
         .group("app")
         .semantic("info")
-        .order(9),
+        .order(10),
     ]
 }
 
@@ -175,6 +193,7 @@ pub(crate) fn vp_editor_tree() -> Vec<EditorTreeNode> {
             .children(vec![
                 EditorTreeNode::new("vp-lrail", "lrail", "Lrail Navigation").knob_count(2),
                 EditorTreeNode::new("vp-sidebar", "sidebar", "Sidebar Panel").knob_count(5),
+                EditorTreeNode::new("vp-terminal", "terminal", "Terminal Console").knob_count(1),
                 EditorTreeNode::new("vp-status-strip", "status", "Status Strip").knob_count(1),
             ]),
     ]
@@ -202,6 +221,7 @@ pub(crate) fn bind_vp_editor_tree_fields(core: &mut creo_ui_gpui::EditorHostCore
             FIELD_SHOW_BRANCH_META.into(),
         ],
     );
+    core.bind_node_fields("vp-terminal", vec![FIELD_TERMINAL_FONT_SIZE.into()]);
     core.bind_node_fields("vp-status-strip", vec![FIELD_STATUS_HEIGHT.into()]);
 }
 
@@ -229,6 +249,9 @@ pub(crate) fn metrics_from_core(core: &creo_ui_gpui::EditorHostCore) -> EditorMe
             .clamp(14.0, 24.0),
         show_now_line: core.get_bool(FIELD_SHOW_NOW_LINE, defaults.show_now_line),
         show_branch_meta: core.get_bool(FIELD_SHOW_BRANCH_META, defaults.show_branch_meta),
+        terminal_font_size: core
+            .get_f32(FIELD_TERMINAL_FONT_SIZE, defaults.terminal_font_size)
+            .clamp(TERMINAL_FONT_SIZE_MIN as f32, TERMINAL_FONT_SIZE_MAX as f32),
     }
 }
 
@@ -270,6 +293,7 @@ pub(crate) fn init_vp_editor_host<T>(
                 FIELD_SHOW_BRANCH_META.into(),
             ],
         );
+        host.bind_node_fields("vp-terminal", vec![FIELD_TERMINAL_FONT_SIZE.into()]);
         host.bind_node_fields("vp-status-strip", vec![FIELD_STATUS_HEIGHT.into()]);
         host
     });
@@ -343,6 +367,21 @@ mod tests {
 
         // Version field is readonly-text and rejects writes.
         assert!(core.set_value(FIELD_APP_VERSION, json!("v0.0.0")).is_err());
+
+        // Terminal font size knob clamps into valid range.
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_TERMINAL_FONT_SIZE.into(),
+            value: json!(16.0),
+        });
+        assert_eq!(metrics_from_core(&core).terminal_font_size, 16.0);
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_TERMINAL_FONT_SIZE.into(),
+            value: json!(99.0),
+        });
+        assert_eq!(
+            metrics_from_core(&core).terminal_font_size,
+            TERMINAL_FONT_SIZE_MAX as f32
+        );
     }
 
     #[test]

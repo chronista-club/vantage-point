@@ -43,6 +43,12 @@ impl SharedDaemonConn {
     pub(crate) async fn control(&self) -> anyhow::Result<crate::daemon::control::DaemonControl> {
         self.control_within(CONTROL_WAIT).await
     }
+
+    #[cfg(test)]
+    pub(crate) fn disconnected_for_test() -> Self {
+        let (_tx, rx) = tokio::sync::watch::channel(None);
+        Self { current: rx }
+    }
 }
 
 pub(crate) fn spawn_daemon_conn_manager(

@@ -195,6 +195,10 @@ pub enum AppEvent {
         engine: Option<String>,
         mode: Option<String>,
     },
+    ConsoleNewSessionFailed {
+        lane: String,
+        error: String,
+    },
     ConsoleSwitchRoot {
         lane: String,
         session: u64,
