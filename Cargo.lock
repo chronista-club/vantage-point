@@ -1923,17 +1923,21 @@ dependencies = [
 [[package]]
 name = "creo-ui"
 version = "0.9.0"
-source = "git+https://github.com/chronista-club/creo-ui.git?rev=3d5a717982b763219175b9a343ce414faf5a44b3#3d5a717982b763219175b9a343ce414faf5a44b3"
+source = "git+https://github.com/chronista-club/creo-ui.git?rev=257a204e4ac3800020502c5cde233893f48ae8b2#257a204e4ac3800020502c5cde233893f48ae8b2"
 
 [[package]]
 name = "creo-ui-gpui"
 version = "0.1.0"
-source = "git+https://github.com/chronista-club/creo-ui.git?rev=3d5a717982b763219175b9a343ce414faf5a44b3#3d5a717982b763219175b9a343ce414faf5a44b3"
+source = "git+https://github.com/chronista-club/creo-ui.git?rev=257a204e4ac3800020502c5cde233893f48ae8b2#257a204e4ac3800020502c5cde233893f48ae8b2"
 dependencies = [
+ "async-channel",
  "creo-ui",
  "gpui",
  "objc2-app-kit 0.3.2",
+ "serde",
+ "serde_json",
  "smallvec",
+ "tungstenite 0.29.0",
  "unicode-segmentation",
  "windows 0.62.2",
 ]

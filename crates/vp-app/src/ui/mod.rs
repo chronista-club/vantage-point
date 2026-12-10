@@ -524,8 +524,12 @@ fn launch_external_terminal(cwd: &str) -> std::io::Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
         std::process::Command::new("cmd")
-            .args(["/C", "start", "cmd", "/K", "cd", "/d", cwd])
+            .arg("/K")
+            .current_dir(cwd)
+            .creation_flags(CREATE_NEW_CONSOLE)
             .spawn()?;
         Ok(())
     }

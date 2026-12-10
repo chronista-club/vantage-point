@@ -27,8 +27,8 @@ vp-paths = { path = "../vp-paths" }
 # Native GPU GUI (公式 gpui 0.3.0 Apache-2.0 + creo-ui-gpui)
 gpui = { version = "0.3.0", default-features = false }
 gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
-creo-ui = { git = "https://github.com/chronista-club/creo-ui.git", rev = "3d5a717982b763219175b9a343ce414faf5a44b3" }
-creo-ui-gpui = { git = "https://github.com/chronista-club/creo-ui.git", rev = "3d5a717982b763219175b9a343ce414faf5a44b3" }
+creo-ui = { git = "https://github.com/chronista-club/creo-ui.git", rev = "257a204e4ac3800020502c5cde233893f48ae8b2" }
+creo-ui-gpui = { git = "https://github.com/chronista-club/creo-ui.git", rev = "257a204e4ac3800020502c5cde233893f48ae8b2" }
 
 # Menu + tray (crossplat)
 muda = "0.19"

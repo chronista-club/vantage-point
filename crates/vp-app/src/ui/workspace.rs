@@ -309,6 +309,7 @@ pub(crate) fn render_workspace(
         .empty_text("会話イベント待機中 — 下の入力欄からメッセージを送信できます（Wave 2 で完全 Chat UI へ拡張）")
         .children(msg_elements);
 
+    let is_composing = shell.chat_input.read(cx).is_composing();
     let composer = div()
         .w_full()
         .px(logical_px(tokens::SPACING_M))
@@ -324,7 +325,11 @@ pub(crate) fn render_workspace(
             CreoButton::new("ws-chat-send", "送信")
                 .variant(CreoButtonVariant::Primary)
                 .size(CreoButtonSize::S)
+                .disabled(is_composing)
                 .on_click(cx.listener(|shell, _ev, window, cx| {
+                    if shell.chat_input.read(cx).is_composing() {
+                        return;
+                    }
                     let text = shell.chat_input.read(cx).text().to_string();
                     shell.submit_chat_prompt(text, window, cx);
                 })),
