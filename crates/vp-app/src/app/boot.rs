@@ -148,8 +148,7 @@ pub(crate) fn boot() -> anyhow::Result<(
     let initial_dev_mode = initial_developer_mode(&settings);
     tracing::info!("Settings: developer_mode = {} (initial)", initial_dev_mode);
 
-    let menu_handles = crate::menu::build_menu_bar(initial_dev_mode);
-    let menu_ids = menu_handles.ids;
+    let menu_ids = crate::menu::MenuIds::new();
     let tray = match crate::tray::build_tray(&menu_ids) {
         Ok(t) => Some(t),
         Err(e) => {
