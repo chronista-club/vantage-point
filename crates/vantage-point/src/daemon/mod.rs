@@ -6,6 +6,7 @@ pub mod event_log;
 pub(crate) mod federation_wire;
 pub mod hub_client;
 pub(crate) mod link;
+pub(crate) mod link_controller;
 pub mod machine_capabilities;
 pub mod process;
 pub mod protocol;

@@ -983,7 +983,7 @@ fn wire_msg_view(m: &crate::capability::WireMessage) -> crate::flow::LatestMsgVi
     }
 }
 
-fn collect_wire_repos(payload: &serde_json::Value) -> Vec<String> {
+pub(crate) fn collect_wire_repos(payload: &serde_json::Value) -> Vec<String> {
     let mut repos = std::collections::BTreeSet::new();
     let mut push_addr = |addr: &str| {
         if let Some((_, rest)) = addr.split_once('@') {
@@ -1006,7 +1006,7 @@ fn collect_wire_repos(payload: &serde_json::Value) -> Vec<String> {
     repos.into_iter().collect()
 }
 
-async fn notify_lane_change_for_repos(state: &DaemonState, repos: &[String]) {
+pub(crate) async fn notify_lane_change_for_repos(state: &DaemonState, repos: &[String]) {
     let Some(rp) = &state.running_repos else {
         return;
     };
@@ -2102,12 +2102,14 @@ pub(crate) async fn register_daemon_channels(server: &ProtocolServer, state: &Ar
         let machine_devices: MidiDevices = state.devices.clone();
         #[cfg(not(feature = "midi"))]
         let machine_devices: MidiDevices = None;
+        let link = state.link.clone();
         server
             .register_channel("daemon-control", {
                 move |_ctx, stream| {
                     let daemon_cap = daemon_cap.clone();
                     let creo_actions = creo_actions.clone();
                     let machine_devices = machine_devices.clone();
+                    let link = link.clone();
                     async move {
                         let channel = UnisonChannel::new(stream);
                         loop {
@@ -2129,6 +2131,11 @@ pub(crate) async fn register_daemon_channels(server: &ProtocolServer, state: &Ar
                                 payload,
                             )
                             .await;
+                            // Editor Link の Controller が見る `activeLane` は記録 active lane から引くので送り直させる
+                            // （`lane_change_tx` は vp-app の lanes 購読にも届くので、ここでは鳴らさない）
+                            if method == "lanes/set_active" && result.is_ok() {
+                                link.notify_external_change();
+                            }
                             if send_result(&channel, request_id, &method, result)
                                 .await
                                 .is_err()
