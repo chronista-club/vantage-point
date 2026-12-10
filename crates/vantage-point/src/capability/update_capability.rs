@@ -308,7 +308,10 @@ impl UpdateCapability {
                 let _ = tokio::fs::remove_file(&temp_path).await;
 
                 #[cfg(windows)]
-                self.update_sibling_gui(release, &binary_path).await;
+                {
+                    self.update_sibling_gui(release, &binary_path).await;
+                    self.update_sibling_vpw(release, &binary_path).await;
+                }
 
                 tracing::info!(
                     version = %release.version,
@@ -400,12 +403,19 @@ impl UpdateCapability {
     async fn replace_binary(&self, src: &PathBuf, dest: &PathBuf) -> CapabilityResult<()> {
         // Windows は実行中 exe の上書きを拒否するがリネームは許すので、旧 exe を退避してから配置する。
         #[cfg(windows)]
-        set_aside_running_exe(dest)?;
+        let aside = set_aside_running_exe(dest)?;
 
         // move だと異なるファイルシステム間で失敗しうるので copy
-        tokio::fs::copy(src, dest)
-            .await
-            .map_err(|e| CapabilityError::Other(format!("Failed to copy binary: {}", e)))?;
+        if let Err(e) = tokio::fs::copy(src, dest).await {
+            #[cfg(windows)]
+            if let Some(aside) = aside {
+                let _ = std::fs::rename(&aside, dest);
+            }
+            return Err(CapabilityError::Other(format!(
+                "Failed to copy binary: {}",
+                e
+            )));
+        }
 
         #[cfg(unix)]
         {
@@ -420,27 +430,50 @@ impl UpdateCapability {
     }
 
     #[cfg(windows)]
-    async fn update_sibling_gui(&self, release: &ReleaseInfo, cli_path: &std::path::Path) {
-        let gui_path = cli_path.with_file_name(format!("vp-app{}", std::env::consts::EXE_SUFFIX));
-        if !gui_path.exists() {
-            tracing::info!(path = %gui_path.display(), "GUI が隣に無いため GUI 更新は skip");
+    async fn update_sibling_binary(
+        &self,
+        release: &ReleaseInfo,
+        dest: &std::path::Path,
+        asset_name: &str,
+        label: &str,
+        only_if_exists: bool,
+    ) {
+        if only_if_exists && !dest.exists() {
+            tracing::info!(path = %dest.display(), "{label} が隣に無いため更新は skip");
             return;
         }
-        let name = gui_asset_name(&current_platform_target());
-        let Some(asset) = release.assets.iter().find(|a| a.name == name) else {
-            tracing::warn!(asset = %name, "release に GUI 添付物が無いため GUI 更新は skip");
+        let Some(asset) = release.assets.iter().find(|a| a.name == asset_name) else {
+            tracing::warn!(asset = %asset_name, "release に {label} 添付物が無いため更新は skip");
             return;
         };
-        let temp_path = gui_path.with_extension("new");
+        let temp_path = dest.with_extension("new");
         if let Err(e) = self.download_binary(asset, &temp_path).await {
-            tracing::warn!(error = %e, "GUI のダウンロードに失敗（CLI は更新済み）");
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            tracing::warn!(error = %e, "{label} のダウンロードに失敗（CLI は更新済み）");
             return;
         }
-        match self.replace_binary(&temp_path, &gui_path).await {
-            Ok(()) => tracing::info!(path = %gui_path.display(), "GUI を更新"),
-            Err(e) => tracing::warn!(error = %e, "GUI の差し替えに失敗（CLI は更新済み）"),
+        match self.replace_binary(&temp_path, &dest.to_path_buf()).await {
+            Ok(()) => tracing::info!(path = %dest.display(), "{label} を更新"),
+            Err(e) => tracing::warn!(error = %e, "{label} の差し替えに失敗（CLI は更新済み）"),
         }
         let _ = tokio::fs::remove_file(&temp_path).await;
+    }
+
+    #[cfg(windows)]
+    async fn update_sibling_gui(&self, release: &ReleaseInfo, cli_path: &std::path::Path) {
+        let gui_path = cli_path.with_file_name(format!("vp-app{}", std::env::consts::EXE_SUFFIX));
+        let name = gui_asset_name(&current_platform_target());
+        self.update_sibling_binary(release, &gui_path, &name, "GUI", true)
+            .await;
+    }
+
+    /// 既存ユーザーへ届けるため、隣に `vpw.exe` が無くても配置する。
+    #[cfg(windows)]
+    async fn update_sibling_vpw(&self, release: &ReleaseInfo, cli_path: &std::path::Path) {
+        let vpw_path = cli_path.with_file_name(format!("vpw{}", std::env::consts::EXE_SUFFIX));
+        let name = vpw_asset_name(&current_platform_target());
+        self.update_sibling_binary(release, &vpw_path, &name, "vpw", false)
+            .await;
     }
 }
 
@@ -547,9 +580,14 @@ fn cli_asset_name(target: &str) -> String {
     format!("vp-{target}{}", asset_exe_suffix(target))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn gui_asset_name(target: &str) -> String {
     format!("vp-app-{target}{}", asset_exe_suffix(target))
+}
+
+#[cfg(any(windows, test))]
+fn vpw_asset_name(target: &str) -> String {
+    format!("vpw-{target}{}", asset_exe_suffix(target))
 }
 
 /// 完全一致のみ: 部分一致だと `vp-app-<target>.exe` や `SHA256SUMS-<target>.txt` を CLI として置いてしまう。
@@ -569,9 +607,9 @@ fn set_aside_path(dest: &std::path::Path, tag: u128) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn set_aside_running_exe(dest: &std::path::Path) -> CapabilityResult<()> {
+fn set_aside_running_exe(dest: &std::path::Path) -> CapabilityResult<Option<PathBuf>> {
     if !dest.exists() {
-        return Ok(());
+        return Ok(None);
     }
     if let (Some(dir), Some(name)) = (dest.parent(), dest.file_name()) {
         let prefix = format!("{}.old-", name.to_string_lossy());
@@ -596,7 +634,7 @@ fn set_aside_running_exe(dest: &std::path::Path) -> CapabilityResult<()> {
         ))
     })?;
     tracing::info!(aside = %aside.display(), "実行中の binary を退避");
-    Ok(())
+    Ok(Some(aside))
 }
 
 fn current_platform_target() -> String {
@@ -731,6 +769,8 @@ mod tests {
     #[test]
     fn cli_asset_name_suffix_follows_target_not_host() {
         assert_eq!(cli_asset_name(WIN), "vp-x86_64-pc-windows-msvc.exe");
+        assert_eq!(gui_asset_name(WIN), "vp-app-x86_64-pc-windows-msvc.exe");
+        assert_eq!(vpw_asset_name(WIN), "vpw-x86_64-pc-windows-msvc.exe");
         assert_eq!(
             cli_asset_name("aarch64-apple-darwin"),
             "vp-aarch64-apple-darwin"
@@ -798,12 +838,36 @@ mod tests {
         std::fs::write(&dest, b"old").unwrap();
         let _held = std::fs::File::open(&dest).unwrap();
 
-        set_aside_running_exe(&dest).expect("退避できるべき");
+        let aside = set_aside_running_exe(&dest)
+            .expect("退避できるべき")
+            .expect("退避先パスが返るべき");
+        assert!(aside.exists(), "退避先ファイルが存在するべき");
         assert!(!dest.exists(), "元の path が空いていない");
         std::fs::write(&dest, b"new").expect("空いた path に配置できるべき");
         assert_eq!(std::fs::read(&dest).unwrap(), b"new");
 
         drop(_held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn replace_binary_restores_original_when_copy_fails() {
+        let dir = std::env::temp_dir().join(format!("vp-replace-rollback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("vpw.exe");
+        std::fs::write(&dest, b"original-vpw").unwrap();
+        let missing_src = dir.join("does-not-exist.new");
+
+        let cap = UpdateCapability::new();
+        let err = cap.replace_binary(&missing_src, &dest).await;
+        assert!(err.is_err(), "コピー元不在なら失敗するべき");
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"original-vpw",
+            "コピー失敗時は退避した元バイナリが復元されるべき"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

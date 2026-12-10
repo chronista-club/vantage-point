@@ -35,7 +35,7 @@ fn lane_progress_wire_fixture() {
     }
     let fixture = serde_json::Value::Object(cases);
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("webview/fixtures/lane-progress-wire.json");
+        .join("tests/fixtures/lane-progress-wire.json");
     if std::env::var_os("UPDATE_LANE_PROGRESS_FIXTURE").is_some() {
         std::fs::write(
             &file,

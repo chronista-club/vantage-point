@@ -1,16 +1,12 @@
 use crate::event_proxy::EventLoopProxy;
 
-use super::boot::Boot;
+use super::boot::WindowRuntime;
 use super::lane_view::lookup_lane_cwd_by_address;
 use super::state::UiState;
 use crate::events::AppEvent;
-use crate::webview::editor_bridge::fleet_dispatch_js;
-use crate::webview::push_main;
-use crate::webview::push_sidebar::{self, push_sidebar_state};
 
-pub(super) fn resolve_session_titles(ui: &mut UiState, boot: &Boot) {
+pub(super) fn resolve_session_titles(ui: &mut UiState) {
     // conversation id を持つ session は jsonl を直接特定する。cwd 推定は最新 mtime の root の会話を拾いやすいので root に限る。
-    let mut changed = false;
     let mut current_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     for lanes in ui.sidebar_state.lanes_by_repo.values() {
         for lane in lanes {
@@ -38,11 +34,9 @@ pub(super) fn resolve_session_titles(ui: &mut UiState, boot: &Boot) {
                     (None, None) => {}
                     (Some(new_title), _) => {
                         ui.sidebar_state.session_titles.insert(map_key, new_title);
-                        changed = true;
                     }
                     (None, Some(_)) => {
                         ui.sidebar_state.session_titles.remove(&map_key);
-                        changed = true;
                     }
                 }
             }
@@ -57,64 +51,10 @@ pub(super) fn resolve_session_titles(ui: &mut UiState, boot: &Boot) {
         .collect();
     for k in stale {
         ui.sidebar_state.session_titles.remove(&k);
-        changed = true;
-    }
-    if changed {
-        push_sidebar_state(&boot.webview, &ui.sidebar_state);
     }
 }
 
-pub(super) fn ink_snapshot(
-    ui: &mut UiState,
-    boot: &Boot,
-    proxy: &EventLoopProxy<AppEvent>,
-    rect: crate::webview::ink_snapshot::InkRect,
-) {
-    let lane_key = ui
-        .sidebar_state
-        .active_lane_address
-        .as_deref()
-        .map(crate::webview::ink_snapshot::lane_key_from_address)
-        .unwrap_or_else(|| vp_paths::ROOT_LANE_NAME.to_string());
-    match crate::webview::ink_snapshot::snapshot_path(&lane_key) {
-        Ok(out_path) => {
-            let ready_proxy = proxy.clone();
-            crate::webview::ink_snapshot::take_snapshot(
-                &boot.webview,
-                rect,
-                out_path,
-                move |path, error| {
-                    let _ = ready_proxy.send_event(AppEvent::InkSnapshotReady { path, error });
-                },
-            );
-        }
-        Err(e) => {
-            let _ = proxy.send_event(AppEvent::InkSnapshotReady {
-                path: None,
-                error: Some(format!("snapshot 保存先の作成に失敗: {e}")),
-            });
-        }
-    }
-}
-
-pub(super) fn ink_snapshot_ready(
-    _ui: &mut UiState,
-    boot: &Boot,
-    path: Option<String>,
-    error: Option<String>,
-) {
-    match path {
-        Some(p) => push_main::ink_snapshot(&boot.webview, p),
-        None => push_main::ink_snapshot_error(&boot.webview, error.unwrap_or_default()),
-    }
-}
-
-pub(super) fn debug_log_watch(
-    ui: &mut UiState,
-    _boot: &Boot,
-    proxy: &EventLoopProxy<AppEvent>,
-    source: String,
-) {
+pub(super) fn debug_log_watch(ui: &mut UiState, proxy: &EventLoopProxy<AppEvent>, source: String) {
     use std::sync::atomic::Ordering;
     let generation = ui.debuglog_watch_gen.fetch_add(1, Ordering::Relaxed) + 1;
     match crate::debug_log::log_path(&source) {
@@ -131,42 +71,161 @@ pub(super) fn debug_log_watch(
     }
 }
 
-pub(super) fn debug_log_unwatch(ui: &mut UiState, _boot: &Boot) {
+pub(super) fn debug_log_unwatch(ui: &mut UiState) {
     use std::sync::atomic::Ordering;
     ui.debuglog_watch_gen.fetch_add(1, Ordering::Relaxed);
 }
 
 pub(super) fn debug_log_chunk(
     ui: &mut UiState,
-    boot: &Boot,
     source: String,
     reset: bool,
     lines: Vec<String>,
     generation: u64,
 ) {
-    // 退場直前の旧世代 thread が送った残 chunk は棄てる（新 backlog の後に旧行が混ざる race を防ぐ）。
     use std::sync::atomic::Ordering;
     if generation == ui.debuglog_watch_gen.load(Ordering::Relaxed) {
-        push_main::debuglog_lines(&boot.webview, &source, reset, lines);
+        let entry = ui.last_debug_log.entry(source).or_default();
+        if reset {
+            entry.clear();
+        }
+        entry.extend(lines);
+        if entry.len() > 500 {
+            let overflow = entry.len() - 500;
+            entry.drain(0..overflow);
+        }
     }
 }
 
-pub(super) fn device_event(ui: &mut UiState, boot: &Boot, payload: serde_json::Value) {
-    tracing::debug!("🧲 device event: {}", payload);
-    if crate::pane::apply_device_event(&mut ui.sidebar_state.devices, &payload) {
-        push_sidebar_state(&boot.webview, &ui.sidebar_state);
-        push_main::render_devices(&boot.webview, &ui.sidebar_state.devices);
+pub(super) fn device_event(ui: &mut UiState, payload: serde_json::Value) {
+    tracing::debug!("device event: {}", payload);
+    let _ = crate::pane::apply_device_event(&mut ui.sidebar_state.devices, &payload);
+    apply_device_runtime_event(
+        &mut ui.connected_midi_ports,
+        &mut ui.last_device_activity,
+        &payload,
+    );
+}
+
+pub(crate) fn apply_device_runtime_event(
+    ports: &mut std::collections::BTreeMap<String, super::state::ConnectedMidiPort>,
+    last_activity: &mut Option<super::state::DeviceActivity>,
+    payload: &serde_json::Value,
+) {
+    let Some(kind) = payload.get("kind").and_then(|v| v.as_str()) else {
+        return;
+    };
+    match kind {
+        "device_connected" => {
+            let Some(port_name) = payload
+                .get("port_name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            else {
+                return;
+            };
+            let has_input = payload
+                .get("has_input")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let has_output = payload
+                .get("has_output")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let held = payload
+                .get("held")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let hold_reason = payload
+                .get("hold_reason")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            ports.insert(
+                port_name.to_string(),
+                super::state::ConnectedMidiPort {
+                    port_name: port_name.to_string(),
+                    has_input,
+                    has_output,
+                    held,
+                    hold_reason,
+                },
+            );
+        }
+        "device_disconnected" => {
+            if let Some(port_name) = payload.get("port_name").and_then(|v| v.as_str()) {
+                ports.remove(port_name);
+            }
+        }
+        "control_event" => {
+            let source = payload
+                .get("port_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("MIDI")
+                .to_string();
+            let summary = summarize_control_event(payload.get("event"));
+            let seq = last_activity
+                .as_ref()
+                .map_or(1, |a| a.seq.saturating_add(1));
+            *last_activity = Some(super::state::DeviceActivity {
+                kind: "control".to_string(),
+                source,
+                summary,
+                seq,
+            });
+        }
+        "script_action" => {
+            let source = payload
+                .get("gear_id")
+                .or_else(|| payload.get("port_name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Luau")
+                .to_string();
+            let action = payload
+                .get("action")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .or_else(|| v.get("kind").and_then(|k| k.as_str()).map(str::to_string))
+                        .or_else(|| Some(v.to_string()))
+                })
+                .unwrap_or_else(|| "script_action".to_string());
+            let seq = last_activity
+                .as_ref()
+                .map_or(1, |a| a.seq.saturating_add(1));
+            *last_activity = Some(super::state::DeviceActivity {
+                kind: "script".to_string(),
+                source,
+                summary: action,
+                seq,
+            });
+        }
+        _ => {}
     }
-    if let Some(js) = fleet_dispatch_js(&payload)
-        && let Err(e) = boot.webview.evaluate_script(&js)
-    {
-        tracing::warn!("fleet dispatch: evaluate_script 失敗: {}", e);
+}
+
+fn summarize_control_event(event: Option<&serde_json::Value>) -> String {
+    let Some(ev) = event else {
+        return "event".to_string();
+    };
+    let ev_type = ev
+        .get("type")
+        .or_else(|| ev.get("kind"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("input");
+    let index = ev.get("index").and_then(|v| v.as_u64());
+    let value = ev.get("value").and_then(|v| v.as_f64());
+    match (index, value) {
+        (Some(idx), Some(val)) => format!("{ev_type} #{idx} = {val:.2}"),
+        (Some(idx), None) => format!("{ev_type} #{idx}"),
+        (None, Some(val)) => format!("{ev_type} = {val:.2}"),
+        (None, None) => ev_type.to_string(),
     }
 }
 
 pub(super) fn code_list(
     ui: &mut UiState,
-    boot: &Boot,
+    boot: &WindowRuntime,
     async_action_proxy: &EventLoopProxy<AppEvent>,
     lane: String,
 ) {
@@ -174,7 +233,7 @@ pub(super) fn code_list(
         Some(cwd) => {
             let proxy = async_action_proxy.clone();
             boot.rt_handle.spawn_blocking(move || {
-                let (entries, truncated) = crate::webview::file_explorer::list_entries(&cwd);
+                let (entries, truncated) = crate::file_explorer::list_entries(&cwd);
                 let _ = proxy.send_event(AppEvent::CodeEntriesResult {
                     lane,
                     entries,
@@ -188,10 +247,9 @@ pub(super) fn code_list(
     }
 }
 
-/// ⚠️ 失敗も応答として返す。黙って捨てると GUI は読み込み中のまま止まる。
 pub(super) fn lane_prs_fetch(
     ui: &mut UiState,
-    boot: &Boot,
+    boot: &WindowRuntime,
     async_action_proxy: &EventLoopProxy<AppEvent>,
     lane: String,
 ) {
@@ -214,13 +272,13 @@ pub(super) fn lane_prs_fetch(
     });
 }
 
-pub(super) fn lane_prs_result(boot: &Boot, lane: String, payload: serde_json::Value) {
-    push_main::lane_prs(&boot.webview, &lane, payload);
+pub(super) fn lane_prs_result(ui: &mut UiState, lane: String, payload: serde_json::Value) {
+    ui.last_prs_by_lane.insert(lane, payload);
 }
 
 pub(super) fn code_read(
     ui: &mut UiState,
-    boot: &Boot,
+    boot: &WindowRuntime,
     async_action_proxy: &EventLoopProxy<AppEvent>,
     lane: String,
     rel_path: String,
@@ -229,7 +287,7 @@ pub(super) fn code_read(
         Some(cwd) => {
             let proxy = async_action_proxy.clone();
             boot.rt_handle.spawn_blocking(move || {
-                let payload = crate::webview::file_explorer::read_file(&cwd, &rel_path);
+                let payload = crate::file_explorer::read_file(&cwd, &rel_path);
                 let _ = proxy.send_event(AppEvent::CodeFileResult {
                     lane,
                     rel_path,
@@ -244,52 +302,45 @@ pub(super) fn code_read(
 }
 
 pub(super) fn code_entries_result(
-    _ui: &mut UiState,
-    boot: &Boot,
+    ui: &mut UiState,
     lane: String,
-    entries: Vec<crate::webview::file_explorer::Entry>,
+    entries: Vec<crate::file_explorer::Entry>,
     truncated: bool,
 ) {
-    push_main::code_entries(&boot.webview, &lane, &entries, truncated);
+    ui.last_code_entries_by_lane
+        .insert(lane, (entries, truncated));
 }
 
 pub(super) fn code_file_result(
-    _ui: &mut UiState,
-    boot: &Boot,
+    ui: &mut UiState,
     lane: String,
     rel_path: String,
     payload: serde_json::Value,
 ) {
-    push_main::code_file(&boot.webview, &lane, &rel_path, &payload);
+    ui.last_code_file = Some((lane, rel_path, payload));
 }
 
-pub(super) fn wire_history_result(
-    _ui: &mut UiState,
-    boot: &Boot,
-    address: String,
-    payload: serde_json::Value,
-) {
+pub(super) fn wire_history_result(ui: &mut UiState, address: String, payload: serde_json::Value) {
     tracing::debug!("wire history 受領 (address={address})");
-    push_sidebar::wire_result(&boot.webview, payload);
+    if let Some(unread) = payload
+        .get("unread_count")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+    {
+        ui.wire_unread_counts.insert(address, unread);
+    }
 }
 
-pub(super) fn usage_updated<K>(
-    app: &super::boot::AppResources,
-    windows: &mut std::collections::HashMap<K, (UiState, Boot)>,
+pub(super) fn usage_updated(
+    ui: &mut UiState,
+    boot: &WindowRuntime,
     snapshot: crate::usage::UsageSnapshot,
 ) {
-    if let Some(tray) = app.tray.as_ref() {
+    if let Some(tray) = boot.app().tray.as_ref() {
         tray.apply_usage(&snapshot);
     }
-    for (ui, boot) in windows.values_mut() {
-        usage_window(ui, boot, snapshot.clone());
-    }
-    *app.usage.borrow_mut() = Some(snapshot);
-}
-
-pub(super) fn usage_window(ui: &mut UiState, boot: &Boot, snapshot: crate::usage::UsageSnapshot) {
-    ui.sidebar_state.engine_usage = Some(snapshot);
-    push_sidebar_state(&boot.webview, &ui.sidebar_state);
+    ui.sidebar_state.engine_usage = Some(snapshot.clone());
+    *boot.app().usage.borrow_mut() = Some(snapshot);
 }
 
 fn merge_activity_snapshot(
@@ -300,8 +351,6 @@ fn merge_activity_snapshot(
     update_applying: bool,
     auth_in_flight: Option<String>,
 ) -> crate::pane::ActivitySnapshot {
-    // health 取得後（list_repos / list_processes 待ち中）に設定保存が走った場合や、
-    // 一時的な health 取得失敗（new_pane 未搭載の空 snapshot）では確定済み設定を巻き戻さない。
     if poll_gen != current_gen || snap.new_pane.is_none() {
         if prev.new_pane.is_some() {
             snap.new_pane = prev.new_pane.clone();
@@ -312,7 +361,6 @@ fn merge_activity_snapshot(
             snap.idle_timeout_minutes = prev.idle_timeout_minutes;
         }
     }
-    // 適用中フラグは GUI local（health 由来ではない）ので poll 上書きから守る。
     snap.update_applying = update_applying;
     snap.auth_in_flight = auth_in_flight;
     snap
@@ -320,7 +368,7 @@ fn merge_activity_snapshot(
 
 pub(super) fn activity_update(
     ui: &mut UiState,
-    boot: &Boot,
+    boot: &WindowRuntime,
     snap: crate::pane::ActivitySnapshot,
     poll_gen: u64,
 ) {
@@ -334,11 +382,10 @@ pub(super) fn activity_update(
         ui.auth_in_flight.clone(),
     );
     super::on_lanes::subscribe_world(ui, boot);
-    push_sidebar_state(&boot.webview, &ui.sidebar_state);
 }
 
 pub(super) fn midi_use_command(
-    boot: &Boot,
+    boot: &WindowRuntime,
     proxy: &EventLoopProxy<AppEvent>,
     payload: serde_json::Value,
 ) {
@@ -355,10 +402,12 @@ pub(super) fn midi_use_command(
         let _ = proxy.send_event(AppEvent::MidiUseResult { payload });
     });
 }
-pub(super) fn midi_use_result(boot: &Boot, payload: serde_json::Value) {
-    let _ = boot
-        .webview
-        .evaluate_script(&format!("window.vpDevices?.renderMidiUse({payload})"));
+
+pub(super) fn midi_use_result(ui: &mut UiState, payload: serde_json::Value) {
+    // Preserve last valid gear snapshot when a transient `set` / RPC error arrives.
+    if payload.get("request_error").is_none() {
+        ui.last_midi_use_result = Some(payload);
+    }
 }
 
 #[cfg(test)]
@@ -412,6 +461,95 @@ mod activity_merge_tests {
         assert_eq!(
             offline.new_pane, prev.new_pane,
             "一時的な health 取得失敗の空 snapshot でも quick=None を含む既知設定を失わない"
+        );
+    }
+
+    #[test]
+    fn apply_device_runtime_event_tracks_ports_and_control_feedback() {
+        use super::apply_device_runtime_event;
+        let mut ports = std::collections::BTreeMap::new();
+        let mut activity = None;
+
+        apply_device_runtime_event(
+            &mut ports,
+            &mut activity,
+            &serde_json::json!({
+                "kind": "device_connected",
+                "port_name": "ROTO-CONTROL",
+                "has_input": true,
+                "has_output": true,
+                "held": true,
+                "hold_reason": "vp"
+            }),
+        );
+        assert_eq!(ports.len(), 1);
+        assert!(ports["ROTO-CONTROL"].held);
+
+        apply_device_runtime_event(
+            &mut ports,
+            &mut activity,
+            &serde_json::json!({
+                "kind": "control_event",
+                "port_name": "ROTO-CONTROL",
+                "event": {"type": "knob", "index": 2, "value": 0.5}
+            }),
+        );
+        let act = activity.as_ref().expect("control activity");
+        assert_eq!(act.kind, "control");
+        assert_eq!(act.source, "ROTO-CONTROL");
+        assert!(act.summary.contains("knob #2"));
+        assert_eq!(act.seq, 1);
+
+        apply_device_runtime_event(
+            &mut ports,
+            &mut activity,
+            &serde_json::json!({
+                "kind": "script_action",
+                "gear_id": "roto",
+                "action": {"kind": "switch_lane"}
+            }),
+        );
+        let act2 = activity.as_ref().expect("script activity");
+        assert_eq!(act2.kind, "script");
+        assert_eq!(act2.seq, 2);
+
+        apply_device_runtime_event(
+            &mut ports,
+            &mut activity,
+            &serde_json::json!({
+                "kind": "device_disconnected",
+                "port_name": "ROTO-CONTROL"
+            }),
+        );
+        assert!(ports.is_empty());
+    }
+
+    #[test]
+    fn midi_use_result_preserves_last_valid_snapshot_on_request_error() {
+        let _env = crate::test_env::state_dir();
+        let mut ui = crate::app::state::UiState::new(
+            crate::settings::Settings::default(),
+            crate::app::persist::Persist::from_session(
+                crate::session_state::SessionState::default(),
+            ),
+            false,
+            None,
+        );
+        let valid = serde_json::json!({
+            "connected": true,
+            "snapshot": {"sequence": 1, "session_id": "s1", "gears": [{"gear_id": "roto", "name": "ROTO"}]}
+        });
+        super::midi_use_result(&mut ui, valid.clone());
+        assert_eq!(ui.last_midi_use_result, Some(valid.clone()));
+
+        super::midi_use_result(
+            &mut ui,
+            serde_json::json!({"request_error": "stale revision"}),
+        );
+        assert_eq!(
+            ui.last_midi_use_result,
+            Some(valid),
+            "request_error must not wipe the cached gear snapshot"
         );
     }
 }

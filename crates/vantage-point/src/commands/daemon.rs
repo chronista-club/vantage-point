@@ -202,6 +202,9 @@ fn try_kickstart_launch_agent() -> bool {
     if !registered {
         return false;
     }
+    if let Ok(exe) = std::env::current_exe() {
+        process::migrate_scheduled_task_to_vpw_if_needed(&exe, crate::cli::daemon_port());
+    }
     // 停止直後は task が Running のまま残り、IgnoreNew で /run が無視されるため先に /end する。
     let _ = std::process::Command::new("schtasks")
         .args(["/end", "/tn", &task])

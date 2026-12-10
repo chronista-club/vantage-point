@@ -1,10 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[cfg(test)]
-use ts_rs::TS;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct RepoPaneState {
     pub path: String,
     pub name: String,
@@ -26,7 +22,6 @@ impl RepoPaneState {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct HubNode {
     pub handle: String,
     #[serde(default)]
@@ -39,20 +34,15 @@ pub struct HubNode {
 
 /// ⚠️ `bucket` / `order` を enum や必須にしないのは creo の値をそのまま運ぶため（空文字は webview の `normalizeActions` が丸める）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct ActionItem {
     pub id: String,
     #[serde(default)]
-    #[cfg_attr(test, ts(optional))]
     pub atlas_id: Option<String>,
     #[serde(default)]
-    #[cfg_attr(test, ts(optional))]
     pub kind: Option<String>,
     #[serde(default)]
-    #[cfg_attr(test, ts(optional))]
     pub locked: Option<bool>,
     #[serde(default)]
-    #[cfg_attr(test, ts(optional))]
     pub client_id: Option<String>,
     #[serde(default)]
     pub text: String,
@@ -65,7 +55,6 @@ pub struct ActionItem {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct ActionAtlas {
     pub id: String,
     pub name: String,
@@ -84,7 +73,6 @@ pub struct ActionAtlas {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct ActivitySnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub world_path: Option<String>,
@@ -126,7 +114,6 @@ pub struct ActivitySnapshot {
     #[serde(default)]
     pub actions_scope: String,
     #[serde(default)]
-    #[cfg_attr(test, ts(type = "unknown"))]
     pub actions_sidebar_settings: serde_json::Value,
     #[serde(default)]
     pub actions_sidebar_error: String,
@@ -137,20 +124,17 @@ pub struct ActivitySnapshot {
     /// `+` メニューの非表示枠と ⌘D の起動先（daemon health の投影）。`None` = 未取得 / 旧 daemon で、
     /// webview は既定（全枠 ON・shell · Console）で動く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub new_pane: Option<NewPanePrefs>,
 }
 
 /// engine × mode（`tui` = Console / `gui` = Chat）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct PaneSlot {
     pub engine: String,
     pub mode: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct NewPanePrefs {
     /// 全 engine の並び（daemon が末尾補完済み）。空 = 旧 daemon（並べ替えない）。
     #[serde(default)]
@@ -163,7 +147,6 @@ pub struct NewPanePrefs {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct SidebarState {
     pub processes: Vec<RepoPaneState>,
     #[serde(default)]
@@ -188,14 +171,12 @@ pub struct SidebarState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<DeviceSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub engine_usage: Option<crate::usage::UsageSnapshot>,
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub lane_sub_state: std::collections::HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct DeviceSnapshot {
     pub gear_id: String,
     pub name: String,
@@ -309,21 +290,6 @@ mod tests {
             v["activity"]["new_pane"],
             serde_json::json!({ "order": ["shell", "claude"], "hidden": [{ "engine": "codex", "mode": "gui" }], "quick": null }),
             "quick: null（割り当てなし）は省略せず運ぶ"
-        );
-    }
-
-    #[test]
-    fn ts_rs_export_sidebar_state_generates_file() {
-        // ts-rs 12 の `export_all` は Config 必須。`from_env()` で `TS_RS_EXPORT_DIR` を効かせ、自動 export test と出力先を揃える。
-        <SidebarState as TS>::export_all(&ts_rs::Config::from_env())
-            .expect("SidebarState binding export 失敗");
-        let manifest = env!("CARGO_MANIFEST_DIR");
-        let generated =
-            std::path::Path::new(manifest).join("webview/src/generated/SidebarState.ts");
-        assert!(
-            generated.exists(),
-            "SidebarState.ts が生成されていない: {}",
-            generated.display()
         );
     }
 

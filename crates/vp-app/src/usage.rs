@@ -2,21 +2,16 @@
 //! `severity` / `source` は文字列で受ける（daemon が値を増やしても decode で落ちない）。epoch ms は ts-rs で bigint にしない。
 
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
-use ts_rs::TS;
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct UsageSnapshot {
     #[serde(default)]
     pub engines: Vec<EngineUsage>,
     #[serde(default)]
-    #[cfg_attr(test, ts(type = "number"))]
     pub updated_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct EngineUsage {
     pub engine: String,
     #[serde(default)]
@@ -26,7 +21,6 @@ pub struct EngineUsage {
     #[serde(default)]
     pub windows: Vec<UsageWindow>,
     #[serde(default)]
-    #[cfg_attr(test, ts(type = "number | null"))]
     pub fetched_at_ms: Option<u64>,
     #[serde(default)]
     pub source: String,
@@ -35,13 +29,11 @@ pub struct EngineUsage {
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct UsageWindow {
     pub id: String,
     pub label: String,
     pub used_pct: f32,
     #[serde(default)]
-    #[cfg_attr(test, ts(type = "number | null"))]
     pub resets_at_ms: Option<u64>,
     #[serde(default)]
     pub severity: String,

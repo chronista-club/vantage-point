@@ -1,13 +1,12 @@
-//! どの経路でも必ず voice:text か voice:error を 1 つ返すこと。返さないと入力欄が編集不可のまま残る。
+//! Voice push-to-talk state transitions (Wave 1-A native state tracking; Wave 2 binds UI trigger).
 
 use crate::event_proxy::EventLoopProxy;
 
-use super::boot::Boot;
+use super::boot::WindowRuntime;
 use super::state::{ActiveVoice, UiState};
 use crate::events::AppEvent;
-use crate::webview::push_main;
 
-pub(super) fn start(ui: &mut UiState, boot: &Boot, lane: String, session: u32) {
+pub(super) fn start(ui: &mut UiState, lane: String, session: u32) {
     if ui
         .voice
         .as_ref()
@@ -15,14 +14,12 @@ pub(super) fn start(ui: &mut UiState, boot: &Boot, lane: String, session: u32) {
     {
         return;
     }
-    // 別の欄で押された = 前の録音は pointerup の取りこぼし等の残り。捨てて前の欄には中断を返す（断る側に倒すと全部の欄を塞ぎ続ける）。
     if let Some(stale) = ui.voice.take() {
-        push_main::voice_error(
-            &boot.webview,
+        ui.last_voice_result = Some((
             stale.lane,
             stale.session,
-            "録音を中断しました".to_string(),
-        );
+            Err("録音を中断しました".to_string()),
+        ));
     }
     ui.voice = Some(ActiveVoice {
         lane,
@@ -33,7 +30,7 @@ pub(super) fn start(ui: &mut UiState, boot: &Boot, lane: String, session: u32) {
 
 pub(super) fn stop(
     ui: &mut UiState,
-    boot: &Boot,
+    boot: &WindowRuntime,
     proxy: &EventLoopProxy<AppEvent>,
     lane: String,
     session: u32,
@@ -42,12 +39,7 @@ pub(super) fn stop(
         Some(active) if active.lane == lane && active.session == session => active,
         other => {
             ui.voice = other;
-            push_main::voice_error(
-                &boot.webview,
-                lane,
-                session,
-                "録音が始まっていません".to_string(),
-            );
+            ui.last_voice_result = Some((lane, session, Err("録音が始まっていません".to_string())));
             return;
         }
     };
@@ -68,12 +60,32 @@ pub(super) fn stop(
     });
 }
 
-pub(super) fn result(boot: &Boot, lane: String, session: u32, result: Result<String, String>) {
-    match result {
-        Ok(text) => push_main::voice_text(&boot.webview, lane, session, text),
-        Err(message) => {
-            tracing::warn!("voice: {message}");
-            push_main::voice_error(&boot.webview, lane, session, message)
-        }
+pub(super) fn result(ui: &mut UiState, lane: String, session: u32, result: Result<String, String>) {
+    if let Err(ref message) = result {
+        tracing::warn!("voice: {message}");
+    }
+    ui.last_voice_result = Some((lane, session, result));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::persist::Persist;
+    use crate::session_state::SessionState;
+    use crate::settings::Settings;
+
+    #[test]
+    fn result_records_latest_transcription_or_error() {
+        let mut ui = UiState::new(
+            Settings::default(),
+            Persist::from_session(SessionState::default()),
+            false,
+            None,
+        );
+        result(&mut ui, "vp/lane/lead".into(), 1, Ok("テスト発話".into()));
+        assert_eq!(
+            ui.last_voice_result,
+            Some(("vp/lane/lead".into(), 1, Ok("テスト発話".into())))
+        );
     }
 }

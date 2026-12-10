@@ -1,9 +1,9 @@
-use super::{boot::Boot, state::UiState};
+use super::{boot::WindowRuntime, state::UiState};
 use crate::events::AppEvent;
 use crate::generated::sidebar_ipc::{LocalUrlsRequest, LocalUrlsResult};
 use crate::local_urls::Prepared;
 
-pub(super) fn request(ui: &UiState, boot: &Boot, request: LocalUrlsRequest) {
+pub(super) fn request(ui: &mut UiState, boot: &WindowRuntime, request: LocalUrlsRequest) {
     let lane = ui
         .sidebar_state
         .lanes_by_repo
@@ -15,14 +15,11 @@ pub(super) fn request(ui: &UiState, boot: &Boot, request: LocalUrlsRequest) {
         })
         .map(|lane| lane.address.name.clone());
     let Some(lane) = lane else {
-        crate::webview::push_sidebar::local_urls_result(
-            &boot.webview,
-            LocalUrlsResult {
-                req: request.req,
-                payload: serde_json::Value::Null,
-                error: Some("Lane または URL 操作を確認できません".into()),
-            },
-        );
+        ui.last_local_urls = Some(LocalUrlsResult {
+            req: request.req,
+            payload: serde_json::Value::Null,
+            error: Some("Lane または URL 操作を確認できません".into()),
+        });
         return;
     };
     let proxy = boot.proxy.clone();

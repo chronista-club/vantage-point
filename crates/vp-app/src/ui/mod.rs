@@ -1,0 +1,872 @@
+//! Native GPUI root shell (`VpShell`) and modular Wave 2-ready panel views.
+
+pub mod actions_panel;
+pub mod board_pane;
+pub mod devices_panel;
+pub mod editor_host;
+pub mod lanes_panel;
+pub mod lrail;
+pub mod rrail;
+pub mod settings_panel;
+pub mod status_strip;
+pub mod workspace;
+pub mod world_panel;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use creo_ui_gpui::{
+    CreoAppThemeExt, CreoPill, CreoPillSize, CreoPillVariant, CreoSurface, CreoTextarea,
+    SurfaceElevation, SurfacePadding, TextareaSubmitMode, logical_px, to_rgba, tokens,
+};
+use gpui::{
+    App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyBinding, Menu, MenuItem, ParentElement, Render, ScrollHandle, SharedString,
+    Styled, Window, WindowBounds, actions, div,
+};
+
+use crate::app::boot::WindowRuntime;
+use crate::app::midi_target::MidiTarget;
+use crate::app::persist::WindowMetrics;
+use crate::app::state::UiState;
+use crate::app::{DispatchOutcome, dispatch_routed_event, dispatch_window_event, on_window};
+use crate::event_proxy::{RoutedEvent, WindowId};
+use crate::events::AppEvent;
+use crate::session_state::SidebarForm;
+
+static NEXT_CHAT_REQ_ID: AtomicU64 = AtomicU64::new(1);
+
+const DEFAULT_SIDEBAR_WIDTH_PX: f32 = editor_host::DEFAULT_SIDEBAR_WIDTH_PX;
+
+actions!(
+    vp_shell,
+    [Quit, ToggleSidebar, ToggleRrail, ToggleBoard, QuickNewPane]
+);
+
+const SHELL_KEY_CONTEXT: &str = "VpShell";
+#[cfg(any(not(target_os = "macos"), test))]
+const NOT_TERMINAL_PANE_CONTEXT: &str = "!TerminalPane";
+
+/// Register top-level GPUI keyboard shortcuts (`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+Shift+B`, `Cmd+D`) and native macOS menus.
+pub fn bind_shell_keys(cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-[", ToggleSidebar, None),
+        KeyBinding::new("cmd-]", ToggleRrail, None),
+        KeyBinding::new("cmd-shift-b", ToggleBoard, None),
+        KeyBinding::new("cmd-d", QuickNewPane, None),
+    ]);
+    // On Windows/Linux, `Ctrl+D` (EOF), `Ctrl+[` (ESC), `Ctrl+]` (GS), and `Ctrl+Q` (XON)
+    // are vital terminal control sequences, so exclude `TerminalPane` from those shell bindings
+    // while keeping `Ctrl+Shift+D` / `Ctrl+Shift+B` available globally.
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-q", Quit, Some(NOT_TERMINAL_PANE_CONTEXT)),
+        KeyBinding::new("ctrl-[", ToggleSidebar, Some(NOT_TERMINAL_PANE_CONTEXT)),
+        KeyBinding::new("ctrl-]", ToggleRrail, Some(NOT_TERMINAL_PANE_CONTEXT)),
+        KeyBinding::new("ctrl-shift-b", ToggleBoard, None),
+        KeyBinding::new("ctrl-d", QuickNewPane, Some(NOT_TERMINAL_PANE_CONTEXT)),
+        KeyBinding::new("ctrl-shift-d", QuickNewPane, None),
+    ]);
+
+    cx.set_menus(vec![
+        Menu {
+            name: "Vantage Point".into(),
+            items: vec![MenuItem::action("Quit Vantage Point", Quit)],
+            disabled: false,
+        },
+        Menu {
+            name: "View".into(),
+            items: vec![
+                MenuItem::action("Toggle Sidebar", ToggleSidebar),
+                MenuItem::action("Toggle Right Panel", ToggleRrail),
+                MenuItem::action("Toggle Board", ToggleBoard),
+                MenuItem::action("New Quick Session", QuickNewPane),
+            ],
+            disabled: false,
+        },
+    ]);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NavSection {
+    #[default]
+    Lanes,
+    World,
+    Actions,
+    Devices,
+    Settings,
+}
+
+pub struct VpShell {
+    pub(crate) runtime: WindowRuntime,
+    pub(crate) ui: UiState,
+    midi_target: MidiTarget<WindowId>,
+    pub(crate) active_section: NavSection,
+    pub(crate) sidebar_open: bool,
+    pub(crate) lanes_scroll: ScrollHandle,
+    pub(crate) chat_scroll: ScrollHandle,
+    pub(crate) chat_input: Entity<CreoTextarea>,
+    pub(crate) chat_ui: crate::chat::view::ChatUiState,
+    pub(crate) terminal_views:
+        HashMap<(String, u32), Entity<crate::terminal::view::TerminalSessionView>>,
+    pub(crate) board_ui: board_pane::BoardUiState,
+    pub(crate) rrail_ui: rrail::RrailUiState,
+    pub(crate) editor_host: Entity<creo_ui_gpui::CreoEditorHost>,
+    pub(crate) lanes_panel: lanes_panel::LanesPanelState,
+    pub(crate) actions_panel: actions_panel::ActionsPanelState,
+    pub(crate) devices_panel: devices_panel::DevicesPanelState,
+    pub(crate) settings_panel: settings_panel::SettingsPanelState,
+    focus_handle: FocusHandle,
+}
+
+impl VpShell {
+    pub(crate) fn new(
+        runtime: WindowRuntime,
+        ui: UiState,
+        event_rx: async_channel::Receiver<RoutedEvent<AppEvent>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut midi_target = MidiTarget::new();
+        midi_target.focus(runtime.window_id);
+
+        let sidebar_open = ui
+            .persist
+            .session
+            .shell_layout()
+            .is_none_or(|layout| layout.sidebar_form != SidebarForm::Slim);
+
+        let right_open = ui
+            .persist
+            .session
+            .shell_layout()
+            .is_some_and(|layout| layout.right_sidebar_open);
+
+        let weak = cx.weak_entity();
+        let chat_input = cx.new(|cx| {
+            CreoTextarea::new(
+                "アクティブ Lane へメッセージを送信（Enter 送信 / Shift+Enter 改行）…",
+                cx,
+            )
+            .with_submit_mode(TextareaSubmitMode::EnterSubmits)
+            .with_rows(2, Some(6))
+            .on_submit(move |text, window, cx| {
+                let prompt = text.to_string();
+                let weak = weak.clone();
+                // Defer past `CreoTextarea::emit_submit`'s exclusive entity lease so
+                // `submit_chat_prompt` can safely clear the textarea without re-entrant panic.
+                window.defer(cx, move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.submit_chat_prompt(prompt, window, cx);
+                    });
+                });
+            })
+        });
+
+        let mut last_send_gate = (true, false);
+        cx.observe(&chat_input, move |_shell, textarea, cx| {
+            let ta = textarea.read(cx);
+            let next_gate = (ta.text().trim().is_empty(), ta.is_composing());
+            if next_gate != last_send_gate {
+                last_send_gate = next_gate;
+                cx.notify();
+            }
+        })
+        .detach();
+
+        let initial_sidebar_width = ui
+            .persist
+            .session
+            .shell_layout()
+            .map_or(DEFAULT_SIDEBAR_WIDTH_PX, |l| l.sidebar_width as f32);
+        let editor_host = editor_host::init_vp_editor_host(initial_sidebar_width, cx);
+        cx.observe(&editor_host, |_, _, cx| cx.notify()).detach();
+        let lanes_panel = lanes_panel::LanesPanelState::new(cx);
+        let actions_panel = actions_panel::ActionsPanelState::new(cx);
+        cx.observe(&actions_panel.capture_input, |_, _, cx| cx.notify())
+            .detach();
+        let settings_panel = settings_panel::SettingsPanelState::new(cx);
+
+        let focus_handle = cx.focus_handle();
+
+        // Persist logical window bounds (throttled inside `Persist`) on resize / move.
+        cx.observe_window_bounds(window, |shell, window, _cx| {
+            let metrics = capture_window_metrics(window);
+            on_window::bounds_changed(&mut shell.ui, metrics);
+        })
+        .detach();
+
+        // Sync OS window focus state for daemon active-lane & MIDI target ownership.
+        cx.observe_window_activation(window, |shell, window, _cx| {
+            let active = window.is_window_active();
+            if active {
+                shell.midi_target.focus(shell.runtime.window_id);
+            }
+            on_window::focused(&mut shell.ui, &shell.runtime, active);
+        })
+        .detach();
+
+        // Save geometry + open=false and tear down any lazy child WebView when user closes the window.
+        let close_weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let metrics = capture_window_metrics(window);
+            let _ = close_weak.update(cx, |shell, _cx| {
+                shell.board_ui.teardown();
+                shell.midi_target.close(shell.runtime.window_id);
+                on_window::close_requested(&mut shell.ui, &shell.runtime, metrics);
+            });
+            true
+        });
+
+        // 0ms reactive event consumer: directly awaits `async_channel::Receiver` with zero polling.
+        cx.spawn(async move |this, cx| {
+            while let Ok(first) = event_rx.recv().await {
+                let mut batch = vec![first];
+                while let Ok(next) = event_rx.try_recv() {
+                    batch.push(next);
+                }
+                let keep_going = this
+                    .update(cx, |shell, cx| {
+                        shell.handle_event_batch(batch, cx);
+                    })
+                    .is_ok();
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let board_ui = board_pane::BoardUiState::new(runtime.rt_handle.clone());
+
+        Self {
+            runtime,
+            ui,
+            midi_target,
+            active_section: NavSection::Lanes,
+            sidebar_open,
+            lanes_scroll: ScrollHandle::new(),
+            chat_scroll: ScrollHandle::new(),
+            chat_input,
+            chat_ui: crate::chat::view::ChatUiState::default(),
+            terminal_views: HashMap::new(),
+            board_ui,
+            rrail_ui: rrail::RrailUiState::new(right_open),
+            editor_host,
+            lanes_panel,
+            actions_panel,
+            devices_panel: devices_panel::DevicesPanelState::default(),
+            settings_panel,
+            focus_handle,
+        }
+    }
+
+    fn handle_event_batch(&mut self, batch: Vec<RoutedEvent<AppEvent>>, cx: &mut Context<Self>) {
+        let mut should_quit = false;
+        let mut follow_up_ipc: Vec<String> = Vec::new();
+        let mut wire_unread_updates: Vec<(String, usize)> = Vec::new();
+        let mut saw_settings_fetched = false;
+        let mut saw_activity_update = false;
+        let mut saw_gears_event = false;
+        let mut touched_terminals: Vec<(String, u32)> = Vec::new();
+        for routed in batch {
+            match &routed.event {
+                AppEvent::TerminalOutput { lane, session, .. } => {
+                    let key = (lane.clone(), *session);
+                    if !touched_terminals.contains(&key) {
+                        touched_terminals.push(key);
+                    }
+                }
+                AppEvent::MidiUseResult { payload } => {
+                    self.devices_panel.on_midi_use_result(payload);
+                }
+                AppEvent::CanvasMessage { message, .. } => {
+                    if message.get("type").and_then(|v| v.as_str()) == Some("board_updated") {
+                        self.board_ui.selected_item_by_lane.clear();
+                    }
+                }
+                AppEvent::BoardReadResult { .. } => {
+                    self.board_ui.selected_item_by_lane.clear();
+                }
+                AppEvent::DeviceEvent { payload } => {
+                    if payload.get("kind").and_then(|v| v.as_str()) == Some("gears") {
+                        saw_gears_event = true;
+                    }
+                }
+                AppEvent::WireHistoryResult { address, payload } => {
+                    if let Some(unread) = self.lanes_panel.on_wire_history_result(address, payload)
+                    {
+                        wire_unread_updates.push((address.clone(), unread));
+                    }
+                }
+                AppEvent::LocalUrlsResult(result) => {
+                    follow_up_ipc.extend(self.lanes_panel.on_local_urls_result(result));
+                }
+                AppEvent::SubCreateResult {
+                    repo_path, error, ..
+                } => {
+                    self.lanes_panel
+                        .on_sub_create_result(repo_path, error.as_deref(), None, cx);
+                }
+                AppEvent::UpdateCheckResult(_) => {
+                    self.settings_panel.on_update_check_result();
+                }
+                AppEvent::SettingsDaemonFetched { .. } => {
+                    saw_settings_fetched = true;
+                }
+                AppEvent::ActivityUpdate { .. } => {
+                    saw_activity_update = true;
+                }
+                _ => {}
+            }
+            if dispatch_routed_event(routed, &mut self.ui, &self.runtime, &mut self.midi_target)
+                == DispatchOutcome::Quit
+            {
+                should_quit = true;
+            }
+        }
+        for (addr, unread) in wire_unread_updates {
+            self.ui.wire_unread_counts.insert(addr, unread);
+        }
+        if saw_settings_fetched {
+            let confirmed =
+                crate::app::on_sidebar::confirmed_daemon_seq(self.ui.last_daemon_settings.as_ref());
+            self.settings_panel.on_daemon_settings_fetched(confirmed);
+        }
+        if saw_activity_update {
+            self.actions_panel.sync_from_daemon(
+                &self.ui.sidebar_state.activity.actions_scope,
+                self.ui.sidebar_state.activity.actions_rev,
+                &self.ui.sidebar_state.activity.actions,
+            );
+        }
+        for ipc_msg in follow_up_ipc {
+            self.send_sidebar_ipc(&ipc_msg);
+            if let Some(res) = self.ui.last_local_urls.clone() {
+                let _ = self.lanes_panel.on_local_urls_result(&res);
+            }
+        }
+        if should_quit {
+            self.board_ui.teardown();
+            self.ui.persist.save();
+            cx.quit();
+            return;
+        }
+        // Drain OSC 52 clipboard writes queued by live terminal output.
+        for clip_text in self.ui.pending_clipboard_writes.drain(..) {
+            cx.write_to_clipboard(ClipboardItem::new_string(clip_text));
+        }
+        // Prune GPUI terminal entities whose underlying emulator was removed or replaced.
+        self.terminal_views.retain(|k, view| {
+            self.ui
+                .terminal_emulators
+                .get(k)
+                .is_some_and(|emu| view.read(cx).shares_emulator(emu))
+        });
+        for key in touched_terminals {
+            if let Some(view) = self.terminal_views.get(&key) {
+                view.update(cx, |_, cx| cx.notify());
+            }
+        }
+        self.flush_pending_followups();
+        self.sync_rrail_subscriptions();
+        self.ensure_active_board_loaded();
+        if saw_gears_event
+            && self.active_section == NavSection::Devices
+            && !self.devices_panel.pending_request
+        {
+            self.refresh_midi_devices(cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_section(&mut self, section: NavSection, cx: &mut Context<Self>) {
+        let prev = self.active_section;
+        self.active_section = section;
+        self.ui.viewing_lanes_section = section == NavSection::Lanes;
+        if section != NavSection::Lanes {
+            self.board_ui.hide_webview();
+        }
+        self.lanes_panel.clear_confirmations();
+        self.settings_panel.confirm_daemon_restart = false;
+        if section == NavSection::Devices && prev != NavSection::Devices {
+            self.remember_active_lane_for_devices();
+            self.send_sidebar_ipc(r#"{"t":"devices:select"}"#);
+            self.refresh_midi_devices(cx);
+        } else if prev == NavSection::Devices && section != NavSection::Devices {
+            self.devices_panel.pending_takeover = None;
+            self.send_sidebar_ipc(r#"{"t":"devices:close"}"#);
+            if section == NavSection::Lanes
+                && self.ui.sidebar_state.active_lane_address.is_none()
+                && let Some(last) = self.devices_panel.last_active_lane.clone()
+            {
+                let exists = self
+                    .ui
+                    .sidebar_state
+                    .lanes_by_repo
+                    .get(&last.path)
+                    .is_some_and(|lanes| lanes.iter().any(|l| l.address.key() == last.address));
+                if exists {
+                    let msg = serde_json::json!({
+                        "t": "lane:select",
+                        "path": last.path,
+                        "address": last.address,
+                    })
+                    .to_string();
+                    self.send_sidebar_ipc(&msg);
+                    self.sync_rrail_subscriptions();
+                }
+            }
+        }
+        if section == NavSection::Lanes && self.board_ui.open {
+            if let Some(addr) = self.ui.sidebar_state.active_lane_address.clone() {
+                self.ui.sidebar_state.canvas_unread.remove(&addr);
+            }
+            self.ensure_active_board_loaded();
+        }
+        if section == NavSection::Settings && prev != NavSection::Settings {
+            self.send_sidebar_ipc(r#"{"t":"settings:fetch"}"#);
+        }
+        if !self.sidebar_open {
+            self.sidebar_open = true;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        let width = self
+            .ui
+            .persist
+            .session
+            .shell_layout()
+            .map_or(f64::from(DEFAULT_SIDEBAR_WIDTH_PX), |l| l.sidebar_width);
+        let right_open = self
+            .ui
+            .persist
+            .session
+            .shell_layout()
+            .is_some_and(|l| l.right_sidebar_open);
+        let right_pct = self
+            .ui
+            .persist
+            .session
+            .shell_layout()
+            .and_then(|l| l.right_sidebar_pct);
+        dispatch_window_event(
+            AppEvent::ShellLayout {
+                sidebar_width: width,
+                sidebar_form: if self.sidebar_open {
+                    "full".into()
+                } else {
+                    "slim".into()
+                },
+                right_sidebar_open: right_open,
+                right_sidebar_pct: right_pct,
+            },
+            &mut self.ui,
+            &self.runtime,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_repo(
+        &mut self,
+        repo_path: String,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !expanded {
+            self.lanes_panel.clear_confirmations();
+        }
+        let msg = serde_json::json!({
+            "t": "process:toggle",
+            "path": repo_path,
+            "expanded": expanded,
+        })
+        .to_string();
+        self.send_sidebar_ipc(&msg);
+        self.sync_rrail_subscriptions();
+        self.ensure_active_board_loaded();
+        cx.notify();
+    }
+
+    pub(crate) fn select_lane(
+        &mut self,
+        repo_path: String,
+        address: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_section = NavSection::Lanes;
+        self.ui.viewing_lanes_section = true;
+        self.board_ui.confirm_clear = false;
+        self.devices_panel.pending_takeover = None;
+        self.devices_panel.last_active_lane = Some(devices_panel::PinLaneTarget {
+            path: repo_path.clone(),
+            address: address.clone(),
+        });
+        let msg = serde_json::json!({
+            "t": "lane:select",
+            "path": repo_path,
+            "address": address,
+        })
+        .to_string();
+        self.send_sidebar_ipc(&msg);
+        self.sync_rrail_subscriptions();
+        self.ensure_active_board_loaded();
+        cx.notify();
+    }
+
+    pub(crate) fn select_session(&mut self, lane: String, session: u32, cx: &mut Context<Self>) {
+        dispatch_window_event(
+            AppEvent::ConversationSessionFocus { lane, session },
+            &mut self.ui,
+            &self.runtime,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn ensure_terminal_view(
+        &mut self,
+        lane: &str,
+        session: u32,
+        font_size_px: f32,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::terminal::view::TerminalSessionView> {
+        let key = (lane.to_string(), session);
+        let emulator = self.ui.ensure_terminal_emulator(lane, session);
+        if let Some(existing) = self.terminal_views.get(&key) {
+            if existing.read(cx).shares_emulator(&emulator) {
+                existing.update(cx, |view, cx| {
+                    if view.set_font_size(font_size_px) {
+                        cx.notify();
+                    }
+                });
+                return existing.clone();
+            }
+            self.terminal_views.remove(&key);
+        }
+        let lane_owned = lane.to_string();
+        let proxy = self.runtime.proxy.clone();
+        let rt_handle = self.runtime.rt_handle.clone();
+        let entity = cx.new(|cx| {
+            let mut view = crate::terminal::view::TerminalSessionView::new(
+                lane_owned, session, emulator, proxy, rt_handle, cx,
+            );
+            view.set_font_size(font_size_px);
+            view
+        });
+        cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+        self.terminal_views.insert(key, entity.clone());
+        entity
+    }
+
+    pub(crate) fn open_lane_in_terminal(&self, cwd: String) {
+        if cwd.trim().is_empty() {
+            return;
+        }
+        self.runtime.rt_handle.spawn_blocking(move || {
+            if let Err(err) = launch_external_terminal(&cwd) {
+                tracing::warn!(cwd = %cwd, error = %err, "failed to launch external terminal");
+            }
+        });
+    }
+
+    pub(crate) fn next_chat_request_id(&self, prefix: &str) -> String {
+        let req_seq = NEXT_CHAT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}-{req_seq}")
+    }
+
+    pub(crate) fn submit_chat_prompt(
+        &mut self,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.submit_chat_prompt_with_attachments(prompt, window, cx);
+    }
+
+    pub(crate) fn request_chat_scroll_to_bottom(&mut self) {
+        self.chat_ui.scroll.request_scroll_to_bottom();
+        self.chat_scroll.scroll_to_bottom();
+    }
+
+    pub(crate) fn scroll_chat_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.request_chat_scroll_to_bottom();
+        cx.notify();
+    }
+
+    pub(crate) fn request_usage_refresh(&self) {
+        self.runtime.request_usage_refresh();
+    }
+
+    pub(crate) fn fetch_daemon_settings(&mut self, cx: &mut Context<Self>) {
+        self.send_sidebar_ipc(r#"{"t":"settings:fetch"}"#);
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_error(&mut self, cx: &mut Context<Self>) {
+        self.ui.last_error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn total_unread_lanes(&self) -> usize {
+        count_unread_lanes(
+            &self.ui.sidebar_state.awaiting_input,
+            &self.ui.sidebar_state.canvas_unread,
+            &self.ui.wire_unread_counts,
+        )
+    }
+
+    pub(crate) fn send_sidebar_ipc(&mut self, json_msg: &str) {
+        dispatch_window_event(
+            AppEvent::SidebarIpc(json_msg.to_string()),
+            &mut self.ui,
+            &self.runtime,
+        );
+    }
+
+    fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        self.board_ui.teardown();
+        let metrics = capture_window_metrics(window);
+        self.ui.persist.save_on_quit(metrics);
+        cx.quit();
+    }
+
+    fn on_toggle_sidebar(
+        &mut self,
+        _: &ToggleSidebar,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_sidebar(cx);
+    }
+
+    fn on_toggle_rrail(&mut self, _: &ToggleRrail, _window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_rrail(cx);
+    }
+
+    fn on_toggle_board(&mut self, _: &ToggleBoard, _window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_board(cx);
+    }
+
+    fn on_quick_new_pane(
+        &mut self,
+        _: &QuickNewPane,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.quick_new_pane(cx);
+    }
+}
+
+impl Focusable for VpShell {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for VpShell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drain_voice_result(window, cx);
+        let theme = cx.creo_theme();
+        self.ui.terminal_palette =
+            crate::terminal::emulator::TerminalPalette::from_creo_theme(&theme);
+        let editor_metrics = editor_host::read_editor_metrics(&self.editor_host, cx);
+        let lrail_width = editor_metrics.lrail_width;
+        let sidebar_width = editor_metrics.sidebar_width;
+
+        let lrail = lrail::render_lrail(self, editor_metrics, cx);
+        let sidebar_panel = match self.active_section {
+            NavSection::Lanes => lanes_panel::render_lanes_panel(self, editor_metrics, cx),
+            NavSection::World => world_panel::render_world_panel(self, cx),
+            NavSection::Actions => actions_panel::render_actions_panel(self, cx),
+            NavSection::Devices => devices_panel::render_devices_panel(self, cx),
+            NavSection::Settings => settings_panel::render_settings_panel(self, window, cx),
+        };
+        let main_area = workspace::render_workspace(self, window, cx);
+        let rrail = rrail::render_rrail(self, cx);
+        let status_strip = status_strip::render_status_strip(self, editor_metrics, cx);
+
+        let mut body_row = div().flex_1().min_h_0().w_full().flex().flex_row().child(
+            div()
+                .w(logical_px(lrail_width))
+                .h_full()
+                .flex_shrink_0()
+                .child(lrail),
+        );
+
+        if self.sidebar_open {
+            body_row = body_row.child(
+                div()
+                    .w(logical_px(sidebar_width))
+                    .h_full()
+                    .flex_shrink_0()
+                    .border_r_1()
+                    .border_color(to_rgba(theme.surface_border_subtle))
+                    .bg(to_rgba(theme.surface_bg_subtle))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(sidebar_panel),
+            );
+        }
+
+        let mut main_col = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(to_rgba(theme.surface_bg_base));
+
+        if let Some(err_msg) = self.ui.last_error.clone() {
+            main_col = main_col.child(
+                CreoSurface::new()
+                    .elevation(SurfaceElevation::Emphasis)
+                    .padding(SurfacePadding::Xs)
+                    .bordered(false)
+                    .map_div(|d| {
+                        d.w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(logical_px(tokens::SPACING_S))
+                    })
+                    .child(
+                        CreoPill::new(SharedString::from(err_msg))
+                            .variant(CreoPillVariant::Error)
+                            .size(CreoPillSize::S),
+                    )
+                    .child(
+                        creo_ui_gpui::CreoButton::new("dismiss-error", "✕")
+                            .variant(creo_ui_gpui::CreoButtonVariant::Ghost)
+                            .size(creo_ui_gpui::CreoButtonSize::S)
+                            .on_click(cx.listener(|shell, _ev, _win, cx| {
+                                shell.dismiss_error(cx);
+                            })),
+                    ),
+            );
+        }
+
+        main_col = main_col.child(main_area);
+        body_row = body_row.child(main_col).child(rrail);
+
+        div()
+            .id("vp-shell-root")
+            .key_context(SHELL_KEY_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_quit))
+            .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_toggle_rrail))
+            .on_action(cx.listener(Self::on_toggle_board))
+            .on_action(cx.listener(Self::on_quick_new_pane))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(to_rgba(theme.surface_bg_base))
+            .text_color(to_rgba(theme.text_primary))
+            .child(body_row)
+            .child(status_strip)
+    }
+}
+
+fn capture_window_metrics(window: &Window) -> WindowMetrics {
+    let wb = window.window_bounds();
+    let (bounds, is_fullscreen) = match wb {
+        WindowBounds::Windowed(b) | WindowBounds::Maximized(b) => (b, false),
+        WindowBounds::Fullscreen(b) => (b, true),
+    };
+    WindowMetrics {
+        width: f64::from(f32::from(bounds.size.width)),
+        height: f64::from(f32::from(bounds.size.height)),
+        x: f64::from(f32::from(bounds.origin.x)),
+        y: f64::from(f32::from(bounds.origin.y)),
+        is_fullscreen,
+        monitor: None,
+    }
+}
+
+fn launch_external_terminal(cwd: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .args(["-a", "Terminal", cwd])
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        std::process::Command::new("cmd")
+            .arg("/K")
+            .current_dir(cwd)
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        std::process::Command::new("x-terminal-emulator")
+            .current_dir(cwd)
+            .spawn()?;
+        Ok(())
+    }
+}
+
+pub(crate) fn count_unread_lanes(
+    awaiting_input: &std::collections::HashMap<String, bool>,
+    canvas_unread: &std::collections::HashMap<String, u32>,
+    wire_unread: &std::collections::HashMap<String, usize>,
+) -> usize {
+    let awaiting = awaiting_input.values().filter(|&&v| v).count();
+    let canvas = canvas_unread.values().filter(|&&c| c > 0).count();
+    let wire = wire_unread.values().filter(|&&c| c > 0).count();
+    awaiting + canvas + wire
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn count_unread_lanes_aggregates_awaiting_canvas_and_wire() {
+        let awaiting = HashMap::from([("vp/lane/a".into(), true), ("vp/lane/b".into(), false)]);
+        let canvas = HashMap::from([("vp/lane/a".into(), 2), ("vp/lane/c".into(), 0)]);
+        let wire = HashMap::from([("vp/lane/d".into(), 3)]);
+        assert_eq!(count_unread_lanes(&awaiting, &canvas, &wire), 3);
+        assert_eq!(
+            count_unread_lanes(&HashMap::new(), &HashMap::new(), &HashMap::new()),
+            0
+        );
+    }
+
+    #[test]
+    fn nav_section_defaults_to_lanes() {
+        assert_eq!(NavSection::default(), NavSection::Lanes);
+    }
+
+    #[test]
+    fn not_terminal_pane_key_context_blocks_shell_ctrl_bindings_inside_terminal() {
+        let pred = gpui::KeyBindingContextPredicate::parse(NOT_TERMINAL_PANE_CONTEXT)
+            .expect("valid !TerminalPane predicate");
+        let shell_ctx = gpui::KeyContext::parse(SHELL_KEY_CONTEXT).expect("VpShell ctx");
+        let term_ctx =
+            gpui::KeyContext::parse(crate::terminal::TERMINAL_PANE_KEY_CONTEXT).expect("term ctx");
+
+        assert!(
+            pred.eval(std::slice::from_ref(&shell_ctx)),
+            "shell bindings must match outside TerminalPane"
+        );
+        assert!(
+            !pred.eval(&[shell_ctx, term_ctx]),
+            "shell Ctrl+D / Ctrl+[ / Ctrl+] bindings must NOT intercept keys inside TerminalPane"
+        );
+    }
+}

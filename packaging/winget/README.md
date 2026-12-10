@@ -1,16 +1,16 @@
 # winget packaging — Chronista.VantagePoint
 
 Homebrew cask（`chronista-club/homebrew-tap`）の **Windows 側カウンターパート**。
-Mac の `.dmg` → cask に対して、Windows は zip（`vp.exe` + `vp-app.exe`）→ winget manifest で配る。
+Mac の `.dmg` → cask に対して、Windows は zip（`vp.exe` + `vp-app.exe` + `vpw.exe`）→ winget manifest で配る。
 
 現状は **Release に manifest を添付し、手元で `winget install --manifest`** する段階（dogfood）。
 公開 `microsoft/winget-pkgs` への提出と Authenticode 署名は後続フェーズ。
 
 ## 同梱物
 
-- `vp.exe`（CLI + 常駐 daemon）と `vp-app.exe`（GUI）を 1 つの zip に入れる。
-- `InstallerType: zip` + `NestedInstallerType: portable` — winget が zip を展開し、両 exe の
-  symlink を Links dir に置いて PATH を通す（`vp` / `vp-app` が即使える）。MSI 不要。
+- `vp.exe`（CLI + 常駐 daemon）、`vp-app.exe`（GUI）、`vpw.exe`（窓なし daemon 起動 host）を 1 つの zip に入れる。
+- `InstallerType: zip` + `NestedInstallerType: portable` — winget が zip を展開し、各 exe の
+  symlink を Links dir に置いて PATH を通す（`vp` / `vp-app` / `vpw` が即使える）。MSI 不要。
   `vp app start` は PATH 上の `vp-app` を見つける（symlink を解決した実体の隣も探す）。
 - **Start Menu shortcut は winget では作られない**（portable の制約）ので、**vp-app が起動のたびに
   自分で用意する**（`vp app install --target <自分> --if-changed` を裏で呼ぶ。AUMID 付きなので
@@ -24,7 +24,7 @@ Mac で Release を publish すると `.github/workflows/release-windows.yml` �
 
 | asset | 用途 |
 |---|---|
-| `vp-x86_64-pc-windows-msvc.exe` / `vp-app-x86_64-pc-windows-msvc.exe` | `vp update` の Windows 経路 |
+| `vp-x86_64-pc-windows-msvc.exe` / `vp-app-x86_64-pc-windows-msvc.exe` / `vpw-x86_64-pc-windows-msvc.exe` | `vp update` の Windows 経路 |
 | `VantagePoint-<ver>-x86_64-pc-windows-msvc.zip` | winget の installer |
 | `Chronista.VantagePoint*.yaml`（3 枚） | winget manifest（`render.ps1` が zip の sha256 から生成） |
 | `SHA256SUMS-x86_64-pc-windows-msvc.txt` | exe / zip の sha256 |

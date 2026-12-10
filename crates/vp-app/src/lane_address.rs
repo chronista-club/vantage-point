@@ -1,12 +1,8 @@
-#[cfg(test)]
-use ts_rs::TS;
-
 pub use vp_paths::ROOT_LANE_NAME;
 
 pub const LANE_SEGMENT: &str = "lane";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
 pub struct LaneAddressWire {
     #[serde(default)]
     pub repo: String,
@@ -38,6 +34,30 @@ impl LaneAddressWire {
         }
         self.key.clone()
     }
+}
+
+// ⚠️ 逆写像は `crates/vantage-point/src/repo/delivery_actor.rs::wire_agent_to_lane_display`。
+// crate を跨ぐ対の関数なので、片方だけ直すと非対称に壊れる。
+
+pub(crate) fn lane_key_to_wire_agent(address: &str) -> Option<String> {
+    // lane address は `<repo>/lane/<name>`（旧形も永続 state に残る）、wire address（`agent@<repo>/<name>`）は
+    // `lane` 分節を持たない別体系なので、最後の分節を lane 名として組み直す。
+    let (repo, rest) = address.split_once('/')?;
+    let name = rest.rsplit('/').next()?;
+    if repo.is_empty() || name.is_empty() {
+        return None;
+    }
+    // ⚠️ 旧世代の予約名（conductor / root / main）も lead とみなす。永続 state に残っており、弾くと wire が無音で届かなくなる。
+    if name == crate::lane_address::ROOT_LANE_NAME
+        || vp_paths::LEGACY_ROOT_LANE_NAMES.contains(&name)
+    {
+        return Some(format!("agent@{repo}"));
+    }
+    // "<unnamed>" は spawning 中の placeholder で実在の wire agent ではない。
+    if name == "<unnamed>" {
+        return None;
+    }
+    Some(format!("agent@{repo}/{name}"))
 }
 
 #[cfg(test)]
@@ -73,30 +93,6 @@ mod tests {
             serde_json::from_str(r#"{"repo":"vp","kind":"sub","name":"foo"}"#).unwrap();
         assert_eq!(p.key(), "vp/foo");
     }
-}
-
-// ⚠️ 逆写像は `crates/vantage-point/src/repo/delivery_actor.rs::wire_agent_to_lane_display`。
-// crate を跨ぐ対の関数なので、片方だけ直すと非対称に壊れる。
-
-pub(crate) fn lane_key_to_wire_agent(address: &str) -> Option<String> {
-    // lane address は `<repo>/lane/<name>`（旧形も永続 state に残る）、wire address（`agent@<repo>/<name>`）は
-    // `lane` 分節を持たない別体系なので、最後の分節を lane 名として組み直す。
-    let (repo, rest) = address.split_once('/')?;
-    let name = rest.rsplit('/').next()?;
-    if repo.is_empty() || name.is_empty() {
-        return None;
-    }
-    // ⚠️ 旧世代の予約名（conductor / root / main）も lead とみなす。永続 state に残っており、弾くと wire が無音で届かなくなる。
-    if name == crate::lane_address::ROOT_LANE_NAME
-        || vp_paths::LEGACY_ROOT_LANE_NAMES.contains(&name)
-    {
-        return Some(format!("agent@{repo}"));
-    }
-    // "<unnamed>" は spawning 中の placeholder で実在の wire agent ではない。
-    if name == "<unnamed>" {
-        return None;
-    }
-    Some(format!("agent@{repo}/{name}"))
 }
 
 #[cfg(test)]

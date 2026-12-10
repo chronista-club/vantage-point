@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Vantage Point native app — Rust-native window/tray/menu over daemon"
+description = "Vantage Point native app — GPUI + creo-ui-gpui native GUI over daemon"
 
 [[bin]]
 name = "vp-app"
@@ -18,17 +18,20 @@ path = "src/lib.rs"
 vp-local-urls = { path = "../vp-local-urls" }
 # Async runtime
 tokio = { workspace = true }
+async-channel = "2"
 
 # Path / zone 解決 (XDG SSOT、 vantage-point と共有)。 旧 src/paths.rs の複製を
 # 一本化 (Stage 3)。 重量 crate (vantage-point) に依存せず軽量 crate のみ引く。
 vp-paths = { path = "../vp-paths" }
 
-# Native window + WebView (crossplat: macOS/Windows/Linux)
-# Phase 5-C (2026-04-28): wry 0.54 → 0.55 (custom protocol + WKWebView origin handling 改善期待)、tao 0.34 → 0.35
-# 2026-09-02: wry 0.56 / tao 0.37。macOS backend は event_loop / app_state が byte 同一、custom protocol の
-# origin (`vp-asset://<path>`) も不変。wry の transparent / fullscreen feature 削除は未使用で不発
-wry = { version = "0.56", features = ["devtools"] }
-tao = "0.37"
+# Native GPU GUI (公式 gpui 0.3.0 Apache-2.0 + creo-ui-gpui)
+gpui = { version = "0.3.0", default-features = false }
+gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
+creo-ui = { git = "https://github.com/chronista-club/creo-ui.git", rev = "257a204e4ac3800020502c5cde233893f48ae8b2" }
+creo-ui-gpui = { git = "https://github.com/chronista-club/creo-ui.git", rev = "257a204e4ac3800020502c5cde233893f48ae8b2" }
+
+# Board ペイン専用: 任意の HTML / SVG / Mermaid を描画する遅延子 WebView (`build_as_child`)
+wry = "0.56"
 
 # Menu + tray (crossplat)
 muda = "0.19"
@@ -59,9 +62,6 @@ unison = { workspace = true }
 # 直接依存させる。vp-cli / vantage-point と同じく aws-lc-rs provider を使う。
 rustls = { version = "0.23", features = ["aws-lc-rs"] }
 
-# Terminal clipboard (native OS clipboard fallback for WebView2)
-arboard = "3"
-
 # Settings 永続化 (VP-100 follow-up: 開発者モード等)
 toml = "1.1"
 dirs = "6"
@@ -83,14 +83,16 @@ rfd = "0.17"
 # .git/exclude をデフォルト除外、 target / node_modules 等は post-filter で潰す。
 ignore = "0.4"
 
-# console (xterm) の URL を OS default browser で開く。 WebLinksAddon の cmd/ctrl+click
-# → `open-url` IPC → terminal::handle_ipc_message で webbrowser::open。 webview 内遷移
-# (window.open) を避けるための native open 経路。 vantage-point auth.rs と同じ crate に揃える。
+# URL を OS default browser で開く。 vantage-point auth.rs と同じ crate に揃える。
 webbrowser = "1"
 
 # assets/icon.png を runtime に RGBA へ decode する (tray icon / window icon が生 RGBA を要求)。
 # png decode しかしないので default-features を切って軽量に保つ。
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+# Wave 4: 組み込みネイティブ GPUI PTY Console (Apache-2.0 clean-room; GPL 混入禁止)。
+alacritty_terminal = "0.26"
+base64 = "0.22"
 
 # Phase 5-D fix: daemon_launcher で setsid(2) を呼ぶため (Unix で daemon を真の daemon 化、
 #  vp-app 死亡時に SIGHUP 巻き添えで daemon も死ぬ問題の修正)。
@@ -101,17 +103,11 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 libc = "0.2"
 
 # runtime dock icon (NSApplication.setApplicationIconImage) — bare binary (`vp app start`) でも
-# portal favicon を dock に当てる。 版は tao 0.35 が使う objc2 stack に合わせる (重複回避)。
+# portal favicon を dock に当てる。
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-# NSBitmapImageRep = ink（対話面, doc 52 §3）の NSImage → PNG 変換。版は上記 objc2 0.6 stack に合わせる。
-objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSImage", "NSResponder", "NSBitmapImageRep"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSImage"] }
 objc2-foundation = { version = "0.3", features = ["NSData"] }
-# ink snapshot: WKWebView.takeSnapshot(rect) で board pane を PNG 化（webview/ink_snapshot.rs）。
-# block2 = completion handler / objc2-core-foundation = CGRect / objc2-app-kit = NSImage 返り値。
-objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKSnapshotConfiguration", "block2", "objc2-core-foundation", "objc2-app-kit"] }
-objc2-core-foundation = { version = "0.3", features = ["CFCGTypes"] }
-block2 = "0.6"
 # 音声入力（push-to-talk、src/voice/）: cpal = マイク録音（CoreAudio）/ whisper-rs = whisper.cpp を
 # vp-app の中で動かす（外部コマンドに頼らない）。metal = Apple Silicon の GPU で推論。
 # macOS 限定: whisper-rs は build 時に C++ + libclang（bindgen）を要し、Windows CI を巻き込まないため。
@@ -121,15 +117,9 @@ whisper-rs = { version = "0.16", features = ["metal", "tracing_backend"] }
 [dev-dependencies]
 tempfile = "3"
 
-# v1.0 柱 2 PR-1: Rust → TS 型生成 (sidebar SolidJS bundle 用)。
-# dev-dependency に置き、 `#[cfg_attr(test, derive(TS), ...)]` で test build 時のみ
-# `TS` derive を効かせる。 binding 出力は `cargo test -p vp-app` の export test 経由。
-# `serde-compat` で `#[serde(...)]` attribute (rename_all / alias / default) を尊重する。
-ts-rs = { version = "12", features = ["serde-compat"] }  # 12 で export_all() に Config 必須化 → pane.rs の export test は Config::from_env() で TS_RS_EXPORT_DIR を効かせる (2026-09-02)
-
 # VP-208 Phase A: sidebar IPC を KDL protocol schema (schema/vp-sidebar.kdl) を
-# SSOT に Rust enum + TS union 生成。 package 名 `club-kdl-codegen` / lib 名 `kdl_codegen`。
-# 生成は `cargo test -p vp-app --test sidebar_ipc_codegen` 経由 (ts-rs と同じ慣習)。
+# SSOT に Rust enum 生成。 package 名 `club-kdl-codegen` / lib 名 `kdl_codegen`。
+# 生成は `cargo test -p vp-app --test sidebar_ipc_codegen` 経由。
 club-kdl-codegen = "0.17"
 
 # AppUserModelID (taskbar identity) の設定に使う。 版は vantage-point と揃える (0.62)。

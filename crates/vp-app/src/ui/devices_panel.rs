@@ -1,0 +1,1582 @@
+//! Devices sidebar panel (GPUI Wave 3 full implementation):
+//! - Connected MIDI / LNX Gear cards with presence dot, owner/revision/phase, `.glb`/`.json` manifest
+//!   verification, Lease ON/OFF `CreoSwitch` + explicit Takeover confirmation, and Luau script status
+//! - MIDI Lane Pins (#1..#8) backed by `midi-pins.json` (`midi:navigation` IPC) with assign/jump/unpin
+//! - Live connected MIDI ports and hardware control / Luau script feedback indicator
+
+use std::collections::{BTreeMap, HashSet};
+
+use creo_ui_gpui::{
+    CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoColorSwatch, CreoIcon,
+    CreoIconName, CreoIconSize, CreoListGap, CreoPill, CreoPillShape, CreoPillSize,
+    CreoPillVariant, CreoScrollList, CreoSurface, CreoSwitch, CreoSwitchSize, CreoTheme,
+    PresenceDot, PresenceState, SurfaceElevation, SurfacePadding, logical_px, to_rgba, tokens,
+};
+use gpui::{
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, div,
+};
+use serde_json::Value;
+
+use super::VpShell;
+use super::board_pane::rgb_to_css;
+use crate::pane::DeviceSnapshot;
+
+pub const PIN_SLOT_COUNT: usize = 8;
+pub const DEFAULT_DIM_GAIN: f64 = 0.25;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MidiScriptSummary {
+    pub gear_id: String,
+    pub path: String,
+    pub source: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MidiGearEntry {
+    pub gear_id: String,
+    pub profile_id: String,
+    pub name: String,
+    pub present: bool,
+    pub phase: String,
+    pub client_id: Option<String>,
+    pub revision: u64,
+    pub lease_session_id: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MidiUseView {
+    pub legacy_master_off: bool,
+    pub connected: bool,
+    pub error: Option<String>,
+    pub request_error: Option<String>,
+    pub session_id: Option<String>,
+    pub sequence: u64,
+    pub gears: Vec<MidiGearEntry>,
+    pub supported_gears: Vec<String>,
+    pub scripts: Vec<MidiScriptSummary>,
+    pub scripts_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakeoverPrompt {
+    pub gear_id: String,
+    pub name: String,
+    pub owner: String,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GearAssetPresence {
+    pub has_glb: bool,
+    pub has_json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinLaneTarget {
+    pub path: String,
+    pub address: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PinSettings {
+    pub slots: Vec<Option<PinLaneTarget>>,
+    pub colors: Vec<String>,
+    pub dim_gain: f64,
+}
+
+pub(crate) struct DevicesPanelState {
+    pub(crate) scroll: ScrollHandle,
+    pub(crate) pending_takeover: Option<TakeoverPrompt>,
+    pub(crate) pending_request: bool,
+    pub(crate) last_notice: Option<String>,
+    pub(crate) last_active_lane: Option<PinLaneTarget>,
+    pub(crate) gear_assets: BTreeMap<String, GearAssetPresence>,
+}
+
+impl Default for DevicesPanelState {
+    fn default() -> Self {
+        Self {
+            scroll: ScrollHandle::new(),
+            pending_takeover: None,
+            pending_request: false,
+            last_notice: None,
+            last_active_lane: None,
+            gear_assets: BTreeMap::new(),
+        }
+    }
+}
+
+impl DevicesPanelState {
+    pub(crate) fn refresh_gear_manifest(&mut self) {
+        self.gear_assets = load_gear_manifest_from_disk();
+    }
+
+    pub(crate) fn on_midi_use_result(&mut self, payload: &Value) {
+        self.pending_request = false;
+        if let Some(err) = payload.get("request_error").and_then(Value::as_str) {
+            self.last_notice = Some(format!("エラー: {err}"));
+        } else if let Some(err) = payload.get("error").and_then(Value::as_str) {
+            self.last_notice = Some(format!("MIDI サービス: {err}"));
+        } else {
+            self.last_notice = None;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure Parsers, Predicates & Pin Normalization
+// ---------------------------------------------------------------------------
+
+pub(crate) fn device_presence(dev: &DeviceSnapshot) -> PresenceState {
+    if dev.held {
+        PresenceState::Online
+    } else if dev.present {
+        PresenceState::Grace
+    } else {
+        PresenceState::Offline
+    }
+}
+
+#[must_use]
+pub fn gear_presence(gear: &MidiGearEntry, session_id: Option<&str>) -> PresenceState {
+    let held_by_vp = gear.phase == "active"
+        && session_id.is_some()
+        && gear.lease_session_id.as_deref() == session_id;
+    if held_by_vp {
+        PresenceState::Online
+    } else if gear.present {
+        PresenceState::Grace
+    } else {
+        PresenceState::Offline
+    }
+}
+
+#[must_use]
+pub fn parse_midi_use_status(value: &Value) -> MidiUseView {
+    let legacy_master_off = value
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .is_some_and(|enabled| !enabled);
+    let connected = value
+        .get("connected")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let error = value
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let request_error = value
+        .get("request_error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let snapshot = value.get("snapshot").and_then(Value::as_object);
+    let sequence = snapshot
+        .and_then(|s| s.get("sequence"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let session_id = snapshot
+        .and_then(|s| s.get("session_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let gears = snapshot
+        .and_then(|s| s.get("gears"))
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(parse_gear_entry).collect())
+        .unwrap_or_default();
+
+    let supported_gears = value
+        .get("supported_gears")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let scripts = value
+        .get("scripts")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|raw| {
+                    let gear_id = raw.get("gear_id").and_then(Value::as_str)?.to_string();
+                    let path = raw
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let source = raw
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .unwrap_or("builtin")
+                        .to_string();
+                    let error = raw
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    Some(MidiScriptSummary {
+                        gear_id,
+                        path,
+                        source,
+                        error,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let scripts_dir = value
+        .get("scripts_dir")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    MidiUseView {
+        legacy_master_off,
+        connected,
+        error,
+        request_error,
+        session_id,
+        sequence,
+        gears,
+        supported_gears,
+        scripts,
+        scripts_dir,
+    }
+}
+
+fn parse_gear_entry(raw: &Value) -> Option<MidiGearEntry> {
+    // Support both flat (`{gear_id, profile_id, ...}`) and nested `lnx_client` (`{state: {...}, assignment: {...}}`) shapes.
+    let state = raw.get("state").unwrap_or(raw);
+    let gear_id = state
+        .get("gear_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let profile_id = state
+        .get("profile_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let name = state
+        .get("name")
+        .or_else(|| raw.get("name"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&gear_id)
+        .to_string();
+    let present = state
+        .get("present")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let phase = state
+        .get("phase")
+        .and_then(Value::as_str)
+        .unwrap_or("idle")
+        .to_ascii_lowercase();
+    let assignment = raw.get("assignment").or_else(|| state.get("assignment"));
+    let client_id = assignment
+        .and_then(|a| a.get("client_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let revision = assignment
+        .and_then(|a| a.get("revision"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let lease_session_id = state
+        .get("lease")
+        .or_else(|| raw.get("lease"))
+        .and_then(|l| l.get("session_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let error = state
+        .get("error")
+        .or_else(|| raw.get("error"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(MidiGearEntry {
+        gear_id,
+        profile_id,
+        name,
+        present,
+        phase,
+        client_id,
+        revision,
+        lease_session_id,
+        error,
+    })
+}
+
+#[must_use]
+pub fn is_gear_supported(gear: &MidiGearEntry, supported: &[String]) -> bool {
+    if supported.is_empty() {
+        return true;
+    }
+    supported
+        .iter()
+        .any(|id| id == &gear.gear_id || (!gear.profile_id.is_empty() && id == &gear.profile_id))
+}
+
+#[must_use]
+pub fn needs_takeover_confirmation(gear: &MidiGearEntry, next_enabled: bool) -> bool {
+    next_enabled
+        && gear
+            .client_id
+            .as_deref()
+            .is_some_and(|owner| !owner.is_empty() && owner != "vp")
+}
+
+#[must_use]
+pub fn build_midi_use_set_payload(
+    gear_id: &str,
+    enabled: bool,
+    expected_revision: u64,
+    takeover: bool,
+) -> Value {
+    serde_json::json!({
+        "set": {
+            "gear_id": gear_id,
+            "enabled": enabled,
+            "expected_revision": expected_revision,
+            "takeover": takeover,
+        }
+    })
+}
+
+#[must_use]
+pub fn gear_status_label(gear: &MidiGearEntry, view: &MidiUseView) -> String {
+    if let Some(err) = gear.error.as_deref() {
+        return format!("接続エラー: {err}");
+    }
+    if !view.connected {
+        return "状態未確認（サービス未接続）".to_string();
+    }
+    if view.legacy_master_off {
+        return "旧 daemon の MIDI 停止中".to_string();
+    }
+    if gear.phase == "releasing" {
+        return "切り替え中…".to_string();
+    }
+    if !gear.present {
+        return if gear.client_id.as_deref() == Some("vp") {
+            "使用 ON・未接続（接続すると再開）".to_string()
+        } else {
+            "未接続".to_string()
+        };
+    }
+    if !is_gear_supported(gear, &view.supported_gears) {
+        return "VP の操作割り当て未対応".to_string();
+    }
+    if gear.phase == "active"
+        && view.session_id.is_some()
+        && gear.lease_session_id == view.session_id
+    {
+        return "VP で使用中".to_string();
+    }
+    match gear.client_id.as_deref() {
+        Some(owner) if !owner.is_empty() => format!("{owner} に割り当て済み"),
+        _ => "使用 OFF".to_string(),
+    }
+}
+
+#[must_use]
+pub fn parse_gear_manifest(bytes: &[u8]) -> BTreeMap<String, GearAssetPresence> {
+    let mut out = BTreeMap::new();
+    let Ok(manifest) = serde_json::from_slice::<Value>(bytes) else {
+        return out;
+    };
+    if manifest.get("schema").and_then(Value::as_u64) != Some(1) {
+        return out;
+    }
+    let Some(gear_map) = manifest.get("gear").and_then(Value::as_object) else {
+        return out;
+    };
+    for (id, entry) in gear_map {
+        let has_glb = entry.get("glb").is_some_and(Value::is_object);
+        let has_json = entry.get("json").is_some_and(Value::is_object);
+        out.insert(id.clone(), GearAssetPresence { has_glb, has_json });
+    }
+    out
+}
+
+fn load_gear_manifest_from_disk() -> BTreeMap<String, GearAssetPresence> {
+    let Some(root) = crate::gear::gear_root() else {
+        return BTreeMap::new();
+    };
+    let Some((bytes, _ct)) = crate::gear::read_asset(&root, "manifest.json") else {
+        return BTreeMap::new();
+    };
+    parse_gear_manifest(&bytes)
+}
+
+#[must_use]
+pub fn default_pin_colors(theme: &CreoTheme) -> Vec<String> {
+    let slots = [
+        theme.brand_primary,
+        theme.semantic_info,
+        theme.brand_secondary,
+        theme.semantic_warning,
+        theme.semantic_success,
+        theme.semantic_error,
+        theme.brand_primary_hover,
+        theme.brand_secondary_hover,
+    ];
+    slots.into_iter().map(rgb_to_css).collect()
+}
+
+fn is_valid_hex_color(s: &str) -> bool {
+    s.len() == 7 && s.starts_with('#') && s.bytes().skip(1).all(|b| b.is_ascii_hexdigit())
+}
+
+#[must_use]
+pub fn restore_pin_settings(value: &Value, theme: &CreoTheme) -> PinSettings {
+    let fallback_colors = default_pin_colors(theme);
+    let default = || PinSettings {
+        slots: vec![None; PIN_SLOT_COUNT],
+        colors: fallback_colors.clone(),
+        dim_gain: DEFAULT_DIM_GAIN,
+    };
+    let Some(obj) = value.as_object() else {
+        return default();
+    };
+    let Some(raw_slots) = obj.get("slots").and_then(Value::as_array) else {
+        return default();
+    };
+    let Some(raw_colors) = obj.get("colors").and_then(Value::as_array) else {
+        return default();
+    };
+    if raw_slots.len() != raw_colors.len()
+        || (raw_slots.len() != 4 && raw_slots.len() != PIN_SLOT_COUNT)
+    {
+        return default();
+    }
+    let mut colors = fallback_colors.clone();
+    for (i, c) in raw_colors.iter().enumerate() {
+        let Some(hex) = c.as_str().filter(|s| is_valid_hex_color(s)) else {
+            return default();
+        };
+        colors[i] = hex.to_string();
+    }
+    let mut slots = vec![None; PIN_SLOT_COUNT];
+    for (i, entry) in raw_slots.iter().enumerate() {
+        if entry.is_null() {
+            continue;
+        }
+        let Some(path) = entry
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return default();
+        };
+        let Some(address) = entry
+            .get("address")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return default();
+        };
+        slots[i] = Some(PinLaneTarget {
+            path: path.to_string(),
+            address: address.to_string(),
+        });
+    }
+    let dim_gain = obj
+        .get("dimGain")
+        .and_then(Value::as_f64)
+        .filter(|g| g.is_finite() && (0.0..=1.0).contains(g))
+        .unwrap_or(DEFAULT_DIM_GAIN);
+
+    PinSettings {
+        slots,
+        colors,
+        dim_gain,
+    }
+}
+
+#[must_use]
+pub fn assign_pin_slot(
+    settings: &PinSettings,
+    slot: usize,
+    target: Option<PinLaneTarget>,
+) -> PinSettings {
+    if slot >= PIN_SLOT_COUNT {
+        return settings.clone();
+    }
+    let mut next = settings.clone();
+    for (i, existing) in next.slots.iter_mut().enumerate() {
+        if i == slot {
+            *existing = target.clone();
+        } else if let (Some(new_t), Some(cur_t)) = (target.as_ref(), existing.as_ref())
+            && cur_t.address == new_t.address
+        {
+            *existing = None;
+        }
+    }
+    next
+}
+
+#[must_use]
+pub fn pin_settings_to_json(settings: &PinSettings) -> Value {
+    let slots: Vec<Value> = settings
+        .slots
+        .iter()
+        .map(|slot| match slot {
+            Some(target) => serde_json::json!({
+                "path": target.path,
+                "address": target.address,
+            }),
+            None => Value::Null,
+        })
+        .collect();
+    serde_json::json!({
+        "slots": slots,
+        "colors": settings.colors,
+        "dimGain": settings.dim_gain,
+    })
+}
+
+#[must_use]
+pub fn short_lane_label(address: &str) -> String {
+    let repo = address.split('/').next().unwrap_or(address);
+    let lane = address.rsplit('/').next().unwrap_or("");
+    if lane.is_empty() || lane == repo {
+        repo.to_string()
+    } else {
+        format!("{repo}/{lane}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GPUI Rendering
+// ---------------------------------------------------------------------------
+
+fn resolve_assignable_lane(shell: &VpShell) -> Option<PinLaneTarget> {
+    if let Some((repo_path, lane)) = super::workspace::find_active_lane_in(&shell.ui.sidebar_state)
+    {
+        return Some(PinLaneTarget {
+            path: repo_path.to_string(),
+            address: lane.address.key(),
+        });
+    }
+    if let Some(last) = shell.devices_panel.last_active_lane.as_ref() {
+        let still_exists = shell
+            .ui
+            .sidebar_state
+            .lanes_by_repo
+            .get(&last.path)
+            .is_some_and(|lanes| lanes.iter().any(|l| l.address.key() == last.address));
+        if still_exists {
+            return Some(last.clone());
+        }
+    }
+    for proc in &shell.ui.sidebar_state.processes {
+        if let Some(lane) = shell
+            .ui
+            .sidebar_state
+            .lanes_by_repo
+            .get(&proc.path)
+            .and_then(|lanes| lanes.first())
+        {
+            return Some(PinLaneTarget {
+                path: proc.path.clone(),
+                address: lane.address.key(),
+            });
+        }
+    }
+    None
+}
+
+pub(crate) fn render_devices_panel(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
+    let theme = cx.creo_theme();
+    let midi_view = shell
+        .ui
+        .last_midi_use_result
+        .as_ref()
+        .map(parse_midi_use_status);
+    let fallback_devices = &shell.ui.sidebar_state.devices;
+    let gear_count = midi_view.as_ref().map_or(fallback_devices.len(), |v| {
+        v.gears.len().max(fallback_devices.len())
+    });
+    let connected = midi_view.as_ref().is_some_and(|v| v.connected);
+
+    // 1. Header
+    let header = div()
+        .w_full()
+        .px(logical_px(tokens::SPACING_M))
+        .pt(logical_px(tokens::SPACING_M))
+        .pb(logical_px(tokens::SPACING_XS))
+        .border_b_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    CreoIcon::new(CreoIconName::Sliders)
+                        .size(CreoIconSize::S)
+                        .rgb(theme.brand_primary),
+                )
+                .child(
+                    div()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(to_rgba(theme.text_primary))
+                        .child("Devices"),
+                )
+                .child(
+                    CreoPill::new(SharedString::from(format!("{gear_count}")))
+                        .variant(CreoPillVariant::Info)
+                        .size(CreoPillSize::S),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(logical_px(4.0))
+                .child(
+                    PresenceDot::new(
+                        "devices-service-dot",
+                        if connected {
+                            PresenceState::Online
+                        } else if midi_view.is_some() {
+                            PresenceState::Offline
+                        } else {
+                            PresenceState::Grace
+                        },
+                    )
+                    .diameter(8.0),
+                )
+                .child(
+                    CreoButton::new("devices-refresh-btn", "更新")
+                        .variant(CreoButtonVariant::Ghost)
+                        .size(CreoButtonSize::S)
+                        .disabled(shell.devices_panel.pending_request)
+                        .on_click(cx.listener(|shell, _ev, _win, cx| {
+                            shell.refresh_midi_devices(cx);
+                        })),
+                ),
+        );
+
+    let mut sections: Vec<AnyElement> = Vec::new();
+
+    // 2. Service / Request Status Notices
+    if let Some(ref view) = midi_view {
+        if !view.connected {
+            sections.push(
+                CreoPill::new(SharedString::from(
+                    view.error
+                        .clone()
+                        .unwrap_or_else(|| "LNX MIDI サービス未接続".to_string()),
+                ))
+                .variant(CreoPillVariant::Warning)
+                .size(CreoPillSize::S)
+                .into_any_element(),
+            );
+        }
+        if view.legacy_master_off {
+            sections.push(
+                CreoPill::new("旧 daemon MIDI 停止中（daemon 再起動で有効化）")
+                    .variant(CreoPillVariant::Error)
+                    .size(CreoPillSize::S)
+                    .into_any_element(),
+            );
+        }
+    }
+    if let Some(ref notice) = shell.devices_panel.last_notice {
+        let variant = if notice.starts_with("エラー:") {
+            CreoPillVariant::Error
+        } else {
+            CreoPillVariant::Warning
+        };
+        sections.push(
+            CreoPill::new(SharedString::from(notice.clone()))
+                .variant(variant)
+                .size(CreoPillSize::S)
+                .into_any_element(),
+        );
+    }
+
+    // 3. Pending Takeover Confirmation Banner
+    if let Some(ref prompt) = shell.devices_panel.pending_takeover {
+        let gear_id = prompt.gear_id.clone();
+        let revision = prompt.revision;
+        sections.push(
+            CreoSurface::new()
+                .elevation(SurfaceElevation::Emphasis)
+                .padding(SurfacePadding::S)
+                .map_div(|d| {
+                    d.w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(logical_px(tokens::SPACING_XS))
+                })
+                .child(
+                    div()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(to_rgba(theme.semantic_warning_text))
+                        .child(SharedString::from(format!(
+                            "{} は {} に割り当て済みです。VP に切り替えますか？",
+                            prompt.name, prompt.owner
+                        ))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(logical_px(tokens::SPACING_XS))
+                        .child(
+                            CreoButton::new("devices-takeover-confirm", "Takeover (VP に切替)")
+                                .variant(CreoButtonVariant::Danger)
+                                .size(CreoButtonSize::S)
+                                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                                    shell.confirm_gear_takeover(gear_id.clone(), revision, cx);
+                                })),
+                        )
+                        .child(
+                            CreoButton::new("devices-takeover-cancel", "キャンセル")
+                                .variant(CreoButtonVariant::Ghost)
+                                .size(CreoButtonSize::S)
+                                .on_click(cx.listener(|shell, _ev, _win, cx| {
+                                    shell.cancel_gear_takeover(cx);
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        );
+    }
+
+    // 4. Connected Gear Cards
+    sections.push(
+        div()
+            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(to_rgba(theme.text_secondary))
+            .child("LNX Gear / MIDI Lease")
+            .into_any_element(),
+    );
+
+    if let Some(ref view) = midi_view
+        && !view.gears.is_empty()
+    {
+        for (idx, gear) in view.gears.iter().enumerate() {
+            sections.push(render_rich_gear_card(shell, gear, view, idx, cx));
+        }
+    } else if !fallback_devices.is_empty() {
+        for dev in fallback_devices {
+            sections.push(render_fallback_gear_card(shell, dev, cx));
+        }
+    } else {
+        sections.push(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child("接続中の MIDI / Gear デバイスはありません")
+                .into_any_element(),
+        );
+    }
+
+    // 5. MIDI Lane Pins (#1..#8)
+    sections.push(render_midi_pins_section(shell, cx));
+
+    // 6. Luau Scripts & Live Hardware Status
+    sections.push(render_hardware_and_scripts_section(
+        shell,
+        midi_view.as_ref(),
+        cx,
+    ));
+
+    let body = CreoScrollList::new("devices-panel-scroll")
+        .gap(CreoListGap::S)
+        .padding(SurfacePadding::M)
+        .track_scroll(&shell.devices_panel.scroll)
+        .children(sections);
+
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(header)
+        .child(body)
+        .into_any_element()
+}
+
+fn render_rich_gear_card(
+    shell: &VpShell,
+    gear: &MidiGearEntry,
+    view: &MidiUseView,
+    idx: usize,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = cx.creo_theme();
+    let presence = gear_presence(gear, view.session_id.as_deref());
+    let supported = is_gear_supported(gear, &view.supported_gears);
+    let checked = gear.client_id.as_deref() == Some("vp");
+    let switch_disabled = !view.connected
+        || view.legacy_master_off
+        || !supported
+        || gear.phase == "releasing"
+        || shell.devices_panel.pending_request;
+
+    let assets = shell
+        .devices_panel
+        .gear_assets
+        .get(&gear.gear_id)
+        .or_else(|| shell.devices_panel.gear_assets.get(&gear.profile_id));
+
+    let script = view.scripts.iter().find(|s| {
+        s.gear_id == gear.gear_id || (!gear.profile_id.is_empty() && s.gear_id == gear.profile_id)
+    });
+
+    let status_text = gear_status_label(gear, view);
+
+    let weak = cx.weak_entity();
+    let gear_for_toggle = gear.clone();
+
+    let mut meta_pills = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(logical_px(4.0))
+        .child(
+            CreoPill::new(SharedString::from(format!("rev {}", gear.revision)))
+                .variant(CreoPillVariant::Neutral)
+                .shape(CreoPillShape::Square)
+                .size(CreoPillSize::S),
+        );
+
+    if let Some(owner) = gear.client_id.as_deref() {
+        meta_pills = meta_pills.child(
+            CreoPill::new(SharedString::from(format!("owner:{owner}")))
+                .variant(if owner == "vp" {
+                    CreoPillVariant::Success
+                } else {
+                    CreoPillVariant::Warning
+                })
+                .size(CreoPillSize::S),
+        );
+    }
+
+    if let Some(a) = assets {
+        if a.has_glb {
+            meta_pills = meta_pills.child(
+                CreoPill::new(".glb")
+                    .variant(CreoPillVariant::Info)
+                    .size(CreoPillSize::S),
+            );
+        }
+        if a.has_json {
+            meta_pills = meta_pills.child(
+                CreoPill::new(".json")
+                    .variant(CreoPillVariant::Info)
+                    .size(CreoPillSize::S),
+            );
+        }
+    }
+
+    if let Some(sc) = script {
+        let (label, variant) = if let Some(ref err) = sc.error {
+            (format!("Luau err: {err}"), CreoPillVariant::Error)
+        } else if sc.source == "user" {
+            let file = std::path::Path::new(&sc.path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("user");
+            (format!("Luau: {file}"), CreoPillVariant::Brand)
+        } else {
+            ("Luau: builtin".to_string(), CreoPillVariant::Neutral)
+        };
+        meta_pills = meta_pills.child(
+            CreoPill::new(SharedString::from(label))
+                .variant(variant)
+                .size(CreoPillSize::S),
+        );
+    }
+
+    CreoSurface::new()
+        .elevation(SurfaceElevation::Card)
+        .padding(SurfacePadding::S)
+        .map_div(|d| d.w_full().flex().flex_col().gap(logical_px(4.0)))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(logical_px(tokens::SPACING_XS))
+                        .min_w_0()
+                        .child(
+                            PresenceDot::new(
+                                SharedString::from(format!("dev-rich-dot-{idx}")),
+                                presence,
+                            )
+                            .diameter(8.0),
+                        )
+                        .child(
+                            div()
+                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(to_rgba(theme.text_primary))
+                                .truncate()
+                                .child(SharedString::from(gear.name.clone())),
+                        ),
+                )
+                .child(
+                    CreoSwitch::new(
+                        SharedString::from(format!("dev-lease-switch-{idx}")),
+                        checked,
+                    )
+                    .size(CreoSwitchSize::S)
+                    .disabled(switch_disabled)
+                    .on_change(move |next, _win, cx| {
+                        let next_enabled = *next;
+                        let target = gear_for_toggle.clone();
+                        let _ = weak.update(cx, |shell, cx| {
+                            shell.request_gear_lease_toggle(&target, next_enabled, cx);
+                        });
+                    }),
+                ),
+        )
+        .child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_secondary))
+                .child(SharedString::from(status_text)),
+        )
+        .child(meta_pills)
+        .into_any_element()
+}
+
+fn render_fallback_gear_card(
+    shell: &VpShell,
+    dev: &DeviceSnapshot,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = cx.creo_theme();
+    let state = device_presence(dev);
+    let assets = shell.devices_panel.gear_assets.get(&dev.gear_id);
+
+    let mut badges = div().flex().items_center().gap(logical_px(4.0)).child(
+        CreoPill::new(if dev.held {
+            "Held"
+        } else if dev.present {
+            "Present"
+        } else {
+            "Offline"
+        })
+        .variant(if dev.held {
+            CreoPillVariant::Success
+        } else {
+            CreoPillVariant::Neutral
+        })
+        .size(CreoPillSize::S),
+    );
+
+    if let Some(a) = assets {
+        if a.has_glb {
+            badges = badges.child(
+                CreoPill::new(".glb")
+                    .variant(CreoPillVariant::Info)
+                    .size(CreoPillSize::S),
+            );
+        }
+        if a.has_json {
+            badges = badges.child(
+                CreoPill::new(".json")
+                    .variant(CreoPillVariant::Info)
+                    .size(CreoPillSize::S),
+            );
+        }
+    }
+
+    CreoSurface::new()
+        .elevation(SurfaceElevation::Card)
+        .padding(SurfacePadding::S)
+        .map_div(|d| d.w_full().flex().items_center().justify_between())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    PresenceDot::new(
+                        SharedString::from(format!("dev-dot-{}", dev.gear_id)),
+                        state,
+                    )
+                    .diameter(8.0),
+                )
+                .child(
+                    div()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                        .text_color(to_rgba(theme.text_primary))
+                        .child(SharedString::from(dev.name.clone())),
+                ),
+        )
+        .child(badges)
+        .into_any_element()
+}
+
+fn render_midi_pins_section(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
+    let theme = cx.creo_theme();
+    let pins = restore_pin_settings(shell.runtime.midi_pins.borrow().value(), &theme);
+    let assignable = resolve_assignable_lane(shell);
+    let available_set: HashSet<String> = shell
+        .ui
+        .sidebar_state
+        .lanes_by_repo
+        .values()
+        .flatten()
+        .map(|l| l.address.key())
+        .collect();
+
+    let mut rows = div().w_full().flex().flex_col().gap(logical_px(4.0));
+
+    for slot in 0..PIN_SLOT_COUNT {
+        let number = slot + 1;
+        let pin = pins.slots.get(slot).and_then(|s| s.clone());
+        let color = pins
+            .colors
+            .get(slot)
+            .cloned()
+            .unwrap_or_else(|| rgb_to_css(theme.brand_primary));
+
+        let mut row = div()
+            .w_full()
+            .px(logical_px(tokens::SPACING_XS))
+            .py(logical_px(4.0))
+            .rounded(logical_px(tokens::RADIUS_XS))
+            .bg(to_rgba(theme.surface_surface))
+            .border_1()
+            .border_color(to_rgba(theme.surface_border_subtle))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(logical_px(tokens::SPACING_XS))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(logical_px(6.0))
+                    .min_w_0()
+                    .flex_1()
+                    .child(CreoColorSwatch::new(
+                        SharedString::from(format!("midi-pin-swatch-{number}")),
+                        SharedString::from(color),
+                    ))
+                    .child(
+                        div()
+                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(to_rgba(theme.text_secondary))
+                            .child(SharedString::from(format!("#{number}"))),
+                    )
+                    .child(match pin.clone() {
+                        Some(target) => {
+                            let is_avail = available_set.contains(&target.address);
+                            let label = short_lane_label(&target.address);
+                            let jump_path = target.path.clone();
+                            let jump_addr = target.address.clone();
+                            div()
+                                .id(SharedString::from(format!("midi-pin-jump-{number}")))
+                                .flex_1()
+                                .min_w_0()
+                                .cursor_pointer()
+                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                                .text_color(to_rgba(if is_avail {
+                                    theme.text_primary
+                                } else {
+                                    theme.text_tertiary
+                                }))
+                                .truncate()
+                                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                                    if is_avail {
+                                        shell.select_lane(jump_path.clone(), jump_addr.clone(), cx);
+                                    }
+                                }))
+                                .child(SharedString::from(if is_avail {
+                                    label
+                                } else {
+                                    format!("{label} (offline)")
+                                }))
+                                .into_any_element()
+                        }
+                        None => div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                            .text_color(to_rgba(theme.text_tertiary))
+                            .child("未割当")
+                            .into_any_element(),
+                    }),
+            );
+
+        let mut btn_group = div().flex().items_center().gap(logical_px(2.0));
+        if let Some(ref target) = assignable {
+            let assign_target = target.clone();
+            let already_same = pin
+                .as_ref()
+                .is_some_and(|cur| cur.address == assign_target.address);
+            if !already_same {
+                btn_group = btn_group.child(
+                    CreoButton::new(
+                        SharedString::from(format!("midi-pin-assign-{number}")),
+                        if pin.is_some() { "上書" } else { "割当" },
+                    )
+                    .variant(CreoButtonVariant::Ghost)
+                    .size(CreoButtonSize::S)
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell.set_midi_pin(slot, Some(assign_target.clone()), cx);
+                    })),
+                );
+            }
+        }
+        if pin.is_some() {
+            btn_group = btn_group.child(
+                CreoButton::new(SharedString::from(format!("midi-pin-clear-{number}")), "✕")
+                    .variant(CreoButtonVariant::Ghost)
+                    .size(CreoButtonSize::S)
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell.set_midi_pin(slot, None, cx);
+                    })),
+            );
+        }
+        row = row.child(btn_group);
+        rows = rows.child(row);
+    }
+
+    let assign_caption = match assignable {
+        Some(t) => format!("割当対象 Lane: {}", short_lane_label(&t.address)),
+        None => "割当可能な Lane がありません".to_string(),
+    };
+
+    div()
+        .w_full()
+        .pt(logical_px(tokens::SPACING_XS))
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(
+            div().flex().items_center().justify_between().child(
+                div()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(to_rgba(theme.text_secondary))
+                    .child("MIDI Lane Pins (#1–#8)"),
+            ),
+        )
+        .child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .truncate()
+                .child(SharedString::from(assign_caption)),
+        )
+        .child(rows)
+        .into_any_element()
+}
+
+fn render_hardware_and_scripts_section(
+    shell: &VpShell,
+    midi_view: Option<&MidiUseView>,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = cx.creo_theme();
+    let gear_dir = crate::gear::gear_root()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "—".into());
+
+    let mut box_el = div()
+        .w_full()
+        .pt(logical_px(tokens::SPACING_XS))
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(to_rgba(theme.text_secondary))
+                .child("Hardware / Luau Status"),
+        );
+
+    // Recent hardware control / script feedback
+    if let Some(ref act) = shell.ui.last_device_activity {
+        box_el = box_el.child(
+            CreoSurface::new()
+                .elevation(SurfaceElevation::Card)
+                .padding(SurfacePadding::Xs)
+                .map_div(|d| {
+                    d.w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(logical_px(4.0))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(logical_px(4.0))
+                        .min_w_0()
+                        .child(
+                            CreoPill::new(SharedString::from(act.kind.clone()))
+                                .variant(CreoPillVariant::Brand)
+                                .size(CreoPillSize::S),
+                        )
+                        .child(
+                            div()
+                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                                .text_color(to_rgba(theme.text_primary))
+                                .truncate()
+                                .child(SharedString::from(format!(
+                                    "{}: {}",
+                                    act.source, act.summary
+                                ))),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .child(SharedString::from(format!("#{}", act.seq))),
+                ),
+        );
+    }
+
+    // Connected MIDI ports
+    if !shell.ui.connected_midi_ports.is_empty() {
+        let mut port_list = div().flex().flex_col().gap(logical_px(4.0));
+        for port in shell.ui.connected_midi_ports.values() {
+            let mut pills = div().flex().items_center().gap(logical_px(4.0));
+            if port.has_input {
+                pills = pills.child(
+                    CreoPill::new("IN")
+                        .variant(CreoPillVariant::Neutral)
+                        .size(CreoPillSize::S),
+                );
+            }
+            if port.has_output {
+                pills = pills.child(
+                    CreoPill::new("OUT")
+                        .variant(CreoPillVariant::Neutral)
+                        .size(CreoPillSize::S),
+                );
+            }
+            if port.held {
+                pills = pills.child(
+                    CreoPill::new("Held")
+                        .variant(CreoPillVariant::Success)
+                        .size(CreoPillSize::S),
+                );
+            }
+            port_list = port_list.child(
+                div()
+                    .w_full()
+                    .px(logical_px(tokens::SPACING_XS))
+                    .py(logical_px(3.0))
+                    .rounded(logical_px(tokens::RADIUS_XS))
+                    .bg(to_rgba(theme.surface_surface))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(logical_px(4.0))
+                    .child(
+                        div()
+                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                            .text_color(to_rgba(theme.text_primary))
+                            .truncate()
+                            .child(SharedString::from(port.port_name.clone())),
+                    )
+                    .child(pills),
+            );
+        }
+        box_el = box_el.child(port_list);
+    }
+
+    if let Some(dir) = midi_view.and_then(|v| v.scripts_dir.as_deref()) {
+        box_el = box_el.child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .truncate()
+                .child(SharedString::from(format!("Luau scripts: {dir}"))),
+        );
+    }
+
+    box_el
+        .child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .truncate()
+                .child(SharedString::from(format!("Gear root: {gear_dir}"))),
+        )
+        .into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// VpShell Devices Actions
+// ---------------------------------------------------------------------------
+
+impl VpShell {
+    pub(crate) fn remember_active_lane_for_devices(&mut self) {
+        if let Some((repo_path, lane)) =
+            super::workspace::find_active_lane_in(&self.ui.sidebar_state)
+        {
+            self.devices_panel.last_active_lane = Some(PinLaneTarget {
+                path: repo_path.to_string(),
+                address: lane.address.key(),
+            });
+        }
+    }
+
+    pub(crate) fn refresh_midi_devices(&mut self, cx: &mut Context<Self>) {
+        self.devices_panel.refresh_gear_manifest();
+        self.devices_panel.pending_request = true;
+        crate::app::dispatch_window_event(
+            crate::events::AppEvent::MidiUseCommand {
+                payload: serde_json::json!({}),
+            },
+            &mut self.ui,
+            &self.runtime,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn request_gear_lease_toggle(
+        &mut self,
+        gear: &MidiGearEntry,
+        next_enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if needs_takeover_confirmation(gear, next_enabled) {
+            self.devices_panel.pending_takeover = Some(TakeoverPrompt {
+                gear_id: gear.gear_id.clone(),
+                name: gear.name.clone(),
+                owner: gear.client_id.clone().unwrap_or_default(),
+                revision: gear.revision,
+            });
+            cx.notify();
+            return;
+        }
+        self.devices_panel.pending_takeover = None;
+        self.devices_panel.pending_request = true;
+        crate::app::dispatch_window_event(
+            crate::events::AppEvent::MidiUseCommand {
+                payload: build_midi_use_set_payload(
+                    &gear.gear_id,
+                    next_enabled,
+                    gear.revision,
+                    false,
+                ),
+            },
+            &mut self.ui,
+            &self.runtime,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_gear_takeover(
+        &mut self,
+        gear_id: String,
+        revision: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.devices_panel.pending_takeover = None;
+        self.devices_panel.pending_request = true;
+        crate::app::dispatch_window_event(
+            crate::events::AppEvent::MidiUseCommand {
+                payload: build_midi_use_set_payload(&gear_id, true, revision, true),
+            },
+            &mut self.ui,
+            &self.runtime,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_gear_takeover(&mut self, cx: &mut Context<Self>) {
+        self.devices_panel.pending_takeover = None;
+        cx.notify();
+    }
+
+    pub(crate) fn set_midi_pin(
+        &mut self,
+        slot: usize,
+        target: Option<PinLaneTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        let theme = cx.creo_theme();
+        let current = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
+        let next = assign_pin_slot(&current, slot, target);
+        let settings_str = pin_settings_to_json(&next).to_string();
+        let msg = serde_json::json!({
+            "t": "midi:navigation",
+            "settings": settings_str,
+        })
+        .to_string();
+        self.send_sidebar_ipc(&msg);
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn device_presence_maps_held_present_offline() {
+        let held = DeviceSnapshot {
+            gear_id: "roto".into(),
+            name: "ROTO".into(),
+            present: true,
+            held: true,
+        };
+        let present = DeviceSnapshot {
+            held: false,
+            ..held.clone()
+        };
+        let offline = DeviceSnapshot {
+            present: false,
+            ..present.clone()
+        };
+        assert_eq!(device_presence(&held), PresenceState::Online);
+        assert_eq!(device_presence(&present), PresenceState::Grace);
+        assert_eq!(device_presence(&offline), PresenceState::Offline);
+    }
+
+    #[test]
+    fn parse_midi_use_status_reads_gears_scripts_and_takeover_conditions() {
+        let payload = json!({
+            "enabled": true,
+            "connected": true,
+            "snapshot": {
+                "sequence": 12,
+                "session_id": "sess-vp-1",
+                "gears": [
+                    {
+                        "state": {
+                            "gear_id": "roto",
+                            "profile_id": "roto-control",
+                            "name": "ROTO-CONTROL",
+                            "present": true,
+                            "phase": "active",
+                            "lease": {"session_id": "sess-vp-1"}
+                        },
+                        "assignment": {"client_id": "vp", "revision": 7}
+                    },
+                    {
+                        "gear_id": "nk2",
+                        "profile_id": "nanokontrol2",
+                        "name": "nanoKONTROL2",
+                        "present": true,
+                        "phase": "idle",
+                        "assignment": {"client_id": "daw", "revision": 3}
+                    }
+                ]
+            },
+            "supported_gears": ["roto-control", "nanokontrol2"],
+            "scripts": [
+                {"gear_id": "roto-control", "path": "/scripts/roto.luau", "source": "user", "error": null}
+            ],
+            "scripts_dir": "/scripts"
+        });
+
+        let view = parse_midi_use_status(&payload);
+        assert!(view.connected);
+        assert!(!view.legacy_master_off);
+        assert_eq!(view.gears.len(), 2);
+        assert_eq!(
+            gear_presence(&view.gears[0], view.session_id.as_deref()),
+            PresenceState::Online
+        );
+        assert_eq!(gear_status_label(&view.gears[0], &view), "VP で使用中");
+        assert!(!needs_takeover_confirmation(&view.gears[0], true));
+
+        assert_eq!(
+            gear_presence(&view.gears[1], view.session_id.as_deref()),
+            PresenceState::Grace
+        );
+        assert_eq!(
+            gear_status_label(&view.gears[1], &view),
+            "daw に割り当て済み"
+        );
+        assert!(needs_takeover_confirmation(&view.gears[1], true));
+        assert!(!needs_takeover_confirmation(&view.gears[1], false));
+
+        let set_payload = build_midi_use_set_payload("nk2", true, 3, true);
+        assert_eq!(set_payload["set"]["gear_id"], "nk2");
+        assert_eq!(set_payload["set"]["expected_revision"], 3);
+        assert_eq!(set_payload["set"]["takeover"], true);
+    }
+
+    #[test]
+    fn restore_and_assign_pin_settings_deduplicates_lane_across_slots() {
+        let theme = CreoTheme::MINT_DARK;
+        let restored = restore_pin_settings(&Value::Null, &theme);
+        assert_eq!(restored.slots.len(), PIN_SLOT_COUNT);
+        assert_eq!(restored.colors.len(), PIN_SLOT_COUNT);
+
+        let lane_a = PinLaneTarget {
+            path: "/repos/vp".into(),
+            address: "vp/lane/lead".into(),
+        };
+        let step1 = assign_pin_slot(&restored, 0, Some(lane_a.clone()));
+        assert_eq!(step1.slots[0], Some(lane_a.clone()));
+
+        let step2 = assign_pin_slot(&step1, 3, Some(lane_a.clone()));
+        assert_eq!(step2.slots[0], None);
+        assert_eq!(step2.slots[3], Some(lane_a));
+
+        let serialized = pin_settings_to_json(&step2);
+        let roundtrip = restore_pin_settings(&serialized, &theme);
+        assert_eq!(roundtrip.slots, step2.slots);
+        assert_eq!(roundtrip.colors, step2.colors);
+    }
+
+    #[test]
+    fn parse_gear_manifest_detects_glb_and_json_entries() {
+        let bytes = br#"{"schema":1,"gear":{"roto":{"glb":{"bytes":10,"sha256":"aa"},"json":{"bytes":5,"sha256":"bb"}},"lpd8":{"json":{"bytes":5,"sha256":"cc"}}}}"#;
+        let map = parse_gear_manifest(bytes);
+        assert_eq!(
+            map.get("roto"),
+            Some(&GearAssetPresence {
+                has_glb: true,
+                has_json: true
+            })
+        );
+        assert_eq!(
+            map.get("lpd8"),
+            Some(&GearAssetPresence {
+                has_glb: false,
+                has_json: true
+            })
+        );
+    }
+}

@@ -1,55 +1,53 @@
 use crate::event_proxy::EventLoopProxy;
 
-use super::boot::Boot;
+use super::boot::WindowRuntime;
 use super::lane_view::{
     ensure_conversation_attach, focused_session_agent, lane_is_chat, mark_lane_awaiting_input,
-    resolve_repo_path_for_lane, root_session_of,
+    resolve_repo_path_for_lane,
 };
 use super::state::UiState;
+use crate::chat::model::WireImage;
 use crate::daemon::conn::daemon_repo_request;
 use crate::daemon::pollers::resolve_active_repo_path;
 use crate::events::AppEvent;
 use crate::lane::conversation::{ConversationCmd, spawn_conversation_session};
 use crate::lane::terminal::spawn_terminal_session;
-use crate::webview::push_main;
-use crate::webview::push_sidebar::{self, push_sidebar_state};
 
-pub(super) fn osc_notification(ui: &mut UiState, boot: &Boot, lane: String) {
-    mark_lane_awaiting_input(
-        &lane,
-        "osc:notification",
-        &mut ui.sidebar_state,
-        &boot.webview,
-    );
+/// Conversation event kinds that close a turn / request user attention.
+pub(crate) const TURN_CLOSING_KINDS: &[&str] =
+    &["turn_completed", "error", "question", "permission_request"];
+
+pub(super) fn osc_notification(ui: &mut UiState, lane: String) {
+    mark_lane_awaiting_input(&lane, "osc:notification", &mut ui.sidebar_state);
 }
 
 pub(super) fn conversation_event(
     ui: &mut UiState,
-    boot: &Boot,
     lane: String,
     event: serde_json::Value,
     session: u32,
 ) {
-    push_main::console_event(&boot.webview, &lane, event.clone(), session);
+    *ui.chat_event_counts.entry(lane.clone()).or_insert(0) += 1;
+
+    let model = ui
+        .chat_models
+        .entry(lane.clone())
+        .or_default()
+        .entry(session)
+        .or_default();
+    model.fold_event(&event);
+
     if let Some(kind) = event.get("kind").and_then(|k| k.as_str())
-        && (kind == "turn_completed"
-            || kind == "error"
-            || kind == "question"
-            || kind == "permission_request")
+        && TURN_CLOSING_KINDS.contains(&kind)
     {
-        mark_lane_awaiting_input(
-            &lane,
-            &format!("gui:{kind}"),
-            &mut ui.sidebar_state,
-            &boot.webview,
-        );
+        mark_lane_awaiting_input(&lane, &format!("gui:{kind}"), &mut ui.sidebar_state);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn conversation_submit(
     ui: &mut UiState,
-    boot: &Boot,
+    boot: &WindowRuntime,
     async_action_proxy: &EventLoopProxy<AppEvent>,
     lane: String,
     prompt: String,
@@ -57,12 +55,35 @@ pub(super) fn conversation_submit(
     images: Vec<serde_json::Value>,
     request_id: String,
 ) {
+    let target_session = chat_session.unwrap_or(1);
+    let is_codex = ui
+        .sidebar_state
+        .lanes_by_repo
+        .values()
+        .flatten()
+        .find(|l| l.address.key() == lane)
+        .and_then(|l| l.sessions.as_ref())
+        .and_then(|reg| reg.sessions.iter().find(|s| s.key == target_session))
+        .is_some_and(|s| s.agent == "codex");
+    let wire_images: Vec<WireImage> = images
+        .iter()
+        .filter_map(|v| serde_json::from_value::<WireImage>(v.clone()).ok())
+        .collect();
+    ui.chat_models
+        .entry(lane.clone())
+        .or_default()
+        .entry(target_session)
+        .or_default()
+        .begin_submission(request_id.clone(), prompt.clone(), wire_images, is_codex);
+
     let session = ui
         .sessions
         .conversation_sessions
         .entry(lane.clone())
         .or_insert_with(|| {
-            let repo_path = resolve_active_repo_path(&ui.sidebar_state).unwrap_or_default();
+            let repo_path = resolve_repo_path_for_lane(&ui.sidebar_state, &lane)
+                .or_else(|| resolve_active_repo_path(&ui.sidebar_state))
+                .unwrap_or_default();
             spawn_conversation_session(
                 &boot.rt_handle,
                 async_action_proxy.clone(),
@@ -94,7 +115,7 @@ pub(super) fn conversation_submit(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn conversation_codex_input(
     ui: &UiState,
-    boot: &Boot,
+    boot: &WindowRuntime,
     proxy: &EventLoopProxy<AppEvent>,
     lane: String,
     session: u32,
@@ -107,21 +128,34 @@ pub(super) fn conversation_codex_input(
     let proxy = proxy.clone();
     boot.rt_handle.spawn(async move {
         let result = match path {
-            Some(path) => daemon_repo_request(&conn, &path, "conversation_codex_input",
-                serde_json::json!({"lane":lane,"session":session,"thread_id":thread_id,"action":action})).await.map(|_| ()),
+            Some(path) => daemon_repo_request(
+                &conn,
+                &path,
+                "conversation_codex_input",
+                serde_json::json!({"lane":lane,"session":session,"thread_id":thread_id,"action":action}),
+            )
+            .await
+            .map(|_| ()),
             None => Err("対象の作業場所が見つかりません。入力は送信されていません。".into()),
         };
         let _ = proxy.send_event(AppEvent::ConversationEvent {
-            lane, session,
+            lane,
+            session,
             event: serde_json::json!({"kind":"codex_queue","queue":null,"request_id":request_id,"error":result.err()}),
         });
     });
 }
 
+/// Codex interaction request IDs routed via `conversation_respond` RPC with
+/// `codex_interaction_result` feedback (`codex:` server requests + `codex-async:` async questions).
+pub(crate) fn is_codex_request_id(request_id: &str) -> bool {
+    request_id.starts_with("codex:") || request_id.starts_with("codex-async:")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn conversation_respond(
     ui: &mut UiState,
-    boot: &Boot,
+    boot: &WindowRuntime,
     async_action_proxy: &EventLoopProxy<AppEvent>,
     lane: String,
     request_id: String,
@@ -130,7 +164,7 @@ pub(super) fn conversation_respond(
     message: Option<String>,
     chat_session: Option<u32>,
 ) {
-    if request_id.starts_with("codex:") {
+    if is_codex_request_id(&request_id) {
         let Some(chat_session) = chat_session else {
             return;
         };
@@ -141,13 +175,24 @@ pub(super) fn conversation_respond(
             let result = if let Some(path) = path {
                 let payload = serde_json::json!({"lane":lane,"session":chat_session,"request_id":request_id,
                     "answers":answers,"behavior":behavior,"message":message});
-                match tokio::time::timeout(std::time::Duration::from_secs(15), daemon_repo_request(&conn, &path, "conversation_respond", payload)).await {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    daemon_repo_request(&conn, &path, "conversation_respond", payload),
+                )
+                .await
+                {
                     Ok(result) => result.map(|_| ()),
-                    Err(_) => Err("回答送信の結果を確認できません。再接続して要求の状態を確認してください。".into()),
+                    Err(_) => Err(
+                        "回答送信の結果を確認できません。再接続して要求の状態を確認してください。"
+                            .into(),
+                    ),
                 }
-            } else { Err("対象の作業場所が見つかりません".into()) };
+            } else {
+                Err("対象の作業場所が見つかりません".into())
+            };
             let _ = proxy.send_event(AppEvent::ConversationEvent {
-                lane, session: chat_session,
+                lane,
+                session: chat_session,
                 event: serde_json::json!({"kind":"codex_interaction_result","request_id":request_id,"error":result.err()}),
             });
         });
@@ -158,7 +203,9 @@ pub(super) fn conversation_respond(
         .conversation_sessions
         .entry(lane.clone())
         .or_insert_with(|| {
-            let repo_path = resolve_active_repo_path(&ui.sidebar_state).unwrap_or_default();
+            let repo_path = resolve_repo_path_for_lane(&ui.sidebar_state, &lane)
+                .or_else(|| resolve_active_repo_path(&ui.sidebar_state))
+                .unwrap_or_default();
             spawn_conversation_session(
                 &boot.rt_handle,
                 async_action_proxy.clone(),
@@ -176,14 +223,7 @@ pub(super) fn conversation_respond(
     });
 }
 
-/// session が無くても lazy spawn しない（購読を張ると demand が engine を起こす）。
-/// 送れない時は理由を出して応答中表示を下ろす（残すと停止も次の発話も効かない）。
-pub(super) fn conversation_interrupt(
-    ui: &mut UiState,
-    boot: &Boot,
-    lane: String,
-    chat_session: Option<u32>,
-) {
+pub(super) fn conversation_interrupt(ui: &mut UiState, lane: String, chat_session: Option<u32>) {
     if let Some(session) = ui.sessions.conversation_sessions.get(&lane) {
         let _ = session.cmd_tx.send(ConversationCmd::Interrupt {
             session: chat_session,
@@ -192,7 +232,6 @@ pub(super) fn conversation_interrupt(
         tracing::warn!("conversation:interrupt — session 未起動 (lane={lane})。表示だけ下ろす");
         conversation_event(
             ui,
-            boot,
             lane,
             crate::lane::conversation::interrupt_undelivered_event(
                 "この lane の会話を購読していません",
@@ -204,7 +243,6 @@ pub(super) fn conversation_interrupt(
 
 pub(super) fn conversation_set_permission_mode(
     ui: &mut UiState,
-    _boot: &Boot,
     lane: String,
     mode: String,
     chat_session: Option<u32>,
@@ -221,19 +259,18 @@ pub(super) fn conversation_set_permission_mode(
 
 pub(super) fn session_set_mode(
     ui: &mut UiState,
-    boot: &Boot,
+    boot: &WindowRuntime,
     async_action_proxy: &EventLoopProxy<AppEvent>,
     lane: String,
     session: u32,
     mode: String,
 ) {
-    // repo は対象 lane 自身から逆引きする。応答待ちの間に active lane が変わり得るので resolve_active_repo_path は使わない。
     let Some(path) = resolve_repo_path_for_lane(&ui.sidebar_state, &lane) else {
         tracing::warn!("session:set_mode skip — lane の repo 解決失敗 (lane={lane})");
         return;
     };
     let proxy = async_action_proxy.clone();
-    let (lane_for_js, mode_for_js) = (lane.clone(), mode.clone());
+    let (lane_for_ev, mode_for_ev) = (lane.clone(), mode.clone());
     let conn = boot.daemon_conn.clone();
     boot.rt_handle.spawn(async move {
         match daemon_repo_request(
@@ -246,33 +283,30 @@ pub(super) fn session_set_mode(
         {
             Ok(_) => {
                 tracing::info!(
-                    "session_set_mode ok: lane={lane_for_js} session={session} mode={mode_for_js}"
+                    "session_set_mode ok: lane={lane_for_ev} session={session} mode={mode_for_ev}"
                 );
                 let _ = proxy.send_event(AppEvent::SessionModeApplied {
-                    lane: lane_for_js,
+                    lane: lane_for_ev,
                     session,
-                    mode: mode_for_js,
+                    mode: mode_for_ev,
                 });
             }
             Err(e) => {
-                tracing::warn!("session_set_mode 失敗 (lane={lane_for_js} session={session}): {e}")
+                tracing::warn!("session_set_mode 失敗 (lane={lane_for_ev} session={session}): {e}")
             }
         }
     });
 }
 
-/// replay はここでは撃たない。新しい pane が購読を張ってから demand を撃つ（購読前 replay は非 retained topic で落ちる）。
 pub(super) fn session_mode_applied(
     ui: &mut UiState,
-    boot: &Boot,
+    boot: &WindowRuntime,
     async_action_proxy: &EventLoopProxy<AppEvent>,
     lane: String,
     session: u32,
     mode: String,
 ) {
     let is_tui = mode == "tui";
-    let is_root = root_session_of(&ui.sidebar_state, &lane) == session;
-    // 手元 snapshot を即時更新する。lanes snapshot の反映は periodic 頼みで、後続の mode 読み手が旧値を見るため。
     for lanes in ui.sidebar_state.lanes_by_repo.values_mut() {
         if let Some(l) = lanes.iter_mut().find(|l| l.address.key() == lane)
             && let Some(reg) = l.sessions.as_mut()
@@ -281,10 +315,7 @@ pub(super) fn session_mode_applied(
             e.mode = mode.clone();
         }
     }
-    push_sidebar_state(&boot.webview, &ui.sidebar_state);
     if is_tui {
-        push_main::ensure_lane(&boot.webview, &lane, session, is_root);
-        // 購読が無いと新 PtySlot の出力が届かない（terminal topic は非 retained）。
         match resolve_repo_path_for_lane(&ui.sidebar_state, &lane) {
             Some(path) => {
                 ui.sessions
@@ -304,13 +335,18 @@ pub(super) fn session_mode_applied(
                 "session:mode_applied — lane の repo 解決失敗、terminal session を張れず (lane={lane})"
             ),
         }
-        // ⚠️ .lane-pane は display:none が既定で .active が付いて初めて描かれる。active 化しないと名札は出るのに中身が真っ黒になる。ensure_lane より後に呼ぶ。
-        if ui.sidebar_state.active_lane_address.as_deref() == Some(lane.as_str()) {
-            push_main::show_lane(&boot.webview, Some(&lane), false);
-        }
     } else {
-        push_main::remove_lane_session(&boot.webview, &lane, session);
-        // 上の手元 snapshot 反映が先に要る（attach の gate が mode を読む）。
+        ui.remove_terminal_emulator(&lane, session);
+        let has_other_tui = ui
+            .sidebar_state
+            .lanes_by_repo
+            .values()
+            .flatten()
+            .find(|l| l.address.key() == lane)
+            .is_some_and(|l| !super::lane_view::term_sessions_of(l).is_empty());
+        if !has_other_tui && !ui.pending_new_tui_lanes.contains(&lane) {
+            ui.sessions.terminal_sessions.remove(&lane);
+        }
         ensure_conversation_attach(
             &lane,
             &ui.sidebar_state,
@@ -319,10 +355,7 @@ pub(super) fn session_mode_applied(
             async_action_proxy,
             &boot.daemon_conn,
         );
-        // ⚠️ ensure_conversation_attach に任せない。購読は lane 単位で残るので chat→tui→chat の 2 回目以降は発火せず、tui で進めた分が出ない。
-        // 購読の張り直しは他 session の live stream を巻き添えにするので、session 明示の demand を撃つ（None は focused に解決される）。
         if let Some(path) = resolve_repo_path_for_lane(&ui.sidebar_state, &lane) {
-            let proxy = async_action_proxy.clone();
             let lane_for_log = lane.clone();
             let conn = boot.daemon_conn.clone();
             boot.rt_handle.spawn(async move {
@@ -338,30 +371,67 @@ pub(super) fn session_mode_applied(
                         "conversation_demand_start（mode 切替後）失敗 (session={session}): {e}"
                     );
                 }
-                let _ = &proxy;
             });
         }
     }
-    push_main::console_mode_applied(&boot.webview, &lane, session, &mode);
+}
+
+pub(crate) fn console_new_session_wants_chat(
+    state: &crate::pane::SidebarState,
+    lane: &str,
+    engine: Option<&str>,
+    mode: Option<&str>,
+) -> bool {
+    if engine == Some("shell") {
+        return false;
+    }
+    match mode {
+        Some("gui") => true,
+        Some("tui") => false,
+        _ => lane_is_chat(state, lane),
+    }
+}
+
+pub(crate) fn ensure_terminal_session_for_lane(
+    ui: &mut UiState,
+    rt_handle: &tokio::runtime::Handle,
+    proxy: &EventLoopProxy<AppEvent>,
+    conn: &crate::daemon::conn::SharedDaemonConn,
+    repo_path: &str,
+    lane: &str,
+) {
+    ui.sessions
+        .terminal_sessions
+        .entry(lane.to_string())
+        .or_insert_with(|| {
+            spawn_terminal_session(
+                rt_handle,
+                proxy.clone(),
+                conn.clone(),
+                repo_path.to_string(),
+                lane.to_string(),
+            )
+        });
 }
 
 pub(super) fn console_new_session(
     ui: &mut UiState,
-    boot: &Boot,
+    boot: &WindowRuntime,
+    async_action_proxy: &EventLoopProxy<AppEvent>,
     lane: String,
     engine: Option<String>,
     mode: Option<String>,
 ) {
-    // repo は対象 lane 自身から逆引きする。応答待ちの間に active lane が変わり得るので resolve_active_repo_path は使わない。
     let Some(path) = resolve_repo_path_for_lane(&ui.sidebar_state, &lane) else {
         tracing::warn!("console:new_session skip — lane の repo 解決失敗 (lane={lane})");
         return;
     };
-    let want_chat = match mode.as_deref() {
-        Some("gui") => true,
-        Some("tui") => false,
-        _ => lane_is_chat(&ui.sidebar_state, &lane),
-    };
+    let want_chat = console_new_session_wants_chat(
+        &ui.sidebar_state,
+        &lane,
+        engine.as_deref(),
+        mode.as_deref(),
+    );
     if want_chat {
         let conn = boot.daemon_conn.clone();
         boot.rt_handle.spawn(async move {
@@ -409,7 +479,19 @@ pub(super) fn console_new_session(
             }
         });
     } else {
+        // Ensure PTY stream subscription is running immediately even when adding the first
+        // TUI / shell console to a previously Chat-only lane.
+        ui.pending_new_tui_lanes.insert(lane.clone());
+        ensure_terminal_session_for_lane(
+            ui,
+            &boot.rt_handle,
+            async_action_proxy,
+            &boot.daemon_conn,
+            &path,
+            &lane,
+        );
         let conn = boot.daemon_conn.clone();
+        let proxy = async_action_proxy.clone();
         boot.rt_handle.spawn(async move {
             let mut payload = serde_json::json!({ "lane": &lane });
             if let Some(e) = &engine {
@@ -417,18 +499,48 @@ pub(super) fn console_new_session(
             }
             match daemon_repo_request(&conn, &path, "lane_slot_new", payload).await {
                 Ok(res) => {
-                    let session = res.get("session").and_then(serde_json::Value::as_u64);
+                    let session = res
+                        .get("session")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok());
                     tracing::info!(
                         "console:new_session ok（tui, new slot）: lane={lane} session={session:?}"
                     );
+                    if let Some(session) = session {
+                        let _ =
+                            proxy.send_event(AppEvent::ConversationSessionFocus { lane, session });
+                    }
                 }
-                Err(e) => tracing::warn!("console:new_session 失敗 (lane={lane}): {e}"),
+                Err(e) => {
+                    tracing::warn!("console:new_session 失敗 (lane={lane}): {e}");
+                    let _ = proxy.send_event(AppEvent::ConsoleNewSessionFailed { lane, error: e });
+                }
             }
         });
     }
 }
 
-pub(super) fn console_switch_root(ui: &mut UiState, boot: &Boot, lane: String, session: u64) {
+pub(super) fn console_new_session_failed(ui: &mut UiState, lane: String, error: String) {
+    ui.pending_new_tui_lanes.remove(&lane);
+    let has_tui = ui
+        .sidebar_state
+        .lanes_by_repo
+        .values()
+        .flatten()
+        .find(|l| l.address.key() == lane)
+        .is_some_and(|l| !super::lane_view::term_sessions_of(l).is_empty());
+    if !has_tui {
+        ui.sessions.terminal_sessions.remove(&lane);
+    }
+    ui.last_error = Some(format!("{lane}: コンソール作成に失敗しました: {error}"));
+}
+
+pub(super) fn console_switch_root(
+    ui: &mut UiState,
+    boot: &WindowRuntime,
+    lane: String,
+    session: u64,
+) {
     let Some(path) = resolve_repo_path_for_lane(&ui.sidebar_state, &lane) else {
         tracing::warn!("console:switch_root skip — lane の repo 解決失敗 (lane={lane})");
         return;
@@ -461,7 +573,7 @@ pub(super) fn console_switch_root(ui: &mut UiState, boot: &Boot, lane: String, s
 
 pub(super) fn conversation_set_settings(
     ui: &mut UiState,
-    boot: &Boot,
+    boot: &WindowRuntime,
     proxy: &EventLoopProxy<AppEvent>,
     lane: String,
     session: u64,
@@ -475,7 +587,8 @@ pub(super) fn conversation_set_settings(
         tracing::warn!("conversation:set_settings skip — lane の repo 解決失敗 (lane={lane})");
         if let Some(request_id) = request_id {
             let _ = proxy.send_event(AppEvent::ConversationEvent {
-                lane, session,
+                lane,
+                session,
                 event: serde_json::json!({"kind":"codex_config", "config":null, "request_id":request_id, "error":"対象の作業場所が見つかりません"}),
             });
         }
@@ -492,7 +605,8 @@ pub(super) fn conversation_set_settings(
                 Err(error) => (None, Some(error)),
             };
             let _ = proxy.send_event(AppEvent::ConversationEvent {
-                lane, session,
+                lane,
+                session,
                 event: serde_json::json!({"kind":"codex_config", "config":config, "request_id":request_id, "error":error}),
             });
         } else if let Err(error) = result {
@@ -501,7 +615,7 @@ pub(super) fn conversation_set_settings(
     });
 }
 
-pub(super) fn conversation_demand_start(ui: &mut UiState, boot: &Boot, lane: String) {
+pub(super) fn conversation_demand_start(ui: &mut UiState, boot: &WindowRuntime, lane: String) {
     let Some(path) = resolve_repo_path_for_lane(&ui.sidebar_state, &lane) else {
         tracing::warn!("conversation:demand_start skip — lane の repo 解決失敗 (lane={lane})");
         return;
@@ -516,14 +630,15 @@ pub(super) fn conversation_demand_start(ui: &mut UiState, boot: &Boot, lane: Str
         )
         .await
         {
-            tracing::warn!("conversation_demand_start（webview 発）失敗 (lane={lane}): {e}");
+            tracing::warn!("conversation_demand_start 失敗 (lane={lane}): {e}");
         }
     });
 }
 
 pub(super) fn conversation_session_focus(
     ui: &mut UiState,
-    boot: &Boot,
+    boot: &WindowRuntime,
+    async_action_proxy: &EventLoopProxy<AppEvent>,
     lane: String,
     session: u32,
 ) {
@@ -531,6 +646,30 @@ pub(super) fn conversation_session_focus(
         tracing::warn!("conversation:session_focus skip — lane の repo 解決失敗 (lane={lane})");
         return;
     };
+    let mut focused_is_tui = false;
+    // Optimistically update local focused session key for snappy tab feedback.
+    for lanes in ui.sidebar_state.lanes_by_repo.values_mut() {
+        if let Some(l) = lanes.iter_mut().find(|l| l.address.key() == lane)
+            && let Some(reg) = l.sessions.as_mut()
+        {
+            reg.focused = session;
+            focused_is_tui = reg
+                .sessions
+                .iter()
+                .find(|s| s.key == session)
+                .is_some_and(|s| s.mode != "gui");
+        }
+    }
+    if focused_is_tui {
+        ensure_terminal_session_for_lane(
+            ui,
+            &boot.rt_handle,
+            async_action_proxy,
+            &boot.daemon_conn,
+            &path,
+            &lane,
+        );
+    }
     let conn = boot.daemon_conn.clone();
     boot.rt_handle.spawn(async move {
         if let Err(e) = daemon_repo_request(
@@ -559,17 +698,18 @@ pub(super) fn conversation_session_focus(
 
 pub(super) fn conversation_session_remove(
     ui: &mut UiState,
-    boot: &Boot,
+    boot: &WindowRuntime,
     lane: String,
     session: u32,
 ) {
     let Some(path) = resolve_repo_path_for_lane(&ui.sidebar_state, &lane) else {
-        crate::webview::push_sidebar::error(
-            &boot.webview,
-            &format!("{lane} #{session}: 終了できませんでした（Lane が見つかりません）"),
-        );
+        ui.last_error = Some(format!(
+            "{lane} #{session}: 終了できませんでした（Lane が見つかりません）"
+        ));
         return;
     };
+    // Defer emulator/view teardown to daemon-confirmed `LanesLoaded` so a rejected removal
+    // (e.g. session became root) leaves the running console screen intact.
     let conn = boot.daemon_conn.clone();
     let proxy = boot.proxy.clone();
     boot.rt_handle.spawn(async move {
@@ -601,7 +741,7 @@ pub(super) fn conversation_session_remove(
 
 pub(super) fn agents_fetch(
     ui: &mut UiState,
-    boot: &Boot,
+    boot: &WindowRuntime,
     async_action_proxy: &EventLoopProxy<AppEvent>,
     lane: String,
     req: Option<String>,
@@ -625,21 +765,234 @@ pub(super) fn agents_fetch(
 }
 
 pub(super) fn agents(
-    _ui: &mut UiState,
-    boot: &Boot,
+    ui: &mut UiState,
     lane: String,
     payload: serde_json::Value,
     req: Option<String>,
 ) {
-    push_main::console_stands(&boot.webview, &lane, payload, req);
+    tracing::debug!("AppEvent::Agents lane={lane} req={req:?}");
+    if let Some(repo_path) = resolve_repo_path_for_lane(&ui.sidebar_state, &lane)
+        && let Some(agents) = payload.get("agents").and_then(|v| {
+            serde_json::from_value::<Vec<crate::daemon_wire::AgentInfo>>(v.clone()).ok()
+        })
+    {
+        ui.last_agents_by_repo.insert(repo_path, agents);
+    }
+    if let Some(prefs) = payload
+        .get("new_pane")
+        .and_then(|v| serde_json::from_value::<crate::pane::NewPanePrefs>(v.clone()).ok())
+    {
+        ui.sidebar_state.activity.new_pane = Some(prefs);
+    }
 }
 
 pub(super) fn agents_result(
-    _ui: &mut UiState,
-    boot: &Boot,
+    ui: &mut UiState,
     repo_path: String,
     agents: Vec<crate::daemon_wire::AgentInfo>,
     error: Option<String>,
 ) {
-    push_sidebar::stands_result(&boot.webview, repo_path, &agents, error);
+    if let Some(err) = error {
+        ui.last_error = Some(err);
+    }
+    ui.last_agents_by_repo.insert(repo_path, agents);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::persist::Persist;
+    use crate::session_state::SessionState;
+    use crate::settings::Settings;
+
+    fn test_ui() -> UiState {
+        UiState::new(
+            Settings::default(),
+            Persist::from_session(SessionState::default()),
+            false,
+            None,
+        )
+    }
+
+    #[test]
+    fn conversation_event_folds_into_chat_model_and_caps_history() {
+        use crate::chat::model::{ChatItem, MAX_CHAT_ITEMS};
+
+        let mut ui = test_ui();
+        let lane = "vp/lane/lead".to_string();
+
+        conversation_event(
+            &mut ui,
+            lane.clone(),
+            serde_json::json!({"kind": "user_message", "text": "hello"}),
+            1,
+        );
+        conversation_event(
+            &mut ui,
+            lane.clone(),
+            serde_json::json!({"kind": "text_delta", "delta": "foo"}),
+            1,
+        );
+        conversation_event(
+            &mut ui,
+            lane.clone(),
+            serde_json::json!({"kind": "text_delta", "delta": "bar"}),
+            1,
+        );
+        assert_eq!(ui.chat_event_counts.get(&lane), Some(&3));
+        let model = ui
+            .chat_models
+            .get(&lane)
+            .and_then(|m| m.get(&1))
+            .expect("chat model");
+        assert_eq!(model.items.len(), 2);
+        assert!(matches!(&model.items[0], ChatItem::User { text, .. } if text == "hello"));
+        assert!(matches!(&model.items[1], ChatItem::Assistant { text, .. } if text == "foobar"));
+
+        for i in 0..(MAX_CHAT_ITEMS + 25) {
+            conversation_event(
+                &mut ui,
+                lane.clone(),
+                serde_json::json!({"kind": "tool_use", "id": format!("c-{i}"), "name": format!("tool-{i}")}),
+                1,
+            );
+        }
+        let model = &ui.chat_models[&lane][&1];
+        assert_eq!(model.items.len(), MAX_CHAT_ITEMS);
+        assert!(matches!(
+            model.items.last(),
+            Some(ChatItem::Tool { name, .. }) if name == &format!("tool-{}", MAX_CHAT_ITEMS + 24)
+        ));
+    }
+
+    #[test]
+    fn turn_closing_event_marks_inactive_lane_awaiting_input() {
+        let mut ui = test_ui();
+        ui.sidebar_state.active_lane_address = Some("vp/lane/other".into());
+        conversation_event(
+            &mut ui,
+            "vp/lane/lead".into(),
+            serde_json::json!({"kind": "turn_completed"}),
+            1,
+        );
+        assert_eq!(
+            ui.sidebar_state.awaiting_input.get("vp/lane/lead"),
+            Some(&true)
+        );
+    }
+
+    #[test]
+    fn is_codex_request_id_matches_both_sync_and_async_prefixes() {
+        assert!(is_codex_request_id("codex:42"));
+        assert!(is_codex_request_id("codex-async:q-1"));
+        assert!(!is_codex_request_id("req-1"));
+        assert!(!is_codex_request_id(""));
+    }
+
+    #[test]
+    fn agents_event_updates_repo_agents_and_new_pane_prefs() {
+        let mut ui = test_ui();
+        let lane: crate::daemon_wire::LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+            "cwd": "/repos/vp"
+        }))
+        .unwrap();
+        ui.sidebar_state
+            .lanes_by_repo
+            .insert("/repos/vp".into(), vec![lane]);
+
+        agents(
+            &mut ui,
+            "vp/lane/lead".into(),
+            serde_json::json!({
+                "agents": [
+                    {"name": "claude", "description": "Claude"},
+                    {"name": "shell", "description": "Shell"}
+                ],
+                "new_pane": {
+                    "order": ["shell", "claude"],
+                    "hidden": [],
+                    "quick": {"engine": "claude", "mode": "gui"}
+                }
+            }),
+            None,
+        );
+        assert_eq!(ui.last_agents_by_repo["/repos/vp"].len(), 2);
+        let prefs = ui
+            .sidebar_state
+            .activity
+            .new_pane
+            .as_ref()
+            .expect("new_pane prefs");
+        assert_eq!(prefs.order, vec!["shell", "claude"]);
+        assert_eq!(
+            prefs.quick.as_ref().map(|s| s.engine.as_str()),
+            Some("claude")
+        );
+    }
+
+    #[test]
+    fn console_new_session_for_shell_on_chat_only_lane_spawns_terminal_session() {
+        let mut ui = test_ui();
+        let lane: crate::daemon_wire::LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+            "cwd": "/repos/vp",
+            "sessions": {
+                "root": 1,
+                "focused": 1,
+                "sessions": [
+                    {"key": 1, "agent": "claude", "mode": "gui", "chat_capable": true}
+                ]
+            }
+        }))
+        .unwrap();
+        ui.sidebar_state
+            .lanes_by_repo
+            .insert("/repos/vp".into(), vec![lane]);
+
+        assert!(
+            !console_new_session_wants_chat(
+                &ui.sidebar_state,
+                "vp/lane/lead",
+                Some("shell"),
+                Some("tui")
+            ),
+            "explicit tui shell must take the TUI slot branch"
+        );
+        assert!(
+            !console_new_session_wants_chat(&ui.sidebar_state, "vp/lane/lead", Some("shell"), None),
+            "shell engine must never take the chat branch even on a chat-only lane"
+        );
+        assert!(
+            console_new_session_wants_chat(&ui.sidebar_state, "vp/lane/lead", None, None),
+            "unspecified engine/mode follows root chat mode"
+        );
+
+        assert!(
+            !ui.sessions.terminal_sessions.contains_key("vp/lane/lead"),
+            "chat-only lane starts without a terminal subscription"
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio test runtime");
+        let (tx, _rx) = async_channel::unbounded();
+        let proxy = EventLoopProxy::from_sender(tx, None);
+        let conn = crate::daemon::conn::SharedDaemonConn::disconnected_for_test();
+
+        ensure_terminal_session_for_lane(
+            &mut ui,
+            rt.handle(),
+            &proxy,
+            &conn,
+            "/repos/vp",
+            "vp/lane/lead",
+        );
+
+        assert!(
+            ui.sessions.terminal_sessions.contains_key("vp/lane/lead"),
+            "adding a TUI shell session must spawn terminal_sessions for the lane"
+        );
+    }
 }

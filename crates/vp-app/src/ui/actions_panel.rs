@@ -1,0 +1,1142 @@
+//! Actions sidebar panel (Wave 2-B full implementation):
+//! - Quick Capture card (`CreoTextarea` + writable Atlas `CreoSelect` → `actions:persist` + `actions:refresh`)
+//! - Atlas filter + Open / Done / All `CreoSegmented` filter + manual Refresh button
+//! - Bucketed Action list with 1-click completion toggle (`done` flip → `actions:persist`)
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use creo_ui_gpui::{
+    CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
+    CreoIconSize, CreoListGap, CreoPill, CreoPillSize, CreoPillVariant, CreoScrollList,
+    CreoSegmented, CreoSegmentedSize, CreoSelect, CreoSurface, CreoTextarea, SurfaceElevation,
+    SurfacePadding, TextareaSubmitMode, logical_px, to_hsla, to_rgba, tokens,
+};
+use gpui::{
+    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Role,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div,
+};
+
+use super::VpShell;
+use super::world_panel::auth_action_ipc;
+use crate::pane::{ActionAtlas, ActionItem};
+
+static NEXT_ACTION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const ORDER_DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+
+pub(crate) const BUCKET_DEFS: &[(&str, &str)] = &[
+    ("currents", "CURRENTs"),
+    ("nexts", "NEXTs"),
+    ("waits", "WAITs"),
+    ("ideas", "IDEAs"),
+    ("events", "EVENTs"),
+    ("todos", "TODOs"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ActionStatusFilter {
+    #[default]
+    Open,
+    Done,
+    All,
+}
+
+impl ActionStatusFilter {
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Open => 0,
+            Self::Done => 1,
+            Self::All => 2,
+        }
+    }
+
+    pub(crate) fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Done,
+            2 => Self::All,
+            _ => Self::Open,
+        }
+    }
+}
+
+const OPTIMISTIC_DONE_TTL_MS: u64 = 2_000;
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+pub(crate) struct ActionsPanelState {
+    pub(crate) capture_input: Entity<CreoTextarea>,
+    pub(crate) capture_atlas_id: Option<String>,
+    pub(crate) filter_atlas_id: Option<String>,
+    pub(crate) status_filter: ActionStatusFilter,
+    pub(crate) scroll: ScrollHandle,
+    /// Active account/scope tracked to prevent stale optimistic edits leaking across accounts.
+    pub(crate) active_scope: String,
+    /// Optimistic done-state overrides `(expected_done, mutated_at_ms)` retained across stale polls
+    /// during the 400ms `actions:persist` debounce window until confirmed by daemon or TTL expires.
+    pub(crate) optimistic_done: HashMap<String, (bool, u64)>,
+    /// Optimistic newly captured local items preserved until daemon echoes them.
+    pub(crate) pending_captures: Vec<ActionItem>,
+    pub(crate) last_seen_rev: u32,
+    refresh_seq: u64,
+}
+
+impl ActionsPanelState {
+    pub(crate) fn new(cx: &mut Context<VpShell>) -> Self {
+        let weak = cx.weak_entity();
+        let capture_input = cx.new(|cx| {
+            CreoTextarea::new("思いついたことをメモ / Todo…（⌘Enter で保存）", cx)
+                .with_submit_mode(TextareaSubmitMode::NewlineOnEnter)
+                .with_rows(2, Some(5))
+                .on_submit(move |_text, window, cx| {
+                    let weak = weak.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |shell, cx| {
+                            save_quick_capture(shell, window, cx);
+                        });
+                    });
+                })
+        });
+        Self {
+            capture_input,
+            capture_atlas_id: None,
+            filter_atlas_id: None,
+            status_filter: ActionStatusFilter::Open,
+            scroll: ScrollHandle::new(),
+            active_scope: String::new(),
+            optimistic_done: HashMap::new(),
+            pending_captures: Vec::new(),
+            last_seen_rev: 0,
+            refresh_seq: 1,
+        }
+    }
+
+    pub(crate) fn sync_from_daemon(&mut self, scope: &str, rev: u32, daemon_items: &[ActionItem]) {
+        sync_optimistic_state_at(
+            now_epoch_ms(),
+            scope,
+            rev,
+            daemon_items,
+            &mut self.active_scope,
+            &mut self.last_seen_rev,
+            &mut self.optimistic_done,
+            &mut self.pending_captures,
+        );
+    }
+
+    fn next_refresh_req(&mut self) -> String {
+        let seq = self.refresh_seq;
+        self.refresh_seq = self.refresh_seq.wrapping_add(1);
+        format!("gpui-act-ref-{seq}")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_optimistic_state_at(
+    now_ms: u64,
+    scope: &str,
+    rev: u32,
+    daemon_items: &[ActionItem],
+    active_scope: &mut String,
+    last_seen_rev: &mut u32,
+    optimistic_done: &mut HashMap<String, (bool, u64)>,
+    pending_captures: &mut Vec<ActionItem>,
+) {
+    if scope != active_scope.as_str() {
+        *active_scope = scope.to_string();
+        optimistic_done.clear();
+        pending_captures.clear();
+        *last_seen_rev = 0;
+    }
+    if rev == 0 {
+        if scope.is_empty() {
+            optimistic_done.clear();
+            pending_captures.clear();
+        }
+        return;
+    }
+    // Expire unconfirmed optimistic overrides on every poll even when `actions_rev` does not
+    // advance (e.g. if the debounced `save_actions` RPC failed on the daemon).
+    optimistic_done.retain(|id, &mut (expected_done, mutated_at_ms)| {
+        let confirmed = daemon_items
+            .iter()
+            .find(|d| d.id == *id || d.client_id.as_deref() == Some(id.as_str()))
+            .is_some_and(|d| d.done == expected_done);
+        let within_ttl = now_ms.saturating_sub(mutated_at_ms) < OPTIMISTIC_DONE_TTL_MS;
+        !confirmed && within_ttl
+    });
+    if rev != *last_seen_rev {
+        *last_seen_rev = rev;
+        pending_captures.retain(|pending| {
+            !daemon_items
+                .iter()
+                .any(|d| d.id == pending.id || d.client_id.as_deref() == Some(pending.id.as_str()))
+        });
+    }
+}
+
+pub(crate) fn new_local_action_id() -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let seq = NEXT_ACTION_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("act-{millis:x}-{seq}")
+}
+
+fn is_order_digits(s: &str) -> bool {
+    s.bytes().all(|b| ORDER_DIGITS.contains(&b))
+}
+
+/// Lexicographic midpoint order generator compatible with v0.104.0 `actions-panel/model.ts`.
+/// Operates safely on arbitrary UTF-8 (never slices mid-character) and guarantees ordering.
+pub(crate) fn order_between(prev: Option<&str>, next: Option<&str>) -> String {
+    let a = prev.unwrap_or("");
+    let candidate = if is_order_digits(a) && next.is_none_or(is_order_digits) {
+        midpoint_digits(a, next)
+    } else {
+        let mut s = a.to_string();
+        s.push('i');
+        s
+    };
+
+    let ok_low = prev.is_none_or(|p| candidate.as_str() > p);
+    let ok_high = next.is_none_or(|n| candidate.as_str() < n);
+    if ok_low && ok_high {
+        return candidate;
+    }
+
+    if let (Some(p), Some(n)) = (prev, next)
+        && p < n
+    {
+        for ch in ['i', '0'] {
+            let mut probe = p.to_string();
+            probe.push(ch);
+            if probe.as_str() > p && probe.as_str() < n {
+                return probe;
+            }
+        }
+    }
+
+    let base = match (prev, next) {
+        (Some(p), Some(n)) => p.max(n),
+        (Some(p), None) => p,
+        (None, Some(n)) => n,
+        (None, None) => "",
+    };
+    if is_order_digits(base) {
+        let after = midpoint_digits(base, None);
+        if after.as_str() > base {
+            return after;
+        }
+    }
+    let mut after = base.to_string();
+    after.push('i');
+    after
+}
+
+fn digit_index(ch: u8) -> usize {
+    ORDER_DIGITS.iter().position(|&b| b == ch).unwrap_or(0)
+}
+
+fn midpoint_digits(a: &str, b: Option<&str>) -> String {
+    if let Some(b_str) = b
+        && a >= b_str
+    {
+        return midpoint_digits(a, None);
+    }
+
+    let a_bytes = a.as_bytes();
+    if let Some(b_str) = b {
+        let b_bytes = b_str.as_bytes();
+        let mut n = 0;
+        while n < a_bytes.len() && n < b_bytes.len() && a_bytes[n] == b_bytes[n] {
+            n += 1;
+        }
+        if n > 0 {
+            let a_rest = &a[n..];
+            let b_rest = &b_str[n..];
+            let next_b = (!b_rest.is_empty()).then_some(b_rest);
+            return format!("{}{}", &b_str[..n], midpoint_digits(a_rest, next_b));
+        }
+    }
+
+    let digit_a = a_bytes.first().map_or(0, |&ch| digit_index(ch));
+    let digit_b = b
+        .and_then(|s| s.as_bytes().first())
+        .map_or(ORDER_DIGITS.len(), |&ch| digit_index(ch));
+
+    if digit_b > digit_a + 1 {
+        let mid_idx = (digit_a + digit_b).div_ceil(2);
+        return (ORDER_DIGITS[mid_idx.min(ORDER_DIGITS.len() - 1)] as char).to_string();
+    }
+    if let Some(b_str) = b
+        && b_str.len() > 1
+    {
+        return b_str[..1].to_string();
+    }
+    let a_tail = if a.len() > 1 { &a[1..] } else { "" };
+    format!(
+        "{}{}",
+        ORDER_DIGITS[digit_a] as char,
+        midpoint_digits(a_tail, None)
+    )
+}
+
+pub(crate) fn canonical_bucket(raw: &str) -> &'static str {
+    BUCKET_DEFS
+        .iter()
+        .find(|(id, _)| *id == raw)
+        .map_or("todos", |(id, _)| *id)
+}
+
+pub(crate) fn action_title(text: &str) -> &str {
+    text.split('\n').next().unwrap_or("").trim()
+}
+
+pub(crate) fn summarize_actions(actions: &[ActionItem]) -> (usize, usize) {
+    let done = actions.iter().filter(|a| a.done).count();
+    let open = actions.len().saturating_sub(done);
+    (open, done)
+}
+
+pub(crate) fn effective_actions(
+    daemon_items: &[ActionItem],
+    optimistic_done: &HashMap<String, (bool, u64)>,
+    pending_captures: &[ActionItem],
+) -> Vec<ActionItem> {
+    let mut merged: Vec<ActionItem> = daemon_items
+        .iter()
+        .cloned()
+        .map(|mut item| {
+            let override_entry = optimistic_done.get(&item.id).or_else(|| {
+                item.client_id
+                    .as_deref()
+                    .and_then(|cid| optimistic_done.get(cid))
+            });
+            if let Some(&(override_done, _)) = override_entry {
+                item.done = override_done;
+            }
+            item
+        })
+        .collect();
+
+    for pending in pending_captures {
+        let exists = merged
+            .iter()
+            .any(|i| i.id == pending.id || i.client_id.as_deref() == Some(pending.id.as_str()));
+        if !exists {
+            let mut item = pending.clone();
+            if let Some(&(override_done, _)) = optimistic_done.get(&item.id) {
+                item.done = override_done;
+            }
+            merged.push(item);
+        }
+    }
+    merged
+}
+
+pub(crate) fn filter_actions<'a>(
+    items: &'a [ActionItem],
+    atlas_filter: Option<&str>,
+    status_filter: ActionStatusFilter,
+) -> Vec<&'a ActionItem> {
+    items
+        .iter()
+        .filter(|item| {
+            let status_ok = match status_filter {
+                ActionStatusFilter::Open => !item.done,
+                ActionStatusFilter::Done => item.done,
+                ActionStatusFilter::All => true,
+            };
+            let atlas_ok = match atlas_filter {
+                None => true,
+                Some(target) => item.atlas_id.as_deref() == Some(target),
+            };
+            status_ok && atlas_ok
+        })
+        .collect()
+}
+
+pub(crate) fn resolve_capture_atlas<'a>(
+    atlases: &'a [ActionAtlas],
+    selected: Option<&str>,
+) -> Option<&'a ActionAtlas> {
+    if let Some(id) = selected
+        && let Some(found) = atlases.iter().find(|a| a.id == id && a.writable)
+    {
+        return Some(found);
+    }
+    atlases.iter().find(|a| a.writable)
+}
+
+pub(crate) fn append_captured_action(
+    existing: &[ActionItem],
+    text: &str,
+    atlas_id: &str,
+    id: String,
+) -> Option<(Vec<ActionItem>, ActionItem)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || atlas_id.trim().is_empty() {
+        return None;
+    }
+    let last_order = existing
+        .iter()
+        .map(|a| a.order.as_str())
+        .filter(|o| !o.is_empty())
+        .max();
+    let created = ActionItem {
+        id: id.clone(),
+        atlas_id: Some(atlas_id.to_string()),
+        kind: None,
+        locked: None,
+        client_id: Some(id),
+        text: trimmed.to_string(),
+        done: false,
+        bucket: "ideas".to_string(),
+        order: order_between(last_order, None),
+    };
+    let mut next = existing.to_vec();
+    next.push(created.clone());
+    Some((next, created))
+}
+
+pub(crate) fn toggle_action_done(
+    items: &[ActionItem],
+    target_id: &str,
+) -> Option<(Vec<ActionItem>, bool)> {
+    let mut next = items.to_vec();
+    let item = next.iter_mut().find(|a| a.id == target_id)?;
+    item.done = !item.done;
+    let new_done = item.done;
+    Some((next, new_done))
+}
+
+pub(crate) fn build_actions_persist_ipc(scope: &str, items: &[ActionItem]) -> String {
+    let mut obj = serde_json::Map::new();
+    obj.insert("t".into(), serde_json::json!("actions:persist"));
+    if !scope.trim().is_empty() {
+        obj.insert("scope".into(), serde_json::json!(scope));
+    }
+    obj.insert("items".into(), serde_json::json!(items));
+    obj.insert("removed".into(), serde_json::json!([]));
+    serde_json::Value::Object(obj).to_string()
+}
+
+fn save_quick_capture(shell: &mut VpShell, window: &mut Window, cx: &mut Context<VpShell>) {
+    let raw_text = shell
+        .actions_panel
+        .capture_input
+        .read(cx)
+        .text()
+        .to_string();
+    let act = &shell.ui.sidebar_state.activity;
+    let Some(target_atlas) = resolve_capture_atlas(
+        &act.actions_atlases,
+        shell.actions_panel.capture_atlas_id.as_deref(),
+    ) else {
+        return;
+    };
+    let atlas_id = target_atlas.id.clone();
+    let scope = act.actions_scope.clone();
+    let current = effective_actions(
+        &act.actions,
+        &shell.actions_panel.optimistic_done,
+        &shell.actions_panel.pending_captures,
+    );
+    let Some((next_items, created)) =
+        append_captured_action(&current, &raw_text, &atlas_id, new_local_action_id())
+    else {
+        return;
+    };
+    shell.actions_panel.pending_captures.push(created);
+    shell
+        .actions_panel
+        .capture_input
+        .update(cx, |input, cx| input.set_text("", window, cx));
+
+    let persist_msg = build_actions_persist_ipc(&scope, &next_items);
+    shell.send_sidebar_ipc(&persist_msg);
+    cx.notify();
+}
+
+fn trigger_actions_refresh(shell: &mut VpShell, cx: &mut Context<VpShell>) {
+    let req = shell.actions_panel.next_refresh_req();
+    let msg = serde_json::json!({
+        "t": "actions:refresh",
+        "req": req,
+    })
+    .to_string();
+    shell.send_sidebar_ipc(&msg);
+    cx.notify();
+}
+
+fn toggle_item_done_and_persist(shell: &mut VpShell, item_id: String, cx: &mut Context<VpShell>) {
+    let act = &shell.ui.sidebar_state.activity;
+    let scope = act.actions_scope.clone();
+    let current = effective_actions(
+        &act.actions,
+        &shell.actions_panel.optimistic_done,
+        &shell.actions_panel.pending_captures,
+    );
+    let Some((next_items, new_done)) = toggle_action_done(&current, &item_id) else {
+        return;
+    };
+    shell
+        .actions_panel
+        .optimistic_done
+        .insert(item_id, (new_done, now_epoch_ms()));
+    let persist_msg = build_actions_persist_ipc(&scope, &next_items);
+    shell.send_sidebar_ipc(&persist_msg);
+    cx.notify();
+}
+
+pub(crate) fn render_actions_panel(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
+    let theme = cx.creo_theme();
+    let act = &shell.ui.sidebar_state.activity;
+    let all_items = effective_actions(
+        &act.actions,
+        &shell.actions_panel.optimistic_done,
+        &shell.actions_panel.pending_captures,
+    );
+    let (open_count, done_count) = summarize_actions(&all_items);
+    let creo_valid = act.auth_targets.get("creo").map(String::as_str) == Some("valid");
+    let creo_in_flight = act.auth_in_flight.as_deref() == Some("creo");
+
+    // --- Quick Capture card ---
+    let writable_atlases: Vec<ActionAtlas> = act
+        .actions_atlases
+        .iter()
+        .filter(|a| a.writable)
+        .cloned()
+        .collect();
+    let selected_capture_atlas = resolve_capture_atlas(
+        &act.actions_atlases,
+        shell.actions_panel.capture_atlas_id.as_deref(),
+    );
+    let capture_selected_idx = selected_capture_atlas
+        .and_then(|sel| writable_atlases.iter().position(|a| a.id == sel.id))
+        .unwrap_or(0);
+    let draft_non_empty = !shell
+        .actions_panel
+        .capture_input
+        .read(cx)
+        .text()
+        .trim()
+        .is_empty();
+    let can_save = draft_non_empty && selected_capture_atlas.is_some();
+
+    let mut capture_card = CreoSurface::new()
+        .elevation(SurfaceElevation::Card)
+        .padding(SurfacePadding::S)
+        .map_div(|d| {
+            d.w_full()
+                .flex()
+                .flex_col()
+                .gap(logical_px(tokens::SPACING_XS))
+        })
+        .child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(to_rgba(theme.text_secondary))
+                .child("Quick Capture"),
+        )
+        .child(shell.actions_panel.capture_input.clone());
+
+    if writable_atlases.is_empty() {
+        capture_card = capture_card.child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child(if creo_valid {
+                    "書き込み可能な Atlas がありません"
+                } else {
+                    "Creo ID にログインすると保存できます"
+                }),
+        );
+    } else {
+        let capture_options: Vec<String> =
+            writable_atlases.iter().map(|a| a.name.clone()).collect();
+        let capture_ids: Vec<String> = writable_atlases.iter().map(|a| a.id.clone()).collect();
+        capture_card = capture_card.child(
+            CreoSelect::new(
+                "actions-capture-atlas",
+                capture_options,
+                capture_selected_idx,
+            )
+            .label("保存先 Atlas")
+            .on_select(cx.listener(move |shell, idx, _win, cx| {
+                shell.actions_panel.capture_atlas_id = capture_ids.get(*idx).cloned();
+                cx.notify();
+            })),
+        );
+    }
+
+    capture_card = capture_card.child(
+        div().w_full().flex().items_center().justify_end().child(
+            CreoButton::new("actions-capture-save", "保存")
+                .variant(CreoButtonVariant::Primary)
+                .size(CreoButtonSize::S)
+                .disabled(!can_save)
+                .on_click(cx.listener(|shell, _ev, window, cx| {
+                    save_quick_capture(shell, window, cx);
+                })),
+        ),
+    );
+
+    // --- Filters: Status segmented + Atlas selector ---
+    let status_segmented = CreoSegmented::new(
+        "actions-status-filter",
+        [
+            format!("Open ({open_count})"),
+            format!("Done ({done_count})"),
+            "All".to_string(),
+        ],
+        shell.actions_panel.status_filter.index(),
+    )
+    .size(CreoSegmentedSize::S)
+    .full_width(true)
+    .on_select(cx.listener(|shell, idx, _win, cx| {
+        shell.actions_panel.status_filter = ActionStatusFilter::from_index(*idx);
+        cx.notify();
+    }));
+
+    let mut filter_block = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(status_segmented);
+
+    if !act.actions_atlases.is_empty() {
+        let mut atlas_labels = Vec::with_capacity(act.actions_atlases.len() + 1);
+        atlas_labels.push("すべての Atlas".to_string());
+        atlas_labels.extend(act.actions_atlases.iter().map(|a| a.name.clone()));
+        let atlas_ids: Vec<String> = act.actions_atlases.iter().map(|a| a.id.clone()).collect();
+        let selected_filter_idx = shell
+            .actions_panel
+            .filter_atlas_id
+            .as_deref()
+            .and_then(|id| atlas_ids.iter().position(|a| a == id))
+            .map_or(0, |i| i + 1);
+
+        filter_block = filter_block.child(
+            CreoSelect::new("actions-atlas-filter", atlas_labels, selected_filter_idx).on_select(
+                cx.listener(move |shell, idx: &usize, _win, cx| {
+                    shell.actions_panel.filter_atlas_id = if *idx == 0 {
+                        None
+                    } else {
+                        atlas_ids.get(idx.saturating_sub(1)).cloned()
+                    };
+                    cx.notify();
+                }),
+            ),
+        );
+    }
+
+    // --- Bucketed items list ---
+    let atlas_name_map: HashMap<&str, &str> = act
+        .actions_atlases
+        .iter()
+        .map(|a| (a.id.as_str(), a.name.as_str()))
+        .collect();
+
+    let filtered = filter_actions(
+        &all_items,
+        shell.actions_panel.filter_atlas_id.as_deref(),
+        shell.actions_panel.status_filter,
+    );
+
+    let mut list_elements: Vec<AnyElement> = Vec::new();
+
+    if !creo_valid && all_items.is_empty() {
+        let login_ipc = auth_action_ipc(act.auth_in_flight.as_deref(), "creo", false);
+        list_elements.push(
+            CreoSurface::new()
+                .elevation(SurfaceElevation::Card)
+                .padding(SurfacePadding::S)
+                .map_div(|d| {
+                    d.w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(logical_px(tokens::SPACING_XS))
+                })
+                .child(
+                    div()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .text_color(to_rgba(theme.text_secondary))
+                        .child("Creo ID 未ログインのため Actions を取得できません。"),
+                )
+                .child(
+                    CreoButton::new(
+                        "actions-creo-login",
+                        if creo_in_flight {
+                            "認証キャンセル"
+                        } else {
+                            "Creo ID にログイン"
+                        },
+                    )
+                    .variant(CreoButtonVariant::Primary)
+                    .size(CreoButtonSize::S)
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell.send_sidebar_ipc(&login_ipc);
+                        cx.notify();
+                    })),
+                )
+                .into_any_element(),
+        );
+    }
+
+    if !act.actions_error.is_empty() {
+        list_elements.push(
+            CreoPill::new(SharedString::from(act.actions_error.clone()))
+                .variant(CreoPillVariant::Warning)
+                .size(CreoPillSize::S)
+                .into_any_element(),
+        );
+    }
+
+    for (bucket_id, bucket_label) in BUCKET_DEFS {
+        let mut bucket_items: Vec<&ActionItem> = filtered
+            .iter()
+            .copied()
+            .filter(|item| canonical_bucket(&item.bucket) == *bucket_id)
+            .collect();
+        if bucket_items.is_empty() {
+            continue;
+        }
+        bucket_items.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+
+        let mut section = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(logical_px(tokens::LAYOUT_GAP_TIGHT))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt(logical_px(tokens::SPACING_XS))
+                    .child(
+                        div()
+                            .text_size(logical_px(10.5))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(to_rgba(theme.text_tertiary))
+                            .child(*bucket_label),
+                    )
+                    .child(
+                        CreoPill::new(SharedString::from(format!("{}", bucket_items.len())))
+                            .variant(CreoPillVariant::Neutral)
+                            .size(CreoPillSize::S),
+                    ),
+            );
+
+        for (item_idx, item) in bucket_items.into_iter().enumerate() {
+            let item_id = item.id.clone();
+            let title = {
+                let t = action_title(&item.text);
+                if t.is_empty() { "(無題)" } else { t }.to_string()
+            };
+            let is_done = item.done;
+            let locked = item.locked.unwrap_or(false);
+            let atlas_tag = if shell.actions_panel.filter_atlas_id.is_none() {
+                item.atlas_id
+                    .as_deref()
+                    .and_then(|id| atlas_name_map.get(id).copied())
+                    .map(str::to_string)
+            } else {
+                None
+            };
+
+            let check_bg = if is_done {
+                to_rgba(theme.semantic_success)
+            } else {
+                to_rgba(theme.surface_surface).alpha(0.0)
+            };
+            let check_border = if is_done {
+                to_rgba(theme.semantic_success)
+            } else {
+                to_rgba(theme.surface_border)
+            };
+
+            let mut check_btn = div()
+                .id(SharedString::from(format!(
+                    "action-toggle-{bucket_id}-{item_idx}-{}",
+                    item.id
+                )))
+                .role(Role::Button)
+                .aria_label(SharedString::from(if is_done {
+                    format!("Mark '{title}' open")
+                } else {
+                    format!("Mark '{title}' done")
+                }))
+                .w(logical_px(18.0))
+                .h(logical_px(18.0))
+                .flex_shrink_0()
+                .rounded(logical_px(tokens::RADIUS_XS))
+                .bg(check_bg)
+                .border_1()
+                .border_color(check_border)
+                .flex()
+                .items_center()
+                .justify_center();
+
+            if is_done {
+                check_btn = check_btn.child(
+                    CreoIcon::new(CreoIconName::Check)
+                        .size(CreoIconSize::Xs)
+                        .color(to_hsla(theme.surface_bg_base)),
+                );
+            }
+
+            if !locked {
+                check_btn = check_btn.cursor_pointer().on_click(cx.listener(
+                    move |shell, _ev, _win, cx| {
+                        toggle_item_done_and_persist(shell, item_id.clone(), cx);
+                    },
+                ));
+            } else {
+                check_btn = check_btn.opacity(0.45);
+            }
+
+            let row = CreoSurface::new()
+                .elevation(SurfaceElevation::Card)
+                .padding(SurfacePadding::Xs)
+                .map_div(|d| {
+                    d.w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(logical_px(tokens::SPACING_XS))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(logical_px(tokens::SPACING_XS))
+                        .child(check_btn)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                                .text_color(to_rgba(if is_done {
+                                    theme.text_tertiary
+                                } else {
+                                    theme.text_primary
+                                }))
+                                .truncate()
+                                .child(SharedString::from(title)),
+                        ),
+                )
+                .children(atlas_tag.map(|tag| {
+                    CreoPill::new(SharedString::from(tag))
+                        .variant(CreoPillVariant::Neutral)
+                        .size(CreoPillSize::S)
+                }));
+
+            section = section.child(row);
+        }
+
+        list_elements.push(section.into_any_element());
+    }
+
+    let header = div()
+        .w_full()
+        .px(logical_px(tokens::SPACING_M))
+        .py(logical_px(tokens::SPACING_S))
+        .border_b_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    div()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(to_rgba(theme.text_primary))
+                        .child("Actions"),
+                )
+                .child(
+                    CreoPill::new(SharedString::from(format!("{open_count}/{done_count}")))
+                        .variant(CreoPillVariant::Brand)
+                        .size(CreoPillSize::S),
+                ),
+        )
+        .child(
+            div()
+                .id("actions-refresh-btn")
+                .role(Role::Button)
+                .aria_label("Refresh actions")
+                .cursor_pointer()
+                .p(logical_px(4.0))
+                .rounded(logical_px(tokens::RADIUS_XS))
+                .hover(move |s| s.bg(to_rgba(theme.surface_bg_emphasis)))
+                .on_click(cx.listener(|shell, _ev, _win, cx| {
+                    trigger_actions_refresh(shell, cx);
+                }))
+                .child(
+                    CreoIcon::new(CreoIconName::Refresh)
+                        .size(CreoIconSize::S)
+                        .color(to_hsla(theme.text_secondary)),
+                ),
+        );
+
+    let top_controls = div()
+        .w_full()
+        .px(logical_px(tokens::SPACING_M))
+        .pt(logical_px(tokens::SPACING_S))
+        .pb(logical_px(tokens::SPACING_XS))
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_S))
+        .child(capture_card)
+        .child(filter_block);
+
+    let scroll_list = CreoScrollList::new("actions-scroll-list")
+        .gap(CreoListGap::S)
+        .padding(SurfacePadding::S)
+        .aria_label("Actions list")
+        .track_scroll(&shell.actions_panel.scroll)
+        .empty_text("該当する Action はありません")
+        .children(list_elements);
+
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(header)
+        .child(top_controls)
+        .child(scroll_list)
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_atlas(id: &str, writable: bool) -> ActionAtlas {
+        ActionAtlas {
+            id: id.into(),
+            name: id.into(),
+            path: format!("/{id}"),
+            writable,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn summarize_actions_counts_open_and_done() {
+        let items = vec![
+            ActionItem {
+                id: "1".into(),
+                done: false,
+                ..Default::default()
+            },
+            ActionItem {
+                id: "2".into(),
+                done: true,
+                ..Default::default()
+            },
+            ActionItem {
+                id: "3".into(),
+                done: false,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(summarize_actions(&items), (2, 1));
+    }
+
+    #[test]
+    fn order_between_maintains_strict_lexicographic_order() {
+        let first = order_between(None, None);
+        let after = order_between(Some(&first), None);
+        let between = order_between(Some(&first), Some(&after));
+        assert!(first < after, "{first} < {after}");
+        assert!(
+            first < between && between < after,
+            "{first} < {between} < {after}"
+        );
+
+        // Regression tests for UTF-8 non-ASCII inputs and zero-padded prefixes:
+        let jp_mid = order_between(Some("あ"), Some("い"));
+        assert!("あ" < jp_mid.as_str() && jp_mid.as_str() < "い", "{jp_mid}");
+
+        let mixed_mid = order_between(Some("a"), Some("あ"));
+        assert!(
+            "a" < mixed_mid.as_str() && mixed_mid.as_str() < "あ",
+            "{mixed_mid}"
+        );
+
+        let jp_tail = order_between(Some("あ"), None);
+        assert!("あ" < jp_tail.as_str(), "{jp_tail}");
+
+        let zero_mid = order_between(Some("a"), Some("a00"));
+        assert!(
+            "a" < zero_mid.as_str() && zero_mid.as_str() < "a00",
+            "{zero_mid}"
+        );
+    }
+
+    #[test]
+    fn sync_optimistic_state_preserves_in_flight_toggles_and_clears_on_scope_switch() {
+        let mut active_scope = "acct-a".to_string();
+        let mut last_rev = 1;
+        let mut optimistic = HashMap::from([("item-1".to_string(), (true, 1_000))]);
+        let mut pending = vec![ActionItem {
+            id: "act-local".into(),
+            ..Default::default()
+        }];
+        let stale_daemon = vec![ActionItem {
+            id: "item-1".into(),
+            done: false,
+            ..Default::default()
+        }];
+
+        // Stale rev arriving 300ms after toggle must NOT wipe optimistic_done.
+        sync_optimistic_state_at(
+            1_300,
+            "acct-a",
+            2,
+            &stale_daemon,
+            &mut active_scope,
+            &mut last_rev,
+            &mut optimistic,
+            &mut pending,
+        );
+        assert_eq!(optimistic.get("item-1"), Some(&(true, 1_000)));
+
+        // Confirmed rev clears the matching entry.
+        let confirmed_daemon = vec![ActionItem {
+            id: "item-1".into(),
+            done: true,
+            ..Default::default()
+        }];
+        sync_optimistic_state_at(
+            1_600,
+            "acct-a",
+            3,
+            &confirmed_daemon,
+            &mut active_scope,
+            &mut last_rev,
+            &mut optimistic,
+            &mut pending,
+        );
+        assert!(optimistic.is_empty());
+
+        // Even if actions_rev never advances (e.g. persist failure), TTL expires the stale override.
+        optimistic.insert("item-failed".into(), (true, 2_000));
+        sync_optimistic_state_at(
+            4_500,
+            "acct-a",
+            3,
+            &confirmed_daemon,
+            &mut active_scope,
+            &mut last_rev,
+            &mut optimistic,
+            &mut pending,
+        );
+        assert!(
+            !optimistic.contains_key("item-failed"),
+            "TTL must expire even when actions_rev is unchanged"
+        );
+
+        // Switching scope wipes pending captures and optimistic edits immediately.
+        optimistic.insert("item-2".into(), (true, 2_000));
+        sync_optimistic_state_at(
+            2_100,
+            "acct-b",
+            1,
+            &[],
+            &mut active_scope,
+            &mut last_rev,
+            &mut optimistic,
+            &mut pending,
+        );
+        assert_eq!(active_scope, "acct-b");
+        assert!(optimistic.is_empty());
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn filter_actions_applies_status_and_atlas_predicates() {
+        let items = vec![
+            ActionItem {
+                id: "a".into(),
+                atlas_id: Some("work".into()),
+                done: false,
+                ..Default::default()
+            },
+            ActionItem {
+                id: "b".into(),
+                atlas_id: Some("work".into()),
+                done: true,
+                ..Default::default()
+            },
+            ActionItem {
+                id: "c".into(),
+                atlas_id: Some("personal".into()),
+                done: false,
+                ..Default::default()
+            },
+        ];
+
+        assert_eq!(
+            filter_actions(&items, None, ActionStatusFilter::Open)
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "c"]
+        );
+        assert_eq!(
+            filter_actions(&items, Some("work"), ActionStatusFilter::Done)
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b"]
+        );
+        assert_eq!(
+            filter_actions(&items, Some("work"), ActionStatusFilter::All).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn capture_and_toggle_produce_valid_actions_persist_payloads() {
+        let atlases = vec![sample_atlas("ro", false), sample_atlas("rw", true)];
+        let target = resolve_capture_atlas(&atlases, Some("ro")).expect("fallback to writable");
+        assert_eq!(target.id, "rw");
+
+        let (items, created) =
+            append_captured_action(&[], "  Ship Wave 2-B\nwith tests ", "rw", "act-1".into())
+                .expect("capture created");
+        assert_eq!(created.id, "act-1");
+        assert_eq!(created.client_id.as_deref(), Some("act-1"));
+        assert_eq!(created.bucket, "ideas");
+        assert_eq!(action_title(&created.text), "Ship Wave 2-B");
+
+        let (toggled, new_done) = toggle_action_done(&items, "act-1").expect("toggle ok");
+        assert!(new_done);
+        let msg = build_actions_persist_ipc("acct-1", &toggled);
+        let v: serde_json::Value = serde_json::from_str(&msg).unwrap();
+        assert_eq!(v["t"], "actions:persist");
+        assert_eq!(v["scope"], "acct-1");
+        assert_eq!(v["items"][0]["done"], true);
+        assert_eq!(v["removed"], serde_json::json!([]));
+    }
+}

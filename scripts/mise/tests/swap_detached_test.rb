@@ -104,6 +104,30 @@ class SwapReadinessTest < Minitest::Test
     assert_equal false, @swap.wait_app_ready(0, timeout: -1)
   end
 
+  def test_wait_app_ready_accepts_gpui_and_legacy_bundle_markers_after_base
+    ENV.delete('VP_SWAP_JOB')
+    Dir.mktmpdir do |dir|
+      log = File.join(dir, 'app.kdl.log')
+      @swap.define_singleton_method(:app_log_path) { log }
+
+      File.write(log, "info ts=\"2026-12-11T00:00:00.000Z\" target=\"vp_app::app\" \"[vp-gpui] ready\"\n")
+      base = File.size(log)
+      assert_equal false, @swap.wait_app_ready(base, timeout: -1), 'base より前の ready 行は無視する'
+
+      File.open(log, 'a') { |f| f.puts('info ts="2026-12-11T00:00:01.000Z" target="vp_app::app" "[vp-gpui] ready"') }
+      assert_equal true, @swap.wait_app_ready(base, timeout: 1)
+
+      base2 = File.size(log)
+      File.open(log, 'a') { |f| f.puts('info ts="2026-12-11T00:00:02.000Z" target="webview" "[vp-bundle] ready"') }
+      assert_equal true, @swap.wait_app_ready(base2, timeout: 1)
+    end
+  end
+
+  def test_release_mac_info_plist_declares_gpui_principal_class
+    release_mac = File.read(File.join(ENV['MISE_PROJECT_ROOT'], '.mise/tasks/release/mac'))
+    assert_includes release_mac, '<key>NSPrincipalClass</key><string>GPUIApplication</string>'
+  end
+
   def test_notice_failure_stops_before_any_restart
     ENV['VP_SWAP_JOB'] = '/nonexistent/swap-test.json'
     events = sandbox_swap

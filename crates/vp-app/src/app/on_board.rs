@@ -1,56 +1,41 @@
 use crate::event_proxy::EventLoopProxy;
 
-use super::boot::Boot;
+use super::boot::WindowRuntime;
 use super::lane_view::{activate_lane, ensure_conversation_attach, mark_lane_canvas_unread};
 use super::state::UiState;
 use crate::daemon::conn::daemon_repo_request;
 use crate::daemon::pollers::resolve_active_repo_path;
 use crate::events::AppEvent;
-use crate::webview::editor_bridge::editor_command_js;
-use crate::webview::push_main;
 
 pub(super) fn editor_command(
-    _ui: &mut UiState,
-    boot: &Boot,
     op: String,
     field_id: Option<String>,
     value: Option<serde_json::Value>,
     resp: tokio::sync::mpsc::UnboundedSender<String>,
 ) {
-    let js = match editor_command_js(&op, field_id.as_deref(), value.as_ref()) {
-        Ok(js) => js,
-        Err(error_json) => {
-            let _ = resp.send(error_json.to_string());
-            return;
-        }
-    };
-    if let Err(e) = boot
-        .webview
-        .evaluate_script_with_callback(&js, move |result| {
-            let _ = resp.send(result);
+    tracing::debug!(
+        "editor_command received before Wave 3 child board WebView: op={op} field_id={field_id:?} value={value:?}"
+    );
+    let _ = resp.send(
+        serde_json::json!({
+            "error": "board webview is not mounted in GPUI Wave 1-A",
+            "op": op,
         })
-    {
-        tracing::warn!("editor bridge: evaluate_script 失敗: {}", e);
-    }
+        .to_string(),
+    );
 }
 
 pub(super) fn canvas_message(
     ui: &mut UiState,
-    boot: &Boot,
+    boot: &WindowRuntime,
     respawn_proxy: &EventLoopProxy<AppEvent>,
     async_action_proxy: &EventLoopProxy<AppEvent>,
     repo_path: String,
     message: serde_json::Value,
 ) {
-    let active_repo = ui
-        .sidebar_state
-        .active_lane_address
-        .as_deref()
-        .and_then(|addr| addr.split('/').next());
     let msg_repo = std::path::Path::new(&repo_path)
         .file_name()
         .and_then(|s| s.to_str());
-    // ⚠️ board_updated には送信元 repo を stamp する。全 repo の root lane が同じ予約名を名乗るので、repo 無しでは箱が衝突する。
     let mut message = message;
     let is_board_update = message.get("type").and_then(|t| t.as_str()) == Some("board_updated")
         && message.get("scope").and_then(|s| s.as_str()) == Some("lane");
@@ -63,54 +48,58 @@ pub(super) fn canvas_message(
             serde_json::Value::String(proj.to_string()),
         );
     }
-    // scope==lane のみ buffer する（board-handler.ts の applyBoardUpdated と対称）。proj 孤児行が lane board を上書きするのを防ぐ。
     if is_board_update && let Some(proj) = msg_repo {
         let lane_key = message
             .get("lane")
             .and_then(|l| l.as_str())
+            .map(vp_paths::canonical_lane_name)
             .unwrap_or(vp_paths::ROOT_LANE_NAME)
             .to_string();
+        let prev = ui
+            .board_snapshots
+            .get(proj)
+            .and_then(|by_lane| by_lane.get(&lane_key));
+        let fresh_count = fresh_new_board_item_count(prev, &message, ui.boot_epoch_ms);
         ui.board_snapshots
             .entry(proj.to_string())
             .or_default()
-            .insert(lane_key, message.clone());
-    }
-    // switch_lane は active を変えるコマンドなので active repo guard の外で処理する（別 repo 発の switch_lane こそ通す）。
-    if message.get("type").and_then(|t| t.as_str()) == Some("switch_lane") {
-        if let (Some(repo), Some(token)) = (msg_repo, message.get("lane").and_then(|l| l.as_str()))
-        {
-            let address = crate::lane_address::address_from_lane_token(repo, token);
-            // switch_lane は全 instance に broadcast されるが、適用するのは focused instance だけ。
-            if ui.win.is_focused {
-                activate_lane(
-                    &address,
-                    &mut ui.sidebar_state,
-                    &mut ui.persist,
-                    &boot.webview,
-                    &mut ui.guards.lane_respawn_triggered,
-                    &boot.rt_handle,
-                    respawn_proxy,
-                    &boot.daemon_conn,
-                );
-                ensure_conversation_attach(
-                    &address,
-                    &ui.sidebar_state,
-                    &mut ui.sessions.conversation_sessions,
-                    &boot.rt_handle,
-                    async_action_proxy,
-                    &boot.daemon_conn,
-                );
-            } else {
-                tracing::debug!("switch_lane skip (not focused): address={}", address);
+            .insert(lane_key.clone(), message.clone());
+        if fresh_count > 0 {
+            let address =
+                resolve_board_lane_address(&ui.sidebar_state, &repo_path, proj, &lane_key);
+            let viewing_board = ui.board_open
+                && ui.viewing_lanes_section
+                && ui.sidebar_state.active_lane_address.as_deref() == Some(address.as_str());
+            if !viewing_board {
+                let entry = ui.sidebar_state.canvas_unread.entry(address).or_insert(0);
+                *entry = entry.saturating_add(fresh_count);
             }
         }
-    } else if is_board_update || (active_repo.is_some() && active_repo == msg_repo) {
-        // ⚠️ board_updated は active repo でなくても流す。webview は (repo, lane) で箱を分けるので、repo 切替がキー差し替えだけで済む。
-        match serde_json::to_value(&message) {
-            Ok(json) => push_main::board_message(&boot.webview, json),
-            Err(e) => {
-                tracing::warn!("CanvasMessage serialize 失敗: {}", e);
-            }
+    }
+    if message.get("type").and_then(|t| t.as_str()) == Some("switch_lane")
+        && let (Some(repo), Some(token)) = (msg_repo, message.get("lane").and_then(|l| l.as_str()))
+    {
+        let address = crate::lane_address::address_from_lane_token(repo, token);
+        if ui.win.is_focused {
+            activate_lane(
+                &address,
+                &mut ui.sidebar_state,
+                &mut ui.persist,
+                &mut ui.guards.lane_respawn_triggered,
+                &boot.rt_handle,
+                respawn_proxy,
+                &boot.daemon_conn,
+            );
+            ensure_conversation_attach(
+                &address,
+                &ui.sidebar_state,
+                &mut ui.sessions.conversation_sessions,
+                &boot.rt_handle,
+                async_action_proxy,
+                &boot.daemon_conn,
+            );
+        } else {
+            tracing::debug!("switch_lane skip (not focused): address={}", address);
         }
     }
 
@@ -123,13 +112,43 @@ pub(super) fn canvas_message(
             .unwrap_or(crate::lane_address::ROOT_LANE_NAME);
         let address = crate::lane_address::address_from_lane_token(repo, token);
         if ui.sidebar_state.active_lane_address.as_deref() != Some(address.as_str()) {
-            mark_lane_canvas_unread(&address, &mut ui.sidebar_state, &boot.webview);
+            mark_lane_canvas_unread(&address, &mut ui.sidebar_state);
         }
     }
 }
 
-pub(super) fn board_mutate(ui: &mut UiState, boot: &Boot, method: String, body: serde_json::Value) {
-    let Some(path) = resolve_active_repo_path(&ui.sidebar_state) else {
+pub(crate) fn resolve_board_mutate_repo_path(state: &crate::pane::SidebarState) -> Option<String> {
+    state
+        .active_lane_address
+        .as_deref()
+        .and_then(|addr| super::lane_view::resolve_repo_path_for_lane(state, addr))
+        .or_else(|| resolve_active_repo_path(state))
+}
+
+fn resolve_board_lane_address(
+    state: &crate::pane::SidebarState,
+    repo_path: &str,
+    proj: &str,
+    lane_key: &str,
+) -> String {
+    let canonical = vp_paths::canonical_lane_name(lane_key);
+    if let Some(lanes) = state.lanes_by_repo.get(repo_path)
+        && let Some(found) = lanes
+            .iter()
+            .find(|l| vp_paths::canonical_lane_name(&l.address.name) == canonical)
+    {
+        return found.address.key();
+    }
+    crate::lane_address::address_from_lane_token(proj, canonical)
+}
+
+pub(super) fn board_mutate(
+    ui: &mut UiState,
+    boot: &WindowRuntime,
+    method: String,
+    body: serde_json::Value,
+) {
+    let Some(path) = resolve_board_mutate_repo_path(&ui.sidebar_state) else {
         tracing::debug!("board mutate skip — active repo 解決失敗");
         return;
     };
@@ -140,4 +159,177 @@ pub(super) fn board_mutate(ui: &mut UiState, boot: &Boot, method: String, body: 
             Err(e) => tracing::warn!("board mutate ({}) 失敗: {}", method, e),
         }
     });
+}
+
+pub(super) fn board_read(
+    boot: &WindowRuntime,
+    proxy: &EventLoopProxy<AppEvent>,
+    repo_path: String,
+    lane: Option<String>,
+) {
+    let conn = boot.daemon_conn.clone();
+    let proxy = proxy.clone();
+    let req_lane = lane.clone();
+    let req_repo = repo_path.clone();
+    boot.rt_handle.spawn(async move {
+        let body = serde_json::json!({
+            "scope": "lane",
+            "lane": req_lane,
+        });
+        match daemon_repo_request(&conn, &req_repo, "read_board", body).await {
+            Ok(payload) => {
+                let _ = proxy.send_event(AppEvent::BoardReadResult {
+                    repo_path: req_repo,
+                    lane: req_lane,
+                    payload,
+                });
+            }
+            Err(e) => tracing::debug!("read_board 失敗: repo={req_repo} err={e}"),
+        }
+    });
+}
+
+pub(super) fn board_read_result(
+    ui: &mut UiState,
+    repo_path: String,
+    lane: Option<String>,
+    payload: serde_json::Value,
+) {
+    let Some(proj) = std::path::Path::new(&repo_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+    else {
+        return;
+    };
+    let lane_key = lane
+        .as_deref()
+        .map(vp_paths::canonical_lane_name)
+        .unwrap_or(vp_paths::ROOT_LANE_NAME)
+        .to_string();
+    let snapshot = serde_json::json!({
+        "type": "board_updated",
+        "scope": "lane",
+        "repo": proj,
+        "lane": lane,
+        "items": payload.get("items").cloned().unwrap_or_else(|| serde_json::json!([])),
+        "cursor": payload.get("cursor").cloned().unwrap_or(serde_json::Value::Null),
+    });
+    ui.board_snapshots
+        .entry(proj.to_string())
+        .or_default()
+        .insert(lane_key, snapshot);
+}
+
+fn fresh_new_board_item_count(
+    prev: Option<&serde_json::Value>,
+    next: &serde_json::Value,
+    boot_epoch_ms: i64,
+) -> u32 {
+    let prev_ids: std::collections::HashSet<&str> = prev
+        .and_then(|v| v.get("items"))
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|it| it.get("id").and_then(|s| s.as_str()))
+        .collect();
+    let Some(items) = next.get("items").and_then(|v| v.as_array()) else {
+        return 0;
+    };
+    let mut count = 0u32;
+    for item in items {
+        let Some(id) = item.get("id").and_then(|s| s.as_str()) else {
+            continue;
+        };
+        if prev_ids.contains(id) {
+            continue;
+        }
+        let created_ms = item
+            .get("createdAt")
+            .or_else(|| item.get("created_at"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.timestamp_millis());
+        if created_ms.is_some_and(|ts| ts >= boot_epoch_ms) {
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_command_returns_structured_unmounted_error_in_wave1() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        editor_command("fields".into(), None, None, tx);
+        let reply = rx.try_recv().expect("sync reply");
+        let parsed: serde_json::Value = serde_json::from_str(&reply).expect("valid json");
+        assert_eq!(parsed["op"], "fields");
+        assert!(parsed["error"].as_str().is_some());
+    }
+
+    #[test]
+    fn fresh_new_board_item_count_ignores_pre_boot_replay_and_counts_new_arrivals() {
+        let boot_ms = chrono::DateTime::parse_from_rfc3339("2026-12-10T10:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let replay = serde_json::json!({
+            "items": [
+                {"id": "old", "createdAt": "2026-12-10T09:50:00Z"}
+            ]
+        });
+        assert_eq!(fresh_new_board_item_count(None, &replay, boot_ms), 0);
+
+        let updated = serde_json::json!({
+            "items": [
+                {"id": "old", "createdAt": "2026-12-10T09:50:00Z"},
+                {"id": "new1", "createdAt": "2026-12-10T10:01:00Z"}
+            ]
+        });
+        assert_eq!(
+            fresh_new_board_item_count(Some(&replay), &updated, boot_ms),
+            1
+        );
+        assert_eq!(
+            fresh_new_board_item_count(Some(&updated), &updated, boot_ms),
+            0
+        );
+    }
+
+    #[test]
+    fn resolve_board_mutate_repo_path_supports_world_lanes_absent_from_processes() {
+        let mut state = crate::pane::SidebarState::default();
+        let world_lane: crate::daemon_wire::LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "world", "name": "lead", "key": "world/lane/lead"},
+            "cwd": "/tmp/world"
+        }))
+        .unwrap();
+        state
+            .lanes_by_repo
+            .insert("/tmp/world".into(), vec![world_lane]);
+        state.active_lane_address = Some("world/lane/lead".into());
+        assert_eq!(
+            resolve_board_mutate_repo_path(&state).as_deref(),
+            Some("/tmp/world")
+        );
+    }
+
+    #[test]
+    fn resolve_board_lane_address_prefers_lanes_by_repo_for_renamed_repos() {
+        let mut state = crate::pane::SidebarState::default();
+        let renamed: crate::daemon_wire::LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "custom-alias", "name": "feat", "key": "custom-alias/lane/feat"},
+            "cwd": "/repos/orig-dir/.vp/lanes/feat"
+        }))
+        .unwrap();
+        state
+            .lanes_by_repo
+            .insert("/repos/orig-dir".into(), vec![renamed]);
+        assert_eq!(
+            resolve_board_lane_address(&state, "/repos/orig-dir", "orig-dir", "feat"),
+            "custom-alias/lane/feat"
+        );
+    }
 }

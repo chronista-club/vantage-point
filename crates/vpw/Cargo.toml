@@ -1,0 +1,25 @@
+[package]
+name = "vpw"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Vantage Point windowless host (Windows) — spawns sibling vp.exe without a console window"
+
+[[bin]]
+name = "vpw"
+path = "src/main.rs"
+
+[dependencies]
+dunce = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
