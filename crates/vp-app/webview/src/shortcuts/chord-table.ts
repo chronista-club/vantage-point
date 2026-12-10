@@ -30,7 +30,7 @@ export const DIRECTIVE_TABLE: Record<string, DirectiveEntry> = {
   },
   d: {
     description:
-      'delete focused entity with 2-click confirm (1 秒以内に 2 回目で execute、 timeout で abort)',
+      '設定で選んだ枠（Chat / Console、既定 shell · Console）を active lane に追加。非 Mac は Ctrl+Shift+D（素の Ctrl+D は shell の EOF に残す）。割り当てなし / lane 未選択なら何もしない',
     semantic: 'focus-preserving',
   },
   l: {

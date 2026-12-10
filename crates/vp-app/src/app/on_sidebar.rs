@@ -24,6 +24,74 @@ pub(super) struct DaemonSettings {
     default_agent: Option<String>,
     default_model: Option<String>,
     default_agent_takes_model: bool,
+    new_pane: Option<serde_json::Value>,
+    /// このスナップショットを取得した時点で daemon に反映済みだった WebView 側の操作番号。
+    confirmed_seq: i64,
+}
+
+pub(super) fn reset_client_settings_seq(ui: &mut UiState) {
+    ui.last_client_settings_seq = 0;
+    if let Some(d) = ui.last_daemon_settings.as_mut() {
+        d.confirmed_seq = 0;
+    }
+}
+
+fn confirmed_daemon_seq(daemon: Option<&DaemonSettings>) -> i64 {
+    daemon.map_or(0, |d| d.confirmed_seq)
+}
+
+#[derive(Debug)]
+pub(super) struct SettingsRpcJob {
+    pub(super) seq: u64,
+    pub(super) client_seq: i64,
+    pub(super) payload: Option<serde_json::Value>,
+}
+
+pub(super) async fn run_settings_rpc_worker<F, Fut>(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<SettingsRpcJob>,
+    mut exec: F,
+) where
+    F: FnMut(SettingsRpcJob) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    while let Some(job) = rx.recv().await {
+        exec(job).await;
+    }
+}
+
+pub(super) fn spawn_settings_rpc_worker(
+    rt_handle: &tokio::runtime::Handle,
+    ev_proxy: EventLoopProxy<AppEvent>,
+    conn: crate::daemon::conn::SharedDaemonConn,
+) -> tokio::sync::mpsc::UnboundedSender<SettingsRpcJob> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<SettingsRpcJob>();
+    rt_handle.spawn(run_settings_rpc_worker(rx, move |job| {
+        let conn = conn.clone();
+        let ev_proxy = ev_proxy.clone();
+        async move {
+            let fetched = match conn.control().await {
+                Ok(control) => {
+                    if let Some(p) = job.payload {
+                        if let Err(e) = control.settings_set(p).await {
+                            tracing::warn!("settings/set 失敗: {e}");
+                        }
+                        crate::daemon::pollers::bump_settings_save_gen();
+                    }
+                    control.settings_get().await.ok()
+                }
+                Err(e) => {
+                    tracing::debug!("settings: daemon に接続できない: {e}");
+                    None
+                }
+            };
+            let _ = ev_proxy.send_event(AppEvent::SettingsDaemonFetched {
+                seq: job.seq,
+                client_seq: job.client_seq,
+                fetched,
+            });
+        }
+    }));
+    tx
 }
 
 pub(super) fn settings_snapshot(
@@ -31,6 +99,7 @@ pub(super) fn settings_snapshot(
     sidebar_state: &SidebarState,
     dev_mode: bool,
     daemon: Option<&DaemonSettings>,
+    seq: Option<i64>,
 ) -> crate::generated::sidebar_ipc::SettingsResult {
     crate::generated::sidebar_ipc::SettingsResult {
         developer_mode: dev_mode,
@@ -44,6 +113,8 @@ pub(super) fn settings_snapshot(
         default_agent: daemon.and_then(|d| d.default_agent.clone()),
         default_model: daemon.and_then(|d| d.default_model.clone()),
         default_agent_takes_model: daemon.is_some_and(|d| d.default_agent_takes_model),
+        new_pane: daemon.and_then(|d| d.new_pane.clone()),
+        seq,
     }
 }
 
@@ -86,15 +157,25 @@ pub(super) fn settings_repo_root_picked(ui: &mut UiState, boot: &Boot, path: Opt
             &ui.sidebar_state,
             ui.dev_mode,
             ui.last_daemon_settings.as_ref(),
+            Some(confirmed_daemon_seq(ui.last_daemon_settings.as_ref())),
         ),
     );
+}
+
+fn should_apply_fetched_settings(seq: u64, latest_seq: u64) -> bool {
+    seq >= latest_seq
 }
 
 pub(super) fn settings_daemon_fetched(
     ui: &mut UiState,
     boot: &Boot,
+    seq: u64,
+    client_seq: i64,
     fetched: Option<serde_json::Value>,
 ) {
+    if !should_apply_fetched_settings(seq, ui.settings_seq) {
+        return;
+    }
     ui.last_daemon_settings = fetched.map(|v| {
         let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
         DaemonSettings {
@@ -106,8 +187,36 @@ pub(super) fn settings_daemon_fetched(
                 .get("default_agent_takes_model")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(false),
+            new_pane: v.get("new_pane").filter(|x| x.is_object()).cloned(),
+            confirmed_seq: client_seq,
         }
     });
+    // 保存した window の ⌘D・アイドル閾値を次の health poll（最大 5 秒）を待たずに切り替える。
+    let mut activity_changed = false;
+    if let Some(minutes) = ui
+        .last_daemon_settings
+        .as_ref()
+        .and_then(|d| d.idle_timeout_minutes)
+        .and_then(|m| u64::try_from(m).ok())
+        .filter(|m| *m > 0)
+        && ui.sidebar_state.activity.idle_timeout_minutes != minutes
+    {
+        ui.sidebar_state.activity.idle_timeout_minutes = minutes;
+        activity_changed = true;
+    }
+    if let Some(prefs) = ui
+        .last_daemon_settings
+        .as_ref()
+        .and_then(|d| d.new_pane.clone())
+        .and_then(|v| serde_json::from_value::<crate::pane::NewPanePrefs>(v).ok())
+        && ui.sidebar_state.activity.new_pane.as_ref() != Some(&prefs)
+    {
+        ui.sidebar_state.activity.new_pane = Some(prefs);
+        activity_changed = true;
+    }
+    if activity_changed {
+        push_sidebar_state(&boot.webview, &ui.sidebar_state);
+    }
     push_sidebar::settings_result(
         &boot.webview,
         settings_snapshot(
@@ -115,6 +224,7 @@ pub(super) fn settings_daemon_fetched(
             &ui.sidebar_state,
             ui.dev_mode,
             ui.last_daemon_settings.as_ref(),
+            Some(client_seq),
         ),
     );
 }
@@ -616,8 +726,10 @@ pub(super) fn sidebar_ipc(
     }
 
     let settings_saved = outcome.settings_save_request.is_some();
+    let mut client_seq_override = None;
     let mut daemon_payload = serde_json::Map::new();
     if let Some(save) = outcome.settings_save_request {
+        client_seq_override = save.seq;
         if let Some(dev) = save.developer_mode {
             ui.dev_mode = dev;
             boot.open_devtools_item.set_enabled(dev);
@@ -643,33 +755,37 @@ pub(super) fn sidebar_ipc(
         if let Some(model) = save.default_model {
             daemon_payload.insert("default_model".into(), serde_json::json!(model));
         }
+        if let Some(order) = save.new_pane_order {
+            daemon_payload.insert("new_pane_order".into(), order);
+        }
+        if let Some(hidden) = save.new_pane_hidden {
+            daemon_payload.insert("new_pane_hidden".into(), hidden);
+        }
+        if let Some(quick) = save.quick_pane {
+            daemon_payload.insert("quick_pane".into(), quick);
+        }
     }
     if outcome.settings_pick_repo_root_request {
         let initial = resolve_default_repo_root(&ui.settings, &ui.sidebar_state);
         spawn_repo_root_picker(async_action_proxy.clone(), initial);
     }
     if outcome.settings_fetch_request || settings_saved {
-        // ⚠️ 書いてから読むを 1 つの task に閉じ込める。2 本に分けると保存より先に読み終えて古い値を表示する。
-        let conn = boot.daemon_conn.clone();
-        let ev_proxy = proxy.clone();
+        // 単一 mpsc worker へ受信順に投入し、daemon への settings/set と settings/get の実行順をクリック順に厳密固定する。
+        ui.settings_seq += 1;
+        let seq = ui.settings_seq;
+        if let Some(cseq) = client_seq_override {
+            ui.last_client_settings_seq = cseq;
+        }
+        let client_seq = ui.last_client_settings_seq;
         let payload =
             (!daemon_payload.is_empty()).then_some(serde_json::Value::Object(daemon_payload));
-        boot.rt_handle.spawn(async move {
-            let fetched = match conn.control().await {
-                Ok(control) => {
-                    if let Some(p) = payload
-                        && let Err(e) = control.settings_set(p).await
-                    {
-                        tracing::warn!("settings/set 失敗: {e}");
-                    }
-                    control.settings_get().await.ok()
-                }
-                Err(e) => {
-                    tracing::debug!("settings: daemon に接続できない: {e}");
-                    None
-                }
-            };
-            let _ = ev_proxy.send_event(AppEvent::SettingsDaemonFetched(fetched));
+        if payload.is_some() {
+            crate::daemon::pollers::bump_settings_save_gen();
+        }
+        let _ = boot.settings_rpc_tx.send(SettingsRpcJob {
+            seq,
+            client_seq,
+            payload,
         });
     }
     if outcome.daemon_restart_request {
@@ -761,5 +877,76 @@ pub(super) fn sidebar_ipc(
                 ));
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod settings_seq_tests {
+    use super::{
+        DaemonSettings, SettingsRpcJob, confirmed_daemon_seq, run_settings_rpc_worker,
+        settings_snapshot, should_apply_fetched_settings,
+    };
+    use crate::pane::SidebarState;
+    use crate::settings::Settings;
+
+    #[test]
+    fn older_settings_fetch_seq_is_rejected_when_newer_save_is_queued() {
+        assert!(!should_apply_fetched_settings(2, 3));
+        assert!(should_apply_fetched_settings(3, 3));
+    }
+
+    #[test]
+    fn repo_root_picked_echoes_confirmed_daemon_seq_not_pending_enqueued_seq() {
+        let settings = Settings {
+            default_repo_root: Some("/picked/repos".into()),
+            ..Default::default()
+        };
+        let sidebar = SidebarState::default();
+        // 保存前の古いキャッシュ（confirmed_seq=0）に未完了の save seq=1 を付けて返さないこと。
+        let cached = DaemonSettings {
+            new_pane: Some(serde_json::json!({ "hidden": [] })),
+            confirmed_seq: 0,
+            ..Default::default()
+        };
+        let snap = settings_snapshot(
+            &settings,
+            &sidebar,
+            false,
+            Some(&cached),
+            Some(confirmed_daemon_seq(Some(&cached))),
+        );
+        assert_eq!(snap.default_repo_root.as_deref(), Some("/picked/repos"));
+        assert_eq!(snap.seq, Some(0));
+    }
+
+    #[tokio::test]
+    async fn settings_rpc_worker_executes_jobs_in_strict_fifo_order() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        for seq in 1..=16 {
+            tx.send(SettingsRpcJob {
+                seq,
+                client_seq: seq as i64,
+                payload: None,
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let executed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let executed_clone = executed.clone();
+        run_settings_rpc_worker(rx, move |job| {
+            let executed_clone = executed_clone.clone();
+            async move {
+                if job.seq % 2 == 1 {
+                    tokio::task::yield_now().await;
+                }
+                executed_clone.lock().unwrap().push(job.seq);
+            }
+        })
+        .await;
+        assert_eq!(
+            *executed.lock().unwrap(),
+            (1..=16).collect::<Vec<u64>>(),
+            "先頭ジョブが yield しても後続ジョブが追い越さず受信順（FIFO）で実行される"
+        );
     }
 }

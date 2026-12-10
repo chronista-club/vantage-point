@@ -282,10 +282,49 @@ describe("newPaneChoices（doc 46 P2 要件 4: Engine × Mode）", () => {
 			{ name: "shell", label: "Shell", chat_capable: false },
 		]);
 		expect(choices).toEqual([
-			{ engine: "claude", engineLabel: "Claude", mode: "tui" },
-			{ engine: "claude", engineLabel: "Claude", mode: "gui" },
-			{ engine: "shell", engineLabel: "Shell", mode: "tui" },
+			{ engine: "claude", engineLabel: "Claude", mode: "tui", quick: false },
+			{ engine: "claude", engineLabel: "Claude", mode: "gui", quick: false },
+			{ engine: "shell", engineLabel: "Shell", mode: "tui", quick: true },
 		]);
+	});
+
+	it("設定で隠した枠は出さない・⌘D の起動先には quick の印を付ける", () => {
+		const choices = newPaneChoices(
+			[
+				{ name: "claude", chat_capable: true },
+				{ name: "shell", chat_capable: false },
+			],
+			{
+				order: [],
+				hidden: [
+					{ engine: "claude", mode: "tui" },
+					{ engine: "shell", mode: "tui" },
+				],
+				quick: { engine: "claude", mode: "gui" },
+			},
+		);
+		expect(choices).toEqual([
+			{ engine: "claude", engineLabel: "claude", mode: "gui", quick: true },
+		]);
+	});
+
+	it("割り当てなし（quick: null）ならどの行にも印を付けない", () => {
+		const choices = newPaneChoices([{ name: "shell", chat_capable: false }], {
+			order: [],
+			hidden: [],
+			quick: null,
+		});
+		expect(choices.map((c) => c.quick)).toEqual([false]);
+	});
+
+	it("設定の並び（order）で engine を並べ替える — agents_list の配列そのものは触らない", () => {
+		const agents = [
+			{ name: "claude", chat_capable: true },
+			{ name: "shell", chat_capable: false },
+		];
+		const choices = newPaneChoices(agents, { order: ["shell", "claude"], hidden: [], quick: null });
+		expect(choices.map((c) => `${c.engine}/${c.mode}`)).toEqual(["shell/tui", "claude/tui", "claude/gui"]);
+		expect(agents.map((a) => a.name)).toEqual(["claude", "shell"]);
 	});
 
 	it("label 未設定なら agent 名をそのまま出す", () => {

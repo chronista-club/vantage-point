@@ -24,6 +24,8 @@ export interface SidebarPushHandlers {
     defaultAgent: string,
     defaultModel: string,
     defaultAgentTakesModel: boolean,
+    newPane: unknown,
+    seq?: number,
   ): void
 }
 
@@ -69,6 +71,8 @@ function apply(msg: IpcEventEnvelope): void {
         msg.default_agent ?? '',
         msg.default_model ?? '',
         msg.default_agent_takes_model,
+        msg.new_pane,
+        msg.seq,
       )
       break
     default: {

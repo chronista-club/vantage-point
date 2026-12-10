@@ -62,6 +62,8 @@ pub(super) struct Boot {
     pub(super) proxy: EventLoopProxy<AppEvent>,
     pub(super) fleet_feedback_tx: tokio::sync::watch::Sender<serde_json::Value>,
     pub(super) actions_persist_tx: tokio::sync::watch::Sender<Option<ActionsPersistPayload>>,
+    pub(super) settings_rpc_tx:
+        tokio::sync::mpsc::UnboundedSender<super::on_sidebar::SettingsRpcJob>,
     pub(super) instance_index: usize,
     app: Rc<AppResources>,
 }
@@ -283,6 +285,11 @@ pub(super) fn open_window(
     spawn_processes_fetch(&rt_handle, proxy.clone(), daemon_conn.clone());
     spawn_activity_poller(&rt_handle, proxy.clone(), daemon_conn.clone());
     spawn_session_title_poller(&rt_handle, proxy.clone());
+    let settings_rpc_tx = super::on_sidebar::spawn_settings_rpc_worker(
+        &rt_handle,
+        proxy.clone(),
+        daemon_conn.clone(),
+    );
 
     let mut ui = UiState::new(
         settings,
@@ -303,6 +310,7 @@ pub(super) fn open_window(
         window,
         proxy,
         actions_persist_tx,
+        settings_rpc_tx,
         fleet_feedback_tx,
         instance_index,
         app,

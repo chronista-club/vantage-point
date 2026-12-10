@@ -134,6 +134,32 @@ pub struct ActivitySnapshot {
     pub actions_error: String,
     #[serde(default)]
     pub actions_imported: bool,
+    /// `+` メニューの非表示枠と ⌘D の起動先（daemon health の投影）。`None` = 未取得 / 旧 daemon で、
+    /// webview は既定（全枠 ON・shell · Console）で動く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub new_pane: Option<NewPanePrefs>,
+}
+
+/// engine × mode（`tui` = Console / `gui` = Chat）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
+pub struct PaneSlot {
+    pub engine: String,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(TS), ts(export, export_to = "webview/src/generated/"))]
+pub struct NewPanePrefs {
+    /// 全 engine の並び（daemon が末尾補完済み）。空 = 旧 daemon（並べ替えない）。
+    #[serde(default)]
+    pub order: Vec<String>,
+    #[serde(default)]
+    pub hidden: Vec<PaneSlot>,
+    /// `None` = 割り当てなし（daemon は実効値を返すので、未設定はここには来ない）。
+    #[serde(default)]
+    pub quick: Option<PaneSlot>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -259,6 +285,31 @@ mod tests {
         assert_eq!(parsed.processes.len(), 1);
         assert!(parsed.processes[0].expanded);
         assert!(!parsed.devices_active);
+    }
+
+    #[test]
+    fn new_pane_prefs_survive_the_sidebar_wire_and_keep_none_distinct() {
+        let health = serde_json::json!({
+            "order": ["shell", "claude"],
+            "hidden": [{ "engine": "codex", "mode": "gui" }],
+            "quick": null
+        });
+        let prefs: NewPanePrefs = serde_json::from_value(health).unwrap();
+        assert_eq!(prefs.quick, None);
+        let mut s = SidebarState::default();
+        assert!(
+            serde_json::to_value(&s).unwrap()["activity"]
+                .get("new_pane")
+                .is_none(),
+            "未取得は省略（webview が既定で動く）"
+        );
+        s.activity.new_pane = Some(prefs);
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(
+            v["activity"]["new_pane"],
+            serde_json::json!({ "order": ["shell", "claude"], "hidden": [{ "engine": "codex", "mode": "gui" }], "quick": null }),
+            "quick: null（割り当てなし）は省略せず運ぶ"
+        );
     }
 
     #[test]

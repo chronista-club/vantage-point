@@ -10,8 +10,6 @@ import { laneAddressKey } from "./lane";
 import { resolveRepoOrder } from "./dnd";
 import { ContextMenu } from "./ContextMenu";
 import {
-	deleteHintLabel,
-	deleteHintVisible,
 	laneSelectHintLabel,
 	laneSelectHintVisible,
 } from "./keybindings";
@@ -130,13 +128,6 @@ export function Shell() {
 			<LanePicker />
 
 			<CommandPalette />
-
-			<Show when={deleteHintVisible()}>
-				<div class="vp-delete-hint">
-					<span class="vp-delete-hint-icon">⚠️</span>
-					<span class="vp-delete-hint-label">{deleteHintLabel()}</span>
-				</div>
-			</Show>
 
 			<Show when={laneSelectHintVisible()}>
 				<div class="vp-lane-select-hint">

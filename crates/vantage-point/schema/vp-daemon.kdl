@@ -141,6 +141,7 @@ protocol "vp-daemon" version="0.5.0" {
                 field "default_agent" type="string" description="新しい lane の既定 agent（claude | codex | agy | grok）。未設定なら省略（既定 claude）。"
                 field "default_model" type="string" description="新しい lane の既定 model alias。**agent が model 単独指定を受け付ける場合のみ**意味を持つ（codex / grok は EngineKind::takes_model_intent が false のため設定できない）。未設定なら省略。"
                 field "default_agent_takes_model" type="bool" required=#true description="実効 agent が VP からの model 指定を受け付けるか。判定の源は engine の能力表明（EngineKind::takes_model_intent）。設定 UI のモデル選択は Chat 部のピッカーへ一本化したが、既存プロトコル・CLI 互換のため維持する。"
+                field "new_pane" type="json" required=#true description="右 rail `+` メニューの候補と ⌘D（非 Mac は Ctrl+Shift+D）の起動先。**実効値**で返す: { order: [engine], hidden: [{ engine, mode }], quick: { engine, mode } | null, quick_default: bool, slots: [{ engine, mode }] }。order は全 engine の並び（明示順 → 残りは list_agents() の既定順）で、`+` メニューと設定の表の行順。mode は tui（Console）| gui（Chat）。hidden は `+` メニューから隠す枠（未設定なら空 = 全枠を出す）。quick は ⌘D で active lane に追加する枠で、null = 割り当てなし。quick_default = quick が未設定で組み込み既定（shell · tui）に倒れているか。slots は選べる全枠（list_agents() 由来。shell は tui のみ）。daemon 再起動不要で反映される。"
             }
         }
         request "settings/set" description="user の「好み」設定を書き換える。**daemon が唯一の書き手**（GUI / CLI はこの RPC に頼む）で、atomic write により partial read が起きない。指定しなかった field は不変、空文字を渡すとその key を消す（= 未設定に戻して組み込み既定へ倒す）。書き込み後の確定値を返すので、呼び手は楽観更新をしなくてよい。" {
@@ -148,12 +149,16 @@ protocol "vp-daemon" version="0.5.0" {
             field "idle_timeout_minutes" type="int" description="アイドルとみなすまでの分数（1 以上）。0 はエラー — 『無効化』の意味を持たせず、1 つの値に時間と有効/無効の 2 性質を兼ねさせないため。"
             field "default_agent" type="string" description="新しい lane の既定 agent。claude | codex | agy | grok（doc 59 P4、2026-12-03 mako 裁定）。空文字 = 未設定に戻す。それ以外はエラー。default_model を明示せずに実効 agent が変化した場合（または空文字で未設定に戻した場合）は旧 default_model を自動でクリアする。"
             field "default_model" type="string" description="新しい lane の既定 model alias。空文字 = 未設定に戻す。**その agent が model を受け付けない場合はエラー**（保存しても無視されるだけの値を黙って書かない）。"
+            field "new_pane_order" type="json" description="`+` メニューと設定の表の engine の並び [engine]。**丸ごと置き換える**。書かなかった engine は既定順（list_agents()）で末尾に補う。重複は 1 つにまとめる。空配列 / 空文字 / null = 既定順に戻す。存在しない engine はエラー。"
+            field "new_pane_hidden" type="json" description="`+` メニューから隠す枠の一覧 [{ engine, mode }]。**丸ごと置き換える**。空配列 / 空文字 / null = 全枠を出す（未設定に戻す）。存在しない engine、mode が tui | gui 以外、Chat を持たない engine（shell）への gui はエラー。"
+            field "quick_pane" type="json" description="⌘D の起動先。{ engine, mode } = その枠、\"none\" = 割り当てなし、\"\" = 未設定に戻す（既定 shell · tui）。null はどちらの意味にも読めるのでエラー。`+` メニューで隠した枠も選べる。検証は new_pane_hidden と同じ。"
             returns "UserSettings" {
                 field "log_level" type="string" description="書き込み後の確定値。未設定なら省略。"
                 field "idle_timeout_minutes" type="int" description="書き込み後の確定値。未設定なら省略。"
                 field "default_agent" type="string" description="書き込み後の確定値。未設定なら省略。"
                 field "default_model" type="string" description="書き込み後の確定値。未設定なら省略。"
                 field "default_agent_takes_model" type="bool" required=#true description="書き込み後の実効 agent が model を受け付けるか。"
+                field "new_pane" type="json" required=#true description="書き込み後の実効値（settings/get と同じ形）。"
             }
         }
         request "host/farewell_log" description="Repo Host の帳簿から見送りの記録を新しい順に返す read-only 照会（doc 44 §7.5）。kind='reclaimed' が「いつ何を見送ったか」、kind='pending' が「人の判断待ちがいつから何回続いているか」。lane_name は記録時点のスナップショット（key は lane_id なので rename でも履歴は動かない）。" {

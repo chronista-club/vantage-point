@@ -1,4 +1,4 @@
-import { createEffect, createSignal, onCleanup, onSettled, Show } from 'solid-js'
+import { createEffect, createSignal, For, onCleanup, onSettled, Show } from 'solid-js'
 import type { JSX } from '@solidjs/web'
 import { Portal } from "@solidjs/web";
 import { sidebar } from "./store";
@@ -14,6 +14,18 @@ import {
 	workspaceSelection,
 } from "./route-store";
 import { sectionOf, settingsRoute } from "./route";
+import {
+	isHiddenSlot,
+	isMacPlatform,
+	isQuickSlot,
+	moveEngine,
+	normalizeNewPanePrefs,
+	sortByEngineOrder,
+	quickShortcutLabel,
+	sameSlot,
+	type NewPanePrefs,
+	type PaneSlot,
+} from "../../new-pane-prefs";
 
 function authButtonLabel(inFlight: string | null, target: "hub" | "creo", valid: boolean): string {
 	if (inFlight === target) return "キャンセル";
@@ -31,6 +43,10 @@ export type SettingsSnapshot = {
 	defaultAgent: string;
 	defaultModel: string;
 	defaultAgentTakesModel: boolean;
+	/** daemon settings/get の `new_pane`（未整形）。daemon 不在 / 旧 daemon なら無い。 */
+	newPane?: unknown;
+	/** Rust が settings:save の seq をそのままエコーした操作番号（無指定の fetch 等は 0）。 */
+	seq?: number;
 };
 
 declare global {
@@ -53,6 +69,9 @@ const [daemonReachable, setDaemonReachable] = createSignal(false);
 const [logLevel, setLogLevel] = createSignal("");
 const [idleMinutes, setIdleMinutes] = createSignal(0);
 const [defaultAgent, setDefaultAgent] = createSignal("");
+const [newPane, setNewPane] = createSignal<NewPaneSettings | null>(null);
+/** 未確認の new-pane 操作番号。より小さい seq の古い応答（fetch=0 や先行 save の後着）で楽観更新を上書きしない。 */
+let latestNewPaneSaveSeq = 0;
 const [checkingUpdate, setCheckingUpdate] = createSignal(false);
 const [updateCheck, setUpdateCheck] = createSignal<UpdateCheckResult>();
 
@@ -81,6 +100,7 @@ export const SETTINGS_ITEMS: readonly { id: string; label: string }[] = [
 	{ id: "hub", label: "hub" },
 	{ id: "creo-id", label: "Creo ID" },
 	{ id: "default-agent", label: "新しい lane の既定" },
+	{ id: "new-pane", label: "+ メニューとショートカット" },
 	{ id: "idle", label: "アイドルとみなす時間" },
 	{ id: "log-level", label: "ログの詳細度" },
 	{ id: "developer-mode", label: "Developer Mode" },
@@ -129,6 +149,12 @@ function handleResult(s: SettingsSnapshot): void {
 	setLogLevel(s.logLevel);
 	setIdleMinutes(s.idleTimeoutMinutes);
 	setDefaultAgent(s.defaultAgent);
+	if (s.seq === undefined) {
+		latestNewPaneSaveSeq = 0;
+		setNewPane(newPaneSettingsOf(s.newPane));
+	} else if (s.seq >= latestNewPaneSaveSeq) {
+		setNewPane(newPaneSettingsOf(s.newPane));
+	}
 	setLoaded(true);
 }
 
@@ -158,6 +184,161 @@ function saveDefaultAgent(value: string): void {
 }
 
 const SELECTABLE_AGENTS = ["", "claude", "codex", "agy", "grok"];
+
+type NewPaneSettings = NewPanePrefs & { slots: PaneSlot[] };
+
+/** 選べる枠は daemon が `slots` で示す（能力表をここに複製しない）。読めなければ null = 未対応。 */
+function newPaneSettingsOf(raw: unknown): NewPaneSettings | null {
+	if (!raw || typeof raw !== "object") return null;
+	const slots = (raw as { slots?: unknown }).slots;
+	if (!Array.isArray(slots)) return null;
+	const prefs = normalizeNewPanePrefs(raw);
+	return {
+		...prefs,
+		slots: normalizeNewPanePrefs({ hidden: slots }).hidden,
+	};
+}
+
+// 表示名だけを持つ（並びは daemon の order）。ここに無い engine は名前のまま出す。
+const ENGINE_LABELS: readonly (readonly [string, string])[] = [
+	["claude", "Claude"],
+	["codex", "Codex"],
+	["agy", "Antigravity"],
+	["grok", "Grok"],
+	["opencode", "OpenCode"],
+	["muse", "Muse"],
+	["shell", "Shell"],
+];
+
+/** 行の並びは daemon の `order`（`+` メニューと同じ）。order が無い旧形なら slots の出現順。 */
+function newPaneEngines(np: NewPaneSettings): { engine: string; label: string }[] {
+	const engines = sortByEngineOrder([...new Set(np.slots.map((s) => s.engine))], (e) => e, np.order);
+	return engines.map((engine) => ({
+		engine,
+		label: ENGINE_LABELS.find(([name]) => name === engine)?.[1] ?? engine,
+	}));
+}
+
+/** 並びは丸ごと送る（daemon は置き換え + 末尾補完）。seq で古い settings:result の後着上書きを防ぎ、最新の応答で確定値を揃える。 */
+function moveRow(_np: NewPaneSettings, engine: string, delta: -1 | 1): void {
+	const cur = newPane();
+	if (!cur) return;
+	const order = moveEngine(newPaneEngines(cur).map((e) => e.engine), engine, delta);
+	const seq = ++latestNewPaneSaveSeq;
+	setNewPane({ ...cur, order });
+	sendIpc({ t: "settings:save", seq, new_pane_order: order });
+}
+
+/** 一覧は丸ごと送る（daemon は置き換え）。seq で古い settings:result の後着上書きを防ぐ。 */
+function toggleHidden(_np: NewPaneSettings, slot: PaneSlot): void {
+	const cur = newPane();
+	if (!cur) return;
+	const next = isHiddenSlot(cur, slot)
+		? cur.hidden.filter((h) => !sameSlot(h, slot))
+		: [...cur.hidden, slot];
+	const seq = ++latestNewPaneSaveSeq;
+	setNewPane({ ...cur, hidden: next });
+	sendIpc({ t: "settings:save", seq, new_pane_hidden: next });
+}
+
+/** 選んでいる枠をもう一度押すと「割り当てなし」。`+` メニューの表示とは独立。 */
+function toggleQuick(_np: NewPaneSettings, slot: PaneSlot): void {
+	const cur = newPane();
+	if (!cur) return;
+	const nextQuick = isQuickSlot(cur, slot) ? null : { engine: slot.engine, mode: slot.mode };
+	const seq = ++latestNewPaneSaveSeq;
+	setNewPane({ ...cur, quick: nextQuick });
+	sendIpc({
+		t: "settings:save",
+		seq,
+		quick_pane: nextQuick ?? "none",
+	});
+}
+
+function NewPaneCell(props: { np: NewPaneSettings; engine: string; label: string; mode: "gui" | "tui" }) {
+	const slotName = () => `${props.label} · ${props.mode === "gui" ? "Chat" : "Console"}`;
+	const slot = (): PaneSlot => ({ engine: props.engine, mode: props.mode });
+	const offered = () => props.np.slots.some((s) => sameSlot(s, slot()));
+	const shown = () => !isHiddenSlot(props.np, slot());
+	const quick = () => isQuickSlot(props.np, slot());
+	const kbd = quickShortcutLabel(isMacPlatform());
+	return (
+		<td>
+			<Show when={offered()} fallback={<span class="vp-np-na">—</span>}>
+				<div class="vp-np-cell" data-slot={`${props.engine}/${props.mode}`}>
+					<button
+						type="button"
+						class={["vp-np-toggle", { on: shown() }]}
+						aria-pressed={shown() ? "true" : "false"}
+						aria-label={`${slotName()} を + メニューに出す`}
+						title={shown() ? "+ メニューに出しています（押すと隠す）" : "+ メニューから隠しています（押すと出す）"}
+						onClick={() => toggleHidden(props.np, slot())}
+					>
+						<span class="vp-settings-knob" />
+					</button>
+					<button
+						type="button"
+						class={["vp-np-kbd", { on: quick() }]}
+						aria-pressed={quick() ? "true" : "false"}
+						aria-label={`${slotName()} を ${kbd} の追加先にする`}
+						title={quick() ? `${kbd} で追加する枠（押すと割り当てなし）` : `${kbd} でこの枠を追加する`}
+						onClick={() => toggleQuick(props.np, slot())}
+					>
+						{kbd}
+					</button>
+				</div>
+			</Show>
+		</td>
+	);
+}
+
+function NewPaneMatrix(props: { np: NewPaneSettings }) {
+	return (
+		<div class="vp-np">
+			<table class="vp-np-table">
+				<thead>
+					<tr>
+						<th />
+						<th />
+						<th>Chat</th>
+						<th>Console</th>
+					</tr>
+				</thead>
+				<tbody>
+					<For each={newPaneEngines(props.np)}>
+						{(e, i) => (
+							<tr data-engine={e.engine}>
+								<td class="vp-np-move">
+									<button
+										type="button"
+										class="vp-np-arrow"
+										aria-label={`${e.label} を上へ`}
+										disabled={i() === 0}
+										onClick={() => moveRow(props.np, e.engine, -1)}
+									>
+										↑
+									</button>
+									<button
+										type="button"
+										class="vp-np-arrow"
+										aria-label={`${e.label} を下へ`}
+										disabled={i() === newPaneEngines(props.np).length - 1}
+										onClick={() => moveRow(props.np, e.engine, 1)}
+									>
+										↓
+									</button>
+								</td>
+								<th>{e.label}</th>
+								<NewPaneCell np={props.np} engine={e.engine} label={e.label} mode="gui" />
+								<NewPaneCell np={props.np} engine={e.engine} label={e.label} mode="tui" />
+							</tr>
+						)}
+					</For>
+				</tbody>
+			</table>
+		</div>
+	);
+}
 
 const LOG_LEVELS = ["", "trace", "debug", "info", "warn", "error"];
 
@@ -211,6 +392,7 @@ export function SettingsPanel() {
 	onCleanup(dismiss);
 
 	onSettled(() => {
+		latestNewPaneSaveSeq = 0;
 		window.vpSettings = { open, handleResult, handleUpdateCheckResult };
 		const onKeyDown = (e: KeyboardEvent) => {
 			if (visible() && e.key === "Escape") {
@@ -322,6 +504,18 @@ export function SettingsPanel() {
 									</div>
 								</Show>
 							</label>
+
+							<div class="vp-settings-row" data-setting="new-pane">
+								<span class="vp-settings-label">+ メニューとショートカット</span>
+								<Show when={daemonReachable()} fallback={<span class="vp-settings-status">daemon 未接続</span>}>
+									<Show
+										when={newPane()}
+										fallback={<span class="vp-settings-status">この daemon は未対応です（daemon を更新すると設定できます）</span>}
+									>
+										{(np) => <NewPaneMatrix np={np()} />}
+									</Show>
+								</Show>
+							</div>
 
 							<label class="vp-settings-row" data-setting="idle" for="vp-set-idle">
 								<span class="vp-settings-label">アイドルとみなす時間</span>
@@ -465,6 +659,24 @@ select.vp-settings-input{cursor:pointer;}
 .vp-settings-knob{position:absolute;top:2px;left:2px;width:11px;height:11px;border-radius:50%;background:rgba(255,255,255,.75);transition:transform .12s;}
 .vp-settings-toggle.on .vp-settings-knob{transform:translateX(13px);}
 .vp-settings-empty{padding:16px;text-align:center;font-size:11px;opacity:.5;}
+/* + メニューと ⌘D：engine × Chat / Console の表。スイッチ = 表示、⌘D のチップ = 起動先（最大 1 つ）。 */
+.vp-np{display:flex;flex-direction:column;gap:6px;min-width:0;}
+.vp-np-table{border-collapse:collapse;font-size:11px;width:auto;}
+.vp-np-table th,.vp-np-table td{padding:3px 10px 3px 0;text-align:left;font-weight:normal;white-space:nowrap;}
+.vp-np-table thead th{font-size:10px;opacity:.55;}
+.vp-np-table tbody th{color:rgba(255,255,255,.85);}
+.vp-np-cell{display:flex;align-items:center;gap:6px;}
+.vp-np-na{opacity:.3;padding-left:9px;}
+.vp-np-table td.vp-np-move{padding-right:6px;}
+.vp-np-arrow{font:inherit;font-size:10px;line-height:1;width:18px;height:18px;padding:0;margin-right:2px;border-radius:4px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.04);color:inherit;cursor:pointer;}
+.vp-np-arrow:hover:not(:disabled){background:rgba(255,255,255,.11);}
+.vp-np-arrow:disabled{opacity:.25;cursor:default;}
+.vp-np-toggle{width:30px;height:17px;flex:0 0 auto;padding:0;border-radius:9px;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.07);cursor:pointer;position:relative;transition:background .12s;}
+.vp-np-toggle.on{background:color-mix(in srgb,var(--sb-conn-auto,#FFF76B),transparent 62%);border-color:color-mix(in srgb,var(--sb-conn-auto,#FFF76B),transparent 45%);}
+.vp-np-toggle.on .vp-settings-knob{transform:translateX(13px);}
+.vp-np-kbd{font:inherit;font-size:9.5px;line-height:1.4;padding:1px 6px;border-radius:5px;border:1px dashed rgba(255,255,255,.18);background:transparent;color:inherit;opacity:.4;cursor:pointer;}
+.vp-np-kbd:hover{opacity:.75;}
+.vp-np-kbd.on{opacity:1;border-style:solid;border-color:color-mix(in srgb,var(--sb-conn-auto,#FFF76B),transparent 35%);background:color-mix(in srgb,var(--sb-conn-auto,#FFF76B),transparent 85%);}
 @container (max-width:480px){
 .vp-settings-panel{margin:8px;width:calc(100% - 16px);}
 .vp-settings-row{grid-template-columns:1fr;gap:4px;}

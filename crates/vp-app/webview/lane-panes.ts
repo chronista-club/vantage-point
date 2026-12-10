@@ -10,6 +10,13 @@ import { boardKey } from "./board-handler";
 import { layoutEngine } from "./layout-host";
 import { installPaneResizers } from "./pane-resize";
 import { focusedOf } from "./console";
+import {
+	DEFAULT_NEW_PANE_PREFS,
+	isHiddenSlot,
+	isQuickSlot,
+	sortByEngineOrder,
+	type NewPanePrefs,
+} from "./new-pane-prefs";
 import { sessionChipPrefix } from "./LaneHeader";
 
 export type PaneRef = {
@@ -157,17 +164,26 @@ export type NewPaneChoice = {
 	engine: string;
 	engineLabel: string;
 	mode: "tui" | "gui";
+	/** ⌘D（非 Mac は Ctrl+Shift+D）の起動先か。行の右端にショートカットを出す。 */
+	quick: boolean;
 };
 
+/** `prefs` 省略 = 設定が届いていない（既定 = 全枠を出し、shell · Console が ⌘D）。 */
 export function newPaneChoices(
 	agents: readonly { name: string; label?: string; chat_capable?: boolean }[],
+	prefs: NewPanePrefs = DEFAULT_NEW_PANE_PREFS,
 ): NewPaneChoice[] {
 	const out: NewPaneChoice[] = [];
-	for (const s of agents) {
+	const push = (engine: string, engineLabel: string, mode: "tui" | "gui") => {
+		const slot = { engine, mode };
+		if (isHiddenSlot(prefs, slot)) return;
+		out.push({ engine, engineLabel, mode, quick: isQuickSlot(prefs, slot) });
+	};
+	for (const s of sortByEngineOrder(agents, (a) => a.name, prefs.order)) {
 		if (!s.name) continue;
 		const engineLabel = s.label && s.label.length > 0 ? s.label : s.name;
-		out.push({ engine: s.name, engineLabel, mode: "tui" });
-		if (s.chat_capable) out.push({ engine: s.name, engineLabel, mode: "gui" });
+		push(s.name, engineLabel, "tui");
+		if (s.chat_capable) push(s.name, engineLabel, "gui");
 	}
 	return out;
 }

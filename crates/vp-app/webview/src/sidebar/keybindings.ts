@@ -2,15 +2,11 @@ import { installDirectiveHandler } from "../shortcuts/chord";
 import { actionByKey } from "./actions/registry";
 import { selectLaneByNumber } from "./actions/handlers";
 import {
-	deleteHintLabel,
-	deleteHintVisible,
 	laneSelectHintLabel,
 	laneSelectHintVisible,
 } from "./directive-state";
 
 export {
-	deleteHintLabel,
-	deleteHintVisible,
 	laneSelectHintLabel,
 	laneSelectHintVisible,
 };

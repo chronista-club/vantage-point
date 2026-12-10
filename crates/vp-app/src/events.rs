@@ -5,7 +5,10 @@ pub enum AppEvent {
     LocalUrlsResult(crate::generated::sidebar_ipc::LocalUrlsResult),
     ReposLoaded(Vec<crate::daemon_wire::RepoInfo>),
     ReposError(String),
-    ActivityUpdate(Box<crate::pane::ActivitySnapshot>),
+    ActivityUpdate {
+        snap: Box<crate::pane::ActivitySnapshot>,
+        poll_gen: u64,
+    },
     SidebarIpc(String),
     /// `resp` が mpsc なのは AppEvent の Clone derive と両立させるため（oneshot は Clone 不可）。
     EditorCommand {
@@ -38,7 +41,12 @@ pub enum AppEvent {
     /// キャンセルは `None` = 既存値を保持（「空にした」と取り違えると設定が黙って消える）。
     SettingsRepoRootPicked(Option<String>),
     /// `None` = daemon に届かなかった（未設定の空 object とは UI の出し方が違う）。
-    SettingsDaemonFetched(Option<serde_json::Value>),
+    /// `seq` は window ごとの FIFO キュー発行順、`client_seq` は WebView 側の操作番号（settings:result へエコーして楽観更新の後着上書きを防ぐ）。
+    SettingsDaemonFetched {
+        seq: u64,
+        client_seq: i64,
+        fetched: Option<serde_json::Value>,
+    },
     PasteText(String),
     OscNotification {
         lane: String,

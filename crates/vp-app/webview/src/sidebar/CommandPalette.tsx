@@ -8,6 +8,7 @@ import {
 	onSettled,
 } from "solid-js";
 import { ACTIONS } from "./actions/registry";
+import { directiveShortcutLabel } from "../shortcuts/chord";
 import type { Action } from "./actions/types";
 
 declare global {
@@ -17,7 +18,6 @@ declare global {
 }
 
 const isMac = navigator.platform.toUpperCase().includes("MAC");
-const MOD = isMac ? "⌘" : "Ctrl+";
 
 const [visible, setVisible] = createSignal(false);
 const [query, setQuery] = createSignal("");
@@ -184,8 +184,7 @@ export function CommandPalette() {
 									</div>
 									<Show when={a.key}>
 										<span class="vp-cp-kbd">
-											{MOD}
-											{a.key?.toUpperCase()}
+											{directiveShortcutLabel(a.key ?? "", isMac)}
 										</span>
 									</Show>
 								</div>

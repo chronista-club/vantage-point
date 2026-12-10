@@ -165,6 +165,13 @@ protocol "sidebar" version="1.0.0" {
             field "idle_timeout_minutes" type="int" optional=#true
             field "default_agent" type="string" optional=#true
             field "default_model" type="string" optional=#true
+            // 右 rail `+` メニューの engine の並び（[engine]、丸ごと置き換え）・非表示枠（[{ engine, mode }]、
+            // 丸ごと置き換え）と ⌘D の起動先（{ engine, mode } | "none" | ""）。形と検証は daemon の
+            // settings/set が正本。
+            field "seq" type="int" optional=#true
+            field "new_pane_order" type="json" optional=#true
+            field "new_pane_hidden" type="json" optional=#true
+            field "quick_pane" type="json" optional=#true
         }
         // Add Repo 初期フォルダの folder picker を開く。選択されたら保存して
         // `settings:result` を返す。⚠️ **キャンセル時は撃たない**
@@ -297,6 +304,11 @@ protocol "sidebar" version="1.0.0" {
             // その agent が model を受け付けるか。false なら model 欄を出さない
             // （codex は VP から model を渡さない = 押しても効かない欄を並べない）。
             field "default_agent_takes_model" type="bool"
+            // `+` メニューと ⌘D の実効値（daemon settings/get の `new_pane` をそのまま運ぶ）:
+            // { order, hidden, quick, quick_default, slots }。daemon 不在 / 旧 daemon なら省略。
+            field "new_pane" type="json" optional=#true
+            // 直前の `settings:save` が付けた操作番号（無指定の fetch 等は 0）。後続の未確定操作を古い応答で上書きしないために返す。
+            field "seq" type="int" optional=#true
             field "daemon_reachable" type="bool"
         }
     }
