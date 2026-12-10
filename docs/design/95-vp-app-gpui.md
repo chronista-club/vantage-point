@@ -14,7 +14,7 @@
 
 1. **`crates/vp-app` 直接置換（二重クレート禁止）**: 旧 WebView フロントエンドは git 履歴に残るため並列クレートは作らず、`crates/vp-app` を直接置換する。純粋 Rust コア資産（`daemon/*`, `lane/*`, `flows/*`, `voice/*`, `file_explorer.rs`, `gear.rs`, `app/persist.rs`, `app/sidebar_ipc.rs` 等）はそのまま継承する。
 2. **Chat + Sidebar の純 GPUI 実装（Wave 1〜2）**: Lrail・Repo/Lane アコーディオン・Status/Usage Strip・Main Workspace・Chat・World・Actions・Devices・Settings を `creo-ui-gpui` プリミティブと DTCG 8 テーマで純 Rust 描画する。
-3. **Board の遅延子 WebView 方式（Wave 3 予定）**: 任意の HTML/CSS/SVG/Canvas を描画する Board ペインのみ、`gpui::Window` の `HasWindowHandle`（`raw-window-handle`）を親にして `wry::WebViewBuilder::build_as_child` で遅延マウントする構成を採る。Wave 1-A では `wry` 依存を一旦外し、純 GPUI 基盤の疎通と Mac/Win CI を先に固める。
+3. **Board の遅延子 WebView 方式（Wave 3 実装済）**: 任意の HTML / SVG / Mermaid を描画する Board ペイン（`src/ui/board_pane.rs`）は、Markdown / Text 系を純 GPUI（`render_markdown` + `CreoSelectableText`）で描画して子 WebView メモリ消費 0 を維持し、`html` / `svg` / `mermaid`（および ` ```mermaid ` を含む Markdown）の時だけ `gpui::Window`（`raw_window_handle::HasWindowHandle`）を親にして `wry::WebViewBuilder::build_as_child` で遅延マウントする。`gpui::canvas` から毎フレーム取得するウィンドウ相対論理矩形を量子化して `set_bounds` を差分同期し、`with_navigation_handler` / `with_new_window_req_handler` で `http(s)://`・`mailto:` を OS 外部ブラウザへ逃がし任意リモート遷移を遮断する。Board 閉鎖・ネイティブ描画への切替・別 Lrail セクション移動・Workspace の `+` ポップオーバー展開時は即座に `set_visible(false)` を呼び、OS 子 View の重なり貫通を防ぐ。ウィンドウクローズ（`on_window_should_close`）と `Quit` 時には子 WebView を確実に teardown / drop する。
 4. **Console（PTY）の最終段（Wave 4 予定）**: Wave 1〜3 の間は Workspace ヘッダの「Open in Terminal」ボタンから OS ネイティブ端末を直接開く導線を提供し、最終段で組み込みネイティブ端末（PTY レンダラ）を統合する。
 
 ## 2. スレッド・非同期境界
@@ -59,17 +59,20 @@ flowchart LR
 
 Wave 2〜4 の並列開発（複数 Neon sub-lane による同時実装）でファイル競合を避けるため、UI 層を以下の境界で分割する。
 
-| モジュール | 責務 | Wave 1-A 状態 | 後続 Wave 担当 |
+| モジュール | 責務 | 現行状態 (Wave 3) | 担当 Wave |
 |---|---|---|---|
-| `src/ui/mod.rs` | `VpShell` ルート View、骨格レイアウト（Lrail + Sidebar Peek + Main Area + Status Strip）、`async_channel` 受信ループ、ショートカット（`Cmd+Q`, `Cmd+[`）、`Persist` 接続 | 実働 | 共通フレーム |
-| `src/ui/lrail.rs` | v0.99.0 準拠 2 段 Lrail（上段 Agents: `Lanes` 未読ドット付 / `World`、下段 User Tools: `Actions` / `Devices` / `Settings` + 開閉トグル） | 実働 | Wave 2 でアイコン・バッジ精緻化 |
-| `src/ui/lanes_panel.rs` | Repo アコーディオン展開/折畳（`process:toggle`）、`lead` + sub-lane 一覧、`PresenceDot` + `CreoPill`（`flow_state` / 未読）・`now` 行、Active Lane 切替（`lane:select`） | **実データ完全動作** | Wave 2 で DnD・sub 作成フォーム・context 操作追加 |
-| `src/ui/status_strip.rs` | Daemon 接続 `PresenceDot`、Hub 接続、`usage.rs` 5 エンジンのクォータ表示・手動 Refresh、Creo テーマ切替 | **実データ完全動作** | Wave 2 で詳細ポップオーバー追加 |
-| `src/ui/workspace.rs` | Active Lane ヘッダ（Repo・Branch・Address・Engine・「Open in Terminal」ボタン）、セッション一覧タブ、ライブ会話プレビュー＋`CreoInput` 単一行送信 | 骨格 + 疎通 | Wave 2 で完全 Chat UI、Wave 3 で Board 子 WebView、Wave 4 で PTY 統合 |
-| `src/ui/world_panel.rs` | World 拠点・Hub ノード一覧 | 集計 View | Wave 2 独立 lane |
-| `src/ui/actions_panel.rs` | Actions（Todo / Atlas）一覧・編集面 | 集計 View | Wave 2 独立 lane |
-| `src/ui/devices_panel.rs` | MIDI / LNX Gear 状態・割当面 | 集計 View | Wave 2〜3 独立 lane |
-| `src/ui/settings_panel.rs` | 開発者モード・Repo Root・Daemon 設定・Creo 8 テーマ選択 | 集計 + テーマ切替 | Wave 2 独立 lane |
+| `src/ui/mod.rs` | `VpShell` ルート View、骨格レイアウト（Lrail + Sidebar Peek + Main Area + Rrail + Status Strip）、`async_channel` 受信ループ、ショートカット（`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+Shift+B`, `Cmd+D`）、`Persist` 接続、クローズ時の子 WebView teardown | **実働** | 共通フレーム |
+| `src/ui/lrail.rs` | v0.99.0 準拠 2 段 Lrail（上段 Agents: `Lanes` 未読ドット付 / `World` 要注目ドット付、下段 User Tools: `Actions` / `Devices` / `Settings` + 開閉トグル） | **実働** | Wave 1〜2-B |
+| `src/ui/lanes_panel.rs` | Repo アコーディオン展開/折畳（`process:toggle`）、並べ替え・Start/Stop/Restart/Remove、`+ Sub` 作成、`lead` + sub-lane 一覧、`LocalUrls` プローブ・Wire Inbox・Active Lane 切替（`lane:select`） | **実働** | Wave 2-B (`#1344`) |
+| `src/ui/status_strip.rs` | Daemon 接続 `PresenceDot`、Hub 接続、`usage.rs` 5 エンジンのクォータ表示・手動 Refresh、Creo テーマ切替 | **実働** | Wave 1〜2-B |
+| `src/ui/workspace.rs` | Active Lane ヘッダ（Repo・Branch・Address・Engine・Board トグル・「Open in Terminal」ボタン）、セッション一覧タブ・Chat⇄TUI 切替・`+` 新規セッションポップオーバー、Agent Chat / TUI カードと Board ペインの分割・最大化レイアウト | **実働** | Wave 2-A (`#1343`) / Wave 3（Wave 4 で PTY 統合予定） |
+| `src/ui/board_pane.rs` | Board ペイン本体（アイテム履歴スタック・cursor 切替・個別削除・Clear・Copy・外部ブラウザエクスポート・50%/65%/最大化幅切替）。Markdown/Text は純 GPUI、HTML/SVG/Mermaid は `gpui::canvas` 矩形同期による遅延 `wry::build_as_child` 子 WebView + CSP/ナビゲーションガード + 重なり回避 `set_visible(false)` | **実働** | Wave 3 |
+| `src/ui/rrail.rs` | Right EdgeRail（36px スリムバー + `Cmd+]` ドロワー）。Board 未読バッジ付きトグルボタン + PRs / Code / Logs 3 タブ | **実働** | Wave 2-A (`#1343`) / Wave 3 |
+| `src/ui/editor_host.rs` | `CreoEditorHost` (`vp-app#0`) による `/link` ライブレイアウト・密度調整統合 | **実働** | Wave 2-B (`#1344`) |
+| `src/ui/world_panel.rs` | World 拠点・Hub ノード一覧と World Lane 選択・接続操作 | **実働** | Wave 2-B (`#1344`) |
+| `src/ui/actions_panel.rs` | Actions（Todo / Atlas）一覧・編集・同期面 | **実働** | Wave 2-B (`#1344`) |
+| `src/ui/devices_panel.rs` | MIDI / LNX Gear 状態カード（`Held` / `Present` / `Offline`、所有者・revision、`.glb`/`.json` マニフェスト検証、Lease ON/OFF `CreoSwitch` + 他プロセス所有時の Takeover 確認）、MIDI Lane Pins（#1〜#8、`midi-pins.json`）、Luau スクリプト・接続ポート・直近 HW 制御フィードバック | **実働** | Wave 3 |
+| `src/ui/settings_panel.rs` | 開発者モード・Repo Root・Daemon 設定・アップデート確認・Creo 8 テーマ選択 | **実働** | Wave 2-B (`#1344`) |
 
 ## 4. やってはいけない
 
@@ -82,5 +85,9 @@ Wave 2〜4 の並列開発（複数 Neon sub-lane による同時実装）でフ
 
 ## Status log
 
-- 2026-12-10: Wave 1-A 着手・初版作成（Rust `1.100.1` 統一、旧 WebView フロントエンド撤去、`EventLoopProxy` の `async-channel` 化、実 `vp-daemon` 接続の GPUI `VpShell` 基盤構築）。
-- 2026-12-10: Wave 2-A（`gpui-chat-core`）実装完了 — 純 Rust 会話状態機械（`src/chat/model.rs`）、選択コピー可能な GFM Markdown レンダラ（`src/chat/markdown.rs` + `CreoSelectableText` + コードブロック Copy ボタン）、対話カード一式（`ask_question` / Permission / `ExitPlanMode` / Codex 対話・MCP elicitation・Queue）・Engine 設定バー・`CreoTextarea` 複数行 Composer + 画像添付（5MB 上限 / 純 Rust RFC 4648 base64）+ 音声入力（`VoiceStart`/`VoiceStop`/`VoiceResult`）、Workspace ヘッダ強化（セッションタブ開閉・Chat⇄TUI 切替・`+` ポップオーバー・`⌘D` / `Ctrl+D`）、Right EdgeRail（`src/ui/rrail.rs`: 36px スリムバー + `⌘]` / `Ctrl+]` 開閉ドロワー、PRs / Code / Logs 3 タブ）を実装。
+- 2026-12-10: Wave 1-A（`#1342`）完了 — Rust `1.100.1` 統一、旧 WebView フロントエンド撤去、`EventLoopProxy` の `async-channel` 化、実 `vp-daemon` 接続の GPUI `VpShell` 基盤構築。
+- 2026-12-10: Wave 2-A（`#1343`, `gpui-chat-core`）完了 — 純 Rust 会話状態機械（`src/chat/model.rs`）、選択コピー可能な GFM Markdown レンダラ（`src/chat/markdown.rs` + `CreoSelectableText` + コードブロック Copy ボタン）、対話カード一式（`ask_question` / Permission / `ExitPlanMode` / Codex 対話・MCP elicitation・Queue）・Engine 設定バー・`CreoTextarea` 複数行 Composer + 画像添付（5MB 上限 / 純 Rust RFC 4648 base64）+ 音声入力（`VoiceStart`/`VoiceStop`/`VoiceResult`）、Workspace ヘッダ強化（セッションタブ開閉・Chat⇄TUI 切替・`+` ポップオーバー・`⌘D` / `Ctrl+D`）、Right EdgeRail（`src/ui/rrail.rs`: 36px スリムバー + `⌘]` / `Ctrl+]` 開閉ドロワー、PRs / Code / Logs 3 タブ）を実装。
+- 2026-12-10: Wave 2-B（`#1344`）完了 — Sidebar 全パネル（Lanes の `+ Repo` / `+ Sub` / LocalUrls / Wire Inbox、World、Actions、Settings）と `CreoEditorHost`（`vp-app#0`、`src/ui/editor_host.rs`）ライブ調整統合を実装。
+- 2026-12-10: Wave 3（`gpui-board-and-devices`）完了 — 普段使い MVP 完成：
+  - Board ペイン（`src/ui/board_pane.rs`, `src/app/on_board.rs`, `src/ui/workspace.rs`, `src/ui/rrail.rs`）: 純 GPUI Markdown/Text 描画（子 WebView メモリ 0）と、`html` / `svg` / `mermaid` / ` ```mermaid ` 含有 Markdown 専用の遅延 `wry 0.56` `build_as_child` 子 WebView のハイブリッド切替を実装。`gpui::canvas` によるウィンドウ相対論理矩形同期、Creo テーマ同期 CSS 変数＆CSP 注入、`http(s)://`・`mailto:` クリックの外部ブラウザ委譲（任意リモート遷移遮断）、Board 閉鎖・ネイティブ切替・別セクション移動・`+` ポップオーバー表示時の即時 `set_visible(false)` 重なり保護、ウィンドウクローズ/`Quit` 時の確実な drop を完備。
+  - Devices パネル（`src/ui/devices_panel.rs`, `src/app/on_misc.rs`）: `devices/midi-use` RPC 連携による Gear 稼働カード（`Held` / `Present` / `Offline`、所有者・revision、`.glb`/`.json` マニフェスト検証、Lease ON/OFF `CreoSwitch` と他クライアント所有時の明示的 Takeover 確認）、`midi-pins.json` 連携の MIDI Lane Pins（#1〜#8 割当・ジャンプ・解除）、Luau スクリプト状態・接続ポート・直近 HW 制御フィードバック表示を本実装。

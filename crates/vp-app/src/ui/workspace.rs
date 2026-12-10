@@ -57,6 +57,7 @@ pub(crate) fn render_workspace(
     let theme = cx.creo_theme();
     let Some((repo_path, lane)) = find_active_lane(shell).map(|(r, l)| (r.to_string(), l.clone()))
     else {
+        shell.board_ui.hide_webview();
         return div()
             .flex_1()
             .size_full()
@@ -144,6 +145,17 @@ pub(crate) fn render_workspace(
     }
 
     let open_cwd = cwd.clone();
+    let board_open = shell.board_ui.open;
+    let board_unread = shell.active_lane_board_unread();
+    let board_count = shell.active_lane_board_count();
+    let board_btn_label = if board_unread > 0 {
+        format!("Board ({board_unread} new)")
+    } else if board_count > 0 {
+        format!("Board ({board_count})")
+    } else {
+        "Board".to_string()
+    };
+
     let header = div()
         .w_full()
         .px(logical_px(tokens::SPACING_M))
@@ -184,13 +196,32 @@ pub(crate) fn render_workspace(
                 .child(meta_pills),
         )
         .child(
-            CreoButton::new("ws-open-terminal", "Open in Terminal")
-                .variant(CreoButtonVariant::Secondary)
-                .size(CreoButtonSize::S)
-                .disabled(cwd.is_empty())
-                .on_click(cx.listener(move |shell, _ev, _win, _cx| {
-                    shell.open_lane_in_terminal(open_cwd.clone());
-                })),
+            div()
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    CreoButton::new("ws-toggle-board", SharedString::from(board_btn_label))
+                        .variant(if board_open || board_unread > 0 {
+                            CreoButtonVariant::Primary
+                        } else {
+                            CreoButtonVariant::Secondary
+                        })
+                        .size(CreoButtonSize::S)
+                        .selected(board_open)
+                        .on_click(cx.listener(|shell, _ev, _win, cx| {
+                            shell.toggle_board(cx);
+                        })),
+                )
+                .child(
+                    CreoButton::new("ws-open-terminal", "Open in Terminal")
+                        .variant(CreoButtonVariant::Secondary)
+                        .size(CreoButtonSize::S)
+                        .disabled(cwd.is_empty())
+                        .on_click(cx.listener(move |shell, _ev, _win, _cx| {
+                            shell.open_lane_in_terminal(open_cwd.clone());
+                        })),
+                ),
         );
 
     // 2. Session Tabs Row + `+` New Session Menu
@@ -429,6 +460,42 @@ pub(crate) fn render_workspace(
         )
     };
 
+    let main_content: AnyElement = if shell.board_ui.open {
+        let board_el = super::board_pane::render_board_pane(shell, &repo_path, &lane, cx);
+        if shell.board_ui.width_mode == super::board_pane::BoardWidthMode::Maximized {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_row()
+                .child(board_el)
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_row()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .child(body),
+                )
+                .child(board_el)
+                .into_any_element()
+        }
+    } else {
+        shell.board_ui.hide_webview();
+        body
+    };
+
     let mut root = div()
         .flex_1()
         .min_h_0()
@@ -442,7 +509,7 @@ pub(crate) fn render_workspace(
         root = root.child(popover);
     }
 
-    root.child(body).into_any_element()
+    root.child(main_content).into_any_element()
 }
 
 fn render_new_pane_popover(shell: &VpShell, lane: &str, cx: &mut Context<VpShell>) -> AnyElement {

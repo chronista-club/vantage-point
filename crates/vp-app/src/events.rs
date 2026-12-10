@@ -117,6 +117,15 @@ pub enum AppEvent {
         method: String,
         body: serde_json::Value,
     },
+    BoardRead {
+        repo_path: String,
+        lane: Option<String>,
+    },
+    BoardReadResult {
+        repo_path: String,
+        lane: Option<String>,
+        payload: serde_json::Value,
+    },
     TerminalOutput {
         lane: String,
         session: u32,

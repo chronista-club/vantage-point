@@ -1,6 +1,7 @@
 //! Native GPUI root shell (`VpShell`) and modular Wave 2-ready panel views.
 
 pub mod actions_panel;
+pub mod board_pane;
 pub mod devices_panel;
 pub mod editor_host;
 pub mod lanes_panel;
@@ -36,15 +37,19 @@ static NEXT_CHAT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
 const DEFAULT_SIDEBAR_WIDTH_PX: f32 = editor_host::DEFAULT_SIDEBAR_WIDTH_PX;
 
-actions!(vp_shell, [Quit, ToggleSidebar, ToggleRrail, QuickNewPane]);
+actions!(
+    vp_shell,
+    [Quit, ToggleSidebar, ToggleRrail, ToggleBoard, QuickNewPane]
+);
 
-/// Register top-level GPUI keyboard shortcuts (`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+D`) and native macOS menus.
+/// Register top-level GPUI keyboard shortcuts (`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+Shift+B`, `Cmd+D`) and native macOS menus.
 pub fn bind_shell_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-[", ToggleSidebar, None),
         KeyBinding::new("cmd-]", ToggleRrail, None),
+        KeyBinding::new("cmd-shift-b", ToggleBoard, None),
         KeyBinding::new("cmd-d", QuickNewPane, None),
     ]);
     #[cfg(not(target_os = "macos"))]
@@ -52,6 +57,7 @@ pub fn bind_shell_keys(cx: &mut App) {
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new("ctrl-[", ToggleSidebar, None),
         KeyBinding::new("ctrl-]", ToggleRrail, None),
+        KeyBinding::new("ctrl-shift-b", ToggleBoard, None),
         KeyBinding::new("ctrl-d", QuickNewPane, None),
     ]);
 
@@ -66,6 +72,7 @@ pub fn bind_shell_keys(cx: &mut App) {
             items: vec![
                 MenuItem::action("Toggle Sidebar", ToggleSidebar),
                 MenuItem::action("Toggle Right Panel", ToggleRrail),
+                MenuItem::action("Toggle Board", ToggleBoard),
                 MenuItem::action("New Quick Session", QuickNewPane),
             ],
             disabled: false,
@@ -93,10 +100,12 @@ pub struct VpShell {
     pub(crate) chat_scroll: ScrollHandle,
     pub(crate) chat_input: Entity<CreoTextarea>,
     pub(crate) chat_ui: crate::chat::view::ChatUiState,
+    pub(crate) board_ui: board_pane::BoardUiState,
     pub(crate) rrail_ui: rrail::RrailUiState,
     pub(crate) editor_host: Entity<creo_ui_gpui::CreoEditorHost>,
     pub(crate) lanes_panel: lanes_panel::LanesPanelState,
     pub(crate) actions_panel: actions_panel::ActionsPanelState,
+    pub(crate) devices_panel: devices_panel::DevicesPanelState,
     pub(crate) settings_panel: settings_panel::SettingsPanelState,
     focus_handle: FocusHandle,
 }
@@ -188,11 +197,12 @@ impl VpShell {
         })
         .detach();
 
-        // Save geometry + open=false when user closes the window explicitly.
+        // Save geometry + open=false and tear down any lazy child WebView when user closes the window.
         let close_weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             let metrics = capture_window_metrics(window);
             let _ = close_weak.update(cx, |shell, _cx| {
+                shell.board_ui.teardown();
                 shell.midi_target.close(shell.runtime.window_id);
                 on_window::close_requested(&mut shell.ui, &shell.runtime, metrics);
             });
@@ -218,6 +228,8 @@ impl VpShell {
         })
         .detach();
 
+        let board_ui = board_pane::BoardUiState::new(runtime.rt_handle.clone());
+
         Self {
             runtime,
             ui,
@@ -228,10 +240,12 @@ impl VpShell {
             chat_scroll: ScrollHandle::new(),
             chat_input,
             chat_ui: crate::chat::view::ChatUiState::default(),
+            board_ui,
             rrail_ui: rrail::RrailUiState::new(right_open),
             editor_host,
             lanes_panel,
             actions_panel,
+            devices_panel: devices_panel::DevicesPanelState::default(),
             settings_panel,
             focus_handle,
         }
@@ -243,8 +257,25 @@ impl VpShell {
         let mut wire_unread_updates: Vec<(String, usize)> = Vec::new();
         let mut saw_settings_fetched = false;
         let mut saw_activity_update = false;
+        let mut saw_gears_event = false;
         for routed in batch {
             match &routed.event {
+                AppEvent::MidiUseResult { payload } => {
+                    self.devices_panel.on_midi_use_result(payload);
+                }
+                AppEvent::CanvasMessage { message, .. } => {
+                    if message.get("type").and_then(|v| v.as_str()) == Some("board_updated") {
+                        self.board_ui.selected_item_by_lane.clear();
+                    }
+                }
+                AppEvent::BoardReadResult { .. } => {
+                    self.board_ui.selected_item_by_lane.clear();
+                }
+                AppEvent::DeviceEvent { payload } => {
+                    if payload.get("kind").and_then(|v| v.as_str()) == Some("gears") {
+                        saw_gears_event = true;
+                    }
+                }
                 AppEvent::WireHistoryResult { address, payload } => {
                     if let Some(unread) = self.lanes_panel.on_wire_history_result(address, payload)
                     {
@@ -299,24 +330,67 @@ impl VpShell {
             }
         }
         if should_quit {
+            self.board_ui.teardown();
             self.ui.persist.save();
             cx.quit();
             return;
         }
         self.flush_pending_followups();
         self.sync_rrail_subscriptions();
+        self.ensure_active_board_loaded();
+        if saw_gears_event
+            && self.active_section == NavSection::Devices
+            && !self.devices_panel.pending_request
+        {
+            self.refresh_midi_devices(cx);
+            return;
+        }
         cx.notify();
     }
 
     pub(crate) fn select_section(&mut self, section: NavSection, cx: &mut Context<Self>) {
         let prev = self.active_section;
         self.active_section = section;
+        self.ui.viewing_lanes_section = section == NavSection::Lanes;
+        if section != NavSection::Lanes {
+            self.board_ui.hide_webview();
+        }
         self.lanes_panel.clear_confirmations();
         self.settings_panel.confirm_daemon_restart = false;
         if section == NavSection::Devices && prev != NavSection::Devices {
+            self.remember_active_lane_for_devices();
             self.send_sidebar_ipc(r#"{"t":"devices:select"}"#);
+            self.refresh_midi_devices(cx);
         } else if prev == NavSection::Devices && section != NavSection::Devices {
+            self.devices_panel.pending_takeover = None;
             self.send_sidebar_ipc(r#"{"t":"devices:close"}"#);
+            if section == NavSection::Lanes
+                && self.ui.sidebar_state.active_lane_address.is_none()
+                && let Some(last) = self.devices_panel.last_active_lane.clone()
+            {
+                let exists = self
+                    .ui
+                    .sidebar_state
+                    .lanes_by_repo
+                    .get(&last.path)
+                    .is_some_and(|lanes| lanes.iter().any(|l| l.address.key() == last.address));
+                if exists {
+                    let msg = serde_json::json!({
+                        "t": "lane:select",
+                        "path": last.path,
+                        "address": last.address,
+                    })
+                    .to_string();
+                    self.send_sidebar_ipc(&msg);
+                    self.sync_rrail_subscriptions();
+                }
+            }
+        }
+        if section == NavSection::Lanes && self.board_ui.open {
+            if let Some(addr) = self.ui.sidebar_state.active_lane_address.clone() {
+                self.ui.sidebar_state.canvas_unread.remove(&addr);
+            }
+            self.ensure_active_board_loaded();
         }
         if section == NavSection::Settings && prev != NavSection::Settings {
             self.send_sidebar_ipc(r#"{"t":"settings:fetch"}"#);
@@ -381,6 +455,7 @@ impl VpShell {
         .to_string();
         self.send_sidebar_ipc(&msg);
         self.sync_rrail_subscriptions();
+        self.ensure_active_board_loaded();
         cx.notify();
     }
 
@@ -391,6 +466,13 @@ impl VpShell {
         cx: &mut Context<Self>,
     ) {
         self.active_section = NavSection::Lanes;
+        self.ui.viewing_lanes_section = true;
+        self.board_ui.confirm_clear = false;
+        self.devices_panel.pending_takeover = None;
+        self.devices_panel.last_active_lane = Some(devices_panel::PinLaneTarget {
+            path: repo_path.clone(),
+            address: address.clone(),
+        });
         let msg = serde_json::json!({
             "t": "lane:select",
             "path": repo_path,
@@ -399,6 +481,7 @@ impl VpShell {
         .to_string();
         self.send_sidebar_ipc(&msg);
         self.sync_rrail_subscriptions();
+        self.ensure_active_board_loaded();
         cx.notify();
     }
 
@@ -467,6 +550,7 @@ impl VpShell {
     }
 
     fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        self.board_ui.teardown();
         let metrics = capture_window_metrics(window);
         self.ui.persist.save_on_quit(metrics);
         cx.quit();
@@ -483,6 +567,10 @@ impl VpShell {
 
     fn on_toggle_rrail(&mut self, _: &ToggleRrail, _window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_rrail(cx);
+    }
+
+    fn on_toggle_board(&mut self, _: &ToggleBoard, _window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_board(cx);
     }
 
     fn on_quick_new_pane(
@@ -592,6 +680,7 @@ impl Render for VpShell {
             .on_action(cx.listener(Self::on_quit))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_rrail))
+            .on_action(cx.listener(Self::on_toggle_board))
             .on_action(cx.listener(Self::on_quick_new_pane))
             .size_full()
             .flex()

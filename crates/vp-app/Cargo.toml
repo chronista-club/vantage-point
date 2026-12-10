@@ -30,6 +30,9 @@ gpui_platform = { version = "0.3.0", default-features = false, features = ["font
 creo-ui = { git = "https://github.com/chronista-club/creo-ui.git", rev = "257a204e4ac3800020502c5cde233893f48ae8b2" }
 creo-ui-gpui = { git = "https://github.com/chronista-club/creo-ui.git", rev = "257a204e4ac3800020502c5cde233893f48ae8b2" }
 
+# Board ペイン専用: 任意の HTML / SVG / Mermaid を描画する遅延子 WebView (`build_as_child`)
+wry = "0.56"
+
 # Menu + tray (crossplat)
 muda = "0.19"
 tray-icon = "0.24"
