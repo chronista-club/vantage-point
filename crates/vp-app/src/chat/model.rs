@@ -900,6 +900,13 @@ pub struct ChatState {
     pub context_window: Option<u64>,
     pub now_line: Option<String>,
     pub replaying: bool,
+    /// Monotonic counter incremented each time a bulk history load completes
+    /// (`replay_end` or `codex_history`), used by the UI to snap to bottom.
+    pub history_load_seq: u64,
+    /// Monotonic counter incremented on every timeline/dock content mutation
+    /// (messages, chunks, parallel tool updates, merged subagent text, Codex
+    /// interactions/queue, notices, plan, submissions), used for auto-scroll.
+    pub content_rev: u64,
     pub notice_replay_active: bool,
     pub replay_notices: Vec<String>,
     pub live_notices: Vec<String>,
@@ -924,6 +931,10 @@ impl ChatState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn bump_content_rev(&mut self) {
+        self.content_rev = self.content_rev.wrapping_add(1);
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -1021,6 +1032,7 @@ impl ChatState {
             image_count,
             images,
         });
+        self.bump_content_rev();
         true
     }
 
@@ -1046,13 +1058,18 @@ impl ChatState {
             if let Some(d) = decision {
                 *dst_decision = Some(d);
             }
+            self.bump_content_rev();
         }
     }
 
     /// Dismiss a live notice banner.
     pub fn dismiss_notice(&mut self, message: &str) {
+        let before = self.live_notices.len() + self.replay_notices.len();
         self.live_notices.retain(|m| m != message);
         self.replay_notices.retain(|m| m != message);
+        if self.live_notices.len() + self.replay_notices.len() != before {
+            self.bump_content_rev();
+        }
     }
 
     /// Clear a failed submission after recovering its text/images into the composer.
@@ -1062,6 +1079,7 @@ impl ChatState {
             .as_ref()
             .is_some_and(|s| s.status == SubmissionStatus::Failed)
         {
+            self.bump_content_rev();
             self.submission.take()
         } else {
             None
@@ -1221,22 +1239,27 @@ impl ChatState {
         match kind {
             "codex_interactions" => {
                 self.fold_codex_interactions(ev);
+                self.bump_content_rev();
                 return;
             }
             "codex_interaction_result" => {
                 self.fold_codex_interaction_result(ev);
+                self.bump_content_rev();
                 return;
             }
             "codex_requests" => {
                 self.fold_codex_legacy_requests(ev);
+                self.bump_content_rev();
                 return;
             }
             "codex_response" => {
                 self.fold_codex_interaction_result(ev);
+                self.bump_content_rev();
                 return;
             }
             "codex_queue" => {
                 self.fold_codex_queue(ev);
+                self.bump_content_rev();
                 return;
             }
             "codex_config" => {
@@ -1245,6 +1268,7 @@ impl ChatState {
             }
             "submit_result" => {
                 self.fold_submit_result(ev);
+                self.bump_content_rev();
                 return;
             }
             "codex_permission_applied" => {
@@ -1283,6 +1307,7 @@ impl ChatState {
         }
 
         self.last_event = Some(kind.to_string());
+        self.bump_content_rev();
 
         match kind {
             "codex_history" => self.fold_codex_history(ev),
@@ -1315,6 +1340,7 @@ impl ChatState {
             "replay_end" => {
                 self.notice_replay_active = false;
                 self.replaying = false;
+                self.history_load_seq = self.history_load_seq.wrapping_add(1);
                 self.is_streaming = ev
                     .get("in_flight")
                     .and_then(Value::as_bool)
@@ -2744,5 +2770,30 @@ mod tests {
         assert_eq!(choices[1].mode, "gui");
         assert!(choices[1].quick);
         assert!(!choices.iter().any(|c| c.engine == "agy" && c.mode == "tui"));
+    }
+
+    #[test]
+    fn replay_end_and_codex_history_increment_history_load_seq() {
+        let mut state = ChatState::new();
+        assert_eq!(state.history_load_seq, 0);
+
+        state.fold_event(&json!({"kind": "replay_start"}));
+        state.fold_event(&json!({"kind": "user_message", "text": "hello"}));
+        state.fold_event(&json!({"kind": "message_chunk", "text": "world"}));
+        assert_eq!(state.history_load_seq, 0);
+
+        state.fold_event(&json!({"kind": "replay_end", "in_flight": false}));
+        assert_eq!(state.history_load_seq, 1);
+
+        state.fold_event(&json!({
+            "kind": "codex_history",
+            "thread_id": "t-1",
+            "in_flight": false,
+            "events": [
+                {"kind": "user_message", "text": "q"},
+                {"kind": "message_chunk", "text": "a"}
+            ]
+        }));
+        assert_eq!(state.history_load_seq, 2);
     }
 }
