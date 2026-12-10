@@ -2,6 +2,7 @@
 
 pub mod actions_panel;
 pub mod devices_panel;
+pub mod editor_host;
 pub mod lanes_panel;
 pub mod lrail;
 pub mod rrail;
@@ -33,8 +34,7 @@ use crate::session_state::SidebarForm;
 
 static NEXT_CHAT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
-const DEFAULT_SIDEBAR_WIDTH_PX: f32 = 280.0;
-const LRAIL_WIDTH_PX: f32 = 64.0;
+const DEFAULT_SIDEBAR_WIDTH_PX: f32 = editor_host::DEFAULT_SIDEBAR_WIDTH_PX;
 
 actions!(vp_shell, [Quit, ToggleSidebar, ToggleRrail, QuickNewPane]);
 
@@ -94,6 +94,10 @@ pub struct VpShell {
     pub(crate) chat_input: Entity<CreoTextarea>,
     pub(crate) chat_ui: crate::chat::view::ChatUiState,
     pub(crate) rrail_ui: rrail::RrailUiState,
+    pub(crate) editor_host: Entity<creo_ui_gpui::CreoEditorHost>,
+    pub(crate) lanes_panel: lanes_panel::LanesPanelState,
+    pub(crate) actions_panel: actions_panel::ActionsPanelState,
+    pub(crate) settings_panel: settings_panel::SettingsPanelState,
     focus_handle: FocusHandle,
 }
 
@@ -151,6 +155,19 @@ impl VpShell {
             }
         })
         .detach();
+
+        let initial_sidebar_width = ui
+            .persist
+            .session
+            .shell_layout()
+            .map_or(DEFAULT_SIDEBAR_WIDTH_PX, |l| l.sidebar_width as f32);
+        let editor_host = editor_host::init_vp_editor_host(initial_sidebar_width, cx);
+        cx.observe(&editor_host, |_, _, cx| cx.notify()).detach();
+        let lanes_panel = lanes_panel::LanesPanelState::new(cx);
+        let actions_panel = actions_panel::ActionsPanelState::new(cx);
+        cx.observe(&actions_panel.capture_input, |_, _, cx| cx.notify())
+            .detach();
+        let settings_panel = settings_panel::SettingsPanelState::new(cx);
 
         let focus_handle = cx.focus_handle();
 
@@ -212,17 +229,73 @@ impl VpShell {
             chat_input,
             chat_ui: crate::chat::view::ChatUiState::default(),
             rrail_ui: rrail::RrailUiState::new(right_open),
+            editor_host,
+            lanes_panel,
+            actions_panel,
+            settings_panel,
             focus_handle,
         }
     }
 
     fn handle_event_batch(&mut self, batch: Vec<RoutedEvent<AppEvent>>, cx: &mut Context<Self>) {
         let mut should_quit = false;
+        let mut follow_up_ipc: Vec<String> = Vec::new();
+        let mut wire_unread_updates: Vec<(String, usize)> = Vec::new();
+        let mut saw_settings_fetched = false;
+        let mut saw_activity_update = false;
         for routed in batch {
+            match &routed.event {
+                AppEvent::WireHistoryResult { address, payload } => {
+                    if let Some(unread) = self.lanes_panel.on_wire_history_result(address, payload)
+                    {
+                        wire_unread_updates.push((address.clone(), unread));
+                    }
+                }
+                AppEvent::LocalUrlsResult(result) => {
+                    follow_up_ipc.extend(self.lanes_panel.on_local_urls_result(result));
+                }
+                AppEvent::SubCreateResult {
+                    repo_path, error, ..
+                } => {
+                    self.lanes_panel
+                        .on_sub_create_result(repo_path, error.as_deref(), None, cx);
+                }
+                AppEvent::UpdateCheckResult(_) => {
+                    self.settings_panel.on_update_check_result();
+                }
+                AppEvent::SettingsDaemonFetched { .. } => {
+                    saw_settings_fetched = true;
+                }
+                AppEvent::ActivityUpdate { .. } => {
+                    saw_activity_update = true;
+                }
+                _ => {}
+            }
             if dispatch_routed_event(routed, &mut self.ui, &self.runtime, &mut self.midi_target)
                 == DispatchOutcome::Quit
             {
                 should_quit = true;
+            }
+        }
+        for (addr, unread) in wire_unread_updates {
+            self.ui.wire_unread_counts.insert(addr, unread);
+        }
+        if saw_settings_fetched {
+            let confirmed =
+                crate::app::on_sidebar::confirmed_daemon_seq(self.ui.last_daemon_settings.as_ref());
+            self.settings_panel.on_daemon_settings_fetched(confirmed);
+        }
+        if saw_activity_update {
+            self.actions_panel.sync_from_daemon(
+                &self.ui.sidebar_state.activity.actions_scope,
+                self.ui.sidebar_state.activity.actions_rev,
+                &self.ui.sidebar_state.activity.actions,
+            );
+        }
+        for ipc_msg in follow_up_ipc {
+            self.send_sidebar_ipc(&ipc_msg);
+            if let Some(res) = self.ui.last_local_urls.clone() {
+                let _ = self.lanes_panel.on_local_urls_result(&res);
             }
         }
         if should_quit {
@@ -238,10 +311,15 @@ impl VpShell {
     pub(crate) fn select_section(&mut self, section: NavSection, cx: &mut Context<Self>) {
         let prev = self.active_section;
         self.active_section = section;
+        self.lanes_panel.clear_confirmations();
+        self.settings_panel.confirm_daemon_restart = false;
         if section == NavSection::Devices && prev != NavSection::Devices {
             self.send_sidebar_ipc(r#"{"t":"devices:select"}"#);
         } else if prev == NavSection::Devices && section != NavSection::Devices {
             self.send_sidebar_ipc(r#"{"t":"devices:close"}"#);
+        }
+        if section == NavSection::Settings && prev != NavSection::Settings {
+            self.send_sidebar_ipc(r#"{"t":"settings:fetch"}"#);
         }
         if !self.sidebar_open {
             self.sidebar_open = true;
@@ -292,6 +370,9 @@ impl VpShell {
         expanded: bool,
         cx: &mut Context<Self>,
     ) {
+        if !expanded {
+            self.lanes_panel.clear_confirmations();
+        }
         let msg = serde_json::json!({
             "t": "process:toggle",
             "path": repo_path,
@@ -377,7 +458,7 @@ impl VpShell {
         )
     }
 
-    fn send_sidebar_ipc(&mut self, json_msg: &str) {
+    pub(crate) fn send_sidebar_ipc(&mut self, json_msg: &str) {
         dispatch_window_event(
             AppEvent::SidebarIpc(json_msg.to_string()),
             &mut self.ui,
@@ -424,28 +505,25 @@ impl Render for VpShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drain_voice_result(window, cx);
         let theme = cx.creo_theme();
-        let sidebar_width = self
-            .ui
-            .persist
-            .session
-            .shell_layout()
-            .map_or(DEFAULT_SIDEBAR_WIDTH_PX, |l| l.sidebar_width as f32);
+        let editor_metrics = editor_host::read_editor_metrics(&self.editor_host, cx);
+        let lrail_width = editor_metrics.lrail_width;
+        let sidebar_width = editor_metrics.sidebar_width;
 
-        let lrail = lrail::render_lrail(self, cx);
+        let lrail = lrail::render_lrail(self, editor_metrics, cx);
         let sidebar_panel = match self.active_section {
-            NavSection::Lanes => lanes_panel::render_lanes_panel(self, cx),
+            NavSection::Lanes => lanes_panel::render_lanes_panel(self, editor_metrics, cx),
             NavSection::World => world_panel::render_world_panel(self, cx),
             NavSection::Actions => actions_panel::render_actions_panel(self, cx),
             NavSection::Devices => devices_panel::render_devices_panel(self, cx),
-            NavSection::Settings => settings_panel::render_settings_panel(self, cx),
+            NavSection::Settings => settings_panel::render_settings_panel(self, window, cx),
         };
         let main_area = workspace::render_workspace(self, window, cx);
         let rrail = rrail::render_rrail(self, cx);
-        let status_strip = status_strip::render_status_strip(self, cx);
+        let status_strip = status_strip::render_status_strip(self, editor_metrics, cx);
 
         let mut body_row = div().flex_1().min_h_0().w_full().flex().flex_row().child(
             div()
-                .w(logical_px(LRAIL_WIDTH_PX))
+                .w(logical_px(lrail_width))
                 .h_full()
                 .flex_shrink_0()
                 .child(lrail),

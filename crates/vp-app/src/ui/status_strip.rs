@@ -1,16 +1,22 @@
-//! Bottom Status / Usage Strip (full live data in Wave 1-A):
+//! Bottom Status / Usage Strip (Wave 2-B):
 //! - Daemon connection `PresenceDot` + version + running repo ratio
 //! - Hub connection status + connected peer count
 //! - AI engine usage quota meters from `usage.rs` + manual Refresh trigger
-//! - Live Creo Theme switcher
+//! - `CreoEditorHost` (`vp-app#0`) connection dot + Editor Mode ON/OFF toggle
+//! - Live Creo Theme switcher + live-tunable `status.height` from `CreoEditorHost`
 
 use creo_ui_gpui::{
-    CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoPill, CreoPillSize,
-    CreoPillVariant, PresenceDot, PresenceState, logical_px, to_rgba, tokens,
+    CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
+    CreoIconSize, CreoPill, CreoPillSize, CreoPillVariant, EditorMode, PresenceDot, PresenceState,
+    logical_px, readable_brand_text, to_hsla, to_rgba, tokens,
 };
-use gpui::{AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, div};
+use gpui::{
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
+    StatefulInteractiveElement, Styled, div,
+};
 
 use super::VpShell;
+use super::editor_host::EditorMetrics;
 use crate::usage::{short_name, summary_window};
 
 pub(crate) fn usage_pill_variant(used_pct: f32) -> CreoPillVariant {
@@ -23,10 +29,25 @@ pub(crate) fn usage_pill_variant(used_pct: f32) -> CreoPillVariant {
     }
 }
 
-pub(crate) fn render_status_strip(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
+pub(crate) fn next_editor_mode(current: EditorMode) -> EditorMode {
+    match current {
+        EditorMode::On => EditorMode::Off,
+        EditorMode::Off => EditorMode::On,
+    }
+}
+
+pub(crate) fn render_status_strip(
+    shell: &VpShell,
+    metrics: EditorMetrics,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
     let theme = cx.creo_theme();
     let theme_id = cx.creo_theme_id();
     let act = &shell.ui.sidebar_state.activity;
+    let editor_read = shell.editor_host.read(cx);
+    let editor_connected = editor_read.is_connected();
+    let editor_mode = editor_read.mode();
+    let editor_on = editor_mode == EditorMode::On;
 
     let daemon_state = if act.node_online {
         PresenceState::Online
@@ -109,17 +130,109 @@ pub(crate) fn render_status_strip(shell: &VpShell, cx: &mut Context<VpShell>) ->
         left_group = left_group.child(meter_row);
     }
 
+    let editor_bg = if editor_on {
+        to_rgba(theme.brand_primary_subtle)
+    } else {
+        to_rgba(theme.surface_surface).alpha(0.0)
+    };
+    let editor_border = if editor_on {
+        to_rgba(theme.brand_primary)
+    } else {
+        to_rgba(theme.surface_border)
+    };
+    let editor_fg = if editor_on {
+        readable_brand_text(&theme, theme.brand_primary_subtle)
+    } else {
+        to_rgba(theme.text_secondary)
+    };
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+
+    let editor_toggle = div()
+        .id("status-editor-mode-toggle")
+        .role(Role::Button)
+        .aria_label(if editor_on {
+            "Disable Editor Mode (vp-app#0)"
+        } else {
+            "Enable Editor Mode (vp-app#0)"
+        })
+        .cursor_pointer()
+        .px(logical_px(tokens::SPACING_S))
+        .py(logical_px(3.0))
+        .rounded(logical_px(tokens::RADIUS_FULL))
+        .bg(editor_bg)
+        .border_1()
+        .border_color(editor_border)
+        .hover(move |s| if editor_on { s } else { s.bg(hover_bg) })
+        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+            let next = next_editor_mode(editor_mode);
+            shell.editor_host.update(cx, |host, cx| {
+                host.set_mode(next, cx);
+            });
+            cx.notify();
+        }))
+        .flex()
+        .items_center()
+        .gap(logical_px(tokens::LAYOUT_GAP_TIGHT))
+        .child(
+            PresenceDot::new(
+                "status-editor-link-dot",
+                if editor_connected {
+                    PresenceState::Online
+                } else {
+                    PresenceState::Offline
+                },
+            )
+            .diameter(6.0),
+        )
+        .child(
+            CreoIcon::new(CreoIconName::Sliders)
+                .size(CreoIconSize::Xs)
+                .color(editor_fg),
+        )
+        .child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .font_weight(if editor_on {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .text_color(editor_fg)
+                .child(if editor_on { "Editor ON" } else { "Editor" }),
+        );
+
     let right_group = div()
         .flex()
         .items_center()
         .gap(logical_px(tokens::SPACING_XS))
+        .child(editor_toggle)
         .child(
-            CreoButton::new("status-refresh-usage", "↻ Usage")
-                .variant(CreoButtonVariant::Ghost)
-                .size(CreoButtonSize::S)
+            div()
+                .id("status-refresh-usage")
+                .role(Role::Button)
+                .aria_label("Refresh engine usage")
+                .cursor_pointer()
+                .px(logical_px(tokens::SPACING_S))
+                .py(logical_px(3.0))
+                .rounded(logical_px(tokens::RADIUS_XS))
+                .hover(move |s| s.bg(to_rgba(theme.surface_bg_emphasis)))
                 .on_click(cx.listener(|shell, _ev, _win, _cx| {
                     shell.request_usage_refresh();
-                })),
+                }))
+                .flex()
+                .items_center()
+                .gap(logical_px(4.0))
+                .child(
+                    CreoIcon::new(CreoIconName::Refresh)
+                        .size(CreoIconSize::Xs)
+                        .color(to_hsla(theme.text_secondary)),
+                )
+                .child(
+                    div()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .text_color(to_rgba(theme.text_secondary))
+                        .child("Usage"),
+                ),
         )
         .child(
             CreoButton::new(
@@ -135,7 +248,7 @@ pub(crate) fn render_status_strip(shell: &VpShell, cx: &mut Context<VpShell>) ->
 
     div()
         .w_full()
-        .min_h(logical_px(36.0))
+        .min_h(logical_px(metrics.status_height))
         .px(logical_px(tokens::SPACING_M))
         .py(logical_px(tokens::SPACING_XS))
         .bg(to_rgba(theme.surface_bg_subtle))
@@ -162,5 +275,11 @@ mod tests {
         assert_eq!(usage_pill_variant(84.9), CreoPillVariant::Warning);
         assert_eq!(usage_pill_variant(85.0), CreoPillVariant::Error);
         assert_eq!(usage_pill_variant(100.0), CreoPillVariant::Error);
+    }
+
+    #[test]
+    fn next_editor_mode_toggles_between_on_and_off() {
+        assert_eq!(next_editor_mode(EditorMode::Off), EditorMode::On);
+        assert_eq!(next_editor_mode(EditorMode::On), EditorMode::Off);
     }
 }
