@@ -406,6 +406,14 @@ pub(crate) fn dispatch_window_event(
         }
         AppEvent::Agents { lane, payload, req } => on_conversation::agents(ui, lane, payload, req),
         AppEvent::BoardMutate { method, body } => on_board::board_mutate(ui, boot, method, body),
+        AppEvent::BoardRead { repo_path, lane } => {
+            on_board::board_read(boot, &async_action_proxy, repo_path, lane)
+        }
+        AppEvent::BoardReadResult {
+            repo_path,
+            lane,
+            payload,
+        } => on_board::board_read_result(ui, repo_path, lane, payload),
         AppEvent::ActionsRefreshResult(result) => {
             ui.last_actions_refresh = Some(result);
         }

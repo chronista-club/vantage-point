@@ -100,6 +100,127 @@ pub(super) fn debug_log_chunk(
 pub(super) fn device_event(ui: &mut UiState, payload: serde_json::Value) {
     tracing::debug!("device event: {}", payload);
     let _ = crate::pane::apply_device_event(&mut ui.sidebar_state.devices, &payload);
+    apply_device_runtime_event(
+        &mut ui.connected_midi_ports,
+        &mut ui.last_device_activity,
+        &payload,
+    );
+}
+
+pub(crate) fn apply_device_runtime_event(
+    ports: &mut std::collections::BTreeMap<String, super::state::ConnectedMidiPort>,
+    last_activity: &mut Option<super::state::DeviceActivity>,
+    payload: &serde_json::Value,
+) {
+    let Some(kind) = payload.get("kind").and_then(|v| v.as_str()) else {
+        return;
+    };
+    match kind {
+        "device_connected" => {
+            let Some(port_name) = payload
+                .get("port_name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            else {
+                return;
+            };
+            let has_input = payload
+                .get("has_input")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let has_output = payload
+                .get("has_output")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let held = payload
+                .get("held")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let hold_reason = payload
+                .get("hold_reason")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            ports.insert(
+                port_name.to_string(),
+                super::state::ConnectedMidiPort {
+                    port_name: port_name.to_string(),
+                    has_input,
+                    has_output,
+                    held,
+                    hold_reason,
+                },
+            );
+        }
+        "device_disconnected" => {
+            if let Some(port_name) = payload.get("port_name").and_then(|v| v.as_str()) {
+                ports.remove(port_name);
+            }
+        }
+        "control_event" => {
+            let source = payload
+                .get("port_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("MIDI")
+                .to_string();
+            let summary = summarize_control_event(payload.get("event"));
+            let seq = last_activity
+                .as_ref()
+                .map_or(1, |a| a.seq.saturating_add(1));
+            *last_activity = Some(super::state::DeviceActivity {
+                kind: "control".to_string(),
+                source,
+                summary,
+                seq,
+            });
+        }
+        "script_action" => {
+            let source = payload
+                .get("gear_id")
+                .or_else(|| payload.get("port_name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Luau")
+                .to_string();
+            let action = payload
+                .get("action")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .or_else(|| v.get("kind").and_then(|k| k.as_str()).map(str::to_string))
+                        .or_else(|| Some(v.to_string()))
+                })
+                .unwrap_or_else(|| "script_action".to_string());
+            let seq = last_activity
+                .as_ref()
+                .map_or(1, |a| a.seq.saturating_add(1));
+            *last_activity = Some(super::state::DeviceActivity {
+                kind: "script".to_string(),
+                source,
+                summary: action,
+                seq,
+            });
+        }
+        _ => {}
+    }
+}
+
+fn summarize_control_event(event: Option<&serde_json::Value>) -> String {
+    let Some(ev) = event else {
+        return "event".to_string();
+    };
+    let ev_type = ev
+        .get("type")
+        .or_else(|| ev.get("kind"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("input");
+    let index = ev.get("index").and_then(|v| v.as_u64());
+    let value = ev.get("value").and_then(|v| v.as_f64());
+    match (index, value) {
+        (Some(idx), Some(val)) => format!("{ev_type} #{idx} = {val:.2}"),
+        (Some(idx), None) => format!("{ev_type} #{idx}"),
+        (None, Some(val)) => format!("{ev_type} = {val:.2}"),
+        (None, None) => ev_type.to_string(),
+    }
 }
 
 pub(super) fn code_list(
@@ -283,7 +404,10 @@ pub(super) fn midi_use_command(
 }
 
 pub(super) fn midi_use_result(ui: &mut UiState, payload: serde_json::Value) {
-    ui.last_midi_use_result = Some(payload);
+    // Preserve last valid gear snapshot when a transient `set` / RPC error arrives.
+    if payload.get("request_error").is_none() {
+        ui.last_midi_use_result = Some(payload);
+    }
 }
 
 #[cfg(test)]
@@ -337,6 +461,95 @@ mod activity_merge_tests {
         assert_eq!(
             offline.new_pane, prev.new_pane,
             "一時的な health 取得失敗の空 snapshot でも quick=None を含む既知設定を失わない"
+        );
+    }
+
+    #[test]
+    fn apply_device_runtime_event_tracks_ports_and_control_feedback() {
+        use super::apply_device_runtime_event;
+        let mut ports = std::collections::BTreeMap::new();
+        let mut activity = None;
+
+        apply_device_runtime_event(
+            &mut ports,
+            &mut activity,
+            &serde_json::json!({
+                "kind": "device_connected",
+                "port_name": "ROTO-CONTROL",
+                "has_input": true,
+                "has_output": true,
+                "held": true,
+                "hold_reason": "vp"
+            }),
+        );
+        assert_eq!(ports.len(), 1);
+        assert!(ports["ROTO-CONTROL"].held);
+
+        apply_device_runtime_event(
+            &mut ports,
+            &mut activity,
+            &serde_json::json!({
+                "kind": "control_event",
+                "port_name": "ROTO-CONTROL",
+                "event": {"type": "knob", "index": 2, "value": 0.5}
+            }),
+        );
+        let act = activity.as_ref().expect("control activity");
+        assert_eq!(act.kind, "control");
+        assert_eq!(act.source, "ROTO-CONTROL");
+        assert!(act.summary.contains("knob #2"));
+        assert_eq!(act.seq, 1);
+
+        apply_device_runtime_event(
+            &mut ports,
+            &mut activity,
+            &serde_json::json!({
+                "kind": "script_action",
+                "gear_id": "roto",
+                "action": {"kind": "switch_lane"}
+            }),
+        );
+        let act2 = activity.as_ref().expect("script activity");
+        assert_eq!(act2.kind, "script");
+        assert_eq!(act2.seq, 2);
+
+        apply_device_runtime_event(
+            &mut ports,
+            &mut activity,
+            &serde_json::json!({
+                "kind": "device_disconnected",
+                "port_name": "ROTO-CONTROL"
+            }),
+        );
+        assert!(ports.is_empty());
+    }
+
+    #[test]
+    fn midi_use_result_preserves_last_valid_snapshot_on_request_error() {
+        let _env = crate::test_env::state_dir();
+        let mut ui = crate::app::state::UiState::new(
+            crate::settings::Settings::default(),
+            crate::app::persist::Persist::from_session(
+                crate::session_state::SessionState::default(),
+            ),
+            false,
+            None,
+        );
+        let valid = serde_json::json!({
+            "connected": true,
+            "snapshot": {"sequence": 1, "session_id": "s1", "gears": [{"gear_id": "roto", "name": "ROTO"}]}
+        });
+        super::midi_use_result(&mut ui, valid.clone());
+        assert_eq!(ui.last_midi_use_result, Some(valid.clone()));
+
+        super::midi_use_result(
+            &mut ui,
+            serde_json::json!({"request_error": "stale revision"}),
+        );
+        assert_eq!(
+            ui.last_midi_use_result,
+            Some(valid),
+            "request_error must not wipe the cached gear snapshot"
         );
     }
 }

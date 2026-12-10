@@ -19,6 +19,9 @@ pub(crate) struct UiState {
     pub(crate) auth_in_flight: Option<String>,
     pub(crate) debuglog_watch_gen: Arc<AtomicU64>,
     pub(crate) board_snapshots: HashMap<String, HashMap<String, serde_json::Value>>,
+    pub(crate) board_open: bool,
+    pub(crate) viewing_lanes_section: bool,
+    pub(crate) boot_epoch_ms: i64,
     pub(crate) dev_mode: bool,
     pub(crate) last_daemon_settings: Option<DaemonSettings>,
     pub(crate) settings_seq: u64,
@@ -42,7 +45,26 @@ pub(crate) struct UiState {
     pub(crate) last_debug_log: HashMap<String, Vec<String>>,
     pub(crate) last_voice_result: Option<(String, u32, Result<String, String>)>,
     pub(crate) last_midi_use_result: Option<serde_json::Value>,
+    pub(crate) connected_midi_ports: std::collections::BTreeMap<String, ConnectedMidiPort>,
+    pub(crate) last_device_activity: Option<DeviceActivity>,
     pub(crate) last_terminal_bytes: HashMap<String, usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConnectedMidiPort {
+    pub(crate) port_name: String,
+    pub(crate) has_input: bool,
+    pub(crate) has_output: bool,
+    pub(crate) held: bool,
+    pub(crate) hold_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeviceActivity {
+    pub(crate) kind: String,
+    pub(crate) source: String,
+    pub(crate) summary: String,
+    pub(crate) seq: u64,
 }
 
 pub(crate) struct ActiveVoice {
@@ -90,6 +112,9 @@ impl UiState {
             auth_in_flight: None,
             debuglog_watch_gen: Arc::new(AtomicU64::new(0)),
             board_snapshots: HashMap::new(),
+            board_open: false,
+            viewing_lanes_section: true,
+            boot_epoch_ms: chrono::Utc::now().timestamp_millis(),
             dev_mode: initial_dev_mode,
             last_daemon_settings: None,
             settings_seq: 0,
@@ -124,6 +149,8 @@ impl UiState {
             last_debug_log: HashMap::new(),
             last_voice_result: None,
             last_midi_use_result: None,
+            connected_midi_ports: std::collections::BTreeMap::new(),
+            last_device_activity: None,
             last_terminal_bytes: HashMap::new(),
         }
     }

@@ -358,6 +358,7 @@ fn render_slim_bar(shell: &VpShell, pr_count: usize, cx: &mut Context<VpShell>) 
                 .h(logical_px(1.0))
                 .bg(to_rgba(theme.surface_border_subtle)),
         )
+        .child(super::board_pane::render_rrail_board_button(shell, cx))
         .child(tab_btn(
             "rrail-tab-prs",
             CreoIconName::GitBranch,
