@@ -428,6 +428,22 @@ impl RepoManagerCapability {
             .collect()
     }
 
+    /// 記録された active lane の address（`<repo>/lane/<name>`）。repo 登録の順、未登録の path は path 順で後ろ。
+    /// `list_repos` と違い、repos に無い path の記録も落とさない。lock 順は `list_repos` の部分列（order → active）。
+    pub async fn active_lane_addresses(&self) -> Vec<String> {
+        let order = self.repo_order.read().await;
+        let active = self.active_lanes.read().await;
+        let mut rows: Vec<(usize, &String, &String)> = active
+            .iter()
+            .map(|(key, addr)| {
+                let pos = order.iter().position(|o| o == key).unwrap_or(usize::MAX);
+                (pos, key, addr)
+            })
+            .collect();
+        rows.sort();
+        rows.into_iter().map(|(_, _, addr)| addr.clone()).collect()
+    }
+
     pub async fn list_running_processes(&self) -> Vec<RunningRepo> {
         let procs = self.running_repos.read().await;
         procs.values().cloned().collect()
