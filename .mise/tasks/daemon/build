@@ -15,3 +15,9 @@ require File.join(ENV.fetch("MISE_PROJECT_ROOT"), "scripts/mise/vp.rb")
 VP.log "#{VP.icon(:build)} Building vp-cli (vp binary) + install to #{VP.dev_bin('vp')}…"
 VP.build_run("cargo", "install", *VP.cargo_install_args("vp-cli"))
 VP.log "#{VP.icon(:ok)} Installed: #{VP.dev_bin('vp')}"
+
+if VP.windows?
+  VP.log "#{VP.icon(:build)} Building vpw (windowless host) + install to #{VP.dev_bin('vpw')}…"
+  VP.build_run("cargo", "install", *VP.cargo_install_args("vpw"))
+  VP.log "#{VP.icon(:ok)} Installed: #{VP.dev_bin('vpw')}"
+end
