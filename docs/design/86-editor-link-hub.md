@@ -1,9 +1,9 @@
 # 86. Editor Link hub — daemon が面を受け、AI と机の機材に写す
 
-> **Status**: Implemented（口 / registry / 調停 / MCP 全面切替 / vp-app を面に）。機材への写し（§4）は未着手。実機確認待ち
+> **Status**: Implemented（口 / registry / 調停 / MCP 全面切替 / vp-app を面に / Controller peer §2.7）。機材への写し（§4）は未着手。実機確認待ち
 > **Related**: creo-ui `docs/design/editor-link.md`（wire の SSOT、D-16）/ doc 48 D-C（AI の口 = MCP、daemon が唯一の listener）/ doc 45 §2（HTTP は鈍い外殻）/ doc 49 LE-19（機材 → 面の対応は consumer 供給）/ doc 84（ROTO MIDI setup）
 > **Task**: creo-memories thread `editor-link`（`mem_1CgXANG7gC7dcDz5PHcwcK`）、VP todo `mem_1CgX1nFWLctfgFavRJZtxa`
-> **対象**: `crates/vantage-point/src/daemon/link.rs`（hub）/ `repo/http/link.rs`（口）/ `daemon/server.rs`（"link" channel）/ `mcp/editor.rs` / `crates/vp-app/src/webview/editor_bridge.rs`（`link_init_script`）/ `crates/vp-app/webview/editor/link-config.ts`
+> **対象**: `crates/vantage-point/src/daemon/link.rs`（hub）/ `daemon/link_controller.rs`（Controller peer）/ `repo/http/link.rs`（口）/ `daemon/server.rs`（"link" channel）/ `mcp/editor.rs` / `crates/vp-app/src/webview/editor_bridge.rs`（`link_init_script`）/ `crates/vp-app/webview/editor/link-config.ts`
 
 ## 1. 何を決めたか
 
@@ -71,6 +71,8 @@ fields 全量、selection、values を cache する。
 
 MCP が `surface` を省略したときの届け先。順位は **(今 Editor ON か, 最後に ON になった時刻, 繋いだ時刻)**
 の降順。つまり「最後に Editor ON した面」、どれも ON していなければ「最後に繋いだ面」。
+「ON になった時刻」は Off → On の遷移だけを数える（面は `get` の応答で毎回 `mode` を送り直すので、既に ON の面の
+`mode: on` を数えると `editor_fields` で読んだだけの面が active になる）。Controller の `focus`（§2.7）がこの上に乗る。
 面が離れれば次へ。`surface` の指名は面の id（厳密一致）か名札（`app`、大文字小文字無視。同名が複数
 なら同じ順位で選ぶ）。Touch 中の切替保留（手が主）は機材が入る §4 で足す。
 
@@ -105,6 +107,64 @@ MCP が `surface` を省略したときの届け先。順位は **(今 Editor ON
   `useEditorPicking` の toggle / cancel で provider を動かす。旧 `window.vpEditorHost` を叩く JS builder の
   editor 系 arm は撤去（`window.vpEditorHost` 自体は DevTools / test の手掛かりとして残る）
 
+### 2.7 Controller peer — creo-inspector（`/link` に `role: "controller"`）
+
+creo-ui の単体 GPUI アプリ `creo-inspector` は、面ではなく **観測・操作する側**として同じ `/link` に相乗りする
+（creo-ui `editor-host/src/link.ts` の `LinkController*` 型が wire の SSOT。mem `mem_1ChsSZuRUPMymyJCoYTthh`）。
+守り（loopback / Origin）は面と同じ upgrade 前の判定を通る。
+
+**handshake**: 最初の `hello` の `role` で分ける。無い / `"surface"` は従来どおり面（v1 の面はそのまま）。
+`"controller"` は `{ t: "hello", v: 1, role: "controller", app, controller }` を Controller として登録する。
+`v != 1`、`controller` が空、数値でない `v`、知らない `role` は 1002 で閉じる。
+
+**hub → Controller**（`LinkControllerOutbound`）:
+
+| message | いつ | 中身 |
+|---|---|---|
+| `hub_state` | 接続直後 / `get` / 面の接続・切断・`mode`・名札の変化 / `focus` / `lane_change_tx` / daemon-control `lanes/set_active` | `hub: "vp-daemon"`、`activeSurface`、`surfaces`（`LinkSurfaceSnapshot`、surface id 昇順）、`lanes`、`activeLane` |
+| `surface_event` | 面が `mode` / `picking` / `fields` / `selection` / `values` / `set` / `tree` を送ったとき、および hub 起点の `set`（clamp 後）・`mode` | `{ surface, event: LinkOutbound }` |
+| `review_ack` | `review` の結果 | `ok` + `deliveredTo` / `messageId`、または `error` |
+
+- 面は hub からの `set` / `mode` を echo しない（`applyingRemote`）ので、hub 起点の分は hub が cache を書き、
+  `surface_event` を自分で作る。`mode` は `editor_on_at` も更新し、調停（§2.3）に効く
+- 自動の `hub_state` は前回と同じなら送らない（`lane_change_tx` は wire 送信のたびに鳴るため）。`get` には必ず返す。
+  `hub_state` を組む前に未送の `surface_event` を先に流すので、古い event が新しい `hub_state` の後に届かない（event を
+  送った後の `hub_state` は重複抑止しない）
+- vp-app の lane 切替（daemon-control `lanes/set_active`）は記録 active lane を変えるので `state_seq` を進める。
+  `lane_change_tx` は vp-app の lanes 購読にも届くので鳴らさない
+- **lock の順序**: `LinkHub` は sync `Mutex` のまま。状態変化は `state_seq`（`watch`）、面の出来事は controller ごとの
+  `mpsc` で渡し、WS の持ち主が lock の外で受ける。`hub_state` は `lane_registry` → `daemon_cap` を 1 本ずつ
+  読み終えてから hub の写しを取る（同時に握る経路が無い）。未送の event の取り出しと hub の写しの間には await を
+  挟まないので、取り出した event は写しに載り、写しの後の event はそれより新しい
+- `lanes` = 稼働中（`LaneState::Running`）の lane を repo 名 → root 優先 → 作成順に並べた `wire_agent_address()`（重複なし）
+- `activeLane`: active な面の名札（`app`、次に surface id）を稼働 repo に寄せる（大小無視、一致か「repo 名 + 英数字でない
+  区切り」の prefix、最長一致。`Vantage Point` は空白→`-` で、`vp-app#n` は別名で `vantage-point`）。寄った repo の
+  記録 active lane（`daemon_cap`、稼働中のとき）→ root lane → 最初の稼働 lane。寄らなければ稼働中の記録 active lane →
+  `lanes` の先頭 → `null`
+
+**Controller → hub**（`LinkControllerInbound`）:
+
+- `get` → その Controller に `hub_state`
+- `focus { surface }` → id か名札で解決し、Controller の指名として記録（`state_seq` が進み全 Controller に `hub_state`）。
+  指名は「その後どこかの面で人が Editor ON にする」まで active を固定し、ON があれば自然な調停へ戻る。指名した面が
+  離れても戻る。空文字は指名を解く。解決できなければ WS を切らず最新の `hub_state` を返す
+- `surface_cmd { surface, cmd: LinkInbound }`（`surface` 空 = active）→ `set` は MCP の `editor_set` と同じ
+  `LinkHub::set`（数に直す + clamp + cache + `surface_event`）、`mode` は上記、`pick` / `reset` / `select_node` / `get`
+  は面へ送るだけ（結果は面が自分で送ってくる）。面が黙って捨てる形（空の `id`、`reset` の `id: null`）・知らない field・居ない面は
+  warn log と最新 `hub_state` で返し、WS は切らない（`surface_cmd` / `focus` の形違いも同じ。形の合わない `review` は
+  `review_ack { ok: false }`、知らない `t` は捨てる）
+- `review` → **wire 中継**。宛先は `targetLane`（`agent@…` はそのまま、`<repo>/lane/<name>` は lane address、
+  それ以外は `agent@<repo>`）、空なら `activeLane`、それも無ければ `ok: false`（`no target lane available`）。
+  wire store が無ければ `ok: false`（`wire store unavailable`）。note も changes も空の review は断る。
+  `from: "creo-inspector@link"`、`body = { category: "command", kind: "request", topic: "editor-link-review",
+  message（App / Surface / Component / Note / `id | label | cssVar | initial → value` の Markdown）, review（受けた
+  `surface` / `app` / `note` / `selection` / `changes`）}` を `dispatch_wire_with_lanes` で送る。`needs_user` /
+  `question` にしないのは、対象 lane の agent を通常の command として起こすため
+
+**面の wire の追加分**（v1 と後方互換。送らない面は `picking: false` / `tree: []` のまま）: 面 → hub に
+`picking { active }` / `tree { nodes }`、hub → 面に `pick { active }` / `reset { id? }` / `select_node { id }`。
+tag は `snake_case`（`select_node`）。
+
 ## 3. 切ったこと
 
 - creo-ui に MIDI の語彙（knob / ControlEvent / ParamSpec）を持ち込まない。写すのはこちら
@@ -127,8 +187,10 @@ MCP が `surface` を省略したときの届け先。順位は **(今 Editor ON
 ## 5. 検証
 
 - unit: `daemon::link`（admit の表 / wire 型 / registry と調停 / clamp / `get` 往復と timeout / channel
-  dispatch / health）、`repo::http::link`（実 TCP + tokio-tungstenite: 403 / 一周 / 版違い close /
-  再接続の置き換え）、`repo::server`（`/link` route が居て守りが先に働く）、`mcp::editor`
+  dispatch / health / 追加 variant の roundtrip / focus と自然な調停への復帰 / Controller への `surface_event`）、
+  `daemon::link_controller`（lane の並び / `activeLane` / `targetLane` の正規化 / review の Markdown）、
+  `repo::http::link`（実 TCP + tokio-tungstenite: 403 / 一周 / 版違い close / 再接続の置き換え / Controller の
+  hello 検査・初回 `hub_state`・`surface_cmd` 往復・`focus`・`review` → `WiremsgStore`）、`repo::server`（`/link` route が居て守りが先に働く）、`mcp::editor`
   （`surface` が required に入らない）、vp-app `link_init_script`、webview `link-config.test.ts`
 - 実機（app:swap、daemon 再起動込み）: `/api/health` に `services.link` の面 `vp-app#0` が出る →
   lane の Claude の `editor_fields` が vp-app の field を列挙 → `editor_set` で画面が変わり、応答の
@@ -136,6 +198,9 @@ MCP が `surface` を省略したときの届け先。順位は **(今 Editor ON
   した方が active になる
 
 ## Status log
+
+- 2026-12-10: Controller peer（§2.7）— creo-inspector の観測・操作・review の wire 中継と、面の `picking` / `tree` /
+  `pick` / `reset` / `select_node`。実機（creo-inspector 実接続）は未確認。
 
 - 2026-10-30: 実機確認 — swap 後に `services.link` に vp-app の面 2 つ（window ごと）、MCP の fields / values / set が hub 経由で通った。set の値が文字列で届く欠陥を見つけて hub 側で数に直す形に。editor-host 0.11.0 で `useEditorPicking` が export されたので自前 picker を撤去。
 - 2026-10-30: 起草と実装（1 PR）。mako 裁定: VP daemon を hub に / URL 固定 / token 当面なし /

@@ -1,5 +1,8 @@
 //! creo-ui は値の clamp をしないので、範囲に収めるのはこの hub の責務。
 //! `std::sync::Mutex` なのは lock を持ったまま await する箇所が無いため（`get` の待ちは lock の外）。
+//! Controller peer（creo-inspector）へは「状態が変わった」を `state_seq`（watch）で、面の個々の
+//! 出来事を controller ごとの mpsc で渡す。どちらも lock の外で受けるので、DaemonState の async
+//! `RwLock` と lock が交差しない（hub_state の組み立ては `daemon::link_controller`）。
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -25,8 +28,9 @@ pub(crate) enum Mode {
     Off,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-#[serde(tag = "t", rename_all = "lowercase")]
+/// 面 → hub（creo-ui `LinkOutbound`）。Serialize は Controller への `surface_event.event` に使う。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "t", rename_all = "snake_case")]
 pub(crate) enum Inbound {
     Hello {
         v: u64,
@@ -35,6 +39,9 @@ pub(crate) enum Inbound {
     },
     Mode {
         mode: Mode,
+    },
+    Picking {
+        active: bool,
     },
     Fields {
         fields: Vec<Value>,
@@ -49,20 +56,39 @@ pub(crate) enum Inbound {
         id: String,
         value: Value,
     },
+    Tree {
+        nodes: Value,
+    },
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
-#[serde(tag = "t", rename_all = "lowercase")]
+/// hub → 面（creo-ui `LinkInbound`）。Deserialize は Controller の `surface_cmd.cmd` を読むため。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "t", rename_all = "snake_case")]
 pub(crate) enum Outbound {
     Set {
         id: String,
         value: Value,
     },
-    #[allow(dead_code)]
     Mode {
         mode: Mode,
     },
     Get,
+    Pick {
+        active: bool,
+    },
+    /// `id` 無し = 全 field を initial へ（面の `parseInbound` は `id` の欠落と非空文字列だけを受ける）
+    /// 存在して `null` / 空文字なら断る（面の `parseInbound` は捨てる形だが、`id` 無しと取り違えると全件 reset になる）
+    Reset {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present_non_empty_string"
+        )]
+        id: Option<String>,
+    },
+    SelectNode {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +180,10 @@ pub(crate) enum LinkError {
         surface: String,
     },
     SurfaceGone(String),
+    /// Controller の `hello` に名札（`controller`）が無い
+    MissingController,
+    /// 面が `parseInbound` で黙って捨てる形（空の `id`）を hub で先に断る
+    InvalidCommand(String),
 }
 
 impl std::fmt::Display for LinkError {
@@ -187,6 +217,10 @@ impl std::fmt::Display for LinkError {
                 GET_TIMEOUT.as_secs()
             ),
             LinkError::SurfaceGone(surface) => write!(f, "surface {surface} disconnected"),
+            LinkError::MissingController => {
+                write!(f, "controller hello needs a non-empty `controller` name")
+            }
+            LinkError::InvalidCommand(why) => write!(f, "invalid surface command: {why}"),
         }
     }
 }
@@ -195,9 +229,13 @@ struct Surface {
     conn_id: u64,
     app: String,
     mode: Mode,
+    /// v1 の面（picking bridge 無し）は送ってこないので false のまま
+    picking: bool,
     fields: Vec<Value>,
     selection: Option<Value>,
     values: serde_json::Map<String, Value>,
+    /// tree bridge 無しの面は送ってこないので `[]` のまま
+    tree: Value,
     connected_at: Instant,
     editor_on_at: Option<Instant>,
     outbound: mpsc::UnboundedSender<Outbound>,
@@ -223,6 +261,36 @@ pub(crate) struct Snapshot {
     pub(crate) values: serde_json::Map<String, Value>,
 }
 
+/// creo-ui `LinkSurfaceSnapshot`。Controller の `hub_state.surfaces[]` の 1 要素。
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub(crate) struct SurfaceSnapshot {
+    pub(crate) surface: String,
+    pub(crate) app: String,
+    pub(crate) mode: Mode,
+    pub(crate) picking: bool,
+    pub(crate) fields: Vec<Value>,
+    pub(crate) selection: Option<Value>,
+    pub(crate) values: serde_json::Map<String, Value>,
+    pub(crate) tree: Value,
+}
+
+/// hub の写し（lock の外で lane と合わせて `hub_state` にする）。`surfaces` は surface id 昇順。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct HubView {
+    pub(crate) active: Option<String>,
+    pub(crate) surfaces: Vec<SurfaceSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ControllerRegistration {
+    pub(crate) conn_id: u64,
+    pub(crate) controller: String,
+}
+
+struct Controller {
+    events: mpsc::UnboundedSender<Value>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SetOutcome {
     pub(crate) surface: String,
@@ -234,11 +302,34 @@ pub(crate) struct SetOutcome {
 #[derive(Default)]
 struct Inner {
     surfaces: HashMap<String, Surface>,
+    controllers: HashMap<u64, Controller>,
+    /// Controller の `focus`。その後どこかの面で人が Editor ON にすれば自然な調停へ戻る（`active_of`）
+    controller_focus: Option<(String, Instant)>,
+}
+
+impl Inner {
+    /// 送れない controller（WS が閉じた）はここで外す。
+    fn emit(&mut self, surface: &str, event: Option<Value>) {
+        let Some(event) = event else { return };
+        let msg = json!({ "t": "surface_event", "surface": surface, "event": event });
+        self.controllers
+            .retain(|_, c| c.events.send(msg.clone()).is_ok());
+    }
+
+    /// controller が居ないときは serialize もしない。
+    fn event_of(&self, msg: &Inbound) -> Option<Value> {
+        if self.controllers.is_empty() {
+            return None;
+        }
+        serde_json::to_value(msg).ok()
+    }
 }
 
 pub(crate) struct LinkHub {
     inner: Mutex<Inner>,
     next_conn: AtomicU64,
+    /// 面の接続 / 切断 / mode / 名札 / focus が変わるたびに進む。Controller はこれで `hub_state` を送り直す
+    state_seq: watch::Sender<u64>,
 }
 
 impl Default for LinkHub {
@@ -252,7 +343,13 @@ impl LinkHub {
         Self {
             inner: Mutex::new(Inner::default()),
             next_conn: AtomicU64::new(1),
+            state_seq: watch::channel(0u64).0,
         }
+    }
+
+    /// lock を手放してから呼ぶ（watch の内部 lock は葉なので順序の問題は無いが、持ったまま通知しない）。
+    fn bump_state(&self) {
+        self.state_seq.send_modify(|seq| *seq = seq.wrapping_add(1));
     }
 
     /// poison は中身を取り出して続行（map は短い操作しかしないので壊れない）。
@@ -276,34 +373,48 @@ impl LinkHub {
             conn_id,
             app,
             mode: Mode::Off,
+            picking: false,
             fields: Vec::new(),
             selection: None,
             values: serde_json::Map::new(),
+            tree: json!([]),
             connected_at: Instant::now(),
             editor_on_at: None,
             outbound,
             snapshot_seq,
         };
         self.lock().surfaces.insert(surface.clone(), entry);
+        self.bump_state();
         Ok(Registration { conn_id, surface })
     }
 
     pub(crate) fn apply(&self, reg: &Registration, msg: Inbound) {
         let mut inner = self.lock();
+        let event = match msg {
+            Inbound::Hello { .. } => None,
+            _ => inner.event_of(&msg),
+        };
         let Some(s) = inner.surfaces.get_mut(&reg.surface) else {
             return;
         };
         if s.conn_id != reg.conn_id {
             return;
         }
+        let mut state_changed = false;
         match msg {
-            Inbound::Hello { app, .. } => s.app = app,
+            Inbound::Hello { app, .. } => {
+                state_changed = s.app != app;
+                s.app = app;
+            }
             Inbound::Mode { mode } => {
-                s.mode = mode;
-                if mode == Mode::On {
+                // 既に ON の面が `get` への応答で `mode: on` を送り直しても、「ON にした」とは数えない
+                if mode == Mode::On && s.mode != Mode::On {
                     s.editor_on_at = Some(Instant::now());
                 }
+                s.mode = mode;
+                state_changed = true;
             }
+            Inbound::Picking { active } => s.picking = active,
             Inbound::Fields { fields } => s.fields = fields,
             Inbound::Selection { selection } => s.selection = selection,
             Inbound::Values { values } => {
@@ -313,6 +424,12 @@ impl LinkHub {
             Inbound::Set { id, value } => {
                 s.values.insert(id, value);
             }
+            Inbound::Tree { nodes } => s.tree = nodes,
+        }
+        inner.emit(&reg.surface, event);
+        drop(inner);
+        if state_changed {
+            self.bump_state();
         }
     }
 
@@ -324,7 +441,153 @@ impl LinkHub {
             .is_some_and(|s| s.conn_id == reg.conn_id)
         {
             inner.surfaces.remove(&reg.surface);
+            if inner
+                .controller_focus
+                .as_ref()
+                .is_some_and(|(id, _)| id == &reg.surface)
+            {
+                inner.controller_focus = None;
+            }
+            drop(inner);
+            self.bump_state();
         }
+    }
+
+    /// 受信側は登録の直後に初回 `hub_state` を送る。`subscribe` 時点の版は既読なので、その後の変化だけが届く。
+    pub(crate) fn connect_controller(
+        &self,
+        v: u64,
+        controller: String,
+        events: mpsc::UnboundedSender<Value>,
+    ) -> Result<(ControllerRegistration, watch::Receiver<u64>), LinkError> {
+        if v != LINK_VERSION {
+            return Err(LinkError::UnsupportedVersion(v));
+        }
+        let controller = controller.trim().to_string();
+        if controller.is_empty() {
+            return Err(LinkError::MissingController);
+        }
+        let conn_id = self.next_conn.fetch_add(1, Ordering::Relaxed);
+        let rx = self.state_seq.subscribe();
+        self.lock()
+            .controllers
+            .insert(conn_id, Controller { events });
+        Ok((
+            ControllerRegistration {
+                conn_id,
+                controller,
+            },
+            rx,
+        ))
+    }
+
+    pub(crate) fn disconnect_controller(&self, reg: &ControllerRegistration) {
+        self.lock().controllers.remove(&reg.conn_id);
+    }
+
+    /// hub の外の状態（記録 active lane など `hub_state` に載るもの）が変わったとき、Controller に送り直させる。
+    pub(crate) fn notify_external_change(&self) {
+        self.bump_state();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn controller_count(&self) -> usize {
+        self.lock().controllers.len()
+    }
+
+    pub(crate) fn hub_view(&self) -> HubView {
+        let inner = self.lock();
+        let mut surfaces: Vec<SurfaceSnapshot> = inner
+            .surfaces
+            .iter()
+            .map(|(id, s)| SurfaceSnapshot {
+                surface: id.clone(),
+                app: s.app.clone(),
+                mode: s.mode,
+                picking: s.picking,
+                fields: s.fields.clone(),
+                selection: s.selection.clone(),
+                values: s.values.clone(),
+                tree: s.tree.clone(),
+            })
+            .collect();
+        surfaces.sort_by(|a, b| a.surface.cmp(&b.surface));
+        HubView {
+            active: active_of(&inner),
+            surfaces,
+        }
+    }
+
+    /// 空文字は Controller の指名を解いて自然な調停へ戻す。解決できない名前は focus を変えない。
+    pub(crate) fn focus(&self, target: &str) -> Result<Option<String>, LinkError> {
+        let mut inner = self.lock();
+        let target = target.trim();
+        let focused = if target.is_empty() {
+            inner.controller_focus = None;
+            None
+        } else {
+            let id = resolve_in(&inner, Some(target))?;
+            inner.controller_focus = Some((id.clone(), Instant::now()));
+            Some(id)
+        };
+        drop(inner);
+        self.bump_state();
+        Ok(focused)
+    }
+
+    /// Controller の `surface_cmd`。`set` / `mode` は hub が cache と Controller への写しを持つ（面は echo しない）。
+    pub(crate) fn surface_cmd(
+        &self,
+        target: Option<&str>,
+        cmd: Outbound,
+    ) -> Result<String, LinkError> {
+        match cmd {
+            Outbound::Set { id, value } => self.set(target, &id, value).map(|out| out.surface),
+            Outbound::Mode { mode } => self.set_mode(target, mode),
+            Outbound::Reset { id: Some(id) } if id.is_empty() => Err(LinkError::InvalidCommand(
+                "reset.id must be non-empty when present".into(),
+            )),
+            Outbound::SelectNode { id } if id.is_empty() => Err(LinkError::InvalidCommand(
+                "select_node.id must be non-empty".into(),
+            )),
+            other => self.send_to(target, other),
+        }
+    }
+
+    /// 面は hub からの `mode` を echo しない契約なので、cache・Controller への写し・調停の更新を hub が持つ。
+    pub(crate) fn set_mode(&self, target: Option<&str>, mode: Mode) -> Result<String, LinkError> {
+        let mut inner = self.lock();
+        let surface = resolve_in(&inner, target)?;
+        let event = inner.event_of(&Inbound::Mode { mode });
+        let s = inner
+            .surfaces
+            .get_mut(&surface)
+            .ok_or_else(|| LinkError::SurfaceGone(surface.clone()))?;
+        s.outbound
+            .send(Outbound::Mode { mode })
+            .map_err(|_| LinkError::SurfaceGone(surface.clone()))?;
+        if mode == Mode::On && s.mode != Mode::On {
+            s.editor_on_at = Some(Instant::now());
+        }
+        s.mode = mode;
+        inner.emit(&surface, event);
+        drop(inner);
+        self.bump_state();
+        Ok(surface)
+    }
+
+    /// cache に写らない命令（`get` / `pick` / `reset` / `select_node`）。結果は面が自分で送ってくる。
+    fn send_to(&self, target: Option<&str>, cmd: Outbound) -> Result<String, LinkError> {
+        let inner = self.lock();
+        let surface = resolve_in(&inner, target)?;
+        let s = inner
+            .surfaces
+            .get(&surface)
+            .ok_or_else(|| LinkError::SurfaceGone(surface.clone()))?;
+        s.outbound
+            .send(cmd)
+            .map_err(|_| LinkError::SurfaceGone(surface.clone()))?;
+        Ok(surface)
     }
 
     pub(crate) fn active_surface(&self) -> Option<String> {
@@ -394,6 +657,11 @@ impl LinkHub {
             })
             .map_err(|_| LinkError::SurfaceGone(surface.clone()))?;
         s.values.insert(id.to_string(), value.clone());
+        let event = inner.event_of(&Inbound::Set {
+            id: id.to_string(),
+            value: value.clone(),
+        });
+        inner.emit(&surface, event);
         Ok(SetOutcome {
             surface,
             id: id.to_string(),
@@ -443,7 +711,28 @@ impl LinkHub {
     }
 }
 
+/// `Outbound::Reset.id` 用。欠落は `#[serde(default)]` で `None`、存在するなら非空の文字列でなければ断る。
+fn present_non_empty_string<'de, D>(de: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = String::deserialize(de)?;
+    if s.is_empty() {
+        return Err(serde::de::Error::custom("id must be a non-empty string"));
+    }
+    Ok(Some(s))
+}
+
 fn active_of(inner: &Inner) -> Option<String> {
+    if let Some((id, at)) = &inner.controller_focus
+        && inner.surfaces.contains_key(id)
+        && !inner
+            .surfaces
+            .values()
+            .any(|s| s.editor_on_at.is_some_and(|on| on > *at))
+    {
+        return Some(id.clone());
+    }
     inner
         .surfaces
         .iter()
@@ -1031,5 +1320,432 @@ mod tests {
         assert_eq!(detail["active"], json!("Vantage Point"));
         assert_eq!(detail["surfaces"][0]["surface"], json!("vp-app#0"));
         assert_eq!(detail["surfaces"][0]["mode"], json!("on"));
+    }
+
+    #[test]
+    fn inbound_additive_variants_roundtrip_and_v1_shapes_still_parse() {
+        for wire in [
+            json!({"t": "picking", "active": true}),
+            json!({"t": "tree", "nodes": [{"id": "card-0", "componentId": "card", "label": "Card",
+                                           "count": 1, "knobCount": 3, "children": []}]}),
+            json!({"t": "selection", "selection": null}),
+            json!({"t": "mode", "mode": "off"}),
+            json!({"t": "values", "values": {"x": 1}}),
+            json!({"t": "set", "id": "x", "value": 2}),
+            json!({"t": "fields", "fields": []}),
+            json!({"t": "hello", "v": 1, "app": "a", "surface": "s"}),
+        ] {
+            let parsed: Inbound = serde_json::from_value(wire.clone()).expect("parse");
+            assert_eq!(serde_json::to_value(&parsed).expect("ser"), wire, "{wire}");
+        }
+        assert_eq!(
+            serde_json::from_value::<Inbound>(json!({"t": "picking", "active": false})).ok(),
+            Some(Inbound::Picking { active: false })
+        );
+        assert!(
+            serde_json::from_value::<Inbound>(json!({"t": "pick", "active": true})).is_err(),
+            "pick は hub → 面 だけ"
+        );
+    }
+
+    #[test]
+    fn outbound_additive_variants_match_link_ts_parse_inbound() {
+        let cases = [
+            (
+                Outbound::Pick { active: true },
+                json!({"t": "pick", "active": true}),
+            ),
+            (Outbound::Reset { id: None }, json!({"t": "reset"})),
+            (
+                Outbound::Reset {
+                    id: Some("comp.card.pad".into()),
+                },
+                json!({"t": "reset", "id": "comp.card.pad"}),
+            ),
+            (
+                Outbound::SelectNode {
+                    id: "card-0".into(),
+                },
+                json!({"t": "select_node", "id": "card-0"}),
+            ),
+            (
+                Outbound::Mode { mode: Mode::On },
+                json!({"t": "mode", "mode": "on"}),
+            ),
+            (Outbound::Get, json!({"t": "get"})),
+        ];
+        for (out, wire) in cases {
+            assert_eq!(serde_json::to_value(&out).expect("ser"), wire);
+            assert_eq!(
+                serde_json::from_value::<Outbound>(wire.clone()).expect("de"),
+                out,
+                "{wire}"
+            );
+        }
+    }
+
+    #[test]
+    fn picking_and_tree_are_cached_and_v1_surfaces_keep_defaults() {
+        let hub = LinkHub::new();
+        let (a, _ra) = hello(&hub, "creo-ui", "tab-a");
+        let (_b, _rb) = hello(&hub, "Vantage Point", "vp-app#0");
+        hub.apply(&a, Inbound::Picking { active: true });
+        hub.apply(
+            &a,
+            Inbound::Tree {
+                nodes: json!([{"id": "card-0", "children": []}]),
+            },
+        );
+        let view = hub.hub_view();
+        assert_eq!(
+            view.surfaces
+                .iter()
+                .map(|s| s.surface.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tab-a", "vp-app#0"],
+            "surface id 昇順"
+        );
+        assert!(view.surfaces[0].picking);
+        assert_eq!(
+            view.surfaces[0].tree,
+            json!([{"id": "card-0", "children": []}])
+        );
+        assert!(
+            !view.surfaces[1].picking,
+            "picking を送らない v1 の面は false"
+        );
+        assert_eq!(
+            view.surfaces[1].tree,
+            json!([]),
+            "tree を送らない v1 の面は []"
+        );
+        assert_eq!(
+            serde_json::to_value(&view.surfaces[1]).expect("ser"),
+            json!({"surface": "vp-app#0", "app": "Vantage Point", "mode": "off", "picking": false,
+                   "fields": [], "selection": null, "values": {}, "tree": []}),
+            "LinkSurfaceSnapshot の形"
+        );
+    }
+
+    #[test]
+    fn controller_focus_pins_active_until_someone_turns_editor_on_later() {
+        let hub = LinkHub::new();
+        let (a, _ra) = hello(&hub, "creo-ui", "tab-a");
+        std::thread::sleep(Duration::from_millis(2));
+        let (b, _rb) = hello(&hub, "Vantage Point", "vp-app#0");
+        hub.apply(&b, Inbound::Mode { mode: Mode::On });
+        assert_eq!(hub.active_surface().as_deref(), Some("vp-app#0"));
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(
+            hub.focus("creo-ui"),
+            Ok(Some("tab-a".into())),
+            "名札でも指せる"
+        );
+        assert_eq!(
+            hub.active_surface().as_deref(),
+            Some("tab-a"),
+            "ON の面より Controller の focus"
+        );
+        assert_eq!(hub.hub_view().active.as_deref(), Some("tab-a"));
+        assert!(matches!(
+            hub.focus("figma"),
+            Err(LinkError::UnknownSurface { .. })
+        ));
+        assert_eq!(
+            hub.active_surface().as_deref(),
+            Some("tab-a"),
+            "解決できない focus は今の focus を変えない"
+        );
+        hub.apply(&b, Inbound::Mode { mode: Mode::Off });
+        std::thread::sleep(Duration::from_millis(2));
+        hub.apply(&b, Inbound::Mode { mode: Mode::On });
+        assert_eq!(
+            hub.active_surface().as_deref(),
+            Some("vp-app#0"),
+            "focus の後に人が Editor ON した面へ自然に戻る"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+        hub.focus("tab-a").expect("focus again");
+        assert_eq!(hub.active_surface().as_deref(), Some("tab-a"));
+        assert_eq!(hub.focus(" "), Ok(None), "空は focus を解く");
+        assert_eq!(hub.active_surface().as_deref(), Some("vp-app#0"));
+        hub.focus("tab-a").expect("focus");
+        hub.disconnect(&a);
+        assert_eq!(
+            hub.active_surface().as_deref(),
+            Some("vp-app#0"),
+            "focus した面が離れれば自然な調停"
+        );
+    }
+
+    #[test]
+    fn re_sent_mode_on_does_not_count_as_turning_editor_on() {
+        let hub = LinkHub::new();
+        let (_a, _ra) = hello(&hub, "creo-ui", "tab-a");
+        let (b, _rb) = hello(&hub, "Vantage Point", "vp-app#0");
+        hub.apply(&b, Inbound::Mode { mode: Mode::On });
+        std::thread::sleep(Duration::from_millis(2));
+        hub.focus("tab-a").expect("focus");
+        std::thread::sleep(Duration::from_millis(2));
+        hub.apply(&b, Inbound::Mode { mode: Mode::On });
+        assert_eq!(
+            hub.active_surface().as_deref(),
+            Some("tab-a"),
+            "既に ON の面が `get` の応答で mode:on を送り直しても focus は外れない"
+        );
+        hub.set_mode(Some("vp-app#0"), Mode::On).expect("set_mode");
+        assert_eq!(
+            hub.active_surface().as_deref(),
+            Some("tab-a"),
+            "hub 起点でも既に ON なら数えない"
+        );
+        hub.apply(&b, Inbound::Mode { mode: Mode::Off });
+        std::thread::sleep(Duration::from_millis(2));
+        hub.apply(&b, Inbound::Mode { mode: Mode::On });
+        assert_eq!(
+            hub.active_surface().as_deref(),
+            Some("vp-app#0"),
+            "Off → On は人が ON にしたと数える"
+        );
+    }
+
+    #[test]
+    fn reset_with_null_or_empty_id_is_not_read_as_reset_all() {
+        for bad in [
+            json!({"t": "reset", "id": null}),
+            json!({"t": "reset", "id": ""}),
+            json!({"t": "reset", "id": 3}),
+        ] {
+            assert!(
+                serde_json::from_value::<Outbound>(bad.clone()).is_err(),
+                "{bad} を id 無し（全件 reset）と取り違えない"
+            );
+        }
+        assert_eq!(
+            serde_json::from_value::<Outbound>(json!({"t": "reset"})).ok(),
+            Some(Outbound::Reset { id: None })
+        );
+    }
+
+    fn controller(
+        hub: &LinkHub,
+    ) -> (
+        ControllerRegistration,
+        mpsc::UnboundedReceiver<Value>,
+        watch::Receiver<u64>,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (reg, seq) = hub
+            .connect_controller(LINK_VERSION, "creo-inspector#1".into(), tx)
+            .expect("controller");
+        (reg, rx, seq)
+    }
+
+    #[test]
+    fn connect_controller_checks_version_and_name() {
+        let hub = LinkHub::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        assert_eq!(
+            hub.connect_controller(2, "c".into(), tx.clone()).err(),
+            Some(LinkError::UnsupportedVersion(2))
+        );
+        assert_eq!(
+            hub.connect_controller(LINK_VERSION, "  ".into(), tx).err(),
+            Some(LinkError::MissingController)
+        );
+        assert_eq!(hub.controller_count(), 0);
+        let (reg, _rx, _seq) = controller(&hub);
+        assert_eq!(reg.controller, "creo-inspector#1");
+        assert_eq!(hub.controller_count(), 1);
+        hub.disconnect_controller(&reg);
+        assert_eq!(hub.controller_count(), 0);
+    }
+
+    #[test]
+    fn controllers_receive_surface_events_and_hub_side_set_and_mode() {
+        let hub = LinkHub::new();
+        let (a, mut face) = hello(&hub, "creo-ui", "tab-a");
+        hub.apply(
+            &a,
+            Inbound::Fields {
+                fields: vec![number_field("x", 0.0, 1.0)],
+            },
+        );
+        let (_c, mut events, mut seq) = controller(&hub);
+        assert!(!seq.has_changed().expect("seq"), "subscribe 時点の版は既読");
+
+        hub.apply(
+            &a,
+            Inbound::Set {
+                id: "x".into(),
+                value: json!(0.5),
+            },
+        );
+        assert_eq!(
+            events.try_recv().ok(),
+            Some(json!({"t": "surface_event", "surface": "tab-a",
+                        "event": {"t": "set", "id": "x", "value": 0.5}}))
+        );
+        hub.apply(&a, Inbound::Picking { active: true });
+        assert_eq!(
+            events.try_recv().ok().map(|e| e["event"].clone()),
+            Some(json!({"t": "picking", "active": true}))
+        );
+        assert!(
+            !seq.has_changed().expect("seq"),
+            "picking は state_seq を進めない"
+        );
+
+        let out = hub.set(Some("tab-a"), "x", json!(7)).expect("set");
+        assert!(out.clamped);
+        assert_eq!(
+            events.try_recv().ok().map(|e| e["event"].clone()),
+            Some(json!({"t": "set", "id": "x", "value": 1.0})),
+            "hub 起点の set は clamp 後の値で写す（面は echo しない）"
+        );
+        face.try_recv().expect("set sent to surface");
+
+        assert_eq!(hub.set_mode(None, Mode::On), Ok("tab-a".into()));
+        assert_eq!(
+            face.try_recv().ok(),
+            Some(Outbound::Mode { mode: Mode::On })
+        );
+        assert_eq!(
+            events.try_recv().ok().map(|e| e["event"].clone()),
+            Some(json!({"t": "mode", "mode": "on"}))
+        );
+        assert!(
+            seq.has_changed().expect("seq"),
+            "hub 起点の mode も state_seq を進める"
+        );
+        seq.mark_unchanged();
+        assert_eq!(
+            hub.hub_view().surfaces[0].mode,
+            Mode::On,
+            "cache も hub が書く"
+        );
+
+        hub.apply(&a, Inbound::Mode { mode: Mode::Off });
+        assert_eq!(
+            events.try_recv().ok().map(|e| e["event"].clone()),
+            Some(json!({"t": "mode", "mode": "off"}))
+        );
+        assert!(seq.has_changed().expect("seq"));
+        seq.mark_unchanged();
+
+        hub.apply(
+            &a,
+            Inbound::Hello {
+                v: 1,
+                app: "creo-ui".into(),
+                surface: "tab-a".into(),
+            },
+        );
+        assert!(
+            events.try_recv().is_err(),
+            "hello は surface_event にしない"
+        );
+        assert!(
+            !seq.has_changed().expect("seq"),
+            "名札が同じなら state は変わらない"
+        );
+        hub.apply(
+            &a,
+            Inbound::Hello {
+                v: 1,
+                app: "Docs".into(),
+                surface: "tab-a".into(),
+            },
+        );
+        assert!(seq.has_changed().expect("seq"), "名札の変化");
+        seq.mark_unchanged();
+
+        let (_b, _rb) = hello(&hub, "Vantage Point", "vp-app#0");
+        assert!(seq.has_changed().expect("seq"), "面の接続");
+        seq.mark_unchanged();
+        hub.disconnect(&a);
+        assert!(seq.has_changed().expect("seq"), "面の切断");
+    }
+
+    #[test]
+    fn closed_controllers_are_dropped_on_the_next_event() {
+        let hub = LinkHub::new();
+        let (a, _face) = hello(&hub, "creo-ui", "tab-a");
+        let (_c, events, _seq) = controller(&hub);
+        drop(events);
+        hub.apply(&a, Inbound::Picking { active: true });
+        assert_eq!(hub.controller_count(), 0);
+    }
+
+    #[test]
+    fn surface_cmd_routes_commands_and_rejects_shapes_the_surface_would_drop() {
+        let hub = LinkHub::new();
+        let (a, mut face) = hello(&hub, "creo-ui", "tab-a");
+        hub.apply(
+            &a,
+            Inbound::Fields {
+                fields: vec![number_field("x", 0.0, 1.0)],
+            },
+        );
+        for cmd in [
+            Outbound::Pick { active: true },
+            Outbound::Reset { id: None },
+            Outbound::Reset {
+                id: Some("x".into()),
+            },
+            Outbound::SelectNode {
+                id: "card-0".into(),
+            },
+            Outbound::Get,
+        ] {
+            assert_eq!(hub.surface_cmd(Some(""), cmd.clone()), Ok("tab-a".into()));
+            assert_eq!(face.try_recv().ok(), Some(cmd));
+        }
+        assert_eq!(
+            hub.surface_cmd(
+                Some("tab-a"),
+                Outbound::Set {
+                    id: "x".into(),
+                    value: json!(-3)
+                }
+            ),
+            Ok("tab-a".into())
+        );
+        assert_eq!(
+            face.try_recv().ok(),
+            Some(Outbound::Set {
+                id: "x".into(),
+                value: json!(0.0)
+            }),
+            "Controller の set も clamp を通る"
+        );
+        assert!(matches!(
+            hub.surface_cmd(None, Outbound::SelectNode { id: String::new() }),
+            Err(LinkError::InvalidCommand(_))
+        ));
+        assert!(matches!(
+            hub.surface_cmd(
+                None,
+                Outbound::Reset {
+                    id: Some(String::new())
+                }
+            ),
+            Err(LinkError::InvalidCommand(_))
+        ));
+        assert!(matches!(
+            hub.surface_cmd(
+                None,
+                Outbound::Set {
+                    id: "nope".into(),
+                    value: json!(1)
+                }
+            ),
+            Err(LinkError::UnknownField { .. })
+        ));
+        assert!(matches!(
+            hub.surface_cmd(Some("figma"), Outbound::Get),
+            Err(LinkError::UnknownSurface { .. })
+        ));
+        assert!(face.try_recv().is_err(), "断った命令は面に送らない");
     }
 }
