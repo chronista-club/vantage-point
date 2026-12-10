@@ -7,7 +7,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::daemon::link::{HubView, LinkHub, Outbound};
+use crate::daemon::link::{HubView, Outbound};
 use crate::daemon::server::DaemonState;
 use crate::repo::lane::{LaneAddress, LaneInfo, LaneState, parse_address};
 
@@ -242,9 +242,8 @@ pub(crate) fn active_lane(view: &HubView, lanes: &LaneView) -> Option<String> {
     resolve_active_lane(active, &lanes.running, &lanes.recorded)
 }
 
-/// creo-ui `LinkControllerOutbound` の `hub_state`。
-pub(crate) fn hub_state_value(hub: &LinkHub, lanes: &LaneView) -> Value {
-    let view = hub.hub_view();
+/// creo-ui `LinkControllerOutbound` の `hub_state`。`view` は呼び手が取る（未送 event の回収と同じ lock で取るため）。
+pub(crate) fn hub_state_value(view: HubView, lanes: &LaneView) -> Value {
     let active_lane = active_lane(&view, lanes);
     json!({
         "t": "hub_state",
@@ -372,12 +371,12 @@ pub(crate) async fn relay_review(state: &DaemonState, raw: &Value, req: &ReviewR
     {
         Ok(resp) => {
             crate::daemon::server::notify_lane_change_for_repos(state, &repos).await;
-            json!({
-                "t": "review_ack",
-                "ok": true,
-                "deliveredTo": target,
-                "messageId": resp.get("id").cloned().unwrap_or(Value::Null),
-            })
+            let mut ack = json!({ "t": "review_ack", "ok": true, "deliveredTo": target });
+            // link.ts は `messageId?: string`。取れないときに null を載せない
+            if let Some(id) = resp.get("id").and_then(Value::as_str) {
+                ack["messageId"] = json!(id);
+            }
+            ack
         }
         Err(e) => {
             tracing::warn!("Editor Link: review の wire 配送に失敗 to={target}: {e}");

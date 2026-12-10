@@ -40,7 +40,16 @@ fn read_hello(text: &str) -> Option<Hello> {
     if raw.get("t").and_then(Value::as_str) != Some("hello") {
         return None;
     }
-    match raw.get("role").and_then(Value::as_str) {
+    let role = match raw.get("role") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(role)) => Some(role.clone()),
+        Some(other) => {
+            return Some(Hello::Rejected(format!(
+                "Editor Link role must be a string (got {other})"
+            )));
+        }
+    };
+    match role.as_deref() {
         None | Some("surface") => match serde_json::from_value::<Inbound>(raw).ok()? {
             Inbound::Hello { v, app, surface } => Some(Hello::Surface { v, app, surface }),
             _ => None,
@@ -186,9 +195,9 @@ async fn serve_surface(
 }
 
 /// 自動の送り直し（状態変化・lane 変化）は前回と同じなら送らない。`get` への返事は必ず送る。
-/// lane（async lock）を先に読み、未送の `surface_event` の取り出しと hub の写しの間には await を挟まない。
-/// hub は cache の更新と同じ lock の中で event を積むので、取り出した分は写しに載り、写しの後に積まれた分は
-/// それより新しい — 古い event が新しい hub_state の後に届くことが無い。
+/// lane（async lock）を先に読み、未送の `surface_event` の回収と hub の写しは `LinkHub` の同じ lock の中で取る
+/// （`drain_events_and_view`）。hub は cache の更新と同じ lock の中で event を積むので、回収した分は写しに載り、
+/// 回収していない分は写しより新しい — multi-thread runtime でも古い event が新しい hub_state の後に届かない。
 async fn push_hub_state(
     state: &DaemonState,
     socket: &mut WebSocket,
@@ -197,11 +206,8 @@ async fn push_hub_state(
     force: bool,
 ) -> Result<(), axum::Error> {
     let lanes = link_controller::LaneView::collect(state).await;
-    let mut pending = Vec::new();
-    while let Ok(msg) = events.try_recv() {
-        pending.push(msg);
-    }
-    let next = link_controller::hub_state_value(&state.link, &lanes);
+    let (pending, view) = state.link.drain_events_and_view(events);
+    let next = link_controller::hub_state_value(view, &lanes);
     let flushed = !pending.is_empty();
     for msg in pending {
         socket.send(Message::Text(msg.to_string().into())).await?;
@@ -675,6 +681,10 @@ mod tests {
             (
                 json!({"t": "hello", "v": 1, "role": "spectator", "app": "x"}),
                 "unknown Editor Link role",
+            ),
+            (
+                json!({"t": "hello", "v": 1, "role": 123, "app": "x", "surface": "s"}),
+                "role must be a string",
             ),
         ] {
             let mut ws = connect(addr, None).await.expect("connect");

@@ -115,7 +115,7 @@ creo-ui の単体 GPUI アプリ `creo-inspector` は、面ではなく **観測
 
 **handshake**: 最初の `hello` の `role` で分ける。無い / `"surface"` は従来どおり面（v1 の面はそのまま）。
 `"controller"` は `{ t: "hello", v: 1, role: "controller", app, controller }` を Controller として登録する。
-`v != 1`、`controller` が空、数値でない `v`、知らない `role` は 1002 で閉じる。
+`v != 1`、`controller` が空、数値でない `v`、知らない `role`、文字列でない `role`（`null` は無いと同じ）は 1002 で閉じる。
 
 **hub → Controller**（`LinkControllerOutbound`）:
 
@@ -123,7 +123,7 @@ creo-ui の単体 GPUI アプリ `creo-inspector` は、面ではなく **観測
 |---|---|---|
 | `hub_state` | 接続直後 / `get` / 面の接続・切断・`mode`・名札の変化 / `focus` / `lane_change_tx` / daemon-control `lanes/set_active` | `hub: "vp-daemon"`、`activeSurface`、`surfaces`（`LinkSurfaceSnapshot`、surface id 昇順）、`lanes`、`activeLane` |
 | `surface_event` | 面が `mode` / `picking` / `fields` / `selection` / `values` / `set` / `tree` を送ったとき、および hub 起点の `set`（clamp 後）・`mode` | `{ surface, event: LinkOutbound }` |
-| `review_ack` | `review` の結果 | `ok` + `deliveredTo` / `messageId`、または `error` |
+| `review_ack` | `review` の結果 | `ok` + `deliveredTo` / `messageId`（文字列が取れたときだけ）、または `error` |
 
 - 面は hub からの `set` / `mode` を echo しない（`applyingRemote`）ので、hub 起点の分は hub が cache を書き、
   `surface_event` を自分で作る。`mode` は `editor_on_at` も更新し、調停（§2.3）に効く
@@ -134,8 +134,9 @@ creo-ui の単体 GPUI アプリ `creo-inspector` は、面ではなく **観測
   `lane_change_tx` は vp-app の lanes 購読にも届くので鳴らさない
 - **lock の順序**: `LinkHub` は sync `Mutex` のまま。状態変化は `state_seq`（`watch`）、面の出来事は controller ごとの
   `mpsc` で渡し、WS の持ち主が lock の外で受ける。`hub_state` は `lane_registry` → `daemon_cap` を 1 本ずつ
-  読み終えてから hub の写しを取る（同時に握る経路が無い）。未送の event の取り出しと hub の写しの間には await を
-  挟まないので、取り出した event は写しに載り、写しの後の event はそれより新しい
+  読み終えてから、**同じ `LinkHub` lock の中で**未送 event の回収と hub の写しを取る（`drain_events_and_view`。同時に
+  握る経路が無い）。`emit` も cache の更新と同じ lock の中で積むので、multi-thread runtime でも回収した event は
+  写しに載り、回収していない event は写しより新しい（値が `2 → 1 → 2` と逆行しない）
 - `lanes` = 稼働中（`LaneState::Running`）の lane を repo 名 → root 優先 → 作成順に並べた `wire_agent_address()`（重複なし）
 - `activeLane`: active な面の名札（`app`、次に surface id）を稼働 repo に寄せる（大小無視、一致か「repo 名 + 英数字でない
   区切り」の prefix、最長一致。`Vantage Point` は空白→`-` で、`vp-app#n` は別名で `vantage-point`）。寄った repo の
@@ -146,8 +147,9 @@ creo-ui の単体 GPUI アプリ `creo-inspector` は、面ではなく **観測
 
 - `get` → その Controller に `hub_state`
 - `focus { surface }` → id か名札で解決し、Controller の指名として記録（`state_seq` が進み全 Controller に `hub_state`）。
-  指名は「その後どこかの面で人が Editor ON にする」まで active を固定し、ON があれば自然な調停へ戻る。指名した面が
-  離れても戻る。空文字は指名を解く。解決できなければ WS を切らず最新の `hub_state` を返す
+  指名は「指名した面**以外**で focus の後に Off → On が起きる」まで active を固定し、そうなれば自然な調停へ戻る。
+  指名した面を操作のために ON / OFF（`pick` / `select_node` の自動 enable を含む）しても解けず、背景で ON の面へ
+  飛ばない。指名した面が離れるか、空文字の `focus` でも解ける。解決できなければ WS を切らず最新の `hub_state` を返す
 - `surface_cmd { surface, cmd: LinkInbound }`（`surface` 空 = active）→ `set` は MCP の `editor_set` と同じ
   `LinkHub::set`（数に直す + clamp + cache + `surface_event`）、`mode` は上記、`pick` / `reset` / `select_node` / `get`
   は面へ送るだけ（結果は面が自分で送ってくる）。面が黙って捨てる形（空の `id`、`reset` の `id: null`）・知らない field・居ない面は
@@ -163,7 +165,8 @@ creo-ui の単体 GPUI アプリ `creo-inspector` は、面ではなく **観測
 
 **面の wire の追加分**（v1 と後方互換。送らない面は `picking: false` / `tree: []` のまま）: 面 → hub に
 `picking { active }` / `tree { nodes }`、hub → 面に `pick { active }` / `reset { id? }` / `select_node { id }`。
-tag は `snake_case`（`select_node`）。
+tag は `snake_case`（`select_node`）。`tree.nodes` は配列でなければ受信境界で捨てる（Controller 側の
+`LinkTreeNode[]` を壊さない）。number field への文字列値は有限の数に読めるときだけ数に直す（`"NaN"` / `"inf"` は触らない）。
 
 ## 3. 切ったこと
 

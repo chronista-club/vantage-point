@@ -57,7 +57,7 @@ pub(crate) enum Inbound {
         value: Value,
     },
     Tree {
-        nodes: Value,
+        nodes: Vec<Value>,
     },
 }
 
@@ -234,8 +234,8 @@ struct Surface {
     fields: Vec<Value>,
     selection: Option<Value>,
     values: serde_json::Map<String, Value>,
-    /// tree bridge 無しの面は送ってこないので `[]` のまま
-    tree: Value,
+    /// tree bridge 無しの面は送ってこないので空のまま。配列以外の `tree` は受信境界で捨てる（Controller 側の型を壊さない）
+    tree: Vec<Value>,
     connected_at: Instant,
     editor_on_at: Option<Instant>,
     outbound: mpsc::UnboundedSender<Outbound>,
@@ -271,7 +271,7 @@ pub(crate) struct SurfaceSnapshot {
     pub(crate) fields: Vec<Value>,
     pub(crate) selection: Option<Value>,
     pub(crate) values: serde_json::Map<String, Value>,
-    pub(crate) tree: Value,
+    pub(crate) tree: Vec<Value>,
 }
 
 /// hub の写し（lock の外で lane と合わせて `hub_state` にする）。`surfaces` は surface id 昇順。
@@ -377,7 +377,7 @@ impl LinkHub {
             fields: Vec::new(),
             selection: None,
             values: serde_json::Map::new(),
-            tree: json!([]),
+            tree: Vec::new(),
             connected_at: Instant::now(),
             editor_on_at: None,
             outbound,
@@ -496,26 +496,21 @@ impl LinkHub {
     }
 
     pub(crate) fn hub_view(&self) -> HubView {
+        view_of(&self.lock())
+    }
+
+    /// Controller への未送 event の回収と hub の写しを **同じ lock の中**で取る。`emit` もこの lock の中で積むので、
+    /// 回収した event は写しに載り、回収していない event は写しより新しい（multi-thread runtime でも逆行しない）。
+    pub(crate) fn drain_events_and_view(
+        &self,
+        events: &mut mpsc::UnboundedReceiver<Value>,
+    ) -> (Vec<Value>, HubView) {
         let inner = self.lock();
-        let mut surfaces: Vec<SurfaceSnapshot> = inner
-            .surfaces
-            .iter()
-            .map(|(id, s)| SurfaceSnapshot {
-                surface: id.clone(),
-                app: s.app.clone(),
-                mode: s.mode,
-                picking: s.picking,
-                fields: s.fields.clone(),
-                selection: s.selection.clone(),
-                values: s.values.clone(),
-                tree: s.tree.clone(),
-            })
-            .collect();
-        surfaces.sort_by(|a, b| a.surface.cmp(&b.surface));
-        HubView {
-            active: active_of(&inner),
-            surfaces,
+        let mut pending = Vec::new();
+        while let Ok(msg) = events.try_recv() {
+            pending.push(msg);
         }
+        (pending, view_of(&inner))
     }
 
     /// 空文字は Controller の指名を解いて自然な調停へ戻す。解決できない名前は focus を変えない。
@@ -723,13 +718,37 @@ where
     Ok(Some(s))
 }
 
+fn view_of(inner: &Inner) -> HubView {
+    let mut surfaces: Vec<SurfaceSnapshot> = inner
+        .surfaces
+        .iter()
+        .map(|(id, s)| SurfaceSnapshot {
+            surface: id.clone(),
+            app: s.app.clone(),
+            mode: s.mode,
+            picking: s.picking,
+            fields: s.fields.clone(),
+            selection: s.selection.clone(),
+            values: s.values.clone(),
+            tree: s.tree.clone(),
+        })
+        .collect();
+    surfaces.sort_by(|a, b| a.surface.cmp(&b.surface));
+    HubView {
+        active: active_of(inner),
+        surfaces,
+    }
+}
+
+/// Controller の指名は「指名した面**以外**で focus 後に Off → On が起きた」「指名した面が離れた」「空の focus」でだけ
+/// 解ける。指名した面を操作のために ON / OFF しても、背景の ON の面へ active が飛ばない。
 fn active_of(inner: &Inner) -> Option<String> {
     if let Some((id, at)) = &inner.controller_focus
         && inner.surfaces.contains_key(id)
         && !inner
             .surfaces
-            .values()
-            .any(|s| s.editor_on_at.is_some_and(|on| on > *at))
+            .iter()
+            .any(|(k, s)| k != id && s.editor_on_at.is_some_and(|on| on > *at))
     {
         return Some(id.clone());
     }
@@ -773,10 +792,12 @@ fn clamp_to_constraints(field: &Value, value: Value) -> (Value, bool) {
     }
     // MCP client は union 型の引数を文字列で送ってくることがあり、そのまま流すと面の source に文字列が焼き付く。
     // 数値文字列は数に直し、数でも文字列でもなければ触らない。
-    let Some(n) = value
-        .as_f64()
-        .or_else(|| value.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
-    else {
+    let Some(n) = value.as_f64().or_else(|| {
+        value
+            .as_str()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|n| n.is_finite())
+    }) else {
         return (value, false);
     };
     let constraints = field.get("constraints");
@@ -1393,7 +1414,7 @@ mod tests {
         hub.apply(
             &a,
             Inbound::Tree {
-                nodes: json!([{"id": "card-0", "children": []}]),
+                nodes: vec![json!({"id": "card-0", "children": []})],
             },
         );
         let view = hub.hub_view();
@@ -1408,15 +1429,14 @@ mod tests {
         assert!(view.surfaces[0].picking);
         assert_eq!(
             view.surfaces[0].tree,
-            json!([{"id": "card-0", "children": []}])
+            vec![json!({"id": "card-0", "children": []})]
         );
         assert!(
             !view.surfaces[1].picking,
             "picking を送らない v1 の面は false"
         );
-        assert_eq!(
-            view.surfaces[1].tree,
-            json!([]),
+        assert!(
+            view.surfaces[1].tree.is_empty(),
             "tree を送らない v1 の面は []"
         );
         assert_eq!(
@@ -1507,6 +1527,114 @@ mod tests {
             Some("vp-app#0"),
             "Off → On は人が ON にしたと数える"
         );
+    }
+
+    #[test]
+    fn focused_surface_toggling_its_own_editor_mode_keeps_the_focus() {
+        let hub = LinkHub::new();
+        let (a, _ra) = hello(&hub, "creo-ui", "creo-ui-site");
+        let (b, _rb) = hello(&hub, "Vantage Point", "vp-app#0");
+        hub.apply(&b, Inbound::Mode { mode: Mode::On });
+        std::thread::sleep(Duration::from_millis(2));
+        hub.focus("creo-ui-site").expect("focus A");
+        std::thread::sleep(Duration::from_millis(2));
+        hub.apply(&a, Inbound::Mode { mode: Mode::On });
+        assert_eq!(
+            hub.active_surface().as_deref(),
+            Some("creo-ui-site"),
+            "指名した面自身が ON になっても focus は生きている"
+        );
+        hub.set_mode(Some("creo-ui-site"), Mode::Off)
+            .expect("A off");
+        assert_eq!(
+            hub.active_surface().as_deref(),
+            Some("creo-ui-site"),
+            "指名した面を OFF に戻しても、背景で ON の B へ飛ばない"
+        );
+        hub.set_mode(Some("creo-ui-site"), Mode::On).expect("A on");
+        hub.apply(&a, Inbound::Mode { mode: Mode::Off });
+        assert_eq!(hub.active_surface().as_deref(), Some("creo-ui-site"));
+
+        std::thread::sleep(Duration::from_millis(2));
+        let (c, _rc) = hello(&hub, "Docs", "docs#0");
+        assert_eq!(
+            hub.active_surface().as_deref(),
+            Some("creo-ui-site"),
+            "別の面が繋いだだけでは解けない"
+        );
+        hub.apply(&c, Inbound::Mode { mode: Mode::On });
+        assert_eq!(
+            hub.active_surface().as_deref(),
+            Some("docs#0"),
+            "指名した面以外で Off → On が起きたら自然な調停へ"
+        );
+
+        hub.focus("creo-ui-site").expect("focus A again");
+        std::thread::sleep(Duration::from_millis(2));
+        hub.apply(&b, Inbound::Mode { mode: Mode::Off });
+        assert_eq!(hub.active_surface().as_deref(), Some("creo-ui-site"));
+        std::thread::sleep(Duration::from_millis(2));
+        hub.apply(&b, Inbound::Mode { mode: Mode::On });
+        assert_eq!(
+            hub.active_surface().as_deref(),
+            Some("vp-app#0"),
+            "背景の B が新たに Off → On になったときも自然な調停へ"
+        );
+    }
+
+    #[test]
+    fn tree_must_be_an_array_at_the_boundary() {
+        for bad in [
+            json!({"t": "tree", "nodes": null}),
+            json!({"t": "tree", "nodes": {}}),
+            json!({"t": "tree"}),
+        ] {
+            assert!(
+                serde_json::from_value::<Inbound>(bad.clone()).is_err(),
+                "{bad} は Controller の LinkTreeNode[] を壊すので受けない"
+            );
+        }
+    }
+
+    #[test]
+    fn clamp_leaves_non_finite_number_strings_alone() {
+        let f = number_field("x", 0.0, 10.0);
+        for s in ["NaN", "inf", "-inf", "infinity"] {
+            assert_eq!(
+                clamp_to_constraints(&f, json!(s)),
+                (json!(s), false),
+                "{s} を数に直すと JSON で null に化けるので触らない"
+            );
+        }
+    }
+
+    #[test]
+    fn drain_events_and_view_takes_queued_events_with_the_matching_snapshot() {
+        let hub = LinkHub::new();
+        let (a, _face) = hello(&hub, "creo-ui", "tab-a");
+        hub.apply(
+            &a,
+            Inbound::Fields {
+                fields: vec![number_field("x", 0.0, 10.0)],
+            },
+        );
+        let (_c, mut events, _seq) = controller(&hub);
+        hub.set(None, "x", json!(1)).expect("x=1");
+        hub.set(None, "x", json!(2)).expect("x=2");
+        let (pending, view) = hub.drain_events_and_view(&mut events);
+        assert_eq!(
+            pending
+                .iter()
+                .map(|e| e["event"]["value"].clone())
+                .collect::<Vec<_>>(),
+            vec![json!(1), json!(2)]
+        );
+        assert_eq!(view.surfaces[0].values.get("x"), Some(&json!(2)));
+        assert!(events.try_recv().is_err(), "回収した分は残らない");
+        hub.set(None, "x", json!(3)).expect("x=3");
+        let (pending, view) = hub.drain_events_and_view(&mut events);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(view.surfaces[0].values.get("x"), Some(&json!(3)));
     }
 
     #[test]
