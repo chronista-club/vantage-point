@@ -29,7 +29,9 @@ pub fn list_agents() -> Vec<AgentInfo> {
 
 pub(crate) async fn handle_stands_list() -> Result<serde_json::Value, String> {
     let agents = list_agents();
-    Ok(serde_json::json!({ "agents": agents }))
+    // `+` メニューは押した瞬間にこの応答で描く。設定を同じ応答に載せれば、設定の到着順に依存しない。
+    let new_pane = crate::settings_file::SettingsFile::load().new_pane_effective();
+    Ok(serde_json::json!({ "agents": agents, "new_pane": new_pane }))
 }
 
 #[cfg(test)]
@@ -76,6 +78,12 @@ mod tests {
         assert!(
             res.get("agents").map(|s| s.is_array()).unwrap_or(false),
             "agents_list は {{agents:[...]}} 形で返る: {res}"
+        );
+        assert_eq!(
+            res["new_pane"],
+            serde_json::to_value(crate::settings_file::SettingsFile::load().new_pane_effective())
+                .unwrap(),
+            "`+` メニュー用に設定の実効値も同じ応答で返す: {res}"
         );
     }
 }

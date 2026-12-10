@@ -19,12 +19,11 @@ import { pinTargetOf } from "../../../midi-pins";
 import type { LaneTarget } from "../../../midi-navigation";
 import { pins } from "../midi-pin-store";
 import { PANEL_BUCKETS } from "../actions-panel/model";
+import { normalizeNewPanePrefs } from "../../../new-pane-prefs";
 import {
 	openAddSubFor,
 	setCaptureHintLabel,
 	setCaptureHintVisible,
-	setDeleteHintLabel,
-	setDeleteHintVisible,
 	setLaneSelectHintLabel,
 	setLaneSelectHintVisible,
 } from "../directive-state";
@@ -44,46 +43,11 @@ export function resolveRepoPathFromAddress(
 	return undefined;
 }
 
-function findLaneByAddress(address: string) {
-	const map = sidebar.lanes_by_repo ?? {};
-	for (const lanes of Object.values(map)) {
-		if (Array.isArray(lanes)) {
-			const lane = lanes.find((l) => laneAddressKey(l) === address);
-			if (lane) return lane;
-		}
-	}
-	return null;
-}
-
 function activeRepoPath(): string | undefined {
 	if (sidebar.active_lane_address) {
 		return resolveRepoPathFromAddress(sidebar.active_lane_address);
 	}
 	return undefined;
-}
-
-const DELETE_CONFIRM_WINDOW_MS = 1000;
-
-type PendingDeleteTarget = { path: string; address: string };
-
-let pendingDelete: { target: PendingDeleteTarget; expireAt: number } | null =
-	null;
-let pendingDeleteTimer: ReturnType<typeof setTimeout> | null = null;
-
-function clearPendingDelete(): void {
-	pendingDelete = null;
-	if (pendingDeleteTimer !== null) {
-		clearTimeout(pendingDeleteTimer);
-		pendingDeleteTimer = null;
-	}
-	setDeleteHintVisible(false);
-}
-
-function targetMatches(
-	a: PendingDeleteTarget,
-	b: PendingDeleteTarget,
-): boolean {
-	return a.path === b.path && a.address === b.address;
 }
 
 const LANE_SELECT_MODE_MS = 5000;
@@ -240,36 +204,27 @@ export function runNewSub(): void {
 	}
 }
 
-export function runDelete(): void {
+/**
+ * ⌘D（非 Mac は Ctrl+Shift+D）: 設定で選んだ枠を active lane に追加する。
+ * `+` メニューで隠した枠でも起動先に選ばれていれば追加する（表示と起動は独立）。
+ * 設定は daemon health 由来で SidebarState に載ってくるので、設定ページを開かなくても効く。
+ * 未取得（起動直後 / 旧 daemon）は既定の shell · Console。
+ */
+export function runQuickPane(): void {
 	const addr = sidebar.active_lane_address;
 	if (!addr) {
 		console.debug("[directive d] active lane なし、 skip");
 		return;
 	}
-	const lane = findLaneByAddress(addr);
-	const path = resolveRepoPathFromAddress(addr);
-	if (!lane || !path || !isSubLane(lane)) {
-		console.debug("[directive d] target が Sub でない or path 不明、 skip");
+	const quick = normalizeNewPanePrefs(sidebar.activity.new_pane).quick;
+	if (!quick) {
+		console.debug("[directive d] クイック追加の枠が割り当てなし、 skip");
 		return;
 	}
-	const target: PendingDeleteTarget = { path, address: addr };
-
-	if (
-		pendingDelete &&
-		Date.now() < pendingDelete.expireAt &&
-		targetMatches(pendingDelete.target, target)
-	) {
-		const t = pendingDelete.target;
-		clearPendingDelete();
-		sendIpc({ t: "lane:delete", path: t.path, address: t.address });
-		return;
-	}
-
-	if (pendingDeleteTimer !== null) clearTimeout(pendingDeleteTimer);
-	pendingDelete = { target, expireAt: Date.now() + DELETE_CONFIRM_WINDOW_MS };
-	setDeleteHintLabel(`⌘d again to delete sub: ${target.address}`);
-	setDeleteHintVisible(true);
-	pendingDeleteTimer = setTimeout(clearPendingDelete, DELETE_CONFIRM_WINDOW_MS);
+	// main 側の IPC（sidebar の型付き envelope の外）。Rrail `+` の createPane と同じ経路。
+	window.ipc?.postMessage(
+		JSON.stringify({ t: "console:new_session", lane: addr, engine: quick.engine, mode: quick.mode }),
+	);
 }
 
 export function runSwitcher(): void {

@@ -178,7 +178,7 @@ user 概念 (前 turn で提示):
 | `n` | **n**ew | new performer 作成 prompt (= sidebar "+ Add Performer" form を起動) |
 | `s` | **s**elect / **s**witch | Lane / project 切替 picker (active lane を選ぶ overlay) |
 | `r` | **r**estart | context: project focus → process:restart、 lane focus → lane:restart |
-| `d` | **d**elete | focused entity 削除 (2-click confirm 内蔵) |
+| `d` | quick add（旧 **d**elete） | 設定で選んだ枠を active lane に追加（v0.9 で意味変更、§C.2）。削除は UI に一本化（§C.6） |
 | `t` | **t**itle | session rename (= cc の /rename と等価) |
 | `m` | **m**ailbox | mailbox 経由 messaging picker |
 | `a` | **a**ctivate | stopped project の SP 起動 |
@@ -203,7 +203,7 @@ user 概念 (前 turn で提示):
 | `Cmd hold r` | `r` (restart) | context polymorphic | active_lane → `lane:restart` IPC、 active_stand → `process:restart` IPC、 どちらもなければ no-op (詳細 §D.7) | PR 445 |
 | `Cmd hold n` | `n` (new performer) | focus-transferring | active project (= active_lane / active_stand の project) の AddPerformer form を keyboard で open (= sidebar 内 ProjectAccordion の form を expand) | PR 445 |
 | `Cmd hold s` | `s` (switch) | focus-transferring | Lane / project switcher picker overlay を open (LanePicker.tsx、 fuzzy 検索 + flat list)。 lane 選択で `lane:select`、 project 選択で `process:toggle` (= accordion expand) | PR 445 |
-| `Cmd hold d` | `d` (delete) | context polymorphic | 2-click confirm 内蔵: 1 回目で pending state + sidebar 下端 hint bar 表示、 1 秒以内 2 回目で execute (active_lane の Performer → `lane:delete`、 active_stand → `process:delete`)、 timeout で abort | PR 445 |
+| `Cmd hold d`（非 Mac は **`Ctrl+Shift+D`**） | `d` (quick add) | focus-preserving | **設定で選んだ枠（Chat / Console 1 つ、既定 shell · Console）を active lane に追加**（`console:new_session`、Rrail `+` と同じ経路）。割り当てなし / lane 未選択なら no-op。`+` メニューで隠した枠でも起動先なら追加する。⚠️ 非 Mac で素の `Ctrl+D` を奪うと Console の EOF（`^D`）が打てなくなるため、`d` だけ Shift を要求する（Mac は `metaKey && !ctrl/alt/shift`、非 Mac は `ctrl && shift && !meta/alt`。`chord.test.ts` で両方を固定）。起動先の設定は doc 59 §5.4 | v0.9（旧: PR 445 の 2-click 削除は撤去） |
 | `Cmd hold l` | `l` (lane number switcher mode) | focus-transferring (mode) | **mode-based directive**: ⌘ hold l で mode 突入 (= sidebar 下端に hint bar)、 **5 秒以内に modifier なし 1-9 単発キー** で `collectVisibleLanes()` の番号 N を `lane:select`（2026-10-13〜: 番号 = LPD8 ピン #N に登録した lane、⌘N と同じ。ピンは 8 枠なので 9 は空席。design 81「番号はピンが出どころ」）。 Esc / 他キー / timeout で abort。 input フォーカス時は数字入力を妨げない (= mode abort) | PR 447 |
 | `Cmd hold b` | `b` (buffer) | focus-transferring (mode) | **mode-based directive**（`l` と同型）: ⌘ hold b で ACTIONS capture mode に突入 (= sidebar 下端に hint bar)、**5 秒以内に 1-5** で区画 (NEXTs/WAITs/IDEAs/EVENTs/TODOs) を選ぶと空の Action が 1 行足って focus。 Esc / 他キー / timeout で abort。 doc 57 §0 の「差し込みの緩衝」の**本命の入口** — マウスを伸ばした時点で中断なので打鍵だけで完結させる。 ⚠️ 文字が `a` でないのは **⌘A が Select All (§C.4)** だから (capture phase の preventDefault が chat 入力の全選択を奪う)。 `Ctrl+Shift+B` (board 開閉) とは修飾違いで衝突しない | 2026-08-02 |
 | `Cmd+[` | `[` (sidebar form) | layout | 左 sidebar をフル (280px) ⇄ スリム帯 (44px、 repo badge 列 + daemon dot) に変身。 スリム中の badge click = フルへ戻って該当 repo を flash。 symbol キー directive の初例 (§B.1 v1.1) | 2026-08-01 |
@@ -245,7 +245,7 @@ shortcut として **採用しない** 動作を明示する。 これらは「�
 
 | letter / 動作 | 不採用理由 | 代替手段 |
 |---|---|---|
-| `c` (clear / close) | **destructive action は 1 押し misfire のリスクが高い**。 PP clear / Echoes session clear / lane performer 削除等を keyboard 1 動作で行うと、 隣のキーとの押し間違いで content が失われる。 user は「焦らず使用感を確かめる」 VP 方針と整合 | 明示的な UI button (PP の `data-action="clear"` button 等)、 もしくは `Cmd hold d` (delete) の 2-click confirm path |
+| `c` (clear / close) | **destructive action は 1 押し misfire のリスクが高い**。 PP clear / Echoes session clear / lane performer 削除等を keyboard 1 動作で行うと、 隣のキーとの押し間違いで content が失われる。 user は「焦らず使用感を確かめる」 VP 方針と整合 | 明示的な UI button (PP の `data-action="clear"` button、 sidebar の lane 右クリックメニュー「Delete Sub」等)。 v0.9 で `Cmd hold d` の 2-click 削除 path も撤去し、 削除は UI button に一本化 |
 | (TBD) | (将来追加される候補) | (将来) |
 
 不採用宣言は **規約 v0.4 以降の invariant**。 不採用宣言を覆す (= 採用に転じる) には Layer A 級の decision が必要 (= creo-memories memory + 本 doc 大幅改訂)。
@@ -348,9 +348,8 @@ File Explorer overlay 内で user が `Cmd hold p` を打った場合の挙動:
 |---|---|---|
 | `r` | active panel が **project header / SP scope** (Scene: `conductor-focus` 等) | `process:restart` IPC を送信 |
 | `r` | active panel が **lane / Echoes** (Scene: `pp-overlay` 等) | `lane:restart` IPC を送信 |
-| `d` | sidebar focus + lane row selected | `lane:delete` IPC (2-click confirm) |
-| `d` | sidebar focus + project header selected | `process:delete` IPC (2-click confirm) |
-| `d` | picker visible 中 | (TBD) selected file の delete (= 危険、 v0.4 では no-op) |
+| `d` | active lane あり + 起動先あり | `console:new_session` IPC（設定の枠を追加、v0.9） |
+| `d` | active lane なし / 割り当てなし | no-op（v0.9。旧 `lane:delete` / `process:delete` の 2-click は撤去） |
 | `p` | File Explorer picker visible | selected file を Canvas へ送る (panel-local) |
 | `p` | cc 入力欄 focus 中 | (TBD、 v0.4 では未実装) cc 内容を PP に送る |
 | `p` | その他 | no-op + debug log |
@@ -394,6 +393,7 @@ dispatch 判定は **main view の Scene state** (`frameEngine.getCurrentSceneId
 
 | date | version | section | change | PR |
 |------|---------|---------|--------|----|
+| 2026-12-10 | v0.9 draft | §C.1 / §C.2 / §C.6 / §D.7 | **`d` を「クイック追加」に再定義**（mako「shellをcmd+dで、すぐ追加したい」、案 α）。旧 2-click Sub 削除（`runDelete` / hint bar）を撤去し削除は UI button に一本化（§C.6 の破壊操作原則と整合）。非 Mac は `Ctrl+Shift+D`（素の `Ctrl+D` = shell EOF を素通し）。起動先・`+` メニューの表示は設定（doc 59 §5.4）。 | (本 PR) |
 | 2026-06-15 | v0.8 draft | §C.1 / §C.2 / §C.4 / Layer F | **directive curation** (no-op 撤去)。 #536/#537 の WebView 統合で main-view directive bridge (Rust 往復) が撤去され `e/g/h/w/i` が no-op 化したのを機に棚卸し。 復活させず正式削除: `e/g/h` (Stand focus) は Scene hotkey `Ctrl+Shift+1..4` に一本化、 `w` (TheWorld status) は将来 Unison WebView 直結 UI に委譲、 `?`→`i` (cheatsheet) は最小動詞方針で撤去 (SSOT は本 doc + ⌘K palette)。 in-process `runMainViewDirective` fallback も撤去。 確定 directive は `f/p/r/n/s/d/l` の 7 動詞。 | (本 PR) |
 | 2026-05-27 | v0.7 draft | §C.2 / Layer D | meta directive を **`?` → `i` に rebind**。 v0.6 で `Cmd+Shift+/` (= `?`) に bind したが macOS の AppKit が `Cmd+?` を OS-level で「Help menu search」 に予約しており keydown が webview に届かず directive 発火しない issue を dogfood で発見。 `Cmd hold i` (info / cheatsheet) で機能復活。 chord.ts shift 例外は keep (= 将来 shift+symbol 系の余地)。 | PR 454 |
 | 2026-05-27 | v0.6 draft | §C.2 / §C.3 / Layer D | (1) `?` (meta cheatsheet) を §C.2 確定昇格、 chord.ts に shift 例外 (= shift + symbol は通す、 letter のみ reject)。 (2) `l` の意味を「lane panel 予約」 から **「lane number switcher mode」** に再定義 → §C.2 確定昇格: ⌘ hold l で mode 突入、 modifier なし 1-9 で expanded project 内 lane を上から N 番目で切替 (mode-based directive、 5 秒 timeout)。 (3) cheatsheet markdown を Rust 静的生成、 `AppEvent::DirectiveInject` で PP に inject | PR 447 |

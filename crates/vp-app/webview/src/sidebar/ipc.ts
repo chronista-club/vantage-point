@@ -73,6 +73,8 @@ export function installIpcBridge(): void {
       defaultAgent,
       defaultModel,
       defaultAgentTakesModel,
+      newPane,
+      seq,
     ) =>
       window.vpSettings?.handleResult({
         developerMode,
@@ -85,6 +87,8 @@ export function installIpcBridge(): void {
         defaultAgent,
         defaultModel,
         defaultAgentTakesModel,
+        newPane,
+        seq,
       }),
   })
 }

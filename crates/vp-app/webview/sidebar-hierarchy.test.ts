@@ -13,7 +13,7 @@ beforeAll(async () => {
     import { createComponent } from 'solid-js';
     import { Shell } from './src/sidebar/Shell';
     import { installConsole } from './console';
-    import { runCaptureMode, runDelete, runRestart } from './src/sidebar/actions/handlers';
+    import { runCaptureMode, runQuickPane, runRestart } from './src/sidebar/actions/handlers';
     import { applySidebarState, emptyState } from './src/sidebar/store';
     window.sent = [];
     window.ipc = { postMessage: m => window.sent.push(JSON.parse(m)) };
@@ -26,13 +26,14 @@ beforeAll(async () => {
     window.con = installConsole();
     window.capture = runCaptureMode;
     window.restart = runRestart;
-    window.del = runDelete;
+    window.quick = runQuickPane;
+    window.setNewPane = new_pane => applySidebarState({ ...base, activity: { ...base.activity, new_pane } });
     window.dispose = render(() => createComponent(Shell, {}), document.getElementById('sidebar-root'));
   `, loader: 'tsx', resolveDir: testPath(import.meta.url) }, bundle: true, write: false, format: 'iife', platform: 'browser', preserveSymlinks: true, plugins: [solidPlugin()], define: { 'process.env.NODE_ENV': '"production"' } })
   bundle = result.outputFiles[0].text
 })
 function fixture() {
-  const win = new Window({ settings: { enableJavaScriptEvaluation: true, suppressInsecureJavaScriptEnvironmentWarning: true } }) as Window & { sent: any[]; setRepo(patch: object): void; setState(patch: object): void; dispose(): void; capture(): void; setResponse(timestamp: number | null): void; con: any; restart(): void; del(): void }
+  const win = new Window({ settings: { enableJavaScriptEvaluation: true, suppressInsecureJavaScriptEnvironmentWarning: true } }) as Window & { sent: any[]; setRepo(patch: object): void; setState(patch: object): void; dispose(): void; capture(): void; setResponse(timestamp: number | null): void; con: any; restart(): void; quick(): void; setNewPane(np: unknown): void }
   windows.push(win)
   win.document.body.innerHTML = '<div id="sidebar-root"></div><div id="host"></div>'
   evalDom(win, bundle)
@@ -215,12 +216,30 @@ it('carries no MIDI target marker in the header (mako 2026-11-06「MIDI は消�
   expect(win.document.querySelector('.vp-midi-target')).toBeNull()
 })
 
-it('r / d do nothing once devices:select has cleared the active lane (no empty-path restart/delete)', () => {
+it('r / d do nothing once devices:select has cleared the active lane (no empty-path restart / pane add)', () => {
   const win = fixture()
   callDom(win, () => win.setState({ active_lane_address: null, devices_active: true }))
   win.sent.length = 0
   callDom(win, () => win.restart())
-  callDom(win, () => win.del())
-  callDom(win, () => win.del())
+  callDom(win, () => win.quick())
+  expect(win.sent).toEqual([])
+})
+
+it('d adds the quick pane to the active lane — default shell · Console before the daemon settings arrive', () => {
+  const win = fixture()
+  win.sent.length = 0
+  callDom(win, () => win.quick())
+  expect(win.sent).toEqual([{ t: 'console:new_session', lane: 'project/main', engine: 'shell', mode: 'tui' }])
+})
+
+it('d follows the daemon setting even when the slot is hidden from the + menu, and does nothing when unassigned', () => {
+  const win = fixture()
+  callDom(win, () => win.setNewPane({ hidden: [{ engine: 'claude', mode: 'gui' }], quick: { engine: 'claude', mode: 'gui' } }))
+  win.sent.length = 0
+  callDom(win, () => win.quick())
+  expect(win.sent).toEqual([{ t: 'console:new_session', lane: 'project/main', engine: 'claude', mode: 'gui' }])
+  callDom(win, () => win.setNewPane({ hidden: [], quick: null }))
+  win.sent.length = 0
+  callDom(win, () => win.quick())
   expect(win.sent).toEqual([])
 })

@@ -72,6 +72,9 @@ pub struct DaemonHealthInfo {
     pub update_available: bool,
     #[serde(default)]
     pub idle_timeout_minutes: u64,
+    /// 旧 daemon は持たない（`None` のまま = webview が既定で動く）。
+    #[serde(default)]
+    pub new_pane: Option<crate::pane::NewPanePrefs>,
     #[serde(default)]
     pub latest_version: Option<String>,
     #[serde(default)]

@@ -9,6 +9,12 @@ import {
   type AgentsDetail,
 } from './console'
 import { newPaneChoices } from './lane-panes'
+import {
+  isMacPlatform,
+  normalizeNewPanePrefs,
+  quickShortcutLabel,
+  type NewPanePrefs,
+} from './new-pane-prefs'
 import { agentIcon } from './src/sidebar/lane'
 import type { IconName } from '@chronista-club/creo-ui-icons-web'
 import {
@@ -111,7 +117,7 @@ export function mountEdgeRail(
       )}
     </For>
   )
-  const [menu, setMenu] = createSignal<RailStand[] | null>(null)
+  const [menu, setMenu] = createSignal<{ agents: RailStand[]; prefs: NewPanePrefs } | null>(null)
   const [menuPos, setMenuPos] = createSignal<{ x: number; y: number }>({ x: 0, y: 0 })
   let menuReq: BusRequestId | null = null
 
@@ -144,7 +150,8 @@ export function mountEdgeRail(
     const d = (e as CustomEvent<AgentsDetail<RailStand>>).detail
     if (!isMyResponse(menuReq, d?.req)) return
     menuReq = null
-    setMenu(d?.agents ?? [])
+    // 設定は同じ応答で届く（押した瞬間の実効値）。旧 daemon なら既定 = 全枠 + shell · Console。
+    setMenu({ agents: d?.agents ?? [], prefs: normalizeNewPanePrefs(d?.newPane) })
   })
 
   document.addEventListener('click', (ev) => {
@@ -163,13 +170,13 @@ export function mountEdgeRail(
         <CreoIcon name="ph:plus" size={15} />
       </button>
       <Show when={menu()}>
-        {(agents) => (
+        {(m) => (
           <div
             class="er-menu"
             style={{ left: `${menuPos().x}px`, top: `${menuPos().y}px` }}
           >
             <For
-              each={newPaneChoices(agents())}
+              each={newPaneChoices(m().agents, m().prefs)}
               fallback={<div class="er-empty">engine なし</div>}
             >
               {(nc) => (
@@ -183,6 +190,9 @@ export function mountEdgeRail(
                     size={11}
                   />
                   {nc.engineLabel} · {nc.mode === 'gui' ? 'Chat' : 'Console'}
+                  <Show when={nc.quick}>
+                    <span class="er-kbd">{quickShortcutLabel(isMacPlatform())}</span>
+                  </Show>
                 </button>
               )}
             </For>
@@ -231,5 +241,7 @@ export const EDGE_RAIL_CSS = `
   color:var(--color-text-primary);
   font-family:var(--vp-font-mono),var(--typography-family-mono); font-size:10.5px; line-height:1.6; }
 .er-row:hover{ background:var(--color-surface-bg-emphasis); }
+.er-kbd{ margin-left:auto; padding:0 5px; border-radius:4px; border:1px solid var(--color-surface-border-subtle);
+  color:var(--color-text-secondary); font-size:9.5px; line-height:1.5; }
 .er-empty{ padding:6px 8px; color:var(--color-text-secondary); font-size:10.5px; }
 `

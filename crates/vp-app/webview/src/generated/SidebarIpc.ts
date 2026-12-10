@@ -74,6 +74,8 @@ export interface SettingsResult {
   default_agent?: string;
   default_model?: string;
   default_agent_takes_model: boolean;
+  new_pane?: any;
+  seq?: number;
   daemon_reachable: boolean;
 }
 
@@ -215,6 +217,10 @@ export interface SettingsSave {
   idle_timeout_minutes?: number;
   default_agent?: string;
   default_model?: string;
+  seq?: number;
+  new_pane_order?: any;
+  new_pane_hidden?: any;
+  quick_pane?: any;
 }
 
 /** Request "settings:pick_repo_root" — empty payload */

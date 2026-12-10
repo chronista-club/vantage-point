@@ -20,6 +20,8 @@ pub(super) struct UiState {
     pub(super) board_snapshots: HashMap<String, HashMap<String, serde_json::Value>>,
     pub(super) dev_mode: bool,
     pub(super) last_daemon_settings: Option<DaemonSettings>,
+    pub(super) settings_seq: u64,
+    pub(super) last_client_settings_seq: i64,
     pub(super) guards: Guards,
     pub(super) win: WindowState,
     pub(super) sessions: LaneSessions,
@@ -76,6 +78,8 @@ impl UiState {
             board_snapshots: HashMap::new(),
             dev_mode: initial_dev_mode,
             last_daemon_settings: None,
+            settings_seq: 0,
+            last_client_settings_seq: 0,
             guards: Guards {
                 repo_spawn_triggered: HashSet::new(),
                 lane_respawn_triggered: HashSet::new(),
