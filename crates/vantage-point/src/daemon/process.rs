@@ -164,16 +164,23 @@ pub fn ensure_daemon_running(port: u16) -> Result<u32> {
 
     tracing::info!("daemon を自動起動します (port: {})", port);
 
-    let child = std::process::Command::new(std::env::current_exe()?)
-        .args(["daemon", "--port", &port.to_string()])
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.args(["daemon", "--port", &port.to_string()])
         // GUI/launchd 起動の最小 PATH が daemon → repo へ伝播するのを spawn 最上流で断つ。
         .env("PATH", crate::spawn_env::augmented_spawn_path())
         // LANG も同様に補強し、子 PtySlot が UTF-8 ロケールを継承できるようにする。
         .env("LANG", crate::spawn_env::utf8_locale())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    let child = cmd.spawn()?;
 
     let pid = child.id();
     tracing::info!("daemon 起動完了 (PID: {})", pid);
@@ -468,13 +475,92 @@ fn write_utf16le_bom(path: &Path, s: &str) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
+const VPW_EXE_NAME: &str = "vpw.exe";
+
+/// Task Scheduler の起動対象を解決する。
+/// `vp.exe` の隣（または symlink 解決後の実体の隣）に `vpw.exe` があれば窓なし起動役を使う。
+#[cfg(windows)]
+pub fn resolve_task_executable(vp_binary: &Path) -> PathBuf {
+    let direct = vp_binary.with_file_name(VPW_EXE_NAME);
+    if direct.is_file() {
+        return direct;
+    }
+    if let Ok(canonical) = dunce::canonicalize(vp_binary) {
+        let resolved = canonical.with_file_name(VPW_EXE_NAME);
+        if resolved.is_file() {
+            return resolved;
+        }
+    }
+    vp_binary.to_path_buf()
+}
+
+/// 登録済み Task XML の `<Command>` が `vp.exe` 直起動なら `vpw.exe` への移行対象と判定する。
+#[cfg(any(windows, test))]
+fn task_xml_needs_vpw_migration(xml: &str) -> bool {
+    let Some(start) = xml.find("<Command>") else {
+        return false;
+    };
+    let rest = &xml[start + "<Command>".len()..];
+    let Some(end) = rest.find("</Command>") else {
+        return false;
+    };
+    let raw = rest[..end].trim().replace("&quot;", "\"");
+    let cmd = raw.trim_matches('"');
+    let file_name = cmd.rsplit(['\\', '/']).next().unwrap_or(cmd);
+    file_name.eq_ignore_ascii_case("vp.exe")
+}
+
+/// 既存 Task が `vp.exe` を直接起動していて、現在 `vpw.exe` が使える場合だけ付け替える。
+#[cfg(windows)]
+pub fn migrate_scheduled_task_to_vpw_if_needed(vp_binary: &Path, port: u16) -> bool {
+    let resolved = resolve_task_executable(vp_binary);
+    let is_vpw = resolved
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(VPW_EXE_NAME));
+    if !is_vpw {
+        return false;
+    }
+
+    let task_name = scheduled_task_name();
+    let Ok(out) = std::process::Command::new("schtasks")
+        .args(["/query", "/tn", &task_name, "/xml"])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let xml = String::from_utf8_lossy(&out.stdout);
+    if !task_xml_needs_vpw_migration(&xml) {
+        return false;
+    }
+
+    match install_scheduled_task(vp_binary, port) {
+        Ok(_) => {
+            tracing::info!(
+                task = %task_name,
+                exe = %resolved.display(),
+                "Task Scheduler task を vpw.exe 起動へ移行しました"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!(task = %task_name, error = %e, "vpw.exe への task 移行に失敗");
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
 pub fn install_scheduled_task(vp_binary: &Path, port: u16) -> Result<String> {
     use anyhow::Context;
 
     let task_name = scheduled_task_name();
     let task_uri = format!(r"\{task_name}");
     let user = current_user();
-    let xml = generate_task_xml(vp_binary, port, &user, &task_uri);
+    let task_exe = resolve_task_executable(vp_binary);
+    let xml = generate_task_xml(&task_exe, port, &user, &task_uri);
 
     let xml_path = std::env::temp_dir().join(format!("vp-daemon-task-{port}.xml"));
     write_utf16le_bom(&xml_path, &xml)
@@ -662,6 +748,43 @@ mod tests {
         assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
         assert!(xml.contains(r"C:\Users\a&amp;b\vp.exe"));
         assert!(!xml.contains(r"a&b\vp.exe"), "生の & が残ってはいけない");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_task_executable_prefers_sibling_vpw() {
+        let dir = tempfile::tempdir().unwrap();
+        let vp = dir.path().join("vp.exe");
+        let vpw = dir.path().join("vpw.exe");
+        std::fs::write(&vp, b"").unwrap();
+        std::fs::write(&vpw, b"").unwrap();
+
+        assert_eq!(resolve_task_executable(&vp), vpw);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_task_executable_falls_back_to_vp_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let vp = dir.path().join("vp.exe");
+        std::fs::write(&vp, b"").unwrap();
+
+        assert_eq!(resolve_task_executable(&vp), vp);
+    }
+
+    #[test]
+    fn task_xml_needs_vpw_migration_detects_vp_and_skips_vpw() {
+        let legacy = r#"<Exec><Command>C:\Users\mito\.cargo\bin\vp.exe</Command></Exec>"#;
+        let quoted = r#"<Exec><Command>"C:\Program Files\vp\VP.EXE"</Command></Exec>"#;
+        let entity_quoted =
+            r#"<Exec><Command>&quot;C:\Program Files\vp\vp.exe&quot;</Command></Exec>"#;
+        let migrated = r#"<Exec><Command>C:\Users\mito\.cargo\bin\vpw.exe</Command></Exec>"#;
+
+        assert!(task_xml_needs_vpw_migration(legacy));
+        assert!(task_xml_needs_vpw_migration(quoted));
+        assert!(task_xml_needs_vpw_migration(entity_quoted));
+        assert!(!task_xml_needs_vpw_migration(migrated));
+        assert!(!task_xml_needs_vpw_migration("<Task></Task>"));
     }
 
     #[test]

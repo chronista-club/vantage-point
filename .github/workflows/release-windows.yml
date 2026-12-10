@@ -8,7 +8,8 @@
 # 添付物（`vp update` の Windows 経路と winget manifest が参照する名前 = SSOT）:
 #   - vp-x86_64-pc-windows-msvc.exe      （CLI + daemon、`vp update` が使う）
 #   - vp-app-x86_64-pc-windows-msvc.exe  （GUI、同上）
-#   - VantagePoint-<ver>-x86_64-pc-windows-msvc.zip（vp.exe + vp-app.exe、winget の installer）
+#   - vpw-x86_64-pc-windows-msvc.exe     （窓なし daemon 起動 host、同上）
+#   - VantagePoint-<ver>-x86_64-pc-windows-msvc.zip（vp.exe + vp-app.exe + vpw.exe、winget の installer）
 #   - Chronista.VantagePoint*.yaml        （winget manifest 3 枚、packaging/winget/render.ps1 が生成）
 #
 # winget の手元インストール: manifest を落として `winget install --manifest <dir>`
@@ -78,7 +79,7 @@ jobs:
           bun run build
 
       - name: Build release binaries
-        run: cargo build --release --locked -p vp-cli -p vp-app
+        run: cargo build --release --locked -p vp-cli -p vp-app -p vpw
 
       # tag と binary の version が食い違った exe を配らない（tag 打ち間違い / bump 漏れの検出）
       - name: Verify version matches tag
@@ -95,10 +96,11 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target\release\vp.exe     "dist\vp-$env:TARGET.exe"
           Copy-Item target\release\vp-app.exe "dist\vp-app-$env:TARGET.exe"
+          Copy-Item target\release\vpw.exe    "dist\vpw-$env:TARGET.exe"
           # winget installer: zip の中は素の名前（manifest の RelativeFilePath と一致させる）
           $version = $env:TAG.TrimStart('v')
           $zip = "dist\VantagePoint-$version-$env:TARGET.zip"
-          Compress-Archive -Path target\release\vp.exe, target\release\vp-app.exe -DestinationPath $zip
+          Compress-Archive -Path target\release\vp.exe, target\release\vp-app.exe, target\release\vpw.exe -DestinationPath $zip
           $zipSha = (Get-FileHash $zip -Algorithm SHA256).Hash
           & tooling\packaging\winget\render.ps1 -Version $version -ZipSha256 $zipSha -OutDir dist
           Get-ChildItem dist -File | Where-Object Extension -ne '.yaml' | ForEach-Object {

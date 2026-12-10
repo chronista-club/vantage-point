@@ -1,7 +1,7 @@
-# winget manifest を生成する — Chronista.VantagePoint
+﻿# winget manifest を生成する — Chronista.VantagePoint
 #
 # Homebrew の `mise run release:cask`（cask の version / sha256 を書き換える）に当たる。
-# Release に添付する zip（vp.exe + vp-app.exe）の sha256 から multi-file manifest 3 枚を書く。
+# Release に添付する zip（vp.exe + vp-app.exe + vpw.exe）の sha256 から multi-file manifest 3 枚を書く。
 # CI（.github/workflows/release-windows.yml）と手元の両方からこの 1 本を呼ぶ。
 #
 #   pwsh packaging/winget/render.ps1 -Version 0.82.0 -ZipSha256 <hex> -OutDir dist/winget
@@ -37,8 +37,8 @@ DefaultLocale: en-US
 ManifestType: version
 ManifestVersion: $manifestVersion
 "@
-    # zip の中の exe 2 つを portable として置き、両方に command alias を張る。
-    # vp-app も PATH に載るので `vp app start` が PATH 経由で GUI を見つける。
+    # zip の中の exe 3 つを portable として置き、すべてに command alias を張る。
+    # vp-app / vpw も PATH に載るので `vp app start` や Task Scheduler が見つけられる。
     "$id.installer.yaml" = @"
 PackageIdentifier: $id
 PackageVersion: $Version
@@ -49,9 +49,12 @@ NestedInstallerFiles:
     PortableCommandAlias: vp
   - RelativeFilePath: vp-app.exe
     PortableCommandAlias: vp-app
+  - RelativeFilePath: vpw.exe
+    PortableCommandAlias: vpw
 Commands:
   - vp
   - vp-app
+  - vpw
 Installers:
   - Architecture: x64
     InstallerUrl: $InstallerUrl

@@ -9,6 +9,18 @@
 
 ---
 
+## Windows 常駐 daemon の窓なし起動（`vpw.exe`）
+
+Task Scheduler の常駐タスクが console サブシステムの `vp.exe` を直接起動すると、ログオンのたびにコンソール窓（Windows Terminal）が開き、閉じると daemon まで落ちる。逆に `DETACHED_PROCESS` で起動するとコンソールを持たないため、daemon が起動する子プロセス（`git` 等）ごとに窓が一瞬ちらつく。
+
+これを解消するため、GUI サブシステムの小さな起動役 `vpw.exe`（独立 crate `crates/vpw`）を `vp.exe` の隣に配置する:
+
+- `vpw.exe` は自身と同じディレクトリ（symlink 経由なら `dunce::canonicalize` 後の実体ディレクトリ）にある `vp.exe` を `CREATE_NO_WINDOW` で起動し、引数をそのまま転送する。子は窓の無いコンソールを持ち、子孫の console app へも継承される。
+- 起動した `vp.exe` は `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK` の Job Object に入れる。`vpw.exe` が終了（`schtasks /end` 等）すると daemon 本人も止まり、かつ daemon 配下の lane / GUI 子プロセスは Job の道連れにしない。Job 割り当てに失敗した場合は子を即終了して orphan を残さない。
+- `vp daemon install` は隣に `vpw.exe` があればタスクの `<Command>` に `vpw.exe` を登録する。既存タスクが `vp.exe` を直起動している場合は、`vp daemon restart` の kickstart 経路で `vpw.exe` へ自動付け替えする。
+- `vp-app` の daemon 自動起動（`launcher.rs`）および `ensure_daemon_running` も `DETACHED_PROCESS` ではなく `CREATE_NO_WINDOW` を使う。
+- `vp update`（Windows）は既存ユーザーへ届けるため、隣に `vpw.exe` が無くても release から配置する。macOS の `mise run daemon:build` には `vpw` を含めない。
+
 ## Windows Console の起動（2026-11-30）
 
 Shell と Claude・Codex・agy の Console は ConPTY 上で Windows PowerShell 5.1 を開く。ユーザーの PowerShell profile は読み込まない。エンジンは session ごとに選び、VP が見つけた CLI をその Console 内で呼ぶ。agy は PATH と標準インストール先、Codex はデスクトップ版付属 CLI も探索する。CLI の終了後は同じ作業ディレクトリの PowerShell で操作を続けられる。Grok・OpenCode・Muse の Console は従来の Git Bash を使う。
