@@ -30,6 +30,8 @@ pub(crate) const DEFAULT_WINDOW_HEIGHT: f64 = 840.0;
 pub(crate) const MIN_WINDOW_WIDTH: f64 = 960.0;
 pub(crate) const MIN_WINDOW_HEIGHT: f64 = 640.0;
 
+pub(crate) const GPUI_READY_LOG: &str = "[vp-gpui] ready";
+
 fn initial_developer_mode(settings: &Settings) -> bool {
     if let Some(b) = developer_mode_env() {
         return b;
@@ -60,12 +62,25 @@ pub fn run() -> anyhow::Result<()> {
     let Some(_instance_guard) = instance_guard::acquire(&vp_paths::vp_state_dir(), 0)? else {
         return Ok(());
     };
-    let (app, event_rx) = boot::boot()?;
-    let (runtime, ui) = boot::open_window(app, 0)?;
 
-    let restored_geom = ui.persist.session.window_geometry().cloned();
-
+    // macOS の `gpui_platform_macos` は `[GPUIApplication sharedApplication]` がプロセス内で
+    // 最初に生成されることを前提とする（先に素の `NSApplication` が作られると `platform ivar
+    // is missing` でパニックする）。AppKit に触れる初期化（tray / icon 等）を含む `boot::boot()`
+    // と `boot::open_window()` は `application().run(...)` のコールバック内で実行する。
     application().run(move |cx| {
+        let (runtime, ui, event_rx) = match boot::boot().and_then(|(app, event_rx)| {
+            boot::open_window(app, 0).map(|(runtime, ui)| (runtime, ui, event_rx))
+        }) {
+            Ok(parts) => parts,
+            Err(err) => {
+                tracing::error!(%err, "failed to boot GPUI Vantage Point runtime");
+                cx.quit();
+                return;
+            }
+        };
+
+        let restored_geom = ui.persist.session.window_geometry().cloned();
+
         cx.init_creo_ui();
         crate::icon::set_app_icon();
         crate::ui::bind_shell_keys(cx);
@@ -120,8 +135,11 @@ pub fn run() -> anyhow::Result<()> {
         let open_task = cx.open_window(options, move |window, cx| {
             cx.new(|cx| crate::ui::VpShell::new(runtime, ui, event_rx, window, cx))
         });
-        cx.spawn(async move |cx| {
-            if let Err(err) = open_task.await {
+        cx.spawn(async move |cx| match open_task.await {
+            Ok(_) => {
+                tracing::info!("{GPUI_READY_LOG}");
+            }
+            Err(err) => {
                 tracing::error!(%err, "failed to open GPUI Vantage Point window");
                 cx.update(|cx| cx.quit());
             }
