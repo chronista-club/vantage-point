@@ -5,14 +5,13 @@ use super::lane_view::{
     ensure_conversation_attach, focused_session_agent, lane_is_chat, mark_lane_awaiting_input,
     resolve_repo_path_for_lane,
 };
-use super::state::{ChatPreviewItem, UiState};
+use super::state::UiState;
+use crate::chat::model::WireImage;
 use crate::daemon::conn::daemon_repo_request;
 use crate::daemon::pollers::resolve_active_repo_path;
 use crate::events::AppEvent;
 use crate::lane::conversation::{ConversationCmd, spawn_conversation_session};
 use crate::lane::terminal::spawn_terminal_session;
-
-const MAX_CHAT_PREVIEW_ITEMS: usize = 120;
 
 /// Conversation event kinds that close a turn / request user attention.
 pub(crate) const TURN_CLOSING_KINDS: &[&str] =
@@ -20,60 +19,6 @@ pub(crate) const TURN_CLOSING_KINDS: &[&str] =
 
 pub(super) fn osc_notification(ui: &mut UiState, lane: String) {
     mark_lane_awaiting_input(&lane, "osc:notification", &mut ui.sidebar_state);
-}
-
-fn extract_chat_preview(session: u32, event: &serde_json::Value) -> Option<ChatPreviewItem> {
-    let kind = event.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-    let pick_text = |keys: &[&str]| -> Option<String> {
-        for key in keys {
-            if let Some(s) = event.get(*key).and_then(|v| v.as_str()) {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
-            }
-        }
-        None
-    };
-    match kind {
-        "user_message" | "user" => {
-            pick_text(&["text", "prompt", "content"]).map(|text| ChatPreviewItem {
-                session,
-                role: "user".into(),
-                text,
-            })
-        }
-        "assistant_message" | "assistant_text" | "text_delta" | "message" => {
-            pick_text(&["text", "delta", "content"]).map(|text| ChatPreviewItem {
-                session,
-                role: "assistant".into(),
-                text,
-            })
-        }
-        "tool_use" | "tool_call" => {
-            let name = event
-                .get("name")
-                .or_else(|| event.get("tool"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("tool");
-            Some(ChatPreviewItem {
-                session,
-                role: "tool".into(),
-                text: format!("Tool: {name}"),
-            })
-        }
-        "error" => pick_text(&["message", "error"]).map(|text| ChatPreviewItem {
-            session,
-            role: "error".into(),
-            text,
-        }),
-        "turn_completed" => Some(ChatPreviewItem {
-            session,
-            role: "system".into(),
-            text: "Turn completed".into(),
-        }),
-        _ => None,
-    }
 }
 
 pub(super) fn conversation_event(
@@ -84,24 +29,13 @@ pub(super) fn conversation_event(
 ) {
     *ui.chat_event_counts.entry(lane.clone()).or_insert(0) += 1;
 
-    if let Some(item) = extract_chat_preview(session, &event) {
-        let log = ui.chat_messages.entry(lane.clone()).or_default();
-        // Coalesce consecutive streaming text deltas from the same assistant session.
-        let is_delta = event.get("kind").and_then(|v| v.as_str()) == Some("text_delta");
-        if is_delta
-            && let Some(last) = log.last_mut()
-            && last.session == session
-            && last.role == "assistant"
-        {
-            last.text.push_str(&item.text);
-        } else {
-            log.push(item);
-            if log.len() > MAX_CHAT_PREVIEW_ITEMS {
-                let overflow = log.len() - MAX_CHAT_PREVIEW_ITEMS;
-                log.drain(0..overflow);
-            }
-        }
-    }
+    let model = ui
+        .chat_models
+        .entry(lane.clone())
+        .or_default()
+        .entry(session)
+        .or_default();
+    model.fold_event(&event);
 
     if let Some(kind) = event.get("kind").and_then(|k| k.as_str())
         && TURN_CLOSING_KINDS.contains(&kind)
@@ -121,6 +55,27 @@ pub(super) fn conversation_submit(
     images: Vec<serde_json::Value>,
     request_id: String,
 ) {
+    let target_session = chat_session.unwrap_or(1);
+    let is_codex = ui
+        .sidebar_state
+        .lanes_by_repo
+        .values()
+        .flatten()
+        .find(|l| l.address.key() == lane)
+        .and_then(|l| l.sessions.as_ref())
+        .and_then(|reg| reg.sessions.iter().find(|s| s.key == target_session))
+        .is_some_and(|s| s.agent == "codex");
+    let wire_images: Vec<WireImage> = images
+        .iter()
+        .filter_map(|v| serde_json::from_value::<WireImage>(v.clone()).ok())
+        .collect();
+    ui.chat_models
+        .entry(lane.clone())
+        .or_default()
+        .entry(target_session)
+        .or_default()
+        .begin_submission(request_id.clone(), prompt.clone(), wire_images, is_codex);
+
     let session = ui
         .sessions
         .conversation_sessions
@@ -694,8 +649,26 @@ pub(super) fn agents_fetch(
     });
 }
 
-pub(super) fn agents(lane: String, payload: serde_json::Value, req: Option<String>) {
-    tracing::debug!("AppEvent::Agents lane={lane} req={req:?} payload={payload}");
+pub(super) fn agents(
+    ui: &mut UiState,
+    lane: String,
+    payload: serde_json::Value,
+    req: Option<String>,
+) {
+    tracing::debug!("AppEvent::Agents lane={lane} req={req:?}");
+    if let Some(repo_path) = resolve_repo_path_for_lane(&ui.sidebar_state, &lane)
+        && let Some(agents) = payload.get("agents").and_then(|v| {
+            serde_json::from_value::<Vec<crate::daemon_wire::AgentInfo>>(v.clone()).ok()
+        })
+    {
+        ui.last_agents_by_repo.insert(repo_path, agents);
+    }
+    if let Some(prefs) = payload
+        .get("new_pane")
+        .and_then(|v| serde_json::from_value::<crate::pane::NewPanePrefs>(v.clone()).ok())
+    {
+        ui.sidebar_state.activity.new_pane = Some(prefs);
+    }
 }
 
 pub(super) fn agents_result(
@@ -727,7 +700,9 @@ mod tests {
     }
 
     #[test]
-    fn conversation_event_coalesces_text_deltas_and_caps_history() {
+    fn conversation_event_folds_into_chat_model_and_caps_history() {
+        use crate::chat::model::{ChatItem, MAX_CHAT_ITEMS};
+
         let mut ui = test_ui();
         let lane = "vp/lane/lead".to_string();
 
@@ -750,29 +725,29 @@ mod tests {
             1,
         );
         assert_eq!(ui.chat_event_counts.get(&lane), Some(&3));
-        let log = ui.chat_messages.get(&lane).expect("chat log");
-        assert_eq!(log.len(), 2);
-        assert_eq!(log[0].role, "user");
-        assert_eq!(log[0].text, "hello");
-        assert_eq!(log[1].role, "assistant");
-        assert_eq!(log[1].text, "foobar");
+        let model = ui
+            .chat_models
+            .get(&lane)
+            .and_then(|m| m.get(&1))
+            .expect("chat model");
+        assert_eq!(model.items.len(), 2);
+        assert!(matches!(&model.items[0], ChatItem::User { text, .. } if text == "hello"));
+        assert!(matches!(&model.items[1], ChatItem::Assistant { text, .. } if text == "foobar"));
 
-        for i in 0..(MAX_CHAT_PREVIEW_ITEMS + 25) {
+        for i in 0..(MAX_CHAT_ITEMS + 25) {
             conversation_event(
                 &mut ui,
                 lane.clone(),
-                serde_json::json!({"kind": "tool_use", "name": format!("tool-{i}")}),
+                serde_json::json!({"kind": "tool_use", "id": format!("c-{i}"), "name": format!("tool-{i}")}),
                 1,
             );
         }
-        assert_eq!(ui.chat_messages[&lane].len(), MAX_CHAT_PREVIEW_ITEMS);
-        assert!(
-            ui.chat_messages[&lane]
-                .last()
-                .unwrap()
-                .text
-                .contains(&format!("tool-{}", MAX_CHAT_PREVIEW_ITEMS + 24))
-        );
+        let model = &ui.chat_models[&lane][&1];
+        assert_eq!(model.items.len(), MAX_CHAT_ITEMS);
+        assert!(matches!(
+            model.items.last(),
+            Some(ChatItem::Tool { name, .. }) if name == &format!("tool-{}", MAX_CHAT_ITEMS + 24)
+        ));
     }
 
     #[test]
@@ -788,6 +763,48 @@ mod tests {
         assert_eq!(
             ui.sidebar_state.awaiting_input.get("vp/lane/lead"),
             Some(&true)
+        );
+    }
+
+    #[test]
+    fn agents_event_updates_repo_agents_and_new_pane_prefs() {
+        let mut ui = test_ui();
+        let lane: crate::daemon_wire::LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+            "cwd": "/repos/vp"
+        }))
+        .unwrap();
+        ui.sidebar_state
+            .lanes_by_repo
+            .insert("/repos/vp".into(), vec![lane]);
+
+        agents(
+            &mut ui,
+            "vp/lane/lead".into(),
+            serde_json::json!({
+                "agents": [
+                    {"name": "claude", "description": "Claude"},
+                    {"name": "shell", "description": "Shell"}
+                ],
+                "new_pane": {
+                    "order": ["shell", "claude"],
+                    "hidden": [],
+                    "quick": {"engine": "claude", "mode": "gui"}
+                }
+            }),
+            None,
+        );
+        assert_eq!(ui.last_agents_by_repo["/repos/vp"].len(), 2);
+        let prefs = ui
+            .sidebar_state
+            .activity
+            .new_pane
+            .as_ref()
+            .expect("new_pane prefs");
+        assert_eq!(prefs.order, vec!["shell", "claude"]);
+        assert_eq!(
+            prefs.quick.as_ref().map(|s| s.engine.as_str()),
+            Some("claude")
         );
     }
 }

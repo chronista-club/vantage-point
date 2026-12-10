@@ -404,7 +404,7 @@ pub(crate) fn dispatch_window_event(
         AppEvent::AgentsFetch { lane, req } => {
             on_conversation::agents_fetch(ui, boot, &async_action_proxy, lane, req)
         }
-        AppEvent::Agents { lane, payload, req } => on_conversation::agents(lane, payload, req),
+        AppEvent::Agents { lane, payload, req } => on_conversation::agents(ui, lane, payload, req),
         AppEvent::BoardMutate { method, body } => on_board::board_mutate(ui, boot, method, body),
         AppEvent::ActionsRefreshResult(result) => {
             ui.last_actions_refresh = Some(result);

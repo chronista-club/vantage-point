@@ -4,18 +4,11 @@ use std::sync::atomic::AtomicU64;
 
 use super::on_sidebar::DaemonSettings;
 use super::persist::Persist;
+use crate::chat::model::ChatState;
 use crate::lane::conversation::LaneConversation;
 use crate::lane::terminal::LaneTerminal;
 use crate::pane::SidebarState;
 use crate::settings::Settings;
-
-/// Compact live chat preview item rendered by `ui::workspace` in Wave 1-A.
-#[derive(Debug, Clone)]
-pub(crate) struct ChatPreviewItem {
-    pub(crate) session: u32,
-    pub(crate) role: String,
-    pub(crate) text: String,
-}
 
 pub(crate) struct UiState {
     pub(crate) settings: Settings,
@@ -34,8 +27,8 @@ pub(crate) struct UiState {
     pub(crate) win: WindowState,
     pub(crate) sessions: LaneSessions,
     pub(crate) voice: Option<ActiveVoice>,
-    // Wave 1-A native GPUI live projections
-    pub(crate) chat_messages: HashMap<String, Vec<ChatPreviewItem>>,
+    // Wave 2-A native GPUI full conversation state per (lane, session)
+    pub(crate) chat_models: HashMap<String, HashMap<u32, ChatState>>,
     pub(crate) chat_event_counts: HashMap<String, usize>,
     pub(crate) wire_unread_counts: HashMap<String, usize>,
     pub(crate) last_error: Option<String>,
@@ -117,7 +110,7 @@ impl UiState {
                 conversation_sessions: HashMap::new(),
             },
             voice: None,
-            chat_messages: HashMap::new(),
+            chat_models: HashMap::new(),
             chat_event_counts: HashMap::new(),
             wire_unread_counts: HashMap::new(),
             last_error: None,
