@@ -1441,6 +1441,7 @@ impl VpShell {
         })
         .to_string();
         self.send_sidebar_ipc(&msg);
+        self.sync_midi_feedback(cx);
         cx.notify();
     }
 }
