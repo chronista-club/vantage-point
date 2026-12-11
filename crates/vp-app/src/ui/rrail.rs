@@ -318,32 +318,6 @@ fn render_slim_bar(shell: &VpShell, pr_count: usize, cx: &mut Context<VpShell>) 
         btn
     };
 
-    let hover_bg = to_rgba(theme.surface_bg_emphasis);
-    let toggle_btn = div()
-        .id("rrail-toggle-btn")
-        .role(Role::Button)
-        .aria_label("Toggle Right Panel (Cmd+])")
-        .cursor_pointer()
-        .w(logical_px(28.0))
-        .h(logical_px(28.0))
-        .rounded(logical_px(tokens::RADIUS_XS))
-        .hover(move |s| s.bg(hover_bg))
-        .flex()
-        .items_center()
-        .justify_center()
-        .on_click(cx.listener(|shell, _ev, _win, cx| {
-            shell.toggle_rrail(cx);
-        }))
-        .child(
-            CreoIcon::new(CreoIconName::SidebarRight)
-                .size(CreoIconSize::S)
-                .rgb(if open {
-                    theme.brand_primary
-                } else {
-                    theme.text_secondary
-                }),
-        );
-
     div()
         .size_full()
         .py(logical_px(tokens::SPACING_S))
@@ -351,13 +325,6 @@ fn render_slim_bar(shell: &VpShell, pr_count: usize, cx: &mut Context<VpShell>) 
         .flex_col()
         .items_center()
         .gap(logical_px(tokens::SPACING_XS))
-        .child(toggle_btn)
-        .child(
-            div()
-                .w(logical_px(20.0))
-                .h(logical_px(1.0))
-                .bg(to_rgba(theme.surface_border_subtle)),
-        )
         .child(super::board_pane::render_rrail_board_button(shell, cx))
         .child(tab_btn(
             "rrail-tab-prs",
