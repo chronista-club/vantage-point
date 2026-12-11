@@ -163,12 +163,8 @@ pub(crate) fn render_status_strip(
         .border_1()
         .border_color(editor_border)
         .hover(move |s| if editor_on { s } else { s.bg(hover_bg) })
-        .on_click(cx.listener(move |shell, _ev, _win, cx| {
-            let next = next_editor_mode(editor_mode);
-            shell.editor_host.update(cx, |host, cx| {
-                host.set_mode(next, cx);
-            });
-            cx.notify();
+        .on_click(cx.listener(|shell, _ev, _win, cx| {
+            shell.toggle_editor_mode(cx);
         }))
         .flex()
         .items_center()

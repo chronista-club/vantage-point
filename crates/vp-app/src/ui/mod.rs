@@ -6,6 +6,7 @@ pub mod devices_panel;
 pub mod editor_host;
 pub mod lanes_panel;
 pub mod lrail;
+pub mod midi_navigation;
 pub mod rrail;
 pub mod settings_panel;
 pub mod status_strip;
@@ -148,6 +149,7 @@ pub struct VpShell {
     pub(crate) runtime: WindowRuntime,
     pub(crate) ui: UiState,
     midi_target: MidiTarget<WindowId>,
+    pub(crate) midi_nav: midi_navigation::MidiNavigationState,
     pub(crate) active_section: NavSection,
     pub(crate) sidebar_open: bool,
     pub(crate) sidebar_motion: SidebarMotionState,
@@ -229,7 +231,11 @@ impl VpShell {
             .shell_layout()
             .map_or(DEFAULT_SIDEBAR_WIDTH_PX, |l| l.sidebar_width as f32);
         let editor_host = editor_host::init_vp_editor_host(initial_sidebar_width, cx);
-        cx.observe(&editor_host, |_, _, cx| cx.notify()).detach();
+        cx.observe(&editor_host, |shell, _, cx| {
+            shell.sync_midi_feedback(cx);
+            cx.notify();
+        })
+        .detach();
         let lanes_panel = lanes_panel::LanesPanelState::new(cx);
         let actions_panel = actions_panel::ActionsPanelState::new(cx);
         cx.observe(&actions_panel.capture_input, |_, _, cx| cx.notify())
@@ -246,10 +252,14 @@ impl VpShell {
         .detach();
 
         // Sync OS window focus state for daemon active-lane & MIDI target ownership.
-        cx.observe_window_activation(window, |shell, window, _cx| {
+        cx.observe_window_activation(window, |shell, window, cx| {
             let active = window.is_window_active();
             if active {
                 shell.midi_target.focus(shell.runtime.window_id);
+                shell.midi_nav.invalidate_feedback();
+                shell.sync_midi_feedback(cx);
+            } else {
+                shell.midi_nav.clear_held();
             }
             on_window::focused(&mut shell.ui, &shell.runtime, active);
         })
@@ -262,6 +272,7 @@ impl VpShell {
             let _ = close_weak.update(cx, |shell, _cx| {
                 shell.board_ui.teardown();
                 shell.midi_target.close(shell.runtime.window_id);
+                shell.midi_nav.clear_held();
                 on_window::close_requested(&mut shell.ui, &shell.runtime, metrics);
             });
             true
@@ -303,6 +314,7 @@ impl VpShell {
             runtime,
             ui,
             midi_target,
+            midi_nav: midi_navigation::MidiNavigationState::default(),
             active_section: NavSection::Lanes,
             sidebar_open,
             sidebar_motion: SidebarMotionState::default(),
@@ -330,6 +342,7 @@ impl VpShell {
         let mut saw_settings_fetched = false;
         let mut saw_activity_update = false;
         let mut saw_gears_event = false;
+        let mut midi_device_events: Vec<serde_json::Value> = Vec::new();
         let mut touched_terminals: Vec<(String, u32)> = Vec::new();
         for routed in batch {
             match &routed.event {
@@ -351,8 +364,17 @@ impl VpShell {
                     self.board_ui.selected_item_by_lane.clear();
                 }
                 AppEvent::DeviceEvent { payload } => {
-                    if payload.get("kind").and_then(|v| v.as_str()) == Some("gears") {
+                    let kind = payload.get("kind").and_then(|v| v.as_str());
+                    if kind == Some("gears") {
                         saw_gears_event = true;
+                    }
+                    if (routed.window_id.is_none() || self.runtime.proxy.accepts(routed.scope))
+                        && matches!(
+                            kind,
+                            Some("script_action" | "control_event" | "device_disconnected")
+                        )
+                    {
+                        midi_device_events.push(payload.clone());
                     }
                 }
                 AppEvent::WireHistoryResult { address, payload } => {
@@ -414,6 +436,10 @@ impl VpShell {
             cx.quit();
             return;
         }
+        // Dispatch MIDI navigation actions after `dispatch_routed_event` so `sidebar_state` is up to date.
+        for payload in midi_device_events {
+            self.handle_midi_device_event(&payload, cx);
+        }
         // Drain OSC 52 clipboard writes queued by live terminal output.
         for clip_text in self.ui.pending_clipboard_writes.drain(..) {
             cx.write_to_clipboard(ClipboardItem::new_string(clip_text));
@@ -433,6 +459,7 @@ impl VpShell {
         self.flush_pending_followups();
         self.sync_rrail_subscriptions();
         self.ensure_active_board_loaded();
+        self.sync_midi_feedback(cx);
         if saw_gears_event
             && self.active_section == NavSection::Devices
             && !self.devices_panel.pending_request
@@ -497,6 +524,7 @@ impl VpShell {
         } else {
             self.sidebar_motion.on_section_change(prev, section);
         }
+        self.sync_midi_feedback(cx);
         cx.notify();
     }
 
@@ -589,6 +617,7 @@ impl VpShell {
         self.send_sidebar_ipc(&msg);
         self.sync_rrail_subscriptions();
         self.ensure_active_board_loaded();
+        self.sync_midi_feedback(cx);
         cx.notify();
     }
 
@@ -814,6 +843,7 @@ impl Render for VpShell {
         self.ui.terminal_palette =
             crate::terminal::emulator::TerminalPalette::from_creo_theme(&theme);
         let editor_metrics = editor_host::read_editor_metrics(&self.editor_host, cx);
+        self.sync_midi_feedback(cx);
         let lrail_width = editor_metrics.lrail_width;
         let sidebar_width = editor_metrics.sidebar_width;
 

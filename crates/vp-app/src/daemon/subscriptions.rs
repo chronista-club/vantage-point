@@ -345,10 +345,32 @@ async fn device_subscription_loop(
     }
 }
 
+async fn forward_fleet_feedback<F, Fut>(
+    mut fleet_rx: tokio::sync::watch::Receiver<serde_json::Value>,
+    mut send: F,
+) where
+    F: FnMut(serde_json::Value) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let initial = fleet_rx.borrow_and_update().clone();
+    if !initial.is_null() && !send(initial).await {
+        return;
+    }
+    while fleet_rx.changed().await.is_ok() {
+        let value = fleet_rx.borrow_and_update().clone();
+        if value.is_null() {
+            continue;
+        }
+        if !send(value).await {
+            return;
+        }
+    }
+}
+
 async fn run_device_session(
     proxy: &EventLoopProxy<AppEvent>,
     client: &unison::ProtocolClient,
-    mut fleet_rx: tokio::sync::watch::Receiver<serde_json::Value>,
+    fleet_rx: tokio::sync::watch::Receiver<serde_json::Value>,
 ) -> Result<SubscriptionOutcome, String> {
     use unison::network::MessageType;
 
@@ -364,19 +386,11 @@ async fn run_device_session(
     // 素の tokio::spawn は禁止（tao main thread 規約）なので Handle::current 経由で spawn する。
     let feedback_channel = channel.clone();
     let feedback_task = tokio::runtime::Handle::current().spawn(async move {
-        while fleet_rx.changed().await.is_ok() {
-            let value = fleet_rx.borrow_and_update().clone();
-            if value.is_null() {
-                continue;
-            }
-            if feedback_channel
-                .send_event("feedback", &value)
-                .await
-                .is_err()
-            {
-                return;
-            }
-        }
+        forward_fleet_feedback(fleet_rx, |value| {
+            let ch = feedback_channel.clone();
+            async move { ch.send_event("feedback", &value).await.is_ok() }
+        })
+        .await;
     });
 
     let work = async {
@@ -629,4 +643,60 @@ async fn run_usage_session(
     refresh_task.abort();
     let _ = channel.close().await;
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::forward_fleet_feedback;
+    use serde_json::{Value, json};
+
+    #[tokio::test]
+    async fn forward_fleet_feedback_sends_initial_non_null_snapshot_immediately() {
+        let initial = json!({"active_lane": "vp/lane/lead", "currents": []});
+        let updated = json!({"active_lane": "vp/lane/sub", "currents": []});
+        let (tx, rx) = tokio::sync::watch::channel(initial.clone());
+        let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+
+        let task = tokio::runtime::Handle::current().spawn(async move {
+            forward_fleet_feedback(rx, move |val| {
+                let sent_tx = sent_tx.clone();
+                async move { sent_tx.send(val).is_ok() }
+            })
+            .await;
+        });
+
+        assert_eq!(sent_rx.recv().await, Some(initial));
+        tx.send(Value::Null).unwrap();
+        tx.send(updated.clone()).unwrap();
+        assert_eq!(sent_rx.recv().await, Some(updated));
+        drop(tx);
+        task.await.unwrap();
+        assert!(sent_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn forward_fleet_feedback_skips_initial_null_and_stops_on_send_error() {
+        let (tx, rx) = tokio::sync::watch::channel(Value::Null);
+        let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+
+        let task = tokio::runtime::Handle::current().spawn(async move {
+            forward_fleet_feedback(rx, move |val| {
+                let sent_tx = sent_tx.clone();
+                async move {
+                    let _ = sent_tx.send(val);
+                    false
+                }
+            })
+            .await;
+        });
+
+        tokio::task::yield_now().await;
+        assert!(sent_rx.try_recv().is_err());
+
+        let first = json!({"active_lane": "vp/lane/a"});
+        tx.send(first.clone()).unwrap();
+        assert_eq!(sent_rx.recv().await, Some(first));
+        task.await.unwrap();
+        assert!(sent_rx.try_recv().is_err());
+    }
 }
