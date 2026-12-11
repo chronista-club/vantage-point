@@ -5,8 +5,8 @@
 //!   (`handle`, online status, endpoint count), and unauthenticated Hub login flow
 
 use creo_ui_gpui::{
-    CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
-    CreoIconSize, CreoPill, CreoPillSize, CreoPillVariant, CreoSurface, PresenceDot, PresenceState,
+    CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconSize,
+    CreoPill, CreoPillSize, CreoPillVariant, CreoSurface, PresenceDot, PresenceState,
     SurfaceElevation, SurfacePadding, logical_px, readable_brand_text, to_hsla, to_rgba, tokens,
 };
 use gpui::{
@@ -590,7 +590,7 @@ pub(crate) fn render_world_panel(shell: &VpShell, cx: &mut Context<VpShell>) -> 
                         .items_center()
                         .gap(logical_px(tokens::SPACING_XS))
                         .child(
-                            CreoIcon::new(CreoIconName::Globe)
+                            CreoIcon::new(super::lrail::section_icon(super::NavSection::World))
                                 .size(CreoIconSize::S)
                                 .color(to_hsla(theme.text_secondary)),
                         )
