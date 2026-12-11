@@ -16,6 +16,8 @@ use crate::pane::SidebarState;
 pub const PIN_HOLD_MS: u64 = 600;
 /// Hold threshold duration matching legacy `pinPadHandler` (`PIN_HOLD_MS = 600`).
 pub const PIN_HOLD_DURATION: Duration = Duration::from_millis(PIN_HOLD_MS);
+/// Lightweight poll interval for detecting external `creo-inspector` window close while running.
+const INSPECTOR_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// UI-level command produced by interpreting a MIDI device event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -580,8 +582,79 @@ impl VpShell {
         self.editor_host.update(cx, |host, cx| {
             host.set_mode(next, cx);
         });
+        match next {
+            EditorMode::On => {
+                let port = crate::daemon::default_daemon_port();
+                match self.inspector_proc.ensure_running(port) {
+                    Ok(()) => {
+                        if self
+                            .ui
+                            .last_error
+                            .as_deref()
+                            .is_some_and(|e| e.starts_with("creo-inspector "))
+                        {
+                            self.ui.last_error = None;
+                        }
+                        self.start_inspector_exit_watcher(cx);
+                    }
+                    Err(msg) => {
+                        tracing::warn!(port, error = %msg, "failed to launch creo-inspector");
+                        self.ui.last_error = Some(msg);
+                    }
+                }
+            }
+            EditorMode::Off => {
+                self.stop_inspector_process();
+            }
+        }
         self.sync_midi_feedback(cx);
         cx.notify();
+    }
+
+    fn start_inspector_exit_watcher(&mut self, cx: &mut Context<Self>) {
+        if !self.inspector_proc.has_managed_child() {
+            return;
+        }
+        self.inspector_watch_gen = self.inspector_watch_gen.wrapping_add(1);
+        let watch_gen = self.inspector_watch_gen;
+        self.inspector_watch_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(INSPECTOR_EXIT_POLL_INTERVAL)
+                    .await;
+                let keep_watching = this
+                    .update(cx, |shell, cx| {
+                        shell.poll_inspector_unexpected_exit(watch_gen, cx)
+                    })
+                    .unwrap_or(false);
+                if !keep_watching {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn poll_inspector_unexpected_exit(&mut self, watch_gen: u64, cx: &mut Context<Self>) -> bool {
+        if self.inspector_watch_gen != watch_gen {
+            return false;
+        }
+        if self.inspector_proc.poll_unexpected_exit() {
+            if self.editor_host.read(cx).mode() == EditorMode::On {
+                self.editor_host.update(cx, |host, cx| {
+                    host.set_mode(EditorMode::Off, cx);
+                });
+            }
+            self.sync_midi_feedback(cx);
+            cx.notify();
+            return false;
+        }
+        self.inspector_proc.has_managed_child()
+    }
+
+    pub(crate) fn stop_inspector_process(&mut self) {
+        self.inspector_watch_gen = self.inspector_watch_gen.wrapping_add(1);
+        self.inspector_watch_task = None;
+        self.inspector_proc.stop();
     }
 
     pub(crate) fn handle_midi_device_event(&mut self, payload: &Value, cx: &mut Context<Self>) {
