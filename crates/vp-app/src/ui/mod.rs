@@ -164,6 +164,7 @@ pub struct VpShell {
     pub(crate) actions_panel: actions_panel::ActionsPanelState,
     pub(crate) devices_panel: devices_panel::DevicesPanelState,
     pub(crate) settings_panel: settings_panel::SettingsPanelState,
+    pub(crate) installed_fonts: Vec<String>,
     focus_handle: FocusHandle,
 }
 
@@ -286,6 +287,17 @@ impl VpShell {
         .detach();
 
         let board_ui = board_pane::BoardUiState::new(runtime.rt_handle.clone());
+        let installed_fonts =
+            crate::settings::sanitize_system_font_names(window.text_system().all_font_names());
+        let (initial_ui_font, _) = crate::settings::resolve_effective_font(
+            ui.settings.ui_font_family.as_deref(),
+            &installed_fonts,
+        );
+        let (initial_mono_font, _) = crate::settings::resolve_effective_font(
+            ui.settings.mono_font_family.as_deref(),
+            &installed_fonts,
+        );
+        cx.set_creo_font_families(initial_ui_font, initial_mono_font);
 
         Self {
             runtime,
@@ -306,6 +318,7 @@ impl VpShell {
             actions_panel,
             devices_panel: devices_panel::DevicesPanelState::default(),
             settings_panel,
+            installed_fonts,
             focus_handle,
         }
     }
@@ -588,6 +601,67 @@ impl VpShell {
         cx.notify();
     }
 
+    pub(crate) fn resolved_font_settings(
+        &self,
+    ) -> ((Option<SharedString>, bool), (Option<SharedString>, bool)) {
+        let ui = crate::settings::resolve_effective_font(
+            self.ui.settings.ui_font_family.as_deref(),
+            &self.installed_fonts,
+        );
+        let mono = crate::settings::resolve_effective_font(
+            self.ui.settings.mono_font_family.as_deref(),
+            &self.installed_fonts,
+        );
+        (ui, mono)
+    }
+
+    pub(crate) fn sync_font_families(&mut self, cx: &mut Context<Self>) {
+        let ((effective_ui, _), (effective_mono, _)) = self.resolved_font_settings();
+        cx.set_creo_font_families(effective_ui, effective_mono.clone());
+        for view in self.terminal_views.values() {
+            view.update(cx, |v, cx| {
+                if v.set_font_family(effective_mono.clone()) {
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    pub(crate) fn reload_system_fonts(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.installed_fonts =
+            crate::settings::sanitize_system_font_names(window.text_system().all_font_names());
+        self.sync_font_families(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_ui_font_family(&mut self, next: Option<String>, cx: &mut Context<Self>) {
+        let normalized = crate::settings::normalized_font_name(next.as_deref());
+        if self.ui.settings.ui_font_family == normalized {
+            return;
+        }
+        self.ui.settings.ui_font_family = normalized;
+        if let Err(err) = self.ui.settings.save() {
+            tracing::warn!(error = %err, "failed to save ui_font_family to vp-app.toml");
+            self.ui.last_error = Some(format!("フォント設定の保存に失敗しました: {err}"));
+        }
+        self.sync_font_families(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_mono_font_family(&mut self, next: Option<String>, cx: &mut Context<Self>) {
+        let normalized = crate::settings::normalized_font_name(next.as_deref());
+        if self.ui.settings.mono_font_family == normalized {
+            return;
+        }
+        self.ui.settings.mono_font_family = normalized;
+        if let Err(err) = self.ui.settings.save() {
+            tracing::warn!(error = %err, "failed to save mono_font_family to vp-app.toml");
+            self.ui.last_error = Some(format!("フォント設定の保存に失敗しました: {err}"));
+        }
+        self.sync_font_families(cx);
+        cx.notify();
+    }
+
     pub(crate) fn ensure_terminal_view(
         &mut self,
         lane: &str,
@@ -597,10 +671,13 @@ impl VpShell {
     ) -> Entity<crate::terminal::view::TerminalSessionView> {
         let key = (lane.to_string(), session);
         let emulator = self.ui.ensure_terminal_emulator(lane, session);
+        let (_, (effective_mono, _)) = self.resolved_font_settings();
         if let Some(existing) = self.terminal_views.get(&key) {
             if existing.read(cx).shares_emulator(&emulator) {
                 existing.update(cx, |view, cx| {
-                    if view.set_font_size(font_size_px) {
+                    let size_changed = view.set_font_size(font_size_px);
+                    let family_changed = view.set_font_family(effective_mono.clone());
+                    if size_changed || family_changed {
                         cx.notify();
                     }
                 });
@@ -616,6 +693,7 @@ impl VpShell {
                 lane_owned, session, emulator, proxy, rt_handle, cx,
             );
             view.set_font_size(font_size_px);
+            view.set_font_family(effective_mono);
             view
         });
         cx.observe(&entity, |_, _, cx| cx.notify()).detach();
@@ -731,6 +809,7 @@ impl Focusable for VpShell {
 impl Render for VpShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drain_voice_result(window, cx);
+        self.sync_font_families(cx);
         let theme = cx.creo_theme();
         self.ui.terminal_palette =
             crate::terminal::emulator::TerminalPalette::from_creo_theme(&theme);
@@ -833,19 +912,23 @@ impl Render for VpShell {
             status_strip,
         );
 
-        div()
-            .id("vp-shell-root")
-            .key_context(SHELL_KEY_CONTEXT)
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::on_quit))
-            .on_action(cx.listener(Self::on_toggle_sidebar))
-            .on_action(cx.listener(Self::on_toggle_rrail))
-            .on_action(cx.listener(Self::on_toggle_board))
-            .on_action(cx.listener(Self::on_quick_new_pane))
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(edge_shell)
+        creo_ui_gpui::apply_creo_ui_font(
+            div()
+                .id("vp-shell-root")
+                .key_context(SHELL_KEY_CONTEXT)
+                .track_focus(&self.focus_handle)
+                .on_action(cx.listener(Self::on_quit))
+                .on_action(cx.listener(Self::on_toggle_sidebar))
+                .on_action(cx.listener(Self::on_toggle_rrail))
+                .on_action(cx.listener(Self::on_toggle_board))
+                .on_action(cx.listener(Self::on_quick_new_pane))
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(edge_shell),
+            window,
+            cx,
+        )
     }
 }
 

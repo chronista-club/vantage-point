@@ -27,8 +27,8 @@ vp-paths = { path = "../vp-paths" }
 # Native GPU GUI (公式 gpui 0.3.0 Apache-2.0 + creo-ui-gpui)
 gpui = { version = "0.3.0", default-features = false }
 gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
-creo-ui = { git = "https://github.com/chronista-club/creo-ui.git", rev = "b1c6965fd44949ae39ccc246a1162c5171ee8e7c" }
-creo-ui-gpui = { git = "https://github.com/chronista-club/creo-ui.git", rev = "b1c6965fd44949ae39ccc246a1162c5171ee8e7c" }
+creo-ui = { git = "https://github.com/chronista-club/creo-ui.git", rev = "64a78d057846d30f12a3fb6e1ac2d294464cd9f9" }
+creo-ui-gpui = { git = "https://github.com/chronista-club/creo-ui.git", rev = "64a78d057846d30f12a3fb6e1ac2d294464cd9f9" }
 
 # Board ペイン専用: 任意の HTML / SVG / Mermaid を描画する遅延子 WebView (`build_as_child`)
 wry = "0.56"

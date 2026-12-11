@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use gpui::SharedString;
 use serde::{Deserialize, Serialize};
 
 const SETTINGS_FILE: &str = "vp-app.toml";
@@ -10,6 +11,90 @@ pub struct Settings {
     pub developer_mode: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub default_repo_root: Option<String>,
+    /// Custom main UI font family (`None` = OS standard UI font).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub ui_font_family: Option<String>,
+    /// Custom monospace font family for code & console (`None` = OS standard monospace font).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub mono_font_family: Option<String>,
+}
+
+/// Normalize an optional font family name.
+///
+/// Trims surrounding whitespace and maps empty strings or hidden internal OS font names starting
+/// with `'.'` (e.g. `".SystemUIFont"`, `".SF NS"`) to `None` (= OS standard default).
+#[must_use]
+pub fn normalized_font_name(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.starts_with('.') {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Sanitize system-installed font family names from `window.text_system().all_font_names()`:
+/// trims whitespace, excludes blank and `.`-prefixed hidden system fonts, sorts
+/// case-insensitively, and deduplicates case-insensitively while keeping deterministic casing.
+#[must_use]
+pub fn sanitize_system_font_names(raw: Vec<String>) -> Vec<String> {
+    let mut keyed: Vec<(String, String)> = raw
+        .into_iter()
+        .filter_map(|name| {
+            let trimmed = name.trim();
+            if trimmed.is_empty() || trimmed.starts_with('.') {
+                return None;
+            }
+            let owned = if trimmed.len() == name.len() {
+                name
+            } else {
+                trimmed.to_owned()
+            };
+            Some((owned.to_lowercase(), owned))
+        })
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    keyed.dedup_by(|a, b| a.0 == b.0);
+    keyed.into_iter().map(|(_, name)| name).collect()
+}
+
+/// Filter sanitized system font names by a case-insensitive substring query.
+#[must_use]
+pub fn filter_font_names<'a>(fonts: &'a [String], query: &str) -> Vec<&'a str> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return fonts.iter().map(String::as_str).collect();
+    }
+    let needle = trimmed.to_lowercase();
+    fonts
+        .iter()
+        .filter(|name| name.to_lowercase().contains(&needle))
+        .map(String::as_str)
+        .collect()
+}
+
+/// Resolve a configured font family name against the machine's sanitized `installed` font list.
+///
+/// Returns `(effective_font, missing)`:
+/// - `None` (or empty / `.`-prefixed) -> `(None, false)` (OS standard default, not missing)
+/// - Installed match (exact match preferred, then case-insensitive) -> `(Some(exact_installed_name), false)`
+/// - Configured but absent from `installed` -> `(None, true)` (safe fallback to OS standard + warning flag)
+#[must_use]
+pub fn resolve_effective_font(
+    configured: Option<&str>,
+    installed: &[String],
+) -> (Option<SharedString>, bool) {
+    let Some(name) = normalized_font_name(configured) else {
+        return (None, false);
+    };
+    if let Some(exact) = installed.iter().find(|f| f.as_str() == name) {
+        return (Some(SharedString::from(exact.clone())), false);
+    }
+    let needle = name.to_lowercase();
+    if let Some(matched) = installed.iter().find(|f| f.to_lowercase() == needle) {
+        return (Some(SharedString::from(matched.clone())), false);
+    }
+    (None, true)
 }
 
 impl Settings {
@@ -27,7 +112,11 @@ impl Settings {
         }
         match std::fs::read_to_string(&p) {
             Ok(s) => match toml::from_str::<Settings>(&s) {
-                Ok(settings) => {
+                Ok(mut settings) => {
+                    settings.ui_font_family =
+                        normalized_font_name(settings.ui_font_family.as_deref());
+                    settings.mono_font_family =
+                        normalized_font_name(settings.mono_font_family.as_deref());
                     tracing::info!("Settings 読込: {}", p.display());
                     settings
                 }
@@ -71,6 +160,13 @@ mod tests {
     fn default_is_all_none() {
         let s = Settings::default();
         assert_eq!(s.developer_mode, None);
+        assert_eq!(s.default_repo_root, None);
+        assert_eq!(s.ui_font_family, None);
+        assert_eq!(s.mono_font_family, None);
+
+        let serialized = toml::to_string(&s).unwrap();
+        assert!(!serialized.contains("ui_font_family"));
+        assert!(!serialized.contains("mono_font_family"));
     }
 
     #[test]
@@ -78,6 +174,8 @@ mod tests {
         let s = Settings {
             developer_mode: Some(true),
             default_repo_root: Some("/home/mito/repos".to_string()),
+            ui_font_family: Some("Gen Interface JP".to_string()),
+            mono_font_family: Some("UDEV Gothic NF".to_string()),
         };
         let toml = toml::to_string(&s).unwrap();
         let parsed: Settings = toml::from_str(&toml).unwrap();
@@ -86,5 +184,124 @@ mod tests {
             parsed.default_repo_root.as_deref(),
             Some("/home/mito/repos")
         );
+        assert_eq!(parsed.ui_font_family.as_deref(), Some("Gen Interface JP"));
+        assert_eq!(parsed.mono_font_family.as_deref(), Some("UDEV Gothic NF"));
+
+        // Older vp-app.toml without font fields still parses with None defaults.
+        let legacy: Settings = toml::from_str("developer_mode = false\n").unwrap();
+        assert_eq!(legacy.developer_mode, Some(false));
+        assert_eq!(legacy.ui_font_family, None);
+        assert_eq!(legacy.mono_font_family, None);
+    }
+
+    #[test]
+    fn normalized_font_name_trims_and_maps_blank_or_dot_prefixed_to_none() {
+        assert_eq!(normalized_font_name(None), None);
+        assert_eq!(normalized_font_name(Some("")), None);
+        assert_eq!(normalized_font_name(Some("   \t\n  ")), None);
+        assert_eq!(normalized_font_name(Some(".SystemUIFont")), None);
+        assert_eq!(normalized_font_name(Some("  .SF NS  ")), None);
+        assert_eq!(
+            normalized_font_name(Some("  UDEV Gothic 35NF  ")).as_deref(),
+            Some("UDEV Gothic 35NF")
+        );
+    }
+
+    #[test]
+    fn sanitize_system_font_names_filters_hidden_sorts_and_deduplicates_case_insensitively() {
+        let raw = vec![
+            "".to_string(),
+            "   ".to_string(),
+            ".SF NS".to_string(),
+            " .AppleSystemUIFont ".to_string(),
+            "menlo".to_string(),
+            "  Menlo  ".to_string(),
+            "UDEV Gothic NF".to_string(),
+            "arial".to_string(),
+            "Arial".to_string(),
+            "Hiragino Sans".to_string(),
+        ];
+        assert_eq!(
+            sanitize_system_font_names(raw),
+            vec![
+                "Arial".to_string(),
+                "Hiragino Sans".to_string(),
+                "Menlo".to_string(),
+                "UDEV Gothic NF".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn filter_font_names_matches_substrings_case_insensitively() {
+        let fonts = vec![
+            "Arial".to_string(),
+            "Gen Interface JP".to_string(),
+            "Hiragino Sans".to_string(),
+            "UDEV Gothic 35NF".to_string(),
+        ];
+        assert_eq!(
+            filter_font_names(&fonts, ""),
+            vec![
+                "Arial",
+                "Gen Interface JP",
+                "Hiragino Sans",
+                "UDEV Gothic 35NF"
+            ]
+        );
+        assert_eq!(
+            filter_font_names(&fonts, "   "),
+            vec![
+                "Arial",
+                "Gen Interface JP",
+                "Hiragino Sans",
+                "UDEV Gothic 35NF"
+            ]
+        );
+        assert_eq!(filter_font_names(&fonts, "udev"), vec!["UDEV Gothic 35NF"]);
+        assert_eq!(
+            filter_font_names(&fonts, "  GEN INTERFACE "),
+            vec!["Gen Interface JP"]
+        );
+        assert!(filter_font_names(&fonts, "NonExistent").is_empty());
+    }
+
+    #[test]
+    fn resolve_effective_font_matches_installed_and_falls_back_safely_when_missing() {
+        let installed = vec![
+            "Gen Interface JP".to_string(),
+            "Menlo".to_string(),
+            "UDEV Gothic NF".to_string(),
+        ];
+
+        // Default / blank / hidden -> OS default without missing flag.
+        assert_eq!(resolve_effective_font(None, &installed), (None, false));
+        assert_eq!(
+            resolve_effective_font(Some("   "), &installed),
+            (None, false)
+        );
+        assert_eq!(
+            resolve_effective_font(Some(".SystemUIFont"), &installed),
+            (None, false)
+        );
+
+        // Exact & case-insensitive match -> returns exact installed font name, missing = false.
+        assert_eq!(
+            resolve_effective_font(Some("UDEV Gothic NF"), &installed),
+            (Some(SharedString::from("UDEV Gothic NF")), false)
+        );
+        assert_eq!(
+            resolve_effective_font(Some("  udev gothic nf "), &installed),
+            (Some(SharedString::from("UDEV Gothic NF")), false)
+        );
+
+        // Uninstalled font -> falls back to None (OS default) with missing = true.
+        assert_eq!(
+            resolve_effective_font(Some("Deleted Custom Font"), &installed),
+            (None, true)
+        );
+
+        // Empty installed list with configured font -> safe fallback to None with missing = true.
+        assert_eq!(resolve_effective_font(Some("Menlo"), &[]), (None, true));
     }
 }
