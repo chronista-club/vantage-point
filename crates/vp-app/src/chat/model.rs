@@ -15,6 +15,26 @@ use crate::pane::{NewPanePrefs, PaneSlot};
 /// Maximum attachment size per image (5 MiB, matching `vendor/agent-chat/packages/chat/src/images.tsx`).
 pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 
+/// Maximum number of images that can be attached to a single composer message.
+pub const MAX_ATTACHED_IMAGES: usize = 10;
+
+/// Engines that support mid-turn steer (`ConversationSubmit` while streaming), matching
+/// `crates/vantage-point/src/conversation/acp_host.rs` and `ClaudeHost`.
+pub const STEER_AGENTS: &[&str] = &["claude", "agy", "grok"];
+
+/// Returns `true` if `agent` supports immediate mid-turn steer via `ConversationSubmit`.
+#[must_use]
+pub fn supports_steer(agent: &str) -> bool {
+    STEER_AGENTS.contains(&agent)
+}
+
+/// Event kinds that close a turn and allow flushing the next queued follow-up message.
+/// Intentionally excludes `question`, `permission_request`, `replay_start`, and `error`.
+#[must_use]
+pub fn is_turn_closing_for_followup(kind: &str) -> bool {
+    matches!(kind, "turn_completed" | "engine_exited")
+}
+
 /// Maximum displayed characters for expanded tool input/output before truncation.
 pub const MAX_TOOL_DISPLAY_CHARS: usize = 12_000;
 
@@ -88,6 +108,15 @@ pub fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+/// Returns `true` if `media_type` is one of the 4 supported wire image formats.
+#[must_use]
+pub fn is_supported_image_media_type(media_type: &str) -> bool {
+    matches!(
+        media_type,
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+    )
+}
+
 /// Resolve supported image MIME type from a file extension.
 #[must_use]
 pub fn media_type_for_path(path: &Path) -> Option<&'static str> {
@@ -101,6 +130,34 @@ pub fn media_type_for_path(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// Validate and base64-encode raw image bytes (e.g. from clipboard or file) with 5 MiB limit enforcement.
+pub fn read_attached_image_from_bytes(
+    id: u64,
+    filename: String,
+    media_type: &str,
+    bytes: &[u8],
+) -> Result<AttachedImage, String> {
+    if !is_supported_image_media_type(media_type) {
+        return Err("対応していない画像形式です（PNG / JPEG / WebP / GIF のみ）".to_string());
+    }
+    if bytes.is_empty() {
+        return Err("画像データが空です".to_string());
+    }
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "画像サイズが上限（5 MB）を超えています（{:.1} MB）",
+            bytes.len() as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    Ok(AttachedImage {
+        id,
+        filename,
+        media_type: media_type.to_string(),
+        data_base64: base64_encode(bytes),
+        bytes: bytes.len(),
+    })
+}
+
 /// Load and base64-encode a local image file with 5 MiB limit enforcement.
 pub fn read_attached_image(id: u64, path: &Path) -> Result<AttachedImage, String> {
     let media_type = media_type_for_path(path)
@@ -110,28 +167,19 @@ pub fn read_attached_image(id: u64, path: &Path) -> Result<AttachedImage, String
     if !meta.is_file() {
         return Err("通常ファイルではありません".to_string());
     }
-    if meta.len() as usize > MAX_IMAGE_BYTES {
+    if meta.len() > MAX_IMAGE_BYTES as u64 {
         return Err(format!(
             "画像サイズが上限（5 MB）を超えています（{:.1} MB）",
             meta.len() as f64 / (1024.0 * 1024.0)
         ));
     }
     let bytes = std::fs::read(path).map_err(|e| format!("画像の読み込みに失敗しました: {e}"))?;
-    if bytes.len() > MAX_IMAGE_BYTES {
-        return Err("画像サイズが上限（5 MB）を超えています".to_string());
-    }
     let filename = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("image")
         .to_string();
-    Ok(AttachedImage {
-        id,
-        filename,
-        media_type: media_type.to_string(),
-        data_base64: base64_encode(&bytes),
-        bytes: bytes.len(),
-    })
+    read_attached_image_from_bytes(id, filename, media_type, &bytes)
 }
 
 /// Format a byte size compactly for attachment chips.
@@ -883,6 +931,142 @@ pub struct ConversationStatus {
     pub detail: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingFollowup {
+    pub id: u64,
+    pub text: String,
+    pub images: Vec<AttachedImage>,
+}
+
+/// Snapshot of a Codex `steer` / `add` input kept until server ack so a rejected RPC
+/// (e.g. turn-end race or `queue_busy`) never loses the user's text or attached images.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingCodexInputDraft {
+    pub request_id: String,
+    pub text: String,
+    pub images: Vec<AttachedImage>,
+}
+
+/// Composer operating mode derived from the active session's agent and streaming/queue state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerMode {
+    /// Idle (not streaming, no active Codex turn): single primary "送信" button.
+    Idle,
+    /// Steer-capable engine (`claude` / `agy` / `grok`) mid-turn:
+    /// "停止" / "応答後に送信" / "今すぐ送信".
+    SteerStreaming,
+    /// Codex mid-turn (`is_streaming || codex_queue.turn_id.is_some()`):
+    /// "停止" / "応答後に送信" (`add`) / "今すぐ送信" (`steer`).
+    CodexStreaming,
+    /// Non-steer engine (`opencode`, `muse`, `vpcode`, etc.) mid-turn:
+    /// "停止" / "応答後に送信".
+    QueueOnlyStreaming,
+}
+
+/// User intent when invoking submission from the composer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitIntent {
+    /// Primary submit (`Enter`, "送信", or "今すぐ送信").
+    Primary,
+    /// Explicit "応答後に送信" button click (or `Alt+Enter`).
+    QueueAfterTurn,
+}
+
+/// Pure routing decision for a composer submission attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComposerDispatch {
+    /// Submission is temporarily blocked (in-flight `Sending`, Codex RPC busy, or Codex steer unavailable).
+    Blocked,
+    /// Immediately dispatch `ConversationSubmit` (idle send or mid-turn steer for claude/agy/grok).
+    SubmitNow,
+    /// Enqueue into client-side `pending_followups` to flush after `turn_completed` / `engine_exited`.
+    EnqueueFollowup,
+    /// Send Codex native mid-turn steer (`{ kind: "steer", ... }`).
+    CodexSteer { thread_id: String, turn_id: String },
+    /// Send Codex native queue add (`{ kind: "add", ... }`).
+    CodexQueueAdd { thread_id: String },
+}
+
+/// Derive the active composer button layout and key semantics for `(agent, chat)`.
+#[must_use]
+pub fn resolve_composer_mode(agent: &str, chat: &ChatState) -> ComposerMode {
+    let codex_turn_active = agent == "codex"
+        && (chat.is_streaming
+            || chat
+                .codex_queue
+                .as_ref()
+                .is_some_and(|q| q.turn_id.as_deref().is_some_and(|t| !t.is_empty())));
+    if codex_turn_active {
+        return ComposerMode::CodexStreaming;
+    }
+    if chat.is_streaming {
+        if supports_steer(agent) {
+            return ComposerMode::SteerStreaming;
+        }
+        return ComposerMode::QueueOnlyStreaming;
+    }
+    ComposerMode::Idle
+}
+
+/// Determine how a composer submission should be dispatched for `(agent, chat, intent)`.
+#[must_use]
+pub fn decide_composer_dispatch(
+    agent: &str,
+    chat: &ChatState,
+    intent: SubmitIntent,
+) -> ComposerDispatch {
+    let sending = chat
+        .submission
+        .as_ref()
+        .is_some_and(|s| s.status == SubmissionStatus::Sending);
+    let codex_busy = chat.codex_input_request.is_some();
+
+    match resolve_composer_mode(agent, chat) {
+        ComposerMode::Idle => {
+            if sending || codex_busy {
+                ComposerDispatch::Blocked
+            } else {
+                ComposerDispatch::SubmitNow
+            }
+        }
+        ComposerMode::SteerStreaming => match intent {
+            SubmitIntent::Primary => {
+                if sending {
+                    ComposerDispatch::Blocked
+                } else {
+                    ComposerDispatch::SubmitNow
+                }
+            }
+            SubmitIntent::QueueAfterTurn => ComposerDispatch::EnqueueFollowup,
+        },
+        ComposerMode::CodexStreaming => {
+            if sending || codex_busy {
+                return ComposerDispatch::Blocked;
+            }
+            let Some(q) = chat
+                .codex_queue
+                .as_ref()
+                .filter(|q| q.ready && !q.thread_id.is_empty())
+            else {
+                return ComposerDispatch::Blocked;
+            };
+            match intent {
+                SubmitIntent::Primary => match q.turn_id.as_deref().filter(|t| !t.is_empty()) {
+                    Some(turn_id) => ComposerDispatch::CodexSteer {
+                        thread_id: q.thread_id.clone(),
+                        turn_id: turn_id.to_string(),
+                    },
+                    None => ComposerDispatch::Blocked,
+                },
+                SubmitIntent::QueueAfterTurn => ComposerDispatch::CodexQueueAdd {
+                    thread_id: q.thread_id.clone(),
+                },
+            }
+        }
+        ComposerMode::QueueOnlyStreaming => ComposerDispatch::EnqueueFollowup,
+    }
+}
+
 /// Complete per-`(lane, session)` pure Rust conversation state machine.
 #[derive(Debug, Clone, Default)]
 pub struct ChatState {
@@ -911,7 +1095,11 @@ pub struct ChatState {
     pub replay_notices: Vec<String>,
     pub live_notices: Vec<String>,
     pub submission: Option<Submission>,
-    pub pending_followup: Option<String>,
+    pub pending_followups: Vec<PendingFollowup>,
+    next_followup_id: u64,
+    /// Armed strictly on live `turn_completed` or `engine_exited` events so `question`,
+    /// `permission_request`, `replay_start`, and `error` never prematurely flush the queue.
+    pub followup_flush_armed: bool,
     pub interrupt_requested: bool,
     pub last_event: Option<String>,
     pub codex_queue: Option<CodexQueueView>,
@@ -924,6 +1112,8 @@ pub struct ChatState {
     pub codex_settings_error: Option<String>,
     pub codex_input_request: Option<String>,
     pub codex_input_error: Option<String>,
+    pub pending_codex_input: Option<PendingCodexInputDraft>,
+    pub failed_codex_input: Option<PendingCodexInputDraft>,
     pub mcp_statuses: BTreeMap<String, String>,
 }
 
@@ -1008,6 +1198,9 @@ impl ChatState {
         if self.submission.is_some() {
             return false;
         }
+        self.followup_flush_armed = false;
+        self.codex_input_error = None;
+        self.failed_codex_input = None;
         if is_codex {
             self.unconfirmed_codex_inputs.push(UnconfirmedCodexInput {
                 id: request_id.clone(),
@@ -1034,6 +1227,76 @@ impl ChatState {
         });
         self.bump_content_rev();
         true
+    }
+
+    /// Append a follow-up message (with optional image attachments) to the post-turn queue.
+    pub fn enqueue_followup(&mut self, text: String, images: Vec<AttachedImage>) -> u64 {
+        self.next_followup_id += 1;
+        let id = self.next_followup_id;
+        self.pending_followups
+            .push(PendingFollowup { id, text, images });
+        self.bump_content_rev();
+        id
+    }
+
+    /// Remove and return a queued follow-up item by ID (used for cancel and pull-back-to-edit).
+    pub fn remove_followup(&mut self, id: u64) -> Option<PendingFollowup> {
+        let pos = self.pending_followups.iter().position(|f| f.id == id)?;
+        let item = self.pending_followups.remove(pos);
+        if self.pending_followups.is_empty() {
+            self.followup_flush_armed = false;
+        }
+        self.bump_content_rev();
+        Some(item)
+    }
+
+    /// Move a queued follow-up item by `delta` (`-1` for up, `+1` for down).
+    pub fn move_followup(&mut self, id: u64, delta: isize) -> bool {
+        let Some(pos) = self.pending_followups.iter().position(|f| f.id == id) else {
+            return false;
+        };
+        let Ok(target) = usize::try_from(pos as isize + delta) else {
+            return false;
+        };
+        if target >= self.pending_followups.len() || target == pos {
+            return false;
+        }
+        self.pending_followups.swap(pos, target);
+        self.bump_content_rev();
+        true
+    }
+
+    /// Returns `true` if there is any open unanswered interactive prompt or blocking Codex interaction.
+    #[must_use]
+    pub fn has_unanswered_prompt(&self) -> bool {
+        self.codex_interactions.requests.iter().any(|r| r.blocking)
+            || self.items.iter().any(|item| {
+                matches!(
+                    item,
+                    ChatItem::Prompt {
+                        answered: false,
+                        ..
+                    }
+                )
+            })
+    }
+
+    /// Pop the next queued follow-up when a live `turn_completed` or `engine_exited` has armed
+    /// flushing and the session is idle without an in-flight submission or open prompt.
+    pub fn take_ready_followup(&mut self) -> Option<PendingFollowup> {
+        if !self.followup_flush_armed
+            || self.is_streaming
+            || self.replaying
+            || self.submission.is_some()
+            || self.has_unanswered_prompt()
+            || self.pending_followups.is_empty()
+        {
+            return None;
+        }
+        self.followup_flush_armed = false;
+        let next = self.pending_followups.remove(0);
+        self.bump_content_rev();
+        Some(next)
     }
 
     /// Mark an interactive prompt as answered (optimistic UI update right as RPC dispatches).
@@ -1084,6 +1347,29 @@ impl ChatState {
         } else {
             None
         }
+    }
+
+    /// Record an in-flight Codex `steer`/`add` draft so it can be recovered if the RPC fails.
+    pub fn begin_codex_input_draft(
+        &mut self,
+        request_id: String,
+        text: String,
+        images: Vec<AttachedImage>,
+    ) {
+        self.failed_codex_input = None;
+        self.pending_codex_input = Some(PendingCodexInputDraft {
+            request_id,
+            text,
+            images,
+        });
+    }
+
+    /// Take a failed Codex `steer`/`add` draft for composer recovery and clear its error banner.
+    pub fn take_failed_codex_input(&mut self) -> Option<PendingCodexInputDraft> {
+        let draft = self.failed_codex_input.take()?;
+        self.codex_input_error = None;
+        self.bump_content_rev();
+        Some(draft)
     }
 
     /// Compute live running subagents for `SubagentDock` (matching `chat-model.ts::runningSubagents`).
@@ -1229,13 +1515,6 @@ impl ChatState {
             return;
         }
 
-        if kind == "engine_exited"
-            && let Some(queue) = self.codex_queue.as_mut()
-        {
-            queue.ready = false;
-            queue.turn_id = None;
-        }
-
         match kind {
             "codex_interactions" => {
                 self.fold_codex_interactions(ev);
@@ -1334,6 +1613,7 @@ impl ChatState {
                 self.notice_replay_active = true;
                 self.plan.clear();
                 self.is_streaming = false;
+                self.followup_flush_armed = false;
                 self.cost_usd = None;
                 self.replaying = true;
             }
@@ -1411,6 +1691,7 @@ impl ChatState {
             }
             "codex_message" => {
                 self.is_streaming = true;
+                self.followup_flush_armed = false;
                 let item_id = ev
                     .get("item_id")
                     .and_then(Value::as_str)
@@ -1455,6 +1736,7 @@ impl ChatState {
                 };
                 let is_complete_msg = kind == "assistant_message";
                 self.is_streaming = !is_complete_msg || self.is_streaming;
+                self.followup_flush_armed = false;
                 if let Some(ChatItem::Assistant {
                     text: existing,
                     sealed: false,
@@ -1481,6 +1763,7 @@ impl ChatState {
                     return;
                 };
                 self.is_streaming = true;
+                self.followup_flush_armed = false;
                 if let Some(ChatItem::Thinking { text: existing, .. }) = self.items.last_mut() {
                     existing.push_str(&text);
                 } else {
@@ -1490,6 +1773,7 @@ impl ChatState {
             }
             "tool_call" | "tool_use" => {
                 self.is_streaming = true;
+                self.followup_flush_armed = false;
                 let call_id = ev
                     .get("id")
                     .or_else(|| ev.get("call_id"))
@@ -1672,6 +1956,12 @@ impl ChatState {
             }
             "turn_completed" => {
                 self.is_streaming = false;
+                if !self.replaying
+                    && let Some(queue) = self.codex_queue.as_mut()
+                {
+                    queue.turn_id = None;
+                    queue.ready = false;
+                }
                 if let Some(cost) = ev.get("cost_usd").and_then(Value::as_f64) {
                     self.cost_usd = Some(cost);
                 }
@@ -1695,11 +1985,19 @@ impl ChatState {
                     });
                     self.close_open_subagents();
                 }
+                if is_turn_closing_for_followup(kind)
+                    && !self.replaying
+                    && self.submission.is_none()
+                    && !self.pending_followups.is_empty()
+                {
+                    self.followup_flush_armed = true;
+                }
             }
             "error" => {
                 self.close_open_subagents();
                 self.interrupt_requested = false;
                 self.is_streaming = false;
+                self.followup_flush_armed = false;
                 self.replaying = false;
                 self.seal_last_assistant();
                 let message =
@@ -1708,9 +2006,14 @@ impl ChatState {
                 self.push_item(ChatItem::Error { id, message });
             }
             "engine_exited" => {
+                let was_replaying = self.replaying;
                 self.is_streaming = false;
                 self.replaying = false;
                 self.notice_replay_active = false;
+                if let Some(queue) = self.codex_queue.as_mut() {
+                    queue.ready = false;
+                    queue.turn_id = None;
+                }
                 self.expire_open_prompts(None);
                 self.seal_last_assistant();
                 if self.interrupt_requested {
@@ -1725,9 +2028,17 @@ impl ChatState {
                     });
                 }
                 self.close_open_subagents();
+                if is_turn_closing_for_followup(kind)
+                    && !was_replaying
+                    && self.submission.is_none()
+                    && !self.pending_followups.is_empty()
+                {
+                    self.followup_flush_armed = true;
+                }
             }
             "question" => {
                 self.is_streaming = false;
+                self.followup_flush_armed = false;
                 let request_id = ev
                     .get("request_id")
                     .and_then(Value::as_str)
@@ -1756,6 +2067,7 @@ impl ChatState {
             }
             "permission_request" => {
                 self.is_streaming = false;
+                self.followup_flush_armed = false;
                 let request_id = ev
                     .get("request_id")
                     .and_then(Value::as_str)
@@ -1831,6 +2143,7 @@ impl ChatState {
             return;
         }
         let error = ev.get("error").and_then(Value::as_str).map(str::to_string);
+        self.followup_flush_armed = false;
         if let Some(err) = error {
             sub.status = SubmissionStatus::Failed;
             sub.error = Some(err);
@@ -2063,7 +2376,15 @@ impl ChatState {
             && self.codex_input_request.as_deref() == Some(req_id)
         {
             self.codex_input_request = None;
-            self.codex_input_error = ev.get("error").and_then(Value::as_str).map(str::to_string);
+            let err = ev.get("error").and_then(Value::as_str).map(str::to_string);
+            self.codex_input_error = err.clone();
+            if let Some(pending) = self.pending_codex_input.take() {
+                if pending.request_id == req_id && err.is_some() {
+                    self.failed_codex_input = Some(pending);
+                } else {
+                    self.failed_codex_input = None;
+                }
+            }
         }
     }
 
@@ -2220,6 +2541,79 @@ pub fn build_codex_settings_payload(model: &str, effort: &str) -> Value {
 #[must_use]
 pub fn build_vpcode_settings_payload(model: &str) -> Value {
     serde_json::json!({ "vpcode": { "model": model } })
+}
+
+// ---------------------------------------------------------------------------
+// Codex Native Queue Action JSON Builders (daemon `conversation_codex_input`)
+// ---------------------------------------------------------------------------
+
+/// Build Codex `steer` action payload for immediate mid-turn injection.
+#[must_use]
+pub fn build_codex_queue_steer_payload(
+    text: &str,
+    turn_id: &str,
+    client_id: &str,
+    images: Vec<Value>,
+) -> Value {
+    serde_json::json!({
+        "kind": "steer",
+        "text": text,
+        "turn_id": turn_id,
+        "client_id": client_id,
+        "images": images,
+    })
+}
+
+/// Build Codex `add` action payload to append to the native server queue.
+#[must_use]
+pub fn build_codex_queue_add_payload(text: &str, client_id: &str, images: Vec<Value>) -> Value {
+    serde_json::json!({
+        "kind": "add",
+        "text": text,
+        "client_id": client_id,
+        "images": images,
+    })
+}
+
+/// Build Codex `reorder` action payload swapping item at `index` with `index + delta`.
+#[must_use]
+pub fn build_codex_queue_reorder_payload(
+    items: &[CodexQueuedInput],
+    index: usize,
+    delta: isize,
+) -> Option<Value> {
+    if index >= items.len() {
+        return None;
+    }
+    let target = usize::try_from(index as isize + delta).ok()?;
+    if target >= items.len() || target == index {
+        return None;
+    }
+    let mut ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+    ids.swap(index, target);
+    Some(serde_json::json!({
+        "kind": "reorder",
+        "ids": ids,
+    }))
+}
+
+/// Build Codex `update` action payload to save an edited queued input.
+#[must_use]
+pub fn build_codex_queue_update_payload(id: &str, text: &str) -> Option<Value> {
+    if id.is_empty() || text.trim().is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({
+        "kind": "update",
+        "id": id,
+        "text": text,
+    }))
+}
+
+/// Build Codex `refresh` action payload to reload queue state after an error.
+#[must_use]
+pub fn build_codex_queue_refresh_payload() -> Value {
+    serde_json::json!({ "kind": "refresh" })
 }
 
 // ---------------------------------------------------------------------------
@@ -2795,5 +3189,449 @@ mod tests {
             ]
         }));
         assert_eq!(state.history_load_seq, 2);
+    }
+
+    #[test]
+    fn read_attached_image_from_bytes_validates_format_empty_and_size() {
+        let png = read_attached_image_from_bytes(1, "clip.png".into(), "image/png", b"\x89PNG")
+            .expect("png ok");
+        assert_eq!(png.media_type, "image/png");
+        assert_eq!(png.bytes, 4);
+        assert_eq!(png.data_base64, base64_encode(b"\x89PNG"));
+
+        for (mt, ext) in [
+            ("image/jpeg", "jpg"),
+            ("image/webp", "webp"),
+            ("image/gif", "gif"),
+        ] {
+            let ok = read_attached_image_from_bytes(2, format!("a.{ext}"), mt, b"data")
+                .expect("supported format");
+            assert_eq!(ok.media_type, mt);
+        }
+
+        assert!(
+            read_attached_image_from_bytes(3, "a.tiff".into(), "image/tiff", b"II*").is_err(),
+            "unsupported image/tiff must be rejected"
+        );
+        assert!(
+            read_attached_image_from_bytes(4, "empty.png".into(), "image/png", b"").is_err(),
+            "empty image bytes must be rejected"
+        );
+        assert!(
+            read_attached_image_from_bytes(
+                5,
+                "huge.png".into(),
+                "image/png",
+                &vec![0u8; MAX_IMAGE_BYTES + 1]
+            )
+            .is_err(),
+            "bytes over 5 MiB must be rejected"
+        );
+    }
+
+    #[test]
+    fn steer_engines_dispatch_submit_now_on_primary_and_enqueue_on_queue_intent() {
+        for agent in ["claude", "agy", "grok"] {
+            assert!(supports_steer(agent), "{agent} must support steer");
+            let mut st = ChatState::new();
+            st.fold_event(&json!({"kind": "message_chunk", "text": "working"}));
+            assert!(st.is_streaming);
+
+            assert_eq!(
+                resolve_composer_mode(agent, &st),
+                ComposerMode::SteerStreaming
+            );
+            assert_eq!(
+                decide_composer_dispatch(agent, &st, SubmitIntent::Primary),
+                ComposerDispatch::SubmitNow,
+                "{agent}: Enter / 今すぐ送信 must submit immediately while streaming"
+            );
+            assert_eq!(
+                decide_composer_dispatch(agent, &st, SubmitIntent::QueueAfterTurn),
+                ComposerDispatch::EnqueueFollowup,
+                "{agent}: 応答後に送信 must enqueue into pending_followups"
+            );
+
+            // While waiting on server ack (`SubmissionStatus::Sending`), block duplicate Primary steer,
+            // while QueueAfterTurn remains available.
+            assert!(st.begin_submission("req-1".into(), "steer 1".into(), vec![], false));
+            assert_eq!(
+                decide_composer_dispatch(agent, &st, SubmitIntent::Primary),
+                ComposerDispatch::Blocked
+            );
+            assert_eq!(
+                decide_composer_dispatch(agent, &st, SubmitIntent::QueueAfterTurn),
+                ComposerDispatch::EnqueueFollowup
+            );
+
+            // Once acked, immediate steer is unlocked again even mid-turn.
+            st.fold_event(&json!({"kind": "submit_result", "request_id": "req-1", "error": null}));
+            assert_eq!(
+                decide_composer_dispatch(agent, &st, SubmitIntent::Primary),
+                ComposerDispatch::SubmitNow
+            );
+        }
+    }
+
+    #[test]
+    fn non_steer_engines_queue_on_enter_and_flush_only_on_turn_completed_or_engine_exited() {
+        for agent in ["opencode", "muse", "vpcode"] {
+            assert!(!supports_steer(agent), "{agent} must not support steer");
+            let mut st = ChatState::new();
+            st.fold_event(&json!({"kind": "message_chunk", "text": "working"}));
+            assert_eq!(
+                resolve_composer_mode(agent, &st),
+                ComposerMode::QueueOnlyStreaming
+            );
+            assert_eq!(
+                decide_composer_dispatch(agent, &st, SubmitIntent::Primary),
+                ComposerDispatch::EnqueueFollowup
+            );
+            assert_eq!(
+                decide_composer_dispatch(agent, &st, SubmitIntent::QueueAfterTurn),
+                ComposerDispatch::EnqueueFollowup
+            );
+        }
+
+        // Verify flush gating against question, permission_request, replay_start, error vs turn_completed & engine_exited.
+        let mut st = ChatState::new();
+        st.fold_event(&json!({"kind": "message_chunk", "text": "working"}));
+        let img = AttachedImage {
+            id: 1,
+            filename: "shot.png".into(),
+            media_type: "image/png".into(),
+            data_base64: "AAAA".into(),
+            bytes: 3,
+        };
+        st.enqueue_followup("first follow-up".into(), vec![img.clone()]);
+        st.enqueue_followup("second follow-up".into(), vec![]);
+
+        // `permission_request` sets `is_streaming = false`, MUST NOT flush.
+        st.fold_event(&json!({
+            "kind": "permission_request",
+            "request_id": "perm-1",
+            "tool_name": "Bash",
+            "input": {"command": "ls"}
+        }));
+        assert!(!st.is_streaming);
+        assert!(st.take_ready_followup().is_none());
+
+        // `question` sets `is_streaming = false`, MUST NOT flush.
+        st.mark_prompt_answered("perm-1", None, Some(PromptDecision::Allow));
+        st.fold_event(&json!({
+            "kind": "question",
+            "request_id": "q-1",
+            "questions": [{"question": "Continue?"}]
+        }));
+        assert!(st.take_ready_followup().is_none());
+
+        // `replay_start` + historical `turn_completed` + `replay_end` MUST NOT flush.
+        st.fold_event(&json!({"kind": "replay_start"}));
+        st.fold_event(&json!({"kind": "turn_completed"}));
+        st.fold_event(&json!({"kind": "replay_end", "in_flight": false}));
+        assert!(st.take_ready_followup().is_none());
+
+        // `error` MUST NOT auto-flush.
+        st.fold_event(&json!({"kind": "error", "message": "boom"}));
+        assert!(st.take_ready_followup().is_none());
+
+        // Live `turn_completed` flushes ONLY the first item (preserving images).
+        st.fold_event(&json!({"kind": "message_chunk", "text": "done"}));
+        st.fold_event(&json!({"kind": "turn_completed"}));
+        let first = st
+            .take_ready_followup()
+            .expect("first follow-up ready on turn_completed");
+        assert_eq!(first.text, "first follow-up");
+        assert_eq!(first.images, vec![img]);
+        // Second item stays queued until the next turn completes.
+        assert!(st.take_ready_followup().is_none());
+        assert_eq!(st.pending_followups.len(), 1);
+
+        // Live `engine_exited` flushes the remaining item (triggers respawn on submit).
+        st.fold_event(&json!({"kind": "engine_exited", "message": "idle"}));
+        let second = st
+            .take_ready_followup()
+            .expect("second follow-up ready on engine_exited");
+        assert_eq!(second.text, "second follow-up");
+        assert!(st.pending_followups.is_empty());
+    }
+
+    #[test]
+    fn steer_sending_race_with_turn_completed_before_submit_result_does_not_double_fire_followup() {
+        let mut st = ChatState::new();
+        st.fold_event(&json!({"kind": "message_chunk", "text": "working"}));
+        st.enqueue_followup("queued A".into(), vec![]);
+
+        // User sends immediate steer B while turn 1 is still active.
+        assert!(st.begin_submission("steer-b".into(), "steer B".into(), vec![], false));
+
+        // Previous turn finishes BEFORE `submit_result(steer-b)` arrives.
+        st.fold_event(&json!({"kind": "turn_completed"}));
+        assert!(
+            !st.followup_flush_armed,
+            "turn_completed while a steer submission is in-flight must not arm queued followups"
+        );
+        assert!(st.take_ready_followup().is_none());
+
+        // Now `submit_result(steer-b, ok)` arrives before B's first chunk: still must NOT flush A!
+        st.fold_event(&json!({"kind": "submit_result", "request_id": "steer-b", "error": null}));
+        assert!(st.submission.is_none());
+        assert!(!st.followup_flush_armed);
+        assert!(
+            st.take_ready_followup().is_none(),
+            "queued A must wait for steer B's own turn_completed"
+        );
+
+        // Once steer B's turn completes, queued A flushes cleanly.
+        st.fold_event(&json!({"kind": "message_chunk", "text": "handling B"}));
+        st.fold_event(&json!({"kind": "turn_completed"}));
+        let flushed = st.take_ready_followup().expect("queued A ready after B");
+        assert_eq!(flushed.text, "queued A");
+    }
+
+    #[test]
+    fn mid_turn_steer_chunks_land_in_new_assistant_bubble_after_steered_user_message() {
+        let mut st = ChatState::new();
+        st.fold_event(&json!({"kind": "message_chunk", "text": "DONE"}));
+        assert!(st.begin_submission("id-2".into(), "second".into(), vec![], false));
+        st.fold_event(&json!({"kind": "submit_result", "request_id": "id-2", "error": null}));
+        st.fold_event(&json!({"kind": "message_chunk", "text": "1"}));
+        st.fold_event(&json!({"kind": "message_chunk", "text": " STEERED"}));
+        st.fold_event(&json!({"kind": "turn_completed"}));
+
+        assert!(!st.is_streaming);
+        assert_eq!(st.items.len(), 3);
+        assert!(matches!(&st.items[0], ChatItem::Assistant { text, .. } if text == "DONE"));
+        assert!(matches!(&st.items[1], ChatItem::User { text, .. } if text == "second"));
+        assert!(matches!(&st.items[2], ChatItem::Assistant { text, .. } if text == "1 STEERED"));
+    }
+
+    #[test]
+    fn pending_followup_queue_supports_edit_pull_reorder_and_cancel() {
+        let mut st = ChatState::new();
+        let id1 = st.enqueue_followup("one".into(), vec![]);
+        let id2 = st.enqueue_followup("two".into(), vec![]);
+        let id3 = st.enqueue_followup("three".into(), vec![]);
+
+        // Reorder: move id2 up, id3 up, boundary moves return false.
+        assert!(!st.move_followup(id1, -1));
+        assert!(!st.move_followup(id3, 1));
+        assert!(st.move_followup(id2, -1));
+        let texts: Vec<&str> = st
+            .pending_followups
+            .iter()
+            .map(|f| f.text.as_str())
+            .collect();
+        assert_eq!(texts, vec!["two", "one", "three"]);
+
+        assert!(st.move_followup(id2, 1));
+        let texts: Vec<&str> = st
+            .pending_followups
+            .iter()
+            .map(|f| f.text.as_str())
+            .collect();
+        assert_eq!(texts, vec!["one", "two", "three"]);
+
+        // Pull-back / cancel by id.
+        let removed = st.remove_followup(id2).expect("removed id2");
+        assert_eq!(removed.text, "two");
+        assert!(st.remove_followup(999).is_none());
+        let texts: Vec<&str> = st
+            .pending_followups
+            .iter()
+            .map(|f| f.text.as_str())
+            .collect();
+        assert_eq!(texts, vec!["one", "three"]);
+    }
+
+    #[test]
+    fn codex_composer_dispatch_and_queue_action_payloads() {
+        let mut st = ChatState::new();
+        st.codex_queue = Some(CodexQueueView {
+            thread_id: "th-1".into(),
+            turn_id: Some("turn-42".into()),
+            ready: true,
+            items: vec![
+                CodexQueuedInput {
+                    id: "q1".into(),
+                    client_id: "c1".into(),
+                    text: "first".into(),
+                    editable: true,
+                },
+                CodexQueuedInput {
+                    id: "q2".into(),
+                    client_id: "c2".into(),
+                    text: "second".into(),
+                    editable: false,
+                },
+            ],
+            error: None,
+        });
+
+        assert_eq!(
+            resolve_composer_mode("codex", &st),
+            ComposerMode::CodexStreaming
+        );
+        assert_eq!(
+            decide_composer_dispatch("codex", &st, SubmitIntent::Primary),
+            ComposerDispatch::CodexSteer {
+                thread_id: "th-1".into(),
+                turn_id: "turn-42".into(),
+            }
+        );
+        assert_eq!(
+            decide_composer_dispatch("codex", &st, SubmitIntent::QueueAfterTurn),
+            ComposerDispatch::CodexQueueAdd {
+                thread_id: "th-1".into(),
+            }
+        );
+
+        // When queue is not ready, both Codex steer and add are safely blocked.
+        st.codex_queue.as_mut().unwrap().ready = false;
+        assert_eq!(
+            decide_composer_dispatch("codex", &st, SubmitIntent::Primary),
+            ComposerDispatch::Blocked
+        );
+        assert_eq!(
+            decide_composer_dispatch("codex", &st, SubmitIntent::QueueAfterTurn),
+            ComposerDispatch::Blocked
+        );
+
+        // When streaming without turn_id yet, steer is blocked while queue add works if ready.
+        st.is_streaming = true;
+        st.codex_queue.as_mut().unwrap().ready = true;
+        st.codex_queue.as_mut().unwrap().turn_id = None;
+        assert_eq!(
+            decide_composer_dispatch("codex", &st, SubmitIntent::Primary),
+            ComposerDispatch::Blocked
+        );
+        assert_eq!(
+            decide_composer_dispatch("codex", &st, SubmitIntent::QueueAfterTurn),
+            ComposerDispatch::CodexQueueAdd {
+                thread_id: "th-1".into(),
+            }
+        );
+
+        // Codex queue payload builders.
+        let items = &st.codex_queue.as_ref().unwrap().items;
+        assert_eq!(
+            build_codex_queue_reorder_payload(items, 0, 1),
+            Some(json!({"kind": "reorder", "ids": ["q2", "q1"]}))
+        );
+        assert_eq!(
+            build_codex_queue_reorder_payload(items, 1, -1),
+            Some(json!({"kind": "reorder", "ids": ["q2", "q1"]}))
+        );
+        assert_eq!(build_codex_queue_reorder_payload(items, 0, -1), None);
+        assert_eq!(build_codex_queue_reorder_payload(items, 1, 1), None);
+
+        assert_eq!(
+            build_codex_queue_update_payload("q1", "updated text"),
+            Some(json!({"kind": "update", "id": "q1", "text": "updated text"}))
+        );
+        assert_eq!(build_codex_queue_update_payload("q1", "   "), None);
+        assert_eq!(build_codex_queue_update_payload("", "ok"), None);
+
+        assert_eq!(
+            build_codex_queue_steer_payload("now", "turn-42", "cid-1", vec![]),
+            json!({
+                "kind": "steer",
+                "text": "now",
+                "turn_id": "turn-42",
+                "client_id": "cid-1",
+                "images": []
+            })
+        );
+        assert_eq!(
+            build_codex_queue_add_payload("later", "cid-2", vec![]),
+            json!({
+                "kind": "add",
+                "text": "later",
+                "client_id": "cid-2",
+                "images": []
+            })
+        );
+        assert_eq!(
+            build_codex_queue_refresh_payload(),
+            json!({"kind": "refresh"})
+        );
+    }
+
+    #[test]
+    fn live_turn_completed_clears_stale_codex_turn_id_and_failed_codex_input_is_recoverable() {
+        let mut st = ChatState::new();
+        st.is_streaming = true;
+        st.codex_queue = Some(CodexQueueView {
+            thread_id: "th-1".into(),
+            turn_id: Some("turn-old".into()),
+            ready: true,
+            items: vec![],
+            error: None,
+        });
+
+        // Live `turn_completed` clears `turn_id` and `ready` immediately so stale `turn-old`
+        // can never be steered while `thread/queue/list` refresh is still in flight.
+        st.fold_event(&json!({"kind": "turn_completed"}));
+        let q = st.codex_queue.as_ref().unwrap();
+        assert!(q.turn_id.is_none());
+        assert!(!q.ready);
+        assert_eq!(resolve_composer_mode("codex", &st), ComposerMode::Idle);
+
+        // Failed `codex_input` RPC retains the user's draft text + attached images for recovery.
+        let img = AttachedImage {
+            id: 7,
+            filename: "clip.png".into(),
+            media_type: "image/png".into(),
+            data_base64: "AAAA".into(),
+            bytes: 3,
+        };
+        st.codex_input_request = Some("codex-q-1".into());
+        st.begin_codex_input_draft("codex-q-1".into(), "save me".into(), vec![img.clone()]);
+        st.fold_event(&json!({
+            "kind": "codex_queue",
+            "queue": null,
+            "request_id": "codex-q-1",
+            "error": "宛先ターンは終了または変更されています。入力は送信されていません。"
+        }));
+        assert!(st.codex_input_request.is_none());
+        assert!(st.codex_input_error.is_some());
+        let recovered = st
+            .take_failed_codex_input()
+            .expect("failed codex input draft must be preserved for recovery");
+        assert_eq!(recovered.text, "save me");
+        assert_eq!(recovered.images, vec![img]);
+        assert!(st.codex_input_error.is_none());
+
+        // Successful `codex_input` RPC discards the pending draft cleanly.
+        st.codex_input_request = Some("codex-q-2".into());
+        st.begin_codex_input_draft("codex-q-2".into(), "ok".into(), vec![]);
+        st.fold_event(&json!({
+            "kind": "codex_queue",
+            "queue": null,
+            "request_id": "codex-q-2",
+            "error": null
+        }));
+        assert!(st.pending_codex_input.is_none());
+        assert!(st.failed_codex_input.is_none());
+
+        // `engine_exited` also clears `turn_id` and `ready` so Codex returns to `Idle`
+        // and the next submit can respawn the host via `ConversationSubmit`.
+        st.is_streaming = true;
+        st.codex_queue = Some(CodexQueueView {
+            thread_id: "th-1".into(),
+            turn_id: Some("turn-2".into()),
+            ready: true,
+            items: vec![],
+            error: None,
+        });
+        st.fold_event(&json!({"kind": "engine_exited", "message": "exited"}));
+        let q = st.codex_queue.as_ref().unwrap();
+        assert!(q.turn_id.is_none());
+        assert!(!q.ready);
+        assert_eq!(resolve_composer_mode("codex", &st), ComposerMode::Idle);
+        assert_eq!(
+            decide_composer_dispatch("codex", &st, SubmitIntent::Primary),
+            ComposerDispatch::SubmitNow
+        );
     }
 }
