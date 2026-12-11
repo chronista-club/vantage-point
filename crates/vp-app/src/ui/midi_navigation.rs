@@ -1,7 +1,6 @@
 //! MIDI Lane navigation (`script_action` & legacy ROTO / LPD8 `control_event`)
 //! and uplink `FleetFeedback` synchronization for GPUI `VpShell`.
 
-use std::collections::HashSet;
 use std::time::Duration;
 
 use creo_ui_gpui::{CreoAppThemeExt, EditorMode};
@@ -324,11 +323,35 @@ pub fn lane_index(value: f64, count: usize) -> Option<usize> {
     }
 }
 
-fn is_pin_available(state: &SidebarState, target: &PinLaneTarget) -> bool {
+/// Locate a pinned lane if it exists at `(target.path, target.address)` and its owning repo
+/// is either a running entry in `state.processes` or the configured `world_path`.
+/// Shared SSOT across pin deck, Devices panel, keyboard shortcuts, and hardware MIDI feedback.
+#[must_use]
+pub(crate) fn find_available_pin_lane<'a>(
+    state: &'a SidebarState,
+    target: &PinLaneTarget,
+) -> Option<&'a crate::daemon_wire::LaneInfo> {
+    let repo_running = state
+        .processes
+        .iter()
+        .any(|p| p.path == target.path && p.state.as_deref() == Some("running"));
+    let is_world_repo = state
+        .activity
+        .world_path
+        .as_deref()
+        .is_some_and(|wp| wp == target.path);
+    if !repo_running && !is_world_repo {
+        return None;
+    }
     state
         .lanes_by_repo
         .get(&target.path)
-        .is_some_and(|lanes| lanes.iter().any(|l| l.address.key() == target.address))
+        .and_then(|lanes| lanes.iter().find(|l| l.address.key() == target.address))
+}
+
+#[must_use]
+pub(crate) fn is_pin_available(state: &SidebarState, target: &PinLaneTarget) -> bool {
+    find_available_pin_lane(state, target).is_some()
 }
 
 fn active_lane_target(state: &SidebarState) -> Option<PinLaneTarget> {
@@ -459,6 +482,23 @@ pub fn parse_hex_rgb(hex: &str) -> [u8; 3] {
     }
 }
 
+/// Convert `#RRGGBB` and an alpha in `[0.0, 1.0]` into `gpui::Rgba`.
+#[must_use]
+pub fn parse_hex_rgba(hex: &str, alpha: f32) -> gpui::Rgba {
+    let [r, g, b] = parse_hex_rgb(hex);
+    let a = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    gpui::Rgba {
+        r: f32::from(r) / 255.0,
+        g: f32::from(g) / 255.0,
+        b: f32::from(b) / 255.0,
+        a,
+    }
+}
+
 fn scale_rgb(rgb: [u8; 3], gain: f64) -> [u8; 3] {
     let g = if gain.is_finite() {
         gain.clamp(0.0, 1.0)
@@ -505,7 +545,6 @@ pub fn build_fleet_feedback(
     editor_open: bool,
 ) -> Value {
     let currents = current_lanes(state);
-    let available_lanes: HashSet<&str> = currents.iter().map(|l| l.address.as_str()).collect();
     let active_lane = if state.devices_active || active_section == NavSection::Devices {
         None
     } else {
@@ -515,7 +554,7 @@ pub fn build_fleet_feedback(
     let pads: Vec<Value> = (0..PIN_SLOT_COUNT)
         .map(|slot| {
             let pin = pins.slots.get(slot).and_then(Option::as_ref);
-            let present = pin.is_some_and(|p| available_lanes.contains(p.address.as_str()));
+            let present = pin.is_some_and(|p| is_pin_available(state, p));
             let is_active = present && pin.is_some_and(|p| active_lane == Some(p.address.as_str()));
             let gain = if !present {
                 0.0
@@ -574,6 +613,39 @@ impl VpShell {
             self.send_sidebar_ipc(&expand_msg);
         }
         self.select_lane(target.path, target.address, cx);
+    }
+
+    pub(crate) fn select_pin_by_number(&mut self, slot_1_based: usize, cx: &mut Context<Self>) {
+        let theme = cx.creo_theme();
+        let pins = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
+        if let Some(target) = resolve_select_pin(&self.ui.sidebar_state, &pins, slot_1_based) {
+            self.select_midi_target_lane(target, cx);
+        }
+    }
+
+    pub(crate) fn assign_active_lane_to_pin(
+        &mut self,
+        slot_1_based: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if !(1..=PIN_SLOT_COUNT).contains(&slot_1_based) {
+            return;
+        }
+        if let Some(target) = super::devices_panel::resolve_assignable_lane(self) {
+            self.set_midi_pin(slot_1_based - 1, Some(target), cx);
+        }
+    }
+
+    pub(crate) fn pin_lane_to_first_free_slot(
+        &mut self,
+        target: PinLaneTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let theme = cx.creo_theme();
+        let pins = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
+        if let Some(free_slot) = super::devices_panel::first_free_pin_slot(&pins) {
+            self.set_midi_pin(free_slot, Some(target), cx);
+        }
     }
 
     pub(crate) fn toggle_editor_mode(&mut self, cx: &mut Context<Self>) {
@@ -1411,5 +1483,83 @@ mod tests {
             resolve_step_lane(&state, -1).map(|t| t.address),
             Some("beta/lane/fix-a".into())
         );
+    }
+
+    #[test]
+    fn parse_hex_rgba_converts_hex_and_clamps_alpha() {
+        let c = parse_hex_rgba("#ff8000", 0.5);
+        assert!((c.r - 1.0).abs() < 1e-6);
+        assert!((c.g - (128.0 / 255.0)).abs() < 1e-6);
+        assert!((c.b - 0.0).abs() < 1e-6);
+        assert!((c.a - 0.5).abs() < 1e-6);
+
+        let clamped_hi = parse_hex_rgba("#00ff00", 2.0);
+        assert_eq!(clamped_hi.a, 1.0);
+        let clamped_lo = parse_hex_rgba("#00ff00", -0.5);
+        assert_eq!(clamped_lo.a, 0.0);
+        let nan_alpha = parse_hex_rgba("#00ff00", f32::NAN);
+        assert_eq!(nan_alpha.a, 0.0);
+
+        let invalid = parse_hex_rgba("not-hex", 1.0);
+        assert_eq!(invalid.r, 0.0);
+        assert_eq!(invalid.g, 0.0);
+        assert_eq!(invalid.b, 0.0);
+        assert_eq!(invalid.a, 1.0);
+    }
+
+    #[test]
+    fn pin_availability_rejects_stopped_removed_and_stale_paths_and_allows_world() {
+        let mut state = sample_sidebar();
+        state
+            .lanes_by_repo
+            .insert("/repos/removed".into(), vec![make_lane("removed", "lead")]);
+        state.activity.world_path = Some("/repos/world".into());
+        state
+            .lanes_by_repo
+            .insert("/repos/world".into(), vec![make_lane("world", "lead")]);
+
+        let stopped_target = PinLaneTarget {
+            path: "/repos/stopped".into(),
+            address: "stopped/lane/lead".into(),
+        };
+        let removed_target = PinLaneTarget {
+            path: "/repos/removed".into(),
+            address: "removed/lane/lead".into(),
+        };
+        let stale_path_target = PinLaneTarget {
+            path: "/repos/old-alpha".into(),
+            address: "alpha/lane/lead".into(),
+        };
+        let world_target = PinLaneTarget {
+            path: "/repos/world".into(),
+            address: "world/lane/lead".into(),
+        };
+        let running_target = PinLaneTarget {
+            path: "/repos/alpha".into(),
+            address: "alpha/lane/lead".into(),
+        };
+
+        assert!(!is_pin_available(&state, &stopped_target));
+        assert!(!is_pin_available(&state, &removed_target));
+        assert!(!is_pin_available(&state, &stale_path_target));
+        assert!(is_pin_available(&state, &world_target));
+        assert!(is_pin_available(&state, &running_target));
+
+        let mut pins = sample_pins();
+        pins.slots[3] = Some(stopped_target);
+        pins.slots[4] = Some(stale_path_target);
+        pins.slots[5] = Some(removed_target);
+        pins.slots[6] = Some(world_target.clone());
+        assert_eq!(resolve_select_pin(&state, &pins, 4), None);
+        assert_eq!(resolve_select_pin(&state, &pins, 5), None);
+        assert_eq!(resolve_select_pin(&state, &pins, 6), None);
+        assert_eq!(resolve_select_pin(&state, &pins, 7), Some(world_target));
+
+        let fb = build_fleet_feedback(&state, NavSection::Lanes, &pins, false);
+        assert_eq!(fb["pads"][0]["filled"], json!(true));
+        assert_eq!(fb["pads"][3]["filled"], json!(false));
+        assert_eq!(fb["pads"][4]["filled"], json!(false));
+        assert_eq!(fb["pads"][5]["filled"], json!(false));
+        assert_eq!(fb["pads"][6]["filled"], json!(true));
     }
 }

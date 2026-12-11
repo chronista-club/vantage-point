@@ -4,7 +4,7 @@
 //! - MIDI Lane Pins (#1..#8) backed by `midi-pins.json` (`midi:navigation` IPC) with assign/jump/unpin
 //! - Live connected MIDI ports and hardware control / Luau script feedback indicator
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoColorSwatch, CreoIcon,
@@ -551,6 +551,38 @@ pub fn pin_settings_to_json(settings: &PinSettings) -> Value {
 }
 
 #[must_use]
+pub fn pin_number_of(pins: &PinSettings, address: &str) -> Option<usize> {
+    if address.is_empty() {
+        return None;
+    }
+    pins.slots
+        .iter()
+        .take(PIN_SLOT_COUNT)
+        .position(|slot| slot.as_ref().is_some_and(|t| t.address == address))
+        .map(|idx| idx + 1)
+}
+
+#[must_use]
+pub fn pin_number_of_target(pins: &PinSettings, path: &str, address: &str) -> Option<usize> {
+    if path.is_empty() || address.is_empty() {
+        return None;
+    }
+    pins.slots
+        .iter()
+        .take(PIN_SLOT_COUNT)
+        .position(|slot| {
+            slot.as_ref()
+                .is_some_and(|t| t.path == path && t.address == address)
+        })
+        .map(|idx| idx + 1)
+}
+
+#[must_use]
+pub fn first_free_pin_slot(pins: &PinSettings) -> Option<usize> {
+    (0..PIN_SLOT_COUNT).find(|&idx| pins.slots.get(idx).is_none_or(Option::is_none))
+}
+
+#[must_use]
 pub fn short_lane_label(address: &str) -> String {
     let repo = address.split('/').next().unwrap_or(address);
     let lane = address.rsplit('/').next().unwrap_or("");
@@ -565,40 +597,46 @@ pub fn short_lane_label(address: &str) -> String {
 // GPUI Rendering
 // ---------------------------------------------------------------------------
 
-fn resolve_assignable_lane(shell: &VpShell) -> Option<PinLaneTarget> {
-    if let Some((repo_path, lane)) = super::workspace::find_active_lane_in(&shell.ui.sidebar_state)
-    {
-        return Some(PinLaneTarget {
+#[must_use]
+pub(crate) fn resolve_assignable_lane_in(
+    state: &crate::pane::SidebarState,
+    last_active_lane: Option<&PinLaneTarget>,
+) -> Option<PinLaneTarget> {
+    if let Some((repo_path, lane)) = super::workspace::find_active_lane_in(state) {
+        let candidate = PinLaneTarget {
             path: repo_path.to_string(),
             address: lane.address.key(),
-        });
-    }
-    if let Some(last) = shell.devices_panel.last_active_lane.as_ref() {
-        let still_exists = shell
-            .ui
-            .sidebar_state
-            .lanes_by_repo
-            .get(&last.path)
-            .is_some_and(|lanes| lanes.iter().any(|l| l.address.key() == last.address));
-        if still_exists {
-            return Some(last.clone());
+        };
+        if super::midi_navigation::is_pin_available(state, &candidate) {
+            return Some(candidate);
         }
     }
-    for proc in &shell.ui.sidebar_state.processes {
-        if let Some(lane) = shell
-            .ui
-            .sidebar_state
-            .lanes_by_repo
-            .get(&proc.path)
-            .and_then(|lanes| lanes.first())
-        {
-            return Some(PinLaneTarget {
-                path: proc.path.clone(),
-                address: lane.address.key(),
-            });
+    if let Some(last) = last_active_lane
+        && super::midi_navigation::is_pin_available(state, last)
+    {
+        return Some(last.clone());
+    }
+    for proc in super::lanes_panel::ordered_repos(state) {
+        if let Some(lanes) = state.lanes_by_repo.get(&proc.path) {
+            for lane in lanes {
+                let candidate = PinLaneTarget {
+                    path: proc.path.clone(),
+                    address: lane.address.key(),
+                };
+                if super::midi_navigation::is_pin_available(state, &candidate) {
+                    return Some(candidate);
+                }
+            }
         }
     }
     None
+}
+
+pub(crate) fn resolve_assignable_lane(shell: &VpShell) -> Option<PinLaneTarget> {
+    resolve_assignable_lane_in(
+        &shell.ui.sidebar_state,
+        shell.devices_panel.last_active_lane.as_ref(),
+    )
 }
 
 pub(crate) fn render_devices_panel(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
@@ -1046,14 +1084,6 @@ fn render_midi_pins_section(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyEl
     let theme = cx.creo_theme();
     let pins = restore_pin_settings(shell.runtime.midi_pins.borrow().value(), &theme);
     let assignable = resolve_assignable_lane(shell);
-    let available_set: HashSet<String> = shell
-        .ui
-        .sidebar_state
-        .lanes_by_repo
-        .values()
-        .flatten()
-        .map(|l| l.address.key())
-        .collect();
 
     let mut rows = div().w_full().flex().flex_col().gap(logical_px(4.0));
 
@@ -1098,15 +1128,15 @@ fn render_midi_pins_section(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyEl
                     )
                     .child(match pin.clone() {
                         Some(target) => {
-                            let is_avail = available_set.contains(&target.address);
+                            let is_avail = super::midi_navigation::is_pin_available(
+                                &shell.ui.sidebar_state,
+                                &target,
+                            );
                             let label = short_lane_label(&target.address);
-                            let jump_path = target.path.clone();
-                            let jump_addr = target.address.clone();
-                            div()
+                            let mut jump = div()
                                 .id(SharedString::from(format!("midi-pin-jump-{number}")))
                                 .flex_1()
                                 .min_w_0()
-                                .cursor_pointer()
                                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                                 .text_color(to_rgba(if is_avail {
                                     theme.text_primary
@@ -1114,17 +1144,19 @@ fn render_midi_pins_section(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyEl
                                     theme.text_tertiary
                                 }))
                                 .truncate()
-                                .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                                    if is_avail {
-                                        shell.select_lane(jump_path.clone(), jump_addr.clone(), cx);
-                                    }
-                                }))
                                 .child(SharedString::from(if is_avail {
                                     label
                                 } else {
                                     format!("{label} (offline)")
-                                }))
-                                .into_any_element()
+                                }));
+                            if is_avail {
+                                jump = jump.cursor_pointer().on_click(cx.listener(
+                                    move |shell, _ev, _win, cx| {
+                                        shell.select_pin_by_number(number, cx);
+                                    },
+                                ));
+                            }
+                            jump.into_any_element()
                         }
                         None => div()
                             .flex_1()
@@ -1139,9 +1171,9 @@ fn render_midi_pins_section(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyEl
         let mut btn_group = div().flex().items_center().gap(logical_px(2.0));
         if let Some(ref target) = assignable {
             let assign_target = target.clone();
-            let already_same = pin
-                .as_ref()
-                .is_some_and(|cur| cur.address == assign_target.address);
+            let already_same = pin.as_ref().is_some_and(|cur| {
+                cur.path == assign_target.path && cur.address == assign_target.address
+            });
             if !already_same {
                 btn_group = btn_group.child(
                     CreoButton::new(
@@ -1577,6 +1609,111 @@ mod tests {
             Some(&GearAssetPresence {
                 has_glb: false,
                 has_json: true
+            })
+        );
+    }
+
+    #[test]
+    fn pin_number_of_and_first_free_pin_slot_track_slots_accurately() {
+        let theme = CreoTheme::MINT_DARK;
+        let mut pins = restore_pin_settings(&Value::Null, &theme);
+        assert_eq!(pin_number_of(&pins, "vp/lane/lead"), None);
+        assert_eq!(pin_number_of(&pins, ""), None);
+        assert_eq!(first_free_pin_slot(&pins), Some(0));
+
+        pins = assign_pin_slot(
+            &pins,
+            0,
+            Some(PinLaneTarget {
+                path: "/repos/vp".into(),
+                address: "vp/lane/lead".into(),
+            }),
+        );
+        pins = assign_pin_slot(
+            &pins,
+            2,
+            Some(PinLaneTarget {
+                path: "/repos/vp".into(),
+                address: "vp/lane/sub".into(),
+            }),
+        );
+        assert_eq!(pin_number_of(&pins, "vp/lane/lead"), Some(1));
+        assert_eq!(pin_number_of(&pins, "vp/lane/sub"), Some(3));
+        assert_eq!(pin_number_of(&pins, "vp/lane/other"), None);
+        assert_eq!(first_free_pin_slot(&pins), Some(1));
+
+        for slot in 0..PIN_SLOT_COUNT {
+            pins = assign_pin_slot(
+                &pins,
+                slot,
+                Some(PinLaneTarget {
+                    path: "/repos/vp".into(),
+                    address: format!("vp/lane/s{slot}"),
+                }),
+            );
+        }
+        assert_eq!(pin_number_of(&pins, "vp/lane/s7"), Some(8));
+        assert_eq!(first_free_pin_slot(&pins), None);
+
+        // `pin_number_of_target` requires both path and address to match (rejects stale paths)
+        assert_eq!(
+            pin_number_of_target(&pins, "/repos/vp", "vp/lane/s7"),
+            Some(8)
+        );
+        assert_eq!(
+            pin_number_of_target(&pins, "/repos/old-vp", "vp/lane/s7"),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_assignable_lane_in_skips_stopped_and_removed_repos() {
+        let mut state = crate::pane::SidebarState::default();
+        let make_lane = |repo: &str, name: &str| -> crate::daemon_wire::LaneInfo {
+            serde_json::from_value(json!({
+                "address": {"repo": repo, "name": name, "key": format!("{repo}/lane/{name}")},
+                "state": "running"
+            }))
+            .unwrap()
+        };
+        state.processes.push(crate::pane::RepoPaneState {
+            path: "/repos/stopped".into(),
+            name: "stopped".into(),
+            expanded: false,
+            state: Some("stopped".into()),
+        });
+        state
+            .lanes_by_repo
+            .insert("/repos/stopped".into(), vec![make_lane("stopped", "lead")]);
+        state
+            .lanes_by_repo
+            .insert("/repos/removed".into(), vec![make_lane("removed", "lead")]);
+
+        let stopped_last = PinLaneTarget {
+            path: "/repos/stopped".into(),
+            address: "stopped/lane/lead".into(),
+        };
+        state.active_lane_address = Some("stopped/lane/lead".into());
+        assert_eq!(
+            resolve_assignable_lane_in(&state, Some(&stopped_last)),
+            None
+        );
+
+        // Adding a running repo yields its lane as assignable fallback
+        state.processes.push(crate::pane::RepoPaneState {
+            path: "/repos/live".into(),
+            name: "live".into(),
+            expanded: true,
+            state: Some("running".into()),
+        });
+        state
+            .lanes_by_repo
+            .insert("/repos/live".into(), vec![make_lane("live", "lead")]);
+        assert_eq!(
+            resolve_assignable_lane_in(&state, Some(&stopped_last)),
+            Some(PinLaneTarget {
+                path: "/repos/live".into(),
+                address: "live/lane/lead".into(),
             })
         );
     }
