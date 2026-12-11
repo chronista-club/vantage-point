@@ -1,6 +1,8 @@
 //! Compact 48px 2-tier Lrail navigation bar with official Phosphor `CreoIcon` vector glyphs:
 //! - Top tier (Agents): Lanes (with unread dot), World (with world-needs-you dot)
-//! - Bottom tier (User Tools): Actions, Devices, Settings, plus sidebar fold toggle
+//! - Bottom tier (User Tools): Actions, Devices, Settings
+//!
+//! Left sidebar fold toggle lives in the unified `CreoTitlebar`.
 
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoIcon, CreoIconName, CreoIconSize, PresenceDot, PresenceState, logical_px,
@@ -162,46 +164,6 @@ pub(crate) fn render_lrail(
             cx,
         ));
 
-    let toggle_icon = if shell.sidebar_open {
-        CreoIconName::SidebarLeft
-    } else {
-        CreoIconName::SidebarRight
-    };
-    let toggle_label = if shell.sidebar_open {
-        "Collapse Sidebar"
-    } else {
-        "Expand Sidebar"
-    };
-    let hover_bg = to_rgba(theme.surface_bg_emphasis);
-    let focus_ring = to_rgba(theme.focus_ring_color);
-
-    let toggle_btn = div()
-        .id("lrail-toggle-sidebar")
-        .role(Role::Button)
-        .aria_label(toggle_label)
-        .focusable()
-        .tab_stop(true)
-        .cursor_pointer()
-        .w_full()
-        .max_w(logical_px(LRAIL_BUTTON_SIZE_PX))
-        .h(logical_px(LRAIL_BUTTON_SIZE_PX))
-        .rounded(logical_px(LRAIL_BUTTON_RADIUS_PX))
-        .border_1()
-        .border_color(to_rgba(theme.surface_border).alpha(0.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .hover(move |s| s.bg(hover_bg))
-        .focus_visible(move |s| s.border_2().border_color(focus_ring))
-        .on_click(cx.listener(|shell, _ev, _win, cx| {
-            shell.toggle_sidebar(cx);
-        }))
-        .child(
-            CreoIcon::new(toggle_icon)
-                .size(CreoIconSize::Custom(icon_px))
-                .color(to_rgba(theme.text_secondary)),
-        );
-
     let bottom_tools = div()
         .w_full()
         .flex()
@@ -228,16 +190,7 @@ pub(crate) fn render_lrail(
             false,
             "lrail-settings-dot",
             cx,
-        ))
-        .child(
-            div()
-                .w_full()
-                .max_w(logical_px(LRAIL_BUTTON_SIZE_PX))
-                .h(logical_px(1.0))
-                .my(logical_px(2.0))
-                .bg(to_rgba(theme.surface_border_subtle)),
-        )
-        .child(toggle_btn);
+        ));
 
     div()
         .size_full()
