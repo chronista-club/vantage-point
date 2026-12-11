@@ -1078,7 +1078,7 @@ pub(crate) fn render_settings_panel(
                 .items_center()
                 .gap(logical_px(tokens::SPACING_XS))
                 .child(
-                    CreoIcon::new(CreoIconName::Gear)
+                    CreoIcon::new(super::lrail::section_icon(super::NavSection::Settings))
                         .size(CreoIconSize::S)
                         .color(to_hsla(theme.text_secondary)),
                 )

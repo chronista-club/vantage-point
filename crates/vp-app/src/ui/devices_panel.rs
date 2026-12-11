@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoColorSwatch, CreoIcon,
-    CreoIconName, CreoIconSize, CreoListGap, CreoPill, CreoPillShape, CreoPillSize,
-    CreoPillVariant, CreoScrollList, CreoSurface, CreoSwitch, CreoSwitchSize, CreoTheme,
-    PresenceDot, PresenceState, SurfaceElevation, SurfacePadding, logical_px, to_rgba, tokens,
+    CreoIconSize, CreoListGap, CreoPill, CreoPillShape, CreoPillSize, CreoPillVariant,
+    CreoScrollList, CreoSurface, CreoSwitch, CreoSwitchSize, CreoTheme, PresenceDot, PresenceState,
+    SurfaceElevation, SurfacePadding, logical_px, to_rgba, tokens,
 };
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
@@ -632,7 +632,7 @@ pub(crate) fn render_devices_panel(shell: &VpShell, cx: &mut Context<VpShell>) -
                 .items_center()
                 .gap(logical_px(tokens::SPACING_XS))
                 .child(
-                    CreoIcon::new(CreoIconName::Sliders)
+                    CreoIcon::new(super::lrail::section_icon(super::NavSection::Devices))
                         .size(CreoIconSize::S)
                         .rgb(theme.brand_primary),
                 )

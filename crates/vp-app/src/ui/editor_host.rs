@@ -23,13 +23,13 @@ pub const FIELD_SHOW_BRANCH_META: &str = "sidebar.show.branch_meta";
 pub const FIELD_TERMINAL_FONT_SIZE: &str = "terminal.font_size";
 pub const FIELD_APP_VERSION: &str = "app.version";
 
-pub const DEFAULT_LRAIL_WIDTH_PX: f32 = 64.0;
+pub const DEFAULT_LRAIL_WIDTH_PX: f32 = 48.0;
 pub const DEFAULT_SIDEBAR_WIDTH_PX: f32 = 280.0;
 pub const DEFAULT_STATUS_HEIGHT_PX: f32 = 36.0;
 pub const DEFAULT_LRAIL_ICON_SIZE_PX: f32 = 18.0;
 pub const DEFAULT_TERMINAL_FONT_SIZE_PX: f32 = crate::terminal::view::DEFAULT_TERMINAL_FONT_SIZE_PX;
 
-pub const LRAIL_WIDTH_MIN: f64 = 48.0;
+pub const LRAIL_WIDTH_MIN: f64 = 40.0;
 pub const LRAIL_WIDTH_MAX: f64 = 96.0;
 pub const SIDEBAR_WIDTH_MIN: f64 = 200.0;
 pub const SIDEBAR_WIDTH_MAX: f64 = 520.0;
@@ -396,5 +396,28 @@ mod tests {
             metrics_from_core(&too_large).sidebar_width,
             SIDEBAR_WIDTH_MAX as f32
         );
+    }
+
+    #[test]
+    fn lrail_defaults_and_bounds_match_48px_compact_rail() {
+        assert_eq!(DEFAULT_LRAIL_WIDTH_PX, 48.0);
+        assert_eq!(LRAIL_WIDTH_MIN, 40.0);
+        assert_eq!(DEFAULT_LRAIL_ICON_SIZE_PX, 18.0);
+
+        let mut core = EditorHostCore::new(vp_editor_fields(DEFAULT_SIDEBAR_WIDTH_PX));
+        assert_eq!(metrics_from_core(&core).lrail_width, 48.0);
+        assert_eq!(metrics_from_core(&core).lrail_icon_size, 18.0);
+
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_LRAIL_WIDTH.into(),
+            value: json!(32.0),
+        });
+        assert_eq!(metrics_from_core(&core).lrail_width, 40.0);
+
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_LRAIL_WIDTH.into(),
+            value: json!(40.0),
+        });
+        assert_eq!(metrics_from_core(&core).lrail_width, 40.0);
     }
 }
