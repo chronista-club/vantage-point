@@ -6,7 +6,7 @@ members = ["crates/*"]
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.105.0"
+version = "0.106.0"
 edition = "2024"
 rust-version = "1.100.1" # = rust-toolchain.toml channel
 authors = ["Chronista Club"]
