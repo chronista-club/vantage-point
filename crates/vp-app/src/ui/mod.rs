@@ -4,6 +4,7 @@ pub mod actions_panel;
 pub mod board_pane;
 pub mod devices_panel;
 pub mod editor_host;
+pub mod inspector_process;
 pub mod lanes_panel;
 pub mod lrail;
 pub mod midi_navigation;
@@ -162,6 +163,9 @@ pub struct VpShell {
     pub(crate) board_ui: board_pane::BoardUiState,
     pub(crate) rrail_ui: rrail::RrailUiState,
     pub(crate) editor_host: Entity<creo_ui_gpui::CreoEditorHost>,
+    pub(crate) inspector_proc: inspector_process::InspectorProcessManager,
+    pub(crate) inspector_watch_task: Option<gpui::Task<()>>,
+    pub(crate) inspector_watch_gen: u64,
     pub(crate) lanes_panel: lanes_panel::LanesPanelState,
     pub(crate) actions_panel: actions_panel::ActionsPanelState,
     pub(crate) devices_panel: devices_panel::DevicesPanelState,
@@ -270,6 +274,7 @@ impl VpShell {
         window.on_window_should_close(cx, move |window, cx| {
             let metrics = capture_window_metrics(window);
             let _ = close_weak.update(cx, |shell, _cx| {
+                shell.stop_inspector_process();
                 shell.board_ui.teardown();
                 shell.midi_target.close(shell.runtime.window_id);
                 shell.midi_nav.clear_held();
@@ -326,6 +331,9 @@ impl VpShell {
             board_ui,
             rrail_ui: rrail::RrailUiState::new(right_open),
             editor_host,
+            inspector_proc: inspector_process::InspectorProcessManager::new(),
+            inspector_watch_task: None,
+            inspector_watch_gen: 0,
             lanes_panel,
             actions_panel,
             devices_panel: devices_panel::DevicesPanelState::default(),
@@ -431,6 +439,7 @@ impl VpShell {
             }
         }
         if should_quit {
+            self.stop_inspector_process();
             self.board_ui.teardown();
             self.ui.persist.save();
             cx.quit();
@@ -796,6 +805,7 @@ impl VpShell {
     }
 
     fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_inspector_process();
         self.board_ui.teardown();
         let metrics = capture_window_metrics(window);
         self.ui.persist.save_on_quit(metrics);
