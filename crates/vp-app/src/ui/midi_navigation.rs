@@ -2,6 +2,7 @@
 //! and uplink `FleetFeedback` synchronization for GPUI `VpShell`.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use creo_ui_gpui::{CreoAppThemeExt, EditorMode};
 use gpui::{App, Context};
@@ -11,22 +12,38 @@ use super::devices_panel::{PIN_SLOT_COUNT, PinLaneTarget, PinSettings, restore_p
 use super::{NavSection, VpShell};
 use crate::pane::SidebarState;
 
+/// Hold threshold (ms) for overwriting an already-assigned LPD8 pad with the current active lane.
+pub const PIN_HOLD_MS: u64 = 600;
+/// Hold threshold duration matching legacy `pinPadHandler` (`PIN_HOLD_MS = 600`).
+pub const PIN_HOLD_DURATION: Duration = Duration::from_millis(PIN_HOLD_MS);
+
 /// UI-level command produced by interpreting a MIDI device event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MidiUiCommand {
     /// Select the target lane (expanding its parent repo first if collapsed).
     SelectLane(PinLaneTarget),
-    /// Assign the current active lane to an unassigned LPD8 pad slot (`0..8`).
+    /// Assign the current active lane to an LPD8 pad slot (`0..8`).
     AssignPin { slot: usize, target: PinLaneTarget },
+    /// Schedule a `PIN_HOLD_DURATION` (600ms) long-press overwrite timer for an assigned LPD8 pad.
+    StartLpd8PadHold { slot: usize, hold_gen: u64 },
     /// Toggle `CreoEditorHost` `EditorMode` (`Off` <-> `On`).
     ToggleEditor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Lpd8PadHold {
+    /// `true` while releasing the pad should jump to the previously assigned pin.
+    open: bool,
+    /// Monotonic generation token to invalidate stale 600ms timers on release/clear/disconnect.
+    hold_gen: u64,
 }
 
 /// Per-window MIDI navigation state: legacy press edge tracking & feedback dedup.
 #[derive(Debug, Default)]
 pub struct MidiNavigationState {
     roto_held: [bool; PIN_SLOT_COUNT],
-    lpd8_pad_held: [Option<bool>; PIN_SLOT_COUNT],
+    lpd8_pad_held: [Option<Lpd8PadHold>; PIN_SLOT_COUNT],
+    next_lpd8_hold_gen: u64,
     last_lpd8_knob_addr: Option<String>,
     last_fleet_feedback: Option<Value>,
 }
@@ -171,8 +188,8 @@ impl MidiNavigationState {
                     .filter(|&i| i < PIN_SLOT_COUNT)?;
                 let velocity = event.get("velocity").and_then(Value::as_f64).unwrap_or(0.0);
                 if !velocity.is_finite() || velocity <= 0.0 {
-                    if let Some(was_assigned) = self.lpd8_pad_held[idx].take()
-                        && was_assigned
+                    if let Some(hold) = self.lpd8_pad_held[idx].take()
+                        && hold.open
                     {
                         return resolve_select_pin(state, pins, idx + 1)
                             .map(MidiUiCommand::SelectLane);
@@ -182,8 +199,13 @@ impl MidiNavigationState {
                 if self.lpd8_pad_held[idx].is_some() {
                     return None;
                 }
+                self.next_lpd8_hold_gen = self.next_lpd8_hold_gen.wrapping_add(1);
+                let hold_gen = self.next_lpd8_hold_gen;
                 let was_assigned = pins.slots.get(idx).and_then(Option::as_ref).is_some();
-                self.lpd8_pad_held[idx] = Some(was_assigned);
+                self.lpd8_pad_held[idx] = Some(Lpd8PadHold {
+                    open: was_assigned,
+                    hold_gen,
+                });
                 if !was_assigned {
                     let active = active_lane_target(state)?;
                     return Some(MidiUiCommand::AssignPin {
@@ -191,10 +213,41 @@ impl MidiNavigationState {
                         target: active,
                     });
                 }
-                None
+                Some(MidiUiCommand::StartLpd8PadHold {
+                    slot: idx,
+                    hold_gen,
+                })
             }
             _ => None,
         }
+    }
+
+    /// Complete a 600ms LPD8 long-press overwrite if the same hold is still active.
+    pub fn complete_lpd8_pad_hold(
+        &mut self,
+        slot: usize,
+        hold_gen: u64,
+        state: &SidebarState,
+        pins: &PinSettings,
+    ) -> Option<MidiUiCommand> {
+        let hold = self.lpd8_pad_held.get_mut(slot)?.as_mut()?;
+        if hold.hold_gen != hold_gen || !hold.open {
+            return None;
+        }
+        hold.open = false;
+        let active = active_lane_target(state)?;
+        if pins
+            .slots
+            .get(slot)
+            .and_then(Option::as_ref)
+            .is_some_and(|cur| cur.address == active.address)
+        {
+            return None;
+        }
+        Some(MidiUiCommand::AssignPin {
+            slot,
+            target: active,
+        })
     }
 }
 
@@ -418,12 +471,24 @@ fn scale_rgb(rgb: [u8; 3], gain: f64) -> [u8; 3] {
 }
 
 /// Guard against sending empty feedback before daemon repo/lane state has arrived.
+/// When running repos exist, wait until at least one running repo's lanes have loaded so
+/// `ReposLoaded` arriving before `LanesLoaded` does not flash hardware LEDs off.
 #[must_use]
 pub fn is_feedback_ready(state: &SidebarState) -> bool {
-    if state.active_lane_address.is_some()
-        || !state.lanes_by_repo.is_empty()
-        || !state.processes.is_empty()
-    {
+    let mut has_running_repo = false;
+    let mut any_running_repo_loaded = false;
+    for proc in &state.processes {
+        if proc.state.as_deref() == Some("running") {
+            has_running_repo = true;
+            if state.lanes_by_repo.contains_key(&proc.path) {
+                any_running_repo_loaded = true;
+            }
+        }
+    }
+    if has_running_repo {
+        return any_running_repo_loaded;
+    }
+    if !state.processes.is_empty() || !state.lanes_by_repo.is_empty() {
         return true;
     }
     state.activity.node_online && state.activity.repo_count == 0
@@ -551,9 +616,37 @@ impl VpShell {
             MidiUiCommand::AssignPin { slot, target } => {
                 self.set_midi_pin(slot, Some(target), cx);
             }
+            MidiUiCommand::StartLpd8PadHold { slot, hold_gen } => {
+                self.schedule_lpd8_pad_hold(slot, hold_gen, cx);
+            }
             MidiUiCommand::ToggleEditor => {
                 self.toggle_editor_mode(cx);
             }
+        }
+    }
+
+    fn schedule_lpd8_pad_hold(&mut self, slot: usize, hold_gen: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PIN_HOLD_DURATION).await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.finish_lpd8_pad_hold(slot, hold_gen, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_lpd8_pad_hold(&mut self, slot: usize, hold_gen: u64, cx: &mut Context<Self>) {
+        if !self.midi_target.accepts(self.runtime.window_id) {
+            self.midi_nav.clear_held();
+            return;
+        }
+        let theme = cx.creo_theme();
+        let pins = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
+        if let Some(MidiUiCommand::AssignPin { slot, target }) = self
+            .midi_nav
+            .complete_lpd8_pad_hold(slot, hold_gen, &self.ui.sidebar_state, &pins)
+        {
+            self.set_midi_pin(slot, Some(target), cx);
         }
     }
 
@@ -977,7 +1070,8 @@ mod tests {
         });
         assert_eq!(nav.handle_device_event(&pad3_release, &state, &pins), None);
 
-        // Pad 1 (already assigned -> beta/lane/fix-a): press does nothing, release jumps!
+        // Pad 1 (already assigned -> beta/lane/fix-a): short press schedules 600ms hold timer,
+        // and releasing before 600ms jumps to the assigned pin (invalidating the pending timer).
         let pad1_press = json!({
             "kind": "control_event",
             "port_name": "LPD8 mk2",
@@ -988,13 +1082,85 @@ mod tests {
             "port_name": "LPD8 mk2",
             "event": { "type": "pad", "index": 1, "velocity": 0 }
         });
-        assert_eq!(nav.handle_device_event(&pad1_press, &state, &pins), None);
+        let hold_gen_short = match nav.handle_device_event(&pad1_press, &state, &pins) {
+            Some(MidiUiCommand::StartLpd8PadHold { slot: 1, hold_gen }) => hold_gen,
+            other => panic!("expected StartLpd8PadHold for assigned pad, got {other:?}"),
+        };
         assert_eq!(
             nav.handle_device_event(&pad1_release, &state, &pins),
             Some(MidiUiCommand::SelectLane(PinLaneTarget {
                 path: "/repos/beta".into(),
                 address: "beta/lane/fix-a".into(),
             }))
+        );
+        // Stale timer firing after short-press release must be ignored
+        assert_eq!(
+            nav.complete_lpd8_pad_hold(1, hold_gen_short, &state, &pins),
+            None
+        );
+
+        // Pad 1 long press (>= 600ms): overwrites pin #2 with active lane and suppresses release jump
+        let hold_gen_long = match nav.handle_device_event(&pad1_press, &state, &pins) {
+            Some(MidiUiCommand::StartLpd8PadHold { slot: 1, hold_gen }) => hold_gen,
+            other => panic!("expected StartLpd8PadHold on second press, got {other:?}"),
+        };
+        assert_ne!(hold_gen_long, hold_gen_short);
+        assert_eq!(
+            nav.complete_lpd8_pad_hold(1, hold_gen_long, &state, &pins),
+            Some(MidiUiCommand::AssignPin {
+                slot: 1,
+                target: PinLaneTarget {
+                    path: "/repos/alpha".into(),
+                    address: "alpha/lane/feat-1".into(),
+                },
+            })
+        );
+        // Release after 600ms overwrite must NOT jump to old pin
+        assert_eq!(nav.handle_device_event(&pad1_release, &state, &pins), None);
+
+        // Long press on a slot already assigned to the active lane is a no-op and suppresses release jump
+        state.active_lane_address = Some("alpha/lane/lead".into());
+        let pad0_press = json!({
+            "kind": "control_event",
+            "port_name": "LPD8 mk2",
+            "event": { "type": "pad", "index": 0, "velocity": 100 }
+        });
+        let pad0_release = json!({
+            "kind": "control_event",
+            "port_name": "LPD8 mk2",
+            "event": { "type": "pad", "index": 0, "velocity": 0 }
+        });
+        let hold_gen_same = match nav.handle_device_event(&pad0_press, &state, &pins) {
+            Some(MidiUiCommand::StartLpd8PadHold { slot: 0, hold_gen }) => hold_gen,
+            other => panic!("expected StartLpd8PadHold for slot 0, got {other:?}"),
+        };
+        assert_eq!(
+            nav.complete_lpd8_pad_hold(0, hold_gen_same, &state, &pins),
+            None
+        );
+        assert_eq!(nav.handle_device_event(&pad0_release, &state, &pins), None);
+
+        // clear_held() / device disconnect invalidates pending hold timers even if pad is re-pressed
+        state.active_lane_address = Some("alpha/lane/feat-1".into());
+        let hold_gen_before_clear = match nav.handle_device_event(&pad1_press, &state, &pins) {
+            Some(MidiUiCommand::StartLpd8PadHold { slot: 1, hold_gen }) => hold_gen,
+            other => panic!("expected StartLpd8PadHold before clear, got {other:?}"),
+        };
+        nav.clear_held();
+        let hold_gen_after_clear = match nav.handle_device_event(&pad1_press, &state, &pins) {
+            Some(MidiUiCommand::StartLpd8PadHold { slot: 1, hold_gen }) => hold_gen,
+            other => panic!("expected StartLpd8PadHold after clear, got {other:?}"),
+        };
+        assert_eq!(
+            nav.complete_lpd8_pad_hold(1, hold_gen_before_clear, &state, &pins),
+            None,
+            "stale timer from pre-clear press must be rejected"
+        );
+        nav.on_device_disconnected("LPD8 mk2");
+        assert_eq!(
+            nav.complete_lpd8_pad_hold(1, hold_gen_after_clear, &state, &pins),
+            None,
+            "pending hold timer must be invalidated on LPD8 disconnect"
         );
     }
 
@@ -1100,6 +1266,31 @@ mod tests {
         // node_online with repo_count == 0 is ready
         booting.activity.repo_count = 0;
         assert!(is_feedback_ready(&booting));
+
+        // ReposLoaded with running repo(s) BEFORE LanesLoaded must NOT emit empty feedback
+        // (even if daemon_active_lane already set active_lane_address or a non-running/world lane exists)
+        let mut repos_only = SidebarState::default();
+        repos_only.activity.node_online = true;
+        repos_only.activity.repo_count = 1;
+        repos_only.active_lane_address = Some("alpha/lane/lead".into());
+        repos_only.processes = vec![make_repo("/repos/alpha", "alpha", Some("running"), true)];
+        assert!(!is_feedback_ready(&repos_only));
+        repos_only
+            .lanes_by_repo
+            .insert("/repos/world".into(), vec![make_lane("world", "lead")]);
+        assert!(!is_feedback_ready(&repos_only));
+
+        // Once the running repo's LanesLoaded arrives, feedback becomes ready
+        repos_only
+            .lanes_by_repo
+            .insert("/repos/alpha".into(), vec![make_lane("alpha", "lead")]);
+        assert!(is_feedback_ready(&repos_only));
+
+        // All repos stopped (0 running repos) is ready even with empty lanes_by_repo
+        let mut all_stopped = SidebarState::default();
+        all_stopped.activity.node_online = true;
+        all_stopped.processes = vec![make_repo("/repos/alpha", "alpha", Some("stopped"), false)];
+        assert!(is_feedback_ready(&all_stopped));
 
         // sidebar_state.devices_active == true masks active_lane even on Lanes section
         let mut state = sample_sidebar();
