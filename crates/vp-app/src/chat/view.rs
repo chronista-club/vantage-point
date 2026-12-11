@@ -6,26 +6,34 @@
 //! - `SubagentDock`, `CodexQueue` bar, and multi-line `CreoTextarea` composer with image attachment & voice.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
     CreoIconSize, CreoInput, CreoListGap, CreoPill, CreoPillSize, CreoPillVariant, CreoScrollList,
     CreoSegmentOption, CreoSegmented, CreoSegmentedSize, CreoSelect, CreoSurface, SurfaceElevation,
-    SurfacePadding, logical_px, to_hsla, to_rgba, tokens,
+    SurfacePadding, logical_px, primitives::textarea::Paste as TextareaPaste, to_hsla, to_rgba,
+    tokens,
 };
 use gpui::{
-    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div,
+    AnyElement, AppContext, ClipboardEntry, ClipboardItem, Context, Entity, EntityInputHandler,
+    Focusable, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent, Keystroke,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
 };
 
 use super::markdown::{SelectableTextCache, render_markdown};
 use super::model::{
     AcpConfigView, ActivitySegment, AttachedImage, ChatItem, ChatState, CodexInteraction,
-    CodexQueueView, ConversationStatusKind, MAX_TOOL_DISPLAY_CHARS, OTHER_LABEL, PermissionPrompt,
-    PromptDecision, QuestionSpec, build_acp_settings_payload, build_claude_settings_payload,
-    build_codex_settings_payload, build_vpcode_settings_payload, clamp_display_text,
-    evaluate_mcp_elicitation, format_bytes, head_line, resolve_answer, segment_timeline,
-    summarize_activity_group, tool_one_liner,
+    CodexQueueView, ComposerDispatch, ComposerMode, ConversationStatusKind, MAX_ATTACHED_IMAGES,
+    MAX_TOOL_DISPLAY_CHARS, OTHER_LABEL, PendingFollowup, PermissionPrompt, PromptDecision,
+    QuestionSpec, SubmitIntent, build_acp_settings_payload, build_claude_settings_payload,
+    build_codex_queue_add_payload, build_codex_queue_refresh_payload,
+    build_codex_queue_reorder_payload, build_codex_queue_steer_payload,
+    build_codex_queue_update_payload, build_codex_settings_payload, build_vpcode_settings_payload,
+    clamp_display_text, decide_composer_dispatch, evaluate_mcp_elicitation, format_bytes,
+    head_line, media_type_for_path, read_attached_image, read_attached_image_from_bytes,
+    resolve_answer, resolve_composer_mode, segment_timeline, summarize_activity_group,
+    tool_one_liner,
 };
 use crate::daemon_wire::LaneSessionEntryWire;
 use crate::ui::VpShell;
@@ -100,6 +108,7 @@ pub struct ChatTimelineFingerprint {
     pub content_rev: u64,
     pub item_count: usize,
     pub is_streaming: bool,
+    pub pending_followup_count: usize,
     pub pending_followup_len: usize,
 }
 
@@ -110,8 +119,225 @@ impl ChatTimelineFingerprint {
             content_rev: chat.content_rev,
             item_count: chat.items.len(),
             is_streaming: chat.is_streaming,
-            pending_followup_len: chat.pending_followup.as_deref().map_or(0, str::len),
+            pending_followup_count: chat.pending_followups.len(),
+            pending_followup_len: chat.pending_followups.iter().map(|f| f.text.len()).sum(),
         }
+    }
+}
+
+/// Result of inspecting a GPUI [`ClipboardItem`] for image attachments on paste (`⌘V` / `Ctrl+V`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClipboardPasteExtraction {
+    /// Whether the clipboard contained any image entry or image-extension file path.
+    pub has_image_content: bool,
+    /// Successfully validated images ready to attach to the composer.
+    pub images: Vec<AttachedImage>,
+    /// User-facing validation error (e.g., unsupported format, >5 MiB, capacity exceeded).
+    pub error: Option<String>,
+    /// Explicit user text present alongside images (excluding Finder/Explorer auto-generated
+    /// filename/path mirrors for `ExternalPaths`).
+    pub text_to_insert: Option<String>,
+    /// Whether the key event should stop propagating to `CreoTextarea`'s built-in Paste handler.
+    pub should_stop_propagation: bool,
+}
+
+/// Returns `true` when `ks` matches the platform paste shortcut (`⌘V` on macOS,
+/// `Ctrl+V` or `Shift+Insert` on non-macOS).
+#[must_use]
+pub(crate) fn is_paste_keystroke(ks: &Keystroke, is_macos: bool) -> bool {
+    if is_macos {
+        ks.modifiers.platform
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+            && ks.key.eq_ignore_ascii_case("v")
+    } else {
+        let ctrl_v = ks.modifiers.control
+            && !ks.modifiers.platform
+            && !ks.modifiers.alt
+            && !ks.modifiers.shift
+            && ks.key.eq_ignore_ascii_case("v");
+        let shift_insert = ks.modifiers.shift
+            && !ks.modifiers.control
+            && !ks.modifiers.platform
+            && !ks.modifiers.alt
+            && ks.key.eq_ignore_ascii_case("insert");
+        ctrl_v || shift_insert
+    }
+}
+
+/// Returns `true` when `ks` matches `Alt+Enter` (queue message for "応答後に送信").
+#[must_use]
+pub(crate) fn is_queue_submit_keystroke(ks: &Keystroke) -> bool {
+    ks.modifiers.alt
+        && !ks.modifiers.platform
+        && !ks.modifiers.control
+        && !ks.modifiers.shift
+        && ks.key.eq_ignore_ascii_case("enter")
+}
+
+/// Detect whether `text` is merely Finder / Explorer's auto-generated filename or path mirror
+/// accompanying `ClipboardEntry::ExternalPaths` (so image-file paste doesn't also dump filenames
+/// into the composer textarea).
+fn is_external_paths_mirror_text(text: &str, external_paths: &[PathBuf]) -> bool {
+    if external_paths.is_empty() {
+        return false;
+    }
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return true;
+    }
+    lines.iter().all(|line| {
+        let unquoted = line.trim_matches('"').trim_matches('\'');
+        external_paths.iter().any(|path| {
+            let full = path.display().to_string();
+            let file_url = format!("file://{full}");
+            let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let fstem = path.file_stem().and_then(|n| n.to_str()).unwrap_or("");
+            unquoted == full
+                || unquoted == file_url
+                || (!fname.is_empty() && unquoted == fname)
+                || (!fstem.is_empty() && unquoted == fstem)
+        })
+    })
+}
+
+/// Extract image attachments (and any non-mirror explicit text) from a GPUI [`ClipboardItem`].
+///
+/// When the clipboard has no image entries and no image-extension `ExternalPaths`, returns
+/// `should_stop_propagation: false` so `CreoTextarea`'s standard text paste runs untouched.
+#[must_use]
+pub(crate) fn extract_clipboard_paste(
+    item: &ClipboardItem,
+    start_id: u64,
+    existing_count: usize,
+    image_capable: bool,
+) -> ClipboardPasteExtraction {
+    let mut raw_images = Vec::new();
+    let mut all_external_paths: Vec<PathBuf> = Vec::new();
+    let mut image_paths: Vec<PathBuf> = Vec::new();
+    let mut explicit_text = String::new();
+
+    for entry in item.entries() {
+        match entry {
+            ClipboardEntry::Image(img) => raw_images.push(img),
+            ClipboardEntry::ExternalPaths(paths) => {
+                for p in paths.paths() {
+                    all_external_paths.push(p.clone());
+                    if media_type_for_path(p).is_some() {
+                        image_paths.push(p.clone());
+                    }
+                }
+            }
+            ClipboardEntry::String(s) => {
+                explicit_text.push_str(s.text());
+            }
+        }
+    }
+
+    let has_image_content = !raw_images.is_empty() || !image_paths.is_empty();
+    if !has_image_content {
+        return ClipboardPasteExtraction {
+            has_image_content: false,
+            images: Vec::new(),
+            error: None,
+            text_to_insert: None,
+            should_stop_propagation: false,
+        };
+    }
+
+    if !image_capable {
+        return ClipboardPasteExtraction {
+            has_image_content: true,
+            images: Vec::new(),
+            error: Some("このエンジンは画像添付に対応していません".to_string()),
+            text_to_insert: None,
+            should_stop_propagation: true,
+        };
+    }
+
+    let mut next_id = start_id;
+    let mut remaining = MAX_ATTACHED_IMAGES.saturating_sub(existing_count);
+    let mut images = Vec::new();
+    let mut error: Option<String> = None;
+    let mut seen_image_ids: HashSet<u64> = HashSet::new();
+
+    for img in raw_images {
+        if img.id != 0 && !seen_image_ids.insert(img.id) {
+            continue;
+        }
+        if remaining == 0 {
+            error.get_or_insert_with(|| {
+                format!("画像は最大 {MAX_ATTACHED_IMAGES} 枚まで添付できます")
+            });
+            break;
+        }
+        match img.format {
+            ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Webp | ImageFormat::Gif => {
+                let filename = format!("clipboard-{next_id}.{}", img.format.extension());
+                match read_attached_image_from_bytes(
+                    next_id,
+                    filename,
+                    img.format.mime_type(),
+                    &img.bytes,
+                ) {
+                    Ok(att) => {
+                        images.push(att);
+                        next_id += 1;
+                        remaining -= 1;
+                    }
+                    Err(err) => {
+                        error.get_or_insert(err);
+                    }
+                }
+            }
+            other => {
+                error.get_or_insert_with(|| {
+                    format!(
+                        "対応していない画像形式です（{}。PNG / JPEG / WebP / GIF のみ対応）",
+                        other.extension().to_ascii_uppercase()
+                    )
+                });
+            }
+        }
+    }
+
+    for path in &image_paths {
+        if remaining == 0 {
+            error.get_or_insert_with(|| {
+                format!("画像は最大 {MAX_ATTACHED_IMAGES} 枚まで添付できます")
+            });
+            break;
+        }
+        match read_attached_image(next_id, path) {
+            Ok(att) => {
+                images.push(att);
+                next_id += 1;
+                remaining -= 1;
+            }
+            Err(err) => {
+                error.get_or_insert(err);
+            }
+        }
+    }
+
+    let text_to_insert = if explicit_text.is_empty()
+        || is_external_paths_mirror_text(&explicit_text, &all_external_paths)
+    {
+        None
+    } else {
+        Some(explicit_text)
+    };
+
+    ClipboardPasteExtraction {
+        has_image_content: true,
+        images,
+        error,
+        text_to_insert,
+        should_stop_propagation: true,
     }
 }
 
@@ -338,9 +564,16 @@ pub struct ChatUiState {
     pub prompt_selections: HashMap<String, HashMap<String, Vec<String>>>,
     pub prompt_other_inputs: HashMap<(String, String), Entity<CreoInput>>,
     pub codex_field_inputs: HashMap<(String, String), Entity<CreoInput>>,
-    pub attached_images: Vec<AttachedImage>,
+    pub codex_queue_edit_inputs: HashMap<(String, u32, String), Entity<CreoInput>>,
+    /// Tracks an in-flight Codex queue `update` RPC (`(lane, session) -> (request_id, item_id)`)
+    /// so the inline edit box stays open if the RPC fails and closes cleanly on success.
+    pub pending_codex_edit_close: HashMap<(String, u32), (String, String)>,
+    /// Per-`(lane, session)` composer image attachments so switching lanes/sessions never leaks
+    /// pending images into another conversation.
+    pub attached_images_by_session: HashMap<(String, u32), Vec<AttachedImage>>,
     pub next_image_id: u64,
-    pub attachment_error: Option<String>,
+    /// Per-`(lane, session)` attachment validation error banner.
+    pub attachment_errors_by_session: HashMap<(String, u32), String>,
     pub voice_phase: VoiceUiPhase,
     pub voice_error: Option<String>,
     pub new_pane_menu_open: bool,
@@ -362,9 +595,11 @@ impl Default for ChatUiState {
             prompt_selections: HashMap::new(),
             prompt_other_inputs: HashMap::new(),
             codex_field_inputs: HashMap::new(),
-            attached_images: Vec::new(),
+            codex_queue_edit_inputs: HashMap::new(),
+            pending_codex_edit_close: HashMap::new(),
+            attached_images_by_session: HashMap::new(),
             next_image_id: 1,
-            attachment_error: None,
+            attachment_errors_by_session: HashMap::new(),
             voice_phase: VoiceUiPhase::Idle,
             voice_error: None,
             new_pane_menu_open: false,
@@ -431,6 +666,124 @@ impl ChatUiState {
         self.codex_field_inputs
             .retain(|(rid, _), _| rid != request_id);
     }
+
+    pub fn prune_stale_codex_queue_edits(
+        &mut self,
+        lane: &str,
+        session_key: u32,
+        chat: &ChatState,
+    ) {
+        let session_id = (lane.to_string(), session_key);
+        if let Some((pending_req, item_id)) =
+            self.pending_codex_edit_close.get(&session_id).cloned()
+            && chat.codex_input_request.as_deref() != Some(pending_req.as_str())
+        {
+            self.pending_codex_edit_close.remove(&session_id);
+            if chat.codex_input_error.is_none() {
+                self.codex_queue_edit_inputs
+                    .remove(&(lane.to_string(), session_key, item_id));
+            }
+        }
+        let queue = chat.codex_queue.as_ref();
+        self.codex_queue_edit_inputs.retain(|(l, s, item_id), _| {
+            if l != lane || *s != session_key {
+                return true;
+            }
+            queue.is_some_and(|q| {
+                q.items
+                    .iter()
+                    .any(|item| item.id == *item_id && item.editable)
+            })
+        });
+    }
+
+    #[must_use]
+    pub fn attached_images_for(&self, lane: &str, session_key: u32) -> &[AttachedImage] {
+        self.attached_images_by_session
+            .get(&(lane.to_string(), session_key))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub fn take_attached_images_for(&mut self, lane: &str, session_key: u32) -> Vec<AttachedImage> {
+        self.attached_images_by_session
+            .remove(&(lane.to_string(), session_key))
+            .unwrap_or_default()
+    }
+
+    pub fn push_attached_image(
+        &mut self,
+        lane: &str,
+        session_key: u32,
+        mut img: AttachedImage,
+    ) -> Result<(), String> {
+        let key = (lane.to_string(), session_key);
+        let current_len = self
+            .attached_images_by_session
+            .get(&key)
+            .map_or(0, Vec::len);
+        if current_len >= MAX_ATTACHED_IMAGES {
+            return Err(format!(
+                "画像は最大 {MAX_ATTACHED_IMAGES} 枚まで添付できます"
+            ));
+        }
+        let id = self.next_image_id;
+        self.next_image_id += 1;
+        img.id = id;
+        self.attached_images_by_session
+            .entry(key)
+            .or_default()
+            .push(img);
+        Ok(())
+    }
+
+    pub fn remove_attached_image_for(&mut self, lane: &str, session_key: u32, id: u64) {
+        let key = (lane.to_string(), session_key);
+        let empty = if let Some(list) = self.attached_images_by_session.get_mut(&key) {
+            list.retain(|img| img.id != id);
+            list.is_empty()
+        } else {
+            true
+        };
+        if empty {
+            self.attached_images_by_session.remove(&key);
+            self.attachment_errors_by_session.remove(&key);
+        }
+    }
+
+    #[must_use]
+    pub fn attachment_error_for(&self, lane: &str, session_key: u32) -> Option<&str> {
+        self.attachment_errors_by_session
+            .get(&(lane.to_string(), session_key))
+            .map(String::as_str)
+    }
+
+    pub fn set_attachment_error(&mut self, lane: &str, session_key: u32, error: Option<String>) {
+        let key = (lane.to_string(), session_key);
+        match error {
+            Some(msg) => {
+                self.attachment_errors_by_session.insert(key, msg);
+            }
+            None => {
+                self.attachment_errors_by_session.remove(&key);
+            }
+        }
+    }
+}
+
+/// Pure guard validating whether a Codex queue item edit can be saved right now
+/// (shared between the `保存` button and `CreoInput::on_submit` Enter handler).
+#[must_use]
+fn can_save_codex_queue_edit(chat: &ChatState, thread_id: &str, item_id: &str) -> bool {
+    if chat.codex_input_request.is_some() {
+        return false;
+    }
+    chat.codex_queue.as_ref().is_some_and(|q| {
+        q.ready
+            && q.thread_id == thread_id
+            && q.items
+                .iter()
+                .any(|item| item.id == item_id && item.editable)
+    })
 }
 
 /// Render the full GPUI Agent Chat workspace for `(lane, session)`.
@@ -453,7 +806,7 @@ pub(crate) fn render_chat_view(
 
     let is_attached = shell.ui.sessions.conversation_sessions.contains_key(lane);
     let event_count = shell.ui.chat_event_counts.get(lane).copied().unwrap_or(0);
-    let image_capable = session_entry.is_none_or(|s| s.image_capable || s.chat_capable);
+    let image_capable = session_entry.is_none_or(|s| s.image_capable);
 
     let timeline_fp = ChatTimelineFingerprint::from_state(&chat);
     let scroll_decision = shell.chat_ui.scroll.sync_frame(
@@ -508,10 +861,24 @@ pub(crate) fn render_chat_view(
     let subagent_dock = render_subagent_dock(&chat, cx);
 
     // 6. Codex Interactions (unmatched requests) & CodexQueue
+    shell
+        .chat_ui
+        .prune_stale_codex_queue_edits(lane, session_key, &chat);
     let codex_dock = render_codex_dock(shell, lane, session_key, &chat, cx);
 
-    // 7. Composer (`CreoTextarea` + Image Attachments + Voice + Send/Stop)
-    let composer = render_composer(shell, lane, session_key, &chat, image_capable, cx);
+    // 6.5. Generic Pending Follow-up Queue Dock (shown immediately above the Composer)
+    let pending_followup_dock = render_pending_followup_dock(shell, lane, session_key, &chat, cx);
+
+    // 7. Composer (`CreoTextarea` + Image Attachments + Voice + Send/Steer/Queue/Stop)
+    let composer = render_composer(
+        shell,
+        lane,
+        session_key,
+        session_entry,
+        &chat,
+        image_capable,
+        cx,
+    );
 
     shell.chat_ui.text_cache.end_frame();
 
@@ -538,6 +905,9 @@ pub(crate) fn render_chat_view(
     }
     if let Some(cd) = codex_dock {
         root = root.child(cd);
+    }
+    if let Some(pf) = pending_followup_dock {
+        root = root.child(pf);
     }
     root.child(composer).into_any_element()
 }
@@ -1682,49 +2052,6 @@ fn render_timeline_items(
                         .size(CreoButtonSize::S)
                         .on_click(cx.listener(move |shell, _ev, window, cx| {
                             shell.recover_failed_submission(&lane_owned, session_key, window, cx);
-                        })),
-                )
-                .into_any_element(),
-        );
-    }
-
-    // Pending follow-up message chip (queued while streaming)
-    if let Some(pending) = chat.pending_followup.as_deref() {
-        let lane_owned = lane.to_string();
-        elements.push(
-            CreoSurface::new()
-                .elevation(SurfaceElevation::Card)
-                .padding(SurfacePadding::S)
-                .map_div(|d| {
-                    d.w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(logical_px(tokens::SPACING_S))
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(logical_px(tokens::SPACING_XS))
-                        .child(
-                            CreoPill::new("送信待ち")
-                                .variant(CreoPillVariant::Warning)
-                                .size(CreoPillSize::S),
-                        )
-                        .child(
-                            div()
-                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                                .text_color(to_rgba(theme.text_primary))
-                                .child(SharedString::from(head_line(pending, 100))),
-                        ),
-                )
-                .child(
-                    CreoButton::new("chat-edit-pending", "編集へ戻す")
-                        .variant(CreoButtonVariant::Ghost)
-                        .size(CreoButtonSize::S)
-                        .on_click(cx.listener(move |shell, _ev, window, cx| {
-                            shell.edit_pending_followup(&lane_owned, session_key, window, cx);
                         })),
                 )
                 .into_any_element(),
@@ -2886,17 +3213,42 @@ fn render_codex_dock(
     }
 
     if let Some(err) = chat.codex_input_error.as_deref() {
-        col = col.child(
-            CreoPill::new(SharedString::from(err.to_string()))
-                .variant(CreoPillVariant::Error)
-                .size(CreoPillSize::S),
-        );
+        let mut err_row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(logical_px(tokens::SPACING_S))
+            .child(
+                CreoPill::new(SharedString::from(err.to_string()))
+                    .variant(CreoPillVariant::Error)
+                    .size(CreoPillSize::S),
+            );
+        if chat.failed_codex_input.is_some() {
+            let lane_rec = lane.to_string();
+            err_row = err_row.child(
+                CreoButton::new("cx-recover-input", "入力欄に戻す")
+                    .variant(CreoButtonVariant::Secondary)
+                    .size(CreoButtonSize::S)
+                    .on_click(cx.listener(move |shell, _ev, window, cx| {
+                        shell.recover_failed_codex_input(&lane_rec, session_key, window, cx);
+                    })),
+            );
+        }
+        col = col.child(err_row);
     }
 
     if let Some(queue) = chat.codex_queue.as_ref()
         && (!queue.items.is_empty() || queue.error.is_some())
     {
-        col = col.child(render_codex_queue_bar(lane, session_key, queue, cx));
+        col = col.child(render_codex_queue_bar(
+            shell,
+            lane,
+            session_key,
+            chat,
+            queue,
+            cx,
+        ));
     }
 
     Some(col.into_any_element())
@@ -3385,26 +3737,70 @@ fn render_codex_interaction_card(
 }
 
 fn render_codex_queue_bar(
+    shell: &VpShell,
     lane: &str,
     session_key: u32,
+    chat: &ChatState,
     queue: &CodexQueueView,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let theme = cx.creo_theme();
+    let codex_busy = chat.codex_input_request.is_some();
+    let queue_disabled = codex_busy || !queue.ready;
+
+    let mut title_group = div()
+        .flex()
+        .items_center()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(
+            CreoPill::new(SharedString::from(format!(
+                "応答後に送信 · {}件",
+                queue.items.len()
+            )))
+            .variant(CreoPillVariant::Info)
+            .size(CreoPillSize::S),
+        );
+    if !queue.ready {
+        title_group = title_group.child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child("一覧を更新中…"),
+        );
+    }
+
+    let mut heading = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(title_group);
+
+    if queue.error.is_some() {
+        let lane_ref = lane.to_string();
+        let thread_ref = queue.thread_id.clone();
+        heading = heading.child(
+            CreoButton::new("cxq-refresh", "再取得")
+                .variant(CreoButtonVariant::Secondary)
+                .size(CreoButtonSize::S)
+                .disabled(codex_busy)
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    shell.send_codex_input(
+                        lane_ref.clone(),
+                        session_key,
+                        thread_ref.clone(),
+                        build_codex_queue_refresh_payload(),
+                        cx,
+                    );
+                })),
+        );
+    }
+
     let mut box_el = CreoSurface::new()
         .elevation(SurfaceElevation::Subtle)
         .padding(SurfacePadding::S)
         .map_div(|d| d.w_full().flex().flex_col().gap(logical_px(4.0)))
-        .child(
-            div().flex().items_center().justify_between().child(
-                CreoPill::new(SharedString::from(format!(
-                    "Codex 送信待ちキュー ({})",
-                    queue.items.len()
-                )))
-                .variant(CreoPillVariant::Info)
-                .size(CreoPillSize::S),
-            ),
-        );
+        .child(heading);
 
     if let Some(err) = queue.error.as_deref() {
         box_el = box_el.child(
@@ -3414,16 +3810,198 @@ fn render_codex_queue_bar(
         );
     }
 
-    for item in &queue.items {
+    let total = queue.items.len();
+    for (idx, item) in queue.items.iter().enumerate() {
+        let edit_key = (lane.to_string(), session_key, item.id.clone());
+        let editing_input = shell
+            .chat_ui
+            .codex_queue_edit_inputs
+            .get(&edit_key)
+            .cloned();
+
+        if let Some(edit_entity) = editing_input {
+            let draft_text = edit_entity.read(cx).text().to_string();
+            let can_save = !queue_disabled && !draft_text.trim().is_empty();
+            let lane_save = lane.to_string();
+            let thread_save = queue.thread_id.clone();
+            let id_save = item.id.clone();
+
+            let lane_cancel = lane.to_string();
+            let id_cancel = item.id.clone();
+
+            box_el = box_el.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(logical_px(tokens::SPACING_XS))
+                    .child(div().flex_1().min_w_0().child(edit_entity))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(logical_px(4.0))
+                            .child(
+                                CreoButton::new(
+                                    SharedString::from(format!("cxq-save-{}", item.id)),
+                                    "保存",
+                                )
+                                .variant(CreoButtonVariant::Primary)
+                                .size(CreoButtonSize::S)
+                                .disabled(!can_save)
+                                .on_click(cx.listener(
+                                    move |shell, _ev, _win, cx| {
+                                        shell.save_codex_queue_edit(
+                                            lane_save.clone(),
+                                            session_key,
+                                            thread_save.clone(),
+                                            id_save.clone(),
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .child(
+                                CreoButton::new(
+                                    SharedString::from(format!("cxq-cancel-{}", item.id)),
+                                    "キャンセル",
+                                )
+                                .variant(CreoButtonVariant::Ghost)
+                                .size(CreoButtonSize::S)
+                                .on_click(cx.listener(
+                                    move |shell, _ev, _win, cx| {
+                                        shell.cancel_codex_queue_edit(
+                                            &lane_cancel,
+                                            session_key,
+                                            &id_cancel,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+            continue;
+        }
+
         let lane_start = lane.to_string();
         let thread_start = queue.thread_id.clone();
         let id_start = item.id.clone();
+
+        let lane_edit = lane.to_string();
+        let thread_edit = queue.thread_id.clone();
+        let id_edit = item.id.clone();
+        let text_edit = item.text.clone();
+
+        let lane_up = lane.to_string();
+        let thread_up = queue.thread_id.clone();
+        let reorder_up = build_codex_queue_reorder_payload(&queue.items, idx, -1);
+
+        let lane_down = lane.to_string();
+        let thread_down = queue.thread_id.clone();
+        let reorder_down = build_codex_queue_reorder_payload(&queue.items, idx, 1);
 
         let lane_del = lane.to_string();
         let thread_del = queue.thread_id.clone();
         let id_del = item.id.clone();
 
-        let can_start = queue.ready && queue.turn_id.is_none();
+        let can_start = !queue_disabled && !chat.is_streaming && queue.turn_id.is_none();
+
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .gap(logical_px(4.0))
+            .child(
+                CreoButton::new(SharedString::from(format!("cxq-start-{}", item.id)), "開始")
+                    .variant(CreoButtonVariant::Secondary)
+                    .size(CreoButtonSize::S)
+                    .disabled(!can_start)
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell.request_chat_scroll_to_bottom();
+                        shell.send_codex_input(
+                            lane_start.clone(),
+                            session_key,
+                            thread_start.clone(),
+                            serde_json::json!({ "kind": "start", "id": id_start }),
+                            cx,
+                        );
+                    })),
+            )
+            .child(
+                CreoButton::new(SharedString::from(format!("cxq-edit-{}", item.id)), "編集")
+                    .variant(CreoButtonVariant::Ghost)
+                    .size(CreoButtonSize::S)
+                    .disabled(queue_disabled || !item.editable)
+                    .on_click(cx.listener(move |shell, _ev, window, cx| {
+                        shell.start_codex_queue_edit(
+                            lane_edit.clone(),
+                            session_key,
+                            thread_edit.clone(),
+                            id_edit.clone(),
+                            text_edit.clone(),
+                            window,
+                            cx,
+                        );
+                    })),
+            );
+
+        if total > 1 {
+            actions = actions
+                .child(
+                    CreoButton::new(SharedString::from(format!("cxq-up-{}", item.id)), "↑")
+                        .variant(CreoButtonVariant::Ghost)
+                        .size(CreoButtonSize::S)
+                        .disabled(queue_disabled || reorder_up.is_none())
+                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                            if let Some(payload) = reorder_up.clone() {
+                                shell.send_codex_input(
+                                    lane_up.clone(),
+                                    session_key,
+                                    thread_up.clone(),
+                                    payload,
+                                    cx,
+                                );
+                            }
+                        })),
+                )
+                .child(
+                    CreoButton::new(SharedString::from(format!("cxq-down-{}", item.id)), "↓")
+                        .variant(CreoButtonVariant::Ghost)
+                        .size(CreoButtonSize::S)
+                        .disabled(queue_disabled || reorder_down.is_none())
+                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                            if let Some(payload) = reorder_down.clone() {
+                                shell.send_codex_input(
+                                    lane_down.clone(),
+                                    session_key,
+                                    thread_down.clone(),
+                                    payload,
+                                    cx,
+                                );
+                            }
+                        })),
+                );
+        }
+
+        actions = actions.child(
+            CreoButton::new(
+                SharedString::from(format!("cxq-del-{}", item.id)),
+                "取り消す",
+            )
+            .variant(CreoButtonVariant::Ghost)
+            .size(CreoButtonSize::S)
+            .disabled(queue_disabled)
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                shell.send_codex_input(
+                    lane_del.clone(),
+                    session_key,
+                    thread_del.clone(),
+                    serde_json::json!({ "kind": "delete", "id": id_del }),
+                    cx,
+                );
+            })),
+        );
 
         box_el = box_el.child(
             div()
@@ -3440,63 +4018,157 @@ fn render_codex_queue_bar(
                         .text_color(to_rgba(theme.text_primary))
                         .child(SharedString::from(head_line(&item.text, 100))),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(logical_px(4.0))
-                        .child(
-                            CreoButton::new(
-                                SharedString::from(format!("cxq-start-{}", item.id)),
-                                "開始",
-                            )
-                            .variant(CreoButtonVariant::Secondary)
-                            .size(CreoButtonSize::S)
-                            .disabled(!can_start)
-                            .on_click(cx.listener(
-                                move |shell, _ev, _win, cx| {
-                                    shell.request_chat_scroll_to_bottom();
-                                    shell.send_codex_input(
-                                        lane_start.clone(),
-                                        session_key,
-                                        thread_start.clone(),
-                                        serde_json::json!({ "kind": "start", "id": id_start }),
-                                        cx,
-                                    );
-                                },
-                            )),
-                        )
-                        .child(
-                            CreoButton::new(
-                                SharedString::from(format!("cxq-del-{}", item.id)),
-                                "削除",
-                            )
-                            .variant(CreoButtonVariant::Ghost)
-                            .size(CreoButtonSize::S)
-                            .disabled(!queue.ready)
-                            .on_click(cx.listener(
-                                move |shell, _ev, _win, cx| {
-                                    shell.send_codex_input(
-                                        lane_del.clone(),
-                                        session_key,
-                                        thread_del.clone(),
-                                        serde_json::json!({ "kind": "delete", "id": id_del }),
-                                        cx,
-                                    );
-                                },
-                            )),
-                        ),
-                ),
+                .child(actions),
         );
     }
 
     box_el.into_any_element()
 }
 
+fn render_pending_followup_dock(
+    shell: &VpShell,
+    lane: &str,
+    session_key: u32,
+    chat: &ChatState,
+    cx: &mut Context<VpShell>,
+) -> Option<AnyElement> {
+    if chat.pending_followups.is_empty() {
+        return None;
+    }
+    let theme = cx.creo_theme();
+    let total = chat.pending_followups.len();
+    let composer_has_draft = !shell.chat_input.read(cx).text().trim().is_empty()
+        || !shell
+            .chat_ui
+            .attached_images_for(lane, session_key)
+            .is_empty();
+
+    let mut header_row = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(
+            CreoPill::new(SharedString::from(format!("応答後に送信 · {total}件")))
+                .variant(CreoPillVariant::Warning)
+                .size(CreoPillSize::S),
+        );
+    if composer_has_draft {
+        header_row = header_row.child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child("入力欄が空のとき「編集」で戻せます"),
+        );
+    }
+
+    let mut card = CreoSurface::new()
+        .elevation(SurfaceElevation::Subtle)
+        .padding(SurfacePadding::S)
+        .map_div(|d| d.w_full().flex().flex_col().gap(logical_px(4.0)))
+        .child(header_row);
+
+    for (idx, item) in chat.pending_followups.iter().enumerate() {
+        let item_id = item.id;
+        let lane_edit = lane.to_string();
+        let lane_up = lane.to_string();
+        let lane_down = lane.to_string();
+        let lane_del = lane.to_string();
+
+        let mut summary = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(logical_px(tokens::SPACING_XS))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(theme.text_primary))
+                    .child(SharedString::from(head_line(&item.text, 100))),
+            );
+
+        if !item.images.is_empty() {
+            summary = summary.child(
+                CreoPill::new(SharedString::from(format!("画像 {}枚", item.images.len())))
+                    .variant(CreoPillVariant::Info)
+                    .size(CreoPillSize::S),
+            );
+        }
+
+        let mut actions = div().flex().items_center().gap(logical_px(4.0)).child(
+            CreoButton::new(SharedString::from(format!("pf-edit-{item_id}")), "編集")
+                .variant(CreoButtonVariant::Ghost)
+                .size(CreoButtonSize::S)
+                .disabled(composer_has_draft)
+                .on_click(cx.listener(move |shell, _ev, window, cx| {
+                    shell.edit_pending_followup_item(&lane_edit, session_key, item_id, window, cx);
+                })),
+        );
+
+        if total > 1 {
+            actions = actions
+                .child(
+                    CreoButton::new(SharedString::from(format!("pf-up-{item_id}")), "↑")
+                        .variant(CreoButtonVariant::Ghost)
+                        .size(CreoButtonSize::S)
+                        .disabled(idx == 0)
+                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                            shell.move_pending_followup(&lane_up, session_key, item_id, -1, cx);
+                        })),
+                )
+                .child(
+                    CreoButton::new(SharedString::from(format!("pf-down-{item_id}")), "↓")
+                        .variant(CreoButtonVariant::Ghost)
+                        .size(CreoButtonSize::S)
+                        .disabled(idx + 1 >= total)
+                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                            shell.move_pending_followup(&lane_down, session_key, item_id, 1, cx);
+                        })),
+                );
+        }
+
+        actions = actions.child(
+            CreoButton::new(SharedString::from(format!("pf-del-{item_id}")), "取り消す")
+                .variant(CreoButtonVariant::Ghost)
+                .size(CreoButtonSize::S)
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    shell.remove_pending_followup(&lane_del, session_key, item_id, cx);
+                })),
+        );
+
+        card = card.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(summary)
+                .child(actions),
+        );
+    }
+
+    Some(
+        div()
+            .w_full()
+            .px(logical_px(tokens::SPACING_M))
+            .py(logical_px(tokens::SPACING_XS))
+            .border_t_1()
+            .border_color(to_rgba(theme.surface_border_subtle))
+            .child(card)
+            .into_any_element(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_composer(
     shell: &VpShell,
     lane: &str,
     session_key: u32,
+    session_entry: Option<&LaneSessionEntryWire>,
     chat: &ChatState,
     image_capable: bool,
     cx: &mut Context<VpShell>,
@@ -3507,7 +4179,18 @@ fn render_composer(
     let voice_phase = shell.chat_ui.voice_phase;
     let is_recording = voice_phase == VoiceUiPhase::Recording;
     let is_transcribing = voice_phase == VoiceUiPhase::Transcribing;
-    let send_disabled = is_composing || is_recording || is_transcribing || prompt_empty;
+    let base_disabled = is_composing || is_recording || is_transcribing || prompt_empty;
+
+    let agent = session_entry.map_or("", |e| e.agent.as_str());
+    let composer_mode = resolve_composer_mode(agent, chat);
+    let primary_blocked = matches!(
+        decide_composer_dispatch(agent, chat, SubmitIntent::Primary),
+        ComposerDispatch::Blocked
+    );
+    let queue_blocked = matches!(
+        decide_composer_dispatch(agent, chat, SubmitIntent::QueueAfterTurn),
+        ComposerDispatch::Blocked
+    );
 
     let mut wrapper = div()
         .w_full()
@@ -3520,15 +4203,17 @@ fn render_composer(
         .flex_col()
         .gap(logical_px(tokens::SPACING_XS));
 
-    // Attachment chips row
-    if !shell.chat_ui.attached_images.is_empty() {
+    // Attachment chips row (scoped to the active `(lane, session)`).
+    let session_images = shell.chat_ui.attached_images_for(lane, session_key);
+    if !session_images.is_empty() {
         let mut chips = div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap(logical_px(tokens::SPACING_XS));
-        for img in &shell.chat_ui.attached_images {
+        for img in session_images {
             let img_id = img.id;
+            let lane_rm = lane.to_string();
             chips = chips.child(
                 div()
                     .flex()
@@ -3560,7 +4245,7 @@ fn render_composer(
                             .variant(CreoButtonVariant::Ghost)
                             .size(CreoButtonSize::S)
                             .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                                shell.remove_attached_image(img_id, cx);
+                                shell.remove_attached_image(&lane_rm, session_key, img_id, cx);
                             })),
                     ),
             );
@@ -3568,7 +4253,7 @@ fn render_composer(
         wrapper = wrapper.child(chips);
     }
 
-    if let Some(err) = shell.chat_ui.attachment_error.as_deref() {
+    if let Some(err) = shell.chat_ui.attachment_error_for(lane, session_key) {
         wrapper = wrapper.child(
             CreoPill::new(SharedString::from(err.to_string()))
                 .variant(CreoPillVariant::Error)
@@ -3623,14 +4308,15 @@ fn render_composer(
                 .text_color(to_rgba(theme.text_primary))
                 .child("画像"),
         );
+    let lane_pick = lane.to_string();
     if attach_disabled {
         attach_btn = attach_btn.opacity(0.5);
     } else {
         attach_btn = attach_btn
             .cursor_pointer()
             .hover(move |s| s.bg(attach_hover))
-            .on_click(cx.listener(|shell, _ev, _win, cx| {
-                shell.pick_chat_images(cx);
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                shell.pick_chat_images(lane_pick.clone(), session_key, cx);
             }));
     }
 
@@ -3703,51 +4389,167 @@ fn render_composer(
         .child(attach_btn)
         .child(voice_btn);
 
-    if chat.is_streaming {
-        action_col = action_col
-            .child(
-                CreoButton::new("chat-stop-stream", "停止")
-                    .variant(CreoButtonVariant::Danger)
-                    .size(CreoButtonSize::S)
-                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                        shell.interrupt_chat(lane_stop.clone(), session_key, cx);
-                    })),
-            )
-            .child(
-                CreoButton::new("chat-send-followup", "追撃")
+    match composer_mode {
+        ComposerMode::Idle => {
+            action_col = action_col.child(
+                CreoButton::new("ws-chat-send", "送信")
                     .variant(CreoButtonVariant::Primary)
                     .size(CreoButtonSize::S)
-                    .disabled(send_disabled)
+                    .disabled(base_disabled || primary_blocked)
                     .on_click(cx.listener(|shell, _ev, window, cx| {
                         if !shell.chat_input.read(cx).can_submit() {
                             return;
                         }
                         let text = shell.chat_input.read(cx).text().to_string();
-                        shell.submit_chat_prompt(text, window, cx);
+                        shell.submit_chat_prompt_with_intent(
+                            text,
+                            SubmitIntent::Primary,
+                            window,
+                            cx,
+                        );
                     })),
             );
-    } else {
-        action_col = action_col.child(
-            CreoButton::new("ws-chat-send", "送信")
-                .variant(CreoButtonVariant::Primary)
-                .size(CreoButtonSize::S)
-                .disabled(send_disabled)
-                .on_click(cx.listener(|shell, _ev, window, cx| {
-                    if !shell.chat_input.read(cx).can_submit() {
-                        return;
-                    }
-                    let text = shell.chat_input.read(cx).text().to_string();
-                    shell.submit_chat_prompt(text, window, cx);
-                })),
-        );
+        }
+        ComposerMode::SteerStreaming | ComposerMode::CodexStreaming => {
+            action_col = action_col
+                .child(
+                    CreoButton::new("chat-stop-stream", "停止")
+                        .variant(CreoButtonVariant::Danger)
+                        .size(CreoButtonSize::S)
+                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                            shell.interrupt_chat(lane_stop.clone(), session_key, cx);
+                        })),
+                )
+                .child(
+                    CreoButton::new("chat-queue-after-turn", "応答後に送信")
+                        .variant(CreoButtonVariant::Secondary)
+                        .size(CreoButtonSize::S)
+                        .disabled(base_disabled || queue_blocked)
+                        .on_click(cx.listener(|shell, _ev, window, cx| {
+                            if !shell.chat_input.read(cx).can_submit() {
+                                return;
+                            }
+                            let text = shell.chat_input.read(cx).text().to_string();
+                            shell.submit_chat_prompt_with_intent(
+                                text,
+                                SubmitIntent::QueueAfterTurn,
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    CreoButton::new("chat-send-now", "今すぐ送信")
+                        .variant(CreoButtonVariant::Primary)
+                        .size(CreoButtonSize::S)
+                        .disabled(base_disabled || primary_blocked)
+                        .on_click(cx.listener(|shell, _ev, window, cx| {
+                            if !shell.chat_input.read(cx).can_submit() {
+                                return;
+                            }
+                            let text = shell.chat_input.read(cx).text().to_string();
+                            shell.submit_chat_prompt_with_intent(
+                                text,
+                                SubmitIntent::Primary,
+                                window,
+                                cx,
+                            );
+                        })),
+                );
+        }
+        ComposerMode::QueueOnlyStreaming => {
+            action_col = action_col
+                .child(
+                    CreoButton::new("chat-stop-stream", "停止")
+                        .variant(CreoButtonVariant::Danger)
+                        .size(CreoButtonSize::S)
+                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                            shell.interrupt_chat(lane_stop.clone(), session_key, cx);
+                        })),
+                )
+                .child(
+                    CreoButton::new("chat-queue-after-turn", "応答後に送信")
+                        .variant(CreoButtonVariant::Primary)
+                        .size(CreoButtonSize::S)
+                        .disabled(base_disabled || queue_blocked)
+                        .on_click(cx.listener(|shell, _ev, window, cx| {
+                            if !shell.chat_input.read(cx).can_submit() {
+                                return;
+                            }
+                            let text = shell.chat_input.read(cx).text().to_string();
+                            shell.submit_chat_prompt_with_intent(
+                                text,
+                                SubmitIntent::QueueAfterTurn,
+                                window,
+                                cx,
+                            );
+                        })),
+                );
+        }
     }
+
+    let lane_paste_action = lane.to_string();
+    let lane_paste_key = lane.to_string();
+    // GPUI 0.3.0 dispatches bound actions (`cmd-v` / `ctrl-v` -> `CreoTextarea::Paste`) BEFORE
+    // `capture_key_down`, so we intercept `TextareaPaste` in the action Capture phase here while
+    // keeping `capture_key_down` for unbound `Shift+Insert` paste and `Alt+Enter` queue submit.
+    let input_wrapper = div()
+        .flex_1()
+        .min_w_0()
+        .capture_action::<TextareaPaste>(cx.listener(
+            move |shell, _action: &TextareaPaste, window, cx| {
+                if shell.chat_input.read(cx).is_composing() {
+                    return;
+                }
+                if shell.handle_composer_paste(
+                    &lane_paste_action,
+                    session_key,
+                    image_capable,
+                    window,
+                    cx,
+                ) {
+                    cx.stop_propagation();
+                }
+            },
+        ))
+        .capture_key_down(cx.listener(move |shell, ev: &KeyDownEvent, window, cx| {
+            if shell.chat_input.read(cx).is_composing() {
+                return;
+            }
+            if is_paste_keystroke(&ev.keystroke, cfg!(target_os = "macos")) {
+                if shell.handle_composer_paste(
+                    &lane_paste_key,
+                    session_key,
+                    image_capable,
+                    window,
+                    cx,
+                ) {
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            if is_queue_submit_keystroke(&ev.keystroke)
+                && shell.chat_ui.voice_phase == VoiceUiPhase::Idle
+                && shell.chat_input.read(cx).can_submit()
+            {
+                cx.stop_propagation();
+                let text = shell.chat_input.read(cx).text().to_string();
+                shell.submit_chat_prompt_with_intent(
+                    text,
+                    SubmitIntent::QueueAfterTurn,
+                    window,
+                    cx,
+                );
+            }
+        }))
+        .child(shell.chat_input.clone());
 
     let input_row = div()
         .w_full()
         .flex()
         .items_end()
         .gap(logical_px(tokens::SPACING_S))
-        .child(div().flex_1().min_w_0().child(shell.chat_input.clone()))
+        .child(input_wrapper)
         .child(action_col);
 
     wrapper.child(input_row).into_any_element()
@@ -3772,162 +4574,217 @@ impl VpShell {
         Some((lane, session))
     }
 
+    pub(crate) fn session_agent(&self, lane: &str, session: u32) -> String {
+        self.ui
+            .sidebar_state
+            .lanes_by_repo
+            .values()
+            .flatten()
+            .find(|l| l.address.key() == lane)
+            .and_then(|l| l.sessions.as_ref())
+            .and_then(|reg| reg.sessions.iter().find(|s| s.key == session))
+            .map(|s| s.agent.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn handle_composer_paste(
+        &mut self,
+        lane: &str,
+        session: u32,
+        image_capable: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        let existing_count = self.chat_ui.attached_images_for(lane, session).len();
+        let extraction = extract_clipboard_paste(
+            &item,
+            self.chat_ui.next_image_id,
+            existing_count,
+            image_capable,
+        );
+        if !extraction.should_stop_propagation {
+            return false;
+        }
+        let mut final_error = extraction.error;
+        for img in extraction.images {
+            if let Err(err) = self.chat_ui.push_attached_image(lane, session, img) {
+                final_error.get_or_insert(err);
+                break;
+            }
+        }
+        self.chat_ui
+            .set_attachment_error(lane, session, final_error);
+        if let Some(text) = extraction.text_to_insert {
+            self.chat_input.update(cx, |textarea, cx| {
+                textarea.replace_text_in_range(None, &text, window, cx);
+            });
+        }
+        cx.notify();
+        true
+    }
+
     pub(crate) fn submit_chat_prompt_with_attachments(
         &mut self,
         prompt: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.submit_chat_prompt_with_intent(prompt, SubmitIntent::Primary, window, cx);
+    }
+
+    pub(crate) fn submit_chat_prompt_with_intent(
+        &mut self,
+        prompt: String,
+        intent: SubmitIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((lane, session)) = self.active_lane_and_session() else {
+            return;
+        };
         let trimmed = prompt.trim().to_string();
         if trimmed.is_empty() {
-            if !self.chat_ui.attached_images.is_empty() {
-                self.chat_ui.attachment_error =
-                    Some("画像とあわせてメッセージを入力してください".to_string());
+            if !self.chat_ui.attached_images_for(&lane, session).is_empty() {
+                self.chat_ui.set_attachment_error(
+                    &lane,
+                    session,
+                    Some("画像とあわせてメッセージを入力してください".to_string()),
+                );
                 cx.notify();
             }
             return;
         }
-        let Some((lane, session)) = self.active_lane_and_session() else {
-            return;
+
+        let agent = self.session_agent(&lane, session);
+        let (dispatch, has_failed_submission) = {
+            let chat_snapshot = self
+                .ui
+                .chat_models
+                .get(&lane)
+                .and_then(|m| m.get(&session))
+                .cloned()
+                .unwrap_or_default();
+            let dispatch = decide_composer_dispatch(&agent, &chat_snapshot, intent);
+            let failed = chat_snapshot
+                .submission
+                .as_ref()
+                .is_some_and(|s| s.status == super::model::SubmissionStatus::Failed);
+            (dispatch, failed)
         };
 
-        let images_json: Vec<serde_json::Value> = self
-            .chat_ui
-            .attached_images
+        if matches!(dispatch, ComposerDispatch::Blocked) {
+            return;
+        }
+
+        let attached_images = self.chat_ui.take_attached_images_for(&lane, session);
+        let images_json: Vec<serde_json::Value> = attached_images
             .iter()
             .map(AttachedImage::to_wire_json)
             .collect();
 
-        // Check if this session is actively streaming or still waiting on an in-flight submit_result.
-        let (is_in_flight, has_failed_submission, codex_thread_turn) = self
-            .ui
-            .chat_models
-            .get(&lane)
-            .and_then(|m| m.get(&session))
-            .map(|st| {
-                let sending = st
-                    .submission
-                    .as_ref()
-                    .is_some_and(|s| s.status == super::model::SubmissionStatus::Sending);
-                let failed = st
-                    .submission
-                    .as_ref()
-                    .is_some_and(|s| s.status == super::model::SubmissionStatus::Failed);
-                let q = st
-                    .codex_queue
-                    .as_ref()
-                    .filter(|q| q.ready && !q.thread_id.is_empty())
-                    .map(|q| (q.thread_id.clone(), q.turn_id.clone()));
-                (st.is_streaming || sending, failed, q)
-            })
-            .unwrap_or((false, false, None));
-
-        // Do not silently drop attached images while a non-Codex turn is in-flight.
-        if is_in_flight && codex_thread_turn.is_none() && !images_json.is_empty() {
-            self.chat_ui.attachment_error =
-                Some("応答完了後に画像付きメッセージを送信してください".to_string());
-            cx.notify();
-            return;
-        }
-
         self.chat_input.update(cx, |input, cx| {
             input.set_text("", window, cx);
         });
-        self.chat_ui.attached_images.clear();
-        self.chat_ui.attachment_error = None;
-        self.request_chat_scroll_to_bottom();
+        self.chat_ui.set_attachment_error(&lane, session, None);
 
-        if is_in_flight {
-            // For Codex with active native queue, steer or add directly to the queue.
-            if let Some((thread_id, turn_id)) = codex_thread_turn {
+        match dispatch {
+            ComposerDispatch::Blocked => unreachable!("returned early above"),
+            ComposerDispatch::EnqueueFollowup => {
+                let st = self
+                    .ui
+                    .chat_models
+                    .entry(lane)
+                    .or_default()
+                    .entry(session)
+                    .or_default();
+                st.enqueue_followup(trimmed, attached_images);
+                cx.notify();
+            }
+            ComposerDispatch::CodexSteer { thread_id, turn_id } => {
+                self.request_chat_scroll_to_bottom();
                 let client_id = self.next_chat_request_id("codex-in");
-                let action = match turn_id {
-                    Some(tid) => serde_json::json!({
-                        "kind": "steer",
-                        "text": trimmed,
-                        "images": images_json,
-                        "client_id": client_id,
-                        "turn_id": tid,
-                    }),
-                    None => serde_json::json!({
-                        "kind": "add",
-                        "text": trimmed,
-                        "images": images_json,
-                        "client_id": client_id,
-                    }),
-                };
-                self.send_codex_input(lane, session, thread_id, action, cx);
-                return;
+                let action =
+                    build_codex_queue_steer_payload(&trimmed, &turn_id, &client_id, images_json);
+                self.send_codex_input_with_draft(
+                    lane,
+                    session,
+                    thread_id,
+                    action,
+                    Some((trimmed, attached_images)),
+                    cx,
+                );
             }
-            // Otherwise queue as a follow-up prompt that flushes automatically when the turn completes.
-            let st = self
-                .ui
-                .chat_models
-                .entry(lane)
-                .or_default()
-                .entry(session)
-                .or_default();
-            if let Some(existing) = st.pending_followup.as_mut() {
-                existing.push('\n');
-                existing.push_str(&trimmed);
-            } else {
-                st.pending_followup = Some(trimmed);
+            ComposerDispatch::CodexQueueAdd { thread_id } => {
+                let client_id = self.next_chat_request_id("codex-in");
+                let action = build_codex_queue_add_payload(&trimmed, &client_id, images_json);
+                self.send_codex_input_with_draft(
+                    lane,
+                    session,
+                    thread_id,
+                    action,
+                    Some((trimmed, attached_images)),
+                    cx,
+                );
             }
-            cx.notify();
-            return;
+            ComposerDispatch::SubmitNow => {
+                self.request_chat_scroll_to_bottom();
+                if has_failed_submission
+                    && let Some(st) = self
+                        .ui
+                        .chat_models
+                        .get_mut(&lane)
+                        .and_then(|m| m.get_mut(&session))
+                {
+                    st.submission = None;
+                }
+                let request_id = self.next_chat_request_id("gpui-req");
+                crate::app::dispatch_window_event(
+                    crate::events::AppEvent::ConversationSubmit {
+                        request_id,
+                        lane,
+                        prompt: trimmed,
+                        session: Some(session),
+                        images: images_json,
+                    },
+                    &mut self.ui,
+                    &self.runtime,
+                );
+                cx.notify();
+            }
         }
-
-        if has_failed_submission
-            && let Some(st) = self
-                .ui
-                .chat_models
-                .get_mut(&lane)
-                .and_then(|m| m.get_mut(&session))
-        {
-            st.submission = None;
-        }
-
-        let request_id = self.next_chat_request_id("gpui-req");
-        crate::app::dispatch_window_event(
-            crate::events::AppEvent::ConversationSubmit {
-                request_id,
-                lane,
-                prompt: trimmed,
-                session: Some(session),
-                images: images_json,
-            },
-            &mut self.ui,
-            &self.runtime,
-        );
-        cx.notify();
     }
 
     pub(crate) fn flush_pending_followups(&mut self) {
-        let mut ready_to_send: Vec<(String, u32, String)> = Vec::new();
+        let mut ready_to_send: Vec<(String, u32, PendingFollowup)> = Vec::new();
         for (lane, sessions) in &mut self.ui.chat_models {
             for (&session, state) in sessions.iter_mut() {
-                if !state.is_streaming
-                    && state.submission.is_none()
-                    && let Some(followup) = state.pending_followup.take()
-                {
+                if let Some(followup) = state.take_ready_followup() {
                     ready_to_send.push((lane.clone(), session, followup));
                 }
             }
         }
         let active = self.active_lane_and_session();
         let mut flushed_active = false;
-        for (lane, session, prompt) in ready_to_send {
+        for (lane, session, followup) in ready_to_send {
             if should_scroll_after_followup_flush(active.as_ref(), &lane, session) {
                 flushed_active = true;
             }
+            let images: Vec<serde_json::Value> = followup
+                .images
+                .iter()
+                .map(AttachedImage::to_wire_json)
+                .collect();
             let request_id = self.next_chat_request_id("gpui-followup");
             crate::app::dispatch_window_event(
                 crate::events::AppEvent::ConversationSubmit {
                     request_id,
                     lane,
-                    prompt,
+                    prompt: followup.text,
                     session: Some(session),
-                    images: Vec::new(),
+                    images,
                 },
                 &mut self.ui,
                 &self.runtime,
@@ -3958,9 +4815,8 @@ impl VpShell {
         cx.notify();
     }
 
-    pub(crate) fn pick_chat_images(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn pick_chat_images(&mut self, lane: String, session: u32, cx: &mut Context<Self>) {
         let (tx, rx) = async_channel::bounded::<Vec<Result<AttachedImage, String>>>(1);
-        let start_id = self.chat_ui.next_image_id;
         self.runtime.rt_handle.spawn_blocking(move || {
             let picked = rfd::FileDialog::new()
                 .set_title("添付する画像を選択（PNG / JPEG / WebP / GIF、各 5MB まで）")
@@ -3971,16 +4827,15 @@ impl VpShell {
                 return;
             };
             let mut results = Vec::with_capacity(paths.len());
-            for (idx, path) in paths.into_iter().enumerate() {
-                let id = start_id + idx as u64;
-                results.push(super::model::read_attached_image(id, &path));
+            for path in paths {
+                results.push(super::model::read_attached_image(0, &path));
             }
             let _ = tx.send_blocking(results);
         });
         cx.spawn(async move |this, cx| {
             if let Ok(results) = rx.recv().await {
                 let _ = this.update(cx, |shell, cx| {
-                    shell.apply_picked_images(results, cx);
+                    shell.apply_picked_images(&lane, session, results, cx);
                 });
             }
         })
@@ -3989,32 +4844,40 @@ impl VpShell {
 
     fn apply_picked_images(
         &mut self,
+        lane: &str,
+        session: u32,
         results: Vec<Result<AttachedImage, String>>,
         cx: &mut Context<Self>,
     ) {
         if results.is_empty() {
             return;
         }
-        self.chat_ui.attachment_error = None;
+        let mut last_error: Option<String> = None;
         for res in results {
             match res {
                 Ok(img) => {
-                    self.chat_ui.next_image_id = self.chat_ui.next_image_id.max(img.id + 1);
-                    self.chat_ui.attached_images.push(img);
+                    if let Err(err) = self.chat_ui.push_attached_image(lane, session, img) {
+                        last_error = Some(err);
+                        break;
+                    }
                 }
                 Err(err) => {
-                    self.chat_ui.attachment_error = Some(err);
+                    last_error = Some(err);
                 }
             }
         }
+        self.chat_ui.set_attachment_error(lane, session, last_error);
         cx.notify();
     }
 
-    pub(crate) fn remove_attached_image(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.chat_ui.attached_images.retain(|img| img.id != id);
-        if self.chat_ui.attached_images.is_empty() {
-            self.chat_ui.attachment_error = None;
-        }
+    pub(crate) fn remove_attached_image(
+        &mut self,
+        lane: &str,
+        session: u32,
+        id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.chat_ui.remove_attached_image_for(lane, session, id);
         cx.notify();
     }
 
@@ -4246,6 +5109,27 @@ impl VpShell {
         action: serde_json::Value,
         cx: &mut Context<Self>,
     ) {
+        let _ = self.send_codex_input_with_draft(lane, session, thread_id, action, None, cx);
+    }
+
+    pub(crate) fn send_codex_input_with_draft(
+        &mut self,
+        lane: String,
+        session: u32,
+        thread_id: String,
+        action: serde_json::Value,
+        draft: Option<(String, Vec<AttachedImage>)>,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let is_busy = self
+            .ui
+            .chat_models
+            .get(&lane)
+            .and_then(|m| m.get(&session))
+            .is_some_and(|st| st.codex_input_request.is_some());
+        if is_busy {
+            return None;
+        }
         let request_id = self.next_chat_request_id("codex-q");
         if let Some(st) = self
             .ui
@@ -4255,19 +5139,24 @@ impl VpShell {
         {
             st.codex_input_request = Some(request_id.clone());
             st.codex_input_error = None;
+            st.failed_codex_input = None;
+            if let Some((text, images)) = draft {
+                st.begin_codex_input_draft(request_id.clone(), text, images);
+            }
         }
         crate::app::dispatch_window_event(
             crate::events::AppEvent::ConversationCodexInput {
                 lane,
                 session,
                 thread_id,
-                request_id,
+                request_id: request_id.clone(),
                 action,
             },
             &mut self.ui,
             &self.runtime,
         );
         cx.notify();
+        Some(request_id)
     }
 
     pub(crate) fn set_conversation_settings(
@@ -4431,40 +5320,218 @@ impl VpShell {
             textarea.set_text(failed.text, window, cx);
         });
         for img in failed.images {
-            let id = self.chat_ui.next_image_id;
-            self.chat_ui.next_image_id += 1;
+            let preview_id = self.chat_ui.next_image_id;
             let bytes = img.data.len() * 3 / 4;
-            self.chat_ui.attached_images.push(AttachedImage {
-                id,
-                filename: format!("image-{id}"),
-                media_type: img.media_type,
-                data_base64: img.data,
-                bytes,
-            });
+            let _ = self.chat_ui.push_attached_image(
+                lane,
+                session,
+                AttachedImage {
+                    id: preview_id,
+                    filename: format!("image-{preview_id}"),
+                    media_type: img.media_type,
+                    data_base64: img.data,
+                    bytes,
+                },
+            );
         }
         cx.notify();
     }
 
-    pub(crate) fn edit_pending_followup(
+    pub(crate) fn edit_pending_followup_item(
         &mut self,
         lane: &str,
         session: u32,
-        window: &Window,
+        followup_id: u64,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(text) = self
+        let composer_has_draft = !self.chat_input.read(cx).text().trim().is_empty()
+            || !self.chat_ui.attached_images_for(lane, session).is_empty();
+        if composer_has_draft {
+            return;
+        }
+        let Some(item) = self
             .ui
             .chat_models
             .get_mut(lane)
             .and_then(|m| m.get_mut(&session))
-            .and_then(|st| st.pending_followup.take())
+            .and_then(|st| st.remove_followup(followup_id))
         else {
             return;
         };
         self.chat_input.update(cx, |textarea, cx| {
-            textarea.set_text(text, window, cx);
+            textarea.set_text(item.text, window, cx);
         });
+        for img in item.images {
+            let _ = self.chat_ui.push_attached_image(lane, session, img);
+        }
+        self.chat_ui.set_attachment_error(lane, session, None);
+        let focus_handle = self.chat_input.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
         cx.notify();
+    }
+
+    pub(crate) fn move_pending_followup(
+        &mut self,
+        lane: &str,
+        session: u32,
+        followup_id: u64,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(st) = self
+            .ui
+            .chat_models
+            .get_mut(lane)
+            .and_then(|m| m.get_mut(&session))
+            && st.move_followup(followup_id, delta)
+        {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn remove_pending_followup(
+        &mut self,
+        lane: &str,
+        session: u32,
+        followup_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(st) = self
+            .ui
+            .chat_models
+            .get_mut(lane)
+            .and_then(|m| m.get_mut(&session))
+            && st.remove_followup(followup_id).is_some()
+        {
+            cx.notify();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_codex_queue_edit(
+        &mut self,
+        lane: String,
+        session: u32,
+        thread_id: String,
+        item_id: String,
+        initial_text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (lane.clone(), session, item_id.clone());
+        let weak = cx.weak_entity();
+        let lane_submit = lane;
+        let thread_submit = thread_id;
+        let id_submit = item_id;
+        let entity = cx.new(|cx| {
+            CreoInput::new("待機入力を編集…", cx)
+                .with_text(initial_text)
+                .on_submit(move |_text, window, cx| {
+                    let weak = weak.clone();
+                    let lane = lane_submit.clone();
+                    let thread_id = thread_submit.clone();
+                    let item_id = id_submit.clone();
+                    window.defer(cx, move |_window, cx| {
+                        let _ = weak.update(cx, |shell, cx| {
+                            shell.save_codex_queue_edit(lane, session, thread_id, item_id, cx);
+                        });
+                    });
+                })
+        });
+        cx.observe(&entity, |_shell, _input, cx| {
+            cx.notify();
+        })
+        .detach();
+        let focus_handle = entity.read(cx).focus_handle(cx);
+        self.chat_ui.codex_queue_edit_inputs.insert(key, entity);
+        window.focus(&focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn recover_failed_codex_input(
+        &mut self,
+        lane: &str,
+        session: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(failed) = self
+            .ui
+            .chat_models
+            .get_mut(lane)
+            .and_then(|m| m.get_mut(&session))
+            .and_then(|st| st.take_failed_codex_input())
+        else {
+            return;
+        };
+        self.chat_input.update(cx, |textarea, cx| {
+            textarea.set_text(failed.text, window, cx);
+        });
+        for img in failed.images {
+            let _ = self.chat_ui.push_attached_image(lane, session, img);
+        }
+        self.chat_ui.set_attachment_error(lane, session, None);
+        let focus_handle = self.chat_input.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn save_codex_queue_edit(
+        &mut self,
+        lane: String,
+        session: u32,
+        thread_id: String,
+        item_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let can_save = self
+            .ui
+            .chat_models
+            .get(&lane)
+            .and_then(|m| m.get(&session))
+            .is_some_and(|st| can_save_codex_queue_edit(st, &thread_id, &item_id));
+        if !can_save {
+            return;
+        }
+        let key = (lane.clone(), session, item_id.clone());
+        let Some(entity) = self.chat_ui.codex_queue_edit_inputs.get(&key).cloned() else {
+            return;
+        };
+        let text = entity.read(cx).text().to_string();
+        let Some(payload) = build_codex_queue_update_payload(&item_id, &text) else {
+            return;
+        };
+        if let Some(req_id) =
+            self.send_codex_input_with_draft(lane.clone(), session, thread_id, payload, None, cx)
+        {
+            self.chat_ui
+                .pending_codex_edit_close
+                .insert((lane, session), (req_id, item_id));
+        }
+    }
+
+    pub(crate) fn cancel_codex_queue_edit(
+        &mut self,
+        lane: &str,
+        session: u32,
+        item_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (lane.to_string(), session, item_id.to_string());
+        if self
+            .chat_ui
+            .pending_codex_edit_close
+            .get(&(lane.to_string(), session))
+            .is_some_and(|(_, id)| id == item_id)
+        {
+            self.chat_ui
+                .pending_codex_edit_close
+                .remove(&(lane.to_string(), session));
+        }
+        if self.chat_ui.codex_queue_edit_inputs.remove(&key).is_some() {
+            cx.notify();
+        }
     }
 
     pub(crate) fn open_external_url(&self, url: String) {
@@ -4493,10 +5560,83 @@ mod tests {
         let st = ChatUiState::default();
         assert!(st.plan_expanded);
         assert!(!st.engine_bar_expanded);
-        assert!(st.attached_images.is_empty());
+        assert!(st.attached_images_by_session.is_empty());
+        assert!(st.attachment_errors_by_session.is_empty());
         assert!(!st.new_pane_menu_open);
         assert!(st.scroll.pinned_to_bottom);
         assert!(st.scroll.active_scroll_target.is_none());
+    }
+
+    #[test]
+    fn chat_ui_state_isolates_attachments_and_errors_per_lane_and_session() {
+        let mut st = ChatUiState::default();
+        let make_img = |name: &str| AttachedImage {
+            id: 0,
+            filename: name.into(),
+            media_type: "image/png".into(),
+            data_base64: "AAAA".into(),
+            bytes: 3,
+        };
+
+        st.push_attached_image("lane-a", 1, make_img("a.png"))
+            .unwrap();
+        st.set_attachment_error("lane-a", 1, Some("err-a".into()));
+
+        assert_eq!(st.attached_images_for("lane-a", 1).len(), 1);
+        assert_eq!(st.attachment_error_for("lane-a", 1), Some("err-a"));
+        assert!(st.attached_images_for("lane-b", 1).is_empty());
+        assert!(st.attachment_error_for("lane-b", 1).is_none());
+        assert!(st.attached_images_for("lane-a", 2).is_empty());
+
+        // Pushing another image allocates a strictly distinct ID even if input id was 0.
+        st.push_attached_image("lane-b", 1, make_img("b.png"))
+            .unwrap();
+        assert_ne!(
+            st.attached_images_for("lane-a", 1)[0].id,
+            st.attached_images_for("lane-b", 1)[0].id
+        );
+
+        let id_a = st.attached_images_for("lane-a", 1)[0].id;
+        st.remove_attached_image_for("lane-a", 1, id_a);
+        assert!(st.attached_images_for("lane-a", 1).is_empty());
+        assert!(st.attachment_error_for("lane-a", 1).is_none());
+        assert_eq!(st.attached_images_for("lane-b", 1).len(), 1);
+    }
+
+    #[test]
+    fn can_save_codex_queue_edit_enforces_ready_busy_thread_and_editable_guards() {
+        let mut chat = ChatState::new();
+        chat.codex_queue = Some(CodexQueueView {
+            thread_id: "th-1".into(),
+            turn_id: Some("turn-1".into()),
+            ready: true,
+            items: vec![
+                super::super::model::CodexQueuedInput {
+                    id: "q1".into(),
+                    client_id: "c1".into(),
+                    text: "edit me".into(),
+                    editable: true,
+                },
+                super::super::model::CodexQueuedInput {
+                    id: "q2".into(),
+                    client_id: "c2".into(),
+                    text: "readonly".into(),
+                    editable: false,
+                },
+            ],
+            error: None,
+        });
+
+        assert!(can_save_codex_queue_edit(&chat, "th-1", "q1"));
+        assert!(!can_save_codex_queue_edit(&chat, "th-1", "q2"));
+        assert!(!can_save_codex_queue_edit(&chat, "th-other", "q1"));
+
+        chat.codex_input_request = Some("codex-q-1".into());
+        assert!(!can_save_codex_queue_edit(&chat, "th-1", "q1"));
+        chat.codex_input_request = None;
+
+        chat.codex_queue.as_mut().unwrap().ready = false;
+        assert!(!can_save_codex_queue_edit(&chat, "th-1", "q1"));
     }
 
     fn make_fp(content_rev: u64, item_count: usize, is_streaming: bool) -> ChatTimelineFingerprint {
@@ -4504,6 +5644,7 @@ mod tests {
             content_rev,
             item_count,
             is_streaming,
+            pending_followup_count: 0,
             pending_followup_len: 0,
         }
     }
@@ -4985,8 +6126,195 @@ mod tests {
         let fp_codex = ChatTimelineFingerprint::from_state(&st);
         assert_ne!(fp_sub2, fp_codex);
 
-        st.pending_followup = Some("next".to_string());
+        st.enqueue_followup("next".to_string(), Vec::new());
         let fp_followup = ChatTimelineFingerprint::from_state(&st);
         assert_ne!(fp_codex, fp_followup);
+    }
+
+    #[test]
+    fn paste_keystroke_matches_platform_shortcuts_and_rejects_non_paste() {
+        let cmd_v = Keystroke::parse("cmd-v").unwrap();
+        let ctrl_v = Keystroke::parse("ctrl-v").unwrap();
+        let shift_insert = Keystroke::parse("shift-insert").unwrap();
+        let ctrl_shift_v = Keystroke::parse("ctrl-shift-v").unwrap();
+        let alt_v = Keystroke::parse("alt-v").unwrap();
+        let plain_v = Keystroke::parse("v").unwrap();
+
+        assert!(is_paste_keystroke(&cmd_v, true));
+        assert!(!is_paste_keystroke(&ctrl_v, true));
+        assert!(!is_paste_keystroke(&alt_v, true));
+        assert!(!is_paste_keystroke(&plain_v, true));
+
+        assert!(is_paste_keystroke(&ctrl_v, false));
+        assert!(is_paste_keystroke(&shift_insert, false));
+        assert!(!is_paste_keystroke(&cmd_v, false));
+        assert!(!is_paste_keystroke(&ctrl_shift_v, false));
+        assert!(!is_paste_keystroke(&plain_v, false));
+
+        let alt_enter = Keystroke::parse("alt-enter").unwrap();
+        let plain_enter = Keystroke::parse("enter").unwrap();
+        assert!(is_queue_submit_keystroke(&alt_enter));
+        assert!(!is_queue_submit_keystroke(&plain_enter));
+    }
+
+    #[test]
+    fn extract_clipboard_paste_handles_supported_images_and_errors() {
+        for (format, expected_mime, expected_ext) in [
+            (ImageFormat::Png, "image/png", "png"),
+            (ImageFormat::Jpeg, "image/jpeg", "jpg"),
+            (ImageFormat::Webp, "image/webp", "webp"),
+            (ImageFormat::Gif, "image/gif", "gif"),
+        ] {
+            let item = ClipboardItem::new_image(&gpui::Image {
+                format,
+                bytes: vec![1, 2, 3, 4],
+                id: 100,
+            });
+            let out = extract_clipboard_paste(&item, 1, 0, true);
+            assert!(out.has_image_content);
+            assert!(out.should_stop_propagation);
+            assert!(out.error.is_none());
+            assert!(out.text_to_insert.is_none());
+            assert_eq!(out.images.len(), 1);
+            assert_eq!(out.images[0].media_type, expected_mime);
+            assert_eq!(
+                out.images[0].filename,
+                format!("clipboard-1.{expected_ext}")
+            );
+            assert_eq!(out.images[0].bytes, 4);
+        }
+
+        // Unsupported image format (e.g. TIFF / BMP) surfaces clear error and stops propagation.
+        let tiff_item = ClipboardItem::new_image(&gpui::Image {
+            format: ImageFormat::Tiff,
+            bytes: vec![1, 2, 3],
+            id: 200,
+        });
+        let tiff_out = extract_clipboard_paste(&tiff_item, 1, 0, true);
+        assert!(tiff_out.has_image_content);
+        assert!(tiff_out.should_stop_propagation);
+        assert!(tiff_out.images.is_empty());
+        assert!(
+            tiff_out
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("TIFF"))
+        );
+
+        // Over-5MB image returns size limit error.
+        let big_item = ClipboardItem::new_image(&gpui::Image {
+            format: ImageFormat::Png,
+            bytes: vec![0u8; super::super::model::MAX_IMAGE_BYTES + 1],
+            id: 300,
+        });
+        let big_out = extract_clipboard_paste(&big_item, 1, 0, true);
+        assert!(big_out.should_stop_propagation);
+        assert!(big_out.images.is_empty());
+        assert!(big_out.error.as_deref().is_some_and(|e| e.contains("5 MB")));
+
+        // Non-image-capable engine rejects pasted images with guidance and stops propagation.
+        let png_item = ClipboardItem::new_image(&gpui::Image {
+            format: ImageFormat::Png,
+            bytes: vec![0x89, b'P', b'N', b'G'],
+            id: 400,
+        });
+        let no_cap = extract_clipboard_paste(&png_item, 1, 0, false);
+        assert!(no_cap.has_image_content);
+        assert!(no_cap.should_stop_propagation);
+        assert!(no_cap.images.is_empty());
+        assert_eq!(
+            no_cap.error.as_deref(),
+            Some("このエンジンは画像添付に対応していません")
+        );
+
+        // Exceeding MAX_ATTACHED_IMAGES rejects cleanly.
+        let full_out = extract_clipboard_paste(&png_item, 1, MAX_ATTACHED_IMAGES, true);
+        assert!(full_out.should_stop_propagation);
+        assert!(full_out.images.is_empty());
+        assert!(
+            full_out
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains(&MAX_ATTACHED_IMAGES.to_string()))
+        );
+    }
+
+    #[test]
+    fn extract_clipboard_paste_handles_external_paths_and_suppresses_finder_filename_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        let png_path = dir.path().join("screenshot.png");
+        std::fs::write(&png_path, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        // Simulate macOS Finder copy: ExternalPaths + String("screenshot.png") mirror.
+        let finder_item = ClipboardItem {
+            entries: vec![
+                ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                    [png_path.clone()].into_iter().collect(),
+                )),
+                ClipboardEntry::String(gpui::ClipboardString::new("screenshot.png".to_string())),
+            ],
+        };
+        let out = extract_clipboard_paste(&finder_item, 10, 0, true);
+        assert!(out.has_image_content);
+        assert!(out.should_stop_propagation);
+        assert!(out.error.is_none());
+        assert_eq!(out.images.len(), 1);
+        assert_eq!(out.images[0].filename, "screenshot.png");
+        assert_eq!(out.images[0].media_type, "image/png");
+        assert!(
+            out.text_to_insert.is_none(),
+            "Finder filename mirror must not be duplicated into textarea"
+        );
+
+        // Full path string mirror is also suppressed.
+        let full_path_mirror = ClipboardItem {
+            entries: vec![
+                ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                    [png_path.clone()].into_iter().collect(),
+                )),
+                ClipboardEntry::String(gpui::ClipboardString::new(png_path.display().to_string())),
+            ],
+        };
+        let out_full = extract_clipboard_paste(&full_path_mirror, 10, 0, true);
+        assert!(out_full.should_stop_propagation);
+        assert!(out_full.text_to_insert.is_none());
+
+        // Image + explicit user text preserves both image and text insertion.
+        let mixed_item = ClipboardItem {
+            entries: vec![
+                ClipboardEntry::Image(gpui::Image {
+                    format: ImageFormat::Png,
+                    bytes: b"\x89PNG".to_vec(),
+                    id: 500,
+                }),
+                ClipboardEntry::String(gpui::ClipboardString::new(
+                    "この画面を確認して".to_string(),
+                )),
+            ],
+        };
+        let mixed = extract_clipboard_paste(&mixed_item, 20, 0, true);
+        assert!(mixed.should_stop_propagation);
+        assert_eq!(mixed.images.len(), 1);
+        assert_eq!(mixed.text_to_insert.as_deref(), Some("この画面を確認して"));
+
+        // Plain text clipboard passes straight through untouched.
+        let plain = ClipboardItem::new_string("hello world".to_string());
+        let plain_out = extract_clipboard_paste(&plain, 1, 0, true);
+        assert!(!plain_out.has_image_content);
+        assert!(!plain_out.should_stop_propagation);
+        assert!(plain_out.images.is_empty());
+        assert!(plain_out.text_to_insert.is_none());
+
+        // Non-image ExternalPaths also passes through untouched.
+        let txt_path = dir.path().join("readme.txt");
+        std::fs::write(&txt_path, b"hi").unwrap();
+        let non_img_paths = ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                [txt_path].into_iter().collect(),
+            ))],
+        };
+        let non_img_out = extract_clipboard_paste(&non_img_paths, 1, 0, true);
+        assert!(!non_img_out.has_image_content);
+        assert!(!non_img_out.should_stop_propagation);
     }
 }
