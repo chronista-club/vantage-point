@@ -44,35 +44,191 @@ const DEFAULT_SIDEBAR_WIDTH_PX: f32 = editor_host::DEFAULT_SIDEBAR_WIDTH_PX;
 
 actions!(
     vp_shell,
-    [Quit, ToggleSidebar, ToggleRrail, ToggleBoard, QuickNewPane]
+    [
+        Quit,
+        ToggleSidebar,
+        ToggleRrail,
+        ToggleBoard,
+        QuickNewPane,
+        SelectPin1,
+        SelectPin2,
+        SelectPin3,
+        SelectPin4,
+        SelectPin5,
+        SelectPin6,
+        SelectPin7,
+        SelectPin8,
+        AssignPin1,
+        AssignPin2,
+        AssignPin3,
+        AssignPin4,
+        AssignPin5,
+        AssignPin6,
+        AssignPin7,
+        AssignPin8,
+    ]
 );
 
 const SHELL_KEY_CONTEXT: &str = "VpShell";
 #[cfg(any(not(target_os = "macos"), test))]
 const NOT_TERMINAL_PANE_CONTEXT: &str = "!TerminalPane";
 
-/// Register top-level GPUI keyboard shortcuts (`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+Shift+B`, `Cmd+D`) and native macOS menus.
+#[cfg(any(not(target_os = "windows"), test))]
+fn is_jis_keyboard_layout(layout_id: &str, layout_name: &str) -> bool {
+    let matches_jis = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("jis")
+            || lower.contains("japanese")
+            || lower.contains("kotoeri")
+            || lower.contains("atok")
+            || lower.contains("kana")
+            || s.contains("日本語")
+    };
+    matches_jis(layout_id) || matches_jis(layout_name)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_shifted_assign_keys(layout_id: &str, layout_name: &str) -> [&'static str; 8] {
+    if is_jis_keyboard_layout(layout_id, layout_name) {
+        [
+            "cmd-!", "cmd-\"", "cmd-#", "cmd-$", "cmd-%", "cmd-&", "cmd-'", "cmd-(",
+        ]
+    } else {
+        [
+            "cmd-!", "cmd-@", "cmd-#", "cmd-$", "cmd-%", "cmd-^", "cmd-&", "cmd-*",
+        ]
+    }
+}
+
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+fn linux_shifted_assign_keys(layout_id: &str, layout_name: &str) -> [&'static str; 8] {
+    if is_jis_keyboard_layout(layout_id, layout_name) {
+        [
+            "ctrl-!", "ctrl-\"", "ctrl-#", "ctrl-$", "ctrl-%", "ctrl-&", "ctrl-'", "ctrl-(",
+        ]
+    } else {
+        [
+            "ctrl-!", "ctrl-@", "ctrl-#", "ctrl-$", "ctrl-%", "ctrl-^", "ctrl-&", "ctrl-*",
+        ]
+    }
+}
+
+/// Register top-level GPUI keyboard shortcuts (`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+Shift+B`, `Cmd+D`,
+/// `Cmd+1..8`, `Cmd+Shift+1..8`) and native macOS menus.
 pub fn bind_shell_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
-    cx.bind_keys([
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-[", ToggleSidebar, None),
-        KeyBinding::new("cmd-]", ToggleRrail, None),
-        KeyBinding::new("cmd-shift-b", ToggleBoard, None),
-        KeyBinding::new("cmd-d", QuickNewPane, None),
-    ]);
-    // On Windows/Linux, `Ctrl+D` (EOF), `Ctrl+[` (ESC), `Ctrl+]` (GS), and `Ctrl+Q` (XON)
-    // are vital terminal control sequences, so exclude `TerminalPane` from those shell bindings
-    // while keeping `Ctrl+Shift+D` / `Ctrl+Shift+B` available globally.
-    #[cfg(not(target_os = "macos"))]
-    cx.bind_keys([
-        KeyBinding::new("ctrl-q", Quit, Some(NOT_TERMINAL_PANE_CONTEXT)),
-        KeyBinding::new("ctrl-[", ToggleSidebar, Some(NOT_TERMINAL_PANE_CONTEXT)),
-        KeyBinding::new("ctrl-]", ToggleRrail, Some(NOT_TERMINAL_PANE_CONTEXT)),
-        KeyBinding::new("ctrl-shift-b", ToggleBoard, None),
-        KeyBinding::new("ctrl-d", QuickNewPane, Some(NOT_TERMINAL_PANE_CONTEXT)),
-        KeyBinding::new("ctrl-shift-d", QuickNewPane, None),
-    ]);
+    {
+        // Keep `cmd-shift-1..8` first so native macOS `NSMenu` displays `⇧⌘1..⇧⌘8`, and also bind
+        // the layout-specific shifted characters emitted by `gpui_platform_macos::events::parse_keystroke`
+        // (which clears `modifiers.shift` and reports the shifted symbol for digit keys).
+        let layout = cx.keyboard_layout();
+        let shifted = mac_shifted_assign_keys(layout.id(), layout.name());
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-[", ToggleSidebar, None),
+            KeyBinding::new("cmd-]", ToggleRrail, None),
+            KeyBinding::new("cmd-shift-b", ToggleBoard, None),
+            KeyBinding::new("cmd-d", QuickNewPane, None),
+            KeyBinding::new("cmd-1", SelectPin1, None),
+            KeyBinding::new("cmd-2", SelectPin2, None),
+            KeyBinding::new("cmd-3", SelectPin3, None),
+            KeyBinding::new("cmd-4", SelectPin4, None),
+            KeyBinding::new("cmd-5", SelectPin5, None),
+            KeyBinding::new("cmd-6", SelectPin6, None),
+            KeyBinding::new("cmd-7", SelectPin7, None),
+            KeyBinding::new("cmd-8", SelectPin8, None),
+            KeyBinding::new("cmd-shift-1", AssignPin1, None),
+            KeyBinding::new("cmd-shift-2", AssignPin2, None),
+            KeyBinding::new("cmd-shift-3", AssignPin3, None),
+            KeyBinding::new("cmd-shift-4", AssignPin4, None),
+            KeyBinding::new("cmd-shift-5", AssignPin5, None),
+            KeyBinding::new("cmd-shift-6", AssignPin6, None),
+            KeyBinding::new("cmd-shift-7", AssignPin7, None),
+            KeyBinding::new("cmd-shift-8", AssignPin8, None),
+            KeyBinding::new(shifted[0], AssignPin1, None),
+            KeyBinding::new(shifted[1], AssignPin2, None),
+            KeyBinding::new(shifted[2], AssignPin3, None),
+            KeyBinding::new(shifted[3], AssignPin4, None),
+            KeyBinding::new(shifted[4], AssignPin5, None),
+            KeyBinding::new(shifted[5], AssignPin6, None),
+            KeyBinding::new(shifted[6], AssignPin7, None),
+            KeyBinding::new(shifted[7], AssignPin8, None),
+        ]);
+    }
+    // On Windows, `KeyBinding::load(..., cx)` runs `WindowsKeyboardMapper::map_key_equivalent`,
+    // automatically mapping `ctrl-shift-1..8` to the active layout's shifted digit symbols while
+    // preserving display modifiers and preventing `Ctrl+Shift+2/6` from leaking to `TerminalPane`.
+    #[cfg(target_os = "windows")]
+    {
+        let load_pin = |key: &str, action: Box<dyn gpui::Action>| {
+            KeyBinding::load(key, action, None, false, None, cx)
+                .expect("valid Windows pin keybinding")
+        };
+        let bindings = vec![
+            KeyBinding::new("ctrl-q", Quit, Some(NOT_TERMINAL_PANE_CONTEXT)),
+            KeyBinding::new("ctrl-[", ToggleSidebar, Some(NOT_TERMINAL_PANE_CONTEXT)),
+            KeyBinding::new("ctrl-]", ToggleRrail, Some(NOT_TERMINAL_PANE_CONTEXT)),
+            KeyBinding::new("ctrl-shift-b", ToggleBoard, None),
+            KeyBinding::new("ctrl-d", QuickNewPane, Some(NOT_TERMINAL_PANE_CONTEXT)),
+            KeyBinding::new("ctrl-shift-d", QuickNewPane, None),
+            load_pin("ctrl-1", Box::new(SelectPin1)),
+            load_pin("ctrl-2", Box::new(SelectPin2)),
+            load_pin("ctrl-3", Box::new(SelectPin3)),
+            load_pin("ctrl-4", Box::new(SelectPin4)),
+            load_pin("ctrl-5", Box::new(SelectPin5)),
+            load_pin("ctrl-6", Box::new(SelectPin6)),
+            load_pin("ctrl-7", Box::new(SelectPin7)),
+            load_pin("ctrl-8", Box::new(SelectPin8)),
+            load_pin("ctrl-shift-1", Box::new(AssignPin1)),
+            load_pin("ctrl-shift-2", Box::new(AssignPin2)),
+            load_pin("ctrl-shift-3", Box::new(AssignPin3)),
+            load_pin("ctrl-shift-4", Box::new(AssignPin4)),
+            load_pin("ctrl-shift-5", Box::new(AssignPin5)),
+            load_pin("ctrl-shift-6", Box::new(AssignPin6)),
+            load_pin("ctrl-shift-7", Box::new(AssignPin7)),
+            load_pin("ctrl-shift-8", Box::new(AssignPin8)),
+        ];
+        cx.bind_keys(bindings);
+    }
+    // On Linux / other Unix, bind both `ctrl-shift-1..8` and the layout-resolved shifted symbols
+    // emitted by GPUI's Linux backend for shifted digit keys.
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let layout = cx.keyboard_layout();
+        let shifted = linux_shifted_assign_keys(layout.id(), layout.name());
+        cx.bind_keys([
+            KeyBinding::new("ctrl-q", Quit, Some(NOT_TERMINAL_PANE_CONTEXT)),
+            KeyBinding::new("ctrl-[", ToggleSidebar, Some(NOT_TERMINAL_PANE_CONTEXT)),
+            KeyBinding::new("ctrl-]", ToggleRrail, Some(NOT_TERMINAL_PANE_CONTEXT)),
+            KeyBinding::new("ctrl-shift-b", ToggleBoard, None),
+            KeyBinding::new("ctrl-d", QuickNewPane, Some(NOT_TERMINAL_PANE_CONTEXT)),
+            KeyBinding::new("ctrl-shift-d", QuickNewPane, None),
+            KeyBinding::new("ctrl-1", SelectPin1, None),
+            KeyBinding::new("ctrl-2", SelectPin2, None),
+            KeyBinding::new("ctrl-3", SelectPin3, None),
+            KeyBinding::new("ctrl-4", SelectPin4, None),
+            KeyBinding::new("ctrl-5", SelectPin5, None),
+            KeyBinding::new("ctrl-6", SelectPin6, None),
+            KeyBinding::new("ctrl-7", SelectPin7, None),
+            KeyBinding::new("ctrl-8", SelectPin8, None),
+            KeyBinding::new("ctrl-shift-1", AssignPin1, None),
+            KeyBinding::new("ctrl-shift-2", AssignPin2, None),
+            KeyBinding::new("ctrl-shift-3", AssignPin3, None),
+            KeyBinding::new("ctrl-shift-4", AssignPin4, None),
+            KeyBinding::new("ctrl-shift-5", AssignPin5, None),
+            KeyBinding::new("ctrl-shift-6", AssignPin6, None),
+            KeyBinding::new("ctrl-shift-7", AssignPin7, None),
+            KeyBinding::new("ctrl-shift-8", AssignPin8, None),
+            KeyBinding::new(shifted[0], AssignPin1, None),
+            KeyBinding::new(shifted[1], AssignPin2, None),
+            KeyBinding::new(shifted[2], AssignPin3, None),
+            KeyBinding::new(shifted[3], AssignPin4, None),
+            KeyBinding::new(shifted[4], AssignPin5, None),
+            KeyBinding::new(shifted[5], AssignPin6, None),
+            KeyBinding::new(shifted[6], AssignPin7, None),
+            KeyBinding::new(shifted[7], AssignPin8, None),
+        ]);
+    }
 
     cx.set_menus(vec![
         Menu {
@@ -87,6 +243,29 @@ pub fn bind_shell_keys(cx: &mut App) {
                 MenuItem::action("Toggle Right Panel", ToggleRrail),
                 MenuItem::action("Toggle Board", ToggleBoard),
                 MenuItem::action("New Quick Session", QuickNewPane),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "Lanes".into(),
+            items: vec![
+                MenuItem::action("Select Pin #1", SelectPin1),
+                MenuItem::action("Select Pin #2", SelectPin2),
+                MenuItem::action("Select Pin #3", SelectPin3),
+                MenuItem::action("Select Pin #4", SelectPin4),
+                MenuItem::action("Select Pin #5", SelectPin5),
+                MenuItem::action("Select Pin #6", SelectPin6),
+                MenuItem::action("Select Pin #7", SelectPin7),
+                MenuItem::action("Select Pin #8", SelectPin8),
+                MenuItem::separator(),
+                MenuItem::action("Pin Current Lane to #1", AssignPin1),
+                MenuItem::action("Pin Current Lane to #2", AssignPin2),
+                MenuItem::action("Pin Current Lane to #3", AssignPin3),
+                MenuItem::action("Pin Current Lane to #4", AssignPin4),
+                MenuItem::action("Pin Current Lane to #5", AssignPin5),
+                MenuItem::action("Pin Current Lane to #6", AssignPin6),
+                MenuItem::action("Pin Current Lane to #7", AssignPin7),
+                MenuItem::action("Pin Current Lane to #8", AssignPin8),
             ],
             disabled: false,
         },
@@ -962,6 +1141,54 @@ impl Render for VpShell {
                 .on_action(cx.listener(Self::on_toggle_rrail))
                 .on_action(cx.listener(Self::on_toggle_board))
                 .on_action(cx.listener(Self::on_quick_new_pane))
+                .on_action(cx.listener(|shell, _: &SelectPin1, _win, cx| {
+                    shell.select_pin_by_number(1, cx);
+                }))
+                .on_action(cx.listener(|shell, _: &SelectPin2, _win, cx| {
+                    shell.select_pin_by_number(2, cx);
+                }))
+                .on_action(cx.listener(|shell, _: &SelectPin3, _win, cx| {
+                    shell.select_pin_by_number(3, cx);
+                }))
+                .on_action(cx.listener(|shell, _: &SelectPin4, _win, cx| {
+                    shell.select_pin_by_number(4, cx);
+                }))
+                .on_action(cx.listener(|shell, _: &SelectPin5, _win, cx| {
+                    shell.select_pin_by_number(5, cx);
+                }))
+                .on_action(cx.listener(|shell, _: &SelectPin6, _win, cx| {
+                    shell.select_pin_by_number(6, cx);
+                }))
+                .on_action(cx.listener(|shell, _: &SelectPin7, _win, cx| {
+                    shell.select_pin_by_number(7, cx);
+                }))
+                .on_action(cx.listener(|shell, _: &SelectPin8, _win, cx| {
+                    shell.select_pin_by_number(8, cx);
+                }))
+                .on_action(cx.listener(|shell, _: &AssignPin1, _win, cx| {
+                    shell.assign_active_lane_to_pin(1, cx);
+                }))
+                .on_action(cx.listener(|shell, _: &AssignPin2, _win, cx| {
+                    shell.assign_active_lane_to_pin(2, cx);
+                }))
+                .on_action(cx.listener(|shell, _: &AssignPin3, _win, cx| {
+                    shell.assign_active_lane_to_pin(3, cx);
+                }))
+                .on_action(cx.listener(|shell, _: &AssignPin4, _win, cx| {
+                    shell.assign_active_lane_to_pin(4, cx);
+                }))
+                .on_action(cx.listener(|shell, _: &AssignPin5, _win, cx| {
+                    shell.assign_active_lane_to_pin(5, cx);
+                }))
+                .on_action(cx.listener(|shell, _: &AssignPin6, _win, cx| {
+                    shell.assign_active_lane_to_pin(6, cx);
+                }))
+                .on_action(cx.listener(|shell, _: &AssignPin7, _win, cx| {
+                    shell.assign_active_lane_to_pin(7, cx);
+                }))
+                .on_action(cx.listener(|shell, _: &AssignPin8, _win, cx| {
+                    shell.assign_active_lane_to_pin(8, cx);
+                }))
                 .size_full()
                 .flex()
                 .flex_col()
@@ -1153,5 +1380,88 @@ mod tests {
             !pred.eval(&[shell_ctx, term_ctx]),
             "shell Ctrl+D / Ctrl+[ / Ctrl+] bindings must NOT intercept keys inside TerminalPane"
         );
+    }
+
+    #[test]
+    fn pin_shortcut_keystrokes_match_platform_emitted_shifted_digits() {
+        // Verify unshifted select bindings
+        for (mac, non_mac, digit) in [
+            ("cmd-1", "ctrl-1", "1"),
+            ("cmd-2", "ctrl-2", "2"),
+            ("cmd-3", "ctrl-3", "3"),
+            ("cmd-4", "ctrl-4", "4"),
+            ("cmd-5", "ctrl-5", "5"),
+            ("cmd-6", "ctrl-6", "6"),
+            ("cmd-7", "ctrl-7", "7"),
+            ("cmd-8", "ctrl-8", "8"),
+        ] {
+            let mac_target = gpui::KeybindingKeystroke::from_keystroke(
+                gpui::Keystroke::parse(mac).expect("valid mac select key"),
+            );
+            let mac_runtime = gpui::Keystroke {
+                modifiers: gpui::Modifiers::command(),
+                key: digit.to_string(),
+                key_char: None,
+            };
+            assert!(mac_runtime.should_match(&mac_target));
+
+            let ctrl_target = gpui::KeybindingKeystroke::from_keystroke(
+                gpui::Keystroke::parse(non_mac).expect("valid ctrl select key"),
+            );
+            let ctrl_runtime = gpui::Keystroke {
+                modifiers: gpui::Modifiers::control(),
+                key: digit.to_string(),
+                key_char: None,
+            };
+            assert!(ctrl_runtime.should_match(&ctrl_target));
+        }
+
+        // Verify shifted digit bindings match runtime keystrokes where GPUI clears `shift`
+        // and sets `key` to the shifted symbol (both US and JIS layouts).
+        let us_symbols = ["!", "@", "#", "$", "%", "^", "&", "*"];
+        let jis_symbols = ["!", "\"", "#", "$", "%", "&", "'", "("];
+
+        for (layout_id, layout_name, expected_symbols) in [
+            ("com.apple.keylayout.US", "U.S.", us_symbols),
+            (
+                "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese",
+                "Japanese",
+                jis_symbols,
+            ),
+        ] {
+            let mac_keys = mac_shifted_assign_keys(layout_id, layout_name);
+            let linux_keys = linux_shifted_assign_keys(layout_id, layout_name);
+            for (idx, sym) in expected_symbols.iter().enumerate() {
+                let mac_target = gpui::KeybindingKeystroke::from_keystroke(
+                    gpui::Keystroke::parse(mac_keys[idx]).expect("valid mac shifted key"),
+                );
+                let mac_runtime = gpui::Keystroke {
+                    modifiers: gpui::Modifiers::command(),
+                    key: (*sym).to_string(),
+                    key_char: None,
+                };
+                assert!(
+                    mac_runtime.should_match(&mac_target),
+                    "macOS runtime Cmd+Shift+{} ({sym}) must match {}",
+                    idx + 1,
+                    mac_keys[idx]
+                );
+
+                let linux_target = gpui::KeybindingKeystroke::from_keystroke(
+                    gpui::Keystroke::parse(linux_keys[idx]).expect("valid linux shifted key"),
+                );
+                let linux_runtime = gpui::Keystroke {
+                    modifiers: gpui::Modifiers::control(),
+                    key: (*sym).to_string(),
+                    key_char: None,
+                };
+                assert!(
+                    linux_runtime.should_match(&linux_target),
+                    "Linux runtime Ctrl+Shift+{} ({sym}) must match {}",
+                    idx + 1,
+                    linux_keys[idx]
+                );
+            }
+        }
     }
 }

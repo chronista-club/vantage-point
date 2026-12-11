@@ -20,7 +20,12 @@ use gpui::{
 };
 
 use super::VpShell;
+use super::devices_panel::{
+    PIN_SLOT_COUNT, PinLaneTarget, PinSettings, resolve_assignable_lane, restore_pin_settings,
+};
+pub use super::devices_panel::{first_free_pin_slot, pin_number_of, pin_number_of_target};
 use super::editor_host::EditorMetrics;
+pub use super::midi_navigation::parse_hex_rgba;
 use crate::daemon_wire::LaneInfo;
 use crate::generated::sidebar_ipc::LocalUrlsResult;
 use crate::pane::{RepoPaneState, SidebarState};
@@ -294,6 +299,144 @@ impl LanesPanelState {
 pub(crate) fn is_sub_lane(lane: &LaneInfo) -> bool {
     let name = lane.address.name.as_str();
     name != vp_paths::ROOT_LANE_NAME && !vp_paths::LEGACY_ROOT_LANE_NAMES.contains(&name)
+}
+
+/// High-level instrument-deck status for each of the `#1..#8` pin deck slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinDeckSlotStatus {
+    Empty,
+    Offline,
+    Active,
+    NeedsYou,
+    Working,
+    Idle,
+}
+
+/// Detailed state for rendering a pin deck cell without losing independent signals
+/// (e.g. an active lane can simultaneously show a `needs_you` or `working` indicator dot).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinDeckSlotState {
+    pub status: PinDeckSlotStatus,
+    pub is_active: bool,
+    pub needs_you: bool,
+    pub working: bool,
+}
+
+/// Compact display label for a pinned lane target (`#1 vantage-point`, `#2 gpui-font`).
+/// Matches legacy `handlers.ts::pinLabel`:
+/// - Present root / `lead` lane -> repo `name` (fallback `lane.address.repo`)
+/// - Sub-lane or offline lane -> final `/` segment of `target.address`
+#[must_use]
+pub fn pin_display_label(state: &SidebarState, target: &PinLaneTarget) -> String {
+    let found_lane = state
+        .lanes_by_repo
+        .get(&target.path)
+        .and_then(|lanes| lanes.iter().find(|l| l.address.key() == target.address));
+    if let Some(lane) = found_lane
+        && !is_sub_lane(lane)
+    {
+        if let Some(repo_name) = state
+            .processes
+            .iter()
+            .find(|p| p.path == target.path)
+            .map(|p| p.name.as_str())
+            .filter(|name| !name.is_empty())
+        {
+            return repo_name.to_string();
+        }
+        if !lane.address.repo.is_empty() {
+            return lane.address.repo.clone();
+        }
+    }
+    target
+        .address
+        .rsplit('/')
+        .next()
+        .filter(|seg| !seg.is_empty())
+        .unwrap_or(&target.address)
+        .to_string()
+}
+
+fn is_lane_working(lane: &LaneInfo) -> bool {
+    if matches!(lane.flow_state.as_deref(), Some("working" | "in_progress")) {
+        return true;
+    }
+    let Some(reg) = lane.sessions.as_ref() else {
+        return false;
+    };
+    let focused_working = reg
+        .sessions
+        .iter()
+        .find(|s| s.key == reg.focused)
+        .or_else(|| reg.sessions.first())
+        .and_then(|s| s.progress.as_ref())
+        .is_some_and(|p| p.phase == "working");
+    let root_working = reg
+        .sessions
+        .iter()
+        .find(|s| s.key == reg.root)
+        .and_then(|s| s.progress.as_ref())
+        .is_some_and(|p| p.phase == "working");
+    focused_working || root_working
+}
+
+/// Inspect a single pin slot (`Option<&PinLaneTarget>`) against sidebar & wire state.
+#[must_use]
+pub fn inspect_pin_deck_slot(
+    state: &SidebarState,
+    wire_unread_counts: &HashMap<String, usize>,
+    target: Option<&PinLaneTarget>,
+) -> PinDeckSlotState {
+    let Some(target) = target else {
+        return PinDeckSlotState {
+            status: PinDeckSlotStatus::Empty,
+            is_active: false,
+            needs_you: false,
+            working: false,
+        };
+    };
+    let Some(lane) = super::midi_navigation::find_available_pin_lane(state, target) else {
+        return PinDeckSlotState {
+            status: PinDeckSlotStatus::Offline,
+            is_active: false,
+            needs_you: false,
+            working: false,
+        };
+    };
+    let addr = target.address.as_str();
+    let is_active = !state.devices_active && state.active_lane_address.as_deref() == Some(addr);
+    let needs_you = state.awaiting_input.get(addr).copied().unwrap_or(false)
+        || matches!(
+            lane.flow_state.as_deref(),
+            Some("awaiting_user" | "blocked")
+        )
+        || wire_unread_counts.get(addr).copied().unwrap_or(0) > 0;
+    let working = is_lane_working(lane);
+    let status = if is_active {
+        PinDeckSlotStatus::Active
+    } else if needs_you {
+        PinDeckSlotStatus::NeedsYou
+    } else if working {
+        PinDeckSlotStatus::Working
+    } else {
+        PinDeckSlotStatus::Idle
+    };
+    PinDeckSlotState {
+        status,
+        is_active,
+        needs_you,
+        working,
+    }
+}
+
+/// Convenience projection returning the primary [`PinDeckSlotStatus`] for a slot.
+#[must_use]
+pub fn pin_deck_slot_status(
+    state: &SidebarState,
+    wire_unread_counts: &HashMap<String, usize>,
+    target: Option<&PinLaneTarget>,
+) -> PinDeckSlotStatus {
+    inspect_pin_deck_slot(state, wire_unread_counts, target).status
 }
 
 pub(crate) fn ordered_repos(state: &SidebarState) -> Vec<&RepoPaneState> {
@@ -817,12 +960,292 @@ fn micro_icon_btn(
     el
 }
 
+fn pin_shortcut_hint(number: usize) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        format!("⌘{number}")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        format!("Ctrl+{number}")
+    }
+}
+
+fn render_pin_deck_cell(
+    shell: &VpShell,
+    pins: &PinSettings,
+    slot: usize,
+    has_assignable: bool,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = cx.creo_theme();
+    let number = slot + 1;
+    let target = pins.slots.get(slot).and_then(Option::as_ref);
+    let slot_state = inspect_pin_deck_slot(
+        &shell.ui.sidebar_state,
+        &shell.ui.wire_unread_counts,
+        target,
+    );
+    let pin_hex = pins
+        .colors
+        .get(slot)
+        .map(String::as_str)
+        .unwrap_or("#3b82f6");
+    let pin_solid = parse_hex_rgba(pin_hex, 1.0);
+    let pin_tint = parse_hex_rgba(pin_hex, 0.18);
+    let pin_border = parse_hex_rgba(pin_hex, 0.55);
+    let pin_dim = parse_hex_rgba(pin_hex, 0.28);
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+
+    match target {
+        Some(target) => {
+            let is_offline = slot_state.status == PinDeckSlotStatus::Offline;
+            let is_active = slot_state.is_active;
+            let label = pin_display_label(&shell.ui.sidebar_state, target);
+            let shortcut = pin_shortcut_hint(number);
+
+            let cell_bg = if is_active {
+                pin_tint
+            } else {
+                to_rgba(theme.surface_surface)
+            };
+            let cell_border = if is_active {
+                pin_border
+            } else {
+                to_rgba(theme.surface_border_subtle)
+            };
+
+            let mut jump_btn = div()
+                .id(SharedString::from(format!("pin-deck-slot-{number}")))
+                .role(Role::Button)
+                .aria_label(SharedString::from(if is_offline {
+                    format!("Pin #{number}: {label} (offline)")
+                } else {
+                    format!("Pin #{number}: {label} ({shortcut})")
+                }))
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .pl(logical_px(4.0))
+                .pr(logical_px(2.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(logical_px(3.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(logical_px(9.5))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(if is_active {
+                            pin_solid
+                        } else {
+                            to_rgba(theme.text_tertiary)
+                        })
+                        .child(SharedString::from(format!("#{number}"))),
+                );
+
+            if !is_offline && (slot_state.needs_you || slot_state.working) {
+                let dot_color = if slot_state.needs_you {
+                    to_rgba(theme.semantic_error)
+                } else {
+                    to_rgba(theme.semantic_info)
+                };
+                jump_btn = jump_btn.child(
+                    div()
+                        .w(logical_px(5.0))
+                        .h(logical_px(5.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(dot_color),
+                );
+            }
+
+            jump_btn = jump_btn.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(logical_px(10.0))
+                    .font_weight(if is_active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(to_rgba(if is_active {
+                        theme.text_primary
+                    } else {
+                        theme.text_secondary
+                    }))
+                    .truncate()
+                    .child(SharedString::from(label)),
+            );
+
+            if !is_offline {
+                jump_btn = jump_btn
+                    .cursor_pointer()
+                    .hover(move |s| if is_active { s } else { s.bg(hover_bg) })
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell.select_pin_by_number(number, cx);
+                    }));
+            }
+
+            let clear_btn = div()
+                .id(SharedString::from(format!("pin-deck-clear-{number}")))
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!("Unpin #{number}")))
+                .w(logical_px(14.0))
+                .h(logical_px(14.0))
+                .mr(logical_px(2.0))
+                .rounded(logical_px(2.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_size(logical_px(9.0))
+                .text_color(to_rgba(theme.text_tertiary))
+                .hover(move |s| s.bg(hover_bg).text_color(to_rgba(theme.text_primary)))
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    shell.set_midi_pin(slot, None, cx);
+                }))
+                .child("✕");
+
+            let mut cell = div()
+                .flex_1()
+                .min_w_0()
+                .h(logical_px(27.0))
+                .rounded(logical_px(tokens::RADIUS_XS))
+                .overflow_hidden()
+                .bg(cell_bg)
+                .border_1()
+                .border_color(cell_border)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .child(jump_btn)
+                        .child(clear_btn),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(logical_px(2.0))
+                        .flex_shrink_0()
+                        .bg(if is_offline { pin_dim } else { pin_solid }),
+                );
+            if is_offline {
+                cell = cell.opacity(0.45);
+            }
+            cell.into_any_element()
+        }
+        None => {
+            let mut empty_btn = div()
+                .id(SharedString::from(format!("pin-deck-empty-{number}")))
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!(
+                    "Assign active lane to Pin #{number}"
+                )))
+                .flex_1()
+                .w_full()
+                .min_w_0()
+                .px(logical_px(4.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_size(logical_px(10.0))
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .truncate()
+                        .child(SharedString::from(format!("#{number} +"))),
+                );
+            if has_assignable {
+                empty_btn = empty_btn
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell.assign_active_lane_to_pin(number, cx);
+                    }));
+            } else {
+                empty_btn = empty_btn.opacity(0.45);
+            }
+
+            div()
+                .flex_1()
+                .min_w_0()
+                .h(logical_px(27.0))
+                .rounded(logical_px(tokens::RADIUS_XS))
+                .overflow_hidden()
+                .bg(to_rgba(theme.surface_surface).alpha(0.0))
+                .border_1()
+                .border_color(to_rgba(theme.surface_border_subtle))
+                .flex()
+                .flex_col()
+                .child(empty_btn)
+                .child(
+                    div()
+                        .w_full()
+                        .h(logical_px(2.0))
+                        .flex_shrink_0()
+                        .bg(pin_dim),
+                )
+                .into_any_element()
+        }
+    }
+}
+
+fn render_pin_deck(shell: &VpShell, pins: &PinSettings, cx: &mut Context<VpShell>) -> AnyElement {
+    let theme = cx.creo_theme();
+    let has_assignable = resolve_assignable_lane(shell).is_some();
+
+    let row1 = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .gap(logical_px(4.0))
+        .children((0..4).map(|slot| render_pin_deck_cell(shell, pins, slot, has_assignable, cx)));
+    let row2 = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .gap(logical_px(4.0))
+        .children(
+            (4..PIN_SLOT_COUNT)
+                .map(|slot| render_pin_deck_cell(shell, pins, slot, has_assignable, cx)),
+        );
+
+    div()
+        .id("lanes-pin-deck")
+        .w_full()
+        .flex_shrink_0()
+        .px(logical_px(tokens::SPACING_S))
+        .py(logical_px(tokens::SPACING_XS))
+        .border_b_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .flex_col()
+        .gap(logical_px(4.0))
+        .child(row1)
+        .child(row2)
+        .into_any_element()
+}
+
 pub(crate) fn render_lanes_panel(
     shell: &VpShell,
     metrics: EditorMetrics,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let theme = cx.creo_theme();
+    let pins = restore_pin_settings(shell.runtime.midi_pins.borrow().value(), &theme);
+    let first_free_pin = first_free_pin_slot(&pins);
     let repos: Vec<RepoPaneState> = ordered_repos(&shell.ui.sidebar_state)
         .into_iter()
         .cloned()
@@ -1416,7 +1839,75 @@ pub(crate) fn render_lanes_panel(
                         }
                     }
 
-                    // Lane action buttons (Wire inbox, LocalUrls, Restart, Delete sub)
+                    // Lane action buttons (Pin badge / Quick Pin, Wire inbox, LocalUrls, Restart, Delete sub)
+                    let pin_action_el: Option<AnyElement> =
+                        match pin_number_of_target(&pins, &repo_path, &addr) {
+                            Some(num) => {
+                                let slot_idx = num - 1;
+                                let pin_hex = pins
+                                    .colors
+                                    .get(slot_idx)
+                                    .map(String::as_str)
+                                    .unwrap_or("#3b82f6");
+                                let badge_border = parse_hex_rgba(pin_hex, 0.85);
+                                let badge_bg = parse_hex_rgba(pin_hex, 0.16);
+                                let badge_hover_bg = parse_hex_rgba(pin_hex, 0.28);
+                                let shortcut = pin_shortcut_hint(num);
+                                Some(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "lane-pin-badge-{lane_uid}"
+                                        )))
+                                        .role(Role::Button)
+                                        .aria_label(SharedString::from(format!(
+                                            "Unpin #{num} ({shortcut})"
+                                        )))
+                                        .h(logical_px(18.0))
+                                        .px(logical_px(5.0))
+                                        .rounded(logical_px(tokens::RADIUS_XS))
+                                        .bg(badge_bg)
+                                        .border_1()
+                                        .border_color(badge_border)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(badge_hover_bg))
+                                        .text_size(logical_px(10.0))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(to_rgba(theme.text_primary))
+                                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                                            shell.set_midi_pin(slot_idx, None, cx);
+                                        }))
+                                        .child(SharedString::from(format!("#{num}")))
+                                        .into_any_element(),
+                                )
+                            }
+                            None if is_running => first_free_pin.map(|free_slot| {
+                                let pin_repo = repo_path.clone();
+                                let pin_addr = addr.clone();
+                                micro_icon_btn(
+                                    format!("lane-pin-add-{lane_uid}"),
+                                    format!("Pin to #{}", free_slot + 1),
+                                    CreoIconName::PushPin,
+                                    false,
+                                    false,
+                                    &theme,
+                                )
+                                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                                    shell.pin_lane_to_first_free_slot(
+                                        PinLaneTarget {
+                                            path: pin_repo.clone(),
+                                            address: pin_addr.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }))
+                                .into_any_element()
+                            }),
+                            None => None,
+                        };
+
                     let wire_repo = repo_path.clone();
                     let wire_addr = addr.clone();
                     let wire_btn: AnyElement = if wire_unread > 0 {
@@ -1491,6 +1982,7 @@ pub(crate) fn render_lanes_panel(
                         .items_center()
                         .gap(logical_px(2.0))
                         .flex_shrink_0()
+                        .children(pin_action_el)
                         .child(wire_btn)
                         .child(links_btn)
                         .child(restart_lane_btn);
@@ -1637,6 +2129,8 @@ pub(crate) fn render_lanes_panel(
                 })),
         );
 
+    let pin_deck = render_pin_deck(shell, &pins, cx);
+
     let scroll_list = CreoScrollList::new("lanes-scroll-list")
         .gap(CreoListGap::S)
         .padding(SurfacePadding::S)
@@ -1650,6 +2144,7 @@ pub(crate) fn render_lanes_panel(
         .flex()
         .flex_col()
         .child(header)
+        .child(pin_deck)
         .child(scroll_list)
         .into_any_element()
 }
@@ -2258,5 +2753,238 @@ mod tests {
         assert_eq!(lane_presence(&lane, false), PresenceState::Reconnecting);
         assert_eq!(lane_presence(&lane, true), PresenceState::Grace);
         assert!(!is_sub_lane(&lane));
+    }
+
+    #[test]
+    fn pin_display_label_uses_repo_name_for_root_and_tail_segment_for_sub_or_offline() {
+        let mut state = SidebarState::default();
+        state
+            .processes
+            .push(RepoPaneState::new("/repos/vp", "vantage-point"));
+        let root_lane: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+            "state": "running"
+        }))
+        .unwrap();
+        let sub_lane: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "gpui-font", "key": "vp/lane/gpui-font"},
+            "state": "running"
+        }))
+        .unwrap();
+        let unnamed_repo_root: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "fallback-repo", "name": "main", "key": "fallback-repo/lane/main"},
+            "state": "running"
+        }))
+        .unwrap();
+        state
+            .lanes_by_repo
+            .insert("/repos/vp".into(), vec![root_lane, sub_lane]);
+        state
+            .lanes_by_repo
+            .insert("/repos/unnamed".into(), vec![unnamed_repo_root]);
+
+        // Root lane with matching process -> RepoPaneState.name
+        assert_eq!(
+            pin_display_label(
+                &state,
+                &PinLaneTarget {
+                    path: "/repos/vp".into(),
+                    address: "vp/lane/lead".into(),
+                }
+            ),
+            "vantage-point"
+        );
+        // Root lane without matching process -> lane.address.repo
+        assert_eq!(
+            pin_display_label(
+                &state,
+                &PinLaneTarget {
+                    path: "/repos/unnamed".into(),
+                    address: "fallback-repo/lane/main".into(),
+                }
+            ),
+            "fallback-repo"
+        );
+        // Sub lane -> last segment of target.address
+        assert_eq!(
+            pin_display_label(
+                &state,
+                &PinLaneTarget {
+                    path: "/repos/vp".into(),
+                    address: "vp/lane/gpui-font".into(),
+                }
+            ),
+            "gpui-font"
+        );
+        // Offline lane -> last segment of target.address
+        assert_eq!(
+            pin_display_label(
+                &state,
+                &PinLaneTarget {
+                    path: "/repos/gone".into(),
+                    address: "gone/lane/old-sub".into(),
+                }
+            ),
+            "old-sub"
+        );
+    }
+
+    #[test]
+    fn inspect_pin_deck_slot_classifies_empty_offline_active_needs_you_working_and_idle() {
+        let mut state = SidebarState::default();
+        state.processes.push(RepoPaneState {
+            path: "/repos/vp".into(),
+            name: "vp".into(),
+            expanded: true,
+            state: Some("running".into()),
+        });
+        let make_lane = |name: &str, flow_state: Option<&str>, phase: Option<&str>| -> LaneInfo {
+            let sessions = phase.map(|p| {
+                serde_json::json!({
+                    "root": 1,
+                    "focused": 1,
+                    "sessions": [
+                        {"key": 1, "agent": "claude", "mode": "gui", "progress": {"phase": p, "now": null, "error": false}}
+                    ]
+                })
+            });
+            serde_json::from_value(serde_json::json!({
+                "address": {"repo": "vp", "name": name, "key": format!("vp/lane/{name}")},
+                "state": "running",
+                "flow_state": flow_state,
+                "sessions": sessions,
+            }))
+            .unwrap()
+        };
+        state.lanes_by_repo.insert(
+            "/repos/vp".into(),
+            vec![
+                make_lane("idle", None, Some("waiting")),
+                make_lane("working-session", None, Some("working")),
+                make_lane("working-flow", Some("in_progress"), None),
+                make_lane("needs-flow", Some("awaiting_user"), Some("working")),
+                make_lane("needs-blocked", Some("blocked"), None),
+                make_lane("needs-awaiting", None, None),
+                make_lane("needs-wire", None, None),
+            ],
+        );
+        state
+            .awaiting_input
+            .insert("vp/lane/needs-awaiting".into(), true);
+        let wire_unread = HashMap::from([("vp/lane/needs-wire".to_string(), 2usize)]);
+
+        let target = |name: &str| PinLaneTarget {
+            path: "/repos/vp".into(),
+            address: format!("vp/lane/{name}"),
+        };
+
+        // Empty
+        assert_eq!(
+            pin_deck_slot_status(&state, &wire_unread, None),
+            PinDeckSlotStatus::Empty
+        );
+
+        // Offline
+        let offline = target("missing");
+        assert_eq!(
+            pin_deck_slot_status(&state, &wire_unread, Some(&offline)),
+            PinDeckSlotStatus::Offline
+        );
+
+        // Idle
+        let idle = target("idle");
+        let idle_slot = inspect_pin_deck_slot(&state, &wire_unread, Some(&idle));
+        assert_eq!(idle_slot.status, PinDeckSlotStatus::Idle);
+        assert!(!idle_slot.is_active && !idle_slot.needs_you && !idle_slot.working);
+
+        // Working via session progress
+        let work_s = target("working-session");
+        let work_s_slot = inspect_pin_deck_slot(&state, &wire_unread, Some(&work_s));
+        assert_eq!(work_s_slot.status, PinDeckSlotStatus::Working);
+        assert!(work_s_slot.working && !work_s_slot.needs_you);
+
+        // Working via flow_state
+        let work_f = target("working-flow");
+        assert_eq!(
+            pin_deck_slot_status(&state, &wire_unread, Some(&work_f)),
+            PinDeckSlotStatus::Working
+        );
+
+        // NeedsYou via flow_state (even while working -> needs_you takes precedence)
+        let needs_f = target("needs-flow");
+        let needs_f_slot = inspect_pin_deck_slot(&state, &wire_unread, Some(&needs_f));
+        assert_eq!(needs_f_slot.status, PinDeckSlotStatus::NeedsYou);
+        assert!(needs_f_slot.needs_you && needs_f_slot.working);
+
+        // NeedsYou via blocked, awaiting_input, wire_unread
+        assert_eq!(
+            pin_deck_slot_status(&state, &wire_unread, Some(&target("needs-blocked"))),
+            PinDeckSlotStatus::NeedsYou
+        );
+        assert_eq!(
+            pin_deck_slot_status(&state, &wire_unread, Some(&target("needs-awaiting"))),
+            PinDeckSlotStatus::NeedsYou
+        );
+        assert_eq!(
+            pin_deck_slot_status(&state, &wire_unread, Some(&target("needs-wire"))),
+            PinDeckSlotStatus::NeedsYou
+        );
+
+        // Active (also preserves needs_you / working flags independently for dot rendering)
+        state.active_lane_address = Some("vp/lane/working-session".into());
+        let active_working = inspect_pin_deck_slot(&state, &wire_unread, Some(&work_s));
+        assert_eq!(active_working.status, PinDeckSlotStatus::Active);
+        assert!(active_working.is_active && active_working.working);
+
+        // `devices_active == true` masks `is_active`
+        state.devices_active = true;
+        let masked = inspect_pin_deck_slot(&state, &wire_unread, Some(&work_s));
+        assert!(!masked.is_active);
+        assert_eq!(masked.status, PinDeckSlotStatus::Working);
+        state.devices_active = false;
+
+        // Multi-session: root working while focused is waiting still reports Working
+        let multi_session_lane: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "multi", "key": "vp/lane/multi"},
+            "state": "running",
+            "sessions": {
+                "root": 1,
+                "focused": 2,
+                "sessions": [
+                    {"key": 1, "agent": "claude", "mode": "gui", "progress": {"phase": "working", "now": null, "error": false}},
+                    {"key": 2, "agent": "shell", "mode": "tui", "progress": {"phase": "waiting", "now": null, "error": false}}
+                ]
+            }
+        }))
+        .unwrap();
+        state
+            .lanes_by_repo
+            .get_mut("/repos/vp")
+            .unwrap()
+            .push(multi_session_lane);
+        assert_eq!(
+            pin_deck_slot_status(&state, &wire_unread, Some(&target("multi"))),
+            PinDeckSlotStatus::Working
+        );
+
+        // Stopped repo in `processes` is classified as Offline consistently with MIDI feedback
+        state.processes.push(RepoPaneState {
+            path: "/repos/stopped".into(),
+            name: "stopped".into(),
+            expanded: false,
+            state: Some("stopped".into()),
+        });
+        state.lanes_by_repo.insert(
+            "/repos/stopped".into(),
+            vec![make_lane("stopped-lead", None, Some("working"))],
+        );
+        let stopped_target = PinLaneTarget {
+            path: "/repos/stopped".into(),
+            address: "vp/lane/stopped-lead".into(),
+        };
+        assert_eq!(
+            pin_deck_slot_status(&state, &wire_unread, Some(&stopped_target)),
+            PinDeckSlotStatus::Offline
+        );
     }
 }
