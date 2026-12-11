@@ -1,10 +1,12 @@
-//! v0.99.0 2-tier Lrail navigation bar with Phosphor-style `CreoIcon` vector glyphs:
+//! Compact 48px 2-tier Lrail navigation bar with official Phosphor `CreoIcon` vector glyphs:
 //! - Top tier (Agents): Lanes (with unread dot), World (with world-needs-you dot)
-//! - Bottom tier (User Tools): Actions, Devices, Settings, plus sidebar fold toggle
+//! - Bottom tier (User Tools): Actions, Devices, Settings
+//!
+//! Left sidebar fold toggle lives in the unified `CreoTitlebar`.
 
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoIcon, CreoIconName, CreoIconSize, PresenceDot, PresenceState, logical_px,
-    readable_brand_text, to_hsla, to_rgba, tokens,
+    readable_brand_text, to_rgba, tokens,
 };
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
@@ -15,13 +17,19 @@ use super::editor_host::EditorMetrics;
 use super::{NavSection, VpShell};
 use crate::pane::SidebarState;
 
+pub(crate) const LRAIL_BUTTON_SIZE_PX: f32 = 36.0;
+pub(crate) const LRAIL_BUTTON_RADIUS_PX: f32 = tokens::RADIUS_M;
+pub(crate) const LRAIL_BUTTON_GAP_PX: f32 = 6.0;
+pub(crate) const LRAIL_BADGE_DOT_DIAMETER_PX: f32 = 7.0;
+pub(crate) const LRAIL_BADGE_DOT_INSET_PX: f32 = 4.0;
+
 pub(crate) fn section_icon(section: NavSection) -> CreoIconName {
     match section {
-        NavSection::Lanes => CreoIconName::GitBranch,
-        NavSection::World => CreoIconName::Globe,
-        NavSection::Actions => CreoIconName::Check,
-        NavSection::Devices => CreoIconName::Sliders,
-        NavSection::Settings => CreoIconName::Gear,
+        NavSection::Lanes => CreoIconName::TreeStructure,
+        NavSection::World => CreoIconName::GlobeHemisphereWest,
+        NavSection::Actions => CreoIconName::Tray,
+        NavSection::Devices => CreoIconName::PlugsConnected,
+        NavSection::Settings => CreoIconName::GearSix,
     }
 }
 
@@ -63,7 +71,6 @@ pub(crate) fn render_lrail(
     let theme = cx.creo_theme();
     let unread = shell.total_unread_lanes();
     let world_attention = world_has_attention(&shell.ui.sidebar_state);
-    let show_caption = metrics.lrail_width >= 56.0;
     let icon_px = logical_px(metrics.lrail_icon_size);
 
     let nav_btn = |id: &'static str,
@@ -75,11 +82,10 @@ pub(crate) fn render_lrail(
         let label = section_label(section);
         let icon_name = section_icon(section);
 
-        let (bg, border, icon_color, label_color) = if selected {
+        let (bg, border, icon_color) = if selected {
             (
                 to_rgba(theme.brand_primary_subtle),
                 to_rgba(theme.brand_primary),
-                readable_brand_text(&theme, theme.brand_primary_subtle),
                 readable_brand_text(&theme, theme.brand_primary_subtle),
             )
         } else {
@@ -87,13 +93,13 @@ pub(crate) fn render_lrail(
                 to_rgba(theme.surface_surface).alpha(0.0),
                 to_rgba(theme.surface_border).alpha(0.0),
                 to_rgba(theme.text_secondary),
-                to_rgba(theme.text_tertiary),
             )
         };
         let hover_bg = to_rgba(theme.surface_bg_emphasis);
         let focus_ring = to_rgba(theme.focus_ring_color);
 
         let mut btn = div()
+            .relative()
             .id(id)
             .role(Role::Button)
             .aria_label(SharedString::from(label))
@@ -101,17 +107,15 @@ pub(crate) fn render_lrail(
             .tab_stop(true)
             .cursor_pointer()
             .w_full()
-            .py(logical_px(tokens::SPACING_XS))
-            .px(logical_px(2.0))
-            .rounded(logical_px(tokens::RADIUS_S))
+            .max_w(logical_px(LRAIL_BUTTON_SIZE_PX))
+            .h(logical_px(LRAIL_BUTTON_SIZE_PX))
+            .rounded(logical_px(LRAIL_BUTTON_RADIUS_PX))
             .bg(bg)
             .border_1()
             .border_color(border)
             .flex()
-            .flex_col()
             .items_center()
             .justify_center()
-            .gap(logical_px(2.0))
             .hover(move |s| if selected { s } else { s.bg(hover_bg) })
             .focus_visible(move |s| s.border_2().border_color(focus_ring))
             .on_click(cx.listener(move |shell, _ev, _win, cx| {
@@ -123,44 +127,20 @@ pub(crate) fn render_lrail(
                     .color(icon_color),
             );
 
-        if show_caption {
+        if badge_dot {
             btn = btn.child(
                 div()
-                    .text_size(logical_px(9.5))
-                    .font_weight(if selected {
-                        gpui::FontWeight::SEMIBOLD
-                    } else {
-                        gpui::FontWeight::NORMAL
-                    })
-                    .text_color(label_color)
-                    .truncate()
-                    .child(SharedString::from(label)),
+                    .absolute()
+                    .top(logical_px(LRAIL_BADGE_DOT_INSET_PX))
+                    .right(logical_px(LRAIL_BADGE_DOT_INSET_PX))
+                    .child(
+                        PresenceDot::new(dot_id, PresenceState::Grace)
+                            .diameter(LRAIL_BADGE_DOT_DIAMETER_PX),
+                    ),
             );
         }
 
-        if badge_dot {
-            div()
-                .relative()
-                .w_full()
-                .flex()
-                .justify_center()
-                .child(btn)
-                .child(
-                    div()
-                        .absolute()
-                        .top(logical_px(3.0))
-                        .right(logical_px(5.0))
-                        .child(PresenceDot::new(dot_id, PresenceState::Grace).diameter(7.0)),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .w_full()
-                .flex()
-                .justify_center()
-                .child(btn)
-                .into_any_element()
-        }
+        btn.into_any_element()
     };
 
     let top_agents = div()
@@ -168,7 +148,7 @@ pub(crate) fn render_lrail(
         .flex()
         .flex_col()
         .items_center()
-        .gap(logical_px(tokens::SPACING_XS))
+        .gap(logical_px(LRAIL_BUTTON_GAP_PX))
         .child(nav_btn(
             "lrail-lanes",
             NavSection::Lanes,
@@ -184,49 +164,12 @@ pub(crate) fn render_lrail(
             cx,
         ));
 
-    let toggle_icon = if shell.sidebar_open {
-        CreoIconName::SidebarLeft
-    } else {
-        CreoIconName::SidebarRight
-    };
-    let toggle_label = if shell.sidebar_open {
-        "Collapse Sidebar"
-    } else {
-        "Expand Sidebar"
-    };
-    let hover_bg = to_rgba(theme.surface_bg_emphasis);
-    let focus_ring = to_rgba(theme.focus_ring_color);
-
-    let toggle_btn = div()
-        .id("lrail-toggle-sidebar")
-        .role(Role::Button)
-        .aria_label(toggle_label)
-        .focusable()
-        .tab_stop(true)
-        .cursor_pointer()
-        .w_full()
-        .py(logical_px(tokens::SPACING_XS))
-        .rounded(logical_px(tokens::RADIUS_S))
-        .flex()
-        .items_center()
-        .justify_center()
-        .hover(move |s| s.bg(hover_bg))
-        .focus_visible(move |s| s.border_2().border_color(focus_ring))
-        .on_click(cx.listener(|shell, _ev, _win, cx| {
-            shell.toggle_sidebar(cx);
-        }))
-        .child(
-            CreoIcon::new(toggle_icon)
-                .size(CreoIconSize::Custom(icon_px))
-                .color(to_hsla(theme.text_secondary)),
-        );
-
     let bottom_tools = div()
         .w_full()
         .flex()
         .flex_col()
         .items_center()
-        .gap(logical_px(tokens::SPACING_XS))
+        .gap(logical_px(LRAIL_BUTTON_GAP_PX))
         .child(nav_btn(
             "lrail-actions",
             NavSection::Actions,
@@ -247,15 +190,7 @@ pub(crate) fn render_lrail(
             false,
             "lrail-settings-dot",
             cx,
-        ))
-        .child(
-            div()
-                .w_full()
-                .h(logical_px(1.0))
-                .my(logical_px(2.0))
-                .bg(to_rgba(theme.surface_border_subtle)),
-        )
-        .child(toggle_btn);
+        ));
 
     div()
         .size_full()
@@ -290,6 +225,30 @@ mod tests {
         let icons: std::collections::HashSet<CreoIconName> =
             all.iter().map(|&s| section_icon(s)).collect();
         assert_eq!(icons.len(), all.len());
+    }
+
+    #[test]
+    fn nav_sections_map_to_official_phosphor_icons() {
+        assert_eq!(section_icon(NavSection::Lanes), CreoIconName::TreeStructure);
+        assert_eq!(
+            section_icon(NavSection::World),
+            CreoIconName::GlobeHemisphereWest
+        );
+        assert_eq!(section_icon(NavSection::Actions), CreoIconName::Tray);
+        assert_eq!(
+            section_icon(NavSection::Devices),
+            CreoIconName::PlugsConnected
+        );
+        assert_eq!(section_icon(NavSection::Settings), CreoIconName::GearSix);
+    }
+
+    #[test]
+    fn compact_square_button_metrics_match_golden_ratio() {
+        assert_eq!(LRAIL_BUTTON_SIZE_PX, 36.0);
+        assert_eq!(LRAIL_BUTTON_RADIUS_PX, 8.0);
+        assert_eq!(LRAIL_BUTTON_GAP_PX, 6.0);
+        assert_eq!(LRAIL_BADGE_DOT_DIAMETER_PX, 7.0);
+        assert_eq!(LRAIL_BADGE_DOT_INSET_PX, 4.0);
     }
 
     #[test]

@@ -16,7 +16,7 @@ pub(crate) mod sidebar_ipc;
 pub(crate) mod state;
 
 use creo_ui_gpui::{CreoAppThemeExt, logical_px};
-use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, size};
+use gpui::{AppContext, Bounds, WindowBounds, WindowOptions, point, size};
 use gpui_platform::application;
 
 use crate::event_proxy::{RoutedEvent, WindowId};
@@ -122,11 +122,7 @@ pub fn run() -> anyhow::Result<()> {
                 logical_px(MIN_WINDOW_WIDTH as f32),
                 logical_px(MIN_WINDOW_HEIGHT as f32),
             )),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Vantage Point".into()),
-                appears_transparent: false,
-                traffic_light_position: None,
-            }),
+            titlebar: Some(crate::ui::titlebar::vp_titlebar_options()),
             focus: true,
             show: true,
             ..Default::default()

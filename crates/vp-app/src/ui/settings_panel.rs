@@ -1,18 +1,20 @@
 //! Settings sidebar panel (Wave 2-B full implementation):
 //! 1. Theme (Creo Design System 8 themes)
-//! 2. Default Repo Folder (`settings:pick_repo_root`)
-//! 3. Creo ID & Hub Auth (`auth:login`, `auth:logout`, `auth:cancel`)
-//! 4. Default Lane Agent & Model (`settings:save`)
-//! 5. `+` Menu & `⌘D` Shortcut Matrix (`new_pane_order`, `new_pane_hidden`, `quick_pane`)
-//! 6. Runtime & Maintenance (Idle Timeout, Log Level, Developer Mode, App Update, Daemon Restart)
+//! 2. Typography (UI & Monospace system font pickers with OS default fallback)
+//! 3. Default Repo Folder (`settings:pick_repo_root`)
+//! 4. Creo ID & Hub Auth (`auth:login`, `auth:logout`, `auth:cancel`)
+//! 5. Default Lane Agent & Model (`settings:save`)
+//! 6. `+` Menu & `⌘D` Shortcut Matrix (`new_pane_order`, `new_pane_hidden`, `quick_pane`)
+//! 7. Runtime & Maintenance (Idle Timeout, Log Level, Developer Mode, App Update, Daemon Restart)
 
 use std::collections::HashSet;
 
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
     CreoIconSize, CreoInput, CreoListGap, CreoPill, CreoPillSize, CreoPillVariant, CreoScrollList,
-    CreoSelect, CreoSurface, CreoSwitch, CreoSwitchSize, CreoThemeId, SurfaceElevation,
-    SurfacePadding, logical_px, to_hsla, to_rgba, tokens,
+    CreoSelect, CreoSurface, CreoSwitch, CreoSwitchSize, CreoThemeId, FontPlatform,
+    GPUI_SYSTEM_UI_FONT_SENTINEL, SurfaceElevation, SurfacePadding, logical_px, to_hsla, to_rgba,
+    tokens,
 };
 use gpui::{
     AnyElement, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
@@ -291,10 +293,61 @@ pub(crate) fn parse_idle_timeout_minutes(raw: &str) -> Option<i64> {
     (n > 0).then_some(n)
 }
 
+const MAX_VISIBLE_FONT_CANDIDATES: usize = 80;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FontSlotKind {
+    Ui,
+    Mono,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FontStatusDisplay {
+    pub(crate) pill_text: String,
+    pub(crate) variant: CreoPillVariant,
+    pub(crate) show_reset: bool,
+}
+
+pub(crate) fn describe_font_status(
+    configured: Option<&str>,
+    effective: Option<&SharedString>,
+    missing: bool,
+) -> FontStatusDisplay {
+    let configured_norm = crate::settings::normalized_font_name(configured);
+    match (configured_norm, effective, missing) {
+        (None, _, _) => FontStatusDisplay {
+            pill_text: "システム標準 (OS Default)".to_string(),
+            variant: CreoPillVariant::Neutral,
+            show_reset: false,
+        },
+        (Some(name), None, true) => FontStatusDisplay {
+            pill_text: format!("{name} (未検出・OS 標準で代替中)"),
+            variant: CreoPillVariant::Warning,
+            show_reset: true,
+        },
+        (Some(_), Some(eff), _) => FontStatusDisplay {
+            pill_text: eff.to_string(),
+            variant: CreoPillVariant::Brand,
+            show_reset: true,
+        },
+        (Some(name), None, false) => FontStatusDisplay {
+            pill_text: name,
+            variant: CreoPillVariant::Brand,
+            show_reset: true,
+        },
+    }
+}
+
 pub(crate) struct SettingsPanelState {
     pub(crate) scroll: ScrollHandle,
     pub(crate) idle_input: Entity<CreoInput>,
     pub(crate) model_input: Entity<CreoInput>,
+    pub(crate) ui_font_filter: Entity<CreoInput>,
+    pub(crate) mono_font_filter: Entity<CreoInput>,
+    pub(crate) ui_font_scroll: ScrollHandle,
+    pub(crate) mono_font_scroll: ScrollHandle,
+    pub(crate) ui_font_picker_open: bool,
+    pub(crate) mono_font_picker_open: bool,
     pub(crate) checking_update: bool,
     pub(crate) optimistic_new_pane: Option<NewPaneMatrixState>,
     pub(crate) latest_new_pane_seq: i64,
@@ -328,10 +381,23 @@ impl SettingsPanelState {
                 });
             })
         });
+        let ui_font_filter =
+            cx.new(|cx| CreoInput::new("フォント名を検索（例: Gen Interface, Hiragino）…", cx));
+        let mono_font_filter =
+            cx.new(|cx| CreoInput::new("等幅フォントを検索（例: UDEV Gothic, Menlo）…", cx));
+        cx.observe(&ui_font_filter, |_, _, cx| cx.notify()).detach();
+        cx.observe(&mono_font_filter, |_, _, cx| cx.notify())
+            .detach();
         Self {
             scroll: ScrollHandle::new(),
             idle_input,
             model_input,
+            ui_font_filter,
+            mono_font_filter,
+            ui_font_scroll: ScrollHandle::new(),
+            mono_font_scroll: ScrollHandle::new(),
+            ui_font_picker_open: false,
+            mono_font_picker_open: false,
             checking_update: false,
             optimistic_new_pane: None,
             latest_new_pane_seq: 0,
@@ -524,7 +590,10 @@ pub(crate) fn render_settings_panel(
             .into_any_element(),
     );
 
-    // --- 2. Default Repo Folder ---
+    // --- 2. Typography (フォント) ---
+    cards.push(render_typography_card(shell, &theme, cx));
+
+    // --- 3. Default Repo Folder ---
     let repo_root_display = snap
         .default_repo_root
         .as_deref()
@@ -562,7 +631,7 @@ pub(crate) fn render_settings_panel(
             .into_any_element(),
     );
 
-    // --- 3. Creo ID & Hub Auth ---
+    // --- 4. Creo ID & Hub Auth ---
     let hub_ipc = auth_action_ipc(in_flight, "hub", hub_valid);
     let creo_ipc = auth_action_ipc(in_flight, "creo", creo_valid);
     cards.push(
@@ -672,7 +741,7 @@ pub(crate) fn render_settings_panel(
             .into_any_element(),
     );
 
-    // --- 4. Default Lane Agent & Model ---
+    // --- 5. Default Lane Agent & Model ---
     let mut agent_card = section_card(&theme, "Default Lane Agent & Model");
     if !snap.daemon_reachable {
         agent_card = agent_card.child(
@@ -747,7 +816,7 @@ pub(crate) fn render_settings_panel(
     }
     cards.push(agent_card.into_any_element());
 
-    // --- 5. + Menu & ⌘D Shortcut Matrix ---
+    // --- 6. + Menu & ⌘D Shortcut Matrix ---
     let mut matrix_card = section_card(
         &theme,
         &format!("+ メニューと {QUICK_SHORTCUT_LABEL} ショートカット"),
@@ -771,7 +840,7 @@ pub(crate) fn render_settings_panel(
     }
     cards.push(matrix_card.into_any_element());
 
-    // --- 6. Runtime & Maintenance ---
+    // --- 7. Runtime & Maintenance ---
     let mut runtime_card = section_card(&theme, "Runtime & Maintenance");
 
     // Idle timeout
@@ -1078,7 +1147,7 @@ pub(crate) fn render_settings_panel(
                 .items_center()
                 .gap(logical_px(tokens::SPACING_XS))
                 .child(
-                    CreoIcon::new(CreoIconName::Gear)
+                    CreoIcon::new(super::lrail::section_icon(super::NavSection::Settings))
                         .size(CreoIconSize::S)
                         .color(to_hsla(theme.text_secondary)),
                 )
@@ -1132,6 +1201,454 @@ fn section_card(theme: &creo_ui_gpui::CreoTheme, title: &str) -> CreoSurface {
                 .text_color(to_rgba(theme.text_secondary))
                 .child(SharedString::from(title.to_string())),
         )
+}
+
+fn apply_preview_font<E: Styled>(mut el: E, family: Option<&str>, is_mono: bool) -> E {
+    let platform = FontPlatform::current();
+    let ts = el.text_style();
+    ts.font_family = Some(match family {
+        Some(fam) => SharedString::from(fam.to_owned()),
+        None if is_mono => SharedString::new_static(platform.default_mono_family()),
+        None => SharedString::new_static(GPUI_SYSTEM_UI_FONT_SENTINEL),
+    });
+    ts.font_fallbacks = Some(if is_mono {
+        platform.mono_fallbacks()
+    } else {
+        platform.ui_fallbacks()
+    });
+    el
+}
+
+fn render_typography_card(
+    shell: &VpShell,
+    theme: &creo_ui_gpui::CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let ((effective_ui, ui_missing), (effective_mono, mono_missing)) =
+        shell.resolved_font_settings();
+
+    let ui_block = render_font_slot_block(
+        shell,
+        theme,
+        FontSlotKind::Ui,
+        shell.ui.settings.ui_font_family.as_deref(),
+        effective_ui.as_ref(),
+        ui_missing,
+        cx,
+    );
+    let mono_block = render_font_slot_block(
+        shell,
+        theme,
+        FontSlotKind::Mono,
+        shell.ui.settings.mono_font_family.as_deref(),
+        effective_mono.as_ref(),
+        mono_missing,
+        cx,
+    );
+
+    CreoSurface::new()
+        .elevation(SurfaceElevation::Card)
+        .padding(SurfacePadding::S)
+        .map_div(|d| {
+            d.w_full()
+                .flex()
+                .flex_col()
+                .gap(logical_px(tokens::SPACING_S))
+        })
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(logical_px(tokens::SPACING_XS))
+                        .child(
+                            div()
+                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(to_rgba(theme.text_secondary))
+                                .child("Typography (フォント)"),
+                        )
+                        .child(
+                            div()
+                                .text_size(logical_px(10.0))
+                                .text_color(to_rgba(theme.text_tertiary))
+                                .child(SharedString::from(format!(
+                                    "{} 書体",
+                                    shell.installed_fonts.len()
+                                ))),
+                        ),
+                )
+                .child(
+                    CreoButton::new("settings-fonts-reload", "再読込")
+                        .variant(CreoButtonVariant::Ghost)
+                        .size(CreoButtonSize::S)
+                        .on_click(cx.listener(|shell, _ev, window, cx| {
+                            shell.reload_system_fonts(window, cx);
+                        })),
+                ),
+        )
+        .child(ui_block)
+        .child(
+            div()
+                .w_full()
+                .pt(logical_px(tokens::SPACING_XS))
+                .border_t_1()
+                .border_color(to_rgba(theme.surface_border_subtle))
+                .child(mono_block),
+        )
+        .into_any_element()
+}
+
+fn render_font_slot_block(
+    shell: &VpShell,
+    theme: &creo_ui_gpui::CreoTheme,
+    kind: FontSlotKind,
+    configured: Option<&str>,
+    effective: Option<&SharedString>,
+    missing: bool,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let (id_prefix, label, preview_sample, picker_open, filter_input, scroll_handle, is_mono) =
+        match kind {
+            FontSlotKind::Ui => (
+                "ui",
+                "メイン UI フォント",
+                "Aa あいう 0123 — Vantage Point",
+                shell.settings_panel.ui_font_picker_open,
+                shell.settings_panel.ui_font_filter.clone(),
+                shell.settings_panel.ui_font_scroll.clone(),
+                false,
+            ),
+            FontSlotKind::Mono => (
+                "mono",
+                "等幅フォント (Code / Console)",
+                "fn main() { /* あいう 0123 */ }",
+                shell.settings_panel.mono_font_picker_open,
+                shell.settings_panel.mono_font_filter.clone(),
+                shell.settings_panel.mono_font_scroll.clone(),
+                true,
+            ),
+        };
+
+    let status = describe_font_status(configured, effective, missing);
+    let is_os_default = crate::settings::normalized_font_name(configured).is_none();
+
+    let mut actions = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(
+            CreoButton::new(
+                SharedString::from(format!("settings-font-toggle-{id_prefix}")),
+                if picker_open {
+                    "閉じる"
+                } else {
+                    "変更…"
+                },
+            )
+            .variant(if picker_open {
+                CreoButtonVariant::Primary
+            } else {
+                CreoButtonVariant::Secondary
+            })
+            .size(CreoButtonSize::S)
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                match kind {
+                    FontSlotKind::Ui => {
+                        let next = !shell.settings_panel.ui_font_picker_open;
+                        shell.settings_panel.ui_font_picker_open = next;
+                        if next {
+                            shell.settings_panel.mono_font_picker_open = false;
+                        }
+                    }
+                    FontSlotKind::Mono => {
+                        let next = !shell.settings_panel.mono_font_picker_open;
+                        shell.settings_panel.mono_font_picker_open = next;
+                        if next {
+                            shell.settings_panel.ui_font_picker_open = false;
+                        }
+                    }
+                }
+                cx.notify();
+            })),
+        );
+    if status.show_reset {
+        actions = actions.child(
+            CreoButton::new(
+                SharedString::from(format!("settings-font-reset-{id_prefix}")),
+                "OS 標準に戻す",
+            )
+            .variant(CreoButtonVariant::Ghost)
+            .size(CreoButtonSize::S)
+            .on_click(cx.listener(move |shell, _ev, _win, cx| match kind {
+                FontSlotKind::Ui => shell.set_ui_font_family(None, cx),
+                FontSlotKind::Mono => shell.set_mono_font_family(None, cx),
+            })),
+        );
+    }
+
+    let preview_box = apply_preview_font(
+        div()
+            .w_full()
+            .px(logical_px(tokens::SPACING_XS))
+            .py(logical_px(4.0))
+            .rounded(logical_px(tokens::RADIUS_XS))
+            .bg(to_rgba(theme.surface_bg_subtle))
+            .border_1()
+            .border_color(to_rgba(theme.surface_border_subtle))
+            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+            .text_color(to_rgba(theme.text_primary))
+            .truncate()
+            .child(preview_sample),
+        effective.map(SharedString::as_ref),
+        is_mono,
+    );
+
+    let mut block = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(to_rgba(theme.text_primary))
+                .child(label),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .max_w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(logical_px(tokens::LAYOUT_GAP_TIGHT))
+                .child(
+                    CreoPill::new(SharedString::from(status.pill_text))
+                        .variant(status.variant)
+                        .size(CreoPillSize::S),
+                ),
+        )
+        .child(preview_box)
+        .child(actions);
+
+    if picker_open {
+        let query = filter_input.read(cx).text().to_string();
+        let filtered = crate::settings::filter_font_names(&shell.installed_fonts, &query);
+        let total_matches = filtered.len();
+        let hover_bg = to_rgba(theme.surface_bg_emphasis);
+        let active_bg = to_rgba(theme.brand_primary_subtle);
+        let active_border = to_rgba(theme.brand_primary);
+        let transparent = to_rgba(theme.surface_surface).alpha(0.0);
+
+        let mut search_row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(logical_px(tokens::LAYOUT_GAP_TIGHT))
+            .child(div().flex_1().min_w_0().child(filter_input.clone()));
+        if !query.is_empty() {
+            let clear_input = filter_input.clone();
+            search_row = search_row.child(
+                CreoButton::new(
+                    SharedString::from(format!("settings-font-clear-{id_prefix}")),
+                    "✕",
+                )
+                .variant(CreoButtonVariant::Ghost)
+                .size(CreoButtonSize::S)
+                .on_click(move |_ev, window, cx| {
+                    clear_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+                }),
+            );
+        }
+
+        let mut list = div()
+            .id(SharedString::from(format!(
+                "settings-font-list-{id_prefix}"
+            )))
+            .role(Role::List)
+            .w_full()
+            .max_h(logical_px(180.0))
+            .overflow_y_scroll()
+            .track_scroll(&scroll_handle)
+            .rounded(logical_px(tokens::RADIUS_S))
+            .border_1()
+            .border_color(to_rgba(theme.surface_border))
+            .bg(to_rgba(theme.surface_bg_subtle))
+            .p(logical_px(tokens::LAYOUT_GAP_TIGHT))
+            .flex()
+            .flex_col()
+            .gap(logical_px(2.0));
+
+        // Always keep OS Default pinned at the top of the list.
+        let default_row = div()
+            .id(SharedString::from(format!(
+                "settings-font-opt-{id_prefix}-os-default"
+            )))
+            .role(Role::Button)
+            .cursor_pointer()
+            .w_full()
+            .px(logical_px(tokens::SPACING_XS))
+            .py(logical_px(4.0))
+            .rounded(logical_px(tokens::RADIUS_XS))
+            .bg(if is_os_default {
+                active_bg
+            } else {
+                transparent
+            })
+            .border_1()
+            .border_color(if is_os_default {
+                active_border
+            } else {
+                transparent
+            })
+            .hover(move |s| s.bg(hover_bg))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(logical_px(tokens::SPACING_XS))
+            .on_click(cx.listener(move |shell, _ev, _win, cx| match kind {
+                FontSlotKind::Ui => shell.set_ui_font_family(None, cx),
+                FontSlotKind::Mono => shell.set_mono_font_family(None, cx),
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .font_weight(if is_os_default {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(to_rgba(theme.text_primary))
+                    .truncate()
+                    .child("システム標準 (OS Default)"),
+            )
+            .child(apply_preview_font(
+                div()
+                    .flex_shrink_0()
+                    .text_size(logical_px(10.5))
+                    .text_color(to_rgba(theme.text_tertiary))
+                    .child("Aa あ 01"),
+                None,
+                is_mono,
+            ));
+        list = list.child(default_row);
+
+        if filtered.is_empty() {
+            let empty_msg = if query.trim().is_empty() {
+                "システムフォントが取得できませんでした（再読込をお試しください）"
+            } else {
+                "一致するフォントが見つかりません"
+            };
+            list = list.child(
+                div()
+                    .w_full()
+                    .px(logical_px(tokens::SPACING_XS))
+                    .py(logical_px(tokens::SPACING_XS))
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(theme.text_tertiary))
+                    .child(empty_msg),
+            );
+        } else {
+            for (idx, font_name) in filtered
+                .iter()
+                .take(MAX_VISIBLE_FONT_CANDIDATES)
+                .enumerate()
+            {
+                let is_selected = effective.is_some_and(|eff| eff.as_ref() == *font_name);
+                let chosen = (*font_name).to_string();
+                let row = div()
+                    .id(SharedString::from(format!(
+                        "settings-font-opt-{id_prefix}-{idx}"
+                    )))
+                    .role(Role::Button)
+                    .cursor_pointer()
+                    .w_full()
+                    .px(logical_px(tokens::SPACING_XS))
+                    .py(logical_px(4.0))
+                    .rounded(logical_px(tokens::RADIUS_XS))
+                    .bg(if is_selected { active_bg } else { transparent })
+                    .border_1()
+                    .border_color(if is_selected {
+                        active_border
+                    } else {
+                        transparent
+                    })
+                    .hover(move |s| s.bg(hover_bg))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(logical_px(tokens::SPACING_XS))
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| match kind {
+                        FontSlotKind::Ui => shell.set_ui_font_family(Some(chosen.clone()), cx),
+                        FontSlotKind::Mono => {
+                            shell.set_mono_font_family(Some(chosen.clone()), cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                            .font_weight(if is_selected {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(to_rgba(theme.text_primary))
+                            .truncate()
+                            .child(SharedString::from((*font_name).to_string())),
+                    )
+                    .child(apply_preview_font(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(logical_px(10.5))
+                            .text_color(to_rgba(theme.text_tertiary))
+                            .child("Aa あ 01"),
+                        Some(font_name),
+                        is_mono,
+                    ));
+                list = list.child(row);
+            }
+
+            if total_matches > MAX_VISIBLE_FONT_CANDIDATES {
+                let remaining = total_matches - MAX_VISIBLE_FONT_CANDIDATES;
+                list = list.child(
+                    div()
+                        .w_full()
+                        .px(logical_px(tokens::SPACING_XS))
+                        .py(logical_px(4.0))
+                        .text_size(logical_px(10.0))
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .child(SharedString::from(format!(
+                            "他 {remaining} 件 — 検索で絞り込めます"
+                        ))),
+                );
+            }
+        }
+
+        block = block.child(search_row).child(list);
+    }
+
+    block.into_any_element()
 }
 
 fn render_new_pane_matrix(
@@ -1508,5 +2025,24 @@ mod tests {
         assert_eq!(parse_idle_timeout_minutes("-5"), None);
         assert_eq!(parse_idle_timeout_minutes(""), None);
         assert_eq!(parse_idle_timeout_minutes("abc"), None);
+    }
+
+    #[test]
+    fn font_status_display_handles_default_installed_and_missing_states() {
+        let os_default = describe_font_status(None, None, false);
+        assert_eq!(os_default.pill_text, "システム標準 (OS Default)");
+        assert_eq!(os_default.variant, CreoPillVariant::Neutral);
+        assert!(!os_default.show_reset);
+
+        let eff = SharedString::from("UDEV Gothic NF");
+        let installed = describe_font_status(Some("udev gothic nf"), Some(&eff), false);
+        assert_eq!(installed.pill_text, "UDEV Gothic NF");
+        assert_eq!(installed.variant, CreoPillVariant::Brand);
+        assert!(installed.show_reset);
+
+        let missing = describe_font_status(Some("Removed Font"), None, true);
+        assert_eq!(missing.pill_text, "Removed Font (未検出・OS 標準で代替中)");
+        assert_eq!(missing.variant, CreoPillVariant::Warning);
+        assert!(missing.show_reset);
     }
 }

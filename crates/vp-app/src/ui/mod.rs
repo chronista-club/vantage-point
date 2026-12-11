@@ -6,9 +6,11 @@ pub mod devices_panel;
 pub mod editor_host;
 pub mod lanes_panel;
 pub mod lrail;
+pub mod midi_navigation;
 pub mod rrail;
 pub mod settings_panel;
 pub mod status_strip;
+pub mod titlebar;
 pub mod workspace;
 pub mod world_panel;
 
@@ -16,13 +18,14 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use creo_ui_gpui::{
-    CreoAppThemeExt, CreoPill, CreoPillSize, CreoPillVariant, CreoSurface, CreoTextarea,
-    SurfaceElevation, SurfacePadding, TextareaSubmitMode, logical_px, to_rgba, tokens,
+    CreoAppThemeExt, CreoEdgeShell, CreoPill, CreoPillSize, CreoPillVariant, CreoSpatialExt,
+    CreoSurface, CreoTextarea, DeckDirection, PeekAxis, SurfaceElevation, SurfacePadding,
+    TextareaSubmitMode, deck_direction, logical_px, to_rgba, tokens,
 };
 use gpui::{
-    App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyBinding, Menu, MenuItem, ParentElement, Render, ScrollHandle, SharedString,
-    Styled, Window, WindowBounds, actions, div,
+    AnyElement, App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyBinding, Menu, MenuItem, ParentElement, Render,
+    ScrollHandle, SharedString, Styled, Window, WindowBounds, actions, div,
 };
 
 use crate::app::boot::WindowRuntime;
@@ -99,12 +102,57 @@ pub enum NavSection {
     Settings,
 }
 
+impl NavSection {
+    #[must_use]
+    pub(crate) const fn order(self) -> usize {
+        match self {
+            Self::Lanes => 0,
+            Self::World => 1,
+            Self::Actions => 2,
+            Self::Devices => 3,
+            Self::Settings => 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SidebarMotionState {
+    pub(crate) deck_direction: Option<DeckDirection>,
+    pub(crate) deck_generation: u64,
+    pub(crate) reveal_generation: u64,
+}
+
+impl SidebarMotionState {
+    pub(crate) fn on_section_change(&mut self, prev: NavSection, next: NavSection) {
+        if let Some(dir) = deck_direction(Some(prev.order()), next.order()) {
+            self.deck_direction = Some(dir);
+            self.deck_generation = self.deck_generation.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn on_sidebar_visibility_change(&mut self, was_open: bool, now_open: bool) {
+        if !now_open {
+            self.deck_direction = None;
+        } else if !was_open {
+            self.deck_direction = None;
+            self.reveal_generation = self.reveal_generation.wrapping_add(1);
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn should_animate_reveal(&self, reduced_motion: bool) -> bool {
+        !reduced_motion && self.reveal_generation > 0
+    }
+}
+
 pub struct VpShell {
     pub(crate) runtime: WindowRuntime,
     pub(crate) ui: UiState,
     midi_target: MidiTarget<WindowId>,
+    pub(crate) midi_nav: midi_navigation::MidiNavigationState,
     pub(crate) active_section: NavSection,
     pub(crate) sidebar_open: bool,
+    pub(crate) sidebar_motion: SidebarMotionState,
     pub(crate) lanes_scroll: ScrollHandle,
     pub(crate) chat_scroll: ScrollHandle,
     pub(crate) chat_input: Entity<CreoTextarea>,
@@ -118,6 +166,7 @@ pub struct VpShell {
     pub(crate) actions_panel: actions_panel::ActionsPanelState,
     pub(crate) devices_panel: devices_panel::DevicesPanelState,
     pub(crate) settings_panel: settings_panel::SettingsPanelState,
+    pub(crate) installed_fonts: Vec<String>,
     focus_handle: FocusHandle,
 }
 
@@ -182,7 +231,11 @@ impl VpShell {
             .shell_layout()
             .map_or(DEFAULT_SIDEBAR_WIDTH_PX, |l| l.sidebar_width as f32);
         let editor_host = editor_host::init_vp_editor_host(initial_sidebar_width, cx);
-        cx.observe(&editor_host, |_, _, cx| cx.notify()).detach();
+        cx.observe(&editor_host, |shell, _, cx| {
+            shell.sync_midi_feedback(cx);
+            cx.notify();
+        })
+        .detach();
         let lanes_panel = lanes_panel::LanesPanelState::new(cx);
         let actions_panel = actions_panel::ActionsPanelState::new(cx);
         cx.observe(&actions_panel.capture_input, |_, _, cx| cx.notify())
@@ -199,10 +252,14 @@ impl VpShell {
         .detach();
 
         // Sync OS window focus state for daemon active-lane & MIDI target ownership.
-        cx.observe_window_activation(window, |shell, window, _cx| {
+        cx.observe_window_activation(window, |shell, window, cx| {
             let active = window.is_window_active();
             if active {
                 shell.midi_target.focus(shell.runtime.window_id);
+                shell.midi_nav.invalidate_feedback();
+                shell.sync_midi_feedback(cx);
+            } else {
+                shell.midi_nav.clear_held();
             }
             on_window::focused(&mut shell.ui, &shell.runtime, active);
         })
@@ -215,6 +272,7 @@ impl VpShell {
             let _ = close_weak.update(cx, |shell, _cx| {
                 shell.board_ui.teardown();
                 shell.midi_target.close(shell.runtime.window_id);
+                shell.midi_nav.clear_held();
                 on_window::close_requested(&mut shell.ui, &shell.runtime, metrics);
             });
             true
@@ -240,13 +298,26 @@ impl VpShell {
         .detach();
 
         let board_ui = board_pane::BoardUiState::new(runtime.rt_handle.clone());
+        let installed_fonts =
+            crate::settings::sanitize_system_font_names(window.text_system().all_font_names());
+        let (initial_ui_font, _) = crate::settings::resolve_effective_font(
+            ui.settings.ui_font_family.as_deref(),
+            &installed_fonts,
+        );
+        let (initial_mono_font, _) = crate::settings::resolve_effective_font(
+            ui.settings.mono_font_family.as_deref(),
+            &installed_fonts,
+        );
+        cx.set_creo_font_families(initial_ui_font, initial_mono_font);
 
         Self {
             runtime,
             ui,
             midi_target,
+            midi_nav: midi_navigation::MidiNavigationState::default(),
             active_section: NavSection::Lanes,
             sidebar_open,
+            sidebar_motion: SidebarMotionState::default(),
             lanes_scroll: ScrollHandle::new(),
             chat_scroll: ScrollHandle::new(),
             chat_input,
@@ -259,6 +330,7 @@ impl VpShell {
             actions_panel,
             devices_panel: devices_panel::DevicesPanelState::default(),
             settings_panel,
+            installed_fonts,
             focus_handle,
         }
     }
@@ -270,6 +342,7 @@ impl VpShell {
         let mut saw_settings_fetched = false;
         let mut saw_activity_update = false;
         let mut saw_gears_event = false;
+        let mut midi_device_events: Vec<serde_json::Value> = Vec::new();
         let mut touched_terminals: Vec<(String, u32)> = Vec::new();
         for routed in batch {
             match &routed.event {
@@ -291,8 +364,17 @@ impl VpShell {
                     self.board_ui.selected_item_by_lane.clear();
                 }
                 AppEvent::DeviceEvent { payload } => {
-                    if payload.get("kind").and_then(|v| v.as_str()) == Some("gears") {
+                    let kind = payload.get("kind").and_then(|v| v.as_str());
+                    if kind == Some("gears") {
                         saw_gears_event = true;
+                    }
+                    if (routed.window_id.is_none() || self.runtime.proxy.accepts(routed.scope))
+                        && matches!(
+                            kind,
+                            Some("script_action" | "control_event" | "device_disconnected")
+                        )
+                    {
+                        midi_device_events.push(payload.clone());
                     }
                 }
                 AppEvent::WireHistoryResult { address, payload } => {
@@ -354,6 +436,10 @@ impl VpShell {
             cx.quit();
             return;
         }
+        // Dispatch MIDI navigation actions after `dispatch_routed_event` so `sidebar_state` is up to date.
+        for payload in midi_device_events {
+            self.handle_midi_device_event(&payload, cx);
+        }
         // Drain OSC 52 clipboard writes queued by live terminal output.
         for clip_text in self.ui.pending_clipboard_writes.drain(..) {
             cx.write_to_clipboard(ClipboardItem::new_string(clip_text));
@@ -373,6 +459,7 @@ impl VpShell {
         self.flush_pending_followups();
         self.sync_rrail_subscriptions();
         self.ensure_active_board_loaded();
+        self.sync_midi_feedback(cx);
         if saw_gears_event
             && self.active_section == NavSection::Devices
             && !self.devices_panel.pending_request
@@ -432,12 +519,20 @@ impl VpShell {
         }
         if !self.sidebar_open {
             self.sidebar_open = true;
+            self.sidebar_motion
+                .on_sidebar_visibility_change(false, true);
+        } else {
+            self.sidebar_motion.on_section_change(prev, section);
         }
+        self.sync_midi_feedback(cx);
         cx.notify();
     }
 
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        let was_open = self.sidebar_open;
         self.sidebar_open = !self.sidebar_open;
+        self.sidebar_motion
+            .on_sidebar_visibility_change(was_open, self.sidebar_open);
         let width = self
             .ui
             .persist
@@ -500,7 +595,12 @@ impl VpShell {
         address: String,
         cx: &mut Context<Self>,
     ) {
+        let prev = self.active_section;
         self.active_section = NavSection::Lanes;
+        if self.sidebar_open {
+            self.sidebar_motion
+                .on_section_change(prev, NavSection::Lanes);
+        }
         self.ui.viewing_lanes_section = true;
         self.board_ui.confirm_clear = false;
         self.devices_panel.pending_takeover = None;
@@ -517,6 +617,7 @@ impl VpShell {
         self.send_sidebar_ipc(&msg);
         self.sync_rrail_subscriptions();
         self.ensure_active_board_loaded();
+        self.sync_midi_feedback(cx);
         cx.notify();
     }
 
@@ -529,6 +630,67 @@ impl VpShell {
         cx.notify();
     }
 
+    pub(crate) fn resolved_font_settings(
+        &self,
+    ) -> ((Option<SharedString>, bool), (Option<SharedString>, bool)) {
+        let ui = crate::settings::resolve_effective_font(
+            self.ui.settings.ui_font_family.as_deref(),
+            &self.installed_fonts,
+        );
+        let mono = crate::settings::resolve_effective_font(
+            self.ui.settings.mono_font_family.as_deref(),
+            &self.installed_fonts,
+        );
+        (ui, mono)
+    }
+
+    pub(crate) fn sync_font_families(&mut self, cx: &mut Context<Self>) {
+        let ((effective_ui, _), (effective_mono, _)) = self.resolved_font_settings();
+        cx.set_creo_font_families(effective_ui, effective_mono.clone());
+        for view in self.terminal_views.values() {
+            view.update(cx, |v, cx| {
+                if v.set_font_family(effective_mono.clone()) {
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    pub(crate) fn reload_system_fonts(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.installed_fonts =
+            crate::settings::sanitize_system_font_names(window.text_system().all_font_names());
+        self.sync_font_families(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_ui_font_family(&mut self, next: Option<String>, cx: &mut Context<Self>) {
+        let normalized = crate::settings::normalized_font_name(next.as_deref());
+        if self.ui.settings.ui_font_family == normalized {
+            return;
+        }
+        self.ui.settings.ui_font_family = normalized;
+        if let Err(err) = self.ui.settings.save() {
+            tracing::warn!(error = %err, "failed to save ui_font_family to vp-app.toml");
+            self.ui.last_error = Some(format!("フォント設定の保存に失敗しました: {err}"));
+        }
+        self.sync_font_families(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_mono_font_family(&mut self, next: Option<String>, cx: &mut Context<Self>) {
+        let normalized = crate::settings::normalized_font_name(next.as_deref());
+        if self.ui.settings.mono_font_family == normalized {
+            return;
+        }
+        self.ui.settings.mono_font_family = normalized;
+        if let Err(err) = self.ui.settings.save() {
+            tracing::warn!(error = %err, "failed to save mono_font_family to vp-app.toml");
+            self.ui.last_error = Some(format!("フォント設定の保存に失敗しました: {err}"));
+        }
+        self.sync_font_families(cx);
+        cx.notify();
+    }
+
     pub(crate) fn ensure_terminal_view(
         &mut self,
         lane: &str,
@@ -538,10 +700,13 @@ impl VpShell {
     ) -> Entity<crate::terminal::view::TerminalSessionView> {
         let key = (lane.to_string(), session);
         let emulator = self.ui.ensure_terminal_emulator(lane, session);
+        let (_, (effective_mono, _)) = self.resolved_font_settings();
         if let Some(existing) = self.terminal_views.get(&key) {
             if existing.read(cx).shares_emulator(&emulator) {
                 existing.update(cx, |view, cx| {
-                    if view.set_font_size(font_size_px) {
+                    let size_changed = view.set_font_size(font_size_px);
+                    let family_changed = view.set_font_family(effective_mono.clone());
+                    if size_changed || family_changed {
                         cx.notify();
                     }
                 });
@@ -557,6 +722,7 @@ impl VpShell {
                 lane_owned, session, emulator, proxy, rt_handle, cx,
             );
             view.set_font_size(font_size_px);
+            view.set_font_family(effective_mono);
             view
         });
         cx.observe(&entity, |_, _, cx| cx.notify()).detach();
@@ -672,26 +838,29 @@ impl Focusable for VpShell {
 impl Render for VpShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drain_voice_result(window, cx);
+        self.sync_font_families(cx);
         let theme = cx.creo_theme();
         self.ui.terminal_palette =
             crate::terminal::emulator::TerminalPalette::from_creo_theme(&theme);
         let editor_metrics = editor_host::read_editor_metrics(&self.editor_host, cx);
+        self.sync_midi_feedback(cx);
         let lrail_width = editor_metrics.lrail_width;
         let sidebar_width = editor_metrics.sidebar_width;
 
+        let titlebar = titlebar::render_titlebar(self, cx);
         let lrail = lrail::render_lrail(self, editor_metrics, cx);
-        let sidebar_panel = match self.active_section {
+        let sidebar_panel = self.sidebar_open.then(|| match self.active_section {
             NavSection::Lanes => lanes_panel::render_lanes_panel(self, editor_metrics, cx),
             NavSection::World => world_panel::render_world_panel(self, cx),
             NavSection::Actions => actions_panel::render_actions_panel(self, cx),
             NavSection::Devices => devices_panel::render_devices_panel(self, cx),
             NavSection::Settings => settings_panel::render_settings_panel(self, window, cx),
-        };
+        });
         let main_area = workspace::render_workspace(self, window, cx);
         let rrail = rrail::render_rrail(self, cx);
         let status_strip = status_strip::render_status_strip(self, editor_metrics, cx);
 
-        let mut body_row = div().flex_1().min_h_0().w_full().flex().flex_row().child(
+        let mut left_edge = div().h_full().flex().flex_row().child(
             div()
                 .w(logical_px(lrail_width))
                 .h_full()
@@ -699,80 +868,118 @@ impl Render for VpShell {
                 .child(lrail),
         );
 
-        if self.sidebar_open {
-            body_row = body_row.child(
+        if let Some(panel) = sidebar_panel {
+            let reduced_motion = cx.creo_reduced_motion();
+            let deck_panel = div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .child(panel)
+                .with_deck_enter(
+                    ("vp-sidebar-deck", self.sidebar_motion.deck_generation),
+                    self.sidebar_motion.deck_direction,
+                    reduced_motion,
+                );
+            let reveal_surface = div()
+                .size_full()
+                .border_r_1()
+                .border_color(to_rgba(theme.surface_border_subtle))
+                .bg(to_rgba(theme.surface_bg_subtle))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(deck_panel)
+                .with_panel_reveal(
+                    ("vp-sidebar-reveal", self.sidebar_motion.reveal_generation),
+                    PeekAxis::Horizontal,
+                    !self.sidebar_motion.should_animate_reveal(reduced_motion),
+                );
+            left_edge = left_edge.child(
                 div()
                     .w(logical_px(sidebar_width))
                     .h_full()
                     .flex_shrink_0()
-                    .border_r_1()
-                    .border_color(to_rgba(theme.surface_border_subtle))
-                    .bg(to_rgba(theme.surface_bg_subtle))
-                    .flex()
-                    .flex_col()
                     .overflow_hidden()
-                    .child(sidebar_panel),
+                    .child(reveal_surface),
             );
         }
 
-        let mut main_col = div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(to_rgba(theme.surface_bg_base));
+        let error_banner = self.ui.last_error.clone().map(|err_msg| {
+            CreoSurface::new()
+                .elevation(SurfaceElevation::Emphasis)
+                .padding(SurfacePadding::Xs)
+                .bordered(false)
+                .map_div(|d| {
+                    d.w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(logical_px(tokens::SPACING_S))
+                })
+                .child(
+                    CreoPill::new(SharedString::from(err_msg))
+                        .variant(CreoPillVariant::Error)
+                        .size(CreoPillSize::S),
+                )
+                .child(
+                    creo_ui_gpui::CreoButton::new("dismiss-error", "✕")
+                        .variant(creo_ui_gpui::CreoButtonVariant::Ghost)
+                        .size(creo_ui_gpui::CreoButtonSize::S)
+                        .on_click(cx.listener(|shell, _ev, _win, cx| {
+                            shell.dismiss_error(cx);
+                        })),
+                )
+                .into_any_element()
+        });
 
-        if let Some(err_msg) = self.ui.last_error.clone() {
-            main_col = main_col.child(
-                CreoSurface::new()
-                    .elevation(SurfaceElevation::Emphasis)
-                    .padding(SurfacePadding::Xs)
-                    .bordered(false)
-                    .map_div(|d| {
-                        d.w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(logical_px(tokens::SPACING_S))
-                    })
-                    .child(
-                        CreoPill::new(SharedString::from(err_msg))
-                            .variant(CreoPillVariant::Error)
-                            .size(CreoPillSize::S),
-                    )
-                    .child(
-                        creo_ui_gpui::CreoButton::new("dismiss-error", "✕")
-                            .variant(creo_ui_gpui::CreoButtonVariant::Ghost)
-                            .size(creo_ui_gpui::CreoButtonSize::S)
-                            .on_click(cx.listener(|shell, _ev, _win, cx| {
-                                shell.dismiss_error(cx);
-                            })),
-                    ),
-            );
-        }
+        let edge_shell = compose_edge_shell(
+            titlebar,
+            left_edge.into_any_element(),
+            error_banner,
+            main_area,
+            rrail,
+            status_strip,
+        );
 
-        main_col = main_col.child(main_area);
-        body_row = body_row.child(main_col).child(rrail);
-
-        div()
-            .id("vp-shell-root")
-            .key_context(SHELL_KEY_CONTEXT)
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::on_quit))
-            .on_action(cx.listener(Self::on_toggle_sidebar))
-            .on_action(cx.listener(Self::on_toggle_rrail))
-            .on_action(cx.listener(Self::on_toggle_board))
-            .on_action(cx.listener(Self::on_quick_new_pane))
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(to_rgba(theme.surface_bg_base))
-            .text_color(to_rgba(theme.text_primary))
-            .child(body_row)
-            .child(status_strip)
+        creo_ui_gpui::apply_creo_ui_font(
+            div()
+                .id("vp-shell-root")
+                .key_context(SHELL_KEY_CONTEXT)
+                .track_focus(&self.focus_handle)
+                .on_action(cx.listener(Self::on_quit))
+                .on_action(cx.listener(Self::on_toggle_sidebar))
+                .on_action(cx.listener(Self::on_toggle_rrail))
+                .on_action(cx.listener(Self::on_toggle_board))
+                .on_action(cx.listener(Self::on_quick_new_pane))
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(edge_shell),
+            window,
+            cx,
+        )
     }
+}
+
+pub(crate) fn compose_edge_shell(
+    up_edge: AnyElement,
+    left_edge: AnyElement,
+    error_banner: Option<AnyElement>,
+    main_area: AnyElement,
+    right_edge: AnyElement,
+    down_edge: AnyElement,
+) -> CreoEdgeShell {
+    let mut shell = CreoEdgeShell::new()
+        .id("vp-edge-shell")
+        .up_edge(up_edge)
+        .left_edge(left_edge)
+        .right_edge(right_edge)
+        .down_edge(down_edge);
+    if let Some(banner) = error_banner {
+        shell = shell.child(banner);
+    }
+    shell.child(main_area)
 }
 
 fn capture_window_metrics(window: &Window) -> WindowMetrics {
@@ -848,8 +1055,76 @@ mod tests {
     }
 
     #[test]
+    fn compose_edge_shell_populates_all_four_perimeter_edges() {
+        let shell = compose_edge_shell(
+            div().into_any_element(),
+            div().into_any_element(),
+            Some(div().into_any_element()),
+            div().into_any_element(),
+            div().into_any_element(),
+            div().into_any_element(),
+        );
+        for &edge in creo_ui_gpui::EdgeRegion::ALL {
+            assert!(
+                shell.has_edge(edge),
+                "VpShell must populate {} in CreoEdgeShell",
+                edge.as_str()
+            );
+        }
+
+        let shell_without_error = compose_edge_shell(
+            div().into_any_element(),
+            div().into_any_element(),
+            None,
+            div().into_any_element(),
+            div().into_any_element(),
+            div().into_any_element(),
+        );
+        for &edge in creo_ui_gpui::EdgeRegion::ALL {
+            assert!(shell_without_error.has_edge(edge));
+        }
+    }
+
+    #[test]
     fn nav_section_defaults_to_lanes() {
         assert_eq!(NavSection::default(), NavSection::Lanes);
+        assert_eq!(NavSection::Lanes.order(), 0);
+        assert_eq!(NavSection::World.order(), 1);
+        assert_eq!(NavSection::Actions.order(), 2);
+        assert_eq!(NavSection::Devices.order(), 3);
+        assert_eq!(NavSection::Settings.order(), 4);
+    }
+
+    #[test]
+    fn sidebar_motion_tracks_deck_direction_and_edge_peek_reopen_cleanly() {
+        let mut motion = SidebarMotionState::default();
+        assert_eq!(motion.deck_direction, None);
+        assert!(!motion.should_animate_reveal(false));
+
+        // Downward navigation increments deck generation with DeckDirection::Down.
+        motion.on_section_change(NavSection::Lanes, NavSection::Settings);
+        assert_eq!(motion.deck_direction, Some(DeckDirection::Down));
+        assert_eq!(motion.deck_generation, 1);
+
+        // Re-selecting the same section does not re-trigger animation.
+        motion.on_section_change(NavSection::Settings, NavSection::Settings);
+        assert_eq!(motion.deck_generation, 1);
+
+        // Upward navigation switches direction to DeckDirection::Up.
+        motion.on_section_change(NavSection::Settings, NavSection::World);
+        assert_eq!(motion.deck_direction, Some(DeckDirection::Up));
+        assert_eq!(motion.deck_generation, 2);
+
+        // Collapsing clears stale deck direction; reopening bumps reveal generation only.
+        motion.on_sidebar_visibility_change(true, false);
+        assert_eq!(motion.deck_direction, None);
+        assert_eq!(motion.reveal_generation, 0);
+
+        motion.on_sidebar_visibility_change(false, true);
+        assert_eq!(motion.deck_direction, None);
+        assert_eq!(motion.reveal_generation, 1);
+        assert!(motion.should_animate_reveal(false));
+        assert!(!motion.should_animate_reveal(true));
     }
 
     #[test]
