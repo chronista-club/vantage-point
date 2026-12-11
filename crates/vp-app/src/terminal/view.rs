@@ -11,15 +11,17 @@ use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::Side;
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::CursorShape;
-use creo_ui_gpui::{CreoAppThemeExt, on_solid_fill, to_hsla, to_rgba};
+use creo_ui_gpui::{
+    CreoAppThemeExt, FontPlatform, build_mono_font_for_platform, on_solid_fill, to_hsla, to_rgba,
+};
 use gpui::{
     App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Font, FontFallbacks,
-    FontFeatures, FontStyle, FontWeight, GlobalElementId, Hsla, InteractiveElement, IntoElement,
-    KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
-    ParentElement, Pixels, Point, Render, Rgba, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
-    StrikethroughStyle, Style, Styled, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
-    div, fill, outline, point, px, relative, size,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Font, FontStyle,
+    FontWeight, GlobalElementId, Hsla, InteractiveElement, IntoElement, KeyDownEvent, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels,
+    Point, Render, Rgba, ScrollDelta, ScrollEvent, ShapedLine, SharedString, StrikethroughStyle,
+    Style, Styled, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, outline,
+    point, px, relative, size,
 };
 
 use super::TERMINAL_PANE_KEY_CONTEXT;
@@ -313,48 +315,39 @@ pub(crate) fn build_text_segments(snap: &RenderSnapshot) -> Vec<TextSegment> {
     segments
 }
 
-fn terminal_font(bold: bool, italic: bool) -> Font {
-    #[cfg(target_os = "macos")]
-    let (family, fallbacks) = (
-        "Menlo",
-        vec![
-            "SF Mono".to_string(),
-            "Hiragino Sans".to_string(),
-            "Apple Symbols".to_string(),
-            "Apple Color Emoji".to_string(),
-        ],
-    );
-    #[cfg(target_os = "windows")]
-    let (family, fallbacks) = (
-        "Consolas",
-        vec![
-            "Cascadia Mono".to_string(),
-            "Yu Gothic UI".to_string(),
-            "Segoe UI Symbol".to_string(),
-            "Segoe UI Emoji".to_string(),
-        ],
-    );
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let (family, fallbacks) = (
-        "DejaVu Sans Mono",
-        vec!["Noto Sans Mono CJK JP".to_string(), "monospace".to_string()],
-    );
-
-    Font {
-        family: SharedString::from(family),
-        features: FontFeatures::default(),
-        fallbacks: Some(FontFallbacks::from_fonts(fallbacks)),
-        weight: if bold {
-            FontWeight::BOLD
-        } else {
-            FontWeight::NORMAL
-        },
-        style: if italic {
-            FontStyle::Italic
-        } else {
-            FontStyle::Normal
-        },
+fn normalize_terminal_font_family(family: Option<SharedString>) -> Option<SharedString> {
+    let raw = family?;
+    let normalized = crate::settings::normalized_font_name(Some(raw.as_ref()))?;
+    if normalized.len() == raw.len() {
+        Some(raw)
+    } else {
+        Some(SharedString::from(normalized))
     }
+}
+
+fn terminal_font_for_platform(
+    custom_family: Option<&SharedString>,
+    platform: FontPlatform,
+    bold: bool,
+    italic: bool,
+) -> Font {
+    let normalized = normalize_terminal_font_family(custom_family.cloned());
+    let mut resolved = build_mono_font_for_platform(normalized, platform);
+    resolved.weight = if bold {
+        FontWeight::BOLD
+    } else {
+        FontWeight::NORMAL
+    };
+    resolved.style = if italic {
+        FontStyle::Italic
+    } else {
+        FontStyle::Normal
+    };
+    resolved
+}
+
+fn terminal_font(custom_family: Option<&SharedString>, bold: bool, italic: bool) -> Font {
+    terminal_font_for_platform(custom_family, FontPlatform::current(), bold, italic)
 }
 
 fn rgb8_to_rgba(c: Rgb8) -> Rgba {
@@ -405,6 +398,7 @@ pub struct TerminalSessionView {
     rt_handle: tokio::runtime::Handle,
     focus_handle: FocusHandle,
     font_size_px: f32,
+    font_family: Option<SharedString>,
     marked_text: String,
     marked_selected_range: Range<usize>,
     last_content_bounds: Option<Bounds<Pixels>>,
@@ -435,6 +429,7 @@ impl TerminalSessionView {
             rt_handle,
             focus_handle: cx.focus_handle(),
             font_size_px: DEFAULT_TERMINAL_FONT_SIZE_PX,
+            font_family: None,
             marked_text: String::new(),
             marked_selected_range: 0..0,
             last_content_bounds: None,
@@ -459,6 +454,18 @@ impl TerminalSessionView {
             font_size_px.clamp(TERMINAL_FONT_SIZE_MIN as f32, TERMINAL_FONT_SIZE_MAX as f32);
         if (self.font_size_px - clamped).abs() > 0.05 {
             self.font_size_px = clamped;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Update terminal monospace font family; returns `true` if the normalized family changed so
+    /// callers can `cx.notify()`.
+    pub fn set_font_family(&mut self, family: Option<SharedString>) -> bool {
+        let next = normalize_terminal_font_family(family);
+        if self.font_family != next {
+            self.font_family = next;
             true
         } else {
             false
@@ -1038,11 +1045,12 @@ impl Element for TerminalGridElement {
         let theme = cx.creo_theme();
         let palette = TerminalPalette::from_creo_theme(&theme);
 
-        let (emulator, font_size_px, focus_handle, marked_text) = {
+        let (emulator, font_size_px, font_family, focus_handle, marked_text) = {
             let v = self.view.read(cx);
             (
                 v.emulator.clone(),
                 v.font_size_px,
+                v.font_family.clone(),
                 v.focus_handle.clone(),
                 v.marked_text.clone(),
             )
@@ -1050,7 +1058,7 @@ impl Element for TerminalGridElement {
         let is_focused = focus_handle.is_focused(window);
 
         let font_size = px(font_size_px);
-        let base_font = terminal_font(false, false);
+        let base_font = terminal_font(font_family.as_ref(), false, false);
         let measure_run = [TextRun {
             len: 1,
             font: base_font.clone(),
@@ -1139,7 +1147,7 @@ impl Element for TerminalGridElement {
             let fg_hsla = rgb8_to_hsla(seg.fg);
             let run = TextRun {
                 len: seg.text.len(),
-                font: terminal_font(seg.bold, seg.italic),
+                font: terminal_font(font_family.as_ref(), seg.bold, seg.italic),
                 color: fg_hsla,
                 background_color: None,
                 underline: seg.underline.then_some(UnderlineStyle {
@@ -1217,7 +1225,11 @@ impl Element for TerminalGridElement {
                                 let contrast_fg = Hsla::from(on_solid_fill(theme.brand_primary));
                                 let run = TextRun {
                                     len: txt.len(),
-                                    font: terminal_font(cell.bold, cell.italic),
+                                    font: terminal_font(
+                                        font_family.as_ref(),
+                                        cell.bold,
+                                        cell.italic,
+                                    ),
                                     color: contrast_fg,
                                     background_color: None,
                                     underline: None,
@@ -1519,5 +1531,54 @@ mod tests {
         assert_eq!(offset_from_utf16(s, 1), 3);
         assert_eq!(offset_from_utf16(s, 3), 7);
         assert_eq!(offset_from_utf16(s, 4), 10);
+    }
+
+    #[test]
+    fn terminal_font_supports_custom_family_and_platform_mono_fallbacks() {
+        let custom = SharedString::from("  UDEV Gothic NF  ");
+        let mac_custom = terminal_font_for_platform(Some(&custom), FontPlatform::MacOs, true, true);
+        assert_eq!(mac_custom.family.as_ref(), "UDEV Gothic NF");
+        assert_eq!(mac_custom.weight, FontWeight::BOLD);
+        assert_eq!(mac_custom.style, FontStyle::Italic);
+        assert_eq!(
+            mac_custom
+                .fallbacks
+                .as_ref()
+                .expect("fallbacks")
+                .fallback_list(),
+            &[
+                "Menlo".to_string(),
+                "SF Mono".to_string(),
+                "Hiragino Sans".to_string(),
+                "Apple Symbols".to_string(),
+                "Apple Color Emoji".to_string(),
+            ]
+        );
+
+        let win_default = terminal_font_for_platform(None, FontPlatform::Windows, false, false);
+        assert_eq!(win_default.family.as_ref(), "Consolas");
+        assert_eq!(win_default.weight, FontWeight::NORMAL);
+        assert_eq!(win_default.style, FontStyle::Normal);
+        assert_eq!(
+            win_default
+                .fallbacks
+                .as_ref()
+                .expect("fallbacks")
+                .fallback_list()[0],
+            "Consolas"
+        );
+
+        let hidden = SharedString::from(".SystemUIFont");
+        let linux_fallback =
+            terminal_font_for_platform(Some(&hidden), FontPlatform::Other, false, false);
+        assert_eq!(linux_fallback.family.as_ref(), "DejaVu Sans Mono");
+        assert_eq!(
+            linux_fallback
+                .fallbacks
+                .as_ref()
+                .expect("fallbacks")
+                .fallback_list()[0],
+            "DejaVu Sans Mono"
+        );
     }
 }
