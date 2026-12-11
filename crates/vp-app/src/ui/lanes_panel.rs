@@ -1713,8 +1713,13 @@ pub(crate) fn render_lanes_panel(
                         lane.address.name.clone()
                     };
 
+                    let mut has_status_badges = false;
                     let mut status_badges = div()
+                        .w_full()
+                        .min_w_0()
+                        .pl(logical_px(tokens::SPACING_M))
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(logical_px(tokens::LAYOUT_GAP_TIGHT));
                     if let Some(flow) = lane.flow_state.as_deref().filter(|s| !s.is_empty()) {
@@ -1729,6 +1734,7 @@ pub(crate) fn render_lanes_panel(
                                 .variant(variant)
                                 .size(CreoPillSize::S),
                         );
+                        has_status_badges = true;
                     }
                     if canvas_unread > 0 {
                         status_badges = status_badges.child(
@@ -1736,6 +1742,7 @@ pub(crate) fn render_lanes_panel(
                                 .variant(CreoPillVariant::Info)
                                 .size(CreoPillSize::S),
                         );
+                        has_status_badges = true;
                     }
 
                     let click_repo = repo_path.clone();
@@ -1745,6 +1752,7 @@ pub(crate) fn render_lanes_panel(
                         .id(SharedString::from(format!("lane-row-{lane_uid}")))
                         .flex_1()
                         .min_w_0()
+                        .overflow_hidden()
                         .flex()
                         .flex_col()
                         .gap(logical_px(2.0))
@@ -1755,6 +1763,8 @@ pub(crate) fn render_lanes_panel(
                         .child(
                             div()
                                 .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .flex()
                                 .items_center()
                                 .gap(logical_px(tokens::SPACING_XS))
@@ -1778,9 +1788,12 @@ pub(crate) fn render_lanes_panel(
                                         .text_color(name_color)
                                         .truncate()
                                         .child(SharedString::from(title_label)),
-                                )
-                                .child(status_badges),
+                                ),
                         );
+
+                    if has_status_badges {
+                        left_select = left_select.child(status_badges);
+                    }
 
                     if metrics.show_now_line
                         && let Some(now) = now_line
@@ -1819,6 +1832,8 @@ pub(crate) fn render_lanes_panel(
                         if !git_parts.is_empty() {
                             left_select = left_select.child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .pl(logical_px(tokens::SPACING_M))
                                     .flex()
                                     .items_center()
@@ -1830,6 +1845,8 @@ pub(crate) fn render_lanes_panel(
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .text_size(logical_px(10.0))
                                             .text_color(to_rgba(theme.text_tertiary))
                                             .truncate()
