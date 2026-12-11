@@ -5,6 +5,8 @@ pub mod board_pane;
 pub mod devices_panel;
 pub mod editor_host;
 pub mod inspector_process;
+pub mod lane_hud;
+pub mod lane_switcher;
 pub mod lanes_panel;
 pub mod lrail;
 pub mod midi_navigation;
@@ -50,6 +52,11 @@ actions!(
         ToggleRrail,
         ToggleBoard,
         QuickNewPane,
+        ToggleLaneSwitcher,
+        SwitcherUp,
+        SwitcherDown,
+        SwitcherConfirm,
+        SwitcherCancel,
         SelectPin1,
         SelectPin2,
         SelectPin3,
@@ -177,8 +184,27 @@ fn rebind_shifted_pin_keys(cx: &mut App, is_jis: bool) {
     ));
 }
 
+/// Build keybindings scoped to the open Lane Switcher overlay (`"LaneSwitcher"` key context).
+/// Registered after `cx.init_creo_ui()`: binding `"enter"` for both `"LaneSwitcher"` and
+/// `"LaneSwitcher > CreoInput"` ensures `SwitcherConfirm` wins at `CreoInput`'s descendant depth
+/// ahead of `creo_input::Submit` (single confirmation path, zero double-fire, full editing & IME
+/// guard intact).
+fn switcher_context_keybindings() -> Vec<KeyBinding> {
+    const SWITCHER_CTX: &str = lane_switcher::LANE_SWITCHER_KEY_CONTEXT;
+    const SWITCHER_INPUT_CTX: &str = "LaneSwitcher > CreoInput";
+    vec![
+        KeyBinding::new("up", SwitcherUp, Some(SWITCHER_CTX)),
+        KeyBinding::new("ctrl-p", SwitcherUp, Some(SWITCHER_CTX)),
+        KeyBinding::new("down", SwitcherDown, Some(SWITCHER_CTX)),
+        KeyBinding::new("ctrl-n", SwitcherDown, Some(SWITCHER_CTX)),
+        KeyBinding::new("enter", SwitcherConfirm, Some(SWITCHER_CTX)),
+        KeyBinding::new("enter", SwitcherConfirm, Some(SWITCHER_INPUT_CTX)),
+        KeyBinding::new("escape", SwitcherCancel, Some(SWITCHER_CTX)),
+    ]
+}
+
 /// Register top-level GPUI keyboard shortcuts (`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+Shift+B`, `Cmd+D`,
-/// `Cmd+1..8`, `Cmd+Shift+1..8`) and native macOS menus.
+/// `Cmd+K` / `Cmd+S`, `Cmd+1..8`, `Cmd+Shift+1..8`) and native macOS menus.
 pub fn bind_shell_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
     {
@@ -191,6 +217,8 @@ pub fn bind_shell_keys(cx: &mut App) {
             KeyBinding::new("cmd-]", ToggleRrail, None),
             KeyBinding::new("cmd-shift-b", ToggleBoard, None),
             KeyBinding::new("cmd-d", QuickNewPane, None),
+            KeyBinding::new("cmd-k", ToggleLaneSwitcher, None),
+            KeyBinding::new("cmd-s", ToggleLaneSwitcher, None),
             KeyBinding::new("cmd-1", SelectPin1, None),
             KeyBinding::new("cmd-2", SelectPin2, None),
             KeyBinding::new("cmd-3", SelectPin3, None),
@@ -242,6 +270,18 @@ pub fn bind_shell_keys(cx: &mut App) {
             KeyBinding::new("ctrl-shift-b", ToggleBoard, None),
             KeyBinding::new("ctrl-d", QuickNewPane, Some(NOT_TERMINAL_PANE_CONTEXT)),
             KeyBinding::new("ctrl-shift-d", QuickNewPane, None),
+            KeyBinding::new(
+                "ctrl-k",
+                ToggleLaneSwitcher,
+                Some(NOT_TERMINAL_PANE_CONTEXT),
+            ),
+            KeyBinding::new("ctrl-shift-k", ToggleLaneSwitcher, None),
+            KeyBinding::new(
+                "ctrl-s",
+                ToggleLaneSwitcher,
+                Some(NOT_TERMINAL_PANE_CONTEXT),
+            ),
+            KeyBinding::new("ctrl-shift-s", ToggleLaneSwitcher, None),
             load_pin("ctrl-1", Box::new(SelectPin1)),
             load_pin("ctrl-2", Box::new(SelectPin2)),
             load_pin("ctrl-3", Box::new(SelectPin3)),
@@ -272,6 +312,18 @@ pub fn bind_shell_keys(cx: &mut App) {
             KeyBinding::new("ctrl-shift-b", ToggleBoard, None),
             KeyBinding::new("ctrl-d", QuickNewPane, Some(NOT_TERMINAL_PANE_CONTEXT)),
             KeyBinding::new("ctrl-shift-d", QuickNewPane, None),
+            KeyBinding::new(
+                "ctrl-k",
+                ToggleLaneSwitcher,
+                Some(NOT_TERMINAL_PANE_CONTEXT),
+            ),
+            KeyBinding::new("ctrl-shift-k", ToggleLaneSwitcher, None),
+            KeyBinding::new(
+                "ctrl-s",
+                ToggleLaneSwitcher,
+                Some(NOT_TERMINAL_PANE_CONTEXT),
+            ),
+            KeyBinding::new("ctrl-shift-s", ToggleLaneSwitcher, None),
             KeyBinding::new("ctrl-1", SelectPin1, None),
             KeyBinding::new("ctrl-2", SelectPin2, None),
             KeyBinding::new("ctrl-3", SelectPin3, None),
@@ -308,6 +360,8 @@ pub fn bind_shell_keys(cx: &mut App) {
         .detach();
     }
 
+    cx.bind_keys(switcher_context_keybindings());
+
     cx.set_menus(vec![
         Menu {
             name: "Vantage Point".into(),
@@ -327,6 +381,8 @@ pub fn bind_shell_keys(cx: &mut App) {
         Menu {
             name: "Lanes".into(),
             items: vec![
+                MenuItem::action("Switch Lane…", ToggleLaneSwitcher),
+                MenuItem::separator(),
                 MenuItem::action("Select Pin #1", SelectPin1),
                 MenuItem::action("Select Pin #2", SelectPin2),
                 MenuItem::action("Select Pin #3", SelectPin3),
@@ -424,6 +480,8 @@ pub struct VpShell {
     pub(crate) inspector_watch_task: Option<gpui::Task<()>>,
     pub(crate) inspector_watch_gen: u64,
     pub(crate) lanes_panel: lanes_panel::LanesPanelState,
+    pub(crate) lane_switcher: lane_switcher::LaneSwitcherState,
+    pub(crate) lane_hud: lane_hud::LaneSwitchHudState,
     pub(crate) actions_panel: actions_panel::ActionsPanelState,
     pub(crate) devices_panel: devices_panel::DevicesPanelState,
     pub(crate) settings_panel: settings_panel::SettingsPanelState,
@@ -498,6 +556,17 @@ impl VpShell {
         })
         .detach();
         let lanes_panel = lanes_panel::LanesPanelState::new(cx);
+        let lane_switcher = lane_switcher::LaneSwitcherState::new(cx);
+        cx.observe(&lane_switcher.query_input, |shell, input, cx| {
+            let next_query = input.read(cx).text().to_string();
+            if shell.lane_switcher.last_query != next_query {
+                shell.lane_switcher.last_query = next_query;
+                shell.lane_switcher.selected_index = 0;
+                shell.lane_switcher.scroll.scroll_to_item(0);
+                cx.notify();
+            }
+        })
+        .detach();
         let actions_panel = actions_panel::ActionsPanelState::new(cx);
         cx.observe(&actions_panel.capture_input, |_, _, cx| cx.notify())
             .detach();
@@ -605,6 +674,8 @@ impl VpShell {
             inspector_watch_task: None,
             inspector_watch_gen: 0,
             lanes_panel,
+            lane_switcher,
+            lane_hud: lane_hud::LaneSwitchHudState::default(),
             actions_panel,
             devices_panel: devices_panel::DevicesPanelState::default(),
             settings_panel,
@@ -755,6 +826,7 @@ impl VpShell {
         self.ui.viewing_lanes_section = section == NavSection::Lanes;
         if section != NavSection::Lanes {
             self.board_ui.hide_webview();
+            self.lane_hud.dismiss_now();
         }
         self.lanes_panel.clear_confirmations();
         self.settings_panel.confirm_daemon_restart = false;
@@ -798,6 +870,7 @@ impl VpShell {
         }
         if !self.sidebar_open {
             self.sidebar_open = true;
+            self.lane_hud.dismiss_now();
             self.sidebar_motion
                 .on_sidebar_visibility_change(false, true);
         } else {
@@ -810,6 +883,9 @@ impl VpShell {
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         let was_open = self.sidebar_open;
         self.sidebar_open = !self.sidebar_open;
+        if self.sidebar_open {
+            self.lane_hud.dismiss_now();
+        }
         self.sidebar_motion
             .on_sidebar_visibility_change(was_open, self.sidebar_open);
         let width = self
@@ -874,6 +950,13 @@ impl VpShell {
         address: String,
         cx: &mut Context<Self>,
     ) {
+        if self.lane_switcher.open {
+            self.lane_switcher.open = false;
+            self.lane_switcher.selected_index = 0;
+            self.lane_switcher.last_query.clear();
+        }
+        let was_same_active = !self.ui.sidebar_state.devices_active
+            && self.ui.sidebar_state.active_lane_address.as_deref() == Some(address.as_str());
         let prev = self.active_section;
         self.active_section = NavSection::Lanes;
         if self.sidebar_open {
@@ -897,6 +980,15 @@ impl VpShell {
         self.sync_rrail_subscriptions();
         self.ensure_active_board_loaded();
         self.sync_midi_feedback(cx);
+        if lane_hud::should_trigger_lane_switch_hud(
+            self.sidebar_open,
+            was_same_active,
+            self.ui.sidebar_state.devices_active,
+            self.ui.sidebar_state.active_lane_address.as_deref(),
+            &address,
+        ) {
+            self.maybe_trigger_lane_switch_hud(&repo_path, &address, cx);
+        }
         cx.notify();
     }
 
@@ -1225,71 +1317,91 @@ impl Render for VpShell {
             status_strip,
         );
 
-        creo_ui_gpui::apply_creo_ui_font(
-            div()
-                .id("vp-shell-root")
-                .key_context(SHELL_KEY_CONTEXT)
-                .track_focus(&self.focus_handle)
-                .on_action(cx.listener(Self::on_quit))
-                .on_action(cx.listener(Self::on_toggle_sidebar))
-                .on_action(cx.listener(Self::on_toggle_rrail))
-                .on_action(cx.listener(Self::on_toggle_board))
-                .on_action(cx.listener(Self::on_quick_new_pane))
-                .on_action(cx.listener(|shell, _: &SelectPin1, _win, cx| {
-                    shell.select_pin_by_number(1, cx);
-                }))
-                .on_action(cx.listener(|shell, _: &SelectPin2, _win, cx| {
-                    shell.select_pin_by_number(2, cx);
-                }))
-                .on_action(cx.listener(|shell, _: &SelectPin3, _win, cx| {
-                    shell.select_pin_by_number(3, cx);
-                }))
-                .on_action(cx.listener(|shell, _: &SelectPin4, _win, cx| {
-                    shell.select_pin_by_number(4, cx);
-                }))
-                .on_action(cx.listener(|shell, _: &SelectPin5, _win, cx| {
-                    shell.select_pin_by_number(5, cx);
-                }))
-                .on_action(cx.listener(|shell, _: &SelectPin6, _win, cx| {
-                    shell.select_pin_by_number(6, cx);
-                }))
-                .on_action(cx.listener(|shell, _: &SelectPin7, _win, cx| {
-                    shell.select_pin_by_number(7, cx);
-                }))
-                .on_action(cx.listener(|shell, _: &SelectPin8, _win, cx| {
-                    shell.select_pin_by_number(8, cx);
-                }))
-                .on_action(cx.listener(|shell, _: &AssignPin1, _win, cx| {
-                    shell.assign_active_lane_to_pin(1, cx);
-                }))
-                .on_action(cx.listener(|shell, _: &AssignPin2, _win, cx| {
-                    shell.assign_active_lane_to_pin(2, cx);
-                }))
-                .on_action(cx.listener(|shell, _: &AssignPin3, _win, cx| {
-                    shell.assign_active_lane_to_pin(3, cx);
-                }))
-                .on_action(cx.listener(|shell, _: &AssignPin4, _win, cx| {
-                    shell.assign_active_lane_to_pin(4, cx);
-                }))
-                .on_action(cx.listener(|shell, _: &AssignPin5, _win, cx| {
-                    shell.assign_active_lane_to_pin(5, cx);
-                }))
-                .on_action(cx.listener(|shell, _: &AssignPin6, _win, cx| {
-                    shell.assign_active_lane_to_pin(6, cx);
-                }))
-                .on_action(cx.listener(|shell, _: &AssignPin7, _win, cx| {
-                    shell.assign_active_lane_to_pin(7, cx);
-                }))
-                .on_action(cx.listener(|shell, _: &AssignPin8, _win, cx| {
-                    shell.assign_active_lane_to_pin(8, cx);
-                }))
-                .size_full()
-                .flex()
-                .flex_col()
-                .child(edge_shell),
-            window,
-            cx,
-        )
+        let hud_overlay = lane_hud::render_lane_switch_hud_overlay(self, cx);
+        let switcher_overlay = lane_switcher::render_lane_switcher_overlay(self, cx);
+
+        let mut root = div()
+            .id("vp-shell-root")
+            .relative()
+            .key_context(SHELL_KEY_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_quit))
+            .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_toggle_rrail))
+            .on_action(cx.listener(Self::on_toggle_board))
+            .on_action(cx.listener(Self::on_quick_new_pane))
+            .on_action(cx.listener(|shell, _: &ToggleLaneSwitcher, win, cx| {
+                shell.toggle_lane_switcher(win, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &SelectPin1, win, cx| {
+                shell.close_lane_switcher(win, cx);
+                shell.select_pin_by_number(1, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &SelectPin2, win, cx| {
+                shell.close_lane_switcher(win, cx);
+                shell.select_pin_by_number(2, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &SelectPin3, win, cx| {
+                shell.close_lane_switcher(win, cx);
+                shell.select_pin_by_number(3, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &SelectPin4, win, cx| {
+                shell.close_lane_switcher(win, cx);
+                shell.select_pin_by_number(4, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &SelectPin5, win, cx| {
+                shell.close_lane_switcher(win, cx);
+                shell.select_pin_by_number(5, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &SelectPin6, win, cx| {
+                shell.close_lane_switcher(win, cx);
+                shell.select_pin_by_number(6, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &SelectPin7, win, cx| {
+                shell.close_lane_switcher(win, cx);
+                shell.select_pin_by_number(7, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &SelectPin8, win, cx| {
+                shell.close_lane_switcher(win, cx);
+                shell.select_pin_by_number(8, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &AssignPin1, _win, cx| {
+                shell.assign_active_lane_to_pin(1, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &AssignPin2, _win, cx| {
+                shell.assign_active_lane_to_pin(2, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &AssignPin3, _win, cx| {
+                shell.assign_active_lane_to_pin(3, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &AssignPin4, _win, cx| {
+                shell.assign_active_lane_to_pin(4, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &AssignPin5, _win, cx| {
+                shell.assign_active_lane_to_pin(5, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &AssignPin6, _win, cx| {
+                shell.assign_active_lane_to_pin(6, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &AssignPin7, _win, cx| {
+                shell.assign_active_lane_to_pin(7, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &AssignPin8, _win, cx| {
+                shell.assign_active_lane_to_pin(8, cx);
+            }))
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(edge_shell);
+
+        if let Some(hud) = hud_overlay {
+            root = root.child(hud);
+        }
+        if let Some(switcher) = switcher_overlay {
+            root = root.child(switcher);
+        }
+
+        creo_ui_gpui::apply_creo_ui_font(root, window, cx)
     }
 }
 
@@ -1669,5 +1781,113 @@ mod tests {
             vec![gpui::Action::name(&AssignPin6)]
         );
         assert!(resolve_linux(&linux_keymap, "^").is_empty());
+    }
+
+    #[test]
+    fn lane_switcher_keybindings_take_precedence_while_preserving_creo_input_editing() {
+        use creo_ui_gpui::primitives::input::{
+            Backspace as CreoInputBackspace, CREO_INPUT_KEY_CONTEXT, Submit as CreoInputSubmit,
+        };
+
+        let mut keymap = gpui::Keymap::default();
+        // Register CreoInput's `enter` & `backspace` first (mirroring `cx.init_creo_ui()` before
+        // `bind_shell_keys(cx)`), then register `switcher_context_keybindings()`.
+        keymap.add_bindings([
+            KeyBinding::new("enter", CreoInputSubmit, Some(CREO_INPUT_KEY_CONTEXT)),
+            KeyBinding::new(
+                "backspace",
+                CreoInputBackspace,
+                Some(CREO_INPUT_KEY_CONTEXT),
+            ),
+        ]);
+        keymap.add_bindings(switcher_context_keybindings());
+
+        let shell_ctx = gpui::KeyContext::parse(SHELL_KEY_CONTEXT).expect("VpShell ctx");
+        let switcher_ctx =
+            gpui::KeyContext::parse(lane_switcher::LANE_SWITCHER_KEY_CONTEXT).expect("switcher");
+        let input_ctx = gpui::KeyContext::parse(CREO_INPUT_KEY_CONTEXT).expect("CreoInput");
+        let stack = [shell_ctx.clone(), switcher_ctx, input_ctx.clone()];
+
+        let first_action = |key: &'static str, ctx: &[gpui::KeyContext]| -> Option<&'static str> {
+            let ks = gpui::Keystroke::parse(key).expect("valid keystroke");
+            let (matched, _) = keymap.bindings_for_input(&[ks], ctx);
+            matched.first().map(|b| b.action().name())
+        };
+
+        assert_eq!(
+            first_action("up", &stack),
+            Some(gpui::Action::name(&SwitcherUp))
+        );
+        assert_eq!(
+            first_action("ctrl-p", &stack),
+            Some(gpui::Action::name(&SwitcherUp))
+        );
+        assert_eq!(
+            first_action("down", &stack),
+            Some(gpui::Action::name(&SwitcherDown))
+        );
+        assert_eq!(
+            first_action("ctrl-n", &stack),
+            Some(gpui::Action::name(&SwitcherDown))
+        );
+        assert_eq!(
+            first_action("enter", &stack),
+            Some(gpui::Action::name(&SwitcherConfirm))
+        );
+        assert_eq!(
+            first_action("escape", &stack),
+            Some(gpui::Action::name(&SwitcherCancel))
+        );
+        assert_eq!(
+            first_action("backspace", &stack),
+            Some(gpui::Action::name(&CreoInputBackspace))
+        );
+
+        // Outside `LaneSwitcher`, `CreoInput` keeps its normal `Submit` binding on Enter.
+        let outside_stack = [shell_ctx, input_ctx];
+        assert_eq!(
+            first_action("enter", &outside_stack),
+            Some(gpui::Action::name(&CreoInputSubmit))
+        );
+    }
+
+    #[test]
+    fn non_macos_switcher_ctrl_keys_respect_terminal_pane_while_ctrl_shift_works_everywhere() {
+        let mut keymap = gpui::Keymap::default();
+        keymap.add_bindings([
+            KeyBinding::new(
+                "ctrl-k",
+                ToggleLaneSwitcher,
+                Some(NOT_TERMINAL_PANE_CONTEXT),
+            ),
+            KeyBinding::new("ctrl-shift-k", ToggleLaneSwitcher, None),
+            KeyBinding::new(
+                "ctrl-s",
+                ToggleLaneSwitcher,
+                Some(NOT_TERMINAL_PANE_CONTEXT),
+            ),
+            KeyBinding::new("ctrl-shift-s", ToggleLaneSwitcher, None),
+        ]);
+        let shell_ctx = gpui::KeyContext::parse(SHELL_KEY_CONTEXT).expect("VpShell ctx");
+        let term_ctx =
+            gpui::KeyContext::parse(crate::terminal::TERMINAL_PANE_KEY_CONTEXT).expect("term ctx");
+
+        let resolves = |key: &'static str, ctx: &[gpui::KeyContext]| -> bool {
+            let ks = gpui::Keystroke::parse(key).expect("valid keystroke");
+            let (matched, _) = keymap.bindings_for_input(&[ks], ctx);
+            matched
+                .iter()
+                .any(|b| b.action().name() == gpui::Action::name(&ToggleLaneSwitcher))
+        };
+
+        assert!(resolves("ctrl-k", std::slice::from_ref(&shell_ctx)));
+        assert!(resolves("ctrl-s", std::slice::from_ref(&shell_ctx)));
+        assert!(!resolves("ctrl-k", &[shell_ctx.clone(), term_ctx.clone()]));
+        assert!(!resolves("ctrl-s", &[shell_ctx.clone(), term_ctx.clone()]));
+        assert!(resolves(
+            "ctrl-shift-k",
+            &[shell_ctx.clone(), term_ctx.clone()]
+        ));
+        assert!(resolves("ctrl-shift-s", &[shell_ctx, term_ctx]));
     }
 }
