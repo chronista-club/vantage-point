@@ -33,7 +33,6 @@ pub(crate) struct UiState {
     pub(crate) voice: Option<ActiveVoice>,
     // Wave 2-A native GPUI full conversation state per (lane, session)
     pub(crate) chat_models: HashMap<String, HashMap<u32, ChatState>>,
-    pub(crate) chat_event_counts: HashMap<String, usize>,
     pub(crate) wire_unread_counts: HashMap<String, usize>,
     pub(crate) last_error: Option<String>,
     pub(crate) last_local_urls: Option<crate::generated::sidebar_ipc::LocalUrlsResult>,
@@ -144,7 +143,6 @@ impl UiState {
             },
             voice: None,
             chat_models: HashMap::new(),
-            chat_event_counts: HashMap::new(),
             wire_unread_counts: HashMap::new(),
             last_error: None,
             last_local_urls: None,

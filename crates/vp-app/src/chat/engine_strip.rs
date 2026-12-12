@@ -1,0 +1,1063 @@
+//! Composer 直上の 1 行 Engine Control Strip。
+//!
+//! - 上端に硬い `border-top` の代わりに、見えない水平パスに沿って粒子が流れるアンビエントライン
+//!   （応答中・思考中は速く、待機中はゆっくり）
+//! - 左に Context スピードメーター（下部の欠けた 270° ドーナツ + `{pct}%`、70% / 85% で色が変わる）
+//! - その右に Agent アイコンと、engine の設定を地トーンの常時チップで並べる
+//!   （Claude / VP Code: Model / Effort / Permission、Codex: Model / Effort / Permissions、
+//!   ACP: 動的 options、候補が未着なら読み取り専用ラベル）
+//! - チップを押すとその場で上向きに選択肢が開き、1 クリックで適用して閉じる。Codex の
+//!   `full-access` は確認を挟む
+//!
+//! どのチップを出すか（[`build_engine_strip`]）は純粋関数で、適用（[`apply_engine_chip`]）と描画から分ける。
+
+use creo_ui_gpui::{
+    CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
+    CreoIconSize, CreoPill, CreoPillSize, CreoPillVariant, CreoSurface, SurfaceElevation,
+    SurfacePadding, logical_px, to_hsla, to_rgba, tokens,
+};
+use gpui::{
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
+    StatefulInteractiveElement, Styled, div,
+};
+use serde_json::Value;
+
+use super::model::{
+    AcpConfigOption, AcpConfigView, ChatState, CodexModel, ConversationStatusKind,
+    build_acp_settings_payload, build_claude_settings_payload, build_codex_settings_payload,
+    build_vpcode_settings_payload,
+};
+use crate::daemon_wire::LaneSessionEntryWire;
+use crate::ui::VpShell;
+use crate::ui::ambient_path::{
+    AmbientFlowActivity, AmbientTuning, render_ambient_horizontal_stream,
+    render_context_speedometer_gauge,
+};
+
+/// Context 使用率の色の段階。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContextGaugeTone {
+    /// 70% 未満。
+    Normal,
+    /// 70% 以上 85% 未満。
+    Elevated,
+    /// 85% 以上。
+    Critical,
+}
+
+/// 使用率から色の段階を決める。
+#[must_use]
+pub(crate) fn context_gauge_tone(pct: u8) -> ContextGaugeTone {
+    match pct {
+        0..70 => ContextGaugeTone::Normal,
+        70..85 => ContextGaugeTone::Elevated,
+        _ => ContextGaugeTone::Critical,
+    }
+}
+
+/// アンビエントラインの流れ（応答中・思考中・tool 実行中は速く、それ以外はゆっくり）。
+#[must_use]
+pub(crate) fn engine_strip_activity(chat: &ChatState) -> AmbientFlowActivity {
+    if chat.is_streaming
+        || matches!(
+            chat.derive_status().kind,
+            ConversationStatusKind::Streaming
+                | ConversationStatusKind::Thinking
+                | ConversationStatusKind::Tool
+        )
+    {
+        AmbientFlowActivity::Active
+    } else {
+        AmbientFlowActivity::Calm
+    }
+}
+
+/// チップの選択肢 1 つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EngineChipOption {
+    pub(crate) value: String,
+    pub(crate) label: String,
+    /// 選べない理由（Codex の permission 候補など）。
+    pub(crate) disabled_reason: Option<String>,
+}
+
+impl EngineChipOption {
+    fn new(value: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            label: label.into(),
+            disabled_reason: None,
+        }
+    }
+}
+
+/// チップで選んだ値をどう適用するか。
+#[derive(Debug, Clone)]
+pub(crate) enum EngineChipApply {
+    /// ACP の config option（`agy` / `grok` / `opencode` / `muse`）。
+    Acp {
+        agent: String,
+        opt_id: String,
+        snapshot: Vec<AcpConfigOption>,
+    },
+    ClaudeModel {
+        settings: Option<Value>,
+    },
+    ClaudeEffort {
+        settings: Option<Value>,
+    },
+    VpcodeModel,
+    /// Claude / VP Code の permission mode。
+    Permission,
+    /// Codex のモデル（選んだモデルの既定 effort と一緒に送る）。
+    CodexModel {
+        models: Vec<CodexModel>,
+    },
+    CodexEffort {
+        model: String,
+    },
+    /// Codex の permissions（`full-access` は確認を挟む）。
+    CodexPermission {
+        thread_id: String,
+    },
+    /// Codex の permission 候補がまだ無い。押すと候補を取りに行く。
+    CodexLoadPermissions {
+        thread_id: String,
+    },
+    /// 候補が未着。値を見せるだけ。
+    ReadOnly,
+}
+
+/// Strip に並べるチップ 1 つ。
+#[derive(Debug, Clone)]
+pub(crate) struct EngineChip {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) current: String,
+    pub(crate) current_value: Option<String>,
+    pub(crate) options: Vec<EngineChipOption>,
+    pub(crate) apply: EngineChipApply,
+}
+
+impl EngineChip {
+    /// 押して何かが起きるか（選択肢を開く、または候補を取りに行く）。
+    #[must_use]
+    pub(crate) fn is_interactive(&self) -> bool {
+        match self.apply {
+            EngineChipApply::ReadOnly => false,
+            EngineChipApply::CodexLoadPermissions { .. } => true,
+            _ => !self.options.is_empty(),
+        }
+    }
+}
+
+/// Strip に添える短い通知（ACP / Codex の設定エラーなど）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EngineStripNotice {
+    pub(crate) message: String,
+    pub(crate) is_error: bool,
+}
+
+/// Strip に出すもの一式。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct EngineStripModel {
+    pub(crate) agent: String,
+    pub(crate) chips: Vec<EngineChip>,
+    pub(crate) notices: Vec<EngineStripNotice>,
+}
+
+/// `current_value` に合う選択肢のラベル（無ければ先頭、空なら値そのもの）。
+fn label_for(options: &[EngineChipOption], current_value: &str) -> String {
+    options
+        .iter()
+        .find(|o| o.value == current_value)
+        .or_else(|| options.first())
+        .map_or_else(|| current_value.to_string(), |o| o.label.clone())
+}
+
+/// session と会話の状態から、Strip に並べるチップを決める。
+#[must_use]
+pub(crate) fn build_engine_strip(
+    entry: Option<&LaneSessionEntryWire>,
+    chat: &ChatState,
+) -> EngineStripModel {
+    let agent = entry.map(|e| e.agent.clone()).unwrap_or_default();
+    let mut model = EngineStripModel {
+        agent: agent.clone(),
+        ..EngineStripModel::default()
+    };
+
+    // 1. ACP の動的 options
+    if let Some(acp_val) = entry.and_then(|e| e.acp_config.as_ref())
+        && let Ok(acp) = serde_json::from_value::<AcpConfigView>(acp_val.clone())
+    {
+        if let Some(err) = acp.error.as_deref() {
+            model.notices.push(EngineStripNotice {
+                message: err.to_string(),
+                is_error: true,
+            });
+        }
+        if let Some(notice) = acp.notice.as_ref() {
+            model.notices.push(EngineStripNotice {
+                message: notice.message.clone(),
+                is_error: false,
+            });
+        }
+        for opt in acp.options.iter().filter(|o| !o.choices.is_empty()) {
+            let options: Vec<EngineChipOption> = opt
+                .choices
+                .iter()
+                .map(|c| EngineChipOption::new(c.value.clone(), c.name.clone()))
+                .collect();
+            model.chips.push(EngineChip {
+                id: format!("acp:{}", opt.id),
+                title: opt.name.clone(),
+                current: label_for(&options, &opt.current_value),
+                current_value: Some(opt.current_value.clone()),
+                options,
+                apply: EngineChipApply::Acp {
+                    agent: agent.clone(),
+                    opt_id: opt.id.clone(),
+                    snapshot: acp.options.clone(),
+                },
+            });
+        }
+    }
+
+    // 2. Claude / VP Code の候補（session の roster から）
+    if let Some(entry) = entry {
+        let setting = |key: &str| -> String {
+            entry
+                .settings
+                .as_ref()
+                .and_then(|v| v.get(agent.as_str()))
+                .and_then(|o| o.get(key))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        if !entry.model_choices.is_empty() && matches!(agent.as_str(), "claude" | "vpcode") {
+            let options: Vec<EngineChipOption> = entry
+                .model_choices
+                .iter()
+                .map(|c| EngineChipOption::new(c.value.clone(), c.label.clone()))
+                .collect();
+            let current_value = setting("model");
+            model.chips.push(EngineChip {
+                id: "model".into(),
+                title: "Model".into(),
+                current: label_for(&options, &current_value),
+                current_value: Some(current_value),
+                options,
+                apply: if agent == "vpcode" {
+                    EngineChipApply::VpcodeModel
+                } else {
+                    EngineChipApply::ClaudeModel {
+                        settings: entry.settings.clone(),
+                    }
+                },
+            });
+        }
+        if !entry.effort_choices.is_empty() && agent == "claude" {
+            let options: Vec<EngineChipOption> = entry
+                .effort_choices
+                .iter()
+                .map(|c| EngineChipOption::new(c.value.clone(), c.label.clone()))
+                .collect();
+            let current_value = setting("effort");
+            model.chips.push(EngineChip {
+                id: "effort".into(),
+                title: "Effort".into(),
+                current: label_for(&options, &current_value),
+                current_value: Some(current_value),
+                options,
+                apply: EngineChipApply::ClaudeEffort {
+                    settings: entry.settings.clone(),
+                },
+            });
+        }
+        if !entry.permission_choices.is_empty() {
+            let options: Vec<EngineChipOption> = entry
+                .permission_choices
+                .iter()
+                .map(|c| EngineChipOption::new(c.value.clone(), c.label.clone()))
+                .collect();
+            let current_value = chat.permission_mode.clone().unwrap_or_default();
+            model.chips.push(EngineChip {
+                id: "permission".into(),
+                title: "Permission".into(),
+                current: label_for(&options, &current_value),
+                current_value: Some(current_value),
+                options,
+                apply: EngineChipApply::Permission,
+            });
+        }
+    }
+
+    // 3. Codex の live config
+    if let Some(cfg) = chat.codex_config.as_ref() {
+        if let Some(err) = cfg
+            .error
+            .as_deref()
+            .or(chat.codex_settings_error.as_deref())
+        {
+            model.notices.push(EngineStripNotice {
+                message: err.to_string(),
+                is_error: true,
+            });
+        }
+        if let Some(first) = cfg.models.first() {
+            let cur_model = cfg
+                .selection
+                .as_ref()
+                .map(|s| s.model.as_str())
+                .or(cfg.model.as_deref())
+                .unwrap_or(first.model.as_str());
+            let active_model = cfg
+                .models
+                .iter()
+                .find(|m| m.model == cur_model)
+                .unwrap_or(first);
+            let model_options: Vec<EngineChipOption> = cfg
+                .models
+                .iter()
+                .map(|m| EngineChipOption::new(m.model.clone(), m.label.clone()))
+                .collect();
+            model.chips.push(EngineChip {
+                id: "codex-model".into(),
+                title: "Model".into(),
+                current: label_for(&model_options, &active_model.model),
+                current_value: Some(active_model.model.clone()),
+                options: model_options,
+                apply: EngineChipApply::CodexModel {
+                    models: cfg.models.clone(),
+                },
+            });
+            if !active_model.efforts.is_empty() {
+                let cur_effort = cfg
+                    .selection
+                    .as_ref()
+                    .map(|s| s.effort.as_str())
+                    .or(cfg.effort.as_deref())
+                    .unwrap_or(active_model.default_effort.as_str())
+                    .to_string();
+                let options: Vec<EngineChipOption> = active_model
+                    .efforts
+                    .iter()
+                    .map(|e| EngineChipOption::new(e.clone(), e.clone()))
+                    .collect();
+                model.chips.push(EngineChip {
+                    id: "codex-effort".into(),
+                    title: "Effort".into(),
+                    current: label_for(&options, &cur_effort),
+                    current_value: Some(cur_effort),
+                    options,
+                    apply: EngineChipApply::CodexEffort {
+                        model: active_model.model.clone(),
+                    },
+                });
+            }
+        }
+        if let Some(thread_id) = chat
+            .history_thread_id
+            .clone()
+            .or_else(|| chat.header_session_id.clone())
+        {
+            match cfg.permission_choices.as_ref().filter(|c| !c.is_empty()) {
+                Some(choices) => {
+                    let options: Vec<EngineChipOption> = choices
+                        .iter()
+                        .map(|c| EngineChipOption {
+                            value: c.id.clone(),
+                            label: c.label.clone(),
+                            disabled_reason: c.disabled_reason.clone(),
+                        })
+                        .collect();
+                    let current_value = cfg
+                        .current_permission_choice_id()
+                        .map(str::to_string)
+                        .unwrap_or_default();
+                    let current = options
+                        .iter()
+                        .find(|o| o.value == current_value)
+                        .map_or_else(|| "—".to_string(), |o| o.label.clone());
+                    model.chips.push(EngineChip {
+                        id: "codex-perm".into(),
+                        title: "Permissions".into(),
+                        current,
+                        current_value: Some(current_value),
+                        options,
+                        apply: EngineChipApply::CodexPermission { thread_id },
+                    });
+                }
+                None => model.chips.push(EngineChip {
+                    id: "codex-perm".into(),
+                    title: "Permissions".into(),
+                    current: "読み込む".into(),
+                    current_value: None,
+                    options: Vec::new(),
+                    apply: EngineChipApply::CodexLoadPermissions { thread_id },
+                }),
+            }
+        }
+    }
+
+    // 4. 候補が未着でも、分かっている値は読み取り専用で見せる
+    let has_chip = |model: &EngineStripModel, ids: &[&str]| {
+        model.chips.iter().any(|c| ids.contains(&c.id.as_str()))
+            || model
+                .chips
+                .iter()
+                .any(|c| matches!(c.apply, EngineChipApply::Acp { .. }))
+    };
+    if !has_chip(&model, &["model", "codex-model"])
+        && let Some(m) = chat.header_model.as_deref().filter(|s| !s.is_empty())
+    {
+        model.chips.insert(
+            0,
+            EngineChip {
+                id: "model".into(),
+                title: "Model".into(),
+                current: m.to_string(),
+                current_value: Some(m.to_string()),
+                options: Vec::new(),
+                apply: EngineChipApply::ReadOnly,
+            },
+        );
+    }
+    if !has_chip(&model, &["permission", "codex-perm"])
+        && let Some(pm) = chat.permission_mode.as_deref().filter(|s| !s.is_empty())
+    {
+        model.chips.push(EngineChip {
+            id: "permission".into(),
+            title: "Permission".into(),
+            current: pm.to_string(),
+            current_value: Some(pm.to_string()),
+            options: Vec::new(),
+            apply: EngineChipApply::ReadOnly,
+        });
+    }
+
+    model
+}
+
+/// Codex の permission で、適用前に確認を挟む選択肢か。
+#[must_use]
+pub(crate) fn codex_permission_needs_confirmation(choice_id: &str) -> bool {
+    choice_id == "full-access"
+}
+
+/// 開いているピッカーが、この `(lane, session)` のこのチップか。
+#[must_use]
+pub(crate) fn is_chip_open(
+    open: Option<&(String, u32, String)>,
+    lane: &str,
+    session_key: u32,
+    chip_id: &str,
+) -> bool {
+    open.is_some_and(|(l, s, c)| l == lane && *s == session_key && c == chip_id)
+}
+
+/// チップで選んだ値を適用する。
+pub(crate) fn apply_engine_chip(
+    shell: &mut VpShell,
+    lane: &str,
+    session_key: u32,
+    apply: &EngineChipApply,
+    value: &str,
+    cx: &mut Context<VpShell>,
+) {
+    let lane_owned = lane.to_string();
+    match apply {
+        EngineChipApply::Acp {
+            agent,
+            opt_id,
+            snapshot,
+        } => {
+            if let Some(payload) = build_acp_settings_payload(agent, snapshot, opt_id, value) {
+                shell.set_conversation_settings(lane_owned, session_key, payload, None, cx);
+            }
+        }
+        EngineChipApply::ClaudeModel { settings } => {
+            let payload = build_claude_settings_payload(settings.as_ref(), Some(Some(value)), None);
+            shell.set_conversation_settings(lane_owned, session_key, payload, None, cx);
+        }
+        EngineChipApply::ClaudeEffort { settings } => {
+            let payload = build_claude_settings_payload(settings.as_ref(), None, Some(Some(value)));
+            shell.set_conversation_settings(lane_owned, session_key, payload, None, cx);
+        }
+        EngineChipApply::VpcodeModel => {
+            let payload = build_vpcode_settings_payload(value);
+            shell.set_conversation_settings(lane_owned, session_key, payload, None, cx);
+        }
+        EngineChipApply::Permission => {
+            shell.set_permission_mode(lane_owned, session_key, value.to_string(), cx);
+        }
+        EngineChipApply::CodexModel { models } => {
+            if let Some(m) = models.iter().find(|m| m.model == value) {
+                let payload = build_codex_settings_payload(&m.model, &m.default_effort);
+                shell.set_codex_settings(lane_owned, session_key, payload, cx);
+            }
+        }
+        EngineChipApply::CodexEffort { model } => {
+            let payload = build_codex_settings_payload(model, value);
+            shell.set_codex_settings(lane_owned, session_key, payload, cx);
+        }
+        EngineChipApply::CodexPermission { thread_id } => {
+            if codex_permission_needs_confirmation(value) {
+                shell.chat_ui.pending_codex_full_access =
+                    Some((lane_owned, session_key, thread_id.clone()));
+                cx.notify();
+            } else {
+                shell.chat_ui.pending_codex_full_access = None;
+                shell.send_codex_input(
+                    lane_owned,
+                    session_key,
+                    thread_id.clone(),
+                    serde_json::json!({ "kind": "permissions", "choice": value }),
+                    cx,
+                );
+            }
+        }
+        EngineChipApply::CodexLoadPermissions { thread_id } => {
+            shell
+                .chat_ui
+                .codex_perm_options_requested
+                .insert((lane_owned.clone(), session_key));
+            shell.send_codex_input(
+                lane_owned,
+                session_key,
+                thread_id.clone(),
+                serde_json::json!({ "kind": "permission_options" }),
+                cx,
+            );
+        }
+        EngineChipApply::ReadOnly => {}
+    }
+}
+
+/// 地トーンの常時チップ（`Model gpt-6` のように、見出しは薄く値は少し濃く）。
+fn render_chip(
+    chip: &EngineChip,
+    lane: &str,
+    session_key: u32,
+    is_open: bool,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = cx.creo_theme();
+    let interactive = chip.is_interactive();
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let mut el = div()
+        .id(SharedString::from(format!(
+            "engine-chip-{session_key}-{}",
+            chip.id
+        )))
+        .role(Role::Button)
+        .aria_label(SharedString::from(format!(
+            "{}: {}",
+            chip.title, chip.current
+        )))
+        .flex_shrink(1.0)
+        .min_w_0()
+        .h(logical_px(20.0))
+        .px(logical_px(6.0))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .flex()
+        .items_center()
+        .gap(logical_px(4.0))
+        .overflow_hidden()
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(logical_px(10.0))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child(SharedString::from(chip.title.clone())),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_secondary))
+                .child(SharedString::from(chip.current.clone())),
+        );
+    if is_open {
+        el = el.bg(to_rgba(theme.surface_bg_emphasis));
+    }
+    if !interactive {
+        return el.into_any_element();
+    }
+    el = el.cursor_pointer().hover(move |s| s.bg(hover_bg)).child(
+        CreoIcon::new(if is_open {
+            CreoIconName::ChevronDown
+        } else {
+            CreoIconName::ChevronUp
+        })
+        .size(CreoIconSize::Xs)
+        .color(to_hsla(theme.text_tertiary)),
+    );
+    let lane_owned = lane.to_string();
+    let chip_id = chip.id.clone();
+    let apply = chip.apply.clone();
+    el.on_click(cx.listener(move |shell, _ev, _win, cx| {
+        if let EngineChipApply::CodexLoadPermissions { .. } = apply {
+            apply_engine_chip(shell, &lane_owned, session_key, &apply, "", cx);
+            return;
+        }
+        let key = (lane_owned.clone(), session_key, chip_id.clone());
+        shell.chat_ui.engine_strip_open = if shell.chat_ui.engine_strip_open.as_ref() == Some(&key)
+        {
+            None
+        } else {
+            Some(key)
+        };
+        cx.notify();
+    }))
+    .into_any_element()
+}
+
+/// 開いているチップの選択肢（Strip の上に開く）。1 クリックで適用して閉じる。
+fn render_chip_picker(
+    chip: &EngineChip,
+    lane: &str,
+    session_key: u32,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = cx.creo_theme();
+    let mut choices = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(logical_px(tokens::SPACING_XS));
+    let mut disabled_notes = Vec::new();
+    for opt in &chip.options {
+        if let Some(reason) = opt.disabled_reason.as_deref() {
+            disabled_notes.push(format!("{}: {reason}", opt.label));
+        }
+        let selected = chip.current_value.as_deref() == Some(opt.value.as_str());
+        let lane_owned = lane.to_string();
+        let value = opt.value.clone();
+        let apply = chip.apply.clone();
+        choices = choices.child(
+            CreoButton::new(
+                SharedString::from(format!(
+                    "engine-pick-{session_key}-{}-{}",
+                    chip.id, opt.value
+                )),
+                SharedString::from(opt.label.clone()),
+            )
+            .variant(CreoButtonVariant::Secondary)
+            .size(CreoButtonSize::S)
+            .selected(selected)
+            .disabled(opt.disabled_reason.is_some())
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                shell.chat_ui.engine_strip_open = None;
+                apply_engine_chip(shell, &lane_owned, session_key, &apply, &value, cx);
+                cx.notify();
+            })),
+        );
+    }
+    let mut panel = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(logical_px(4.0))
+        .child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child(SharedString::from(chip.title.clone())),
+        )
+        .child(choices);
+    if !disabled_notes.is_empty() {
+        panel = panel.child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child(SharedString::from(disabled_notes.join(" / "))),
+        );
+    }
+    CreoSurface::new()
+        .elevation(SurfaceElevation::Emphasis)
+        .padding(SurfacePadding::Xs)
+        .map_div(|d| d.w_full())
+        .child(panel)
+        .into_any_element()
+}
+
+/// Codex `full-access` の確認。
+fn render_full_access_confirm(
+    lane: &str,
+    session_key: u32,
+    thread_id: &str,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let confirm_lane = lane.to_string();
+    let confirm_tid = thread_id.to_string();
+    CreoSurface::new()
+        .elevation(SurfaceElevation::Emphasis)
+        .padding(SurfacePadding::Xs)
+        .map_div(|d| {
+            d.w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(logical_px(tokens::SPACING_XS))
+        })
+        .child(
+            CreoPill::new("フルアクセスはファイルとネットワークの制限を外します。適用しますか？")
+                .variant(CreoPillVariant::Warning)
+                .size(CreoPillSize::S),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    CreoButton::new(
+                        SharedString::from(format!("codex-full-access-confirm-{session_key}")),
+                        "フルアクセスを適用",
+                    )
+                    .variant(CreoButtonVariant::Danger)
+                    .size(CreoButtonSize::S)
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell.chat_ui.pending_codex_full_access = None;
+                        shell.send_codex_input(
+                            confirm_lane.clone(),
+                            session_key,
+                            confirm_tid.clone(),
+                            serde_json::json!({
+                                "kind": "permissions",
+                                "choice": "full-access",
+                                "confirmed": true,
+                            }),
+                            cx,
+                        );
+                    })),
+                )
+                .child(
+                    CreoButton::new(
+                        SharedString::from(format!("codex-full-access-cancel-{session_key}")),
+                        "キャンセル",
+                    )
+                    .variant(CreoButtonVariant::Ghost)
+                    .size(CreoButtonSize::S)
+                    .on_click(cx.listener(|shell, _ev, _win, cx| {
+                        shell.chat_ui.pending_codex_full_access = None;
+                        cx.notify();
+                    })),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Composer 直上の Engine Control Strip。
+pub(crate) fn render_engine_strip(
+    shell: &VpShell,
+    lane: &str,
+    session_key: u32,
+    entry: Option<&LaneSessionEntryWire>,
+    chat: &ChatState,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = cx.creo_theme();
+    let reduced_motion = cx.creo_reduced_motion();
+    let metrics = crate::ui::editor_host::read_editor_metrics(&shell.editor_host, cx);
+    let tuning = AmbientTuning::from_metrics(&metrics, reduced_motion);
+    let activity = engine_strip_activity(chat);
+    let model = build_engine_strip(entry, chat);
+
+    let line_particle = match activity {
+        AmbientFlowActivity::Active => to_rgba(theme.brand_primary),
+        AmbientFlowActivity::Calm | AmbientFlowActivity::Focused => to_rgba(theme.text_secondary),
+    };
+    let ambient_line = render_ambient_horizontal_stream(
+        4.0,
+        to_rgba(theme.text_tertiary),
+        line_particle,
+        activity,
+        tuning,
+    );
+
+    let mut row = div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .gap(logical_px(tokens::SPACING_XS));
+
+    if let Some(pct) = chat.context_pct() {
+        let progress = match context_gauge_tone(pct) {
+            ContextGaugeTone::Normal => to_rgba(theme.brand_primary),
+            ContextGaugeTone::Elevated => to_rgba(theme.semantic_warning),
+            ContextGaugeTone::Critical => to_rgba(theme.semantic_error),
+        };
+        row = row.child(
+            div()
+                .id(SharedString::from(format!("engine-ctx-{session_key}")))
+                .role(Role::Meter)
+                .aria_label(SharedString::from(format!("Context {pct}%")))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(logical_px(3.0))
+                .child(render_context_speedometer_gauge(
+                    pct,
+                    16.0,
+                    to_rgba(theme.text_tertiary),
+                    progress,
+                    activity,
+                    tuning,
+                ))
+                .child(
+                    div()
+                        .text_size(logical_px(10.0))
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .child(SharedString::from(format!("{pct}%"))),
+                ),
+        );
+    }
+
+    if let Some(icon) = crate::ui::lanes_panel::render_lane_agent_icon(
+        &model.agent,
+        12.0,
+        to_hsla(theme.text_secondary),
+    ) {
+        row = row.child(div().flex_shrink_0().child(icon));
+    }
+
+    let open = shell.chat_ui.engine_strip_open.as_ref();
+    let mut open_chip: Option<&EngineChip> = None;
+    for chip in &model.chips {
+        let is_open = is_chip_open(open, lane, session_key, &chip.id) && chip.is_interactive();
+        if is_open {
+            open_chip = Some(chip);
+        }
+        row = row.child(render_chip(chip, lane, session_key, is_open, cx));
+    }
+
+    for notice in &model.notices {
+        row = row.child(
+            div().flex_shrink(1.0).min_w_0().overflow_hidden().child(
+                CreoPill::new(SharedString::from(notice.message.clone()))
+                    .variant(if notice.is_error {
+                        CreoPillVariant::Error
+                    } else {
+                        CreoPillVariant::Info
+                    })
+                    .size(CreoPillSize::S),
+            ),
+        );
+    }
+
+    let mut strip = div()
+        .w_full()
+        .flex_shrink_0()
+        .px(logical_px(tokens::SPACING_M))
+        .pb(logical_px(2.0))
+        .flex()
+        .flex_col()
+        .gap(logical_px(2.0))
+        .child(ambient_line);
+
+    if let Some(chip) = open_chip {
+        strip = strip.child(render_chip_picker(chip, lane, session_key, cx));
+    }
+    if let Some((p_lane, p_sess, p_tid)) = shell.chat_ui.pending_codex_full_access.as_ref()
+        && p_lane == lane
+        && *p_sess == session_key
+    {
+        strip = strip.child(render_full_access_confirm(lane, session_key, p_tid, cx));
+    }
+
+    strip.child(row).into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::model::{CodexConfigView, CodexPermissionChoice};
+    use crate::daemon_wire::ChoiceWire;
+
+    fn entry(agent: &str) -> LaneSessionEntryWire {
+        serde_json::from_value(serde_json::json!({ "key": 1, "agent": agent })).unwrap()
+    }
+
+    fn choices(pairs: &[(&str, &str)]) -> Vec<ChoiceWire> {
+        pairs
+            .iter()
+            .map(|(v, l)| ChoiceWire {
+                value: (*v).into(),
+                label: (*l).into(),
+            })
+            .collect()
+    }
+
+    fn ids(model: &EngineStripModel) -> Vec<&str> {
+        model.chips.iter().map(|c| c.id.as_str()).collect()
+    }
+
+    #[test]
+    fn context_gauge_tone_switches_at_70_and_85_percent() {
+        assert_eq!(context_gauge_tone(0), ContextGaugeTone::Normal);
+        assert_eq!(context_gauge_tone(69), ContextGaugeTone::Normal);
+        assert_eq!(context_gauge_tone(70), ContextGaugeTone::Elevated);
+        assert_eq!(context_gauge_tone(84), ContextGaugeTone::Elevated);
+        assert_eq!(context_gauge_tone(85), ContextGaugeTone::Critical);
+        assert_eq!(context_gauge_tone(100), ContextGaugeTone::Critical);
+    }
+
+    #[test]
+    fn claude_session_gets_model_effort_and_permission_chips_with_current_labels() {
+        let mut e = entry("claude");
+        e.model_choices = choices(&[("opus", "Opus"), ("sonnet", "Sonnet")]);
+        e.effort_choices = choices(&[("low", "Low"), ("high", "High")]);
+        e.permission_choices = choices(&[("default", "Default"), ("plan", "Plan")]);
+        e.settings = Some(serde_json::json!({ "claude": { "model": "sonnet", "effort": "high" } }));
+        let mut chat = ChatState::default();
+        chat.permission_mode = Some("plan".into());
+
+        let m = build_engine_strip(Some(&e), &chat);
+        assert_eq!(m.agent, "claude");
+        assert_eq!(ids(&m), vec!["model", "effort", "permission"]);
+        let current: Vec<&str> = m.chips.iter().map(|c| c.current.as_str()).collect();
+        assert_eq!(current, vec!["Sonnet", "High", "Plan"]);
+        assert!(m.chips.iter().all(EngineChip::is_interactive));
+        assert!(matches!(
+            m.chips[0].apply,
+            EngineChipApply::ClaudeModel { .. }
+        ));
+        assert!(matches!(m.chips[2].apply, EngineChipApply::Permission));
+    }
+
+    #[test]
+    fn vpcode_uses_vpcode_model_payload_and_has_no_effort_chip() {
+        let mut e = entry("vpcode");
+        e.model_choices = choices(&[("m1", "M1")]);
+        e.effort_choices = choices(&[("low", "Low")]);
+        let m = build_engine_strip(Some(&e), &ChatState::default());
+        assert_eq!(ids(&m), vec!["model"]);
+        assert!(matches!(m.chips[0].apply, EngineChipApply::VpcodeModel));
+    }
+
+    #[test]
+    fn acp_options_become_dynamic_chips_and_errors_become_notices() {
+        let mut e = entry("agy");
+        e.acp_config = Some(serde_json::json!({
+            "options": [
+                { "id": "mode", "name": "Mode", "current_value": "fast",
+                  "choices": [ { "value": "fast", "name": "Fast" }, { "value": "deep", "name": "Deep" } ] },
+                { "id": "empty", "name": "Empty", "current_value": "", "choices": [] }
+            ],
+            "error": "auth required"
+        }));
+        let m = build_engine_strip(Some(&e), &ChatState::default());
+        assert_eq!(ids(&m), vec!["acp:mode"]);
+        assert_eq!(m.chips[0].title, "Mode");
+        assert_eq!(m.chips[0].current, "Fast");
+        assert_eq!(
+            m.notices,
+            vec![EngineStripNotice {
+                message: "auth required".into(),
+                is_error: true
+            }]
+        );
+    }
+
+    #[test]
+    fn codex_config_builds_model_effort_and_permission_chips() {
+        let cfg: CodexConfigView = serde_json::from_value(serde_json::json!({
+            "models": [
+                { "model": "gpt-a", "label": "GPT A", "efforts": ["low", "high"], "default_effort": "low" },
+                { "model": "gpt-b", "label": "GPT B", "efforts": [], "default_effort": "" }
+            ],
+            "model": "gpt-a",
+            "effort": "high"
+        }))
+        .unwrap();
+        let mut chat = ChatState::default();
+        chat.codex_config = Some(cfg);
+        chat.history_thread_id = Some("thr-1".into());
+
+        // 候補が未着 → 押すと候補を取りに行くチップ
+        let m = build_engine_strip(None, &chat);
+        assert_eq!(ids(&m), vec!["codex-model", "codex-effort", "codex-perm"]);
+        assert_eq!(m.chips[0].current, "GPT A");
+        assert_eq!(m.chips[1].current, "high");
+        assert!(matches!(
+            m.chips[2].apply,
+            EngineChipApply::CodexLoadPermissions { .. }
+        ));
+        assert!(m.chips[2].is_interactive());
+
+        // 候補が届いたら選択肢になる（選べない理由も運ぶ）
+        if let Some(cfg) = chat.codex_config.as_mut() {
+            cfg.permission_choices = Some(vec![
+                CodexPermissionChoice {
+                    id: "read-only".into(),
+                    label: "Read only".into(),
+                    description: String::new(),
+                    disabled_reason: None,
+                },
+                CodexPermissionChoice {
+                    id: "full-access".into(),
+                    label: "Full access".into(),
+                    description: String::new(),
+                    disabled_reason: Some("policy".into()),
+                },
+            ]);
+        }
+        let m = build_engine_strip(None, &chat);
+        let perm = &m.chips[2];
+        assert!(matches!(
+            perm.apply,
+            EngineChipApply::CodexPermission { .. }
+        ));
+        assert_eq!(perm.options.len(), 2);
+        assert_eq!(perm.options[1].disabled_reason.as_deref(), Some("policy"));
+    }
+
+    #[test]
+    fn missing_candidates_fall_back_to_read_only_labels() {
+        let mut chat = ChatState::default();
+        chat.header_model = Some("claude-opus-4".into());
+        chat.permission_mode = Some("default".into());
+        let m = build_engine_strip(Some(&entry("claude")), &chat);
+        assert_eq!(ids(&m), vec!["model", "permission"]);
+        assert!(m.chips.iter().all(|c| !c.is_interactive()));
+        assert_eq!(m.chips[0].current, "claude-opus-4");
+
+        // 何も分からなければチップは出さない
+        let empty = build_engine_strip(None, &ChatState::default());
+        assert!(empty.chips.is_empty());
+    }
+
+    #[test]
+    fn full_access_needs_confirmation_and_open_state_is_scoped_to_lane_session_chip() {
+        assert!(codex_permission_needs_confirmation("full-access"));
+        assert!(!codex_permission_needs_confirmation("read-only"));
+
+        let open = ("lane-a".to_string(), 2_u32, "model".to_string());
+        assert!(is_chip_open(Some(&open), "lane-a", 2, "model"));
+        assert!(!is_chip_open(Some(&open), "lane-a", 2, "effort"));
+        assert!(!is_chip_open(Some(&open), "lane-a", 1, "model"));
+        assert!(!is_chip_open(Some(&open), "lane-b", 2, "model"));
+        assert!(!is_chip_open(None, "lane-a", 2, "model"));
+    }
+
+    #[test]
+    fn strip_activity_follows_streaming() {
+        let idle = ChatState::default();
+        assert_eq!(engine_strip_activity(&idle), AmbientFlowActivity::Calm);
+        let mut streaming = ChatState::default();
+        streaming.is_streaming = true;
+        assert_eq!(
+            engine_strip_activity(&streaming),
+            AmbientFlowActivity::Active
+        );
+    }
+}

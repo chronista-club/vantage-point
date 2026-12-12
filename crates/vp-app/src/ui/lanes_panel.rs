@@ -341,7 +341,7 @@ pub(crate) struct FlatCurrentLaneRow {
 #[derive(Debug, Clone)]
 pub(crate) enum CurrentRepoEntry {
     /// アクティブ Repo。元の並び位置のまま 3 段ツリー（`project > lead > sub-lane`）で出す。
-    FocusedTree(FocusRepoView),
+    FocusedTree(Box<FocusRepoView>),
     /// それ以外の稼働 Repo。lane ごとのフラット行（lane が無ければ Repo の仮置き行 1 本）。
     FlatRows(Vec<FlatCurrentLaneRow>),
 }
@@ -367,7 +367,7 @@ impl LanesPartition {
     /// アクティブ Repo のツリー。
     pub(crate) fn focus(&self) -> Option<&FocusRepoView> {
         self.current_entries.iter().find_map(|e| match e {
-            CurrentRepoEntry::FocusedTree(focus) => Some(focus),
+            CurrentRepoEntry::FocusedTree(focus) => Some(focus.as_ref()),
             CurrentRepoEntry::FlatRows(_) => None,
         })
     }
@@ -514,12 +514,12 @@ pub(crate) fn partition_repos_and_lanes(
             if idx == focus_idx {
                 let origin = state.origin_by_repo.get(&repo.path).map(String::as_str);
                 let (root_ref, sub_refs) = split_focus_repo_lanes(lanes, origin);
-                return CurrentRepoEntry::FocusedTree(FocusRepoView {
+                return CurrentRepoEntry::FocusedTree(Box::new(FocusRepoView {
                     repo: repo.clone(),
                     root_lane: root_ref.cloned(),
                     sub_lanes: sub_refs.into_iter().cloned().collect(),
                     is_resuming,
-                });
+                }));
             }
             if lanes.is_empty() {
                 return CurrentRepoEntry::FlatRows(vec![FlatCurrentLaneRow {
@@ -1374,7 +1374,11 @@ pub(crate) fn resolve_lane_agent_icon(agent: &str) -> Option<LaneAgentIcon> {
     })
 }
 
-fn render_lane_agent_icon(agent: &str, size_px: f32, color: gpui::Hsla) -> Option<AnyElement> {
+pub(crate) fn render_lane_agent_icon(
+    agent: &str,
+    size_px: f32,
+    color: gpui::Hsla,
+) -> Option<AnyElement> {
     let icon = match resolve_lane_agent_icon(agent)? {
         LaneAgentIcon::Claude => CreoIcon::from_svg_bytes(SVG_AGENT_CLAUDE.clone()),
         LaneAgentIcon::Codex => CreoIcon::from_svg_bytes(SVG_AGENT_CODEX.clone()),
