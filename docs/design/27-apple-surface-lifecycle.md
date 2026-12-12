@@ -210,7 +210,7 @@ route し Response を correlation で返す。Unison の pending-map 機構で�
 **保証の境界:** 準備が成功した直後に切断される競合までは排除できない。業務 request を
 発行した後の失敗は、未実行と断定せず理由を返す。接続の回復と、同じ要求の再送は別の契約とする。
 
-club-unison 2.3.0 の `is_connected()` は QUIC の `close_reason()` を読むが、channel の
+club-unison 2.5.0（2.3.0 から変わらず）の `is_connected()` は QUIC の `close_reason()` を読むが、channel の
 受信タスクの生死までは分からない。相手の Error frame と受信タスクの切断も両方 `Protocol` に
 変換されるため、文面で判定しない。upstream に必要な情報は、この区別と channel の生死、
 型を保った接続終了理由。正常終了を伴わない再起動については、loopback の別プロセスを終了し、
