@@ -174,7 +174,6 @@ pub(super) fn lanes_loaded(
         // conversation session も対で停止する。remove しないと削除済 lane の購読 task が demand を立てたまま残る。
         ui.sessions.conversation_sessions.remove(addr);
         ui.chat_models.remove(addr);
-        ui.chat_event_counts.remove(addr);
     }
     prune_terminal_emulators_for_lanes(ui, &path_key, &lanes);
     ui.sidebar_state.lanes_by_repo.insert(repo_path, lanes);
