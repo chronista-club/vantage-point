@@ -1,5 +1,6 @@
-//! Compact 48px 2-tier Lrail navigation bar with official Phosphor `CreoIcon` vector glyphs:
-//! - Top tier (Agents): Lanes (with unread dot), World (with world-needs-you dot)
+//! Compact 48px 3-tier Lrail navigation bar with official Phosphor `CreoIcon` vector glyphs:
+//! - Top tier: Lanes (with unread dot)
+//! - Middle tier: World (with world-needs-you dot)
 //! - Bottom tier (User Tools): Actions, Devices, Settings
 //!
 //! Left sidebar fold toggle lives in the unified `CreoTitlebar`.
@@ -22,6 +23,19 @@ pub(crate) const LRAIL_BUTTON_RADIUS_PX: f32 = tokens::RADIUS_M;
 pub(crate) const LRAIL_BUTTON_GAP_PX: f32 = 6.0;
 pub(crate) const LRAIL_BADGE_DOT_DIAMETER_PX: f32 = 7.0;
 pub(crate) const LRAIL_BADGE_DOT_INSET_PX: f32 = 4.0;
+
+pub(crate) const LRAIL_TOP_TIER: &[NavSection] = &[NavSection::Lanes];
+pub(crate) const LRAIL_MIDDLE_TIER: &[NavSection] = &[NavSection::World];
+pub(crate) const LRAIL_BOTTOM_TIER: &[NavSection] = &[
+    NavSection::Actions,
+    NavSection::Devices,
+    NavSection::Settings,
+];
+
+#[must_use]
+pub(crate) const fn lrail_tiers() -> [&'static [NavSection]; 3] {
+    [LRAIL_TOP_TIER, LRAIL_MIDDLE_TIER, LRAIL_BOTTOM_TIER]
+}
 
 pub(crate) fn section_icon(section: NavSection) -> CreoIconName {
     match section {
@@ -143,54 +157,61 @@ pub(crate) fn render_lrail(
         btn.into_any_element()
     };
 
-    let top_agents = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(logical_px(LRAIL_BUTTON_GAP_PX))
-        .child(nav_btn(
+    let render_section = |section: NavSection, cx: &mut Context<VpShell>| match section {
+        NavSection::Lanes => nav_btn(
             "lrail-lanes",
             NavSection::Lanes,
             unread > 0,
             "lrail-lanes-unread-dot",
             cx,
-        ))
-        .child(nav_btn(
+        ),
+        NavSection::World => nav_btn(
             "lrail-world",
             NavSection::World,
             world_attention,
             "lrail-world-unread-dot",
             cx,
-        ));
-
-    let bottom_tools = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(logical_px(LRAIL_BUTTON_GAP_PX))
-        .child(nav_btn(
+        ),
+        NavSection::Actions => nav_btn(
             "lrail-actions",
             NavSection::Actions,
             false,
             "lrail-actions-dot",
             cx,
-        ))
-        .child(nav_btn(
+        ),
+        NavSection::Devices => nav_btn(
             "lrail-devices",
             NavSection::Devices,
             false,
             "lrail-devices-dot",
             cx,
-        ))
-        .child(nav_btn(
+        ),
+        NavSection::Settings => nav_btn(
             "lrail-settings",
             NavSection::Settings,
             false,
             "lrail-settings-dot",
             cx,
-        ));
+        ),
+    };
+
+    let tier_column = |sections: &[NavSection], cx: &mut Context<VpShell>| {
+        let mut col = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(logical_px(LRAIL_BUTTON_GAP_PX));
+        for &section in sections {
+            col = col.child(render_section(section, cx));
+        }
+        col
+    };
+
+    let [top_sections, middle_sections, bottom_sections] = lrail_tiers();
+    let top_lanes = tier_column(top_sections, cx);
+    let middle_world = tier_column(middle_sections, cx);
+    let bottom_tools = tier_column(bottom_sections, cx);
 
     div()
         .size_full()
@@ -198,12 +219,14 @@ pub(crate) fn render_lrail(
         .flex_col()
         .items_center()
         .justify_between()
+        .gap(logical_px(LRAIL_BUTTON_GAP_PX))
         .py(logical_px(tokens::SPACING_S))
         .px(logical_px(tokens::SPACING_XS))
         .bg(to_rgba(theme.surface_bg_subtle))
         .border_r_1()
         .border_color(to_rgba(theme.surface_border_subtle))
-        .child(top_agents)
+        .child(top_lanes)
+        .child(middle_world)
         .child(bottom_tools)
         .into_any_element()
 }
@@ -282,5 +305,27 @@ mod tests {
         .unwrap();
         state.lanes_by_repo.insert("/world".into(), vec![req_lane]);
         assert!(world_has_attention(&state));
+    }
+
+    #[test]
+    fn lrail_uses_three_tier_layout_matching_nav_section_order() {
+        let [top, middle, bottom] = lrail_tiers();
+        assert_eq!(top, &[NavSection::Lanes]);
+        assert_eq!(middle, &[NavSection::World]);
+        assert_eq!(
+            bottom,
+            &[
+                NavSection::Actions,
+                NavSection::Devices,
+                NavSection::Settings
+            ]
+        );
+
+        let flattened: Vec<usize> = lrail_tiers()
+            .into_iter()
+            .flatten()
+            .map(|section| section.order())
+            .collect();
+        assert_eq!(flattened, vec![0, 1, 2, 3, 4]);
     }
 }

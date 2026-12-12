@@ -1317,7 +1317,7 @@ impl Render for VpShell {
             status_strip,
         );
 
-        let hud_overlay = lane_hud::render_lane_switch_hud_overlay(self, cx);
+        let hud_overlay = lane_hud::render_lane_switch_hud_overlay(self, lrail_width, cx);
         let switcher_overlay = lane_switcher::render_lane_switcher_overlay(self, cx);
 
         let mut root = div()
