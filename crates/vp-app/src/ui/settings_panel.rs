@@ -16,9 +16,9 @@ use std::collections::HashSet;
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
     CreoIconSize, CreoInput, CreoListGap, CreoPill, CreoPillSize, CreoPillVariant, CreoScrollList,
-    CreoSegmented, CreoSegmentedSize, CreoSelect, CreoSurface, CreoSwitch, CreoSwitchSize,
-    CreoThemeId, FontPlatform, GPUI_SYSTEM_UI_FONT_SENTINEL, SurfaceElevation, SurfacePadding,
-    logical_px, to_hsla, to_rgba, tokens,
+    CreoSelect, CreoSurface, CreoSwitch, CreoSwitchSize, CreoThemeId, FontPlatform,
+    GPUI_SYSTEM_UI_FONT_SENTINEL, SurfaceElevation, SurfacePadding, logical_px,
+    readable_brand_text, to_hsla, to_rgba, tokens,
 };
 use gpui::{
     AnyElement, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
@@ -373,6 +373,14 @@ impl SettingsTab {
         }
     }
 
+    pub(crate) const fn element_id(self) -> &'static str {
+        match self {
+            Self::Display => "settings-tab-display",
+            Self::Workspace => "settings-tab-workspace",
+            Self::System => "settings-tab-system",
+        }
+    }
+
     pub(crate) const fn index(self) -> usize {
         match self {
             Self::Display => 0,
@@ -701,6 +709,85 @@ pub(crate) fn render_settings_panel(
                 })),
         );
 
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let focus_ring = to_rgba(theme.focus_ring_color);
+    let transparent = to_rgba(theme.surface_surface).alpha(0.0);
+    let mut tab_strip = div()
+        .id("settings-category-tabs")
+        .role(Role::TabList)
+        .aria_label("Settings Categories")
+        .w_full()
+        .p(logical_px(2.0))
+        .rounded(logical_px(tokens::RADIUS_S))
+        .bg(to_rgba(theme.surface_bg_subtle))
+        .border_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(logical_px(2.0));
+
+    for tab in SettingsTab::ALL {
+        let selected = tab == active_tab;
+        let tab_idx = tab.index();
+        let (bg, border, fg, weight) = if selected {
+            (
+                to_rgba(theme.brand_primary_subtle),
+                to_rgba(theme.brand_primary),
+                readable_brand_text(&theme, theme.brand_primary_subtle),
+                gpui::FontWeight::SEMIBOLD,
+            )
+        } else {
+            (
+                transparent,
+                transparent,
+                to_rgba(theme.text_secondary),
+                gpui::FontWeight::MEDIUM,
+            )
+        };
+        tab_strip = tab_strip.child(
+            div()
+                .id(tab.element_id())
+                .role(Role::Tab)
+                .aria_label(tab.label())
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .py(logical_px(4.0))
+                .px(logical_px(4.0))
+                .rounded(logical_px(tokens::RADIUS_XS))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .line_height(logical_px(14.0))
+                .font_weight(weight)
+                .text_color(fg)
+                .hover(move |s| if selected { s } else { s.bg(hover_bg) })
+                .focus_visible(move |s| s.border_color(focus_ring))
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    let next = SettingsTab::from_index(tab_idx);
+                    if shell.settings_panel.select_tab(next) {
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .max_w_full()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .child(tab.label()),
+                ),
+        );
+    }
+
     let tab_bar = div()
         .w_full()
         .flex_shrink_0()
@@ -708,21 +795,7 @@ pub(crate) fn render_settings_panel(
         .py(logical_px(tokens::SPACING_XS))
         .border_b_1()
         .border_color(to_rgba(theme.surface_border_subtle))
-        .child(
-            CreoSegmented::new(
-                "settings-category-tabs",
-                SettingsTab::ALL.map(SettingsTab::label),
-                active_tab.index(),
-            )
-            .size(CreoSegmentedSize::S)
-            .full_width(true)
-            .on_select(cx.listener(|shell, idx, _win, cx| {
-                let next = SettingsTab::from_index(*idx);
-                if shell.settings_panel.select_tab(next) {
-                    cx.notify();
-                }
-            })),
-        );
+        .child(tab_strip);
 
     let scroll_list = CreoScrollList::new("settings-scroll-list")
         .gap(CreoListGap::M)
@@ -2245,6 +2318,14 @@ mod tests {
         assert_eq!(
             SettingsTab::ALL.map(SettingsTab::label),
             ["表示", "動作", "システム"]
+        );
+        assert_eq!(
+            SettingsTab::ALL.map(SettingsTab::element_id),
+            [
+                "settings-tab-display",
+                "settings-tab-workspace",
+                "settings-tab-system",
+            ]
         );
 
         for (idx, tab) in SettingsTab::ALL.iter().enumerate() {

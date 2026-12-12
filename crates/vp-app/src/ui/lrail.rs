@@ -212,6 +212,7 @@ pub(crate) fn render_lrail(
             };
             div()
                 .w_full()
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .items_center()
@@ -294,6 +295,7 @@ pub(crate) fn render_lrail(
 
     div()
         .size_full()
+        .overflow_hidden()
         .flex()
         .flex_col()
         .items_center()
