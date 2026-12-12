@@ -2042,6 +2042,9 @@ fn pause_repo(shell: &mut VpShell, repo_path: String, cx: &mut Context<VpShell>)
     cx.notify();
 }
 
+/// アクティブ Repo のツリーカードの、右端・下端の内側余白。
+const FOCUS_CARD_PAD_END_PX: f32 = 6.0;
+
 /// スクロールリストで、稼働 Repo の item より前に置く item の数（`CURRENT` 見出し）。
 const CURRENT_LIST_LEADING_ITEMS: usize = 1;
 
@@ -3525,8 +3528,11 @@ fn render_focus_repo_card(
     let mut content_col = div()
         .flex_1()
         .min_w_0()
-        .px(logical_px(tokens::SPACING_XS))
-        .py(logical_px(tokens::SPACING_XS))
+        // 行の枠（border_1 + 角丸）が右端・下端のカード枠に張り付かないよう、右と下に余白を多めに取る
+        .pl(logical_px(tokens::SPACING_XS))
+        .pr(logical_px(FOCUS_CARD_PAD_END_PX))
+        .pt(logical_px(tokens::SPACING_XS))
+        .pb(logical_px(FOCUS_CARD_PAD_END_PX))
         .flex()
         .flex_col()
         .child(header_wrap);
@@ -3630,6 +3636,9 @@ fn render_focus_repo_card(
 
     content_col = content_col.child(tree_body);
 
+    // `overflow_hidden` の flex アイテムは自動最小高さが 0 になる（taffy: Hidden は scroll
+    // container 扱い）。縦スクロールリストの中では内容より低く縮められて下端の行の枠が切れるので、
+    // 縮まないようにする。
     let card = div()
         .id(SharedString::from(format!(
             "lanes-focus-tree-{}",
@@ -3637,6 +3646,7 @@ fn render_focus_repo_card(
         )))
         .w_full()
         .min_w_0()
+        .flex_shrink_0()
         .rounded(logical_px(tokens::RADIUS_S))
         .overflow_hidden()
         .bg(to_rgba(theme.surface_surface))
@@ -4352,6 +4362,8 @@ pub(crate) fn render_lanes_panel(
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(to_rgba(theme.text_tertiary))
                 .truncate()
+                // truncate は overflow_hidden を含むので、縦リストの中で縮まないようにする
+                .flex_shrink_0()
                 .child("CURRENT")
                 .into_any_element(),
         );
