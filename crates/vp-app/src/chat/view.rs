@@ -31,9 +31,9 @@ use super::model::{
     build_codex_queue_reorder_payload, build_codex_queue_steer_payload,
     build_codex_queue_update_payload, build_codex_settings_payload, build_vpcode_settings_payload,
     clamp_display_text, decide_composer_dispatch, evaluate_mcp_elicitation, format_bytes,
-    head_line, media_type_for_path, read_attached_image, read_attached_image_from_bytes,
-    resolve_answer, resolve_composer_mode, segment_timeline, summarize_activity_group,
-    tool_one_liner,
+    format_one_liner, head_line, media_type_for_path, read_attached_image,
+    read_attached_image_from_bytes, resolve_answer, resolve_composer_mode, segment_timeline,
+    summarize_activity_group_with_max, tool_one_liner_with_max,
 };
 use crate::daemon_wire::LaneSessionEntryWire;
 use crate::ui::VpShell;
@@ -959,6 +959,8 @@ fn render_status_and_engine_bar(
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let theme = cx.creo_theme();
+    let editor_metrics = crate::ui::editor_host::read_editor_metrics(&shell.editor_host, cx);
+    let status_max = editor_metrics.chat_status_max_chars;
     let status = chat.derive_status();
     let status_variant = match status.kind {
         ConversationStatusKind::Streaming
@@ -975,36 +977,51 @@ fn render_status_and_engine_bar(
         }
     };
     let status_text = match status.detail {
-        Some(detail) if !detail.is_empty() => format!("{} · {}", status.label, detail),
-        _ => status.label,
+        Some(detail) => {
+            let clamped_detail = format_one_liner(&detail, status_max);
+            if clamped_detail.is_empty() {
+                status.label
+            } else {
+                format!("{} · {clamped_detail}", status.label)
+            }
+        }
+        None => status.label,
     };
 
     let has_engine_controls = session_has_engine_controls(session_entry, chat);
     let expanded = shell.chat_ui.engine_bar_expanded;
 
     let mut left_pills = div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
         .flex()
-        .flex_wrap()
         .items_center()
         .gap(logical_px(tokens::SPACING_XS))
         .child(
-            CreoPill::new(SharedString::from(status_text))
-                .variant(status_variant)
-                .size(CreoPillSize::S),
+            div().flex_shrink_0().whitespace_nowrap().child(
+                CreoPill::new(SharedString::from(status_text))
+                    .variant(status_variant)
+                    .size(CreoPillSize::S),
+            ),
         );
 
     if let Some(model) = chat.header_model.as_deref().filter(|s| !s.is_empty()) {
         left_pills = left_pills.child(
-            CreoPill::new(SharedString::from(model.to_string()))
-                .variant(CreoPillVariant::Info)
-                .size(CreoPillSize::S),
+            div().flex_shrink_0().whitespace_nowrap().child(
+                CreoPill::new(SharedString::from(model.to_string()))
+                    .variant(CreoPillVariant::Info)
+                    .size(CreoPillSize::S),
+            ),
         );
     }
     if let Some(pm) = chat.permission_mode.as_deref().filter(|s| !s.is_empty()) {
         left_pills = left_pills.child(
-            CreoPill::new(SharedString::from(format!("perm: {pm}")))
-                .variant(CreoPillVariant::Neutral)
-                .size(CreoPillSize::S),
+            div().flex_shrink_0().whitespace_nowrap().child(
+                CreoPill::new(SharedString::from(format!("perm: {pm}")))
+                    .variant(CreoPillVariant::Neutral)
+                    .size(CreoPillSize::S),
+            ),
         );
     }
     if let Some(pct) = chat.context_pct() {
@@ -1014,28 +1031,41 @@ fn render_status_and_engine_bar(
             CreoPillVariant::Neutral
         };
         left_pills = left_pills.child(
-            CreoPill::new(SharedString::from(format!("ctx {pct}%")))
-                .variant(variant)
-                .size(CreoPillSize::S),
+            div().flex_shrink_0().whitespace_nowrap().child(
+                CreoPill::new(SharedString::from(format!("ctx {pct}%")))
+                    .variant(variant)
+                    .size(CreoPillSize::S),
+            ),
         );
     }
     if let Some(cost) = chat.cost_usd {
         left_pills = left_pills.child(
-            CreoPill::new(SharedString::from(format!("${cost:.3}")))
-                .variant(CreoPillVariant::Neutral)
-                .size(CreoPillSize::S),
+            div().flex_shrink_0().whitespace_nowrap().child(
+                CreoPill::new(SharedString::from(format!("${cost:.3}")))
+                    .variant(CreoPillVariant::Neutral)
+                    .size(CreoPillSize::S),
+            ),
         );
     }
     if let Some(now) = chat.now_line.as_deref() {
-        left_pills = left_pills.child(
-            div()
-                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                .text_color(to_rgba(theme.text_secondary))
-                .child(SharedString::from(head_line(now, 64))),
-        );
+        let clamped_now = format_one_liner(now, status_max);
+        if !clamped_now.is_empty() {
+            left_pills = left_pills.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(theme.text_secondary))
+                    .child(SharedString::from(clamped_now)),
+            );
+        }
     }
 
     let mut right_row = div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .flex()
         .items_center()
         .gap(logical_px(tokens::SPACING_XS))
@@ -1103,6 +1133,8 @@ fn render_status_and_engine_bar(
         .child(
             div()
                 .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1119,6 +1151,10 @@ fn render_status_and_engine_bar(
     } else if !cwd.is_empty() && chat.items.is_empty() {
         wrapper = wrapper.child(
             div()
+                .w_full()
+                .min_w_0()
+                .whitespace_nowrap()
+                .truncate()
                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                 .text_color(to_rgba(theme.text_tertiary))
                 .child(SharedString::from(cwd.to_string())),
@@ -1872,6 +1908,8 @@ fn render_timeline_items(
     cx: &mut Context<VpShell>,
 ) -> Vec<AnyElement> {
     let theme = cx.creo_theme();
+    let editor_metrics = crate::ui::editor_host::read_editor_metrics(&shell.editor_host, cx);
+    let activity_max = editor_metrics.chat_activity_max_chars;
     let segments = segment_timeline(&chat.items);
     let mut elements = Vec::with_capacity(segments.len() + 3);
 
@@ -1880,7 +1918,18 @@ fn render_timeline_items(
             ActivitySegment::Group { indices } => {
                 let tail_streaming =
                     chat.is_streaming && indices.last().copied() == chat.items.len().checked_sub(1);
-                let summary = summarize_activity_group(&chat.items, &indices, tail_streaming);
+                let summary = summarize_activity_group_with_max(
+                    &chat.items,
+                    &indices,
+                    tail_streaming,
+                    activity_max,
+                );
+                let summary_liner = summary
+                    .liner
+                    .as_deref()
+                    .map(|line| format_one_liner(line, activity_max))
+                    .filter(|line| !line.is_empty())
+                    .unwrap_or_else(|| "Activity".into());
                 let group_id = chat.items[indices[0]].item_id();
                 let expanded = shell.chat_ui.expanded_activity_groups.contains(&group_id);
 
@@ -1903,6 +1952,8 @@ fn render_timeline_items(
                     .id(SharedString::from(format!("act-grp-{group_id}")))
                     .cursor_pointer()
                     .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1915,39 +1966,52 @@ fn render_timeline_items(
                     }))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap(logical_px(tokens::SPACING_XS))
-                            .min_w_0()
                             .child(
-                                CreoIcon::new(if expanded {
-                                    CreoIconName::ChevronDown
-                                } else {
-                                    CreoIconName::ChevronRight
-                                })
-                                .size(CreoIconSize::Xs)
-                                .rgb(theme.text_secondary),
+                                div().flex_shrink_0().child(
+                                    CreoIcon::new(if expanded {
+                                        CreoIconName::ChevronDown
+                                    } else {
+                                        CreoIconName::ChevronRight
+                                    })
+                                    .size(CreoIconSize::Xs)
+                                    .rgb(theme.text_secondary),
+                                ),
                             )
                             .child(
-                                CreoPill::new(SharedString::from(status_label))
-                                    .variant(status_variant)
-                                    .size(CreoPillSize::S),
+                                div().flex_shrink_0().whitespace_nowrap().child(
+                                    CreoPill::new(SharedString::from(status_label))
+                                        .variant(status_variant)
+                                        .size(CreoPillSize::S),
+                                ),
                             )
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_nowrap()
+                                    .truncate()
                                     .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                                     .text_color(to_rgba(theme.text_secondary))
-                                    .child(SharedString::from(
-                                        summary.liner.unwrap_or_else(|| "Activity".into()),
-                                    )),
+                                    .child(SharedString::from(summary_liner)),
                             ),
                     );
 
                 if summary.agents > 0 {
                     header = header.child(
-                        CreoPill::new(SharedString::from(format!("{} subagents", summary.agents)))
+                        div().flex_shrink_0().whitespace_nowrap().child(
+                            CreoPill::new(SharedString::from(format!(
+                                "{} subagents",
+                                summary.agents
+                            )))
                             .variant(CreoPillVariant::Info)
                             .size(CreoPillSize::S),
+                        ),
                     );
                 }
 
@@ -1956,6 +2020,7 @@ fn render_timeline_items(
                     .padding(SurfacePadding::S)
                     .map_div(|d| {
                         d.w_full()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(logical_px(tokens::SPACING_XS))
@@ -1977,6 +2042,7 @@ fn render_timeline_items(
                             session_key,
                             chat,
                             &chat.items[idx],
+                            editor_metrics,
                             cx,
                         ));
                     }
@@ -1992,6 +2058,7 @@ fn render_timeline_items(
                     session_key,
                     chat,
                     &chat.items[idx],
+                    editor_metrics,
                     cx,
                 ));
             }
@@ -2067,9 +2134,12 @@ fn render_single_item(
     session_key: u32,
     chat: &ChatState,
     item: &ChatItem,
+    editor_metrics: crate::ui::editor_host::EditorMetrics,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let theme = cx.creo_theme();
+    let status_max = editor_metrics.chat_status_max_chars;
+    let activity_max = editor_metrics.chat_activity_max_chars;
     match item {
         ChatItem::User {
             id,
@@ -2200,12 +2270,13 @@ fn render_single_item(
         ChatItem::Thinking { id, text } => {
             let item_id = *id;
             let expanded = shell.chat_ui.expanded_thinking.contains(&item_id);
-            let preview = head_line(text, 80);
+            let preview = format_one_liner(text, activity_max);
             let mut box_el = CreoSurface::new()
                 .elevation(SurfaceElevation::Subtle)
                 .padding(SurfacePadding::Xs)
                 .map_div(|d| {
                     d.w_full()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(logical_px(tokens::SPACING_XS))
@@ -2214,6 +2285,9 @@ fn render_single_item(
                     div()
                         .id(SharedString::from(format!("think-hdr-{item_id}")))
                         .cursor_pointer()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .gap(logical_px(tokens::SPACING_XS))
@@ -2224,21 +2298,29 @@ fn render_single_item(
                             cx.notify();
                         }))
                         .child(
-                            CreoIcon::new(if expanded {
-                                CreoIconName::ChevronDown
-                            } else {
-                                CreoIconName::ChevronRight
-                            })
-                            .size(CreoIconSize::Xs)
-                            .rgb(theme.text_tertiary),
+                            div().flex_shrink_0().child(
+                                CreoIcon::new(if expanded {
+                                    CreoIconName::ChevronDown
+                                } else {
+                                    CreoIconName::ChevronRight
+                                })
+                                .size(CreoIconSize::Xs)
+                                .rgb(theme.text_tertiary),
+                            ),
                         )
                         .child(
-                            CreoPill::new("Thinking")
-                                .variant(CreoPillVariant::Neutral)
-                                .size(CreoPillSize::S),
+                            div().flex_shrink_0().whitespace_nowrap().child(
+                                CreoPill::new("Thinking")
+                                    .variant(CreoPillVariant::Neutral)
+                                    .size(CreoPillSize::S),
+                            ),
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_nowrap()
+                                .truncate()
                                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                                 .text_color(to_rgba(theme.text_tertiary))
                                 .child(SharedString::from(preview)),
@@ -2274,7 +2356,9 @@ fn render_single_item(
         } => {
             let item_id = *id;
             let expanded = shell.chat_ui.expanded_tools.contains(&item_id);
-            let one_liner = tool_one_liner(name, input).unwrap_or_default();
+            let raw_one_liner =
+                tool_one_liner_with_max(name, input, activity_max).unwrap_or_default();
+            let one_liner = format_one_liner(&raw_one_liner, activity_max);
             let (badge_label, badge_variant) = if *interrupted {
                 ("中断", CreoPillVariant::Warning)
             } else if !*done {
@@ -2289,6 +2373,8 @@ fn render_single_item(
                 .id(SharedString::from(format!("tool-hdr-{item_id}")))
                 .cursor_pointer()
                 .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -2301,42 +2387,56 @@ fn render_single_item(
                 }))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .gap(logical_px(tokens::SPACING_XS))
-                        .min_w_0()
                         .child(
-                            CreoIcon::new(if expanded {
-                                CreoIconName::ChevronDown
-                            } else {
-                                CreoIconName::ChevronRight
-                            })
-                            .size(CreoIconSize::Xs)
-                            .rgb(theme.text_tertiary),
+                            div().flex_shrink_0().child(
+                                CreoIcon::new(if expanded {
+                                    CreoIconName::ChevronDown
+                                } else {
+                                    CreoIconName::ChevronRight
+                                })
+                                .size(CreoIconSize::Xs)
+                                .rgb(theme.text_tertiary),
+                            ),
                         )
                         .child(
-                            CreoPill::new(SharedString::from(name.clone()))
-                                .variant(CreoPillVariant::Neutral)
-                                .size(CreoPillSize::S),
+                            div().flex_shrink_0().whitespace_nowrap().child(
+                                CreoPill::new(SharedString::from(name.clone()))
+                                    .variant(CreoPillVariant::Neutral)
+                                    .size(CreoPillSize::S),
+                            ),
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_nowrap()
+                                .truncate()
                                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                                 .text_color(to_rgba(theme.text_secondary))
                                 .child(SharedString::from(one_liner)),
                         ),
                 )
                 .child(
-                    CreoPill::new(badge_label)
-                        .variant(badge_variant)
-                        .size(CreoPillSize::S),
+                    div().flex_shrink_0().whitespace_nowrap().child(
+                        CreoPill::new(badge_label)
+                            .variant(badge_variant)
+                            .size(CreoPillSize::S),
+                    ),
                 );
 
             if let Some(t) = task.as_ref() {
-                let t_line = t.summary_line();
+                let t_line = format_one_liner(&t.summary_line(), status_max);
                 if !t_line.is_empty() {
                     header = header.child(
                         div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                             .text_color(to_rgba(theme.text_tertiary))
                             .child(SharedString::from(t_line)),
@@ -2349,6 +2449,7 @@ fn render_single_item(
                 .padding(SurfacePadding::Xs)
                 .map_div(|d| {
                     d.w_full()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(logical_px(tokens::SPACING_XS))

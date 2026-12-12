@@ -21,6 +21,8 @@ pub const FIELD_LRAIL_ICON_SIZE: &str = "lrail.icon.size";
 pub const FIELD_SHOW_NOW_LINE: &str = "sidebar.show.now_line";
 pub const FIELD_SHOW_BRANCH_META: &str = "sidebar.show.branch_meta";
 pub const FIELD_TERMINAL_FONT_SIZE: &str = "terminal.font_size";
+pub const FIELD_CHAT_STATUS_MAX_CHARS: &str = "chat.status.max_chars";
+pub const FIELD_CHAT_ACTIVITY_MAX_CHARS: &str = "chat.activity.max_chars";
 pub const FIELD_APP_VERSION: &str = "app.version";
 
 pub const DEFAULT_LRAIL_WIDTH_PX: f32 = 48.0;
@@ -28,6 +30,8 @@ pub const DEFAULT_SIDEBAR_WIDTH_PX: f32 = 280.0;
 pub const DEFAULT_STATUS_HEIGHT_PX: f32 = 36.0;
 pub const DEFAULT_LRAIL_ICON_SIZE_PX: f32 = 18.0;
 pub const DEFAULT_TERMINAL_FONT_SIZE_PX: f32 = crate::terminal::view::DEFAULT_TERMINAL_FONT_SIZE_PX;
+pub const DEFAULT_CHAT_STATUS_MAX_CHARS: usize = 64;
+pub const DEFAULT_CHAT_ACTIVITY_MAX_CHARS: usize = 80;
 
 pub const LRAIL_WIDTH_MIN: f64 = 40.0;
 pub const LRAIL_WIDTH_MAX: f64 = 96.0;
@@ -37,6 +41,8 @@ pub const STATUS_HEIGHT_MIN: f64 = 28.0;
 pub const STATUS_HEIGHT_MAX: f64 = 56.0;
 pub const TERMINAL_FONT_SIZE_MIN: f64 = crate::terminal::view::TERMINAL_FONT_SIZE_MIN;
 pub const TERMINAL_FONT_SIZE_MAX: f64 = crate::terminal::view::TERMINAL_FONT_SIZE_MAX;
+pub const CHAT_MAX_CHARS_MIN: f64 = 16.0;
+pub const CHAT_MAX_CHARS_MAX: f64 = 240.0;
 
 /// Live layout & display values sampled from [`CreoEditorHost`] during `VpShell::render`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -50,6 +56,8 @@ pub(crate) struct EditorMetrics {
     pub(crate) show_now_line: bool,
     pub(crate) show_branch_meta: bool,
     pub(crate) terminal_font_size: f32,
+    pub(crate) chat_status_max_chars: usize,
+    pub(crate) chat_activity_max_chars: usize,
 }
 
 impl Default for EditorMetrics {
@@ -64,6 +72,8 @@ impl Default for EditorMetrics {
             show_now_line: true,
             show_branch_meta: true,
             terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE_PX,
+            chat_status_max_chars: DEFAULT_CHAT_STATUS_MAX_CHARS,
+            chat_activity_max_chars: DEFAULT_CHAT_ACTIVITY_MAX_CHARS,
         }
     }
 }
@@ -174,6 +184,30 @@ pub(crate) fn vp_editor_fields(initial_sidebar_width: f32) -> Vec<EditorFieldSpe
         .group("terminal")
         .semantic("typography")
         .order(9),
+        EditorFieldSpec::number(
+            FIELD_CHAT_STATUS_MAX_CHARS,
+            "Chat Status / Now Max Length",
+            DEFAULT_CHAT_STATUS_MAX_CHARS as f64,
+            CHAT_MAX_CHARS_MIN,
+            CHAT_MAX_CHARS_MAX,
+            4.0,
+        )
+        .unit("chars")
+        .group("chat")
+        .semantic("typography")
+        .order(10),
+        EditorFieldSpec::number(
+            FIELD_CHAT_ACTIVITY_MAX_CHARS,
+            "Thinking / Tool One-Liner Max Length",
+            DEFAULT_CHAT_ACTIVITY_MAX_CHARS as f64,
+            CHAT_MAX_CHARS_MIN,
+            CHAT_MAX_CHARS_MAX,
+            4.0,
+        )
+        .unit("chars")
+        .group("chat")
+        .semantic("typography")
+        .order(11),
         EditorFieldSpec::readonly_text(
             FIELD_APP_VERSION,
             "App Version",
@@ -181,7 +215,7 @@ pub(crate) fn vp_editor_fields(initial_sidebar_width: f32) -> Vec<EditorFieldSpe
         )
         .group("app")
         .semantic("info")
-        .order(10),
+        .order(12),
     ]
 }
 
@@ -194,6 +228,7 @@ pub(crate) fn vp_editor_tree() -> Vec<EditorTreeNode> {
                 EditorTreeNode::new("vp-lrail", "lrail", "Lrail Navigation").knob_count(2),
                 EditorTreeNode::new("vp-sidebar", "sidebar", "Sidebar Panel").knob_count(5),
                 EditorTreeNode::new("vp-terminal", "terminal", "Terminal Console").knob_count(1),
+                EditorTreeNode::new("vp-chat", "chat", "Main Chat Status").knob_count(2),
                 EditorTreeNode::new("vp-status-strip", "status", "Status Strip").knob_count(1),
             ]),
     ]
@@ -222,7 +257,22 @@ pub(crate) fn bind_vp_editor_tree_fields(core: &mut creo_ui_gpui::EditorHostCore
         ],
     );
     core.bind_node_fields("vp-terminal", vec![FIELD_TERMINAL_FONT_SIZE.into()]);
+    core.bind_node_fields(
+        "vp-chat",
+        vec![
+            FIELD_CHAT_STATUS_MAX_CHARS.into(),
+            FIELD_CHAT_ACTIVITY_MAX_CHARS.into(),
+        ],
+    );
     core.bind_node_fields("vp-status-strip", vec![FIELD_STATUS_HEIGHT.into()]);
+}
+
+fn clamp_chat_max_chars(raw: f32, default: usize) -> usize {
+    if !raw.is_finite() {
+        return default;
+    }
+    raw.round()
+        .clamp(CHAT_MAX_CHARS_MIN as f32, CHAT_MAX_CHARS_MAX as f32) as usize
 }
 
 /// Read current metrics from an [`creo_ui_gpui::EditorHostCore`] with safe defaults.
@@ -252,6 +302,20 @@ pub(crate) fn metrics_from_core(core: &creo_ui_gpui::EditorHostCore) -> EditorMe
         terminal_font_size: core
             .get_f32(FIELD_TERMINAL_FONT_SIZE, defaults.terminal_font_size)
             .clamp(TERMINAL_FONT_SIZE_MIN as f32, TERMINAL_FONT_SIZE_MAX as f32),
+        chat_status_max_chars: clamp_chat_max_chars(
+            core.get_f32(
+                FIELD_CHAT_STATUS_MAX_CHARS,
+                defaults.chat_status_max_chars as f32,
+            ),
+            defaults.chat_status_max_chars,
+        ),
+        chat_activity_max_chars: clamp_chat_max_chars(
+            core.get_f32(
+                FIELD_CHAT_ACTIVITY_MAX_CHARS,
+                defaults.chat_activity_max_chars as f32,
+            ),
+            defaults.chat_activity_max_chars,
+        ),
     }
 }
 
@@ -294,6 +358,13 @@ pub(crate) fn init_vp_editor_host<T>(
             ],
         );
         host.bind_node_fields("vp-terminal", vec![FIELD_TERMINAL_FONT_SIZE.into()]);
+        host.bind_node_fields(
+            "vp-chat",
+            vec![
+                FIELD_CHAT_STATUS_MAX_CHARS.into(),
+                FIELD_CHAT_ACTIVITY_MAX_CHARS.into(),
+            ],
+        );
         host.bind_node_fields("vp-status-strip", vec![FIELD_STATUS_HEIGHT.into()]);
         host
     });
@@ -419,5 +490,61 @@ mod tests {
             value: json!(40.0),
         });
         assert_eq!(metrics_from_core(&core).lrail_width, 40.0);
+    }
+
+    // mem_1Chw1tU86rXHVqTEfSNYhA: chat one-liner max_chars live knobs & vp-chat node binding
+    #[test]
+    fn chat_max_chars_knobs_and_vp_chat_tree_node_support_live_updates_and_clamping() {
+        let mut core = EditorHostCore::new(vp_editor_fields(DEFAULT_SIDEBAR_WIDTH_PX));
+        bind_vp_editor_tree_fields(&mut core);
+
+        let initial = metrics_from_core(&core);
+        assert_eq!(initial.chat_status_max_chars, DEFAULT_CHAT_STATUS_MAX_CHARS);
+        assert_eq!(
+            initial.chat_activity_max_chars,
+            DEFAULT_CHAT_ACTIVITY_MAX_CHARS
+        );
+
+        // Selecting the `vp-chat` tree node exposes both max_chars fields.
+        let _ = core.apply_inbound(SurfaceInbound::SelectNode {
+            id: "vp-chat".into(),
+        });
+        let sel = core
+            .selection()
+            .expect("vp-chat selection should be populated");
+        assert_eq!(sel.target_id, "vp-chat");
+        assert_eq!(
+            sel.field_ids,
+            vec![
+                FIELD_CHAT_STATUS_MAX_CHARS.to_string(),
+                FIELD_CHAT_ACTIVITY_MAX_CHARS.to_string(),
+            ]
+        );
+
+        // In-range live updates apply immediately and round cleanly to usize.
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_CHAT_STATUS_MAX_CHARS.into(),
+            value: json!(48.0),
+        });
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_CHAT_ACTIVITY_MAX_CHARS.into(),
+            value: json!(124.0),
+        });
+        let updated = metrics_from_core(&core);
+        assert_eq!(updated.chat_status_max_chars, 48);
+        assert_eq!(updated.chat_activity_max_chars, 124);
+
+        // Out-of-range values clamp into [CHAT_MAX_CHARS_MIN, CHAT_MAX_CHARS_MAX].
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_CHAT_STATUS_MAX_CHARS.into(),
+            value: json!(4.0),
+        });
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_CHAT_ACTIVITY_MAX_CHARS.into(),
+            value: json!(999.0),
+        });
+        let clamped = metrics_from_core(&core);
+        assert_eq!(clamped.chat_status_max_chars, CHAT_MAX_CHARS_MIN as usize);
+        assert_eq!(clamped.chat_activity_max_chars, CHAT_MAX_CHARS_MAX as usize);
     }
 }
