@@ -79,7 +79,11 @@ fn mode_display_label(mode: &str) -> &str {
     }
 }
 
-const MATRIX_SLOT_COL_WIDTH_PX: f32 = 42.0;
+const MATRIX_SLOT_COL_WIDTH_PX: f32 = 34.0;
+const MATRIX_SLOT_COL_GAP_PX: f32 = 4.0;
+const MATRIX_REORDER_BTN_W_PX: f32 = 14.0;
+const MATRIX_REORDER_BTN_H_PX: f32 = 16.0;
+const MATRIX_REORDER_BTN_GAP_PX: f32 = 1.0;
 
 pub(crate) const fn xs_switch_metrics() -> (f32, f32, f32, f32) {
     (24.0, 14.0, 10.0, 2.0)
@@ -505,6 +509,8 @@ pub(crate) struct SettingsPanelState {
     pub(crate) mono_font_scroll: ScrollHandle,
     pub(crate) ui_font_picker_open: bool,
     pub(crate) mono_font_picker_open: bool,
+    pub(crate) quick_pane_picker_open: bool,
+    pub(crate) quick_pane_scroll: ScrollHandle,
     pub(crate) checking_update: bool,
     pub(crate) optimistic_new_pane: Option<NewPaneMatrixState>,
     pub(crate) latest_new_pane_seq: i64,
@@ -556,6 +562,8 @@ impl SettingsPanelState {
             mono_font_scroll: ScrollHandle::new(),
             ui_font_picker_open: false,
             mono_font_picker_open: false,
+            quick_pane_picker_open: false,
+            quick_pane_scroll: ScrollHandle::new(),
             checking_update: false,
             optimistic_new_pane: None,
             latest_new_pane_seq: 0,
@@ -571,6 +579,7 @@ impl SettingsPanelState {
             return false;
         }
         self.confirm_daemon_restart = false;
+        self.quick_pane_picker_open = false;
         self.scroll.scroll_to_item(0);
         true
     }
@@ -1198,7 +1207,13 @@ fn render_new_pane_matrix_card(
                 .child("daemon 未接続"),
         );
     } else if let Some(matrix) = active_matrix(shell, snap.new_pane.as_ref()) {
-        matrix_card = matrix_card.child(render_new_pane_matrix(&matrix, theme, cx));
+        matrix_card = matrix_card.child(render_new_pane_matrix(
+            &matrix,
+            shell.settings_panel.quick_pane_picker_open,
+            &shell.settings_panel.quick_pane_scroll,
+            theme,
+            cx,
+        ));
     } else {
         matrix_card = matrix_card.child(
             div()
@@ -2092,6 +2107,8 @@ fn render_xs_switch(
 
 fn render_new_pane_matrix(
     matrix: &NewPaneMatrixState,
+    quick_picker_open: bool,
+    quick_picker_scroll: &ScrollHandle,
     theme: &creo_ui_gpui::CreoTheme,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
@@ -2101,12 +2118,14 @@ fn render_new_pane_matrix(
 
     let mut table = div()
         .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap(logical_px(tokens::SPACING_XS))
         .child(
             div()
                 .w_full()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -2123,7 +2142,7 @@ fn render_new_pane_matrix(
                     div()
                         .flex()
                         .items_center()
-                        .gap(logical_px(tokens::SPACING_S))
+                        .gap(logical_px(MATRIX_SLOT_COL_GAP_PX))
                         .flex_shrink_0()
                         .child(
                             div()
@@ -2131,6 +2150,7 @@ fn render_new_pane_matrix(
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .whitespace_nowrap()
                                 .text_size(logical_px(10.0))
                                 .text_color(to_rgba(theme.text_tertiary))
                                 .child("Chat"),
@@ -2141,12 +2161,16 @@ fn render_new_pane_matrix(
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .whitespace_nowrap()
                                 .text_size(logical_px(10.0))
                                 .text_color(to_rgba(theme.text_tertiary))
                                 .child("Console"),
                         ),
                 ),
         );
+
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let focus_ring = to_rgba(theme.focus_ring_color);
 
     for (idx, engine) in engines.into_iter().enumerate() {
         let can_up = idx > 0;
@@ -2156,14 +2180,13 @@ fn render_new_pane_matrix(
         let up_engine = engine.clone();
         let down_engine = engine.clone();
 
-        let hover_bg = to_rgba(theme.surface_bg_emphasis);
         let mut up_btn = div()
             .id(SharedString::from(format!("np-up-{engine}")))
             .role(Role::Button)
             .aria_label(SharedString::from(format!("Move {label} up")))
             .flex_shrink_0()
-            .w(logical_px(18.0))
-            .h(logical_px(18.0))
+            .w(logical_px(MATRIX_REORDER_BTN_W_PX))
+            .h(logical_px(MATRIX_REORDER_BTN_H_PX))
             .rounded(logical_px(tokens::RADIUS_XS))
             .flex()
             .items_center()
@@ -2197,8 +2220,8 @@ fn render_new_pane_matrix(
             .role(Role::Button)
             .aria_label(SharedString::from(format!("Move {label} down")))
             .flex_shrink_0()
-            .w(logical_px(18.0))
-            .h(logical_px(18.0))
+            .w(logical_px(MATRIX_REORDER_BTN_W_PX))
+            .h(logical_px(MATRIX_REORDER_BTN_H_PX))
             .rounded(logical_px(tokens::RADIUS_XS))
             .flex()
             .items_center()
@@ -2233,6 +2256,7 @@ fn render_new_pane_matrix(
         table = table.child(
             div()
                 .w_full()
+                .min_w_0()
                 .py(logical_px(2.0))
                 .flex()
                 .items_center()
@@ -2244,7 +2268,7 @@ fn render_new_pane_matrix(
                         .min_w_0()
                         .flex()
                         .items_center()
-                        .gap(logical_px(2.0))
+                        .gap(logical_px(MATRIX_REORDER_BTN_GAP_PX))
                         .child(up_btn)
                         .child(down_btn)
                         .child(
@@ -2263,7 +2287,7 @@ fn render_new_pane_matrix(
                     div()
                         .flex()
                         .items_center()
-                        .gap(logical_px(tokens::SPACING_S))
+                        .gap(logical_px(MATRIX_SLOT_COL_GAP_PX))
                         .flex_shrink_0()
                         .child(chat_cell)
                         .child(console_cell),
@@ -2273,40 +2297,236 @@ fn render_new_pane_matrix(
 
     let quick_options = matrix.quick_select_options();
     let selected_quick_idx = matrix.selected_quick_option_index(&quick_options);
-    let quick_labels: Vec<String> = quick_options
-        .iter()
-        .map(|(_, label)| label.clone())
-        .collect();
-    let quick_slots: Vec<Option<PaneSlot>> =
-        quick_options.into_iter().map(|(slot, _)| slot).collect();
+    let selected_quick_label = quick_options
+        .get(selected_quick_idx)
+        .map_or_else(|| "なし (無効)".to_string(), |(_, label)| label.clone());
 
-    let quick_row = div()
+    let trigger_border = if quick_picker_open {
+        to_rgba(theme.brand_primary)
+    } else {
+        to_rgba(theme.surface_border)
+    };
+    let trigger_btn = div()
+        .id("settings-quick-pane-select")
+        .role(Role::Button)
+        .aria_label(SharedString::from(format!(
+            "{QUICK_SHORTCUT_LABEL} ショートカット起動先: {selected_quick_label}"
+        )))
+        .focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .flex_1()
+        .min_w_0()
+        .h(logical_px(22.0))
+        .px(logical_px(6.0))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .bg(to_rgba(theme.surface_surface))
+        .border_1()
+        .border_color(trigger_border)
+        .hover(move |s| s.bg(hover_bg))
+        .focus_visible(move |s| s.border_2().border_color(focus_ring))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(logical_px(4.0))
+        .on_click(cx.listener(|shell, _ev, _win, cx| {
+            shell.settings_panel.quick_pane_picker_open =
+                !shell.settings_panel.quick_pane_picker_open;
+            cx.notify();
+        }))
+        .on_key_down(cx.listener(|shell, ev: &gpui::KeyDownEvent, _win, cx| {
+            match ev.keystroke.key.as_str() {
+                "space" | "enter" => {
+                    shell.settings_panel.quick_pane_picker_open =
+                        !shell.settings_panel.quick_pane_picker_open;
+                    cx.notify();
+                }
+                "escape" if shell.settings_panel.quick_pane_picker_open => {
+                    shell.settings_panel.quick_pane_picker_open = false;
+                    cx.notify();
+                }
+                _ => {}
+            }
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_primary))
+                .whitespace_nowrap()
+                .truncate()
+                .child(SharedString::from(selected_quick_label)),
+        )
+        .child(
+            div().flex_shrink_0().child(
+                CreoIcon::new(if quick_picker_open {
+                    CreoIconName::ChevronUp
+                } else {
+                    CreoIconName::ChevronDown
+                })
+                .size(CreoIconSize::Xs)
+                .color(to_hsla(theme.text_tertiary)),
+            ),
+        );
+
+    let mut quick_block = div()
         .w_full()
+        .min_w_0()
         .pt(logical_px(tokens::SPACING_XS))
         .border_t_1()
         .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS))
         .child(
-            CreoSelect::new(
-                "settings-quick-pane-select",
-                quick_labels,
-                selected_quick_idx,
-            )
-            .label(format!("{QUICK_SHORTCUT_LABEL} ショートカット起動先"))
-            .on_select(cx.listener(move |shell, idx, _win, cx| {
-                if let Some(chosen_slot) = quick_slots.get(*idx).cloned()
-                    && let Some(cur) = current_matrix_live(shell)
-                    && let Some((next_matrix, quick)) = cur.set_quick_slot(chosen_slot)
-                {
-                    let seq = shell.settings_panel.next_new_pane_seq();
-                    shell.settings_panel.optimistic_new_pane = Some(next_matrix);
-                    let msg = build_quick_pane_ipc(seq, quick.as_ref());
-                    shell.send_sidebar_ipc(&msg);
-                    cx.notify();
-                }
-            })),
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .text_color(to_rgba(theme.text_secondary))
+                        .whitespace_nowrap()
+                        .child(SharedString::from(format!("{QUICK_SHORTCUT_LABEL} 起動先"))),
+                )
+                .child(trigger_btn),
         );
 
-    table.child(quick_row).into_any_element()
+    if quick_picker_open {
+        let active_bg = to_rgba(theme.brand_primary_subtle);
+        let active_border = to_rgba(theme.brand_primary);
+        let active_fg = readable_brand_text(theme, theme.brand_primary_subtle);
+        let transparent = to_rgba(theme.surface_surface).alpha(0.0);
+
+        let mut list = div()
+            .id("settings-quick-pane-options")
+            .role(Role::List)
+            .w_full()
+            .min_w_0()
+            .max_h(logical_px(180.0))
+            .overflow_y_scroll()
+            .track_scroll(quick_picker_scroll)
+            .p(logical_px(tokens::LAYOUT_GAP_TIGHT))
+            .rounded(logical_px(tokens::RADIUS_S))
+            .bg(to_rgba(theme.surface_bg_subtle))
+            .border_1()
+            .border_color(to_rgba(theme.surface_border))
+            .flex()
+            .flex_col()
+            .gap(logical_px(2.0));
+
+        for (idx, (slot_opt, opt_label)) in quick_options.into_iter().enumerate() {
+            let is_selected = idx == selected_quick_idx;
+            let click_slot = slot_opt.clone();
+            let key_slot = slot_opt;
+            let (row_bg, row_border, row_fg, row_weight) = if is_selected {
+                (
+                    active_bg,
+                    active_border,
+                    active_fg,
+                    gpui::FontWeight::SEMIBOLD,
+                )
+            } else {
+                (
+                    transparent,
+                    transparent,
+                    to_rgba(theme.text_primary),
+                    gpui::FontWeight::NORMAL,
+                )
+            };
+
+            let mut item = div()
+                .id(SharedString::from(format!("settings-quick-pane-opt-{idx}")))
+                .role(Role::Button)
+                .aria_label(SharedString::from(opt_label.clone()))
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .w_full()
+                .min_w_0()
+                .px(logical_px(tokens::SPACING_XS))
+                .py(logical_px(3.0))
+                .rounded(logical_px(tokens::RADIUS_XS))
+                .bg(row_bg)
+                .border_1()
+                .border_color(row_border)
+                .hover(move |s| if is_selected { s } else { s.bg(hover_bg) })
+                .focus_visible(move |s| s.border_2().border_color(focus_ring))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(logical_px(tokens::SPACING_XS))
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    shell.settings_panel.quick_pane_picker_open = false;
+                    if let Some(cur) = current_matrix_live(shell)
+                        && let Some((next_matrix, quick)) = cur.set_quick_slot(click_slot.clone())
+                    {
+                        let seq = shell.settings_panel.next_new_pane_seq();
+                        shell.settings_panel.optimistic_new_pane = Some(next_matrix);
+                        let msg = build_quick_pane_ipc(seq, quick.as_ref());
+                        shell.send_sidebar_ipc(&msg);
+                    }
+                    cx.notify();
+                }))
+                .on_key_down(
+                    cx.listener(move |shell, ev: &gpui::KeyDownEvent, _win, cx| {
+                        match ev.keystroke.key.as_str() {
+                            "space" | "enter" => {
+                                shell.settings_panel.quick_pane_picker_open = false;
+                                if let Some(cur) = current_matrix_live(shell)
+                                    && let Some((next_matrix, quick)) =
+                                        cur.set_quick_slot(key_slot.clone())
+                                {
+                                    let seq = shell.settings_panel.next_new_pane_seq();
+                                    shell.settings_panel.optimistic_new_pane = Some(next_matrix);
+                                    let msg = build_quick_pane_ipc(seq, quick.as_ref());
+                                    shell.send_sidebar_ipc(&msg);
+                                }
+                                cx.notify();
+                            }
+                            "escape" => {
+                                shell.settings_panel.quick_pane_picker_open = false;
+                                cx.notify();
+                            }
+                            _ => {}
+                        }
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .font_weight(row_weight)
+                        .text_color(row_fg)
+                        .whitespace_nowrap()
+                        .truncate()
+                        .child(SharedString::from(opt_label)),
+                );
+
+            if is_selected {
+                item = item.child(
+                    div().flex_shrink_0().child(
+                        CreoIcon::new(CreoIconName::Check)
+                            .size(CreoIconSize::Xs)
+                            .color(row_fg),
+                    ),
+                );
+            }
+
+            list = list.child(item);
+        }
+
+        quick_block = quick_block.child(list);
+    }
+
+    table.child(quick_block).into_any_element()
 }
 
 fn render_matrix_slot_cell(
@@ -2570,6 +2790,19 @@ mod tests {
         assert_eq!(
             matrix_reorder_icons(),
             (CreoIconName::ArrowUp, CreoIconName::ArrowDown)
+        );
+
+        // At SIDEBAR_WIDTH_MIN (200px) -> ~165px inner card width, ensure >= 55px stays for engine labels.
+        assert!(MATRIX_SLOT_COL_WIDTH_PX >= track_w + 8.0);
+        let right_cols_w = MATRIX_SLOT_COL_WIDTH_PX * 2.0 + MATRIX_SLOT_COL_GAP_PX;
+        let left_controls_w = MATRIX_REORDER_BTN_W_PX * 2.0
+            + MATRIX_REORDER_BTN_GAP_PX * 2.0
+            + 2.0
+            + tokens::SPACING_XS;
+        let remaining_engine_w = 165.0 - right_cols_w - left_controls_w;
+        assert!(
+            remaining_engine_w >= 55.0,
+            "expected >=55px for engine label at 200px sidebar, got {remaining_engine_w}px"
         );
     }
 
