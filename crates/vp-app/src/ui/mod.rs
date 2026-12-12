@@ -2,6 +2,7 @@
 
 pub mod actions_panel;
 pub mod agent_skills;
+pub mod ambient_path;
 pub mod board_pane;
 pub mod devices_panel;
 pub mod editor_host;
@@ -9,6 +10,7 @@ pub mod inspector_process;
 pub mod lane_hud;
 pub mod lane_switcher;
 pub mod lanes_panel;
+pub mod lanes_tree;
 pub mod lrail;
 pub mod midi_navigation;
 pub mod rrail;
