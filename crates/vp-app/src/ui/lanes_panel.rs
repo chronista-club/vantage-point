@@ -357,7 +357,7 @@ pub fn pin_display_label(state: &SidebarState, target: &PinLaneTarget) -> String
         .to_string()
 }
 
-fn is_lane_working(lane: &LaneInfo) -> bool {
+pub(crate) fn is_lane_working(lane: &LaneInfo) -> bool {
     if matches!(lane.flow_state.as_deref(), Some("working" | "in_progress")) {
         return true;
     }
@@ -378,6 +378,35 @@ fn is_lane_working(lane: &LaneInfo) -> bool {
         .and_then(|s| s.progress.as_ref())
         .is_some_and(|p| p.phase == "working");
     focused_working || root_working
+}
+
+pub(crate) fn is_lane_needs_you(
+    state: &SidebarState,
+    wire_unread_counts: &HashMap<String, usize>,
+    lane: &LaneInfo,
+) -> bool {
+    let addr = lane.address.key();
+    state.awaiting_input.get(&addr).copied().unwrap_or(false)
+        || matches!(
+            lane.flow_state.as_deref(),
+            Some("awaiting_user" | "blocked")
+        )
+        || wire_unread_counts.get(&addr).copied().unwrap_or(0) > 0
+}
+
+pub(crate) fn lane_branch_trimmed(lane: &LaneInfo) -> Option<String> {
+    lane.sub_status
+        .as_ref()
+        .and_then(|s| s.branch.as_deref())
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .or_else(|| {
+            lane.branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+        })
+        .map(str::to_string)
 }
 
 /// Inspect a single pin slot (`Option<&PinLaneTarget>`) against sidebar & wire state.
@@ -405,12 +434,7 @@ pub fn inspect_pin_deck_slot(
     };
     let addr = target.address.as_str();
     let is_active = !state.devices_active && state.active_lane_address.as_deref() == Some(addr);
-    let needs_you = state.awaiting_input.get(addr).copied().unwrap_or(false)
-        || matches!(
-            lane.flow_state.as_deref(),
-            Some("awaiting_user" | "blocked")
-        )
-        || wire_unread_counts.get(addr).copied().unwrap_or(0) > 0;
+    let needs_you = is_lane_needs_you(state, wire_unread_counts, lane);
     let working = is_lane_working(lane);
     let status = if is_active {
         PinDeckSlotStatus::Active
