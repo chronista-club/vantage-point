@@ -1077,17 +1077,18 @@ impl VpShell {
         session: u32,
         cx: &mut Context<Self>,
     ) {
-        if !workspace::apply_optimistic_promote_session_root(
+        let Some(prev_root) = workspace::apply_optimistic_promote_session_root(
             &mut self.ui.sidebar_state,
             &lane,
             session,
-        ) {
+        ) else {
             return;
-        }
+        };
         dispatch_window_event(
             AppEvent::ConsoleSwitchRoot {
                 lane,
                 session: u64::from(session),
+                prev_root: Some(prev_root),
             },
             &mut self.ui,
             &self.runtime,

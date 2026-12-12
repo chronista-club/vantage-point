@@ -392,9 +392,23 @@ pub(crate) fn dispatch_window_event(
         AppEvent::ConsoleNewSessionFailed { lane, error } => {
             on_conversation::console_new_session_failed(ui, lane, error)
         }
-        AppEvent::ConsoleSwitchRoot { lane, session } => {
-            on_conversation::console_switch_root(ui, boot, lane, session)
-        }
+        AppEvent::ConsoleSwitchRoot {
+            lane,
+            session,
+            prev_root,
+        } => on_conversation::console_switch_root(ui, boot, lane, session, prev_root),
+        AppEvent::ConsoleSwitchRootFailed {
+            lane,
+            attempted_session,
+            prev_root,
+            error,
+        } => on_conversation::console_switch_root_failed(
+            ui,
+            lane,
+            attempted_session,
+            prev_root,
+            error,
+        ),
         AppEvent::ConversationSetSettings {
             lane,
             session,

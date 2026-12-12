@@ -55,7 +55,7 @@ pub(crate) fn find_lane_sessions<'a>(
 #[must_use]
 pub(crate) fn is_promotable_session_agent(agent: &str) -> bool {
     matches!(
-        agent.trim(),
+        agent,
         "claude" | "codex" | "grok" | "opencode" | "agy" | "muse" | "vpcode"
     )
 }
@@ -111,25 +111,24 @@ pub(crate) fn session_tab_label(entry: &LaneSessionEntryWire, is_root: bool) -> 
 }
 
 /// Optimistically update `reg.root = session` for `lane_addr` when promotion is allowed.
-/// Returns `true` iff the session exists, is promotable, and was not already root.
+/// Returns `Some(prev_root)` iff the session exists, is promotable, and was not already root.
 pub(crate) fn apply_optimistic_promote_session_root(
     state: &mut crate::pane::SidebarState,
     lane_addr: &str,
     session: u32,
-) -> bool {
+) -> Option<u32> {
     for lanes in state.lanes_by_repo.values_mut() {
         if let Some(lane) = lanes.iter_mut().find(|l| l.address.key() == lane_addr) {
-            let Some(reg) = lane.sessions.as_mut() else {
-                return false;
-            };
+            let reg = lane.sessions.as_mut()?;
             if !can_promote_session_to_lead(reg, session) {
-                return false;
+                return None;
             }
+            let prev_root = reg.root;
             reg.root = session;
-            return true;
+            return Some(prev_root);
         }
     }
-    false
+    None
 }
 
 /// Resolve the currently active Lane and its focused session when it can be promoted to Lead.
@@ -1053,9 +1052,16 @@ mod tests {
                 "{engine} must be promotable"
             );
         }
-        assert!(is_promotable_session_agent("  claude  "));
-
-        for non_engine in ["shell", "", "   ", "bash", "zsh", "unknown", "Claude"] {
+        for non_engine in [
+            "shell",
+            "",
+            "   ",
+            "  claude  ",
+            "bash",
+            "zsh",
+            "unknown",
+            "Claude",
+        ] {
             assert!(
                 !is_promotable_session_agent(non_engine),
                 "{non_engine:?} must not be promotable"
@@ -1193,32 +1199,28 @@ mod tests {
         );
 
         // Non-promotable shell / already-root / missing lane do not mutate state.
-        assert!(!apply_optimistic_promote_session_root(
-            &mut state,
-            "vp/lane/gpui",
-            3
-        ));
-        assert!(!apply_optimistic_promote_session_root(
-            &mut state,
-            "vp/lane/gpui",
-            1
-        ));
-        assert!(!apply_optimistic_promote_session_root(
-            &mut state,
-            "vp/lane/missing",
-            2
-        ));
+        assert_eq!(
+            apply_optimistic_promote_session_root(&mut state, "vp/lane/gpui", 3),
+            None
+        );
+        assert_eq!(
+            apply_optimistic_promote_session_root(&mut state, "vp/lane/gpui", 1),
+            None
+        );
+        assert_eq!(
+            apply_optimistic_promote_session_root(&mut state, "vp/lane/missing", 2),
+            None
+        );
         assert_eq!(
             find_lane_sessions(&state, "vp/lane/gpui").map(|r| r.root),
             Some(1)
         );
 
-        // Valid promotion updates `reg.root` optimistically and suppresses duplicate promotion.
-        assert!(apply_optimistic_promote_session_root(
-            &mut state,
-            "vp/lane/gpui",
-            2
-        ));
+        // Valid promotion updates `reg.root` optimistically, returns `Some(prev_root)`, and suppresses duplicate promotion.
+        assert_eq!(
+            apply_optimistic_promote_session_root(&mut state, "vp/lane/gpui", 2),
+            Some(1)
+        );
         assert_eq!(
             find_lane_sessions(&state, "vp/lane/gpui").map(|r| r.root),
             Some(2)
@@ -1227,10 +1229,9 @@ mod tests {
             resolve_active_focused_promote_target(&state, false, false),
             None
         );
-        assert!(!apply_optimistic_promote_session_root(
-            &mut state,
-            "vp/lane/gpui",
-            2
-        ));
+        assert_eq!(
+            apply_optimistic_promote_session_root(&mut state, "vp/lane/gpui", 2),
+            None
+        );
     }
 }
