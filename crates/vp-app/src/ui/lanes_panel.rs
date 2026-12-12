@@ -1,31 +1,519 @@
-//! Lanes sidebar panel (Wave 2-B full implementation):
-//! - `+ Repo` folder picker trigger (`repo:add`)
-//! - Repo accordion with status dot, ↑/↓ reorder (`process:reorder`), Start/Stop/Restart/Remove,
-//!   and inline `+ Sub` sub-lane creation form (`CreoInput` + `CreoSelect` → `lane:add_sub`)
-//! - Lane rows with `flow_state` badge, git meta, `now` line, Restart/Delete,
+//! Lanes sidebar panel — 3-layer spatial model:
+//! - Pin Deck (`4×2` quick jump & MIDI pin slots)
+//! - ① Focus Spotlight Card: active repo promoted to top with tree view (`lead` root + pixel-aligned
+//!   `├─` / `╰─` sub-lane guidelines), ground-toned repo controls (`⏸` Pause / `+` Sub / `↻` / `🗑`),
+//!   and inline `+ Sub` creation form
+//! - ② Other Current Flat List: flat 1D lane list for all other running repos (clicking any lane
+//!   promotes its repo to ① Focus Spotlight with spring animation)
+//! - ③ Bottom-docked `PAUSED` Shelf: collapsible drawer with instant 0ms optimistic `PAUSED <-> CURRENT`
+//!   transitions and automatic focus handoff on pause
+//! - Full lane actions preserved: `flow_state` badge, git meta, `now` line, Pin `#N`, Restart/Delete,
 //!   inline `LocalUrls` probe dots & browser launch (`local_urls:request`),
 //!   and expandable inline Wire Inbox (`wire:fetch` + `wire:ack`)
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
     CreoIconSize, CreoInput, CreoListGap, CreoPill, CreoPillSize, CreoPillVariant, CreoScrollList,
-    CreoSelect, CreoSurface, PresenceDot, PresenceState, SurfaceElevation, SurfacePadding,
-    logical_px, readable_brand_text, to_hsla, to_rgba, tokens,
+    CreoSelect, CreoSpatialExt, CreoSurface, DeckDirection, PeekAxis, PresenceDot, PresenceState,
+    SurfaceElevation, SurfacePadding, logical_px, readable_brand_text, to_hsla, to_rgba, tokens,
 };
 use gpui::{
-    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Role,
-    SharedString, StatefulInteractiveElement, Styled, Window, div,
+    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window,
+    div,
 };
 
 use super::VpShell;
+use super::devices_panel::{
+    PIN_SLOT_COUNT, PinLaneTarget, PinSettings, resolve_assignable_lane, restore_pin_settings,
+};
+pub use super::devices_panel::{first_free_pin_slot, pin_number_of, pin_number_of_target};
 use super::editor_host::EditorMetrics;
-use crate::daemon_wire::LaneInfo;
+pub use super::midi_navigation::parse_hex_rgba;
+use crate::chat::model::ChatState;
+use crate::daemon_wire::{LaneInfo, LaneSessionEntryWire};
 use crate::generated::sidebar_ipc::LocalUrlsResult;
 use crate::pane::{RepoPaneState, SidebarState};
 
 const FALLBACK_AGENTS: &[&str] = &["claude", "codex", "agy", "grok"];
+
+/// Optimistic `PAUSED <-> CURRENT` transitions auto-expire after 8 seconds
+/// if the daemon never confirms the state change.
+pub(crate) const OPTIMISTIC_TRANSITION_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Entry tracked in `optimistic_resuming`.
+///
+/// When resuming a repo whose daemon state was still `"running"` (for example, resuming right
+/// after an optimistic pause before `process:stop` settles), `await_non_running` stays `true`
+/// until the daemon leaves `"running"` so stale `"running"` frames cannot clear the optimistic
+/// guard prematurely and snap the repo back to `PAUSED` when the stop lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OptimisticResume {
+    pub(crate) started_at: Instant,
+    pub(crate) await_non_running: bool,
+}
+
+/// Armed spotlight-focus intent while a resumed repo is starting up or awaiting async `select_lane`
+/// confirmation. Keeps the resumed repo pinned in the Focus Spotlight slot until either its lane
+/// becomes active, the user manually selects another lane, or `OPTIMISTIC_TRANSITION_TIMEOUT` elapses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingFocusOnReady {
+    pub(crate) repo_path: String,
+    pub(crate) started_at: Instant,
+    pub(crate) select_dispatched: bool,
+}
+
+/// Pure spatial & optimistic transition state for the 3-layer Lanes panel.
+pub(crate) struct LanesSpatialState {
+    pub(crate) optimistic_resuming: HashMap<String, OptimisticResume>,
+    pub(crate) optimistic_pausing: HashMap<String, Instant>,
+    pub(crate) pending_focus_repo_on_ready: Option<PendingFocusOnReady>,
+    pub(crate) has_initialized_focus: bool,
+    pub(crate) last_focus_repo_path: Option<String>,
+    pub(crate) focus_spotlight_gen: u64,
+    pub(crate) collapsed_focus_trees: HashSet<String>,
+    pub(crate) paused_drawer_open: bool,
+    pub(crate) paused_drawer_gen: u64,
+    pub(crate) paused_scroll: ScrollHandle,
+}
+
+impl Default for LanesSpatialState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LanesSpatialState {
+    pub(crate) fn new() -> Self {
+        Self {
+            optimistic_resuming: HashMap::new(),
+            optimistic_pausing: HashMap::new(),
+            pending_focus_repo_on_ready: None,
+            has_initialized_focus: false,
+            last_focus_repo_path: None,
+            focus_spotlight_gen: 0,
+            collapsed_focus_trees: HashSet::new(),
+            paused_drawer_open: false,
+            paused_drawer_gen: 0,
+            paused_scroll: ScrollHandle::new(),
+        }
+    }
+
+    /// Reconcile optimistic `resuming` / `pausing` flags against live daemon state or timeout,
+    /// returning `Some((repo_path, lane_address))` when a resumed repo targeted for focus becomes ready.
+    pub(crate) fn reconcile(
+        &mut self,
+        state: &SidebarState,
+        now: Instant,
+    ) -> Option<(String, String)> {
+        let registered: HashMap<&str, Option<&str>> = state
+            .processes
+            .iter()
+            .map(|p| (p.path.as_str(), p.state.as_deref()))
+            .collect();
+
+        self.optimistic_resuming.retain(|path, entry| {
+            let Some(live_state) = registered.get(path.as_str()).copied() else {
+                return false;
+            };
+            if now.saturating_duration_since(entry.started_at) >= OPTIMISTIC_TRANSITION_TIMEOUT {
+                return false;
+            }
+            if live_state != Some("running") {
+                entry.await_non_running = false;
+                return true;
+            }
+            entry.await_non_running
+        });
+
+        self.optimistic_pausing.retain(|path, started| {
+            let Some(live_state) = registered.get(path.as_str()).copied() else {
+                return false;
+            };
+            if now.saturating_duration_since(*started) >= OPTIMISTIC_TRANSITION_TIMEOUT {
+                return false;
+            }
+            is_repo_state_running(live_state)
+        });
+
+        self.collapsed_focus_trees
+            .retain(|path| registered.contains_key(path.as_str()));
+
+        let mut auto_select: Option<(String, String)> = None;
+        if let Some(pending) = self.pending_focus_repo_on_ready.clone() {
+            let pending_path = pending.repo_path;
+            if now.saturating_duration_since(pending.started_at) >= OPTIMISTIC_TRANSITION_TIMEOUT {
+                self.pending_focus_repo_on_ready = None;
+                return None;
+            }
+            let Some(live_state) = registered.get(pending_path.as_str()).copied() else {
+                self.pending_focus_repo_on_ready = None;
+                return None;
+            };
+            let resume_entry = self.optimistic_resuming.get(&pending_path).copied();
+            let is_resuming = resume_entry.is_some();
+            let awaiting_restart_cycle = resume_entry.is_some_and(|e| e.await_non_running);
+            let is_pausing = self.optimistic_pausing.contains_key(&pending_path);
+            if is_pausing || (!is_resuming && !is_repo_state_running(live_state)) {
+                self.pending_focus_repo_on_ready = None;
+                return None;
+            }
+            let lanes = state
+                .lanes_by_repo
+                .get(&pending_path)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let active_in_pending = !state.devices_active
+                && state
+                    .active_lane_address
+                    .as_deref()
+                    .is_some_and(|addr| lanes.iter().any(|l| l.address.key() == addr));
+            if !awaiting_restart_cycle && live_state == Some("running") {
+                if active_in_pending {
+                    self.pending_focus_repo_on_ready = None;
+                } else if !pending.select_dispatched {
+                    let origin = state.origin_by_repo.get(&pending_path).map(String::as_str);
+                    if let Some(root) = preferred_root_lane(lanes, origin) {
+                        auto_select = Some((pending_path, root.address.key()));
+                        // Keep `pending_focus_repo_on_ready` armed (with `select_dispatched = true`)
+                        // until `select_lane` lands on the next tick so the same frame never snaps
+                        // back to the previous Focus repo or double-increments `focus_spotlight_gen`.
+                        if let Some(entry) = self.pending_focus_repo_on_ready.as_mut() {
+                            entry.select_dispatched = true;
+                        }
+                    }
+                }
+            }
+        }
+        auto_select
+    }
+
+    pub(crate) fn pending_focus_repo_path(&self) -> Option<&str> {
+        self.pending_focus_repo_on_ready
+            .as_ref()
+            .map(|p| p.repo_path.as_str())
+    }
+
+    /// Cancel any pending focus-on-ready intent when the user manually selects another lane.
+    pub(crate) fn cancel_pending_focus(&mut self) {
+        self.pending_focus_repo_on_ready = None;
+    }
+
+    /// Record an optimistic resume (`PAUSED -> CURRENT`).
+    /// When `focus_on_ready` is `true`, immediately promotes the repo to Focus Spotlight
+    /// and returns `true` if `focus_spotlight_gen` incremented.
+    #[cfg(test)]
+    pub(crate) fn mark_resuming(
+        &mut self,
+        repo_path: &str,
+        focus_on_ready: bool,
+        now: Instant,
+    ) -> bool {
+        self.mark_resuming_with_state(repo_path, focus_on_ready, None, now)
+    }
+
+    /// Variant of [`Self::mark_resuming`] that also observes the repo's live daemon state so an
+    /// immediate pause-then-resume while daemon still reports `"running"` waits for the restart
+    /// stop/start cycle before clearing the optimistic guard.
+    pub(crate) fn mark_resuming_with_state(
+        &mut self,
+        repo_path: &str,
+        focus_on_ready: bool,
+        live_state: Option<&str>,
+        now: Instant,
+    ) -> bool {
+        let was_pausing = self.optimistic_pausing.remove(repo_path).is_some();
+        let await_non_running = was_pausing || live_state == Some("running");
+        self.optimistic_resuming.insert(
+            repo_path.to_string(),
+            OptimisticResume {
+                started_at: now,
+                await_non_running,
+            },
+        );
+        if focus_on_ready {
+            self.pending_focus_repo_on_ready = Some(PendingFocusOnReady {
+                repo_path: repo_path.to_string(),
+                started_at: now,
+                select_dispatched: false,
+            });
+            self.collapsed_focus_trees.remove(repo_path);
+            return self.sync_focus_spotlight(Some(repo_path));
+        }
+        false
+    }
+
+    /// Record an optimistic pause (`CURRENT -> PAUSED`).
+    pub(crate) fn mark_pausing(&mut self, repo_path: &str, now: Instant) {
+        self.optimistic_resuming.remove(repo_path);
+        self.optimistic_pausing.insert(repo_path.to_string(), now);
+        if self.pending_focus_repo_path() == Some(repo_path) {
+            self.pending_focus_repo_on_ready = None;
+        }
+    }
+
+    /// Advance `focus_spotlight_gen` strictly when the active Focus Repo changes to a new repo.
+    pub(crate) fn sync_focus_spotlight(&mut self, current_focus_path: Option<&str>) -> bool {
+        if !self.has_initialized_focus {
+            self.has_initialized_focus = true;
+            self.last_focus_repo_path = current_focus_path.map(str::to_string);
+            return false;
+        }
+        if self.last_focus_repo_path.as_deref() != current_focus_path {
+            self.last_focus_repo_path = current_focus_path.map(str::to_string);
+            if current_focus_path.is_some() {
+                self.focus_spotlight_gen = self.focus_spotlight_gen.wrapping_add(1).max(1);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn toggle_paused_drawer(&mut self) {
+        self.paused_drawer_open = !self.paused_drawer_open;
+        if self.paused_drawer_open {
+            self.paused_drawer_gen = self.paused_drawer_gen.wrapping_add(1).max(1);
+        }
+    }
+
+    pub(crate) fn toggle_focus_tree(&mut self, repo_path: &str) {
+        if !self.collapsed_focus_trees.remove(repo_path) {
+            self.collapsed_focus_trees.insert(repo_path.to_string());
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FocusRepoView {
+    pub(crate) repo: RepoPaneState,
+    pub(crate) root_lane: Option<LaneInfo>,
+    pub(crate) sub_lanes: Vec<LaneInfo>,
+    pub(crate) is_resuming: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FlatCurrentLaneRow {
+    pub(crate) repo: RepoPaneState,
+    pub(crate) lane: Option<LaneInfo>,
+    pub(crate) is_resuming: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LanesPartition {
+    pub(crate) focus: Option<FocusRepoView>,
+    pub(crate) other_current_rows: Vec<FlatCurrentLaneRow>,
+    pub(crate) paused_repos: Vec<RepoPaneState>,
+}
+
+/// Returns `true` when the live daemon repo state is an active/running lifecycle state.
+pub(crate) fn is_repo_state_running(state: Option<&str>) -> bool {
+    matches!(state, Some("running" | "starting" | "restarting"))
+}
+
+/// Returns `true` when a repo belongs in the `CURRENT` layer after applying optimistic overrides.
+pub(crate) fn is_repo_effectively_current(
+    repo: &RepoPaneState,
+    spatial: &LanesSpatialState,
+) -> bool {
+    spatial.optimistic_resuming.contains_key(&repo.path)
+        || (is_repo_state_running(repo.state.as_deref())
+            && !spatial.optimistic_pausing.contains_key(&repo.path))
+}
+
+/// Split a repo's lanes into `(primary_root_lane, child_lanes)` for the Focus tree view.
+/// Prefers the `origin_lane_name` root if multiple root lanes exist; preserves all remaining
+/// lanes in deterministic name order so no lane is ever dropped.
+pub(crate) fn split_focus_repo_lanes<'a>(
+    lanes: &'a [LaneInfo],
+    origin_lane_name: Option<&str>,
+) -> (Option<&'a LaneInfo>, Vec<&'a LaneInfo>) {
+    let mut roots: Vec<&LaneInfo> = lanes.iter().filter(|l| !is_sub_lane(l)).collect();
+    roots.sort_by(|a, b| {
+        let a_origin = origin_lane_name.is_some_and(|o| o == a.address.name);
+        let b_origin = origin_lane_name.is_some_and(|o| o == b.address.name);
+        b_origin
+            .cmp(&a_origin)
+            .then_with(|| a.address.name.cmp(&b.address.name))
+    });
+
+    let primary_root = roots.first().copied();
+    let primary_key = primary_root.map(|r| r.address.key());
+
+    let mut children: Vec<&LaneInfo> = lanes
+        .iter()
+        .filter(|l| primary_key.as_deref() != Some(l.address.key().as_str()))
+        .collect();
+    children.sort_by(|a, b| {
+        is_sub_lane(a)
+            .cmp(&is_sub_lane(b))
+            .then_with(|| a.address.name.cmp(&b.address.name))
+    });
+
+    (primary_root, children)
+}
+
+/// Select the preferred root (`lead`) lane for a repo, falling back to the first lane by name.
+pub(crate) fn preferred_root_lane<'a>(
+    lanes: &'a [LaneInfo],
+    origin_lane_name: Option<&str>,
+) -> Option<&'a LaneInfo> {
+    let (root, children) = split_focus_repo_lanes(lanes, origin_lane_name);
+    root.or_else(|| children.into_iter().next())
+}
+
+/// Deterministically project registered repos and lanes into the 3-layer spatial model:
+/// 1. `focus`: single active repo in tree mode (`lead` root + derived `sub-lane` children)
+/// 2. `other_current_rows`: flat 1D lane list for all other current repos
+/// 3. `paused_repos`: stopped / optimistically-pausing repos for the bottom-docked shelf
+pub(crate) fn partition_repos_and_lanes(
+    state: &SidebarState,
+    spatial: &LanesSpatialState,
+) -> LanesPartition {
+    let ordered = ordered_repos(state);
+    let mut current_repos: Vec<&RepoPaneState> = Vec::new();
+    let mut paused_repos: Vec<RepoPaneState> = Vec::new();
+
+    for repo in ordered {
+        if is_repo_effectively_current(repo, spatial) {
+            current_repos.push(repo);
+        } else {
+            paused_repos.push(repo.clone());
+        }
+    }
+
+    if current_repos.is_empty() {
+        return LanesPartition {
+            focus: None,
+            other_current_rows: Vec::new(),
+            paused_repos,
+        };
+    }
+
+    let pending_idx = spatial
+        .pending_focus_repo_path()
+        .and_then(|pending| current_repos.iter().position(|r| r.path == pending));
+
+    let active_idx = if !state.devices_active {
+        state
+            .active_lane_address
+            .as_deref()
+            .and_then(|active_addr| {
+                current_repos.iter().position(|repo| {
+                    state
+                        .lanes_by_repo
+                        .get(&repo.path)
+                        .is_some_and(|lanes| lanes.iter().any(|l| l.address.key() == active_addr))
+                })
+            })
+    } else {
+        None
+    };
+
+    let focus_idx = pending_idx.or(active_idx).unwrap_or(0);
+    let focus_repo = current_repos[focus_idx];
+    let focus_lanes = state
+        .lanes_by_repo
+        .get(&focus_repo.path)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let focus_origin = state
+        .origin_by_repo
+        .get(&focus_repo.path)
+        .map(String::as_str);
+    let (root_ref, sub_refs) = split_focus_repo_lanes(focus_lanes, focus_origin);
+    let focus = Some(FocusRepoView {
+        repo: focus_repo.clone(),
+        root_lane: root_ref.cloned(),
+        sub_lanes: sub_refs.into_iter().cloned().collect(),
+        is_resuming: spatial.optimistic_resuming.contains_key(&focus_repo.path),
+    });
+
+    let mut other_current_rows = Vec::new();
+    for (idx, repo) in current_repos.into_iter().enumerate() {
+        if idx == focus_idx {
+            continue;
+        }
+        let is_resuming = spatial.optimistic_resuming.contains_key(&repo.path);
+        let lanes = state
+            .lanes_by_repo
+            .get(&repo.path)
+            .cloned()
+            .unwrap_or_default();
+        if lanes.is_empty() {
+            other_current_rows.push(FlatCurrentLaneRow {
+                repo: repo.clone(),
+                lane: None,
+                is_resuming,
+            });
+        } else {
+            let mut sorted_lanes = lanes;
+            sorted_lanes.sort_by_key(|l| (is_sub_lane(l), l.address.name.clone()));
+            for lane in sorted_lanes {
+                other_current_rows.push(FlatCurrentLaneRow {
+                    repo: repo.clone(),
+                    lane: Some(lane),
+                    is_resuming,
+                });
+            }
+        }
+    }
+
+    LanesPartition {
+        focus,
+        other_current_rows,
+        paused_repos,
+    }
+}
+
+/// Returns `true` when `repo_path` is currently the Focus Spotlight repo or owns the active lane.
+pub(crate) fn is_repo_currently_focused_or_active(
+    state: &SidebarState,
+    spatial: &LanesSpatialState,
+    repo_path: &str,
+) -> bool {
+    if spatial.pending_focus_repo_path() == Some(repo_path) {
+        return true;
+    }
+    if !state.devices_active
+        && let Some(active_addr) = state.active_lane_address.as_deref()
+        && state
+            .lanes_by_repo
+            .get(repo_path)
+            .is_some_and(|lanes| lanes.iter().any(|l| l.address.key() == active_addr))
+    {
+        return true;
+    }
+    partition_repos_and_lanes(state, spatial)
+        .focus
+        .is_some_and(|f| f.repo.path == repo_path)
+}
+
+/// Choose the fallback `(repo_path, lane_address)` to focus immediately when the active/focus repo
+/// is paused, preferring the first remaining `CURRENT` repo's root (`lead`) lane.
+pub(crate) fn next_focus_lane_after_pause(
+    state: &SidebarState,
+    spatial: &LanesSpatialState,
+    pausing_repo_path: &str,
+) -> Option<(String, String)> {
+    for repo in ordered_repos(state) {
+        if repo.path == pausing_repo_path || !is_repo_effectively_current(repo, spatial) {
+            continue;
+        }
+        let Some(lanes) = state.lanes_by_repo.get(&repo.path) else {
+            continue;
+        };
+        let origin = state.origin_by_repo.get(&repo.path).map(String::as_str);
+        if let Some(root) = preferred_root_lane(lanes, origin) {
+            return Some((repo.path.clone(), root.address.key()));
+        }
+    }
+    None
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WireInboxMessage {
@@ -107,6 +595,7 @@ pub(crate) struct LanesPanelState {
     local_url_load_gen: HashMap<(String, String), u64>,
     pending_local_url_reqs: HashMap<String, LocalUrlReqMeta>,
     next_local_url_req: u64,
+    pub(crate) spatial: RefCell<LanesSpatialState>,
 }
 
 impl LanesPanelState {
@@ -156,6 +645,7 @@ impl LanesPanelState {
             local_url_load_gen: HashMap::new(),
             pending_local_url_reqs: HashMap::new(),
             next_local_url_req: 1,
+            spatial: RefCell::new(LanesSpatialState::new()),
         }
     }
 
@@ -296,6 +786,195 @@ pub(crate) fn is_sub_lane(lane: &LaneInfo) -> bool {
     name != vp_paths::ROOT_LANE_NAME && !vp_paths::LEGACY_ROOT_LANE_NAMES.contains(&name)
 }
 
+/// High-level instrument-deck status for each of the `#1..#8` pin deck slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinDeckSlotStatus {
+    Empty,
+    Offline,
+    Active,
+    NeedsYou,
+    Working,
+    Idle,
+}
+
+/// Detailed state for rendering a pin deck cell without losing independent signals
+/// (e.g. an active lane can simultaneously show a `needs_you` or `working` indicator dot).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinDeckSlotState {
+    pub status: PinDeckSlotStatus,
+    pub is_active: bool,
+    pub needs_you: bool,
+    pub working: bool,
+}
+
+/// Split a pinned lane target into `(lane_label, repo_label)` for Figure / Ground rendering:
+/// - Figure (`lane_label`): live `lane.address.name`, else trailing `/` segment of `target.address`
+///   (falling back to `vp_paths::ROOT_LANE_NAME` `"lead"` when empty).
+/// - Ground (`repo_label`): matching `RepoPaneState.name`, else `lane.address.repo`, else leading `/`
+///   segment of `target.address` (omitted when empty or identical to `lane_label`).
+#[must_use]
+pub fn pin_display_parts(state: &SidebarState, target: &PinLaneTarget) -> (String, Option<String>) {
+    let found_lane = state
+        .lanes_by_repo
+        .get(&target.path)
+        .and_then(|lanes| lanes.iter().find(|l| l.address.key() == target.address));
+
+    let lane_label = found_lane
+        .map(|lane| lane.address.name.trim())
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            target
+                .address
+                .rsplit('/')
+                .next()
+                .map(str::trim)
+                .filter(|seg| !seg.is_empty())
+        })
+        .unwrap_or(vp_paths::ROOT_LANE_NAME)
+        .to_string();
+
+    let repo_from_process = state
+        .processes
+        .iter()
+        .find(|p| p.path == target.path)
+        .map(|p| p.name.trim())
+        .filter(|name| !name.is_empty());
+
+    let repo_from_lane = found_lane
+        .map(|lane| lane.address.repo.trim())
+        .filter(|repo| !repo.is_empty());
+
+    let repo_from_addr = target
+        .address
+        .split_once('/')
+        .map(|(head, _)| head.trim())
+        .filter(|head| !head.is_empty() && *head != lane_label);
+
+    let repo_label = repo_from_process
+        .or(repo_from_lane)
+        .or(repo_from_addr)
+        .map(str::to_string);
+
+    (lane_label, repo_label)
+}
+
+/// Accessible / text display label for a pinned lane target (`"lead (vantage-point)"`,
+/// `"gpui-font (vantage-point)"`), keeping Lane as Figure and Repo as Ground.
+#[must_use]
+pub fn pin_display_label(state: &SidebarState, target: &PinLaneTarget) -> String {
+    let (lane_label, repo_label) = pin_display_parts(state, target);
+    match repo_label {
+        Some(repo) => format!("{lane_label} ({repo})"),
+        None => lane_label,
+    }
+}
+
+pub(crate) fn is_lane_working(lane: &LaneInfo) -> bool {
+    if matches!(lane.flow_state.as_deref(), Some("working" | "in_progress")) {
+        return true;
+    }
+    let Some(reg) = lane.sessions.as_ref() else {
+        return false;
+    };
+    let focused_working = reg
+        .sessions
+        .iter()
+        .find(|s| s.key == reg.focused)
+        .or_else(|| reg.sessions.first())
+        .and_then(|s| s.progress.as_ref())
+        .is_some_and(|p| p.phase == "working");
+    let root_working = reg
+        .sessions
+        .iter()
+        .find(|s| s.key == reg.root)
+        .and_then(|s| s.progress.as_ref())
+        .is_some_and(|p| p.phase == "working");
+    focused_working || root_working
+}
+
+pub(crate) fn is_lane_needs_you(
+    state: &SidebarState,
+    wire_unread_counts: &HashMap<String, usize>,
+    lane: &LaneInfo,
+) -> bool {
+    let addr = lane.address.key();
+    state.awaiting_input.get(&addr).copied().unwrap_or(false)
+        || matches!(
+            lane.flow_state.as_deref(),
+            Some("awaiting_user" | "blocked")
+        )
+        || wire_unread_counts.get(&addr).copied().unwrap_or(0) > 0
+}
+
+pub(crate) fn lane_branch_trimmed(lane: &LaneInfo) -> Option<String> {
+    lane.sub_status
+        .as_ref()
+        .and_then(|s| s.branch.as_deref())
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .or_else(|| {
+            lane.branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+        })
+        .map(str::to_string)
+}
+
+/// Inspect a single pin slot (`Option<&PinLaneTarget>`) against sidebar & wire state.
+#[must_use]
+pub fn inspect_pin_deck_slot(
+    state: &SidebarState,
+    wire_unread_counts: &HashMap<String, usize>,
+    target: Option<&PinLaneTarget>,
+) -> PinDeckSlotState {
+    let Some(target) = target else {
+        return PinDeckSlotState {
+            status: PinDeckSlotStatus::Empty,
+            is_active: false,
+            needs_you: false,
+            working: false,
+        };
+    };
+    let Some(lane) = super::midi_navigation::find_available_pin_lane(state, target) else {
+        return PinDeckSlotState {
+            status: PinDeckSlotStatus::Offline,
+            is_active: false,
+            needs_you: false,
+            working: false,
+        };
+    };
+    let addr = target.address.as_str();
+    let is_active = !state.devices_active && state.active_lane_address.as_deref() == Some(addr);
+    let needs_you = is_lane_needs_you(state, wire_unread_counts, lane);
+    let working = is_lane_working(lane);
+    let status = if is_active {
+        PinDeckSlotStatus::Active
+    } else if needs_you {
+        PinDeckSlotStatus::NeedsYou
+    } else if working {
+        PinDeckSlotStatus::Working
+    } else {
+        PinDeckSlotStatus::Idle
+    };
+    PinDeckSlotState {
+        status,
+        is_active,
+        needs_you,
+        working,
+    }
+}
+
+/// Convenience projection returning the primary [`PinDeckSlotStatus`] for a slot.
+#[must_use]
+pub fn pin_deck_slot_status(
+    state: &SidebarState,
+    wire_unread_counts: &HashMap<String, usize>,
+    target: Option<&PinLaneTarget>,
+) -> PinDeckSlotStatus {
+    inspect_pin_deck_slot(state, wire_unread_counts, target).status
+}
+
 pub(crate) fn ordered_repos(state: &SidebarState) -> Vec<&RepoPaneState> {
     let Some(order) = state.currents_order.as_ref() else {
         return state.processes.iter().collect();
@@ -314,6 +993,7 @@ pub(crate) fn ordered_repos(state: &SidebarState) -> Vec<&RepoPaneState> {
     out
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn reorder_repo_paths(
     current: &[String],
     target_path: &str,
@@ -546,6 +1226,345 @@ pub(crate) fn lane_presence(lane: &LaneInfo, awaiting_input: bool) -> PresenceSt
     } else {
         PresenceState::Offline
     }
+}
+
+// Embedded brand vector icons normalized to explicit numeric `width`/`height` + `fill="#000000"`
+// so GPUI `usvg`/`resvg` rasterizes an opaque alpha mask tinted dynamically by `CreoIcon::color`.
+// MingCute `claude-line` (Apache-2.0)
+const SVG_AGENT_CLAUDE_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#000000" d="m16.528 17.27l1.329 2.216c.091.176.139.296.143.497c.015.872-1.068 1.342-1.695.736l-.162-.205l-2.992-4.986l-.658 5.589c-.099.535-.542.943-1.11.876s-.904-.566-.876-1.11l.557-4.733l-3.258 4.441c-.29.346-.731.511-1.168.341c-.633-.246-.789-.983-.444-1.523l2.564-3.498l-3.244 1.946c-.176.091-.296.139-.497.143a1 1 0 0 1-.712-.281c-.488-.472-.346-1.212.181-1.576l4.693-2.816l-6.232-.328c-.54-.065-.976-.481-.946-1.052c.03-.57.507-.939 1.052-.946l6.219.328L3.9 7.3c-.413-.355-.543-.943-.2-1.4s.944-.498 1.4-.2l4.446 3.335l-2.931-5.569c-.221-.498-.087-1.085.419-1.351s1.066-.045 1.351.419l3.465 6.585l.655-6.224c.093-.536.531-.949 1.1-.89c.568.06.911.556.89 1.1l-.643 6.104l3.867-4.834c.367-.402.959-.513 1.406-.156s.467.959.156 1.406l-4.191 5.238l5.681-1.336c.747-.125 1.419.49 1.187 1.261c-.051.168-.145.32-.273.44c-.147.139-.266.187-.456.245l-3.768.887l3.713.655c.193.047.315.09.469.219c.202.17.33.416.353.679c.059.677-.533 1.142-1.17 1.072l-4.899-.865l4.224 3.621c.541.529.441 1.435-.319 1.702a1 1 0 0 1-.983-.184Z"/></svg>"##;
+// MingCute `openai-line` (Apache-2.0)
+const SVG_AGENT_CODEX_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#000000" d="M10.447 19.825c-.708.408-1.384.802-2.214.883a4.01 4.01 0 0 1-4.373-4.636c.085-.549.308-1.032.584-1.506c-.706-.408-1.384-.797-1.869-1.474a4.01 4.01 0 0 1 1.829-6.105c.517-.201 1.047-.25 1.596-.248c0-.416-.014-.803.03-1.213c.092-.867.501-1.68 1.098-2.308c1.907-2.006 5.154-1.436 6.426.957c.707-.408 1.383-.802 2.213-.883a4.01 4.01 0 0 1 4.373 4.636c-.085.549-.308 1.031-.584 1.506c.706.408 1.384.796 1.869 1.474a4.01 4.01 0 0 1-1.828 6.105c-.518.201-1.048.25-1.597.248c0 .416.014.803-.029 1.213c-.093.867-.502 1.68-1.099 2.308c-1.907 2.006-5.153 1.436-6.425-.957m1.733-1.001c.12.228.244.431.431.612c.844.817 2.253.714 2.971-.215c.285-.368.403-.795.418-1.255v-4.4l-1.298-.779l-.068 4.06c-.03.372-.19.642-.5.849Zm.464-2.577l.025-1.513l-3.55 1.97c-.337.16-.651.157-.985-.008l-1.952-1.127c-.162.253-.287.501-.343.8a2.017 2.017 0 0 0 1.699 2.343c.461.063.89-.049 1.295-.265Zm1.389-6.193l3.482 2.089c.306.212.461.485.485.857v2.254c.301.014.577-.002.864-.103a2.02 2.02 0 0 0 1.18-2.643c-.176-.43-.487-.746-.877-.989l-3.81-2.2ZM6 8.746c-.3-.014-.577.002-.864.103a2.02 2.02 0 0 0-1.18 2.643c.176.43.487.746.877.989l3.811 2.2l1.323-.735l-3.482-2.089A1.06 1.06 0 0 1 6 11Zm5.292 2.829l-.014.826l.708.424l.722-.4l.014-.826l-.708-.424ZM8 10.434l1.298.779l.068-4.06c.03-.372.19-.642.5-.849l1.955-1.129a2.4 2.4 0 0 0-.431-.611c-.845-.817-2.254-.714-2.972.216c-.284.367-.403.794-.418 1.254Zm3.356-2.681l-.025 1.513l3.55-1.97c.337-.16.651-.157.985.008l1.952 1.127c.162-.254.287-.501.343-.8a2.017 2.017 0 0 0-1.699-2.343c-.461-.063-.89.049-1.295.265Z"/></svg>"##;
+// Material Symbols `antigravity-outline` (Apache-2.0)
+const SVG_AGENT_AGY_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#000000" d="M12.025 2q2.025 0 3.163 1.525T17.125 7q.65 1.575 1.25 3.5t1.275 3.875q.65 1.875 1.425 3.525t1.8 2.825q.2.225.175.525t-.225.525t-.475.25t-.55-.175q-1.975-1.55-3.25-3.463t-2.575-3.337q-.85-.95-1.812-1.5T12.025 13t-2.137.55t-1.813 1.5q-1.3 1.425-2.575 3.338T2.25 21.85q-.275.2-.55.175t-.475-.25T1 21.25t.175-.525Q2.2 19.55 2.975 17.9T4.4 14.375q.675-1.95 1.275-3.875T6.925 7q.8-1.95 1.938-3.475T12.025 2M10.25 4.975Q9.6 5.95 9.1 7q-.65 1.4-1.162 3.013T6.8 13.5q.5-.525.963-.925t.962-.725q.8-.475 1.588-.663T12.025 11t1.713.188t1.587.662q.5.325.963.725t.962.925q-.625-1.875-1.137-3.487T14.95 7q-.5-1.05-1.15-2.025T12.025 4t-1.775.975M12.025 11"/></svg>"##;
+// MingCute `grok-line` (Apache-2.0)
+const SVG_AGENT_GROK_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#000000" d="M15.373 7.072c.63.253.777.992.427 1.528l-6 8c-.355.413-.943.543-1.4.2s-.498-.944-.2-1.4l6-8c.294-.343.737-.503 1.173-.328M4.886 20.993C3.798 20.894 3.04 20.092 3 19V5c.018-.494.18-.961.513-1.333C3.897 3.239 4.431 3.021 5 3h14c.494.018.961.18 1.333.513c.428.384.646.918.667 1.487v14c-.042 1.135-.865 1.958-2 2H5Zm.12-15.987v13.988h13.988V5.006Z"/></svg>"##;
+// Phosphor `meta-logo` (MIT)
+const SVG_AGENT_MUSE_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256"><path fill="#000000" d="M240 149.31c0 16.11-3.17 29.89-9.17 39.84c-7.43 12.33-19 18.85-33.39 18.85c-27.94 0-47.78-37-68.78-76.22C111.64 100 92.35 64 74 64c-9.38 0-19.94 10-28.25 26.67A138.2 138.2 0 0 0 32 149.31c0 13.2 2.38 24.12 6.88 31.58S49.82 192 58.56 192c15.12 0 30.85-24.54 44.23-48.55a8 8 0 0 1 14 7.8C101.46 178.71 83.07 208 58.56 208c-14.41 0-26-6.52-33.39-18.85c-6-10-9.17-23.73-9.17-39.84a154.8 154.8 0 0 1 15.42-65.77C42.82 60.62 57.94 48 74 48c27.94 0 47.77 37 68.78 76.22C159.79 156 179.08 192 197.44 192c8.74 0 15.18-3.63 19.68-11.11s6.88-18.38 6.88-31.58a138.2 138.2 0 0 0-13.74-58.64C202 74 191.39 64 182 64c-8.36 0-17.68 7.48-28.51 22.88a8 8 0 1 1-13.08-9.21c9-12.74 23-29.67 41.59-29.67c16.05 0 31.17 12.62 42.57 35.54A154.8 154.8 0 0 1 240 149.31"/></svg>"##;
+
+static SVG_AGENT_CLAUDE: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_AGENT_CLAUDE_BYTES));
+static SVG_AGENT_CODEX: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_AGENT_CODEX_BYTES));
+static SVG_AGENT_AGY: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_AGENT_AGY_BYTES));
+static SVG_AGENT_GROK: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_AGENT_GROK_BYTES));
+static SVG_AGENT_MUSE: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_AGENT_MUSE_BYTES));
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaneAgentIcon {
+    Claude,
+    Codex,
+    Agy,
+    Grok,
+    Muse,
+    Builtin(CreoIconName),
+}
+
+#[cfg(test)]
+impl LaneAgentIcon {
+    pub(crate) const fn custom_svg_bytes(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Claude => Some(SVG_AGENT_CLAUDE_BYTES),
+            Self::Codex => Some(SVG_AGENT_CODEX_BYTES),
+            Self::Agy => Some(SVG_AGENT_AGY_BYTES),
+            Self::Grok => Some(SVG_AGENT_GROK_BYTES),
+            Self::Muse => Some(SVG_AGENT_MUSE_BYTES),
+            Self::Builtin(_) => None,
+        }
+    }
+}
+
+fn non_empty_trimmed(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+pub(crate) fn resolve_lane_agent_icon(agent: &str) -> Option<LaneAgentIcon> {
+    let normalized = non_empty_trimmed(agent)?.to_ascii_lowercase();
+    Some(match normalized.as_str() {
+        "claude" | "hd" => LaneAgentIcon::Claude,
+        "codex" => LaneAgentIcon::Codex,
+        "agy" => LaneAgentIcon::Agy,
+        "grok" => LaneAgentIcon::Grok,
+        "muse" => LaneAgentIcon::Muse,
+        "opencode" => LaneAgentIcon::Builtin(CreoIconName::Code),
+        "vpcode" => LaneAgentIcon::Builtin(CreoIconName::Flask),
+        "shell" => LaneAgentIcon::Builtin(CreoIconName::Terminal),
+        _ => LaneAgentIcon::Builtin(CreoIconName::Robot),
+    })
+}
+
+fn render_lane_agent_icon(agent: &str, size_px: f32, color: gpui::Hsla) -> Option<AnyElement> {
+    let icon = match resolve_lane_agent_icon(agent)? {
+        LaneAgentIcon::Claude => CreoIcon::from_svg_bytes(SVG_AGENT_CLAUDE.clone()),
+        LaneAgentIcon::Codex => CreoIcon::from_svg_bytes(SVG_AGENT_CODEX.clone()),
+        LaneAgentIcon::Agy => CreoIcon::from_svg_bytes(SVG_AGENT_AGY.clone()),
+        LaneAgentIcon::Grok => CreoIcon::from_svg_bytes(SVG_AGENT_GROK.clone()),
+        LaneAgentIcon::Muse => CreoIcon::from_svg_bytes(SVG_AGENT_MUSE.clone()),
+        LaneAgentIcon::Builtin(name) => CreoIcon::new(name),
+    }
+    .size(CreoIconSize::Custom(logical_px(size_px)))
+    .color(color);
+
+    Some(
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .opacity(0.85)
+            .child(icon)
+            .into_any_element(),
+    )
+}
+
+pub(crate) fn resolve_lane_representative_session(
+    lane: &LaneInfo,
+) -> (Option<&str>, Option<&LaneSessionEntryWire>) {
+    let entry = lane.sessions.as_ref().and_then(|reg| {
+        reg.sessions
+            .iter()
+            .find(|s| s.key == reg.root)
+            .or_else(|| reg.sessions.iter().find(|s| s.key == reg.focused))
+            .or_else(|| reg.sessions.first())
+    });
+    let agent = entry
+        .and_then(|e| non_empty_trimmed(&e.agent))
+        .or_else(|| non_empty_trimmed(&lane.agent));
+    (agent, entry)
+}
+
+pub(crate) fn compact_ground_model_name(raw: &str) -> Option<String> {
+    let trimmed = non_empty_trimmed(raw)?;
+    let stripped_provider = trimmed.rsplit('/').next().and_then(non_empty_trimmed)?;
+    let compact = match stripped_provider.rsplit_once('-') {
+        Some((prefix, suffix))
+            if !prefix.is_empty()
+                && suffix.len() == 8
+                && suffix.starts_with("20")
+                && suffix.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            prefix
+        }
+        _ => stripped_provider,
+    };
+    if compact.is_empty() || compact.eq_ignore_ascii_case("default") {
+        None
+    } else {
+        Some(compact.to_string())
+    }
+}
+
+pub(crate) fn resolve_lane_model_label(
+    lane: &LaneInfo,
+    chat_models: &HashMap<String, HashMap<u32, ChatState>>,
+) -> Option<String> {
+    let (effective_agent, entry) = resolve_lane_representative_session(lane);
+    let session_key = entry
+        .map(|e| e.key)
+        .or_else(|| lane.sessions.as_ref().map(|r| r.root))
+        .unwrap_or(1);
+    let addr = lane.address.key();
+
+    // 1. Live ChatState (header_model -> codex_config selection/model)
+    if let Some(chat) = chat_models
+        .get(&addr)
+        .and_then(|sessions| sessions.get(&session_key))
+    {
+        if let Some(model) = chat
+            .header_model
+            .as_deref()
+            .and_then(compact_ground_model_name)
+        {
+            return Some(model);
+        }
+        if let Some(cfg) = chat.codex_config.as_ref()
+            && let Some(model) = cfg
+                .selection
+                .as_ref()
+                .and_then(|s| compact_ground_model_name(&s.model))
+                .or_else(|| cfg.model.as_deref().and_then(compact_ground_model_name))
+        {
+            return Some(model);
+        }
+    }
+
+    // 2. ACP dynamic options (`id == "model"`)
+    if let Some(options) = entry
+        .and_then(|e| e.acp_config.as_ref())
+        .and_then(|acp| acp.get("options"))
+        .and_then(serde_json::Value::as_array)
+        && let Some(model) = options
+            .iter()
+            .find(|opt| {
+                opt.get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|id| id.eq_ignore_ascii_case("model"))
+            })
+            .and_then(|opt| opt.get("current_value"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(compact_ground_model_name)
+    {
+        return Some(model);
+    }
+
+    // 3. Persistent session.settings (`settings[agent].model` -> top-level `settings.model`)
+    if let Some(settings) = entry.and_then(|e| e.settings.as_ref())
+        && let Some(model) = effective_agent
+            .and_then(|agent| settings.get(agent))
+            .and_then(|v| v.get("model"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(compact_ground_model_name)
+            .or_else(|| {
+                settings
+                    .get("model")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(compact_ground_model_name)
+            })
+    {
+        return Some(model);
+    }
+
+    None
+}
+
+pub(crate) fn build_lane_git_meta_parts(lane: &LaneInfo, include_counters: bool) -> Vec<String> {
+    let branch_str = lane
+        .sub_status
+        .as_ref()
+        .and_then(|s| s.branch.as_deref())
+        .and_then(non_empty_trimmed)
+        .or_else(|| lane.branch.as_deref().and_then(non_empty_trimmed));
+    let mut git_parts: Vec<String> = Vec::new();
+    if let Some(b) = branch_str {
+        git_parts.push(b.to_string());
+    }
+    if include_counters && let Some(sub) = lane.sub_status.as_ref() {
+        if sub.ahead > 0 {
+            git_parts.push(format!("↑{}", sub.ahead));
+        }
+        if sub.behind > 0 {
+            git_parts.push(format!("↓{}", sub.behind));
+        }
+        if sub.dirty_count > 0 {
+            git_parts.push(format!("dirty {}", sub.dirty_count));
+        }
+    }
+    git_parts
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GroundMetaStyle {
+    indent_px: f32,
+    agent_icon_px: f32,
+    branch_icon_px: f32,
+    include_git_counters: bool,
+}
+
+fn render_lane_ground_meta_row(
+    lane: &LaneInfo,
+    chat_models: &HashMap<String, HashMap<u32, ChatState>>,
+    style: GroundMetaStyle,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> Option<AnyElement> {
+    let (agent, _entry) = resolve_lane_representative_session(lane);
+    let agent_icon = agent
+        .and_then(|a| render_lane_agent_icon(a, style.agent_icon_px, to_hsla(theme.text_tertiary)));
+    let model_label = resolve_lane_model_label(lane, chat_models);
+    let git_parts = build_lane_git_meta_parts(lane, style.include_git_counters);
+    let has_git = !git_parts.is_empty();
+
+    if agent_icon.is_none() && model_label.is_none() && !has_git {
+        return None;
+    }
+
+    let mut row = div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .pl(logical_px(style.indent_px))
+        .flex()
+        .items_center()
+        .gap(logical_px(4.0));
+
+    if let Some(icon_el) = agent_icon {
+        if model_label.is_none() && has_git {
+            row = row.child(
+                div()
+                    .flex_shrink_0()
+                    .mr(logical_px(2.0))
+                    .flex()
+                    .items_center()
+                    .child(icon_el),
+            );
+        } else {
+            row = row.child(icon_el);
+        }
+    }
+
+    if let Some(model) = model_label {
+        let mut model_el = div()
+            .min_w_0()
+            .text_size(logical_px(10.0))
+            .line_height(logical_px(13.0))
+            .text_color(to_rgba(theme.text_tertiary))
+            .truncate()
+            .child(SharedString::from(model));
+        model_el = if has_git {
+            model_el.flex_shrink(1.0).max_w(logical_px(110.0))
+        } else {
+            model_el.flex_1()
+        };
+        row = row.child(model_el);
+
+        if has_git {
+            row = row.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(logical_px(10.0))
+                    .line_height(logical_px(13.0))
+                    .text_color(to_rgba(theme.text_tertiary))
+                    .opacity(0.65)
+                    .child("·"),
+            );
+        }
+    }
+
+    if has_git {
+        row = row.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .gap(logical_px(3.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .opacity(0.85)
+                        .child(
+                            CreoIcon::new(CreoIconName::GitBranch)
+                                .size(CreoIconSize::Custom(logical_px(style.branch_icon_px)))
+                                .color(to_hsla(theme.text_tertiary)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(logical_px(10.0))
+                        .line_height(logical_px(13.0))
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .truncate()
+                        .child(SharedString::from(git_parts.join(" · "))),
+                ),
+        );
+    }
+
+    Some(row.into_any_element())
 }
 
 pub(crate) fn lane_progress_phase(lane: &LaneInfo) -> Option<&str> {
@@ -784,6 +1803,122 @@ fn open_local_url_entry(
     cx.notify();
 }
 
+fn schedule_optimistic_timeout_notify(cx: &mut Context<VpShell>) {
+    cx.spawn(async move |this, cx| {
+        cx.background_executor()
+            .timer(OPTIMISTIC_TRANSITION_TIMEOUT + Duration::from_millis(50))
+            .await;
+        let _ = this.update(cx, |_shell, cx| cx.notify());
+    })
+    .detach();
+}
+
+/// Build the IPC messages for resuming a repo from the `PAUSED` shelf.
+///
+/// Always sends a single `process:restart` without a concurrent `process:toggle { expanded: true }`,
+/// preventing a parallel `spawn_sp_start` task from racing against `restart_process`
+/// (`stop_process` + `start_process`) in `handle_sidebar_ipc`.
+pub(crate) fn build_resume_repo_ipc_messages(
+    repo_path: &str,
+    _live_state: Option<&str>,
+) -> Vec<String> {
+    vec![
+        serde_json::json!({
+            "t": "process:restart",
+            "path": repo_path,
+        })
+        .to_string(),
+    ]
+}
+
+fn resume_repo_and_focus(shell: &mut VpShell, repo_path: String, cx: &mut Context<VpShell>) {
+    let live_state = shell
+        .ui
+        .sidebar_state
+        .processes
+        .iter()
+        .find(|p| p.path == repo_path)
+        .and_then(|p| p.state.clone());
+
+    shell.lanes_panel.clear_confirmations();
+    let _ = shell
+        .lanes_panel
+        .spatial
+        .borrow_mut()
+        .mark_resuming_with_state(&repo_path, true, live_state.as_deref(), Instant::now());
+    shell.lanes_scroll.scroll_to_item(0);
+
+    for msg in build_resume_repo_ipc_messages(&repo_path, live_state.as_deref()) {
+        shell.send_sidebar_ipc(&msg);
+    }
+
+    schedule_optimistic_timeout_notify(cx);
+    cx.notify();
+}
+
+fn resume_repo_background(shell: &mut VpShell, repo_path: String, cx: &mut Context<VpShell>) {
+    let live_state = shell
+        .ui
+        .sidebar_state
+        .processes
+        .iter()
+        .find(|p| p.path == repo_path)
+        .and_then(|p| p.state.clone());
+
+    shell.lanes_panel.clear_confirmations();
+    let _ = shell
+        .lanes_panel
+        .spatial
+        .borrow_mut()
+        .mark_resuming_with_state(&repo_path, false, live_state.as_deref(), Instant::now());
+
+    for msg in build_resume_repo_ipc_messages(&repo_path, live_state.as_deref()) {
+        shell.send_sidebar_ipc(&msg);
+    }
+    schedule_optimistic_timeout_notify(cx);
+    cx.notify();
+}
+
+fn pause_repo(shell: &mut VpShell, repo_path: String, cx: &mut Context<VpShell>) {
+    let was_focus_or_active = is_repo_currently_focused_or_active(
+        &shell.ui.sidebar_state,
+        &shell.lanes_panel.spatial.borrow(),
+        &repo_path,
+    );
+    shell.lanes_panel.clear_confirmations();
+    if shell.lanes_panel.add_sub_repo.as_deref() == Some(repo_path.as_str()) {
+        shell.lanes_panel.add_sub_repo = None;
+        shell.lanes_panel.add_sub_error = None;
+        shell.lanes_panel.add_sub_pending = false;
+    }
+
+    shell
+        .lanes_panel
+        .spatial
+        .borrow_mut()
+        .mark_pausing(&repo_path, Instant::now());
+
+    if was_focus_or_active {
+        let next_target = next_focus_lane_after_pause(
+            &shell.ui.sidebar_state,
+            &shell.lanes_panel.spatial.borrow(),
+            &repo_path,
+        );
+        if let Some((next_repo, next_addr)) = next_target {
+            shell.select_lane(next_repo, next_addr, cx);
+        }
+    }
+
+    let stop_msg = serde_json::json!({
+        "t": "process:stop",
+        "path": repo_path,
+    })
+    .to_string();
+    shell.send_sidebar_ipc(&stop_msg);
+    schedule_optimistic_timeout_notify(cx);
+    cx.notify();
+}
+
 fn micro_icon_btn(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
@@ -802,6 +1937,7 @@ fn micro_icon_btn(
         .id(id.into())
         .role(Role::Button)
         .aria_label(label.into())
+        .flex_shrink_0()
         .w(logical_px(22.0))
         .h(logical_px(22.0))
         .rounded(logical_px(tokens::RADIUS_XS))
@@ -817,790 +1953,2303 @@ fn micro_icon_btn(
     el
 }
 
+/// Ground-toned micro icon button (`opacity(0.42)` at rest, `opacity(1.0)` + emphasis on hover)
+/// so secondary controls like `⏸` Pause recede into the Ground until hovered.
+fn micro_ground_icon_btn(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    icon: CreoIconName,
+    disabled: bool,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let fg = to_hsla(theme.text_tertiary);
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let mut el = div()
+        .id(id.into())
+        .role(Role::Button)
+        .aria_label(label.into())
+        .flex_shrink_0()
+        .w(logical_px(19.0))
+        .h(logical_px(19.0))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(CreoIcon::new(icon).size(CreoIconSize::Xs).color(fg));
+    if disabled {
+        el = el.opacity(0.22);
+    } else {
+        el = el
+            .opacity(0.42)
+            .cursor_pointer()
+            .hover(move |s| s.opacity(1.0).bg(hover_bg));
+    }
+    el
+}
+
+const TREE_GUTTER_WIDTH_PX: f32 = 20.0;
+const TREE_TRUNK_LEFT_PX: f32 = 7.25;
+const TREE_LINE_THICKNESS_PX: f32 = 1.5;
+const TREE_BRANCH_TOP_PX: f32 = 13.0;
+
+/// Pixel-aligned GPUI tree guideline gutter (`├─` for middle children, rounded `╰─` elbow for the
+/// last child) whose vertical trunk aligns directly beneath the parent `lead` `PresenceDot` center.
+fn render_tree_connector_gutter(
+    is_last: bool,
+    is_active: bool,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> AnyElement {
+    let trunk_color = to_rgba(theme.text_tertiary).alpha(0.55);
+    let branch_color = if is_active {
+        to_rgba(theme.brand_primary)
+    } else {
+        trunk_color
+    };
+
+    let mut gutter = div()
+        .w(logical_px(TREE_GUTTER_WIDTH_PX))
+        .relative()
+        .flex_shrink_0();
+
+    if is_last {
+        // Rounded L-elbow (`╰─`) terminating cleanly at the last child's PresenceDot center
+        gutter = gutter.child(
+            div()
+                .absolute()
+                .left(logical_px(TREE_TRUNK_LEFT_PX))
+                .top_0()
+                .h(logical_px(TREE_BRANCH_TOP_PX + 1.5))
+                .w(logical_px(11.5))
+                .border_l_1()
+                .border_b_1()
+                .border_color(branch_color)
+                .rounded_bl(logical_px(5.0)),
+        );
+    } else {
+        // Continuous vertical trunk (`│`) spanning full stretched row height
+        gutter = gutter
+            .child(
+                div()
+                    .absolute()
+                    .left(logical_px(TREE_TRUNK_LEFT_PX))
+                    .top_0()
+                    .bottom_0()
+                    .w(logical_px(TREE_LINE_THICKNESS_PX))
+                    .bg(trunk_color),
+            )
+            // Horizontal branch (`─`) feeding into the child's PresenceDot
+            .child(
+                div()
+                    .absolute()
+                    .left(logical_px(TREE_TRUNK_LEFT_PX))
+                    .top(logical_px(TREE_BRANCH_TOP_PX))
+                    .w(logical_px(11.0))
+                    .h(logical_px(TREE_LINE_THICKNESS_PX))
+                    .bg(branch_color),
+            );
+        if is_active {
+            // Subtle junction accent when this child branch is the active lane
+            gutter = gutter.child(
+                div()
+                    .absolute()
+                    .left(logical_px(TREE_TRUNK_LEFT_PX - 0.5))
+                    .top(logical_px(TREE_BRANCH_TOP_PX - 0.5))
+                    .w(logical_px(2.5))
+                    .h(logical_px(2.5))
+                    .rounded_full()
+                    .bg(branch_color),
+            );
+        }
+    }
+
+    gutter.into_any_element()
+}
+
+/// Continuation trunk gutter rendered alongside inline Wire / LocalUrls cards so the vertical
+/// trunk remains visually unbroken whenever more sibling sub-lanes follow below.
+fn render_tree_continuation_gutter(
+    draw_trunk: bool,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> AnyElement {
+    let mut gutter = div()
+        .w(logical_px(TREE_GUTTER_WIDTH_PX))
+        .relative()
+        .flex_shrink_0();
+    if draw_trunk {
+        let trunk_color = to_rgba(theme.text_tertiary).alpha(0.55);
+        gutter = gutter.child(
+            div()
+                .absolute()
+                .left(logical_px(TREE_TRUNK_LEFT_PX))
+                .top_0()
+                .bottom_0()
+                .w(logical_px(TREE_LINE_THICKNESS_PX))
+                .bg(trunk_color),
+        );
+    }
+    gutter.into_any_element()
+}
+
+fn pin_shortcut_hint(number: usize) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        format!("⌘{number}")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        format!("Ctrl+{number}")
+    }
+}
+
+fn render_pin_deck_cell(
+    shell: &VpShell,
+    pins: &PinSettings,
+    slot: usize,
+    has_assignable: bool,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = cx.creo_theme();
+    let number = slot + 1;
+    let target = pins.slots.get(slot).and_then(Option::as_ref);
+    let slot_state = inspect_pin_deck_slot(
+        &shell.ui.sidebar_state,
+        &shell.ui.wire_unread_counts,
+        target,
+    );
+    let pin_hex = pins
+        .colors
+        .get(slot)
+        .map(String::as_str)
+        .unwrap_or("#3b82f6");
+    let pin_solid = parse_hex_rgba(pin_hex, 1.0);
+    let pin_tint = parse_hex_rgba(pin_hex, 0.18);
+    let pin_border = parse_hex_rgba(pin_hex, 0.55);
+    let pin_dim = parse_hex_rgba(pin_hex, 0.28);
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+
+    match target {
+        Some(target) => {
+            let is_offline = slot_state.status == PinDeckSlotStatus::Offline;
+            let is_active = slot_state.is_active;
+            let (lane_label, repo_label) = pin_display_parts(&shell.ui.sidebar_state, target);
+            let aria_label_text = pin_display_label(&shell.ui.sidebar_state, target);
+            let shortcut = pin_shortcut_hint(number);
+
+            let cell_bg = if is_active {
+                pin_tint
+            } else {
+                to_rgba(theme.surface_surface)
+            };
+            let cell_border = if is_active {
+                pin_border
+            } else {
+                to_rgba(theme.surface_border_subtle)
+            };
+
+            let mut top_row = div()
+                .w_full()
+                .min_w_0()
+                .pr(logical_px(13.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(logical_px(2.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(logical_px(8.5))
+                        .line_height(logical_px(12.0))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(if is_active {
+                            pin_solid
+                        } else {
+                            to_rgba(theme.text_tertiary)
+                        })
+                        .child(SharedString::from(format!("#{number}"))),
+                );
+
+            if !is_offline && (slot_state.needs_you || slot_state.working) {
+                let dot_color = if slot_state.needs_you {
+                    to_rgba(theme.semantic_error)
+                } else {
+                    to_rgba(theme.semantic_info)
+                };
+                top_row = top_row.child(
+                    div()
+                        .w(logical_px(4.5))
+                        .h(logical_px(4.5))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(dot_color),
+                );
+            }
+
+            top_row = top_row.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(logical_px(10.0))
+                    .line_height(logical_px(12.5))
+                    .font_weight(if is_active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
+                    .text_color(to_rgba(if is_offline {
+                        theme.text_tertiary
+                    } else {
+                        theme.text_primary
+                    }))
+                    .truncate()
+                    .child(SharedString::from(lane_label)),
+            );
+
+            let mut jump_btn = div()
+                .id(SharedString::from(format!("pin-deck-slot-{number}")))
+                .role(Role::Button)
+                .aria_label(SharedString::from(if is_offline {
+                    format!("Pin #{number}: {aria_label_text} (offline)")
+                } else {
+                    format!("Pin #{number}: {aria_label_text} ({shortcut})")
+                }))
+                .flex_1()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .pl(logical_px(4.0))
+                .py(logical_px(2.0))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(logical_px(1.0))
+                .child(top_row);
+
+            if let Some(repo) = repo_label {
+                jump_btn = jump_btn.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .pr(logical_px(2.0))
+                        .text_size(logical_px(8.5))
+                        .line_height(logical_px(10.5))
+                        .font_weight(gpui::FontWeight::NORMAL)
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .truncate()
+                        .child(SharedString::from(repo)),
+                );
+            }
+
+            if !is_offline {
+                jump_btn = jump_btn
+                    .cursor_pointer()
+                    .hover(move |s| if is_active { s } else { s.bg(hover_bg) })
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell
+                            .lanes_panel
+                            .spatial
+                            .borrow_mut()
+                            .cancel_pending_focus();
+                        shell.select_pin_by_number(number, cx);
+                    }));
+            }
+
+            let clear_btn = div()
+                .id(SharedString::from(format!("pin-deck-clear-{number}")))
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!("Unpin #{number}")))
+                .absolute()
+                .top(logical_px(2.0))
+                .right(logical_px(2.0))
+                .w(logical_px(12.0))
+                .h(logical_px(12.0))
+                .rounded(logical_px(2.0))
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_size(logical_px(8.5))
+                .line_height(logical_px(10.0))
+                .text_color(to_rgba(theme.text_tertiary))
+                .hover(move |s| s.bg(hover_bg).text_color(to_rgba(theme.text_primary)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    cx.stop_propagation();
+                    shell.set_midi_pin(slot, None, cx);
+                }))
+                .child("✕");
+
+            let mut cell = div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .h(logical_px(36.0))
+                .rounded(logical_px(tokens::RADIUS_XS))
+                .overflow_hidden()
+                .bg(cell_bg)
+                .border_1()
+                .border_color(cell_border)
+                .flex()
+                .flex_col()
+                .child(jump_btn)
+                .child(
+                    div()
+                        .w_full()
+                        .h(logical_px(2.0))
+                        .flex_shrink_0()
+                        .bg(if is_offline { pin_dim } else { pin_solid }),
+                )
+                .child(clear_btn);
+            if is_offline {
+                cell = cell.opacity(0.45);
+            }
+            cell.into_any_element()
+        }
+        None => {
+            let mut empty_btn = div()
+                .id(SharedString::from(format!("pin-deck-empty-{number}")))
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!(
+                    "Assign active lane to Pin #{number}"
+                )))
+                .flex_1()
+                .w_full()
+                .min_w_0()
+                .px(logical_px(4.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_size(logical_px(10.0))
+                        .line_height(logical_px(12.0))
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .truncate()
+                        .child(SharedString::from(format!("#{number} +"))),
+                );
+            if has_assignable {
+                empty_btn = empty_btn
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell.assign_active_lane_to_pin(number, cx);
+                    }));
+            } else {
+                empty_btn = empty_btn.opacity(0.45);
+            }
+
+            div()
+                .flex_1()
+                .min_w_0()
+                .h(logical_px(36.0))
+                .rounded(logical_px(tokens::RADIUS_XS))
+                .overflow_hidden()
+                .bg(to_rgba(theme.surface_surface).alpha(0.0))
+                .border_1()
+                .border_color(to_rgba(theme.surface_border_subtle))
+                .flex()
+                .flex_col()
+                .child(empty_btn)
+                .child(
+                    div()
+                        .w_full()
+                        .h(logical_px(2.0))
+                        .flex_shrink_0()
+                        .bg(pin_dim),
+                )
+                .into_any_element()
+        }
+    }
+}
+
+fn render_pin_deck(shell: &VpShell, pins: &PinSettings, cx: &mut Context<VpShell>) -> AnyElement {
+    let theme = cx.creo_theme();
+    let has_assignable = resolve_assignable_lane(shell).is_some();
+
+    let row1 = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .gap(logical_px(4.0))
+        .children((0..4).map(|slot| render_pin_deck_cell(shell, pins, slot, has_assignable, cx)));
+    let row2 = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .gap(logical_px(4.0))
+        .children(
+            (4..PIN_SLOT_COUNT)
+                .map(|slot| render_pin_deck_cell(shell, pins, slot, has_assignable, cx)),
+        );
+
+    div()
+        .id("lanes-pin-deck")
+        .w_full()
+        .flex_shrink_0()
+        .px(logical_px(tokens::SPACING_S))
+        .py(logical_px(tokens::SPACING_XS))
+        .border_b_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .flex_col()
+        .gap(logical_px(4.0))
+        .child(row1)
+        .child(row2)
+        .into_any_element()
+}
+
+fn render_lane_pin_action(
+    pins: &PinSettings,
+    first_free_pin: Option<usize>,
+    is_running: bool,
+    lane_uid: &str,
+    repo_path: &str,
+    addr: &str,
+    cx: &mut Context<VpShell>,
+) -> Option<AnyElement> {
+    let theme = cx.creo_theme();
+    match pin_number_of_target(pins, repo_path, addr) {
+        Some(num) => {
+            let slot_idx = num - 1;
+            let pin_hex = pins
+                .colors
+                .get(slot_idx)
+                .map(String::as_str)
+                .unwrap_or("#3b82f6");
+            let badge_border = parse_hex_rgba(pin_hex, 0.85);
+            let badge_bg = parse_hex_rgba(pin_hex, 0.16);
+            let badge_hover_bg = parse_hex_rgba(pin_hex, 0.28);
+            let shortcut = pin_shortcut_hint(num);
+            Some(
+                div()
+                    .id(SharedString::from(format!("lane-pin-badge-{lane_uid}")))
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(format!("Unpin #{num} ({shortcut})")))
+                    .flex_shrink_0()
+                    .h(logical_px(18.0))
+                    .px(logical_px(5.0))
+                    .rounded(logical_px(tokens::RADIUS_XS))
+                    .bg(badge_bg)
+                    .border_1()
+                    .border_color(badge_border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(badge_hover_bg))
+                    .text_size(logical_px(10.0))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(to_rgba(theme.text_primary))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        cx.stop_propagation();
+                        shell.set_midi_pin(slot_idx, None, cx);
+                    }))
+                    .child(SharedString::from(format!("#{num}")))
+                    .into_any_element(),
+            )
+        }
+        None if is_running => first_free_pin.map(|free_slot| {
+            let pin_repo = repo_path.to_string();
+            let pin_addr = addr.to_string();
+            micro_ground_icon_btn(
+                format!("lane-pin-add-{lane_uid}"),
+                format!("Pin to #{}", free_slot + 1),
+                CreoIconName::PushPin,
+                false,
+                &theme,
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                cx.stop_propagation();
+                shell.pin_lane_to_first_free_slot(
+                    PinLaneTarget {
+                        path: pin_repo.clone(),
+                        address: pin_addr.clone(),
+                    },
+                    cx,
+                );
+            }))
+            .into_any_element()
+        }),
+        None => None,
+    }
+}
+
+fn render_focus_add_sub_form(
+    shell: &VpShell,
+    repo_path: &str,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = cx.creo_theme();
+    let agent_names: Vec<String> = shell
+        .ui
+        .last_agents_by_repo
+        .get(repo_path)
+        .filter(|v| !v.is_empty())
+        .map(|list| list.iter().map(|a| a.name.clone()).collect())
+        .unwrap_or_else(|| FALLBACK_AGENTS.iter().map(|s| (*s).to_string()).collect());
+    let mut agent_options = Vec::with_capacity(agent_names.len() + 1);
+    agent_options.push("(既定)".to_string());
+    agent_options.extend(agent_names.iter().cloned());
+    let selected_agent_idx = if shell.lanes_panel.add_sub_agent.is_empty() {
+        0
+    } else {
+        agent_names
+            .iter()
+            .position(|a| a == &shell.lanes_panel.add_sub_agent)
+            .map_or(0, |i| i + 1)
+    };
+    let options_for_cb = agent_names.clone();
+    let pending = shell.lanes_panel.add_sub_pending;
+
+    let mut form_card = CreoSurface::new()
+        .elevation(SurfaceElevation::Card)
+        .padding(SurfacePadding::S)
+        .map_div(|d| {
+            d.w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(logical_px(tokens::SPACING_XS))
+        })
+        .child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(to_rgba(theme.text_secondary))
+                .child("Sub-lane を作成"),
+        )
+        .child(shell.lanes_panel.add_sub_slug.clone())
+        .child(shell.lanes_panel.add_sub_branch.clone())
+        .child(
+            CreoSelect::new(
+                SharedString::from(format!("add-sub-agent-{repo_path}")),
+                agent_options,
+                selected_agent_idx,
+            )
+            .label("Agent")
+            .disabled(pending)
+            .on_select(cx.listener(move |shell, idx: &usize, _win, cx| {
+                shell.lanes_panel.add_sub_agent = if *idx == 0 {
+                    String::new()
+                } else {
+                    options_for_cb
+                        .get(idx.saturating_sub(1))
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                cx.notify();
+            })),
+        );
+
+    if let Some(err) = shell.lanes_panel.add_sub_error.as_deref() {
+        form_card = form_card.child(
+            CreoPill::new(SharedString::from(err.to_string()))
+                .variant(CreoPillVariant::Error)
+                .size(CreoPillSize::S),
+        );
+    }
+
+    form_card
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    CreoButton::new(
+                        SharedString::from(format!("add-sub-cancel-{repo_path}")),
+                        "キャンセル",
+                    )
+                    .variant(CreoButtonVariant::Ghost)
+                    .size(CreoButtonSize::S)
+                    .disabled(pending)
+                    .on_click(cx.listener(|shell, _ev, _win, cx| {
+                        shell.lanes_panel.add_sub_repo = None;
+                        shell.lanes_panel.add_sub_error = None;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    CreoButton::new(
+                        SharedString::from(format!("add-sub-submit-{repo_path}")),
+                        if pending { "作成中…" } else { "作成" },
+                    )
+                    .variant(CreoButtonVariant::Primary)
+                    .size(CreoButtonSize::S)
+                    .disabled(pending)
+                    .on_click(cx.listener(|shell, _ev, window, cx| {
+                        submit_add_sub(shell, window, cx);
+                    })),
+                ),
+        )
+        .into_any_element()
+}
+
+struct FocusLaneRenderOpts<'a> {
+    repo_path: &'a str,
+    is_running: bool,
+    is_root_parent: bool,
+    has_subs: bool,
+    tree_expanded: bool,
+    is_last_child: bool,
+    lane_uid: String,
+}
+
+fn render_focus_lane_item(
+    shell: &VpShell,
+    lane: &LaneInfo,
+    opts: FocusLaneRenderOpts<'_>,
+    pins: &PinSettings,
+    first_free_pin: Option<usize>,
+    metrics: EditorMetrics,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = cx.creo_theme();
+    let active_addr = if shell.ui.sidebar_state.devices_active {
+        None
+    } else {
+        shell.ui.sidebar_state.active_lane_address.as_deref()
+    };
+    let repo_path = opts.repo_path.to_string();
+    let addr = lane.address.key();
+    let lane_uid = opts.lane_uid;
+    let lane_scope_key = (repo_path.clone(), addr.clone());
+    let is_active = active_addr == Some(addr.as_str());
+    let is_sub = is_sub_lane(lane);
+    let awaiting = shell
+        .ui
+        .sidebar_state
+        .awaiting_input
+        .get(&addr)
+        .copied()
+        .unwrap_or(false);
+    let canvas_unread = shell
+        .ui
+        .sidebar_state
+        .canvas_unread
+        .get(&addr)
+        .copied()
+        .unwrap_or(0);
+    let wire_unread = shell.ui.wire_unread_counts.get(&addr).copied().unwrap_or(0);
+    let is_origin = shell
+        .ui
+        .sidebar_state
+        .origin_by_repo
+        .get(&repo_path)
+        .is_some_and(|o| o == &lane.address.name);
+    let now_line = lane_now_text(&shell.ui.sidebar_state, lane);
+    let wire_open = shell.lanes_panel.open_wire_lane.as_ref() == Some(&lane_scope_key);
+    let links_open = shell.lanes_panel.open_links_lane.as_ref() == Some(&lane_scope_key);
+    let confirming_lane_del =
+        shell.lanes_panel.confirm_delete_lane.as_ref() == Some(&lane_scope_key);
+
+    let row_bg = if is_active {
+        to_rgba(theme.brand_primary_subtle)
+    } else {
+        to_rgba(theme.surface_surface).alpha(0.0)
+    };
+    let row_border = if is_active {
+        to_rgba(theme.brand_primary)
+    } else {
+        to_rgba(theme.surface_border).alpha(0.0)
+    };
+    let name_color = if is_active {
+        readable_brand_text(&theme, theme.brand_primary_subtle)
+    } else {
+        to_rgba(theme.text_primary)
+    };
+
+    let title_label = if is_origin {
+        format!("★ {}", lane.address.name)
+    } else {
+        lane.address.name.clone()
+    };
+
+    let mut has_status_badges = false;
+    let mut status_badges = div()
+        .w_full()
+        .min_w_0()
+        .pl(logical_px(14.0))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(logical_px(tokens::LAYOUT_GAP_TIGHT));
+    if let Some(flow) = lane.flow_state.as_deref().filter(|s| !s.is_empty()) {
+        let variant = match flow {
+            "awaiting_user" | "blocked" => CreoPillVariant::Warning,
+            "ready" | "complete" => CreoPillVariant::Success,
+            "working" | "in_progress" => CreoPillVariant::Info,
+            _ => CreoPillVariant::Neutral,
+        };
+        status_badges = status_badges.child(
+            CreoPill::new(SharedString::from(flow.to_string()))
+                .variant(variant)
+                .size(CreoPillSize::S),
+        );
+        has_status_badges = true;
+    }
+    if canvas_unread > 0 {
+        status_badges = status_badges.child(
+            CreoPill::new(SharedString::from(format!("B{canvas_unread}")))
+                .variant(CreoPillVariant::Info)
+                .size(CreoPillSize::S),
+        );
+        has_status_badges = true;
+    }
+
+    let click_repo = repo_path.clone();
+    let click_addr = addr.clone();
+
+    // Title row: PresenceDot (aligned at x = 8.0px for parent `lead`) + optional tree chevron + lane name
+    let dot_diameter = if opts.is_root_parent { 8.0 } else { 7.5 };
+    let mut title_row = div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .gap(logical_px(4.0))
+        .child(
+            div().flex_shrink_0().child(
+                PresenceDot::new(
+                    SharedString::from(format!("lane-dot-{lane_uid}")),
+                    lane_presence(lane, awaiting),
+                )
+                .diameter(dot_diameter),
+            ),
+        );
+
+    if opts.is_root_parent && opts.has_subs {
+        let toggle_tree_repo = repo_path.clone();
+        let chevron = if opts.tree_expanded {
+            CreoIconName::ChevronDown
+        } else {
+            CreoIconName::ChevronRight
+        };
+        title_row = title_row.child(
+            div()
+                .id(SharedString::from(format!("focus-tree-toggle-{lane_uid}")))
+                .role(Role::Button)
+                .aria_label(if opts.tree_expanded {
+                    "Collapse sub-lanes"
+                } else {
+                    "Expand sub-lanes"
+                })
+                .flex_shrink_0()
+                .w(logical_px(14.0))
+                .h(logical_px(14.0))
+                .rounded(logical_px(tokens::RADIUS_XS))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .opacity(0.65)
+                .hover(move |s| s.opacity(1.0).bg(to_rgba(theme.surface_bg_emphasis)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    cx.stop_propagation();
+                    shell
+                        .lanes_panel
+                        .spatial
+                        .borrow_mut()
+                        .toggle_focus_tree(&toggle_tree_repo);
+                    cx.notify();
+                }))
+                .child(
+                    CreoIcon::new(chevron)
+                        .size(CreoIconSize::Xs)
+                        .color(to_hsla(theme.text_tertiary)),
+                ),
+        );
+    }
+
+    title_row = title_row.child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+            .line_height(logical_px(16.0))
+            .font_weight(if is_active || opts.is_root_parent {
+                gpui::FontWeight::SEMIBOLD
+            } else {
+                gpui::FontWeight::MEDIUM
+            })
+            .text_color(name_color)
+            .truncate()
+            .child(SharedString::from(title_label)),
+    );
+
+    let mut left_select = div()
+        .id(SharedString::from(format!("lane-row-{lane_uid}")))
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .gap(logical_px(2.0))
+        .cursor_pointer()
+        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+            shell
+                .lanes_panel
+                .spatial
+                .borrow_mut()
+                .cancel_pending_focus();
+            shell.select_lane(click_repo.clone(), click_addr.clone(), cx);
+        }))
+        .child(title_row);
+
+    if has_status_badges {
+        left_select = left_select.child(status_badges);
+    }
+
+    if metrics.show_now_line
+        && let Some(now) = now_line
+    {
+        left_select = left_select.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .pl(logical_px(14.0))
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .line_height(logical_px(14.0))
+                .text_color(to_rgba(theme.text_secondary))
+                .truncate()
+                .child(SharedString::from(now)),
+        );
+    }
+
+    if metrics.show_branch_meta
+        && let Some(ground_meta) = render_lane_ground_meta_row(
+            lane,
+            &shell.ui.chat_models,
+            GroundMetaStyle {
+                indent_px: 14.0,
+                agent_icon_px: 11.0,
+                branch_icon_px: 10.5,
+                include_git_counters: true,
+            },
+            &theme,
+        )
+    {
+        left_select = left_select.child(ground_meta);
+    }
+
+    // Lane action buttons (Pin badge / Quick Pin, Wire inbox, LocalUrls, Restart, Delete sub)
+    let pin_action_el = render_lane_pin_action(
+        pins,
+        first_free_pin,
+        opts.is_running,
+        &lane_uid,
+        &repo_path,
+        &addr,
+        cx,
+    );
+
+    let wire_repo = repo_path.clone();
+    let wire_addr = addr.clone();
+    let wire_btn: AnyElement = if wire_unread > 0 {
+        div()
+            .id(SharedString::from(format!("lane-wire-btn-{lane_uid}")))
+            .role(Role::Button)
+            .aria_label(SharedString::from(format!(
+                "Open wire inbox ({wire_unread} unread)"
+            )))
+            .flex_shrink_0()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                cx.stop_propagation();
+                toggle_wire_inbox(shell, wire_repo.clone(), wire_addr.clone(), cx);
+            }))
+            .child(
+                CreoPill::new(SharedString::from(format!("W{wire_unread}")))
+                    .variant(CreoPillVariant::Brand)
+                    .size(CreoPillSize::S),
+            )
+            .into_any_element()
+    } else {
+        micro_ground_icon_btn(
+            format!("lane-wire-btn-{lane_uid}"),
+            "Open wire inbox",
+            CreoIconName::Chat,
+            false,
+            &theme,
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+            cx.stop_propagation();
+            toggle_wire_inbox(shell, wire_repo.clone(), wire_addr.clone(), cx);
+        }))
+        .into_any_element()
+    };
+
+    let links_repo = repo_path.clone();
+    let links_addr = addr.clone();
+    let links_btn = micro_ground_icon_btn(
+        format!("lane-links-btn-{lane_uid}"),
+        "Toggle local URLs",
+        CreoIconName::ExternalLink,
+        false,
+        &theme,
+    )
+    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+        cx.stop_propagation();
+    })
+    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+        cx.stop_propagation();
+        toggle_local_urls(shell, links_repo.clone(), links_addr.clone(), cx);
+    }));
+
+    let restart_lane_repo = repo_path.clone();
+    let restart_lane_addr = addr.clone();
+    let restart_lane_btn = micro_ground_icon_btn(
+        format!("lane-restart-btn-{lane_uid}"),
+        "Restart lane",
+        CreoIconName::Refresh,
+        false,
+        &theme,
+    )
+    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+        cx.stop_propagation();
+    })
+    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+        cx.stop_propagation();
+        let msg = serde_json::json!({
+            "t": "lane:restart",
+            "path": restart_lane_repo,
+            "address": restart_lane_addr,
+        })
+        .to_string();
+        shell.send_sidebar_ipc(&msg);
+        cx.notify();
+    }));
+
+    let lane_actions = if is_sub && confirming_lane_del {
+        let del_repo = repo_path.clone();
+        let del_addr = addr.clone();
+        div()
+            .flex()
+            .items_center()
+            .gap(logical_px(4.0))
+            .flex_shrink_0()
+            .child(
+                CreoButton::new(
+                    SharedString::from(format!("lane-del-ok-{lane_uid}")),
+                    "削除",
+                )
+                .variant(CreoButtonVariant::Danger)
+                .size(CreoButtonSize::S)
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    shell.lanes_panel.confirm_delete_lane = None;
+                    let msg = serde_json::json!({
+                        "t": "lane:delete",
+                        "path": del_repo,
+                        "address": del_addr,
+                    })
+                    .to_string();
+                    shell.send_sidebar_ipc(&msg);
+                    cx.notify();
+                })),
+            )
+            .child(
+                CreoButton::new(
+                    SharedString::from(format!("lane-del-cancel-{lane_uid}")),
+                    "戻す",
+                )
+                .variant(CreoButtonVariant::Ghost)
+                .size(CreoButtonSize::S)
+                .on_click(cx.listener(|shell, _ev, _win, cx| {
+                    shell.lanes_panel.confirm_delete_lane = None;
+                    cx.notify();
+                })),
+            )
+    } else {
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .gap(logical_px(1.0))
+            .flex_shrink_0()
+            .children(pin_action_el)
+            .child(wire_btn)
+            .child(links_btn)
+            .child(restart_lane_btn);
+        if is_sub {
+            let del_key = lane_scope_key.clone();
+            actions = actions.child(
+                micro_ground_icon_btn(
+                    format!("lane-del-btn-{lane_uid}"),
+                    "Delete sub-lane",
+                    CreoIconName::Trash,
+                    false,
+                    &theme,
+                )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    cx.stop_propagation();
+                    shell.lanes_panel.confirm_delete_lane = Some(del_key.clone());
+                    cx.notify();
+                })),
+            );
+        }
+        actions
+    };
+
+    // At narrow sidebar widths (200px minimum), stack actions cleanly below the title row
+    // so lane names and tree branches never get crushed or overlap.
+    let compact_width = metrics.sidebar_width < 244.0 || confirming_lane_del;
+    let row_pl = if opts.is_root_parent { 3.0 } else { 4.0 };
+    let row_pr = (metrics.card_padding * 0.5).clamp(3.0, 6.0);
+    let row_py = (metrics.card_padding * 0.45).clamp(3.0, 5.0);
+
+    let lane_row = if compact_width {
+        div()
+            .w_full()
+            .min_w_0()
+            .pl(logical_px(row_pl))
+            .pr(logical_px(row_pr))
+            .py(logical_px(row_py))
+            .rounded(logical_px(tokens::RADIUS_S))
+            .bg(row_bg)
+            .border_1()
+            .border_color(row_border)
+            .hover(move |s| {
+                if is_active {
+                    s
+                } else {
+                    s.bg(to_rgba(theme.surface_bg_emphasis))
+                }
+            })
+            .flex()
+            .flex_col()
+            .gap(logical_px(2.0))
+            .child(left_select)
+            .child(div().w_full().flex().justify_end().child(lane_actions))
+    } else {
+        div()
+            .w_full()
+            .min_w_0()
+            .pl(logical_px(row_pl))
+            .pr(logical_px(row_pr))
+            .py(logical_px(row_py))
+            .rounded(logical_px(tokens::RADIUS_S))
+            .bg(row_bg)
+            .border_1()
+            .border_color(row_border)
+            .hover(move |s| {
+                if is_active {
+                    s
+                } else {
+                    s.bg(to_rgba(theme.surface_bg_emphasis))
+                }
+            })
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap(logical_px(2.0))
+            .child(left_select)
+            .child(lane_actions)
+    };
+
+    let mut block = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(logical_px(0.0));
+
+    if opts.is_root_parent {
+        let mut parent_wrap = div().relative().w_full().min_w_0().child(lane_row);
+        if opts.has_subs && opts.tree_expanded {
+            // Vertical trunk stub starting directly beneath the parent `lead` PresenceDot
+            let trunk_color = to_rgba(theme.text_tertiary).alpha(0.55);
+            parent_wrap = parent_wrap.child(
+                div()
+                    .absolute()
+                    .left(logical_px(TREE_TRUNK_LEFT_PX))
+                    .top(logical_px(18.0))
+                    .bottom_0()
+                    .w(logical_px(TREE_LINE_THICKNESS_PX))
+                    .bg(trunk_color),
+            );
+        }
+        block = block.child(parent_wrap);
+
+        let continue_trunk = opts.has_subs && opts.tree_expanded;
+        if wire_open {
+            let card = render_inline_wire_inbox(shell, &lane_uid, &repo_path, &addr, cx);
+            block = block.child(if continue_trunk {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_stretch()
+                    .child(render_tree_continuation_gutter(true, &theme))
+                    .child(div().flex_1().min_w_0().py(logical_px(2.0)).child(card))
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .py(logical_px(2.0))
+                    .child(card)
+                    .into_any_element()
+            });
+        }
+        if links_open {
+            let card = render_inline_local_urls(shell, &lane_uid, &repo_path, &addr, cx);
+            block = block.child(if continue_trunk {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_stretch()
+                    .child(render_tree_continuation_gutter(true, &theme))
+                    .child(div().flex_1().min_w_0().py(logical_px(2.0)).child(card))
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .py(logical_px(2.0))
+                    .child(card)
+                    .into_any_element()
+            });
+        }
+    } else {
+        // Derived sub-lane row with pixel-aligned tree guideline gutter (`├─` / `╰─`)
+        block = block.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .child(render_tree_connector_gutter(
+                    opts.is_last_child,
+                    is_active,
+                    &theme,
+                ))
+                .child(div().flex_1().min_w_0().py(logical_px(1.5)).child(lane_row)),
+        );
+
+        let continue_trunk = !opts.is_last_child;
+        if wire_open {
+            let card = render_inline_wire_inbox(shell, &lane_uid, &repo_path, &addr, cx);
+            block = block.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_stretch()
+                    .child(render_tree_continuation_gutter(continue_trunk, &theme))
+                    .child(div().flex_1().min_w_0().py(logical_px(2.0)).child(card)),
+            );
+        }
+        if links_open {
+            let card = render_inline_local_urls(shell, &lane_uid, &repo_path, &addr, cx);
+            block = block.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_stretch()
+                    .child(render_tree_continuation_gutter(continue_trunk, &theme))
+                    .child(div().flex_1().min_w_0().py(logical_px(2.0)).child(card)),
+            );
+        }
+    }
+
+    block.into_any_element()
+}
+
+struct FocusCardRenderOpts<'a> {
+    focus_gen: u64,
+    tree_expanded: bool,
+    pins: &'a PinSettings,
+    first_free_pin: Option<usize>,
+    metrics: EditorMetrics,
+    reduced_motion: bool,
+}
+
+fn render_focus_repo_card(
+    shell: &VpShell,
+    focus: &FocusRepoView,
+    opts: FocusCardRenderOpts<'_>,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let FocusCardRenderOpts {
+        focus_gen,
+        tree_expanded,
+        pins,
+        first_free_pin,
+        metrics,
+        reduced_motion,
+    } = opts;
+    let theme = cx.creo_theme();
+    let repo = &focus.repo;
+    let repo_path = repo.path.clone();
+    let is_running = repo.state.as_deref() == Some("running");
+    let stalled = shell
+        .ui
+        .sidebar_state
+        .lane_sub_state
+        .get(&repo.path)
+        .is_some_and(|s| s == "stalled");
+    let confirming_delete =
+        shell.lanes_panel.confirm_delete_repo.as_deref() == Some(repo.path.as_str());
+    let total_lanes = usize::from(focus.root_lane.is_some()) + focus.sub_lanes.len();
+    let dot_state = if focus.is_resuming {
+        PresenceState::Reconnecting
+    } else {
+        repo_presence(repo.state.as_deref())
+    };
+
+    // Ground repo header: dot + repo.name + count on left; ground-toned ⏸ / + / ↻ / 🗑 on right
+    let repo_label = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(
+            div().flex_shrink_0().child(
+                PresenceDot::new(
+                    SharedString::from(format!("focus-repo-dot-{}", repo.path)),
+                    dot_state,
+                )
+                .diameter(6.0),
+            ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .line_height(logical_px(14.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(to_rgba(theme.text_tertiary))
+                .truncate()
+                .child(SharedString::from(repo.name.clone())),
+        )
+        .child(if stalled {
+            CreoPill::new("stalled")
+                .variant(CreoPillVariant::Warning)
+                .size(CreoPillSize::S)
+                .into_any_element()
+        } else {
+            div()
+                .flex_shrink_0()
+                .px(logical_px(2.0))
+                .text_size(logical_px(10.0))
+                .line_height(logical_px(12.0))
+                .font_weight(gpui::FontWeight::NORMAL)
+                .text_color(to_rgba(theme.text_tertiary))
+                .child(SharedString::from(total_lanes.to_string()))
+                .into_any_element()
+        });
+
+    let pause_path = repo.path.clone();
+    let add_sub_path = repo.path.clone();
+    let restart_path = repo.path.clone();
+    let del_path = repo.path.clone();
+
+    let pause_btn = micro_ground_icon_btn(
+        format!("focus-repo-pause-{}", repo.path),
+        "Pause repo",
+        CreoIconName::Pause,
+        false,
+        &theme,
+    )
+    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+        pause_repo(shell, pause_path.clone(), cx);
+    }));
+
+    let add_sub_btn = micro_ground_icon_btn(
+        format!("focus-repo-add-sub-{}", repo.path),
+        "Add sub-lane",
+        CreoIconName::Plus,
+        false,
+        &theme,
+    )
+    .on_click(cx.listener(move |shell, _ev, window, cx| {
+        open_add_sub_form(shell, add_sub_path.clone(), window, cx);
+    }));
+
+    let restart_btn = micro_ground_icon_btn(
+        format!("focus-repo-restart-{}", repo.path),
+        "Restart repo",
+        CreoIconName::Refresh,
+        false,
+        &theme,
+    )
+    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+        let msg = serde_json::json!({
+            "t": "process:restart",
+            "path": restart_path,
+        })
+        .to_string();
+        shell.send_sidebar_ipc(&msg);
+        cx.notify();
+    }));
+
+    let header_row = if confirming_delete {
+        let confirm_path = del_path.clone();
+        let confirm_actions = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(logical_px(4.0))
+            .child(
+                CreoButton::new(
+                    SharedString::from(format!("focus-repo-del-ok-{}", repo.path)),
+                    "削除",
+                )
+                .variant(CreoButtonVariant::Danger)
+                .size(CreoButtonSize::S)
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    shell.lanes_panel.confirm_delete_repo = None;
+                    let msg = serde_json::json!({
+                        "t": "repo:delete",
+                        "path": confirm_path,
+                    })
+                    .to_string();
+                    shell.send_sidebar_ipc(&msg);
+                    cx.notify();
+                })),
+            )
+            .child(
+                CreoButton::new(
+                    SharedString::from(format!("focus-repo-del-cancel-{}", repo.path)),
+                    "戻す",
+                )
+                .variant(CreoButtonVariant::Ghost)
+                .size(CreoButtonSize::S)
+                .on_click(cx.listener(|shell, _ev, _win, cx| {
+                    shell.lanes_panel.confirm_delete_repo = None;
+                    cx.notify();
+                })),
+            );
+        div()
+            .w_full()
+            .min_w_0()
+            .px(logical_px(2.0))
+            .pb(logical_px(2.0))
+            .flex()
+            .flex_col()
+            .gap(logical_px(3.0))
+            .child(repo_label)
+            .child(confirm_actions)
+    } else {
+        let actions_row = div()
+            .flex()
+            .items_center()
+            .gap(logical_px(2.0))
+            .flex_shrink_0()
+            .child(pause_btn)
+            .child(add_sub_btn)
+            .child(restart_btn)
+            .child(
+                micro_ground_icon_btn(
+                    format!("focus-repo-del-{}", repo.path),
+                    "Remove repo",
+                    CreoIconName::Trash,
+                    false,
+                    &theme,
+                )
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    shell.lanes_panel.confirm_delete_repo = Some(del_path.clone());
+                    cx.notify();
+                })),
+            );
+        div()
+            .w_full()
+            .min_w_0()
+            .px(logical_px(2.0))
+            .pb(logical_px(2.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(logical_px(2.0))
+            .child(repo_label)
+            .child(actions_row)
+    };
+
+    let mut content_col = div()
+        .flex_1()
+        .min_w_0()
+        .px(logical_px(tokens::SPACING_XS))
+        .py(logical_px(tokens::SPACING_XS))
+        .flex()
+        .flex_col()
+        .gap(logical_px(2.0))
+        .child(header_row);
+
+    if shell.lanes_panel.add_sub_repo.as_deref() == Some(repo_path.as_str()) {
+        content_col = content_col.child(render_focus_add_sub_form(shell, &repo_path, cx));
+    }
+
+    let has_subs = !focus.sub_lanes.is_empty();
+    let mut tree_body = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(logical_px(0.0));
+
+    if focus.root_lane.is_none() && focus.sub_lanes.is_empty() {
+        let empty_hint = if focus.is_resuming
+            || matches!(repo.state.as_deref(), Some("starting" | "restarting"))
+        {
+            "起動中…"
+        } else if stalled {
+            "lane 接続が停滞中"
+        } else {
+            "Lane 待機中…"
+        };
+        tree_body = tree_body.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .px(logical_px(tokens::SPACING_S))
+                .py(logical_px(tokens::SPACING_XS))
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .truncate()
+                .child(empty_hint),
+        );
+    } else {
+        if let Some(root) = focus.root_lane.as_ref() {
+            let root_uid = format!("focus-root-{}", root.address.key());
+            tree_body = tree_body.child(render_focus_lane_item(
+                shell,
+                root,
+                FocusLaneRenderOpts {
+                    repo_path: &repo_path,
+                    is_running,
+                    is_root_parent: true,
+                    has_subs,
+                    tree_expanded,
+                    is_last_child: false,
+                    lane_uid: root_uid,
+                },
+                pins,
+                first_free_pin,
+                metrics,
+                cx,
+            ));
+        }
+
+        if has_subs && (tree_expanded || focus.root_lane.is_none()) {
+            let sub_count = focus.sub_lanes.len();
+            let mut children_col = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(logical_px(0.0));
+            for (sub_idx, sub) in focus.sub_lanes.iter().enumerate() {
+                let is_last = sub_idx + 1 == sub_count;
+                let sub_uid = format!("focus-sub-{sub_idx}-{}", sub.address.key());
+                children_col = children_col.child(render_focus_lane_item(
+                    shell,
+                    sub,
+                    FocusLaneRenderOpts {
+                        repo_path: &repo_path,
+                        is_running,
+                        is_root_parent: false,
+                        has_subs: false,
+                        tree_expanded: true,
+                        is_last_child: is_last,
+                        lane_uid: sub_uid,
+                    },
+                    pins,
+                    first_free_pin,
+                    metrics,
+                    cx,
+                ));
+            }
+            tree_body = tree_body.child(children_col);
+        }
+    }
+
+    content_col = content_col.child(tree_body);
+
+    let card = div()
+        .id("lanes-focus-spotlight-card")
+        .w_full()
+        .min_w_0()
+        .rounded(logical_px(tokens::RADIUS_S))
+        .overflow_hidden()
+        .bg(to_rgba(theme.surface_surface))
+        .border_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .flex_row()
+        .items_stretch()
+        .child(
+            div()
+                .w(logical_px(2.5))
+                .flex_shrink_0()
+                .bg(to_rgba(theme.brand_primary)),
+        )
+        .child(content_col);
+
+    if focus_gen > 0 {
+        card.with_deck_enter(
+            ("lanes-focus-spotlight", focus_gen),
+            Some(DeckDirection::Up),
+            reduced_motion,
+        )
+    } else {
+        card.into_any_element()
+    }
+}
+
+fn render_flat_current_row(
+    shell: &VpShell,
+    row_idx: usize,
+    row: &FlatCurrentLaneRow,
+    pins: &PinSettings,
+    first_free_pin: Option<usize>,
+    metrics: EditorMetrics,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = cx.creo_theme();
+    let repo = &row.repo;
+    let repo_path = repo.path.clone();
+    let is_running = repo.state.as_deref() == Some("running");
+
+    let Some(lane) = row.lane.as_ref() else {
+        // Starting / resuming repo with no lanes received yet: single flat placeholder row
+        let pause_path = repo_path.clone();
+        let placeholder_dot = if row.is_resuming {
+            PresenceState::Reconnecting
+        } else {
+            repo_presence(repo.state.as_deref())
+        };
+        let pause_btn = micro_ground_icon_btn(
+            format!("flat-pause-placeholder-{row_idx}-{}", repo.path),
+            "Pause repo",
+            CreoIconName::Pause,
+            false,
+            &theme,
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+            cx.stop_propagation();
+            pause_repo(shell, pause_path.clone(), cx);
+        }));
+
+        return div()
+            .id(SharedString::from(format!(
+                "flat-starting-{row_idx}-{}",
+                repo.path
+            )))
+            .w_full()
+            .min_w_0()
+            .px(logical_px(6.0))
+            .py(logical_px(4.0))
+            .rounded(logical_px(tokens::RADIUS_S))
+            .hover(move |s| s.bg(to_rgba(theme.surface_bg_emphasis)))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(logical_px(4.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(logical_px(5.0))
+                    .child(
+                        div().flex_shrink_0().child(
+                            PresenceDot::new(
+                                SharedString::from(format!(
+                                    "flat-dot-starting-{row_idx}-{}",
+                                    repo.path
+                                )),
+                                placeholder_dot,
+                            )
+                            .diameter(7.5),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                            .line_height(logical_px(15.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(to_rgba(theme.text_secondary))
+                            .truncate()
+                            .child("lead (起動中…)"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(logical_px(10.5))
+                            .line_height(logical_px(14.0))
+                            .font_weight(gpui::FontWeight::NORMAL)
+                            .text_color(to_rgba(theme.text_tertiary))
+                            .truncate()
+                            .child(SharedString::from(repo.name.clone())),
+                    ),
+            )
+            .child(pause_btn)
+            .into_any_element();
+    };
+
+    let addr = lane.address.key();
+    let lane_uid = format!("flat-{row_idx}-{addr}");
+    let lane_scope_key = (repo_path.clone(), addr.clone());
+    let is_sub = is_sub_lane(lane);
+    let awaiting = shell
+        .ui
+        .sidebar_state
+        .awaiting_input
+        .get(&addr)
+        .copied()
+        .unwrap_or(false);
+    let canvas_unread = shell
+        .ui
+        .sidebar_state
+        .canvas_unread
+        .get(&addr)
+        .copied()
+        .unwrap_or(0);
+    let wire_unread = shell.ui.wire_unread_counts.get(&addr).copied().unwrap_or(0);
+    let working = is_lane_working(lane);
+    let needs_you = is_lane_needs_you(&shell.ui.sidebar_state, &shell.ui.wire_unread_counts, lane);
+    let wire_open = shell.lanes_panel.open_wire_lane.as_ref() == Some(&lane_scope_key);
+    let links_open = shell.lanes_panel.open_links_lane.as_ref() == Some(&lane_scope_key);
+
+    let click_repo = repo_path.clone();
+    let click_addr = addr.clone();
+
+    let flat_dot_state = if row.is_resuming {
+        PresenceState::Reconnecting
+    } else {
+        lane_presence(lane, awaiting)
+    };
+    let mut primary_line = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(logical_px(5.0))
+        .child(
+            div().flex_shrink_0().child(
+                PresenceDot::new(
+                    SharedString::from(format!("flat-dot-{lane_uid}")),
+                    flat_dot_state,
+                )
+                .diameter(7.5),
+            ),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                .line_height(logical_px(15.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(to_rgba(theme.text_primary))
+                .truncate()
+                .child(SharedString::from(lane.address.name.clone())),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(logical_px(10.5))
+                .line_height(logical_px(14.0))
+                .font_weight(gpui::FontWeight::NORMAL)
+                .text_color(to_rgba(theme.text_tertiary))
+                .truncate()
+                .child(SharedString::from(repo.name.clone())),
+        );
+
+    if needs_you || working {
+        let sig_color = if needs_you {
+            to_rgba(theme.semantic_warning)
+        } else {
+            to_rgba(theme.semantic_info)
+        };
+        primary_line = primary_line.child(
+            div()
+                .w(logical_px(5.0))
+                .h(logical_px(5.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(sig_color),
+        );
+    }
+
+    let mut left_select = div()
+        .id(SharedString::from(format!("flat-lane-row-{lane_uid}")))
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .gap(logical_px(1.5))
+        .cursor_pointer()
+        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+            shell
+                .lanes_panel
+                .spatial
+                .borrow_mut()
+                .cancel_pending_focus();
+            shell.select_lane(click_repo.clone(), click_addr.clone(), cx);
+        }))
+        .child(primary_line);
+
+    if metrics.show_branch_meta
+        && let Some(ground_meta) = render_lane_ground_meta_row(
+            lane,
+            &shell.ui.chat_models,
+            GroundMetaStyle {
+                indent_px: 12.5,
+                agent_icon_px: 10.5,
+                branch_icon_px: 10.0,
+                include_git_counters: false,
+            },
+            &theme,
+        )
+    {
+        left_select = left_select.child(ground_meta);
+    }
+
+    if canvas_unread > 0 {
+        left_select = left_select.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .pl(logical_px(12.5))
+                .flex()
+                .items_center()
+                .gap(logical_px(3.0))
+                .child(
+                    CreoPill::new(SharedString::from(format!("B{canvas_unread}")))
+                        .variant(CreoPillVariant::Info)
+                        .size(CreoPillSize::S),
+                ),
+        );
+    }
+
+    let pin_action_el = render_lane_pin_action(
+        pins,
+        first_free_pin,
+        is_running,
+        &lane_uid,
+        &repo_path,
+        &addr,
+        cx,
+    );
+
+    let mut right_actions = div()
+        .flex()
+        .items_center()
+        .gap(logical_px(2.0))
+        .flex_shrink_0()
+        .children(pin_action_el);
+
+    if wire_unread > 0 {
+        let wire_repo = repo_path.clone();
+        let wire_addr = addr.clone();
+        right_actions = right_actions.child(
+            div()
+                .id(SharedString::from(format!("flat-wire-btn-{lane_uid}")))
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!(
+                    "Open wire inbox ({wire_unread} unread)"
+                )))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    cx.stop_propagation();
+                    toggle_wire_inbox(shell, wire_repo.clone(), wire_addr.clone(), cx);
+                }))
+                .child(
+                    CreoPill::new(SharedString::from(format!("W{wire_unread}")))
+                        .variant(CreoPillVariant::Brand)
+                        .size(CreoPillSize::S),
+                ),
+        );
+    }
+
+    // Ground-toned `⏸` Pause button on root (`lead`) rows for 1-click pause from the flat list
+    if !is_sub {
+        let pause_path = repo_path.clone();
+        right_actions = right_actions.child(
+            micro_ground_icon_btn(
+                format!("flat-pause-btn-{lane_uid}"),
+                "Pause repo",
+                CreoIconName::Pause,
+                false,
+                &theme,
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                cx.stop_propagation();
+                pause_repo(shell, pause_path.clone(), cx);
+            })),
+        );
+    }
+
+    let row_el = div()
+        .w_full()
+        .min_w_0()
+        .px(logical_px(6.0))
+        .py(logical_px(4.0))
+        .rounded(logical_px(tokens::RADIUS_S))
+        .hover(move |s| s.bg(to_rgba(theme.surface_bg_emphasis)))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(logical_px(4.0))
+        .child(left_select)
+        .child(right_actions);
+
+    if !wire_open && !links_open {
+        return row_el.into_any_element();
+    }
+
+    let mut wrapper = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(logical_px(2.0))
+        .child(row_el);
+    if wire_open {
+        wrapper = wrapper.child(render_inline_wire_inbox(
+            shell, &lane_uid, &repo_path, &addr, cx,
+        ));
+    }
+    if links_open {
+        wrapper = wrapper.child(render_inline_local_urls(
+            shell, &lane_uid, &repo_path, &addr, cx,
+        ));
+    }
+    wrapper.into_any_element()
+}
+
+fn render_paused_shelf(
+    shell: &VpShell,
+    paused_repos: &[RepoPaneState],
+    drawer_open: bool,
+    drawer_gen: u64,
+    paused_scroll: &ScrollHandle,
+    reduced_motion: bool,
+    cx: &mut Context<VpShell>,
+) -> Option<AnyElement> {
+    if paused_repos.is_empty() {
+        return None;
+    }
+
+    let theme = cx.creo_theme();
+    let paused_count = paused_repos.len();
+    let chevron = if drawer_open {
+        CreoIconName::ChevronDown
+    } else {
+        CreoIconName::ChevronRight
+    };
+
+    let header_bar = div()
+        .id("lanes-paused-shelf-toggle")
+        .role(Role::Button)
+        .aria_label(SharedString::from(if drawer_open {
+            format!("Collapse paused repositories ({paused_count})")
+        } else {
+            format!("Expand paused repositories ({paused_count})")
+        }))
+        .w_full()
+        .h(logical_px(28.0))
+        .px(logical_px(tokens::SPACING_S))
+        .flex()
+        .items_center()
+        .justify_between()
+        .cursor_pointer()
+        .hover(move |s| s.bg(to_rgba(theme.surface_bg_emphasis)))
+        .on_click(cx.listener(|shell, _ev, _win, cx| {
+            shell
+                .lanes_panel
+                .spatial
+                .borrow_mut()
+                .toggle_paused_drawer();
+            cx.notify();
+        }))
+        .child(
+            div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    div().flex_shrink_0().child(
+                        CreoIcon::new(chevron)
+                            .size(CreoIconSize::Xs)
+                            .color(to_hsla(theme.text_tertiary)),
+                    ),
+                )
+                .child(
+                    div()
+                        .text_size(logical_px(10.5))
+                        .line_height(logical_px(14.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .child("PAUSED"),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(logical_px(10.0))
+                        .line_height(logical_px(12.0))
+                        .font_weight(gpui::FontWeight::NORMAL)
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .child(SharedString::from(paused_count.to_string())),
+                ),
+        );
+
+    let mut shelf = div()
+        .id("lanes-paused-shelf")
+        .w_full()
+        .flex_shrink_0()
+        .border_t_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .bg(to_rgba(theme.surface_bg_subtle))
+        .flex()
+        .flex_col()
+        .child(header_bar);
+
+    if drawer_open {
+        let mut rows = div()
+            .id("lanes-paused-scroll")
+            .w_full()
+            .max_h(logical_px(168.0))
+            .overflow_y_scroll()
+            .track_scroll(paused_scroll)
+            .px(logical_px(tokens::SPACING_XS))
+            .pb(logical_px(tokens::SPACING_XS))
+            .flex()
+            .flex_col()
+            .gap(logical_px(2.0));
+
+        for (idx, repo) in paused_repos.iter().enumerate() {
+            let repo_path = repo.path.clone();
+            let focus_resume_path = repo_path.clone();
+            let bg_resume_path = repo_path.clone();
+            let del_path = repo_path.clone();
+            let confirming_delete =
+                shell.lanes_panel.confirm_delete_repo.as_deref() == Some(repo.path.as_str());
+
+            let row_body = div()
+                .id(SharedString::from(format!(
+                    "paused-repo-resume-{idx}-{}",
+                    repo.path
+                )))
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!(
+                    "Resume and focus {}",
+                    repo.name
+                )))
+                .flex_1()
+                .min_w_0()
+                .py(logical_px(2.0))
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_XS))
+                .cursor_pointer()
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    resume_repo_and_focus(shell, focus_resume_path.clone(), cx);
+                }))
+                .child(
+                    div().flex_shrink_0().child(
+                        PresenceDot::new(
+                            SharedString::from(format!("paused-dot-{idx}-{}", repo.path)),
+                            PresenceState::Offline,
+                        )
+                        .diameter(6.0),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .line_height(logical_px(14.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(to_rgba(theme.text_secondary))
+                        .truncate()
+                        .child(SharedString::from(repo.name.clone())),
+                );
+
+            let paused_row = if confirming_delete {
+                let confirm_path = del_path.clone();
+                let confirm_actions = div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(logical_px(4.0))
+                    .child(
+                        CreoButton::new(
+                            SharedString::from(format!("paused-del-ok-{idx}-{}", repo.path)),
+                            "削除",
+                        )
+                        .variant(CreoButtonVariant::Danger)
+                        .size(CreoButtonSize::S)
+                        .on_click(cx.listener(
+                            move |shell, _ev, _win, cx| {
+                                shell.lanes_panel.confirm_delete_repo = None;
+                                let msg = serde_json::json!({
+                                    "t": "repo:delete",
+                                    "path": confirm_path,
+                                })
+                                .to_string();
+                                shell.send_sidebar_ipc(&msg);
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        CreoButton::new(
+                            SharedString::from(format!("paused-del-cancel-{idx}-{}", repo.path)),
+                            "戻す",
+                        )
+                        .variant(CreoButtonVariant::Ghost)
+                        .size(CreoButtonSize::S)
+                        .on_click(cx.listener(|shell, _ev, _win, cx| {
+                            shell.lanes_panel.confirm_delete_repo = None;
+                            cx.notify();
+                        })),
+                    );
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(logical_px(tokens::SPACING_XS))
+                    .py(logical_px(2.0))
+                    .rounded(logical_px(tokens::RADIUS_XS))
+                    .hover(move |s| s.bg(to_rgba(theme.surface_bg_emphasis)))
+                    .flex()
+                    .flex_col()
+                    .gap(logical_px(3.0))
+                    .child(row_body)
+                    .child(confirm_actions)
+            } else {
+                let bg_resume_btn = micro_ground_icon_btn(
+                    format!("paused-resume-bg-{idx}-{}", repo.path),
+                    format!("Resume {} in background", repo.name),
+                    CreoIconName::Play,
+                    false,
+                    &theme,
+                )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    cx.stop_propagation();
+                    resume_repo_background(shell, bg_resume_path.clone(), cx);
+                }));
+
+                let actions = div()
+                    .flex()
+                    .items_center()
+                    .gap(logical_px(2.0))
+                    .flex_shrink_0()
+                    .child(bg_resume_btn)
+                    .child(
+                        micro_ground_icon_btn(
+                            format!("paused-del-{idx}-{}", repo.path),
+                            format!("Remove {}", repo.name),
+                            CreoIconName::Trash,
+                            false,
+                            &theme,
+                        )
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(
+                            move |shell, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                shell.lanes_panel.confirm_delete_repo = Some(del_path.clone());
+                                cx.notify();
+                            },
+                        )),
+                    );
+
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(logical_px(tokens::SPACING_XS))
+                    .py(logical_px(2.0))
+                    .rounded(logical_px(tokens::RADIUS_XS))
+                    .hover(move |s| s.bg(to_rgba(theme.surface_bg_emphasis)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(logical_px(4.0))
+                    .child(row_body)
+                    .child(actions)
+            };
+
+            rows = rows.child(paused_row);
+        }
+
+        let reveal_rows = div().w_full().child(rows).with_panel_reveal(
+            ("lanes-paused-drawer", drawer_gen),
+            PeekAxis::Vertical,
+            reduced_motion,
+        );
+        shelf = shelf.child(reveal_rows);
+    }
+
+    Some(shelf.into_any_element())
+}
+
 pub(crate) fn render_lanes_panel(
     shell: &VpShell,
     metrics: EditorMetrics,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let theme = cx.creo_theme();
-    let repos: Vec<RepoPaneState> = ordered_repos(&shell.ui.sidebar_state)
-        .into_iter()
-        .cloned()
-        .collect();
-    let repo_order_paths: Vec<String> = repos.iter().map(|r| r.path.clone()).collect();
-    let repo_count = repos.len();
-    let active_addr = shell.ui.sidebar_state.active_lane_address.as_deref();
+    let reduced_motion = cx.creo_reduced_motion();
+    let pins = restore_pin_settings(shell.runtime.midi_pins.borrow().value(), &theme);
+    let first_free_pin = first_free_pin_slot(&pins);
+    let total_repo_count = shell.ui.sidebar_state.processes.len();
+
+    let (
+        auto_select,
+        focus_changed,
+        focus_gen,
+        paused_drawer_open,
+        paused_drawer_gen,
+        paused_scroll,
+        focus_tree_expanded,
+        partition,
+    ) = {
+        let mut spatial = shell.lanes_panel.spatial.borrow_mut();
+        let auto_select = spatial.reconcile(&shell.ui.sidebar_state, Instant::now());
+        let partition = partition_repos_and_lanes(&shell.ui.sidebar_state, &spatial);
+        let focus_path = partition.focus.as_ref().map(|f| f.repo.path.as_str());
+        let focus_changed = spatial.sync_focus_spotlight(focus_path);
+        let focus_tree_expanded =
+            focus_path.is_none_or(|path| !spatial.collapsed_focus_trees.contains(path));
+        (
+            auto_select,
+            focus_changed,
+            spatial.focus_spotlight_gen,
+            spatial.paused_drawer_open,
+            spatial.paused_drawer_gen,
+            spatial.paused_scroll.clone(),
+            focus_tree_expanded,
+            partition,
+        )
+    };
+
+    if focus_changed {
+        shell.lanes_scroll.scroll_to_item(0);
+    }
+
+    if let Some((ready_repo, ready_addr)) = auto_select {
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |shell, cx| {
+                shell.select_lane(ready_repo, ready_addr, cx);
+            });
+        })
+        .detach();
+    }
 
     let mut list_items: Vec<AnyElement> = Vec::new();
 
-    for (repo_idx, repo) in repos.into_iter().enumerate() {
-        let repo_path = repo.path.clone();
-        let next_expanded = !repo.expanded;
-        let is_running = repo.state.as_deref() == Some("running");
-        let is_stopped = repo.state.is_none() || repo.state.as_deref() == Some("stopped");
-        let lanes = shell
-            .ui
-            .sidebar_state
-            .lanes_by_repo
-            .get(&repo.path)
-            .cloned()
-            .unwrap_or_default();
-        let stalled = shell
-            .ui
-            .sidebar_state
-            .lane_sub_state
-            .get(&repo.path)
-            .is_some_and(|s| s == "stalled");
-        let confirming_delete =
-            shell.lanes_panel.confirm_delete_repo.as_deref() == Some(repo.path.as_str());
+    // ① Focus Spotlight Card (Pin Deck 直下の最上段特等席・ツリー表示モード)
+    if let Some(focus) = partition.focus.as_ref() {
+        list_items.push(render_focus_repo_card(
+            shell,
+            focus,
+            FocusCardRenderOpts {
+                focus_gen,
+                tree_expanded: focus_tree_expanded,
+                pins: &pins,
+                first_free_pin,
+                metrics,
+                reduced_motion,
+            },
+            cx,
+        ));
+    }
 
-        let chevron_icon = if repo.expanded {
-            CreoIconName::ChevronDown
-        } else {
-            CreoIconName::ChevronRight
-        };
-
-        let toggle_path = repo.path.clone();
-        let repo_title_btn = div()
-            .id(SharedString::from(format!("repo-hdr-{}", repo.path)))
-            .flex_1()
+    // ② Other Current Flat List (他稼働 Repo の全稼働 Lane をフラットな 1 次元リストで表示)
+    if !partition.other_current_rows.is_empty() {
+        let mut flat_section = div()
+            .id("lanes-other-current-list")
+            .w_full()
             .min_w_0()
             .flex()
-            .items_center()
-            .gap(logical_px(tokens::SPACING_XS))
-            .px(logical_px(tokens::SPACING_XS))
-            .py(logical_px(tokens::SPACING_XS))
-            .rounded(logical_px(tokens::RADIUS_S))
-            .cursor_pointer()
-            .hover(move |s| s.bg(to_rgba(theme.surface_bg_emphasis)))
-            .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                shell.toggle_repo(toggle_path.clone(), next_expanded, cx);
-            }))
-            .child(
-                CreoIcon::new(chevron_icon)
-                    .size(CreoIconSize::Xs)
-                    .color(to_hsla(theme.text_tertiary)),
-            )
-            .child(
-                PresenceDot::new(
-                    SharedString::from(format!("repo-dot-{}", repo.path)),
-                    repo_presence(repo.state.as_deref()),
-                )
-                .diameter(8.0),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(to_rgba(theme.text_primary))
-                    .truncate()
-                    .child(SharedString::from(repo.name.clone())),
-            )
-            .child(
-                CreoPill::new(SharedString::from(if stalled {
-                    "stalled".to_string()
-                } else {
-                    lanes.len().to_string()
-                }))
-                .variant(if stalled {
-                    CreoPillVariant::Warning
-                } else {
-                    CreoPillVariant::Neutral
-                })
-                .size(CreoPillSize::S),
-            );
-
-        // Repo controls: ↑ / ↓ reorder, Start/Restart, Stop, + Sub, Remove
-        let can_up = repo_idx > 0;
-        let can_down = repo_idx + 1 < repo_count;
-        let up_order = repo_order_paths.clone();
-        let up_path = repo.path.clone();
-        let down_order = repo_order_paths.clone();
-        let down_path = repo.path.clone();
-        let restart_path = repo.path.clone();
-        let stop_path = repo.path.clone();
-        let add_sub_path = repo.path.clone();
-        let del_path = repo.path.clone();
-
-        let mut up_btn = micro_icon_btn(
-            format!("repo-up-{}", repo.path),
-            "Move repo up",
-            CreoIconName::ChevronUp,
-            false,
-            !can_up,
-            &theme,
-        );
-        if can_up {
-            up_btn = up_btn.on_click(cx.listener(move |shell, _ev, _win, cx| {
-                if let Some(next_order) = reorder_repo_paths(&up_order, &up_path, -1) {
-                    let msg = serde_json::json!({
-                        "t": "process:reorder",
-                        "order": next_order,
-                    })
-                    .to_string();
-                    shell.send_sidebar_ipc(&msg);
-                    cx.notify();
-                }
-            }));
-        }
-
-        let mut down_btn = micro_icon_btn(
-            format!("repo-down-{}", repo.path),
-            "Move repo down",
-            CreoIconName::ChevronDown,
-            false,
-            !can_down,
-            &theme,
-        );
-        if can_down {
-            down_btn = down_btn.on_click(cx.listener(move |shell, _ev, _win, cx| {
-                if let Some(next_order) = reorder_repo_paths(&down_order, &down_path, 1) {
-                    let msg = serde_json::json!({
-                        "t": "process:reorder",
-                        "order": next_order,
-                    })
-                    .to_string();
-                    shell.send_sidebar_ipc(&msg);
-                    cx.notify();
-                }
-            }));
-        }
-
-        let restart_label = if is_stopped {
-            "Start repo"
-        } else {
-            "Restart repo"
-        };
-        let restart_btn = micro_icon_btn(
-            format!("repo-restart-{}", repo.path),
-            restart_label,
-            CreoIconName::Refresh,
-            false,
-            false,
-            &theme,
-        )
-        .on_click(cx.listener(move |shell, _ev, _win, cx| {
-            let msg = serde_json::json!({
-                "t": "process:restart",
-                "path": restart_path,
-            })
-            .to_string();
-            shell.send_sidebar_ipc(&msg);
-            cx.notify();
-        }));
-
-        let mut actions_row = div()
-            .flex()
-            .items_center()
-            .gap(logical_px(2.0))
-            .flex_shrink_0()
-            .child(up_btn)
-            .child(down_btn)
-            .child(restart_btn);
-
-        if is_running {
-            let stop_btn = micro_icon_btn(
-                format!("repo-stop-{}", repo.path),
-                "Stop repo",
-                CreoIconName::Close,
-                false,
-                false,
-                &theme,
-            )
-            .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                let msg = serde_json::json!({
-                    "t": "process:stop",
-                    "path": stop_path,
-                })
-                .to_string();
-                shell.send_sidebar_ipc(&msg);
-                cx.notify();
-            }));
-            actions_row = actions_row.child(stop_btn);
-        }
-
-        let add_sub_btn = micro_icon_btn(
-            format!("repo-add-sub-{}", repo.path),
-            "Add sub-lane",
-            CreoIconName::Plus,
-            false,
-            is_stopped,
-            &theme,
-        );
-        let add_sub_btn = if is_stopped {
-            add_sub_btn
-        } else {
-            add_sub_btn.on_click(cx.listener(move |shell, _ev, window, cx| {
-                open_add_sub_form(shell, add_sub_path.clone(), window, cx);
-            }))
-        };
-        actions_row = actions_row.child(add_sub_btn);
-
-        if confirming_delete {
-            let confirm_path = del_path.clone();
-            actions_row = actions_row
-                .child(
-                    CreoButton::new(
-                        SharedString::from(format!("repo-del-ok-{repo_idx}-{}", repo.path)),
-                        "削除",
-                    )
-                    .variant(CreoButtonVariant::Danger)
-                    .size(CreoButtonSize::S)
-                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                        shell.lanes_panel.confirm_delete_repo = None;
-                        let msg = serde_json::json!({
-                            "t": "repo:delete",
-                            "path": confirm_path,
-                        })
-                        .to_string();
-                        shell.send_sidebar_ipc(&msg);
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    CreoButton::new(
-                        SharedString::from(format!("repo-del-cancel-{repo_idx}-{}", repo.path)),
-                        "戻す",
-                    )
-                    .variant(CreoButtonVariant::Ghost)
-                    .size(CreoButtonSize::S)
-                    .on_click(cx.listener(|shell, _ev, _win, cx| {
-                        shell.lanes_panel.confirm_delete_repo = None;
-                        cx.notify();
-                    })),
-                );
-        } else {
-            let del_btn = micro_icon_btn(
-                format!("repo-del-{}", repo.path),
-                "Remove repo",
-                CreoIconName::Trash,
-                true,
-                false,
-                &theme,
-            )
-            .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                shell.lanes_panel.confirm_delete_repo = Some(del_path.clone());
-                cx.notify();
-            }));
-            actions_row = actions_row.child(del_btn);
-        }
-
-        let header_row = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(logical_px(2.0))
-            .child(repo_title_btn)
-            .child(actions_row);
-
-        let mut repo_block = div()
-            .w_full()
-            .flex()
             .flex_col()
-            .gap(logical_px(metrics.list_gap))
-            .child(header_row);
-
-        // Inline + Sub creation form (can appear even if lanes list is empty while running)
-        if shell.lanes_panel.add_sub_repo.as_deref() == Some(repo.path.as_str()) {
-            let agent_names: Vec<String> = shell
-                .ui
-                .last_agents_by_repo
-                .get(&repo.path)
-                .filter(|v| !v.is_empty())
-                .map(|list| list.iter().map(|a| a.name.clone()).collect())
-                .unwrap_or_else(|| FALLBACK_AGENTS.iter().map(|s| (*s).to_string()).collect());
-            let mut agent_options = Vec::with_capacity(agent_names.len() + 1);
-            agent_options.push("(既定)".to_string());
-            agent_options.extend(agent_names.iter().cloned());
-            let selected_agent_idx = if shell.lanes_panel.add_sub_agent.is_empty() {
-                0
-            } else {
-                agent_names
-                    .iter()
-                    .position(|a| a == &shell.lanes_panel.add_sub_agent)
-                    .map_or(0, |i| i + 1)
-            };
-            let options_for_cb = agent_names.clone();
-            let pending = shell.lanes_panel.add_sub_pending;
-
-            let mut form_card = CreoSurface::new()
-                .elevation(SurfaceElevation::Card)
-                .padding(SurfacePadding::S)
-                .map_div(|d| {
-                    d.w_full()
-                        .ml(logical_px(tokens::SPACING_S))
-                        .flex()
-                        .flex_col()
-                        .gap(logical_px(tokens::SPACING_XS))
-                })
-                .child(
-                    div()
-                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(to_rgba(theme.text_secondary))
-                        .child("Sub-lane を作成"),
-                )
-                .child(shell.lanes_panel.add_sub_slug.clone())
-                .child(shell.lanes_panel.add_sub_branch.clone())
-                .child(
-                    CreoSelect::new(
-                        SharedString::from(format!("add-sub-agent-{}", repo.path)),
-                        agent_options,
-                        selected_agent_idx,
-                    )
-                    .label("Agent")
-                    .disabled(pending)
-                    .on_select(cx.listener(
-                        move |shell, idx: &usize, _win, cx| {
-                            shell.lanes_panel.add_sub_agent = if *idx == 0 {
-                                String::new()
-                            } else {
-                                options_for_cb
-                                    .get(idx.saturating_sub(1))
-                                    .cloned()
-                                    .unwrap_or_default()
-                            };
-                            cx.notify();
-                        },
-                    )),
-                );
-
-            if let Some(err) = shell.lanes_panel.add_sub_error.as_deref() {
-                form_card = form_card.child(
-                    CreoPill::new(SharedString::from(err.to_string()))
-                        .variant(CreoPillVariant::Error)
-                        .size(CreoPillSize::S),
-                );
-            }
-
-            form_card = form_card.child(
+            .gap(logical_px(2.0))
+            .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(logical_px(tokens::SPACING_XS))
-                    .child(
-                        CreoButton::new(
-                            SharedString::from(format!("add-sub-cancel-{}", repo.path)),
-                            "キャンセル",
-                        )
-                        .variant(CreoButtonVariant::Ghost)
-                        .size(CreoButtonSize::S)
-                        .disabled(pending)
-                        .on_click(cx.listener(|shell, _ev, _win, cx| {
-                            shell.lanes_panel.add_sub_repo = None;
-                            shell.lanes_panel.add_sub_error = None;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        CreoButton::new(
-                            SharedString::from(format!("add-sub-submit-{}", repo.path)),
-                            if pending { "作成中…" } else { "作成" },
-                        )
-                        .variant(CreoButtonVariant::Primary)
-                        .size(CreoButtonSize::S)
-                        .disabled(pending)
-                        .on_click(cx.listener(|shell, _ev, window, cx| {
-                            submit_add_sub(shell, window, cx);
-                        })),
-                    ),
+                    .w_full()
+                    .min_w_0()
+                    .px(logical_px(6.0))
+                    .pt(logical_px(2.0))
+                    .text_size(logical_px(10.0))
+                    .line_height(logical_px(13.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(to_rgba(theme.text_tertiary))
+                    .truncate()
+                    .child("CURRENT"),
             );
-            repo_block = repo_block.child(form_card);
+
+        for (row_idx, row) in partition.other_current_rows.iter().enumerate() {
+            flat_section = flat_section.child(render_flat_current_row(
+                shell,
+                row_idx,
+                row,
+                &pins,
+                first_free_pin,
+                metrics,
+                cx,
+            ));
         }
-
-        if repo.expanded {
-            if lanes.is_empty() {
-                let empty_hint = if is_stopped {
-                    "停止中 — 更新ボタンで起動"
-                } else if stalled {
-                    "lane 接続が停滞中"
-                } else {
-                    "Lane 待機中…"
-                };
-                repo_block = repo_block.child(
-                    div()
-                        .pl(logical_px(tokens::SPACING_L))
-                        .py(logical_px(tokens::SPACING_XS))
-                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                        .text_color(to_rgba(theme.text_tertiary))
-                        .child(empty_hint),
-                );
-            } else {
-                let mut sorted_lanes = lanes;
-                sorted_lanes.sort_by_key(|l| (is_sub_lane(l), l.address.name.clone()));
-
-                for (lane_idx, lane) in sorted_lanes.into_iter().enumerate() {
-                    let addr = lane.address.key();
-                    let lane_uid = format!("{repo_idx}-{lane_idx}-{addr}");
-                    let lane_scope_key = (repo_path.clone(), addr.clone());
-                    let is_active = active_addr == Some(addr.as_str());
-                    let is_sub = is_sub_lane(&lane);
-                    let awaiting = shell
-                        .ui
-                        .sidebar_state
-                        .awaiting_input
-                        .get(&addr)
-                        .copied()
-                        .unwrap_or(false);
-                    let canvas_unread = shell
-                        .ui
-                        .sidebar_state
-                        .canvas_unread
-                        .get(&addr)
-                        .copied()
-                        .unwrap_or(0);
-                    let wire_unread = shell.ui.wire_unread_counts.get(&addr).copied().unwrap_or(0);
-                    let is_origin = shell
-                        .ui
-                        .sidebar_state
-                        .origin_by_repo
-                        .get(&repo.path)
-                        .is_some_and(|o| o == &lane.address.name);
-                    let now_line = lane_now_text(&shell.ui.sidebar_state, &lane);
-                    let wire_open =
-                        shell.lanes_panel.open_wire_lane.as_ref() == Some(&lane_scope_key);
-                    let links_open =
-                        shell.lanes_panel.open_links_lane.as_ref() == Some(&lane_scope_key);
-                    let confirming_lane_del =
-                        shell.lanes_panel.confirm_delete_lane.as_ref() == Some(&lane_scope_key);
-
-                    let row_bg = if is_active {
-                        to_rgba(theme.brand_primary_subtle)
-                    } else {
-                        to_rgba(theme.surface_surface).alpha(0.0)
-                    };
-                    let row_border = if is_active {
-                        to_rgba(theme.brand_primary)
-                    } else {
-                        to_rgba(theme.surface_border).alpha(0.0)
-                    };
-                    let name_color = if is_active {
-                        readable_brand_text(&theme, theme.brand_primary_subtle)
-                    } else {
-                        to_rgba(theme.text_primary)
-                    };
-
-                    let title_label = if is_origin {
-                        format!("★ {}", lane.address.name)
-                    } else {
-                        lane.address.name.clone()
-                    };
-
-                    let mut status_badges = div()
-                        .flex()
-                        .items_center()
-                        .gap(logical_px(tokens::LAYOUT_GAP_TIGHT));
-                    if let Some(flow) = lane.flow_state.as_deref().filter(|s| !s.is_empty()) {
-                        let variant = match flow {
-                            "awaiting_user" | "blocked" => CreoPillVariant::Warning,
-                            "ready" | "complete" => CreoPillVariant::Success,
-                            "working" | "in_progress" => CreoPillVariant::Info,
-                            _ => CreoPillVariant::Neutral,
-                        };
-                        status_badges = status_badges.child(
-                            CreoPill::new(SharedString::from(flow.to_string()))
-                                .variant(variant)
-                                .size(CreoPillSize::S),
-                        );
-                    }
-                    if canvas_unread > 0 {
-                        status_badges = status_badges.child(
-                            CreoPill::new(SharedString::from(format!("B{canvas_unread}")))
-                                .variant(CreoPillVariant::Info)
-                                .size(CreoPillSize::S),
-                        );
-                    }
-
-                    let click_repo = repo_path.clone();
-                    let click_addr = addr.clone();
-
-                    let mut left_select = div()
-                        .id(SharedString::from(format!("lane-row-{lane_uid}")))
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(logical_px(2.0))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                            shell.select_lane(click_repo.clone(), click_addr.clone(), cx);
-                        }))
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .gap(logical_px(tokens::SPACING_XS))
-                                .child(
-                                    PresenceDot::new(
-                                        SharedString::from(format!("lane-dot-{lane_uid}")),
-                                        lane_presence(&lane, awaiting),
-                                    )
-                                    .diameter(8.0),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                                        .font_weight(if is_active {
-                                            gpui::FontWeight::SEMIBOLD
-                                        } else {
-                                            gpui::FontWeight::NORMAL
-                                        })
-                                        .text_color(name_color)
-                                        .truncate()
-                                        .child(SharedString::from(title_label)),
-                                )
-                                .child(status_badges),
-                        );
-
-                    if metrics.show_now_line
-                        && let Some(now) = now_line
-                    {
-                        left_select = left_select.child(
-                            div()
-                                .pl(logical_px(tokens::SPACING_M))
-                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                                .text_color(to_rgba(theme.text_secondary))
-                                .truncate()
-                                .child(SharedString::from(now)),
-                        );
-                    }
-
-                    if metrics.show_branch_meta {
-                        let branch_str = lane
-                            .sub_status
-                            .as_ref()
-                            .and_then(|s| s.branch.as_deref())
-                            .or(lane.branch.as_deref());
-                        let mut git_parts: Vec<String> = Vec::new();
-                        if let Some(b) = branch_str.filter(|b| !b.is_empty()) {
-                            git_parts.push(b.to_string());
-                        }
-                        if let Some(sub) = lane.sub_status.as_ref() {
-                            if sub.ahead > 0 {
-                                git_parts.push(format!("↑{}", sub.ahead));
-                            }
-                            if sub.behind > 0 {
-                                git_parts.push(format!("↓{}", sub.behind));
-                            }
-                            if sub.dirty_count > 0 {
-                                git_parts.push(format!("dirty {}", sub.dirty_count));
-                            }
-                        }
-                        if !git_parts.is_empty() {
-                            left_select = left_select.child(
-                                div()
-                                    .pl(logical_px(tokens::SPACING_M))
-                                    .flex()
-                                    .items_center()
-                                    .gap(logical_px(tokens::LAYOUT_GAP_TIGHT))
-                                    .child(
-                                        CreoIcon::new(CreoIconName::GitBranch)
-                                            .size(CreoIconSize::Xs)
-                                            .color(to_hsla(theme.text_tertiary)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(logical_px(10.0))
-                                            .text_color(to_rgba(theme.text_tertiary))
-                                            .truncate()
-                                            .child(SharedString::from(git_parts.join(" · "))),
-                                    ),
-                            );
-                        }
-                    }
-
-                    // Lane action buttons (Wire inbox, LocalUrls, Restart, Delete sub)
-                    let wire_repo = repo_path.clone();
-                    let wire_addr = addr.clone();
-                    let wire_btn: AnyElement = if wire_unread > 0 {
-                        div()
-                            .id(SharedString::from(format!("lane-wire-btn-{lane_uid}")))
-                            .role(Role::Button)
-                            .aria_label(SharedString::from(format!(
-                                "Open wire inbox ({wire_unread} unread)"
-                            )))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                                toggle_wire_inbox(shell, wire_repo.clone(), wire_addr.clone(), cx);
-                            }))
-                            .child(
-                                CreoPill::new(SharedString::from(format!("W{wire_unread}")))
-                                    .variant(CreoPillVariant::Brand)
-                                    .size(CreoPillSize::S),
-                            )
-                            .into_any_element()
-                    } else {
-                        micro_icon_btn(
-                            format!("lane-wire-btn-{lane_uid}"),
-                            "Open wire inbox",
-                            CreoIconName::Chat,
-                            false,
-                            false,
-                            &theme,
-                        )
-                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                            toggle_wire_inbox(shell, wire_repo.clone(), wire_addr.clone(), cx);
-                        }))
-                        .into_any_element()
-                    };
-
-                    let links_repo = repo_path.clone();
-                    let links_addr = addr.clone();
-                    let links_btn = micro_icon_btn(
-                        format!("lane-links-btn-{lane_uid}"),
-                        "Toggle local URLs",
-                        CreoIconName::ExternalLink,
-                        false,
-                        false,
-                        &theme,
-                    )
-                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                        toggle_local_urls(shell, links_repo.clone(), links_addr.clone(), cx);
-                    }));
-
-                    let restart_lane_repo = repo_path.clone();
-                    let restart_lane_addr = addr.clone();
-                    let restart_lane_btn = micro_icon_btn(
-                        format!("lane-restart-btn-{lane_uid}"),
-                        "Restart lane",
-                        CreoIconName::Refresh,
-                        false,
-                        false,
-                        &theme,
-                    )
-                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                        let msg = serde_json::json!({
-                            "t": "lane:restart",
-                            "path": restart_lane_repo,
-                            "address": restart_lane_addr,
-                        })
-                        .to_string();
-                        shell.send_sidebar_ipc(&msg);
-                        cx.notify();
-                    }));
-
-                    let mut lane_actions = div()
-                        .flex()
-                        .items_center()
-                        .gap(logical_px(2.0))
-                        .flex_shrink_0()
-                        .child(wire_btn)
-                        .child(links_btn)
-                        .child(restart_lane_btn);
-
-                    if is_sub {
-                        if confirming_lane_del {
-                            let del_repo = repo_path.clone();
-                            let del_addr = addr.clone();
-                            lane_actions = lane_actions
-                                .child(
-                                    CreoButton::new(
-                                        SharedString::from(format!("lane-del-ok-{lane_uid}")),
-                                        "削除",
-                                    )
-                                    .variant(CreoButtonVariant::Danger)
-                                    .size(CreoButtonSize::S)
-                                    .on_click(cx.listener(
-                                        move |shell, _ev, _win, cx| {
-                                            shell.lanes_panel.confirm_delete_lane = None;
-                                            let msg = serde_json::json!({
-                                                "t": "lane:delete",
-                                                "path": del_repo,
-                                                "address": del_addr,
-                                            })
-                                            .to_string();
-                                            shell.send_sidebar_ipc(&msg);
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    CreoButton::new(
-                                        SharedString::from(format!("lane-del-cancel-{lane_uid}")),
-                                        "戻す",
-                                    )
-                                    .variant(CreoButtonVariant::Ghost)
-                                    .size(CreoButtonSize::S)
-                                    .on_click(cx.listener(
-                                        |shell, _ev, _win, cx| {
-                                            shell.lanes_panel.confirm_delete_lane = None;
-                                            cx.notify();
-                                        },
-                                    )),
-                                );
-                        } else {
-                            let del_key = lane_scope_key.clone();
-                            lane_actions = lane_actions.child(
-                                micro_icon_btn(
-                                    format!("lane-del-btn-{lane_uid}"),
-                                    "Delete sub-lane",
-                                    CreoIconName::Trash,
-                                    true,
-                                    false,
-                                    &theme,
-                                )
-                                .on_click(cx.listener(
-                                    move |shell, _ev, _win, cx| {
-                                        shell.lanes_panel.confirm_delete_lane =
-                                            Some(del_key.clone());
-                                        cx.notify();
-                                    },
-                                )),
-                            );
-                        }
-                    }
-
-                    let lane_row = div()
-                        .w_full()
-                        .pl(logical_px(tokens::SPACING_M))
-                        .pr(logical_px(metrics.card_padding))
-                        .py(logical_px((metrics.card_padding * 0.5).max(2.0)))
-                        .rounded(logical_px(tokens::RADIUS_S))
-                        .bg(row_bg)
-                        .border_1()
-                        .border_color(row_border)
-                        .hover(move |s| {
-                            if is_active {
-                                s
-                            } else {
-                                s.bg(to_rgba(theme.surface_bg_emphasis))
-                            }
-                        })
-                        .flex()
-                        .items_start()
-                        .justify_between()
-                        .gap(logical_px(tokens::SPACING_XS))
-                        .child(left_select)
-                        .child(lane_actions);
-
-                    repo_block = repo_block.child(lane_row);
-
-                    if wire_open {
-                        repo_block = repo_block.child(render_inline_wire_inbox(
-                            shell, &lane_uid, &repo_path, &addr, cx,
-                        ));
-                    }
-                    if links_open {
-                        repo_block = repo_block.child(render_inline_local_urls(
-                            shell, &lane_uid, &repo_path, &addr, cx,
-                        ));
-                    }
-                }
-            }
-        }
-
-        list_items.push(repo_block.into_any_element());
+        list_items.push(flat_section.into_any_element());
     }
 
     let header = div()
         .w_full()
+        .flex_shrink_0()
         .px(logical_px(tokens::SPACING_M))
         .py(logical_px(tokens::SPACING_S))
         .border_b_1()
@@ -1622,7 +4271,7 @@ pub(crate) fn render_lanes_panel(
                         .child("Lanes"),
                 )
                 .child(
-                    CreoPill::new(SharedString::from(format!("{repo_count}")))
+                    CreoPill::new(SharedString::from(format!("{total_repo_count}")))
                         .variant(CreoPillVariant::Neutral)
                         .size(CreoPillSize::S),
                 ),
@@ -1637,20 +4286,49 @@ pub(crate) fn render_lanes_panel(
                 })),
         );
 
+    let pin_deck = render_pin_deck(shell, &pins, cx);
+
+    let empty_text = if total_repo_count == 0 {
+        "登録済み Repo がありません（+ Repo でフォルダを追加）"
+    } else {
+        "稼働中の Repo はありません（下の PAUSED からワンクリックで再開）"
+    };
+
     let scroll_list = CreoScrollList::new("lanes-scroll-list")
         .gap(CreoListGap::S)
         .padding(SurfacePadding::S)
         .aria_label("Repositories and Lanes")
         .track_scroll(&shell.lanes_scroll)
-        .empty_text("登録済み Repo がありません（+ Repo でフォルダを追加）")
+        .empty_text(empty_text)
         .children(list_items);
+
+    let scroll_region = div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(scroll_list);
+
+    // ③ Bottom-docked PAUSED Shelf (0 件のときは非表示で高さ 0px)
+    let paused_shelf = render_paused_shelf(
+        shell,
+        &partition.paused_repos,
+        paused_drawer_open,
+        paused_drawer_gen,
+        &paused_scroll,
+        reduced_motion,
+        cx,
+    );
 
     div()
         .size_full()
         .flex()
         .flex_col()
         .child(header)
-        .child(scroll_list)
+        .child(pin_deck)
+        .child(scroll_region)
+        .children(paused_shelf)
         .into_any_element()
 }
 
@@ -1689,7 +4367,7 @@ fn render_inline_wire_inbox(
         .padding(SurfacePadding::S)
         .map_div(|d| {
             d.w_full()
-                .ml(logical_px(tokens::SPACING_M))
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(logical_px(tokens::SPACING_XS))
@@ -1954,7 +4632,7 @@ fn render_inline_local_urls(
         .padding(SurfacePadding::S)
         .map_div(|d| {
             d.w_full()
-                .ml(logical_px(tokens::SPACING_M))
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(logical_px(tokens::SPACING_XS))
@@ -2258,5 +4936,1022 @@ mod tests {
         assert_eq!(lane_presence(&lane, false), PresenceState::Reconnecting);
         assert_eq!(lane_presence(&lane, true), PresenceState::Grace);
         assert!(!is_sub_lane(&lane));
+    }
+
+    #[test]
+    fn pin_display_parts_and_label_separate_lane_figure_and_repo_ground() {
+        let mut state = SidebarState::default();
+        state
+            .processes
+            .push(RepoPaneState::new("/repos/vp", "vantage-point"));
+        let root_lane: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+            "state": "running"
+        }))
+        .unwrap();
+        let sub_lane: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "gpui-font", "key": "vp/lane/gpui-font"},
+            "state": "running"
+        }))
+        .unwrap();
+        let unnamed_repo_root: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "fallback-repo", "name": "main", "key": "fallback-repo/lane/main"},
+            "state": "running"
+        }))
+        .unwrap();
+        state
+            .lanes_by_repo
+            .insert("/repos/vp".into(), vec![root_lane, sub_lane]);
+        state
+            .lanes_by_repo
+            .insert("/repos/unnamed".into(), vec![unnamed_repo_root]);
+
+        // Root lane with matching process -> ("lead", Some("vantage-point"))
+        let root_target = PinLaneTarget {
+            path: "/repos/vp".into(),
+            address: "vp/lane/lead".into(),
+        };
+        assert_eq!(
+            pin_display_parts(&state, &root_target),
+            ("lead".into(), Some("vantage-point".into()))
+        );
+        assert_eq!(
+            pin_display_label(&state, &root_target),
+            "lead (vantage-point)"
+        );
+
+        // Root lane without matching process -> ("main", Some("fallback-repo"))
+        let unnamed_target = PinLaneTarget {
+            path: "/repos/unnamed".into(),
+            address: "fallback-repo/lane/main".into(),
+        };
+        assert_eq!(
+            pin_display_parts(&state, &unnamed_target),
+            ("main".into(), Some("fallback-repo".into()))
+        );
+        assert_eq!(
+            pin_display_label(&state, &unnamed_target),
+            "main (fallback-repo)"
+        );
+
+        // Sub-lane -> ("gpui-font", Some("vantage-point"))
+        let sub_target = PinLaneTarget {
+            path: "/repos/vp".into(),
+            address: "vp/lane/gpui-font".into(),
+        };
+        assert_eq!(
+            pin_display_parts(&state, &sub_target),
+            ("gpui-font".into(), Some("vantage-point".into()))
+        );
+        assert_eq!(
+            pin_display_label(&state, &sub_target),
+            "gpui-font (vantage-point)"
+        );
+
+        // Offline sub-lane -> ("old-sub", Some("gone"))
+        let offline_sub = PinLaneTarget {
+            path: "/repos/gone".into(),
+            address: "gone/lane/old-sub".into(),
+        };
+        assert_eq!(
+            pin_display_parts(&state, &offline_sub),
+            ("old-sub".into(), Some("gone".into()))
+        );
+        assert_eq!(pin_display_label(&state, &offline_sub), "old-sub (gone)");
+
+        // Offline root lane -> ("lead", Some("gone"))
+        let offline_root = PinLaneTarget {
+            path: "/repos/gone".into(),
+            address: "gone/lane/lead".into(),
+        };
+        assert_eq!(
+            pin_display_parts(&state, &offline_root),
+            ("lead".into(), Some("gone".into()))
+        );
+        assert_eq!(pin_display_label(&state, &offline_root), "lead (gone)");
+
+        // Malformed single-segment address -> no duplicate repo ground
+        let malformed = PinLaneTarget {
+            path: "/repos/none".into(),
+            address: "orphan".into(),
+        };
+        assert_eq!(
+            pin_display_parts(&state, &malformed),
+            ("orphan".into(), None)
+        );
+        assert_eq!(pin_display_label(&state, &malformed), "orphan");
+
+        // Empty address -> fallback to ROOT_LANE_NAME ("lead")
+        let empty = PinLaneTarget {
+            path: "/repos/none".into(),
+            address: "".into(),
+        };
+        assert_eq!(
+            pin_display_parts(&state, &empty),
+            (vp_paths::ROOT_LANE_NAME.into(), None)
+        );
+    }
+
+    #[test]
+    fn inspect_pin_deck_slot_classifies_empty_offline_active_needs_you_working_and_idle() {
+        let mut state = SidebarState::default();
+        state.processes.push(RepoPaneState {
+            path: "/repos/vp".into(),
+            name: "vp".into(),
+            expanded: true,
+            state: Some("running".into()),
+        });
+        let make_lane = |name: &str, flow_state: Option<&str>, phase: Option<&str>| -> LaneInfo {
+            let sessions = phase.map(|p| {
+                serde_json::json!({
+                    "root": 1,
+                    "focused": 1,
+                    "sessions": [
+                        {"key": 1, "agent": "claude", "mode": "gui", "progress": {"phase": p, "now": null, "error": false}}
+                    ]
+                })
+            });
+            serde_json::from_value(serde_json::json!({
+                "address": {"repo": "vp", "name": name, "key": format!("vp/lane/{name}")},
+                "state": "running",
+                "flow_state": flow_state,
+                "sessions": sessions,
+            }))
+            .unwrap()
+        };
+        state.lanes_by_repo.insert(
+            "/repos/vp".into(),
+            vec![
+                make_lane("idle", None, Some("waiting")),
+                make_lane("working-session", None, Some("working")),
+                make_lane("working-flow", Some("in_progress"), None),
+                make_lane("needs-flow", Some("awaiting_user"), Some("working")),
+                make_lane("needs-blocked", Some("blocked"), None),
+                make_lane("needs-awaiting", None, None),
+                make_lane("needs-wire", None, None),
+            ],
+        );
+        state
+            .awaiting_input
+            .insert("vp/lane/needs-awaiting".into(), true);
+        let wire_unread = HashMap::from([("vp/lane/needs-wire".to_string(), 2usize)]);
+
+        let target = |name: &str| PinLaneTarget {
+            path: "/repos/vp".into(),
+            address: format!("vp/lane/{name}"),
+        };
+
+        // Empty
+        assert_eq!(
+            pin_deck_slot_status(&state, &wire_unread, None),
+            PinDeckSlotStatus::Empty
+        );
+
+        // Offline
+        let offline = target("missing");
+        assert_eq!(
+            pin_deck_slot_status(&state, &wire_unread, Some(&offline)),
+            PinDeckSlotStatus::Offline
+        );
+
+        // Idle
+        let idle = target("idle");
+        let idle_slot = inspect_pin_deck_slot(&state, &wire_unread, Some(&idle));
+        assert_eq!(idle_slot.status, PinDeckSlotStatus::Idle);
+        assert!(!idle_slot.is_active && !idle_slot.needs_you && !idle_slot.working);
+
+        // Working via session progress
+        let work_s = target("working-session");
+        let work_s_slot = inspect_pin_deck_slot(&state, &wire_unread, Some(&work_s));
+        assert_eq!(work_s_slot.status, PinDeckSlotStatus::Working);
+        assert!(work_s_slot.working && !work_s_slot.needs_you);
+
+        // Working via flow_state
+        let work_f = target("working-flow");
+        assert_eq!(
+            pin_deck_slot_status(&state, &wire_unread, Some(&work_f)),
+            PinDeckSlotStatus::Working
+        );
+
+        // NeedsYou via flow_state (even while working -> needs_you takes precedence)
+        let needs_f = target("needs-flow");
+        let needs_f_slot = inspect_pin_deck_slot(&state, &wire_unread, Some(&needs_f));
+        assert_eq!(needs_f_slot.status, PinDeckSlotStatus::NeedsYou);
+        assert!(needs_f_slot.needs_you && needs_f_slot.working);
+
+        // NeedsYou via blocked, awaiting_input, wire_unread
+        assert_eq!(
+            pin_deck_slot_status(&state, &wire_unread, Some(&target("needs-blocked"))),
+            PinDeckSlotStatus::NeedsYou
+        );
+        assert_eq!(
+            pin_deck_slot_status(&state, &wire_unread, Some(&target("needs-awaiting"))),
+            PinDeckSlotStatus::NeedsYou
+        );
+        assert_eq!(
+            pin_deck_slot_status(&state, &wire_unread, Some(&target("needs-wire"))),
+            PinDeckSlotStatus::NeedsYou
+        );
+
+        // Active (also preserves needs_you / working flags independently for dot rendering)
+        state.active_lane_address = Some("vp/lane/working-session".into());
+        let active_working = inspect_pin_deck_slot(&state, &wire_unread, Some(&work_s));
+        assert_eq!(active_working.status, PinDeckSlotStatus::Active);
+        assert!(active_working.is_active && active_working.working);
+
+        // `devices_active == true` masks `is_active`
+        state.devices_active = true;
+        let masked = inspect_pin_deck_slot(&state, &wire_unread, Some(&work_s));
+        assert!(!masked.is_active);
+        assert_eq!(masked.status, PinDeckSlotStatus::Working);
+        state.devices_active = false;
+
+        // Multi-session: root working while focused is waiting still reports Working
+        let multi_session_lane: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "multi", "key": "vp/lane/multi"},
+            "state": "running",
+            "sessions": {
+                "root": 1,
+                "focused": 2,
+                "sessions": [
+                    {"key": 1, "agent": "claude", "mode": "gui", "progress": {"phase": "working", "now": null, "error": false}},
+                    {"key": 2, "agent": "shell", "mode": "tui", "progress": {"phase": "waiting", "now": null, "error": false}}
+                ]
+            }
+        }))
+        .unwrap();
+        state
+            .lanes_by_repo
+            .get_mut("/repos/vp")
+            .unwrap()
+            .push(multi_session_lane);
+        assert_eq!(
+            pin_deck_slot_status(&state, &wire_unread, Some(&target("multi"))),
+            PinDeckSlotStatus::Working
+        );
+
+        // Stopped repo in `processes` is classified as Offline consistently with MIDI feedback
+        state.processes.push(RepoPaneState {
+            path: "/repos/stopped".into(),
+            name: "stopped".into(),
+            expanded: false,
+            state: Some("stopped".into()),
+        });
+        state.lanes_by_repo.insert(
+            "/repos/stopped".into(),
+            vec![make_lane("stopped-lead", None, Some("working"))],
+        );
+        let stopped_target = PinLaneTarget {
+            path: "/repos/stopped".into(),
+            address: "vp/lane/stopped-lead".into(),
+        };
+        assert_eq!(
+            pin_deck_slot_status(&state, &wire_unread, Some(&stopped_target)),
+            PinDeckSlotStatus::Offline
+        );
+    }
+
+    fn test_lane(repo: &str, name: &str) -> LaneInfo {
+        serde_json::from_value(serde_json::json!({
+            "address": {"repo": repo, "name": name, "key": format!("{repo}/lane/{name}")},
+            "state": "running"
+        }))
+        .unwrap()
+    }
+
+    fn test_repo(path: &str, name: &str, state: Option<&str>) -> RepoPaneState {
+        RepoPaneState {
+            path: path.into(),
+            name: name.into(),
+            expanded: true,
+            state: state.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn partition_repos_and_lanes_splits_focus_tree_flat_current_and_paused() {
+        let mut state = SidebarState::default();
+        state
+            .processes
+            .push(test_repo("/repos/alpha", "alpha", Some("running")));
+        state
+            .processes
+            .push(test_repo("/repos/beta", "beta", Some("running")));
+        state
+            .processes
+            .push(test_repo("/repos/gamma", "gamma", Some("starting")));
+        state
+            .processes
+            .push(test_repo("/repos/dormant", "dormant", Some("stopped")));
+        state
+            .processes
+            .push(test_repo("/repos/idle-none", "idle-none", None));
+
+        state.lanes_by_repo.insert(
+            "/repos/alpha".into(),
+            vec![test_lane("alpha", "lead"), test_lane("alpha", "feat-a")],
+        );
+        state.lanes_by_repo.insert(
+            "/repos/beta".into(),
+            vec![
+                test_lane("beta", "sub-2"),
+                test_lane("beta", "lead"),
+                test_lane("beta", "sub-1"),
+            ],
+        );
+        // gamma is starting with no lanes yet
+        state.active_lane_address = Some("beta/lane/sub-1".into());
+
+        let spatial = LanesSpatialState::new();
+        let part = partition_repos_and_lanes(&state, &spatial);
+
+        // ① Focus spotlight selects beta (owns active lane) as tree: lead root + sorted sub-lanes
+        let focus = part.focus.expect("focus repo must be selected");
+        assert_eq!(focus.repo.path, "/repos/beta");
+        assert_eq!(
+            focus.root_lane.as_ref().map(|l| l.address.name.as_str()),
+            Some("lead")
+        );
+        let sub_names: Vec<&str> = focus
+            .sub_lanes
+            .iter()
+            .map(|l| l.address.name.as_str())
+            .collect();
+        assert_eq!(sub_names, vec!["sub-1", "sub-2"]);
+
+        // ② Other current repos flattened into 1D rows (alpha lead, alpha feat-a, gamma starting placeholder)
+        assert_eq!(part.other_current_rows.len(), 3);
+        assert_eq!(part.other_current_rows[0].repo.name, "alpha");
+        assert_eq!(
+            part.other_current_rows[0]
+                .lane
+                .as_ref()
+                .map(|l| l.address.name.as_str()),
+            Some("lead")
+        );
+        assert_eq!(part.other_current_rows[1].repo.name, "alpha");
+        assert_eq!(
+            part.other_current_rows[1]
+                .lane
+                .as_ref()
+                .map(|l| l.address.name.as_str()),
+            Some("feat-a")
+        );
+        assert_eq!(part.other_current_rows[2].repo.name, "gamma");
+        assert!(part.other_current_rows[2].lane.is_none());
+
+        // ③ Paused repos separated cleanly
+        let paused_names: Vec<&str> = part.paused_repos.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(paused_names, vec!["dormant", "idle-none"]);
+    }
+
+    #[test]
+    fn optimistic_resuming_and_pausing_move_immediately_and_reconcile_on_daemon_or_timeout() {
+        let mut state = SidebarState::default();
+        state
+            .processes
+            .push(test_repo("/repos/a", "a", Some("running")));
+        state
+            .processes
+            .push(test_repo("/repos/b", "b", Some("stopped")));
+        state
+            .lanes_by_repo
+            .insert("/repos/a".into(), vec![test_lane("a", "lead")]);
+
+        let t0 = Instant::now();
+        let mut spatial = LanesSpatialState::new();
+        // Initial projection establishes focus = /repos/a without incrementing spotlight gen
+        let init_part = partition_repos_and_lanes(&state, &spatial);
+        assert!(
+            !spatial.sync_focus_spotlight(init_part.focus.as_ref().map(|f| f.repo.path.as_str()))
+        );
+        assert_eq!(spatial.focus_spotlight_gen, 0);
+
+        // 0ms optimistic resume + focus on stopped repo /repos/b
+        assert!(spatial.mark_resuming("/repos/b", true, t0));
+        assert_eq!(spatial.focus_spotlight_gen, 1);
+
+        let part = partition_repos_and_lanes(&state, &spatial);
+        assert_eq!(
+            part.focus.as_ref().map(|f| f.repo.path.as_str()),
+            Some("/repos/b")
+        );
+        assert!(part.focus.as_ref().unwrap().is_resuming);
+        assert!(part.paused_repos.is_empty());
+        assert_eq!(part.other_current_rows.len(), 1);
+        assert_eq!(part.other_current_rows[0].repo.path, "/repos/a");
+
+        // 0ms optimistic pause on running repo /repos/a
+        spatial.mark_pausing("/repos/a", t0);
+        let part_paused = partition_repos_and_lanes(&state, &spatial);
+        assert!(part_paused.other_current_rows.is_empty());
+        assert_eq!(part_paused.paused_repos.len(), 1);
+        assert_eq!(part_paused.paused_repos[0].path, "/repos/a");
+
+        // Daemon catches up: /repos/b becomes running with its lead lane, /repos/a becomes stopped
+        state.processes[0].state = Some("stopped".into());
+        state.processes[1].state = Some("running".into());
+        state
+            .lanes_by_repo
+            .insert("/repos/b".into(), vec![test_lane("b", "lead")]);
+        let auto_select = spatial.reconcile(&state, t0 + Duration::from_secs(1));
+        assert_eq!(auto_select, Some(("/repos/b".into(), "b/lane/lead".into())));
+        assert!(spatial.optimistic_resuming.is_empty());
+        assert!(spatial.optimistic_pausing.is_empty());
+        assert!(
+            spatial
+                .pending_focus_repo_on_ready
+                .as_ref()
+                .is_some_and(|p| p.repo_path == "/repos/b" && p.select_dispatched)
+        );
+        // Once async `select_lane` updates `active_lane_address`, pending focus clears cleanly
+        state.active_lane_address = Some("b/lane/lead".into());
+        assert_eq!(spatial.reconcile(&state, t0 + Duration::from_secs(1)), None);
+        assert!(spatial.pending_focus_repo_on_ready.is_none());
+
+        // Timeout fallback (8s): stalled optimistic flags auto-clear
+        spatial.mark_resuming("/repos/a", true, t0);
+        spatial.mark_pausing("/repos/b", t0);
+        let after_timeout = spatial.reconcile(&state, t0 + OPTIMISTIC_TRANSITION_TIMEOUT);
+        assert_eq!(after_timeout, None);
+        assert!(spatial.optimistic_resuming.is_empty());
+        assert!(spatial.optimistic_pausing.is_empty());
+        assert!(spatial.pending_focus_repo_on_ready.is_none());
+    }
+
+    #[test]
+    fn pending_focus_prevents_same_frame_snapback_and_double_spotlight_increment() {
+        let mut state = SidebarState::default();
+        state
+            .processes
+            .push(test_repo("/repos/a", "a", Some("running")));
+        state
+            .processes
+            .push(test_repo("/repos/b", "b", Some("stopped")));
+        state
+            .lanes_by_repo
+            .insert("/repos/a".into(), vec![test_lane("a", "lead")]);
+        state.active_lane_address = Some("a/lane/lead".into());
+
+        let t0 = Instant::now();
+        let mut spatial = LanesSpatialState::new();
+        let init = partition_repos_and_lanes(&state, &spatial);
+        assert!(!spatial.sync_focus_spotlight(init.focus.as_ref().map(|f| f.repo.path.as_str())));
+        assert_eq!(spatial.focus_spotlight_gen, 0);
+
+        // User resumes paused /repos/b while /repos/a stays running & active
+        assert!(spatial.mark_resuming("/repos/b", true, t0));
+        assert_eq!(spatial.focus_spotlight_gen, 1);
+
+        // Daemon reports /repos/b running + lanes loaded, but async `select_lane` has not run yet
+        // so `active_lane_address` still points at /repos/a on this frame.
+        state.processes[1].state = Some("running".into());
+        state
+            .lanes_by_repo
+            .insert("/repos/b".into(), vec![test_lane("b", "lead")]);
+
+        let auto_select = spatial.reconcile(&state, t0 + Duration::from_secs(1));
+        assert_eq!(auto_select, Some(("/repos/b".into(), "b/lane/lead".into())));
+
+        // Same-frame projection must keep /repos/b in Focus Spotlight with NO snapback & NO gen bump
+        let same_frame = partition_repos_and_lanes(&state, &spatial);
+        assert_eq!(
+            same_frame.focus.as_ref().map(|f| f.repo.path.as_str()),
+            Some("/repos/b")
+        );
+        assert!(
+            !spatial.sync_focus_spotlight(same_frame.focus.as_ref().map(|f| f.repo.path.as_str()))
+        );
+        assert_eq!(spatial.focus_spotlight_gen, 1);
+
+        // A second render before `select_lane` lands must NOT dispatch duplicate `auto_select`
+        assert_eq!(spatial.reconcile(&state, t0 + Duration::from_secs(1)), None);
+
+        // Next tick: `select_lane` updates `active_lane_address` -> pending clears, gen stays 1
+        state.active_lane_address = Some("b/lane/lead".into());
+        assert_eq!(spatial.reconcile(&state, t0 + Duration::from_secs(1)), None);
+        assert!(spatial.pending_focus_repo_on_ready.is_none());
+        let after_select = partition_repos_and_lanes(&state, &spatial);
+        assert_eq!(
+            after_select.focus.as_ref().map(|f| f.repo.path.as_str()),
+            Some("/repos/b")
+        );
+        assert!(
+            !spatial
+                .sync_focus_spotlight(after_select.focus.as_ref().map(|f| f.repo.path.as_str()))
+        );
+        assert_eq!(spatial.focus_spotlight_gen, 1);
+    }
+
+    #[test]
+    fn pending_focus_expires_when_running_with_empty_lanes_and_cancels_on_manual_select() {
+        let mut state = SidebarState::default();
+        state
+            .processes
+            .push(test_repo("/repos/a", "a", Some("running")));
+        state
+            .processes
+            .push(test_repo("/repos/b", "b", Some("stopped")));
+        state
+            .lanes_by_repo
+            .insert("/repos/a".into(), vec![test_lane("a", "lead")]);
+        state.active_lane_address = Some("a/lane/lead".into());
+
+        let t0 = Instant::now();
+        let mut spatial = LanesSpatialState::new();
+        let _ = spatial.sync_focus_spotlight(Some("/repos/a"));
+
+        // Resume /repos/b, daemon reaches "running" but lanes remain empty (stalled LanesLoaded)
+        assert!(spatial.mark_resuming("/repos/b", true, t0));
+        state.processes[1].state = Some("running".into());
+        assert_eq!(spatial.reconcile(&state, t0 + Duration::from_secs(1)), None);
+        assert!(spatial.optimistic_resuming.is_empty());
+        assert_eq!(spatial.pending_focus_repo_path(), Some("/repos/b"));
+
+        // After 8s timeout, pending_focus_repo_on_ready must expire even though repo is "running"
+        assert_eq!(
+            spatial.reconcile(&state, t0 + OPTIMISTIC_TRANSITION_TIMEOUT),
+            None
+        );
+        assert!(spatial.pending_focus_repo_on_ready.is_none());
+        let fallback = partition_repos_and_lanes(&state, &spatial);
+        assert_eq!(
+            fallback.focus.as_ref().map(|f| f.repo.path.as_str()),
+            Some("/repos/a")
+        );
+        assert!(
+            spatial.sync_focus_spotlight(fallback.focus.as_ref().map(|f| f.repo.path.as_str()))
+        );
+
+        // Manual selection while pending cancels focus override immediately
+        let t1 = t0 + Duration::from_secs(10);
+        assert!(spatial.mark_resuming("/repos/b", true, t1));
+        assert_eq!(spatial.pending_focus_repo_path(), Some("/repos/b"));
+        spatial.cancel_pending_focus();
+        assert!(spatial.pending_focus_repo_on_ready.is_none());
+        let manual = partition_repos_and_lanes(&state, &spatial);
+        assert_eq!(
+            manual.focus.as_ref().map(|f| f.repo.path.as_str()),
+            Some("/repos/a")
+        );
+    }
+
+    #[test]
+    fn next_focus_lane_after_pause_selects_next_current_root_lane() {
+        let mut state = SidebarState::default();
+        state
+            .processes
+            .push(test_repo("/repos/a", "a", Some("running")));
+        state
+            .processes
+            .push(test_repo("/repos/b", "b", Some("stopped")));
+        state
+            .processes
+            .push(test_repo("/repos/c", "c", Some("running")));
+        state
+            .lanes_by_repo
+            .insert("/repos/a".into(), vec![test_lane("a", "lead")]);
+        state
+            .lanes_by_repo
+            .insert("/repos/b".into(), vec![test_lane("b", "lead")]);
+        state.lanes_by_repo.insert(
+            "/repos/c".into(),
+            vec![test_lane("c", "sub-x"), test_lane("c", "lead")],
+        );
+        state.active_lane_address = Some("a/lane/lead".into());
+
+        let mut spatial = LanesSpatialState::new();
+        assert!(is_repo_currently_focused_or_active(
+            &state, &spatial, "/repos/a"
+        ));
+        spatial.mark_pausing("/repos/a", Instant::now());
+
+        // Skips stopped /repos/b and picks /repos/c's root `lead` lane
+        let next = next_focus_lane_after_pause(&state, &spatial, "/repos/a");
+        assert_eq!(next, Some(("/repos/c".into(), "c/lane/lead".into())));
+
+        // When /repos/c is also pausing, no current fallback remains
+        spatial.mark_pausing("/repos/c", Instant::now());
+        assert_eq!(
+            next_focus_lane_after_pause(&state, &spatial, "/repos/a"),
+            None
+        );
+    }
+
+    #[test]
+    fn focus_spotlight_gen_increments_only_when_focus_repo_changes() {
+        let mut spatial = LanesSpatialState::new();
+
+        // First observation initializes without incrementing gen
+        assert!(!spatial.sync_focus_spotlight(Some("/repos/a")));
+        assert_eq!(spatial.focus_spotlight_gen, 0);
+
+        // Same repo (e.g. switching between lead and sub-lane inside /repos/a) -> no increment
+        assert!(!spatial.sync_focus_spotlight(Some("/repos/a")));
+        assert_eq!(spatial.focus_spotlight_gen, 0);
+
+        // Switching to a different repo -> increments gen
+        assert!(spatial.sync_focus_spotlight(Some("/repos/b")));
+        assert_eq!(spatial.focus_spotlight_gen, 1);
+
+        // Staying on /repos/b -> no increment
+        assert!(!spatial.sync_focus_spotlight(Some("/repos/b")));
+        assert_eq!(spatial.focus_spotlight_gen, 1);
+
+        // Clearing focus (all paused) -> does not increment
+        assert!(!spatial.sync_focus_spotlight(None));
+        assert_eq!(spatial.focus_spotlight_gen, 1);
+
+        // Returning to a focus repo from empty -> increments gen
+        assert!(spatial.sync_focus_spotlight(Some("/repos/a")));
+        assert_eq!(spatial.focus_spotlight_gen, 2);
+    }
+
+    #[test]
+    fn build_resume_repo_ipc_avoids_parallel_toggle_spawn_race_when_stopped() {
+        for live in [Some("stopped"), None, Some("running")] {
+            let msgs = build_resume_repo_ipc_messages("/repos/b", live);
+            assert_eq!(msgs.len(), 1);
+            let v: serde_json::Value = serde_json::from_str(&msgs[0]).unwrap();
+            assert_eq!(v["t"], "process:restart");
+            assert_eq!(v["path"], "/repos/b");
+        }
+    }
+
+    #[test]
+    fn immediate_pause_then_resume_waits_for_restart_cycle_without_snapping_back_to_paused() {
+        let mut state = SidebarState::default();
+        state
+            .processes
+            .push(test_repo("/repos/a", "a", Some("running")));
+        state
+            .lanes_by_repo
+            .insert("/repos/a".into(), vec![test_lane("a", "lead")]);
+        state.active_lane_address = Some("a/lane/lead".into());
+
+        let t0 = Instant::now();
+        let mut spatial = LanesSpatialState::new();
+        let _ = spatial.sync_focus_spotlight(Some("/repos/a"));
+
+        // Pause /repos/a optimistically, then immediately resume before daemon reports "stopped"
+        spatial.mark_pausing("/repos/a", t0);
+        let _ = spatial.mark_resuming_with_state("/repos/a", true, Some("running"), t0);
+
+        // Stale "running" frame right after resume must NOT clear optimistic_resuming prematurely
+        assert_eq!(
+            spatial.reconcile(&state, t0 + Duration::from_millis(50)),
+            None
+        );
+        assert!(spatial.optimistic_resuming.contains_key("/repos/a"));
+
+        // Preceding stop lands ("stopping" -> "stopped"): repo must remain in CURRENT (no snapback)
+        state.processes[0].state = Some("stopped".into());
+        assert_eq!(
+            spatial.reconcile(&state, t0 + Duration::from_millis(200)),
+            None
+        );
+        assert!(spatial.optimistic_resuming.contains_key("/repos/a"));
+        let during_stop = partition_repos_and_lanes(&state, &spatial);
+        assert_eq!(
+            during_stop.focus.as_ref().map(|f| f.repo.path.as_str()),
+            Some("/repos/a")
+        );
+        assert!(during_stop.paused_repos.is_empty());
+
+        // "starting" with cached lanes must NOT prematurely dispatch select_lane
+        state.processes[0].state = Some("starting".into());
+        state.active_lane_address = None;
+        assert_eq!(
+            spatial.reconcile(&state, t0 + Duration::from_millis(400)),
+            None
+        );
+        assert!(spatial.optimistic_resuming.contains_key("/repos/a"));
+
+        // Fresh "running" completes the restart cycle and dispatches auto_select
+        state.processes[0].state = Some("running".into());
+        let auto_select = spatial.reconcile(&state, t0 + Duration::from_millis(700));
+        assert_eq!(auto_select, Some(("/repos/a".into(), "a/lane/lead".into())));
+        assert!(spatial.optimistic_resuming.is_empty());
+    }
+
+    #[test]
+    fn resolve_lane_agent_icon_maps_all_known_agents_and_validates_embedded_svgs() {
+        assert_eq!(
+            resolve_lane_agent_icon("claude"),
+            Some(LaneAgentIcon::Claude)
+        );
+        assert_eq!(resolve_lane_agent_icon("hd"), Some(LaneAgentIcon::Claude));
+        assert_eq!(
+            resolve_lane_agent_icon(" Claude "),
+            Some(LaneAgentIcon::Claude)
+        );
+        assert_eq!(resolve_lane_agent_icon("codex"), Some(LaneAgentIcon::Codex));
+        assert_eq!(resolve_lane_agent_icon("agy"), Some(LaneAgentIcon::Agy));
+        assert_eq!(resolve_lane_agent_icon("grok"), Some(LaneAgentIcon::Grok));
+        assert_eq!(resolve_lane_agent_icon("muse"), Some(LaneAgentIcon::Muse));
+        assert_eq!(
+            resolve_lane_agent_icon("opencode"),
+            Some(LaneAgentIcon::Builtin(CreoIconName::Code))
+        );
+        assert_eq!(
+            resolve_lane_agent_icon("vpcode"),
+            Some(LaneAgentIcon::Builtin(CreoIconName::Flask))
+        );
+        assert_eq!(
+            resolve_lane_agent_icon("shell"),
+            Some(LaneAgentIcon::Builtin(CreoIconName::Terminal))
+        );
+        assert_eq!(
+            resolve_lane_agent_icon("custom-agent"),
+            Some(LaneAgentIcon::Builtin(CreoIconName::Robot))
+        );
+        assert_eq!(resolve_lane_agent_icon(""), None);
+        assert_eq!(resolve_lane_agent_icon("   "), None);
+
+        for kind in [
+            LaneAgentIcon::Claude,
+            LaneAgentIcon::Codex,
+            LaneAgentIcon::Agy,
+            LaneAgentIcon::Grok,
+            LaneAgentIcon::Muse,
+        ] {
+            let bytes = kind
+                .custom_svg_bytes()
+                .expect("custom brand icon must provide embedded SVG bytes");
+            let xml = std::str::from_utf8(bytes).expect("embedded SVG must be valid UTF-8");
+            assert!(xml.starts_with("<svg "), "{kind:?} must start with <svg");
+            assert!(xml.ends_with("</svg>"), "{kind:?} must end with </svg>");
+            assert!(
+                xml.contains(r##"fill="#000000""##),
+                "{kind:?} must normalize fill=\"#000000\" for GPUI resvg alpha tinting"
+            );
+            assert!(
+                !xml.contains("currentColor"),
+                "{kind:?} must not contain currentColor"
+            );
+            assert!(!xml.contains("1em"), "{kind:?} must not contain 1em");
+            assert!(
+                xml.contains(r#"width="24" height="24""#)
+                    || xml.contains(r#"width="256" height="256""#),
+                "{kind:?} must specify explicit numeric width and height"
+            );
+        }
+
+        assert_eq!(
+            LaneAgentIcon::Builtin(CreoIconName::Code).custom_svg_bytes(),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_lane_representative_session_prefers_root_over_focused_and_falls_back_cleanly() {
+        // Multi-session lane: #1 agy is root, #2 shell is focused -> must pick #1 agy
+        let multi: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+            "state": "running",
+            "agent": "claude",
+            "sessions": {
+                "root": 1,
+                "focused": 2,
+                "sessions": [
+                    {"key": 2, "agent": "shell", "mode": "tui"},
+                    {"key": 1, "agent": "agy", "mode": "gui"}
+                ]
+            }
+        }))
+        .unwrap();
+        let (agent, entry) = resolve_lane_representative_session(&multi);
+        assert_eq!(agent, Some("agy"));
+        assert_eq!(entry.map(|e| e.key), Some(1));
+
+        // Root missing -> falls back to focused session
+        let no_root: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "sub", "key": "vp/lane/sub"},
+            "state": "running",
+            "agent": "claude",
+            "sessions": {
+                "root": 9,
+                "focused": 2,
+                "sessions": [
+                    {"key": 3, "agent": "shell", "mode": "tui"},
+                    {"key": 2, "agent": "codex", "mode": "gui"}
+                ]
+            }
+        }))
+        .unwrap();
+        let (agent, entry) = resolve_lane_representative_session(&no_root);
+        assert_eq!(agent, Some("codex"));
+        assert_eq!(entry.map(|e| e.key), Some(2));
+
+        // Representative session has empty agent -> falls back to lane.agent
+        let empty_entry_agent: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "sub", "key": "vp/lane/sub"},
+            "state": "running",
+            "agent": "grok",
+            "sessions": {
+                "root": 1,
+                "focused": 1,
+                "sessions": [
+                    {"key": 1, "agent": "  ", "mode": "gui"}
+                ]
+            }
+        }))
+        .unwrap();
+        let (agent, entry) = resolve_lane_representative_session(&empty_entry_agent);
+        assert_eq!(agent, Some("grok"));
+        assert_eq!(entry.map(|e| e.key), Some(1));
+
+        // No sessions roster -> uses lane.agent directly
+        let no_sessions: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "sub", "key": "vp/lane/sub"},
+            "state": "running",
+            "agent": "muse"
+        }))
+        .unwrap();
+        let (agent, entry) = resolve_lane_representative_session(&no_sessions);
+        assert_eq!(agent, Some("muse"));
+        assert!(entry.is_none());
+    }
+
+    #[test]
+    fn compact_ground_model_name_strips_provider_and_date_suffix_and_filters_empty_default() {
+        assert_eq!(
+            compact_ground_model_name("claude-opus-4-6-20260514").as_deref(),
+            Some("claude-opus-4-6")
+        );
+        assert_eq!(
+            compact_ground_model_name("anthropic/claude-sonnet-4-20250514").as_deref(),
+            Some("claude-sonnet-4")
+        );
+        assert_eq!(
+            compact_ground_model_name("openai/gpt-5.4").as_deref(),
+            Some("gpt-5.4")
+        );
+        assert_eq!(
+            compact_ground_model_name("  gemini-4-carbon  ").as_deref(),
+            Some("gemini-4-carbon")
+        );
+        assert_eq!(
+            compact_ground_model_name("openrouter/x-ai/grok-4").as_deref(),
+            Some("grok-4")
+        );
+        assert_eq!(compact_ground_model_name(""), None);
+        assert_eq!(compact_ground_model_name("   "), None);
+        assert_eq!(compact_ground_model_name("default"), None);
+        assert_eq!(compact_ground_model_name("DEFAULT"), None);
+        assert_eq!(compact_ground_model_name("anthropic/default"), None);
+        assert_eq!(compact_ground_model_name("anthropic/"), None);
+    }
+
+    #[test]
+    fn resolve_lane_model_label_follows_live_chat_acp_settings_priority_order() {
+        let base_lane: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+            "state": "running",
+            "agent": "agy",
+            "sessions": {
+                "root": 1,
+                "focused": 2,
+                "sessions": [
+                    {
+                        "key": 1,
+                        "agent": "agy",
+                        "mode": "gui",
+                        "acp_config": {
+                            "options": [
+                                {"id": "mode", "name": "Mode", "current_value": "agent"},
+                                {"id": "model", "name": "Model", "current_value": "google/gemini-4-carbon-20260601"}
+                            ]
+                        },
+                        "settings": {
+                            "agy": {"model": "gemini-3-flash"},
+                            "model": "top-level-fallback"
+                        }
+                    },
+                    {
+                        "key": 2,
+                        "agent": "shell",
+                        "mode": "tui"
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let mut chats: HashMap<String, HashMap<u32, ChatState>> = HashMap::new();
+
+        // 1a. Live ChatState.header_model wins over everything
+        let mut live_header = ChatState::new();
+        live_header.header_model = Some("anthropic/claude-opus-4-6-20260514".into());
+        chats.insert("vp/lane/lead".into(), HashMap::from([(1u32, live_header)]));
+        assert_eq!(
+            resolve_lane_model_label(&base_lane, &chats).as_deref(),
+            Some("claude-opus-4-6")
+        );
+
+        // 1b. Live ChatState.codex_config (selection.model before cfg.model) wins over ACP/settings
+        let mut live_codex = ChatState::new();
+        live_codex.codex_config = Some(crate::chat::model::CodexConfigView {
+            model: Some("openai/gpt-5.3".into()),
+            selection: Some(crate::chat::model::CodexSelection {
+                model: "openai/gpt-5.4".into(),
+                effort: "high".into(),
+            }),
+            ..Default::default()
+        });
+        chats.insert("vp/lane/lead".into(), HashMap::from([(1u32, live_codex)]));
+        assert_eq!(
+            resolve_lane_model_label(&base_lane, &chats).as_deref(),
+            Some("gpt-5.4")
+        );
+
+        // 1c. When selection.model is empty/default, falls back to codex_config.model
+        let mut live_codex_fallback = ChatState::new();
+        live_codex_fallback.codex_config = Some(crate::chat::model::CodexConfigView {
+            model: Some("openai/gpt-5.3".into()),
+            selection: Some(crate::chat::model::CodexSelection {
+                model: "default".into(),
+                effort: "high".into(),
+            }),
+            ..Default::default()
+        });
+        chats.insert(
+            "vp/lane/lead".into(),
+            HashMap::from([(1u32, live_codex_fallback)]),
+        );
+        assert_eq!(
+            resolve_lane_model_label(&base_lane, &chats).as_deref(),
+            Some("gpt-5.3")
+        );
+
+        // 2. Without live chat model -> ACP dynamic option (id == "model") wins over settings
+        chats.clear();
+        assert_eq!(
+            resolve_lane_model_label(&base_lane, &chats).as_deref(),
+            Some("gemini-4-carbon")
+        );
+
+        // 3a. When ACP model is "default" -> falls back to settings[agent].model
+        let mut acp_default_lane = base_lane.clone();
+        acp_default_lane.sessions.as_mut().unwrap().sessions[0].acp_config =
+            Some(serde_json::json!({
+                "options": [
+                    {"id": "model", "name": "Model", "current_value": "default"}
+                ]
+            }));
+        assert_eq!(
+            resolve_lane_model_label(&acp_default_lane, &chats).as_deref(),
+            Some("gemini-3-flash")
+        );
+
+        // 3b. When settings[agent].model is absent -> falls back to top-level settings.model
+        let mut top_level_lane = acp_default_lane.clone();
+        top_level_lane.sessions.as_mut().unwrap().sessions[0].settings = Some(serde_json::json!({
+            "model": "anthropic/claude-haiku-4-5-20251001"
+        }));
+        assert_eq!(
+            resolve_lane_model_label(&top_level_lane, &chats).as_deref(),
+            Some("claude-haiku-4-5")
+        );
+
+        // 4. When all sources are empty/default -> returns None (no agent-name fallback)
+        let mut empty_lane = top_level_lane;
+        empty_lane.sessions.as_mut().unwrap().sessions[0].settings =
+            Some(serde_json::json!({"agy": {"model": "default"}}));
+        assert_eq!(resolve_lane_model_label(&empty_lane, &chats), None);
+    }
+
+    #[test]
+    fn build_lane_git_meta_parts_formats_focus_counters_and_flat_branch_only() {
+        let lane: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "sub", "key": "vp/lane/sub"},
+            "state": "running",
+            "branch": "fallback-branch",
+            "sub_status": {
+                "branch": "wip/feat",
+                "ahead": 2,
+                "behind": 1,
+                "dirty_count": 3
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            build_lane_git_meta_parts(&lane, true),
+            vec!["wip/feat", "↑2", "↓1", "dirty 3"]
+        );
+        assert_eq!(build_lane_git_meta_parts(&lane, false), vec!["wip/feat"]);
+
+        // Empty sub_status.branch falls back to lane.branch
+        let fallback_lane: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+            "state": "running",
+            "branch": "nightly",
+            "sub_status": {"branch": "  "}
+        }))
+        .unwrap();
+        assert_eq!(
+            build_lane_git_meta_parts(&fallback_lane, true),
+            vec!["nightly"]
+        );
     }
 }

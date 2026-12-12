@@ -1,25 +1,30 @@
-//! Settings sidebar panel (Wave 2-B full implementation):
-//! 1. Theme (Creo Design System 8 themes)
-//! 2. Typography (UI & Monospace system font pickers with OS default fallback)
-//! 3. Default Repo Folder (`settings:pick_repo_root`)
-//! 4. Creo ID & Hub Auth (`auth:login`, `auth:logout`, `auth:cancel`)
-//! 5. Default Lane Agent & Model (`settings:save`)
-//! 6. `+` Menu & `⌘D` Shortcut Matrix (`new_pane_order`, `new_pane_hidden`, `quick_pane`)
-//! 7. Runtime & Maintenance (Idle Timeout, Log Level, Developer Mode, App Update, Daemon Restart)
+//! Settings sidebar panel (tabbed into 3 categories, default: `表示`):
+//! - `表示` (`SettingsTab::Display`):
+//!   1. UI 表示 (Shortcut hints ON/OFF)
+//!   2. Theme (Creo Design System 8 themes)
+//!   3. Typography (UI & Monospace system font pickers with OS default fallback)
+//! - `動作` (`SettingsTab::Workspace`):
+//!   4. Default Repo Folder (`settings:pick_repo_root`)
+//!   5. Default Lane Agent & Model (`settings:save`)
+//!   6. `+` Menu & `⌘D` Shortcut Matrix (`new_pane_order`, `new_pane_hidden`, `quick_pane`)
+//! - `システム` (`SettingsTab::System`):
+//!   7. Creo ID & Hub Auth (`auth:login`, `auth:logout`, `auth:cancel`)
+//!   8. Runtime & Maintenance (Idle Timeout, Log Level, Developer Mode, App Update, Daemon Restart)
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
     CreoIconSize, CreoInput, CreoListGap, CreoPill, CreoPillSize, CreoPillVariant, CreoScrollList,
-    CreoSelect, CreoSurface, CreoSwitch, CreoSwitchSize, CreoThemeId, FontPlatform,
-    GPUI_SYSTEM_UI_FONT_SENTINEL, SurfaceElevation, SurfacePadding, logical_px, to_hsla, to_rgba,
-    tokens,
+    CreoSelect, CreoSurface, CreoThemeId, FontPlatform, GPUI_SYSTEM_UI_FONT_SENTINEL,
+    SurfaceElevation, SurfacePadding, logical_px, on_solid_fill, readable_brand_text, to_hsla,
+    to_rgba, tokens,
 };
 use gpui::{
-    AnyElement, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window,
-    div,
+    AnyElement, App, AppContext, Context, CursorStyle, ElementId, Entity, Focusable,
+    InteractiveElement, IntoElement, ParentElement, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Toggled, Window, div,
 };
 
 use super::VpShell;
@@ -64,6 +69,28 @@ pub(crate) fn engine_display_label(engine: &str) -> &str {
         .iter()
         .find(|(id, _)| *id == engine)
         .map_or(engine, |(_, label)| *label)
+}
+
+fn mode_display_label(mode: &str) -> &str {
+    match mode {
+        "gui" => "Chat",
+        "tui" => "Console",
+        other => other,
+    }
+}
+
+const MATRIX_SLOT_COL_WIDTH_PX: f32 = 34.0;
+const MATRIX_SLOT_COL_GAP_PX: f32 = 4.0;
+const MATRIX_REORDER_BTN_W_PX: f32 = 14.0;
+const MATRIX_REORDER_BTN_H_PX: f32 = 16.0;
+const MATRIX_REORDER_BTN_GAP_PX: f32 = 1.0;
+
+pub(crate) const fn xs_switch_metrics() -> (f32, f32, f32, f32) {
+    (24.0, 14.0, 10.0, 2.0)
+}
+
+pub(crate) const fn matrix_reorder_icons() -> (CreoIconName, CreoIconName) {
+    (CreoIconName::ArrowUp, CreoIconName::ArrowDown)
 }
 
 /// Pure model for the `+` Menu & `⌘D` quick-pane matrix.
@@ -146,12 +173,6 @@ impl NewPaneMatrixState {
         self.offers(engine, mode) && !self.is_hidden(engine, mode)
     }
 
-    pub(crate) fn is_quick(&self, engine: &str, mode: &str) -> bool {
-        self.quick
-            .as_ref()
-            .is_some_and(|q| q.engine == engine && q.mode == mode)
-    }
-
     pub(crate) fn visible_slot_count(&self) -> usize {
         self.slots
             .iter()
@@ -207,23 +228,74 @@ impl NewPaneMatrixState {
         Some((next, next_hidden))
     }
 
-    /// Toggle `⌘D` quick slot: selecting the currently active slot clears it to `None`.
-    pub(crate) fn toggle_quick_slot(
+    /// Options for the consolidated `⌘D` quick-pane selector.
+    ///
+    /// Index `0` is always `(None, "なし (無効)")`, followed by every offered slot in
+    /// `ordered_engines()` × `["gui", "tui"]` order. If `self.quick` holds a slot outside
+    /// `self.slots`, append it at the end so the active selection remains intact.
+    pub(crate) fn quick_select_options(&self) -> Vec<(Option<PaneSlot>, String)> {
+        let mut options = Vec::with_capacity(self.slots.len() + 2);
+        options.push((None, "なし (無効)".to_string()));
+        for engine in self.ordered_engines() {
+            for mode in ["gui", "tui"] {
+                if self.offers(&engine, mode) {
+                    let label = format!(
+                        "{} · {}",
+                        engine_display_label(&engine),
+                        mode_display_label(mode)
+                    );
+                    options.push((
+                        Some(PaneSlot {
+                            engine: engine.clone(),
+                            mode: mode.to_string(),
+                        }),
+                        label,
+                    ));
+                }
+            }
+        }
+        if let Some(ref current) = self.quick
+            && !options
+                .iter()
+                .any(|(slot, _)| slot.as_ref() == Some(current))
+        {
+            let label = format!(
+                "{} · {} (未提供)",
+                engine_display_label(&current.engine),
+                mode_display_label(&current.mode)
+            );
+            options.push((Some(current.clone()), label));
+        }
+        options
+    }
+
+    pub(crate) fn selected_quick_option_index(
         &self,
-        engine: &str,
-        mode: &str,
+        options: &[(Option<PaneSlot>, String)],
+    ) -> usize {
+        match self.quick.as_ref() {
+            None => 0,
+            Some(current) => options
+                .iter()
+                .position(|(slot, _)| slot.as_ref() == Some(current))
+                .unwrap_or(0),
+        }
+    }
+
+    /// Set `⌘D` quick slot directly (`None` disables the shortcut).
+    /// Returns `None` if the target slot is unoffered or unchanged (no-op).
+    pub(crate) fn set_quick_slot(
+        &self,
+        next_quick: Option<PaneSlot>,
     ) -> Option<(Self, Option<PaneSlot>)> {
-        if !self.offers(engine, mode) {
+        if let Some(ref slot) = next_quick
+            && !self.offers(&slot.engine, &slot.mode)
+        {
             return None;
         }
-        let next_quick = if self.is_quick(engine, mode) {
-            None
-        } else {
-            Some(PaneSlot {
-                engine: engine.to_string(),
-                mode: mode.to_string(),
-            })
-        };
+        if self.quick == next_quick {
+            return None;
+        }
         let mut next = self.clone();
         next.quick = next_quick.clone();
         Some((next, next_quick))
@@ -338,7 +410,96 @@ pub(crate) fn describe_font_status(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SettingsTab {
+    #[default]
+    Display,
+    Workspace,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SettingsSection {
+    ShortcutHints,
+    Theme,
+    Typography,
+    DefaultRepoFolder,
+    DefaultLaneAgent,
+    NewPaneMatrix,
+    CreoAuth,
+    RuntimeMaintenance,
+}
+
+impl SettingsTab {
+    pub(crate) const ALL: [Self; 3] = [Self::Display, Self::Workspace, Self::System];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Display => "表示",
+            Self::Workspace => "動作",
+            Self::System => "システム",
+        }
+    }
+
+    pub(crate) const fn element_id(self) -> &'static str {
+        match self {
+            Self::Display => "settings-tab-display",
+            Self::Workspace => "settings-tab-workspace",
+            Self::System => "settings-tab-system",
+        }
+    }
+
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Display => 0,
+            Self::Workspace => 1,
+            Self::System => 2,
+        }
+    }
+
+    pub(crate) const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Workspace,
+            2 => Self::System,
+            _ => Self::Display,
+        }
+    }
+
+    pub(crate) const fn sections(self) -> &'static [SettingsSection] {
+        match self {
+            Self::Display => &[
+                SettingsSection::ShortcutHints,
+                SettingsSection::Theme,
+                SettingsSection::Typography,
+            ],
+            Self::Workspace => &[
+                SettingsSection::DefaultRepoFolder,
+                SettingsSection::DefaultLaneAgent,
+                SettingsSection::NewPaneMatrix,
+            ],
+            Self::System => &[
+                SettingsSection::CreoAuth,
+                SettingsSection::RuntimeMaintenance,
+            ],
+        }
+    }
+}
+
+pub(crate) fn switch_settings_tab(active: &mut SettingsTab, next: SettingsTab) -> bool {
+    if *active == next {
+        return false;
+    }
+    *active = next;
+    true
+}
+
+pub(crate) fn shortcut_hints_description(is_macos: bool) -> String {
+    let hint = super::titlebar::switcher_shortcut_hint(is_macos);
+    format!("ウィンドウバーの {hint} などのキーヒントを表示します")
+}
+
 pub(crate) struct SettingsPanelState {
+    pub(crate) active_tab: SettingsTab,
     pub(crate) scroll: ScrollHandle,
     pub(crate) idle_input: Entity<CreoInput>,
     pub(crate) model_input: Entity<CreoInput>,
@@ -348,6 +509,8 @@ pub(crate) struct SettingsPanelState {
     pub(crate) mono_font_scroll: ScrollHandle,
     pub(crate) ui_font_picker_open: bool,
     pub(crate) mono_font_picker_open: bool,
+    pub(crate) quick_pane_picker_open: bool,
+    pub(crate) quick_pane_scroll: ScrollHandle,
     pub(crate) checking_update: bool,
     pub(crate) optimistic_new_pane: Option<NewPaneMatrixState>,
     pub(crate) latest_new_pane_seq: i64,
@@ -389,6 +552,7 @@ impl SettingsPanelState {
         cx.observe(&mono_font_filter, |_, _, cx| cx.notify())
             .detach();
         Self {
+            active_tab: SettingsTab::default(),
             scroll: ScrollHandle::new(),
             idle_input,
             model_input,
@@ -398,6 +562,8 @@ impl SettingsPanelState {
             mono_font_scroll: ScrollHandle::new(),
             ui_font_picker_open: false,
             mono_font_picker_open: false,
+            quick_pane_picker_open: false,
+            quick_pane_scroll: ScrollHandle::new(),
             checking_update: false,
             optimistic_new_pane: None,
             latest_new_pane_seq: 0,
@@ -406,6 +572,16 @@ impl SettingsPanelState {
             synced_idle_value: None,
             synced_model_value: None,
         }
+    }
+
+    pub(crate) fn select_tab(&mut self, next: SettingsTab) -> bool {
+        if !switch_settings_tab(&mut self.active_tab, next) {
+            return false;
+        }
+        self.confirm_daemon_restart = false;
+        self.quick_pane_picker_open = false;
+        self.scroll.scroll_to_item(0);
+        true
     }
 
     pub(crate) fn on_update_check_result(&mut self) {
@@ -550,24 +726,203 @@ pub(crate) fn render_settings_panel(
         cx,
     );
 
-    let act = &shell.ui.sidebar_state.activity;
-    let in_flight = act.auth_in_flight.as_deref();
-    let hub_state = act
-        .auth_targets
-        .get("hub")
-        .map(String::as_str)
-        .unwrap_or(act.hub_auth.as_str());
-    let hub_valid = hub_state == "valid";
-    let creo_state = act
-        .auth_targets
-        .get("creo")
-        .map(String::as_str)
-        .unwrap_or("");
-    let creo_valid = creo_state == "valid";
+    let active_tab = shell.settings_panel.active_tab;
+    let cards: Vec<AnyElement> = active_tab
+        .sections()
+        .iter()
+        .map(|section| match section {
+            SettingsSection::ShortcutHints => render_shortcut_hints_card(shell, &theme, cx),
+            SettingsSection::Theme => render_theme_card(&theme, active_theme_id),
+            SettingsSection::Typography => render_typography_card(shell, &theme, cx),
+            SettingsSection::DefaultRepoFolder => {
+                render_default_repo_folder_card(&theme, &snap, cx)
+            }
+            SettingsSection::DefaultLaneAgent => {
+                render_default_lane_agent_card(shell, &theme, &snap, cx)
+            }
+            SettingsSection::NewPaneMatrix => render_new_pane_matrix_card(shell, &theme, &snap, cx),
+            SettingsSection::CreoAuth => render_auth_card(shell, &theme, cx),
+            SettingsSection::RuntimeMaintenance => render_runtime_card(shell, &theme, &snap, cx),
+        })
+        .collect();
 
-    let mut cards: Vec<AnyElement> = Vec::new();
+    let header = div()
+        .w_full()
+        .px(logical_px(tokens::SPACING_M))
+        .py(logical_px(tokens::SPACING_S))
+        .border_b_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    CreoIcon::new(super::lrail::section_icon(super::NavSection::Settings))
+                        .size(CreoIconSize::S)
+                        .color(to_hsla(theme.text_secondary)),
+                )
+                .child(
+                    div()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(to_rgba(theme.text_primary))
+                        .child("Settings"),
+                ),
+        )
+        .child(
+            CreoButton::new("settings-sync", "Sync")
+                .variant(CreoButtonVariant::Ghost)
+                .size(CreoButtonSize::S)
+                .on_click(cx.listener(|shell, _ev, _win, cx| {
+                    shell.fetch_daemon_settings(cx);
+                })),
+        );
 
-    // --- 1. Theme (Creo Design System 8 themes) ---
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let focus_ring = to_rgba(theme.focus_ring_color);
+    let transparent = to_rgba(theme.surface_surface).alpha(0.0);
+    let mut tab_strip = div()
+        .id("settings-category-tabs")
+        .role(Role::TabList)
+        .aria_label("Settings Categories")
+        .w_full()
+        .p(logical_px(2.0))
+        .rounded(logical_px(tokens::RADIUS_S))
+        .bg(to_rgba(theme.surface_bg_subtle))
+        .border_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(logical_px(2.0));
+
+    for tab in SettingsTab::ALL {
+        let selected = tab == active_tab;
+        let tab_idx = tab.index();
+        let (bg, border, fg, weight) = if selected {
+            (
+                to_rgba(theme.brand_primary_subtle),
+                to_rgba(theme.brand_primary),
+                readable_brand_text(&theme, theme.brand_primary_subtle),
+                gpui::FontWeight::SEMIBOLD,
+            )
+        } else {
+            (
+                transparent,
+                transparent,
+                to_rgba(theme.text_secondary),
+                gpui::FontWeight::MEDIUM,
+            )
+        };
+        tab_strip = tab_strip.child(
+            div()
+                .id(tab.element_id())
+                .role(Role::Tab)
+                .aria_label(tab.label())
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .py(logical_px(4.0))
+                .px(logical_px(4.0))
+                .rounded(logical_px(tokens::RADIUS_XS))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .line_height(logical_px(14.0))
+                .font_weight(weight)
+                .text_color(fg)
+                .hover(move |s| if selected { s } else { s.bg(hover_bg) })
+                .focus_visible(move |s| s.border_color(focus_ring))
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    let next = SettingsTab::from_index(tab_idx);
+                    if shell.settings_panel.select_tab(next) {
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .max_w_full()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .child(tab.label()),
+                ),
+        );
+    }
+
+    let tab_bar = div()
+        .w_full()
+        .flex_shrink_0()
+        .px(logical_px(tokens::SPACING_S))
+        .py(logical_px(tokens::SPACING_XS))
+        .border_b_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .child(tab_strip);
+
+    let scroll_list = CreoScrollList::new("settings-scroll-list")
+        .gap(CreoListGap::M)
+        .padding(SurfacePadding::S)
+        .aria_label("Settings")
+        .track_scroll(&shell.settings_panel.scroll)
+        .children(cards);
+
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(header)
+        .child(tab_bar)
+        .child(scroll_list)
+        .into_any_element()
+}
+
+fn render_shortcut_hints_card(
+    shell: &VpShell,
+    theme: &creo_ui_gpui::CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let enabled = shell.ui.settings.show_shortcut_hints_enabled();
+    let desc = shortcut_hints_description(cfg!(target_os = "macos"));
+    section_card(theme, "UI 表示")
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(logical_px(2.0))
+                .child(render_xs_switch(
+                    "settings-show-shortcut-hints",
+                    enabled,
+                    Some(SharedString::from("ショートカット表記を表示")),
+                    SharedString::from("ショートカット表記を表示"),
+                    false,
+                    theme,
+                    cx.listener(|shell, next, _win, cx| {
+                        shell.set_show_shortcut_hints(*next, cx);
+                    }),
+                ))
+                .child(
+                    div()
+                        .text_size(logical_px(10.0))
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .child(SharedString::from(desc)),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_theme_card(theme: &creo_ui_gpui::CreoTheme, active_theme_id: CreoThemeId) -> AnyElement {
     let mut theme_buttons = div().flex().flex_wrap().gap(logical_px(tokens::SPACING_XS));
     for id in CreoThemeId::ALL {
         let is_active = id == active_theme_id;
@@ -584,165 +939,182 @@ pub(crate) fn render_settings_panel(
             }),
         );
     }
-    cards.push(
-        section_card(&theme, "Theme (Creo Design System)")
-            .child(theme_buttons)
-            .into_any_element(),
-    );
+    section_card(theme, "Theme (Creo Design System)")
+        .child(theme_buttons)
+        .into_any_element()
+}
 
-    // --- 2. Typography (フォント) ---
-    cards.push(render_typography_card(shell, &theme, cx));
-
-    // --- 3. Default Repo Folder ---
+fn render_default_repo_folder_card(
+    theme: &creo_ui_gpui::CreoTheme,
+    snap: &crate::generated::sidebar_ipc::SettingsResult,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
     let repo_root_display = snap
         .default_repo_root
         .as_deref()
         .or(snap.resolved_repo_root.as_deref())
         .unwrap_or("—")
         .to_string();
-    cards.push(
-        section_card(&theme, "Default Repo Folder")
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(logical_px(tokens::SPACING_XS))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                            .text_color(to_rgba(theme.text_secondary))
-                            .truncate()
-                            .child(SharedString::from(repo_root_display)),
-                    )
-                    .child(
-                        CreoButton::new("settings-pick-repo-root", "変更…")
-                            .variant(CreoButtonVariant::Secondary)
-                            .size(CreoButtonSize::S)
-                            .on_click(cx.listener(|shell, _ev, _win, cx| {
-                                shell.send_sidebar_ipc(r#"{"t":"settings:pick_repo_root"}"#);
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .into_any_element(),
-    );
+    section_card(theme, "Default Repo Folder")
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .text_color(to_rgba(theme.text_secondary))
+                        .truncate()
+                        .child(SharedString::from(repo_root_display)),
+                )
+                .child(
+                    CreoButton::new("settings-pick-repo-root", "変更…")
+                        .variant(CreoButtonVariant::Secondary)
+                        .size(CreoButtonSize::S)
+                        .on_click(cx.listener(|shell, _ev, _win, cx| {
+                            shell.send_sidebar_ipc(r#"{"t":"settings:pick_repo_root"}"#);
+                            cx.notify();
+                        })),
+                ),
+        )
+        .into_any_element()
+}
 
-    // --- 4. Creo ID & Hub Auth ---
+fn render_auth_card(
+    shell: &VpShell,
+    theme: &creo_ui_gpui::CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let act = &shell.ui.sidebar_state.activity;
+    let in_flight = act.auth_in_flight.as_deref();
+    let hub_state = act
+        .auth_targets
+        .get("hub")
+        .map(String::as_str)
+        .unwrap_or(act.hub_auth.as_str());
+    let hub_valid = hub_state == "valid";
+    let creo_state = act
+        .auth_targets
+        .get("creo")
+        .map(String::as_str)
+        .unwrap_or("");
+    let creo_valid = creo_state == "valid";
     let hub_ipc = auth_action_ipc(in_flight, "hub", hub_valid);
     let creo_ipc = auth_action_ipc(in_flight, "creo", creo_valid);
-    cards.push(
-        section_card(&theme, "Creo ID & Hub Auth")
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(logical_px(tokens::SPACING_XS))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(logical_px(tokens::SPACING_XS))
-                            .child(
-                                div()
-                                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                                    .text_color(to_rgba(theme.text_primary))
-                                    .child("Hub"),
-                            )
-                            .child(
-                                CreoPill::new(SharedString::from(auth_status_label(
-                                    in_flight, "hub", hub_state,
-                                )))
-                                .variant(if hub_valid {
-                                    CreoPillVariant::Success
-                                } else if in_flight == Some("hub") {
-                                    CreoPillVariant::Info
-                                } else {
-                                    CreoPillVariant::Neutral
-                                })
-                                .size(CreoPillSize::S),
-                            ),
-                    )
-                    .child(
-                        CreoButton::new(
-                            "settings-auth-hub",
-                            auth_btn_label(in_flight, "hub", hub_valid),
+    section_card(theme, "Creo ID & Hub Auth")
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(logical_px(tokens::SPACING_XS))
+                        .child(
+                            div()
+                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                                .text_color(to_rgba(theme.text_primary))
+                                .child("Hub"),
                         )
-                        .variant(if hub_valid || in_flight == Some("hub") {
-                            CreoButtonVariant::Secondary
-                        } else {
-                            CreoButtonVariant::Primary
-                        })
-                        .size(CreoButtonSize::S)
-                        .on_click(cx.listener(
-                            move |shell, _ev, _win, cx| {
-                                shell.send_sidebar_ipc(&hub_ipc);
-                                cx.notify();
-                            },
-                        )),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(logical_px(tokens::SPACING_XS))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(logical_px(tokens::SPACING_XS))
-                            .child(
-                                div()
-                                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                                    .text_color(to_rgba(theme.text_primary))
-                                    .child("Creo ID"),
-                            )
-                            .child(
-                                CreoPill::new(SharedString::from(auth_status_label(
-                                    in_flight, "creo", creo_state,
-                                )))
-                                .variant(if creo_valid {
-                                    CreoPillVariant::Success
-                                } else if in_flight == Some("creo") {
-                                    CreoPillVariant::Info
-                                } else {
-                                    CreoPillVariant::Neutral
-                                })
-                                .size(CreoPillSize::S),
-                            ),
+                        .child(
+                            CreoPill::new(SharedString::from(auth_status_label(
+                                in_flight, "hub", hub_state,
+                            )))
+                            .variant(if hub_valid {
+                                CreoPillVariant::Success
+                            } else if in_flight == Some("hub") {
+                                CreoPillVariant::Info
+                            } else {
+                                CreoPillVariant::Neutral
+                            })
+                            .size(CreoPillSize::S),
+                        ),
+                )
+                .child(
+                    CreoButton::new(
+                        "settings-auth-hub",
+                        auth_btn_label(in_flight, "hub", hub_valid),
                     )
-                    .child(
-                        CreoButton::new(
-                            "settings-auth-creo",
-                            auth_btn_label(in_flight, "creo", creo_valid),
+                    .variant(if hub_valid || in_flight == Some("hub") {
+                        CreoButtonVariant::Secondary
+                    } else {
+                        CreoButtonVariant::Primary
+                    })
+                    .size(CreoButtonSize::S)
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell.send_sidebar_ipc(&hub_ipc);
+                        cx.notify();
+                    })),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(logical_px(tokens::SPACING_XS))
+                        .child(
+                            div()
+                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                                .text_color(to_rgba(theme.text_primary))
+                                .child("Creo ID"),
                         )
-                        .variant(if creo_valid || in_flight == Some("creo") {
-                            CreoButtonVariant::Secondary
-                        } else {
-                            CreoButtonVariant::Primary
-                        })
-                        .size(CreoButtonSize::S)
-                        .on_click(cx.listener(
-                            move |shell, _ev, _win, cx| {
-                                shell.send_sidebar_ipc(&creo_ipc);
-                                cx.notify();
-                            },
-                        )),
-                    ),
-            )
-            .into_any_element(),
-    );
+                        .child(
+                            CreoPill::new(SharedString::from(auth_status_label(
+                                in_flight, "creo", creo_state,
+                            )))
+                            .variant(if creo_valid {
+                                CreoPillVariant::Success
+                            } else if in_flight == Some("creo") {
+                                CreoPillVariant::Info
+                            } else {
+                                CreoPillVariant::Neutral
+                            })
+                            .size(CreoPillSize::S),
+                        ),
+                )
+                .child(
+                    CreoButton::new(
+                        "settings-auth-creo",
+                        auth_btn_label(in_flight, "creo", creo_valid),
+                    )
+                    .variant(if creo_valid || in_flight == Some("creo") {
+                        CreoButtonVariant::Secondary
+                    } else {
+                        CreoButtonVariant::Primary
+                    })
+                    .size(CreoButtonSize::S)
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell.send_sidebar_ipc(&creo_ipc);
+                        cx.notify();
+                    })),
+                ),
+        )
+        .into_any_element()
+}
 
-    // --- 5. Default Lane Agent & Model ---
-    let mut agent_card = section_card(&theme, "Default Lane Agent & Model");
+fn render_default_lane_agent_card(
+    shell: &VpShell,
+    theme: &creo_ui_gpui::CreoTheme,
+    snap: &crate::generated::sidebar_ipc::SettingsResult,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let mut agent_card = section_card(theme, "Default Lane Agent & Model");
     if !snap.daemon_reachable {
         agent_card = agent_card.child(
             div()
@@ -814,11 +1186,17 @@ pub(crate) fn render_settings_panel(
             );
         }
     }
-    cards.push(agent_card.into_any_element());
+    agent_card.into_any_element()
+}
 
-    // --- 6. + Menu & ⌘D Shortcut Matrix ---
+fn render_new_pane_matrix_card(
+    shell: &VpShell,
+    theme: &creo_ui_gpui::CreoTheme,
+    snap: &crate::generated::sidebar_ipc::SettingsResult,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
     let mut matrix_card = section_card(
-        &theme,
+        theme,
         &format!("+ メニューと {QUICK_SHORTCUT_LABEL} ショートカット"),
     );
     if !snap.daemon_reachable {
@@ -829,7 +1207,13 @@ pub(crate) fn render_settings_panel(
                 .child("daemon 未接続"),
         );
     } else if let Some(matrix) = active_matrix(shell, snap.new_pane.as_ref()) {
-        matrix_card = matrix_card.child(render_new_pane_matrix(&matrix, &theme, cx));
+        matrix_card = matrix_card.child(render_new_pane_matrix(
+            &matrix,
+            shell.settings_panel.quick_pane_picker_open,
+            &shell.settings_panel.quick_pane_scroll,
+            theme,
+            cx,
+        ));
     } else {
         matrix_card = matrix_card.child(
             div()
@@ -838,10 +1222,17 @@ pub(crate) fn render_settings_panel(
                 .child("この daemon は未対応、または未取得です（Sync で再取得）"),
         );
     }
-    cards.push(matrix_card.into_any_element());
+    matrix_card.into_any_element()
+}
 
-    // --- 7. Runtime & Maintenance ---
-    let mut runtime_card = section_card(&theme, "Runtime & Maintenance");
+fn render_runtime_card(
+    shell: &VpShell,
+    theme: &creo_ui_gpui::CreoTheme,
+    snap: &crate::generated::sidebar_ipc::SettingsResult,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let act = &shell.ui.sidebar_state.activity;
+    let mut runtime_card = section_card(theme, "Runtime & Maintenance");
 
     // Idle timeout
     if snap.daemon_reachable {
@@ -925,21 +1316,23 @@ pub(crate) fn render_settings_panel(
             .flex()
             .flex_col()
             .gap(logical_px(2.0))
-            .child(
-                CreoSwitch::new("settings-developer-mode", snap.developer_mode)
-                    .label("Developer Mode")
-                    .size(CreoSwitchSize::S)
-                    .disabled(dev_locked)
-                    .on_change(cx.listener(|shell, next, _win, cx| {
-                        let msg = serde_json::json!({
-                            "t": "settings:save",
-                            "developer_mode": *next,
-                        })
-                        .to_string();
-                        shell.send_sidebar_ipc(&msg);
-                        cx.notify();
-                    })),
-            )
+            .child(render_xs_switch(
+                "settings-developer-mode",
+                snap.developer_mode,
+                Some(SharedString::from("Developer Mode")),
+                SharedString::from("Developer Mode"),
+                dev_locked,
+                theme,
+                cx.listener(|shell, next, _win, cx| {
+                    let msg = serde_json::json!({
+                        "t": "settings:save",
+                        "developer_mode": *next,
+                    })
+                    .to_string();
+                    shell.send_sidebar_ipc(&msg);
+                    cx.notify();
+                }),
+            ))
             .children(dev_locked.then(|| {
                 div()
                     .text_size(logical_px(10.0))
@@ -1130,58 +1523,7 @@ pub(crate) fn render_settings_panel(
             .child(restart_row),
     );
 
-    cards.push(runtime_card.into_any_element());
-
-    let header = div()
-        .w_full()
-        .px(logical_px(tokens::SPACING_M))
-        .py(logical_px(tokens::SPACING_S))
-        .border_b_1()
-        .border_color(to_rgba(theme.surface_border_subtle))
-        .flex()
-        .items_center()
-        .justify_between()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(logical_px(tokens::SPACING_XS))
-                .child(
-                    CreoIcon::new(super::lrail::section_icon(super::NavSection::Settings))
-                        .size(CreoIconSize::S)
-                        .color(to_hsla(theme.text_secondary)),
-                )
-                .child(
-                    div()
-                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(to_rgba(theme.text_primary))
-                        .child("Settings"),
-                ),
-        )
-        .child(
-            CreoButton::new("settings-sync", "Sync")
-                .variant(CreoButtonVariant::Ghost)
-                .size(CreoButtonSize::S)
-                .on_click(cx.listener(|shell, _ev, _win, cx| {
-                    shell.fetch_daemon_settings(cx);
-                })),
-        );
-
-    let scroll_list = CreoScrollList::new("settings-scroll-list")
-        .gap(CreoListGap::M)
-        .padding(SurfacePadding::S)
-        .aria_label("Settings")
-        .track_scroll(&shell.settings_panel.scroll)
-        .children(cards);
-
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .child(header)
-        .child(scroll_list)
-        .into_any_element()
+    runtime_card.into_any_element()
 }
 
 fn section_card(theme: &creo_ui_gpui::CreoTheme, title: &str) -> CreoSurface {
@@ -1651,22 +1993,139 @@ fn render_font_slot_block(
     block.into_any_element()
 }
 
+type SwitchChangeHandler = Rc<dyn Fn(&bool, &mut Window, &mut App) + 'static>;
+
+/// Compact XS toggle switch (`24×14px`, thumb `10×10px`, inset `2px`) matching
+/// `creo-ui-gpui`'s `CreoSwitch` theme colors, accessibility role, and keyboard handling.
+fn render_xs_switch(
+    id: impl Into<ElementId>,
+    checked: bool,
+    label: Option<SharedString>,
+    aria_label: SharedString,
+    disabled: bool,
+    theme: &creo_ui_gpui::CreoTheme,
+    on_change: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let (track_w, track_h, thumb_d, inset) = xs_switch_metrics();
+    let focus_ring = to_rgba(theme.focus_ring_color);
+
+    let (track_bg, track_border, thumb_bg) = if checked {
+        (
+            to_rgba(theme.brand_primary),
+            to_rgba(theme.brand_primary),
+            on_solid_fill(theme.brand_primary),
+        )
+    } else {
+        (
+            to_rgba(theme.surface_bg_emphasis),
+            to_rgba(theme.surface_border),
+            to_rgba(theme.text_secondary),
+        )
+    };
+
+    let mut track = div()
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .w(logical_px(track_w))
+        .h(logical_px(track_h))
+        .px(logical_px(inset))
+        .rounded(logical_px(tokens::RADIUS_FULL))
+        .bg(track_bg)
+        .border_1()
+        .border_color(track_border);
+
+    track = if checked {
+        track.justify_end()
+    } else {
+        track.justify_start()
+    };
+
+    track = track.child(
+        div()
+            .w(logical_px(thumb_d))
+            .h(logical_px(thumb_d))
+            .rounded(logical_px(tokens::RADIUS_FULL))
+            .bg(thumb_bg),
+    );
+
+    let mut row = div()
+        .id(id)
+        .role(Role::Switch)
+        .aria_label(aria_label)
+        .aria_toggled(if checked {
+            Toggled::True
+        } else {
+            Toggled::False
+        })
+        .flex()
+        .items_center();
+
+    if let Some(label_text) = label {
+        row = row
+            .w_full()
+            .justify_between()
+            .gap(logical_px(tokens::SPACING_S))
+            .rounded(logical_px(tokens::RADIUS_XS))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(theme.text_primary))
+                    .child(label_text),
+            );
+    } else {
+        row = row.rounded(logical_px(tokens::RADIUS_FULL));
+    }
+
+    row = row.child(track);
+
+    if disabled {
+        row = row.opacity(0.45).cursor(CursorStyle::Arrow);
+    } else {
+        let next = !checked;
+        let handler: SwitchChangeHandler = Rc::new(on_change);
+        let click_cb = handler.clone();
+        row = row
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .focus_visible(move |s| s.border_2().border_color(focus_ring))
+            .on_click(move |_ev, window, cx| {
+                click_cb(&next, window, cx);
+            })
+            .on_key_down(move |ev, window, cx| {
+                if matches!(ev.keystroke.key.as_str(), "space" | "enter") {
+                    handler(&next, window, cx);
+                }
+            });
+    }
+
+    row.into_any_element()
+}
+
 fn render_new_pane_matrix(
     matrix: &NewPaneMatrixState,
+    quick_picker_open: bool,
+    quick_picker_scroll: &ScrollHandle,
     theme: &creo_ui_gpui::CreoTheme,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let engines = matrix.ordered_engines();
     let total = engines.len();
+    let (up_icon, down_icon) = matrix_reorder_icons();
 
     let mut table = div()
         .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap(logical_px(tokens::SPACING_XS))
         .child(
             div()
                 .w_full()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1683,23 +2142,35 @@ fn render_new_pane_matrix(
                     div()
                         .flex()
                         .items_center()
-                        .gap(logical_px(tokens::SPACING_S))
+                        .gap(logical_px(MATRIX_SLOT_COL_GAP_PX))
+                        .flex_shrink_0()
                         .child(
                             div()
-                                .w(logical_px(64.0))
+                                .w(logical_px(MATRIX_SLOT_COL_WIDTH_PX))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .whitespace_nowrap()
                                 .text_size(logical_px(10.0))
                                 .text_color(to_rgba(theme.text_tertiary))
                                 .child("Chat"),
                         )
                         .child(
                             div()
-                                .w(logical_px(64.0))
+                                .w(logical_px(MATRIX_SLOT_COL_WIDTH_PX))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .whitespace_nowrap()
                                 .text_size(logical_px(10.0))
                                 .text_color(to_rgba(theme.text_tertiary))
                                 .child("Console"),
                         ),
                 ),
         );
+
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let focus_ring = to_rgba(theme.focus_ring_color);
 
     for (idx, engine) in engines.into_iter().enumerate() {
         let can_up = idx > 0;
@@ -1709,19 +2180,19 @@ fn render_new_pane_matrix(
         let up_engine = engine.clone();
         let down_engine = engine.clone();
 
-        let hover_bg = to_rgba(theme.surface_bg_emphasis);
         let mut up_btn = div()
             .id(SharedString::from(format!("np-up-{engine}")))
             .role(Role::Button)
             .aria_label(SharedString::from(format!("Move {label} up")))
-            .w(logical_px(18.0))
-            .h(logical_px(18.0))
+            .flex_shrink_0()
+            .w(logical_px(MATRIX_REORDER_BTN_W_PX))
+            .h(logical_px(MATRIX_REORDER_BTN_H_PX))
             .rounded(logical_px(tokens::RADIUS_XS))
             .flex()
             .items_center()
             .justify_center()
             .child(
-                CreoIcon::new(CreoIconName::ChevronUp)
+                CreoIcon::new(up_icon)
                     .size(CreoIconSize::Xs)
                     .color(to_hsla(theme.text_secondary)),
             );
@@ -1748,14 +2219,15 @@ fn render_new_pane_matrix(
             .id(SharedString::from(format!("np-down-{engine}")))
             .role(Role::Button)
             .aria_label(SharedString::from(format!("Move {label} down")))
-            .w(logical_px(18.0))
-            .h(logical_px(18.0))
+            .flex_shrink_0()
+            .w(logical_px(MATRIX_REORDER_BTN_W_PX))
+            .h(logical_px(MATRIX_REORDER_BTN_H_PX))
             .rounded(logical_px(tokens::RADIUS_XS))
             .flex()
             .items_center()
             .justify_center()
             .child(
-                CreoIcon::new(CreoIconName::ChevronDown)
+                CreoIcon::new(down_icon)
                     .size(CreoIconSize::Xs)
                     .color(to_hsla(theme.text_secondary)),
             );
@@ -1784,6 +2256,7 @@ fn render_new_pane_matrix(
         table = table.child(
             div()
                 .w_full()
+                .min_w_0()
                 .py(logical_px(2.0))
                 .flex()
                 .items_center()
@@ -1795,11 +2268,14 @@ fn render_new_pane_matrix(
                         .min_w_0()
                         .flex()
                         .items_center()
-                        .gap(logical_px(2.0))
+                        .gap(logical_px(MATRIX_REORDER_BTN_GAP_PX))
                         .child(up_btn)
                         .child(down_btn)
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .pl(logical_px(2.0))
                                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(to_rgba(theme.text_primary))
@@ -1811,7 +2287,7 @@ fn render_new_pane_matrix(
                     div()
                         .flex()
                         .items_center()
-                        .gap(logical_px(tokens::SPACING_S))
+                        .gap(logical_px(MATRIX_SLOT_COL_GAP_PX))
                         .flex_shrink_0()
                         .child(chat_cell)
                         .child(console_cell),
@@ -1819,7 +2295,238 @@ fn render_new_pane_matrix(
         );
     }
 
-    table.into_any_element()
+    let quick_options = matrix.quick_select_options();
+    let selected_quick_idx = matrix.selected_quick_option_index(&quick_options);
+    let selected_quick_label = quick_options
+        .get(selected_quick_idx)
+        .map_or_else(|| "なし (無効)".to_string(), |(_, label)| label.clone());
+
+    let trigger_border = if quick_picker_open {
+        to_rgba(theme.brand_primary)
+    } else {
+        to_rgba(theme.surface_border)
+    };
+    let trigger_btn = div()
+        .id("settings-quick-pane-select")
+        .role(Role::Button)
+        .aria_label(SharedString::from(format!(
+            "{QUICK_SHORTCUT_LABEL} ショートカット起動先: {selected_quick_label}"
+        )))
+        .focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .flex_1()
+        .min_w_0()
+        .h(logical_px(22.0))
+        .px(logical_px(6.0))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .bg(to_rgba(theme.surface_surface))
+        .border_1()
+        .border_color(trigger_border)
+        .hover(move |s| s.bg(hover_bg))
+        .focus_visible(move |s| s.border_2().border_color(focus_ring))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(logical_px(4.0))
+        .on_click(cx.listener(|shell, _ev, _win, cx| {
+            shell.settings_panel.quick_pane_picker_open =
+                !shell.settings_panel.quick_pane_picker_open;
+            cx.notify();
+        }))
+        .on_key_down(cx.listener(|shell, ev: &gpui::KeyDownEvent, _win, cx| {
+            match ev.keystroke.key.as_str() {
+                "space" | "enter" => {
+                    shell.settings_panel.quick_pane_picker_open =
+                        !shell.settings_panel.quick_pane_picker_open;
+                    cx.notify();
+                }
+                "escape" if shell.settings_panel.quick_pane_picker_open => {
+                    shell.settings_panel.quick_pane_picker_open = false;
+                    cx.notify();
+                }
+                _ => {}
+            }
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_primary))
+                .whitespace_nowrap()
+                .truncate()
+                .child(SharedString::from(selected_quick_label)),
+        )
+        .child(
+            div().flex_shrink_0().child(
+                CreoIcon::new(if quick_picker_open {
+                    CreoIconName::ChevronUp
+                } else {
+                    CreoIconName::ChevronDown
+                })
+                .size(CreoIconSize::Xs)
+                .color(to_hsla(theme.text_tertiary)),
+            ),
+        );
+
+    let mut quick_block = div()
+        .w_full()
+        .min_w_0()
+        .pt(logical_px(tokens::SPACING_XS))
+        .border_t_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .text_color(to_rgba(theme.text_secondary))
+                        .whitespace_nowrap()
+                        .child(SharedString::from(format!("{QUICK_SHORTCUT_LABEL} 起動先"))),
+                )
+                .child(trigger_btn),
+        );
+
+    if quick_picker_open {
+        let active_bg = to_rgba(theme.brand_primary_subtle);
+        let active_border = to_rgba(theme.brand_primary);
+        let active_fg = readable_brand_text(theme, theme.brand_primary_subtle);
+        let transparent = to_rgba(theme.surface_surface).alpha(0.0);
+
+        let mut list = div()
+            .id("settings-quick-pane-options")
+            .role(Role::List)
+            .w_full()
+            .min_w_0()
+            .max_h(logical_px(180.0))
+            .overflow_y_scroll()
+            .track_scroll(quick_picker_scroll)
+            .p(logical_px(tokens::LAYOUT_GAP_TIGHT))
+            .rounded(logical_px(tokens::RADIUS_S))
+            .bg(to_rgba(theme.surface_bg_subtle))
+            .border_1()
+            .border_color(to_rgba(theme.surface_border))
+            .flex()
+            .flex_col()
+            .gap(logical_px(2.0));
+
+        for (idx, (slot_opt, opt_label)) in quick_options.into_iter().enumerate() {
+            let is_selected = idx == selected_quick_idx;
+            let click_slot = slot_opt.clone();
+            let key_slot = slot_opt;
+            let (row_bg, row_border, row_fg, row_weight) = if is_selected {
+                (
+                    active_bg,
+                    active_border,
+                    active_fg,
+                    gpui::FontWeight::SEMIBOLD,
+                )
+            } else {
+                (
+                    transparent,
+                    transparent,
+                    to_rgba(theme.text_primary),
+                    gpui::FontWeight::NORMAL,
+                )
+            };
+
+            let mut item = div()
+                .id(SharedString::from(format!("settings-quick-pane-opt-{idx}")))
+                .role(Role::Button)
+                .aria_label(SharedString::from(opt_label.clone()))
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .w_full()
+                .min_w_0()
+                .px(logical_px(tokens::SPACING_XS))
+                .py(logical_px(3.0))
+                .rounded(logical_px(tokens::RADIUS_XS))
+                .bg(row_bg)
+                .border_1()
+                .border_color(row_border)
+                .hover(move |s| if is_selected { s } else { s.bg(hover_bg) })
+                .focus_visible(move |s| s.border_2().border_color(focus_ring))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(logical_px(tokens::SPACING_XS))
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    shell.settings_panel.quick_pane_picker_open = false;
+                    if let Some(cur) = current_matrix_live(shell)
+                        && let Some((next_matrix, quick)) = cur.set_quick_slot(click_slot.clone())
+                    {
+                        let seq = shell.settings_panel.next_new_pane_seq();
+                        shell.settings_panel.optimistic_new_pane = Some(next_matrix);
+                        let msg = build_quick_pane_ipc(seq, quick.as_ref());
+                        shell.send_sidebar_ipc(&msg);
+                    }
+                    cx.notify();
+                }))
+                .on_key_down(
+                    cx.listener(move |shell, ev: &gpui::KeyDownEvent, _win, cx| {
+                        match ev.keystroke.key.as_str() {
+                            "space" | "enter" => {
+                                shell.settings_panel.quick_pane_picker_open = false;
+                                if let Some(cur) = current_matrix_live(shell)
+                                    && let Some((next_matrix, quick)) =
+                                        cur.set_quick_slot(key_slot.clone())
+                                {
+                                    let seq = shell.settings_panel.next_new_pane_seq();
+                                    shell.settings_panel.optimistic_new_pane = Some(next_matrix);
+                                    let msg = build_quick_pane_ipc(seq, quick.as_ref());
+                                    shell.send_sidebar_ipc(&msg);
+                                }
+                                cx.notify();
+                            }
+                            "escape" => {
+                                shell.settings_panel.quick_pane_picker_open = false;
+                                cx.notify();
+                            }
+                            _ => {}
+                        }
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .font_weight(row_weight)
+                        .text_color(row_fg)
+                        .whitespace_nowrap()
+                        .truncate()
+                        .child(SharedString::from(opt_label)),
+                );
+
+            if is_selected {
+                item = item.child(
+                    div().flex_shrink_0().child(
+                        CreoIcon::new(CreoIconName::Check)
+                            .size(CreoIconSize::Xs)
+                            .color(row_fg),
+                    ),
+                );
+            }
+
+            list = list.child(item);
+        }
+
+        quick_block = quick_block.child(list);
+    }
+
+    table.child(quick_block).into_any_element()
 }
 
 fn render_matrix_slot_cell(
@@ -1831,7 +2538,10 @@ fn render_matrix_slot_cell(
 ) -> AnyElement {
     if !matrix.offers(engine, mode) {
         return div()
-            .w(logical_px(64.0))
+            .w(logical_px(MATRIX_SLOT_COL_WIDTH_PX))
+            .flex()
+            .items_center()
+            .justify_center()
             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
             .text_color(to_rgba(theme.text_tertiary))
             .child("—")
@@ -1840,79 +2550,38 @@ fn render_matrix_slot_cell(
 
     let shown = matrix.is_visible(engine, mode);
     let can_toggle = matrix.can_toggle_visibility(engine, mode);
-    let is_quick = matrix.is_quick(engine, mode);
-
     let toggle_engine = engine.to_string();
-    let quick_engine = engine.to_string();
-
-    let quick_bg = if is_quick {
-        to_rgba(theme.brand_primary_subtle)
-    } else {
-        to_rgba(theme.surface_surface).alpha(0.0)
-    };
-    let quick_border = if is_quick {
-        to_rgba(theme.brand_primary)
-    } else {
-        to_rgba(theme.surface_border)
-    };
-    let quick_fg = if is_quick {
-        to_rgba(theme.brand_primary)
-    } else {
-        to_rgba(theme.text_tertiary)
-    };
+    let aria_label = SharedString::from(format!(
+        "{} {}",
+        engine_display_label(engine),
+        mode_display_label(mode)
+    ));
 
     div()
-        .w(logical_px(64.0))
+        .w(logical_px(MATRIX_SLOT_COL_WIDTH_PX))
         .flex()
         .items_center()
-        .gap(logical_px(4.0))
-        .child(
-            CreoSwitch::new(SharedString::from(format!("np-sw-{engine}-{mode}")), shown)
-                .size(CreoSwitchSize::S)
-                .disabled(!can_toggle)
-                .on_change(cx.listener(move |shell, _next, _win, cx| {
-                    if let Some(cur) = current_matrix_live(shell)
-                        && let Some((next_matrix, hidden)) =
-                            cur.toggle_slot_visibility(&toggle_engine, mode)
-                    {
-                        let seq = shell.settings_panel.next_new_pane_seq();
-                        shell.settings_panel.optimistic_new_pane = Some(next_matrix);
-                        let msg = build_new_pane_hidden_ipc(seq, &hidden);
-                        shell.send_sidebar_ipc(&msg);
-                        cx.notify();
-                    }
-                })),
-        )
-        .child(
-            div()
-                .id(SharedString::from(format!("np-quick-{engine}-{mode}")))
-                .role(Role::Button)
-                .aria_label(SharedString::from(format!(
-                    "Set {engine}/{mode} as {QUICK_SHORTCUT_LABEL}"
-                )))
-                .cursor_pointer()
-                .px(logical_px(4.0))
-                .py(logical_px(1.0))
-                .rounded(logical_px(tokens::RADIUS_XS))
-                .bg(quick_bg)
-                .border_1()
-                .border_color(quick_border)
-                .text_size(logical_px(9.5))
-                .text_color(quick_fg)
-                .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                    if let Some(cur) = current_matrix_live(shell)
-                        && let Some((next_matrix, quick)) =
-                            cur.toggle_quick_slot(&quick_engine, mode)
-                    {
-                        let seq = shell.settings_panel.next_new_pane_seq();
-                        shell.settings_panel.optimistic_new_pane = Some(next_matrix);
-                        let msg = build_quick_pane_ipc(seq, quick.as_ref());
-                        shell.send_sidebar_ipc(&msg);
-                        cx.notify();
-                    }
-                }))
-                .child(QUICK_SHORTCUT_LABEL),
-        )
+        .justify_center()
+        .child(render_xs_switch(
+            SharedString::from(format!("np-sw-{engine}-{mode}")),
+            shown,
+            None,
+            aria_label,
+            !can_toggle,
+            theme,
+            cx.listener(move |shell, _next, _win, cx| {
+                if let Some(cur) = current_matrix_live(shell)
+                    && let Some((next_matrix, hidden)) =
+                        cur.toggle_slot_visibility(&toggle_engine, mode)
+                {
+                    let seq = shell.settings_panel.next_new_pane_seq();
+                    shell.settings_panel.optimistic_new_pane = Some(next_matrix);
+                    let msg = build_new_pane_hidden_ipc(seq, &hidden);
+                    shell.send_sidebar_ipc(&msg);
+                    cx.notify();
+                }
+            }),
+        ))
         .into_any_element()
 }
 
@@ -1990,22 +2659,112 @@ mod tests {
     }
 
     #[test]
-    fn matrix_quick_slot_toggles_and_serializes_none_sentinel() {
-        let m = sample_matrix();
-        assert!(m.is_quick("shell", "tui"));
+    fn quick_select_options_follow_ordered_engines_and_offer_shell_console_only() {
+        let m = NewPaneMatrixState::from_json(&serde_json::json!({
+            "order": ["agy", "claude", "shell"],
+            "hidden": [],
+            "quick": { "engine": "shell", "mode": "tui" },
+            "slots": [
+                { "engine": "claude", "mode": "gui" },
+                { "engine": "claude", "mode": "tui" },
+                { "engine": "agy", "mode": "gui" },
+                { "engine": "agy", "mode": "tui" },
+                { "engine": "shell", "mode": "tui" }
+            ]
+        }))
+        .expect("parse matrix");
 
-        // Clicking current quick slot clears it to None ("none" on wire).
-        let (cleared, quick) = m.toggle_quick_slot("shell", "tui").expect("clear quick");
+        let opts = m.quick_select_options();
+        let labels: Vec<&str> = opts.iter().map(|(_, label)| label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "なし (無効)",
+                "Antigravity · Chat",
+                "Antigravity · Console",
+                "Claude · Chat",
+                "Claude · Console",
+                "Shell · Console",
+            ]
+        );
+        assert_eq!(opts[0].0, None);
+        assert_eq!(
+            opts[1].0,
+            Some(PaneSlot {
+                engine: "agy".into(),
+                mode: "gui".into(),
+            })
+        );
+        assert_eq!(
+            opts[5].0,
+            Some(PaneSlot {
+                engine: "shell".into(),
+                mode: "tui".into(),
+            })
+        );
+        assert_eq!(m.selected_quick_option_index(&opts), 5);
+    }
+
+    #[test]
+    fn quick_select_options_preserves_unknown_quick_slot_without_breaking_selection() {
+        let m = NewPaneMatrixState::from_json(&serde_json::json!({
+            "order": ["claude", "shell"],
+            "hidden": [],
+            "quick": { "engine": "muse", "mode": "gui" },
+            "slots": [
+                { "engine": "claude", "mode": "gui" },
+                { "engine": "shell", "mode": "tui" }
+            ]
+        }))
+        .expect("parse matrix");
+
+        let opts = m.quick_select_options();
+        assert_eq!(opts.len(), 4);
+        assert_eq!(opts[3].1, "Muse · Chat (未提供)");
+        assert_eq!(m.selected_quick_option_index(&opts), 3);
+
+        // Switching away from unknown slot to None or an offered slot succeeds.
+        let (cleared, quick) = m.set_quick_slot(None).expect("clear unknown quick");
         assert!(quick.is_none());
+        let opts_after = cleared.quick_select_options();
+        assert_eq!(opts_after.len(), 3);
+        assert_eq!(cleared.selected_quick_option_index(&opts_after), 0);
+    }
+
+    #[test]
+    fn matrix_set_quick_slot_switches_noops_rejects_unoffered_and_serializes_none() {
+        let m = sample_matrix();
+        let opts = m.quick_select_options();
+        assert_eq!(m.selected_quick_option_index(&opts), 4);
+
+        // Selecting the already active slot is a no-op (no redundant IPC).
+        assert!(
+            m.set_quick_slot(Some(PaneSlot {
+                engine: "shell".into(),
+                mode: "tui".into(),
+            }))
+            .is_none()
+        );
+
+        // Selecting None clears it and serializes the "none" sentinel.
+        let (cleared, quick) = m.set_quick_slot(None).expect("clear quick");
+        assert!(quick.is_none());
+        assert_eq!(cleared.selected_quick_option_index(&opts), 0);
+        assert!(cleared.set_quick_slot(None).is_none());
         let ipc: serde_json::Value =
             serde_json::from_str(&build_quick_pane_ipc(1, quick.as_ref())).unwrap();
         assert_eq!(ipc["quick_pane"], "none");
 
-        // Selecting another offered slot sets it.
+        // Selecting an offered slot sets it and serializes the slot object.
+        let claude_chat = PaneSlot {
+            engine: "claude".into(),
+            mode: "gui".into(),
+        };
         let (set, quick2) = cleared
-            .toggle_quick_slot("claude", "gui")
+            .set_quick_slot(Some(claude_chat.clone()))
             .expect("set claude/gui");
-        assert!(set.is_quick("claude", "gui"));
+        assert_eq!(set.quick, Some(claude_chat));
+        assert_eq!(set.selected_quick_option_index(&opts), 1);
         let ipc2: serde_json::Value =
             serde_json::from_str(&build_quick_pane_ipc(2, quick2.as_ref())).unwrap();
         assert_eq!(
@@ -2014,7 +2773,37 @@ mod tests {
         );
 
         // Unoffered slot is rejected.
-        assert!(set.toggle_quick_slot("shell", "gui").is_none());
+        assert!(
+            set.set_quick_slot(Some(PaneSlot {
+                engine: "shell".into(),
+                mode: "gui".into(),
+            }))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn xs_switch_metrics_and_matrix_reorder_icons_match_compact_spec() {
+        let (track_w, track_h, thumb_d, inset) = xs_switch_metrics();
+        assert_eq!((track_w, track_h, thumb_d, inset), (24.0, 14.0, 10.0, 2.0));
+        assert!(track_w > track_h && track_h == thumb_d + inset * 2.0);
+        assert_eq!(
+            matrix_reorder_icons(),
+            (CreoIconName::ArrowUp, CreoIconName::ArrowDown)
+        );
+
+        // At SIDEBAR_WIDTH_MIN (200px) -> ~165px inner card width, ensure >= 55px stays for engine labels.
+        assert!(MATRIX_SLOT_COL_WIDTH_PX >= track_w + 8.0);
+        let right_cols_w = MATRIX_SLOT_COL_WIDTH_PX * 2.0 + MATRIX_SLOT_COL_GAP_PX;
+        let left_controls_w = MATRIX_REORDER_BTN_W_PX * 2.0
+            + MATRIX_REORDER_BTN_GAP_PX * 2.0
+            + 2.0
+            + tokens::SPACING_XS;
+        let remaining_engine_w = 165.0 - right_cols_w - left_controls_w;
+        assert!(
+            remaining_engine_w >= 55.0,
+            "expected >=55px for engine label at 200px sidebar, got {remaining_engine_w}px"
+        );
     }
 
     #[test]
@@ -2044,5 +2833,100 @@ mod tests {
         assert_eq!(missing.pill_text, "Removed Font (未検出・OS 標準で代替中)");
         assert_eq!(missing.variant, CreoPillVariant::Warning);
         assert!(missing.show_reset);
+    }
+
+    #[test]
+    fn settings_tab_defaults_to_display_and_round_trips_index_and_labels() {
+        assert_eq!(SettingsTab::default(), SettingsTab::Display);
+        assert_eq!(
+            SettingsTab::ALL,
+            [
+                SettingsTab::Display,
+                SettingsTab::Workspace,
+                SettingsTab::System,
+            ]
+        );
+        assert_eq!(
+            SettingsTab::ALL.map(SettingsTab::label),
+            ["表示", "動作", "システム"]
+        );
+        assert_eq!(
+            SettingsTab::ALL.map(SettingsTab::element_id),
+            [
+                "settings-tab-display",
+                "settings-tab-workspace",
+                "settings-tab-system",
+            ]
+        );
+
+        for (idx, tab) in SettingsTab::ALL.iter().enumerate() {
+            assert_eq!(tab.index(), idx);
+            assert_eq!(SettingsTab::from_index(idx), *tab);
+        }
+        assert_eq!(SettingsTab::from_index(99), SettingsTab::Display);
+    }
+
+    #[test]
+    fn settings_tabs_partition_all_sections_without_overlap() {
+        assert_eq!(
+            SettingsTab::Display.sections(),
+            &[
+                SettingsSection::ShortcutHints,
+                SettingsSection::Theme,
+                SettingsSection::Typography,
+            ]
+        );
+        assert_eq!(
+            SettingsTab::Workspace.sections(),
+            &[
+                SettingsSection::DefaultRepoFolder,
+                SettingsSection::DefaultLaneAgent,
+                SettingsSection::NewPaneMatrix,
+            ]
+        );
+        assert_eq!(
+            SettingsTab::System.sections(),
+            &[
+                SettingsSection::CreoAuth,
+                SettingsSection::RuntimeMaintenance,
+            ]
+        );
+
+        let mut seen = HashSet::new();
+        for tab in SettingsTab::ALL {
+            for section in tab.sections() {
+                assert!(
+                    seen.insert(*section),
+                    "section {section:?} appeared in more than one tab"
+                );
+            }
+        }
+        assert_eq!(seen.len(), 8);
+    }
+
+    #[test]
+    fn settings_tab_switch_changes_single_active_tab() {
+        let mut active = SettingsTab::default();
+        assert_eq!(active, SettingsTab::Display);
+        assert!(!switch_settings_tab(&mut active, SettingsTab::Display));
+        assert_eq!(active, SettingsTab::Display);
+
+        assert!(switch_settings_tab(&mut active, SettingsTab::Workspace));
+        assert_eq!(active, SettingsTab::Workspace);
+
+        assert!(switch_settings_tab(&mut active, SettingsTab::System));
+        assert_eq!(active, SettingsTab::System);
+        assert!(!switch_settings_tab(&mut active, SettingsTab::System));
+    }
+
+    #[test]
+    fn shortcut_hints_description_follows_platform_modifier() {
+        let mac = shortcut_hints_description(true);
+        assert!(mac.contains("⌘K"));
+        assert!(!mac.contains("Ctrl+K"));
+
+        let other = shortcut_hints_description(false);
+        assert!(other.contains("Ctrl+K"));
+        assert!(!other.contains("⌘K"));
     }
 }

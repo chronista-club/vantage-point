@@ -540,12 +540,21 @@ pub(super) fn console_switch_root(
     boot: &WindowRuntime,
     lane: String,
     session: u64,
+    prev_root: Option<u32>,
 ) {
     let Some(path) = resolve_repo_path_for_lane(&ui.sidebar_state, &lane) else {
         tracing::warn!("console:switch_root skip — lane の repo 解決失敗 (lane={lane})");
+        console_switch_root_failed(
+            ui,
+            lane,
+            session,
+            prev_root,
+            "Lane が見つかりません".to_string(),
+        );
         return;
     };
     let conn = boot.daemon_conn.clone();
+    let proxy = boot.proxy.clone();
     boot.rt_handle.spawn(async move {
         let payload = serde_json::json!({ "lane": &lane, "session": session });
         match daemon_repo_request(&conn, &path, "conversation_session_switch_root", payload).await {
@@ -565,10 +574,58 @@ pub(super) fn console_switch_root(
                 }
             }
             Err(e) => {
-                tracing::warn!("console:switch_root 失敗 (lane={lane} session={session}): {e}")
+                tracing::warn!("console:switch_root 失敗 (lane={lane} session={session}): {e}");
+                // Prefer authoritative `lanes_list` when daemon is reachable; fall back to local
+                // `prev_root` rollback when daemon is disconnected / timed out.
+                if let Ok(val) =
+                    daemon_repo_request(&conn, &path, "lanes_list", serde_json::json!({})).await
+                    && let Some(lanes_val) = val.get("lanes")
+                    && let Ok(lanes) = serde_json::from_value::<Vec<crate::daemon_wire::LaneInfo>>(
+                        lanes_val.clone(),
+                    )
+                {
+                    let _ = proxy.send_event(AppEvent::LanesLoaded {
+                        repo_path: path,
+                        lanes,
+                        origin: None,
+                    });
+                    let _ = proxy.send_event(AppEvent::ReposError(format!(
+                        "{lane} #{session}: Lead に昇格できませんでした: {e}"
+                    )));
+                } else {
+                    let _ = proxy.send_event(AppEvent::ConsoleSwitchRootFailed {
+                        lane,
+                        attempted_session: session,
+                        prev_root,
+                        error: e,
+                    });
+                }
             }
         }
     });
+}
+
+pub(super) fn console_switch_root_failed(
+    ui: &mut UiState,
+    lane: String,
+    attempted_session: u64,
+    prev_root: Option<u32>,
+    error: String,
+) {
+    if let (Ok(attempted), Some(prev_root)) = (u32::try_from(attempted_session), prev_root) {
+        for lanes in ui.sidebar_state.lanes_by_repo.values_mut() {
+            if let Some(l) = lanes.iter_mut().find(|l| l.address.key() == lane)
+                && let Some(reg) = l.sessions.as_mut()
+                && reg.root == attempted
+                && reg.sessions.iter().any(|s| s.key == prev_root)
+            {
+                reg.root = prev_root;
+            }
+        }
+    }
+    ui.last_error = Some(format!(
+        "{lane} #{attempted_session}: Lead に昇格できませんでした: {error}"
+    ));
 }
 
 pub(super) fn conversation_set_settings(
@@ -993,6 +1050,96 @@ mod tests {
         assert!(
             ui.sessions.terminal_sessions.contains_key("vp/lane/lead"),
             "adding a TUI shell session must spawn terminal_sessions for the lane"
+        );
+    }
+
+    #[test]
+    fn console_switch_root_failed_rolls_back_optimistic_root_when_still_matching_and_present() {
+        let mut ui = test_ui();
+        let lane: crate::daemon_wire::LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+            "cwd": "/repos/vp",
+            "sessions": {
+                "root": 2,
+                "focused": 2,
+                "sessions": [
+                    {"key": 1, "agent": "agy", "mode": "gui", "chat_capable": true},
+                    {"key": 2, "agent": "claude", "mode": "tui", "chat_capable": true},
+                    {"key": 3, "agent": "codex", "mode": "gui", "chat_capable": true}
+                ]
+            }
+        }))
+        .unwrap();
+        ui.sidebar_state
+            .lanes_by_repo
+            .insert("/repos/vp".into(), vec![lane]);
+
+        // 1. Rollback succeeds when `reg.root == attempted_session` and `prev_root` exists.
+        console_switch_root_failed(
+            &mut ui,
+            "vp/lane/lead".into(),
+            2,
+            Some(1),
+            "daemon timeout".into(),
+        );
+        assert_eq!(
+            ui.sidebar_state.lanes_by_repo["/repos/vp"][0]
+                .sessions
+                .as_ref()
+                .map(|r| r.root),
+            Some(1)
+        );
+        assert!(
+            ui.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("vp/lane/lead #2") && e.contains("daemon timeout"))
+        );
+
+        // 2. Does NOT overwrite `reg.root` when an authoritative update moved root elsewhere (#3).
+        ui.sidebar_state.lanes_by_repo.get_mut("/repos/vp").unwrap()[0]
+            .sessions
+            .as_mut()
+            .unwrap()
+            .root = 3;
+        console_switch_root_failed(
+            &mut ui,
+            "vp/lane/lead".into(),
+            2,
+            Some(1),
+            "stale failure".into(),
+        );
+        assert_eq!(
+            ui.sidebar_state.lanes_by_repo["/repos/vp"][0]
+                .sessions
+                .as_ref()
+                .map(|r| r.root),
+            Some(3)
+        );
+
+        // 3. Does NOT roll back to a `prev_root` session that no longer exists in `reg.sessions`.
+        ui.sidebar_state.lanes_by_repo.get_mut("/repos/vp").unwrap()[0]
+            .sessions
+            .as_mut()
+            .unwrap()
+            .root = 2;
+        console_switch_root_failed(
+            &mut ui,
+            "vp/lane/lead".into(),
+            2,
+            Some(99),
+            "disconnected".into(),
+        );
+        assert_eq!(
+            ui.sidebar_state.lanes_by_repo["/repos/vp"][0]
+                .sessions
+                .as_ref()
+                .map(|r| r.root),
+            Some(2)
+        );
+        assert!(
+            ui.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("disconnected"))
         );
     }
 }

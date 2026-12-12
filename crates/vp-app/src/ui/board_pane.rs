@@ -1025,7 +1025,7 @@ pub(crate) fn render_board_pane(
     let selected = resolve_selected_item(&snapshot, override_id).cloned();
     let render_mode = selected.as_ref().map(classify_render_mode);
 
-    let overlay_open = shell.chat_ui.new_pane_menu_open;
+    let overlay_open = shell.chat_ui.new_pane_menu_open || shell.lane_switcher.open;
     let can_show_webview = should_show_child_webview(
         shell.board_ui.open,
         shell.active_section,
