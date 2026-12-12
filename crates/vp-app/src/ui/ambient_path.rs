@@ -97,19 +97,31 @@ pub(crate) struct SweepTiming {
     pub(crate) rest_secs: f32,
 }
 
-/// ツリーの枝（短いパス）のスイープ。
+/// ツリーの枝のスイープ（超スロー: 親から子へ滲むように 5 秒 + 2 秒の休止）。
 pub(crate) const BRANCH_SWEEP: SweepTiming = SweepTiming {
-    sweep_secs: 0.9,
-    rest_secs: 1.4,
+    sweep_secs: 5.0,
+    rest_secs: 2.0,
 };
 
-/// Composer 固定エリア上縁（横幅いっぱい）のスイープ。
+/// Composer 固定エリア上縁（横幅いっぱい）のスイープ（超スロー: 8 秒で横断 + 2.5 秒の休止）。
 pub(crate) const BAND_SWEEP: SweepTiming = SweepTiming {
-    sweep_secs: 1.6,
-    rest_secs: 1.4,
+    sweep_secs: 8.0,
+    rest_secs: 2.5,
 };
 
-/// いまスイープが通過中なら、その進み具合（`0.0..=1.0`、ゆっくり入ってゆっくり抜ける）。
+/// 粘性イージング（Viscous Drag）: 流体の中を抵抗を受けながら押し進むように、進むほどじわっと
+/// 遅くなる ease-out。`1 - (1 - u)^2.15`。
+#[must_use]
+pub(crate) fn viscous_drag(u: f32) -> f32 {
+    let u = if u.is_finite() {
+        u.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    1.0 - (1.0 - u).powf(2.15)
+}
+
+/// いまスイープが通過中なら、その進み具合（`0.0..=1.0`、[`viscous_drag`] 済み）。
 /// 休止中は `None`。`phase_secs` で部品ごとに通過の時刻をずらす。
 #[must_use]
 pub(crate) fn sweep_progress(
@@ -130,9 +142,7 @@ pub(crate) fn sweep_progress(
     if !t.is_finite() || t >= sweep {
         return None;
     }
-    let p = (t / sweep) as f32;
-    // smoothstep: 入りと抜けをやわらかく
-    Some(p * p * (3.0 - 2.0 * p))
+    Some(viscous_drag((t / sweep) as f32))
 }
 
 /// 弧長でパラメータ化した 2D 折れ線（論理 px）。
@@ -325,18 +335,6 @@ pub(crate) fn build_round_stroke_path(
     builder.build().ok()
 }
 
-/// `0` と `total_len` の近くで弱める包絡線。光の筋が端で溶けるように現れ・消える。
-#[inline]
-pub(crate) fn endpoint_envelope(head_s: f32, total_len: f32, fade_zone: f32) -> f32 {
-    if total_len <= 1e-3 || fade_zone <= 1e-3 {
-        return 1.0;
-    }
-    let f = fade_zone.min(total_len * 0.45);
-    let enter = (head_s / f).clamp(0.0, 1.0);
-    let exit = ((total_len - head_s) / f).clamp(0.0, 1.0);
-    enter.min(exit)
-}
-
 #[inline]
 fn with_alpha(mut c: Rgba, alpha: f32) -> Rgba {
     c.a = (c.a * alpha).clamp(0.0, 1.0);
@@ -366,12 +364,61 @@ pub(crate) fn paint_guide_line(
 pub(crate) struct SweepSpec {
     pub(crate) color: Rgba,
     pub(crate) width_px: f32,
-    /// 光の筋の長さ。
-    pub(crate) wisp_len_px: f32,
+    /// 彗星の尾の長さ（先頭が通り抜けた後も、この長さぶん軌跡が残って消えていく）。
+    pub(crate) tail_len_px: f32,
     pub(crate) opacity: f32,
 }
 
-/// 進み具合 `progress`（`0..=1`）の位置に、1 本の淡い光の筋を描く。
+/// 彗星の 1 層（パス上の区間 `[start, end]` と、その層の濃さ・太さ）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CometLayer {
+    pub(crate) start: f32,
+    pub(crate) end: f32,
+    pub(crate) alpha: f32,
+    pub(crate) width_scale: f32,
+}
+
+/// 尾の 7 層（尾の長さに対する割合, 濃さ, 太さ）。尾ほど長く・薄く・細く、指数的に減衰する。
+/// 層は重ねて描くので、先頭に近いほど濃さが積み重なって明るくなる。
+const COMET_TAIL_LAYERS: [(f32, f32, f32); 7] = [
+    (1.00, 0.05, 0.55),
+    (0.72, 0.07, 0.65),
+    (0.52, 0.09, 0.75),
+    (0.37, 0.11, 0.85),
+    (0.26, 0.13, 0.92),
+    (0.18, 0.15, 1.00),
+    (0.12, 0.17, 1.05),
+];
+/// 先端コア（最前部の芯のある輝き）の長さ・濃さ・太さ。
+const COMET_CORE: (f32, f32, f32) = (3.0, 0.55, 1.10);
+
+/// 先頭 `head` の彗星を、パス `[0, total]` にクランプした層の区間に分ける。
+/// `head` は `0` から `total + tail_len` まで進む。先頭が終端を越えた後も尾の区間は終端まで残り、
+/// 短い（明るい）層から順に消えるので、軌跡がすーっと薄れて消え切る。
+#[must_use]
+pub(crate) fn comet_layers(head: f32, total: f32, tail_len: f32) -> Vec<CometLayer> {
+    let mut layers = Vec::with_capacity(COMET_TAIL_LAYERS.len() + 1);
+    let mut push = |len: f32, alpha: f32, width_scale: f32| {
+        let start = (head - len).max(0.0);
+        let end = head.min(total);
+        if end - start > 0.15 {
+            layers.push(CometLayer {
+                start,
+                end,
+                alpha,
+                width_scale,
+            });
+        }
+    };
+    for &(len_frac, alpha, width_scale) in &COMET_TAIL_LAYERS {
+        push(tail_len * len_frac, alpha, width_scale);
+    }
+    let (core_len, core_alpha, core_width) = COMET_CORE;
+    push(core_len, core_alpha, core_width);
+    layers
+}
+
+/// 進み具合 `progress`（`0..=1`）の位置に、1 本の淡い彗星（先端の核 + 長く消えていく尾）を描く。
 /// 先頭が始点から入り、尾が終点から抜け切るまでを `0..=1` に対応させる。
 pub(crate) fn paint_single_sweep(
     window: &mut Window,
@@ -388,26 +435,13 @@ pub(crate) fn paint_single_sweep(
     if peak <= 0.005 {
         return;
     }
-    let wisp_len = spec.wisp_len_px.clamp(3.0, (total * 0.8).max(3.0));
-    let head = progress.clamp(0.0, 1.0) * (total + wisp_len);
-    let visible_mid = (head.min(total) + (head - wisp_len).max(0.0)) * 0.5;
-    let env = endpoint_envelope(visible_mid, total, (wisp_len * 0.6).clamp(3.0, 18.0));
-    if env <= 0.02 {
-        return;
-    }
-
-    // 柔らかい尾から、先頭の細く明るい芯まで 4 段で細らせる
-    const LAYERS: [(f32, f32, f32); 4] = [
-        // (wisp 長に対する割合, alpha の重み, 幅の倍率)
-        (1.00, 0.14, 0.85),
-        (0.64, 0.22, 0.95),
-        (0.34, 0.30, 1.05),
-        (0.14, 0.36, 1.18),
-    ];
-    for &(len_frac, weight, width_scale) in &LAYERS {
-        let sub = poly.extract_subpath((head - wisp_len * len_frac).max(0.0), head.min(total));
-        if let Some(path) = build_round_stroke_path(origin, &sub, spec.width_px * width_scale) {
-            let alpha = (peak * weight * env).clamp(0.0, 0.95);
+    let tail_len = spec.tail_len_px.max(3.0);
+    let head = progress.clamp(0.0, 1.0) * (total + tail_len);
+    for layer in comet_layers(head, total, tail_len) {
+        let sub = poly.extract_subpath(layer.start, layer.end);
+        if let Some(path) = build_round_stroke_path(origin, &sub, spec.width_px * layer.width_scale)
+        {
+            let alpha = (peak * layer.alpha).clamp(0.0, 0.95);
             if alpha > 0.004 {
                 window.paint_path(path, with_alpha(spec.color, alpha));
             }
@@ -448,7 +482,8 @@ pub(crate) fn render_sweep_band(
                 SweepSpec {
                     color,
                     width_px: 1.4,
-                    wisp_len_px: (w * 0.22).clamp(40.0, 160.0),
+                    // 尾はパスの約 43%（最大 220px）
+                    tail_len_px: (w * 0.43).clamp(40.0, 220.0),
                     opacity: tuning.sweep_opacity,
                 },
                 progress,
@@ -668,15 +703,6 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_envelope_fades_cleanly_at_path_boundaries() {
-        assert_eq!(endpoint_envelope(0.0, 100.0, 10.0), 0.0);
-        assert!((endpoint_envelope(5.0, 100.0, 10.0) - 0.5).abs() < 1e-4);
-        assert_eq!(endpoint_envelope(50.0, 100.0, 10.0), 1.0);
-        assert!((endpoint_envelope(95.0, 100.0, 10.0) - 0.5).abs() < 1e-4);
-        assert_eq!(endpoint_envelope(100.0, 100.0, 10.0), 0.0);
-    }
-
-    #[test]
     fn only_active_animates_and_reduced_motion_stops_everything() {
         let t = AmbientTuning::default();
         assert!(AmbientFlowActivity::Active.animates(t));
@@ -690,19 +716,49 @@ mod tests {
     }
 
     #[test]
+    fn sweep_timings_are_ultra_slow_with_a_quiet_rest() {
+        // Composer の帯: 約 7.5〜8.5 秒で横断 + 約 2.5 秒の休止
+        assert!((7.5..=8.5).contains(&BAND_SWEEP.sweep_secs));
+        assert!((BAND_SWEEP.rest_secs - 2.5).abs() < 1e-6);
+        // ツリーの枝: 約 4.5〜5.5 秒で親から子へ + 約 2.0 秒の休止
+        assert!((4.5..=5.5).contains(&BRANCH_SWEEP.sweep_secs));
+        assert!((BRANCH_SWEEP.rest_secs - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn viscous_drag_is_monotonic_with_fixed_ends_and_slows_toward_the_end() {
+        assert_eq!(viscous_drag(0.0), 0.0);
+        assert!((viscous_drag(1.0) - 1.0).abs() < 1e-6);
+        assert_eq!(viscous_drag(-1.0), 0.0);
+        assert!((viscous_drag(2.0) - 1.0).abs() < 1e-6);
+        let mut prev = -1.0_f32;
+        let mut prev_step = f32::MAX;
+        for i in 0..=20 {
+            let u = i as f32 / 20.0;
+            let v = viscous_drag(u);
+            assert!(v >= prev, "monotonic at u={u}");
+            if i > 0 {
+                let step = v - prev;
+                // 抵抗を受けて、進むほど 1 コマの進みが小さくなる
+                assert!(step <= prev_step + 1e-6, "decelerating at u={u}");
+                prev_step = step;
+            }
+            prev = v;
+        }
+        // 式は 1 - (1 - u)^2.15
+        assert!((viscous_drag(0.5) - (1.0 - 0.5_f32.powf(2.15))).abs() < 1e-6);
+    }
+
+    #[test]
     fn single_sweep_passes_once_then_rests_between_passes() {
         let timing = SweepTiming {
             sweep_secs: 1.0,
             rest_secs: 1.5,
         };
-        // 休止は 1.2〜1.6 秒の範囲（既定の間合い）
-        for t in [BRANCH_SWEEP, BAND_SWEEP] {
-            assert!((1.2..=1.6).contains(&t.rest_secs));
-        }
-        // 通過中は 0 → 1 へ単調に進む
+        // 通過中は 0 → 1 へ単調に進む（粘性イージング済み）
         assert_eq!(sweep_progress(0.0, timing, 1.0, 0.0), Some(0.0));
         let mid = sweep_progress(0.5, timing, 1.0, 0.0).unwrap();
-        assert!((mid - 0.5).abs() < 1e-4);
+        assert!((mid - viscous_drag(0.5)).abs() < 1e-4);
         let mut prev = -1.0;
         for i in 0..10 {
             let p = sweep_progress(f64::from(i) * 0.099, timing, 1.0, 0.0).unwrap();
@@ -722,6 +778,46 @@ mod tests {
         // 壊れた値でも落ちない
         assert!(sweep_progress(f64::NAN, timing, 1.0, 0.0).is_none());
         assert!(sweep_progress(0.1, timing, f32::NAN, 0.0).is_some());
+    }
+
+    #[test]
+    fn comet_has_eight_layers_with_a_bright_thin_core_and_long_fading_tail() {
+        let layers = comet_layers(50.0, 100.0, 40.0);
+        assert_eq!(layers.len(), 8);
+        // すべて先頭で終わり、尾ほど長く・薄く・細い
+        for w in layers.windows(2) {
+            assert!(w[0].start <= w[1].start, "longer layers come first");
+            assert!(w[0].alpha <= w[1].alpha, "tail is fainter than the head");
+            assert!(w[0].width_scale <= w[1].width_scale + 1e-6);
+        }
+        assert!(layers.iter().all(|l| (l.end - 50.0).abs() < 1e-4));
+        // 一番長い層は尾の長さ、一番短い層は先端コア（2〜4px）
+        assert!((layers[0].start - 10.0).abs() < 1e-4);
+        let core = layers.last().unwrap();
+        assert!((2.0..=4.0).contains(&(core.end - core.start)));
+        assert!(core.alpha > layers[0].alpha * 3.0);
+    }
+
+    #[test]
+    fn comet_tail_lingers_after_the_head_passes_the_end_and_fades_out() {
+        let total = 100.0;
+        let tail = 40.0;
+        // 入り始めは始点でクランプされる
+        let entering = comet_layers(5.0, total, tail);
+        assert!(entering.iter().all(|l| l.start >= 0.0));
+
+        // 先頭が終端を越えても、尾は終端まで残る
+        let passed = comet_layers(total + 10.0, total, tail);
+        assert!(!passed.is_empty());
+        assert!(passed.iter().all(|l| (l.end - total).abs() < 1e-4));
+        // 明るい先端の層から先に消え、残る尾ほど薄い（すーっと消える）
+        let peak = |ls: &[CometLayer]| ls.iter().map(|l| l.alpha).fold(0.0_f32, f32::max);
+        let later = comet_layers(total + 30.0, total, tail);
+        assert!(later.len() < passed.len());
+        assert!(peak(&later) < peak(&passed));
+        // 尾まで抜け切ったら何も残らない
+        assert!(comet_layers(total + tail, total, tail).is_empty());
+        assert!(comet_layers(total + tail + 5.0, total, tail).is_empty());
     }
 
     #[test]

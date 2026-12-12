@@ -317,7 +317,8 @@ pub(crate) fn tree_guide_canvas(
                         SweepSpec {
                             color: style.sweep_color,
                             width_px: 1.5,
-                            wisp_len_px: (poly.total_len() * 0.5).clamp(4.0, 12.0),
+                            // 尾は枝の長さの約 75%
+                            tail_len_px: (poly.total_len() * 0.75).clamp(4.0, 40.0),
                             opacity: style.tuning.sweep_opacity,
                         },
                         progress,
