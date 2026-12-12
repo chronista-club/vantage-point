@@ -1,8 +1,8 @@
 //! Composer 直上の 1 行 Engine Control Strip。
 //!
-//! - 上端に硬い `border-top` の代わりに、見えない水平パスに沿って粒子が流れるアンビエントライン
-//!   （応答中・思考中は速く、待機中はゆっくり）
-//! - 左に Context スピードメーター（下部の欠けた 270° ドーナツ + `{pct}%`、70% / 85% で色が変わる）
+//! - Strip と入力欄は落ち着いた面（`surface_bg_subtle`）の 1 つの固定エリア。応答中・思考中・tool
+//!   実行中だけ、エリア上縁を 1 本の淡い光が左端から右端へ横切る（[`render_composer_sweep_band`]）
+//! - 左に Context スピードメーター（下部の欠けた 270° ドーナツの 2 層の弧 + `{pct}%`、70% / 85% で色が変わる）
 //! - その右に Agent アイコンと、engine の設定を地トーンの常時チップで並べる
 //!   （Claude / VP Code: Model / Effort / Permission、Codex: Model / Effort / Permissions、
 //!   ACP: 動的 options、候補が未着なら読み取り専用ラベル）
@@ -30,8 +30,7 @@ use super::model::{
 use crate::daemon_wire::LaneSessionEntryWire;
 use crate::ui::VpShell;
 use crate::ui::ambient_path::{
-    AmbientFlowActivity, AmbientTuning, render_ambient_horizontal_stream,
-    render_context_speedometer_gauge,
+    AmbientFlowActivity, AmbientTuning, render_context_speedometer_gauge, render_sweep_band,
 };
 
 /// Context 使用率の色の段階。
@@ -55,7 +54,7 @@ pub(crate) fn context_gauge_tone(pct: u8) -> ContextGaugeTone {
     }
 }
 
-/// アンビエントラインの流れ（応答中・思考中・tool 実行中は速く、それ以外はゆっくり）。
+/// Composer 固定エリアの状態（応答中・思考中・tool 実行中は `Active` でスイープが通り、それ以外は静止）。
 #[must_use]
 pub(crate) fn engine_strip_activity(chat: &ChatState) -> AmbientFlowActivity {
     if chat.is_streaming
@@ -762,7 +761,25 @@ fn render_full_access_confirm(
         .into_any_element()
 }
 
-/// Composer 直上の Engine Control Strip。
+/// Composer 固定エリアの上縁の極細帯。応答中・思考中・tool 実行中だけ、左端から右端へ
+/// 1 本の淡い光が横切る（待機中は何も描かず、面の差だけの静かな固定エリア）。
+pub(crate) fn render_composer_sweep_band(
+    shell: &VpShell,
+    chat: &ChatState,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = cx.creo_theme();
+    let metrics = crate::ui::editor_host::read_editor_metrics(&shell.editor_host, cx);
+    let tuning = AmbientTuning::from_metrics(&metrics, cx.creo_reduced_motion());
+    render_sweep_band(
+        2.0,
+        to_rgba(theme.brand_primary),
+        engine_strip_activity(chat),
+        tuning,
+    )
+}
+
+/// Composer 直上の Engine Control Strip（固定エリアの背景は呼び出し側が敷く）。
 pub(crate) fn render_engine_strip(
     shell: &VpShell,
     lane: &str,
@@ -772,23 +789,7 @@ pub(crate) fn render_engine_strip(
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let theme = cx.creo_theme();
-    let reduced_motion = cx.creo_reduced_motion();
-    let metrics = crate::ui::editor_host::read_editor_metrics(&shell.editor_host, cx);
-    let tuning = AmbientTuning::from_metrics(&metrics, reduced_motion);
-    let activity = engine_strip_activity(chat);
     let model = build_engine_strip(entry, chat);
-
-    let line_particle = match activity {
-        AmbientFlowActivity::Active => to_rgba(theme.brand_primary),
-        AmbientFlowActivity::Calm | AmbientFlowActivity::Focused => to_rgba(theme.text_secondary),
-    };
-    let ambient_line = render_ambient_horizontal_stream(
-        4.0,
-        to_rgba(theme.text_tertiary),
-        line_particle,
-        activity,
-        tuning,
-    );
 
     let mut row = div()
         .w_full()
@@ -818,8 +819,6 @@ pub(crate) fn render_engine_strip(
                     16.0,
                     to_rgba(theme.text_tertiary),
                     progress,
-                    activity,
-                    tuning,
                 ))
                 .child(
                     div()
@@ -866,11 +865,10 @@ pub(crate) fn render_engine_strip(
         .w_full()
         .flex_shrink_0()
         .px(logical_px(tokens::SPACING_M))
-        .pb(logical_px(2.0))
+        .pt(logical_px(4.0))
         .flex()
         .flex_col()
-        .gap(logical_px(2.0))
-        .child(ambient_line);
+        .gap(logical_px(2.0));
 
     if let Some(chip) = open_chip {
         strip = strip.child(render_chip_picker(chip, lane, session_key, cx));

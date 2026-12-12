@@ -23,9 +23,9 @@ pub const FIELD_SHOW_BRANCH_META: &str = "sidebar.show.branch_meta";
 pub const FIELD_TERMINAL_FONT_SIZE: &str = "terminal.font_size";
 pub const FIELD_CHAT_STATUS_MAX_CHARS: &str = "chat.status.max_chars";
 pub const FIELD_CHAT_ACTIVITY_MAX_CHARS: &str = "chat.activity.max_chars";
-pub const FIELD_AMBIENT_PARTICLE_SPEED: &str = "ambient.particle.speed";
-pub const FIELD_AMBIENT_PARTICLE_OPACITY: &str = "ambient.particle.opacity";
-pub const FIELD_AMBIENT_TRACK_OPACITY: &str = "ambient.track.opacity";
+pub const FIELD_AMBIENT_SWEEP_SPEED: &str = "ambient.sweep.speed";
+pub const FIELD_AMBIENT_SWEEP_OPACITY: &str = "ambient.sweep.opacity";
+pub const FIELD_AMBIENT_GUIDE_OPACITY: &str = "ambient.guide.opacity";
 pub const FIELD_APP_VERSION: &str = "app.version";
 
 pub const DEFAULT_LRAIL_WIDTH_PX: f32 = 48.0;
@@ -35,9 +35,9 @@ pub const DEFAULT_LRAIL_ICON_SIZE_PX: f32 = 18.0;
 pub const DEFAULT_TERMINAL_FONT_SIZE_PX: f32 = crate::terminal::view::DEFAULT_TERMINAL_FONT_SIZE_PX;
 pub const DEFAULT_CHAT_STATUS_MAX_CHARS: usize = 64;
 pub const DEFAULT_CHAT_ACTIVITY_MAX_CHARS: usize = 80;
-pub const DEFAULT_AMBIENT_PARTICLE_SPEED: f32 = 1.0;
-pub const DEFAULT_AMBIENT_PARTICLE_OPACITY: f32 = 0.52;
-pub const DEFAULT_AMBIENT_TRACK_OPACITY: f32 = 0.06;
+pub const DEFAULT_AMBIENT_SWEEP_SPEED: f32 = 1.0;
+pub const DEFAULT_AMBIENT_SWEEP_OPACITY: f32 = 0.55;
+pub const DEFAULT_AMBIENT_GUIDE_OPACITY: f32 = 0.38;
 
 pub const LRAIL_WIDTH_MIN: f64 = 40.0;
 pub const LRAIL_WIDTH_MAX: f64 = 96.0;
@@ -51,10 +51,10 @@ pub const CHAT_MAX_CHARS_MIN: f64 = 16.0;
 pub const CHAT_MAX_CHARS_MAX: f64 = 240.0;
 pub const AMBIENT_SPEED_MIN: f64 = 0.1;
 pub const AMBIENT_SPEED_MAX: f64 = 3.0;
-pub const AMBIENT_PARTICLE_OPACITY_MIN: f64 = 0.05;
-pub const AMBIENT_PARTICLE_OPACITY_MAX: f64 = 1.0;
-pub const AMBIENT_TRACK_OPACITY_MIN: f64 = 0.0;
-pub const AMBIENT_TRACK_OPACITY_MAX: f64 = 0.40;
+pub const AMBIENT_SWEEP_OPACITY_MIN: f64 = 0.05;
+pub const AMBIENT_SWEEP_OPACITY_MAX: f64 = 1.0;
+pub const AMBIENT_GUIDE_OPACITY_MIN: f64 = 0.0;
+pub const AMBIENT_GUIDE_OPACITY_MAX: f64 = 1.0;
 
 /// Live layout & display values sampled from [`CreoEditorHost`] during `VpShell::render`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -70,9 +70,9 @@ pub(crate) struct EditorMetrics {
     pub(crate) terminal_font_size: f32,
     pub(crate) chat_status_max_chars: usize,
     pub(crate) chat_activity_max_chars: usize,
-    pub(crate) ambient_particle_speed: f32,
-    pub(crate) ambient_particle_opacity: f32,
-    pub(crate) ambient_track_opacity: f32,
+    pub(crate) ambient_sweep_speed: f32,
+    pub(crate) ambient_sweep_opacity: f32,
+    pub(crate) ambient_guide_opacity: f32,
 }
 
 impl Default for EditorMetrics {
@@ -89,9 +89,9 @@ impl Default for EditorMetrics {
             terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE_PX,
             chat_status_max_chars: DEFAULT_CHAT_STATUS_MAX_CHARS,
             chat_activity_max_chars: DEFAULT_CHAT_ACTIVITY_MAX_CHARS,
-            ambient_particle_speed: DEFAULT_AMBIENT_PARTICLE_SPEED,
-            ambient_particle_opacity: DEFAULT_AMBIENT_PARTICLE_OPACITY,
-            ambient_track_opacity: DEFAULT_AMBIENT_TRACK_OPACITY,
+            ambient_sweep_speed: DEFAULT_AMBIENT_SWEEP_SPEED,
+            ambient_sweep_opacity: DEFAULT_AMBIENT_SWEEP_OPACITY,
+            ambient_guide_opacity: DEFAULT_AMBIENT_GUIDE_OPACITY,
         }
     }
 }
@@ -227,9 +227,9 @@ pub(crate) fn vp_editor_fields(initial_sidebar_width: f32) -> Vec<EditorFieldSpe
         .semantic("typography")
         .order(11),
         EditorFieldSpec::number(
-            FIELD_AMBIENT_PARTICLE_SPEED,
-            "Ambient Particle Flow Speed",
-            f64::from(DEFAULT_AMBIENT_PARTICLE_SPEED),
+            FIELD_AMBIENT_SWEEP_SPEED,
+            "Ambient Sweep Speed",
+            f64::from(DEFAULT_AMBIENT_SWEEP_SPEED),
             AMBIENT_SPEED_MIN,
             AMBIENT_SPEED_MAX,
             0.1,
@@ -239,22 +239,22 @@ pub(crate) fn vp_editor_fields(initial_sidebar_width: f32) -> Vec<EditorFieldSpe
         .semantic("motion")
         .order(12),
         EditorFieldSpec::number(
-            FIELD_AMBIENT_PARTICLE_OPACITY,
-            "Ambient Particle Stream Opacity",
-            f64::from(DEFAULT_AMBIENT_PARTICLE_OPACITY),
-            AMBIENT_PARTICLE_OPACITY_MIN,
-            AMBIENT_PARTICLE_OPACITY_MAX,
+            FIELD_AMBIENT_SWEEP_OPACITY,
+            "Ambient Sweep Light Opacity",
+            f64::from(DEFAULT_AMBIENT_SWEEP_OPACITY),
+            AMBIENT_SWEEP_OPACITY_MIN,
+            AMBIENT_SWEEP_OPACITY_MAX,
             0.03,
         )
         .group("ambient")
         .semantic("display")
         .order(13),
         EditorFieldSpec::number(
-            FIELD_AMBIENT_TRACK_OPACITY,
-            "Ambient Base Path Opacity",
-            f64::from(DEFAULT_AMBIENT_TRACK_OPACITY),
-            AMBIENT_TRACK_OPACITY_MIN,
-            AMBIENT_TRACK_OPACITY_MAX,
+            FIELD_AMBIENT_GUIDE_OPACITY,
+            "Ambient Guide Line Opacity",
+            f64::from(DEFAULT_AMBIENT_GUIDE_OPACITY),
+            AMBIENT_GUIDE_OPACITY_MIN,
+            AMBIENT_GUIDE_OPACITY_MAX,
             0.02,
         )
         .group("ambient")
@@ -281,8 +281,7 @@ pub(crate) fn vp_editor_tree() -> Vec<EditorTreeNode> {
                 EditorTreeNode::new("vp-sidebar", "sidebar", "Sidebar Panel").knob_count(5),
                 EditorTreeNode::new("vp-terminal", "terminal", "Terminal Console").knob_count(1),
                 EditorTreeNode::new("vp-chat", "chat", "Main Chat Status").knob_count(2),
-                EditorTreeNode::new("vp-ambient", "ambient", "Ambient Particle Stream")
-                    .knob_count(3),
+                EditorTreeNode::new("vp-ambient", "ambient", "Ambient Guide & Sweep").knob_count(3),
                 EditorTreeNode::new("vp-status-strip", "status", "Status Strip").knob_count(1),
             ]),
     ]
@@ -321,9 +320,9 @@ pub(crate) fn bind_vp_editor_tree_fields(core: &mut creo_ui_gpui::EditorHostCore
     core.bind_node_fields(
         "vp-ambient",
         vec![
-            FIELD_AMBIENT_PARTICLE_SPEED.into(),
-            FIELD_AMBIENT_PARTICLE_OPACITY.into(),
-            FIELD_AMBIENT_TRACK_OPACITY.into(),
+            FIELD_AMBIENT_SWEEP_SPEED.into(),
+            FIELD_AMBIENT_SWEEP_OPACITY.into(),
+            FIELD_AMBIENT_GUIDE_OPACITY.into(),
         ],
     );
     core.bind_node_fields("vp-status-strip", vec![FIELD_STATUS_HEIGHT.into()]);
@@ -378,26 +377,20 @@ pub(crate) fn metrics_from_core(core: &creo_ui_gpui::EditorHostCore) -> EditorMe
             ),
             defaults.chat_activity_max_chars,
         ),
-        ambient_particle_speed: core
-            .get_f32(
-                FIELD_AMBIENT_PARTICLE_SPEED,
-                defaults.ambient_particle_speed,
-            )
+        ambient_sweep_speed: core
+            .get_f32(FIELD_AMBIENT_SWEEP_SPEED, defaults.ambient_sweep_speed)
             .clamp(AMBIENT_SPEED_MIN as f32, AMBIENT_SPEED_MAX as f32),
-        ambient_particle_opacity: core
-            .get_f32(
-                FIELD_AMBIENT_PARTICLE_OPACITY,
-                defaults.ambient_particle_opacity,
-            )
+        ambient_sweep_opacity: core
+            .get_f32(FIELD_AMBIENT_SWEEP_OPACITY, defaults.ambient_sweep_opacity)
             .clamp(
-                AMBIENT_PARTICLE_OPACITY_MIN as f32,
-                AMBIENT_PARTICLE_OPACITY_MAX as f32,
+                AMBIENT_SWEEP_OPACITY_MIN as f32,
+                AMBIENT_SWEEP_OPACITY_MAX as f32,
             ),
-        ambient_track_opacity: core
-            .get_f32(FIELD_AMBIENT_TRACK_OPACITY, defaults.ambient_track_opacity)
+        ambient_guide_opacity: core
+            .get_f32(FIELD_AMBIENT_GUIDE_OPACITY, defaults.ambient_guide_opacity)
             .clamp(
-                AMBIENT_TRACK_OPACITY_MIN as f32,
-                AMBIENT_TRACK_OPACITY_MAX as f32,
+                AMBIENT_GUIDE_OPACITY_MIN as f32,
+                AMBIENT_GUIDE_OPACITY_MAX as f32,
             ),
     }
 }
@@ -451,9 +444,9 @@ pub(crate) fn init_vp_editor_host<T>(
         host.bind_node_fields(
             "vp-ambient",
             vec![
-                FIELD_AMBIENT_PARTICLE_SPEED.into(),
-                FIELD_AMBIENT_PARTICLE_OPACITY.into(),
-                FIELD_AMBIENT_TRACK_OPACITY.into(),
+                FIELD_AMBIENT_SWEEP_SPEED.into(),
+                FIELD_AMBIENT_SWEEP_OPACITY.into(),
+                FIELD_AMBIENT_GUIDE_OPACITY.into(),
             ],
         );
         host.bind_node_fields("vp-status-strip", vec![FIELD_STATUS_HEIGHT.into()]);

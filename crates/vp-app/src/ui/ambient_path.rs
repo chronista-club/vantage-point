@@ -1,8 +1,10 @@
-//! アンビエントパスの粒子ストリーム描画（`gpui::canvas` + `gpui::PathBuilder::stroke`）。
+//! アンビエントパスの描画（`gpui::canvas` + `gpui::PathBuilder::stroke`）。
 //!
-//! 硬い実線の区切り線やツリー罫線の代わりに、ほとんど見えないガイドパスを敷き、
-//! その上を細長い光の粒（wisp）が流れる。共通運命（Gestalt common-fate）で構造・階層・稼働を
-//! 感じ取れるようにし、画面は散らかさない。流すのは稼働中（`Active`）だけで、待機中は静止させる。
+//! - 構造は、地トーンの細いガイド線（[`paint_guide_line`]）や面の差で静かに見せる
+//! - 稼働中（`Active`）だけ、1 本の淡い光がパスの始点から終点へゆっくり 1 回通り抜け、
+//!   心地よい休止を挟んでまた通る（シングルスイープ。[`sweep_progress`] / [`paint_single_sweep`]）
+//! - 待機中・reduced motion では完全に静止し、`request_animation_frame` もしない
+//!   （GPUI ではフレーム要求が root view 全体の再描画になるため、動き = 稼働の合図に絞る）
 
 use std::f32::consts::PI;
 use std::sync::LazyLock;
@@ -16,8 +18,8 @@ use gpui::{
 
 static AMBIENT_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-/// プロセス起動からの単調増加秒。再描画をまたいでも粒子の位相が途切れない。
-/// （部品ごとのタイマーで流れがリセットされないようにする）
+/// プロセス起動からの単調増加秒。再描画をまたいでもスイープの位相が途切れない。
+/// （部品ごとのタイマーでリセットされないようにする）
 #[inline]
 pub(crate) fn ambient_elapsed_secs() -> f32 {
     AMBIENT_EPOCH.elapsed().as_secs_f32()
@@ -26,9 +28,12 @@ pub(crate) fn ambient_elapsed_secs() -> f32 {
 /// `EditorMetrics`（Live Editor の `vp-ambient` ノード）から取るチューニング値。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct AmbientTuning {
+    /// スイープの速さの倍率（通過も休止もこの倍率で縮む）。
     pub(crate) speed_mult: f32,
-    pub(crate) particle_opacity: f32,
-    pub(crate) track_opacity: f32,
+    /// スイープの光の濃さ。
+    pub(crate) sweep_opacity: f32,
+    /// ガイド線の濃さ。
+    pub(crate) guide_opacity: f32,
     pub(crate) reduced_motion: bool,
 }
 
@@ -36,8 +41,8 @@ impl Default for AmbientTuning {
     fn default() -> Self {
         Self {
             speed_mult: 1.0,
-            particle_opacity: 0.52,
-            track_opacity: 0.06,
+            sweep_opacity: 0.55,
+            guide_opacity: 0.38,
             reduced_motion: false,
         }
     }
@@ -53,53 +58,77 @@ impl AmbientTuning {
         reduced_motion: bool,
     ) -> Self {
         Self {
-            speed_mult: metrics.ambient_particle_speed,
-            particle_opacity: metrics.ambient_particle_opacity,
-            track_opacity: metrics.ambient_track_opacity,
+            speed_mult: metrics.ambient_sweep_speed,
+            sweep_opacity: metrics.ambient_sweep_opacity,
+            guide_opacity: metrics.ambient_guide_opacity,
             reduced_motion,
         }
     }
 }
 
-/// アンビエントパスの流れの強さ。
+/// パスの状態。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AmbientFlowActivity {
-    /// 待機中（idle lane / 待機中の composer）。粒は静止して構造だけを見せる。
+    /// 待機中。静止。
     Calm,
-    /// 選択中の枝。粒は静止させ、少し明るく見せる。
+    /// 選択中。静止（色で示す）。
     Focused,
-    /// 稼働中の agent / 応答のストリーミング。粒が流れる（このときだけフレームを要求する）。
+    /// 稼働中の agent / 応答中・思考中・tool 実行中。シングルスイープが通る。
     Active,
 }
 
 impl AmbientFlowActivity {
-    /// 粒の流れる速さ。流れるのは `Active` だけ。
-    ///
-    /// 流れを描き続けるには毎フレーム `request_animation_frame` が要り、GPUI ではそれが root view
-    /// （`VpShell`）全体の再描画になる。待機中まで流すと、何もしていない間もアプリ全体が
-    /// 60〜120Hz で描き直され続けるので、動き = 稼働の合図に絞る。
-    #[inline]
-    pub(crate) fn base_speed_px_per_sec(self) -> f32 {
-        match self {
-            Self::Calm | Self::Focused => 0.0,
-            Self::Active => 46.0,
-        }
-    }
-
-    /// この流れのために次のフレームを要求するか（`Active` かつ reduced motion でない）。
+    /// スイープを動かすか（= 次のフレームを要求するか）。`Active` かつ reduced motion でないときだけ。
     #[inline]
     pub(crate) fn animates(self, tuning: AmbientTuning) -> bool {
-        !tuning.reduced_motion && self.base_speed_px_per_sec() > 0.0
+        self == Self::Active && !tuning.reduced_motion
     }
+}
 
-    #[inline]
-    pub(crate) fn opacity_factor(self) -> f32 {
-        match self {
-            Self::Calm => 0.72,
-            Self::Focused => 0.95,
-            Self::Active => 1.15,
-        }
+/// シングルスイープの間合い（速さの倍率 1.0 のとき）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SweepTiming {
+    /// 始点から終点まで通り抜ける時間。
+    pub(crate) sweep_secs: f32,
+    /// 通り抜けてから次の通過までの静かな休止。
+    pub(crate) rest_secs: f32,
+}
+
+/// ツリーの枝（短いパス）のスイープ。
+pub(crate) const BRANCH_SWEEP: SweepTiming = SweepTiming {
+    sweep_secs: 0.9,
+    rest_secs: 1.4,
+};
+
+/// Composer 固定エリア上縁（横幅いっぱい）のスイープ。
+pub(crate) const BAND_SWEEP: SweepTiming = SweepTiming {
+    sweep_secs: 1.6,
+    rest_secs: 1.4,
+};
+
+/// いまスイープが通過中なら、その進み具合（`0.0..=1.0`、ゆっくり入ってゆっくり抜ける）。
+/// 休止中は `None`。`phase_secs` で部品ごとに通過の時刻をずらす。
+#[must_use]
+pub(crate) fn sweep_progress(
+    elapsed_secs: f32,
+    timing: SweepTiming,
+    speed_mult: f32,
+    phase_secs: f32,
+) -> Option<f32> {
+    let mult = if speed_mult.is_finite() {
+        speed_mult.max(0.05)
+    } else {
+        1.0
+    };
+    let sweep = (timing.sweep_secs / mult).max(0.05);
+    let rest = (timing.rest_secs / mult).max(0.0);
+    let t = (elapsed_secs + phase_secs).rem_euclid(sweep + rest);
+    if !t.is_finite() || t >= sweep {
+        return None;
     }
+    let p = t / sweep;
+    // smoothstep: 入りと抜けをやわらかく
+    Some(p * p * (3.0 - 2.0 * p))
 }
 
 /// 弧長でパラメータ化した 2D 折れ線（論理 px）。
@@ -205,29 +234,6 @@ impl AmbientPolyline {
         Self::from_points(pts)
     }
 
-    /// 画面座標の円弧（`0°` = 右 / +X、`90°` = 下 / +Y、時計回りが正）。
-    #[must_use]
-    pub(crate) fn arc_degrees(
-        cx: f32,
-        cy: f32,
-        radius: f32,
-        start_deg: f32,
-        sweep_deg: f32,
-        steps: usize,
-    ) -> Self {
-        if radius <= 0.0 || sweep_deg.abs() <= 0.05 {
-            return Self::from_points(Vec::new());
-        }
-        let n = steps.max(2);
-        let mut pts = Vec::with_capacity(n + 1);
-        for i in 0..=n {
-            let t = i as f32 / n as f32;
-            let rad = (start_deg + sweep_deg * t).to_radians();
-            pts.push((cx + radius * rad.cos(), cy + radius * rad.sin()));
-        }
-        Self::from_points(pts)
-    }
-
     /// 弧長 `s`（`0.0 ..= total_len`）の位置 `(x, y)` を補間する。
     #[must_use]
     pub(crate) fn sample_at(&self, s: f32) -> Option<(f32, f32)> {
@@ -258,7 +264,7 @@ impl AmbientPolyline {
     }
 
     /// 曲線に沿った `[s_start, s_end]` の部分折れ線を取り出す。
-    /// 途中の折れ点を残すので、粒は角丸や円弧に沿って曲がる。
+    /// 途中の折れ点を残すので、光の筋は角丸に沿って曲がる。
     #[must_use]
     pub(crate) fn extract_subpath(&self, s_start: f32, s_end: f32) -> Vec<(f32, f32)> {
         if self.points.len() < 2 || self.total_len <= 1e-4 {
@@ -315,7 +321,7 @@ pub(crate) fn build_round_stroke_path(
     builder.build().ok()
 }
 
-/// `0` と `total_len` の近くで弱める包絡線。粒が端で溶けるように現れ・消える。
+/// `0` と `total_len` の近くで弱める包絡線。光の筋が端で溶けるように現れ・消える。
 #[inline]
 pub(crate) fn endpoint_envelope(head_s: f32, total_len: f32, fade_zone: f32) -> f32 {
     if total_len <= 1e-3 || fade_zone <= 1e-3 {
@@ -327,62 +333,62 @@ pub(crate) fn endpoint_envelope(head_s: f32, total_len: f32, fade_zone: f32) -> 
     enter.min(exit)
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct StreamPaintSpec {
-    pub(crate) track_color: Rgba,
-    pub(crate) particle_color: Rgba,
-    pub(crate) track_width_px: f32,
-    pub(crate) particle_width_px: f32,
-    pub(crate) spacing_px: f32,
-    pub(crate) wisp_len_px: f32,
-    pub(crate) phase_seed: f32,
-    pub(crate) activity: AmbientFlowActivity,
-    pub(crate) tuning: AmbientTuning,
-}
-
 #[inline]
 fn with_alpha(mut c: Rgba, alpha: f32) -> Rgba {
     c.a = (c.a * alpha).clamp(0.0, 1.0);
     c
 }
 
-/// ほとんど見えないガイドの線と、`poly` に沿った細い光の粒を描く。
-pub(crate) fn paint_ambient_stream(
+/// 地トーンの細いガイド線（静止）。
+pub(crate) fn paint_guide_line(
     window: &mut Window,
     origin: Point<Pixels>,
     poly: &AmbientPolyline,
-    spec: StreamPaintSpec,
-    elapsed_secs: f32,
+    color: Rgba,
+    width_px: f32,
+    alpha: f32,
+) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.004 {
+        return;
+    }
+    if let Some(path) = build_round_stroke_path(origin, poly.points(), width_px) {
+        window.paint_path(path, with_alpha(color, alpha));
+    }
+}
+
+/// シングルスイープの光の見た目。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SweepSpec {
+    pub(crate) color: Rgba,
+    pub(crate) width_px: f32,
+    /// 光の筋の長さ。
+    pub(crate) wisp_len_px: f32,
+    pub(crate) opacity: f32,
+}
+
+/// 進み具合 `progress`（`0..=1`）の位置に、1 本の淡い光の筋を描く。
+/// 先頭が始点から入り、尾が終点から抜け切るまでを `0..=1` に対応させる。
+pub(crate) fn paint_single_sweep(
+    window: &mut Window,
+    origin: Point<Pixels>,
+    poly: &AmbientPolyline,
+    spec: SweepSpec,
+    progress: f32,
 ) {
     let total = poly.total_len();
     if total < 2.0 {
         return;
     }
-
-    // Layer 0: Near-invisible base guide path ("ラインも見えない系" — subtle whisper of the path)
-    let track_alpha = spec.tuning.track_opacity.clamp(0.0, 0.5);
-    if track_alpha > 0.004
-        && let Some(track_path) =
-            build_round_stroke_path(origin, poly.points(), spec.track_width_px)
-    {
-        window.paint_path(track_path, with_alpha(spec.track_color, track_alpha));
+    let peak = spec.opacity.clamp(0.0, 1.0);
+    if peak <= 0.005 {
+        return;
     }
-
-    // Layer 1..4: Tapered elongated wisps ("球よりは見える、パスに沿ってうっすら流れている")
-    let wisp_len = spec.wisp_len_px.clamp(4.0, (total * 0.72).max(4.5));
-    let spacing = spec.spacing_px.max(wisp_len * 1.45).max(12.0);
-    let cycle_span = ((total + wisp_len) / spacing).ceil().max(1.0) * spacing;
-    let count = (cycle_span / spacing).round().max(1.0) as usize;
-
-    let speed = if !spec.activity.animates(spec.tuning) {
-        0.0
-    } else {
-        spec.activity.base_speed_px_per_sec() * spec.tuning.speed_mult.max(0.05)
-    };
-    let travel = (elapsed_secs * speed + spec.phase_seed * spacing).rem_euclid(cycle_span);
-    let peak_opacity =
-        (spec.tuning.particle_opacity * spec.activity.opacity_factor()).clamp(0.0, 1.0);
-    if peak_opacity <= 0.005 {
+    let wisp_len = spec.wisp_len_px.clamp(3.0, (total * 0.8).max(3.0));
+    let head = progress.clamp(0.0, 1.0) * (total + wisp_len);
+    let visible_mid = (head.min(total) + (head - wisp_len).max(0.0)) * 0.5;
+    let env = endpoint_envelope(visible_mid, total, (wisp_len * 0.6).clamp(3.0, 18.0));
+    if env <= 0.02 {
         return;
     }
 
@@ -394,74 +400,54 @@ pub(crate) fn paint_ambient_stream(
         (0.34, 0.30, 1.05),
         (0.14, 0.36, 1.18),
     ];
-
-    let fade_zone = (wisp_len * 0.55).clamp(3.0, 14.0);
-
-    for idx in 0..count {
-        let head = (travel + idx as f32 * spacing).rem_euclid(cycle_span);
-        if head <= 0.2 || head - wisp_len >= total {
-            continue;
-        }
-        let visible_mid = (head.min(total) + (head - wisp_len).max(0.0)) * 0.5;
-        let env = endpoint_envelope(visible_mid, total, fade_zone);
-        if env <= 0.02 {
-            continue;
-        }
-
-        for &(len_frac, weight, width_scale) in &LAYERS {
-            let seg_start = (head - wisp_len * len_frac).max(0.0);
-            let seg_end = head.min(total);
-            let sub = poly.extract_subpath(seg_start, seg_end);
-            if let Some(path) =
-                build_round_stroke_path(origin, &sub, spec.particle_width_px * width_scale)
-            {
-                let alpha = (peak_opacity * weight * env).clamp(0.0, 0.95);
-                if alpha > 0.004 {
-                    window.paint_path(path, with_alpha(spec.particle_color, alpha));
-                }
+    for &(len_frac, weight, width_scale) in &LAYERS {
+        let sub = poly.extract_subpath((head - wisp_len * len_frac).max(0.0), head.min(total));
+        if let Some(path) = build_round_stroke_path(origin, &sub, spec.width_px * width_scale) {
+            let alpha = (peak * weight * env).clamp(0.0, 0.95);
+            if alpha > 0.004 {
+                window.paint_path(path, with_alpha(spec.color, alpha));
             }
         }
     }
 }
 
-/// Composer の Engine Control Strip の上端に敷く、水平のアンビエント粒子ライン
-/// （CSS の硬い border の代わり）。
-pub(crate) fn render_ambient_horizontal_stream(
+/// Composer 固定エリアの上縁に敷く極細の帯。稼働中だけ、左端から右端へ 1 本の淡い光が
+/// スーッと横切る（待機中は何も描かない = 面の差だけの静かな固定エリア）。
+pub(crate) fn render_sweep_band(
     height_px: f32,
-    track_color: Rgba,
-    particle_color: Rgba,
+    color: Rgba,
     activity: AmbientFlowActivity,
     tuning: AmbientTuning,
 ) -> AnyElement {
     canvas(
         |bounds, _window, _cx| bounds,
         move |bounds: Bounds<Pixels>, _, window, _cx| {
-            let w = (bounds.size.width.as_f32()).max(0.0);
-            let h = (bounds.size.height.as_f32()).max(1.0);
+            if !activity.animates(tuning) {
+                return;
+            }
+            window.request_animation_frame();
+            let w = bounds.size.width.as_f32().max(0.0);
+            let h = bounds.size.height.as_f32().max(1.0);
             if w < 8.0 {
                 return;
             }
-            if activity.animates(tuning) {
-                window.request_animation_frame();
-            }
-            let y = h * 0.5;
-            let poly = AmbientPolyline::horizontal(y, 2.0, (w - 2.0).max(4.0));
-            paint_ambient_stream(
+            let Some(progress) =
+                sweep_progress(ambient_elapsed_secs(), BAND_SWEEP, tuning.speed_mult, 0.0)
+            else {
+                return;
+            };
+            let poly = AmbientPolyline::horizontal(h * 0.5, 0.0, w);
+            paint_single_sweep(
                 window,
                 bounds.origin,
                 &poly,
-                StreamPaintSpec {
-                    track_color,
-                    particle_color,
-                    track_width_px: 1.0,
-                    particle_width_px: 1.45,
-                    spacing_px: 96.0,
-                    wisp_len_px: 34.0,
-                    phase_seed: 0.17,
-                    activity,
-                    tuning,
+                SweepSpec {
+                    color,
+                    width_px: 1.4,
+                    wisp_len_px: (w * 0.22).clamp(40.0, 160.0),
+                    opacity: tuning.sweep_opacity,
                 },
-                ambient_elapsed_secs(),
+                progress,
             );
         },
     )
@@ -553,14 +539,12 @@ pub(crate) fn build_speedometer_arc_stroke(
 }
 
 /// 2 層の下部欠けドーナツで Context 使用率を描く（`gpui::canvas` + `PathBuilder::stroke`）。
-/// 稼働中は、塗られた弧に沿って光の粒が巡る。
+/// 背景リング（Track）と使用率の弧（Progress）だけのクリアな割合表示で、動かない。
 pub(crate) fn render_context_speedometer_gauge(
     pct: u8,
     size_px: f32,
     track_color: Rgba,
     progress_color: Rgba,
-    activity: AmbientFlowActivity,
-    tuning: AmbientTuning,
 ) -> AnyElement {
     let geom = compute_speedometer_arc(pct);
     canvas(
@@ -570,21 +554,14 @@ pub(crate) fn render_context_speedometer_gauge(
             if side < 8.0 {
                 return;
             }
-            if activity.animates(tuning) && geom.clamped_pct > 0 {
-                window.request_animation_frame();
-            }
-
             let stroke_w = 1.85_f32;
             let radius = (side * 0.5 - stroke_w - 0.6).max(3.0);
-            let local_cx = bounds.size.width.as_f32() * 0.5;
-            let local_cy = bounds.size.height.as_f32() * 0.5 + 0.5;
             let center = point(
-                bounds.origin.x + px(local_cx),
-                bounds.origin.y + px(local_cy),
+                bounds.origin.x + px(bounds.size.width.as_f32() * 0.5),
+                bounds.origin.y + px(bounds.size.height.as_f32() * 0.5 + 0.5),
             );
 
             // 1 層目: 下部の欠けた 270° の背景リング（控えめ）
-            let track_alpha = (tuning.track_opacity * 2.4).clamp(0.10, 0.28);
             if let Some(track_path) = build_speedometer_arc_stroke(
                 center,
                 radius,
@@ -592,59 +569,18 @@ pub(crate) fn render_context_speedometer_gauge(
                 geom.full_sweep_deg,
                 stroke_w,
             ) {
-                window.paint_path(track_path, with_alpha(track_color, track_alpha));
+                window.paint_path(track_path, with_alpha(track_color, 0.24));
             }
 
-            // 2 層目: 使用率ぶんの弧（0%..=pct%）+ 弧に沿って流れる粒
-            if geom.progress_sweep_deg > 0.5 {
-                if let Some(prog_path) = build_speedometer_arc_stroke(
-                    center,
-                    radius,
-                    geom.start_deg,
-                    geom.progress_sweep_deg,
-                    stroke_w,
-                ) {
-                    window.paint_path(prog_path, with_alpha(progress_color, 0.48));
-                }
-
-                // 塗られた弧に沿って、現在値へ向かって巡る光の芯
-                let arc_poly = AmbientPolyline::arc_degrees(
-                    local_cx,
-                    local_cy,
-                    radius,
-                    geom.start_deg,
-                    geom.progress_sweep_deg,
-                    32,
-                );
-                if arc_poly.total_len() >= 3.5 {
-                    paint_ambient_stream(
-                        window,
-                        bounds.origin,
-                        &arc_poly,
-                        StreamPaintSpec {
-                            track_color: Rgba {
-                                r: 0.0,
-                                g: 0.0,
-                                b: 0.0,
-                                a: 0.0,
-                            },
-                            particle_color: progress_color,
-                            track_width_px: 0.0,
-                            particle_width_px: stroke_w * 1.05,
-                            spacing_px: (arc_poly.total_len() * 0.95).max(14.0),
-                            wisp_len_px: (arc_poly.total_len() * 0.42).clamp(4.0, 14.0),
-                            phase_seed: 0.35,
-                            activity,
-                            tuning: AmbientTuning {
-                                track_opacity: 0.0,
-                                particle_opacity: (tuning.particle_opacity * 1.25)
-                                    .clamp(0.25, 0.95),
-                                ..tuning
-                            },
-                        },
-                        ambient_elapsed_secs(),
-                    );
-                }
+            // 2 層目: 使用率ぶんの弧（0%..=pct%）
+            if let Some(prog_path) = build_speedometer_arc_stroke(
+                center,
+                radius,
+                geom.start_deg,
+                geom.progress_sweep_deg,
+                stroke_w,
+            ) {
+                window.paint_path(prog_path, with_alpha(progress_color, 0.9));
             }
         },
     )
@@ -728,7 +664,16 @@ mod tests {
     }
 
     #[test]
-    fn only_active_streams_animate_and_reduced_motion_stops_everything() {
+    fn endpoint_envelope_fades_cleanly_at_path_boundaries() {
+        assert_eq!(endpoint_envelope(0.0, 100.0, 10.0), 0.0);
+        assert!((endpoint_envelope(5.0, 100.0, 10.0) - 0.5).abs() < 1e-4);
+        assert_eq!(endpoint_envelope(50.0, 100.0, 10.0), 1.0);
+        assert!((endpoint_envelope(95.0, 100.0, 10.0) - 0.5).abs() < 1e-4);
+        assert_eq!(endpoint_envelope(100.0, 100.0, 10.0), 0.0);
+    }
+
+    #[test]
+    fn only_active_animates_and_reduced_motion_stops_everything() {
         let t = AmbientTuning::default();
         assert!(AmbientFlowActivity::Active.animates(t));
         assert!(!AmbientFlowActivity::Focused.animates(t));
@@ -741,11 +686,37 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_envelope_fades_cleanly_at_path_boundaries() {
-        assert_eq!(endpoint_envelope(0.0, 100.0, 10.0), 0.0);
-        assert!((endpoint_envelope(5.0, 100.0, 10.0) - 0.5).abs() < 1e-4);
-        assert_eq!(endpoint_envelope(50.0, 100.0, 10.0), 1.0);
-        assert!((endpoint_envelope(95.0, 100.0, 10.0) - 0.5).abs() < 1e-4);
-        assert_eq!(endpoint_envelope(100.0, 100.0, 10.0), 0.0);
+    fn single_sweep_passes_once_then_rests_between_passes() {
+        let timing = SweepTiming {
+            sweep_secs: 1.0,
+            rest_secs: 1.5,
+        };
+        // 休止は 1.2〜1.6 秒の範囲（既定の間合い）
+        for t in [BRANCH_SWEEP, BAND_SWEEP] {
+            assert!((1.2..=1.6).contains(&t.rest_secs));
+        }
+        // 通過中は 0 → 1 へ単調に進む
+        assert_eq!(sweep_progress(0.0, timing, 1.0, 0.0), Some(0.0));
+        let mid = sweep_progress(0.5, timing, 1.0, 0.0).unwrap();
+        assert!((mid - 0.5).abs() < 1e-4);
+        let mut prev = -1.0;
+        for i in 0..10 {
+            let p = sweep_progress(i as f32 * 0.099, timing, 1.0, 0.0).unwrap();
+            assert!(p > prev);
+            prev = p;
+        }
+        // 通り抜けた後は休止（光は出ない）
+        assert_eq!(sweep_progress(1.0, timing, 1.0, 0.0), None);
+        assert_eq!(sweep_progress(2.4, timing, 1.0, 0.0), None);
+        // 周期 2.5 秒でまた通る（1 回の周期に 1 本だけ）
+        assert_eq!(sweep_progress(2.5, timing, 1.0, 0.0), Some(0.0));
+        // 速さ 2 倍なら通過も休止も半分
+        assert_eq!(sweep_progress(0.6, timing, 2.0, 0.0), None);
+        assert_eq!(sweep_progress(1.25, timing, 2.0, 0.0), Some(0.0));
+        // 位相をずらせる
+        assert_eq!(sweep_progress(0.0, timing, 1.0, 1.2), None);
+        // 壊れた値でも落ちない
+        assert!(sweep_progress(f32::NAN, timing, 1.0, 0.0).is_none());
+        assert!(sweep_progress(0.1, timing, f32::NAN, 0.0).is_some());
     }
 }

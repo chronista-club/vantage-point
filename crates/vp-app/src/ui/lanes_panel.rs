@@ -3,7 +3,8 @@
 //! - ① `CURRENT` list: running repos stay in their `ordered_repos` order. Only the active repo
 //!   (the one owning the Main Pane lane) switches **in place** from flat rows to a 3-level nested
 //!   tree (`project > ╰─ lead > ├─ sub-lane / ╰─ sub-lane`) with a vertical panel-reveal transition.
-//!   Tree guidelines are near-invisible paths with flowing light wisps (`lanes_tree` +
+//!   Tree guidelines are thin ground-toned rounded-elbow lines; only working branches carry a single
+//!   light sweep (`lanes_tree` +
 //!   `ambient_path`), and the active repo card is smooth-scrolled into a comfortable Lside position
 //! - ② Other running repos render as flat 1D lane rows (clicking any lane makes its repo active)
 //! - ③ Bottom-docked `PAUSED` Shelf: collapsible drawer with instant 0ms optimistic `PAUSED <-> CURRENT`
@@ -3167,7 +3168,7 @@ fn render_focus_lane_item(
     };
 
     // 3 段ネストツリーのガター（`project > ╰─ lead > ├─ sub-lane / ╰─ sub-lane`）。
-    // 幾何は `focus_lane_guides`、描画は見えない枝パスに沿って粒子が流れる canvas。
+    // 幾何は `focus_lane_guides`、描画は極細の canvas 線（稼働中の枝だけシングルスイープ）。
     let guides = focus_lane_guides(opts.role, lane_row_dot_center_y(metrics.card_padding));
     let working = is_lane_working(lane);
     let base_style = TreeGuideStyle::for_branch(&theme, opts.tuning, false, false, 0.0);

@@ -1,8 +1,8 @@
 //! Lanes サイドバーの 3 段ネストツリー（`project > lead > sub-lane`）のガイド線と、
 //! アクティブ Repo を Lside の見やすい位置へ滑らかに運ぶスクロール計算。
 //!
-//! - ガイド線は硬い `div` 罫線ではなく、[`super::ambient_path`] の見えない枝パスに沿って
-//!   親から子へ光の粒子がうっすら流れる `canvas` ガターとして描く
+//! - ガイド線は `canvas` の極細の丸エルボー線（地トーン）。稼働中の枝だけ、[`super::ambient_path`]
+//!   のシングルスイープで親から子へ 1 本の淡い光が間合いを置いて通る
 //! - 幾何（どこに幹を立て、どこで枝を折るか）は純粋関数 [`tree_guide_polylines`] に閉じ込め、
 //!   描画（[`tree_guide_canvas`]）と分けてテストする
 //! - スクロールの目標位置・イージングも純粋関数（[`focus_scroll_target`] / [`scroll_anim_offset`]）
@@ -13,8 +13,8 @@ use creo_ui_gpui::{CreoTheme, logical_px, to_rgba};
 use gpui::{AnyElement, Bounds, IntoElement, ParentElement, Pixels, Rgba, Styled, canvas, div};
 
 use super::ambient_path::{
-    AmbientFlowActivity, AmbientPolyline, AmbientTuning, StreamPaintSpec, ambient_elapsed_secs,
-    paint_ambient_stream,
+    AmbientFlowActivity, AmbientPolyline, AmbientTuning, BRANCH_SWEEP, SweepSpec,
+    ambient_elapsed_secs, paint_guide_line, paint_single_sweep, sweep_progress,
 };
 
 // ── 幾何の定数 ─────────────────────────────────────────────────────────────────────────────
@@ -136,7 +136,7 @@ pub(crate) enum GuidePart {
     Branch,
 }
 
-/// ガイド線を、粒子が親 → 子へ流れる向きの折れ線に展開する（高さ `height` のガター内）。
+/// ガイド線を、親 → 子の向き（スイープが通る向き）の折れ線に展開する（高さ `height` のガター内）。
 #[must_use]
 pub(crate) fn tree_guide_polylines(
     guide: TreeGuide,
@@ -189,39 +189,47 @@ pub(crate) fn tree_guide_polylines(
     }
 }
 
-/// ガイド線の色と流れの強さ。
+/// ツリーのガイド線の太さ（静かで上品な極細線）。
+pub(crate) const TREE_GUIDE_WIDTH_PX: f32 = 1.15;
+
+/// ガイド線の色と状態。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TreeGuideStyle {
-    pub(crate) track_color: Rgba,
-    pub(crate) particle_color: Rgba,
+    /// 静止しているガイド線の色。
+    pub(crate) line_color: Rgba,
+    /// ガイド線の濃さ。
+    pub(crate) line_alpha: f32,
+    /// 稼働中に通るスイープの光の色。
+    pub(crate) sweep_color: Rgba,
     pub(crate) activity: AmbientFlowActivity,
     pub(crate) tuning: AmbientTuning,
-    pub(crate) phase_seed: f32,
+    /// スイープの通過時刻のずらし（秒）。
+    pub(crate) phase_secs: f32,
 }
 
 impl TreeGuideStyle {
-    /// 枝の状態から色と流れを決める。アクティブな枝は `brand_primary`、稼働中だけ粒が流れ、
-    /// それ以外は地トーンで静止。
+    /// 枝の状態から色と動きを決める。アクティブな枝は `brand_primary` の線、それ以外は地トーンの
+    /// 極細線。稼働中の枝だけ、親から子へ 1 本の淡い光が間合いを置いて通る。
     #[must_use]
     pub(crate) fn for_branch(
         theme: &CreoTheme,
         tuning: AmbientTuning,
         is_active: bool,
         is_working: bool,
-        phase_seed: f32,
+        phase_secs: f32,
     ) -> Self {
-        let activity = branch_activity(is_active, is_working);
-        let particle_color = if is_active {
-            to_rgba(theme.brand_primary)
+        let (line_color, line_alpha) = if is_active {
+            (to_rgba(theme.brand_primary), 0.85)
         } else {
-            to_rgba(theme.text_secondary)
+            (to_rgba(theme.text_tertiary), tuning.guide_opacity)
         };
         Self {
-            track_color: to_rgba(theme.text_tertiary),
-            particle_color,
-            activity,
+            line_color,
+            line_alpha,
+            sweep_color: to_rgba(theme.brand_primary),
+            activity: branch_activity(is_active, is_working),
             tuning,
-            phase_seed,
+            phase_secs,
         }
     }
 }
@@ -266,7 +274,8 @@ impl TreeGuideStyles {
 }
 
 /// ガイド線を描く `canvas`（親の大きさいっぱい。呼び出し側で幅・位置を決める）。
-/// 次のフレームを要求するのは、稼働中で粒が流れる部分があるときだけ。
+/// 線は常に静止して描き、稼働中の部分にだけシングルスイープを重ねる。次のフレームを要求するのは
+/// そのときだけ。
 pub(crate) fn tree_guide_canvas(
     guide: TreeGuide,
     styles: TreeGuideStyles,
@@ -279,32 +288,44 @@ pub(crate) fn tree_guide_canvas(
             if polylines.is_empty() {
                 return;
             }
-            if polylines.iter().any(|(_, part)| {
-                let style = styles.for_part(*part);
-                style.activity.animates(style.tuning)
-            }) {
-                window.request_animation_frame();
-            }
             let elapsed = ambient_elapsed_secs();
-            for (idx, (poly, part)) in polylines.iter().enumerate() {
+            let mut animating = false;
+            for (poly, part) in &polylines {
                 let style = styles.for_part(*part);
-                paint_ambient_stream(
+                paint_guide_line(
                     window,
                     bounds.origin,
                     poly,
-                    StreamPaintSpec {
-                        track_color: style.track_color,
-                        particle_color: style.particle_color,
-                        track_width_px: 1.0,
-                        particle_width_px: 1.35,
-                        spacing_px: 30.0,
-                        wisp_len_px: 9.0,
-                        phase_seed: style.phase_seed + idx as f32 * 0.37,
-                        activity: style.activity,
-                        tuning: style.tuning,
-                    },
-                    elapsed,
+                    style.line_color,
+                    TREE_GUIDE_WIDTH_PX,
+                    style.line_alpha,
                 );
+                if !style.activity.animates(style.tuning) {
+                    continue;
+                }
+                animating = true;
+                if let Some(progress) = sweep_progress(
+                    elapsed,
+                    BRANCH_SWEEP,
+                    style.tuning.speed_mult,
+                    style.phase_secs,
+                ) {
+                    paint_single_sweep(
+                        window,
+                        bounds.origin,
+                        poly,
+                        SweepSpec {
+                            color: style.sweep_color,
+                            width_px: 1.5,
+                            wisp_len_px: (poly.total_len() * 0.5).clamp(4.0, 12.0),
+                            opacity: style.tuning.sweep_opacity,
+                        },
+                        progress,
+                    );
+                }
+            }
+            if animating {
+                window.request_animation_frame();
             }
         },
     )

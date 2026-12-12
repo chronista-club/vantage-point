@@ -907,7 +907,19 @@ pub(crate) fn render_chat_view(
     if let Some(pf) = pending_followup_dock {
         root = root.child(pf);
     }
-    root.child(engine_strip).child(composer).into_any_element()
+    // Composer 固定エリア: 上縁の極細帯（稼働中だけシングルスイープ）+ Engine Strip + 入力欄を、
+    // 落ち着いた面の 1 ブロックとして静かに区切る
+    let sweep_band = super::engine_strip::render_composer_sweep_band(shell, &chat, cx);
+    let composer_area = div()
+        .w_full()
+        .flex_shrink_0()
+        .bg(to_rgba(cx.creo_theme().surface_bg_subtle))
+        .flex()
+        .flex_col()
+        .child(sweep_band)
+        .child(engine_strip)
+        .child(composer);
+    root.child(composer_area).into_any_element()
 }
 
 fn render_jump_to_bottom_bar(chat: &ChatState, cx: &mut Context<VpShell>) -> AnyElement {
@@ -3674,9 +3686,6 @@ fn render_composer(
         .w_full()
         .px(logical_px(tokens::SPACING_M))
         .py(logical_px(tokens::SPACING_S))
-        .bg(to_rgba(theme.surface_bg_subtle))
-        .border_t_1()
-        .border_color(to_rgba(theme.surface_border_subtle))
         .flex()
         .flex_col()
         .gap(logical_px(tokens::SPACING_XS));
