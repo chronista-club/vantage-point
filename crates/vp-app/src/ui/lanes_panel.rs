@@ -1,10 +1,11 @@
 //! Lanes sidebar panel — 3-layer spatial model:
 //! - Pin Deck (`4×2` quick jump & MIDI pin slots)
-//! - ① Focus Spotlight Card: active repo promoted to top with tree view (`lead` root + pixel-aligned
-//!   `├─` / `╰─` sub-lane guidelines), ground-toned repo controls (`⏸` Pause / `+` Sub / `↻` / `🗑`),
-//!   and inline `+ Sub` creation form
-//! - ② Other Current Flat List: flat 1D lane list for all other running repos (clicking any lane
-//!   promotes its repo to ① Focus Spotlight with spring animation)
+//! - ① `CURRENT` list: running repos stay in their `ordered_repos` order. Only the active repo
+//!   (the one owning the Main Pane lane) switches **in place** from flat rows to a 3-level nested
+//!   tree (`project > ╰─ lead > ├─ sub-lane / ╰─ sub-lane`) with a vertical panel-reveal transition.
+//!   Tree guidelines are near-invisible paths with flowing light wisps (`lanes_tree` +
+//!   `ambient_path`), and the active repo card is smooth-scrolled into a comfortable Lside position
+//! - ② Other running repos render as flat 1D lane rows (clicking any lane makes its repo active)
 //! - ③ Bottom-docked `PAUSED` Shelf: collapsible drawer with instant 0ms optimistic `PAUSED <-> CURRENT`
 //!   transitions and automatic focus handoff on pause
 //! - Full lane actions preserved: `flow_state` badge, git meta, `now` line, Pin `#N`, Restart/Delete,
@@ -19,7 +20,7 @@ use std::time::{Duration, Instant};
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
     CreoIconSize, CreoInput, CreoListGap, CreoPill, CreoPillSize, CreoPillVariant, CreoScrollList,
-    CreoSelect, CreoSpatialExt, CreoSurface, DeckDirection, PeekAxis, PresenceDot, PresenceState,
+    CreoSelect, CreoSpatialExt, CreoSurface, PeekAxis, PresenceDot, PresenceState,
     SurfaceElevation, SurfacePadding, logical_px, readable_brand_text, to_hsla, to_rgba, tokens,
 };
 use gpui::{
@@ -29,11 +30,21 @@ use gpui::{
 };
 
 use super::VpShell;
+use super::ambient_path::AmbientTuning;
 use super::devices_panel::{
     PIN_SLOT_COUNT, PinLaneTarget, PinSettings, resolve_assignable_lane, restore_pin_settings,
 };
 pub use super::devices_panel::{first_free_pin_slot, pin_number_of, pin_number_of_target};
 use super::editor_host::EditorMetrics;
+use super::lanes_tree::{
+    FOCUS_SCROLL_DURATION, FOCUS_SCROLL_FRAME, FOCUS_SCROLL_MARGIN_PX,
+    FOCUS_SCROLL_MEASURE_RETRIES, FocusLaneRole, LEAD_DOT_DIAMETER_PX, LEAD_ROW_PAD_LEFT_PX,
+    PROJECT_DOT_DIAMETER_PX, PROJECT_HEADER_PAD_X_PX, SUB_DOT_DIAMETER_PX, SUB_ROW_PAD_LEFT_PX,
+    SUB_ROW_WRAP_PAD_Y_PX, TREE_L1_TRUNK_X, TREE_L2_TRUNK_X, TreeGuide, TreeGuideStyle,
+    focus_lane_guides, focus_row_is_compact, focus_scroll_target, lane_row_dot_center_y,
+    lane_row_pad_y, project_header_stub_top, render_tree_gutter, render_tree_stub_overlay,
+    scroll_anim_offset,
+};
 pub use super::midi_navigation::parse_hex_rgba;
 use crate::chat::model::ChatState;
 use crate::daemon_wire::{LaneInfo, LaneSessionEntryWire};
@@ -76,6 +87,10 @@ pub(crate) struct LanesSpatialState {
     pub(crate) has_initialized_focus: bool,
     pub(crate) last_focus_repo_path: Option<String>,
     pub(crate) focus_spotlight_gen: u64,
+    /// アクティブ Repo が変わり、そのツリーカードを Lside の見やすい位置へ運ぶ要求が残っている。
+    pub(crate) pending_focus_scroll: bool,
+    /// スムーズスクロールの世代。新しい要求が来たら古いアニメーションタスクを止める。
+    pub(crate) scroll_anim_gen: u64,
     pub(crate) collapsed_focus_trees: HashSet<String>,
     pub(crate) paused_drawer_open: bool,
     pub(crate) paused_drawer_gen: u64,
@@ -97,6 +112,8 @@ impl LanesSpatialState {
             has_initialized_focus: false,
             last_focus_repo_path: None,
             focus_spotlight_gen: 0,
+            pending_focus_scroll: false,
+            scroll_anim_gen: 0,
             collapsed_focus_trees: HashSet::new(),
             paused_drawer_open: false,
             paused_drawer_gen: 0,
@@ -268,10 +285,27 @@ impl LanesSpatialState {
             self.last_focus_repo_path = current_focus_path.map(str::to_string);
             if current_focus_path.is_some() {
                 self.focus_spotlight_gen = self.focus_spotlight_gen.wrapping_add(1).max(1);
+                self.pending_focus_scroll = true;
                 return true;
             }
         }
         false
+    }
+
+    /// 残っているスクロール要求を取り出す（1 回の Repo 切替につき 1 回だけ `true`）。
+    pub(crate) fn take_focus_scroll_request(&mut self) -> bool {
+        std::mem::take(&mut self.pending_focus_scroll)
+    }
+
+    /// 新しいスムーズスクロールを始め、その世代を返す（古い世代は無効になる）。
+    pub(crate) fn begin_scroll_anim(&mut self) -> u64 {
+        self.scroll_anim_gen = self.scroll_anim_gen.wrapping_add(1);
+        self.scroll_anim_gen
+    }
+
+    /// `anim_gen` がまだ最新のスムーズスクロールか。
+    pub(crate) fn is_scroll_anim_current(&self, anim_gen: u64) -> bool {
+        self.scroll_anim_gen == anim_gen
     }
 
     pub(crate) fn toggle_paused_drawer(&mut self) {
@@ -303,11 +337,60 @@ pub(crate) struct FlatCurrentLaneRow {
     pub(crate) is_resuming: bool,
 }
 
+/// `CURRENT` リストの 1 Repo ぶん（= スクロールリストの 1 item）。
+#[derive(Debug, Clone)]
+pub(crate) enum CurrentRepoEntry {
+    /// アクティブ Repo。元の並び位置のまま 3 段ツリー（`project > lead > sub-lane`）で出す。
+    FocusedTree(FocusRepoView),
+    /// それ以外の稼働 Repo。lane ごとのフラット行（lane が無ければ Repo の仮置き行 1 本）。
+    FlatRows(Vec<FlatCurrentLaneRow>),
+}
+
+impl CurrentRepoEntry {
+    #[cfg(test)]
+    pub(crate) fn repo_path(&self) -> &str {
+        match self {
+            Self::FocusedTree(focus) => focus.repo.path.as_str(),
+            Self::FlatRows(rows) => rows.first().map_or("", |r| r.repo.path.as_str()),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct LanesPartition {
-    pub(crate) focus: Option<FocusRepoView>,
-    pub(crate) other_current_rows: Vec<FlatCurrentLaneRow>,
+    /// `ordered_repos` の順を保った稼働 Repo。アクティブ Repo 1 件だけが `FocusedTree`。
+    pub(crate) current_entries: Vec<CurrentRepoEntry>,
     pub(crate) paused_repos: Vec<RepoPaneState>,
+}
+
+impl LanesPartition {
+    /// アクティブ Repo のツリー。
+    pub(crate) fn focus(&self) -> Option<&FocusRepoView> {
+        self.current_entries.iter().find_map(|e| match e {
+            CurrentRepoEntry::FocusedTree(focus) => Some(focus),
+            CurrentRepoEntry::FlatRows(_) => None,
+        })
+    }
+
+    /// アクティブ Repo が `current_entries` の何番目か（= スクロールリストの item 位置の元）。
+    pub(crate) fn focus_entry_index(&self) -> Option<usize> {
+        self.current_entries
+            .iter()
+            .position(|e| matches!(e, CurrentRepoEntry::FocusedTree(_)))
+    }
+
+    /// フラット行だけを並び順に取り出す（テスト用）。
+    #[cfg(test)]
+    pub(crate) fn flat_rows(&self) -> Vec<&FlatCurrentLaneRow> {
+        self.current_entries
+            .iter()
+            .filter_map(|e| match e {
+                CurrentRepoEntry::FlatRows(rows) => Some(rows.iter()),
+                CurrentRepoEntry::FocusedTree(_) => None,
+            })
+            .flatten()
+            .collect()
+    }
 }
 
 /// Returns `true` when the live daemon repo state is an active/running lifecycle state.
@@ -366,10 +449,13 @@ pub(crate) fn preferred_root_lane<'a>(
     root.or_else(|| children.into_iter().next())
 }
 
-/// Deterministically project registered repos and lanes into the 3-layer spatial model:
-/// 1. `focus`: single active repo in tree mode (`lead` root + derived `sub-lane` children)
-/// 2. `other_current_rows`: flat 1D lane list for all other current repos
-/// 3. `paused_repos`: stopped / optimistically-pausing repos for the bottom-docked shelf
+/// 登録 Repo と lane を、インプレースの 3 層モデルへ決定論的に投影する:
+/// 1. `current_entries`: 稼働 Repo を `ordered_repos` の順のまま並べ、アクティブ Repo 1 件だけを
+///    `FocusedTree`（`lead` root + 派生 `sub-lane`）、残りを `FlatRows` にする
+/// 2. `paused_repos`: 停止中 / 楽観的に停止中の Repo（下部の `PAUSED` シェルフ）
+///
+/// アクティブ Repo の決め方: `pending_focus_repo_path` → `!devices_active` のときの
+/// `active_lane_address` の所属 Repo → 先頭の稼働 Repo。
 pub(crate) fn partition_repos_and_lanes(
     state: &SidebarState,
     spatial: &LanesSpatialState,
@@ -388,8 +474,7 @@ pub(crate) fn partition_repos_and_lanes(
 
     if current_repos.is_empty() {
         return LanesPartition {
-            focus: None,
-            other_current_rows: Vec::new(),
+            current_entries: Vec::new(),
             paused_repos,
         };
     }
@@ -415,57 +500,51 @@ pub(crate) fn partition_repos_and_lanes(
     };
 
     let focus_idx = pending_idx.or(active_idx).unwrap_or(0);
-    let focus_repo = current_repos[focus_idx];
-    let focus_lanes = state
-        .lanes_by_repo
-        .get(&focus_repo.path)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let focus_origin = state
-        .origin_by_repo
-        .get(&focus_repo.path)
-        .map(String::as_str);
-    let (root_ref, sub_refs) = split_focus_repo_lanes(focus_lanes, focus_origin);
-    let focus = Some(FocusRepoView {
-        repo: focus_repo.clone(),
-        root_lane: root_ref.cloned(),
-        sub_lanes: sub_refs.into_iter().cloned().collect(),
-        is_resuming: spatial.optimistic_resuming.contains_key(&focus_repo.path),
-    });
 
-    let mut other_current_rows = Vec::new();
-    for (idx, repo) in current_repos.into_iter().enumerate() {
-        if idx == focus_idx {
-            continue;
-        }
-        let is_resuming = spatial.optimistic_resuming.contains_key(&repo.path);
-        let lanes = state
-            .lanes_by_repo
-            .get(&repo.path)
-            .cloned()
-            .unwrap_or_default();
-        if lanes.is_empty() {
-            other_current_rows.push(FlatCurrentLaneRow {
-                repo: repo.clone(),
-                lane: None,
-                is_resuming,
-            });
-        } else {
-            let mut sorted_lanes = lanes;
-            sorted_lanes.sort_by_key(|l| (is_sub_lane(l), l.address.name.clone()));
-            for lane in sorted_lanes {
-                other_current_rows.push(FlatCurrentLaneRow {
+    let current_entries = current_repos
+        .into_iter()
+        .enumerate()
+        .map(|(idx, repo)| {
+            let is_resuming = spatial.optimistic_resuming.contains_key(&repo.path);
+            let lanes = state
+                .lanes_by_repo
+                .get(&repo.path)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if idx == focus_idx {
+                let origin = state.origin_by_repo.get(&repo.path).map(String::as_str);
+                let (root_ref, sub_refs) = split_focus_repo_lanes(lanes, origin);
+                return CurrentRepoEntry::FocusedTree(FocusRepoView {
                     repo: repo.clone(),
-                    lane: Some(lane),
+                    root_lane: root_ref.cloned(),
+                    sub_lanes: sub_refs.into_iter().cloned().collect(),
                     is_resuming,
                 });
             }
-        }
-    }
+            if lanes.is_empty() {
+                return CurrentRepoEntry::FlatRows(vec![FlatCurrentLaneRow {
+                    repo: repo.clone(),
+                    lane: None,
+                    is_resuming,
+                }]);
+            }
+            let mut sorted_lanes = lanes.to_vec();
+            sorted_lanes.sort_by_key(|l| (is_sub_lane(l), l.address.name.clone()));
+            CurrentRepoEntry::FlatRows(
+                sorted_lanes
+                    .into_iter()
+                    .map(|lane| FlatCurrentLaneRow {
+                        repo: repo.clone(),
+                        lane: Some(lane),
+                        is_resuming,
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
 
     LanesPartition {
-        focus,
-        other_current_rows,
+        current_entries,
         paused_repos,
     }
 }
@@ -489,7 +568,7 @@ pub(crate) fn is_repo_currently_focused_or_active(
         return true;
     }
     partition_repos_and_lanes(state, spatial)
-        .focus
+        .focus()
         .is_some_and(|f| f.repo.path == repo_path)
 }
 
@@ -1846,7 +1925,6 @@ fn resume_repo_and_focus(shell: &mut VpShell, repo_path: String, cx: &mut Contex
         .spatial
         .borrow_mut()
         .mark_resuming_with_state(&repo_path, true, live_state.as_deref(), Instant::now());
-    shell.lanes_scroll.scroll_to_item(0);
 
     for msg in build_resume_repo_ipc_messages(&repo_path, live_state.as_deref()) {
         shell.send_sidebar_ipc(&msg);
@@ -1919,6 +1997,96 @@ fn pause_repo(shell: &mut VpShell, repo_path: String, cx: &mut Context<VpShell>)
     cx.notify();
 }
 
+/// スクロールリストで、稼働 Repo の item より前に置く item の数（`CURRENT` 見出し）。
+const CURRENT_LIST_LEADING_ITEMS: usize = 1;
+
+/// アクティブ Repo のツリーカード（スクロールリストの `item_idx` 番目）を、Lside の上端から
+/// [`FOCUS_SCROLL_MARGIN_PX`] の位置へ滑らかに運ぶ。
+///
+/// - render の時点ではまだ新しい layout が無いので、1 コマ（16ms）待ってから bounds を測る。
+///   測れなければ数コマ計り直し、それでも無ければ `scroll_to_item` に任せる
+/// - カードが既にビューポートに完全に収まっていれば動かさない
+/// - reduced motion では即座に `set_offset`、通常は cubic ease-out で約 220ms
+/// - 新しい要求が来たら `scroll_anim_gen` が進み、古いタスクは次のコマで止まる
+fn schedule_focus_scroll(
+    shell: &VpShell,
+    item_idx: usize,
+    reduced_motion: bool,
+    cx: &mut Context<VpShell>,
+) {
+    let anim_gen = shell.lanes_panel.spatial.borrow_mut().begin_scroll_anim();
+    let handle = shell.lanes_scroll.clone();
+    cx.spawn(async move |this, cx| {
+        let is_current = |shell: &VpShell| {
+            shell
+                .lanes_panel
+                .spatial
+                .borrow()
+                .is_scroll_anim_current(anim_gen)
+        };
+
+        // 1. 新しい layout の bounds を測る（測れるまで数コマ待つ）
+        let mut measured: Option<(f32, f32)> = None;
+        for _ in 0..FOCUS_SCROLL_MEASURE_RETRIES {
+            cx.background_executor().timer(FOCUS_SCROLL_FRAME).await;
+            let Ok(still_current) = this.update(cx, |shell, _cx| is_current(shell)) else {
+                return;
+            };
+            if !still_current {
+                return;
+            }
+            if let Some(item) = handle.bounds_for_item(item_idx) {
+                let viewport = handle.bounds();
+                let offset_y = handle.offset().y.as_f32();
+                let target = focus_scroll_target(
+                    (item.top() - viewport.top()).as_f32(),
+                    item.size.height.as_f32(),
+                    viewport.size.height.as_f32(),
+                    offset_y,
+                    handle.max_offset().y.as_f32(),
+                    FOCUS_SCROLL_MARGIN_PX,
+                );
+                match target {
+                    Some(to) => measured = Some((offset_y, to)),
+                    None => return,
+                }
+                break;
+            }
+        }
+        let Some((from, to)) = measured else {
+            // bounds が取れないまま → GPUI の最小スクロールに任せる
+            handle.scroll_to_item(item_idx);
+            let _ = this.update(cx, |_shell, cx| cx.notify());
+            return;
+        };
+
+        // 2. 補間（reduced motion は 1 回で目標へ）
+        let started = Instant::now();
+        loop {
+            let (y, done) = if reduced_motion {
+                (to, true)
+            } else {
+                scroll_anim_offset(from, to, started.elapsed(), FOCUS_SCROLL_DURATION)
+            };
+            let Ok(still_current) = this.update(cx, |shell, cx| {
+                if !is_current(shell) {
+                    return false;
+                }
+                handle.set_offset(gpui::point(gpui::px(0.0), gpui::px(y)));
+                cx.notify();
+                true
+            }) else {
+                return;
+            };
+            if !still_current || done {
+                return;
+            }
+            cx.background_executor().timer(FOCUS_SCROLL_FRAME).await;
+        }
+    })
+    .detach();
+}
+
 fn micro_icon_btn(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
@@ -1985,109 +2153,6 @@ fn micro_ground_icon_btn(
             .hover(move |s| s.opacity(1.0).bg(hover_bg));
     }
     el
-}
-
-const TREE_GUTTER_WIDTH_PX: f32 = 20.0;
-const TREE_TRUNK_LEFT_PX: f32 = 7.25;
-const TREE_LINE_THICKNESS_PX: f32 = 1.5;
-const TREE_BRANCH_TOP_PX: f32 = 13.0;
-
-/// Pixel-aligned GPUI tree guideline gutter (`├─` for middle children, rounded `╰─` elbow for the
-/// last child) whose vertical trunk aligns directly beneath the parent `lead` `PresenceDot` center.
-fn render_tree_connector_gutter(
-    is_last: bool,
-    is_active: bool,
-    theme: &creo_ui_gpui::CreoTheme,
-) -> AnyElement {
-    let trunk_color = to_rgba(theme.text_tertiary).alpha(0.55);
-    let branch_color = if is_active {
-        to_rgba(theme.brand_primary)
-    } else {
-        trunk_color
-    };
-
-    let mut gutter = div()
-        .w(logical_px(TREE_GUTTER_WIDTH_PX))
-        .relative()
-        .flex_shrink_0();
-
-    if is_last {
-        // Rounded L-elbow (`╰─`) terminating cleanly at the last child's PresenceDot center
-        gutter = gutter.child(
-            div()
-                .absolute()
-                .left(logical_px(TREE_TRUNK_LEFT_PX))
-                .top_0()
-                .h(logical_px(TREE_BRANCH_TOP_PX + 1.5))
-                .w(logical_px(11.5))
-                .border_l_1()
-                .border_b_1()
-                .border_color(branch_color)
-                .rounded_bl(logical_px(5.0)),
-        );
-    } else {
-        // Continuous vertical trunk (`│`) spanning full stretched row height
-        gutter = gutter
-            .child(
-                div()
-                    .absolute()
-                    .left(logical_px(TREE_TRUNK_LEFT_PX))
-                    .top_0()
-                    .bottom_0()
-                    .w(logical_px(TREE_LINE_THICKNESS_PX))
-                    .bg(trunk_color),
-            )
-            // Horizontal branch (`─`) feeding into the child's PresenceDot
-            .child(
-                div()
-                    .absolute()
-                    .left(logical_px(TREE_TRUNK_LEFT_PX))
-                    .top(logical_px(TREE_BRANCH_TOP_PX))
-                    .w(logical_px(11.0))
-                    .h(logical_px(TREE_LINE_THICKNESS_PX))
-                    .bg(branch_color),
-            );
-        if is_active {
-            // Subtle junction accent when this child branch is the active lane
-            gutter = gutter.child(
-                div()
-                    .absolute()
-                    .left(logical_px(TREE_TRUNK_LEFT_PX - 0.5))
-                    .top(logical_px(TREE_BRANCH_TOP_PX - 0.5))
-                    .w(logical_px(2.5))
-                    .h(logical_px(2.5))
-                    .rounded_full()
-                    .bg(branch_color),
-            );
-        }
-    }
-
-    gutter.into_any_element()
-}
-
-/// Continuation trunk gutter rendered alongside inline Wire / LocalUrls cards so the vertical
-/// trunk remains visually unbroken whenever more sibling sub-lanes follow below.
-fn render_tree_continuation_gutter(
-    draw_trunk: bool,
-    theme: &creo_ui_gpui::CreoTheme,
-) -> AnyElement {
-    let mut gutter = div()
-        .w(logical_px(TREE_GUTTER_WIDTH_PX))
-        .relative()
-        .flex_shrink_0();
-    if draw_trunk {
-        let trunk_color = to_rgba(theme.text_tertiary).alpha(0.55);
-        gutter = gutter.child(
-            div()
-                .absolute()
-                .left(logical_px(TREE_TRUNK_LEFT_PX))
-                .top_0()
-                .bottom_0()
-                .w(logical_px(TREE_LINE_THICKNESS_PX))
-                .bg(trunk_color),
-        );
-    }
-    gutter.into_any_element()
 }
 
 fn pin_shortcut_hint(number: usize) -> String {
@@ -2598,11 +2663,9 @@ fn render_focus_add_sub_form(
 struct FocusLaneRenderOpts<'a> {
     repo_path: &'a str,
     is_running: bool,
-    is_root_parent: bool,
-    has_subs: bool,
-    tree_expanded: bool,
-    is_last_child: bool,
+    role: FocusLaneRole,
     lane_uid: String,
+    tuning: AmbientTuning,
 }
 
 fn render_focus_lane_item(
@@ -2626,6 +2689,14 @@ fn render_focus_lane_item(
     let lane_scope_key = (repo_path.clone(), addr.clone());
     let is_active = active_addr == Some(addr.as_str());
     let is_sub = is_sub_lane(lane);
+    let is_lead = matches!(opts.role, FocusLaneRole::Lead { .. });
+    let (has_subs, tree_expanded) = match opts.role {
+        FocusLaneRole::Lead {
+            has_subs,
+            tree_expanded,
+        } => (has_subs, tree_expanded),
+        FocusLaneRole::Sub { .. } | FocusLaneRole::OrphanSub { .. } => (false, true),
+    };
     let awaiting = shell
         .ui
         .sidebar_state
@@ -2710,8 +2781,12 @@ fn render_focus_lane_item(
     let click_repo = repo_path.clone();
     let click_addr = addr.clone();
 
-    // Title row: PresenceDot (aligned at x = 8.0px for parent `lead`) + optional tree chevron + lane name
-    let dot_diameter = if opts.is_root_parent { 8.0 } else { 7.5 };
+    // Title row: PresenceDot（第 2 段の幹はこの dot の中心の真下）+ ツリー開閉シェブロン + lane 名
+    let dot_diameter = if is_lead {
+        LEAD_DOT_DIAMETER_PX
+    } else {
+        SUB_DOT_DIAMETER_PX
+    };
     let mut title_row = div()
         .w_full()
         .min_w_0()
@@ -2729,9 +2804,9 @@ fn render_focus_lane_item(
             ),
         );
 
-    if opts.is_root_parent && opts.has_subs {
+    if is_lead && has_subs {
         let toggle_tree_repo = repo_path.clone();
-        let chevron = if opts.tree_expanded {
+        let chevron = if tree_expanded {
             CreoIconName::ChevronDown
         } else {
             CreoIconName::ChevronRight
@@ -2740,7 +2815,7 @@ fn render_focus_lane_item(
             div()
                 .id(SharedString::from(format!("focus-tree-toggle-{lane_uid}")))
                 .role(Role::Button)
-                .aria_label(if opts.tree_expanded {
+                .aria_label(if tree_expanded {
                     "Collapse sub-lanes"
                 } else {
                     "Expand sub-lanes"
@@ -2781,7 +2856,7 @@ fn render_focus_lane_item(
             .min_w_0()
             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
             .line_height(logical_px(16.0))
-            .font_weight(if is_active || opts.is_root_parent {
+            .font_weight(if is_active || is_lead {
                 gpui::FontWeight::SEMIBOLD
             } else {
                 gpui::FontWeight::MEDIUM
@@ -3014,10 +3089,14 @@ fn render_focus_lane_item(
 
     // At narrow sidebar widths (200px minimum), stack actions cleanly below the title row
     // so lane names and tree branches never get crushed or overlap.
-    let compact_width = metrics.sidebar_width < 244.0 || confirming_lane_del;
-    let row_pl = if opts.is_root_parent { 3.0 } else { 4.0 };
+    let compact_width = focus_row_is_compact(metrics.sidebar_width) || confirming_lane_del;
+    let row_pl = if is_lead {
+        LEAD_ROW_PAD_LEFT_PX
+    } else {
+        SUB_ROW_PAD_LEFT_PX
+    };
     let row_pr = (metrics.card_padding * 0.5).clamp(3.0, 6.0);
-    let row_py = (metrics.card_padding * 0.45).clamp(3.0, 5.0);
+    let row_py = lane_row_pad_y(metrics.card_padding);
 
     let lane_row = if compact_width {
         div()
@@ -3068,75 +3147,70 @@ fn render_focus_lane_item(
             .child(lane_actions)
     };
 
-    let mut block = div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(logical_px(0.0));
-
-    if opts.is_root_parent {
-        let mut parent_wrap = div().relative().w_full().min_w_0().child(lane_row);
-        if opts.has_subs && opts.tree_expanded {
-            // Vertical trunk stub starting directly beneath the parent `lead` PresenceDot
-            let trunk_color = to_rgba(theme.text_tertiary).alpha(0.55);
-            parent_wrap = parent_wrap.child(
-                div()
-                    .absolute()
-                    .left(logical_px(TREE_TRUNK_LEFT_PX))
-                    .top(logical_px(18.0))
-                    .bottom_0()
-                    .w(logical_px(TREE_LINE_THICKNESS_PX))
-                    .bg(trunk_color),
-            );
-        }
-        block = block.child(parent_wrap);
-
-        let continue_trunk = opts.has_subs && opts.tree_expanded;
-        if wire_open {
-            let card = render_inline_wire_inbox(shell, &lane_uid, &repo_path, &addr, cx);
-            block = block.child(if continue_trunk {
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_stretch()
-                    .child(render_tree_continuation_gutter(true, &theme))
-                    .child(div().flex_1().min_w_0().py(logical_px(2.0)).child(card))
-                    .into_any_element()
+    // 3 段ネストツリーのガター（`project > ╰─ lead > ├─ sub-lane / ╰─ sub-lane`）。
+    // 幾何は `focus_lane_guides`、描画は見えない枝パスに沿って粒子が流れる canvas。
+    let guides = focus_lane_guides(opts.role, lane_row_dot_center_y(metrics.card_padding));
+    let working = is_lane_working(lane);
+    let base_style = TreeGuideStyle::for_branch(&theme, opts.tuning, false, false, 0.0);
+    let branch_style = TreeGuideStyle::for_branch(&theme, opts.tuning, is_active, working, 0.21);
+    let row_guide_count = guides.row.len();
+    let row_gutters: Vec<AnyElement> = guides
+        .row
+        .iter()
+        .enumerate()
+        .map(|(idx, guide)| {
+            let style = if idx + 1 == row_guide_count {
+                branch_style
             } else {
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .py(logical_px(2.0))
-                    .child(card)
-                    .into_any_element()
-            });
-        }
-        if links_open {
-            let card = render_inline_local_urls(shell, &lane_uid, &repo_path, &addr, cx);
-            block = block.child(if continue_trunk {
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_stretch()
-                    .child(render_tree_continuation_gutter(true, &theme))
-                    .child(div().flex_1().min_w_0().py(logical_px(2.0)).child(card))
-                    .into_any_element()
-            } else {
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .py(logical_px(2.0))
-                    .child(card)
-                    .into_any_element()
-            });
-        }
-    } else {
-        // Derived sub-lane row with pixel-aligned tree guideline gutter (`├─` / `╰─`)
+                base_style
+            };
+            render_tree_gutter(*guide, style)
+        })
+        .collect();
+
+    let mut row_body = div().relative().flex_1().min_w_0();
+    if !is_lead {
+        row_body = row_body.py(logical_px(SUB_ROW_WRAP_PAD_Y_PX));
+    }
+    row_body = row_body.child(lane_row);
+    if let Some(stub_top) = guides.child_stub_top {
+        // `lead` の dot の真下から第 2 段の幹を下ろす（下のカードや sub-lane の幹へ繋がる）
+        row_body = row_body.child(render_tree_stub_overlay(
+            0.0,
+            TREE_L2_TRUNK_X,
+            stub_top,
+            TreeGuideStyle::for_branch(&theme, opts.tuning, false, working, 0.43),
+        ));
+    }
+
+    let mut block = div().w_full().min_w_0().flex().flex_col().child(
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .children(row_gutters)
+            .child(row_body),
+    );
+
+    let mut inline_cards: Vec<AnyElement> = Vec::new();
+    if wire_open {
+        inline_cards.push(render_inline_wire_inbox(
+            shell, &lane_uid, &repo_path, &addr, cx,
+        ));
+    }
+    if links_open {
+        inline_cards.push(render_inline_local_urls(
+            shell, &lane_uid, &repo_path, &addr, cx,
+        ));
+    }
+    for card in inline_cards {
+        let card_gutters: Vec<AnyElement> = guides
+            .cards
+            .iter()
+            .map(|guide| render_tree_gutter(*guide, base_style))
+            .collect();
         block = block.child(
             div()
                 .w_full()
@@ -3144,41 +3218,9 @@ fn render_focus_lane_item(
                 .flex()
                 .flex_row()
                 .items_stretch()
-                .child(render_tree_connector_gutter(
-                    opts.is_last_child,
-                    is_active,
-                    &theme,
-                ))
-                .child(div().flex_1().min_w_0().py(logical_px(1.5)).child(lane_row)),
+                .children(card_gutters)
+                .child(div().flex_1().min_w_0().py(logical_px(2.0)).child(card)),
         );
-
-        let continue_trunk = !opts.is_last_child;
-        if wire_open {
-            let card = render_inline_wire_inbox(shell, &lane_uid, &repo_path, &addr, cx);
-            block = block.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_stretch()
-                    .child(render_tree_continuation_gutter(continue_trunk, &theme))
-                    .child(div().flex_1().min_w_0().py(logical_px(2.0)).child(card)),
-            );
-        }
-        if links_open {
-            let card = render_inline_local_urls(shell, &lane_uid, &repo_path, &addr, cx);
-            block = block.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_stretch()
-                    .child(render_tree_continuation_gutter(continue_trunk, &theme))
-                    .child(div().flex_1().min_w_0().py(logical_px(2.0)).child(card)),
-            );
-        }
     }
 
     block.into_any_element()
@@ -3239,7 +3281,7 @@ fn render_focus_repo_card(
                     SharedString::from(format!("focus-repo-dot-{}", repo.path)),
                     dot_state,
                 )
-                .diameter(6.0),
+                .diameter(PROJECT_DOT_DIAMETER_PX),
             ),
         )
         .child(
@@ -3355,8 +3397,7 @@ fn render_focus_repo_card(
         div()
             .w_full()
             .min_w_0()
-            .px(logical_px(2.0))
-            .pb(logical_px(2.0))
+            .px(logical_px(PROJECT_HEADER_PAD_X_PX))
             .flex()
             .flex_col()
             .gap(logical_px(3.0))
@@ -3387,8 +3428,7 @@ fn render_focus_repo_card(
         div()
             .w_full()
             .min_w_0()
-            .px(logical_px(2.0))
-            .pb(logical_px(2.0))
+            .px(logical_px(PROJECT_HEADER_PAD_X_PX))
             .flex()
             .items_center()
             .justify_between()
@@ -3397,6 +3437,26 @@ fn render_focus_repo_card(
             .child(actions_row)
     };
 
+    let has_children = focus.root_lane.is_some() || !focus.sub_lanes.is_empty();
+    let tuning = AmbientTuning::from_metrics(&metrics, reduced_motion);
+    let trunk_style = TreeGuideStyle::for_branch(&theme, tuning, false, false, 0.0);
+
+    // Level 0: Project ヘッダー。子がいれば dot の真下から第 1 段の幹を下ろす。
+    let mut header_wrap = div()
+        .relative()
+        .w_full()
+        .min_w_0()
+        .pb(logical_px(2.0))
+        .child(header_row);
+    if has_children {
+        header_wrap = header_wrap.child(render_tree_stub_overlay(
+            0.0,
+            TREE_L1_TRUNK_X,
+            project_header_stub_top(confirming_delete),
+            trunk_style,
+        ));
+    }
+
     let mut content_col = div()
         .flex_1()
         .min_w_0()
@@ -3404,22 +3464,30 @@ fn render_focus_repo_card(
         .py(logical_px(tokens::SPACING_XS))
         .flex()
         .flex_col()
-        .gap(logical_px(2.0))
-        .child(header_row);
+        .child(header_wrap);
 
     if shell.lanes_panel.add_sub_repo.as_deref() == Some(repo_path.as_str()) {
-        content_col = content_col.child(render_focus_add_sub_form(shell, &repo_path, cx));
+        // インライン `+ Sub` フォームの横でも第 1 段の幹を途切れさせない
+        let form = render_focus_add_sub_form(shell, &repo_path, cx);
+        content_col = content_col.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .child(render_tree_gutter(
+                    TreeGuide::continuation(has_children, TREE_L1_TRUNK_X),
+                    trunk_style,
+                ))
+                .child(div().flex_1().min_w_0().pb(logical_px(2.0)).child(form)),
+        );
     }
 
     let has_subs = !focus.sub_lanes.is_empty();
-    let mut tree_body = div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(logical_px(0.0));
+    let mut tree_body = div().w_full().min_w_0().flex().flex_col();
 
-    if focus.root_lane.is_none() && focus.sub_lanes.is_empty() {
+    if !has_children {
         let empty_hint = if focus.is_resuming
             || matches!(repo.state.as_deref(), Some("starting" | "restarting"))
         {
@@ -3441,6 +3509,7 @@ fn render_focus_repo_card(
                 .child(empty_hint),
         );
     } else {
+        // Level 1: `lead`（root lane）
         if let Some(root) = focus.root_lane.as_ref() {
             let root_uid = format!("focus-root-{}", root.address.key());
             tree_body = tree_body.child(render_focus_lane_item(
@@ -3449,11 +3518,12 @@ fn render_focus_repo_card(
                 FocusLaneRenderOpts {
                     repo_path: &repo_path,
                     is_running,
-                    is_root_parent: true,
-                    has_subs,
-                    tree_expanded,
-                    is_last_child: false,
+                    role: FocusLaneRole::Lead {
+                        has_subs,
+                        tree_expanded,
+                    },
                     lane_uid: root_uid,
+                    tuning,
                 },
                 pins,
                 first_free_pin,
@@ -3462,28 +3532,27 @@ fn render_focus_repo_card(
             ));
         }
 
-        if has_subs && (tree_expanded || focus.root_lane.is_none()) {
+        // Level 2: `sub-lane` 群（`lead` が無い異常ケースは Project 直下に吊るす）
+        let orphaned = focus.root_lane.is_none();
+        if has_subs && (tree_expanded || orphaned) {
             let sub_count = focus.sub_lanes.len();
-            let mut children_col = div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(logical_px(0.0));
             for (sub_idx, sub) in focus.sub_lanes.iter().enumerate() {
                 let is_last = sub_idx + 1 == sub_count;
                 let sub_uid = format!("focus-sub-{sub_idx}-{}", sub.address.key());
-                children_col = children_col.child(render_focus_lane_item(
+                let role = if orphaned {
+                    FocusLaneRole::OrphanSub { is_last }
+                } else {
+                    FocusLaneRole::Sub { is_last }
+                };
+                tree_body = tree_body.child(render_focus_lane_item(
                     shell,
                     sub,
                     FocusLaneRenderOpts {
                         repo_path: &repo_path,
                         is_running,
-                        is_root_parent: false,
-                        has_subs: false,
-                        tree_expanded: true,
-                        is_last_child: is_last,
+                        role,
                         lane_uid: sub_uid,
+                        tuning,
                     },
                     pins,
                     first_free_pin,
@@ -3491,14 +3560,16 @@ fn render_focus_repo_card(
                     cx,
                 ));
             }
-            tree_body = tree_body.child(children_col);
         }
     }
 
     content_col = content_col.child(tree_body);
 
     let card = div()
-        .id("lanes-focus-spotlight-card")
+        .id(SharedString::from(format!(
+            "lanes-focus-tree-{}",
+            repo.path
+        )))
         .w_full()
         .min_w_0()
         .rounded(logical_px(tokens::RADIUS_S))
@@ -3517,10 +3588,11 @@ fn render_focus_repo_card(
         )
         .child(content_col);
 
+    // フラット行 → ツリーの切替をその位置で縦に開く（reduced motion では即時）
     if focus_gen > 0 {
-        card.with_deck_enter(
-            ("lanes-focus-spotlight", focus_gen),
-            Some(DeckDirection::Up),
+        card.with_panel_reveal(
+            ("lanes-focus-tree-reveal", focus_gen),
+            PeekAxis::Vertical,
             reduced_motion,
         )
     } else {
@@ -4151,7 +4223,7 @@ pub(crate) fn render_lanes_panel(
 
     let (
         auto_select,
-        focus_changed,
+        focus_scroll_requested,
         focus_gen,
         paused_drawer_open,
         paused_drawer_gen,
@@ -4162,13 +4234,14 @@ pub(crate) fn render_lanes_panel(
         let mut spatial = shell.lanes_panel.spatial.borrow_mut();
         let auto_select = spatial.reconcile(&shell.ui.sidebar_state, Instant::now());
         let partition = partition_repos_and_lanes(&shell.ui.sidebar_state, &spatial);
-        let focus_path = partition.focus.as_ref().map(|f| f.repo.path.as_str());
-        let focus_changed = spatial.sync_focus_spotlight(focus_path);
+        let focus_path = partition.focus().map(|f| f.repo.path.as_str());
+        spatial.sync_focus_spotlight(focus_path);
+        let focus_scroll_requested = spatial.take_focus_scroll_request();
         let focus_tree_expanded =
             focus_path.is_none_or(|path| !spatial.collapsed_focus_trees.contains(path));
         (
             auto_select,
-            focus_changed,
+            focus_scroll_requested,
             spatial.focus_spotlight_gen,
             spatial.paused_drawer_open,
             spatial.paused_drawer_gen,
@@ -4178,8 +4251,13 @@ pub(crate) fn render_lanes_panel(
         )
     };
 
-    if focus_changed {
-        shell.lanes_scroll.scroll_to_item(0);
+    if focus_scroll_requested && let Some(entry_idx) = partition.focus_entry_index() {
+        schedule_focus_scroll(
+            shell,
+            CURRENT_LIST_LEADING_ITEMS + entry_idx,
+            reduced_motion,
+            cx,
+        );
     }
 
     if let Some((ready_repo, ready_addr)) = auto_select {
@@ -4191,60 +4269,67 @@ pub(crate) fn render_lanes_panel(
         .detach();
     }
 
+    // スクロールリストの item は「CURRENT 見出し 1 つ + 稼働 Repo 1 つにつき 1 つ」に揃える。
+    // これでアクティブ Repo の item 位置が `CURRENT_LIST_LEADING_ITEMS + entry_idx` に決まり、
+    // `lanes_scroll.bounds_for_item` でそのツリーカードの位置を正確に測れる。
     let mut list_items: Vec<AnyElement> = Vec::new();
-
-    // ① Focus Spotlight Card (Pin Deck 直下の最上段特等席・ツリー表示モード)
-    if let Some(focus) = partition.focus.as_ref() {
-        list_items.push(render_focus_repo_card(
-            shell,
-            focus,
-            FocusCardRenderOpts {
-                focus_gen,
-                tree_expanded: focus_tree_expanded,
-                pins: &pins,
-                first_free_pin,
-                metrics,
-                reduced_motion,
-            },
-            cx,
-        ));
+    if !partition.current_entries.is_empty() {
+        list_items.push(
+            div()
+                .w_full()
+                .min_w_0()
+                .px(logical_px(6.0))
+                .pt(logical_px(2.0))
+                .text_size(logical_px(10.0))
+                .line_height(logical_px(13.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(to_rgba(theme.text_tertiary))
+                .truncate()
+                .child("CURRENT")
+                .into_any_element(),
+        );
     }
 
-    // ② Other Current Flat List (他稼働 Repo の全稼働 Lane をフラットな 1 次元リストで表示)
-    if !partition.other_current_rows.is_empty() {
-        let mut flat_section = div()
-            .id("lanes-other-current-list")
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(logical_px(2.0))
-            .child(
-                div()
+    let mut flat_row_idx = 0_usize;
+    for entry in &partition.current_entries {
+        match entry {
+            CurrentRepoEntry::FocusedTree(focus) => {
+                list_items.push(render_focus_repo_card(
+                    shell,
+                    focus,
+                    FocusCardRenderOpts {
+                        focus_gen,
+                        tree_expanded: focus_tree_expanded,
+                        pins: &pins,
+                        first_free_pin,
+                        metrics,
+                        reduced_motion,
+                    },
+                    cx,
+                ));
+            }
+            CurrentRepoEntry::FlatRows(rows) => {
+                let mut repo_rows = div()
                     .w_full()
                     .min_w_0()
-                    .px(logical_px(6.0))
-                    .pt(logical_px(2.0))
-                    .text_size(logical_px(10.0))
-                    .line_height(logical_px(13.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(to_rgba(theme.text_tertiary))
-                    .truncate()
-                    .child("CURRENT"),
-            );
-
-        for (row_idx, row) in partition.other_current_rows.iter().enumerate() {
-            flat_section = flat_section.child(render_flat_current_row(
-                shell,
-                row_idx,
-                row,
-                &pins,
-                first_free_pin,
-                metrics,
-                cx,
-            ));
+                    .flex()
+                    .flex_col()
+                    .gap(logical_px(2.0));
+                for row in rows {
+                    repo_rows = repo_rows.child(render_flat_current_row(
+                        shell,
+                        flat_row_idx,
+                        row,
+                        &pins,
+                        first_free_pin,
+                        metrics,
+                        cx,
+                    ));
+                    flat_row_idx += 1;
+                }
+                list_items.push(repo_rows.into_any_element());
+            }
         }
-        list_items.push(flat_section.into_any_element());
     }
 
     let header = div()
@@ -5266,7 +5351,7 @@ mod tests {
         let part = partition_repos_and_lanes(&state, &spatial);
 
         // ① Focus spotlight selects beta (owns active lane) as tree: lead root + sorted sub-lanes
-        let focus = part.focus.expect("focus repo must be selected");
+        let focus = part.focus().cloned().expect("focus repo must be selected");
         assert_eq!(focus.repo.path, "/repos/beta");
         assert_eq!(
             focus.root_lane.as_ref().map(|l| l.address.name.as_str()),
@@ -5280,29 +5365,134 @@ mod tests {
         assert_eq!(sub_names, vec!["sub-1", "sub-2"]);
 
         // ② Other current repos flattened into 1D rows (alpha lead, alpha feat-a, gamma starting placeholder)
-        assert_eq!(part.other_current_rows.len(), 3);
-        assert_eq!(part.other_current_rows[0].repo.name, "alpha");
+        assert_eq!(part.flat_rows().len(), 3);
+        assert_eq!(part.flat_rows()[0].repo.name, "alpha");
         assert_eq!(
-            part.other_current_rows[0]
+            part.flat_rows()[0]
                 .lane
                 .as_ref()
                 .map(|l| l.address.name.as_str()),
             Some("lead")
         );
-        assert_eq!(part.other_current_rows[1].repo.name, "alpha");
+        assert_eq!(part.flat_rows()[1].repo.name, "alpha");
         assert_eq!(
-            part.other_current_rows[1]
+            part.flat_rows()[1]
                 .lane
                 .as_ref()
                 .map(|l| l.address.name.as_str()),
             Some("feat-a")
         );
-        assert_eq!(part.other_current_rows[2].repo.name, "gamma");
-        assert!(part.other_current_rows[2].lane.is_none());
+        assert_eq!(part.flat_rows()[2].repo.name, "gamma");
+        assert!(part.flat_rows()[2].lane.is_none());
 
         // ③ Paused repos separated cleanly
         let paused_names: Vec<&str> = part.paused_repos.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(paused_names, vec!["dormant", "idle-none"]);
+
+        // インプレース: CURRENT の並び（alpha, beta, gamma）は不変で、beta はその位置でツリーになる
+        let entry_repos: Vec<&str> = part.current_entries.iter().map(|e| e.repo_path()).collect();
+        assert_eq!(
+            entry_repos,
+            vec!["/repos/alpha", "/repos/beta", "/repos/gamma"]
+        );
+        assert!(matches!(
+            part.current_entries[0],
+            CurrentRepoEntry::FlatRows(_)
+        ));
+        assert!(matches!(
+            part.current_entries[1],
+            CurrentRepoEntry::FocusedTree(_)
+        ));
+        assert!(matches!(
+            part.current_entries[2],
+            CurrentRepoEntry::FlatRows(_)
+        ));
+        assert_eq!(part.focus_entry_index(), Some(1));
+    }
+
+    #[test]
+    fn partition_keeps_current_order_when_focus_moves_between_repos() {
+        let mut state = SidebarState::default();
+        for name in ["a", "b", "c"] {
+            state
+                .processes
+                .push(test_repo(&format!("/repos/{name}"), name, Some("running")));
+            state
+                .lanes_by_repo
+                .insert(format!("/repos/{name}"), vec![test_lane(name, "lead")]);
+        }
+        let spatial = LanesSpatialState::new();
+        let order = |part: &LanesPartition| -> Vec<String> {
+            part.current_entries
+                .iter()
+                .map(|e| e.repo_path().to_string())
+                .collect()
+        };
+
+        // active なし → 先頭の稼働 Repo がツリー（index 0）
+        let first = partition_repos_and_lanes(&state, &spatial);
+        assert_eq!(first.focus_entry_index(), Some(0));
+
+        // 末尾の c を選んでも、c は先頭へワープせず index 2 のままツリーになる
+        state.active_lane_address = Some("c/lane/lead".into());
+        let last = partition_repos_and_lanes(&state, &spatial);
+        assert_eq!(order(&last), vec!["/repos/a", "/repos/b", "/repos/c"]);
+        assert_eq!(last.focus_entry_index(), Some(2));
+        assert_eq!(last.focus().map(|f| f.repo.path.as_str()), Some("/repos/c"));
+        assert_eq!(
+            last.current_entries
+                .iter()
+                .filter(|e| matches!(e, CurrentRepoEntry::FocusedTree(_)))
+                .count(),
+            1
+        );
+
+        // devices 表示中は active lane を見ず、先頭にフォールバック
+        state.devices_active = true;
+        let devices = partition_repos_and_lanes(&state, &spatial);
+        assert_eq!(devices.focus_entry_index(), Some(0));
+    }
+
+    #[test]
+    fn focus_tree_keeps_lead_root_even_without_sub_lanes() {
+        let mut state = SidebarState::default();
+        state
+            .processes
+            .push(test_repo("/repos/vp", "vantage-point", Some("running")));
+        state
+            .lanes_by_repo
+            .insert("/repos/vp".into(), vec![test_lane("vp", "lead")]);
+        let part = partition_repos_and_lanes(&state, &LanesSpatialState::new());
+        let focus = part.focus().expect("focus");
+        assert_eq!(
+            focus.root_lane.as_ref().map(|l| l.address.name.as_str()),
+            Some("lead")
+        );
+        assert!(focus.sub_lanes.is_empty());
+    }
+
+    #[test]
+    fn focus_scroll_request_follows_spotlight_changes_and_anim_gen_cancels_old_tasks() {
+        let mut spatial = LanesSpatialState::new();
+        // 初回の観測ではスクロールしない
+        spatial.sync_focus_spotlight(Some("/repos/a"));
+        assert!(!spatial.take_focus_scroll_request());
+
+        // Repo が変わったら 1 回だけ要求が立つ
+        spatial.sync_focus_spotlight(Some("/repos/b"));
+        assert!(spatial.take_focus_scroll_request());
+        assert!(!spatial.take_focus_scroll_request());
+
+        // PAUSED から再開（mark_resuming 経由で spotlight が変わる）も要求を立てる
+        spatial.mark_resuming("/repos/c", true, Instant::now());
+        assert!(spatial.take_focus_scroll_request());
+
+        // 新しいアニメーションを始めると古い世代は無効になる
+        let g1 = spatial.begin_scroll_anim();
+        assert!(spatial.is_scroll_anim_current(g1));
+        let g2 = spatial.begin_scroll_anim();
+        assert!(!spatial.is_scroll_anim_current(g1));
+        assert!(spatial.is_scroll_anim_current(g2));
     }
 
     #[test]
@@ -5322,9 +5512,7 @@ mod tests {
         let mut spatial = LanesSpatialState::new();
         // Initial projection establishes focus = /repos/a without incrementing spotlight gen
         let init_part = partition_repos_and_lanes(&state, &spatial);
-        assert!(
-            !spatial.sync_focus_spotlight(init_part.focus.as_ref().map(|f| f.repo.path.as_str()))
-        );
+        assert!(!spatial.sync_focus_spotlight(init_part.focus().map(|f| f.repo.path.as_str())));
         assert_eq!(spatial.focus_spotlight_gen, 0);
 
         // 0ms optimistic resume + focus on stopped repo /repos/b
@@ -5332,19 +5520,16 @@ mod tests {
         assert_eq!(spatial.focus_spotlight_gen, 1);
 
         let part = partition_repos_and_lanes(&state, &spatial);
-        assert_eq!(
-            part.focus.as_ref().map(|f| f.repo.path.as_str()),
-            Some("/repos/b")
-        );
-        assert!(part.focus.as_ref().unwrap().is_resuming);
+        assert_eq!(part.focus().map(|f| f.repo.path.as_str()), Some("/repos/b"));
+        assert!(part.focus().unwrap().is_resuming);
         assert!(part.paused_repos.is_empty());
-        assert_eq!(part.other_current_rows.len(), 1);
-        assert_eq!(part.other_current_rows[0].repo.path, "/repos/a");
+        assert_eq!(part.flat_rows().len(), 1);
+        assert_eq!(part.flat_rows()[0].repo.path, "/repos/a");
 
         // 0ms optimistic pause on running repo /repos/a
         spatial.mark_pausing("/repos/a", t0);
         let part_paused = partition_repos_and_lanes(&state, &spatial);
-        assert!(part_paused.other_current_rows.is_empty());
+        assert!(part_paused.flat_rows().is_empty());
         assert_eq!(part_paused.paused_repos.len(), 1);
         assert_eq!(part_paused.paused_repos[0].path, "/repos/a");
 
@@ -5396,7 +5581,7 @@ mod tests {
         let t0 = Instant::now();
         let mut spatial = LanesSpatialState::new();
         let init = partition_repos_and_lanes(&state, &spatial);
-        assert!(!spatial.sync_focus_spotlight(init.focus.as_ref().map(|f| f.repo.path.as_str())));
+        assert!(!spatial.sync_focus_spotlight(init.focus().map(|f| f.repo.path.as_str())));
         assert_eq!(spatial.focus_spotlight_gen, 0);
 
         // User resumes paused /repos/b while /repos/a stays running & active
@@ -5416,12 +5601,10 @@ mod tests {
         // Same-frame projection must keep /repos/b in Focus Spotlight with NO snapback & NO gen bump
         let same_frame = partition_repos_and_lanes(&state, &spatial);
         assert_eq!(
-            same_frame.focus.as_ref().map(|f| f.repo.path.as_str()),
+            same_frame.focus().map(|f| f.repo.path.as_str()),
             Some("/repos/b")
         );
-        assert!(
-            !spatial.sync_focus_spotlight(same_frame.focus.as_ref().map(|f| f.repo.path.as_str()))
-        );
+        assert!(!spatial.sync_focus_spotlight(same_frame.focus().map(|f| f.repo.path.as_str())));
         assert_eq!(spatial.focus_spotlight_gen, 1);
 
         // A second render before `select_lane` lands must NOT dispatch duplicate `auto_select`
@@ -5433,13 +5616,10 @@ mod tests {
         assert!(spatial.pending_focus_repo_on_ready.is_none());
         let after_select = partition_repos_and_lanes(&state, &spatial);
         assert_eq!(
-            after_select.focus.as_ref().map(|f| f.repo.path.as_str()),
+            after_select.focus().map(|f| f.repo.path.as_str()),
             Some("/repos/b")
         );
-        assert!(
-            !spatial
-                .sync_focus_spotlight(after_select.focus.as_ref().map(|f| f.repo.path.as_str()))
-        );
+        assert!(!spatial.sync_focus_spotlight(after_select.focus().map(|f| f.repo.path.as_str())));
         assert_eq!(spatial.focus_spotlight_gen, 1);
     }
 
@@ -5476,12 +5656,10 @@ mod tests {
         assert!(spatial.pending_focus_repo_on_ready.is_none());
         let fallback = partition_repos_and_lanes(&state, &spatial);
         assert_eq!(
-            fallback.focus.as_ref().map(|f| f.repo.path.as_str()),
+            fallback.focus().map(|f| f.repo.path.as_str()),
             Some("/repos/a")
         );
-        assert!(
-            spatial.sync_focus_spotlight(fallback.focus.as_ref().map(|f| f.repo.path.as_str()))
-        );
+        assert!(spatial.sync_focus_spotlight(fallback.focus().map(|f| f.repo.path.as_str())));
 
         // Manual selection while pending cancels focus override immediately
         let t1 = t0 + Duration::from_secs(10);
@@ -5491,7 +5669,7 @@ mod tests {
         assert!(spatial.pending_focus_repo_on_ready.is_none());
         let manual = partition_repos_and_lanes(&state, &spatial);
         assert_eq!(
-            manual.focus.as_ref().map(|f| f.repo.path.as_str()),
+            manual.focus().map(|f| f.repo.path.as_str()),
             Some("/repos/a")
         );
     }
@@ -5613,7 +5791,7 @@ mod tests {
         assert!(spatial.optimistic_resuming.contains_key("/repos/a"));
         let during_stop = partition_repos_and_lanes(&state, &spatial);
         assert_eq!(
-            during_stop.focus.as_ref().map(|f| f.repo.path.as_str()),
+            during_stop.focus().map(|f| f.repo.path.as_str()),
             Some("/repos/a")
         );
         assert!(during_stop.paused_repos.is_empty());
