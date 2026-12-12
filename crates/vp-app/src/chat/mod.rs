@@ -4,9 +4,12 @@
 //!   and `+` pane choice resolution.
 //! - [`markdown`]: pure Rust GFM Markdown block parser + GPUI renderer backed by
 //!   `Entity<CreoSelectableText>` and one-click code block copy.
-//! - [`view`]: full GPUI Agent Chat UI (engine bar, plan widget, timeline, interactive cards,
+//! - [`view`]: full GPUI Agent Chat UI (status header, plan widget, timeline, interactive cards,
 //!   subagent dock, Codex queue, multi-line `CreoTextarea` composer, image attachment, voice).
+//! - [`engine_strip`]: Composer 直上の Engine Control Strip（Context スピードメーター +
+//!   engine 設定チップ + その場で上に開く選択肢）。
 
+pub mod engine_strip;
 pub mod markdown;
 pub mod model;
 pub mod view;

@@ -27,8 +27,6 @@ pub(super) fn conversation_event(
     event: serde_json::Value,
     session: u32,
 ) {
-    *ui.chat_event_counts.entry(lane.clone()).or_insert(0) += 1;
-
     let model = ui
         .chat_models
         .entry(lane.clone())
@@ -896,7 +894,6 @@ mod tests {
             serde_json::json!({"kind": "text_delta", "delta": "bar"}),
             1,
         );
-        assert_eq!(ui.chat_event_counts.get(&lane), Some(&3));
         let model = ui
             .chat_models
             .get(&lane)
