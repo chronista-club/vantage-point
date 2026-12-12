@@ -543,9 +543,13 @@ pub(super) fn console_switch_root(
 ) {
     let Some(path) = resolve_repo_path_for_lane(&ui.sidebar_state, &lane) else {
         tracing::warn!("console:switch_root skip — lane の repo 解決失敗 (lane={lane})");
+        ui.last_error = Some(format!(
+            "{lane} #{session}: Lead に昇格できませんでした（Lane が見つかりません）"
+        ));
         return;
     };
     let conn = boot.daemon_conn.clone();
+    let proxy = boot.proxy.clone();
     boot.rt_handle.spawn(async move {
         let payload = serde_json::json!({ "lane": &lane, "session": session });
         match daemon_repo_request(&conn, &path, "conversation_session_switch_root", payload).await {
@@ -565,7 +569,24 @@ pub(super) fn console_switch_root(
                 }
             }
             Err(e) => {
-                tracing::warn!("console:switch_root 失敗 (lane={lane} session={session}): {e}")
+                tracing::warn!("console:switch_root 失敗 (lane={lane} session={session}): {e}");
+                let _ = proxy.send_event(AppEvent::ReposError(format!(
+                    "{lane} #{session}: Lead に昇格できませんでした: {e}"
+                )));
+                // Re-sync lanes snapshot so any optimistic `reg.root` update reverts to daemon truth.
+                if let Ok(val) =
+                    daemon_repo_request(&conn, &path, "lanes_list", serde_json::json!({})).await
+                    && let Some(lanes_val) = val.get("lanes")
+                    && let Ok(lanes) = serde_json::from_value::<Vec<crate::daemon_wire::LaneInfo>>(
+                        lanes_val.clone(),
+                    )
+                {
+                    let _ = proxy.send_event(AppEvent::LanesLoaded {
+                        repo_path: path,
+                        lanes,
+                        origin: None,
+                    });
+                }
             }
         }
     });

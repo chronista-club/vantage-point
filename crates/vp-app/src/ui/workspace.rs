@@ -21,7 +21,7 @@ use crate::chat::model::{
     PaneAgentSpec, build_new_pane_choices, default_pane_agents, resolve_new_pane_prefs,
 };
 use crate::chat::view::render_chat_view;
-use crate::daemon_wire::LaneInfo;
+use crate::daemon_wire::{LaneInfo, LaneSessionEntryWire, LaneSessionsWire};
 
 fn find_active_lane(shell: &VpShell) -> Option<(&str, &LaneInfo)> {
     find_active_lane_in(&shell.ui.sidebar_state)
@@ -35,6 +35,120 @@ pub(crate) fn find_active_lane_in(state: &crate::pane::SidebarState) -> Option<(
         }
     }
     None
+}
+
+pub(crate) fn find_lane_sessions<'a>(
+    state: &'a crate::pane::SidebarState,
+    lane_addr: &str,
+) -> Option<&'a LaneSessionsWire> {
+    state
+        .lanes_by_repo
+        .values()
+        .flatten()
+        .find(|l| l.address.key() == lane_addr)
+        .and_then(|l| l.sessions.as_ref())
+}
+
+/// Returns `true` for AI engine agents that daemon's `LanePool::switch_root_session`
+/// (`EngineKind::from_agent`) accepts as a Lane Lead (`reg.root`).
+/// Plain `"shell"` sessions and empty/unknown agents are rejected.
+#[must_use]
+pub(crate) fn is_promotable_session_agent(agent: &str) -> bool {
+    matches!(
+        agent.trim(),
+        "claude" | "codex" | "grok" | "opencode" | "agy" | "muse" | "vpcode"
+    )
+}
+
+#[must_use]
+pub(crate) fn can_promote_session_to_lead(reg: &LaneSessionsWire, session_key: u32) -> bool {
+    session_key != reg.root
+        && reg
+            .sessions
+            .iter()
+            .find(|s| s.key == session_key)
+            .is_some_and(|entry| is_promotable_session_agent(&entry.agent))
+}
+
+#[must_use]
+pub(crate) fn should_show_lead_badge(reg: &LaneSessionsWire, session_key: u32) -> bool {
+    reg.sessions.len() > 1
+        && session_key == reg.root
+        && reg.sessions.iter().any(|s| s.key == session_key)
+}
+
+#[must_use]
+pub(crate) const fn promote_lead_shortcut_keystroke(is_macos: bool) -> &'static str {
+    if is_macos {
+        "cmd-shift-p"
+    } else {
+        "alt-shift-p"
+    }
+}
+
+#[must_use]
+pub(crate) const fn promote_lead_shortcut_hint(is_macos: bool) -> &'static str {
+    if is_macos { "⇧⌘P" } else { "⇧Alt+P" }
+}
+
+#[must_use]
+pub(crate) fn promote_lead_button_label(show_shortcut_hints: bool, is_macos: bool) -> String {
+    if show_shortcut_hints {
+        format!("★ Lead に昇格 {}", promote_lead_shortcut_hint(is_macos))
+    } else {
+        "★ Lead に昇格".to_string()
+    }
+}
+
+#[must_use]
+pub(crate) fn session_tab_label(entry: &LaneSessionEntryWire, is_root: bool) -> String {
+    let mode_tag = if entry.mode == "gui" { "Chat" } else { "TUI" };
+    if is_root {
+        format!("★ #{} {} · {mode_tag}", entry.key, entry.agent)
+    } else {
+        format!("#{} {} · {mode_tag}", entry.key, entry.agent)
+    }
+}
+
+/// Optimistically update `reg.root = session` for `lane_addr` when promotion is allowed.
+/// Returns `true` iff the session exists, is promotable, and was not already root.
+pub(crate) fn apply_optimistic_promote_session_root(
+    state: &mut crate::pane::SidebarState,
+    lane_addr: &str,
+    session: u32,
+) -> bool {
+    for lanes in state.lanes_by_repo.values_mut() {
+        if let Some(lane) = lanes.iter_mut().find(|l| l.address.key() == lane_addr) {
+            let Some(reg) = lane.sessions.as_mut() else {
+                return false;
+            };
+            if !can_promote_session_to_lead(reg, session) {
+                return false;
+            }
+            reg.root = session;
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve the currently active Lane and its focused session when it can be promoted to Lead.
+/// Returns `None` while the Lane Switcher overlay or Devices surface is active.
+#[must_use]
+pub(crate) fn resolve_active_focused_promote_target(
+    state: &crate::pane::SidebarState,
+    lane_switcher_open: bool,
+    devices_section_active: bool,
+) -> Option<(String, u32)> {
+    if lane_switcher_open || devices_section_active || state.devices_active {
+        return None;
+    }
+    let (_, lane) = find_active_lane_in(state)?;
+    let reg = lane.sessions.as_ref()?;
+    if !can_promote_session_to_lead(reg, reg.focused) {
+        return None;
+    }
+    Some((lane.address.key(), reg.focused))
 }
 
 #[must_use]
@@ -271,8 +385,7 @@ pub(crate) fn render_workspace(
             let is_root = s.key == reg.root;
             let tab_lane = addr.clone();
             let tab_key = s.key;
-            let mode_tag = if s.mode == "gui" { "Chat" } else { "TUI" };
-            let label = format!("#{} {} · {}", s.key, s.agent, mode_tag);
+            let label = session_tab_label(s, is_root);
 
             let mut tab_group = div()
                 .flex()
@@ -469,7 +582,42 @@ pub(crate) fn render_workspace(
             .flex()
             .items_center()
             .gap(logical_px(tokens::SPACING_XS))
-            .flex_shrink_0()
+            .flex_shrink_0();
+
+        if let Some(reg) = lane.sessions.as_ref() {
+            if can_promote_session_to_lead(reg, entry.key) {
+                let promote_lane = addr.clone();
+                let promote_key = entry.key;
+                let promote_label = promote_lead_button_label(
+                    shell.ui.settings.show_shortcut_hints_enabled(),
+                    cfg!(target_os = "macos"),
+                );
+                toolbar_right = toolbar_right.child(
+                    div().flex_shrink_0().whitespace_nowrap().child(
+                        CreoButton::new("ws-term-promote-lead", SharedString::from(promote_label))
+                            .variant(CreoButtonVariant::Secondary)
+                            .size(CreoButtonSize::S)
+                            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                                shell.promote_session_to_lead(
+                                    promote_lane.clone(),
+                                    promote_key,
+                                    cx,
+                                );
+                            })),
+                    ),
+                );
+            } else if should_show_lead_badge(reg, entry.key) {
+                toolbar_right = toolbar_right.child(
+                    div().flex_shrink_0().whitespace_nowrap().child(
+                        CreoPill::new("★ Lead")
+                            .variant(CreoPillVariant::Brand)
+                            .size(CreoPillSize::S),
+                    ),
+                );
+            }
+        }
+
+        toolbar_right = toolbar_right
             .child(
                 CreoButton::new(
                     SharedString::from(format!("ws-term-copy-{addr}-{}", entry.key)),
@@ -883,5 +1031,206 @@ mod tests {
             workspace_branch_label(&trimmed_branch_lane).as_deref(),
             Some("nightly")
         );
+    }
+
+    fn make_session(key: u32, agent: &str, mode: &str) -> LaneSessionEntryWire {
+        serde_json::from_value(serde_json::json!({
+            "key": key,
+            "agent": agent,
+            "mode": mode,
+            "chat_capable": agent != "shell",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn is_promotable_session_agent_matches_daemon_engine_kinds() {
+        for engine in [
+            "claude", "codex", "grok", "opencode", "agy", "muse", "vpcode",
+        ] {
+            assert!(
+                is_promotable_session_agent(engine),
+                "{engine} must be promotable"
+            );
+        }
+        assert!(is_promotable_session_agent("  claude  "));
+
+        for non_engine in ["shell", "", "   ", "bash", "zsh", "unknown", "Claude"] {
+            assert!(
+                !is_promotable_session_agent(non_engine),
+                "{non_engine:?} must not be promotable"
+            );
+        }
+    }
+
+    #[test]
+    fn can_promote_session_to_lead_guards_root_shell_and_missing_sessions() {
+        let reg = LaneSessionsWire {
+            root: 1,
+            focused: 2,
+            sessions: vec![
+                make_session(1, "agy", "gui"),
+                make_session(2, "claude", "tui"),
+                make_session(3, "shell", "tui"),
+                make_session(4, "codex", "gui"),
+            ],
+        };
+
+        assert!(!can_promote_session_to_lead(&reg, 1));
+        assert!(can_promote_session_to_lead(&reg, 2));
+        assert!(!can_promote_session_to_lead(&reg, 3));
+        assert!(can_promote_session_to_lead(&reg, 4));
+        assert!(!can_promote_session_to_lead(&reg, 99));
+
+        let empty = LaneSessionsWire {
+            root: 1,
+            focused: 1,
+            sessions: Vec::new(),
+        };
+        assert!(!can_promote_session_to_lead(&empty, 2));
+    }
+
+    #[test]
+    fn should_show_lead_badge_only_for_root_when_multiple_sessions_coexist() {
+        let single = LaneSessionsWire {
+            root: 1,
+            focused: 1,
+            sessions: vec![make_session(1, "agy", "gui")],
+        };
+        assert!(!should_show_lead_badge(&single, 1));
+
+        let multi = LaneSessionsWire {
+            root: 1,
+            focused: 1,
+            sessions: vec![
+                make_session(1, "agy", "gui"),
+                make_session(2, "claude", "tui"),
+            ],
+        };
+        assert!(should_show_lead_badge(&multi, 1));
+        assert!(!should_show_lead_badge(&multi, 2));
+        assert!(!should_show_lead_badge(&multi, 99));
+
+        // Stale root key not present in sessions list should not display badge.
+        let stale_root = LaneSessionsWire {
+            root: 9,
+            focused: 1,
+            sessions: vec![
+                make_session(1, "agy", "gui"),
+                make_session(2, "claude", "tui"),
+            ],
+        };
+        assert!(!should_show_lead_badge(&stale_root, 9));
+    }
+
+    #[test]
+    fn session_tab_label_prefixes_star_only_for_root() {
+        let agy_chat = make_session(1, "agy", "gui");
+        let claude_tui = make_session(2, "claude", "tui");
+        let shell_tui = make_session(3, "shell", "tui");
+
+        assert_eq!(session_tab_label(&agy_chat, true), "★ #1 agy · Chat");
+        assert_eq!(session_tab_label(&agy_chat, false), "#1 agy · Chat");
+        assert_eq!(session_tab_label(&claude_tui, true), "★ #2 claude · TUI");
+        assert_eq!(session_tab_label(&claude_tui, false), "#2 claude · TUI");
+        assert_eq!(session_tab_label(&shell_tui, false), "#3 shell · TUI");
+    }
+
+    #[test]
+    fn promote_lead_shortcut_hints_and_button_labels_respect_platform_and_toggle() {
+        assert_eq!(promote_lead_shortcut_hint(true), "⇧⌘P");
+        assert_eq!(promote_lead_shortcut_hint(false), "⇧Alt+P");
+        assert_eq!(promote_lead_shortcut_keystroke(true), "cmd-shift-p");
+        assert_eq!(promote_lead_shortcut_keystroke(false), "alt-shift-p");
+
+        assert_eq!(promote_lead_button_label(true, true), "★ Lead に昇格 ⇧⌘P");
+        assert_eq!(
+            promote_lead_button_label(true, false),
+            "★ Lead に昇格 ⇧Alt+P"
+        );
+        assert_eq!(promote_lead_button_label(false, true), "★ Lead に昇格");
+        assert_eq!(promote_lead_button_label(false, false), "★ Lead に昇格");
+    }
+
+    #[test]
+    fn optimistic_promote_and_active_target_resolution_enforce_guards() {
+        let lane: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "gpui", "key": "vp/lane/gpui"},
+            "cwd": "/repos/vp/.vp/lanes/gpui",
+            "sessions": {
+                "root": 1,
+                "focused": 2,
+                "sessions": [
+                    {"key": 1, "agent": "agy", "mode": "gui", "chat_capable": true},
+                    {"key": 2, "agent": "claude", "mode": "tui", "chat_capable": true},
+                    {"key": 3, "agent": "shell", "mode": "tui", "chat_capable": false}
+                ]
+            }
+        }))
+        .unwrap();
+        let mut state = SidebarState::default();
+        state.lanes_by_repo.insert("/repos/vp".into(), vec![lane]);
+        state.active_lane_address = Some("vp/lane/gpui".into());
+
+        // `devices_active`, `devices_section_active`, and open `LaneSwitcher` all suppress active shortcut promotion.
+        state.devices_active = true;
+        assert_eq!(
+            resolve_active_focused_promote_target(&state, false, false),
+            None
+        );
+        state.devices_active = false;
+        assert_eq!(
+            resolve_active_focused_promote_target(&state, true, false),
+            None
+        );
+        assert_eq!(
+            resolve_active_focused_promote_target(&state, false, true),
+            None
+        );
+        assert_eq!(
+            resolve_active_focused_promote_target(&state, false, false),
+            Some(("vp/lane/gpui".to_string(), 2))
+        );
+
+        // Non-promotable shell / already-root / missing lane do not mutate state.
+        assert!(!apply_optimistic_promote_session_root(
+            &mut state,
+            "vp/lane/gpui",
+            3
+        ));
+        assert!(!apply_optimistic_promote_session_root(
+            &mut state,
+            "vp/lane/gpui",
+            1
+        ));
+        assert!(!apply_optimistic_promote_session_root(
+            &mut state,
+            "vp/lane/missing",
+            2
+        ));
+        assert_eq!(
+            find_lane_sessions(&state, "vp/lane/gpui").map(|r| r.root),
+            Some(1)
+        );
+
+        // Valid promotion updates `reg.root` optimistically and suppresses duplicate promotion.
+        assert!(apply_optimistic_promote_session_root(
+            &mut state,
+            "vp/lane/gpui",
+            2
+        ));
+        assert_eq!(
+            find_lane_sessions(&state, "vp/lane/gpui").map(|r| r.root),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_active_focused_promote_target(&state, false, false),
+            None
+        );
+        assert!(!apply_optimistic_promote_session_root(
+            &mut state,
+            "vp/lane/gpui",
+            2
+        ));
     }
 }
