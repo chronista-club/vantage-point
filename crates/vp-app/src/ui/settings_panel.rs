@@ -1,11 +1,15 @@
-//! Settings sidebar panel (Wave 2-B full implementation):
-//! 1. Theme (Creo Design System 8 themes)
-//! 2. Typography (UI & Monospace system font pickers with OS default fallback)
-//! 3. Default Repo Folder (`settings:pick_repo_root`)
-//! 4. Creo ID & Hub Auth (`auth:login`, `auth:logout`, `auth:cancel`)
-//! 5. Default Lane Agent & Model (`settings:save`)
-//! 6. `+` Menu & `⌘D` Shortcut Matrix (`new_pane_order`, `new_pane_hidden`, `quick_pane`)
-//! 7. Runtime & Maintenance (Idle Timeout, Log Level, Developer Mode, App Update, Daemon Restart)
+//! Settings sidebar panel (tabbed into 3 categories, default: `表示`):
+//! - `表示` (`SettingsTab::Display`):
+//!   1. UI 表示 (Shortcut hints ON/OFF)
+//!   2. Theme (Creo Design System 8 themes)
+//!   3. Typography (UI & Monospace system font pickers with OS default fallback)
+//! - `動作` (`SettingsTab::Workspace`):
+//!   4. Default Repo Folder (`settings:pick_repo_root`)
+//!   5. Default Lane Agent & Model (`settings:save`)
+//!   6. `+` Menu & `⌘D` Shortcut Matrix (`new_pane_order`, `new_pane_hidden`, `quick_pane`)
+//! - `システム` (`SettingsTab::System`):
+//!   7. Creo ID & Hub Auth (`auth:login`, `auth:logout`, `auth:cancel`)
+//!   8. Runtime & Maintenance (Idle Timeout, Log Level, Developer Mode, App Update, Daemon Restart)
 
 use std::collections::HashSet;
 
@@ -13,8 +17,8 @@ use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
     CreoIconSize, CreoInput, CreoListGap, CreoPill, CreoPillSize, CreoPillVariant, CreoScrollList,
     CreoSelect, CreoSurface, CreoSwitch, CreoSwitchSize, CreoThemeId, FontPlatform,
-    GPUI_SYSTEM_UI_FONT_SENTINEL, SurfaceElevation, SurfacePadding, logical_px, to_hsla, to_rgba,
-    tokens,
+    GPUI_SYSTEM_UI_FONT_SENTINEL, SurfaceElevation, SurfacePadding, logical_px,
+    readable_brand_text, to_hsla, to_rgba, tokens,
 };
 use gpui::{
     AnyElement, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
@@ -338,7 +342,96 @@ pub(crate) fn describe_font_status(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SettingsTab {
+    #[default]
+    Display,
+    Workspace,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SettingsSection {
+    ShortcutHints,
+    Theme,
+    Typography,
+    DefaultRepoFolder,
+    DefaultLaneAgent,
+    NewPaneMatrix,
+    CreoAuth,
+    RuntimeMaintenance,
+}
+
+impl SettingsTab {
+    pub(crate) const ALL: [Self; 3] = [Self::Display, Self::Workspace, Self::System];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Display => "表示",
+            Self::Workspace => "動作",
+            Self::System => "システム",
+        }
+    }
+
+    pub(crate) const fn element_id(self) -> &'static str {
+        match self {
+            Self::Display => "settings-tab-display",
+            Self::Workspace => "settings-tab-workspace",
+            Self::System => "settings-tab-system",
+        }
+    }
+
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Display => 0,
+            Self::Workspace => 1,
+            Self::System => 2,
+        }
+    }
+
+    pub(crate) const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Workspace,
+            2 => Self::System,
+            _ => Self::Display,
+        }
+    }
+
+    pub(crate) const fn sections(self) -> &'static [SettingsSection] {
+        match self {
+            Self::Display => &[
+                SettingsSection::ShortcutHints,
+                SettingsSection::Theme,
+                SettingsSection::Typography,
+            ],
+            Self::Workspace => &[
+                SettingsSection::DefaultRepoFolder,
+                SettingsSection::DefaultLaneAgent,
+                SettingsSection::NewPaneMatrix,
+            ],
+            Self::System => &[
+                SettingsSection::CreoAuth,
+                SettingsSection::RuntimeMaintenance,
+            ],
+        }
+    }
+}
+
+pub(crate) fn switch_settings_tab(active: &mut SettingsTab, next: SettingsTab) -> bool {
+    if *active == next {
+        return false;
+    }
+    *active = next;
+    true
+}
+
+pub(crate) fn shortcut_hints_description(is_macos: bool) -> String {
+    let hint = super::titlebar::switcher_shortcut_hint(is_macos);
+    format!("ウィンドウバーの {hint} などのキーヒントを表示します")
+}
+
 pub(crate) struct SettingsPanelState {
+    pub(crate) active_tab: SettingsTab,
     pub(crate) scroll: ScrollHandle,
     pub(crate) idle_input: Entity<CreoInput>,
     pub(crate) model_input: Entity<CreoInput>,
@@ -389,6 +482,7 @@ impl SettingsPanelState {
         cx.observe(&mono_font_filter, |_, _, cx| cx.notify())
             .detach();
         Self {
+            active_tab: SettingsTab::default(),
             scroll: ScrollHandle::new(),
             idle_input,
             model_input,
@@ -406,6 +500,15 @@ impl SettingsPanelState {
             synced_idle_value: None,
             synced_model_value: None,
         }
+    }
+
+    pub(crate) fn select_tab(&mut self, next: SettingsTab) -> bool {
+        if !switch_settings_tab(&mut self.active_tab, next) {
+            return false;
+        }
+        self.confirm_daemon_restart = false;
+        self.scroll.scroll_to_item(0);
+        true
     }
 
     pub(crate) fn on_update_check_result(&mut self) {
@@ -550,24 +653,200 @@ pub(crate) fn render_settings_panel(
         cx,
     );
 
-    let act = &shell.ui.sidebar_state.activity;
-    let in_flight = act.auth_in_flight.as_deref();
-    let hub_state = act
-        .auth_targets
-        .get("hub")
-        .map(String::as_str)
-        .unwrap_or(act.hub_auth.as_str());
-    let hub_valid = hub_state == "valid";
-    let creo_state = act
-        .auth_targets
-        .get("creo")
-        .map(String::as_str)
-        .unwrap_or("");
-    let creo_valid = creo_state == "valid";
+    let active_tab = shell.settings_panel.active_tab;
+    let cards: Vec<AnyElement> = active_tab
+        .sections()
+        .iter()
+        .map(|section| match section {
+            SettingsSection::ShortcutHints => render_shortcut_hints_card(shell, &theme, cx),
+            SettingsSection::Theme => render_theme_card(&theme, active_theme_id),
+            SettingsSection::Typography => render_typography_card(shell, &theme, cx),
+            SettingsSection::DefaultRepoFolder => {
+                render_default_repo_folder_card(&theme, &snap, cx)
+            }
+            SettingsSection::DefaultLaneAgent => {
+                render_default_lane_agent_card(shell, &theme, &snap, cx)
+            }
+            SettingsSection::NewPaneMatrix => render_new_pane_matrix_card(shell, &theme, &snap, cx),
+            SettingsSection::CreoAuth => render_auth_card(shell, &theme, cx),
+            SettingsSection::RuntimeMaintenance => render_runtime_card(shell, &theme, &snap, cx),
+        })
+        .collect();
 
-    let mut cards: Vec<AnyElement> = Vec::new();
+    let header = div()
+        .w_full()
+        .px(logical_px(tokens::SPACING_M))
+        .py(logical_px(tokens::SPACING_S))
+        .border_b_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    CreoIcon::new(super::lrail::section_icon(super::NavSection::Settings))
+                        .size(CreoIconSize::S)
+                        .color(to_hsla(theme.text_secondary)),
+                )
+                .child(
+                    div()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(to_rgba(theme.text_primary))
+                        .child("Settings"),
+                ),
+        )
+        .child(
+            CreoButton::new("settings-sync", "Sync")
+                .variant(CreoButtonVariant::Ghost)
+                .size(CreoButtonSize::S)
+                .on_click(cx.listener(|shell, _ev, _win, cx| {
+                    shell.fetch_daemon_settings(cx);
+                })),
+        );
 
-    // --- 1. Theme (Creo Design System 8 themes) ---
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let focus_ring = to_rgba(theme.focus_ring_color);
+    let transparent = to_rgba(theme.surface_surface).alpha(0.0);
+    let mut tab_strip = div()
+        .id("settings-category-tabs")
+        .role(Role::TabList)
+        .aria_label("Settings Categories")
+        .w_full()
+        .p(logical_px(2.0))
+        .rounded(logical_px(tokens::RADIUS_S))
+        .bg(to_rgba(theme.surface_bg_subtle))
+        .border_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(logical_px(2.0));
+
+    for tab in SettingsTab::ALL {
+        let selected = tab == active_tab;
+        let tab_idx = tab.index();
+        let (bg, border, fg, weight) = if selected {
+            (
+                to_rgba(theme.brand_primary_subtle),
+                to_rgba(theme.brand_primary),
+                readable_brand_text(&theme, theme.brand_primary_subtle),
+                gpui::FontWeight::SEMIBOLD,
+            )
+        } else {
+            (
+                transparent,
+                transparent,
+                to_rgba(theme.text_secondary),
+                gpui::FontWeight::MEDIUM,
+            )
+        };
+        tab_strip = tab_strip.child(
+            div()
+                .id(tab.element_id())
+                .role(Role::Tab)
+                .aria_label(tab.label())
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .py(logical_px(4.0))
+                .px(logical_px(4.0))
+                .rounded(logical_px(tokens::RADIUS_XS))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .line_height(logical_px(14.0))
+                .font_weight(weight)
+                .text_color(fg)
+                .hover(move |s| if selected { s } else { s.bg(hover_bg) })
+                .focus_visible(move |s| s.border_color(focus_ring))
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    let next = SettingsTab::from_index(tab_idx);
+                    if shell.settings_panel.select_tab(next) {
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .max_w_full()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .child(tab.label()),
+                ),
+        );
+    }
+
+    let tab_bar = div()
+        .w_full()
+        .flex_shrink_0()
+        .px(logical_px(tokens::SPACING_S))
+        .py(logical_px(tokens::SPACING_XS))
+        .border_b_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .child(tab_strip);
+
+    let scroll_list = CreoScrollList::new("settings-scroll-list")
+        .gap(CreoListGap::M)
+        .padding(SurfacePadding::S)
+        .aria_label("Settings")
+        .track_scroll(&shell.settings_panel.scroll)
+        .children(cards);
+
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(header)
+        .child(tab_bar)
+        .child(scroll_list)
+        .into_any_element()
+}
+
+fn render_shortcut_hints_card(
+    shell: &VpShell,
+    theme: &creo_ui_gpui::CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let enabled = shell.ui.settings.show_shortcut_hints_enabled();
+    let desc = shortcut_hints_description(cfg!(target_os = "macos"));
+    section_card(theme, "UI 表示")
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(logical_px(2.0))
+                .child(
+                    CreoSwitch::new("settings-show-shortcut-hints", enabled)
+                        .label("ショートカット表記を表示")
+                        .size(CreoSwitchSize::S)
+                        .on_change(cx.listener(|shell, next, _win, cx| {
+                            shell.set_show_shortcut_hints(*next, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .text_size(logical_px(10.0))
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .child(SharedString::from(desc)),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_theme_card(theme: &creo_ui_gpui::CreoTheme, active_theme_id: CreoThemeId) -> AnyElement {
     let mut theme_buttons = div().flex().flex_wrap().gap(logical_px(tokens::SPACING_XS));
     for id in CreoThemeId::ALL {
         let is_active = id == active_theme_id;
@@ -584,165 +863,182 @@ pub(crate) fn render_settings_panel(
             }),
         );
     }
-    cards.push(
-        section_card(&theme, "Theme (Creo Design System)")
-            .child(theme_buttons)
-            .into_any_element(),
-    );
+    section_card(theme, "Theme (Creo Design System)")
+        .child(theme_buttons)
+        .into_any_element()
+}
 
-    // --- 2. Typography (フォント) ---
-    cards.push(render_typography_card(shell, &theme, cx));
-
-    // --- 3. Default Repo Folder ---
+fn render_default_repo_folder_card(
+    theme: &creo_ui_gpui::CreoTheme,
+    snap: &crate::generated::sidebar_ipc::SettingsResult,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
     let repo_root_display = snap
         .default_repo_root
         .as_deref()
         .or(snap.resolved_repo_root.as_deref())
         .unwrap_or("—")
         .to_string();
-    cards.push(
-        section_card(&theme, "Default Repo Folder")
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(logical_px(tokens::SPACING_XS))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                            .text_color(to_rgba(theme.text_secondary))
-                            .truncate()
-                            .child(SharedString::from(repo_root_display)),
-                    )
-                    .child(
-                        CreoButton::new("settings-pick-repo-root", "変更…")
-                            .variant(CreoButtonVariant::Secondary)
-                            .size(CreoButtonSize::S)
-                            .on_click(cx.listener(|shell, _ev, _win, cx| {
-                                shell.send_sidebar_ipc(r#"{"t":"settings:pick_repo_root"}"#);
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .into_any_element(),
-    );
+    section_card(theme, "Default Repo Folder")
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .text_color(to_rgba(theme.text_secondary))
+                        .truncate()
+                        .child(SharedString::from(repo_root_display)),
+                )
+                .child(
+                    CreoButton::new("settings-pick-repo-root", "変更…")
+                        .variant(CreoButtonVariant::Secondary)
+                        .size(CreoButtonSize::S)
+                        .on_click(cx.listener(|shell, _ev, _win, cx| {
+                            shell.send_sidebar_ipc(r#"{"t":"settings:pick_repo_root"}"#);
+                            cx.notify();
+                        })),
+                ),
+        )
+        .into_any_element()
+}
 
-    // --- 4. Creo ID & Hub Auth ---
+fn render_auth_card(
+    shell: &VpShell,
+    theme: &creo_ui_gpui::CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let act = &shell.ui.sidebar_state.activity;
+    let in_flight = act.auth_in_flight.as_deref();
+    let hub_state = act
+        .auth_targets
+        .get("hub")
+        .map(String::as_str)
+        .unwrap_or(act.hub_auth.as_str());
+    let hub_valid = hub_state == "valid";
+    let creo_state = act
+        .auth_targets
+        .get("creo")
+        .map(String::as_str)
+        .unwrap_or("");
+    let creo_valid = creo_state == "valid";
     let hub_ipc = auth_action_ipc(in_flight, "hub", hub_valid);
     let creo_ipc = auth_action_ipc(in_flight, "creo", creo_valid);
-    cards.push(
-        section_card(&theme, "Creo ID & Hub Auth")
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(logical_px(tokens::SPACING_XS))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(logical_px(tokens::SPACING_XS))
-                            .child(
-                                div()
-                                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                                    .text_color(to_rgba(theme.text_primary))
-                                    .child("Hub"),
-                            )
-                            .child(
-                                CreoPill::new(SharedString::from(auth_status_label(
-                                    in_flight, "hub", hub_state,
-                                )))
-                                .variant(if hub_valid {
-                                    CreoPillVariant::Success
-                                } else if in_flight == Some("hub") {
-                                    CreoPillVariant::Info
-                                } else {
-                                    CreoPillVariant::Neutral
-                                })
-                                .size(CreoPillSize::S),
-                            ),
-                    )
-                    .child(
-                        CreoButton::new(
-                            "settings-auth-hub",
-                            auth_btn_label(in_flight, "hub", hub_valid),
+    section_card(theme, "Creo ID & Hub Auth")
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(logical_px(tokens::SPACING_XS))
+                        .child(
+                            div()
+                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                                .text_color(to_rgba(theme.text_primary))
+                                .child("Hub"),
                         )
-                        .variant(if hub_valid || in_flight == Some("hub") {
-                            CreoButtonVariant::Secondary
-                        } else {
-                            CreoButtonVariant::Primary
-                        })
-                        .size(CreoButtonSize::S)
-                        .on_click(cx.listener(
-                            move |shell, _ev, _win, cx| {
-                                shell.send_sidebar_ipc(&hub_ipc);
-                                cx.notify();
-                            },
-                        )),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(logical_px(tokens::SPACING_XS))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(logical_px(tokens::SPACING_XS))
-                            .child(
-                                div()
-                                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                                    .text_color(to_rgba(theme.text_primary))
-                                    .child("Creo ID"),
-                            )
-                            .child(
-                                CreoPill::new(SharedString::from(auth_status_label(
-                                    in_flight, "creo", creo_state,
-                                )))
-                                .variant(if creo_valid {
-                                    CreoPillVariant::Success
-                                } else if in_flight == Some("creo") {
-                                    CreoPillVariant::Info
-                                } else {
-                                    CreoPillVariant::Neutral
-                                })
-                                .size(CreoPillSize::S),
-                            ),
+                        .child(
+                            CreoPill::new(SharedString::from(auth_status_label(
+                                in_flight, "hub", hub_state,
+                            )))
+                            .variant(if hub_valid {
+                                CreoPillVariant::Success
+                            } else if in_flight == Some("hub") {
+                                CreoPillVariant::Info
+                            } else {
+                                CreoPillVariant::Neutral
+                            })
+                            .size(CreoPillSize::S),
+                        ),
+                )
+                .child(
+                    CreoButton::new(
+                        "settings-auth-hub",
+                        auth_btn_label(in_flight, "hub", hub_valid),
                     )
-                    .child(
-                        CreoButton::new(
-                            "settings-auth-creo",
-                            auth_btn_label(in_flight, "creo", creo_valid),
+                    .variant(if hub_valid || in_flight == Some("hub") {
+                        CreoButtonVariant::Secondary
+                    } else {
+                        CreoButtonVariant::Primary
+                    })
+                    .size(CreoButtonSize::S)
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell.send_sidebar_ipc(&hub_ipc);
+                        cx.notify();
+                    })),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(logical_px(tokens::SPACING_XS))
+                        .child(
+                            div()
+                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                                .text_color(to_rgba(theme.text_primary))
+                                .child("Creo ID"),
                         )
-                        .variant(if creo_valid || in_flight == Some("creo") {
-                            CreoButtonVariant::Secondary
-                        } else {
-                            CreoButtonVariant::Primary
-                        })
-                        .size(CreoButtonSize::S)
-                        .on_click(cx.listener(
-                            move |shell, _ev, _win, cx| {
-                                shell.send_sidebar_ipc(&creo_ipc);
-                                cx.notify();
-                            },
-                        )),
-                    ),
-            )
-            .into_any_element(),
-    );
+                        .child(
+                            CreoPill::new(SharedString::from(auth_status_label(
+                                in_flight, "creo", creo_state,
+                            )))
+                            .variant(if creo_valid {
+                                CreoPillVariant::Success
+                            } else if in_flight == Some("creo") {
+                                CreoPillVariant::Info
+                            } else {
+                                CreoPillVariant::Neutral
+                            })
+                            .size(CreoPillSize::S),
+                        ),
+                )
+                .child(
+                    CreoButton::new(
+                        "settings-auth-creo",
+                        auth_btn_label(in_flight, "creo", creo_valid),
+                    )
+                    .variant(if creo_valid || in_flight == Some("creo") {
+                        CreoButtonVariant::Secondary
+                    } else {
+                        CreoButtonVariant::Primary
+                    })
+                    .size(CreoButtonSize::S)
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell.send_sidebar_ipc(&creo_ipc);
+                        cx.notify();
+                    })),
+                ),
+        )
+        .into_any_element()
+}
 
-    // --- 5. Default Lane Agent & Model ---
-    let mut agent_card = section_card(&theme, "Default Lane Agent & Model");
+fn render_default_lane_agent_card(
+    shell: &VpShell,
+    theme: &creo_ui_gpui::CreoTheme,
+    snap: &crate::generated::sidebar_ipc::SettingsResult,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let mut agent_card = section_card(theme, "Default Lane Agent & Model");
     if !snap.daemon_reachable {
         agent_card = agent_card.child(
             div()
@@ -814,11 +1110,17 @@ pub(crate) fn render_settings_panel(
             );
         }
     }
-    cards.push(agent_card.into_any_element());
+    agent_card.into_any_element()
+}
 
-    // --- 6. + Menu & ⌘D Shortcut Matrix ---
+fn render_new_pane_matrix_card(
+    shell: &VpShell,
+    theme: &creo_ui_gpui::CreoTheme,
+    snap: &crate::generated::sidebar_ipc::SettingsResult,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
     let mut matrix_card = section_card(
-        &theme,
+        theme,
         &format!("+ メニューと {QUICK_SHORTCUT_LABEL} ショートカット"),
     );
     if !snap.daemon_reachable {
@@ -829,7 +1131,7 @@ pub(crate) fn render_settings_panel(
                 .child("daemon 未接続"),
         );
     } else if let Some(matrix) = active_matrix(shell, snap.new_pane.as_ref()) {
-        matrix_card = matrix_card.child(render_new_pane_matrix(&matrix, &theme, cx));
+        matrix_card = matrix_card.child(render_new_pane_matrix(&matrix, theme, cx));
     } else {
         matrix_card = matrix_card.child(
             div()
@@ -838,10 +1140,17 @@ pub(crate) fn render_settings_panel(
                 .child("この daemon は未対応、または未取得です（Sync で再取得）"),
         );
     }
-    cards.push(matrix_card.into_any_element());
+    matrix_card.into_any_element()
+}
 
-    // --- 7. Runtime & Maintenance ---
-    let mut runtime_card = section_card(&theme, "Runtime & Maintenance");
+fn render_runtime_card(
+    shell: &VpShell,
+    theme: &creo_ui_gpui::CreoTheme,
+    snap: &crate::generated::sidebar_ipc::SettingsResult,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let act = &shell.ui.sidebar_state.activity;
+    let mut runtime_card = section_card(theme, "Runtime & Maintenance");
 
     // Idle timeout
     if snap.daemon_reachable {
@@ -1130,58 +1439,7 @@ pub(crate) fn render_settings_panel(
             .child(restart_row),
     );
 
-    cards.push(runtime_card.into_any_element());
-
-    let header = div()
-        .w_full()
-        .px(logical_px(tokens::SPACING_M))
-        .py(logical_px(tokens::SPACING_S))
-        .border_b_1()
-        .border_color(to_rgba(theme.surface_border_subtle))
-        .flex()
-        .items_center()
-        .justify_between()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(logical_px(tokens::SPACING_XS))
-                .child(
-                    CreoIcon::new(super::lrail::section_icon(super::NavSection::Settings))
-                        .size(CreoIconSize::S)
-                        .color(to_hsla(theme.text_secondary)),
-                )
-                .child(
-                    div()
-                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(to_rgba(theme.text_primary))
-                        .child("Settings"),
-                ),
-        )
-        .child(
-            CreoButton::new("settings-sync", "Sync")
-                .variant(CreoButtonVariant::Ghost)
-                .size(CreoButtonSize::S)
-                .on_click(cx.listener(|shell, _ev, _win, cx| {
-                    shell.fetch_daemon_settings(cx);
-                })),
-        );
-
-    let scroll_list = CreoScrollList::new("settings-scroll-list")
-        .gap(CreoListGap::M)
-        .padding(SurfacePadding::S)
-        .aria_label("Settings")
-        .track_scroll(&shell.settings_panel.scroll)
-        .children(cards);
-
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .child(header)
-        .child(scroll_list)
-        .into_any_element()
+    runtime_card.into_any_element()
 }
 
 fn section_card(theme: &creo_ui_gpui::CreoTheme, title: &str) -> CreoSurface {
@@ -2044,5 +2302,100 @@ mod tests {
         assert_eq!(missing.pill_text, "Removed Font (未検出・OS 標準で代替中)");
         assert_eq!(missing.variant, CreoPillVariant::Warning);
         assert!(missing.show_reset);
+    }
+
+    #[test]
+    fn settings_tab_defaults_to_display_and_round_trips_index_and_labels() {
+        assert_eq!(SettingsTab::default(), SettingsTab::Display);
+        assert_eq!(
+            SettingsTab::ALL,
+            [
+                SettingsTab::Display,
+                SettingsTab::Workspace,
+                SettingsTab::System,
+            ]
+        );
+        assert_eq!(
+            SettingsTab::ALL.map(SettingsTab::label),
+            ["表示", "動作", "システム"]
+        );
+        assert_eq!(
+            SettingsTab::ALL.map(SettingsTab::element_id),
+            [
+                "settings-tab-display",
+                "settings-tab-workspace",
+                "settings-tab-system",
+            ]
+        );
+
+        for (idx, tab) in SettingsTab::ALL.iter().enumerate() {
+            assert_eq!(tab.index(), idx);
+            assert_eq!(SettingsTab::from_index(idx), *tab);
+        }
+        assert_eq!(SettingsTab::from_index(99), SettingsTab::Display);
+    }
+
+    #[test]
+    fn settings_tabs_partition_all_sections_without_overlap() {
+        assert_eq!(
+            SettingsTab::Display.sections(),
+            &[
+                SettingsSection::ShortcutHints,
+                SettingsSection::Theme,
+                SettingsSection::Typography,
+            ]
+        );
+        assert_eq!(
+            SettingsTab::Workspace.sections(),
+            &[
+                SettingsSection::DefaultRepoFolder,
+                SettingsSection::DefaultLaneAgent,
+                SettingsSection::NewPaneMatrix,
+            ]
+        );
+        assert_eq!(
+            SettingsTab::System.sections(),
+            &[
+                SettingsSection::CreoAuth,
+                SettingsSection::RuntimeMaintenance,
+            ]
+        );
+
+        let mut seen = HashSet::new();
+        for tab in SettingsTab::ALL {
+            for section in tab.sections() {
+                assert!(
+                    seen.insert(*section),
+                    "section {section:?} appeared in more than one tab"
+                );
+            }
+        }
+        assert_eq!(seen.len(), 8);
+    }
+
+    #[test]
+    fn settings_tab_switch_changes_single_active_tab() {
+        let mut active = SettingsTab::default();
+        assert_eq!(active, SettingsTab::Display);
+        assert!(!switch_settings_tab(&mut active, SettingsTab::Display));
+        assert_eq!(active, SettingsTab::Display);
+
+        assert!(switch_settings_tab(&mut active, SettingsTab::Workspace));
+        assert_eq!(active, SettingsTab::Workspace);
+
+        assert!(switch_settings_tab(&mut active, SettingsTab::System));
+        assert_eq!(active, SettingsTab::System);
+        assert!(!switch_settings_tab(&mut active, SettingsTab::System));
+    }
+
+    #[test]
+    fn shortcut_hints_description_follows_platform_modifier() {
+        let mac = shortcut_hints_description(true);
+        assert!(mac.contains("⌘K"));
+        assert!(!mac.contains("Ctrl+K"));
+
+        let other = shortcut_hints_description(false);
+        assert!(other.contains("Ctrl+K"));
+        assert!(!other.contains("⌘K"));
     }
 }

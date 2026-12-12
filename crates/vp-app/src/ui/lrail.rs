@@ -57,6 +57,54 @@ pub(crate) fn section_label(section: NavSection) -> &'static str {
     }
 }
 
+#[must_use]
+pub(crate) const fn section_shortcut_keystroke(
+    section: NavSection,
+    is_macos: bool,
+) -> &'static str {
+    match (section, is_macos) {
+        (NavSection::Lanes, true) => "cmd-shift-l",
+        (NavSection::World, true) => "cmd-shift-w",
+        (NavSection::Actions, true) => "cmd-shift-a",
+        (NavSection::Devices, true) => "cmd-shift-d",
+        (NavSection::Settings, true) => "cmd-,",
+        (NavSection::Lanes, false) => "alt-shift-l",
+        (NavSection::World, false) => "alt-shift-w",
+        (NavSection::Actions, false) => "alt-shift-a",
+        (NavSection::Devices, false) => "alt-shift-d",
+        (NavSection::Settings, false) => "ctrl-,",
+    }
+}
+
+#[must_use]
+pub(crate) const fn section_shortcut_hint(section: NavSection, is_macos: bool) -> &'static str {
+    match (section, is_macos) {
+        (NavSection::Lanes, true) => "⇧⌘L",
+        (NavSection::World, true) => "⇧⌘W",
+        (NavSection::Actions, true) => "⇧⌘A",
+        (NavSection::Devices, true) => "⇧⌘D",
+        (NavSection::Settings, true) => "⌘,",
+        (NavSection::Lanes, false) => "⇧Alt+L",
+        (NavSection::World, false) => "⇧Alt+W",
+        (NavSection::Actions, false) => "⇧Alt+A",
+        (NavSection::Devices, false) => "⇧Alt+D",
+        (NavSection::Settings, false) => "Ctrl+,",
+    }
+}
+
+#[must_use]
+pub(crate) fn section_aria_label(section: NavSection, is_macos: bool) -> String {
+    let label = section_label(section);
+    let hint = match (section, is_macos) {
+        (NavSection::Lanes, false) => "Alt+Shift+L",
+        (NavSection::World, false) => "Alt+Shift+W",
+        (NavSection::Actions, false) => "Alt+Shift+A",
+        (NavSection::Devices, false) => "Alt+Shift+D",
+        _ => section_shortcut_hint(section, is_macos),
+    };
+    format!("{label} ({hint})")
+}
+
 pub(crate) fn world_has_attention(state: &SidebarState) -> bool {
     let Some(world_path) = state.activity.world_path.as_deref() else {
         return false;
@@ -86,6 +134,8 @@ pub(crate) fn render_lrail(
     let unread = shell.total_unread_lanes();
     let world_attention = world_has_attention(&shell.ui.sidebar_state);
     let icon_px = logical_px(metrics.lrail_icon_size);
+    let is_macos = cfg!(target_os = "macos");
+    let show_hints = shell.ui.settings.show_shortcut_hints_enabled();
 
     let nav_btn = |id: &'static str,
                    section: NavSection,
@@ -93,7 +143,7 @@ pub(crate) fn render_lrail(
                    dot_id: &'static str,
                    cx: &mut Context<VpShell>| {
         let selected = shell.active_section == section;
-        let label = section_label(section);
+        let aria_label = section_aria_label(section, is_macos);
         let icon_name = section_icon(section);
 
         let (bg, border, icon_color) = if selected {
@@ -116,7 +166,7 @@ pub(crate) fn render_lrail(
             .relative()
             .id(id)
             .role(Role::Button)
-            .aria_label(SharedString::from(label))
+            .aria_label(SharedString::from(aria_label))
             .focusable()
             .tab_stop(true)
             .cursor_pointer()
@@ -154,7 +204,37 @@ pub(crate) fn render_lrail(
             );
         }
 
-        btn.into_any_element()
+        if show_hints {
+            let hint_color = if selected {
+                readable_brand_text(&theme, theme.surface_bg_subtle)
+            } else {
+                to_rgba(theme.text_tertiary)
+            };
+            div()
+                .w_full()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(logical_px(1.5))
+                .child(btn)
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id}-hint")))
+                        .cursor_pointer()
+                        .text_size(logical_px(9.0))
+                        .line_height(logical_px(10.0))
+                        .whitespace_nowrap()
+                        .text_color(hint_color)
+                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                            shell.select_section(section, cx);
+                        }))
+                        .child(section_shortcut_hint(section, is_macos)),
+                )
+                .into_any_element()
+        } else {
+            btn.into_any_element()
+        }
     };
 
     let render_section = |section: NavSection, cx: &mut Context<VpShell>| match section {
@@ -215,6 +295,7 @@ pub(crate) fn render_lrail(
 
     div()
         .size_full()
+        .overflow_hidden()
         .flex()
         .flex_col()
         .items_center()
@@ -327,5 +408,55 @@ mod tests {
             .map(|section| section.order())
             .collect();
         assert_eq!(flattened, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn section_shortcut_hints_and_aria_labels_cover_all_sections_per_platform() {
+        let all = [
+            NavSection::Lanes,
+            NavSection::World,
+            NavSection::Actions,
+            NavSection::Devices,
+            NavSection::Settings,
+        ];
+
+        assert_eq!(section_shortcut_hint(NavSection::Lanes, true), "⇧⌘L");
+        assert_eq!(section_shortcut_hint(NavSection::World, true), "⇧⌘W");
+        assert_eq!(section_shortcut_hint(NavSection::Actions, true), "⇧⌘A");
+        assert_eq!(section_shortcut_hint(NavSection::Devices, true), "⇧⌘D");
+        assert_eq!(section_shortcut_hint(NavSection::Settings, true), "⌘,");
+
+        assert_eq!(section_shortcut_hint(NavSection::Lanes, false), "⇧Alt+L");
+        assert_eq!(section_shortcut_hint(NavSection::World, false), "⇧Alt+W");
+        assert_eq!(section_shortcut_hint(NavSection::Actions, false), "⇧Alt+A");
+        assert_eq!(section_shortcut_hint(NavSection::Devices, false), "⇧Alt+D");
+        assert_eq!(section_shortcut_hint(NavSection::Settings, false), "Ctrl+,");
+
+        assert_eq!(section_aria_label(NavSection::Lanes, true), "Lanes (⇧⌘L)");
+        assert_eq!(
+            section_aria_label(NavSection::Settings, true),
+            "Settings (⌘,)"
+        );
+        assert_eq!(
+            section_aria_label(NavSection::Lanes, false),
+            "Lanes (Alt+Shift+L)"
+        );
+        assert_eq!(
+            section_aria_label(NavSection::Settings, false),
+            "Settings (Ctrl+,)"
+        );
+
+        for is_macos in [true, false] {
+            let hints: std::collections::HashSet<&str> = all
+                .iter()
+                .map(|&s| section_shortcut_hint(s, is_macos))
+                .collect();
+            let keys: std::collections::HashSet<&str> = all
+                .iter()
+                .map(|&s| section_shortcut_keystroke(s, is_macos))
+                .collect();
+            assert_eq!(hints.len(), all.len());
+            assert_eq!(keys.len(), all.len());
+        }
     }
 }

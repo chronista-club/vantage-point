@@ -707,7 +707,7 @@ fn render_new_pane_popover(shell: &VpShell, lane: &str, cx: &mut Context<VpShell
                         ))),
                 );
 
-            if choice.quick {
+            if choice.quick && shell.ui.settings.show_shortcut_hints_enabled() {
                 item = item.child(
                     CreoPill::new(kbd)
                         .variant(CreoPillVariant::Brand)

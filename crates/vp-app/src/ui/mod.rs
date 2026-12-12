@@ -53,6 +53,11 @@ actions!(
         ToggleBoard,
         QuickNewPane,
         ToggleLaneSwitcher,
+        OpenSectionLanes,
+        OpenSectionWorld,
+        OpenSectionActions,
+        OpenSectionDevices,
+        OpenSectionSettings,
         SwitcherUp,
         SwitcherDown,
         SwitcherConfirm,
@@ -77,7 +82,6 @@ actions!(
 );
 
 const SHELL_KEY_CONTEXT: &str = "VpShell";
-#[cfg(any(not(target_os = "macos"), test))]
 const NOT_TERMINAL_PANE_CONTEXT: &str = "!TerminalPane";
 
 #[cfg(any(not(target_os = "windows"), test))]
@@ -203,8 +207,50 @@ fn switcher_context_keybindings() -> Vec<KeyBinding> {
     ]
 }
 
+fn section_keybindings(is_macos: bool) -> Vec<KeyBinding> {
+    let settings_ctx = if is_macos {
+        None
+    } else {
+        Some(NOT_TERMINAL_PANE_CONTEXT)
+    };
+    let mut bindings = vec![
+        KeyBinding::new(
+            lrail::section_shortcut_keystroke(NavSection::Lanes, is_macos),
+            OpenSectionLanes,
+            None,
+        ),
+        KeyBinding::new(
+            lrail::section_shortcut_keystroke(NavSection::World, is_macos),
+            OpenSectionWorld,
+            None,
+        ),
+        KeyBinding::new(
+            lrail::section_shortcut_keystroke(NavSection::Actions, is_macos),
+            OpenSectionActions,
+            None,
+        ),
+        KeyBinding::new(
+            lrail::section_shortcut_keystroke(NavSection::Devices, is_macos),
+            OpenSectionDevices,
+            None,
+        ),
+        KeyBinding::new(
+            lrail::section_shortcut_keystroke(NavSection::Settings, is_macos),
+            OpenSectionSettings,
+            settings_ctx,
+        ),
+    ];
+    if !is_macos {
+        // GPUI's Windows/Linux backends convert shifted punctuation (`Shift+,` -> `<` on US/JIS)
+        // and clear `modifiers.shift`, so bind both `ctrl-shift-,` and the emitted `ctrl-<`.
+        bindings.push(KeyBinding::new("ctrl-shift-,", OpenSectionSettings, None));
+        bindings.push(KeyBinding::new("ctrl-<", OpenSectionSettings, None));
+    }
+    bindings
+}
+
 /// Register top-level GPUI keyboard shortcuts (`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+Shift+B`, `Cmd+D`,
-/// `Cmd+K` / `Cmd+S`, `Cmd+1..8`, `Cmd+Shift+1..8`) and native macOS menus.
+/// `Cmd+K` / `Cmd+S`, `Cmd+Shift+L/W/A/D`, `Cmd+,`, `Cmd+1..8`, `Cmd+Shift+1..8`) and native macOS menus.
 pub fn bind_shell_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
     {
@@ -298,6 +344,7 @@ pub fn bind_shell_keys(cx: &mut App) {
             load_pin("ctrl-shift-6", Box::new(AssignPin6)),
             load_pin("ctrl-shift-7", Box::new(AssignPin7)),
             load_pin("ctrl-shift-8", Box::new(AssignPin8)),
+            load_pin("ctrl-shift-,", Box::new(OpenSectionSettings)),
         ];
         cx.bind_keys(bindings);
     }
@@ -360,12 +407,17 @@ pub fn bind_shell_keys(cx: &mut App) {
         .detach();
     }
 
+    cx.bind_keys(section_keybindings(cfg!(target_os = "macos")));
     cx.bind_keys(switcher_context_keybindings());
 
     cx.set_menus(vec![
         Menu {
             name: "Vantage Point".into(),
-            items: vec![MenuItem::action("Quit Vantage Point", Quit)],
+            items: vec![
+                MenuItem::action("Settings…", OpenSectionSettings),
+                MenuItem::separator(),
+                MenuItem::action("Quit Vantage Point", Quit),
+            ],
             disabled: false,
         },
         Menu {
@@ -375,6 +427,11 @@ pub fn bind_shell_keys(cx: &mut App) {
                 MenuItem::action("Toggle Right Panel", ToggleRrail),
                 MenuItem::action("Toggle Board", ToggleBoard),
                 MenuItem::action("New Quick Session", QuickNewPane),
+                MenuItem::separator(),
+                MenuItem::action("Open Lanes", OpenSectionLanes),
+                MenuItem::action("Open World", OpenSectionWorld),
+                MenuItem::action("Open Actions", OpenSectionActions),
+                MenuItem::action("Open Devices", OpenSectionDevices),
             ],
             disabled: false,
         },
@@ -1062,6 +1119,18 @@ impl VpShell {
         cx.notify();
     }
 
+    pub(crate) fn set_show_shortcut_hints(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.ui.settings.show_shortcut_hints == Some(enabled) {
+            return;
+        }
+        self.ui.settings.show_shortcut_hints = Some(enabled);
+        if let Err(err) = self.ui.settings.save() {
+            tracing::warn!(error = %err, "failed to save show_shortcut_hints to vp-app.toml");
+            self.ui.last_error = Some(format!("表示設定の保存に失敗しました: {err}"));
+        }
+        cx.notify();
+    }
+
     pub(crate) fn ensure_terminal_view(
         &mut self,
         lane: &str,
@@ -1332,6 +1401,26 @@ impl Render for VpShell {
             .on_action(cx.listener(Self::on_quick_new_pane))
             .on_action(cx.listener(|shell, _: &ToggleLaneSwitcher, win, cx| {
                 shell.toggle_lane_switcher(win, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &OpenSectionLanes, win, cx| {
+                shell.close_lane_switcher(win, cx);
+                shell.select_section(NavSection::Lanes, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &OpenSectionWorld, win, cx| {
+                shell.close_lane_switcher(win, cx);
+                shell.select_section(NavSection::World, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &OpenSectionActions, win, cx| {
+                shell.close_lane_switcher(win, cx);
+                shell.select_section(NavSection::Actions, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &OpenSectionDevices, win, cx| {
+                shell.close_lane_switcher(win, cx);
+                shell.select_section(NavSection::Devices, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &OpenSectionSettings, win, cx| {
+                shell.close_lane_switcher(win, cx);
+                shell.select_section(NavSection::Settings, cx);
             }))
             .on_action(cx.listener(|shell, _: &SelectPin1, win, cx| {
                 shell.close_lane_switcher(win, cx);
@@ -1889,5 +1978,100 @@ mod tests {
             &[shell_ctx.clone(), term_ctx.clone()]
         ));
         assert!(resolves("ctrl-shift-s", &[shell_ctx, term_ctx]));
+    }
+
+    #[test]
+    fn lrail_section_keybindings_match_section_hints_and_resolve_cleanly() {
+        let shell_ctx = gpui::KeyContext::parse(SHELL_KEY_CONTEXT).expect("VpShell ctx");
+        let term_ctx =
+            gpui::KeyContext::parse(crate::terminal::TERMINAL_PANE_KEY_CONTEXT).expect("term ctx");
+
+        let expected: [(NavSection, &'static str); 5] = [
+            (NavSection::Lanes, gpui::Action::name(&OpenSectionLanes)),
+            (NavSection::World, gpui::Action::name(&OpenSectionWorld)),
+            (NavSection::Actions, gpui::Action::name(&OpenSectionActions)),
+            (NavSection::Devices, gpui::Action::name(&OpenSectionDevices)),
+            (
+                NavSection::Settings,
+                gpui::Action::name(&OpenSectionSettings),
+            ),
+        ];
+
+        // macOS bindings resolve everywhere and match lrail::section_shortcut_keystroke(_, true).
+        let mut mac_keymap = gpui::Keymap::default();
+        mac_keymap.add_bindings(section_keybindings(true));
+        for (section, action_name) in expected {
+            let key = lrail::section_shortcut_keystroke(section, true);
+            let ks = gpui::Keystroke::parse(key).expect("valid macOS keystroke");
+            let (matched, _) =
+                mac_keymap.bindings_for_input(&[ks], &[shell_ctx.clone(), term_ctx.clone()]);
+            assert!(
+                matched.iter().any(|b| b.action().name() == action_name),
+                "macOS key {key} should dispatch {action_name}"
+            );
+        }
+
+        // Non-macOS bindings match lrail::section_shortcut_keystroke(_, false);
+        // `ctrl-,` respects `!TerminalPane`, while `ctrl-shift-,` works inside TerminalPane too.
+        let mut non_mac_keymap = gpui::Keymap::default();
+        non_mac_keymap.add_bindings(section_keybindings(false));
+        for (section, action_name) in expected {
+            let key = lrail::section_shortcut_keystroke(section, false);
+            let ks = gpui::Keystroke::parse(key).expect("valid non-macOS keystroke");
+            let (matched_shell, _) = non_mac_keymap
+                .bindings_for_input(std::slice::from_ref(&ks), std::slice::from_ref(&shell_ctx));
+            assert!(
+                matched_shell
+                    .iter()
+                    .any(|b| b.action().name() == action_name),
+                "non-macOS key {key} should dispatch {action_name} outside TerminalPane"
+            );
+
+            let (matched_term, _) =
+                non_mac_keymap.bindings_for_input(&[ks], &[shell_ctx.clone(), term_ctx.clone()]);
+            if section == NavSection::Settings {
+                assert!(
+                    !matched_term
+                        .iter()
+                        .any(|b| b.action().name() == action_name),
+                    "ctrl-, must not steal input inside TerminalPane"
+                );
+            } else {
+                assert!(
+                    matched_term
+                        .iter()
+                        .any(|b| b.action().name() == action_name),
+                    "alt-shift section key {key} should also work inside TerminalPane"
+                );
+            }
+        }
+
+        // Verify both literal `ctrl-shift-,` and the shifted punctuation keystroke GPUI emits
+        // at runtime on Windows/Linux (`modifiers: control, shift: false, key: "<"` on US/JIS).
+        let fallback_literal = gpui::Keystroke::parse("ctrl-shift-,").expect("valid ctrl-shift-,");
+        let (matched_literal, _) = non_mac_keymap.bindings_for_input(
+            std::slice::from_ref(&fallback_literal),
+            &[shell_ctx.clone(), term_ctx.clone()],
+        );
+        assert!(
+            matched_literal
+                .iter()
+                .any(|b| b.action().name() == gpui::Action::name(&OpenSectionSettings)),
+            "ctrl-shift-, should dispatch OpenSectionSettings inside TerminalPane"
+        );
+
+        let fallback_emitted = gpui::Keystroke {
+            modifiers: gpui::Modifiers::control(),
+            key: "<".into(),
+            key_char: None,
+        };
+        let (matched_emitted, _) =
+            non_mac_keymap.bindings_for_input(&[fallback_emitted], &[shell_ctx, term_ctx]);
+        assert!(
+            matched_emitted
+                .iter()
+                .any(|b| b.action().name() == gpui::Action::name(&OpenSectionSettings)),
+            "runtime-emitted ctrl-< (Ctrl+Shift+,) should dispatch OpenSectionSettings inside TerminalPane"
+        );
     }
 }

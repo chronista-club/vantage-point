@@ -294,19 +294,21 @@ fn render_active_lane_pill(
         );
     }
 
-    pill = pill.child(
-        div()
-            .flex_shrink_0()
-            .px(logical_px(4.0))
-            .py(logical_px(1.0))
-            .rounded(logical_px(tokens::RADIUS_XS))
-            .bg(to_rgba(theme.surface_bg_subtle))
-            .border_1()
-            .border_color(to_rgba(theme.surface_border_subtle))
-            .text_size(logical_px(10.0))
-            .text_color(to_rgba(theme.text_tertiary))
-            .child(model.shortcut_hint),
-    );
+    if shell.ui.settings.show_shortcut_hints_enabled() {
+        pill = pill.child(
+            div()
+                .flex_shrink_0()
+                .px(logical_px(4.0))
+                .py(logical_px(1.0))
+                .rounded(logical_px(tokens::RADIUS_XS))
+                .bg(to_rgba(theme.surface_bg_subtle))
+                .border_1()
+                .border_color(to_rgba(theme.surface_border_subtle))
+                .text_size(logical_px(10.0))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child(model.shortcut_hint),
+        );
+    }
 
     pill.into_any_element()
 }
