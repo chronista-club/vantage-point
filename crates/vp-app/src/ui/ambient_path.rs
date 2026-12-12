@@ -20,9 +20,12 @@ static AMBIENT_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 /// プロセス起動からの単調増加秒。再描画をまたいでもスイープの位相が途切れない。
 /// （部品ごとのタイマーでリセットされないようにする）
+///
+/// f64 で返す。f32 だと起動から数日で 1 コマ（16ms）より粗い刻みになり、スイープがカクつく
+/// （1 週間で約 62ms 刻み）。周期の計算（[`sweep_progress`]）も f64 で行う。
 #[inline]
-pub(crate) fn ambient_elapsed_secs() -> f32 {
-    AMBIENT_EPOCH.elapsed().as_secs_f32()
+pub(crate) fn ambient_elapsed_secs() -> f64 {
+    AMBIENT_EPOCH.elapsed().as_secs_f64()
 }
 
 /// `EditorMetrics`（Live Editor の `vp-ambient` ノード）から取るチューニング値。
@@ -110,7 +113,7 @@ pub(crate) const BAND_SWEEP: SweepTiming = SweepTiming {
 /// 休止中は `None`。`phase_secs` で部品ごとに通過の時刻をずらす。
 #[must_use]
 pub(crate) fn sweep_progress(
-    elapsed_secs: f32,
+    elapsed_secs: f64,
     timing: SweepTiming,
     speed_mult: f32,
     phase_secs: f32,
@@ -120,13 +123,14 @@ pub(crate) fn sweep_progress(
     } else {
         1.0
     };
-    let sweep = (timing.sweep_secs / mult).max(0.05);
-    let rest = (timing.rest_secs / mult).max(0.0);
-    let t = (elapsed_secs + phase_secs).rem_euclid(sweep + rest);
+    let sweep = f64::from((timing.sweep_secs / mult).max(0.05));
+    let rest = f64::from((timing.rest_secs / mult).max(0.0));
+    // 周期の中の位置は f64 で求めてから f32 に落とす（長時間の起動でも刻みが粗くならない）
+    let t = (elapsed_secs + f64::from(phase_secs)).rem_euclid(sweep + rest);
     if !t.is_finite() || t >= sweep {
         return None;
     }
-    let p = t / sweep;
+    let p = (t / sweep) as f32;
     // smoothstep: 入りと抜けをやわらかく
     Some(p * p * (3.0 - 2.0 * p))
 }
@@ -701,7 +705,7 @@ mod tests {
         assert!((mid - 0.5).abs() < 1e-4);
         let mut prev = -1.0;
         for i in 0..10 {
-            let p = sweep_progress(i as f32 * 0.099, timing, 1.0, 0.0).unwrap();
+            let p = sweep_progress(f64::from(i) * 0.099, timing, 1.0, 0.0).unwrap();
             assert!(p > prev);
             prev = p;
         }
@@ -716,7 +720,25 @@ mod tests {
         // 位相をずらせる
         assert_eq!(sweep_progress(0.0, timing, 1.0, 1.2), None);
         // 壊れた値でも落ちない
-        assert!(sweep_progress(f32::NAN, timing, 1.0, 0.0).is_none());
+        assert!(sweep_progress(f64::NAN, timing, 1.0, 0.0).is_none());
         assert!(sweep_progress(0.1, timing, f32::NAN, 0.0).is_some());
+    }
+
+    #[test]
+    fn single_sweep_stays_smooth_after_running_for_a_month() {
+        let timing = SweepTiming {
+            sweep_secs: 1.0,
+            rest_secs: 1.5,
+        };
+        // 30 日ちょうど（周期 2.5 秒の整数倍）から、1 コマ（16ms）ずつ進める
+        let base = 30.0 * 24.0 * 3600.0;
+        let mut prev = -1.0_f32;
+        for frame in 0..60 {
+            let t = base + f64::from(frame) * 0.016;
+            let p = sweep_progress(t, timing, 1.0, 0.0).expect("in sweep");
+            // f32 の経過秒だとこの時刻では 0.25 秒刻みになり、同じ値が何コマも続く
+            assert!(p > prev, "frame {frame}: progress must advance every frame");
+            prev = p;
+        }
     }
 }
