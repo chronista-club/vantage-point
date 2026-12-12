@@ -258,7 +258,7 @@ fn render_active_lane_pill(
                 }))
                 .child(SharedString::from(model.label)),
         )
-        .child(
+        .children(shell.ui.settings.show_shortcut_hints_enabled().then(|| {
             div()
                 .flex_shrink_0()
                 .px(logical_px(4.0))
@@ -269,8 +269,8 @@ fn render_active_lane_pill(
                 .border_color(to_rgba(theme.surface_border_subtle))
                 .text_size(logical_px(10.0))
                 .text_color(to_rgba(theme.text_tertiary))
-                .child(model.shortcut_hint),
-        );
+                .child(model.shortcut_hint)
+        }));
 
     pill.into_any_element()
 }

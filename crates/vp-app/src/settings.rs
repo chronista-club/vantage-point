@@ -17,6 +17,9 @@ pub struct Settings {
     /// Custom monospace font family for code & console (`None` = OS standard monospace font).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub mono_font_family: Option<String>,
+    /// Whether inline keyboard shortcut badges/hints (e.g. titlebar `⌘K`) are shown in the UI (`None` = true).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub show_shortcut_hints: Option<bool>,
 }
 
 /// Normalize an optional font family name.
@@ -98,6 +101,11 @@ pub fn resolve_effective_font(
 }
 
 impl Settings {
+    #[must_use]
+    pub fn show_shortcut_hints_enabled(&self) -> bool {
+        self.show_shortcut_hints.unwrap_or(true)
+    }
+
     pub fn path() -> Option<PathBuf> {
         Some(vp_paths::vp_config_dir().join(SETTINGS_FILE))
     }
@@ -163,10 +171,13 @@ mod tests {
         assert_eq!(s.default_repo_root, None);
         assert_eq!(s.ui_font_family, None);
         assert_eq!(s.mono_font_family, None);
+        assert_eq!(s.show_shortcut_hints, None);
+        assert!(s.show_shortcut_hints_enabled());
 
         let serialized = toml::to_string(&s).unwrap();
         assert!(!serialized.contains("ui_font_family"));
         assert!(!serialized.contains("mono_font_family"));
+        assert!(!serialized.contains("show_shortcut_hints"));
     }
 
     #[test]
@@ -176,6 +187,7 @@ mod tests {
             default_repo_root: Some("/home/mito/repos".to_string()),
             ui_font_family: Some("Gen Interface JP".to_string()),
             mono_font_family: Some("UDEV Gothic NF".to_string()),
+            show_shortcut_hints: Some(false),
         };
         let toml = toml::to_string(&s).unwrap();
         let parsed: Settings = toml::from_str(&toml).unwrap();
@@ -186,12 +198,25 @@ mod tests {
         );
         assert_eq!(parsed.ui_font_family.as_deref(), Some("Gen Interface JP"));
         assert_eq!(parsed.mono_font_family.as_deref(), Some("UDEV Gothic NF"));
+        assert_eq!(parsed.show_shortcut_hints, Some(false));
+        assert!(!parsed.show_shortcut_hints_enabled());
 
-        // Older vp-app.toml without font fields still parses with None defaults.
+        let explicit_on = Settings {
+            show_shortcut_hints: Some(true),
+            ..Default::default()
+        };
+        let on_toml = toml::to_string(&explicit_on).unwrap();
+        let parsed_on: Settings = toml::from_str(&on_toml).unwrap();
+        assert_eq!(parsed_on.show_shortcut_hints, Some(true));
+        assert!(parsed_on.show_shortcut_hints_enabled());
+
+        // Older vp-app.toml without font / shortcut hint fields still parses with None defaults.
         let legacy: Settings = toml::from_str("developer_mode = false\n").unwrap();
         assert_eq!(legacy.developer_mode, Some(false));
         assert_eq!(legacy.ui_font_family, None);
         assert_eq!(legacy.mono_font_family, None);
+        assert_eq!(legacy.show_shortcut_hints, None);
+        assert!(legacy.show_shortcut_hints_enabled());
     }
 
     #[test]

@@ -691,7 +691,8 @@ pub(crate) fn render_lane_switcher_overlay(
         }
     }
 
-    let search_bar = div()
+    let show_shortcut_hints = shell.ui.settings.show_shortcut_hints_enabled();
+    let mut search_bar = div()
         .w_full()
         .px(logical_px(tokens::SPACING_M))
         .py(logical_px(tokens::SPACING_S))
@@ -710,12 +711,14 @@ pub(crate) fn render_lane_switcher_overlay(
                 .flex_1()
                 .min_w_0()
                 .child(shell.lane_switcher.query_input.clone()),
-        )
-        .child(
+        );
+    if show_shortcut_hints {
+        search_bar = search_bar.child(
             CreoPill::new("Esc")
                 .variant(CreoPillVariant::Neutral)
                 .size(CreoPillSize::S),
         );
+    }
 
     let footer = div()
         .w_full()
@@ -729,7 +732,11 @@ pub(crate) fn render_lane_switcher_overlay(
         .justify_between()
         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
         .text_color(to_rgba(theme.text_tertiary))
-        .child("↑↓ 移動 · ↵ 切替 · Esc 閉じる")
+        .child(if show_shortcut_hints {
+            "↑↓ 移動 · ↵ 切替 · Esc 閉じる"
+        } else {
+            ""
+        })
         .child(SharedString::from(count_label));
 
     let card = div()
