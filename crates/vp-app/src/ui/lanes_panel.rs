@@ -15,8 +15,8 @@ use creo_ui_gpui::{
     logical_px, readable_brand_text, to_hsla, to_rgba, tokens,
 };
 use gpui::{
-    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Role,
-    SharedString, StatefulInteractiveElement, Styled, Window, div,
+    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, Window, div,
 };
 
 use super::VpShell;
@@ -1070,14 +1070,16 @@ fn render_pin_deck_cell(
             let mut top_row = div()
                 .w_full()
                 .min_w_0()
+                .pr(logical_px(13.0))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(logical_px(3.0))
+                .gap(logical_px(2.0))
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(logical_px(9.5))
+                        .text_size(logical_px(8.5))
+                        .line_height(logical_px(12.0))
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(if is_active {
                             pin_solid
@@ -1095,8 +1097,8 @@ fn render_pin_deck_cell(
                 };
                 top_row = top_row.child(
                     div()
-                        .w(logical_px(5.0))
-                        .h(logical_px(5.0))
+                        .w(logical_px(4.5))
+                        .h(logical_px(4.5))
                         .rounded_full()
                         .flex_shrink_0()
                         .bg(dot_color),
@@ -1108,6 +1110,7 @@ fn render_pin_deck_cell(
                     .flex_1()
                     .min_w_0()
                     .text_size(logical_px(10.0))
+                    .line_height(logical_px(12.5))
                     .font_weight(if is_active {
                         gpui::FontWeight::SEMIBOLD
                     } else {
@@ -1131,15 +1134,15 @@ fn render_pin_deck_cell(
                     format!("Pin #{number}: {aria_label_text} ({shortcut})")
                 }))
                 .flex_1()
+                .w_full()
                 .min_w_0()
-                .h_full()
                 .overflow_hidden()
                 .pl(logical_px(4.0))
-                .pr(logical_px(2.0))
-                .py(logical_px(1.0))
+                .py(logical_px(2.0))
                 .flex()
                 .flex_col()
                 .justify_center()
+                .gap(logical_px(1.0))
                 .child(top_row);
 
             if let Some(repo) = repo_label {
@@ -1147,7 +1150,9 @@ fn render_pin_deck_cell(
                     div()
                         .w_full()
                         .min_w_0()
+                        .pr(logical_px(2.0))
                         .text_size(logical_px(8.5))
+                        .line_height(logical_px(10.5))
                         .font_weight(gpui::FontWeight::NORMAL)
                         .text_color(to_rgba(theme.text_tertiary))
                         .truncate()
@@ -1168,27 +1173,35 @@ fn render_pin_deck_cell(
                 .id(SharedString::from(format!("pin-deck-clear-{number}")))
                 .role(Role::Button)
                 .aria_label(SharedString::from(format!("Unpin #{number}")))
-                .w(logical_px(14.0))
-                .h(logical_px(14.0))
-                .mr(logical_px(2.0))
+                .absolute()
+                .top(logical_px(2.0))
+                .right(logical_px(2.0))
+                .w(logical_px(12.0))
+                .h(logical_px(12.0))
                 .rounded(logical_px(2.0))
-                .flex_shrink_0()
+                .occlude()
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .text_size(logical_px(9.0))
+                .text_size(logical_px(8.5))
+                .line_height(logical_px(10.0))
                 .text_color(to_rgba(theme.text_tertiary))
                 .hover(move |s| s.bg(hover_bg).text_color(to_rgba(theme.text_primary)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
                 .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    cx.stop_propagation();
                     shell.set_midi_pin(slot, None, cx);
                 }))
                 .child("✕");
 
             let mut cell = div()
+                .relative()
                 .flex_1()
                 .min_w_0()
-                .h(logical_px(32.0))
+                .h(logical_px(36.0))
                 .rounded(logical_px(tokens::RADIUS_XS))
                 .overflow_hidden()
                 .bg(cell_bg)
@@ -1196,24 +1209,15 @@ fn render_pin_deck_cell(
                 .border_color(cell_border)
                 .flex()
                 .flex_col()
-                .child(
-                    div()
-                        .flex_1()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .child(jump_btn)
-                        .child(clear_btn),
-                )
+                .child(jump_btn)
                 .child(
                     div()
                         .w_full()
                         .h(logical_px(2.0))
                         .flex_shrink_0()
                         .bg(if is_offline { pin_dim } else { pin_solid }),
-                );
+                )
+                .child(clear_btn);
             if is_offline {
                 cell = cell.opacity(0.45);
             }
@@ -1237,6 +1241,7 @@ fn render_pin_deck_cell(
                 .child(
                     div()
                         .text_size(logical_px(10.0))
+                        .line_height(logical_px(12.0))
                         .text_color(to_rgba(theme.text_tertiary))
                         .truncate()
                         .child(SharedString::from(format!("#{number} +"))),
@@ -1255,7 +1260,7 @@ fn render_pin_deck_cell(
             div()
                 .flex_1()
                 .min_w_0()
-                .h(logical_px(32.0))
+                .h(logical_px(36.0))
                 .rounded(logical_px(tokens::RADIUS_XS))
                 .overflow_hidden()
                 .bg(to_rgba(theme.surface_surface).alpha(0.0))
