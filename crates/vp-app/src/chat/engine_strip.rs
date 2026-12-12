@@ -453,19 +453,6 @@ pub(crate) fn build_engine_strip(
     model
 }
 
-/// Codex の permission 候補をまだ持っていないとき、取りに行く先の thread id。
-/// （Strip は常に見えているので、候補は開くのを待たずに 1 回だけ自動で取りに行く）
-#[must_use]
-pub(crate) fn codex_permission_options_request(chat: &ChatState) -> Option<String> {
-    let cfg = chat.codex_config.as_ref()?;
-    if cfg.permission_choices.is_some() {
-        return None;
-    }
-    chat.history_thread_id
-        .clone()
-        .or_else(|| chat.header_session_id.clone())
-}
-
 /// Codex の permission で、適用前に確認を挟む選択肢か。
 #[must_use]
 pub(crate) fn codex_permission_needs_confirmation(choice_id: &str) -> bool {
@@ -545,10 +532,6 @@ pub(crate) fn apply_engine_chip(
             }
         }
         EngineChipApply::CodexLoadPermissions { thread_id } => {
-            shell
-                .chat_ui
-                .codex_perm_options_requested
-                .insert((lane_owned.clone(), session_key));
             shell.send_codex_input(
                 lane_owned,
                 session_key,
@@ -1065,30 +1048,6 @@ mod tests {
         assert_eq!(m.chips[0].id, "codex-perm");
         assert_eq!(m.chips[0].current, "workspace-write");
         assert!(m.chips[0].is_interactive());
-    }
-
-    #[test]
-    fn codex_permission_options_are_requested_only_while_missing_and_thread_known() {
-        let mut chat = ChatState::default();
-        assert_eq!(codex_permission_options_request(&chat), None);
-        let cfg: CodexConfigView =
-            serde_json::from_value(serde_json::json!({ "models": [] })).unwrap();
-        chat.codex_config = Some(cfg);
-        assert_eq!(codex_permission_options_request(&chat), None);
-        chat.header_session_id = Some("sess".into());
-        assert_eq!(
-            codex_permission_options_request(&chat).as_deref(),
-            Some("sess")
-        );
-        chat.history_thread_id = Some("thr".into());
-        assert_eq!(
-            codex_permission_options_request(&chat).as_deref(),
-            Some("thr")
-        );
-        if let Some(cfg) = chat.codex_config.as_mut() {
-            cfg.permission_choices = Some(Vec::new());
-        }
-        assert_eq!(codex_permission_options_request(&chat), None);
     }
 
     #[test]

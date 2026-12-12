@@ -575,7 +575,6 @@ pub struct ChatUiState {
     pub voice_phase: VoiceUiPhase,
     pub voice_error: Option<String>,
     pub new_pane_menu_open: bool,
-    pub codex_perm_options_requested: HashSet<(String, u32)>,
     pub pending_codex_full_access: Option<(String, u32, String)>,
 }
 
@@ -601,7 +600,6 @@ impl Default for ChatUiState {
             voice_phase: VoiceUiPhase::Idle,
             voice_error: None,
             new_pane_menu_open: false,
-            codex_perm_options_requested: HashSet::new(),
             pending_codex_full_access: None,
         }
     }
@@ -857,21 +855,9 @@ pub(crate) fn render_chat_view(
     let pending_followup_dock = render_pending_followup_dock(shell, lane, session_key, &chat, cx);
 
     // 6.8. Composer 直上の Engine Control Strip（Context スピードメーター + engine 設定チップ）。
-    // Strip は常に見えているので、Codex の permission 候補は (lane, session) ごとに 1 回だけ自動で取りに行く。
-    if let Some(thread_id) = super::engine_strip::codex_permission_options_request(&chat)
-        && shell
-            .chat_ui
-            .codex_perm_options_requested
-            .insert((lane.to_string(), session_key))
-    {
-        shell.send_codex_input(
-            lane.to_string(),
-            session_key,
-            thread_id,
-            serde_json::json!({ "kind": "permission_options" }),
-            cx,
-        );
-    }
+    // Codex の permission 候補は自動では取りに行かない。要求は composer と同じ送信中の枠
+    // （`codex_input_request`）を使い、返答まで composer を止めるので、ユーザーが
+    // 「読み込む」チップを押したときだけ取りに行く。
     let engine_strip = super::engine_strip::render_engine_strip(
         shell,
         lane,
