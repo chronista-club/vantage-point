@@ -1,5 +1,5 @@
-//! Spatial spring HUD toast shown briefly below the titlebar when switching lanes while the
-//! left sidebar is collapsed (`!sidebar_open`).
+//! Spatial spring HUD toast shown briefly at the top-left next to the left rail (`lrail`)
+//! when switching lanes while the left sidebar is collapsed (`!sidebar_open`).
 //!
 //! Uses a monotonic generation counter (`hud_gen`) so rapid lane zapping (`⌘1..8`, nk2 `S1..8` /
 //! `TRACK ◀▶`, switcher) always displays the latest lane and invalidates stale auto-dismiss timers.
@@ -214,8 +214,18 @@ impl VpShell {
     }
 }
 
+/// Compute the top-left `(left_px, top_px)` anchor for the sidebar-collapsed lane switch HUD,
+/// placing it immediately to the right of the left rail (`lrail`) alongside the top Lanes icon.
+#[must_use]
+pub(crate) fn lane_hud_anchor_px(lrail_width_px: f32) -> (f32, f32) {
+    let left_px = lrail_width_px.max(0.0) + 10.0;
+    let top_px = CREO_TITLEBAR_HEIGHT_PX + 8.0;
+    (left_px, top_px)
+}
+
 pub(crate) fn render_lane_switch_hud_overlay(
     shell: &VpShell,
+    lrail_width_px: f32,
     cx: &mut Context<VpShell>,
 ) -> Option<AnyElement> {
     if shell.sidebar_open || shell.lane_switcher.open {
@@ -322,20 +332,19 @@ pub(crate) fn render_lane_switch_hud_overlay(
         )
         .with_panel_reveal(
             ("vp-lane-switch-hud", hud_gen),
-            PeekAxis::Vertical,
+            PeekAxis::Horizontal,
             reduced_motion,
         );
 
-    // Non-occluding positioning wrapper: only the centered card intercepts clicks so workspace
-    // interactions outside the compact HUD remain completely unobstructed.
+    let (left_px, top_px) = lane_hud_anchor_px(lrail_width_px);
+
+    // Top-left anchored wrapper next to the left rail: sized strictly to the compact card so
+    // workspace interactions outside the HUD remain unobstructed.
     Some(
         div()
             .absolute()
-            .top(logical_px(CREO_TITLEBAR_HEIGHT_PX + 8.0))
-            .left_0()
-            .right_0()
-            .flex()
-            .justify_center()
+            .top(logical_px(top_px))
+            .left(logical_px(left_px))
             .child(card)
             .into_any_element(),
     )
@@ -541,5 +550,24 @@ mod tests {
         assert_eq!(p_sub.branch.as_deref(), Some("wip/gpui-hud"));
         assert!(p_sub.working);
         assert!(p_sub.needs_you);
+    }
+
+    #[test]
+    fn lane_hud_anchor_px_tracks_lrail_width_and_guards_negative_values() {
+        // Default 48px lrail -> left 58px, top 34 + 8 = 42px
+        assert_eq!(
+            lane_hud_anchor_px(48.0),
+            (58.0, CREO_TITLEBAR_HEIGHT_PX + 8.0)
+        );
+        assert_eq!(lane_hud_anchor_px(48.0), (58.0, 42.0));
+
+        // Live-edited lrail width from CreoEditorHost
+        assert_eq!(lane_hud_anchor_px(64.0), (74.0, 42.0));
+        assert_eq!(lane_hud_anchor_px(36.5), (46.5, 42.0));
+
+        // Zero, negative, and NaN widths clamp to 0.0 + 10.0
+        assert_eq!(lane_hud_anchor_px(0.0), (10.0, 42.0));
+        assert_eq!(lane_hud_anchor_px(-24.0), (10.0, 42.0));
+        assert_eq!(lane_hud_anchor_px(f32::NAN), (10.0, 42.0));
     }
 }
