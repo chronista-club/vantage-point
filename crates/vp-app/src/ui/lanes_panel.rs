@@ -38,12 +38,13 @@ pub use super::devices_panel::{first_free_pin_slot, pin_number_of, pin_number_of
 use super::editor_host::EditorMetrics;
 use super::lanes_tree::{
     FOCUS_SCROLL_DURATION, FOCUS_SCROLL_FRAME, FOCUS_SCROLL_MARGIN_PX,
-    FOCUS_SCROLL_MEASURE_RETRIES, FocusLaneRole, LEAD_DOT_DIAMETER_PX, LEAD_ROW_PAD_LEFT_PX,
-    PROJECT_DOT_DIAMETER_PX, PROJECT_HEADER_PAD_X_PX, SUB_DOT_DIAMETER_PX, SUB_ROW_PAD_LEFT_PX,
-    SUB_ROW_WRAP_PAD_Y_PX, TREE_L1_TRUNK_X, TREE_L2_TRUNK_X, TreeGuide, TreeGuideStyle,
-    focus_lane_guides, focus_row_is_compact, focus_scroll_target, lane_row_dot_center_y,
-    lane_row_pad_y, project_header_stub_top, render_tree_gutter, render_tree_stub_overlay,
-    scroll_anim_offset,
+    FOCUS_SCROLL_MEASURE_RETRIES, FocusLaneRole, LANE_TITLE_LINE_PX, LEAD_DOT_DIAMETER_PX,
+    LEAD_ROW_PAD_LEFT_PX, PROJECT_DOT_DIAMETER_PX, PROJECT_HEADER_PAD_X_PX, PROJECT_HEADER_ROW_PX,
+    SUB_DOT_DIAMETER_PX, SUB_ROW_PAD_LEFT_PX, SUB_ROW_WRAP_PAD_Y_PX, ScrollAim, TREE_L1_TRUNK_X,
+    TREE_L2_TRUNK_X, TreeGuide, TreeGuideStyle, TreeGuideStyles, focus_lane_guides,
+    focus_row_is_compact, focus_scroll_target, lane_row_dot_center_y, lane_row_pad_y,
+    project_header_stub_top, render_tree_gutter, render_tree_stub_overlay, scroll_anim_offset,
+    user_scrolled_during_anim,
 };
 pub use super::midi_navigation::parse_hex_rgba;
 use crate::chat::model::ChatState;
@@ -70,7 +71,7 @@ pub(crate) struct OptimisticResume {
 }
 
 /// Armed spotlight-focus intent while a resumed repo is starting up or awaiting async `select_lane`
-/// confirmation. Keeps the resumed repo pinned in the Focus Spotlight slot until either its lane
+/// confirmation. Keeps the resumed repo as the active (in-place tree) repo until either its lane
 /// becomes active, the user manually selects another lane, or `OPTIMISTIC_TRANSITION_TIMEOUT` elapses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingFocusOnReady {
@@ -222,7 +223,7 @@ impl LanesSpatialState {
     }
 
     /// Record an optimistic resume (`PAUSED -> CURRENT`).
-    /// When `focus_on_ready` is `true`, immediately promotes the repo to Focus Spotlight
+    /// When `focus_on_ready` is `true`, immediately makes the repo the active (in-place tree) repo
     /// and returns `true` if `focus_spotlight_gen` incremented.
     #[cfg(test)]
     pub(crate) fn mark_resuming(
@@ -549,7 +550,7 @@ pub(crate) fn partition_repos_and_lanes(
     }
 }
 
-/// Returns `true` when `repo_path` is currently the Focus Spotlight repo or owns the active lane.
+/// Returns `true` when `repo_path` is currently the active (in-place tree) repo or owns the active lane.
 pub(crate) fn is_repo_currently_focused_or_active(
     state: &SidebarState,
     spatial: &LanesSpatialState,
@@ -2011,7 +2012,10 @@ const CURRENT_LIST_LEADING_ITEMS: usize = 1;
 ///   測れなければ数コマ計り直し、それでも無ければ `scroll_to_item` に任せる
 /// - カードが既にビューポートに完全に収まっていれば動かさない
 /// - reduced motion では即座に `set_offset`、通常は cubic ease-out で約 220ms
-/// - 新しい要求が来たら `scroll_anim_gen` が進み、古いタスクは次のコマで止まる
+/// - 補間中も毎コマ bounds を測り直して目標を追い直す（カードの reveal transition が
+///   相対位置でずらしている間に測った分のずれを吸収する）
+/// - 新しい要求が来たら `scroll_anim_gen` が進み、古いタスクは次のコマで止まる。
+///   ユーザーがホイールで動かした場合も止めて、操作を上書きしない
 fn schedule_focus_scroll(
     shell: &VpShell,
     item_idx: usize,
@@ -2028,9 +2032,22 @@ fn schedule_focus_scroll(
                 .borrow()
                 .is_scroll_anim_current(anim_gen)
         };
+        let aim_at = |aim: ScrollAim| -> Option<f32> {
+            let item = handle.bounds_for_item(item_idx)?;
+            let viewport = handle.bounds();
+            focus_scroll_target(
+                aim,
+                (item.top() - viewport.top()).as_f32(),
+                item.size.height.as_f32(),
+                viewport.size.height.as_f32(),
+                handle.offset().y.as_f32(),
+                handle.max_offset().y.as_f32(),
+                FOCUS_SCROLL_MARGIN_PX,
+            )
+        };
 
         // 1. 新しい layout の bounds を測る（測れるまで数コマ待つ）
-        let mut measured: Option<(f32, f32)> = None;
+        let mut start: Option<(f32, f32)> = None;
         for _ in 0..FOCUS_SCROLL_MEASURE_RETRIES {
             cx.background_executor().timer(FOCUS_SCROLL_FRAME).await;
             let Ok(still_current) = this.update(cx, |shell, _cx| is_current(shell)) else {
@@ -2039,25 +2056,15 @@ fn schedule_focus_scroll(
             if !still_current {
                 return;
             }
-            if let Some(item) = handle.bounds_for_item(item_idx) {
-                let viewport = handle.bounds();
-                let offset_y = handle.offset().y.as_f32();
-                let target = focus_scroll_target(
-                    (item.top() - viewport.top()).as_f32(),
-                    item.size.height.as_f32(),
-                    viewport.size.height.as_f32(),
-                    offset_y,
-                    handle.max_offset().y.as_f32(),
-                    FOCUS_SCROLL_MARGIN_PX,
-                );
-                match target {
-                    Some(to) => measured = Some((offset_y, to)),
+            if handle.bounds_for_item(item_idx).is_some() {
+                match aim_at(ScrollAim::Start) {
+                    Some(to) => start = Some((handle.offset().y.as_f32(), to)),
                     None => return,
                 }
                 break;
             }
         }
-        let Some((from, to)) = measured else {
+        let Some((from, mut to)) = start else {
             // bounds が取れないまま → GPUI の最小スクロールに任せる
             handle.scroll_to_item(item_idx);
             let _ = this.update(cx, |_shell, cx| cx.notify());
@@ -2066,25 +2073,33 @@ fn schedule_focus_scroll(
 
         // 2. 補間（reduced motion は 1 回で目標へ）
         let started = Instant::now();
+        let mut last_set = from;
         loop {
-            let (y, done) = if reduced_motion {
-                (to, true)
-            } else {
-                scroll_anim_offset(from, to, started.elapsed(), FOCUS_SCROLL_DURATION)
-            };
-            let Ok(still_current) = this.update(cx, |shell, cx| {
-                if !is_current(shell) {
-                    return false;
+            let step = this.update(cx, |shell, cx| {
+                if !is_current(shell)
+                    || user_scrolled_during_anim(last_set, handle.offset().y.as_f32())
+                {
+                    return None;
                 }
+                if let Some(retarget) = aim_at(ScrollAim::Retarget) {
+                    to = retarget;
+                }
+                let (y, done) = if reduced_motion {
+                    (to, true)
+                } else {
+                    scroll_anim_offset(from, to, started.elapsed(), FOCUS_SCROLL_DURATION)
+                };
                 handle.set_offset(gpui::point(gpui::px(0.0), gpui::px(y)));
                 cx.notify();
-                true
-            }) else {
+                Some((y, done))
+            });
+            let Ok(Some((y, done))) = step else {
                 return;
             };
-            if !still_current || done {
+            if done {
                 return;
             }
+            last_set = y;
             cx.background_executor().timer(FOCUS_SCROLL_FRAME).await;
         }
     })
@@ -2859,7 +2874,7 @@ fn render_focus_lane_item(
             .flex_1()
             .min_w_0()
             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-            .line_height(logical_px(16.0))
+            .line_height(logical_px(LANE_TITLE_LINE_PX))
             .font_weight(if is_active || is_lead {
                 gpui::FontWeight::SEMIBOLD
             } else {
@@ -3163,12 +3178,16 @@ fn render_focus_lane_item(
         .iter()
         .enumerate()
         .map(|(idx, guide)| {
-            let style = if idx + 1 == row_guide_count {
-                branch_style
+            // 行へ枝を出す最後のガターだけ、枝をこの行の状態で描く（共有の幹は地トーンのまま）
+            let styles = if idx + 1 == row_guide_count {
+                TreeGuideStyles {
+                    trunk: base_style,
+                    branch: branch_style,
+                }
             } else {
-                base_style
+                TreeGuideStyles::uniform(base_style)
             };
-            render_tree_gutter(*guide, style)
+            render_tree_gutter(*guide, styles)
         })
         .collect();
 
@@ -3213,7 +3232,7 @@ fn render_focus_lane_item(
         let card_gutters: Vec<AnyElement> = guides
             .cards
             .iter()
-            .map(|guide| render_tree_gutter(*guide, base_style))
+            .map(|guide| render_tree_gutter(*guide, TreeGuideStyles::uniform(base_style)))
             .collect();
         block = block.child(
             div()
@@ -3272,10 +3291,12 @@ fn render_focus_repo_card(
         repo_presence(repo.state.as_deref())
     };
 
-    // Ground repo header: dot + repo.name + count on left; ground-toned ⏸ / + / ↻ / 🗑 on right
+    // Ground repo header: dot + repo.name + count on left; ground-toned ⏸ / + / ↻ / 🗑 on right。
+    // ラベル行の高さを固定し、dot が常に縦中央（第 1 段の幹の生え際の基準）に来るようにする。
     let repo_label = div()
         .flex_1()
         .min_w_0()
+        .h(logical_px(PROJECT_HEADER_ROW_PX))
         .flex()
         .items_center()
         .gap(logical_px(tokens::SPACING_XS))
@@ -3456,7 +3477,7 @@ fn render_focus_repo_card(
         header_wrap = header_wrap.child(render_tree_stub_overlay(
             0.0,
             TREE_L1_TRUNK_X,
-            project_header_stub_top(confirming_delete),
+            project_header_stub_top(),
             trunk_style,
         ));
     }
@@ -3482,7 +3503,7 @@ fn render_focus_repo_card(
                 .items_stretch()
                 .child(render_tree_gutter(
                     TreeGuide::continuation(has_children, TREE_L1_TRUNK_X),
-                    trunk_style,
+                    TreeGuideStyles::uniform(trunk_style),
                 ))
                 .child(div().flex_1().min_w_0().pb(logical_px(2.0)).child(form)),
         );
@@ -5602,7 +5623,7 @@ mod tests {
         let auto_select = spatial.reconcile(&state, t0 + Duration::from_secs(1));
         assert_eq!(auto_select, Some(("/repos/b".into(), "b/lane/lead".into())));
 
-        // Same-frame projection must keep /repos/b in Focus Spotlight with NO snapback & NO gen bump
+        // Same-frame projection must keep /repos/b as the active tree repo with NO snapback & NO gen bump
         let same_frame = partition_repos_and_lanes(&state, &spatial);
         assert_eq!(
             same_frame.focus().map(|f| f.repo.path.as_str()),

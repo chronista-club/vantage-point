@@ -856,7 +856,22 @@ pub(crate) fn render_chat_view(
     // 6.5. Generic Pending Follow-up Queue Dock (shown immediately above the Composer)
     let pending_followup_dock = render_pending_followup_dock(shell, lane, session_key, &chat, cx);
 
-    // 6.8. Composer 直上の Engine Control Strip（Context スピードメーター + engine 設定チップ）
+    // 6.8. Composer 直上の Engine Control Strip（Context スピードメーター + engine 設定チップ）。
+    // Strip は常に見えているので、Codex の permission 候補は (lane, session) ごとに 1 回だけ自動で取りに行く。
+    if let Some(thread_id) = super::engine_strip::codex_permission_options_request(&chat)
+        && shell
+            .chat_ui
+            .codex_perm_options_requested
+            .insert((lane.to_string(), session_key))
+    {
+        shell.send_codex_input(
+            lane.to_string(),
+            session_key,
+            thread_id,
+            serde_json::json!({ "kind": "permission_options" }),
+            cx,
+        );
+    }
     let engine_strip = super::engine_strip::render_engine_strip(
         shell,
         lane,

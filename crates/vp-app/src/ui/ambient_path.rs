@@ -1,8 +1,8 @@
-//! Ambient Path Particle Stream renderer (`gpui::canvas` + `gpui::PathBuilder::stroke`).
+//! アンビエントパスの粒子ストリーム描画（`gpui::canvas` + `gpui::PathBuilder::stroke`）。
 //!
-//! Replaces hard solid divider borders and tree rule lines with near-invisible guide paths
-//! along which subtle, elongated light wisps flow continuously — letting human perception
-//! (Gestalt common-fate) sense structure, hierarchy, and live activity without visual clutter.
+//! 硬い実線の区切り線やツリー罫線の代わりに、ほとんど見えないガイドパスを敷き、
+//! その上を細長い光の粒（wisp）が流れる。共通運命（Gestalt common-fate）で構造・階層・稼働を
+//! 感じ取れるようにし、画面は散らかさない。流すのは稼働中（`Active`）だけで、待機中は静止させる。
 
 use std::f32::consts::PI;
 use std::sync::LazyLock;
@@ -16,14 +16,14 @@ use gpui::{
 
 static AMBIENT_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-/// Monotonic elapsed seconds since process start so particle phases remain continuous across
-/// GPUI re-renders without per-component timers resetting the stream.
+/// プロセス起動からの単調増加秒。再描画をまたいでも粒子の位相が途切れない。
+/// （部品ごとのタイマーで流れがリセットされないようにする）
 #[inline]
 pub(crate) fn ambient_elapsed_secs() -> f32 {
     AMBIENT_EPOCH.elapsed().as_secs_f32()
 }
 
-/// Tuning knobs sampled from `EditorMetrics` (`vp-ambient` Live Editor node).
+/// `EditorMetrics`（Live Editor の `vp-ambient` ノード）から取るチューニング値。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct AmbientTuning {
     pub(crate) speed_mult: f32,
@@ -61,25 +61,35 @@ impl AmbientTuning {
     }
 }
 
-/// Activity intensity of an ambient path stream.
+/// アンビエントパスの流れの強さ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AmbientFlowActivity {
-    /// Calm, breathing background drift (idle lane / idle composer).
+    /// 待機中（idle lane / 待機中の composer）。粒は静止して構造だけを見せる。
     Calm,
-    /// Focused / active selection branch.
+    /// 選択中の枝。粒は静止させ、少し明るく見せる。
     Focused,
-    /// Live agent execution / streaming response (faster cadence, slightly brighter core).
+    /// 稼働中の agent / 応答のストリーミング。粒が流れる（このときだけフレームを要求する）。
     Active,
 }
 
 impl AmbientFlowActivity {
+    /// 粒の流れる速さ。流れるのは `Active` だけ。
+    ///
+    /// 流れを描き続けるには毎フレーム `request_animation_frame` が要り、GPUI ではそれが root view
+    /// （`VpShell`）全体の再描画になる。待機中まで流すと、何もしていない間もアプリ全体が
+    /// 60〜120Hz で描き直され続けるので、動き = 稼働の合図に絞る。
     #[inline]
     pub(crate) fn base_speed_px_per_sec(self) -> f32 {
         match self {
-            Self::Calm => 18.0,
-            Self::Focused => 26.0,
+            Self::Calm | Self::Focused => 0.0,
             Self::Active => 46.0,
         }
+    }
+
+    /// この流れのために次のフレームを要求するか（`Active` かつ reduced motion でない）。
+    #[inline]
+    pub(crate) fn animates(self, tuning: AmbientTuning) -> bool {
+        !tuning.reduced_motion && self.base_speed_px_per_sec() > 0.0
     }
 
     #[inline]
@@ -92,7 +102,7 @@ impl AmbientFlowActivity {
     }
 }
 
-/// Arc-length parameterized 2D polyline in logical pixels.
+/// 弧長でパラメータ化した 2D 折れ線（論理 px）。
 #[derive(Debug, Clone)]
 pub(crate) struct AmbientPolyline {
     points: Vec<(f32, f32)>,
@@ -151,7 +161,7 @@ impl AmbientPolyline {
         Self::from_points(vec![(x, y_start), (x, y_end)])
     }
 
-    /// Rounded L-elbow path (`╰─`) from `(trunk_x, y_start)` down to `branch_y` and right to `end_x`.
+    /// 角の丸い L 字（`╰─`）。`(trunk_x, y_start)` から `branch_y` まで下り、`end_x` まで右へ。
     #[must_use]
     pub(crate) fn rounded_elbow(
         trunk_x: f32,
@@ -179,9 +189,8 @@ impl AmbientPolyline {
             pts.push((trunk_x, cy));
         }
 
-        // Quarter circle from PI (left: trunk_x, cy) counter-clockwise to PI/2 (bottom: cx, branch_y)
-        // in screen coordinates (+Y down): x = cx + r*cos(theta), y = cy + r*sin(theta),
-        // theta from PI down to PI/2.
+        // PI（左: trunk_x, cy）から PI/2（下: cx, branch_y）までの 1/4 円。画面座標（+Y が下）で
+        // x = cx + r*cos(theta), y = cy + r*sin(theta)、theta は PI から PI/2 へ。
         const CORNER_STEPS: usize = 7;
         for step in 1..=CORNER_STEPS {
             let frac = step as f32 / CORNER_STEPS as f32;
@@ -196,7 +205,7 @@ impl AmbientPolyline {
         Self::from_points(pts)
     }
 
-    /// Circular arc in screen coordinates (`0°` = right/+X, `90°` = down/+Y, clockwise positive).
+    /// 画面座標の円弧（`0°` = 右 / +X、`90°` = 下 / +Y、時計回りが正）。
     #[must_use]
     pub(crate) fn arc_degrees(
         cx: f32,
@@ -219,7 +228,7 @@ impl AmbientPolyline {
         Self::from_points(pts)
     }
 
-    /// Interpolate exact `(x, y)` at arc-length `s` (`0.0 ..= total_len`).
+    /// 弧長 `s`（`0.0 ..= total_len`）の位置 `(x, y)` を補間する。
     #[must_use]
     pub(crate) fn sample_at(&self, s: f32) -> Option<(f32, f32)> {
         if self.points.is_empty() {
@@ -248,8 +257,8 @@ impl AmbientPolyline {
         Some((x0 + (x1 - x0) * t, y0 + (y1 - y0) * t))
     }
 
-    /// Extract the continuous sub-polyline spanning `[s_start, s_end]` along the curve.
-    /// Preserves all intermediate bend vertices so wisps curve naturally around rounded corners and arcs.
+    /// 曲線に沿った `[s_start, s_end]` の部分折れ線を取り出す。
+    /// 途中の折れ点を残すので、粒は角丸や円弧に沿って曲がる。
     #[must_use]
     pub(crate) fn extract_subpath(&self, s_start: f32, s_end: f32) -> Vec<(f32, f32)> {
         if self.points.len() < 2 || self.total_len <= 1e-4 {
@@ -282,7 +291,7 @@ impl AmbientPolyline {
     }
 }
 
-/// Build a round-capped GPUI [`Path`] from logical `(x, y)` coordinates offset by `origin`.
+/// 論理 `(x, y)` 座標を `origin` だけずらし、端の丸い GPUI [`Path`] を作る。
 pub(crate) fn build_round_stroke_path(
     origin: Point<Pixels>,
     pts: &[(f32, f32)],
@@ -306,7 +315,7 @@ pub(crate) fn build_round_stroke_path(
     builder.build().ok()
 }
 
-/// Soft envelope near `0` and `total_len` so wisps dissolve smoothly into/out of endpoints.
+/// `0` と `total_len` の近くで弱める包絡線。粒が端で溶けるように現れ・消える。
 #[inline]
 pub(crate) fn endpoint_envelope(head_s: f32, total_len: f32, fade_zone: f32) -> f32 {
     if total_len <= 1e-3 || fade_zone <= 1e-3 {
@@ -337,7 +346,7 @@ fn with_alpha(mut c: Rgba, alpha: f32) -> Rgba {
     c
 }
 
-/// Paint an almost-invisible guide track plus subtle tapered light wisps flowing along `poly`.
+/// ほとんど見えないガイドの線と、`poly` に沿った細い光の粒を描く。
 pub(crate) fn paint_ambient_stream(
     window: &mut Window,
     origin: Point<Pixels>,
@@ -365,7 +374,7 @@ pub(crate) fn paint_ambient_stream(
     let cycle_span = ((total + wisp_len) / spacing).ceil().max(1.0) * spacing;
     let count = (cycle_span / spacing).round().max(1.0) as usize;
 
-    let speed = if spec.tuning.reduced_motion {
+    let speed = if !spec.activity.animates(spec.tuning) {
         0.0
     } else {
         spec.activity.base_speed_px_per_sec() * spec.tuning.speed_mult.max(0.05)
@@ -377,9 +386,9 @@ pub(crate) fn paint_ambient_stream(
         return;
     }
 
-    // 4-step layered taper from soft tail to subtle luminous leading filament
+    // 柔らかい尾から、先頭の細く明るい芯まで 4 段で細らせる
     const LAYERS: [(f32, f32, f32); 4] = [
-        // (fraction_of_wisp_len, alpha_weight, width_scale)
+        // (wisp 長に対する割合, alpha の重み, 幅の倍率)
         (1.00, 0.14, 0.85),
         (0.64, 0.22, 0.95),
         (0.34, 0.30, 1.05),
@@ -415,8 +424,8 @@ pub(crate) fn paint_ambient_stream(
     }
 }
 
-/// Render an ambient horizontal particle-stream divider (no hard CSS border!) for the Composer
-/// Engine Control Strip.
+/// Composer の Engine Control Strip の上端に敷く、水平のアンビエント粒子ライン
+/// （CSS の硬い border の代わり）。
 pub(crate) fn render_ambient_horizontal_stream(
     height_px: f32,
     track_color: Rgba,
@@ -432,7 +441,7 @@ pub(crate) fn render_ambient_horizontal_stream(
             if w < 8.0 {
                 return;
             }
-            if !tuning.reduced_motion {
+            if activity.animates(tuning) {
                 window.request_animation_frame();
             }
             let y = h * 0.5;
@@ -461,20 +470,20 @@ pub(crate) fn render_ambient_horizontal_stream(
     .into_any_element()
 }
 
-/// Geometry parameters for a Context usage open-ring speedometer (`270°` bottom-open donut).
+/// Context 使用率のスピードメーター（下部の欠けた `270°` ドーナツ）の幾何。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SpeedometerArcGeometry {
-    /// Start angle in screen degrees (`135°` = bottom-left, leaving a `90°` gap at the bottom).
+    /// 開始角（画面の度。`135°` = 左下。下に `90°` の切れ目を残す）。
     pub(crate) start_deg: f32,
-    /// Full track clockwise sweep (`270°` to `45°` bottom-right).
+    /// 背景リングの時計回りの角度（`270°`、終点は右下の `45°`）。
     pub(crate) full_sweep_deg: f32,
-    /// Clamped percentage `0..=100`.
+    /// `0..=100` に収めた使用率。
     pub(crate) clamped_pct: u8,
-    /// Active clockwise progress sweep (`0.0 ..= 270.0`).
+    /// 使用率ぶんの時計回りの角度（`0.0 ..= 270.0`）。
     pub(crate) progress_sweep_deg: f32,
 }
 
-/// Compute open-ring speedometer angles (`135°` start, `270°` max sweep, bottom `90°` open).
+/// スピードメーターの角度を計算する（開始 `135°`、最大 `270°`、下 `90°` が開く）。
 #[must_use]
 pub(crate) fn compute_speedometer_arc(pct: u8) -> SpeedometerArcGeometry {
     let clamped_pct = pct.min(100);
@@ -488,7 +497,7 @@ pub(crate) fn compute_speedometer_arc(pct: u8) -> SpeedometerArcGeometry {
     }
 }
 
-/// Build an exact circular arc stroke [`Path`] via `PathBuilder::stroke` + `arc_to` (2-layer donut gauge).
+/// `PathBuilder::stroke` + `arc_to` で正確な円弧の stroke [`Path`] を作る（2 層ドーナツ用）。
 pub(crate) fn build_speedometer_arc_stroke(
     center: Point<Pixels>,
     radius_px: f32,
@@ -515,8 +524,8 @@ pub(crate) fn build_speedometer_arc_stroke(
     );
     builder.move_to(start_pt);
 
-    // Split sweeps > 175° into two `arc_to` segments so `lyon_path` SVG arc parameterization is
-    // numerically rock-solid across the 180° boundary and up to 270°.
+    // 175° を超える弧は `arc_to` 2 本に分ける。`lyon_path` の SVG 円弧パラメータ化が
+    // 180° の境目から 270° まで数値的に安定する。
     if clamped_sweep <= 175.0 {
         let a1 = (start_deg + clamped_sweep).to_radians();
         let end_pt = point(
@@ -543,8 +552,8 @@ pub(crate) fn build_speedometer_arc_stroke(
     builder.build().ok()
 }
 
-/// Render a 2-layer bottom-open donut Context speedometer (`gpui::canvas` + `PathBuilder::stroke`)
-/// with subtle ambient particle wisps circulating along the filled arc segment.
+/// 2 層の下部欠けドーナツで Context 使用率を描く（`gpui::canvas` + `PathBuilder::stroke`）。
+/// 稼働中は、塗られた弧に沿って光の粒が巡る。
 pub(crate) fn render_context_speedometer_gauge(
     pct: u8,
     size_px: f32,
@@ -561,7 +570,7 @@ pub(crate) fn render_context_speedometer_gauge(
             if side < 8.0 {
                 return;
             }
-            if !tuning.reduced_motion && geom.clamped_pct > 0 {
+            if activity.animates(tuning) && geom.clamped_pct > 0 {
                 window.request_animation_frame();
             }
 
@@ -574,7 +583,7 @@ pub(crate) fn render_context_speedometer_gauge(
                 bounds.origin.y + px(local_cy),
             );
 
-            // Layer 1: Full 270° bottom-open track arc (subtle background ring)
+            // 1 層目: 下部の欠けた 270° の背景リング（控えめ）
             let track_alpha = (tuning.track_opacity * 2.4).clamp(0.10, 0.28);
             if let Some(track_path) = build_speedometer_arc_stroke(
                 center,
@@ -586,7 +595,7 @@ pub(crate) fn render_context_speedometer_gauge(
                 window.paint_path(track_path, with_alpha(track_color, track_alpha));
             }
 
-            // Layer 2: Active progress arc (0%..=pct%) + flowing particle wisp along the filled arc
+            // 2 層目: 使用率ぶんの弧（0%..=pct%）+ 弧に沿って流れる粒
             if geom.progress_sweep_deg > 0.5 {
                 if let Some(prog_path) = build_speedometer_arc_stroke(
                     center,
@@ -598,7 +607,7 @@ pub(crate) fn render_context_speedometer_gauge(
                     window.paint_path(prog_path, with_alpha(progress_color, 0.48));
                 }
 
-                // Flowing luminous filament orbiting along the filled arc toward the current reading
+                // 塗られた弧に沿って、現在値へ向かって巡る光の芯
                 let arc_poly = AmbientPolyline::arc_degrees(
                     local_cx,
                     local_cy,
@@ -663,7 +672,7 @@ mod tests {
         assert!((end.0 - 18.0).abs() < 1e-3);
         assert!((end.1 - 14.0).abs() < 1e-3);
 
-        // Extracting a wisp across the bend includes intermediate corner vertices (not a straight chord).
+        // 角をまたぐ wisp の部分折れ線は、弦ではなく角の途中の点を含む
         let mid = elbow.total_len() * 0.55;
         let sub = elbow.extract_subpath(mid - 5.0, mid + 5.0);
         assert!(
@@ -685,7 +694,7 @@ mod tests {
                 .is_none()
         );
 
-        // Full 270° track builds cleanly.
+        // 270° の背景リングが作れる
         assert!(
             build_speedometer_arc_stroke(
                 point(px(8.0), px(8.0)),
@@ -697,7 +706,7 @@ mod tests {
             .is_some()
         );
 
-        // 1%, 50%, 67% (180° boundary), 100%, and >100% clamp all build valid GPUI stroke paths.
+        // 1%, 50%, 67%（180° の境目）, 100%, 100% 超のクランプで、どれも有効な stroke path になる
         for (pct, expected_sweep) in [
             (1_u8, 2.7_f32),
             (50, 135.0),
@@ -716,6 +725,19 @@ mod tests {
             );
             assert!(path.is_some(), "pct={pct} must produce valid stroke path");
         }
+    }
+
+    #[test]
+    fn only_active_streams_animate_and_reduced_motion_stops_everything() {
+        let t = AmbientTuning::default();
+        assert!(AmbientFlowActivity::Active.animates(t));
+        assert!(!AmbientFlowActivity::Focused.animates(t));
+        assert!(!AmbientFlowActivity::Calm.animates(t));
+        let reduced = AmbientTuning {
+            reduced_motion: true,
+            ..t
+        };
+        assert!(!AmbientFlowActivity::Active.animates(reduced));
     }
 
     #[test]

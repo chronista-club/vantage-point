@@ -27,11 +27,13 @@ pub(crate) const TREE_L1_TRUNK_X: f32 = PROJECT_HEADER_PAD_X_PX + PROJECT_DOT_DI
 /// 第 2 段の幹の X（第 2 段ガター内）。`lead` 行の `PresenceDot` 中心の真下。
 pub(crate) const TREE_L2_TRUNK_X: f32 =
     LANE_ROW_BORDER_PX + LEAD_ROW_PAD_LEFT_PX + LEAD_DOT_DIAMETER_PX * 0.5;
-/// 枝の終点 X（ガターの右端の少し手前まで伸ばし、子の dot に寄せる）。
+/// 枝の終点 X（ガターの右端。そこから子の行の枠線 + padding ぶん空けて子の dot が来る）。
 pub(crate) const TREE_BRANCH_END_X: f32 = TREE_LEVEL_GUTTER_PX;
 /// `╰─` の角丸半径。
 pub(crate) const TREE_CORNER_RADIUS_PX: f32 = 4.0;
 
+/// Project ヘッダー行の高さ（操作ボタン 19px と同じ。ラベルもこの高さの縦中央に並べる）。
+pub(crate) const PROJECT_HEADER_ROW_PX: f32 = 19.0;
 /// Project ヘッダー行の左 padding。
 pub(crate) const PROJECT_HEADER_PAD_X_PX: f32 = 2.0;
 /// Project ヘッダーの `PresenceDot` 直径。
@@ -127,13 +129,25 @@ impl TreeGuide {
     }
 }
 
+/// 折れ線が幹か枝か（アクティブな子のハイライトは枝にだけ載せ、共有の幹は地トーンのまま）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuidePart {
+    Trunk,
+    Branch,
+}
+
 /// ガイド線を、粒子が親 → 子へ流れる向きの折れ線に展開する（高さ `height` のガター内）。
 #[must_use]
-pub(crate) fn tree_guide_polylines(guide: TreeGuide, height: f32) -> Vec<AmbientPolyline> {
+pub(crate) fn tree_guide_polylines(
+    guide: TreeGuide,
+    height: f32,
+) -> Vec<(AmbientPolyline, GuidePart)> {
     let h = height.max(0.0);
     match guide {
         TreeGuide::Spacer => Vec::new(),
-        TreeGuide::Trunk { trunk_x } => vec![AmbientPolyline::vertical(trunk_x, 0.0, h)],
+        TreeGuide::Trunk { trunk_x } => {
+            vec![(AmbientPolyline::vertical(trunk_x, 0.0, h), GuidePart::Trunk)]
+        }
         TreeGuide::Tee {
             trunk_x,
             branch_y,
@@ -141,26 +155,35 @@ pub(crate) fn tree_guide_polylines(guide: TreeGuide, height: f32) -> Vec<Ambient
         } => {
             let y = branch_y.clamp(0.0, h);
             vec![
-                AmbientPolyline::vertical(trunk_x, 0.0, h),
-                AmbientPolyline::horizontal(y, trunk_x, end_x),
+                (AmbientPolyline::vertical(trunk_x, 0.0, h), GuidePart::Trunk),
+                (
+                    AmbientPolyline::horizontal(y, trunk_x, end_x),
+                    GuidePart::Branch,
+                ),
             ]
         }
         TreeGuide::Elbow {
             trunk_x,
             branch_y,
             end_x,
-        } => vec![AmbientPolyline::rounded_elbow(
-            trunk_x,
-            0.0,
-            branch_y.clamp(0.0, h),
-            end_x,
-            TREE_CORNER_RADIUS_PX,
+        } => vec![(
+            AmbientPolyline::rounded_elbow(
+                trunk_x,
+                0.0,
+                branch_y.clamp(0.0, h),
+                end_x,
+                TREE_CORNER_RADIUS_PX,
+            ),
+            GuidePart::Branch,
         )],
         TreeGuide::Stub { trunk_x, top_y } => {
             if top_y >= h {
                 Vec::new()
             } else {
-                vec![AmbientPolyline::vertical(trunk_x, top_y.max(0.0), h)]
+                vec![(
+                    AmbientPolyline::vertical(trunk_x, top_y.max(0.0), h),
+                    GuidePart::Trunk,
+                )]
             }
         }
     }
@@ -177,8 +200,8 @@ pub(crate) struct TreeGuideStyle {
 }
 
 impl TreeGuideStyle {
-    /// 枝の状態から色と流れを決める。アクティブな枝は `brand_primary`、稼働中は速く、
-    /// それ以外は地トーンでゆっくり。
+    /// 枝の状態から色と流れを決める。アクティブな枝は `brand_primary`、稼働中だけ粒が流れ、
+    /// それ以外は地トーンで静止。
     #[must_use]
     pub(crate) fn for_branch(
         theme: &CreoTheme,
@@ -215,10 +238,38 @@ pub(crate) fn branch_activity(is_active: bool, is_working: bool) -> AmbientFlowA
     }
 }
 
+/// 幹と枝の描き分け（幹 = 兄弟で共有する線、枝 = この行の子へ伸びる線）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TreeGuideStyles {
+    pub(crate) trunk: TreeGuideStyle,
+    pub(crate) branch: TreeGuideStyle,
+}
+
+impl TreeGuideStyles {
+    /// 幹も枝も同じ描き方。
+    #[must_use]
+    pub(crate) fn uniform(style: TreeGuideStyle) -> Self {
+        Self {
+            trunk: style,
+            branch: style,
+        }
+    }
+
+    /// その部分の描き方。
+    #[must_use]
+    pub(crate) fn for_part(&self, part: GuidePart) -> TreeGuideStyle {
+        match part {
+            GuidePart::Trunk => self.trunk,
+            GuidePart::Branch => self.branch,
+        }
+    }
+}
+
 /// ガイド線を描く `canvas`（親の大きさいっぱい。呼び出し側で幅・位置を決める）。
+/// 次のフレームを要求するのは、稼働中で粒が流れる部分があるときだけ。
 pub(crate) fn tree_guide_canvas(
     guide: TreeGuide,
-    style: TreeGuideStyle,
+    styles: TreeGuideStyles,
 ) -> gpui::Canvas<Bounds<Pixels>> {
     canvas(
         |bounds, _window, _cx| bounds,
@@ -228,11 +279,15 @@ pub(crate) fn tree_guide_canvas(
             if polylines.is_empty() {
                 return;
             }
-            if !style.tuning.reduced_motion {
+            if polylines.iter().any(|(_, part)| {
+                let style = styles.for_part(*part);
+                style.activity.animates(style.tuning)
+            }) {
                 window.request_animation_frame();
             }
             let elapsed = ambient_elapsed_secs();
-            for (idx, poly) in polylines.iter().enumerate() {
+            for (idx, (poly, part)) in polylines.iter().enumerate() {
+                let style = styles.for_part(*part);
                 paint_ambient_stream(
                     window,
                     bounds.origin,
@@ -256,7 +311,7 @@ pub(crate) fn tree_guide_canvas(
 }
 
 /// 1 段ぶんのガター（幅 [`TREE_LEVEL_GUTTER_PX`]、行の高さいっぱい）。
-pub(crate) fn render_tree_gutter(guide: TreeGuide, style: TreeGuideStyle) -> AnyElement {
+pub(crate) fn render_tree_gutter(guide: TreeGuide, styles: TreeGuideStyles) -> AnyElement {
     let gutter = div()
         .w(logical_px(TREE_LEVEL_GUTTER_PX))
         .flex_shrink_0()
@@ -266,7 +321,7 @@ pub(crate) fn render_tree_gutter(guide: TreeGuide, style: TreeGuideStyle) -> Any
     }
     gutter
         .child(
-            tree_guide_canvas(guide, style)
+            tree_guide_canvas(guide, styles)
                 .absolute()
                 .top_0()
                 .left_0()
@@ -282,13 +337,16 @@ pub(crate) fn render_tree_stub_overlay(
     top_y: f32,
     style: TreeGuideStyle,
 ) -> AnyElement {
-    tree_guide_canvas(TreeGuide::Stub { trunk_x, top_y }, style)
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .left(logical_px(left_px))
-        .w(logical_px(TREE_LEVEL_GUTTER_PX))
-        .into_any_element()
+    tree_guide_canvas(
+        TreeGuide::Stub { trunk_x, top_y },
+        TreeGuideStyles::uniform(style),
+    )
+    .absolute()
+    .top_0()
+    .bottom_0()
+    .left(logical_px(left_px))
+    .w(logical_px(TREE_LEVEL_GUTTER_PX))
+    .into_any_element()
 }
 
 // ── lane 行の段と、行・カードの横に並べるガター ─────────────────────────────────────────────
@@ -365,17 +423,11 @@ pub(crate) fn focus_lane_guides(role: FocusLaneRole, row_dot_center_y: f32) -> F
     }
 }
 
-/// Project ヘッダー行の dot 中心の高さ（通常は操作ボタン 19px の行の中央、削除確認中は
-/// ラベル行 14px の中央）。
+/// Project ヘッダーの dot の真下から第 1 段の幹を下ろし始める高さ。ラベル行は通常時も
+/// 削除確認中も [`PROJECT_HEADER_ROW_PX`] の高さで、dot はその縦中央に来る。
 #[must_use]
-pub(crate) fn project_header_dot_center_y(confirming_delete: bool) -> f32 {
-    if confirming_delete { 7.0 } else { 9.5 }
-}
-
-/// Project ヘッダーの dot の真下から第 1 段の幹を下ろし始める高さ。
-#[must_use]
-pub(crate) fn project_header_stub_top(confirming_delete: bool) -> f32 {
-    project_header_dot_center_y(confirming_delete) + PROJECT_DOT_DIAMETER_PX * 0.5 + 1.0
+pub(crate) fn project_header_stub_top() -> f32 {
+    PROJECT_HEADER_ROW_PX * 0.5 + PROJECT_DOT_DIAMETER_PX * 0.5 + 1.0
 }
 
 // ── スクロール ──────────────────────────────────────────────────────────────────────────────
@@ -389,13 +441,23 @@ pub(crate) const FOCUS_SCROLL_FRAME: Duration = Duration::from_millis(16);
 /// 新規マウント直後で item の bounds がまだ無いとき、計り直す最大回数。
 pub(crate) const FOCUS_SCROLL_MEASURE_RETRIES: usize = 6;
 
+/// スクロール目標の決め方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScrollAim {
+    /// 開始時。item が既に完全に見えていれば動かさない。
+    Start,
+    /// アニメーション中の追い直し。新しい bounds（reveal のスライドが落ち着いた位置）へ向け直す。
+    Retarget,
+}
+
 /// アクティブ Repo の item をどこまでスクロールするか（GPUI の offset は下へ行くほど負）。
 ///
 /// - `item_top`: スクロール 0 のときの、ビューポート上端から item 上端までの距離
-/// - item が既にビューポートに完全に収まっているなら `None`（不要に揺らさない）
+/// - `ScrollAim::Start` で item が既にビューポートに完全に収まっているなら `None`（不要に揺らさない）
 /// - そうでなければ item 上端が `margin` の位置に来る offset を `[-max_offset_y, 0]` に収めて返す
 #[must_use]
 pub(crate) fn focus_scroll_target(
+    aim: ScrollAim,
     item_top: f32,
     item_height: f32,
     viewport_height: f32,
@@ -410,17 +472,27 @@ pub(crate) fn focus_scroll_target(
     {
         return None;
     }
+    let max = max_offset_y.max(0.0);
+    let target = (-(item_top - margin)).clamp(-max, 0.0);
+    if aim == ScrollAim::Retarget {
+        return Some(target);
+    }
     let visible_top = item_top + current_offset_y;
     let visible_bottom = visible_top + item_height.max(0.0);
     if visible_top >= 0.0 && visible_bottom <= viewport_height {
         return None;
     }
-    let max = max_offset_y.max(0.0);
-    let target = (-(item_top - margin)).clamp(-max, 0.0);
     if (target - current_offset_y).abs() < 0.5 {
         return None;
     }
     Some(target)
+}
+
+/// アニメーション中に offset が自分の置いた値から動いていたら、ユーザーがスクロールしている。
+/// そのときはアニメーションを止めて、ユーザーの操作を上書きしない。
+#[must_use]
+pub(crate) fn user_scrolled_during_anim(last_set_y: f32, observed_y: f32) -> bool {
+    (observed_y - last_set_y).abs() > 1.0
 }
 
 /// cubic ease-out（`t` は `0..=1` に収める）。
@@ -523,25 +595,29 @@ mod tests {
         // `│` は上端 → 下端
         let trunk = tree_guide_polylines(TreeGuide::Trunk { trunk_x: 8.0 }, 30.0);
         assert_eq!(trunk.len(), 1);
-        assert_eq!(trunk[0].points(), &[(8.0, 0.0), (8.0, 30.0)]);
+        assert_eq!(trunk[0].0.points(), &[(8.0, 0.0), (8.0, 30.0)]);
+        assert_eq!(trunk[0].1, GuidePart::Trunk);
 
         // `├─` は幹（上 → 下）と枝（幹 → 右）
         let tee = tree_guide_polylines(TreeGuide::connector(false, 8.0, 12.0), 40.0);
         assert_eq!(tee.len(), 2);
-        assert_eq!(tee[0].points(), &[(8.0, 0.0), (8.0, 40.0)]);
-        assert_eq!(tee[1].points(), &[(8.0, 12.0), (TREE_BRANCH_END_X, 12.0)]);
+        assert_eq!(tee[0].0.points(), &[(8.0, 0.0), (8.0, 40.0)]);
+        assert_eq!(tee[1].0.points(), &[(8.0, 12.0), (TREE_BRANCH_END_X, 12.0)]);
+        // ハイライトは枝だけに載り、兄弟で共有する幹には載らない
+        assert_eq!((tee[0].1, tee[1].1), (GuidePart::Trunk, GuidePart::Branch));
 
         // `╰─` は上端から折れて右端で終わる（下端まで行かない）
         let elbow = tree_guide_polylines(TreeGuide::connector(true, 5.0, 12.0), 40.0);
         assert_eq!(elbow.len(), 1);
-        let start = elbow[0].sample_at(0.0).unwrap();
-        let end = elbow[0].sample_at(elbow[0].total_len()).unwrap();
+        assert_eq!(elbow[0].1, GuidePart::Branch);
+        let start = elbow[0].0.sample_at(0.0).unwrap();
+        let end = elbow[0].0.sample_at(elbow[0].0.total_len()).unwrap();
         assert!(approx(start.0, 5.0) && approx(start.1, 0.0));
         assert!(approx(end.0, TREE_BRANCH_END_X) && approx(end.1, 12.0));
 
         // 枝の Y が行の高さを超えても行の中に収める
         let clamped = tree_guide_polylines(TreeGuide::connector(false, 8.0, 99.0), 20.0);
-        assert!(approx(clamped[1].points()[0].1, 20.0));
+        assert!(approx(clamped[1].0.points()[0].1, 20.0));
 
         // 生え際は dot の真下から下端まで。dot が行より下なら描かない
         let stub = tree_guide_polylines(
@@ -551,7 +627,7 @@ mod tests {
             },
             25.0,
         );
-        assert_eq!(stub[0].points(), &[(5.0, 10.0), (5.0, 25.0)]);
+        assert_eq!(stub[0].0.points(), &[(5.0, 10.0), (5.0, 25.0)]);
         assert!(
             tree_guide_polylines(
                 TreeGuide::Stub {
@@ -665,8 +741,7 @@ mod tests {
 
     #[test]
     fn project_header_stub_starts_just_below_project_dot() {
-        assert!(approx(project_header_stub_top(false), 9.5 + 3.0 + 1.0));
-        assert!(approx(project_header_stub_top(true), 7.0 + 3.0 + 1.0));
+        assert!(approx(project_header_stub_top(), 9.5 + 3.0 + 1.0));
     }
 
     #[test]
@@ -681,43 +756,72 @@ mod tests {
     fn focus_scroll_target_keeps_visible_items_still_and_clamps_to_scroll_range() {
         // 完全に見えている → 揺らさない
         assert_eq!(
-            focus_scroll_target(100.0, 80.0, 400.0, 0.0, 600.0, 28.0),
+            focus_scroll_target(ScrollAim::Start, 100.0, 80.0, 400.0, 0.0, 600.0, 28.0),
             None
         );
         // 下にはみ出している → 上端が 28px の位置へ
         assert_eq!(
-            focus_scroll_target(500.0, 120.0, 400.0, 0.0, 600.0, 28.0),
+            focus_scroll_target(ScrollAim::Start, 500.0, 120.0, 400.0, 0.0, 600.0, 28.0),
             Some(-472.0)
         );
         // 上に隠れている（スクロール済み）→ 上へ戻す
         assert_eq!(
-            focus_scroll_target(100.0, 80.0, 400.0, -300.0, 600.0, 28.0),
+            focus_scroll_target(ScrollAim::Start, 100.0, 80.0, 400.0, -300.0, 600.0, 28.0),
             Some(-72.0)
         );
         // 先頭付近は 0 より上へ行かない
         assert_eq!(
-            focus_scroll_target(10.0, 80.0, 400.0, -300.0, 600.0, 28.0),
+            focus_scroll_target(ScrollAim::Start, 10.0, 80.0, 400.0, -300.0, 600.0, 28.0),
             Some(0.0)
         );
         // 末尾付近は max_offset で止める
         assert_eq!(
-            focus_scroll_target(900.0, 300.0, 400.0, 0.0, 800.0, 28.0),
+            focus_scroll_target(ScrollAim::Start, 900.0, 300.0, 400.0, 0.0, 800.0, 28.0),
             Some(-800.0)
         );
         // ビューポートより背の高いカードも上端を合わせる
         assert_eq!(
-            focus_scroll_target(200.0, 900.0, 400.0, 0.0, 1000.0, 28.0),
+            focus_scroll_target(ScrollAim::Start, 200.0, 900.0, 400.0, 0.0, 1000.0, 28.0),
             Some(-172.0)
         );
         // 既に目標位置にいる / 値が壊れている → 何もしない
         assert_eq!(
-            focus_scroll_target(500.0, 900.0, 400.0, -472.0, 1000.0, 28.0),
+            focus_scroll_target(ScrollAim::Start, 500.0, 900.0, 400.0, -472.0, 1000.0, 28.0),
             None
         );
         assert_eq!(
-            focus_scroll_target(f32::NAN, 80.0, 400.0, 0.0, 600.0, 28.0),
+            focus_scroll_target(ScrollAim::Start, f32::NAN, 80.0, 400.0, 0.0, 600.0, 28.0),
             None
         );
+        // 追い直しは見えていても・目標にいても目標を返す（reveal のスライド分を吸収する）
+        assert_eq!(
+            focus_scroll_target(ScrollAim::Retarget, 100.0, 80.0, 400.0, 0.0, 600.0, 28.0),
+            Some(-72.0)
+        );
+        assert_eq!(
+            focus_scroll_target(
+                ScrollAim::Retarget,
+                500.0,
+                900.0,
+                400.0,
+                -472.0,
+                1000.0,
+                28.0
+            ),
+            Some(-472.0)
+        );
+        assert_eq!(
+            focus_scroll_target(ScrollAim::Retarget, f32::NAN, 80.0, 400.0, 0.0, 600.0, 28.0),
+            None
+        );
+    }
+
+    #[test]
+    fn user_scroll_during_animation_is_detected_beyond_one_pixel() {
+        assert!(!user_scrolled_during_anim(-100.0, -100.0));
+        assert!(!user_scrolled_during_anim(-100.0, -100.8));
+        assert!(user_scrolled_during_anim(-100.0, -140.0));
+        assert!(user_scrolled_during_anim(-100.0, -60.0));
     }
 
     #[test]
