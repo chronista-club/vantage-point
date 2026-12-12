@@ -13,6 +13,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use creo_ui_gpui::{
@@ -34,7 +35,8 @@ use super::devices_panel::{
 pub use super::devices_panel::{first_free_pin_slot, pin_number_of, pin_number_of_target};
 use super::editor_host::EditorMetrics;
 pub use super::midi_navigation::parse_hex_rgba;
-use crate::daemon_wire::LaneInfo;
+use crate::chat::model::ChatState;
+use crate::daemon_wire::{LaneInfo, LaneSessionEntryWire};
 use crate::generated::sidebar_ipc::LocalUrlsResult;
 use crate::pane::{RepoPaneState, SidebarState};
 
@@ -1224,6 +1226,345 @@ pub(crate) fn lane_presence(lane: &LaneInfo, awaiting_input: bool) -> PresenceSt
     } else {
         PresenceState::Offline
     }
+}
+
+// Embedded brand vector icons normalized to explicit numeric `width`/`height` + `fill="#000000"`
+// so GPUI `usvg`/`resvg` rasterizes an opaque alpha mask tinted dynamically by `CreoIcon::color`.
+// MingCute `claude-line` (Apache-2.0)
+const SVG_AGENT_CLAUDE_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#000000" d="m16.528 17.27l1.329 2.216c.091.176.139.296.143.497c.015.872-1.068 1.342-1.695.736l-.162-.205l-2.992-4.986l-.658 5.589c-.099.535-.542.943-1.11.876s-.904-.566-.876-1.11l.557-4.733l-3.258 4.441c-.29.346-.731.511-1.168.341c-.633-.246-.789-.983-.444-1.523l2.564-3.498l-3.244 1.946c-.176.091-.296.139-.497.143a1 1 0 0 1-.712-.281c-.488-.472-.346-1.212.181-1.576l4.693-2.816l-6.232-.328c-.54-.065-.976-.481-.946-1.052c.03-.57.507-.939 1.052-.946l6.219.328L3.9 7.3c-.413-.355-.543-.943-.2-1.4s.944-.498 1.4-.2l4.446 3.335l-2.931-5.569c-.221-.498-.087-1.085.419-1.351s1.066-.045 1.351.419l3.465 6.585l.655-6.224c.093-.536.531-.949 1.1-.89c.568.06.911.556.89 1.1l-.643 6.104l3.867-4.834c.367-.402.959-.513 1.406-.156s.467.959.156 1.406l-4.191 5.238l5.681-1.336c.747-.125 1.419.49 1.187 1.261c-.051.168-.145.32-.273.44c-.147.139-.266.187-.456.245l-3.768.887l3.713.655c.193.047.315.09.469.219c.202.17.33.416.353.679c.059.677-.533 1.142-1.17 1.072l-4.899-.865l4.224 3.621c.541.529.441 1.435-.319 1.702a1 1 0 0 1-.983-.184Z"/></svg>"##;
+// MingCute `openai-line` (Apache-2.0)
+const SVG_AGENT_CODEX_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#000000" d="M10.447 19.825c-.708.408-1.384.802-2.214.883a4.01 4.01 0 0 1-4.373-4.636c.085-.549.308-1.032.584-1.506c-.706-.408-1.384-.797-1.869-1.474a4.01 4.01 0 0 1 1.829-6.105c.517-.201 1.047-.25 1.596-.248c0-.416-.014-.803.03-1.213c.092-.867.501-1.68 1.098-2.308c1.907-2.006 5.154-1.436 6.426.957c.707-.408 1.383-.802 2.213-.883a4.01 4.01 0 0 1 4.373 4.636c-.085.549-.308 1.031-.584 1.506c.706.408 1.384.796 1.869 1.474a4.01 4.01 0 0 1-1.828 6.105c-.518.201-1.048.25-1.597.248c0 .416.014.803-.029 1.213c-.093.867-.502 1.68-1.099 2.308c-1.907 2.006-5.153 1.436-6.425-.957m1.733-1.001c.12.228.244.431.431.612c.844.817 2.253.714 2.971-.215c.285-.368.403-.795.418-1.255v-4.4l-1.298-.779l-.068 4.06c-.03.372-.19.642-.5.849Zm.464-2.577l.025-1.513l-3.55 1.97c-.337.16-.651.157-.985-.008l-1.952-1.127c-.162.253-.287.501-.343.8a2.017 2.017 0 0 0 1.699 2.343c.461.063.89-.049 1.295-.265Zm1.389-6.193l3.482 2.089c.306.212.461.485.485.857v2.254c.301.014.577-.002.864-.103a2.02 2.02 0 0 0 1.18-2.643c-.176-.43-.487-.746-.877-.989l-3.81-2.2ZM6 8.746c-.3-.014-.577.002-.864.103a2.02 2.02 0 0 0-1.18 2.643c.176.43.487.746.877.989l3.811 2.2l1.323-.735l-3.482-2.089A1.06 1.06 0 0 1 6 11Zm5.292 2.829l-.014.826l.708.424l.722-.4l.014-.826l-.708-.424ZM8 10.434l1.298.779l.068-4.06c.03-.372.19-.642.5-.849l1.955-1.129a2.4 2.4 0 0 0-.431-.611c-.845-.817-2.254-.714-2.972.216c-.284.367-.403.794-.418 1.254Zm3.356-2.681l-.025 1.513l3.55-1.97c.337-.16.651-.157.985.008l1.952 1.127c.162-.254.287-.501.343-.8a2.017 2.017 0 0 0-1.699-2.343c-.461-.063-.89.049-1.295.265Z"/></svg>"##;
+// Material Symbols `antigravity-outline` (Apache-2.0)
+const SVG_AGENT_AGY_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#000000" d="M12.025 2q2.025 0 3.163 1.525T17.125 7q.65 1.575 1.25 3.5t1.275 3.875q.65 1.875 1.425 3.525t1.8 2.825q.2.225.175.525t-.225.525t-.475.25t-.55-.175q-1.975-1.55-3.25-3.463t-2.575-3.337q-.85-.95-1.812-1.5T12.025 13t-2.137.55t-1.813 1.5q-1.3 1.425-2.575 3.338T2.25 21.85q-.275.2-.55.175t-.475-.25T1 21.25t.175-.525Q2.2 19.55 2.975 17.9T4.4 14.375q.675-1.95 1.275-3.875T6.925 7q.8-1.95 1.938-3.475T12.025 2M10.25 4.975Q9.6 5.95 9.1 7q-.65 1.4-1.162 3.013T6.8 13.5q.5-.525.963-.925t.962-.725q.8-.475 1.588-.663T12.025 11t1.713.188t1.587.662q.5.325.963.725t.962.925q-.625-1.875-1.137-3.487T14.95 7q-.5-1.05-1.15-2.025T12.025 4t-1.775.975M12.025 11"/></svg>"##;
+// MingCute `grok-line` (Apache-2.0)
+const SVG_AGENT_GROK_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#000000" d="M15.373 7.072c.63.253.777.992.427 1.528l-6 8c-.355.413-.943.543-1.4.2s-.498-.944-.2-1.4l6-8c.294-.343.737-.503 1.173-.328M4.886 20.993C3.798 20.894 3.04 20.092 3 19V5c.018-.494.18-.961.513-1.333C3.897 3.239 4.431 3.021 5 3h14c.494.018.961.18 1.333.513c.428.384.646.918.667 1.487v14c-.042 1.135-.865 1.958-2 2H5Zm.12-15.987v13.988h13.988V5.006Z"/></svg>"##;
+// Phosphor `meta-logo` (MIT)
+const SVG_AGENT_MUSE_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256"><path fill="#000000" d="M240 149.31c0 16.11-3.17 29.89-9.17 39.84c-7.43 12.33-19 18.85-33.39 18.85c-27.94 0-47.78-37-68.78-76.22C111.64 100 92.35 64 74 64c-9.38 0-19.94 10-28.25 26.67A138.2 138.2 0 0 0 32 149.31c0 13.2 2.38 24.12 6.88 31.58S49.82 192 58.56 192c15.12 0 30.85-24.54 44.23-48.55a8 8 0 0 1 14 7.8C101.46 178.71 83.07 208 58.56 208c-14.41 0-26-6.52-33.39-18.85c-6-10-9.17-23.73-9.17-39.84a154.8 154.8 0 0 1 15.42-65.77C42.82 60.62 57.94 48 74 48c27.94 0 47.77 37 68.78 76.22C159.79 156 179.08 192 197.44 192c8.74 0 15.18-3.63 19.68-11.11s6.88-18.38 6.88-31.58a138.2 138.2 0 0 0-13.74-58.64C202 74 191.39 64 182 64c-8.36 0-17.68 7.48-28.51 22.88a8 8 0 1 1-13.08-9.21c9-12.74 23-29.67 41.59-29.67c16.05 0 31.17 12.62 42.57 35.54A154.8 154.8 0 0 1 240 149.31"/></svg>"##;
+
+static SVG_AGENT_CLAUDE: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_AGENT_CLAUDE_BYTES));
+static SVG_AGENT_CODEX: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_AGENT_CODEX_BYTES));
+static SVG_AGENT_AGY: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_AGENT_AGY_BYTES));
+static SVG_AGENT_GROK: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_AGENT_GROK_BYTES));
+static SVG_AGENT_MUSE: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_AGENT_MUSE_BYTES));
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaneAgentIcon {
+    Claude,
+    Codex,
+    Agy,
+    Grok,
+    Muse,
+    Builtin(CreoIconName),
+}
+
+#[cfg(test)]
+impl LaneAgentIcon {
+    pub(crate) const fn custom_svg_bytes(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Claude => Some(SVG_AGENT_CLAUDE_BYTES),
+            Self::Codex => Some(SVG_AGENT_CODEX_BYTES),
+            Self::Agy => Some(SVG_AGENT_AGY_BYTES),
+            Self::Grok => Some(SVG_AGENT_GROK_BYTES),
+            Self::Muse => Some(SVG_AGENT_MUSE_BYTES),
+            Self::Builtin(_) => None,
+        }
+    }
+}
+
+fn non_empty_trimmed(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+pub(crate) fn resolve_lane_agent_icon(agent: &str) -> Option<LaneAgentIcon> {
+    let normalized = non_empty_trimmed(agent)?.to_ascii_lowercase();
+    Some(match normalized.as_str() {
+        "claude" | "hd" => LaneAgentIcon::Claude,
+        "codex" => LaneAgentIcon::Codex,
+        "agy" => LaneAgentIcon::Agy,
+        "grok" => LaneAgentIcon::Grok,
+        "muse" => LaneAgentIcon::Muse,
+        "opencode" => LaneAgentIcon::Builtin(CreoIconName::Code),
+        "vpcode" => LaneAgentIcon::Builtin(CreoIconName::Flask),
+        "shell" => LaneAgentIcon::Builtin(CreoIconName::Terminal),
+        _ => LaneAgentIcon::Builtin(CreoIconName::Robot),
+    })
+}
+
+fn render_lane_agent_icon(agent: &str, size_px: f32, color: gpui::Hsla) -> Option<AnyElement> {
+    let icon = match resolve_lane_agent_icon(agent)? {
+        LaneAgentIcon::Claude => CreoIcon::from_svg_bytes(SVG_AGENT_CLAUDE.clone()),
+        LaneAgentIcon::Codex => CreoIcon::from_svg_bytes(SVG_AGENT_CODEX.clone()),
+        LaneAgentIcon::Agy => CreoIcon::from_svg_bytes(SVG_AGENT_AGY.clone()),
+        LaneAgentIcon::Grok => CreoIcon::from_svg_bytes(SVG_AGENT_GROK.clone()),
+        LaneAgentIcon::Muse => CreoIcon::from_svg_bytes(SVG_AGENT_MUSE.clone()),
+        LaneAgentIcon::Builtin(name) => CreoIcon::new(name),
+    }
+    .size(CreoIconSize::Custom(logical_px(size_px)))
+    .color(color);
+
+    Some(
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .opacity(0.85)
+            .child(icon)
+            .into_any_element(),
+    )
+}
+
+pub(crate) fn resolve_lane_representative_session(
+    lane: &LaneInfo,
+) -> (Option<&str>, Option<&LaneSessionEntryWire>) {
+    let entry = lane.sessions.as_ref().and_then(|reg| {
+        reg.sessions
+            .iter()
+            .find(|s| s.key == reg.root)
+            .or_else(|| reg.sessions.iter().find(|s| s.key == reg.focused))
+            .or_else(|| reg.sessions.first())
+    });
+    let agent = entry
+        .and_then(|e| non_empty_trimmed(&e.agent))
+        .or_else(|| non_empty_trimmed(&lane.agent));
+    (agent, entry)
+}
+
+pub(crate) fn compact_ground_model_name(raw: &str) -> Option<String> {
+    let trimmed = non_empty_trimmed(raw)?;
+    let stripped_provider = trimmed.rsplit('/').next().and_then(non_empty_trimmed)?;
+    let compact = match stripped_provider.rsplit_once('-') {
+        Some((prefix, suffix))
+            if !prefix.is_empty()
+                && suffix.len() == 8
+                && suffix.starts_with("20")
+                && suffix.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            prefix
+        }
+        _ => stripped_provider,
+    };
+    if compact.is_empty() || compact.eq_ignore_ascii_case("default") {
+        None
+    } else {
+        Some(compact.to_string())
+    }
+}
+
+pub(crate) fn resolve_lane_model_label(
+    lane: &LaneInfo,
+    chat_models: &HashMap<String, HashMap<u32, ChatState>>,
+) -> Option<String> {
+    let (effective_agent, entry) = resolve_lane_representative_session(lane);
+    let session_key = entry
+        .map(|e| e.key)
+        .or_else(|| lane.sessions.as_ref().map(|r| r.root))
+        .unwrap_or(1);
+    let addr = lane.address.key();
+
+    // 1. Live ChatState (header_model -> codex_config selection/model)
+    if let Some(chat) = chat_models
+        .get(&addr)
+        .and_then(|sessions| sessions.get(&session_key))
+    {
+        if let Some(model) = chat
+            .header_model
+            .as_deref()
+            .and_then(compact_ground_model_name)
+        {
+            return Some(model);
+        }
+        if let Some(cfg) = chat.codex_config.as_ref()
+            && let Some(model) = cfg
+                .selection
+                .as_ref()
+                .and_then(|s| compact_ground_model_name(&s.model))
+                .or_else(|| cfg.model.as_deref().and_then(compact_ground_model_name))
+        {
+            return Some(model);
+        }
+    }
+
+    // 2. ACP dynamic options (`id == "model"`)
+    if let Some(options) = entry
+        .and_then(|e| e.acp_config.as_ref())
+        .and_then(|acp| acp.get("options"))
+        .and_then(serde_json::Value::as_array)
+        && let Some(model) = options
+            .iter()
+            .find(|opt| {
+                opt.get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|id| id.eq_ignore_ascii_case("model"))
+            })
+            .and_then(|opt| opt.get("current_value"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(compact_ground_model_name)
+    {
+        return Some(model);
+    }
+
+    // 3. Persistent session.settings (`settings[agent].model` -> top-level `settings.model`)
+    if let Some(settings) = entry.and_then(|e| e.settings.as_ref())
+        && let Some(model) = effective_agent
+            .and_then(|agent| settings.get(agent))
+            .and_then(|v| v.get("model"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(compact_ground_model_name)
+            .or_else(|| {
+                settings
+                    .get("model")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(compact_ground_model_name)
+            })
+    {
+        return Some(model);
+    }
+
+    None
+}
+
+pub(crate) fn build_lane_git_meta_parts(lane: &LaneInfo, include_counters: bool) -> Vec<String> {
+    let branch_str = lane
+        .sub_status
+        .as_ref()
+        .and_then(|s| s.branch.as_deref())
+        .and_then(non_empty_trimmed)
+        .or_else(|| lane.branch.as_deref().and_then(non_empty_trimmed));
+    let mut git_parts: Vec<String> = Vec::new();
+    if let Some(b) = branch_str {
+        git_parts.push(b.to_string());
+    }
+    if include_counters && let Some(sub) = lane.sub_status.as_ref() {
+        if sub.ahead > 0 {
+            git_parts.push(format!("↑{}", sub.ahead));
+        }
+        if sub.behind > 0 {
+            git_parts.push(format!("↓{}", sub.behind));
+        }
+        if sub.dirty_count > 0 {
+            git_parts.push(format!("dirty {}", sub.dirty_count));
+        }
+    }
+    git_parts
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GroundMetaStyle {
+    indent_px: f32,
+    agent_icon_px: f32,
+    branch_icon_px: f32,
+    include_git_counters: bool,
+}
+
+fn render_lane_ground_meta_row(
+    lane: &LaneInfo,
+    chat_models: &HashMap<String, HashMap<u32, ChatState>>,
+    style: GroundMetaStyle,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> Option<AnyElement> {
+    let (agent, _entry) = resolve_lane_representative_session(lane);
+    let agent_icon = agent
+        .and_then(|a| render_lane_agent_icon(a, style.agent_icon_px, to_hsla(theme.text_tertiary)));
+    let model_label = resolve_lane_model_label(lane, chat_models);
+    let git_parts = build_lane_git_meta_parts(lane, style.include_git_counters);
+    let has_git = !git_parts.is_empty();
+
+    if agent_icon.is_none() && model_label.is_none() && !has_git {
+        return None;
+    }
+
+    let mut row = div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .pl(logical_px(style.indent_px))
+        .flex()
+        .items_center()
+        .gap(logical_px(4.0));
+
+    if let Some(icon_el) = agent_icon {
+        if model_label.is_none() && has_git {
+            row = row.child(
+                div()
+                    .flex_shrink_0()
+                    .mr(logical_px(2.0))
+                    .flex()
+                    .items_center()
+                    .child(icon_el),
+            );
+        } else {
+            row = row.child(icon_el);
+        }
+    }
+
+    if let Some(model) = model_label {
+        let mut model_el = div()
+            .min_w_0()
+            .text_size(logical_px(10.0))
+            .line_height(logical_px(13.0))
+            .text_color(to_rgba(theme.text_tertiary))
+            .truncate()
+            .child(SharedString::from(model));
+        model_el = if has_git {
+            model_el.flex_shrink(1.0).max_w(logical_px(110.0))
+        } else {
+            model_el.flex_1()
+        };
+        row = row.child(model_el);
+
+        if has_git {
+            row = row.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(logical_px(10.0))
+                    .line_height(logical_px(13.0))
+                    .text_color(to_rgba(theme.text_tertiary))
+                    .opacity(0.65)
+                    .child("·"),
+            );
+        }
+    }
+
+    if has_git {
+        row = row.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .gap(logical_px(3.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .opacity(0.85)
+                        .child(
+                            CreoIcon::new(CreoIconName::GitBranch)
+                                .size(CreoIconSize::Custom(logical_px(style.branch_icon_px)))
+                                .color(to_hsla(theme.text_tertiary)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(logical_px(10.0))
+                        .line_height(logical_px(13.0))
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .truncate()
+                        .child(SharedString::from(git_parts.join(" · "))),
+                ),
+        );
+    }
+
+    Some(row.into_any_element())
 }
 
 pub(crate) fn lane_progress_phase(lane: &LaneInfo) -> Option<&str> {
@@ -2489,55 +2830,20 @@ fn render_focus_lane_item(
         );
     }
 
-    if metrics.show_branch_meta {
-        let branch_str = lane
-            .sub_status
-            .as_ref()
-            .and_then(|s| s.branch.as_deref())
-            .or(lane.branch.as_deref());
-        let mut git_parts: Vec<String> = Vec::new();
-        if let Some(b) = branch_str.filter(|b| !b.is_empty()) {
-            git_parts.push(b.to_string());
-        }
-        if let Some(sub) = lane.sub_status.as_ref() {
-            if sub.ahead > 0 {
-                git_parts.push(format!("↑{}", sub.ahead));
-            }
-            if sub.behind > 0 {
-                git_parts.push(format!("↓{}", sub.behind));
-            }
-            if sub.dirty_count > 0 {
-                git_parts.push(format!("dirty {}", sub.dirty_count));
-            }
-        }
-        if !git_parts.is_empty() {
-            left_select = left_select.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .pl(logical_px(14.0))
-                    .flex()
-                    .items_center()
-                    .gap(logical_px(tokens::LAYOUT_GAP_TIGHT))
-                    .child(
-                        div().flex_shrink_0().child(
-                            CreoIcon::new(CreoIconName::GitBranch)
-                                .size(CreoIconSize::Xs)
-                                .color(to_hsla(theme.text_tertiary)),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(logical_px(10.0))
-                            .line_height(logical_px(13.0))
-                            .text_color(to_rgba(theme.text_tertiary))
-                            .truncate()
-                            .child(SharedString::from(git_parts.join(" · "))),
-                    ),
-            );
-        }
+    if metrics.show_branch_meta
+        && let Some(ground_meta) = render_lane_ground_meta_row(
+            lane,
+            &shell.ui.chat_models,
+            GroundMetaStyle {
+                indent_px: 14.0,
+                agent_icon_px: 11.0,
+                branch_icon_px: 10.5,
+                include_git_counters: true,
+            },
+            &theme,
+        )
+    {
+        left_select = left_select.child(ground_meta);
     }
 
     // Lane action buttons (Pin badge / Quick Pin, Wire inbox, LocalUrls, Restart, Delete sub)
@@ -3228,6 +3534,7 @@ fn render_flat_current_row(
     row: &FlatCurrentLaneRow,
     pins: &PinSettings,
     first_free_pin: Option<usize>,
+    metrics: EditorMetrics,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let theme = cx.creo_theme();
@@ -3421,6 +3728,22 @@ fn render_flat_current_row(
             shell.select_lane(click_repo.clone(), click_addr.clone(), cx);
         }))
         .child(primary_line);
+
+    if metrics.show_branch_meta
+        && let Some(ground_meta) = render_lane_ground_meta_row(
+            lane,
+            &shell.ui.chat_models,
+            GroundMetaStyle {
+                indent_px: 12.5,
+                agent_icon_px: 10.5,
+                branch_icon_px: 10.0,
+                include_git_counters: false,
+            },
+            &theme,
+        )
+    {
+        left_select = left_select.child(ground_meta);
+    }
 
     if canvas_unread > 0 {
         left_select = left_select.child(
@@ -3917,6 +4240,7 @@ pub(crate) fn render_lanes_panel(
                 row,
                 &pins,
                 first_free_pin,
+                metrics,
                 cx,
             ));
         }
@@ -5308,5 +5632,326 @@ mod tests {
         let auto_select = spatial.reconcile(&state, t0 + Duration::from_millis(700));
         assert_eq!(auto_select, Some(("/repos/a".into(), "a/lane/lead".into())));
         assert!(spatial.optimistic_resuming.is_empty());
+    }
+
+    #[test]
+    fn resolve_lane_agent_icon_maps_all_known_agents_and_validates_embedded_svgs() {
+        assert_eq!(
+            resolve_lane_agent_icon("claude"),
+            Some(LaneAgentIcon::Claude)
+        );
+        assert_eq!(resolve_lane_agent_icon("hd"), Some(LaneAgentIcon::Claude));
+        assert_eq!(
+            resolve_lane_agent_icon(" Claude "),
+            Some(LaneAgentIcon::Claude)
+        );
+        assert_eq!(resolve_lane_agent_icon("codex"), Some(LaneAgentIcon::Codex));
+        assert_eq!(resolve_lane_agent_icon("agy"), Some(LaneAgentIcon::Agy));
+        assert_eq!(resolve_lane_agent_icon("grok"), Some(LaneAgentIcon::Grok));
+        assert_eq!(resolve_lane_agent_icon("muse"), Some(LaneAgentIcon::Muse));
+        assert_eq!(
+            resolve_lane_agent_icon("opencode"),
+            Some(LaneAgentIcon::Builtin(CreoIconName::Code))
+        );
+        assert_eq!(
+            resolve_lane_agent_icon("vpcode"),
+            Some(LaneAgentIcon::Builtin(CreoIconName::Flask))
+        );
+        assert_eq!(
+            resolve_lane_agent_icon("shell"),
+            Some(LaneAgentIcon::Builtin(CreoIconName::Terminal))
+        );
+        assert_eq!(
+            resolve_lane_agent_icon("custom-agent"),
+            Some(LaneAgentIcon::Builtin(CreoIconName::Robot))
+        );
+        assert_eq!(resolve_lane_agent_icon(""), None);
+        assert_eq!(resolve_lane_agent_icon("   "), None);
+
+        for kind in [
+            LaneAgentIcon::Claude,
+            LaneAgentIcon::Codex,
+            LaneAgentIcon::Agy,
+            LaneAgentIcon::Grok,
+            LaneAgentIcon::Muse,
+        ] {
+            let bytes = kind
+                .custom_svg_bytes()
+                .expect("custom brand icon must provide embedded SVG bytes");
+            let xml = std::str::from_utf8(bytes).expect("embedded SVG must be valid UTF-8");
+            assert!(xml.starts_with("<svg "), "{kind:?} must start with <svg");
+            assert!(xml.ends_with("</svg>"), "{kind:?} must end with </svg>");
+            assert!(
+                xml.contains(r##"fill="#000000""##),
+                "{kind:?} must normalize fill=\"#000000\" for GPUI resvg alpha tinting"
+            );
+            assert!(
+                !xml.contains("currentColor"),
+                "{kind:?} must not contain currentColor"
+            );
+            assert!(!xml.contains("1em"), "{kind:?} must not contain 1em");
+            assert!(
+                xml.contains(r#"width="24" height="24""#)
+                    || xml.contains(r#"width="256" height="256""#),
+                "{kind:?} must specify explicit numeric width and height"
+            );
+        }
+
+        assert_eq!(
+            LaneAgentIcon::Builtin(CreoIconName::Code).custom_svg_bytes(),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_lane_representative_session_prefers_root_over_focused_and_falls_back_cleanly() {
+        // Multi-session lane: #1 agy is root, #2 shell is focused -> must pick #1 agy
+        let multi: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+            "state": "running",
+            "agent": "claude",
+            "sessions": {
+                "root": 1,
+                "focused": 2,
+                "sessions": [
+                    {"key": 2, "agent": "shell", "mode": "tui"},
+                    {"key": 1, "agent": "agy", "mode": "gui"}
+                ]
+            }
+        }))
+        .unwrap();
+        let (agent, entry) = resolve_lane_representative_session(&multi);
+        assert_eq!(agent, Some("agy"));
+        assert_eq!(entry.map(|e| e.key), Some(1));
+
+        // Root missing -> falls back to focused session
+        let no_root: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "sub", "key": "vp/lane/sub"},
+            "state": "running",
+            "agent": "claude",
+            "sessions": {
+                "root": 9,
+                "focused": 2,
+                "sessions": [
+                    {"key": 3, "agent": "shell", "mode": "tui"},
+                    {"key": 2, "agent": "codex", "mode": "gui"}
+                ]
+            }
+        }))
+        .unwrap();
+        let (agent, entry) = resolve_lane_representative_session(&no_root);
+        assert_eq!(agent, Some("codex"));
+        assert_eq!(entry.map(|e| e.key), Some(2));
+
+        // Representative session has empty agent -> falls back to lane.agent
+        let empty_entry_agent: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "sub", "key": "vp/lane/sub"},
+            "state": "running",
+            "agent": "grok",
+            "sessions": {
+                "root": 1,
+                "focused": 1,
+                "sessions": [
+                    {"key": 1, "agent": "  ", "mode": "gui"}
+                ]
+            }
+        }))
+        .unwrap();
+        let (agent, entry) = resolve_lane_representative_session(&empty_entry_agent);
+        assert_eq!(agent, Some("grok"));
+        assert_eq!(entry.map(|e| e.key), Some(1));
+
+        // No sessions roster -> uses lane.agent directly
+        let no_sessions: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "sub", "key": "vp/lane/sub"},
+            "state": "running",
+            "agent": "muse"
+        }))
+        .unwrap();
+        let (agent, entry) = resolve_lane_representative_session(&no_sessions);
+        assert_eq!(agent, Some("muse"));
+        assert!(entry.is_none());
+    }
+
+    #[test]
+    fn compact_ground_model_name_strips_provider_and_date_suffix_and_filters_empty_default() {
+        assert_eq!(
+            compact_ground_model_name("claude-opus-4-6-20260514").as_deref(),
+            Some("claude-opus-4-6")
+        );
+        assert_eq!(
+            compact_ground_model_name("anthropic/claude-sonnet-4-20250514").as_deref(),
+            Some("claude-sonnet-4")
+        );
+        assert_eq!(
+            compact_ground_model_name("openai/gpt-5.4").as_deref(),
+            Some("gpt-5.4")
+        );
+        assert_eq!(
+            compact_ground_model_name("  gemini-4-carbon  ").as_deref(),
+            Some("gemini-4-carbon")
+        );
+        assert_eq!(
+            compact_ground_model_name("openrouter/x-ai/grok-4").as_deref(),
+            Some("grok-4")
+        );
+        assert_eq!(compact_ground_model_name(""), None);
+        assert_eq!(compact_ground_model_name("   "), None);
+        assert_eq!(compact_ground_model_name("default"), None);
+        assert_eq!(compact_ground_model_name("DEFAULT"), None);
+        assert_eq!(compact_ground_model_name("anthropic/default"), None);
+        assert_eq!(compact_ground_model_name("anthropic/"), None);
+    }
+
+    #[test]
+    fn resolve_lane_model_label_follows_live_chat_acp_settings_priority_order() {
+        let base_lane: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+            "state": "running",
+            "agent": "agy",
+            "sessions": {
+                "root": 1,
+                "focused": 2,
+                "sessions": [
+                    {
+                        "key": 1,
+                        "agent": "agy",
+                        "mode": "gui",
+                        "acp_config": {
+                            "options": [
+                                {"id": "mode", "name": "Mode", "current_value": "agent"},
+                                {"id": "model", "name": "Model", "current_value": "google/gemini-4-carbon-20260601"}
+                            ]
+                        },
+                        "settings": {
+                            "agy": {"model": "gemini-3-flash"},
+                            "model": "top-level-fallback"
+                        }
+                    },
+                    {
+                        "key": 2,
+                        "agent": "shell",
+                        "mode": "tui"
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let mut chats: HashMap<String, HashMap<u32, ChatState>> = HashMap::new();
+
+        // 1a. Live ChatState.header_model wins over everything
+        let mut live_header = ChatState::new();
+        live_header.header_model = Some("anthropic/claude-opus-4-6-20260514".into());
+        chats.insert("vp/lane/lead".into(), HashMap::from([(1u32, live_header)]));
+        assert_eq!(
+            resolve_lane_model_label(&base_lane, &chats).as_deref(),
+            Some("claude-opus-4-6")
+        );
+
+        // 1b. Live ChatState.codex_config (selection.model before cfg.model) wins over ACP/settings
+        let mut live_codex = ChatState::new();
+        live_codex.codex_config = Some(crate::chat::model::CodexConfigView {
+            model: Some("openai/gpt-5.3".into()),
+            selection: Some(crate::chat::model::CodexSelection {
+                model: "openai/gpt-5.4".into(),
+                effort: "high".into(),
+            }),
+            ..Default::default()
+        });
+        chats.insert("vp/lane/lead".into(), HashMap::from([(1u32, live_codex)]));
+        assert_eq!(
+            resolve_lane_model_label(&base_lane, &chats).as_deref(),
+            Some("gpt-5.4")
+        );
+
+        // 1c. When selection.model is empty/default, falls back to codex_config.model
+        let mut live_codex_fallback = ChatState::new();
+        live_codex_fallback.codex_config = Some(crate::chat::model::CodexConfigView {
+            model: Some("openai/gpt-5.3".into()),
+            selection: Some(crate::chat::model::CodexSelection {
+                model: "default".into(),
+                effort: "high".into(),
+            }),
+            ..Default::default()
+        });
+        chats.insert(
+            "vp/lane/lead".into(),
+            HashMap::from([(1u32, live_codex_fallback)]),
+        );
+        assert_eq!(
+            resolve_lane_model_label(&base_lane, &chats).as_deref(),
+            Some("gpt-5.3")
+        );
+
+        // 2. Without live chat model -> ACP dynamic option (id == "model") wins over settings
+        chats.clear();
+        assert_eq!(
+            resolve_lane_model_label(&base_lane, &chats).as_deref(),
+            Some("gemini-4-carbon")
+        );
+
+        // 3a. When ACP model is "default" -> falls back to settings[agent].model
+        let mut acp_default_lane = base_lane.clone();
+        acp_default_lane.sessions.as_mut().unwrap().sessions[0].acp_config =
+            Some(serde_json::json!({
+                "options": [
+                    {"id": "model", "name": "Model", "current_value": "default"}
+                ]
+            }));
+        assert_eq!(
+            resolve_lane_model_label(&acp_default_lane, &chats).as_deref(),
+            Some("gemini-3-flash")
+        );
+
+        // 3b. When settings[agent].model is absent -> falls back to top-level settings.model
+        let mut top_level_lane = acp_default_lane.clone();
+        top_level_lane.sessions.as_mut().unwrap().sessions[0].settings = Some(serde_json::json!({
+            "model": "anthropic/claude-haiku-4-5-20251001"
+        }));
+        assert_eq!(
+            resolve_lane_model_label(&top_level_lane, &chats).as_deref(),
+            Some("claude-haiku-4-5")
+        );
+
+        // 4. When all sources are empty/default -> returns None (no agent-name fallback)
+        let mut empty_lane = top_level_lane;
+        empty_lane.sessions.as_mut().unwrap().sessions[0].settings =
+            Some(serde_json::json!({"agy": {"model": "default"}}));
+        assert_eq!(resolve_lane_model_label(&empty_lane, &chats), None);
+    }
+
+    #[test]
+    fn build_lane_git_meta_parts_formats_focus_counters_and_flat_branch_only() {
+        let lane: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "sub", "key": "vp/lane/sub"},
+            "state": "running",
+            "branch": "fallback-branch",
+            "sub_status": {
+                "branch": "wip/feat",
+                "ahead": 2,
+                "behind": 1,
+                "dirty_count": 3
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            build_lane_git_meta_parts(&lane, true),
+            vec!["wip/feat", "↑2", "↓1", "dirty 3"]
+        );
+        assert_eq!(build_lane_git_meta_parts(&lane, false), vec!["wip/feat"]);
+
+        // Empty sub_status.branch falls back to lane.branch
+        let fallback_lane: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+            "state": "running",
+            "branch": "nightly",
+            "sub_status": {"branch": "  "}
+        }))
+        .unwrap();
+        assert_eq!(
+            build_lane_git_meta_parts(&fallback_lane, true),
+            vec!["nightly"]
+        );
     }
 }
