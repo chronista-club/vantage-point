@@ -1,7 +1,11 @@
-//! Right EdgeRail (36px icon bar + `Cmd+]` / `Ctrl+]` collapsible drawer) with 3 tabs:
+//! Right EdgeRail (36px icon bar + `Cmd+]` / `Ctrl+]` collapsible drawer) with 4 tabs:
 //! 1. **PRs**: open Pull Requests for the active lane (`last_prs_by_lane`), click opens in OS browser.
 //! 2. **Code**: lane file browser (`file_explorer.rs`) with `CreoSelectableText` monospace viewer.
-//! 3. **Logs**: live `app` / `daemon` debug log viewer (`last_debug_log`) with `CreoSelectableText`.
+//! 3. **Skills**: per-agent Plugins & Skills inspector (`agent_skills.rs`) with Reload, search, preview, and composer insert.
+//! 4. **Logs**: live `app` / `daemon` debug log viewer (`last_debug_log`) with `CreoSelectableText`.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
 
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
@@ -10,12 +14,19 @@ use creo_ui_gpui::{
     SurfacePadding, logical_px, readable_brand_text, to_hsla, to_rgba, tokens,
 };
 use gpui::{
-    AnyElement, AppContext, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
-    ParentElement, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, div,
+    AnyElement, AppContext, ClipboardItem, Context, Entity, Focusable, InteractiveElement,
+    IntoElement, ParentElement, Role, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, Window, div,
 };
 use serde_json::Value;
 
 use super::VpShell;
+use super::agent_skills::{
+    AgentSkillsSnapshot, DiscoveredPlugin, DiscoveredSkill, SkillDiscoveryContext,
+    SkillsViewFilter, build_composer_skill_insertion, discover_agent_skills, filter_plugins,
+    filter_skills, read_skill_preview_file, should_apply_scan_result, truncate_utf8_chars,
+};
+use super::workspace::find_active_lane_in;
 use crate::chat::markdown::SelectableTextCache;
 use crate::file_explorer::EntryKind;
 
@@ -28,7 +39,80 @@ pub enum RrailTab {
     #[default]
     Prs,
     Code,
+    Skills,
     Logs,
+}
+
+impl RrailTab {
+    pub const ALL: [Self; 4] = [Self::Prs, Self::Code, Self::Skills, Self::Logs];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Prs => "PRs",
+            Self::Code => "Code",
+            Self::Skills => "Skills",
+            Self::Logs => "Logs",
+        }
+    }
+
+    #[must_use]
+    pub const fn drawer_tab_id(self) -> &'static str {
+        match self {
+            Self::Prs => "rrail-drawer-tab-prs",
+            Self::Code => "rrail-drawer-tab-code",
+            Self::Skills => "rrail-drawer-tab-skills",
+            Self::Logs => "rrail-drawer-tab-logs",
+        }
+    }
+
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Prs => 0,
+            Self::Code => 1,
+            Self::Skills => 2,
+            Self::Logs => 3,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::Prs,
+            1 => Self::Code,
+            2 => Self::Skills,
+            _ => Self::Logs,
+        }
+    }
+}
+
+/// Identifies the active pane target for cached agent skills discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillsScanTarget {
+    pub lane_addr: String,
+    pub session_key: u32,
+    pub agent: String,
+    pub cwd: Option<PathBuf>,
+    pub live_fingerprint: u64,
+}
+
+impl SkillsScanTarget {
+    /// Returns `true` if both targets refer to the same lane/session/agent/cwd
+    /// (ignoring `live_fingerprint` updates on the same session).
+    #[must_use]
+    pub fn same_pane(&self, other: &Self) -> bool {
+        self.lane_addr == other.lane_addr
+            && self.session_key == other.session_key
+            && self.agent == other.agent
+            && self.cwd == other.cwd
+    }
+}
+
+struct ResolvedSkillsPane {
+    target: SkillsScanTarget,
+    ctx: SkillDiscoveryContext,
+    is_gui_chat: bool,
 }
 
 /// UI-only transient state for the Right EdgeRail owned by `VpShell`.
@@ -40,9 +124,22 @@ pub struct RrailUiState {
     pub prs_scroll: ScrollHandle,
     pub code_list_scroll: ScrollHandle,
     pub code_view_scroll: ScrollHandle,
+    pub skills_scroll: ScrollHandle,
+    pub skills_preview_scroll: ScrollHandle,
     pub logs_scroll: ScrollHandle,
     pub text_cache: SelectableTextCache,
     pub code_filter: Option<Entity<CreoInput>>,
+    pub skills_filter: Option<Entity<CreoInput>>,
+    pub skills_view_filter: SkillsViewFilter,
+    pub skills_plugin_filter: Option<String>,
+    pub skills_target: Option<SkillsScanTarget>,
+    pub skills_scan_gen: u64,
+    pub skills_scanning: bool,
+    pub skills_snapshot: Option<AgentSkillsSnapshot>,
+    pub selected_skill_key: Option<String>,
+    pub skill_preview_gen: u64,
+    pub skill_preview_loading: bool,
+    pub skill_preview_content: Option<(String, Result<String, String>)>,
     pub selected_code_path: Option<String>,
     pub last_fetched_prs_lane: Option<String>,
     pub last_fetched_code_lane: Option<String>,
@@ -58,9 +155,22 @@ impl RrailUiState {
             prs_scroll: ScrollHandle::new(),
             code_list_scroll: ScrollHandle::new(),
             code_view_scroll: ScrollHandle::new(),
+            skills_scroll: ScrollHandle::new(),
+            skills_preview_scroll: ScrollHandle::new(),
             logs_scroll: ScrollHandle::new(),
             text_cache: SelectableTextCache::default(),
             code_filter: None,
+            skills_filter: None,
+            skills_view_filter: SkillsViewFilter::All,
+            skills_plugin_filter: None,
+            skills_target: None,
+            skills_scan_gen: 0,
+            skills_scanning: false,
+            skills_snapshot: None,
+            selected_skill_key: None,
+            skill_preview_gen: 0,
+            skill_preview_loading: false,
+            skill_preview_content: None,
             selected_code_path: None,
             last_fetched_prs_lane: None,
             last_fetched_code_lane: None,
@@ -79,6 +189,157 @@ impl RrailUiState {
         self.code_filter = Some(entity.clone());
         entity
     }
+
+    pub fn ensure_skills_filter(&mut self, cx: &mut Context<VpShell>) -> Entity<CreoInput> {
+        if let Some(existing) = self.skills_filter.as_ref() {
+            return existing.clone();
+        }
+        let entity = cx.new(|cx| CreoInput::new("Plugin / Skill / 説明で絞り込み…", cx));
+        cx.observe(&entity, |_shell, _input, cx| {
+            cx.notify();
+        })
+        .detach();
+        self.skills_filter = Some(entity.clone());
+        entity
+    }
+
+    /// Clear any active skill preview and invalidate in-flight preview reads.
+    pub fn clear_skill_preview(&mut self) {
+        self.skill_preview_gen = self.skill_preview_gen.wrapping_add(1);
+        self.selected_skill_key = None;
+        self.skill_preview_content = None;
+        self.skill_preview_loading = false;
+    }
+}
+
+/// Compute the slim-bar skill badge count strictly for the currently active pane.
+/// Returns `0` for `shell` sessions or when cached target/snapshot does not match the active pane.
+#[must_use]
+pub fn active_slim_skill_badge_count(
+    active_target: Option<&SkillsScanTarget>,
+    cached_target: Option<&SkillsScanTarget>,
+    snapshot: Option<&AgentSkillsSnapshot>,
+) -> usize {
+    let (Some(active), Some(cached), Some(snap)) = (active_target, cached_target, snapshot) else {
+        return 0;
+    };
+    if active.agent.eq_ignore_ascii_case("shell") || snap.is_shell {
+        return 0;
+    }
+    if !active.same_pane(cached) || !snap.agent.eq_ignore_ascii_case(&active.agent) {
+        return 0;
+    }
+    snap.skills.len()
+}
+
+/// Order-independent 64-bit FNV-1a fingerprint of live session slash commands & docs.
+#[must_use]
+pub fn compute_live_fingerprint(commands: &[String], docs: &HashMap<String, String>) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(FNV_PRIME);
+    };
+
+    let mut sorted_cmds: Vec<&str> = commands.iter().map(String::as_str).collect();
+    sorted_cmds.sort_unstable();
+    for cmd in sorted_cmds {
+        mix(cmd.as_bytes());
+    }
+    mix(b"--docs--");
+    let mut sorted_docs: Vec<(&str, &str)> =
+        docs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    sorted_docs.sort_unstable();
+    for (k, v) in sorted_docs {
+        mix(k.as_bytes());
+        mix(v.as_bytes());
+    }
+    hash
+}
+
+/// Compact badge label for a skill's scope or plugin provenance.
+#[must_use]
+pub fn short_scope_badge(skill: &DiscoveredSkill) -> String {
+    if let Some(ref plug) = skill.plugin {
+        return plug.clone();
+    }
+    let scope = skill.scope_label.as_str();
+    if scope.starts_with("repo") {
+        "repo".to_string()
+    } else if scope.starts_with("user") {
+        "user".to_string()
+    } else if scope.starts_with("shared") {
+        "shared".to_string()
+    } else if scope.starts_with("system") {
+        "system".to_string()
+    } else if scope == "builtin" {
+        "builtin".to_string()
+    } else if scope == "live session" {
+        "live".to_string()
+    } else {
+        scope.to_string()
+    }
+}
+
+fn resolve_active_skills_pane(shell: &VpShell) -> Option<ResolvedSkillsPane> {
+    let (repo_path, lane) = find_active_lane_in(&shell.ui.sidebar_state)?;
+    let lane_addr = lane.address.key();
+    let focused_key = lane.sessions.as_ref().map(|r| r.focused).unwrap_or(1);
+    let focused_entry = lane
+        .sessions
+        .as_ref()
+        .and_then(|r| r.sessions.iter().find(|s| s.key == focused_key));
+
+    let agent = focused_entry
+        .map(|s| s.agent.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| lane.agent.trim())
+        .to_string();
+    let is_gui_chat = focused_entry.is_some_and(|s| s.mode == "gui");
+
+    let cwd_str = if !lane.cwd.trim().is_empty() {
+        Some(lane.cwd.trim())
+    } else if !repo_path.trim().is_empty() {
+        Some(repo_path.trim())
+    } else {
+        None
+    };
+    let cwd = cwd_str.map(PathBuf::from);
+
+    let (live_slash_commands, live_command_docs) = shell
+        .ui
+        .chat_models
+        .get(&lane_addr)
+        .and_then(|sessions| sessions.get(&focused_key))
+        .map(|chat| (chat.slash_commands.clone(), chat.command_docs.clone()))
+        .unwrap_or_default();
+
+    let live_fingerprint = compute_live_fingerprint(&live_slash_commands, &live_command_docs);
+    let target = SkillsScanTarget {
+        lane_addr,
+        session_key: focused_key,
+        agent: agent.clone(),
+        cwd: cwd.clone(),
+        live_fingerprint,
+    };
+    let ctx = SkillDiscoveryContext {
+        agent,
+        repo_cwd: cwd,
+        live_slash_commands,
+        live_command_docs,
+    };
+
+    Some(ResolvedSkillsPane {
+        target,
+        ctx,
+        is_gui_chat,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -219,6 +480,12 @@ pub(crate) fn render_rrail(shell: &mut VpShell, cx: &mut Context<VpShell>) -> An
         .and_then(|l| shell.ui.last_prs_by_lane.get(l))
         .map(|v| parse_lane_prs(v).prs.len())
         .unwrap_or(0);
+    let active_skills_pane = resolve_active_skills_pane(shell);
+    let skill_count = active_slim_skill_badge_count(
+        active_skills_pane.as_ref().map(|p| &p.target),
+        shell.rrail_ui.skills_target.as_ref(),
+        shell.rrail_ui.skills_snapshot.as_ref(),
+    );
 
     let drawer = if shell.rrail_ui.open {
         shell.rrail_ui.text_cache.begin_frame();
@@ -229,7 +496,7 @@ pub(crate) fn render_rrail(shell: &mut VpShell, cx: &mut Context<VpShell>) -> An
         None
     };
 
-    let slim_bar = render_slim_bar(shell, pr_count, cx);
+    let slim_bar = render_slim_bar(shell, pr_count, skill_count, cx);
 
     let mut container = div().h_full().flex().flex_row().flex_shrink_0();
     if let Some(panel) = drawer {
@@ -262,7 +529,12 @@ pub(crate) fn render_rrail(shell: &mut VpShell, cx: &mut Context<VpShell>) -> An
         .into_any_element()
 }
 
-fn render_slim_bar(shell: &VpShell, pr_count: usize, cx: &mut Context<VpShell>) -> AnyElement {
+fn render_slim_bar(
+    shell: &VpShell,
+    pr_count: usize,
+    skill_count: usize,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
     let theme = cx.creo_theme();
     let open = shell.rrail_ui.open;
     let active_tab = shell.rrail_ui.active_tab;
@@ -343,6 +615,14 @@ fn render_slim_bar(shell: &VpShell, pr_count: usize, cx: &mut Context<VpShell>) 
             cx,
         ))
         .child(tab_btn(
+            "rrail-tab-skills",
+            CreoIconName::Sparkles,
+            "Agent Skills",
+            RrailTab::Skills,
+            Some(skill_count),
+            cx,
+        ))
+        .child(tab_btn(
             "rrail-tab-logs",
             CreoIconName::Terminal,
             "Debug Logs",
@@ -359,12 +639,80 @@ fn render_drawer(
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let theme = cx.creo_theme();
-    let active_idx = match shell.rrail_ui.active_tab {
-        RrailTab::Prs => 0,
-        RrailTab::Code => 1,
-        RrailTab::Logs => 2,
-    };
-    let weak = cx.weak_entity();
+    let active_tab = shell.rrail_ui.active_tab;
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let transparent = to_rgba(theme.surface_surface).alpha(0.0);
+
+    let mut tab_strip = div()
+        .id("rrail-drawer-tabs")
+        .role(Role::TabList)
+        .aria_label("Right Drawer Tabs")
+        .flex_1()
+        .min_w_0()
+        .p(logical_px(2.0))
+        .rounded(logical_px(tokens::RADIUS_S))
+        .bg(to_rgba(theme.surface_surface))
+        .border_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(logical_px(2.0));
+
+    for tab in RrailTab::ALL {
+        let selected = tab == active_tab;
+        let (bg, border, fg, weight) = if selected {
+            (
+                to_rgba(theme.brand_primary_subtle),
+                to_rgba(theme.brand_primary),
+                readable_brand_text(&theme, theme.brand_primary_subtle),
+                gpui::FontWeight::SEMIBOLD,
+            )
+        } else {
+            (
+                transparent,
+                transparent,
+                to_rgba(theme.text_secondary),
+                gpui::FontWeight::MEDIUM,
+            )
+        };
+        tab_strip = tab_strip.child(
+            div()
+                .id(tab.drawer_tab_id())
+                .role(Role::Tab)
+                .aria_label(tab.label())
+                .cursor_pointer()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .py(logical_px(4.0))
+                .px(logical_px(4.0))
+                .rounded(logical_px(tokens::RADIUS_XS))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .line_height(logical_px(14.0))
+                .font_weight(weight)
+                .text_color(fg)
+                .hover(move |s| if selected { s } else { s.bg(hover_bg) })
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    shell.set_rrail_tab(tab, cx);
+                }))
+                .child(
+                    div()
+                        .max_w_full()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .child(tab.label()),
+                ),
+        );
+    }
+
     let header = div()
         .w_full()
         .px(logical_px(tokens::SPACING_S))
@@ -375,40 +723,22 @@ fn render_drawer(
         .items_center()
         .justify_between()
         .gap(logical_px(tokens::SPACING_XS))
+        .child(tab_strip)
         .child(
-            CreoSegmented::new(
-                "rrail-drawer-tabs",
-                [
-                    CreoSegmentOption::new("PRs"),
-                    CreoSegmentOption::new("Code"),
-                    CreoSegmentOption::new("Logs"),
-                ],
-                active_idx,
-            )
-            .size(CreoSegmentedSize::S)
-            .on_select(move |idx, _win, cx| {
-                let tab = match *idx {
-                    0 => RrailTab::Prs,
-                    1 => RrailTab::Code,
-                    _ => RrailTab::Logs,
-                };
-                let _ = weak.update(cx, |shell, cx| {
-                    shell.set_rrail_tab(tab, cx);
-                });
-            }),
-        )
-        .child(
-            CreoButton::new("rrail-close-drawer", "✕")
-                .variant(CreoButtonVariant::Ghost)
-                .size(CreoButtonSize::S)
-                .on_click(cx.listener(|shell, _ev, _win, cx| {
-                    shell.toggle_rrail(cx);
-                })),
+            div().flex_shrink_0().child(
+                CreoButton::new("rrail-close-drawer", "✕")
+                    .variant(CreoButtonVariant::Ghost)
+                    .size(CreoButtonSize::S)
+                    .on_click(cx.listener(|shell, _ev, _win, cx| {
+                        shell.toggle_rrail(cx);
+                    })),
+            ),
         );
 
     let body = match shell.rrail_ui.active_tab {
         RrailTab::Prs => render_prs_tab(shell, active_lane, cx),
         RrailTab::Code => render_code_tab(shell, active_lane, cx),
+        RrailTab::Skills => render_skills_tab(shell, cx),
         RrailTab::Logs => render_logs_tab(shell, cx),
     };
 
@@ -838,6 +1168,717 @@ fn render_code_tab(
     panel.into_any_element()
 }
 
+fn render_skills_tab(shell: &mut VpShell, cx: &mut Context<VpShell>) -> AnyElement {
+    let theme = cx.creo_theme();
+    let Some(resolved) = resolve_active_skills_pane(shell) else {
+        return div()
+            .flex_1()
+            .p(logical_px(tokens::SPACING_M))
+            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+            .text_color(to_rgba(theme.text_tertiary))
+            .child("Lane を選択すると Agent の Plugins / Skills が表示されます。")
+            .into_any_element();
+    };
+
+    // Auto-follow active Lane / focused session / live slash commands without blocking UI thread.
+    if shell.rrail_ui.skills_target.as_ref() != Some(&resolved.target) {
+        shell.start_skills_scan(resolved.target.clone(), resolved.ctx.clone(), false, cx);
+    }
+
+    let scanning = shell.rrail_ui.skills_scanning;
+    let agent_label = if resolved.target.agent.is_empty() {
+        "agent".to_string()
+    } else {
+        resolved.target.agent.clone()
+    };
+    let is_shell = agent_label.eq_ignore_ascii_case("shell");
+    let snapshot = shell.rrail_ui.skills_snapshot.clone();
+    let plugin_count = snapshot.as_ref().map_or(0, |s| s.plugins.len());
+    let skill_count = snapshot.as_ref().map_or(0, |s| s.skills.len());
+    let scanned_at = snapshot
+        .as_ref()
+        .map(|s| s.scanned_at_label.clone())
+        .unwrap_or_default();
+
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let reload_fg = if scanning {
+        to_rgba(theme.text_tertiary)
+    } else {
+        to_rgba(theme.text_secondary)
+    };
+    let mut reload_btn = div()
+        .id("rrail-skills-reload")
+        .role(Role::Button)
+        .aria_label("Reload Plugins and Skills")
+        .flex_shrink_0()
+        .px(logical_px(6.0))
+        .py(logical_px(4.0))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .border_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .bg(to_rgba(theme.surface_surface))
+        .flex()
+        .items_center()
+        .gap(logical_px(4.0))
+        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+        .line_height(logical_px(14.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(reload_fg)
+        .child(
+            CreoIcon::new(CreoIconName::ArrowsClockwise)
+                .size(CreoIconSize::Xs)
+                .color(reload_fg),
+        )
+        .child(if scanning { "読込中…" } else { "Reload" });
+    if !scanning {
+        reload_btn = reload_btn
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(|shell, _ev, _win, cx| {
+                shell.reload_agent_skills(cx);
+            }));
+    }
+
+    let summary_text = if is_shell {
+        "AI Agent 非対象".to_string()
+    } else if scanning && snapshot.is_none() {
+        "スキャン中…".to_string()
+    } else if !scanned_at.is_empty() {
+        format!("Plugins {plugin_count} · Skills {skill_count} · {scanned_at}")
+    } else {
+        format!("Plugins {plugin_count} · Skills {skill_count}")
+    };
+
+    let header_bar = div()
+        .w_full()
+        .px(logical_px(tokens::SPACING_S))
+        .py(logical_px(tokens::SPACING_XS))
+        .border_b_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(logical_px(2.0))
+                .child(
+                    div().flex().items_center().gap(logical_px(4.0)).child(
+                        CreoPill::new(SharedString::from(format!(
+                            "#{} · {agent_label}",
+                            resolved.target.session_key
+                        )))
+                        .variant(if is_shell {
+                            CreoPillVariant::Neutral
+                        } else {
+                            CreoPillVariant::Brand
+                        })
+                        .size(CreoPillSize::S),
+                    ),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .child(SharedString::from(summary_text)),
+                ),
+        )
+        .child(reload_btn);
+
+    if is_shell {
+        return div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(header_bar)
+            .child(
+                div().p(logical_px(tokens::SPACING_M)).child(
+                    CreoSurface::new()
+                        .elevation(SurfaceElevation::Card)
+                        .padding(SurfacePadding::M)
+                        .child(
+                            div()
+                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                                .text_color(to_rgba(theme.text_secondary))
+                                .child("Shell セッションです（AI Agent セッションに切り替えると Plugins / Skills を表示します）"),
+                        ),
+                ),
+            )
+            .into_any_element();
+    }
+
+    let filter_entity = shell.rrail_ui.ensure_skills_filter(cx);
+    let query = filter_entity.read(cx).text().trim().to_string();
+    let view_filter = shell.rrail_ui.skills_view_filter;
+    let active_plugin_filter = shell.rrail_ui.skills_plugin_filter.clone();
+    let selected_skill_key = shell.rrail_ui.selected_skill_key.clone();
+    let transparent = to_rgba(theme.surface_surface).alpha(0.0);
+
+    let mut sub_strip = div()
+        .w_full()
+        .p(logical_px(2.0))
+        .rounded(logical_px(tokens::RADIUS_S))
+        .bg(to_rgba(theme.surface_surface))
+        .border_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(logical_px(2.0));
+    for vf in SkillsViewFilter::ALL {
+        let selected = vf == view_filter;
+        let (bg, fg, weight) = if selected {
+            (
+                to_rgba(theme.brand_primary_subtle),
+                readable_brand_text(&theme, theme.brand_primary_subtle),
+                gpui::FontWeight::SEMIBOLD,
+            )
+        } else {
+            (
+                transparent,
+                to_rgba(theme.text_secondary),
+                gpui::FontWeight::MEDIUM,
+            )
+        };
+        sub_strip = sub_strip.child(
+            div()
+                .id(vf.element_id())
+                .role(Role::Tab)
+                .aria_label(vf.label())
+                .cursor_pointer()
+                .flex_1()
+                .min_w_0()
+                .py(logical_px(3.0))
+                .px(logical_px(4.0))
+                .rounded(logical_px(tokens::RADIUS_XS))
+                .bg(bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .line_height(logical_px(14.0))
+                .font_weight(weight)
+                .text_color(fg)
+                .hover(move |s| if selected { s } else { s.bg(hover_bg) })
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    shell.rrail_ui.skills_view_filter = vf;
+                    cx.notify();
+                }))
+                .child(vf.label()),
+        );
+    }
+
+    let mut controls = div()
+        .w_full()
+        .px(logical_px(tokens::SPACING_S))
+        .py(logical_px(tokens::SPACING_XS))
+        .border_b_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(div().w_full().min_w_0().child(filter_entity))
+        .child(sub_strip);
+
+    if let Some(ref plug_filter) = active_plugin_filter {
+        controls = controls.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    CreoPill::new(SharedString::from(format!("plugin: {plug_filter}")))
+                        .variant(CreoPillVariant::Brand)
+                        .size(CreoPillSize::S),
+                )
+                .child(
+                    CreoButton::new("rrail-skills-clear-plugin-filter", "解除 ✕")
+                        .variant(CreoButtonVariant::Ghost)
+                        .size(CreoButtonSize::S)
+                        .on_click(cx.listener(|shell, _ev, _win, cx| {
+                            shell.rrail_ui.skills_plugin_filter = None;
+                            cx.notify();
+                        })),
+                ),
+        );
+    }
+
+    let mut items: Vec<AnyElement> = Vec::new();
+    let mut selected_skill: Option<DiscoveredSkill> = None;
+
+    if let Some(ref snap) = snapshot {
+        if let Some(ref sel_key) = selected_skill_key {
+            selected_skill = snap
+                .skills
+                .iter()
+                .find(|s| &s.selection_key() == sel_key)
+                .cloned();
+        }
+
+        let show_plugins = matches!(
+            view_filter,
+            SkillsViewFilter::All | SkillsViewFilter::Plugins
+        );
+        let show_skills = matches!(
+            view_filter,
+            SkillsViewFilter::All | SkillsViewFilter::Skills
+        );
+
+        if show_plugins {
+            let filtered_plugins = filter_plugins(&snap.plugins, &query);
+            if !filtered_plugins.is_empty() {
+                items.push(render_skills_section_heading(
+                    format!("Plugins ({})", filtered_plugins.len()),
+                    cx,
+                ));
+                for (idx, plugin) in filtered_plugins.into_iter().enumerate() {
+                    let is_filtered = active_plugin_filter.as_deref() == Some(plugin.name.as_str());
+                    items.push(render_plugin_card(plugin, idx, is_filtered, cx));
+                }
+            }
+        }
+
+        if show_skills {
+            let filtered_skills =
+                filter_skills(&snap.skills, &query, active_plugin_filter.as_deref());
+            if !filtered_skills.is_empty() {
+                items.push(render_skills_section_heading(
+                    format!("Skills ({})", filtered_skills.len()),
+                    cx,
+                ));
+                for (idx, skill) in filtered_skills.into_iter().enumerate() {
+                    let key = skill.selection_key();
+                    let is_selected = selected_skill_key.as_deref() == Some(key.as_str());
+                    items.push(render_skill_row(skill, idx, is_selected, cx));
+                }
+            }
+        }
+    }
+
+    let empty_text = if scanning && snapshot.is_none() {
+        "Plugins / Skills をスキャン中…"
+    } else if !query.is_empty() || active_plugin_filter.is_some() {
+        "条件に一致する Plugin / Skill はありません"
+    } else {
+        "検出された Plugin / Skill はありません"
+    };
+
+    let list = CreoScrollList::new("rrail-skills-list")
+        .gap(CreoListGap::Xs)
+        .padding(SurfacePadding::S)
+        .track_scroll(&shell.rrail_ui.skills_scroll)
+        .empty_text(empty_text)
+        .children(items);
+
+    let mut panel = div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(header_bar)
+        .child(controls)
+        .child(div().flex_1().min_h_0().flex().flex_col().child(list));
+
+    if let Some(skill) = selected_skill {
+        panel = panel.child(render_skill_preview_pane(
+            shell,
+            &skill,
+            resolved.is_gui_chat,
+            cx,
+        ));
+    }
+
+    panel.into_any_element()
+}
+
+fn render_skills_section_heading(title: String, cx: &Context<VpShell>) -> AnyElement {
+    let theme = cx.creo_theme();
+    div()
+        .w_full()
+        .pt(logical_px(4.0))
+        .pb(logical_px(2.0))
+        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(to_rgba(theme.text_tertiary))
+        .child(SharedString::from(title))
+        .into_any_element()
+}
+
+fn render_plugin_card(
+    plugin: &DiscoveredPlugin,
+    idx: usize,
+    is_filtered: bool,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = cx.creo_theme();
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let border_col = if is_filtered {
+        to_rgba(theme.brand_primary)
+    } else {
+        to_rgba(theme.surface_border_subtle)
+    };
+    let bg_col = if is_filtered {
+        to_rgba(theme.brand_primary_subtle)
+    } else {
+        to_rgba(theme.surface_surface)
+    };
+    let name_fg = if is_filtered {
+        readable_brand_text(&theme, theme.brand_primary_subtle)
+    } else {
+        to_rgba(theme.text_primary)
+    };
+    let plugin_name = plugin.name.clone();
+
+    let mut top_row = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(logical_px(4.0))
+        .child(
+            div()
+                .min_w_0()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(name_fg)
+                .child(SharedString::from(plugin.name.clone())),
+        );
+
+    if let Some(ref ver) = plugin.version {
+        let ver_label = if ver.starts_with('v') {
+            ver.clone()
+        } else {
+            format!("v{ver}")
+        };
+        top_row = top_row.child(
+            CreoPill::new(SharedString::from(ver_label))
+                .variant(CreoPillVariant::Neutral)
+                .size(CreoPillSize::S),
+        );
+    }
+
+    top_row = top_row.child(
+        CreoPill::new(SharedString::from(format!(
+            "{} skills",
+            plugin.skill_names.len()
+        )))
+        .variant(if is_filtered {
+            CreoPillVariant::Brand
+        } else {
+            CreoPillVariant::Info
+        })
+        .size(CreoPillSize::S),
+    );
+
+    let mut card = div()
+        .id(SharedString::from(format!("rrail-plugin-{idx}")))
+        .cursor_pointer()
+        .w_full()
+        .p(logical_px(tokens::SPACING_XS))
+        .rounded(logical_px(tokens::RADIUS_S))
+        .bg(bg_col)
+        .border_1()
+        .border_color(border_col)
+        .hover(move |s| if is_filtered { s } else { s.bg(hover_bg) })
+        .flex()
+        .flex_col()
+        .gap(logical_px(3.0))
+        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+            if shell.rrail_ui.skills_plugin_filter.as_deref() == Some(plugin_name.as_str()) {
+                shell.rrail_ui.skills_plugin_filter = None;
+            } else {
+                shell.rrail_ui.skills_plugin_filter = Some(plugin_name.clone());
+                if shell.rrail_ui.skills_view_filter == SkillsViewFilter::Plugins {
+                    shell.rrail_ui.skills_view_filter = SkillsViewFilter::All;
+                }
+            }
+            cx.notify();
+        }))
+        .child(top_row)
+        .child(
+            div()
+                .text_size(logical_px(10.0))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child(SharedString::from(plugin.source_label.clone())),
+        );
+
+    if let Some(ref desc) = plugin.description {
+        let summary = truncate_utf8_chars(desc, 110);
+        if !summary.is_empty() {
+            card = card.child(
+                div()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(theme.text_secondary))
+                    .child(SharedString::from(summary)),
+            );
+        }
+    }
+
+    card.into_any_element()
+}
+
+fn render_skill_row(
+    skill: &DiscoveredSkill,
+    idx: usize,
+    is_selected: bool,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = cx.creo_theme();
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let bg = if is_selected {
+        to_rgba(theme.brand_primary_subtle)
+    } else {
+        to_rgba(theme.surface_surface)
+    };
+    let border = if is_selected {
+        to_rgba(theme.brand_primary)
+    } else {
+        to_rgba(theme.surface_border_subtle)
+    };
+    let title_fg = if is_selected {
+        readable_brand_text(&theme, theme.brand_primary_subtle)
+    } else {
+        to_rgba(theme.text_primary)
+    };
+    let badge_label = short_scope_badge(skill);
+    let badge_variant = if skill.plugin.is_some() {
+        CreoPillVariant::Brand
+    } else if skill.scope_label == "live session" {
+        CreoPillVariant::Success
+    } else if skill.scope_label.starts_with("repo") {
+        CreoPillVariant::Info
+    } else {
+        CreoPillVariant::Neutral
+    };
+
+    let skill_clone = skill.clone();
+    let mut row = div()
+        .id(SharedString::from(format!("rrail-skill-{idx}")))
+        .cursor_pointer()
+        .w_full()
+        .p(logical_px(tokens::SPACING_XS))
+        .rounded(logical_px(tokens::RADIUS_S))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .hover(move |s| if is_selected { s } else { s.bg(hover_bg) })
+        .flex()
+        .flex_col()
+        .gap(logical_px(3.0))
+        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+            shell.select_agent_skill(&skill_clone, cx);
+        }))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(logical_px(4.0))
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(title_fg)
+                        .child(SharedString::from(skill.name.clone())),
+                )
+                .child(
+                    CreoPill::new(SharedString::from(badge_label))
+                        .variant(badge_variant)
+                        .size(CreoPillSize::S),
+                ),
+        );
+
+    if let Some(ref desc) = skill.description {
+        let summary = truncate_utf8_chars(desc, 100);
+        if !summary.is_empty() {
+            row = row.child(
+                div()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(theme.text_secondary))
+                    .child(SharedString::from(summary)),
+            );
+        }
+    }
+
+    row.into_any_element()
+}
+
+fn render_skill_preview_pane(
+    shell: &mut VpShell,
+    skill: &DiscoveredSkill,
+    is_gui_chat: bool,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = cx.creo_theme();
+    let slash_name = format!("/{}", skill.name);
+    let copy_slash = slash_name.clone();
+    let insert_name = skill.name.clone();
+    let copy_path = skill
+        .skill_md_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+
+    let header = div()
+        .w_full()
+        .px(logical_px(tokens::SPACING_S))
+        .py(logical_px(4.0))
+        .bg(to_rgba(theme.surface_bg_emphasis))
+        .border_t_1()
+        .border_b_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(to_rgba(theme.text_primary))
+                .child(SharedString::from(format!(
+                    "{slash_name} · {}",
+                    skill.scope_label
+                ))),
+        )
+        .child(
+            CreoButton::new("rrail-skill-preview-close", "✕")
+                .variant(CreoButtonVariant::Ghost)
+                .size(CreoButtonSize::S)
+                .on_click(cx.listener(|shell, _ev, _win, cx| {
+                    shell.rrail_ui.clear_skill_preview();
+                    cx.notify();
+                })),
+        );
+
+    let mut actions_row = div()
+        .w_full()
+        .px(logical_px(tokens::SPACING_S))
+        .py(logical_px(4.0))
+        .border_b_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(logical_px(4.0))
+        .child(
+            CreoButton::new("rrail-skill-copy-name", "Copy /name")
+                .variant(CreoButtonVariant::Secondary)
+                .size(CreoButtonSize::S)
+                .on_click(cx.listener(move |_shell, _ev, _win, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_slash.clone()));
+                })),
+        );
+
+    if is_gui_chat {
+        actions_row = actions_row.child(
+            CreoButton::new("rrail-skill-insert-chat", "Chat に入力")
+                .variant(CreoButtonVariant::Primary)
+                .size(CreoButtonSize::S)
+                .on_click(cx.listener(move |shell, _ev, window, cx| {
+                    shell.insert_skill_into_chat_composer(&insert_name, window, cx);
+                })),
+        );
+    }
+
+    if let Some(path_str) = copy_path {
+        actions_row = actions_row.child(
+            CreoButton::new("rrail-skill-copy-path", "Path")
+                .variant(CreoButtonVariant::Ghost)
+                .size(CreoButtonSize::S)
+                .on_click(cx.listener(move |_shell, _ev, _win, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(path_str.clone()));
+                })),
+        );
+    }
+
+    let sel_key = skill.selection_key();
+    let preview_body: AnyElement = if skill.skill_md_path.is_some() {
+        if shell.rrail_ui.skill_preview_loading {
+            div()
+                .p(logical_px(tokens::SPACING_S))
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child("SKILL.md を読み込み中…")
+                .into_any_element()
+        } else if let Some((ref key, ref res)) = shell.rrail_ui.skill_preview_content
+            && key == &sel_key
+        {
+            match res {
+                Ok(text) => {
+                    let cache_key = format!("rrail-skill-md:{sel_key}");
+                    let entity = shell.rrail_ui.text_cache.get_or_sync(
+                        &cache_key,
+                        text,
+                        tokens::TYPOGRAPHY_SIZE_XS,
+                        true,
+                        None,
+                        cx,
+                    );
+                    CreoScrollList::new("rrail-skill-preview-scroll")
+                        .gap(CreoListGap::Xs)
+                        .padding(SurfacePadding::S)
+                        .track_scroll(&shell.rrail_ui.skills_preview_scroll)
+                        .child(entity.into_any_element())
+                        .into_any_element()
+                }
+                Err(err) => div()
+                    .p(logical_px(tokens::SPACING_S))
+                    .child(
+                        CreoPill::new(SharedString::from(err.clone()))
+                            .variant(CreoPillVariant::Error)
+                            .size(CreoPillSize::S),
+                    )
+                    .into_any_element(),
+            }
+        } else {
+            div()
+                .p(logical_px(tokens::SPACING_S))
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child("SKILL.md を読み込み中…")
+                .into_any_element()
+        }
+    } else {
+        let info = skill
+            .description
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("セッションから報告されたコマンドです（ローカル SKILL.md なし）");
+        div()
+            .p(logical_px(tokens::SPACING_S))
+            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+            .text_color(to_rgba(theme.text_secondary))
+            .child(SharedString::from(info.to_string()))
+            .into_any_element()
+    };
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .bg(to_rgba(theme.surface_surface))
+        .child(header)
+        .child(actions_row)
+        .child(preview_body)
+        .into_any_element()
+}
+
 fn render_logs_tab(shell: &mut VpShell, cx: &mut Context<VpShell>) -> AnyElement {
     let theme = cx.creo_theme();
     let source = shell.rrail_ui.log_source.clone();
@@ -1043,8 +2084,151 @@ impl VpShell {
                     );
                 }
             }
-            RrailTab::Logs => {}
+            RrailTab::Skills | RrailTab::Logs => {}
         }
+    }
+
+    pub(crate) fn start_skills_scan(
+        &mut self,
+        target: SkillsScanTarget,
+        ctx: SkillDiscoveryContext,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !force && self.rrail_ui.skills_target.as_ref() == Some(&target) {
+            return;
+        }
+        let pane_changed = self
+            .rrail_ui
+            .skills_target
+            .as_ref()
+            .is_none_or(|prev| !prev.same_pane(&target));
+        self.rrail_ui.skills_scan_gen = self.rrail_ui.skills_scan_gen.wrapping_add(1);
+        let scan_gen = self.rrail_ui.skills_scan_gen;
+        self.rrail_ui.skills_target = Some(target);
+        self.rrail_ui.skills_scanning = true;
+        if pane_changed {
+            self.rrail_ui.skills_snapshot = None;
+            self.rrail_ui.skills_plugin_filter = None;
+            self.rrail_ui.clear_skill_preview();
+        }
+
+        let rt = self.runtime.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let join = rt.spawn_blocking(move || discover_agent_skills(&ctx));
+            match join.await {
+                Ok(snapshot) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        if !should_apply_scan_result(shell.rrail_ui.skills_scan_gen, scan_gen) {
+                            return;
+                        }
+                        shell.rrail_ui.skills_scanning = false;
+                        if let Some(ref pf) = shell.rrail_ui.skills_plugin_filter
+                            && !snapshot.plugins.iter().any(|p| &p.name == pf)
+                        {
+                            shell.rrail_ui.skills_plugin_filter = None;
+                        }
+                        if let Some(ref sel) = shell.rrail_ui.selected_skill_key
+                            && !snapshot.skills.iter().any(|s| &s.selection_key() == sel)
+                        {
+                            shell.rrail_ui.clear_skill_preview();
+                        }
+                        let selected_for_refresh = if force {
+                            shell.rrail_ui.selected_skill_key.as_ref().and_then(|sel| {
+                                snapshot
+                                    .skills
+                                    .iter()
+                                    .find(|s| &s.selection_key() == sel)
+                                    .cloned()
+                            })
+                        } else {
+                            None
+                        };
+                        shell.rrail_ui.skills_snapshot = Some(snapshot);
+                        if let Some(skill) = selected_for_refresh {
+                            shell.load_skill_preview(&skill, cx);
+                        }
+                        cx.notify();
+                    });
+                }
+                Err(_) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        if should_apply_scan_result(shell.rrail_ui.skills_scan_gen, scan_gen) {
+                            shell.rrail_ui.skills_scanning = false;
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn reload_agent_skills(&mut self, cx: &mut Context<Self>) {
+        let Some(resolved) = resolve_active_skills_pane(self) else {
+            return;
+        };
+        self.start_skills_scan(resolved.target, resolved.ctx, true, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn select_agent_skill(&mut self, skill: &DiscoveredSkill, cx: &mut Context<Self>) {
+        let key = skill.selection_key();
+        if self.rrail_ui.selected_skill_key.as_deref() == Some(key.as_str()) {
+            self.rrail_ui.clear_skill_preview();
+            cx.notify();
+            return;
+        }
+        self.rrail_ui.selected_skill_key = Some(key);
+        self.load_skill_preview(skill, cx);
+        cx.notify();
+    }
+
+    fn load_skill_preview(&mut self, skill: &DiscoveredSkill, cx: &mut Context<Self>) {
+        self.rrail_ui.skill_preview_gen = self.rrail_ui.skill_preview_gen.wrapping_add(1);
+        let preview_gen = self.rrail_ui.skill_preview_gen;
+        let key = skill.selection_key();
+        let Some(path) = skill.skill_md_path.clone() else {
+            self.rrail_ui.skill_preview_loading = false;
+            self.rrail_ui.skill_preview_content = None;
+            return;
+        };
+        self.rrail_ui.skill_preview_loading = true;
+        self.rrail_ui.skill_preview_content = None;
+
+        let rt = self.runtime.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let join = rt.spawn_blocking(move || read_skill_preview_file(&path));
+            let result = match join.await {
+                Ok(res) => res,
+                Err(err) => Err(format!("読み込みタスクが中断されました: {err}")),
+            };
+            let _ = this.update(cx, |shell, cx| {
+                if !should_apply_scan_result(shell.rrail_ui.skill_preview_gen, preview_gen) {
+                    return;
+                }
+                shell.rrail_ui.skill_preview_loading = false;
+                shell.rrail_ui.skill_preview_content = Some((key, result));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn insert_skill_into_chat_composer(
+        &mut self,
+        skill_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing = self.chat_input.read(cx).text().to_string();
+        let next = build_composer_skill_insertion(&existing, skill_name);
+        self.chat_input.update(cx, |textarea, cx| {
+            textarea.set_text(next, window, cx);
+        });
+        let focus_handle = self.chat_input.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
+        cx.notify();
     }
 
     fn persist_rrail_layout(&mut self) {
@@ -1110,5 +2294,139 @@ mod tests {
         assert_eq!(pinned.map(|p| p.number), Some(101));
         assert_eq!(rest.len(), 1);
         assert_eq!(rest[0].number, 100);
+    }
+
+    #[test]
+    fn rrail_tab_roundtrip_and_compact_labels() {
+        assert_eq!(RrailTab::ALL.len(), 4);
+        let labels: Vec<&str> = RrailTab::ALL.iter().map(|t| t.label()).collect();
+        assert_eq!(labels, vec!["PRs", "Code", "Skills", "Logs"]);
+        for tab in RrailTab::ALL {
+            assert_eq!(RrailTab::from_index(tab.index()), tab);
+        }
+    }
+
+    #[test]
+    fn compute_live_fingerprint_is_order_independent_and_change_sensitive() {
+        let cmds_a = vec!["/compact".to_string(), "/codeflow".to_string()];
+        let cmds_b = vec!["/codeflow".to_string(), "/compact".to_string()];
+        let docs_a = HashMap::from([
+            ("a".to_string(), "doc a".to_string()),
+            ("b".to_string(), "doc b".to_string()),
+        ]);
+        let docs_b = HashMap::from([
+            ("b".to_string(), "doc b".to_string()),
+            ("a".to_string(), "doc a".to_string()),
+        ]);
+        assert_eq!(
+            compute_live_fingerprint(&cmds_a, &docs_a),
+            compute_live_fingerprint(&cmds_b, &docs_b)
+        );
+        let cmds_c = vec!["/compact".to_string(), "/spark".to_string()];
+        assert_ne!(
+            compute_live_fingerprint(&cmds_a, &docs_a),
+            compute_live_fingerprint(&cmds_c, &docs_a)
+        );
+    }
+
+    #[test]
+    fn short_scope_badge_formats_plugin_and_scopes_compactly() {
+        let mk = |plugin: Option<&str>, scope: &str| DiscoveredSkill {
+            name: "x".into(),
+            plugin: plugin.map(str::to_string),
+            scope_label: scope.into(),
+            description: None,
+            skill_md_path: None,
+        };
+        assert_eq!(
+            short_scope_badge(&mk(Some("chronista-style"), "plugin:chronista-style")),
+            "chronista-style"
+        );
+        assert_eq!(short_scope_badge(&mk(None, "repo (.claude)")), "repo");
+        assert_eq!(short_scope_badge(&mk(None, "shared (.agents)")), "shared");
+        assert_eq!(short_scope_badge(&mk(None, "builtin")), "builtin");
+        assert_eq!(short_scope_badge(&mk(None, "live session")), "live");
+    }
+
+    #[test]
+    fn slim_skill_badge_and_pane_identity_prevent_stale_session_or_shell_counts() {
+        let claude_s1 = SkillsScanTarget {
+            lane_addr: "vp/lane/a".into(),
+            session_key: 1,
+            agent: "claude".into(),
+            cwd: Some(PathBuf::from("/tmp/repo")),
+            live_fingerprint: 10,
+        };
+        let claude_s1_live_updated = SkillsScanTarget {
+            live_fingerprint: 20,
+            ..claude_s1.clone()
+        };
+        let shell_s2 = SkillsScanTarget {
+            session_key: 2,
+            agent: "shell".into(),
+            ..claude_s1.clone()
+        };
+        let codex_s2 = SkillsScanTarget {
+            session_key: 2,
+            agent: "codex".into(),
+            ..claude_s1.clone()
+        };
+        assert!(claude_s1.same_pane(&claude_s1_live_updated));
+        assert!(!claude_s1.same_pane(&shell_s2));
+        assert!(!claude_s1.same_pane(&codex_s2));
+
+        let snap = AgentSkillsSnapshot {
+            agent: "claude".into(),
+            is_shell: false,
+            plugins: Vec::new(),
+            skills: vec![DiscoveredSkill {
+                name: "codeflow".into(),
+                plugin: None,
+                scope_label: "user".into(),
+                description: None,
+                skill_md_path: None,
+            }],
+            scanned_at_label: "14:00:00".into(),
+        };
+
+        assert_eq!(
+            active_slim_skill_badge_count(Some(&claude_s1), Some(&claude_s1), Some(&snap)),
+            1
+        );
+        assert_eq!(
+            active_slim_skill_badge_count(
+                Some(&claude_s1_live_updated),
+                Some(&claude_s1),
+                Some(&snap)
+            ),
+            1
+        );
+        // Switching to shell or another session on the same lane must NOT leak claude's badge count
+        assert_eq!(
+            active_slim_skill_badge_count(Some(&shell_s2), Some(&claude_s1), Some(&snap)),
+            0
+        );
+        assert_eq!(
+            active_slim_skill_badge_count(Some(&codex_s2), Some(&claude_s1), Some(&snap)),
+            0
+        );
+        assert_eq!(
+            active_slim_skill_badge_count(None, Some(&claude_s1), Some(&snap)),
+            0
+        );
+    }
+
+    #[test]
+    fn clear_skill_preview_bumps_generation_to_invalidate_inflight_reads() {
+        let mut state = RrailUiState::new(true);
+        state.selected_skill_key = Some("user||codeflow".into());
+        state.skill_preview_loading = true;
+        state.skill_preview_gen = 3;
+
+        state.clear_skill_preview();
+        assert_eq!(state.selected_skill_key, None);
+        assert!(!state.skill_preview_loading);
+        assert!(state.skill_preview_content.is_none());
+        assert!(!should_apply_scan_result(state.skill_preview_gen, 3));
     }
 }

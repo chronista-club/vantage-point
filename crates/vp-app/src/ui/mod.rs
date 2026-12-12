@@ -1,6 +1,7 @@
 //! Native GPUI root shell (`VpShell`) and modular Wave 2-ready panel views.
 
 pub mod actions_panel;
+pub mod agent_skills;
 pub mod board_pane;
 pub mod devices_panel;
 pub mod editor_host;
