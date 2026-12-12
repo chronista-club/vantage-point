@@ -93,6 +93,9 @@ pub(crate) struct LanesSpatialState {
     pub(crate) pending_focus_scroll: bool,
     /// スムーズスクロールの世代。新しい要求が来たら古いアニメーションタスクを止める。
     pub(crate) scroll_anim_gen: u64,
+    /// 前のフレームでアクティブ Repo が `current_entries` の何番目にいたか。
+    /// daemon から上側に Repo が届いて押し下げられたら、同じ Repo のままでも追従スクロールする。
+    pub(crate) last_focus_entry_index: Option<usize>,
     pub(crate) collapsed_focus_trees: HashSet<String>,
     pub(crate) paused_drawer_open: bool,
     pub(crate) paused_drawer_gen: u64,
@@ -116,6 +119,7 @@ impl LanesSpatialState {
             focus_spotlight_gen: 0,
             pending_focus_scroll: false,
             scroll_anim_gen: 0,
+            last_focus_entry_index: None,
             collapsed_focus_trees: HashSet::new(),
             paused_drawer_open: false,
             paused_drawer_gen: 0,
@@ -292,6 +296,16 @@ impl LanesSpatialState {
             }
         }
         false
+    }
+
+    /// アクティブ Repo の位置（`current_entries` の何番目か）を記録し、初めて現れたとき・
+    /// 位置が変わったとき（上側に Repo が増えて押し下げられた等）にスクロール要求を立てる。
+    /// 展開アニメーション（`focus_spotlight_gen`）は Repo が変わったときだけで、ここでは進めない。
+    pub(crate) fn sync_focus_entry_index(&mut self, current: Option<usize>) {
+        if current.is_some() && current != self.last_focus_entry_index {
+            self.pending_focus_scroll = true;
+        }
+        self.last_focus_entry_index = current;
     }
 
     /// 残っているスクロール要求を取り出す（1 回の Repo 切替につき 1 回だけ `true`）。
@@ -548,6 +562,31 @@ pub(crate) fn partition_repos_and_lanes(
     LanesPartition {
         current_entries,
         paused_repos,
+    }
+}
+
+/// 非選択のフラット行の見出し（図 = `primary`、地 = `secondary`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FlatRowLabels {
+    pub(crate) primary: String,
+    pub(crate) secondary: String,
+}
+
+/// フラット行の見出しを決める。root（`lead`）行はプロジェクト名を主役にし、`lead` は地トーンで
+/// 横に添える（どの Repo の行も `lead` から始まって見分けがつかない、を避ける）。
+/// sub-lane 行は sub-lane 名が主役で、プロジェクト名を地に添える。
+#[must_use]
+pub(crate) fn flat_row_labels(repo_name: &str, lane: &LaneInfo) -> FlatRowLabels {
+    if is_sub_lane(lane) {
+        FlatRowLabels {
+            primary: lane.address.name.clone(),
+            secondary: repo_name.to_string(),
+        }
+    } else {
+        FlatRowLabels {
+            primary: repo_name.to_string(),
+            secondary: lane.address.name.clone(),
+        }
     }
 }
 
@@ -3750,6 +3789,7 @@ fn render_flat_current_row(
     let click_repo = repo_path.clone();
     let click_addr = addr.clone();
 
+    let labels = flat_row_labels(&repo.name, lane);
     let flat_dot_state = if row.is_resuming {
         PresenceState::Reconnecting
     } else {
@@ -3778,7 +3818,7 @@ fn render_flat_current_row(
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(to_rgba(theme.text_primary))
                 .truncate()
-                .child(SharedString::from(lane.address.name.clone())),
+                .child(SharedString::from(labels.primary)),
         )
         .child(
             div()
@@ -3789,7 +3829,7 @@ fn render_flat_current_row(
                 .font_weight(gpui::FontWeight::NORMAL)
                 .text_color(to_rgba(theme.text_tertiary))
                 .truncate()
-                .child(SharedString::from(repo.name.clone())),
+                .child(SharedString::from(labels.secondary)),
         );
 
     if needs_you || working {
@@ -4262,6 +4302,7 @@ pub(crate) fn render_lanes_panel(
         let partition = partition_repos_and_lanes(&shell.ui.sidebar_state, &spatial);
         let focus_path = partition.focus().map(|f| f.repo.path.as_str());
         spatial.sync_focus_spotlight(focus_path);
+        spatial.sync_focus_entry_index(partition.focus_entry_index());
         let focus_scroll_requested = spatial.take_focus_scroll_request();
         let focus_tree_expanded =
             focus_path.is_none_or(|path| !spatial.collapsed_focus_trees.contains(path));
@@ -5495,6 +5536,55 @@ mod tests {
             Some("lead")
         );
         assert!(focus.sub_lanes.is_empty());
+    }
+
+    #[test]
+    fn flat_row_labels_lead_with_repo_name_for_root_and_lane_name_for_sub() {
+        // root（lead）行: 一次認知はプロジェクト名。lead は地トーンで横に添えるだけ
+        let root = flat_row_labels("creo-memories", &test_lane("creo-memories", "lead"));
+        assert_eq!(root.primary, "creo-memories");
+        assert_eq!(root.secondary, "lead");
+
+        // sub-lane 行: 主役は sub-lane 名、地にプロジェクト名
+        let sub = test_lane("ladyland", "starter-set-transport");
+        assert!(is_sub_lane(&sub));
+        let labels = flat_row_labels("ladyland", &sub);
+        assert_eq!(labels.primary, "starter-set-transport");
+        assert_eq!(labels.secondary, "ladyland");
+    }
+
+    #[test]
+    fn focus_scroll_request_fires_on_first_focus_and_when_focus_entry_is_pushed_down() {
+        let mut spatial = LanesSpatialState::new();
+        // ① 初回にアクティブ Repo が確定したとき
+        spatial.sync_focus_spotlight(Some("/repos/vp"));
+        spatial.sync_focus_entry_index(Some(0));
+        assert!(spatial.take_focus_scroll_request());
+        assert_eq!(spatial.focus_spotlight_gen, 0);
+
+        // 同じ位置のまま（ユーザーが手で動かしているだけ）なら邪魔しない
+        spatial.sync_focus_spotlight(Some("/repos/vp"));
+        spatial.sync_focus_entry_index(Some(0));
+        assert!(!spatial.take_focus_scroll_request());
+
+        // ③ 同じ Repo のまま、上側に Repo が届いて 0 → 5 に押し下げられたとき
+        spatial.sync_focus_spotlight(Some("/repos/vp"));
+        spatial.sync_focus_entry_index(Some(5));
+        assert!(spatial.take_focus_scroll_request());
+        // 展開アニメーションは再発火させない
+        assert_eq!(spatial.focus_spotlight_gen, 0);
+
+        // ② Repo が変わったとき（gen も進む）
+        spatial.sync_focus_spotlight(Some("/repos/other"));
+        spatial.sync_focus_entry_index(Some(5));
+        assert!(spatial.take_focus_scroll_request());
+        assert_eq!(spatial.focus_spotlight_gen, 1);
+
+        // アクティブ Repo が無くなったら位置も忘れ、次に現れたらまた追従する
+        spatial.sync_focus_entry_index(None);
+        assert!(!spatial.take_focus_scroll_request());
+        spatial.sync_focus_entry_index(Some(2));
+        assert!(spatial.take_focus_scroll_request());
     }
 
     #[test]
