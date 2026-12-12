@@ -14,5 +14,6 @@ pub mod process_client;
 pub mod repos;
 pub mod restart_all;
 pub mod sync;
+pub mod tidy;
 pub mod update;
 pub mod wire;

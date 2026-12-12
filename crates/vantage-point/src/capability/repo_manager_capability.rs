@@ -1028,8 +1028,6 @@ impl RepoManagerCapability {
         daemon: Arc<RwLock<Self>>,
         shutdown_token: tokio_util::sync::CancellationToken,
     ) {
-        use notify::EventKind;
-
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<notify::Event>();
         let mut watcher =
             match notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| {
@@ -1053,7 +1051,7 @@ impl RepoManagerCapability {
             }
         }
         tracing::info!(
-            "lane watcher 起動 (初期 {} repo arm 済、 mode=NonRecursive、 trigger=Create/Remove → lane_create/lane_delete)",
+            "lane watcher 起動 (初期 {} repo arm 済、 mode=NonRecursive、 trigger=Remove → lane_delete)",
             watched.len()
         );
 
@@ -1093,14 +1091,11 @@ impl RepoManagerCapability {
                 }
                 event_opt = rx.recv() => {
                     let Some(event) = event_opt else { break };
-                    match event.kind {
-                        EventKind::Remove(_) => {
+                    match lane_watch_action(&event.kind) {
+                        Some(LaneWatchAction::Delete) => {
                             Self::handle_lane_remove_event(&daemon, &path_map, &event).await;
                         }
-                        EventKind::Create(_) => {
-                            Self::handle_lane_create_event(&daemon, &path_map, &event).await;
-                        }
-                        _ => {}
+                        None => {}
                     }
                 }
             }
@@ -1224,78 +1219,20 @@ impl RepoManagerCapability {
             }
         }
     }
+}
 
-    async fn handle_lane_create_event(
-        daemon: &Arc<RwLock<Self>>,
-        path_map: &std::collections::HashMap<std::path::PathBuf, (String, String)>,
-        event: &notify::Event,
-    ) {
-        for path in &event.paths {
-            if !path.is_dir() {
-                continue;
-            }
-            let Some((repo_name, repo_path, sub_name)) = resolve_lane_event(path, path_map) else {
-                continue;
-            };
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaneWatchAction {
+    Delete,
+}
 
-            let port = {
-                let daemon_read = daemon.read().await;
-                let procs = daemon_read.running_repos.read().await;
-                let key = normalize_path_key(std::path::Path::new(&repo_path));
-                procs.get(&key).map(|p| p.port)
-            };
-            let Some(port) = port else {
-                tracing::debug!(
-                    "lane watcher: repo not running for repo={} (skip create) sub={}",
-                    repo_name,
-                    sub_name
-                );
-                continue;
-            };
-
-            let payload = serde_json::json!({
-                "name": sub_name,
-                "cwd": path.to_string_lossy(),
-            });
-            tracing::info!(
-                "lane watcher: dir created → lane_create 発火 (repo={}, sub={}, repo_port={})",
-                repo_name,
-                sub_name,
-                port
-            );
-            match crate::commands::process_client::daemon_repo_request(
-                crate::cli::daemon_port(),
-                &repo_path,
-                "lane_create",
-                payload,
-            )
-            .await
-            {
-                Ok(_) => {
-                    tracing::info!(
-                        "lane watcher: lane_create 成功 (repo={}, sub={})",
-                        repo_name,
-                        sub_name
-                    );
-                }
-                // sidebar `+` や bootstrap で作成済なら server は "already exists" の Err を返すので黙って流す。
-                Err(e) if e.to_string().contains("already exists") => {
-                    tracing::debug!(
-                        "lane watcher: lane_create 競合 (= 既に Lane あり、 silent OK) repo={} sub={}",
-                        repo_name,
-                        sub_name
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "lane watcher: lane_create 失敗 (repo={}, sub={}): {}",
-                        repo_name,
-                        sub_name,
-                        e
-                    );
-                }
-            }
-        }
+// dir の作成には反応しない。`.vp/lanes/` に置いた素の worktree（`vp lane new` / `git worktree add`）は
+// engine を持たない軽量 worktree のまま市民でいられる（2B）。engine 付きの lane は
+// `lane_create`（GUI の + / `vp flow handoff` / MCP）が daemon で直接作る。
+fn lane_watch_action(kind: &notify::EventKind) -> Option<LaneWatchAction> {
+    match kind {
+        notify::EventKind::Remove(_) => Some(LaneWatchAction::Delete),
+        _ => None,
     }
 }
 
@@ -1439,6 +1376,27 @@ mod tests {
             spawn_cap(),
             "spawn_semaphore は spawn_cap() 本の permit を持つ"
         );
+    }
+
+    #[test]
+    fn lane_watcher_follows_removal_but_never_adopts_new_dirs() {
+        use notify::EventKind;
+        use notify::event::{CreateKind, RemoveKind};
+        assert_eq!(
+            lane_watch_action(&EventKind::Remove(RemoveKind::Folder)),
+            Some(LaneWatchAction::Delete),
+            "worktree が消えたら lane を畳む"
+        );
+        for kind in [
+            EventKind::Create(CreateKind::Folder),
+            EventKind::Create(CreateKind::Any),
+        ] {
+            assert_eq!(
+                lane_watch_action(&kind),
+                None,
+                "`.vp/lanes/` に dir が増えても engine を起こさない（軽量 worktree の市民権, 2B）: {kind:?}"
+            );
+        }
     }
 
     fn make_path_map(

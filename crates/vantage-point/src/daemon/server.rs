@@ -1485,6 +1485,7 @@ pub async fn start_daemon_server(state: Arc<DaemonState>, port: u16) {
     // quic.start() は永久 block するため watchdog は別 task で並走させる。
     tokio::spawn(quic_liveness_watchdog(port));
     tokio::spawn(crate::conversation::vpcode_catalog::refresh_loop());
+    tokio::spawn(crate::daemon::scratch_gc::run_loop());
     if let Err(e) = quic.start().await {
         tracing::error!("Daemon Unison サーバーエラー: {}", e);
     }

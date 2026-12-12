@@ -133,6 +133,10 @@ git config branch-step.test 'env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -
 
 lane の作成は `vp lane new <name>` を使う。branch 命名・base 解決・worktree 配置・並列作成時の一意性担保を VP が行う（`<name>` は slug。branch は `wip/<slug>` — VP 本体側の対応は別 PR、それまでは下の raw-git 手順で `wip/` を切る）。
 
+`vp lane new` と raw-git で作った worktree は **engine を持たない軽量 worktree** になる。daemon は起動時にも稼働中にも
+engine を起こさない（engine を起こすのは GUI の `+` / `vp flow handoff` / MCP など、daemon が自分で作った lane だけ）。
+軽量 worktree も lane の一覧と `vp lane cleanup` / `vp tidy` の対象になる（[design 96](docs/design/96-repo-tidy.md) §4）。
+
 ### raw-git fallback（`vp` CLI が使えない agent 向け）
 
 `vp` が無い環境で lane 相当を作る場合は以下の規約に従う:
@@ -210,9 +214,8 @@ VP の lead 以外の session（他の repo の lead、VP の外で動く Claude
 
 - PR を出したら VP の lead（`agent@vantage-point`）に wire で知らせる（`vp wire send`）。段は上の表で決め、
   C は lead のレビューの後に mako が可否を決める
-- `.vp/lanes/` の下に worktree を作ると、VP の daemon がそれを lane として拾い、engine を立ち上げる
-  （上の raw-git fallback の配置）。作ったら VP の lead に wire で一言。lane にしない作業用の worktree は
-  `.vp/lanes/` の外に置く
+- 作業用の worktree は `.vp/lanes/<slug>` に置く（上の raw-git fallback の配置）。daemon はそれを lane の一覧に
+  載せるが、engine は起こさない（軽量 worktree）。作ったら VP の lead に wire で一言
 - 経緯: 2026-11-23、VP の外の session が `.vp/lanes/` に worktree を直接作り、PR #1282 を出して、作成の
   36 秒後（06:12:26 → 06:13:02 UTC。CI が走り始める前で、CI は merge の後に走って緑）に自分で merge した。中身に問題は無かったが、
   VP の lead も mako も把握していなかった
@@ -310,6 +313,7 @@ artifact の掃除は `VP_GC_DRY=1 mise run dev:gc` で対象を見てから `mi
 | `vp repos add\|remove\|rename\|enable\|disable\|reorder\|list` | 登録 repo 管理 |
 | `vp repos start\|stop` | 単一 repo の起動・停止 |
 | `vp sync` | repo 登録の同期 |
+| `vp tidy [--repo] [--apply] [--json]` | 登録 repo 横断の整理整頓（既定は読むだけ。[design 96](docs/design/96-repo-tidy.md)） |
 | `vp daemon start\|stop\|status\|restart` | daemon 管理（全 repo に影響） |
 | `vp daemon install\|uninstall` | daemon の常駐設定 |
 | `vp app start\|stop` | GUI 起動・停止 |
@@ -345,6 +349,10 @@ Luau は `vp midi scripts list|eject|check`、nanoKONTROL2 は `vp midi nanokont
 | config | `XDG_CONFIG_HOME` | `~/.config/vp/` |
 | data | `XDG_DATA_HOME` | `~/.local/share/vp/` |
 | state | `XDG_STATE_HOME` | `~/.local/state/vp/` |
+
+一時出力（スクショ・検証ログ・一時メモ）は repo の中、特に `.vp/` に置かない。VP の既定は
+`<state>/scratch/`（`vp shot` は `scratch/shots/`）で、7 日より古いものは daemon が回収する。
+`.vp/` に置いてよいのは `lanes/` と `sub-files.kdl` だけ。
 
 設定の所有（[design 59](docs/design/59-settings-page.md)）:
 
