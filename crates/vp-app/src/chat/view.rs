@@ -1075,6 +1075,34 @@ fn render_status_and_engine_bar(
                 .size(CreoPillSize::S),
         );
 
+    if let Some(reg) = crate::ui::workspace::find_lane_sessions(&shell.ui.sidebar_state, lane) {
+        if crate::ui::workspace::can_promote_session_to_lead(reg, session_key) {
+            let promote_lane = lane.to_string();
+            let promote_label = crate::ui::workspace::promote_lead_button_label(
+                shell.ui.settings.show_shortcut_hints_enabled(),
+                cfg!(target_os = "macos"),
+            );
+            right_row = right_row.child(
+                div().flex_shrink_0().whitespace_nowrap().child(
+                    CreoButton::new("chat-promote-lead-btn", SharedString::from(promote_label))
+                        .variant(CreoButtonVariant::Secondary)
+                        .size(CreoButtonSize::S)
+                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                            shell.promote_session_to_lead(promote_lane.clone(), session_key, cx);
+                        })),
+                ),
+            );
+        } else if crate::ui::workspace::should_show_lead_badge(reg, session_key) {
+            right_row = right_row.child(
+                div().flex_shrink_0().whitespace_nowrap().child(
+                    CreoPill::new("★ Lead")
+                        .variant(CreoPillVariant::Brand)
+                        .size(CreoPillSize::S),
+                ),
+            );
+        }
+    }
+
     if has_engine_controls {
         let toggle_lane = lane.to_string();
         let codex_needs_perm_options = chat

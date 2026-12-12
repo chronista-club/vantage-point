@@ -202,6 +202,13 @@ pub enum AppEvent {
     ConsoleSwitchRoot {
         lane: String,
         session: u64,
+        prev_root: Option<u32>,
+    },
+    ConsoleSwitchRootFailed {
+        lane: String,
+        attempted_session: u64,
+        prev_root: Option<u32>,
+        error: String,
     },
     ConversationSetSettings {
         lane: String,
