@@ -110,16 +110,17 @@ pub fn collect_switcher_candidates(
 
             for lane in ordered_lanes {
                 let addr = lane.address.key();
-                let is_sub = is_sub_lane(lane);
-                let repo_display = if repo.name.is_empty() {
-                    lane.address.repo.clone()
+                let repo_trimmed = repo.name.trim();
+                let repo_display = if repo_trimmed.is_empty() {
+                    lane.address.repo.trim().to_string()
                 } else {
-                    repo.name.clone()
+                    repo_trimmed.to_string()
                 };
-                let title = if is_sub {
-                    format!("{repo_display} / {}", lane.address.name)
+                let lane_trimmed = lane.address.name.trim();
+                let lane_display = if lane_trimmed.is_empty() {
+                    vp_paths::ROOT_LANE_NAME.to_string()
                 } else {
-                    repo_display.clone()
+                    lane_trimmed.to_string()
                 };
                 let pin_number = pin_number_of_target(pins, &repo.path, &addr);
                 let pin_color_hex = pin_number.and_then(|n| pins.colors.get(n - 1).cloned());
@@ -133,10 +134,10 @@ pub fn collect_switcher_candidates(
                         path: repo.path.clone(),
                         address: addr.clone(),
                     }),
-                    title,
+                    title: lane_display.clone(),
                     repo_name: repo_display,
                     repo_path: repo.path.clone(),
-                    lane_name: Some(lane.address.name.clone()),
+                    lane_name: Some(lane_display),
                     address: Some(addr),
                     branch: lane_branch_trimmed(lane),
                     now_summary: lane_now_text(state, lane),
@@ -274,8 +275,13 @@ fn score_candidate_token(cand: &SwitcherCandidate, token_lower: &str) -> Option<
     consider(&cand.repo_name, 6);
     if let Some(lane) = cand.lane_name.as_deref() {
         consider(lane, 6);
+        let repo_lane_compact = format!("{}/{}", cand.repo_name, lane);
+        consider(&repo_lane_compact, 5);
+        let repo_lane_spaced = format!("{} / {}", cand.repo_name, lane);
+        consider(&repo_lane_spaced, 5);
+    } else {
+        consider(&cand.title, 5);
     }
-    consider(&cand.title, 5);
     if let Some(addr) = cand.address.as_deref() {
         consider(addr, 4);
     }
@@ -609,16 +615,22 @@ pub(crate) fn render_lane_switcher_overlay(
 
             row = row.child(leading);
 
-            // Middle: Title + branch pill + truncated now summary
+            // Middle: Figure (lane name) + Ground (repo name) + Active/branch pills + truncated now summary
             let mut top_line = div()
                 .w_full()
                 .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .items_center()
-                .gap(logical_px(tokens::SPACING_XS))
-                .child(
+                .gap(logical_px(tokens::SPACING_XS));
+
+            if !cand.is_stopped_repo
+                && let Some(lane_name) = cand.lane_name
+            {
+                top_line = top_line.child(
                     div()
                         .min_w_0()
+                        .flex_shrink(0.01)
                         .truncate()
                         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
                         .font_weight(if is_selected || cand.is_active {
@@ -626,27 +638,54 @@ pub(crate) fn render_lane_switcher_overlay(
                         } else {
                             gpui::FontWeight::MEDIUM
                         })
-                        .text_color(to_rgba(if cand.is_stopped_repo {
-                            theme.text_secondary
-                        } else {
-                            theme.text_primary
-                        }))
+                        .text_color(to_rgba(theme.text_primary))
+                        .child(SharedString::from(lane_name)),
+                );
+                if !cand.repo_name.is_empty() {
+                    top_line = top_line.child(
+                        div()
+                            .min_w_0()
+                            .flex_shrink(1.0)
+                            .truncate()
+                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                            .font_weight(gpui::FontWeight::NORMAL)
+                            .text_color(to_rgba(theme.text_tertiary))
+                            .child(SharedString::from(cand.repo_name)),
+                    );
+                }
+            } else {
+                top_line = top_line.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                        .font_weight(gpui::FontWeight::NORMAL)
+                        .text_color(to_rgba(theme.text_tertiary))
                         .child(SharedString::from(cand.title)),
                 );
+            }
 
             if cand.is_active {
                 top_line = top_line.child(
-                    CreoPill::new("Active")
-                        .variant(CreoPillVariant::Brand)
-                        .size(CreoPillSize::S),
+                    div().flex_shrink_0().child(
+                        CreoPill::new("Active")
+                            .variant(CreoPillVariant::Brand)
+                            .size(CreoPillSize::S),
+                    ),
                 );
             }
 
             if let Some(branch) = cand.branch {
                 top_line = top_line.child(
-                    CreoPill::new(SharedString::from(format!("⎇ {branch}")))
-                        .variant(CreoPillVariant::Neutral)
-                        .size(CreoPillSize::S),
+                    div()
+                        .flex_shrink_0()
+                        .max_w(logical_px(180.0))
+                        .overflow_hidden()
+                        .child(
+                            CreoPill::new(SharedString::from(format!("⎇ {branch}")))
+                                .variant(CreoPillVariant::Neutral)
+                                .size(CreoPillSize::S),
+                        ),
                 );
             }
 
@@ -936,17 +975,27 @@ mod tests {
         let pins = sample_pins();
         let cands = collect_switcher_candidates(&state, &HashMap::new(), &pins);
 
+        // Running lanes expose Figure = lane name in `title` and `lane_name`, Ground = `repo_name`;
+        // stopped repos keep `"▶ <repo>"` with `lane_name == None`.
         let titles: Vec<&str> = cands.iter().map(|c| c.title.as_str()).collect();
         assert_eq!(
             titles,
             vec![
-                "creo-ui",
-                "vantage-point",
-                "vantage-point / gpui-switcher",
+                "lead",
+                "lead",
+                "gpui-switcher",
                 "▶ stopped-lab",
                 "▶ booting-app",
             ]
         );
+        assert_eq!(cands[0].lane_name.as_deref(), Some("lead"));
+        assert_eq!(cands[0].repo_name, "creo-ui");
+        assert_eq!(cands[1].lane_name.as_deref(), Some("lead"));
+        assert_eq!(cands[1].repo_name, "vantage-point");
+        assert_eq!(cands[2].lane_name.as_deref(), Some("gpui-switcher"));
+        assert_eq!(cands[2].repo_name, "vantage-point");
+        assert_eq!(cands[3].lane_name, None);
+        assert_eq!(cands[4].lane_name, None);
 
         // Pin metadata & active/status flags
         assert_eq!(cands[0].pin_number, Some(3));
@@ -991,12 +1040,18 @@ mod tests {
         let pins = sample_pins();
         let all = collect_switcher_candidates(&state, &HashMap::new(), &pins);
 
+        let by_hash1 = filter_switcher_candidates(all.clone(), "#1");
+        assert_eq!(by_hash1.len(), 1);
+        assert_eq!(by_hash1[0].lane_name.as_deref(), Some("lead"));
+        assert_eq!(by_hash1[0].repo_name, "vantage-point");
+
         let by_hash = filter_switcher_candidates(all.clone(), "#2");
         assert_eq!(by_hash.len(), 1);
-        assert_eq!(by_hash[0].title, "vantage-point / gpui-switcher");
+        assert_eq!(by_hash[0].lane_name.as_deref(), Some("gpui-switcher"));
+        assert_eq!(by_hash[0].repo_name, "vantage-point");
 
         let by_digit = filter_switcher_candidates(all.clone(), "2");
-        assert_eq!(by_digit[0].title, "vantage-point / gpui-switcher");
+        assert_eq!(by_digit[0].lane_name.as_deref(), Some("gpui-switcher"));
 
         // Signed tokens like `#+1` must not match pin #1.
         assert!(filter_switcher_candidates(all, "#+1").is_empty());
@@ -1008,10 +1063,24 @@ mod tests {
         let pins = sample_pins();
         let all = collect_switcher_candidates(&state, &HashMap::new(), &pins);
 
+        // Root lane figure search ("lead") hits both running root lanes
+        let by_lead = filter_switcher_candidates(all.clone(), "lead");
+        assert_eq!(by_lead.len(), 2);
+        assert!(
+            by_lead
+                .iter()
+                .all(|c| c.lane_name.as_deref() == Some("lead"))
+        );
+
         // Sub-lane prefix match
         let sub = filter_switcher_candidates(all.clone(), "gpui");
         assert_eq!(sub.len(), 1);
-        assert_eq!(sub[0].title, "vantage-point / gpui-switcher");
+        assert_eq!(sub[0].lane_name.as_deref(), Some("gpui-switcher"));
+
+        // Repo search ("vantage") hits all lanes in vantage-point
+        let by_repo = filter_switcher_candidates(all.clone(), "vantage");
+        assert_eq!(by_repo.len(), 2);
+        assert!(by_repo.iter().all(|c| c.repo_name == "vantage-point"));
 
         // Subsequence match ("vp" matches "vantage-point")
         let fuzzy = filter_switcher_candidates(all.clone(), "vp");
@@ -1036,10 +1105,51 @@ mod tests {
         assert!(stopped[0].is_stopped_repo);
         assert_eq!(stopped[0].repo_name, "stopped-lab");
 
-        // Multi-token AND query
+        // Multi-token AND queries: "repo lane", "lane repo", "repo / lane", and "repo/lane"
         let multi = filter_switcher_candidates(all.clone(), "vantage sw");
         assert_eq!(multi.len(), 1);
-        assert_eq!(multi[0].title, "vantage-point / gpui-switcher");
+        assert_eq!(multi[0].lane_name.as_deref(), Some("gpui-switcher"));
+
+        let repo_lead = filter_switcher_candidates(all.clone(), "vantage lead");
+        assert_eq!(repo_lead.len(), 1);
+        assert_eq!(repo_lead[0].address.as_deref(), Some("vp/lane/lead"));
+
+        let lead_repo = filter_switcher_candidates(all.clone(), "lead vantage");
+        assert_eq!(lead_repo.len(), 1);
+        assert_eq!(lead_repo[0].address.as_deref(), Some("vp/lane/lead"));
+
+        let slash_spaced = filter_switcher_candidates(all.clone(), "vantage-point / lead");
+        assert_eq!(slash_spaced.len(), 1);
+        assert_eq!(slash_spaced[0].address.as_deref(), Some("vp/lane/lead"));
+
+        let slash_compact = filter_switcher_candidates(all.clone(), "vantage-point/gpui-switcher");
+        assert_eq!(slash_compact.len(), 1);
+        assert_eq!(
+            slash_compact[0].address.as_deref(),
+            Some("vp/lane/gpui-switcher")
+        );
+
+        // Competing prefix candidate ("gpui-switcher-v2") must rank strictly below exact "repo/lane"
+        let mut competing_state = sample_state();
+        competing_state
+            .lanes_by_repo
+            .get_mut("/repos/vp")
+            .unwrap()
+            .insert(
+                0,
+                make_lane(
+                    "vp",
+                    "gpui-switcher-v2",
+                    Some("wip/vantage-point-gpui-switcher"),
+                    None,
+                    None,
+                ),
+            );
+        let competing = collect_switcher_candidates(&competing_state, &HashMap::new(), &pins);
+        let ranked = filter_switcher_candidates(competing, "vantage-point/gpui-switcher");
+        assert!(ranked.len() >= 2);
+        assert_eq!(ranked[0].lane_name.as_deref(), Some("gpui-switcher"));
+        assert_eq!(ranked[1].lane_name.as_deref(), Some("gpui-switcher-v2"));
 
         // No match
         assert!(filter_switcher_candidates(all, "zzzz-missing").is_empty());

@@ -15,8 +15,8 @@ use creo_ui_gpui::{
     logical_px, readable_brand_text, to_hsla, to_rgba, tokens,
 };
 use gpui::{
-    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Role,
-    SharedString, StatefulInteractiveElement, Styled, Window, div,
+    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, Window, div,
 };
 
 use super::VpShell;
@@ -322,39 +322,66 @@ pub struct PinDeckSlotState {
     pub working: bool,
 }
 
-/// Compact display label for a pinned lane target (`#1 vantage-point`, `#2 gpui-font`).
-/// Matches legacy `handlers.ts::pinLabel`:
-/// - Present root / `lead` lane -> repo `name` (fallback `lane.address.repo`)
-/// - Sub-lane or offline lane -> final `/` segment of `target.address`
+/// Split a pinned lane target into `(lane_label, repo_label)` for Figure / Ground rendering:
+/// - Figure (`lane_label`): live `lane.address.name`, else trailing `/` segment of `target.address`
+///   (falling back to `vp_paths::ROOT_LANE_NAME` `"lead"` when empty).
+/// - Ground (`repo_label`): matching `RepoPaneState.name`, else `lane.address.repo`, else leading `/`
+///   segment of `target.address` (omitted when empty or identical to `lane_label`).
 #[must_use]
-pub fn pin_display_label(state: &SidebarState, target: &PinLaneTarget) -> String {
+pub fn pin_display_parts(state: &SidebarState, target: &PinLaneTarget) -> (String, Option<String>) {
     let found_lane = state
         .lanes_by_repo
         .get(&target.path)
         .and_then(|lanes| lanes.iter().find(|l| l.address.key() == target.address));
-    if let Some(lane) = found_lane
-        && !is_sub_lane(lane)
-    {
-        if let Some(repo_name) = state
-            .processes
-            .iter()
-            .find(|p| p.path == target.path)
-            .map(|p| p.name.as_str())
-            .filter(|name| !name.is_empty())
-        {
-            return repo_name.to_string();
-        }
-        if !lane.address.repo.is_empty() {
-            return lane.address.repo.clone();
-        }
-    }
-    target
+
+    let lane_label = found_lane
+        .map(|lane| lane.address.name.trim())
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            target
+                .address
+                .rsplit('/')
+                .next()
+                .map(str::trim)
+                .filter(|seg| !seg.is_empty())
+        })
+        .unwrap_or(vp_paths::ROOT_LANE_NAME)
+        .to_string();
+
+    let repo_from_process = state
+        .processes
+        .iter()
+        .find(|p| p.path == target.path)
+        .map(|p| p.name.trim())
+        .filter(|name| !name.is_empty());
+
+    let repo_from_lane = found_lane
+        .map(|lane| lane.address.repo.trim())
+        .filter(|repo| !repo.is_empty());
+
+    let repo_from_addr = target
         .address
-        .rsplit('/')
-        .next()
-        .filter(|seg| !seg.is_empty())
-        .unwrap_or(&target.address)
-        .to_string()
+        .split_once('/')
+        .map(|(head, _)| head.trim())
+        .filter(|head| !head.is_empty() && *head != lane_label);
+
+    let repo_label = repo_from_process
+        .or(repo_from_lane)
+        .or(repo_from_addr)
+        .map(str::to_string);
+
+    (lane_label, repo_label)
+}
+
+/// Accessible / text display label for a pinned lane target (`"lead (vantage-point)"`,
+/// `"gpui-font (vantage-point)"`), keeping Lane as Figure and Repo as Ground.
+#[must_use]
+pub fn pin_display_label(state: &SidebarState, target: &PinLaneTarget) -> String {
+    let (lane_label, repo_label) = pin_display_parts(state, target);
+    match repo_label {
+        Some(repo) => format!("{lane_label} ({repo})"),
+        None => lane_label,
+    }
 }
 
 pub(crate) fn is_lane_working(lane: &LaneInfo) -> bool {
@@ -1025,7 +1052,8 @@ fn render_pin_deck_cell(
         Some(target) => {
             let is_offline = slot_state.status == PinDeckSlotStatus::Offline;
             let is_active = slot_state.is_active;
-            let label = pin_display_label(&shell.ui.sidebar_state, target);
+            let (lane_label, repo_label) = pin_display_parts(&shell.ui.sidebar_state, target);
+            let aria_label_text = pin_display_label(&shell.ui.sidebar_state, target);
             let shortcut = pin_shortcut_hint(number);
 
             let cell_bg = if is_active {
@@ -1039,28 +1067,19 @@ fn render_pin_deck_cell(
                 to_rgba(theme.surface_border_subtle)
             };
 
-            let mut jump_btn = div()
-                .id(SharedString::from(format!("pin-deck-slot-{number}")))
-                .role(Role::Button)
-                .aria_label(SharedString::from(if is_offline {
-                    format!("Pin #{number}: {label} (offline)")
-                } else {
-                    format!("Pin #{number}: {label} ({shortcut})")
-                }))
-                .flex_1()
+            let mut top_row = div()
+                .w_full()
                 .min_w_0()
-                .h_full()
-                .overflow_hidden()
-                .pl(logical_px(4.0))
-                .pr(logical_px(2.0))
+                .pr(logical_px(13.0))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(logical_px(3.0))
+                .gap(logical_px(2.0))
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(logical_px(9.5))
+                        .text_size(logical_px(8.5))
+                        .line_height(logical_px(12.0))
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(if is_active {
                             pin_solid
@@ -1076,34 +1095,70 @@ fn render_pin_deck_cell(
                 } else {
                     to_rgba(theme.semantic_info)
                 };
-                jump_btn = jump_btn.child(
+                top_row = top_row.child(
                     div()
-                        .w(logical_px(5.0))
-                        .h(logical_px(5.0))
+                        .w(logical_px(4.5))
+                        .h(logical_px(4.5))
                         .rounded_full()
                         .flex_shrink_0()
                         .bg(dot_color),
                 );
             }
 
-            jump_btn = jump_btn.child(
+            top_row = top_row.child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .text_size(logical_px(10.0))
+                    .line_height(logical_px(12.5))
                     .font_weight(if is_active {
                         gpui::FontWeight::SEMIBOLD
                     } else {
-                        gpui::FontWeight::NORMAL
+                        gpui::FontWeight::MEDIUM
                     })
-                    .text_color(to_rgba(if is_active {
-                        theme.text_primary
+                    .text_color(to_rgba(if is_offline {
+                        theme.text_tertiary
                     } else {
-                        theme.text_secondary
+                        theme.text_primary
                     }))
                     .truncate()
-                    .child(SharedString::from(label)),
+                    .child(SharedString::from(lane_label)),
             );
+
+            let mut jump_btn = div()
+                .id(SharedString::from(format!("pin-deck-slot-{number}")))
+                .role(Role::Button)
+                .aria_label(SharedString::from(if is_offline {
+                    format!("Pin #{number}: {aria_label_text} (offline)")
+                } else {
+                    format!("Pin #{number}: {aria_label_text} ({shortcut})")
+                }))
+                .flex_1()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .pl(logical_px(4.0))
+                .py(logical_px(2.0))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(logical_px(1.0))
+                .child(top_row);
+
+            if let Some(repo) = repo_label {
+                jump_btn = jump_btn.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .pr(logical_px(2.0))
+                        .text_size(logical_px(8.5))
+                        .line_height(logical_px(10.5))
+                        .font_weight(gpui::FontWeight::NORMAL)
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .truncate()
+                        .child(SharedString::from(repo)),
+                );
+            }
 
             if !is_offline {
                 jump_btn = jump_btn
@@ -1118,27 +1173,35 @@ fn render_pin_deck_cell(
                 .id(SharedString::from(format!("pin-deck-clear-{number}")))
                 .role(Role::Button)
                 .aria_label(SharedString::from(format!("Unpin #{number}")))
-                .w(logical_px(14.0))
-                .h(logical_px(14.0))
-                .mr(logical_px(2.0))
+                .absolute()
+                .top(logical_px(2.0))
+                .right(logical_px(2.0))
+                .w(logical_px(12.0))
+                .h(logical_px(12.0))
                 .rounded(logical_px(2.0))
-                .flex_shrink_0()
+                .occlude()
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .text_size(logical_px(9.0))
+                .text_size(logical_px(8.5))
+                .line_height(logical_px(10.0))
                 .text_color(to_rgba(theme.text_tertiary))
                 .hover(move |s| s.bg(hover_bg).text_color(to_rgba(theme.text_primary)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
                 .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    cx.stop_propagation();
                     shell.set_midi_pin(slot, None, cx);
                 }))
                 .child("✕");
 
             let mut cell = div()
+                .relative()
                 .flex_1()
                 .min_w_0()
-                .h(logical_px(27.0))
+                .h(logical_px(36.0))
                 .rounded(logical_px(tokens::RADIUS_XS))
                 .overflow_hidden()
                 .bg(cell_bg)
@@ -1146,24 +1209,15 @@ fn render_pin_deck_cell(
                 .border_color(cell_border)
                 .flex()
                 .flex_col()
-                .child(
-                    div()
-                        .flex_1()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .child(jump_btn)
-                        .child(clear_btn),
-                )
+                .child(jump_btn)
                 .child(
                     div()
                         .w_full()
                         .h(logical_px(2.0))
                         .flex_shrink_0()
                         .bg(if is_offline { pin_dim } else { pin_solid }),
-                );
+                )
+                .child(clear_btn);
             if is_offline {
                 cell = cell.opacity(0.45);
             }
@@ -1187,6 +1241,7 @@ fn render_pin_deck_cell(
                 .child(
                     div()
                         .text_size(logical_px(10.0))
+                        .line_height(logical_px(12.0))
                         .text_color(to_rgba(theme.text_tertiary))
                         .truncate()
                         .child(SharedString::from(format!("#{number} +"))),
@@ -1205,7 +1260,7 @@ fn render_pin_deck_cell(
             div()
                 .flex_1()
                 .min_w_0()
-                .h(logical_px(27.0))
+                .h(logical_px(36.0))
                 .rounded(logical_px(tokens::RADIUS_XS))
                 .overflow_hidden()
                 .bg(to_rgba(theme.surface_surface).alpha(0.0))
@@ -1329,35 +1384,39 @@ pub(crate) fn render_lanes_panel(
                     .color(to_hsla(theme.text_tertiary)),
             )
             .child(
-                PresenceDot::new(
-                    SharedString::from(format!("repo-dot-{}", repo.path)),
-                    repo_presence(repo.state.as_deref()),
-                )
-                .diameter(8.0),
+                div().flex_shrink_0().child(
+                    PresenceDot::new(
+                        SharedString::from(format!("repo-dot-{}", repo.path)),
+                        repo_presence(repo.state.as_deref()),
+                    )
+                    .diameter(6.0),
+                ),
             )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(to_rgba(theme.text_primary))
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(to_rgba(theme.text_tertiary))
                     .truncate()
                     .child(SharedString::from(repo.name.clone())),
             )
-            .child(
-                CreoPill::new(SharedString::from(if stalled {
-                    "stalled".to_string()
-                } else {
-                    lanes.len().to_string()
-                }))
-                .variant(if stalled {
-                    CreoPillVariant::Warning
-                } else {
-                    CreoPillVariant::Neutral
-                })
-                .size(CreoPillSize::S),
-            );
+            .child(if stalled {
+                CreoPill::new("stalled")
+                    .variant(CreoPillVariant::Warning)
+                    .size(CreoPillSize::S)
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_shrink_0()
+                    .px(logical_px(2.0))
+                    .text_size(logical_px(10.0))
+                    .font_weight(gpui::FontWeight::NORMAL)
+                    .text_color(to_rgba(theme.text_tertiary))
+                    .child(SharedString::from(lanes.len().to_string()))
+                    .into_any_element()
+            });
 
         // Repo controls: ↑ / ↓ reorder, Start/Restart, Stop, + Sub, Remove
         let can_up = repo_idx > 0;
@@ -1807,7 +1866,7 @@ pub(crate) fn render_lanes_panel(
                                         .font_weight(if is_active {
                                             gpui::FontWeight::SEMIBOLD
                                         } else {
-                                            gpui::FontWeight::NORMAL
+                                            gpui::FontWeight::MEDIUM
                                         })
                                         .text_color(name_color)
                                         .truncate()
@@ -2797,7 +2856,7 @@ mod tests {
     }
 
     #[test]
-    fn pin_display_label_uses_repo_name_for_root_and_tail_segment_for_sub_or_offline() {
+    fn pin_display_parts_and_label_separate_lane_figure_and_repo_ground() {
         let mut state = SidebarState::default();
         state
             .processes
@@ -2824,49 +2883,89 @@ mod tests {
             .lanes_by_repo
             .insert("/repos/unnamed".into(), vec![unnamed_repo_root]);
 
-        // Root lane with matching process -> RepoPaneState.name
+        // Root lane with matching process -> ("lead", Some("vantage-point"))
+        let root_target = PinLaneTarget {
+            path: "/repos/vp".into(),
+            address: "vp/lane/lead".into(),
+        };
         assert_eq!(
-            pin_display_label(
-                &state,
-                &PinLaneTarget {
-                    path: "/repos/vp".into(),
-                    address: "vp/lane/lead".into(),
-                }
-            ),
-            "vantage-point"
+            pin_display_parts(&state, &root_target),
+            ("lead".into(), Some("vantage-point".into()))
         );
-        // Root lane without matching process -> lane.address.repo
         assert_eq!(
-            pin_display_label(
-                &state,
-                &PinLaneTarget {
-                    path: "/repos/unnamed".into(),
-                    address: "fallback-repo/lane/main".into(),
-                }
-            ),
-            "fallback-repo"
+            pin_display_label(&state, &root_target),
+            "lead (vantage-point)"
         );
-        // Sub lane -> last segment of target.address
+
+        // Root lane without matching process -> ("main", Some("fallback-repo"))
+        let unnamed_target = PinLaneTarget {
+            path: "/repos/unnamed".into(),
+            address: "fallback-repo/lane/main".into(),
+        };
         assert_eq!(
-            pin_display_label(
-                &state,
-                &PinLaneTarget {
-                    path: "/repos/vp".into(),
-                    address: "vp/lane/gpui-font".into(),
-                }
-            ),
-            "gpui-font"
+            pin_display_parts(&state, &unnamed_target),
+            ("main".into(), Some("fallback-repo".into()))
         );
-        // Offline lane -> last segment of target.address
         assert_eq!(
-            pin_display_label(
-                &state,
-                &PinLaneTarget {
-                    path: "/repos/gone".into(),
-                    address: "gone/lane/old-sub".into(),
-                }
-            ),
-            "old-sub"
+            pin_display_label(&state, &unnamed_target),
+            "main (fallback-repo)"
+        );
+
+        // Sub-lane -> ("gpui-font", Some("vantage-point"))
+        let sub_target = PinLaneTarget {
+            path: "/repos/vp".into(),
+            address: "vp/lane/gpui-font".into(),
+        };
+        assert_eq!(
+            pin_display_parts(&state, &sub_target),
+            ("gpui-font".into(), Some("vantage-point".into()))
+        );
+        assert_eq!(
+            pin_display_label(&state, &sub_target),
+            "gpui-font (vantage-point)"
+        );
+
+        // Offline sub-lane -> ("old-sub", Some("gone"))
+        let offline_sub = PinLaneTarget {
+            path: "/repos/gone".into(),
+            address: "gone/lane/old-sub".into(),
+        };
+        assert_eq!(
+            pin_display_parts(&state, &offline_sub),
+            ("old-sub".into(), Some("gone".into()))
+        );
+        assert_eq!(pin_display_label(&state, &offline_sub), "old-sub (gone)");
+
+        // Offline root lane -> ("lead", Some("gone"))
+        let offline_root = PinLaneTarget {
+            path: "/repos/gone".into(),
+            address: "gone/lane/lead".into(),
+        };
+        assert_eq!(
+            pin_display_parts(&state, &offline_root),
+            ("lead".into(), Some("gone".into()))
+        );
+        assert_eq!(pin_display_label(&state, &offline_root), "lead (gone)");
+
+        // Malformed single-segment address -> no duplicate repo ground
+        let malformed = PinLaneTarget {
+            path: "/repos/none".into(),
+            address: "orphan".into(),
+        };
+        assert_eq!(
+            pin_display_parts(&state, &malformed),
+            ("orphan".into(), None)
+        );
+        assert_eq!(pin_display_label(&state, &malformed), "orphan");
+
+        // Empty address -> fallback to ROOT_LANE_NAME ("lead")
+        let empty = PinLaneTarget {
+            path: "/repos/none".into(),
+            address: "".into(),
+        };
+        assert_eq!(
+            pin_display_parts(&state, &empty),
+            (vp_paths::ROOT_LANE_NAME.into(), None)
         );
     }
 

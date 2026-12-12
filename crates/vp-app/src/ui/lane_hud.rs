@@ -19,7 +19,7 @@ use gpui::{
 
 use super::VpShell;
 use super::devices_panel::{PinSettings, pin_number_of_target, restore_pin_settings};
-use super::lanes_panel::{is_lane_needs_you, is_lane_working, is_sub_lane, lane_branch_trimmed};
+use super::lanes_panel::{is_lane_needs_you, is_lane_working, lane_branch_trimmed};
 use super::midi_navigation::parse_hex_rgba;
 use crate::pane::SidebarState;
 
@@ -30,7 +30,8 @@ pub const LANE_SWITCH_HUD_DURATION: Duration = Duration::from_millis(1600);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaneSwitchHudPayload {
     pub address: String,
-    pub title: String,
+    pub lane_label: String,
+    pub repo_label: String,
     pub branch: Option<String>,
     pub pin_number: Option<usize>,
     pub pin_color_hex: Option<String>,
@@ -134,30 +135,31 @@ pub fn build_lane_switch_hud_payload(
         .processes
         .iter()
         .find(|p| p.path == repo_path)
-        .map(|p| p.name.as_str())
+        .map(|p| p.name.trim())
         .filter(|name| !name.is_empty())
         .or_else(|| {
-            lane.map(|l| l.address.repo.as_str())
+            lane.map(|l| l.address.repo.trim())
                 .filter(|s| !s.is_empty())
         })
-        .unwrap_or_else(|| address.split('/').next().unwrap_or(address));
+        .or_else(|| {
+            address
+                .split_once('/')
+                .map(|(head, _)| head.trim())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
 
-    let title = match lane {
-        Some(l) if is_sub_lane(l) => format!("{repo_name} / {}", l.address.name),
-        Some(_) => repo_name.to_string(),
-        None => {
-            let seg = address.rsplit('/').next().unwrap_or("");
-            if seg.is_empty()
-                || seg == repo_name
-                || seg == vp_paths::ROOT_LANE_NAME
-                || vp_paths::LEGACY_ROOT_LANE_NAMES.contains(&seg)
-            {
-                repo_name.to_string()
-            } else {
-                format!("{repo_name} / {seg}")
-            }
-        }
+    let lane_label = match lane {
+        Some(l) if !l.address.name.trim().is_empty() => l.address.name.trim().to_string(),
+        _ => address
+            .rsplit('/')
+            .next()
+            .map(str::trim)
+            .filter(|seg| !seg.is_empty())
+            .unwrap_or(vp_paths::ROOT_LANE_NAME)
+            .to_string(),
     };
+    let repo_label = repo_name.to_string();
 
     let pin_number = pin_number_of_target(pins, repo_path, address);
     let pin_color_hex = pin_number.and_then(|n| pins.colors.get(n - 1).cloned());
@@ -167,7 +169,8 @@ pub fn build_lane_switch_hud_payload(
 
     Some(LaneSwitchHudPayload {
         address: address.to_string(),
-        title,
+        lane_label,
+        repo_label,
         branch,
         pin_number,
         pin_color_hex,
@@ -279,6 +282,36 @@ pub(crate) fn render_lane_switch_hud_overlay(
         );
     }
 
+    let mut identity_row = div()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(logical_px(6.0))
+        .child(
+            div()
+                .min_w_0()
+                .flex_shrink(0.01)
+                .truncate()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(to_rgba(theme.text_primary))
+                .child(SharedString::from(payload.lane_label)),
+        );
+    if !payload.repo_label.is_empty() {
+        identity_row = identity_row.child(
+            div()
+                .min_w_0()
+                .flex_shrink(1.0)
+                .truncate()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .font_weight(FontWeight::NORMAL)
+                .text_color(to_rgba(theme.text_tertiary))
+                .child(SharedString::from(payload.repo_label)),
+        );
+    }
+
     content = content
         .child(
             div()
@@ -288,21 +321,19 @@ pub(crate) fn render_lane_switch_hud_overlay(
                 .rounded(logical_px(999.0))
                 .bg(dot_color),
         )
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(to_rgba(theme.text_primary))
-                .child(SharedString::from(payload.title)),
-        );
+        .child(identity_row);
 
     if let Some(branch) = payload.branch {
         content = content.child(
-            CreoPill::new(SharedString::from(format!("⎇ {branch}")))
-                .variant(CreoPillVariant::Neutral)
-                .size(CreoPillSize::S),
+            div()
+                .flex_shrink_0()
+                .max_w(logical_px(200.0))
+                .overflow_hidden()
+                .child(
+                    CreoPill::new(SharedString::from(format!("⎇ {branch}")))
+                        .variant(CreoPillVariant::Neutral)
+                        .size(CreoPillSize::S),
+                ),
         );
     }
 
@@ -357,10 +388,11 @@ mod tests {
     use crate::pane::RepoPaneState;
     use crate::ui::devices_panel::{PIN_SLOT_COUNT, PinLaneTarget};
 
-    fn sample_payload(title: &str, pin: Option<usize>) -> LaneSwitchHudPayload {
+    fn sample_payload(lane: &str, pin: Option<usize>) -> LaneSwitchHudPayload {
         LaneSwitchHudPayload {
-            address: format!("vp/lane/{title}"),
-            title: title.to_string(),
+            address: format!("vp/lane/{lane}"),
+            lane_label: lane.to_string(),
+            repo_label: "vantage-point".to_string(),
             branch: Some("wip/test".into()),
             pin_number: pin,
             pin_color_hex: pin.map(|_| "#3b82f6".into()),
@@ -381,7 +413,7 @@ mod tests {
         let g1 = hud
             .trigger(false, sample_payload("gpui", Some(2)))
             .expect("should fire when sidebar closed");
-        assert_eq!(hud.visible.as_ref().unwrap().title, "gpui");
+        assert_eq!(hud.visible.as_ref().unwrap().lane_label, "gpui");
         assert_eq!(hud.hud_gen, g1);
 
         // Triggering while sidebar open clears existing visible HUD
@@ -405,12 +437,12 @@ mod tests {
 
         assert_ne!(g1, g2);
         assert_ne!(g2, g3);
-        assert_eq!(hud.visible.as_ref().unwrap().title, "lane-3");
+        assert_eq!(hud.visible.as_ref().unwrap().lane_label, "lane-3");
 
         // Stale timers from g1 and g2 must NOT dismiss g3
         assert!(!hud.dismiss_if_generation(g1));
         assert!(!hud.dismiss_if_generation(g2));
-        assert_eq!(hud.visible.as_ref().unwrap().title, "lane-3");
+        assert_eq!(hud.visible.as_ref().unwrap().lane_label, "lane-3");
 
         // Matching timer g3 dismisses cleanly
         assert!(hud.dismiss_if_generation(g3));
@@ -532,7 +564,8 @@ mod tests {
             "vp/lane/lead",
         )
         .expect("root payload");
-        assert_eq!(p_root.title, "vantage-point");
+        assert_eq!(p_root.lane_label, "lead");
+        assert_eq!(p_root.repo_label, "vantage-point");
         assert_eq!(p_root.pin_number, Some(1));
         assert_eq!(p_root.branch.as_deref(), Some("nightly"));
         assert!(!p_root.working);
@@ -545,11 +578,38 @@ mod tests {
             "vp/lane/gpui-hud",
         )
         .expect("sub payload");
-        assert_eq!(p_sub.title, "vantage-point / gpui-hud");
+        assert_eq!(p_sub.lane_label, "gpui-hud");
+        assert_eq!(p_sub.repo_label, "vantage-point");
         assert_eq!(p_sub.pin_number, Some(4));
         assert_eq!(p_sub.branch.as_deref(), Some("wip/gpui-hud"));
         assert!(p_sub.working);
         assert!(p_sub.needs_you);
+
+        // Missing lane fallback extracts trailing segment as figure and repo as ground
+        let p_fallback = build_lane_switch_hud_payload(
+            &state,
+            &HashMap::new(),
+            &pins,
+            "/repos/vp",
+            "vp/lane/missing-sub",
+        )
+        .expect("fallback payload");
+        assert_eq!(p_fallback.lane_label, "missing-sub");
+        assert_eq!(p_fallback.repo_label, "vantage-point");
+
+        // Trailing slash fallback defaults figure to ROOT_LANE_NAME ("lead")
+        let p_empty_seg =
+            build_lane_switch_hud_payload(&state, &HashMap::new(), &pins, "/repos/vp", "vp/lane/")
+                .expect("empty segment fallback");
+        assert_eq!(p_empty_seg.lane_label, vp_paths::ROOT_LANE_NAME);
+        assert_eq!(p_empty_seg.repo_label, "vantage-point");
+
+        // Malformed single-segment address without matching process avoids duplicating repo ground
+        let p_orphan =
+            build_lane_switch_hud_payload(&state, &HashMap::new(), &pins, "/repos/none", "orphan")
+                .expect("orphan payload");
+        assert_eq!(p_orphan.lane_label, "orphan");
+        assert_eq!(p_orphan.repo_label, "");
     }
 
     #[test]
