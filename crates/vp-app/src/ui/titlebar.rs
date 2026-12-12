@@ -1,6 +1,6 @@
 //! Unified desktop window titlebar (`CreoTitlebar`) for `VpShell`'s `up_edge`:
 //! - Leading slot: `"Vantage Point"` title + Left Sidebar toggle (`[◧]`, `Cmd+[` / `Ctrl+[`)
-//! - Center slot: Clickable active Lane quick pill (`[#1 · vantage-point]`) opening `⌘K` switcher
+//! - Center slot: Clickable active Lane quick pill (`[#1 · lead vantage-point]`) opening `⌘K` switcher
 //! - Trailing slot: Right Panel (Rrail drawer) toggle (`[◨]`, `Cmd+]` / `Ctrl+]`)
 //! - Board controls intentionally remain in the Workspace header & Rrail bar.
 
@@ -17,7 +17,7 @@ use gpui::{
 
 use super::VpShell;
 use super::devices_panel::{PinSettings, pin_number_of_target, restore_pin_settings};
-use super::lanes_panel::{is_lane_needs_you, is_lane_working, is_sub_lane};
+use super::lanes_panel::{is_lane_needs_you, is_lane_working};
 use super::midi_navigation::parse_hex_rgba;
 use super::workspace::find_active_lane_in;
 use crate::pane::SidebarState;
@@ -62,7 +62,8 @@ pub(crate) const fn switcher_shortcut_hint(is_macos: bool) -> &'static str {
 /// Pure view model for the clickable active-lane pill centered in [`CreoTitlebar`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TitlebarLanePillModel {
-    pub(crate) label: String,
+    pub(crate) lane_label: String,
+    pub(crate) repo_label: Option<String>,
     pub(crate) pin_number: Option<usize>,
     pub(crate) pin_color_hex: Option<String>,
     pub(crate) needs_you: bool,
@@ -89,25 +90,33 @@ pub(crate) fn resolve_titlebar_lane_pill(
             .processes
             .iter()
             .find(|p| p.path == repo_path)
-            .map(|p| p.name.as_str())
+            .map(|p| p.name.trim())
             .filter(|name| !name.is_empty())
-            .unwrap_or(lane.address.repo.as_str());
+            .unwrap_or(lane.address.repo.trim());
         let pin_number = pin_number_of_target(pins, repo_path, &addr);
         let pin_color_hex = pin_number.and_then(|n| pins.colors.get(n - 1).cloned());
-        let is_sub = is_sub_lane(lane);
-        let label = if is_sub || pin_number.is_none() {
-            format!("{repo_name} / {}", lane.address.name)
+        let lane_trimmed = lane.address.name.trim();
+        let lane_label = if lane_trimmed.is_empty() {
+            vp_paths::ROOT_LANE_NAME.to_string()
         } else {
-            repo_name.to_string()
+            lane_trimmed.to_string()
         };
+        let repo_label = (!repo_name.is_empty()).then(|| repo_name.to_string());
         let needs_you = is_lane_needs_you(state, wire_unread_counts, lane);
         let working = is_lane_working(lane);
+        let aria_identity = match repo_label.as_deref() {
+            Some(repo) => format!("{lane_label} ({repo})"),
+            None => lane_label.clone(),
+        };
         let aria_label = match pin_number {
-            Some(num) => format!("Active lane #{num} · {label} — Switch Lane ({shortcut_hint})"),
-            None => format!("Active lane {label} — Switch Lane ({shortcut_hint})"),
+            Some(num) => {
+                format!("Active lane #{num} · {aria_identity} — Switch Lane ({shortcut_hint})")
+            }
+            None => format!("Active lane {aria_identity} — Switch Lane ({shortcut_hint})"),
         };
         return TitlebarLanePillModel {
-            label,
+            lane_label,
+            repo_label,
             pin_number,
             pin_color_hex,
             needs_you,
@@ -119,7 +128,8 @@ pub(crate) fn resolve_titlebar_lane_pill(
     }
 
     TitlebarLanePillModel {
-        label: "Switch Lane…".to_string(),
+        lane_label: "Switch Lane…".to_string(),
+        repo_label: None,
         pin_number: None,
         pin_color_hex: None,
         needs_you: false,
@@ -239,26 +249,53 @@ fn render_active_lane_pill(
         );
     }
 
-    pill = pill
-        .child(
+    if model.has_active_lane {
+        let mut label_row = div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(logical_px(5.0))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_shrink(0.01)
+                    .truncate()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(to_rgba(theme.text_primary))
+                    .child(SharedString::from(model.lane_label)),
+            );
+        if let Some(repo_label) = model.repo_label {
+            label_row = label_row.child(
+                div()
+                    .min_w_0()
+                    .flex_shrink(1.0)
+                    .truncate()
+                    .text_size(logical_px(10.5))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(to_rgba(theme.text_tertiary))
+                    .child(SharedString::from(repo_label)),
+            );
+        }
+        pill = pill.child(label_row);
+    } else {
+        pill = pill.child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                .font_weight(if model.has_active_lane {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(to_rgba(if model.has_active_lane {
-                    theme.text_primary
-                } else {
-                    theme.text_secondary
-                }))
-                .child(SharedString::from(model.label)),
-        )
-        .children(shell.ui.settings.show_shortcut_hints_enabled().then(|| {
+                .font_weight(FontWeight::NORMAL)
+                .text_color(to_rgba(theme.text_secondary))
+                .child(SharedString::from(model.lane_label)),
+        );
+    }
+
+    if shell.ui.settings.show_shortcut_hints_enabled() {
+        pill = pill.child(
             div()
                 .flex_shrink_0()
                 .px(logical_px(4.0))
@@ -269,8 +306,9 @@ fn render_active_lane_pill(
                 .border_color(to_rgba(theme.surface_border_subtle))
                 .text_size(logical_px(10.0))
                 .text_color(to_rgba(theme.text_tertiary))
-                .child(model.shortcut_hint)
-        }));
+                .child(model.shortcut_hint),
+        );
+    }
 
     pill.into_any_element()
 }
@@ -438,20 +476,26 @@ mod tests {
         let empty_pins = make_pins(&[]);
         let fallback = resolve_titlebar_lane_pill(&state, &HashMap::new(), &empty_pins, true);
         assert!(!fallback.has_active_lane);
-        assert_eq!(fallback.label, "Switch Lane…");
+        assert_eq!(fallback.lane_label, "Switch Lane…");
+        assert_eq!(fallback.repo_label, None);
         assert_eq!(fallback.pin_number, None);
         assert_eq!(fallback.shortcut_hint, "⌘K");
+        assert_eq!(fallback.aria_label, "Switch Lane (⌘K)");
 
-        // 2. Unpinned root lane -> "vantage-point / lead"
+        // 2. Unpinned root lane -> Figure = "lead", Ground = Some("vantage-point")
         state.active_lane_address = Some("vp/lane/lead".into());
         let unpinned_root = resolve_titlebar_lane_pill(&state, &HashMap::new(), &empty_pins, false);
         assert!(unpinned_root.has_active_lane);
-        assert_eq!(unpinned_root.label, "vantage-point / lead");
+        assert_eq!(unpinned_root.lane_label, "lead");
+        assert_eq!(unpinned_root.repo_label.as_deref(), Some("vantage-point"));
         assert_eq!(unpinned_root.pin_number, None);
         assert_eq!(unpinned_root.shortcut_hint, "Ctrl+K");
-        assert!(unpinned_root.aria_label.contains("vantage-point / lead"));
+        assert_eq!(
+            unpinned_root.aria_label,
+            "Active lane lead (vantage-point) — Switch Lane (Ctrl+K)"
+        );
 
-        // 3. Pinned root lane -> pin #1 + "vantage-point"
+        // 3. Pinned root lane -> pin #1 + Figure = "lead", Ground = Some("vantage-point")
         let pins = make_pins(&[
             (0, "/repos/vp", "vp/lane/lead"),
             (2, "/repos/vp", "vp/lane/gpui-font"),
@@ -459,15 +503,24 @@ mod tests {
         let pinned_root = resolve_titlebar_lane_pill(&state, &HashMap::new(), &pins, true);
         assert_eq!(pinned_root.pin_number, Some(1));
         assert_eq!(pinned_root.pin_color_hex.as_deref(), Some("#3b82f6"));
-        assert_eq!(pinned_root.label, "vantage-point");
-        assert!(pinned_root.aria_label.contains("#1 · vantage-point"));
+        assert_eq!(pinned_root.lane_label, "lead");
+        assert_eq!(pinned_root.repo_label.as_deref(), Some("vantage-point"));
+        assert_eq!(
+            pinned_root.aria_label,
+            "Active lane #1 · lead (vantage-point) — Switch Lane (⌘K)"
+        );
 
-        // 4. Pinned sub-lane -> pin #3 + "vantage-point / gpui-font" + working status
+        // 4. Pinned sub-lane -> pin #3 + Figure = "gpui-font", Ground = Some("vantage-point")
         state.active_lane_address = Some("vp/lane/gpui-font".into());
         let pinned_sub = resolve_titlebar_lane_pill(&state, &HashMap::new(), &pins, true);
         assert_eq!(pinned_sub.pin_number, Some(3));
         assert_eq!(pinned_sub.pin_color_hex.as_deref(), Some("#f59e0b"));
-        assert_eq!(pinned_sub.label, "vantage-point / gpui-font");
+        assert_eq!(pinned_sub.lane_label, "gpui-font");
+        assert_eq!(pinned_sub.repo_label.as_deref(), Some("vantage-point"));
+        assert_eq!(
+            pinned_sub.aria_label,
+            "Active lane #3 · gpui-font (vantage-point) — Switch Lane (⌘K)"
+        );
         assert!(pinned_sub.working);
         assert!(!pinned_sub.needs_you);
 
@@ -475,6 +528,7 @@ mod tests {
         state.devices_active = true;
         let on_devices = resolve_titlebar_lane_pill(&state, &HashMap::new(), &pins, true);
         assert!(!on_devices.has_active_lane);
-        assert_eq!(on_devices.label, "Switch Lane…");
+        assert_eq!(on_devices.lane_label, "Switch Lane…");
+        assert_eq!(on_devices.repo_label, None);
     }
 }

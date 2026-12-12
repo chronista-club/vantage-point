@@ -219,6 +219,68 @@ pub fn head_line(text: &str, max_chars: usize) -> String {
     }
 }
 
+/// Normalize any text (including multi-line strings with `\r`, `\n`, tabs, and repeated
+/// whitespace) into a single clean line and clamp it to at most `max_chars` Unicode scalar values
+/// (appending `…` when truncated).
+///
+/// Invariants:
+/// - Output never contains `\n`, `\r`, or `\t`.
+/// - `output.chars().count() <= max_chars`.
+/// - Returns `""` when `max_chars == 0` or `text` is blank.
+#[must_use]
+pub fn format_one_liner(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+
+    // Stream at most `max_chars + 1` normalized characters so large thinking/tool
+    // payloads stay O(max_chars) per render frame.
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut truncated = false;
+
+    'words: for word in text.split_whitespace() {
+        if count > 0 {
+            if count == max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            count += 1;
+        }
+        for ch in word.chars() {
+            if count == max_chars {
+                truncated = true;
+                break 'words;
+            }
+            out.push(ch);
+            count += 1;
+        }
+    }
+
+    if !truncated {
+        return out;
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+
+    // Drop the last character so appending `…` keeps `chars().count() <= max_chars`.
+    out.pop();
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('…');
+    out
+}
+
+fn first_non_empty_line(text: &str) -> &str {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+}
+
 /// Shorten a file path to its last two segments (matching `chatview.tsx::shortenPath`).
 #[must_use]
 pub fn shorten_path(path: &str) -> String {
@@ -230,12 +292,25 @@ pub fn shorten_path(path: &str) -> String {
     }
 }
 
-/// Derive a 1-line summary for a tool call (matching `chatview.tsx::toolOneLiner`).
+/// Derive a 1-line summary for a tool call capped to 80 characters
+/// (matching `chatview.tsx::toolOneLiner`).
 #[must_use]
 pub fn tool_one_liner(name: &str, input: &Value) -> Option<String> {
+    tool_one_liner_with_max(name, input, 80)
+}
+
+/// Derive a 1-line summary for a tool call capped to `max_chars` characters.
+#[must_use]
+pub fn tool_one_liner_with_max(name: &str, input: &Value, max_chars: usize) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
+    let clamp_first_line = |s: &str| {
+        let formatted = format_one_liner(first_non_empty_line(s), max_chars);
+        (!formatted.is_empty()).then_some(formatted)
+    };
     if let Some(s) = input.as_str() {
-        let trimmed = s.trim();
-        return (!trimmed.is_empty()).then(|| head_line(trimmed, 80));
+        return clamp_first_line(s);
     }
     let obj = input.as_object()?;
     let str_field = |key: &str| -> Option<String> {
@@ -249,36 +324,37 @@ pub fn tool_one_liner(name: &str, input: &Value) -> Option<String> {
         "Bash" | "run_command" => str_field("description")
             .or_else(|| str_field("command"))
             .or_else(|| str_field("CommandLine"))
-            .map(|s| head_line(&s, 80)),
+            .and_then(|s| clamp_first_line(&s)),
         "Edit" | "Write" | "Read" | "read_file" | "write_file" | "edit_file" => {
             str_field("file_path")
                 .or_else(|| str_field("Path"))
-                .map(|p| shorten_path(&p))
+                .map(|p| format_one_liner(&shorten_path(&p), max_chars))
+                .filter(|s| !s.is_empty())
         }
         "NotebookEdit" => str_field("notebook_path")
             .or_else(|| str_field("file_path"))
-            .map(|p| shorten_path(&p)),
-        "Grep" | "Glob" => str_field("pattern").map(|s| head_line(&s, 80)),
+            .map(|p| format_one_liner(&shorten_path(&p), max_chars))
+            .filter(|s| !s.is_empty()),
+        "Grep" | "Glob" => str_field("pattern").and_then(|s| clamp_first_line(&s)),
         "Agent" | "Task" => str_field("description")
             .or_else(|| str_field("prompt"))
-            .map(|s| head_line(&s, 80)),
+            .and_then(|s| clamp_first_line(&s)),
         "invoke_subagent" | "Run invoke_subagent" => str_field("Role")
             .or_else(|| str_field("TypeName"))
             .or_else(|| str_field("Prompt"))
-            .map(|s| head_line(&s, 80)),
-        "Skill" => str_field("skill"),
-        "WebFetch" => str_field("url").map(|s| head_line(&s, 80)),
-        "WebSearch" => str_field("query").map(|s| head_line(&s, 80)),
+            .and_then(|s| clamp_first_line(&s)),
+        "Skill" => str_field("skill").and_then(|s| clamp_first_line(&s)),
+        "WebFetch" => str_field("url").and_then(|s| clamp_first_line(&s)),
+        "WebSearch" => str_field("query").and_then(|s| clamp_first_line(&s)),
         _ => {
             // Deterministic key order regardless of serde_json preserve_order feature.
             let mut keys: Vec<&String> = obj.keys().collect();
             keys.sort();
             for key in keys {
-                if let Some(s) = obj.get(key).and_then(Value::as_str) {
-                    let trimmed = s.trim();
-                    if !trimmed.is_empty() {
-                        return Some(head_line(trimmed, 80));
-                    }
+                if let Some(s) = obj.get(key).and_then(Value::as_str)
+                    && let Some(formatted) = clamp_first_line(s)
+                {
+                    return Some(formatted);
                 }
             }
             None
@@ -850,12 +926,23 @@ pub fn segment_timeline(items: &[ChatItem]) -> Vec<ActivitySegment> {
     segments
 }
 
-/// Summarize an activity group for collapsed display.
+/// Summarize an activity group for collapsed display (capped to 80 characters).
 #[must_use]
 pub fn summarize_activity_group(
     items: &[ChatItem],
     indices: &[usize],
     tail_streaming: bool,
+) -> ActivitySummary {
+    summarize_activity_group_with_max(items, indices, tail_streaming, 80)
+}
+
+/// Summarize an activity group for collapsed display with a caller-configured `max_chars` limit.
+#[must_use]
+pub fn summarize_activity_group_with_max(
+    items: &[ChatItem],
+    indices: &[usize],
+    tail_streaming: bool,
+    max_chars: usize,
 ) -> ActivitySummary {
     let mut done_tools = 0;
     let mut total_tools = 0;
@@ -874,10 +961,12 @@ pub fn summarize_activity_group(
         }) = items.get(idx)
         {
             total_tools += 1;
+            let liner = tool_one_liner_with_max(name, input, max_chars)
+                .unwrap_or_else(|| format_one_liner(name, max_chars));
             if *done {
                 done_tools += 1;
             } else {
-                active_liner = Some(tool_one_liner(name, input).unwrap_or_else(|| name.clone()));
+                active_liner = Some(liner.clone());
             }
             if *error {
                 any_error = true;
@@ -885,7 +974,7 @@ pub fn summarize_activity_group(
             if AGENT_TOOL_NAMES.contains(&name.as_str()) {
                 agents += 1;
             }
-            last_tool_liner = Some(tool_one_liner(name, input).unwrap_or_else(|| name.clone()));
+            last_tool_liner = Some(liner);
         }
     }
 
@@ -893,10 +982,11 @@ pub fn summarize_activity_group(
     let liner = if running {
         active_liner.or_else(|| {
             indices.last().and_then(|&idx| match items.get(idx) {
-                Some(ChatItem::Thinking { text, .. }) => Some(head_line(text, 80)),
-                Some(ChatItem::Tool { name, input, .. }) => {
-                    Some(tool_one_liner(name, input).unwrap_or_else(|| name.clone()))
-                }
+                Some(ChatItem::Thinking { text, .. }) => Some(format_one_liner(text, max_chars)),
+                Some(ChatItem::Tool { name, input, .. }) => Some(
+                    tool_one_liner_with_max(name, input, max_chars)
+                        .unwrap_or_else(|| format_one_liner(name, max_chars)),
+                ),
                 _ => None,
             })
         })
@@ -3633,5 +3723,70 @@ mod tests {
             decide_composer_dispatch("codex", &st, SubmitIntent::Primary),
             ComposerDispatch::SubmitNow
         );
+    }
+
+    // mem_1Chw1tU86rXHVqTEfSNYhA: single-line sanitization & UTF-8 max_chars clamping
+    #[test]
+    fn format_one_liner_normalizes_multiline_whitespace_and_clamps_utf8_boundaries() {
+        assert_eq!(format_one_liner("hello", 0), "");
+        assert_eq!(format_one_liner("  \r\n\t  \n ", 32), "");
+        assert_eq!(
+            format_one_liner("line1\nline2\r\n\t  line3   line4", 64),
+            "line1 line2 line3 line4"
+        );
+        // Never contains CR/LF/TAB.
+        let sanitized = format_one_liner("first\r\nsecond\tthird\nfourth", 12);
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\r'));
+        assert!(!sanitized.contains('\t'));
+        assert!(sanitized.chars().count() <= 12);
+        assert!(sanitized.ends_with('…'));
+
+        // Exact UTF-8 Japanese character count boundaries.
+        assert_eq!(format_one_liner("あいうえお", 5), "あいうえお");
+        assert_eq!(format_one_liner("あいうえおか", 5), "あいうえ…");
+        assert_eq!(format_one_liner("あいうえおか", 1), "…");
+        assert_eq!(format_one_liner("あ", 1), "あ");
+
+        // Dynamic max_chars resizing follows the requested limit cleanly.
+        let long_jp =
+            "ステータス詳細の\n複数行テキストを\t1行に正規化して切り詰めるテスト文字列です";
+        let short = format_one_liner(long_jp, 16);
+        let wide = format_one_liner(long_jp, 40);
+        assert_eq!(short.chars().count(), 16);
+        assert!(short.ends_with('…'));
+        assert_eq!(
+            wide,
+            "ステータス詳細の 複数行テキストを 1行に正規化して切り詰めるテスト文字列です"
+        );
+    }
+
+    #[test]
+    fn activity_one_liners_respect_dynamic_max_chars_beyond_80() {
+        let long_cmd = format!("cargo test {}", "a".repeat(120));
+        let narrow = tool_one_liner_with_max("Bash", &json!({"command": long_cmd}), 24)
+            .expect("narrow one-liner");
+        assert!(narrow.chars().count() <= 24);
+        assert!(narrow.ends_with('…'));
+
+        let wide = tool_one_liner_with_max("Bash", &json!({"command": long_cmd}), 160)
+            .expect("wide one-liner");
+        assert_eq!(wide, long_cmd);
+
+        let items = vec![ChatItem::Thinking {
+            id: 1,
+            text: format!("思考メモ\n2行目 {}", "あ".repeat(120)),
+        }];
+        let summary_narrow = summarize_activity_group_with_max(&items, &[0], true, 20);
+        let liner_narrow = summary_narrow.liner.expect("narrow summary liner");
+        assert!(!liner_narrow.contains('\n'));
+        assert!(liner_narrow.chars().count() <= 20);
+        assert!(liner_narrow.ends_with('…'));
+
+        let summary_wide = summarize_activity_group_with_max(&items, &[0], true, 160);
+        let liner_wide = summary_wide.liner.expect("wide summary liner");
+        assert!(!liner_wide.contains('\n'));
+        assert!(liner_wide.chars().count() > 80);
+        assert!(liner_wide.chars().count() <= 160);
     }
 }

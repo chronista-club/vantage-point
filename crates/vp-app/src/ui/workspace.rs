@@ -1,12 +1,12 @@
 //! Main Area Workspace (Wave 2-A):
-//! - Active Lane header (Repo / Lane, branch, address, engine, Open in Terminal)
+//! - Active Lane header (Lane / Repo, branch, engine, Open in Terminal)
 //! - Session tabs with focus switch, `×` close (when multiple non-root sessions), Chat⇄TUI mode switch
 //! - `+` new-session popover driven by `new_pane` (`order` / `hidden` / `quick` shortcut badge)
 //! - Full GPUI Agent Chat delegation (`crate::chat::view::render_chat_view`)
 
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
-    CreoIconSize, CreoPill, CreoPillShape, CreoPillSize, CreoPillVariant, CreoSurface, PresenceDot,
+    CreoIconSize, CreoPill, CreoPillSize, CreoPillVariant, CreoSurface, PresenceDot,
     SurfaceElevation, SurfacePadding, logical_px, to_rgba, tokens,
 };
 use gpui::{
@@ -15,7 +15,7 @@ use gpui::{
 };
 
 use super::VpShell;
-use super::lanes_panel::lane_presence;
+use super::lanes_panel::{lane_branch_trimmed, lane_presence};
 use crate::app::lane_view::lane_branch;
 use crate::chat::model::{
     PaneAgentSpec, build_new_pane_choices, default_pane_agents, resolve_new_pane_prefs,
@@ -94,21 +94,25 @@ pub(crate) fn render_workspace(
     };
 
     let addr = lane.address.key();
+    let lane_label = workspace_lane_label(&lane.address.name);
     let repo_name = shell
         .ui
         .sidebar_state
         .processes
         .iter()
         .find(|p| p.path == repo_path)
-        .map(|p| p.name.clone())
-        .unwrap_or_else(|| lane.address.repo.clone());
-    let branch = lane_branch(&lane).map(str::to_string);
+        .map(|p| p.name.trim())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(lane.address.repo.trim())
+        .to_string();
+    let branch = workspace_branch_label(&lane);
     let cwd = lane.cwd.clone();
     let agent_label = lane
         .agent_name
         .as_deref()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(lane.agent.as_str())
+        .unwrap_or(lane.agent.trim())
         .to_string();
     let awaiting = shell
         .ui
@@ -119,18 +123,13 @@ pub(crate) fn render_workspace(
         .unwrap_or(false);
 
     // 1. Active Lane Header
+    let has_meta_pills = has_workspace_meta_pills(branch.as_deref(), &agent_label);
     let mut meta_pills = div()
         .flex()
         .flex_wrap()
         .items_center()
-        .gap(logical_px(tokens::SPACING_XS))
-        .child(
-            CreoPill::new(SharedString::from(addr.clone()))
-                .variant(CreoPillVariant::Neutral)
-                .shape(CreoPillShape::Square)
-                .size(CreoPillSize::S),
-        );
-    if let Some(br) = branch {
+        .gap(logical_px(tokens::SPACING_XS));
+    if let Some(br) = branch.filter(|b| !b.is_empty()) {
         meta_pills = meta_pills.child(
             CreoPill::new(SharedString::from(format!("⎇ {br}")))
                 .variant(CreoPillVariant::Info)
@@ -157,6 +156,51 @@ pub(crate) fn render_workspace(
         "Board".to_string()
     };
 
+    let mut title_row =
+        div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap(logical_px(tokens::SPACING_S))
+            .child(div().flex_shrink_0().child(
+                PresenceDot::new("ws-lane-dot", lane_presence(&lane, awaiting)).diameter(9.0),
+            ))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_shrink(0.01)
+                    .truncate()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_M))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(to_rgba(theme.text_primary))
+                    .child(SharedString::from(lane_label)),
+            );
+    if !repo_name.is_empty() {
+        title_row = title_row.child(
+            div()
+                .min_w_0()
+                .flex_shrink(1.0)
+                .truncate()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .font_weight(gpui::FontWeight::NORMAL)
+                .text_color(to_rgba(theme.text_tertiary))
+                .child(SharedString::from(repo_name)),
+        );
+    }
+
+    let mut header_left = div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::LAYOUT_GAP_TIGHT))
+        .min_w_0()
+        .child(title_row);
+    if has_meta_pills {
+        header_left = header_left.child(meta_pills);
+    }
+
     let header = div()
         .w_full()
         .px(logical_px(tokens::SPACING_M))
@@ -168,36 +212,10 @@ pub(crate) fn render_workspace(
         .items_center()
         .justify_between()
         .gap(logical_px(tokens::SPACING_M))
+        .child(header_left)
         .child(
             div()
-                .flex()
-                .flex_col()
-                .gap(logical_px(tokens::LAYOUT_GAP_TIGHT))
-                .min_w_0()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(logical_px(tokens::SPACING_XS))
-                        .child(
-                            PresenceDot::new("ws-lane-dot", lane_presence(&lane, awaiting))
-                                .diameter(9.0),
-                        )
-                        .child(
-                            div()
-                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_M))
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(to_rgba(theme.text_primary))
-                                .child(SharedString::from(format!(
-                                    "{repo_name} / {}",
-                                    lane.address.name
-                                ))),
-                        ),
-                )
-                .child(meta_pills),
-        )
-        .child(
-            div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap(logical_px(tokens::SPACING_XS))
@@ -737,6 +755,30 @@ fn render_new_pane_popover(shell: &VpShell, lane: &str, cx: &mut Context<VpShell
 }
 
 #[must_use]
+fn workspace_branch_label(lane: &LaneInfo) -> Option<String> {
+    lane_branch(lane)
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(str::to_string)
+        .or_else(|| lane_branch_trimmed(lane))
+}
+
+#[must_use]
+fn workspace_lane_label(raw_name: &str) -> String {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        vp_paths::ROOT_LANE_NAME.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[must_use]
+fn has_workspace_meta_pills(branch: Option<&str>, agent_label: &str) -> bool {
+    branch.is_some_and(|b| !b.trim().is_empty()) || !agent_label.trim().is_empty()
+}
+
+#[must_use]
 fn should_render_workspace_body(
     board_open: bool,
     width_mode: super::board_pane::BoardWidthMode,
@@ -810,5 +852,36 @@ mod tests {
             true,
             BoardWidthMode::Maximized
         ));
+    }
+
+    #[test]
+    fn workspace_header_meta_pills_omit_address_and_hide_empty_row() {
+        assert!(!has_workspace_meta_pills(None, ""));
+        assert!(!has_workspace_meta_pills(Some("   "), " \t "));
+        assert!(has_workspace_meta_pills(Some("nightly"), ""));
+        assert!(has_workspace_meta_pills(None, "claude"));
+        assert!(has_workspace_meta_pills(Some("wip/feat"), "agy"));
+
+        assert_eq!(workspace_lane_label("lead"), "lead");
+        assert_eq!(workspace_lane_label("  gpui-font  "), "gpui-font");
+        assert_eq!(workspace_lane_label(""), vp_paths::ROOT_LANE_NAME);
+        assert_eq!(workspace_lane_label("   "), vp_paths::ROOT_LANE_NAME);
+
+        let ws_branch_lane: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+            "branch": "   "
+        }))
+        .unwrap();
+        assert_eq!(workspace_branch_label(&ws_branch_lane), None);
+
+        let trimmed_branch_lane: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+            "branch": "  nightly  "
+        }))
+        .unwrap();
+        assert_eq!(
+            workspace_branch_label(&trimmed_branch_lane).as_deref(),
+            Some("nightly")
+        );
     }
 }
