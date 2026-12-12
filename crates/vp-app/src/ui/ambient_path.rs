@@ -389,8 +389,11 @@ const COMET_TAIL_LAYERS: [(f32, f32, f32); 7] = [
     (0.18, 0.15, 1.00),
     (0.12, 0.17, 1.05),
 ];
-/// 先端コア（最前部の芯のある輝き）の長さ・濃さ・太さ。
+/// 先端コア（最前部の芯のある輝き）の長さの上限・濃さ・太さ。長さは尾の 10% までに抑え、
+/// 短い枝でも核がいちばん短い層（= 先頭が抜けると最初に消える層）になるようにする。
 const COMET_CORE: (f32, f32, f32) = (3.0, 0.55, 1.10);
+/// 核の長さの、尾の長さに対する上限の割合（尾の最短層 0.12 より短く保つ）。
+const COMET_CORE_MAX_FRAC: f32 = 0.1;
 
 /// 先頭 `head` の彗星を、パス `[0, total]` にクランプした層の区間に分ける。
 /// `head` は `0` から `total + tail_len` まで進む。先頭が終端を越えた後も尾の区間は終端まで残り、
@@ -414,7 +417,11 @@ pub(crate) fn comet_layers(head: f32, total: f32, tail_len: f32) -> Vec<CometLay
         push(tail_len * len_frac, alpha, width_scale);
     }
     let (core_len, core_alpha, core_width) = COMET_CORE;
-    push(core_len, core_alpha, core_width);
+    push(
+        core_len.min(tail_len * COMET_CORE_MAX_FRAC),
+        core_alpha,
+        core_width,
+    );
     layers
 }
 
@@ -796,6 +803,24 @@ mod tests {
         let core = layers.last().unwrap();
         assert!((2.0..=4.0).contains(&(core.end - core.start)));
         assert!(core.alpha > layers[0].alpha * 3.0);
+    }
+
+    #[test]
+    fn short_branch_tails_keep_the_core_shortest_so_it_fades_first() {
+        // ツリーの枝は短い（尾 6px 程度）。核が尾を占めたり、薄い層より後まで残ったりしない
+        for tail in [6.0_f32, 17.0, 24.0] {
+            let layers = comet_layers(50.0, 100.0, tail);
+            assert_eq!(layers.len(), 8, "tail={tail}");
+            for w in layers.windows(2) {
+                assert!(w[0].start <= w[1].start, "tail={tail}: longer layers first");
+                assert!(w[0].alpha <= w[1].alpha, "tail={tail}: longer is fainter");
+            }
+            let core = layers.last().unwrap();
+            assert!(core.end - core.start <= tail * 0.1 + 1e-4, "tail={tail}");
+            // 先頭が少し抜けたら、最初に消えるのは核
+            let passed = comet_layers(100.0 + (core.end - core.start) + 0.2, 100.0, tail);
+            assert!(passed.iter().all(|l| l.alpha < COMET_CORE.1), "tail={tail}");
+        }
     }
 
     #[test]
