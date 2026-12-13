@@ -2,7 +2,8 @@
 //! 突き合わせ、タブ操作（solo / ⌘ で並列トグル）、session ごとの状態語（working / idle / you）、
 //! スプリッタのドラッグ量の正規化。描画は `workspace.rs`、永続化は `SessionState::lane_pane_layouts`。
 //!
-//! pane id は `s<session key>`（`PaneStructure` の id は空白と `|` `/` `~` を禁じるので数字だけにしない）。
+//! pane id は `s<session key>`。数字だけでも `PaneStructure` の id としては通るが、保存値を読んだとき
+//! session 由来の id かどうかを見分けられるよう接頭辞を付ける（`s` で始まらない id は捨てる）。
 
 use creo_ui_gpui::{PaneLayout, PaneSplitter, PresenceState};
 
@@ -122,6 +123,34 @@ pub(crate) fn reconcile_lane_pane_layout(
         layout.solo(first);
     }
     layout
+}
+
+/// タブ操作で daemon に focus を要求してから、daemon がそれを反映するまでの保留。
+/// 要求前に作られた古い snapshot が focused を一瞬戻しても、`reconcile_lane_pane_layout` が
+/// 隠したペインを `admit` して勝手に分割に戻さないよう、この間は要求した session を focus とみなす。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PendingFocus {
+    pub(crate) session: u32,
+    pub(crate) since: std::time::Instant,
+}
+
+/// 保留がこれより古ければ、daemon の返事が来なかった（要求失敗など）とみなして daemon の値に戻す。
+pub(crate) const PENDING_FOCUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// layout の突き合わせに使う focus と、保留を残すかどうか。
+#[must_use]
+pub(crate) fn effective_focus(
+    pending: Option<PendingFocus>,
+    reported: u32,
+    now: std::time::Instant,
+) -> (u32, bool) {
+    match pending {
+        Some(p) if p.session == reported => (reported, false),
+        Some(p) if now.saturating_duration_since(p.since) <= PENDING_FOCUS_TIMEOUT => {
+            (p.session, true)
+        }
+        _ => (reported, false),
+    }
 }
 
 /// タブを押したときに layout をどう変えるか。
@@ -605,5 +634,50 @@ mod tests {
         assert!(apply_splitter_drag(&mut stacked, &row, -50.0, 500.0, 140.0));
         let rows = &stacked.resolve_columns()[0].panes;
         assert!((rows[0].height_fraction - 0.4).abs() < 1e-4);
+    }
+
+    #[test]
+    fn pending_focus_wins_over_a_stale_snapshot_until_confirmed_or_expired() {
+        let t0 = std::time::Instant::now();
+        let pending = Some(PendingFocus {
+            session: 2,
+            since: t0,
+        });
+        // 古い snapshot（focused=1）が来ても、要求中の 2 を使い、保留は残す
+        assert_eq!(
+            effective_focus(pending, 1, t0 + std::time::Duration::from_millis(100)),
+            (2, true)
+        );
+        // daemon が追いついたら保留を外す
+        assert_eq!(
+            effective_focus(pending, 2, t0 + std::time::Duration::from_millis(100)),
+            (2, false)
+        );
+        // 返事が来ないまま期限を過ぎたら daemon の値に戻す
+        assert_eq!(
+            effective_focus(
+                pending,
+                1,
+                t0 + PENDING_FOCUS_TIMEOUT + std::time::Duration::from_millis(1)
+            ),
+            (1, false)
+        );
+        assert_eq!(effective_focus(None, 3, t0), (3, false));
+    }
+
+    #[test]
+    fn solo_then_stale_focused_snapshot_stays_solo() {
+        let t0 = std::time::Instant::now();
+        let mut layout = PaneLayout::from_notation_equal("s1 | s2").unwrap();
+        let next = apply_tab_click(&mut layout, TabClick::Solo, 2, 1);
+        assert_eq!(next, Some(2));
+        let pending = Some(PendingFocus {
+            session: 2,
+            since: t0,
+        });
+        // 古い snapshot: daemon はまだ focused=1 と言っている
+        let (focus, _) = effective_focus(pending, 1, t0);
+        let layout = reconcile_lane_pane_layout(Some(&layout), &[1, 2], focus);
+        assert_eq!(visible_session_keys(&layout), vec![2]);
     }
 }

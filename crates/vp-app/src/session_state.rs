@@ -817,19 +817,14 @@ mod lane_pane_layout_tests {
     }
 
     #[test]
-    fn lane_pane_layouts_survive_a_downgrade_style_read() {
-        // 旧版（この field を知らない版）が読む想定: unknown field で失敗しないこと
-        #[derive(serde::Deserialize)]
-        struct OldSessionState {
-            #[serde(default)]
-            #[allow(dead_code)]
-            active_lane_address: Option<String>,
-        }
-        let mut state = SessionState::default();
-        state
-            .lane_pane_layouts
-            .insert("vp/lane/gpui".into(), PaneLayout::from_single("s1"));
-        let json = serde_json::to_string(&state).unwrap();
-        assert!(serde_json::from_str::<OldSessionState>(&json).is_ok());
+    fn session_state_ignores_keys_it_does_not_know() {
+        // 旧版がこの key を知らずに読むのと同じ性質を、実物の SessionState で確かめる:
+        // 知らない key（ここでは将来の key）があっても file ごと捨てない（deny_unknown_fields を付けていない）
+        let json = r#"{"lane_pane_layouts":{"vp/lane/gpui":{"structure":{"columns":[{"panes":["s1"]}]},"attention":{"s1":1.0}}},"future_key":{"x":1}}"#;
+        let state: SessionState = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            state.lane_pane_layouts["vp/lane/gpui"],
+            PaneLayout::from_single("s1")
+        );
     }
 }

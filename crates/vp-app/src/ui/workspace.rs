@@ -1082,21 +1082,26 @@ fn render_console_pane_body(
     }
 
     toolbar_right = toolbar_right
-        .child(
-            render_ground_chip(
+        .child({
+            let copy_chip = render_ground_chip(
                 SharedString::from(format!("ws-term-copy-{addr}-{}", entry.key)),
                 "Copy",
                 None,
                 false,
                 !has_selection,
                 &theme,
-            )
-            .on_click(move |_ev, _win, cx| {
-                copy_view.update(cx, |v, cx| {
-                    v.copy_selection(cx);
-                });
-            }),
-        )
+            );
+            // 選択が無いときは押せない（disabled のチップには click を付けない）
+            if has_selection {
+                copy_chip.on_click(move |_ev, _win, cx| {
+                    copy_view.update(cx, |v, cx| {
+                        v.copy_selection(cx);
+                    });
+                })
+            } else {
+                copy_chip
+            }
+        })
         .child(
             render_ground_chip(
                 SharedString::from(format!("ws-term-paste-{addr}-{}", entry.key)),
@@ -1358,6 +1363,14 @@ impl VpShell {
         live_keys: &[u32],
         focused: u32,
     ) -> creo_ui_gpui::PaneLayout {
+        let (focused, keep_pending) = super::workspace_panes::effective_focus(
+            self.pane_pending_focus.get(lane).copied(),
+            focused,
+            std::time::Instant::now(),
+        );
+        if !keep_pending {
+            self.pane_pending_focus.remove(lane);
+        }
         let layouts = &mut self.ui.persist.session.lane_pane_layouts;
         let next = super::workspace_panes::reconcile_lane_pane_layout(
             layouts.get(lane),
@@ -1400,6 +1413,13 @@ impl VpShell {
             .insert(lane.clone(), layout);
         self.ui.persist.save();
         if let Some(next) = next_focus {
+            self.pane_pending_focus.insert(
+                lane.clone(),
+                super::workspace_panes::PendingFocus {
+                    session: next,
+                    since: std::time::Instant::now(),
+                },
+            );
             self.select_session(lane, next, cx);
         }
         cx.notify();
