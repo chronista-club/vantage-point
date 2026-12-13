@@ -648,7 +648,7 @@ struct SessionTabView<'a> {
     show_split_toggle: bool,
 }
 
-/// タブの見た目の段: focused（枠 + 面）/ 並列表示に含まれる（面だけ）/ 隠れている（地のまま）。
+/// タブの見た目の段: focused（brand 色の枠 + 面）/ 並列表示に含まれる（控えめな枠 + 強調面）/ 隠れている（地のまま）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SessionTabEmphasis {
     Focused,

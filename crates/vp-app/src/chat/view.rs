@@ -687,7 +687,7 @@ impl ChatUiState {
             let val = input.read(cx).text().to_string();
             if val != last_seen {
                 last_seen = val.clone();
-                shell.set_active_codex_draft(&req, &fid, val, cx);
+                shell.set_codex_draft(&req, &fid, val, cx);
             }
         })
         .detach();
@@ -827,6 +827,23 @@ impl ChatUiState {
             }
         }
     }
+}
+
+/// Codex の対話要求 `request_id` を持っている `(lane, session)`（無ければ `None`）。
+#[must_use]
+fn codex_request_owner(
+    chat_models: &HashMap<String, HashMap<u32, ChatState>>,
+    request_id: &str,
+) -> Option<(String, u32)> {
+    chat_models.iter().find_map(|(lane, sessions)| {
+        sessions.iter().find_map(|(session, st)| {
+            st.codex_interactions
+                .requests
+                .iter()
+                .any(|r| r.request_id == request_id)
+                .then(|| (lane.clone(), *session))
+        })
+    })
 }
 
 /// Pure guard validating whether a Codex queue item edit can be saved right now
@@ -2952,7 +2969,7 @@ fn render_codex_interaction_card(
                     .size(CreoButtonSize::S)
                     .selected(completed)
                     .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                        shell.set_active_codex_draft(
+                        shell.set_codex_draft(
                             &req_id,
                             "url-complete",
                             if completed { "false" } else { "true" }.to_string(),
@@ -3124,12 +3141,7 @@ fn render_codex_interaction_card(
                                 .selected(cur_scope == "turn")
                                 .on_click(cx.listener(
                                     move |shell, _ev, _win, cx| {
-                                        shell.set_active_codex_draft(
-                                            &req_t,
-                                            "scope",
-                                            "turn".into(),
-                                            cx,
-                                        );
+                                        shell.set_codex_draft(&req_t, "scope", "turn".into(), cx);
                                     },
                                 )),
                             )
@@ -3143,7 +3155,7 @@ fn render_codex_interaction_card(
                                 .selected(cur_scope == "session")
                                 .on_click(cx.listener(
                                     move |shell, _ev, _win, cx| {
-                                        shell.set_active_codex_draft(
+                                        shell.set_codex_draft(
                                             &req_s,
                                             "scope",
                                             "session".into(),
@@ -3169,7 +3181,7 @@ fn render_codex_interaction_card(
                         .selected(checked)
                         .on_click(cx.listener(
                             move |shell, _ev, _win, cx| {
-                                shell.set_active_codex_draft(
+                                shell.set_codex_draft(
                                     &req_id,
                                     &q_id,
                                     if checked { "deny" } else { "allow" }.into(),
@@ -3217,7 +3229,7 @@ fn render_codex_interaction_card(
                                             input.set_text(lbl.clone(), win, cx);
                                         });
                                     }
-                                    shell.set_active_codex_draft(&req_id, &q_id, lbl.clone(), cx);
+                                    shell.set_codex_draft(&req_id, &q_id, lbl.clone(), cx);
                                 },
                             )),
                         );
@@ -4677,14 +4689,16 @@ impl VpShell {
         cx.notify();
     }
 
-    pub(crate) fn set_active_codex_draft(
+    /// Codex の対話要求（質問・権限・elicitation）の下書きを、その要求を出した session に書く。
+    /// 宛先は request id から引くので、並列表示でキーボードや UI の focus が別のペインにあってもずれない。
+    pub(crate) fn set_codex_draft(
         &mut self,
         request_id: &str,
         key: &str,
         value: String,
         cx: &mut Context<Self>,
     ) {
-        if let Some((lane, session)) = self.active_lane_and_session()
+        if let Some((lane, session)) = codex_request_owner(&self.ui.chat_models, request_id)
             && let Some(st) = self
                 .ui
                 .chat_models
@@ -5707,6 +5721,31 @@ mod tests {
         assert!(!st.expanded_tools.contains(&("lane-a".to_string(), 2, 7)));
         assert!(st.attachment_error_for("lane-a", 1).is_some());
         assert!(st.attachment_error_for("lane-a", 2).is_none());
+    }
+
+    #[test]
+    fn codex_draft_goes_to_the_session_that_owns_the_request() {
+        let interaction = |id: &str| -> crate::chat::model::CodexInteraction {
+            serde_json::from_value(serde_json::json!({ "request_id": id })).unwrap()
+        };
+        let mut models: HashMap<String, HashMap<u32, ChatState>> = HashMap::new();
+        let mut a = ChatState::default();
+        a.codex_interactions.requests.push(interaction("req-a"));
+        let mut b = ChatState::default();
+        b.codex_interactions.requests.push(interaction("req-b"));
+        models.entry("lane-x".into()).or_default().insert(1, a);
+        models.entry("lane-x".into()).or_default().insert(2, b);
+
+        // 並列表示でキーボードや UI の focus がどこにあっても、要求を出した session に書く
+        assert_eq!(
+            codex_request_owner(&models, "req-a"),
+            Some(("lane-x".to_string(), 1))
+        );
+        assert_eq!(
+            codex_request_owner(&models, "req-b"),
+            Some(("lane-x".to_string(), 2))
+        );
+        assert_eq!(codex_request_owner(&models, "req-gone"), None);
     }
 
     #[test]
