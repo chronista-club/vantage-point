@@ -907,7 +907,7 @@ pub(crate) fn render_engine_strip(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::model::{CodexConfigView, CodexPermissionChoice};
+    use crate::chat::model::{ChatItem, CodexConfigView, CodexPermissionChoice};
     use crate::daemon_wire::ChoiceWire;
 
     fn entry(agent: &str) -> LaneSessionEntryWire {
@@ -1129,6 +1129,27 @@ mod tests {
         );
         assert_eq!(
             composer_sweep_activity(&streaming, true),
+            AmbientFlowActivity::NeedsYou
+        );
+
+        // 未回答の質問・承認（会話が Awaiting）なら、lane 側が静かでも引力で誘導する
+        let mut awaiting = ChatState::default();
+        awaiting.items.push(ChatItem::Prompt {
+            id: 1,
+            request_id: "req-1".into(),
+            questions: Vec::new(),
+            answered: false,
+            answers: Default::default(),
+            permission: None,
+            decision: None,
+            expired: false,
+        });
+        assert_eq!(
+            awaiting.derive_status().kind,
+            ConversationStatusKind::Awaiting
+        );
+        assert_eq!(
+            composer_sweep_activity(&awaiting, false),
             AmbientFlowActivity::NeedsYou
         );
     }

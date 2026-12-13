@@ -4240,7 +4240,7 @@ fn render_focus_lane_item(
     };
 
     // 3 段ネストツリーのガター（`project > ╰─ lead > ├─ sub-lane / ╰─ sub-lane`）。
-    // 幾何は `focus_lane_guides`、描画は極細の canvas 線（稼働中の枝だけシングルスイープ）。
+    // 幾何は `focus_lane_guides`、描画は極細の canvas 線（稼働中・応答待ちの枝だけシングルスイープ）。
     let guides = focus_lane_guides(opts.role, lane_row_dot_center_y(metrics.card_padding));
     let working = is_lane_working(lane);
     // 拍単位の遅れ: 行の枝 = 1/4 拍、子の幹 = 1/2 拍、Subagent の枝 = 1/8 拍ずつ（親 → 子へ伝わる）
@@ -4296,7 +4296,8 @@ fn render_focus_lane_item(
                     + 1.0,
             )
         };
-        // 通電中は外周リングの下端から生やす（内側の暗い隙間を幹が貫かない）
+        // 通電中は外周リングの下端から生やす（内側の暗い隙間を幹が貫かない）。この lane が応答待ちなら
+        // 幹も引力で流れる（Subagent の枝そのものは稼働中のまま）
         row_body = row_body.child(render_tree_stub_overlay(
             0.0,
             dot_x,
@@ -4305,8 +4306,9 @@ fn render_focus_lane_item(
                 &theme,
                 opts.tuning,
                 BranchFlags {
+                    is_active: false,
                     is_working: true,
-                    ..BranchFlags::default()
+                    is_needs_you: needs_you,
                 },
                 CHILD_STUB_DELAY_BEATS,
             ),
