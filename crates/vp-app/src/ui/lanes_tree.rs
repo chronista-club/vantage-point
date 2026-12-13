@@ -1,8 +1,9 @@
 //! Lanes サイドバーの 3 段ネストツリー（`project > lead > sub-lane`）のガイド線と、
 //! 幾何の定数。
 //!
-//! - ガイド線は `canvas` の極細の丸エルボー線（地トーン）。稼働中の枝だけ、[`super::ambient_path`]
-//!   のシングルスイープで親から子へ 1 本の淡い光が間合いを置いて通る
+//! - ガイド線は `canvas` の極細の丸エルボー線（地トーン）。稼働中・応答待ちの枝だけ、
+//!   [`super::ambient_path`] のシングルスイープで親から子へ 1 本の淡い光が拍の間合いを置いて通る
+//!   （応答待ち = `needs_you` は引力で子へ加速し、視線を誘導する）
 //! - 幾何（どこに幹を立て、どこで枝を折るか）は純粋関数 [`tree_guide_polylines`] に閉じ込め、
 //!   描画（[`tree_guide_canvas`]）と分けてテストする
 
@@ -10,8 +11,8 @@ use creo_ui_gpui::{CreoTheme, logical_px, to_rgba};
 use gpui::{AnyElement, Bounds, IntoElement, ParentElement, Pixels, Rgba, Styled, canvas, div};
 
 use super::ambient_path::{
-    AmbientFlowActivity, AmbientPolyline, AmbientTuning, BRANCH_SWEEP, SweepSpec,
-    ambient_elapsed_secs, paint_guide_line, paint_single_sweep, sweep_progress,
+    AmbientFlowActivity, AmbientPolyline, AmbientTuning, SweepSpec, ambient_elapsed_secs,
+    paint_guide_line, paint_single_sweep, rhythm_sweep_progress,
 };
 
 // ── 幾何の定数 ─────────────────────────────────────────────────────────────────────────────
@@ -196,25 +197,29 @@ pub(crate) struct TreeGuideStyle {
     pub(crate) line_color: Rgba,
     /// ガイド線の濃さ。
     pub(crate) line_alpha: f32,
-    /// 稼働中に通るスイープの光の色。
+    /// 稼働中・応答待ちに通るスイープの光の色（`needs_you` でも色は変えず、重力だけで誘導する）。
     pub(crate) sweep_color: Rgba,
     pub(crate) activity: AmbientFlowActivity,
     pub(crate) tuning: AmbientTuning,
-    /// スイープの通過時刻のずらし（秒）。
-    pub(crate) phase_secs: f32,
+    /// スイープの遅れ（拍）。正なら親より遅れて通り、親 → 子へ光が伝わる。
+    pub(crate) delay_beats: f32,
 }
 
 impl TreeGuideStyle {
     /// 枝の状態から色と動きを決める。アクティブな枝は `brand_primary` の線、それ以外は地トーンの
-    /// 極細線。稼働中の枝だけ、親から子へ 1 本の淡い光が間合いを置いて通る。
+    /// 極細線。稼働中・応答待ちの枝だけ、親から子へ 1 本の淡い光が拍の間合いを置いて通る。
     #[must_use]
     pub(crate) fn for_branch(
         theme: &CreoTheme,
         tuning: AmbientTuning,
-        is_active: bool,
-        is_working: bool,
-        phase_secs: f32,
+        flags: BranchFlags,
+        delay_beats: f32,
     ) -> Self {
+        let BranchFlags {
+            is_active,
+            is_working,
+            is_needs_you,
+        } = flags;
         let (line_color, line_alpha) = if is_active {
             (to_rgba(theme.brand_primary), 0.85)
         } else {
@@ -224,17 +229,32 @@ impl TreeGuideStyle {
             line_color,
             line_alpha,
             sweep_color: to_rgba(theme.brand_primary),
-            activity: branch_activity(is_active, is_working),
+            activity: branch_activity(is_active, is_working, is_needs_you),
             tuning,
-            phase_secs,
+            delay_beats,
         }
     }
 }
 
-/// 稼働中（`is_lane_working`）は `Active`、選択中は `Focused`、それ以外は `Calm`。
+/// 枝の状態（選択中・稼働中・応答待ち）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct BranchFlags {
+    pub(crate) is_active: bool,
+    pub(crate) is_working: bool,
+    pub(crate) is_needs_you: bool,
+}
+
+/// 応答待ち（`is_lane_needs_you`）は `NeedsYou`、稼働中（`is_lane_working`）は `Active`、
+/// 選択中は `Focused`、それ以外は `Calm`。
 #[must_use]
-pub(crate) fn branch_activity(is_active: bool, is_working: bool) -> AmbientFlowActivity {
-    if is_working {
+pub(crate) fn branch_activity(
+    is_active: bool,
+    is_working: bool,
+    is_needs_you: bool,
+) -> AmbientFlowActivity {
+    if is_needs_you {
+        AmbientFlowActivity::NeedsYou
+    } else if is_working {
         AmbientFlowActivity::Active
     } else if is_active {
         AmbientFlowActivity::Focused
@@ -271,8 +291,8 @@ impl TreeGuideStyles {
 }
 
 /// ガイド線を描く `canvas`（親の大きさいっぱい。呼び出し側で幅・位置を決める）。
-/// 線は常に静止して描き、稼働中の部分にだけシングルスイープを重ねる。次のフレームを要求するのは
-/// そのときだけ。
+/// 線は常に静止して描き、稼働中・応答待ちの部分にだけシングルスイープを重ねる（向きは `vp-rhythm`、
+/// 遅れは拍、進み方は状態の重力）。次のフレームを要求するのはそのときだけ。
 pub(crate) fn tree_guide_canvas(
     guide: TreeGuide,
     styles: TreeGuideStyles,
@@ -301,16 +321,18 @@ pub(crate) fn tree_guide_canvas(
                     continue;
                 }
                 animating = true;
-                if let Some(progress) = sweep_progress(
+                let delay_secs = style.delay_beats * style.tuning.beat_secs();
+                if let Some(progress) = rhythm_sweep_progress(
                     elapsed,
-                    BRANCH_SWEEP,
-                    style.tuning.speed_mult,
-                    style.phase_secs,
+                    style.tuning.branch_timing(),
+                    delay_secs,
+                    style.activity.effective_gravity(style.tuning.gravity),
                 ) {
+                    let oriented = poly.oriented(style.tuning.dir_x, style.tuning.dir_y);
                     paint_single_sweep(
                         window,
                         bounds.origin,
-                        poly,
+                        &oriented,
                         SweepSpec {
                             color: style.sweep_color,
                             width_px: 1.5,
@@ -673,10 +695,64 @@ mod tests {
     }
 
     #[test]
-    fn branch_activity_prefers_working_then_selected() {
-        assert_eq!(branch_activity(false, true), AmbientFlowActivity::Active);
-        assert_eq!(branch_activity(true, true), AmbientFlowActivity::Active);
-        assert_eq!(branch_activity(true, false), AmbientFlowActivity::Focused);
-        assert_eq!(branch_activity(false, false), AmbientFlowActivity::Calm);
+    fn branch_activity_prefers_needs_you_then_working_then_selected() {
+        assert_eq!(
+            branch_activity(false, false, true),
+            AmbientFlowActivity::NeedsYou
+        );
+        assert_eq!(
+            branch_activity(true, true, true),
+            AmbientFlowActivity::NeedsYou
+        );
+        assert_eq!(
+            branch_activity(false, true, false),
+            AmbientFlowActivity::Active
+        );
+        assert_eq!(
+            branch_activity(true, true, false),
+            AmbientFlowActivity::Active
+        );
+        assert_eq!(
+            branch_activity(true, false, false),
+            AmbientFlowActivity::Focused
+        );
+        assert_eq!(
+            branch_activity(false, false, false),
+            AmbientFlowActivity::Calm
+        );
+    }
+
+    #[test]
+    fn default_tree_polylines_already_flow_right_and_down() {
+        // 既定の向き（右・下）では、幾何の描き順をそのまま流れる（反転しない）
+        use super::super::ambient_path::{HorizontalFlow, VerticalFlow};
+        let guides = [
+            TreeGuide::Trunk {
+                trunk_x: TREE_L1_TRUNK_X,
+            },
+            TreeGuide::Tee {
+                trunk_x: TREE_L1_TRUNK_X,
+                branch_y: 12.0,
+                end_x: TREE_BRANCH_END_X,
+            },
+            TreeGuide::Elbow {
+                trunk_x: TREE_L1_TRUNK_X,
+                branch_y: 12.0,
+                end_x: TREE_BRANCH_END_X,
+            },
+            TreeGuide::Stub {
+                trunk_x: TREE_L2_TRUNK_X,
+                top_y: 4.0,
+            },
+        ];
+        let mut checked = 0;
+        for guide in guides {
+            for (poly, _) in tree_guide_polylines(guide, 30.0) {
+                let o = poly.oriented(HorizontalFlow::Right, VerticalFlow::Down);
+                assert_eq!(o.points(), poly.points(), "{guide:?}");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 4);
     }
 }

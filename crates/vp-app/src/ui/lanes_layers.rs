@@ -3,8 +3,8 @@
 //! 描画（`lanes_panel`）から切り離した純粋関数だけを置く:
 //! - [`display_repo_name`]: Repo slug を決定論的に表示名へ（略語テーブルなし）
 //! - `PROCESSINGS` の並び（ピン → needs_you → 熱対流）と、ホバー中の並び凍結
-//! - creo-rhythm の半拍（82.7 BPM ≈ 363ms）で席替えする FLIP グライドの補間（イージングは
-//!   [`super::ambient_path::viscous_drag`]）
+//! - `vp-rhythm` の半拍（既定 82.7 BPM ≈ 363ms、Live Editor の `rhythm.bpm` に連動）で席替えする
+//!   FLIP グライドの補間（イージングは [`super::ambient_path::viscous_drag`]）
 //! - 通電ネオン ON / スイッチ OFF（消灯ネオン管）の明度
 //! - `CURRENT` の地トークン（`Tier` / `~dirty` / `↑↓` / `merged`）とセッションチップ
 
@@ -161,10 +161,17 @@ pub fn apply_frozen_order(frozen: &[String], latest: &[String]) -> Vec<String> {
     out
 }
 
-// ── FLIP グライド（creo-rhythm 半拍） ───────────────────────────────────────────────────────
+// ── FLIP グライド（vp-rhythm 半拍） ─────────────────────────────────────────────────────────
 
-/// 席替えの長さ = creo-rhythm の半拍（60 / 82.7 / 2 ≈ 0.363s）。
+/// 既定テンポでの席替えの長さ = `vp-rhythm` の半拍（60 / 82.7 / 2 ≈ 0.363s）。
 pub const FLIP_GLIDE_DURATION: Duration = Duration::from_millis(363);
+
+/// `bpm` の半拍（`60 / bpm / 2` 秒）。`bpm` は `vp-rhythm` の範囲に収め、非有限・0 以下は既定 82.7。
+#[must_use]
+pub fn flip_glide_duration_for_bpm(bpm: f32) -> Duration {
+    let bpm = super::ambient_path::safe_bpm(bpm);
+    Duration::from_secs_f32(60.0 / bpm / 2.0)
+}
 /// アニメーションの 1 コマ。
 pub const FLIP_FRAME: Duration = Duration::from_millis(16);
 
@@ -173,17 +180,39 @@ pub const FLIP_FRAME: Duration = Duration::from_millis(16);
 pub struct FlipTrack {
     pub from_dy: f32,
     pub started_at: Instant,
+    /// 滑り切るまでの長さ（作った時点の半拍）。
+    pub duration: Duration,
 }
 
 impl FlipTrack {
+    /// 既定テンポの半拍（[`FLIP_GLIDE_DURATION`]）で滑る席替え。
+    #[must_use]
+    pub fn new(from_dy: f32, started_at: Instant) -> Self {
+        Self {
+            from_dy,
+            started_at,
+            duration: FLIP_GLIDE_DURATION,
+        }
+    }
+
+    /// ライブの `bpm` の半拍（[`flip_glide_duration_for_bpm`]）で滑る席替え。
+    #[must_use]
+    pub fn with_bpm(from_dy: f32, started_at: Instant, bpm: f32) -> Self {
+        Self {
+            from_dy,
+            started_at,
+            duration: flip_glide_duration_for_bpm(bpm),
+        }
+    }
+
     /// `now` での縦ずれ（`from_dy → 0`）。終わっていれば `None`。
     #[must_use]
     pub fn offset_at(&self, now: Instant) -> Option<f32> {
         let elapsed = now.saturating_duration_since(self.started_at);
-        if elapsed >= FLIP_GLIDE_DURATION {
+        if elapsed >= self.duration {
             return None;
         }
-        let u = elapsed.as_secs_f32() / FLIP_GLIDE_DURATION.as_secs_f32();
+        let u = elapsed.as_secs_f32() / self.duration.as_secs_f32().max(1e-3);
         // 粘性イージング `1 - (1 - u)^2.15`（ツリーのスイープと同じ式）
         Some(self.from_dy * (1.0 - super::ambient_path::viscous_drag(u)))
     }
@@ -635,18 +664,42 @@ mod tests {
     }
 
     #[test]
-    fn flip_glide_is_half_beat_of_creo_rhythm() {
+    fn flip_glide_is_half_beat_of_vp_rhythm() {
         let half_beat_ms = 60_000.0 / super::super::ambient_path::RHYTHM_BPM / 2.0;
         assert!((FLIP_GLIDE_DURATION.as_millis() as f64 - half_beat_ms).abs() < 1.0);
+        // 既定 82.7 BPM の半拍は定数と一致する
+        let live = flip_glide_duration_for_bpm(82.7);
+        assert!((live.as_secs_f64() * 1000.0 - half_beat_ms).abs() < 1.0);
+    }
+
+    #[test]
+    fn flip_glide_follows_live_bpm_and_guards_broken_values() {
+        assert!((flip_glide_duration_for_bpm(120.0).as_secs_f32() - 0.25).abs() < 1e-4);
+        assert!((flip_glide_duration_for_bpm(60.0).as_secs_f32() - 0.5).abs() < 1e-4);
+        let default = flip_glide_duration_for_bpm(82.7);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -5.0] {
+            assert_eq!(flip_glide_duration_for_bpm(bad), default, "bpm={bad}");
+        }
+        // 範囲外は 30..=240 BPM に収める（半拍 1.0s .. 0.125s）
+        assert!((flip_glide_duration_for_bpm(1.0).as_secs_f32() - 1.0).abs() < 1e-4);
+        assert!((flip_glide_duration_for_bpm(9_999.0).as_secs_f32() - 0.125).abs() < 1e-4);
+    }
+
+    #[test]
+    fn flip_track_with_bpm_uses_its_own_duration() {
+        let t0 = Instant::now();
+        let fast = FlipTrack::with_bpm(40.0, t0, 120.0);
+        assert_eq!(fast.duration, flip_glide_duration_for_bpm(120.0));
+        assert!(fast.offset_at(t0 + Duration::from_millis(200)).is_some());
+        assert_eq!(fast.offset_at(t0 + Duration::from_millis(250)), None);
+        let compat = FlipTrack::new(40.0, t0);
+        assert_eq!(compat.duration, FLIP_GLIDE_DURATION);
     }
 
     #[test]
     fn flip_track_glides_from_dy_to_zero_and_ends() {
         let t0 = Instant::now();
-        let track = FlipTrack {
-            from_dy: 40.0,
-            started_at: t0,
-        };
+        let track = FlipTrack::new(40.0, t0);
         assert_eq!(track.offset_at(t0), Some(40.0));
         let mid = track
             .offset_at(t0 + FLIP_GLIDE_DURATION / 2)

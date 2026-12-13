@@ -5,7 +5,7 @@
 //!   `SubStatusWire` の地トークン / 複数セッションチップ / 稼働中 Subagent の子枝 / inline Wire inbox /
 //!   Local URLs / Pin / Restart / Delete
 //! - ③ `PROCESSINGS` 引き出し（既定は閉）: 全稼働 Repo / lane。ピン → needs_you → 熱対流の順、
-//!   ホバー中は並びを凍結し、席替えは creo-rhythm 半拍（363ms）の FLIP グライド
+//!   ホバー中は並びを凍結し、席替えは vp-rhythm 半拍（既定 363ms、`rhythm.bpm` に連動）の FLIP グライド
 //! - ④ `PAUSED` 引き出し（既定は閉）: 停止中 Repo。`PROCESSINGS` と排他のアコーディオン
 //!
 //! 全層で「選択中の 1 lane だけが通電して光る」（通電ネオン ON / 消灯ネオン管、[`super::lanes_layers`]）。
@@ -28,7 +28,7 @@ use gpui::{
 };
 
 use super::VpShell;
-use super::ambient_path::AmbientTuning;
+use super::ambient_path::{AmbientFlowActivity, AmbientTuning};
 use super::devices_panel::{
     PIN_SLOT_COUNT, PinLaneTarget, PinSettings, resolve_assignable_lane, restore_pin_settings,
 };
@@ -44,7 +44,7 @@ use super::lanes_layers::{
     visible_dots_and_overflow,
 };
 use super::lanes_tree::{
-    FocusLaneRole, LANE_ROW_BORDER_PX, LANE_TITLE_LINE_PX, LEAD_DOT_DIAMETER_PX,
+    BranchFlags, FocusLaneRole, LANE_ROW_BORDER_PX, LANE_TITLE_LINE_PX, LEAD_DOT_DIAMETER_PX,
     LEAD_ROW_PAD_LEFT_PX, PROJECT_DOT_DIAMETER_PX, PROJECT_HEADER_PAD_X_PX, PROJECT_HEADER_ROW_PX,
     SUB_DOT_DIAMETER_PX, SUB_ROW_PAD_LEFT_PX, SUB_ROW_WRAP_PAD_Y_PX, TREE_L1_TRUNK_X,
     TREE_L2_TRUNK_X, TreeGuide, TreeGuideStyle, TreeGuideStyles, focus_lane_guides,
@@ -369,7 +369,7 @@ impl LanesSpatialState {
         resolved
     }
 
-    /// 描く並びを記録し、前のコマから並びが変わっていれば席替えを始める。
+    /// 描く並びを記録し、前のコマから並びが変わっていれば席替えを始める（長さはライブの `bpm` の半拍）。
     /// 席替えの描画ループを回す必要があれば `true`。
     pub(crate) fn observe_processings_order(
         &mut self,
@@ -378,6 +378,7 @@ impl LanesSpatialState {
         gap: f32,
         animate: bool,
         now: Instant,
+        bpm: f32,
     ) -> bool {
         let changed = self.processings_last_order.as_slice() != order;
         if !animate {
@@ -393,15 +394,7 @@ impl LanesSpatialState {
                 compute_flip_starts(&self.processings_last_order, measured, &offsets, order, gap);
             self.flip_tracks = starts
                 .into_iter()
-                .map(|(key, from_dy)| {
-                    (
-                        key,
-                        FlipTrack {
-                            from_dy,
-                            started_at: now,
-                        },
-                    )
-                })
+                .map(|(key, from_dy)| (key, FlipTrack::with_bpm(from_dy, now, bpm)))
                 .collect();
         }
         self.flip_tracks
@@ -1235,6 +1228,28 @@ pub(crate) fn is_lane_needs_you(
             Some("awaiting_user" | "blocked")
         )
         || wire_unread_counts.get(&addr).copied().unwrap_or(0) > 0
+}
+
+/// lane アドレスの key（chat の `lane`）から `needs_you` を求める。lane 一覧に見つかれば
+/// [`is_lane_needs_you`] と同じ判定（応答待ち・`awaiting_user` / `blocked`・未読 wire）、
+/// 見つからなければ key で引ける応答待ちと未読 wire だけで判定する。
+pub(crate) fn is_lane_key_needs_you(
+    state: &SidebarState,
+    wire_unread_counts: &HashMap<String, usize>,
+    lane_key: &str,
+) -> bool {
+    state
+        .lanes_by_repo
+        .values()
+        .flatten()
+        .find(|l| l.address.key() == lane_key)
+        .map_or_else(
+            || {
+                state.awaiting_input.get(lane_key).copied().unwrap_or(false)
+                    || wire_unread_counts.get(lane_key).copied().unwrap_or(0) > 0
+            },
+            |lane| is_lane_needs_you(state, wire_unread_counts, lane),
+        )
 }
 
 pub(crate) fn lane_branch_trimmed(lane: &LaneInfo) -> Option<String> {
@@ -4225,11 +4240,21 @@ fn render_focus_lane_item(
     };
 
     // 3 段ネストツリーのガター（`project > ╰─ lead > ├─ sub-lane / ╰─ sub-lane`）。
-    // 幾何は `focus_lane_guides`、描画は極細の canvas 線（稼働中の枝だけシングルスイープ）。
+    // 幾何は `focus_lane_guides`、描画は極細の canvas 線（稼働中・応答待ちの枝だけシングルスイープ）。
     let guides = focus_lane_guides(opts.role, lane_row_dot_center_y(metrics.card_padding));
     let working = is_lane_working(lane);
-    let base_style = TreeGuideStyle::for_branch(&theme, opts.tuning, false, false, 0.0);
-    let branch_style = TreeGuideStyle::for_branch(&theme, opts.tuning, is_active, working, 0.21);
+    // 拍単位の遅れ: 行の枝 = 1/4 拍、子の幹 = 1/2 拍、Subagent の枝 = 1/8 拍ずつ（親 → 子へ伝わる）
+    let base_style = TreeGuideStyle::for_branch(&theme, opts.tuning, BranchFlags::default(), 0.0);
+    let branch_style = TreeGuideStyle::for_branch(
+        &theme,
+        opts.tuning,
+        BranchFlags {
+            is_active,
+            is_working: working,
+            is_needs_you: needs_you,
+        },
+        ROW_BRANCH_DELAY_BEATS,
+    );
     let row_guide_count = guides.row.len();
     let row_gutters: Vec<AnyElement> = guides
         .row
@@ -4271,12 +4296,18 @@ fn render_focus_lane_item(
                     + 1.0,
             )
         };
-        // 通電中は外周リングの下端から生やす（内側の暗い隙間を幹が貫かない）
+        // 通電中は外周リングの下端から生やす（内側の暗い隙間を幹が貫かない）。この lane が応答待ちなら
+        // 幹も引力で流れる（Subagent の枝そのものは稼働中のまま）
         row_body = row_body.child(render_tree_stub_overlay(
             0.0,
             dot_x,
             stub_top + dot_ring_stub_drop(neon),
-            TreeGuideStyle::for_branch(&theme, opts.tuning, false, true, 0.43),
+            TreeGuideStyle::for_branch(
+                &theme,
+                opts.tuning,
+                subagent_stub_flags(needs_you),
+                CHILD_STUB_DELAY_BEATS,
+            ),
         ));
     }
     if let Some(stub_top) = guides.child_stub_top {
@@ -4285,7 +4316,16 @@ fn render_focus_lane_item(
             0.0,
             TREE_L2_TRUNK_X,
             stub_top + dot_ring_stub_drop(neon),
-            TreeGuideStyle::for_branch(&theme, opts.tuning, false, working, 0.43),
+            TreeGuideStyle::for_branch(
+                &theme,
+                opts.tuning,
+                BranchFlags {
+                    is_active: false,
+                    is_working: working,
+                    is_needs_you: needs_you,
+                },
+                CHILD_STUB_DELAY_BEATS,
+            ),
         ));
     }
 
@@ -4325,9 +4365,11 @@ fn render_focus_lane_item(
                 branch: TreeGuideStyle::for_branch(
                     &theme,
                     opts.tuning,
-                    false,
-                    true,
-                    0.13 * sa_idx as f32,
+                    BranchFlags {
+                        is_working: true,
+                        ..BranchFlags::default()
+                    },
+                    subagent_branch_delay_beats(sa_idx),
                 ),
             },
         ));
@@ -4394,6 +4436,47 @@ struct FocusCardRenderOpts<'a> {
 
 /// `CURRENT` カード上縁の横スイープの高さ。
 const CURRENT_TOP_COMET_H_PX: f32 = 3.0;
+
+/// 行の枝のスイープの遅れ（拍）。
+const ROW_BRANCH_DELAY_BEATS: f32 = 0.25;
+/// `lead` の dot から下ろす子の幹のスイープの遅れ（拍）。
+const CHILD_STUB_DELAY_BEATS: f32 = 0.5;
+
+/// lane の dot から稼働中の Subagent へ下ろす幹の状態。幹は常に稼働中で、lane が応答待ちなら引力で流れる。
+fn subagent_stub_flags(lane_needs_you: bool) -> BranchFlags {
+    BranchFlags {
+        is_active: false,
+        is_working: true,
+        is_needs_you: lane_needs_you,
+    }
+}
+
+/// `sa_idx` 番目（0 始まり）の Subagent の枝のスイープの遅れ（1/8 拍ずつ、最初の子も親より遅れる）。
+fn subagent_branch_delay_beats(sa_idx: usize) -> f32 {
+    0.125 * (sa_idx as f32 + 1.0)
+}
+
+/// `CURRENT` 上縁の彗星の状態（calculation）。どれかの lane が `needs_you` なら `NeedsYou`
+/// （引力で視線を誘導）、そうでなく working / 稼働中の Subagent があれば `Active`、それ以外は `Calm`。
+fn current_top_activity(
+    focus: &FocusRepoView,
+    state: &SidebarState,
+    wire_unread_counts: &HashMap<String, usize>,
+    chat_models: &HashMap<String, HashMap<u32, ChatState>>,
+) -> AmbientFlowActivity {
+    let needs_you = focus
+        .root_lane
+        .iter()
+        .chain(focus.sub_lanes.iter())
+        .any(|lane| is_lane_needs_you(state, wire_unread_counts, lane));
+    if needs_you {
+        AmbientFlowActivity::NeedsYou
+    } else if current_is_busy(focus, chat_models) {
+        AmbientFlowActivity::Active
+    } else {
+        AmbientFlowActivity::Calm
+    }
+}
 
 /// `CURRENT` の Repo のどれかの lane が working か、稼働中の Subagent が 1 件以上あるか（calculation）。
 fn current_is_busy(
@@ -4622,7 +4705,7 @@ fn render_focus_repo_card(
 
     let has_children = focus.root_lane.is_some() || !focus.sub_lanes.is_empty();
     let tuning = AmbientTuning::from_metrics(&metrics, reduced_motion);
-    let trunk_style = TreeGuideStyle::for_branch(&theme, tuning, false, false, 0.0);
+    let trunk_style = TreeGuideStyle::for_branch(&theme, tuning, BranchFlags::default(), 0.0);
 
     // Level 0: Project ヘッダー。子がいれば dot の真下から第 1 段の幹を下ろす。
     let mut header_wrap = div()
@@ -4787,8 +4870,8 @@ fn render_focus_repo_card(
         .items_stretch()
         // 左端に常時のバーは引かない（Repo 全体が点灯して見えないよう、光るのは選択中の 1 lane のみ）
         .child(content_col)
-        // 稼働中だけ、上縁を右端から左端へ彗星が走る（待機中は何も描かない）。Center Composer 上縁の
-        // 左→右と同じ拍・位相で、境目から左右へ広がる
+        // 稼働中・応答待ちだけ、上縁を `vp-rhythm` の向き（既定は左端から右端）へ彗星が走る（待機中は
+        // 何も描かない）。Center Composer 上縁と同じ向き・拍・位相。応答待ちは引力で加速する
         .child(
             div()
                 .absolute()
@@ -4799,7 +4882,12 @@ fn render_focus_repo_card(
                 .child(super::ambient_path::render_current_top_comet(
                     CURRENT_TOP_COMET_H_PX,
                     to_rgba(theme.brand_primary),
-                    current_is_busy(focus, &shell.ui.chat_models),
+                    current_top_activity(
+                        focus,
+                        &shell.ui.sidebar_state,
+                        &shell.ui.wire_unread_counts,
+                        &shell.ui.chat_models,
+                    ),
                     tuning,
                 )),
         );
@@ -5842,6 +5930,7 @@ pub(crate) fn render_lanes_panel(
             PROCESSINGS_GAP_PX,
             open && !reduced_motion,
             now,
+            metrics.rhythm_bpm,
         );
         let offsets: HashMap<String, f32> = order
             .iter()
@@ -7105,6 +7194,99 @@ mod tests {
         }
     }
 
+    // mem_1ChzXjcPgYUX3Cb8Dmqi2v: CURRENT 上縁は needs_you で引力、稼働で Settle、静かなら 0 RAF
+    #[test]
+    fn current_top_activity_prefers_needs_you_then_busy_then_calm() {
+        let state = SidebarState::default();
+        let chat_models = HashMap::new();
+        let mut unread = HashMap::new();
+        let lead = test_lane("/repos/vp", "lead");
+        let sub = test_lane("/repos/vp", "sub");
+        let focus = FocusRepoView {
+            repo: test_repo("/repos/vp", "vp", Some("running")),
+            root_lane: Some(lead.clone()),
+            sub_lanes: vec![sub.clone()],
+            is_resuming: false,
+        };
+        assert_eq!(
+            current_top_activity(&focus, &state, &unread, &chat_models),
+            AmbientFlowActivity::Calm
+        );
+
+        let mut working_sub = sub.clone();
+        working_sub.flow_state = Some("working".into());
+        let busy = FocusRepoView {
+            sub_lanes: vec![working_sub],
+            ..focus.clone()
+        };
+        assert_eq!(
+            current_top_activity(&busy, &state, &unread, &chat_models),
+            AmbientFlowActivity::Active
+        );
+
+        // sub-lane に未読 wire があれば、稼働中でも needs_you が勝つ
+        unread.insert(sub.address.key(), 1);
+        assert_eq!(
+            current_top_activity(&busy, &state, &unread, &chat_models),
+            AmbientFlowActivity::NeedsYou
+        );
+        assert_eq!(
+            current_top_activity(&focus, &state, &unread, &chat_models),
+            AmbientFlowActivity::NeedsYou
+        );
+    }
+
+    #[test]
+    fn lane_key_needs_you_matches_lane_info_rules_and_falls_back_to_key_lookups() {
+        let mut state = SidebarState::default();
+        let mut unread = HashMap::new();
+        let mut blocked = test_lane("/repos/vp", "blocked");
+        blocked.flow_state = Some("blocked".into());
+        let quiet = test_lane("/repos/vp", "quiet");
+        state
+            .lanes_by_repo
+            .insert("/repos/vp".into(), vec![blocked.clone(), quiet.clone()]);
+        // lane 一覧に居れば flow_state（blocked / awaiting_user）も見る
+        assert!(is_lane_key_needs_you(
+            &state,
+            &unread,
+            &blocked.address.key()
+        ));
+        assert!(!is_lane_key_needs_you(
+            &state,
+            &unread,
+            &quiet.address.key()
+        ));
+        unread.insert(quiet.address.key(), 2);
+        assert!(is_lane_key_needs_you(&state, &unread, &quiet.address.key()));
+        // 一覧に居ない lane は key で引ける応答待ち・未読だけで判定する
+        let ghost = "/repos/other/lane/ghost";
+        assert!(!is_lane_key_needs_you(&state, &unread, ghost));
+        state.awaiting_input.insert(ghost.into(), true);
+        assert!(is_lane_key_needs_you(&state, &unread, ghost));
+    }
+
+    #[test]
+    fn branch_delays_are_clean_beat_fractions_that_lag_parent_to_child() {
+        assert_eq!(ROW_BRANCH_DELAY_BEATS, 0.25);
+        assert_eq!(CHILD_STUB_DELAY_BEATS, 0.5);
+        assert_eq!(subagent_branch_delay_beats(0), 0.125);
+        assert_eq!(subagent_branch_delay_beats(1), 0.25);
+        assert_eq!(subagent_branch_delay_beats(3), 0.5);
+    }
+
+    #[test]
+    fn subagent_stub_follows_the_lane_needs_you_and_stays_working() {
+        use super::super::lanes_tree::branch_activity;
+        let quiet = subagent_stub_flags(false);
+        let pulled = subagent_stub_flags(true);
+        assert!(quiet.is_working && pulled.is_working);
+        assert!(!quiet.is_active && !pulled.is_active);
+        let activity = |f: BranchFlags| branch_activity(f.is_active, f.is_working, f.is_needs_you);
+        assert_eq!(activity(quiet), AmbientFlowActivity::Active);
+        assert_eq!(activity(pulled), AmbientFlowActivity::NeedsYou);
+    }
+
     #[test]
     fn partition_repos_and_lanes_splits_focus_tree_flat_current_and_paused() {
         let mut state = SidebarState::default();
@@ -7409,13 +7591,13 @@ mod tests {
         .collect();
 
         // 初回は記録だけ
-        assert!(!spatial.observe_processings_order(&ab, &measured, 3.0, true, t0));
+        assert!(!spatial.observe_processings_order(&ab, &measured, 3.0, true, t0, 82.7));
         assert_eq!(spatial.processings_last_order, ab);
         // 並びが同じなら何もしない
-        assert!(!spatial.observe_processings_order(&ab, &measured, 3.0, true, t0));
+        assert!(!spatial.observe_processings_order(&ab, &measured, 3.0, true, t0, 82.7));
 
         // 入れ替わったら席替えが始まる
-        assert!(spatial.observe_processings_order(&ba, &measured, 3.0, true, t0));
+        assert!(spatial.observe_processings_order(&ba, &measured, 3.0, true, t0, 82.7));
         assert!((spatial.flip_offset("/b", t0) - 23.0).abs() < 1e-3);
         assert!((spatial.flip_offset("/a", t0) + 23.0).abs() < 1e-3);
         assert!(spatial.has_running_flip(t0));
@@ -7425,7 +7607,7 @@ mod tests {
         assert_eq!(spatial.flip_offset("/a", later), 0.0);
 
         // reduced motion（animate = false）では即座に入れ替える
-        assert!(!spatial.observe_processings_order(&ab, &measured, 3.0, false, t0));
+        assert!(!spatial.observe_processings_order(&ab, &measured, 3.0, false, t0, 82.7));
         assert!(spatial.flip_tracks.is_empty());
         assert_eq!(spatial.processings_last_order, ab);
 

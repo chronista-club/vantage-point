@@ -1082,9 +1082,9 @@ pub(crate) fn render_chat_view(
     if let Some(pf) = pending_followup_dock {
         root = root.child(pf);
     }
-    // Composer 固定エリア: 上縁の極細帯（稼働中だけシングルスイープ）+ Engine Strip + 入力欄を、
-    // 落ち着いた面の 1 ブロックとして静かに区切る
-    let sweep_band = super::engine_strip::render_composer_sweep_band(shell, &chat, cx);
+    // Composer 固定エリア: 上縁の極細帯（稼働中・応答待ちだけシングルスイープ。応答待ちは引力で
+    // 加速）+ Engine Strip + 入力欄を、落ち着いた面の 1 ブロックとして静かに区切る
+    let sweep_band = super::engine_strip::render_composer_sweep_band(shell, lane, &chat, cx);
     let composer_area = div()
         .w_full()
         .flex_shrink_0()
