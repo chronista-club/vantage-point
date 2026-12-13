@@ -1906,7 +1906,7 @@ pub(crate) fn lane_status_label(lane: &LaneInfo, awaiting_input: bool) -> LaneSt
 }
 
 /// 左サイドバーの lane 行のタイトル（calculation）。lead を示す印は付けず lane 名だけを出す
-/// （lead かどうかは行の dot の大きさと木の位置で分かる）。
+/// （lead かどうかは木の位置（project 直下）と太字の lane 名で分かる）。
 pub(crate) fn lane_title_label(lane_name: &str) -> String {
     lane_name.to_string()
 }
