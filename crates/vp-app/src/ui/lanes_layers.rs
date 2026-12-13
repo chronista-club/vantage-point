@@ -497,7 +497,7 @@ mod tests {
 
     #[test]
     fn lane_order_key_sorts_pins_then_lead_then_subs_by_name() {
-        let mut lanes = vec![
+        let mut lanes = [
             ("zeta", true, None),
             ("lead", false, None),
             ("alpha", true, None),
