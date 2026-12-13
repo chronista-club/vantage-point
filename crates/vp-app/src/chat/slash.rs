@@ -3,7 +3,8 @@
 //! 旧 WebView 実装（`webview/slash.ts`）の判断をそのまま Rust に移し、候補の出どころに
 //! Hybrid フォールバックを足したもの:
 //! - 第一候補は engine が `system/init` 等で通知した `slash_commands`（CLI 側で絞り込み済み）。
-//! - それが空のときだけ、Rrail Skills タブと同じ FS スキャン結果（`AgentSkillsSnapshot`）を使う。
+//! - それが空のときだけ、Rrail Skills タブと同じ FS スキャン結果（`AgentSkillsSnapshot`）を候補にする。
+//!   live があるときのスキャン結果は、同名 command の説明を補うだけで候補は増やさない。
 //!
 //! GPUI に依存しない data / calculations だけを置き、UI とキー操作は `view.rs` が担う。
 
@@ -17,6 +18,9 @@ pub const MAX_VISIBLE_SLASH_ITEMS: usize = 12;
 
 /// 候補の説明文を 1 行にそろえるときの上限文字数（表示側でさらに truncate する）。
 const MAX_DESCRIPTION_CHARS: usize = 160;
+
+/// `agent_skills` が live command を混ぜるときの scope 名（`merge_live_slash_commands`）。
+const LIVE_SESSION_SCOPE: &str = "live session";
 
 /// 補完候補 1 件。`name` は先頭 `/` を含まない。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,36 +67,43 @@ pub fn resolve_slash_candidates(
     let mut seen = HashSet::new();
     let mut out = Vec::new();
 
-    for raw in live_slash_commands {
-        let norm = normalize_name(raw);
-        if norm.is_empty() || !seen.insert(norm.to_ascii_lowercase()) {
-            continue;
-        }
-        // raw → norm → `/norm` の順に、空でない説明を探す（空の値で探索を止めない）。
-        let doc = [raw.as_str(), norm, &format!("/{norm}")]
-            .into_iter()
-            .find_map(|k| live_command_docs.get(k).and_then(|d| one_line(d)))
-            .or_else(|| {
-                fallback?
-                    .skills
-                    .iter()
-                    .find(|s| normalize_name(&s.name).eq_ignore_ascii_case(norm))
-                    .and_then(|s| s.description.as_deref())
-                    .and_then(one_line)
+    // live の有無はスキャン要否（`needs_fallback_scan`）と同じ述語で判定する。
+    if has_live_slash_commands(live_slash_commands) {
+        for raw in live_slash_commands {
+            let norm = normalize_name(raw);
+            if norm.is_empty() || !seen.insert(norm.to_ascii_lowercase()) {
+                continue;
+            }
+            // raw → norm → `/norm` の順に、空でない説明を探す（空の値で探索を止めない）。
+            let doc = [raw.as_str(), norm, &format!("/{norm}")]
+                .into_iter()
+                .find_map(|k| live_command_docs.get(k).and_then(|d| one_line(d)))
+                .or_else(|| {
+                    fallback?
+                        .skills
+                        .iter()
+                        .find(|s| normalize_name(&s.name).eq_ignore_ascii_case(norm))
+                        .and_then(|s| s.description.as_deref())
+                        .and_then(one_line)
+                });
+            out.push(SlashCommandCandidate {
+                name: norm.to_string(),
+                description: doc,
             });
-        out.push(SlashCommandCandidate {
-            name: norm.to_string(),
-            description: doc,
-        });
-    }
-    if !out.is_empty() {
+        }
         return out;
     }
 
     let Some(snapshot) = fallback else {
         return out;
     };
-    for skill in &snapshot.skills {
+    // Rrail の結果には、スキャン時点の live command（scope `live session`）が混ざる。
+    // live が空になった今それを出すと古い候補になるので、FS 由来の skill だけを使う。
+    for skill in snapshot
+        .skills
+        .iter()
+        .filter(|s| s.scope_label != LIVE_SESSION_SCOPE)
+    {
         let norm = normalize_name(&skill.name);
         if norm.is_empty() || !seen.insert(norm.to_ascii_lowercase()) {
             continue;
@@ -536,6 +547,15 @@ mod tests {
         assert_eq!(names(&got), vec!["codeflow", "tdd"]);
         assert_eq!(got[0].description.as_deref(), Some("dev"));
         assert_eq!(got[1].description, None);
+    }
+
+    #[test]
+    fn resolve_fallback_skips_stale_live_session_entries() {
+        let mut stale = skill("old-live", None);
+        stale.scope_label = "live session".to_string();
+        let snap = snapshot(false, vec![stale, skill("tdd", None)]);
+        let got = resolve_slash_candidates(&[], &HashMap::new(), Some(&snap));
+        assert_eq!(names(&got), vec!["tdd"]);
     }
 
     #[test]
