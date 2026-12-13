@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock};
 use creo_ui_gpui::{
     CreoIcon, CreoIconName, CreoIconSize, CreoTheme, logical_px, readable_brand_text, to_rgba,
 };
-use gpui::{AnyElement, IntoElement, ParentElement, Styled, div};
+use gpui::{AnyElement, IntoElement, ParentElement, SharedString, Styled, div};
 
 /// ヘッダーのバッジの一辺（px）。横に並ぶ `CreoPill`（S）と高さを揃える。
 pub const USER_CHAT_BADGE_PX: f32 = 20.0;
@@ -134,9 +134,23 @@ impl UserChatIcon {
     }
 }
 
-/// ユーザー発言ヘッダーの「自分」バッジ（ブランド色の小丸にアイコン 1 つ、文字なし）。
+/// バッジの element id。発言ごとに一意にする。
+///
+/// `CreoIcon` は id 未指定だと `creo-icon:{aria label}` を id に使うため、全バッジが
+/// `creo-icon:You` で重なり、gpui の a11y tree で重複 id になる（debug では assert で落ちる）。
 #[must_use]
-pub fn render_user_chat_badge(icon: UserChatIcon, theme: &CreoTheme) -> AnyElement {
+pub fn user_chat_badge_id(lane: &str, session_key: u32, item_id: u64) -> SharedString {
+    SharedString::from(format!("user-chat-badge:{lane}:{session_key}:{item_id}"))
+}
+
+/// ユーザー発言ヘッダーの「自分」バッジ（ブランド色の小丸にアイコン 1 つ、文字なし）。
+/// `id` は [`user_chat_badge_id`] で作る。
+#[must_use]
+pub fn render_user_chat_badge(
+    icon: UserChatIcon,
+    id: SharedString,
+    theme: &CreoTheme,
+) -> AnyElement {
     div()
         .flex_shrink_0()
         .size(logical_px(USER_CHAT_BADGE_PX))
@@ -149,7 +163,8 @@ pub fn render_user_chat_badge(icon: UserChatIcon, theme: &CreoTheme) -> AnyEleme
             user_chat_icon(icon)
                 .size(CreoIconSize::Custom(logical_px(USER_CHAT_BADGE_ICON_PX)))
                 .color(readable_brand_text(theme, theme.brand_primary_subtle))
-                .aria_label("You"),
+                .aria_label("You")
+                .id(id),
         )
         .into_any_element()
 }
@@ -233,6 +248,16 @@ mod tests {
             UserChatIcon::Sparkles.builtin(),
             Some(CreoIconName::Sparkles)
         );
+    }
+
+    #[test]
+    fn badge_ids_are_unique_per_message() {
+        let a = user_chat_badge_id("lead", 0, 1);
+        assert_ne!(a, user_chat_badge_id("lead", 0, 2));
+        assert_ne!(a, user_chat_badge_id("lead", 1, 1));
+        assert_ne!(a, user_chat_badge_id("other", 0, 1));
+        // CreoIcon の既定 id（creo-icon:{label}）とは重ならない
+        assert!(!a.starts_with("creo-icon:"));
     }
 
     #[test]

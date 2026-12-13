@@ -1552,6 +1552,7 @@ fn render_single_item(
                 .gap(logical_px(tokens::SPACING_XS))
                 .child(super::user_icon::render_user_chat_badge(
                     shell.ui.settings.user_chat_icon(),
+                    super::user_icon::user_chat_badge_id(lane, session_key, *id),
                     &theme,
                 ));
             if *image_count > 0 {
