@@ -166,6 +166,10 @@ pub struct SessionState {
     pub shell_layout: Option<ShellLayout>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub pane_stow: HashMap<String, serde_json::Value>,
+    /// lane（address key）ごとの Workspace の並列ペイン配置。pane id は `s<session key>`。
+    /// 旧版は知らない key を無視して読む（`deny_unknown_fields` を付けないので互換）。
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub lane_pane_layouts: HashMap<String, creo_ui_gpui::PaneLayout>,
     #[serde(default = "default_open")]
     pub open: bool,
 
@@ -182,6 +186,7 @@ impl Default for SessionState {
             window_geometry: None,
             shell_layout: None,
             pane_stow: HashMap::new(),
+            lane_pane_layouts: HashMap::new(),
             open: true,
             instance_index: 0,
         }
@@ -773,5 +778,53 @@ mod pane_stow_tests {
         assert_eq!(saved["pane_stow"], value["pane_stow"]);
         let old: SessionState = serde_json::from_str("{}").unwrap();
         assert!(serde_json::to_value(old).unwrap()["pane_stow"].is_null());
+    }
+}
+
+#[cfg(test)]
+mod lane_pane_layout_tests {
+    use super::*;
+    use creo_ui_gpui::PaneLayout;
+
+    #[test]
+    fn lane_pane_layouts_round_trip_per_lane() {
+        let mut state = SessionState::default();
+        let mut split = PaneLayout::from_notation_equal("s1 | s2/s3").unwrap();
+        split.attention.insert("s3".into(), 0.0);
+        state
+            .lane_pane_layouts
+            .insert("vp/lane/gpui".into(), split.clone());
+        state
+            .lane_pane_layouts
+            .insert("vp/lane/lead".into(), PaneLayout::from_single("s1"));
+
+        let json = serde_json::to_string(&state).unwrap();
+        let back: SessionState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.lane_pane_layouts.len(), 2);
+        assert_eq!(back.lane_pane_layouts["vp/lane/gpui"], split);
+        assert_eq!(
+            back.lane_pane_layouts["vp/lane/lead"],
+            PaneLayout::from_single("s1")
+        );
+    }
+
+    #[test]
+    fn lane_pane_layouts_absent_on_old_file_and_omitted_when_empty() {
+        let old: SessionState = serde_json::from_str(r#"{"active_lane_address":"a"}"#).unwrap();
+        assert!(old.lane_pane_layouts.is_empty());
+        let saved = serde_json::to_value(&old).unwrap();
+        assert!(saved.get("lane_pane_layouts").is_none());
+    }
+
+    #[test]
+    fn session_state_ignores_keys_it_does_not_know() {
+        // 旧版がこの key を知らずに読むのと同じ性質を、実物の SessionState で確かめる:
+        // 知らない key（ここでは将来の key）があっても file ごと捨てない（deny_unknown_fields を付けていない）
+        let json = r#"{"lane_pane_layouts":{"vp/lane/gpui":{"structure":{"columns":[{"panes":["s1"]}]},"attention":{"s1":1.0}}},"future_key":{"x":1}}"#;
+        let state: SessionState = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            state.lane_pane_layouts["vp/lane/gpui"],
+            PaneLayout::from_single("s1")
+        );
     }
 }

@@ -1,0 +1,696 @@
+//! Workspace の並列ペイン（calculation）: lane ごとの [`PaneLayout`] とライブな session 一覧の
+//! 突き合わせ、タブ操作（solo / ⌘ で並列トグル）、session ごとの状態語（working / idle / you）、
+//! スプリッタのドラッグ量の正規化。描画は `workspace.rs`、永続化は `SessionState::lane_pane_layouts`。
+//!
+//! pane id は `s<session key>`。数字だけでも `PaneStructure` の id としては通るが、保存値を読んだとき
+//! session 由来の id かどうかを見分けられるよう接頭辞を付ける（`s` で始まらない id は捨てる）。
+
+use creo_ui_gpui::{PaneLayout, PaneSplitter, PresenceState};
+
+use crate::chat::model::ChatState;
+use crate::daemon_wire::LaneSessionEntryWire;
+
+/// session key → pane id。
+#[must_use]
+pub(crate) fn pane_id_for_session(session_key: u32) -> String {
+    format!("s{session_key}")
+}
+
+/// pane id → session key（`s<数字>` 以外は `None`）。
+#[must_use]
+pub(crate) fn session_key_for_pane_id(pane_id: &str) -> Option<u32> {
+    let digits = pane_id.strip_prefix('s')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// 表示中の pane を session key の並び（structure の順）で返す。
+#[must_use]
+pub(crate) fn visible_session_keys(layout: &PaneLayout) -> Vec<u32> {
+    layout
+        .visible_ids()
+        .into_iter()
+        .filter_map(session_key_for_pane_id)
+        .collect()
+}
+
+/// 隠れた pane として末尾の列に足す（`PaneLayout` に「隠して足す」API は無いので、structure と attention を直接触る）。
+fn append_hidden(layout: &mut PaneLayout, id: String) {
+    if layout.structure.append_column(id.clone()) {
+        layout.attention.insert(id, 0.0);
+    }
+}
+
+/// 保存済み layout（無ければ `None`）を、ライブな session 一覧に合わせる。
+///
+/// 表示セット（solo / 分割）はクライアントが正本を持つ UI 状態で、daemon は分割を知らない。
+/// だから daemon の `focused` は **初回（保存済み layout が無い）だけ** 使い、それ以降は見ない
+/// （古い snapshot や外部 CLI で focused が変わっても、表示セットは変わらない）。
+///
+/// - 初回: focused（一覧に無ければ先頭）だけを出し、残りは隠して並べる。`pending_new` は 0 にする
+/// - 消えた session は `remove_pane`（最後の表示が消えたら残りの先頭が表示に繰り上がる）
+/// - 新しい session: `pending_new`（この lane で `+` から作って、まだ届いていない数）が残っていれば
+///   1 つ消費して solo し、その session を返す（呼び出し側が UI の focus を移す）。
+///   残っていなければ（外部 CLI など）隠れた pane として足し、今の表示を奪わない
+/// - `s<数字>` で解けない id（手で壊れた保存値など）は捨てる
+pub(crate) fn reconcile_lane_pane_layout(
+    prev: Option<&PaneLayout>,
+    live_keys: &[u32],
+    focused: u32,
+    pending_new: &mut usize,
+) -> (PaneLayout, Option<u32>) {
+    let Some(prev) = prev.filter(|p| !p.structure.columns.is_empty()) else {
+        // 初回は daemon の focused を出す。一覧が届く前に `+` を押していても、作った session は
+        // この初回の一覧に含まれていて区別できないので、作成要求の数はここで使い切る
+        // （残すと、後で外から増えた session を誤って solo にする）
+        *pending_new = 0;
+        let Some(&first) = live_keys
+            .iter()
+            .find(|k| **k == focused)
+            .or_else(|| live_keys.first())
+        else {
+            return (PaneLayout::default(), None);
+        };
+        let mut layout = PaneLayout::from_single(pane_id_for_session(first));
+        for &key in live_keys.iter().filter(|k| **k != first) {
+            append_hidden(&mut layout, pane_id_for_session(key));
+        }
+        return (layout, None);
+    };
+
+    let mut layout = prev.clone();
+    let stale: Vec<String> = layout
+        .structure
+        .member_ids()
+        .into_iter()
+        .filter(|id| session_key_for_pane_id(id).is_none_or(|k| !live_keys.contains(&k)))
+        .map(str::to_owned)
+        .collect();
+    for id in stale {
+        layout.remove_pane(&id);
+    }
+    let members: Vec<String> = layout
+        .structure
+        .member_ids()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    layout.attention.retain(|id, _| members.contains(id));
+
+    let mut soloed = None;
+    for &key in live_keys {
+        let id = pane_id_for_session(key);
+        if layout.structure.contains(&id) {
+            continue;
+        }
+        append_hidden(&mut layout, id.clone());
+        if *pending_new > 0 {
+            *pending_new -= 1;
+            layout.solo(id);
+            soloed = Some(key);
+        }
+    }
+
+    if layout.visible_count() == 0
+        && let Some(first) = layout
+            .structure
+            .member_ids()
+            .first()
+            .map(|s| (*s).to_owned())
+    {
+        layout.solo(first);
+    }
+    (layout, soloed)
+}
+
+/// 表示中の pane のうち、UI の focus をどこに置くか（クライアントが正本）。
+///
+/// - 設定済み（`stored`）で表示中ならそれ。daemon の値（古い snapshot を含む）では上書きしない
+/// - 未設定なら、daemon の focused が表示中ならそれ
+/// - どちらでもなければ表示の先頭。表示が空なら daemon の値
+#[must_use]
+pub(crate) fn resolve_ui_focus(stored: Option<u32>, reported: u32, visible: &[u32]) -> u32 {
+    match stored {
+        Some(k) if visible.contains(&k) => k,
+        None if visible.contains(&reported) => reported,
+        _ => visible.first().copied().unwrap_or(reported),
+    }
+}
+
+/// タブを押したときに layout をどう変えるか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabClick {
+    /// 通常クリック: 隠れているタブならそれだけを出して focus。分割に出ているタブなら focus だけ移す。
+    Solo,
+    /// ⌘+クリック / 分割トグル: 表示セットに出し入れする（最後の 1 つは消えない）。
+    ToggleSplit,
+}
+
+/// `modifiers.platform`（macOS の ⌘）で並列トグル、それ以外は solo。
+#[must_use]
+pub(crate) const fn tab_click_kind(platform_modifier: bool) -> TabClick {
+    if platform_modifier {
+        TabClick::ToggleSplit
+    } else {
+        TabClick::Solo
+    }
+}
+
+/// タブ操作を layout に当て、focus を動かすべき session key を返す（動かさないなら `None`）。
+///
+/// - Solo: 押した session を focus（隠れていたら solo、分割に出ていたら表示セットはそのまま）
+/// - ToggleSplit で focused を隠した: 残った表示の先頭へ focus を移す（focus は常に表示中の pane にいる）
+/// - ToggleSplit で出した / focused 以外を隠した: focus はそのまま
+pub(crate) fn apply_tab_click(
+    layout: &mut PaneLayout,
+    kind: TabClick,
+    session_key: u32,
+    focused: u32,
+) -> Option<u32> {
+    let id = pane_id_for_session(session_key);
+    match kind {
+        TabClick::Solo => {
+            // 分割に出ているタブは、分割を保ったまま focus だけ移す（mako 裁定 2026-12-13）
+            let in_split = layout.is_visible(&id) && layout.visible_count() > 1;
+            if !in_split {
+                layout.solo(id);
+            }
+            (session_key != focused).then_some(session_key)
+        }
+        TabClick::ToggleSplit => {
+            let now_visible = layout.toggle_visible(id);
+            if !now_visible && session_key == focused {
+                visible_session_keys(layout).first().copied()
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// session（pane）の状態語。lane の状態語（`lane_status_label`）と同じ語彙に揃える。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionAttention {
+    /// いま動いている（turn 実行中・送信中・progress が working）
+    Working,
+    /// 止まって待っている
+    Idle,
+    /// 人の手が要る（質問・権限確認に未回答、progress が requesting、通知の awaiting）
+    You,
+}
+
+impl SessionAttention {
+    #[must_use]
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::Idle => "idle",
+            Self::You => "you",
+        }
+    }
+
+    /// PresenceDot の色（`lane_presence` と同じ対応: requesting=Grace / working=Reconnecting / 待機=Online）。
+    #[must_use]
+    pub(crate) const fn presence(self) -> PresenceState {
+        match self {
+            Self::Working => PresenceState::Reconnecting,
+            Self::Idle => PresenceState::Online,
+            Self::You => PresenceState::Grace,
+        }
+    }
+}
+
+/// session ごとの状態語を導出する（calculation）。
+///
+/// 判定の材料は daemon の `progress.phase`（Console / shell も含む全 session で共通）と、
+/// Chat 表示中（`mode == "gui"`）の session だけは GUI の会話状態（未回答の質問・権限、
+/// 応答中、送信中）。`lane_awaiting` は lane 単位の通知フラグで、呼び出し側が root session にだけ渡す。
+///
+/// 優先順: you → working → idle。
+#[must_use]
+pub(crate) fn resolve_session_attention(
+    entry: &LaneSessionEntryWire,
+    chat: Option<&ChatState>,
+    lane_awaiting: bool,
+) -> SessionAttention {
+    let phase = entry.progress.as_ref().map(|p| p.phase.as_str());
+    let gui_chat = chat.filter(|_| entry.mode == "gui");
+    if lane_awaiting
+        || phase == Some("requesting")
+        || gui_chat.is_some_and(ChatState::has_unanswered_prompt)
+    {
+        return SessionAttention::You;
+    }
+    if phase == Some("working")
+        || gui_chat.is_some_and(|c| {
+            c.is_streaming
+                || c.submission
+                    .as_ref()
+                    .is_some_and(|s| s.status != crate::chat::model::SubmissionStatus::Failed)
+        })
+    {
+        return SessionAttention::Working;
+    }
+    SessionAttention::Idle
+}
+
+/// 表示面の名前（wire の `"tui"` / `"gui"` は変えず、UI では Console / Chat と呼ぶ）。
+#[must_use]
+pub(crate) fn session_mode_label(mode: &str) -> &'static str {
+    if mode == "gui" { "Chat" } else { "Console" }
+}
+
+/// タブの本文 `#1 agy · Chat · working`（状態ドットと Engine アイコンは描画側が前に置く）。
+#[must_use]
+pub(crate) fn session_tab_text(
+    entry: &LaneSessionEntryWire,
+    attention: SessionAttention,
+) -> String {
+    format!(
+        "#{} {} · {} · {}",
+        entry.key,
+        entry.agent,
+        session_mode_label(&entry.mode),
+        attention.label()
+    )
+}
+
+/// スプリッタが動かす軸。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SplitAxis {
+    Horizontal,
+    Vertical,
+}
+
+#[must_use]
+pub(crate) const fn splitter_axis(splitter: &PaneSplitter) -> SplitAxis {
+    match splitter {
+        PaneSplitter::Column { .. } => SplitAxis::Horizontal,
+        PaneSplitter::Row { .. } => SplitAxis::Vertical,
+    }
+}
+
+/// px の移動量を、コンテナの実寸（幅 / 高さ）に対する割合へ。実寸が測れていない（0 以下・非有限）なら `None`。
+#[must_use]
+pub(crate) fn splitter_delta_fraction(delta_px: f32, extent_px: f32) -> Option<f32> {
+    if !delta_px.is_finite() || !extent_px.is_finite() || extent_px <= 0.0 {
+        return None;
+    }
+    Some(delta_px / extent_px)
+}
+
+/// 最小幅 / 最小高さ（px）を割合へ。`PaneLayout::adjust_*` が下限 0.05・上限ペアの半分に丸める。
+#[must_use]
+pub(crate) fn splitter_min_fraction(min_px: f32, extent_px: f32) -> f32 {
+    if !min_px.is_finite() || !extent_px.is_finite() || extent_px <= 0.0 {
+        return 0.0;
+    }
+    (min_px / extent_px).max(0.0)
+}
+
+/// 1 回分のドラッグ量を layout に当てる。`true` なら layout が変わった。
+pub(crate) fn apply_splitter_drag(
+    layout: &mut PaneLayout,
+    splitter: &PaneSplitter,
+    delta_px: f32,
+    extent_px: f32,
+    min_px: f32,
+) -> bool {
+    let Some(delta) = splitter_delta_fraction(delta_px, extent_px) else {
+        return false;
+    };
+    if delta == 0.0 {
+        return false;
+    }
+    let min_fraction = splitter_min_fraction(min_px, extent_px);
+    match splitter {
+        PaneSplitter::Column {
+            left_col,
+            right_col,
+        } => layout.adjust_column_pair(*left_col, *right_col, delta, min_fraction),
+        PaneSplitter::Row {
+            col_index,
+            top_pane,
+            bottom_pane,
+        } => layout.adjust_row_pair(*col_index, top_pane, bottom_pane, delta, min_fraction),
+    }
+}
+
+/// スプリッタのドラッグ中の状態（UI only、永続化しない）。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PaneDragState {
+    pub(crate) lane: String,
+    pub(crate) splitter: PaneSplitter,
+    /// 直前のマウス位置（軸方向の座標、px）
+    pub(crate) last_px: f32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::model::{Submission, SubmissionStatus};
+
+    fn entry(key: u32, agent: &str, mode: &str, phase: Option<&str>) -> LaneSessionEntryWire {
+        let mut v = serde_json::json!({
+            "key": key,
+            "agent": agent,
+            "mode": mode,
+            "chat_capable": agent != "shell",
+        });
+        if let Some(p) = phase {
+            v["progress"] = serde_json::json!({ "phase": p, "now": null });
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn pane_id_round_trips_and_rejects_foreign_ids() {
+        assert_eq!(pane_id_for_session(3), "s3");
+        assert_eq!(session_key_for_pane_id("s3"), Some(3));
+        assert_eq!(session_key_for_pane_id("s12"), Some(12));
+        for bad in ["", "s", "3", "x3", "s-1", "s3a", "s 3"] {
+            assert_eq!(session_key_for_pane_id(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn tab_click_kind_follows_platform_modifier() {
+        assert_eq!(tab_click_kind(false), TabClick::Solo);
+        assert_eq!(tab_click_kind(true), TabClick::ToggleSplit);
+    }
+
+    #[test]
+    fn toggle_split_hiding_the_focused_pane_moves_focus_to_a_visible_one() {
+        let mut layout = PaneLayout::from_notation_equal("s1 | s2 | s3").unwrap();
+        assert_eq!(
+            apply_tab_click(&mut layout, TabClick::ToggleSplit, 1, 1),
+            Some(2)
+        );
+        assert_eq!(visible_session_keys(&layout), vec![2, 3]);
+        // focused 以外を隠しても focus は動かない
+        assert_eq!(
+            apply_tab_click(&mut layout, TabClick::ToggleSplit, 3, 2),
+            None
+        );
+        assert_eq!(visible_session_keys(&layout), vec![2]);
+    }
+
+    #[test]
+    fn session_attention_uses_progress_phase_for_console_and_shell() {
+        let shell_working = entry(3, "shell", "tui", Some("working"));
+        let console_requesting = entry(2, "claude", "tui", Some("requesting"));
+        let console_waiting = entry(2, "claude", "tui", Some("waiting"));
+        let no_progress = entry(4, "shell", "tui", None);
+        assert_eq!(
+            resolve_session_attention(&shell_working, None, false),
+            SessionAttention::Working
+        );
+        assert_eq!(
+            resolve_session_attention(&console_requesting, None, false),
+            SessionAttention::You
+        );
+        assert_eq!(
+            resolve_session_attention(&console_waiting, None, false),
+            SessionAttention::Idle
+        );
+        assert_eq!(
+            resolve_session_attention(&no_progress, None, false),
+            SessionAttention::Idle
+        );
+        // lane の awaiting 通知は you を最優先
+        assert_eq!(
+            resolve_session_attention(&shell_working, None, true),
+            SessionAttention::You
+        );
+    }
+
+    #[test]
+    fn session_attention_reads_gui_chat_state_only_in_chat_mode() {
+        let chat_entry = entry(1, "agy", "gui", None);
+        let console_entry = entry(1, "agy", "tui", None);
+
+        let mut streaming = ChatState::default();
+        streaming.is_streaming = true;
+        assert_eq!(
+            resolve_session_attention(&chat_entry, Some(&streaming), false),
+            SessionAttention::Working
+        );
+        // Console 表示中は古い ChatState を見ない
+        assert_eq!(
+            resolve_session_attention(&console_entry, Some(&streaming), false),
+            SessionAttention::Idle
+        );
+
+        let submission = |status| Submission {
+            id: "req-1".into(),
+            text: "hi".into(),
+            images: Vec::new(),
+            status,
+            error: None,
+        };
+        let mut sending = ChatState::default();
+        sending.submission = Some(submission(SubmissionStatus::Sending));
+        assert_eq!(
+            resolve_session_attention(&chat_entry, Some(&sending), false),
+            SessionAttention::Working
+        );
+        let mut failed = ChatState::default();
+        failed.submission = Some(submission(SubmissionStatus::Failed));
+        assert_eq!(
+            resolve_session_attention(&chat_entry, Some(&failed), false),
+            SessionAttention::Idle
+        );
+    }
+
+    #[test]
+    fn session_attention_labels_and_presence_follow_lane_vocabulary() {
+        assert_eq!(SessionAttention::Working.label(), "working");
+        assert_eq!(SessionAttention::Idle.label(), "idle");
+        assert_eq!(SessionAttention::You.label(), "you");
+        assert_eq!(SessionAttention::You.presence(), PresenceState::Grace);
+        assert_eq!(
+            SessionAttention::Working.presence(),
+            PresenceState::Reconnecting
+        );
+        assert_eq!(SessionAttention::Idle.presence(), PresenceState::Online);
+    }
+
+    #[test]
+    fn session_tab_text_uses_console_for_tui_mode() {
+        let agy_chat = entry(1, "agy", "gui", None);
+        let claude_console = entry(2, "claude", "tui", None);
+        assert_eq!(
+            session_tab_text(&agy_chat, SessionAttention::Working),
+            "#1 agy · Chat · working"
+        );
+        assert_eq!(
+            session_tab_text(&claude_console, SessionAttention::You),
+            "#2 claude · Console · you"
+        );
+        assert_eq!(session_mode_label("tui"), "Console");
+        assert_eq!(session_mode_label("gui"), "Chat");
+    }
+
+    #[test]
+    fn splitter_drag_normalizes_by_measured_extent() {
+        assert_eq!(splitter_delta_fraction(100.0, 1000.0), Some(0.1));
+        assert_eq!(splitter_delta_fraction(10.0, 0.0), None);
+        assert_eq!(splitter_delta_fraction(f32::NAN, 100.0), None);
+        assert!((splitter_min_fraction(240.0, 1200.0) - 0.2).abs() < 1e-6);
+        assert_eq!(splitter_min_fraction(240.0, 0.0), 0.0);
+
+        let mut layout = PaneLayout::from_notation_equal("s1 | s2").unwrap();
+        let col = PaneSplitter::Column {
+            left_col: 0,
+            right_col: 1,
+        };
+        assert_eq!(splitter_axis(&col), SplitAxis::Horizontal);
+        assert!(apply_splitter_drag(&mut layout, &col, 100.0, 1000.0, 240.0));
+        let cols = layout.resolve_columns();
+        assert!((cols[0].width_fraction - 0.6).abs() < 1e-4);
+        // 実寸が測れていなければ何もしない
+        assert!(!apply_splitter_drag(&mut layout, &col, 100.0, 0.0, 240.0));
+        assert!(!apply_splitter_drag(&mut layout, &col, 0.0, 1000.0, 240.0));
+
+        let mut stacked = PaneLayout::from_notation_equal("s1/s2").unwrap();
+        let row = PaneSplitter::Row {
+            col_index: 0,
+            top_pane: "s1".into(),
+            bottom_pane: "s2".into(),
+        };
+        assert_eq!(splitter_axis(&row), SplitAxis::Vertical);
+        assert!(apply_splitter_drag(&mut stacked, &row, -50.0, 500.0, 140.0));
+        let rows = &stacked.resolve_columns()[0].panes;
+        assert!((rows[0].height_fraction - 0.4).abs() < 1e-4);
+    }
+
+    /// 突き合わせの結果だけを見る（新しく solo にした session は捨てる）。
+    fn reconcile(prev: Option<&PaneLayout>, live: &[u32], focused: u32) -> PaneLayout {
+        let mut pending_new = 0;
+        reconcile_lane_pane_layout(prev, live, focused, &mut pending_new).0
+    }
+
+    #[test]
+    fn reconcile_first_time_shows_focused_and_hides_the_rest() {
+        let layout = reconcile(None, &[1, 2, 3], 2);
+        assert_eq!(visible_session_keys(&layout), vec![2]);
+        assert!(layout.structure.contains("s1"));
+        assert!(layout.structure.contains("s3"));
+        // focused が一覧に無い（古い値）なら先頭を出す
+        assert_eq!(visible_session_keys(&reconcile(None, &[4, 5], 9)), vec![4]);
+        assert_eq!(reconcile(None, &[], 1), PaneLayout::default());
+    }
+
+    #[test]
+    fn reconcile_drops_removed_sessions_and_keeps_split() {
+        let prev = PaneLayout::from_notation_equal("s1 | s2 | s3").unwrap();
+        let layout = reconcile(Some(&prev), &[1, 3], 1);
+        assert_eq!(visible_session_keys(&layout), vec![1, 3]);
+        assert!(!layout.structure.contains("s2"));
+        assert!(!layout.attention.contains_key("s2"));
+    }
+
+    #[test]
+    fn reconcile_promotes_a_remaining_pane_when_all_visible_ones_vanish() {
+        let mut prev = PaneLayout::from_notation_equal("s1 | s2").unwrap();
+        prev.solo("s2");
+        let layout = reconcile(Some(&prev), &[1], 1);
+        assert_eq!(visible_session_keys(&layout), vec![1]);
+    }
+
+    #[test]
+    fn reconcile_discards_unparseable_saved_ids() {
+        let prev = PaneLayout::from_notation_equal("s1 | junk").unwrap();
+        let layout = reconcile(Some(&prev), &[1], 1);
+        assert!(!layout.structure.contains("junk"));
+        assert!(!layout.attention.contains_key("junk"));
+        assert_eq!(visible_session_keys(&layout), vec![1]);
+    }
+
+    #[test]
+    fn reconcile_is_stable_when_nothing_changed() {
+        let prev = reconcile(None, &[1, 2], 1);
+        assert_eq!(reconcile(Some(&prev), &[1, 2], 1), prev);
+    }
+
+    #[test]
+    fn reconcile_ignores_daemon_focus_once_a_layout_exists() {
+        // 古い snapshot でも外部 CLI でも、daemon の focused が変わっただけでは表示セットを変えない
+        let mut solo = PaneLayout::from_notation_equal("s1 | s2").unwrap();
+        solo.solo("s2");
+        assert_eq!(
+            visible_session_keys(&reconcile(Some(&solo), &[1, 2], 1)),
+            vec![2]
+        );
+        let split = PaneLayout::from_notation_equal("s1 | s2 | s3").unwrap();
+        let mut hidden3 = split.clone();
+        hidden3.attention.insert("s3".into(), 0.0);
+        assert_eq!(
+            visible_session_keys(&reconcile(Some(&hidden3), &[1, 2, 3], 3)),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn new_sessions_from_plus_are_soloed_and_outside_ones_stay_hidden() {
+        let prev = PaneLayout::from_notation_equal("s1 | s2").unwrap();
+        // 外部（vp lane slot-new 等）で増えた: カウンタ 0 → 隠れて足され、分割はそのまま
+        let mut pending_new = 0;
+        let (outside, soloed) =
+            reconcile_lane_pane_layout(Some(&prev), &[1, 2, 3], 1, &mut pending_new);
+        assert_eq!(visible_session_keys(&outside), vec![1, 2]);
+        assert!(outside.structure.contains("s3"));
+        assert_eq!(soloed, None);
+
+        // `+` で作った: カウンタを 1 消費して solo、focus 先として返す
+        let mut pending_new = 1;
+        let (plus, soloed) =
+            reconcile_lane_pane_layout(Some(&prev), &[1, 2, 3], 1, &mut pending_new);
+        assert_eq!(visible_session_keys(&plus), vec![3]);
+        assert_eq!(soloed, Some(3));
+        assert_eq!(pending_new, 0);
+
+        // 2 つ同時に届いたら順番に消費する（最後に solo したものが残る）
+        let mut pending_new = 2;
+        let (two, soloed) =
+            reconcile_lane_pane_layout(Some(&prev), &[1, 2, 3, 4], 1, &mut pending_new);
+        assert_eq!(visible_session_keys(&two), vec![4]);
+        assert_eq!(soloed, Some(4));
+        assert_eq!(pending_new, 0);
+
+        // 届いた後の再描画ではもう新規ではない（カウンタが残っていても何もしない）
+        let mut pending_new = 1;
+        let (again, soloed) =
+            reconcile_lane_pane_layout(Some(&plus), &[1, 2, 3], 1, &mut pending_new);
+        assert_eq!(again, plus);
+        assert_eq!(soloed, None);
+        assert_eq!(pending_new, 1);
+    }
+
+    #[test]
+    fn solo_click_on_a_hidden_tab_shows_only_it_and_moves_focus() {
+        let mut layout = reconcile(None, &[1, 2], 1);
+        assert_eq!(apply_tab_click(&mut layout, TabClick::Solo, 2, 1), Some(2));
+        assert_eq!(visible_session_keys(&layout), vec![2]);
+        // すでに focused なら focus は動かさない
+        assert_eq!(apply_tab_click(&mut layout, TabClick::Solo, 2, 2), None);
+    }
+
+    #[test]
+    fn plain_click_on_a_tab_already_in_the_split_only_moves_focus() {
+        let mut layout = PaneLayout::from_notation_equal("s1 | s2 | s3").unwrap();
+        let before = layout.clone();
+        assert_eq!(apply_tab_click(&mut layout, TabClick::Solo, 2, 1), Some(2));
+        assert_eq!(layout, before);
+        // 隠れているタブは solo
+        layout.attention.insert("s3".into(), 0.0);
+        assert_eq!(apply_tab_click(&mut layout, TabClick::Solo, 3, 2), Some(3));
+        assert_eq!(visible_session_keys(&layout), vec![3]);
+    }
+
+    #[test]
+    fn toggle_split_adds_and_removes_and_never_hides_the_last_pane() {
+        let mut layout = reconcile(None, &[1, 2, 3], 1);
+        assert_eq!(
+            apply_tab_click(&mut layout, TabClick::ToggleSplit, 2, 1),
+            None
+        );
+        assert_eq!(visible_session_keys(&layout), vec![1, 2]);
+        let mut single = reconcile(None, &[1, 2], 1);
+        assert_eq!(
+            apply_tab_click(&mut single, TabClick::ToggleSplit, 1, 1),
+            None
+        );
+        assert_eq!(visible_session_keys(&single), vec![1]);
+    }
+
+    #[test]
+    fn ui_focus_is_client_owned_and_clamped_to_visible_panes() {
+        // 初回（未設定）: daemon の focused が表示中なら採用、そうでなければ表示の先頭
+        assert_eq!(resolve_ui_focus(None, 2, &[1, 2]), 2);
+        assert_eq!(resolve_ui_focus(None, 3, &[1, 2]), 1);
+        // 設定済み: daemon の値（古い snapshot を含む）で上書きしない
+        assert_eq!(resolve_ui_focus(Some(2), 1, &[1, 2]), 2);
+        // 設定済みでも表示から外れたら、表示の先頭へ
+        assert_eq!(resolve_ui_focus(Some(3), 3, &[1, 2]), 1);
+        // 表示が空（session 一覧なし）なら daemon の値
+        assert_eq!(resolve_ui_focus(Some(3), 4, &[]), 4);
+    }
+
+    #[test]
+    fn first_layout_consumes_pending_plus_requests() {
+        // 一覧が届く前に `+` を押した: 初回の一覧に作った session が含まれるので数は使い切る
+        let mut pending_new = 1;
+        let (layout, soloed) = reconcile_lane_pane_layout(None, &[1, 2], 2, &mut pending_new);
+        assert_eq!(visible_session_keys(&layout), vec![2]);
+        assert_eq!(soloed, None);
+        assert_eq!(pending_new, 0);
+        // 後で外から増えた session は solo にしない
+        let (later, soloed) =
+            reconcile_lane_pane_layout(Some(&layout), &[1, 2, 3], 2, &mut pending_new);
+        assert_eq!(visible_session_keys(&later), vec![2]);
+        assert_eq!(soloed, None);
+    }
+}

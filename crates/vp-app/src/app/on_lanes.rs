@@ -177,6 +177,8 @@ pub(super) fn lanes_loaded(
     }
     prune_terminal_emulators_for_lanes(ui, &path_key, &lanes);
     ui.sidebar_state.lanes_by_repo.insert(repo_path, lanes);
+    // 消えた lane の「`+` で作成中」カウンタを捨てる
+    super::on_conversation::retain_pending_new_sessions_for_live_lanes(ui);
     ui.sidebar_state
         .lane_sub_state
         .insert(path_key.clone(), "ready".to_string());

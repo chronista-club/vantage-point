@@ -19,6 +19,7 @@ pub mod settings_panel;
 pub mod status_strip;
 pub mod titlebar;
 pub mod workspace;
+pub mod workspace_panes;
 pub mod world_panel;
 
 use std::collections::HashMap;
@@ -542,9 +543,18 @@ pub struct VpShell {
     pub(crate) sidebar_open: bool,
     pub(crate) sidebar_motion: SidebarMotionState,
     pub(crate) lanes_scroll: ScrollHandle,
-    pub(crate) chat_scroll: ScrollHandle,
-    pub(crate) chat_input: Entity<CreoTextarea>,
+    /// Chat ペイン（`(lane, session)`）ごとの timeline の ScrollHandle。並列表示で衝突させない。
+    pub(crate) chat_scrolls: HashMap<crate::chat::view::ChatPaneKey, ScrollHandle>,
+    /// Chat ペインごとの composer 入力欄。送信先は作成時に束縛した `(lane, session)`。
+    pub(crate) chat_inputs: HashMap<crate::chat::view::ChatPaneKey, Entity<CreoTextarea>>,
     pub(crate) chat_ui: crate::chat::view::ChatUiState,
+    /// Workspace の並列ペインのスプリッタをドラッグ中なら、その状態。
+    pub(crate) pane_drag: Option<workspace_panes::PaneDragState>,
+    /// lane ごとの UI の focus（表示中の pane の中でどれを強調・操作対象にするか）。クライアントが正本で、
+    /// daemon へは片方向で伝える（daemon の snapshot で上書きしない）。
+    pub(crate) ui_focused_session: HashMap<String, u32>,
+    /// 並列ペイン領域の実寸（直前フレームの prepaint で測る）。ドラッグ量の正規化に使う。
+    pub(crate) pane_area_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pub(crate) terminal_views:
         HashMap<(String, u32), Entity<crate::terminal::view::TerminalSessionView>>,
     pub(crate) board_ui: board_pane::BoardUiState,
@@ -585,38 +595,6 @@ impl VpShell {
             .session
             .shell_layout()
             .is_some_and(|layout| layout.right_sidebar_open);
-
-        let weak = cx.weak_entity();
-        let chat_input = cx.new(|cx| {
-            CreoTextarea::new(
-                "アクティブ Lane へメッセージを送信（Enter 送信 / Shift+Enter 改行）…",
-                cx,
-            )
-            .with_submit_mode(TextareaSubmitMode::EnterSubmits)
-            .with_rows(2, Some(6))
-            .on_submit(move |text, window, cx| {
-                let prompt = text.to_string();
-                let weak = weak.clone();
-                // Defer past `CreoTextarea::emit_submit`'s exclusive entity lease so
-                // `submit_chat_prompt` can safely clear the textarea without re-entrant panic.
-                window.defer(cx, move |window, cx| {
-                    let _ = weak.update(cx, |shell, cx| {
-                        shell.submit_chat_prompt(prompt, window, cx);
-                    });
-                });
-            })
-        });
-
-        let mut last_send_gate = (true, false);
-        cx.observe(&chat_input, move |_shell, textarea, cx| {
-            let ta = textarea.read(cx);
-            let next_gate = (ta.text().trim().is_empty(), ta.is_composing());
-            if next_gate != last_send_gate {
-                last_send_gate = next_gate;
-                cx.notify();
-            }
-        })
-        .detach();
 
         let initial_sidebar_width = ui
             .persist
@@ -737,9 +715,12 @@ impl VpShell {
             sidebar_open,
             sidebar_motion: SidebarMotionState::default(),
             lanes_scroll: ScrollHandle::new(),
-            chat_scroll: ScrollHandle::new(),
-            chat_input,
+            chat_scrolls: HashMap::new(),
+            chat_inputs: HashMap::new(),
             chat_ui: crate::chat::view::ChatUiState::default(),
+            pane_drag: None,
+            ui_focused_session: HashMap::new(),
+            pane_area_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             terminal_views: HashMap::new(),
             board_ui,
             rrail_ui: rrail::RrailUiState::new(right_open),
@@ -1103,6 +1084,7 @@ impl VpShell {
     pub(crate) fn promote_active_focused_session_to_lead(&mut self, cx: &mut Context<Self>) {
         let Some((addr, focused_key)) = workspace::resolve_active_focused_promote_target(
             &self.ui.sidebar_state,
+            &self.ui_focused_session,
             self.lane_switcher.open,
             self.active_section == NavSection::Devices,
         ) else {
@@ -1256,22 +1238,100 @@ impl VpShell {
         format!("{prefix}-{req_seq}")
     }
 
-    pub(crate) fn submit_chat_prompt(
+    /// `(lane, session)` の composer 入力欄。無ければ作る（送信先はこの `(lane, session)` に固定）。
+    pub(crate) fn chat_input_for(
         &mut self,
-        prompt: String,
-        window: &mut Window,
+        lane: &str,
+        session: u32,
+        cx: &mut Context<Self>,
+    ) -> Entity<CreoTextarea> {
+        let key = (lane.to_string(), session);
+        if let Some(existing) = self.chat_inputs.get(&key) {
+            return existing.clone();
+        }
+        let weak = cx.weak_entity();
+        let submit_lane = lane.to_string();
+        let input = cx.new(|cx| {
+            CreoTextarea::new(
+                "このセッションへメッセージを送信（Enter 送信 / Shift+Enter 改行）…",
+                cx,
+            )
+            .with_submit_mode(TextareaSubmitMode::EnterSubmits)
+            .with_rows(2, Some(6))
+            .on_submit(move |text, window, cx| {
+                let prompt = text.to_string();
+                let weak = weak.clone();
+                let lane = submit_lane.clone();
+                // Defer past `CreoTextarea::emit_submit`'s exclusive entity lease so
+                // `submit_chat_prompt_for` can safely clear the textarea without re-entrant panic.
+                window.defer(cx, move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.submit_chat_prompt_for(
+                            &lane,
+                            session,
+                            prompt,
+                            crate::chat::model::SubmitIntent::Primary,
+                            window,
+                            cx,
+                        );
+                    });
+                });
+            })
+        });
+
+        let mut last_send_gate = (true, false);
+        cx.observe(&input, move |_shell, textarea, cx| {
+            let ta = textarea.read(cx);
+            let next_gate = (ta.text().trim().is_empty(), ta.is_composing());
+            if next_gate != last_send_gate {
+                last_send_gate = next_gate;
+                cx.notify();
+            }
+        })
+        .detach();
+        self.chat_inputs.insert(key, input.clone());
+        input
+    }
+
+    /// `(lane, session)` の composer の現在の文字列（入力欄がまだ無ければ空）。
+    pub(crate) fn chat_input_text(&self, lane: &str, session: u32, cx: &App) -> String {
+        self.chat_inputs
+            .get(&(lane.to_string(), session))
+            .map(|input| input.read(cx).text().to_string())
+            .unwrap_or_default()
+    }
+
+    /// `(lane, session)` の timeline の ScrollHandle（無ければ作る。clone は同じ handle を指す）。
+    pub(crate) fn chat_scroll_for(&mut self, lane: &str, session: u32) -> ScrollHandle {
+        self.chat_scrolls
+            .entry((lane.to_string(), session))
+            .or_default()
+            .clone()
+    }
+
+    /// `lane` の消えた session の composer・スクロール・添付の状態を捨てる。
+    pub(crate) fn prune_chat_pane_state(&mut self, lane: &str, live_keys: &[u32]) {
+        let keep = |(l, s): &crate::chat::view::ChatPaneKey| l != lane || live_keys.contains(s);
+        self.chat_inputs.retain(|k, _| keep(k));
+        self.chat_scrolls.retain(|k, _| keep(k));
+        self.chat_ui.scrolls.retain_sessions(lane, live_keys);
+        self.chat_ui.retain_sessions(lane, live_keys);
+    }
+
+    pub(crate) fn request_chat_scroll_to_bottom(&mut self, lane: &str, session: u32) {
+        self.chat_ui.scrolls.request_scroll_to_bottom(lane, session);
+        if let Some(handle) = self.chat_scrolls.get(&(lane.to_string(), session)) {
+            handle.scroll_to_bottom();
+        }
+    }
+
+    pub(crate) fn scroll_chat_to_bottom(
+        &mut self,
+        lane: &str,
+        session: u32,
         cx: &mut Context<Self>,
     ) {
-        self.submit_chat_prompt_with_attachments(prompt, window, cx);
-    }
-
-    pub(crate) fn request_chat_scroll_to_bottom(&mut self) {
-        self.chat_ui.scroll.request_scroll_to_bottom();
-        self.chat_scroll.scroll_to_bottom();
-    }
-
-    pub(crate) fn scroll_chat_to_bottom(&mut self, cx: &mut Context<Self>) {
-        self.request_chat_scroll_to_bottom();
+        self.request_chat_scroll_to_bottom(lane, session);
         cx.notify();
     }
 

@@ -1,21 +1,28 @@
-//! Main Area Workspace (Wave 2-A):
-//! - Active Lane header (Lane / Repo, branch, engine, Open in Terminal)
-//! - Session tabs with focus switch, `×` close (when multiple non-root sessions), Chat⇄TUI mode switch
+//! Main Area Workspace:
+//! - Active Lane header (Lane / Repo, branch, engine, 地側チップの Board / Open in Terminal)
+//! - Session tabs: 1 タブ = 状態ドット + Engine アイコン + `#1 agy · Chat · working`。
+//!   通常クリックで solo、⌘+クリック / 分割チップで並列表示トグル、Chat⇄Console 切替、`×` 閉じる
 //! - `+` new-session popover driven by `new_pane` (`order` / `hidden` / `quick` shortcut badge)
-//! - Full GPUI Agent Chat delegation (`crate::chat::view::render_chat_view`)
+//! - 本体は `CreoPaneContainer` × `CreoPane`（lane ごとの `PaneLayout`、計算は `workspace_panes`）
+//! - Chat ペインは `crate::chat::view::render_chat_view`、Console ペインは PTY の terminal view
 
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
-    CreoIconSize, CreoPill, CreoPillSize, CreoPillVariant, CreoSurface, PresenceDot,
-    SurfaceElevation, SurfacePadding, logical_px, to_rgba, tokens,
+    CreoIconSize, CreoPane, CreoPaneContainer, CreoPill, CreoPillSize, CreoPillVariant,
+    CreoSurface, PresenceDot, SurfaceElevation, SurfacePadding, logical_px, to_rgba, tokens,
 };
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div,
+    AnyElement, Context, DispatchPhase, InteractiveElement, IntoElement, MouseMoveEvent,
+    MouseUpEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, canvas,
+    div,
 };
 
 use super::VpShell;
-use super::lanes_panel::{lane_branch_trimmed, lane_presence};
+use super::lanes_panel::{lane_branch_trimmed, lane_presence, render_lane_agent_icon};
+use super::workspace_panes::{
+    SessionAttention, TabClick, resolve_session_attention, session_mode_label, session_tab_text,
+    tab_click_kind,
+};
 use crate::app::lane_view::lane_branch;
 use crate::chat::model::{
     PaneAgentSpec, build_new_pane_choices, default_pane_agents, resolve_new_pane_prefs,
@@ -100,16 +107,6 @@ pub(crate) fn promote_lead_button_label(show_shortcut_hints: bool, is_macos: boo
     }
 }
 
-#[must_use]
-pub(crate) fn session_tab_label(entry: &LaneSessionEntryWire, is_root: bool) -> String {
-    let mode_tag = if entry.mode == "gui" { "Chat" } else { "TUI" };
-    if is_root {
-        format!("★ #{} {} · {mode_tag}", entry.key, entry.agent)
-    } else {
-        format!("#{} {} · {mode_tag}", entry.key, entry.agent)
-    }
-}
-
 /// Optimistically update `reg.root = session` for `lane_addr` when promotion is allowed.
 /// Returns `Some(prev_root)` iff the session exists, is promotable, and was not already root.
 pub(crate) fn apply_optimistic_promote_session_root(
@@ -136,6 +133,7 @@ pub(crate) fn apply_optimistic_promote_session_root(
 #[must_use]
 pub(crate) fn resolve_active_focused_promote_target(
     state: &crate::pane::SidebarState,
+    ui_focused: &std::collections::HashMap<String, u32>,
     lane_switcher_open: bool,
     devices_section_active: bool,
 ) -> Option<(String, u32)> {
@@ -144,10 +142,28 @@ pub(crate) fn resolve_active_focused_promote_target(
     }
     let (_, lane) = find_active_lane_in(state)?;
     let reg = lane.sessions.as_ref()?;
-    if !can_promote_session_to_lead(reg, reg.focused) {
+    let focused = ui_focus_for_lane(ui_focused, lane);
+    if !can_promote_session_to_lead(reg, focused) {
         return None;
     }
-    Some((lane.address.key(), reg.focused))
+    Some((lane.address.key(), focused))
+}
+
+/// lane の UI の focus（Workspace が強調・操作対象にしている session）。クライアントの
+/// `VpShell::ui_focused_session` が正本で、未設定か消えた session を指していれば daemon の focused に倒す。
+/// Workspace の外（⇧⌘P、Right EdgeRail の Subagents / Skills）もここから読み、強調と対象をずらさない。
+#[must_use]
+pub(crate) fn ui_focus_for_lane(
+    ui_focused: &std::collections::HashMap<String, u32>,
+    lane: &LaneInfo,
+) -> u32 {
+    let reg = lane.sessions.as_ref();
+    ui_focused
+        .get(&lane.address.key())
+        .copied()
+        .filter(|k| reg.is_some_and(|r| r.sessions.iter().any(|s| s.key == *k)))
+        .or_else(|| reg.map(|r| r.focused))
+        .unwrap_or(1)
 }
 
 #[must_use]
@@ -162,6 +178,95 @@ pub(crate) fn quick_shortcut_label() -> &'static str {
     }
 }
 
+/// 並列ペインの最小幅・最小高さ（px）。`CreoPaneContainer` とドラッグの下限で同じ値を使う。
+pub(crate) const PANE_MIN_COLUMN_WIDTH_PX: f32 = 280.0;
+pub(crate) const PANE_MIN_ROW_HEIGHT_PX: f32 = 160.0;
+
+/// 地側（Ground）の小さな操作チップ。Engine Control Strip のチップ（`h=20` / `px=6` / 薄い文字 /
+/// hover で面がうっすら出る）と同じトーンで、浮き出たボタンにしない。
+/// `active` は「開いている / 選択中」、`disabled` は押せない（薄くして hover を付けない）。
+pub(crate) fn render_ground_chip(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    icon: Option<CreoIconName>,
+    active: bool,
+    disabled: bool,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let label: SharedString = label.into();
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let text_color = if active {
+        theme.text_primary
+    } else {
+        theme.text_secondary
+    };
+    let mut el = div()
+        .id(id.into())
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
+        .flex_shrink_0()
+        .h(logical_px(20.0))
+        .px(logical_px(6.0))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .flex()
+        .items_center()
+        .gap(logical_px(4.0))
+        .whitespace_nowrap();
+    if let Some(icon) = icon {
+        el = el.child(
+            CreoIcon::new(icon)
+                .size(CreoIconSize::Xs)
+                .color(creo_ui_gpui::to_hsla(theme.text_tertiary)),
+        );
+    }
+    if !label.is_empty() {
+        el = el.child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(text_color))
+                .child(label),
+        );
+    }
+    if active {
+        el = el.bg(hover_bg);
+    }
+    if disabled {
+        el.opacity(0.5)
+    } else {
+        el.cursor_pointer().hover(move |s| s.bg(hover_bg))
+    }
+}
+
+/// 地側の読むだけの印（`★ Lead` など）。操作チップと同じ寸法で、押せる見た目にしない。
+pub(crate) fn render_ground_badge(
+    label: impl Into<SharedString>,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .h(logical_px(20.0))
+        .px(logical_px(6.0))
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+        .text_color(to_rgba(theme.text_tertiary))
+        .child(label.into())
+        .into_any_element()
+}
+
+/// Board チップの文言。
+#[must_use]
+pub(crate) fn board_chip_label(unread: u32, count: usize) -> String {
+    if unread > 0 {
+        format!("Board ({unread} new)")
+    } else if count > 0 {
+        format!("Board ({count})")
+    } else {
+        "Board".to_string()
+    }
+}
+
 pub(crate) fn render_workspace(
     shell: &mut VpShell,
     window: &mut Window,
@@ -171,7 +276,8 @@ pub(crate) fn render_workspace(
     let Some((repo_path, lane)) = find_active_lane(shell).map(|(r, l)| (r.to_string(), l.clone()))
     else {
         shell.board_ui.hide_webview();
-        shell.chat_ui.scroll.sync_inactive_target(None);
+        shell.chat_ui.scrolls.sync_inactive(&[]);
+        shell.pane_drag = None;
         return div()
             .flex_1()
             .size_full()
@@ -261,13 +367,7 @@ pub(crate) fn render_workspace(
     let board_open = shell.board_ui.open;
     let board_unread = shell.active_lane_board_unread();
     let board_count = shell.active_lane_board_count();
-    let board_btn_label = if board_unread > 0 {
-        format!("Board ({board_unread} new)")
-    } else if board_count > 0 {
-        format!("Board ({board_count})")
-    } else {
-        "Board".to_string()
-    };
+    let board_btn_label = board_chip_label(board_unread, board_count);
 
     let mut title_row =
         div()
@@ -314,6 +414,32 @@ pub(crate) fn render_workspace(
         header_left = header_left.child(meta_pills);
     }
 
+    // 右上の Board / Open in Terminal は地側チップ（浮き出たボタンにしない）。未読があるときだけ文字を濃くする。
+    let board_chip = render_ground_chip(
+        "ws-toggle-board",
+        board_btn_label,
+        Some(CreoIconName::SidebarRight),
+        board_open || board_unread > 0,
+        false,
+        &theme,
+    )
+    .on_click(cx.listener(|shell, _ev, _win, cx| {
+        shell.toggle_board(cx);
+    }));
+    let mut terminal_chip = render_ground_chip(
+        "ws-open-terminal",
+        "Open in Terminal",
+        Some(CreoIconName::ExternalLink),
+        false,
+        cwd.is_empty(),
+        &theme,
+    );
+    if !cwd.is_empty() {
+        terminal_chip = terminal_chip.on_click(cx.listener(move |shell, _ev, _win, _cx| {
+            shell.open_lane_in_terminal(open_cwd.clone());
+        }));
+    }
+
     let header = div()
         .w_full()
         .px(logical_px(tokens::SPACING_M))
@@ -331,32 +457,23 @@ pub(crate) fn render_workspace(
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(logical_px(tokens::SPACING_XS))
-                .child(
-                    CreoButton::new("ws-toggle-board", SharedString::from(board_btn_label))
-                        .variant(if board_open || board_unread > 0 {
-                            CreoButtonVariant::Primary
-                        } else {
-                            CreoButtonVariant::Secondary
-                        })
-                        .size(CreoButtonSize::S)
-                        .selected(board_open)
-                        .on_click(cx.listener(|shell, _ev, _win, cx| {
-                            shell.toggle_board(cx);
-                        })),
-                )
-                .child(
-                    CreoButton::new("ws-open-terminal", "Open in Terminal")
-                        .variant(CreoButtonVariant::Secondary)
-                        .size(CreoButtonSize::S)
-                        .disabled(cwd.is_empty())
-                        .on_click(cx.listener(move |shell, _ev, _win, _cx| {
-                            shell.open_lane_in_terminal(open_cwd.clone());
-                        })),
-                ),
+                .gap(logical_px(2.0))
+                .child(board_chip)
+                .child(terminal_chip),
         );
 
-    // 2. Session Tabs Row + `+` New Session Menu
+    // 2. 並列ペインの layout と UI の focus をライブな session 一覧に合わせる（クライアントが正本）
+    let reg = lane.sessions.clone().filter(|reg| !reg.sessions.is_empty());
+    let (layout, focused_key) = match reg.as_ref() {
+        Some(reg) => {
+            let live_keys: Vec<u32> = reg.sessions.iter().map(|s| s.key).collect();
+            shell.prune_chat_pane_state(&addr, &live_keys);
+            shell.reconcile_lane_pane_layout(&addr, &live_keys, reg.focused)
+        }
+        None => (creo_ui_gpui::PaneLayout::default(), 1),
+    };
+    let visible_keys = super::workspace_panes::visible_session_keys(&layout);
+    // 3. Session Tabs Row（1 タブ = 状態ドット + Engine アイコン + `#1 agy · Chat · working`）+ `+`
     let mut tabs_row = div()
         .w_full()
         .px(logical_px(tokens::SPACING_M))
@@ -368,102 +485,20 @@ pub(crate) fn render_workspace(
         .items_center()
         .gap(logical_px(tokens::SPACING_XS));
 
-    let focused_key = lane.sessions.as_ref().map(|reg| reg.focused).unwrap_or(1);
-    let focused_entry = lane
-        .sessions
-        .as_ref()
-        .and_then(|reg| reg.sessions.iter().find(|s| s.key == reg.focused))
-        .cloned();
-
-    if let Some(reg) = lane.sessions.as_ref()
-        && !reg.sessions.is_empty()
-    {
+    if let Some(reg) = reg.as_ref() {
         let total_sessions = reg.sessions.len();
         for s in &reg.sessions {
-            let is_focused = s.key == reg.focused;
-            let is_root = s.key == reg.root;
-            let tab_lane = addr.clone();
-            let tab_key = s.key;
-            let label = session_tab_label(s, is_root);
-
-            let mut tab_group = div()
-                .flex()
-                .items_center()
-                .gap(logical_px(2.0))
-                .p(logical_px(2.0))
-                .rounded(logical_px(tokens::RADIUS_S))
-                .bg(to_rgba(if is_focused {
-                    theme.surface_surface
-                } else {
-                    theme.surface_bg_subtle
-                }))
-                .border_1()
-                .border_color(to_rgba(if is_focused {
-                    theme.brand_primary
-                } else {
-                    theme.surface_border_subtle
-                }))
-                .child(
-                    CreoButton::new(
-                        SharedString::from(format!("ws-sess-{addr}-{}", s.key)),
-                        SharedString::from(label),
-                    )
-                    .variant(if is_focused {
-                        CreoButtonVariant::Secondary
-                    } else {
-                        CreoButtonVariant::Ghost
-                    })
-                    .size(CreoButtonSize::S)
-                    .selected(is_focused)
-                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                        shell.select_session(tab_lane.clone(), tab_key, cx);
-                    })),
-                );
-
-            if s.chat_capable {
-                let target_mode = if s.mode == "gui" { "tui" } else { "gui" };
-                let switch_label = if target_mode == "gui" {
-                    "→Chat"
-                } else {
-                    "→TUI"
-                };
-                let mode_lane = addr.clone();
-                let mode_key = s.key;
-                tab_group = tab_group.child(
-                    CreoButton::new(
-                        SharedString::from(format!("ws-mode-{addr}-{}", s.key)),
-                        switch_label,
-                    )
-                    .variant(CreoButtonVariant::Ghost)
-                    .size(CreoButtonSize::S)
-                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                        shell.set_session_mode(
-                            mode_lane.clone(),
-                            mode_key,
-                            target_mode.to_string(),
-                            cx,
-                        );
-                    })),
-                );
-            }
-
-            if total_sessions > 1 && !is_root {
-                let rm_lane = addr.clone();
-                let rm_key = s.key;
-                tab_group = tab_group.child(
-                    CreoButton::new(
-                        SharedString::from(format!("ws-close-{addr}-{}", s.key)),
-                        "✕",
-                    )
-                    .variant(CreoButtonVariant::Ghost)
-                    .size(CreoButtonSize::S)
-                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                        shell.remove_session(rm_lane.clone(), rm_key, cx);
-                    })),
-                );
-            }
-
-            tabs_row = tabs_row.child(tab_group);
+            let attention = session_attention_for(shell, &addr, reg, s, awaiting);
+            let tab = SessionTabView {
+                entry: s,
+                attention,
+                focused: s.key == focused_key,
+                visible: visible_keys.contains(&s.key),
+                show_lead_mark: should_show_lead_badge(reg, s.key),
+                can_close: total_sessions > 1 && s.key != reg.root,
+                show_split_toggle: total_sessions > 1,
+            };
+            tabs_row = tabs_row.child(render_session_tab(&addr, &tab, &theme, cx));
         }
     } else {
         tabs_row = tabs_row.child(
@@ -474,253 +509,65 @@ pub(crate) fn render_workspace(
         );
     }
 
-    // `+` button for New Session Popover
     let plus_lane = addr.clone();
     let menu_open = shell.chat_ui.new_pane_menu_open;
     tabs_row = tabs_row.child(
-        CreoButton::new("ws-new-session-btn", "+")
-            .variant(if menu_open {
-                CreoButtonVariant::Primary
-            } else {
-                CreoButtonVariant::Secondary
-            })
-            .size(CreoButtonSize::S)
-            .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                shell.toggle_new_pane_menu(plus_lane.clone(), cx);
-            })),
+        render_ground_chip(
+            "ws-new-session-btn",
+            "",
+            Some(CreoIconName::Plus),
+            menu_open,
+            false,
+            &theme,
+        )
+        .aria_label("新しいペインを追加")
+        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+            shell.toggle_new_pane_menu(plus_lane.clone(), cx);
+        })),
     );
 
     let new_pane_popover = menu_open.then(|| render_new_pane_popover(shell, &addr, cx));
 
-    // 3. Main Session Body (Full GPUI Agent Chat or Native GPUI PTY Console)
-    // Skip building the session body when Board is maximized so `render_chat_view`
-    // (and `ChatAutoScrollState::sync_frame`) only runs on frames where `CreoScrollList`
-    // is actually mounted and prepainted.
+    // 4. 本体: 表示中の session を CreoPaneContainer × CreoPane で並べる。
+    // Board 最大化中は組み立てない（`render_chat_view` の `ChatAutoScrollState::sync_frame` を、
+    // `CreoScrollList` が実際に mount / prepaint されるフレームだけで回すため）。
     let render_body = should_render_workspace_body(shell.board_ui.open, shell.board_ui.width_mode);
-    let is_tui_only = focused_entry
+    let visible_chat_keys: Vec<(String, u32)> = reg
         .as_ref()
-        .is_some_and(|entry| entry.mode == "tui");
+        .map(|reg| {
+            visible_keys
+                .iter()
+                .filter(|k| reg.sessions.iter().any(|s| s.key == **k && s.mode != "tui"))
+                .map(|k| (addr.clone(), *k))
+                .collect()
+        })
+        // session 一覧が未到着の間は、root を Chat として出している（下の分岐）のでそれを残す
+        .unwrap_or_else(|| vec![(addr.clone(), focused_key)]);
+    // 表示中（最大化で一時的に隠れているものを含む）の Chat ペイン以外は、次に出たとき最下部から始める
+    shell.chat_ui.scrolls.sync_inactive(&visible_chat_keys);
 
     let body: Option<AnyElement> = if !render_body {
-        shell
-            .chat_ui
-            .scroll
-            .sync_inactive_target((!is_tui_only).then_some((addr.as_str(), focused_key)));
+        shell.pane_drag = None;
         None
-    } else if is_tui_only {
-        shell.chat_ui.scroll.sync_inactive_target(None);
-        let entry = focused_entry.as_ref().expect("checked");
-        let font_size_px =
-            super::editor_host::read_editor_metrics(&shell.editor_host, cx).terminal_font_size;
-        let term_view = shell.ensure_terminal_view(&addr, entry.key, font_size_px, cx);
-        let (term_title, display_offset, has_selection) = {
-            let emu_arc = shell.ui.ensure_terminal_emulator(&addr, entry.key);
-            let emu = emu_arc.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                emu.title().map(str::to_string),
-                emu.display_offset(),
-                emu.has_selection(),
-            )
-        };
-
-        let mut toolbar_left = div()
-            .flex()
-            .items_center()
-            .gap(logical_px(tokens::SPACING_XS))
-            .min_w_0()
-            .child(
-                CreoIcon::new(CreoIconName::Terminal)
-                    .size(CreoIconSize::Xs)
-                    .rgb(theme.brand_primary),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(to_rgba(theme.text_primary))
-                    .child(SharedString::from(format!(
-                        "#{} {}",
-                        entry.key, entry.agent
-                    ))),
-            );
-
-        if let Some(title) = term_title {
-            toolbar_left = toolbar_left.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                    .text_color(to_rgba(theme.text_tertiary))
-                    .whitespace_nowrap()
-                    .truncate()
-                    .child(SharedString::from(format!("— {title}"))),
-            );
-        }
-
-        if display_offset > 0 {
-            let jump_view = term_view.clone();
-            toolbar_left = toolbar_left.child(
-                CreoButton::new(
-                    SharedString::from(format!("ws-term-bottom-{addr}-{}", entry.key)),
-                    SharedString::from(format!("↑ +{display_offset} 行 · 最新へ戻る")),
-                )
-                .variant(CreoButtonVariant::Primary)
-                .size(CreoButtonSize::S)
-                .on_click(move |_ev, _win, cx| {
-                    jump_view.update(cx, |v, cx| v.scroll_to_bottom(cx));
-                }),
-            );
-        }
-
-        let copy_view = term_view.clone();
-        let paste_view = term_view.clone();
-        let clear_view = term_view.clone();
-        let mut toolbar_right = div()
-            .flex()
-            .items_center()
-            .gap(logical_px(tokens::SPACING_XS))
-            .flex_shrink_0();
-
-        if let Some(reg) = lane.sessions.as_ref() {
-            if can_promote_session_to_lead(reg, entry.key) {
-                let promote_lane = addr.clone();
-                let promote_key = entry.key;
-                let promote_label = promote_lead_button_label(
-                    shell.ui.settings.show_shortcut_hints_enabled(),
-                    cfg!(target_os = "macos"),
-                );
-                toolbar_right = toolbar_right.child(
-                    div().flex_shrink_0().whitespace_nowrap().child(
-                        CreoButton::new("ws-term-promote-lead", SharedString::from(promote_label))
-                            .variant(CreoButtonVariant::Secondary)
-                            .size(CreoButtonSize::S)
-                            .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                                shell.promote_session_to_lead(
-                                    promote_lane.clone(),
-                                    promote_key,
-                                    cx,
-                                );
-                            })),
-                    ),
-                );
-            } else if should_show_lead_badge(reg, entry.key) {
-                toolbar_right = toolbar_right.child(
-                    div().flex_shrink_0().whitespace_nowrap().child(
-                        CreoPill::new("★ Lead")
-                            .variant(CreoPillVariant::Brand)
-                            .size(CreoPillSize::S),
-                    ),
-                );
-            }
-        }
-
-        toolbar_right = toolbar_right
-            .child(
-                CreoButton::new(
-                    SharedString::from(format!("ws-term-copy-{addr}-{}", entry.key)),
-                    "Copy",
-                )
-                .variant(CreoButtonVariant::Ghost)
-                .size(CreoButtonSize::S)
-                .disabled(!has_selection)
-                .on_click(move |_ev, _win, cx| {
-                    copy_view.update(cx, |v, cx| {
-                        v.copy_selection(cx);
-                    });
-                }),
-            )
-            .child(
-                CreoButton::new(
-                    SharedString::from(format!("ws-term-paste-{addr}-{}", entry.key)),
-                    "Paste",
-                )
-                .variant(CreoButtonVariant::Ghost)
-                .size(CreoButtonSize::S)
-                .on_click(move |_ev, _win, cx| {
-                    paste_view.update(cx, |v, cx| {
-                        v.paste_from_clipboard(cx);
-                    });
-                }),
-            )
-            .child(
-                CreoButton::new(
-                    SharedString::from(format!("ws-term-clear-{addr}-{}", entry.key)),
-                    "Clear",
-                )
-                .variant(CreoButtonVariant::Ghost)
-                .size(CreoButtonSize::S)
-                .on_click(move |_ev, _win, cx| {
-                    clear_view.update(cx, |v, cx| {
-                        v.clear_scrollback_and_redraw(cx);
-                    });
-                }),
-            );
-
-        if entry.chat_capable {
-            let switch_lane = addr.clone();
-            let switch_key = entry.key;
-            toolbar_right = toolbar_right.child(
-                CreoButton::new("ws-tui-switch-chat", "Chat (GUI) へ切替")
-                    .variant(CreoButtonVariant::Secondary)
-                    .size(CreoButtonSize::S)
-                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                        shell.set_session_mode(
-                            switch_lane.clone(),
-                            switch_key,
-                            "gui".to_string(),
-                            cx,
-                        );
-                    })),
-            );
-        }
-
-        let console_toolbar = div()
-            .w_full()
-            .px(logical_px(tokens::SPACING_M))
-            .py(logical_px(tokens::SPACING_XS))
-            .bg(to_rgba(theme.surface_bg_subtle))
-            .border_b_1()
-            .border_color(to_rgba(theme.surface_border_subtle))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(logical_px(tokens::SPACING_S))
-            .child(toolbar_left)
-            .child(toolbar_right);
-
-        Some(
-            div()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .w_full()
-                .flex()
-                .flex_col()
-                .bg(to_rgba(theme.surface_bg_base))
-                .child(console_toolbar)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .min_w_0()
-                        .w_full()
-                        .flex()
-                        .child(term_view),
-                )
-                .into_any_element(),
-        )
-    } else {
-        Some(render_chat_view(
+    } else if let Some(reg) = reg.as_ref() {
+        Some(render_pane_area(
             shell,
             &addr,
-            focused_key,
-            focused_entry.as_ref(),
             &cwd,
+            reg,
+            focused_key,
+            &layout,
+            &visible_keys,
+            awaiting,
             window,
             cx,
         ))
+    } else {
+        // session 一覧が未到着: 従来どおり lane の root（key 1）を Chat として出す
+        shell.chat_ui.text_cache.begin_frame();
+        let el = render_chat_view(shell, &addr, focused_key, None, &cwd, window, cx);
+        shell.chat_ui.text_cache.end_frame();
+        Some(el)
     };
 
     let main_content: AnyElement = if shell.board_ui.open {
@@ -771,8 +618,593 @@ pub(crate) fn render_workspace(
     if let Some(popover) = new_pane_popover {
         root = root.child(popover);
     }
-
     root.child(main_content).into_any_element()
+}
+
+/// session の状態語。lane 単位の awaiting 通知は root session にだけ付ける。
+fn session_attention_for(
+    shell: &VpShell,
+    lane: &str,
+    reg: &LaneSessionsWire,
+    entry: &LaneSessionEntryWire,
+    lane_awaiting: bool,
+) -> SessionAttention {
+    let chat = shell
+        .ui
+        .chat_models
+        .get(lane)
+        .and_then(|sessions| sessions.get(&entry.key));
+    resolve_session_attention(entry, chat, lane_awaiting && entry.key == reg.root)
+}
+
+/// 1 タブを描くための材料（calculation の結果）。
+struct SessionTabView<'a> {
+    entry: &'a LaneSessionEntryWire,
+    attention: SessionAttention,
+    focused: bool,
+    visible: bool,
+    show_lead_mark: bool,
+    can_close: bool,
+    show_split_toggle: bool,
+}
+
+/// タブの見た目の段: focused（brand 色の枠 + 面）/ 並列表示に含まれる（控えめな枠 + 強調面）/ 隠れている（地のまま）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionTabEmphasis {
+    Focused,
+    VisibleInSplit,
+    Hidden,
+}
+
+#[must_use]
+pub(crate) const fn session_tab_emphasis(focused: bool, visible: bool) -> SessionTabEmphasis {
+    if focused {
+        SessionTabEmphasis::Focused
+    } else if visible {
+        SessionTabEmphasis::VisibleInSplit
+    } else {
+        SessionTabEmphasis::Hidden
+    }
+}
+
+fn render_session_tab(
+    lane: &str,
+    tab: &SessionTabView<'_>,
+    theme: &creo_ui_gpui::CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let s = tab.entry;
+    let emphasis = session_tab_emphasis(tab.focused, tab.visible);
+    let (bg, border) = match emphasis {
+        SessionTabEmphasis::Focused => (
+            Some(to_rgba(theme.surface_surface)),
+            to_rgba(theme.brand_primary).alpha(0.65),
+        ),
+        SessionTabEmphasis::VisibleInSplit => (
+            Some(to_rgba(theme.surface_bg_emphasis)),
+            to_rgba(theme.surface_border_subtle).alpha(1.0),
+        ),
+        // 隠れているタブは地のまま（枠を透明にして、出し入れで幅が揺れないようにする）
+        SessionTabEmphasis::Hidden => (None, to_rgba(theme.surface_border_subtle).alpha(0.0)),
+    };
+    let text_color = match emphasis {
+        SessionTabEmphasis::Hidden => theme.text_secondary,
+        _ => theme.text_primary,
+    };
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+
+    let tab_lane = lane.to_string();
+    let tab_key = s.key;
+    let mut main = div()
+        .id(SharedString::from(format!("ws-sess-{lane}-{}", s.key)))
+        .role(gpui::Role::Tab)
+        .aria_label(SharedString::from(session_tab_text(s, tab.attention)))
+        .cursor_pointer()
+        .h(logical_px(22.0))
+        .px(logical_px(6.0))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .flex()
+        .items_center()
+        .gap(logical_px(5.0))
+        .whitespace_nowrap()
+        .hover(move |st| st.bg(hover_bg))
+        .on_click(cx.listener(move |shell, ev: &gpui::ClickEvent, _win, cx| {
+            let kind = tab_click_kind(ev.modifiers().platform);
+            shell.click_session_tab(tab_lane.clone(), tab_key, kind, cx);
+        }))
+        .child(
+            div().flex_shrink_0().child(
+                PresenceDot::new(
+                    SharedString::from(format!("ws-sess-dot-{lane}-{}", s.key)),
+                    tab.attention.presence(),
+                )
+                .diameter(7.0),
+            ),
+        );
+    if let Some(icon) = render_lane_agent_icon(&s.agent, 12.0, creo_ui_gpui::to_hsla(text_color)) {
+        main = main.child(icon);
+    }
+    if tab.show_lead_mark {
+        main = main.child(
+            div()
+                .flex_shrink_0()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.brand_primary))
+                .child("★"),
+        );
+    }
+    main = main.child(
+        div()
+            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+            .font_weight(if tab.focused {
+                gpui::FontWeight::SEMIBOLD
+            } else {
+                gpui::FontWeight::NORMAL
+            })
+            .text_color(to_rgba(text_color))
+            .child(SharedString::from(session_tab_text(s, tab.attention))),
+    );
+
+    let mut group = div()
+        .flex()
+        .items_center()
+        .gap(logical_px(1.0))
+        .p(logical_px(1.0))
+        .rounded(logical_px(tokens::RADIUS_S))
+        .border_1()
+        .border_color(border)
+        .child(main);
+    if let Some(bg) = bg {
+        group = group.bg(bg);
+    }
+
+    // 並列表示トグル（⌘+クリックと同じ）
+    if tab.show_split_toggle {
+        let split_lane = lane.to_string();
+        let split_key = s.key;
+        group = group.child(
+            render_ground_chip(
+                SharedString::from(format!("ws-split-{lane}-{}", s.key)),
+                "",
+                Some(CreoIconName::SidebarRight),
+                tab.visible,
+                false,
+                theme,
+            )
+            .aria_label(if tab.visible {
+                "並列表示から外す（⌘+クリック）"
+            } else {
+                "並列表示に加える（⌘+クリック）"
+            })
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                shell.click_session_tab(split_lane.clone(), split_key, TabClick::ToggleSplit, cx);
+            })),
+        );
+    }
+
+    if s.chat_capable {
+        let target_mode = if s.mode == "gui" { "tui" } else { "gui" };
+        let mode_lane = lane.to_string();
+        let mode_key = s.key;
+        group = group.child(
+            render_ground_chip(
+                SharedString::from(format!("ws-mode-{lane}-{}", s.key)),
+                format!("→{}", session_mode_label(target_mode)),
+                None,
+                false,
+                false,
+                theme,
+            )
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                shell.set_session_mode(mode_lane.clone(), mode_key, target_mode.to_string(), cx);
+            })),
+        );
+    }
+
+    if tab.can_close {
+        let rm_lane = lane.to_string();
+        let rm_key = s.key;
+        group = group.child(
+            render_ground_chip(
+                SharedString::from(format!("ws-close-{lane}-{}", s.key)),
+                "",
+                Some(CreoIconName::Close),
+                false,
+                false,
+                theme,
+            )
+            .aria_label("セッションを閉じる")
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                shell.remove_session(rm_lane.clone(), rm_key, cx);
+            })),
+        );
+    }
+
+    group.into_any_element()
+}
+
+/// 表示中の session を `CreoPaneContainer` × `CreoPane` で並べる。スプリッタのドラッグ用に、
+/// 領域の実寸を prepaint で測り、ドラッグ中だけ window 全体のマウス移動 / 離しを拾う。
+#[allow(clippy::too_many_arguments)]
+fn render_pane_area(
+    shell: &mut VpShell,
+    addr: &str,
+    cwd: &str,
+    reg: &LaneSessionsWire,
+    focused_key: u32,
+    layout: &creo_ui_gpui::PaneLayout,
+    visible_keys: &[u32],
+    lane_awaiting: bool,
+    window: &mut Window,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = cx.creo_theme();
+    let multi_pane = visible_keys.len() > 1;
+    shell.chat_ui.text_cache.begin_frame();
+    let mut container =
+        CreoPaneContainer::new(SharedString::from(format!("ws-panes-{addr}")), layout)
+            .min_column_width(PANE_MIN_COLUMN_WIDTH_PX)
+            .min_row_height(PANE_MIN_ROW_HEIGHT_PX);
+    for &key in visible_keys {
+        let Some(entry) = reg.sessions.iter().find(|s| s.key == key).cloned() else {
+            continue;
+        };
+        let focused = key == focused_key;
+        let body = if entry.mode == "tui" {
+            render_console_pane_body(shell, addr, reg, &entry, cx)
+        } else {
+            render_chat_view(shell, addr, key, Some(&entry), cwd, window, cx)
+        };
+        let attention = session_attention_for(shell, addr, reg, &entry, lane_awaiting);
+        let header = multi_pane.then(|| render_pane_header(&entry, attention, &theme));
+        let focus_lane = addr.to_string();
+        let weak = cx.weak_entity();
+        let pane = CreoPane::new(SharedString::from(format!("ws-pane-{addr}-{key}")), body)
+            .header_opt(header)
+            .focused(focused && multi_pane)
+            .multi_pane(multi_pane)
+            .on_focus(move |_ev, _win, cx| {
+                if focused {
+                    return;
+                }
+                let lane = focus_lane.clone();
+                let _ = weak.update(cx, |shell, cx| {
+                    shell.focus_session_from_ui(lane, key, cx);
+                });
+            });
+        container = container.pane(super::workspace_panes::pane_id_for_session(key), pane);
+    }
+    shell.chat_ui.text_cache.end_frame();
+
+    let down_weak = cx.weak_entity();
+    let down_lane = addr.to_string();
+    let dbl_weak = cx.weak_entity();
+    let dbl_lane = addr.to_string();
+    container = container
+        .on_splitter_mouse_down(move |splitter, ev, _win, cx| {
+            let splitter = splitter.clone();
+            let lane = down_lane.clone();
+            let position = ev.position;
+            let _ = down_weak.update(cx, |shell, cx| {
+                shell.begin_pane_drag(lane, splitter, position, cx);
+            });
+        })
+        .on_splitter_double_click(move |_splitter, _win, cx| {
+            let lane = dbl_lane.clone();
+            let _ = dbl_weak.update(cx, |shell, cx| {
+                shell.equalize_lane_panes(&lane, cx);
+            });
+        });
+
+    let bounds_cell = shell.pane_area_bounds.clone();
+    let dragging = shell.pane_drag.is_some();
+    let move_weak = cx.weak_entity();
+    let up_weak = cx.weak_entity();
+    let tracker = canvas(
+        move |bounds, _window, _cx| {
+            bounds_cell.set(Some(bounds));
+        },
+        move |_bounds, (), window, _cx| {
+            if !dragging {
+                return;
+            }
+            // ドラッグ中はポインタが子のペイン（terminal 等）の上にあっても拾えるよう、
+            // hitbox に依らない window の Capture phase で受ける
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                let position = ev.position;
+                let pressed = ev.pressed_button;
+                let _ = move_weak.update(cx, |shell, cx| {
+                    shell.update_pane_drag(position, pressed, cx);
+                });
+            });
+            window.on_mouse_event(move |_ev: &MouseUpEvent, phase, _window, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                let _ = up_weak.update(cx, |shell, cx| {
+                    shell.end_pane_drag(cx);
+                });
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full();
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .w_full()
+        .relative()
+        .flex()
+        .p(logical_px(if multi_pane {
+            tokens::SPACING_XS
+        } else {
+            0.0
+        }))
+        .bg(to_rgba(theme.surface_bg_base))
+        .child(tracker)
+        .child(container)
+        .into_any_element()
+}
+
+/// 並列表示のときだけ各ペインの頭に出す 1 行（どの session かを示す）。
+fn render_pane_header(
+    entry: &LaneSessionEntryWire,
+    attention: SessionAttention,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> AnyElement {
+    let mut row = div()
+        .w_full()
+        .h(logical_px(22.0))
+        .px(logical_px(tokens::SPACING_S))
+        .flex()
+        .items_center()
+        .gap(logical_px(5.0))
+        .bg(to_rgba(theme.surface_bg_subtle))
+        .border_b_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .child(
+            div().flex_shrink_0().child(
+                PresenceDot::new(
+                    SharedString::from(format!("ws-pane-dot-{}", entry.key)),
+                    attention.presence(),
+                )
+                .diameter(6.0),
+            ),
+        );
+    if let Some(icon) = render_lane_agent_icon(
+        &entry.agent,
+        11.0,
+        creo_ui_gpui::to_hsla(theme.text_secondary),
+    ) {
+        row = row.child(icon);
+    }
+    row.child(
+        div()
+            .min_w_0()
+            .truncate()
+            .text_size(logical_px(10.0))
+            .text_color(to_rgba(theme.text_secondary))
+            .child(SharedString::from(session_tab_text(entry, attention))),
+    )
+    .into_any_element()
+}
+
+/// Console（PTY）ペインの本体: 地側の toolbar + terminal view。
+fn render_console_pane_body(
+    shell: &mut VpShell,
+    addr: &str,
+    reg: &LaneSessionsWire,
+    entry: &LaneSessionEntryWire,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = cx.creo_theme();
+    let font_size_px =
+        super::editor_host::read_editor_metrics(&shell.editor_host, cx).terminal_font_size;
+    let term_view = shell.ensure_terminal_view(addr, entry.key, font_size_px, cx);
+    let (term_title, display_offset, has_selection) = {
+        let emu_arc = shell.ui.ensure_terminal_emulator(addr, entry.key);
+        let emu = emu_arc.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            emu.title().map(str::to_string),
+            emu.display_offset(),
+            emu.has_selection(),
+        )
+    };
+
+    let mut toolbar_left = div()
+        .flex()
+        .items_center()
+        .gap(logical_px(tokens::SPACING_XS))
+        .min_w_0()
+        .child(
+            CreoIcon::new(CreoIconName::Terminal)
+                .size(CreoIconSize::Xs)
+                .rgb(theme.brand_primary),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(to_rgba(theme.text_primary))
+                .child(SharedString::from(format!(
+                    "#{} {}",
+                    entry.key, entry.agent
+                ))),
+        );
+
+    if let Some(title) = term_title {
+        toolbar_left = toolbar_left.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .whitespace_nowrap()
+                .truncate()
+                .child(SharedString::from(format!("— {title}"))),
+        );
+    }
+
+    if display_offset > 0 {
+        let jump_view = term_view.clone();
+        toolbar_left = toolbar_left.child(
+            CreoButton::new(
+                SharedString::from(format!("ws-term-bottom-{addr}-{}", entry.key)),
+                SharedString::from(format!("↑ +{display_offset} 行 · 最新へ戻る")),
+            )
+            .variant(CreoButtonVariant::Primary)
+            .size(CreoButtonSize::S)
+            .on_click(move |_ev, _win, cx| {
+                jump_view.update(cx, |v, cx| v.scroll_to_bottom(cx));
+            }),
+        );
+    }
+
+    let copy_view = term_view.clone();
+    let paste_view = term_view.clone();
+    let clear_view = term_view.clone();
+    let mut toolbar_right = div()
+        .flex()
+        .items_center()
+        .gap(logical_px(2.0))
+        .flex_shrink_0();
+
+    if can_promote_session_to_lead(reg, entry.key) {
+        let promote_lane = addr.to_string();
+        let promote_key = entry.key;
+        let promote_label = promote_lead_button_label(
+            shell.ui.settings.show_shortcut_hints_enabled(),
+            cfg!(target_os = "macos"),
+        );
+        toolbar_right = toolbar_right.child(
+            render_ground_chip(
+                SharedString::from(format!("ws-term-promote-lead-{}", entry.key)),
+                promote_label,
+                None,
+                false,
+                false,
+                &theme,
+            )
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                shell.promote_session_to_lead(promote_lane.clone(), promote_key, cx);
+            })),
+        );
+    } else if should_show_lead_badge(reg, entry.key) {
+        toolbar_right = toolbar_right.child(render_ground_badge("★ Lead", &theme));
+    }
+
+    toolbar_right = toolbar_right
+        .child({
+            let copy_chip = render_ground_chip(
+                SharedString::from(format!("ws-term-copy-{addr}-{}", entry.key)),
+                "Copy",
+                None,
+                false,
+                !has_selection,
+                &theme,
+            );
+            // 選択が無いときは押せない（disabled のチップには click を付けない）
+            if has_selection {
+                copy_chip.on_click(move |_ev, _win, cx| {
+                    copy_view.update(cx, |v, cx| {
+                        v.copy_selection(cx);
+                    });
+                })
+            } else {
+                copy_chip
+            }
+        })
+        .child(
+            render_ground_chip(
+                SharedString::from(format!("ws-term-paste-{addr}-{}", entry.key)),
+                "Paste",
+                None,
+                false,
+                false,
+                &theme,
+            )
+            .on_click(move |_ev, _win, cx| {
+                paste_view.update(cx, |v, cx| {
+                    v.paste_from_clipboard(cx);
+                });
+            }),
+        )
+        .child(
+            render_ground_chip(
+                SharedString::from(format!("ws-term-clear-{addr}-{}", entry.key)),
+                "Clear",
+                None,
+                false,
+                false,
+                &theme,
+            )
+            .on_click(move |_ev, _win, cx| {
+                clear_view.update(cx, |v, cx| {
+                    v.clear_scrollback_and_redraw(cx);
+                });
+            }),
+        );
+
+    if entry.chat_capable {
+        let switch_lane = addr.to_string();
+        let switch_key = entry.key;
+        toolbar_right = toolbar_right.child(
+            render_ground_chip(
+                SharedString::from(format!("ws-console-switch-chat-{}", entry.key)),
+                "Chat へ切替",
+                Some(CreoIconName::Chat),
+                false,
+                false,
+                &theme,
+            )
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                shell.set_session_mode(switch_lane.clone(), switch_key, "gui".to_string(), cx);
+            })),
+        );
+    }
+
+    let console_toolbar = div()
+        .w_full()
+        .px(logical_px(tokens::SPACING_M))
+        .py(logical_px(tokens::SPACING_XS))
+        .bg(to_rgba(theme.surface_bg_subtle))
+        .border_b_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(logical_px(tokens::SPACING_S))
+        .child(toolbar_left)
+        .child(toolbar_right);
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .bg(to_rgba(theme.surface_bg_base))
+        .child(console_toolbar)
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .w_full()
+                .flex()
+                .child(term_view),
+        )
+        .into_any_element()
 }
 
 fn render_new_pane_popover(shell: &VpShell, lane: &str, cx: &mut Context<VpShell>) -> AnyElement {
@@ -944,10 +1376,204 @@ fn agents_from_info(list: &[crate::daemon_wire::AgentInfo]) -> Vec<PaneAgentSpec
         .collect()
 }
 
+impl VpShell {
+    /// lane の `PaneLayout` をライブな session 一覧に合わせ、UI の focus と一緒に返す。
+    /// layout は変わったときだけ保存する。表示セットと UI の focus はクライアントが正本で、
+    /// daemon の `focused` は初回にしか使わない（`workspace_panes::reconcile_lane_pane_layout`）。
+    pub(crate) fn reconcile_lane_pane_layout(
+        &mut self,
+        lane: &str,
+        live_keys: &[u32],
+        reported_focus: u32,
+    ) -> (creo_ui_gpui::PaneLayout, u32) {
+        let mut pending_new = self.ui.pending_new_sessions.get(lane).copied().unwrap_or(0);
+        let layouts = &mut self.ui.persist.session.lane_pane_layouts;
+        let (next, soloed) = super::workspace_panes::reconcile_lane_pane_layout(
+            layouts.get(lane),
+            live_keys,
+            reported_focus,
+            &mut pending_new,
+        );
+        if layouts.get(lane) != Some(&next) {
+            layouts.insert(lane.to_string(), next.clone());
+            // ドラッグ中は離したときにまとめて保存する
+            if self.pane_drag.is_none() {
+                self.ui.persist.save();
+            }
+        }
+        if pending_new == 0 {
+            self.ui.pending_new_sessions.remove(lane);
+        } else {
+            self.ui
+                .pending_new_sessions
+                .insert(lane.to_string(), pending_new);
+        }
+
+        // `+` で作った session が届いた: UI の focus をそこへ移し、daemon にも片方向で伝える
+        if let Some(key) = soloed {
+            self.ui_focused_session.insert(lane.to_string(), key);
+            self.send_session_focus(lane, key);
+        }
+        let visible = super::workspace_panes::visible_session_keys(&next);
+        let stored = self.ui_focused_session.get(lane).copied();
+        let focus = super::workspace_panes::resolve_ui_focus(stored, reported_focus, &visible);
+        if !visible.is_empty() && stored != Some(focus) {
+            self.ui_focused_session.insert(lane.to_string(), focus);
+            // 表示から外れて付け替えた時だけ伝える（daemon の値で UI 側を上書きはしない）
+            if stored.is_some() && focus != reported_focus {
+                self.send_session_focus(lane, focus);
+            }
+        }
+        (next, focus)
+    }
+
+    /// daemon に focus を片方向で伝える（Client → Daemon）。描画中からも呼べるよう notify しない。
+    fn send_session_focus(&mut self, lane: &str, session: u32) {
+        crate::app::dispatch_window_event(
+            crate::events::AppEvent::ConversationSessionFocus {
+                lane: lane.to_string(),
+                session,
+            },
+            &mut self.ui,
+            &self.runtime,
+        );
+    }
+
+    /// タブ / ペインの操作から UI の focus を移し、daemon にも伝える。
+    pub(crate) fn focus_session_from_ui(
+        &mut self,
+        lane: String,
+        session: u32,
+        cx: &mut Context<Self>,
+    ) {
+        self.ui_focused_session.insert(lane.clone(), session);
+        self.select_session(lane, session, cx);
+    }
+
+    /// タブ（または分割チップ）を押した: layout を更新し、必要なら focus を移す。
+    pub(crate) fn click_session_tab(
+        &mut self,
+        lane: String,
+        session: u32,
+        kind: TabClick,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(reg) = find_lane_sessions(&self.ui.sidebar_state, &lane) else {
+            return;
+        };
+        let reported = reg.focused;
+        let live_keys: Vec<u32> = reg.sessions.iter().map(|s| s.key).collect();
+        if !live_keys.contains(&session) {
+            return;
+        }
+        let (mut layout, focused) = self.reconcile_lane_pane_layout(&lane, &live_keys, reported);
+        let next_focus =
+            super::workspace_panes::apply_tab_click(&mut layout, kind, session, focused);
+        self.ui
+            .persist
+            .session
+            .lane_pane_layouts
+            .insert(lane.clone(), layout);
+        self.ui.persist.save();
+        if let Some(next) = next_focus {
+            self.focus_session_from_ui(lane, next, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn begin_pane_drag(
+        &mut self,
+        lane: String,
+        splitter: creo_ui_gpui::PaneSplitter,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let last_px = axis_coordinate(&splitter, position);
+        self.pane_drag = Some(super::workspace_panes::PaneDragState {
+            lane,
+            splitter,
+            last_px,
+        });
+        cx.notify();
+    }
+
+    /// ドラッグ中のマウス移動。ボタンが離れていたら（領域外で離した等）ドラッグを終える。
+    pub(crate) fn update_pane_drag(
+        &mut self,
+        position: gpui::Point<gpui::Pixels>,
+        pressed: Option<gpui::MouseButton>,
+        cx: &mut Context<Self>,
+    ) {
+        if pressed != Some(gpui::MouseButton::Left) {
+            self.end_pane_drag(cx);
+            return;
+        }
+        let Some(drag) = self.pane_drag.as_mut() else {
+            return;
+        };
+        let Some(bounds) = self.pane_area_bounds.get() else {
+            return;
+        };
+        let now = axis_coordinate(&drag.splitter, position);
+        let delta = now - drag.last_px;
+        drag.last_px = now;
+        let (extent, min_px) = match super::workspace_panes::splitter_axis(&drag.splitter) {
+            super::workspace_panes::SplitAxis::Horizontal => {
+                (f32::from(bounds.size.width), PANE_MIN_COLUMN_WIDTH_PX)
+            }
+            super::workspace_panes::SplitAxis::Vertical => {
+                (f32::from(bounds.size.height), PANE_MIN_ROW_HEIGHT_PX)
+            }
+        };
+        let splitter = drag.splitter.clone();
+        let Some(layout) = self
+            .ui
+            .persist
+            .session
+            .lane_pane_layouts
+            .get_mut(&drag.lane)
+        else {
+            return;
+        };
+        if super::workspace_panes::apply_splitter_drag(layout, &splitter, delta, extent, min_px) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn end_pane_drag(&mut self, cx: &mut Context<Self>) {
+        if self.pane_drag.take().is_some() {
+            self.ui.persist.save();
+            cx.notify();
+        }
+    }
+
+    /// スプリッタのダブルクリック: 表示中のペインを均等に戻す。
+    pub(crate) fn equalize_lane_panes(&mut self, lane: &str, cx: &mut Context<Self>) {
+        self.pane_drag = None;
+        if let Some(layout) = self.ui.persist.session.lane_pane_layouts.get_mut(lane) {
+            layout.equalize();
+            self.ui.persist.save();
+            cx.notify();
+        }
+    }
+}
+
+/// スプリッタが動かす軸の座標（列の境 = x、行の境 = y）。
+fn axis_coordinate(
+    splitter: &creo_ui_gpui::PaneSplitter,
+    position: gpui::Point<gpui::Pixels>,
+) -> f32 {
+    match super::workspace_panes::splitter_axis(splitter) {
+        super::workspace_panes::SplitAxis::Horizontal => f32::from(position.x),
+        super::workspace_panes::SplitAxis::Vertical => f32::from(position.y),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::pane::SidebarState;
+    use std::collections::HashMap;
 
     #[test]
     fn find_active_lane_in_resolves_repo_and_lane_by_address_key() {
@@ -1130,16 +1756,31 @@ mod tests {
     }
 
     #[test]
-    fn session_tab_label_prefixes_star_only_for_root() {
-        let agy_chat = make_session(1, "agy", "gui");
-        let claude_tui = make_session(2, "claude", "tui");
-        let shell_tui = make_session(3, "shell", "tui");
+    fn session_tab_emphasis_distinguishes_focused_split_and_hidden() {
+        assert_eq!(
+            session_tab_emphasis(true, true),
+            SessionTabEmphasis::Focused
+        );
+        // focused は（理屈上）常に表示中だが、隠れていても focused の見た目を優先する
+        assert_eq!(
+            session_tab_emphasis(true, false),
+            SessionTabEmphasis::Focused
+        );
+        assert_eq!(
+            session_tab_emphasis(false, true),
+            SessionTabEmphasis::VisibleInSplit
+        );
+        assert_eq!(
+            session_tab_emphasis(false, false),
+            SessionTabEmphasis::Hidden
+        );
+    }
 
-        assert_eq!(session_tab_label(&agy_chat, true), "★ #1 agy · Chat");
-        assert_eq!(session_tab_label(&agy_chat, false), "#1 agy · Chat");
-        assert_eq!(session_tab_label(&claude_tui, true), "★ #2 claude · TUI");
-        assert_eq!(session_tab_label(&claude_tui, false), "#2 claude · TUI");
-        assert_eq!(session_tab_label(&shell_tui, false), "#3 shell · TUI");
+    #[test]
+    fn board_chip_label_prefers_unread_then_count() {
+        assert_eq!(board_chip_label(0, 0), "Board");
+        assert_eq!(board_chip_label(0, 3), "Board (3)");
+        assert_eq!(board_chip_label(2, 3), "Board (2 new)");
     }
 
     #[test]
@@ -1181,20 +1822,20 @@ mod tests {
         // `devices_active`, `devices_section_active`, and open `LaneSwitcher` all suppress active shortcut promotion.
         state.devices_active = true;
         assert_eq!(
-            resolve_active_focused_promote_target(&state, false, false),
+            resolve_active_focused_promote_target(&state, &HashMap::new(), false, false),
             None
         );
         state.devices_active = false;
         assert_eq!(
-            resolve_active_focused_promote_target(&state, true, false),
+            resolve_active_focused_promote_target(&state, &HashMap::new(), true, false),
             None
         );
         assert_eq!(
-            resolve_active_focused_promote_target(&state, false, true),
+            resolve_active_focused_promote_target(&state, &HashMap::new(), false, true),
             None
         );
         assert_eq!(
-            resolve_active_focused_promote_target(&state, false, false),
+            resolve_active_focused_promote_target(&state, &HashMap::new(), false, false),
             Some(("vp/lane/gpui".to_string(), 2))
         );
 
@@ -1226,12 +1867,48 @@ mod tests {
             Some(2)
         );
         assert_eq!(
-            resolve_active_focused_promote_target(&state, false, false),
+            resolve_active_focused_promote_target(&state, &HashMap::new(), false, false),
             None
         );
         assert_eq!(
             apply_optimistic_promote_session_root(&mut state, "vp/lane/gpui", 2),
             None
+        );
+    }
+
+    #[test]
+    fn ui_focus_for_lane_prefers_client_focus_and_promote_shortcut_follows_it() {
+        let lane: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "gpui", "key": "vp/lane/gpui"},
+            "sessions": {
+                "root": 1,
+                "focused": 2,
+                "sessions": [
+                    {"key": 1, "agent": "agy", "mode": "gui", "chat_capable": true},
+                    {"key": 2, "agent": "claude", "mode": "tui", "chat_capable": true},
+                    {"key": 3, "agent": "codex", "mode": "gui", "chat_capable": true}
+                ]
+            }
+        }))
+        .unwrap();
+        let mut ui_focused = HashMap::new();
+        // 未設定なら daemon の focused
+        assert_eq!(ui_focus_for_lane(&ui_focused, &lane), 2);
+        // クライアントの focus が正本（古い snapshot の focused=2 より優先）
+        ui_focused.insert("vp/lane/gpui".to_string(), 3);
+        assert_eq!(ui_focus_for_lane(&ui_focused, &lane), 3);
+        // 消えた session を指していたら daemon の値に倒す
+        ui_focused.insert("vp/lane/gpui".to_string(), 9);
+        assert_eq!(ui_focus_for_lane(&ui_focused, &lane), 2);
+
+        let mut state = SidebarState::default();
+        state.lanes_by_repo.insert("/repos/vp".into(), vec![lane]);
+        state.active_lane_address = Some("vp/lane/gpui".into());
+        ui_focused.insert("vp/lane/gpui".to_string(), 3);
+        // ⇧⌘P は強調している（UI の）session を昇格する
+        assert_eq!(
+            resolve_active_focused_promote_target(&state, &ui_focused, false, false),
+            Some(("vp/lane/gpui".to_string(), 3))
         );
     }
 }
