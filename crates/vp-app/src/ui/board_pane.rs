@@ -823,7 +823,19 @@ impl BoardWebViewHost {
         }
     }
 
+    /// 子 WKWebView が握った NSWindow.firstResponder を親 GPUIView へ返す。
+    /// GPUIView は acceptsFirstResponder を持たないため、返さないとキー入力・IME が止まる。
+    pub(crate) fn focus_parent(&self) {
+        if let Some(wv) = self.webview.as_ref()
+            && let Err(err) = wv.focus_parent()
+        {
+            tracing::warn!(%err, "board child webview focus_parent failed");
+        }
+    }
+
     pub(crate) fn hide(&mut self) {
+        // visible が既に false でも focus が残っている可能性があるので、webview があれば常に返す
+        self.focus_parent();
         if self.visible
             && let Some(wv) = self.webview.as_ref()
             && let Err(err) = wv.set_visible(false)
@@ -835,6 +847,7 @@ impl BoardWebViewHost {
 
     pub(crate) fn teardown(&mut self) {
         if let Some(wv) = self.webview.take() {
+            let _ = wv.focus_parent();
             let _ = wv.set_visible(false);
             drop(wv);
         }
@@ -977,6 +990,10 @@ impl BoardUiState {
             text_cache: SelectableTextCache::default(),
             webview_host: Rc::new(RefCell::new(BoardWebViewHost::new(rt_handle))),
         }
+    }
+
+    pub(crate) fn focus_parent(&self) {
+        self.webview_host.borrow().focus_parent();
     }
 
     pub(crate) fn hide_webview(&self) {
@@ -1703,6 +1720,19 @@ mod tests {
             created_at: "2026-12-10T10:00:00Z".into(),
             updated_at: None,
         }
+    }
+
+    #[test]
+    fn focus_parent_hide_teardown_are_noop_without_webview() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let state = BoardUiState::new(rt.handle().clone());
+        state.focus_parent();
+        state.hide_webview();
+        state.teardown();
+        state.focus_parent();
+        assert!(!state.webview_host.borrow().visible);
     }
 
     #[test]

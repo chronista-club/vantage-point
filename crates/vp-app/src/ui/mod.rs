@@ -1524,6 +1524,11 @@ impl Render for VpShell {
             .relative()
             .key_context(SHELL_KEY_CONTEXT)
             .track_focus(&self.focus_handle)
+            // GPUI 側の押下で Board 子 WKWebView から firstResponder を取り戻す
+            // （WKWebView 内のクリックは AppKit hitTest で直接 WKWebView に入るので、ここは発火しない）
+            .capture_any_mouse_down(cx.listener(|shell, _ev, _win, _cx| {
+                shell.board_ui.focus_parent();
+            }))
             .on_action(cx.listener(Self::on_quit))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_rrail))
