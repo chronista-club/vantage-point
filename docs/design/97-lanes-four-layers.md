@@ -57,7 +57,9 @@ lane の名前枠（`lead` / slug が出ていた所）には、利用者が明�
 ### root（Lead）lane の印 — 地側の `Compass`
 
 root（Lead）lane を示す印は `CreoIconName::Compass`（mako 裁定「地側かな」、Todo `mem_1ChzTiY3zCd9Cr4QGV9Xy4`）。
-どの面でも図（白いタイトル）にせず、地（`text_tertiary`、行の地の不透明度に従う控えめなサイズ）に置く。
+どの面でも図（白いタイトル）にせず、地（`text_tertiary`、控えめなサイズ）に置く。不透明度は、消灯で
+減光する Lanes の行（4×2 / PROCESSINGS / CURRENT）では行の地に従い、減光の無い面（Switcher / Workspace /
+titlebar / HUD / セッションチップ・タブ）では 1.0。
 描画は共通の `render_lead_compass`（`lanes_panel.rs`）。root の判定は `is_sub_lane` の否定（旧 root 名も root）で、
 live lane が無いピン先・切替先はアドレス末尾の lane 名で決める（`lane_target_is_root`）。
 
@@ -124,7 +126,8 @@ PROCESSINGS の lane 行で別の lane へ切り替えても引き出しは自�
   `DOT_SELECTION_RING_OUTSET_PX`（2.5px）張り出し、内側に暗い隙間を挟む（8px の dot なら外径 13px）。
   描画は `render_lane_presence_dot`（`lanes_panel.rs`）で、dot の箱に重ねるだけなので、選択の有無で行の幅・
   高さ・第 2 段の幹の X（`TREE_L2_TRUNK_X`）は動かない。張り出しは行の左 padding（lead 3px / sub 4px）の内側に
-  収まり、dot に接する `overflow_hidden` の箱は負の margin と同量の padding で張り出しぶん左へ広げて切らせない。
+  収まり、dot に接する `overflow_hidden` の箱は負の margin と同量の padding で張り出しぶん左へ広げて切らせない
+（その箱の幅は `flex_1` か親の stretch に任せる。`w_full` と併用すると右端が張り出しぶん縮む）。
   CURRENT で dot の真下から子へ下ろす縦幹は、通電中だけリングの下端から生やす（`dot_ring_stub_drop`）。
   CURRENT のツリーの枝の通電色はそのまま
 - 選択中（4×2 のマス）: マスの面・枠・ラベルに緑は使わず、左端の縦バーも撤去した。暗面・枠・純白ラベルは行と同じで、

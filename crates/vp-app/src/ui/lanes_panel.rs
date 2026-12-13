@@ -3307,6 +3307,7 @@ fn render_lane_presence_dot(
 
 /// `overflow_hidden` の箱の左縁に dot が接しているとき、外周リングの張り出しぶんだけ箱を左へ広げる
 /// （負の margin と同じ量の padding で、中身の位置は 1px も動かさない）。
+/// 幅は `flex_1` か親の stretch に任せること。`w_full` と併用すると右端が張り出しぶん縮む。
 fn with_dot_ring_clearance(el: gpui::Div) -> gpui::Div {
     el.ml(logical_px(-DOT_SELECTION_RING_OUTSET_PX))
         .pl(logical_px(DOT_SELECTION_RING_OUTSET_PX))
@@ -3815,8 +3816,9 @@ fn render_focus_lane_item(
     } else {
         SUB_DOT_DIAMETER_PX
     };
+    // 幅は親（`left_select`、flex_col）の stretch に任せる。`w_full` にすると負の margin で右端が
+    // 張り出しぶん縮む（[`with_dot_ring_clearance`]）
     let title_row = div()
-        .w_full()
         .min_w_0()
         .overflow_hidden()
         .flex()
