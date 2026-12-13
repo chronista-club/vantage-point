@@ -690,7 +690,7 @@ pub fn status_subs() -> Result<(), String> {
 }
 
 // 起点を取得できない場合はその事実を表示する。移動済みの起点を予約名と取り違えうる。
-fn origin_for_cleanup(repo_root: &Path) -> String {
+pub(crate) fn origin_for_cleanup(repo_root: &Path) -> String {
     let reserved = vp_paths::ROOT_LANE_NAME.to_string();
     let Some(repo_path) = repo_root.to_str() else {
         return reserved;
@@ -742,7 +742,7 @@ pub(crate) trait FarewellLedger {
 }
 
 // テストでは稼働状況と帳簿の両方を止めないと、残った問い合わせが daemon の timeout を待つ。
-struct DaemonFarewellLedger;
+pub(crate) struct DaemonFarewellLedger;
 
 fn skip_daemon_for_test() -> bool {
     std::env::var("VP_TEST_NO_RUNNING_LANES").as_deref() == Ok("1")
@@ -813,7 +813,33 @@ fn cleanup_subs_with(
     resolve_origin: impl FnOnce(&Path) -> String,
     ledger: &mut dyn FarewellLedger,
 ) -> Result<CleanupOutcome, String> {
+    cleanup_subs_run(out, repo_root, force, liveness, resolve_origin, ledger).map(|r| r.outcome)
+}
+
+/// `vp lane cleanup` の 1 回分の結果。`vp tidy` は判定の中身と回収した lane 名も描く。
+#[derive(Debug, Clone)]
+pub(crate) struct CleanupRun {
+    pub outcome: CleanupOutcome,
+    pub held_reason: Option<String>,
+    pub reports: Vec<crate::host::farewell::FarewellReport>,
+    pub removed: Vec<String>,
+}
+
+pub(crate) fn cleanup_subs_run(
+    out: &mut dyn std::io::Write,
+    repo_root: &Path,
+    force: bool,
+    liveness: &crate::host::liveness::Liveness,
+    resolve_origin: impl FnOnce(&Path) -> String,
+    ledger: &mut dyn FarewellLedger,
+) -> Result<CleanupRun, String> {
     use crate::host::farewell::FarewellVerdict;
+    let run = |outcome, reports, removed| CleanupRun {
+        outcome,
+        held_reason: None,
+        reports,
+        removed,
+    };
 
     // 稼働状況が不明な時は削除可否自体を判定できないため、force でも survey に進まない。
     let running = match liveness.lanes_for_survey() {
@@ -828,7 +854,12 @@ fn cleanup_subs_with(
                 out,
                 "  daemon を起動してから再実行してください（`vp daemon status` / `vp daemon start`）。"
             );
-            return Ok(CleanupOutcome::Held);
+            return Ok(CleanupRun {
+                outcome: CleanupOutcome::Held,
+                held_reason: Some(reason.to_string()),
+                reports: Vec::new(),
+                removed: Vec::new(),
+            });
         }
     };
 
@@ -836,7 +867,7 @@ fn cleanup_subs_with(
     let reports = crate::host::farewell::survey_repo(repo_root, running, &origin);
     if reports.is_empty() {
         let _ = writeln!(out, "クリーンアップ対象はありません。");
-        return Ok(CleanupOutcome::Nothing);
+        return Ok(run(CleanupOutcome::Nothing, reports, Vec::new()));
     }
 
     // 帳簿の key（安定 id）は **lane を消す前に**解決する — 削除すると id の state file が
@@ -891,7 +922,11 @@ fn cleanup_subs_with(
                 "{ask_human} 件は事実だけで判断できないため、人の確認が要ります。"
             );
         }
-        return Ok(CleanupOutcome::Surveyed { reclaimable: 0 });
+        return Ok(run(
+            CleanupOutcome::Surveyed { reclaimable: 0 },
+            reports.clone(),
+            Vec::new(),
+        ));
     }
 
     if !force {
@@ -902,9 +937,13 @@ fn cleanup_subs_with(
         if ask_human > 0 {
             let _ = writeln!(out, "（⚠️ の {ask_human} 件は --force でも削除しません）");
         }
-        return Ok(CleanupOutcome::Surveyed {
-            reclaimable: to_remove.len(),
-        });
+        return Ok(run(
+            CleanupOutcome::Surveyed {
+                reclaimable: to_remove.len(),
+            },
+            reports.clone(),
+            Vec::new(),
+        ));
     }
 
     let mut reclaimed: Vec<crate::host::ledger::FarewellObservation> = Vec::new();
@@ -926,9 +965,14 @@ fn cleanup_subs_with(
     if ask_human > 0 {
         let _ = writeln!(out, "⚠️ {ask_human} 件は人の確認待ちのため残しました。");
     }
-    Ok(CleanupOutcome::Removed {
-        count: to_remove.len(),
-    })
+    let removed = reclaimed.iter().map(|o| o.lane_name.clone()).collect();
+    Ok(run(
+        CleanupOutcome::Removed {
+            count: to_remove.len(),
+        },
+        reports.clone(),
+        removed,
+    ))
 }
 
 pub fn show_farewell_history(limit: usize) -> Result<(), String> {
@@ -1395,6 +1439,108 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // `vp lane new` / 素の `git worktree add` で作った engine 無しの worktree も、
+    // `vp lane cleanup` の市民として同じ規則で判定・回収される（2B）。
+    #[test]
+    fn bare_worktrees_without_engine_are_judged_and_reclaimed() {
+        use crate::host::liveness::Liveness;
+        use crate::lane::test_repo::TempRepo;
+
+        let _state = crate::test_env::state_dir();
+        let repo = TempRepo::new();
+
+        let merged = repo.add_lane("merged");
+        repo.commit(&merged, "m.txt", "m");
+        repo.merge_ff(&merged);
+
+        let squashed = repo.add_lane("squashed");
+        repo.commit(&squashed, "s.txt", "s");
+        repo.merge_squash("wip/squashed");
+
+        let empty = repo.add_lane("empty");
+
+        let dirty = repo.add_lane("dirty");
+        std::fs::write(dirty.join("wip.txt"), "unsaved").unwrap();
+
+        let working = repo.add_lane("working");
+        repo.commit(&working, "w.txt", "w");
+
+        let verdicts: std::collections::BTreeMap<String, &'static str> =
+            crate::host::farewell::survey_repo(&repo.root, &[], vp_paths::ROOT_LANE_NAME)
+                .into_iter()
+                .map(|r| {
+                    assert!(
+                        !r.facts.is_running,
+                        "engine の無い worktree は稼働中ではない"
+                    );
+                    (r.facts.name.clone(), r.verdict.label())
+                })
+                .collect();
+        assert_eq!(
+            verdicts["merged"], "reclaim",
+            "ancestry merge 済み: {verdicts:?}"
+        );
+        assert_eq!(
+            verdicts["squashed"], "reclaim",
+            "squash merge 済み: {verdicts:?}"
+        );
+        assert_eq!(
+            verdicts["empty"], "reclaim",
+            "独自 commit 無し・remote 無し: {verdicts:?}"
+        );
+        assert_eq!(
+            verdicts["dirty"], "ask_human",
+            "未コミットは人へ: {verdicts:?}"
+        );
+        assert_eq!(
+            verdicts["working"], "keep",
+            "未 merge の仕事は保持: {verdicts:?}"
+        );
+
+        // daemon が見えない時は 1 件も消さない（--force でも）。
+        let mut out = Vec::new();
+        let held = cleanup_subs_with(
+            &mut out,
+            &repo.root,
+            true,
+            &Liveness::Unknown("daemon 未起動".to_string()),
+            |_| vp_paths::ROOT_LANE_NAME.to_string(),
+            &mut SpyLedger::default(),
+        )
+        .unwrap();
+        assert_eq!(held, CleanupOutcome::Held);
+        assert!(merged.exists() && empty.exists(), "保留中は消さない");
+
+        let mut ledger = SpyLedger::default();
+        let removed = cleanup_subs_with(
+            &mut out,
+            &repo.root,
+            true,
+            &Liveness::Known(Vec::new()),
+            |_| vp_paths::ROOT_LANE_NAME.to_string(),
+            &mut ledger,
+        )
+        .unwrap();
+        assert_eq!(removed, CleanupOutcome::Removed { count: 3 });
+        assert!(!merged.exists() && !squashed.exists() && !empty.exists());
+        assert!(dirty.join("wip.txt").exists(), "未コミット作業は守られる");
+        assert!(working.exists(), "未 merge の仕事は守られる");
+        let worktrees = crate::lane::test_repo::git(&repo.root, &["worktree", "list"]);
+        assert!(
+            !worktrees.contains("/merged") && !worktrees.contains("/empty"),
+            "git の worktree 台帳からも外れる: {worktrees}"
+        );
+        let branches = crate::lane::test_repo::git(&repo.root, &["branch", "--list", "wip/*"]);
+        assert!(
+            !branches.contains("wip/merged") && !branches.contains("wip/empty"),
+            "取り込み済みの branch も畳む: {branches}"
+        );
+        assert!(
+            matches!(ledger.reclaimed.first().map(|v| v.len()), Some(3)),
+            "回収は帳簿へ: {ledger:?}"
+        );
     }
 
     #[derive(Debug, Default)]

@@ -43,6 +43,9 @@ enum Commands {
     },
     /// repos.kdl を現実と同期 — ghost repo (dir 実在せず) を除去
     Sync,
+    /// 登録 repo を横断して整理整頓 — `.vp/` の規約外・孤児 worktree・回収できる lane・
+    /// scratch の期限切れ・plugin の衛生診断と branch 掃除を描く。既定は読むだけ、`--apply` で回収
+    Tidy(commands::tidy::TidyArgs),
     /// 設定と登録済みrepoを表示 / user 設定の読み書き（`vp config set …`）
     Config {
         /// 省略時は従来どおり「設定と登録 repo の表示」。
@@ -120,7 +123,7 @@ enum Commands {
     /// Window screenshot — vp-app window を PNG 保存 (canonical screenshot 機構)
     #[command(alias = "screenshot")]
     Shot {
-        /// 出力 path (default: /tmp/vp/shot-latest.png)
+        /// 出力 path (default: <state>/scratch/shots/shot-latest.png)
         #[arg(short, long)]
         output: Option<std::path::PathBuf>,
         /// owner process name (default: vp-app)
@@ -153,7 +156,7 @@ enum Commands {
         /// 撮影時間 (ex: "5s" / "10s")、 count と排他
         #[arg(long)]
         duration: Option<String>,
-        /// series 出力 dir (default: /tmp/vp/series-{unix-ts}/)
+        /// series 出力 dir (default: <state>/scratch/shots/series-{unix-ts}/)
         #[arg(long)]
         output_dir: Option<std::path::PathBuf>,
         /// layout で frame を 1 枚に compose: "MxN" / "vertical" (= "v") / "horizontal" (= "h")
@@ -190,9 +193,9 @@ enum LaneCommands {
         /// sub-files.kdl の base-ref → origin/HEAD → main
         #[arg(long)]
         base: Option<String>,
-        /// lane の claude model alias（例: 'opus' / 'sonnet' / 'haiku'）。次回 spawn 時に
-        /// `--model` として読まれる。省略時は config の default-lane-model、それも
-        /// 未設定なら無記録 = engine 側の user 既定に委ねる（doc 54 §8-11）
+        /// lane の claude model alias（例: 'opus' / 'sonnet' / 'haiku'）を記録する。
+        /// ⚠ `vp lane new` / `fork` の worktree は engine を起こさない（design 96 §4）ので、今は読む側が無い。
+        /// engine 付きの lane は GUI / `vp flow handoff` で作り、model はそちらで指定する
         #[arg(long)]
         model: Option<String>,
     },
@@ -212,9 +215,9 @@ enum LaneCommands {
         /// sub-files.kdl の base-ref → origin/HEAD → main
         #[arg(long)]
         base: Option<String>,
-        /// lane の claude model alias（例: 'opus' / 'sonnet' / 'haiku'）。次回 spawn 時に
-        /// `--model` として読まれる。省略時は config の default-lane-model、それも
-        /// 未設定なら無記録 = engine 側の user 既定に委ねる（doc 54 §8-11）
+        /// lane の claude model alias（例: 'opus' / 'sonnet' / 'haiku'）を記録する。
+        /// ⚠ `vp lane new` / `fork` の worktree は engine を起こさない（design 96 §4）ので、今は読む側が無い。
+        /// engine 付きの lane は GUI / `vp flow handoff` で作り、model はそちらで指定する
         #[arg(long)]
         model: Option<String>,
     },
@@ -414,6 +417,7 @@ fn main() -> Result<()> {
             session,
         } => commands::now::report(&text, lane.as_deref(), session, &config),
         Commands::Sync => commands::sync::execute(),
+        Commands::Tidy(args) => commands::tidy::execute(args, &config),
         Commands::Config { cmd } => match cmd {
             None => commands::config::execute(&config),
             Some(cmd) => {
@@ -580,7 +584,7 @@ fn execute_shot(
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            std::path::PathBuf::from(format!("/tmp/vp/series-{}", ts))
+            vantage_point::screenshot::default_series_dir(ts)
         });
         std::fs::create_dir_all(&dir)
             .map_err(|e| anyhow::anyhow!("mkdir {}: {}", dir.display(), e))?;

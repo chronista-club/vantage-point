@@ -52,8 +52,10 @@ CLI で lane を作成する例（repo の作業ディレクトリで実行）:
 ```bash
 vp lane new topic --base origin/nightly   # branch は wip/topic（branch-step）
 vp lane list
-vp lane slots my-project/topic
 ```
+
+`vp lane new` が作るのは engine を持たない軽量 worktree です（daemon は engine を起こしません）。
+agent が中で動く lane は GUI のフォームか `vp flow handoff` で作ります。
 
 `--base` は対象 repo の開発ブランチを指定します。このリポジトリの開発 trunk は `nightly` です。
 

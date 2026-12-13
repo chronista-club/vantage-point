@@ -172,19 +172,29 @@ pub(crate) async fn start_repo(
 
         let subs_repo_id = state.repo_name.clone();
         let subs = crate::lane::commands::list_subs_for_repo(std::path::Path::new(&state.repo_dir));
-        let total = subs.len();
-        if total > 0 {
+        let plan = super::lane::lifecycle::startup_spawn_plan(subs, |name| {
+            crate::lane::agent_store::last(&subs_repo_id, name)
+        });
+        if !plan.idle.is_empty() {
+            tracing::info!(
+                "repo startup bootstrap: engine を持たない軽量 worktree {} 本は起こさない (repo_id={}, names={:?})",
+                plan.idle.len(),
+                subs_repo_id,
+                plan.idle
+                    .iter()
+                    .map(|e| e.name.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
+        if !plan.spawn.is_empty() {
             tracing::info!(
                 "repo startup bootstrap: {} 本の Sub SpawnLane Cmd を投入 (repo_id={}, max_concurrent={})",
-                total,
+                plan.spawn.len(),
                 subs_repo_id,
                 max_concurrent
             );
-            let default_agent = crate::settings_file::default_lane_agent();
-            for entry in &subs {
-                // 記録された agent で respawn する。無いと codex/grok の sub が repo 再起動で既定 agent に化ける。
-                let agent = crate::lane::agent_store::last(&subs_repo_id, &entry.name)
-                    .unwrap_or_else(|| default_agent.clone());
+            for (entry, agent) in plan.spawn {
+                // 記録された agent で respawn する（codex/grok の sub を既定 agent に化けさせない）。
                 let cmd = super::lane::cmd::LaneCmd::SpawnLane {
                     repo_id: subs_repo_id.clone(),
                     name: entry.name.clone(),
@@ -200,7 +210,7 @@ pub(crate) async fn start_repo(
             }
         } else {
             tracing::info!(
-                "repo startup bootstrap: lane subs なし (repo_id={})",
+                "repo startup bootstrap: engine を起こす lane subs なし (repo_id={})",
                 subs_repo_id
             );
         }

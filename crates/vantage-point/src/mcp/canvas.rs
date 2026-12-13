@@ -86,7 +86,7 @@ pub struct ReadBoardParams {
 pub struct CaptureWindowParams {
     /// Save path
     #[schemars(
-        description = "Save path for the PNG screenshot (default: /tmp/vp-window-{timestamp}.png)"
+        description = "Save path for the PNG screenshot (default: <VP state dir>/scratch/shots/vp-canvas-{timestamp}.png, auto-removed after 7 days)"
     )]
     pub path: Option<String>,
 }
@@ -257,8 +257,8 @@ impl VantageMcp {
             .path
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
-                let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-                std::path::PathBuf::from(format!("/tmp/vp-canvas-{}.png", ts))
+                let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+                crate::screenshot::default_window_capture_path(&ts)
             });
 
         let result = tokio::task::spawn_blocking(move || {

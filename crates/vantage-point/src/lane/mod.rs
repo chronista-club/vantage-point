@@ -9,5 +9,7 @@ pub mod prs;
 pub mod resume_failure;
 pub mod session_registry;
 pub(crate) mod session_store;
+#[cfg(test)]
+pub(crate) mod test_repo;
 
 pub mod urls;

@@ -1,8 +1,11 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+pub mod scratch;
 pub mod shell;
 pub mod spawn_env;
+
+pub use scratch::{vp_repo_scratch_dir, vp_scratch_dir};
 
 // dev と release が state・port を共有すると衝突するため、profile で namespace を分ける。
 pub fn vp_profile() -> Option<&'static str> {
