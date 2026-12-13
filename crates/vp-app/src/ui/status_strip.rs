@@ -19,7 +19,8 @@ use super::VpShell;
 use super::editor_host::EditorMetrics;
 use crate::usage::{short_name, summary_window};
 
-/// Editor トグル（手書きの角丸ピル）の寸法。同じバーの `CreoPill`（S）と文字・余白のリズムを揃える。
+/// Editor トグル（手書きの角丸ピル）の寸法。文字と上下余白は同じバーの `CreoPill`（S）に揃え、
+/// 左右は dot とアイコンを抱えるぶん S（8px）より広い 10px にする。
 const EDITOR_TOGGLE_TEXT_PX: f32 = 11.0;
 const EDITOR_TOGGLE_PAD_X_PX: f32 = 10.0;
 const EDITOR_TOGGLE_PAD_Y_PX: f32 = 2.0;
