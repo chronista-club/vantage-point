@@ -378,8 +378,6 @@ impl SelectableTextCache {
     }
 }
 
-/// Render parsed GFM Markdown into GPUI elements using `CreoSelectableText` for text/code
-/// selection & copy, one-click Copy buttons on code blocks, and `[[memory]]` chips.
 /// Markdown ブロックの共通の箱。親の幅いっぱいに広がり、長い行や語があっても
 /// 親より狭くなれる（flex item 既定の `min-width: auto` で親を突き抜けないようにする）。
 fn md_block(d: gpui::Div) -> gpui::Div {
@@ -388,9 +386,11 @@ fn md_block(d: gpui::Div) -> gpui::Div {
 
 /// 表のセル。列幅を均等に分け、折り返せない長い語ははみ出さずに切る。
 fn md_table_cell(d: gpui::Div) -> gpui::Div {
-    d.flex_1().min_w_0().overflow_hidden()
+    d.flex_1().min_w_0().overflow_x_hidden()
 }
 
+/// Render parsed GFM Markdown into GPUI elements using `CreoSelectableText` for text/code
+/// selection & copy, one-click Copy buttons on code blocks, and `[[memory]]` chips.
 pub fn render_markdown<V: 'static>(
     key_prefix: &str,
     src: &str,
@@ -604,7 +604,7 @@ pub fn render_markdown<V: 'static>(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .overflow_hidden()
+                            .overflow_x_hidden()
                             .flex()
                             .items_center()
                             .gap(logical_px(tokens::SPACING_XS))
@@ -652,7 +652,7 @@ pub fn render_markdown<V: 'static>(
                     .child(header)
                     .child(
                         md_block(div())
-                            .overflow_hidden()
+                            .overflow_x_hidden()
                             .p(logical_px(tokens::SPACING_S))
                             .child(code_entity),
                     );
@@ -709,6 +709,7 @@ mod tests {
         assert_eq!(st.flex_grow, Some(1.));
         assert_eq!(st.min_size.width, Some(gpui::px(0.).into()));
         assert_eq!(st.overflow.x, Some(gpui::Overflow::Hidden));
+        assert_ne!(st.overflow.y, Some(gpui::Overflow::Hidden));
     }
 
     #[test]

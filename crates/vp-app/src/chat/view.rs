@@ -1301,9 +1301,11 @@ fn render_status_header(
 // 1 行で切る契約のヘッダ（status / Thinking / Tool / ActivityGroup）は対象外で、
 // 従来どおり `.whitespace_nowrap().truncate()` を使う。
 
-/// 親の幅に収め、はみ出しを切るブロック（カード面・列）。`CreoSurface::map_div` にも渡せる。
+/// 親の幅に収め、横のはみ出しを切るブロック（カード面・列）。`CreoSurface::map_div` にも渡せる。
+/// 切るのは x だけ。`overflow_hidden()`（x/y 両方）にすると、flex item の自動最小高さが 0 になり、
+/// 高さが確定した `CreoScrollList` や root 列の中で縦に潰れてスクロールできなくなる。
 fn bounded_block(d: gpui::Div) -> gpui::Div {
-    d.w_full().min_w_0().overflow_hidden()
+    d.w_full().min_w_0().overflow_x_hidden()
 }
 
 /// 横並びの行。子が縮めるよう幅を拘束し、長文が折り返して高さが揃わない時は上揃えにする。
@@ -1327,7 +1329,7 @@ fn header_pill_slot(d: gpui::Div) -> gpui::Div {
     fixed_slot(d)
         .max_w(gpui::relative(0.4))
         .min_w_0()
-        .overflow_hidden()
+        .overflow_x_hidden()
 }
 
 /// 折り返しバナーの色調。
@@ -1413,8 +1415,7 @@ fn wrapping_choice_button(
         .text_color(fg)
         .border_1()
         .border_color(border)
-        // 幅 auto のボタンなので basis は auto（中身の幅）のまま、行幅で縮んだ時だけ折り返す。
-        // flex_1（basis 0）にすると intrinsic 幅の計算でラベル幅が消える恐れがある
+        // ボタンは幅 auto なので、ラベルは basis auto（中身の幅）のまま、行幅で縮んだ時だけ折り返す
         .child(div().min_w_0().child(label.clone()))
         .id(id)
         .role(gpui::Role::Button)
@@ -2156,7 +2157,7 @@ fn render_single_item(
             if let Some(t) = task.as_ref() {
                 let t_line = format_one_liner(&t.summary_line(), status_max);
                 if !t_line.is_empty() {
-                    // 1 行 truncate の契約は保ったまま、縮めるようにして右端バッジを押し出さない
+                    // 1 行 truncate の契約は保ったまま縮めるようにし、ヘッダ行（ステータスバッジ含む）を突き抜けない
                     header = header.child(
                         div()
                             .flex_shrink(1.)
@@ -3644,7 +3645,7 @@ fn render_codex_queue_bar(
                     .items_center()
                     .justify_between()
                     .gap(logical_px(tokens::SPACING_XS))
-                    .child(wrap_text_slot(div()).overflow_hidden().child(edit_entity))
+                    .child(wrap_text_slot(div()).overflow_x_hidden().child(edit_entity))
                     .child(
                         fixed_slot(div())
                             .flex()
@@ -3819,7 +3820,7 @@ fn render_codex_queue_bar(
                 .gap(logical_px(tokens::SPACING_XS))
                 .child(
                     wrap_text_slot(div())
-                        .overflow_hidden()
+                        .overflow_x_hidden()
                         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                         .text_color(to_rgba(theme.text_primary))
                         .child(SharedString::from(head_line(&item.text, 100))),
@@ -3885,13 +3886,13 @@ fn render_pending_followup_dock(
         let lane_del = lane.to_string();
 
         let mut summary = wrap_text_slot(div())
-            .overflow_hidden()
+            .overflow_x_hidden()
             .flex()
             .items_center()
             .gap(logical_px(tokens::SPACING_XS))
             .child(
                 wrap_text_slot(div())
-                    .overflow_hidden()
+                    .overflow_x_hidden()
                     .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                     .text_color(to_rgba(theme.text_primary))
                     .child(SharedString::from(head_line(&item.text, 100))),
@@ -5780,6 +5781,7 @@ mod tests {
         assert!(full_width(s));
         assert!(zero_min_width(s));
         assert_eq!(s.overflow.x, Some(gpui::Overflow::Hidden));
+        assert_ne!(s.overflow.y, Some(gpui::Overflow::Hidden));
     }
 
     #[test]
@@ -5811,6 +5813,7 @@ mod tests {
         assert_eq!(s.max_size.width, Some(gpui::relative(0.4).into()));
         assert!(zero_min_width(s));
         assert_eq!(s.overflow.x, Some(gpui::Overflow::Hidden));
+        assert_ne!(s.overflow.y, Some(gpui::Overflow::Hidden));
     }
 
     #[test]
@@ -5831,6 +5834,7 @@ mod tests {
             assert!(full_width(s));
             assert!(zero_min_width(s));
             assert_eq!(s.overflow.x, Some(gpui::Overflow::Hidden));
+            assert_ne!(s.overflow.y, Some(gpui::Overflow::Hidden));
             assert_eq!(s.align_items, Some(gpui::AlignItems::FlexStart));
             assert_eq!(
                 s.background,

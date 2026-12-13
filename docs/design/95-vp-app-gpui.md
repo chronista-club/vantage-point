@@ -83,7 +83,7 @@ Wave 2〜4 の並列開発（複数 Neon sub-lane による同時実装）でフ
 - **`CreoInput` 以外で生の `Enter` キーをフックして送信する**: 日本語 IME 変換確定の `Enter` で誤送信する。テキスト入力の確定は必ず `CreoInput::on_submit`（`InputBuffer::can_submit()` ガード付き）を使う。
 - **`gpui-pre` fork 依存クレート（`gpui-component` 等）や `zed-industries/zed` モノレポへの git 依存を混ぜる**: 型二重化と GPL-3.0 / AGPL-3.0 混入を防ぐため、crates.io の公式 `gpui 0.3.0` + `gpui_platform 0.3.0`（Apache-2.0）と `creo-ui-gpui` のみを使う。
 - **開発環境で `runtime_shaders` 無しの `gpui_platform` を使う**: Xcode `MetalToolchain` が未導入の macOS 環境で `xcrun metal` 不在によりビルドが止まるため、`gpui_platform` には `features = ["font-kit", "runtime_shaders"]` を維持する。
-- **長文（エラー文・通知・質問文・選択肢）を `CreoPill` / `CreoButton` に入れる、横並び flex 行の長文に `min_w_0` を付けない**: どちらも 1 行のまま縮まないため、長文がカード右端を突き抜け、隣の `✕` やボタンも画面外へ押し出される（GPUI の flex item は既定 `min-width: auto`）。Chat では `chat/view.rs` の layout ヘルパ（行 = `wrap_row`、長文 = `wrap_text_slot`、縮ませない部品 = `fixed_slot`、カード面 = `bounded_block`、長文メッセージ = `wrapping_banner`、長い選択肢 = `wrapping_choice_button`）と `chat/markdown.rs` の `md_block` を使う。1 行で切る契約のヘッダ（status / Thinking / Tool / ActivityGroup）は従来どおり `.whitespace_nowrap().truncate()`。
+- **長文（エラー文・通知・質問文・選択肢）を `CreoPill` / `CreoButton` に入れる、横並び flex 行の長文に `min_w_0` を付けない**: どちらも 1 行のまま縮まないため、長文がカード右端を突き抜け、隣の `✕` やボタンも画面外へ押し出される（GPUI の flex item は既定 `min-width: auto`）。Chat では `chat/view.rs` の layout ヘルパ（行 = `wrap_row`、長文 = `wrap_text_slot`、縮ませない部品 = `fixed_slot`、カード面 = `bounded_block`、長文メッセージ = `wrapping_banner`、長い選択肢 = `wrapping_choice_button`）と `chat/markdown.rs` の `md_block` を使う。横のはみ出しを切るのは `overflow_x_hidden()` に限る（`overflow_hidden()` は y も Hidden にし、flex item の自動最小高さが 0 になって、高さが確定したスクロール列の中で縦に潰れる）。1 行で切る契約のヘッダ（status / Thinking / Tool / ActivityGroup）は従来どおり `.whitespace_nowrap().truncate()`。
 
 ## Status log
 
