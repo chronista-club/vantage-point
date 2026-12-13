@@ -159,7 +159,7 @@ pub fn build_lane_switch_hud_payload(
             .unwrap_or(vp_paths::ROOT_LANE_NAME)
             .to_string(),
     };
-    let repo_label = repo_name.to_string();
+    let repo_label = super::lanes_layers::display_repo_name(repo_name);
 
     let pin_number = pin_number_of_target(pins, repo_path, address);
     let pin_color_hex = pin_number.and_then(|n| pins.colors.get(n - 1).cloned());
@@ -565,7 +565,7 @@ mod tests {
         )
         .expect("root payload");
         assert_eq!(p_root.lane_label, "lead");
-        assert_eq!(p_root.repo_label, "vantage-point");
+        assert_eq!(p_root.repo_label, "Vantage Point");
         assert_eq!(p_root.pin_number, Some(1));
         assert_eq!(p_root.branch.as_deref(), Some("nightly"));
         assert!(!p_root.working);
@@ -579,7 +579,7 @@ mod tests {
         )
         .expect("sub payload");
         assert_eq!(p_sub.lane_label, "gpui-hud");
-        assert_eq!(p_sub.repo_label, "vantage-point");
+        assert_eq!(p_sub.repo_label, "Vantage Point");
         assert_eq!(p_sub.pin_number, Some(4));
         assert_eq!(p_sub.branch.as_deref(), Some("wip/gpui-hud"));
         assert!(p_sub.working);
@@ -595,14 +595,14 @@ mod tests {
         )
         .expect("fallback payload");
         assert_eq!(p_fallback.lane_label, "missing-sub");
-        assert_eq!(p_fallback.repo_label, "vantage-point");
+        assert_eq!(p_fallback.repo_label, "Vantage Point");
 
         // Trailing slash fallback defaults figure to ROOT_LANE_NAME ("lead")
         let p_empty_seg =
             build_lane_switch_hud_payload(&state, &HashMap::new(), &pins, "/repos/vp", "vp/lane/")
                 .expect("empty segment fallback");
         assert_eq!(p_empty_seg.lane_label, vp_paths::ROOT_LANE_NAME);
-        assert_eq!(p_empty_seg.repo_label, "vantage-point");
+        assert_eq!(p_empty_seg.repo_label, "Vantage Point");
 
         // Malformed single-segment address without matching process avoids duplicating repo ground
         let p_orphan =

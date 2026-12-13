@@ -1,5 +1,5 @@
 //! Main Area Workspace:
-//! - Active Lane header (Lane / Repo, branch, engine, 地側チップの Board / Open in Terminal)
+//! - Active Lane header（1 行の図・地: Repo[地] → Lane[図] → ブランチ[地] → home dir[地]、右端に地側チップの Board / Open in Terminal）
 //! - Session tabs: 1 タブ = 状態ドット + Engine アイコン + `#1 agy · Chat · working`。
 //!   通常クリックで solo、⌘+クリック / 分割チップで並列表示トグル、Chat⇄Console 切替、`×` 閉じる
 //! - `+` new-session popover driven by `new_pane` (`order` / `hidden` / `quick` shortcut badge)
@@ -18,7 +18,7 @@ use gpui::{
 };
 
 use super::VpShell;
-use super::lanes_panel::{lane_branch_trimmed, lane_presence, render_lane_agent_icon};
+use super::lanes_panel::{lane_branch_trimmed, render_lane_agent_icon};
 use super::workspace_panes::{
     SessionAttention, TabClick, resolve_session_attention, session_mode_label, session_tab_text,
     tab_click_kind,
@@ -326,13 +326,6 @@ pub(crate) fn render_workspace(
         .to_string();
     let branch = workspace_branch_label(&lane);
     let cwd = lane.cwd.clone();
-    let agent_label = lane
-        .agent_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(lane.agent.trim())
-        .to_string();
     let awaiting = shell
         .ui
         .sidebar_state
@@ -341,77 +334,87 @@ pub(crate) fn render_workspace(
         .copied()
         .unwrap_or(false);
 
-    // 1. Active Lane Header
-    let has_meta_pills = has_workspace_meta_pills(branch.as_deref(), &agent_label);
-    let mut meta_pills = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(logical_px(tokens::SPACING_XS));
-    if let Some(br) = branch.filter(|b| !b.is_empty()) {
-        meta_pills = meta_pills.child(
-            CreoPill::new(SharedString::from(format!("⎇ {br}")))
-                .variant(CreoPillVariant::Info)
-                .size(CreoPillSize::S),
-        );
-    }
-    if !agent_label.is_empty() {
-        meta_pills = meta_pills.child(
-            CreoPill::new(SharedString::from(agent_label))
-                .variant(CreoPillVariant::Brand)
-                .size(CreoPillSize::S),
-        );
-    }
-
+    // 1. Active Lane Header — 1 行フラットの図・地。図は Lane 名だけ、他（Repo / ブランチ / home dir）は地。
     let open_cwd = cwd.clone();
     let board_open = shell.board_ui.open;
     let board_unread = shell.active_lane_board_unread();
     let board_count = shell.active_lane_board_count();
     let board_btn_label = board_chip_label(board_unread, board_count);
 
-    let mut title_row =
-        div()
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .gap(logical_px(tokens::SPACING_S))
-            .child(div().flex_shrink_0().child(
-                PresenceDot::new("ws-lane-dot", lane_presence(&lane, awaiting)).diameter(9.0),
-            ))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_shrink(0.01)
-                    .truncate()
-                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_M))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(to_rgba(theme.text_primary))
-                    .child(SharedString::from(lane_label)),
-            );
-    if !repo_name.is_empty() {
-        title_row = title_row.child(
+    let home = dirs::home_dir();
+    let home_label = workspace_home_dir_label(&cwd, &repo_path, home.as_deref());
+    let repo_display = super::lanes_layers::display_repo_name(&repo_name);
+
+    let mut header_left = div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .gap(logical_px(tokens::SPACING_S));
+    // ①（地）Repo 名
+    if !repo_display.is_empty() {
+        header_left = header_left.child(
             div()
                 .min_w_0()
-                .flex_shrink(1.0)
+                .flex_shrink(0.25)
+                .truncate()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                .font_weight(gpui::FontWeight::NORMAL)
+                .text_color(to_rgba(theme.text_tertiary))
+                .child(SharedString::from(repo_display)),
+        );
+    }
+    // ②（図）Lane 名 — 最も縮みにくい主役
+    header_left = header_left.child(
+        div()
+            .min_w_0()
+            .flex_shrink(0.02)
+            .truncate()
+            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_M))
+            .font_weight(gpui::FontWeight::BOLD)
+            .text_color(to_rgba(theme.text_primary))
+            .child(SharedString::from(lane_label)),
+    );
+    // ③（地）ブランチ名
+    let has_branch = branch.is_some();
+    if let Some(br) = branch {
+        header_left = header_left.child(
+            div()
+                .min_w_0()
+                .flex_shrink(0.3)
+                .flex()
+                .items_center()
+                .gap(logical_px(3.0))
+                .child(
+                    CreoIcon::new(CreoIconName::GitBranch)
+                        .size(CreoIconSize::Custom(logical_px(11.0)))
+                        .color(creo_ui_gpui::to_hsla(theme.text_tertiary)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .font_weight(gpui::FontWeight::NORMAL)
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .child(SharedString::from(br)),
+                ),
+        );
+    }
+    // ④（地）Lane Home Dir — 幅が足りないときは最初に省略される
+    if let Some(dir) = home_label {
+        let text = if has_branch { format!("· {dir}") } else { dir };
+        header_left = header_left.child(
+            div()
+                .flex_1()
+                .min_w_0()
                 .truncate()
                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                 .font_weight(gpui::FontWeight::NORMAL)
                 .text_color(to_rgba(theme.text_tertiary))
-                .child(SharedString::from(repo_name)),
+                .child(SharedString::from(text)),
         );
-    }
-
-    let mut header_left = div()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .gap(logical_px(tokens::LAYOUT_GAP_TIGHT))
-        .min_w_0()
-        .child(title_row);
-    if has_meta_pills {
-        header_left = header_left.child(meta_pills);
     }
 
     // 右上の Board / Open in Terminal は地側チップ（浮き出たボタンにしない）。未読があるときだけ文字を濃くする。
@@ -443,7 +446,7 @@ pub(crate) fn render_workspace(
     let header = div()
         .w_full()
         .px(logical_px(tokens::SPACING_M))
-        .py(logical_px(tokens::SPACING_S))
+        .py(logical_px(6.0))
         .bg(to_rgba(theme.surface_bg_subtle))
         .border_b_1()
         .border_color(to_rgba(theme.surface_border_subtle))
@@ -1352,9 +1355,39 @@ fn workspace_lane_label(raw_name: &str) -> String {
     }
 }
 
+/// 絶対パスを表示用に整える（calculation）。`home_dir` 配下なら `~` に畳む。
+/// 文字列の前方一致ではなく `Path::strip_prefix`（要素単位）なので `/Users/mako2` は `/Users/mako` に誤一致しない。
 #[must_use]
-fn has_workspace_meta_pills(branch: Option<&str>, agent_label: &str) -> bool {
-    branch.is_some_and(|b| !b.trim().is_empty()) || !agent_label.trim().is_empty()
+fn shorten_home_path(raw_path: &str, home_dir: Option<&std::path::Path>) -> Option<String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(home) = home_dir
+        && let Ok(rel) = std::path::Path::new(trimmed).strip_prefix(home)
+    {
+        return Some(if rel.as_os_str().is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{}", rel.display())
+        });
+    }
+    Some(trimmed.to_string())
+}
+
+/// ヘッダに出す Lane Home Dir。`cwd` が空なら repo のパスに倒す。
+#[must_use]
+fn workspace_home_dir_label(
+    cwd: &str,
+    repo_path: &str,
+    home_dir: Option<&std::path::Path>,
+) -> Option<String> {
+    let source = if cwd.trim().is_empty() {
+        repo_path
+    } else {
+        cwd
+    };
+    shorten_home_path(source, home_dir)
 }
 
 #[must_use]
@@ -1628,12 +1661,65 @@ mod tests {
     }
 
     #[test]
-    fn workspace_header_meta_pills_omit_address_and_hide_empty_row() {
-        assert!(!has_workspace_meta_pills(None, ""));
-        assert!(!has_workspace_meta_pills(Some("   "), " \t "));
-        assert!(has_workspace_meta_pills(Some("nightly"), ""));
-        assert!(has_workspace_meta_pills(None, "claude"));
-        assert!(has_workspace_meta_pills(Some("wip/feat"), "agy"));
+    fn shorten_home_path_collapses_home_prefix_by_path_component() {
+        let home = std::path::Path::new("/Users/mako");
+        // $HOME ちょうど
+        assert_eq!(
+            shorten_home_path("/Users/mako", Some(home)).as_deref(),
+            Some("~")
+        );
+        // $HOME 直下・サブディレクトリ
+        assert_eq!(
+            shorten_home_path("/Users/mako/repos/vp", Some(home)).as_deref(),
+            Some("~/repos/vp")
+        );
+        // lane の worktree
+        assert_eq!(
+            shorten_home_path(
+                "/Users/mako/repos/vp/.vp/lanes/gpui-workspace-header-ground",
+                Some(home)
+            )
+            .as_deref(),
+            Some("~/repos/vp/.vp/lanes/gpui-workspace-header-ground")
+        );
+        // 前方文字列だけ似ている別ユーザーは畳まない
+        assert_eq!(
+            shorten_home_path("/Users/mako2/foo", Some(home)).as_deref(),
+            Some("/Users/mako2/foo")
+        );
+        // home 不明ならそのまま
+        assert_eq!(
+            shorten_home_path("/Users/mako/foo", None).as_deref(),
+            Some("/Users/mako/foo")
+        );
+        // 空白のみは None、前後の空白は落とす
+        assert_eq!(shorten_home_path("  \t ", Some(home)), None);
+        assert_eq!(shorten_home_path("", None), None);
+        assert_eq!(
+            shorten_home_path("  /Users/mako/x  ", Some(home)).as_deref(),
+            Some("~/x")
+        );
+    }
+
+    #[test]
+    fn workspace_home_dir_label_falls_back_to_repo_path_when_cwd_is_blank() {
+        let home = std::path::Path::new("/Users/mako");
+        assert_eq!(
+            workspace_home_dir_label("/Users/mako/a", "/Users/mako/b", Some(home)).as_deref(),
+            Some("~/a")
+        );
+        assert_eq!(
+            workspace_home_dir_label("   ", "/Users/mako/b", Some(home)).as_deref(),
+            Some("~/b")
+        );
+        assert_eq!(workspace_home_dir_label("", "", Some(home)), None);
+    }
+
+    #[test]
+    fn workspace_header_labels_use_display_repo_name_and_trimmed_lane_and_branch() {
+        use super::super::lanes_layers::display_repo_name;
+        assert_eq!(display_repo_name("vantage-point"), "Vantage Point");
+        assert_eq!(display_repo_name("   "), "");
 
         assert_eq!(workspace_lane_label("lead"), "lead");
         assert_eq!(workspace_lane_label("  gpui-font  "), "gpui-font");

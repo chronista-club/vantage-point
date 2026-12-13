@@ -1,6 +1,6 @@
 //! Unified desktop window titlebar (`CreoTitlebar`) for `VpShell`'s `up_edge`:
 //! - Leading slot: `"Vantage Point"` title + Left Sidebar toggle (`[◧]`, `Cmd+[` / `Ctrl+[`)
-//! - Center slot: Clickable active Lane quick pill (`[#1 · lead vantage-point]`) opening `⌘K` switcher
+//! - Center slot: Clickable active Lane quick pill (`[#1 · lead Vantage Point]`) opening `⌘K` switcher
 //! - Trailing slot: Right Panel (Rrail drawer) toggle (`[◨]`, `Cmd+]` / `Ctrl+]`)
 //! - Board controls intentionally remain in the Workspace header & Rrail bar.
 
@@ -17,6 +17,7 @@ use gpui::{
 
 use super::VpShell;
 use super::devices_panel::{PinSettings, pin_number_of_target, restore_pin_settings};
+use super::lanes_layers::display_repo_name;
 use super::lanes_panel::{is_lane_needs_you, is_lane_working};
 use super::midi_navigation::parse_hex_rgba;
 use super::workspace::find_active_lane_in;
@@ -101,7 +102,8 @@ pub(crate) fn resolve_titlebar_lane_pill(
         } else {
             lane_trimmed.to_string()
         };
-        let repo_label = (!repo_name.is_empty()).then(|| repo_name.to_string());
+        let repo_display = display_repo_name(repo_name);
+        let repo_label = (!repo_display.is_empty()).then_some(repo_display);
         let needs_you = is_lane_needs_you(state, wire_unread_counts, lane);
         let working = is_lane_working(lane);
         let aria_identity = match repo_label.as_deref() {
@@ -482,20 +484,20 @@ mod tests {
         assert_eq!(fallback.shortcut_hint, "⌘K");
         assert_eq!(fallback.aria_label, "Switch Lane (⌘K)");
 
-        // 2. Unpinned root lane -> Figure = "lead", Ground = Some("vantage-point")
+        // 2. Unpinned root lane -> Figure = "lead", Ground = Some("Vantage Point")
         state.active_lane_address = Some("vp/lane/lead".into());
         let unpinned_root = resolve_titlebar_lane_pill(&state, &HashMap::new(), &empty_pins, false);
         assert!(unpinned_root.has_active_lane);
         assert_eq!(unpinned_root.lane_label, "lead");
-        assert_eq!(unpinned_root.repo_label.as_deref(), Some("vantage-point"));
+        assert_eq!(unpinned_root.repo_label.as_deref(), Some("Vantage Point"));
         assert_eq!(unpinned_root.pin_number, None);
         assert_eq!(unpinned_root.shortcut_hint, "Ctrl+K");
         assert_eq!(
             unpinned_root.aria_label,
-            "Active lane lead (vantage-point) — Switch Lane (Ctrl+K)"
+            "Active lane lead (Vantage Point) — Switch Lane (Ctrl+K)"
         );
 
-        // 3. Pinned root lane -> pin #1 + Figure = "lead", Ground = Some("vantage-point")
+        // 3. Pinned root lane -> pin #1 + Figure = "lead", Ground = Some("Vantage Point")
         let pins = make_pins(&[
             (0, "/repos/vp", "vp/lane/lead"),
             (2, "/repos/vp", "vp/lane/gpui-font"),
@@ -504,22 +506,22 @@ mod tests {
         assert_eq!(pinned_root.pin_number, Some(1));
         assert_eq!(pinned_root.pin_color_hex.as_deref(), Some("#3b82f6"));
         assert_eq!(pinned_root.lane_label, "lead");
-        assert_eq!(pinned_root.repo_label.as_deref(), Some("vantage-point"));
+        assert_eq!(pinned_root.repo_label.as_deref(), Some("Vantage Point"));
         assert_eq!(
             pinned_root.aria_label,
-            "Active lane #1 · lead (vantage-point) — Switch Lane (⌘K)"
+            "Active lane #1 · lead (Vantage Point) — Switch Lane (⌘K)"
         );
 
-        // 4. Pinned sub-lane -> pin #3 + Figure = "gpui-font", Ground = Some("vantage-point")
+        // 4. Pinned sub-lane -> pin #3 + Figure = "gpui-font", Ground = Some("Vantage Point")
         state.active_lane_address = Some("vp/lane/gpui-font".into());
         let pinned_sub = resolve_titlebar_lane_pill(&state, &HashMap::new(), &pins, true);
         assert_eq!(pinned_sub.pin_number, Some(3));
         assert_eq!(pinned_sub.pin_color_hex.as_deref(), Some("#f59e0b"));
         assert_eq!(pinned_sub.lane_label, "gpui-font");
-        assert_eq!(pinned_sub.repo_label.as_deref(), Some("vantage-point"));
+        assert_eq!(pinned_sub.repo_label.as_deref(), Some("Vantage Point"));
         assert_eq!(
             pinned_sub.aria_label,
-            "Active lane #3 · gpui-font (vantage-point) — Switch Lane (⌘K)"
+            "Active lane #3 · gpui-font (Vantage Point) — Switch Lane (⌘K)"
         );
         assert!(pinned_sub.working);
         assert!(!pinned_sub.needs_you);
