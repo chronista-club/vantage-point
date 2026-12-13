@@ -1302,11 +1302,29 @@ impl VpShell {
         });
 
         let mut last_send_gate = (true, false);
-        cx.observe(&input, move |_shell, textarea, cx| {
+        // Slash 補完の絞り込み語。打鍵ごとに変わるので、送信可否とは別に観測して再描画する。
+        let mut last_slash_query: Option<String> = None;
+        let observe_lane = lane.to_string();
+        cx.observe(&input, move |shell, textarea, cx| {
             let ta = textarea.read(cx);
             let next_gate = (ta.text().trim().is_empty(), ta.is_composing());
+            let next_query = crate::chat::slash::slash_query(ta.text()).map(str::to_owned);
+            let mut dirty = false;
             if next_gate != last_send_gate {
                 last_send_gate = next_gate;
+                dirty = true;
+            }
+            if next_query != last_slash_query {
+                shell.on_chat_slash_query_changed(
+                    &observe_lane,
+                    session,
+                    next_query.as_deref(),
+                    cx,
+                );
+                last_slash_query = next_query;
+                dirty = true;
+            }
+            if dirty {
                 cx.notify();
             }
         })

@@ -7,11 +7,13 @@
 //! - [`view`]: full GPUI Agent Chat UI (status header, plan widget, timeline, interactive cards,
 //!   subagent dock, Codex queue, multi-line `CreoTextarea` composer, image attachment, voice).
 //! - [`user_icon`]: ユーザー発言ヘッダーの「自分」アイコンのプリセット（Settings で選ぶ）。
+//! - [`slash`]: Composer 先頭 `/` の Slash Commands 補完（純粋ロジック）。
 //! - [`engine_strip`]: Composer 直上の Engine Control Strip（Context スピードメーター +
 //!   engine 設定チップ + その場で上に開く選択肢）。
 
 pub mod engine_strip;
 pub mod markdown;
 pub mod model;
+pub mod slash;
 pub mod user_icon;
 pub mod view;
