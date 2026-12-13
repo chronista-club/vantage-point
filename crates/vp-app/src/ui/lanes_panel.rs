@@ -714,9 +714,9 @@ pub(crate) struct FlatRowLabels {
 /// フラット行の見出しを決める。root（`lead`）行は Repo の表示名を主役にし、`lead`（session 名が
 /// あればそれ）は地トーンで横に添える（どの Repo の行も `lead` から始まって見分けがつかない、を避ける）。
 /// sub-lane 行は session 名（無ければ sub-lane 名）が主役で、Repo の表示名を地に添える。
-#[must_use]
 ///
 /// `repo_display` は表示名（`.vp.kdl` の `name`、無ければ [`display_repo_name`]。[`super::repo_icon::RepoBadge::display_name`]）。
+#[must_use]
 pub(crate) fn flat_row_labels(
     repo_display: String,
     lane: &LaneInfo,

@@ -12,8 +12,9 @@
 //! 性能の規律: 描画のたびに fs に触らない。[`RepoIconCache`] は repo ごとに最後に確かめた時刻を持ち、
 //! [`RECHECK_INTERVAL`] より短い間隔では `stat` もしない。再読込のための timer も持たない
 //! （描画が起きた時にだけ確かめる = 静止時に frame を要求しない）。
-//! ラスター画像は読み込み時に一辺 [`RASTER_MAX_PX`] まで縮小する（1024px の app icon をそのまま
-//! GPU に載せて 13px に縮めると、mipmap が無いので荒れる）。
+//! ラスター画像とフルカラー SVG は読み込み時に一辺 [`RASTER_MAX_PX`] の PNG にする（1024px の app icon を
+//! そのまま GPU に載せて 13px に縮めると、mipmap が無いので荒れる）。縦横が [`MAX_RASTER_SIDE_PX`] を超える
+//! ラスターは decode せずに出さない。
 
 use std::collections::HashMap;
 use std::fs;
@@ -36,6 +37,9 @@ pub const RASTER_MAX_PX: u32 = 64;
 const PICK_TARGET_PX: u32 = 64;
 /// 読み込むアセットの上限（壊れた・巨大なファイルで UI を止めない）。
 const MAX_ASSET_BYTES: u64 = 8 * 1024 * 1024;
+/// decode するラスター画像の縦横の上限（px）。圧縮率の高い巨大画像（数百 KB で 1 億 pixel 超）で
+/// 描画スレッドとメモリを止めないよう、decode の前に寸法だけを読んで弾く。
+const MAX_RASTER_SIDE_PX: u32 = 4096;
 
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
@@ -276,6 +280,15 @@ pub fn preset_icon(slug: &str) -> Option<ResolvedRepoIcon> {
 
 /// PNG / JPEG を一辺 [`RASTER_MAX_PX`] 以下に縮めて PNG で返す。一辺が上限以下の PNG は元の bytes のまま（JPEG は小さくても PNG に変換する）。
 fn downscale_raster(bytes: &[u8], format: image::ImageFormat) -> Option<Vec<u8>> {
+    let (w, h) = image::ImageReader::with_format(Cursor::new(bytes), format)
+        .into_dimensions()
+        .ok()?;
+    if w == 0 || h == 0 || w > MAX_RASTER_SIDE_PX || h > MAX_RASTER_SIDE_PX {
+        tracing::warn!(
+            "repo icon: {w}x{h} は大きすぎるので出さない（上限 {MAX_RASTER_SIDE_PX}px）"
+        );
+        return None;
+    }
     let decoded = image::load_from_memory_with_format(bytes, format).ok()?;
     if decoded.width() <= RASTER_MAX_PX
         && decoded.height() <= RASTER_MAX_PX
@@ -287,13 +300,51 @@ fn downscale_raster(bytes: &[u8], format: image::ImageFormat) -> Option<Vec<u8>>
         decoded.resize(
             RASTER_MAX_PX,
             RASTER_MAX_PX,
-            image::imageops::FilterType::Lanczos3,
+            image::imageops::FilterType::CatmullRom,
         )
     } else {
         decoded
     };
     let mut out = Vec::new();
     scaled
+        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+        .ok()?;
+    Some(out)
+}
+
+/// フルカラー SVG を一辺 [`RASTER_MAX_PX`] に収まるよう縦横比を保って PNG に描く。
+///
+/// gpui の `Image`（SVG）は SVG 自身の大きさ × 1.0 で描くので、`width="1024"` なら 1024px の texture を
+/// 13pt に縮めて荒れ、`width="16"` なら引き伸ばしてぼやける。ここで表示に見合う大きさに揃える。
+fn rasterize_color_svg(svg: &[u8]) -> Option<Vec<u8>> {
+    use resvg::{tiny_skia, usvg};
+    let tree = usvg::Tree::from_data(svg, &usvg::Options::default()).ok()?;
+    let size = tree.size();
+    let (sw, sh) = (size.width(), size.height());
+    if !(sw > 0.0 && sh > 0.0) {
+        return None;
+    }
+    let scale = RASTER_MAX_PX as f32 / sw.max(sh);
+    let w = ((sw * scale).round() as u32).clamp(1, RASTER_MAX_PX);
+    let h = ((sh * scale).round() as u32).clamp(1, RASTER_MAX_PX);
+    let mut pixmap = tiny_skia::Pixmap::new(w, h)?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    // tiny-skia は premultiplied alpha。PNG は straight alpha なので戻してから書く
+    let rgba: Vec<u8> = pixmap
+        .pixels()
+        .iter()
+        .flat_map(|p| {
+            let c = p.demultiply();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        })
+        .collect();
+    let img = image::RgbaImage::from_raw(w, h, rgba)?;
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
         .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
         .ok()?;
     Some(out)
@@ -389,9 +440,10 @@ pub fn resolve_icon(repo_root: &Path, spec: &IconSourceSpec) -> Option<ResolvedR
                     normalize_mask_svg(&text).into_bytes(),
                 )))
             } else {
+                let png = rasterize_color_svg(text.as_bytes())?;
                 Some(ResolvedRepoIcon::Image(Arc::new(gpui::Image::from_bytes(
-                    gpui::ImageFormat::Svg,
-                    text.into_bytes(),
+                    gpui::ImageFormat::Png,
+                    png,
                 ))))
             }
         }
@@ -400,6 +452,21 @@ pub fn resolve_icon(repo_root: &Path, spec: &IconSourceSpec) -> Option<ResolvedR
 
 fn mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// アセットの変化を見る mtime。ディレクトリ（`*.appiconset`）は中のファイルも含めた最新の mtime
+/// （同じ名前で PNG を上書きしてもディレクトリの mtime は変わらないため）。
+fn asset_mtime(path: &Path) -> Option<SystemTime> {
+    let own = mtime(path)?;
+    if !path.is_dir() {
+        return Some(own);
+    }
+    let newest_child = fs::read_dir(path)
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.metadata().and_then(|m| m.modified()).ok())
+        .max();
+    Some(newest_child.map_or(own, |c| c.max(own)))
 }
 
 /// 変化を見る指紋（`.vp.kdl` とアセットの mtime）。
@@ -443,7 +510,7 @@ impl RepoIconCache {
         if let Some(e) = self.entries.get_mut(repo_path) {
             let current = Fingerprint {
                 manifest: manifest_mtime,
-                asset: e.asset.as_deref().and_then(mtime),
+                asset: e.asset.as_deref().and_then(asset_mtime),
             };
             if current == e.fingerprint {
                 e.checked_at = now;
@@ -478,7 +545,7 @@ impl RepoIconCache {
         Entry {
             fingerprint: Fingerprint {
                 manifest: manifest_mtime,
-                asset: asset.as_deref().and_then(mtime),
+                asset: asset.as_deref().and_then(asset_mtime),
             },
             badge: RepoBadge { name, icon },
             checked_at: now,
@@ -621,6 +688,33 @@ mod tests {
         };
         assert_eq!(img.bytes(), small.as_slice(), "小さい PNG はそのまま");
         assert!(raster_icon(b"not an image", image::ImageFormat::Png).is_none());
+    }
+
+    #[test]
+    fn oversized_raster_is_refused_before_decode() {
+        // 単色の巨大 PNG は圧縮後が小さく、ファイルサイズの上限をすり抜ける
+        let huge = tiny_png(MAX_RASTER_SIDE_PX + 1, 1);
+        assert!(raster_icon(&huge, image::ImageFormat::Png).is_none());
+        let edge = tiny_png(MAX_RASTER_SIDE_PX, 1);
+        assert!(raster_icon(&edge, image::ImageFormat::Png).is_some());
+    }
+
+    #[test]
+    fn color_svg_is_rasterized_to_display_size() {
+        for (w, h) in [(1024, 512), (16, 16)] {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}"><rect width="{w}" height="{h}" fill="#f00"/><rect width="1" height="1" fill="#00f"/></svg>"##
+            );
+            let png = rasterize_color_svg(svg.as_bytes()).expect("描ける");
+            let (pw, ph) = decode_with_gpui(gpui::ImageFormat::Png, png);
+            assert_eq!(
+                pw.max(ph),
+                RASTER_MAX_PX,
+                "{w}x{h} は長辺を {RASTER_MAX_PX}px に揃える"
+            );
+            assert_eq!(pw * h, ph * w, "縦横比を保つ");
+        }
+        assert!(rasterize_color_svg(b"<not svg").is_none());
     }
 
     #[test]
@@ -888,6 +982,32 @@ mod tests {
         let b = cache.badge(&root, t1 + RECHECK_INTERVAL * 3);
         assert!(b.name.is_none() && b.icon.is_none());
         assert_eq!(b.display_name("vantage-point"), "Vantage Point");
+    }
+
+    #[test]
+    fn cache_reloads_when_a_png_inside_appiconset_is_overwritten() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().to_str().unwrap().to_string();
+        let set = repo.path().join("A.appiconset");
+        fs::create_dir_all(&set).unwrap();
+        fs::write(set.join("a.png"), tiny_png(8, 8)).unwrap();
+        fs::write(
+            repo.path().join(manifest::MANIFEST_FILE),
+            "icon \"A.appiconset\"\n",
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        let mut cache = RepoIconCache::default();
+        assert!(cache.badge(&root, t0).icon.is_some());
+        assert_eq!(cache.loads, 1);
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(set.join("a.png"))
+            .unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        let _ = cache.badge(&root, t0 + RECHECK_INTERVAL);
+        assert_eq!(cache.loads, 2, "中の PNG だけが変わっても読み直す");
     }
 
     #[test]
