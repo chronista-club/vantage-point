@@ -14,6 +14,7 @@ pub mod lanes_tree;
 pub mod lrail;
 pub mod midi_navigation;
 pub mod rrail;
+pub mod rrail_subagents;
 pub mod settings_panel;
 pub mod status_strip;
 pub mod titlebar;
