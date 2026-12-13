@@ -557,6 +557,46 @@ pub(crate) async fn handle_conversation_session_switch_root(
     Ok(serde_json::json!({"status": "ok", "lane": lane, "session": key}))
 }
 
+/// `title` は string（空白のみ・空は解除）か null（解除）。キー自体の欠落は誤呼び出しとして弾く。
+fn payload_session_title(payload: &serde_json::Value) -> Result<Option<&str>, String> {
+    match payload.get("title") {
+        None => Err("session_set_title: title 未指定（解除は null か空文字）".to_string()),
+        Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s.as_str())),
+        Some(v) => Err(format!(
+            "session_set_title: title が文字列ではありません: {v}"
+        )),
+    }
+}
+
+pub(crate) async fn handle_session_set_title(
+    state: &RepoState,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let lane = payload.get("lane").and_then(|v| v.as_str()).unwrap_or("");
+    if lane.is_empty() {
+        return Err("session_set_title: lane 未指定".to_string());
+    }
+    let session = super::unison_server::payload_session_key("session_set_title", &payload)?;
+    let title = payload_session_title(&payload)?;
+    let addr = crate::repo::lane::parse_address(lane)
+        .ok_or_else(|| format!("session_set_title: lane パース失敗: {lane}"))?;
+    let (key, title) = state
+        .lane_pool
+        .read()
+        .await
+        .set_session_title(&addr, session, title)
+        .map_err(|e| format!("session_set_title: {e}"))?;
+    // 表示名だけの変更なので reconcile は要らない。registry から再投影した lane を push する。
+    super::lane::lifecycle::emit_lane_update(state, &addr).await;
+    Ok(serde_json::json!({
+        "ok": true,
+        "lane": addr.canonical(),
+        "session": key,
+        "title": title,
+    }))
+}
+
 fn parse_image_inputs(raw: Option<&serde_json::Value>) -> Vec<crate::conversation::ImageInput> {
     let Some(arr) = raw.and_then(|v| v.as_array()) else {
         return Vec::new();
@@ -901,6 +941,97 @@ async fn apply_acp_intent_settings(
 #[cfg(test)]
 mod tests {
     use crate::repo::state::insert_test_lane;
+
+    #[tokio::test]
+    async fn session_set_title_targets_focused_persists_and_pushes_lane() {
+        use crate::lane::session_registry::{self, SessionMode};
+        use crate::repo::lane::SystemEvent;
+        use crate::repo::lane::info::Diff;
+        use crate::repo::unison_server::dispatch_repo_method;
+        use serde_json::json;
+        let _isolated = crate::test_env::state_dir_async().await;
+        let state = crate::repo::state::build_test_app_state().await;
+        let addr = insert_test_lane(&state, "title", SessionMode::Tui).await;
+        // 2 本目を focused にする。session 省略時は root でなく focused が対象。
+        let key = session_registry::create(
+            &addr.repo,
+            "lead",
+            "claude",
+            "codex",
+            SessionMode::Gui,
+            true,
+        )
+        .unwrap();
+        let mut rx = state.system_event_tx.subscribe();
+        let res = dispatch_repo_method(
+            &state,
+            "session_set_title",
+            json!({"lane": "title/lead", "title": "  設計の相談 \n"}),
+        )
+        .await
+        .expect("session_set_title ok");
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["lane"], addr.canonical());
+        assert_eq!(res["session"], key);
+        assert_eq!(res["title"], "設計の相談");
+        let reg = session_registry::load(&addr.repo, "lead", "claude");
+        assert_eq!(reg.sessions[0].title, None);
+        assert_eq!(reg.sessions[1].title.as_deref(), Some("設計の相談"));
+
+        let event = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("Diff::Update が 1s 以内に届く")
+            .expect("broadcast recv");
+        match event {
+            SystemEvent::Lane(Diff::Update { payload }) => {
+                let view = payload.sessions.expect("sessions view");
+                let s = view.sessions.iter().find(|s| s.key == key).unwrap();
+                assert_eq!(s.title.as_deref(), Some("設計の相談"));
+            }
+            other => panic!("expected Diff::Update, got: {other:?}"),
+        }
+
+        // null と空白のみはどちらも解除。
+        for clear in [json!(null), json!("   ")] {
+            session_registry::set_title(&addr.repo, "lead", "claude", Some(1), Some("x")).unwrap();
+            let res = dispatch_repo_method(
+                &state,
+                "session_set_title",
+                json!({"lane": "title/lead", "session": 1, "title": clear}),
+            )
+            .await
+            .expect("clear ok");
+            assert_eq!(res["title"], serde_json::Value::Null);
+            assert_eq!(
+                session_registry::load(&addr.repo, "lead", "claude").sessions[0].title,
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_set_title_rejects_bad_payloads() {
+        use crate::lane::session_registry::SessionMode;
+        use crate::repo::unison_server::dispatch_repo_method;
+        use serde_json::json;
+        let _isolated = crate::test_env::state_dir_async().await;
+        let state = crate::repo::state::build_test_app_state().await;
+        insert_test_lane(&state, "title-bad", SessionMode::Tui).await;
+        for bad in [
+            json!({"title": "x"}),
+            json!({"lane": "title-bad/lead"}),
+            json!({"lane": "title-bad/lead", "title": 3}),
+            json!({"lane": "title-bad/lead", "session": 9, "title": "x"}),
+            json!({"lane": "title-bad/lane/nope", "title": "x"}),
+        ] {
+            assert!(
+                dispatch_repo_method(&state, "session_set_title", bad.clone())
+                    .await
+                    .is_err(),
+                "Err になるべき: {bad}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn muse_settings_apply_and_partial_failure_preserve_registry() {

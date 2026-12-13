@@ -425,6 +425,21 @@ pub(crate) fn dispatch_window_event(
             prev_root,
             error,
         ),
+        AppEvent::SessionSetTitle {
+            lane,
+            session,
+            title,
+            prev_title,
+        } => on_conversation::session_set_title(ui, boot, lane, session, title, prev_title),
+        AppEvent::SessionSetTitleFailed {
+            lane,
+            session,
+            attempted,
+            prev_title,
+            error,
+        } => on_conversation::session_set_title_failed(
+            ui, lane, session, attempted, prev_title, error,
+        ),
         AppEvent::ConversationSetSettings {
             lane,
             session,

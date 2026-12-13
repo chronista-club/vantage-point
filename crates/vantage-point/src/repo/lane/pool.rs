@@ -867,6 +867,25 @@ impl LanePool {
         Ok(())
     }
 
+    /// session 名を registry に書く。`key` 省略時は focused。engine には触らない（表示名だけ）。
+    pub fn set_session_title(
+        &self,
+        addr: &LaneAddress,
+        key: Option<SessionKey>,
+        title: Option<&str>,
+    ) -> anyhow::Result<(SessionKey, Option<String>)> {
+        let info = self
+            .lanes
+            .get(addr)
+            .ok_or_else(|| anyhow::anyhow!("Lane not found: {}", addr))?;
+        let lane_label = crate::repo::agent_spawner::lane_label(addr);
+        let (key, title) =
+            session_registry::set_title(&addr.repo, lane_label, &info.agent, key, title)
+                .map_err(|e| anyhow::anyhow!("session 名の保存に失敗（addr={addr}）: {e}"))?;
+        tracing::info!("session title: addr={addr} session={key} title={title:?}");
+        Ok((key, title))
+    }
+
     /// ⚠️ replay の破棄（[`Self::discard_session_traces`]）は reconcile の後。逆だと `PtySlot::drop` の最終 flush が書き戻す。
     pub fn remove_session(
         &self,

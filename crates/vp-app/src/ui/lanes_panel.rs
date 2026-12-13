@@ -714,20 +714,25 @@ pub(crate) struct FlatRowLabels {
     pub(crate) secondary: String,
 }
 
-/// フラット行の見出しを決める。root（`lead`）行は Repo の表示名を主役にし、`lead` は地トーンで
-/// 横に添える（どの Repo の行も `lead` から始まって見分けがつかない、を避ける）。
-/// sub-lane 行は sub-lane 名が主役で、Repo の表示名を地に添える。
+/// フラット行の見出しを決める。root（`lead`）行は Repo の表示名を主役にし、`lead`（session 名が
+/// あればそれ）は地トーンで横に添える（どの Repo の行も `lead` から始まって見分けがつかない、を避ける）。
+/// sub-lane 行は session 名（無ければ sub-lane 名）が主役で、Repo の表示名を地に添える。
 #[must_use]
-pub(crate) fn flat_row_labels(repo_name: &str, lane: &LaneInfo) -> FlatRowLabels {
+pub(crate) fn flat_row_labels(
+    repo_name: &str,
+    lane: &LaneInfo,
+    custom_title: Option<&str>,
+) -> FlatRowLabels {
+    let lane_label = custom_title.unwrap_or(&lane.address.name).to_string();
     if is_sub_lane(lane) {
         FlatRowLabels {
-            primary: lane.address.name.clone(),
+            primary: lane_label,
             secondary: display_repo_name(repo_name),
         }
     } else {
         FlatRowLabels {
             primary: display_repo_name(repo_name),
-            secondary: lane.address.name.clone(),
+            secondary: lane_label,
         }
     }
 }
@@ -1070,15 +1075,21 @@ pub struct PinDeckSlotState {
 }
 
 /// ピン枠の見出しを図 / 地に分ける（calculation）:
-/// - root（`lead`）lane: 図 = Repo の表示名（[`display_repo_name`]）、地 = なし
+/// - root（`lead`）lane: 図 = Repo の表示名（[`display_repo_name`]）、地 = session 名（無ければなし）
 ///   （全マスが `lead` で並んで見分けがつかない、を避ける）
-/// - sub-lane: 図 = sub-lane 名、地 = Repo の表示名
+/// - sub-lane: 図 = session 名（無ければ sub-lane 名）、地 = Repo の表示名
+///
+/// session 名は [`super::workspace::resolve_lane_custom_session_title`]（live の lane があるときだけ）。
 ///
 /// lane 名は live の `lane.address.name`、無ければ `target.address` の末尾の `/` 区切り
 /// （空なら `"lead"`）。Repo 名は `RepoPaneState.name` → `lane.address.repo` → `target.address`
 /// の先頭の `/` 区切りの順。
 #[must_use]
-pub fn pin_display_parts(state: &SidebarState, target: &PinLaneTarget) -> (String, Option<String>) {
+pub fn pin_display_parts(
+    state: &SidebarState,
+    ui_focused: &HashMap<String, u32>,
+    target: &PinLaneTarget,
+) -> (String, Option<String>) {
     let found_lane = state
         .lanes_by_repo
         .get(&target.path)
@@ -1123,17 +1134,24 @@ pub fn pin_display_parts(state: &SidebarState, target: &PinLaneTarget) -> (Strin
 
     let is_root = lane_label == vp_paths::ROOT_LANE_NAME
         || vp_paths::LEGACY_ROOT_LANE_NAMES.contains(&lane_label.as_str());
+    let custom_title = found_lane.and_then(|lane| {
+        super::workspace::resolve_lane_custom_session_title(lane, ui_focused, &state.session_titles)
+    });
     match (is_root, repo_label) {
-        (true, Some(repo)) => (repo, None),
-        (_, repo) => (lane_label, repo),
+        (true, Some(repo)) => (repo, custom_title),
+        (_, repo) => (custom_title.unwrap_or(lane_label), repo),
     }
 }
 
 /// Accessible / text display label for a pinned lane target (`"Vantage Point"`,
 /// `"gpui-font (Vantage Point)"`), keeping Lane as Figure and Repo as Ground.
 #[must_use]
-pub fn pin_display_label(state: &SidebarState, target: &PinLaneTarget) -> String {
-    let (lane_label, repo_label) = pin_display_parts(state, target);
+pub fn pin_display_label(
+    state: &SidebarState,
+    ui_focused: &HashMap<String, u32>,
+    target: &PinLaneTarget,
+) -> String {
+    let (lane_label, repo_label) = pin_display_parts(state, ui_focused, target);
     match repo_label {
         Some(repo) => format!("{lane_label} ({repo})"),
         None => lane_label,
@@ -2102,7 +2120,7 @@ pub(crate) fn build_lane_status_line(
     }
 }
 
-pub(crate) fn lane_now_text(state: &SidebarState, lane: &LaneInfo) -> Option<String> {
+pub(crate) fn lane_now_text(lane: &LaneInfo) -> Option<String> {
     if let Some(reg) = lane.sessions.as_ref() {
         let focused = reg
             .sessions
@@ -2115,12 +2133,6 @@ pub(crate) fn lane_now_text(state: &SidebarState, lane: &LaneInfo) -> Option<Str
             .filter(|s| !s.trim().is_empty())
         {
             return Some(now.to_string());
-        }
-        if let Some(s) = focused {
-            let key = format!("{}#{}", lane.address.key(), s.key);
-            if let Some(title) = state.session_titles.get(&key) {
-                return Some(title.clone());
-            }
         }
     }
     lane.sub_status
@@ -2565,8 +2577,10 @@ fn render_pin_deck_cell(
         Some(target) => {
             let is_offline = slot_state.status == PinDeckSlotStatus::Offline;
             let is_active = slot_state.is_active;
-            let (lane_label, repo_label) = pin_display_parts(&shell.ui.sidebar_state, target);
-            let aria_label_text = pin_display_label(&shell.ui.sidebar_state, target);
+            let (lane_label, repo_label) =
+                pin_display_parts(&shell.ui.sidebar_state, &shell.ui_focused_session, target);
+            let aria_label_text =
+                pin_display_label(&shell.ui.sidebar_state, &shell.ui_focused_session, target);
             let shortcut = pin_shortcut_hint(number);
             let live_lane =
                 super::midi_navigation::find_available_pin_lane(&shell.ui.sidebar_state, target);
@@ -3685,7 +3699,7 @@ fn render_focus_lane_item(
         .copied()
         .unwrap_or(0);
     let wire_unread = shell.ui.wire_unread_counts.get(&addr).copied().unwrap_or(0);
-    let now_line = lane_now_text(&shell.ui.sidebar_state, lane);
+    let now_line = lane_now_text(lane);
     let wire_open = shell.lanes_panel.open_wire_lane.as_ref() == Some(&lane_scope_key);
     let links_open = shell.lanes_panel.open_links_lane.as_ref() == Some(&lane_scope_key);
     let confirming_lane_del =
@@ -3696,7 +3710,12 @@ fn render_focus_lane_item(
     let row_style = NeonRowStyle::new(neon, &theme);
     let name_color = row_style.title;
 
-    let title_label = lane_title_label(&lane.address.name);
+    let title_label = super::workspace::resolve_lane_custom_session_title(
+        lane,
+        &shell.ui_focused_session,
+        &shell.ui.sidebar_state.session_titles,
+    )
+    .unwrap_or_else(|| lane_title_label(&lane.address.name));
 
     let status_line = build_lane_status_line(
         lane_status_label(lane, awaiting),
@@ -3777,21 +3796,46 @@ fn render_focus_lane_item(
         );
     }
 
-    title_row = title_row.child(
-        div()
-            .flex_1()
-            .min_w_0()
-            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-            .line_height(logical_px(LANE_TITLE_LINE_PX))
-            .font_weight(if is_active || is_lead {
-                gpui::FontWeight::SEMIBOLD
-            } else {
-                gpui::FontWeight::MEDIUM
-            })
-            .text_color(name_color)
-            .truncate()
-            .child(SharedString::from(title_label)),
-    );
+    // タイトルのダブルクリックで session 名を編集する（シングルクリックは親の lane 選択に流す）。
+    let title_el = match shell.render_session_title_editor(
+        &addr,
+        super::session_title_edit::TitleEditSurface::Current,
+        cx,
+    ) {
+        Some(editor) => editor,
+        None => {
+            let edit_addr = addr.clone();
+            div()
+                .id(SharedString::from(format!("lane-title-{lane_uid}")))
+                .flex_1()
+                .min_w_0()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                .line_height(logical_px(LANE_TITLE_LINE_PX))
+                .font_weight(if is_active || is_lead {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .text_color(name_color)
+                .truncate()
+                .child(SharedString::from(title_label))
+                .on_click(
+                    cx.listener(move |shell, ev: &gpui::ClickEvent, window, cx| {
+                        if super::session_title_edit::is_title_edit_click(ev.click_count()) {
+                            cx.stop_propagation();
+                            shell.begin_session_title_edit(
+                                edit_addr.clone(),
+                                super::session_title_edit::TitleEditSurface::Current,
+                                window,
+                                cx,
+                            );
+                        }
+                    }),
+                )
+                .into_any_element()
+        }
+    };
+    title_row = title_row.child(title_el);
     if is_lead
         && has_subs
         && !tree_expanded
@@ -4808,7 +4852,12 @@ fn render_flat_current_row(
     let click_repo = repo_path.clone();
     let click_addr = addr.clone();
 
-    let labels = flat_row_labels(&repo.name, lane);
+    let custom_title = super::workspace::resolve_lane_custom_session_title(
+        lane,
+        &shell.ui_focused_session,
+        &shell.ui.sidebar_state.session_titles,
+    );
+    let labels = flat_row_labels(&repo.name, lane, custom_title.as_deref());
     let is_active = !shell.ui.sidebar_state.devices_active
         && shell.ui.sidebar_state.active_lane_address.as_deref() == Some(addr.as_str());
     let needs_you = is_lane_needs_you(&shell.ui.sidebar_state, &shell.ui.wire_unread_counts, lane);
@@ -4910,10 +4959,7 @@ fn render_flat_current_row(
     // 2 行目（地ワンライナー）: agent · model · ⑂ branch · (now) · 状態語 · ▣n
     let status_line = build_lane_status_line(
         lane_status_label(lane, awaiting),
-        metrics
-            .show_now_line
-            .then(|| lane_now_text(&shell.ui.sidebar_state, lane))
-            .flatten(),
+        metrics.show_now_line.then(|| lane_now_text(lane)).flatten(),
         canvas_unread,
         true,
     );
@@ -6686,10 +6732,13 @@ mod tests {
             address: "vp/lane/lead".into(),
         };
         assert_eq!(
-            pin_display_parts(&state, &root_target),
+            pin_display_parts(&state, &HashMap::new(), &root_target),
             ("Vantage Point".into(), None)
         );
-        assert_eq!(pin_display_label(&state, &root_target), "Vantage Point");
+        assert_eq!(
+            pin_display_label(&state, &HashMap::new(), &root_target),
+            "Vantage Point"
+        );
 
         // 旧名の root lane（main）も root 扱い -> 図 = lane.address.repo の表示名
         let unnamed_target = PinLaneTarget {
@@ -6697,10 +6746,13 @@ mod tests {
             address: "fallback-repo/lane/main".into(),
         };
         assert_eq!(
-            pin_display_parts(&state, &unnamed_target),
+            pin_display_parts(&state, &HashMap::new(), &unnamed_target),
             ("Fallback Repo".into(), None)
         );
-        assert_eq!(pin_display_label(&state, &unnamed_target), "Fallback Repo");
+        assert_eq!(
+            pin_display_label(&state, &HashMap::new(), &unnamed_target),
+            "Fallback Repo"
+        );
 
         // Sub-lane -> ("gpui-font", Some("Vantage Point"))
         let sub_target = PinLaneTarget {
@@ -6708,11 +6760,11 @@ mod tests {
             address: "vp/lane/gpui-font".into(),
         };
         assert_eq!(
-            pin_display_parts(&state, &sub_target),
+            pin_display_parts(&state, &HashMap::new(), &sub_target),
             ("gpui-font".into(), Some("Vantage Point".into()))
         );
         assert_eq!(
-            pin_display_label(&state, &sub_target),
+            pin_display_label(&state, &HashMap::new(), &sub_target),
             "gpui-font (Vantage Point)"
         );
 
@@ -6722,10 +6774,13 @@ mod tests {
             address: "gone/lane/old-sub".into(),
         };
         assert_eq!(
-            pin_display_parts(&state, &offline_sub),
+            pin_display_parts(&state, &HashMap::new(), &offline_sub),
             ("old-sub".into(), Some("Gone".into()))
         );
-        assert_eq!(pin_display_label(&state, &offline_sub), "old-sub (Gone)");
+        assert_eq!(
+            pin_display_label(&state, &HashMap::new(), &offline_sub),
+            "old-sub (Gone)"
+        );
 
         // Offline root lane -> ("Gone", None)
         let offline_root = PinLaneTarget {
@@ -6733,10 +6788,13 @@ mod tests {
             address: "gone/lane/lead".into(),
         };
         assert_eq!(
-            pin_display_parts(&state, &offline_root),
+            pin_display_parts(&state, &HashMap::new(), &offline_root),
             ("Gone".into(), None)
         );
-        assert_eq!(pin_display_label(&state, &offline_root), "Gone");
+        assert_eq!(
+            pin_display_label(&state, &HashMap::new(), &offline_root),
+            "Gone"
+        );
 
         // Malformed single-segment address -> no duplicate repo ground
         let malformed = PinLaneTarget {
@@ -6744,10 +6802,13 @@ mod tests {
             address: "orphan".into(),
         };
         assert_eq!(
-            pin_display_parts(&state, &malformed),
+            pin_display_parts(&state, &HashMap::new(), &malformed),
             ("orphan".into(), None)
         );
-        assert_eq!(pin_display_label(&state, &malformed), "orphan");
+        assert_eq!(
+            pin_display_label(&state, &HashMap::new(), &malformed),
+            "orphan"
+        );
 
         // Empty address -> fallback to ROOT_LANE_NAME ("lead")
         let empty = PinLaneTarget {
@@ -6755,7 +6816,7 @@ mod tests {
             address: "".into(),
         };
         assert_eq!(
-            pin_display_parts(&state, &empty),
+            pin_display_parts(&state, &HashMap::new(), &empty),
             (vp_paths::ROOT_LANE_NAME.into(), None)
         );
     }
@@ -7074,16 +7135,76 @@ mod tests {
     #[test]
     fn flat_row_labels_lead_with_display_repo_name_for_root_and_lane_name_for_sub() {
         // root（lead）行: 一次認知は Repo の表示名。lead は地トーンで横に添えるだけ
-        let root = flat_row_labels("creo-memories", &test_lane("creo-memories", "lead"));
+        let root = flat_row_labels("creo-memories", &test_lane("creo-memories", "lead"), None);
         assert_eq!(root.primary, "Creo Memories");
         assert_eq!(root.secondary, "lead");
 
         // sub-lane 行: 主役は sub-lane 名、地に Repo の表示名
         let sub = test_lane("ladyland", "starter-set-transport");
         assert!(is_sub_lane(&sub));
-        let labels = flat_row_labels("ladyland", &sub);
+        let labels = flat_row_labels("ladyland", &sub, None);
         assert_eq!(labels.primary, "starter-set-transport");
         assert_eq!(labels.secondary, "Ladyland");
+    }
+
+    #[test]
+    fn flat_row_labels_put_custom_session_title_in_the_lane_slot() {
+        // root: Repo は主役のまま、地の lead 枠が session 名になる
+        let root = flat_row_labels(
+            "creo-memories",
+            &test_lane("creo-memories", "lead"),
+            Some("設計"),
+        );
+        assert_eq!(root.primary, "Creo Memories");
+        assert_eq!(root.secondary, "設計");
+        // sub: session 名が主役、地に Repo
+        let sub = test_lane("ladyland", "starter-set-transport");
+        let labels = flat_row_labels("ladyland", &sub, Some("輸送の直し"));
+        assert_eq!(labels.primary, "輸送の直し");
+        assert_eq!(labels.secondary, "Ladyland");
+    }
+
+    #[test]
+    fn pin_display_parts_show_custom_session_title() {
+        let mut state = SidebarState::default();
+        state
+            .processes
+            .push(RepoPaneState::new("/repos/vp", "vantage-point"));
+        let lane = |name: &str, title: Option<&str>| -> LaneInfo {
+            serde_json::from_value(serde_json::json!({
+                "address": {"repo": "vp", "name": name, "key": format!("vp/lane/{name}")},
+                "state": "running",
+                "sessions": {"root": 1, "focused": 1, "sessions": [
+                    {"key": 1, "agent": "claude", "mode": "tui", "title": title}
+                ]}
+            }))
+            .unwrap()
+        };
+        state.lanes_by_repo.insert(
+            "/repos/vp".into(),
+            vec![
+                lane("lead", Some("lead の名前")),
+                lane("gpui-font", Some("フォント")),
+                lane("plain", None),
+            ],
+        );
+        let target = |addr: &str| PinLaneTarget {
+            path: "/repos/vp".into(),
+            address: addr.into(),
+        };
+        let none = HashMap::new();
+        assert_eq!(
+            pin_display_parts(&state, &none, &target("vp/lane/lead")),
+            ("Vantage Point".into(), Some("lead の名前".into()))
+        );
+        assert_eq!(
+            pin_display_parts(&state, &none, &target("vp/lane/gpui-font")),
+            ("フォント".into(), Some("Vantage Point".into()))
+        );
+        assert_eq!(
+            pin_display_parts(&state, &none, &target("vp/lane/plain")),
+            ("plain".into(), Some("Vantage Point".into()))
+        );
     }
 
     #[test]

@@ -654,6 +654,63 @@ pub(super) fn console_switch_root_failed(
     ));
 }
 
+pub(super) fn session_set_title(
+    ui: &mut UiState,
+    boot: &WindowRuntime,
+    lane: String,
+    session: u32,
+    title: Option<String>,
+    prev_title: Option<String>,
+) {
+    let Some(path) = resolve_repo_path_for_lane(&ui.sidebar_state, &lane) else {
+        session_set_title_failed(
+            ui,
+            lane,
+            session,
+            title,
+            prev_title,
+            "Lane が見つかりません".to_string(),
+        );
+        return;
+    };
+    let conn = boot.daemon_conn.clone();
+    let proxy = boot.proxy.clone();
+    boot.rt_handle.spawn(async move {
+        let payload = serde_json::json!({ "lane": &lane, "session": session, "title": &title });
+        // 成功時の正規化後の値は daemon の lane push（Diff::Update）が sidebar に届ける。
+        if let Err(e) = daemon_repo_request(&conn, &path, "session_set_title", payload).await {
+            tracing::warn!("session_set_title 失敗 (lane={lane} session={session}): {e}");
+            let _ = proxy.send_event(AppEvent::SessionSetTitleFailed {
+                lane,
+                session,
+                attempted: title,
+                prev_title,
+                error: e,
+            });
+        }
+    });
+}
+
+pub(super) fn session_set_title_failed(
+    ui: &mut UiState,
+    lane: String,
+    session: u32,
+    attempted: Option<String>,
+    prev_title: Option<String>,
+    error: String,
+) {
+    crate::ui::workspace::rollback_session_title(
+        &mut ui.sidebar_state,
+        &lane,
+        session,
+        attempted.as_deref(),
+        prev_title,
+    );
+    ui.last_error = Some(format!(
+        "{lane} #{session}: 名前を変更できませんでした: {error}"
+    ));
+}
+
 pub(super) fn conversation_set_settings(
     ui: &mut UiState,
     boot: &WindowRuntime,

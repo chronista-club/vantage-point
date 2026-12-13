@@ -1121,6 +1121,7 @@ mod tests {
                         permission_choices: vec![],
                         last_activity_at: None,
                         last_response_at: None,
+                        title: None,
                         progress: Some(ConversationProgressView {
                             phase: ProgressPhase::Waiting,
                             now: None,
@@ -1141,6 +1142,7 @@ mod tests {
                         permission_choices: vec![],
                         last_activity_at: None,
                         last_response_at: None,
+                        title: None,
                         progress: Some(ConversationProgressView {
                             phase: ProgressPhase::Working,
                             now: Some("testing".into()),

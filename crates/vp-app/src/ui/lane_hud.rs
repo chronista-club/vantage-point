@@ -119,6 +119,7 @@ pub const fn should_trigger_lane_switch_hud(
 #[must_use]
 pub fn build_lane_switch_hud_payload(
     state: &SidebarState,
+    ui_focused: &HashMap<String, u32>,
     wire_unread_counts: &HashMap<String, usize>,
     pins: &PinSettings,
     repo_path: &str,
@@ -149,7 +150,12 @@ pub fn build_lane_switch_hud_payload(
         })
         .unwrap_or("");
 
+    let custom_title = lane.and_then(|l| {
+        super::workspace::resolve_lane_custom_session_title(l, ui_focused, &state.session_titles)
+    });
     let lane_label = match lane {
+        // lane 名スロットは利用者が付けた session 名を優先する（Workspace ヘッダと同じ規則）。
+        Some(_) if custom_title.is_some() => custom_title.unwrap_or_default(),
         Some(l) if !l.address.name.trim().is_empty() => l.address.name.trim().to_string(),
         _ => address
             .rsplit('/')
@@ -194,6 +200,7 @@ impl VpShell {
         let pins = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
         let Some(payload) = build_lane_switch_hud_payload(
             &self.ui.sidebar_state,
+            &self.ui_focused_session,
             &self.ui.wire_unread_counts,
             &pins,
             repo_path,
@@ -559,6 +566,7 @@ mod tests {
         let p_root = build_lane_switch_hud_payload(
             &state,
             &HashMap::new(),
+            &HashMap::new(),
             &pins,
             "/repos/vp",
             "vp/lane/lead",
@@ -572,6 +580,7 @@ mod tests {
 
         let p_sub = build_lane_switch_hud_payload(
             &state,
+            &HashMap::new(),
             &HashMap::from([("vp/lane/gpui-hud".into(), 1)]),
             &pins,
             "/repos/vp",
@@ -589,6 +598,7 @@ mod tests {
         let p_fallback = build_lane_switch_hud_payload(
             &state,
             &HashMap::new(),
+            &HashMap::new(),
             &pins,
             "/repos/vp",
             "vp/lane/missing-sub",
@@ -598,16 +608,28 @@ mod tests {
         assert_eq!(p_fallback.repo_label, "Vantage Point");
 
         // Trailing slash fallback defaults figure to ROOT_LANE_NAME ("lead")
-        let p_empty_seg =
-            build_lane_switch_hud_payload(&state, &HashMap::new(), &pins, "/repos/vp", "vp/lane/")
-                .expect("empty segment fallback");
+        let p_empty_seg = build_lane_switch_hud_payload(
+            &state,
+            &HashMap::new(),
+            &HashMap::new(),
+            &pins,
+            "/repos/vp",
+            "vp/lane/",
+        )
+        .expect("empty segment fallback");
         assert_eq!(p_empty_seg.lane_label, vp_paths::ROOT_LANE_NAME);
         assert_eq!(p_empty_seg.repo_label, "Vantage Point");
 
         // Malformed single-segment address without matching process avoids duplicating repo ground
-        let p_orphan =
-            build_lane_switch_hud_payload(&state, &HashMap::new(), &pins, "/repos/none", "orphan")
-                .expect("orphan payload");
+        let p_orphan = build_lane_switch_hud_payload(
+            &state,
+            &HashMap::new(),
+            &HashMap::new(),
+            &pins,
+            "/repos/none",
+            "orphan",
+        )
+        .expect("orphan payload");
         assert_eq!(p_orphan.lane_label, "orphan");
         assert_eq!(p_orphan.repo_label, "");
     }
