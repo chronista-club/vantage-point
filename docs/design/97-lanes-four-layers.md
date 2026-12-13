@@ -47,8 +47,9 @@ now / 状態語 / agent・model / branch / Wire inbox / Local URLs / Pin / Resta
 ## PROCESSINGS の並び
 
 1. ピンを持つ Repo が最上段（その Repo のピンの最小番号の昇順）
-2. ピンの無い Repo は needs_you（awaiting_input / wire 未読）の帯が先、帯の中は熱量の降順
-3. 同点は `ordered_repos` の順
+2. ピンの無い Repo は needs_you の帯が先、帯の中は熱量の降順。needs_you は `is_lane_needs_you`
+   （awaiting_input / flow_state の `awaiting_user`・`blocked` / wire 未読）で、熱イベントの「needs_you の発生」も同じ定義
+3. 同点は `ordered_repos` の順（daemon の並び。`vp repos reorder` がそのまま効く）
 4. Repo の中の lane はピン番号の昇順 → lead → sub-lane（名前順）
 
 熱量は `session.json` の `repo_warmth`（repo path → `heat_score` / `last_heat_ms`）に永続し、読むときに
@@ -58,16 +59,16 @@ now / 状態語 / agent・model / branch / Wire inbox / Local URLs / Pin / Resta
 |---|---|---|
 | PAUSED からの起床 | `resume_repo_and_focus` / `resume_repo_background` | 1.0 |
 | チャットのプロンプト送信 | `AppEvent::ConversationSubmit`（`app/mod.rs`） | 1.0 |
-| コンソール入力 | `AppEvent::TerminalWrite`（60 秒の窓でまとめる） | 0.5 |
-| needs_you の発生 | `handle_event_batch` の前後の差分 | 0.75 |
+| コンソール入力 | `AppEvent::TerminalWrite`（60 秒の窓でまとめる。alt-screen のホイールが送る矢印キーと画面クリアは見ているだけなので除く） | 0.5 |
+| needs_you の発生 | `handle_event_batch` の前後の差分（batch の前から知っていた lane だけ。起動直後に溜まっていた分は数えない） | 0.75 |
 
-`repos_loaded` は daemon の順で `currents_order` を毎回上書きしていたので、保存済みの順を保って新しい
-Repo だけを末尾へ足すようにした（`merge_repo_order`）。
+`currents_order` は従来どおり daemon の並びの写し（[design 24](24-vp-spine.md): 並びの正本は daemon）。
+PAUSED・`⌘K`・MIDI の順もこれに揃う。
 
 ホバー中は並びを凍結する。カーソルが外れたとき、またはピン / `⏸` を操作したときに最新の並びへ反映する。
 引き出しが開いていて並びが変わったら、creo-rhythm の半拍（82.7 BPM → 363ms）で席替えする（FLIP。
 前のコマで測った位置から `Δy → 0`、イージング `1 - (1 - u)^2.15`、途中で反転しても見えている位置から
-滑り直す）。reduced motion では即座に入れ替える。PROCESSINGS の lane 行で別の lane へ切り替えると
+滑り直す）。reduced motion では即座に入れ替える。PROCESSINGS の lane 行で別の lane へ切り替えると（選択中の lane を押したときは閉じない）
 引き出しを閉じる（Q6 = A）。行の右の操作（Pin、`⏸`、Wire）は引き出しを開いたまま使える。
 
 ## 通電ネオン ON / 消灯ネオン管（Q5 / Q7 = A）
@@ -79,6 +80,17 @@ Repo だけを末尾へ足すようにした（`merge_repo_order`）。
   タイトルは `text_secondary` × 0.78、地メタは 0.52、PresenceDot とバッジは 0.48。ホバーで予熱（`surface_border` / `surface_bg_emphasis`）
 - パイロット球: 非選択でも needs_you か wire 未読がある lane は、PresenceDot と `you` / `W{n}` だけ明度 1.0
 - CURRENT のツリーカードの左端に常時引いていた `brand_primary` のバーは外した（Repo 全体が点灯して見えないように）
+
+## CURRENT カード左縁の「月面スロードロップ」（mako 追補 B、2026-12-13）
+
+常時の縦バーを外した左縁は、待機中は何も描かない（`request_animation_frame` もしない）。CURRENT の
+Repo のどれかの lane が working か、稼働中の Subagent が 1 件以上あるときだけ、上端から下端へ 1 本の
+淡い彗星（既存の 8 層の `paint_single_sweep`、線幅 1.4px、濃さは `sweep_opacity × 0.75`）が落ちる。
+
+- 落ち方は `lunar_gravity_drop(u) = 0.12 u + 0.88 u²`（月の低重力: 上端でふわっと滞空し、下へじわじわ加速）
+- 間合いは creo-rhythm の拍（82.7 BPM、1 拍 ≈ 0.7255 秒）で 8 拍落ちて 4 拍休む。位相は `AMBIENT_EPOCH` の共有クロック
+- reduced motion では描かない
+- 実装は `ambient_path.rs` の `render_lunar_drop_edge` / `LUNAR_DROP_SWEEP`。席替えの 363ms も同じ `RHYTHM_BPM` の半拍
 
 ## 検証
 

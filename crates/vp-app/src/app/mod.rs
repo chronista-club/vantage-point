@@ -299,7 +299,17 @@ pub(crate) fn dispatch_window_event(
             session,
             data,
         } => {
-            on_lanes::note_lane_heat(ui, &lane, crate::ui::lanes_layers::HeatKind::ConsoleInput);
+            // 見ているだけの操作（alt-screen のホイール = 矢印キー、画面クリア）は熱にしない
+            let passive = crate::terminal::emulator::decode_pty_base64(&data)
+                .map(|bytes| crate::ui::lanes_layers::is_passive_console_bytes(&bytes))
+                .unwrap_or(true);
+            if !passive {
+                on_lanes::note_lane_heat(
+                    ui,
+                    &lane,
+                    crate::ui::lanes_layers::HeatKind::ConsoleInput,
+                );
+            }
             on_terminal::terminal_write(ui, lane, session, data);
         }
         AppEvent::TerminalResize {

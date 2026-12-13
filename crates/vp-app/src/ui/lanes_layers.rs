@@ -3,7 +3,8 @@
 //! 描画（`lanes_panel`）から切り離した純粋関数だけを置く:
 //! - [`display_repo_name`]: Repo slug を決定論的に表示名へ（略語テーブルなし）
 //! - `PROCESSINGS` の並び（ピン → needs_you → 熱対流）と、ホバー中の並び凍結
-//! - creo-rhythm の半拍（82.7 BPM ≈ 363ms）で席替えする FLIP グライドの補間
+//! - creo-rhythm の半拍（82.7 BPM ≈ 363ms）で席替えする FLIP グライドの補間（イージングは
+//!   [`super::ambient_path::viscous_drag`]）
 //! - 通電ネオン ON / スイッチ OFF（消灯ネオン管）の明度
 //! - `CURRENT` の地トークン（`Tier` / `~dirty` / `↑↓` / `merged`）とセッションチップ
 
@@ -162,23 +163,10 @@ pub fn apply_frozen_order(frozen: &[String], latest: &[String]) -> Vec<String> {
 
 // ── FLIP グライド（creo-rhythm 半拍） ───────────────────────────────────────────────────────
 
-/// creo-rhythm のテンポ。
-pub const RHYTHM_BPM: f64 = 82.7;
-/// 席替えの長さ = 半拍（60 / 82.7 / 2 ≈ 0.363s）。
+/// 席替えの長さ = creo-rhythm の半拍（60 / 82.7 / 2 ≈ 0.363s）。
 pub const FLIP_GLIDE_DURATION: Duration = Duration::from_millis(363);
 /// アニメーションの 1 コマ。
 pub const FLIP_FRAME: Duration = Duration::from_millis(16);
-
-/// 粘性イージング `1 - (1 - u)^2.15`（`u` は `0..=1` に収める）。
-#[must_use]
-pub fn viscous_ease(u: f32) -> f32 {
-    let u = if u.is_finite() {
-        u.clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
-    1.0 - (1.0 - u).powf(2.15)
-}
 
 /// 1 要素の席替え（data）。`from_dy` は「新しい位置から見た、動き始めの縦ずれ」。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -196,7 +184,8 @@ impl FlipTrack {
             return None;
         }
         let u = elapsed.as_secs_f32() / FLIP_GLIDE_DURATION.as_secs_f32();
-        Some(self.from_dy * (1.0 - viscous_ease(u)))
+        // 粘性イージング `1 - (1 - u)^2.15`（ツリーのスイープと同じ式）
+        Some(self.from_dy * (1.0 - super::ambient_path::viscous_drag(u)))
     }
 }
 
@@ -318,6 +307,55 @@ impl NeonState {
     }
 }
 
+/// 地ワンライナーの明度（data）。`body` は now・地メタ・区切り、`word` は状態語。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TailAlpha {
+    pub body: f32,
+    pub word: f32,
+}
+
+impl TailAlpha {
+    /// 何も落とさない（通電中と同じ）。
+    pub const FULL: Self = Self {
+        body: 1.0,
+        word: 1.0,
+    };
+}
+
+/// 地ワンライナーの明度を決める（calculation）。消灯中は地を落とすが、パイロット球の lane の
+/// `you` だけは明度 1.0 で灯す。
+#[must_use]
+pub fn tail_alpha(neon: NeonState, status_text: &str) -> TailAlpha {
+    let body = neon.meta_alpha();
+    let word = if status_text == "you" {
+        neon.signal_alpha()
+    } else {
+        body
+    };
+    TailAlpha { body, word }
+}
+
+/// コンソールへの書き込みのうち、見ているだけの操作（alt-screen のホイールが送る矢印キー、
+/// 画面クリアの `0x0c`）か（calculation）。これは熱イベントにしない。
+#[must_use]
+pub fn is_passive_console_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        if rest[0] == 0x0c {
+            rest = &rest[1..];
+            continue;
+        }
+        match rest {
+            [0x1b, b'[' | b'O', b'A' | b'B', tail @ ..] => rest = tail,
+            _ => return false,
+        }
+    }
+    true
+}
+
 // ── 4×2 の状態語 ────────────────────────────────────────────────────────────────────────────
 
 /// `4×2` の 1 マスに出す状態語（calculation）。`off` は lane が見つからない（停止 / 未起動）。
@@ -403,26 +441,6 @@ pub fn session_chips(reg: Option<&LaneSessionsWire>, ui_focused: u32) -> Vec<Ses
             running: s.progress.as_ref().is_some_and(|p| p.phase == "working"),
         })
         .collect()
-}
-
-// ── Repo の並び（daemon 順で上書きしない） ──────────────────────────────────────────────────
-
-/// 保存済みの並びに daemon の Repo 一覧を当てる（calculation）。
-/// 既存の順は保ち、消えた Repo は落とし、新しい Repo だけを daemon の順で末尾へ足す。
-#[must_use]
-pub fn merge_repo_order(existing: Option<&[String]>, daemon: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = existing
-        .unwrap_or(&[])
-        .iter()
-        .filter(|p| daemon.contains(p))
-        .cloned()
-        .collect();
-    for p in daemon {
-        if !out.contains(p) {
-            out.push(p.clone());
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -524,24 +542,8 @@ mod tests {
     }
 
     #[test]
-    fn viscous_ease_runs_zero_to_one_monotonically() {
-        assert_eq!(viscous_ease(0.0), 0.0);
-        assert_eq!(viscous_ease(1.0), 1.0);
-        assert_eq!(viscous_ease(2.0), 1.0);
-        assert_eq!(viscous_ease(f32::NAN), 1.0);
-        let mut prev = 0.0;
-        for i in 1..=20 {
-            let v = viscous_ease(i as f32 / 20.0);
-            assert!(v >= prev, "monotonic at {i}");
-            prev = v;
-        }
-        // 粘性: 前半で大きく進む
-        assert!(viscous_ease(0.5) > 0.75);
-    }
-
-    #[test]
     fn flip_glide_is_half_beat_of_creo_rhythm() {
-        let half_beat_ms = 60_000.0 / RHYTHM_BPM / 2.0;
+        let half_beat_ms = 60_000.0 / super::super::ambient_path::RHYTHM_BPM / 2.0;
         assert!((FLIP_GLIDE_DURATION.as_millis() as f64 - half_beat_ms).abs() < 1.0);
     }
 
@@ -631,6 +633,33 @@ mod tests {
     }
 
     #[test]
+    fn tail_alpha_keeps_pilot_you_lit_and_dims_the_rest_when_off() {
+        let on = tail_alpha(NeonState::On, "you");
+        assert_eq!(on, TailAlpha::FULL);
+        let pilot_you = tail_alpha(NeonState::Off { pilot: true }, "you");
+        assert_eq!(pilot_you.word, 1.0);
+        assert_eq!(pilot_you.body, NEON_OFF_META_ALPHA);
+        // パイロットでも you 以外の状態語は地と同じ明度
+        let pilot_working = tail_alpha(NeonState::Off { pilot: true }, "working");
+        assert_eq!(pilot_working.word, NEON_OFF_META_ALPHA);
+        // パイロットでない you（wire 未読も awaiting も無い）は消灯の dot と同じ
+        let dark_you = tail_alpha(NeonState::Off { pilot: false }, "you");
+        assert_eq!(dark_you.word, NEON_OFF_DOT_ALPHA);
+    }
+
+    #[test]
+    fn passive_console_bytes_are_wheel_arrows_and_clear_only() {
+        assert!(is_passive_console_bytes(b"\x1b[A\x1b[A\x1b[A"));
+        assert!(is_passive_console_bytes(b"\x1bOB\x1bOB"));
+        assert!(is_passive_console_bytes(&[0x0c]));
+        assert!(is_passive_console_bytes(b""));
+        assert!(!is_passive_console_bytes(b"ls\r"));
+        assert!(!is_passive_console_bytes(b"\x1b[A\r"));
+        assert!(!is_passive_console_bytes(b"\x1b[C"));
+        assert!(!is_passive_console_bytes(b"\x1b["));
+    }
+
+    #[test]
     fn pin_slot_state_word_prioritizes_off_you_working_ready_idle() {
         assert_eq!(pin_slot_state_word(true, true, true, "ready"), "off");
         assert_eq!(pin_slot_state_word(false, true, true, "ready"), "you");
@@ -717,16 +746,5 @@ mod tests {
                 },
             ]
         );
-    }
-
-    #[test]
-    fn merge_repo_order_keeps_saved_order_and_appends_new_repos_only() {
-        let saved = vec!["/b".to_string(), "/gone".into(), "/a".into()];
-        let daemon = vec!["/a".to_string(), "/b".into(), "/c".into()];
-        assert_eq!(
-            merge_repo_order(Some(&saved), &daemon),
-            vec!["/b", "/a", "/c"]
-        );
-        assert_eq!(merge_repo_order(None, &daemon), daemon);
     }
 }

@@ -36,9 +36,9 @@ pub use super::devices_panel::{first_free_pin_slot, pin_number_of, pin_number_of
 use super::editor_host::EditorMetrics;
 use super::lanes_layers::{
     FLIP_FRAME, FlipTrack, MeasuredRow, NEON_FILAMENT_PX, NEON_OFF_FILL_ALPHA,
-    NEON_OFF_OUTLINE_ALPHA, NEON_PREHEAT_TITLE_ALPHA, NeonState, ProcessingSortKey,
+    NEON_OFF_OUTLINE_ALPHA, NEON_PREHEAT_TITLE_ALPHA, NeonState, ProcessingSortKey, TailAlpha,
     apply_frozen_order, compute_flip_starts, display_repo_name, lane_neon, lane_order_key,
-    order_processing_repos, pin_slot_state_word, session_chips, sub_status_tokens,
+    order_processing_repos, pin_slot_state_word, session_chips, sub_status_tokens, tail_alpha,
 };
 use super::lanes_tree::{
     FocusLaneRole, LANE_ROW_BORDER_PX, LANE_TITLE_LINE_PX, LEAD_DOT_DIAMETER_PX,
@@ -1782,22 +1782,32 @@ fn ground_separator(theme: &creo_ui_gpui::CreoTheme) -> gpui::Div {
         .child("·")
 }
 
+/// 地の明度を掛けた区切りの `·`。
+fn dim_separator(theme: &creo_ui_gpui::CreoTheme, alpha: TailAlpha) -> gpui::Div {
+    ground_separator(theme).opacity(0.65 * alpha.body)
+}
+
 /// 地ワンライナーの尾（状態語 + Board 未読）。どちらも `flex_shrink_0` で見切れない。
-fn lane_status_tail(line: &LaneStatusLine, theme: &creo_ui_gpui::CreoTheme) -> Vec<AnyElement> {
+fn lane_status_tail(
+    line: &LaneStatusLine,
+    alpha: TailAlpha,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> Vec<AnyElement> {
     let mut out = vec![
         div()
             .flex_shrink_0()
             .text_size(logical_px(STATUS_LINE_TEXT_PX))
             .line_height(logical_px(STATUS_LINE_HEIGHT_PX))
-            .text_color(status_tone_color(line.status.tone, theme))
+            .text_color(status_tone_color(line.status.tone, theme).alpha(alpha.word))
             .child(SharedString::from(line.status.text))
             .into_any_element(),
     ];
     if let Some(n) = line.board_unread {
-        out.push(ground_separator(theme).into_any_element());
+        out.push(dim_separator(theme, alpha).into_any_element());
         out.push(
             div()
                 .flex_shrink_0()
+                .opacity(alpha.body)
                 .flex()
                 .items_center()
                 .gap(logical_px(2.0))
@@ -1823,6 +1833,7 @@ fn lane_status_tail(line: &LaneStatusLine, theme: &creo_ui_gpui::CreoTheme) -> V
 fn render_lane_status_line_row(
     line: &LaneStatusLine,
     indent_px: f32,
+    alpha: TailAlpha,
     theme: &creo_ui_gpui::CreoTheme,
 ) -> AnyElement {
     let mut row = div()
@@ -1841,11 +1852,12 @@ fn render_lane_status_line_row(
                 .text_size(logical_px(11.0))
                 .line_height(logical_px(STATUS_LINE_HEIGHT_PX))
                 .text_color(to_rgba(theme.text_secondary))
+                .opacity(alpha.body)
                 .truncate()
                 .child(SharedString::from(now.clone())),
         );
     }
-    row.children(lane_status_tail(line, theme))
+    row.children(lane_status_tail(line, alpha, theme))
         .into_any_element()
 }
 
@@ -1865,6 +1877,7 @@ fn render_lane_ground_meta_row(
     chat_models: &HashMap<String, HashMap<u32, ChatState>>,
     style: GroundMetaStyle,
     status: Option<&LaneStatusLine>,
+    alpha: TailAlpha,
     theme: &creo_ui_gpui::CreoTheme,
 ) -> Option<AnyElement> {
     let (agent, _entry) = resolve_lane_representative_session(lane);
@@ -1889,18 +1902,16 @@ fn render_lane_ground_meta_row(
         .gap(logical_px(4.0));
 
     if let Some(icon_el) = agent_icon {
+        let mut icon_box = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .opacity(alpha.body)
+            .child(icon_el);
         if model_label.is_none() && has_git {
-            row = row.child(
-                div()
-                    .flex_shrink_0()
-                    .mr(logical_px(2.0))
-                    .flex()
-                    .items_center()
-                    .child(icon_el),
-            );
-        } else {
-            row = row.child(icon_el);
+            icon_box = icon_box.mr(logical_px(2.0));
         }
+        row = row.child(icon_box);
     }
 
     if let Some(model) = model_label {
@@ -1909,6 +1920,7 @@ fn render_lane_ground_meta_row(
             .text_size(logical_px(10.0))
             .line_height(logical_px(13.0))
             .text_color(to_rgba(theme.text_tertiary))
+            .opacity(alpha.body)
             .truncate()
             .child(SharedString::from(model));
         model_el = if has_git || status.is_some() {
@@ -1925,7 +1937,7 @@ fn render_lane_ground_meta_row(
                     .text_size(logical_px(10.0))
                     .line_height(logical_px(13.0))
                     .text_color(to_rgba(theme.text_tertiary))
-                    .opacity(0.65)
+                    .opacity(0.65 * alpha.body)
                     .child("·"),
             );
         }
@@ -1940,6 +1952,7 @@ fn render_lane_ground_meta_row(
         };
         row = row.child(
             git_box
+                .opacity(alpha.body)
                 .flex()
                 .items_center()
                 .gap(logical_px(3.0))
@@ -1970,7 +1983,7 @@ fn render_lane_ground_meta_row(
 
     if let Some(line) = status {
         if has_meta {
-            row = row.child(ground_separator(theme));
+            row = row.child(dim_separator(theme, alpha));
         }
         if let Some(now) = line.now.as_ref() {
             row = row
@@ -1981,12 +1994,13 @@ fn render_lane_ground_meta_row(
                         .text_size(logical_px(10.0))
                         .line_height(logical_px(13.0))
                         .text_color(to_rgba(theme.text_secondary))
+                        .opacity(alpha.body)
                         .truncate()
                         .child(SharedString::from(now.clone())),
                 )
-                .child(ground_separator(theme));
+                .child(dim_separator(theme, alpha));
         }
-        row = row.children(lane_status_tail(line, theme));
+        row = row.children(lane_status_tail(line, alpha, theme));
     }
 
     Some(row.into_any_element())
@@ -3635,13 +3649,14 @@ fn render_focus_lane_item(
         .child(title_row);
 
     // 2 行目（今の動き）: now ─ 状態語 · ▣n を地トーンの 1 行に
-    left_select = left_select.child(
-        div()
-            .w_full()
-            .min_w_0()
-            .opacity(neon.meta_alpha())
-            .child(render_lane_status_line_row(&status_line, 14.0, &theme)),
-    );
+    // 地は消灯の明度に落とすが、パイロット球の lane の `you` だけは 1.0 で灯す
+    let line_alpha = tail_alpha(neon, status_line.status.text);
+    left_select = left_select.child(render_lane_status_line_row(
+        &status_line,
+        14.0,
+        line_alpha,
+        &theme,
+    ));
 
     if metrics.show_branch_meta
         && let Some(ground_meta) = render_lane_ground_meta_row(
@@ -3651,19 +3666,15 @@ fn render_focus_lane_item(
                 indent_px: 14.0,
                 agent_icon_px: 11.0,
                 branch_icon_px: 10.5,
-                include_git_counters: true,
+                // ↑↓ / dirty は下の地トークン行（`sub_status_tokens`）が出すので、ここでは branch だけ
+                include_git_counters: false,
             },
             None,
+            line_alpha,
             &theme,
         )
     {
-        left_select = left_select.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .opacity(neon.meta_alpha())
-                .child(ground_meta),
-        );
+        left_select = left_select.child(ground_meta);
     }
 
     // 地トークン（Tier / ~dirty / ↑↓ / merged）
@@ -4075,6 +4086,23 @@ struct FocusCardRenderOpts<'a> {
     reduced_motion: bool,
 }
 
+/// `CURRENT` カード左縁の縦スイープの幅。
+const LUNAR_EDGE_W_PX: f32 = 3.0;
+
+/// `CURRENT` の Repo のどれかの lane が working か、稼働中の Subagent が 1 件以上あるか（calculation）。
+fn current_is_busy(
+    focus: &FocusRepoView,
+    chat_models: &HashMap<String, HashMap<u32, ChatState>>,
+) -> bool {
+    focus
+        .root_lane
+        .iter()
+        .chain(focus.sub_lanes.iter())
+        .any(|lane| {
+            is_lane_working(lane) || !running_subagents_of_lane(lane, chat_models).is_empty()
+        })
+}
+
 fn render_focus_repo_card(
     shell: &VpShell,
     focus: &FocusRepoView,
@@ -4426,13 +4454,29 @@ fn render_focus_repo_card(
         .bg(to_rgba(theme.surface_surface))
         .border_1()
         .border_color(to_rgba(theme.surface_border_subtle))
+        .relative()
         .flex()
         .flex_row()
         .items_stretch()
-        // 左端は地トーンの細い枠だけ（Repo 全体が点灯して見えないよう、光るのは選択中の 1 lane のみ）
-        .child(content_col);
+        // 左端に常時のバーは引かない（Repo 全体が点灯して見えないよう、光るのは選択中の 1 lane のみ）
+        .child(content_col)
+        // 稼働中だけ、左縁を上から下へ月面スロードロップの彗星が落ちる（待機中は何も描かない）
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(logical_px(LUNAR_EDGE_W_PX))
+                .child(super::ambient_path::render_lunar_drop_edge(
+                    LUNAR_EDGE_W_PX,
+                    to_rgba(theme.brand_primary),
+                    current_is_busy(focus, &shell.ui.chat_models),
+                    tuning,
+                )),
+        );
 
-    // フラット行 → ツリーの切替をその位置で縦に開く（reduced motion では即時）
+    // CURRENT に出す Repo が変わったら縦に開く（reduced motion では即時）
     if focus_gen > 0 {
         card.with_panel_reveal(
             ("lanes-focus-tree-reveal", focus_gen),
@@ -4631,8 +4675,10 @@ fn render_flat_current_row(
             {
                 let mut spatial = shell.lanes_panel.spatial.borrow_mut();
                 spatial.cancel_pending_focus();
-                // 切り替えたら引き出しを閉じて広い CURRENT へ戻す
-                spatial.close_processings_drawer();
+                // 別の lane へ切り替えたら引き出しを閉じて広い CURRENT へ戻す
+                if !is_active {
+                    spatial.close_processings_drawer();
+                }
             }
             shell.select_lane(click_repo.clone(), click_addr.clone(), cx);
         }))
@@ -4654,29 +4700,25 @@ fn render_flat_current_row(
         branch_icon_px: 10.0,
         include_git_counters: false,
     };
+    let line_alpha = tail_alpha(neon, status_line.status.text);
     let ground_line = if metrics.show_branch_meta {
         render_lane_ground_meta_row(
             lane,
             &shell.ui.chat_models,
             ground_style,
             Some(&status_line),
+            line_alpha,
             &theme,
         )
     } else {
         Some(render_lane_status_line_row(
             &status_line,
             ground_style.indent_px,
+            line_alpha,
             &theme,
         ))
     };
-    left_select = left_select.children(ground_line.map(|el| {
-        div()
-            .w_full()
-            .min_w_0()
-            .opacity(neon.meta_alpha())
-            .child(el)
-            .into_any_element()
-    }));
+    left_select = left_select.children(ground_line);
 
     let pin_action_el = render_lane_pin_action(
         pins,
@@ -5154,6 +5196,12 @@ fn render_processings_shelf(
         metrics,
     } = opts;
     if groups.is_empty() {
+        // 引き出しごと消えると hover の離脱が来ないので、ここで解いておく
+        shell
+            .lanes_panel
+            .spatial
+            .borrow_mut()
+            .set_processings_hovered(false);
         return None;
     }
     let theme = cx.creo_theme();

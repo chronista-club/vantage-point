@@ -27,22 +27,47 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// needs_you（awaiting_input / wire 未読）の lane address の集合（calculation）。
+/// needs_you の lane address の集合（calculation）。Lanes パネルの needs_you の帯・`you` と同じ
+/// 定義（[`crate::ui::lanes_panel::is_lane_needs_you`]: awaiting_input / flow_state の
+/// awaiting_user・blocked / wire 未読）。
 pub(crate) fn needs_you_lanes(
     state: &crate::pane::SidebarState,
     wire_unread_counts: &std::collections::HashMap<String, usize>,
 ) -> std::collections::HashSet<String> {
     state
-        .awaiting_input
-        .iter()
-        .filter(|(_, on)| **on)
-        .map(|(addr, _)| addr.clone())
-        .chain(
-            wire_unread_counts
-                .iter()
-                .filter(|(_, n)| **n > 0)
-                .map(|(addr, _)| addr.clone()),
-        )
+        .lanes_by_repo
+        .values()
+        .flatten()
+        .filter(|lane| crate::ui::lanes_panel::is_lane_needs_you(state, wire_unread_counts, lane))
+        .map(|lane| lane.address.key())
+        .collect()
+}
+
+/// needs_you の「発生」した lane（calculation）。batch の前から知っていた lane だけを数える
+/// （起動直後や lane の初回到着で、溜まっていた needs_you を一斉に発生と見なさない）。
+pub(crate) fn needs_you_onsets(
+    before: &std::collections::HashSet<String>,
+    after: &std::collections::HashSet<String>,
+    known_before: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    let mut out: Vec<String> = after
+        .difference(before)
+        .filter(|addr| known_before.contains(*addr))
+        .cloned()
+        .collect();
+    out.sort();
+    out
+}
+
+/// いま知っている lane address の集合（calculation）。
+pub(crate) fn known_lane_addrs(
+    state: &crate::pane::SidebarState,
+) -> std::collections::HashSet<String> {
+    state
+        .lanes_by_repo
+        .values()
+        .flatten()
+        .map(|lane| lane.address.key())
         .collect()
 }
 
@@ -113,14 +138,9 @@ pub(super) fn repos_loaded(
             pane_state
         })
         .collect();
-    // daemon の順で毎回上書きしない: 保存済みの並びを保ち、新しい Repo だけ末尾へ足す
-    let saved_order = ui
-        .sidebar_state
-        .currents_order
-        .clone()
-        .or_else(|| ui.persist.session.currents_order.clone());
-    let canonical_order: Vec<String> =
-        crate::ui::lanes_layers::merge_repo_order(saved_order.as_deref(), &repo_paths);
+    // 並びの正本は daemon（design 24: `vp repos reorder` が sidebar / ⌘K / MIDI に揃って効く）。
+    // PROCESSINGS はこれを同点時の順に使い、ピン → needs_you → 熱対流で並べ替える。
+    let canonical_order: Vec<String> = repo_paths.clone();
     ui.sidebar_state.currents_order = Some(canonical_order.clone());
     ui.persist.note_repo_order(canonical_order);
     if is_initial_load && let Some(addr) = daemon_active_lane {
@@ -548,5 +568,53 @@ mod tests {
             ..Default::default()
         };
         assert!(!wants_auto_select(&state, "/repo", false, false, true));
+    }
+}
+
+#[cfg(test)]
+mod warmth_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn set(items: &[&str]) -> HashSet<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn needs_you_onsets_count_only_new_needs_you_on_already_known_lanes() {
+        let before = set(&["a"]);
+        let after = set(&["a", "b", "c"]);
+        // c は batch で初めて届いた lane（起動直後など）→ 発生と数えない
+        let known = set(&["a", "b"]);
+        assert_eq!(needs_you_onsets(&before, &after, &known), vec!["b"]);
+        // 続いているだけなら発生ではない
+        assert!(needs_you_onsets(&after, &after, &known).is_empty());
+    }
+
+    #[test]
+    fn needs_you_lanes_include_flow_state_awaiting_user_and_wire_unread() {
+        let mut state = crate::pane::SidebarState::default();
+        let lane = |name: &str, flow: Option<&str>| -> crate::daemon_wire::LaneInfo {
+            serde_json::from_value(serde_json::json!({
+                "address": {"repo": "r", "name": name, "key": format!("r/lane/{name}")},
+                "state": "running",
+                "flow_state": flow,
+            }))
+            .expect("lane")
+        };
+        state.lanes_by_repo.insert(
+            "/r".into(),
+            vec![
+                lane("lead", None),
+                lane("asks", Some("awaiting_user")),
+                lane("wired", None),
+                lane("quiet", None),
+            ],
+        );
+        state.awaiting_input.insert("r/lane/lead".into(), true);
+        let wire: std::collections::HashMap<String, usize> =
+            [("r/lane/wired".to_string(), 2)].into_iter().collect();
+        let got = needs_you_lanes(&state, &wire);
+        assert_eq!(got, set(&["r/lane/lead", "r/lane/asks", "r/lane/wired"]));
     }
 }

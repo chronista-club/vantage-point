@@ -109,6 +109,29 @@ pub(crate) const BAND_SWEEP: SweepTiming = SweepTiming {
     rest_secs: 2.5,
 };
 
+/// creo-rhythm の基軸テンポ。画面の脈動（席替え・縦スイープ）はこの拍に合わせる。
+pub(crate) const RHYTHM_BPM: f64 = 82.7;
+/// 1 拍の長さ（60 / 82.7 ≈ 0.7255 秒）。
+pub(crate) const RHYTHM_BEAT_SECS: f32 = (60.0 / RHYTHM_BPM) as f32;
+
+/// `CURRENT` カード左縁の「月面スロードロップ」（上端から下端へ 8 拍で落ち、4 拍休む）。
+pub(crate) const LUNAR_DROP_SWEEP: SweepTiming = SweepTiming {
+    sweep_secs: RHYTHM_BEAT_SECS * 8.0,
+    rest_secs: RHYTHM_BEAT_SECS * 4.0,
+};
+
+/// 月の低重力（1/6 G）の加速落下: 上端では初速ほぼゼロでふわっと滞空し、下へ向かって
+/// じわじわ加速する（[`viscous_drag`] の逆の ease-in）。`0.12 u + 0.88 u²`。
+#[must_use]
+pub(crate) fn lunar_gravity_drop(u: f32) -> f32 {
+    let u = if u.is_finite() {
+        u.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    0.12 * u + 0.88 * u * u
+}
+
 /// 粘性イージング（Viscous Drag）: 流体の中を抵抗を受けながら押し進むように、進むほどじわっと
 /// 遅くなる ease-out。`1 - (1 - u)^2.15`。
 #[must_use]
@@ -130,6 +153,18 @@ pub(crate) fn sweep_progress(
     speed_mult: f32,
     phase_secs: f32,
 ) -> Option<f32> {
+    sweep_progress_eased(elapsed_secs, timing, speed_mult, phase_secs, viscous_drag)
+}
+
+/// [`sweep_progress`] のイージングを差し替えられる版（休止の間は `None`）。
+#[must_use]
+pub(crate) fn sweep_progress_eased(
+    elapsed_secs: f64,
+    timing: SweepTiming,
+    speed_mult: f32,
+    phase_secs: f32,
+    ease: fn(f32) -> f32,
+) -> Option<f32> {
     let mult = if speed_mult.is_finite() {
         speed_mult.max(0.05)
     } else {
@@ -142,7 +177,7 @@ pub(crate) fn sweep_progress(
     if !t.is_finite() || t >= sweep {
         return None;
     }
-    Some(viscous_drag((t / sweep) as f32))
+    Some(ease((t / sweep) as f32))
 }
 
 /// 弧長でパラメータ化した 2D 折れ線（論理 px）。
@@ -502,6 +537,57 @@ pub(crate) fn render_sweep_band(
     .into_any_element()
 }
 
+/// `CURRENT` カードの左縁。稼働中だけ、上端から下端へ 1 本の淡い彗星が月の低重力で
+/// ふわっと落ち（[`lunar_gravity_drop`]、8 拍）、4 拍休む。待機中・reduced motion では何も描かず、
+/// フレームも要求しない。
+pub(crate) fn render_lunar_drop_edge(
+    width_px: f32,
+    color: Rgba,
+    active: bool,
+    tuning: AmbientTuning,
+) -> AnyElement {
+    canvas(
+        |bounds, _window, _cx| bounds,
+        move |bounds: Bounds<Pixels>, _, window, _cx| {
+            if !active || tuning.reduced_motion {
+                return;
+            }
+            window.request_animation_frame();
+            let w = bounds.size.width.as_f32().max(1.0);
+            let h = bounds.size.height.as_f32().max(0.0);
+            if h < 8.0 {
+                return;
+            }
+            let Some(progress) = sweep_progress_eased(
+                ambient_elapsed_secs(),
+                LUNAR_DROP_SWEEP,
+                tuning.speed_mult,
+                0.0,
+                lunar_gravity_drop,
+            ) else {
+                return;
+            };
+            let poly = AmbientPolyline::vertical(w * 0.5, 0.0, h);
+            paint_single_sweep(
+                window,
+                bounds.origin,
+                &poly,
+                SweepSpec {
+                    color,
+                    width_px: 1.4,
+                    // 尾は上側へ、縁の高さの約 35%（30〜180px）
+                    tail_len_px: (h * 0.35).clamp(30.0, 180.0),
+                    opacity: tuning.sweep_opacity * 0.75,
+                },
+                progress,
+            );
+        },
+    )
+    .w(logical_px(width_px))
+    .h_full()
+    .into_any_element()
+}
+
 /// Context 使用率のスピードメーター（下部の欠けた `270°` ドーナツ）の幾何。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SpeedometerArcGeometry {
@@ -754,6 +840,44 @@ mod tests {
         }
         // 式は 1 - (1 - u)^2.15
         assert!((viscous_drag(0.5) - (1.0 - 0.5_f32.powf(2.15))).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lunar_gravity_drop_floats_at_the_top_then_accelerates_monotonically() {
+        assert_eq!(lunar_gravity_drop(0.0), 0.0);
+        assert!((lunar_gravity_drop(1.0) - 1.0).abs() < 1e-6);
+        assert_eq!(lunar_gravity_drop(f32::NAN), 1.0);
+        assert_eq!(lunar_gravity_drop(-1.0), 0.0);
+        // 進みも、1 コマあたりの進み（速さ）も単調に増える = 下へ向かって加速
+        let mut prev = 0.0;
+        let mut prev_step = 0.0;
+        for i in 1..=50 {
+            let v = lunar_gravity_drop(i as f32 / 50.0);
+            let step = v - prev;
+            assert!(v > prev, "monotonic at {i}");
+            assert!(step >= prev_step - 1e-6, "accelerating at {i}");
+            prev = v;
+            prev_step = step;
+        }
+        // 上端の滞空: 前半ではまだ 3 割ほどしか落ちていない（viscous_drag とは逆）
+        assert!(lunar_gravity_drop(0.5) < 0.3);
+        assert!(lunar_gravity_drop(0.5) < viscous_drag(0.5));
+    }
+
+    #[test]
+    fn lunar_drop_runs_eight_beats_then_rests_four_beats_of_creo_rhythm() {
+        assert!((RHYTHM_BEAT_SECS - 0.7255).abs() < 1e-3);
+        assert!((LUNAR_DROP_SWEEP.sweep_secs - 5.804).abs() < 1e-2);
+        assert!((LUNAR_DROP_SWEEP.rest_secs - 2.902).abs() < 1e-2);
+        let half = f64::from(LUNAR_DROP_SWEEP.sweep_secs) * 0.5;
+        let p = sweep_progress_eased(half, LUNAR_DROP_SWEEP, 1.0, 0.0, lunar_gravity_drop)
+            .expect("falling");
+        assert!((p - lunar_gravity_drop(0.5)).abs() < 1e-4);
+        // 落ち切ったあとは休止
+        let resting = f64::from(LUNAR_DROP_SWEEP.sweep_secs) + 1.0;
+        assert!(
+            sweep_progress_eased(resting, LUNAR_DROP_SWEEP, 1.0, 0.0, lunar_gravity_drop).is_none()
+        );
     }
 
     #[test]
