@@ -1,8 +1,9 @@
-//! Right EdgeRail (36px icon bar + `Cmd+]` / `Ctrl+]` collapsible drawer) with 4 tabs:
+//! Right EdgeRail (36px icon bar + `Cmd+]` / `Ctrl+]` collapsible drawer) with 5 tabs:
 //! 1. **PRs**: open Pull Requests for the active lane (`last_prs_by_lane`), click opens in OS browser.
 //! 2. **Code**: lane file browser (`file_explorer.rs`) with `CreoSelectableText` monospace viewer.
 //! 3. **Skills**: per-agent Plugins & Skills inspector (`agent_skills.rs`) with Reload, search, preview, and composer insert.
-//! 4. **Logs**: live `app` / `daemon` debug log viewer (`last_debug_log`) with `CreoSelectableText`.
+//! 4. **Agents**: Subagent 状況インスペクタ（`rrail_subagents.rs`）。既定は稼働中のみ、History で振り返り。
+//! 5. **Logs**: live `app` / `daemon` debug log viewer (`last_debug_log`) with `CreoSelectableText`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -28,6 +29,7 @@ use super::agent_skills::{
 };
 use super::workspace::find_active_lane_in;
 use crate::chat::markdown::SelectableTextCache;
+use crate::chat::model::SubagentListFilter;
 use crate::file_explorer::EntryKind;
 
 pub const RRAIL_WIDTH_PX: f32 = 36.0;
@@ -40,11 +42,18 @@ pub enum RrailTab {
     Prs,
     Code,
     Skills,
+    Subagents,
     Logs,
 }
 
 impl RrailTab {
-    pub const ALL: [Self; 4] = [Self::Prs, Self::Code, Self::Skills, Self::Logs];
+    pub const ALL: [Self; 5] = [
+        Self::Prs,
+        Self::Code,
+        Self::Skills,
+        Self::Subagents,
+        Self::Logs,
+    ];
 
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -52,6 +61,7 @@ impl RrailTab {
             Self::Prs => "PRs",
             Self::Code => "Code",
             Self::Skills => "Skills",
+            Self::Subagents => "Agents",
             Self::Logs => "Logs",
         }
     }
@@ -62,6 +72,7 @@ impl RrailTab {
             Self::Prs => "rrail-drawer-tab-prs",
             Self::Code => "rrail-drawer-tab-code",
             Self::Skills => "rrail-drawer-tab-skills",
+            Self::Subagents => "rrail-drawer-tab-subagents",
             Self::Logs => "rrail-drawer-tab-logs",
         }
     }
@@ -72,7 +83,8 @@ impl RrailTab {
             Self::Prs => 0,
             Self::Code => 1,
             Self::Skills => 2,
-            Self::Logs => 3,
+            Self::Subagents => 3,
+            Self::Logs => 4,
         }
     }
 
@@ -82,6 +94,7 @@ impl RrailTab {
             0 => Self::Prs,
             1 => Self::Code,
             2 => Self::Skills,
+            3 => Self::Subagents,
             _ => Self::Logs,
         }
     }
@@ -127,6 +140,11 @@ pub struct RrailUiState {
     pub skills_scroll: ScrollHandle,
     pub skills_preview_scroll: ScrollHandle,
     pub logs_scroll: ScrollHandle,
+    pub subagents_scroll: ScrollHandle,
+    /// Subagents タブの表示範囲（既定 Running = 稼働中のみ）
+    pub subagents_filter: SubagentListFilter,
+    /// ログを展開中の subagent（`call_id`）
+    pub selected_subagent: Option<String>,
     pub text_cache: SelectableTextCache,
     pub code_filter: Option<Entity<CreoInput>>,
     pub skills_filter: Option<Entity<CreoInput>>,
@@ -158,6 +176,9 @@ impl RrailUiState {
             skills_scroll: ScrollHandle::new(),
             skills_preview_scroll: ScrollHandle::new(),
             logs_scroll: ScrollHandle::new(),
+            subagents_scroll: ScrollHandle::new(),
+            subagents_filter: SubagentListFilter::Running,
+            selected_subagent: None,
             text_cache: SelectableTextCache::default(),
             code_filter: None,
             skills_filter: None,
@@ -210,6 +231,28 @@ impl RrailUiState {
         self.skill_preview_content = None;
         self.skill_preview_loading = false;
     }
+}
+
+/// Composer 直上の Subagent チップを出すか（calculation）。
+/// Rsidebar で Subagents タブを開いている間は重複するので出さない。稼働 0 件でも出さない。
+#[must_use]
+pub fn composer_subagent_chip_visible(
+    rrail_open: bool,
+    active_tab: RrailTab,
+    running_count: usize,
+) -> bool {
+    running_count > 0 && !(rrail_open && active_tab == RrailTab::Subagents)
+}
+
+/// active lane の focused session の `ChatState`（chat view が描いているのと同じ session）。
+pub(crate) fn active_focused_chat(shell: &VpShell) -> Option<&crate::chat::model::ChatState> {
+    let (_repo, lane) = find_active_lane_in(&shell.ui.sidebar_state)?;
+    let focused_key = lane.sessions.as_ref().map(|r| r.focused).unwrap_or(1);
+    shell
+        .ui
+        .chat_models
+        .get(&lane.address.key())
+        .and_then(|sessions| sessions.get(&focused_key))
 }
 
 /// Compute the slim-bar skill badge count strictly for the currently active pane.
@@ -487,6 +530,8 @@ pub(crate) fn render_rrail(shell: &mut VpShell, cx: &mut Context<VpShell>) -> An
         shell.rrail_ui.skills_snapshot.as_ref(),
     );
 
+    let subagent_count = active_focused_chat(shell).map_or(0, |c| c.running_subagents().len());
+
     let drawer = if shell.rrail_ui.open {
         shell.rrail_ui.text_cache.begin_frame();
         let panel = render_drawer(shell, active_lane.as_deref(), cx);
@@ -496,7 +541,7 @@ pub(crate) fn render_rrail(shell: &mut VpShell, cx: &mut Context<VpShell>) -> An
         None
     };
 
-    let slim_bar = render_slim_bar(shell, pr_count, skill_count, cx);
+    let slim_bar = render_slim_bar(shell, pr_count, skill_count, subagent_count, cx);
 
     let mut container = div().h_full().flex().flex_row().flex_shrink_0();
     if let Some(panel) = drawer {
@@ -533,6 +578,7 @@ fn render_slim_bar(
     shell: &VpShell,
     pr_count: usize,
     skill_count: usize,
+    subagent_count: usize,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let theme = cx.creo_theme();
@@ -544,8 +590,11 @@ fn render_slim_bar(
                    label: &'static str,
                    tab: RrailTab,
                    badge: Option<usize>,
+                   live: bool,
                    cx: &mut Context<VpShell>| {
         let selected = open && active_tab == tab;
+        // live: 稼働中を閉じたレールでも気づけるよう、アイコン/バッジだけブランド色で控えめに点灯
+        let lit = live && !selected && badge.is_some_and(|n| n > 0);
         let bg = if selected {
             to_rgba(theme.brand_primary_subtle)
         } else {
@@ -553,6 +602,8 @@ fn render_slim_bar(
         };
         let fg = if selected {
             readable_brand_text(&theme, theme.brand_primary_subtle)
+        } else if lit {
+            to_rgba(theme.brand_primary)
         } else {
             to_rgba(theme.text_secondary)
         };
@@ -604,6 +655,7 @@ fn render_slim_bar(
             "Pull Requests",
             RrailTab::Prs,
             Some(pr_count),
+            false,
             cx,
         ))
         .child(tab_btn(
@@ -612,6 +664,7 @@ fn render_slim_bar(
             "Code Explorer",
             RrailTab::Code,
             None,
+            false,
             cx,
         ))
         .child(tab_btn(
@@ -620,6 +673,16 @@ fn render_slim_bar(
             "Agent Skills",
             RrailTab::Skills,
             Some(skill_count),
+            false,
+            cx,
+        ))
+        .child(tab_btn(
+            "rrail-tab-subagents",
+            CreoIconName::Cpu,
+            "Subagents",
+            RrailTab::Subagents,
+            Some(subagent_count),
+            true,
             cx,
         ))
         .child(tab_btn(
@@ -628,6 +691,7 @@ fn render_slim_bar(
             "Debug Logs",
             RrailTab::Logs,
             None,
+            false,
             cx,
         ))
         .into_any_element()
@@ -739,6 +803,7 @@ fn render_drawer(
         RrailTab::Prs => render_prs_tab(shell, active_lane, cx),
         RrailTab::Code => render_code_tab(shell, active_lane, cx),
         RrailTab::Skills => render_skills_tab(shell, cx),
+        RrailTab::Subagents => super::rrail_subagents::render_subagents_tab(shell, cx),
         RrailTab::Logs => render_logs_tab(shell, cx),
     };
 
@@ -2084,7 +2149,7 @@ impl VpShell {
                     );
                 }
             }
-            RrailTab::Skills | RrailTab::Logs => {}
+            RrailTab::Skills | RrailTab::Subagents | RrailTab::Logs => {}
         }
     }
 
@@ -2298,12 +2363,52 @@ mod tests {
 
     #[test]
     fn rrail_tab_roundtrip_and_compact_labels() {
-        assert_eq!(RrailTab::ALL.len(), 4);
+        assert_eq!(RrailTab::ALL.len(), 5);
         let labels: Vec<&str> = RrailTab::ALL.iter().map(|t| t.label()).collect();
-        assert_eq!(labels, vec!["PRs", "Code", "Skills", "Logs"]);
+        assert_eq!(labels, vec!["PRs", "Code", "Skills", "Agents", "Logs"]);
         for tab in RrailTab::ALL {
             assert_eq!(RrailTab::from_index(tab.index()), tab);
         }
+        assert_eq!(
+            RrailTab::Subagents.drawer_tab_id(),
+            "rrail-drawer-tab-subagents"
+        );
+    }
+
+    #[test]
+    fn composer_subagent_chip_hides_while_drawer_shows_subagents_tab() {
+        // 稼働 0 件ならどの状態でも出さない
+        assert!(!composer_subagent_chip_visible(false, RrailTab::Prs, 0));
+        assert!(!composer_subagent_chip_visible(
+            true,
+            RrailTab::Subagents,
+            0
+        ));
+        // drawer 閉 → 出す
+        assert!(composer_subagent_chip_visible(
+            false,
+            RrailTab::Subagents,
+            2
+        ));
+        assert!(composer_subagent_chip_visible(false, RrailTab::Logs, 1));
+        // drawer 開・別タブ → 出す
+        assert!(composer_subagent_chip_visible(true, RrailTab::Skills, 1));
+        // drawer 開・Subagents タブ → 重複なので出さない
+        assert!(!composer_subagent_chip_visible(
+            true,
+            RrailTab::Subagents,
+            3
+        ));
+    }
+
+    #[test]
+    fn rrail_ui_state_defaults_subagents_filter_to_running() {
+        let state = RrailUiState::new(false);
+        assert_eq!(
+            state.subagents_filter,
+            crate::chat::model::SubagentListFilter::Running
+        );
+        assert!(state.selected_subagent.is_none());
     }
 
     #[test]

@@ -842,8 +842,8 @@ pub(crate) fn render_chat_view(
         .show_jump_to_bottom
         .then(|| render_jump_to_bottom_bar(&chat, cx));
 
-    // 5. SubagentDock (running subagents)
-    let subagent_dock = render_subagent_dock(&chat, cx);
+    // 5. Subagent 連動チップ（Rsidebar の Subagents タブを見ていない時だけ）
+    let subagent_dock = render_subagent_dock(shell, &chat, cx);
 
     // 6. Codex Interactions (unmatched requests) & CodexQueue
     shell
@@ -2595,60 +2595,65 @@ fn render_plan_approval_card(
         .into_any_element()
 }
 
-fn render_subagent_dock(chat: &ChatState, cx: &mut Context<VpShell>) -> Option<AnyElement> {
+/// Composer 直上の Subagent 連動チップ（1 行・地トーン）。
+/// Rsidebar で Subagents タブを見ている間は重複するので出さない。クリックで同タブを開く。
+fn render_subagent_dock(
+    shell: &VpShell,
+    chat: &ChatState,
+    cx: &mut Context<VpShell>,
+) -> Option<AnyElement> {
     let running = chat.running_subagents();
-    if running.is_empty() {
+    if !crate::ui::rrail::composer_subagent_chip_visible(
+        shell.rrail_ui.open,
+        shell.rrail_ui.active_tab,
+        running.len(),
+    ) {
         return None;
     }
     let theme = cx.creo_theme();
-    let mut row = div()
-        .w_full()
-        .px(logical_px(tokens::SPACING_M))
-        .py(logical_px(tokens::SPACING_XS))
-        .bg(to_rgba(theme.surface_bg_subtle))
-        .border_t_1()
-        .border_color(to_rgba(theme.surface_border_subtle))
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(logical_px(tokens::SPACING_S))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(logical_px(4.0))
-                .child(
-                    CreoIcon::new(CreoIconName::Cpu)
-                        .size(CreoIconSize::Xs)
-                        .rgb(theme.brand_primary),
-                )
-                .child(
-                    div()
-                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(to_rgba(theme.text_secondary))
-                        .child("Subagents"),
-                ),
-        );
-
-    for agent in running {
-        let detail = agent
-            .task
-            .as_ref()
-            .map(|t| t.summary_line())
-            .filter(|s| !s.is_empty());
-        let label = match detail {
-            Some(d) => format!("{} · {}", agent.title, d),
-            None => agent.title,
-        };
-        row = row.child(
-            CreoPill::new(SharedString::from(label))
-                .variant(CreoPillVariant::Info)
-                .size(CreoPillSize::S),
-        );
-    }
-
-    Some(row.into_any_element())
+    let label = crate::ui::rrail_subagents::subagent_chip_label(&running);
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    Some(
+        div()
+            .id("ws-subagent-chip")
+            .role(gpui::Role::Button)
+            .aria_label("Subagents パネルを開く")
+            .cursor_pointer()
+            .w_full()
+            .flex_shrink_0()
+            .px(logical_px(tokens::SPACING_M))
+            .py(logical_px(4.0))
+            .bg(to_rgba(theme.surface_bg_subtle))
+            .border_t_1()
+            .border_color(to_rgba(theme.surface_border_subtle))
+            .hover(move |s| s.bg(hover_bg))
+            .flex()
+            .items_center()
+            .gap(logical_px(6.0))
+            .on_click(cx.listener(|shell, _ev, _win, cx| {
+                shell.open_rrail_subagents(cx);
+            }))
+            .child(
+                CreoIcon::new(CreoIconName::Cpu)
+                    .size(CreoIconSize::Xs)
+                    .rgb(theme.brand_primary),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(theme.text_secondary))
+                    .child(SharedString::from(label)),
+            )
+            .child(
+                CreoIcon::new(CreoIconName::ChevronRight)
+                    .size(CreoIconSize::Xs)
+                    .rgb(theme.text_tertiary),
+            )
+            .into_any_element(),
+    )
 }
 
 fn render_codex_dock(

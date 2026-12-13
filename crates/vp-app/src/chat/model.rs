@@ -479,6 +479,97 @@ pub struct RunningSubagent {
     pub task: Option<SubagentTaskView>,
 }
 
+/// Subagents タブの表示範囲。既定は稼働中のみ（mako 裁定 2026-12-13）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubagentListFilter {
+    #[default]
+    Running,
+    History,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentRunStatus {
+    Running,
+    Completed,
+    Error,
+    /// turn 中断などで閉じられた（完了報告なし）
+    Stopped,
+}
+
+impl SubagentRunStatus {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Running => "Running",
+            Self::Completed => "Completed",
+            Self::Error => "Error",
+            Self::Stopped => "Stopped",
+        }
+    }
+}
+
+/// Subagents タブの 1 カード分。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentOverview {
+    pub call_id: String,
+    pub title: String,
+    pub subagent_type: Option<String>,
+    pub status: SubagentRunStatus,
+    pub task: Option<SubagentTaskView>,
+    pub log: Vec<SubagentEntry>,
+}
+
+/// subagent tool の状態判定（calculation）。Running の条件は旧 `running_subagents` と同一。
+fn subagent_run_status(
+    name: &str,
+    done: bool,
+    error: bool,
+    task: Option<&SubagentTaskView>,
+    interrupted: bool,
+    is_streaming: bool,
+) -> SubagentRunStatus {
+    if !interrupted {
+        let bg = task.and_then(|t| t.backgrounded) == Some(true);
+        let running = match task {
+            Some(t) => t.status == "running" && (bg || (!done && is_streaming)),
+            None => AGENT_TOOL_NAMES.contains(&name) && !done && is_streaming,
+        };
+        if running {
+            return SubagentRunStatus::Running;
+        }
+    }
+    let task_failed = task.is_some_and(|t| matches!(t.status.as_str(), "failed" | "error"));
+    if error || task_failed {
+        SubagentRunStatus::Error
+    } else if interrupted {
+        SubagentRunStatus::Stopped
+    } else if done || task.is_some_and(|t| t.status == "completed") {
+        SubagentRunStatus::Completed
+    } else {
+        SubagentRunStatus::Stopped
+    }
+}
+
+/// subagent の表示タイトル（description → Role → task.description → TypeName → tool 名）。
+fn subagent_title(name: &str, input: &Value, task: Option<&SubagentTaskView>) -> String {
+    let input_str = |key: &str| -> Option<String> {
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    input_str("description")
+        .or_else(|| input_str("Role"))
+        .or_else(|| {
+            task.and_then(|t| t.description.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| input_str("TypeName"))
+        .unwrap_or_else(|| name.to_string())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptDecision {
     Allow,
@@ -1465,13 +1556,30 @@ impl ChatState {
     /// Compute live running subagents for `SubagentDock` (matching `chat-model.ts::runningSubagents`).
     #[must_use]
     pub fn running_subagents(&self) -> Vec<RunningSubagent> {
+        self.subagent_overviews(SubagentListFilter::Running)
+            .into_iter()
+            .map(|o| RunningSubagent {
+                call_id: o.call_id,
+                title: o.title,
+                task: o.task,
+            })
+            .collect()
+    }
+
+    /// Right EdgeRail の Subagents タブ用一覧。
+    /// - `Running`: 稼働中だけ（timeline 順）。完了したら消える
+    /// - `History`: 同セッション内の subagent 全件（新しい順）+ 状態
+    #[must_use]
+    pub fn subagent_overviews(&self, filter: SubagentListFilter) -> Vec<SubagentOverview> {
         let mut out = Vec::new();
         for item in &self.items {
             let ChatItem::Tool {
                 call_id,
                 name,
                 done,
+                error,
                 input,
+                subagent,
                 task,
                 interrupted,
                 ..
@@ -1479,39 +1587,44 @@ impl ChatState {
             else {
                 continue;
             };
-            if *interrupted {
+            let is_subagent =
+                AGENT_TOOL_NAMES.contains(&name.as_str()) || task.is_some() || !subagent.is_empty();
+            if !is_subagent {
                 continue;
             }
-            let bg = task.as_ref().and_then(|t| t.backgrounded) == Some(true);
-            let running = match task {
-                Some(t) => t.status == "running" && (bg || (!*done && self.is_streaming)),
-                None => AGENT_TOOL_NAMES.contains(&name.as_str()) && !*done && self.is_streaming,
-            };
-            if !running {
+            let status = subagent_run_status(
+                name,
+                *done,
+                *error,
+                task.as_ref(),
+                *interrupted,
+                self.is_streaming,
+            );
+            if filter == SubagentListFilter::Running && status != SubagentRunStatus::Running {
                 continue;
             }
-            let input_str = |key: &str| -> Option<String> {
-                input
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            };
-            let title = input_str("description")
-                .or_else(|| input_str("Role"))
-                .or_else(|| {
-                    task.as_ref()
-                        .and_then(|t| t.description.clone())
-                        .filter(|s| !s.is_empty())
-                })
-                .or_else(|| input_str("TypeName"))
-                .unwrap_or_else(|| name.clone());
-            out.push(RunningSubagent {
+            out.push(SubagentOverview {
                 call_id: call_id.clone(),
-                title,
+                title: subagent_title(name, input, task.as_ref()),
+                subagent_type: task
+                    .as_ref()
+                    .and_then(|t| t.subagent_type.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        input
+                            .get("subagent_type")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    }),
+                status,
                 task: task.clone(),
+                log: subagent.clone(),
             });
+        }
+        if filter == SubagentListFilter::History {
+            out.reverse();
         }
         out
     }
@@ -2861,6 +2974,124 @@ pub fn build_new_pane_choices(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Subagent 一覧テスト用: Agent 2 本（1 本は完了・1 本は稼働中）+ エラー 1 本 + 通常 tool 1 本。
+    fn subagent_fixture() -> ChatState {
+        let mut state = ChatState::new();
+        state.fold_event(&json!({"kind": "thought_chunk", "text": "go"}));
+        // 1) 完了する Agent
+        state.fold_event(&json!({
+            "kind": "tool_call", "id": "call-a", "name": "Agent",
+            "input": {"description": "Explore codebase"}
+        }));
+        state.fold_event(&json!({
+            "kind": "subagent_task", "parent_tool_use_id": "call-a",
+            "task_id": "t-a", "status": "running", "subagent_type": "Explore"
+        }));
+        state.fold_event(&json!({
+            "kind": "subagent_message", "parent_tool_use_id": "call-a",
+            "role": "text", "text": "found 2 files"
+        }));
+        state.fold_event(&json!({
+            "kind": "tool_call_update", "tool_use_id": "call-a",
+            "content": "done", "is_error": false
+        }));
+        // 2) 失敗する Task
+        state.fold_event(&json!({
+            "kind": "tool_call", "id": "call-b", "name": "Task",
+            "input": {"description": "Broken run"}
+        }));
+        state.fold_event(&json!({
+            "kind": "tool_call_update", "tool_use_id": "call-b",
+            "content": "boom", "is_error": true
+        }));
+        // 3) subagent ではない通常 tool（一覧に出ない）
+        state.fold_event(&json!({
+            "kind": "tool_call", "id": "call-read", "name": "Read",
+            "input": {"file_path": "/tmp/x"}
+        }));
+        state.fold_event(&json!({
+            "kind": "tool_call_update", "tool_use_id": "call-read",
+            "content": "ok", "is_error": false
+        }));
+        // 4) 稼働中の Agent
+        state.fold_event(&json!({
+            "kind": "tool_call", "id": "call-c", "name": "Agent",
+            "input": {"description": "Review diff"}
+        }));
+        state.fold_event(&json!({
+            "kind": "subagent_task", "parent_tool_use_id": "call-c",
+            "task_id": "t-c", "status": "running", "subagent_type": "moody-blues",
+            "tool_uses": 4
+        }));
+        state
+    }
+
+    #[test]
+    fn subagent_overviews_running_filter_lists_only_live_subagents() {
+        let state = subagent_fixture();
+        let running = state.subagent_overviews(SubagentListFilter::Running);
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].call_id, "call-c");
+        assert_eq!(running[0].title, "Review diff");
+        assert_eq!(running[0].status, SubagentRunStatus::Running);
+        assert_eq!(running[0].subagent_type.as_deref(), Some("moody-blues"));
+        // running_subagents() と件数が一致する（バッジ・チップと一覧の数が食い違わない）
+        assert_eq!(running.len(), state.running_subagents().len());
+    }
+
+    #[test]
+    fn subagent_overviews_history_lists_all_subagents_newest_first_with_status() {
+        let state = subagent_fixture();
+        let all = state.subagent_overviews(SubagentListFilter::History);
+        let ids: Vec<&str> = all.iter().map(|o| o.call_id.as_str()).collect();
+        // 通常 tool (Read) は除外、新しい順
+        assert_eq!(ids, vec!["call-c", "call-b", "call-a"]);
+        assert_eq!(all[0].status, SubagentRunStatus::Running);
+        assert_eq!(all[1].status, SubagentRunStatus::Error);
+        assert_eq!(all[2].status, SubagentRunStatus::Completed);
+        assert_eq!(all[2].log.len(), 1);
+        assert_eq!(all[2].log[0].text, "found 2 files");
+        assert_eq!(all[2].subagent_type.as_deref(), Some("Explore"));
+    }
+
+    #[test]
+    fn subagent_overviews_recognizes_unknown_tool_with_task_or_log_and_marks_interrupted_stopped() {
+        let mut state = ChatState::new();
+        state.fold_event(&json!({"kind": "thought_chunk", "text": "go"}));
+        state.fold_event(&json!({
+            "kind": "tool_call", "id": "call-x", "name": "spawn_worker",
+            "input": {"Role": "Worker"}
+        }));
+        state.fold_event(&json!({
+            "kind": "subagent_message", "parent_tool_use_id": "call-x",
+            "role": "text", "text": "hi"
+        }));
+        state.fold_event(&json!({
+            "kind": "tool_call", "id": "call-y", "name": "Agent",
+            "input": {"description": "Long run"}
+        }));
+        // turn 中断で開いている subagent は interrupted になる
+        state.close_open_subagents();
+        let all = state.subagent_overviews(SubagentListFilter::History);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].call_id, "call-y");
+        assert_eq!(all[0].status, SubagentRunStatus::Stopped);
+        assert_eq!(all[1].title, "Worker");
+        assert!(
+            state
+                .subagent_overviews(SubagentListFilter::Running)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn subagent_run_status_labels_are_compact() {
+        assert_eq!(SubagentRunStatus::Running.label(), "Running");
+        assert_eq!(SubagentRunStatus::Completed.label(), "Completed");
+        assert_eq!(SubagentRunStatus::Error.label(), "Error");
+        assert_eq!(SubagentRunStatus::Stopped.label(), "Stopped");
+    }
 
     #[test]
     fn base64_encode_matches_rfc4648_test_vectors() {
