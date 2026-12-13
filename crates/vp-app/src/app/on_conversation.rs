@@ -677,7 +677,7 @@ pub(super) fn session_set_title(
     let proxy = boot.proxy.clone();
     boot.rt_handle.spawn(async move {
         let payload = serde_json::json!({ "lane": &lane, "session": session, "title": &title });
-        // 成功時の正規化後の値は daemon の lane push（Diff::Update）が sidebar に届ける。
+        // 成功時の正規化後の値は、daemon が `Diff::Update` を契機に再配信する lane snapshot で届く。
         if let Err(e) = daemon_repo_request(&conn, &path, "session_set_title", payload).await {
             tracing::warn!("session_set_title 失敗 (lane={lane} session={session}): {e}");
             let _ = proxy.send_event(AppEvent::SessionSetTitleFailed {

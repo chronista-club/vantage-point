@@ -50,8 +50,8 @@ lane の名前枠（`lead` / slug が出ていた所）には、利用者が明�
 - 変更の入口は 3 つで、どれも daemon の `session_set_title` に流れる（session 省略時は focused）:
   CURRENT / Workspace ヘッダのタイトルのダブルクリック編集（Enter で確定・Escape で破棄、IME 変換中は無視）、
   chat の `/rename <名前>`（engine へは送らない。引数なし・`--clear` で解除）、`vp lane rename`
-- GUI は楽観更新し、失敗したら自分が書いた値のままのときだけ元に戻す。成功時の正規化後の値は lane の
-  push（`Diff::Update`）が届ける
+- GUI は楽観更新し、失敗したら自分が書いた値のままのときだけ元に戻す。成功時の正規化後の値は daemon が
+  `Diff::Update` を契機に再配信する lane snapshot（`build_lanes_snapshot` が registry から投影）で届く
 - now 行（2 行目）に Claude の `/rename` を出していた予備表示は、名前枠に移したので出さない
 
 ## CURRENT の lane 行
