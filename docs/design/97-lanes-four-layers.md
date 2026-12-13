@@ -59,8 +59,8 @@ now / 状態語 / agent・model / branch / Wire inbox / Local URLs / Pin / Resta
 |---|---|---|
 | PAUSED からの起床 | `resume_repo_and_focus` / `resume_repo_background` | 1.0 |
 | チャットのプロンプト送信 | `AppEvent::ConversationSubmit`（`app/mod.rs`） | 1.0 |
-| コンソール入力 | `AppEvent::TerminalWrite`（60 秒の窓でまとめる。alt-screen のホイールが送る矢印キーと画面クリアは見ているだけなので除く） | 0.5 |
-| needs_you の発生 | `handle_event_batch` の前後の差分（batch の前から知っていた lane だけ。起動直後に溜まっていた分は数えない） | 0.75 |
+| コンソール入力 | `AppEvent::TerminalWrite`（60 秒の窓でまとめる。alt-screen のホイールが送る矢印キーと画面クリアは見ているだけなので除く。キーボードの ↑↓ だけの入力も同じバイト列なので熱にならない（続く Enter で熱になる）。 | 0.5 |
+| needs_you の発生 | `handle_event_batch` の前後の差分（batch の前から知っていた lane だけ。lane と同じ batch で届いた needs_you は発生と数えない。wire 未読が lane より後の batch で届いた場合は発生と数える） | 0.75 |
 
 `currents_order` は従来どおり daemon の並びの写し（[design 24](24-vp-spine.md): 並びの正本は daemon）。
 PAUSED・`⌘K`・MIDI の順もこれに揃う。
@@ -88,7 +88,8 @@ Repo のどれかの lane が working か、稼働中の Subagent が 1 件以�
 淡い彗星（既存の 8 層の `paint_single_sweep`、線幅 1.4px、濃さは `sweep_opacity × 0.75`）が落ちる。
 
 - 落ち方は `lunar_gravity_drop(u) = 0.12 u + 0.88 u²`（月の低重力: 上端でふわっと滞空し、下へじわじわ加速）
-- 間合いは creo-rhythm の拍（82.7 BPM、1 拍 ≈ 0.7255 秒）で 8 拍落ちて 4 拍休む。位相は `AMBIENT_EPOCH` の共有クロック
+- 間合いは creo-rhythm の拍（82.7 BPM、1 拍 ≈ 0.7255 秒）で 8 拍落ちて 4 拍休む。位相は `AMBIENT_EPOCH` の共有クロック。
+  ツリーのスイープと同じく Live Editor の `ambient_sweep_speed`（既定 1.0）で伸び縮みするので、拍ぴったりなのは既定値のとき
 - reduced motion では描かない
 - 実装は `ambient_path.rs` の `render_lunar_drop_edge` / `LUNAR_DROP_SWEEP`。席替えの 363ms も同じ `RHYTHM_BPM` の半拍
 
