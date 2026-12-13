@@ -16,7 +16,8 @@ use creo_ui_gpui::{
 };
 use gpui::{AnyElement, IntoElement, ParentElement, SharedString, Styled, div};
 
-/// ヘッダーのバッジの一辺（px）。横に並ぶ `CreoPill`（S）と高さを揃える。
+/// ヘッダーのバッジの一辺（px）。横の `CreoPill`（S、ソースからの計算で約 25px）より小さく、
+/// 縦位置はヘッダー行の `items_center` で中央に揃える。
 pub const USER_CHAT_BADGE_PX: f32 = 20.0;
 /// バッジ内のアイコンの一辺（px）。
 const USER_CHAT_BADGE_ICON_PX: f32 = 12.0;
