@@ -81,17 +81,20 @@ PROCESSINGS の lane 行で別の lane へ切り替えても引き出しは自�
 - パイロット球: 非選択でも needs_you か wire 未読がある lane は、PresenceDot と `you` / `W{n}` だけ明度 1.0
 - CURRENT のツリーカードの左端に常時引いていた `brand_primary` のバーは外した（Repo 全体が点灯して見えないように）
 
-## CURRENT カード左縁の「月面スロードロップ」（mako 追補 B、2026-12-13）
+## CURRENT カード上縁の右→左彗星と Center との対称脈動（mako 追補 B、2026-12-13）
 
-常時の縦バーを外した左縁は、待機中は何も描かない（`request_animation_frame` もしない）。CURRENT の
-Repo のどれかの lane が working か、稼働中の Subagent が 1 件以上あるときだけ、上端から下端へ 1 本の
-淡い彗星（既存の 8 層の `paint_single_sweep`、線幅 1.4px、濃さは `sweep_opacity × 0.75`）が落ちる。
+常時の縦バーを外した CURRENT カードは、待機中は何も描かない（`request_animation_frame` もしない）。CURRENT の
+Repo のどれかの lane が working か、稼働中の Subagent が 1 件以上あるときだけ、上縁を右端から左端へ 1 本の
+淡い彗星（既存の 8 層の `paint_single_sweep`、線幅 1.4px、尾は右側）が走る。
 
-- 落ち方は `lunar_gravity_drop(u) = 0.12 u + 0.88 u²`（月の低重力: 上端でふわっと滞空し、下へじわじわ加速）
-- 間合いは creo-rhythm の拍（82.7 BPM、1 拍 ≈ 0.7255 秒）で 8 拍落ちて 4 拍休む。位相は `AMBIENT_EPOCH` の共有クロック。
-  ツリーのスイープと同じく Live Editor の `ambient_sweep_speed`（既定 1.0）で伸び縮みするので、拍ぴったりなのは既定値のとき
+- Center の Composer 上縁（左→右、`render_sweep_band`）と CURRENT 上縁（右→左、`render_current_top_comet`）は、
+  どちらも同じ `BAND_SWEEP`・共有クロック `AMBIENT_EPOCH`・位相 0 で動く。Lside 右端と Center 左端の境目から、
+  同じ瞬間に左右へ光が広がる
+- 間合いは creo-rhythm（82.7 BPM、1 拍 ≈ 0.7255 秒）の 8 拍走行（≈ 5.804 秒）＋ 4 拍休止（≈ 2.902 秒）
+- 進み方は粘性減速 `viscous_drag`（初速が速く、終端へ向かって減速）
+- 濃さは Live Editor の `ambient.sweep.*` ノブが Center と同じ感度で効く。拍ぴったりなのは `ambient_sweep_speed` が既定 1.0 のとき
 - reduced motion では描かない
-- 実装は `ambient_path.rs` の `render_lunar_drop_edge` / `LUNAR_DROP_SWEEP`。席替えの 363ms も同じ `RHYTHM_BPM` の半拍
+- 席替えの 363ms も同じ `RHYTHM_BPM` の半拍
 
 ## 検証
 

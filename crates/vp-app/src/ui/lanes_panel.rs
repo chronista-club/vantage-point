@@ -4086,8 +4086,8 @@ struct FocusCardRenderOpts<'a> {
     reduced_motion: bool,
 }
 
-/// `CURRENT` カード左縁の縦スイープの幅。
-const LUNAR_EDGE_W_PX: f32 = 3.0;
+/// `CURRENT` カード上縁の横スイープの高さ。
+const CURRENT_TOP_COMET_H_PX: f32 = 3.0;
 
 /// `CURRENT` の Repo のどれかの lane が working か、稼働中の Subagent が 1 件以上あるか（calculation）。
 fn current_is_busy(
@@ -4460,16 +4460,17 @@ fn render_focus_repo_card(
         .items_stretch()
         // 左端に常時のバーは引かない（Repo 全体が点灯して見えないよう、光るのは選択中の 1 lane のみ）
         .child(content_col)
-        // 稼働中だけ、左縁を上から下へ月面スロードロップの彗星が落ちる（待機中は何も描かない）
+        // 稼働中だけ、上縁を右端から左端へ彗星が走る（待機中は何も描かない）。Center Composer 上縁の
+        // 左→右と同じ拍・位相で、境目から左右へ広がる
         .child(
             div()
                 .absolute()
-                .left_0()
                 .top_0()
-                .bottom_0()
-                .w(logical_px(LUNAR_EDGE_W_PX))
-                .child(super::ambient_path::render_lunar_drop_edge(
-                    LUNAR_EDGE_W_PX,
+                .left_0()
+                .right_0()
+                .h(logical_px(CURRENT_TOP_COMET_H_PX))
+                .child(super::ambient_path::render_current_top_comet(
+                    CURRENT_TOP_COMET_H_PX,
                     to_rgba(theme.brand_primary),
                     current_is_busy(focus, &shell.ui.chat_models),
                     tuning,
