@@ -876,10 +876,17 @@ impl ChatUiState {
         });
     }
 
-    /// 選択行を `dir` だけ動かす（端で巻く。`len` は画面に出ている件数）。
-    pub fn slash_move(&mut self, lane: &str, session_key: u32, dir: isize, len: usize) {
+    /// 選択行を `from`（画面上の選択行）から `dir` だけ動かす（端で巻く。`len` は画面に出ている件数）。
+    pub fn slash_move(
+        &mut self,
+        lane: &str,
+        session_key: u32,
+        from: usize,
+        dir: isize,
+        len: usize,
+    ) {
         self.update_slash_pane(lane, session_key, |st| {
-            st.selected = move_selection(st.selected, dir, len);
+            st.selected = move_selection(from, dir, len);
         });
     }
 
@@ -4364,7 +4371,9 @@ fn render_composer(
             }
             if let Some(popup) = shell.slash_popup(&lane_up, session_key, cx) {
                 let len = popup.visible().len();
-                shell.chat_ui.slash_move(&lane_up, session_key, -1, len);
+                shell
+                    .chat_ui
+                    .slash_move(&lane_up, session_key, popup.selected, -1, len);
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -4375,7 +4384,9 @@ fn render_composer(
             }
             if let Some(popup) = shell.slash_popup(&lane_down, session_key, cx) {
                 let len = popup.visible().len();
-                shell.chat_ui.slash_move(&lane_down, session_key, 1, len);
+                shell
+                    .chat_ui
+                    .slash_move(&lane_down, session_key, popup.selected, 1, len);
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -4552,10 +4563,8 @@ impl VpShell {
             .get(lane)
             .and_then(|sessions| sessions.get(&session));
         let agent = self.session_display_agent(lane, session);
-        let fallback = chat
-            .is_some_and(|c| c.slash_commands.is_empty())
-            .then(|| self.slash_fallback_snapshot(lane, session, &agent))
-            .flatten();
+        // live が空なら候補そのもの、live があれば説明の補助として使う（候補は増やさない）。
+        let fallback = self.slash_fallback_snapshot(lane, session, &agent);
         compute_slash_popup(
             &text,
             chat,
@@ -6202,6 +6211,17 @@ mod tests {
         assert!(st.slash_panes.contains_key(&("lane-b".to_string(), 2)));
         assert!(st.slash_fallback.contains_key(&("lane-a".to_string(), 1)));
         assert!(!st.slash_fallback.contains_key(&("lane-a".to_string(), 2)));
+    }
+
+    #[test]
+    fn slash_move_starts_from_the_on_screen_selection() {
+        let mut st = ChatUiState::default();
+        // 候補が減って保存値（15）が画面外に残っていても、画面上の選択行（11）から動く。
+        st.update_slash_pane("lane-a", 1, |p| p.selected = 15);
+        st.slash_move("lane-a", 1, 11, 1, 12);
+        assert_eq!(st.slash_pane("lane-a", 1).selected, 0);
+        st.slash_move("lane-a", 1, 0, -1, 12);
+        assert_eq!(st.slash_pane("lane-a", 1).selected, 11);
     }
 
     #[test]

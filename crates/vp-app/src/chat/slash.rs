@@ -68,11 +68,10 @@ pub fn resolve_slash_candidates(
         if norm.is_empty() || !seen.insert(norm.to_ascii_lowercase()) {
             continue;
         }
-        let doc = live_command_docs
-            .get(raw)
-            .or_else(|| live_command_docs.get(norm))
-            .or_else(|| live_command_docs.get(&format!("/{norm}")))
-            .and_then(|d| one_line(d))
+        // raw → norm → `/norm` の順に、空でない説明を探す（空の値で探索を止めない）。
+        let doc = [raw.as_str(), norm, &format!("/{norm}")]
+            .into_iter()
+            .find_map(|k| live_command_docs.get(k).and_then(|d| one_line(d)))
             .or_else(|| {
                 fallback?
                     .skills
@@ -159,6 +158,14 @@ pub fn apply_completion(name: &str) -> String {
     format!("/{} ", normalize_name(name))
 }
 
+/// live の候補が（正規化後に）1 件以上あるか。フォールバックの要否は必ずこれで判定する。
+#[must_use]
+pub fn has_live_slash_commands(live_slash_commands: &[String]) -> bool {
+    live_slash_commands
+        .iter()
+        .any(|c| !normalize_name(c).is_empty())
+}
+
 /// 画面に出す件数。
 #[must_use]
 pub fn visible_len(hits_len: usize) -> usize {
@@ -234,10 +241,7 @@ pub fn needs_fallback_scan(
     if !query_open || agent.is_empty() || agent == "shell" {
         return false;
     }
-    if live_slash_commands
-        .iter()
-        .any(|c| !normalize_name(c).is_empty())
-    {
+    if has_live_slash_commands(live_slash_commands) {
         return false;
     }
     cache.is_none_or(|c| c.agent() != agent)
@@ -461,6 +465,26 @@ mod tests {
         assert_eq!(got[0].description.as_deref(), Some("A doc"));
         assert_eq!(got[1].description.as_deref(), Some("B doc"));
         assert_eq!(got[2].description.as_deref(), Some("C doc"));
+    }
+
+    #[test]
+    fn resolve_live_blank_raw_doc_falls_through_to_other_keys() {
+        let live = vec!["/a".to_string()];
+        let mut docs = HashMap::new();
+        docs.insert("/a".to_string(), "  ".to_string());
+        docs.insert("a".to_string(), "A doc".to_string());
+        let got = resolve_slash_candidates(&live, &docs, None);
+        assert_eq!(got[0].description.as_deref(), Some("A doc"));
+    }
+
+    #[test]
+    fn has_live_ignores_blank_entries() {
+        assert!(!has_live_slash_commands(&[]));
+        assert!(!has_live_slash_commands(&[
+            "/".to_string(),
+            "  ".to_string()
+        ]));
+        assert!(has_live_slash_commands(&["/compact".to_string()]));
     }
 
     #[test]
