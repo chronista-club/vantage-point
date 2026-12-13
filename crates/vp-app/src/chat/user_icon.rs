@@ -1,8 +1,10 @@
-//! Chat のユーザー発言ヘッダーに出す「自分」アイコン（`vp-app.toml` の `user_chat_icon`）。
+//! Chat のユーザー発言ヘッダーに出す「自分」アイコン（`vp-app.toml` の `user_chat_icon`）と、
+//! Agent 発言ヘッダーに出す Engine バッジ（session の agent に連動、設定なし）。
 //!
 //! - data: [`UserChatIcon`] プリセット 8 種と slug / ラベル、埋め込み SVG。
 //! - calculations: [`UserChatIcon::from_setting`]（未知・未設定は `User` に倒す）。
-//! - 描画: [`user_chat_icon`]（`CreoIcon` を組む）と [`render_user_chat_badge`]（ヘッダーのバッジ）。状態は持たない。
+//! - 描画: [`user_chat_icon`]（`CreoIcon` を組む）と [`render_user_chat_badge`]（ヘッダーのバッジ）、
+//!   [`render_agent_chat_badge`]（Engine アイコンは `ui::lanes_panel` の lane 行と共有）。状態は持たない。
 //!
 //! creo-ui の組み込みに無い 5 種（User / UserCircle / Headphones / Cat / Coffee）は
 //! Phosphor Icons Regular（256×256、`@iconify-json/ph` 1.2.2）のパスをそのまま埋め込む。
@@ -19,7 +21,7 @@ use gpui::{AnyElement, IntoElement, ParentElement, SharedString, Styled, div};
 /// ヘッダーのバッジの一辺（px）。横の `CreoPill`（S、ソースからの計算で約 25px）より小さく、
 /// 縦位置はヘッダー行の `items_center` で中央に揃える。
 pub const USER_CHAT_BADGE_PX: f32 = 20.0;
-/// バッジ内のアイコンの一辺（px）。
+/// バッジ内のアイコンの一辺（px）。Agent バッジも同じ寸法を使う。
 const USER_CHAT_BADGE_ICON_PX: f32 = 12.0;
 
 /// Phosphor `user`（Regular）
@@ -170,6 +172,45 @@ pub fn render_user_chat_badge(
         .into_any_element()
 }
 
+/// Agent バッジの element id。発言ごとに一意にし、同じ発言位置の User バッジ・`creo-icon:` 既定 id とも重ねない。
+#[must_use]
+pub fn agent_chat_badge_id(lane: &str, session_key: u32, item_id: u64) -> SharedString {
+    SharedString::from(format!("agent-chat-badge:{lane}:{session_key}:{item_id}"))
+}
+
+/// Agent 発言ヘッダーの Engine バッジ（User バッジと同寸の小丸にアイコン 1 つ、文字なし）。
+///
+/// User のブランド色と取り違えないよう、ニュートラルな面（`surface_bg_emphasis`）に 1px の枠線を引き、
+/// `SurfaceElevation::Card` の上でも輪郭が沈まないようにする。agent 未設定・未知は `Robot`。
+#[must_use]
+pub(crate) fn render_agent_chat_badge(
+    agent: &str,
+    id: SharedString,
+    theme: &CreoTheme,
+) -> AnyElement {
+    use crate::ui::lanes_panel::{agent_display_label, resolve_agent_icon_or_robot};
+
+    div()
+        .flex_shrink_0()
+        .size(logical_px(USER_CHAT_BADGE_PX))
+        .rounded_full()
+        .bg(to_rgba(theme.surface_bg_emphasis))
+        .border_1()
+        .border_color(to_rgba(theme.surface_border))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            resolve_agent_icon_or_robot(agent)
+                .into_creo_icon()
+                .size(CreoIconSize::Custom(logical_px(USER_CHAT_BADGE_ICON_PX)))
+                .color(to_rgba(theme.text_secondary))
+                .aria_label(agent_display_label(agent))
+                .id(id),
+        )
+        .into_any_element()
+}
+
 /// プリセットを `CreoIcon` にする（大きさ・色は呼び出し側で付ける）。
 #[must_use]
 pub fn user_chat_icon(icon: UserChatIcon) -> CreoIcon {
@@ -258,6 +299,19 @@ mod tests {
         assert_ne!(a, user_chat_badge_id("lead", 1, 1));
         assert_ne!(a, user_chat_badge_id("other", 0, 1));
         // CreoIcon の既定 id（creo-icon:{label}）とは重ならない
+        assert!(!a.starts_with("creo-icon:"));
+    }
+
+    #[test]
+    fn agent_badge_ids_are_unique_per_message_and_do_not_collide() {
+        let a = agent_chat_badge_id("lead", 0, 1);
+        assert_eq!(a.as_ref(), "agent-chat-badge:lead:0:1");
+        assert_ne!(a, agent_chat_badge_id("lead", 0, 2));
+        assert_ne!(a, agent_chat_badge_id("lead", 1, 1));
+        assert_ne!(a, agent_chat_badge_id("other", 0, 1));
+        // 同じ発言位置の User バッジとも、CreoIcon の既定 id とも重ならない
+        assert_ne!(a, user_chat_badge_id("lead", 0, 1));
+        assert!(!a.starts_with("user-chat-badge:"));
         assert!(!a.starts_with("creo-icon:"));
     }
 

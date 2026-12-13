@@ -58,6 +58,7 @@ const ENGINE_LABELS: &[(&str, &str)] = &[
     ("grok", "Grok"),
     ("opencode", "OpenCode"),
     ("muse", "Muse"),
+    ("vpcode", "VPCode"),
     ("shell", "Shell"),
 ];
 
@@ -66,11 +67,16 @@ pub(crate) const QUICK_SHORTCUT_LABEL: &str = "⌘D";
 #[cfg(not(target_os = "macos"))]
 pub(crate) const QUICK_SHORTCUT_LABEL: &str = "Ctrl+Shift+D";
 
-pub(crate) fn engine_display_label(engine: &str) -> &str {
+/// 既知の engine id（完全一致）の表示名。未知は `None`。Engine 表示名の正本はこの表だけにする。
+pub(crate) fn known_engine_label(engine: &str) -> Option<&'static str> {
     ENGINE_LABELS
         .iter()
         .find(|(id, _)| *id == engine)
-        .map_or(engine, |(_, label)| *label)
+        .map(|(_, label)| *label)
+}
+
+pub(crate) fn engine_display_label(engine: &str) -> &str {
+    known_engine_label(engine).unwrap_or(engine)
 }
 
 fn mode_display_label(mode: &str) -> &str {
