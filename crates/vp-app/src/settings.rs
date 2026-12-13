@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use gpui::SharedString;
 use serde::{Deserialize, Serialize};
 
+use crate::chat::user_icon::UserChatIcon;
+
 const SETTINGS_FILE: &str = "vp-app.toml";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -20,6 +22,10 @@ pub struct Settings {
     /// Whether inline keyboard shortcut badges/hints (e.g. titlebar `⌘K`) are shown in the UI (`None` = true).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub show_shortcut_hints: Option<bool>,
+    /// Chat のユーザー発言ヘッダーに出すアイコンの slug（`None` / 未知 = `user`）。
+    /// 解決は [`Settings::user_chat_icon`] を通す。
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub user_chat_icon: Option<String>,
 }
 
 /// Normalize an optional font family name.
@@ -106,6 +112,12 @@ impl Settings {
         self.show_shortcut_hints.unwrap_or(true)
     }
 
+    /// 設定からユーザーアイコンを解決する（未設定・未知の slug は `User`）。
+    #[must_use]
+    pub fn user_chat_icon(&self) -> UserChatIcon {
+        UserChatIcon::from_setting(self.user_chat_icon.as_deref())
+    }
+
     pub fn path() -> Option<PathBuf> {
         Some(vp_paths::vp_config_dir().join(SETTINGS_FILE))
     }
@@ -178,6 +190,31 @@ mod tests {
         assert!(!serialized.contains("ui_font_family"));
         assert!(!serialized.contains("mono_font_family"));
         assert!(!serialized.contains("show_shortcut_hints"));
+        assert!(!serialized.contains("user_chat_icon"));
+        assert_eq!(s.user_chat_icon(), UserChatIcon::User);
+    }
+
+    #[test]
+    fn user_chat_icon_round_trips_through_toml_and_falls_back_when_unknown() {
+        let s = Settings {
+            user_chat_icon: Some(UserChatIcon::Cat.slug().to_string()),
+            ..Default::default()
+        };
+        let toml = toml::to_string(&s).unwrap();
+        assert!(toml.contains("user_chat_icon = \"cat\""));
+        let parsed: Settings = toml::from_str(&toml).unwrap();
+        assert_eq!(parsed.user_chat_icon.as_deref(), Some("cat"));
+        assert_eq!(parsed.user_chat_icon(), UserChatIcon::Cat);
+
+        // 手編集などで未知の slug が入っていても読み込みは成功し、表示は User に倒れる
+        let unknown: Settings = toml::from_str("user_chat_icon = \"dragon\"\n").unwrap();
+        assert_eq!(unknown.user_chat_icon.as_deref(), Some("dragon"));
+        assert_eq!(unknown.user_chat_icon(), UserChatIcon::User);
+
+        // 古い vp-app.toml（フィールド無し）も User
+        let legacy: Settings = toml::from_str("developer_mode = true\n").unwrap();
+        assert_eq!(legacy.user_chat_icon, None);
+        assert_eq!(legacy.user_chat_icon(), UserChatIcon::User);
     }
 
     #[test]
@@ -188,6 +225,7 @@ mod tests {
             ui_font_family: Some("Gen Interface JP".to_string()),
             mono_font_family: Some("UDEV Gothic NF".to_string()),
             show_shortcut_hints: Some(false),
+            user_chat_icon: Some("headphones".to_string()),
         };
         let toml = toml::to_string(&s).unwrap();
         let parsed: Settings = toml::from_str(&toml).unwrap();
@@ -200,6 +238,7 @@ mod tests {
         assert_eq!(parsed.mono_font_family.as_deref(), Some("UDEV Gothic NF"));
         assert_eq!(parsed.show_shortcut_hints, Some(false));
         assert!(!parsed.show_shortcut_hints_enabled());
+        assert_eq!(parsed.user_chat_icon.as_deref(), Some("headphones"));
 
         let explicit_on = Settings {
             show_shortcut_hints: Some(true),

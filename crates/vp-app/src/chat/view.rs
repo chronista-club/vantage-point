@@ -1550,11 +1550,11 @@ fn render_single_item(
                 .flex()
                 .items_center()
                 .gap(logical_px(tokens::SPACING_XS))
-                .child(
-                    CreoPill::new("You")
-                        .variant(CreoPillVariant::Brand)
-                        .size(CreoPillSize::S),
-                );
+                .child(super::user_icon::render_user_chat_badge(
+                    shell.ui.settings.user_chat_icon(),
+                    super::user_icon::user_chat_badge_id(lane, session_key, *id),
+                    &theme,
+                ));
             if *image_count > 0 {
                 header = header.child(
                     CreoPill::new(SharedString::from(format!("画像 {image_count} 枚")))

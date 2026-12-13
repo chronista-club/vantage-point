@@ -1,15 +1,16 @@
 //! Settings sidebar panel (tabbed into 3 categories, default: `表示`):
 //! - `表示` (`SettingsTab::Display`):
 //!   1. UI 表示 (Shortcut hints ON/OFF)
-//!   2. Theme (Creo Design System 8 themes)
-//!   3. Typography (UI & Monospace system font pickers with OS default fallback)
+//!   2. Chat ユーザーアイコン (8 presets, `vp-app.toml` の `user_chat_icon`)
+//!   3. Theme (Creo Design System 8 themes)
+//!   4. Typography (UI & Monospace system font pickers with OS default fallback)
 //! - `動作` (`SettingsTab::Workspace`):
-//!   4. Default Repo Folder (`settings:pick_repo_root`)
-//!   5. Default Lane Agent & Model (`settings:save`)
-//!   6. `+` Menu & `⌘D` Shortcut Matrix (`new_pane_order`, `new_pane_hidden`, `quick_pane`)
+//!   5. Default Repo Folder (`settings:pick_repo_root`)
+//!   6. Default Lane Agent & Model (`settings:save`)
+//!   7. `+` Menu & `⌘D` Shortcut Matrix (`new_pane_order`, `new_pane_hidden`, `quick_pane`)
 //! - `システム` (`SettingsTab::System`):
-//!   7. Creo ID & Hub Auth (`auth:login`, `auth:logout`, `auth:cancel`)
-//!   8. Runtime & Maintenance (Idle Timeout, Log Level, Developer Mode, App Update, Daemon Restart)
+//!   8. Creo ID & Hub Auth (`auth:login`, `auth:logout`, `auth:cancel`)
+//!   9. Runtime & Maintenance (Idle Timeout, Log Level, Developer Mode, App Update, Daemon Restart)
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -30,6 +31,7 @@ use gpui::{
 use super::VpShell;
 use super::world_panel::auth_action_ipc;
 use crate::app::on_sidebar::{confirmed_daemon_seq, settings_snapshot};
+use crate::chat::user_icon::{UserChatIcon, user_chat_icon};
 use crate::pane::PaneSlot;
 
 const SELECTABLE_AGENTS: &[(&str, &str)] = &[
@@ -421,6 +423,7 @@ pub(crate) enum SettingsTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum SettingsSection {
     ShortcutHints,
+    UserChatIcon,
     Theme,
     Typography,
     DefaultRepoFolder,
@@ -469,6 +472,7 @@ impl SettingsTab {
         match self {
             Self::Display => &[
                 SettingsSection::ShortcutHints,
+                SettingsSection::UserChatIcon,
                 SettingsSection::Theme,
                 SettingsSection::Typography,
             ],
@@ -732,6 +736,7 @@ pub(crate) fn render_settings_panel(
         .iter()
         .map(|section| match section {
             SettingsSection::ShortcutHints => render_shortcut_hints_card(shell, &theme, cx),
+            SettingsSection::UserChatIcon => render_user_chat_icon_card(shell, &theme, cx),
             SettingsSection::Theme => render_theme_card(&theme, active_theme_id),
             SettingsSection::Typography => render_typography_card(shell, &theme, cx),
             SettingsSection::DefaultRepoFolder => {
@@ -917,6 +922,88 @@ fn render_shortcut_hints_card(
                         .text_size(logical_px(10.0))
                         .text_color(to_rgba(theme.text_tertiary))
                         .child(SharedString::from(desc)),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Chat ユーザーアイコン選択タイルの一辺（px）。
+const USER_CHAT_ICON_TILE_PX: f32 = 32.0;
+
+fn render_user_chat_icon_card(
+    shell: &VpShell,
+    theme: &creo_ui_gpui::CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let current = shell.ui.settings.user_chat_icon();
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let mut buttons = div().flex().flex_wrap().gap(logical_px(tokens::SPACING_XS));
+    for icon in UserChatIcon::ALL {
+        let selected = icon == current;
+        // 選択中は Chat ヘッダーのバッジと同じブランド色トーンにして、見たままを選べるようにする
+        let (bg, border, fg) = if selected {
+            (
+                to_rgba(theme.brand_primary_subtle),
+                to_rgba(theme.brand_primary),
+                readable_brand_text(theme, theme.brand_primary_subtle),
+            )
+        } else {
+            (
+                to_rgba(theme.surface_bg_subtle),
+                to_rgba(theme.surface_border),
+                to_rgba(theme.text_secondary),
+            )
+        };
+        let mut tile = div()
+            .id(SharedString::from(format!(
+                "settings-user-chat-icon-{}",
+                icon.slug()
+            )))
+            .role(Role::Button)
+            .aria_label(SharedString::from(icon.label()))
+            .aria_toggled(if selected {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+            .cursor_pointer()
+            .size(logical_px(USER_CHAT_ICON_TILE_PX))
+            .rounded(logical_px(tokens::RADIUS_S))
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                shell.set_user_chat_icon(icon, cx);
+            }))
+            .child(
+                user_chat_icon(icon)
+                    .size(CreoIconSize::Custom(logical_px(16.0)))
+                    .color(fg),
+            );
+        if !selected {
+            tile = tile.hover(move |s| s.bg(hover_bg));
+        }
+        buttons = buttons.child(tile);
+    }
+    section_card(theme, "Chat ユーザーアイコン")
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(buttons)
+                .child(
+                    div()
+                        .text_size(logical_px(10.0))
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .child(SharedString::from(format!(
+                            "Chat の自分の発言に出すアイコン（{}）",
+                            current.label()
+                        ))),
                 ),
         )
         .into_any_element()
@@ -2872,6 +2959,7 @@ mod tests {
             SettingsTab::Display.sections(),
             &[
                 SettingsSection::ShortcutHints,
+                SettingsSection::UserChatIcon,
                 SettingsSection::Theme,
                 SettingsSection::Typography,
             ]
@@ -2901,7 +2989,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 8);
+        assert_eq!(seen.len(), 9);
     }
 
     #[test]

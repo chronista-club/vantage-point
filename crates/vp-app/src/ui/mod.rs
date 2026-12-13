@@ -1184,6 +1184,23 @@ impl VpShell {
         cx.notify();
     }
 
+    /// Chat のユーザーアイコンを切り替えて `vp-app.toml` に保存する。
+    pub(crate) fn set_user_chat_icon(
+        &mut self,
+        icon: crate::chat::user_icon::UserChatIcon,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ui.settings.user_chat_icon.as_deref() == Some(icon.slug()) {
+            return;
+        }
+        self.ui.settings.user_chat_icon = Some(icon.slug().to_string());
+        if let Err(err) = self.ui.settings.save() {
+            tracing::warn!(error = %err, "failed to save user_chat_icon to vp-app.toml");
+            self.ui.last_error = Some(format!("表示設定の保存に失敗しました: {err}"));
+        }
+        cx.notify();
+    }
+
     pub(crate) fn ensure_terminal_view(
         &mut self,
         lane: &str,
