@@ -976,7 +976,7 @@ pub(crate) fn render_chat_view(
     }
     let chat_input = shell.chat_input_for(lane, session_key, cx);
 
-    // 1. 軽量 Status Header（状態 + `$cost` + now line ｜ Compass Lead）
+    // 1. 軽量 Status Header（状態 + `$cost` + now line ｜ Lead の印）
     let status_header = render_status_header(shell, lane, session_key, &chat, is_attached, cwd, cx);
 
     // 2. Notices Banner
@@ -1139,7 +1139,7 @@ fn render_jump_to_bottom_bar(
         .into_any_element()
 }
 
-/// 軽量 1 行の Status Header: `[待機中 / 考え中…]` + `$cost` + now line ｜ 右端 `Compass Lead` / `Compass Lead に昇格`。
+/// 軽量 1 行の Status Header: `[待機中 / 考え中…]` + `$cost` + now line ｜ 右端 `Lead` の印 / `Lead に昇格` チップ（どちらも地側の `Compass` アイコン付き）。
 /// Model / Permission / Context と engine 設定は Composer 直上の Engine Control Strip が持つ。
 fn render_status_header(
     shell: &VpShell,
