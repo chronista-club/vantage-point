@@ -5,7 +5,8 @@
 # Keychain（Data Protection Keychain）は PC 再起動直後・画面ロック中・LaunchAgent 経由では閉じていて、
 # `--keychain-profile` が通らないことがある。そのとき App Store Connect API Key（`asc` CLI の既定鍵）へ
 # 落とす。lnx の `scripts/build-mac-dist.sh` の `resolve_notary_auth` と解決順は同じ。違いは、jq を使わず
-# JSON.parse で読むこと、env 名を VP_NOTARY_PROFILE にしたこと、`vp-notary` を先頭に足したこと。
+# JSON.parse で読むこと、env 名を VP_NOTARY_PROFILE にしたこと、`vp-notary` を先頭に足したこと、
+# ASC_KEY_PATH も実在ファイルかを確かめること。
 #
 # 設計方針: data / calculations / actions を分離。外界（コマンド実行・env・home・PATH）は全て引数で
 # 注入できるので、テストは実機の xcrun / asc / ~/.appstoreconnect に触れない。
@@ -45,7 +46,9 @@ module VP
     creds = data.is_a?(Hash) ? data["credentials"] : nil
     return nil unless creds.is_a?(Array)
 
-    creds.find { |c| c.is_a?(Hash) && c["isDefault"] == true && !c["keyId"].to_s.empty? }&.fetch("keyId")
+    # keyId は String だけ受け付ける（数値・配列などが来ても後段の empty? や argv で落とさない）。
+    creds.find { |c| c.is_a?(Hash) && c["isDefault"] == true && c["keyId"].is_a?(String) && !c["keyId"].empty? }
+         &.fetch("keyId")
   rescue JSON::ParserError
     nil
   end

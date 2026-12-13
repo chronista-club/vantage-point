@@ -120,6 +120,14 @@ class NotaryAuthTest < Minitest::Test
     end
   end
 
+  def test_asc_cli_non_string_key_id_is_ignored
+    [123, true, ["a"], { "x" => 1 }].each do |bad|
+      status = JSON.generate("credentials" => [{ "keyId" => bad, "isDefault" => true }])
+      responses = { ["asc", "auth", "status", "--output", "json"] => [true, status] }
+      assert_nil resolve(responses: responses, has_command: ->(n) { n == "asc" }), bad.inspect
+    end
+  end
+
   def test_env_key_id_skips_asc_cli
     resolve(env: { "ASC_KEY_ID" => "X" }, has_command: ->(n) { n == "asc" })
     refute(@calls.any? { |c| c.first == "asc" })
