@@ -595,7 +595,8 @@ pub struct ChatUiState {
     pub expanded_thinking: HashSet<(String, u32, u64)>,
     pub expanded_tools: HashSet<(String, u32, u64)>,
     pub expanded_activity_groups: HashSet<(String, u32, u64)>,
-    pub plan_expanded: bool,
+    /// Plan を畳んでいる Chat ペイン（既定は開いている）。ペインごとに持ち、並列表示で連動させない。
+    pub plan_collapsed: HashSet<ChatPaneKey>,
     /// Engine Control Strip で選択肢を開いているチップ（`(lane, session, chip_id)`）。
     pub engine_strip_open: Option<(String, u32, String)>,
     pub prompt_selections: HashMap<String, HashMap<String, Vec<String>>>,
@@ -626,7 +627,7 @@ impl Default for ChatUiState {
             expanded_thinking: HashSet::new(),
             expanded_tools: HashSet::new(),
             expanded_activity_groups: HashSet::new(),
-            plan_expanded: true,
+            plan_collapsed: HashSet::new(),
             engine_strip_open: None,
             prompt_selections: HashMap::new(),
             prompt_other_inputs: HashMap::new(),
@@ -812,6 +813,7 @@ impl ChatUiState {
         self.expanded_tools.retain(|(l, s, _)| keep(l, *s));
         self.expanded_activity_groups
             .retain(|(l, s, _)| keep(l, *s));
+        self.plan_collapsed.retain(|(l, s)| keep(l, *s));
     }
 
     pub fn set_attachment_error(&mut self, lane: &str, session_key: u32, error: Option<String>) {
@@ -890,7 +892,7 @@ pub(crate) fn render_chat_view(
     let notices_el = render_notices(lane, session_key, &chat, cx);
 
     // 3. PlanWidget
-    let plan_el = render_plan_widget(shell, &chat, cx);
+    let plan_el = render_plan_widget(shell, lane, session_key, &chat, cx);
 
     // 4. Conversation Timeline (`CreoScrollList`)
     let timeline_elements = render_timeline_items(shell, lane, session_key, &chat, cx);
@@ -1244,6 +1246,8 @@ fn render_notices(
 
 fn render_plan_widget(
     shell: &VpShell,
+    lane: &str,
+    session_key: u32,
     chat: &ChatState,
     cx: &mut Context<VpShell>,
 ) -> Option<AnyElement> {
@@ -1257,7 +1261,8 @@ fn render_plan_widget(
         .filter(|e| e.status == "completed" || e.status == "done")
         .count();
     let total = chat.plan.len();
-    let expanded = shell.chat_ui.plan_expanded;
+    let plan_key = (lane.to_string(), session_key);
+    let expanded = !shell.chat_ui.plan_collapsed.contains(&plan_key);
 
     let mut card = div()
         .w_full()
@@ -1276,8 +1281,10 @@ fn render_plan_widget(
                 .flex()
                 .items_center()
                 .justify_between()
-                .on_click(cx.listener(|shell, _ev, _win, cx| {
-                    shell.chat_ui.plan_expanded = !shell.chat_ui.plan_expanded;
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    if !shell.chat_ui.plan_collapsed.remove(&plan_key) {
+                        shell.chat_ui.plan_collapsed.insert(plan_key.clone());
+                    }
                     cx.notify();
                 }))
                 .child(
@@ -5180,7 +5187,7 @@ mod tests {
     #[test]
     fn chat_ui_state_defaults_plan_open_and_empty_attachments() {
         let st = ChatUiState::default();
-        assert!(st.plan_expanded);
+        assert!(st.plan_collapsed.is_empty());
         assert!(st.engine_strip_open.is_none());
         assert!(st.attached_images_by_session.is_empty());
         assert!(st.attachment_errors_by_session.is_empty());
@@ -5679,6 +5686,25 @@ mod tests {
         sc.pinned_to_bottom = false;
         let d = sc.sync_frame("lane-a", 1, empty, 0, 0.0, 200.0);
         assert!(!d.show_jump_to_bottom);
+    }
+
+    #[test]
+    fn chat_ui_state_retain_sessions_drops_pane_state_of_removed_sessions_only() {
+        let mut st = ChatUiState::default();
+        for key in [1, 2] {
+            st.plan_collapsed.insert(("lane-a".to_string(), key));
+            st.expanded_tools.insert(("lane-a".to_string(), key, 7));
+            st.set_attachment_error("lane-a", key, Some("e".into()));
+        }
+        st.plan_collapsed.insert(("lane-b".to_string(), 2));
+        st.retain_sessions("lane-a", &[1]);
+        assert!(st.plan_collapsed.contains(&("lane-a".to_string(), 1)));
+        assert!(!st.plan_collapsed.contains(&("lane-a".to_string(), 2)));
+        assert!(st.plan_collapsed.contains(&("lane-b".to_string(), 2)));
+        assert!(st.expanded_tools.contains(&("lane-a".to_string(), 1, 7)));
+        assert!(!st.expanded_tools.contains(&("lane-a".to_string(), 2, 7)));
+        assert!(st.attachment_error_for("lane-a", 1).is_some());
+        assert!(st.attachment_error_for("lane-a", 2).is_none());
     }
 
     #[test]

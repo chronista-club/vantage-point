@@ -46,7 +46,9 @@ fn append_hidden(layout: &mut PaneLayout, id: String) {
 /// 保存済み layout（無ければ `None`）を、ライブな session 一覧と daemon の focused に合わせる。
 ///
 /// - 消えた session は `remove_pane`（最後の表示が消えたら残りの先頭が表示に繰り上がる）
-/// - 新しい session は隠れた pane として足す。ただし新しい session が focused なら（`+` で作った直後）solo
+/// - 新しい session は隠れた pane として足す。ただし新しい session が focused なら（`+` で作った直後）solo。
+///   `never_shown`（隠れて足されてから一度も表示していない session）が focused になったときも solo
+///   （Console の `+` は slot 作成と focus が別イベントで届くので、間の描画で「新規」ではなくなる）
 /// - focused が隠れていたら `admit` で表示セットに加える（並列表示を壊さない側に倒す。
 ///   古い snapshot で focused が一瞬戻っても、ユーザーの分割が消えない）
 /// - `pane_id` で解けない id（手で壊れた保存値など）は捨てる
@@ -55,6 +57,7 @@ pub(crate) fn reconcile_lane_pane_layout(
     prev: Option<&PaneLayout>,
     live_keys: &[u32],
     focused: u32,
+    never_shown: &std::collections::HashSet<u32>,
 ) -> PaneLayout {
     let focused_live = live_keys.contains(&focused);
     let Some(prev) = prev.filter(|p| !p.structure.columns.is_empty()) else {
@@ -107,7 +110,7 @@ pub(crate) fn reconcile_lane_pane_layout(
 
     if focused_live {
         let focused_id = pane_id_for_session(focused);
-        if focused_is_new {
+        if focused_is_new || never_shown.contains(&focused) {
             layout.solo(focused_id);
         } else if !layout.is_visible(&focused_id) {
             layout.admit(focused_id);
@@ -125,19 +128,22 @@ pub(crate) fn reconcile_lane_pane_layout(
     layout
 }
 
-/// タブ操作で daemon に focus を要求してから、daemon がそれを反映するまでの保留。
+/// タブ操作で daemon に focus を要求した直後の保留。
 /// 要求前に作られた古い snapshot が focused を一瞬戻しても、`reconcile_lane_pane_layout` が
-/// 隠したペインを `admit` して勝手に分割に戻さないよう、この間は要求した session を focus とみなす。
+/// 隠したペインを `admit` して勝手に分割に戻さないよう、[`PENDING_FOCUS_TIMEOUT`] の間は要求した
+/// session を focus とみなす。手元の `reg.focused` は要求と同時に楽観更新されるので、
+/// 「報告値が要求と一致した」ことは daemon の確認にならない — 期限まで保持する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PendingFocus {
     pub(crate) session: u32,
     pub(crate) since: std::time::Instant,
 }
 
-/// 保留がこれより古ければ、daemon の返事が来なかった（要求失敗など）とみなして daemon の値に戻す。
+/// 保留を保持する時間。古い snapshot が届く窓（要求の往復）より十分長く、
+/// その間に外から focus が変わっても、期限後には daemon の値に戻る。
 pub(crate) const PENDING_FOCUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// layout の突き合わせに使う focus と、保留を残すかどうか。
+/// layout の突き合わせとタブの focused 表示に使う focus と、保留を残すかどうか。
 #[must_use]
 pub(crate) fn effective_focus(
     pending: Option<PendingFocus>,
@@ -145,7 +151,6 @@ pub(crate) fn effective_focus(
     now: std::time::Instant,
 ) -> (u32, bool) {
     match pending {
-        Some(p) if p.session == reported => (reported, false),
         Some(p) if now.saturating_duration_since(p.since) <= PENDING_FOCUS_TIMEOUT => {
             (p.session, true)
         }
@@ -361,6 +366,7 @@ pub(crate) struct PaneDragState {
 mod tests {
     use super::*;
     use crate::chat::model::{Submission, SubmissionStatus};
+    use std::collections::HashSet;
 
     fn entry(key: u32, agent: &str, mode: &str, phase: Option<&str>) -> LaneSessionEntryWire {
         let mut v = serde_json::json!({
@@ -387,17 +393,17 @@ mod tests {
 
     #[test]
     fn reconcile_first_time_shows_focused_and_hides_the_rest() {
-        let layout = reconcile_lane_pane_layout(None, &[1, 2, 3], 2);
+        let layout = reconcile_lane_pane_layout(None, &[1, 2, 3], 2, &HashSet::new());
         assert_eq!(visible_session_keys(&layout), vec![2]);
         assert!(layout.structure.contains("s1"));
         assert!(layout.structure.contains("s3"));
 
         // focused が一覧に無い（古い値）なら先頭を出す
-        let layout = reconcile_lane_pane_layout(None, &[4, 5], 9);
+        let layout = reconcile_lane_pane_layout(None, &[4, 5], 9, &HashSet::new());
         assert_eq!(visible_session_keys(&layout), vec![4]);
 
         assert_eq!(
-            reconcile_lane_pane_layout(None, &[], 1),
+            reconcile_lane_pane_layout(None, &[], 1, &HashSet::new()),
             PaneLayout::default()
         );
     }
@@ -405,7 +411,7 @@ mod tests {
     #[test]
     fn reconcile_drops_removed_sessions_and_keeps_split() {
         let prev = PaneLayout::from_notation_equal("s1 | s2 | s3").unwrap();
-        let layout = reconcile_lane_pane_layout(Some(&prev), &[1, 3], 1);
+        let layout = reconcile_lane_pane_layout(Some(&prev), &[1, 3], 1, &HashSet::new());
         assert_eq!(visible_session_keys(&layout), vec![1, 3]);
         assert!(!layout.structure.contains("s2"));
         assert!(!layout.attention.contains_key("s2"));
@@ -415,7 +421,7 @@ mod tests {
     fn reconcile_promotes_a_remaining_pane_when_all_visible_ones_vanish() {
         let mut prev = PaneLayout::from_notation_equal("s1 | s2").unwrap();
         prev.solo("s2");
-        let layout = reconcile_lane_pane_layout(Some(&prev), &[1], 1);
+        let layout = reconcile_lane_pane_layout(Some(&prev), &[1], 1, &HashSet::new());
         assert_eq!(visible_session_keys(&layout), vec![1]);
     }
 
@@ -423,13 +429,13 @@ mod tests {
     fn reconcile_adds_new_sessions_hidden_but_solos_a_new_focused_one() {
         let prev = PaneLayout::from_notation_equal("s1 | s2").unwrap();
         // 新しい session 3 は focused ではない → 隠れて足される、分割は保つ
-        let layout = reconcile_lane_pane_layout(Some(&prev), &[1, 2, 3], 1);
+        let layout = reconcile_lane_pane_layout(Some(&prev), &[1, 2, 3], 1, &HashSet::new());
         assert_eq!(visible_session_keys(&layout), vec![1, 2]);
         assert!(layout.structure.contains("s3"));
         assert!(!layout.is_visible("s3"));
 
         // `+` で作った直後（新しい session が focused）→ それだけを出す
-        let layout = reconcile_lane_pane_layout(Some(&prev), &[1, 2, 3], 3);
+        let layout = reconcile_lane_pane_layout(Some(&prev), &[1, 2, 3], 3, &HashSet::new());
         assert_eq!(visible_session_keys(&layout), vec![3]);
         assert!(layout.structure.contains("s1"));
     }
@@ -438,14 +444,14 @@ mod tests {
     fn reconcile_admits_a_hidden_focused_session_without_breaking_split() {
         let mut prev = PaneLayout::from_notation_equal("s1 | s2 | s3").unwrap();
         prev.attention.insert("s3".into(), 0.0);
-        let layout = reconcile_lane_pane_layout(Some(&prev), &[1, 2, 3], 3);
+        let layout = reconcile_lane_pane_layout(Some(&prev), &[1, 2, 3], 3, &HashSet::new());
         assert_eq!(visible_session_keys(&layout), vec![1, 2, 3]);
     }
 
     #[test]
     fn reconcile_discards_unparseable_saved_ids() {
         let prev = PaneLayout::from_notation_equal("s1 | junk").unwrap();
-        let layout = reconcile_lane_pane_layout(Some(&prev), &[1], 1);
+        let layout = reconcile_lane_pane_layout(Some(&prev), &[1], 1, &HashSet::new());
         assert!(!layout.structure.contains("junk"));
         assert!(!layout.attention.contains_key("junk"));
         assert_eq!(visible_session_keys(&layout), vec![1]);
@@ -453,8 +459,8 @@ mod tests {
 
     #[test]
     fn reconcile_is_stable_when_nothing_changed() {
-        let prev = reconcile_lane_pane_layout(None, &[1, 2], 1);
-        let again = reconcile_lane_pane_layout(Some(&prev), &[1, 2], 1);
+        let prev = reconcile_lane_pane_layout(None, &[1, 2], 1, &HashSet::new());
+        let again = reconcile_lane_pane_layout(Some(&prev), &[1, 2], 1, &HashSet::new());
         assert_eq!(prev, again);
     }
 
@@ -475,7 +481,7 @@ mod tests {
 
     #[test]
     fn toggle_split_adds_and_removes_and_never_hides_the_last_pane() {
-        let mut layout = reconcile_lane_pane_layout(None, &[1, 2, 3], 1);
+        let mut layout = reconcile_lane_pane_layout(None, &[1, 2, 3], 1, &HashSet::new());
         assert_eq!(
             apply_tab_click(&mut layout, TabClick::ToggleSplit, 2, 1),
             None
@@ -483,7 +489,7 @@ mod tests {
         assert_eq!(visible_session_keys(&layout), vec![1, 2]);
 
         // 最後の 1 つは消えない
-        let mut single = reconcile_lane_pane_layout(None, &[1, 2], 1);
+        let mut single = reconcile_lane_pane_layout(None, &[1, 2], 1, &HashSet::new());
         assert_eq!(
             apply_tab_click(&mut single, TabClick::ToggleSplit, 1, 1),
             None
@@ -637,7 +643,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_focus_wins_over_a_stale_snapshot_until_confirmed_or_expired() {
+    fn pending_focus_wins_over_stale_snapshots_until_it_expires() {
         let t0 = std::time::Instant::now();
         let pending = Some(PendingFocus {
             session: 2,
@@ -648,10 +654,10 @@ mod tests {
             effective_focus(pending, 1, t0 + std::time::Duration::from_millis(100)),
             (2, true)
         );
-        // daemon が追いついたら保留を外す
+        // 楽観更新で報告値が要求と一致しても、それは daemon の確認ではないので保留は残す
         assert_eq!(
             effective_focus(pending, 2, t0 + std::time::Duration::from_millis(100)),
-            (2, false)
+            (2, true)
         );
         // 返事が来ないまま期限を過ぎたら daemon の値に戻す
         assert_eq!(
@@ -677,7 +683,49 @@ mod tests {
         });
         // 古い snapshot: daemon はまだ focused=1 と言っている
         let (focus, _) = effective_focus(pending, 1, t0);
-        let layout = reconcile_lane_pane_layout(Some(&layout), &[1, 2], focus);
+        let layout = reconcile_lane_pane_layout(Some(&layout), &[1, 2], focus, &HashSet::new());
         assert_eq!(visible_session_keys(&layout), vec![2]);
+    }
+
+    #[test]
+    fn click_then_optimistic_render_then_stale_snapshot_stays_solo() {
+        // 実際の順序: クリック → 楽観更新（reported=2）で描画 → 古い snapshot（reported=1）で描画
+        let t0 = std::time::Instant::now();
+        let mut layout = PaneLayout::from_notation_equal("s1 | s2").unwrap();
+        assert_eq!(apply_tab_click(&mut layout, TabClick::Solo, 2, 1), Some(2));
+        let mut pending = Some(PendingFocus {
+            session: 2,
+            since: t0,
+        });
+
+        let (focus, keep) = effective_focus(pending, 2, t0 + std::time::Duration::from_millis(16));
+        if !keep {
+            pending = None;
+        }
+        let layout = reconcile_lane_pane_layout(Some(&layout), &[1, 2], focus, &HashSet::new());
+        assert_eq!(visible_session_keys(&layout), vec![2]);
+
+        let (focus, _) = effective_focus(pending, 1, t0 + std::time::Duration::from_millis(40));
+        let layout = reconcile_lane_pane_layout(Some(&layout), &[1, 2], focus, &HashSet::new());
+        assert_eq!(visible_session_keys(&layout), vec![2]);
+    }
+
+    #[test]
+    fn a_never_shown_session_that_becomes_focused_is_soloed() {
+        // `+` で作った Console: slot 作成（focus 無し）で隠れて足され、応答後の別イベントで focused になる
+        let prev = PaneLayout::from_notation_equal("s1 | s2").unwrap();
+        let mut never_shown = HashSet::new();
+        let added = reconcile_lane_pane_layout(Some(&prev), &[1, 2, 3], 1, &never_shown);
+        assert_eq!(visible_session_keys(&added), vec![1, 2]);
+        never_shown.insert(3);
+        let focused = reconcile_lane_pane_layout(Some(&added), &[1, 2, 3], 3, &never_shown);
+        assert_eq!(visible_session_keys(&focused), vec![3]);
+
+        // 一度は表示したことのある session が focused に戻るだけなら、分割は壊さない（admit）
+        let mut hidden_before = PaneLayout::from_notation_equal("s1 | s2 | s3").unwrap();
+        hidden_before.attention.insert("s3".into(), 0.0);
+        let admitted =
+            reconcile_lane_pane_layout(Some(&hidden_before), &[1, 2, 3], 3, &HashSet::new());
+        assert_eq!(visible_session_keys(&admitted), vec![1, 2, 3]);
     }
 }

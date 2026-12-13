@@ -445,7 +445,6 @@ pub(crate) fn render_workspace(
 
     // 2. 並列ペインの layout をライブな session 一覧に合わせる（増減・focus の外部変更）
     let reg = lane.sessions.clone().filter(|reg| !reg.sessions.is_empty());
-    let focused_key = reg.as_ref().map(|reg| reg.focused).unwrap_or(1);
     let layout = match reg.as_ref() {
         Some(reg) => {
             let live_keys: Vec<u32> = reg.sessions.iter().map(|s| s.key).collect();
@@ -454,6 +453,11 @@ pub(crate) fn render_workspace(
         }
         None => creo_ui_gpui::PaneLayout::default(),
     };
+    // タブとペインの focused 表示も、layout の突き合わせと同じ有効 focus（要求中の保留を優先）で揃える
+    let focused_key = reg
+        .as_ref()
+        .map(|reg| shell.effective_lane_focus(&addr, reg.focused))
+        .unwrap_or(1);
     let visible_keys = super::workspace_panes::visible_session_keys(&layout);
     // 3. Session Tabs Row（1 タブ = 状態ドット + Engine アイコン + `#1 agy · Chat · working`）+ `+`
     let mut tabs_row = div()
@@ -474,7 +478,7 @@ pub(crate) fn render_workspace(
             let tab = SessionTabView {
                 entry: s,
                 attention,
-                focused: s.key == reg.focused,
+                focused: s.key == focused_key,
                 visible: visible_keys.contains(&s.key),
                 show_lead_mark: should_show_lead_badge(reg, s.key),
                 can_close: total_sessions > 1 && s.key != reg.root,
@@ -523,7 +527,8 @@ pub(crate) fn render_workspace(
                 .map(|k| (addr.clone(), *k))
                 .collect()
         })
-        .unwrap_or_default();
+        // session 一覧が未到着の間は、root を Chat として出している（下の分岐）のでそれを残す
+        .unwrap_or_else(|| vec![(addr.clone(), focused_key)]);
     // 表示中（最大化で一時的に隠れているものを含む）の Chat ペイン以外は、次に出たとき最下部から始める
     shell.chat_ui.scrolls.sync_inactive(&visible_chat_keys);
 
@@ -536,6 +541,7 @@ pub(crate) fn render_workspace(
             &addr,
             &cwd,
             reg,
+            focused_key,
             &layout,
             &visible_keys,
             awaiting,
@@ -811,6 +817,7 @@ fn render_pane_area(
     addr: &str,
     cwd: &str,
     reg: &LaneSessionsWire,
+    focused_key: u32,
     layout: &creo_ui_gpui::PaneLayout,
     visible_keys: &[u32],
     lane_awaiting: bool,
@@ -828,7 +835,7 @@ fn render_pane_area(
         let Some(entry) = reg.sessions.iter().find(|s| s.key == key).cloned() else {
             continue;
         };
-        let focused = key == reg.focused;
+        let focused = key == focused_key;
         let body = if entry.mode == "tui" {
             render_console_pane_body(shell, addr, reg, &entry, cx)
         } else {
@@ -848,7 +855,7 @@ fn render_pane_area(
                 }
                 let lane = focus_lane.clone();
                 let _ = weak.update(cx, |shell, cx| {
-                    shell.select_session(lane, key, cx);
+                    shell.focus_session_from_ui(lane, key, cx);
                 });
             });
         container = container.pane(super::workspace_panes::pane_id_for_session(key), pane);
@@ -1372,11 +1379,32 @@ impl VpShell {
             self.pane_pending_focus.remove(lane);
         }
         let layouts = &mut self.ui.persist.session.lane_pane_layouts;
+        let prev_members: Vec<u32> = layouts
+            .get(lane)
+            .map(|l| {
+                l.structure
+                    .member_ids()
+                    .into_iter()
+                    .filter_map(super::workspace_panes::session_key_for_pane_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let never_shown = self.pane_never_shown.entry(lane.to_string()).or_default();
         let next = super::workspace_panes::reconcile_lane_pane_layout(
             layouts.get(lane),
             live_keys,
             focused,
+            never_shown,
         );
+        // 隠れて足された session を覚え、表示されたら・消えたら忘れる
+        for &key in live_keys {
+            if next.is_visible(&super::workspace_panes::pane_id_for_session(key)) {
+                never_shown.remove(&key);
+            } else if !prev_members.contains(&key) {
+                never_shown.insert(key);
+            }
+        }
+        never_shown.retain(|k| live_keys.contains(k));
         if layouts.get(lane) != Some(&next) {
             layouts.insert(lane.to_string(), next.clone());
             // ドラッグ中は離したときにまとめて保存する
@@ -1385,6 +1413,33 @@ impl VpShell {
             }
         }
         next
+    }
+
+    /// 要求中の focus（期限内の保留）があればそれ、無ければ daemon の報告値。
+    pub(crate) fn effective_lane_focus(&self, lane: &str, reported: u32) -> u32 {
+        super::workspace_panes::effective_focus(
+            self.pane_pending_focus.get(lane).copied(),
+            reported,
+            std::time::Instant::now(),
+        )
+        .0
+    }
+
+    /// タブ / ペインの操作から focus を移す。daemon が反映するまでの古い snapshot に負けないよう保留を置く。
+    pub(crate) fn focus_session_from_ui(
+        &mut self,
+        lane: String,
+        session: u32,
+        cx: &mut Context<Self>,
+    ) {
+        self.pane_pending_focus.insert(
+            lane.clone(),
+            super::workspace_panes::PendingFocus {
+                session,
+                since: std::time::Instant::now(),
+            },
+        );
+        self.select_session(lane, session, cx);
     }
 
     /// タブ（または分割チップ）を押した: layout を更新し、必要なら focus を移す。
@@ -1398,12 +1453,13 @@ impl VpShell {
         let Some(reg) = find_lane_sessions(&self.ui.sidebar_state, &lane) else {
             return;
         };
-        let focused = reg.focused;
+        let reported = reg.focused;
         let live_keys: Vec<u32> = reg.sessions.iter().map(|s| s.key).collect();
         if !live_keys.contains(&session) {
             return;
         }
-        let mut layout = self.reconcile_lane_pane_layout(&lane, &live_keys, focused);
+        let mut layout = self.reconcile_lane_pane_layout(&lane, &live_keys, reported);
+        let focused = self.effective_lane_focus(&lane, reported);
         let next_focus =
             super::workspace_panes::apply_tab_click(&mut layout, kind, session, focused);
         self.ui
@@ -1413,14 +1469,7 @@ impl VpShell {
             .insert(lane.clone(), layout);
         self.ui.persist.save();
         if let Some(next) = next_focus {
-            self.pane_pending_focus.insert(
-                lane.clone(),
-                super::workspace_panes::PendingFocus {
-                    session: next,
-                    since: std::time::Instant::now(),
-                },
-            );
-            self.select_session(lane, next, cx);
+            self.focus_session_from_ui(lane, next, cx);
         }
         cx.notify();
     }

@@ -552,6 +552,8 @@ pub struct VpShell {
     pub(crate) pane_drag: Option<workspace_panes::PaneDragState>,
     /// lane ごとの「タブ操作で要求中の focus」（daemon が反映するまで layout の突き合わせで優先する）。
     pub(crate) pane_pending_focus: HashMap<String, workspace_panes::PendingFocus>,
+    /// lane ごとの「隠れて足されてから一度も表示していない session」（UI only、永続化しない）。
+    pub(crate) pane_never_shown: HashMap<String, std::collections::HashSet<u32>>,
     /// 並列ペイン領域の実寸（直前フレームの prepaint で測る）。ドラッグ量の正規化に使う。
     pub(crate) pane_area_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pub(crate) terminal_views:
@@ -719,6 +721,7 @@ impl VpShell {
             chat_ui: crate::chat::view::ChatUiState::default(),
             pane_drag: None,
             pane_pending_focus: HashMap::new(),
+            pane_never_shown: HashMap::new(),
             pane_area_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             terminal_views: HashMap::new(),
             board_ui,
