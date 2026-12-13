@@ -597,12 +597,9 @@ impl VpShell {
             .shell_layout()
             .is_some_and(|layout| layout.right_sidebar_open);
 
-        let initial_sidebar_width = ui
-            .persist
-            .session
-            .shell_layout()
-            .map_or(DEFAULT_SIDEBAR_WIDTH_PX, |l| l.sidebar_width as f32);
-        let editor_host = editor_host::init_vp_editor_host(initial_sidebar_width, cx);
+        // GPUI 版には左サイドバーのドラッグリサイズが無い。旧 WebView 時代の session.json の
+        // sidebar_width を読むと既定値が効かなくなるため、常に既定幅で初期化する。
+        let editor_host = editor_host::init_vp_editor_host(DEFAULT_SIDEBAR_WIDTH_PX, cx);
         cx.observe(&editor_host, |shell, _, cx| {
             shell.sync_midi_feedback(cx);
             cx.notify();
@@ -965,12 +962,8 @@ impl VpShell {
         }
         self.sidebar_motion
             .on_sidebar_visibility_change(was_open, self.sidebar_open);
-        let width = self
-            .ui
-            .persist
-            .session
-            .shell_layout()
-            .map_or(f64::from(DEFAULT_SIDEBAR_WIDTH_PX), |l| l.sidebar_width);
+        let width =
+            f64::from(editor_host::read_editor_metrics(&self.editor_host, cx).sidebar_width);
         let right_open = self
             .ui
             .persist

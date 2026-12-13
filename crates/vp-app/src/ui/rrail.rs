@@ -2311,12 +2311,10 @@ impl VpShell {
     }
 
     fn persist_rrail_layout(&mut self) {
-        let width = self
-            .ui
-            .persist
-            .session
-            .shell_layout()
-            .map_or(280.0, |l| l.sidebar_width);
+        let width = self.ui.persist.session.shell_layout().map_or(
+            f64::from(super::editor_host::DEFAULT_SIDEBAR_WIDTH_PX),
+            |l| l.sidebar_width,
+        );
         let right_pct = self
             .ui
             .persist

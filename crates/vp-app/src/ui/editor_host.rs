@@ -29,15 +29,16 @@ pub const FIELD_AMBIENT_GUIDE_OPACITY: &str = "ambient.guide.opacity";
 pub const FIELD_APP_VERSION: &str = "app.version";
 
 pub const DEFAULT_LRAIL_WIDTH_PX: f32 = 48.0;
-pub const DEFAULT_SIDEBAR_WIDTH_PX: f32 = 280.0;
-pub const DEFAULT_STATUS_HEIGHT_PX: f32 = 36.0;
-pub const DEFAULT_LRAIL_ICON_SIZE_PX: f32 = 18.0;
+pub const DEFAULT_SIDEBAR_WIDTH_PX: f32 = 304.0;
+pub const DEFAULT_STATUS_HEIGHT_PX: f32 = 38.0;
+pub const DEFAULT_LRAIL_ICON_SIZE_PX: f32 = 20.0;
+pub const DEFAULT_SIDEBAR_GAP_PX: f32 = 6.0;
 pub const DEFAULT_TERMINAL_FONT_SIZE_PX: f32 = crate::terminal::view::DEFAULT_TERMINAL_FONT_SIZE_PX;
 pub const DEFAULT_CHAT_STATUS_MAX_CHARS: usize = 64;
-pub const DEFAULT_CHAT_ACTIVITY_MAX_CHARS: usize = 80;
-pub const DEFAULT_AMBIENT_SWEEP_SPEED: f32 = 1.0;
-pub const DEFAULT_AMBIENT_SWEEP_OPACITY: f32 = 0.55;
-pub const DEFAULT_AMBIENT_GUIDE_OPACITY: f32 = 0.38;
+pub const DEFAULT_CHAT_ACTIVITY_MAX_CHARS: usize = 112;
+pub const DEFAULT_AMBIENT_SWEEP_SPEED: f32 = 2.3;
+pub const DEFAULT_AMBIENT_SWEEP_OPACITY: f32 = 0.83;
+pub const DEFAULT_AMBIENT_GUIDE_OPACITY: f32 = 0.68;
 
 pub const LRAIL_WIDTH_MIN: f64 = 40.0;
 pub const LRAIL_WIDTH_MAX: f64 = 96.0;
@@ -82,7 +83,7 @@ impl Default for EditorMetrics {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH_PX,
             status_height: DEFAULT_STATUS_HEIGHT_PX,
             card_padding: tokens::SPACING_S,
-            list_gap: tokens::SPACING_XS,
+            list_gap: DEFAULT_SIDEBAR_GAP_PX,
             lrail_icon_size: DEFAULT_LRAIL_ICON_SIZE_PX,
             show_now_line: true,
             show_branch_meta: true,
@@ -173,7 +174,7 @@ pub(crate) fn vp_editor_fields(initial_sidebar_width: f32) -> Vec<EditorFieldSpe
         EditorFieldSpec::number(
             FIELD_SIDEBAR_GAP,
             "Sidebar List Gap",
-            f64::from(tokens::SPACING_XS),
+            f64::from(DEFAULT_SIDEBAR_GAP_PX),
             2.0,
             16.0,
             2.0,
@@ -557,11 +558,11 @@ mod tests {
     fn lrail_defaults_and_bounds_match_48px_compact_rail() {
         assert_eq!(DEFAULT_LRAIL_WIDTH_PX, 48.0);
         assert_eq!(LRAIL_WIDTH_MIN, 40.0);
-        assert_eq!(DEFAULT_LRAIL_ICON_SIZE_PX, 18.0);
+        assert_eq!(DEFAULT_LRAIL_ICON_SIZE_PX, 20.0);
 
         let mut core = EditorHostCore::new(vp_editor_fields(DEFAULT_SIDEBAR_WIDTH_PX));
         assert_eq!(metrics_from_core(&core).lrail_width, 48.0);
-        assert_eq!(metrics_from_core(&core).lrail_icon_size, 18.0);
+        assert_eq!(metrics_from_core(&core).lrail_icon_size, 20.0);
 
         let _ = core.apply_inbound(SurfaceInbound::Set {
             id: FIELD_LRAIL_WIDTH.into(),
@@ -574,6 +575,40 @@ mod tests {
             value: json!(40.0),
         });
         assert_eq!(metrics_from_core(&core).lrail_width, 40.0);
+    }
+
+    // mem_1ChySWohdaVtqkSzGqKCcU: Editor Link で調整した 8 項目の既定値
+    #[test]
+    fn editor_link_tuned_defaults_are_reflected_in_metrics_and_fields() {
+        assert_eq!(DEFAULT_SIDEBAR_WIDTH_PX, 304.0);
+        assert_eq!(DEFAULT_STATUS_HEIGHT_PX, 38.0);
+        assert_eq!(DEFAULT_LRAIL_ICON_SIZE_PX, 20.0);
+        assert_eq!(DEFAULT_SIDEBAR_GAP_PX, 6.0);
+        assert_eq!(DEFAULT_CHAT_ACTIVITY_MAX_CHARS, 112);
+        assert_eq!(DEFAULT_AMBIENT_SWEEP_SPEED, 2.3);
+        assert_eq!(DEFAULT_AMBIENT_SWEEP_OPACITY, 0.83);
+        assert_eq!(DEFAULT_AMBIENT_GUIDE_OPACITY, 0.68);
+
+        let d = EditorMetrics::default();
+        assert_eq!(d.sidebar_width, 304.0);
+        assert_eq!(d.status_height, 38.0);
+        assert_eq!(d.lrail_icon_size, 20.0);
+        assert_eq!(d.list_gap, 6.0);
+        assert_eq!(d.chat_activity_max_chars, 112);
+        assert_eq!(d.ambient_sweep_speed, 2.3);
+        assert_eq!(d.ambient_sweep_opacity, 0.83);
+        assert_eq!(d.ambient_guide_opacity, 0.68);
+
+        let core = EditorHostCore::new(vp_editor_fields(DEFAULT_SIDEBAR_WIDTH_PX));
+        let m = metrics_from_core(&core);
+        assert_eq!(m.sidebar_width, 304.0);
+        assert_eq!(m.status_height, 38.0);
+        assert_eq!(m.lrail_icon_size, 20.0);
+        assert_eq!(m.list_gap, 6.0);
+        assert_eq!(m.chat_activity_max_chars, 112);
+        assert_eq!(m.ambient_sweep_speed, 2.3);
+        assert_eq!(m.ambient_sweep_opacity, 0.83);
+        assert_eq!(m.ambient_guide_opacity, 0.68);
     }
 
     // mem_1Chw1tU86rXHVqTEfSNYhA: chat one-liner max_chars live knobs & vp-chat node binding
