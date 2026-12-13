@@ -330,7 +330,7 @@ enum LaneCommands {
         /// lane address（"<repo>/lead" / "<repo>/lane/<name>"）。省略時は現在の lane
         #[arg(long)]
         lane: Option<String>,
-        /// 対象 session（省略時は lane 内なら自分の session、外なら focused）
+        /// 対象 session（省略時は自分の lane なら自分の session、`--lane` 指定時や lane の外なら focused）
         #[arg(long)]
         session: Option<u32>,
         /// 名前を外して既定名に戻す
