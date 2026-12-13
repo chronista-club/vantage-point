@@ -671,7 +671,7 @@ mod tests {
             },
             12.0,
         );
-        // `● project` ➔ `╰─ ● ★ lead` は sub-lane が 0 本でも必ず引く
+        // `● project` ➔ `╰─ ● lead` は sub-lane が 0 本でも必ず引く
         assert_eq!(
             g.row,
             vec![TreeGuide::Elbow {

@@ -19,6 +19,11 @@ use super::VpShell;
 use super::editor_host::EditorMetrics;
 use crate::usage::{short_name, summary_window};
 
+/// Editor トグル（手書きの角丸ピル）の寸法。同じバーの `CreoPill`（S）と文字・余白のリズムを揃える。
+const EDITOR_TOGGLE_TEXT_PX: f32 = 11.0;
+const EDITOR_TOGGLE_PAD_X_PX: f32 = 10.0;
+const EDITOR_TOGGLE_PAD_Y_PX: f32 = 2.0;
+
 pub(crate) fn usage_pill_variant(used_pct: f32) -> CreoPillVariant {
     if used_pct >= 85.0 {
         CreoPillVariant::Error
@@ -156,8 +161,8 @@ pub(crate) fn render_status_strip(
             "Enable Editor Mode (vp-app#0)"
         })
         .cursor_pointer()
-        .px(logical_px(tokens::SPACING_S))
-        .py(logical_px(3.0))
+        .px(logical_px(EDITOR_TOGGLE_PAD_X_PX))
+        .py(logical_px(EDITOR_TOGGLE_PAD_Y_PX))
         .rounded(logical_px(tokens::RADIUS_FULL))
         .bg(editor_bg)
         .border_1()
@@ -187,7 +192,7 @@ pub(crate) fn render_status_strip(
         )
         .child(
             div()
-                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_size(logical_px(EDITOR_TOGGLE_TEXT_PX))
                 .font_weight(if editor_on {
                     gpui::FontWeight::SEMIBOLD
                 } else {

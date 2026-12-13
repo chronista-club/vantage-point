@@ -18,7 +18,7 @@ use creo_ui_gpui::{
 };
 use gpui::{AnyElement, IntoElement, ParentElement, SharedString, Styled, div};
 
-/// ヘッダーのバッジの一辺（px）。横の `CreoPill`（S、ソースからの計算で約 25px）より小さく、
+/// ヘッダーのバッジの一辺（px）。横の `CreoPill`（S = 文字 11px・上下 2px。行高 φ での計算で約 22px）より小さく、
 /// 縦位置はヘッダー行の `items_center` で中央に揃える。
 pub const USER_CHAT_BADGE_PX: f32 = 20.0;
 /// バッジ内のアイコンの一辺（px）。Agent バッジも同じ寸法を使う。
