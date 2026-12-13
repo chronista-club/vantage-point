@@ -4305,11 +4305,7 @@ fn render_focus_lane_item(
             TreeGuideStyle::for_branch(
                 &theme,
                 opts.tuning,
-                BranchFlags {
-                    is_active: false,
-                    is_working: true,
-                    is_needs_you: needs_you,
-                },
+                subagent_stub_flags(needs_you),
                 CHILD_STUB_DELAY_BEATS,
             ),
         ));
@@ -4445,6 +4441,15 @@ const CURRENT_TOP_COMET_H_PX: f32 = 3.0;
 const ROW_BRANCH_DELAY_BEATS: f32 = 0.25;
 /// `lead` の dot から下ろす子の幹のスイープの遅れ（拍）。
 const CHILD_STUB_DELAY_BEATS: f32 = 0.5;
+
+/// lane の dot から稼働中の Subagent へ下ろす幹の状態。幹は常に稼働中で、lane が応答待ちなら引力で流れる。
+fn subagent_stub_flags(lane_needs_you: bool) -> BranchFlags {
+    BranchFlags {
+        is_active: false,
+        is_working: true,
+        is_needs_you: lane_needs_you,
+    }
+}
 
 /// `sa_idx` 番目（0 始まり）の Subagent の枝のスイープの遅れ（1/8 拍ずつ、最初の子も親より遅れる）。
 fn subagent_branch_delay_beats(sa_idx: usize) -> f32 {
@@ -7268,6 +7273,18 @@ mod tests {
         assert_eq!(subagent_branch_delay_beats(0), 0.125);
         assert_eq!(subagent_branch_delay_beats(1), 0.25);
         assert_eq!(subagent_branch_delay_beats(3), 0.5);
+    }
+
+    #[test]
+    fn subagent_stub_follows_the_lane_needs_you_and_stays_working() {
+        use super::super::lanes_tree::branch_activity;
+        let quiet = subagent_stub_flags(false);
+        let pulled = subagent_stub_flags(true);
+        assert!(quiet.is_working && pulled.is_working);
+        assert!(!quiet.is_active && !pulled.is_active);
+        let activity = |f: BranchFlags| branch_activity(f.is_active, f.is_working, f.is_needs_you);
+        assert_eq!(activity(quiet), AmbientFlowActivity::Active);
+        assert_eq!(activity(pulled), AmbientFlowActivity::NeedsYou);
     }
 
     #[test]

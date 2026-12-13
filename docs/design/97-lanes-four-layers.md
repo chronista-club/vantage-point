@@ -215,7 +215,7 @@ PROCESSINGS の lane 行で別の lane へ切り替えても引き出しは自�
 
 | 面 | `NeedsYou` の条件 |
 |---|---|
-| lane 行の枝 / `lead` の子の幹 | その lane が `is_lane_needs_you` |
+| lane 行の枝 / `lead` の子の幹 / 稼働中 Subagent への幹 | その lane が `is_lane_needs_you`（Subagent の枝そのものは常に `Active`） |
 | `CURRENT` 上縁 | `CURRENT` の Repo のどれかの lane が `is_lane_needs_you`（そうでなく working / 稼働中 Subagent があれば `Active`） |
 | Composer 上縁 | その chat の lane が needs_you（lane 一覧に無ければ key で引ける応答待ち・未読 wire）、または会話が `Awaiting` |
 
