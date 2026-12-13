@@ -11435,7 +11435,9 @@ dependencies = [
 name = "vp-paths"
 version = "0.108.0"
 dependencies = [
+ "club-kdl",
  "dirs",
+ "dunce",
  "tempfile",
  "tracing",
  "windows 0.62.2",

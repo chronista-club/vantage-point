@@ -87,8 +87,9 @@ ignore = "0.4"
 webbrowser = "1"
 
 # assets/icon.png を runtime に RGBA へ decode する (tray icon / window icon が生 RGBA を要求)。
-# png decode しかしないので default-features を切って軽量に保つ。
-image = { version = "0.25", default-features = false, features = ["png"] }
+# Repo アイコン（ui/repo_icon.rs）の PNG / JPEG を縮小するのにも使う。gpui が同じ image 0.25 を
+# jpeg 込みで引いているので、jpeg を足しても新しい crate は増えない。
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 # Wave 4: 組み込みネイティブ GPUI PTY Console (Apache-2.0 clean-room; GPL 混入禁止)。
 alacritty_terminal = "0.26"

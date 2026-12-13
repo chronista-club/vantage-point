@@ -1,0 +1,899 @@
+//! Repo アイコン（`<repo_root>/.vp.kdl` の `icon` / `name`）の解決・キャッシュ・描画。
+//!
+//! - data: [`ResolvedRepoIcon`]（描画できる形に解決済みのアイコン）、[`RepoBadge`]（表示名の上書き + アイコン）
+//! - calculations: [`icns_best_png`]（`.icns` から PNG チャンクを選ぶ）、[`appiconset_best`]（`Contents.json` から選ぶ）、
+//!   [`svg_is_monochrome`]（SVG の自動判定）、[`preset_icon`]（組み込みの slug 表）
+//! - actions: [`resolve_icon`]（ファイルを読んで解決する）、[`RepoIconCache::badge`]（スロットル付きの再読込）
+//! - 描画: [`render_repo_icon`]
+//!
+//! `.vp.kdl` の解析は `vp_paths::manifest` が単一正本。GUI は daemon を通さず自分で読むので、
+//! アイコンの変更は daemon の再起動なしに反映される。
+//!
+//! 性能の規律: 描画のたびに fs に触らない。[`RepoIconCache`] は repo ごとに最後に確かめた時刻を持ち、
+//! [`RECHECK_INTERVAL`] より短い間隔では `stat` もしない。再読込のための timer も持たない
+//! （描画が起きた時にだけ確かめる = 静止時に frame を要求しない）。
+//! ラスター画像は読み込み時に一辺 [`RASTER_MAX_PX`] まで縮小する（1024px の app icon をそのまま
+//! GPU に載せて 13px に縮めると、mipmap が無いので荒れる）。
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use creo_ui_gpui::{CreoIcon, CreoIconName, CreoIconSize, logical_px};
+use gpui::{AnyElement, Hsla, IntoElement, ObjectFit, Styled, StyledImage, img};
+use vp_paths::manifest::{self, IconMode, IconSourceSpec, RepoManifest};
+
+use crate::chat::user_icon::UserChatIcon;
+
+/// 同じ repo の `.vp.kdl` / アセットを確かめ直す最短間隔。
+pub const RECHECK_INTERVAL: Duration = Duration::from_millis(2500);
+/// ラスター画像を縮小する一辺の上限（px）。表示は最大 ~13.5pt なので @2x でも 27px、余裕を見て 64。
+pub const RASTER_MAX_PX: u32 = 64;
+/// `.icns` / `*.appiconset` から選ぶ時の目標の一辺（px）。
+const PICK_TARGET_PX: u32 = 64;
+/// 読み込むアセットの上限（壊れた・巨大なファイルで UI を止めない）。
+const MAX_ASSET_BYTES: u64 = 8 * 1024 * 1024;
+
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+// ── data ─────────────────────────────────────────────────────────────────────────────────────
+
+/// 描画できる形に解決した Repo アイコン。
+#[derive(Clone)]
+pub enum ResolvedRepoIcon {
+    /// 色をそのまま描く画像（PNG / JPEG / フルカラー SVG / icns / appiconset）。
+    Image(Arc<gpui::Image>),
+    /// テーマ色で tint するアルファマスク SVG。
+    Mask(Arc<[u8]>),
+    /// テーマ色で tint する creo-ui 組み込みアイコン。
+    Builtin(CreoIconName),
+}
+
+impl std::fmt::Debug for ResolvedRepoIcon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Image(i) => write!(f, "Image({:?}, {} bytes)", i.format(), i.bytes().len()),
+            Self::Mask(b) => write!(f, "Mask({} bytes)", b.len()),
+            Self::Builtin(n) => write!(f, "Builtin({n:?})"),
+        }
+    }
+}
+
+/// repo の表示に `.vp.kdl` が足すもの（表示名の上書きとアイコン）。どちらも無ければ従来の文字だけ。
+#[derive(Debug, Clone, Default)]
+pub struct RepoBadge {
+    pub name: Option<String>,
+    pub icon: Option<ResolvedRepoIcon>,
+}
+
+impl RepoBadge {
+    /// 表示名。`.vp.kdl` の `name` があればそれ、無ければ従来の [`super::lanes_layers::display_repo_name`]。
+    #[must_use]
+    pub fn display_name(&self, repo_slug: &str) -> String {
+        self.name
+            .clone()
+            .unwrap_or_else(|| super::lanes_layers::display_repo_name(repo_slug))
+    }
+}
+
+// ── calculations ─────────────────────────────────────────────────────────────────────────────
+
+/// 一辺 `px` の候補が目標にどれだけ遠いか（小さいほど良い）。縮小で済む大きい方を、
+/// 拡大になる小さい方より優先する。
+fn pick_score(px: u32) -> u32 {
+    if px >= PICK_TARGET_PX {
+        px - PICK_TARGET_PX
+    } else {
+        (PICK_TARGET_PX - px) * 4
+    }
+}
+
+/// `.icns` の chunk type → 一辺の px（PNG を入れうる近代の type だけ）。
+fn icns_type_px(ty: &[u8; 4]) -> Option<u32> {
+    Some(match ty {
+        b"icp4" => 16,
+        b"icp5" | b"ic11" => 32,
+        b"icp6" | b"ic12" => 64,
+        b"ic07" => 128,
+        b"ic08" | b"ic13" => 256,
+        b"ic09" | b"ic14" => 512,
+        b"ic10" => 1024,
+        _ => return None,
+    })
+}
+
+/// `.icns` から UI 用に最適な PNG チャンクを取り出す（純 Rust、外部コマンドなし）。
+///
+/// PNG シグネチャを持つチャンクだけを候補にし、目標 [`PICK_TARGET_PX`] に近いものを選ぶ。
+/// 旧形式（RLE の `is32` / `ICN#` 等、JPEG 2000）しか無い・壊れているときは `None`。
+#[must_use]
+pub fn icns_best_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 8 || &bytes[0..4] != b"icns" {
+        return None;
+    }
+    let total = u32::from_be_bytes(bytes[4..8].try_into().ok()?) as usize;
+    let end = total.min(bytes.len());
+    let mut pos = 8usize;
+    let mut best: Option<(u32, &[u8])> = None;
+    while pos + 8 <= end {
+        let ty: [u8; 4] = bytes[pos..pos + 4].try_into().ok()?;
+        let len = u32::from_be_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        if len < 8 || pos + len > end {
+            break;
+        }
+        let data = &bytes[pos + 8..pos + len];
+        if let Some(px) = icns_type_px(&ty)
+            && data.starts_with(PNG_SIGNATURE)
+        {
+            let score = pick_score(px);
+            if best.is_none_or(|(s, _)| score < s) {
+                best = Some((score, data));
+            }
+        }
+        pos += len;
+    }
+    best.map(|(_, d)| d.to_vec())
+}
+
+/// PNG の IHDR から幅を読む。
+fn png_width(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 24 || !bytes.starts_with(PNG_SIGNATURE) || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    Some(u32::from_be_bytes(bytes[16..20].try_into().ok()?))
+}
+
+/// `Contents.json` の 1 項目（`size` = `"32x32"`、`scale` = `"2x"`）から一辺の px を出す。
+fn appicon_entry_px(size: &str, scale: Option<&str>) -> Option<u32> {
+    let w: f32 = size.split('x').next()?.trim().parse().ok()?;
+    let s: f32 = scale
+        .map(|s| s.trim().trim_end_matches('x').parse().unwrap_or(1.0))
+        .unwrap_or(1.0);
+    let px = (w * s).round();
+    (px > 0.0).then_some(px as u32)
+}
+
+/// `*.appiconset` の `Contents.json` から目標に近い PNG のファイル名を選ぶ（calculation）。
+#[must_use]
+pub fn appiconset_best(contents_json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(contents_json).ok()?;
+    let mut best: Option<(u32, String)> = None;
+    for img in v.get("images")?.as_array()? {
+        let Some(filename) = img.get("filename").and_then(|f| f.as_str()) else {
+            continue;
+        };
+        if !filename.to_ascii_lowercase().ends_with(".png") {
+            continue;
+        }
+        let Some(px) = img
+            .get("size")
+            .and_then(|s| s.as_str())
+            .and_then(|s| appicon_entry_px(s, img.get("scale").and_then(|x| x.as_str())))
+        else {
+            continue;
+        };
+        let score = pick_score(px);
+        if best.as_ref().is_none_or(|(s, _)| score < *s) {
+            best = Some((score, filename.to_string()));
+        }
+    }
+    best.map(|(_, f)| f)
+}
+
+/// SVG が単色（テーマ色で tint してよい）か。
+///
+/// グラデーション・pattern・埋め込み画像があれば多色。`fill` / `stroke` / `stop-color` に現れる色を
+/// 集め（`none` / `transparent` / `currentColor` は数えない）、2 色以上あれば多色とみなす。
+#[must_use]
+pub fn svg_is_monochrome(svg: &str) -> bool {
+    let lower = svg.to_ascii_lowercase();
+    if ["gradient", "<pattern", "<image", "<filter"]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        return false;
+    }
+    let mut colors: Vec<String> = Vec::new();
+    for key in [
+        "fill=\"",
+        "stroke=\"",
+        "fill='",
+        "stroke='",
+        "fill:",
+        "stroke:",
+        "stop-color",
+    ] {
+        let mut rest = lower.as_str();
+        while let Some(i) = rest.find(key) {
+            rest = &rest[i + key.len()..];
+            let value: String = rest
+                .trim_start_matches([':', '=', '"', '\'', ' '])
+                .chars()
+                .take_while(|c| !matches!(c, '"' | '\'' | ';' | ' ' | '>' | '/'))
+                .collect();
+            if value.is_empty() || matches!(value.as_str(), "none" | "transparent" | "currentcolor")
+            {
+                continue;
+            }
+            if !colors.contains(&value) {
+                colors.push(value);
+            }
+        }
+    }
+    colors.len() <= 1
+}
+
+/// mask として描く SVG を正規化する（`currentColor` を黒に）。gpui の `svg()` はアルファだけを使うので、
+/// 色の値はそれ以外どうでもよいが、`currentColor` は解決できない環境があるため固定色にしておく。
+#[must_use]
+pub fn normalize_mask_svg(svg: &str) -> String {
+    let mut out = String::with_capacity(svg.len());
+    let mut rest = svg;
+    while let Some(i) = rest.to_ascii_lowercase().find("currentcolor") {
+        out.push_str(&rest[..i]);
+        out.push_str("#000000");
+        rest = &rest[i + "currentcolor".len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 組み込みアイコンの slug 表（`icon preset="…"`）。Chat のユーザーアイコンのプリセットも同じ slug で使える。
+#[must_use]
+pub fn preset_icon(slug: &str) -> Option<ResolvedRepoIcon> {
+    if let Some(user) = UserChatIcon::from_slug(slug) {
+        return Some(match (user.custom_svg(), user.builtin()) {
+            (Some(svg), _) => ResolvedRepoIcon::Mask(svg),
+            (None, Some(name)) => ResolvedRepoIcon::Builtin(name),
+            (None, None) => return None,
+        });
+    }
+    let name = match slug.trim().to_ascii_lowercase().as_str() {
+        "folder" => CreoIconName::Folder,
+        "code" => CreoIconName::Code,
+        "globe" => CreoIconName::Globe,
+        "git-branch" => CreoIconName::GitBranch,
+        "cpu" => CreoIconName::Cpu,
+        "flask" => CreoIconName::Flask,
+        "wrench" => CreoIconName::Wrench,
+        "star" => CreoIconName::Star,
+        "browser" => CreoIconName::Browser,
+        "robot" => CreoIconName::Robot,
+        "piano-keys" => CreoIconName::PianoKeys,
+        "devices" => CreoIconName::Devices,
+        "file-text" => CreoIconName::FileText,
+        "envelope" => CreoIconName::Envelope,
+        "gear" => CreoIconName::Gear,
+        "chat" => CreoIconName::Chat,
+        "tree" => CreoIconName::TreeStructure,
+        _ => return None,
+    };
+    Some(ResolvedRepoIcon::Builtin(name))
+}
+
+/// PNG / JPEG を一辺 [`RASTER_MAX_PX`] 以下に縮めて PNG で返す。既に小さければ元の bytes。
+fn downscale_raster(bytes: &[u8], format: image::ImageFormat) -> Option<Vec<u8>> {
+    let decoded = image::load_from_memory_with_format(bytes, format).ok()?;
+    if decoded.width() <= RASTER_MAX_PX
+        && decoded.height() <= RASTER_MAX_PX
+        && format == image::ImageFormat::Png
+    {
+        return Some(bytes.to_vec());
+    }
+    let scaled = if decoded.width() > RASTER_MAX_PX || decoded.height() > RASTER_MAX_PX {
+        decoded.resize(
+            RASTER_MAX_PX,
+            RASTER_MAX_PX,
+            image::imageops::FilterType::Lanczos3,
+        )
+    } else {
+        decoded
+    };
+    let mut out = Vec::new();
+    scaled
+        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+        .ok()?;
+    Some(out)
+}
+
+fn raster_icon(bytes: &[u8], format: image::ImageFormat) -> Option<ResolvedRepoIcon> {
+    let png = downscale_raster(bytes, format)?;
+    Some(ResolvedRepoIcon::Image(Arc::new(gpui::Image::from_bytes(
+        gpui::ImageFormat::Png,
+        png,
+    ))))
+}
+
+// ── actions ──────────────────────────────────────────────────────────────────────────────────
+
+fn read_capped(path: &Path) -> Option<Vec<u8>> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_ASSET_BYTES {
+        return None;
+    }
+    fs::read(path).ok()
+}
+
+fn read_jailed(repo_root: &Path, rel: &str) -> Option<Vec<u8>> {
+    match manifest::resolve_jailed(repo_root, rel, "icon") {
+        Ok(path) => read_capped(&path),
+        Err(e) => {
+            tracing::warn!("{e} ({})", repo_root.display());
+            None
+        }
+    }
+}
+
+/// `*.appiconset` の中から最適な PNG を読む。`Contents.json` が無い・合わない時は実ファイルの幅で選ぶ。
+fn read_appiconset(repo_root: &Path, set_rel: &str) -> Option<Vec<u8>> {
+    let from_contents = read_jailed(repo_root, &format!("{set_rel}/Contents.json"))
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|s| appiconset_best(&s))
+        .filter(|f| manifest::validate_relative_path(f).is_ok() && !f.contains(['/', '\\']))
+        .and_then(|f| read_jailed(repo_root, &format!("{set_rel}/{f}")));
+    if from_contents.is_some() {
+        return from_contents;
+    }
+    let dir = manifest::resolve_jailed(repo_root, set_rel, "icon").ok()?;
+    let mut best: Option<(u32, Vec<u8>)> = None;
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.to_ascii_lowercase().ends_with(".png") {
+            continue;
+        }
+        let Some(bytes) = read_jailed(repo_root, &format!("{set_rel}/{name}")) else {
+            continue;
+        };
+        let Some(w) = png_width(&bytes) else { continue };
+        let score = pick_score(w);
+        if best.as_ref().is_none_or(|(s, _)| score < *s) {
+            best = Some((score, bytes));
+        }
+    }
+    best.map(|(_, b)| b)
+}
+
+/// `icon` の指定を描画できる形に解決する。読めない・壊れている・Wave 1 で未対応（Luau）なら `None`。
+#[must_use]
+pub fn resolve_icon(repo_root: &Path, spec: &IconSourceSpec) -> Option<ResolvedRepoIcon> {
+    match spec {
+        IconSourceSpec::Preset { slug } => preset_icon(slug),
+        // Wave 2 で gpui::canvas の手続き描画を差し込む。今は何も出さない（文字だけ）。
+        IconSourceSpec::Luau { .. } => None,
+        IconSourceSpec::Png { path } => {
+            raster_icon(&read_jailed(repo_root, path)?, image::ImageFormat::Png)
+        }
+        IconSourceSpec::Jpeg { path } => {
+            raster_icon(&read_jailed(repo_root, path)?, image::ImageFormat::Jpeg)
+        }
+        IconSourceSpec::Icns { path } => {
+            let png = icns_best_png(&read_jailed(repo_root, path)?)?;
+            raster_icon(&png, image::ImageFormat::Png)
+        }
+        IconSourceSpec::AppIconSet { path } => {
+            raster_icon(&read_appiconset(repo_root, path)?, image::ImageFormat::Png)
+        }
+        IconSourceSpec::Svg { path, mode } => {
+            let bytes = read_jailed(repo_root, path)?;
+            let text = String::from_utf8(bytes).ok()?;
+            let as_mask = match mode {
+                IconMode::Mask => true,
+                IconMode::Color => false,
+                IconMode::Auto => svg_is_monochrome(&text),
+            };
+            if as_mask {
+                Some(ResolvedRepoIcon::Mask(Arc::from(
+                    normalize_mask_svg(&text).into_bytes(),
+                )))
+            } else {
+                Some(ResolvedRepoIcon::Image(Arc::new(gpui::Image::from_bytes(
+                    gpui::ImageFormat::Svg,
+                    text.into_bytes(),
+                ))))
+            }
+        }
+    }
+}
+
+fn mtime(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// 変化を見る指紋（`.vp.kdl` とアセットの mtime）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Fingerprint {
+    manifest: Option<SystemTime>,
+    asset: Option<SystemTime>,
+}
+
+#[derive(Debug)]
+struct Entry {
+    badge: RepoBadge,
+    checked_at: Instant,
+    fingerprint: Fingerprint,
+    /// アセットの実体 path（`icon` が path を持つ時）。mtime を見る先。
+    asset: Option<PathBuf>,
+}
+
+/// repo ごとの [`RepoBadge`] のキャッシュ。`VpShell` が 1 つ持つ。
+#[derive(Debug, Default)]
+pub struct RepoIconCache {
+    entries: HashMap<String, Entry>,
+    /// 実際に `.vp.kdl` を読み直した回数（テストでスロットルを確かめる）。
+    loads: u64,
+}
+
+impl RepoIconCache {
+    /// repo の [`RepoBadge`]。前回の確認から [`RECHECK_INTERVAL`] 未満ならキャッシュをそのまま返し、
+    /// fs には触らない。過ぎていれば mtime を見て、変わった時だけ読み直す。
+    pub fn badge(&mut self, repo_path: &str, now: Instant) -> RepoBadge {
+        if repo_path.is_empty() {
+            return RepoBadge::default();
+        }
+        if let Some(e) = self.entries.get(repo_path)
+            && now.saturating_duration_since(e.checked_at) < RECHECK_INTERVAL
+        {
+            return e.badge.clone();
+        }
+        let root = Path::new(repo_path);
+        let manifest_mtime = mtime(&manifest::manifest_path(root));
+        if let Some(e) = self.entries.get_mut(repo_path) {
+            let current = Fingerprint {
+                manifest: manifest_mtime,
+                asset: e.asset.as_deref().and_then(mtime),
+            };
+            if current == e.fingerprint {
+                e.checked_at = now;
+                return e.badge.clone();
+            }
+        }
+        let entry = self.load(root, manifest_mtime, now);
+        let badge = entry.badge.clone();
+        self.entries.insert(repo_path.to_string(), entry);
+        badge
+    }
+
+    fn load(&mut self, root: &Path, manifest_mtime: Option<SystemTime>, now: Instant) -> Entry {
+        self.loads += 1;
+        let parsed: Option<RepoManifest> = if manifest_mtime.is_some() {
+            manifest::load_manifest_lenient(root)
+        } else {
+            None
+        };
+        let (name, icon, asset) = match parsed {
+            Some(m) => {
+                let asset = m
+                    .icon
+                    .as_ref()
+                    .and_then(IconSourceSpec::path)
+                    .map(|p| root.join(p));
+                let icon = m.icon.as_ref().and_then(|spec| resolve_icon(root, spec));
+                (m.name, icon, asset)
+            }
+            None => (None, None, None),
+        };
+        Entry {
+            fingerprint: Fingerprint {
+                manifest: manifest_mtime,
+                asset: asset.as_deref().and_then(mtime),
+            },
+            badge: RepoBadge { name, icon },
+            checked_at: now,
+            asset,
+        }
+    }
+}
+
+impl super::VpShell {
+    /// repo の [`RepoBadge`]（`.vp.kdl` の表示名・アイコン）。fs への確認は [`RECHECK_INTERVAL`] ごと。
+    pub(crate) fn repo_badge(&self, repo_path: &str) -> RepoBadge {
+        self.repo_icons
+            .borrow_mut()
+            .badge(repo_path, Instant::now())
+    }
+}
+
+// ── 描画 ─────────────────────────────────────────────────────────────────────────────────────
+
+/// アイコンの一辺（pt）。図（Repo が主役の行）/ 地（Repo が添え物の行）/ PAUSED / Workspace ヘッダ。
+pub const REPO_ICON_FIGURE_PX: f32 = 13.5;
+pub const REPO_ICON_GROUND_PX: f32 = 11.0;
+pub const REPO_ICON_PAUSED_PX: f32 = 13.0;
+pub const REPO_ICON_WORKSPACE_PX: f32 = 11.5;
+
+/// [`RepoBadge`] にアイコンがあれば描いた要素（無ければ `None` = 何も出さない）。
+#[must_use]
+pub fn repo_icon_element(
+    badge: &RepoBadge,
+    size_px: f32,
+    tint: impl Into<Hsla>,
+) -> Option<AnyElement> {
+    badge
+        .icon
+        .as_ref()
+        .map(|icon| render_repo_icon(icon, size_px, tint.into()))
+}
+
+/// Repo 名の直前に置くアイコン。mask / 組み込みは `tint` で塗り、画像は `tint` のアルファを不透明度に使う
+/// （消灯・非選択の行で画像だけが明るく浮かないように）。
+#[must_use]
+pub fn render_repo_icon(icon: &ResolvedRepoIcon, size_px: f32, tint: Hsla) -> AnyElement {
+    let size = logical_px(size_px);
+    match icon {
+        ResolvedRepoIcon::Image(image) => img(Arc::clone(image))
+            .size(size)
+            .flex_shrink_0()
+            .object_fit(ObjectFit::Contain)
+            .rounded(logical_px(size_px * 0.22))
+            .opacity(tint.a)
+            .into_any_element(),
+        ResolvedRepoIcon::Mask(bytes) => CreoIcon::from_svg_bytes(Arc::clone(bytes))
+            .size(CreoIconSize::Custom(size))
+            .color(tint)
+            .into_any_element(),
+        ResolvedRepoIcon::Builtin(name) => CreoIcon::new(*name)
+            .size(CreoIconSize::Custom(size))
+            .color(tint)
+            .into_any_element(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny_png(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba([10, 20, 30, 255]));
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    fn tiny_jpeg(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(w, h, image::Rgb([200, 10, 10]));
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Jpeg)
+            .unwrap();
+        out
+    }
+
+    fn icns(chunks: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (ty, data) in chunks {
+            body.extend_from_slice(*ty);
+            body.extend_from_slice(&((data.len() + 8) as u32).to_be_bytes());
+            body.extend_from_slice(data);
+        }
+        let mut out = b"icns".to_vec();
+        out.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
+        out.extend(body);
+        out
+    }
+
+    fn decode_with_gpui(format: gpui::ImageFormat, bytes: Vec<u8>) -> (u32, u32) {
+        let image = gpui::Image::from_bytes(format, bytes);
+        let data = image
+            .to_image_data(gpui::SvgRenderer::new(Arc::new(())))
+            .expect("gpui が decode できる");
+        let size = data.size(0);
+        (size.width.0 as u32, size.height.0 as u32)
+    }
+
+    #[test]
+    fn gpui_decodes_png_jpeg_and_svg() {
+        assert_eq!(
+            decode_with_gpui(gpui::ImageFormat::Png, tiny_png(5, 3)),
+            (5, 3)
+        );
+        assert_eq!(
+            decode_with_gpui(gpui::ImageFormat::Jpeg, tiny_jpeg(8, 4)),
+            (8, 4)
+        );
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12"><rect width="12" height="12" fill="#ff0000"/></svg>"##;
+        let (w, h) = decode_with_gpui(gpui::ImageFormat::Svg, svg.to_vec());
+        assert!(w > 0 && h > 0);
+    }
+
+    #[test]
+    fn raster_icons_are_downscaled_to_png() {
+        for (bytes, fmt) in [
+            (tiny_png(1024, 512), image::ImageFormat::Png),
+            (tiny_jpeg(300, 300), image::ImageFormat::Jpeg),
+        ] {
+            let Some(ResolvedRepoIcon::Image(img)) = raster_icon(&bytes, fmt) else {
+                panic!("raster を Image に解決する");
+            };
+            assert_eq!(img.format(), gpui::ImageFormat::Png);
+            let (w, h) = decode_with_gpui(gpui::ImageFormat::Png, img.bytes().to_vec());
+            assert!(w <= RASTER_MAX_PX && h <= RASTER_MAX_PX, "{w}x{h}");
+            assert_eq!(w, RASTER_MAX_PX, "長辺を上限に揃える");
+        }
+        let small = tiny_png(16, 16);
+        let Some(ResolvedRepoIcon::Image(img)) = raster_icon(&small, image::ImageFormat::Png)
+        else {
+            panic!()
+        };
+        assert_eq!(img.bytes(), small.as_slice(), "小さい PNG はそのまま");
+        assert!(raster_icon(b"not an image", image::ImageFormat::Png).is_none());
+    }
+
+    #[test]
+    fn icns_picks_png_chunk_nearest_64() {
+        let p16 = tiny_png(16, 16);
+        let p64 = tiny_png(64, 64);
+        let p1024 = tiny_png(2, 2); // 中身の寸法ではなく chunk type で選ぶ
+        let file = icns(&[
+            (b"icp4", p16.clone()),
+            (b"ic10", p1024.clone()),
+            (b"ic12", p64.clone()),
+            (b"is32", vec![1, 2, 3]),
+        ]);
+        assert_eq!(icns_best_png(&file), Some(p64));
+        // 64 が無ければ縮小で済む大きい方（128）を、拡大になる 32 より優先
+        let p128 = tiny_png(3, 3);
+        let file = icns(&[(b"icp5", tiny_png(1, 1)), (b"ic07", p128.clone())]);
+        assert_eq!(icns_best_png(&file), Some(p128));
+    }
+
+    #[test]
+    fn icns_with_only_legacy_or_broken_chunks_is_none() {
+        assert_eq!(
+            icns_best_png(&icns(&[(b"is32", vec![0; 20]), (b"ICN#", vec![0; 8])])),
+            None
+        );
+        // PNG を名乗る type でも中身が JPEG 2000 等なら候補にしない
+        assert_eq!(icns_best_png(&icns(&[(b"ic09", vec![0, 0, 0, 12])])), None);
+        assert_eq!(icns_best_png(b"nope"), None);
+        assert_eq!(icns_best_png(b""), None);
+        // 長さが嘘のチャンクで panic しない
+        let mut bad = icns(&[(b"ic12", tiny_png(1, 1))]);
+        bad[12..16].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(icns_best_png(&bad), None);
+        let mut bad = icns(&[(b"ic12", tiny_png(1, 1))]);
+        bad.truncate(20);
+        assert_eq!(icns_best_png(&bad), None);
+    }
+
+    #[test]
+    fn appiconset_contents_picks_nearest_64() {
+        let json = r#"{"images":[
+            {"filename":"16.png","size":"16x16","scale":"1x"},
+            {"filename":"32@2x.png","size":"32x32","scale":"2x"},
+            {"filename":"512@2x.png","size":"512x512","scale":"2x"},
+            {"size":"128x128","scale":"1x"},
+            {"filename":"x.pdf","size":"64x64","scale":"1x"}
+        ]}"#;
+        assert_eq!(appiconset_best(json).as_deref(), Some("32@2x.png"));
+        assert_eq!(
+            appiconset_best(r#"{"images":[{"filename":"a.png","size":"16x16"},{"filename":"b.png","size":"128x128"}]}"#)
+                .as_deref(),
+            Some("b.png")
+        );
+        assert_eq!(appiconset_best("{}"), None);
+        assert_eq!(appiconset_best("broken"), None);
+    }
+
+    #[test]
+    fn appiconset_dir_falls_back_to_png_widths_and_respects_jail() {
+        let repo = tempfile::tempdir().unwrap();
+        let set = repo.path().join("App.appiconset");
+        fs::create_dir_all(&set).unwrap();
+        fs::write(set.join("a.png"), tiny_png(16, 16)).unwrap();
+        fs::write(set.join("b.png"), tiny_png(70, 70)).unwrap();
+        let got = read_appiconset(repo.path(), "App.appiconset").unwrap();
+        assert_eq!(png_width(&got), Some(70));
+        // Contents.json が repo の外を指す filename を書いても読まない
+        fs::write(
+            set.join("Contents.json"),
+            r#"{"images":[{"filename":"../../evil.png","size":"64x64"}]}"#,
+        )
+        .unwrap();
+        let got = read_appiconset(repo.path(), "App.appiconset").unwrap();
+        assert_eq!(
+            png_width(&got),
+            Some(70),
+            "不正な filename は捨てて実ファイルから選ぶ"
+        );
+        let spec = IconSourceSpec::AppIconSet {
+            path: "App.appiconset".into(),
+        };
+        assert!(matches!(
+            resolve_icon(repo.path(), &spec),
+            Some(ResolvedRepoIcon::Image(_))
+        ));
+    }
+
+    #[test]
+    fn svg_mode_auto_detection() {
+        assert!(
+            svg_is_monochrome(r#"<svg><path d="M0 0"/></svg>"#),
+            "fill 未指定"
+        );
+        assert!(svg_is_monochrome(
+            r##"<svg fill="#000000"><path fill="#000000" d="M0"/></svg>"##
+        ));
+        assert!(svg_is_monochrome(
+            r#"<svg><path fill="currentColor" stroke="none"/></svg>"#
+        ));
+        assert!(svg_is_monochrome(
+            r#"<svg><path style="fill:#fff;stroke:none"/></svg>"#
+        ));
+        assert!(!svg_is_monochrome(
+            r##"<svg><path fill="#f00"/><path fill="#0f0"/></svg>"##
+        ));
+        assert!(!svg_is_monochrome(
+            r##"<svg><defs><linearGradient id="g"/></defs><path fill="url(#g)"/></svg>"##
+        ));
+        assert!(!svg_is_monochrome(r#"<svg><radialGradient/></svg>"#));
+        assert!(!svg_is_monochrome(
+            r##"<svg><path fill="#000" stroke="#f00"/></svg>"##
+        ));
+    }
+
+    #[test]
+    fn mask_svg_normalizes_current_color() {
+        assert_eq!(
+            normalize_mask_svg(r#"<path fill="currentColor" stroke="CURRENTCOLOR"/>"#),
+            r##"<path fill="#000000" stroke="#000000"/>"##
+        );
+    }
+
+    #[test]
+    fn svg_resolves_by_mode() {
+        let repo = tempfile::tempdir().unwrap();
+        fs::write(
+            repo.path().join("m.svg"),
+            r#"<svg><path fill="currentColor"/></svg>"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("c.svg"),
+            r##"<svg><path fill="#f00"/><path fill="#00f"/></svg>"##,
+        )
+        .unwrap();
+        let svg = |p: &str, mode| IconSourceSpec::Svg {
+            path: p.into(),
+            mode,
+        };
+        assert!(matches!(
+            resolve_icon(repo.path(), &svg("m.svg", IconMode::Auto)),
+            Some(ResolvedRepoIcon::Mask(_))
+        ));
+        assert!(matches!(
+            resolve_icon(repo.path(), &svg("c.svg", IconMode::Auto)),
+            Some(ResolvedRepoIcon::Image(_))
+        ));
+        assert!(matches!(
+            resolve_icon(repo.path(), &svg("c.svg", IconMode::Mask)),
+            Some(ResolvedRepoIcon::Mask(_))
+        ));
+        assert!(matches!(
+            resolve_icon(repo.path(), &svg("m.svg", IconMode::Color)),
+            Some(ResolvedRepoIcon::Image(_))
+        ));
+    }
+
+    #[test]
+    fn presets_luau_and_missing_files() {
+        let repo = tempfile::tempdir().unwrap();
+        let r = repo.path();
+        assert!(matches!(
+            preset_icon("terminal"),
+            Some(ResolvedRepoIcon::Builtin(_))
+        ));
+        assert!(matches!(
+            preset_icon("cat"),
+            Some(ResolvedRepoIcon::Mask(_))
+        ));
+        assert!(matches!(
+            preset_icon("Folder"),
+            Some(ResolvedRepoIcon::Builtin(_))
+        ));
+        assert!(preset_icon("no-such-icon").is_none());
+        assert!(
+            resolve_icon(
+                r,
+                &IconSourceSpec::Luau {
+                    path: "i.luau".into()
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            resolve_icon(
+                r,
+                &IconSourceSpec::Png {
+                    path: "none.png".into()
+                }
+            )
+            .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn icon_symlinked_outside_repo_is_not_read() {
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("x.png"), tiny_png(4, 4)).unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path().join("x.png"), repo.path().join("i.png"))
+            .unwrap();
+        assert!(
+            resolve_icon(
+                repo.path(),
+                &IconSourceSpec::Png {
+                    path: "i.png".into()
+                }
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn cache_throttles_fs_checks_and_reloads_on_change() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().to_str().unwrap().to_string();
+        let t0 = Instant::now();
+        let mut cache = RepoIconCache::default();
+
+        // .vp.kdl が無い repo は名前もアイコンも無し（文字のみ）
+        let b = cache.badge(&root, t0);
+        assert!(b.name.is_none() && b.icon.is_none());
+        assert_eq!(cache.loads, 1);
+
+        fs::write(repo.path().join("i.png"), tiny_png(4, 4)).unwrap();
+        fs::write(
+            repo.path().join(manifest::MANIFEST_FILE),
+            "name \"Mine\"\nicon \"i.png\"\n",
+        )
+        .unwrap();
+
+        // 間隔内は fs を見ない（作ったばかりの .vp.kdl もまだ出ない）
+        for ms in [0u64, 16, 1000, 2499] {
+            let b = cache.badge(&root, t0 + Duration::from_millis(ms));
+            assert!(b.name.is_none(), "{ms}ms ではキャッシュのまま");
+        }
+        assert_eq!(cache.loads, 1, "間隔内は読み直さない");
+
+        // 間隔を過ぎたら mtime が変わっているので読み直す
+        let t1 = t0 + RECHECK_INTERVAL;
+        let b = cache.badge(&root, t1);
+        assert_eq!(b.name.as_deref(), Some("Mine"));
+        assert!(matches!(b.icon, Some(ResolvedRepoIcon::Image(_))));
+        assert_eq!(b.display_name("vantage-point"), "Mine");
+        assert_eq!(cache.loads, 2);
+
+        // 何も変わらなければ間隔を過ぎても読み直さない（stat だけ）
+        let _ = cache.badge(&root, t1 + RECHECK_INTERVAL);
+        assert_eq!(cache.loads, 2);
+
+        // アセットだけ変わっても読み直す（mtime が確実に動くよう未来の時刻を書く）
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(repo.path().join("i.png"))
+            .unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        let _ = cache.badge(&root, t1 + RECHECK_INTERVAL * 2);
+        assert_eq!(cache.loads, 3);
+
+        // .vp.kdl を消せば文字だけに戻る
+        fs::remove_file(repo.path().join(manifest::MANIFEST_FILE)).unwrap();
+        let b = cache.badge(&root, t1 + RECHECK_INTERVAL * 3);
+        assert!(b.name.is_none() && b.icon.is_none());
+        assert_eq!(b.display_name("vantage-point"), "Vantage Point");
+    }
+
+    #[test]
+    fn cache_empty_path_does_nothing() {
+        let mut cache = RepoIconCache::default();
+        assert!(cache.badge("", Instant::now()).icon.is_none());
+        assert_eq!(cache.loads, 0);
+    }
+}

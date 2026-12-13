@@ -14,6 +14,7 @@ pub mod lanes_panel;
 pub mod lanes_tree;
 pub mod lrail;
 pub mod midi_navigation;
+pub mod repo_icon;
 pub mod rrail;
 pub mod rrail_subagents;
 pub mod session_title_edit;
@@ -568,6 +569,8 @@ pub struct VpShell {
     pub(crate) inspector_watch_task: Option<gpui::Task<()>>,
     pub(crate) inspector_watch_gen: u64,
     pub(crate) lanes_panel: lanes_panel::LanesPanelState,
+    /// repo ごとの `.vp.kdl`（表示名・アイコン）のスロットル付きキャッシュ。描画（`&self`）から引くので RefCell。
+    pub(crate) repo_icons: std::cell::RefCell<repo_icon::RepoIconCache>,
     pub(crate) lane_switcher: lane_switcher::LaneSwitcherState,
     pub(crate) lane_hud: lane_hud::LaneSwitchHudState,
     pub(crate) actions_panel: actions_panel::ActionsPanelState,
@@ -731,6 +734,7 @@ impl VpShell {
             inspector_watch_task: None,
             inspector_watch_gen: 0,
             lanes_panel,
+            repo_icons: std::cell::RefCell::default(),
             lane_switcher,
             lane_hud: lane_hud::LaneSwitchHudState::default(),
             actions_panel,

@@ -36,6 +36,107 @@ PROCESSINGS を開くと `CURRENT` が実コンテンツ高（上限 45%）に�
 CURRENT の見出し、PROCESSINGS / PAUSED の行、`⌘K` Switcher も表示名を使う。Switcher の絞り込みは
 表示名と元の slug、セッション名に当てる。
 
+## Repo アイコンと `.vp.kdl`（2026-12-14、mako 裁定 Q1〜Q4）
+
+Memory: mem_1ChzZvRSQVgABhcGCoFnPy（Wave 1）。Luau の手続き描画は Wave 2（mem_1ChzZvYGRseUdZqZqUvFAv）。
+
+### `.vp.kdl` — repo 共通マニフェスト（Git 管理）
+
+`<repo_root>/.vp.kdl` に repo の表示名・アイコンと、worktree 設定を書ける。解析の正本は
+`crates/vp-paths/src/manifest.rs`（`vp_paths::manifest`）で、daemon の `lane::config` と vp-app の
+`ui::repo_icon` が同じ関数を使う。GUI は daemon を通さず自分で読むので、アイコンや表示名の変更は
+daemon の再起動なしに出る。
+
+```kdl
+name "Vantage Point"                         // 表示名の上書き（無ければ display_repo_name）
+icon "assets/brand/generated/app-icon.png"   // svg / png / jpg / jpeg / icns / *.appiconset / luau
+icon "assets/mark.svg" mode="mask"           // SVG の描き方: auto（既定）| mask | color
+icon preset="terminal"                       // 組み込みアイコン
+model "assets/world/repo.glb"                // World 3D 用の席（.glb / .gltf。描画は Wave 2 以降）
+base-ref "main"                              // 以下は .vp/sub-files.kdl と同じ worktree 設定
+symlink ".env"
+copy "config/dev.toml"
+symlink-pattern "**/*.local.*"
+post-setup "bun install"
+```
+
+役割分担:
+
+| ファイル | 置き場 | 役割 |
+|---|---|---|
+| `.vp.kdl` | repo root（Git 管理、clone した全員に効く） | 表示名・アイコン・model、repo 共通の worktree 設定 |
+| `.vp/sub-files.kdl` | `.vp/`（gitignore、その checkout だけ） | 個人の上書き。旧 path（`.claude/sub-files.kdl`、`wing-files.kdl`）も fallback で読む |
+
+`load_config` の重ね方:
+
+- スカラー（`base-ref` / `post-setup`）は local `sub-files.kdl` にあれば local、無ければ `.vp.kdl`
+- list（`symlink` / `copy` / `symlink-pattern`）は `.vp.kdl` → local の順に重複を除いて連結
+- local `sub-files.kdl` が無く、`.vp.kdl` にも list が 1 件も無いとき（`name` / `icon` だけ等）は、
+  zero-config の default symlink（`.mcp.json` / `CLAUDE.local.md` / `.env`）を張る。local `sub-files.kdl` が
+  ある時は従来どおり default を merge しない
+- `.vp.kdl` が読めない・壊れている時は warn を出して無視する（lane 作成も GUI も止めない）。
+  local `sub-files.kdl` の解析失敗は従来どおりエラー
+
+vantage-point 自身の `.vp.kdl` は `name` と `icon` だけ。`base-ref "nightly"` は OSS の fork を考えて
+repo に焼き込まず、mako の checkout の `.vp/sub-files.kdl` に置く（2026-09-02 裁定を維持）。
+
+### path-jail
+
+`.vp.kdl` は clone した他人の repo から来る。
+
+- `icon` / `model` の path は repo 相対に限る。空・絶対 path（`/x`、`C:\x`、`\\server\share`）・`..` を
+  含む path は解析の段階でその node だけを落とす（`RepoManifest::rejected` に理由を残し、`name` などは
+  巻き添えにしない）
+- 実体を読む時は `canonicalize(repo_root / path)` が `canonicalize(repo_root)` の配下にあるかを見る。
+  repo 内の symlink が repo の外を指していれば読まない。`*.appiconset` の `Contents.json` が書く filename も同じ
+- `.vp.kdl` 由来の `symlink` / `copy` / `symlink-pattern` も、絶対 path と `..` を含むものは落とす
+- `post-setup` は `.vp.kdl` に書けば `vp lane new` で実行される（Q1 の裁定どおり）。clone した repo の
+  `.vp.kdl` に書かれたコマンドも走る点は、`mise` の task や npm の script と同じ種類の信頼の前提になる
+
+### メディアと描き方
+
+| 指定 | 描き方 |
+|---|---|
+| PNG / JPEG | 読み込み時に一辺 64px 以下へ縮小（Lanczos3）して PNG にし、`gpui::img` で色のまま描く |
+| `.icns` | 純 Rust のチャンクパーサで PNG チャンクだけを候補にし、64px に近いもの（縮小で済む大きい方を優先）を選ぶ。旧形式（RLE・JPEG 2000）しか無ければ出さない |
+| `*.appiconset` | `Contents.json` の `size × scale` から 64px に近い PNG を選ぶ。合わなければ実ファイルの PNG 幅で選ぶ |
+| SVG `mode="color"` / auto で多色 | `gpui::Image`（SVG）で色のまま描く |
+| SVG `mode="mask"` / auto で単色 | `currentColor` を黒にして `CreoIcon::from_svg_bytes` でテーマ色に tint |
+| `preset="…"` | `UserChatIcon` の slug と creo-ui 組み込みの slug 表。未知の slug は出さない |
+| `.luau` | Wave 1 は受け口だけ（何も出さない） |
+
+auto の判定: グラデーション・pattern・埋め込み画像・filter があれば多色。`fill` / `stroke` / `stop-color` の色
+（`none` / `transparent` / `currentColor` を除く）が 2 種類以上でも多色。それ以外は単色。
+
+画像は行の文字色のアルファを不透明度に使う（消灯・非選択の行で画像だけが明るく浮かないように）。
+
+### 置き場所 — Repo 名の直前
+
+`PresenceDot`（状態色・選択リング `◉`・第 1 段の幹 `TREE_L1_TRUNK_X` の起点）は左端のまま動かさず、
+アイコンは Repo 名の直前に置く。`.vp.kdl` か `icon` が無い Repo には何も出さない（文字だけ）。
+
+| 面 | 位置 | 一辺 |
+|---|---|---|
+| `CURRENT` の Project ヘッダ | `● [icon] Repo 名` | 13.5 |
+| `PROCESSINGS` root 行 | 図の Repo 名の前（行のネオンの文字色） | 13.5 |
+| `PROCESSINGS` sub-lane 行 | 地の Repo 名の前 | 11 |
+| `PAUSED` 行 | Repo 名の前 | 13 |
+| `⌘K` Switcher | root・停止中 = 図の前 13.5 / sub-lane = 地の前 11 | |
+| `Workspace` ヘッダ | 地クラスタ `Compass → icon → Repo 名` | 11.5 |
+
+`4×2` ピン・Titlebar 中央ピル・`LaneSwitchHud` には出さない（密度と可読性を優先、Q3）。
+`.vp.kdl` の `name` はアイコンを出す上の面にだけ効く（ピン・Titlebar・HUD は従来の `display_repo_name`）。
+
+### キャッシュ — 描画のたびに fs に触らない
+
+`VpShell.repo_icons`（`RepoIconCache`）が repo ごとに表示名・解決済みアイコン・最後に確かめた時刻・
+`.vp.kdl` とアセットの mtime を持つ。
+
+- 前回の確認から 2.5 秒（`RECHECK_INTERVAL`）未満なら `stat` もしない（`vp-rhythm` の 60fps の席替え中も同じ）
+- 過ぎていれば `.vp.kdl` とアセットの mtime だけを見て、変わった時だけ読み直す
+- 再読込のための timer は持たない。描画が起きた時にだけ確かめるので、静止時に frame を要求しない
+  （変更は次に描画が起きた時に出る）
+
 ## セッション名（利用者が付ける名前）
 
 lane の名前枠（`lead` / slug が出ていた所）には、利用者が明示的に付けたセッション名を優先して出す。

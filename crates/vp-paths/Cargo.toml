@@ -12,6 +12,10 @@ description = "VP の config / data / state path 解決 (XDG Base Directory 準�
 # 軽量依存のみ (vp-app に重量 crate を持ち込まないための独立 crate)。
 dirs = "6"
 tracing = { workspace = true }
+# `.vp.kdl`（repo 共通マニフェスト）の解析。vantage-point も同じ版を使っているので新しい crate は増えない。
+club-kdl = { workspace = true }
+# path-jail の canonicalize（Windows の `\\?\` verbatim prefix を付けない。clippy.toml の規約）。vantage-point と同じ版。
+dunce = "1"
 
 # spawn 用 PATH の補強で registry の Machine / User PATH を読み直す（RegGetValueW、spawn_env.rs）。
 # vantage-point / vp-app も同じ 0.62 を使っているので、新しい crate は増えない（feature が合流するだけ）。

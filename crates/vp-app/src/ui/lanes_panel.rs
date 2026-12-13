@@ -52,6 +52,9 @@ use super::lanes_tree::{
     render_tree_gutter, render_tree_stub_overlay,
 };
 pub use super::midi_navigation::parse_hex_rgba;
+use super::repo_icon::{
+    REPO_ICON_FIGURE_PX, REPO_ICON_GROUND_PX, REPO_ICON_PAUSED_PX, repo_icon_element,
+};
 use crate::chat::model::ChatState;
 use crate::daemon_wire::{LaneInfo, LaneSessionEntryWire};
 use crate::generated::sidebar_ipc::LocalUrlsResult;
@@ -712,8 +715,10 @@ pub(crate) struct FlatRowLabels {
 /// あればそれ）は地トーンで横に添える（どの Repo の行も `lead` から始まって見分けがつかない、を避ける）。
 /// sub-lane 行は session 名（無ければ sub-lane 名）が主役で、Repo の表示名を地に添える。
 #[must_use]
+///
+/// `repo_display` は表示名（`.vp.kdl` の `name`、無ければ [`display_repo_name`]。[`super::repo_icon::RepoBadge::display_name`]）。
 pub(crate) fn flat_row_labels(
-    repo_name: &str,
+    repo_display: String,
     lane: &LaneInfo,
     custom_title: Option<&str>,
 ) -> FlatRowLabels {
@@ -721,11 +726,11 @@ pub(crate) fn flat_row_labels(
     if is_sub_lane(lane) {
         FlatRowLabels {
             primary: lane_label,
-            secondary: display_repo_name(repo_name),
+            secondary: repo_display,
         }
     } else {
         FlatRowLabels {
-            primary: display_repo_name(repo_name),
+            primary: repo_display,
             secondary: lane_label,
         }
     }
@@ -4533,8 +4538,12 @@ fn render_focus_repo_card(
         repo_presence(repo.state.as_deref())
     };
 
-    // Ground repo header: dot + repo.name + count on left; ground-toned ⏸ / + / ↻ / 🗑 on right。
+    // `.vp.kdl` の表示名・アイコン（無ければ従来の文字だけ）
+    let badge = shell.repo_badge(&repo.path);
+
+    // Ground repo header: dot + [icon] + repo.name + count on left; ground-toned ⏸ / + / ↻ / 🗑 on right。
     // ラベル行の高さを固定し、dot が常に縦中央（第 1 段の幹の生え際の基準）に来るようにする。
+    // アイコンは dot の右（Repo 名の直前）に置くので、dot の位置 = 幹の起点は動かない。
     let repo_label = div()
         .flex_1()
         .min_w_0()
@@ -4551,6 +4560,11 @@ fn render_focus_repo_card(
                 .diameter(PROJECT_DOT_DIAMETER_PX),
             ),
         )
+        .children(repo_icon_element(
+            &badge,
+            REPO_ICON_FIGURE_PX,
+            to_rgba(theme.text_secondary),
+        ))
         .child(
             div()
                 .flex_1()
@@ -4560,7 +4574,7 @@ fn render_focus_repo_card(
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(to_rgba(theme.text_secondary))
                 .truncate()
-                .child(SharedString::from(display_repo_name(&repo.name))),
+                .child(SharedString::from(badge.display_name(&repo.name))),
         )
         .children(if stalled {
             Some(
@@ -4941,6 +4955,7 @@ fn render_flat_current_row(
             pause_repo(shell, pause_path.clone(), cx);
         }));
 
+        let starting_badge = shell.repo_badge(&repo.path);
         return div()
             .id(SharedString::from(format!(
                 "flat-starting-{row_idx}-{}",
@@ -4975,6 +4990,11 @@ fn render_flat_current_row(
                             .diameter(7.5),
                         ),
                     )
+                    .children(repo_icon_element(
+                        &starting_badge,
+                        REPO_ICON_FIGURE_PX,
+                        to_rgba(theme.text_secondary),
+                    ))
                     .child(
                         div()
                             .min_w_0()
@@ -4983,7 +5003,7 @@ fn render_flat_current_row(
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(to_rgba(theme.text_secondary))
                             .truncate()
-                            .child(SharedString::from(display_repo_name(&repo.name))),
+                            .child(SharedString::from(starting_badge.display_name(&repo.name))),
                     )
                     .child(
                         div()
@@ -5031,7 +5051,12 @@ fn render_flat_current_row(
         &shell.ui_focused_session,
         &shell.ui.sidebar_state.session_titles,
     );
-    let labels = flat_row_labels(&repo.name, lane, custom_title.as_deref());
+    let badge = shell.repo_badge(&repo.path);
+    let labels = flat_row_labels(
+        badge.display_name(&repo.name),
+        lane,
+        custom_title.as_deref(),
+    );
     let is_active = !shell.ui.sidebar_state.devices_active
         && shell.ui.sidebar_state.active_lane_address.as_deref() == Some(addr.as_str());
     let needs_you = is_lane_needs_you(&shell.ui.sidebar_state, &shell.ui.wire_unread_counts, lane);
@@ -5078,6 +5103,12 @@ fn render_flat_current_row(
             neon,
             &theme,
         ))
+        // root 行は Repo 名が図 → 図の前にアイコン（行のネオン状態の文字色で塗る）
+        .children(if is_sub {
+            None
+        } else {
+            repo_icon_element(&badge, REPO_ICON_FIGURE_PX, row_style.title)
+        })
         .child(
             div()
                 .min_w_0()
@@ -5114,7 +5145,14 @@ fn render_flat_current_row(
                 .flex()
                 .items_center()
                 .gap(logical_px(3.0));
-            if !is_sub {
+            if is_sub {
+                // sub-lane 行は Repo 名が地 → 地の Repo 名の前に小さいアイコン
+                ground = ground.children(repo_icon_element(
+                    &badge,
+                    REPO_ICON_GROUND_PX,
+                    to_rgba(theme.text_tertiary).alpha(neon.meta_alpha()),
+                ));
+            } else {
                 ground = ground.child(render_lead_compass(10.0, neon.meta_alpha(), &theme));
             }
             ground.child(secondary)
@@ -5386,6 +5424,8 @@ fn render_paused_shelf(
 
         for (idx, repo) in paused_repos.iter().enumerate() {
             let repo_path = repo.path.clone();
+            let badge = shell.repo_badge(&repo.path);
+            let repo_display = badge.display_name(&repo.name);
             let focus_resume_path = repo_path.clone();
             let bg_resume_path = repo_path.clone();
             let del_path = repo_path.clone();
@@ -5400,7 +5440,7 @@ fn render_paused_shelf(
                 .role(Role::Button)
                 .aria_label(SharedString::from(format!(
                     "Resume and focus {}",
-                    display_repo_name(&repo.name)
+                    repo_display.clone()
                 )))
                 .flex_1()
                 .min_w_0()
@@ -5421,6 +5461,11 @@ fn render_paused_shelf(
                         .diameter(6.0),
                     ),
                 )
+                .children(repo_icon_element(
+                    &badge,
+                    REPO_ICON_PAUSED_PX,
+                    to_rgba(theme.text_secondary),
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -5430,7 +5475,7 @@ fn render_paused_shelf(
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(to_rgba(theme.text_secondary))
                         .truncate()
-                        .child(SharedString::from(display_repo_name(&repo.name))),
+                        .child(SharedString::from(repo_display.clone())),
                 );
 
             let paused_row = if confirming_delete {
@@ -5488,7 +5533,7 @@ fn render_paused_shelf(
             } else {
                 let bg_resume_btn = micro_ground_icon_btn(
                     format!("paused-resume-bg-{idx}-{}", repo.path),
-                    format!("Resume {} in background", display_repo_name(&repo.name)),
+                    format!("Resume {} in background", repo_display.clone()),
                     CreoIconName::Play,
                     false,
                     &theme,
@@ -5510,7 +5555,7 @@ fn render_paused_shelf(
                     .child(
                         micro_ground_icon_btn(
                             format!("paused-del-{idx}-{}", repo.path),
-                            format!("Remove {}", display_repo_name(&repo.name)),
+                            format!("Remove {}", repo_display.clone()),
                             CreoIconName::Trash,
                             false,
                             &theme,
@@ -7425,14 +7470,18 @@ mod tests {
     #[test]
     fn flat_row_labels_lead_with_display_repo_name_for_root_and_lane_name_for_sub() {
         // root（lead）行: 一次認知は Repo の表示名。lead は地トーンで横に添えるだけ
-        let root = flat_row_labels("creo-memories", &test_lane("creo-memories", "lead"), None);
+        let root = flat_row_labels(
+            display_repo_name("creo-memories"),
+            &test_lane("creo-memories", "lead"),
+            None,
+        );
         assert_eq!(root.primary, "Creo Memories");
         assert_eq!(root.secondary, "lead");
 
         // sub-lane 行: 主役は sub-lane 名、地に Repo の表示名
         let sub = test_lane("ladyland", "starter-set-transport");
         assert!(is_sub_lane(&sub));
-        let labels = flat_row_labels("ladyland", &sub, None);
+        let labels = flat_row_labels(display_repo_name("ladyland"), &sub, None);
         assert_eq!(labels.primary, "starter-set-transport");
         assert_eq!(labels.secondary, "Ladyland");
     }
@@ -7441,7 +7490,7 @@ mod tests {
     fn flat_row_labels_put_custom_session_title_in_the_lane_slot() {
         // root: Repo は主役のまま、地の lead 枠が session 名になる
         let root = flat_row_labels(
-            "creo-memories",
+            display_repo_name("creo-memories"),
             &test_lane("creo-memories", "lead"),
             Some("設計"),
         );
@@ -7449,7 +7498,7 @@ mod tests {
         assert_eq!(root.secondary, "設計");
         // sub: session 名が主役、地に Repo
         let sub = test_lane("ladyland", "starter-set-transport");
-        let labels = flat_row_labels("ladyland", &sub, Some("輸送の直し"));
+        let labels = flat_row_labels(display_repo_name("ladyland"), &sub, Some("輸送の直し"));
         assert_eq!(labels.primary, "輸送の直し");
         assert_eq!(labels.secondary, "Ladyland");
     }
