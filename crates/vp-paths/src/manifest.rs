@@ -36,6 +36,9 @@ use club_kdl::KdlDeserialize;
 /// repo root に置くマニフェストのファイル名。
 pub const MANIFEST_FILE: &str = ".vp.kdl";
 
+/// `.vp.kdl` の大きさの上限。人が書く設定なので 64 KiB で十分。
+pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+
 // ── data ─────────────────────────────────────────────────────────────────────────────────────
 
 /// SVG アイコンの描き方。PNG / JPEG / icns には意味を持たない。
@@ -256,10 +259,6 @@ struct RawBaseRef {
 struct RawManifest {
     #[kdl(child, name = "name")]
     name: Option<RawName>,
-    #[kdl(child, name = "icon")]
-    icon: Option<RawIcon>,
-    #[kdl(child, name = "model")]
-    model: Option<RawModel>,
     #[kdl(children, name = "symlink")]
     symlinks: Vec<RawSymlink>,
     #[kdl(children, name = "copy")]
@@ -270,6 +269,22 @@ struct RawManifest {
     post_setup: Option<RawPostSetup>,
     #[kdl(child, name = "base-ref")]
     base_ref: Option<RawBaseRef>,
+}
+
+// `icon` / `model` は型の不正（`icon 42`、引数なしの `model` 等）でも他の node を巻き添えにしないよう、
+// 別の document として読む（[`parse_manifest`]）。
+#[derive(Debug, KdlDeserialize)]
+#[kdl(document)]
+struct RawIconDoc {
+    #[kdl(child, name = "icon")]
+    icon: Option<RawIcon>,
+}
+
+#[derive(Debug, KdlDeserialize)]
+#[kdl(document)]
+struct RawModelDoc {
+    #[kdl(child, name = "model")]
+    model: Option<RawModel>,
 }
 
 // ── calculations ─────────────────────────────────────────────────────────────────────────────
@@ -380,26 +395,47 @@ fn non_empty(s: String) -> Option<String> {
 
 /// `.vp.kdl` の中身を解析する（calculation）。
 ///
-/// KDL として壊れていれば `Err(Parse)`。`icon` / `model` の不正はその node だけを落として
+/// KDL として壊れている、または `name` / worktree 設定の型が不正なら `Err(Parse)`。
+/// `icon` / `model` の不正（path・拡張子・mode の値・型の不正）はその node だけを落として
 /// [`RepoManifest::rejected`] に積む（表示名や worktree 設定まで巻き添えにしない）。
+/// 同じ node が複数あれば先頭だけを使う。
 pub fn parse_manifest(content: &str) -> Result<RepoManifest, ManifestError> {
+    // 構文エラーと worktree 設定・name の型の不正はここで全体の Err（sub-files.kdl と同じ厳しさ）
     let raw: RawManifest =
         club_kdl::from_str(content).map_err(|e| ManifestError::Parse(e.to_string()))?;
     let mut rejected = Vec::new();
-    let icon = raw.icon.and_then(|i| match parse_icon(i) {
-        Ok(spec) => Some(spec),
+    let icon = match club_kdl::from_str::<RawIconDoc>(content) {
+        Ok(doc) => doc.icon.and_then(|i| match parse_icon(i) {
+            Ok(spec) => Some(spec),
+            Err(e) => {
+                rejected.push(e);
+                None
+            }
+        }),
         Err(e) => {
-            rejected.push(e);
+            rejected.push(ManifestError::InvalidSpec {
+                field: "icon",
+                message: e.to_string(),
+            });
             None
         }
-    });
-    let model = raw.model.and_then(|m| match parse_model(m) {
-        Ok(p) => Some(p),
+    };
+    let model = match club_kdl::from_str::<RawModelDoc>(content) {
+        Ok(doc) => doc.model.and_then(|m| match parse_model(m) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                rejected.push(e);
+                None
+            }
+        }),
         Err(e) => {
-            rejected.push(e);
+            rejected.push(ManifestError::InvalidSpec {
+                field: "model",
+                message: e.to_string(),
+            });
             None
         }
-    });
+    };
     Ok(RepoManifest {
         name: raw.name.and_then(|n| non_empty(n.value)),
         icon,
@@ -426,13 +462,44 @@ pub fn manifest_path(repo_root: &Path) -> PathBuf {
 }
 
 /// `.vp.kdl` を読んで解析する。ファイルが無ければ `Ok(None)`。
+///
+/// `.vp.kdl` も clone した他人の repo から来るので、読む前に確かめる:
+/// - 実体（symlink を辿った先）が repo の中にあること（`/dev/zero` や `~/.ssh/…` への symlink を読まない）
+/// - 通常のファイルであること（device や FIFO で読み込みが終わらない、を防ぐ）
+/// - [`MAX_MANIFEST_BYTES`] 以下であること（上限 + 1 byte までしか読まない）
 pub fn load_manifest(repo_root: &Path) -> Result<Option<RepoManifest>, ManifestError> {
     let path = manifest_path(repo_root);
-    let content = match fs::read_to_string(&path) {
-        Ok(c) => c,
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(ManifestError::Io(e.to_string())),
+    }
+    let real = match resolve_jailed(repo_root, MANIFEST_FILE, "manifest") {
+        Ok(p) => p,
+        // 壊れた symlink（指す先が無い）は「無い」と同じに扱う
+        Err(ManifestError::Io(_)) if !path.exists() => return Ok(None),
+        Err(e) => return Err(e),
     };
+    let file = fs::File::open(&real).map_err(|e| ManifestError::Io(e.to_string()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ManifestError::Io(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(ManifestError::Io(format!(
+            "{MANIFEST_FILE} が通常のファイルではない"
+        )));
+    }
+    let mut content = String::new();
+    io::Read::read_to_string(
+        &mut io::Read::take(file, MAX_MANIFEST_BYTES + 1),
+        &mut content,
+    )
+    .map_err(|e| ManifestError::Io(e.to_string()))?;
+    if content.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(ManifestError::Io(format!(
+            "{MANIFEST_FILE} が大きすぎる（上限 {MAX_MANIFEST_BYTES} bytes）"
+        )));
+    }
     parse_manifest(&content).map(Some)
 }
 
@@ -619,6 +686,25 @@ post-setup "bun install"
     }
 
     #[test]
+    fn type_errors_in_icon_or_model_drop_only_that_node() {
+        for bad in [
+            "model",
+            "model 1",
+            "icon 42",
+            "icon \"a.png\" mode=1",
+            "icon \"a.png\" preset=3",
+        ] {
+            let m = parse_manifest(&format!("name \"Keep\"\nbase-ref \"nightly\"\n{bad}\n"))
+                .unwrap_or_else(|e| panic!("{bad} で全体を落とさない: {e}"));
+            assert_eq!(m.name.as_deref(), Some("Keep"), "{bad}");
+            assert_eq!(m.base_ref.as_deref(), Some("nightly"), "{bad}");
+            assert_eq!(m.icon, None, "{bad}");
+            assert_eq!(m.model, None, "{bad}");
+            assert_eq!(m.rejected.len(), 1, "{bad} の理由を残す");
+        }
+    }
+
+    #[test]
     fn model_is_path_jailed_and_typed() {
         assert_eq!(
             parse("model \"w/a.gltf\"").model.as_deref(),
@@ -670,6 +756,65 @@ post-setup "bun install"
             Err(ManifestError::Parse(_))
         ));
         assert_eq!(load_manifest_lenient(tmp.path()), None);
+    }
+
+    #[test]
+    fn load_manifest_refuses_oversized_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut big = String::from("name \"x\"\n");
+        big.push_str(&"// pad\n".repeat((MAX_MANIFEST_BYTES as usize) / 7 + 1));
+        fs::write(tmp.path().join(MANIFEST_FILE), &big).unwrap();
+        assert!(matches!(
+            load_manifest(tmp.path()),
+            Err(ManifestError::Io(_))
+        ));
+        assert_eq!(load_manifest_lenient(tmp.path()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_manifest_refuses_symlink_outside_repo_and_devices() {
+        let repo = tempfile::tempdir().unwrap();
+        // /dev/zero への symlink（終わらない読み込み）を読まない
+        std::os::unix::fs::symlink("/dev/zero", repo.path().join(MANIFEST_FILE)).unwrap();
+        let started = std::time::Instant::now();
+        assert!(load_manifest(repo.path()).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        // repo の外の通常ファイルへの symlink も読まない
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("m.kdl"), "name \"Outside\"\n").unwrap();
+        let repo2 = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("m.kdl"),
+            repo2.path().join(MANIFEST_FILE),
+        )
+        .unwrap();
+        assert!(matches!(
+            load_manifest(repo2.path()),
+            Err(ManifestError::OutsideRepo { .. })
+        ));
+
+        // repo の中を指す symlink は読む。壊れた symlink は「無い」
+        let repo3 = tempfile::tempdir().unwrap();
+        fs::write(repo3.path().join("real.kdl"), "name \"In\"\n").unwrap();
+        std::os::unix::fs::symlink(
+            repo3.path().join("real.kdl"),
+            repo3.path().join(MANIFEST_FILE),
+        )
+        .unwrap();
+        assert_eq!(
+            load_manifest(repo3.path())
+                .unwrap()
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("In")
+        );
+        let repo4 = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(repo4.path().join("none"), repo4.path().join(MANIFEST_FILE))
+            .unwrap();
+        assert_eq!(load_manifest(repo4.path()), Ok(None));
     }
 
     #[test]

@@ -745,21 +745,27 @@ pub(crate) fn render_lane_switcher_overlay(
                     );
                 }
             } else {
-                top_line = top_line
-                    .children(repo_icon_element(
-                        &badge,
-                        REPO_ICON_FIGURE_PX,
-                        to_rgba(theme.text_tertiary),
-                    ))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                            .font_weight(gpui::FontWeight::NORMAL)
-                            .text_color(to_rgba(theme.text_tertiary))
-                            .child(SharedString::from(cand.title)),
-                    );
+                // 停止中の Repo: `▶ [icon] Repo 名`（アイコンは Repo 名の直前）
+                let tertiary = to_rgba(theme.text_tertiary);
+                let label = |text: String| {
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                        .font_weight(gpui::FontWeight::NORMAL)
+                        .text_color(tertiary)
+                        .child(SharedString::from(text))
+                };
+                top_line = match (
+                    cand.is_stopped_repo,
+                    repo_icon_element(&badge, REPO_ICON_FIGURE_PX, tertiary),
+                ) {
+                    (true, Some(icon)) => top_line
+                        .child(div().flex_shrink_0().child(label("▶".to_string())))
+                        .child(icon)
+                        .child(label(cand.repo_name.clone())),
+                    _ => top_line.child(label(cand.title)),
+                };
             }
 
             if cand.is_active {

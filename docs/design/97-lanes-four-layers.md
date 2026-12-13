@@ -89,6 +89,10 @@ repo に焼き込まず、mako の checkout の `.vp/sub-files.kdl` に置く（
   巻き添えにしない）
 - 実体を読む時は `canonicalize(repo_root / path)` が `canonicalize(repo_root)` の配下にあるかを見る。
   repo 内の symlink が repo の外を指していれば読まない。`*.appiconset` の `Contents.json` が書く filename も同じ
+- `.vp.kdl` 自体も、実体（symlink を辿った先）が repo の中の通常ファイルで 64 KiB 以下のときだけ読む
+  （`/dev/zero` への symlink で読み込みが終わらない、を防ぐ）。`icon` / `model` の型の不正（`icon 42`、
+  引数なしの `model` 等）もその node だけを落とす
+- ラスターは縦横 4096px を超えるものを decode しない（上の表）
 - `.vp.kdl` 由来の `symlink` / `copy` / `symlink-pattern` も、絶対 path と `..` を含むものは落とす
 - `post-setup` は `.vp.kdl` に書けば `vp lane new` で実行される（Q1 の裁定どおり）。clone した repo の
   `.vp.kdl` に書かれたコマンドも走る。npm の script と同じく、実行前の確認（`mise trust` のようなもの）は無い
@@ -98,7 +102,7 @@ repo に焼き込まず、mako の checkout の `.vp/sub-files.kdl` に置く（
 | 指定 | 描き方 |
 |---|---|
 | PNG / JPEG | 読み込み時に一辺 64px 以下へ縮小（CatmullRom）して PNG にし、`gpui::img` で色のまま描く。縦横が 4096px を超える画像は decode せずに出さない（圧縮率の高い巨大画像で描画を止めない） |
-| `.icns` | 純 Rust のチャンクパーサで PNG チャンクだけを候補にし、64px に近いもの（縮小で済む大きい方を優先）を選ぶ。旧形式（RLE・JPEG 2000）しか無ければ出さない |
+| `.icns` | 純 Rust のチャンクパーサで PNG チャンクだけを候補にし、64px に近いもの（拡大になる小さい方は距離を 4 倍に見て、縮小で済む大きい方に寄せる）を選ぶ。旧形式（RLE・JPEG 2000）しか無ければ出さない |
 | `*.appiconset` | `Contents.json` の `size × scale` から 64px に近い PNG を選ぶ。合わなければ実ファイルの PNG 幅で選ぶ |
 | SVG `mode="color"` / auto で多色 | resvg で長辺 64px の PNG に描いて（縦横比は保つ）、色のまま描く。gpui の SVG 画像は SVG 自身の大きさで描くため、表示に見合う大きさへここで揃える |
 | SVG `mode="mask"` / auto で単色 | `currentColor` を黒にして `CreoIcon::from_svg_bytes` でテーマ色に tint |
@@ -121,7 +125,7 @@ auto の判定: グラデーション・pattern・埋め込み画像・filter �
 | `PROCESSINGS` root 行 | 図の Repo 名の前（行のネオンの文字色） | 13.5 |
 | `PROCESSINGS` sub-lane 行 | 地の Repo 名の前 | 11 |
 | `PAUSED` 行 | Repo 名の前 | 13 |
-| `⌘K` Switcher | root・停止中 = 図の前 13.5 / sub-lane = 地の前 11 | |
+| `⌘K` Switcher | root = 図の前 13.5、停止中 = `▶ [icon] Repo 名` 13.5 / sub-lane = 地の前 11 | |
 | `Workspace` ヘッダ | 地クラスタ `Compass → icon → Repo 名` | 11.5 |
 
 `4×2` ピン・Titlebar 中央ピル・`LaneSwitchHud` には出さない（密度と可読性を優先、Q3）。
