@@ -1905,6 +1905,12 @@ pub(crate) fn lane_status_label(lane: &LaneInfo, awaiting_input: bool) -> LaneSt
     LaneStatusLabel::new("idle", Neutral)
 }
 
+/// 左サイドバーの lane 行のタイトル（calculation）。lead を示す印は付けず lane 名だけを出す
+/// （lead かどうかは木の位置（project 直下）と太字の lane 名で分かる）。
+pub(crate) fn lane_title_label(lane_name: &str) -> String {
+    lane_name.to_string()
+}
+
 /// 地ワンライナー（now ─ 状態語 ─ Board 未読）の中身（data）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LaneStatusLine {
@@ -3004,12 +3010,6 @@ fn render_focus_lane_item(
         .copied()
         .unwrap_or(0);
     let wire_unread = shell.ui.wire_unread_counts.get(&addr).copied().unwrap_or(0);
-    let is_origin = shell
-        .ui
-        .sidebar_state
-        .origin_by_repo
-        .get(&repo_path)
-        .is_some_and(|o| o == &lane.address.name);
     let now_line = lane_now_text(&shell.ui.sidebar_state, lane);
     let wire_open = shell.lanes_panel.open_wire_lane.as_ref() == Some(&lane_scope_key);
     let links_open = shell.lanes_panel.open_links_lane.as_ref() == Some(&lane_scope_key);
@@ -3032,11 +3032,7 @@ fn render_focus_lane_item(
         to_rgba(theme.text_primary)
     };
 
-    let title_label = if is_origin {
-        format!("★ {}", lane.address.name)
-    } else {
-        lane.address.name.clone()
-    };
+    let title_label = lane_title_label(&lane.address.name);
 
     let status_line = build_lane_status_line(
         lane_status_label(lane, awaiting),
@@ -5351,6 +5347,17 @@ mod tests {
         // 止まっている lane でも、出荷済み（ready）は stopped より優先して出す
         let stale = status_test_lane("stopped", None, Some("completed"), None);
         assert_eq!(lane_status_label(&stale, false).text, "ready");
+    }
+
+    #[test]
+    fn lane_title_label_is_plain_lane_name_for_origin_and_sub() {
+        // origin（lead）でも sub でも、左サイドバーの lane 名に「★ 」を前置しない
+        assert_eq!(lane_title_label("lead"), "lead");
+        assert_eq!(
+            lane_title_label("gpui-pill-and-sidebar-star"),
+            "gpui-pill-and-sidebar-star"
+        );
+        assert!(!lane_title_label("lead").starts_with('★'));
     }
 
     #[test]
