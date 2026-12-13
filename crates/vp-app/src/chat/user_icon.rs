@@ -2,7 +2,7 @@
 //!
 //! - data: [`UserChatIcon`] プリセット 8 種と slug / ラベル、埋め込み SVG。
 //! - calculations: [`UserChatIcon::from_setting`]（未知・未設定は `User` に倒す）。
-//! - actions なし（描画は [`user_chat_icon`] で `CreoIcon` を組むだけ）。
+//! - 描画: [`user_chat_icon`]（`CreoIcon` を組む）と [`render_user_chat_badge`]（ヘッダーのバッジ）。状態は持たない。
 //!
 //! creo-ui の組み込みに無い 5 種（User / UserCircle / Headphones / Cat / Coffee）は
 //! Phosphor Icons Regular（256×256、`@iconify-json/ph` 1.2.2）のパスをそのまま埋め込む。
