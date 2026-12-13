@@ -77,12 +77,15 @@ PROCESSINGS の lane 行で別の lane へ切り替えても引き出しは自�
 4×2・CURRENT・PROCESSINGS のどこでも、光るのは選択中の 1 lane だけ。選択の緑は面積を最小にする
 （mako 裁定「BかAだな。Bから見てみたい」、Todo `mem_1ChzLF5sppqfVZyqd6uSXw`）。
 
-- 選択中（CURRENT・PROCESSINGS の行）: 緑の面・全周の緑枠・緑ティント文字は使わない。無彩色の暗面
-  （`surface_bg_emphasis`）、無彩色の枠（`surface_border`）、純白のタイトル（`text_primary`）。緑は
-  左縁に灯す `brand_primary` の短冊 LED 1 粒（2×12px、`NEON_LED_PILL_W_PX` / `NEON_LED_PILL_H_PX`）だけで、
-  カード全長ではなく 1 行目（タイトル行）の縦中央に置く。CURRENT のツリーの枝の通電色はそのまま
-- 選択中（4×2 のマス）: 緑は使わない（面・枠・文字・左端の縦バーを撤去）。暗面・枠・純白ラベルは行と同じで、
-  点灯するのは `#n` と下辺 2px のバーのピン固有色だけ
+- 選択中（CURRENT・PROCESSINGS の行）: 行の面・枠・タイトルに緑は使わない。無彩色の暗面
+  （`surface_bg_emphasis`）、無彩色の枠（`surface_border`）、純白のタイトル（`text_primary`）。lane の選択を
+  示す緑は、左縁に灯す `brand_primary` の短冊 LED 1 粒（2×12px、`NEON_LED_PILL_W_PX` / `NEON_LED_PILL_H_PX`）
+  だけで、カード全長ではなく 1 行目（タイトル行）の縦中央に置く。CURRENT のツリーの枝の通電色はそのまま
+- 選択中（4×2 のマス）: マスの面・枠・ラベルに緑は使わず、左端の縦バーも撤去した。暗面・枠・純白ラベルは行と同じで、
+  選択を示すのは `#n` と下辺 2px のバーのピン固有色だけ
+- 選択の表現とは別の信号は、選択中の行・マスの中でも自分の色を持つ: 稼働中 Subagent のドット
+  （`brand_primary`、下の「子の状態・数のグルーピングドット」）と、セッションチップの選択中の 1 つ
+  （`brand_primary_subtle` の面・`brand_primary` の枠。lane ではなく session の選択）
 - 非選択: 枠を消さず、未点灯のガラス管の輪郭（`surface_border_subtle` × 0.45）と暗面（`surface_bg_subtle` × 0.28）を残す。
   タイトルは `text_secondary` × 0.78、地メタは 0.52、PresenceDot とバッジは 0.48。ホバーで予熱
   （`surface_bg_emphasis` × 0.65 / `surface_border` × 0.75。選択中の 1.0 と半段の差をつける）
@@ -109,7 +112,7 @@ PROCESSINGS の lane 行で別の lane へ切り替えても引き出しは自�
 | CURRENT の Repo 見出し | sub-lane カプセルだけ（以前の lane 数の数字を置き換える。stalled のときは `stalled` のまま） |
 | CURRENT の `lead` 行 | sub-lane を `▸` で折りたたんでいる間だけ、隠れている sub-lane と、その配下の稼働中 Subagent の総数 |
 | PROCESSINGS の行 | root 行 = その Repo の全 sub-lane + `lead` 自身の稼働中 Subagent。sub-lane 行 = その sub-lane 自身の稼働中 Subagent |
-| 4×2 のマス（2 行目、状態語の左、コンパクト） | root のピン = その Repo の全 sub-lane + Repo 全体の稼働中 Subagent。sub-lane のピン = その sub-lane 自身の稼働中 Subagent。off のマスは出さない |
+| 4×2 のマス（2 行目、状態語の左、コンパクト） | root のピン = その Repo の全 sub-lane + Repo 全体の稼働中 Subagent。sub-lane のピン = その sub-lane 自身の稼働中 Subagent。offline のマスには出さない |
 
 ## CURRENT カード上縁の右→左彗星と Center との対称脈動（mako 追補 B、2026-12-13）
 
