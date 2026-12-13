@@ -85,7 +85,7 @@ PROCESSINGS の lane 行で別の lane へ切り替えても引き出しは自�
   選択を示すのは `#n` と下辺 2px のバーのピン固有色だけ
 - 選択の表現とは別の信号は、選択中の行・マスの中でも自分の色を持つ: 稼働中 Subagent のドット
   （`brand_primary`、下の「子の状態・数のグルーピングドット」）と、セッションチップの選択中の 1 つ
-  （`brand_primary_subtle` の面・`brand_primary` の枠。lane ではなく session の選択）
+  （`brand_primary_subtle` の面・`brand_primary` の枠・緑ティントの文字。lane ではなく session の選択）
 - 非選択: 枠を消さず、未点灯のガラス管の輪郭（`surface_border_subtle` × 0.45）と暗面（`surface_bg_subtle` × 0.28）を残す。
   タイトルは `text_secondary` × 0.78、地メタは 0.52、PresenceDot とバッジは 0.48。ホバーで予熱
   （`surface_bg_emphasis` × 0.65 / `surface_border` × 0.75。選択中の 1.0 と半段の差をつける）
