@@ -18,7 +18,9 @@ use gpui::{
 };
 
 use super::VpShell;
-use super::lanes_panel::{lane_branch_trimmed, render_lane_agent_icon};
+use super::lanes_panel::{
+    is_sub_lane, lane_branch_trimmed, render_lane_agent_icon, render_lead_compass,
+};
 use super::workspace_panes::{
     SessionAttention, TabClick, resolve_session_attention, session_mode_label, session_tab_text,
     tab_click_kind,
@@ -101,9 +103,9 @@ pub(crate) const fn promote_lead_shortcut_hint(is_macos: bool) -> &'static str {
 #[must_use]
 pub(crate) fn promote_lead_button_label(show_shortcut_hints: bool, is_macos: bool) -> String {
     if show_shortcut_hints {
-        format!("★ Lead に昇格 {}", promote_lead_shortcut_hint(is_macos))
+        format!("Lead に昇格 {}", promote_lead_shortcut_hint(is_macos))
     } else {
-        "★ Lead に昇格".to_string()
+        "Lead に昇格".to_string()
     }
 }
 
@@ -322,22 +324,30 @@ pub(crate) fn render_ground_chip(
     }
 }
 
-/// 地側の読むだけの印（`★ Lead` など）。操作チップと同じ寸法で、押せる見た目にしない。
+/// 地側の読むだけの印（`Compass` + `Lead` など）。操作チップと同じ寸法で、押せる見た目にしない。
 pub(crate) fn render_ground_badge(
     label: impl Into<SharedString>,
+    icon: Option<CreoIconName>,
     theme: &creo_ui_gpui::CreoTheme,
 ) -> AnyElement {
-    div()
+    let mut el = div()
         .flex_shrink_0()
         .h(logical_px(20.0))
         .px(logical_px(6.0))
         .flex()
         .items_center()
+        .gap(logical_px(4.0))
         .whitespace_nowrap()
         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-        .text_color(to_rgba(theme.text_tertiary))
-        .child(label.into())
-        .into_any_element()
+        .text_color(to_rgba(theme.text_tertiary));
+    if let Some(icon) = icon {
+        el = el.child(
+            CreoIcon::new(icon)
+                .size(CreoIconSize::Xs)
+                .color(creo_ui_gpui::to_hsla(theme.text_tertiary)),
+        );
+    }
+    el.child(label.into()).into_any_element()
 }
 
 /// Board チップの文言。
@@ -442,18 +452,30 @@ pub(crate) fn render_workspace(
         .flex()
         .items_center()
         .gap(logical_px(tokens::SPACING_S));
-    // ①（地）Repo 名
-    if !repo_display.is_empty() {
-        header_left = header_left.child(
-            div()
-                .min_w_0()
-                .flex_shrink(0.25)
-                .truncate()
-                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                .font_weight(gpui::FontWeight::NORMAL)
-                .text_color(to_rgba(theme.text_tertiary))
-                .child(SharedString::from(repo_display)),
-        );
+    // ①（地）Repo 名。root（Lead）lane は同じ地クラスタの先頭に `Compass` を置く
+    let is_root_lane = !is_sub_lane(&lane);
+    if is_root_lane || !repo_display.is_empty() {
+        let mut repo_cluster = div()
+            .min_w_0()
+            .flex_shrink(0.25)
+            .flex()
+            .items_center()
+            .gap(logical_px(4.0));
+        if is_root_lane {
+            repo_cluster = repo_cluster.child(render_lead_compass(11.0, 1.0, &theme));
+        }
+        if !repo_display.is_empty() {
+            repo_cluster = repo_cluster.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                    .font_weight(gpui::FontWeight::NORMAL)
+                    .text_color(to_rgba(theme.text_tertiary))
+                    .child(SharedString::from(repo_display)),
+            );
+        }
+        header_left = header_left.child(repo_cluster);
     }
     // ②（図）Lane 名 — 最も縮みにくい主役。ダブルクリックで session 名を編集する。
     let title_el = match shell.render_session_title_editor(
@@ -841,13 +863,8 @@ fn render_session_tab(
         main = main.child(icon);
     }
     if tab.show_lead_mark {
-        main = main.child(
-            div()
-                .flex_shrink_0()
-                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                .text_color(to_rgba(theme.brand_primary))
-                .child("★"),
-        );
+        // root（Lead）session の印は地側の `Compass`（図にしない）
+        main = main.child(render_lead_compass(10.0, 1.0, theme));
     }
     main = main.child(
         div()
@@ -1205,7 +1222,7 @@ fn render_console_pane_body(
             render_ground_chip(
                 SharedString::from(format!("ws-term-promote-lead-{}", entry.key)),
                 promote_label,
-                None,
+                Some(CreoIconName::Compass),
                 false,
                 false,
                 &theme,
@@ -1215,7 +1232,11 @@ fn render_console_pane_body(
             })),
         );
     } else if should_show_lead_badge(reg, entry.key) {
-        toolbar_right = toolbar_right.child(render_ground_badge("★ Lead", &theme));
+        toolbar_right = toolbar_right.child(render_ground_badge(
+            "Lead",
+            Some(CreoIconName::Compass),
+            &theme,
+        ));
     }
 
     toolbar_right = toolbar_right
@@ -2105,13 +2126,10 @@ mod tests {
         assert_eq!(promote_lead_shortcut_keystroke(true), "cmd-shift-p");
         assert_eq!(promote_lead_shortcut_keystroke(false), "alt-shift-p");
 
-        assert_eq!(promote_lead_button_label(true, true), "★ Lead に昇格 ⇧⌘P");
-        assert_eq!(
-            promote_lead_button_label(true, false),
-            "★ Lead に昇格 ⇧Alt+P"
-        );
-        assert_eq!(promote_lead_button_label(false, true), "★ Lead に昇格");
-        assert_eq!(promote_lead_button_label(false, false), "★ Lead に昇格");
+        assert_eq!(promote_lead_button_label(true, true), "Lead に昇格 ⇧⌘P");
+        assert_eq!(promote_lead_button_label(true, false), "Lead に昇格 ⇧Alt+P");
+        assert_eq!(promote_lead_button_label(false, true), "Lead に昇格");
+        assert_eq!(promote_lead_button_label(false, false), "Lead に昇格");
     }
 
     #[test]

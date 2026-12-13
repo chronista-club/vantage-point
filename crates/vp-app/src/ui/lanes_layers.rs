@@ -257,10 +257,27 @@ pub const NEON_OFF_OUTLINE_ALPHA: f32 = 0.45;
 pub const NEON_OFF_FILL_ALPHA: f32 = 0.28;
 /// ホバーで予熱したときのタイトルの不透明度。
 pub const NEON_PREHEAT_TITLE_ALPHA: f32 = 0.92;
-/// 通電中の行のタイトル横（左縁）に灯す短冊 LED ピルの幅。
-pub const NEON_LED_PILL_W_PX: f32 = 2.0;
-/// 短冊 LED ピルの高さ。カード全長ではなく 1 行目（タイトル行）の縦中央に合わせて置く。
-pub const NEON_LED_PILL_H_PX: f32 = 12.0;
+/// 通電中の lane の `PresenceDot` を囲む外周リング（`◉`、`brand_primary`）の張り出し。
+/// dot の外側に暗い隙間を挟んで 1px のリングを描く（8px dot なら外径 13px）。
+/// リングは dot の箱に重ねるだけで、行のレイアウト（幅・高さ・幹の X）は変えない。
+pub const DOT_SELECTION_RING_OUTSET_PX: f32 = 2.5;
+
+/// 外周リングの外径（calculation）。
+#[must_use]
+pub fn dot_selection_ring_diameter(dot_diameter_px: f32) -> f32 {
+    dot_diameter_px + DOT_SELECTION_RING_OUTSET_PX * 2.0
+}
+
+/// dot の真下から子へ下ろす縦幹の生え際を、何 px 下げるか（calculation）。
+/// 通電中はリングの下端から生やし、内側の暗い隙間を幹が貫かないようにする。
+#[must_use]
+pub const fn dot_ring_stub_drop(neon: NeonState) -> f32 {
+    if neon.is_on() {
+        DOT_SELECTION_RING_OUTSET_PX
+    } else {
+        0.0
+    }
+}
 
 /// lane の発光状態を決める（calculation）。選択中の 1 lane だけ `On`。非選択でも
 /// needs_you か wire 未読があればパイロット球を灯す。
@@ -489,6 +506,8 @@ pub struct SessionChip {
     pub label: String,
     pub selected: bool,
     pub running: bool,
+    /// lane の root（Lead）session か。チップ先頭に地側の `Compass` を添える。
+    pub is_root: bool,
 }
 
 /// lane のセッションが 2 つ以上あるときだけ、チップ列を作る（calculation）。
@@ -512,6 +531,7 @@ pub fn session_chips(reg: Option<&LaneSessionsWire>, ui_focused: u32) -> Vec<Ses
             ),
             selected: s.key == ui_focused,
             running: s.progress.as_ref().is_some_and(|p| p.phase == "working"),
+            is_root: s.key == reg.root,
         })
         .collect()
 }
@@ -681,6 +701,34 @@ mod tests {
     }
 
     #[test]
+    fn dot_selection_ring_stays_inside_row_padding_and_keeps_trunk_x() {
+        use crate::ui::lanes_tree::{
+            LANE_ROW_BORDER_PX, LEAD_DOT_DIAMETER_PX, LEAD_ROW_PAD_LEFT_PX, SUB_ROW_PAD_LEFT_PX,
+            TREE_L2_TRUNK_X,
+        };
+        // リングは行の左 padding の内側に収まる（枠線に食い込まない）
+        const { assert!(DOT_SELECTION_RING_OUTSET_PX < LEAD_ROW_PAD_LEFT_PX) };
+        const { assert!(DOT_SELECTION_RING_OUTSET_PX < SUB_ROW_PAD_LEFT_PX) };
+        // 8px dot なら外径 13px（内側に暗い隙間 + 1px のリング）
+        assert_eq!(dot_selection_ring_diameter(LEAD_DOT_DIAMETER_PX), 13.0);
+        // 第 2 段の幹 X は dot の中心のまま（リングはレイアウトを動かさない）
+        assert_eq!(
+            TREE_L2_TRUNK_X,
+            LANE_ROW_BORDER_PX + LEAD_ROW_PAD_LEFT_PX + LEAD_DOT_DIAMETER_PX * 0.5
+        );
+    }
+
+    #[test]
+    fn tree_stub_drops_below_the_ring_only_when_neon_is_on() {
+        assert_eq!(
+            dot_ring_stub_drop(NeonState::On),
+            DOT_SELECTION_RING_OUTSET_PX
+        );
+        assert_eq!(dot_ring_stub_drop(NeonState::Off { pilot: false }), 0.0);
+        assert_eq!(dot_ring_stub_drop(NeonState::Off { pilot: true }), 0.0);
+    }
+
+    #[test]
     fn neon_lights_only_the_selected_lane_and_pilots_needs_you_or_wire() {
         assert_eq!(lane_neon(true, true, 3), NeonState::On);
         assert_eq!(lane_neon(false, false, 0), NeonState::Off { pilot: false });
@@ -810,15 +858,25 @@ mod tests {
                     label: "#1 Chat".into(),
                     selected: false,
                     running: false,
+                    is_root: true,
                 },
                 SessionChip {
                     key: 2,
                     label: "#2 Console".into(),
                     selected: true,
                     running: true,
+                    is_root: false,
                 },
             ]
         );
+
+        // Lead に昇格した後は、昇格先のチップが Lead（Compass の印）になる
+        let promoted = LaneSessionsWire { root: 2, ..multi };
+        let roots: Vec<bool> = session_chips(Some(&promoted), 1)
+            .iter()
+            .map(|c| c.is_root)
+            .collect();
+        assert_eq!(roots, vec![false, true]);
     }
 
     // ── 子の状態・数のグルーピングドット ──

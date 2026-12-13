@@ -23,7 +23,7 @@ use super::devices_panel::{
 use super::lanes_layers::display_repo_name;
 use super::lanes_panel::{
     is_lane_needs_you, is_lane_working, is_sub_lane, lane_branch_trimmed, lane_now_text,
-    ordered_repos,
+    ordered_repos, render_lead_compass,
 };
 use super::midi_navigation::parse_hex_rgba;
 use super::{NavSection, SwitcherCancel, SwitcherConfirm, SwitcherDown, SwitcherUp, VpShell};
@@ -688,15 +688,26 @@ pub(crate) fn render_lane_switcher_overlay(
                         .child(SharedString::from(figure)),
                 );
                 if !ground.is_empty() {
+                    // root（Lead）lane は地ラベルの先頭に地側の `Compass` を添える
+                    let mut ground_el = div()
+                        .min_w_0()
+                        .flex_shrink(1.0)
+                        .flex()
+                        .items_center()
+                        .gap(logical_px(3.0));
+                    if cand.is_root_lane {
+                        ground_el = ground_el.child(render_lead_compass(10.5, 1.0, &theme));
+                    }
                     top_line = top_line.child(
-                        div()
-                            .min_w_0()
-                            .flex_shrink(1.0)
-                            .truncate()
-                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                            .font_weight(gpui::FontWeight::NORMAL)
-                            .text_color(to_rgba(theme.text_tertiary))
-                            .child(SharedString::from(ground)),
+                        ground_el.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                                .font_weight(gpui::FontWeight::NORMAL)
+                                .text_color(to_rgba(theme.text_tertiary))
+                                .child(SharedString::from(ground)),
+                        ),
                     );
                 }
             } else {

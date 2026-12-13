@@ -18,7 +18,7 @@ use gpui::{
 use super::VpShell;
 use super::devices_panel::{PinSettings, pin_number_of_target, restore_pin_settings};
 use super::lanes_layers::display_repo_name;
-use super::lanes_panel::{is_lane_needs_you, is_lane_working};
+use super::lanes_panel::{is_lane_needs_you, is_lane_working, is_sub_lane, render_lead_compass};
 use super::midi_navigation::parse_hex_rgba;
 use super::workspace::find_active_lane_in;
 use crate::pane::SidebarState;
@@ -70,6 +70,8 @@ pub(crate) struct TitlebarLanePillModel {
     pub(crate) needs_you: bool,
     pub(crate) working: bool,
     pub(crate) has_active_lane: bool,
+    /// active lane が root（Lead）lane か。地ラベルに `Compass` を添える。
+    pub(crate) is_root_lane: bool,
     pub(crate) shortcut_hint: &'static str,
     pub(crate) aria_label: String,
 }
@@ -126,6 +128,7 @@ pub(crate) fn resolve_titlebar_lane_pill(
             needs_you,
             working,
             has_active_lane: true,
+            is_root_lane: !is_sub_lane(lane),
             shortcut_hint,
             aria_label,
         };
@@ -139,6 +142,7 @@ pub(crate) fn resolve_titlebar_lane_pill(
         needs_you: false,
         working: false,
         has_active_lane: false,
+        is_root_lane: false,
         shortcut_hint,
         aria_label: format!("Switch Lane ({shortcut_hint})"),
     }
@@ -273,17 +277,29 @@ fn render_active_lane_pill(
                     .text_color(to_rgba(theme.text_primary))
                     .child(SharedString::from(model.lane_label)),
             );
-        if let Some(repo_label) = model.repo_label {
-            label_row = label_row.child(
-                div()
-                    .min_w_0()
-                    .flex_shrink(1.0)
-                    .truncate()
-                    .text_size(logical_px(10.5))
-                    .font_weight(FontWeight::NORMAL)
-                    .text_color(to_rgba(theme.text_tertiary))
-                    .child(SharedString::from(repo_label)),
-            );
+        if model.is_root_lane || model.repo_label.is_some() {
+            // 地ラベル（Repo 表示名）。root（Lead）lane は先頭に地側の `Compass` を添える
+            let mut ground = div()
+                .min_w_0()
+                .flex_shrink(1.0)
+                .flex()
+                .items_center()
+                .gap(logical_px(3.0));
+            if model.is_root_lane {
+                ground = ground.child(render_lead_compass(10.5, 1.0, &theme));
+            }
+            if let Some(repo_label) = model.repo_label {
+                ground = ground.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(logical_px(10.5))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .child(SharedString::from(repo_label)),
+                );
+            }
+            label_row = label_row.child(ground);
         }
         pill = pill.child(label_row);
     } else {
@@ -510,6 +526,7 @@ mod tests {
         let fallback =
             resolve_titlebar_lane_pill(&state, &HashMap::new(), &HashMap::new(), &empty_pins, true);
         assert!(!fallback.has_active_lane);
+        assert!(!fallback.is_root_lane);
         assert_eq!(fallback.lane_label, "Switch Lane…");
         assert_eq!(fallback.repo_label, None);
         assert_eq!(fallback.pin_number, None);
@@ -527,6 +544,7 @@ mod tests {
         );
         assert!(unpinned_root.has_active_lane);
         assert_eq!(unpinned_root.lane_label, "lead");
+        assert!(unpinned_root.is_root_lane);
         assert_eq!(unpinned_root.repo_label.as_deref(), Some("Vantage Point"));
         assert_eq!(unpinned_root.pin_number, None);
         assert_eq!(unpinned_root.shortcut_hint, "Ctrl+K");
@@ -558,6 +576,7 @@ mod tests {
         assert_eq!(pinned_sub.pin_number, Some(3));
         assert_eq!(pinned_sub.pin_color_hex.as_deref(), Some("#f59e0b"));
         assert_eq!(pinned_sub.lane_label, "gpui-font");
+        assert!(!pinned_sub.is_root_lane);
         assert_eq!(pinned_sub.repo_label.as_deref(), Some("Vantage Point"));
         assert_eq!(
             pinned_sub.aria_label,

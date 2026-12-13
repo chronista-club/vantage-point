@@ -35,12 +35,13 @@ use super::devices_panel::{
 pub use super::devices_panel::{first_free_pin_slot, pin_number_of, pin_number_of_target};
 use super::editor_host::EditorMetrics;
 use super::lanes_layers::{
-    CHILD_DOTS_MAX, CHILD_DOTS_MAX_COMPACT, ChildDotTone, ChildDotsSummary, FLIP_FRAME, FlipTrack,
-    MeasuredRow, NEON_LED_PILL_H_PX, NEON_LED_PILL_W_PX, NEON_OFF_FILL_ALPHA,
+    CHILD_DOTS_MAX, CHILD_DOTS_MAX_COMPACT, ChildDotTone, ChildDotsSummary,
+    DOT_SELECTION_RING_OUTSET_PX, FLIP_FRAME, FlipTrack, MeasuredRow, NEON_OFF_FILL_ALPHA,
     NEON_OFF_OUTLINE_ALPHA, NEON_PREHEAT_TITLE_ALPHA, NeonState, ProcessingSortKey, TailAlpha,
     apply_frozen_order, capped_count_and_overflow, child_dot_tone, compute_flip_starts,
-    display_repo_name, lane_neon, lane_order_key, order_processing_repos, pin_slot_state_word,
-    session_chips, sub_status_tokens, tail_alpha, visible_dots_and_overflow,
+    display_repo_name, dot_ring_stub_drop, dot_selection_ring_diameter, lane_neon, lane_order_key,
+    order_processing_repos, pin_slot_state_word, session_chips, sub_status_tokens, tail_alpha,
+    visible_dots_and_overflow,
 };
 use super::lanes_tree::{
     FocusLaneRole, LANE_ROW_BORDER_PX, LANE_TITLE_LINE_PX, LEAD_DOT_DIAMETER_PX,
@@ -1049,8 +1050,49 @@ impl LanesPanelState {
 }
 
 pub(crate) fn is_sub_lane(lane: &LaneInfo) -> bool {
-    let name = lane.address.name.as_str();
-    name != vp_paths::ROOT_LANE_NAME && !vp_paths::LEGACY_ROOT_LANE_NAMES.contains(&name)
+    !is_root_lane_name(lane.address.name.as_str())
+}
+
+/// lane 名が root（Lead）lane の名前か（旧 root 名も含む）。
+pub(crate) fn is_root_lane_name(name: &str) -> bool {
+    name == vp_paths::ROOT_LANE_NAME || vp_paths::LEGACY_ROOT_LANE_NAMES.contains(&name)
+}
+
+/// ピン先・切替先が root（Lead）lane か（calculation）。live lane があればそれで、無ければアドレス
+/// 末尾の lane 名で決める（末尾が空なら表示名と同じく `lead` に倒す）。
+pub(crate) fn lane_target_is_root(live_lane: Option<&LaneInfo>, address: &str) -> bool {
+    live_lane.map_or_else(
+        || {
+            let tail = address
+                .rsplit('/')
+                .next()
+                .map(str::trim)
+                .filter(|seg| !seg.is_empty())
+                .unwrap_or(vp_paths::ROOT_LANE_NAME);
+            is_root_lane_name(tail)
+        },
+        |lane| !is_sub_lane(lane),
+    )
+}
+
+/// root（Lead）lane を示す地側の印（`Compass`）。図（白いタイトル）にせず、`text_tertiary` の
+/// 控えめなサイズで置く。`alpha` は行の地の不透明度（`neon.meta_alpha()` / `alpha.body`）。
+pub(crate) fn render_lead_compass(
+    size_px: f32,
+    alpha: f32,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .opacity(alpha)
+        .child(
+            CreoIcon::new(CreoIconName::Compass)
+                .size(CreoIconSize::Custom(logical_px(size_px)))
+                .color(to_hsla(theme.text_tertiary)),
+        )
+        .into_any_element()
 }
 
 /// High-level instrument-deck status for each of the `#1..#8` pin deck slots.
@@ -1850,9 +1892,11 @@ fn lane_status_tail(
 }
 
 /// 選択中 repo の Focus 行 2 行目: `now ─ 状態語 · ▣n`（now 不在時は状態語から左詰め）。
+/// `lead_compass_px` を渡すと、行の先頭に root（Lead）lane の地側 `Compass` を置く。
 fn render_lane_status_line_row(
     line: &LaneStatusLine,
     indent_px: f32,
+    lead_compass_px: Option<f32>,
     alpha: TailAlpha,
     theme: &creo_ui_gpui::CreoTheme,
 ) -> AnyElement {
@@ -1864,6 +1908,9 @@ fn render_lane_status_line_row(
         .flex()
         .items_center()
         .gap(logical_px(4.0));
+    if let Some(px) = lead_compass_px {
+        row = row.child(render_lead_compass(px, alpha.body, theme));
+    }
     if let Some(now) = line.now.as_ref() {
         row = row.child(
             div()
@@ -1887,6 +1934,8 @@ struct GroundMetaStyle {
     agent_icon_px: f32,
     branch_icon_px: f32,
     include_git_counters: bool,
+    /// root（Lead）lane の地側 `Compass` を行の先頭（Agent アイコンの手前）に置くときのサイズ。
+    lead_compass_px: Option<f32>,
 }
 
 /// 席の属性（agent · model · ⑂ branch）の地メタ行。`status` を渡すと（非選択の Flat 行）、
@@ -1920,6 +1969,9 @@ fn render_lane_ground_meta_row(
         .flex()
         .items_center()
         .gap(logical_px(4.0));
+    if let Some(px) = style.lead_compass_px {
+        row = row.child(render_lead_compass(px, alpha.body, theme));
+    }
 
     if let Some(icon_el) = agent_icon {
         let mut icon_box = div()
@@ -2705,6 +2757,10 @@ fn render_pin_deck_cell(
                 .flex_row()
                 .items_center()
                 .gap(logical_px(3.0));
+            // root（Lead）lane のピンは、2 行目の左端に地側の `Compass` を置く（1 行目の図には置かない）
+            if !is_offline && lane_target_is_root(live_lane, &target.address) {
+                ground_row = ground_row.child(render_lead_compass(9.0, neon.meta_alpha(), &theme));
+            }
             ground_row = ground_row.child(
                 div()
                     .flex_1()
@@ -3173,7 +3229,7 @@ struct NeonRowStyle {
 impl NeonRowStyle {
     fn new(neon: NeonState, theme: &creo_ui_gpui::CreoTheme) -> Self {
         // 選択中は緑の面・全周の緑枠・緑ティント文字を使わず、無彩色の暗面 + 純白タイトルにする。
-        // 緑はタイトル横の短冊 LED（[`with_neon_led_pill`]）1 粒だけに絞る（最小面積の選択表現）。
+        // 緑は Status Dot の外周リング（[`render_lane_presence_dot`]）1 本だけに絞る（最小面積の選択表現）。
         let (bg, border, title) = if neon.is_on() {
             (
                 to_rgba(theme.surface_bg_emphasis),
@@ -3212,27 +3268,49 @@ const NEON_PREHEAT_BG_ALPHA: f32 = 0.65;
 /// 非選択ホバー予熱の枠の不透明度。
 const NEON_PREHEAT_BORDER_ALPHA: f32 = 0.75;
 
-/// 通電中の行の左縁、1 行目（タイトル行）の縦中央に `brand_primary` の短冊 LED を 1 粒灯す。
-/// `top_px` は行の上端から LED の上端までの距離。
-fn with_neon_led_pill(
-    row: gpui::Div,
+/// lane の `PresenceDot`。通電中だけ外周に `brand_primary` のリング（`◉`）を重ねる。
+/// 外側の箱は dot の直径のままで、選択の有無でレイアウト（幅・高さ・中心）は動かない。
+/// リングは箱の外へ張り出すので、祖先の `overflow_hidden` には [`with_dot_ring_clearance`] を掛ける。
+fn render_lane_presence_dot(
+    id: SharedString,
+    state: PresenceState,
+    diameter_px: f32,
     neon: NeonState,
-    top_px: f32,
     theme: &creo_ui_gpui::CreoTheme,
-) -> gpui::Div {
-    if !neon.is_on() {
-        return row;
+) -> AnyElement {
+    let mut dot = div()
+        .relative()
+        .flex_shrink_0()
+        .w(logical_px(diameter_px))
+        .h(logical_px(diameter_px))
+        .child(
+            div()
+                .opacity(neon.signal_alpha())
+                .child(PresenceDot::new(id, state).diameter(diameter_px)),
+        );
+    if neon.is_on() {
+        let ring = dot_selection_ring_diameter(diameter_px);
+        dot = dot.child(
+            div()
+                .absolute()
+                .top(logical_px(-DOT_SELECTION_RING_OUTSET_PX))
+                .left(logical_px(-DOT_SELECTION_RING_OUTSET_PX))
+                .w(logical_px(ring))
+                .h(logical_px(ring))
+                .rounded_full()
+                .border_1()
+                .border_color(to_rgba(theme.brand_primary)),
+        );
     }
-    row.relative().child(
-        div()
-            .absolute()
-            .left_0()
-            .top(logical_px(top_px))
-            .w(logical_px(NEON_LED_PILL_W_PX))
-            .h(logical_px(NEON_LED_PILL_H_PX))
-            .rounded_full()
-            .bg(to_rgba(theme.brand_primary)),
-    )
+    dot.into_any_element()
+}
+
+/// `overflow_hidden` の箱の左縁に dot が接しているとき、外周リングの張り出しぶんだけ箱を左へ広げる
+/// （負の margin と同じ量の padding で、中身の位置は 1px も動かさない）。
+/// 幅は `flex_1` か親の stretch に任せること。`w_full` と併用すると右端が張り出しぶん縮む。
+fn with_dot_ring_clearance(el: gpui::Div) -> gpui::Div {
+    el.ml(logical_px(-DOT_SELECTION_RING_OUTSET_PX))
+        .pl(logical_px(DOT_SELECTION_RING_OUTSET_PX))
 }
 
 /// `SubStatusWire` の地トークン列（`Tier B · ~3 · ↑2 · ↓1 · merged`）。
@@ -3320,8 +3398,9 @@ fn render_session_chips_row(
             )))
             .role(Role::Tab)
             .aria_label(SharedString::from(format!(
-                "{}{}",
+                "{}{}{}",
                 chip.label,
+                if chip.is_root { " (Lead)" } else { "" },
                 if chip.running { " (working)" } else { "" }
             )))
             .flex_shrink_0()
@@ -3353,6 +3432,10 @@ fn render_session_chips_row(
             }));
         if !selected {
             el = el.hover(move |s| s.bg(hover_bg));
+        }
+        // root（Lead）session のチップだけ、先頭に極小の地側 `Compass` を添える
+        if chip.is_root {
+            el = el.child(render_lead_compass(9.5, 1.0, &theme));
         }
         if chip.running {
             el = el.child(
@@ -3733,22 +3816,22 @@ fn render_focus_lane_item(
     } else {
         SUB_DOT_DIAMETER_PX
     };
-    let mut title_row = div()
-        .w_full()
+    // 幅は親（`left_select`、flex_col）の stretch に任せる。`w_full` にすると負の margin で右端が
+    // 張り出しぶん縮む（[`with_dot_ring_clearance`]）
+    let title_row = div()
         .min_w_0()
         .overflow_hidden()
         .flex()
         .items_center()
         .gap(logical_px(4.0))
-        .child(
-            div().flex_shrink_0().opacity(neon.signal_alpha()).child(
-                PresenceDot::new(
-                    SharedString::from(format!("lane-dot-{lane_uid}")),
-                    lane_presence(lane, awaiting),
-                )
-                .diameter(dot_diameter),
-            ),
-        );
+        .child(render_lane_presence_dot(
+            SharedString::from(format!("lane-dot-{lane_uid}")),
+            lane_presence(lane, awaiting),
+            dot_diameter,
+            neon,
+            &theme,
+        ));
+    let mut title_row = with_dot_ring_clearance(title_row);
 
     if is_lead && has_subs {
         let toggle_tree_repo = repo_path.clone();
@@ -3847,7 +3930,8 @@ fn render_focus_lane_item(
         title_row = title_row.child(dots);
     }
 
-    let mut left_select = div()
+    // 外周リングが dot の左に張り出すので、`overflow_hidden` の箱を張り出しぶん左へ広げる
+    let mut left_select = with_dot_ring_clearance(div())
         .id(SharedString::from(format!("lane-row-{lane_uid}")))
         .flex_1()
         .min_w_0()
@@ -3869,15 +3953,10 @@ fn render_focus_lane_item(
     // 2 行目（今の動き）: now ─ 状態語 · ▣n を地トーンの 1 行に
     // 地は消灯の明度に落とすが、パイロット球の lane の `you` だけは 1.0 で灯す
     let line_alpha = tail_alpha(neon, status_line.status.text);
-    left_select = left_select.child(render_lane_status_line_row(
-        &status_line,
-        14.0,
-        line_alpha,
-        &theme,
-    ));
-
-    if metrics.show_branch_meta
-        && let Some(ground_meta) = render_lane_ground_meta_row(
+    // root（Lead）lane の地側 `Compass`: 地メタ行があればその先頭、無ければ status 地行の先頭に置く
+    let lead_compass_px = (!is_sub).then_some(10.5);
+    let ground_meta = if metrics.show_branch_meta {
+        render_lane_ground_meta_row(
             lane,
             &shell.ui.chat_models,
             GroundMetaStyle {
@@ -3886,14 +3965,23 @@ fn render_focus_lane_item(
                 branch_icon_px: 10.5,
                 // ↑↓ / dirty は下の地トークン行（`sub_status_tokens`）が出すので、ここでは branch だけ
                 include_git_counters: false,
+                lead_compass_px,
             },
             None,
             line_alpha,
             &theme,
         )
-    {
-        left_select = left_select.child(ground_meta);
-    }
+    } else {
+        None
+    };
+    left_select = left_select.child(render_lane_status_line_row(
+        &status_line,
+        14.0,
+        lead_compass_px.filter(|_| ground_meta.is_none()),
+        line_alpha,
+        &theme,
+    ));
+    left_select = left_select.children(ground_meta);
 
     // 地トークン（Tier / ~dirty / ↑↓ / merged）
     if let Some(tokens_row) = lane
@@ -4161,9 +4249,6 @@ fn render_focus_lane_item(
         })
         .collect();
 
-    // 短冊 LED はカード全長ではなく 1 行目（タイトル行）の縦中央に置く
-    let led_top = (row_py + (LANE_TITLE_LINE_PX - NEON_LED_PILL_H_PX) * 0.5).max(2.0);
-    let lane_row = with_neon_led_pill(lane_row, neon, led_top, &theme);
     let subagents = running_subagents_of_lane(lane, &shell.ui.chat_models);
     let mut row_body = div().relative().flex_1().min_w_0();
     if !is_lead {
@@ -4186,10 +4271,11 @@ fn render_focus_lane_item(
                     + 1.0,
             )
         };
+        // 通電中は外周リングの下端から生やす（内側の暗い隙間を幹が貫かない）
         row_body = row_body.child(render_tree_stub_overlay(
             0.0,
             dot_x,
-            stub_top,
+            stub_top + dot_ring_stub_drop(neon),
             TreeGuideStyle::for_branch(&theme, opts.tuning, false, true, 0.43),
         ));
     }
@@ -4198,7 +4284,7 @@ fn render_focus_lane_item(
         row_body = row_body.child(render_tree_stub_overlay(
             0.0,
             TREE_L2_TRUNK_X,
-            stub_top,
+            stub_top + dot_ring_stub_drop(neon),
             TreeGuideStyle::for_branch(&theme, opts.tuning, false, working, 0.43),
         ));
     }
@@ -4897,15 +4983,13 @@ fn render_flat_current_row(
         .flex()
         .items_center()
         .gap(logical_px(5.0))
-        .child(
-            div().flex_shrink_0().opacity(neon.signal_alpha()).child(
-                PresenceDot::new(
-                    SharedString::from(format!("flat-dot-{lane_uid}")),
-                    flat_dot_state,
-                )
-                .diameter(7.5),
-            ),
-        )
+        .child(render_lane_presence_dot(
+            SharedString::from(format!("flat-dot-{lane_uid}")),
+            flat_dot_state,
+            7.5,
+            neon,
+            &theme,
+        ))
         .child(
             div()
                 .min_w_0()
@@ -4926,19 +5010,29 @@ fn render_flat_current_row(
             neon,
             &theme,
         ))
-        .child(
-            div()
-                .flex_1()
+        .child({
+            // 地ラベル（session 名 / `lead`）。root 行だけ先頭に地側の `Compass` を添える
+            let secondary = div()
                 .min_w_0()
                 .text_size(logical_px(10.5))
                 .line_height(logical_px(14.0))
                 .font_weight(gpui::FontWeight::NORMAL)
                 .text_color(to_rgba(theme.text_tertiary).alpha(neon.meta_alpha()))
                 .truncate()
-                .child(SharedString::from(labels.secondary)),
-        );
+                .child(SharedString::from(labels.secondary));
+            let mut ground = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(logical_px(3.0));
+            if !is_sub {
+                ground = ground.child(render_lead_compass(10.0, neon.meta_alpha(), &theme));
+            }
+            ground.child(secondary)
+        });
 
-    let mut left_select = div()
+    let mut left_select = with_dot_ring_clearance(div())
         .id(SharedString::from(format!("flat-lane-row-{lane_uid}")))
         .flex_1()
         .min_w_0()
@@ -4968,6 +5062,7 @@ fn render_flat_current_row(
         agent_icon_px: 10.5,
         branch_icon_px: 10.0,
         include_git_counters: false,
+        lead_compass_px: None,
     };
     let line_alpha = tail_alpha(neon, status_line.status.text);
     let ground_line = if metrics.show_branch_meta {
@@ -4983,6 +5078,7 @@ fn render_flat_current_row(
         Some(render_lane_status_line_row(
             &status_line,
             ground_style.indent_px,
+            None,
             line_alpha,
             &theme,
         ))
@@ -5077,13 +5173,6 @@ fn render_flat_current_row(
         .gap(logical_px(4.0))
         .child(left_select)
         .child(right_actions);
-    // primary_line（行高 15px、行の上 padding 5px）の縦中央に短冊 LED を置く
-    let row_el = with_neon_led_pill(
-        row_el,
-        neon,
-        5.0 + (15.0 - NEON_LED_PILL_H_PX) * 0.5,
-        &theme,
-    );
 
     // 1 lane = 1 本のガラス管（消灯中も輪郭が残るので、区切り線は引かない）
     let mut wrapper = div()
@@ -6696,6 +6785,25 @@ mod tests {
         // 空白だけの now は無いものとして扱う
         let line = build_lane_status_line(working, Some("  ".into()), 0, false);
         assert_eq!(line.now, None);
+    }
+
+    #[test]
+    fn lane_target_is_root_uses_live_lane_then_address_tail() {
+        let root: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+        }))
+        .unwrap();
+        let sub: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "gpui-font", "key": "vp/lane/gpui-font"},
+        }))
+        .unwrap();
+        assert!(lane_target_is_root(Some(&root), "vp/lane/lead"));
+        assert!(!lane_target_is_root(Some(&sub), "vp/lane/gpui-font"));
+        // live lane が無いときはアドレス末尾の lane 名で決める（旧 root 名も root）
+        assert!(lane_target_is_root(None, "vp/lane/lead"));
+        assert!(lane_target_is_root(None, "vp/lane/main"));
+        assert!(!lane_target_is_root(None, "vp/lane/gpui-font"));
+        assert!(lane_target_is_root(None, "vp/lane/"));
     }
 
     #[test]
