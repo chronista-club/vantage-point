@@ -289,6 +289,8 @@ fn render_subagent_card(
 
     if expanded && !o.log.is_empty() {
         let text = format_subagent_log(&o.log, MAX_SUBAGENT_LOG_CHARS);
+        // Copy は表示の切り詰めに関係なく全文
+        let copy_text = format_subagent_log(&o.log, usize::MAX);
         let key = format!("rrail-subagent-log:{}", o.call_id);
         let entity = shell.rrail_ui.text_cache.get_or_sync(
             &key,
@@ -308,7 +310,7 @@ fn render_subagent_card(
                     .variant(CreoButtonVariant::Ghost)
                     .size(CreoButtonSize::S)
                     .on_click(cx.listener(move |_shell, _ev, _win, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
                     })),
                 ),
             )
@@ -402,6 +404,8 @@ mod tests {
         let out = format_subagent_log(&long, 4);
         assert!(out.starts_with("…（先頭を省略しました）\n"));
         assert!(out.ends_with("ghij"));
+        // Copy 用（上限なし）は切り詰めない
+        assert_eq!(format_subagent_log(&long, usize::MAX), "abcdefghij");
     }
 
     #[test]

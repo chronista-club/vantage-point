@@ -245,9 +245,19 @@ pub fn composer_subagent_chip_visible(
 }
 
 /// active lane の focused session の `ChatState`（chat view が描いているのと同じ session）。
+/// focused が TUI（console 表示）の時は chat view が出ないので `None`（古い ChatState を数えない。
+/// 判定は `workspace.rs` の `is_tui_only` と同じ）。
 pub(crate) fn active_focused_chat(shell: &VpShell) -> Option<&crate::chat::model::ChatState> {
     let (_repo, lane) = find_active_lane_in(&shell.ui.sidebar_state)?;
     let focused_key = lane.sessions.as_ref().map(|r| r.focused).unwrap_or(1);
+    let is_tui_only = lane
+        .sessions
+        .as_ref()
+        .and_then(|r| r.sessions.iter().find(|s| s.key == focused_key))
+        .is_some_and(|s| s.mode == "tui");
+    if is_tui_only {
+        return None;
+    }
     shell
         .ui
         .chat_models

@@ -539,9 +539,12 @@ fn subagent_run_status(
         }
     }
     let task_failed = task.is_some_and(|t| matches!(t.status.as_str(), "failed" | "error"));
+    // background 起動は即 tool result が返る（done == true）ので、停止系 status は done より先に見る
+    let task_stopped =
+        task.is_some_and(|t| matches!(t.status.as_str(), "killed" | "stopped" | "cancelled"));
     if error || task_failed {
         SubagentRunStatus::Error
-    } else if interrupted {
+    } else if interrupted || task_stopped {
         SubagentRunStatus::Stopped
     } else if done || task.is_some_and(|t| t.status == "completed") {
         SubagentRunStatus::Completed
@@ -3083,6 +3086,33 @@ mod tests {
                 .subagent_overviews(SubagentListFilter::Running)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn subagent_overviews_killed_background_task_is_stopped_not_completed() {
+        let mut state = ChatState::new();
+        state.fold_event(&json!({"kind": "thought_chunk", "text": "go"}));
+        state.fold_event(&json!({
+            "kind": "tool_call", "id": "call-bg", "name": "Agent",
+            "input": {"description": "Background run"}
+        }));
+        state.fold_event(&json!({
+            "kind": "subagent_task", "parent_tool_use_id": "call-bg",
+            "task_id": "t-bg", "status": "running", "backgrounded": true
+        }));
+        // background 起動は即 tool result が返る（done == true）
+        state.fold_event(&json!({
+            "kind": "tool_call_update", "tool_use_id": "call-bg",
+            "content": "launched", "is_error": false
+        }));
+        state.fold_event(&json!({
+            "kind": "subagent_task", "parent_tool_use_id": "call-bg",
+            "task_id": "t-bg", "status": "killed"
+        }));
+        let all = state.subagent_overviews(SubagentListFilter::History);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].status, SubagentRunStatus::Stopped);
+        assert!(state.running_subagents().is_empty());
     }
 
     #[test]
