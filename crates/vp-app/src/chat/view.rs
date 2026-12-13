@@ -1302,7 +1302,8 @@ fn render_status_header(
 // 従来どおり `.whitespace_nowrap().truncate()` を使う。
 
 /// 親の幅に収め、横のはみ出しを切るブロック（カード面・列）。`CreoSurface::map_div` にも渡せる。
-/// 切るのは x だけ。`overflow_hidden()`（x/y 両方）にすると、flex item の自動最小高さが 0 になり、
+/// overflow 指定は x だけ（layout 上 y は Visible のまま。描画マスクは要素の範囲で掛かる）。
+/// `overflow_hidden()`（x/y 両方）にすると、flex item の自動最小高さが 0 になり、
 /// 高さが確定した `CreoScrollList` や root 列の中で縦に潰れてスクロールできなくなる。
 fn bounded_block(d: gpui::Div) -> gpui::Div {
     d.w_full().min_w_0().overflow_x_hidden()
@@ -5781,7 +5782,7 @@ mod tests {
         assert!(full_width(s));
         assert!(zero_min_width(s));
         assert_eq!(s.overflow.x, Some(gpui::Overflow::Hidden));
-        assert_ne!(s.overflow.y, Some(gpui::Overflow::Hidden));
+        assert_eq!(s.overflow.y, None);
     }
 
     #[test]
@@ -5813,7 +5814,7 @@ mod tests {
         assert_eq!(s.max_size.width, Some(gpui::relative(0.4).into()));
         assert!(zero_min_width(s));
         assert_eq!(s.overflow.x, Some(gpui::Overflow::Hidden));
-        assert_ne!(s.overflow.y, Some(gpui::Overflow::Hidden));
+        assert_eq!(s.overflow.y, None);
     }
 
     #[test]
@@ -5834,7 +5835,7 @@ mod tests {
             assert!(full_width(s));
             assert!(zero_min_width(s));
             assert_eq!(s.overflow.x, Some(gpui::Overflow::Hidden));
-            assert_ne!(s.overflow.y, Some(gpui::Overflow::Hidden));
+            assert_eq!(s.overflow.y, None);
             assert_eq!(s.align_items, Some(gpui::AlignItems::FlexStart));
             assert_eq!(
                 s.background,

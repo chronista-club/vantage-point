@@ -709,7 +709,7 @@ mod tests {
         assert_eq!(st.flex_grow, Some(1.));
         assert_eq!(st.min_size.width, Some(gpui::px(0.).into()));
         assert_eq!(st.overflow.x, Some(gpui::Overflow::Hidden));
-        assert_ne!(st.overflow.y, Some(gpui::Overflow::Hidden));
+        assert_eq!(st.overflow.y, None);
     }
 
     #[test]
