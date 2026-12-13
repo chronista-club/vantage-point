@@ -1876,7 +1876,7 @@ impl LaneStatusLabel {
 
 /// lane の状態語を一貫して導出する（calculation）。
 ///
-/// 優先順: 人の手が要る（awaiting / stuck / asking）→ いま動いている（working）→
+/// 優先順: 人の手が要る（you / stuck / asking）→ いま動いている（working）→
 /// 出荷済み（ready）→ 止まっている（stopped）→ idle。flow_state は daemon の
 /// `FlowState`（snake_case）で、lead は常に `None` なので session の phase と稼働状態で補う。
 pub(crate) fn lane_status_label(lane: &LaneInfo, awaiting_input: bool) -> LaneStatusLabel {
@@ -1884,7 +1884,7 @@ pub(crate) fn lane_status_label(lane: &LaneInfo, awaiting_input: bool) -> LaneSt
     let flow = lane.flow_state.as_deref().unwrap_or("");
     let phase = lane_progress_phase(lane);
     if awaiting_input || flow == "awaiting_user" || phase == Some("requesting") {
-        return LaneStatusLabel::new("awaiting", Warning);
+        return LaneStatusLabel::new("you", Warning);
     }
     match flow {
         "stuck" => return LaneStatusLabel::new("stuck", Warning),
@@ -5312,7 +5312,7 @@ mod tests {
     #[test]
     fn lane_status_label_maps_daemon_flow_states_and_tones() {
         let cases = [
-            ("awaiting_user", "awaiting", LaneStatusTone::Warning),
+            ("awaiting_user", "you", LaneStatusTone::Warning),
             ("hitl_pending", "asking", LaneStatusTone::Warning),
             ("stuck", "stuck", LaneStatusTone::Warning),
             ("blocked", "blocked", LaneStatusTone::Warning),
@@ -5334,14 +5334,11 @@ mod tests {
     fn lane_status_label_prioritizes_attention_then_live_work_over_flow_ready() {
         // 入力待ちは何よりも先
         let lane = status_test_lane("running", Some(1), Some("completed"), Some("working"));
-        assert_eq!(lane_status_label(&lane, true).text, "awaiting");
-        // 権限要求（requesting）も awaiting
+        assert_eq!(lane_status_label(&lane, true).text, "you");
+        // 権限要求（requesting）も you
         let req = status_test_lane("running", Some(1), None, Some("requesting"));
         let label = lane_status_label(&req, false);
-        assert_eq!(
-            (label.text, label.tone),
-            ("awaiting", LaneStatusTone::Warning)
-        );
+        assert_eq!((label.text, label.tone), ("you", LaneStatusTone::Warning));
         // ready を出した後でも、いま動いていれば今を出す
         assert_eq!(lane_status_label(&lane, false).text, "working");
         // 止まっている lane でも、出荷済み（ready）は stopped より優先して出す

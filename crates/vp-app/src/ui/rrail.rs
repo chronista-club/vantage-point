@@ -2296,12 +2296,17 @@ impl VpShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let existing = self.chat_input.read(cx).text().to_string();
+        // 並列表示でも差し込み先は focused の Chat ペイン
+        let Some((lane, session)) = self.active_lane_and_session() else {
+            return;
+        };
+        let input = self.chat_input_for(&lane, session, cx);
+        let existing = input.read(cx).text().to_string();
         let next = build_composer_skill_insertion(&existing, skill_name);
-        self.chat_input.update(cx, |textarea, cx| {
+        input.update(cx, |textarea, cx| {
             textarea.set_text(next, window, cx);
         });
-        let focus_handle = self.chat_input.read(cx).focus_handle(cx);
+        let focus_handle = input.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
         cx.notify();
     }

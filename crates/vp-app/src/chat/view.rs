@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
     CreoIconSize, CreoInput, CreoListGap, CreoPill, CreoPillSize, CreoPillVariant, CreoScrollList,
-    CreoSurface, SurfaceElevation, SurfacePadding, logical_px,
+    CreoSurface, CreoTextarea, SurfaceElevation, SurfacePadding, logical_px,
     primitives::textarea::Paste as TextareaPaste, to_hsla, to_rgba, tokens,
 };
 use gpui::{
@@ -338,18 +338,6 @@ pub(crate) fn extract_clipboard_paste(
     }
 }
 
-/// Returns `true` if a flushed pending follow-up belongs to the currently active `(lane, session)`.
-#[must_use]
-fn should_scroll_after_followup_flush(
-    active: Option<&(String, u32)>,
-    flushed_lane: &str,
-    flushed_session: u32,
-) -> bool {
-    active.is_some_and(|(active_lane, active_session)| {
-        active_lane == flushed_lane && *active_session == flushed_session
-    })
-}
-
 /// Per-frame scroll action computed by [`ChatAutoScrollState::sync_frame`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChatScrollDecision {
@@ -548,14 +536,65 @@ impl ChatAutoScrollState {
     }
 }
 
+/// Chat ペインを識別する `(lane address key, session key)`。
+pub(crate) type ChatPaneKey = (String, u32);
+
+/// Chat ペインごとの自動スクロール状態。並列表示で 2 つの Chat を同時に描いても、
+/// 片方のスクロール位置・最下部追従がもう片方に漏れないよう `(lane, session)` で分ける。
+#[derive(Debug, Default)]
+pub struct ChatPaneScrolls {
+    states: HashMap<ChatPaneKey, ChatAutoScrollState>,
+}
+
+impl ChatPaneScrolls {
+    pub fn state_mut(&mut self, lane: &str, session_key: u32) -> &mut ChatAutoScrollState {
+        self.states
+            .entry((lane.to_string(), session_key))
+            .or_default()
+    }
+
+    #[must_use]
+    pub fn get(&self, lane: &str, session_key: u32) -> Option<&ChatAutoScrollState> {
+        self.states.get(&(lane.to_string(), session_key))
+    }
+
+    /// そのペインだけ、次のフレームで最下部へ戻す。
+    pub fn request_scroll_to_bottom(&mut self, lane: &str, session_key: u32) {
+        self.state_mut(lane, session_key).request_scroll_to_bottom();
+    }
+
+    /// このフレームで表示中（Board 最大化で一時的に隠れているものを含む）の Chat ペイン以外は
+    /// target を外し、次に表示されたとき最下部から始める。
+    pub fn sync_inactive(&mut self, keep: &[ChatPaneKey]) {
+        for (key, state) in &mut self.states {
+            if !keep.contains(key) {
+                state.sync_inactive_target(None);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.states.is_empty()
+    }
+
+    /// `lane` の消えた session の状態を捨てる。
+    pub fn retain_sessions(&mut self, lane: &str, live_keys: &[u32]) {
+        self.states
+            .retain(|(l, s), _| l != lane || live_keys.contains(s));
+    }
+}
+
 /// UI-only transient state owned by `VpShell` for the Agent Chat view.
 pub struct ChatUiState {
     pub text_cache: SelectableTextCache,
-    pub scroll: ChatAutoScrollState,
+    pub scrolls: ChatPaneScrolls,
     pub copied_code_key: Option<String>,
-    pub expanded_thinking: HashSet<u64>,
-    pub expanded_tools: HashSet<u64>,
-    pub expanded_activity_groups: HashSet<u64>,
+    /// 展開状態は `(lane, session, item id)`。item id は session ごとに 1 から振られるので、
+    /// id だけで持つと並列表示の別ペインに展開状態が漏れる。
+    pub expanded_thinking: HashSet<(String, u32, u64)>,
+    pub expanded_tools: HashSet<(String, u32, u64)>,
+    pub expanded_activity_groups: HashSet<(String, u32, u64)>,
     pub plan_expanded: bool,
     /// Engine Control Strip で選択肢を開いているチップ（`(lane, session, chip_id)`）。
     pub engine_strip_open: Option<(String, u32, String)>,
@@ -582,7 +621,7 @@ impl Default for ChatUiState {
     fn default() -> Self {
         Self {
             text_cache: SelectableTextCache::default(),
-            scroll: ChatAutoScrollState::default(),
+            scrolls: ChatPaneScrolls::default(),
             copied_code_key: None,
             expanded_thinking: HashSet::new(),
             expanded_tools: HashSet::new(),
@@ -753,6 +792,28 @@ impl ChatUiState {
             .map(String::as_str)
     }
 
+    #[cfg(test)]
+    fn scroll_states_are_empty_for_test(&self) -> bool {
+        self.scrolls.is_empty()
+    }
+
+    /// `lane` の消えた session の添付・エラー・展開状態・Codex 編集欄を捨てる。
+    pub fn retain_sessions(&mut self, lane: &str, live_keys: &[u32]) {
+        let keep = |l: &str, s: u32| l != lane || live_keys.contains(&s);
+        self.attached_images_by_session
+            .retain(|(l, s), _| keep(l, *s));
+        self.attachment_errors_by_session
+            .retain(|(l, s), _| keep(l, *s));
+        self.pending_codex_edit_close
+            .retain(|(l, s), _| keep(l, *s));
+        self.codex_queue_edit_inputs
+            .retain(|(l, s, _), _| keep(l, *s));
+        self.expanded_thinking.retain(|(l, s, _)| keep(l, *s));
+        self.expanded_tools.retain(|(l, s, _)| keep(l, *s));
+        self.expanded_activity_groups
+            .retain(|(l, s, _)| keep(l, *s));
+    }
+
     pub fn set_attachment_error(&mut self, lane: &str, session_key: u32, error: Option<String>) {
         let key = (lane.to_string(), session_key);
         match error {
@@ -804,19 +865,23 @@ pub(crate) fn render_chat_view(
     let image_capable = session_entry.is_none_or(|s| s.image_capable);
 
     let timeline_fp = ChatTimelineFingerprint::from_state(&chat);
-    let scroll_decision = shell.chat_ui.scroll.sync_frame(
-        lane,
-        session_key,
-        timeline_fp,
-        chat.history_load_seq,
-        f32::from(shell.chat_scroll.offset().y),
-        f32::from(shell.chat_scroll.max_offset().y),
-    );
+    let chat_scroll = shell.chat_scroll_for(lane, session_key);
+    let scroll_decision = shell
+        .chat_ui
+        .scrolls
+        .state_mut(lane, session_key)
+        .sync_frame(
+            lane,
+            session_key,
+            timeline_fp,
+            chat.history_load_seq,
+            f32::from(chat_scroll.offset().y),
+            f32::from(chat_scroll.max_offset().y),
+        );
     if scroll_decision.scroll_to_bottom {
-        shell.chat_scroll.scroll_to_bottom();
+        chat_scroll.scroll_to_bottom();
     }
-
-    shell.chat_ui.text_cache.begin_frame();
+    let chat_input = shell.chat_input_for(lane, session_key, cx);
 
     // 1. 軽量 Status Header（状態 + `$cost` + now line ｜ ★ Lead）
     let status_header = render_status_header(shell, lane, session_key, &chat, is_attached, cwd, cx);
@@ -833,14 +898,14 @@ pub(crate) fn render_chat_view(
         .gap(CreoListGap::S)
         .padding(SurfacePadding::M)
         .aria_label("Agent Conversation Timeline")
-        .track_scroll(&shell.chat_scroll)
+        .track_scroll(&chat_scroll)
         .empty_text("会話イベント待機中 — 下の入力欄からメッセージを送信できます（Enter 送信 / Shift+Enter 改行）")
         .children(timeline_elements);
 
     // 4.5. Jump-to-bottom bar when user scrolled up to read history
     let jump_to_bottom_bar = scroll_decision
         .show_jump_to_bottom
-        .then(|| render_jump_to_bottom_bar(&chat, cx));
+        .then(|| render_jump_to_bottom_bar(lane, session_key, &chat, cx));
 
     // 5. Subagent 連動チップ（Rsidebar の Subagents タブを見ていない時だけ）
     let subagent_dock = render_subagent_dock(shell, &chat, cx);
@@ -870,6 +935,7 @@ pub(crate) fn render_chat_view(
     // 7. Composer (`CreoTextarea` + Image Attachments + Voice + Send/Steer/Queue/Stop)
     let composer = render_composer(
         shell,
+        &chat_input,
         lane,
         session_key,
         session_entry,
@@ -877,8 +943,6 @@ pub(crate) fn render_chat_view(
         image_capable,
         cx,
     );
-
-    shell.chat_ui.text_cache.end_frame();
 
     let mut root = div()
         .flex_1()
@@ -922,7 +986,12 @@ pub(crate) fn render_chat_view(
     root.child(composer_area).into_any_element()
 }
 
-fn render_jump_to_bottom_bar(chat: &ChatState, cx: &mut Context<VpShell>) -> AnyElement {
+fn render_jump_to_bottom_bar(
+    lane: &str,
+    session_key: u32,
+    chat: &ChatState,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
     let theme = cx.creo_theme();
     let label = if chat.is_streaming {
         "↓ 応答中… 最新へ移動"
@@ -949,9 +1018,12 @@ fn render_jump_to_bottom_bar(chat: &ChatState, cx: &mut Context<VpShell>) -> Any
             CreoButton::new("chat-scroll-to-bottom", label)
                 .variant(variant)
                 .size(CreoButtonSize::S)
-                .on_click(cx.listener(|shell, _ev, _win, cx| {
-                    shell.scroll_chat_to_bottom(cx);
-                })),
+                .on_click({
+                    let lane = lane.to_string();
+                    cx.listener(move |shell, _ev, _win, cx| {
+                        shell.scroll_chat_to_bottom(&lane, session_key, cx);
+                    })
+                }),
         )
         .into_any_element()
 }
@@ -1051,24 +1123,23 @@ fn render_status_header(
                 shell.ui.settings.show_shortcut_hints_enabled(),
                 cfg!(target_os = "macos"),
             );
+            // 地側チップ（Engine Control Strip と同じトーン）。浮き出たボタンにしない
             right_row = right_row.child(
-                div().flex_shrink_0().whitespace_nowrap().child(
-                    CreoButton::new("chat-promote-lead-btn", SharedString::from(promote_label))
-                        .variant(CreoButtonVariant::Secondary)
-                        .size(CreoButtonSize::S)
-                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                            shell.promote_session_to_lead(promote_lane.clone(), session_key, cx);
-                        })),
-                ),
+                crate::ui::workspace::render_ground_chip(
+                    "chat-promote-lead-btn",
+                    promote_label,
+                    None,
+                    false,
+                    false,
+                    &theme,
+                )
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    shell.promote_session_to_lead(promote_lane.clone(), session_key, cx);
+                })),
             );
         } else if crate::ui::workspace::should_show_lead_badge(reg, session_key) {
-            right_row = right_row.child(
-                div().flex_shrink_0().whitespace_nowrap().child(
-                    CreoPill::new("★ Lead")
-                        .variant(CreoPillVariant::Brand)
-                        .size(CreoPillSize::S),
-                ),
-            );
+            right_row =
+                right_row.child(crate::ui::workspace::render_ground_badge("★ Lead", &theme));
         }
     }
 
@@ -1320,7 +1391,8 @@ fn render_timeline_items(
                     .filter(|line| !line.is_empty())
                     .unwrap_or_else(|| "Activity".into());
                 let group_id = chat.items[indices[0]].item_id();
-                let expanded = shell.chat_ui.expanded_activity_groups.contains(&group_id);
+                let group_key = (lane.to_string(), session_key, group_id);
+                let expanded = shell.chat_ui.expanded_activity_groups.contains(&group_key);
 
                 let status_label = if summary.running {
                     format!("{}/{} 実行中", summary.done_tools, summary.total_tools)
@@ -1348,8 +1420,11 @@ fn render_timeline_items(
                     .justify_between()
                     .gap(logical_px(tokens::SPACING_S))
                     .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                        if !shell.chat_ui.expanded_activity_groups.remove(&group_id) {
-                            shell.chat_ui.expanded_activity_groups.insert(group_id);
+                        if !shell.chat_ui.expanded_activity_groups.remove(&group_key) {
+                            shell
+                                .chat_ui
+                                .expanded_activity_groups
+                                .insert(group_key.clone());
                         }
                         cx.notify();
                     }))
@@ -1672,7 +1747,8 @@ fn render_single_item(
         }
         ChatItem::Thinking { id, text } => {
             let item_id = *id;
-            let expanded = shell.chat_ui.expanded_thinking.contains(&item_id);
+            let think_key = (lane.to_string(), session_key, item_id);
+            let expanded = shell.chat_ui.expanded_thinking.contains(&think_key);
             let preview = format_one_liner(text, activity_max);
             let mut box_el = CreoSurface::new()
                 .elevation(SurfaceElevation::Subtle)
@@ -1695,8 +1771,8 @@ fn render_single_item(
                         .items_center()
                         .gap(logical_px(tokens::SPACING_XS))
                         .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                            if !shell.chat_ui.expanded_thinking.remove(&item_id) {
-                                shell.chat_ui.expanded_thinking.insert(item_id);
+                            if !shell.chat_ui.expanded_thinking.remove(&think_key) {
+                                shell.chat_ui.expanded_thinking.insert(think_key.clone());
                             }
                             cx.notify();
                         }))
@@ -1758,7 +1834,8 @@ fn render_single_item(
             ..
         } => {
             let item_id = *id;
-            let expanded = shell.chat_ui.expanded_tools.contains(&item_id);
+            let tool_key = (lane.to_string(), session_key, item_id);
+            let expanded = shell.chat_ui.expanded_tools.contains(&tool_key);
             let raw_one_liner =
                 tool_one_liner_with_max(name, input, activity_max).unwrap_or_default();
             let one_liner = format_one_liner(&raw_one_liner, activity_max);
@@ -1783,8 +1860,8 @@ fn render_single_item(
                 .justify_between()
                 .gap(logical_px(tokens::SPACING_XS))
                 .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                    if !shell.chat_ui.expanded_tools.remove(&item_id) {
-                        shell.chat_ui.expanded_tools.insert(item_id);
+                    if !shell.chat_ui.expanded_tools.remove(&tool_key) {
+                        shell.chat_ui.expanded_tools.insert(tool_key.clone());
                     }
                     cx.notify();
                 }))
@@ -3427,7 +3504,7 @@ fn render_codex_queue_bar(
                     .size(CreoButtonSize::S)
                     .disabled(!can_start)
                     .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                        shell.request_chat_scroll_to_bottom();
+                        shell.request_chat_scroll_to_bottom(&lane_start, session_key);
                         shell.send_codex_input(
                             lane_start.clone(),
                             session_key,
@@ -3546,7 +3623,10 @@ fn render_pending_followup_dock(
     }
     let theme = cx.creo_theme();
     let total = chat.pending_followups.len();
-    let composer_has_draft = !shell.chat_input.read(cx).text().trim().is_empty()
+    let composer_has_draft = !shell
+        .chat_input_text(lane, session_key, cx)
+        .trim()
+        .is_empty()
         || !shell
             .chat_ui
             .attached_images_for(lane, session_key)
@@ -3675,6 +3755,7 @@ fn render_pending_followup_dock(
 #[allow(clippy::too_many_arguments)]
 fn render_composer(
     shell: &VpShell,
+    chat_input: &Entity<CreoTextarea>,
     lane: &str,
     session_key: u32,
     session_entry: Option<&LaneSessionEntryWire>,
@@ -3683,8 +3764,8 @@ fn render_composer(
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let theme = cx.creo_theme();
-    let is_composing = shell.chat_input.read(cx).is_composing();
-    let prompt_empty = shell.chat_input.read(cx).text().trim().is_empty();
+    let is_composing = chat_input.read(cx).is_composing();
+    let prompt_empty = chat_input.read(cx).text().trim().is_empty();
     let voice_phase = shell.chat_ui.voice_phase;
     let is_recording = voice_phase == VoiceUiPhase::Recording;
     let is_transcribing = voice_phase == VoiceUiPhase::Transcribing;
@@ -3902,18 +3983,24 @@ fn render_composer(
                     .variant(CreoButtonVariant::Primary)
                     .size(CreoButtonSize::S)
                     .disabled(base_disabled || primary_blocked)
-                    .on_click(cx.listener(|shell, _ev, window, cx| {
-                        if !shell.chat_input.read(cx).can_submit() {
-                            return;
-                        }
-                        let text = shell.chat_input.read(cx).text().to_string();
-                        shell.submit_chat_prompt_with_intent(
-                            text,
-                            SubmitIntent::Primary,
-                            window,
-                            cx,
-                        );
-                    })),
+                    .on_click({
+                        let input = chat_input.clone();
+                        let lane = lane.to_string();
+                        cx.listener(move |shell, _ev, window, cx| {
+                            if !input.read(cx).can_submit() {
+                                return;
+                            }
+                            let text = input.read(cx).text().to_string();
+                            shell.submit_chat_prompt_for(
+                                &lane,
+                                session_key,
+                                text,
+                                SubmitIntent::Primary,
+                                window,
+                                cx,
+                            );
+                        })
+                    }),
             );
         }
         ComposerMode::SteerStreaming | ComposerMode::CodexStreaming => {
@@ -3931,36 +4018,48 @@ fn render_composer(
                         .variant(CreoButtonVariant::Secondary)
                         .size(CreoButtonSize::S)
                         .disabled(base_disabled || queue_blocked)
-                        .on_click(cx.listener(|shell, _ev, window, cx| {
-                            if !shell.chat_input.read(cx).can_submit() {
-                                return;
-                            }
-                            let text = shell.chat_input.read(cx).text().to_string();
-                            shell.submit_chat_prompt_with_intent(
-                                text,
-                                SubmitIntent::QueueAfterTurn,
-                                window,
-                                cx,
-                            );
-                        })),
+                        .on_click({
+                            let input = chat_input.clone();
+                            let lane = lane.to_string();
+                            cx.listener(move |shell, _ev, window, cx| {
+                                if !input.read(cx).can_submit() {
+                                    return;
+                                }
+                                let text = input.read(cx).text().to_string();
+                                shell.submit_chat_prompt_for(
+                                    &lane,
+                                    session_key,
+                                    text,
+                                    SubmitIntent::QueueAfterTurn,
+                                    window,
+                                    cx,
+                                );
+                            })
+                        }),
                 )
                 .child(
                     CreoButton::new("chat-send-now", "今すぐ送信")
                         .variant(CreoButtonVariant::Primary)
                         .size(CreoButtonSize::S)
                         .disabled(base_disabled || primary_blocked)
-                        .on_click(cx.listener(|shell, _ev, window, cx| {
-                            if !shell.chat_input.read(cx).can_submit() {
-                                return;
-                            }
-                            let text = shell.chat_input.read(cx).text().to_string();
-                            shell.submit_chat_prompt_with_intent(
-                                text,
-                                SubmitIntent::Primary,
-                                window,
-                                cx,
-                            );
-                        })),
+                        .on_click({
+                            let input = chat_input.clone();
+                            let lane = lane.to_string();
+                            cx.listener(move |shell, _ev, window, cx| {
+                                if !input.read(cx).can_submit() {
+                                    return;
+                                }
+                                let text = input.read(cx).text().to_string();
+                                shell.submit_chat_prompt_for(
+                                    &lane,
+                                    session_key,
+                                    text,
+                                    SubmitIntent::Primary,
+                                    window,
+                                    cx,
+                                );
+                            })
+                        }),
                 );
         }
         ComposerMode::QueueOnlyStreaming => {
@@ -3978,24 +4077,32 @@ fn render_composer(
                         .variant(CreoButtonVariant::Primary)
                         .size(CreoButtonSize::S)
                         .disabled(base_disabled || queue_blocked)
-                        .on_click(cx.listener(|shell, _ev, window, cx| {
-                            if !shell.chat_input.read(cx).can_submit() {
-                                return;
-                            }
-                            let text = shell.chat_input.read(cx).text().to_string();
-                            shell.submit_chat_prompt_with_intent(
-                                text,
-                                SubmitIntent::QueueAfterTurn,
-                                window,
-                                cx,
-                            );
-                        })),
+                        .on_click({
+                            let input = chat_input.clone();
+                            let lane = lane.to_string();
+                            cx.listener(move |shell, _ev, window, cx| {
+                                if !input.read(cx).can_submit() {
+                                    return;
+                                }
+                                let text = input.read(cx).text().to_string();
+                                shell.submit_chat_prompt_for(
+                                    &lane,
+                                    session_key,
+                                    text,
+                                    SubmitIntent::QueueAfterTurn,
+                                    window,
+                                    cx,
+                                );
+                            })
+                        }),
                 );
         }
     }
 
     let lane_paste_action = lane.to_string();
     let lane_paste_key = lane.to_string();
+    let input_paste_action = chat_input.clone();
+    let input_paste_key = chat_input.clone();
     // GPUI 0.3.0 dispatches bound actions (`cmd-v` / `ctrl-v` -> `CreoTextarea::Paste`) BEFORE
     // `capture_key_down`, so we intercept `TextareaPaste` in the action Capture phase here while
     // keeping `capture_key_down` for unbound `Shift+Insert` paste and `Alt+Enter` queue submit.
@@ -4004,7 +4111,7 @@ fn render_composer(
         .min_w_0()
         .capture_action::<TextareaPaste>(cx.listener(
             move |shell, _action: &TextareaPaste, window, cx| {
-                if shell.chat_input.read(cx).is_composing() {
+                if input_paste_action.read(cx).is_composing() {
                     return;
                 }
                 if shell.handle_composer_paste(
@@ -4019,7 +4126,7 @@ fn render_composer(
             },
         ))
         .capture_key_down(cx.listener(move |shell, ev: &KeyDownEvent, window, cx| {
-            if shell.chat_input.read(cx).is_composing() {
+            if input_paste_key.read(cx).is_composing() {
                 return;
             }
             if is_paste_keystroke(&ev.keystroke, cfg!(target_os = "macos")) {
@@ -4036,11 +4143,13 @@ fn render_composer(
             }
             if is_queue_submit_keystroke(&ev.keystroke)
                 && shell.chat_ui.voice_phase == VoiceUiPhase::Idle
-                && shell.chat_input.read(cx).can_submit()
+                && input_paste_key.read(cx).can_submit()
             {
                 cx.stop_propagation();
-                let text = shell.chat_input.read(cx).text().to_string();
-                shell.submit_chat_prompt_with_intent(
+                let text = input_paste_key.read(cx).text().to_string();
+                shell.submit_chat_prompt_for(
+                    &lane_paste_key,
+                    session_key,
                     text,
                     SubmitIntent::QueueAfterTurn,
                     window,
@@ -4048,7 +4157,7 @@ fn render_composer(
                 );
             }
         }))
-        .child(shell.chat_input.clone());
+        .child(chat_input.clone());
 
     let input_row = div()
         .w_full()
@@ -4138,33 +4247,27 @@ impl VpShell {
         self.chat_ui
             .set_attachment_error(lane, session, final_error);
         if let Some(text) = extraction.text_to_insert {
-            self.chat_input.update(cx, |textarea, cx| {
-                textarea.replace_text_in_range(None, &text, window, cx);
-            });
+            self.chat_input_for(lane, session, cx)
+                .update(cx, |textarea, cx| {
+                    textarea.replace_text_in_range(None, &text, window, cx);
+                });
         }
         cx.notify();
         true
     }
 
-    pub(crate) fn submit_chat_prompt_with_attachments(
+    /// `(lane, session)` の composer から送る。送信先は必ず呼び出し側が明示する
+    /// （並列表示では focused 以外の Chat ペインからも送るので、active session に頼らない）。
+    pub(crate) fn submit_chat_prompt_for(
         &mut self,
-        prompt: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.submit_chat_prompt_with_intent(prompt, SubmitIntent::Primary, window, cx);
-    }
-
-    pub(crate) fn submit_chat_prompt_with_intent(
-        &mut self,
+        lane: &str,
+        session: u32,
         prompt: String,
         intent: SubmitIntent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((lane, session)) = self.active_lane_and_session() else {
-            return;
-        };
+        let lane = lane.to_string();
         let trimmed = prompt.trim().to_string();
         if trimmed.is_empty() {
             if !self.chat_ui.attached_images_for(&lane, session).is_empty() {
@@ -4205,9 +4308,10 @@ impl VpShell {
             .map(AttachedImage::to_wire_json)
             .collect();
 
-        self.chat_input.update(cx, |input, cx| {
-            input.set_text("", window, cx);
-        });
+        self.chat_input_for(&lane, session, cx)
+            .update(cx, |input, cx| {
+                input.set_text("", window, cx);
+            });
         self.chat_ui.set_attachment_error(&lane, session, None);
 
         match dispatch {
@@ -4224,7 +4328,7 @@ impl VpShell {
                 cx.notify();
             }
             ComposerDispatch::CodexSteer { thread_id, turn_id } => {
-                self.request_chat_scroll_to_bottom();
+                self.request_chat_scroll_to_bottom(&lane, session);
                 let client_id = self.next_chat_request_id("codex-in");
                 let action =
                     build_codex_queue_steer_payload(&trimmed, &turn_id, &client_id, images_json);
@@ -4250,7 +4354,7 @@ impl VpShell {
                 );
             }
             ComposerDispatch::SubmitNow => {
-                self.request_chat_scroll_to_bottom();
+                self.request_chat_scroll_to_bottom(&lane, session);
                 if has_failed_submission
                     && let Some(st) = self
                         .ui
@@ -4286,12 +4390,9 @@ impl VpShell {
                 }
             }
         }
-        let active = self.active_lane_and_session();
-        let mut flushed_active = false;
         for (lane, session, followup) in ready_to_send {
-            if should_scroll_after_followup_flush(active.as_ref(), &lane, session) {
-                flushed_active = true;
-            }
+            // 送った follow-up のペインだけ最下部へ戻す（ペインごとの状態なので他のペインは動かない）
+            self.request_chat_scroll_to_bottom(&lane, session);
             let images: Vec<serde_json::Value> = followup
                 .images
                 .iter()
@@ -4309,9 +4410,6 @@ impl VpShell {
                 &mut self.ui,
                 &self.runtime,
             );
-        }
-        if flushed_active {
-            self.request_chat_scroll_to_bottom();
         }
     }
 
@@ -4431,7 +4529,7 @@ impl VpShell {
     }
 
     pub(crate) fn drain_voice_result(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some((_lane, _session, res)) = self.ui.last_voice_result.take() else {
+        let Some((lane, session, res)) = self.ui.last_voice_result.take() else {
             return;
         };
         self.chat_ui.voice_phase = VoiceUiPhase::Idle;
@@ -4439,17 +4537,18 @@ impl VpShell {
             Ok(transcript) => {
                 let text = transcript.trim();
                 if !text.is_empty() {
-                    self.chat_input.update(cx, |textarea, cx| {
-                        let existing = textarea.text().to_string();
-                        let combined = if existing.is_empty() {
-                            text.to_string()
-                        } else if existing.ends_with('\n') || existing.ends_with(' ') {
-                            format!("{existing}{text}")
-                        } else {
-                            format!("{existing} {text}")
-                        };
-                        textarea.set_text(combined, window, cx);
-                    });
+                    self.chat_input_for(&lane, session, cx)
+                        .update(cx, |textarea, cx| {
+                            let existing = textarea.text().to_string();
+                            let combined = if existing.is_empty() {
+                                text.to_string()
+                            } else if existing.ends_with('\n') || existing.ends_with(' ') {
+                                format!("{existing}{text}")
+                            } else {
+                                format!("{existing} {text}")
+                            };
+                            textarea.set_text(combined, window, cx);
+                        });
                 }
                 self.chat_ui.voice_error = None;
             }
@@ -4836,9 +4935,10 @@ impl VpShell {
         else {
             return;
         };
-        self.chat_input.update(cx, |textarea, cx| {
-            textarea.set_text(failed.text, window, cx);
-        });
+        self.chat_input_for(lane, session, cx)
+            .update(cx, |textarea, cx| {
+                textarea.set_text(failed.text, window, cx);
+            });
         for img in failed.images {
             let preview_id = self.chat_ui.next_image_id;
             let bytes = img.data.len() * 3 / 4;
@@ -4865,7 +4965,8 @@ impl VpShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let composer_has_draft = !self.chat_input.read(cx).text().trim().is_empty()
+        let input = self.chat_input_for(lane, session, cx);
+        let composer_has_draft = !input.read(cx).text().trim().is_empty()
             || !self.chat_ui.attached_images_for(lane, session).is_empty();
         if composer_has_draft {
             return;
@@ -4879,14 +4980,14 @@ impl VpShell {
         else {
             return;
         };
-        self.chat_input.update(cx, |textarea, cx| {
+        input.update(cx, |textarea, cx| {
             textarea.set_text(item.text, window, cx);
         });
         for img in item.images {
             let _ = self.chat_ui.push_attached_image(lane, session, img);
         }
         self.chat_ui.set_attachment_error(lane, session, None);
-        let focus_handle = self.chat_input.read(cx).focus_handle(cx);
+        let focus_handle = input.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
         cx.notify();
     }
@@ -4985,14 +5086,15 @@ impl VpShell {
         else {
             return;
         };
-        self.chat_input.update(cx, |textarea, cx| {
+        let input = self.chat_input_for(lane, session, cx);
+        input.update(cx, |textarea, cx| {
             textarea.set_text(failed.text, window, cx);
         });
         for img in failed.images {
             let _ = self.chat_ui.push_attached_image(lane, session, img);
         }
         self.chat_ui.set_attachment_error(lane, session, None);
-        let focus_handle = self.chat_input.read(cx).focus_handle(cx);
+        let focus_handle = input.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
         cx.notify();
     }
@@ -5083,8 +5185,7 @@ mod tests {
         assert!(st.attached_images_by_session.is_empty());
         assert!(st.attachment_errors_by_session.is_empty());
         assert!(!st.new_pane_menu_open);
-        assert!(st.scroll.pinned_to_bottom);
-        assert!(st.scroll.active_scroll_target.is_none());
+        assert!(st.scroll_states_are_empty_for_test());
     }
 
     #[test]
@@ -5581,24 +5682,76 @@ mod tests {
     }
 
     #[test]
-    fn followup_flush_only_scrolls_when_active_lane_and_session_match() {
-        let active = Some(("lane-a".to_string(), 2));
-        assert!(should_scroll_after_followup_flush(
-            active.as_ref(),
-            "lane-a",
-            2
-        ));
-        assert!(!should_scroll_after_followup_flush(
-            active.as_ref(),
-            "lane-a",
-            1
-        ));
-        assert!(!should_scroll_after_followup_flush(
-            active.as_ref(),
-            "lane-b",
-            2
-        ));
-        assert!(!should_scroll_after_followup_flush(None, "lane-a", 2));
+    fn chat_pane_scrolls_keep_each_pane_independent() {
+        let fp = ChatTimelineFingerprint {
+            item_count: 10,
+            ..ChatTimelineFingerprint::default()
+        };
+        let mut scrolls = ChatPaneScrolls::default();
+        // 2 つの Chat ペインを同じフレームで描く: 片方を上へスクロールしても、もう片方は最下部追従のまま
+        let _ = scrolls
+            .state_mut("lane-a", 1)
+            .sync_frame("lane-a", 1, fp, 1, -2400.0, 2400.0);
+        let _ = scrolls
+            .state_mut("lane-a", 2)
+            .sync_frame("lane-a", 2, fp, 1, -2400.0, 2400.0);
+        let up = scrolls
+            .state_mut("lane-a", 1)
+            .sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
+        let other = scrolls
+            .state_mut("lane-a", 2)
+            .sync_frame("lane-a", 2, fp, 1, -2400.0, 2400.0);
+        assert!(up.show_jump_to_bottom);
+        assert!(!scrolls.get("lane-a", 1).unwrap().pinned_to_bottom);
+        assert!(!other.show_jump_to_bottom);
+        assert!(scrolls.get("lane-a", 2).unwrap().pinned_to_bottom);
+
+        // 送信で最下部へ戻すのは送信先のペインだけ
+        scrolls.request_scroll_to_bottom("lane-a", 2);
+        let still_up = scrolls
+            .state_mut("lane-a", 1)
+            .sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
+        assert!(!still_up.scroll_to_bottom);
+        let jumped = scrolls
+            .state_mut("lane-a", 2)
+            .sync_frame("lane-a", 2, fp, 1, -2400.0, 2400.0);
+        assert!(jumped.scroll_to_bottom);
+    }
+
+    #[test]
+    fn chat_pane_scrolls_sync_inactive_preserves_kept_panes_and_resets_hidden_ones() {
+        let fp = ChatTimelineFingerprint {
+            item_count: 10,
+            ..ChatTimelineFingerprint::default()
+        };
+        let mut scrolls = ChatPaneScrolls::default();
+        for key in [1, 2] {
+            let st = scrolls.state_mut("lane-a", key);
+            let _ = st.sync_frame("lane-a", key, fp, 1, -2400.0, 2400.0);
+            let _ = st.sync_frame("lane-a", key, fp, 1, -200.0, 2400.0);
+        }
+        // pane 1 は表示中（Board 最大化で一時的に隠れているだけ）、pane 2 は隠した
+        scrolls.sync_inactive(&[("lane-a".to_string(), 1)]);
+        let kept = scrolls
+            .state_mut("lane-a", 1)
+            .sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
+        assert!(!kept.scroll_to_bottom);
+        let returned = scrolls
+            .state_mut("lane-a", 2)
+            .sync_frame("lane-a", 2, fp, 1, -200.0, 2400.0);
+        assert!(returned.scroll_to_bottom);
+    }
+
+    #[test]
+    fn chat_pane_scrolls_retain_sessions_drops_only_removed_sessions_of_that_lane() {
+        let mut scrolls = ChatPaneScrolls::default();
+        let _ = scrolls.state_mut("lane-a", 1);
+        let _ = scrolls.state_mut("lane-a", 2);
+        let _ = scrolls.state_mut("lane-b", 2);
+        scrolls.retain_sessions("lane-a", &[1]);
+        assert!(scrolls.get("lane-a", 1).is_some());
+        assert!(scrolls.get("lane-a", 2).is_none());
+        assert!(scrolls.get("lane-b", 2).is_some());
     }
 
     #[test]
