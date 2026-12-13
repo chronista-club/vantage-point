@@ -192,7 +192,7 @@ pub(crate) fn resolve_targets(
             .find(|t| t.name == name)
             .map(|t| vec![t])
             .ok_or_else(|| {
-                format!("repo '{name}' は登録されていません（`vp repos list` で確認）")
+                format!("repo '{name}' は対象にありません（登録名か、未登録の cwd repo の dir 名。`vp repos list` で確認）")
             });
     }
     Ok(registered.into_iter().chain(cwd_target).collect())
@@ -394,13 +394,14 @@ fn tidy_sweep(root: &Path, env: &TidyEnv<'_>, liveness: &Liveness) -> External<S
 /// sweep は dirty と自分の cwd しか避けないので、稼働中の engine が居る worktree を VP が守る。
 /// lead checkout（main worktree）が候補なら、稼働の有無に関わらず止める — sweep はそこで
 /// `git checkout <trunk>` をするが、lead checkout の branch を動かすのは lead session だけ。
+/// skipped（dirty 等）も見る — dry と apply の間に dirty → clean に変わると apply で初めて候補になるため。
 pub(crate) fn sweep_hits_running_lane(
     root: &Path,
     plan: &SweepReport,
     running: &[String],
 ) -> Option<String> {
     let lanes_dir = crate::lane::config::repo_lanes_dir(root);
-    plan.candidates.iter().find_map(|c| {
+    plan.candidates.iter().chain(&plan.skipped).find_map(|c| {
         if c.worktree.is_empty() {
             return None;
         }

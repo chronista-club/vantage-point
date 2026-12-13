@@ -69,8 +69,8 @@ repo ごとの順番と、`--apply` で行う回収:
 1. 孤児 worktree（`git worktree list --porcelain` の `prunable`）を数える — lane の回収が内部で prune するので最初に
 2. `.vp/lanes/` — `vp lane cleanup --force` と同じ判定・回収（`lane::commands::cleanup_subs_run`）
 3. `git sweep` — `--no-fetch --days N --json` で候補を読み、`--apply` なら `--no-fetch --apply --days N --json`。
-   sweep は dirty と自分の cwd しか避けないので、候補の worktree が稼働中 lane か lead checkout（main worktree）なら
-   VP が実行を保留する。実行も `--no-fetch` にするのは、fetch させると cmd_sweep が候補を計算し直し、
+   sweep は dirty と自分の cwd しか避けないので、候補か見送り（skipped）の worktree が稼働中 lane か lead checkout（main worktree）なら
+   VP が実行を保留する（見送りも見るのは、dry と apply の間に dirty → clean に変わると apply で初めて候補になるため）。実行も `--no-fetch` にするのは、fetch させると cmd_sweep が候補を計算し直し、
    guard を通っていない worktree（fetch で remote-gone になった稼働中 lane 等）まで消しうるため。
    remote の状態を反映したい時は、先に手で `git fetch --prune` する
 4. `.vp/` の規約外を退避

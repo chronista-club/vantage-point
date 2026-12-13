@@ -604,3 +604,28 @@ fn sweep_guard_holds_when_candidate_is_the_lead_checkout() {
         "lead checkout の branch は sweep に切り替えさせない（lead session だけが動かす）"
     );
 }
+
+// dry と apply の間に稼働中 lane が dirty → clean に変わると、dry では skipped だった worktree が
+// apply で初めて候補になる。skipped 側の worktree も同じ guard に当てる。
+#[test]
+fn sweep_guard_also_checks_skipped_worktrees() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let lanes = crate::lane::config::repo_lanes_dir(root);
+    std::fs::create_dir_all(lanes.join("busy")).unwrap();
+    let plan = SweepReport {
+        trunk: "main".into(),
+        applied: false,
+        candidates: vec![],
+        skipped: vec![external::SweepItem {
+            branch: "wip/busy".into(),
+            reason: "dirty-worktree".into(),
+            worktree: lanes.join("busy").to_string_lossy().into_owned(),
+        }],
+    };
+    assert_eq!(
+        sweep_hits_running_lane(root, &plan, &["busy".to_string()]),
+        Some("wip/busy".to_string())
+    );
+    assert_eq!(sweep_hits_running_lane(root, &plan, &[]), None);
+}

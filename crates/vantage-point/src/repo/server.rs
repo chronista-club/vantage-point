@@ -194,7 +194,7 @@ pub(crate) async fn start_repo(
                 max_concurrent
             );
             for (entry, agent) in plan.spawn {
-                // 記録された agent で respawn する。無いと codex/grok の sub が repo 再起動で既定 agent に化ける。
+                // 記録された agent で respawn する（codex/grok の sub を既定 agent に化けさせない）。
                 let cmd = super::lane::cmd::LaneCmd::SpawnLane {
                     repo_id: subs_repo_id.clone(),
                     name: entry.name.clone(),
