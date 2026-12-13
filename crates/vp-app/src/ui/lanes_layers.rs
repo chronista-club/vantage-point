@@ -257,8 +257,10 @@ pub const NEON_OFF_OUTLINE_ALPHA: f32 = 0.45;
 pub const NEON_OFF_FILL_ALPHA: f32 = 0.28;
 /// ホバーで予熱したときのタイトルの不透明度。
 pub const NEON_PREHEAT_TITLE_ALPHA: f32 = 0.92;
-/// 通電中の行の左端の発光フィラメントの幅。
-pub const NEON_FILAMENT_PX: f32 = 2.5;
+/// 通電中の行のタイトル横（左縁）に灯す短冊 LED ピルの幅。
+pub const NEON_LED_PILL_W_PX: f32 = 2.0;
+/// 短冊 LED ピルの高さ。カード全長ではなく 1 行目（タイトル行）の縦中央に合わせて置く。
+pub const NEON_LED_PILL_H_PX: f32 = 12.0;
 
 /// lane の発光状態を決める（calculation）。選択中の 1 lane だけ `On`。非選択でも
 /// needs_you か wire 未読があればパイロット球を灯す。
@@ -305,6 +307,77 @@ impl NeonState {
             Self::Off { .. } => NEON_OFF_META_ALPHA,
         }
     }
+}
+
+// ── 子の状態・数のグルーピングドット ─────────────────────────────────────────────────────
+
+/// 子ドット 1 粒の色の種類（data）。宣言順 = 重要度順（`Ord` で並べると `NeedsYou` が先頭）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ChildDotTone {
+    /// needs_you か wire 未読がある（最優先）。
+    NeedsYou,
+    /// 稼働中。
+    Working,
+    /// 待機中。
+    Idle,
+}
+
+/// 子ドットの標準の上限。超えた分は `+n` で添える。
+pub const CHILD_DOTS_MAX: usize = 5;
+/// コンパクト（4×2 Pin Grid）の上限。
+pub const CHILD_DOTS_MAX_COMPACT: usize = 4;
+
+/// sub-lane 1 本のドットの色を決める（calculation）。needs_you / wire 未読が working より先。
+#[must_use]
+pub const fn child_dot_tone(needs_you: bool, wire_unread: usize, working: bool) -> ChildDotTone {
+    if needs_you || wire_unread > 0 {
+        ChildDotTone::NeedsYou
+    } else if working {
+        ChildDotTone::Working
+    } else {
+        ChildDotTone::Idle
+    }
+}
+
+/// 親の行に並べる子の状態・数の集計（data）。sub-lane のカプセルと稼働中 Subagent のカプセルの 2 群。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChildDotsSummary {
+    /// sub-lane ごとのドット。重要度順（NeedsYou → Working → Idle）にソート済み。
+    pub sub_lanes: Vec<ChildDotTone>,
+    /// 稼働中の Subagent の数。
+    pub running_subagents: usize,
+}
+
+impl ChildDotsSummary {
+    /// sub-lane のドットを重要度順に並べて集計を作る（calculation）。
+    #[must_use]
+    pub fn new(mut sub_lanes: Vec<ChildDotTone>, running_subagents: usize) -> Self {
+        sub_lanes.sort();
+        Self {
+            sub_lanes,
+            running_subagents,
+        }
+    }
+
+    /// 両方 0 件なら何も描かない。
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.sub_lanes.is_empty() && self.running_subagents == 0
+    }
+}
+
+/// 先頭 `max_dots` 個と、溢れた個数を返す（calculation）。
+#[must_use]
+pub fn visible_dots_and_overflow<T>(items: &[T], max_dots: usize) -> (&[T], usize) {
+    let shown = items.len().min(max_dots);
+    (&items[..shown], items.len() - shown)
+}
+
+/// 総数を「描く粒の数」と「溢れた数」に分ける（calculation）。
+#[must_use]
+pub const fn capped_count_and_overflow(total: usize, max_dots: usize) -> (usize, usize) {
+    let shown = if total < max_dots { total } else { max_dots };
+    (shown, total - shown)
 }
 
 /// 地ワンライナーの明度（data）。`body` は now・地メタ・区切り、`word` は状態語。
@@ -746,5 +819,79 @@ mod tests {
                 },
             ]
         );
+    }
+
+    // ── 子の状態・数のグルーピングドット ──
+
+    #[test]
+    fn child_dot_tone_prefers_needs_you_over_working() {
+        assert_eq!(child_dot_tone(true, 0, true), ChildDotTone::NeedsYou);
+        assert_eq!(child_dot_tone(false, 2, false), ChildDotTone::NeedsYou);
+        assert_eq!(child_dot_tone(false, 0, true), ChildDotTone::Working);
+        assert_eq!(child_dot_tone(false, 0, false), ChildDotTone::Idle);
+    }
+
+    #[test]
+    fn child_dots_summary_sorts_by_importance() {
+        let summary = ChildDotsSummary::new(
+            vec![
+                ChildDotTone::Idle,
+                ChildDotTone::Working,
+                ChildDotTone::NeedsYou,
+                ChildDotTone::Idle,
+                ChildDotTone::NeedsYou,
+            ],
+            3,
+        );
+        assert_eq!(
+            summary.sub_lanes,
+            vec![
+                ChildDotTone::NeedsYou,
+                ChildDotTone::NeedsYou,
+                ChildDotTone::Working,
+                ChildDotTone::Idle,
+                ChildDotTone::Idle,
+            ]
+        );
+        assert_eq!(summary.running_subagents, 3);
+    }
+
+    #[test]
+    fn child_dots_summary_is_empty_only_when_both_zero() {
+        assert!(ChildDotsSummary::default().is_empty());
+        assert!(ChildDotsSummary::new(Vec::new(), 0).is_empty());
+        assert!(!ChildDotsSummary::new(vec![ChildDotTone::Idle], 0).is_empty());
+        assert!(!ChildDotsSummary::new(Vec::new(), 1).is_empty());
+    }
+
+    #[test]
+    fn visible_dots_cap_and_overflow() {
+        let items = [1, 2, 3, 4, 5, 6, 7];
+        assert_eq!(
+            visible_dots_and_overflow(&items, CHILD_DOTS_MAX),
+            (&items[..5], 2)
+        );
+        assert_eq!(
+            visible_dots_and_overflow(&items, CHILD_DOTS_MAX_COMPACT),
+            (&items[..4], 3)
+        );
+        assert_eq!(
+            visible_dots_and_overflow(&items[..5], CHILD_DOTS_MAX),
+            (&items[..5], 0)
+        );
+        let empty: [i32; 0] = [];
+        assert_eq!(
+            visible_dots_and_overflow(&empty, CHILD_DOTS_MAX),
+            (&empty[..], 0)
+        );
+    }
+
+    #[test]
+    fn capped_count_cap_and_overflow() {
+        assert_eq!(capped_count_and_overflow(0, CHILD_DOTS_MAX), (0, 0));
+        assert_eq!(capped_count_and_overflow(5, CHILD_DOTS_MAX), (5, 0));
+        assert_eq!(capped_count_and_overflow(6, CHILD_DOTS_MAX), (5, 1));
+        assert_eq!(capped_count_and_overflow(4, CHILD_DOTS_MAX_COMPACT), (4, 0));
+        assert_eq!(capped_count_and_overflow(9, CHILD_DOTS_MAX_COMPACT), (4, 5));
     }
 }

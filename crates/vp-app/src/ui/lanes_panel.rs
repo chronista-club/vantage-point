@@ -35,10 +35,12 @@ use super::devices_panel::{
 pub use super::devices_panel::{first_free_pin_slot, pin_number_of, pin_number_of_target};
 use super::editor_host::EditorMetrics;
 use super::lanes_layers::{
-    FLIP_FRAME, FlipTrack, MeasuredRow, NEON_FILAMENT_PX, NEON_OFF_FILL_ALPHA,
+    CHILD_DOTS_MAX, CHILD_DOTS_MAX_COMPACT, ChildDotTone, ChildDotsSummary, FLIP_FRAME, FlipTrack,
+    MeasuredRow, NEON_LED_PILL_H_PX, NEON_LED_PILL_W_PX, NEON_OFF_FILL_ALPHA,
     NEON_OFF_OUTLINE_ALPHA, NEON_PREHEAT_TITLE_ALPHA, NeonState, ProcessingSortKey, TailAlpha,
-    apply_frozen_order, compute_flip_starts, display_repo_name, lane_neon, lane_order_key,
-    order_processing_repos, pin_slot_state_word, session_chips, sub_status_tokens, tail_alpha,
+    apply_frozen_order, capped_count_and_overflow, child_dot_tone, compute_flip_starts,
+    display_repo_name, lane_neon, lane_order_key, order_processing_repos, pin_slot_state_word,
+    session_chips, sub_status_tokens, tail_alpha, visible_dots_and_overflow,
 };
 use super::lanes_tree::{
     FocusLaneRole, LANE_ROW_BORDER_PX, LANE_TITLE_LINE_PX, LEAD_DOT_DIAMETER_PX,
@@ -2593,11 +2595,12 @@ fn render_pin_deck_cell(
             );
             let group = SharedString::from(format!("pin-deck-cell-{number}"));
 
-            // 通電（選択中）: brand の面と枠。消灯: 未点灯ガラス管のマットな輪郭と暗面。
+            // 通電（選択中）: 緑は使わず無彩色の暗面 + 純白ラベル。点灯は `#n` と下辺のピン固有色だけ。
+            // 消灯: 未点灯ガラス管のマットな輪郭と暗面。
             let (cell_bg, cell_border) = if neon.is_on() {
                 (
-                    to_rgba(theme.brand_primary_subtle),
-                    to_rgba(theme.brand_primary),
+                    to_rgba(theme.surface_bg_emphasis),
+                    to_rgba(theme.surface_border),
                 )
             } else {
                 (
@@ -2606,7 +2609,7 @@ fn render_pin_deck_cell(
                 )
             };
             let label_color = if neon.is_on() {
-                readable_brand_text(&theme, theme.brand_primary_subtle)
+                to_rgba(theme.text_primary)
             } else {
                 to_rgba(theme.text_secondary).alpha(neon.title_alpha())
             };
@@ -2699,6 +2702,34 @@ fn render_pin_deck_cell(
                     .truncate()
                     .child(SharedString::from(repo_label.unwrap_or_default())),
             );
+            // 子の状態・数（状態語の左、コンパクト）: root ピンは Repo の全 sub-lane + Repo 全体の
+            // 稼働中 Subagent、sub-lane ピンはその sub-lane 自身の稼働中 Subagent
+            if !is_offline {
+                let repo_lanes = shell.ui.sidebar_state.lanes_by_repo.get(&target.path);
+                let pin_child_dots = match live_lane {
+                    Some(lane) if is_sub_lane(lane) => ChildDotsSummary::new(
+                        Vec::new(),
+                        running_subagents_of_lane(lane, &shell.ui.chat_models).len(),
+                    ),
+                    Some(_) => repo_lanes.map_or_else(ChildDotsSummary::default, |lanes| {
+                        ChildDotsSummary::new(
+                            sub_lane_dot_tones(
+                                lanes.iter(),
+                                &shell.ui.sidebar_state,
+                                &shell.ui.wire_unread_counts,
+                            ),
+                            running_subagents_total(lanes.iter(), &shell.ui.chat_models),
+                        )
+                    }),
+                    None => ChildDotsSummary::default(),
+                };
+                ground_row = ground_row.children(render_child_dots_clusters(
+                    &pin_child_dots,
+                    true,
+                    neon,
+                    &theme,
+                ));
+            }
             ground_row = ground_row.child(
                 div()
                     .flex_shrink_0()
@@ -2776,8 +2807,8 @@ fn render_pin_deck_cell(
                 }))
                 .child("✕");
 
-            let preheat_bg = to_rgba(theme.surface_bg_emphasis);
-            let preheat_border = to_rgba(theme.surface_border);
+            let preheat_bg = to_rgba(theme.surface_bg_emphasis).alpha(NEON_PREHEAT_BG_ALPHA);
+            let preheat_border = to_rgba(theme.surface_border).alpha(NEON_PREHEAT_BORDER_ALPHA);
             let mut cell = div()
                 .group(group)
                 .relative()
@@ -2800,18 +2831,7 @@ fn render_pin_deck_cell(
                     },
                 ))
                 .child(clear_btn);
-            if neon.is_on() {
-                // 通電中だけ左端に発光フィラメント
-                cell = cell.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .bottom_0()
-                        .w(logical_px(NEON_FILAMENT_PX))
-                        .bg(to_rgba(theme.brand_primary)),
-                );
-            } else if !is_offline {
+            if !neon.is_on() && !is_offline {
                 // ホバーでガラス管が半段ふわっと予熱
                 cell = cell.hover(move |s| s.bg(preheat_bg).border_color(preheat_border));
             }
@@ -3138,11 +3158,13 @@ struct NeonRowStyle {
 
 impl NeonRowStyle {
     fn new(neon: NeonState, theme: &creo_ui_gpui::CreoTheme) -> Self {
+        // 選択中は緑の面・全周の緑枠・緑ティント文字を使わず、無彩色の暗面 + 純白タイトルにする。
+        // 緑はタイトル横の短冊 LED（[`with_neon_led_pill`]）1 粒だけに絞る（最小面積の選択表現）。
         let (bg, border, title) = if neon.is_on() {
             (
-                to_rgba(theme.brand_primary_subtle),
-                to_rgba(theme.brand_primary),
-                readable_brand_text(theme, theme.brand_primary_subtle),
+                to_rgba(theme.surface_bg_emphasis),
+                to_rgba(theme.surface_border),
+                to_rgba(theme.text_primary),
             )
         } else {
             (
@@ -3156,8 +3178,8 @@ impl NeonRowStyle {
             bg,
             border,
             title,
-            preheat_bg: to_rgba(theme.surface_bg_emphasis),
-            preheat_border: to_rgba(theme.surface_border),
+            preheat_bg: to_rgba(theme.surface_bg_emphasis).alpha(NEON_PREHEAT_BG_ALPHA),
+            preheat_border: to_rgba(theme.surface_border).alpha(NEON_PREHEAT_BORDER_ALPHA),
         }
     }
 
@@ -3171,10 +3193,17 @@ impl NeonRowStyle {
     }
 }
 
-/// 通電中の行の左端に `brand_primary` の発光フィラメントを引く。
-fn with_neon_filament(
+/// 非選択ホバー予熱の面の不透明度（選択中の暗面 1.0 と半段差をつける）。
+const NEON_PREHEAT_BG_ALPHA: f32 = 0.65;
+/// 非選択ホバー予熱の枠の不透明度。
+const NEON_PREHEAT_BORDER_ALPHA: f32 = 0.75;
+
+/// 通電中の行の左縁、1 行目（タイトル行）の縦中央に `brand_primary` の短冊 LED を 1 粒灯す。
+/// `top_px` は行の上端から LED の上端までの距離。
+fn with_neon_led_pill(
     row: gpui::Div,
     neon: NeonState,
+    top_px: f32,
     theme: &creo_ui_gpui::CreoTheme,
 ) -> gpui::Div {
     if !neon.is_on() {
@@ -3184,9 +3213,9 @@ fn with_neon_filament(
         div()
             .absolute()
             .left_0()
-            .top(logical_px(3.0))
-            .bottom(logical_px(3.0))
-            .w(logical_px(NEON_FILAMENT_PX))
+            .top(logical_px(top_px))
+            .w(logical_px(NEON_LED_PILL_W_PX))
+            .h(logical_px(NEON_LED_PILL_H_PX))
             .rounded_full()
             .bg(to_rgba(theme.brand_primary)),
     )
@@ -3361,6 +3390,139 @@ fn running_subagents_of_lane(
         .collect()
 }
 
+/// sub-lane ごとの子ドットの色を集める（calculation）。並べ替えは [`ChildDotsSummary::new`] が行う。
+fn sub_lane_dot_tones<'a>(
+    lanes: impl IntoIterator<Item = &'a LaneInfo>,
+    state: &SidebarState,
+    wire_unread_counts: &HashMap<String, usize>,
+) -> Vec<ChildDotTone> {
+    lanes
+        .into_iter()
+        .filter(|lane| is_sub_lane(lane))
+        .map(|lane| {
+            let wire_unread = wire_unread_counts
+                .get(&lane.address.key())
+                .copied()
+                .unwrap_or(0);
+            child_dot_tone(
+                is_lane_needs_you(state, wire_unread_counts, lane),
+                wire_unread,
+                is_lane_working(lane),
+            )
+        })
+        .collect()
+}
+
+/// 複数 lane の稼働中 Subagent の総数（calculation）。
+fn running_subagents_total<'a>(
+    lanes: impl IntoIterator<Item = &'a LaneInfo>,
+    chat_models: &HashMap<String, HashMap<u32, ChatState>>,
+) -> usize {
+    lanes
+        .into_iter()
+        .map(|lane| running_subagents_of_lane(lane, chat_models).len())
+        .sum()
+}
+
+/// 子の状態・数のグルーピングドット（sub-lane カプセル + 稼働中 Subagent カプセル）。
+/// 両方 0 件なら `None`（枠も出さない）。0 件の側のカプセルは出さない。
+fn render_child_dots_clusters(
+    summary: &ChildDotsSummary,
+    compact: bool,
+    neon: NeonState,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> Option<AnyElement> {
+    if summary.is_empty() {
+        return None;
+    }
+    let (cap_h, cap_px, dot_gap, max_dots) = if compact {
+        (9.5, 3.0, 1.5, CHILD_DOTS_MAX_COMPACT)
+    } else {
+        (12.0, 4.0, 2.5, CHILD_DOTS_MAX)
+    };
+    let (sub_dot_px, agent_dot_px) = if compact { (3.5, 2.5) } else { (4.5, 3.0) };
+    let overflow_text_px = if compact { 7.0 } else { 8.0 };
+
+    let capsule = || {
+        div()
+            .flex_shrink_0()
+            .h(logical_px(cap_h))
+            .px(logical_px(cap_px))
+            .rounded_full()
+            .bg(to_rgba(theme.surface_bg_subtle).alpha(0.55))
+            .border_1()
+            .border_color(to_rgba(theme.surface_border_subtle).alpha(0.65))
+            .flex()
+            .items_center()
+            .gap(logical_px(dot_gap))
+    };
+    let dot = |diameter: f32, color: gpui::Rgba| {
+        div()
+            .flex_shrink_0()
+            .w(logical_px(diameter))
+            .h(logical_px(diameter))
+            .rounded_full()
+            .bg(color)
+    };
+    let overflow_label = |n: usize| {
+        div()
+            .flex_shrink_0()
+            .text_size(logical_px(overflow_text_px))
+            .line_height(logical_px(cap_h - 2.0))
+            .text_color(to_rgba(theme.text_tertiary))
+            .child(SharedString::from(format!("+{n}")))
+    };
+
+    let mut clusters = div()
+        .flex()
+        .items_center()
+        .gap(logical_px(if compact { 2.0 } else { 3.0 }));
+    // コンパクト（4×2 のマス、中身は約 60px）では、隣の状態語（パイロットの `you` を含む）を
+    // 必ず残すため、クラスタ側を縮めて右から切る。通常の行は幅に余裕があるので縮めない。
+    clusters = if compact {
+        clusters.flex_shrink(1.0).min_w_0().overflow_hidden()
+    } else {
+        clusters.flex_shrink_0()
+    };
+
+    if !summary.sub_lanes.is_empty() {
+        let (shown, overflow) = visible_dots_and_overflow(&summary.sub_lanes, max_dots);
+        let mut cap = capsule();
+        for tone in shown {
+            let color = match tone {
+                // needs_you は消灯中でもパイロットとして明度 1.0
+                ChildDotTone::NeedsYou => to_rgba(theme.semantic_warning),
+                ChildDotTone::Working => {
+                    to_rgba(theme.semantic_info).alpha(if neon.is_on() { 1.0 } else { 0.85 })
+                }
+                ChildDotTone::Idle => {
+                    to_rgba(theme.text_tertiary).alpha(if neon.is_on() { 0.55 } else { 0.38 })
+                }
+            };
+            cap = cap.child(dot(sub_dot_px, color));
+        }
+        if overflow > 0 {
+            cap = cap.child(overflow_label(overflow));
+        }
+        clusters = clusters.child(cap);
+    }
+
+    if summary.running_subagents > 0 {
+        let (shown, overflow) = capped_count_and_overflow(summary.running_subagents, max_dots);
+        let color = to_rgba(theme.brand_primary).alpha(if neon.is_on() { 0.92 } else { 0.75 });
+        let mut cap = capsule();
+        for _ in 0..shown {
+            cap = cap.child(dot(agent_dot_px, color));
+        }
+        if overflow > 0 {
+            cap = cap.child(overflow_label(overflow));
+        }
+        clusters = clusters.child(cap);
+    }
+
+    Some(clusters.into_any_element())
+}
+
 /// 稼働中 Subagent の子枝 1 行。クリックでその lane・session へ移り、Rsidebar の Subagents を開く。
 fn render_subagent_branch_row(
     lane_uid: &str,
@@ -3475,6 +3637,8 @@ struct FocusLaneRenderOpts<'a> {
     role: FocusLaneRole,
     lane_uid: String,
     tuning: AmbientTuning,
+    /// `lead` 行が sub-lane を折りたたんでいる間、隠れている子の状態・数（展開中・sub 行は `None`）。
+    collapsed_children: Option<ChildDotsSummary>,
 }
 
 fn render_focus_lane_item(
@@ -3628,6 +3792,16 @@ fn render_focus_lane_item(
             .truncate()
             .child(SharedString::from(title_label)),
     );
+    if is_lead
+        && has_subs
+        && !tree_expanded
+        && let Some(dots) = opts
+            .collapsed_children
+            .as_ref()
+            .and_then(|summary| render_child_dots_clusters(summary, false, neon, &theme))
+    {
+        title_row = title_row.child(dots);
+    }
 
     let mut left_select = div()
         .id(SharedString::from(format!("lane-row-{lane_uid}")))
@@ -3943,7 +4117,9 @@ fn render_focus_lane_item(
         })
         .collect();
 
-    let lane_row = with_neon_filament(lane_row, neon, &theme);
+    // 短冊 LED はカード全長ではなく 1 行目（タイトル行）の縦中央に置く
+    let led_top = (row_py + (LANE_TITLE_LINE_PX - NEON_LED_PILL_H_PX) * 0.5).max(2.0);
+    let lane_row = with_neon_led_pill(lane_row, neon, led_top, &theme);
     let subagents = running_subagents_of_lane(lane, &shell.ui.chat_models);
     let mut row_body = div().relative().flex_1().min_w_0();
     if !is_lead {
@@ -4129,7 +4305,15 @@ fn render_focus_repo_card(
         .is_some_and(|s| s == "stalled");
     let confirming_delete =
         shell.lanes_panel.confirm_delete_repo.as_deref() == Some(repo.path.as_str());
-    let total_lanes = usize::from(focus.root_lane.is_some()) + focus.sub_lanes.len();
+    // 数字の lane 数の代わりに、sub-lane の状態ドットをカプセルで並べる（sub-lane 0 件なら何も出さない）
+    let header_child_dots = ChildDotsSummary::new(
+        sub_lane_dot_tones(
+            focus.sub_lanes.iter(),
+            &shell.ui.sidebar_state,
+            &shell.ui.wire_unread_counts,
+        ),
+        0,
+    );
     let dot_state = if focus.is_resuming {
         PresenceState::Reconnecting
     } else {
@@ -4165,21 +4349,20 @@ fn render_focus_repo_card(
                 .truncate()
                 .child(SharedString::from(display_repo_name(&repo.name))),
         )
-        .child(if stalled {
-            CreoPill::new("stalled")
-                .variant(CreoPillVariant::Warning)
-                .size(CreoPillSize::S)
-                .into_any_element()
+        .children(if stalled {
+            Some(
+                CreoPill::new("stalled")
+                    .variant(CreoPillVariant::Warning)
+                    .size(CreoPillSize::S)
+                    .into_any_element(),
+            )
         } else {
-            div()
-                .flex_shrink_0()
-                .px(logical_px(2.0))
-                .text_size(logical_px(10.0))
-                .line_height(logical_px(12.0))
-                .font_weight(gpui::FontWeight::NORMAL)
-                .text_color(to_rgba(theme.text_tertiary))
-                .child(SharedString::from(total_lanes.to_string()))
-                .into_any_element()
+            render_child_dots_clusters(
+                &header_child_dots,
+                false,
+                NeonState::Off { pilot: false },
+                &theme,
+            )
         });
 
     let pause_path = repo.path.clone();
@@ -4385,6 +4568,18 @@ fn render_focus_repo_card(
         // Level 1: `lead`（root lane）
         if let Some(root) = focus.root_lane.as_ref() {
             let root_uid = format!("focus-root-{}", root.address.key());
+            // 折りたたみ中（▸）だけ、隠れている sub-lane の状態と、その配下の稼働中 Subagent の数を
+            // `lead` 行に寄せて見せる
+            let collapsed_children = (has_subs && !tree_expanded).then(|| {
+                ChildDotsSummary::new(
+                    sub_lane_dot_tones(
+                        focus.sub_lanes.iter(),
+                        &shell.ui.sidebar_state,
+                        &shell.ui.wire_unread_counts,
+                    ),
+                    running_subagents_total(focus.sub_lanes.iter(), &shell.ui.chat_models),
+                )
+            });
             tree_body = tree_body.child(render_focus_lane_item(
                 shell,
                 root,
@@ -4397,6 +4592,7 @@ fn render_focus_repo_card(
                     },
                     lane_uid: root_uid,
                     tuning,
+                    collapsed_children,
                 },
                 pins,
                 first_free_pin,
@@ -4426,6 +4622,7 @@ fn render_focus_repo_card(
                         role,
                         lane_uid: sub_uid,
                         tuning,
+                        collapsed_children: None,
                     },
                     pins,
                     first_free_pin,
@@ -4622,6 +4819,29 @@ fn render_flat_current_row(
     } else {
         lane_presence(lane, awaiting)
     };
+    // 子の状態・数: root 行はその Repo の全 sub-lane + `lead` 自身の稼働中 Subagent、
+    // sub-lane 行はその sub-lane 自身の稼働中 Subagent だけ
+    let flat_child_dots = {
+        let own_subagents = running_subagents_of_lane(lane, &shell.ui.chat_models).len();
+        let tones = if is_sub {
+            Vec::new()
+        } else {
+            shell
+                .ui
+                .sidebar_state
+                .lanes_by_repo
+                .get(&repo_path)
+                .map(|lanes| {
+                    sub_lane_dot_tones(
+                        lanes.iter(),
+                        &shell.ui.sidebar_state,
+                        &shell.ui.wire_unread_counts,
+                    )
+                })
+                .unwrap_or_default()
+        };
+        ChildDotsSummary::new(tones, own_subagents)
+    };
     let primary_line = div()
         .w_full()
         .min_w_0()
@@ -4651,6 +4871,12 @@ fn render_flat_current_row(
                 .truncate()
                 .child(SharedString::from(labels.primary)),
         )
+        .children(render_child_dots_clusters(
+            &flat_child_dots,
+            false,
+            neon,
+            &theme,
+        ))
         .child(
             div()
                 .flex_1()
@@ -4805,7 +5031,13 @@ fn render_flat_current_row(
         .gap(logical_px(4.0))
         .child(left_select)
         .child(right_actions);
-    let row_el = with_neon_filament(row_el, neon, &theme);
+    // primary_line（行高 15px、行の上 padding 5px）の縦中央に短冊 LED を置く
+    let row_el = with_neon_led_pill(
+        row_el,
+        neon,
+        5.0 + (15.0 - NEON_LED_PILL_H_PX) * 0.5,
+        &theme,
+    );
 
     // 1 lane = 1 本のガラス管（消灯中も輪郭が残るので、区切り線は引かない）
     let mut wrapper = div()
