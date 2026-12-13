@@ -150,7 +150,7 @@ mise run release:cask
 `mise run release:mac` には以下が必要:
 
 - **Developer ID Application 証明書**（keychain に import 済）
-- **notarytool keychain profile `vp-notary`**（App Store Connect API key 推奨）:
+- **公証の認証**（どれか 1 つ）。標準は notarytool keychain profile `vp-notary`（App Store Connect API key 推奨）:
 
 ```bash
 xcrun notarytool store-credentials vp-notary \

@@ -113,6 +113,18 @@ class NotaryAuthTest < Minitest::Test
     assert_nil resolve(responses: responses, has_command: ->(n) { n == "asc" })
   end
 
+  def test_asc_cli_non_object_json_does_not_raise
+    ["[]", "null", "5", '"x"', '{"credentials":null}'].each do |text|
+      responses = { ["asc", "auth", "status", "--output", "json"] => [true, text] }
+      assert_nil resolve(responses: responses, has_command: ->(n) { n == "asc" }), text
+    end
+  end
+
+  def test_env_key_id_skips_asc_cli
+    resolve(env: { "ASC_KEY_ID" => "X" }, has_command: ->(n) { n == "asc" })
+    refute(@calls.any? { |c| c.first == "asc" })
+  end
+
   def test_asc_cli_is_skipped_when_command_missing
     assert_nil resolve(responses: {})
     refute(@calls.any? { |c| c.first == "asc" })
