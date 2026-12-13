@@ -1020,14 +1020,19 @@ pub fn segment_timeline(items: &[ChatItem]) -> Vec<ActivitySegment> {
     segments
 }
 
-/// Summarize an activity group for collapsed display (capped to 80 characters).
+/// Summarize an activity group for collapsed display (capped to `DEFAULT_CHAT_ACTIVITY_MAX_CHARS`).
 #[must_use]
 pub fn summarize_activity_group(
     items: &[ChatItem],
     indices: &[usize],
     tail_streaming: bool,
 ) -> ActivitySummary {
-    summarize_activity_group_with_max(items, indices, tail_streaming, 80)
+    summarize_activity_group_with_max(
+        items,
+        indices,
+        tail_streaming,
+        crate::ui::editor_host::DEFAULT_CHAT_ACTIVITY_MAX_CHARS,
+    )
 }
 
 /// Summarize an activity group for collapsed display with a caller-configured `max_chars` limit.

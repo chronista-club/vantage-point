@@ -43,9 +43,9 @@ pub(crate) struct AmbientTuning {
 impl Default for AmbientTuning {
     fn default() -> Self {
         Self {
-            speed_mult: 1.0,
-            sweep_opacity: 0.55,
-            guide_opacity: 0.38,
+            speed_mult: super::editor_host::DEFAULT_AMBIENT_SWEEP_SPEED,
+            sweep_opacity: super::editor_host::DEFAULT_AMBIENT_SWEEP_OPACITY,
+            guide_opacity: super::editor_host::DEFAULT_AMBIENT_GUIDE_OPACITY,
             reduced_motion: false,
         }
     }
