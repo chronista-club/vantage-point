@@ -9,6 +9,7 @@ pub mod editor_host;
 pub mod inspector_process;
 pub mod lane_hud;
 pub mod lane_switcher;
+pub mod lanes_layers;
 pub mod lanes_panel;
 pub mod lanes_tree;
 pub mod lrail;
@@ -743,6 +744,12 @@ impl VpShell {
         let mut should_quit = false;
         let mut follow_up_ipc: Vec<String> = Vec::new();
         let mut wire_unread_updates: Vec<(String, usize)> = Vec::new();
+        // needs_you の「発生」を熱イベントにするため、batch の前の集合と、知っている lane を覚えておく
+        let needs_you_before = crate::app::on_lanes::needs_you_lanes(
+            &self.ui.sidebar_state,
+            &self.ui.wire_unread_counts,
+        );
+        let known_lanes_before = crate::app::on_lanes::known_lane_addrs(&self.ui.sidebar_state);
         let mut saw_settings_fetched = false;
         let mut saw_activity_update = false;
         let mut saw_gears_event = false;
@@ -815,6 +822,21 @@ impl VpShell {
         }
         for (addr, unread) in wire_unread_updates {
             self.ui.wire_unread_counts.insert(addr, unread);
+        }
+        let needs_you_after = crate::app::on_lanes::needs_you_lanes(
+            &self.ui.sidebar_state,
+            &self.ui.wire_unread_counts,
+        );
+        for lane in crate::app::on_lanes::needs_you_onsets(
+            &needs_you_before,
+            &needs_you_after,
+            &known_lanes_before,
+        ) {
+            crate::app::on_lanes::note_lane_heat(
+                &mut self.ui,
+                &lane,
+                lanes_layers::HeatKind::NeedsYou,
+            );
         }
         if saw_settings_fetched {
             let confirmed =

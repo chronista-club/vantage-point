@@ -298,7 +298,20 @@ pub(crate) fn dispatch_window_event(
             lane,
             session,
             data,
-        } => on_terminal::terminal_write(ui, lane, session, data),
+        } => {
+            // 見ているだけの操作（alt-screen のホイール = 矢印キー、画面クリア）は熱にしない
+            let passive = crate::terminal::emulator::decode_pty_base64(&data)
+                .map(|bytes| crate::ui::lanes_layers::is_passive_console_bytes(&bytes))
+                .unwrap_or(true);
+            if !passive {
+                on_lanes::note_lane_heat(
+                    ui,
+                    &lane,
+                    crate::ui::lanes_layers::HeatKind::ConsoleInput,
+                );
+            }
+            on_terminal::terminal_write(ui, lane, session, data);
+        }
         AppEvent::TerminalResize {
             lane,
             session,
@@ -332,16 +345,19 @@ pub(crate) fn dispatch_window_event(
             session: chat_session,
             images,
             request_id,
-        } => on_conversation::conversation_submit(
-            ui,
-            boot,
-            &async_action_proxy,
-            lane,
-            prompt,
-            chat_session,
-            images,
-            request_id,
-        ),
+        } => {
+            on_lanes::note_lane_heat(ui, &lane, crate::ui::lanes_layers::HeatKind::ChatSubmit);
+            on_conversation::conversation_submit(
+                ui,
+                boot,
+                &async_action_proxy,
+                lane,
+                prompt,
+                chat_session,
+                images,
+                request_id,
+            );
+        }
         AppEvent::ConversationRespond {
             lane,
             request_id,
