@@ -244,12 +244,11 @@ pub fn composer_subagent_chip_visible(
     running_count > 0 && !(rrail_open && active_tab == RrailTab::Subagents)
 }
 
-/// active lane の focused session の `ChatState`（chat view が描いているのと同じ session）。
-/// focused が TUI（console 表示）の時は chat view が出ないので `None`（古い ChatState を数えない。
-/// 判定は `workspace.rs` の `is_tui_only` と同じ）。
+/// active lane の UI の focus（Workspace が強調しているペイン）の `ChatState`。
+/// その session が Console 表示（`mode == "tui"`）なら Chat は描かれないので `None`（古い ChatState を数えない）。
 pub(crate) fn active_focused_chat(shell: &VpShell) -> Option<&crate::chat::model::ChatState> {
     let (_repo, lane) = find_active_lane_in(&shell.ui.sidebar_state)?;
-    let focused_key = lane.sessions.as_ref().map(|r| r.focused).unwrap_or(1);
+    let focused_key = crate::ui::workspace::ui_focus_for_lane(&shell.ui_focused_session, lane);
     let is_tui_only = lane
         .sessions
         .as_ref()
@@ -343,7 +342,7 @@ pub fn short_scope_badge(skill: &DiscoveredSkill) -> String {
 fn resolve_active_skills_pane(shell: &VpShell) -> Option<ResolvedSkillsPane> {
     let (repo_path, lane) = find_active_lane_in(&shell.ui.sidebar_state)?;
     let lane_addr = lane.address.key();
-    let focused_key = lane.sessions.as_ref().map(|r| r.focused).unwrap_or(1);
+    let focused_key = crate::ui::workspace::ui_focus_for_lane(&shell.ui_focused_session, lane);
     let focused_entry = lane
         .sessions
         .as_ref()

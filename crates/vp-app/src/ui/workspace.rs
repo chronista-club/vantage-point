@@ -133,6 +133,7 @@ pub(crate) fn apply_optimistic_promote_session_root(
 #[must_use]
 pub(crate) fn resolve_active_focused_promote_target(
     state: &crate::pane::SidebarState,
+    ui_focused: &std::collections::HashMap<String, u32>,
     lane_switcher_open: bool,
     devices_section_active: bool,
 ) -> Option<(String, u32)> {
@@ -141,10 +142,28 @@ pub(crate) fn resolve_active_focused_promote_target(
     }
     let (_, lane) = find_active_lane_in(state)?;
     let reg = lane.sessions.as_ref()?;
-    if !can_promote_session_to_lead(reg, reg.focused) {
+    let focused = ui_focus_for_lane(ui_focused, lane);
+    if !can_promote_session_to_lead(reg, focused) {
         return None;
     }
-    Some((lane.address.key(), reg.focused))
+    Some((lane.address.key(), focused))
+}
+
+/// lane の UI の focus（Workspace が強調・操作対象にしている session）。クライアントの
+/// `VpShell::ui_focused_session` が正本で、未設定か消えた session を指していれば daemon の focused に倒す。
+/// Workspace の外（⇧⌘P、Right EdgeRail の Subagents / Skills）もここから読み、強調と対象をずらさない。
+#[must_use]
+pub(crate) fn ui_focus_for_lane(
+    ui_focused: &std::collections::HashMap<String, u32>,
+    lane: &LaneInfo,
+) -> u32 {
+    let reg = lane.sessions.as_ref();
+    ui_focused
+        .get(&lane.address.key())
+        .copied()
+        .filter(|k| reg.is_some_and(|r| r.sessions.iter().any(|s| s.key == *k)))
+        .or_else(|| reg.map(|r| r.focused))
+        .unwrap_or(1)
 }
 
 #[must_use]
@@ -1554,6 +1573,7 @@ fn axis_coordinate(
 mod tests {
     use super::*;
     use crate::pane::SidebarState;
+    use std::collections::HashMap;
 
     #[test]
     fn find_active_lane_in_resolves_repo_and_lane_by_address_key() {
@@ -1802,20 +1822,20 @@ mod tests {
         // `devices_active`, `devices_section_active`, and open `LaneSwitcher` all suppress active shortcut promotion.
         state.devices_active = true;
         assert_eq!(
-            resolve_active_focused_promote_target(&state, false, false),
+            resolve_active_focused_promote_target(&state, &HashMap::new(), false, false),
             None
         );
         state.devices_active = false;
         assert_eq!(
-            resolve_active_focused_promote_target(&state, true, false),
+            resolve_active_focused_promote_target(&state, &HashMap::new(), true, false),
             None
         );
         assert_eq!(
-            resolve_active_focused_promote_target(&state, false, true),
+            resolve_active_focused_promote_target(&state, &HashMap::new(), false, true),
             None
         );
         assert_eq!(
-            resolve_active_focused_promote_target(&state, false, false),
+            resolve_active_focused_promote_target(&state, &HashMap::new(), false, false),
             Some(("vp/lane/gpui".to_string(), 2))
         );
 
@@ -1847,12 +1867,48 @@ mod tests {
             Some(2)
         );
         assert_eq!(
-            resolve_active_focused_promote_target(&state, false, false),
+            resolve_active_focused_promote_target(&state, &HashMap::new(), false, false),
             None
         );
         assert_eq!(
             apply_optimistic_promote_session_root(&mut state, "vp/lane/gpui", 2),
             None
+        );
+    }
+
+    #[test]
+    fn ui_focus_for_lane_prefers_client_focus_and_promote_shortcut_follows_it() {
+        let lane: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "gpui", "key": "vp/lane/gpui"},
+            "sessions": {
+                "root": 1,
+                "focused": 2,
+                "sessions": [
+                    {"key": 1, "agent": "agy", "mode": "gui", "chat_capable": true},
+                    {"key": 2, "agent": "claude", "mode": "tui", "chat_capable": true},
+                    {"key": 3, "agent": "codex", "mode": "gui", "chat_capable": true}
+                ]
+            }
+        }))
+        .unwrap();
+        let mut ui_focused = HashMap::new();
+        // 未設定なら daemon の focused
+        assert_eq!(ui_focus_for_lane(&ui_focused, &lane), 2);
+        // クライアントの focus が正本（古い snapshot の focused=2 より優先）
+        ui_focused.insert("vp/lane/gpui".to_string(), 3);
+        assert_eq!(ui_focus_for_lane(&ui_focused, &lane), 3);
+        // 消えた session を指していたら daemon の値に倒す
+        ui_focused.insert("vp/lane/gpui".to_string(), 9);
+        assert_eq!(ui_focus_for_lane(&ui_focused, &lane), 2);
+
+        let mut state = SidebarState::default();
+        state.lanes_by_repo.insert("/repos/vp".into(), vec![lane]);
+        state.active_lane_address = Some("vp/lane/gpui".into());
+        ui_focused.insert("vp/lane/gpui".to_string(), 3);
+        // ⇧⌘P は強調している（UI の）session を昇格する
+        assert_eq!(
+            resolve_active_focused_promote_target(&state, &ui_focused, false, false),
+            Some(("vp/lane/gpui".to_string(), 3))
         );
     }
 }

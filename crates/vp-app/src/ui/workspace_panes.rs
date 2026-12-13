@@ -49,7 +49,7 @@ fn append_hidden(layout: &mut PaneLayout, id: String) {
 /// だから daemon の `focused` は **初回（保存済み layout が無い）だけ** 使い、それ以降は見ない
 /// （古い snapshot や外部 CLI で focused が変わっても、表示セットは変わらない）。
 ///
-/// - 初回: focused（一覧に無ければ先頭）だけを出し、残りは隠して並べる
+/// - 初回: focused（一覧に無ければ先頭）だけを出し、残りは隠して並べる。`pending_new` は 0 にする
 /// - 消えた session は `remove_pane`（最後の表示が消えたら残りの先頭が表示に繰り上がる）
 /// - 新しい session: `pending_new`（この lane で `+` から作って、まだ届いていない数）が残っていれば
 ///   1 つ消費して solo し、その session を返す（呼び出し側が UI の focus を移す）。
@@ -62,6 +62,10 @@ pub(crate) fn reconcile_lane_pane_layout(
     pending_new: &mut usize,
 ) -> (PaneLayout, Option<u32>) {
     let Some(prev) = prev.filter(|p| !p.structure.columns.is_empty()) else {
+        // 初回は daemon の focused を出す。一覧が届く前に `+` を押していても、作った session は
+        // この初回の一覧に含まれていて区別できないので、作成要求の数はここで使い切る
+        // （残すと、後で外から増えた session を誤って solo にする）
+        *pending_new = 0;
         let Some(&first) = live_keys
             .iter()
             .find(|k| **k == focused)
@@ -673,5 +677,20 @@ mod tests {
         assert_eq!(resolve_ui_focus(Some(3), 3, &[1, 2]), 1);
         // 表示が空（session 一覧なし）なら daemon の値
         assert_eq!(resolve_ui_focus(Some(3), 4, &[]), 4);
+    }
+
+    #[test]
+    fn first_layout_consumes_pending_plus_requests() {
+        // 一覧が届く前に `+` を押した: 初回の一覧に作った session が含まれるので数は使い切る
+        let mut pending_new = 1;
+        let (layout, soloed) = reconcile_lane_pane_layout(None, &[1, 2], 2, &mut pending_new);
+        assert_eq!(visible_session_keys(&layout), vec![2]);
+        assert_eq!(soloed, None);
+        assert_eq!(pending_new, 0);
+        // 後で外から増えた session は solo にしない
+        let (later, soloed) =
+            reconcile_lane_pane_layout(Some(&layout), &[1, 2, 3], 2, &mut pending_new);
+        assert_eq!(visible_session_keys(&later), vec![2]);
+        assert_eq!(soloed, None);
     }
 }

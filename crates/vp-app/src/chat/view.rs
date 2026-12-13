@@ -4182,6 +4182,7 @@ fn render_composer(
 // ---------------------------------------------------------------------------
 
 impl VpShell {
+    /// active lane と、その UI の focus（Workspace が強調しているペイン）の session。
     pub(crate) fn active_lane_and_session(&self) -> Option<(String, u32)> {
         let lane = self.ui.sidebar_state.active_lane_address.clone()?;
         let session = self
@@ -4191,8 +4192,9 @@ impl VpShell {
             .values()
             .flatten()
             .find(|l| l.address.key() == lane)
-            .and_then(|l| l.sessions.as_ref().map(|s| s.focused))
-            .unwrap_or(1);
+            .map_or(1, |l| {
+                crate::ui::workspace::ui_focus_for_lane(&self.ui_focused_session, l)
+            });
         Some((lane, session))
     }
 

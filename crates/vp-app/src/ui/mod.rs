@@ -1084,6 +1084,7 @@ impl VpShell {
     pub(crate) fn promote_active_focused_session_to_lead(&mut self, cx: &mut Context<Self>) {
         let Some((addr, focused_key)) = workspace::resolve_active_focused_promote_target(
             &self.ui.sidebar_state,
+            &self.ui_focused_session,
             self.lane_switcher.open,
             self.active_section == NavSection::Devices,
         ) else {
