@@ -319,6 +319,24 @@ enum LaneCommands {
         /// lane address ("<repo>/root" / "<repo>/sub/<name>")
         lane: String,
     },
+    /// session の名前を変える（GUI のダブルクリック編集・chat の `/rename` と同じ正本）
+    ///
+    /// 名前は sidebar の CURRENT / PROCESSINGS / pin、Workspace ヘッダ、⌘K に出る。
+    /// lane 内から呼ぶと自分の lane / session が対象（`VP_REPO` / `VP_LANE` / `VP_SESSION_KEY`）。
+    /// 空文字または `--clear` で既定名（lead / slug）に戻す。
+    Rename {
+        /// 新しい名前（1 行・最大 80 文字に詰める）
+        title: Option<String>,
+        /// lane address（"<repo>/lead" / "<repo>/lane/<name>"）。省略時は現在の lane
+        #[arg(long)]
+        lane: Option<String>,
+        /// 対象 session（省略時は自分の lane なら自分の session、`--lane` 指定時や lane の外なら focused）
+        #[arg(long)]
+        session: Option<u32>,
+        /// 名前を外して既定名に戻す
+        #[arg(long, conflicts_with = "title")]
+        clear: bool,
+    },
     /// lane に console (slot) をもう 1 枚立てる (doc 46 P5 — 非 root session の producer)
     ///
     /// **新しい session を採番**してそこに console を立てる (doc 46 §1.5「Pane は必ず新しい
@@ -821,6 +839,15 @@ fn execute_lane(cmd: LaneCommands) -> Result<()> {
         LaneCommands::SlotClose { lane, session } => {
             let config = Config::load().unwrap_or_default();
             commands::lane_ctl::slot_close(&lane, session, &config)
+        }
+        LaneCommands::Rename {
+            title,
+            lane,
+            session,
+            clear,
+        } => {
+            let config = Config::load().unwrap_or_default();
+            commands::lane_ctl::rename(title.as_deref(), clear, lane.as_deref(), session, &config)
         }
         LaneCommands::Origin { name } => lane_origin(name.as_deref()),
         LaneCommands::Nudge {

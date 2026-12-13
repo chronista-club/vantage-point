@@ -78,6 +78,7 @@ pub(crate) struct TitlebarLanePillModel {
 #[must_use]
 pub(crate) fn resolve_titlebar_lane_pill(
     state: &SidebarState,
+    ui_focused: &HashMap<String, u32>,
     wire_unread_counts: &HashMap<String, usize>,
     pins: &PinSettings,
     is_macos: bool,
@@ -96,12 +97,13 @@ pub(crate) fn resolve_titlebar_lane_pill(
             .unwrap_or(lane.address.repo.trim());
         let pin_number = pin_number_of_target(pins, repo_path, &addr);
         let pin_color_hex = pin_number.and_then(|n| pins.colors.get(n - 1).cloned());
-        let lane_trimmed = lane.address.name.trim();
-        let lane_label = if lane_trimmed.is_empty() {
-            vp_paths::ROOT_LANE_NAME.to_string()
-        } else {
-            lane_trimmed.to_string()
-        };
+        // lane 名スロットは利用者が付けた session 名を優先する（Workspace ヘッダと同じ規則）。
+        let lane_label = super::workspace::resolve_lane_custom_session_title(
+            lane,
+            ui_focused,
+            &state.session_titles,
+        )
+        .unwrap_or_else(|| super::workspace::workspace_lane_label(&lane.address.name));
         let repo_display = display_repo_name(repo_name);
         let repo_label = (!repo_display.is_empty()).then_some(repo_display);
         let needs_you = is_lane_needs_you(state, wire_unread_counts, lane);
@@ -151,6 +153,7 @@ fn render_active_lane_pill(
     let pins = restore_pin_settings(shell.runtime.midi_pins.borrow().value(), &theme);
     let model = resolve_titlebar_lane_pill(
         &shell.ui.sidebar_state,
+        &shell.ui_focused_session,
         &shell.ui.wire_unread_counts,
         &pins,
         is_macos,
@@ -458,6 +461,34 @@ mod tests {
     }
 
     #[test]
+    fn titlebar_lane_slot_uses_claude_rename_when_registry_title_is_absent() {
+        let mut state = SidebarState::default();
+        state.processes.push(RepoPaneState {
+            name: "vantage-point".into(),
+            path: "/repos/vp".into(),
+            expanded: true,
+            state: Some("running".into()),
+        });
+        state
+            .lanes_by_repo
+            .insert("/repos/vp".into(), vec![make_lane("vp", "gpui-font", None)]);
+        state.active_lane_address = Some("vp/lane/gpui-font".into());
+        // session 一覧の無い lane は session 1 を見る。Claude の明示 /rename がそのまま lane 名枠に出る。
+        state
+            .session_titles
+            .insert("vp/lane/gpui-font#1".into(), "フォント調整".into());
+        let pill = resolve_titlebar_lane_pill(
+            &state,
+            &HashMap::new(),
+            &HashMap::new(),
+            &make_pins(&[]),
+            true,
+        );
+        assert_eq!(pill.lane_label, "フォント調整");
+        assert_eq!(pill.repo_label.as_deref(), Some("Vantage Point"));
+    }
+
+    #[test]
     fn resolve_titlebar_lane_pill_formats_pinned_root_sub_unpinned_and_empty_states() {
         let mut state = SidebarState::default();
         state.processes.push(RepoPaneState {
@@ -476,7 +507,8 @@ mod tests {
 
         // 1. No active lane -> fallback
         let empty_pins = make_pins(&[]);
-        let fallback = resolve_titlebar_lane_pill(&state, &HashMap::new(), &empty_pins, true);
+        let fallback =
+            resolve_titlebar_lane_pill(&state, &HashMap::new(), &HashMap::new(), &empty_pins, true);
         assert!(!fallback.has_active_lane);
         assert_eq!(fallback.lane_label, "Switch Lane…");
         assert_eq!(fallback.repo_label, None);
@@ -486,7 +518,13 @@ mod tests {
 
         // 2. Unpinned root lane -> Figure = "lead", Ground = Some("Vantage Point")
         state.active_lane_address = Some("vp/lane/lead".into());
-        let unpinned_root = resolve_titlebar_lane_pill(&state, &HashMap::new(), &empty_pins, false);
+        let unpinned_root = resolve_titlebar_lane_pill(
+            &state,
+            &HashMap::new(),
+            &HashMap::new(),
+            &empty_pins,
+            false,
+        );
         assert!(unpinned_root.has_active_lane);
         assert_eq!(unpinned_root.lane_label, "lead");
         assert_eq!(unpinned_root.repo_label.as_deref(), Some("Vantage Point"));
@@ -502,7 +540,8 @@ mod tests {
             (0, "/repos/vp", "vp/lane/lead"),
             (2, "/repos/vp", "vp/lane/gpui-font"),
         ]);
-        let pinned_root = resolve_titlebar_lane_pill(&state, &HashMap::new(), &pins, true);
+        let pinned_root =
+            resolve_titlebar_lane_pill(&state, &HashMap::new(), &HashMap::new(), &pins, true);
         assert_eq!(pinned_root.pin_number, Some(1));
         assert_eq!(pinned_root.pin_color_hex.as_deref(), Some("#3b82f6"));
         assert_eq!(pinned_root.lane_label, "lead");
@@ -514,7 +553,8 @@ mod tests {
 
         // 4. Pinned sub-lane -> pin #3 + Figure = "gpui-font", Ground = Some("Vantage Point")
         state.active_lane_address = Some("vp/lane/gpui-font".into());
-        let pinned_sub = resolve_titlebar_lane_pill(&state, &HashMap::new(), &pins, true);
+        let pinned_sub =
+            resolve_titlebar_lane_pill(&state, &HashMap::new(), &HashMap::new(), &pins, true);
         assert_eq!(pinned_sub.pin_number, Some(3));
         assert_eq!(pinned_sub.pin_color_hex.as_deref(), Some("#f59e0b"));
         assert_eq!(pinned_sub.lane_label, "gpui-font");
@@ -528,7 +568,8 @@ mod tests {
 
         // 5. Devices section active -> fallback
         state.devices_active = true;
-        let on_devices = resolve_titlebar_lane_pill(&state, &HashMap::new(), &pins, true);
+        let on_devices =
+            resolve_titlebar_lane_pill(&state, &HashMap::new(), &HashMap::new(), &pins, true);
         assert!(!on_devices.has_active_lane);
         assert_eq!(on_devices.lane_label, "Switch Lane…");
         assert_eq!(on_devices.repo_label, None);

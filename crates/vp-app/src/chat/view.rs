@@ -40,7 +40,7 @@ use super::model::{
 use super::slash::{
     MAX_VISIBLE_SLASH_ITEMS, SlashCommandCandidate, SlashFallbackCache, SlashPaneState,
     apply_completion, filter_slash_commands, move_selection, needs_fallback_scan,
-    resolve_slash_candidates, slash_query, visible_len,
+    parse_rename_command, resolve_composer_slash_candidates, slash_query, visible_len,
 };
 use crate::daemon_wire::LaneSessionEntryWire;
 use crate::ui::VpShell;
@@ -3979,7 +3979,7 @@ pub fn compute_slash_popup(
         return None;
     }
     let chat = chat?;
-    let all = resolve_slash_candidates(&chat.slash_commands, &chat.command_docs, fallback);
+    let all = resolve_composer_slash_candidates(&chat.slash_commands, &chat.command_docs, fallback);
     let hits = filter_slash_commands(&all, query);
     if hits.is_empty() {
         return None;
@@ -4756,6 +4756,18 @@ impl VpShell {
                 );
                 cx.notify();
             }
+            return;
+        }
+
+        // `/rename` は VP の組み込み。engine へは送らず session 名を変える（画像添付時は通常送信）。
+        if self.chat_ui.attached_images_for(&lane, session).is_empty()
+            && let Some(title) = parse_rename_command(&trimmed)
+        {
+            self.chat_input_for(&lane, session, cx)
+                .update(cx, |input, cx| {
+                    input.set_text("", window, cx);
+                });
+            self.set_session_title(lane, Some(session), title, cx);
             return;
         }
 
@@ -6274,9 +6286,11 @@ mod tests {
             dismissed_query: None,
         };
         let popup = compute_slash_popup("/", Some(&chat), Some(&st), None).expect("open");
-        assert_eq!(popup.hits.len(), 20);
+        // engine の 20 件 + VP 組み込みの `/rename`
+        assert_eq!(popup.hits.len(), 21);
+        assert_eq!(popup.hits[0].name, "rename");
         assert!(popup.selected < MAX_VISIBLE_SLASH_ITEMS);
-        assert_eq!(popup.hidden_count(), 8);
+        assert_eq!(popup.hidden_count(), 9);
     }
 
     #[test]

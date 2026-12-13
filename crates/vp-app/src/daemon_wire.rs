@@ -179,6 +179,9 @@ pub struct LaneSessionEntryWire {
     pub progress: Option<LaneProgressWire>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_config: Option<serde_json::Value>,
+    /// 利用者が明示的に付けた session 名（daemon の registry が正本）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

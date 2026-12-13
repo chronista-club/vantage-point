@@ -107,6 +107,91 @@ pub(crate) fn promote_lead_button_label(show_shortcut_hints: bool, is_macos: boo
     }
 }
 
+/// lane の表示名に使う、利用者が明示的に付けた session 名を解決する（data → data）。
+/// 対象は UI で今見ている session（session チップの切替に連動）。
+/// 1. registry の `title`（全 engine 共通）
+/// 2. Claude Console の明示 `/rename`（`customTitle`、`claude_session_titles` は `<lane key>#<session>`）
+///
+/// ACP などの自動生成タイトルは拾わない。どちらも無ければ None（呼び手が lead / slug に倒す）。
+#[must_use]
+pub(crate) fn resolve_lane_custom_session_title(
+    lane: &LaneInfo,
+    ui_focused: &std::collections::HashMap<String, u32>,
+    claude_session_titles: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    let key = ui_focus_for_lane(ui_focused, lane);
+    let non_empty = |s: &str| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    };
+    lane.sessions
+        .as_ref()
+        .and_then(|reg| reg.sessions.iter().find(|s| s.key == key))
+        .and_then(|s| s.title.as_deref())
+        .and_then(non_empty)
+        .or_else(|| {
+            claude_session_titles
+                .get(&format!("{}#{key}", lane.address.key()))
+                .and_then(|t| non_empty(t))
+        })
+}
+
+/// 楽観表示用に入力を 1 行へ詰める。保存値の正本は daemon の正規化（上限の切り詰めもそちら）。
+#[must_use]
+pub(crate) fn preview_session_title(raw: Option<&str>) -> Option<String> {
+    let flat: String = raw?
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let joined = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!joined.is_empty()).then_some(joined)
+}
+
+/// `lane_addr` / `session` の title を楽観的に書き換える。
+/// 対象が見つかり値が変わる時だけ `Some(prev_title)` を返す（失敗時の巻き戻し用）。
+pub(crate) fn apply_optimistic_session_title(
+    state: &mut crate::pane::SidebarState,
+    lane_addr: &str,
+    session: u32,
+    title: Option<String>,
+) -> Option<Option<String>> {
+    let entry = state
+        .lanes_by_repo
+        .values_mut()
+        .flatten()
+        .find(|l| l.address.key() == lane_addr)?
+        .sessions
+        .as_mut()?
+        .sessions
+        .iter_mut()
+        .find(|s| s.key == session)?;
+    if entry.title == title {
+        return None;
+    }
+    Some(std::mem::replace(&mut entry.title, title))
+}
+
+/// 保存に失敗した title を巻き戻す。間に別の更新（daemon の push など）が来ていたら触らない。
+pub(crate) fn rollback_session_title(
+    state: &mut crate::pane::SidebarState,
+    lane_addr: &str,
+    session: u32,
+    attempted: Option<&str>,
+    prev_title: Option<String>,
+) {
+    if let Some(entry) = state
+        .lanes_by_repo
+        .values_mut()
+        .flatten()
+        .find(|l| l.address.key() == lane_addr)
+        .and_then(|l| l.sessions.as_mut())
+        .and_then(|reg| reg.sessions.iter_mut().find(|s| s.key == session))
+        && entry.title.as_deref() == attempted
+    {
+        entry.title = prev_title;
+    }
+}
+
 /// Optimistically update `reg.root = session` for `lane_addr` when promotion is allowed.
 /// Returns `Some(prev_root)` iff the session exists, is promotable, and was not already root.
 pub(crate) fn apply_optimistic_promote_session_root(
@@ -313,7 +398,12 @@ pub(crate) fn render_workspace(
     };
 
     let addr = lane.address.key();
-    let lane_label = workspace_lane_label(&lane.address.name);
+    let lane_label = resolve_lane_custom_session_title(
+        &lane,
+        &shell.ui_focused_session,
+        &shell.ui.sidebar_state.session_titles,
+    )
+    .unwrap_or_else(|| workspace_lane_label(&lane.address.name));
     let repo_name = shell
         .ui
         .sidebar_state
@@ -365,17 +455,40 @@ pub(crate) fn render_workspace(
                 .child(SharedString::from(repo_display)),
         );
     }
-    // ②（図）Lane 名 — 最も縮みにくい主役
-    header_left = header_left.child(
-        div()
-            .min_w_0()
-            .flex_shrink(0.02)
-            .truncate()
-            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_M))
-            .font_weight(gpui::FontWeight::BOLD)
-            .text_color(to_rgba(theme.text_primary))
-            .child(SharedString::from(lane_label)),
-    );
+    // ②（図）Lane 名 — 最も縮みにくい主役。ダブルクリックで session 名を編集する。
+    let title_el = match shell.render_session_title_editor(
+        &addr,
+        super::session_title_edit::TitleEditSurface::Header,
+        cx,
+    ) {
+        Some(editor) => editor,
+        None => {
+            let edit_addr = addr.clone();
+            div()
+                .id("ws-lane-title")
+                .min_w_0()
+                .flex_shrink(0.02)
+                .truncate()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_M))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(to_rgba(theme.text_primary))
+                .child(SharedString::from(lane_label))
+                .on_click(
+                    cx.listener(move |shell, ev: &gpui::ClickEvent, window, cx| {
+                        if super::session_title_edit::is_title_edit_click(ev.click_count()) {
+                            shell.begin_session_title_edit(
+                                edit_addr.clone(),
+                                super::session_title_edit::TitleEditSurface::Header,
+                                window,
+                                cx,
+                            );
+                        }
+                    }),
+                )
+                .into_any_element()
+        }
+    };
+    header_left = header_left.child(title_el);
     // ③（地）ブランチ名
     let has_branch = branch.is_some();
     if let Some(br) = branch {
@@ -1346,7 +1459,7 @@ fn workspace_branch_label(lane: &LaneInfo) -> Option<String> {
 }
 
 #[must_use]
-fn workspace_lane_label(raw_name: &str) -> String {
+pub(crate) fn workspace_lane_label(raw_name: &str) -> String {
     let trimmed = raw_name.trim();
     if trimmed.is_empty() {
         vp_paths::ROOT_LANE_NAME.to_string()
@@ -1607,6 +1720,122 @@ mod tests {
     use super::*;
     use crate::pane::SidebarState;
     use std::collections::HashMap;
+
+    fn titled_lane(titles: &[(u32, Option<&str>)], focused: u32) -> LaneInfo {
+        let sessions: Vec<_> = titles
+            .iter()
+            .map(
+                |(k, t)| serde_json::json!({"key": k, "agent": "codex", "mode": "gui", "title": t}),
+            )
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "gpui", "key": "vp/lane/gpui"},
+            "sessions": {"root": 1, "focused": focused, "sessions": sessions}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn custom_session_title_follows_ui_focus_and_falls_back_to_claude_rename() {
+        let lane = titled_lane(&[(1, Some("lead の名前")), (2, None), (3, Some("  "))], 1);
+        let mut ui_focused = HashMap::new();
+        let mut claude = HashMap::new();
+        // registry の title が最優先
+        assert_eq!(
+            resolve_lane_custom_session_title(&lane, &ui_focused, &claude).as_deref(),
+            Some("lead の名前")
+        );
+        // UI の focus（チップ切替）に連動し、title が無ければ Claude の /rename
+        ui_focused.insert("vp/lane/gpui".to_string(), 2);
+        assert_eq!(
+            resolve_lane_custom_session_title(&lane, &ui_focused, &claude),
+            None
+        );
+        claude.insert("vp/lane/gpui#2".to_string(), "claude 側".to_string());
+        assert_eq!(
+            resolve_lane_custom_session_title(&lane, &ui_focused, &claude).as_deref(),
+            Some("claude 側")
+        );
+        // 空白だけの title は未設定扱い
+        ui_focused.insert("vp/lane/gpui".to_string(), 3);
+        assert_eq!(
+            resolve_lane_custom_session_title(&lane, &ui_focused, &claude),
+            None
+        );
+        // registry の title は Claude の名前より優先
+        claude.insert("vp/lane/gpui#1".to_string(), "負ける".to_string());
+        ui_focused.insert("vp/lane/gpui".to_string(), 1);
+        assert_eq!(
+            resolve_lane_custom_session_title(&lane, &ui_focused, &claude).as_deref(),
+            Some("lead の名前")
+        );
+    }
+
+    #[test]
+    fn optimistic_session_title_applies_and_rolls_back_only_own_write() {
+        let mut state = SidebarState::default();
+        state.lanes_by_repo.insert(
+            "/r".to_string(),
+            vec![titled_lane(&[(1, Some("old")), (2, None)], 1)],
+        );
+        let title = |st: &SidebarState, k: u32| {
+            st.lanes_by_repo["/r"][0]
+                .sessions
+                .as_ref()
+                .unwrap()
+                .sessions
+                .iter()
+                .find(|s| s.key == k)
+                .unwrap()
+                .title
+                .clone()
+        };
+        assert_eq!(
+            apply_optimistic_session_title(&mut state, "vp/lane/gpui", 1, Some("new".into())),
+            Some(Some("old".to_string()))
+        );
+        assert_eq!(title(&state, 1).as_deref(), Some("new"));
+        // 同値・不明 session・不明 lane は None
+        assert_eq!(
+            apply_optimistic_session_title(&mut state, "vp/lane/gpui", 1, Some("new".into())),
+            None
+        );
+        assert_eq!(
+            apply_optimistic_session_title(&mut state, "vp/lane/gpui", 9, None),
+            None
+        );
+        assert_eq!(
+            apply_optimistic_session_title(&mut state, "vp/lane/x", 1, None),
+            None
+        );
+        // 巻き戻しは自分の書いた値のままの時だけ
+        rollback_session_title(
+            &mut state,
+            "vp/lane/gpui",
+            1,
+            Some("other"),
+            Some("old".into()),
+        );
+        assert_eq!(title(&state, 1).as_deref(), Some("new"));
+        rollback_session_title(
+            &mut state,
+            "vp/lane/gpui",
+            1,
+            Some("new"),
+            Some("old".into()),
+        );
+        assert_eq!(title(&state, 1).as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn preview_session_title_flattens_and_clears() {
+        assert_eq!(preview_session_title(None), None);
+        assert_eq!(preview_session_title(Some(" \n ")), None);
+        assert_eq!(
+            preview_session_title(Some(" a \n b ")).as_deref(),
+            Some("a b")
+        );
+    }
 
     #[test]
     fn find_active_lane_in_resolves_repo_and_lane_by_address_key() {

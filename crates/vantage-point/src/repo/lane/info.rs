@@ -128,6 +128,9 @@ pub struct LaneSessionView {
     pub progress: Option<crate::conversation::progress::ConversationProgressView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_config: Option<crate::conversation::acp_config::AcpConfigView>,
+    /// 利用者が明示的に付けた session 名（registry の `SessionEntry.title` の投影）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// 活動のたびに snapshot 指紋を乱さないための量子化粒度 (ms)。

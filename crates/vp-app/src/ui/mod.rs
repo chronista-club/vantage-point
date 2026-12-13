@@ -16,6 +16,7 @@ pub mod lrail;
 pub mod midi_navigation;
 pub mod rrail;
 pub mod rrail_subagents;
+pub mod session_title_edit;
 pub mod settings_panel;
 pub mod status_strip;
 pub mod titlebar;
@@ -554,6 +555,8 @@ pub struct VpShell {
     /// lane ごとの UI の focus（表示中の pane の中でどれを強調・操作対象にするか）。クライアントが正本で、
     /// daemon へは片方向で伝える（daemon の snapshot で上書きしない）。
     pub(crate) ui_focused_session: HashMap<String, u32>,
+    /// session 名のインライン編集中の状態（無ければ通常表示）。
+    pub(crate) session_title_edit: Option<session_title_edit::SessionTitleEdit>,
     /// 並列ペイン領域の実寸（直前フレームの prepaint で測る）。ドラッグ量の正規化に使う。
     pub(crate) pane_area_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pub(crate) terminal_views:
@@ -718,6 +721,7 @@ impl VpShell {
             chat_ui: crate::chat::view::ChatUiState::default(),
             pane_drag: None,
             ui_focused_session: HashMap::new(),
+            session_title_edit: None,
             pane_area_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             terminal_views: HashMap::new(),
             board_ui,
@@ -1089,6 +1093,48 @@ impl VpShell {
                 lane,
                 session: u64::from(session),
                 prev_root: Some(prev_root),
+            },
+            &mut self.ui,
+            &self.runtime,
+        );
+        cx.notify();
+    }
+
+    /// session 名を変える（GUI のダブルクリック編集・chat の `/rename` の共通入口）。
+    /// `session` 省略時は UI で今見ている session。`title` が None / 空なら既定名に戻す。
+    pub(crate) fn set_session_title(
+        &mut self,
+        lane: String,
+        session: Option<u32>,
+        title: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let title = workspace::preview_session_title(title.as_deref());
+        let Some(session) = session.or_else(|| {
+            self.ui
+                .sidebar_state
+                .lanes_by_repo
+                .values()
+                .flatten()
+                .find(|l| l.address.key() == lane)
+                .map(|l| workspace::ui_focus_for_lane(&self.ui_focused_session, l))
+        }) else {
+            return;
+        };
+        let Some(prev_title) = workspace::apply_optimistic_session_title(
+            &mut self.ui.sidebar_state,
+            &lane,
+            session,
+            title.clone(),
+        ) else {
+            return;
+        };
+        dispatch_window_event(
+            AppEvent::SessionSetTitle {
+                lane,
+                session,
+                title,
+                prev_title,
             },
             &mut self.ui,
             &self.runtime,

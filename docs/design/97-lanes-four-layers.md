@@ -31,9 +31,28 @@ PROCESSINGS を開くと `CURRENT` が実コンテンツ高（上限 45%）に�
 - それ以外は `-` / `_` で分け、各語の先頭 1 文字だけを大文字にして空白で繋ぐ
   （`vantage-point` → `Vantage Point`、`creo-ui` → `Creo Ui`、`8-control` → `8 Control`）
 
-4×2 の root（`lead`）lane のマスは図 = Repo の表示名、地 = なし（全マスが `lead` で並ぶのを避ける）。
-sub-lane のマスは図 = sub-lane 名、地 = Repo の表示名。CURRENT の見出し、PROCESSINGS / PAUSED の行、
-`⌘K` Switcher も表示名を使う。Switcher の絞り込みは表示名と元の slug の両方に当てる。
+4×2 の root（`lead`）lane のマスは図 = Repo の表示名、地 = セッション名（無ければなし。全マスが `lead` で
+並ぶのを避ける）。sub-lane のマスは図 = セッション名（無ければ sub-lane 名）、地 = Repo の表示名。
+CURRENT の見出し、PROCESSINGS / PAUSED の行、`⌘K` Switcher も表示名を使う。Switcher の絞り込みは
+表示名と元の slug、セッション名に当てる。
+
+## セッション名（利用者が付ける名前）
+
+lane の名前枠（`lead` / slug が出ていた所）には、利用者が明示的に付けたセッション名を優先して出す。
+
+- 正本は daemon の session registry（`SessionEntry.title`、`crates/vantage-point/src/lane/session_registry.rs`）。
+  保存時に 1 行へ詰め、80 文字で切る。空は解除（既定名に戻す）
+- GUI の解決は `resolve_lane_custom_session_title`（`crates/vp-app/src/ui/workspace.rs`）。対象は UI で
+  今見ている session（セッションチップの切替に連動）で、registry の `title` → Claude Console の明示
+  `/rename`（transcript の `customTitle`）の順。ACP などの自動生成タイトルは拾わない
+- 図・地: root は Repo の表示名が図のまま、地の `lead` 枠がセッション名になる。sub-lane はセッション名が図、
+  地が Repo の表示名。CURRENT の見出し、Workspace ヘッダ、titlebar、切替 HUD は lane 名枠をそのまま置き換える
+- 変更の入口は 3 つで、どれも daemon の `session_set_title` に流れる（session 省略時は focused）:
+  CURRENT / Workspace ヘッダのタイトルのダブルクリック編集（Enter で確定・Escape で破棄、IME 変換中は無視）、
+  chat の `/rename <名前>`（engine へは送らない。引数なし・`--clear` で解除）、`vp lane rename`
+- GUI は楽観更新し、失敗したら自分が書いた値のままのときだけ元に戻す。成功時の正規化後の値は daemon が
+  `Diff::Update` を契機に再配信する lane snapshot（`build_lanes_snapshot` が registry から投影）で届く
+- now 行（2 行目）に Claude の `/rename` を出していた予備表示は、名前枠に移したので出さない
 
 ## CURRENT の lane 行
 

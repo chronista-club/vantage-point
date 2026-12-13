@@ -116,6 +116,56 @@ pub fn resolve_slash_candidates(
     out
 }
 
+/// VP 自身が受け持つ組み込み command の名前（engine へは送らず composer で処理する）。
+pub const VP_RENAME_COMMAND: &str = "rename";
+
+/// VP 組み込み command の候補。engine の候補より先に並べ、同名の engine 候補は隠す
+/// （送信時に VP が横取りするので、engine 側の説明を出すと挙動と食い違う）。
+fn vp_builtin_slash_candidates() -> Vec<SlashCommandCandidate> {
+    vec![SlashCommandCandidate {
+        name: VP_RENAME_COMMAND.to_string(),
+        description: Some("現在のセッション名を変更（空でリセット）".to_string()),
+    }]
+}
+
+/// Composer に出す候補 = VP 組み込み + [`resolve_slash_candidates`]（重複は組み込みが勝つ）。
+#[must_use]
+pub fn resolve_composer_slash_candidates(
+    live_slash_commands: &[String],
+    live_command_docs: &HashMap<String, String>,
+    fallback_skills: Option<&AgentSkillsSnapshot>,
+) -> Vec<SlashCommandCandidate> {
+    let mut out = vp_builtin_slash_candidates();
+    let builtin: HashSet<String> = out.iter().map(|c| c.name.to_ascii_lowercase()).collect();
+    out.extend(
+        resolve_slash_candidates(live_slash_commands, live_command_docs, fallback_skills)
+            .into_iter()
+            .filter(|c| !builtin.contains(&c.name.to_ascii_lowercase())),
+    );
+    out
+}
+
+/// 送信文が `/rename` なら、保存する名前を返す（`Some(None)` は既定名に戻す）。
+/// 引数なし・`--clear`・`""` は解除。`/rename` 以外（`/renamex` など）は None。
+#[must_use]
+pub fn parse_rename_command(text: &str) -> Option<Option<String>> {
+    // 候補の重複除去と同じく ASCII の大文字小文字を区別しない（`/Rename` を engine へ流さない）。
+    let body = text.trim().strip_prefix('/')?;
+    let head = body.get(..VP_RENAME_COMMAND.len())?;
+    if !head.eq_ignore_ascii_case(VP_RENAME_COMMAND) {
+        return None;
+    }
+    let rest = &body[VP_RENAME_COMMAND.len()..];
+    if !(rest.is_empty() || rest.starts_with(char::is_whitespace)) {
+        return None;
+    }
+    let arg = rest.trim();
+    Some(match arg {
+        "" | "--clear" | "\"\"" | "''" => None,
+        _ => Some(arg.to_string()),
+    })
+}
+
 /// 絞り込み語に近い順に並べ替える。
 ///
 /// rank 0 = 名前の前方一致、1 = `plugin:skill` の `:` の後ろの前方一致、2 = 部分一致。
@@ -453,6 +503,46 @@ mod tests {
     #[test]
     fn completion_normalizes_leading_slash() {
         assert_eq!(apply_completion(" /compact "), "/compact ");
+    }
+
+    // --- VP 組み込み（/rename） ---
+
+    #[test]
+    fn composer_candidates_always_lead_with_rename_and_hide_engine_duplicate() {
+        let live = vec!["/compact".to_string(), "/Rename".to_string()];
+        let got = resolve_composer_slash_candidates(&live, &HashMap::new(), None);
+        assert_eq!(names(&got), vec!["rename", "compact"]);
+        assert_eq!(
+            got[0].description.as_deref(),
+            Some("現在のセッション名を変更（空でリセット）")
+        );
+        // engine の候補が無くても出る
+        let none = resolve_composer_slash_candidates(&[], &HashMap::new(), None);
+        assert_eq!(names(&none), vec!["rename"]);
+    }
+
+    #[test]
+    fn parse_rename_command_sets_clears_and_ignores_others() {
+        assert_eq!(
+            parse_rename_command("/rename 設計の相談"),
+            Some(Some("設計の相談".into()))
+        );
+        assert_eq!(
+            parse_rename_command("  /rename   a b  "),
+            Some(Some("a b".into()))
+        );
+        assert_eq!(parse_rename_command("/rename"), Some(None));
+        assert_eq!(parse_rename_command("/rename --clear"), Some(None));
+        assert_eq!(parse_rename_command("/rename \"\""), Some(None));
+        assert_eq!(
+            parse_rename_command("/Rename 名前"),
+            Some(Some("名前".into()))
+        );
+        assert_eq!(parse_rename_command("/ren"), None);
+        assert_eq!(parse_rename_command("/日本語の名前"), None);
+        assert_eq!(parse_rename_command("/renamex"), None);
+        assert_eq!(parse_rename_command("rename x"), None);
+        assert_eq!(parse_rename_command("/compact"), None);
     }
 
     // --- resolve_slash_candidates（Hybrid フォールバック） ---

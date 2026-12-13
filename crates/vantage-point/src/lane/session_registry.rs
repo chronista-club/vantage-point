@@ -47,6 +47,9 @@ pub struct SessionEntry {
     /// 最終応答の完了。会話IDを伴うので新しい会話へ時刻を流用しない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_response: Option<ResponseStamp>,
+    /// 利用者が明示的に付けた session 名。None は既定名（lead / slug）に倒す。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -93,6 +96,7 @@ impl SessionRegistry {
                 conversation: None,
                 settings: None,
                 last_response: None,
+                title: None,
             }],
         }
     }
@@ -265,6 +269,7 @@ pub fn create_in(
         conversation: None,
         settings: None,
         last_response: None,
+        title: None,
     });
     if focus {
         reg.focused = key;
@@ -292,6 +297,7 @@ pub fn create_root_in(
         conversation: None,
         settings: None,
         last_response: None,
+        title: None,
     });
     reg.focused = key;
     reg.root = key;
@@ -800,6 +806,71 @@ pub fn set_session_mode_in(
     Ok(true)
 }
 
+/// session 名の上限（文字数）。sidebar の 1 行に収まらない長さは保存しても読めない。
+pub const SESSION_TITLE_MAX_CHARS: usize = 80;
+
+/// 入力された session 名を保存できる形にそろえる（data → data）。
+/// 制御文字（改行を含む）は空白に倒して 1 行にし、連続空白を 1 つに詰める。
+/// 空になったら None（= 既定名に戻す）。
+pub fn normalize_session_title(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let flat: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let joined = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.is_empty() {
+        return None;
+    }
+    // 切った境目が空白なら末尾に残るので、切った後にもう一度詰める。
+    let clamped: String = joined.chars().take(SESSION_TITLE_MAX_CHARS).collect();
+    Some(clamped.trim_end().to_string())
+}
+
+/// session 名を更新する。`session` 省略時は focused（root 決め打ちにしない）。
+/// 戻り値は対象 key と保存した（正規化後の）名前。
+pub fn set_title_in(
+    base: &Path,
+    repo: &str,
+    lane: &str,
+    default_agent: &str,
+    session: Option<SessionKey>,
+    title: Option<&str>,
+) -> std::io::Result<(SessionKey, Option<String>)> {
+    let _guard = mutation_guard();
+    let mut reg = load_in(base, repo, lane, default_agent);
+    let key = session.unwrap_or(reg.focused);
+    let Some(entry) = reg.sessions.iter_mut().find(|s| s.key == key) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("session が存在しません（repo={repo}, lane={lane}, session={key}）"),
+        ));
+    };
+    let title = normalize_session_title(title);
+    if entry.title != title {
+        entry.title = title.clone();
+        save_in(base, repo, lane, &reg)?;
+    }
+    Ok((key, title))
+}
+
+pub fn set_title(
+    repo: &str,
+    lane: &str,
+    default_agent: &str,
+    session: Option<SessionKey>,
+    title: Option<&str>,
+) -> std::io::Result<(SessionKey, Option<String>)> {
+    set_title_in(
+        &crate::config::vp_state_dir(),
+        repo,
+        lane,
+        default_agent,
+        session,
+        title,
+    )
+}
+
 pub fn clear_in(base: &Path, repo: &str, lane: &str) -> std::io::Result<()> {
     match std::fs::remove_file(registry_file_in(base, repo, lane)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1008,6 +1079,96 @@ pub fn record_conversation(
 mod tests {
     use super::*;
 
+    #[test]
+    fn normalize_session_title_trims_flattens_and_clamps() {
+        assert_eq!(normalize_session_title(None), None);
+        assert_eq!(normalize_session_title(Some("")), None);
+        assert_eq!(normalize_session_title(Some("  \n\t ")), None);
+        assert_eq!(
+            normalize_session_title(Some("  設計  レビュー \n 2 本目\u{7}")),
+            Some("設計 レビュー 2 本目".to_string())
+        );
+        let long = "あ".repeat(SESSION_TITLE_MAX_CHARS + 20);
+        let clamped = normalize_session_title(Some(&long)).unwrap();
+        assert_eq!(clamped.chars().count(), SESSION_TITLE_MAX_CHARS);
+        // 上限の境目が空白でも末尾に残さない
+        let edge = format!("{} b", "a".repeat(SESSION_TITLE_MAX_CHARS - 1));
+        assert_eq!(
+            normalize_session_title(Some(&edge)),
+            Some("a".repeat(SESSION_TITLE_MAX_CHARS - 1))
+        );
+    }
+
+    #[test]
+    fn set_title_targets_focused_session_when_key_omitted() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        create_in(
+            tmp.path(),
+            "vp",
+            "t",
+            "claude",
+            "codex",
+            SessionMode::Tui,
+            true,
+        )
+        .unwrap();
+        // key 2 が focused。root（key 1）は変わらない。
+        let (key, title) =
+            set_title_in(tmp.path(), "vp", "t", "claude", None, Some(" 調査 ")).unwrap();
+        assert_eq!((key, title.as_deref()), (2, Some("調査")));
+        let reg = load_in(tmp.path(), "vp", "t", "claude");
+        assert_eq!(reg.sessions[0].title, None);
+        assert_eq!(reg.sessions[1].title.as_deref(), Some("調査"));
+    }
+
+    #[test]
+    fn set_title_explicit_key_and_clear() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        create_in(
+            tmp.path(),
+            "vp",
+            "t",
+            "claude",
+            "codex",
+            SessionMode::Tui,
+            true,
+        )
+        .unwrap();
+        set_title_in(tmp.path(), "vp", "t", "claude", Some(1), Some("lead 名")).unwrap();
+        assert_eq!(
+            load_in(tmp.path(), "vp", "t", "claude").sessions[0]
+                .title
+                .as_deref(),
+            Some("lead 名")
+        );
+        let (key, title) =
+            set_title_in(tmp.path(), "vp", "t", "claude", Some(1), Some("   ")).unwrap();
+        assert_eq!((key, title), (1, None));
+        assert_eq!(
+            load_in(tmp.path(), "vp", "t", "claude").sessions[0].title,
+            None
+        );
+    }
+
+    #[test]
+    fn set_title_unknown_session_is_not_found() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let err = set_title_in(tmp.path(), "vp", "t", "claude", Some(9), Some("x")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn title_is_optional_in_registry_json() {
+        // title の無い旧 file はそのまま読め、None は書き出さない。
+        let reg = SessionRegistry::single("claude");
+        let wire = serde_json::to_value(&reg).unwrap();
+        assert!(wire["sessions"][0].get("title").is_none());
+        let mut with = wire.clone();
+        with["sessions"][0]["title"] = serde_json::json!("名前");
+        let back: SessionRegistry = serde_json::from_value(with).unwrap();
+        assert_eq!(back.sessions[0].title.as_deref(), Some("名前"));
+    }
+
     fn claude_model(entry: &SessionEntry) -> Option<&str> {
         entry
             .settings
@@ -1213,6 +1374,7 @@ mod tests {
                     conversation: None,
                     settings: None,
                     last_response: None,
+                    title: None,
                 }],
             }
         );

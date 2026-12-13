@@ -210,6 +210,20 @@ pub enum AppEvent {
         prev_root: Option<u32>,
         error: String,
     },
+    /// session 名の保存を daemon に依頼する（sidebar は楽観更新済み）。
+    SessionSetTitle {
+        lane: String,
+        session: u32,
+        title: Option<String>,
+        prev_title: Option<String>,
+    },
+    SessionSetTitleFailed {
+        lane: String,
+        session: u32,
+        attempted: Option<String>,
+        prev_title: Option<String>,
+        error: String,
+    },
     ConversationSetSettings {
         lane: String,
         session: u64,

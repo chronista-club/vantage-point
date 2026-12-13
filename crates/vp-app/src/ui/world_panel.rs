@@ -129,7 +129,7 @@ pub(crate) fn render_world_panel(shell: &VpShell, cx: &mut Context<VpShell>) -> 
                 .get(&root_addr)
                 .copied()
                 .unwrap_or(false);
-            let now_line = lane_now_text(state, root_lane);
+            let now_line = lane_now_text(root_lane);
             let dot_state = lane_presence(root_lane, awaiting);
 
             let click_path = world_path.to_string();
