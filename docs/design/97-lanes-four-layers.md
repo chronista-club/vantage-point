@@ -102,6 +102,7 @@ PROCESSINGS の lane 行で別の lane へ切り替えても引き出しは自�
 - sub-lane のドットは重要度順（needs_you → working → 待機）に並べる（`ChildDotTone` の `Ord`）
 - 上限は 5 粒（4×2 のコンパクトは 4 粒）。超えた分は `+n` を `text_tertiary` で添える
 - カプセル: `surface_bg_subtle` × 0.55 の面、`surface_border_subtle` × 0.65 の枠、高さ 12px（コンパクト 9.5px）
+- 4×2 のマスは幅が狭いので、ドットのクラスタの方を縮めて右から切り、状態語（パイロットの `you` を含む）を必ず残す
 
 | 面 | 中身 |
 |---|---|

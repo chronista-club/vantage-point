@@ -3474,10 +3474,16 @@ fn render_child_dots_clusters(
     };
 
     let mut clusters = div()
-        .flex_shrink_0()
         .flex()
         .items_center()
         .gap(logical_px(if compact { 2.0 } else { 3.0 }));
+    // コンパクト（4×2 のマス、中身は約 60px）では、隣の状態語（パイロットの `you` を含む）を
+    // 必ず残すため、クラスタ側を縮めて右から切る。通常の行は幅に余裕があるので縮めない。
+    clusters = if compact {
+        clusters.flex_shrink(1.0).min_w_0().overflow_hidden()
+    } else {
+        clusters.flex_shrink_0()
+    };
 
     if !summary.sub_lanes.is_empty() {
         let (shown, overflow) = visible_dots_and_overflow(&summary.sub_lanes, max_dots);
