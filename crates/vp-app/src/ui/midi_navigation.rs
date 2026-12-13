@@ -648,37 +648,44 @@ impl VpShell {
         }
     }
 
+    /// MIDI の toggle_editor など「今の逆」を求める入口。中身は明示的な起動/停止に任せる
     pub(crate) fn toggle_editor_mode(&mut self, cx: &mut Context<Self>) {
         let current = self.editor_host.read(cx).mode();
-        let next = super::status_strip::next_editor_mode(current);
+        match super::status_strip::next_editor_mode(current) {
+            EditorMode::On => self.start_inspector(cx),
+            EditorMode::Off => self.stop_inspector(cx),
+        }
+    }
+
+    /// Editor Mode On + creo-inspector を起こす。今の mode に関わらず常に On に倒すので、
+    /// 起動失敗（mode は On のまま）の後に押しても Off へ反転せず、起動の再試行になる。
+    pub(crate) fn start_inspector(&mut self, cx: &mut Context<Self>) {
         self.editor_host.update(cx, |host, cx| {
-            host.set_mode(next, cx);
+            host.set_mode(EditorMode::On, cx);
         });
-        match next {
-            EditorMode::On => {
-                let port = crate::daemon::default_daemon_port();
-                match self.inspector_proc.ensure_running(port) {
-                    Ok(()) => {
-                        if self
-                            .ui
-                            .last_error
-                            .as_deref()
-                            .is_some_and(|e| e.starts_with("creo-inspector "))
-                        {
-                            self.ui.last_error = None;
-                        }
-                        self.start_inspector_exit_watcher(cx);
-                    }
-                    Err(msg) => {
-                        tracing::warn!(port, error = %msg, "failed to launch creo-inspector");
-                        self.ui.last_error = Some(msg);
-                    }
+        let port = crate::daemon::default_daemon_port();
+        match self.inspector_proc.ensure_running(port) {
+            Ok(()) => {
+                if super::status_strip::has_inspector_launch_error(self.ui.last_error.as_deref()) {
+                    self.ui.last_error = None;
                 }
+                self.start_inspector_exit_watcher(cx);
             }
-            EditorMode::Off => {
-                self.stop_inspector_process();
+            Err(msg) => {
+                tracing::warn!(port, error = %msg, "failed to launch creo-inspector");
+                self.ui.last_error = Some(msg);
             }
         }
+        self.sync_midi_feedback(cx);
+        cx.notify();
+    }
+
+    /// Editor Mode Off + creo-inspector を止める
+    pub(crate) fn stop_inspector(&mut self, cx: &mut Context<Self>) {
+        self.editor_host.update(cx, |host, cx| {
+            host.set_mode(EditorMode::Off, cx);
+        });
+        self.stop_inspector_process();
         self.sync_midi_feedback(cx);
         cx.notify();
     }
