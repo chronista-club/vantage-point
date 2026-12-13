@@ -227,7 +227,7 @@ pub fn svg_is_monochrome(svg: &str) -> bool {
 }
 
 /// mask として描く SVG を正規化する（`currentColor` を黒に）。gpui の `svg()` はアルファだけを使うので、
-/// 色の値はそれ以外どうでもよいが、`currentColor` は解決できない環境があるため固定色にしておく。
+/// 色の値そのものは結果に効かないが、`currentColor` の解決を描画器に任せず固定色にしておく。
 #[must_use]
 pub fn normalize_mask_svg(svg: &str) -> String {
     let mut out = String::with_capacity(svg.len());
@@ -274,7 +274,7 @@ pub fn preset_icon(slug: &str) -> Option<ResolvedRepoIcon> {
     Some(ResolvedRepoIcon::Builtin(name))
 }
 
-/// PNG / JPEG を一辺 [`RASTER_MAX_PX`] 以下に縮めて PNG で返す。既に小さければ元の bytes。
+/// PNG / JPEG を一辺 [`RASTER_MAX_PX`] 以下に縮めて PNG で返す。一辺が上限以下の PNG は元の bytes のまま（JPEG は小さくても PNG に変換する）。
 fn downscale_raster(bytes: &[u8], format: image::ImageFormat) -> Option<Vec<u8>> {
     let decoded = image::load_from_memory_with_format(bytes, format).ok()?;
     if decoded.width() <= RASTER_MAX_PX
