@@ -271,18 +271,6 @@ pub(crate) fn mark_lane_awaiting_input(lane: &str, source: &str, sidebar_state: 
     tracing::info!("{source} lane={lane} awaiting_input");
 }
 
-pub(crate) fn mark_lane_canvas_unread(lane: &str, sidebar_state: &mut SidebarState) {
-    if sidebar_state.active_lane_address.as_deref() == Some(lane) {
-        return;
-    }
-    let count = sidebar_state
-        .canvas_unread
-        .entry(lane.to_string())
-        .or_insert(0);
-    *count += 1;
-    tracing::info!("canvas:show lane={lane} canvas_unread={}", *count);
-}
-
 pub(crate) fn lookup_lane_cwd_by_address(
     state: &SidebarState,
     address: &str,

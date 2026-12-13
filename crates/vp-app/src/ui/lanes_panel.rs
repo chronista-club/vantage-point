@@ -9,7 +9,7 @@
 //! - ② Other running repos render as flat 1D lane rows (clicking any lane makes its repo active)
 //! - ③ Bottom-docked `PAUSED` Shelf: collapsible drawer with instant 0ms optimistic `PAUSED <-> CURRENT`
 //!   transitions and automatic focus handoff on pause
-//! - Full lane actions preserved: `flow_state` badge, git meta, `now` line, Pin `#N`, Restart/Delete,
+//! - Full lane actions preserved: status word (`lane_status_label`), git meta, `now` line, Pin `#N`, Restart/Delete,
 //!   inline `LocalUrls` probe dots & browser launch (`local_urls:request`),
 //!   and expandable inline Wire Inbox (`wire:fetch` + `wire:ack`)
 
@@ -1577,6 +1577,94 @@ pub(crate) fn build_lane_git_meta_parts(lane: &LaneInfo, include_counters: bool)
     git_parts
 }
 
+const STATUS_LINE_TEXT_PX: f32 = 10.5;
+const STATUS_LINE_HEIGHT_PX: f32 = 14.0;
+
+fn status_tone_color(tone: LaneStatusTone, theme: &creo_ui_gpui::CreoTheme) -> gpui::Rgba {
+    match tone {
+        LaneStatusTone::Neutral => to_rgba(theme.text_tertiary),
+        LaneStatusTone::Warning => to_rgba(theme.semantic_warning),
+        LaneStatusTone::Success => to_rgba(theme.semantic_success),
+    }
+}
+
+fn ground_separator(theme: &creo_ui_gpui::CreoTheme) -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .text_size(logical_px(STATUS_LINE_TEXT_PX))
+        .line_height(logical_px(STATUS_LINE_HEIGHT_PX))
+        .text_color(to_rgba(theme.text_tertiary))
+        .opacity(0.65)
+        .child("·")
+}
+
+/// 地ワンライナーの尾（状態語 + Board 未読）。どちらも `flex_shrink_0` で見切れない。
+fn lane_status_tail(line: &LaneStatusLine, theme: &creo_ui_gpui::CreoTheme) -> Vec<AnyElement> {
+    let mut out = vec![
+        div()
+            .flex_shrink_0()
+            .text_size(logical_px(STATUS_LINE_TEXT_PX))
+            .line_height(logical_px(STATUS_LINE_HEIGHT_PX))
+            .text_color(status_tone_color(line.status.tone, theme))
+            .child(SharedString::from(line.status.text))
+            .into_any_element(),
+    ];
+    if let Some(n) = line.board_unread {
+        out.push(ground_separator(theme).into_any_element());
+        out.push(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(logical_px(2.0))
+                .child(
+                    CreoIcon::new(CreoIconName::SidebarRight)
+                        .size(CreoIconSize::Custom(logical_px(10.0)))
+                        .color(to_hsla(theme.text_tertiary)),
+                )
+                .child(
+                    div()
+                        .text_size(logical_px(STATUS_LINE_TEXT_PX))
+                        .line_height(logical_px(STATUS_LINE_HEIGHT_PX))
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .child(SharedString::from(n.to_string())),
+                )
+                .into_any_element(),
+        );
+    }
+    out
+}
+
+/// 選択中 repo の Focus 行 2 行目: `now ─ 状態語 · ▣n`（now 不在時は状態語から左詰め）。
+fn render_lane_status_line_row(
+    line: &LaneStatusLine,
+    indent_px: f32,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> AnyElement {
+    let mut row = div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .pl(logical_px(indent_px))
+        .flex()
+        .items_center()
+        .gap(logical_px(4.0));
+    if let Some(now) = line.now.as_ref() {
+        row = row.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(logical_px(11.0))
+                .line_height(logical_px(STATUS_LINE_HEIGHT_PX))
+                .text_color(to_rgba(theme.text_secondary))
+                .truncate()
+                .child(SharedString::from(now.clone())),
+        );
+    }
+    row.children(lane_status_tail(line, theme))
+        .into_any_element()
+}
+
 #[derive(Debug, Clone, Copy)]
 struct GroundMetaStyle {
     indent_px: f32,
@@ -1585,10 +1673,14 @@ struct GroundMetaStyle {
     include_git_counters: bool,
 }
 
+/// 席の属性（agent · model · ⑂ branch）の地メタ行。`status` を渡すと（非選択の Flat 行）、
+/// 同じ 1 行の後ろに `· now · 状態語 · ▣n` を凝縮する。model と branch は上限幅つきで縮み、
+/// now が残りを埋めて切り詰められる。状態語と Board 未読は縮まないので見切れない。
 fn render_lane_ground_meta_row(
     lane: &LaneInfo,
     chat_models: &HashMap<String, HashMap<u32, ChatState>>,
     style: GroundMetaStyle,
+    status: Option<&LaneStatusLine>,
     theme: &creo_ui_gpui::CreoTheme,
 ) -> Option<AnyElement> {
     let (agent, _entry) = resolve_lane_representative_session(lane);
@@ -1598,9 +1690,10 @@ fn render_lane_ground_meta_row(
     let git_parts = build_lane_git_meta_parts(lane, style.include_git_counters);
     let has_git = !git_parts.is_empty();
 
-    if agent_icon.is_none() && model_label.is_none() && !has_git {
+    if agent_icon.is_none() && model_label.is_none() && !has_git && status.is_none() {
         return None;
     }
+    let has_meta = agent_icon.is_some() || model_label.is_some() || has_git;
 
     let mut row = div()
         .w_full()
@@ -1634,7 +1727,7 @@ fn render_lane_ground_meta_row(
             .text_color(to_rgba(theme.text_tertiary))
             .truncate()
             .child(SharedString::from(model));
-        model_el = if has_git {
+        model_el = if has_git || status.is_some() {
             model_el.flex_shrink(1.0).max_w(logical_px(110.0))
         } else {
             model_el.flex_1()
@@ -1655,11 +1748,14 @@ fn render_lane_ground_meta_row(
     }
 
     if has_git {
+        let git_box = div().min_w_0().overflow_hidden();
+        let git_box = if status.is_some() {
+            git_box.flex_shrink(1.0).max_w(logical_px(120.0))
+        } else {
+            git_box.flex_1()
+        };
         row = row.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
+            git_box
                 .flex()
                 .items_center()
                 .gap(logical_px(3.0))
@@ -1688,6 +1784,27 @@ fn render_lane_ground_meta_row(
         );
     }
 
+    if let Some(line) = status {
+        if has_meta {
+            row = row.child(ground_separator(theme));
+        }
+        if let Some(now) = line.now.as_ref() {
+            row = row
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(logical_px(10.0))
+                        .line_height(logical_px(13.0))
+                        .text_color(to_rgba(theme.text_secondary))
+                        .truncate()
+                        .child(SharedString::from(now.clone())),
+                )
+                .child(ground_separator(theme));
+        }
+        row = row.children(lane_status_tail(line, theme));
+    }
+
     Some(row.into_any_element())
 }
 
@@ -1699,6 +1816,84 @@ pub(crate) fn lane_progress_phase(lane: &LaneInfo) -> Option<&str> {
         .find(|s| s.key == reg.focused)
         .or_else(|| reg.sessions.first())?;
     focused.progress.as_ref().map(|p| p.phase.as_str())
+}
+
+/// 状態語の文字色の段（地トーンの中で控えめに色を差す）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaneStatusTone {
+    Neutral,
+    Warning,
+    Success,
+}
+
+/// lane の状態語。PresenceDot の色だけでは意味が伝わらないので、文字でも出す。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LaneStatusLabel {
+    pub(crate) text: &'static str,
+    pub(crate) tone: LaneStatusTone,
+}
+
+impl LaneStatusLabel {
+    const fn new(text: &'static str, tone: LaneStatusTone) -> Self {
+        Self { text, tone }
+    }
+}
+
+/// lane の状態語を一貫して導出する（calculation）。
+///
+/// 優先順: 人の手が要る（awaiting / stuck / asking）→ いま動いている（working）→
+/// 出荷済み（ready）→ 止まっている（stopped）→ idle。flow_state は daemon の
+/// `FlowState`（snake_case）で、lead は常に `None` なので session の phase と稼働状態で補う。
+pub(crate) fn lane_status_label(lane: &LaneInfo, awaiting_input: bool) -> LaneStatusLabel {
+    use LaneStatusTone::{Neutral, Success, Warning};
+    let flow = lane.flow_state.as_deref().unwrap_or("");
+    let phase = lane_progress_phase(lane);
+    if awaiting_input || flow == "awaiting_user" || phase == Some("requesting") {
+        return LaneStatusLabel::new("awaiting", Warning);
+    }
+    match flow {
+        "stuck" => return LaneStatusLabel::new("stuck", Warning),
+        "blocked" => return LaneStatusLabel::new("blocked", Warning),
+        "hitl_pending" => return LaneStatusLabel::new("asking", Warning),
+        _ => {}
+    }
+    if is_lane_working(lane) {
+        return LaneStatusLabel::new("working", Neutral);
+    }
+    if matches!(flow, "completed" | "complete" | "ready") {
+        return LaneStatusLabel::new("ready", Success);
+    }
+    let process_alive = lane.pid.is_some() || lane.state == "running";
+    if phase == Some("stopped") || !process_alive {
+        return LaneStatusLabel::new("stopped", Neutral);
+    }
+    LaneStatusLabel::new("idle", Neutral)
+}
+
+/// 地ワンライナー（now ─ 状態語 ─ Board 未読）の中身（data）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LaneStatusLine {
+    pub(crate) now: Option<String>,
+    pub(crate) status: LaneStatusLabel,
+    pub(crate) board_unread: Option<u32>,
+}
+
+/// 地ワンライナーを組み立てる（calculation）。`compact`（非選択の Flat 行）では
+/// 動いている時だけ now を出し、止まった lane の古い now で行を埋めない。
+pub(crate) fn build_lane_status_line(
+    status: LaneStatusLabel,
+    now: Option<String>,
+    canvas_unread: u32,
+    compact: bool,
+) -> LaneStatusLine {
+    let now = now
+        .filter(|s| !s.trim().is_empty())
+        .filter(|_| !compact || status.text == "working");
+    LaneStatusLine {
+        now,
+        status,
+        board_unread: (canvas_unread > 0).then_some(canvas_unread),
+    }
 }
 
 pub(crate) fn lane_now_text(state: &SidebarState, lane: &LaneInfo) -> Option<String> {
@@ -2808,37 +3003,12 @@ fn render_focus_lane_item(
         lane.address.name.clone()
     };
 
-    let mut has_status_badges = false;
-    let mut status_badges = div()
-        .w_full()
-        .min_w_0()
-        .pl(logical_px(14.0))
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(logical_px(tokens::LAYOUT_GAP_TIGHT));
-    if let Some(flow) = lane.flow_state.as_deref().filter(|s| !s.is_empty()) {
-        let variant = match flow {
-            "awaiting_user" | "blocked" => CreoPillVariant::Warning,
-            "ready" | "complete" => CreoPillVariant::Success,
-            "working" | "in_progress" => CreoPillVariant::Info,
-            _ => CreoPillVariant::Neutral,
-        };
-        status_badges = status_badges.child(
-            CreoPill::new(SharedString::from(flow.to_string()))
-                .variant(variant)
-                .size(CreoPillSize::S),
-        );
-        has_status_badges = true;
-    }
-    if canvas_unread > 0 {
-        status_badges = status_badges.child(
-            CreoPill::new(SharedString::from(format!("B{canvas_unread}")))
-                .variant(CreoPillVariant::Info)
-                .size(CreoPillSize::S),
-        );
-        has_status_badges = true;
-    }
+    let status_line = build_lane_status_line(
+        lane_status_label(lane, awaiting),
+        now_line.filter(|_| metrics.show_now_line),
+        canvas_unread,
+        false,
+    );
 
     let click_repo = repo_path.clone();
     let click_addr = addr.clone();
@@ -2947,25 +3117,8 @@ fn render_focus_lane_item(
         }))
         .child(title_row);
 
-    if has_status_badges {
-        left_select = left_select.child(status_badges);
-    }
-
-    if metrics.show_now_line
-        && let Some(now) = now_line
-    {
-        left_select = left_select.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .pl(logical_px(14.0))
-                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                .line_height(logical_px(14.0))
-                .text_color(to_rgba(theme.text_secondary))
-                .truncate()
-                .child(SharedString::from(now)),
-        );
-    }
+    // 2 行目（今の動き）: now ─ 状態語 · ▣n を地トーンの 1 行に
+    left_select = left_select.child(render_lane_status_line_row(&status_line, 14.0, &theme));
 
     if metrics.show_branch_meta
         && let Some(ground_meta) = render_lane_ground_meta_row(
@@ -2977,6 +3130,7 @@ fn render_focus_lane_item(
                 branch_icon_px: 10.5,
                 include_git_counters: true,
             },
+            None,
             &theme,
         )
     {
@@ -3791,8 +3945,6 @@ fn render_flat_current_row(
         .copied()
         .unwrap_or(0);
     let wire_unread = shell.ui.wire_unread_counts.get(&addr).copied().unwrap_or(0);
-    let working = is_lane_working(lane);
-    let needs_you = is_lane_needs_you(&shell.ui.sidebar_state, &shell.ui.wire_unread_counts, lane);
     let wire_open = shell.lanes_panel.open_wire_lane.as_ref() == Some(&lane_scope_key);
     let links_open = shell.lanes_panel.open_links_lane.as_ref() == Some(&lane_scope_key);
 
@@ -3805,7 +3957,7 @@ fn render_flat_current_row(
     } else {
         lane_presence(lane, awaiting)
     };
-    let mut primary_line = div()
+    let primary_line = div()
         .w_full()
         .min_w_0()
         .flex()
@@ -3842,22 +3994,6 @@ fn render_flat_current_row(
                 .child(SharedString::from(labels.secondary)),
         );
 
-    if needs_you || working {
-        let sig_color = if needs_you {
-            to_rgba(theme.semantic_warning)
-        } else {
-            to_rgba(theme.semantic_info)
-        };
-        primary_line = primary_line.child(
-            div()
-                .w(logical_px(5.0))
-                .h(logical_px(5.0))
-                .rounded_full()
-                .flex_shrink_0()
-                .bg(sig_color),
-        );
-    }
-
     let mut left_select = div()
         .id(SharedString::from(format!("flat-lane-row-{lane_uid}")))
         .flex_1()
@@ -3865,7 +4001,7 @@ fn render_flat_current_row(
         .overflow_hidden()
         .flex()
         .flex_col()
-        .gap(logical_px(1.5))
+        .gap(logical_px(2.0))
         .cursor_pointer()
         .on_click(cx.listener(move |shell, _ev, _win, cx| {
             shell
@@ -3877,38 +4013,38 @@ fn render_flat_current_row(
         }))
         .child(primary_line);
 
-    if metrics.show_branch_meta
-        && let Some(ground_meta) = render_lane_ground_meta_row(
+    // 2 行目（地ワンライナー）: agent · model · ⑂ branch · (now) · 状態語 · ▣n
+    let status_line = build_lane_status_line(
+        lane_status_label(lane, awaiting),
+        metrics
+            .show_now_line
+            .then(|| lane_now_text(&shell.ui.sidebar_state, lane))
+            .flatten(),
+        canvas_unread,
+        true,
+    );
+    let ground_style = GroundMetaStyle {
+        indent_px: 12.5,
+        agent_icon_px: 10.5,
+        branch_icon_px: 10.0,
+        include_git_counters: false,
+    };
+    let ground_line = if metrics.show_branch_meta {
+        render_lane_ground_meta_row(
             lane,
             &shell.ui.chat_models,
-            GroundMetaStyle {
-                indent_px: 12.5,
-                agent_icon_px: 10.5,
-                branch_icon_px: 10.0,
-                include_git_counters: false,
-            },
+            ground_style,
+            Some(&status_line),
             &theme,
         )
-    {
-        left_select = left_select.child(ground_meta);
-    }
-
-    if canvas_unread > 0 {
-        left_select = left_select.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .pl(logical_px(12.5))
-                .flex()
-                .items_center()
-                .gap(logical_px(3.0))
-                .child(
-                    CreoPill::new(SharedString::from(format!("B{canvas_unread}")))
-                        .variant(CreoPillVariant::Info)
-                        .size(CreoPillSize::S),
-                ),
-        );
-    }
+    } else {
+        Some(render_lane_status_line_row(
+            &status_line,
+            ground_style.indent_px,
+            &theme,
+        ))
+    };
+    left_select = left_select.children(ground_line);
 
     let pin_action_el = render_lane_pin_action(
         pins,
@@ -3979,7 +4115,7 @@ fn render_flat_current_row(
         .w_full()
         .min_w_0()
         .px(logical_px(6.0))
-        .py(logical_px(4.0))
+        .py(logical_px(5.0))
         .rounded(logical_px(tokens::RADIUS_S))
         .hover(move |s| s.bg(to_rgba(theme.surface_bg_emphasis)))
         .flex()
@@ -3989,13 +4125,14 @@ fn render_flat_current_row(
         .child(left_select)
         .child(right_actions);
 
-    if !wire_open && !links_open {
-        return row_el.into_any_element();
-    }
-
+    // 非選択 2 段が縦に並んでも 1 lane = 1 塊に見えるよう、塊ごとに極薄のヘアラインで区切る
+    // （hover の角丸は内側の row が持ち、区切り線は外側の直線で引く）
     let mut wrapper = div()
         .w_full()
         .min_w_0()
+        .pb(logical_px(1.0))
+        .border_b_1()
+        .border_color(to_rgba(theme.surface_border_subtle).alpha(0.6))
         .flex()
         .flex_col()
         .gap(logical_px(2.0))
@@ -5100,6 +5237,112 @@ mod tests {
         assert_eq!(lane_presence(&lane, false), PresenceState::Reconnecting);
         assert_eq!(lane_presence(&lane, true), PresenceState::Grace);
         assert!(!is_sub_lane(&lane));
+    }
+
+    fn status_test_lane(
+        state: &str,
+        pid: Option<u32>,
+        flow: Option<&str>,
+        phase: Option<&str>,
+    ) -> LaneInfo {
+        let mut v = serde_json::json!({
+            "address": {"repo": "vp", "name": "feat", "key": "vp/lane/feat"},
+            "state": state,
+        });
+        if let Some(pid) = pid {
+            v["pid"] = serde_json::json!(pid);
+        }
+        if let Some(flow) = flow {
+            v["flow_state"] = serde_json::json!(flow);
+        }
+        if let Some(phase) = phase {
+            v["sessions"] = serde_json::json!({"root": 1, "focused": 1, "sessions": [
+                {"key": 1, "agent": "claude", "mode": "gui", "progress": {"phase": phase, "error": false}}
+            ]});
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn lane_status_label_derives_word_for_lead_without_flow_state() {
+        // lead は flow_state が常に None — session の phase と稼働状態から語を出す
+        let working = status_test_lane("running", Some(1), None, Some("working"));
+        assert_eq!(lane_status_label(&working, false).text, "working");
+        let idle = status_test_lane("running", Some(1), None, Some("waiting"));
+        assert_eq!(lane_status_label(&idle, false).text, "idle");
+        let idle_no_session = status_test_lane("running", None, None, None);
+        assert_eq!(lane_status_label(&idle_no_session, false).text, "idle");
+        let stopped = status_test_lane("stopped", None, None, None);
+        assert_eq!(lane_status_label(&stopped, false).text, "stopped");
+        let phase_stopped = status_test_lane("running", Some(1), None, Some("stopped"));
+        assert_eq!(lane_status_label(&phase_stopped, false).text, "stopped");
+    }
+
+    #[test]
+    fn lane_status_label_maps_daemon_flow_states_and_tones() {
+        let cases = [
+            ("awaiting_user", "awaiting", LaneStatusTone::Warning),
+            ("hitl_pending", "asking", LaneStatusTone::Warning),
+            ("stuck", "stuck", LaneStatusTone::Warning),
+            ("blocked", "blocked", LaneStatusTone::Warning),
+            ("completed", "ready", LaneStatusTone::Success),
+            ("ready", "ready", LaneStatusTone::Success),
+            ("complete", "ready", LaneStatusTone::Success),
+            ("working", "working", LaneStatusTone::Neutral),
+            ("in_progress", "working", LaneStatusTone::Neutral),
+            ("idle", "idle", LaneStatusTone::Neutral),
+        ];
+        for (flow, text, tone) in cases {
+            let lane = status_test_lane("running", Some(1), Some(flow), Some("waiting"));
+            let label = lane_status_label(&lane, false);
+            assert_eq!((label.text, label.tone), (text, tone), "flow={flow}");
+        }
+    }
+
+    #[test]
+    fn lane_status_label_prioritizes_attention_then_live_work_over_flow_ready() {
+        // 入力待ちは何よりも先
+        let lane = status_test_lane("running", Some(1), Some("completed"), Some("working"));
+        assert_eq!(lane_status_label(&lane, true).text, "awaiting");
+        // 権限要求（requesting）も awaiting
+        let req = status_test_lane("running", Some(1), None, Some("requesting"));
+        let label = lane_status_label(&req, false);
+        assert_eq!(
+            (label.text, label.tone),
+            ("awaiting", LaneStatusTone::Warning)
+        );
+        // ready を出した後でも、いま動いていれば今を出す
+        assert_eq!(lane_status_label(&lane, false).text, "working");
+        // 止まっている lane でも、出荷済み（ready）は stopped より優先して出す
+        let stale = status_test_lane("stopped", None, Some("completed"), None);
+        assert_eq!(lane_status_label(&stale, false).text, "ready");
+    }
+
+    #[test]
+    fn build_lane_status_line_keeps_status_and_board_and_gates_now_in_compact_rows() {
+        let working = LaneStatusLabel {
+            text: "working",
+            tone: LaneStatusTone::Neutral,
+        };
+        let idle = LaneStatusLabel {
+            text: "idle",
+            tone: LaneStatusTone::Neutral,
+        };
+        // Focus 行: now はそのまま、Board 未読 0 は出さない
+        let line = build_lane_status_line(idle, Some("設計を読む".into()), 0, false);
+        assert_eq!(line.now.as_deref(), Some("設計を読む"));
+        assert_eq!(line.board_unread, None);
+        // Flat 行（compact）: idle の now は出さない（古い now で行を埋めない）
+        let line = build_lane_status_line(idle, Some("設計を読む".into()), 2, true);
+        assert_eq!(line.now, None);
+        assert_eq!(line.board_unread, Some(2));
+        assert_eq!(line.status, idle);
+        // Flat 行: working の時だけ now を出す
+        let line = build_lane_status_line(working, Some("test 中".into()), 0, true);
+        assert_eq!(line.now.as_deref(), Some("test 中"));
+        // 空白だけの now は無いものとして扱う
+        let line = build_lane_status_line(working, Some("  ".into()), 0, false);
+        assert_eq!(line.now, None);
     }
 
     #[test]
