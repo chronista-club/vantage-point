@@ -72,15 +72,43 @@ PAUSED・`⌘K`・MIDI の順もこれに揃う。
 滑り直す）。reduced motion では即座に入れ替える。PROCESSINGS の開閉はヘッダバーのトグル（および PAUSED を開いたときの排他クローズ）のみで行い、
 PROCESSINGS の lane 行で別の lane へ切り替えても引き出しは自動で閉じない。行の右の操作（Pin、`⏸`、Wire）は引き出しを開いたまま使える。
 
-## 通電ネオン ON / 消灯ネオン管（Q5 / Q7 = A）
+## 通電ネオン ON / 消灯ネオン管（Q5 / Q7 = A、選択表現は案 B で最小面積化）
 
-4×2・CURRENT・PROCESSINGS のどこでも、光るのは選択中の 1 lane だけ。
+4×2・CURRENT・PROCESSINGS のどこでも、光るのは選択中の 1 lane だけ。選択の緑は面積を最小にする
+（mako 裁定「BかAだな。Bから見てみたい」、Todo `mem_1ChzLF5sppqfVZyqd6uSXw`）。
 
-- 選択中: `brand_primary_subtle` の面、`brand_primary` の枠、左端に 2.5px の `brand_primary` のフィラメント
+- 選択中（CURRENT・PROCESSINGS の行）: 緑の面・全周の緑枠・緑ティント文字は使わない。無彩色の暗面
+  （`surface_bg_emphasis`）、無彩色の枠（`surface_border`）、純白のタイトル（`text_primary`）。緑は
+  左縁に灯す `brand_primary` の短冊 LED 1 粒（2×12px、`NEON_LED_PILL_W_PX` / `NEON_LED_PILL_H_PX`）だけで、
+  カード全長ではなく 1 行目（タイトル行）の縦中央に置く。CURRENT のツリーの枝の通電色はそのまま
+- 選択中（4×2 のマス）: 緑は使わない（面・枠・文字・左端の縦バーを撤去）。暗面・枠・純白ラベルは行と同じで、
+  点灯するのは `#n` と下辺 2px のバーのピン固有色だけ
 - 非選択: 枠を消さず、未点灯のガラス管の輪郭（`surface_border_subtle` × 0.45）と暗面（`surface_bg_subtle` × 0.28）を残す。
-  タイトルは `text_secondary` × 0.78、地メタは 0.52、PresenceDot とバッジは 0.48。ホバーで予熱（`surface_border` / `surface_bg_emphasis`）
+  タイトルは `text_secondary` × 0.78、地メタは 0.52、PresenceDot とバッジは 0.48。ホバーで予熱
+  （`surface_bg_emphasis` × 0.65 / `surface_border` × 0.75。選択中の 1.0 と半段の差をつける）
 - パイロット球: 非選択でも needs_you か wire 未読がある lane は、PresenceDot と `you` / `W{n}` だけ明度 1.0
 - CURRENT のツリーカードの左端に常時引いていた `brand_primary` のバーは外した（Repo 全体が点灯して見えないように）
+
+## 子の状態・数のグルーピングドット
+
+親の行に、子の状態と数を極細のカプセルに入れたドットで並べる（数字の代わり）。カプセルは最大 2 つで、
+0 件の側は出さない。両方 0 件なら何も出さない（`ChildDotsSummary::is_empty`）。
+
+| カプセル | 1 粒 | 色 |
+|---|---|---|
+| sub-lane | sub-lane 1 本（径 4.5px、コンパクト 3.5px） | needs_you か wire 未読 = `semantic_warning`（非選択でも 1.0）、working = `semantic_info`（選択中 1.0 / 非選択 0.85）、待機 = `text_tertiary`（選択中 0.55 / 非選択 0.38） |
+| 稼働中 Subagent | Subagent 1 件（径 3.0px、コンパクト 2.5px） | `brand_primary`（選択中 0.92 / 非選択 0.75） |
+
+- sub-lane のドットは重要度順（needs_you → working → 待機）に並べる（`ChildDotTone` の `Ord`）
+- 上限は 5 粒（4×2 のコンパクトは 4 粒）。超えた分は `+n` を `text_tertiary` で添える
+- カプセル: `surface_bg_subtle` × 0.55 の面、`surface_border_subtle` × 0.65 の枠、高さ 12px（コンパクト 9.5px）
+
+| 面 | 中身 |
+|---|---|
+| CURRENT の Repo 見出し | sub-lane カプセルだけ（以前の lane 数の数字を置き換える。stalled のときは `stalled` のまま） |
+| CURRENT の `lead` 行 | sub-lane を `▸` で折りたたんでいる間だけ、隠れている sub-lane と、その配下の稼働中 Subagent の総数 |
+| PROCESSINGS の行 | root 行 = その Repo の全 sub-lane + `lead` 自身の稼働中 Subagent。sub-lane 行 = その sub-lane 自身の稼働中 Subagent |
+| 4×2 のマス（2 行目、状態語の左、コンパクト） | root のピン = その Repo の全 sub-lane + Repo 全体の稼働中 Subagent。sub-lane のピン = その sub-lane 自身の稼働中 Subagent。off のマスは出さない |
 
 ## CURRENT カード上縁の右→左彗星と Center との対称脈動（mako 追補 B、2026-12-13）
 
