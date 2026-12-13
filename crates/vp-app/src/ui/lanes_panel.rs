@@ -330,8 +330,8 @@ impl LanesSpatialState {
         }
     }
 
-    /// `PROCESSINGS` を閉じる（lane を切り替えたときも、広い `CURRENT` へ戻すためにここを通る）。
-    /// 閉じた引き出しにホバー・凍結・席替えを残さない。
+    /// `PROCESSINGS` を閉じる（ヘッダのトグルで閉じたとき・`PAUSED` を開いたときに通り、
+    /// 閉じた引き出しにホバー・凍結・席替えを残さない）。
     pub(crate) fn close_processings_drawer(&mut self) {
         self.processings_drawer_open = false;
         self.processings_hovered = false;
@@ -4675,10 +4675,6 @@ fn render_flat_current_row(
             {
                 let mut spatial = shell.lanes_panel.spatial.borrow_mut();
                 spatial.cancel_pending_focus();
-                // 別の lane へ切り替えたら引き出しを閉じて広い CURRENT へ戻す
-                if !is_active {
-                    spatial.close_processings_drawer();
-                }
             }
             shell.select_lane(click_repo.clone(), click_addr.clone(), cx);
         }))
@@ -6798,11 +6794,11 @@ mod tests {
         assert!(spatial.processings_drawer_open);
         assert!(!spatial.paused_drawer_open);
 
-        // lane を切り替えたら閉じて、ホバー・凍結も残さない
+        // ヘッダのトグルで閉じたら、ホバー・凍結も残さない
         spatial.set_processings_hovered(true);
         let _ = spatial.resolve_processings_order(&["/a".to_string()]);
         assert!(spatial.processings_frozen.is_some());
-        spatial.close_processings_drawer();
+        spatial.toggle_processings_drawer();
         assert!(!spatial.processings_drawer_open);
         assert!(!spatial.processings_hovered);
         assert!(spatial.processings_frozen.is_none());
