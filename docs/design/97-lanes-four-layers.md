@@ -54,6 +54,27 @@ lane の名前枠（`lead` / slug が出ていた所）には、利用者が明�
   `Diff::Update` を契機に再配信する lane snapshot（`build_lanes_snapshot` が registry から投影）で届く
 - now 行（2 行目）に Claude の `/rename` を出していた予備表示は、名前枠に移したので出さない
 
+### root（Lead）lane の印 — 地側の `Compass`
+
+root（Lead）lane を示す印は `CreoIconName::Compass`（mako 裁定「地側かな」、Todo `mem_1ChzTiY3zCd9Cr4QGV9Xy4`）。
+どの面でも図（白いタイトル）にせず、地（`text_tertiary`、行の地の不透明度に従う控えめなサイズ）に置く。
+描画は共通の `render_lead_compass`（`lanes_panel.rs`）。root の判定は `is_sub_lane` の否定（旧 root 名も root）で、
+live lane が無いピン先・切替先はアドレス末尾の lane 名で決める（`lane_target_is_root`）。
+
+| 面 | 置き場所 | サイズ |
+|---|---|---|
+| 4×2 のマス | 2 行目（地の行）の左端。セッション名が無くても単体で出る。offline のマスには出さない | 9px |
+| PROCESSINGS の root 行 | 1 行目の図（Repo 表示名）の右の地ラベル（セッション名 / `lead`）の先頭 | 10px |
+| `⌘K` Switcher の root 候補 | 図の横の地ラベルの先頭（停止中の Repo には出さない） | 10.5px |
+| CURRENT の root 行 | 地メタ行（agent · model · ⑂ branch）の先頭。地メタ行が出ない設定では 2 行目の status 地行の先頭 | 10.5px |
+| Workspace ヘッダ | ①（地）Repo 名と同じ地クラスタの先頭 | 11px |
+| titlebar の中央ピル・切替 HUD | 地ラベル（Repo 表示名）の先頭。`TitlebarLanePillModel` / `LaneSwitchHudPayload` の `is_root_lane` で決める | 10.5px |
+
+複数セッションの lane でも、Lead（root）session の表現を `Compass` に揃える。セッションチップは
+`SessionChip.is_root`（`key == registry.root`）のチップ先頭に 9.5px の `Compass`、Workspace のセッションタブの
+印も `Compass`（以前の緑の `★` は外した）。「Lead に昇格」チップと読むだけの `Lead` の印は文字列の `★` を外し、
+アイコンに `Compass` を渡す（Workspace のコンソール toolbar と chat の Status Header）。
+
 ## CURRENT の lane 行
 
 now / 状態語 / agent・model / branch / Wire inbox / Local URLs / Pin / Restart / Delete に加えて:
@@ -98,8 +119,14 @@ PROCESSINGS の lane 行で別の lane へ切り替えても引き出しは自�
 
 - 選択中（CURRENT・PROCESSINGS の行）: 行の面・枠・タイトルに緑は使わない。無彩色の暗面
   （`surface_bg_emphasis`）、無彩色の枠（`surface_border`）、純白のタイトル（`text_primary`）。lane の選択を
-  示す緑は、左縁に灯す `brand_primary` の短冊 LED 1 粒（2×12px、`NEON_LED_PILL_W_PX` / `NEON_LED_PILL_H_PX`）
-  だけで、カード全長ではなく 1 行目（タイトル行）の縦中央に置く。CURRENT のツリーの枝の通電色はそのまま
+  示す緑は、Status Dot（`PresenceDot`）を囲む `brand_primary` の 1px の外周リング（`◉`）1 本だけ
+  （Todo `mem_1ChzTiY3zCd9Cr4QGV9Xy4`。それまでの左縁の短冊 LED は撤去した）。リングは dot から
+  `DOT_SELECTION_RING_OUTSET_PX`（2.5px）張り出し、内側に暗い隙間を挟む（8px の dot なら外径 13px）。
+  描画は `render_lane_presence_dot`（`lanes_panel.rs`）で、dot の箱に重ねるだけなので、選択の有無で行の幅・
+  高さ・第 2 段の幹の X（`TREE_L2_TRUNK_X`）は動かない。張り出しは行の左 padding（lead 3px / sub 4px）の内側に
+  収まり、dot に接する `overflow_hidden` の箱は負の margin と同量の padding で張り出しぶん左へ広げて切らせない。
+  CURRENT で dot の真下から子へ下ろす縦幹は、通電中だけリングの下端から生やす（`dot_ring_stub_drop`）。
+  CURRENT のツリーの枝の通電色はそのまま
 - 選択中（4×2 のマス）: マスの面・枠・ラベルに緑は使わず、左端の縦バーも撤去した。暗面・枠・純白ラベルは行と同じで、
   選択を示すのは `#n` と下辺 2px のバーのピン固有色だけ
 - 選択の表現とは別の信号は、選択中の行・マスの中でも自分の色を持つ: 稼働中 Subagent のドット
