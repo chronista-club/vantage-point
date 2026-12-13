@@ -6,7 +6,8 @@
 //! - Live Creo Theme switcher + live-tunable `status.height` from `CreoEditorHost`
 //!
 //! 右下の Inspector / Usage / Theme は「地（Ground）」の UI — 枠も背景も持たず、
-//! hover のときだけ `surface_bg_emphasis` が浮く。高さは `GROUND_ITEM_HEIGHT_PX` で揃える。
+//! hover のときだけ `surface_bg_emphasis` が浮く。文字は creo-ui のトークン（`TYPOGRAPHY_SIZE_XS`）
+//! だけを使い、高さは固定せず同じ上下余白（`GROUND_ITEM_PAD_Y_PX`）で揃える。
 
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoIcon, CreoIconName, CreoIconSize, CreoPill, CreoPillSize, CreoPillVariant,
@@ -21,13 +22,14 @@ use super::VpShell;
 use super::editor_host::EditorMetrics;
 use crate::usage::{short_name, summary_window};
 
-/// 右下の地 UI（Inspector / Usage / Theme）の共通の高さ。chat の engine chip（20px）と同じにして、
-/// 並べたときに hover 面の上下と文字のベースラインが揃うようにする。
-const GROUND_ITEM_HEIGHT_PX: f32 = 20.0;
+/// 右下の地 UI（Inspector / Usage / Theme）の上下余白。高さを固定すると、gpui の既定の行の高さ
+/// （文字サイズ × φ）が収まらず文字がはみ出すので、余白だけ揃えて高さは中身に任せる。
+/// どの項目も一番背の高い中身は `TYPOGRAPHY_SIZE_XS` の 1 行なので、高さとベースラインが揃う。
+const GROUND_ITEM_PAD_Y_PX: f32 = 2.0;
 /// 地 UI の左右余白（6〜8px の範囲で、hover 面が文字に詰まらない値）
 const GROUND_ITEM_PAD_X_PX: f32 = 6.0;
-/// 小見出し（"Theme" など）の文字サイズ。engine chip の title と同じ
-const GROUND_CAPTION_TEXT_PX: f32 = 10.0;
+/// 地 UI の文字サイズ。creo-ui のトークンを正本にする（それより小さいトークンは creo-ui に無い）
+const GROUND_TEXT_PX: f32 = tokens::TYPOGRAPHY_SIZE_XS;
 /// Theme の色見本ドットの直径
 const THEME_SWATCH_PX: f32 = 8.0;
 
@@ -37,7 +39,8 @@ const INSPECTOR_ERROR_PREFIX: &str = "creo-inspector ";
 /// Inspector 表示の判定に使う入力（data）。描画からは `VpShell` の実物を詰めて渡す
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct InspectorInputs {
-    /// VP が起こした creo-inspector の子プロセスが生きているか
+    /// VP が起こした creo-inspector の子プロセスの handle を持っているか
+    /// （プロセスが落ちても、終了の poll が拾うまでは true のまま）
     pub(crate) inspector_running: bool,
     /// editor link（`CreoEditorHost`）が繋がっているか
     pub(crate) link_connected: bool,
@@ -71,6 +74,18 @@ pub(crate) enum InspectorAction {
     Start,
     /// Editor Mode Off + creo-inspector を止める
     Stop,
+}
+
+/// `VpShell` の実物から入力を集めて表示状態を決める。描画と MIDI の toggle が同じ判定を使う
+pub(crate) fn current_inspector_ui_state(shell: &VpShell, cx: &gpui::App) -> InspectorUiState {
+    let editor = shell.editor_host.read(cx);
+    inspector_ui_state(InspectorInputs {
+        inspector_running: shell.inspector_proc.has_managed_child(),
+        link_connected: editor.is_connected(),
+        editor_mode: editor.mode(),
+        picking: editor.picking(),
+        has_launch_error: has_inspector_launch_error(shell.ui.last_error.as_deref()),
+    })
 }
 
 /// 入力から表示状態を決める（calculation）
@@ -159,13 +174,6 @@ pub(crate) fn usage_pill_variant(used_pct: f32) -> CreoPillVariant {
     }
 }
 
-pub(crate) fn next_editor_mode(current: EditorMode) -> EditorMode {
-    match current {
-        EditorMode::On => EditorMode::Off,
-        EditorMode::Off => EditorMode::On,
-    }
-}
-
 pub(crate) fn render_status_strip(
     shell: &VpShell,
     metrics: EditorMetrics,
@@ -174,15 +182,8 @@ pub(crate) fn render_status_strip(
     let theme = cx.creo_theme();
     let theme_id = cx.creo_theme_id();
     let act = &shell.ui.sidebar_state.activity;
-    let editor_read = shell.editor_host.read(cx);
     let launch_error = inspector_launch_error(shell.ui.last_error.as_deref());
-    let inspector_state = inspector_ui_state(InspectorInputs {
-        inspector_running: shell.inspector_proc.has_managed_child(),
-        link_connected: editor_read.is_connected(),
-        editor_mode: editor_read.mode(),
-        picking: editor_read.picking(),
-        has_launch_error: launch_error.is_some(),
-    });
+    let inspector_state = current_inspector_ui_state(shell, cx);
 
     let daemon_state = if act.node_online {
         PresenceState::Online
@@ -228,7 +229,7 @@ pub(crate) fn render_status_strip(
                 .child(PresenceDot::new("daemon-status-dot", daemon_state).diameter(8.0))
                 .child(
                     div()
-                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .text_size(logical_px(GROUND_TEXT_PX))
                         .text_color(to_rgba(theme.text_secondary))
                         .child(SharedString::from(daemon_label)),
                 ),
@@ -273,7 +274,7 @@ pub(crate) fn render_status_strip(
         .role(Role::Button)
         .aria_label("Refresh engine usage")
         .cursor_pointer()
-        .h(logical_px(GROUND_ITEM_HEIGHT_PX))
+        .py(logical_px(GROUND_ITEM_PAD_Y_PX))
         .px(logical_px(GROUND_ITEM_PAD_X_PX))
         .rounded(logical_px(tokens::RADIUS_XS))
         .hover(move |s| s.bg(hover_bg))
@@ -290,7 +291,7 @@ pub(crate) fn render_status_strip(
         )
         .child(
             div()
-                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_size(logical_px(GROUND_TEXT_PX))
                 .text_color(to_rgba(theme.text_secondary))
                 .child("Usage"),
         );
@@ -300,7 +301,7 @@ pub(crate) fn render_status_strip(
         .role(Role::Button)
         .aria_label("Cycle Creo theme")
         .cursor_pointer()
-        .h(logical_px(GROUND_ITEM_HEIGHT_PX))
+        .py(logical_px(GROUND_ITEM_PAD_Y_PX))
         .px(logical_px(GROUND_ITEM_PAD_X_PX))
         .rounded(logical_px(tokens::RADIUS_XS))
         .hover(move |s| s.bg(hover_bg))
@@ -321,13 +322,13 @@ pub(crate) fn render_status_strip(
         )
         .child(
             div()
-                .text_size(logical_px(GROUND_CAPTION_TEXT_PX))
+                .text_size(logical_px(GROUND_TEXT_PX))
                 .text_color(to_rgba(theme.text_tertiary))
                 .child("Theme"),
         )
         .child(
             div()
-                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_size(logical_px(GROUND_TEXT_PX))
                 .text_color(to_rgba(theme.text_secondary))
                 .child(SharedString::from(theme_id.as_str().to_string())),
         );
@@ -377,7 +378,7 @@ fn render_inspector_cluster(
 
     let status = div()
         .id("status-inspector-state")
-        .h(logical_px(GROUND_ITEM_HEIGHT_PX))
+        .py(logical_px(GROUND_ITEM_PAD_Y_PX))
         .pl(logical_px(GROUND_ITEM_PAD_X_PX))
         .flex()
         .items_center()
@@ -390,7 +391,7 @@ fn render_inspector_cluster(
         )
         .child(
             div()
-                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_size(logical_px(GROUND_TEXT_PX))
                 .text_color(status_fg)
                 .child(state.label()),
         );
@@ -406,7 +407,7 @@ fn render_inspector_cluster(
         .role(Role::Button)
         .aria_label(SharedString::from(aria))
         .cursor_pointer()
-        .h(logical_px(GROUND_ITEM_HEIGHT_PX))
+        .py(logical_px(GROUND_ITEM_PAD_Y_PX))
         .px(logical_px(GROUND_ITEM_PAD_X_PX))
         .rounded(logical_px(tokens::RADIUS_XS))
         .hover(move |s| s.bg(hover_bg))
@@ -418,7 +419,7 @@ fn render_inspector_cluster(
         .items_center()
         .child(
             div()
-                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_size(logical_px(GROUND_TEXT_PX))
                 .text_color(to_rgba(theme.text_secondary))
                 .child(action.label()),
         );
@@ -556,7 +557,7 @@ mod tests {
 
     #[test]
     fn inspector_state_off_ignores_link_without_inspector_or_mode() {
-        // 旧 UI の不具合: inspector 未起動でも link だけで緑ドットになっていた。今は Off
+        // 旧 UI の不具合: inspector 未起動・mode Off でも link だけで緑ドットになっていた。今は Off
         for linked in [false, true] {
             for picking in [false, true] {
                 assert_eq!(
@@ -639,11 +640,5 @@ mod tests {
         assert!(aria.contains("起動"), "{aria}");
         let aria = inspector_aria_label(InspectorUiState::Off, None);
         assert_eq!(aria, "Inspector · off — 起動");
-    }
-
-    #[test]
-    fn next_editor_mode_toggles_between_on_and_off() {
-        assert_eq!(next_editor_mode(EditorMode::Off), EditorMode::On);
-        assert_eq!(next_editor_mode(EditorMode::On), EditorMode::Off);
     }
 }
