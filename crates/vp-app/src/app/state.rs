@@ -55,6 +55,9 @@ pub(crate) struct UiState {
     /// Lanes with an in-flight `lane_slot_new` RPC so concurrent `LanesLoaded` won't drop the
     /// newly spawned `terminal_sessions` subscription before the first TUI slot appears in roster.
     pub(crate) pending_new_tui_lanes: HashSet<String>,
+    /// lane ごとの「`+` から作って、まだ session 一覧に届いていない数」。届いた新しい session を
+    /// Workspace が solo にするのに使う（外部 CLI で増えた session は solo にしない）。失敗したら減らす。
+    pub(crate) pending_new_sessions: HashMap<String, usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +165,7 @@ impl UiState {
             pending_clipboard_writes: Vec::new(),
             terminal_palette: TerminalPalette::default(),
             pending_new_tui_lanes: HashSet::new(),
+            pending_new_sessions: HashMap::new(),
         }
     }
 

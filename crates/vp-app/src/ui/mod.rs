@@ -550,10 +550,9 @@ pub struct VpShell {
     pub(crate) chat_ui: crate::chat::view::ChatUiState,
     /// Workspace の並列ペインのスプリッタをドラッグ中なら、その状態。
     pub(crate) pane_drag: Option<workspace_panes::PaneDragState>,
-    /// lane ごとの「タブ操作で要求中の focus」（daemon が反映するまで layout の突き合わせで優先する）。
-    pub(crate) pane_pending_focus: HashMap<String, workspace_panes::PendingFocus>,
-    /// lane ごとの「隠れて足されてから一度も表示していない session」（UI only、永続化しない）。
-    pub(crate) pane_never_shown: HashMap<String, std::collections::HashSet<u32>>,
+    /// lane ごとの UI の focus（表示中の pane の中でどれを強調・操作対象にするか）。クライアントが正本で、
+    /// daemon へは片方向で伝える（daemon の snapshot で上書きしない）。
+    pub(crate) ui_focused_session: HashMap<String, u32>,
     /// 並列ペイン領域の実寸（直前フレームの prepaint で測る）。ドラッグ量の正規化に使う。
     pub(crate) pane_area_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pub(crate) terminal_views:
@@ -720,8 +719,7 @@ impl VpShell {
             chat_inputs: HashMap::new(),
             chat_ui: crate::chat::view::ChatUiState::default(),
             pane_drag: None,
-            pane_pending_focus: HashMap::new(),
-            pane_never_shown: HashMap::new(),
+            ui_focused_session: HashMap::new(),
             pane_area_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             terminal_views: HashMap::new(),
             board_ui,
