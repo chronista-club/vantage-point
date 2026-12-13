@@ -380,6 +380,17 @@ impl SelectableTextCache {
 
 /// Render parsed GFM Markdown into GPUI elements using `CreoSelectableText` for text/code
 /// selection & copy, one-click Copy buttons on code blocks, and `[[memory]]` chips.
+/// Markdown ブロックの共通の箱。親の幅いっぱいに広がり、長い行や語があっても
+/// 親より狭くなれる（flex item 既定の `min-width: auto` で親を突き抜けないようにする）。
+fn md_block(d: gpui::Div) -> gpui::Div {
+    d.w_full().min_w_0()
+}
+
+/// 表のセル。列幅を均等に分け、折り返せない長い語ははみ出さずに切る。
+fn md_table_cell(d: gpui::Div) -> gpui::Div {
+    d.flex_1().min_w_0().overflow_hidden()
+}
+
 pub fn render_markdown<V: 'static>(
     key_prefix: &str,
     src: &str,
@@ -394,8 +405,7 @@ pub fn render_markdown<V: 'static>(
         return div().into_any_element();
     }
 
-    let mut col = div()
-        .w_full()
+    let mut col = md_block(div())
         .flex()
         .flex_col()
         .gap(logical_px(tokens::SPACING_XS));
@@ -412,8 +422,7 @@ pub fn render_markdown<V: 'static>(
                 };
                 let refs = extract_memory_refs(&text);
                 let entity = cache.get_or_sync(&block_key, &text, size_px, false, None, cx);
-                let mut head_box = div()
-                    .w_full()
+                let mut head_box = md_block(div())
                     .pt(logical_px(tokens::SPACING_XS))
                     .font_weight(gpui::FontWeight::BOLD)
                     .child(entity);
@@ -432,8 +441,7 @@ pub fn render_markdown<V: 'static>(
                     None,
                     cx,
                 );
-                let mut para = div()
-                    .w_full()
+                let mut para = md_block(div())
                     .flex()
                     .flex_col()
                     .gap(logical_px(4.0))
@@ -444,8 +452,7 @@ pub fn render_markdown<V: 'static>(
                 col = col.child(para);
             }
             MarkdownBlock::List { ordered, items } => {
-                let mut list_col = div()
-                    .w_full()
+                let mut list_col = md_block(div())
                     .pl(logical_px(tokens::SPACING_S))
                     .flex()
                     .flex_col()
@@ -477,8 +484,7 @@ pub fn render_markdown<V: 'static>(
                         body = body.child(render_memory_chips(&refs));
                     }
                     list_col = list_col.child(
-                        div()
-                            .w_full()
+                        md_block(div())
                             .flex()
                             .items_start()
                             .gap(logical_px(tokens::SPACING_XS))
@@ -504,8 +510,7 @@ pub fn render_markdown<V: 'static>(
                     cx,
                 );
                 col = col.child(
-                    div()
-                        .w_full()
+                    md_block(div())
                         .pl(logical_px(tokens::SPACING_S))
                         .py(logical_px(2.0))
                         .border_l_2()
@@ -516,8 +521,7 @@ pub fn render_markdown<V: 'static>(
                 );
             }
             MarkdownBlock::Table { headers, rows } => {
-                let mut table = div()
-                    .w_full()
+                let mut table = md_block(div())
                     .flex()
                     .flex_col()
                     .rounded(logical_px(tokens::RADIUS_S))
@@ -525,8 +529,7 @@ pub fn render_markdown<V: 'static>(
                     .border_color(to_rgba(theme.surface_border))
                     .overflow_hidden();
 
-                let mut head_row = div()
-                    .w_full()
+                let mut head_row = md_block(div())
                     .flex()
                     .flex_row()
                     .bg(to_rgba(theme.surface_bg_emphasis))
@@ -534,9 +537,7 @@ pub fn render_markdown<V: 'static>(
                     .border_color(to_rgba(theme.surface_border));
                 for cell in headers {
                     head_row = head_row.child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
+                        md_table_cell(div())
                             .px(logical_px(tokens::SPACING_S))
                             .py(logical_px(tokens::SPACING_XS))
                             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
@@ -553,8 +554,7 @@ pub fn render_markdown<V: 'static>(
                     } else {
                         to_rgba(theme.surface_surface)
                     };
-                    let mut body_row = div()
-                        .w_full()
+                    let mut body_row = md_block(div())
                         .flex()
                         .flex_row()
                         .bg(row_bg)
@@ -562,9 +562,7 @@ pub fn render_markdown<V: 'static>(
                         .border_color(to_rgba(theme.surface_border_subtle));
                     for cell in row {
                         body_row = body_row.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
+                            md_table_cell(div())
                                 .px(logical_px(tokens::SPACING_S))
                                 .py(logical_px(tokens::SPACING_XS))
                                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
@@ -592,8 +590,7 @@ pub fn render_markdown<V: 'static>(
                 let copy_id = block_key.clone();
                 let on_copy_cb = on_copy.clone();
 
-                let header = div()
-                    .w_full()
+                let header = md_block(div())
                     .px(logical_px(tokens::SPACING_S))
                     .py(logical_px(4.0))
                     .bg(to_rgba(theme.surface_bg_emphasis))
@@ -602,18 +599,27 @@ pub fn render_markdown<V: 'static>(
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(logical_px(tokens::SPACING_S))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap(logical_px(tokens::SPACING_XS))
                             .child(
-                                CreoIcon::new(CreoIconName::File)
-                                    .size(CreoIconSize::Xs)
-                                    .rgb(theme.text_tertiary),
+                                div().flex_shrink_0().child(
+                                    CreoIcon::new(CreoIconName::File)
+                                        .size(CreoIconSize::Xs)
+                                        .rgb(theme.text_tertiary),
+                                ),
                             )
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(to_rgba(theme.text_secondary))
@@ -621,28 +627,32 @@ pub fn render_markdown<V: 'static>(
                             ),
                     )
                     .child(
-                        CreoButton::new(
-                            SharedString::from(format!("md-copy-{block_key}")),
-                            SharedString::from(copy_label),
-                        )
-                        .variant(CreoButtonVariant::Ghost)
-                        .size(CreoButtonSize::S)
-                        .on_click(cx.listener(
-                            move |view, _ev, _win, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_code.clone()));
-                                on_copy_cb(view, copy_id.clone(), copy_code.clone(), cx);
-                            },
-                        )),
+                        div().flex_shrink_0().child(
+                            CreoButton::new(
+                                SharedString::from(format!("md-copy-{block_key}")),
+                                SharedString::from(copy_label),
+                            )
+                            .variant(CreoButtonVariant::Ghost)
+                            .size(CreoButtonSize::S)
+                            .on_click(cx.listener(
+                                move |view, _ev, _win, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_code.clone(),
+                                    ));
+                                    on_copy_cb(view, copy_id.clone(), copy_code.clone(), cx);
+                                },
+                            )),
+                        ),
                     );
 
                 let code_card = CreoSurface::new()
                     .elevation(SurfaceElevation::Subtle)
                     .padding(SurfacePadding::None)
-                    .map_div(|d| d.w_full().flex().flex_col().overflow_hidden())
+                    .map_div(|d| md_block(d).flex().flex_col().overflow_hidden())
                     .child(header)
                     .child(
-                        div()
-                            .w_full()
+                        md_block(div())
+                            .overflow_hidden()
                             .p(logical_px(tokens::SPACING_S))
                             .child(code_entity),
                     );
@@ -665,6 +675,7 @@ pub fn render_markdown<V: 'static>(
 
 fn render_memory_chips(refs: &[String]) -> AnyElement {
     let mut row = div()
+        .min_w_0()
         .flex()
         .flex_wrap()
         .items_center()
@@ -682,6 +693,23 @@ fn render_memory_chips(refs: &[String]) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn md_block_fills_width_and_can_shrink_below_long_content() {
+        let mut d = md_block(div());
+        let st = d.style();
+        assert_eq!(st.size.width, Some(gpui::relative(1.).into()));
+        assert_eq!(st.min_size.width, Some(gpui::px(0.).into()));
+    }
+
+    #[test]
+    fn md_table_cell_shrinks_evenly_and_clips_long_words() {
+        let mut d = md_table_cell(div());
+        let st = d.style();
+        assert_eq!(st.flex_grow, Some(1.));
+        assert_eq!(st.min_size.width, Some(gpui::px(0.).into()));
+        assert_eq!(st.overflow.x, Some(gpui::Overflow::Hidden));
+    }
 
     #[test]
     fn parses_headings_paragraphs_lists_quotes_tables_and_code() {
