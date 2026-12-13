@@ -13,12 +13,13 @@ GPUI 版 vp-app（[design 95](95-vp-app-gpui.md)）の Lanes サイドバー。�
 | 層 | 場所 | 中身 |
 |---|---|---|
 | ① 4×2 Current Lanes Status | 最上部 | `#1〜#8` のピン枠（`midi-pins.json` / `⌘1〜8` / MIDI ジャンプ / 空き枠 `+` で割当 / `✕` で解除）。各マスに状態語 `you` / `working` / `ready` / `idle` / `off` |
-| ② CURRENT | 中央（`flex_1`、専用スクロール） | Center に開いている lane の Repo のツリー（`project > lead > sub-lane`）だけ |
-| ③ PROCESSINGS | 下部の引き出し（既定は閉） | 全稼働 Repo / lane。選択中の Repo も定位置に残す（Q3 = B） |
+| ② CURRENT | 中央（`PROCESSINGS` 閉時は `flex_1` で中央を持ち専用スクロール。開時は実コンテンツ高に詰め、パネル高の 45% を上限に内部スクロール） | Center に開いている lane の Repo のツリー（`project > lead > sub-lane`）だけ |
+| ③ PROCESSINGS | 下部の引き出し（既定は閉。開くと `flex_1` で `CURRENT` 直下の残り領域をすべて使う） | 全稼働 Repo / lane。選択中の Repo も定位置に残す（Q3 = B） |
 | ④ PAUSED | その下の引き出し（既定は閉） | 停止中の Repo |
 
 PROCESSINGS と PAUSED は排他のアコーディオン（片方を開くともう片方は閉じる）。閉じているときはどちらも
-高さ 28px の 1 行バーで、PROCESSINGS は右に `● {n} you` / `{n} working` の集計を出す（0 のときは出さない）。
+高さ 28px の 1 行バーで画面下端に待機し、PROCESSINGS は右に `● {n} you` / `{n} working` の集計を出す（0 のときは出さない）。
+PROCESSINGS を開くと `CURRENT` が実コンテンツ高（上限 45%）に詰まり、PROCESSINGS が残りの空きをすべて使って展開する。稼働 Repo が 0 件のときは引き出し自体が出ないので、`CURRENT` が `flex_1` のまま空表示と PAUSED の配置を保つ。
 
 ## 表示名（Q8 = B）
 
