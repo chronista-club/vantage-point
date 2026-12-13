@@ -37,7 +37,8 @@ allowed-tools: Bash, Read, Edit, Grep, Glob, AskUserQuestion
    足りなければ `~/.claude/skills/hdd-resque/scripts/hdd_resque.sh --dry-run` → ユーザー承認 → 本実行
 4. **notarize 資格情報**（無いと Step 6 の終盤で落ちる。ここで fail-fast する）:
    ```bash
-   xcrun notarytool history --keychain-profile vp-notary   # profile が生きているか
+   # 公証の認証（keychain profile か ASC API Key のどれか）が通るか。none なら store-credentials か ASC_KEY_* を用意
+   MISE_PROJECT_ROOT=$PWD ruby -r ./scripts/mise/vp -e 'p VP.resolve_notary_auth ? :ok : :none'
    security find-identity -v -p codesigning | rg "Developer ID Application"
    ```
 
@@ -103,7 +104,7 @@ mise run release:mac
 
 `mise run release:mac`（`.mise/tasks/release/mac`）が一気通貫で行う:
 
-1. 前提チェック（Developer ID 証明書 / notarytool profile `vp-notary`）
+1. 前提チェック（Developer ID 証明書。公証の認証は手順 6 で解決する）
 2. `cargo build --release --target aarch64-apple-darwin -p vp-app -p vp-cli`
 3. `.app` 組立（`vp-app` + 同梱 `vp` daemon + icon + Info.plist）
 4. codesign（Developer ID + hardened runtime、inside-out）

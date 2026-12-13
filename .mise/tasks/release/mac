@@ -11,9 +11,11 @@
 #
 # 前提 (gate):
 #   - Developer ID Application cert (keychain) … "Anycreative Inc. (3EQKG4B352)" — 確認済
-#   - notarytool keychain profile "vp-notary" (App Store Connect API key 推奨):
+#   - notarytool 認証 (どれか 1 つ。 解決順は scripts/mise/notary_auth.rb):
+#       VP_NOTARY_PROFILE / keychain profile "vp-notary" (App Store Connect API key 推奨):
 #       xcrun notarytool store-credentials vp-notary --key <AuthKey.p8> --key-id <KEY_ID> --issuer <ISSUER_ID>
 #       (ASC API key: https://appstoreconnect.apple.com/access/integrations/api)
+#       Keychain が閉じている時の fallback: ASC_KEY_PATH / ASC_KEY_ID / ASC_ISSUER_ID か `asc auth` の既定鍵
 #   - icon: crates/vp-app/assets/icon.icns (assets/brand/source.svg 由来、 自動 embed)
 #
 # VP_RELEASE_DRY=1 で notarize + publish を skip (build/sign/dmg だけ local 検証、 creds 不要)。
@@ -142,11 +144,17 @@ if DRY
 end
 
 # ── 5. notarize + staple ───────────────────────────────────────
-VP.log "#{VP.icon(:sync)} notarize 中 (profile=#{NOTARY}、 Apple 往復で数分)…"
-system("xcrun", "notarytool", "submit", dmg, "--keychain-profile", NOTARY, "--wait") or
-  VP.die("notarize 失敗。 profile '#{NOTARY}' 未登録なら:\n" \
-         "  xcrun notarytool store-credentials #{NOTARY} --key <AuthKey.p8> --key-id <KEY_ID> --issuer <ISSUER_ID>\n" \
+# 認証は VP.resolve_notary_auth が解決する（VP_NOTARY_PROFILE → Keychain プロファイル → ASC API Key / asc CLI）。
+# Keychain が閉じている（再起動直後・画面ロック・LaunchAgent 経由）でも API Key で通す。
+notary_args = VP.resolve_notary_auth or
+  VP.die("公証の認証情報が見つかりません（Keychain も API Key も不通）。いずれかを用意してください:\n" \
+         "  [Keychain] xcrun notarytool store-credentials #{NOTARY} --key <AuthKey.p8> --key-id <KEY_ID> --issuer <ISSUER_ID>\n" \
+         "  [API Key]  ASC_KEY_PATH=<AuthKey.p8> ASC_KEY_ID=<KEY_ID> ASC_ISSUER_ID=<ISSUER_ID> を環境変数で渡す\n" \
+         "  [asc CLI]  `asc auth login` 済みなら既定の鍵と ~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8 を自動で使います\n" \
          "  (ASC API key: https://appstoreconnect.apple.com/access/integrations/api)")
+VP.log "#{VP.icon(:sync)} notarize 中 (Apple 往復で数分)…"
+system("xcrun", "notarytool", "submit", dmg, *notary_args, "--wait") or
+  VP.die("notarize 失敗。 上の notarytool の出力を確認してください (認証は通ったが提出が失敗)。")
 VP.sh "xcrun stapler staple '#{dmg}'"
 VP.sh "spctl -a -t open --context context:primary-signature -vvv '#{dmg}'"
 VP.log "#{VP.icon(:ok)} notarized & stapled"
