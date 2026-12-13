@@ -27,7 +27,7 @@ pub enum MidiUiCommand {
     AssignPin { slot: usize, target: PinLaneTarget },
     /// Schedule a `PIN_HOLD_DURATION` (600ms) long-press overwrite timer for an assigned LPD8 pad.
     StartLpd8PadHold { slot: usize, hold_gen: u64 },
-    /// Toggle `CreoEditorHost` `EditorMode` (`Off` <-> `On`).
+    /// Inspector の起動/停止（ステータスバーの Inspector ボタンと同じ判定。Error なら再試行）
     ToggleEditor,
 }
 
@@ -648,37 +648,49 @@ impl VpShell {
         }
     }
 
+    /// MIDI の toggle_editor の入口。ステータスバーのボタンと同じ判定で起動/停止を選ぶので、
+    /// 起動失敗（Error）の後に押しても停止ではなく起動の再試行になる。
     pub(crate) fn toggle_editor_mode(&mut self, cx: &mut Context<Self>) {
-        let current = self.editor_host.read(cx).mode();
-        let next = super::status_strip::next_editor_mode(current);
+        match super::status_strip::current_inspector_ui_state(self, cx).action() {
+            super::status_strip::InspectorAction::Start => self.start_inspector(cx),
+            super::status_strip::InspectorAction::Stop => self.stop_inspector(cx),
+        }
+    }
+
+    /// Editor Mode On + creo-inspector を起こす。今の mode に関わらず On に倒す（反転しない）。
+    /// 起動に失敗したら mode を Off に戻す — On のまま残すと、MIDI の LED や daemon の
+    /// 「今 Editor ON の面」の判定に居座るうえ、Error の操作は「起動」だけなので Off に戻す手段が無い。
+    /// 失敗は `last_error` に残るので、表示は Error（操作は起動 = 再試行）になる。
+    pub(crate) fn start_inspector(&mut self, cx: &mut Context<Self>) {
         self.editor_host.update(cx, |host, cx| {
-            host.set_mode(next, cx);
+            host.set_mode(EditorMode::On, cx);
         });
-        match next {
-            EditorMode::On => {
-                let port = crate::daemon::default_daemon_port();
-                match self.inspector_proc.ensure_running(port) {
-                    Ok(()) => {
-                        if self
-                            .ui
-                            .last_error
-                            .as_deref()
-                            .is_some_and(|e| e.starts_with("creo-inspector "))
-                        {
-                            self.ui.last_error = None;
-                        }
-                        self.start_inspector_exit_watcher(cx);
-                    }
-                    Err(msg) => {
-                        tracing::warn!(port, error = %msg, "failed to launch creo-inspector");
-                        self.ui.last_error = Some(msg);
-                    }
+        let port = crate::daemon::default_daemon_port();
+        match self.inspector_proc.ensure_running(port) {
+            Ok(()) => {
+                if super::status_strip::has_inspector_launch_error(self.ui.last_error.as_deref()) {
+                    self.ui.last_error = None;
                 }
+                self.start_inspector_exit_watcher(cx);
             }
-            EditorMode::Off => {
-                self.stop_inspector_process();
+            Err(msg) => {
+                tracing::warn!(port, error = %msg, "failed to launch creo-inspector");
+                self.ui.last_error = Some(msg);
+                self.editor_host.update(cx, |host, cx| {
+                    host.set_mode(EditorMode::Off, cx);
+                });
             }
         }
+        self.sync_midi_feedback(cx);
+        cx.notify();
+    }
+
+    /// Editor Mode Off + creo-inspector を止める
+    pub(crate) fn stop_inspector(&mut self, cx: &mut Context<Self>) {
+        self.editor_host.update(cx, |host, cx| {
+            host.set_mode(EditorMode::Off, cx);
+        });
+        self.stop_inspector_process();
         self.sync_midi_feedback(cx);
         cx.notify();
     }
@@ -1089,7 +1101,7 @@ mod tests {
     }
 
     #[test]
-    fn toggle_editor_action_emits_toggle_and_flips_mode() {
+    fn toggle_editor_action_emits_toggle() {
         let state = sample_sidebar();
         let pins = sample_pins();
         let mut nav = MidiNavigationState::default();
@@ -1101,14 +1113,6 @@ mod tests {
                 &pins,
             ),
             Some(MidiUiCommand::ToggleEditor)
-        );
-        assert_eq!(
-            super::super::status_strip::next_editor_mode(EditorMode::Off),
-            EditorMode::On
-        );
-        assert_eq!(
-            super::super::status_strip::next_editor_mode(EditorMode::On),
-            EditorMode::Off
         );
     }
 
