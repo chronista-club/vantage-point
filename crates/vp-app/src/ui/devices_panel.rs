@@ -946,6 +946,9 @@ fn render_rich_gear_card(
     CreoSurface::new()
         .elevation(SurfaceElevation::Card)
         .padding(SurfacePadding::S)
+        // 既定の縁取りは render 時に後から積まれて border_color を上書きするので、
+        // 確認中は既定を外して自前の警告色の縁取りを効かせる（太さは同じ 1px）
+        .bordered(!has_takeover)
         .map_div(move |d| {
             let d = d.w_full().flex().flex_col().gap(logical_px(4.0));
             if has_takeover {
