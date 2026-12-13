@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
     CreoIconSize, CreoInput, CreoListGap, CreoPill, CreoPillSize, CreoPillVariant, CreoScrollList,
-    CreoSurface, CreoTextarea, SurfaceElevation, SurfacePadding, logical_px,
+    CreoSurface, CreoTextarea, CreoTheme, SurfaceElevation, SurfacePadding, logical_px,
     primitives::textarea::{
         Down as TextareaDown, EnterAction as TextareaEnterAction, Paste as TextareaPaste,
         Up as TextareaUp,
@@ -993,8 +993,7 @@ pub(crate) fn render_chat_view(
         Vec::new()
     } else {
         vec![
-            div()
-                .w_full()
+            bounded_block(div())
                 .px(logical_px(CHAT_TIMELINE_PAD_X_PX))
                 .pt(logical_px(CHAT_TIMELINE_PAD_TOP_PX))
                 .pb(logical_px(CHAT_TIMELINE_PAD_BOTTOM_PX))
@@ -1059,6 +1058,7 @@ pub(crate) fn render_chat_view(
         .flex_1()
         .min_h_0()
         .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .child(status_header);
@@ -1295,6 +1295,143 @@ fn render_status_header(
     wrapper.into_any_element()
 }
 
+// ── 長文の横溢れ防止（layout 契約） ──────────────────────────────────────
+// GPUI（taffy）の flex item は既定で `min-width: auto` ＝ 中身の min-content 幅より縮まない。
+// しかも GPUI のテキストは min-content を測る時に折り返さない（`elements/text.rs` で
+// available space が Definite 以外なら `wrap_width = None`）ため、min-content ＝ 1 行ぶんの幅になる。
+// 長文を横並びの行に置くと親を突き抜け、隣のボタンも画面外へ押し出される。
+// そこで行・長文・固定部品・カード面の 4 役に分け、役ごとの style を下のヘルパに固定する。
+// 1 行で切る契約のヘッダ（status / Thinking / Tool / ActivityGroup）は対象外で、
+// 従来どおり `.whitespace_nowrap().truncate()` を使う。
+
+/// 親の幅に収め、横のはみ出しを切るブロック（カード面・列）。`CreoSurface::map_div` にも渡せる。
+/// overflow 指定は x だけ（layout 上 y は Visible のまま。描画マスクは要素の範囲で掛かる）。
+/// `overflow_hidden()`（x/y 両方）にすると、flex item の自動最小高さが 0 になり、
+/// 高さが確定した `CreoScrollList` や root 列の中で縦に潰れてスクロールできなくなる。
+fn bounded_block(d: gpui::Div) -> gpui::Div {
+    d.w_full().min_w_0().overflow_x_hidden()
+}
+
+/// 横並びの行。子が縮めるよう幅を拘束し、長文が折り返して高さが揃わない時は上揃えにする。
+fn wrap_row(d: gpui::Div) -> gpui::Div {
+    d.w_full().min_w_0().flex().items_start()
+}
+
+/// 行の中の長文。残り幅を取り、中身より狭くなれる（＝折り返す）。
+fn wrap_text_slot(d: gpui::Div) -> gpui::Div {
+    d.flex_1().min_w_0()
+}
+
+/// 行の中で縮ませない部品（ボタン・短いバッジ）。長文に押し出されない。
+fn fixed_slot(d: gpui::Div) -> gpui::Div {
+    d.flex_shrink_0()
+}
+
+/// 行頭の見出しピル（Question の header 等）。縮ませないが、異常に長い header でも
+/// 行幅の 4 割で止めて切る（`CreoPill` の中身は 1 行のまま縮まないので、枠側で切る）。
+fn header_pill_slot(d: gpui::Div) -> gpui::Div {
+    fixed_slot(d)
+        .max_w(gpui::relative(0.4))
+        .min_w_0()
+        .overflow_x_hidden()
+}
+
+/// 折り返しバナーの色調。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BannerTone {
+    Info,
+    Error,
+}
+
+/// バナーの (背景, 文字色)。テーマトークンだけを使う。
+fn banner_colors(tone: BannerTone, theme: &CreoTheme) -> (gpui::Rgba, gpui::Rgba) {
+    match tone {
+        BannerTone::Info => (
+            to_rgba(theme.semantic_info_subtle),
+            to_rgba(theme.semantic_info_text),
+        ),
+        BannerTone::Error => (
+            to_rgba(theme.semantic_error_subtle),
+            to_rgba(theme.semantic_error_text),
+        ),
+    }
+}
+
+/// 長文メッセージ用の折り返しバナー。本文は折り返し、右端に足すボタンは
+/// 呼び出し側で `fixed_slot` に包んで `.child()` する（`CreoPill` は短いラベル向けで、
+/// 中身のテキストが 1 行幅より縮まないので長文に使わない）。
+fn wrapping_banner(
+    tone: BannerTone,
+    text: impl Into<SharedString>,
+    theme: &CreoTheme,
+) -> gpui::Div {
+    let (bg, fg) = banner_colors(tone, theme);
+    bounded_block(wrap_row(div()))
+        .justify_between()
+        .gap(logical_px(tokens::SPACING_S))
+        .px(logical_px(tokens::SPACING_S))
+        .py(logical_px(tokens::SPACING_XS))
+        .rounded(logical_px(tokens::RADIUS_S))
+        .bg(bg)
+        .text_color(fg)
+        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .child(wrap_text_slot(div()).child(text.into()))
+}
+
+/// 長い選択肢用の折り返す選択ボタン。`CreoButton`（Secondary / S）と同じ配色・寸法で、
+/// 行幅を超えずにラベルを折り返す（`CreoButton` は単一行のまま横に溢れるため）。
+fn wrapping_choice_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    theme: &CreoTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let label: SharedString = label.into();
+    let (bg, fg, border) = if selected {
+        (
+            to_rgba(theme.brand_primary_subtle),
+            creo_ui_gpui::readable_brand_text(theme, theme.brand_primary_subtle),
+            to_rgba(theme.brand_primary),
+        )
+    } else {
+        (
+            to_rgba(theme.surface_surface),
+            to_rgba(theme.text_primary),
+            to_rgba(theme.surface_border),
+        )
+    };
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let active_bg = to_rgba(theme.surface_bg_subtle);
+    let focus_ring = to_rgba(theme.focus_ring_color);
+    div()
+        .max_w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .min_h(logical_px(tokens::LAYOUT_TARGET_FOCUS))
+        .px(logical_px(10.0))
+        .py(logical_px(tokens::SPACING_XS))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .bg(bg)
+        .text_color(fg)
+        .border_1()
+        .border_color(border)
+        // ボタンは幅 auto なので、ラベルは basis auto（中身の幅）のまま、行幅で縮んだ時だけ折り返す
+        .child(div().min_w_0().child(label.clone()))
+        .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(active_bg))
+        .focus_visible(move |s| s.border_2().border_color(focus_ring))
+}
+
 fn render_notices(
     lane: &str,
     session_key: u32,
@@ -1305,8 +1442,7 @@ fn render_notices(
         return None;
     }
     let theme = cx.creo_theme();
-    let mut stack = div()
-        .w_full()
+    let mut stack = bounded_block(div())
         .px(logical_px(tokens::SPACING_M))
         .py(logical_px(tokens::SPACING_XS))
         .flex()
@@ -1324,18 +1460,8 @@ fn render_notices(
         let lane_owned = lane.to_string();
         let msg_owned = msg.clone();
         stack = stack.child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(logical_px(tokens::SPACING_S))
-                .child(
-                    CreoPill::new(SharedString::from(msg.clone()))
-                        .variant(CreoPillVariant::Info)
-                        .size(CreoPillSize::S),
-                )
-                .child(
+            wrapping_banner(BannerTone::Info, msg.clone(), &theme).child(
+                fixed_slot(div()).child(
                     CreoButton::new(SharedString::from(format!("notice-dismiss-{idx}")), "✕")
                         .variant(CreoButtonVariant::Ghost)
                         .size(CreoButtonSize::S)
@@ -1351,6 +1477,7 @@ fn render_notices(
                             }
                         })),
                 ),
+            ),
         );
     }
     Some(stack.into_any_element())
@@ -1376,8 +1503,7 @@ fn render_plan_widget(
     let plan_key = (lane.to_string(), session_key);
     let expanded = !shell.chat_ui.plan_collapsed.contains(&plan_key);
 
-    let mut card = div()
-        .w_full()
+    let mut card = bounded_block(div())
         .px(logical_px(tokens::SPACING_M))
         .py(logical_px(tokens::SPACING_XS))
         .bg(to_rgba(theme.surface_bg_subtle))
@@ -1433,7 +1559,7 @@ fn render_plan_widget(
         );
 
     if expanded {
-        let mut list = div()
+        let mut list = bounded_block(div())
             .pl(logical_px(tokens::SPACING_M))
             .flex()
             .flex_col()
@@ -1451,18 +1577,16 @@ fn render_plan_widget(
                 &entry.content
             };
             list = list.child(
-                div()
-                    .flex()
-                    .items_center()
+                wrap_row(div())
                     .gap(logical_px(tokens::SPACING_XS))
                     .child(
-                        div()
+                        fixed_slot(div())
                             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                             .text_color(to_rgba(color))
                             .child(glyph),
                     )
                     .child(
-                        div()
+                        wrap_text_slot(div())
                             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                             .text_color(to_rgba(if entry.status == "completed" {
                                 theme.text_secondary
@@ -1602,8 +1726,7 @@ fn render_timeline_items(
                     .elevation(SurfaceElevation::Subtle)
                     .padding(SurfacePadding::S)
                     .map_div(|d| {
-                        d.w_full()
-                            .min_w_0()
+                        bounded_block(d)
                             .flex()
                             .flex_col()
                             .gap(logical_px(tokens::SPACING_XS))
@@ -1611,7 +1734,7 @@ fn render_timeline_items(
                     .child(header);
 
                 if expanded {
-                    let mut nested = div()
+                    let mut nested = bounded_block(div())
                         .pl(logical_px(tokens::SPACING_S))
                         .border_l_2()
                         .border_color(to_rgba(theme.surface_border))
@@ -1685,24 +1808,25 @@ fn render_timeline_items(
                 .elevation(SurfaceElevation::Emphasis)
                 .padding(SurfacePadding::S)
                 .map_div(|d| {
-                    d.w_full()
-                        .flex()
-                        .items_center()
+                    bounded_block(wrap_row(d))
                         .justify_between()
                         .gap(logical_px(tokens::SPACING_S))
                 })
+                .child(wrapping_banner(BannerTone::Error, err_text, &theme).flex_1())
                 .child(
-                    CreoPill::new(SharedString::from(err_text))
-                        .variant(CreoPillVariant::Error)
-                        .size(CreoPillSize::S),
-                )
-                .child(
-                    CreoButton::new("chat-recover-submission", "入力欄に戻す")
-                        .variant(CreoButtonVariant::Secondary)
-                        .size(CreoButtonSize::S)
-                        .on_click(cx.listener(move |shell, _ev, window, cx| {
-                            shell.recover_failed_submission(&lane_owned, session_key, window, cx);
-                        })),
+                    fixed_slot(div()).child(
+                        CreoButton::new("chat-recover-submission", "入力欄に戻す")
+                            .variant(CreoButtonVariant::Secondary)
+                            .size(CreoButtonSize::S)
+                            .on_click(cx.listener(move |shell, _ev, window, cx| {
+                                shell.recover_failed_submission(
+                                    &lane_owned,
+                                    session_key,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
                 )
                 .into_any_element(),
         );
@@ -1741,7 +1865,9 @@ fn render_single_item(
                 cx,
             );
             let mut header = div()
+                .min_w_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(logical_px(tokens::SPACING_XS))
                 .child(super::user_icon::render_user_chat_badge(
@@ -1767,7 +1893,7 @@ fn render_single_item(
                 .elevation(SurfaceElevation::Emphasis)
                 .padding(SurfacePadding::S)
                 .map_div(|d| {
-                    d.w_full()
+                    bounded_block(d)
                         .border_l_2()
                         .border_color(to_rgba(theme.brand_primary))
                         .flex()
@@ -1827,7 +1953,7 @@ fn render_single_item(
                 .elevation(SurfaceElevation::Card)
                 .padding(SurfacePadding::S)
                 .map_div(|d| {
-                    d.w_full()
+                    bounded_block(d)
                         .flex()
                         .flex_col()
                         .gap(logical_px(tokens::SPACING_XS))
@@ -1836,7 +1962,7 @@ fn render_single_item(
                 .child(md);
 
             if !codex_questions.is_empty() {
-                let mut q_box = div()
+                let mut q_box = bounded_block(div())
                     .mt(logical_px(tokens::SPACING_XS))
                     .p(logical_px(tokens::SPACING_XS))
                     .rounded(logical_px(tokens::RADIUS_XS))
@@ -1853,7 +1979,7 @@ fn render_single_item(
                     );
                 for q in codex_questions {
                     q_box = q_box.child(
-                        div()
+                        bounded_block(div())
                             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                             .text_color(to_rgba(theme.text_primary))
                             .child(SharedString::from(q.question.clone())),
@@ -1873,8 +1999,7 @@ fn render_single_item(
                 .elevation(SurfaceElevation::Subtle)
                 .padding(SurfacePadding::Xs)
                 .map_div(|d| {
-                    d.w_full()
-                        .min_w_0()
+                    bounded_block(d)
                         .flex()
                         .flex_col()
                         .gap(logical_px(tokens::SPACING_XS))
@@ -1936,7 +2061,11 @@ fn render_single_item(
                     Some(to_hsla(theme.text_secondary)),
                     cx,
                 );
-                box_el = box_el.child(div().pl(logical_px(tokens::SPACING_M)).child(entity));
+                box_el = box_el.child(
+                    bounded_block(div())
+                        .pl(logical_px(tokens::SPACING_M))
+                        .child(entity),
+                );
             }
             box_el.into_any_element()
         }
@@ -2032,10 +2161,14 @@ fn render_single_item(
             if let Some(t) = task.as_ref() {
                 let t_line = format_one_liner(&t.summary_line(), status_max);
                 if !t_line.is_empty() {
+                    // 1 行 truncate の契約は保ったまま縮めるようにし、ヘッダ行（ステータスバッジ含む）を突き抜けない
                     header = header.child(
                         div()
-                            .flex_shrink_0()
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .max_w(gpui::relative(0.4))
                             .whitespace_nowrap()
+                            .truncate()
                             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                             .text_color(to_rgba(theme.text_tertiary))
                             .child(SharedString::from(t_line)),
@@ -2047,8 +2180,7 @@ fn render_single_item(
                 .elevation(SurfaceElevation::Subtle)
                 .padding(SurfacePadding::Xs)
                 .map_div(|d| {
-                    d.w_full()
-                        .min_w_0()
+                    bounded_block(d)
                         .flex()
                         .flex_col()
                         .gap(logical_px(tokens::SPACING_XS))
@@ -2056,8 +2188,7 @@ fn render_single_item(
                 .child(header);
 
             if expanded {
-                let mut detail = div()
-                    .w_full()
+                let mut detail = bounded_block(div())
                     .pl(logical_px(tokens::SPACING_M))
                     .flex()
                     .flex_col()
@@ -2206,7 +2337,7 @@ fn render_single_item(
                 .elevation(SurfaceElevation::Emphasis)
                 .padding(SurfacePadding::S)
                 .map_div(|d| {
-                    d.w_full()
+                    bounded_block(d)
                         .border_l_2()
                         .border_color(to_rgba(theme.semantic_error))
                         .flex()
@@ -2243,7 +2374,7 @@ fn render_question_prompt_card(
         let mut summary = CreoSurface::new()
             .elevation(SurfaceElevation::Subtle)
             .padding(SurfacePadding::S)
-            .map_div(|d| d.w_full().flex().flex_col().gap(logical_px(4.0)));
+            .map_div(|d| bounded_block(d).flex().flex_col().gap(logical_px(4.0)));
         if expired || decision == Some(PromptDecision::Deny) {
             summary = summary.child(
                 CreoPill::new(if expired {
@@ -2258,17 +2389,17 @@ fn render_question_prompt_card(
             for q in questions {
                 let ans = answers.get(&q.question).cloned().unwrap_or_default();
                 summary = summary.child(
-                    div()
-                        .flex()
-                        .items_center()
+                    wrap_row(div())
                         .gap(logical_px(tokens::SPACING_XS))
                         .child(
-                            CreoPill::new(SharedString::from(q.header.clone()))
-                                .variant(CreoPillVariant::Neutral)
-                                .size(CreoPillSize::S),
+                            header_pill_slot(div()).child(
+                                CreoPill::new(SharedString::from(q.header.clone()))
+                                    .variant(CreoPillVariant::Neutral)
+                                    .size(CreoPillSize::S),
+                            ),
                         )
                         .child(
-                            div()
+                            wrap_text_slot(div())
                                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
                                 .text_color(to_rgba(theme.text_primary))
                                 .child(SharedString::from(ans)),
@@ -2312,7 +2443,10 @@ fn render_question_prompt_card(
         }
         resolved_map.insert(q.question.clone(), resolved);
 
-        let mut opts_row = div().flex().flex_wrap().gap(logical_px(tokens::SPACING_XS));
+        let mut opts_row = bounded_block(div())
+            .flex()
+            .flex_wrap()
+            .gap(logical_px(tokens::SPACING_XS));
 
         for (o_idx, opt) in q.options.iter().enumerate() {
             let is_sel = selected_labels.iter().any(|l| l == &opt.label);
@@ -2326,13 +2460,12 @@ fn render_question_prompt_card(
                 format!("{} — {}", opt.label, opt.description)
             };
             opts_row = opts_row.child(
-                CreoButton::new(
+                wrapping_choice_button(
                     SharedString::from(format!("q-opt-{request_id}-{q_idx}-{o_idx}")),
-                    SharedString::from(btn_label),
+                    btn_label,
+                    is_sel,
+                    &theme,
                 )
-                .variant(CreoButtonVariant::Secondary)
-                .size(CreoButtonSize::S)
-                .selected(is_sel)
                 .on_click(cx.listener(move |shell, _ev, _win, cx| {
                     let entry = shell
                         .chat_ui
@@ -2362,13 +2495,12 @@ fn render_question_prompt_card(
             let q_key = q.question.clone();
             let multi = q.multi_select;
             opts_row = opts_row.child(
-                CreoButton::new(
+                wrapping_choice_button(
                     SharedString::from(format!("q-other-{request_id}-{q_idx}")),
                     "Other — 自分で書く",
+                    other_selected,
+                    &theme,
                 )
-                .variant(CreoButtonVariant::Secondary)
-                .size(CreoButtonSize::S)
-                .selected(other_selected)
                 .on_click(cx.listener(move |shell, _ev, _win, cx| {
                     let entry = shell
                         .chat_ui
@@ -2392,26 +2524,26 @@ fn render_question_prompt_card(
             );
         }
 
-        let mut q_el = div()
+        let mut q_el = bounded_block(div())
             .flex()
             .flex_col()
             .gap(logical_px(tokens::SPACING_XS))
             .child(
-                div()
-                    .flex()
-                    .items_center()
+                wrap_row(div())
                     .gap(logical_px(tokens::SPACING_XS))
                     .child(
-                        CreoPill::new(SharedString::from(if q.header.is_empty() {
-                            "質問".to_string()
-                        } else {
-                            q.header.clone()
-                        }))
-                        .variant(CreoPillVariant::Brand)
-                        .size(CreoPillSize::S),
+                        header_pill_slot(div()).child(
+                            CreoPill::new(SharedString::from(if q.header.is_empty() {
+                                "質問".to_string()
+                            } else {
+                                q.header.clone()
+                            }))
+                            .variant(CreoPillVariant::Brand)
+                            .size(CreoPillSize::S),
+                        ),
                     )
                     .child(
-                        div()
+                        wrap_text_slot(div())
                             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(to_rgba(theme.text_primary))
@@ -2437,7 +2569,7 @@ fn render_question_prompt_card(
         .elevation(SurfaceElevation::Card)
         .padding(SurfacePadding::M)
         .map_div(|d| {
-            d.w_full()
+            bounded_block(d)
                 .border_l_2()
                 .border_color(to_rgba(theme.brand_primary))
                 .flex()
@@ -2520,19 +2652,16 @@ fn render_permission_card(
         return CreoSurface::new()
             .elevation(SurfaceElevation::Subtle)
             .padding(SurfacePadding::S)
-            .map_div(|d| {
-                d.w_full()
-                    .flex()
-                    .items_center()
-                    .gap(logical_px(tokens::SPACING_XS))
-            })
+            .map_div(|d| bounded_block(wrap_row(d)).gap(logical_px(tokens::SPACING_XS)))
             .child(
-                CreoPill::new(SharedString::from(title.to_string()))
-                    .variant(CreoPillVariant::Neutral)
-                    .size(CreoPillSize::S),
+                header_pill_slot(div()).child(
+                    CreoPill::new(SharedString::from(title.to_string()))
+                        .variant(CreoPillVariant::Neutral)
+                        .size(CreoPillSize::S),
+                ),
             )
             .child(
-                div()
+                wrap_text_slot(div())
                     .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
                     .text_color(to_rgba(theme.text_secondary))
                     .child(verdict),
@@ -2628,7 +2757,7 @@ fn render_permission_card(
         .elevation(SurfaceElevation::Card)
         .padding(SurfacePadding::M)
         .map_div(|d| {
-            d.w_full()
+            bounded_block(d)
                 .border_l_2()
                 .border_color(to_rgba(theme.semantic_warning))
                 .flex()
@@ -2636,17 +2765,17 @@ fn render_permission_card(
                 .gap(logical_px(tokens::SPACING_XS))
         })
         .child(
-            div()
-                .flex()
-                .items_center()
+            wrap_row(div())
                 .gap(logical_px(tokens::SPACING_XS))
                 .child(
-                    CreoPill::new("Tool 承認")
-                        .variant(CreoPillVariant::Warning)
-                        .size(CreoPillSize::S),
+                    fixed_slot(div()).child(
+                        CreoPill::new("Tool 承認")
+                            .variant(CreoPillVariant::Warning)
+                            .size(CreoPillSize::S),
+                    ),
                 )
                 .child(
-                    div()
+                    wrap_text_slot(div())
                         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(to_rgba(theme.text_primary))
@@ -2658,7 +2787,7 @@ fn render_permission_card(
 
     if let Some(desc) = perm.description.as_deref().filter(|s| !s.is_empty()) {
         card = card.child(
-            div()
+            bounded_block(div())
                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                 .text_color(to_rgba(theme.text_secondary))
                 .child(SharedString::from(desc.to_string())),
@@ -2692,19 +2821,16 @@ fn render_plan_approval_card(
         return CreoSurface::new()
             .elevation(SurfaceElevation::Subtle)
             .padding(SurfacePadding::S)
-            .map_div(|d| {
-                d.w_full()
-                    .flex()
-                    .items_center()
-                    .gap(logical_px(tokens::SPACING_XS))
-            })
+            .map_div(|d| bounded_block(wrap_row(d)).gap(logical_px(tokens::SPACING_XS)))
             .child(
-                CreoPill::new("Plan")
-                    .variant(CreoPillVariant::Brand)
-                    .size(CreoPillSize::S),
+                fixed_slot(div()).child(
+                    CreoPill::new("Plan")
+                        .variant(CreoPillVariant::Brand)
+                        .size(CreoPillSize::S),
+                ),
             )
             .child(
-                div()
+                wrap_text_slot(div())
                     .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
                     .text_color(to_rgba(theme.text_secondary))
                     .child(verdict),
@@ -2747,7 +2873,7 @@ fn render_plan_approval_card(
         .elevation(SurfaceElevation::Card)
         .padding(SurfacePadding::M)
         .map_div(|d| {
-            d.w_full()
+            bounded_block(d)
                 .border_l_2()
                 .border_color(to_rgba(theme.brand_primary))
                 .flex()
@@ -2896,8 +3022,7 @@ fn render_codex_dock(
     }
 
     let theme = cx.creo_theme();
-    let mut col = div()
-        .w_full()
+    let mut col = bounded_block(div())
         .px(logical_px(tokens::SPACING_M))
         .py(logical_px(tokens::SPACING_XS))
         .border_t_1()
@@ -2918,26 +3043,21 @@ fn render_codex_dock(
     }
 
     if let Some(err) = chat.codex_input_error.as_deref() {
-        let mut err_row = div()
-            .w_full()
-            .flex()
-            .items_center()
+        let mut err_row = bounded_block(wrap_row(div()))
             .justify_between()
             .gap(logical_px(tokens::SPACING_S))
-            .child(
-                CreoPill::new(SharedString::from(err.to_string()))
-                    .variant(CreoPillVariant::Error)
-                    .size(CreoPillSize::S),
-            );
+            .child(wrapping_banner(BannerTone::Error, err.to_string(), &theme).flex_1());
         if chat.failed_codex_input.is_some() {
             let lane_rec = lane.to_string();
             err_row = err_row.child(
-                CreoButton::new("cx-recover-input", "入力欄に戻す")
-                    .variant(CreoButtonVariant::Secondary)
-                    .size(CreoButtonSize::S)
-                    .on_click(cx.listener(move |shell, _ev, window, cx| {
-                        shell.recover_failed_codex_input(&lane_rec, session_key, window, cx);
-                    })),
+                fixed_slot(div()).child(
+                    CreoButton::new("cx-recover-input", "入力欄に戻す")
+                        .variant(CreoButtonVariant::Secondary)
+                        .size(CreoButtonSize::S)
+                        .on_click(cx.listener(move |shell, _ev, window, cx| {
+                            shell.recover_failed_codex_input(&lane_rec, session_key, window, cx);
+                        })),
+                ),
             );
         }
         col = col.child(err_row);
@@ -2976,7 +3096,7 @@ fn render_codex_interaction_card(
         .elevation(SurfaceElevation::Card)
         .padding(SurfacePadding::M)
         .map_div(|d| {
-            d.w_full()
+            bounded_block(d)
                 .border_l_2()
                 .border_color(to_rgba(theme.semantic_warning))
                 .flex()
@@ -2984,21 +3104,21 @@ fn render_codex_interaction_card(
                 .gap(logical_px(tokens::SPACING_XS))
         })
         .child(
-            div()
-                .flex()
-                .items_center()
+            wrap_row(div())
                 .gap(logical_px(tokens::SPACING_XS))
                 .child(
-                    CreoPill::new(SharedString::from(if req.kind.is_empty() {
-                        "Codex".to_string()
-                    } else {
-                        req.kind.clone()
-                    }))
-                    .variant(CreoPillVariant::Warning)
-                    .size(CreoPillSize::S),
+                    header_pill_slot(div()).child(
+                        CreoPill::new(SharedString::from(if req.kind.is_empty() {
+                            "Codex".to_string()
+                        } else {
+                            req.kind.clone()
+                        }))
+                        .variant(CreoPillVariant::Warning)
+                        .size(CreoPillSize::S),
+                    ),
                 )
                 .child(
-                    div()
+                    wrap_text_slot(div())
                         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(to_rgba(theme.text_primary))
@@ -3025,7 +3145,7 @@ fn render_codex_interaction_card(
     {
         if !elic.server_name.is_empty() || !elic.message.is_empty() {
             card = card.child(
-                div()
+                bounded_block(div())
                     .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
                     .text_color(to_rgba(theme.text_primary))
                     .child(SharedString::from(format!(
@@ -3041,12 +3161,12 @@ fn render_codex_interaction_card(
             let completed = drafts.get("url-complete").map(String::as_str) == Some("true");
             card = card
                 .child(
-                    CreoButton::new(
+                    wrapping_choice_button(
                         SharedString::from(format!("mcp-url-{}", req.request_id)),
-                        SharedString::from(format!("外部ページを開く: {}", head_line(&url, 48))),
+                        format!("外部ページを開く: {}", head_line(&url, 48)),
+                        false,
+                        &theme,
                     )
-                    .variant(CreoButtonVariant::Secondary)
-                    .size(CreoButtonSize::S)
                     .on_click(cx.listener(move |shell, _ev, _win, _cx| {
                         shell.open_external_url(open_url.clone());
                     })),
@@ -3089,12 +3209,12 @@ fn render_codex_interaction_card(
                 cx,
             );
             card = card.child(
-                div()
+                bounded_block(div())
                     .flex()
                     .flex_col()
                     .gap(logical_px(2.0))
                     .child(
-                        div()
+                        bounded_block(div())
                             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                             .text_color(to_rgba(theme.text_secondary))
                             .child(SharedString::from(format!(
@@ -3263,17 +3383,12 @@ fn render_codex_interaction_card(
                 } else {
                     let checked = drafts.get(&q.id).map(String::as_str) == Some("allow");
                     card = card.child(
-                        CreoButton::new(
+                        wrapping_choice_button(
                             SharedString::from(format!("cx-perm-{}-{}", req.request_id, q.id)),
-                            SharedString::from(format!(
-                                "{} {}",
-                                if checked { "☑" } else { "☐" },
-                                q.question
-                            )),
+                            format!("{} {}", if checked { "☑" } else { "☐" }, q.question),
+                            checked,
+                            &theme,
                         )
-                        .variant(CreoButtonVariant::Secondary)
-                        .size(CreoButtonSize::S)
-                        .selected(checked)
                         .on_click(cx.listener(
                             move |shell, _ev, _win, cx| {
                                 shell.set_codex_draft(
@@ -3288,30 +3403,36 @@ fn render_codex_interaction_card(
                 }
             } else {
                 let cur = drafts.get(&q.id).cloned().unwrap_or_default();
-                let mut q_box = div().flex().flex_col().gap(logical_px(4.0)).child(
-                    div()
-                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                        .text_color(to_rgba(theme.text_primary))
-                        .child(SharedString::from(q.question.clone())),
-                );
+                let mut q_box = bounded_block(div())
+                    .flex()
+                    .flex_col()
+                    .gap(logical_px(4.0))
+                    .child(
+                        bounded_block(div())
+                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                            .text_color(to_rgba(theme.text_primary))
+                            .child(SharedString::from(q.question.clone())),
+                    );
                 if !q.options.is_empty() {
-                    let mut opts = div().flex().flex_wrap().gap(logical_px(tokens::SPACING_XS));
+                    let mut opts = bounded_block(div())
+                        .flex()
+                        .flex_wrap()
+                        .gap(logical_px(tokens::SPACING_XS));
                     for (idx, opt) in q.options.iter().enumerate() {
                         let req_id = req.request_id.clone();
                         let q_id = q.id.clone();
                         let lbl = opt.label.clone();
                         let is_sel = cur == opt.label;
                         opts = opts.child(
-                            CreoButton::new(
+                            wrapping_choice_button(
                                 SharedString::from(format!(
                                     "cx-qopt-{}-{}-{idx}",
                                     req.request_id, q.id
                                 )),
-                                SharedString::from(opt.label.clone()),
+                                opt.label.clone(),
+                                is_sel,
+                                &theme,
                             )
-                            .variant(CreoButtonVariant::Secondary)
-                            .size(CreoButtonSize::S)
-                            .selected(is_sel)
                             .on_click(cx.listener(
                                 move |shell, _ev, win, cx| {
                                     if let Some(ent) = shell
@@ -3373,6 +3494,7 @@ fn render_codex_interaction_card(
         card = card.child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(logical_px(tokens::SPACING_S))
                 .child(
@@ -3426,11 +3548,7 @@ fn render_codex_interaction_card(
     }
 
     if let Some(err) = error {
-        card = card.child(
-            CreoPill::new(SharedString::from(err))
-                .variant(CreoPillVariant::Error)
-                .size(CreoPillSize::S),
-        );
+        card = card.child(wrapping_banner(BannerTone::Error, err, &theme));
     }
 
     card.into_any_element()
@@ -3448,30 +3566,28 @@ fn render_codex_queue_bar(
     let codex_busy = chat.codex_input_request.is_some();
     let queue_disabled = codex_busy || !queue.ready;
 
-    let mut title_group = div()
-        .flex()
-        .items_center()
+    let mut title_group = wrap_text_slot(wrap_row(div()))
         .gap(logical_px(tokens::SPACING_XS))
         .child(
-            CreoPill::new(SharedString::from(format!(
-                "応答後に送信 · {}件",
-                queue.items.len()
-            )))
-            .variant(CreoPillVariant::Info)
-            .size(CreoPillSize::S),
+            fixed_slot(div()).child(
+                CreoPill::new(SharedString::from(format!(
+                    "応答後に送信 · {}件",
+                    queue.items.len()
+                )))
+                .variant(CreoPillVariant::Info)
+                .size(CreoPillSize::S),
+            ),
         );
     if !queue.ready {
         title_group = title_group.child(
-            div()
+            wrap_text_slot(div())
                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                 .text_color(to_rgba(theme.text_tertiary))
                 .child("一覧を更新中…"),
         );
     }
 
-    let mut heading = div()
-        .flex()
-        .items_center()
+    let mut heading = wrap_row(div())
         .justify_between()
         .gap(logical_px(tokens::SPACING_XS))
         .child(title_group);
@@ -3480,34 +3596,32 @@ fn render_codex_queue_bar(
         let lane_ref = lane.to_string();
         let thread_ref = queue.thread_id.clone();
         heading = heading.child(
-            CreoButton::new("cxq-refresh", "再取得")
-                .variant(CreoButtonVariant::Secondary)
-                .size(CreoButtonSize::S)
-                .disabled(codex_busy)
-                .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                    shell.send_codex_input(
-                        lane_ref.clone(),
-                        session_key,
-                        thread_ref.clone(),
-                        build_codex_queue_refresh_payload(),
-                        cx,
-                    );
-                })),
+            fixed_slot(div()).child(
+                CreoButton::new("cxq-refresh", "再取得")
+                    .variant(CreoButtonVariant::Secondary)
+                    .size(CreoButtonSize::S)
+                    .disabled(codex_busy)
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell.send_codex_input(
+                            lane_ref.clone(),
+                            session_key,
+                            thread_ref.clone(),
+                            build_codex_queue_refresh_payload(),
+                            cx,
+                        );
+                    })),
+            ),
         );
     }
 
     let mut box_el = CreoSurface::new()
         .elevation(SurfaceElevation::Subtle)
         .padding(SurfacePadding::S)
-        .map_div(|d| d.w_full().flex().flex_col().gap(logical_px(4.0)))
+        .map_div(|d| bounded_block(d).flex().flex_col().gap(logical_px(4.0)))
         .child(heading);
 
     if let Some(err) = queue.error.as_deref() {
-        box_el = box_el.child(
-            CreoPill::new(SharedString::from(err.to_string()))
-                .variant(CreoPillVariant::Error)
-                .size(CreoPillSize::S),
-        );
+        box_el = box_el.child(wrapping_banner(BannerTone::Error, err.to_string(), &theme));
     }
 
     let total = queue.items.len();
@@ -3530,15 +3644,14 @@ fn render_codex_queue_bar(
             let id_cancel = item.id.clone();
 
             box_el = box_el.child(
-                div()
-                    .w_full()
+                bounded_block(div())
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(logical_px(tokens::SPACING_XS))
-                    .child(div().flex_1().min_w_0().child(edit_entity))
+                    .child(wrap_text_slot(div()).overflow_x_hidden().child(edit_entity))
                     .child(
-                        div()
+                        fixed_slot(div())
                             .flex()
                             .items_center()
                             .gap(logical_px(4.0))
@@ -3608,7 +3721,7 @@ fn render_codex_queue_bar(
 
         let can_start = !queue_disabled && !chat.is_streaming && queue.turn_id.is_none();
 
-        let mut actions = div()
+        let mut actions = fixed_slot(div())
             .flex()
             .items_center()
             .gap(logical_px(4.0))
@@ -3704,16 +3817,14 @@ fn render_codex_queue_bar(
         );
 
         box_el = box_el.child(
-            div()
-                .w_full()
+            bounded_block(div())
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(logical_px(tokens::SPACING_XS))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
+                    wrap_text_slot(div())
+                        .overflow_x_hidden()
                         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                         .text_color(to_rgba(theme.text_primary))
                         .child(SharedString::from(head_line(&item.text, 100))),
@@ -3746,19 +3857,19 @@ fn render_pending_followup_dock(
             .attached_images_for(lane, session_key)
             .is_empty();
 
-    let mut header_row = div()
-        .flex()
-        .items_center()
+    let mut header_row = wrap_row(div())
         .justify_between()
         .gap(logical_px(tokens::SPACING_XS))
         .child(
-            CreoPill::new(SharedString::from(format!("応答後に送信 · {total}件")))
-                .variant(CreoPillVariant::Warning)
-                .size(CreoPillSize::S),
+            fixed_slot(div()).child(
+                CreoPill::new(SharedString::from(format!("応答後に送信 · {total}件")))
+                    .variant(CreoPillVariant::Warning)
+                    .size(CreoPillSize::S),
+            ),
         );
     if composer_has_draft {
         header_row = header_row.child(
-            div()
+            wrap_text_slot(div())
                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                 .text_color(to_rgba(theme.text_tertiary))
                 .child("入力欄が空のとき「編集」で戻せます"),
@@ -3768,7 +3879,7 @@ fn render_pending_followup_dock(
     let mut card = CreoSurface::new()
         .elevation(SurfaceElevation::Subtle)
         .padding(SurfacePadding::S)
-        .map_div(|d| d.w_full().flex().flex_col().gap(logical_px(4.0)))
+        .map_div(|d| bounded_block(d).flex().flex_col().gap(logical_px(4.0)))
         .child(header_row);
 
     for (idx, item) in chat.pending_followups.iter().enumerate() {
@@ -3778,16 +3889,14 @@ fn render_pending_followup_dock(
         let lane_down = lane.to_string();
         let lane_del = lane.to_string();
 
-        let mut summary = div()
-            .flex_1()
-            .min_w_0()
+        let mut summary = wrap_text_slot(div())
+            .overflow_x_hidden()
             .flex()
             .items_center()
             .gap(logical_px(tokens::SPACING_XS))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
+                wrap_text_slot(div())
+                    .overflow_x_hidden()
                     .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                     .text_color(to_rgba(theme.text_primary))
                     .child(SharedString::from(head_line(&item.text, 100))),
@@ -3795,21 +3904,33 @@ fn render_pending_followup_dock(
 
         if !item.images.is_empty() {
             summary = summary.child(
-                CreoPill::new(SharedString::from(format!("画像 {}枚", item.images.len())))
-                    .variant(CreoPillVariant::Info)
-                    .size(CreoPillSize::S),
+                fixed_slot(div()).child(
+                    CreoPill::new(SharedString::from(format!("画像 {}枚", item.images.len())))
+                        .variant(CreoPillVariant::Info)
+                        .size(CreoPillSize::S),
+                ),
             );
         }
 
-        let mut actions = div().flex().items_center().gap(logical_px(4.0)).child(
-            CreoButton::new(SharedString::from(format!("pf-edit-{item_id}")), "編集")
-                .variant(CreoButtonVariant::Ghost)
-                .size(CreoButtonSize::S)
-                .disabled(composer_has_draft)
-                .on_click(cx.listener(move |shell, _ev, window, cx| {
-                    shell.edit_pending_followup_item(&lane_edit, session_key, item_id, window, cx);
-                })),
-        );
+        let mut actions = fixed_slot(div())
+            .flex()
+            .items_center()
+            .gap(logical_px(4.0))
+            .child(
+                CreoButton::new(SharedString::from(format!("pf-edit-{item_id}")), "編集")
+                    .variant(CreoButtonVariant::Ghost)
+                    .size(CreoButtonSize::S)
+                    .disabled(composer_has_draft)
+                    .on_click(cx.listener(move |shell, _ev, window, cx| {
+                        shell.edit_pending_followup_item(
+                            &lane_edit,
+                            session_key,
+                            item_id,
+                            window,
+                            cx,
+                        );
+                    })),
+            );
 
         if total > 1 {
             actions = actions
@@ -3843,8 +3964,7 @@ fn render_pending_followup_dock(
         );
 
         card = card.child(
-            div()
-                .w_full()
+            bounded_block(div())
                 .flex()
                 .items_center()
                 .justify_between()
@@ -3855,8 +3975,7 @@ fn render_pending_followup_dock(
     }
 
     Some(
-        div()
-            .w_full()
+        bounded_block(div())
             .px(logical_px(tokens::SPACING_M))
             .py(logical_px(tokens::SPACING_XS))
             .border_t_1()
@@ -4086,18 +4205,14 @@ fn render_composer(
     }
 
     if let Some(err) = shell.chat_ui.attachment_error_for(lane, session_key) {
-        wrapper = wrapper.child(
-            CreoPill::new(SharedString::from(err.to_string()))
-                .variant(CreoPillVariant::Error)
-                .size(CreoPillSize::S),
-        );
+        wrapper = wrapper.child(wrapping_banner(BannerTone::Error, err.to_string(), &theme));
     }
     if let Some(err) = shell.chat_ui.voice_error.as_deref() {
-        wrapper = wrapper.child(
-            CreoPill::new(SharedString::from(format!("音声: {err}")))
-                .variant(CreoPillVariant::Error)
-                .size(CreoPillSize::S),
-        );
+        wrapper = wrapper.child(wrapping_banner(
+            BannerTone::Error,
+            format!("音声: {err}"),
+            &theme,
+        ));
     } else if is_recording || is_transcribing {
         wrapper = wrapper.child(
             CreoPill::new(if is_recording {
@@ -5666,6 +5781,121 @@ impl VpShell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── 長文の横溢れ防止: layout 契約 ──
+    fn zero_min_width(s: &gpui::StyleRefinement) -> bool {
+        s.min_size.width == Some(gpui::px(0.).into())
+    }
+    fn full_width(s: &gpui::StyleRefinement) -> bool {
+        s.size.width == Some(gpui::relative(1.).into())
+    }
+
+    #[test]
+    fn bounded_block_constrains_width_and_clips_overflow() {
+        let mut d = bounded_block(div());
+        let s = d.style();
+        assert!(full_width(s));
+        assert!(zero_min_width(s));
+        assert_eq!(s.overflow.x, Some(gpui::Overflow::Hidden));
+        assert_eq!(s.overflow.y, None);
+    }
+
+    #[test]
+    fn wrap_row_lets_children_shrink_and_top_aligns_wrapped_lines() {
+        let mut d = wrap_row(div());
+        let s = d.style();
+        assert!(full_width(s));
+        assert!(zero_min_width(s));
+        assert_eq!(s.display, Some(gpui::Display::Flex));
+        assert_eq!(s.align_items, Some(gpui::AlignItems::FlexStart));
+    }
+
+    #[test]
+    fn wrap_text_slot_takes_remaining_width_and_can_shrink_below_content() {
+        let mut d = wrap_text_slot(div());
+        let s = d.style();
+        assert_eq!(s.flex_grow, Some(1.));
+        assert_eq!(s.flex_shrink, Some(1.));
+        assert!(zero_min_width(s));
+        // 折り返しを殺す nowrap を付けない（1 行ヘッダの truncate 契約とは別物）
+        assert_ne!(s.text.white_space, Some(gpui::WhiteSpace::Nowrap));
+    }
+
+    #[test]
+    fn header_pill_slot_does_not_shrink_but_caps_very_long_headers() {
+        let mut d = header_pill_slot(div());
+        let s = d.style();
+        assert_eq!(s.flex_shrink, Some(0.));
+        assert_eq!(s.max_size.width, Some(gpui::relative(0.4).into()));
+        assert!(zero_min_width(s));
+        assert_eq!(s.overflow.x, Some(gpui::Overflow::Hidden));
+        assert_eq!(s.overflow.y, None);
+    }
+
+    #[test]
+    fn fixed_slot_never_shrinks_so_buttons_stay_on_screen() {
+        let mut d = fixed_slot(div());
+        assert_eq!(d.style().flex_shrink, Some(0.));
+    }
+
+    #[test]
+    fn wrapping_banner_is_bounded_row_with_tone_colors() {
+        let theme = creo_ui_gpui::CreoTheme::MINT_DARK;
+        for (tone, bg) in [
+            (BannerTone::Info, theme.semantic_info_subtle),
+            (BannerTone::Error, theme.semantic_error_subtle),
+        ] {
+            let mut d = wrapping_banner(tone, "長い長いエラー文", &theme);
+            let s = d.style();
+            assert!(full_width(s));
+            assert!(zero_min_width(s));
+            assert_eq!(s.overflow.x, Some(gpui::Overflow::Hidden));
+            assert_eq!(s.overflow.y, None);
+            assert_eq!(s.align_items, Some(gpui::AlignItems::FlexStart));
+            assert_eq!(
+                s.background,
+                Some(gpui::Fill::from(to_rgba(bg))),
+                "{tone:?} の背景はテーマの subtle トークン"
+            );
+        }
+    }
+
+    #[test]
+    fn banner_tone_text_colors_come_from_theme_tokens() {
+        let theme = creo_ui_gpui::CreoTheme::MINT_DARK;
+        assert_eq!(
+            banner_colors(BannerTone::Info, &theme),
+            (
+                to_rgba(theme.semantic_info_subtle),
+                to_rgba(theme.semantic_info_text)
+            )
+        );
+        assert_eq!(
+            banner_colors(BannerTone::Error, &theme),
+            (
+                to_rgba(theme.semantic_error_subtle),
+                to_rgba(theme.semantic_error_text)
+            )
+        );
+    }
+
+    #[test]
+    fn wrapping_choice_button_is_width_bounded_and_mirrors_secondary_colors() {
+        let theme = creo_ui_gpui::CreoTheme::MINT_DARK;
+        let mut off = wrapping_choice_button("c-off", "とても長い選択肢 — 説明", false, &theme);
+        let s = off.style();
+        assert_eq!(s.max_size.width, Some(gpui::relative(1.).into()));
+        assert!(zero_min_width(s));
+        assert_eq!(
+            s.background,
+            Some(gpui::Fill::from(to_rgba(theme.surface_surface)))
+        );
+        let mut on = wrapping_choice_button("c-on", "選択済み", true, &theme);
+        assert_eq!(
+            on.style().background,
+            Some(gpui::Fill::from(to_rgba(theme.brand_primary_subtle)))
+        );
+    }
 
     #[test]
     fn chat_timeline_bottom_pad_is_tighter_than_top() {
