@@ -1434,19 +1434,15 @@ pub(crate) fn resolve_agent_icon_or_robot(agent: &str) -> LaneAgentIcon {
     resolve_lane_agent_icon(agent).unwrap_or(LaneAgentIcon::Builtin(CreoIconName::Robot))
 }
 
-/// a11y（aria label）用の Engine 表示名。未知・未設定は `"Assistant"`。
+/// a11y（aria label）用の Engine 表示名。表は Settings の `ENGINE_LABELS` を正本として引き、
+/// ここでは表記ゆれ（前後の空白・大文字・旧名 `hd`）の正規化と、未知・未設定の `"Assistant"` だけを足す。
 pub(crate) fn agent_display_label(agent: &str) -> &'static str {
-    match agent.trim().to_ascii_lowercase().as_str() {
-        "claude" | "hd" => "Claude",
-        "codex" => "Codex",
-        "agy" => "Antigravity",
-        "grok" => "Grok",
-        "muse" => "Muse",
-        "opencode" => "OpenCode",
-        "vpcode" => "VPCode",
-        "shell" => "Shell",
-        _ => "Assistant",
-    }
+    let normalized = agent.trim().to_ascii_lowercase();
+    let id = match normalized.as_str() {
+        "hd" => "claude",
+        other => other,
+    };
+    crate::ui::settings_panel::known_engine_label(id).unwrap_or("Assistant")
 }
 
 /// lane 内の指定 session の agent。session の agent が空・session 一覧が未到着・該当 session が無いときは

@@ -1603,7 +1603,7 @@ fn render_single_item(
             }
 
             // render_markdown が shell を可変で借りる前に取っておく
-            let agent = shell.session_agent(lane, session_key);
+            let agent = shell.session_display_agent(lane, session_key);
             let prefix = format!("asst:{lane}:{session_key}:{id}");
             let copied_key = shell.chat_ui.copied_code_key.clone();
             let md = render_markdown(
@@ -4081,6 +4081,22 @@ impl VpShell {
     }
 
     pub(crate) fn session_agent(&self, lane: &str, session: u32) -> String {
+        self.ui
+            .sidebar_state
+            .lanes_by_repo
+            .values()
+            .flatten()
+            .find(|l| l.address.key() == lane)
+            .and_then(|l| l.sessions.as_ref())
+            .and_then(|reg| reg.sessions.iter().find(|s| s.key == session))
+            .map(|s| s.agent.clone())
+            .unwrap_or_default()
+    }
+
+    /// 表示用（Agent バッジ）の session の agent。[`Self::session_agent`] と違い、session の agent が空・
+    /// 未到着なら lane の agent に倒す。Composer の dispatch は表示側（`render_composer`）と同じ生の値で
+    /// 判定するので、こちらを dispatch に使ってはいけない（表示と送信がずれる）。
+    pub(crate) fn session_display_agent(&self, lane: &str, session: u32) -> String {
         self.ui
             .sidebar_state
             .lanes_by_repo
