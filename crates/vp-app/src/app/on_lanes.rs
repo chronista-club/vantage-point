@@ -11,6 +11,69 @@ use crate::events::AppEvent;
 use crate::lane::terminal::spawn_terminal_session;
 use crate::pane::RepoPaneState;
 
+/// lane address から、その lane を持つ repo path を引く（calculation）。
+fn repo_path_of_lane<'a>(state: &'a crate::pane::SidebarState, lane_addr: &str) -> Option<&'a str> {
+    state
+        .lanes_by_repo
+        .iter()
+        .find(|(_, lanes)| lanes.iter().any(|l| l.address.key() == lane_addr))
+        .map(|(path, _)| path.as_str())
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// needs_you（awaiting_input / wire 未読）の lane address の集合（calculation）。
+pub(crate) fn needs_you_lanes(
+    state: &crate::pane::SidebarState,
+    wire_unread_counts: &std::collections::HashMap<String, usize>,
+) -> std::collections::HashSet<String> {
+    state
+        .awaiting_input
+        .iter()
+        .filter(|(_, on)| **on)
+        .map(|(addr, _)| addr.clone())
+        .chain(
+            wire_unread_counts
+                .iter()
+                .filter(|(_, n)| **n > 0)
+                .map(|(addr, _)| addr.clone()),
+        )
+        .collect()
+}
+
+/// lane への熱イベント（チャット送信・コンソール入力・needs_you の発生）を、その lane の
+/// Repo の熱量へ足して保存する。select_lane（チラ見）からは呼ばない。
+pub(crate) fn note_lane_heat(
+    ui: &mut UiState,
+    lane_addr: &str,
+    kind: crate::ui::lanes_layers::HeatKind,
+) {
+    let Some(path) = repo_path_of_lane(&ui.sidebar_state, lane_addr).map(str::to_string) else {
+        return;
+    };
+    note_repo_heat(ui, &path, kind);
+}
+
+/// repo path へ直接熱を足して保存する（`PAUSED` からの起床など）。
+pub(crate) fn note_repo_heat(
+    ui: &mut UiState,
+    repo_path: &str,
+    kind: crate::ui::lanes_layers::HeatKind,
+) {
+    if ui
+        .persist
+        .session
+        .note_repo_heat(repo_path, kind, now_epoch_ms())
+    {
+        ui.persist.save();
+    }
+}
+
 pub(super) fn repos_loaded(
     ui: &mut UiState,
     boot: &WindowRuntime,
@@ -50,7 +113,14 @@ pub(super) fn repos_loaded(
             pane_state
         })
         .collect();
-    let canonical_order: Vec<String> = repo_paths.clone();
+    // daemon の順で毎回上書きしない: 保存済みの並びを保ち、新しい Repo だけ末尾へ足す
+    let saved_order = ui
+        .sidebar_state
+        .currents_order
+        .clone()
+        .or_else(|| ui.persist.session.currents_order.clone());
+    let canonical_order: Vec<String> =
+        crate::ui::lanes_layers::merge_repo_order(saved_order.as_deref(), &repo_paths);
     ui.sidebar_state.currents_order = Some(canonical_order.clone());
     ui.persist.note_repo_order(canonical_order);
     if is_initial_load && let Some(addr) = daemon_active_lane {

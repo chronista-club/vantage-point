@@ -298,7 +298,10 @@ pub(crate) fn dispatch_window_event(
             lane,
             session,
             data,
-        } => on_terminal::terminal_write(ui, lane, session, data),
+        } => {
+            on_lanes::note_lane_heat(ui, &lane, crate::ui::lanes_layers::HeatKind::ConsoleInput);
+            on_terminal::terminal_write(ui, lane, session, data);
+        }
         AppEvent::TerminalResize {
             lane,
             session,
@@ -332,16 +335,19 @@ pub(crate) fn dispatch_window_event(
             session: chat_session,
             images,
             request_id,
-        } => on_conversation::conversation_submit(
-            ui,
-            boot,
-            &async_action_proxy,
-            lane,
-            prompt,
-            chat_session,
-            images,
-            request_id,
-        ),
+        } => {
+            on_lanes::note_lane_heat(ui, &lane, crate::ui::lanes_layers::HeatKind::ChatSubmit);
+            on_conversation::conversation_submit(
+                ui,
+                boot,
+                &async_action_proxy,
+                lane,
+                prompt,
+                chat_session,
+                images,
+                request_id,
+            );
+        }
         AppEvent::ConversationRespond {
             lane,
             request_id,

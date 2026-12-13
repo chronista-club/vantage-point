@@ -1,7 +1,7 @@
 //! vp-app の session UI state の永続化（instance ごとに `session.json` / `session.<N>.json`）。
 //! 共有 1 file だと複数 process が互いの値を上書きするので、instance ごとに file を分ける。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use std::path::PathBuf;
 
@@ -151,6 +151,24 @@ impl WindowGeometry {
     }
 }
 
+/// 1 Repo ぶんの熱量（data）。`heat_score` は `last_heat_ms` 時点の値で、読むときに
+/// 半減期 4 時間で減衰させる（[`crate::ui::lanes_layers::decayed_heat`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct RepoWarmthEntry {
+    #[serde(default)]
+    pub heat_score: f64,
+    #[serde(default)]
+    pub last_heat_ms: u64,
+}
+
+impl RepoWarmthEntry {
+    /// `now_ms` 時点の熱量。
+    #[must_use]
+    pub fn warmth_at(&self, now_ms: u64) -> f64 {
+        crate::ui::lanes_layers::decayed_heat(self.heat_score, self.last_heat_ms, now_ms)
+    }
+}
+
 /// ⚠️ 撤去した旧 field を持つ file も読めるよう `deny_unknown_fields` は付けない（読めないと file ごと `.corrupt-*` に退避される）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionState {
@@ -170,6 +188,10 @@ pub struct SessionState {
     /// 旧版は知らない key を無視して読む（`deny_unknown_fields` を付けないので互換）。
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub lane_pane_layouts: HashMap<String, creo_ui_gpui::PaneLayout>,
+    /// repo path ごとの熱量（Lanes の `PROCESSINGS` で、ピン無しの稼働 Repo を並べる元）。
+    /// 旧版は知らない key を無視して読むので互換。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub repo_warmth: BTreeMap<String, RepoWarmthEntry>,
     #[serde(default = "default_open")]
     pub open: bool,
 
@@ -187,6 +209,7 @@ impl Default for SessionState {
             shell_layout: None,
             pane_stow: HashMap::new(),
             lane_pane_layouts: HashMap::new(),
+            repo_warmth: BTreeMap::new(),
             open: true,
             instance_index: 0,
         }
@@ -194,6 +217,32 @@ impl Default for SessionState {
 }
 
 impl SessionState {
+    /// Repo に熱を加える。窓でまとめる種類で、前回から [`WARMTH_COALESCE_MS`] 以内なら何もしない。
+    /// 変わったら `true`（呼び手が保存する）。
+    ///
+    /// [`WARMTH_COALESCE_MS`]: crate::ui::lanes_layers::WARMTH_COALESCE_MS
+    pub fn note_repo_heat(
+        &mut self,
+        repo_path: &str,
+        kind: crate::ui::lanes_layers::HeatKind,
+        now_ms: u64,
+    ) -> bool {
+        if repo_path.is_empty() {
+            return false;
+        }
+        let entry = self.repo_warmth.entry(repo_path.to_string()).or_default();
+        if kind.coalesces()
+            && entry.last_heat_ms > 0
+            && now_ms.saturating_sub(entry.last_heat_ms)
+                < crate::ui::lanes_layers::WARMTH_COALESCE_MS
+        {
+            return false;
+        }
+        entry.heat_score = entry.warmth_at(now_ms) + kind.weight();
+        entry.last_heat_ms = now_ms;
+        true
+    }
+
     pub fn path(instance_index: usize) -> Option<PathBuf> {
         Some(vp_paths::vp_state_dir().join(session_file_name(instance_index)))
     }
@@ -415,6 +464,39 @@ impl SessionState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn note_repo_heat_adds_weight_decays_and_coalesces_console_input() {
+        use crate::ui::lanes_layers::{HeatKind, WARMTH_COALESCE_MS, WARMTH_HALF_LIFE_MS};
+        let mut s = SessionState::default();
+        assert!(!s.note_repo_heat("", HeatKind::Resume, 1));
+        assert!(s.note_repo_heat("/a", HeatKind::ChatSubmit, 1_000));
+        assert!((s.repo_warmth["/a"].warmth_at(1_000) - 1.0).abs() < 1e-9);
+        // 半減期後に再加熱: 0.5 + 1.0
+        let later = 1_000 + WARMTH_HALF_LIFE_MS;
+        assert!(s.note_repo_heat("/a", HeatKind::Resume, later));
+        assert!((s.repo_warmth["/a"].warmth_at(later) - 1.5).abs() < 1e-9);
+        // コンソール入力は窓の中ではまとめる
+        assert!(!s.note_repo_heat("/a", HeatKind::ConsoleInput, later + 10));
+        assert!(s.note_repo_heat("/a", HeatKind::ConsoleInput, later + WARMTH_COALESCE_MS));
+    }
+
+    #[test]
+    fn repo_warmth_round_trips_and_old_files_without_it_still_load() {
+        let mut s = SessionState::default();
+        s.note_repo_heat("/a", crate::ui::lanes_layers::HeatKind::Resume, 42);
+        let json = serde_json::to_string(&s).expect("ser");
+        let parsed: SessionState = serde_json::from_str(&json).expect("de");
+        assert_eq!(parsed.repo_warmth, s.repo_warmth);
+        let old: SessionState = serde_json::from_str(r#"{"open":true}"#).expect("old");
+        assert!(old.repo_warmth.is_empty());
+        // 空なら書き出さない
+        assert!(
+            !serde_json::to_string(&SessionState::default())
+                .expect("ser")
+                .contains("repo_warmth")
+        );
+    }
 
     #[test]
     fn default_is_empty_and_open() {

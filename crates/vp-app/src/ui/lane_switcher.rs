@@ -20,6 +20,7 @@ use gpui::{
 use super::devices_panel::{
     PIN_SLOT_COUNT, PinLaneTarget, PinSettings, pin_number_of_target, restore_pin_settings,
 };
+use super::lanes_layers::display_repo_name;
 use super::lanes_panel::{
     is_lane_needs_you, is_lane_working, is_sub_lane, lane_branch_trimmed, lane_now_text,
     ordered_repos,
@@ -44,7 +45,10 @@ pub enum SwitcherCandidateAction {
 pub struct SwitcherCandidate {
     pub action: SwitcherCandidateAction,
     pub title: String,
+    /// 表示用の Repo 名（[`display_repo_name`]）。
     pub repo_name: String,
+    /// 元の slug（`RepoPaneState.name`）。絞り込みは表示名と slug の両方に当てる。
+    pub repo_slug: String,
     pub repo_path: String,
     pub lane_name: Option<String>,
     pub address: Option<String>,
@@ -111,11 +115,12 @@ pub fn collect_switcher_candidates(
             for lane in ordered_lanes {
                 let addr = lane.address.key();
                 let repo_trimmed = repo.name.trim();
-                let repo_display = if repo_trimmed.is_empty() {
+                let repo_slug = if repo_trimmed.is_empty() {
                     lane.address.repo.trim().to_string()
                 } else {
                     repo_trimmed.to_string()
                 };
+                let repo_display = display_repo_name(&repo_slug);
                 let lane_trimmed = lane.address.name.trim();
                 let lane_display = if lane_trimmed.is_empty() {
                     vp_paths::ROOT_LANE_NAME.to_string()
@@ -136,6 +141,7 @@ pub fn collect_switcher_candidates(
                     }),
                     title: lane_display.clone(),
                     repo_name: repo_display,
+                    repo_slug,
                     repo_path: repo.path.clone(),
                     lane_name: Some(lane_display),
                     address: Some(addr),
@@ -159,8 +165,9 @@ pub fn collect_switcher_candidates(
                 action: SwitcherCandidateAction::StartOrExpandRepo {
                     repo_path: repo.path.clone(),
                 },
-                title: format!("▶ {}", repo.name),
-                repo_name: repo.name.clone(),
+                title: format!("▶ {}", display_repo_name(&repo.name)),
+                repo_name: display_repo_name(&repo.name),
+                repo_slug: repo.name.trim().to_string(),
                 repo_path: repo.path.clone(),
                 lane_name: None,
                 address: None,
@@ -273,12 +280,13 @@ fn score_candidate_token(cand: &SwitcherCandidate, token_lower: &str) -> Option<
     };
 
     consider(&cand.repo_name, 6);
+    consider(&cand.repo_slug, 6);
     if let Some(lane) = cand.lane_name.as_deref() {
         consider(lane, 6);
-        let repo_lane_compact = format!("{}/{}", cand.repo_name, lane);
-        consider(&repo_lane_compact, 5);
-        let repo_lane_spaced = format!("{} / {}", cand.repo_name, lane);
-        consider(&repo_lane_spaced, 5);
+        for repo in [&cand.repo_name, &cand.repo_slug] {
+            consider(&format!("{repo}/{lane}"), 5);
+            consider(&format!("{repo} / {lane}"), 5);
+        }
     } else {
         consider(&cand.title, 5);
     }
@@ -991,16 +999,20 @@ mod tests {
                 "lead",
                 "lead",
                 "gpui-switcher",
-                "▶ stopped-lab",
-                "▶ booting-app",
+                "▶ Stopped Lab",
+                "▶ Booting App",
             ]
         );
+        // 表示は決定論の表示名、slug は元のまま
+        assert_eq!(cands[0].repo_name, "Creo Ui");
+        assert_eq!(cands[1].repo_name, "Vantage Point");
+        assert_eq!(cands[3].repo_name, "Stopped Lab");
         assert_eq!(cands[0].lane_name.as_deref(), Some("lead"));
-        assert_eq!(cands[0].repo_name, "creo-ui");
+        assert_eq!(cands[0].repo_slug, "creo-ui");
         assert_eq!(cands[1].lane_name.as_deref(), Some("lead"));
-        assert_eq!(cands[1].repo_name, "vantage-point");
+        assert_eq!(cands[1].repo_slug, "vantage-point");
         assert_eq!(cands[2].lane_name.as_deref(), Some("gpui-switcher"));
-        assert_eq!(cands[2].repo_name, "vantage-point");
+        assert_eq!(cands[2].repo_slug, "vantage-point");
         assert_eq!(cands[3].lane_name, None);
         assert_eq!(cands[4].lane_name, None);
 
@@ -1050,12 +1062,12 @@ mod tests {
         let by_hash1 = filter_switcher_candidates(all.clone(), "#1");
         assert_eq!(by_hash1.len(), 1);
         assert_eq!(by_hash1[0].lane_name.as_deref(), Some("lead"));
-        assert_eq!(by_hash1[0].repo_name, "vantage-point");
+        assert_eq!(by_hash1[0].repo_slug, "vantage-point");
 
         let by_hash = filter_switcher_candidates(all.clone(), "#2");
         assert_eq!(by_hash.len(), 1);
         assert_eq!(by_hash[0].lane_name.as_deref(), Some("gpui-switcher"));
-        assert_eq!(by_hash[0].repo_name, "vantage-point");
+        assert_eq!(by_hash[0].repo_slug, "vantage-point");
 
         let by_digit = filter_switcher_candidates(all.clone(), "2");
         assert_eq!(by_digit[0].lane_name.as_deref(), Some("gpui-switcher"));
@@ -1087,11 +1099,19 @@ mod tests {
         // Repo search ("vantage") hits all lanes in vantage-point
         let by_repo = filter_switcher_candidates(all.clone(), "vantage");
         assert_eq!(by_repo.len(), 2);
-        assert!(by_repo.iter().all(|c| c.repo_name == "vantage-point"));
+        assert!(by_repo.iter().all(|c| c.repo_slug == "vantage-point"));
+
+        // slug そのもの（"vantage-point"）でも、表示名（"Vantage Point" = AND の 2 語）でも当たる
+        let by_slug = filter_switcher_candidates(all.clone(), "vantage-point");
+        assert_eq!(by_slug.len(), 2);
+        let by_display = filter_switcher_candidates(all.clone(), "Vantage Point");
+        assert_eq!(by_display.len(), 2);
+        let by_slug_lane = filter_switcher_candidates(all.clone(), "vantage-point/gpui");
+        assert_eq!(by_slug_lane.len(), 1);
 
         // Subsequence match ("vp" matches "vantage-point")
         let fuzzy = filter_switcher_candidates(all.clone(), "vp");
-        assert!(fuzzy.iter().any(|c| c.repo_name == "vantage-point"));
+        assert!(fuzzy.iter().any(|c| c.repo_slug == "vantage-point"));
 
         // Branch match
         let by_branch = filter_switcher_candidates(all.clone(), "switcher-hud");
@@ -1104,13 +1124,13 @@ mod tests {
         // Now summary match (case-insensitive)
         let by_now = filter_switcher_candidates(all.clone(), "COLOR TOKEN");
         assert_eq!(by_now.len(), 1);
-        assert_eq!(by_now[0].repo_name, "creo-ui");
+        assert_eq!(by_now[0].repo_slug, "creo-ui");
 
         // Stopped repo match
         let stopped = filter_switcher_candidates(all.clone(), "stopped");
         assert_eq!(stopped.len(), 1);
         assert!(stopped[0].is_stopped_repo);
-        assert_eq!(stopped[0].repo_name, "stopped-lab");
+        assert_eq!(stopped[0].repo_slug, "stopped-lab");
 
         // Multi-token AND queries: "repo lane", "lane repo", "repo / lane", and "repo/lane"
         let multi = filter_switcher_candidates(all.clone(), "vantage sw");
