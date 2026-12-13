@@ -136,6 +136,8 @@ lane の作成は `vp lane new <name>` を使う。branch 命名・base 解決�
 `vp lane new` と raw-git で作った worktree は **engine を持たない軽量 worktree** になる。daemon は起動時にも稼働中にも
 engine を起こさない（engine を起こすのは GUI の `+` / `vp flow handoff` / MCP など、daemon が自分で作った lane だけ）。
 軽量 worktree も lane の一覧と `vp lane cleanup` / `vp tidy` の対象になる（[design 96](docs/design/96-repo-tidy.md) §4）。
+例外: 2026-12-13 より前に旧 lane watcher が engine 付きで拾った worktree は agent の記録を持つので、
+`vp lane rm` / cleanup で記録が消えるまで、repo 起動時に記録された agent で起き直す。
 
 ### raw-git fallback（`vp` CLI が使えない agent 向け）
 

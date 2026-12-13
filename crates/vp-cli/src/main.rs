@@ -193,9 +193,9 @@ enum LaneCommands {
         /// sub-files.kdl の base-ref → origin/HEAD → main
         #[arg(long)]
         base: Option<String>,
-        /// lane の claude model alias（例: 'opus' / 'sonnet' / 'haiku'）。次回 spawn 時に
-        /// `--model` として読まれる。省略時は config の default-lane-model、それも
-        /// 未設定なら無記録 = engine 側の user 既定に委ねる（doc 54 §8-11）
+        /// lane の claude model alias（例: 'opus' / 'sonnet' / 'haiku'）を記録する。
+        /// ⚠ `vp lane new` / `fork` の worktree は engine を起こさない（design 96 §4）ので、今は読む側が無い。
+        /// engine 付きの lane は GUI / `vp flow handoff` で作り、model はそちらで指定する
         #[arg(long)]
         model: Option<String>,
     },
@@ -215,9 +215,9 @@ enum LaneCommands {
         /// sub-files.kdl の base-ref → origin/HEAD → main
         #[arg(long)]
         base: Option<String>,
-        /// lane の claude model alias（例: 'opus' / 'sonnet' / 'haiku'）。次回 spawn 時に
-        /// `--model` として読まれる。省略時は config の default-lane-model、それも
-        /// 未設定なら無記録 = engine 側の user 既定に委ねる（doc 54 §8-11）
+        /// lane の claude model alias（例: 'opus' / 'sonnet' / 'haiku'）を記録する。
+        /// ⚠ `vp lane new` / `fork` の worktree は engine を起こさない（design 96 §4）ので、今は読む側が無い。
+        /// engine 付きの lane は GUI / `vp flow handoff` で作り、model はそちらで指定する
         #[arg(long)]
         model: Option<String>,
     },

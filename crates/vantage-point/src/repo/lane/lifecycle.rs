@@ -499,7 +499,7 @@ pub(crate) async fn create_sub_orchestrated(
     // ⚠️ 実 insert 確定後に記録する（失敗した create が既存 lane の永続 agent を上書きしないため）。
     if let Err(e) = crate::lane::agent_store::record(&repo_id, &req.name, &agent) {
         tracing::warn!(
-            "lane agent の永続に失敗（再起動後は default に fallback）: addr={addr} agent={agent}: {e}"
+            "lane agent の永続に失敗（記録が無いので repo 再起動後はこの lane の engine を起こさない）: addr={addr} agent={agent}: {e}"
         );
     }
 

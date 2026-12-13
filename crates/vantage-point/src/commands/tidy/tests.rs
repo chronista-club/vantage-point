@@ -540,3 +540,67 @@ fn text_does_not_repeat_plugin_findings_vp_already_shows() {
         "JSON には plugin の指摘を全部残す"
     );
 }
+
+// 実物の cmd_sweep は `--no-fetch` が無いと fetch --prune してから候補を計算し直す。確認に使った候補と
+// 実行で消す候補がずれないよう、実行も同じ ref（`--no-fetch`）で呼ぶ。
+#[cfg(unix)]
+#[test]
+fn sweep_apply_uses_the_same_refs_it_guarded() {
+    let _state = crate::test_env::state_dir();
+    let f = fixture();
+    // fetch した時だけ、稼働中 lane の worktree が新たに候補になり、実際に消される偽の sweep。
+    script(
+        &f.sweep,
+        &format!(
+            r#"echo "$@" >> '{log}'
+case "$*" in
+  *--no-fetch*) echo '{{"trunk":"main","applied":false,"candidates":[{{"branch":"wip/old","reason":"merged","worktree":""}}],"skipped":[]}}' ;;
+  *) rm -rf '{wt}'; echo '{{"trunk":"main","applied":true,"candidates":[{{"branch":"wip/merged","reason":"remote-gone","worktree":"{wt}"}}],"skipped":[]}}' ;;
+esac"#,
+            log = f.sweep_log.display(),
+            wt = f.merged.display()
+        ),
+    );
+    let origin = |_: &Path| vp_paths::ROOT_LANE_NAME.to_string();
+    let mut ledger = NullLedger;
+    let mut env = env_for(
+        &f,
+        true,
+        Liveness::Known(vec!["merged".to_string()]),
+        &origin,
+        &mut ledger,
+    );
+    run(&target(&f), &mut env);
+
+    assert!(
+        f.merged.exists(),
+        "fetch で増えた候補が guard を素通りして稼働中 lane を消さない"
+    );
+    let log = std::fs::read_to_string(&f.sweep_log).unwrap();
+    assert!(
+        log.lines().all(|l| l.contains("--no-fetch")),
+        "sweep はすべて --no-fetch で呼ぶ: {log}"
+    );
+    assert!(log.contains("--apply"), "安全な候補なら実行はする: {log}");
+}
+
+#[test]
+fn sweep_guard_holds_when_candidate_is_the_lead_checkout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let plan = SweepReport {
+        trunk: "main".into(),
+        applied: false,
+        candidates: vec![external::SweepItem {
+            branch: "wip/x".into(),
+            reason: "merged".into(),
+            worktree: root.to_string_lossy().into_owned(),
+        }],
+        skipped: vec![],
+    };
+    assert_eq!(
+        sweep_hits_running_lane(root, &plan, &[]),
+        Some("wip/x".to_string()),
+        "lead checkout の branch は sweep に切り替えさせない（lead session だけが動かす）"
+    );
+}

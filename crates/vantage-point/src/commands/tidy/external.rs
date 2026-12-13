@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) const REPO_HYGIENE: &str = "repo-hygiene";
 pub(crate) const GIT_SWEEP: &str = "git-sweep";
 
-const LEAKY_GIT_ENV: &[&str] = &[
+pub(crate) const LEAKY_GIT_ENV: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",

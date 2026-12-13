@@ -68,8 +68,11 @@ repo ごとの順番と、`--apply` で行う回収:
 
 1. 孤児 worktree（`git worktree list --porcelain` の `prunable`）を数える — lane の回収が内部で prune するので最初に
 2. `.vp/lanes/` — `vp lane cleanup --force` と同じ判定・回収（`lane::commands::cleanup_subs_run`）
-3. `git sweep` — `--no-fetch --days N --json` で候補を読み、`--apply` なら `--apply --days N --json`。
-   sweep は dirty と自分の cwd しか避けないので、候補の worktree が稼働中 lane なら VP が実行を保留する
+3. `git sweep` — `--no-fetch --days N --json` で候補を読み、`--apply` なら `--no-fetch --apply --days N --json`。
+   sweep は dirty と自分の cwd しか避けないので、候補の worktree が稼働中 lane か lead checkout（main worktree）なら
+   VP が実行を保留する。実行も `--no-fetch` にするのは、fetch させると cmd_sweep が候補を計算し直し、
+   guard を通っていない worktree（fetch で remote-gone になった稼働中 lane 等）まで消しうるため。
+   remote の状態を反映したい時は、先に手で `git fetch --prune` する
 4. `.vp/` の規約外を退避
 5. `git worktree prune`
 6. `repo-hygiene <root> --json`（読むだけ。回収の後に回して、残ったものを描く）
@@ -86,7 +89,7 @@ daemon に繋がらない時は lane の回収と sweep の実行を保留する
 | 呼ぶもの | 形（plugin-chronista-style v0.38.0 の実物） |
 |---|---|
 | `repo-hygiene <dir> --json` | `{repo, root, elapsed_ms, agent_docs, summary: {total, by_category}, findings: [{category, code, path, detail}]}` |
-| `git-sweep [--no-fetch] [--apply] --days N --json` | `{trunk, applied, candidates: [{branch, reason, worktree}], skipped: [...]}` |
+| `git-sweep --no-fetch [--apply] --days N --json` | `{trunk, applied, candidates: [{branch, reason, worktree}], skipped: [...]}` |
 
 `git-sweep` は `branch-step.enabled` の無い repo では非ゼロで終わる（`branch-step を導入していません`）。これは失敗ではなく skip として描く。
 子プロセスには `GIT_DIR` 等を渡さない。
@@ -96,4 +99,10 @@ daemon に繋がらない時は lane の回収と sweep の実行を保留する
 - `host::farewell::survey_repo` は既定 branch を `origin/HEAD` から引く。VP 本体では `main` になるので、nightly に merge 済みで
   main に未リリースの lane は「未 merge」と判定される（このタスク以前からの挙動）。
 - 軽量 worktree に後から engine を付ける GUI の口は無い。engine 付きで作業するなら最初から `+` / `vp flow handoff` で作る。
-- `vp tidy` の dry-run も `vp lane cleanup` と同じく見送りの帳簿に観測を書く（滞留の回数が増える）。
+- `vp tidy` の dry-run も `vp lane cleanup` と同じく見送りの帳簿に観測を書き、lane の安定 id の state file を作る
+  （滞留の回数が増える）。「読むだけ」は repo の中身と worktree を変えないという意味。
+- 2026-12-13 より前に旧 lane watcher が engine 付きで拾った worktree は agent の記録を持つので、記録が消えるまで
+  repo 起動時に起き直す。
+- agent の記録は daemon が repo の登録名で書き、CLI の `vp lane rm` / cleanup は dir 名で消す。登録名と dir 名が違う
+  repo では、daemon の `lane_delete` を通らない削除だと記録が残り、同じ slug の worktree を後で置くと起き直しうる
+  （このタスク以前からの key の食い違い）。

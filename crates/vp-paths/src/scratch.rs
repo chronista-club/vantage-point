@@ -363,9 +363,30 @@ mod tests {
         let applied = gc_scratch(root, 7 * DAY, later, true);
         assert_eq!(applied.files, 1, "link 自体を 1 件として数える");
         assert!(link.symlink_metadata().is_err(), "link は消える");
+        assert!(outside.path().join("precious.txt").exists(), "先は残る");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gc_of_legacy_unit_does_not_follow_symlinks_inside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        write_aged(&outside.path().join("precious.txt"), "keep", now);
+        let unit = tmp
+            .path()
+            .join("r")
+            .join(LEGACY_VP_DIR)
+            .join("20261201-000000");
+        fs::create_dir_all(&unit).unwrap();
+        std::os::unix::fs::symlink(outside.path(), unit.join("link")).unwrap();
+        set_mtime(&unit, now - 30 * DAY);
+
+        gc_scratch(tmp.path(), 7 * DAY, now, true);
+        assert!(!unit.exists(), "期限切れの単位は消える");
         assert!(
             outside.path().join("precious.txt").exists(),
-            "先は残る（remove_dir_all で辿らない）"
+            "単位の中の symlink の先は消さない（remove_dir_all は link を辿らない）"
         );
     }
 

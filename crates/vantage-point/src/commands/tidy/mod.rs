@@ -19,7 +19,7 @@ use external::{External, HygieneReport, SweepReport};
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct TidyArgs {
-    /// 対象の登録 repo 名（省略時は登録 repo すべて + 未登録の cwd repo）
+    /// 対象の repo 名（登録名、または未登録の cwd repo の dir 名。省略時は登録 repo すべて + 未登録の cwd repo）
     #[arg(long)]
     pub repo: Option<String>,
     /// 回収を実行する（省略時は読むだけの dry-run）
@@ -375,21 +375,25 @@ fn tidy_sweep(root: &Path, env: &TidyEnv<'_>, liveness: &Liveness) -> External<S
     if let Some(hit) = sweep_hits_running_lane(root, plan, running) {
         return External::Skipped {
             reason: format!(
-                "sweep の候補 {hit} は稼働中の lane の worktree — 実行を保留（lane を止めてから再実行）"
+                "sweep の候補 {hit} は稼働中の lane か lead checkout の worktree — 実行を保留（手で `git sweep` するか、lane を止めてから再実行）"
             ),
         };
     }
     if plan.candidates.is_empty() {
         return dry;
     }
+    // 実行も `--no-fetch`。fetch させると cmd_sweep が候補を計算し直し、上の guard を通っていない
+    // worktree（fetch で remote-gone / merge 済みになった稼働中 lane）まで消しうる。
     external::interpret_sweep(external::run_tool(
         bin,
-        &["--apply", "--days", &days, "--json"],
+        &["--no-fetch", "--apply", "--days", &days, "--json"],
         root,
     ))
 }
 
 /// sweep は dirty と自分の cwd しか避けないので、稼働中の engine が居る worktree を VP が守る。
+/// lead checkout（main worktree）が候補なら、稼働の有無に関わらず止める — sweep はそこで
+/// `git checkout <trunk>` をするが、lead checkout の branch を動かすのは lead session だけ。
 pub(crate) fn sweep_hits_running_lane(
     root: &Path,
     plan: &SweepReport,
@@ -401,21 +405,17 @@ pub(crate) fn sweep_hits_running_lane(
             return None;
         }
         let wt = Path::new(&c.worktree);
-        running
-            .iter()
-            .any(|name| same_path(wt, &lanes_dir.join(name)))
-            .then(|| c.branch.clone())
+        (same_path(wt, root)
+            || running
+                .iter()
+                .any(|name| same_path(wt, &lanes_dir.join(name))))
+        .then(|| c.branch.clone())
     })
 }
 
 fn git_out(root: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = std::process::Command::new("git");
-    for k in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-    ] {
+    for k in external::LEAKY_GIT_ENV {
         cmd.env_remove(k);
     }
     let out = cmd
