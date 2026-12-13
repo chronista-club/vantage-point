@@ -237,3 +237,6 @@ module VP
     File.executable?(path) or die("not found: #{path} — #{hint}")
   end
 end
+
+# 公証認証の解決（release:mac の公証）。副作用を注入できる単体テスト対象なので別ファイル。
+require_relative "notary_auth"
