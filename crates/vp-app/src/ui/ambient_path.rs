@@ -1,9 +1,11 @@
 //! アンビエントパスの描画（`gpui::canvas` + `gpui::PathBuilder::stroke`）。
 //!
 //! - 構造は、地トーンの細いガイド線（[`paint_guide_line`]）や面の差で静かに見せる
-//! - 稼働中（`Active`）だけ、1 本の淡い光がパスの始点から終点へゆっくり 1 回通り抜け、
-//!   心地よい休止を挟んでまた通る（シングルスイープ。[`sweep_progress`] / [`paint_single_sweep`]）
-//! - 待機中・reduced motion では完全に静止し、`request_animation_frame` もしない
+//! - 稼働中（`Active`）と応答待ち（`NeedsYou`）だけ、1 本の淡い光がパスの始点から終点へ 1 回通り抜け、
+//!   心地よい休止を挟んでまた通る（シングルスイープ。[`rhythm_sweep_progress`] / [`paint_single_sweep`]）
+//! - `vp-rhythm`: 間合いは拍（`bpm` × 拍数）、進み方は重力（[`gravity_progress`]）、流れる向きは
+//!   既定の右（`+X`）・下（`+Y`）に揃える（[`AmbientPolyline::oriented`]）
+//! - 待機中・選択中・reduced motion では完全に静止し、`request_animation_frame` もしない
 //!   （GPUI ではフレーム要求が root view 全体の再描画になるため、動き = 稼働の合図に絞る）
 
 use std::f32::consts::PI;
@@ -22,17 +24,109 @@ static AMBIENT_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 /// （部品ごとのタイマーでリセットされないようにする）
 ///
 /// f64 で返す。f32 だと起動から数日で 1 コマ（16ms）より粗い刻みになり、スイープがカクつく
-/// （1 週間で約 62ms 刻み）。周期の計算（[`sweep_progress`]）も f64 で行う。
+/// （1 週間で約 62ms 刻み）。周期の計算（[`rhythm_sweep_progress`]）も f64 で行う。
 #[inline]
 pub(crate) fn ambient_elapsed_secs() -> f64 {
     AMBIENT_EPOCH.elapsed().as_secs_f64()
 }
 
-/// `EditorMetrics`（Live Editor の `vp-ambient` ノード）から取るチューニング値。
+/// 横の流れの向き（`vp-rhythm`）。既定は右（`+X`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum HorizontalFlow {
+    /// 左から右へ（`+X`）。
+    #[default]
+    Right,
+    /// 右から左へ（`-X`）。
+    Left,
+}
+
+impl HorizontalFlow {
+    /// Live Editor の select 値（`"right"` / `"left"`）から。未知の文字列は既定（`Right`）。
+    #[must_use]
+    pub(crate) fn from_knob(value: &str) -> Self {
+        match value {
+            "left" => Self::Left,
+            _ => Self::Right,
+        }
+    }
+
+    /// 軸の符号（`Right = +1`, `Left = -1`）。
+    #[inline]
+    #[must_use]
+    pub(crate) fn sign(self) -> f32 {
+        match self {
+            Self::Right => 1.0,
+            Self::Left => -1.0,
+        }
+    }
+}
+
+/// 縦の流れの向き（`vp-rhythm`）。既定は下（`+Y`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum VerticalFlow {
+    /// 上から下へ（`+Y`）。
+    #[default]
+    Down,
+    /// 下から上へ（`-Y`）。
+    Up,
+}
+
+impl VerticalFlow {
+    /// Live Editor の select 値（`"down"` / `"up"`）から。未知の文字列は既定（`Down`）。
+    #[must_use]
+    pub(crate) fn from_knob(value: &str) -> Self {
+        match value {
+            "up" => Self::Up,
+            _ => Self::Down,
+        }
+    }
+
+    /// 軸の符号（`Down = +1`, `Up = -1`）。
+    #[inline]
+    #[must_use]
+    pub(crate) fn sign(self) -> f32 {
+        match self {
+            Self::Down => 1.0,
+            Self::Up => -1.0,
+        }
+    }
+}
+
+/// `needs_you` の面・枝に自動で掛ける重力（`+1.0` = 引力で目的地へ加速し、視線を誘導する）。
+pub(crate) const NEEDS_YOU_PULL_GRAVITY: f32 = 1.0;
+
+/// 重力の既定（`-1.0` = Subdued Settle。初速が速く、終端へ静かに落ち着く）。
+const SETTLE_GRAVITY: f32 = -1.0;
+
+/// 重力を `[-1.0, 1.0]` に収める（非有限は既定の Settle）。
+#[inline]
+fn safe_gravity(gravity: f32) -> f32 {
+    if gravity.is_finite() {
+        gravity.clamp(-1.0, 1.0)
+    } else {
+        SETTLE_GRAVITY
+    }
+}
+
+/// `EditorMetrics`（Live Editor の `vp-rhythm` ノード）から取るチューニング値。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct AmbientTuning {
-    /// スイープの速さの倍率（通過も休止もこの倍率で縮む）。
-    pub(crate) speed_mult: f32,
+    /// 基軸テンポ（BPM）。スイープ・枝のずらし・席替えはすべてこの拍で数える。
+    pub(crate) bpm: f32,
+    /// 横帯（Composer 上縁 / `CURRENT` 上縁）の通過の拍数。
+    pub(crate) band_sweep_beats: f32,
+    /// 横帯の休止の拍数。
+    pub(crate) band_rest_beats: f32,
+    /// ツリーの枝の通過の拍数。
+    pub(crate) branch_sweep_beats: f32,
+    /// ツリーの枝の休止の拍数。
+    pub(crate) branch_rest_beats: f32,
+    /// 進み方の重力（`-1.0` = Settle の減速 … `0.0` = 等速 … `+1.0` = 引力の加速）。
+    pub(crate) gravity: f32,
+    /// 横の流れの向き。
+    pub(crate) dir_x: HorizontalFlow,
+    /// 縦の流れの向き。
+    pub(crate) dir_y: VerticalFlow,
     /// スイープの光の濃さ。
     pub(crate) sweep_opacity: f32,
     /// ガイド線の濃さ。
@@ -42,17 +136,12 @@ pub(crate) struct AmbientTuning {
 
 impl Default for AmbientTuning {
     fn default() -> Self {
-        Self {
-            speed_mult: super::editor_host::DEFAULT_AMBIENT_SWEEP_SPEED,
-            sweep_opacity: super::editor_host::DEFAULT_AMBIENT_SWEEP_OPACITY,
-            guide_opacity: super::editor_host::DEFAULT_AMBIENT_GUIDE_OPACITY,
-            reduced_motion: false,
-        }
+        Self::from_metrics(&super::editor_host::EditorMetrics::default(), false)
     }
 }
 
 impl AmbientTuning {
-    /// Live Editor の `vp-ambient` ノブ（[`EditorMetrics`]）と reduced motion 設定から組み立てる。
+    /// Live Editor の `vp-rhythm` ノブ（[`EditorMetrics`]）と reduced motion 設定から組み立てる。
     ///
     /// [`EditorMetrics`]: super::editor_host::EditorMetrics
     #[must_use]
@@ -61,11 +150,70 @@ impl AmbientTuning {
         reduced_motion: bool,
     ) -> Self {
         Self {
-            speed_mult: metrics.ambient_sweep_speed,
+            bpm: metrics.rhythm_bpm,
+            band_sweep_beats: metrics.rhythm_band_sweep_beats,
+            band_rest_beats: metrics.rhythm_band_rest_beats,
+            branch_sweep_beats: metrics.rhythm_branch_sweep_beats,
+            branch_rest_beats: metrics.rhythm_branch_rest_beats,
+            gravity: metrics.rhythm_gravity,
+            dir_x: metrics.rhythm_dir_x,
+            dir_y: metrics.rhythm_dir_y,
             sweep_opacity: metrics.ambient_sweep_opacity,
             guide_opacity: metrics.ambient_guide_opacity,
             reduced_motion,
         }
+    }
+
+    /// 1 拍の秒数（`60 / bpm`）。`bpm` は `RHYTHM_BPM_MIN..=RHYTHM_BPM_MAX` に収め、非有限なら既定。
+    #[must_use]
+    pub(crate) fn beat_secs(&self) -> f32 {
+        60.0 / safe_bpm(self.bpm)
+    }
+
+    /// 横帯の間合い（拍数 × 1 拍）。
+    #[must_use]
+    pub(crate) fn band_timing(&self) -> SweepTiming {
+        self.timing(self.band_sweep_beats, self.band_rest_beats)
+    }
+
+    /// ツリーの枝の間合い（拍数 × 1 拍）。
+    #[must_use]
+    pub(crate) fn branch_timing(&self) -> SweepTiming {
+        self.timing(self.branch_sweep_beats, self.branch_rest_beats)
+    }
+
+    fn timing(&self, sweep_beats: f32, rest_beats: f32) -> SweepTiming {
+        let beat = self.beat_secs();
+        let sweep = if sweep_beats.is_finite() {
+            sweep_beats.max(MIN_SWEEP_BEATS)
+        } else {
+            MIN_SWEEP_BEATS
+        };
+        let rest = if rest_beats.is_finite() {
+            rest_beats.max(0.0)
+        } else {
+            0.0
+        };
+        SweepTiming {
+            sweep_secs: sweep * beat,
+            rest_secs: rest * beat,
+        }
+    }
+}
+
+/// 通過の拍数の下限（ノブの最小値と同じ半拍）。
+const MIN_SWEEP_BEATS: f32 = 0.5;
+
+/// `bpm` を安全な範囲に収める（非有限・0 以下は既定の [`RHYTHM_BPM`]）。
+#[must_use]
+pub(crate) fn safe_bpm(bpm: f32) -> f32 {
+    if bpm.is_finite() && bpm > 0.0 {
+        bpm.clamp(
+            super::editor_host::RHYTHM_BPM_MIN as f32,
+            super::editor_host::RHYTHM_BPM_MAX as f32,
+        )
+    } else {
+        RHYTHM_BPM as f32
     }
 }
 
@@ -78,17 +226,31 @@ pub(crate) enum AmbientFlowActivity {
     Focused,
     /// 稼働中の agent / 応答中・思考中・tool 実行中。シングルスイープが通る。
     Active,
+    /// 応答待ち・未読 wire（`needs_you`）。スイープが引力（[`NEEDS_YOU_PULL_GRAVITY`]）で
+    /// 目的地へ加速し、視線を誘導する。
+    NeedsYou,
 }
 
 impl AmbientFlowActivity {
-    /// スイープを動かすか（= 次のフレームを要求するか）。`Active` かつ reduced motion でないときだけ。
+    /// スイープを動かすか（= 次のフレームを要求するか）。`Active` / `NeedsYou` かつ reduced motion
+    /// でないときだけ（`Calm` / `Focused` は 0 RAF）。
     #[inline]
     pub(crate) fn animates(self, tuning: AmbientTuning) -> bool {
-        self == Self::Active && !tuning.reduced_motion
+        matches!(self, Self::Active | Self::NeedsYou) && !tuning.reduced_motion
+    }
+
+    /// この状態で実際に使う重力。`NeedsYou` は引力 `+1.0`、それ以外はユーザー設定値
+    /// （`[-1.0, 1.0]` に収め、非有限なら Settle の `-1.0`）。
+    #[must_use]
+    pub(crate) fn effective_gravity(self, base_gravity: f32) -> f32 {
+        match self {
+            Self::NeedsYou => NEEDS_YOU_PULL_GRAVITY,
+            Self::Calm | Self::Focused | Self::Active => safe_gravity(base_gravity),
+        }
     }
 }
 
-/// シングルスイープの間合い（速さの倍率 1.0 のとき）。
+/// シングルスイープの間合い（秒）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SweepTiming {
     /// 始点から終点まで通り抜ける時間。
@@ -97,59 +259,70 @@ pub(crate) struct SweepTiming {
     pub(crate) rest_secs: f32,
 }
 
-/// ツリーの枝のスイープ（超スロー: 親から子へ滲むように 5 秒 + 2 秒の休止）。
-pub(crate) const BRANCH_SWEEP: SweepTiming = SweepTiming {
-    sweep_secs: 5.0,
-    rest_secs: 2.0,
-};
-
-/// creo-rhythm の基軸テンポ。画面の脈動（席替え・横スイープ）はこの拍に合わせる。
+/// `vp-rhythm` の既定テンポ。画面の脈動（席替え・横スイープ・枝）はこの拍に合わせる。
 pub(crate) const RHYTHM_BPM: f64 = 82.7;
-/// 1 拍の長さ（60 / 82.7 ≈ 0.7255 秒）。
-pub(crate) const RHYTHM_BEAT_SECS: f32 = (60.0 / RHYTHM_BPM) as f32;
 
-/// Composer 上縁（左→右）と `CURRENT` カード上縁（右→左）の横スイープ。creo-rhythm の 8 拍で走り
-/// （≈ 5.804 秒）、4 拍休む（≈ 2.902 秒）。両者は共有クロック `AMBIENT_EPOCH` と位相 0 で動くので、
-/// Lside 右端と Center 左端の境目から同じ瞬間に左右へ光が広がる。
-pub(crate) const BAND_SWEEP: SweepTiming = SweepTiming {
-    sweep_secs: RHYTHM_BEAT_SECS * 8.0,
-    rest_secs: RHYTHM_BEAT_SECS * 4.0,
-};
-
-/// 粘性イージング（Viscous Drag）: 流体の中を抵抗を受けながら押し進むように、進むほどじわっと
-/// 遅くなる ease-out。`1 - (1 - u)^2.15`。
+/// 重力付きの進み方。`u`（`0..=1`、非有限は `1`）を `gravity`（`[-1, 1]`、非有限は `-1`）で曲げる。
+///
+/// - `gravity < 0`（Settle）: 等速と粘性減速 `1 - (1 - u)^2.15` の混ぜ合わせ。`-1` で粘性減速そのもの
+/// - `gravity = 0`: 等速
+/// - `gravity > 0`（引力）: 等速と加速 `u^2.15` の混ぜ合わせ。`+1` で目的地へ吸い込まれるように加速
+///
+/// どちらも端点が `0` / `1` に固定された単調関数の凸結合なので、単調でオーバーシュートしない。
 #[must_use]
-pub(crate) fn viscous_drag(u: f32) -> f32 {
+pub(crate) fn gravity_progress(u: f32, gravity: f32) -> f32 {
     let u = if u.is_finite() {
         u.clamp(0.0, 1.0)
     } else {
         1.0
     };
-    1.0 - (1.0 - u).powf(2.15)
+    let g = safe_gravity(gravity);
+    if g >= 0.0 {
+        (1.0 - g) * u + g * u.powf(2.15)
+    } else {
+        let d = -g;
+        (1.0 - d) * u + d * (1.0 - (1.0 - u).powf(2.15))
+    }
 }
 
-/// いまスイープが通過中なら、その進み具合（`0.0..=1.0`、[`viscous_drag`] 済み）。
-/// 休止中は `None`。`phase_secs` で部品ごとに通過の時刻をずらす。
+/// 粘性イージング（Viscous Drag）: 流体の中を抵抗を受けながら押し進むように、進むほどじわっと
+/// 遅くなる ease-out。`1 - (1 - u)^2.15`（= [`gravity_progress`] の `gravity = -1`）。
 #[must_use]
-pub(crate) fn sweep_progress(
+pub(crate) fn viscous_drag(u: f32) -> f32 {
+    gravity_progress(u, SETTLE_GRAVITY)
+}
+
+/// いまスイープが通過中なら、その進み具合（`0.0..=1.0`、[`gravity_progress`] 済み）。休止中は `None`。
+///
+/// `delay_secs` が正なら、そのぶん遅れて通る（親 → 子へ光が伝わる）。壊れた値（`NaN` / `±Inf`）でも
+/// 落ちず、通過時間は最低 0.05 秒に保つ（0 除算しない）。周期の中の位置は f64 で求める。
+#[must_use]
+pub(crate) fn rhythm_sweep_progress(
     elapsed_secs: f64,
     timing: SweepTiming,
-    speed_mult: f32,
-    phase_secs: f32,
+    delay_secs: f32,
+    gravity: f32,
 ) -> Option<f32> {
-    let mult = if speed_mult.is_finite() {
-        speed_mult.max(0.05)
+    let sweep = if timing.sweep_secs.is_finite() {
+        f64::from(timing.sweep_secs.max(0.05))
     } else {
-        1.0
+        0.05
     };
-    let sweep = f64::from((timing.sweep_secs / mult).max(0.05));
-    let rest = f64::from((timing.rest_secs / mult).max(0.0));
-    // 周期の中の位置は f64 で求めてから f32 に落とす（長時間の起動でも刻みが粗くならない）
-    let t = (elapsed_secs + f64::from(phase_secs)).rem_euclid(sweep + rest);
+    let rest = if timing.rest_secs.is_finite() {
+        f64::from(timing.rest_secs.max(0.0))
+    } else {
+        0.0
+    };
+    let safe_delay = if delay_secs.is_finite() {
+        delay_secs
+    } else {
+        0.0
+    };
+    let t = (elapsed_secs - f64::from(safe_delay)).rem_euclid(sweep + rest);
     if !t.is_finite() || t >= sweep {
         return None;
     }
-    Some(viscous_drag((t / sweep) as f32))
+    Some(gravity_progress((t / sweep) as f32, gravity))
 }
 
 /// 弧長でパラメータ化した 2D 折れ線（論理 px）。
@@ -253,6 +426,30 @@ impl AmbientPolyline {
         }
 
         Self::from_points(pts)
+    }
+
+    /// 始点と終点を入れ替えた折れ線（同じ形を逆向きに辿る）。
+    #[must_use]
+    pub(crate) fn reversed(&self) -> Self {
+        Self::from_points(self.points.iter().rev().copied().collect())
+    }
+
+    /// `vp-rhythm` の向きに合わせた折れ線。始点 → 終点の正味の変位 `(dx, dy)` を軸の符号
+    /// `(sx, sy)` に射影し、逆向き（`dx·sx + dy·sy < 0`）なら [`Self::reversed`] する。射影が 0
+    /// （向きに直交）のときは縦が `Up` なら反転する。
+    #[must_use]
+    pub(crate) fn oriented(&self, dir_x: HorizontalFlow, dir_y: VerticalFlow) -> Self {
+        let (Some(&(x0, y0)), Some(&(x1, y1))) = (self.points.first(), self.points.last()) else {
+            return self.clone();
+        };
+        let sx = dir_x.sign();
+        let sy = dir_y.sign();
+        let proj = (x1 - x0) * sx + (y1 - y0) * sy;
+        if proj < -1e-4 || (proj.abs() <= 1e-4 && sy < 0.0) {
+            self.reversed()
+        } else {
+            self.clone()
+        }
     }
 
     /// 弧長 `s`（`0.0 ..= total_len`）の位置 `(x, y)` を補間する。
@@ -463,8 +660,8 @@ pub(crate) fn paint_single_sweep(
     }
 }
 
-/// Composer 固定エリアの上縁に敷く極細の帯。稼働中だけ、左端から右端へ 1 本の淡い光が
-/// スーッと横切る（待機中は何も描かない = 面の差だけの静かな固定エリア）。
+/// Composer 固定エリアの上縁に敷く極細の帯。稼働中・応答待ちだけ、`vp-rhythm` の向き（既定は
+/// 左端から右端）へ 1 本の淡い光がスーッと横切る（待機中は何も描かない = 面の差だけの静かな固定エリア）。
 pub(crate) fn render_sweep_band(
     height_px: f32,
     color: Rgba,
@@ -483,12 +680,16 @@ pub(crate) fn render_sweep_band(
             if w < 8.0 {
                 return;
             }
-            let Some(progress) =
-                sweep_progress(ambient_elapsed_secs(), BAND_SWEEP, tuning.speed_mult, 0.0)
-            else {
+            let Some(progress) = rhythm_sweep_progress(
+                ambient_elapsed_secs(),
+                tuning.band_timing(),
+                0.0,
+                activity.effective_gravity(tuning.gravity),
+            ) else {
                 return;
             };
-            let poly = AmbientPolyline::horizontal(h * 0.5, 0.0, w);
+            let poly =
+                AmbientPolyline::horizontal(h * 0.5, 0.0, w).oriented(tuning.dir_x, tuning.dir_y);
             paint_single_sweep(
                 window,
                 bounds.origin,
@@ -509,19 +710,19 @@ pub(crate) fn render_sweep_band(
     .into_any_element()
 }
 
-/// `CURRENT` カードの上縁。稼働中だけ、右端から左端へ 1 本の淡い彗星が走る（尾は右側に伸びる）。
-/// 進み方は Center の [`render_sweep_band`]（左→右）と同じ [`BAND_SWEEP`]・位相 0・粘性減速なので、
-/// 境目から左右へ同時に広がる。待機中・reduced motion では何も描かず、フレームも要求しない。
+/// `CURRENT` カードの上縁。稼働中・応答待ちだけ、Center の [`render_sweep_band`] と同じ向き（既定は
+/// 左端から右端）・同じ拍（`band_timing`）・位相 0 で 1 本の淡い彗星が走る。応答待ち（`NeedsYou`）は
+/// 引力で加速する。待機中・reduced motion では何も描かず、フレームも要求しない。
 pub(crate) fn render_current_top_comet(
     height_px: f32,
     color: Rgba,
-    active: bool,
+    activity: AmbientFlowActivity,
     tuning: AmbientTuning,
 ) -> AnyElement {
     canvas(
         |bounds, _window, _cx| bounds,
         move |bounds: Bounds<Pixels>, _, window, _cx| {
-            if !active || tuning.reduced_motion {
+            if !activity.animates(tuning) {
                 return;
             }
             window.request_animation_frame();
@@ -530,13 +731,16 @@ pub(crate) fn render_current_top_comet(
             if w < 8.0 {
                 return;
             }
-            let Some(progress) =
-                sweep_progress(ambient_elapsed_secs(), BAND_SWEEP, tuning.speed_mult, 0.0)
-            else {
+            let Some(progress) = rhythm_sweep_progress(
+                ambient_elapsed_secs(),
+                tuning.band_timing(),
+                0.0,
+                activity.effective_gravity(tuning.gravity),
+            ) else {
                 return;
             };
-            // s = 0 が右端、s = total_len が左端（進行方向が右→左）
-            let poly = AmbientPolyline::horizontal(h * 0.5, w, 0.0);
+            let poly =
+                AmbientPolyline::horizontal(h * 0.5, 0.0, w).oriented(tuning.dir_x, tuning.dir_y);
             paint_single_sweep(
                 window,
                 bounds.origin,
@@ -765,9 +969,10 @@ mod tests {
     }
 
     #[test]
-    fn only_active_animates_and_reduced_motion_stops_everything() {
+    fn active_and_needs_you_animate_while_calm_and_focused_stay_at_zero_raf() {
         let t = AmbientTuning::default();
         assert!(AmbientFlowActivity::Active.animates(t));
+        assert!(AmbientFlowActivity::NeedsYou.animates(t));
         assert!(!AmbientFlowActivity::Focused.animates(t));
         assert!(!AmbientFlowActivity::Calm.animates(t));
         let reduced = AmbientTuning {
@@ -775,16 +980,110 @@ mod tests {
             ..t
         };
         assert!(!AmbientFlowActivity::Active.animates(reduced));
+        assert!(!AmbientFlowActivity::NeedsYou.animates(reduced));
     }
 
     #[test]
-    fn sweep_timings_are_ultra_slow_with_a_quiet_rest() {
-        // 横スイープ（Composer 上縁 / CURRENT 上縁）: creo-rhythm の 8 拍で走り 4 拍休む
-        assert_eq!(BAND_SWEEP.sweep_secs, RHYTHM_BEAT_SECS * 8.0);
-        assert_eq!(BAND_SWEEP.rest_secs, RHYTHM_BEAT_SECS * 4.0);
-        // ツリーの枝: 約 4.5〜5.5 秒で親から子へ + 約 2.0 秒の休止
-        assert!((4.5..=5.5).contains(&BRANCH_SWEEP.sweep_secs));
-        assert!((BRANCH_SWEEP.rest_secs - 2.0).abs() < 1e-6);
+    fn needs_you_pulls_with_positive_gravity_and_others_keep_the_user_gravity() {
+        assert_eq!(NEEDS_YOU_PULL_GRAVITY, 1.0);
+        assert_eq!(AmbientFlowActivity::NeedsYou.effective_gravity(-1.0), 1.0);
+        assert_eq!(AmbientFlowActivity::NeedsYou.effective_gravity(-0.3), 1.0);
+        assert_eq!(AmbientFlowActivity::Active.effective_gravity(-1.0), -1.0);
+        assert_eq!(AmbientFlowActivity::Active.effective_gravity(0.4), 0.4);
+        // 範囲外は収め、非有限は Settle
+        assert_eq!(AmbientFlowActivity::Active.effective_gravity(3.0), 1.0);
+        assert_eq!(AmbientFlowActivity::Active.effective_gravity(-3.0), -1.0);
+        assert_eq!(
+            AmbientFlowActivity::Active.effective_gravity(f32::NAN),
+            -1.0
+        );
+        assert_eq!(
+            AmbientFlowActivity::Calm.effective_gravity(f32::INFINITY),
+            -1.0
+        );
+    }
+
+    #[test]
+    fn default_tuning_is_vp_rhythm_82_7_bpm_settle_right_down() {
+        let t = AmbientTuning::default();
+        assert_eq!(t.bpm, 82.7);
+        assert_eq!(t.gravity, -1.0);
+        assert_eq!(t.dir_x, HorizontalFlow::Right);
+        assert_eq!(t.dir_y, VerticalFlow::Down);
+        assert!((t.beat_secs() - 0.7255).abs() < 1e-3);
+        // 横帯: 8 拍で走り 4 拍休む
+        let band = t.band_timing();
+        assert!((band.sweep_secs - 5.804).abs() < 1e-2);
+        assert!((band.rest_secs - 2.902).abs() < 1e-2);
+        // 枝: 4 拍で走り 2 拍休む
+        let branch = t.branch_timing();
+        assert!((branch.sweep_secs - t.beat_secs() * 4.0).abs() < 1e-5);
+        assert!((branch.rest_secs - t.beat_secs() * 2.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn timings_follow_bpm_and_guard_broken_values() {
+        let fast = AmbientTuning {
+            bpm: 120.0,
+            ..AmbientTuning::default()
+        };
+        assert!((fast.beat_secs() - 0.5).abs() < 1e-6);
+        assert!((fast.band_timing().sweep_secs - 4.0).abs() < 1e-5);
+        assert!((fast.band_timing().rest_secs - 2.0).abs() < 1e-5);
+        // bpm が壊れていたら既定、範囲外は収める
+        for bad in [f32::NAN, f32::INFINITY, 0.0, -10.0] {
+            let t = AmbientTuning {
+                bpm: bad,
+                ..AmbientTuning::default()
+            };
+            assert!((t.beat_secs() - 60.0 / 82.7).abs() < 1e-5, "bpm={bad}");
+        }
+        let too_fast = AmbientTuning {
+            bpm: 10_000.0,
+            ..AmbientTuning::default()
+        };
+        assert!((too_fast.beat_secs() - 60.0 / 240.0).abs() < 1e-6);
+        // 拍数が壊れていても通過は正、休止は 0 以上
+        let broken = AmbientTuning {
+            band_sweep_beats: f32::NAN,
+            band_rest_beats: -4.0,
+            branch_sweep_beats: 0.0,
+            branch_rest_beats: f32::INFINITY,
+            ..AmbientTuning::default()
+        };
+        assert!(broken.band_timing().sweep_secs > 0.0);
+        assert_eq!(broken.band_timing().rest_secs, 0.0);
+        assert!(broken.branch_timing().sweep_secs > 0.0);
+        assert_eq!(broken.branch_timing().rest_secs, 0.0);
+    }
+
+    #[test]
+    fn gravity_progress_is_monotonic_without_overshoot_across_the_whole_range() {
+        for gi in -20..=20 {
+            let g = gi as f32 / 20.0;
+            assert_eq!(gravity_progress(0.0, g), 0.0, "g={g}");
+            assert!((gravity_progress(1.0, g) - 1.0).abs() < 1e-6, "g={g}");
+            let mut prev = 0.0_f32;
+            for i in 0..=50 {
+                let u = i as f32 / 50.0;
+                let v = gravity_progress(u, g);
+                assert!((0.0..=1.0 + 1e-6).contains(&v), "g={g} u={u} v={v}");
+                assert!(v + 1e-6 >= prev, "monotonic g={g} u={u}");
+                prev = v;
+            }
+        }
+        // 0 は等速、-1 は粘性減速そのもの、+1 は加速 u^2.15
+        assert!((gravity_progress(0.3, 0.0) - 0.3).abs() < 1e-6);
+        assert!((gravity_progress(0.5, -1.0) - (1.0 - 0.5_f32.powf(2.15))).abs() < 1e-6);
+        assert!((gravity_progress(0.5, 1.0) - 0.5_f32.powf(2.15)).abs() < 1e-6);
+        // Settle は前半で先行し、引力は前半で遅れる（終端へ吸い込まれる）
+        assert!(gravity_progress(0.5, -1.0) > 0.5);
+        assert!(gravity_progress(0.5, 1.0) < 0.5);
+        // 壊れた値でも落ちない: u の非有限は 1、重力の非有限は Settle
+        assert_eq!(gravity_progress(f32::NAN, 0.0), 1.0);
+        assert_eq!(gravity_progress(0.5, f32::NAN), gravity_progress(0.5, -1.0));
+        assert_eq!(gravity_progress(-2.0, 0.5), 0.0);
+        assert_eq!(gravity_progress(0.5, 5.0), gravity_progress(0.5, 1.0));
     }
 
     #[test]
@@ -807,38 +1106,9 @@ mod tests {
             }
             prev = v;
         }
-        // 式は 1 - (1 - u)^2.15
+        // 式は 1 - (1 - u)^2.15（= 重力 -1）
         assert!((viscous_drag(0.5) - (1.0 - 0.5_f32.powf(2.15))).abs() < 1e-6);
-    }
-
-    #[test]
-    fn band_sweep_runs_eight_beats_then_rests_four_beats_with_viscous_drag() {
-        assert!((RHYTHM_BEAT_SECS - 0.7255).abs() < 1e-3);
-        assert!((BAND_SWEEP.sweep_secs - 5.804).abs() < 1e-2);
-        assert!((BAND_SWEEP.rest_secs - 2.902).abs() < 1e-2);
-        let sweep = f64::from(BAND_SWEEP.sweep_secs);
-        // 半分の時間で半分より先へ進む = 初速が速く、終端へ向かって減速する
-        let half = sweep_progress(sweep * 0.5, BAND_SWEEP, 1.0, 0.0).expect("running");
-        assert!((half - viscous_drag(0.5)).abs() < 1e-4);
-        assert!(half > 0.5);
-        // 走り切ったあとは休止
-        assert!(sweep_progress(sweep + 1.0, BAND_SWEEP, 1.0, 0.0).is_none());
-    }
-
-    #[test]
-    fn right_to_left_polyline_starts_at_the_right_edge_and_ends_at_the_left_edge() {
-        let w = 120.0;
-        let poly = AmbientPolyline::horizontal(1.5, w, 0.0);
-        assert!((poly.total_len() - w).abs() < 1e-4);
-        assert_eq!(poly.sample_at(0.0), Some((w, 1.5)));
-        let (end_x, end_y) = poly.sample_at(w).expect("end");
-        assert!(end_x.abs() < 1e-4 && (end_y - 1.5).abs() < 1e-6);
-        let mut prev_x = f32::MAX;
-        for i in 0..=10 {
-            let (x, _) = poly.sample_at(w * i as f32 / 10.0).expect("sample");
-            assert!(x < prev_x + 1e-6, "x decreases monotonically at {i}");
-            prev_x = x;
-        }
+        assert_eq!(viscous_drag(0.37), gravity_progress(0.37, -1.0));
     }
 
     #[test]
@@ -847,29 +1117,166 @@ mod tests {
             sweep_secs: 1.0,
             rest_secs: 1.5,
         };
-        // 通過中は 0 → 1 へ単調に進む（粘性イージング済み）
-        assert_eq!(sweep_progress(0.0, timing, 1.0, 0.0), Some(0.0));
-        let mid = sweep_progress(0.5, timing, 1.0, 0.0).unwrap();
+        // 通過中は 0 → 1 へ単調に進む（重力 -1 = 粘性減速）
+        assert_eq!(rhythm_sweep_progress(0.0, timing, 0.0, -1.0), Some(0.0));
+        let mid = rhythm_sweep_progress(0.5, timing, 0.0, -1.0).unwrap();
         assert!((mid - viscous_drag(0.5)).abs() < 1e-4);
         let mut prev = -1.0;
         for i in 0..10 {
-            let p = sweep_progress(f64::from(i) * 0.099, timing, 1.0, 0.0).unwrap();
+            let p = rhythm_sweep_progress(f64::from(i) * 0.099, timing, 0.0, -1.0).unwrap();
             assert!(p > prev);
             prev = p;
         }
         // 通り抜けた後は休止（光は出ない）
-        assert_eq!(sweep_progress(1.0, timing, 1.0, 0.0), None);
-        assert_eq!(sweep_progress(2.4, timing, 1.0, 0.0), None);
+        assert_eq!(rhythm_sweep_progress(1.0, timing, 0.0, -1.0), None);
+        assert_eq!(rhythm_sweep_progress(2.4, timing, 0.0, -1.0), None);
         // 周期 2.5 秒でまた通る（1 回の周期に 1 本だけ）
-        assert_eq!(sweep_progress(2.5, timing, 1.0, 0.0), Some(0.0));
-        // 速さ 2 倍なら通過も休止も半分
-        assert_eq!(sweep_progress(0.6, timing, 2.0, 0.0), None);
-        assert_eq!(sweep_progress(1.25, timing, 2.0, 0.0), Some(0.0));
-        // 位相をずらせる
-        assert_eq!(sweep_progress(0.0, timing, 1.0, 1.2), None);
+        assert_eq!(rhythm_sweep_progress(2.5, timing, 0.0, -1.0), Some(0.0));
+        // 重力 +1 では同じ時刻でも遅れて、終端へ加速する
+        let pulled = rhythm_sweep_progress(0.5, timing, 0.0, 1.0).unwrap();
+        assert!(pulled < 0.5 && pulled < mid);
         // 壊れた値でも落ちない
-        assert!(sweep_progress(f64::NAN, timing, 1.0, 0.0).is_none());
-        assert!(sweep_progress(0.1, timing, f32::NAN, 0.0).is_some());
+        assert!(rhythm_sweep_progress(f64::NAN, timing, 0.0, -1.0).is_none());
+        assert!(rhythm_sweep_progress(0.1, timing, f32::NAN, -1.0).is_some());
+        assert!(rhythm_sweep_progress(0.1, timing, 0.0, f32::NAN).is_some());
+        let zero = SweepTiming {
+            sweep_secs: 0.0,
+            rest_secs: f32::NAN,
+        };
+        assert!(rhythm_sweep_progress(0.01, zero, 0.0, 0.0).is_some());
+        let inf = SweepTiming {
+            sweep_secs: f32::INFINITY,
+            rest_secs: f32::INFINITY,
+        };
+        let _ = rhythm_sweep_progress(0.01, inf, 0.0, 0.0);
+    }
+
+    #[test]
+    fn positive_delay_makes_the_child_pass_later_than_the_parent() {
+        let timing = SweepTiming {
+            sweep_secs: 1.0,
+            rest_secs: 1.0,
+        };
+        // 親は t = 0 で通り始め、0.25 秒遅れの子はまだ休止の末尾
+        assert_eq!(rhythm_sweep_progress(0.0, timing, 0.0, 0.0), Some(0.0));
+        assert_eq!(rhythm_sweep_progress(0.0, timing, 0.25, 0.0), None);
+        // 0.25 秒後に子が通り始める（親はもう 1/4 進んでいる）
+        assert_eq!(rhythm_sweep_progress(0.25, timing, 0.25, 0.0), Some(0.0));
+        let parent = rhythm_sweep_progress(0.25, timing, 0.0, 0.0).unwrap();
+        assert!((parent - 0.25).abs() < 1e-6);
+        // 同じ時刻なら、遅れている子のほうが手前
+        let child = rhythm_sweep_progress(0.6, timing, 0.25, 0.0).unwrap();
+        let parent = rhythm_sweep_progress(0.6, timing, 0.0, 0.0).unwrap();
+        assert!(child < parent);
+    }
+
+    #[test]
+    fn horizontal_flow_and_vertical_flow_parse_knob_values_with_safe_defaults() {
+        assert_eq!(HorizontalFlow::default(), HorizontalFlow::Right);
+        assert_eq!(VerticalFlow::default(), VerticalFlow::Down);
+        assert_eq!(HorizontalFlow::from_knob("right"), HorizontalFlow::Right);
+        assert_eq!(HorizontalFlow::from_knob("left"), HorizontalFlow::Left);
+        assert_eq!(HorizontalFlow::from_knob("sideways"), HorizontalFlow::Right);
+        assert_eq!(VerticalFlow::from_knob("down"), VerticalFlow::Down);
+        assert_eq!(VerticalFlow::from_knob("up"), VerticalFlow::Up);
+        assert_eq!(VerticalFlow::from_knob(""), VerticalFlow::Down);
+    }
+
+    fn ends(poly: &AmbientPolyline) -> ((f32, f32), (f32, f32)) {
+        (
+            *poly.points().first().expect("start"),
+            *poly.points().last().expect("end"),
+        )
+    }
+
+    #[test]
+    fn oriented_horizontal_runs_left_to_right_by_default_and_flips_for_left() {
+        let w = 120.0;
+        let canonical = AmbientPolyline::horizontal(1.5, 0.0, w);
+        let right = canonical.oriented(HorizontalFlow::Right, VerticalFlow::Down);
+        assert_eq!(ends(&right), ((0.0, 1.5), (w, 1.5)));
+        // 既定（右）では左端から右端へ x が増えていく（CURRENT 上縁も Composer 上縁と同じ向き）
+        let mut prev_x = -1.0;
+        for i in 0..=10 {
+            let (x, _) = right.sample_at(w * i as f32 / 10.0).expect("sample");
+            assert!(x > prev_x - 1e-6, "x increases at {i}");
+            prev_x = x;
+        }
+        let left = canonical.oriented(HorizontalFlow::Left, VerticalFlow::Down);
+        assert_eq!(ends(&left), ((w, 1.5), (0.0, 1.5)));
+        assert!((left.total_len() - w).abs() < 1e-4);
+        // 右→左で描いた線も、既定の向きに直すと左→右になる
+        let rtl = AmbientPolyline::horizontal(1.5, w, 0.0);
+        assert_eq!(
+            ends(&rtl.oriented(HorizontalFlow::Right, VerticalFlow::Down)),
+            ((0.0, 1.5), (w, 1.5))
+        );
+        // 縦の向きは水平線に影響しない
+        assert_eq!(
+            ends(&canonical.oriented(HorizontalFlow::Right, VerticalFlow::Up)),
+            ((0.0, 1.5), (w, 1.5))
+        );
+    }
+
+    #[test]
+    fn oriented_vertical_runs_down_by_default_and_flips_for_up() {
+        let v = AmbientPolyline::vertical(3.0, 0.0, 40.0);
+        assert_eq!(
+            ends(&v.oriented(HorizontalFlow::Right, VerticalFlow::Down)),
+            ((3.0, 0.0), (3.0, 40.0))
+        );
+        assert_eq!(
+            ends(&v.oriented(HorizontalFlow::Right, VerticalFlow::Up)),
+            ((3.0, 40.0), (3.0, 0.0))
+        );
+        // 横の向きは垂直線に影響しない
+        assert_eq!(
+            ends(&v.oriented(HorizontalFlow::Left, VerticalFlow::Down)),
+            ((3.0, 0.0), (3.0, 40.0))
+        );
+    }
+
+    #[test]
+    fn oriented_rounded_elbow_keeps_the_curve_and_follows_the_projected_direction() {
+        // 幹から下って右へ折れる `╰─`（dx = 9, dy = 14）
+        let elbow = AmbientPolyline::rounded_elbow(7.0, 0.0, 14.0, 16.0, 4.0);
+        let (s, e) = ends(&elbow);
+        let down_right = elbow.oriented(HorizontalFlow::Right, VerticalFlow::Down);
+        assert_eq!(ends(&down_right), (s, e));
+        // 上・左: 射影 -9 - 14 < 0 で反転（子 → 親へ流れる）
+        let up_left = elbow.oriented(HorizontalFlow::Left, VerticalFlow::Up);
+        assert_eq!(ends(&up_left), (e, s));
+        assert!((up_left.total_len() - elbow.total_len()).abs() < 1e-3);
+        assert_eq!(up_left.points().len(), elbow.points().len());
+        // 上・右: 射影 9 - 14 < 0 で反転（縦の変位が勝つ）
+        assert_eq!(
+            ends(&elbow.oriented(HorizontalFlow::Right, VerticalFlow::Up)),
+            (e, s)
+        );
+        // 下・左: 射影 -9 + 14 > 0 で反転しない
+        assert_eq!(
+            ends(&elbow.oriented(HorizontalFlow::Left, VerticalFlow::Down)),
+            (s, e)
+        );
+        // 射影がちょうど 0 の L 字（dx = dy）は、縦が Up のときだけ反転する
+        let square = AmbientPolyline::rounded_elbow(0.0, 0.0, 10.0, 10.0, 3.0);
+        let (ss, se) = ends(&square);
+        assert_eq!(
+            ends(&square.oriented(HorizontalFlow::Left, VerticalFlow::Down)),
+            (ss, se)
+        );
+        assert_eq!(
+            ends(&square.oriented(HorizontalFlow::Right, VerticalFlow::Up)),
+            (se, ss)
+        );
+        // 空の折れ線は空のまま
+        let empty = AmbientPolyline::from_points(vec![]);
+        assert!(
+            empty
+                .oriented(HorizontalFlow::Left, VerticalFlow::Up)
+                .points()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -941,7 +1348,7 @@ mod tests {
         let mut prev = -1.0_f32;
         for frame in 0..60 {
             let t = base + f64::from(frame) * 0.016;
-            let p = sweep_progress(t, timing, 1.0, 0.0).expect("in sweep");
+            let p = rhythm_sweep_progress(t, timing, 0.0, -1.0).expect("in sweep");
             // f32 の経過秒だとこの時刻では 0.25 秒刻みになり、同じ値が何コマも続く
             assert!(p > prev, "frame {frame}: progress must advance every frame");
             prev = p;

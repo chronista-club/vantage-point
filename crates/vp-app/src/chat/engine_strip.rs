@@ -54,6 +54,20 @@ pub(crate) fn context_gauge_tone(pct: u8) -> ContextGaugeTone {
     }
 }
 
+/// Composer 上縁のスイープの状態。lane が `needs_you`（応答待ち・未読 wire）か会話が応答待ち
+/// （`Awaiting`）なら `NeedsYou`（引力で視線を誘導）、それ以外は [`engine_strip_activity`]。
+#[must_use]
+pub(crate) fn composer_sweep_activity(
+    chat: &ChatState,
+    lane_needs_you: bool,
+) -> AmbientFlowActivity {
+    if lane_needs_you || chat.derive_status().kind == ConversationStatusKind::Awaiting {
+        AmbientFlowActivity::NeedsYou
+    } else {
+        engine_strip_activity(chat)
+    }
+}
+
 /// Composer 固定エリアの状態（応答中・思考中・tool 実行中は `Active` でスイープが通り、それ以外は静止）。
 #[must_use]
 pub(crate) fn engine_strip_activity(chat: &ChatState) -> AmbientFlowActivity {
@@ -761,20 +775,27 @@ fn render_full_access_confirm(
         .into_any_element()
 }
 
-/// Composer 固定エリアの上縁の極細帯。応答中・思考中・tool 実行中だけ、左端から右端へ
-/// 1 本の淡い光が横切る（待機中は何も描かず、面の差だけの静かな固定エリア）。
+/// Composer 固定エリアの上縁の極細帯。応答中・思考中・tool 実行中・応答待ちだけ、`vp-rhythm` の
+/// 向き（既定は左端から右端）へ 1 本の淡い光が横切る（応答待ちは引力で加速。待機中は何も描かず、
+/// 面の差だけの静かな固定エリア）。
 pub(crate) fn render_composer_sweep_band(
     shell: &VpShell,
+    lane: &str,
     chat: &ChatState,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let theme = cx.creo_theme();
     let metrics = crate::ui::editor_host::read_editor_metrics(&shell.editor_host, cx);
     let tuning = AmbientTuning::from_metrics(&metrics, cx.creo_reduced_motion());
+    let lane_needs_you = crate::ui::lanes_panel::is_lane_key_needs_you(
+        &shell.ui.sidebar_state,
+        &shell.ui.wire_unread_counts,
+        lane,
+    );
     render_sweep_band(
         2.0,
         to_rgba(theme.brand_primary),
-        engine_strip_activity(chat),
+        composer_sweep_activity(chat, lane_needs_you),
         tuning,
     )
 }
@@ -1085,6 +1106,30 @@ mod tests {
         assert_eq!(
             engine_strip_activity(&streaming),
             AmbientFlowActivity::Active
+        );
+    }
+
+    #[test]
+    fn composer_sweep_pulls_toward_the_composer_when_the_lane_needs_you() {
+        let idle = ChatState::default();
+        assert_eq!(
+            composer_sweep_activity(&idle, false),
+            AmbientFlowActivity::Calm
+        );
+        // lane が needs_you なら、会話が静かでも引力で誘導する
+        assert_eq!(
+            composer_sweep_activity(&idle, true),
+            AmbientFlowActivity::NeedsYou
+        );
+        let mut streaming = ChatState::default();
+        streaming.is_streaming = true;
+        assert_eq!(
+            composer_sweep_activity(&streaming, false),
+            AmbientFlowActivity::Active
+        );
+        assert_eq!(
+            composer_sweep_activity(&streaming, true),
+            AmbientFlowActivity::NeedsYou
         );
     }
 }

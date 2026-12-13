@@ -109,7 +109,7 @@ now / 状態語 / agent・model / branch / Wire inbox / Local URLs / Pin / Resta
 PAUSED・`⌘K`・MIDI の順もこれに揃う。
 
 ホバー中は並びを凍結する。カーソルが外れたとき、またはピン / `⏸` を操作したときに最新の並びへ反映する。
-引き出しが開いていて並びが変わったら、creo-rhythm の半拍（82.7 BPM → 363ms）で席替えする（FLIP。
+引き出しが開いていて並びが変わったら、`vp-rhythm` の半拍（既定 82.7 BPM → 363ms、Live Editor の `rhythm.bpm` に連動）で席替えする（FLIP。
 前のコマで測った位置から `Δy → 0`、イージング `1 - (1 - u)^2.15`、途中で反転しても見えている位置から
 滑り直す）。reduced motion では即座に入れ替える。PROCESSINGS の開閉はヘッダバーのトグル（および PAUSED を開いたときの排他クローズ）のみで行い、
 PROCESSINGS の lane 行で別の lane へ切り替えても引き出しは自動で閉じない。行の右の操作（Pin、`⏸`、Wire）は引き出しを開いたまま使える。
@@ -163,20 +163,84 @@ PROCESSINGS の lane 行で別の lane へ切り替えても引き出しは自�
 | PROCESSINGS の行 | root 行 = その Repo の全 sub-lane + `lead` 自身の稼働中 Subagent。sub-lane 行 = その sub-lane 自身の稼働中 Subagent |
 | 4×2 のマス（2 行目、状態語の左、コンパクト） | root のピン = その Repo の全 sub-lane + Repo 全体の稼働中 Subagent。sub-lane のピン = その sub-lane 自身の稼働中 Subagent。offline のマスには出さない |
 
-## CURRENT カード上縁の右→左彗星と Center との対称脈動（mako 追補 B、2026-12-13）
+## `vp-rhythm` — 向き・重力・拍の統一（2026-12-14、mako 裁定）
 
-常時の縦バーを外した CURRENT カードは、待機中は何も描かない（`request_animation_frame` もしない）。CURRENT の
-Repo のどれかの lane が working か、稼働中の Subagent が 1 件以上あるときだけ、上縁を右端から左端へ 1 本の
-淡い彗星（既存の 8 層の `paint_single_sweep`、線幅 1.4px、尾は右側）が走る。
+画面のアンビエントな動き（Composer 上縁・`CURRENT` 上縁の横帯、ツリーの枝、PROCESSINGS の席替え）は、
+`vp-rhythm` の 3 つの軸で決まる。実装は `crates/vp-app/src/ui/ambient_path.rs`（`AmbientTuning`）。
 
-- Center の Composer 上縁（左→右、`render_sweep_band`）と CURRENT 上縁（右→左、`render_current_top_comet`）は、
-  どちらも同じ `BAND_SWEEP`・共有クロック `AMBIENT_EPOCH`・位相 0 で動く。Lside 右端と Center 左端の境目から、
-  同じ瞬間に左右へ光が広がる
-- 間合いは creo-rhythm（82.7 BPM、1 拍 ≈ 0.7255 秒）の 8 拍走行（≈ 5.804 秒）＋ 4 拍休止（≈ 2.902 秒）
-- 進み方は粘性減速 `viscous_drag`（初速が速く、終端へ向かって減速）
-- 濃さは Live Editor の `ambient.sweep.*` ノブが Center と同じ感度で効く。拍ぴったりなのは `ambient_sweep_speed` が既定 1.0 のとき
-- reduced motion では描かない
-- 席替えの 363ms も同じ `RHYTHM_BPM` の半拍
+経緯: 以前は `CURRENT` 上縁だけが右→左に走っていた（mako「これだけ逆方向、微妙だった」）。
+「右と下に向かうってベクトルを rhythm で統一」「（重）力をパラメータ化したら誘導に使える」
+「拍こそパラメータしたい」を受けて、向き・重力・拍を分けてノブにした。
+
+### 向き — 既定は右（`+X`）・下（`+Y`）
+
+- 横 `HorizontalFlow { Right, Left }`、縦 `VerticalFlow { Down, Up }`。既定は `Right` / `Down`
+- `AmbientPolyline::oriented` が、始点 → 終点の正味の変位 `(dx, dy)` を軸の符号 `(sx, sy)` に射影し、
+  `dx·sx + dy·sy < 0` なら折れ線を反転する（射影が 0 なら縦が `Up` のときだけ反転）。L 字の枝は縦横の
+  変位の大きいほうが勝つ
+- Composer 上縁（`render_sweep_band`）と `CURRENT` 上縁（`render_current_top_comet`）は同じ正規の折れ線
+  `horizontal(h/2, 0, w).oriented(..)` を使う。既定ではどちらも左端から右端へ走る（`CURRENT` も左→右に統一）
+- ツリーの枝は幹から下って右へ折れる描き順なので、既定の向きでは反転しない
+
+### 重力 — `gravity: -1.0..=+1.0`、既定 `-1.0`（Subdued Settle）
+
+進み具合 `u`（`0..=1`）を `gravity_progress(u, g)` で曲げる:
+
+- `g < 0`（`d = -g`）: `(1 - d)·u + d·(1 - (1 - u)^2.15)`。`-1` で従来の粘性減速 `viscous_drag` そのもの
+- `g = 0`: 等速
+- `g > 0`: `(1 - g)·u + g·u^2.15`。`+1` で目的地へ吸い込まれるように加速する
+
+どちらも端点が固定された単調関数の凸結合なので、単調でオーバーシュートしない。非有限の `g` は `-1`。
+
+### 拍 — `bpm`（既定 82.7）× 拍数
+
+| 部品 | 通過 | 休止 |
+|---|---|---|
+| 横帯（Composer 上縁 / `CURRENT` 上縁） | `rhythm.band.sweep_beats` = 8 拍（≈ 5.804 秒） | `rhythm.band.rest_beats` = 4 拍（≈ 2.902 秒） |
+| ツリーの枝 | `rhythm.branch.sweep_beats` = 4 拍 | `rhythm.branch.rest_beats` = 2 拍 |
+
+- 枝の遅れも拍で数える: 行の枝 = 1/4 拍、`lead` から下ろす子の幹 = 1/2 拍、Subagent の枝 = `1/8 × (i + 1)` 拍。
+  遅れは `elapsed - delay` で効くので、親 → 子へ光が実際に遅れて伝わる
+- PROCESSINGS の席替え（FLIP）は `flip_glide_duration_for_bpm(bpm)` = ライブの `bpm` の半拍
+  （82.7 BPM で ≈ 363ms）。作った時点の長さを `FlipTrack.duration` に持つ
+- 横帯は共有クロック `AMBIENT_EPOCH`・位相 0 で、Composer 上縁と `CURRENT` 上縁が同じ瞬間に走る
+- 以前の倍率ノブ `ambient.sweep.speed`（既定 2.3x）は廃止した。既定値どうしで比べると、横帯は以前より
+  2.3 倍ゆっくり走る（8 拍そのまま）。速さは `bpm` と拍数で決める
+
+### `needs_you` の視線誘導 — 重力を `+1.0` へ自動シフト
+
+応答待ち・未読 wire（`is_lane_needs_you`）がある面・枝だけ、`AmbientFlowActivity::NeedsYou` として
+実効重力を `NEEDS_YOU_PULL_GRAVITY = +1.0` に切り替える。色や帯は増やさず（スイープ色は `brand_primary` のまま）、
+加速だけで目的地へ視線を運ぶ。
+
+| 面 | `NeedsYou` の条件 |
+|---|---|
+| lane 行の枝 / `lead` の子の幹 | その lane が `is_lane_needs_you` |
+| `CURRENT` 上縁 | `CURRENT` の Repo のどれかの lane が `is_lane_needs_you`（そうでなく working / 稼働中 Subagent があれば `Active`） |
+| Composer 上縁 | その chat の lane が needs_you（lane 一覧に無ければ key で引ける応答待ち・未読 wire）、または会話が `Awaiting` |
+
+通常の稼働（`Active`）はユーザー設定の重力（既定 `-1.0`）。`Calm` / `Focused` は従来どおり描かず、
+`request_animation_frame` もしない（0 RAF）。reduced motion ではどの状態も静止する。
+
+### Live Editor — `vp-rhythm` ノードの 10 ノブ
+
+`creo-inspector` / MIDI に `vp-rhythm`（「VP Rhythm & Ambient」）ノードとして公開する（`group("rhythm")`）。
+
+| field ID | 種類 | 既定 | 範囲 |
+|---|---|---|---|
+| `rhythm.bpm` | number（bpm） | 82.7 | 30 .. 240、0.5 刻み |
+| `rhythm.band.sweep_beats` | number（beats） | 8 | 0.5 .. 32、0.5 刻み |
+| `rhythm.band.rest_beats` | number（beats） | 4 | 0 .. 32、0.5 刻み |
+| `rhythm.branch.sweep_beats` | number（beats） | 4 | 0.5 .. 32、0.5 刻み |
+| `rhythm.branch.rest_beats` | number（beats） | 2 | 0 .. 32、0.5 刻み |
+| `rhythm.gravity` | number | -1.0 | -1 .. 1、0.05 刻み |
+| `rhythm.direction.x` | select | `right` | `right` / `left` |
+| `rhythm.direction.y` | select | `down` | `down` / `up` |
+| `ambient.sweep.opacity` | number | 0.83 | 0.05 .. 1、0.03 刻み |
+| `ambient.guide.opacity` | number | 0.68 | 0 .. 1、0.02 刻み |
+
+`metrics_from_core` は非有限の値を既定に戻し、範囲外を収める。向きの未知の文字列は既定（`right` / `down`）。
+調整値をアプリの再起動をまたいで残すことは、この層の責務ではない（inspector / profile 側）。
 
 ## 検証
 
