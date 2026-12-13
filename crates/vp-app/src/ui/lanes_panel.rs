@@ -5102,8 +5102,17 @@ fn render_paused_shelf(
 
 /// `PROCESSINGS` の Repo の塊どうしの縦の間隔。
 const PROCESSINGS_GAP_PX: f32 = 3.0;
-/// `PROCESSINGS` を開いたときの最大の高さ（中はスクロール）。
-const PROCESSINGS_MAX_H_PX: f32 = 240.0;
+/// `PROCESSINGS` 展開中に `CURRENT` が取れる最大の高さ（パネル高に対する比率。超えたら内部スクロール）。
+const CURRENT_MAX_H_RATIO_WHEN_PROCESSINGS_OPEN: f32 = 0.45;
+
+/// `PROCESSINGS` を残りの空き領域いっぱいに広げるか。
+/// 稼働 Repo が 0 件のときは shelf 自体が出ないので、`CURRENT` が `flex_1` のまま空表示と `PAUSED` の配置を守る。
+const fn should_expand_processings_to_fill(
+    processings_open: bool,
+    processing_group_count: usize,
+) -> bool {
+    processings_open && processing_group_count > 0
+}
 
 fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
@@ -5265,6 +5274,7 @@ fn render_processings_shelf(
         }))
         .w_full()
         .h(logical_px(28.0))
+        .flex_shrink_0()
         .px(logical_px(tokens::SPACING_S))
         .flex()
         .items_center()
@@ -5311,10 +5321,14 @@ fn render_processings_shelf(
         )
         .child(summary);
 
-    let mut shelf = div()
-        .id("lanes-processings-shelf")
-        .w_full()
-        .flex_shrink_0()
+    let mut shelf = div().id("lanes-processings-shelf").w_full();
+    // 開いているときは CURRENT の下の空きをすべて使い、閉じているときは 28px バーのまま
+    shelf = if drawer_open {
+        shelf.flex_1().min_h_0()
+    } else {
+        shelf.flex_shrink_0()
+    };
+    let mut shelf = shelf
         .border_t_1()
         .border_color(to_rgba(theme.surface_border_subtle))
         .bg(to_rgba(theme.surface_bg_subtle))
@@ -5326,7 +5340,8 @@ fn render_processings_shelf(
         let mut rows = div()
             .id("lanes-processings-scroll")
             .w_full()
-            .max_h(logical_px(PROCESSINGS_MAX_H_PX))
+            .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
             .track_scroll(scroll)
             .px(logical_px(tokens::SPACING_XS))
@@ -5368,7 +5383,14 @@ fn render_processings_shelf(
             }
             rows = rows.child(group_el);
         }
-        shelf = shelf.child(div().w_full().child(rows).with_panel_reveal(
+        let reveal = div()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(rows);
+        shelf = shelf.child(reveal.with_panel_reveal(
             ("lanes-processings-drawer", drawer_gen),
             PeekAxis::Vertical,
             reduced_motion,
@@ -5564,22 +5586,51 @@ pub(crate) fn render_lanes_panel(
         "稼働中の Repo はありません（下の PAUSED からワンクリックで再開）"
     };
 
-    let scroll_list = CreoScrollList::new("lanes-scroll-list")
-        .gap(CreoListGap::S)
-        .padding(SurfacePadding::S)
-        .aria_label("Current repository lanes")
-        .track_scroll(&shell.lanes_scroll)
-        .empty_text(empty_text)
-        .children(list_items);
-
-    let current_pane = div()
-        .id("lanes-current-pane")
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .flex()
-        .flex_col()
-        .child(scroll_list);
+    let current_pane =
+        if should_expand_processings_to_fill(processings_open, processing_groups.len()) {
+            // PROCESSINGS 展開中: CURRENT は実コンテンツ高に詰め、残りを PROCESSINGS に渡す。
+            // CreoScrollList は内部で flex_1（basis 0）を固定していて、flex_shrink_0 の親では高さ 0 に潰れるので使わない。
+            if list_items.is_empty() {
+                div()
+                    .id("lanes-current-pane")
+                    .w_full()
+                    .flex_shrink_0()
+                    .into_any_element()
+            } else {
+                div()
+                    .id("lanes-current-pane")
+                    .role(Role::List)
+                    .aria_label("Current repository lanes")
+                    .w_full()
+                    .flex_shrink_0()
+                    .max_h(gpui::relative(CURRENT_MAX_H_RATIO_WHEN_PROCESSINGS_OPEN))
+                    .overflow_y_scroll()
+                    .track_scroll(&shell.lanes_scroll)
+                    .p(logical_px(SurfacePadding::S.px_value()))
+                    .flex()
+                    .flex_col()
+                    .gap(logical_px(CreoListGap::S.px_value()))
+                    .children(list_items)
+                    .into_any_element()
+            }
+        } else {
+            let scroll_list = CreoScrollList::new("lanes-scroll-list")
+                .gap(CreoListGap::S)
+                .padding(SurfacePadding::S)
+                .aria_label("Current repository lanes")
+                .track_scroll(&shell.lanes_scroll)
+                .empty_text(empty_text)
+                .children(list_items);
+            div()
+                .id("lanes-current-pane")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(scroll_list)
+                .into_any_element()
+        };
 
     let processings_shelf = render_processings_shelf(
         shell,
@@ -6081,6 +6132,34 @@ fn render_inline_local_urls(
 mod tests {
     use super::*;
     use crate::pane::RepoPaneState;
+
+    #[test]
+    fn processings_fills_only_when_open_and_has_running_repos() {
+        // 閉じている: 稼働 Repo の有無によらず CURRENT が flex_1 のまま
+        assert!(!should_expand_processings_to_fill(false, 0));
+        assert!(!should_expand_processings_to_fill(false, 3));
+        // 開いていても稼働 Repo 0 件は shelf が出ないので従来配置
+        assert!(!should_expand_processings_to_fill(true, 0));
+        // 開いていて 1 件以上なら空きを使い切る
+        assert!(should_expand_processings_to_fill(true, 1));
+        assert!(should_expand_processings_to_fill(true, 5));
+    }
+
+    #[test]
+    fn processings_fill_follows_exclusive_accordion_with_paused() {
+        // PAUSED を開くと PROCESSINGS は閉じる（排他）ので、その瞬間に拡張は解ける
+        let mut s = LanesSpatialState::default();
+        s.toggle_processings_drawer();
+        assert!(should_expand_processings_to_fill(
+            s.processings_drawer_open,
+            2
+        ));
+        s.toggle_paused_drawer();
+        assert!(!should_expand_processings_to_fill(
+            s.processings_drawer_open,
+            2
+        ));
+    }
 
     #[test]
     fn ordered_repos_follows_currents_order_and_appends_remaining() {
