@@ -1602,6 +1602,8 @@ fn render_single_item(
                 return render_codex_interaction_card(shell, lane, session_key, chat, req, cx);
             }
 
+            // render_markdown が shell を可変で借りる前に取っておく
+            let agent = shell.session_agent(lane, session_key);
             let prefix = format!("asst:{lane}:{session_key}:{id}");
             let copied_key = shell.chat_ui.copied_code_key.clone();
             let md = render_markdown(
@@ -1616,6 +1618,17 @@ fn render_single_item(
                 cx,
             );
 
+            // Engine に連動した Agent バッジ（User バッジの対）。文字は添えずアイコンだけ
+            let header = div()
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(super::user_icon::render_agent_chat_badge(
+                    &agent,
+                    super::user_icon::agent_chat_badge_id(lane, session_key, *id),
+                    &theme,
+                ));
+
             let mut card = CreoSurface::new()
                 .elevation(SurfaceElevation::Card)
                 .padding(SurfacePadding::S)
@@ -1625,6 +1638,7 @@ fn render_single_item(
                         .flex_col()
                         .gap(logical_px(tokens::SPACING_XS))
                 })
+                .child(header)
                 .child(md);
 
             if !codex_questions.is_empty() {
@@ -4073,9 +4087,7 @@ impl VpShell {
             .values()
             .flatten()
             .find(|l| l.address.key() == lane)
-            .and_then(|l| l.sessions.as_ref())
-            .and_then(|reg| reg.sessions.iter().find(|s| s.key == session))
-            .map(|s| s.agent.clone())
+            .map(|l| crate::ui::lanes_panel::resolve_lane_session_agent(l, session).to_string())
             .unwrap_or_default()
     }
 

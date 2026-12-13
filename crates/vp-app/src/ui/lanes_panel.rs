@@ -1377,6 +1377,20 @@ pub(crate) enum LaneAgentIcon {
     Builtin(CreoIconName),
 }
 
+impl LaneAgentIcon {
+    /// Engine ごとの `CreoIcon`（大きさ・色は呼び出し側で付ける）。lane 行と Chat の Agent バッジで共有する。
+    pub(crate) fn into_creo_icon(self) -> CreoIcon {
+        match self {
+            Self::Claude => CreoIcon::from_svg_bytes(SVG_AGENT_CLAUDE.clone()),
+            Self::Codex => CreoIcon::from_svg_bytes(SVG_AGENT_CODEX.clone()),
+            Self::Agy => CreoIcon::from_svg_bytes(SVG_AGENT_AGY.clone()),
+            Self::Grok => CreoIcon::from_svg_bytes(SVG_AGENT_GROK.clone()),
+            Self::Muse => CreoIcon::from_svg_bytes(SVG_AGENT_MUSE.clone()),
+            Self::Builtin(name) => CreoIcon::new(name),
+        }
+    }
+}
+
 #[cfg(test)]
 impl LaneAgentIcon {
     pub(crate) const fn custom_svg_bytes(self) -> Option<&'static [u8]> {
@@ -1415,21 +1429,46 @@ pub(crate) fn resolve_lane_agent_icon(agent: &str) -> Option<LaneAgentIcon> {
     })
 }
 
+/// agent 未設定（空・空白のみ）でも必ずアイコンを返す版。Chat の Agent バッジ用で、未設定は `Robot` に倒す。
+pub(crate) fn resolve_agent_icon_or_robot(agent: &str) -> LaneAgentIcon {
+    resolve_lane_agent_icon(agent).unwrap_or(LaneAgentIcon::Builtin(CreoIconName::Robot))
+}
+
+/// a11y（aria label）用の Engine 表示名。未知・未設定は `"Assistant"`。
+pub(crate) fn agent_display_label(agent: &str) -> &'static str {
+    match agent.trim().to_ascii_lowercase().as_str() {
+        "claude" | "hd" => "Claude",
+        "codex" => "Codex",
+        "agy" => "Antigravity",
+        "grok" => "Grok",
+        "muse" => "Muse",
+        "opencode" => "OpenCode",
+        "vpcode" => "VPCode",
+        "shell" => "Shell",
+        _ => "Assistant",
+    }
+}
+
+/// lane 内の指定 session の agent。session の agent が空・session 一覧が未到着・該当 session が無いときは
+/// lane の agent（`LaneInfo.agent`）に倒す。どちらも空なら空文字。返り値は trim 済み。
+pub(crate) fn resolve_lane_session_agent(lane: &LaneInfo, session: u32) -> &str {
+    lane.sessions
+        .as_ref()
+        .and_then(|reg| reg.sessions.iter().find(|s| s.key == session))
+        .and_then(|s| non_empty_trimmed(&s.agent))
+        .or_else(|| non_empty_trimmed(&lane.agent))
+        .unwrap_or("")
+}
+
 pub(crate) fn render_lane_agent_icon(
     agent: &str,
     size_px: f32,
     color: gpui::Hsla,
 ) -> Option<AnyElement> {
-    let icon = match resolve_lane_agent_icon(agent)? {
-        LaneAgentIcon::Claude => CreoIcon::from_svg_bytes(SVG_AGENT_CLAUDE.clone()),
-        LaneAgentIcon::Codex => CreoIcon::from_svg_bytes(SVG_AGENT_CODEX.clone()),
-        LaneAgentIcon::Agy => CreoIcon::from_svg_bytes(SVG_AGENT_AGY.clone()),
-        LaneAgentIcon::Grok => CreoIcon::from_svg_bytes(SVG_AGENT_GROK.clone()),
-        LaneAgentIcon::Muse => CreoIcon::from_svg_bytes(SVG_AGENT_MUSE.clone()),
-        LaneAgentIcon::Builtin(name) => CreoIcon::new(name),
-    }
-    .size(CreoIconSize::Custom(logical_px(size_px)))
-    .color(color);
+    let icon = resolve_lane_agent_icon(agent)?
+        .into_creo_icon()
+        .size(CreoIconSize::Custom(logical_px(size_px)))
+        .color(color);
 
     Some(
         div()
@@ -6250,6 +6289,90 @@ mod tests {
             LaneAgentIcon::Builtin(CreoIconName::Code).custom_svg_bytes(),
             None
         );
+    }
+
+    #[test]
+    fn resolve_agent_icon_or_robot_falls_back_to_robot_for_blank_agents() {
+        let known = [
+            ("claude", LaneAgentIcon::Claude),
+            (" HD ", LaneAgentIcon::Claude),
+            ("Codex", LaneAgentIcon::Codex),
+            ("agy", LaneAgentIcon::Agy),
+            ("GROK", LaneAgentIcon::Grok),
+            ("muse ", LaneAgentIcon::Muse),
+            ("opencode", LaneAgentIcon::Builtin(CreoIconName::Code)),
+            ("VPCode", LaneAgentIcon::Builtin(CreoIconName::Flask)),
+            ("  shell", LaneAgentIcon::Builtin(CreoIconName::Terminal)),
+        ];
+        for (agent, expected) in known {
+            assert_eq!(resolve_agent_icon_or_robot(agent), expected, "{agent:?}");
+        }
+        for blank_or_unknown in ["", "   ", "custom-agent"] {
+            assert_eq!(
+                resolve_agent_icon_or_robot(blank_or_unknown),
+                LaneAgentIcon::Builtin(CreoIconName::Robot),
+                "{blank_or_unknown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_display_label_names_every_known_engine_and_defaults_to_assistant() {
+        let cases = [
+            ("claude", "Claude"),
+            (" HD ", "Claude"),
+            ("Codex", "Codex"),
+            ("agy", "Antigravity"),
+            ("GROK", "Grok"),
+            ("muse ", "Muse"),
+            ("OpenCode", "OpenCode"),
+            ("vpcode", "VPCode"),
+            ("  Shell", "Shell"),
+            ("", "Assistant"),
+            ("   ", "Assistant"),
+            ("custom-agent", "Assistant"),
+        ];
+        for (agent, label) in cases {
+            assert_eq!(agent_display_label(agent), label, "{agent:?}");
+        }
+    }
+
+    #[test]
+    fn resolve_lane_session_agent_prefers_session_then_falls_back_to_lane_agent() {
+        let lane: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+            "agent": "claude",
+            "sessions": {
+                "root": 0,
+                "focused": 1,
+                "sessions": [
+                    {"key": 0, "agent": "codex"},
+                    {"key": 1, "agent": "  "}
+                ]
+            }
+        }))
+        .unwrap();
+        // session の agent が優先
+        assert_eq!(resolve_lane_session_agent(&lane, 0), "codex");
+        // session の agent が空なら lane の agent
+        assert_eq!(resolve_lane_session_agent(&lane, 1), "claude");
+        // 該当 session が無いときも lane の agent
+        assert_eq!(resolve_lane_session_agent(&lane, 9), "claude");
+
+        // sessions 未到着でも lane の agent
+        let no_sessions: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+            "agent": " grok "
+        }))
+        .unwrap();
+        assert_eq!(resolve_lane_session_agent(&no_sessions, 0), "grok");
+
+        // どちらも空なら空
+        let blank: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"}
+        }))
+        .unwrap();
+        assert_eq!(resolve_lane_session_agent(&blank, 0), "");
     }
 
     #[test]
