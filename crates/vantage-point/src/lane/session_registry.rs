@@ -822,7 +822,9 @@ pub fn normalize_session_title(raw: Option<&str>) -> Option<String> {
     if joined.is_empty() {
         return None;
     }
-    Some(joined.chars().take(SESSION_TITLE_MAX_CHARS).collect())
+    // 切った境目が空白なら末尾に残るので、切った後にもう一度詰める。
+    let clamped: String = joined.chars().take(SESSION_TITLE_MAX_CHARS).collect();
+    Some(clamped.trim_end().to_string())
 }
 
 /// session 名を更新する。`session` 省略時は focused（root 決め打ちにしない）。
@@ -1089,6 +1091,12 @@ mod tests {
         let long = "あ".repeat(SESSION_TITLE_MAX_CHARS + 20);
         let clamped = normalize_session_title(Some(&long)).unwrap();
         assert_eq!(clamped.chars().count(), SESSION_TITLE_MAX_CHARS);
+        // 上限の境目が空白でも末尾に残さない
+        let edge = format!("{} b", "a".repeat(SESSION_TITLE_MAX_CHARS - 1));
+        assert_eq!(
+            normalize_session_title(Some(&edge)),
+            Some("a".repeat(SESSION_TITLE_MAX_CHARS - 1))
+        );
     }
 
     #[test]

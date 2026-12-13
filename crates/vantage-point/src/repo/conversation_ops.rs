@@ -569,6 +569,14 @@ fn payload_session_title(payload: &serde_json::Value) -> Result<Option<&str>, St
     }
 }
 
+/// pool に居ない、disk 上の sub（`build_lanes_snapshot` が placeholder で載せる lane）か。
+fn is_disk_only_sub(state: &RepoState, addr: &crate::repo::lane::LaneAddress) -> bool {
+    !addr.is_root()
+        && crate::lane::commands::list_subs_for_repo(std::path::Path::new(&state.repo_dir))
+            .iter()
+            .any(|e| e.name == addr.name)
+}
+
 pub(crate) async fn handle_session_set_title(
     state: &RepoState,
     payload: serde_json::Value,
@@ -581,14 +589,37 @@ pub(crate) async fn handle_session_set_title(
     let title = payload_session_title(&payload)?;
     let addr = crate::repo::lane::parse_address(lane)
         .ok_or_else(|| format!("session_set_title: lane パース失敗: {lane}"))?;
-    let (key, title) = state
-        .lane_pool
-        .read()
-        .await
-        .set_session_title(&addr, session, title)
-        .map_err(|e| format!("session_set_title: {e}"))?;
-    // 表示名だけの変更なので reconcile は要らない。registry から再投影した lane を push する。
-    super::lane::lifecycle::emit_lane_update(state, &addr).await;
+    let in_pool = state.lane_pool.read().await.get(&addr).is_some();
+    let (key, title) = if in_pool {
+        state
+            .lane_pool
+            .read()
+            .await
+            .set_session_title(&addr, session, title)
+            .map_err(|e| format!("session_set_title: {e}"))?
+    } else if is_disk_only_sub(state, &addr) {
+        // engine を持たない軽量 worktree は pool に居ないが、snapshot には registry から載る。
+        // 表示名だけなので pool を介さず registry に直接書く（既定 agent は snapshot の placeholder と同じ）。
+        crate::lane::session_registry::set_title(
+            &addr.repo,
+            crate::repo::agent_spawner::lane_label(&addr),
+            &crate::settings_file::default_lane_agent(),
+            session,
+            title,
+        )
+        .map_err(|e| format!("session_set_title: session 名の保存に失敗（addr={addr}）: {e}"))?
+    } else {
+        return Err(format!("session_set_title: Lane not found: {addr}"));
+    };
+    if in_pool {
+        // 表示名だけの変更なので reconcile は要らない。registry から再投影した lane を push する。
+        super::lane::lifecycle::emit_lane_update(state, &addr).await;
+    } else if let Err(e) = state
+        .system_event_tx
+        .send(super::lane::SystemEvent::LanesProjectionChanged)
+    {
+        tracing::debug!("session_set_title: snapshot 再配信の合図を送れず（購読者なし）: {e}");
+    }
     Ok(serde_json::json!({
         "ok": true,
         "lane": addr.canonical(),
@@ -1007,6 +1038,53 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[tokio::test]
+    async fn session_set_title_writes_registry_for_lightweight_worktree_lane() {
+        use crate::lane::session_registry;
+        use crate::repo::lane::SystemEvent;
+        use crate::repo::unison_server::dispatch_repo_method;
+        use serde_json::json;
+        let _isolated = crate::test_env::state_dir_async().await;
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(crate::lane::config::repo_lanes_dir(repo.path()).join("light"))
+            .unwrap();
+        let state =
+            crate::repo::state::build_test_app_state_with(repo.path().to_str().unwrap(), None)
+                .await;
+        let mut rx = state.system_event_tx.subscribe();
+        // pool に居ない sub（engine を持たない軽量 worktree）でも改名できる。
+        let res = dispatch_repo_method(
+            &state,
+            "session_set_title",
+            json!({"lane": "light-repo/lane/light", "title": "軽い lane"}),
+        )
+        .await
+        .expect("light lane ok");
+        assert_eq!(res["session"], 1);
+        assert_eq!(res["title"], "軽い lane");
+        let reg = session_registry::load(
+            "light-repo",
+            "light",
+            &crate::settings_file::default_lane_agent(),
+        );
+        assert_eq!(reg.sessions[0].title.as_deref(), Some("軽い lane"));
+        let event = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("再配信の合図が 1s 以内に届く")
+            .expect("broadcast recv");
+        assert!(matches!(event, SystemEvent::LanesProjectionChanged));
+        // disk にも pool にも無い lane は Err のまま。
+        assert!(
+            dispatch_repo_method(
+                &state,
+                "session_set_title",
+                json!({"lane": "light-repo/lane/ghost", "title": "x"}),
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[tokio::test]

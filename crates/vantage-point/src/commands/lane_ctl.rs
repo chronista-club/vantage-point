@@ -170,18 +170,23 @@ pub fn rename(
     config: &Config,
 ) -> Result<()> {
     let title = rename_title(title, clear)?;
-    let lane = match lane_override {
-        Some(l) => l.to_string(),
-        None => crate::commands::now::lane_addr_from_env().ok_or_else(|| {
-            anyhow::anyhow!(
-                "VP_REPO / VP_LANE が未設定です — lane の外からは `vp lane rename --lane <repo>/lead \"...\"` で明示してください"
-            )
-        })?,
+    let (lane, from_env) = match lane_override {
+        Some(l) => (l.to_string(), false),
+        None => (
+            crate::commands::now::lane_addr_from_env().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "VP_REPO / VP_LANE が未設定です — lane の外からは `vp lane rename --lane <repo>/lead \"...\"` で明示してください"
+                )
+            })?,
+            true,
+        ),
     };
-    // lane 内から呼んだときは自分の session を対象にする（`vp now` と同じ）。無ければ daemon が focused に倒す。
+    // 自分の lane を対象にしたときだけ自分の session（`VP_SESSION_KEY`）を使う。`--lane` で別の lane を
+    // 指したときに自分の番号を持ち込まない。どちらも無ければ daemon が focused に倒す。
     let session = session_override.or_else(|| {
-        std::env::var("VP_SESSION_KEY")
-            .ok()
+        from_env
+            .then(|| std::env::var("VP_SESSION_KEY").ok())
+            .flatten()
             .and_then(|s| s.parse().ok())
     });
     let path = repo_path_for_lane(&lane, config)?;

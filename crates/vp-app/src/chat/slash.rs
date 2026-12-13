@@ -149,10 +149,13 @@ pub fn resolve_composer_slash_candidates(
 /// 引数なし・`--clear`・`""` は解除。`/rename` 以外（`/renamex` など）は None。
 #[must_use]
 pub fn parse_rename_command(text: &str) -> Option<Option<String>> {
-    let rest = text
-        .trim()
-        .strip_prefix('/')?
-        .strip_prefix(VP_RENAME_COMMAND)?;
+    // 候補の重複除去と同じく ASCII の大文字小文字を区別しない（`/Rename` を engine へ流さない）。
+    let body = text.trim().strip_prefix('/')?;
+    let head = body.get(..VP_RENAME_COMMAND.len())?;
+    if !head.eq_ignore_ascii_case(VP_RENAME_COMMAND) {
+        return None;
+    }
+    let rest = &body[VP_RENAME_COMMAND.len()..];
     if !(rest.is_empty() || rest.starts_with(char::is_whitespace)) {
         return None;
     }
@@ -531,6 +534,12 @@ mod tests {
         assert_eq!(parse_rename_command("/rename"), Some(None));
         assert_eq!(parse_rename_command("/rename --clear"), Some(None));
         assert_eq!(parse_rename_command("/rename \"\""), Some(None));
+        assert_eq!(
+            parse_rename_command("/Rename 名前"),
+            Some(Some("名前".into()))
+        );
+        assert_eq!(parse_rename_command("/ren"), None);
+        assert_eq!(parse_rename_command("/日本語の名前"), None);
         assert_eq!(parse_rename_command("/renamex"), None);
         assert_eq!(parse_rename_command("rename x"), None);
         assert_eq!(parse_rename_command("/compact"), None);
