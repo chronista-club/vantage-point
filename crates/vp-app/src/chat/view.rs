@@ -49,6 +49,13 @@ pub const CHAT_AUTOSCROLL_THRESHOLD_PX: f32 = 48.0;
 
 const CHAT_SCROLL_EPSILON_PX: f32 = 0.5;
 
+/// タイムラインの左右余白。
+const CHAT_TIMELINE_PAD_X_PX: f32 = tokens::SPACING_M;
+/// タイムライン上端の余白。
+const CHAT_TIMELINE_PAD_TOP_PX: f32 = tokens::SPACING_M;
+/// タイムライン最下端の余白。Composer 上縁の区切り線との隙間を詰めるため上端より小さい。
+const CHAT_TIMELINE_PAD_BOTTOM_PX: f32 = 6.0;
+
 /// Sanitize and clamp GPUI `ScrollHandle` vertical metrics to valid prepaint bounds:
 /// - `max_offset_y`: clamped to `>= 0.0` (non-finite -> `0.0`)
 /// - `offset_y`: clamped to `[-sanitized_max_offset_y, 0.0]` (`NaN` -> `0.0`; `+/-Inf` clamped into bounds)
@@ -913,13 +920,31 @@ pub(crate) fn render_chat_view(
 
     // 4. Conversation Timeline (`CreoScrollList`)
     let timeline_elements = render_timeline_items(shell, lane, session_key, &chat, cx);
+    // 余白は上下で非対称（下だけ詰める）にするため、スクロールリスト自体の padding は None にして
+    // 内側ラッパー div に持たせる。空のときは empty_text を効かせるためラッパーで包まない。
+    let timeline_children: Vec<AnyElement> = if timeline_elements.is_empty() {
+        Vec::new()
+    } else {
+        vec![
+            div()
+                .w_full()
+                .px(logical_px(CHAT_TIMELINE_PAD_X_PX))
+                .pt(logical_px(CHAT_TIMELINE_PAD_TOP_PX))
+                .pb(logical_px(CHAT_TIMELINE_PAD_BOTTOM_PX))
+                .flex()
+                .flex_col()
+                .gap(logical_px(tokens::SPACING_S))
+                .children(timeline_elements)
+                .into_any_element(),
+        ]
+    };
     let chat_list = CreoScrollList::new("ws-chat-scroll")
         .gap(CreoListGap::S)
-        .padding(SurfacePadding::M)
+        .padding(SurfacePadding::None)
         .aria_label("Agent Conversation Timeline")
         .track_scroll(&chat_scroll)
         .empty_text("会話イベント待機中 — 下の入力欄からメッセージを送信できます（Enter 送信 / Shift+Enter 改行）")
-        .children(timeline_elements);
+        .children(timeline_children);
 
     // 4.5. Jump-to-bottom bar when user scrolled up to read history
     let jump_to_bottom_bar = scroll_decision
@@ -5194,6 +5219,18 @@ impl VpShell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_timeline_bottom_pad_is_tighter_than_top() {
+        // 最下端は Composer の区切り線に近いので、上端より詰める（mako 実機指摘）
+        let bottom = std::hint::black_box(CHAT_TIMELINE_PAD_BOTTOM_PX);
+        let top = std::hint::black_box(CHAT_TIMELINE_PAD_TOP_PX);
+        assert!(bottom < top);
+        assert_eq!(
+            std::hint::black_box(CHAT_TIMELINE_PAD_X_PX),
+            tokens::SPACING_M
+        );
+    }
 
     #[test]
     fn voice_ui_phase_defaults_to_idle() {
