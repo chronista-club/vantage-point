@@ -3,6 +3,7 @@
 //! - Hub connection status + connected peer count
 //! - AI engine usage quota meters from `usage.rs` + manual Refresh trigger
 //! - Inspector status（R-Peek 内蔵 Inspector × editor link × Editor Mode）+ 開閉/切替
+//! - Chains の地ステータス（走っている chain の phase と経過。Idle では何も描かない、design 98）
 //! - Live Creo Theme switcher + live-tunable `status.height` from `CreoEditorHost`
 //!
 //! 右下の Inspector / Usage / Theme は「地（Ground）」の UI — 枠も背景も持たず、
@@ -145,6 +146,112 @@ pub(crate) fn inspector_aria_label(state: InspectorUiState) -> String {
     format!("{} — {}", state.label(), state.action().label())
 }
 
+/// Chains の地ステータスの判定に使う入力（data）
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ChainStripInputs<'a> {
+    /// 全 run（新しい順）
+    pub(crate) runs: &'a [vp_chains::ChainRun],
+    /// クリックして見た失敗の run
+    pub(crate) dismissed_failed: &'a std::collections::HashSet<String>,
+    pub(crate) now_ms: u64,
+}
+
+/// Chains の地ステータスの表示状態
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChainStripUiState {
+    /// 何も描かない（静かな Ground）
+    Idle,
+    /// Running / Queued の run がある（`others` = それ以外の走っている・待っている run の数）
+    Active {
+        run_id: String,
+        text: String,
+        running: bool,
+        others: usize,
+    },
+    /// 終わって 20 秒以内の成功（`app:swap:detached` の後の新しい vp-app でもすぐ見える）
+    SettledSuccess { run_id: String, text: String },
+    /// 失敗（クリアされるかクリックされるまで）
+    SettledFailed { run_id: String, text: String },
+}
+
+impl ChainStripUiState {
+    pub(crate) fn run_id(&self) -> Option<&str> {
+        match self {
+            Self::Idle => None,
+            Self::Active { run_id, .. }
+            | Self::SettledSuccess { run_id, .. }
+            | Self::SettledFailed { run_id, .. } => Some(run_id),
+        }
+    }
+}
+
+/// 入力から表示状態を決める（calculation）。走っている run（Running を Queued より先、新しい順）→
+/// 20 秒以内の成功 → 見ていない最新の失敗 → Idle の順。
+pub(crate) fn chain_strip_state(i: ChainStripInputs<'_>) -> ChainStripUiState {
+    use vp_chains::ChainRunState;
+    use vp_chains::run::format_elapsed;
+    let active: Vec<&vp_chains::ChainRun> = i.runs.iter().filter(|r| r.state.is_active()).collect();
+    let primary = active
+        .iter()
+        .find(|r| matches!(r.state, ChainRunState::Running { .. }))
+        .or_else(|| active.first());
+    if let Some(r) = primary {
+        let others = active.len() - 1;
+        let mut text = format!(
+            "{} · {} {}",
+            r.chain_id,
+            r.progress_label(),
+            format_elapsed(r.elapsed_ms(i.now_ms))
+        );
+        if others > 0 {
+            text.push_str(&format!(" (+{others})"));
+        }
+        return ChainStripUiState::Active {
+            run_id: r.run_id.clone(),
+            text,
+            running: matches!(r.state, ChainRunState::Running { .. }),
+            others,
+        };
+    }
+    let mut settled: Vec<&vp_chains::ChainRun> = i
+        .runs
+        .iter()
+        .filter(|r| r.finished_at_ms.is_some())
+        .collect();
+    settled.sort_by_key(|r| std::cmp::Reverse(r.finished_at_ms));
+    if let Some(r) = settled.iter().find(|r| {
+        r.state == ChainRunState::Succeeded
+            && r.finished_at_ms.is_some_and(|t| {
+                i.now_ms.saturating_sub(t) < super::rrail_chains::SETTLED_SUCCESS_WINDOW_MS
+            })
+    }) {
+        return ChainStripUiState::SettledSuccess {
+            run_id: r.run_id.clone(),
+            text: format!(
+                "{} · Done ✓ {}",
+                r.chain_id,
+                format_elapsed(r.elapsed_ms(i.now_ms))
+            ),
+        };
+    }
+    if let Some(r) = settled.iter().find(|r| {
+        matches!(r.state, ChainRunState::Failed { .. }) && !i.dismissed_failed.contains(&r.run_id)
+    }) {
+        let at = match r.state {
+            ChainRunState::Failed {
+                phase_index: Some(p),
+                ..
+            } => format!(" at {}/{}", p + 1, r.phases.len()),
+            _ => String::new(),
+        };
+        return ChainStripUiState::SettledFailed {
+            run_id: r.run_id.clone(),
+            text: format!("{} · Failed{at}", r.chain_id),
+        };
+    }
+    ChainStripUiState::Idle
+}
+
 pub(crate) fn usage_pill_variant(used_pct: f32) -> CreoPillVariant {
     if used_pct >= 85.0 {
         CreoPillVariant::Error
@@ -248,6 +355,7 @@ pub(crate) fn render_status_strip(
 
     let hover_bg = to_rgba(theme.surface_bg_emphasis);
     let inspector = render_inspector_cluster(inspector_state, cx);
+    let chains = render_chain_cluster(shell, metrics, cx);
 
     let refresh_usage = div()
         .id("status-refresh-usage")
@@ -317,6 +425,7 @@ pub(crate) fn render_status_strip(
         .flex()
         .items_center()
         .gap(logical_px(tokens::SPACING_XS))
+        .children(chains)
         .child(inspector)
         .child(refresh_usage)
         .child(cycle_theme);
@@ -405,9 +514,214 @@ fn render_inspector_cluster(state: InspectorUiState, cx: &mut Context<VpShell>) 
         .into_any_element()
 }
 
+/// Chains の地ボタン: [dot ●─◉─○ app:swap:detached · 2/4 Build & Sign 01:12]。Idle では何も返さない。
+/// 押すと R-Peek の Chains タブを開く（失敗はそこで見たことにして消える）。
+fn render_chain_cluster(
+    shell: &VpShell,
+    metrics: EditorMetrics,
+    cx: &mut Context<VpShell>,
+) -> Option<AnyElement> {
+    use super::rrail_chains::{
+        TrackInput, TrackPalette, paint_track, phase_nodes, settle_progress, settling_node,
+    };
+    let now = vp_chains::run::now_ms();
+    let state = chain_strip_state(ChainStripInputs {
+        runs: &shell.rrail_ui.chains.runs,
+        dismissed_failed: &shell.rrail_ui.chains.dismissed_failed,
+        now_ms: now,
+    });
+    let run = shell
+        .rrail_ui
+        .chains
+        .runs
+        .iter()
+        .find(|r| Some(r.run_id.as_str()) == state.run_id())?;
+    let theme = cx.creo_theme();
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let (presence, color, text, dismiss) = match &state {
+        ChainStripUiState::Idle => return None,
+        ChainStripUiState::Active { text, running, .. } => (
+            if *running {
+                PresenceState::Online
+            } else {
+                PresenceState::Reconnecting
+            },
+            theme.text_secondary,
+            text.clone(),
+            None,
+        ),
+        ChainStripUiState::SettledSuccess { text, .. } => (
+            PresenceState::Online,
+            theme.semantic_success,
+            text.clone(),
+            None,
+        ),
+        ChainStripUiState::SettledFailed { text, run_id } => (
+            PresenceState::Grace,
+            theme.semantic_error,
+            text.clone(),
+            Some(run_id.clone()),
+        ),
+    };
+    let tuning =
+        super::ambient_path::AmbientTuning::from_metrics(&metrics, cx.creo_reduced_motion());
+    let track = TrackInput {
+        nodes: phase_nodes(run),
+        settling: settling_node(run).map(|(i, since)| (i, settle_progress(now, since))),
+        palette: TrackPalette::from_theme(&theme),
+        tuning,
+        radius: 2.5,
+    };
+    let dots_w = (run.phases.len().max(1) as f32) * 9.0;
+    let dots = gpui::canvas(
+        |b, _, _| b,
+        move |b, _, window, _| paint_track(window, b, &track),
+    )
+    .w(logical_px(dots_w))
+    .h(logical_px(8.0));
+    Some(
+        div()
+            .id("status-chain")
+            .role(Role::Button)
+            .aria_label(SharedString::from(format!("{text} — Chains を開く")))
+            .cursor_pointer()
+            .py(logical_px(GROUND_ITEM_PAD_Y_PX))
+            .px(logical_px(GROUND_ITEM_PAD_X_PX))
+            .rounded(logical_px(tokens::RADIUS_XS))
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                shell.open_chains_from_strip(dismiss.clone(), cx);
+            }))
+            .flex()
+            .items_center()
+            .gap(logical_px(tokens::LAYOUT_GAP_TIGHT))
+            .child(PresenceDot::new("status-chain-dot", presence).diameter(6.0))
+            .child(dots)
+            .child(
+                div()
+                    .text_size(logical_px(GROUND_TEXT_PX))
+                    .text_color(to_rgba(color))
+                    .child(SharedString::from(text)),
+            )
+            .into_any_element(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn chain_run(
+        id: &str,
+        state: vp_chains::ChainRunState,
+        created: u64,
+        finished: Option<u64>,
+    ) -> vp_chains::ChainRun {
+        let spec = vp_chains::ChainSpec {
+            id: "app:swap:detached".into(),
+            label: "App Swap".into(),
+            description: None,
+            slot: "app-swap".into(),
+            detached: true,
+            phases: ["Preflight", "Build & Sign", "Stop & Swap", "Launch & Ready"]
+                .iter()
+                .map(|l| vp_chains::ChainPhaseSpec {
+                    id: l.to_lowercase().replace(' ', "-"),
+                    label: (*l).to_string(),
+                    cmd: vec!["true".into()],
+                    env: Default::default(),
+                })
+                .collect(),
+        };
+        let mut r = vp_chains::run::new_run(id.into(), std::path::Path::new("/r"), &spec, created);
+        r.state = state;
+        r.started_at_ms = Some(created);
+        r.finished_at_ms = finished;
+        r
+    }
+
+    #[test]
+    fn chain_strip_is_idle_without_runs_and_shows_running_first() {
+        use vp_chains::ChainRunState::*;
+        let none = std::collections::HashSet::new();
+        let idle = chain_strip_state(ChainStripInputs {
+            runs: &[],
+            dismissed_failed: &none,
+            now_ms: 0,
+        });
+        assert_eq!(idle, ChainStripUiState::Idle);
+
+        let runs = vec![
+            chain_run("q", Queued, 50_000, None),
+            chain_run("r", Running { phase_index: 1 }, 0, None),
+        ];
+        let st = chain_strip_state(ChainStripInputs {
+            runs: &runs,
+            dismissed_failed: &none,
+            now_ms: 72_000,
+        });
+        assert_eq!(
+            st,
+            ChainStripUiState::Active {
+                run_id: "r".into(),
+                text: "app:swap:detached · 2/4 Build & Sign 01:12 (+1)".into(),
+                running: true,
+                others: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn chain_strip_settles_success_for_20s_and_keeps_failure_until_dismissed() {
+        use vp_chains::ChainRunState::*;
+        let mut dismissed = std::collections::HashSet::new();
+        let ok = chain_run("ok", Succeeded, 0, Some(100_000));
+        let st = chain_strip_state(ChainStripInputs {
+            runs: std::slice::from_ref(&ok),
+            dismissed_failed: &dismissed,
+            now_ms: 110_000,
+        });
+        assert!(
+            matches!(st, ChainStripUiState::SettledSuccess { ref text, .. } if text.contains("Done ✓"))
+        );
+        let st = chain_strip_state(ChainStripInputs {
+            runs: std::slice::from_ref(&ok),
+            dismissed_failed: &dismissed,
+            now_ms: 120_000,
+        });
+        assert_eq!(st, ChainStripUiState::Idle, "20 秒で静かに消える");
+
+        let failed = chain_run(
+            "bad",
+            Failed {
+                phase_index: Some(2),
+                exit_code: None,
+                error: "x".into(),
+            },
+            0,
+            Some(100_000),
+        );
+        let runs = vec![failed];
+        let st = chain_strip_state(ChainStripInputs {
+            runs: &runs,
+            dismissed_failed: &dismissed,
+            now_ms: 999_999,
+        });
+        assert_eq!(
+            st,
+            ChainStripUiState::SettledFailed {
+                run_id: "bad".into(),
+                text: "app:swap:detached · Failed at 3/4".into()
+            }
+        );
+        dismissed.insert("bad".to_string());
+        let st = chain_strip_state(ChainStripInputs {
+            runs: &runs,
+            dismissed_failed: &dismissed,
+            now_ms: 999_999,
+        });
+        assert_eq!(st, ChainStripUiState::Idle);
+    }
 
     #[test]
     fn usage_pill_variant_thresholds_match_policy() {

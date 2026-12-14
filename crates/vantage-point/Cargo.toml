@@ -35,6 +35,8 @@ async-trait = { workspace = true }
 
 # Path / zone 解決 (XDG SSOT、 vp-app と共有。 Stage 3 で config.rs から抽出)
 vp-paths = { path = "../vp-paths" }
+# Chains（明示定義の Luau chain と隔離 worker の FSM、design 98）。`vp chain` の実装の正本で、vp-app と共有する。
+vp-chains = { path = "../vp-chains" }
 
 # MIDI ランタイム制御プロトコル + 純粋計算 (GearProfile / GearInput / palette、 I/O なし)
 lnx-gear = { git = "https://github.com/chronista-club/lnx.git", tag = "v0.3.0", optional = true }

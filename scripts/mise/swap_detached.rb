@@ -7,12 +7,29 @@ require 'securerandom'
 require 'shellwords'
 
 # launchd が所有する一回きりの swap。受付時の lane 環境は JSON の宛先にだけ畳む。
+#
+# Chains（design 98）への進み具合の書き出し: 受付時に `<chains>/runs/<run_id>.json` を launchd の label 付きで
+# 書き（R-Peek の Chains から起こした時は `VP_CHAIN_RUN_ID` の run を引き継ぐ。CLI から打った時は
+# `swap-<job id>` を新しく作る）、job が 4 phase（Preflight → Build & Sign → Stop & Swap → Launch & Ready）と
+# 結末を書く。どれも best-effort — 書けなくても swap は止めない。work は VP_* を全部消すので、
+# 書き先は受付時に job の JSON（`chain`）へ畳んでおく。
 module SwapDetached
   module_function
 
-  def submit(root:, env: ENV, state: nil, launch: nil, command: nil, status: method(:job_status), unload: method(:bootout))
+  CHAIN_PHASES = [%w[preflight Preflight], ['build', 'Build & Sign'], ['swap', 'Stop & Swap'],
+                  ['launch', 'Launch & Ready']].freeze
+  CHAIN_ID = 'app:swap:detached'
+  CHAIN_SLOT = 'app-swap'
+  CHAIN_RUN_ID = /\A[A-Za-z0-9_-]{1,64}\z/
+
+  def submit(root:, env: ENV, state: nil, launch: nil, command: nil, status: method(:job_status), unload: method(:bootout), chains: nil)
     profile = env.fetch('VP_PROFILE', '')
     raise 'invalid VP_PROFILE' unless profile.match?(/\A[a-zA-Z0-9_-]*\z/)
+    # state を差し替えた（テストの sandbox）時は chains もその中に置き、本物の置き場を汚さない
+    chains ||= if env['VP_CHAIN_STATE_DIR'].to_s.start_with?('/') then env['VP_CHAIN_STATE_DIR']
+               elsif state then File.join(state, 'chains')
+               else chain_state_dir(env)
+               end
     state ||= File.join(env.fetch('XDG_STATE_HOME', File.join(Dir.home, '.local/state')), 'vp', 'swap')
     FileUtils.mkdir_p(state, mode: 0o700)
     # Serialize stale-owner inspection and bootstrap; never unlink this flock file.
@@ -42,7 +59,8 @@ module SwapDetached
       to = repo && "agent@#{repo}#{lane && !%w[lead root main conductor].include?(lane) ? "/#{lane}" : ''}"
       job = {'root'=>root, 'label'=>label, 'lock'=>lock, 'log'=>File.join(state, "#{id}.log"),
              'to'=>to, 'profile'=>profile, 'restart'=>env['VP_SWAP_RESTART_DAEMON'] == '1',
-             'probe'=>!command.nil?, 'command'=>command || ['mise', 'run', 'app:swap']}
+             'probe'=>!command.nil?, 'command'=>command || ['mise', 'run', 'app:swap'],
+             'chain'=>chain_target(env, id, chains)}
       config = File.join(state, "#{id}.json")
       job['config'] = config
       job['plist'] = File.join(state, "#{id}.plist")
@@ -70,6 +88,7 @@ module SwapDetached
       File.write(job['plist'], xml, mode: 'w', perm: 0o600)
       launch ||= ->(plist) { system('/bin/launchctl', 'bootstrap', "gui/#{Process.uid}", plist) }
       raise 'launchd 登録失敗' unless launch.call(job['plist'])
+      chain_handoff(job)
       job
     rescue Exception
       FileUtils.remove_entry(lock) if File.directory?(lock)
@@ -78,6 +97,90 @@ module SwapDetached
   ensure
     lease&.close
     admission&.close
+  end
+
+  # vp_paths::vp_state_dir() と同じ解決（XDG_STATE_HOME が絶対 path ならそれ、profile があれば vp-<profile>）。
+  def chain_state_dir(env)
+    base = env['XDG_STATE_HOME'].to_s
+    base = File.join(Dir.home, '.local/state') unless base.start_with?('/')
+    profile = env.fetch('VP_PROFILE', '')
+    File.join(base, profile.empty? ? 'vp' : "vp-#{profile}", 'chains')
+  end
+
+  # 書き先の run。VP_CHAIN_RUN_ID（Chains の worker が渡す）があれば引き継ぎ、無ければ swap-<job id>。
+  def chain_target(env, id, dir)
+    adopted = env['VP_CHAIN_RUN_ID'].to_s
+    run_id = adopted.match?(CHAIN_RUN_ID) ? adopted : "swap-#{id}"
+    {'dir'=>dir, 'run_id'=>run_id, 'adopted'=>run_id == adopted}
+  end
+
+  def now_ms = (Time.now.to_f * 1000).to_i
+
+  # run の JSON を lock の中で読み・書き換え・rename で差し替える（vp-chains の ChainStore::update と同じ lock）。
+  def chain_update(job)
+    chain = job['chain']
+    return unless chain.is_a?(Hash) && chain['run_id'].to_s.match?(CHAIN_RUN_ID) && chain['dir'].to_s.start_with?('/')
+    dir = chain['dir']
+    id = chain['run_id']
+    %w[runs locks].each { |d| FileUtils.mkdir_p(File.join(dir, d), mode: 0o700) }
+    File.open(File.join(dir, 'locks', "#{id}.lock"), File::RDWR | File::CREAT, 0o600) do |lock|
+      lock.flock(File::LOCK_EX)
+      path = File.join(dir, 'runs', "#{id}.json")
+      run = File.file?(path) ? JSON.parse(File.read(path)) : nil
+      run ||= {'version'=>1, 'run_id'=>id, 'chain_id'=>CHAIN_ID, 'label'=>CHAIN_ID, 'repo_root'=>job.fetch('root'),
+               'slot'=>CHAIN_SLOT, 'detached'=>true, 'phases'=>[], 'state'=>{'kind'=>'queued'},
+               'created_at_ms'=>now_ms}
+      next if yield(run) == :skip
+      tmp = File.join(dir, 'runs', ".#{id}.json.tmp-#{Process.pid}")
+      File.open(tmp, 'w', 0o600) { |f| f.write(JSON.pretty_generate(run)) }
+      File.rename(tmp, path)
+    end
+  rescue StandardError => e
+    warn "chain 状態の書き出し失敗（swap は続行）: #{e.message}"
+  end
+
+  # 受付直後: launchd の label・4 phase・ログを書き、所有を job に移す（以後 Chains の worker は触らない）。
+  def chain_handoff(job)
+    chain_update(job) do |run|
+      next :skip if run['launchd_label'] == job['label']
+      run['phases'] = CHAIN_PHASES.map { |pid, label| {'id'=>pid, 'label'=>label} }
+      run['launchd_label'] = job['label']
+      run['log_path'] = job['log']
+      run['state'] = {'kind'=>'running', 'phase_index'=>0}
+      run['started_at_ms'] ||= now_ms
+      run['phase_started_at_ms'] = now_ms
+    end
+  end
+
+  # phase を進める（終わった run は巻き戻さない）。worker_pid は job の ruby（launchd の子）。
+  def chain_phase(job, index, pid: nil)
+    chain_update(job) do |run|
+      next :skip unless %w[queued running].include?(run.dig('state', 'kind'))
+      run['state'] = {'kind'=>'running', 'phase_index'=>index}
+      run['phase_started_at_ms'] = now_ms
+      run['worker_pid'] = pid if pid
+    end
+  end
+
+  # swap task（.mise/tasks/app/swap）から呼ぶ入口。detached の job の中でだけ書く。
+  def chain_progress(index)
+    config = ENV['VP_SWAP_JOB']
+    return unless config && File.file?(config)
+    chain_phase(JSON.parse(File.read(config)), index)
+  rescue StandardError => e
+    warn "chain 状態の書き出し失敗（swap は続行）: #{e.message}"
+  end
+
+  def chain_finish(job, success, error)
+    chain_update(job) do |run|
+      next :skip unless %w[queued running].include?(run.dig('state', 'kind'))
+      run['state'] = if success
+                       {'kind'=>'succeeded'}
+                     else
+                       {'kind'=>'failed', 'phase_index'=>run.dig('state', 'phase_index'), 'exit_code'=>nil, 'error'=>error}
+                     end
+      run['finished_at_ms'] = now_ms
+    end
   end
 
   def job_status(label)
@@ -146,6 +249,7 @@ module SwapDetached
       ENV['VP_PROFILE'] = job.fetch('profile') unless job.fetch('profile').empty?
       ENV['VP_SWAP_RESTART_DAEMON'] = job.fetch('restart') ? '1' : '0'
       ENV['VP_SWAP_JOB'] = config
+      chain_phase(job, 0, pid: Process.pid)
       Dir.chdir(job.fetch('root'))
       commit = capture('git', 'rev-parse', 'HEAD').strip
       version = File.read('Cargo.toml')[/^version\s*=\s*"([^"]+)"/, 1] || 'unknown'
@@ -154,8 +258,10 @@ module SwapDetached
       raise 'swap command failed' unless success
     rescue StandardError => e
       success = false
+      failure = e.message
       warn "swap failed: #{e.message}"
     ensure
+      chain_finish(job, success, failure || 'swap failed')
       result = "#{job['probe'] ? '[検証・swap 未実行]' : 'app:swap'} #{success ? '成功' : '失敗'} / #{success && !job['probe'] ? '反映' : '対象'} version=#{version} commit=#{commit} / log=#{job['log']}"
       puts result
       begin

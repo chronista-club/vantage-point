@@ -66,16 +66,19 @@ pub enum RrailTab {
     Code,
     Skills,
     Subagents,
+    /// 明示定義の chain と run の進み具合（design 98）。
+    Chains,
     Logs,
     Inspector,
 }
 
 impl RrailTab {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Prs,
         Self::Code,
         Self::Skills,
         Self::Subagents,
+        Self::Chains,
         Self::Logs,
         Self::Inspector,
     ];
@@ -87,6 +90,7 @@ impl RrailTab {
             Self::Code => "Code",
             Self::Skills => "Skills",
             Self::Subagents => "Agents",
+            Self::Chains => "Chains",
             Self::Logs => "Logs",
             Self::Inspector => "Inspect",
         }
@@ -99,6 +103,7 @@ impl RrailTab {
             Self::Code => "rrail-drawer-tab-code",
             Self::Skills => "rrail-drawer-tab-skills",
             Self::Subagents => "rrail-drawer-tab-subagents",
+            Self::Chains => "rrail-drawer-tab-chains",
             Self::Logs => "rrail-drawer-tab-logs",
             Self::Inspector => "rrail-drawer-tab-inspector",
         }
@@ -111,8 +116,9 @@ impl RrailTab {
             Self::Code => 1,
             Self::Skills => 2,
             Self::Subagents => 3,
-            Self::Logs => 4,
-            Self::Inspector => 5,
+            Self::Chains => 4,
+            Self::Logs => 5,
+            Self::Inspector => 6,
         }
     }
 
@@ -124,6 +130,7 @@ impl RrailTab {
             Self::Code => "code",
             Self::Skills => "skills",
             Self::Subagents => "subagents",
+            Self::Chains => "chains",
             Self::Logs => "logs",
             Self::Inspector => "inspector",
         }
@@ -142,7 +149,8 @@ impl RrailTab {
             1 => Self::Code,
             2 => Self::Skills,
             3 => Self::Subagents,
-            4 => Self::Logs,
+            4 => Self::Chains,
+            5 => Self::Logs,
             _ => Self::Inspector,
         }
     }
@@ -287,6 +295,8 @@ pub struct RrailUiState {
     pub subagents_filter: SubagentListFilter,
     /// ログを展開中の subagent（`call_id`）
     pub selected_subagent: Option<String>,
+    /// Chains タブと Bottom Edge の地ステータスの状態。
+    pub chains: super::rrail_chains::ChainsUiState,
     pub text_cache: SelectableTextCache,
     pub code_filter: Option<Entity<CreoInput>>,
     pub skills_filter: Option<Entity<CreoInput>>,
@@ -331,6 +341,7 @@ impl RrailUiState {
             subagents_scroll: ScrollHandle::new(),
             subagents_filter: SubagentListFilter::Running,
             selected_subagent: None,
+            chains: super::rrail_chains::ChainsUiState::default(),
             text_cache: SelectableTextCache::default(),
             code_filter: None,
             skills_filter: None,
@@ -692,6 +703,10 @@ pub(crate) fn render_rrail(shell: &mut VpShell, cx: &mut Context<VpShell>) -> An
     );
 
     let subagent_count = active_focused_chat(shell).map_or(0, |c| c.running_subagents().len());
+    let chain_count = super::rrail_chains::active_count(
+        &shell.rrail_ui.chains.runs,
+        super::rrail_chains::active_repo_root(shell).as_deref(),
+    );
     let vp_editor_mode = shell.editor_host.read(cx).mode();
     let inspector_changes = shell.inspector_view.read(cx).total_change_count();
     let (inspector_badge, inspector_lit) =
@@ -713,6 +728,7 @@ pub(crate) fn render_rrail(shell: &mut VpShell, cx: &mut Context<VpShell>) -> An
         pr_count,
         skill_count,
         subagent_count,
+        chain_count,
         inspector_badge,
         inspector_lit,
         cx,
@@ -826,6 +842,7 @@ fn render_slim_bar(
     pr_count: usize,
     skill_count: usize,
     subagent_count: usize,
+    chain_count: usize,
     inspector_badge: Option<usize>,
     inspector_lit: bool,
     cx: &mut Context<VpShell>,
@@ -931,6 +948,15 @@ fn render_slim_bar(
             RrailTab::Subagents,
             Some(subagent_count),
             subagent_count > 0,
+            cx,
+        ))
+        .child(tab_btn(
+            "rrail-tab-chains",
+            CreoIconName::Link,
+            "Chains",
+            RrailTab::Chains,
+            Some(chain_count),
+            chain_count > 0,
             cx,
         ))
         .child(tab_btn(
@@ -1108,6 +1134,7 @@ fn render_drawer(
         RrailTab::Code => render_code_tab(shell, active_lane, cx),
         RrailTab::Skills => render_skills_tab(shell, cx),
         RrailTab::Subagents => super::rrail_subagents::render_subagents_tab(shell, cx),
+        RrailTab::Chains => super::rrail_chains::render_chains_tab(shell, cx),
         RrailTab::Logs => render_logs_tab(shell, cx),
         RrailTab::Inspector => shell.inspector_view.clone().into_any_element(),
     };
@@ -2350,6 +2377,9 @@ impl VpShell {
             if self.rrail_ui.active_tab == RrailTab::Inspector {
                 self.on_inspector_tab_shown(cx);
             }
+            if self.rrail_ui.active_tab == RrailTab::Chains {
+                self.on_chains_tab_shown(cx);
+            }
         }
         self.persist_rrail_layout();
         self.sync_rrail_subscriptions();
@@ -2369,6 +2399,9 @@ impl VpShell {
             if tab == RrailTab::Inspector {
                 self.on_inspector_tab_shown(cx);
             }
+            if tab == RrailTab::Chains {
+                self.on_chains_tab_shown(cx);
+            }
         }
         self.persist_rrail_layout();
         self.sync_rrail_subscriptions();
@@ -2384,6 +2417,9 @@ impl VpShell {
         }
         if self.rrail_ui.open && tab == RrailTab::Inspector {
             self.on_inspector_tab_shown(cx);
+        }
+        if self.rrail_ui.open && tab == RrailTab::Chains {
+            self.on_chains_tab_shown(cx);
         }
         self.sync_rrail_subscriptions();
         cx.notify();
@@ -2715,7 +2751,11 @@ impl VpShell {
                     );
                 }
             }
-            RrailTab::Skills | RrailTab::Subagents | RrailTab::Logs | RrailTab::Inspector => {}
+            RrailTab::Skills
+            | RrailTab::Subagents
+            | RrailTab::Chains
+            | RrailTab::Logs
+            | RrailTab::Inspector => {}
         }
     }
 
@@ -3032,12 +3072,16 @@ mod tests {
 
     #[test]
     fn rrail_tab_roundtrip_and_compact_labels() {
-        assert_eq!(RrailTab::ALL.len(), 6);
+        assert_eq!(RrailTab::ALL.len(), 7);
         let labels: Vec<&str> = RrailTab::ALL.iter().map(|t| t.label()).collect();
         assert_eq!(
             labels,
-            vec!["PRs", "Code", "Skills", "Agents", "Logs", "Inspect"]
+            vec![
+                "PRs", "Code", "Skills", "Agents", "Chains", "Logs", "Inspect"
+            ]
         );
+        assert_eq!(RrailTab::Chains.slug(), "chains");
+        assert_eq!(RrailTab::Chains.drawer_tab_id(), "rrail-drawer-tab-chains");
         for tab in RrailTab::ALL {
             assert_eq!(RrailTab::from_index(tab.index()), tab);
         }

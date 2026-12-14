@@ -1,2 +1,6 @@
 name "Vantage Point"
 icon "assets/brand/generated/app-icon.png"
+// R-Peek Chains / `vp chain` の明示定義（design 98）。mise tasks は自動で取り込まない
+chain "scripts/chains/app-swap.luau"
+chain "scripts/chains/check.luau"
+chain "scripts/chains/test.luau"

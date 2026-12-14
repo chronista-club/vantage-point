@@ -11382,6 +11382,7 @@ dependencies = [
  "ts-rs",
  "url",
  "uuid",
+ "vp-chains",
  "vp-local-urls",
  "vp-midi-script",
  "vp-paths",
@@ -11451,6 +11452,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "vp-chains",
  "vp-local-urls",
  "vp-paths",
  "webbrowser",
@@ -11458,6 +11460,20 @@ dependencies = [
  "windows 0.62.2",
  "winresource",
  "wry",
+]
+
+[[package]]
+name = "vp-chains"
+version = "0.108.0"
+dependencies = [
+ "libc",
+ "mlua",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "vp-paths",
+ "windows 0.62.2",
 ]
 
 [[package]]

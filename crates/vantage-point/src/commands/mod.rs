@@ -1,5 +1,6 @@
 pub mod app;
 pub mod auth;
+pub mod chain;
 pub mod config;
 pub mod daemon;
 pub mod db;

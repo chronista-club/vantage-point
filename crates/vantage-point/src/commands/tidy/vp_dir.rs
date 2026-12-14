@@ -1,6 +1,7 @@
 //! `.vp/` の純化 — VP が所有する置き場に、規約のもの以外を置かない。
 //!
-//! 規約: `lanes/`（worktree の箱）と `sub-files.kdl`（lane 作成時の設定）だけ。
+//! 規約: `lanes/`（worktree の箱）、`sub-files.kdl`（lane 作成時の設定）、`chains/` と `tasks/`
+//! （その checkout だけの Chains の `.luau` 定義。design 98）だけ。
 //! 旧名 `wing-files.kdl` は `lane::config` が今も読むので、動かさずに改名を促すだけにする。
 //! それ以外は `--apply` で `<scratch>/<repo>/legacy-vp/<timestamp>/` へ退避する（消さない）。
 
@@ -8,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-pub(crate) const VP_CANONICAL: &[&str] = &["lanes", "sub-files.kdl"];
+pub(crate) const VP_CANONICAL: &[&str] = &["lanes", "sub-files.kdl", "chains", "tasks"];
 pub(crate) const VP_LEGACY_READ: &[&str] = &["wing-files.kdl"];
 
 // `.git` を探す深さ。`.vp/wt/<name>/.git` のような「worktree を入れた箱」まで見つければ足りる。
@@ -151,6 +152,11 @@ mod tests {
         let vp = root.join(".vp");
         std::fs::create_dir_all(vp.join("lanes/feat")).unwrap();
         std::fs::write(vp.join("sub-files.kdl"), "").unwrap();
+        // Chains のローカル定義は規約内（退避しない）
+        std::fs::create_dir_all(vp.join("chains")).unwrap();
+        std::fs::write(vp.join("chains/check.luau"), "return {}").unwrap();
+        std::fs::create_dir_all(vp.join("tasks")).unwrap();
+        std::fs::write(vp.join("tasks/test.luau"), "return {}").unwrap();
         std::fs::write(vp.join("wing-files.kdl"), "").unwrap();
         std::fs::write(vp.join(".DS_Store"), "").unwrap();
         std::fs::write(vp.join("release-077-ci.log"), "12345").unwrap();
@@ -207,6 +213,10 @@ mod tests {
         let vp = root.join(".vp");
         std::fs::create_dir_all(vp.join("lanes/feat")).unwrap();
         std::fs::write(vp.join("sub-files.kdl"), "keep").unwrap();
+        std::fs::create_dir_all(vp.join("chains")).unwrap();
+        std::fs::write(vp.join("chains/check.luau"), "return {}").unwrap();
+        std::fs::create_dir_all(vp.join("tasks")).unwrap();
+        std::fs::write(vp.join("tasks/test.luau"), "return {}").unwrap();
         std::fs::write(vp.join("wing-files.kdl"), "legacy").unwrap();
         std::fs::write(vp.join("note.md"), "junk").unwrap();
         std::fs::create_dir_all(vp.join("box/inner/.git")).unwrap();
@@ -227,6 +237,10 @@ mod tests {
         assert!(
             vp.join("sub-files.kdl").exists(),
             "sub-files.kdl は動かさない"
+        );
+        assert!(
+            vp.join("chains/check.luau").exists() && vp.join("tasks/test.luau").exists(),
+            "Chains のローカル定義は動かさない"
         );
         assert!(
             vp.join("wing-files.kdl").exists(),
