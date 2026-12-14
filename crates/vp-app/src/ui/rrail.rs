@@ -191,6 +191,22 @@ pub enum RrailWidthChange {
     Animate { from: f32, to: f32 },
 }
 
+/// リサイズハンドルを離したあとの表示幅。
+///
+/// ポインタがほぼ動いていなければ（単クリックで Transition を中断したとき）、
+/// 途中値を 4px グリッドへ戻す。ドラッグで幅を変えていれば、その幅を維持する。
+#[must_use]
+pub fn rrail_width_after_resize_release(start_width: f32, current_width: f32) -> f32 {
+    let moved = start_width.is_finite()
+        && current_width.is_finite()
+        && (current_width - start_width).abs() >= 0.5;
+    if moved {
+        current_width
+    } else {
+        super::editor_host::snap_rrail_drawer_width(current_width)
+    }
+}
+
 /// タブ選択時の幅の変え方を決める純関数。閉じていたドロワーを開く・reduced motion・ドラッグ中・
 /// 差が 0.5px 未満のときは即スナップする。
 #[must_use]
@@ -2382,7 +2398,7 @@ impl VpShell {
     }
 
     /// 進行中の Transition を止める（世代を進めて古いループも止める）。
-    fn cancel_rrail_width_transition(&mut self) {
+    pub(crate) fn cancel_rrail_width_transition(&mut self) {
         self.rrail_ui.width_transition = None;
         self.rrail_ui.width_transition_gen = self.rrail_ui.width_transition_gen.wrapping_add(1);
     }
@@ -2562,19 +2578,24 @@ impl VpShell {
     }
 
     pub(crate) fn end_rrail_resize_drag(&mut self, cx: &mut Context<Self>) {
-        if self.rrail_ui.drawer_resize_drag.take().is_some() {
-            if self
-                .ui
-                .settings
-                .rrail_tab_width(self.rrail_ui.active_tab)
-                .is_some()
-            {
-                self.save_settings_logged();
-            } else {
-                self.persist_rrail_layout();
-            }
-            cx.notify();
+        let Some(drag) = self.rrail_ui.drawer_resize_drag.take() else {
+            return;
+        };
+        // 動かさず離したら、Transition の途中値を 4px グリッドへ戻す。
+        let snapped =
+            rrail_width_after_resize_release(drag.start_width, self.rrail_ui.drawer_width);
+        self.rrail_ui.drawer_width = snapped;
+        if self
+            .ui
+            .settings
+            .rrail_tab_width(self.rrail_ui.active_tab)
+            .is_some()
+        {
+            self.save_settings_logged();
+        } else {
+            self.persist_rrail_layout();
         }
+        cx.notify();
     }
 
     /// リサイズハンドルのダブルクリック。現タブに専用幅があれば解除してベース幅へ戻す。
@@ -3028,6 +3049,35 @@ mod tests {
             RrailTab::Inspector.drawer_tab_id(),
             "rrail-drawer-tab-inspector"
         );
+    }
+
+    #[test]
+    fn resize_release_without_movement_snaps_mid_transition_width_onto_step_4() {
+        let tr = RrailWidthTransition {
+            from_px: 380.0,
+            to_px: 520.0,
+            started_at: 0.0,
+            generation: 1,
+        };
+        let (mid, done) = tr.sample(RRAIL_WIDTH_TRANSITION_SECS / 2.0);
+        assert!(!done);
+        // 途中値を動かさず離すと、最寄りの 4px グリッドへ戻る
+        let on_grid = rrail_width_after_resize_release(mid, mid);
+        let snapped_px = on_grid.round() as i32;
+        assert_eq!((snapped_px - 320) % 4, 0);
+        assert!((320..=560).contains(&snapped_px));
+        assert!(
+            (mid - on_grid).abs() <= 2.0,
+            "mid = {mid}, snapped = {on_grid}"
+        );
+        // 0.5px 未満の揺れも移動なし
+        assert_eq!(rrail_width_after_resize_release(mid, mid + 0.4), on_grid);
+        // ドラッグで幅を変えていれば、その幅を維持する
+        assert_eq!(rrail_width_after_resize_release(mid, 440.0), 440.0);
+        // すでにグリッド上なら同じ値
+        assert_eq!(rrail_width_after_resize_release(380.0, 380.0), 380.0);
+        // 明示的な途中値
+        assert_eq!(rrail_width_after_resize_release(401.3, 401.3), 400.0);
     }
 
     #[test]
