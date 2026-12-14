@@ -1,0 +1,27 @@
+[package]
+name = "vp-bokka"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "歩荷くん — ローカル SLM / Embedding を Hugging Face から山小屋 (~/.cache/vpcode/models/) へ直置き荷揚げ・台帳管理する軽量 crate"
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+club-kdl = { workspace = true }
+dirs = "6"
+dunce = "1"
+futures = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.11"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+vp-paths = { path = "../vp-paths" }
+
+[dev-dependencies]
+axum = { workspace = true }
+tempfile = "3"

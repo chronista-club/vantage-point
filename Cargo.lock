@@ -11382,6 +11382,7 @@ dependencies = [
  "ts-rs",
  "url",
  "uuid",
+ "vp-bokka",
  "vp-chains",
  "vp-local-urls",
  "vp-midi-script",
@@ -11460,6 +11461,26 @@ dependencies = [
  "windows 0.62.2",
  "winresource",
  "wry",
+]
+
+[[package]]
+name = "vp-bokka"
+version = "0.108.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "club-kdl",
+ "dirs",
+ "dunce",
+ "futures",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "vp-paths",
 ]
 
 [[package]]

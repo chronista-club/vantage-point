@@ -1,5 +1,6 @@
 pub mod app;
 pub mod auth;
+pub mod bokka;
 pub mod chain;
 pub mod config;
 pub mod daemon;

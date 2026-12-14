@@ -108,6 +108,10 @@ enum Commands {
     #[command(subcommand)]
     Chain(commands::chain::ChainCommands),
 
+    /// 歩荷くん — ローカル SLM / Embedding を Hugging Face から山小屋 (~/.cache/vpcode/models/) へ荷揚げ・台帳管理（design 99）
+    #[command(subcommand)]
+    Bokka(commands::bokka::BokkaCommands),
+
     /// Sub Lane 管理（旧 vp ws、Phase 1 で統合）
     #[command(subcommand, alias = "ws", alias = "workspace")]
     Lane(LaneCommands),
@@ -464,6 +468,10 @@ fn main() -> Result<()> {
 
         Commands::Lane(cmd) => execute_lane(cmd),
         Commands::Chain(cmd) => commands::chain::execute(cmd),
+        Commands::Bokka(cmd) => {
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(commands::bokka::run(cmd))
+        }
         Commands::Repos(cmd) => {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::repos::execute(cmd))
