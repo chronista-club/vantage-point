@@ -44,6 +44,8 @@ pub const SIDEBAR_MIN_WIDTH: f64 = 180.0;
 pub const SIDEBAR_MAX_WIDTH: f64 = 640.0;
 pub const RIGHT_SIDEBAR_MIN_PCT: f64 = 15.0;
 pub const RIGHT_SIDEBAR_MAX_PCT: f64 = 60.0;
+pub const RRAIL_DRAWER_MIN_WIDTH: f64 = 320.0;
+pub const RRAIL_DRAWER_MAX_WIDTH: f64 = 560.0;
 
 /// ⚠️ slim の幅（rail 列 48px）は [`ShellLayout::sidebar_width`] に含めない。含めると slim で終了 → full に戻した時に
 /// peek が下限に潰れる。
@@ -67,6 +69,8 @@ pub struct ShellLayout {
     pub right_sidebar_open: bool,
     #[serde(default)]
     pub right_sidebar_pct: Option<f64>,
+    #[serde(default)]
+    pub rrail_drawer_width: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -77,6 +81,8 @@ struct ShellLayoutOnDisk {
     sidebar_form: SidebarForm,
     right_sidebar_open: bool,
     right_sidebar_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rrail_drawer_width: Option<f64>,
 }
 
 const LEGACY_RIGHT_SIDEBAR_WIDTH: f64 = 420.0;
@@ -89,6 +95,7 @@ impl From<ShellLayout> for ShellLayoutOnDisk {
             sidebar_form: l.sidebar_form,
             right_sidebar_open: l.right_sidebar_open,
             right_sidebar_pct: l.right_sidebar_pct,
+            rrail_drawer_width: l.rrail_drawer_width,
         }
     }
 }
@@ -100,6 +107,9 @@ impl ShellLayout {
             && self
                 .right_sidebar_pct
                 .is_none_or(|p| (RIGHT_SIDEBAR_MIN_PCT..=RIGHT_SIDEBAR_MAX_PCT).contains(&p))
+            && self.rrail_drawer_width.is_none_or(|w| {
+                w.is_finite() && (RRAIL_DRAWER_MIN_WIDTH..=RRAIL_DRAWER_MAX_WIDTH).contains(&w)
+            })
     }
 
     pub fn clamped(mut self) -> Self {
@@ -114,6 +124,10 @@ impl ShellLayout {
             .right_sidebar_pct
             .filter(|p| p.is_finite())
             .map(|p| p.clamp(RIGHT_SIDEBAR_MIN_PCT, RIGHT_SIDEBAR_MAX_PCT));
+        self.rrail_drawer_width = self
+            .rrail_drawer_width
+            .filter(|w| w.is_finite())
+            .map(|w| w.clamp(RRAIL_DRAWER_MIN_WIDTH, RRAIL_DRAWER_MAX_WIDTH));
         self
     }
 }
@@ -608,6 +622,7 @@ mod tests {
             sidebar_form: SidebarForm::Full,
             right_sidebar_open: true,
             right_sidebar_pct: Some(30.0),
+            rrail_drawer_width: Some(440.0),
         });
         let v = serde_json::to_value(&s).unwrap();
         let px = v["shell_layout"]["right_sidebar_width"]
@@ -619,6 +634,7 @@ mod tests {
         );
         let back: SessionState = serde_json::from_value(v).unwrap();
         assert_eq!(back.shell_layout().unwrap().right_sidebar_pct, Some(30.0));
+        assert_eq!(back.shell_layout().unwrap().rrail_drawer_width, Some(440.0));
     }
 
     #[test]
@@ -645,9 +661,11 @@ mod tests {
             sidebar_form: SidebarForm::Slim,
             right_sidebar_open: true,
             right_sidebar_pct: Some(99.0),
+            rrail_drawer_width: Some(999.0),
         });
         let l = s.shell_layout().expect("clamp 後は valid");
         assert_eq!(l.right_sidebar_pct, Some(RIGHT_SIDEBAR_MAX_PCT));
+        assert_eq!(l.rrail_drawer_width, Some(RRAIL_DRAWER_MAX_WIDTH));
         assert_eq!(l.sidebar_width, SIDEBAR_MIN_WIDTH);
         assert_eq!(l.sidebar_form, SidebarForm::Slim);
         assert!(l.right_sidebar_open);
@@ -661,12 +679,14 @@ mod tests {
             sidebar_form: SidebarForm::Full,
             right_sidebar_open: false,
             right_sidebar_pct: Some(f64::NAN),
+            rrail_drawer_width: Some(f64::NAN),
         });
         let l = s.shell_layout().expect("NaN でも既定へ倒して valid に");
         assert_eq!(
             l.right_sidebar_pct, None,
             "壊れた比率は未 drag（既定 25%）に戻す"
         );
+        assert_eq!(l.rrail_drawer_width, None);
     }
 
     #[test]
@@ -677,6 +697,7 @@ mod tests {
             sidebar_form: SidebarForm::Slim,
             right_sidebar_open: false,
             right_sidebar_pct: None,
+            rrail_drawer_width: None,
         });
         let l = s.shell_layout().expect("valid");
         assert_eq!(l.sidebar_width, 320.0, "slim 中でも full の幅を覚えている");
@@ -690,6 +711,7 @@ mod tests {
                 sidebar_form: SidebarForm::Full,
                 right_sidebar_open: false,
                 right_sidebar_pct: None,
+                rrail_drawer_width: None,
             }),
             ..SessionState::default()
         };

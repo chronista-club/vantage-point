@@ -263,6 +263,7 @@ pub enum AppEvent {
         sidebar_form: String,
         right_sidebar_open: bool,
         right_sidebar_pct: Option<f64>,
+        rrail_drawer_width: Option<f64>,
     },
     DebugLogUnwatch,
     /// `generation` で退場直前の旧 tail が送った残 chunk を棄てる。

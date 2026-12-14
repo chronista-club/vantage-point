@@ -16,6 +16,7 @@ pub const VP_EDITOR_SURFACE_ID: &str = "vp-app#0";
 
 pub const FIELD_LRAIL_WIDTH: &str = "shell.lrail.width";
 pub const FIELD_SIDEBAR_WIDTH: &str = "shell.sidebar.width";
+pub const FIELD_RRAIL_DRAWER_WIDTH: &str = "shell.rrail.drawer_width";
 pub const FIELD_STATUS_HEIGHT: &str = "status.height";
 pub const FIELD_SIDEBAR_PADDING: &str = "sidebar.card.padding";
 pub const FIELD_SIDEBAR_GAP: &str = "sidebar.list.gap";
@@ -39,6 +40,7 @@ pub const FIELD_APP_VERSION: &str = "app.version";
 
 pub const DEFAULT_LRAIL_WIDTH_PX: f32 = 48.0;
 pub const DEFAULT_SIDEBAR_WIDTH_PX: f32 = 304.0;
+pub const DEFAULT_RRAIL_DRAWER_WIDTH_PX: f32 = 380.0;
 pub const DEFAULT_STATUS_HEIGHT_PX: f32 = 38.0;
 pub const DEFAULT_LRAIL_ICON_SIZE_PX: f32 = 20.0;
 pub const DEFAULT_SIDEBAR_GAP_PX: f32 = 6.0;
@@ -58,7 +60,25 @@ pub const LRAIL_WIDTH_MIN: f64 = 40.0;
 pub const LRAIL_WIDTH_MAX: f64 = 96.0;
 pub const SIDEBAR_WIDTH_MIN: f64 = 200.0;
 pub const SIDEBAR_WIDTH_MAX: f64 = 520.0;
+pub const RRAIL_DRAWER_WIDTH_MIN: f64 = 320.0;
+pub const RRAIL_DRAWER_WIDTH_MAX: f64 = 560.0;
+pub const RRAIL_DRAWER_WIDTH_STEP: f64 = 4.0;
 pub const STATUS_HEIGHT_MIN: f64 = 28.0;
+
+/// Snap an R-Peek drawer width onto the `FIELD_RRAIL_DRAWER_WIDTH` 4px step grid
+/// within `[RRAIL_DRAWER_WIDTH_MIN, RRAIL_DRAWER_WIDTH_MAX]`, matching
+/// `EditorHostCore::set_value` coercion so drag resize, `editor_host`, and `session.json`
+/// never drift out of sync.
+#[must_use]
+pub fn snap_rrail_drawer_width(raw: f32) -> f32 {
+    if !raw.is_finite() {
+        return DEFAULT_RRAIL_DRAWER_WIDTH_PX;
+    }
+    let clamped = f64::from(raw).clamp(RRAIL_DRAWER_WIDTH_MIN, RRAIL_DRAWER_WIDTH_MAX);
+    let steps = ((clamped - RRAIL_DRAWER_WIDTH_MIN) / RRAIL_DRAWER_WIDTH_STEP).round();
+    (RRAIL_DRAWER_WIDTH_MIN + steps * RRAIL_DRAWER_WIDTH_STEP)
+        .clamp(RRAIL_DRAWER_WIDTH_MIN, RRAIL_DRAWER_WIDTH_MAX) as f32
+}
 pub const STATUS_HEIGHT_MAX: f64 = 56.0;
 pub const TERMINAL_FONT_SIZE_MIN: f64 = crate::terminal::view::TERMINAL_FONT_SIZE_MIN;
 pub const TERMINAL_FONT_SIZE_MAX: f64 = crate::terminal::view::TERMINAL_FONT_SIZE_MAX;
@@ -81,6 +101,7 @@ pub const AMBIENT_GUIDE_OPACITY_MAX: f64 = 1.0;
 pub(crate) struct EditorMetrics {
     pub(crate) lrail_width: f32,
     pub(crate) sidebar_width: f32,
+    pub(crate) rrail_drawer_width: f32,
     pub(crate) status_height: f32,
     pub(crate) card_padding: f32,
     pub(crate) list_gap: f32,
@@ -107,6 +128,7 @@ impl Default for EditorMetrics {
         Self {
             lrail_width: DEFAULT_LRAIL_WIDTH_PX,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH_PX,
+            rrail_drawer_width: DEFAULT_RRAIL_DRAWER_WIDTH_PX,
             status_height: DEFAULT_STATUS_HEIGHT_PX,
             card_padding: tokens::SPACING_S,
             list_gap: DEFAULT_SIDEBAR_GAP_PX,
@@ -140,9 +162,20 @@ pub(crate) fn vp_editor_link_config(port: u16) -> EditorLinkConfig {
 }
 
 /// Build the declarative field specifications registered on `vp-app#0`.
+#[cfg(test)]
 pub(crate) fn vp_editor_fields(initial_sidebar_width: f32) -> Vec<EditorFieldSpec> {
+    vp_editor_fields_with_rrail(initial_sidebar_width, DEFAULT_RRAIL_DRAWER_WIDTH_PX)
+}
+
+/// Build the declarative field specifications registered on `vp-app#0` with explicit
+/// initial sidebar and R-Peek drawer widths.
+pub(crate) fn vp_editor_fields_with_rrail(
+    initial_sidebar_width: f32,
+    initial_rrail_drawer_width: f32,
+) -> Vec<EditorFieldSpec> {
     let clamped_sidebar =
         f64::from(initial_sidebar_width).clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX);
+    let clamped_rrail = f64::from(snap_rrail_drawer_width(initial_rrail_drawer_width));
     vec![
         EditorFieldSpec::number(
             FIELD_LRAIL_WIDTH,
@@ -169,6 +202,18 @@ pub(crate) fn vp_editor_fields(initial_sidebar_width: f32) -> Vec<EditorFieldSpe
         .semantic("layout")
         .order(2),
         EditorFieldSpec::number(
+            FIELD_RRAIL_DRAWER_WIDTH,
+            "Right Drawer Width",
+            clamped_rrail,
+            RRAIL_DRAWER_WIDTH_MIN,
+            RRAIL_DRAWER_WIDTH_MAX,
+            RRAIL_DRAWER_WIDTH_STEP,
+        )
+        .unit("px")
+        .group("shell")
+        .semantic("layout")
+        .order(3),
+        EditorFieldSpec::number(
             FIELD_STATUS_HEIGHT,
             "Status Strip Height",
             f64::from(DEFAULT_STATUS_HEIGHT_PX),
@@ -179,7 +224,7 @@ pub(crate) fn vp_editor_fields(initial_sidebar_width: f32) -> Vec<EditorFieldSpe
         .unit("px")
         .group("status")
         .semantic("layout")
-        .order(3),
+        .order(4),
         EditorFieldSpec::number(
             FIELD_LRAIL_ICON_SIZE,
             "Lrail Icon Size",
@@ -400,7 +445,7 @@ pub(crate) fn vp_rhythm_field_ids() -> Vec<String> {
 pub(crate) fn vp_editor_tree() -> Vec<EditorTreeNode> {
     vec![
         EditorTreeNode::new("vp-shell", "shell", "Vantage Point Shell")
-            .knob_count(2)
+            .knob_count(3)
             .children(vec![
                 EditorTreeNode::new("vp-lrail", "lrail", "Lrail Navigation").knob_count(2),
                 EditorTreeNode::new("vp-sidebar", "sidebar", "Sidebar Panel").knob_count(5),
@@ -418,7 +463,11 @@ pub(crate) fn bind_vp_editor_tree_fields(core: &mut creo_ui_gpui::EditorHostCore
     core.set_tree(vp_editor_tree());
     core.bind_node_fields(
         "vp-shell",
-        vec![FIELD_LRAIL_WIDTH.into(), FIELD_SIDEBAR_WIDTH.into()],
+        vec![
+            FIELD_LRAIL_WIDTH.into(),
+            FIELD_SIDEBAR_WIDTH.into(),
+            FIELD_RRAIL_DRAWER_WIDTH.into(),
+        ],
     );
     core.bind_node_fields(
         "vp-lrail",
@@ -473,6 +522,12 @@ pub(crate) fn metrics_from_core(core: &creo_ui_gpui::EditorHostCore) -> EditorMe
         sidebar_width: core
             .get_f32(FIELD_SIDEBAR_WIDTH, defaults.sidebar_width)
             .clamp(SIDEBAR_WIDTH_MIN as f32, SIDEBAR_WIDTH_MAX as f32),
+        rrail_drawer_width: clamp_knob(
+            core.get_f32(FIELD_RRAIL_DRAWER_WIDTH, defaults.rrail_drawer_width),
+            defaults.rrail_drawer_width,
+            RRAIL_DRAWER_WIDTH_MIN,
+            RRAIL_DRAWER_WIDTH_MAX,
+        ),
         status_height: core
             .get_f32(FIELD_STATUS_HEIGHT, defaults.status_height)
             .clamp(STATUS_HEIGHT_MIN as f32, STATUS_HEIGHT_MAX as f32),
@@ -582,18 +637,23 @@ pub(crate) fn read_editor_metrics<T>(
 /// Create and register the live `vp-app#0` [`CreoEditorHost`] entity on `App`.
 pub(crate) fn init_vp_editor_host<T>(
     initial_sidebar_width: f32,
+    initial_rrail_drawer_width: f32,
     cx: &mut Context<T>,
 ) -> Entity<CreoEditorHost> {
     let port = crate::daemon::default_daemon_port();
     let config = vp_editor_link_config(port);
-    let fields = vp_editor_fields(initial_sidebar_width);
+    let fields = vp_editor_fields_with_rrail(initial_sidebar_width, initial_rrail_drawer_width);
 
     let host = cx.new(|cx| {
         let mut host = CreoEditorHost::new(config, fields, cx);
         host.set_tree(vp_editor_tree(), cx);
         host.bind_node_fields(
             "vp-shell",
-            vec![FIELD_LRAIL_WIDTH.into(), FIELD_SIDEBAR_WIDTH.into()],
+            vec![
+                FIELD_LRAIL_WIDTH.into(),
+                FIELD_SIDEBAR_WIDTH.into(),
+                FIELD_RRAIL_DRAWER_WIDTH.into(),
+            ],
         );
         host.bind_node_fields(
             "vp-lrail",
@@ -927,5 +987,56 @@ mod tests {
         assert_eq!(clamp_knob(f32::NEG_INFINITY, 4.0, 0.0, 32.0), 4.0);
         assert_eq!(clamp_knob(10.0, 82.7, 30.0, 240.0), 30.0);
         assert_eq!(clamp_knob(0.5, -1.0, -1.0, 1.0), 0.5);
+    }
+
+    #[test]
+    fn rrail_drawer_width_knob_binds_to_vp_shell_with_expected_defaults_and_clamping() {
+        let fields = vp_editor_fields(DEFAULT_SIDEBAR_WIDTH_PX);
+        let field = fields
+            .iter()
+            .find(|f| f.id == FIELD_RRAIL_DRAWER_WIDTH)
+            .expect("shell.rrail.drawer_width field");
+        assert_eq!(field.initial, json!(380.0));
+        assert_eq!(field.group.as_deref(), Some("shell"));
+        let constraints = field.constraints.as_ref().expect("constraints");
+        assert_eq!(constraints.min, Some(320.0));
+        assert_eq!(constraints.max, Some(560.0));
+        assert_eq!(constraints.step, Some(4.0));
+        assert_eq!(constraints.unit.as_deref(), Some("px"));
+
+        let tree = vp_editor_tree();
+        assert_eq!(tree[0].id, "vp-shell");
+        assert_eq!(tree[0].knob_count, 3);
+
+        let mut core = EditorHostCore::new(fields);
+        bind_vp_editor_tree_fields(&mut core);
+        assert_eq!(metrics_from_core(&core).rrail_drawer_width, 380.0);
+
+        let _ = core.apply_inbound(SurfaceInbound::SelectNode {
+            id: "vp-shell".into(),
+        });
+        let sel = core.selection().expect("vp-shell selection");
+        assert!(
+            sel.field_ids
+                .contains(&FIELD_RRAIL_DRAWER_WIDTH.to_string())
+        );
+
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_RRAIL_DRAWER_WIDTH.into(),
+            value: json!(464.0),
+        });
+        assert_eq!(metrics_from_core(&core).rrail_drawer_width, 464.0);
+
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_RRAIL_DRAWER_WIDTH.into(),
+            value: json!(120.0),
+        });
+        assert_eq!(metrics_from_core(&core).rrail_drawer_width, 320.0);
+
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_RRAIL_DRAWER_WIDTH.into(),
+            value: json!(900.0),
+        });
+        assert_eq!(metrics_from_core(&core).rrail_drawer_width, 560.0);
     }
 }
