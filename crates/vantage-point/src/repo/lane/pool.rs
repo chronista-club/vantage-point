@@ -48,6 +48,13 @@ pub struct LanePool {
     codex_question_sessions: std::sync::Mutex<
         HashMap<(LaneAddress, SessionKey), crate::conversation::CodexQuestionSession>,
     >,
+    /// セッションタイトル自動更新完了時などに `SystemEvent::LanesProjectionChanged` を送る通知口。
+    projection_notify: Option<crate::repo::session_title_watcher::TitleUpdateNotifier>,
+    /// 各 chat engine session に紐づく裏タイトル監視ハンドル（`submit_identified_chat` から user 発話も渡す）。
+    title_watchers: HashMap<
+        (LaneAddress, SessionKey),
+        std::sync::Arc<crate::repo::session_title_watcher::SessionTitleHandle>,
+    >,
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +115,14 @@ impl LanePool {
         progress: std::sync::Arc<crate::conversation::progress::ConversationProgressStore>,
     ) -> Self {
         self.conversation_progress = progress;
+        self
+    }
+
+    pub(crate) fn with_projection_notify(
+        mut self,
+        notify: crate::repo::session_title_watcher::TitleUpdateNotifier,
+    ) -> Self {
+        self.projection_notify = Some(notify);
         self
     }
 
@@ -306,6 +321,14 @@ impl LanePool {
             desired.remove(addr);
         }
         self.chat_engines.remove(addr);
+        self.title_watchers.retain(|(lane, _), watcher| {
+            if lane == addr {
+                watcher.cancel();
+                false
+            } else {
+                true
+            }
+        });
         self.conversation_progress.remove_lane(&addr.canonical());
         self.codex_question_sessions
             .lock()
@@ -418,6 +441,14 @@ impl LanePool {
             desired.remove(addr);
         }
         self.chat_engines.remove(addr);
+        self.title_watchers.retain(|(lane, _), watcher| {
+            if lane == addr {
+                watcher.cancel();
+                false
+            } else {
+                true
+            }
+        });
         self.conversation_progress.remove_lane(&addr.canonical());
         self.codex_question_sessions
             .lock()
@@ -1245,17 +1276,37 @@ impl LanePool {
             ChatHost::Codex(host) => Some(host.history_recovery()),
             _ => None,
         };
-        let pump = crate::repo::conversation_pump::spawn_recovering_conversation_pump(
-            addr.to_string(),
-            resolved.key,
-            host.subscribe(),
-            topic_router.clone(),
-            replay_tap,
-            std::sync::Arc::clone(&last_event_at),
-            std::sync::Arc::clone(&turn_active),
-            history_recovery,
-            host.take_replay_port(),
+        let default_agent = self
+            .lanes
+            .get(addr)
+            .map(|l| l.agent.clone())
+            .unwrap_or_else(|| resolved.agent.clone());
+        let title_watcher = std::sync::Arc::new(
+            crate::repo::session_title_watcher::SessionTitleHandle::for_session(
+                crate::repo::session_title_watcher::SessionTitleTarget {
+                    state_dir: crate::config::vp_state_dir(),
+                    repo: addr.repo.clone(),
+                    lane: lane_label.clone(),
+                    default_agent,
+                    session: resolved.key,
+                    cwd: Some(std::path::PathBuf::from(&cwd)),
+                },
+                self.projection_notify.clone(),
+            ),
         );
+        let pump =
+            crate::repo::conversation_pump::spawn_recovering_conversation_pump_with_title_watcher(
+                addr.to_string(),
+                resolved.key,
+                host.subscribe(),
+                topic_router.clone(),
+                replay_tap,
+                std::sync::Arc::clone(&last_event_at),
+                std::sync::Arc::clone(&turn_active),
+                history_recovery,
+                host.take_replay_port(),
+                Some(std::sync::Arc::clone(&title_watcher)),
+            );
         // lane の代表 pid は focused session に紐づける（非 focused の spawn は sidebar を動かさない）。
         let pid = host.pid();
         if resolved.focused
@@ -1263,6 +1314,12 @@ impl LanePool {
         {
             info.pid = pid;
             info.state = LaneState::Running;
+        }
+        if let Some(prev) = self
+            .title_watchers
+            .insert((addr.clone(), resolved.key), title_watcher)
+        {
+            prev.cancel();
         }
         self.chat_engines.entry(addr.clone()).or_default().insert(
             resolved.key,
@@ -1393,7 +1450,23 @@ impl LanePool {
         images: &[crate::conversation::ImageInput],
         client_id: Option<&str>,
     ) -> anyhow::Result<()> {
-        let slot = self.chat_slot(addr, session)?;
+        let resolved = self.resolve_chat_session(addr, session)?;
+        let slot = self
+            .chat_engines
+            .get(addr)
+            .and_then(|m| m.get(&resolved.key))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "chat engine 未起動（addr={}, session={}）",
+                    addr,
+                    resolved.key
+                )
+            })?;
+        // live 経路で UserMessage を emit しない engine（Claude / ACP / Vpcode）でも
+        // 裏セッション命名が実質ユーザー発話を確実に受け取れるよう送信直前に記録する。
+        if let Some(watcher) = self.title_watchers.get(&(addr.clone(), resolved.key)) {
+            watcher.record_user_prompt(prompt);
+        }
         match &slot.host {
             crate::conversation::engine::ChatHost::Codex(host) => {
                 host.submit_images_with_activity(prompt, images, client_id, Some(&slot.turn_active))
@@ -1453,6 +1526,9 @@ impl LanePool {
     /// ⚠️ [`Self::drop_chat_engine`] は registry 解決を通すので、registry から消えた session の engine を畳めない。こちらは生 key で畳む。
     pub fn drop_chat_engine_by_key(&mut self, addr: &LaneAddress, key: SessionKey) -> bool {
         self.conversation_progress.stop(&addr.canonical(), key);
+        if let Some(watcher) = self.title_watchers.remove(&(addr.clone(), key)) {
+            watcher.cancel();
+        }
         let Some(slots) = self.chat_engines.get_mut(addr) else {
             return false;
         };

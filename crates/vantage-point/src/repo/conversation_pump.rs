@@ -8,6 +8,7 @@ use crate::conversation::ConversationEvent;
 use crate::conversation::replay_log::{self, ReplayLogTap};
 use crate::conversation::replay_source::{AttachFuture, ReplayAttach, ReplayPort};
 use crate::protocol::RepoMessage;
+use crate::repo::session_title_watcher::SessionTitleHandle;
 use crate::repo::topic_router::TopicRouter;
 
 pub(crate) fn sanitize_conversation_event(event: ConversationEvent) -> Option<ConversationEvent> {
@@ -65,8 +66,36 @@ pub fn spawn_lane_conversation_pump(
 }
 
 /// session key を lane 名に埋めない — topic は per-lane で、session は message の別 field で運ぶ。
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_recovering_conversation_pump(
+    lane: String,
+    session: crate::lane::session_registry::SessionKey,
+    rx: broadcast::Receiver<ConversationEvent>,
+    topic_router: Arc<TopicRouter>,
+    replay_log: Option<ReplayLogTap>,
+    activity: Arc<std::sync::atomic::AtomicU64>,
+    turn_active: Arc<std::sync::atomic::AtomicBool>,
+    recover: Option<HistoryRecovery>,
+    replay: Option<ReplayPort>,
+) -> JoinHandle<()> {
+    spawn_recovering_conversation_pump_with_title_watcher(
+        lane,
+        session,
+        rx,
+        topic_router,
+        replay_log,
+        activity,
+        turn_active,
+        recover,
+        replay,
+        None,
+    )
+}
+
+/// 裏セッションタイトル監視ハンドル付きの conversation pump 起動入口。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
     lane: String,
     session: crate::lane::session_registry::SessionKey,
     mut rx: broadcast::Receiver<ConversationEvent>,
@@ -76,6 +105,7 @@ pub fn spawn_recovering_conversation_pump(
     turn_active: Arc<std::sync::atomic::AtomicBool>,
     recover: Option<HistoryRecovery>,
     mut replay: Option<ReplayPort>,
+    title_watcher: Option<Arc<SessionTitleHandle>>,
 ) -> JoinHandle<()> {
     let generation = topic_router.conversation_progress.begin(&lane, session);
     tokio::spawn(async move {
@@ -109,6 +139,7 @@ pub fn spawn_recovering_conversation_pump(
                         deliver_replay(&topic_router, &lane, session, init, attached).await
                     {
                         rx = next;
+                        replaying = false;
                         // 控えの真値に合わせる — 終わった turn を「実行中」のまま残すと idle の engine が寝かされない。
                         if let Some(in_flight) = in_flight {
                             turn_active.store(in_flight, std::sync::atomic::Ordering::Relaxed);
@@ -140,7 +171,13 @@ pub fn spawn_recovering_conversation_pump(
                         ConversationEvent::ReplayEnd { .. } => replaying = false,
                         _ => {}
                     }
+                    if !replaying && let Some(watcher) = title_watcher.as_ref() {
+                        watcher.observe_live_event(&event);
+                    }
                     if matches!(&event, ConversationEvent::TurnCompleted { .. }) && !replaying {
+                        if let Some(watcher) = title_watcher.as_ref() {
+                            let _ = watcher.on_turn_completed();
+                        }
                         let lane = lane.clone();
                         let event = event.clone();
                         let at = activity.load(std::sync::atomic::Ordering::Relaxed);
@@ -1463,5 +1500,137 @@ mod tests {
                 truncated: false,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn title_watcher_ignores_replay_and_triggers_on_live_turn_completed() {
+        use crate::lane::session_registry as registry;
+        use crate::repo::session_title_watcher::{
+            LocalTitleInfer, SessionTitleHandle, SessionTitleTarget, WatcherPolicy,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FixedInfer {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl LocalTitleInfer for FixedInfer {
+            async fn generate_title(
+                &self,
+                _prompt_context: &str,
+                _current_title: Option<&str>,
+            ) -> Option<String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Some("ライブ命名テスト".to_string())
+            }
+
+            async fn embed_text(&self, _text: &str) -> Option<Vec<f32>> {
+                None
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let infer = Arc::new(FixedInfer {
+            calls: AtomicUsize::new(0),
+        });
+        let notified = Arc::new(tokio::sync::Notify::new());
+        let notified_c = Arc::clone(&notified);
+        let watcher = Arc::new(SessionTitleHandle::with_components(
+            SessionTitleTarget {
+                state_dir: tmp.path().to_path_buf(),
+                repo: "vp".to_string(),
+                lane: "lead".to_string(),
+                default_agent: "claude".to_string(),
+                session: 1,
+                cwd: None,
+            },
+            WatcherPolicy::default(),
+            infer.clone(),
+            Some(Arc::new(move || notified_c.notify_one())),
+            true,
+        ));
+
+        let router = Arc::new(TopicRouter::new());
+        let (_id, mut topic) = router
+            .subscribe("repo/conversation/data/vp~lane~lead/event")
+            .await;
+        let (tx, rx) = broadcast::channel::<ConversationEvent>(32);
+        let pump = spawn_recovering_conversation_pump_with_title_watcher(
+            "vp/lane/lead".into(),
+            1,
+            rx,
+            router,
+            None,
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
+            None,
+            Some(watcher),
+        );
+
+        // 1. Replay 中のイベントは完全に無視されること
+        tx.send(ConversationEvent::ReplayStart).unwrap();
+        tx.send(ConversationEvent::UserMessage {
+            text: "過去プロンプト".into(),
+        })
+        .unwrap();
+        tx.send(ConversationEvent::MessageChunk {
+            text: "過去応答".into(),
+        })
+        .unwrap();
+        tx.send(ConversationEvent::TurnCompleted {
+            session_id: "s1".into(),
+            cost_usd: None,
+            context_tokens: None,
+            context_window: None,
+        })
+        .unwrap();
+        tx.send(ConversationEvent::ReplayEnd { in_flight: false })
+            .unwrap();
+
+        for _ in 0..5 {
+            let _ = next_event(&mut topic).await;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            infer.calls.load(Ordering::SeqCst),
+            0,
+            "replay 中の TurnCompleted で誤発火しないこと"
+        );
+        assert_eq!(
+            registry::load_in(tmp.path(), "vp", "lead", "claude").sessions[0].title,
+            None
+        );
+
+        // 2. Live の UserMessage + MessageChunk + TurnCompleted で裏自動命名と通知が発火すること
+        tx.send(ConversationEvent::UserMessage {
+            text: "セッション自動命名をテストして".into(),
+        })
+        .unwrap();
+        tx.send(ConversationEvent::MessageChunk {
+            text: "はい、確認します。".into(),
+        })
+        .unwrap();
+        tx.send(ConversationEvent::TurnCompleted {
+            session_id: "s1".into(),
+            cost_usd: None,
+            context_tokens: None,
+            context_window: None,
+        })
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), notified.notified())
+            .await
+            .expect("裏命名の完了通知が届くこと");
+        pump.abort();
+
+        let reg = registry::load_in(tmp.path(), "vp", "lead", "claude");
+        assert_eq!(reg.sessions[0].title.as_deref(), Some("ライブ命名テスト"));
+        assert_eq!(
+            reg.sessions[0].title_origin,
+            Some(registry::TitleOrigin::Auto)
+        );
+        assert_eq!(infer.calls.load(Ordering::SeqCst), 1);
     }
 }

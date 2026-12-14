@@ -124,6 +124,14 @@ pub(crate) async fn start_repo(
             .map_err(anyhow::Error::msg)?;
     }
 
+    let system_event_tx = tokio::sync::broadcast::channel::<super::lane::SystemEvent>(64).0;
+    let projection_notify: crate::repo::session_title_watcher::TitleUpdateNotifier = {
+        let tx = system_event_tx.clone();
+        Arc::new(move || {
+            let _ = tx.send(super::lane::SystemEvent::LanesProjectionChanged);
+        })
+    };
+
     let state = Arc::new(RepoState {
         replay_flights: crate::repo::state::ReplayFlights::default(),
         hub,
@@ -135,9 +143,10 @@ pub(crate) async fn start_repo(
         vpdb: vpdb.clone(),
         lane_pool: Arc::new(RwLock::new(
             super::lane::LanePool::with_root(repo_name_for_remote.clone(), repo_dir.clone())
-                .with_conversation_progress(topic_router.conversation_progress.clone()),
+                .with_conversation_progress(topic_router.conversation_progress.clone())
+                .with_projection_notify(projection_notify),
         )),
-        system_event_tx: tokio::sync::broadcast::channel::<super::lane::SystemEvent>(64).0,
+        system_event_tx,
         terminal_pumps: Arc::new(RwLock::new(std::collections::HashMap::new())),
         editor_pending: Default::default(),
         #[cfg(test)]
