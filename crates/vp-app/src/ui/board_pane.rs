@@ -10,13 +10,14 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::{Arc, LazyLock};
 
 use creo_ui::tokens::Rgb;
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
     CreoIconSize, CreoListGap, CreoPill, CreoPillShape, CreoPillSize, CreoPillVariant,
-    CreoScrollList, CreoSurface, CreoTheme, SurfaceElevation, SurfacePadding, logical_px, to_hsla,
-    to_rgba, tokens,
+    CreoScrollList, CreoSurface, CreoTheme, SurfaceElevation, SurfacePadding, logical_px,
+    readable_brand_text, to_hsla, to_rgba, tokens,
 };
 use gpui::{
     AnyElement, Bounds, ClipboardItem, Context, InteractiveElement, IntoElement, ParentElement,
@@ -80,16 +81,49 @@ impl BoardWidthMode {
             Self::Maximized => Self::Split,
         }
     }
-
+    /// ズーム率（%）。Split = 50、Wide = 65、Maximized = 100。
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub const fn zoom_percent(self) -> u8 {
         match self {
-            Self::Split => "50%",
-            Self::Wide => "65%",
-            Self::Maximized => "最大化",
+            Self::Split => 50,
+            Self::Wide => 65,
+            Self::Maximized => 100,
+        }
+    }
+
+    /// アイコンボタンの aria-label（現在の段階と、クリックで次に何が起きるか）。
+    #[must_use]
+    pub const fn aria_label(self) -> &'static str {
+        match self {
+            Self::Split => "Board ズーム: 50% (標準分割 — クリックで 65% に拡大)",
+            Self::Wide => "Board ズーム: 65% (ワイド — クリックで最大化)",
+            Self::Maximized => "Board ズーム: 100% (最大化 — クリックで 50% に戻す)",
+        }
+    }
+
+    /// 段階を示すレンズアイコン（Phosphor）。Split = 標準、Wide = ＋、Maximized = −（クリックで戻す）。
+    #[must_use]
+    pub fn icon_svg(self) -> Arc<[u8]> {
+        match self {
+            Self::Split => Arc::clone(&SVG_ZOOM_SPLIT),
+            Self::Wide => Arc::clone(&SVG_ZOOM_WIDE),
+            Self::Maximized => Arc::clone(&SVG_ZOOM_MAXIMIZED),
         }
     }
 }
+
+// Phosphor Icons Regular（MIT、256×256）。`chat/user_icon.rs` と同じく `fill="#000000"` の
+// アルファマスクにして、テーマ色で tint する。
+/// Phosphor `magnifying-glass`
+const SVG_ZOOM_SPLIT_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="#000000"><path d="M229.66,218.34l-50.07-50.06a88.11,88.11,0,1,0-11.31,11.31l50.06,50.07a8,8,0,0,0,11.32-11.32ZM40,112a72,72,0,1,1,72,72A72.08,72.08,0,0,1,40,112Z"/></svg>"##;
+/// Phosphor `magnifying-glass-plus`
+const SVG_ZOOM_WIDE_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="#000000"><path d="M152,112a8,8,0,0,1-8,8H120v24a8,8,0,0,1-16,0V120H80a8,8,0,0,1,0-16h24V80a8,8,0,0,1,16,0v24h24A8,8,0,0,1,152,112Zm77.66,117.66a8,8,0,0,1-11.32,0l-50.06-50.07a88.11,88.11,0,1,1,11.31-11.31l50.07,50.06A8,8,0,0,1,229.66,229.66ZM112,184a72,72,0,1,0-72-72A72.08,72.08,0,0,0,112,184Z"/></svg>"##;
+/// Phosphor `magnifying-glass-minus`
+const SVG_ZOOM_MAXIMIZED_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="#000000"><path d="M152,112a8,8,0,0,1-8,8H80a8,8,0,0,1,0-16h64A8,8,0,0,1,152,112Zm77.66,117.66a8,8,0,0,1-11.32,0l-50.06-50.07a88.11,88.11,0,1,1,11.31-11.31l50.07,50.06A8,8,0,0,1,229.66,229.66ZM112,184a72,72,0,1,0-72-72A72.08,72.08,0,0,0,112,184Z"/></svg>"##;
+static SVG_ZOOM_SPLIT: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_ZOOM_SPLIT_BYTES));
+static SVG_ZOOM_WIDE: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_ZOOM_WIDE_BYTES));
+static SVG_ZOOM_MAXIMIZED: LazyLock<Arc<[u8]>> =
+    LazyLock::new(|| Arc::from(SVG_ZOOM_MAXIMIZED_BYTES));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavigationDecision {
@@ -1024,6 +1058,73 @@ pub(crate) fn active_lane_board_snapshot(
         .unwrap_or_default()
 }
 
+/// 幅トグル（50% → 65% → 100%）。固定正方形のアイコンボタンで、段階ごとにトーンを変えて現在位置を示す。
+/// Split = Ghost、Wide = Secondary、Maximized = Selected。ボタン幅は段階で変わらない。
+fn render_width_toggle(
+    width_mode: BoardWidthMode,
+    theme: &CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> impl IntoElement {
+    let (base_bg, border, hover_bg, active_bg, icon_color) = match width_mode {
+        BoardWidthMode::Split => (
+            None,
+            None,
+            theme.surface_bg_subtle,
+            theme.surface_bg_emphasis,
+            to_hsla(theme.text_secondary),
+        ),
+        BoardWidthMode::Wide => (
+            Some(theme.surface_surface),
+            Some(theme.surface_border),
+            theme.surface_bg_emphasis,
+            theme.surface_bg_subtle,
+            to_hsla(theme.text_primary),
+        ),
+        BoardWidthMode::Maximized => (
+            Some(theme.brand_primary_subtle),
+            Some(theme.brand_primary),
+            theme.surface_bg_emphasis,
+            theme.surface_bg_subtle,
+            readable_brand_text(theme, theme.brand_primary_subtle).into(),
+        ),
+    };
+    let hover_bg = to_rgba(hover_bg);
+    let active_bg = to_rgba(active_bg);
+    let focus_ring = to_rgba(theme.focus_ring_color);
+
+    let mut btn = div()
+        .id("board-width-btn")
+        .role(Role::Button)
+        .aria_label(width_mode.aria_label())
+        .focusable()
+        .tab_stop(true)
+        .flex_shrink_0()
+        .w(logical_px(tokens::LAYOUT_TARGET_FOCUS))
+        .h(logical_px(tokens::LAYOUT_TARGET_FOCUS))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer();
+    if let Some(bg) = base_bg {
+        btn = btn.bg(to_rgba(bg));
+    }
+    if let Some(c) = border {
+        btn = btn.border_1().border_color(to_rgba(c));
+    }
+    btn.hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(active_bg))
+        .focus_visible(move |s| s.border_2().border_color(focus_ring))
+        .child(
+            CreoIcon::from_svg_bytes(width_mode.icon_svg())
+                .size(CreoIconSize::S)
+                .color(icon_color),
+        )
+        .on_click(cx.listener(|shell, _ev, _win, cx| {
+            shell.cycle_board_width_mode(cx);
+        }))
+}
+
 pub(crate) fn render_board_pane(
     shell: &mut VpShell,
     repo_path: &str,
@@ -1125,18 +1226,39 @@ pub(crate) fn render_board_pane(
     }
 
     actions = actions
+        .child(render_width_toggle(width_mode, &theme, cx))
         .child(
-            CreoButton::new("board-width-btn", width_mode.label())
-                .variant(CreoButtonVariant::Secondary)
-                .size(CreoButtonSize::S)
-                .on_click(cx.listener(|shell, _ev, _win, cx| {
-                    shell.cycle_board_width_mode(cx);
-                })),
-        )
-        .child(
-            CreoButton::new("board-close-btn", "✕")
-                .variant(CreoButtonVariant::Ghost)
-                .size(CreoButtonSize::S)
+            div()
+                .id("board-close-btn")
+                .role(Role::Button)
+                .aria_label("Board を閉じる")
+                .focusable()
+                .tab_stop(true)
+                .flex_shrink_0()
+                .w(logical_px(tokens::LAYOUT_TARGET_FOCUS))
+                .h(logical_px(tokens::LAYOUT_TARGET_FOCUS))
+                .rounded(logical_px(tokens::RADIUS_XS))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover({
+                    let bg = to_rgba(theme.surface_bg_subtle);
+                    move |s| s.bg(bg)
+                })
+                .active({
+                    let bg = to_rgba(theme.surface_bg_emphasis);
+                    move |s| s.bg(bg)
+                })
+                .focus_visible({
+                    let ring = to_rgba(theme.focus_ring_color);
+                    move |s| s.border_2().border_color(ring)
+                })
+                .child(
+                    CreoIcon::new(CreoIconName::Close)
+                        .size(CreoIconSize::S)
+                        .color(to_hsla(theme.text_secondary)),
+                )
                 .on_click(cx.listener(|shell, _ev, _win, cx| {
                     shell.close_board(cx);
                 })),
@@ -1720,6 +1842,34 @@ mod tests {
             created_at: "2026-12-10T10:00:00Z".into(),
             updated_at: None,
         }
+    }
+
+    #[test]
+    fn board_width_mode_cycles_and_exposes_distinct_zoom_metadata() {
+        use BoardWidthMode::*;
+        assert_eq!(Split.next(), Wide);
+        assert_eq!(Wide.next(), Maximized);
+        assert_eq!(Maximized.next(), Split);
+        assert_eq!(
+            [Split, Wide, Maximized].map(BoardWidthMode::zoom_percent),
+            [50, 65, 100]
+        );
+        let labels = [Split, Wide, Maximized].map(BoardWidthMode::aria_label);
+        assert!(labels.iter().all(|l| !l.is_empty()));
+        assert!(labels[0] != labels[1] && labels[1] != labels[2] && labels[0] != labels[2]);
+    }
+
+    #[test]
+    fn board_width_mode_zoom_icons_are_valid_distinct_phosphor_masks() {
+        use BoardWidthMode::*;
+        let icons = [Split, Wide, Maximized].map(BoardWidthMode::icon_svg);
+        for bytes in &icons {
+            let text = std::str::from_utf8(bytes).expect("utf-8");
+            assert!(text.contains(r#"viewBox="0 0 256 256""#));
+            assert!(text.contains(r##"fill="#000000""##));
+            assert!(!text.contains("currentColor"));
+        }
+        assert!(icons[0] != icons[1] && icons[1] != icons[2] && icons[0] != icons[2]);
     }
 
     #[test]
