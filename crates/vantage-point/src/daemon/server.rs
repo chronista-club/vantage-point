@@ -486,6 +486,7 @@ fn apply_settings_set(
 }
 
 pub(crate) async fn handle_daemon_control(
+    state: &DaemonState,
     daemon_cap: &Arc<RwLock<crate::capability::RepoManagerCapability>>,
     creo_actions: &crate::creo::client::CreoActionsCache,
     machine_devices: &MidiDevices,
@@ -818,6 +819,11 @@ pub(crate) async fn handle_daemon_control(
         }
         // vp-app の liveness probe。passive subscriber だけだと dead 検知が QUIC idle timeout 60s 任せになる。
         "ping" => Ok(serde_json::json!({ "pong": true })),
+        // HTTP `/api/health` と同一の応答。loopback TCP :32000 が別プロセスに横取りされても vp-app が診断できる内部口。
+        "health" => {
+            serde_json::to_value(crate::repo::http::health::build_health_response(state).await)
+                .map_err(|e| e.to_string())
+        }
         other => Err(format!("不明なメソッド: daemon-control.{}", other)),
     }
 }
@@ -2104,9 +2110,11 @@ pub(crate) async fn register_daemon_channels(server: &ProtocolServer, state: &Ar
         #[cfg(not(feature = "midi"))]
         let machine_devices: MidiDevices = None;
         let link = state.link.clone();
+        let health_state = Arc::clone(state);
         server
             .register_channel("daemon-control", {
                 move |_ctx, stream| {
+                    let health_state = health_state.clone();
                     let daemon_cap = daemon_cap.clone();
                     let creo_actions = creo_actions.clone();
                     let machine_devices = machine_devices.clone();
@@ -2125,6 +2133,7 @@ pub(crate) async fn register_daemon_channels(server: &ProtocolServer, state: &Ar
                             let method = msg.method.clone();
                             let request_id = msg.id;
                             let result = handle_daemon_control(
+                                &health_state,
                                 &daemon_cap,
                                 &creo_actions,
                                 &machine_devices,
@@ -2340,6 +2349,7 @@ mod tests {
         let devices = Some(Arc::clone(&registry));
         let actions = crate::creo::client::CreoActionsCache::new();
         let status = handle_daemon_control(
+            &DaemonState::new(),
             &cap,
             &actions,
             &devices,
@@ -2351,6 +2361,7 @@ mod tests {
         assert_eq!(status["connected"], false);
         assert!(status["snapshot"].is_null());
         let invalid = handle_daemon_control(
+            &DaemonState::new(),
             &cap,
             &actions,
             &devices,
@@ -2359,7 +2370,7 @@ mod tests {
         )
         .await;
         assert!(invalid.unwrap_err().contains("expected_revision"));
-        let disconnected = handle_daemon_control(&cap, &actions, &devices, "devices/midi-use", serde_json::json!({"set":{"gear_id":"roto","enabled":true,"expected_revision":3,"takeover":true}})).await;
+        let disconnected = handle_daemon_control(&DaemonState::new(), &cap, &actions, &devices, "devices/midi-use", serde_json::json!({"set":{"gear_id":"roto","enabled":true,"expected_revision":3,"takeover":true}})).await;
         assert!(disconnected.is_err());
         assert!(registry.read().await.midi_snapshot.is_none());
     }
@@ -2374,6 +2385,7 @@ mod tests {
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         handle_daemon_control(
+            &DaemonState::new(),
             cap,
             &crate::creo::client::CreoActionsCache::new(),
             &None,
@@ -2381,6 +2393,19 @@ mod tests {
             payload,
         )
         .await
+    }
+
+    /// loopback TCP が横取りされても QUIC で HTTP `/api/health` と同じ形が読めること（vp-app のフォールバック口）。
+    #[tokio::test]
+    async fn daemon_control_health_returns_same_shape_as_http_health() {
+        let cap = new_daemon_cap();
+        let resp = control(&cap, "health", serde_json::json!({}))
+            .await
+            .expect("health arm が無いと vp-app の QUIC フォールバックが成立しない");
+        assert_eq!(resp["status"], "ok");
+        assert_eq!(resp["version"], env!("CARGO_PKG_VERSION"));
+        assert!(resp["started_at"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(resp["auth_targets"].is_object());
     }
 
     #[tokio::test]

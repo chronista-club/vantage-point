@@ -57,6 +57,12 @@ pub struct HealthResponse {
 }
 
 pub async fn health_handler(State(state): State<Arc<DaemonState>>) -> Json<HealthResponse> {
+    Json(build_health_response(&state).await)
+}
+
+/// HTTP `/api/health` と Unison `daemon-control.health` が同じ実体を返すための共有入口。
+/// loopback TCP が別プロセスに横取りされても、vp-app は QUIC 側で同一の応答を読める。
+pub(crate) async fn build_health_response(state: &DaemonState) -> HealthResponse {
     let services = {
         let mut map = std::collections::HashMap::new();
         #[cfg(feature = "midi")]
@@ -114,7 +120,7 @@ pub async fn health_handler(State(state): State<Arc<DaemonState>>) -> Json<Healt
 
     let actions_snapshot = state.creo_actions.get();
 
-    Json(HealthResponse {
+    HealthResponse {
         world_path: crate::resolve::world_dir(),
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
@@ -138,7 +144,7 @@ pub async fn health_handler(State(state): State<Arc<DaemonState>>) -> Json<Healt
         actions_sidebar_error: actions_snapshot.sidebar_error,
         actions_error: actions_snapshot.error,
         actions_imported: actions_snapshot.imported,
-    })
+    }
 }
 
 fn auth_target_states() -> std::collections::BTreeMap<String, String> {

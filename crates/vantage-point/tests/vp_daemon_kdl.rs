@@ -203,6 +203,9 @@ const DAEMON_CONTROL_OMITTED_BY_DESIGN: &[&str] = &[
     "host/farewell_reclaimed",
     "hub/reconnect",
     "ping",
+    // vp-app 内部のフォールバック口（`ping` と同種）。HTTP `/api/health` と同一の応答で、loopback TCP :32000 が
+    // 別プロセスに横取りされた時に QUIC 経由で診断を続けるためだけにある。agent の合成 tool には公開しない。
+    "health",
     // lease の変更は使用中の機材を取り上げうるため、人の明示操作に限定する。
     "devices/midi-use",
     "devices/midi-nanokontrol",
