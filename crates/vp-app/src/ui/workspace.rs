@@ -19,7 +19,8 @@ use gpui::{
 
 use super::VpShell;
 use super::lanes_panel::{
-    is_sub_lane, lane_branch_trimmed, render_lane_agent_icon, render_lead_compass,
+    is_lane_needs_you, is_sub_lane, lane_branch_trimmed, lane_repo_icon_ctx,
+    render_lane_agent_icon, render_lead_compass,
 };
 use super::workspace_panes::{
     SessionAttention, TabClick, resolve_session_attention, session_mode_label, session_tab_text,
@@ -468,10 +469,24 @@ pub(crate) fn render_workspace(
         }
         if !repo_display.is_empty() {
             // Compass → Repo アイコン → Repo 名（アイコンは Repo 名の直前）
+            // Luau アイコンの ctx: 表示中の lane が代表（フォーカス中）
+            let icon_ctx = lane_repo_icon_ctx(
+                shell,
+                &theme,
+                &repo_path,
+                &lane,
+                is_lane_needs_you(&shell.ui.sidebar_state, &shell.ui.wire_unread_counts, &lane),
+                true,
+                super::ambient_path::AmbientTuning::from_metrics(
+                    &super::editor_host::read_editor_metrics(&shell.editor_host, cx),
+                    cx.creo_reduced_motion(),
+                ),
+            );
             repo_cluster = repo_cluster.children(super::repo_icon::repo_icon_element(
                 &repo_badge,
                 super::repo_icon::REPO_ICON_WORKSPACE_PX,
                 to_rgba(theme.text_tertiary),
+                &icon_ctx,
             ));
             repo_cluster = repo_cluster.child(
                 div()

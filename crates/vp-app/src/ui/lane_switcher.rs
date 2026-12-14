@@ -26,7 +26,8 @@ use super::lanes_panel::{
     ordered_repos, render_lead_compass,
 };
 use super::midi_navigation::parse_hex_rgba;
-use super::repo_icon::{REPO_ICON_FIGURE_PX, REPO_ICON_GROUND_PX, repo_icon_element};
+use super::repo_icon::{REPO_ICON_FIGURE_PX, REPO_ICON_GROUND_PX, RepoIconCtx, repo_icon_element};
+use super::repo_icon_luau::{IconRhythm, IconState};
 use super::{NavSection, SwitcherCancel, SwitcherConfirm, SwitcherDown, SwitcherUp, VpShell};
 use crate::pane::SidebarState;
 
@@ -199,6 +200,21 @@ pub fn collect_switcher_candidates(
 
     running_candidates.extend(stopped_candidates);
     running_candidates
+}
+
+/// 候補の Repo アイコンの状態（Luau の `ctx.state`。calculation）。停止中の Repo → paused、
+/// 応答待ち → 稼働中 → 待機。
+#[must_use]
+pub(crate) fn switcher_icon_state(cand: &SwitcherCandidate) -> IconState {
+    if cand.is_stopped_repo {
+        IconState::Paused
+    } else if cand.needs_you {
+        IconState::NeedsYou
+    } else if cand.working {
+        IconState::Working
+    } else {
+        IconState::Idle
+    }
 }
 
 /// 行の図（主役）と地（添え）を決める（calculation）。
@@ -691,6 +707,14 @@ pub(crate) fn render_lane_switcher_overlay(
 
             // `.vp.kdl` のアイコン（Repo 名の直前。Repo が図なら図の大きさ、地なら地の大きさ）
             let badge = shell.repo_badge(&cand.repo_path);
+            // Luau アイコンの ctx。⌘K は一時的な overlay なので拍は渡さない（静止。フレームも要求しない）
+            let icon_ctx = RepoIconCtx::new(
+                &theme,
+                switcher_icon_state(&cand),
+                super::lanes_panel::repo_sub_lane_count(&shell.ui.sidebar_state, &cand.repo_path),
+                is_selected,
+                IconRhythm::STILL,
+            );
             if !cand.is_stopped_repo
                 && let Some((figure, ground)) = switcher_figure_ground(&cand)
             {
@@ -699,6 +723,7 @@ pub(crate) fn render_lane_switcher_overlay(
                         &badge,
                         REPO_ICON_FIGURE_PX,
                         to_rgba(theme.text_primary),
+                        &icon_ctx,
                     ));
                 }
                 top_line = top_line.child(
@@ -730,6 +755,7 @@ pub(crate) fn render_lane_switcher_overlay(
                             &badge,
                             REPO_ICON_GROUND_PX,
                             to_rgba(theme.text_tertiary),
+                            &icon_ctx,
                         ));
                     }
                     top_line = top_line.child(
@@ -758,7 +784,7 @@ pub(crate) fn render_lane_switcher_overlay(
                 };
                 top_line = match (
                     cand.is_stopped_repo,
-                    repo_icon_element(&badge, REPO_ICON_FIGURE_PX, tertiary),
+                    repo_icon_element(&badge, REPO_ICON_FIGURE_PX, tertiary, &icon_ctx),
                 ) {
                     (true, Some(icon)) => top_line
                         .child(div().flex_shrink_0().child(label("▶".to_string())))
@@ -979,6 +1005,18 @@ mod tests {
             working: false,
             is_stopped_repo: false,
         }
+    }
+
+    #[test]
+    fn switcher_icon_state_prefers_stopped_then_needs_you_then_working() {
+        let mut c = lane_cand(true, "lead", None);
+        assert_eq!(switcher_icon_state(&c), IconState::Idle);
+        c.working = true;
+        assert_eq!(switcher_icon_state(&c), IconState::Working);
+        c.needs_you = true;
+        assert_eq!(switcher_icon_state(&c), IconState::NeedsYou);
+        c.is_stopped_repo = true;
+        assert_eq!(switcher_icon_state(&c), IconState::Paused);
     }
 
     #[test]

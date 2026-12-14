@@ -53,8 +53,10 @@ use super::lanes_tree::{
 };
 pub use super::midi_navigation::parse_hex_rgba;
 use super::repo_icon::{
-    REPO_ICON_FIGURE_PX, REPO_ICON_GROUND_PX, REPO_ICON_PAUSED_PX, repo_icon_element,
+    REPO_ICON_FIGURE_PX, REPO_ICON_GROUND_PX, REPO_ICON_PAUSED_PX, RepoIconCtx,
+    icon_state_from_activity, repo_icon_element,
 };
+use super::repo_icon_luau::{IconRhythm, IconState};
 use crate::chat::model::ChatState;
 use crate::daemon_wire::{LaneInfo, LaneSessionEntryWire};
 use crate::generated::sidebar_ipc::LocalUrlsResult;
@@ -4497,6 +4499,55 @@ fn current_is_busy(
         })
 }
 
+/// Repo の sub-lane の数（Luau アイコンの `ctx.sub_count`）。
+pub(crate) fn repo_sub_lane_count(state: &SidebarState, repo_path: &str) -> usize {
+    state
+        .lanes_by_repo
+        .get(repo_path)
+        .map_or(0, |lanes| lanes.iter().filter(|l| is_sub_lane(l)).count())
+}
+
+/// 1 つの lane の稼働の状態（Luau アイコンの `ctx.state` と拍に使う）。応答待ち → 稼働中 → 待機の順。
+fn lane_icon_activity(
+    lane: &LaneInfo,
+    needs_you: bool,
+    chat_models: &HashMap<String, HashMap<u32, ChatState>>,
+) -> AmbientFlowActivity {
+    if needs_you {
+        AmbientFlowActivity::NeedsYou
+    } else if is_lane_working(lane) || !running_subagents_of_lane(lane, chat_models).is_empty() {
+        AmbientFlowActivity::Active
+    } else {
+        AmbientFlowActivity::Calm
+    }
+}
+
+/// lane 1 本を代表にした Luau アイコンの ctx（PROCESSINGS の行 / Workspace ヘッダ）。
+///
+/// 状態はその lane（応答待ち → 稼働中 → 待機）、`sub_count` は Repo の sub-lane 数。拍は稼働中・応答待ちで
+/// reduced motion でない時だけ取る（アイコン自身はフレームを要求しない）。
+pub(crate) fn lane_repo_icon_ctx(
+    shell: &VpShell,
+    theme: &creo_ui_gpui::CreoTheme,
+    repo_path: &str,
+    lane: &LaneInfo,
+    needs_you: bool,
+    active: bool,
+    tuning: AmbientTuning,
+) -> RepoIconCtx {
+    let (state, rhythm) = icon_state_from_activity(
+        lane_icon_activity(lane, needs_you, &shell.ui.chat_models),
+        tuning,
+    );
+    RepoIconCtx::new(
+        theme,
+        state,
+        repo_sub_lane_count(&shell.ui.sidebar_state, repo_path),
+        active,
+        rhythm,
+    )
+}
+
 fn render_focus_repo_card(
     shell: &VpShell,
     focus: &FocusRepoView,
@@ -4540,6 +4591,24 @@ fn render_focus_repo_card(
 
     // `.vp.kdl` の表示名・アイコン（無ければ従来の文字だけ）
     let badge = shell.repo_badge(&repo.path);
+    let tuning = AmbientTuning::from_metrics(&metrics, reduced_motion);
+    let top_activity = current_top_activity(
+        focus,
+        &shell.ui.sidebar_state,
+        &shell.ui.wire_unread_counts,
+        &shell.ui.chat_models,
+    );
+    // Luau アイコンの ctx: CURRENT の Repo はフォーカス中。拍は上縁の彗星（同じ activity）に相乗りする
+    let icon_ctx = {
+        let (state, rhythm) = icon_state_from_activity(top_activity, tuning);
+        RepoIconCtx::new(
+            &theme,
+            state,
+            repo_sub_lane_count(&shell.ui.sidebar_state, &repo.path),
+            true,
+            rhythm,
+        )
+    };
 
     // Ground repo header: dot + [icon] + repo.name + count on left; ground-toned ⏸ / + / ↻ / 🗑 on right。
     // ラベル行の高さを固定し、dot が常に縦中央（第 1 段の幹の生え際の基準）に来るようにする。
@@ -4564,6 +4633,7 @@ fn render_focus_repo_card(
             &badge,
             REPO_ICON_FIGURE_PX,
             to_rgba(theme.text_secondary),
+            &icon_ctx,
         ))
         .child(
             div()
@@ -4718,7 +4788,6 @@ fn render_focus_repo_card(
     };
 
     let has_children = focus.root_lane.is_some() || !focus.sub_lanes.is_empty();
-    let tuning = AmbientTuning::from_metrics(&metrics, reduced_motion);
     let trunk_style = TreeGuideStyle::for_branch(&theme, tuning, BranchFlags::default(), 0.0);
 
     // Level 0: Project ヘッダー。子がいれば dot の真下から第 1 段の幹を下ろす。
@@ -4896,12 +4965,7 @@ fn render_focus_repo_card(
                 .child(super::ambient_path::render_current_top_comet(
                     CURRENT_TOP_COMET_H_PX,
                     to_rgba(theme.brand_primary),
-                    current_top_activity(
-                        focus,
-                        &shell.ui.sidebar_state,
-                        &shell.ui.wire_unread_counts,
-                        &shell.ui.chat_models,
-                    ),
+                    top_activity,
                     tuning,
                 )),
         );
@@ -4994,6 +5058,8 @@ fn render_flat_current_row(
                         &starting_badge,
                         REPO_ICON_FIGURE_PX,
                         to_rgba(theme.text_secondary),
+                        // 起動中で lane がまだ届いていない = 待機・拍なし
+                        &RepoIconCtx::new(&theme, IconState::Idle, 0, false, IconRhythm::STILL),
                     ))
                     .child(
                         div()
@@ -5062,6 +5128,16 @@ fn render_flat_current_row(
     let needs_you = is_lane_needs_you(&shell.ui.sidebar_state, &shell.ui.wire_unread_counts, lane);
     let neon = lane_neon(is_active, needs_you, wire_unread);
     let row_style = NeonRowStyle::new(neon, &theme);
+    // Luau アイコンの ctx（この行の lane の状態。拍は稼働中・応答待ちの時だけ、他の部品のフレームに相乗り）
+    let icon_ctx = lane_repo_icon_ctx(
+        shell,
+        &theme,
+        &repo_path,
+        lane,
+        needs_you,
+        is_active,
+        AmbientTuning::from_metrics(&metrics, cx.creo_reduced_motion()),
+    );
     let flat_dot_state = if row.is_resuming {
         PresenceState::Reconnecting
     } else {
@@ -5107,7 +5183,7 @@ fn render_flat_current_row(
         .children(if is_sub {
             None
         } else {
-            repo_icon_element(&badge, REPO_ICON_FIGURE_PX, row_style.title)
+            repo_icon_element(&badge, REPO_ICON_FIGURE_PX, row_style.title, &icon_ctx)
         })
         .child(
             div()
@@ -5151,6 +5227,7 @@ fn render_flat_current_row(
                     &badge,
                     REPO_ICON_GROUND_PX,
                     to_rgba(theme.text_tertiary).alpha(neon.meta_alpha()),
+                    &icon_ctx,
                 ));
             } else {
                 ground = ground.child(render_lead_compass(10.0, neon.meta_alpha(), &theme));
@@ -5465,6 +5542,13 @@ fn render_paused_shelf(
                     &badge,
                     REPO_ICON_PAUSED_PX,
                     to_rgba(theme.text_secondary),
+                    &RepoIconCtx::new(
+                        &theme,
+                        IconState::Paused,
+                        repo_sub_lane_count(&shell.ui.sidebar_state, &repo.path),
+                        false,
+                        IconRhythm::STILL,
+                    ),
                 ))
                 .child(
                     div()

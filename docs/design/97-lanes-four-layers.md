@@ -52,7 +52,7 @@ name "Vantage Point"                         // 表示名の上書き（無け�
 icon "assets/brand/generated/app-icon.png"   // svg / png / jpg / jpeg / icns / *.appiconset / luau
 icon "assets/mark.svg" mode="mask"           // SVG の描き方: auto（既定）| mask | color
 icon preset="terminal"                       // 組み込みアイコン
-model "assets/world/repo.glb"                // World 3D 用の席（.glb / .gltf。描画は Wave 2 以降）
+model "assets/world/repo.glb"                // World 3D 用の席（.glb / .gltf。描画は将来の別 Wave）
 base-ref "main"                              // 以下は .vp/sub-files.kdl と同じ worktree 設定
 symlink ".env"
 copy "config/dev.toml"
@@ -113,7 +113,7 @@ repo に焼き込まず、mako の checkout の `.vp/sub-files.kdl` に置く（
 | SVG `mode="color"` / auto で多色 | resvg で長辺 64px の PNG に描いて（縦横比は保つ）、色のまま描く。gpui の SVG 画像は SVG 自身の大きさで描くため、表示に見合う大きさへここで揃える |
 | SVG `mode="mask"` / auto で単色 | 外部参照を落として parse した木を書き戻し、`CreoIcon::from_svg_bytes` でテーマ色に tint |
 | `preset="…"` | `UserChatIcon` の slug と creo-ui 組み込みの slug 表。未知の slug は出さない |
-| `.luau` | Wave 1 は受け口だけ（何も出さない） |
+| `.luau` | sandbox の Luau VM が返す 2D の図形を `gpui::canvas` + `PathBuilder` で描く（下の「Luau アイコン」） |
 
 auto の判定: SVG は信頼できない設定の usvg で 1 回だけ parse し、その木で判定する（文字列を自前で走査しない）。
 グラデーションがあれば多色（pattern・filter・clip-path・mask を含む木はそもそも描かない）。塗り / 線の色を集め、2 色目が見つかった時点で多色と
@@ -123,6 +123,116 @@ mask は同じ木を usvg の writer で書き戻したものを gpui に渡す�
 `<text>` だけ）はアイコンを出さない（文字だけ）。
 
 画像は行の文字色のアルファを不透明度に使う（消灯・非選択の行で画像だけが明るく浮かないように）。
+
+### Luau アイコン（Wave 2）
+
+実装は `crates/vp-app/src/ui/repo_icon_luau.rs`。`icon "icons/repo.luau"` は path-jail を通して読み
+（64 KiB まで、UTF-8）、読み込み時に VM を作って script を評価する。`RepoIconCache` の mtime 監視
+（2.5s ごと）は他のメディアと同じで、script を書き換えれば daemon の再起動なしに読み直す。
+
+script の形は `function render(ctx) return { … } end` か `return function(ctx) return { … } end`。
+
+`ctx`（読み取り専用。書き換えると失敗）:
+
+| キー | 値 |
+|---|---|
+| `state` | `"idle"` / `"working"` / `"needs_you"` / `"paused"` |
+| `sub_count` | その Repo の sub-lane の数 |
+| `active` | 選択中 / フォーカス中か（CURRENT と Workspace ヘッダは常に `true`、PROCESSINGS は選択中の行、⌘K は選択中の候補） |
+| `theme` | `"dark"` / `"light"` |
+| `rhythm` | `{ active, phase }`。`vp-rhythm` が動いている時（稼働中・応答待ちで reduced motion でない）だけ `active = true` と拍の位置 `0.0..1.0`。それ以外・`paused`・⌘K は `active = false, phase = 0.0` |
+
+状態の出どころ: CURRENT は上縁の彗星と同じ activity（どれかの lane が応答待ち → 稼働中 → 待機）、
+PROCESSINGS と Workspace ヘッダはその行 / 表示中の lane、PAUSED は `paused`、⌘K は候補の状態（停止中の
+Repo は `paused`）。
+
+戻り値は図形の配列（座標は `0.0..=1.0` に正規化、角度は radian・右が 0・時計回りが正）:
+
+| `kind` | 欄 |
+|---|---|
+| `circle` | `x` `y` `r`、`fill` / `stroke`、`width`、`alpha` |
+| `rect` | `x` `y` `w` `h`、`fill` / `stroke`、`width`、`alpha` |
+| `line` | `x1` `y1` `x2` `y2`、`stroke` / `color`、`width`、`alpha` |
+| `poly` | `points = {{x, y}, …}`（2〜64 点）、`closed`、`fill` / `stroke`、`width`、`alpha`。開いた poly は線で描く |
+| `ring` / `arc` | `x` `y` `r`、`start`、`sweep` か `end`（省略で 1 周）、`stroke` / `color`、`width`、`alpha`。48 分割 / 周の折れ線で描く |
+
+- 色: 省略・`"tint"` は呼び出し元の文字色、`"accent"`（brand primary）/ `"info"` / `"success"` /
+  `"warning"` / `"error"` / `"muted"`（text tertiary）/ `"#RRGGBB"` / `"#RRGGBBAA"`。`fill` / `stroke` の
+  両方が無い `circle` / `rect` / 閉じた `poly` は tint で塗る。最終の不透明度には必ず呼び出し元の
+  文字色のアルファを掛ける（消灯・非選択の行で浮かない）
+- `width` は一辺に対する比（既定 0.08、0.01〜0.5 に収める）、`alpha` は 0〜1 に収める。座標・半径・頂点は
+  `0.0..=1.0` に収め、さらに一辺の箱（`overflow_hidden`）の外には描かない
+- 図形は先頭の 64 個まで。型違い・`NaN` / `Inf`・知らない色・知らない `kind`・65 点以上の `poly` は、
+  その図形だけを捨てる。戻り値の table は rawget で読み、metamethod は走らせない
+- 描く図形が 1 つも無ければアイコンを出さない（文字だけ）。SVG パス文字列（`d="M…"`）とテキストは描かない
+
+sandbox（`vp-midi-script` の runtime に倣う）:
+
+- 読み込む標準ライブラリは base + `math` だけ。`string` / `table` は読み込まない（plain の `find` は文字列の
+  長さの積、比較関数なしの `sort` は長い文字列の memcmp の連続で、1 回の呼び出しが interrupt を挟まずに長く走り、
+  下の予算では止められない。Santa 2・3 巡目の実測で 1 回 2 秒超 / 370ms。アイコンは `out[#out + 1] = …` で書け、
+  `==` / `..` / `#` は使える）。`io` / `os` / `package` / `debug` も無く、base から `require` / `load` /
+  `loadstring` / `dofile` / `loadfile` / `getfenv` / `setfenv` / `print` / `collectgarbage` を消す。そのうえで
+  `Lua::sandbox(true)` で標準ライブラリと global を読み取り専用にする
+- script は text としてだけ読む（`ChunkMode::Text`）。mlua の既定の自動判定は、先頭が制御文字などのファイルを
+  bytecode として読み、Luau は bytecode を検証しないので、細工した 12 byte で process が落ちる
+- メモリは VM 全体で 2 MiB。使用量が半分を超えていたら評価の前に回収する（評価のたびのごみで、契約の内側の
+  script が上限に当たらないように）
+- 1 回の評価（読み込み / `render` 1 回）は、interrupt が来た時点で 25,000 回か 8ms を超えていれば打ち切る。
+  mlua の Luau 版には命令ごとの hook（`set_hook`）が無いので、関数呼び出しとループの後ろ向きジャンプで呼ばれる
+  interrupt を数え、時計も interrupt のたびに見る。上限は一度切れたら、その評価の以後の interrupt をすべて
+  失敗させる（`pcall` / `xpcall` で握りつぶして続けられない）
+- interrupt の無い一直線のコード（長い文字列の比較を何千行も並べる等）の間は止められない。1 回の評価の最悪は
+  script の長さ × 文字列の長さで縛られるだけ（64 KiB × 2 MiB で約 100ms、Santa 4 巡目の実測）。そこで時間の超過を一度起こした
+  script は、書き換えて読み直されるまで評価せず、何も描かない。超過したかは interrupt で観測した理由だけでなく、
+  評価の後に実測した時間（評価前の回収の後から数える）でも決める（`pcall` で握りつぶされて成功に見えるもの、
+  interrupt が来ないまま実行エラーで終わったもの、先に回数で切れたものも取りこぼさない。Santa 5 巡目）。細工した script が起こせるのは読み込みごとに 1 回だけになる。`.vp.kdl` の `post-setup` が確認なしに
+  走るのと同じ信頼の範囲（登録した repo）なので、この 1 回は sandbox の責務の外とする（lead 裁定 2026-12-14）
+- さらに script ごとに、VM で使った時間を 1 秒の窓あたり 20ms までに縛る。判定は評価を始める前なので、窓あたりの
+  最大は 20ms + 評価 1 回ぶん。使い切ったら窓が明けるまで VM を回さず、同じ状態（`state` / `sub_count` /
+  `active` / `theme`。拍の位相は除く）の直前の成功結果を出す（その状態で成功していなければ空。別の状態・別の面の
+  絵は混ぜない）。キャッシュには入れないので、窓が明けたら評価し直す。1 回の評価の上限だけでは、拍の位相
+  （新しい鍵）ごとに上限まで回る script や、成功と失敗を交互に返す script が毎フレーム時間を食えるため
+- 回数の超過・実行エラー・戻り値の型の失敗は、同じ入力なら同じく失敗するので空をその鍵にキャッシュする。
+  メモリの失敗はごみの量で揺れるのでキャッシュせず、次の描画でもう一度試す
+- 戻り値の `kind` と色の文字列は 32 byte まで（長い文字列は中身を読まずにその図形を捨てる。読み取りは VM の予算の外で、
+  長さに比例して時間を食うため）
+- 構文・実行・上限超過・戻り値の型の失敗は `tracing::warn!` を読み込みごとに 1 回だけ出し（時間の超過で止めた時は
+  もう 1 回）、何も描かない
+
+省 CPU（0 RAF）: アイコン自身は timer も `request_animation_frame` も持たない。拍の位置は CURRENT の
+上縁の彗星など、他の部品が要求したフレームに相乗りした時だけ進む（待機中・`paused`・reduced motion では
+フレームが来ないので静止）。評価結果は `(state, sub_count, active, theme, 拍の位置を 256 段に量子化したもの)`
+ごとにキャッシュし、同じ状態での再描画や、同じ鍵になる別の面では VM を回さない（`active` が違う面は鍵も
+違うので、それぞれ 1 回ずつ評価する）。script に渡す `phase` も
+量子化した値なので、同じ鍵には必ず同じ入力が入る。
+
+サンプル（`crates/vp-app/src/ui/repo_icon.rs` のテスト `luau_icon_resolves_and_reacts_to_ctx` と同じもの）:
+
+```lua
+-- icons/repo.luau — 状態で色が変わり、稼働中は拍に合わせて弧が回る
+function render(ctx)
+  local color = "muted"
+  if ctx.state == "working" then color = "accent"
+  elseif ctx.state == "needs_you" then color = "warning"
+  elseif ctx.state == "paused" then color = "muted" end
+  local out = {
+    { kind = "circle", x = 0.5, y = 0.5, r = 0.42, stroke = color, width = 0.1 },
+    { kind = "circle", x = 0.5, y = 0.5, r = 0.16, fill = color },
+  }
+  if ctx.rhythm.active then
+    local a = ctx.rhythm.phase * 2 * math.pi
+    out[#out + 1] = { kind = "arc", x = 0.5, y = 0.5, r = 0.42, start = a, sweep = math.pi / 2, stroke = "tint", width = 0.14 }
+  end
+  for i = 1, math.min(ctx.sub_count, 4) do
+    out[#out + 1] = { kind = "rect", x = 0.06 + (i - 1) * 0.24, y = 0.9, w = 0.16, h = 0.08, fill = "info" }
+  end
+  return out
+end
+```
+
+対象外: World 3D の `model`（`.glb` / `.gltf`）の描画、SVG パス文字列とテキスト、Luau アイコン専用の
+timer / RAF、`4×2` ピン・Titlebar ピル・`LaneSwitchHud` への表示。
 
 ### 置き場所 — Repo 名の直前
 
