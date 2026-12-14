@@ -200,7 +200,8 @@ pub fn appiconset_best(contents_json: &str) -> Option<String> {
 /// 描いてよい構造を先に決める（allowlist）。危ない要素を 1 つずつ禁止する形は、usvg / resvg の増幅
 /// （svgz の展開、pattern のタイル確保、`<use>` の展開）を後追いで塞ぎ続けることになるため:
 /// - gzip（svgz）は受けない（展開に上限が無く、8MiB の上限が圧縮後にしか効かない）
-/// - pattern・filter を含む木は描かない（pattern はタイルを rect × scale の大きさで確保し、上限が無い）
+/// - pattern・filter・clip-path・mask を含む木は描かない（pattern はタイルを rect × scale で確保し上限が無い。
+///   clip-path / mask は参照する group の数 × 中身で描画量を掛け算に増やす）
 /// - ノード数は [`MAX_SVG_NODES`] まで（`<use>` の展開で膨らんだ木を描かない）
 fn parse_untrusted_svg(svg: &[u8]) -> Option<resvg::usvg::Tree> {
     if svg.starts_with(&[0x1f, 0x8b]) {
@@ -208,8 +209,15 @@ fn parse_untrusted_svg(svg: &[u8]) -> Option<resvg::usvg::Tree> {
         return None;
     }
     let tree = resvg::usvg::Tree::from_data(svg, &untrusted_svg_options()).ok()?;
-    if !tree.patterns().is_empty() || !tree.filters().is_empty() {
-        tracing::warn!("repo icon: pattern / filter を含む SVG は出さない");
+    // clip path / mask は「参照する group の数 × 中身」で描画の仕事量を掛け算に増やし、usvg の一覧
+    // （clip_paths / masks）は 2 段目までしか集めないのでノード数でも縛れない。アイコンには要らないので描かない。
+    // 1 段目が一覧に載るので、何段つないでも一覧が空でなくなる
+    if !tree.patterns().is_empty()
+        || !tree.filters().is_empty()
+        || !tree.clip_paths().is_empty()
+        || !tree.masks().is_empty()
+    {
+        tracing::warn!("repo icon: pattern / filter / clip-path / mask を含む SVG は出さない");
         return None;
     }
     if svg_node_count_exceeds(&tree, MAX_SVG_NODES) {
@@ -244,7 +252,8 @@ fn svg_node_count_exceeds(tree: &resvg::usvg::Tree, limit: usize) -> bool {
 
 /// SVG（usvg の木）が単色（テーマ色で tint してよい）か。
 ///
-/// グラデーション・pattern・filter があれば多色。塗り / 線の色を集め、2 色目が見つかった時点で
+/// グラデーションがあれば多色（pattern・filter は [`parse_untrusted_svg`] で弾くので、ここの分岐は保険）。
+/// 塗り / 線の色を集め、2 色目が見つかった時点で
 /// 多色と決める（木の大きさに対して線形）。`currentColor` は usvg が解決済みの色として現れる。
 #[must_use]
 fn tree_is_monochrome(tree: &resvg::usvg::Tree) -> bool {
@@ -1106,6 +1115,17 @@ mod tests {
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><defs>{defs}</defs><use href="#l5"/></svg>"##
         );
         assert!(parse_untrusted_svg(bomb.as_bytes()).is_none());
+        // clip-path（3 段つないで中身を数え漏らさせる形）と mask
+        let mut rects = String::new();
+        for _ in 0..5000 {
+            rects.push_str(r#"<rect width="1" height="1"/>"#);
+        }
+        let clip_chain = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><defs><clipPath id="c">{rects}</clipPath><clipPath id="b" clip-path="url(#c)"><rect width="8" height="8"/></clipPath><clipPath id="a" clip-path="url(#b)"><rect width="8" height="8"/></clipPath></defs><g clip-path="url(#a)"><rect width="8" height="8" fill="#f00"/></g></svg>"##
+        );
+        assert!(parse_untrusted_svg(clip_chain.as_bytes()).is_none());
+        let mask = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><mask id="m"><rect width="8" height="8" fill="#fff"/></mask><rect width="8" height="8" fill="#000" mask="url(#m)"/></svg>"##;
+        assert!(parse_untrusted_svg(mask).is_none());
         // 普通のアイコンは通る
         let ok = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><path fill="#000" d="M0 0h4v4z"/></svg>"##;
         assert!(parse_untrusted_svg(ok).is_some());
