@@ -72,7 +72,7 @@ pub(crate) struct GuidedButtonStyle {
 pub(crate) const fn guided_depth(state: GuidedState) -> f32 {
     match state {
         GuidedState::Rest | GuidedState::Disabled => 0.0,
-        GuidedState::Hovered => 0.3,
+        GuidedState::Hovered => 0.13,
         GuidedState::Pressed => 1.0,
     }
 }
@@ -158,8 +158,8 @@ pub(crate) fn guided_button_style(
     let (guide_border, well_shade, cap_bg, highlight_amt, opacity) = match state {
         // 控えめなガイド線 + 深い受け皿の影で「押し込める厚み」を予告する
         GuidedState::Rest => (Rgba { a: 0.6, ..border }, 0.28, cap_rest, 0.16, 1.0),
-        // ガイド線が少し明るく反応し、影がわずかに浅くなる
-        GuidedState::Hovered => (mix(border, accent, 0.4), 0.22, cap_hover, 0.10, 1.0),
+        // depth 0.13 に合わせ、ガイド線がわずかに明るく反応して影が少しだけ浅くなる
+        GuidedState::Hovered => (mix(border, accent, 0.22), 0.26, cap_hover, 0.14, 1.0),
         // ツライチで収まった瞬間、ガイド線がキュッと明転し、天面は受け皿の陰に落ちる
         GuidedState::Pressed => (mix(border, accent, 0.85), 0.12, cap_pressed, 0.0, 1.0),
         GuidedState::Disabled => (
@@ -449,9 +449,10 @@ mod tests {
     fn depth_sinks_monotonically_and_pressed_seats_flush() {
         assert!(guided_depth(GuidedState::Rest) < guided_depth(GuidedState::Hovered));
         assert!(guided_depth(GuidedState::Hovered) < guided_depth(GuidedState::Pressed));
-        // hover は 25〜30% 程度の微沈下（約 1px）
+        // hover は depth 0.13 の微沈下（約 0.455px）
+        assert!((guided_depth(GuidedState::Hovered) - 0.13).abs() < 1e-6);
         let hover_px = GUIDED_TRAVEL_PX * guided_depth(GuidedState::Hovered);
-        assert!((0.8..=1.2).contains(&hover_px), "hover sink {hover_px}px");
+        assert!((0.4..=0.5).contains(&hover_px), "hover sink {hover_px}px");
         // 押下でガイドの内側にツライチ（下側の残りストローク 0）
         let st = guided_button_style(
             &CreoTheme::MINT_DARK,
