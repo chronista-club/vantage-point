@@ -4,6 +4,7 @@ pub mod actions_panel;
 pub mod agent_skills;
 pub mod ambient_path;
 pub mod board_pane;
+pub mod buffer;
 pub mod devices_panel;
 pub mod editor_host;
 pub mod lane_hud;
@@ -430,6 +431,7 @@ pub fn bind_shell_keys(cx: &mut App) {
     cx.bind_keys(section_keybindings(cfg!(target_os = "macos")));
     cx.bind_keys(promote_lead_keybindings(cfg!(target_os = "macos")));
     cx.bind_keys(switcher_context_keybindings());
+    buffer::bind_rich_text_keys(cx);
 
     cx.set_menus(vec![
         Menu {
@@ -1766,6 +1768,78 @@ impl Render for VpShell {
         }
 
         creo_ui_gpui::apply_creo_ui_font(root, window, cx)
+    }
+}
+
+impl VpShell {
+    /// Markdown 内のリンククリックを処理する。
+    ///
+    /// - `https://` / `http://`: 既存の [`Self::open_external_url`]（`webbrowser::open`）
+    /// - `file://`: 現在アクティブなレーンの workdir 配下の通常ファイルであれば、
+    ///   既存の [`Self::open_code_file`] で R-Rail の Code ビューアに開く
+    pub(crate) fn open_markdown_link(
+        &mut self,
+        preferred_lane: Option<&str>,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match buffer::classify_markdown_link(url) {
+            buffer::MarkdownLinkTarget::ExternalUrl(target) => {
+                self.open_external_url(target);
+            }
+            buffer::MarkdownLinkTarget::FilePath { path, .. } => {
+                if let Some((lane_addr, rel_path)) =
+                    self.resolve_file_link_in_active_lane(preferred_lane, &path)
+                {
+                    self.rrail_ui.open = true;
+                    self.rrail_ui.active_tab = rrail::RrailTab::Code;
+                    self.sync_rrail_subscriptions();
+                    self.open_code_file(lane_addr, rel_path, cx);
+                } else {
+                    tracing::debug!(
+                        path = %path.display(),
+                        "markdown file:// link is outside active lane workdir or not a regular file (ignored)"
+                    );
+                }
+            }
+            buffer::MarkdownLinkTarget::Unsupported => {
+                tracing::debug!(url = %url, "unsupported markdown link scheme (ignored)");
+            }
+        }
+    }
+
+    /// `rrail.rs` の Code ビューアは `active_lane_address` と一致する `last_code_file` のみ
+    /// 表示するため、現在アクティブなレーンの workdir 配下に限定して解決する。
+    fn resolve_file_link_in_active_lane(
+        &self,
+        preferred_lane: Option<&str>,
+        target: &std::path::Path,
+    ) -> Option<(String, String)> {
+        let active_lane = self.ui.sidebar_state.active_lane_address.as_deref()?;
+        if let Some(preferred) = preferred_lane
+            && preferred != active_lane
+        {
+            return None;
+        }
+        let cwd =
+            crate::app::lane_view::lookup_lane_cwd_by_address(&self.ui.sidebar_state, active_lane)?;
+        let rel = buffer::resolve_path_within_workdir(&cwd, target)?;
+        Some((active_lane.to_string(), rel))
+    }
+
+    /// [`buffer::BufferRenderContext::with_on_link`] へ渡すリンククリックハンドラを生成する。
+    pub(crate) fn markdown_link_handler(
+        preferred_lane: Option<String>,
+        cx: &Context<Self>,
+    ) -> buffer::LinkClickHandler {
+        let weak = cx.weak_entity();
+        std::rc::Rc::new(move |url: &str, _window: &mut Window, cx: &mut App| {
+            let url_owned = url.to_string();
+            let lane_owned = preferred_lane.clone();
+            let _ = weak.update(cx, |shell, cx| {
+                shell.open_markdown_link(lane_owned.as_deref(), &url_owned, cx);
+            });
+        })
     }
 }
 

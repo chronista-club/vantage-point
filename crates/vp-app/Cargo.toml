@@ -106,6 +106,9 @@ mlua = { workspace = true }
 alacritty_terminal = "0.26"
 base64 = "0.22"
 
+# ui::buffer Wave 1: GFM Markdown AST（ネストリスト・loose ordered list 番号維持・テーブル・タスクリスト・インライン装飾）。
+pulldown-cmark = { version = "0.10", default-features = false }
+
 # Phase 5-D fix: daemon_launcher で setsid(2) を呼ぶため (Unix で daemon を真の daemon 化、
 #  vp-app 死亡時に SIGHUP 巻き添えで daemon も死ぬ問題の修正)。
 # **重要**: target-specific section は file 末尾に置くこと。 途中に置くと TOML 仕様で
