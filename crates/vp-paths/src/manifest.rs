@@ -480,15 +480,14 @@ pub fn load_manifest(repo_root: &Path) -> Result<Option<RepoManifest>, ManifestE
         Err(ManifestError::Io(_)) if !path.exists() => return Ok(None),
         Err(e) => return Err(e),
     };
-    let file = fs::File::open(&real).map_err(|e| ManifestError::Io(e.to_string()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| ManifestError::Io(e.to_string()))?;
+    // open より先に種別を見る（書き手のいない FIFO は open の時点でブロックする）
+    let meta = fs::metadata(&real).map_err(|e| ManifestError::Io(e.to_string()))?;
     if !meta.is_file() {
         return Err(ManifestError::Io(format!(
             "{MANIFEST_FILE} が通常のファイルではない"
         )));
     }
+    let file = fs::File::open(&real).map_err(|e| ManifestError::Io(e.to_string()))?;
     let mut content = String::new();
     io::Read::read_to_string(
         &mut io::Read::take(file, MAX_MANIFEST_BYTES + 1),
@@ -780,6 +779,25 @@ post-setup "bun install"
         let started = std::time::Instant::now();
         assert!(load_manifest(repo.path()).is_err());
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        // 書き手のいない FIFO も open せずに弾く（open の時点でブロックするため）
+        let repo_fifo = tempfile::tempdir().unwrap();
+        let fifo = repo_fifo.path().join(MANIFEST_FILE);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let root = repo_fifo.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(load_manifest(&root).is_err());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("FIFO でブロックしない"),
+            "FIFO は Err"
+        );
 
         // repo の外の通常ファイルへの symlink も読まない
         let outside = tempfile::tempdir().unwrap();

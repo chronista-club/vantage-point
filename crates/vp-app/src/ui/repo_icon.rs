@@ -40,6 +40,8 @@ const MAX_ASSET_BYTES: u64 = 8 * 1024 * 1024;
 /// decode するラスター画像の縦横の上限（px）。圧縮率の高い巨大画像（数百 KB で 1 億 pixel 超）で
 /// 描画スレッドとメモリを止めないよう、decode の前に寸法だけを読んで弾く。
 const MAX_RASTER_SIDE_PX: u32 = 4096;
+/// `*.appiconset` の fallback で中を見るエントリ数の上限。
+const APPICONSET_SCAN_MAX: usize = 64;
 
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
@@ -312,13 +314,39 @@ fn downscale_raster(bytes: &[u8], format: image::ImageFormat) -> Option<Vec<u8>>
     Some(out)
 }
 
+/// 信頼できない SVG を読むための usvg の設定。`<image href>` / `<feImage>` の参照を一切解決しない。
+///
+/// usvg の既定の resolver は href を file path とみなして `fs::read` する（path-jail の外、`/dev/zero` なら
+/// 読み込みが終わらない）。Repo アイコンに埋め込み画像は要らないので、data URI も含めてすべて捨てる。
+fn untrusted_svg_options() -> resvg::usvg::Options<'static> {
+    use resvg::usvg;
+    usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _| None),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..usvg::Options::default()
+    }
+}
+
+/// mask として gpui に渡す SVG を、外部参照を落とした形に書き直す。
+///
+/// gpui の `svg()` は自分の usvg 設定（既定の resolver）で parse するので、渡す前に
+/// [`untrusted_svg_options`] で一度 parse し、usvg の writer で書き戻したものを渡す。
+fn sanitize_mask_svg(svg: &str) -> Option<String> {
+    use resvg::usvg;
+    let normalized = normalize_mask_svg(svg);
+    let tree = usvg::Tree::from_data(normalized.as_bytes(), &untrusted_svg_options()).ok()?;
+    Some(tree.to_string(&usvg::WriteOptions::default()))
+}
+
 /// フルカラー SVG を一辺 [`RASTER_MAX_PX`] に収まるよう縦横比を保って PNG に描く。
 ///
 /// gpui の `Image`（SVG）は SVG 自身の大きさ × 1.0 で描くので、`width="1024"` なら 1024px の texture を
 /// 13pt に縮めて荒れ、`width="16"` なら引き伸ばしてぼやける。ここで表示に見合う大きさに揃える。
 fn rasterize_color_svg(svg: &[u8]) -> Option<Vec<u8>> {
     use resvg::{tiny_skia, usvg};
-    let tree = usvg::Tree::from_data(svg, &usvg::Options::default()).ok()?;
+    let tree = usvg::Tree::from_data(svg, &untrusted_svg_options()).ok()?;
     let size = tree.size();
     let (sw, sh) = (size.width(), size.height());
     if !(sw > 0.0 && sh > 0.0) {
@@ -365,7 +393,14 @@ fn read_capped(path: &Path) -> Option<Vec<u8>> {
     if !meta.is_file() || meta.len() > MAX_ASSET_BYTES {
         return None;
     }
-    fs::read(path).ok()
+    // 確認の後に伸びたファイルでも上限 + 1 byte までしか読まない
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(fs::File::open(path).ok()?, MAX_ASSET_BYTES + 1),
+        &mut out,
+    )
+    .ok()?;
+    (out.len() as u64 <= MAX_ASSET_BYTES).then_some(out)
 }
 
 fn read_jailed(repo_root: &Path, rel: &str) -> Option<Vec<u8>> {
@@ -388,23 +423,39 @@ fn read_appiconset(repo_root: &Path, set_rel: &str) -> Option<Vec<u8>> {
     if from_contents.is_some() {
         return from_contents;
     }
+    // fallback: 実ファイルの PNG の幅で選ぶ。幅は先頭 24 bytes（IHDR）だけ読み、本体は選んだ 1 枚だけ読む。
+    // 見る数にも上限を付ける（何百枚も並べた appiconset で描画を止めない）
     let dir = manifest::resolve_jailed(repo_root, set_rel, "icon").ok()?;
-    let mut best: Option<(u32, Vec<u8>)> = None;
-    for entry in fs::read_dir(dir).ok()?.flatten() {
+    let mut best: Option<(u32, String)> = None;
+    for entry in fs::read_dir(dir).ok()?.flatten().take(APPICONSET_SCAN_MAX) {
         let name = entry.file_name().to_string_lossy().to_string();
         if !name.to_ascii_lowercase().ends_with(".png") {
             continue;
         }
-        let Some(bytes) = read_jailed(repo_root, &format!("{set_rel}/{name}")) else {
+        let rel = format!("{set_rel}/{name}");
+        let Ok(path) = manifest::resolve_jailed(repo_root, &rel, "icon") else {
             continue;
         };
-        let Some(w) = png_width(&bytes) else { continue };
+        let Some(w) = read_png_header_width(&path) else {
+            continue;
+        };
         let score = pick_score(w);
         if best.as_ref().is_none_or(|(s, _)| score < *s) {
-            best = Some((score, bytes));
+            best = Some((score, rel));
         }
     }
-    best.map(|(_, b)| b)
+    best.and_then(|(_, rel)| read_jailed(repo_root, &rel))
+}
+
+/// 通常ファイルの先頭 24 bytes だけを読んで PNG の幅を返す。
+fn read_png_header_width(path: &Path) -> Option<u32> {
+    use std::io::Read;
+    if !fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut head = [0u8; 24];
+    fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+    png_width(&head)
 }
 
 /// `icon` の指定を描画できる形に解決する。読めない・壊れている・Wave 1 で未対応（Luau）なら `None`。
@@ -437,7 +488,7 @@ pub fn resolve_icon(repo_root: &Path, spec: &IconSourceSpec) -> Option<ResolvedR
             };
             if as_mask {
                 Some(ResolvedRepoIcon::Mask(Arc::from(
-                    normalize_mask_svg(&text).into_bytes(),
+                    sanitize_mask_svg(&text)?.into_bytes(),
                 )))
             } else {
                 let png = rasterize_color_svg(text.as_bytes())?;
@@ -532,11 +583,12 @@ impl RepoIconCache {
         };
         let (name, icon, asset) = match parsed {
             Some(m) => {
+                // mtime を見る先も jail を通した実体（repo の外を指す symlink を 2.5 秒ごとに走査しない）
                 let asset = m
                     .icon
                     .as_ref()
                     .and_then(IconSourceSpec::path)
-                    .map(|p| root.join(p));
+                    .and_then(|p| manifest::resolve_jailed(root, p, "icon").ok());
                 let icon = m.icon.as_ref().and_then(|spec| resolve_icon(root, spec));
                 (m.name, icon, asset)
             }
@@ -871,6 +923,42 @@ mod tests {
             resolve_icon(repo.path(), &svg("m.svg", IconMode::Color)),
             Some(ResolvedRepoIcon::Image(_))
         ));
+    }
+
+    #[test]
+    fn svg_external_image_refs_are_never_followed() {
+        // `<image href="/dev/zero">` を辿ると読み込みが終わらない。auto（多色扱い）と mask の両方を見る
+        let repo = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.png");
+        fs::write(&secret, tiny_png(4, 4)).unwrap();
+        let body = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="8" height="8"><image href="/dev/zero" width="8" height="8"/><image xlink:href="{}" width="8" height="8"/><path d="M0 0h4v4z"/></svg>"##,
+            secret.display()
+        );
+        fs::write(repo.path().join("x.svg"), &body).unwrap();
+        let root = repo.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let svg = |mode| IconSourceSpec::Svg {
+                path: "x.svg".into(),
+                mode,
+            };
+            let auto = resolve_icon(&root, &svg(IconMode::Auto));
+            let mask = resolve_icon(&root, &svg(IconMode::Mask));
+            let _ = tx.send((auto, mask));
+        });
+        let (auto, mask) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("外部参照を辿らずにすぐ返る");
+        assert!(matches!(auto, Some(ResolvedRepoIcon::Image(_))));
+        let Some(ResolvedRepoIcon::Mask(bytes)) = mask else {
+            panic!("mask は外部参照を落として描ける");
+        };
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(!text.contains("/dev/zero"), "{text}");
+        assert!(!text.contains("secret.png"), "{text}");
+        assert!(!text.contains("<image"), "{text}");
     }
 
     #[test]
