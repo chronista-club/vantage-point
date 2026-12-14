@@ -14,9 +14,13 @@
 use std::sync::{Arc, LazyLock};
 
 use creo_ui_gpui::{
-    CreoIcon, CreoIconName, CreoIconSize, CreoTheme, logical_px, readable_brand_text, to_rgba,
+    CreoIcon, CreoIconName, CreoIconSize, CreoTheme, logical_px, readable_brand_text, to_hsla,
+    to_rgba,
 };
-use gpui::{AnyElement, IntoElement, ParentElement, SharedString, Styled, div};
+use gpui::{
+    AnyElement, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div,
+};
 
 /// ヘッダーのバッジの一辺（px）。横の `CreoPill`（S = 文字 11px・上下 2px。行高 φ での計算で約 22px）より小さく、
 /// 縦位置はヘッダー行の `items_center` で中央に揃える。
@@ -180,17 +184,24 @@ pub fn agent_chat_badge_id(lane: &str, session_key: u32, item_id: u64) -> Shared
 
 /// Agent 発言ヘッダーの Engine バッジ（User バッジと同寸の小丸にアイコン 1 つ、文字なし）。
 ///
+/// アイコンはモデル名優先のブランド色（`model` のベンダが分かればそれ、分からなければ `agent`）。
 /// User のブランド色と取り違えないよう、ニュートラルな面（`surface_bg_emphasis`）に 1px の枠線を引き、
 /// `SurfaceElevation::Card` の上でも輪郭が沈まないようにする。agent 未設定・未知は `Robot`。
 #[must_use]
 pub(crate) fn render_agent_chat_badge(
     agent: &str,
+    model: Option<&str>,
     id: SharedString,
     theme: &CreoTheme,
 ) -> AnyElement {
-    use crate::ui::lanes_panel::{agent_display_label, resolve_agent_icon_or_robot};
+    use crate::ui::lanes_panel::{
+        agent_display_label, render_brand_agent_icon, resolve_brand_agent_icon_or_robot,
+    };
 
     div()
+        .id(id)
+        .role(gpui::Role::Image)
+        .aria_label(agent_display_label(agent))
         .flex_shrink_0()
         .size(logical_px(USER_CHAT_BADGE_PX))
         .rounded_full()
@@ -200,14 +211,12 @@ pub(crate) fn render_agent_chat_badge(
         .flex()
         .items_center()
         .justify_center()
-        .child(
-            resolve_agent_icon_or_robot(agent)
-                .into_creo_icon()
-                .size(CreoIconSize::Custom(logical_px(USER_CHAT_BADGE_ICON_PX)))
-                .color(to_rgba(theme.text_secondary))
-                .aria_label(agent_display_label(agent))
-                .id(id),
-        )
+        .child(render_brand_agent_icon(
+            resolve_brand_agent_icon_or_robot(agent, model),
+            USER_CHAT_BADGE_ICON_PX,
+            to_hsla(theme.text_secondary),
+            1.0,
+        ))
         .into_any_element()
 }
 

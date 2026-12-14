@@ -28,15 +28,16 @@ use gpui::{
 use super::guided_button::{GuidedButton, GuidedVariant};
 use super::markdown::SelectableTextCache;
 use super::model::{
-    ActivitySegment, AttachedImage, ChatItem, ChatState, CodexInteraction, CodexQueueView,
-    ComposerDispatch, ComposerMode, ConversationStatusKind, MAX_ATTACHED_IMAGES,
-    MAX_TOOL_DISPLAY_CHARS, OTHER_LABEL, PendingFollowup, PermissionPrompt, PromptDecision,
-    QuestionSpec, SubmitIntent, build_codex_queue_add_payload, build_codex_queue_refresh_payload,
-    build_codex_queue_reorder_payload, build_codex_queue_steer_payload,
-    build_codex_queue_update_payload, clamp_display_text, decide_composer_dispatch,
-    evaluate_mcp_elicitation, format_bytes, format_one_liner, head_line, media_type_for_path,
-    read_attached_image, read_attached_image_from_bytes, resolve_answer, resolve_composer_mode,
-    segment_timeline, summarize_activity_group_with_max, tool_one_liner_with_max,
+    ActivitySegment, ActivitySummary, AttachedImage, ChatItem, ChatState, CodexInteraction,
+    CodexQueueView, ComposerDispatch, ComposerMode, ConversationStatusKind, MAX_ATTACHED_IMAGES,
+    MAX_TOOL_DISPLAY_CHARS, OTHER_LABEL, PendingFollowup, PermissionPrompt, PillId,
+    PillSettleTracker, PromptDecision, QuestionSpec, SubmitIntent, build_codex_queue_add_payload,
+    build_codex_queue_refresh_payload, build_codex_queue_reorder_payload,
+    build_codex_queue_steer_payload, build_codex_queue_update_payload, clamp_display_text,
+    decide_composer_dispatch, evaluate_mcp_elicitation, format_bytes, format_one_liner, head_line,
+    media_type_for_path, read_attached_image, read_attached_image_from_bytes, resolve_answer,
+    resolve_composer_mode, segment_timeline, summarize_activity_group_with_max,
+    tool_one_liner_with_max,
 };
 use super::slash::{
     MAX_VISIBLE_SLASH_ITEMS, SlashCommandCandidate, SlashFallbackCache, SlashPaneState,
@@ -646,6 +647,8 @@ pub struct ChatUiState {
     /// 入力欄に直近で掛けた最大行数（ペインごと）。window の高さが変わった時だけ掛け直す。
     /// 入力欄 entity が作り直されたら掛け直すため、entity id も一緒に持つ。
     pub composer_max_rows: HashMap<ChatPaneKey, (gpui::EntityId, usize)>,
+    /// Chat ピルの Figure → Ground の Settle（稼働中として見たピルだけを覚える）。
+    pub pill_settle: PillSettleTracker,
 }
 
 impl Default for ChatUiState {
@@ -674,6 +677,7 @@ impl Default for ChatUiState {
             slash_panes: HashMap::new(),
             slash_fallback: HashMap::new(),
             composer_max_rows: HashMap::new(),
+            pill_settle: PillSettleTracker::default(),
         }
     }
 }
@@ -988,6 +992,13 @@ pub(crate) fn render_chat_view(
     let chat_input = shell.chat_input_for(lane, session_key, cx);
     sync_composer_max_rows(shell, lane, session_key, &chat_input, window, cx);
 
+    // ピルの Settle: このペインの描画回を進める（見えていなかったピルの稼働中の記録はここで捨てる）
+    let settle_now = crate::ui::ambient_path::ambient_elapsed_secs();
+    shell
+        .chat_ui
+        .pill_settle
+        .begin_pane(lane, session_key, settle_now);
+
     // 1. 軽量 Status Header（状態 + `$cost` + now line ｜ Lead の印）
     let status_header = render_status_header(shell, lane, session_key, &chat, is_attached, cwd, cx);
 
@@ -999,6 +1010,10 @@ pub(crate) fn render_chat_view(
 
     // 4. Conversation Timeline (`CreoScrollList`)
     let timeline_elements = render_timeline_items(shell, lane, session_key, &chat, cx);
+    // Settle の途中のピルがある間だけ次のコマを要求する（終われば 0 RAF で静止）
+    if shell.chat_ui.pill_settle.has_live_settle(settle_now) {
+        window.request_animation_frame();
+    }
     // 余白は上下で非対称（下だけ詰める）にするため、スクロールリスト自体の padding は None にして
     // 内側ラッパー div に持たせる。空のときは empty_text を効かせるためラッパーで包まない。
     let timeline_children: Vec<AnyElement> = if timeline_elements.is_empty() {
@@ -1146,10 +1161,246 @@ fn render_jump_to_bottom_bar(
         .into_any_element()
 }
 
+// ── Chat ピル: [2 色ソリッドのアイコン + テキスト] と Figure → Ground の一段 Settle ────────────
+
+/// ピルの落ち着き先（Ground）の色調。稼働中（Figure）は種別を問わずブランド色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PillTone {
+    Neutral,
+    Warning,
+    Error,
+}
+
+/// Figure（`u = 0`）の第 2 色の影のずらし（px）。前面のアイコンを浮かせて見せる。
+const PILL_FIGURE_SHADOW_PX: (f32, f32) = (1.8, 2.0);
+/// Ground（`u = 1`）の影のずらし（px）。控えめに残す。
+const PILL_GROUND_SHADOW_PX: (f32, f32) = (0.4, 0.4);
+/// ピル先頭のアイコンの一辺（px）。
+const PILL_ICON_PX: f32 = 10.0;
+
+/// ピル 1 つの塗り（calculation の結果）。どれも不透明（ぼかし・透明に逃げない）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SettlePillPaint {
+    pub(crate) bg: gpui::Rgba,
+    pub(crate) fg: gpui::Rgba,
+    pub(crate) shadow: gpui::Rgba,
+    pub(crate) offset: (f32, f32),
+}
+
+fn mix_rgba(a: gpui::Rgba, b: gpui::Rgba, t: f32) -> gpui::Rgba {
+    gpui::Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
+
+/// Settle の線形の進み `t` を `vp-rhythm` の Settle 重力（`gravity = -1`、粘性減速）で曲げる。
+#[must_use]
+pub(crate) fn settle_u(t: f32) -> f32 {
+    crate::ui::ambient_path::gravity_progress(t, -1.0)
+}
+
+/// `u`（`0` = Figure、`1` = Ground）でのピルの塗り（calculation）。色はすべてテーマのトークンから
+/// 導くので Light / Dark の両方で成り立つ。Error / Warning の Ground はその色調を保つ。
+#[must_use]
+pub(crate) fn settle_pill_paint(theme: &CreoTheme, tone: PillTone, u: f32) -> SettlePillPaint {
+    let u = if u.is_finite() {
+        u.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let figure_bg = theme.brand_primary_subtle;
+    let figure = (
+        to_rgba(figure_bg),
+        creo_ui_gpui::readable_brand_text(theme, figure_bg),
+        to_rgba(theme.brand_primary),
+    );
+    let ground = match tone {
+        PillTone::Neutral => (
+            to_rgba(theme.surface_bg_emphasis),
+            to_rgba(theme.text_secondary),
+            to_rgba(theme.text_tertiary),
+        ),
+        PillTone::Warning => (
+            to_rgba(theme.semantic_warning_subtle),
+            to_rgba(theme.semantic_warning_text),
+            to_rgba(theme.semantic_warning),
+        ),
+        PillTone::Error => (
+            to_rgba(theme.semantic_error_subtle),
+            to_rgba(theme.semantic_error_text),
+            to_rgba(theme.semantic_error),
+        ),
+    };
+    // `u = 0 / 1` は端点そのもの。`a + (b - a) * 1` は f32 で `0.4` が `0.39999998` になる。
+    if u == 0.0 {
+        return SettlePillPaint {
+            bg: figure.0,
+            fg: figure.1,
+            shadow: figure.2,
+            offset: PILL_FIGURE_SHADOW_PX,
+        };
+    }
+    if u == 1.0 {
+        return SettlePillPaint {
+            bg: ground.0,
+            fg: ground.1,
+            shadow: ground.2,
+            offset: PILL_GROUND_SHADOW_PX,
+        };
+    }
+    let lerp = |a: f32, b: f32| a + (b - a) * u;
+    SettlePillPaint {
+        bg: mix_rgba(figure.0, ground.0, u),
+        fg: mix_rgba(figure.1, ground.1, u),
+        shadow: mix_rgba(figure.2, ground.2, u),
+        offset: (
+            lerp(PILL_FIGURE_SHADOW_PX.0, PILL_GROUND_SHADOW_PX.0),
+            lerp(PILL_FIGURE_SHADOW_PX.1, PILL_GROUND_SHADOW_PX.1),
+        ),
+    }
+}
+
+/// `[2 色ソリッドのアイコン + テキスト]` のピル。前面のアイコン（`0, 0`）の右下背面に、第 2 色の
+/// ハードオフセット影のアイコンを重ねる。アイコンの箱は Figure の影の分まで確保し、Settle 中も幅が揺れない。
+pub(crate) fn render_settle_pill(
+    label: impl Into<SharedString>,
+    icon: CreoIconName,
+    tone: PillTone,
+    u: f32,
+    theme: &CreoTheme,
+) -> AnyElement {
+    let paint = settle_pill_paint(theme, tone, u);
+    let (dx, dy) = paint.offset;
+    let glyph_size = CreoIconSize::Custom(logical_px(PILL_ICON_PX));
+    let glyph = div()
+        .relative()
+        .flex_shrink_0()
+        .w(logical_px(PILL_ICON_PX + PILL_FIGURE_SHADOW_PX.0))
+        .h(logical_px(PILL_ICON_PX + PILL_FIGURE_SHADOW_PX.1))
+        .child(
+            div()
+                .absolute()
+                .left(logical_px(dx))
+                .top(logical_px(dy))
+                .child(
+                    CreoIcon::new(icon)
+                        .size(glyph_size)
+                        .color(gpui::Hsla::from(paint.shadow)),
+                ),
+        )
+        .child(
+            div().absolute().left_0().top_0().child(
+                CreoIcon::new(icon)
+                    .size(glyph_size)
+                    .color(gpui::Hsla::from(paint.fg)),
+            ),
+        );
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(logical_px(4.0))
+        .px(logical_px(tokens::SPACING_S))
+        .py(logical_px(2.0))
+        .rounded_full()
+        .bg(paint.bg)
+        .text_size(logical_px(11.0))
+        .text_color(paint.fg)
+        .whitespace_nowrap()
+        .child(glyph)
+        .child(label.into())
+        .into_any_element()
+}
+
+/// Status Header の状態ピルの中身（calculation）: `(アイコン, Ground の色調, 稼働中か)`。
+/// 待機中は会話の session に繋がっていれば `Chat`、繋がっていなければ `Robot`。
+#[must_use]
+pub(crate) const fn status_pill_spec(
+    kind: ConversationStatusKind,
+    is_attached: bool,
+) -> (CreoIconName, PillTone, bool) {
+    match kind {
+        ConversationStatusKind::Streaming | ConversationStatusKind::Thinking => {
+            (CreoIconName::Sparkles, PillTone::Neutral, true)
+        }
+        ConversationStatusKind::Tool => (CreoIconName::Wrench, PillTone::Neutral, true),
+        ConversationStatusKind::Awaiting => (CreoIconName::Info, PillTone::Warning, false),
+        ConversationStatusKind::Error => (CreoIconName::Warning, PillTone::Error, false),
+        ConversationStatusKind::Idle => (
+            if is_attached {
+                CreoIconName::Chat
+            } else {
+                CreoIconName::Robot
+            },
+            PillTone::Neutral,
+            false,
+        ),
+    }
+}
+
+/// Activity グループのピルの文言と色調（calculation）。完了の印（`✓`）は付けない。
+#[must_use]
+pub(crate) fn activity_group_pill(summary: &ActivitySummary) -> (String, PillTone) {
+    if summary.running {
+        (
+            format!("{}/{} 実行中", summary.done_tools, summary.total_tools),
+            PillTone::Neutral,
+        )
+    } else if summary.any_error {
+        (
+            format!("{}/{} error", summary.done_tools, summary.total_tools),
+            PillTone::Error,
+        )
+    } else {
+        (format!("{} tools", summary.total_tools), PillTone::Neutral)
+    }
+}
+
+/// Tool 行のバッジの文言・色調・稼働中か（calculation）。完了は `✓` でなく `done`。
+#[must_use]
+pub(crate) const fn tool_badge_pill(
+    done: bool,
+    error: bool,
+    interrupted: bool,
+) -> (&'static str, PillTone, bool) {
+    if interrupted {
+        ("中断", PillTone::Warning, false)
+    } else if !done {
+        ("実行中", PillTone::Neutral, true)
+    } else if error {
+        ("error", PillTone::Error, false)
+    } else {
+        ("done", PillTone::Neutral, false)
+    }
+}
+
+/// いまの時刻と reduced motion で 1 つのピルを観測し、描く `u` を返す（Settle の状態を進める）。
+fn observe_pill(
+    shell: &mut VpShell,
+    lane: &str,
+    session_key: u32,
+    pill: PillId,
+    active: bool,
+    cx: &Context<VpShell>,
+) -> f32 {
+    let now = crate::ui::ambient_path::ambient_elapsed_secs();
+    let reduced_motion = cx.creo_reduced_motion();
+    let t = shell.chat_ui.pill_settle.observe(
+        (lane.to_string(), session_key, pill),
+        active,
+        now,
+        reduced_motion,
+    );
+    settle_u(t)
+}
+
 /// 軽量 1 行の Status Header: `[待機中 / 考え中…]` + `$cost` + now line ｜ 右端 `Lead` の印 / `Lead に昇格` チップ（どちらも地側の `Compass` アイコン付き）。
 /// Model / Permission / Context と engine 設定は Composer 直上の Engine Control Strip が持つ。
 fn render_status_header(
-    shell: &VpShell,
+    shell: &mut VpShell,
     lane: &str,
     session_key: u32,
     chat: &ChatState,
@@ -1161,20 +1412,8 @@ fn render_status_header(
     let editor_metrics = crate::ui::editor_host::read_editor_metrics(&shell.editor_host, cx);
     let status_max = editor_metrics.chat_status_max_chars;
     let status = chat.derive_status();
-    let status_variant = match status.kind {
-        ConversationStatusKind::Streaming
-        | ConversationStatusKind::Thinking
-        | ConversationStatusKind::Tool => CreoPillVariant::Brand,
-        ConversationStatusKind::Awaiting => CreoPillVariant::Warning,
-        ConversationStatusKind::Error => CreoPillVariant::Error,
-        ConversationStatusKind::Idle => {
-            if is_attached {
-                CreoPillVariant::Success
-            } else {
-                CreoPillVariant::Neutral
-            }
-        }
-    };
+    let (status_icon, status_tone, status_active) = status_pill_spec(status.kind, is_attached);
+    let status_u = observe_pill(shell, lane, session_key, PillId::Status, status_active, cx);
     let status_text = match status.detail {
         Some(detail) => {
             let clamped_detail = format_one_liner(&detail, status_max);
@@ -1194,13 +1433,13 @@ fn render_status_header(
         .flex()
         .items_center()
         .gap(logical_px(tokens::SPACING_XS))
-        .child(
-            div().flex_shrink_0().whitespace_nowrap().child(
-                CreoPill::new(SharedString::from(status_text))
-                    .variant(status_variant)
-                    .size(CreoPillSize::S),
-            ),
-        );
+        .child(render_settle_pill(
+            status_text,
+            status_icon,
+            status_tone,
+            status_u,
+            &theme,
+        ));
 
     if let Some(cost) = chat.cost_usd {
         left_pills = left_pills.child(
@@ -1639,7 +1878,7 @@ fn render_notices(
 }
 
 fn render_plan_widget(
-    shell: &VpShell,
+    shell: &mut VpShell,
     lane: &str,
     session_key: u32,
     chat: &ChatState,
@@ -1655,6 +1894,7 @@ fn render_plan_widget(
         .filter(|e| e.status == "completed" || e.status == "done")
         .count();
     let total = chat.plan.len();
+    let plan_u = observe_pill(shell, lane, session_key, PillId::Plan, done < total, cx);
     let plan_key = (lane.to_string(), session_key);
     let expanded = !shell.chat_ui.plan_collapsed.contains(&plan_key);
 
@@ -1701,15 +1941,13 @@ fn render_plan_widget(
                                 .text_color(to_rgba(theme.text_primary))
                                 .child("Plan"),
                         )
-                        .child(
-                            CreoPill::new(SharedString::from(format!("{done}/{total}")))
-                                .variant(if done == total {
-                                    CreoPillVariant::Success
-                                } else {
-                                    CreoPillVariant::Brand
-                                })
-                                .size(CreoPillSize::S),
-                        ),
+                        .child(render_settle_pill(
+                            format!("{done}/{total}"),
+                            CreoIconName::List,
+                            PillTone::Neutral,
+                            plan_u,
+                            &theme,
+                        )),
                 ),
         );
 
@@ -1792,20 +2030,15 @@ fn render_timeline_items(
                 let group_key = (lane.to_string(), session_key, group_id);
                 let expanded = shell.chat_ui.expanded_activity_groups.contains(&group_key);
 
-                let status_label = if summary.running {
-                    format!("{}/{} 実行中", summary.done_tools, summary.total_tools)
-                } else if summary.any_error {
-                    format!("{}/{} error", summary.done_tools, summary.total_tools)
-                } else {
-                    format!("{} tools ✓", summary.total_tools)
-                };
-                let status_variant = if summary.running {
-                    CreoPillVariant::Brand
-                } else if summary.any_error {
-                    CreoPillVariant::Error
-                } else {
-                    CreoPillVariant::Success
-                };
+                let (status_label, status_tone) = activity_group_pill(&summary);
+                let group_u = observe_pill(
+                    shell,
+                    lane,
+                    session_key,
+                    PillId::ActivityGroup(group_id),
+                    summary.running,
+                    cx,
+                );
 
                 let mut header = flat_work_header()
                     .id(SharedString::from(format!("act-grp-{group_id}")))
@@ -1843,13 +2076,13 @@ fn render_timeline_items(
                                     .rgb(theme.text_secondary),
                                 ),
                             )
-                            .child(
-                                div().flex_shrink_0().whitespace_nowrap().child(
-                                    CreoPill::new(SharedString::from(status_label))
-                                        .variant(status_variant)
-                                        .size(CreoPillSize::S),
-                                ),
-                            )
+                            .child(render_settle_pill(
+                                status_label,
+                                CreoIconName::Wrench,
+                                status_tone,
+                                group_u,
+                                &theme,
+                            ))
                             .child(
                                 div()
                                     .flex_1()
@@ -2050,6 +2283,7 @@ fn render_single_item(
 
             // BufferRenderContext が shell を可変で借りる前に取っておく
             let agent = shell.session_display_agent(lane, session_key);
+            let agent_model = shell.session_display_model(lane, session_key, chat);
             let prefix = format!("asst:{lane}:{session_key}:{id}");
             let copied_key = shell.chat_ui.copied_code_key.clone();
             let on_link = VpShell::markdown_link_handler(Some(lane.to_string()), cx);
@@ -2061,6 +2295,7 @@ fn render_single_item(
                 .gap(logical_px(tokens::SPACING_XS))
                 .child(super::user_icon::render_agent_chat_badge(
                     &agent,
+                    agent_model.as_deref(),
                     super::user_icon::agent_chat_badge_id(lane, session_key, *id),
                     &theme,
                 ));
@@ -2108,6 +2343,17 @@ fn render_single_item(
             let think_key = (lane.to_string(), session_key, item_id);
             let expanded = shell.chat_ui.expanded_thinking.contains(&think_key);
             let preview = format_one_liner(text, activity_max);
+            // 稼働中 = いま流れている最後の item が自分
+            let thinking_live =
+                chat.is_streaming && chat.items.last().map(ChatItem::item_id) == Some(item_id);
+            let think_u = observe_pill(
+                shell,
+                lane,
+                session_key,
+                PillId::Thinking(item_id),
+                thinking_live,
+                cx,
+            );
             let mut box_el = bounded_block(div()).flex().flex_col().child(
                 flat_work_header()
                     .id(SharedString::from(format!("think-hdr-{item_id}")))
@@ -2133,13 +2379,13 @@ fn render_single_item(
                             .rgb(theme.text_tertiary),
                         ),
                     )
-                    .child(
-                        div().flex_shrink_0().whitespace_nowrap().child(
-                            CreoPill::new("Thinking")
-                                .variant(CreoPillVariant::Neutral)
-                                .size(CreoPillSize::S),
-                        ),
-                    )
+                    .child(render_settle_pill(
+                        "Thinking",
+                        CreoIconName::Sparkles,
+                        PillTone::Neutral,
+                        think_u,
+                        &theme,
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -2190,15 +2436,16 @@ fn render_single_item(
             let raw_one_liner =
                 tool_one_liner_with_max(name, input, activity_max).unwrap_or_default();
             let one_liner = format_one_liner(&raw_one_liner, activity_max);
-            let (badge_label, badge_variant) = if *interrupted {
-                ("中断", CreoPillVariant::Warning)
-            } else if !*done {
-                ("実行中", CreoPillVariant::Brand)
-            } else if *error {
-                ("error", CreoPillVariant::Error)
-            } else {
-                ("✓", CreoPillVariant::Success)
-            };
+            let (badge_label, badge_tone, badge_active) =
+                tool_badge_pill(*done, *error, *interrupted);
+            let badge_u = observe_pill(
+                shell,
+                lane,
+                session_key,
+                PillId::Tool(item_id),
+                badge_active,
+                cx,
+            );
 
             let mut header = flat_work_header()
                 .id(SharedString::from(format!("tool-hdr-{item_id}")))
@@ -2251,13 +2498,13 @@ fn render_single_item(
                                 .child(SharedString::from(one_liner)),
                         ),
                 )
-                .child(
-                    div().flex_shrink_0().whitespace_nowrap().child(
-                        CreoPill::new(badge_label)
-                            .variant(badge_variant)
-                            .size(CreoPillSize::S),
-                    ),
-                );
+                .child(render_settle_pill(
+                    badge_label,
+                    CreoIconName::Wrench,
+                    badge_tone,
+                    badge_u,
+                    &theme,
+                ));
 
             if let Some(t) = task.as_ref() {
                 let t_line = format_one_liner(&t.summary_line(), status_max);
@@ -4667,6 +4914,30 @@ impl VpShell {
             .find(|l| l.address.key() == lane)
             .map(|l| crate::ui::lanes_panel::resolve_lane_session_agent(l, session).to_string())
             .unwrap_or_default()
+    }
+
+    /// Chat の Agent バッジに渡す model 名（モデル名優先のブランド色アイコン用）。live の会話
+    /// （`header_model` / `codex_config`）→ session の ACP options → 保存済み settings の順に見る。
+    pub(crate) fn session_display_model(
+        &self,
+        lane: &str,
+        session: u32,
+        chat: &ChatState,
+    ) -> Option<String> {
+        let lane_info = self
+            .ui
+            .sidebar_state
+            .lanes_by_repo
+            .values()
+            .flatten()
+            .find(|l| l.address.key() == lane);
+        let entry = lane_info
+            .and_then(|l| l.sessions.as_ref())
+            .and_then(|reg| reg.sessions.iter().find(|s| s.key == session));
+        let agent = lane_info
+            .map(|l| crate::ui::lanes_panel::resolve_lane_session_agent(l, session))
+            .filter(|a| !a.is_empty());
+        crate::ui::lanes_panel::resolve_session_model_label(agent, entry, Some(chat))
     }
 
     /// Slash 補完のフォールバック候補（Skills スキャン結果）。Rrail Skills タブが同じペイン・agent を
@@ -7096,5 +7367,154 @@ mod tests {
         let non_img_out = extract_clipboard_paste(&non_img_paths, 1, 0, true);
         assert!(!non_img_out.has_image_content);
         assert!(!non_img_out.should_stop_propagation);
+    }
+
+    // ── Chat ピル: ✓ 廃止 / 2 色ソリッド / Settle ──
+
+    fn summary(running: bool, done: usize, total: usize, any_error: bool) -> ActivitySummary {
+        ActivitySummary {
+            running,
+            done_tools: done,
+            total_tools: total,
+            agents: 0,
+            any_error,
+            liner: None,
+        }
+    }
+
+    #[test]
+    fn activity_and_tool_pills_never_carry_a_check_mark() {
+        assert_eq!(
+            activity_group_pill(&summary(false, 3, 3, false)),
+            ("3 tools".to_string(), PillTone::Neutral)
+        );
+        assert_eq!(
+            activity_group_pill(&summary(true, 1, 3, false)),
+            ("1/3 実行中".to_string(), PillTone::Neutral)
+        );
+        assert_eq!(
+            activity_group_pill(&summary(false, 2, 3, true)),
+            ("2/3 error".to_string(), PillTone::Error)
+        );
+        assert_eq!(
+            tool_badge_pill(true, false, false),
+            ("done", PillTone::Neutral, false)
+        );
+        assert_eq!(
+            tool_badge_pill(false, false, false),
+            ("実行中", PillTone::Neutral, true)
+        );
+        assert_eq!(
+            tool_badge_pill(true, true, false),
+            ("error", PillTone::Error, false)
+        );
+        assert_eq!(
+            tool_badge_pill(false, false, true),
+            ("中断", PillTone::Warning, false)
+        );
+        for s in [
+            summary(false, 3, 3, false),
+            summary(true, 0, 1, false),
+            summary(false, 0, 1, true),
+        ] {
+            assert!(!activity_group_pill(&s).0.contains('✓'));
+        }
+        for (d, e, i) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (false, false, true),
+        ] {
+            assert!(!tool_badge_pill(d, e, i).0.contains('✓'));
+        }
+    }
+
+    #[test]
+    fn status_pill_spec_marks_only_working_states_active_with_fixed_icons() {
+        use ConversationStatusKind as K;
+        assert_eq!(
+            status_pill_spec(K::Streaming, true),
+            (CreoIconName::Sparkles, PillTone::Neutral, true)
+        );
+        assert_eq!(
+            status_pill_spec(K::Thinking, false),
+            (CreoIconName::Sparkles, PillTone::Neutral, true)
+        );
+        assert_eq!(
+            status_pill_spec(K::Tool, true),
+            (CreoIconName::Wrench, PillTone::Neutral, true)
+        );
+        assert_eq!(
+            status_pill_spec(K::Awaiting, true),
+            (CreoIconName::Info, PillTone::Warning, false)
+        );
+        assert_eq!(
+            status_pill_spec(K::Error, true),
+            (CreoIconName::Warning, PillTone::Error, false)
+        );
+        assert_eq!(
+            status_pill_spec(K::Idle, true),
+            (CreoIconName::Chat, PillTone::Neutral, false)
+        );
+        assert_eq!(
+            status_pill_spec(K::Idle, false),
+            (CreoIconName::Robot, PillTone::Neutral, false)
+        );
+    }
+
+    #[test]
+    fn settle_pill_paint_moves_from_brand_figure_to_toned_ground_on_every_theme() {
+        for theme in CreoTheme::ALL {
+            for tone in [PillTone::Neutral, PillTone::Warning, PillTone::Error] {
+                let figure = settle_pill_paint(&theme, tone, 0.0);
+                assert_eq!(
+                    figure.bg,
+                    to_rgba(theme.brand_primary_subtle),
+                    "{}",
+                    theme.id
+                );
+                assert_eq!(figure.shadow, to_rgba(theme.brand_primary), "{}", theme.id);
+                assert_eq!(
+                    figure.fg,
+                    creo_ui_gpui::readable_brand_text(&theme, theme.brand_primary_subtle)
+                );
+                assert_eq!(figure.offset, PILL_FIGURE_SHADOW_PX);
+
+                let ground = settle_pill_paint(&theme, tone, 1.0);
+                assert_eq!(ground.offset, PILL_GROUND_SHADOW_PX);
+                let expect_bg = match tone {
+                    PillTone::Neutral => theme.surface_bg_emphasis,
+                    PillTone::Warning => theme.semantic_warning_subtle,
+                    PillTone::Error => theme.semantic_error_subtle,
+                };
+                assert_eq!(ground.bg, to_rgba(expect_bg), "{} {tone:?}", theme.id);
+                if tone == PillTone::Error {
+                    assert_eq!(ground.fg, to_rgba(theme.semantic_error_text));
+                    assert_eq!(ground.shadow, to_rgba(theme.semantic_error));
+                }
+
+                // 不透明（ぼかし・透明に逃げない）
+                for paint in [figure, ground, settle_pill_paint(&theme, tone, 0.5)] {
+                    assert!(paint.bg.a > 0.99 && paint.fg.a > 0.99 && paint.shadow.a > 0.99);
+                }
+                // 範囲外・非有限は Ground に倒す
+                assert_eq!(settle_pill_paint(&theme, tone, f32::NAN), ground);
+                assert_eq!(settle_pill_paint(&theme, tone, 3.0), ground);
+            }
+        }
+    }
+
+    #[test]
+    fn settle_u_uses_settle_gravity_and_pins_the_ends() {
+        assert_eq!(settle_u(0.0), 0.0);
+        assert_eq!(settle_u(1.0), 1.0);
+        // Settle（粘性減速）は等速より先に進む
+        assert!(settle_u(0.3) > 0.3);
+        let mut prev = 0.0;
+        for i in 1..=10 {
+            let u = settle_u(i as f32 / 10.0);
+            assert!(u >= prev);
+            prev = u;
+        }
     }
 }
