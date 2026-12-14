@@ -1,7 +1,7 @@
 //! Board pane (GPUI Wave 3): pure GPUI Markdown/Text + lazy `wry::build_as_child` child WebView.
 //!
 //! - **Native pure-GPUI mode** (`markdown` without ` ```mermaid `, `text`, `log`, `json`, `code`, or closed):
-//!   zero child WebView allocation; renders via `crate::chat::markdown::render_markdown` + `CreoSelectableText`.
+//!   zero child WebView allocation; renders via `crate::ui::buffer::MarkdownBuffer` + `RichSelectableText`.
 //! - **Lazy child WebView mode** (`html`, `svg`, `mermaid`, or `markdown` containing ` ```mermaid `):
 //!   mounts `wry::WebViewBuilder::build_as_child(window)` only on first need, synchronizes bounds
 //!   via `gpui::canvas` logical coordinates, blocks arbitrary remote navigation (delegating `http(s)://`
@@ -27,8 +27,9 @@ use gpui::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use super::buffer::{BufferRenderContext, ContentBuffer, MarkdownBuffer};
 use super::{NavSection, VpShell};
-use crate::chat::markdown::{MarkdownBlock, SelectableTextCache, parse_markdown, render_markdown};
+use crate::chat::markdown::{MarkdownBlock, SelectableTextCache, parse_markdown};
 use crate::daemon_wire::LaneInfo;
 
 const BOARD_EXPORT_DIR: &str = "vp-board-export";
@@ -1460,18 +1461,16 @@ pub(crate) fn render_board_pane(
                 ) {
                     let key_prefix = format!("board:{lane_addr}:{}", item.id);
                     let copied_key = shell.board_ui.copied_item_id.clone();
-                    render_markdown(
-                        &key_prefix,
-                        &item.content,
-                        &mut shell.board_ui.text_cache,
-                        copied_key.as_deref(),
-                        |shell, key, code, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(code));
-                            shell.board_ui.copied_item_id = Some(key);
-                            cx.notify();
-                        },
-                        cx,
-                    )
+                    let on_link = VpShell::markdown_link_handler(Some(lane_addr.clone()), cx);
+                    let mut buf_ctx =
+                        BufferRenderContext::new(&key_prefix, &mut shell.board_ui.text_cache)
+                            .with_copied_key(copied_key.as_deref())
+                            .with_on_copy(|shell: &mut VpShell, key, _code, cx| {
+                                shell.board_ui.copied_item_id = Some(key);
+                                cx.notify();
+                            })
+                            .with_on_link(on_link);
+                    MarkdownBuffer::parse(&item.content).render(&mut buf_ctx, cx)
                 } else {
                     let key = format!("board-raw:{lane_addr}:{}", item.id);
                     let entity = shell.board_ui.text_cache.get_or_sync(

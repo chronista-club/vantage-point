@@ -26,7 +26,7 @@ use gpui::{
 };
 
 use super::guided_button::{GuidedButton, GuidedVariant};
-use super::markdown::{SelectableTextCache, render_markdown};
+use super::markdown::SelectableTextCache;
 use super::model::{
     ActivitySegment, AttachedImage, ChatItem, ChatState, CodexInteraction, CodexQueueView,
     ComposerDispatch, ComposerMode, ConversationStatusKind, MAX_ATTACHED_IMAGES,
@@ -45,6 +45,7 @@ use super::slash::{
 };
 use crate::daemon_wire::LaneSessionEntryWire;
 use crate::ui::VpShell;
+use crate::ui::buffer::{BufferRenderContext, ContentBuffer, MarkdownBuffer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VoiceUiPhase {
@@ -1988,15 +1989,9 @@ fn render_single_item(
             submission_id,
             ..
         } => {
-            let key = format!("user:{lane}:{session_key}:{id}");
-            let body = shell.chat_ui.text_cache.get_or_sync(
-                &key,
-                text,
-                tokens::TYPOGRAPHY_SIZE_S,
-                false,
-                None,
-                cx,
-            );
+            let prefix = format!("user:{lane}:{session_key}:{id}");
+            let copied_key = shell.chat_ui.copied_code_key.clone();
+            let on_link = VpShell::markdown_link_handler(Some(lane.to_string()), cx);
             let mut header = div()
                 .min_w_0()
                 .flex()
@@ -2022,6 +2017,14 @@ fn render_single_item(
                         .size(CreoPillSize::S),
                 );
             }
+            let mut buf_ctx = BufferRenderContext::new(&prefix, &mut shell.chat_ui.text_cache)
+                .with_copied_key(copied_key.as_deref())
+                .with_on_copy(|shell: &mut VpShell, block_id, _code, cx| {
+                    shell.chat_ui.copied_code_key = Some(block_id);
+                    cx.notify();
+                })
+                .with_on_link(on_link);
+            let body = MarkdownBuffer::parse(text).render(&mut buf_ctx, cx);
             flat_user_band(&theme)
                 .child(header)
                 .child(body)
@@ -2045,21 +2048,11 @@ fn render_single_item(
                 return render_codex_interaction_card(shell, lane, session_key, chat, req, cx);
             }
 
-            // render_markdown が shell を可変で借りる前に取っておく
+            // BufferRenderContext が shell を可変で借りる前に取っておく
             let agent = shell.session_display_agent(lane, session_key);
             let prefix = format!("asst:{lane}:{session_key}:{id}");
             let copied_key = shell.chat_ui.copied_code_key.clone();
-            let md = render_markdown(
-                &prefix,
-                text,
-                &mut shell.chat_ui.text_cache,
-                copied_key.as_deref(),
-                |shell, block_id, _code, cx| {
-                    shell.chat_ui.copied_code_key = Some(block_id);
-                    cx.notify();
-                },
-                cx,
-            );
+            let on_link = VpShell::markdown_link_handler(Some(lane.to_string()), cx);
 
             // Engine に連動した Agent バッジ（User バッジの対）。文字は添えずアイコンだけ
             let header = div()
@@ -2072,6 +2065,14 @@ fn render_single_item(
                     &theme,
                 ));
 
+            let mut buf_ctx = BufferRenderContext::new(&prefix, &mut shell.chat_ui.text_cache)
+                .with_copied_key(copied_key.as_deref())
+                .with_on_copy(|shell: &mut VpShell, block_id, _code, cx| {
+                    shell.chat_ui.copied_code_key = Some(block_id);
+                    cx.notify();
+                })
+                .with_on_link(on_link);
+            let md = MarkdownBuffer::parse(text).render(&mut buf_ctx, cx);
             let mut card = flat_trunk(&theme).child(header).child(md);
 
             if !codex_questions.is_empty() {
@@ -2100,7 +2101,6 @@ fn render_single_item(
                 }
                 card = card.child(q_box);
             }
-
             card.into_any_element()
         }
         ChatItem::Thinking { id, text } => {
@@ -2153,17 +2153,22 @@ fn render_single_item(
             );
 
             if expanded {
-                let key = format!("think:{lane}:{session_key}:{item_id}");
+                let prefix = format!("think:{lane}:{session_key}:{item_id}");
+                let copied_key = shell.chat_ui.copied_code_key.clone();
+                let on_link = VpShell::markdown_link_handler(Some(lane.to_string()), cx);
                 let clamped = clamp_display_text(text, MAX_TOOL_DISPLAY_CHARS);
-                let entity = shell.chat_ui.text_cache.get_or_sync(
-                    &key,
-                    &clamped,
-                    tokens::TYPOGRAPHY_SIZE_XS,
-                    false,
-                    Some(to_hsla(theme.text_secondary)),
-                    cx,
-                );
-                box_el = box_el.child(flat_work_detail(&theme).child(entity));
+                let mut buf_ctx = BufferRenderContext::new(&prefix, &mut shell.chat_ui.text_cache)
+                    .with_copied_key(copied_key.as_deref())
+                    .with_on_copy(|shell: &mut VpShell, block_id, _code, cx| {
+                        shell.chat_ui.copied_code_key = Some(block_id);
+                        cx.notify();
+                    })
+                    .with_on_link(on_link);
+                let detail = MarkdownBuffer::parse(&clamped)
+                    .with_font_size(tokens::TYPOGRAPHY_SIZE_XS)
+                    .with_text_color(theme.text_secondary)
+                    .render(&mut buf_ctx, cx);
+                box_el = box_el.child(flat_work_detail(&theme).child(detail));
             }
             box_el.into_any_element()
         }
@@ -2897,22 +2902,21 @@ fn render_plan_approval_card(
 
     let prefix = format!("plan-card:{lane}:{session_key}:{request_id}");
     let copied_key = shell.chat_ui.copied_code_key.clone();
-    let body = render_markdown(
-        &prefix,
-        &plan_text,
-        &mut shell.chat_ui.text_cache,
-        copied_key.as_deref(),
-        |shell, block_id, _code, cx| {
-            shell.chat_ui.copied_code_key = Some(block_id);
-            cx.notify();
-        },
-        cx,
-    );
+    let on_link = VpShell::markdown_link_handler(Some(lane.to_string()), cx);
 
     let lane_allow = lane.to_string();
     let req_allow = request_id.to_string();
     let lane_deny = lane.to_string();
     let req_deny = request_id.to_string();
+
+    let mut buf_ctx = BufferRenderContext::new(&prefix, &mut shell.chat_ui.text_cache)
+        .with_copied_key(copied_key.as_deref())
+        .with_on_copy(|shell: &mut VpShell, block_id, _code, cx| {
+            shell.chat_ui.copied_code_key = Some(block_id);
+            cx.notify();
+        })
+        .with_on_link(on_link);
+    let body = MarkdownBuffer::parse(&plan_text).render(&mut buf_ctx, cx);
 
     flat_figure(&theme, theme.brand_primary)
         .gap(logical_px(tokens::SPACING_S))
