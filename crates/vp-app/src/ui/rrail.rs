@@ -2962,7 +2962,15 @@ mod tests {
         let slugs: Vec<&str> = RrailTab::ALL.iter().map(|t| t.slug()).collect();
         assert_eq!(
             slugs,
-            ["prs", "code", "skills", "subagents", "logs", "inspector"]
+            [
+                "prs",
+                "code",
+                "skills",
+                "subagents",
+                "chains",
+                "logs",
+                "inspector",
+            ]
         );
         for tab in RrailTab::ALL {
             assert_eq!(RrailTab::from_slug(tab.slug()), Some(tab));
