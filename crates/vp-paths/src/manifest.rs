@@ -15,6 +15,7 @@
 //! icon "assets/icon.svg" mode="mask"         // mode = auto | mask | color（SVG のみ意味を持つ）
 //! icon preset="terminal"                     // 組み込みアイコン
 //! model "assets/world/repo.glb"              // World 3D 用の席（描画は将来の別 Wave）
+//! chain "scripts/chains/check.luau"          // R-Peek Chains の明示定義（複数書ける。vp-chains が評価する）
 //! base-ref "nightly"                         // 以下は `.vp/sub-files.kdl` と同じ worktree 設定
 //! symlink ".env"
 //! copy "config/dev.toml"
@@ -22,7 +23,7 @@
 //! post-setup "bun install"
 //! ```
 //!
-//! `icon` / `model` の path は repo root からの相対 path に限る。空・絶対 path・`..` を含む path は
+//! `icon` / `model` / `chain` の path は repo root からの相対 path に限る。空・絶対 path・`..` を含む path は
 //! 型の段階で弾き（[`RepoManifest::rejected`] に理由を残す）、実体の読み込み時には
 //! [`resolve_jailed`] が symlink を辿った先も repo の中にあるかを確かめる。
 
@@ -118,6 +119,8 @@ pub struct RepoManifest {
     pub icon: Option<IconSourceSpec>,
     /// World 3D 用の `.glb` / `.gltf`（repo 相対 path。描画は将来の別 Wave）。
     pub model: Option<String>,
+    /// `chain "<path>.luau"`（repo 相対 path、書いた順）。中身の評価は vp-chains が行う。
+    pub chains: Vec<String>,
     pub base_ref: Option<String>,
     pub post_setup: Option<String>,
     pub symlinks: Vec<String>,
@@ -220,6 +223,13 @@ struct RawModel {
 }
 
 #[derive(Debug, KdlDeserialize)]
+#[kdl(name = "chain")]
+struct RawChain {
+    #[kdl(argument)]
+    path: String,
+}
+
+#[derive(Debug, KdlDeserialize)]
 #[kdl(name = "symlink")]
 struct RawSymlink {
     #[kdl(argument)]
@@ -285,6 +295,13 @@ struct RawIconDoc {
 struct RawModelDoc {
     #[kdl(child, name = "model")]
     model: Option<RawModel>,
+}
+
+#[derive(Debug, KdlDeserialize)]
+#[kdl(document)]
+struct RawChainDoc {
+    #[kdl(children, name = "chain")]
+    chains: Vec<RawChain>,
 }
 
 // ── calculations ─────────────────────────────────────────────────────────────────────────────
@@ -388,6 +405,22 @@ fn parse_model(raw: RawModel) -> Result<String, ManifestError> {
     Ok(path)
 }
 
+fn parse_chain(raw: RawChain) -> Result<String, ManifestError> {
+    let path = raw.path.trim().to_string();
+    validate_relative_path(&path).map_err(|reason| ManifestError::InvalidPath {
+        field: "chain",
+        path: raw.path.clone(),
+        reason,
+    })?;
+    if !path.to_ascii_lowercase().ends_with(".luau") {
+        return Err(ManifestError::InvalidSpec {
+            field: "chain",
+            message: format!("未対応の chain '{path}'（.luau のみ）"),
+        });
+    }
+    Ok(path)
+}
+
 fn non_empty(s: String) -> Option<String> {
     let t = s.trim();
     (!t.is_empty()).then(|| t.to_string())
@@ -396,7 +429,7 @@ fn non_empty(s: String) -> Option<String> {
 /// `.vp.kdl` の中身を解析する（calculation）。
 ///
 /// KDL として壊れている、または `name` / worktree 設定の型が不正なら `Err(Parse)`。
-/// `icon` / `model` の不正（path・拡張子・mode の値・型の不正）はその node だけを落として
+/// `icon` / `model` / `chain` の不正（path・拡張子・mode の値・型の不正）はその node だけを落として
 /// [`RepoManifest::rejected`] に積む（表示名や worktree 設定まで巻き添えにしない）。
 /// 同じ node が複数あれば先頭だけを使う。
 pub fn parse_manifest(content: &str) -> Result<RepoManifest, ManifestError> {
@@ -436,10 +469,32 @@ pub fn parse_manifest(content: &str) -> Result<RepoManifest, ManifestError> {
             None
         }
     };
+    // `chain` は複数書ける。不正な 1 本だけを落とし、残りは書いた順に残す
+    let chains = match club_kdl::from_str::<RawChainDoc>(content) {
+        Ok(doc) => doc
+            .chains
+            .into_iter()
+            .filter_map(|c| match parse_chain(c) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    rejected.push(e);
+                    None
+                }
+            })
+            .collect(),
+        Err(e) => {
+            rejected.push(ManifestError::InvalidSpec {
+                field: "chain",
+                message: e.to_string(),
+            });
+            Vec::new()
+        }
+    };
     Ok(RepoManifest {
         name: raw.name.and_then(|n| non_empty(n.value)),
         icon,
         model,
+        chains,
         base_ref: raw.base_ref.and_then(|b| non_empty(b.name)),
         post_setup: raw.post_setup.and_then(|p| non_empty(p.command)),
         symlinks: raw.symlinks.into_iter().map(|e| e.path).collect(),
@@ -714,6 +769,41 @@ post-setup "bun install"
             assert_eq!(m.model, None, "{bad}");
             assert_eq!(m.rejected.len(), 1, "{bad}");
         }
+    }
+
+    #[test]
+    fn chains_keep_order_and_drop_only_invalid_entries() {
+        let m = parse(
+            "name \"x\"\n\
+             chain \"scripts/chains/check.luau\"\n\
+             chain \"../escape.luau\"\n\
+             chain \"/abs.luau\"\n\
+             chain \"scripts/run.sh\"\n\
+             chain \"scripts/chains/test.LUAU\"\n",
+        );
+        assert_eq!(
+            m.chains,
+            vec!["scripts/chains/check.luau", "scripts/chains/test.LUAU"]
+        );
+        assert_eq!(
+            m.name.as_deref(),
+            Some("x"),
+            "chain の不正は name を巻き添えにしない"
+        );
+        assert_eq!(m.rejected.len(), 3);
+        assert!(m.rejected.iter().all(|r| matches!(
+            r,
+            ManifestError::InvalidPath { field: "chain", .. }
+                | ManifestError::InvalidSpec { field: "chain", .. }
+        )));
+    }
+
+    #[test]
+    fn chain_type_error_drops_only_chains() {
+        let m = parse("name \"x\"\nchain 42\n");
+        assert!(m.chains.is_empty());
+        assert_eq!(m.name.as_deref(), Some("x"));
+        assert_eq!(m.rejected.len(), 1);
     }
 
     #[test]

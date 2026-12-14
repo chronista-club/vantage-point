@@ -104,6 +104,10 @@ enum Commands {
     #[command(subcommand)]
     Db(commands::db::DbCommands),
 
+    /// Chains — 明示定義の chain（`.vp.kdl` の chain / `.vp/chains/*.luau`）を一覧・隔離実行（design 98）
+    #[command(subcommand)]
+    Chain(commands::chain::ChainCommands),
+
     /// Sub Lane 管理（旧 vp ws、Phase 1 で統合）
     #[command(subcommand, alias = "ws", alias = "workspace")]
     Lane(LaneCommands),
@@ -459,6 +463,7 @@ fn main() -> Result<()> {
         Commands::Db(cmd) => commands::db::execute(cmd),
 
         Commands::Lane(cmd) => execute_lane(cmd),
+        Commands::Chain(cmd) => commands::chain::execute(cmd),
         Commands::Repos(cmd) => {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::repos::execute(cmd))

@@ -355,7 +355,7 @@ Luau は `vp midi scripts list|eject|check`、nanoKONTROL2 は `vp midi nanokont
 
 一時出力（スクショ・検証ログ・一時メモ）は repo の中、特に `.vp/` に置かない。VP の既定は
 `<state>/scratch/`（`vp shot` は `scratch/shots/`）で、7 日より古いものは daemon が回収する。
-`.vp/` に置いてよいのは `lanes/` と `sub-files.kdl` だけ。
+`.vp/` に置いてよいのは `lanes/`・`sub-files.kdl`・`chains/`・`tasks/`（Chains のローカル定義、[design 98](docs/design/98-rrail-chains-luau-fsm.md)）だけ。
 
 設定の所有（[design 59](docs/design/59-settings-page.md)）:
 

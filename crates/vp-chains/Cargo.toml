@@ -1,0 +1,28 @@
+[package]
+name = "vp-chains"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Chains — 明示定義の Luau chain（sandbox 評価）と、隔離 worker で進む永続 FSM。vantage-point（vp chain）と vp-app（R-Peek Chains）が共有する"
+
+[dependencies]
+mlua = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+vp-paths = { path = "../vp-paths" }
+
+[dev-dependencies]
+tempfile = "3"
+
+# target 別の依存は最末尾にまとめる（この repo の規約。Windows CI の回帰を防ぐため）。
+# 生存確認（kill(pid, 0)）と、cancel 時の process group への signal。vantage-point / vp-app と同じ版。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# 生存確認（OpenProcess + GetExitCodeProcess）。vantage-point / vp-paths と同じ 0.62（feature が合流するだけ）。
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Threading"] }

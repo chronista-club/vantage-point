@@ -17,6 +17,7 @@ pub mod midi_navigation;
 pub mod repo_icon;
 pub mod repo_icon_luau;
 pub mod rrail;
+pub mod rrail_chains;
 pub mod rrail_inspector;
 pub mod rrail_subagents;
 pub mod session_title_edit;
@@ -898,6 +899,8 @@ impl VpShell {
             self.settings_panel.on_daemon_settings_fetched(confirmed);
         }
         if saw_activity_update {
+            // Chains: 既存の 5 秒 tick に相乗りして runs dir の mtime だけを見る（design 98）
+            self.chains_ground_check(cx);
             self.actions_panel.sync_from_daemon(
                 &self.ui.sidebar_state.activity.actions_scope,
                 self.ui.sidebar_state.activity.actions_rev,

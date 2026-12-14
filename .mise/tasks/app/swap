@@ -248,10 +248,13 @@ def swap_macos(restart_daemon)
   installed  = File.join("/Applications", app_bundle)
 
   # ── 1. build + codesign (release:mac の DRY = 組立経路を release と共有し drift させない) ──
+  # Chains（design 98）へ phase を書く。detached の job の中でだけ働き、失敗しても swap は止めない。
+  SwapDetached.chain_progress(1) # 2/4 Build & Sign
   VP.log "#{VP.icon(:build)} building signed .app (VP_RELEASE_DRY=1)…"
   VP.sh "VP_RELEASE_DRY=1 LANG=en_US.UTF-8 mise run release:mac"
   File.directory?(built) or VP.die("build 成果物が無い: #{built}")
 
+  SwapDetached.chain_progress(2) # 3/4 Stop & Swap
   SwapDetached.before_restart if restart_daemon
   gui_stopped = true
 
@@ -289,6 +292,7 @@ def swap_macos(restart_daemon)
   # ⚠️ `mise run app:start` ではない。あちらは `VP.cargo_bin` で **cargo dev binary** を
   # 掴むので、swap した `.app` ではなく別物が起動してしまう (Windows は cargo binary が
   # 実体なので同 task で正しい — OS で実体が違うだけ)。
+  SwapDetached.chain_progress(3) # 4/4 Launch & Ready
   ready_base = app_log_pos # ⚠️ 起動要求より前に取る (TOCTOU)
   bundled_vp = File.join(installed, "Contents", "MacOS", "vp")
   # GUI は job より長く生きるため worker.lock を継承させない。

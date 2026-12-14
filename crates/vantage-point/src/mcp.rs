@@ -14,6 +14,7 @@ mod agent_tools_generated;
 use agent_tools_generated::{CompleteParams, WireInboxParams, WireRecvParams, WireSendParams};
 
 mod canvas;
+mod chain;
 mod editor;
 mod lane;
 mod layout;
@@ -170,7 +171,8 @@ impl Clone for VantageMcp {
                 + Self::canvas_router()
                 + Self::editor_router()
                 + Self::lane_router()
-                + Self::layout_router(),
+                + Self::layout_router()
+                + Self::chain_router(),
         }
     }
 }
@@ -190,7 +192,8 @@ impl VantageMcp {
                 + Self::canvas_router()
                 + Self::editor_router()
                 + Self::lane_router()
-                + Self::layout_router(),
+                + Self::layout_router()
+                + Self::chain_router(),
         }
     }
 
@@ -682,6 +685,10 @@ mod tests {
                 "canvas family tool {name} が合成 router に無い"
             );
         }
+        assert!(
+            (router.clone() + VantageMcp::chain_router()).has_route("chain"),
+            "chain tool が合成 router に無い"
+        );
         for name in ["switch_lane", "flow_handoff", "list_lanes"] {
             assert!(
                 router.has_route(name),

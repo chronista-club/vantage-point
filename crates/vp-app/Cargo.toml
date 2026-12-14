@@ -23,6 +23,8 @@ async-channel = "2"
 # Path / zone 解決 (XDG SSOT、 vantage-point と共有)。 旧 src/paths.rs の複製を
 # 一本化 (Stage 3)。 重量 crate (vantage-point) に依存せず軽量 crate のみ引く。
 vp-paths = { path = "../vp-paths" }
+# R-Peek の Chains タブ / Bottom Edge の地ステータス（`vp chain` と同じ実装、design 98）
+vp-chains = { path = "../vp-chains" }
 
 # Native GPU GUI (公式 gpui 0.3.0 Apache-2.0 + creo-ui-gpui)
 gpui = { version = "0.3.0", default-features = false }
