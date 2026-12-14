@@ -885,7 +885,7 @@ pub(crate) fn render_engine_strip(
     let mut strip = div()
         .w_full()
         .flex_shrink_0()
-        .px(logical_px(tokens::SPACING_M))
+        .px(logical_px(super::view::CHAT_CONTENT_PAD_X_PX))
         .pt(logical_px(4.0))
         .flex()
         .flex_col()
