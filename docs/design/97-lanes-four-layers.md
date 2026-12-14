@@ -93,6 +93,9 @@ repo に焼き込まず、mako の checkout の `.vp/sub-files.kdl` に置く（
   （`/dev/zero` への symlink や FIFO で読み込みが終わらない、を防ぐ。種別は open の前に見る）。`icon` / `model` の型の不正（`icon 42`、
   引数なしの `model` 等）もその node だけを落とす
 - ラスターは縦横 4096px を超えるものを decode しない（下の「メディアと描き方」）
+- SVG は描いてよい構造を先に決める（allowlist）: svgz（gzip）は受けない、pattern・filter を含む木は描かない、
+  ノード数（`<use>` の展開を含む）は 4096 まで、mask として gpui に渡す文字列は 256 KiB まで。usvg / resvg の
+  増幅（svgz の展開・pattern のタイル確保・`<use>` の展開）を 1 つずつ後追いで塞がないため
 - SVG の `<image href>` / `<feImage>` は辿らない（usvg の既定は href を file path として読む）。color は
   参照を解決しない設定で parse した木から描き、mask は同じ木を usvg の writer で書き直したものを gpui に渡す
 - `.vp.kdl` 由来の `symlink` / `copy` / `symlink-pattern` も、絶対 path と `..` を含むものは落とす。`base-ref` は `git fetch origin <base>` に渡るので、`-` で始まる値（option 注入）は落とす
@@ -112,9 +115,11 @@ repo に焼き込まず、mako の checkout の `.vp/sub-files.kdl` に置く（
 | `.luau` | Wave 1 は受け口だけ（何も出さない） |
 
 auto の判定: SVG は信頼できない設定の usvg で 1 回だけ parse し、その木で判定する（文字列を自前で走査しない）。
-グラデーション・pattern・filter・画像があれば多色。塗り / 線の色を集め、2 色目が見つかった時点で多色と
+グラデーションがあれば多色（pattern・filter を含む木はそもそも描かない）。塗り / 線の色を集め、2 色目が見つかった時点で多色と
 決める（木の大きさに対して線形）。`currentColor` は usvg が解決した色として数える。それ以外は単色。
-mask は同じ木を usvg の writer で書き戻したものを gpui に渡す。
+mask は同じ木を usvg の writer で書き戻したものを gpui に渡す。`<image>` は埋め込み（data URI）も含めて
+解決しないので木から落ち、残った図形だけで判定する。描くものが何も残らない SVG（画像だけ・フォントの無い
+`<text>` だけ）はアイコンを出さない（文字だけ）。
 
 画像は行の文字色のアルファを不透明度に使う（消灯・非選択の行で画像だけが明るく浮かないように）。
 

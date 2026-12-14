@@ -42,6 +42,10 @@ const MAX_ASSET_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_RASTER_SIDE_PX: u32 = 4096;
 /// `*.appiconset` の fallback で中を見るエントリ数の上限。
 const APPICONSET_SCAN_MAX: usize = 64;
+/// SVG の木のノード数の上限（`<use>` の展開を含む）。アイコンには十分で、描画と書き戻しの量を縛る。
+const MAX_SVG_NODES: usize = 4096;
+/// mask として gpui に渡す SVG 文字列の上限（gpui は描画のたびに bytes を複製してハッシュする）。
+const MAX_MASK_SVG_BYTES: usize = 256 * 1024;
 
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
@@ -192,13 +196,55 @@ pub fn appiconset_best(contents_json: &str) -> Option<String> {
 /// 信頼できない SVG を一度だけ parse する（[`untrusted_svg_options`]）。単色の判定・mask の書き直し・
 /// カラーのラスタライズはすべてこの木から行い、SVG の文字列を自前で走査しない（判定を usvg に揃え、
 /// 手書きの文字列走査で計算量や解釈がずれる、を避ける）。
+///
+/// 描いてよい構造を先に決める（allowlist）。危ない要素を 1 つずつ禁止する形は、usvg / resvg の増幅
+/// （svgz の展開、pattern のタイル確保、`<use>` の展開）を後追いで塞ぎ続けることになるため:
+/// - gzip（svgz）は受けない（展開に上限が無く、8MiB の上限が圧縮後にしか効かない）
+/// - pattern・filter を含む木は描かない（pattern はタイルを rect × scale の大きさで確保し、上限が無い）
+/// - ノード数は [`MAX_SVG_NODES`] まで（`<use>` の展開で膨らんだ木を描かない）
 fn parse_untrusted_svg(svg: &[u8]) -> Option<resvg::usvg::Tree> {
-    resvg::usvg::Tree::from_data(svg, &untrusted_svg_options()).ok()
+    if svg.starts_with(&[0x1f, 0x8b]) {
+        tracing::warn!("repo icon: 圧縮された SVG（svgz）は出さない");
+        return None;
+    }
+    let tree = resvg::usvg::Tree::from_data(svg, &untrusted_svg_options()).ok()?;
+    if !tree.patterns().is_empty() || !tree.filters().is_empty() {
+        tracing::warn!("repo icon: pattern / filter を含む SVG は出さない");
+        return None;
+    }
+    if svg_node_count_exceeds(&tree, MAX_SVG_NODES) {
+        tracing::warn!("repo icon: SVG のノードが多すぎるので出さない（上限 {MAX_SVG_NODES}）");
+        return None;
+    }
+    Some(tree)
+}
+
+/// 木（clip path・mask の中身を含む）のノード数が `limit` を超えるか。超えた時点で打ち切る。
+fn svg_node_count_exceeds(tree: &resvg::usvg::Tree, limit: usize) -> bool {
+    use resvg::usvg::Node;
+    let mut stack: Vec<&resvg::usvg::Group> = vec![tree.root()];
+    stack.extend(tree.clip_paths().iter().map(|c| c.root()));
+    stack.extend(tree.masks().iter().map(|m| m.root()));
+    let mut count = 0usize;
+    while let Some(group) = stack.pop() {
+        for node in group.children() {
+            count += 1;
+            if count > limit {
+                return true;
+            }
+            match node {
+                Node::Group(g) => stack.push(g),
+                Node::Text(t) => stack.push(t.flattened()),
+                Node::Path(_) | Node::Image(_) => {}
+            }
+        }
+    }
+    false
 }
 
 /// SVG（usvg の木）が単色（テーマ色で tint してよい）か。
 ///
-/// グラデーション・pattern・filter・画像があれば多色。塗り / 線の色を集め、2 色目が見つかった時点で
+/// グラデーション・pattern・filter があれば多色。塗り / 線の色を集め、2 色目が見つかった時点で
 /// 多色と決める（木の大きさに対して線形）。`currentColor` は usvg が解決済みの色として現れる。
 #[must_use]
 fn tree_is_monochrome(tree: &resvg::usvg::Tree) -> bool {
@@ -214,6 +260,7 @@ fn tree_is_monochrome(tree: &resvg::usvg::Tree) -> bool {
             match node {
                 Node::Group(g) => stack.push(g),
                 Node::Text(t) => stack.push(t.flattened()),
+                // href を解決しない設定なので画像は木に現れない（現れたら色を持つものとして多色に倒す）
                 Node::Image(_) => return false,
                 Node::Path(path) => {
                     let paints = path
@@ -469,15 +516,22 @@ pub fn resolve_icon(repo_root: &Path, spec: &IconSourceSpec) -> Option<ResolvedR
         }
         IconSourceSpec::Svg { path, mode } => {
             let tree = parse_untrusted_svg(&read_jailed(repo_root, path)?)?;
+            // 描くものが残らない SVG（画像だけ・フォントの無い text だけ）は、見えない空白を作らず文字だけにする
+            if !tree.root().has_children() {
+                return None;
+            }
             let as_mask = match mode {
                 IconMode::Mask => true,
                 IconMode::Color => false,
                 IconMode::Auto => tree_is_monochrome(&tree),
             };
             if as_mask {
-                Some(ResolvedRepoIcon::Mask(Arc::from(
-                    mask_svg_from_tree(&tree).into_bytes(),
-                )))
+                let svg = mask_svg_from_tree(&tree);
+                if svg.len() > MAX_MASK_SVG_BYTES {
+                    tracing::warn!("repo icon: mask の SVG が大きすぎるので出さない");
+                    return None;
+                }
+                Some(ResolvedRepoIcon::Mask(Arc::from(svg.into_bytes())))
             } else {
                 let png = rasterize_svg_tree(&tree)?;
                 Some(ResolvedRepoIcon::Image(Arc::new(gpui::Image::from_bytes(
@@ -908,8 +962,8 @@ mod tests {
 
     #[test]
     fn many_colors_stop_at_the_second_color() {
-        // 色が何万種類あっても 2 色目で打ち切る（文字列を自前で走査しない）
-        let body: String = (0..20_000)
+        // 色が何千種類あっても 2 色目で打ち切る（文字列を自前で走査しない。ノード数の上限 4096 の内側で見る）
+        let body: String = (0..4_000)
             .map(|i| format!(r##"<path fill="#{:06x}" d="M0 0h1v1z"/>"##, i))
             .collect();
         assert!(!mono(&body));
@@ -996,6 +1050,65 @@ mod tests {
         assert!(!text.contains("/dev/zero"), "{text}");
         assert!(!text.contains("secret.png"), "{text}");
         assert!(!text.contains("<image"), "{text}");
+    }
+
+    #[test]
+    fn svg_with_nothing_drawable_shows_no_icon() {
+        let repo = tempfile::tempdir().unwrap();
+        // data URI の PNG を包んだだけの SVG と、text だけの SVG（どちらも解決・描画できるものが残らない）
+        fs::write(
+            repo.path().join("img.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><image href="data:image/png;base64,AAAA" width="8" height="8"/></svg>"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("txt.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><text x="0" y="8">VP</text></svg>"#,
+        )
+        .unwrap();
+        for (file, mode) in [
+            ("img.svg", IconMode::Auto),
+            ("img.svg", IconMode::Color),
+            ("txt.svg", IconMode::Auto),
+            ("txt.svg", IconMode::Mask),
+        ] {
+            let spec = IconSourceSpec::Svg {
+                path: file.into(),
+                mode,
+            };
+            assert!(
+                resolve_icon(repo.path(), &spec).is_none(),
+                "{file} {mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn svg_amplifiers_are_refused() {
+        // svgz（gzip のマジック）
+        assert!(parse_untrusted_svg(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0]).is_none());
+        // pattern（タイルを rect × scale で確保する）。描画する前に弾くので確保は起きない
+        let pattern = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" viewBox="0 0 1 1"><defs><pattern id="p" patternUnits="userSpaceOnUse" width="100000" height="100000"><rect width="100000" height="100000" fill="red"/></pattern></defs><rect width="1" height="1" fill="url(#p)"/></svg>"#;
+        assert!(parse_untrusted_svg(pattern).is_none());
+        // filter
+        let filter = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><filter id="f"><feGaussianBlur stdDeviation="2"/></filter><rect width="8" height="8" fill="#000" filter="url(#f)"/></svg>"##;
+        assert!(parse_untrusted_svg(filter).is_none());
+        // <use> の入れ子で膨らむ木（9^5 ≒ 59,000 ノード）
+        let mut defs = String::from(r##"<path id="l0" d="M0 0h1v1z" fill="#000"/>"##);
+        for level in 1..=5 {
+            defs.push_str(&format!(r#"<g id="l{level}">"#));
+            for _ in 0..9 {
+                defs.push_str(&format!(r##"<use href="#l{}"/>"##, level - 1));
+            }
+            defs.push_str("</g>");
+        }
+        let bomb = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><defs>{defs}</defs><use href="#l5"/></svg>"##
+        );
+        assert!(parse_untrusted_svg(bomb.as_bytes()).is_none());
+        // 普通のアイコンは通る
+        let ok = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><path fill="#000" d="M0 0h4v4z"/></svg>"##;
+        assert!(parse_untrusted_svg(ok).is_some());
     }
 
     #[test]
