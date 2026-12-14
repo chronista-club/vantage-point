@@ -554,14 +554,40 @@ pub fn assign_pin_slot(
         return settings.clone();
     }
     let mut next = settings.clone();
-    for (i, existing) in next.slots.iter_mut().enumerate() {
-        if i == slot {
-            *existing = target.clone();
-        } else if let (Some(new_t), Some(cur_t)) = (target.as_ref(), existing.as_ref())
-            && cur_t.address == new_t.address
+    let Some(new_t) = target else {
+        // 解除: 対象スロットだけ空にする
+        if let Some(existing) = next.slots.get_mut(slot) {
+            *existing = None;
+        }
+        return next;
+    };
+    // 自 Lane が既に別スロットにいるなら、更新先の旧住人を元スロットへ戻して交換にする
+    let prev_slot = next
+        .slots
+        .iter()
+        .take(PIN_SLOT_COUNT)
+        .position(|cur| cur.as_ref().is_some_and(|t| t.address == new_t.address));
+    let displaced = match prev_slot {
+        Some(from) if from != slot => next.slots.get(slot).cloned().flatten(),
+        _ => None,
+    };
+    let swap_back = prev_slot.filter(|&from| from != slot);
+    // 壊れたデータの重複は一意性のため消す（更新先・戻し先は後で書く）
+    for existing in next.slots.iter_mut() {
+        if existing
+            .as_ref()
+            .is_some_and(|t| t.address == new_t.address)
         {
             *existing = None;
         }
+    }
+    if let Some(existing) = next.slots.get_mut(slot) {
+        *existing = Some(new_t);
+    }
+    if let Some(from) = swap_back
+        && let Some(existing) = next.slots.get_mut(from)
+    {
+        *existing = displaced;
     }
     next
 }
@@ -1539,6 +1565,11 @@ impl VpShell {
         let theme = cx.creo_theme();
         let current = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
         let next = assign_pin_slot(&current, slot, target);
+        // サイドバーがホバー中でも並びを即時に反映する（lanes_panel の ✕ ボタンと同じ）
+        self.lanes_panel
+            .spatial
+            .borrow_mut()
+            .refresh_processings_order();
         let settings_str = pin_settings_to_json(&next).to_string();
         let msg = serde_json::json!({
             "t": "midi:navigation",
@@ -1664,6 +1695,75 @@ mod tests {
         let roundtrip = restore_pin_settings(&serialized, &theme);
         assert_eq!(roundtrip.slots, step2.slots);
         assert_eq!(roundtrip.colors, step2.colors);
+    }
+
+    fn pin_target(name: &str) -> PinLaneTarget {
+        PinLaneTarget {
+            path: "/repos/vp".into(),
+            address: format!("vp/lane/{name}"),
+        }
+    }
+
+    fn pins_with(slots: &[(usize, &str)]) -> PinSettings {
+        let mut pins = restore_pin_settings(&Value::Null, &CreoTheme::MINT_DARK);
+        for (i, name) in slots {
+            pins.slots[*i] = Some(pin_target(name));
+        }
+        pins
+    }
+
+    #[test]
+    fn assign_pin_slot_swaps_with_occupied_destination() {
+        let pins = pins_with(&[(0, "a"), (1, "b")]);
+        let next = assign_pin_slot(&pins, 1, Some(pin_target("a")));
+        assert_eq!(next.slots[1], Some(pin_target("a")));
+        assert_eq!(next.slots[0], Some(pin_target("b")));
+        assert_eq!(next.colors, pins.colors);
+    }
+
+    #[test]
+    fn assign_pin_slot_moves_into_empty_destination() {
+        let pins = pins_with(&[(0, "a")]);
+        let next = assign_pin_slot(&pins, 3, Some(pin_target("a")));
+        assert_eq!(next.slots[3], Some(pin_target("a")));
+        assert_eq!(next.slots[0], None);
+    }
+
+    #[test]
+    fn assign_pin_slot_overwrites_when_lane_is_unassigned() {
+        let pins = pins_with(&[(1, "b")]);
+        let next = assign_pin_slot(&pins, 1, Some(pin_target("c")));
+        assert_eq!(next.slots[1], Some(pin_target("c")));
+        assert!(
+            next.slots
+                .iter()
+                .flatten()
+                .all(|t| t.address != "vp/lane/b")
+        );
+    }
+
+    #[test]
+    fn assign_pin_slot_same_slot_is_noop() {
+        let pins = pins_with(&[(0, "x"), (1, "a"), (2, "y")]);
+        let next = assign_pin_slot(&pins, 1, Some(pin_target("a")));
+        assert_eq!(next.slots, pins.slots);
+    }
+
+    #[test]
+    fn assign_pin_slot_none_clears_only_target_slot() {
+        let pins = pins_with(&[(0, "a"), (1, "b")]);
+        let next = assign_pin_slot(&pins, 0, None);
+        assert_eq!(next.slots[0], None);
+        assert_eq!(next.slots[1], Some(pin_target("b")));
+    }
+
+    #[test]
+    fn assign_pin_slot_restores_uniqueness_from_corrupt_duplicates() {
+        let pins = pins_with(&[(0, "a"), (1, "b"), (4, "a")]);
+        let next = assign_pin_slot(&pins, 1, Some(pin_target("a")));
+        assert_eq!(next.slots[1], Some(pin_target("a")));
+        assert_eq!(next.slots[0], Some(pin_target("b")));
+        assert_eq!(next.slots[4], None);
     }
 
     #[test]
