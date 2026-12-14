@@ -1,25 +1,54 @@
-# 97. Lanes サイドバーの 4 層 — 4×2 / CURRENT / PROCESSINGS / PAUSED
+# 97. Lanes サイドバーの層 — 4×2 / PROCESSINGS（Selected 展開）/ PAUSED
 
-Status: implemented, native app verification pending (2026-12-13)
-Memory: mem_1ChyEc79Mgr8ZBe2Z7u1r4
-Branch slug: gpui-lanes-current-and-processings
+Status: implemented, native app verification pending (2026-12-14、3 層へ統合)
+Memory: mem_1ChyEc79Mgr8ZBe2Z7u1r4（4 層）/ mem_1ChzuSELhyC8tykWPCs4KR（3 層統合）
+Branch slug: gpui-lanes-current-and-processings → lanes-processings-selected
+
+> ファイル名は旧称（4 層）のまま。2026-12-14 に `CURRENT` 層を廃止して 3 層へ統合した（下の「3 層統合」と Status log）。
+> 以降の節で `CURRENT` と書いているものは、PROCESSINGS の中で定位置に開く **Selected カード**のことと読む。
 
 GPUI 版 vp-app（[design 95](95-vp-app-gpui.md)）の Lanes サイドバー。以前は稼働 Repo の一覧の途中で
 選択中の Repo だけを 3 段ツリーへその場で開き、その位置まで自動スクロールしていた。一覧の途中が
 伸び縮みして視線が追いにくいので、役割ごとに 4 つの層へ分けた（mako 裁定 Q1〜Q8、2026-12-13）。
 
-## 層
+その 4 層では選択中の Repo が `CURRENT` と `PROCESSINGS` に二重に出て、`PROCESSINGS` を開くと `CURRENT`（45% 上限）と
+縦の領域を奪い合った。2026-12-14 に `CURRENT` 層と `PROCESSINGS` の開閉をやめ、3 層へ統合した（mako 裁定 Q1〜Q4）。
+
+## 層（3 層統合、2026-12-14）
 
 | 層 | 場所 | 中身 |
 |---|---|---|
 | ① 4×2 Current Lanes Status | 最上部 | `#1〜#8` のピン枠（`midi-pins.json` / `⌘1〜8` / MIDI ジャンプ / 空き枠 `+` で割当 / `✕` で解除）。各マスに状態語 `you` / `working` / `ready` / `idle` / `off` |
-| ② CURRENT | 中央（`PROCESSINGS` 閉時は `flex_1` で中央を持ち専用スクロール。開時は実コンテンツ高に詰め、パネル高の 45% を上限に内部スクロール） | Center に開いている lane の Repo のツリー（`project > lead > sub-lane`）だけ |
-| ③ PROCESSINGS | 下部の引き出し（既定は閉。開くと `flex_1` で `CURRENT` 直下の残り領域をすべて使う） | 全稼働 Repo / lane。選択中の Repo も定位置に残す（Q3 = B） |
-| ④ PAUSED | その下の引き出し（既定は閉） | 停止中の Repo |
+| ② PROCESSINGS | 中央の主リスト（常時展開。`flex_1().min_h_0()` で `4×2` と PAUSED の間をすべて使い、専用スクロール） | 全稼働 Repo。選択中の Repo は定位置のまま **Selected カード**（3 段ツリー）として開き、非選択の Repo は root 行 1 本 |
+| ③ PAUSED | 下端の引き出し（既定は閉、`flex_shrink_0`、0 件なら出さない） | 停止中の Repo |
 
-PROCESSINGS と PAUSED は排他のアコーディオン（片方を開くともう片方は閉じる）。閉じているときはどちらも
-高さ 28px の 1 行バーで画面下端に待機し、PROCESSINGS は右に `● {n} you` / `{n} working` の集計を出す（0 のときは出さない）。
-PROCESSINGS を開くと `CURRENT` が実コンテンツ高（上限 45%）に詰まり、PROCESSINGS が残りの空きをすべて使って展開する。稼働 Repo が 0 件のときは引き出し自体が出ないので、`CURRENT` が `flex_1` のまま空表示と PAUSED の配置を保つ。
+PROCESSINGS の常設ヘッダは `4×2` 直下の高さ 28px の 1 行バー: `PROCESSINGS {count}` と、右に `● {n} you` /
+`{n} working` の集計（0 のときは出さない）。開閉のシェブロンもトグルも無い。集計は畳んだ sub-lane も含めた全 lane で数える。
+PAUSED の開閉は PROCESSINGS に影響しない（排他のアコーディオンは廃止）。稼働 Repo が 0 件のときは PROCESSINGS の
+主領域に空表示（`+ Repo` / PAUSED からの再開の案内）を出し、PAUSED は下端に留まる。
+
+## 3 層統合 — Selected のインプレース展開（Q1〜Q4）
+
+- **Q1 定位置で開く**: 並び（ピン → needs_you → 熱対流、ホバー凍結、半拍の FLIP 席替え）は変えない。
+  `partition.focus()` の Repo は、その並びの位置のまま `render_focus_repo_card` の Selected カードとして描く
+  （上縁の `vp-rhythm` 彗星帯・3 段ツリー・セッションチップ・Subagent 枝・`+ Sub` / `⏸` / `↻`・Local URLs・Wire・
+  `Tier` / `~dirty` / `↑↓`・ダブルクリック編集・選択リング `◉`）。選択中の Repo の二重表示は無くなる。
+  常時展開なので、ホバー凍結は `processings_hovered` だけで決める
+- **Q2 非選択は root 1 行**: 非選択の Repo は root（`lead`）行 1 本だけを描く。配下の sub-lane と `lead` の
+  稼働中 Subagent は、root 行のグルーピングドットで示す。ピン順で sub-lane が先に並んでも root 行を選び、
+  root が無ければ先頭行（起動中の仮置き行を含む）に倒す（`processings_group_view`）。
+  `ProcessingRepoGroup.rows` は描画で畳んでも全 lane を保持する — 並び替えの `min_pin_slot` / `needs_you` と
+  ヘッダの you / working 集計は、畳んだ sub-lane も入力にする。`4×2` / `⌘1〜8` / `⌘K` で非選択 Repo の sub-lane を
+  直接選ぶと、その Repo が focus になって Selected カードが開き、その sub-lane に `◉` が点く
+- **Q3 視界外のときだけ寄せる**: Selected の Repo が別の Repo に切り替わったら reveal を予約し、次のコマで
+  前のコマの layout（Selected カードの高さが出た後）を測って `reveal_scroll_offset`（`lanes_layers.rs`）で判定する。
+  カードの見出し（上端から 28px = `REVEAL_HEAD_PX`）が見えていればスクロール位置を動かさない。上に外れていれば
+  上端を合わせ、下に外れていれば収まるカードは下端、viewport より高いカードは上端を合わせる（可動域に収める）。
+  測れないまま 8 コマ続いたら諦める。最初の描画と、同じ Repo の中での lane の切り替えでは寄せない
+  （高いカードの中で sub-lane をクリックするたびに上端へ跳ぶのを避ける）
+- **Q4 FLIP の高さ整合**: 席替えの旧位置は前のコマの `processings_scroll.bounds_for_item(idx)`（scroll の子 1 つ = Repo 1 つ）。
+  Selected が切り替わったコマは、開くカードと畳む行の高さが入れ替わって旧位置（古い高さ）からの席替えが跳ぶので、
+  そのコマは滑らせずに即座に入れ替える（走っていた席替えも消す）。ツリーの開閉は並びを変えないので席替えを起こさない
 
 ## 表示名（Q8 = B）
 
@@ -303,7 +332,7 @@ live lane が無いピン先・切替先はアドレス末尾の lane 名で決�
 印も `Compass`（以前の緑の `★` は外した）。「Lead に昇格」チップと読むだけの `Lead` の印は文字列の `★` を外し、
 アイコンに `Compass` を渡す（Workspace のコンソール toolbar と chat の Status Header）。
 
-## CURRENT の lane 行
+## Selected カード（旧 CURRENT）の lane 行
 
 now / 状態語 / agent・model / branch / Wire inbox / Local URLs / Pin / Restart / Delete に加えて:
 
@@ -335,10 +364,9 @@ now / 状態語 / agent・model / branch / Wire inbox / Local URLs / Pin / Resta
 PAUSED・`⌘K`・MIDI の順もこれに揃う。
 
 ホバー中は並びを凍結する。カーソルが外れたとき、またはピン / `⏸` を操作したときに最新の並びへ反映する。
-引き出しが開いていて並びが変わったら、`vp-rhythm` の半拍（既定 82.7 BPM → 363ms、Live Editor の `rhythm.bpm` に連動）で席替えする（FLIP。
+並びが変わったら、`vp-rhythm` の半拍（既定 82.7 BPM → 363ms、Live Editor の `rhythm.bpm` に連動）で席替えする（FLIP。
 前のコマで測った位置から `Δy → 0`、イージング `1 - (1 - u)^2.15`、途中で反転しても見えている位置から
-滑り直す）。reduced motion では即座に入れ替える。PROCESSINGS の開閉はヘッダバーのトグル（および PAUSED を開いたときの排他クローズ）のみで行い、
-PROCESSINGS の lane 行で別の lane へ切り替えても引き出しは自動で閉じない。行の右の操作（Pin、`⏸`、Wire）は引き出しを開いたまま使える。
+滑り直す）。reduced motion と、Selected が切り替わったコマでは即座に入れ替える。PROCESSINGS は常時展開で開閉しない。
 
 ## 通電ネオン ON / 消灯ネオン管（Q5 / Q7 = A、選択表現は案 B で最小面積化）
 
@@ -472,3 +500,11 @@ PROCESSINGS の lane 行で別の lane へ切り替えても引き出しは自�
 
 calculation は `lanes_layers.rs` / `lanes_panel.rs` / `session_state.rs` / `lane_switcher.rs` の単体テスト。
 WKWebView ではなく GPUI の描画なので、実機での見た目（ネオン・席替え・ホバー凍結）は別途確認する。
+
+## Status log
+
+- 2026-12-13: 4 層（`4×2` / `CURRENT` / `PROCESSINGS` 引き出し / `PAUSED` 引き出し）で実装（mem_1ChyEc79Mgr8ZBe2Z7u1r4）
+- 2026-12-14: 3 層へ統合（mem_1ChzuSELhyC8tykWPCs4KR）。`CURRENT` 層（`lanes-current-pane` / 見出し / 45% 上限）と
+  PROCESSINGS の開閉・PAUSED との排他を撤去。選択中の Repo は PROCESSINGS の定位置で Selected カードとして開き、
+  非選択は root 行 1 本 + グルーピングドット。視界外のときだけ Selected へ自動スクロール（`reveal_scroll_offset`）。
+  Selected が切り替わるコマは FLIP を止めて即座に入れ替える。GPUI 実機での見た目は未確認

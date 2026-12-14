@@ -546,7 +546,6 @@ pub struct VpShell {
     pub(crate) active_section: NavSection,
     pub(crate) sidebar_open: bool,
     pub(crate) sidebar_motion: SidebarMotionState,
-    pub(crate) lanes_scroll: ScrollHandle,
     /// Chat ペイン（`(lane, session)`）ごとの timeline の ScrollHandle。並列表示で衝突させない。
     pub(crate) chat_scrolls: HashMap<crate::chat::view::ChatPaneKey, ScrollHandle>,
     /// Chat ペインごとの composer 入力欄。送信先は作成時に束縛した `(lane, session)`。
@@ -719,7 +718,6 @@ impl VpShell {
             active_section: NavSection::Lanes,
             sidebar_open,
             sidebar_motion: SidebarMotionState::default(),
-            lanes_scroll: ScrollHandle::new(),
             chat_scrolls: HashMap::new(),
             chat_inputs: HashMap::new(),
             chat_ui: crate::chat::view::ChatUiState::default(),
