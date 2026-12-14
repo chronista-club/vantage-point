@@ -725,12 +725,14 @@ pub(crate) fn render_rrail(shell: &mut VpShell, cx: &mut Context<VpShell>) -> An
 
     let slim_bar = render_slim_bar(
         shell,
-        pr_count,
-        skill_count,
-        subagent_count,
-        chain_count,
-        inspector_badge,
-        inspector_lit,
+        SlimBarBadges {
+            pr_count,
+            skill_count,
+            subagent_count,
+            chain_count,
+            inspector_badge,
+            inspector_lit,
+        },
         cx,
     );
 
@@ -837,16 +839,29 @@ pub(crate) fn render_rrail(shell: &mut VpShell, cx: &mut Context<VpShell>) -> An
         .into_any_element()
 }
 
-fn render_slim_bar(
-    shell: &VpShell,
+/// スリムバーのバッジ数。引数を 1 つにまとめて clippy の上限に収める。
+struct SlimBarBadges {
     pr_count: usize,
     skill_count: usize,
     subagent_count: usize,
     chain_count: usize,
     inspector_badge: Option<usize>,
     inspector_lit: bool,
+}
+
+fn render_slim_bar(
+    shell: &VpShell,
+    badges: SlimBarBadges,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
+    let SlimBarBadges {
+        pr_count,
+        skill_count,
+        subagent_count,
+        chain_count,
+        inspector_badge,
+        inspector_lit,
+    } = badges;
     let theme = cx.creo_theme();
     let open = shell.rrail_ui.open;
     let active_tab = shell.rrail_ui.active_tab;

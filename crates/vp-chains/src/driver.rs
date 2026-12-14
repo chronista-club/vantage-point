@@ -44,7 +44,11 @@ fn lease_ms(ttl_secs: Option<u64>) -> u64 {
         .saturating_mul(1000)
 }
 
-/// phase の表示名から id を作る（`build-sign` の形。被ったら番号を付ける）。
+/// phase の表示名から id を作る（`build-sign` の形）。
+///
+/// 空、または既にある id と被ったら `-2`、`-3`… を足して一意にする。
+/// フォールバックの `phase-N` をそのまま返すと、先に `phase-2` があるときに
+/// 2 番目の無名 phase が同じ id になる。
 fn phase_id(label: &str, index: usize, taken: &[RunPhase]) -> String {
     let mut id: String = label
         .chars()
@@ -61,8 +65,21 @@ fn phase_id(label: &str, index: usize, taken: &[RunPhase]) -> String {
         .collect::<Vec<_>>()
         .join("-");
     id.truncate(48);
-    if id.is_empty() || taken.iter().any(|p| p.id == id) {
+    if id.is_empty() {
         id = format!("phase-{}", index + 1);
+    }
+    let base = id.clone();
+    let mut n = 2u32;
+    while taken.iter().any(|p| p.id == id) {
+        let suffix = format!("-{n}");
+        let room = 48usize.saturating_sub(suffix.len());
+        let head = &base[..room.min(base.len())];
+        id = format!("{head}{suffix}");
+        n += 1;
+        if n > 64 {
+            id = format!("p{index}-{n}");
+            break;
+        }
     }
     id
 }
@@ -191,23 +208,23 @@ pub fn resolve_phase(run: &ChainRun, target: &str) -> Option<usize> {
     }
 }
 
-/// 次の phase へ進める（`phase` 指定があればそこへ。最後を抜けたら Succeeded）。lease を延ばす。
-pub fn step_external(
-    store: &ChainStore,
-    run_id: &str,
+/// lock の中の run を 1 段進める（calculation を lock の中だけで行う）。
+///
+/// `next` を lock の外で計算すると、同じ snapshot を見た 2 つの `step` が同じ index を書いて
+/// 1 段消える。ここはいまの `phase_index` からだけ次を決める。
+fn apply_step(
+    run: &mut ChainRun,
     phase: Option<&str>,
-    message: Option<&str>,
     ttl_secs: Option<u64>,
-) -> Result<ChainRun, WorkerError> {
-    let current = store.load(run_id)?;
-    ensure_external(&current)?;
-    let ChainRunState::Running { phase_index } = current.state else {
+    now: u64,
+) -> Result<(), WorkerError> {
+    ensure_external(run)?;
+    let ChainRunState::Running { phase_index } = run.state else {
         return Err(refused("Running ではない run は step できない"));
     };
     let next = match phase {
         Some(p) => {
-            let i =
-                resolve_phase(&current, p).ok_or_else(|| refused(format!("phase '{p}' が無い")))?;
+            let i = resolve_phase(run, p).ok_or_else(|| refused(format!("phase '{p}' が無い")))?;
             if i < phase_index {
                 return Err(refused(format!(
                     "phase は戻せない（いま {} / 指定 {}）",
@@ -219,29 +236,40 @@ pub fn step_external(
         }
         None => phase_index + 1,
     };
-    if let Some(m) = message {
-        append_log(store, &current, m)?;
+    let total = run.phases.len();
+    if next >= total {
+        run.finish(ChainRunState::Succeeded, now);
+    } else {
+        run.state = ChainRunState::Running { phase_index: next };
+        run.phase_started_at_ms = Some(now);
+        run.lease_until_ms = Some(now + lease_ms(ttl_secs));
     }
-    let total = current.phases.len();
+    Ok(())
+}
+
+/// 次の phase へ進める（`phase` 指定があればそこへ。最後を抜けたら Succeeded）。lease を延ばす。
+pub fn step_external(
+    store: &ChainStore,
+    run_id: &str,
+    phase: Option<&str>,
+    message: Option<&str>,
+    ttl_secs: Option<u64>,
+) -> Result<ChainRun, WorkerError> {
     let mut lost: Option<WorkerError> = None;
-    let run = store.transition(run_id, |r| {
-        if let Err(e) = ensure_external(r) {
+    let run = store.transition(run_id, |r| match apply_step(r, phase, ttl_secs, now_ms()) {
+        Ok(()) => true,
+        Err(e) => {
             lost = Some(e);
-            return false;
+            false
         }
-        let now = now_ms();
-        if next >= total {
-            r.finish(ChainRunState::Succeeded, now);
-        } else {
-            r.state = ChainRunState::Running { phase_index: next };
-            r.phase_started_at_ms = Some(now);
-            r.lease_until_ms = Some(now + lease_ms(ttl_secs));
-        }
-        true
     })?;
     if let Some(e) = lost {
         return Err(e);
     }
+    if let Some(m) = message {
+        append_log(store, &run, m)?;
+    }
+    let total = run.phases.len();
     let line = match run.current_phase() {
         Some((i, p)) => format!("▶ [{}/{total}] {}", i + 1, p.label),
         None => format!("✓ {}", run.state.label()),
@@ -256,7 +284,7 @@ pub fn finish_external(
     run_id: &str,
     message: Option<&str>,
 ) -> Result<ChainRun, WorkerError> {
-    settle_external(store, run_id, message, ChainRunState::Succeeded)
+    settle_external(store, run_id, message, |_| ChainRunState::Succeeded)
 }
 
 /// Failed にする。
@@ -270,47 +298,44 @@ pub fn fail_external(
     if error.is_empty() {
         return Err(refused("--error（失敗の理由）が要る"));
     }
-    let current = store.load(run_id)?;
-    let phase_index = match current.state {
-        ChainRunState::Running { phase_index } => Some(phase_index),
-        _ => None,
-    };
-    settle_external(
-        store,
-        run_id,
-        Some(&format!("✗ {error}")),
+    let error = error.to_string();
+    let line = format!("✗ {error}");
+    settle_external(store, run_id, Some(&line), move |r| {
+        let phase_index = match r.state {
+            ChainRunState::Running { phase_index } => Some(phase_index),
+            _ => None,
+        };
         ChainRunState::Failed {
             phase_index,
             exit_code,
-            error: error.to_string(),
-        },
-    )
+            error,
+        }
+    })
 }
 
 fn settle_external(
     store: &ChainStore,
     run_id: &str,
     message: Option<&str>,
-    state: ChainRunState,
+    state_of: impl FnOnce(&ChainRun) -> ChainRunState,
 ) -> Result<ChainRun, WorkerError> {
-    let current = store.load(run_id)?;
-    ensure_external(&current)?;
-    if let Some(m) = message {
-        append_log(store, &current, m)?;
-    }
     let mut lost: Option<WorkerError> = None;
     let run = store.transition(run_id, |r| {
         if let Err(e) = ensure_external(r) {
             lost = Some(e);
             return false;
         }
-        r.finish(state.clone(), now_ms());
+        let state = state_of(r);
+        r.finish(state, now_ms());
         true
     })?;
-    match lost {
-        Some(e) => Err(e),
-        None => Ok(run),
+    if let Some(e) = lost {
+        return Err(e);
     }
+    if let Some(m) = message {
+        append_log(store, &run, m)?;
+    }
+    Ok(run)
 }
 
 /// run のログの末尾（既定 80 行）。
@@ -504,5 +529,43 @@ mod tests {
         assert_eq!(clear_settled(&store), vec![done.run_id]);
         assert_eq!(store.list().len(), 1);
         assert_eq!(store.list()[0].run_id, active.run_id);
+    }
+
+    #[test]
+    fn phase_ids_stay_unique_when_the_fallback_collides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, _) = store(tmp.path());
+        let run = begin_external(
+            &store,
+            Path::new("/repo"),
+            BeginRequest {
+                chain_id: "c".into(),
+                phases: vec!["phase-2".into(), "!!!".into(), "phase-2".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ids: Vec<&str> = run.phases.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(
+            ids.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            3,
+            "{ids:?}"
+        );
+        assert_eq!(ids[0], "phase-2");
+        assert_ne!(ids[1], "phase-2");
+    }
+
+    #[test]
+    fn apply_step_advances_the_run_it_is_given() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, _) = store(tmp.path());
+        let mut run = begin(&store, false);
+        // 同じ run に 2 回当てると 2 段進む。lock の外で計算した next を後から書くと、2 回目も同じ段になる。
+        apply_step(&mut run, None, Some(10), 1_000).unwrap();
+        assert_eq!(run.state, ChainRunState::Running { phase_index: 1 });
+        apply_step(&mut run, None, None, 2_000).unwrap();
+        assert_eq!(run.state, ChainRunState::Running { phase_index: 2 });
+        assert_eq!(run.lease_until_ms, Some(2_000 + DEFAULT_LEASE_SECS * 1000));
     }
 }

@@ -117,9 +117,10 @@ module SwapDetached
   def now_ms = (Time.now.to_f * 1000).to_i
 
   # run の JSON を lock の中で読み・書き換え・rename で差し替える（vp-chains の ChainStore::update と同じ lock）。
+  # `:wrote` / `:skip` / `:error` を返す。lock は返る前に閉じる（通知はこの外で行う）。
   def chain_update(job)
     chain = job['chain']
-    return unless chain.is_a?(Hash) && chain['run_id'].to_s.match?(CHAIN_RUN_ID) && chain['dir'].to_s.start_with?('/')
+    return :skip unless chain.is_a?(Hash) && chain['run_id'].to_s.match?(CHAIN_RUN_ID) && chain['dir'].to_s.start_with?('/')
     dir = chain['dir']
     id = chain['run_id']
     %w[runs locks].each { |d| FileUtils.mkdir_p(File.join(dir, d), mode: 0o700) }
@@ -130,13 +131,15 @@ module SwapDetached
       run ||= {'version'=>1, 'run_id'=>id, 'chain_id'=>CHAIN_ID, 'label'=>CHAIN_ID, 'repo_root'=>job.fetch('root'),
                'slot'=>CHAIN_SLOT, 'detached'=>true, 'phases'=>[], 'state'=>{'kind'=>'queued'},
                'created_at_ms'=>now_ms}
-      next if yield(run) == :skip
+      return :skip if yield(run) == :skip
       tmp = File.join(dir, 'runs', ".#{id}.json.tmp-#{Process.pid}")
       File.open(tmp, 'w', 0o600) { |f| f.write(JSON.pretty_generate(run)) }
       File.rename(tmp, path)
     end
+    :wrote
   rescue StandardError => e
     warn "chain 状態の書き出し失敗（swap は続行）: #{e.message}"
+    :error
   end
 
   # 受付直後: launchd の label・4 phase・ログを書き、所有を job に移す（以後 Chains の worker は触らない）。
@@ -172,7 +175,7 @@ module SwapDetached
   end
 
   def chain_finish(job, success, error)
-    chain_update(job) do |run|
+    wrote = chain_update(job) do |run|
       next :skip unless %w[queued running].include?(run.dig('state', 'kind'))
       run['state'] = if success
                        {'kind'=>'succeeded'}
@@ -181,6 +184,32 @@ module SwapDetached
                      end
       run['finished_at_ms'] = now_ms
     end
+    # 通知は flock の外。worker は引き渡し後に終状態を書かないので、ここで 1 回だけ起こす。
+    # 2 回目の finish は :skip で、同じ run を二度知らせない。
+    chain_notify(job) if wrote == :wrote && chain_notify_to(job)
+  end
+
+  def chain_notify_to(job)
+    id = job.dig('chain', 'run_id').to_s
+    dir = job.dig('chain', 'dir').to_s
+    return nil unless id.match?(CHAIN_RUN_ID) && dir.start_with?('/')
+    run = JSON.parse(File.read(File.join(dir, 'runs', "#{id}.json")))
+    to = run['notify_to'].to_s
+    return nil if to.empty? || %w[queued running].include?(run.dig('state', 'kind'))
+    to
+  rescue StandardError
+    nil
+  end
+
+  # `vp chain notify` は daemon へ wire を送るだけ（run の lock は取らない）。
+  def chain_notify(job)
+    id = job.dig('chain', 'run_id').to_s
+    dir = job.dig('chain', 'dir').to_s
+    return unless id.match?(CHAIN_RUN_ID) && dir.start_with?('/')
+    system({ 'VP_CHAIN_STATE_DIR' => dir }, 'vp', 'chain', 'notify', '--run-id', id,
+           out: File::NULL, err: File::NULL)
+  rescue StandardError => e
+    warn "chain 通知失敗（swap は続行）: #{e.message}"
   end
 
   def job_status(label)

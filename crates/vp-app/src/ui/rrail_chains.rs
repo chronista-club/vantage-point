@@ -70,11 +70,30 @@ pub struct ProgressAnim {
 
 impl ProgressAnim {
     /// `now_secs` の fill（`0..=1`）と、まだ動いているか。
+    ///
+    /// 端点は補間式を通さない。`u == 0` は `from`、`u == 1` は `to` そのもの
+    /// （`from + (to - from) * k` は `k == 1` でも `to` に戻らないことがある）。
+    /// `from == to` は最初から止まっている（Idle のバーが Settle のあいだ RAF を要求しない）。
     #[must_use]
     pub fn sample(&self, now_secs: f64) -> (f32, bool) {
+        if !now_secs.is_finite() || !self.start_secs.is_finite() {
+            return (self.to, false);
+        }
+        if (self.from - self.to).abs() <= f32::EPSILON {
+            return (self.to, false);
+        }
+        if now_secs <= self.start_secs {
+            return (self.from, true);
+        }
         let u = ((now_secs - self.start_secs) as f32 / SETTLE_SECS).clamp(0.0, 1.0);
+        if u <= 0.0 {
+            return (self.from, true);
+        }
+        if u >= 1.0 {
+            return (self.to, false);
+        }
         let k = gravity_progress(u, SETTLE_GRAVITY);
-        (self.from + (self.to - self.from) * k, u < 1.0)
+        (self.from + (self.to - self.from) * k, true)
     }
 }
 
@@ -168,8 +187,15 @@ pub fn settling_node(run: &ChainRun) -> Option<(usize, u64)> {
 /// Settle の進み具合（`0` = 完了の瞬間の Figure、`1` = 落ち着いた Ground）。
 #[must_use]
 pub fn settle_progress(now_ms: u64, since_ms: u64) -> f32 {
-    let u = (now_ms.saturating_sub(since_ms) as f32 / (SETTLE_SECS * 1000.0)).clamp(0.0, 1.0);
-    gravity_progress(u, SETTLE_GRAVITY)
+    if now_ms <= since_ms {
+        return 0.0;
+    }
+    let elapsed = (now_ms - since_ms) as f32;
+    let window = SETTLE_SECS * 1000.0;
+    if !window.is_finite() || elapsed >= window {
+        return 1.0;
+    }
+    gravity_progress(elapsed / window, SETTLE_GRAVITY)
 }
 
 /// Execution Queue に出す run（active repo のもの。走っている / 待っている run を先に、残りを新しい順で）。
@@ -242,7 +268,12 @@ pub const fn state_presence(state: &ChainRunState) -> PresenceState {
 }
 
 fn lerp_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
-    let t = t.clamp(0.0, 1.0);
+    if !t.is_finite() || t >= 1.0 {
+        return b;
+    }
+    if t <= 0.0 {
+        return a;
+    }
     Rgba {
         r: a.r + (b.r - a.r) * t,
         g: a.g + (b.g - a.g) * t,
@@ -434,17 +465,27 @@ pub(crate) fn paint_track(window: &mut Window, bounds: Bounds<Pixels>, input: &T
     }
 }
 
+/// ヘアラインバーの描画入力。canvas クロージャへ値で渡す。
+#[derive(Clone, Copy)]
+pub(crate) struct HairlinePaint {
+    pub fill: f32,
+    pub fill_moving: bool,
+    pub running: bool,
+    pub color: Rgba,
+    pub palette: TrackPalette,
+    pub tuning: AmbientTuning,
+}
+
 /// ヘアラインバー（2px）。fill は補間済みの値を受け、走っている間は fill の上をスイープが通る。
-pub(crate) fn paint_hairline(
-    window: &mut Window,
-    bounds: Bounds<Pixels>,
-    fill: f32,
-    fill_moving: bool,
-    running: bool,
-    color: Rgba,
-    palette: TrackPalette,
-    tuning: AmbientTuning,
-) {
+pub(crate) fn paint_hairline(window: &mut Window, bounds: Bounds<Pixels>, paint: HairlinePaint) {
+    let HairlinePaint {
+        fill,
+        fill_moving,
+        running,
+        color,
+        palette,
+        tuning,
+    } = paint;
     let w = bounds.size.width.as_f32().max(0.0);
     let h = bounds.size.height.as_f32().max(1.0);
     let y = h * 0.5;
@@ -760,7 +801,18 @@ fn render_run_card(
     let bar = canvas(
         |b, _, _| b,
         move |b, _, window, _| {
-            paint_hairline(window, b, fill, moving, running, bar_color, palette, tuning);
+            paint_hairline(
+                window,
+                b,
+                HairlinePaint {
+                    fill,
+                    fill_moving: moving,
+                    running,
+                    color: bar_color,
+                    palette,
+                    tuning,
+                },
+            );
         },
     )
     .w_full()
@@ -1318,14 +1370,14 @@ mod tests {
         let mut r = run(ChainRunState::Running { phase_index: 2 }, 4);
         r.phase_started_at_ms = Some(10_000);
         assert_eq!(settling_node(&r), Some((1, 10_000)));
-        assert!(settle_progress(10_000, 10_000) < 0.01);
+        assert_eq!(settle_progress(10_000, 10_000), 0.0);
         let mid = settle_progress(10_210, 10_000);
         assert!(
             mid > 0.5 && mid < 1.0,
             "減速なので半分の時間で半分より先: {mid}"
         );
-        assert!((settle_progress(10_420, 10_000) - 1.0).abs() < 1e-6);
-        assert!((settle_progress(99_999, 10_000) - 1.0).abs() < 1e-6);
+        assert_eq!(settle_progress(10_420, 10_000), 1.0);
+        assert_eq!(settle_progress(99_999, 10_000), 1.0);
         assert_eq!(
             settling_node(&run(ChainRunState::Running { phase_index: 0 }, 2)),
             None
@@ -1340,11 +1392,20 @@ mod tests {
             start_secs: 10.0,
         };
         let (start, moving) = a.sample(10.0);
-        assert!((start - 0.25).abs() < 1e-6 && moving);
+        assert_eq!(start, 0.25);
+        assert!(moving);
         let (mid, _) = a.sample(10.0 + f64::from(SETTLE_SECS) / 2.0);
         assert!(mid > 0.375 && mid < 0.5);
         let (end, moving) = a.sample(11.0);
-        assert!((end - 0.5).abs() < 1e-6 && !moving);
+        assert_eq!(end, 0.5);
+        assert!(!moving);
+        let still = ProgressAnim {
+            from: 0.5,
+            to: 0.5,
+            start_secs: 10.0,
+        };
+        assert_eq!(still.sample(10.0), (0.5, false));
+        assert_eq!(still.sample(10.1), (0.5, false));
     }
 
     #[test]

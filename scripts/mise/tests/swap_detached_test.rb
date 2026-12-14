@@ -423,7 +423,8 @@ class SwapChainProgressTest < Minitest::Test
       File.write(File.join(chains, 'runs', '0001-abc.json'), JSON.generate(
         'version'=>1, 'run_id'=>'0001-abc', 'chain_id'=>'app:swap:detached', 'label'=>'Swap', 'repo_root'=>'/r',
         'slot'=>'app-swap', 'detached'=>true, 'phases'=>[{'id'=>'submit', 'label'=>'Submit', 'cmd'=>['mise']}],
-        'state'=>{'kind'=>'running', 'phase_index'=>0}, 'created_at_ms'=>1, 'worker_pid'=>4242))
+        'state'=>{'kind'=>'running', 'phase_index'=>0}, 'created_at_ms'=>1, 'worker_pid'=>4242,
+        'notify_to'=>'agent@vantage-point/rrail-chains-grok'))
       env = {'VP_CHAIN_RUN_ID'=>'0001-abc', 'VP_CHAIN_STATE_DIR'=>chains, 'VP_LANE'=>'x'}
       job = SwapDetached.submit(root: Dir.pwd, state: dir, env: env, launch: ->(_) { true })
       assert_equal({'dir'=>chains, 'run_id'=>'0001-abc', 'adopted'=>true}, job['chain'])
@@ -435,6 +436,7 @@ class SwapChainProgressTest < Minitest::Test
       assert_equal({'kind'=>'running', 'phase_index'=>0}, run['state'])
       assert_equal 'Swap', run['label'], 'Chains の定義の表示名は残す'
       assert_equal job['log'], run['log_path']
+      assert_equal 'agent@vantage-point/rrail-chains-grok', run['notify_to'], '引き渡しは notify_to を消さない'
 
       # work と同じく VP_* を全部消しても、VP_SWAP_JOB の config から同じ run に書ける
       previous = ENV.to_h
@@ -444,7 +446,12 @@ class SwapChainProgressTest < Minitest::Test
         refute ENV.key?('VP_CHAIN_RUN_ID')
         SwapDetached.chain_progress(2)
         assert_equal({'kind'=>'running', 'phase_index'=>2}, read_run(chains, '0001-abc')['state'])
-        SwapDetached.chain_finish(job, false, 'readiness timeout')
+        notified = []
+        SwapDetached.stub(:chain_notify, ->(j) { notified << j.dig('chain', 'run_id') }) do
+          SwapDetached.chain_finish(job, false, 'readiness timeout')
+          SwapDetached.chain_finish(job, false, 'readiness timeout')
+        end
+        assert_equal ['0001-abc'], notified, '終状態の通知は 1 回。lock の外で、二度目は飛ばない'
         failed = read_run(chains, '0001-abc')
         assert_equal({'kind'=>'failed', 'phase_index'=>2, 'exit_code'=>nil, 'error'=>'readiness timeout'}, failed['state'])
         assert failed['finished_at_ms']

@@ -66,23 +66,63 @@ pub fn pid_alive(pid: u32) -> Option<bool> {
     }
 }
 
+/// `OpenProcess` の失敗コードと、取れた終了コードから生死を決める（calculation）。
+///
+/// `OpenProcess` の失敗を一律「死んでいる」にすると、`ERROR_ACCESS_DENIED`（process は居るが
+/// ハンドルを開けない）の run を幽霊として回収する。Unix の `EPERM` = 生きている、と同じ側に倒す。
+/// 居ない process は `ERROR_INVALID_PARAMETER`。それ以外の失敗は観測できない（`None`）。
+#[must_use]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn windows_pid_liveness(open_error: Option<u32>, exit_code: Option<u32>) -> Option<bool> {
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    /// `STILL_ACTIVE`（`Win32::Foundation`）。
+    const STILL_ACTIVE: u32 = 259;
+    if let Some(code) = open_error {
+        return match code {
+            ERROR_ACCESS_DENIED => Some(true),
+            ERROR_INVALID_PARAMETER => Some(false),
+            _ => None,
+        };
+    }
+    exit_code.map(|code| code == STILL_ACTIVE)
+}
+
 /// `OpenProcess` + `GetExitCodeProcess`（`STILL_ACTIVE` なら生きている）。
 #[cfg(windows)]
 #[must_use]
 pub fn pid_alive(pid: u32) -> Option<bool> {
-    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
+    if pid == 0 {
+        return Some(false);
+    }
     // SAFETY: 取得した handle は同じ関数の中で閉じる
     unsafe {
-        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return Some(false);
-        };
-        let mut code = 0u32;
-        let ok = GetExitCodeProcess(handle, &mut code).is_ok();
-        let _ = CloseHandle(handle);
-        ok.then_some(code == STILL_ACTIVE.0 as u32)
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(handle) => {
+                let mut code = 0u32;
+                let ok = GetExitCodeProcess(handle, &mut code).is_ok();
+                let _ = CloseHandle(handle);
+                if ok {
+                    windows_pid_liveness(None, Some(code))
+                } else {
+                    None
+                }
+            }
+            Err(e) => {
+                // Win32 エラーは HRESULT `0x8007_xxxx` の下位 16 bit。
+                let raw = e.code().0 as u32;
+                let code = if raw & 0xFFFF_0000 == 0x8007_0000 {
+                    raw & 0xFFFF
+                } else {
+                    raw
+                };
+                windows_pid_liveness(Some(code), None)
+            }
+        }
     }
 }
 
@@ -215,6 +255,16 @@ mod tests {
         fn launchd_alive(&self, _: &str) -> Option<bool> {
             self.launchd
         }
+    }
+
+    #[test]
+    fn windows_open_failure_does_not_treat_access_denied_as_dead() {
+        assert_eq!(windows_pid_liveness(Some(5), None), Some(true));
+        assert_eq!(windows_pid_liveness(Some(87), None), Some(false));
+        assert_eq!(windows_pid_liveness(Some(1), None), None);
+        assert_eq!(windows_pid_liveness(None, Some(259)), Some(true));
+        assert_eq!(windows_pid_liveness(None, Some(0)), Some(false));
+        assert_eq!(windows_pid_liveness(None, None), None);
     }
 
     #[test]
