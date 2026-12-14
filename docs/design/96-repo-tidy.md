@@ -28,7 +28,7 @@ VP は plugin の規則を書き直さない。`vp tidy` は plugin の実バイ
 
 ## 3. `.vp/` の純化
 
-`.vp/` に置いてよいのは `lanes/` と `sub-files.kdl` だけ。旧名 `wing-files.kdl` は `lane::config` が今も読むので動かさず、改名を促すだけ。
+`.vp/` に置いてよいのは `lanes/` と `sub-files.kdl` だけ（repo 共通の設定は `.vp/` ではなく repo root の `.vp.kdl` に置く。[design 97](97-lanes-four-layers.md) の「Repo アイコンと `.vp.kdl`」）。旧名 `wing-files.kdl` は `lane::config` が今も読むので動かさず、改名を促すだけ。
 VP 本体のコードは `.vp/` に一時物を書かない（2026-12-13 に照合。lead checkout の `.vp/` にある log 類は agent が書いたもの）。
 vp-app の Skills タブは vpcode の repo skill を `.vp/skills/` から探していたが、engine 本体は読んでいなかったので外した（repo の skill は `.agents/skills/`）。
 

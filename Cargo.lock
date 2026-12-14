@@ -11371,6 +11371,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "reqwest 0.13.5",
+ "resvg",
  "rfd",
  "rustls",
  "serde",
@@ -11435,7 +11436,9 @@ dependencies = [
 name = "vp-paths"
 version = "0.108.0"
 dependencies = [
+ "club-kdl",
  "dirs",
+ "dunce",
  "tempfile",
  "tracing",
  "windows 0.62.2",

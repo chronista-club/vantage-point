@@ -443,7 +443,9 @@ pub(crate) fn render_workspace(
 
     let home = dirs::home_dir();
     let home_label = workspace_home_dir_label(&cwd, &repo_path, home.as_deref());
-    let repo_display = super::lanes_layers::display_repo_name(&repo_name);
+    // `.vp.kdl` の表示名・アイコン（無ければ従来の表示名だけ）
+    let repo_badge = shell.repo_badge(&repo_path);
+    let repo_display = repo_badge.display_name(&repo_name);
 
     let mut header_left = div()
         .flex_1()
@@ -465,6 +467,12 @@ pub(crate) fn render_workspace(
             repo_cluster = repo_cluster.child(render_lead_compass(11.0, 1.0, &theme));
         }
         if !repo_display.is_empty() {
+            // Compass → Repo アイコン → Repo 名（アイコンは Repo 名の直前）
+            repo_cluster = repo_cluster.children(super::repo_icon::repo_icon_element(
+                &repo_badge,
+                super::repo_icon::REPO_ICON_WORKSPACE_PX,
+                to_rgba(theme.text_tertiary),
+            ));
             repo_cluster = repo_cluster.child(
                 div()
                     .min_w_0()

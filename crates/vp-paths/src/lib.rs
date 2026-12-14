@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+pub mod manifest;
 pub mod scratch;
 pub mod shell;
 pub mod spawn_env;

@@ -162,27 +162,103 @@ fn default_symlinks(repo_root: &Path) -> Vec<String> {
         .collect()
 }
 
+/// lane 設定を読む。
+///
+/// - `<repo_root>/.vp.kdl`（Git 管理の repo 共通マニフェスト、[`vp_paths::manifest`]）を土台にし、
+///   local の `.vp/sub-files.kdl`（と旧 path の fallback）があれば重ねる
+///   - スカラー（`base-ref` / `post-setup`）は local が `Some` なら local、無ければ `.vp.kdl`
+///   - list（`symlink` / `copy` / `symlink-pattern`）は `.vp.kdl` → local の順に重複を除いて連結
+/// - local `sub-files.kdl` が無く、`.vp.kdl` にも list が 1 件も無いときは zero-config の
+///   default symlink（`.mcp.json` / `CLAUDE.local.md` / `.env`）を張る。local `sub-files.kdl` が
+///   ある時は従来どおり default を merge しない（明示宣言 = 上書き）
+/// - `.vp.kdl` が読めない・壊れている時は warn を出して無視する（lane 作成を止めない）。
+///   local `sub-files.kdl` の解析失敗は従来どおり `Err`
 pub fn load_config(repo_root: &Path) -> Result<SubConfig, String> {
-    let Some(config_path) = find_sub_config(repo_root) else {
-        let symlinks = default_symlinks(repo_root);
-        if !symlinks.is_empty() {
+    let manifest = vp_paths::manifest::load_manifest_lenient(repo_root).map(manifest_to_sub_config);
+    let local = match find_sub_config(repo_root) {
+        Some(config_path) => {
+            let content = fs::read_to_string(&config_path).map_err(|e| e.to_string())?;
+            let raw: RawConfig = club_kdl::from_str(&content).map_err(|e| e.to_string())?;
+            Some(SubConfig::from(raw))
+        }
+        None => None,
+    };
+    Ok(merge_configs(manifest, local, || {
+        default_symlinks(repo_root)
+    }))
+}
+
+/// `.vp.kdl` の worktree 設定を `SubConfig` にする。`.vp.kdl` は clone した他人の repo から来るので、
+/// repo の外を指す `symlink` / `copy` / `symlink-pattern`（絶対 path・`..`）はここで落とす。
+fn manifest_to_sub_config(m: vp_paths::manifest::RepoManifest) -> SubConfig {
+    fn keep_inside(kind: &str, entries: Vec<String>) -> Vec<String> {
+        entries
+            .into_iter()
+            .filter(|p| match vp_paths::manifest::validate_relative_path(p) {
+                Ok(()) => true,
+                Err(reason) => {
+                    tracing::warn!(".vp.kdl: {kind} \"{p}\" を無視: {reason}");
+                    false
+                }
+            })
+            .collect()
+    }
+    SubConfig {
+        symlinks: keep_inside("symlink", m.symlinks),
+        copies: keep_inside("copy", m.copies),
+        symlink_patterns: keep_inside("symlink-pattern", m.symlink_patterns),
+        post_setup: m.post_setup,
+        // `git fetch origin <base>` に渡るので、`-` で始まる値（`--upload-pack=…` 等の option 注入）は落とす
+        base_ref: m.base_ref.filter(|b| {
+            let ok = !b.trim_start().starts_with('-');
+            if !ok {
+                tracing::warn!(".vp.kdl: base-ref \"{b}\" を無視: `-` で始まる ref は受け付けない");
+            }
+            ok
+        }),
+    }
+}
+
+fn concat_dedup(base: Vec<String>, over: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(base.len() + over.len());
+    for item in base.into_iter().chain(over) {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// `.vp.kdl` 由来と local `sub-files.kdl` 由来を重ねる（calculation。default は遅延評価で受ける）。
+fn merge_configs(
+    manifest: Option<SubConfig>,
+    local: Option<SubConfig>,
+    defaults: impl FnOnce() -> Vec<String>,
+) -> SubConfig {
+    let has_local = local.is_some();
+    let m = manifest.unwrap_or_default();
+    let l = local.unwrap_or_default();
+    let mut merged = SubConfig {
+        symlinks: concat_dedup(m.symlinks, l.symlinks),
+        copies: concat_dedup(m.copies, l.copies),
+        symlink_patterns: concat_dedup(m.symlink_patterns, l.symlink_patterns),
+        post_setup: l.post_setup.or(m.post_setup),
+        base_ref: l.base_ref.or(m.base_ref),
+    };
+    let declares_lists = !merged.symlinks.is_empty()
+        || !merged.copies.is_empty()
+        || !merged.symlink_patterns.is_empty();
+    if !has_local && !declares_lists {
+        merged.symlinks = defaults();
+        if !merged.symlinks.is_empty() {
             tracing::info!(
                 "zero-config sub: auto-symlinking {} default file(s): {}",
-                symlinks.len(),
-                symlinks.join(", ")
+                merged.symlinks.len(),
+                merged.symlinks.join(", ")
             );
         }
-        return Ok(SubConfig {
-            symlinks,
-            copies: vec![],
-            symlink_patterns: vec![],
-            post_setup: None,
-            base_ref: None,
-        });
-    };
-    let content = fs::read_to_string(&config_path).map_err(|e| e.to_string())?;
-    let raw: RawConfig = club_kdl::from_str(&content).map_err(|e| e.to_string())?;
-    Ok(raw.into())
+    }
+    merged
 }
 
 pub fn repo_lanes_dir(repo_root: &Path) -> PathBuf {
@@ -611,6 +687,156 @@ symlink-pattern "**/*.local.*"
         let result = load_config(&tmp);
         assert!(result.is_err(), "syntax error should return Err");
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn vp_kdl_without_lists_keeps_default_symlinks() {
+        // 回帰ガード: `.vp.kdl` に name / icon / base-ref だけ書いても zero-config の default は消えない
+        let tmp = test_dir("vpkdl-no-lists");
+        let _ = fs::create_dir_all(&tmp);
+        fs::write(tmp.join(".mcp.json"), "{}").unwrap();
+        fs::write(
+            tmp.join(".vp.kdl"),
+            "name \"X\"\nicon \"a.png\"\nbase-ref \"nightly\"\n",
+        )
+        .unwrap();
+
+        let cfg = load_config(&tmp).unwrap();
+        assert_eq!(cfg.symlinks, vec![".mcp.json"]);
+        assert_eq!(cfg.base_ref.as_deref(), Some("nightly"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn vp_kdl_lists_replace_defaults_when_no_local() {
+        let tmp = test_dir("vpkdl-lists");
+        let _ = fs::create_dir_all(&tmp);
+        fs::write(tmp.join(".mcp.json"), "{}").unwrap();
+        fs::write(
+            tmp.join(".vp.kdl"),
+            "symlink \"shared.toml\"\ncopy \"c.toml\"\npost-setup \"bun install\"\n",
+        )
+        .unwrap();
+
+        let cfg = load_config(&tmp).unwrap();
+        assert_eq!(
+            cfg.symlinks,
+            vec!["shared.toml"],
+            "明示 list は default を merge しない"
+        );
+        assert_eq!(cfg.copies, vec!["c.toml"]);
+        assert_eq!(cfg.post_setup.as_deref(), Some("bun install"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn local_scalar_only_keeps_vp_kdl_lists_and_overrides_scalars() {
+        let tmp = test_dir("vpkdl-local-scalar");
+        let _ = fs::create_dir_all(tmp.join(".vp"));
+        fs::write(tmp.join(".mcp.json"), "{}").unwrap();
+        fs::write(
+            tmp.join(".vp.kdl"),
+            "symlink \"shared.toml\"\nbase-ref \"main\"\npost-setup \"a\"\n",
+        )
+        .unwrap();
+        fs::write(tmp.join(".vp/sub-files.kdl"), "base-ref \"nightly\"\n").unwrap();
+
+        let cfg = load_config(&tmp).unwrap();
+        assert_eq!(
+            cfg.symlinks,
+            vec!["shared.toml"],
+            ".vp.kdl の list を活かす"
+        );
+        assert_eq!(
+            cfg.base_ref.as_deref(),
+            Some("nightly"),
+            "local のスカラーが優先"
+        );
+        assert_eq!(
+            cfg.post_setup.as_deref(),
+            Some("a"),
+            "local に無いスカラーは .vp.kdl"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn local_lists_merge_after_vp_kdl_lists_without_duplicates() {
+        let tmp = test_dir("vpkdl-local-lists");
+        let _ = fs::create_dir_all(tmp.join(".vp"));
+        fs::write(
+            tmp.join(".vp.kdl"),
+            "symlink \".env\"\nsymlink \"shared.toml\"\nsymlink-pattern \"*.a\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join(".vp/sub-files.kdl"),
+            "symlink \"mine.toml\"\nsymlink \".env\"\ncopy \"c\"\n",
+        )
+        .unwrap();
+
+        let cfg = load_config(&tmp).unwrap();
+        assert_eq!(cfg.symlinks, vec![".env", "shared.toml", "mine.toml"]);
+        assert_eq!(cfg.copies, vec!["c"]);
+        assert_eq!(cfg.symlink_patterns, vec!["*.a"]);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn local_without_lists_still_suppresses_defaults_even_with_vp_kdl() {
+        // 既存契約: local sub-files.kdl があれば default は張らない（.vp.kdl があっても同じ）
+        let tmp = test_dir("vpkdl-local-suppress");
+        let _ = fs::create_dir_all(tmp.join(".vp"));
+        fs::write(tmp.join(".mcp.json"), "{}").unwrap();
+        fs::write(tmp.join(".vp.kdl"), "name \"X\"\n").unwrap();
+        fs::write(tmp.join(".vp/sub-files.kdl"), "base-ref \"nightly\"\n").unwrap();
+
+        let cfg = load_config(&tmp).unwrap();
+        assert!(cfg.symlinks.is_empty());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn broken_vp_kdl_is_ignored_not_fatal() {
+        let tmp = test_dir("vpkdl-broken");
+        let _ = fs::create_dir_all(tmp.join(".vp"));
+        fs::write(tmp.join(".vp.kdl"), "name \"unclosed").unwrap();
+        fs::write(tmp.join(".vp/sub-files.kdl"), "symlink \"a\"\n").unwrap();
+
+        let cfg = load_config(&tmp).expect("壊れた .vp.kdl で lane 作成を止めない");
+        assert_eq!(cfg.symlinks, vec!["a"]);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn vp_kdl_entries_pointing_outside_repo_are_dropped() {
+        let tmp = test_dir("vpkdl-outside");
+        let _ = fs::create_dir_all(&tmp);
+        fs::write(
+            tmp.join(".vp.kdl"),
+            "symlink \"/etc/hosts\"\nsymlink \"ok.toml\"\ncopy \"../x\"\nsymlink-pattern \"../**/*\"\n",
+        )
+        .unwrap();
+
+        let cfg = load_config(&tmp).unwrap();
+        assert_eq!(cfg.symlinks, vec!["ok.toml"]);
+        assert!(cfg.copies.is_empty());
+        assert!(cfg.symlink_patterns.is_empty());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn vp_kdl_base_ref_option_injection_is_dropped() {
+        let tmp = test_dir("vpkdl-base-ref-dash");
+        let _ = fs::create_dir_all(&tmp);
+        fs::write(
+            tmp.join(".vp.kdl"),
+            "base-ref \"--upload-pack=touch /tmp/x\"\n",
+        )
+        .unwrap();
+        let cfg = load_config(&tmp).unwrap();
+        assert_eq!(cfg.base_ref, None);
         let _ = fs::remove_dir_all(&tmp);
     }
 

@@ -87,8 +87,14 @@ ignore = "0.4"
 webbrowser = "1"
 
 # assets/icon.png を runtime に RGBA へ decode する (tray icon / window icon が生 RGBA を要求)。
-# png decode しかしないので default-features を切って軽量に保つ。
-image = { version = "0.25", default-features = false, features = ["png"] }
+# Repo アイコン（ui/repo_icon.rs）の PNG / JPEG を縮小するのにも使う。gpui が同じ image 0.25 を
+# jpeg 込みで引いているので、jpeg を足しても新しい crate は増えない。
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# Repo アイコンのフルカラー SVG を表示サイズ（64px）で PNG に描く（ui/repo_icon.rs）。gpui 0.3.0 が同じ
+# resvg 0.49 を使っているので新しい crate は増えない（feature は gpui 側と合流する）。
+# `text` は usvg の writer（Tree::to_string、mask の書き戻し）を有効にする。gpui 側も有効にしているが、
+# 合流に頼らず自分で宣言する。
+resvg = { version = "0.49", default-features = false, features = ["text"] }
 
 # Wave 4: 組み込みネイティブ GPUI PTY Console (Apache-2.0 clean-room; GPL 混入禁止)。
 alacritty_terminal = "0.26"

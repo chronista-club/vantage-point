@@ -26,6 +26,7 @@ use super::lanes_panel::{
     ordered_repos, render_lead_compass,
 };
 use super::midi_navigation::parse_hex_rgba;
+use super::repo_icon::{REPO_ICON_FIGURE_PX, REPO_ICON_GROUND_PX, repo_icon_element};
 use super::{NavSection, SwitcherCancel, SwitcherConfirm, SwitcherDown, SwitcherUp, VpShell};
 use crate::pane::SidebarState;
 
@@ -215,6 +216,23 @@ pub(crate) fn switcher_figure_ground(cand: &SwitcherCandidate) -> Option<(String
         Some((cand.repo_name.clone(), lane_label))
     } else {
         Some((lane_label, cand.repo_name.clone()))
+    }
+}
+
+/// `.vp.kdl` の `name` で Repo の表示名を上書きする（calculation）。`name_of(repo_path)` が `Some` の候補だけ
+/// 変える。絞り込みは上書き後の表示名と元の slug の両方に当たる。
+pub(crate) fn apply_repo_name_overrides(
+    candidates: &mut [SwitcherCandidate],
+    mut name_of: impl FnMut(&str) -> Option<String>,
+) {
+    for cand in candidates.iter_mut() {
+        let Some(name) = name_of(&cand.repo_path) else {
+            continue;
+        };
+        if cand.is_stopped_repo {
+            cand.title = format!("▶ {name}");
+        }
+        cand.repo_name = name;
     }
 }
 
@@ -419,12 +437,13 @@ impl VpShell {
     pub(crate) fn current_switcher_candidates(&self, cx: &gpui::App) -> Vec<SwitcherCandidate> {
         let theme = cx.creo_theme();
         let pins = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
-        let all = collect_switcher_candidates(
+        let mut all = collect_switcher_candidates(
             &self.ui.sidebar_state,
             &self.ui_focused_session,
             &self.ui.wire_unread_counts,
             &pins,
         );
+        apply_repo_name_overrides(&mut all, |path| self.repo_badge(path).name);
         let query = self.lane_switcher.query_input.read(cx).text().to_string();
         filter_switcher_candidates(all, &query)
     }
@@ -670,9 +689,18 @@ pub(crate) fn render_lane_switcher_overlay(
                 .items_center()
                 .gap(logical_px(tokens::SPACING_XS));
 
+            // `.vp.kdl` のアイコン（Repo 名の直前。Repo が図なら図の大きさ、地なら地の大きさ）
+            let badge = shell.repo_badge(&cand.repo_path);
             if !cand.is_stopped_repo
                 && let Some((figure, ground)) = switcher_figure_ground(&cand)
             {
+                if cand.is_root_lane {
+                    top_line = top_line.children(repo_icon_element(
+                        &badge,
+                        REPO_ICON_FIGURE_PX,
+                        to_rgba(theme.text_primary),
+                    ));
+                }
                 top_line = top_line.child(
                     div()
                         .min_w_0()
@@ -697,6 +725,12 @@ pub(crate) fn render_lane_switcher_overlay(
                         .gap(logical_px(3.0));
                     if cand.is_root_lane {
                         ground_el = ground_el.child(render_lead_compass(10.5, 1.0, &theme));
+                    } else {
+                        ground_el = ground_el.children(repo_icon_element(
+                            &badge,
+                            REPO_ICON_GROUND_PX,
+                            to_rgba(theme.text_tertiary),
+                        ));
                     }
                     top_line = top_line.child(
                         ground_el.child(
@@ -711,15 +745,27 @@ pub(crate) fn render_lane_switcher_overlay(
                     );
                 }
             } else {
-                top_line = top_line.child(
+                // 停止中の Repo: `▶ [icon] Repo 名`（アイコンは Repo 名の直前）
+                let tertiary = to_rgba(theme.text_tertiary);
+                let label = |text: String| {
                     div()
                         .min_w_0()
                         .truncate()
                         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
                         .font_weight(gpui::FontWeight::NORMAL)
-                        .text_color(to_rgba(theme.text_tertiary))
-                        .child(SharedString::from(cand.title)),
-                );
+                        .text_color(tertiary)
+                        .child(SharedString::from(text))
+                };
+                top_line = match (
+                    cand.is_stopped_repo,
+                    repo_icon_element(&badge, REPO_ICON_FIGURE_PX, tertiary),
+                ) {
+                    (true, Some(icon)) => top_line
+                        .child(div().flex_shrink_0().child(label("▶".to_string())))
+                        .child(icon)
+                        .child(label(cand.repo_name.clone())),
+                    _ => top_line.child(label(cand.title)),
+                };
             }
 
             if cand.is_active {
@@ -933,6 +979,47 @@ mod tests {
             working: false,
             is_stopped_repo: false,
         }
+    }
+
+    #[test]
+    fn repo_name_overrides_replace_display_name_and_stopped_title() {
+        let state = sample_state();
+        let pins = sample_pins();
+        let mut cands =
+            collect_switcher_candidates(&state, &HashMap::new(), &HashMap::new(), &pins);
+        apply_repo_name_overrides(&mut cands, |path| match path {
+            "/repos/vp" => Some("VP".to_string()),
+            "/repos/lab" => Some("Lab".to_string()),
+            _ => None,
+        });
+        let vp: Vec<_> = cands
+            .iter()
+            .filter(|c| c.repo_path == "/repos/vp")
+            .collect();
+        assert!(!vp.is_empty());
+        assert!(vp.iter().all(|c| c.repo_name == "VP"));
+        assert!(
+            vp.iter().all(|c| c.repo_slug == "vantage-point"),
+            "slug は元のまま"
+        );
+        let lab = cands.iter().find(|c| c.repo_path == "/repos/lab").unwrap();
+        assert_eq!(lab.title, "▶ Lab");
+        assert_eq!(lab.repo_name, "Lab");
+        let creo = cands.iter().find(|c| c.repo_path == "/repos/creo").unwrap();
+        assert_eq!(
+            creo.repo_name, "Creo Ui",
+            "上書きの無い repo は従来の表示名"
+        );
+        let filtered = filter_switcher_candidates(cands.clone(), "vantage");
+        assert!(
+            filtered.iter().any(|c| c.repo_path == "/repos/vp"),
+            "slug でも引ける"
+        );
+        let filtered = filter_switcher_candidates(cands, "VP");
+        assert!(
+            filtered.iter().any(|c| c.repo_path == "/repos/vp"),
+            "上書き名でも引ける"
+        );
     }
 
     #[test]
