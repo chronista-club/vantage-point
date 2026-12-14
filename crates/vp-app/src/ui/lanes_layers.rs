@@ -1,4 +1,4 @@
-//! Lanes サイドバー 4 層（`4×2` / `CURRENT` / `PROCESSINGS` / `PAUSED`）の calculation 群。
+//! Lanes サイドバー 3 層（`4×2` / `PROCESSINGS`（Selected 展開）/ `PAUSED`）の calculation 群。
 //!
 //! 描画（`lanes_panel`）から切り離した純粋関数だけを置く:
 //! - [`display_repo_name`]: Repo slug を決定論的に表示名へ（略語テーブルなし）
@@ -6,7 +6,7 @@
 //! - `vp-rhythm` の半拍（既定 82.7 BPM ≈ 363ms、Live Editor の `rhythm.bpm` に連動）で席替えする
 //!   FLIP グライドの補間（イージングは [`super::ambient_path::viscous_drag`]）
 //! - 通電ネオン ON / スイッチ OFF（消灯ネオン管）の明度
-//! - `CURRENT` の地トークン（`Tier` / `~dirty` / `↑↓` / `merged`）とセッションチップ
+//! - Selected カードの地トークン（`Tier` / `~dirty` / `↑↓` / `merged`）とセッションチップ
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -263,6 +263,61 @@ pub fn compute_flip_starts(
     out
 }
 
+// ── 視界外の Selected だけ見える位置へ（Q3） ─────────────────────────────────────────────
+
+/// 縦の範囲（data）。`top <= bottom` の window 座標。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VSpan {
+    pub top: f32,
+    pub bottom: f32,
+}
+
+/// Selected カードの「見えていれば十分」とみなす上端からの高さ（root 行 1 本ぶん）。
+pub const REVEAL_HEAD_PX: f32 = 28.0;
+
+/// focus が切り替わったとき、Selected カードを見える位置へ寄せるスクロール量を求める（calculation）。
+///
+/// - `viewport`: スクロール領域の範囲、`item`: スクロール前の座標での Selected カードの範囲
+///   （GPUI の `ScrollHandle::bounds_for_item` と同じ座標系）
+/// - `offset_y`: いまのスクロール量（下へ進むほど負）、`max_offset_y`: スクロールできる量（正）
+/// - カードの見出し（上端から [`REVEAL_HEAD_PX`]）が見えていれば `None`（スクロール位置を動かさない）
+/// - 上に外れていれば上端を合わせる。下に外れていれば、収まるカードは下端を合わせ、
+///   viewport より高いカードは上端を合わせる（見出しを消さない）
+/// - 結果は `[-max_offset_y, 0]` に収め、動きが 0.5px 未満なら `None`
+#[must_use]
+pub fn reveal_scroll_offset(
+    viewport: VSpan,
+    item: VSpan,
+    offset_y: f32,
+    max_offset_y: f32,
+) -> Option<f32> {
+    let vp_h = viewport.bottom - viewport.top;
+    if !vp_h.is_finite()
+        || vp_h <= 0.0
+        || !item.top.is_finite()
+        || !item.bottom.is_finite()
+        || !offset_y.is_finite()
+        || !max_offset_y.is_finite()
+    {
+        return None;
+    }
+    let item_h = (item.bottom - item.top).max(0.0);
+    let vis_top = item.top + offset_y;
+    let head = item_h.min(REVEAL_HEAD_PX);
+    if vis_top >= viewport.top && vis_top + head <= viewport.bottom {
+        return None;
+    }
+    let align_top = viewport.top - item.top;
+    let target = if vis_top < viewport.top {
+        align_top
+    } else {
+        // 収まるなら下端合わせ（動きが小さい）、収まらないなら上端合わせ
+        (viewport.bottom - item.bottom).max(align_top)
+    };
+    let target = target.clamp(-max_offset_y.max(0.0), 0.0);
+    ((target - offset_y).abs() >= 0.5).then_some(target)
+}
+
 // ── 通電ネオン ON / スイッチ OFF ────────────────────────────────────────────────────────────
 
 /// lane の発光状態（calculation の結果）。
@@ -498,7 +553,7 @@ pub fn pin_slot_state_word(
     }
 }
 
-// ── CURRENT の地トークン ────────────────────────────────────────────────────────────────────
+// ── Selected カードの地トークン ─────────────────────────────────────────────────────────────
 
 /// `SubStatusWire` を地のコンパクトトークンにする（calculation）。
 /// 並び: `Tier X` → `~dirty` → `↑ahead` → `↓behind` → `merged`（0 や欠けは出さない）。
@@ -1004,5 +1059,132 @@ mod tests {
         assert_eq!(capped_count_and_overflow(6, CHILD_DOTS_MAX), (5, 1));
         assert_eq!(capped_count_and_overflow(4, CHILD_DOTS_MAX_COMPACT), (4, 0));
         assert_eq!(capped_count_and_overflow(9, CHILD_DOTS_MAX_COMPACT), (4, 5));
+    }
+
+    // ── 視界外の Selected だけ見える位置へ（Q3） ──
+
+    const VP: VSpan = VSpan {
+        top: 100.0,
+        bottom: 400.0,
+    };
+
+    #[test]
+    fn reveal_keeps_offset_when_selected_head_is_already_visible() {
+        // 全体が見えている
+        let item = VSpan {
+            top: 150.0,
+            bottom: 250.0,
+        };
+        assert_eq!(reveal_scroll_offset(VP, item, 0.0, 1000.0), None);
+        // 下端がはみ出していても、見出し（上端から REVEAL_HEAD_PX）が見えていれば動かさない
+        let tall = VSpan {
+            top: 300.0,
+            bottom: 700.0,
+        };
+        assert_eq!(reveal_scroll_offset(VP, tall, 0.0, 1000.0), None);
+        // スクロール済みの位置でも、見えていれば動かさない
+        let scrolled = VSpan {
+            top: 600.0,
+            bottom: 650.0,
+        };
+        assert_eq!(reveal_scroll_offset(VP, scrolled, -400.0, 1000.0), None);
+    }
+
+    #[test]
+    fn reveal_scrolls_up_to_align_top_when_selected_is_above_viewport() {
+        // offset -300 で item の見えている上端は 0（viewport の上 100 より上）
+        let item = VSpan {
+            top: 300.0,
+            bottom: 360.0,
+        };
+        assert_eq!(reveal_scroll_offset(VP, item, -300.0, 1000.0), Some(-200.0));
+    }
+
+    #[test]
+    fn reveal_scrolls_down_minimally_to_show_whole_card_below_viewport() {
+        // 見出しが viewport の下に出ている。収まるカードは下端を viewport の下端に合わせる
+        let item = VSpan {
+            top: 500.0,
+            bottom: 600.0,
+        };
+        assert_eq!(reveal_scroll_offset(VP, item, 0.0, 1000.0), Some(-200.0));
+    }
+
+    #[test]
+    fn reveal_aligns_top_when_card_is_taller_than_viewport() {
+        // viewport より高いカードは上端を合わせる（下端合わせだと見出しが上に消える）
+        let item = VSpan {
+            top: 500.0,
+            bottom: 1000.0,
+        };
+        assert_eq!(reveal_scroll_offset(VP, item, 0.0, 1000.0), Some(-400.0));
+    }
+
+    #[test]
+    fn reveal_clamps_to_scrollable_range() {
+        let item = VSpan {
+            top: 500.0,
+            bottom: 600.0,
+        };
+        // スクロールできる量が 50 しかない
+        assert_eq!(reveal_scroll_offset(VP, item, 0.0, 50.0), Some(-50.0));
+        // 既に限界まで寄っていれば動かさない
+        assert_eq!(reveal_scroll_offset(VP, item, -50.0, 50.0), None);
+        // 上方向も 0 を超えない
+        let above = VSpan {
+            top: 90.0,
+            bottom: 120.0,
+        };
+        assert_eq!(reveal_scroll_offset(VP, above, -100.0, 1000.0), Some(0.0));
+    }
+
+    #[test]
+    fn reveal_ignores_non_finite_or_empty_viewport() {
+        let item = VSpan {
+            top: 500.0,
+            bottom: 600.0,
+        };
+        let empty = VSpan {
+            top: 100.0,
+            bottom: 100.0,
+        };
+        assert_eq!(reveal_scroll_offset(empty, item, 0.0, 1000.0), None);
+        assert_eq!(reveal_scroll_offset(VP, item, f32::NAN, 1000.0), None);
+        assert_eq!(
+            reveal_scroll_offset(
+                VP,
+                VSpan {
+                    top: f32::NAN,
+                    bottom: 200.0
+                },
+                -100.0,
+                1000.0
+            ),
+            None
+        );
+        assert_eq!(
+            reveal_scroll_offset(
+                VP,
+                VSpan {
+                    top: 500.0,
+                    bottom: f32::NAN
+                },
+                0.0,
+                1000.0
+            ),
+            None
+        );
+        assert_eq!(
+            reveal_scroll_offset(
+                VP,
+                VSpan {
+                    top: f32::INFINITY,
+                    bottom: f32::INFINITY
+                },
+                0.0,
+                1000.0
+            ),
+            None
+        );
     }
 }

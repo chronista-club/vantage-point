@@ -1,12 +1,12 @@
-//! Lanes sidebar panel — 4 層の空間モデル:
+//! Lanes sidebar panel — 3 層の空間モデル（design 97、2026-12-14 に `CURRENT` 層を廃止）:
 //! - ① `4×2` Current Lanes Status（`#1..#8` ピン枠。`⌘1..8` / MIDI ジャンプ、空き枠 `+` 割当、`✕` 解除）
-//! - ② `CURRENT` Pane（`flex_1` の専用スクロール領域）: Center に開いている Repo の動的ツリー
-//!   （`project > lead > sub-lane`）だけを大きく出す。lane ごとに now / 状態語 / agent・model / branch /
-//!   `SubStatusWire` の地トークン / 複数セッションチップ / 稼働中 Subagent の子枝 / inline Wire inbox /
-//!   Local URLs / Pin / Restart / Delete
-//! - ③ `PROCESSINGS` 引き出し（既定は閉）: 全稼働 Repo / lane。ピン → needs_you → 熱対流の順、
-//!   ホバー中は並びを凍結し、席替えは vp-rhythm 半拍（既定 363ms、`rhythm.bpm` に連動）の FLIP グライド
-//! - ④ `PAUSED` 引き出し（既定は閉）: 停止中 Repo。`PROCESSINGS` と排他のアコーディオン
+//! - ② `PROCESSINGS` 主リスト（常時展開・`flex_1` の専用スクロール領域）: 全稼働 Repo。ピン → needs_you →
+//!   熱対流の順、ホバー中は並びを凍結し、席替えは vp-rhythm 半拍（既定 363ms、`rhythm.bpm` に連動）の
+//!   FLIP グライド。選択中の Repo は定位置のまま **Selected カード**（`project > lead > sub-lane` の動的
+//!   ツリー。lane ごとに now / 状態語 / agent・model / branch / `SubStatusWire` の地トークン / 複数
+//!   セッションチップ / 稼働中 Subagent の子枝 / inline Wire inbox / Local URLs / Pin / Restart / Delete）
+//!   として開き、非選択の Repo は root 行 1 本（配下のグルーピングドット付き）に畳む
+//! - ③ `PAUSED` 引き出し（既定は閉）: 停止中 Repo
 //!
 //! 全層で「選択中の 1 lane だけが通電して光る」（通電ネオン ON / 消灯ネオン管、[`super::lanes_layers`]）。
 
@@ -38,10 +38,10 @@ use super::lanes_layers::{
     CHILD_DOTS_MAX, CHILD_DOTS_MAX_COMPACT, ChildDotTone, ChildDotsSummary,
     DOT_SELECTION_RING_OUTSET_PX, FLIP_FRAME, FlipTrack, MeasuredRow, NEON_OFF_FILL_ALPHA,
     NEON_OFF_OUTLINE_ALPHA, NEON_PREHEAT_TITLE_ALPHA, NeonState, ProcessingSortKey, TailAlpha,
-    apply_frozen_order, capped_count_and_overflow, child_dot_tone, compute_flip_starts,
+    VSpan, apply_frozen_order, capped_count_and_overflow, child_dot_tone, compute_flip_starts,
     display_repo_name, dot_ring_stub_drop, dot_selection_ring_diameter, lane_neon, lane_order_key,
-    order_processing_repos, pin_slot_state_word, session_chips, sub_status_tokens, tail_alpha,
-    visible_dots_and_overflow,
+    order_processing_repos, pin_slot_state_word, reveal_scroll_offset, session_chips,
+    sub_status_tokens, tail_alpha, visible_dots_and_overflow,
 };
 use super::lanes_tree::{
     BranchFlags, FocusLaneRole, LANE_ROW_BORDER_PX, LANE_TITLE_LINE_PX, LEAD_DOT_DIAMETER_PX,
@@ -90,22 +90,28 @@ pub(crate) struct PendingFocusOnReady {
     pub(crate) select_dispatched: bool,
 }
 
-/// Lanes パネル 4 層の空間状態と、楽観的な `PAUSED <-> CURRENT` 遷移の状態。
+/// Lanes パネル 3 層の空間状態と、楽観的な `PAUSED <-> PROCESSINGS` 遷移の状態。
 pub(crate) struct LanesSpatialState {
     pub(crate) optimistic_resuming: HashMap<String, OptimisticResume>,
     pub(crate) optimistic_pausing: HashMap<String, Instant>,
     pub(crate) pending_focus_repo_on_ready: Option<PendingFocusOnReady>,
     pub(crate) has_initialized_focus: bool,
     pub(crate) last_focus_repo_path: Option<String>,
-    /// `CURRENT` に出す Repo が変わった回数（ツリーカードの reveal transition の世代）。
+    /// Selected カードに出す Repo が変わった回数（ツリーカードの reveal transition の世代）。
     pub(crate) focus_spotlight_gen: u64,
     pub(crate) collapsed_focus_trees: HashSet<String>,
     pub(crate) paused_drawer_open: bool,
     pub(crate) paused_drawer_gen: u64,
     pub(crate) paused_scroll: ScrollHandle,
-    pub(crate) processings_drawer_open: bool,
-    pub(crate) processings_drawer_gen: u64,
     pub(crate) processings_scroll: ScrollHandle,
+    /// `PROCESSINGS` で Selected カードとして開いている Repo を一度でも見たか（初回の検知用）。
+    pub(crate) processings_selected_seen: bool,
+    /// 前のコマで Selected カードとして開いていた Repo。
+    pub(crate) processings_last_selected: Option<String>,
+    /// 視界外なら見える位置へ寄せる予約（Selected に切り替わった Repo の path）。
+    pub(crate) processings_pending_reveal: Option<String>,
+    /// 予約した reveal を試したコマ数（測れないまま居座らないための上限に使う）。
+    pub(crate) processings_reveal_attempts: u8,
     /// `PROCESSINGS` の一覧にカーソルが乗っている。
     pub(crate) processings_hovered: bool,
     /// ホバー中に凍結した並び（カーソルが外れるか、ピン / `⏸` 操作で解く）。
@@ -137,9 +143,11 @@ impl LanesSpatialState {
             paused_drawer_open: false,
             paused_drawer_gen: 0,
             paused_scroll: ScrollHandle::new(),
-            processings_drawer_open: false,
-            processings_drawer_gen: 0,
             processings_scroll: ScrollHandle::new(),
+            processings_selected_seen: false,
+            processings_last_selected: None,
+            processings_pending_reveal: None,
+            processings_reveal_attempts: 0,
             processings_hovered: false,
             processings_frozen: None,
             processings_last_order: Vec::new(),
@@ -318,33 +326,46 @@ impl LanesSpatialState {
         false
     }
 
-    /// `PAUSED` 引き出しを開閉する。開くときは `PROCESSINGS` を閉じる（排他のアコーディオン）。
+    /// `PAUSED` 引き出しを開閉する（`PROCESSINGS` は常時展開の主リストなので排他は無い）。
     pub(crate) fn toggle_paused_drawer(&mut self) {
         self.paused_drawer_open = !self.paused_drawer_open;
         if self.paused_drawer_open {
             self.paused_drawer_gen = self.paused_drawer_gen.wrapping_add(1).max(1);
-            self.close_processings_drawer();
         }
     }
 
-    /// `PROCESSINGS` 引き出しを開閉する。開くときは `PAUSED` を閉じる（排他のアコーディオン）。
-    pub(crate) fn toggle_processings_drawer(&mut self) {
-        if self.processings_drawer_open {
-            self.close_processings_drawer();
-        } else {
-            self.processings_drawer_open = true;
-            self.processings_drawer_gen = self.processings_drawer_gen.wrapping_add(1).max(1);
-            self.paused_drawer_open = false;
+    /// Selected カードとして開く Repo を記録し、前のコマから変わっていれば `true`（最初の実 Selected も `true`）。
+    /// 変わったコマは Selected カードと畳んだ行の高さが入れ替わるので、FLIP の旧位置（古い高さ）を使わない。
+    /// `None` だけの起動直後コマでは `processings_selected_seen` を立てない。
+    pub(crate) fn observe_processings_selected(&mut self, selected: Option<&str>) -> bool {
+        let first = !self.processings_selected_seen && selected.is_some();
+        if selected.is_some() {
+            self.processings_selected_seen = true;
         }
+        let changed = first || self.processings_last_selected.as_deref() != selected;
+        if changed {
+            self.processings_last_selected = selected.map(str::to_string);
+        }
+        changed
     }
 
-    /// `PROCESSINGS` を閉じる（ヘッダのトグルで閉じたとき・`PAUSED` を開いたときに通り、
-    /// 閉じた引き出しにホバー・凍結・席替えを残さない）。
-    pub(crate) fn close_processings_drawer(&mut self) {
-        self.processings_drawer_open = false;
-        self.processings_hovered = false;
-        self.processings_frozen = None;
-        self.flip_tracks.clear();
+    /// [`Self::observe_processings_selected`] に加えて、別の Repo へ切り替わったら視界外 reveal を予約する。
+    /// 最初の実 Selected の描画では予約しない（起動直後にスクロール位置を動かさない）。選択が消えたら予約も消す。
+    pub(crate) fn observe_processings_selected_and_arm_reveal(
+        &mut self,
+        selected: Option<&str>,
+    ) -> bool {
+        let first = !self.processings_selected_seen && selected.is_some();
+        let changed = self.observe_processings_selected(selected);
+        if changed {
+            self.processings_reveal_attempts = 0;
+            self.processings_pending_reveal = if first {
+                None
+            } else {
+                selected.map(str::to_string)
+            };
+        }
+        changed
     }
 
     /// `PROCESSINGS` の一覧へのホバーの出入り。外れたら凍結を解く。
@@ -360,9 +381,9 @@ impl LanesSpatialState {
         self.processings_frozen = None;
     }
 
-    /// 描く並びを決める（開いていてホバー中なら凍結した並び）。
+    /// 描く並びを決める（ホバー中なら凍結した並び）。
     pub(crate) fn resolve_processings_order(&mut self, latest: &[String]) -> Vec<String> {
-        if !(self.processings_drawer_open && self.processings_hovered) {
+        if !self.processings_hovered {
             self.processings_frozen = None;
             return latest.to_vec();
         }
@@ -454,15 +475,43 @@ pub(crate) struct FlatCurrentLaneRow {
 }
 
 /// `PROCESSINGS` の 1 Repo ぶん（= 席替えの単位）。lane が無ければ仮置き行 1 本。
+/// `rows` は描画で畳んでも全 lane を保持する（並び替えの `needs_you`・ヘッダ集計の入力）。
 #[derive(Debug, Clone)]
 pub(crate) struct ProcessingRepoGroup {
     pub(crate) repo: RepoPaneState,
     pub(crate) rows: Vec<FlatCurrentLaneRow>,
 }
 
+/// `PROCESSINGS` の 1 Repo をどう描くか（calculation の結果）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProcessingGroupView {
+    /// 選択中の Repo: 定位置のまま Selected カード（3 段ツリー）として開く。
+    Selected,
+    /// 非選択の Repo: `rows[idx]`（root 行）1 本だけ。配下はグルーピングドットで示す。
+    RootOnly(usize),
+}
+
+/// `PROCESSINGS` の 1 Repo の描き方を決める（calculation）。非選択の 1 行は root（`lead`）行。
+/// ピン順で sub-lane が先に並んでいても root を選び、root が無ければ先頭行（仮置き行を含む）。
+#[must_use]
+pub(crate) fn processings_group_view(
+    group: &ProcessingRepoGroup,
+    selected_repo_path: Option<&str>,
+) -> ProcessingGroupView {
+    if selected_repo_path == Some(group.repo.path.as_str()) {
+        return ProcessingGroupView::Selected;
+    }
+    let root_idx = group
+        .rows
+        .iter()
+        .position(|r| r.lane.as_ref().is_none_or(|l| !is_sub_lane(l)))
+        .unwrap_or(0);
+    ProcessingGroupView::RootOnly(root_idx)
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct LanesPartition {
-    /// `CURRENT` Pane に出す Repo（Center に開いている lane の Repo）のツリー。
+    /// Selected カードとして開く Repo（Center に開いている lane の Repo）のツリー。
     pub(crate) focus: Option<FocusRepoView>,
     /// 全稼働 Repo（選択中の Repo も定位置に残す）。`ordered_repos` の順。
     pub(crate) processing: Vec<ProcessingRepoGroup>,
@@ -470,7 +519,7 @@ pub(crate) struct LanesPartition {
 }
 
 impl LanesPartition {
-    /// `CURRENT` に出す Repo のツリー。
+    /// Selected カードとして開く Repo のツリー。
     pub(crate) fn focus(&self) -> Option<&FocusRepoView> {
         self.focus.as_ref()
     }
@@ -532,13 +581,13 @@ pub(crate) fn preferred_root_lane<'a>(
     root.or_else(|| children.into_iter().next())
 }
 
-/// 登録 Repo と lane を 4 層モデルへ決定論的に投影する（calculation）:
-/// 1. `focus`: `CURRENT` Pane のツリー（`lead` root + 派生 `sub-lane`）
+/// 登録 Repo と lane を 3 層モデル（4×2 / PROCESSINGS / PAUSED）へ決定論的に投影する（calculation）:
+/// 1. `focus`: Selected カードのツリー（`lead` root + 派生 `sub-lane`）
 /// 2. `processing`: 全稼働 Repo（`focus` の Repo も含む）を `ordered_repos` の順で。並べ替えは
 ///    [`order_processing_groups`] が行う
 /// 3. `paused_repos`: 停止中 / 楽観的に停止中の Repo
 ///
-/// `CURRENT` に出す Repo の決め方: `pending_focus_repo_path` → `!devices_active` のときの
+/// Selected カードに出す Repo の決め方: `pending_focus_repo_path` → `!devices_active` のときの
 /// `active_lane_address` の所属 Repo → 先頭の稼働 Repo。
 pub(crate) fn partition_repos_and_lanes(
     state: &SidebarState,
@@ -738,7 +787,7 @@ pub(crate) fn flat_row_labels(
     }
 }
 
-/// `repo_path` が `CURRENT` Pane の Repo か、active lane を持つ Repo なら `true`。
+/// `repo_path` が Selected カードの Repo か、active lane を持つ Repo なら `true`。
 pub(crate) fn is_repo_currently_focused_or_active(
     state: &SidebarState,
     spatial: &LanesSpatialState,
@@ -5687,17 +5736,8 @@ fn render_paused_shelf(
 
 /// `PROCESSINGS` の Repo の塊どうしの縦の間隔。
 const PROCESSINGS_GAP_PX: f32 = 3.0;
-/// `PROCESSINGS` 展開中に `CURRENT` が取れる最大の高さ（パネル高に対する比率。超えたら内部スクロール）。
-const CURRENT_MAX_H_RATIO_WHEN_PROCESSINGS_OPEN: f32 = 0.45;
-
-/// `PROCESSINGS` を残りの空き領域いっぱいに広げるか。
-/// 稼働 Repo が 0 件のときは shelf 自体が出ないので、`CURRENT` が `flex_1` のまま空表示と `PAUSED` の配置を守る。
-const fn should_expand_processings_to_fill(
-    processings_open: bool,
-    processing_group_count: usize,
-) -> bool {
-    processings_open && processing_group_count > 0
-}
+/// 視界外 reveal を測れないまま試し続けるコマ数の上限（起動中で行がまだ無い等）。
+const PROCESSINGS_REVEAL_MAX_ATTEMPTS: u8 = 8;
 
 fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
@@ -5756,46 +5796,113 @@ fn measure_processings_rows(
         .collect()
 }
 
+/// 予約した視界外 reveal を、前のコマの layout で測って当てる（action）。
+/// Selected カードの高さは切り替えたコマの layout にしか出ないので、切り替えた次のコマ以降に試す。
+/// すでに別の Repo へ切り替わっていれば古い予約は捨てる。測れなければ次のコマで試し直し、
+/// [`PROCESSINGS_REVEAL_MAX_ATTEMPTS`] で諦める。再描画が要れば `true`。
+fn apply_pending_processings_reveal(
+    spatial: &mut LanesSpatialState,
+    current_selected: Option<&str>,
+    now: Instant,
+) -> bool {
+    let Some(target) = spatial.processings_pending_reveal.clone() else {
+        return false;
+    };
+    if current_selected != Some(target.as_str()) {
+        spatial.processings_pending_reveal = None;
+        spatial.processings_reveal_attempts = 0;
+        return false;
+    }
+    // 前のコマで Selected として描いていなければ、まだ高さが測れない
+    let laid_out = spatial.processings_last_selected.as_deref() == Some(target.as_str());
+    let measured = laid_out
+        .then(|| {
+            spatial
+                .processings_last_order
+                .iter()
+                .position(|k| *k == target)
+        })
+        .flatten()
+        .and_then(|idx| spatial.processings_scroll.bounds_for_item(idx));
+    let Some(b) = measured else {
+        spatial.processings_reveal_attempts = spatial.processings_reveal_attempts.saturating_add(1);
+        if spatial.processings_reveal_attempts >= PROCESSINGS_REVEAL_MAX_ATTEMPTS {
+            spatial.processings_pending_reveal = None;
+            return false;
+        }
+        return true;
+    };
+    spatial.processings_pending_reveal = None;
+    let scroll = &spatial.processings_scroll;
+    let viewport = scroll.bounds();
+    // 測った位置には走っている途中の席替えのずれが含まれるので、layout 上の位置に戻す
+    let dy = spatial.flip_offset(&target, now);
+    let item = VSpan {
+        top: b.top().as_f32() - dy,
+        bottom: b.bottom().as_f32() - dy,
+    };
+    let offset = scroll.offset();
+    if let Some(y) = reveal_scroll_offset(
+        VSpan {
+            top: viewport.top().as_f32(),
+            bottom: viewport.bottom().as_f32(),
+        },
+        item,
+        offset.y.as_f32(),
+        scroll.max_offset().y.as_f32(),
+    ) {
+        scroll.set_offset(gpui::point(offset.x, gpui::px(y)));
+    }
+    false
+}
+
+/// 次のコマで描き直す（視界外 reveal を前のコマの layout で測るため）。
+fn schedule_next_frame(cx: &mut Context<VpShell>) {
+    cx.spawn(async move |this, cx| {
+        cx.background_executor().timer(FLIP_FRAME).await;
+        let _ = this.update(cx, |_shell, cx| cx.notify());
+    })
+    .detach();
+}
+
 struct ProcessingsShelfOpts<'a> {
     groups: &'a [ProcessingRepoGroup],
     offsets: &'a HashMap<String, f32>,
-    drawer_open: bool,
-    drawer_gen: u64,
     scroll: &'a ScrollHandle,
+    /// Selected カードとして定位置で開く Repo（`partition.focus()`）。
+    selected: Option<&'a FocusRepoView>,
+    focus_gen: u64,
+    tree_expanded: bool,
     reduced_motion: bool,
     pins: &'a PinSettings,
     first_free_pin: Option<usize>,
     metrics: EditorMetrics,
+    empty_text: &'static str,
 }
 
-/// ③ `PROCESSINGS` 引き出し。閉じているときは `PAUSED` と揃えた 1 行バー（右に you / working の集計）。
+/// ② `PROCESSINGS` 主リスト（常時展開）。`4×2` 直下の 1 行ヘッダ（右に you / working の集計）と、
+/// 選択中の Repo を定位置で Selected カードとして開き、非選択の Repo を root 行 1 本に畳んだ一覧。
 fn render_processings_shelf(
     shell: &VpShell,
     opts: ProcessingsShelfOpts<'_>,
     cx: &mut Context<VpShell>,
-) -> Option<AnyElement> {
+) -> AnyElement {
     let ProcessingsShelfOpts {
         groups,
         offsets,
-        drawer_open,
-        drawer_gen,
         scroll,
+        selected,
+        focus_gen,
+        tree_expanded,
         reduced_motion,
         pins,
         first_free_pin,
         metrics,
+        empty_text,
     } = opts;
-    if groups.is_empty() {
-        // 引き出しごと消えると hover の離脱が来ないので、ここで解いておく
-        shell
-            .lanes_panel
-            .spatial
-            .borrow_mut()
-            .set_processings_hovered(false);
-        return None;
-    }
     let theme = cx.creo_theme();
     let count = groups.len();
+    // 集計は畳んだ sub-lane も含めて、全 lane で数える
     let lanes = || {
         groups
             .iter()
@@ -5806,11 +5913,6 @@ fn render_processings_shelf(
         .filter(|l| is_lane_needs_you(&shell.ui.sidebar_state, &shell.ui.wire_unread_counts, l))
         .count();
     let working_count = lanes().filter(|l| is_lane_working(l)).count();
-    let chevron = if drawer_open {
-        CreoIconName::ChevronDown
-    } else {
-        CreoIconName::ChevronRight
-    };
 
     let mut summary = div()
         .flex_shrink_0()
@@ -5850,13 +5952,7 @@ fn render_processings_shelf(
     }
 
     let header_bar = div()
-        .id("lanes-processings-shelf-toggle")
-        .role(Role::Button)
-        .aria_label(SharedString::from(if drawer_open {
-            format!("Collapse processing repositories ({count})")
-        } else {
-            format!("Expand processing repositories ({count})")
-        }))
+        .id("lanes-processings-header")
         .w_full()
         .h(logical_px(28.0))
         .flex_shrink_0()
@@ -5864,29 +5960,12 @@ fn render_processings_shelf(
         .flex()
         .items_center()
         .justify_between()
-        .cursor_pointer()
-        .hover(move |s| s.bg(to_rgba(theme.surface_bg_emphasis)))
-        .on_click(cx.listener(|shell, _ev, _win, cx| {
-            shell
-                .lanes_panel
-                .spatial
-                .borrow_mut()
-                .toggle_processings_drawer();
-            cx.notify();
-        }))
         .child(
             div()
                 .min_w_0()
                 .flex()
                 .items_center()
                 .gap(logical_px(tokens::SPACING_XS))
-                .child(
-                    div().flex_shrink_0().child(
-                        CreoIcon::new(chevron)
-                            .size(CreoIconSize::Xs)
-                            .color(to_hsla(theme.text_tertiary)),
-                    ),
-                )
                 .child(
                     div()
                         .text_size(logical_px(10.5))
@@ -5906,57 +5985,98 @@ fn render_processings_shelf(
         )
         .child(summary);
 
-    let mut shelf = div().id("lanes-processings-shelf").w_full();
-    // 開いているときは CURRENT の下の空きをすべて使い、閉じているときは 28px バーのまま
-    shelf = if drawer_open {
-        shelf.flex_1().min_h_0()
-    } else {
-        shelf.flex_shrink_0()
-    };
-    let mut shelf = shelf
+    let shelf = div()
+        .id("lanes-processings-shelf")
+        .w_full()
+        .flex_1()
+        .min_h_0()
         .border_t_1()
         .border_color(to_rgba(theme.surface_border_subtle))
-        .bg(to_rgba(theme.surface_bg_subtle))
         .flex()
         .flex_col()
         .child(header_bar);
 
-    if drawer_open {
-        let mut rows = div()
-            .id("lanes-processings-scroll")
+    if groups.is_empty() {
+        // 一覧ごと消えると hover の離脱が来ないので、ここで解いておく
+        shell
+            .lanes_panel
+            .spatial
+            .borrow_mut()
+            .set_processings_hovered(false);
+        // 稼働 Repo 0 件: 主領域に空表示を出し、PAUSED は下端に留める
+        let empty = CreoScrollList::new("lanes-processings-empty")
+            .gap(CreoListGap::S)
+            .padding(SurfacePadding::S)
+            .aria_label("Processing repositories")
+            .empty_text(empty_text)
+            .children(Vec::<AnyElement>::new());
+        return shelf
+            .child(
+                div()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(empty),
+            )
+            .into_any_element();
+    }
+
+    let selected_path = selected.map(|f| f.repo.path.as_str());
+    let mut rows = div()
+        .id("lanes-processings-scroll")
+        .role(Role::List)
+        .aria_label("Processing repositories")
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .px(logical_px(tokens::SPACING_XS))
+        .pb(logical_px(tokens::SPACING_XS))
+        .flex()
+        .flex_col()
+        .gap(logical_px(PROCESSINGS_GAP_PX))
+        // ホバー中は並びを凍結し、外れたら最新の並びへ席替えする
+        .on_hover(cx.listener(|shell, hovered: &bool, _win, cx| {
+            shell
+                .lanes_panel
+                .spatial
+                .borrow_mut()
+                .set_processings_hovered(*hovered);
+            cx.notify();
+        }));
+    // scroll の子 1 つ = Repo 1 つ（`bounds_for_item(idx)` が塊の位置になる）
+    for group in groups {
+        let mut group_el = div()
+            .relative()
             .w_full()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(scroll)
-            .px(logical_px(tokens::SPACING_XS))
-            .pb(logical_px(tokens::SPACING_XS))
+            .min_w_0()
+            .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(logical_px(PROCESSINGS_GAP_PX))
-            // ホバー中は並びを凍結し、外れたら最新の並びへ席替えする
-            .on_hover(cx.listener(|shell, hovered: &bool, _win, cx| {
-                shell
-                    .lanes_panel
-                    .spatial
-                    .borrow_mut()
-                    .set_processings_hovered(*hovered);
-                cx.notify();
-            }));
-        for group in groups {
-            let mut group_el = div()
-                .relative()
-                .w_full()
-                .min_w_0()
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .gap(logical_px(2.0));
-            if let Some(dy) = offsets.get(&group.repo.path).copied() {
-                group_el = group_el.top(logical_px(dy));
-            }
-            for row in &group.rows {
-                group_el = group_el.child(render_flat_current_row(
+            .gap(logical_px(2.0));
+        if let Some(dy) = offsets.get(&group.repo.path).copied() {
+            group_el = group_el.top(logical_px(dy));
+        }
+        let view = processings_group_view(group, selected_path);
+        group_el = match (view, selected) {
+            (ProcessingGroupView::Selected, Some(focus)) => group_el.child(render_focus_repo_card(
+                shell,
+                focus,
+                FocusCardRenderOpts {
+                    focus_gen,
+                    tree_expanded,
+                    pins,
+                    first_free_pin,
+                    metrics,
+                    reduced_motion,
+                },
+                cx,
+            )),
+            (ProcessingGroupView::RootOnly(idx), _) => match group.rows.get(idx) {
+                Some(row) => group_el.child(render_flat_current_row(
                     shell,
                     0,
                     row,
@@ -5964,25 +6084,16 @@ fn render_processings_shelf(
                     first_free_pin,
                     metrics,
                     cx,
-                ));
-            }
-            rows = rows.child(group_el);
-        }
-        let reveal = div()
-            .w_full()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .child(rows);
-        shelf = shelf.child(reveal.with_panel_reveal(
-            ("lanes-processings-drawer", drawer_gen),
-            PeekAxis::Vertical,
-            reduced_motion,
-        ));
+                )),
+                None => group_el,
+            },
+            // Selected なのに focus が無い組み合わせは起きない（selected_path は focus から作る）
+            (ProcessingGroupView::Selected, None) => group_el,
+        };
+        rows = rows.child(group_el);
     }
 
-    Some(shelf.into_any_element())
+    shelf.child(rows).into_any_element()
 }
 
 pub(crate) fn render_lanes_panel(
@@ -6022,7 +6133,7 @@ pub(crate) fn render_lanes_panel(
         .detach();
     }
 
-    // ③ PROCESSINGS の並び: ピン → needs_you → 熱対流。ホバー中は凍結、変わったら席替え
+    // ② PROCESSINGS の並び: ピン → needs_you → 熱対流。ホバー中は凍結、変わったら席替え
     let latest_groups = order_processing_groups(
         partition.processing.clone(),
         &ProcessingOrderInputs {
@@ -6034,21 +6145,28 @@ pub(crate) fn render_lanes_panel(
         },
     );
     let latest_order: Vec<String> = latest_groups.iter().map(|g| g.repo.path.clone()).collect();
+    let selected_path = partition.focus().map(|f| f.repo.path.clone());
     let (
         display_order,
         start_flip,
+        reveal_next_frame,
         flip_offsets,
-        processings_open,
-        processings_gen,
         processings_scroll,
         paused_drawer_open,
         paused_drawer_gen,
         paused_scroll,
     ) = {
         let mut spatial = shell.lanes_panel.spatial.borrow_mut();
+        // 視界外 reveal は前のコマの layout（並び・Selected の高さ）で測るので、記録を進める前に当てる
+        let reveal_next_frame =
+            apply_pending_processings_reveal(&mut spatial, selected_path.as_deref(), now);
+        let selected_changed =
+            spatial.observe_processings_selected_and_arm_reveal(selected_path.as_deref());
+        let reveal_next_frame = reveal_next_frame || spatial.processings_pending_reveal.is_some();
         let order = spatial.resolve_processings_order(&latest_order);
-        let open = spatial.processings_drawer_open;
-        let measured = if open {
+        // Selected が切り替わったコマは高さが入れ替わり、旧位置（古い高さ）からの席替えは跳ぶので滑らせない
+        let animate = !reduced_motion && !selected_changed;
+        let measured = if animate {
             measure_processings_rows(&spatial, now)
         } else {
             HashMap::new()
@@ -6057,7 +6175,7 @@ pub(crate) fn render_lanes_panel(
             &order,
             &measured,
             PROCESSINGS_GAP_PX,
-            open && !reduced_motion,
+            animate,
             now,
             metrics.rhythm_bpm,
         );
@@ -6069,9 +6187,8 @@ pub(crate) fn render_lanes_panel(
         (
             order,
             start_flip,
+            reveal_next_frame,
             offsets,
-            open,
-            spatial.processings_drawer_gen,
             spatial.processings_scroll.clone(),
             spatial.paused_drawer_open,
             spatial.paused_drawer_gen,
@@ -6081,6 +6198,9 @@ pub(crate) fn render_lanes_panel(
     if start_flip {
         schedule_flip_anim(shell, cx);
     }
+    if reveal_next_frame {
+        schedule_next_frame(cx);
+    }
     let mut groups_by_path: HashMap<String, ProcessingRepoGroup> = latest_groups
         .into_iter()
         .map(|g| (g.repo.path.clone(), g))
@@ -6089,40 +6209,6 @@ pub(crate) fn render_lanes_panel(
         .iter()
         .filter_map(|p| groups_by_path.remove(p))
         .collect();
-
-    // ② CURRENT: Center に開いている Repo の動的ツリーだけ
-    let mut list_items: Vec<AnyElement> = Vec::new();
-    if let Some(focus) = partition.focus() {
-        list_items.push(
-            div()
-                .w_full()
-                .min_w_0()
-                .px(logical_px(6.0))
-                .pt(logical_px(2.0))
-                .text_size(logical_px(10.0))
-                .line_height(logical_px(13.0))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(to_rgba(theme.text_tertiary))
-                .truncate()
-                // truncate は overflow_hidden を含むので、縦リストの中で縮まないようにする
-                .flex_shrink_0()
-                .child("CURRENT")
-                .into_any_element(),
-        );
-        list_items.push(render_focus_repo_card(
-            shell,
-            focus,
-            FocusCardRenderOpts {
-                focus_gen,
-                tree_expanded: focus_tree_expanded,
-                pins: &pins,
-                first_free_pin,
-                metrics,
-                reduced_motion,
-            },
-            cx,
-        ));
-    }
 
     let header = div()
         .w_full()
@@ -6172,69 +6258,26 @@ pub(crate) fn render_lanes_panel(
         "稼働中の Repo はありません（下の PAUSED からワンクリックで再開）"
     };
 
-    let current_pane =
-        if should_expand_processings_to_fill(processings_open, processing_groups.len()) {
-            // PROCESSINGS 展開中: CURRENT は実コンテンツ高に詰め、残りを PROCESSINGS に渡す。
-            // CreoScrollList は内部で flex_1（basis 0）を固定していて、flex_shrink_0 の親では高さ 0 に潰れるので使わない。
-            if list_items.is_empty() {
-                div()
-                    .id("lanes-current-pane")
-                    .w_full()
-                    .flex_shrink_0()
-                    .into_any_element()
-            } else {
-                div()
-                    .id("lanes-current-pane")
-                    .role(Role::List)
-                    .aria_label("Current repository lanes")
-                    .w_full()
-                    .flex_shrink_0()
-                    .max_h(gpui::relative(CURRENT_MAX_H_RATIO_WHEN_PROCESSINGS_OPEN))
-                    .overflow_y_scroll()
-                    .track_scroll(&shell.lanes_scroll)
-                    .p(logical_px(SurfacePadding::S.px_value()))
-                    .flex()
-                    .flex_col()
-                    .gap(logical_px(CreoListGap::S.px_value()))
-                    .children(list_items)
-                    .into_any_element()
-            }
-        } else {
-            let scroll_list = CreoScrollList::new("lanes-scroll-list")
-                .gap(CreoListGap::S)
-                .padding(SurfacePadding::S)
-                .aria_label("Current repository lanes")
-                .track_scroll(&shell.lanes_scroll)
-                .empty_text(empty_text)
-                .children(list_items);
-            div()
-                .id("lanes-current-pane")
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .flex_col()
-                .child(scroll_list)
-                .into_any_element()
-        };
-
+    // ② PROCESSINGS（常時展開の主リスト。選択中の Repo は定位置で Selected カード）
     let processings_shelf = render_processings_shelf(
         shell,
         ProcessingsShelfOpts {
             groups: &processing_groups,
             offsets: &flip_offsets,
-            drawer_open: processings_open,
-            drawer_gen: processings_gen,
             scroll: &processings_scroll,
+            selected: partition.focus(),
+            focus_gen,
+            tree_expanded: focus_tree_expanded,
             reduced_motion,
             pins: &pins,
             first_free_pin,
             metrics,
+            empty_text,
         },
         cx,
     );
 
-    // ④ PAUSED（0 件のときは非表示で高さ 0px）
+    // ③ PAUSED（0 件のときは非表示で高さ 0px）
     let paused_shelf = render_paused_shelf(
         shell,
         &partition.paused_repos,
@@ -6251,8 +6294,7 @@ pub(crate) fn render_lanes_panel(
         .flex_col()
         .child(header)
         .child(pin_deck)
-        .child(current_pane)
-        .children(processings_shelf)
+        .child(processings_shelf)
         .children(paused_shelf)
         .into_any_element()
 }
@@ -6719,32 +6761,201 @@ mod tests {
     use super::*;
     use crate::pane::RepoPaneState;
 
-    #[test]
-    fn processings_fills_only_when_open_and_has_running_repos() {
-        // 閉じている: 稼働 Repo の有無によらず CURRENT が flex_1 のまま
-        assert!(!should_expand_processings_to_fill(false, 0));
-        assert!(!should_expand_processings_to_fill(false, 3));
-        // 開いていても稼働 Repo 0 件は shelf が出ないので従来配置
-        assert!(!should_expand_processings_to_fill(true, 0));
-        // 開いていて 1 件以上なら空きを使い切る
-        assert!(should_expand_processings_to_fill(true, 1));
-        assert!(should_expand_processings_to_fill(true, 5));
+    fn processing_group(path: &str, name: &str, lanes: &[&str]) -> ProcessingRepoGroup {
+        let repo = test_repo(path, name, Some("running"));
+        let rows = if lanes.is_empty() {
+            vec![FlatCurrentLaneRow {
+                repo: repo.clone(),
+                lane: None,
+                is_resuming: false,
+            }]
+        } else {
+            lanes
+                .iter()
+                .map(|l| FlatCurrentLaneRow {
+                    repo: repo.clone(),
+                    lane: Some(test_lane(name, l)),
+                    is_resuming: false,
+                })
+                .collect()
+        };
+        ProcessingRepoGroup { repo, rows }
     }
 
     #[test]
-    fn processings_fill_follows_exclusive_accordion_with_paused() {
-        // PAUSED を開くと PROCESSINGS は閉じる（排他）ので、その瞬間に拡張は解ける
-        let mut s = LanesSpatialState::default();
-        s.toggle_processings_drawer();
-        assert!(should_expand_processings_to_fill(
-            s.processings_drawer_open,
-            2
+    fn processings_group_view_expands_only_the_selected_repo_in_place() {
+        let alpha = processing_group("/repos/alpha", "alpha", &["lead", "feat-a"]);
+        // 選択中の Repo は Selected カード
+        assert_eq!(
+            processings_group_view(&alpha, Some("/repos/alpha")),
+            ProcessingGroupView::Selected
+        );
+        // 非選択は root 行 1 本だけ（sub-lane の個別行は出さない）
+        assert_eq!(
+            processings_group_view(&alpha, Some("/repos/beta")),
+            ProcessingGroupView::RootOnly(0)
+        );
+        assert_eq!(
+            processings_group_view(&alpha, None),
+            ProcessingGroupView::RootOnly(0)
+        );
+    }
+
+    #[test]
+    fn processings_group_view_picks_lead_even_when_a_pinned_sub_lane_sorts_first() {
+        // ピン順で sub-lane が先頭に来ても、非選択の 1 行は root（lead）
+        let beta = processing_group("/repos/beta", "beta", &["feat-x", "lead", "feat-y"]);
+        assert_eq!(
+            processings_group_view(&beta, None),
+            ProcessingGroupView::RootOnly(1)
+        );
+        // lane がまだ無い（起動中）なら仮置き行
+        let gamma = processing_group("/repos/gamma", "gamma", &[]);
+        assert_eq!(
+            processings_group_view(&gamma, None),
+            ProcessingGroupView::RootOnly(0)
+        );
+        // root が無い（sub-lane だけ）なら先頭行に倒す
+        let delta = processing_group("/repos/delta", "delta", &["feat-z"]);
+        assert_eq!(
+            processings_group_view(&delta, None),
+            ProcessingGroupView::RootOnly(0)
+        );
+    }
+
+    #[test]
+    fn non_selected_group_keeps_all_rows_for_needs_you_ordering() {
+        // 描画は root 1 行に絞っても、group.rows は全 lane を保持する（並びと集計の入力）
+        let mut state = SidebarState::default();
+        for name in ["alpha", "beta"] {
+            state
+                .processes
+                .push(test_repo(&format!("/repos/{name}"), name, Some("running")));
+        }
+        state
+            .lanes_by_repo
+            .insert("/repos/alpha".into(), vec![test_lane("alpha", "lead")]);
+        state.lanes_by_repo.insert(
+            "/repos/beta".into(),
+            vec![test_lane("beta", "lead"), test_lane("beta", "feat-b")],
+        );
+        state.active_lane_address = Some("alpha/lane/lead".into());
+        // 非選択 beta の sub-lane だけが needs_you
+        state.awaiting_input.insert("beta/lane/feat-b".into(), true);
+
+        let spatial = LanesSpatialState::new();
+        let part = partition_repos_and_lanes(&state, &spatial);
+        let beta = part
+            .processing
+            .iter()
+            .find(|g| g.repo.path == "/repos/beta")
+            .expect("beta group");
+        assert_eq!(beta.rows.len(), 2);
+        assert!(matches!(
+            processings_group_view(beta, part.focus().map(|f| f.repo.path.as_str())),
+            ProcessingGroupView::RootOnly(_)
         ));
-        s.toggle_paused_drawer();
-        assert!(!should_expand_processings_to_fill(
-            s.processings_drawer_open,
-            2
-        ));
+
+        let pins = sample_pins(vec![]);
+        let unread = HashMap::new();
+        let warmth = std::collections::BTreeMap::new();
+        let ordered = order_processing_groups(
+            part.processing.clone(),
+            &ProcessingOrderInputs {
+                state: &state,
+                pins: &pins,
+                wire_unread_counts: &unread,
+                warmth: &warmth,
+                now_ms: 0,
+            },
+        );
+        // sub-lane の needs_you で beta が先頭へ
+        assert_eq!(ordered[0].repo.path, "/repos/beta");
+    }
+
+    #[test]
+    fn observe_processings_selected_reports_only_real_changes() {
+        let mut s = LanesSpatialState::new();
+        // 初回は「変わった」扱い（FLIP の旧位置は古い高さなので使わない）
+        assert!(s.observe_processings_selected(Some("/a")));
+        assert!(!s.observe_processings_selected(Some("/a")));
+        assert!(s.observe_processings_selected(Some("/b")));
+        assert!(s.observe_processings_selected(None));
+        assert!(!s.observe_processings_selected(None));
+    }
+
+    #[test]
+    fn selected_change_arms_reveal_only_for_a_new_repo() {
+        let mut s = LanesSpatialState::new();
+        // 最初の描画は「変わった」扱いだが reveal はしない（起動直後にスクロール位置を動かさない）
+        assert!(s.observe_processings_selected_and_arm_reveal(Some("/a")));
+        assert!(s.processings_pending_reveal.is_none());
+        // 別の Repo に移ったら reveal を予約する
+        assert!(s.observe_processings_selected_and_arm_reveal(Some("/b")));
+        assert_eq!(s.processings_pending_reveal.as_deref(), Some("/b"));
+        // 同じ Repo のままなら予約を増やさない
+        s.processings_pending_reveal = None;
+        assert!(!s.observe_processings_selected_and_arm_reveal(Some("/b")));
+        assert!(s.processings_pending_reveal.is_none());
+        // 選択が消えたら予約も消す
+        s.processings_pending_reveal = Some("/b".into());
+        assert!(s.observe_processings_selected_and_arm_reveal(None));
+        assert!(s.processings_pending_reveal.is_none());
+        // 一度 Selected を見た後なら、全停止（None）からの再開（Some）では reveal を予約する
+        assert!(s.observe_processings_selected_and_arm_reveal(Some("/c")));
+        assert_eq!(s.processings_pending_reveal.as_deref(), Some("/c"));
+    }
+
+    #[test]
+    fn startup_none_frames_before_initial_selected_do_not_arm_reveal() {
+        // VpShell 起動直後は daemon snapshot 到着前に None のコマが先に走る。
+        // 最初の実 Selected（None -> Some("/a")）ではスクロール位置を動かさない
+        let mut s = LanesSpatialState::new();
+        assert!(!s.observe_processings_selected_and_arm_reveal(None));
+        assert!(s.processings_pending_reveal.is_none());
+        assert!(s.observe_processings_selected_and_arm_reveal(Some("/a")));
+        assert!(s.processings_pending_reveal.is_none());
+        // その後に別の Repo へ切り替えたとき初めて reveal を予約する
+        assert!(s.observe_processings_selected_and_arm_reveal(Some("/b")));
+        assert_eq!(s.processings_pending_reveal.as_deref(), Some("/b"));
+    }
+
+    #[test]
+    fn pending_reveal_is_discarded_when_selection_already_moved_elsewhere() {
+        let mut s = LanesSpatialState::new();
+        let now = Instant::now();
+        assert!(s.observe_processings_selected_and_arm_reveal(Some("/a")));
+        assert!(s.observe_processings_selected_and_arm_reveal(Some("/b")));
+        assert_eq!(s.processings_pending_reveal.as_deref(), Some("/b"));
+        // 次のコマで /b の layout を測る前に /c へ切り替わった場合、/b の予約は即捨てる
+        assert!(!apply_pending_processings_reveal(&mut s, Some("/c"), now));
+        assert!(s.processings_pending_reveal.is_none());
+        assert_eq!(s.processings_reveal_attempts, 0);
+        // 同じコマで /c の予約が新しく立つ
+        assert!(s.observe_processings_selected_and_arm_reveal(Some("/c")));
+        assert_eq!(s.processings_pending_reveal.as_deref(), Some("/c"));
+    }
+
+    #[test]
+    fn pending_reveal_gives_up_after_max_unmeasured_attempts() {
+        let mut s = LanesSpatialState::new();
+        let now = Instant::now();
+        assert!(s.observe_processings_selected_and_arm_reveal(Some("/a")));
+        assert!(s.observe_processings_selected_and_arm_reveal(Some("/b")));
+        s.processings_last_order = vec!["/a".into(), "/b".into()];
+        // 未レイアウトの ScrollHandle は bounds_for_item が None。上限未満は再試行を続ける
+        for attempt in 1..PROCESSINGS_REVEAL_MAX_ATTEMPTS {
+            assert!(apply_pending_processings_reveal(&mut s, Some("/b"), now));
+            assert_eq!(s.processings_reveal_attempts, attempt);
+            assert_eq!(s.processings_pending_reveal.as_deref(), Some("/b"));
+        }
+        // PROCESSINGS_REVEAL_MAX_ATTEMPTS 回目で予約を消して諦める
+        assert!(!apply_pending_processings_reveal(&mut s, Some("/b"), now));
+        assert_eq!(
+            s.processings_reveal_attempts,
+            PROCESSINGS_REVEAL_MAX_ATTEMPTS
+        );
+        assert!(s.processings_pending_reveal.is_none());
     }
 
     #[test]
@@ -7631,33 +7842,22 @@ mod tests {
     }
 
     #[test]
-    fn processings_and_paused_drawers_are_an_exclusive_accordion() {
+    fn paused_drawer_toggles_independently_of_processings() {
+        // PROCESSINGS は常時展開の主リスト。PAUSED を開閉してもホバー・凍結を壊さない
         let mut spatial = LanesSpatialState::new();
-        assert!(!spatial.processings_drawer_open);
         assert!(!spatial.paused_drawer_open);
-
-        spatial.toggle_processings_drawer();
-        assert!(spatial.processings_drawer_open);
-        assert_eq!(spatial.processings_drawer_gen, 1);
-
-        // PAUSED を開くと PROCESSINGS は閉じる
-        spatial.toggle_paused_drawer();
-        assert!(spatial.paused_drawer_open);
-        assert!(!spatial.processings_drawer_open);
-
-        // PROCESSINGS を開くと PAUSED は閉じる
-        spatial.toggle_processings_drawer();
-        assert!(spatial.processings_drawer_open);
-        assert!(!spatial.paused_drawer_open);
-
-        // ヘッダのトグルで閉じたら、ホバー・凍結も残さない
         spatial.set_processings_hovered(true);
         let _ = spatial.resolve_processings_order(&["/a".to_string()]);
         assert!(spatial.processings_frozen.is_some());
-        spatial.toggle_processings_drawer();
-        assert!(!spatial.processings_drawer_open);
-        assert!(!spatial.processings_hovered);
-        assert!(spatial.processings_frozen.is_none());
+
+        spatial.toggle_paused_drawer();
+        assert!(spatial.paused_drawer_open);
+        assert_eq!(spatial.paused_drawer_gen, 1);
+        assert!(spatial.processings_hovered);
+        assert!(spatial.processings_frozen.is_some());
+
+        spatial.toggle_paused_drawer();
+        assert!(!spatial.paused_drawer_open);
     }
 
     #[test]
@@ -7666,9 +7866,8 @@ mod tests {
         let ab = vec!["/a".to_string(), "/b".into()];
         let ba = vec!["/b".to_string(), "/a".into()];
 
-        // 閉じている / ホバーしていないときは最新の並び
+        // ホバーしていないときは最新の並び（常時展開なので開閉は無い）
         assert_eq!(spatial.resolve_processings_order(&ab), ab);
-        spatial.toggle_processings_drawer();
         assert_eq!(spatial.resolve_processings_order(&ba), ba);
 
         // ホバー中は最初に見た並びのまま（新しい Repo は末尾へ）
@@ -7749,6 +7948,84 @@ mod tests {
         let g2 = spatial.begin_flip_anim();
         assert_ne!(g1, g2);
         assert_eq!(spatial.flip_anim_gen, g2);
+    }
+
+    #[test]
+    fn flip_glides_correctly_around_a_tall_selected_card() {
+        // Selected カード（高さ 240）と畳んだ行（高さ 24）が混ざった並びの席替え
+        let t0 = Instant::now();
+        let mut spatial = LanesSpatialState::new();
+        let row = |top: f32, height: f32| MeasuredRow { top, height };
+        let measured: HashMap<String, MeasuredRow> = [
+            ("/a".to_string(), row(0.0, 24.0)),
+            ("/sel".to_string(), row(27.0, 240.0)),
+            ("/c".to_string(), row(270.0, 24.0)),
+        ]
+        .into_iter()
+        .collect();
+        let before = vec!["/a".to_string(), "/sel".into(), "/c".into()];
+        let after = vec!["/c".to_string(), "/a".into(), "/sel".into()];
+        assert!(!spatial.observe_processings_order(&before, &measured, 3.0, true, t0, 82.7));
+        assert!(spatial.observe_processings_order(&after, &measured, 3.0, true, t0, 82.7));
+        // /c は 270 → 0、/a は 0 → 27、/sel は 27 → 54（大きな高さのぶんずれる量が違う）
+        assert!((spatial.flip_offset("/c", t0) - 270.0).abs() < 1e-3);
+        assert!((spatial.flip_offset("/a", t0) + 27.0).abs() < 1e-3);
+        assert!((spatial.flip_offset("/sel", t0) + 27.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn selected_switch_frame_snaps_instead_of_gliding_from_stale_heights() {
+        // Selected が切り替わるコマは animate = false で渡す（render_lanes_panel）。
+        // 走っていた席替えも消え、古い高さからのずれが残らない
+        let t0 = Instant::now();
+        let mut spatial = LanesSpatialState::new();
+        let row = |top: f32, height: f32| MeasuredRow { top, height };
+        let measured: HashMap<String, MeasuredRow> = [
+            ("/a".to_string(), row(0.0, 240.0)),
+            ("/b".to_string(), row(243.0, 24.0)),
+        ]
+        .into_iter()
+        .collect();
+        let ab = vec!["/a".to_string(), "/b".into()];
+        let ba = vec!["/b".to_string(), "/a".into()];
+        assert!(spatial.observe_processings_selected(Some("/a")));
+        assert!(!spatial.observe_processings_order(&ab, &measured, 3.0, true, t0, 82.7));
+        assert!(spatial.observe_processings_order(&ba, &measured, 3.0, true, t0, 82.7));
+        assert!(spatial.has_running_flip(t0));
+
+        // 選択が /b に移り、同じコマで並びも戻る
+        let changed = spatial.observe_processings_selected(Some("/b"));
+        assert!(changed);
+        assert!(!spatial.observe_processings_order(&ab, &measured, 3.0, !changed, t0, 82.7));
+        assert!(!spatial.has_running_flip(t0));
+        assert_eq!(spatial.flip_offset("/a", t0), 0.0);
+        assert_eq!(spatial.flip_offset("/b", t0), 0.0);
+        assert_eq!(spatial.processings_last_order, ab);
+    }
+
+    #[test]
+    fn tree_toggle_height_change_without_reorder_starts_no_flip() {
+        // ツリーの開閉で Selected カードの高さだけが変わっても、並びが同じなら席替えしない
+        let t0 = Instant::now();
+        let mut spatial = LanesSpatialState::new();
+        let row = |top: f32, height: f32| MeasuredRow { top, height };
+        let expanded: HashMap<String, MeasuredRow> = [
+            ("/sel".to_string(), row(0.0, 240.0)),
+            ("/b".to_string(), row(243.0, 24.0)),
+        ]
+        .into_iter()
+        .collect();
+        let collapsed: HashMap<String, MeasuredRow> = [
+            ("/sel".to_string(), row(0.0, 60.0)),
+            ("/b".to_string(), row(63.0, 24.0)),
+        ]
+        .into_iter()
+        .collect();
+        let order = vec!["/sel".to_string(), "/b".into()];
+        assert!(!spatial.observe_processings_order(&order, &expanded, 3.0, true, t0, 82.7));
+        assert!(!spatial.observe_processings_order(&order, &collapsed, 3.0, true, t0, 82.7));
+        assert!(spatial.flip_tracks.is_empty());
+        assert_eq!(spatial.flip_offset("/b", t0), 0.0);
     }
 
     fn sample_pins(slots: Vec<Option<(&str, &str)>>) -> PinSettings {
