@@ -1,6 +1,5 @@
-//! Compact 48px 3-tier Lrail navigation bar with official Phosphor `CreoIcon` vector glyphs:
-//! - Top tier: Lanes (with unread dot)
-//! - Middle tier: World (with world-needs-you dot)
+//! Compact 48px 2-tier Lrail navigation bar with official Phosphor `CreoIcon` vector glyphs:
+//! - Top tier: Lanes (with unread dot), World (with world-needs-you dot)
 //! - Bottom tier (User Tools): Actions, Devices, Settings
 //!
 //! Left sidebar fold toggle lives in the unified `CreoTitlebar`.
@@ -24,8 +23,7 @@ pub(crate) const LRAIL_BUTTON_GAP_PX: f32 = 6.0;
 pub(crate) const LRAIL_BADGE_DOT_DIAMETER_PX: f32 = 7.0;
 pub(crate) const LRAIL_BADGE_DOT_INSET_PX: f32 = 4.0;
 
-pub(crate) const LRAIL_TOP_TIER: &[NavSection] = &[NavSection::Lanes];
-pub(crate) const LRAIL_MIDDLE_TIER: &[NavSection] = &[NavSection::World];
+pub(crate) const LRAIL_TOP_TIER: &[NavSection] = &[NavSection::Lanes, NavSection::World];
 pub(crate) const LRAIL_BOTTOM_TIER: &[NavSection] = &[
     NavSection::Actions,
     NavSection::Devices,
@@ -33,8 +31,8 @@ pub(crate) const LRAIL_BOTTOM_TIER: &[NavSection] = &[
 ];
 
 #[must_use]
-pub(crate) const fn lrail_tiers() -> [&'static [NavSection]; 3] {
-    [LRAIL_TOP_TIER, LRAIL_MIDDLE_TIER, LRAIL_BOTTOM_TIER]
+pub(crate) const fn lrail_tiers() -> [&'static [NavSection]; 2] {
+    [LRAIL_TOP_TIER, LRAIL_BOTTOM_TIER]
 }
 
 pub(crate) fn section_icon(section: NavSection) -> CreoIconName {
@@ -288,9 +286,8 @@ pub(crate) fn render_lrail(
         col
     };
 
-    let [top_sections, middle_sections, bottom_sections] = lrail_tiers();
-    let top_lanes = tier_column(top_sections, cx);
-    let middle_world = tier_column(middle_sections, cx);
+    let [top_sections, bottom_sections] = lrail_tiers();
+    let top_nav = tier_column(top_sections, cx);
     let bottom_tools = tier_column(bottom_sections, cx);
 
     div()
@@ -306,8 +303,7 @@ pub(crate) fn render_lrail(
         .bg(to_rgba(theme.surface_bg_subtle))
         .border_r_1()
         .border_color(to_rgba(theme.surface_border_subtle))
-        .child(top_lanes)
-        .child(middle_world)
+        .child(top_nav)
         .child(bottom_tools)
         .into_any_element()
 }
@@ -389,10 +385,9 @@ mod tests {
     }
 
     #[test]
-    fn lrail_uses_three_tier_layout_matching_nav_section_order() {
-        let [top, middle, bottom] = lrail_tiers();
-        assert_eq!(top, &[NavSection::Lanes]);
-        assert_eq!(middle, &[NavSection::World]);
+    fn lrail_uses_two_tier_layout_matching_nav_section_order() {
+        let [top, bottom] = lrail_tiers();
+        assert_eq!(top, &[NavSection::Lanes, NavSection::World]);
         assert_eq!(
             bottom,
             &[
