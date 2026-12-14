@@ -25,6 +25,7 @@ use gpui::{
     Window, div,
 };
 
+use super::guided_button::{GuidedButton, GuidedVariant};
 use super::markdown::{SelectableTextCache, render_markdown};
 use super::model::{
     ActivitySegment, AttachedImage, ChatItem, ChatState, CodexInteraction, CodexQueueView,
@@ -637,6 +638,9 @@ pub struct ChatUiState {
     pub slash_panes: HashMap<ChatPaneKey, SlashPaneState>,
     /// live の候補が無い engine 向けの Skills スキャン結果（ペインごと）。
     pub slash_fallback: HashMap<ChatPaneKey, SlashFallbackCache>,
+    /// 入力欄に直近で掛けた最大行数（ペインごと）。window の高さが変わった時だけ掛け直す。
+    /// 入力欄 entity が作り直されたら掛け直すため、entity id も一緒に持つ。
+    pub composer_max_rows: HashMap<ChatPaneKey, (gpui::EntityId, usize)>,
 }
 
 impl Default for ChatUiState {
@@ -664,6 +668,7 @@ impl Default for ChatUiState {
             pending_codex_full_access: None,
             slash_panes: HashMap::new(),
             slash_fallback: HashMap::new(),
+            composer_max_rows: HashMap::new(),
         }
     }
 }
@@ -839,6 +844,7 @@ impl ChatUiState {
         self.plan_collapsed.retain(|(l, s)| keep(l, *s));
         self.slash_panes.retain(|(l, s), _| keep(l, *s));
         self.slash_fallback.retain(|(l, s), _| keep(l, *s));
+        self.composer_max_rows.retain(|(l, s), _| keep(l, *s));
     }
 
     /// そのペインの Slash 補完状態（無ければ初期値）。
@@ -943,7 +949,7 @@ pub(crate) fn render_chat_view(
     session_key: u32,
     session_entry: Option<&LaneSessionEntryWire>,
     cwd: &str,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let chat = shell
@@ -975,6 +981,7 @@ pub(crate) fn render_chat_view(
         chat_scroll.scroll_to_bottom();
     }
     let chat_input = shell.chat_input_for(lane, session_key, cx);
+    sync_composer_max_rows(shell, lane, session_key, &chat_input, window, cx);
 
     // 1. 軽量 Status Header（状態 + `$cost` + now line ｜ Lead の印）
     let status_header = render_status_header(shell, lane, session_key, &chat, is_attached, cwd, cx);
@@ -1042,7 +1049,7 @@ pub(crate) fn render_chat_view(
         cx,
     );
 
-    // 7. Composer (`CreoTextarea` + Image Attachments + Voice + Send/Steer/Queue/Stop)
+    // 7. Composer — Pattern B の 2 段デッキ（上段 `CreoTextarea` / 下段 Image・Voice・Send/Steer/Queue/Stop）
     let composer = render_composer(
         shell,
         &chat_input,
@@ -1051,6 +1058,7 @@ pub(crate) fn render_chat_view(
         session_entry,
         &chat,
         image_capable,
+        window,
         cx,
     );
 
@@ -4120,6 +4128,7 @@ fn render_composer(
     session_entry: Option<&LaneSessionEntryWire>,
     chat: &ChatState,
     image_capable: bool,
+    window: &Window,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let theme = cx.creo_theme();
@@ -4228,234 +4237,150 @@ fn render_composer(
     let lane_voice = lane.to_string();
     let lane_stop = lane.to_string();
 
+    // 下段のボタンはすべて 2 要素ガイド枠ボタン（受け皿 + キートップ）。element id は既存のまま。
+    // GuidedButton は focusable なので、クリックでボタンがフォーカスを取る。画像・マイクは押した後も
+    // 入力を続ける操作なので、処理の後に入力欄へフォーカスを戻す（戻さないと、続けて押した
+    // Enter / Space がボタンをキーボードで押し直し、録音停止やファイル選択の再表示が起きる）。
+
     let attach_disabled = !image_capable || is_transcribing;
-    let attach_hover = to_rgba(theme.surface_bg_emphasis);
-    let mut attach_btn = div()
-        .id("chat-attach-image")
-        .role(gpui::Role::Button)
-        .aria_label("画像を添付")
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(logical_px(4.0))
-        .min_h(logical_px(tokens::LAYOUT_TARGET_FOCUS))
-        .px(logical_px(tokens::SPACING_S))
-        .rounded(logical_px(tokens::RADIUS_XS))
-        .bg(to_rgba(theme.surface_surface))
-        .border_1()
-        .border_color(to_rgba(theme.surface_border))
-        .child(
-            CreoIcon::new(CreoIconName::Plus)
-                .size(CreoIconSize::S)
-                .rgb(theme.text_primary),
-        )
-        .child(
-            div()
-                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                .text_color(to_rgba(theme.text_primary))
-                .child("画像"),
-        );
     let lane_pick = lane.to_string();
-    if attach_disabled {
-        attach_btn = attach_btn.opacity(0.5);
-    } else {
-        attach_btn = attach_btn
-            .cursor_pointer()
-            .hover(move |s| s.bg(attach_hover))
-            .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                shell.pick_chat_images(lane_pick.clone(), session_key, cx);
-            }));
-    }
+    let attach_btn = GuidedButton::new(
+        "chat-attach-image",
+        "画像を添付",
+        GuidedVariant::Secondary,
+        &theme,
+    )
+    .icon(CreoIconName::Plus)
+    .label("画像")
+    .disabled(attach_disabled)
+    .on_click({
+        let input = chat_input.clone();
+        cx.listener(move |shell, _ev, window, cx| {
+            shell.pick_chat_images(lane_pick.clone(), session_key, cx);
+            refocus_composer_input(&input, window, cx);
+        })
+    });
 
     let voice_disabled = is_transcribing || is_composing;
-    let (voice_bg, voice_fg, voice_border) = if is_recording {
-        (
-            to_rgba(theme.semantic_error),
-            creo_ui_gpui::on_solid_fill(theme.semantic_error),
-            to_rgba(theme.semantic_error),
-        )
-    } else {
-        (
-            to_rgba(theme.surface_surface),
-            to_rgba(theme.text_primary),
-            to_rgba(theme.surface_border),
-        )
-    };
-    let voice_hover = if is_recording {
-        to_rgba(theme.semantic_error_hover)
-    } else {
-        to_rgba(theme.surface_bg_emphasis)
-    };
-    let mut voice_btn = div()
-        .id("chat-voice-toggle")
-        .role(gpui::Role::Button)
-        .aria_label(if is_recording {
+    let mut voice_btn = GuidedButton::new(
+        "chat-voice-toggle",
+        if is_recording {
             "音声録音を停止"
         } else {
             "音声入力を開始"
+        },
+        if is_recording {
+            GuidedVariant::Danger
+        } else {
+            GuidedVariant::Secondary
+        },
+        &theme,
+    )
+    .icon(CreoIconName::Microphone)
+    .disabled(voice_disabled)
+    .on_click({
+        let input = chat_input.clone();
+        cx.listener(move |shell, _ev, window, cx| {
+            shell.toggle_voice_recording(lane_voice.clone(), session_key, cx);
+            refocus_composer_input(&input, window, cx);
         })
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(logical_px(4.0))
-        .min_h(logical_px(tokens::LAYOUT_TARGET_FOCUS))
-        .px(logical_px(tokens::SPACING_S))
-        .rounded(logical_px(tokens::RADIUS_XS))
-        .bg(voice_bg)
-        .border_1()
-        .border_color(voice_border)
-        .text_color(voice_fg)
-        .child(
-            CreoIcon::new(CreoIconName::Microphone)
-                .size(CreoIconSize::S)
-                .color(voice_fg),
-        );
+    });
     if is_recording {
-        voice_btn = voice_btn.child(
-            div()
-                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .child("停止"),
-        );
-    }
-    if voice_disabled {
-        voice_btn = voice_btn.opacity(0.5);
-    } else {
-        voice_btn = voice_btn
-            .cursor_pointer()
-            .hover(move |s| s.bg(voice_hover))
-            .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                shell.toggle_voice_recording(lane_voice.clone(), session_key, cx);
-            }));
+        voice_btn = voice_btn.label("停止");
     }
 
-    let mut action_col = div()
+    // 全ボタン右寄せの 1 塊（狭い split pane で streaming 時の 5 ボタンがデッキ外へはみ出さないよう折り返す）
+    let mut action_row = div()
+        .w_full()
         .flex()
+        .flex_wrap()
         .items_center()
+        .justify_end()
         .gap(logical_px(tokens::SPACING_XS))
+        .px(logical_px(tokens::SPACING_S))
+        .py(logical_px(tokens::SPACING_XS))
         .child(attach_btn)
         .child(voice_btn);
 
+    let make_stop_btn = |cx: &Context<VpShell>| {
+        GuidedButton::new("chat-stop-stream", "停止", GuidedVariant::Danger, &theme)
+            .label("停止")
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                shell.interrupt_chat(lane_stop.clone(), session_key, cx);
+            }))
+    };
+
     match composer_mode {
         ComposerMode::Idle => {
-            action_col = action_col.child(
-                CreoButton::new("ws-chat-send", "送信")
-                    .variant(CreoButtonVariant::Primary)
-                    .size(CreoButtonSize::S)
+            action_row = action_row.child(
+                GuidedButton::new("ws-chat-send", "送信", GuidedVariant::Primary, &theme)
+                    .label("送信")
                     .disabled(base_disabled || primary_blocked)
-                    .on_click({
-                        let input = chat_input.clone();
-                        let lane = lane.to_string();
-                        cx.listener(move |shell, _ev, window, cx| {
-                            if !input.read(cx).can_submit() {
-                                return;
-                            }
-                            let text = input.read(cx).text().to_string();
-                            shell.submit_chat_prompt_for(
-                                &lane,
-                                session_key,
-                                text,
-                                SubmitIntent::Primary,
-                                window,
-                                cx,
-                            );
-                        })
-                    }),
+                    .on_click(composer_submit_listener(
+                        chat_input,
+                        lane,
+                        session_key,
+                        SubmitIntent::Primary,
+                        cx,
+                    )),
             );
         }
         ComposerMode::SteerStreaming | ComposerMode::CodexStreaming => {
-            action_col = action_col
+            action_row = action_row
+                .child(make_stop_btn(cx))
                 .child(
-                    CreoButton::new("chat-stop-stream", "停止")
-                        .variant(CreoButtonVariant::Danger)
-                        .size(CreoButtonSize::S)
-                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                            shell.interrupt_chat(lane_stop.clone(), session_key, cx);
-                        })),
+                    GuidedButton::new(
+                        "chat-queue-after-turn",
+                        "応答後に送信",
+                        GuidedVariant::Secondary,
+                        &theme,
+                    )
+                    .label("応答後に送信")
+                    .disabled(base_disabled || queue_blocked)
+                    .on_click(composer_submit_listener(
+                        chat_input,
+                        lane,
+                        session_key,
+                        SubmitIntent::QueueAfterTurn,
+                        cx,
+                    )),
                 )
                 .child(
-                    CreoButton::new("chat-queue-after-turn", "応答後に送信")
-                        .variant(CreoButtonVariant::Secondary)
-                        .size(CreoButtonSize::S)
-                        .disabled(base_disabled || queue_blocked)
-                        .on_click({
-                            let input = chat_input.clone();
-                            let lane = lane.to_string();
-                            cx.listener(move |shell, _ev, window, cx| {
-                                if !input.read(cx).can_submit() {
-                                    return;
-                                }
-                                let text = input.read(cx).text().to_string();
-                                shell.submit_chat_prompt_for(
-                                    &lane,
-                                    session_key,
-                                    text,
-                                    SubmitIntent::QueueAfterTurn,
-                                    window,
-                                    cx,
-                                );
-                            })
-                        }),
-                )
-                .child(
-                    CreoButton::new("chat-send-now", "今すぐ送信")
-                        .variant(CreoButtonVariant::Primary)
-                        .size(CreoButtonSize::S)
-                        .disabled(base_disabled || primary_blocked)
-                        .on_click({
-                            let input = chat_input.clone();
-                            let lane = lane.to_string();
-                            cx.listener(move |shell, _ev, window, cx| {
-                                if !input.read(cx).can_submit() {
-                                    return;
-                                }
-                                let text = input.read(cx).text().to_string();
-                                shell.submit_chat_prompt_for(
-                                    &lane,
-                                    session_key,
-                                    text,
-                                    SubmitIntent::Primary,
-                                    window,
-                                    cx,
-                                );
-                            })
-                        }),
+                    GuidedButton::new(
+                        "chat-send-now",
+                        "今すぐ送信",
+                        GuidedVariant::Primary,
+                        &theme,
+                    )
+                    .label("今すぐ送信")
+                    .disabled(base_disabled || primary_blocked)
+                    .on_click(composer_submit_listener(
+                        chat_input,
+                        lane,
+                        session_key,
+                        SubmitIntent::Primary,
+                        cx,
+                    )),
                 );
         }
         ComposerMode::QueueOnlyStreaming => {
-            action_col = action_col
-                .child(
-                    CreoButton::new("chat-stop-stream", "停止")
-                        .variant(CreoButtonVariant::Danger)
-                        .size(CreoButtonSize::S)
-                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                            shell.interrupt_chat(lane_stop.clone(), session_key, cx);
-                        })),
+            action_row = action_row.child(make_stop_btn(cx)).child(
+                GuidedButton::new(
+                    "chat-queue-after-turn",
+                    "応答後に送信",
+                    GuidedVariant::Primary,
+                    &theme,
                 )
-                .child(
-                    CreoButton::new("chat-queue-after-turn", "応答後に送信")
-                        .variant(CreoButtonVariant::Primary)
-                        .size(CreoButtonSize::S)
-                        .disabled(base_disabled || queue_blocked)
-                        .on_click({
-                            let input = chat_input.clone();
-                            let lane = lane.to_string();
-                            cx.listener(move |shell, _ev, window, cx| {
-                                if !input.read(cx).can_submit() {
-                                    return;
-                                }
-                                let text = input.read(cx).text().to_string();
-                                shell.submit_chat_prompt_for(
-                                    &lane,
-                                    session_key,
-                                    text,
-                                    SubmitIntent::QueueAfterTurn,
-                                    window,
-                                    cx,
-                                );
-                            })
-                        }),
-                );
+                .label("応答後に送信")
+                .disabled(base_disabled || queue_blocked)
+                .on_click(composer_submit_listener(
+                    chat_input,
+                    lane,
+                    session_key,
+                    SubmitIntent::QueueAfterTurn,
+                    cx,
+                )),
+            );
         }
     }
 
@@ -4480,9 +4405,15 @@ fn render_composer(
         slash_guard.clone(),
         slash_guard.clone(),
     );
+    // 上段 = 入力欄。`CreoTextarea` 自前の枠（1px・角丸）を、overflow_hidden の器（gpui のクリップは矩形）の
+    // 外へ押し出して切る。textarea の地は `surface_bg_base` でデッキの地と同色なので、切った縁は見えない。
+    // 器を上と左右に 1px 内側へ入れるのは、押し出した textarea の角丸（半径 RADIUS_S）の中心を
+    // デッキ外縁の角丸の中心に重ねるため（入れないと、上の 2 隅で地がデッキの角丸の外へ僅かにはみ出す）。
     let input_wrapper = div()
-        .flex_1()
         .min_w_0()
+        .mt(logical_px(super::composer_input::COMPOSER_INPUT_INSET_PX))
+        .mx(logical_px(super::composer_input::COMPOSER_INPUT_INSET_PX))
+        .overflow_hidden()
         .capture_action::<TextareaUp>(cx.listener(move |shell, _: &TextareaUp, _window, cx| {
             if !guard_up(shell, cx) {
                 return;
@@ -4588,17 +4519,91 @@ fn render_composer(
                 );
             }
         }))
-        .child(chat_input.clone());
+        .child(
+            div()
+                .m(logical_px(
+                    -super::composer_input::COMPOSER_TEXTAREA_BLEED_PX,
+                ))
+                .child(chat_input.clone()),
+        );
 
-    let input_row = div()
+    // Pattern B の一体型デッキ: 外枠は 1 本だけで、入力欄にフォーカスがある間だけ点灯する
+    let input_focused = chat_input.read(cx).focus_handle(cx).is_focused(window);
+    let deck_border = if input_focused {
+        to_rgba(theme.focus_ring_color)
+    } else {
+        to_rgba(theme.surface_border)
+    };
+    let deck = div()
         .w_full()
         .flex()
-        .items_end()
-        .gap(logical_px(tokens::SPACING_S))
+        .flex_col()
+        .rounded(logical_px(tokens::RADIUS_S))
+        .bg(to_rgba(theme.surface_bg_base))
+        .border_1()
+        .border_color(deck_border)
         .child(input_wrapper)
-        .child(action_col);
+        .child(
+            div()
+                .w_full()
+                .h(logical_px(1.0))
+                .bg(to_rgba(theme.surface_border_subtle)),
+        )
+        .child(action_row);
 
-    wrapper.child(input_row).into_any_element()
+    wrapper.child(deck).into_any_element()
+}
+
+/// 入力欄へフォーカスを戻す（ボタンを押した後も入力を続ける操作用）。
+fn refocus_composer_input(input: &Entity<CreoTextarea>, window: &mut Window, cx: &mut App) {
+    let focus_handle = input.read(cx).focus_handle(cx);
+    window.focus(&focus_handle, cx);
+}
+
+/// 送信系ボタン（送信・応答後に送信・今すぐ送信）の click。IME 変換中など送れない時は何もしない。
+fn composer_submit_listener(
+    chat_input: &Entity<CreoTextarea>,
+    lane: &str,
+    session_key: u32,
+    intent: SubmitIntent,
+    cx: &Context<VpShell>,
+) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
+    let input = chat_input.clone();
+    let lane = lane.to_string();
+    cx.listener(move |shell, _ev: &gpui::ClickEvent, window, cx| {
+        if !input.read(cx).can_submit() {
+            return;
+        }
+        let text = input.read(cx).text().to_string();
+        shell.submit_chat_prompt_for(&lane, session_key, text, intent, window, cx);
+    })
+}
+
+/// 入力欄の最大行数を window の高さ（約 50%）に合わせる。値が変わった時・入力欄が作り直された時だけ掛け直す
+/// （毎 frame 掛けると使い捨ての focus handle を作り続けるため）。
+fn sync_composer_max_rows(
+    shell: &mut VpShell,
+    lane: &str,
+    session_key: u32,
+    chat_input: &Entity<CreoTextarea>,
+    window: &Window,
+    cx: &mut Context<VpShell>,
+) {
+    use super::composer_input::{
+        COMPOSER_DECK_CHROME_BUDGET_PX, COMPOSER_LINE_HEIGHT_PX, apply_composer_rows,
+        compute_composer_max_rows,
+    };
+    let rows = compute_composer_max_rows(
+        f32::from(window.viewport_size().height),
+        COMPOSER_LINE_HEIGHT_PX,
+        COMPOSER_DECK_CHROME_BUDGET_PX,
+    );
+    let next = (chat_input.entity_id(), rows);
+    let key = (lane.to_string(), session_key);
+    if shell.chat_ui.composer_max_rows.get(&key) != Some(&next) {
+        apply_composer_rows(chat_input, rows, cx);
+        shell.chat_ui.composer_max_rows.insert(key, next);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6448,14 +6453,32 @@ mod tests {
                     agent: "codex".to_string(),
                 },
             );
+            st.composer_max_rows.insert(
+                ("lane-a".to_string(), key),
+                (gpui::EntityId::from(u64::from(key)), 8),
+            );
         }
         st.slash_dismiss("lane-b", 2, "co");
+        st.composer_max_rows
+            .insert(("lane-b".to_string(), 2), (gpui::EntityId::from(99u64), 8));
         st.retain_sessions("lane-a", &[1]);
         assert!(st.slash_panes.contains_key(&("lane-a".to_string(), 1)));
         assert!(!st.slash_panes.contains_key(&("lane-a".to_string(), 2)));
         assert!(st.slash_panes.contains_key(&("lane-b".to_string(), 2)));
         assert!(st.slash_fallback.contains_key(&("lane-a".to_string(), 1)));
         assert!(!st.slash_fallback.contains_key(&("lane-a".to_string(), 2)));
+        assert!(
+            st.composer_max_rows
+                .contains_key(&("lane-a".to_string(), 1))
+        );
+        assert!(
+            !st.composer_max_rows
+                .contains_key(&("lane-a".to_string(), 2))
+        );
+        assert!(
+            st.composer_max_rows
+                .contains_key(&("lane-b".to_string(), 2))
+        );
     }
 
     #[test]

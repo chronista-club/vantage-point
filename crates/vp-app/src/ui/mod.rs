@@ -1323,7 +1323,8 @@ impl VpShell {
                 cx,
             )
             .with_submit_mode(TextareaSubmitMode::EnterSubmits)
-            .with_rows(2, Some(6))
+            // 1 行から始める。上限（window 高さの約 50%）は描画時に `sync_composer_max_rows` が掛け直す
+            .with_rows(1, Some(crate::chat::composer_input::COMPOSER_MIN_MAX_ROWS))
             .on_submit(move |text, window, cx| {
                 let prompt = text.to_string();
                 let weak = weak.clone();
