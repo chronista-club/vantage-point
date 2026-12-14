@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
     CreoIconSize, CreoInput, CreoListGap, CreoPill, CreoPillSize, CreoPillVariant, CreoScrollList,
-    CreoSurface, CreoTextarea, CreoTheme, SurfaceElevation, SurfacePadding, logical_px,
+    CreoTextarea, CreoTheme, SurfacePadding, logical_px,
     primitives::textarea::{
         Down as TextareaDown, EnterAction as TextareaEnterAction, Paste as TextareaPaste,
         Up as TextareaUp,
@@ -60,11 +60,15 @@ pub const CHAT_AUTOSCROLL_THRESHOLD_PX: f32 = 48.0;
 
 const CHAT_SCROLL_EPSILON_PX: f32 = 0.5;
 
-/// タイムラインの左右余白。
-const CHAT_TIMELINE_PAD_X_PX: f32 = tokens::SPACING_M;
-/// タイムライン上端の余白。
-const CHAT_TIMELINE_PAD_TOP_PX: f32 = tokens::SPACING_M;
-/// タイムライン最下端の余白。Composer 上縁の区切り線との隙間を詰めるため上端より小さい。
+/// Chat 面の左右インセット（フラット・ストリーム）。タイムラインの各要素・Status Header・Notices・
+/// Plan・Dock・Engine Strip・Composer のテキスト開始位置をこの 1 本の縦ラインに揃える。
+/// `tokens::SPACING_M` は 18px なので使えず、実値 12px を持つ（`SPACING_S` は 8px）。
+pub(super) const CHAT_CONTENT_PAD_X_PX: f32 = 12.0;
+/// 左端アクセント線（User 帯・HITL の図・作業の縦ガイド）の太さ。
+const CHAT_ACCENT_W_PX: f32 = 2.0;
+/// タイムライン上端の余白。外側ガターを撤去したので 0（各要素が自分の縦 padding を持つ）。
+const CHAT_TIMELINE_PAD_TOP_PX: f32 = 0.0;
+/// タイムライン最下端の余白。Composer 上縁の区切り線との隙間だけ残す。
 const CHAT_TIMELINE_PAD_BOTTOM_PX: f32 = 6.0;
 
 /// Sanitize and clamp GPUI `ScrollHandle` vertical metrics to valid prepaint bounds:
@@ -1000,13 +1004,7 @@ pub(crate) fn render_chat_view(
         Vec::new()
     } else {
         vec![
-            bounded_block(div())
-                .px(logical_px(CHAT_TIMELINE_PAD_X_PX))
-                .pt(logical_px(CHAT_TIMELINE_PAD_TOP_PX))
-                .pb(logical_px(CHAT_TIMELINE_PAD_BOTTOM_PX))
-                .flex()
-                .flex_col()
-                .gap(logical_px(tokens::SPACING_S))
+            timeline_inner()
                 .children(timeline_elements)
                 .into_any_element(),
         ]
@@ -1125,7 +1123,7 @@ fn render_jump_to_bottom_bar(
     div()
         .w_full()
         .flex_shrink_0()
-        .px(logical_px(tokens::SPACING_M))
+        .px(logical_px(CHAT_CONTENT_PAD_X_PX))
         .py(logical_px(tokens::SPACING_XS))
         .border_t_1()
         .border_color(to_rgba(theme.surface_border_subtle))
@@ -1267,7 +1265,7 @@ fn render_status_header(
 
     let mut wrapper = div()
         .w_full()
-        .px(logical_px(tokens::SPACING_M))
+        .px(logical_px(CHAT_CONTENT_PAD_X_PX))
         .py(logical_px(tokens::SPACING_XS))
         .border_b_1()
         .border_color(to_rgba(theme.surface_border_subtle))
@@ -1312,7 +1310,7 @@ fn render_status_header(
 // 1 行で切る契約のヘッダ（status / Thinking / Tool / ActivityGroup）は対象外で、
 // 従来どおり `.whitespace_nowrap().truncate()` を使う。
 
-/// 親の幅に収め、横のはみ出しを切るブロック（カード面・列）。`CreoSurface::map_div` にも渡せる。
+/// 親の幅に収め、横のはみ出しを切るブロック（カード面・列）。（`CreoSurface` を使う面にも渡せる）。
 /// overflow 指定は x だけ（layout 上 y は Visible のまま。描画マスクは要素の範囲で掛かる）。
 /// `overflow_hidden()`（x/y 両方）にすると、flex item の自動最小高さが 0 になり、
 /// 高さが確定した `CreoScrollList` や root 列の中で縦に潰れてスクロールできなくなる。
@@ -1321,8 +1319,9 @@ fn bounded_block(d: gpui::Div) -> gpui::Div {
 }
 
 /// 横並びの行。子が縮めるよう幅を拘束し、長文が折り返して高さが揃わない時は上揃えにする。
+/// `flex_col()` 済みの面（`flat_figure` / `flat_quiet_band` 等）に重ねても横並びになるよう `flex_row()` を明示する。
 fn wrap_row(d: gpui::Div) -> gpui::Div {
-    d.w_full().min_w_0().flex().items_start()
+    d.w_full().min_w_0().flex().flex_row().items_start()
 }
 
 /// 行の中の長文。残り幅を取り、中身より狭くなれる（＝折り返す）。
@@ -1342,6 +1341,153 @@ fn header_pill_slot(d: gpui::Div) -> gpui::Div {
         .max_w(gpui::relative(0.4))
         .min_w_0()
         .overflow_x_hidden()
+}
+
+// ── フラット・ストリーム（Q5 案 A）──
+// タイムライン・各 Dock の角丸 `CreoSurface` カードを撤去し、役割を「図と地」で表す。
+//   地 = Assistant 本文・作業の節・回答済みの帯 … 枠なしで流れる
+//   図 = User 帯・未回答 HITL・Error … 左右エッジまで届く面 + 左端 2px のアクセント線
+// 左端アクセント線を持つ面は、線の幅ぶん左 padding を詰めて、テキスト開始を常に 12px に揃える。
+// 全て `min_w_0` + `overflow_x_hidden`（幅 100% の面は `bounded_block`、左マージン付きの展開部は幅 auto）
+// の上に載せ、横溢れ防止契約（x のみ overflow hidden）を保つ。
+
+/// 左アクセント線ありの面の左 padding（線を含めてテキストが 12px に乗る）。
+const CHAT_ACCENT_PAD_L_PX: f32 = CHAT_CONTENT_PAD_X_PX - CHAT_ACCENT_W_PX;
+
+/// タイムライン内側ラッパー。外側ガター（左右 px）とカード間 gap を持たず、
+/// 各要素の背景帯・アクセント線が左右エッジまで届く。上下は余白定数だけ。
+fn timeline_inner() -> gpui::Div {
+    bounded_block(div())
+        .pt(logical_px(CHAT_TIMELINE_PAD_TOP_PX))
+        .pb(logical_px(CHAT_TIMELINE_PAD_BOTTOM_PX))
+        .flex()
+        .flex_col()
+}
+
+/// 地: Assistant 本文（幹）。`surface_bg_base` にそのまま流し、枠・角丸なし。
+fn flat_trunk(theme: &CreoTheme) -> gpui::Div {
+    bounded_block(div())
+        .px(logical_px(CHAT_CONTENT_PAD_X_PX))
+        .py(logical_px(tokens::SPACING_S))
+        .bg(to_rgba(theme.surface_bg_base))
+        .text_color(to_rgba(theme.text_primary))
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS))
+}
+
+/// 図: User 発言。エッジ到達の薄い帯 + 左端 2px の `brand_primary`。
+fn flat_user_band(theme: &CreoTheme) -> gpui::Div {
+    bounded_block(div())
+        .pl(logical_px(CHAT_ACCENT_PAD_L_PX))
+        .pr(logical_px(CHAT_CONTENT_PAD_X_PX))
+        .py(logical_px(tokens::SPACING_S))
+        .bg(to_rgba(theme.surface_bg_subtle))
+        .text_color(to_rgba(theme.text_primary))
+        .border_l(logical_px(CHAT_ACCENT_W_PX))
+        .border_color(to_rgba(theme.brand_primary))
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS))
+}
+
+/// 地: 作業の節（ActivityGroup / Thinking / Tool）の 1 行ヘッダ。枠なし、ホバー時だけうっすら面。
+/// 呼び出し側が `.id(..)` を付けるので、そこで `.hover(..)` も足す（`flat_hover` を使う）。
+fn flat_work_header() -> gpui::Div {
+    bounded_block(div())
+        .px(logical_px(CHAT_CONTENT_PAD_X_PX))
+        .py(logical_px(4.0))
+}
+
+/// 作業ヘッダのホバー面。`.id` 付き要素にだけ掛けられる。
+fn flat_hover(theme: &CreoTheme) -> impl Fn(gpui::StyleRefinement) -> gpui::StyleRefinement {
+    let bg = to_rgba(theme.surface_bg_subtle);
+    move |s| s.bg(bg)
+}
+
+/// 作業の節（ActivityGroup）の展開コンテナ。箱の中の箱にせず、左の縦ガイド線 1 本 + インデントだけ。
+/// `ml(12px)` を持つため `w_full()`（100%）は付けず、親 `flex_col` の `stretch` で残り幅に収める。
+/// 子の `flat_work_header` / `flat_work_detail` が自前で右 `12px` padding を持つため、ここでは `pr` を足さない。
+fn flat_work_group(theme: &CreoTheme) -> gpui::Div {
+    div()
+        .min_w_0()
+        .overflow_x_hidden()
+        .ml(logical_px(CHAT_CONTENT_PAD_X_PX))
+        .pl(logical_px(tokens::SPACING_S))
+        .border_l(logical_px(CHAT_ACCENT_W_PX))
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS))
+}
+
+/// 作業の節（Thinking / Tool）の展開本文。縦ガイド線 + 右端 `12px` インセット。
+fn flat_work_detail(theme: &CreoTheme) -> gpui::Div {
+    flat_work_group(theme).pr(logical_px(CHAT_CONTENT_PAD_X_PX))
+}
+
+/// 左端アクセント線。GPUI の枠色は 1 要素 1 色なので、hairline と色を分けたい「図」では
+/// 親（`relative`）の左端に絶対配置する細いバーとして持つ。
+fn accent_bar(accent: creo_ui::tokens::Rgb) -> gpui::Div {
+    div()
+        .absolute()
+        .left_0()
+        .top_0()
+        .bottom_0()
+        .w(logical_px(CHAT_ACCENT_W_PX))
+        .bg(to_rgba(accent))
+}
+
+/// 図: 未回答 HITL / Error / 送信失敗。エッジ到達の面 + 左端 2px のセマンティック線（`accent_bar`）
+/// + 上下の 1px hairline。
+fn flat_figure(theme: &CreoTheme, accent: creo_ui::tokens::Rgb) -> gpui::Div {
+    bounded_block(div())
+        .relative()
+        .px(logical_px(CHAT_CONTENT_PAD_X_PX))
+        .py(logical_px(tokens::SPACING_S))
+        .bg(to_rgba(theme.surface_bg_emphasis))
+        .text_color(to_rgba(theme.text_primary))
+        .border_t(logical_px(1.0))
+        .border_b(logical_px(1.0))
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(accent_bar(accent))
+}
+
+/// Dock（Codex queue / Pending follow-up）の中身。枠・角丸なしで、12px インセットと縦 padding は
+/// 外側の dock wrapper（`codex_dock_band` / `render_pending_followup_dock`）が持つ。
+fn flat_dock() -> gpui::Div {
+    bounded_block(div()).flex().flex_col().gap(logical_px(4.0))
+}
+
+/// Codex dock 外側コンテナ。未紐付けの対話要求（`flat_figure`）が左右エッジまで届くよう、
+/// 外側には左右ガターを持たせない。
+fn codex_dock_outer() -> gpui::Div {
+    bounded_block(div()).flex().flex_col()
+}
+
+/// Codex dock の地側バンド（入力エラー・送信キュー）。`12px` インセットと上境界線を持つ。
+fn codex_dock_band(theme: &CreoTheme) -> gpui::Div {
+    bounded_block(div())
+        .px(logical_px(CHAT_CONTENT_PAD_X_PX))
+        .py(logical_px(tokens::SPACING_XS))
+        .border_t_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS))
+}
+
+/// 地: 回答済み Question / Permission / Plan の静かな 1 行帯。
+fn flat_quiet_band() -> gpui::Div {
+    bounded_block(div())
+        .px(logical_px(CHAT_CONTENT_PAD_X_PX))
+        .py(logical_px(4.0))
+        .flex()
+        .flex_col()
+        .gap(logical_px(4.0))
 }
 
 /// 折り返しバナーの色調。
@@ -1451,7 +1597,7 @@ fn render_notices(
     }
     let theme = cx.creo_theme();
     let mut stack = bounded_block(div())
-        .px(logical_px(tokens::SPACING_M))
+        .px(logical_px(CHAT_CONTENT_PAD_X_PX))
         .py(logical_px(tokens::SPACING_XS))
         .flex()
         .flex_col()
@@ -1512,7 +1658,7 @@ fn render_plan_widget(
     let expanded = !shell.chat_ui.plan_collapsed.contains(&plan_key);
 
     let mut card = bounded_block(div())
-        .px(logical_px(tokens::SPACING_M))
+        .px(logical_px(CHAT_CONTENT_PAD_X_PX))
         .py(logical_px(tokens::SPACING_XS))
         .bg(to_rgba(theme.surface_bg_subtle))
         .border_b_1()
@@ -1660,12 +1806,10 @@ fn render_timeline_items(
                     CreoPillVariant::Success
                 };
 
-                let mut header = div()
+                let mut header = flat_work_header()
                     .id(SharedString::from(format!("act-grp-{group_id}")))
                     .cursor_pointer()
-                    .w_full()
-                    .min_w_0()
-                    .overflow_hidden()
+                    .hover(flat_hover(&theme))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1730,25 +1874,10 @@ fn render_timeline_items(
                     );
                 }
 
-                let mut card = CreoSurface::new()
-                    .elevation(SurfaceElevation::Subtle)
-                    .padding(SurfacePadding::S)
-                    .map_div(|d| {
-                        bounded_block(d)
-                            .flex()
-                            .flex_col()
-                            .gap(logical_px(tokens::SPACING_XS))
-                    })
-                    .child(header);
+                let mut card = bounded_block(div()).flex().flex_col().child(header);
 
                 if expanded {
-                    let mut nested = bounded_block(div())
-                        .pl(logical_px(tokens::SPACING_S))
-                        .border_l_2()
-                        .border_color(to_rgba(theme.surface_border))
-                        .flex()
-                        .flex_col()
-                        .gap(logical_px(tokens::SPACING_XS));
+                    let mut nested = flat_work_group(&theme);
                     for idx in indices {
                         nested = nested.child(render_single_item(
                             shell,
@@ -1786,7 +1915,8 @@ fn render_timeline_items(
                 .flex()
                 .items_center()
                 .gap(logical_px(tokens::SPACING_XS))
-                .px(logical_px(tokens::SPACING_XS))
+                .px(logical_px(CHAT_CONTENT_PAD_X_PX))
+                .py(logical_px(4.0))
                 .child(
                     CreoIcon::new(CreoIconName::Sparkles)
                         .size(CreoIconSize::S)
@@ -1812,14 +1942,9 @@ fn render_timeline_items(
             .clone()
             .unwrap_or_else(|| "送信に失敗しました".to_string());
         elements.push(
-            CreoSurface::new()
-                .elevation(SurfaceElevation::Emphasis)
-                .padding(SurfacePadding::S)
-                .map_div(|d| {
-                    bounded_block(wrap_row(d))
-                        .justify_between()
-                        .gap(logical_px(tokens::SPACING_S))
-                })
+            wrap_row(flat_figure(&theme, theme.semantic_error))
+                .justify_between()
+                .gap(logical_px(tokens::SPACING_S))
                 .child(wrapping_banner(BannerTone::Error, err_text, &theme).flex_1())
                 .child(
                     fixed_slot(div()).child(
@@ -1897,17 +2022,7 @@ fn render_single_item(
                         .size(CreoPillSize::S),
                 );
             }
-            CreoSurface::new()
-                .elevation(SurfaceElevation::Emphasis)
-                .padding(SurfacePadding::S)
-                .map_div(|d| {
-                    bounded_block(d)
-                        .border_l_2()
-                        .border_color(to_rgba(theme.brand_primary))
-                        .flex()
-                        .flex_col()
-                        .gap(logical_px(tokens::SPACING_XS))
-                })
+            flat_user_band(&theme)
                 .child(header)
                 .child(body)
                 .into_any_element()
@@ -1957,17 +2072,7 @@ fn render_single_item(
                     &theme,
                 ));
 
-            let mut card = CreoSurface::new()
-                .elevation(SurfaceElevation::Card)
-                .padding(SurfacePadding::S)
-                .map_div(|d| {
-                    bounded_block(d)
-                        .flex()
-                        .flex_col()
-                        .gap(logical_px(tokens::SPACING_XS))
-                })
-                .child(header)
-                .child(md);
+            let mut card = flat_trunk(&theme).child(header).child(md);
 
             if !codex_questions.is_empty() {
                 let mut q_box = bounded_block(div())
@@ -2003,60 +2108,49 @@ fn render_single_item(
             let think_key = (lane.to_string(), session_key, item_id);
             let expanded = shell.chat_ui.expanded_thinking.contains(&think_key);
             let preview = format_one_liner(text, activity_max);
-            let mut box_el = CreoSurface::new()
-                .elevation(SurfaceElevation::Subtle)
-                .padding(SurfacePadding::Xs)
-                .map_div(|d| {
-                    bounded_block(d)
-                        .flex()
-                        .flex_col()
-                        .gap(logical_px(tokens::SPACING_XS))
-                })
-                .child(
-                    div()
-                        .id(SharedString::from(format!("think-hdr-{item_id}")))
-                        .cursor_pointer()
-                        .w_full()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .flex()
-                        .items_center()
-                        .gap(logical_px(tokens::SPACING_XS))
-                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                            if !shell.chat_ui.expanded_thinking.remove(&think_key) {
-                                shell.chat_ui.expanded_thinking.insert(think_key.clone());
-                            }
-                            cx.notify();
-                        }))
-                        .child(
-                            div().flex_shrink_0().child(
-                                CreoIcon::new(if expanded {
-                                    CreoIconName::ChevronDown
-                                } else {
-                                    CreoIconName::ChevronRight
-                                })
-                                .size(CreoIconSize::Xs)
-                                .rgb(theme.text_tertiary),
-                            ),
-                        )
-                        .child(
-                            div().flex_shrink_0().whitespace_nowrap().child(
-                                CreoPill::new("Thinking")
-                                    .variant(CreoPillVariant::Neutral)
-                                    .size(CreoPillSize::S),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .whitespace_nowrap()
-                                .truncate()
-                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                                .text_color(to_rgba(theme.text_tertiary))
-                                .child(SharedString::from(preview)),
+            let mut box_el = bounded_block(div()).flex().flex_col().child(
+                flat_work_header()
+                    .id(SharedString::from(format!("think-hdr-{item_id}")))
+                    .cursor_pointer()
+                    .hover(flat_hover(&theme))
+                    .flex()
+                    .items_center()
+                    .gap(logical_px(tokens::SPACING_XS))
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        if !shell.chat_ui.expanded_thinking.remove(&think_key) {
+                            shell.chat_ui.expanded_thinking.insert(think_key.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div().flex_shrink_0().child(
+                            CreoIcon::new(if expanded {
+                                CreoIconName::ChevronDown
+                            } else {
+                                CreoIconName::ChevronRight
+                            })
+                            .size(CreoIconSize::Xs)
+                            .rgb(theme.text_tertiary),
                         ),
-                );
+                    )
+                    .child(
+                        div().flex_shrink_0().whitespace_nowrap().child(
+                            CreoPill::new("Thinking")
+                                .variant(CreoPillVariant::Neutral)
+                                .size(CreoPillSize::S),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                            .text_color(to_rgba(theme.text_tertiary))
+                            .child(SharedString::from(preview)),
+                    ),
+            );
 
             if expanded {
                 let key = format!("think:{lane}:{session_key}:{item_id}");
@@ -2069,11 +2163,7 @@ fn render_single_item(
                     Some(to_hsla(theme.text_secondary)),
                     cx,
                 );
-                box_el = box_el.child(
-                    bounded_block(div())
-                        .pl(logical_px(tokens::SPACING_M))
-                        .child(entity),
-                );
+                box_el = box_el.child(flat_work_detail(&theme).child(entity));
             }
             box_el.into_any_element()
         }
@@ -2105,12 +2195,10 @@ fn render_single_item(
                 ("✓", CreoPillVariant::Success)
             };
 
-            let mut header = div()
+            let mut header = flat_work_header()
                 .id(SharedString::from(format!("tool-hdr-{item_id}")))
                 .cursor_pointer()
-                .w_full()
-                .min_w_0()
-                .overflow_hidden()
+                .hover(flat_hover(&theme))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -2184,23 +2272,10 @@ fn render_single_item(
                 }
             }
 
-            let mut card = CreoSurface::new()
-                .elevation(SurfaceElevation::Subtle)
-                .padding(SurfacePadding::Xs)
-                .map_div(|d| {
-                    bounded_block(d)
-                        .flex()
-                        .flex_col()
-                        .gap(logical_px(tokens::SPACING_XS))
-                })
-                .child(header);
+            let mut card = bounded_block(div()).flex().flex_col().child(header);
 
             if expanded {
-                let mut detail = bounded_block(div())
-                    .pl(logical_px(tokens::SPACING_M))
-                    .flex()
-                    .flex_col()
-                    .gap(logical_px(tokens::SPACING_XS));
+                let mut detail = flat_work_detail(&theme);
 
                 if !input.is_null() {
                     let raw =
@@ -2341,17 +2416,7 @@ fn render_single_item(
                 Some(to_hsla(theme.semantic_error)),
                 cx,
             );
-            CreoSurface::new()
-                .elevation(SurfaceElevation::Emphasis)
-                .padding(SurfacePadding::S)
-                .map_div(|d| {
-                    bounded_block(d)
-                        .border_l_2()
-                        .border_color(to_rgba(theme.semantic_error))
-                        .flex()
-                        .flex_col()
-                        .gap(logical_px(tokens::SPACING_XS))
-                })
+            flat_figure(&theme, theme.semantic_error)
                 .child(
                     CreoPill::new("Engine Error")
                         .variant(CreoPillVariant::Error)
@@ -2379,10 +2444,7 @@ fn render_question_prompt_card(
     let theme = cx.creo_theme();
 
     if answered {
-        let mut summary = CreoSurface::new()
-            .elevation(SurfaceElevation::Subtle)
-            .padding(SurfacePadding::S)
-            .map_div(|d| bounded_block(d).flex().flex_col().gap(logical_px(4.0)));
+        let mut summary = flat_quiet_band();
         if expired || decision == Some(PromptDecision::Deny) {
             summary = summary.child(
                 CreoPill::new(if expired {
@@ -2573,17 +2635,7 @@ fn render_question_prompt_card(
     let lane_cancel = lane.to_string();
     let req_cancel = request_id.to_string();
 
-    let mut card = CreoSurface::new()
-        .elevation(SurfaceElevation::Card)
-        .padding(SurfacePadding::M)
-        .map_div(|d| {
-            bounded_block(d)
-                .border_l_2()
-                .border_color(to_rgba(theme.brand_primary))
-                .flex()
-                .flex_col()
-                .gap(logical_px(tokens::SPACING_S))
-        });
+    let mut card = flat_figure(&theme, theme.brand_primary).gap(logical_px(tokens::SPACING_S));
 
     for qb in question_blocks {
         card = card.child(qb);
@@ -2657,10 +2709,8 @@ fn render_permission_card(
                 _ => "✓ 許可",
             }
         };
-        return CreoSurface::new()
-            .elevation(SurfaceElevation::Subtle)
-            .padding(SurfacePadding::S)
-            .map_div(|d| bounded_block(wrap_row(d)).gap(logical_px(tokens::SPACING_XS)))
+        return wrap_row(flat_quiet_band())
+            .gap(logical_px(tokens::SPACING_XS))
             .child(
                 header_pill_slot(div()).child(
                     CreoPill::new(SharedString::from(title.to_string()))
@@ -2761,37 +2811,26 @@ fn render_permission_card(
         })),
     );
 
-    let mut card = CreoSurface::new()
-        .elevation(SurfaceElevation::Card)
-        .padding(SurfacePadding::M)
-        .map_div(|d| {
-            bounded_block(d)
-                .border_l_2()
-                .border_color(to_rgba(theme.semantic_warning))
-                .flex()
-                .flex_col()
-                .gap(logical_px(tokens::SPACING_XS))
-        })
-        .child(
-            wrap_row(div())
-                .gap(logical_px(tokens::SPACING_XS))
-                .child(
-                    fixed_slot(div()).child(
-                        CreoPill::new("Tool 承認")
-                            .variant(CreoPillVariant::Warning)
-                            .size(CreoPillSize::S),
-                    ),
-                )
-                .child(
-                    wrap_text_slot(div())
-                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(to_rgba(theme.text_primary))
-                        .child(SharedString::from(format!(
-                            "{title} の実行を許可しますか？"
-                        ))),
+    let mut card = flat_figure(&theme, theme.semantic_warning).child(
+        wrap_row(div())
+            .gap(logical_px(tokens::SPACING_XS))
+            .child(
+                fixed_slot(div()).child(
+                    CreoPill::new("Tool 承認")
+                        .variant(CreoPillVariant::Warning)
+                        .size(CreoPillSize::S),
                 ),
-        );
+            )
+            .child(
+                wrap_text_slot(div())
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(to_rgba(theme.text_primary))
+                    .child(SharedString::from(format!(
+                        "{title} の実行を許可しますか？"
+                    ))),
+            ),
+    );
 
     if let Some(desc) = perm.description.as_deref().filter(|s| !s.is_empty()) {
         card = card.child(
@@ -2826,10 +2865,8 @@ fn render_plan_approval_card(
         } else {
             "✓ 承認"
         };
-        return CreoSurface::new()
-            .elevation(SurfaceElevation::Subtle)
-            .padding(SurfacePadding::S)
-            .map_div(|d| bounded_block(wrap_row(d)).gap(logical_px(tokens::SPACING_XS)))
+        return wrap_row(flat_quiet_band())
+            .gap(logical_px(tokens::SPACING_XS))
             .child(
                 fixed_slot(div()).child(
                     CreoPill::new("Plan")
@@ -2877,17 +2914,8 @@ fn render_plan_approval_card(
     let lane_deny = lane.to_string();
     let req_deny = request_id.to_string();
 
-    CreoSurface::new()
-        .elevation(SurfaceElevation::Card)
-        .padding(SurfacePadding::M)
-        .map_div(|d| {
-            bounded_block(d)
-                .border_l_2()
-                .border_color(to_rgba(theme.brand_primary))
-                .flex()
-                .flex_col()
-                .gap(logical_px(tokens::SPACING_S))
-        })
+    flat_figure(&theme, theme.brand_primary)
+        .gap(logical_px(tokens::SPACING_S))
         .child(
             CreoPill::new("Plan 承認")
                 .variant(CreoPillVariant::Brand)
@@ -2965,7 +2993,7 @@ fn render_subagent_dock(
             .cursor_pointer()
             .w_full()
             .flex_shrink_0()
-            .px(logical_px(tokens::SPACING_M))
+            .px(logical_px(CHAT_CONTENT_PAD_X_PX))
             .py(logical_px(4.0))
             .bg(to_rgba(theme.surface_bg_subtle))
             .border_t_1()
@@ -3030,14 +3058,7 @@ fn render_codex_dock(
     }
 
     let theme = cx.creo_theme();
-    let mut col = bounded_block(div())
-        .px(logical_px(tokens::SPACING_M))
-        .py(logical_px(tokens::SPACING_XS))
-        .border_t_1()
-        .border_color(to_rgba(theme.surface_border_subtle))
-        .flex()
-        .flex_col()
-        .gap(logical_px(tokens::SPACING_XS));
+    let mut col = codex_dock_outer();
 
     for req in &unmatched_requests {
         col = col.child(render_codex_interaction_card(
@@ -3050,38 +3071,47 @@ fn render_codex_dock(
         ));
     }
 
-    if let Some(err) = chat.codex_input_error.as_deref() {
-        let mut err_row = bounded_block(wrap_row(div()))
-            .justify_between()
-            .gap(logical_px(tokens::SPACING_S))
-            .child(wrapping_banner(BannerTone::Error, err.to_string(), &theme).flex_1());
-        if chat.failed_codex_input.is_some() {
-            let lane_rec = lane.to_string();
-            err_row = err_row.child(
-                fixed_slot(div()).child(
-                    CreoButton::new("cx-recover-input", "入力欄に戻す")
-                        .variant(CreoButtonVariant::Secondary)
-                        .size(CreoButtonSize::S)
-                        .on_click(cx.listener(move |shell, _ev, window, cx| {
-                            shell.recover_failed_codex_input(&lane_rec, session_key, window, cx);
-                        })),
-                ),
-            );
+    if chat.codex_input_error.is_some() || has_queue {
+        let mut band = codex_dock_band(&theme);
+        if let Some(err) = chat.codex_input_error.as_deref() {
+            let mut err_row = bounded_block(wrap_row(div()))
+                .justify_between()
+                .gap(logical_px(tokens::SPACING_S))
+                .child(wrapping_banner(BannerTone::Error, err.to_string(), &theme).flex_1());
+            if chat.failed_codex_input.is_some() {
+                let lane_rec = lane.to_string();
+                err_row = err_row.child(
+                    fixed_slot(div()).child(
+                        CreoButton::new("cx-recover-input", "入力欄に戻す")
+                            .variant(CreoButtonVariant::Secondary)
+                            .size(CreoButtonSize::S)
+                            .on_click(cx.listener(move |shell, _ev, window, cx| {
+                                shell.recover_failed_codex_input(
+                                    &lane_rec,
+                                    session_key,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
+                );
+            }
+            band = band.child(err_row);
         }
-        col = col.child(err_row);
-    }
 
-    if let Some(queue) = chat.codex_queue.as_ref()
-        && (!queue.items.is_empty() || queue.error.is_some())
-    {
-        col = col.child(render_codex_queue_bar(
-            shell,
-            lane,
-            session_key,
-            chat,
-            queue,
-            cx,
-        ));
+        if let Some(queue) = chat.codex_queue.as_ref()
+            && (!queue.items.is_empty() || queue.error.is_some())
+        {
+            band = band.child(render_codex_queue_bar(
+                shell,
+                lane,
+                session_key,
+                chat,
+                queue,
+                cx,
+            ));
+        }
+        col = col.child(band);
     }
 
     Some(col.into_any_element())
@@ -3100,39 +3130,28 @@ fn render_codex_interaction_card(
     let error = chat.codex_interactions.errors.get(&req.request_id).cloned();
     let drafts = chat.codex_interactions.draft_for(&req.request_id);
 
-    let mut card = CreoSurface::new()
-        .elevation(SurfaceElevation::Card)
-        .padding(SurfacePadding::M)
-        .map_div(|d| {
-            bounded_block(d)
-                .border_l_2()
-                .border_color(to_rgba(theme.semantic_warning))
-                .flex()
-                .flex_col()
-                .gap(logical_px(tokens::SPACING_XS))
-        })
-        .child(
-            wrap_row(div())
-                .gap(logical_px(tokens::SPACING_XS))
-                .child(
-                    header_pill_slot(div()).child(
-                        CreoPill::new(SharedString::from(if req.kind.is_empty() {
-                            "Codex".to_string()
-                        } else {
-                            req.kind.clone()
-                        }))
-                        .variant(CreoPillVariant::Warning)
-                        .size(CreoPillSize::S),
-                    ),
-                )
-                .child(
-                    wrap_text_slot(div())
-                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(to_rgba(theme.text_primary))
-                        .child(SharedString::from(req.title.clone())),
+    let mut card = flat_figure(&theme, theme.semantic_warning).child(
+        wrap_row(div())
+            .gap(logical_px(tokens::SPACING_XS))
+            .child(
+                header_pill_slot(div()).child(
+                    CreoPill::new(SharedString::from(if req.kind.is_empty() {
+                        "Codex".to_string()
+                    } else {
+                        req.kind.clone()
+                    }))
+                    .variant(CreoPillVariant::Warning)
+                    .size(CreoPillSize::S),
                 ),
-        );
+            )
+            .child(
+                wrap_text_slot(div())
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(to_rgba(theme.text_primary))
+                    .child(SharedString::from(req.title.clone())),
+            ),
+    );
 
     if !req.details.is_empty() {
         let det_key = format!("codex-det:{lane}:{session_key}:{}", req.request_id);
@@ -3622,11 +3641,7 @@ fn render_codex_queue_bar(
         );
     }
 
-    let mut box_el = CreoSurface::new()
-        .elevation(SurfaceElevation::Subtle)
-        .padding(SurfacePadding::S)
-        .map_div(|d| bounded_block(d).flex().flex_col().gap(logical_px(4.0)))
-        .child(heading);
+    let mut box_el = flat_dock().child(heading);
 
     if let Some(err) = queue.error.as_deref() {
         box_el = box_el.child(wrapping_banner(BannerTone::Error, err.to_string(), &theme));
@@ -3884,11 +3899,7 @@ fn render_pending_followup_dock(
         );
     }
 
-    let mut card = CreoSurface::new()
-        .elevation(SurfaceElevation::Subtle)
-        .padding(SurfacePadding::S)
-        .map_div(|d| bounded_block(d).flex().flex_col().gap(logical_px(4.0)))
-        .child(header_row);
+    let mut card = flat_dock().child(header_row);
 
     for (idx, item) in chat.pending_followups.iter().enumerate() {
         let item_id = item.id;
@@ -3984,7 +3995,7 @@ fn render_pending_followup_dock(
 
     Some(
         bounded_block(div())
-            .px(logical_px(tokens::SPACING_M))
+            .px(logical_px(CHAT_CONTENT_PAD_X_PX))
             .py(logical_px(tokens::SPACING_XS))
             .border_t_1()
             .border_color(to_rgba(theme.surface_border_subtle))
@@ -4152,7 +4163,7 @@ fn render_composer(
 
     let mut wrapper = div()
         .w_full()
-        .px(logical_px(tokens::SPACING_M))
+        .px(logical_px(CHAT_CONTENT_PAD_X_PX))
         .py(logical_px(tokens::SPACING_S))
         .flex()
         .flex_col()
@@ -5812,7 +5823,17 @@ mod tests {
         assert!(full_width(s));
         assert!(zero_min_width(s));
         assert_eq!(s.display, Some(gpui::Display::Flex));
+        assert_eq!(s.flex_direction, Some(gpui::FlexDirection::Row));
         assert_eq!(s.align_items, Some(gpui::AlignItems::FlexStart));
+    }
+
+    #[test]
+    fn wrap_row_sets_horizontal_direction_even_over_flex_col_bands() {
+        let theme = creo_ui_gpui::CreoTheme::MINT_DARK;
+        let mut quiet = wrap_row(flat_quiet_band());
+        assert_eq!(quiet.style().flex_direction, Some(gpui::FlexDirection::Row));
+        let mut fig = wrap_row(flat_figure(&theme, theme.semantic_error));
+        assert_eq!(fig.style().flex_direction, Some(gpui::FlexDirection::Row));
     }
 
     #[test]
@@ -5902,16 +5923,205 @@ mod tests {
         );
     }
 
+    // ── フラット・ストリーム: layout 契約（外側ガター 0・12px インセット統一・枠なし） ──
+    fn pad_left(s: &gpui::StyleRefinement) -> Option<gpui::DefiniteLength> {
+        s.padding.left
+    }
+    fn px_len(v: f32) -> Option<gpui::DefiniteLength> {
+        Some(gpui::px(v).into())
+    }
+    fn border_left(s: &gpui::StyleRefinement) -> Option<gpui::AbsoluteLength> {
+        s.border_widths.left
+    }
+    fn no_rounding_or_box_border(s: &gpui::StyleRefinement) -> bool {
+        s.corner_radii.top_left.is_none()
+            && s.corner_radii.top_right.is_none()
+            && s.corner_radii.bottom_left.is_none()
+            && s.corner_radii.bottom_right.is_none()
+            && s.border_widths.right.is_none()
+    }
+
     #[test]
-    fn chat_timeline_bottom_pad_is_tighter_than_top() {
-        // 最下端は Composer の区切り線に近いので、上端より詰める（mako 実機指摘）
-        let bottom = std::hint::black_box(CHAT_TIMELINE_PAD_BOTTOM_PX);
-        let top = std::hint::black_box(CHAT_TIMELINE_PAD_TOP_PX);
-        assert!(bottom < top);
+    fn chat_timeline_has_no_outer_gutter_and_content_inset_is_12px() {
+        // 外側ガターは撤去済み（各要素が自分で 12px を持つ）。縦の 1 本線は 12px に揃える
+        assert_eq!(std::hint::black_box(CHAT_CONTENT_PAD_X_PX), 12.0);
+        assert_eq!(std::hint::black_box(CHAT_TIMELINE_PAD_TOP_PX), 0.0);
+        assert!(std::hint::black_box(CHAT_TIMELINE_PAD_BOTTOM_PX) > 0.0);
+    }
+
+    #[test]
+    fn timeline_inner_has_zero_side_gutter_and_zero_gap_so_items_reach_edges() {
+        let mut d = timeline_inner();
+        let s = d.style();
+        assert!(full_width(s));
+        assert_eq!(s.overflow.y, None);
+        assert_eq!(s.padding.left, None);
+        assert_eq!(s.padding.right, None);
+        assert_eq!(s.gap.height, None);
+        assert_eq!(s.padding.top, px_len(CHAT_TIMELINE_PAD_TOP_PX));
+        assert_eq!(s.padding.bottom, px_len(CHAT_TIMELINE_PAD_BOTTOM_PX));
+    }
+
+    #[test]
+    fn flat_trunk_has_no_card_chrome_and_flows_on_base_surface() {
+        let theme = creo_ui_gpui::CreoTheme::MINT_DARK;
+        let mut d = flat_trunk(&theme);
+        let s = d.style();
+        assert!(full_width(s));
+        assert!(zero_min_width(s));
+        assert_eq!(s.overflow.x, Some(gpui::Overflow::Hidden));
+        assert_eq!(s.overflow.y, None);
+        assert_eq!(pad_left(s), px_len(CHAT_CONTENT_PAD_X_PX));
+        assert_eq!(s.padding.right, px_len(CHAT_CONTENT_PAD_X_PX));
         assert_eq!(
-            std::hint::black_box(CHAT_TIMELINE_PAD_X_PX),
-            tokens::SPACING_M
+            s.background,
+            Some(gpui::Fill::from(to_rgba(theme.surface_bg_base)))
         );
+        assert!(no_rounding_or_box_border(s));
+        assert_eq!(border_left(s), None);
+    }
+
+    #[test]
+    fn flat_user_band_reaches_edges_with_left_accent_and_aligned_text() {
+        let theme = creo_ui_gpui::CreoTheme::MINT_DARK;
+        let mut d = flat_user_band(&theme);
+        let s = d.style();
+        assert!(full_width(s));
+        assert_eq!(s.overflow.y, None);
+        assert_eq!(
+            s.background,
+            Some(gpui::Fill::from(to_rgba(theme.surface_bg_subtle)))
+        );
+        assert_eq!(s.border_color, Some(to_rgba(theme.brand_primary).into()));
+        assert_eq!(border_left(s), Some(gpui::px(CHAT_ACCENT_W_PX).into()));
+        // アクセント線の幅ぶん詰めて、テキスト開始は 12px の縦ラインに乗る
+        assert_eq!(
+            pad_left(s),
+            px_len(CHAT_CONTENT_PAD_X_PX - CHAT_ACCENT_W_PX)
+        );
+        assert!(no_rounding_or_box_border(s));
+    }
+
+    #[test]
+    fn flat_work_header_is_quiet_row_with_12px_inset_and_no_chrome() {
+        let mut d = flat_work_header();
+        let s = d.style();
+        assert!(full_width(s));
+        assert_eq!(s.overflow.y, None);
+        assert_eq!(pad_left(s), px_len(CHAT_CONTENT_PAD_X_PX));
+        assert_eq!(s.padding.right, px_len(CHAT_CONTENT_PAD_X_PX));
+        assert_eq!(s.background, None);
+        assert!(no_rounding_or_box_border(s));
+    }
+
+    #[test]
+    fn flat_work_detail_is_guide_line_plus_indent_not_a_nested_box() {
+        let theme = creo_ui_gpui::CreoTheme::MINT_DARK;
+        let mut grp = flat_work_group(&theme);
+        let gs = grp.style();
+        assert_eq!(gs.size.width, None);
+        assert!(zero_min_width(gs));
+        assert_eq!(gs.overflow.x, Some(gpui::Overflow::Hidden));
+        assert_eq!(gs.overflow.y, None);
+        assert_eq!(gs.margin.left, Some(gpui::px(CHAT_CONTENT_PAD_X_PX).into()));
+        assert_eq!(pad_left(gs), px_len(tokens::SPACING_S));
+        assert_eq!(gs.padding.right, None);
+        assert_eq!(border_left(gs), Some(gpui::px(CHAT_ACCENT_W_PX).into()));
+
+        let mut d = flat_work_detail(&theme);
+        let s = d.style();
+        // ml(12px) と w_full(100%) を同時に持つと右へ 12px 溢れるため、幅は auto（flex_col で残り幅に stretch）
+        assert_eq!(s.size.width, None);
+        assert!(zero_min_width(s));
+        assert_eq!(s.overflow.x, Some(gpui::Overflow::Hidden));
+        assert_eq!(s.overflow.y, None);
+        // 左の縦ガイド線 1 本 + インデント（12px 内側へ、線の右に 8px）、右端も 12px インセット
+        assert_eq!(s.margin.left, Some(gpui::px(CHAT_CONTENT_PAD_X_PX).into()));
+        assert_eq!(pad_left(s), px_len(tokens::SPACING_S));
+        assert_eq!(s.padding.right, px_len(CHAT_CONTENT_PAD_X_PX));
+        assert_eq!(border_left(s), Some(gpui::px(CHAT_ACCENT_W_PX).into()));
+        assert_eq!(
+            s.border_color,
+            Some(to_rgba(theme.surface_border_subtle).into())
+        );
+        assert_eq!(s.background, None);
+        assert!(no_rounding_or_box_border(s));
+    }
+
+    #[test]
+    fn codex_dock_outer_has_no_side_gutter_so_unmatched_figures_reach_edges() {
+        let theme = creo_ui_gpui::CreoTheme::MINT_DARK;
+        let mut d = codex_dock_outer();
+        let s = d.style();
+        assert!(full_width(s));
+        assert_eq!(s.overflow.y, None);
+        assert_eq!(s.padding.left, None);
+        assert_eq!(s.padding.right, None);
+
+        let mut band = codex_dock_band(&theme);
+        let bs = band.style();
+        assert!(full_width(bs));
+        assert_eq!(bs.overflow.y, None);
+        assert_eq!(pad_left(bs), px_len(CHAT_CONTENT_PAD_X_PX));
+        assert_eq!(bs.padding.right, px_len(CHAT_CONTENT_PAD_X_PX));
+    }
+
+    #[test]
+    fn flat_figure_is_edge_reaching_with_hairlines_and_12px_inset() {
+        let theme = creo_ui_gpui::CreoTheme::MINT_DARK;
+        for accent in [
+            theme.brand_primary,
+            theme.semantic_warning,
+            theme.semantic_error,
+        ] {
+            let mut d = flat_figure(&theme, accent);
+            let s = d.style();
+            assert!(full_width(s));
+            assert!(zero_min_width(s));
+            assert_eq!(s.overflow.x, Some(gpui::Overflow::Hidden));
+            assert_eq!(s.overflow.y, None);
+            assert_eq!(
+                s.background,
+                Some(gpui::Fill::from(to_rgba(theme.surface_bg_emphasis)))
+            );
+            assert_eq!(s.border_widths.top, Some(gpui::px(1.).into()));
+            assert_eq!(s.border_widths.bottom, Some(gpui::px(1.).into()));
+            assert_eq!(s.border_widths.left, None);
+            assert_eq!(pad_left(s), px_len(CHAT_CONTENT_PAD_X_PX));
+            assert_eq!(s.padding.right, px_len(CHAT_CONTENT_PAD_X_PX));
+            assert!(no_rounding_or_box_border(s));
+        }
+    }
+
+    #[test]
+    fn accent_bar_is_2px_semantic_line_pinned_to_left_edge() {
+        let theme = creo_ui_gpui::CreoTheme::MINT_DARK;
+        for accent in [
+            theme.brand_primary,
+            theme.semantic_warning,
+            theme.semantic_error,
+        ] {
+            let mut d = accent_bar(accent);
+            let s = d.style();
+            assert_eq!(s.position, Some(gpui::Position::Absolute));
+            assert_eq!(s.size.width, Some(gpui::px(CHAT_ACCENT_W_PX).into()));
+            // 親の左端・上端・下端に貼り付く
+            assert_eq!(s.inset.left, Some(gpui::px(0.).into()));
+            assert_eq!(s.inset.top, Some(gpui::px(0.).into()));
+            assert_eq!(s.inset.bottom, Some(gpui::px(0.).into()));
+            assert_eq!(s.background, Some(gpui::Fill::from(to_rgba(accent))));
+        }
+    }
+
+    #[test]
+    fn flat_quiet_band_is_quiet_band_with_12px_inset() {
+        let mut d = flat_quiet_band();
+        let s = d.style();
+        assert!(full_width(s));
+        assert_eq!(s.overflow.y, None);
+        assert_eq!(pad_left(s), px_len(CHAT_CONTENT_PAD_X_PX));
+        assert_eq!(s.padding.right, px_len(CHAT_CONTENT_PAD_X_PX));
+        assert!(no_rounding_or_box_border(s));
     }
 
     #[test]
