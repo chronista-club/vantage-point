@@ -155,7 +155,7 @@ git -C .vp/lanes/<slug> submodule update --init --recursive   # vendor/agent-cha
 
 - submodule: `vendor/agent-chat` は worktree add だけでは空のまま（`cargo` が path 依存を見つけられず落ちる）。raw-git で作ったら上の `submodule update --init --recursive` を一度流す。`vp lane new` は作成時に自動で流す（失敗は warn で続行、その時は手で）
 
-- PR は `git next --memory <mem_id>` で開く（`review/<slug>` に昇格し、base = **nightly** で `gh pr create`。body 冒頭に memory ID）。手で開くなら base を明示する: `gh pr create --base nightly`（GitHub default が main のため、省略すると main に向いてしまう）
+- PR は `git next --memory <mem_id>` で開く（`review/<slug>` に昇格し、base = **nightly** で `gh pr create`。body 最下部の `---` フッターに `Memory: <mem_id>`）。手で開くなら base を明示する: `gh pr create --base nightly`（GitHub default が main のため、省略すると main に向いてしまう）
 
 ### discovery
 
@@ -189,6 +189,7 @@ spec の頭に `段: A | B | C | 調査` を書く。書き忘れは **B 扱い*
 - Ready の wire（`kind: "ready"` または `"complete"`）には、最新の `vp flow classify --format json` の
   `tier: "A" | "B" | "C"` と `tier_reasons`（出力の `reasons`）を添える。
   C は lead レビュー後に `needs_user` で mako の merge 可否を確認する
+- PR（および GitHub Issue）本文のメタデータ（`Memory` / `Tier`）は本文冒頭ではなく**最下部に `---` 区切りのフッター**として置く（例: `---\nMemory: <mem_id>\nTier: <A|B|C> (vp flow classify: <reasons>)`）
 - TDD、gate（`cargo fmt` / `mise run check` / clippy `-D warnings` / `mise run test` / `mise run claims`）、
   Ready は証拠付き（何を検証し、何を未検証で残したか、実機で見るべき手順）
 - 禁止: daemon 再起動 / `app:swap`、merge、他 lane の worktree を触る、実機の書き込み系（MIDI 設定・Serial 書き込み）
