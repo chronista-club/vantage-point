@@ -611,6 +611,12 @@ impl VpShell {
             .shell_layout()
             .and_then(|layout| layout.rrail_drawer_width)
             .map_or(rrail::RRAIL_DRAWER_WIDTH_PX, |w| w as f32);
+        let mut initial_rrail_ui =
+            rrail::RrailUiState::new_with_width(right_open, initial_rrail_width);
+        // 起動時のアクティブタブに専用幅があれば、表示幅はそれから始める（ベース幅はそのまま）
+        if let Some(w) = ui.settings.rrail_tab_width(initial_rrail_ui.active_tab) {
+            initial_rrail_ui.drawer_width = w;
+        }
 
         // GPUI 版には左サイドバーのドラッグリサイズが無い。旧 WebView 時代の session.json の
         // sidebar_width を読むと既定値が効かなくなるため、常に既定幅で初期化する。
@@ -628,10 +634,20 @@ impl VpShell {
         cx.observe(&editor_host, |shell, host, cx| {
             let mode = host.read(cx).mode();
             let metrics = editor_host::metrics_from_core(host.read(cx).core());
+            // Live Editor の値はベース幅（共通幅）。表示幅と比べるとタブ専用幅で上書きしてしまう。
             if shell.rrail_ui.drawer_resize_drag.is_none()
-                && (metrics.rrail_drawer_width - shell.rrail_ui.drawer_width).abs() >= 0.5
+                && (metrics.rrail_drawer_width - shell.rrail_ui.base_drawer_width).abs() >= 0.5
             {
-                shell.rrail_ui.drawer_width = metrics.rrail_drawer_width;
+                shell.rrail_ui.base_drawer_width = metrics.rrail_drawer_width;
+                // 専用幅の無いタブを表示中で、Transition 中でもないときだけ表示幅も追従させる
+                let follows_base = shell
+                    .ui
+                    .settings
+                    .rrail_tab_width(shell.rrail_ui.active_tab)
+                    .is_none();
+                if follows_base && shell.rrail_ui.width_transition.is_none() {
+                    shell.rrail_ui.drawer_width = metrics.rrail_drawer_width;
+                }
                 shell.persist_rrail_layout();
             }
             if mode == creo_ui_gpui::EditorMode::On {
@@ -762,7 +778,7 @@ impl VpShell {
             pane_area_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             terminal_views: HashMap::new(),
             board_ui,
-            rrail_ui: rrail::RrailUiState::new_with_width(right_open, initial_rrail_width),
+            rrail_ui: initial_rrail_ui,
             editor_host,
             inspector_view,
             gear_shutdown_slot,
@@ -1030,7 +1046,8 @@ impl VpShell {
                 },
                 right_sidebar_open: right_open,
                 right_sidebar_pct: right_pct,
-                rrail_drawer_width: Some(f64::from(self.rrail_ui.drawer_width)),
+                // 保存するのはベース幅（タブ専用幅で共通幅を汚さない）
+                rrail_drawer_width: Some(f64::from(self.rrail_ui.base_drawer_width)),
             },
             &mut self.ui,
             &self.runtime,
@@ -1791,8 +1808,14 @@ impl VpShell {
                 if let Some((lane_addr, rel_path)) =
                     self.resolve_file_link_in_active_lane(preferred_lane, &path)
                 {
+                    let was_open = self.rrail_ui.open;
+                    let changed = self.rrail_ui.active_tab != rrail::RrailTab::Code;
                     self.rrail_ui.open = true;
                     self.rrail_ui.active_tab = rrail::RrailTab::Code;
+                    // ユーザーのリンククリック起点なので、Code タブの幅へ寄せる
+                    if changed || !was_open {
+                        self.apply_rrail_tab_width(was_open, cx);
+                    }
                     self.sync_rrail_subscriptions();
                     self.open_code_file(lane_addr, rel_path, cx);
                 } else {

@@ -116,6 +116,25 @@ impl RrailTab {
         }
     }
 
+    /// `vp-app.toml` の `rrail_tab_widths` の key に使う安定な識別子。
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Prs => "prs",
+            Self::Code => "code",
+            Self::Skills => "skills",
+            Self::Subagents => "subagents",
+            Self::Logs => "logs",
+            Self::Inspector => "inspector",
+        }
+    }
+
+    /// [`Self::slug`] の逆。未知の slug は `None`。
+    #[must_use]
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tab| tab.slug() == slug)
+    }
+
     #[must_use]
     pub const fn from_index(idx: usize) -> Self {
         match idx {
@@ -125,6 +144,90 @@ impl RrailTab {
             3 => Self::Subagents,
             4 => Self::Logs,
             _ => Self::Inspector,
+        }
+    }
+}
+
+/// タブ切替時の幅 Transition の長さ（秒）。
+pub const RRAIL_WIDTH_TRANSITION_SECS: f64 = 0.24;
+/// 幅 Transition の 1 コマ（~60fps）。
+const RRAIL_WIDTH_TRANSITION_FRAME: std::time::Duration = std::time::Duration::from_millis(16);
+/// `vp-rhythm` の Settle（減速）。`gravity_progress(u, -1.0) = 1 - (1 - u)^2.15`。
+const RRAIL_WIDTH_TRANSITION_GRAVITY: f32 = -1.0;
+
+/// タブ切替で R-Peek の幅を滑らかに変える途中の状態。`generation` が古いループを止める。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RrailWidthTransition {
+    pub from_px: f32,
+    pub to_px: f32,
+    pub started_at: f64,
+    pub generation: u64,
+}
+
+impl RrailWidthTransition {
+    /// `now`（`ambient_elapsed_secs` の時刻）での幅と、終わったか。
+    #[must_use]
+    pub fn sample(&self, now: f64) -> (f32, bool) {
+        let elapsed = now - self.started_at;
+        let u = if elapsed.is_finite() {
+            (elapsed / RRAIL_WIDTH_TRANSITION_SECS) as f32
+        } else {
+            1.0
+        };
+        if u >= 1.0 {
+            return (self.to_px, true);
+        }
+        let p = super::ambient_path::gravity_progress(u, RRAIL_WIDTH_TRANSITION_GRAVITY);
+        (self.from_px + (self.to_px - self.from_px) * p, false)
+    }
+}
+
+/// タブ選択で幅をどう変えるか。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RrailWidthChange {
+    /// 即座に `target` へ（RAF なし）。
+    Snap(f32),
+    /// `from` → `to` を Transition で。
+    Animate { from: f32, to: f32 },
+}
+
+/// リサイズハンドルを離したあとの表示幅。
+///
+/// ポインタがほぼ動いていなければ（単クリックで Transition を中断したとき）、
+/// 途中値を 4px グリッドへ戻す。ドラッグで幅を変えていれば、その幅を維持する。
+#[must_use]
+pub fn rrail_width_after_resize_release(start_width: f32, current_width: f32) -> f32 {
+    let moved = start_width.is_finite()
+        && current_width.is_finite()
+        && (current_width - start_width).abs() >= 0.5;
+    if moved {
+        current_width
+    } else {
+        super::editor_host::snap_rrail_drawer_width(current_width)
+    }
+}
+
+/// タブ選択時の幅の変え方を決める純関数。閉じていたドロワーを開く・reduced motion・ドラッグ中・
+/// 差が 0.5px 未満のときは即スナップする。
+#[must_use]
+pub fn plan_rrail_width_change(
+    was_open: bool,
+    reduced_motion: bool,
+    dragging: bool,
+    current: f32,
+    target: f32,
+) -> RrailWidthChange {
+    if !was_open
+        || reduced_motion
+        || dragging
+        || !current.is_finite()
+        || (target - current).abs() < 0.5
+    {
+        RrailWidthChange::Snap(target)
+    } else {
+        RrailWidthChange::Animate {
+            from: current,
+            to: target,
         }
     }
 }
@@ -161,7 +264,15 @@ struct ResolvedSkillsPane {
 pub struct RrailUiState {
     pub open: bool,
     pub active_tab: RrailTab,
+    /// 専用幅を持たないタブが従う共通のベース幅（`session.json` の `rrail_drawer_width` と
+    /// `editor_host` の `FIELD_RRAIL_DRAWER_WIDTH` に同期）。保存するのはこちら。
+    pub base_drawer_width: f32,
+    /// いま表示している幅（Transition 中の補間値、またはアクティブタブの目標幅）。保存しない。
     pub drawer_width: f32,
+    /// タブ切替の幅 Transition（無いときは 0 RAF）。
+    pub width_transition: Option<RrailWidthTransition>,
+    /// Transition ループの世代。新しい Transition / スナップで進め、古いループを止める。
+    pub width_transition_gen: u64,
     pub drawer_resize_drag: Option<RrailResizeDrag>,
     pub log_source: String,
     pub log_watching: bool,
@@ -204,7 +315,10 @@ impl RrailUiState {
         Self {
             open: initial_open,
             active_tab: RrailTab::Prs,
+            base_drawer_width: clamped_width,
             drawer_width: clamped_width,
+            width_transition: None,
+            width_transition_gen: 0,
             drawer_resize_drag: None,
             log_source: "app".to_string(),
             log_watching: false,
@@ -783,7 +897,6 @@ fn render_slim_bar(
         .flex_col()
         .items_center()
         .gap(logical_px(tokens::SPACING_XS))
-        .child(super::board_pane::render_rrail_board_button(shell, cx))
         .child(tab_btn(
             "rrail-tab-prs",
             CreoIconName::GitBranch,
@@ -838,6 +951,52 @@ fn render_slim_bar(
             inspector_lit,
             cx,
         ))
+        .into_any_element()
+}
+
+/// 現タブの幅を固定 / 解除する地側（Ground）トグル。固定中だけ塗りの Pin と濃い文字色にする。
+fn render_tab_width_pin(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
+    let theme = cx.creo_theme();
+    let pinned = shell
+        .ui
+        .settings
+        .rrail_tab_width(shell.rrail_ui.active_tab)
+        .is_some();
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let (icon, color, label) = if pinned {
+        (
+            CreoIconName::PushPinFill,
+            theme.text_primary,
+            "このタブの専用幅を解除（共通の幅に戻す）",
+        )
+    } else {
+        (
+            CreoIconName::PushPin,
+            theme.text_tertiary,
+            "いまの幅をこのタブ専用に固定",
+        )
+    };
+    div()
+        .id("rrail-tab-width-pin")
+        .role(Role::Button)
+        .aria_label(label)
+        .flex_shrink_0()
+        .cursor_pointer()
+        .w(logical_px(20.0))
+        .h(logical_px(20.0))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(cx.listener(|shell, _ev, _win, cx| {
+            shell.toggle_rrail_tab_width_pin(cx);
+        }))
+        .child(
+            CreoIcon::new(icon)
+                .size(CreoIconSize::Xs)
+                .color(to_hsla(color)),
+        )
         .into_any_element()
 }
 
@@ -932,6 +1091,7 @@ fn render_drawer(
         .justify_between()
         .gap(logical_px(tokens::SPACING_XS))
         .child(tab_strip)
+        .child(render_tab_width_pin(shell, cx))
         .child(
             div().flex_shrink_0().child(
                 CreoButton::new("rrail-close-drawer", "✕")
@@ -2182,8 +2342,14 @@ impl VpShell {
         self.rrail_ui.open = !self.rrail_ui.open;
         if !self.rrail_ui.open {
             self.rrail_ui.drawer_resize_drag = None;
-        } else if self.rrail_ui.active_tab == RrailTab::Inspector {
-            self.on_inspector_tab_shown(cx);
+            self.cancel_rrail_width_transition();
+        } else {
+            // 閉じていたドロワーを開くときは、アクティブタブの幅へ即スナップ（RAF なし）
+            let target = self.rrail_target_width(self.rrail_ui.active_tab);
+            self.snap_rrail_drawer_width(target);
+            if self.rrail_ui.active_tab == RrailTab::Inspector {
+                self.on_inspector_tab_shown(cx);
+            }
         }
         self.persist_rrail_layout();
         self.sync_rrail_subscriptions();
@@ -2194,9 +2360,12 @@ impl VpShell {
         if self.rrail_ui.open && self.rrail_ui.active_tab == tab {
             self.rrail_ui.open = false;
             self.rrail_ui.drawer_resize_drag = None;
+            self.cancel_rrail_width_transition();
         } else {
+            let was_open = self.rrail_ui.open;
             self.rrail_ui.open = true;
             self.rrail_ui.active_tab = tab;
+            self.apply_rrail_tab_width(was_open, cx);
             if tab == RrailTab::Inspector {
                 self.on_inspector_tab_shown(cx);
             }
@@ -2207,12 +2376,133 @@ impl VpShell {
     }
 
     pub(crate) fn set_rrail_tab(&mut self, tab: RrailTab, cx: &mut Context<Self>) {
+        let changed = self.rrail_ui.active_tab != tab;
         self.rrail_ui.active_tab = tab;
+        if changed {
+            let was_open = self.rrail_ui.open;
+            self.apply_rrail_tab_width(was_open, cx);
+        }
         if self.rrail_ui.open && tab == RrailTab::Inspector {
             self.on_inspector_tab_shown(cx);
         }
         self.sync_rrail_subscriptions();
         cx.notify();
+    }
+
+    /// タブの目標幅: 専用幅があればそれ、無ければベース幅。
+    pub(crate) fn rrail_target_width(&self, tab: RrailTab) -> f32 {
+        self.ui
+            .settings
+            .rrail_tab_width(tab)
+            .unwrap_or(self.rrail_ui.base_drawer_width)
+    }
+
+    /// 進行中の Transition を止める（世代を進めて古いループも止める）。
+    pub(crate) fn cancel_rrail_width_transition(&mut self) {
+        self.rrail_ui.width_transition = None;
+        self.rrail_ui.width_transition_gen = self.rrail_ui.width_transition_gen.wrapping_add(1);
+    }
+
+    /// 表示幅を即座に `target` へ（RAF なし）。
+    fn snap_rrail_drawer_width(&mut self, target: f32) {
+        self.cancel_rrail_width_transition();
+        self.rrail_ui.drawer_width = target;
+    }
+
+    /// ユーザーのタブ選択を起点に、アクティブタブの目標幅へ寄せる。バックグラウンド更新からは呼ばない。
+    pub(crate) fn apply_rrail_tab_width(&mut self, was_open: bool, cx: &mut Context<Self>) {
+        let target = self.rrail_target_width(self.rrail_ui.active_tab);
+        self.transition_rrail_width_to(target, was_open, cx);
+    }
+
+    fn transition_rrail_width_to(&mut self, target: f32, was_open: bool, cx: &mut Context<Self>) {
+        let plan = plan_rrail_width_change(
+            was_open,
+            cx.creo_reduced_motion(),
+            self.rrail_ui.drawer_resize_drag.is_some(),
+            self.rrail_ui.drawer_width,
+            target,
+        );
+        match plan {
+            RrailWidthChange::Snap(w) => self.snap_rrail_drawer_width(w),
+            RrailWidthChange::Animate { from, to } => {
+                self.start_rrail_width_transition(from, to, cx);
+            }
+        }
+    }
+
+    /// 幅 Transition を始め、終わるまで ~16ms ごとに進めるループを回す。終われば loop を抜けて 0 RAF。
+    fn start_rrail_width_transition(&mut self, from: f32, to: f32, cx: &mut Context<Self>) {
+        self.rrail_ui.width_transition_gen = self.rrail_ui.width_transition_gen.wrapping_add(1);
+        let generation = self.rrail_ui.width_transition_gen;
+        self.rrail_ui.width_transition = Some(RrailWidthTransition {
+            from_px: from,
+            to_px: to,
+            started_at: super::ambient_path::ambient_elapsed_secs(),
+            generation,
+        });
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(RRAIL_WIDTH_TRANSITION_FRAME)
+                    .await;
+                let keep_going = this
+                    .update(cx, |shell, cx| {
+                        shell.step_rrail_width_transition(generation, cx)
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Transition を 1 コマ進める。続けるなら `true`。世代違い・終了済みなら `false`。
+    fn step_rrail_width_transition(&mut self, generation: u64, cx: &mut Context<Self>) -> bool {
+        let Some(tr) = self.rrail_ui.width_transition else {
+            return false;
+        };
+        if tr.generation != generation || self.rrail_ui.width_transition_gen != generation {
+            return false;
+        }
+        let (width, done) = tr.sample(super::ambient_path::ambient_elapsed_secs());
+        self.rrail_ui.drawer_width = width;
+        if done {
+            self.rrail_ui.width_transition = None;
+        }
+        cx.notify();
+        !done
+    }
+
+    /// 現タブの幅を固定 / 解除する（R-Peek ヘッダの Pin トグル）。
+    pub(crate) fn toggle_rrail_tab_width_pin(&mut self, cx: &mut Context<Self>) {
+        let tab = self.rrail_ui.active_tab;
+        if self.ui.settings.rrail_tab_width(tab).is_some() {
+            self.ui.settings.clear_rrail_tab_width(tab);
+            self.save_settings_logged();
+            let base = self.rrail_ui.base_drawer_width;
+            self.transition_rrail_width_to(base, self.rrail_ui.open, cx);
+        } else {
+            // Transition 中なら行き先を固定する（中間値を保存しない）
+            let width = self
+                .rrail_ui
+                .width_transition
+                .map_or(self.rrail_ui.drawer_width, |tr| tr.to_px);
+            self.ui.settings.set_rrail_tab_width(tab, width);
+            self.save_settings_logged();
+            if let Some(pinned) = self.ui.settings.rrail_tab_width(tab) {
+                self.snap_rrail_drawer_width(pinned);
+            }
+        }
+        cx.notify();
+    }
+
+    fn save_settings_logged(&self) {
+        if let Err(err) = self.ui.settings.save() {
+            tracing::warn!("R-Peek のタブ幅を vp-app.toml に保存できなかった: {err}");
+        }
     }
 
     pub(crate) fn on_inspector_tab_shown(&mut self, cx: &mut Context<Self>) {
@@ -2235,6 +2525,8 @@ impl VpShell {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        // ドラッグは Transition より優先（いまの表示幅から掴む）
+        self.cancel_rrail_width_transition();
         self.rrail_ui.drawer_resize_drag = Some(RrailResizeDrag {
             start_x: f32::from(position.x),
             start_width: self.rrail_ui.drawer_width,
@@ -2260,6 +2552,14 @@ impl VpShell {
         if (next_width - self.rrail_ui.drawer_width).abs() < 0.5 {
             return;
         }
+        let tab = self.rrail_ui.active_tab;
+        if self.ui.settings.rrail_tab_width(tab).is_some() {
+            // 固定済みのタブはタブ専用幅だけを動かす（保存はドラッグ終了時）
+            self.ui.settings.set_rrail_tab_width(tab, next_width);
+            self.rrail_ui.drawer_width = next_width;
+            cx.notify();
+            return;
+        }
         let coerced = self
             .editor_host
             .update(cx, |host, cx| {
@@ -2272,20 +2572,47 @@ impl VpShell {
             .ok()
             .and_then(|v| v.as_f64())
             .map_or(next_width, |w| w as f32);
+        self.rrail_ui.base_drawer_width = coerced;
         self.rrail_ui.drawer_width = coerced;
         cx.notify();
     }
 
     pub(crate) fn end_rrail_resize_drag(&mut self, cx: &mut Context<Self>) {
-        if self.rrail_ui.drawer_resize_drag.take().is_some() {
+        let Some(drag) = self.rrail_ui.drawer_resize_drag.take() else {
+            return;
+        };
+        // 動かさず離したら、Transition の途中値を 4px グリッドへ戻す。
+        let snapped =
+            rrail_width_after_resize_release(drag.start_width, self.rrail_ui.drawer_width);
+        self.rrail_ui.drawer_width = snapped;
+        if self
+            .ui
+            .settings
+            .rrail_tab_width(self.rrail_ui.active_tab)
+            .is_some()
+        {
+            self.save_settings_logged();
+        } else {
             self.persist_rrail_layout();
-            cx.notify();
         }
+        cx.notify();
     }
 
+    /// リサイズハンドルのダブルクリック。現タブに専用幅があれば解除してベース幅へ戻す。
+    /// 無ければ従来通りベース幅を既定（380px）に戻す。
     pub(crate) fn reset_rrail_drawer_width(&mut self, cx: &mut Context<Self>) {
         self.rrail_ui.drawer_resize_drag = None;
-        self.rrail_ui.drawer_width = RRAIL_DRAWER_WIDTH_PX;
+        let tab = self.rrail_ui.active_tab;
+        if self.ui.settings.rrail_tab_width(tab).is_some() {
+            self.ui.settings.clear_rrail_tab_width(tab);
+            self.save_settings_logged();
+            let base = self.rrail_ui.base_drawer_width;
+            self.transition_rrail_width_to(base, self.rrail_ui.open, cx);
+            cx.notify();
+            return;
+        }
+        self.rrail_ui.base_drawer_width = RRAIL_DRAWER_WIDTH_PX;
+        self.snap_rrail_drawer_width(RRAIL_DRAWER_WIDTH_PX);
         self.editor_host.update(cx, |host, cx| {
             let _ = host.set_value(
                 super::editor_host::FIELD_RRAIL_DRAWER_WIDTH,
@@ -2561,7 +2888,8 @@ impl VpShell {
                 },
                 right_sidebar_open: self.rrail_ui.open,
                 right_sidebar_pct: right_pct,
-                rrail_drawer_width: Some(f64::from(self.rrail_ui.drawer_width)),
+                // 保存するのはベース幅（タブ専用幅や Transition 中の値で共通幅を汚さない）
+                rrail_drawer_width: Some(f64::from(self.rrail_ui.base_drawer_width)),
             },
             &mut self.ui,
             &self.runtime,
@@ -2573,6 +2901,104 @@ impl VpShell {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn rrail_tab_slug_round_trips_for_every_tab_and_rejects_unknown() {
+        let slugs: Vec<&str> = RrailTab::ALL.iter().map(|t| t.slug()).collect();
+        assert_eq!(
+            slugs,
+            ["prs", "code", "skills", "subagents", "logs", "inspector"]
+        );
+        for tab in RrailTab::ALL {
+            assert_eq!(RrailTab::from_slug(tab.slug()), Some(tab));
+        }
+        assert_eq!(RrailTab::from_slug("board"), None);
+        assert_eq!(RrailTab::from_slug(""), None);
+        assert_eq!(RrailTab::from_slug("PRS"), None);
+    }
+
+    #[test]
+    fn plan_rrail_width_change_snaps_unless_switching_within_an_open_drawer() {
+        // 開いたまま別タブへ: Transition
+        assert_eq!(
+            plan_rrail_width_change(true, false, false, 380.0, 520.0),
+            RrailWidthChange::Animate {
+                from: 380.0,
+                to: 520.0
+            }
+        );
+        // 閉じていたドロワーを開く / reduced motion / ドラッグ中 / 差が 0.5px 未満: 即スナップ
+        assert_eq!(
+            plan_rrail_width_change(false, false, false, 380.0, 520.0),
+            RrailWidthChange::Snap(520.0)
+        );
+        assert_eq!(
+            plan_rrail_width_change(true, true, false, 380.0, 520.0),
+            RrailWidthChange::Snap(520.0)
+        );
+        assert_eq!(
+            plan_rrail_width_change(true, false, true, 380.0, 520.0),
+            RrailWidthChange::Snap(520.0)
+        );
+        assert_eq!(
+            plan_rrail_width_change(true, false, false, 380.0, 380.4),
+            RrailWidthChange::Snap(380.4)
+        );
+        assert_eq!(
+            plan_rrail_width_change(true, false, false, f32::NAN, 380.0),
+            RrailWidthChange::Snap(380.0)
+        );
+    }
+
+    #[test]
+    fn rrail_width_transition_settles_with_deceleration_and_finishes_exactly() {
+        let tr = RrailWidthTransition {
+            from_px: 380.0,
+            to_px: 520.0,
+            started_at: 10.0,
+            generation: 1,
+        };
+        let (w0, done0) = tr.sample(10.0);
+        assert!((w0 - 380.0).abs() < 1e-3);
+        assert!(!done0);
+
+        // Settle（減速）: 半分の時間で半分より先に進んでいる
+        let (w_half, done_half) = tr.sample(10.0 + RRAIL_WIDTH_TRANSITION_SECS / 2.0);
+        assert!(!done_half);
+        assert!(w_half > 450.0 && w_half < 520.0, "w_half = {w_half}");
+
+        // 単調に増える
+        let mut prev = w0;
+        for i in 1..24 {
+            let (w, _) = tr.sample(10.0 + RRAIL_WIDTH_TRANSITION_SECS * f64::from(i) / 24.0);
+            assert!(w >= prev, "frame {i}: {w} < {prev}");
+            prev = w;
+        }
+
+        // 終端はぴったり to_px で終わり、done（= ループ停止、0 RAF）
+        assert_eq!(tr.sample(10.0 + RRAIL_WIDTH_TRANSITION_SECS), (520.0, true));
+        assert_eq!(tr.sample(99.0), (520.0, true));
+        // 時計が非有限でも終端に倒れる
+        assert_eq!(tr.sample(f64::NAN), (520.0, true));
+
+        // 狭める向きも同様
+        let shrink = RrailWidthTransition {
+            from_px: 520.0,
+            to_px: 380.0,
+            started_at: 0.0,
+            generation: 2,
+        };
+        let (w, _) = shrink.sample(RRAIL_WIDTH_TRANSITION_SECS / 2.0);
+        assert!(w < 450.0 && w > 380.0, "w = {w}");
+    }
+
+    #[test]
+    fn rrail_ui_state_keeps_base_and_display_width_in_sync_at_start() {
+        let state = RrailUiState::new_with_width(true, 441.0);
+        assert_eq!(state.base_drawer_width, 440.0);
+        assert_eq!(state.drawer_width, 440.0);
+        assert!(state.width_transition.is_none());
+    }
 
     #[test]
     fn branch_slug_strips_branch_step_stage_prefixes() {
@@ -2623,6 +3049,35 @@ mod tests {
             RrailTab::Inspector.drawer_tab_id(),
             "rrail-drawer-tab-inspector"
         );
+    }
+
+    #[test]
+    fn resize_release_without_movement_snaps_mid_transition_width_onto_step_4() {
+        let tr = RrailWidthTransition {
+            from_px: 380.0,
+            to_px: 520.0,
+            started_at: 0.0,
+            generation: 1,
+        };
+        let (mid, done) = tr.sample(RRAIL_WIDTH_TRANSITION_SECS / 2.0);
+        assert!(!done);
+        // 途中値を動かさず離すと、最寄りの 4px グリッドへ戻る
+        let on_grid = rrail_width_after_resize_release(mid, mid);
+        let snapped_px = on_grid.round() as i32;
+        assert_eq!((snapped_px - 320) % 4, 0);
+        assert!((320..=560).contains(&snapped_px));
+        assert!(
+            (mid - on_grid).abs() <= 2.0,
+            "mid = {mid}, snapped = {on_grid}"
+        );
+        // 0.5px 未満の揺れも移動なし
+        assert_eq!(rrail_width_after_resize_release(mid, mid + 0.4), on_grid);
+        // ドラッグで幅を変えていれば、その幅を維持する
+        assert_eq!(rrail_width_after_resize_release(mid, 440.0), 440.0);
+        // すでにグリッド上なら同じ値
+        assert_eq!(rrail_width_after_resize_release(380.0, 380.0), 380.0);
+        // 明示的な途中値
+        assert_eq!(rrail_width_after_resize_release(401.3, 401.3), 400.0);
     }
 
     #[test]

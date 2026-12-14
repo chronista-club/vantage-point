@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use gpui::SharedString;
 use serde::{Deserialize, Serialize};
 
 use crate::chat::user_icon::UserChatIcon;
+use crate::ui::rrail::RrailTab;
 
 const SETTINGS_FILE: &str = "vp-app.toml";
 
@@ -26,6 +28,11 @@ pub struct Settings {
     /// 解決は [`Settings::user_chat_icon`] を通す。
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub user_chat_icon: Option<String>,
+    /// R-Peek（右ドロワー）のタブ別の専用幅（key = [`RrailTab::slug`]、値 = px）。
+    /// 無いタブは共通のベース幅（`session.json` の `rrail_drawer_width`）に従う。
+    /// 解決は [`Settings::rrail_tab_width`] を通す。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub rrail_tab_widths: BTreeMap<String, f64>,
 }
 
 /// Normalize an optional font family name.
@@ -118,6 +125,31 @@ impl Settings {
         UserChatIcon::from_setting(self.user_chat_icon.as_deref())
     }
 
+    /// タブの専用幅。未設定・非有限値（NaN / Inf）は `None`。有限値は `[320, 560]`・4px step にスナップする。
+    #[must_use]
+    pub fn rrail_tab_width(&self, tab: RrailTab) -> Option<f32> {
+        let raw = *self.rrail_tab_widths.get(tab.slug())?;
+        if !raw.is_finite() {
+            return None;
+        }
+        Some(crate::ui::editor_host::snap_rrail_drawer_width(raw as f32))
+    }
+
+    /// タブの専用幅を設定する（スナップ済みの値で保存）。非有限値は無視する。
+    pub fn set_rrail_tab_width(&mut self, tab: RrailTab, px: f32) {
+        if !px.is_finite() {
+            return;
+        }
+        let snapped = crate::ui::editor_host::snap_rrail_drawer_width(px);
+        self.rrail_tab_widths
+            .insert(tab.slug().to_string(), f64::from(snapped));
+    }
+
+    /// タブの専用幅を外す（以後はベース幅に従う）。
+    pub fn clear_rrail_tab_width(&mut self, tab: RrailTab) {
+        self.rrail_tab_widths.remove(tab.slug());
+    }
+
     pub fn path() -> Option<PathBuf> {
         Some(vp_paths::vp_config_dir().join(SETTINGS_FILE))
     }
@@ -191,6 +223,7 @@ mod tests {
         assert!(!serialized.contains("mono_font_family"));
         assert!(!serialized.contains("show_shortcut_hints"));
         assert!(!serialized.contains("user_chat_icon"));
+        assert!(!serialized.contains("rrail_tab_widths"));
         assert_eq!(s.user_chat_icon(), UserChatIcon::User);
     }
 
@@ -218,6 +251,53 @@ mod tests {
     }
 
     #[test]
+    fn rrail_tab_width_snaps_finite_values_and_ignores_missing_or_non_finite() {
+        let mut s = Settings::default();
+        assert_eq!(s.rrail_tab_width(RrailTab::Code), None);
+
+        s.set_rrail_tab_width(RrailTab::Code, 521.0);
+        assert_eq!(s.rrail_tab_width(RrailTab::Code), Some(520.0));
+        // 他タブには波及しない
+        assert_eq!(s.rrail_tab_width(RrailTab::Prs), None);
+
+        // 範囲外はクランプ
+        s.set_rrail_tab_width(RrailTab::Logs, 9999.0);
+        assert_eq!(s.rrail_tab_width(RrailTab::Logs), Some(560.0));
+        s.set_rrail_tab_width(RrailTab::Logs, 10.0);
+        assert_eq!(s.rrail_tab_width(RrailTab::Logs), Some(320.0));
+
+        // set は非有限値を無視する
+        s.set_rrail_tab_width(RrailTab::Skills, f32::NAN);
+        assert_eq!(s.rrail_tab_width(RrailTab::Skills), None);
+
+        // 手編集で NaN / Inf が入っていても None
+        s.rrail_tab_widths.insert("prs".into(), f64::NAN);
+        s.rrail_tab_widths.insert("inspector".into(), f64::INFINITY);
+        assert_eq!(s.rrail_tab_width(RrailTab::Prs), None);
+        assert_eq!(s.rrail_tab_width(RrailTab::Inspector), None);
+
+        s.clear_rrail_tab_width(RrailTab::Code);
+        assert_eq!(s.rrail_tab_width(RrailTab::Code), None);
+    }
+
+    #[test]
+    fn rrail_tab_widths_round_trip_through_toml() {
+        let mut s = Settings::default();
+        s.set_rrail_tab_width(RrailTab::Inspector, 520.0);
+        s.set_rrail_tab_width(RrailTab::Prs, 340.0);
+        let toml = toml::to_string_pretty(&s).unwrap();
+        assert!(toml.contains("rrail_tab_widths"));
+        let parsed: Settings = toml::from_str(&toml).unwrap();
+        assert_eq!(parsed.rrail_tab_width(RrailTab::Inspector), Some(520.0));
+        assert_eq!(parsed.rrail_tab_width(RrailTab::Prs), Some(340.0));
+        assert_eq!(parsed.rrail_tab_width(RrailTab::Code), None);
+
+        // 古い vp-app.toml（フィールド無し）は空
+        let legacy: Settings = toml::from_str("developer_mode = true\n").unwrap();
+        assert!(legacy.rrail_tab_widths.is_empty());
+    }
+
+    #[test]
     fn round_trip_toml() {
         let s = Settings {
             developer_mode: Some(true),
@@ -226,6 +306,7 @@ mod tests {
             mono_font_family: Some("UDEV Gothic NF".to_string()),
             show_shortcut_hints: Some(false),
             user_chat_icon: Some("headphones".to_string()),
+            rrail_tab_widths: BTreeMap::new(),
         };
         let toml = toml::to_string(&s).unwrap();
         let parsed: Settings = toml::from_str(&toml).unwrap();

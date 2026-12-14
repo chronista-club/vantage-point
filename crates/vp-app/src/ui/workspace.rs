@@ -575,30 +575,67 @@ pub(crate) fn render_workspace(
         );
     }
 
-    // 右上の Board / Open in Terminal は地側チップ（浮き出たボタンにしない）。未読があるときだけ文字を濃くする。
-    let board_chip = render_ground_chip(
-        "ws-toggle-board",
-        board_btn_label,
-        Some(CreoIconName::SidebarRight),
-        board_open || board_unread > 0,
-        false,
-        &theme,
-    )
-    .on_click(cx.listener(|shell, _ev, _win, cx| {
+    // 右上の Board / Open in Terminal はアイコンだけの地側チップ（浮き出たボタンにしない）。
+    // Board は未読があるときだけ数字のバッジを添え、閉じていればブランド色で知らせる。
+    let chip_hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let board_fg = super::board_pane::board_toggle_icon_color(&theme, board_open, board_unread);
+    let mut board_chip = div()
+        .id("ws-toggle-board")
+        .role(gpui::Role::Button)
+        .aria_label(SharedString::from(board_btn_label))
+        .flex_shrink_0()
+        .h(logical_px(20.0))
+        .px(logical_px(5.0))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .flex()
+        .items_center()
+        .gap(logical_px(3.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(chip_hover_bg))
+        .child(
+            CreoIcon::from_svg_bytes(super::board_pane::board_icon_svg())
+                .size(CreoIconSize::Xs)
+                .color(creo_ui_gpui::to_hsla(board_fg)),
+        );
+    if board_unread > 0 {
+        board_chip = board_chip.child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(to_rgba(board_fg))
+                .child(SharedString::from(board_unread.to_string())),
+        );
+    }
+    if board_open {
+        board_chip = board_chip.bg(chip_hover_bg);
+    }
+    let board_chip = board_chip.on_click(cx.listener(|shell, _ev, _win, cx| {
         shell.toggle_board(cx);
     }));
-    let mut terminal_chip = render_ground_chip(
-        "ws-open-terminal",
-        "Open in Terminal",
-        Some(CreoIconName::ExternalLink),
-        false,
-        cwd.is_empty(),
-        &theme,
-    );
-    if !cwd.is_empty() {
-        terminal_chip = terminal_chip.on_click(cx.listener(move |shell, _ev, _win, _cx| {
-            shell.open_lane_in_terminal(open_cwd.clone());
-        }));
+    let mut terminal_chip = div()
+        .id("ws-open-terminal")
+        .role(gpui::Role::Button)
+        .aria_label("Open in Terminal")
+        .flex_shrink_0()
+        .h(logical_px(20.0))
+        .px(logical_px(5.0))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .flex()
+        .items_center()
+        .child(
+            CreoIcon::from_svg_bytes(super::board_pane::terminal_icon_svg())
+                .size(CreoIconSize::Xs)
+                .color(creo_ui_gpui::to_hsla(theme.text_tertiary)),
+        );
+    if cwd.is_empty() {
+        terminal_chip = terminal_chip.opacity(0.5);
+    } else {
+        terminal_chip = terminal_chip
+            .cursor_pointer()
+            .hover(move |s| s.bg(chip_hover_bg))
+            .on_click(cx.listener(move |shell, _ev, _win, _cx| {
+                shell.open_lane_in_terminal(open_cwd.clone());
+            }));
     }
 
     let header = div()

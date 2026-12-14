@@ -121,6 +121,40 @@ const SVG_ZOOM_SPLIT_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg"
 const SVG_ZOOM_WIDE_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="#000000"><path d="M152,112a8,8,0,0,1-8,8H120v24a8,8,0,0,1-16,0V120H80a8,8,0,0,1,0-16h24V80a8,8,0,0,1,16,0v24h24A8,8,0,0,1,152,112Zm77.66,117.66a8,8,0,0,1-11.32,0l-50.06-50.07a88.11,88.11,0,1,1,11.31-11.31l50.07,50.06A8,8,0,0,1,229.66,229.66ZM112,184a72,72,0,1,0-72-72A72.08,72.08,0,0,0,112,184Z"/></svg>"##;
 /// Phosphor `magnifying-glass-minus`
 const SVG_ZOOM_MAXIMIZED_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="#000000"><path d="M152,112a8,8,0,0,1-8,8H80a8,8,0,0,1,0-16h64A8,8,0,0,1,152,112Zm77.66,117.66a8,8,0,0,1-11.32,0l-50.06-50.07a88.11,88.11,0,1,1,11.31-11.31l50.07,50.06A8,8,0,0,1,229.66,229.66ZM112,184a72,72,0,1,0-72-72A72.08,72.08,0,0,0,112,184Z"/></svg>"##;
+/// Phosphor `chalkboard-simple`（Pane Header の Board トグル）
+const SVG_CHALKBOARD_SIMPLE_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><path fill="#000000" d="M240 192h-8v-24a8 8 0 0 0-8-8h-64a8 8 0 0 0-8 8v24H40V56h176v80a8 8 0 0 0 16 0V56a16 16 0 0 0-16-16H40a16 16 0 0 0-16 16v136h-8a8 8 0 0 0 0 16h224a8 8 0 0 0 0-16m-72-16h48v16h-48Z"/></svg>"##;
+/// Phosphor `terminal-window`（Pane Header の Open in Terminal）
+const SVG_TERMINAL_WINDOW_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><path fill="#000000" d="M128 128a8 8 0 0 1-3 6.25l-40 32a8 8 0 1 1-10-12.5L107.19 128L75 102.25a8 8 0 1 1 10-12.5l40 32a8 8 0 0 1 3 6.25m48 24h-40a8 8 0 0 0 0 16h40a8 8 0 0 0 0-16m56-96v144a16 16 0 0 1-16 16H40a16 16 0 0 1-16-16V56a16 16 0 0 1 16-16h176a16 16 0 0 1 16 16m-16 144V56H40v144z"/></svg>"##;
+static SVG_CHALKBOARD_SIMPLE: LazyLock<Arc<[u8]>> =
+    LazyLock::new(|| Arc::from(SVG_CHALKBOARD_SIMPLE_BYTES));
+static SVG_TERMINAL_WINDOW: LazyLock<Arc<[u8]>> =
+    LazyLock::new(|| Arc::from(SVG_TERMINAL_WINDOW_BYTES));
+
+/// Board アイコン（Phosphor `chalkboard-simple`、テーマ色で tint するアルファマスク）。
+#[must_use]
+pub(crate) fn board_icon_svg() -> Arc<[u8]> {
+    Arc::clone(&SVG_CHALKBOARD_SIMPLE)
+}
+
+/// Terminal アイコン（Phosphor `terminal-window`、テーマ色で tint するアルファマスク）。
+#[must_use]
+pub(crate) fn terminal_icon_svg() -> Arc<[u8]> {
+    Arc::clone(&SVG_TERMINAL_WINDOW)
+}
+
+/// Pane Header の Board トグルのアイコン色。未読があって閉じている = ブランド色、
+/// 開いている = 主文字色、通常 = 地の文字色。
+#[must_use]
+pub(crate) fn board_toggle_icon_color(theme: &CreoTheme, open: bool, unread: u32) -> Rgb {
+    if open {
+        theme.text_primary
+    } else if unread > 0 {
+        theme.brand_primary
+    } else {
+        theme.text_tertiary
+    }
+}
+
 static SVG_ZOOM_SPLIT: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_ZOOM_SPLIT_BYTES));
 static SVG_ZOOM_WIDE: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_ZOOM_WIDE_BYTES));
 static SVG_ZOOM_MAXIMIZED: LazyLock<Arc<[u8]>> =
@@ -1594,62 +1628,6 @@ pub(crate) fn render_board_pane(
     container.child(body).into_any_element()
 }
 
-/// Render the slim Board button for the Right EdgeRail (with `canvas_unread` badge/dot).
-pub(crate) fn render_rrail_board_button(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
-    let theme = cx.creo_theme();
-    let open = shell.board_ui.open;
-    let unread = shell.active_lane_board_unread();
-    let bg = if open {
-        to_rgba(theme.brand_primary_subtle)
-    } else {
-        to_rgba(theme.surface_surface).alpha(0.0)
-    };
-    let fg = if open {
-        creo_ui_gpui::readable_brand_text(&theme, theme.brand_primary_subtle)
-    } else if unread > 0 {
-        to_rgba(theme.brand_primary)
-    } else {
-        to_rgba(theme.text_secondary)
-    };
-    let hover_bg = to_rgba(theme.surface_bg_emphasis);
-
-    let mut btn = div()
-        .id("rrail-board-toggle")
-        .role(Role::Button)
-        .aria_label("Toggle Board")
-        .cursor_pointer()
-        .w(logical_px(28.0))
-        .py(logical_px(6.0))
-        .rounded(logical_px(tokens::RADIUS_XS))
-        .bg(bg)
-        .hover(move |s| s.bg(hover_bg))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(logical_px(2.0))
-        .on_click(cx.listener(|shell, _ev, _win, cx| {
-            shell.toggle_board(cx);
-        }))
-        .child(
-            CreoIcon::new(CreoIconName::Sparkles)
-                .size(CreoIconSize::S)
-                .color(fg),
-        );
-
-    if unread > 0 {
-        btn = btn.child(
-            div()
-                .text_size(logical_px(9.0))
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(fg)
-                .child(SharedString::from(unread.to_string())),
-        );
-    }
-
-    btn.into_any_element()
-}
-
 // ---------------------------------------------------------------------------
 // VpShell Board Actions
 // ---------------------------------------------------------------------------
@@ -1841,6 +1819,30 @@ mod tests {
             created_at: "2026-12-10T10:00:00Z".into(),
             updated_at: None,
         }
+    }
+
+    #[test]
+    fn pane_header_icons_are_phosphor_alpha_masks() {
+        for svg in [board_icon_svg(), terminal_icon_svg()] {
+            let text = std::str::from_utf8(&svg).unwrap();
+            assert!(text.starts_with("<svg"));
+            assert!(text.contains(r#"viewBox="0 0 256 256""#));
+            // テーマ色で tint するためのアルファマスク（黒塗り 1 色）
+            assert!(text.contains(r##"fill="#000000""##));
+        }
+        assert_ne!(&*board_icon_svg(), &*terminal_icon_svg());
+    }
+
+    #[test]
+    fn board_toggle_icon_color_prefers_open_then_unread_then_ground() {
+        let theme = CreoTheme::MINT_DARK;
+        // 開いている = 主文字色（未読があっても）
+        assert!(board_toggle_icon_color(&theme, true, 0) == theme.text_primary);
+        assert!(board_toggle_icon_color(&theme, true, 3) == theme.text_primary);
+        // 閉じていて未読あり = ブランド色
+        assert!(board_toggle_icon_color(&theme, false, 2) == theme.brand_primary);
+        // 通常 = 地の文字色
+        assert!(board_toggle_icon_color(&theme, false, 0) == theme.text_tertiary);
     }
 
     #[test]
