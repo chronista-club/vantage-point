@@ -495,6 +495,27 @@ fn toggle_item_done_and_persist(shell: &mut VpShell, item_id: String, cx: &mut C
     cx.notify();
 }
 
+pub(crate) fn creo_capture_empty_hint(creo_valid: bool) -> &'static str {
+    if creo_valid {
+        "書き込み可能な Atlas がありません"
+    } else {
+        "Creo Memories と連携すると保存できます"
+    }
+}
+
+pub(crate) const CREO_UNLINKED_NOTICE: &str =
+    "Creo Memories 未連携のため Actions を取得できません。";
+
+pub(crate) fn creo_auth_cta_label(in_flight: Option<&str>, state: &str) -> &'static str {
+    if in_flight == Some("creo") {
+        "キャンセル"
+    } else if state == "expired" {
+        "Creo Memories と再連携"
+    } else {
+        "Creo Memories と連携する"
+    }
+}
+
 pub(crate) fn render_actions_panel(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
     let theme = cx.creo_theme();
     let act = &shell.ui.sidebar_state.activity;
@@ -504,7 +525,12 @@ pub(crate) fn render_actions_panel(shell: &VpShell, cx: &mut Context<VpShell>) -
         &shell.actions_panel.pending_captures,
     );
     let (open_count, done_count) = summarize_actions(&all_items);
-    let creo_valid = act.auth_targets.get("creo").map(String::as_str) == Some("valid");
+    let creo_state = act
+        .auth_targets
+        .get("creo")
+        .map(String::as_str)
+        .unwrap_or("");
+    let creo_valid = matches!(creo_state, "valid" | "credentialed");
     let creo_in_flight = act.auth_in_flight.as_deref() == Some("creo");
 
     // --- Quick Capture card ---
@@ -553,11 +579,7 @@ pub(crate) fn render_actions_panel(shell: &VpShell, cx: &mut Context<VpShell>) -
             div()
                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                 .text_color(to_rgba(theme.text_tertiary))
-                .child(if creo_valid {
-                    "書き込み可能な Atlas がありません"
-                } else {
-                    "Creo ID にログインすると保存できます"
-                }),
+                .child(creo_capture_empty_hint(creo_valid)),
         );
     } else {
         let capture_options: Vec<String> =
@@ -670,18 +692,18 @@ pub(crate) fn render_actions_panel(shell: &VpShell, cx: &mut Context<VpShell>) -
                     div()
                         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                         .text_color(to_rgba(theme.text_secondary))
-                        .child("Creo ID 未ログインのため Actions を取得できません。"),
+                        .child(CREO_UNLINKED_NOTICE),
                 )
                 .child(
                     CreoButton::new(
                         "actions-creo-login",
-                        if creo_in_flight {
-                            "認証キャンセル"
-                        } else {
-                            "Creo ID にログイン"
-                        },
+                        creo_auth_cta_label(act.auth_in_flight.as_deref(), creo_state),
                     )
-                    .variant(CreoButtonVariant::Primary)
+                    .variant(if creo_in_flight {
+                        CreoButtonVariant::Secondary
+                    } else {
+                        CreoButtonVariant::Primary
+                    })
                     .size(CreoButtonSize::S)
                     .on_click(cx.listener(move |shell, _ev, _win, cx| {
                         shell.send_sidebar_ipc(&login_ipc);
@@ -1138,5 +1160,32 @@ mod tests {
         assert_eq!(v["scope"], "acct-1");
         assert_eq!(v["items"][0]["done"], true);
         assert_eq!(v["removed"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn creo_actions_auth_copy_uses_creo_memories_vocabulary() {
+        assert_eq!(
+            creo_capture_empty_hint(false),
+            "Creo Memories と連携すると保存できます"
+        );
+        assert_eq!(
+            creo_capture_empty_hint(true),
+            "書き込み可能な Atlas がありません"
+        );
+        assert_eq!(
+            CREO_UNLINKED_NOTICE,
+            "Creo Memories 未連携のため Actions を取得できません。"
+        );
+        assert_eq!(creo_auth_cta_label(Some("creo"), "none"), "キャンセル");
+        assert_eq!(creo_auth_cta_label(Some("creo"), "expired"), "キャンセル");
+        assert_eq!(
+            creo_auth_cta_label(None, "expired"),
+            "Creo Memories と再連携"
+        );
+        assert_eq!(
+            creo_auth_cta_label(None, "none"),
+            "Creo Memories と連携する"
+        );
+        assert_eq!(creo_auth_cta_label(None, ""), "Creo Memories と連携する");
     }
 }

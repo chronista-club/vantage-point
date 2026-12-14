@@ -574,6 +574,17 @@ pub async fn run_daemon(port: u16) -> Result<()> {
             .map_err(anyhow::Error::msg)?;
     }
 
+    // 衝突しても起動は止めない: 先行リスナー側が明け渡す設計とのデッドロックを避け、
+    // 衝突相手が消えれば再起動なしで HTTP が復旧し、その間も vp-app は QUIC の health で動ける。
+    let conflicts = detect_loopback_tcp_conflict(port).await;
+    if !conflicts.is_empty() {
+        tracing::error!(
+            "loopback TCP :{port} を別プロセスが LISTEN 中: {conflicts:?}。\
+             `[::]:{port}` + SO_REUSEADDR で二重 LISTEN すると loopback の HTTP `/api/health` は先行リスナー\
+             （単体 creo-inspector 等）に横取りされ得ます（QUIC 経由の health で vp-app は動作継続）。\
+             確認: lsof -nP -iTCP:{port} -sTCP:LISTEN"
+        );
+    }
     let listener = bind_dual_stack(port).await?;
     tracing::info!("⚙️ daemon 起動 http://[::]:{port} (dual-stack)");
 
@@ -832,6 +843,31 @@ pub async fn run_daemon(port: u16) -> Result<()> {
     Ok(())
 }
 
+/// loopback の `port` に今アクティブに LISTEN している別プロセスのアドレスを返す。
+/// connect が成立したものだけを数える（TIME_WAIT は ECONNREFUSED になり誤検知しない）。`port == 0` はテスト用で常に空。
+pub(crate) async fn detect_loopback_tcp_conflict(port: u16) -> Vec<std::net::SocketAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    if port == 0 {
+        return Vec::new();
+    }
+    let candidates = [
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port),
+    ];
+    let mut busy = Vec::new();
+    for addr in candidates {
+        let probe = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await;
+        if matches!(probe, Ok(Ok(_))) {
+            busy.push(addr);
+        }
+    }
+    busy
+}
+
 /// Windows は既定で `IPV6_V6ONLY=true` なので、明示的に false にしないと IPv4 client が繋がらない。
 async fn bind_dual_stack(port: u16) -> Result<tokio::net::TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
@@ -909,6 +945,24 @@ async fn serve_with_cleanup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn loopback_conflict_is_detected_while_listening_and_clears_after_drop() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let busy = detect_loopback_tcp_conflict(port).await;
+        assert!(
+            busy.iter().any(|a| a.is_ipv4() && a.port() == port),
+            "LISTEN 中の 127.0.0.1:{port} を検知できない: {busy:?}"
+        );
+        drop(listener);
+        assert!(detect_loopback_tcp_conflict(port).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn loopback_conflict_ignores_ephemeral_port_zero() {
+        assert!(detect_loopback_tcp_conflict(0).await.is_empty());
+    }
 
     #[tokio::test]
     async fn shutdown_closes_http_listener_before_waiting_for_cleanup() {

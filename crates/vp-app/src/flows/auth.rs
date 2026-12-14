@@ -1,4 +1,4 @@
-//! Creo ID / Hub の Login / Logout / Cancel フロー。`vp auth login` は固定 callback port を bind するので、
+//! Chronista Hub / Creo Memories のサービス連携（Login / Logout / Cancel）フロー。`vp auth login` は固定 callback port を bind するので、
 //! ログイン待ちは席 1 つで持ち、張り替え・キャンセルは旧子を kill → wait（port 解放）してから進める。
 //! 要求の新旧と連打は event loop で受けた時点の番号札で判定する（blocking pool の実行順は入れ替わる）。
 
@@ -307,7 +307,7 @@ impl LoginRegistry {
 }
 
 /// `Some(generation)` の時だけ終了 phase を未送出 — caller が reconnect と activity 反映の後に流す
-/// （先に流すとボタンが一瞬「ログイン」に戻る）。
+/// （先に流すとボタンが一瞬「連携する」に戻る）。
 pub fn run_login_blocking(
     target: &str,
     ticket: Ticket,
@@ -412,6 +412,18 @@ impl Drop for LogoutGuard {
     }
 }
 
+const LOGOUT_DIALOG_TITLE: &str = "サービス連携の解除";
+
+fn logout_dialog_description(target: &str) -> &'static str {
+    match target {
+        "hub" => "Chronista Hub の連携を解除します。Hub 接続は匿名状態になります。よろしいですか？",
+        "creo" => "Creo Memories の連携を解除します。Actions の同期が止まります。よろしいですか？",
+        _ => {
+            "Chronista Hub と Creo Memories の連携をすべて解除します。Hub 接続は匿名状態になり、Actions の同期も止まります。よろしいですか？"
+        }
+    }
+}
+
 pub fn run_logout_blocking(target: &str, ticket: Ticket, on_phase: impl Fn(AuthPhase)) -> bool {
     let Some(_guard) = LogoutGuard::acquire() else {
         tracing::info!("auth logout: 既に確認ダイアログ表示中のため click を無視");
@@ -422,20 +434,10 @@ pub fn run_logout_blocking(target: &str, ticket: Ticket, on_phase: impl Fn(AuthP
     if let Some(end) = LOGIN.cancel_for_logout(ticket).and_then(Retired::end_phase) {
         on_phase(end);
     }
-    let description = match target {
-        "hub" => {
-            "hub 向けの認証情報を削除します。hub federation は匿名接続に落ちます。よろしいですか？"
-        }
-        "creo" => {
-            "creo-memories 向けの認証情報を削除します。ACTIONS の同期が止まります。よろしいですか？"
-        }
-        _ => {
-            "保存済みの認証情報を**すべて**削除します。hub federation は匿名接続に落ち、ACTIONS の同期も止まります。よろしいですか？"
-        }
-    };
+    let description = logout_dialog_description(target);
     let result = rfd::MessageDialog::new()
         .set_level(rfd::MessageLevel::Info)
-        .set_title("Creo ID からログアウト")
+        .set_title(LOGOUT_DIALOG_TITLE)
         .set_description(description)
         .set_buttons(rfd::MessageButtons::OkCancel)
         .show();
@@ -849,5 +851,21 @@ mod tests {
         });
         assert_eq!(outcome, StartOutcome::SpawnFailed { replaced: None });
         assert!(reg.is_idle());
+    }
+
+    #[test]
+    fn logout_dialog_uses_service_integration_vocabulary() {
+        assert_eq!(LOGOUT_DIALOG_TITLE, "サービス連携の解除");
+        let hub = logout_dialog_description("hub");
+        assert!(hub.contains("Chronista Hub") && hub.contains("連携を解除"));
+        let creo = logout_dialog_description("creo");
+        assert!(creo.contains("Creo Memories") && creo.contains("連携を解除"));
+        let all = logout_dialog_description("");
+        assert!(
+            all.contains("Chronista Hub")
+                && all.contains("Creo Memories")
+                && all.contains("連携")
+                && !all.contains("**")
+        );
     }
 }
