@@ -20,7 +20,7 @@ use gpui::{
 use super::VpShell;
 use super::lanes_panel::{
     is_lane_needs_you, is_sub_lane, lane_branch_trimmed, lane_repo_icon_ctx,
-    render_lane_agent_icon, render_lead_compass,
+    render_lane_agent_icon, render_lead_compass, resolve_session_entry_model_label,
 };
 use super::workspace_panes::{
     SessionAttention, TabClick, resolve_session_attention, session_mode_label, session_tab_text,
@@ -882,7 +882,14 @@ fn render_session_tab(
                 .diameter(7.0),
             ),
         );
-    if let Some(icon) = render_lane_agent_icon(&s.agent, 12.0, creo_ui_gpui::to_hsla(text_color)) {
+    let tab_model = resolve_session_entry_model_label(s);
+    if let Some(icon) = render_lane_agent_icon(
+        &s.agent,
+        tab_model.as_deref(),
+        12.0,
+        creo_ui_gpui::to_hsla(text_color),
+        1.0,
+    ) {
         main = main.child(icon);
     }
     if tab.show_lead_mark {
@@ -1134,10 +1141,13 @@ fn render_pane_header(
                 .diameter(6.0),
             ),
         );
+    let pane_model = resolve_session_entry_model_label(entry);
     if let Some(icon) = render_lane_agent_icon(
         &entry.agent,
+        pane_model.as_deref(),
         11.0,
         creo_ui_gpui::to_hsla(theme.text_secondary),
+        1.0,
     ) {
         row = row.child(icon);
     }

@@ -1630,8 +1630,8 @@ pub(crate) fn lane_presence(lane: &LaneInfo, awaiting_input: bool) -> PresenceSt
     }
 }
 
-// Embedded brand vector icons normalized to explicit numeric `width`/`height` + `fill="#000000"`
-// so GPUI `usvg`/`resvg` rasterizes an opaque alpha mask tinted dynamically by `CreoIcon::color`.
+// Embedded brand vector icons normalized to explicit numeric `width`/`height` + `fill="#000000"`.
+// 形（mask）だけを持ち、色は [`brand_icon_svg`] が `fill` を差し替えて付ける（ブランドの色・グラデーション）。
 // MingCute `claude-line` (Apache-2.0)
 const SVG_AGENT_CLAUDE_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#000000" d="m16.528 17.27l1.329 2.216c.091.176.139.296.143.497c.015.872-1.068 1.342-1.695.736l-.162-.205l-2.992-4.986l-.658 5.589c-.099.535-.542.943-1.11.876s-.904-.566-.876-1.11l.557-4.733l-3.258 4.441c-.29.346-.731.511-1.168.341c-.633-.246-.789-.983-.444-1.523l2.564-3.498l-3.244 1.946c-.176.091-.296.139-.497.143a1 1 0 0 1-.712-.281c-.488-.472-.346-1.212.181-1.576l4.693-2.816l-6.232-.328c-.54-.065-.976-.481-.946-1.052c.03-.57.507-.939 1.052-.946l6.219.328L3.9 7.3c-.413-.355-.543-.943-.2-1.4s.944-.498 1.4-.2l4.446 3.335l-2.931-5.569c-.221-.498-.087-1.085.419-1.351s1.066-.045 1.351.419l3.465 6.585l.655-6.224c.093-.536.531-.949 1.1-.89c.568.06.911.556.89 1.1l-.643 6.104l3.867-4.834c.367-.402.959-.513 1.406-.156s.467.959.156 1.406l-4.191 5.238l5.681-1.336c.747-.125 1.419.49 1.187 1.261c-.051.168-.145.32-.273.44c-.147.139-.266.187-.456.245l-3.768.887l3.713.655c.193.047.315.09.469.219c.202.17.33.416.353.679c.059.677-.533 1.142-1.17 1.072l-4.899-.865l4.224 3.621c.541.529.441 1.435-.319 1.702a1 1 0 0 1-.983-.184Z"/></svg>"##;
 // MingCute `openai-line` (Apache-2.0)
@@ -1643,49 +1643,220 @@ const SVG_AGENT_GROK_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg"
 // Phosphor `meta-logo` (MIT)
 const SVG_AGENT_MUSE_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256"><path fill="#000000" d="M240 149.31c0 16.11-3.17 29.89-9.17 39.84c-7.43 12.33-19 18.85-33.39 18.85c-27.94 0-47.78-37-68.78-76.22C111.64 100 92.35 64 74 64c-9.38 0-19.94 10-28.25 26.67A138.2 138.2 0 0 0 32 149.31c0 13.2 2.38 24.12 6.88 31.58S49.82 192 58.56 192c15.12 0 30.85-24.54 44.23-48.55a8 8 0 0 1 14 7.8C101.46 178.71 83.07 208 58.56 208c-14.41 0-26-6.52-33.39-18.85c-6-10-9.17-23.73-9.17-39.84a154.8 154.8 0 0 1 15.42-65.77C42.82 60.62 57.94 48 74 48c27.94 0 47.77 37 68.78 76.22C159.79 156 179.08 192 197.44 192c8.74 0 15.18-3.63 19.68-11.11s6.88-18.38 6.88-31.58a138.2 138.2 0 0 0-13.74-58.64C202 74 191.39 64 182 64c-8.36 0-17.68 7.48-28.51 22.88a8 8 0 1 1-13.08-9.21c9-12.74 23-29.67 41.59-29.67c16.05 0 31.17 12.62 42.57 35.54A154.8 154.8 0 0 1 240 149.31"/></svg>"##;
 
-static SVG_AGENT_CLAUDE: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_AGENT_CLAUDE_BYTES));
-static SVG_AGENT_CODEX: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_AGENT_CODEX_BYTES));
-static SVG_AGENT_AGY: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_AGENT_AGY_BYTES));
-static SVG_AGENT_GROK: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_AGENT_GROK_BYTES));
-static SVG_AGENT_MUSE: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_AGENT_MUSE_BYTES));
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LaneAgentIcon {
+/// Agent / Model のブランド（アイコンの形と色の単位）。`model` からベンダが分かればそれを優先し、
+/// 分からなければ session の agent に倒す（[`resolve_brand_agent_icon`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum BrandAgentIcon {
+    /// Anthropic Claude（テラコッタ）
     Claude,
+    /// Google Gemini / Antigravity（Google 4 色）
+    Antigravity,
+    /// OpenAI Codex（青紫〜ラベンダー）
     Codex,
-    Agy,
+    /// xAI Grok（暗いバッジの上に白銀）
     Grok,
+    /// Meta Muse（アズール）
     Muse,
-    Builtin(CreoIconName),
+    OpenCode,
+    VpCode,
+    Shell,
+    /// 未知の agent。ブランド色を持たず、`Robot` をニュートラル色で塗る
+    Unknown,
 }
 
-impl LaneAgentIcon {
-    /// Engine ごとの `CreoIcon`（大きさ・色は呼び出し側で付ける）。lane 行と Chat の Agent バッジで共有する。
-    pub(crate) fn into_creo_icon(self) -> CreoIcon {
+/// ブランドの塗り（data）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrandPaint {
+    Solid(&'static str),
+    /// 左上 → 右下の線形グラデーション（stop は等間隔）
+    Linear(&'static [&'static str]),
+    /// 暗いバッジ（角丸の面 + 輪郭）の上に単色。白っぽいブランド色を Light / Dark どちらでも沈ませない
+    OnBadge {
+        glyph: &'static str,
+        badge: &'static str,
+        outline: &'static str,
+    },
+}
+
+impl BrandAgentIcon {
+    pub(crate) const ALL: [Self; 9] = [
+        Self::Claude,
+        Self::Antigravity,
+        Self::Codex,
+        Self::Grok,
+        Self::Muse,
+        Self::OpenCode,
+        Self::VpCode,
+        Self::Shell,
+        Self::Unknown,
+    ];
+
+    /// 形（`fill="#000000"` の mask SVG）。OpenCode / VPCode / Shell / Unknown は creo-ui 組み込みの形を借りる。
+    const fn mask_svg_bytes(self) -> &'static [u8] {
         match self {
-            Self::Claude => CreoIcon::from_svg_bytes(SVG_AGENT_CLAUDE.clone()),
-            Self::Codex => CreoIcon::from_svg_bytes(SVG_AGENT_CODEX.clone()),
-            Self::Agy => CreoIcon::from_svg_bytes(SVG_AGENT_AGY.clone()),
-            Self::Grok => CreoIcon::from_svg_bytes(SVG_AGENT_GROK.clone()),
-            Self::Muse => CreoIcon::from_svg_bytes(SVG_AGENT_MUSE.clone()),
-            Self::Builtin(name) => CreoIcon::new(name),
+            Self::Claude => SVG_AGENT_CLAUDE_BYTES,
+            Self::Antigravity => SVG_AGENT_AGY_BYTES,
+            Self::Codex => SVG_AGENT_CODEX_BYTES,
+            Self::Grok => SVG_AGENT_GROK_BYTES,
+            Self::Muse => SVG_AGENT_MUSE_BYTES,
+            Self::OpenCode => CreoIconName::Code.svg_bytes(),
+            Self::VpCode => CreoIconName::Flask.svg_bytes(),
+            Self::Shell => CreoIconName::Terminal.svg_bytes(),
+            Self::Unknown => CreoIconName::Robot.svg_bytes(),
         }
+    }
+
+    /// ブランドの塗り。Unknown は持たない（テーマのニュートラル色で塗る）。
+    const fn paint(self) -> Option<BrandPaint> {
+        Some(match self {
+            Self::Claude => BrandPaint::Solid("#D97757"),
+            Self::Antigravity => BrandPaint::Linear(&["#4285F4", "#34A853", "#FBBC04", "#EA4335"]),
+            Self::Codex => BrandPaint::Linear(&["#3941FF", "#7A9DFF", "#B1A7FF"]),
+            Self::Grok => BrandPaint::OnBadge {
+                glyph: "#F4F4F6",
+                badge: "#18181B",
+                outline: "#3F3F46",
+            },
+            Self::Muse => BrandPaint::Linear(&["#0081FB", "#0064E0"]),
+            Self::OpenCode => BrandPaint::Solid("#22D3EE"),
+            Self::VpCode => BrandPaint::Solid("#34D399"),
+            Self::Shell => BrandPaint::Solid("#94A3B8"),
+            Self::Unknown => return None,
+        })
     }
 }
 
-#[cfg(test)]
-impl LaneAgentIcon {
-    pub(crate) const fn custom_svg_bytes(self) -> Option<&'static [u8]> {
-        match self {
-            Self::Claude => Some(SVG_AGENT_CLAUDE_BYTES),
-            Self::Codex => Some(SVG_AGENT_CODEX_BYTES),
-            Self::Agy => Some(SVG_AGENT_AGY_BYTES),
-            Self::Grok => Some(SVG_AGENT_GROK_BYTES),
-            Self::Muse => Some(SVG_AGENT_MUSE_BYTES),
-            Self::Builtin(_) => None,
-        }
+/// mask SVG の塗り。[`brand_icon_svg`] がこの属性をブランドの塗りへ差し替える。
+const BRAND_MASK_FILL: &str = r##"fill="#000000""##;
+/// グラデーションの id（1 枚の SVG に 1 つだけ置く）。
+const BRAND_GRADIENT_ID: &str = "vp-brand-fill";
+/// キャッシュする PNG の一辺（px）。表示は 10〜13pt なので Retina の 2x でも十分な解像度。
+pub(crate) const BRAND_ICON_RASTER_PX: u32 = 64;
+
+/// `viewBox="minx miny w h"` の幅と高さ（calculation）。
+fn svg_view_box_size(svg_head: &str) -> Option<(f32, f32)> {
+    let rest = &svg_head[svg_head.find("viewBox=\"")? + "viewBox=\"".len()..];
+    let raw = &rest[..rest.find('"')?];
+    let nums: Vec<f32> = raw
+        .split([' ', ','])
+        .filter(|t| !t.is_empty())
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    match nums.as_slice() {
+        [_, _, w, h] if *w > 0.0 && *h > 0.0 => Some((*w, *h)),
+        _ => None,
     }
 }
+
+/// ブランドの色を付けた SVG（calculation）。mask の `fill="#000000"` を単色・グラデーション参照へ差し替え、
+/// バッジ付きのブランドは形の背面に角丸の面を敷く。Unknown は `None`（テーマ色で塗る）。
+pub(crate) fn brand_icon_svg(icon: BrandAgentIcon) -> Option<String> {
+    let paint = icon.paint()?;
+    let mask = std::str::from_utf8(icon.mask_svg_bytes()).ok()?;
+    let head_end = mask.find('>')? + 1;
+    let (head, body) = mask.split_at(head_end);
+    let (fill, defs, backdrop) = match paint {
+        BrandPaint::Solid(color) => (color.to_string(), String::new(), String::new()),
+        BrandPaint::Linear(stops) => {
+            let last = stops.len().saturating_sub(1).max(1) as f32;
+            let stops_xml: String = stops
+                .iter()
+                .enumerate()
+                .map(|(i, color)| {
+                    format!(
+                        r#"<stop offset="{:.3}" stop-color="{color}"/>"#,
+                        i as f32 / last
+                    )
+                })
+                .collect();
+            (
+                format!("url(#{BRAND_GRADIENT_ID})"),
+                format!(
+                    r#"<defs><linearGradient id="{BRAND_GRADIENT_ID}" x1="0" y1="0" x2="1" y2="1">{stops_xml}</linearGradient></defs>"#
+                ),
+                String::new(),
+            )
+        }
+        BrandPaint::OnBadge {
+            glyph,
+            badge,
+            outline,
+        } => {
+            let (w, h) = svg_view_box_size(head)?;
+            let stroke = w.min(h) * 0.04;
+            (
+                glyph.to_string(),
+                String::new(),
+                format!(
+                    r#"<rect x="{x:.2}" y="{y:.2}" width="{rw:.2}" height="{rh:.2}" rx="{rx:.2}" fill="{badge}" stroke="{outline}" stroke-width="{stroke:.2}"/>"#,
+                    x = stroke / 2.0,
+                    y = stroke / 2.0,
+                    rw = w - stroke,
+                    rh = h - stroke,
+                    rx = w.min(h) * 0.24,
+                ),
+            )
+        }
+    };
+    let fill_attr = format!(r#"fill="{fill}""#);
+    let head = head.replace(BRAND_MASK_FILL, &fill_attr);
+    let body = body.replace(BRAND_MASK_FILL, &fill_attr);
+    Some(format!("{head}{defs}{backdrop}{body}"))
+}
+
+/// 色付き SVG を `px`×`px` の PNG に描く（縦横比を保って中央に置く）。
+fn rasterize_brand_svg(svg: &str, px: u32) -> Option<Vec<u8>> {
+    use resvg::tiny_skia;
+    use std::io::Cursor;
+
+    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).ok()?;
+    let size = tree.size();
+    let (sw, sh) = (size.width(), size.height());
+    if !(sw > 0.0 && sh > 0.0) {
+        return None;
+    }
+    let side = px as f32;
+    let scale = side / sw.max(sh);
+    let tx = (side - sw * scale) / 2.0;
+    let ty = (side - sh * scale) / 2.0;
+    let mut pixmap = tiny_skia::Pixmap::new(px, px)?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_row(scale, 0.0, 0.0, scale, tx, ty),
+        &mut pixmap.as_mut(),
+    );
+    // tiny-skia は premultiplied alpha。PNG は straight alpha なので戻してから書く
+    let rgba: Vec<u8> = pixmap
+        .pixels()
+        .iter()
+        .flat_map(|p| {
+            let c = p.demultiply();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        })
+        .collect();
+    let img = image::RgbaImage::from_raw(px, px, rgba)?;
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+        .ok()?;
+    Some(out)
+}
+
+/// ブランドごとの 64×64 PNG。初めて描く時に 1 度だけ全ブランドをラスタライズして使い回す。
+static BRAND_ICON_IMAGES: LazyLock<HashMap<BrandAgentIcon, Arc<gpui::Image>>> =
+    LazyLock::new(|| {
+        BrandAgentIcon::ALL
+            .into_iter()
+            .filter_map(|icon| {
+                let png = rasterize_brand_svg(&brand_icon_svg(icon)?, BRAND_ICON_RASTER_PX)?;
+                Some((
+                    icon,
+                    Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png)),
+                ))
+            })
+            .collect()
+    });
 
 fn non_empty_trimmed(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
@@ -1696,24 +1867,57 @@ fn non_empty_trimmed(raw: &str) -> Option<&str> {
     }
 }
 
-pub(crate) fn resolve_lane_agent_icon(agent: &str) -> Option<LaneAgentIcon> {
+/// model 名からベンダのブランドを決める（calculation）。`provider/` の前置きと大文字は無視する。
+/// ベンダが分からない model（空・`default`・未知の名前）は `None`。
+pub(crate) fn brand_from_model(model: &str) -> Option<BrandAgentIcon> {
+    let lower = non_empty_trimmed(model)?.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower).trim();
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|p| name.starts_with(p));
+    if starts(&["claude", "opus", "sonnet", "haiku", "fable"]) {
+        Some(BrandAgentIcon::Claude)
+    } else if starts(&["gemini"]) {
+        Some(BrandAgentIcon::Antigravity)
+    } else if starts(&["gpt-", "o1", "o3", "o4", "codex"]) {
+        Some(BrandAgentIcon::Codex)
+    } else if starts(&["grok"]) {
+        Some(BrandAgentIcon::Grok)
+    } else if starts(&["muse", "llama"]) {
+        Some(BrandAgentIcon::Muse)
+    } else {
+        None
+    }
+}
+
+/// session の agent からブランドを決める（calculation）。空・空白だけは `None`、未知の agent は `Unknown`。
+pub(crate) fn brand_from_agent(agent: &str) -> Option<BrandAgentIcon> {
     let normalized = non_empty_trimmed(agent)?.to_ascii_lowercase();
     Some(match normalized.as_str() {
-        "claude" | "hd" => LaneAgentIcon::Claude,
-        "codex" => LaneAgentIcon::Codex,
-        "agy" => LaneAgentIcon::Agy,
-        "grok" => LaneAgentIcon::Grok,
-        "muse" => LaneAgentIcon::Muse,
-        "opencode" => LaneAgentIcon::Builtin(CreoIconName::Code),
-        "vpcode" => LaneAgentIcon::Builtin(CreoIconName::Flask),
-        "shell" => LaneAgentIcon::Builtin(CreoIconName::Terminal),
-        _ => LaneAgentIcon::Builtin(CreoIconName::Robot),
+        "claude" | "hd" => BrandAgentIcon::Claude,
+        "codex" => BrandAgentIcon::Codex,
+        "agy" => BrandAgentIcon::Antigravity,
+        "grok" => BrandAgentIcon::Grok,
+        "muse" => BrandAgentIcon::Muse,
+        "opencode" => BrandAgentIcon::OpenCode,
+        "vpcode" => BrandAgentIcon::VpCode,
+        "shell" => BrandAgentIcon::Shell,
+        _ => BrandAgentIcon::Unknown,
     })
 }
 
-/// agent 未設定（空・空白のみ）でも必ずアイコンを返す版。Chat の Agent バッジ用で、未設定は `Robot` に倒す。
-pub(crate) fn resolve_agent_icon_or_robot(agent: &str) -> LaneAgentIcon {
-    resolve_lane_agent_icon(agent).unwrap_or(LaneAgentIcon::Builtin(CreoIconName::Robot))
+/// モデル名優先のブランド解決（calculation）。`model` からベンダが分かればそれ、分からなければ agent。
+/// どちらからも決まらない（agent が空で model も不明）ときは `None`（アイコンを出さない）。
+pub(crate) fn resolve_brand_agent_icon(agent: &str, model: Option<&str>) -> Option<BrandAgentIcon> {
+    model
+        .and_then(brand_from_model)
+        .or_else(|| brand_from_agent(agent))
+}
+
+/// 必ずアイコンを返す版。Chat の Agent バッジ用で、決まらなければ `Unknown`（`Robot`）に倒す。
+pub(crate) fn resolve_brand_agent_icon_or_robot(
+    agent: &str,
+    model: Option<&str>,
+) -> BrandAgentIcon {
+    resolve_brand_agent_icon(agent, model).unwrap_or(BrandAgentIcon::Unknown)
 }
 
 /// a11y（aria label）用の Engine 表示名。表は Settings の `ENGINE_LABELS` を正本として引き、
@@ -1738,25 +1942,48 @@ pub(crate) fn resolve_lane_session_agent(lane: &LaneInfo, session: u32) -> &str 
         .unwrap_or("")
 }
 
+/// ブランドアイコンを描く。`opacity` には行の消灯（`alpha.body`）などをそのまま渡す（画像だけが明るく
+/// 浮かないように）。Unknown と、万一ラスタライズできなかったものは `CreoIcon` を `neutral` で塗る。
+pub(crate) fn render_brand_agent_icon(
+    icon: BrandAgentIcon,
+    size_px: f32,
+    neutral: gpui::Hsla,
+    opacity: f32,
+) -> AnyElement {
+    use gpui::StyledImage as _;
+
+    let size = logical_px(size_px);
+    if let Some(image) = BRAND_ICON_IMAGES.get(&icon) {
+        return gpui::img(Arc::clone(image))
+            .size(size)
+            .flex_shrink_0()
+            .object_fit(gpui::ObjectFit::Contain)
+            .opacity(opacity)
+            .into_any_element();
+    }
+    let glyph = match icon {
+        BrandAgentIcon::Unknown => CreoIcon::new(CreoIconName::Robot),
+        other => CreoIcon::from_svg_bytes(Arc::<[u8]>::from(other.mask_svg_bytes())),
+    };
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .opacity(opacity)
+        .child(glyph.size(CreoIconSize::Custom(size)).color(neutral))
+        .into_any_element()
+}
+
+/// lane 行・Session Tab・Engine Strip の agent アイコン。agent が空で model のベンダも分からなければ `None`。
 pub(crate) fn render_lane_agent_icon(
     agent: &str,
+    model: Option<&str>,
     size_px: f32,
-    color: gpui::Hsla,
+    neutral: gpui::Hsla,
+    opacity: f32,
 ) -> Option<AnyElement> {
-    let icon = resolve_lane_agent_icon(agent)?
-        .into_creo_icon()
-        .size(CreoIconSize::Custom(logical_px(size_px)))
-        .color(color);
-
-    Some(
-        div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .opacity(0.85)
-            .child(icon)
-            .into_any_element(),
-    )
+    let icon = resolve_brand_agent_icon(agent, model)?;
+    Some(render_brand_agent_icon(icon, size_px, neutral, opacity))
 }
 
 pub(crate) fn resolve_lane_representative_session(
@@ -1806,12 +2033,28 @@ pub(crate) fn resolve_lane_model_label(
         .or_else(|| lane.sessions.as_ref().map(|r| r.root))
         .unwrap_or(1);
     let addr = lane.address.key();
-
-    // 1. Live ChatState (header_model -> codex_config selection/model)
-    if let Some(chat) = chat_models
+    let chat = chat_models
         .get(&addr)
-        .and_then(|sessions| sessions.get(&session_key))
-    {
+        .and_then(|sessions| sessions.get(&session_key));
+    resolve_session_model_label(effective_agent, entry, chat)
+}
+
+/// 会話の状態を持たない呼び出し側（Workspace の Session Tab / Split Pane Header）向け: session の
+/// 登録情報（ACP の options・保存済み settings）だけから model 名を引く（calculation）。
+pub(crate) fn resolve_session_entry_model_label(entry: &LaneSessionEntryWire) -> Option<String> {
+    resolve_session_model_label(non_empty_trimmed(&entry.agent), Some(entry), None)
+}
+
+/// 1 session の model 名（短縮済み）。live の会話 → ACP の options → 保存済みの settings の順に見る
+/// （calculation）。`agent` は settings の `settings[agent].model` を引くための実効 agent。
+/// Session Tab のように会話の状態を持たない呼び出し側は `chat` に `None` を渡す。
+pub(crate) fn resolve_session_model_label(
+    effective_agent: Option<&str>,
+    entry: Option<&LaneSessionEntryWire>,
+    chat: Option<&ChatState>,
+) -> Option<String> {
+    // 1. Live ChatState (header_model -> codex_config selection/model)
+    if let Some(chat) = chat {
         if let Some(model) = chat
             .header_model
             .as_deref()
@@ -2021,9 +2264,16 @@ fn render_lane_ground_meta_row(
     theme: &creo_ui_gpui::CreoTheme,
 ) -> Option<AnyElement> {
     let (agent, _entry) = resolve_lane_representative_session(lane);
-    let agent_icon = agent
-        .and_then(|a| render_lane_agent_icon(a, style.agent_icon_px, to_hsla(theme.text_tertiary)));
     let model_label = resolve_lane_model_label(lane, chat_models);
+    // モデル名優先のブランド色アイコン。消灯・非選択行の `alpha.body` は画像の opacity に直接掛け、
+    // 画像だけが明るく浮かないようにする（外側の箱では二重に掛けない）
+    let agent_icon = render_lane_agent_icon(
+        agent.unwrap_or(""),
+        model_label.as_deref(),
+        style.agent_icon_px,
+        to_hsla(theme.text_tertiary),
+        alpha.body,
+    );
     let git_parts = build_lane_git_meta_parts(lane, style.include_git_counters);
     let has_git = !git_parts.is_empty();
 
@@ -2045,12 +2295,7 @@ fn render_lane_ground_meta_row(
     }
 
     if let Some(icon_el) = agent_icon {
-        let mut icon_box = div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .opacity(alpha.body)
-            .child(icon_el);
+        let mut icon_box = div().flex_shrink_0().flex().items_center().child(icon_el);
         if model_label.is_none() && has_git {
             icon_box = icon_box.mr(logical_px(2.0));
         }
@@ -5734,6 +5979,9 @@ fn render_paused_shelf(
     Some(shelf.into_any_element())
 }
 
+/// ② 主リストの見出し（L-Peek）。稼働中の Repo を並べる層の短い呼び名。
+pub(crate) const PROCS_HEADER_LABEL: &str = "PROCs";
+
 /// `PROCESSINGS` の Repo の塊どうしの縦の間隔。
 const PROCESSINGS_GAP_PX: f32 = 3.0;
 /// 視界外 reveal を測れないまま試し続けるコマ数の上限（起動中で行がまだ無い等）。
@@ -5972,7 +6220,7 @@ fn render_processings_shelf(
                         .line_height(logical_px(14.0))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(to_rgba(theme.text_tertiary))
-                        .child("PROCESSINGS"),
+                        .child(PROCS_HEADER_LABEL),
                 )
                 .child(
                     div()
@@ -8446,97 +8694,292 @@ mod tests {
     }
 
     #[test]
-    fn resolve_lane_agent_icon_maps_all_known_agents_and_validates_embedded_svgs() {
-        assert_eq!(
-            resolve_lane_agent_icon("claude"),
-            Some(LaneAgentIcon::Claude)
-        );
-        assert_eq!(resolve_lane_agent_icon("hd"), Some(LaneAgentIcon::Claude));
-        assert_eq!(
-            resolve_lane_agent_icon(" Claude "),
-            Some(LaneAgentIcon::Claude)
-        );
-        assert_eq!(resolve_lane_agent_icon("codex"), Some(LaneAgentIcon::Codex));
-        assert_eq!(resolve_lane_agent_icon("agy"), Some(LaneAgentIcon::Agy));
-        assert_eq!(resolve_lane_agent_icon("grok"), Some(LaneAgentIcon::Grok));
-        assert_eq!(resolve_lane_agent_icon("muse"), Some(LaneAgentIcon::Muse));
-        assert_eq!(
-            resolve_lane_agent_icon("opencode"),
-            Some(LaneAgentIcon::Builtin(CreoIconName::Code))
-        );
-        assert_eq!(
-            resolve_lane_agent_icon("vpcode"),
-            Some(LaneAgentIcon::Builtin(CreoIconName::Flask))
-        );
-        assert_eq!(
-            resolve_lane_agent_icon("shell"),
-            Some(LaneAgentIcon::Builtin(CreoIconName::Terminal))
-        );
-        assert_eq!(
-            resolve_lane_agent_icon("custom-agent"),
-            Some(LaneAgentIcon::Builtin(CreoIconName::Robot))
-        );
-        assert_eq!(resolve_lane_agent_icon(""), None);
-        assert_eq!(resolve_lane_agent_icon("   "), None);
-
-        for kind in [
-            LaneAgentIcon::Claude,
-            LaneAgentIcon::Codex,
-            LaneAgentIcon::Agy,
-            LaneAgentIcon::Grok,
-            LaneAgentIcon::Muse,
-        ] {
-            let bytes = kind
-                .custom_svg_bytes()
-                .expect("custom brand icon must provide embedded SVG bytes");
-            let xml = std::str::from_utf8(bytes).expect("embedded SVG must be valid UTF-8");
-            assert!(xml.starts_with("<svg "), "{kind:?} must start with <svg");
-            assert!(xml.ends_with("</svg>"), "{kind:?} must end with </svg>");
-            assert!(
-                xml.contains(r##"fill="#000000""##),
-                "{kind:?} must normalize fill=\"#000000\" for GPUI resvg alpha tinting"
-            );
-            assert!(
-                !xml.contains("currentColor"),
-                "{kind:?} must not contain currentColor"
-            );
-            assert!(!xml.contains("1em"), "{kind:?} must not contain 1em");
-            assert!(
-                xml.contains(r#"width="24" height="24""#)
-                    || xml.contains(r#"width="256" height="256""#),
-                "{kind:?} must specify explicit numeric width and height"
+    fn brand_from_agent_maps_all_known_agents_and_blank_is_none() {
+        let cases = [
+            ("claude", BrandAgentIcon::Claude),
+            ("hd", BrandAgentIcon::Claude),
+            (" Claude ", BrandAgentIcon::Claude),
+            ("codex", BrandAgentIcon::Codex),
+            ("agy", BrandAgentIcon::Antigravity),
+            ("GROK", BrandAgentIcon::Grok),
+            ("muse ", BrandAgentIcon::Muse),
+            ("opencode", BrandAgentIcon::OpenCode),
+            ("VPCode", BrandAgentIcon::VpCode),
+            ("  shell", BrandAgentIcon::Shell),
+            ("custom-agent", BrandAgentIcon::Unknown),
+        ];
+        for (agent, expected) in cases {
+            assert_eq!(brand_from_agent(agent), Some(expected), "{agent:?}");
+            assert_eq!(
+                resolve_brand_agent_icon(agent, None),
+                Some(expected),
+                "{agent:?}"
             );
         }
+        assert_eq!(brand_from_agent(""), None);
+        assert_eq!(brand_from_agent("   "), None);
+        assert_eq!(resolve_brand_agent_icon("", None), None);
+    }
 
+    #[test]
+    fn brand_from_model_detects_vendor_prefixes_and_ignores_provider_and_case() {
+        let cases = [
+            ("claude-opus-4-6", Some(BrandAgentIcon::Claude)),
+            ("anthropic/claude-sonnet-4", Some(BrandAgentIcon::Claude)),
+            ("opus", Some(BrandAgentIcon::Claude)),
+            ("Sonnet[1m]", Some(BrandAgentIcon::Claude)),
+            ("haiku", Some(BrandAgentIcon::Claude)),
+            ("fable", Some(BrandAgentIcon::Claude)),
+            ("gemini-3-flash", Some(BrandAgentIcon::Antigravity)),
+            ("google/Gemini-4-carbon", Some(BrandAgentIcon::Antigravity)),
+            ("gpt-5.4", Some(BrandAgentIcon::Codex)),
+            ("openai/gpt-5-codex", Some(BrandAgentIcon::Codex)),
+            ("o1-preview", Some(BrandAgentIcon::Codex)),
+            ("o3-mini", Some(BrandAgentIcon::Codex)),
+            ("o4-mini", Some(BrandAgentIcon::Codex)),
+            ("codex-mini-latest", Some(BrandAgentIcon::Codex)),
+            ("grok-4", Some(BrandAgentIcon::Grok)),
+            ("xai/grok-code-fast", Some(BrandAgentIcon::Grok)),
+            ("muse-1", Some(BrandAgentIcon::Muse)),
+            ("meta/Llama-4-maverick", Some(BrandAgentIcon::Muse)),
+            ("", None),
+            ("   ", None),
+            ("default", None),
+            ("qwen3-coder", None),
+            ("gpt5", None),
+        ];
+        for (model, expected) in cases {
+            assert_eq!(brand_from_model(model), expected, "{model:?}");
+        }
+    }
+
+    #[test]
+    fn resolve_brand_agent_icon_prefers_model_vendor_and_falls_back_to_agent() {
+        // model のベンダが分かれば agent より優先
         assert_eq!(
-            LaneAgentIcon::Builtin(CreoIconName::Code).custom_svg_bytes(),
-            None
+            resolve_brand_agent_icon("opencode", Some("anthropic/claude-opus-4-5")),
+            Some(BrandAgentIcon::Claude)
+        );
+        assert_eq!(
+            resolve_brand_agent_icon("claude", Some("gpt-5-codex")),
+            Some(BrandAgentIcon::Codex)
+        );
+        assert_eq!(
+            resolve_brand_agent_icon("", Some("gemini-3-pro")),
+            Some(BrandAgentIcon::Antigravity)
+        );
+        assert_eq!(
+            resolve_brand_agent_icon("custom-agent", Some("grok-4")),
+            Some(BrandAgentIcon::Grok)
+        );
+        // 未設定・不明な model は agent に倒す
+        assert_eq!(
+            resolve_brand_agent_icon("codex", Some("default")),
+            Some(BrandAgentIcon::Codex)
+        );
+        assert_eq!(
+            resolve_brand_agent_icon("shell", Some("qwen3-coder")),
+            Some(BrandAgentIcon::Shell)
+        );
+        assert_eq!(
+            resolve_brand_agent_icon("muse", Some("")),
+            Some(BrandAgentIcon::Muse)
+        );
+        // どちらからも決まらなければ None（lane 行はアイコンを出さない）/ Robot（Chat バッジ）
+        assert_eq!(resolve_brand_agent_icon(" ", Some("qwen3-coder")), None);
+        assert_eq!(
+            resolve_brand_agent_icon_or_robot(" ", Some("qwen3-coder")),
+            BrandAgentIcon::Unknown
+        );
+        assert_eq!(
+            resolve_brand_agent_icon_or_robot("", None),
+            BrandAgentIcon::Unknown
+        );
+        assert_eq!(
+            resolve_brand_agent_icon_or_robot("custom-agent", None),
+            BrandAgentIcon::Unknown
+        );
+        assert_eq!(
+            resolve_brand_agent_icon_or_robot("", Some("haiku")),
+            BrandAgentIcon::Claude
         );
     }
 
     #[test]
-    fn resolve_agent_icon_or_robot_falls_back_to_robot_for_blank_agents() {
-        let known = [
-            ("claude", LaneAgentIcon::Claude),
-            (" HD ", LaneAgentIcon::Claude),
-            ("Codex", LaneAgentIcon::Codex),
-            ("agy", LaneAgentIcon::Agy),
-            ("GROK", LaneAgentIcon::Grok),
-            ("muse ", LaneAgentIcon::Muse),
-            ("opencode", LaneAgentIcon::Builtin(CreoIconName::Code)),
-            ("VPCode", LaneAgentIcon::Builtin(CreoIconName::Flask)),
-            ("  shell", LaneAgentIcon::Builtin(CreoIconName::Terminal)),
-        ];
-        for (agent, expected) in known {
-            assert_eq!(resolve_agent_icon_or_robot(agent), expected, "{agent:?}");
+    fn embedded_brand_masks_are_normalized_opaque_svgs() {
+        for icon in BrandAgentIcon::ALL {
+            let xml = std::str::from_utf8(icon.mask_svg_bytes())
+                .expect("embedded SVG must be valid UTF-8");
+            assert!(xml.starts_with("<svg "), "{icon:?} must start with <svg");
+            assert!(xml.ends_with("</svg>"), "{icon:?} must end with </svg>");
+            assert!(
+                xml.contains(BRAND_MASK_FILL),
+                "{icon:?} must carry fill=\"#000000\" so the brand fill can replace it"
+            );
+            assert!(!xml.contains("currentColor"), "{icon:?}");
+            assert!(svg_view_box_size(xml).is_some(), "{icon:?} needs a viewBox");
         }
-        for blank_or_unknown in ["", "   ", "custom-agent"] {
+    }
+
+    #[test]
+    fn brand_icon_svg_replaces_mask_fill_with_brand_colors() {
+        let expect_colors: [(BrandAgentIcon, &[&str]); 8] = [
+            (BrandAgentIcon::Claude, &["#D97757"]),
+            (
+                BrandAgentIcon::Antigravity,
+                &["#4285F4", "#34A853", "#FBBC04", "#EA4335"],
+            ),
+            (BrandAgentIcon::Codex, &["#3941FF", "#7A9DFF", "#B1A7FF"]),
+            (BrandAgentIcon::Grok, &["#F4F4F6", "#18181B"]),
+            (BrandAgentIcon::Muse, &["#0081FB", "#0064E0"]),
+            (BrandAgentIcon::OpenCode, &["#22D3EE"]),
+            (BrandAgentIcon::VpCode, &["#34D399"]),
+            (BrandAgentIcon::Shell, &["#94A3B8"]),
+        ];
+        for (icon, colors) in expect_colors {
+            let svg = brand_icon_svg(icon).expect("brand icon has a colored SVG");
+            assert!(
+                !svg.contains(BRAND_MASK_FILL),
+                "{icon:?} still has the mask fill"
+            );
+            for color in colors {
+                assert!(svg.contains(color), "{icon:?} must contain {color}");
+            }
+            let gradient = svg.contains("<linearGradient");
             assert_eq!(
-                resolve_agent_icon_or_robot(blank_or_unknown),
-                LaneAgentIcon::Builtin(CreoIconName::Robot),
-                "{blank_or_unknown:?}"
+                gradient,
+                matches!(
+                    icon,
+                    BrandAgentIcon::Antigravity | BrandAgentIcon::Codex | BrandAgentIcon::Muse
+                ),
+                "{icon:?} gradient presence"
+            );
+            if gradient {
+                assert!(
+                    svg.contains(&format!("url(#{BRAND_GRADIENT_ID})")),
+                    "{icon:?}"
+                );
+            }
+            // 背面のバッジは Grok だけ（白銀を Light テーマでも沈ませない）
+            assert_eq!(
+                svg.contains("<rect"),
+                icon == BrandAgentIcon::Grok,
+                "{icon:?}"
             );
         }
+        // Unknown はブランド色を持たない（テーマのニュートラル色で Robot を塗る）
+        assert_eq!(brand_icon_svg(BrandAgentIcon::Unknown), None);
+    }
+
+    #[test]
+    fn brand_icons_rasterize_to_64px_pngs_in_brand_color() {
+        fn decode(png: &[u8]) -> image::RgbaImage {
+            image::load_from_memory_with_format(png, image::ImageFormat::Png)
+                .expect("valid PNG")
+                .to_rgba8()
+        }
+        for icon in BrandAgentIcon::ALL {
+            let Some(svg) = brand_icon_svg(icon) else {
+                continue;
+            };
+            let png = rasterize_brand_svg(&svg, BRAND_ICON_RASTER_PX)
+                .unwrap_or_else(|| panic!("{icon:?} must rasterize"));
+            let img = decode(&png);
+            assert_eq!(img.dimensions(), (64, 64), "{icon:?}");
+            let opaque = img.pixels().filter(|p| p[3] == 255).count();
+            assert!(
+                opaque > 64,
+                "{icon:?} must paint solid pixels (got {opaque})"
+            );
+        }
+
+        // Claude はテラコッタ #D97757 一色で塗られる
+        let claude = decode(
+            &rasterize_brand_svg(
+                &brand_icon_svg(BrandAgentIcon::Claude).unwrap(),
+                BRAND_ICON_RASTER_PX,
+            )
+            .unwrap(),
+        );
+        assert!(
+            claude
+                .pixels()
+                .filter(|p| p[3] == 255)
+                .all(|p| (p[0], p[1], p[2]) == (0xD9, 0x77, 0x57)),
+            "Claude solid pixels must be terracotta"
+        );
+
+        // Grok は暗いバッジ（四隅の内側）の上に白銀
+        let grok = decode(
+            &rasterize_brand_svg(
+                &brand_icon_svg(BrandAgentIcon::Grok).unwrap(),
+                BRAND_ICON_RASTER_PX,
+            )
+            .unwrap(),
+        );
+        let inner = grok.get_pixel(32, 4);
+        assert_eq!(inner[3], 255, "badge must be opaque inside");
+        assert!(
+            inner[0] < 0x40 && inner[1] < 0x40 && inner[2] < 0x40,
+            "badge fill must be dark: {inner:?}"
+        );
+        assert!(
+            grok.pixels()
+                .any(|p| p[3] == 255 && p[0] > 0xE0 && p[1] > 0xE0 && p[2] > 0xE0),
+            "Grok glyph must be silver on the badge"
+        );
+        // キャッシュは Unknown 以外の全ブランドを持つ
+        assert_eq!(BRAND_ICON_IMAGES.len(), BrandAgentIcon::ALL.len() - 1);
+        assert!(!BRAND_ICON_IMAGES.contains_key(&BrandAgentIcon::Unknown));
+    }
+
+    #[test]
+    fn session_entry_model_label_reads_acp_options_then_settings_without_chat() {
+        let entry: LaneSessionEntryWire = serde_json::from_value(serde_json::json!({
+            "key": 3,
+            "agent": "opencode",
+            "mode": "gui",
+            "settings": {"opencode": {"model": "anthropic/claude-sonnet-4-20250514"}}
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_session_entry_model_label(&entry).as_deref(),
+            Some("claude-sonnet-4")
+        );
+        // Session Tab はこの model でブランドを決める（agent は opencode でも Claude）
+        assert_eq!(
+            resolve_brand_agent_icon(
+                &entry.agent,
+                resolve_session_entry_model_label(&entry).as_deref()
+            ),
+            Some(BrandAgentIcon::Claude)
+        );
+
+        let acp: LaneSessionEntryWire = serde_json::from_value(serde_json::json!({
+            "key": 1,
+            "agent": "agy",
+            "mode": "gui",
+            "acp_config": {"options": [{"id": "model", "current_value": "google/gemini-3-pro"}]},
+            "settings": {"agy": {"model": "gpt-5.4"}}
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_session_entry_model_label(&acp).as_deref(),
+            Some("gemini-3-pro")
+        );
+
+        let bare: LaneSessionEntryWire = serde_json::from_value(serde_json::json!({
+            "key": 2,
+            "agent": "shell",
+            "mode": "tui"
+        }))
+        .unwrap();
+        assert_eq!(resolve_session_entry_model_label(&bare), None);
+    }
+
+    #[test]
+    fn procs_header_label_is_the_short_name() {
+        assert_eq!(PROCS_HEADER_LABEL, "PROCs");
     }
 
     #[test]

@@ -2978,6 +2978,136 @@ pub fn build_new_pane_choices(
     out
 }
 
+// ── Chat ピルの Settle（`vp-rhythm` の一段遷移） ─────────────────────────────────────────────
+
+/// 稼働中（Figure）→ 落ち着いた面（Ground）へ一段で落ちる時間（秒）。
+pub const PILL_SETTLE_SECS: f64 = 0.29;
+
+/// Settle の対象になるピル（session の中での識別）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PillId {
+    /// Status Header の状態ピル
+    Status,
+    /// Activity グループ（先頭 item の id）
+    ActivityGroup(u64),
+    /// Tool 行のバッジ
+    Tool(u64),
+    /// Thinking 行
+    Thinking(u64),
+    /// Plan の `done/total`
+    Plan,
+}
+
+/// どのペインのどのピルか（`(lane, session, pill)`）。
+pub type PillSettleKey = (String, u32, PillId);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PillPhase {
+    /// 稼働中として最後に描いたペインの描画回（epoch）
+    Active { epoch: u64 },
+    /// 完了を観測して Settle 中（開始時刻は `ambient_elapsed_secs`）
+    Settling { started_at: f64 },
+}
+
+/// Chat ピルの Settle の状態（data）と、その進め方（calculation）。
+///
+/// - 稼働中として観測したピルだけを覚える。初めて見た時に既に完了していたピル（過去ログ・
+///   開いた瞬間の履歴）は覚えず、最初から Settled（`1.0`）で静止させる
+/// - 稼働中 → 完了の切り替わりを、そのペインの直前の描画回で稼働中を見ていた時だけ Settle させる
+///   （折り畳み中に終わった Tool を後で開いても動かさない）
+/// - Settle が終わったら即座に忘れる。残るのは稼働中のピルだけなので、描画の要求（RAF）は
+///   [`Self::has_live_settle`] が真の間だけで、静止時は 0
+#[derive(Debug, Default)]
+pub struct PillSettleTracker {
+    phases: HashMap<PillSettleKey, PillPhase>,
+    /// ペイン（`(lane, session)`）ごとの描画回
+    pane_epochs: HashMap<(String, u32), u64>,
+}
+
+impl PillSettleTracker {
+    /// ペインを描き始める時に呼ぶ。描画回を進め、そのペインの古い記録を捨てる
+    /// （直前の描画回より前に稼働中だったもの = 見えていなかったもの、終わった Settle）。
+    pub fn begin_pane(&mut self, lane: &str, session: u32, now: f64) {
+        let epoch = {
+            let e = self
+                .pane_epochs
+                .entry((lane.to_string(), session))
+                .or_insert(0);
+            *e = e.wrapping_add(1);
+            *e
+        };
+        self.phases.retain(|(l, s, _), phase| {
+            if l != lane || *s != session {
+                return match phase {
+                    PillPhase::Settling { started_at } => now - *started_at < PILL_SETTLE_SECS,
+                    PillPhase::Active { .. } => true,
+                };
+            }
+            match phase {
+                PillPhase::Active { epoch: seen } => epoch.wrapping_sub(*seen) <= 2,
+                PillPhase::Settling { started_at } => now - *started_at < PILL_SETTLE_SECS,
+            }
+        });
+    }
+
+    /// ピルを 1 つ観測して、Settle の線形の進み `t`（`0.0` = Figure、`1.0` = Settled）を返す。
+    /// 稼働中は常に `0.0`。`reduced_motion` では遷移せず即 `1.0`。
+    pub fn observe(
+        &mut self,
+        key: PillSettleKey,
+        active: bool,
+        now: f64,
+        reduced_motion: bool,
+    ) -> f32 {
+        let epoch = self
+            .pane_epochs
+            .get(&(key.0.clone(), key.1))
+            .copied()
+            .unwrap_or(0);
+        if active {
+            self.phases.insert(key, PillPhase::Active { epoch });
+            return 0.0;
+        }
+        match self.phases.get(&key).copied() {
+            None => 1.0,
+            Some(PillPhase::Active { epoch: seen }) => {
+                // 直前の描画回（並列表示で同じ session を 2 枚描く分の余裕を見て 2 回前まで）に
+                // 稼働中を見ていたライブのピルだけ Settle させる
+                if reduced_motion || epoch.wrapping_sub(seen) > 2 {
+                    self.phases.remove(&key);
+                    1.0
+                } else {
+                    self.phases
+                        .insert(key, PillPhase::Settling { started_at: now });
+                    0.0
+                }
+            }
+            Some(PillPhase::Settling { started_at }) => {
+                let t = ((now - started_at) / PILL_SETTLE_SECS) as f32;
+                if reduced_motion || !t.is_finite() || t >= 1.0 {
+                    self.phases.remove(&key);
+                    1.0
+                } else {
+                    t.max(0.0)
+                }
+            }
+        }
+    }
+
+    /// まだ終わっていない Settle があるか（描画を要求し続けるのはこの間だけ）。
+    #[must_use]
+    pub fn has_live_settle(&self, now: f64) -> bool {
+        self.phases.values().any(|phase| {
+            matches!(phase, PillPhase::Settling { started_at } if now - *started_at < PILL_SETTLE_SECS)
+        })
+    }
+
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.phases.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4054,5 +4184,108 @@ mod tests {
         assert!(!liner_wide.contains('\n'));
         assert!(liner_wide.chars().count() > 80);
         assert!(liner_wide.chars().count() <= 160);
+    }
+
+    // ── PillSettleTracker ──
+
+    fn pill(id: PillId) -> PillSettleKey {
+        ("vp/lane/lead".to_string(), 1, id)
+    }
+
+    #[test]
+    fn already_completed_pills_start_settled_without_motion() {
+        let mut t = PillSettleTracker::default();
+        t.begin_pane("vp/lane/lead", 1, 10.0);
+        // 過去ログの完了済みピルは初回から 1.0 で、何も覚えない（RAF 0）
+        for id in [PillId::Tool(1), PillId::ActivityGroup(2), PillId::Status] {
+            assert_eq!(t.observe(pill(id), false, 10.0, false), 1.0);
+        }
+        assert_eq!(t.tracked(), 0);
+        assert!(!t.has_live_settle(10.0));
+    }
+
+    #[test]
+    fn live_pill_settles_once_then_forgets_and_stops_requesting_frames() {
+        let mut t = PillSettleTracker::default();
+        let key = pill(PillId::Tool(7));
+        t.begin_pane("vp/lane/lead", 1, 0.0);
+        assert_eq!(t.observe(key.clone(), true, 0.0, false), 0.0);
+        assert!(
+            !t.has_live_settle(0.0),
+            "稼働中は Settle の描画要求をしない"
+        );
+
+        // 次の描画回で完了を観測 → Settle 開始（まだ Figure）
+        t.begin_pane("vp/lane/lead", 1, 1.0);
+        assert_eq!(t.observe(key.clone(), false, 1.0, false), 0.0);
+        assert!(t.has_live_settle(1.0));
+
+        // 途中は 0 < t < 1 で単調に進む
+        t.begin_pane("vp/lane/lead", 1, 1.1);
+        let mid = t.observe(key.clone(), false, 1.1, false);
+        assert!(mid > 0.0 && mid < 1.0, "{mid}");
+        t.begin_pane("vp/lane/lead", 1, 1.2);
+        let later = t.observe(key.clone(), false, 1.2, false);
+        assert!(later > mid, "{later} > {mid}");
+
+        // 時間を過ぎたら 1.0 で確定して忘れる → RAF 0
+        t.begin_pane("vp/lane/lead", 1, 1.0 + PILL_SETTLE_SECS);
+        assert_eq!(
+            t.observe(key.clone(), false, 1.0 + PILL_SETTLE_SECS, false),
+            1.0
+        );
+        assert_eq!(t.tracked(), 0);
+        assert!(!t.has_live_settle(1.0 + PILL_SETTLE_SECS));
+        // 以後は静止のまま
+        assert_eq!(t.observe(key, false, 5.0, false), 1.0);
+    }
+
+    #[test]
+    fn reduced_motion_snaps_to_settled_immediately() {
+        let mut t = PillSettleTracker::default();
+        let key = pill(PillId::Status);
+        t.begin_pane("vp/lane/lead", 1, 0.0);
+        assert_eq!(t.observe(key.clone(), true, 0.0, true), 0.0);
+        t.begin_pane("vp/lane/lead", 1, 0.5);
+        assert_eq!(t.observe(key, false, 0.5, true), 1.0);
+        assert_eq!(t.tracked(), 0);
+        assert!(!t.has_live_settle(0.5));
+    }
+
+    #[test]
+    fn pill_hidden_while_completing_does_not_animate_when_shown_again() {
+        let mut t = PillSettleTracker::default();
+        let key = pill(PillId::Tool(3));
+        t.begin_pane("vp/lane/lead", 1, 0.0);
+        t.observe(key.clone(), true, 0.0, false);
+        // グループを畳んでいる間（Tool は描かれない）に描画回が進む
+        for i in 1..=3 {
+            t.begin_pane("vp/lane/lead", 1, f64::from(i));
+        }
+        assert_eq!(t.tracked(), 0, "見えていない稼働中の記録は捨てる");
+        // 開き直した時には既に完了 → 静止
+        assert_eq!(t.observe(key, false, 4.0, false), 1.0);
+        assert!(!t.has_live_settle(4.0));
+    }
+
+    #[test]
+    fn reactivated_pill_returns_to_figure_and_other_panes_are_isolated() {
+        let mut t = PillSettleTracker::default();
+        let key = pill(PillId::Status);
+        t.begin_pane("vp/lane/lead", 1, 0.0);
+        t.observe(key.clone(), true, 0.0, false);
+        t.begin_pane("vp/lane/lead", 1, 0.1);
+        assert_eq!(t.observe(key.clone(), false, 0.1, false), 0.0);
+        // Settle の途中で再び稼働 → Figure に戻る
+        t.begin_pane("vp/lane/lead", 1, 0.15);
+        assert_eq!(t.observe(key.clone(), true, 0.15, false), 0.0);
+        assert!(!t.has_live_settle(0.15));
+
+        // 別ペイン（別 session）の同じ PillId は混ざらない
+        let other: PillSettleKey = ("vp/lane/lead".to_string(), 2, PillId::Status);
+        t.begin_pane("vp/lane/lead", 2, 0.2);
+        assert_eq!(t.observe(other, false, 0.2, false), 1.0);
+        // 他ペインの描画は lead/1 の稼働中の記録を捨てない
+        assert_eq!(t.tracked(), 1);
     }
 }

@@ -175,6 +175,8 @@ pub(crate) struct EngineStripNotice {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct EngineStripModel {
     pub(crate) agent: String,
+    /// 先頭のブランド色アイコンを決める model 名（モデル名優先。分からなければ agent に倒す）。
+    pub(crate) brand_model: Option<String>,
     pub(crate) chips: Vec<EngineChip>,
     pub(crate) notices: Vec<EngineStripNotice>,
 }
@@ -195,8 +197,14 @@ pub(crate) fn build_engine_strip(
     chat: &ChatState,
 ) -> EngineStripModel {
     let agent = entry.map(|e| e.agent.clone()).unwrap_or_default();
+    let brand_model = crate::ui::lanes_panel::resolve_session_model_label(
+        Some(agent.trim()).filter(|a| !a.is_empty()),
+        entry,
+        Some(chat),
+    );
     let mut model = EngineStripModel {
         agent: agent.clone(),
+        brand_model,
         ..EngineStripModel::default()
     };
 
@@ -852,8 +860,10 @@ pub(crate) fn render_engine_strip(
 
     if let Some(icon) = crate::ui::lanes_panel::render_lane_agent_icon(
         &model.agent,
+        model.brand_model.as_deref(),
         12.0,
         to_hsla(theme.text_secondary),
+        1.0,
     ) {
         row = row.child(div().flex_shrink_0().child(icon));
     }
@@ -1151,6 +1161,30 @@ mod tests {
         assert_eq!(
             composer_sweep_activity(&awaiting, false),
             AmbientFlowActivity::NeedsYou
+        );
+    }
+
+    #[test]
+    fn brand_model_prefers_live_model_and_falls_back_to_session_settings() {
+        let mut chat = ChatState::default();
+        chat.header_model = Some("anthropic/claude-opus-4-6-20260514".into());
+        let m = build_engine_strip(Some(&entry("opencode")), &chat);
+        assert_eq!(m.brand_model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(
+            crate::ui::lanes_panel::resolve_brand_agent_icon(&m.agent, m.brand_model.as_deref()),
+            Some(crate::ui::lanes_panel::BrandAgentIcon::Claude)
+        );
+
+        let mut e = entry("codex");
+        e.settings = Some(serde_json::json!({ "codex": { "model": "gpt-5.4" } }));
+        let m = build_engine_strip(Some(&e), &ChatState::default());
+        assert_eq!(m.brand_model.as_deref(), Some("gpt-5.4"));
+
+        let m = build_engine_strip(Some(&entry("shell")), &ChatState::default());
+        assert_eq!(m.brand_model, None);
+        assert_eq!(
+            crate::ui::lanes_panel::resolve_brand_agent_icon(&m.agent, m.brand_model.as_deref()),
+            Some(crate::ui::lanes_panel::BrandAgentIcon::Shell)
         );
     }
 }
