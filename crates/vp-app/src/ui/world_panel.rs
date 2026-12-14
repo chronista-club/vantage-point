@@ -37,7 +37,7 @@ pub(crate) fn hub_tone_and_summary(act: &ActivitySnapshot) -> (HubTone, String) 
         "disconnected" => (HubTone::Down, "切断".to_string()),
         "connected" | "online" => {
             if act.hub_auth == "anonymous" {
-                return (HubTone::Connected, "未ログイン（匿名）".to_string());
+                return (HubTone::Connected, "未連携（匿名）".to_string());
             }
             let total = act.hub_nodes.len();
             if total == 0 {
@@ -73,9 +73,47 @@ pub(crate) fn hub_is_configured(act: &ActivitySnapshot) -> bool {
     act.node_online && !act.hub.is_empty() && act.hub != "disabled"
 }
 
+pub(crate) fn hub_auth_state(act: &ActivitySnapshot) -> &str {
+    act.auth_targets
+        .get("hub")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(act.hub_auth.as_str())
+}
+
 pub(crate) fn hub_is_authenticated(act: &ActivitySnapshot) -> bool {
-    act.auth_targets.get("hub").map(String::as_str) == Some("valid")
-        || (!act.hub_auth.is_empty() && act.hub_auth != "anonymous" && act.hub_auth != "none")
+    matches!(hub_auth_state(act), "valid" | "credentialed")
+}
+
+pub(crate) fn hub_auth_button_label(in_flight: Option<&str>, state: &str) -> &'static str {
+    if in_flight == Some("hub") {
+        "キャンセル"
+    } else {
+        match state {
+            "valid" | "credentialed" => "解除",
+            "expired" => "再連携",
+            _ => "連携する",
+        }
+    }
+}
+
+pub(crate) fn hub_cta_copy(in_flight: bool, state: &str) -> (&'static str, &'static str) {
+    if in_flight {
+        (
+            "ブラウザで Chronista Hub の連携手続きを進めています…",
+            "キャンセル",
+        )
+    } else if state == "expired" {
+        (
+            "Chronista Hub の連携期限が切れています。再連携すると接続中の World ノードが表示されます。",
+            "Chronista Hub と再連携",
+        )
+    } else {
+        (
+            "Chronista Hub に未連携です。連携すると接続中の World ノードが表示されます。",
+            "Chronista Hub と連携する",
+        )
+    }
 }
 
 pub(crate) fn auth_action_ipc(in_flight: Option<&str>, target: &str, valid: bool) -> String {
@@ -389,16 +427,11 @@ pub(crate) fn render_world_panel(shell: &VpShell, cx: &mut Context<VpShell>) -> 
     let (hub_tone, hub_text) = hub_tone_and_summary(act);
     let hub_dot = hub_presence_state(hub_tone);
     let hub_configured = hub_is_configured(act);
+    let hub_state = hub_auth_state(act);
     let hub_authed = hub_is_authenticated(act);
     let hub_in_flight = act.auth_in_flight.as_deref() == Some("hub");
 
-    let hub_auth_label = if hub_in_flight {
-        "キャンセル"
-    } else if hub_authed {
-        "ログアウト"
-    } else {
-        "ログイン"
-    };
+    let hub_auth_label = hub_auth_button_label(act.auth_in_flight.as_deref(), hub_state);
     let hub_ipc = auth_action_ipc(act.auth_in_flight.as_deref(), "hub", hub_authed);
 
     let mut hub_header = div()
@@ -420,7 +453,7 @@ pub(crate) fn render_world_panel(shell: &VpShell, cx: &mut Context<VpShell>) -> 
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(to_rgba(theme.text_secondary))
                         .truncate()
-                        .child(SharedString::from(format!("Hub · {hub_text}"))),
+                        .child(SharedString::from(format!("Chronista Hub · {hub_text}"))),
                 ),
         );
 
@@ -448,6 +481,7 @@ pub(crate) fn render_world_panel(shell: &VpShell, cx: &mut Context<VpShell>) -> 
 
     if hub_configured && !hub_authed {
         let login_ipc = auth_action_ipc(act.auth_in_flight.as_deref(), "hub", false);
+        let (cta_desc, cta_btn_label) = hub_cta_copy(hub_in_flight, hub_state);
         nodes_col = nodes_col.child(
             CreoSurface::new()
                 .elevation(SurfaceElevation::Card)
@@ -462,31 +496,20 @@ pub(crate) fn render_world_panel(shell: &VpShell, cx: &mut Context<VpShell>) -> 
                     div()
                         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                         .text_color(to_rgba(theme.text_secondary))
-                        .child(if hub_in_flight {
-                            "ブラウザで Hub 認証を待機中…"
-                        } else {
-                            "Hub に未ログインです。ログインすると接続中の World ノードが表示されます。"
-                        }),
+                        .child(cta_desc),
                 )
                 .child(
-                    CreoButton::new(
-                        "world-hub-login-cta",
-                        if hub_in_flight {
-                            "認証をキャンセル"
+                    CreoButton::new("world-hub-login-cta", cta_btn_label)
+                        .variant(if hub_in_flight {
+                            CreoButtonVariant::Secondary
                         } else {
-                            "Hub にログイン"
-                        },
-                    )
-                    .variant(if hub_in_flight {
-                        CreoButtonVariant::Secondary
-                    } else {
-                        CreoButtonVariant::Primary
-                    })
-                    .size(CreoButtonSize::S)
-                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                        shell.send_sidebar_ipc(&login_ipc);
-                        cx.notify();
-                    })),
+                            CreoButtonVariant::Primary
+                        })
+                        .size(CreoButtonSize::S)
+                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                            shell.send_sidebar_ipc(&login_ipc);
+                            cx.notify();
+                        })),
                 ),
         );
     }
@@ -670,7 +693,7 @@ mod tests {
         act.hub_auth = "anonymous".into();
         let (tone, text) = hub_tone_and_summary(&act);
         assert_eq!(tone, HubTone::Connected);
-        assert!(text.contains("未ログイン"));
+        assert_eq!(text, "未連携（匿名）");
         assert!(!hub_is_authenticated(&act));
 
         act.hub_auth = "valid".into();
@@ -684,6 +707,34 @@ mod tests {
         assert_eq!(tone, HubTone::Connected);
         assert!(text.contains("studio-mac"));
         assert!(hub_is_authenticated(&act));
+
+        act.auth_targets.insert("hub".into(), "expired".into());
+        assert!(!hub_is_authenticated(&act));
+        act.auth_targets.insert("hub".into(), "credentialed".into());
+        assert!(hub_is_authenticated(&act));
+    }
+
+    #[test]
+    fn hub_auth_button_and_cta_use_service_integration_vocabulary() {
+        assert_eq!(hub_auth_button_label(Some("hub"), "none"), "キャンセル");
+        assert_eq!(hub_auth_button_label(None, "valid"), "解除");
+        assert_eq!(hub_auth_button_label(None, "credentialed"), "解除");
+        assert_eq!(hub_auth_button_label(None, "expired"), "再連携");
+        assert_eq!(hub_auth_button_label(None, "none"), "連携する");
+        assert_eq!(hub_auth_button_label(None, "anonymous"), "連携する");
+        assert_eq!(hub_auth_button_label(None, ""), "連携する");
+
+        let (desc, btn) = hub_cta_copy(false, "none");
+        assert!(desc.contains("Chronista Hub") && desc.contains("未連携"));
+        assert_eq!(btn, "Chronista Hub と連携する");
+
+        let (desc_exp, btn_exp) = hub_cta_copy(false, "expired");
+        assert!(desc_exp.contains("Chronista Hub") && desc_exp.contains("再連携"));
+        assert_eq!(btn_exp, "Chronista Hub と再連携");
+
+        let (desc_flight, btn_flight) = hub_cta_copy(true, "none");
+        assert!(desc_flight.contains("Chronista Hub") && desc_flight.contains("連携"));
+        assert_eq!(btn_flight, "キャンセル");
     }
 
     #[test]
