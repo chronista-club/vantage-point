@@ -17,7 +17,10 @@ use creo_ui_gpui::{
     CreoIcon, CreoIconName, CreoIconSize, CreoTheme, logical_px, readable_brand_text, to_hsla,
     to_rgba,
 };
-use gpui::{AnyElement, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, div};
+use gpui::{
+    AnyElement, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div,
+};
 
 /// ヘッダーのバッジの一辺（px）。横の `CreoPill`（S = 文字 11px・上下 2px。行高 φ での計算で約 22px）より小さく、
 /// 縦位置はヘッダー行の `items_center` で中央に揃える。

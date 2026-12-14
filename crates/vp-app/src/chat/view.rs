@@ -1234,6 +1234,23 @@ pub(crate) fn settle_pill_paint(theme: &CreoTheme, tone: PillTone, u: f32) -> Se
             to_rgba(theme.semantic_error),
         ),
     };
+    // `u = 0 / 1` は端点そのもの。`a + (b - a) * 1` は f32 で `0.4` が `0.39999998` になる。
+    if u == 0.0 {
+        return SettlePillPaint {
+            bg: figure.0,
+            fg: figure.1,
+            shadow: figure.2,
+            offset: PILL_FIGURE_SHADOW_PX,
+        };
+    }
+    if u == 1.0 {
+        return SettlePillPaint {
+            bg: ground.0,
+            fg: ground.1,
+            shadow: ground.2,
+            offset: PILL_GROUND_SHADOW_PX,
+        };
+    }
     let lerp = |a: f32, b: f32| a + (b - a) * u;
     SettlePillPaint {
         bg: mix_rgba(figure.0, ground.0, u),
