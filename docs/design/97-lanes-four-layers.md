@@ -92,10 +92,10 @@ repo に焼き込まず、mako の checkout の `.vp/sub-files.kdl` に置く（
 - `.vp.kdl` 自体も、実体（symlink を辿った先）が repo の中の通常ファイルで 64 KiB 以下のときだけ読む
   （`/dev/zero` への symlink や FIFO で読み込みが終わらない、を防ぐ。種別は open の前に見る）。`icon` / `model` の型の不正（`icon 42`、
   引数なしの `model` 等）もその node だけを落とす
-- ラスターは縦横 4096px を超えるものを decode しない（上の表）
+- ラスターは縦横 4096px を超えるものを decode しない（下の「メディアと描き方」）
 - SVG の `<image href>` / `<feImage>` は辿らない（usvg の既定は href を file path として読む）。color は
-  参照を解決しない設定で描き、mask は同じ設定で一度 parse して usvg の writer で書き直したものを gpui に渡す
-- `.vp.kdl` 由来の `symlink` / `copy` / `symlink-pattern` も、絶対 path と `..` を含むものは落とす
+  参照を解決しない設定で parse した木から描き、mask は同じ木を usvg の writer で書き直したものを gpui に渡す
+- `.vp.kdl` 由来の `symlink` / `copy` / `symlink-pattern` も、絶対 path と `..` を含むものは落とす。`base-ref` は `git fetch origin <base>` に渡るので、`-` で始まる値（option 注入）は落とす
 - `post-setup` は `.vp.kdl` に書けば `vp lane new` で実行される（Q1 の裁定どおり）。clone した repo の
   `.vp.kdl` に書かれたコマンドも走る。npm の script と同じく、実行前の確認（`mise trust` のようなもの）は無い
 
@@ -107,12 +107,14 @@ repo に焼き込まず、mako の checkout の `.vp/sub-files.kdl` に置く（
 | `.icns` | 純 Rust のチャンクパーサで PNG チャンクだけを候補にし、64px に近いもの（拡大になる小さい方は距離を 4 倍に見て、縮小で済む大きい方に寄せる）を選ぶ。旧形式（RLE・JPEG 2000）しか無ければ出さない |
 | `*.appiconset` | `Contents.json` の `size × scale` から 64px に近い PNG を選ぶ。合わなければ実ファイルの PNG 幅（先頭 24 bytes の IHDR だけを読む、見るのは 64 エントリまで）で選び、本体は選んだ 1 枚だけ読む |
 | SVG `mode="color"` / auto で多色 | resvg で長辺 64px の PNG に描いて（縦横比は保つ）、色のまま描く。gpui の SVG 画像は SVG 自身の大きさで描くため、表示に見合う大きさへここで揃える |
-| SVG `mode="mask"` / auto で単色 | `currentColor` を黒にし、外部参照を落として書き直してから `CreoIcon::from_svg_bytes` でテーマ色に tint |
+| SVG `mode="mask"` / auto で単色 | 外部参照を落として parse した木を書き戻し、`CreoIcon::from_svg_bytes` でテーマ色に tint |
 | `preset="…"` | `UserChatIcon` の slug と creo-ui 組み込みの slug 表。未知の slug は出さない |
 | `.luau` | Wave 1 は受け口だけ（何も出さない） |
 
-auto の判定: グラデーション・pattern・埋め込み画像・filter があれば多色。`fill` / `stroke` / `stop-color` の色
-（`none` / `transparent` / `currentColor` を除く）が 2 種類以上でも多色。それ以外は単色。
+auto の判定: SVG は信頼できない設定の usvg で 1 回だけ parse し、その木で判定する（文字列を自前で走査しない）。
+グラデーション・pattern・filter・画像があれば多色。塗り / 線の色を集め、2 色目が見つかった時点で多色と
+決める（木の大きさに対して線形）。`currentColor` は usvg が解決した色として数える。それ以外は単色。
+mask は同じ木を usvg の writer で書き戻したものを gpui に渡す。
 
 画像は行の文字色のアルファを不透明度に使う（消灯・非選択の行で画像だけが明るく浮かないように）。
 
@@ -139,7 +141,7 @@ auto の判定: グラデーション・pattern・埋め込み画像・filter �
 `.vp.kdl` とアセットの mtime を持つ。
 
 - 前回の確認から 2.5 秒（`RECHECK_INTERVAL`）未満なら `stat` もしない（`vp-rhythm` の 60fps の席替え中も同じ）
-- 過ぎていれば `.vp.kdl` とアセット（path-jail を通した実体）の mtime だけを見て、変わった時だけ読み直す（`*.appiconset` は中のファイルを含めた最新の mtime）
+- 過ぎていれば `.vp.kdl` とアセットの mtime だけを見て、変わった時だけ読み直す。アセットは `.vp.kdl` に書かれた path そのものを symlink を辿らずに stat する（後から作られた・消えた・symlink を付け替えた、を拾う。repo の外の実体は stat しない）。`*.appiconset` は中のエントリ（64 件まで）を含めた最新の mtime
 - 読み込み（decode・縮小）は描画スレッドで同期に行う。起きるのは初回と変更時だけ
 - 再読込のための timer は持たない。描画が起きた時にだけ確かめるので、静止時に frame を要求しない
   （変更は次に描画が起きた時に出る）

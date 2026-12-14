@@ -208,7 +208,14 @@ fn manifest_to_sub_config(m: vp_paths::manifest::RepoManifest) -> SubConfig {
         copies: keep_inside("copy", m.copies),
         symlink_patterns: keep_inside("symlink-pattern", m.symlink_patterns),
         post_setup: m.post_setup,
-        base_ref: m.base_ref,
+        // `git fetch origin <base>` に渡るので、`-` で始まる値（`--upload-pack=…` 等の option 注入）は落とす
+        base_ref: m.base_ref.filter(|b| {
+            let ok = !b.trim_start().starts_with('-');
+            if !ok {
+                tracing::warn!(".vp.kdl: base-ref \"{b}\" を無視: `-` で始まる ref は受け付けない");
+            }
+            ok
+        }),
     }
 }
 
@@ -816,6 +823,20 @@ symlink-pattern "**/*.local.*"
         assert_eq!(cfg.symlinks, vec!["ok.toml"]);
         assert!(cfg.copies.is_empty());
         assert!(cfg.symlink_patterns.is_empty());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn vp_kdl_base_ref_option_injection_is_dropped() {
+        let tmp = test_dir("vpkdl-base-ref-dash");
+        let _ = fs::create_dir_all(&tmp);
+        fs::write(
+            tmp.join(".vp.kdl"),
+            "base-ref \"--upload-pack=touch /tmp/x\"\n",
+        )
+        .unwrap();
+        let cfg = load_config(&tmp).unwrap();
+        assert_eq!(cfg.base_ref, None);
         let _ = fs::remove_dir_all(&tmp);
     }
 

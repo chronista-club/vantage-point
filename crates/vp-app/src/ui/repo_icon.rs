@@ -2,7 +2,7 @@
 //!
 //! - data: [`ResolvedRepoIcon`]（描画できる形に解決済みのアイコン）、[`RepoBadge`]（表示名の上書き + アイコン）
 //! - calculations: [`icns_best_png`]（`.icns` から PNG チャンクを選ぶ）、[`appiconset_best`]（`Contents.json` から選ぶ）、
-//!   [`svg_is_monochrome`]（SVG の自動判定）、[`preset_icon`]（組み込みの slug 表）
+//!   `tree_is_monochrome`（usvg の木から SVG の単色を判定）、[`preset_icon`]（組み込みの slug 表）
 //! - actions: [`resolve_icon`]（ファイルを読んで解決する）、[`RepoIconCache::badge`]（スロットル付きの再読込）
 //! - 描画: [`render_repo_icon`]
 //!
@@ -189,62 +189,55 @@ pub fn appiconset_best(contents_json: &str) -> Option<String> {
     best.map(|(_, f)| f)
 }
 
-/// SVG が単色（テーマ色で tint してよい）か。
+/// 信頼できない SVG を一度だけ parse する（[`untrusted_svg_options`]）。単色の判定・mask の書き直し・
+/// カラーのラスタライズはすべてこの木から行い、SVG の文字列を自前で走査しない（判定を usvg に揃え、
+/// 手書きの文字列走査で計算量や解釈がずれる、を避ける）。
+fn parse_untrusted_svg(svg: &[u8]) -> Option<resvg::usvg::Tree> {
+    resvg::usvg::Tree::from_data(svg, &untrusted_svg_options()).ok()
+}
+
+/// SVG（usvg の木）が単色（テーマ色で tint してよい）か。
 ///
-/// グラデーション・pattern・埋め込み画像があれば多色。`fill` / `stroke` / `stop-color` に現れる色を
-/// 集め（`none` / `transparent` / `currentColor` は数えない）、2 色以上あれば多色とみなす。
+/// グラデーション・pattern・filter・画像があれば多色。塗り / 線の色を集め、2 色目が見つかった時点で
+/// 多色と決める（木の大きさに対して線形）。`currentColor` は usvg が解決済みの色として現れる。
 #[must_use]
-pub fn svg_is_monochrome(svg: &str) -> bool {
-    let lower = svg.to_ascii_lowercase();
-    if ["gradient", "<pattern", "<image", "<filter"]
-        .iter()
-        .any(|k| lower.contains(k))
-    {
-        return false;
-    }
-    let mut colors: Vec<String> = Vec::new();
-    for key in [
-        "fill=\"",
-        "stroke=\"",
-        "fill='",
-        "stroke='",
-        "fill:",
-        "stroke:",
-        "stop-color",
-    ] {
-        let mut rest = lower.as_str();
-        while let Some(i) = rest.find(key) {
-            rest = &rest[i + key.len()..];
-            let value: String = rest
-                .trim_start_matches([':', '=', '"', '\'', ' '])
-                .chars()
-                .take_while(|c| !matches!(c, '"' | '\'' | ';' | ' ' | '>' | '/'))
-                .collect();
-            if value.is_empty() || matches!(value.as_str(), "none" | "transparent" | "currentcolor")
-            {
-                continue;
-            }
-            if !colors.contains(&value) {
-                colors.push(value);
+fn tree_is_monochrome(tree: &resvg::usvg::Tree) -> bool {
+    use resvg::usvg::{Node, Paint};
+    let mut first: Option<resvg::usvg::Color> = None;
+    // 深い入れ子でも stack を溢れさせないよう、再帰でなく明示的な stack で辿る
+    let mut stack: Vec<&resvg::usvg::Group> = vec![tree.root()];
+    while let Some(group) = stack.pop() {
+        if !group.filters().is_empty() {
+            return false;
+        }
+        for node in group.children() {
+            match node {
+                Node::Group(g) => stack.push(g),
+                Node::Text(t) => stack.push(t.flattened()),
+                Node::Image(_) => return false,
+                Node::Path(path) => {
+                    let paints = path
+                        .fill()
+                        .map(|f| f.paint())
+                        .into_iter()
+                        .chain(path.stroke().map(|s| s.paint()));
+                    for paint in paints {
+                        match paint {
+                            Paint::Color(c) => match first {
+                                None => first = Some(*c),
+                                Some(f) if f != *c => return false,
+                                Some(_) => {}
+                            },
+                            Paint::LinearGradient(_)
+                            | Paint::RadialGradient(_)
+                            | Paint::Pattern(_) => return false,
+                        }
+                    }
+                }
             }
         }
     }
-    colors.len() <= 1
-}
-
-/// mask として描く SVG を正規化する（`currentColor` を黒に）。gpui の `svg()` はアルファだけを使うので、
-/// 色の値そのものは結果に効かないが、`currentColor` の解決を描画器に任せず固定色にしておく。
-#[must_use]
-pub fn normalize_mask_svg(svg: &str) -> String {
-    let mut out = String::with_capacity(svg.len());
-    let mut rest = svg;
-    while let Some(i) = rest.to_ascii_lowercase().find("currentcolor") {
-        out.push_str(&rest[..i]);
-        out.push_str("#000000");
-        rest = &rest[i + "currentcolor".len()..];
-    }
-    out.push_str(rest);
-    out
+    true
 }
 
 /// 組み込みアイコンの slug 表（`icon preset="…"`）。Chat のユーザーアイコンのプリセットも同じ slug で使える。
@@ -329,24 +322,20 @@ fn untrusted_svg_options() -> resvg::usvg::Options<'static> {
     }
 }
 
-/// mask として gpui に渡す SVG を、外部参照を落とした形に書き直す。
+/// mask として gpui に渡す SVG（外部参照を落とした木を usvg の writer で書き戻したもの）。
 ///
-/// gpui の `svg()` は自分の usvg 設定（既定の resolver）で parse するので、渡す前に
-/// [`untrusted_svg_options`] で一度 parse し、usvg の writer で書き戻したものを渡す。
-fn sanitize_mask_svg(svg: &str) -> Option<String> {
-    use resvg::usvg;
-    let normalized = normalize_mask_svg(svg);
-    let tree = usvg::Tree::from_data(normalized.as_bytes(), &untrusted_svg_options()).ok()?;
-    Some(tree.to_string(&usvg::WriteOptions::default()))
+/// gpui の `svg()` は自分の usvg 設定（既定の resolver）で parse し直すので、元の bytes ではなく
+/// [`untrusted_svg_options`] で parse 済みの木から書き戻した文字列を渡す。
+fn mask_svg_from_tree(tree: &resvg::usvg::Tree) -> String {
+    tree.to_string(&resvg::usvg::WriteOptions::default())
 }
 
-/// フルカラー SVG を一辺 [`RASTER_MAX_PX`] に収まるよう縦横比を保って PNG に描く。
+/// フルカラー SVG（usvg の木）を一辺 [`RASTER_MAX_PX`] に収まるよう縦横比を保って PNG に描く。
 ///
 /// gpui の `Image`（SVG）は SVG 自身の大きさ × 1.0 で描くので、`width="1024"` なら 1024px の texture を
 /// 13pt に縮めて荒れ、`width="16"` なら引き伸ばしてぼやける。ここで表示に見合う大きさに揃える。
-fn rasterize_color_svg(svg: &[u8]) -> Option<Vec<u8>> {
-    use resvg::{tiny_skia, usvg};
-    let tree = usvg::Tree::from_data(svg, &untrusted_svg_options()).ok()?;
+fn rasterize_svg_tree(tree: &resvg::usvg::Tree) -> Option<Vec<u8>> {
+    use resvg::tiny_skia;
     let size = tree.size();
     let (sw, sh) = (size.width(), size.height());
     if !(sw > 0.0 && sh > 0.0) {
@@ -357,7 +346,7 @@ fn rasterize_color_svg(svg: &[u8]) -> Option<Vec<u8>> {
     let h = ((sh * scale).round() as u32).clamp(1, RASTER_MAX_PX);
     let mut pixmap = tiny_skia::Pixmap::new(w, h)?;
     resvg::render(
-        &tree,
+        tree,
         tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
@@ -479,19 +468,18 @@ pub fn resolve_icon(repo_root: &Path, spec: &IconSourceSpec) -> Option<ResolvedR
             raster_icon(&read_appiconset(repo_root, path)?, image::ImageFormat::Png)
         }
         IconSourceSpec::Svg { path, mode } => {
-            let bytes = read_jailed(repo_root, path)?;
-            let text = String::from_utf8(bytes).ok()?;
+            let tree = parse_untrusted_svg(&read_jailed(repo_root, path)?)?;
             let as_mask = match mode {
                 IconMode::Mask => true,
                 IconMode::Color => false,
-                IconMode::Auto => svg_is_monochrome(&text),
+                IconMode::Auto => tree_is_monochrome(&tree),
             };
             if as_mask {
                 Some(ResolvedRepoIcon::Mask(Arc::from(
-                    sanitize_mask_svg(&text)?.into_bytes(),
+                    mask_svg_from_tree(&tree).into_bytes(),
                 )))
             } else {
-                let png = rasterize_color_svg(text.as_bytes())?;
+                let png = rasterize_svg_tree(&tree)?;
                 Some(ResolvedRepoIcon::Image(Arc::new(gpui::Image::from_bytes(
                     gpui::ImageFormat::Png,
                     png,
@@ -505,17 +493,37 @@ fn mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// アセットの変化を見る mtime。ディレクトリ（`*.appiconset`）は中のファイルも含めた最新の mtime
-/// （同じ名前で PNG を上書きしてもディレクトリの mtime は変わらないため）。
-fn asset_mtime(path: &Path) -> Option<SystemTime> {
-    let own = mtime(path)?;
-    if !path.is_dir() {
+/// 変化を見張るアセット。`.vp.kdl` に書かれた repo 内の path そのもの（読み込み時に実在しなくてよい）。
+#[derive(Debug, Clone)]
+struct AssetWatch {
+    path: PathBuf,
+    /// `*.appiconset` なら中のエントリの mtime も見る。
+    scan_children: bool,
+}
+
+/// アセットの変化を見る mtime（calculation に近い action。stat だけで中身は読まない）。
+///
+/// - path 自身は `symlink_metadata` で見る（symlink を辿らない。作成・削除・symlink の付け替えを拾い、
+///   repo の外の実体を stat しない）
+/// - `*.appiconset` が本物のディレクトリなら、中のエントリ（これも辿らない）の最新 mtime を含める
+///   （同じ名前で PNG を上書きしてもディレクトリの mtime は変わらないため）。見るのは
+///   [`APPICONSET_SCAN_MAX`] 件まで
+/// - 無ければ `None`（後で作られれば `Some` に変わるので読み直しが起きる）
+fn asset_mtime(watch: &AssetWatch) -> Option<SystemTime> {
+    let meta = fs::symlink_metadata(&watch.path).ok()?;
+    let own = meta.modified().ok()?;
+    if !watch.scan_children || !meta.is_dir() {
         return Some(own);
     }
-    let newest_child = fs::read_dir(path)
+    let newest_child = fs::read_dir(&watch.path)
         .ok()?
         .flatten()
-        .filter_map(|e| e.metadata().and_then(|m| m.modified()).ok())
+        .take(APPICONSET_SCAN_MAX)
+        .filter_map(|e| {
+            fs::symlink_metadata(e.path())
+                .and_then(|m| m.modified())
+                .ok()
+        })
         .max();
     Some(newest_child.map_or(own, |c| c.max(own)))
 }
@@ -532,8 +540,8 @@ struct Entry {
     badge: RepoBadge,
     checked_at: Instant,
     fingerprint: Fingerprint,
-    /// アセットの実体 path（`icon` が path を持つ時）。mtime を見る先。
-    asset: Option<PathBuf>,
+    /// 変化を見張るアセット（`icon` が path を持つ時）。
+    asset: Option<AssetWatch>,
 }
 
 /// repo ごとの [`RepoBadge`] のキャッシュ。`VpShell` が 1 つ持つ。
@@ -561,7 +569,7 @@ impl RepoIconCache {
         if let Some(e) = self.entries.get_mut(repo_path) {
             let current = Fingerprint {
                 manifest: manifest_mtime,
-                asset: e.asset.as_deref().and_then(asset_mtime),
+                asset: e.asset.as_ref().and_then(asset_mtime),
             };
             if current == e.fingerprint {
                 e.checked_at = now;
@@ -583,12 +591,14 @@ impl RepoIconCache {
         };
         let (name, icon, asset) = match parsed {
             Some(m) => {
-                // mtime を見る先も jail を通した実体（repo の外を指す symlink を 2.5 秒ごとに走査しない）
-                let asset = m
-                    .icon
-                    .as_ref()
-                    .and_then(IconSourceSpec::path)
-                    .and_then(|p| manifest::resolve_jailed(root, p, "icon").ok());
+                // 見張る先は `.vp.kdl` に書かれた path そのもの。実在しなくても見張る（後から作られたアイコンを
+                // 拾う）。中身を読むのは resolve_icon（path-jail を通す）だけ
+                let asset = m.icon.as_ref().and_then(|spec| {
+                    spec.path().map(|p| AssetWatch {
+                        path: root.join(p),
+                        scan_children: matches!(spec, IconSourceSpec::AppIconSet { .. }),
+                    })
+                });
                 let icon = m.icon.as_ref().and_then(|spec| resolve_icon(root, spec));
                 (m.name, icon, asset)
             }
@@ -597,7 +607,7 @@ impl RepoIconCache {
         Entry {
             fingerprint: Fingerprint {
                 manifest: manifest_mtime,
-                asset: asset.as_deref().and_then(asset_mtime),
+                asset: asset.as_ref().and_then(asset_mtime),
             },
             badge: RepoBadge { name, icon },
             checked_at: now,
@@ -757,7 +767,9 @@ mod tests {
             let svg = format!(
                 r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}"><rect width="{w}" height="{h}" fill="#f00"/><rect width="1" height="1" fill="#00f"/></svg>"##
             );
-            let png = rasterize_color_svg(svg.as_bytes()).expect("描ける");
+            let png =
+                rasterize_svg_tree(&parse_untrusted_svg(svg.as_bytes()).expect("parse できる"))
+                    .expect("描ける");
             let (pw, ph) = decode_with_gpui(gpui::ImageFormat::Png, png);
             assert_eq!(
                 pw.max(ph),
@@ -766,7 +778,7 @@ mod tests {
             );
             assert_eq!(pw * h, ph * w, "縦横比を保つ");
         }
-        assert!(rasterize_color_svg(b"<not svg").is_none());
+        assert!(parse_untrusted_svg(b"<not svg").is_none());
     }
 
     #[test]
@@ -855,39 +867,63 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn svg_mode_auto_detection() {
-        assert!(
-            svg_is_monochrome(r#"<svg><path d="M0 0"/></svg>"#),
-            "fill 未指定"
-        );
-        assert!(svg_is_monochrome(
-            r##"<svg fill="#000000"><path fill="#000000" d="M0"/></svg>"##
-        ));
-        assert!(svg_is_monochrome(
-            r#"<svg><path fill="currentColor" stroke="none"/></svg>"#
-        ));
-        assert!(svg_is_monochrome(
-            r#"<svg><path style="fill:#fff;stroke:none"/></svg>"#
-        ));
-        assert!(!svg_is_monochrome(
-            r##"<svg><path fill="#f00"/><path fill="#0f0"/></svg>"##
-        ));
-        assert!(!svg_is_monochrome(
-            r##"<svg><defs><linearGradient id="g"/></defs><path fill="url(#g)"/></svg>"##
-        ));
-        assert!(!svg_is_monochrome(r#"<svg><radialGradient/></svg>"#));
-        assert!(!svg_is_monochrome(
-            r##"<svg><path fill="#000" stroke="#f00"/></svg>"##
-        ));
+    fn mono(body: &str) -> bool {
+        let svg =
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8">{body}</svg>"#);
+        tree_is_monochrome(&parse_untrusted_svg(svg.as_bytes()).expect("parse できる"))
     }
 
     #[test]
-    fn mask_svg_normalizes_current_color() {
-        assert_eq!(
-            normalize_mask_svg(r#"<path fill="currentColor" stroke="CURRENTCOLOR"/>"#),
-            r##"<path fill="#000000" stroke="#000000"/>"##
+    fn svg_mode_auto_detection() {
+        assert!(mono(r#"<path d="M0 0h4v4z"/>"#), "fill 未指定（既定の黒）");
+        assert!(mono(
+            r##"<g fill="#000000"><path fill="#000000" d="M0 0h4v4z"/></g>"##
+        ));
+        assert!(mono(
+            r#"<path fill="currentColor" stroke="none" d="M0 0h4v4z"/>"#
+        ));
+        assert!(mono(
+            r#"<path style="fill:#fff;stroke:none" d="M0 0h4v4z"/>"#
+        ));
+        assert!(
+            mono(r##"<path fill="#f00" d="M0 0h4v4z"/><path fill="red" d="M4 4h4v4z"/>"##),
+            "同じ色の別表記"
         );
+        assert!(!mono(
+            r##"<path fill="#f00" d="M0 0h4v4z"/><path fill="#0f0" d="M4 4h4v4z"/>"##
+        ));
+        assert!(!mono(
+            r##"<defs><linearGradient id="g"><stop offset="0" stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient></defs><path fill="url(#g)" d="M0 0h4v4z"/>"##
+        ));
+        assert!(!mono(
+            r##"<path fill="#000" stroke="#f00" d="M0 0h4v4z"/>"##
+        ));
+        assert!(
+            !mono(
+                r##"<g><g><g><path fill="#000" d="M0 0h4v4z"/></g></g><path fill="#00f" d="M4 4h4v4z"/></g>"##
+            ),
+            "入れ子の中の 2 色目も見る"
+        );
+    }
+
+    #[test]
+    fn many_colors_stop_at_the_second_color() {
+        // 色が何万種類あっても 2 色目で打ち切る（文字列を自前で走査しない）
+        let body: String = (0..20_000)
+            .map(|i| format!(r##"<path fill="#{:06x}" d="M0 0h1v1z"/>"##, i))
+            .collect();
+        assert!(!mono(&body));
+    }
+
+    #[test]
+    fn mask_svg_is_rewritten_from_the_parsed_tree() {
+        let tree = parse_untrusted_svg(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><path fill="currentColor" d="M0 0h4v4z"/></svg>"#,
+        )
+        .unwrap();
+        let out = mask_svg_from_tree(&tree);
+        assert!(!out.to_ascii_lowercase().contains("currentcolor"), "{out}");
+        assert!(out.contains("<path"), "{out}");
     }
 
     #[test]
@@ -895,12 +931,12 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         fs::write(
             repo.path().join("m.svg"),
-            r#"<svg><path fill="currentColor"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><path fill="currentColor" d="M0 0h4v4z"/></svg>"#,
         )
         .unwrap();
         fs::write(
             repo.path().join("c.svg"),
-            r##"<svg><path fill="#f00"/><path fill="#00f"/></svg>"##,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><path fill="#f00" d="M0 0h4v4z"/><path fill="#00f" d="M4 4h4v4z"/></svg>"##,
         )
         .unwrap();
         let svg = |p: &str, mode| IconSourceSpec::Svg {
@@ -951,7 +987,8 @@ mod tests {
         let (auto, mask) = rx
             .recv_timeout(Duration::from_secs(10))
             .expect("外部参照を辿らずにすぐ返る");
-        assert!(matches!(auto, Some(ResolvedRepoIcon::Image(_))));
+        // 解決しない <image> は木から落ちるので、残った黒い path だけを見て auto は単色（mask）になる
+        assert!(matches!(auto, Some(ResolvedRepoIcon::Mask(_))));
         let Some(ResolvedRepoIcon::Mask(bytes)) = mask else {
             panic!("mask は外部参照を落として描ける");
         };
@@ -1096,6 +1133,55 @@ mod tests {
             .unwrap();
         let _ = cache.badge(&root, t0 + RECHECK_INTERVAL);
         assert_eq!(cache.loads, 2, "中の PNG だけが変わっても読み直す");
+    }
+
+    #[test]
+    fn cache_picks_up_an_icon_created_after_the_manifest() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().to_str().unwrap().to_string();
+        fs::write(
+            repo.path().join(manifest::MANIFEST_FILE),
+            "icon \"late.png\"\n",
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        let mut cache = RepoIconCache::default();
+        assert!(cache.badge(&root, t0).icon.is_none(), "まだ無い");
+        fs::write(repo.path().join("late.png"), tiny_png(4, 4)).unwrap();
+        assert!(
+            cache.badge(&root, t0 + RECHECK_INTERVAL).icon.is_some(),
+            ".vp.kdl を触らなくても、後から作ったアイコンを拾う"
+        );
+        fs::remove_file(repo.path().join("late.png")).unwrap();
+        assert!(
+            cache.badge(&root, t0 + RECHECK_INTERVAL * 2).icon.is_none(),
+            "消えたら文字だけに戻る"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_notices_symlink_retarget_inside_repo() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().to_str().unwrap().to_string();
+        fs::write(repo.path().join("a.png"), tiny_png(4, 4)).unwrap();
+        fs::write(repo.path().join("b.png"), tiny_png(6, 6)).unwrap();
+        std::os::unix::fs::symlink(repo.path().join("a.png"), repo.path().join("i.png")).unwrap();
+        fs::write(
+            repo.path().join(manifest::MANIFEST_FILE),
+            "icon \"i.png\"\n",
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        let mut cache = RepoIconCache::default();
+        let _ = cache.badge(&root, t0);
+        assert_eq!(cache.loads, 1);
+        // 付け替え（新しい link は新しい mtime を持つ）
+        std::thread::sleep(Duration::from_millis(20));
+        fs::remove_file(repo.path().join("i.png")).unwrap();
+        std::os::unix::fs::symlink(repo.path().join("b.png"), repo.path().join("i.png")).unwrap();
+        let _ = cache.badge(&root, t0 + RECHECK_INTERVAL);
+        assert_eq!(cache.loads, 2, "symlink の付け替えで読み直す");
     }
 
     #[test]
