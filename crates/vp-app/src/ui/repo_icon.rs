@@ -4,7 +4,7 @@
 //! - calculations: [`icns_best_png`]（`.icns` から PNG チャンクを選ぶ）、[`appiconset_best`]（`Contents.json` から選ぶ）、
 //!   `tree_is_monochrome`（usvg の木から SVG の単色を判定）、[`preset_icon`]（組み込みの slug 表）
 //! - actions: [`resolve_icon`]（ファイルを読んで解決する）、[`RepoIconCache::badge`]（スロットル付きの再読込）
-//! - 描画: [`render_repo_icon`]
+//! - 描画: [`render_repo_icon`]（Luau は [`super::repo_icon_luau`] の `gpui::canvas`）
 //!
 //! `.vp.kdl` の解析は `vp_paths::manifest` が単一正本。GUI は daemon を通さず自分で読むので、
 //! アイコンの変更は daemon の再起動なしに反映される。
@@ -27,6 +27,10 @@ use creo_ui_gpui::{CreoIcon, CreoIconName, CreoIconSize, logical_px};
 use gpui::{AnyElement, Hsla, IntoElement, ObjectFit, Styled, StyledImage, img};
 use vp_paths::manifest::{self, IconMode, IconSourceSpec, RepoManifest};
 
+use super::repo_icon_luau::{
+    IconPalette, IconRhythm, IconState, LuauIconCtx, LuauIconProgram, MAX_LUAU_SCRIPT_BYTES,
+    render_luau_icon,
+};
 use crate::chat::user_icon::UserChatIcon;
 
 /// 同じ repo の `.vp.kdl` / アセットを確かめ直す最短間隔。
@@ -60,6 +64,8 @@ pub enum ResolvedRepoIcon {
     Mask(Arc<[u8]>),
     /// テーマ色で tint する creo-ui 組み込みアイコン。
     Builtin(CreoIconName),
+    /// sandbox の Luau VM が返す図形を `gpui::canvas` で描く手続き的アイコン。
+    Luau(Arc<LuauIconProgram>),
 }
 
 impl std::fmt::Debug for ResolvedRepoIcon {
@@ -68,6 +74,7 @@ impl std::fmt::Debug for ResolvedRepoIcon {
             Self::Image(i) => write!(f, "Image({:?}, {} bytes)", i.format(), i.bytes().len()),
             Self::Mask(b) => write!(f, "Mask({} bytes)", b.len()),
             Self::Builtin(n) => write!(f, "Builtin({n:?})"),
+            Self::Luau(p) => write!(f, "Luau({p:?})"),
         }
     }
 }
@@ -433,26 +440,51 @@ fn raster_icon(bytes: &[u8], format: image::ImageFormat) -> Option<ResolvedRepoI
 
 // ── actions ──────────────────────────────────────────────────────────────────────────────────
 
-fn read_capped(path: &Path) -> Option<Vec<u8>> {
+fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
     let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_ASSET_BYTES {
+    if !meta.is_file() || meta.len() > cap {
         return None;
     }
     // 確認の後に伸びたファイルでも上限 + 1 byte までしか読まない
     let mut out = Vec::new();
     std::io::Read::read_to_end(
-        &mut std::io::Read::take(fs::File::open(path).ok()?, MAX_ASSET_BYTES + 1),
+        &mut std::io::Read::take(fs::File::open(path).ok()?, cap + 1),
         &mut out,
     )
     .ok()?;
-    (out.len() as u64 <= MAX_ASSET_BYTES).then_some(out)
+    (out.len() as u64 <= cap).then_some(out)
 }
 
 fn read_jailed(repo_root: &Path, rel: &str) -> Option<Vec<u8>> {
+    read_jailed_capped(repo_root, rel, MAX_ASSET_BYTES)
+}
+
+fn read_jailed_capped(repo_root: &Path, rel: &str, cap: u64) -> Option<Vec<u8>> {
     match manifest::resolve_jailed(repo_root, rel, "icon") {
-        Ok(path) => read_capped(&path),
+        Ok(path) => read_capped(&path, cap),
         Err(e) => {
             tracing::warn!("{e} ({})", repo_root.display());
+            None
+        }
+    }
+}
+
+/// `.luau` を path-jail を通して読み（上限 [`MAX_LUAU_SCRIPT_BYTES`]）、sandbox の VM で評価する。
+fn luau_icon(repo_root: &Path, rel: &str) -> Option<ResolvedRepoIcon> {
+    let Some(bytes) = read_jailed_capped(repo_root, rel, MAX_LUAU_SCRIPT_BYTES as u64) else {
+        tracing::warn!(
+            "repo icon: {rel} を読めない（無い・大きすぎる（上限 {MAX_LUAU_SCRIPT_BYTES} bytes）・repo の外）"
+        );
+        return None;
+    };
+    let Ok(source) = String::from_utf8(bytes) else {
+        tracing::warn!("repo icon: {rel} が UTF-8 でない");
+        return None;
+    };
+    match LuauIconProgram::compile(rel, &source) {
+        Ok(p) => Some(ResolvedRepoIcon::Luau(Arc::new(p))),
+        Err(e) => {
+            tracing::warn!("repo icon: {rel}: {e}");
             None
         }
     }
@@ -503,13 +535,12 @@ fn read_png_header_width(path: &Path) -> Option<u32> {
     png_width(&head)
 }
 
-/// `icon` の指定を描画できる形に解決する。読めない・壊れている・Wave 1 で未対応（Luau）なら `None`。
+/// `icon` の指定を描画できる形に解決する。読めない・壊れているなら `None`。
 #[must_use]
 pub fn resolve_icon(repo_root: &Path, spec: &IconSourceSpec) -> Option<ResolvedRepoIcon> {
     match spec {
         IconSourceSpec::Preset { slug } => preset_icon(slug),
-        // Wave 2 で gpui::canvas の手続き描画を差し込む。今は何も出さない（文字だけ）。
-        IconSourceSpec::Luau { .. } => None,
+        IconSourceSpec::Luau { path } => luau_icon(repo_root, path),
         IconSourceSpec::Png { path } => {
             raster_icon(&read_jailed(repo_root, path)?, image::ImageFormat::Png)
         }
@@ -696,25 +727,93 @@ pub const REPO_ICON_GROUND_PX: f32 = 11.0;
 pub const REPO_ICON_PAUSED_PX: f32 = 13.0;
 pub const REPO_ICON_WORKSPACE_PX: f32 = 11.5;
 
-/// [`RepoBadge`] にアイコンがあれば描いた要素（無ければ `None` = 何も出さない）。
+/// アイコンを描く場所の文脈。Luau アイコンの `render(ctx)` に渡す状態と、名前付きの色の実体。
+///
+/// 画像・mask・組み込みのアイコンは使わない（tint だけで描く）。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RepoIconCtx {
+    pub luau: LuauIconCtx,
+    pub palette: IconPalette,
+}
+
+impl RepoIconCtx {
+    /// `theme` から dark / light と色を取り、Repo の状態を添える。`rhythm` は `vp-rhythm` が動いている時
+    /// だけ [`IconRhythm::sample`] で取り、それ以外は [`IconRhythm::STILL`] を渡す。
+    #[must_use]
+    pub fn new(
+        theme: &creo_ui_gpui::CreoTheme,
+        state: IconState,
+        sub_count: usize,
+        active: bool,
+        rhythm: IconRhythm,
+    ) -> Self {
+        let dark = creo_ui_gpui::CreoThemeId::from_id(theme.id).is_none_or(|id| id.is_dark());
+        Self {
+            luau: LuauIconCtx {
+                state,
+                sub_count: u32::try_from(sub_count).unwrap_or(u32::MAX),
+                active,
+                dark,
+                rhythm: if state == IconState::Paused {
+                    IconRhythm::STILL
+                } else {
+                    rhythm
+                },
+            },
+            palette: IconPalette::from_theme(theme),
+        }
+    }
+}
+
+/// 稼働の状態（[`super::ambient_path::AmbientFlowActivity`]）→ アイコンの状態と拍。
+///
+/// 拍は `activity` がフレームを要求する時（稼働中・応答待ちで reduced motion でない）だけ取る。
+/// アイコン自身はフレームを要求しないので、拍が進むのはその部品が要求したフレームに相乗りした時だけ。
+#[must_use]
+pub(crate) fn icon_state_from_activity(
+    activity: super::ambient_path::AmbientFlowActivity,
+    tuning: super::ambient_path::AmbientTuning,
+) -> (IconState, IconRhythm) {
+    use super::ambient_path::AmbientFlowActivity as A;
+    let state = match activity {
+        A::NeedsYou => IconState::NeedsYou,
+        A::Active => IconState::Working,
+        A::Calm | A::Focused => IconState::Idle,
+    };
+    let rhythm = IconRhythm::sample(
+        activity.animates(tuning),
+        super::ambient_path::ambient_elapsed_secs(),
+        super::ambient_path::safe_bpm(tuning.bpm),
+    );
+    (state, rhythm)
+}
+
+/// [`RepoBadge`] にアイコンがあれば描いた要素（無ければ `None` = 何も出さない。Luau が何も返さない・
+/// 失敗した時も `None`）。
 #[must_use]
 pub fn repo_icon_element(
     badge: &RepoBadge,
     size_px: f32,
     tint: impl Into<Hsla>,
+    ctx: &RepoIconCtx,
 ) -> Option<AnyElement> {
     badge
         .icon
         .as_ref()
-        .map(|icon| render_repo_icon(icon, size_px, tint.into()))
+        .and_then(|icon| render_repo_icon(icon, size_px, tint.into(), ctx))
 }
 
-/// Repo 名の直前に置くアイコン。mask / 組み込みは `tint` で塗り、画像は `tint` のアルファを不透明度に使う
-/// （消灯・非選択の行で画像だけが明るく浮かないように）。
+/// Repo 名の直前に置くアイコン。mask / 組み込み / Luau は `tint` で塗り、画像は `tint` のアルファを
+/// 不透明度に使う（消灯・非選択の行で画像だけが明るく浮かないように）。
 #[must_use]
-pub fn render_repo_icon(icon: &ResolvedRepoIcon, size_px: f32, tint: Hsla) -> AnyElement {
+pub fn render_repo_icon(
+    icon: &ResolvedRepoIcon,
+    size_px: f32,
+    tint: Hsla,
+    ctx: &RepoIconCtx,
+) -> Option<AnyElement> {
     let size = logical_px(size_px);
-    match icon {
+    Some(match icon {
         ResolvedRepoIcon::Image(image) => img(Arc::clone(image))
             .size(size)
             .flex_shrink_0()
@@ -730,7 +829,10 @@ pub fn render_repo_icon(icon: &ResolvedRepoIcon, size_px: f32, tint: Hsla) -> An
             .size(CreoIconSize::Custom(size))
             .color(tint)
             .into_any_element(),
-    }
+        ResolvedRepoIcon::Luau(program) => {
+            return render_luau_icon(program, size_px, tint, &ctx.luau, ctx.palette);
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1166,6 +1268,177 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// docs/design/97 に載せているサンプル（そのまま動くことを確かめる）。
+    const SAMPLE_LUAU: &str = r#"
+-- icons/repo.luau — 状態で色が変わり、稼働中は拍に合わせて弧が回る
+function render(ctx)
+  local color = "muted"
+  if ctx.state == "working" then color = "accent"
+  elseif ctx.state == "needs_you" then color = "warning"
+  elseif ctx.state == "paused" then color = "muted" end
+  local out = {
+    { kind = "circle", x = 0.5, y = 0.5, r = 0.42, stroke = color, width = 0.1 },
+    { kind = "circle", x = 0.5, y = 0.5, r = 0.16, fill = color },
+  }
+  if ctx.rhythm.active then
+    local a = ctx.rhythm.phase * 2 * math.pi
+    out[#out + 1] = { kind = "arc", x = 0.5, y = 0.5, r = 0.42, start = a, sweep = math.pi / 2, stroke = "tint", width = 0.14 }
+  end
+  for i = 1, math.min(ctx.sub_count, 4) do
+    out[#out + 1] = { kind = "rect", x = 0.06 + (i - 1) * 0.24, y = 0.9, w = 0.16, h = 0.08, fill = "info" }
+  end
+  return out
+end
+"#;
+
+    fn luau_prims(icon: &ResolvedRepoIcon, ctx: LuauIconCtx) -> usize {
+        let ResolvedRepoIcon::Luau(p) = icon else {
+            panic!("Luau に解決する: {icon:?}")
+        };
+        p.primitives(&ctx).len()
+    }
+
+    #[test]
+    fn luau_icon_resolves_and_reacts_to_ctx() {
+        let repo = tempfile::tempdir().unwrap();
+        fs::create_dir_all(repo.path().join("icons")).unwrap();
+        fs::write(repo.path().join("icons/repo.luau"), SAMPLE_LUAU).unwrap();
+        let spec = IconSourceSpec::Luau {
+            path: "icons/repo.luau".into(),
+        };
+        let icon = resolve_icon(repo.path(), &spec).expect("解決できる");
+        let idle = LuauIconCtx::default();
+        assert_eq!(luau_prims(&icon, idle), 2);
+        let busy = LuauIconCtx {
+            state: IconState::Working,
+            sub_count: 9,
+            rhythm: IconRhythm {
+                active: true,
+                phase: 0.25,
+            },
+            ..idle
+        };
+        assert_eq!(luau_prims(&icon, busy), 2 + 1 + 4);
+    }
+
+    #[test]
+    fn luau_icon_size_cap_and_broken_scripts_show_nothing() {
+        let repo = tempfile::tempdir().unwrap();
+        let spec = |p: &str| IconSourceSpec::Luau { path: p.into() };
+        let big = format!(
+            "function render() return {{}} end\n--{}",
+            "x".repeat(MAX_LUAU_SCRIPT_BYTES)
+        );
+        fs::write(repo.path().join("big.luau"), big).unwrap();
+        assert!(resolve_icon(repo.path(), &spec("big.luau")).is_none());
+        fs::write(repo.path().join("bad.luau"), "function render(").unwrap();
+        assert!(resolve_icon(repo.path(), &spec("bad.luau")).is_none());
+        fs::write(repo.path().join("bin.luau"), [0xff, 0xfe, 0x00]).unwrap();
+        assert!(resolve_icon(repo.path(), &spec("bin.luau")).is_none());
+        assert!(resolve_icon(repo.path(), &spec("../outside.luau")).is_none());
+        // 何も返さない script は Luau として解決するが、描く要素は出さない
+        fs::write(
+            repo.path().join("empty.luau"),
+            "function render() return {} end",
+        )
+        .unwrap();
+        let icon = resolve_icon(repo.path(), &spec("empty.luau")).unwrap();
+        assert_eq!(luau_prims(&icon, LuauIconCtx::default()), 0);
+    }
+
+    #[test]
+    fn cache_reloads_luau_script_on_mtime_change() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().to_str().unwrap().to_string();
+        let script = repo.path().join("i.luau");
+        fs::write(
+            &script,
+            r#"function render() return { { kind = "circle", x = 0.5, y = 0.5, r = 0.4 } } end"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join(manifest::MANIFEST_FILE),
+            "icon \"i.luau\"\n",
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        let mut cache = RepoIconCache::default();
+        let icon = cache.badge(&root, t0).icon.expect("Luau アイコン");
+        assert_eq!(luau_prims(&icon, LuauIconCtx::default()), 1);
+        fs::write(
+            &script,
+            r#"function render() return { { kind = "rect", x = 0, y = 0, w = 1, h = 1 }, { kind = "rect", x = 0, y = 0, w = 1, h = 1 } } end"#,
+        )
+        .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&script)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        // 間隔内はキャッシュのまま
+        let same = cache
+            .badge(&root, t0 + Duration::from_millis(100))
+            .icon
+            .unwrap();
+        assert_eq!(luau_prims(&same, LuauIconCtx::default()), 1);
+        let icon = cache.badge(&root, t0 + RECHECK_INTERVAL).icon.unwrap();
+        assert_eq!(cache.loads, 2, "script の mtime が変われば読み直す");
+        assert_eq!(luau_prims(&icon, LuauIconCtx::default()), 2);
+    }
+
+    #[test]
+    fn repo_icon_ctx_reads_theme_and_stops_paused_rhythm() {
+        let beat = IconRhythm {
+            active: true,
+            phase: 0.5,
+        };
+        let dark = RepoIconCtx::new(
+            &creo_ui_gpui::CreoTheme::MINT_DARK,
+            IconState::Working,
+            2,
+            true,
+            beat,
+        );
+        assert!(dark.luau.dark);
+        assert_eq!(dark.luau.rhythm, beat);
+        assert_eq!(dark.luau.sub_count, 2);
+        let light = RepoIconCtx::new(
+            &creo_ui_gpui::CreoTheme::MINT_LIGHT,
+            IconState::Paused,
+            usize::MAX,
+            false,
+            beat,
+        );
+        assert!(!light.luau.dark);
+        assert_eq!(light.luau.rhythm, IconRhythm::STILL, "paused は拍を止める");
+        assert_eq!(light.luau.sub_count, u32::MAX);
+    }
+
+    #[test]
+    fn activity_maps_to_icon_state_and_rhythm_only_when_animating() {
+        use super::super::ambient_path::{AmbientFlowActivity as A, AmbientTuning};
+        let tuning = AmbientTuning::default();
+        let still = AmbientTuning {
+            reduced_motion: true,
+            ..tuning
+        };
+        assert_eq!(
+            icon_state_from_activity(A::Calm, tuning),
+            (IconState::Idle, IconRhythm::STILL)
+        );
+        assert_eq!(
+            icon_state_from_activity(A::Focused, tuning),
+            (IconState::Idle, IconRhythm::STILL)
+        );
+        let (s, r) = icon_state_from_activity(A::Active, tuning);
+        assert_eq!(s, IconState::Working);
+        assert!(r.active);
+        let (s, r) = icon_state_from_activity(A::NeedsYou, still);
+        assert_eq!(s, IconState::NeedsYou);
+        assert_eq!(r, IconRhythm::STILL, "reduced motion では拍を渡さない");
     }
 
     #[cfg(unix)]

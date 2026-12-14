@@ -15,6 +15,7 @@ pub mod lanes_tree;
 pub mod lrail;
 pub mod midi_navigation;
 pub mod repo_icon;
+pub mod repo_icon_luau;
 pub mod rrail;
 pub mod rrail_subagents;
 pub mod session_title_edit;

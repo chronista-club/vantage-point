@@ -11365,6 +11365,7 @@ dependencies = [
  "ignore",
  "image",
  "libc",
+ "mlua",
  "muda",
  "notify-rust",
  "objc2 0.6.5",

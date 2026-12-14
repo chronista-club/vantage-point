@@ -14,7 +14,7 @@
 //! name "Vantage Point"                       // 表示名の上書き
 //! icon "assets/icon.svg" mode="mask"         // mode = auto | mask | color（SVG のみ意味を持つ）
 //! icon preset="terminal"                     // 組み込みアイコン
-//! model "assets/world/repo.glb"              // World 3D 用の席（描画は Wave 2 以降）
+//! model "assets/world/repo.glb"              // World 3D 用の席（描画は将来の別 Wave）
 //! base-ref "nightly"                         // 以下は `.vp/sub-files.kdl` と同じ worktree 設定
 //! symlink ".env"
 //! copy "config/dev.toml"
@@ -85,7 +85,7 @@ pub enum IconSourceSpec {
     AppIconSet {
         path: String,
     },
-    /// Luau script による手続き描画（Wave 1 は受け口のみ。描画は Wave 2）。
+    /// Luau script による手続き描画（vp-app の `ui::repo_icon_luau` が sandbox の VM で評価して描く）。
     Luau {
         path: String,
     },
@@ -116,7 +116,7 @@ impl IconSourceSpec {
 pub struct RepoManifest {
     pub name: Option<String>,
     pub icon: Option<IconSourceSpec>,
-    /// World 3D 用の `.glb` / `.gltf`（repo 相対 path。描画は Wave 2 以降）。
+    /// World 3D 用の `.glb` / `.gltf`（repo 相対 path。描画は将来の別 Wave）。
     pub model: Option<String>,
     pub base_ref: Option<String>,
     pub post_setup: Option<String>,
