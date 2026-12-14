@@ -51,6 +51,7 @@ pub(super) fn shell_layout(
     sidebar_form: String,
     right_sidebar_open: bool,
     right_sidebar_pct: Option<f64>,
+    rrail_drawer_width: Option<f64>,
 ) {
     use crate::session_state::{ShellLayout, SidebarForm};
     ui.persist.save_shell_layout(ShellLayout {
@@ -62,6 +63,7 @@ pub(super) fn shell_layout(
         },
         right_sidebar_open,
         right_sidebar_pct,
+        rrail_drawer_width,
     });
 }
 
@@ -81,10 +83,18 @@ mod tests {
             false,
             None,
         );
-        shell_layout(&mut ui, 280.0, "slim".into(), false, None);
+        shell_layout(&mut ui, 280.0, "slim".into(), false, None, Some(420.0));
         assert_eq!(
             ui.persist.session.shell_layout().unwrap().sidebar_form,
             SidebarForm::Slim
+        );
+        assert_eq!(
+            ui.persist
+                .session
+                .shell_layout()
+                .unwrap()
+                .rrail_drawer_width,
+            Some(420.0)
         );
         shell_layout(
             &mut ui,
@@ -92,6 +102,7 @@ mod tests {
             "unknown-future-form".into(),
             true,
             Some(30.0),
+            None,
         );
         assert_eq!(
             ui.persist.session.shell_layout().unwrap().sidebar_form,

@@ -63,6 +63,9 @@ pub fn run() -> anyhow::Result<()> {
         return Ok(());
     };
 
+    let gear_shutdown_slot = crate::ui::rrail_inspector::new_gear_shutdown_slot();
+    let exit_gear_slot = gear_shutdown_slot.clone();
+
     // macOS の `gpui_platform_macos` は `[GPUIApplication sharedApplication]` がプロセス内で
     // 最初に生成されることを前提とする（先に素の `NSApplication` が作られると `platform ivar
     // is missing` でパニックする）。AppKit に触れる初期化（tray / icon 等）を含む `boot::boot()`
@@ -89,6 +92,15 @@ pub fn run() -> anyhow::Result<()> {
             if cx.windows().is_empty() {
                 cx.quit();
             }
+        })
+        .detach();
+
+        let quit_gear_slot = gear_shutdown_slot.clone();
+        cx.on_app_quit(move |cx| {
+            let slot = quit_gear_slot.clone();
+            cx.background_executor().spawn(async move {
+                crate::ui::rrail_inspector::shutdown_gear_slot_blocking(&slot);
+            })
         })
         .detach();
 
@@ -128,8 +140,9 @@ pub fn run() -> anyhow::Result<()> {
             ..Default::default()
         };
 
+        let shell_gear_slot = gear_shutdown_slot.clone();
         let open_task = cx.open_window(options, move |window, cx| {
-            cx.new(|cx| crate::ui::VpShell::new(runtime, ui, event_rx, window, cx))
+            cx.new(|cx| crate::ui::VpShell::new(runtime, ui, event_rx, shell_gear_slot, window, cx))
         });
         cx.spawn(async move |cx| match open_task.await {
             Ok(_) => {
@@ -143,6 +156,10 @@ pub fn run() -> anyhow::Result<()> {
         .detach();
         cx.activate(true);
     });
+
+    // Guarantee synchronous LNX gear lease release before process exit even if `application().run`
+    // exits immediately after the last window closes.
+    crate::ui::rrail_inspector::shutdown_gear_slot_blocking(&exit_gear_slot);
 
     Ok(())
 }
@@ -255,12 +272,14 @@ pub(crate) fn dispatch_window_event(
             sidebar_form,
             right_sidebar_open,
             right_sidebar_pct,
+            rrail_drawer_width,
         } => on_window::shell_layout(
             ui,
             sidebar_width,
             sidebar_form,
             right_sidebar_open,
             right_sidebar_pct,
+            rrail_drawer_width,
         ),
         AppEvent::DebugLogWatch { source } => on_misc::debug_log_watch(ui, &proxy, source),
         AppEvent::DebugLogUnwatch => on_misc::debug_log_unwatch(ui),

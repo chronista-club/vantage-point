@@ -341,7 +341,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -352,7 +352,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -1954,6 +1954,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "creo-ui-inspector"
+version = "0.1.0"
+source = "git+https://github.com/chronista-club/creo-ui.git?rev=59c0abb329e3ea77ce01b614d9f28194b8760a29#59c0abb329e3ea77ce01b614d9f28194b8760a29"
+dependencies = [
+ "anyhow",
+ "creo-ui",
+ "creo-ui-gpui",
+ "futures-util",
+ "gpui",
+ "lnx-client 0.4.1",
+ "lnx-gear 0.4.1",
+ "midir",
+ "mlua",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+]
+
+[[package]]
 name = "critical-section"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2339,7 +2359,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2709,7 +2729,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5536,7 +5556,21 @@ source = "git+https://github.com/chronista-club/lnx.git?tag=v0.3.0#7feeaf9f20f54
 dependencies = [
  "anyhow",
  "club-unison",
- "lnx-protocol",
+ "lnx-protocol 0.3.0",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "lnx-client"
+version = "0.4.1"
+source = "git+https://github.com/chronista-club/lnx.git?tag=v0.4.1#5c3767094f591e3fda937af63748bbf8f0cb814b"
+dependencies = [
+ "anyhow",
+ "club-unison",
+ "lnx-protocol 0.4.1",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -5553,9 +5587,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "lnx-gear"
+version = "0.4.1"
+source = "git+https://github.com/chronista-club/lnx.git?tag=v0.4.1#5c3767094f591e3fda937af63748bbf8f0cb814b"
+dependencies = [
+ "serde",
+ "sha1 0.11.0",
+]
+
+[[package]]
 name = "lnx-protocol"
 version = "0.3.0"
 source = "git+https://github.com/chronista-club/lnx.git?tag=v0.3.0#7feeaf9f20f5455863ab37abec66fad8f53e4c81"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "lnx-protocol"
+version = "0.4.1"
+source = "git+https://github.com/chronista-club/lnx.git?tag=v0.4.1#5c3767094f591e3fda937af63748bbf8f0cb814b"
 dependencies = [
  "serde",
  "serde_json",
@@ -5921,7 +5974,7 @@ version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "536bfad37a309d62069485248eeaba1e8d9853aaf951caaeaed0585a95346f08"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -5981,7 +6034,7 @@ dependencies = [
  "once_cell",
  "png",
  "thiserror 2.0.21",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -6253,7 +6306,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7720,7 +7773,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8565,7 +8618,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8635,7 +8688,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8808,7 +8861,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b55fb86dfd3a2f5f76ea78310a88f96c4ea21a3031f8d212443d56123fd0521"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -9288,7 +9341,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -10222,7 +10275,7 @@ version = "0.2.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c2499c2d826531388872b2268718aed907a39bd785ab0dcfe57fab26283f92e"
 dependencies = [
- "skrifa 0.44.0",
+ "skrifa 0.40.0",
  "yazi",
  "zeno",
 ]
@@ -10396,7 +10449,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -10934,7 +10987,7 @@ dependencies = [
  "once_cell",
  "png",
  "thiserror 2.0.21",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -11054,7 +11107,7 @@ checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
 dependencies = [
  "memoffset",
  "tempfile",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -11291,8 +11344,8 @@ dependencies = [
  "hostname",
  "image",
  "libc",
- "lnx-client",
- "lnx-gear",
+ "lnx-client 0.3.0",
+ "lnx-gear 0.3.0",
  "midir",
  "notify",
  "portable-pty",
@@ -11358,6 +11411,7 @@ dependencies = [
  "cpal",
  "creo-ui",
  "creo-ui-gpui",
+ "creo-ui-inspector",
  "dirs",
  "file-rotate",
  "gpui",
@@ -11365,6 +11419,7 @@ dependencies = [
  "ignore",
  "image",
  "libc",
+ "midir",
  "mlua",
  "muda",
  "notify-rust",
@@ -12124,7 +12179,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -12692,7 +12747,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

@@ -2,7 +2,7 @@
 //! - Daemon connection `PresenceDot` + version + running repo ratio
 //! - Hub connection status + connected peer count
 //! - AI engine usage quota meters from `usage.rs` + manual Refresh trigger
-//! - Inspector status（creo-inspector プロセス × editor link × Editor Mode）+ 起動/停止
+//! - Inspector status（R-Peek 内蔵 Inspector × editor link × Editor Mode）+ 開閉/切替
 //! - Live Creo Theme switcher + live-tunable `status.height` from `CreoEditorHost`
 //!
 //! 右下の Inspector / Usage / Theme は「地（Ground）」の UI — 枠も背景も持たず、
@@ -33,36 +33,29 @@ const GROUND_TEXT_PX: f32 = tokens::TYPOGRAPHY_SIZE_XS;
 /// Theme の色見本ドットの直径
 const THEME_SWATCH_PX: f32 = 8.0;
 
-/// `last_error` のうち creo-inspector の起動失敗を示す prefix（`inspector_process` の文言と対）
-const INSPECTOR_ERROR_PREFIX: &str = "creo-inspector ";
-
 /// Inspector 表示の判定に使う入力（data）。描画からは `VpShell` の実物を詰めて渡す
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct InspectorInputs {
-    /// VP が起こした creo-inspector の子プロセスの handle を持っているか
-    /// （プロセスが落ちても、終了の poll が拾うまでは true のまま）
-    pub(crate) inspector_running: bool,
+    /// R-Peek の Inspector タブが開いているか
+    pub(crate) inspector_open: bool,
     /// editor link（`CreoEditorHost`）が繋がっているか
     pub(crate) link_connected: bool,
     pub(crate) editor_mode: EditorMode,
     pub(crate) picking: bool,
-    /// `last_error` が creo-inspector の起動失敗か
-    pub(crate) has_launch_error: bool,
 }
 
 /// Inspector の表示状態。上から順に優先する
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InspectorUiState {
-    /// 起動に失敗した（`last_error` が creo-inspector のもの）
-    Error,
     /// Editor Mode On・link 済みで、要素を選んでいる最中
     Picking,
-    /// link 済み。`running` = VP が起こした creo-inspector の子プロセスがある
-    /// （無ければ Editor Mode On で editor link の WebSocket が繋がっているだけ）
-    Connected {
-        running: bool,
+    /// Editor Mode On・link 済み（`open` = R-Peek の Inspector タブも開いている）
+    Active {
+        open: bool,
     },
-    /// 起動中または Editor Mode On だが、link がまだ無い
+    /// R-Peek の Inspector タブが開いており link 済み（VP 本体の Editor Mode は明示的に Off）
+    Open,
+    /// Inspector 開または Editor Mode On だが、link がまだ繋がっていない
     Connecting,
     Off,
 }
@@ -70,36 +63,37 @@ pub(crate) enum InspectorUiState {
 /// Inspector の隣に置く操作
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InspectorAction {
-    /// Editor Mode On + creo-inspector を起こす（失敗後の再試行も同じ）
-    Start,
-    /// Editor Mode Off + creo-inspector を止める
-    Stop,
+    /// R-Peek Inspector を開き Editor Mode On にする
+    Open,
+    /// Editor Mode Off にし、R-Peek Inspector を閉じる
+    Close,
 }
 
 /// `VpShell` の実物から入力を集めて表示状態を決める。描画と MIDI の toggle が同じ判定を使う
 pub(crate) fn current_inspector_ui_state(shell: &VpShell, cx: &gpui::App) -> InspectorUiState {
     let editor = shell.editor_host.read(cx);
+    let inspector_open =
+        shell.rrail_ui.open && shell.rrail_ui.active_tab == super::rrail::RrailTab::Inspector;
     inspector_ui_state(InspectorInputs {
-        inspector_running: shell.inspector_proc.has_managed_child(),
+        inspector_open,
         link_connected: editor.is_connected(),
         editor_mode: editor.mode(),
         picking: editor.picking(),
-        has_launch_error: has_inspector_launch_error(shell.ui.last_error.as_deref()),
     })
 }
 
 /// 入力から表示状態を決める（calculation）
 pub(crate) fn inspector_ui_state(i: InspectorInputs) -> InspectorUiState {
     let mode_on = i.editor_mode == EditorMode::On;
-    let wanted = i.inspector_running || mode_on;
-    if i.has_launch_error {
-        InspectorUiState::Error
-    } else if mode_on && i.link_connected && i.picking {
+    let wanted = i.inspector_open || mode_on;
+    if mode_on && i.link_connected && i.picking {
         InspectorUiState::Picking
-    } else if wanted && i.link_connected {
-        InspectorUiState::Connected {
-            running: i.inspector_running,
+    } else if mode_on && i.link_connected {
+        InspectorUiState::Active {
+            open: i.inspector_open,
         }
+    } else if i.inspector_open && i.link_connected {
+        InspectorUiState::Open
     } else if wanted {
         InspectorUiState::Connecting
     } else {
@@ -110,10 +104,10 @@ pub(crate) fn inspector_ui_state(i: InspectorInputs) -> InspectorUiState {
 impl InspectorUiState {
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::Error => "Inspector · err",
             Self::Picking => "Inspector · picking",
-            Self::Connected { running: true } => "Inspector · connected",
-            Self::Connected { running: false } => "Inspector · linked",
+            Self::Active { open: true } => "Inspector · on",
+            Self::Active { open: false } => "Inspector · linked",
+            Self::Open => "Inspector · open",
             Self::Connecting => "Inspector · connecting",
             Self::Off => "Inspector · off",
         }
@@ -121,16 +115,18 @@ impl InspectorUiState {
 
     pub(crate) const fn presence(self) -> PresenceState {
         match self {
-            Self::Picking | Self::Connected { .. } => PresenceState::Online,
+            Self::Picking | Self::Active { .. } | Self::Open => PresenceState::Online,
             Self::Connecting => PresenceState::Reconnecting,
-            Self::Error | Self::Off => PresenceState::Offline,
+            Self::Off => PresenceState::Offline,
         }
     }
 
     pub(crate) const fn action(self) -> InspectorAction {
         match self {
-            Self::Error | Self::Off => InspectorAction::Start,
-            Self::Picking | Self::Connected { .. } | Self::Connecting => InspectorAction::Stop,
+            Self::Off => InspectorAction::Open,
+            Self::Picking | Self::Active { .. } | Self::Open | Self::Connecting => {
+                InspectorAction::Close
+            }
         }
     }
 }
@@ -138,30 +134,15 @@ impl InspectorUiState {
 impl InspectorAction {
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::Start => "起動",
-            Self::Stop => "停止",
+            Self::Open => "開く",
+            Self::Close => "閉じる",
         }
     }
 }
 
-/// `last_error` が creo-inspector の起動失敗なら、その先頭行を返す
-pub(crate) fn inspector_launch_error(last_error: Option<&str>) -> Option<&str> {
-    let err = last_error.filter(|e| e.starts_with(INSPECTOR_ERROR_PREFIX))?;
-    Some(err.lines().next().unwrap_or(err))
-}
-
-/// 状態判定用。表示用の `inspector_launch_error` と同じ述語を使い、食い違わせない
-pub(crate) fn has_inspector_launch_error(last_error: Option<&str>) -> bool {
-    inspector_launch_error(last_error).is_some()
-}
-
-/// Inspector の操作の aria label。Error のときは理由（先頭行）を添える
-pub(crate) fn inspector_aria_label(state: InspectorUiState, error_line: Option<&str>) -> String {
-    let base = format!("{} — {}", state.label(), state.action().label());
-    match (state, error_line) {
-        (InspectorUiState::Error, Some(line)) => format!("{base}（{line}）"),
-        _ => base,
-    }
+/// Inspector の操作の aria label
+pub(crate) fn inspector_aria_label(state: InspectorUiState) -> String {
+    format!("{} — {}", state.label(), state.action().label())
 }
 
 pub(crate) fn usage_pill_variant(used_pct: f32) -> CreoPillVariant {
@@ -182,7 +163,6 @@ pub(crate) fn render_status_strip(
     let theme = cx.creo_theme();
     let theme_id = cx.creo_theme_id();
     let act = &shell.ui.sidebar_state.activity;
-    let launch_error = inspector_launch_error(shell.ui.last_error.as_deref());
     let inspector_state = current_inspector_ui_state(shell, cx);
 
     let daemon_state = if act.node_online {
@@ -267,7 +247,7 @@ pub(crate) fn render_status_strip(
     }
 
     let hover_bg = to_rgba(theme.surface_bg_emphasis);
-    let inspector = render_inspector_cluster(inspector_state, launch_error, cx);
+    let inspector = render_inspector_cluster(inspector_state, cx);
 
     let refresh_usage = div()
         .id("status-refresh-usage")
@@ -358,23 +338,14 @@ pub(crate) fn render_status_strip(
         .into_any_element()
 }
 
-/// Inspector の地クラスター: [dot ⚙ Inspector · state] │ [起動 / 停止]
+/// Inspector の地クラスター: [dot ⚙ Inspector · state] │ [開く / 閉じる]
 /// 状態表示は押せない（読むだけ）。押せるのは右の動詞だけにして、何が起きるかを文字で示す。
-fn render_inspector_cluster(
-    state: InspectorUiState,
-    launch_error: Option<&str>,
-    cx: &mut Context<VpShell>,
-) -> AnyElement {
+fn render_inspector_cluster(state: InspectorUiState, cx: &mut Context<VpShell>) -> AnyElement {
     let theme = cx.creo_theme();
     let hover_bg = to_rgba(theme.surface_bg_emphasis);
-    let is_error = state == InspectorUiState::Error;
-    let status_fg = if is_error {
-        to_rgba(theme.semantic_error)
-    } else {
-        to_rgba(theme.text_secondary)
-    };
+    let status_fg = to_rgba(theme.text_secondary);
     let action = state.action();
-    let aria = inspector_aria_label(state, launch_error);
+    let aria = inspector_aria_label(state);
 
     let status = div()
         .id("status-inspector-state")
@@ -385,7 +356,7 @@ fn render_inspector_cluster(
         .gap(logical_px(tokens::LAYOUT_GAP_TIGHT))
         .child(PresenceDot::new("status-inspector-dot", state.presence()).diameter(6.0))
         .child(
-            CreoIcon::new(CreoIconName::Sliders)
+            CreoIcon::new(CreoIconName::Faders)
                 .size(CreoIconSize::Xs)
                 .color(status_fg),
         )
@@ -412,8 +383,8 @@ fn render_inspector_cluster(
         .rounded(logical_px(tokens::RADIUS_XS))
         .hover(move |s| s.bg(hover_bg))
         .on_click(cx.listener(move |shell, _ev, _win, cx| match action {
-            InspectorAction::Start => shell.start_inspector(cx),
-            InspectorAction::Stop => shell.stop_inspector(cx),
+            InspectorAction::Open => shell.start_inspector(cx),
+            InspectorAction::Close => shell.stop_inspector(cx),
         }))
         .flex()
         .items_center()
@@ -449,99 +420,88 @@ mod tests {
     }
 
     fn inputs(
-        inspector_running: bool,
+        inspector_open: bool,
         link_connected: bool,
         editor_mode: EditorMode,
         picking: bool,
-        has_launch_error: bool,
     ) -> InspectorInputs {
         InspectorInputs {
-            inspector_running,
+            inspector_open,
             link_connected,
             editor_mode,
             picking,
-            has_launch_error,
         }
-    }
-
-    #[test]
-    fn inspector_state_error_wins_over_every_other_signal() {
-        // 起動失敗は、mode On・接続済み・picking 中でも最優先で見せる
-        for running in [false, true] {
-            for linked in [false, true] {
-                for mode in [EditorMode::Off, EditorMode::On] {
-                    for picking in [false, true] {
-                        let state =
-                            inspector_ui_state(inputs(running, linked, mode, picking, true));
-                        assert_eq!(state, InspectorUiState::Error);
-                    }
-                }
-            }
-        }
-        assert_eq!(InspectorUiState::Error.label(), "Inspector · err");
-        assert_eq!(InspectorUiState::Error.presence(), PresenceState::Offline);
-        assert_eq!(InspectorUiState::Error.action(), InspectorAction::Start);
     }
 
     #[test]
     fn inspector_state_picking_needs_mode_on_link_and_picking() {
         let on = EditorMode::On;
         assert_eq!(
-            inspector_ui_state(inputs(true, true, on, true, false)),
+            inspector_ui_state(inputs(true, true, on, true)),
             InspectorUiState::Picking
         );
-        // inspector プロセスが無くても mode On + link + picking なら picking
         assert_eq!(
-            inspector_ui_state(inputs(false, true, on, true, false)),
+            inspector_ui_state(inputs(false, true, on, true)),
             InspectorUiState::Picking
         );
-        // mode Off の picking は Picking にしない（running なので Connected）
+        // mode Off の picking は Picking にしない（R-Peek が開いていれば Open）
         assert_eq!(
-            inspector_ui_state(inputs(true, true, EditorMode::Off, true, false)),
-            InspectorUiState::Connected { running: true }
+            inspector_ui_state(inputs(true, true, EditorMode::Off, true)),
+            InspectorUiState::Open
         );
         // link が無い picking は Connecting
         assert_eq!(
-            inspector_ui_state(inputs(true, false, on, true, false)),
+            inspector_ui_state(inputs(true, false, on, true)),
             InspectorUiState::Connecting
         );
         assert_eq!(InspectorUiState::Picking.label(), "Inspector · picking");
         assert_eq!(InspectorUiState::Picking.presence(), PresenceState::Online);
-        assert_eq!(InspectorUiState::Picking.action(), InspectorAction::Stop);
+        assert_eq!(InspectorUiState::Picking.action(), InspectorAction::Close);
     }
 
     #[test]
-    fn inspector_state_connected_distinguishes_running_and_linked() {
+    fn inspector_state_distinguishes_active_open_and_linked() {
         assert_eq!(
-            inspector_ui_state(inputs(true, true, EditorMode::Off, false, false)),
-            InspectorUiState::Connected { running: true }
+            inspector_ui_state(inputs(true, true, EditorMode::On, false)),
+            InspectorUiState::Active { open: true }
         );
         assert_eq!(
-            inspector_ui_state(inputs(true, true, EditorMode::On, false, false)),
-            InspectorUiState::Connected { running: true }
+            inspector_ui_state(inputs(false, true, EditorMode::On, false)),
+            InspectorUiState::Active { open: false }
         );
         assert_eq!(
-            inspector_ui_state(inputs(false, true, EditorMode::On, false, false)),
-            InspectorUiState::Connected { running: false }
+            inspector_ui_state(inputs(true, true, EditorMode::Off, false)),
+            InspectorUiState::Open
         );
-        let running = InspectorUiState::Connected { running: true };
-        let linked = InspectorUiState::Connected { running: false };
-        assert_eq!(running.label(), "Inspector · connected");
-        assert_eq!(linked.label(), "Inspector · linked");
-        assert_eq!(running.presence(), PresenceState::Online);
-        assert_eq!(linked.presence(), PresenceState::Online);
-        assert_eq!(running.action(), InspectorAction::Stop);
-        assert_eq!(linked.action(), InspectorAction::Stop);
+        assert_eq!(
+            InspectorUiState::Active { open: true }.label(),
+            "Inspector · on"
+        );
+        assert_eq!(
+            InspectorUiState::Active { open: false }.label(),
+            "Inspector · linked"
+        );
+        assert_eq!(InspectorUiState::Open.label(), "Inspector · open");
+        assert_eq!(
+            InspectorUiState::Active { open: true }.presence(),
+            PresenceState::Online
+        );
+        assert_eq!(InspectorUiState::Open.presence(), PresenceState::Online);
+        assert_eq!(
+            InspectorUiState::Active { open: true }.action(),
+            InspectorAction::Close
+        );
+        assert_eq!(InspectorUiState::Open.action(), InspectorAction::Close);
     }
 
     #[test]
     fn inspector_state_connecting_when_wanted_but_not_linked() {
         assert_eq!(
-            inspector_ui_state(inputs(true, false, EditorMode::Off, false, false)),
+            inspector_ui_state(inputs(true, false, EditorMode::Off, false)),
             InspectorUiState::Connecting
         );
         assert_eq!(
-            inspector_ui_state(inputs(false, false, EditorMode::On, false, false)),
+            inspector_ui_state(inputs(false, false, EditorMode::On, false)),
             InspectorUiState::Connecting
         );
         assert_eq!(
@@ -552,93 +512,38 @@ mod tests {
             InspectorUiState::Connecting.presence(),
             PresenceState::Reconnecting
         );
-        assert_eq!(InspectorUiState::Connecting.action(), InspectorAction::Stop);
+        assert_eq!(
+            InspectorUiState::Connecting.action(),
+            InspectorAction::Close
+        );
     }
 
     #[test]
     fn inspector_state_off_ignores_link_without_inspector_or_mode() {
-        // 旧 UI の不具合: inspector 未起動・mode Off でも link だけで緑ドットになっていた。今は Off
         for linked in [false, true] {
             for picking in [false, true] {
                 assert_eq!(
-                    inspector_ui_state(inputs(false, linked, EditorMode::Off, picking, false)),
+                    inspector_ui_state(inputs(false, linked, EditorMode::Off, picking)),
                     InspectorUiState::Off
                 );
             }
         }
         assert_eq!(InspectorUiState::Off.label(), "Inspector · off");
         assert_eq!(InspectorUiState::Off.presence(), PresenceState::Offline);
-        assert_eq!(InspectorUiState::Off.action(), InspectorAction::Start);
+        assert_eq!(InspectorUiState::Off.action(), InspectorAction::Open);
     }
 
     #[test]
-    fn inspector_action_labels_are_japanese_verbs() {
-        assert_eq!(InspectorAction::Start.label(), "起動");
-        assert_eq!(InspectorAction::Stop.label(), "停止");
-    }
-
-    #[test]
-    fn inspector_launch_error_matches_only_creo_inspector_prefix() {
-        assert_eq!(inspector_launch_error(None), None);
+    fn inspector_action_labels_and_aria() {
+        assert_eq!(InspectorAction::Open.label(), "開く");
+        assert_eq!(InspectorAction::Close.label(), "閉じる");
         assert_eq!(
-            inspector_launch_error(Some("フォント設定の保存に失敗しました: x")),
-            None
+            inspector_aria_label(InspectorUiState::Off),
+            "Inspector · off — 開く"
         );
-        // prefix は "creo-inspector "（空白込み）。似た別名は拾わない
-        assert_eq!(inspector_launch_error(Some("creo-inspectorX failed")), None);
         assert_eq!(
-            inspector_launch_error(Some(
-                crate::ui::inspector_process::CREO_INSPECTOR_NOT_FOUND_ERR
-            )),
-            Some(crate::ui::inspector_process::CREO_INSPECTOR_NOT_FOUND_ERR)
+            inspector_aria_label(InspectorUiState::Active { open: true }),
+            "Inspector · on — 閉じる"
         );
-        // 複数行のエラーは先頭行だけを表示・aria に使う
-        assert_eq!(
-            inspector_launch_error(Some(
-                "creo-inspector の起動に失敗しました (x): boom\ndetail"
-            )),
-            Some("creo-inspector の起動に失敗しました (x): boom")
-        );
-    }
-
-    #[test]
-    fn has_launch_error_and_inspector_launch_error_agree() {
-        // 状態判定（has_launch_error）と表示（先頭行）が食い違うと err なのに理由が出ない等の不整合になる
-        for err in [
-            None,
-            Some("creo-inspector が見つかりません"),
-            Some("creo-inspector の起動に失敗しました\n2 行目"),
-            Some("別のエラー"),
-            Some(""),
-        ] {
-            assert_eq!(
-                has_inspector_launch_error(err),
-                inspector_launch_error(err).is_some(),
-                "err = {err:?}"
-            );
-        }
-        // エラーが消えたら（start 成功で last_error = None）Error から抜ける
-        assert_eq!(
-            inspector_ui_state(inputs(
-                true,
-                true,
-                EditorMode::On,
-                false,
-                has_inspector_launch_error(None)
-            )),
-            InspectorUiState::Connected { running: true }
-        );
-    }
-
-    #[test]
-    fn inspector_aria_label_carries_error_reason() {
-        let aria = inspector_aria_label(
-            InspectorUiState::Error,
-            Some("creo-inspector が見つかりません"),
-        );
-        assert!(aria.contains("creo-inspector が見つかりません"), "{aria}");
-        assert!(aria.contains("起動"), "{aria}");
-        let aria = inspector_aria_label(InspectorUiState::Off, None);
-        assert_eq!(aria, "Inspector · off — 起動");
     }
 }

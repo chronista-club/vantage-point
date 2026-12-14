@@ -1,9 +1,10 @@
-//! Right EdgeRail (36px icon bar + `Cmd+]` / `Ctrl+]` collapsible drawer) with 5 tabs:
+//! Right EdgeRail (36px icon bar + `Cmd+]` / `Ctrl+]` collapsible, resizable drawer) with 6 tabs:
 //! 1. **PRs**: open Pull Requests for the active lane (`last_prs_by_lane`), click opens in OS browser.
 //! 2. **Code**: lane file browser (`file_explorer.rs`) with `CreoSelectableText` monospace viewer.
 //! 3. **Skills**: per-agent Plugins & Skills inspector (`agent_skills.rs`) with Reload, search, preview, and composer insert.
 //! 4. **Agents**: Subagent 状況インスペクタ（`rrail_subagents.rs`）。既定は稼働中のみ、History で振り返り。
 //! 5. **Logs**: live `app` / `daemon` debug log viewer (`last_debug_log`) with `CreoSelectableText`.
+//! 6. **Inspect**: 内蔵 Editor Link Inspector（`rrail_inspector.rs`）。VP 本体 + 外部 `/link` アプリを単一ペインで調整。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -15,9 +16,10 @@ use creo_ui_gpui::{
     SurfacePadding, logical_px, readable_brand_text, to_hsla, to_rgba, tokens,
 };
 use gpui::{
-    AnyElement, AppContext, ClipboardItem, Context, Entity, Focusable, InteractiveElement,
-    IntoElement, ParentElement, Role, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, Window, div,
+    AnyElement, AppContext, ClipboardItem, Context, CursorStyle, DispatchPhase, Entity, Focusable,
+    InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement,
+    Pixels, Point, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window,
+    canvas, div,
 };
 use serde_json::Value;
 
@@ -33,8 +35,29 @@ use crate::chat::model::SubagentListFilter;
 use crate::file_explorer::EntryKind;
 
 pub const RRAIL_WIDTH_PX: f32 = 36.0;
-pub const RRAIL_DRAWER_WIDTH_PX: f32 = 340.0;
+pub const RRAIL_DRAWER_WIDTH_PX: f32 = super::editor_host::DEFAULT_RRAIL_DRAWER_WIDTH_PX;
+pub const RRAIL_DRAWER_WIDTH_MIN: f32 = super::editor_host::RRAIL_DRAWER_WIDTH_MIN as f32;
+pub const RRAIL_DRAWER_WIDTH_MAX: f32 = super::editor_host::RRAIL_DRAWER_WIDTH_MAX as f32;
+const RRAIL_RESIZE_HANDLE_PX: f32 = 6.0;
 const MAX_VISIBLE_CODE_FILES: usize = 200;
+
+/// Compute the clamped, step-4 snapped R-Peek drawer width from a left-edge drag delta.
+/// Because the drawer is anchored on the right edge, dragging left (`current_x < start_x`)
+/// widens it and dragging right narrows it.
+#[must_use]
+pub fn compute_dragged_rrail_width(start_width: f32, start_x: f32, current_x: f32) -> f32 {
+    if !start_width.is_finite() || !start_x.is_finite() || !current_x.is_finite() {
+        return RRAIL_DRAWER_WIDTH_PX;
+    }
+    let delta = start_x - current_x;
+    super::editor_host::snap_rrail_drawer_width(start_width + delta)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RrailResizeDrag {
+    pub start_x: f32,
+    pub start_width: f32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RrailTab {
@@ -44,15 +67,17 @@ pub enum RrailTab {
     Skills,
     Subagents,
     Logs,
+    Inspector,
 }
 
 impl RrailTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Prs,
         Self::Code,
         Self::Skills,
         Self::Subagents,
         Self::Logs,
+        Self::Inspector,
     ];
 
     #[must_use]
@@ -63,6 +88,7 @@ impl RrailTab {
             Self::Skills => "Skills",
             Self::Subagents => "Agents",
             Self::Logs => "Logs",
+            Self::Inspector => "Inspect",
         }
     }
 
@@ -74,6 +100,7 @@ impl RrailTab {
             Self::Skills => "rrail-drawer-tab-skills",
             Self::Subagents => "rrail-drawer-tab-subagents",
             Self::Logs => "rrail-drawer-tab-logs",
+            Self::Inspector => "rrail-drawer-tab-inspector",
         }
     }
 
@@ -85,6 +112,7 @@ impl RrailTab {
             Self::Skills => 2,
             Self::Subagents => 3,
             Self::Logs => 4,
+            Self::Inspector => 5,
         }
     }
 
@@ -95,7 +123,8 @@ impl RrailTab {
             1 => Self::Code,
             2 => Self::Skills,
             3 => Self::Subagents,
-            _ => Self::Logs,
+            4 => Self::Logs,
+            _ => Self::Inspector,
         }
     }
 }
@@ -132,6 +161,8 @@ struct ResolvedSkillsPane {
 pub struct RrailUiState {
     pub open: bool,
     pub active_tab: RrailTab,
+    pub drawer_width: f32,
+    pub drawer_resize_drag: Option<RrailResizeDrag>,
     pub log_source: String,
     pub log_watching: bool,
     pub prs_scroll: ScrollHandle,
@@ -165,9 +196,16 @@ pub struct RrailUiState {
 
 impl RrailUiState {
     pub fn new(initial_open: bool) -> Self {
+        Self::new_with_width(initial_open, RRAIL_DRAWER_WIDTH_PX)
+    }
+
+    pub fn new_with_width(initial_open: bool, initial_width: f32) -> Self {
+        let clamped_width = super::editor_host::snap_rrail_drawer_width(initial_width);
         Self {
             open: initial_open,
             active_tab: RrailTab::Prs,
+            drawer_width: clamped_width,
+            drawer_resize_drag: None,
             log_source: "app".to_string(),
             log_watching: false,
             prs_scroll: ScrollHandle::new(),
@@ -540,6 +578,12 @@ pub(crate) fn render_rrail(shell: &mut VpShell, cx: &mut Context<VpShell>) -> An
     );
 
     let subagent_count = active_focused_chat(shell).map_or(0, |c| c.running_subagents().len());
+    let vp_editor_mode = shell.editor_host.read(cx).mode();
+    let inspector_changes = shell.inspector_view.read(cx).total_change_count();
+    let (inspector_badge, inspector_lit) =
+        super::rrail_inspector::slim_bar_inspector_indicator(vp_editor_mode, inspector_changes);
+    let drawer_width = shell.rrail_ui.drawer_width;
+    let is_resizing = shell.rrail_ui.drawer_resize_drag.is_some();
 
     let drawer = if shell.rrail_ui.open {
         shell.rrail_ui.text_cache.begin_frame();
@@ -550,23 +594,103 @@ pub(crate) fn render_rrail(shell: &mut VpShell, cx: &mut Context<VpShell>) -> An
         None
     };
 
-    let slim_bar = render_slim_bar(shell, pr_count, skill_count, subagent_count, cx);
+    let slim_bar = render_slim_bar(
+        shell,
+        pr_count,
+        skill_count,
+        subagent_count,
+        inspector_badge,
+        inspector_lit,
+        cx,
+    );
 
     let mut container = div().h_full().flex().flex_row().flex_shrink_0();
     if let Some(panel) = drawer {
-        container = container.child(
-            div()
-                .w(logical_px(RRAIL_DRAWER_WIDTH_PX))
-                .h_full()
-                .flex_shrink_0()
-                .border_l_1()
-                .border_color(to_rgba(theme.surface_border_subtle))
-                .bg(to_rgba(theme.surface_bg_subtle))
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .child(panel),
-        );
+        let handle_accent = if is_resizing {
+            to_rgba(theme.brand_primary)
+        } else {
+            to_rgba(theme.surface_border_subtle).alpha(0.0)
+        };
+        let handle_hover = to_rgba(theme.brand_primary).alpha(0.65);
+        let resize_handle = div()
+            .id("rrail-drawer-resize-handle")
+            .group("rrail-resize-handle")
+            .aria_label("右ドロワー幅をドラッグで変更（ダブルクリックで既定幅に戻す）")
+            .absolute()
+            .left_0()
+            .top_0()
+            .bottom_0()
+            .w(logical_px(RRAIL_RESIZE_HANDLE_PX))
+            .cursor(CursorStyle::ResizeLeftRight)
+            .flex()
+            .items_stretch()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|shell, ev: &gpui::MouseDownEvent, _win, cx| {
+                    cx.stop_propagation();
+                    if ev.click_count >= 2 {
+                        shell.reset_rrail_drawer_width(cx);
+                    } else {
+                        shell.begin_rrail_resize_drag(ev.position, cx);
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .w(logical_px(2.0))
+                    .h_full()
+                    .bg(handle_accent)
+                    .group_hover("rrail-resize-handle", move |s| s.bg(handle_hover)),
+            );
+
+        let mut drawer_box = div()
+            .relative()
+            .w(logical_px(drawer_width))
+            .h_full()
+            .flex_shrink_0()
+            .border_l_1()
+            .border_color(to_rgba(theme.surface_border_subtle))
+            .bg(to_rgba(theme.surface_bg_subtle))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(panel)
+            .child(resize_handle);
+
+        if is_resizing {
+            let move_weak = cx.weak_entity();
+            let up_weak = cx.weak_entity();
+            let drag_tracker = canvas(
+                |_bounds, _window, _cx| {},
+                move |_bounds, (), window, _cx| {
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
+                        if phase != DispatchPhase::Capture {
+                            return;
+                        }
+                        let position = ev.position;
+                        let pressed = ev.pressed_button;
+                        let _ = move_weak.update(cx, |shell, cx| {
+                            shell.update_rrail_resize_drag(position, pressed, cx);
+                        });
+                    });
+                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, cx| {
+                        if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
+                            return;
+                        }
+                        let _ = up_weak.update(cx, |shell, cx| {
+                            shell.end_rrail_resize_drag(cx);
+                        });
+                    });
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full();
+            drawer_box = drawer_box.child(drag_tracker);
+        }
+
+        container = container.child(drawer_box);
     }
 
     container
@@ -588,6 +712,8 @@ fn render_slim_bar(
     pr_count: usize,
     skill_count: usize,
     subagent_count: usize,
+    inspector_badge: Option<usize>,
+    inspector_lit: bool,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let theme = cx.creo_theme();
@@ -599,11 +725,11 @@ fn render_slim_bar(
                    label: &'static str,
                    tab: RrailTab,
                    badge: Option<usize>,
-                   live: bool,
+                   lit_when_unselected: bool,
                    cx: &mut Context<VpShell>| {
         let selected = open && active_tab == tab;
-        // live: 稼働中を閉じたレールでも気づけるよう、アイコン/バッジだけブランド色で控えめに点灯
-        let lit = live && !selected && badge.is_some_and(|n| n > 0);
+        // lit: 稼働中や EditorMode::On / 未送信変更を閉じたレールでも気づけるようブランド色で控えめに点灯
+        let lit = lit_when_unselected && !selected;
         let bg = if selected {
             to_rgba(theme.brand_primary_subtle)
         } else {
@@ -691,7 +817,7 @@ fn render_slim_bar(
             "Subagents",
             RrailTab::Subagents,
             Some(subagent_count),
-            true,
+            subagent_count > 0,
             cx,
         ))
         .child(tab_btn(
@@ -701,6 +827,15 @@ fn render_slim_bar(
             RrailTab::Logs,
             None,
             false,
+            cx,
+        ))
+        .child(tab_btn(
+            "rrail-tab-inspector",
+            CreoIconName::Faders,
+            "Inspector",
+            RrailTab::Inspector,
+            inspector_badge,
+            inspector_lit,
             cx,
         ))
         .into_any_element()
@@ -755,11 +890,11 @@ fn render_drawer(
                 .role(Role::Tab)
                 .aria_label(tab.label())
                 .cursor_pointer()
-                .flex_1()
+                .flex_auto()
                 .min_w_0()
                 .overflow_hidden()
                 .py(logical_px(4.0))
-                .px(logical_px(4.0))
+                .px(logical_px(3.0))
                 .rounded(logical_px(tokens::RADIUS_XS))
                 .bg(bg)
                 .border_1()
@@ -767,7 +902,7 @@ fn render_drawer(
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_size(logical_px(11.0))
                 .line_height(logical_px(14.0))
                 .font_weight(weight)
                 .text_color(fg)
@@ -814,6 +949,7 @@ fn render_drawer(
         RrailTab::Skills => render_skills_tab(shell, cx),
         RrailTab::Subagents => super::rrail_subagents::render_subagents_tab(shell, cx),
         RrailTab::Logs => render_logs_tab(shell, cx),
+        RrailTab::Inspector => shell.inspector_view.clone().into_any_element(),
     };
 
     div()
@@ -2044,6 +2180,11 @@ fn render_logs_tab(shell: &mut VpShell, cx: &mut Context<VpShell>) -> AnyElement
 impl VpShell {
     pub(crate) fn toggle_rrail(&mut self, cx: &mut Context<Self>) {
         self.rrail_ui.open = !self.rrail_ui.open;
+        if !self.rrail_ui.open {
+            self.rrail_ui.drawer_resize_drag = None;
+        } else if self.rrail_ui.active_tab == RrailTab::Inspector {
+            self.on_inspector_tab_shown(cx);
+        }
         self.persist_rrail_layout();
         self.sync_rrail_subscriptions();
         cx.notify();
@@ -2052,9 +2193,13 @@ impl VpShell {
     pub(crate) fn select_rrail_tab(&mut self, tab: RrailTab, cx: &mut Context<Self>) {
         if self.rrail_ui.open && self.rrail_ui.active_tab == tab {
             self.rrail_ui.open = false;
+            self.rrail_ui.drawer_resize_drag = None;
         } else {
             self.rrail_ui.open = true;
             self.rrail_ui.active_tab = tab;
+            if tab == RrailTab::Inspector {
+                self.on_inspector_tab_shown(cx);
+            }
         }
         self.persist_rrail_layout();
         self.sync_rrail_subscriptions();
@@ -2063,7 +2208,92 @@ impl VpShell {
 
     pub(crate) fn set_rrail_tab(&mut self, tab: RrailTab, cx: &mut Context<Self>) {
         self.rrail_ui.active_tab = tab;
+        if self.rrail_ui.open && tab == RrailTab::Inspector {
+            self.on_inspector_tab_shown(cx);
+        }
         self.sync_rrail_subscriptions();
+        cx.notify();
+    }
+
+    pub(crate) fn on_inspector_tab_shown(&mut self, cx: &mut Context<Self>) {
+        let active_lane = self.ui.sidebar_state.active_lane_address.clone();
+        let vp_mode = self.editor_host.read(cx).mode();
+        let should_auto_enable = self.inspector_view.update(cx, |view, cx| {
+            view.sync_shell_active_lane(active_lane.as_deref(), cx);
+            view.on_open_inspector_tab(vp_mode, cx)
+        });
+        if should_auto_enable {
+            self.editor_host.update(cx, |host, cx| {
+                host.set_mode(creo_ui_gpui::EditorMode::On, cx);
+            });
+            self.sync_midi_feedback(cx);
+        }
+    }
+
+    pub(crate) fn begin_rrail_resize_drag(
+        &mut self,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.rrail_ui.drawer_resize_drag = Some(RrailResizeDrag {
+            start_x: f32::from(position.x),
+            start_width: self.rrail_ui.drawer_width,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn update_rrail_resize_drag(
+        &mut self,
+        position: Point<Pixels>,
+        pressed: Option<MouseButton>,
+        cx: &mut Context<Self>,
+    ) {
+        if pressed != Some(MouseButton::Left) {
+            self.end_rrail_resize_drag(cx);
+            return;
+        }
+        let Some(drag) = self.rrail_ui.drawer_resize_drag else {
+            return;
+        };
+        let next_width =
+            compute_dragged_rrail_width(drag.start_width, drag.start_x, f32::from(position.x));
+        if (next_width - self.rrail_ui.drawer_width).abs() < 0.5 {
+            return;
+        }
+        let coerced = self
+            .editor_host
+            .update(cx, |host, cx| {
+                host.set_value(
+                    super::editor_host::FIELD_RRAIL_DRAWER_WIDTH,
+                    serde_json::json!(f64::from(next_width)),
+                    cx,
+                )
+            })
+            .ok()
+            .and_then(|v| v.as_f64())
+            .map_or(next_width, |w| w as f32);
+        self.rrail_ui.drawer_width = coerced;
+        cx.notify();
+    }
+
+    pub(crate) fn end_rrail_resize_drag(&mut self, cx: &mut Context<Self>) {
+        if self.rrail_ui.drawer_resize_drag.take().is_some() {
+            self.persist_rrail_layout();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn reset_rrail_drawer_width(&mut self, cx: &mut Context<Self>) {
+        self.rrail_ui.drawer_resize_drag = None;
+        self.rrail_ui.drawer_width = RRAIL_DRAWER_WIDTH_PX;
+        self.editor_host.update(cx, |host, cx| {
+            let _ = host.set_value(
+                super::editor_host::FIELD_RRAIL_DRAWER_WIDTH,
+                serde_json::json!(f64::from(RRAIL_DRAWER_WIDTH_PX)),
+                cx,
+            );
+        });
+        self.persist_rrail_layout();
         cx.notify();
     }
 
@@ -2158,7 +2388,7 @@ impl VpShell {
                     );
                 }
             }
-            RrailTab::Skills | RrailTab::Subagents | RrailTab::Logs => {}
+            RrailTab::Skills | RrailTab::Subagents | RrailTab::Logs | RrailTab::Inspector => {}
         }
     }
 
@@ -2310,7 +2540,7 @@ impl VpShell {
         cx.notify();
     }
 
-    fn persist_rrail_layout(&mut self) {
+    pub(crate) fn persist_rrail_layout(&mut self) {
         let width = self.ui.persist.session.shell_layout().map_or(
             f64::from(super::editor_host::DEFAULT_SIDEBAR_WIDTH_PX),
             |l| l.sidebar_width,
@@ -2331,6 +2561,7 @@ impl VpShell {
                 },
                 right_sidebar_open: self.rrail_ui.open,
                 right_sidebar_pct: right_pct,
+                rrail_drawer_width: Some(f64::from(self.rrail_ui.drawer_width)),
             },
             &mut self.ui,
             &self.runtime,
@@ -2375,15 +2606,46 @@ mod tests {
 
     #[test]
     fn rrail_tab_roundtrip_and_compact_labels() {
-        assert_eq!(RrailTab::ALL.len(), 5);
+        assert_eq!(RrailTab::ALL.len(), 6);
         let labels: Vec<&str> = RrailTab::ALL.iter().map(|t| t.label()).collect();
-        assert_eq!(labels, vec!["PRs", "Code", "Skills", "Agents", "Logs"]);
+        assert_eq!(
+            labels,
+            vec!["PRs", "Code", "Skills", "Agents", "Logs", "Inspect"]
+        );
         for tab in RrailTab::ALL {
             assert_eq!(RrailTab::from_index(tab.index()), tab);
         }
         assert_eq!(
             RrailTab::Subagents.drawer_tab_id(),
             "rrail-drawer-tab-subagents"
+        );
+        assert_eq!(
+            RrailTab::Inspector.drawer_tab_id(),
+            "rrail-drawer-tab-inspector"
+        );
+    }
+
+    #[test]
+    fn rrail_drawer_drag_resize_clamps_snaps_to_step_4_and_handles_non_finite() {
+        assert_eq!(RRAIL_DRAWER_WIDTH_PX, 380.0);
+        assert_eq!(RRAIL_DRAWER_WIDTH_MIN, 320.0);
+        assert_eq!(RRAIL_DRAWER_WIDTH_MAX, 560.0);
+        // Dragging left widens right-anchored drawer; dragging right narrows it (step = 4px).
+        assert_eq!(compute_dragged_rrail_width(380.0, 500.0, 440.0), 440.0);
+        assert_eq!(compute_dragged_rrail_width(380.0, 500.0, 540.0), 340.0);
+        // Off-grid drags snap to multiples of 4px matching FIELD_RRAIL_DRAWER_WIDTH step=4.0.
+        assert_eq!(compute_dragged_rrail_width(380.0, 500.0, 498.0), 384.0);
+        assert_eq!(compute_dragged_rrail_width(380.0, 500.0, 499.0), 380.0);
+        assert_eq!(compute_dragged_rrail_width(380.0, 500.0, 502.0), 380.0);
+        assert_eq!(compute_dragged_rrail_width(380.0, 500.0, 503.0), 376.0);
+        // Clamped to [320.0, 560.0].
+        assert_eq!(compute_dragged_rrail_width(380.0, 500.0, 100.0), 560.0);
+        assert_eq!(compute_dragged_rrail_width(380.0, 500.0, 900.0), 320.0);
+        // Non-finite falls back to default.
+        assert_eq!(compute_dragged_rrail_width(f32::NAN, 500.0, 450.0), 380.0);
+        assert_eq!(
+            compute_dragged_rrail_width(380.0, 500.0, f32::INFINITY),
+            380.0
         );
     }
 

@@ -6,7 +6,6 @@ pub mod ambient_path;
 pub mod board_pane;
 pub mod devices_panel;
 pub mod editor_host;
-pub mod inspector_process;
 pub mod lane_hud;
 pub mod lane_switcher;
 pub mod lanes_layers;
@@ -17,6 +16,7 @@ pub mod midi_navigation;
 pub mod repo_icon;
 pub mod repo_icon_luau;
 pub mod rrail;
+pub mod rrail_inspector;
 pub mod rrail_subagents;
 pub mod session_title_edit;
 pub mod settings_panel;
@@ -566,9 +566,8 @@ pub struct VpShell {
     pub(crate) board_ui: board_pane::BoardUiState,
     pub(crate) rrail_ui: rrail::RrailUiState,
     pub(crate) editor_host: Entity<creo_ui_gpui::CreoEditorHost>,
-    pub(crate) inspector_proc: inspector_process::InspectorProcessManager,
-    pub(crate) inspector_watch_task: Option<gpui::Task<()>>,
-    pub(crate) inspector_watch_gen: u64,
+    pub(crate) inspector_view: Entity<rrail_inspector::RrailInspectorView>,
+    pub(crate) gear_shutdown_slot: rrail_inspector::SharedGearShutdownSlot,
     pub(crate) lanes_panel: lanes_panel::LanesPanelState,
     /// repo ごとの `.vp.kdl`（表示名・アイコン）のスロットル付きキャッシュ。描画（`&self`）から引くので RefCell。
     pub(crate) repo_icons: std::cell::RefCell<repo_icon::RepoIconCache>,
@@ -586,6 +585,7 @@ impl VpShell {
         runtime: WindowRuntime,
         ui: UiState,
         event_rx: async_channel::Receiver<RoutedEvent<AppEvent>>,
+        gear_shutdown_slot: rrail_inspector::SharedGearShutdownSlot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -604,10 +604,42 @@ impl VpShell {
             .shell_layout()
             .is_some_and(|layout| layout.right_sidebar_open);
 
+        let initial_rrail_width = ui
+            .persist
+            .session
+            .shell_layout()
+            .and_then(|layout| layout.rrail_drawer_width)
+            .map_or(rrail::RRAIL_DRAWER_WIDTH_PX, |w| w as f32);
+
         // GPUI 版には左サイドバーのドラッグリサイズが無い。旧 WebView 時代の session.json の
         // sidebar_width を読むと既定値が効かなくなるため、常に既定幅で初期化する。
-        let editor_host = editor_host::init_vp_editor_host(DEFAULT_SIDEBAR_WIDTH_PX, cx);
-        cx.observe(&editor_host, |shell, _, cx| {
+        let editor_host =
+            editor_host::init_vp_editor_host(DEFAULT_SIDEBAR_WIDTH_PX, initial_rrail_width, cx);
+        let initial_active_lane = ui.sidebar_state.active_lane_address.clone();
+        let inspector_slot = gear_shutdown_slot.clone();
+        let inspector_view = cx.new(move |_cx| {
+            rrail_inspector::RrailInspectorView::new(inspector_slot, initial_active_lane.as_deref())
+        });
+        cx.observe(&inspector_view, |_shell, _, cx| {
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&editor_host, |shell, host, cx| {
+            let mode = host.read(cx).mode();
+            let metrics = editor_host::metrics_from_core(host.read(cx).core());
+            if shell.rrail_ui.drawer_resize_drag.is_none()
+                && (metrics.rrail_drawer_width - shell.rrail_ui.drawer_width).abs() >= 0.5
+            {
+                shell.rrail_ui.drawer_width = metrics.rrail_drawer_width;
+                shell.persist_rrail_layout();
+            }
+            if mode == creo_ui_gpui::EditorMode::On {
+                let open = shell.rrail_ui.open;
+                let tab = shell.rrail_ui.active_tab;
+                shell.inspector_view.update(cx, |view, cx| {
+                    view.sync_lazy_hub(open, tab, mode, cx);
+                });
+            }
             shell.sync_midi_feedback(cx);
             cx.notify();
         })
@@ -660,6 +692,7 @@ impl VpShell {
                 shell.sync_midi_feedback(cx);
             } else {
                 shell.midi_nav.clear_held();
+                shell.end_rrail_resize_drag(cx);
             }
             on_window::focused(&mut shell.ui, &shell.runtime, active);
         })
@@ -669,8 +702,8 @@ impl VpShell {
         let close_weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             let metrics = capture_window_metrics(window);
-            let _ = close_weak.update(cx, |shell, _cx| {
-                shell.stop_inspector_process();
+            let _ = close_weak.update(cx, |shell, cx| {
+                shell.shutdown_inspector_hardware(cx);
                 shell.board_ui.teardown();
                 shell.midi_target.close(shell.runtime.window_id);
                 shell.midi_nav.clear_held();
@@ -729,11 +762,10 @@ impl VpShell {
             pane_area_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             terminal_views: HashMap::new(),
             board_ui,
-            rrail_ui: rrail::RrailUiState::new(right_open),
+            rrail_ui: rrail::RrailUiState::new_with_width(right_open, initial_rrail_width),
             editor_host,
-            inspector_proc: inspector_process::InspectorProcessManager::new(),
-            inspector_watch_task: None,
-            inspector_watch_gen: 0,
+            inspector_view,
+            gear_shutdown_slot,
             lanes_panel,
             repo_icons: std::cell::RefCell::default(),
             lane_switcher,
@@ -863,7 +895,7 @@ impl VpShell {
             }
         }
         if should_quit {
-            self.stop_inspector_process();
+            self.shutdown_inspector_hardware(cx);
             self.board_ui.teardown();
             self.ui.persist.save();
             cx.quit();
@@ -891,6 +923,7 @@ impl VpShell {
         }
         self.flush_pending_followups();
         self.sync_rrail_subscriptions();
+        self.sync_inspector_active_lane(cx);
         self.ensure_active_board_loaded();
         self.sync_midi_feedback(cx);
         if saw_gears_event
@@ -916,6 +949,7 @@ impl VpShell {
         if section == NavSection::Devices && prev != NavSection::Devices {
             self.remember_active_lane_for_devices();
             self.send_sidebar_ipc(r#"{"t":"devices:select"}"#);
+            self.sync_inspector_active_lane(cx);
             self.refresh_midi_devices(cx);
         } else if prev == NavSection::Devices && section != NavSection::Devices {
             self.devices_panel.pending_takeover = None;
@@ -939,6 +973,7 @@ impl VpShell {
                     .to_string();
                     self.send_sidebar_ipc(&msg);
                     self.sync_rrail_subscriptions();
+                    self.sync_inspector_active_lane(cx);
                 }
             }
         }
@@ -995,6 +1030,7 @@ impl VpShell {
                 },
                 right_sidebar_open: right_open,
                 right_sidebar_pct: right_pct,
+                rrail_drawer_width: Some(f64::from(self.rrail_ui.drawer_width)),
             },
             &mut self.ui,
             &self.runtime,
@@ -1019,6 +1055,7 @@ impl VpShell {
         .to_string();
         self.send_sidebar_ipc(&msg);
         self.sync_rrail_subscriptions();
+        self.sync_inspector_active_lane(cx);
         self.ensure_active_board_loaded();
         cx.notify();
     }
@@ -1057,6 +1094,7 @@ impl VpShell {
         .to_string();
         self.send_sidebar_ipc(&msg);
         self.sync_rrail_subscriptions();
+        self.sync_inspector_active_lane(cx);
         self.ensure_active_board_loaded();
         self.sync_midi_feedback(cx);
         if lane_hud::should_trigger_lane_switch_hud(
@@ -1449,8 +1487,22 @@ impl VpShell {
         );
     }
 
+    pub(crate) fn sync_inspector_active_lane(&mut self, cx: &mut Context<Self>) {
+        let active_lane = self.ui.sidebar_state.active_lane_address.clone();
+        self.inspector_view.update(cx, |view, cx| {
+            view.sync_shell_active_lane(active_lane.as_deref(), cx);
+        });
+    }
+
+    pub(crate) fn shutdown_inspector_hardware(&mut self, cx: &mut Context<Self>) {
+        self.inspector_view.update(cx, |view, _cx| {
+            view.shutdown_hardware_blocking();
+        });
+        rrail_inspector::shutdown_gear_slot_blocking(&self.gear_shutdown_slot);
+    }
+
     fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
-        self.stop_inspector_process();
+        self.shutdown_inspector_hardware(cx);
         self.board_ui.teardown();
         let metrics = capture_window_metrics(window);
         self.ui.persist.save_on_quit(metrics);

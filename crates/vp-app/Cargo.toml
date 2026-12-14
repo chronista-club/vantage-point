@@ -29,6 +29,9 @@ gpui = { version = "0.3.0", default-features = false }
 gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
 creo-ui = { git = "https://github.com/chronista-club/creo-ui.git", rev = "59c0abb329e3ea77ce01b614d9f28194b8760a29" }
 creo-ui-gpui = { git = "https://github.com/chronista-club/creo-ui.git", rev = "59c0abb329e3ea77ce01b614d9f28194b8760a29" }
+# R-Peek 内蔵 Inspector（ui/rrail_inspector.rs）: `/link` の controller hub・bank 計算・LNX ブリッジを再利用する。
+# `desktop`（単独ウィンドウの creo-inspector バイナリ用）は入れない。`midi-io` = ROTO / nanoKONTROL2 の LNX lease。
+creo-ui-inspector = { git = "https://github.com/chronista-club/creo-ui.git", rev = "59c0abb329e3ea77ce01b614d9f28194b8760a29", default-features = false, features = ["midi-io"] }
 
 # Board ペイン専用: 任意の HTML / SVG / Mermaid を描画する遅延子 WebView (`build_as_child`)
 wry = "0.56"
@@ -122,6 +125,9 @@ objc2-foundation = { version = "0.3", features = ["NSData"] }
 # macOS 限定: whisper-rs は build 時に C++ + libclang（bindgen）を要し、Windows CI を巻き込まないため。
 cpal = "0.18"
 whisper-rs = { version = "0.16", features = ["metal", "tracing_backend"] }
+# R-Peek 内蔵 Inspector の手動 LNX ON 時、GearBridge 起動前にメインスレッド（CFRunLoopGetMain）へ
+# CoreMIDI client を anchor して動的仮想 MIDI ポートを可視化する（creo-ui-inspector と同一版）。
+midir = "0.11"
 
 [dev-dependencies]
 tempfile = "3"

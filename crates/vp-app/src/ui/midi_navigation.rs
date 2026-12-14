@@ -15,8 +15,6 @@ use crate::pane::SidebarState;
 pub const PIN_HOLD_MS: u64 = 600;
 /// Hold threshold duration matching legacy `pinPadHandler` (`PIN_HOLD_MS = 600`).
 pub const PIN_HOLD_DURATION: Duration = Duration::from_millis(PIN_HOLD_MS);
-/// Lightweight poll interval for detecting external `creo-inspector` window close while running.
-const INSPECTOR_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// UI-level command produced by interpreting a MIDI device event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -648,97 +646,50 @@ impl VpShell {
         }
     }
 
-    /// MIDI の toggle_editor の入口。ステータスバーのボタンと同じ判定で起動/停止を選ぶので、
-    /// 起動失敗（Error）の後に押しても停止ではなく起動の再試行になる。
+    /// MIDI の toggle_editor の入口。ステータスバーの Inspector ボタンと同じ判定で
+    /// R-Peek 内蔵 Inspector の開閉と Editor Mode を切り替える。
     pub(crate) fn toggle_editor_mode(&mut self, cx: &mut Context<Self>) {
         match super::status_strip::current_inspector_ui_state(self, cx).action() {
-            super::status_strip::InspectorAction::Start => self.start_inspector(cx),
-            super::status_strip::InspectorAction::Stop => self.stop_inspector(cx),
+            super::status_strip::InspectorAction::Open => self.start_inspector(cx),
+            super::status_strip::InspectorAction::Close => self.stop_inspector(cx),
         }
     }
 
-    /// Editor Mode On + creo-inspector を起こす。今の mode に関わらず On に倒す（反転しない）。
-    /// 起動に失敗したら mode を Off に戻す — On のまま残すと、MIDI の LED や daemon の
-    /// 「今 Editor ON の面」の判定に居座るうえ、Error の操作は「起動」だけなので Off に戻す手段が無い。
-    /// 失敗は `last_error` に残るので、表示は Error（操作は起動 = 再試行）になる。
+    /// R-Peek の Inspector タブを開き、Editor Mode On に倒す（外部子プロセス起動は廃止）。
     pub(crate) fn start_inspector(&mut self, cx: &mut Context<Self>) {
+        self.rrail_ui.open = true;
+        self.rrail_ui.active_tab = super::rrail::RrailTab::Inspector;
+        self.persist_rrail_layout();
+        self.sync_rrail_subscriptions();
+        let active_lane = self.ui.sidebar_state.active_lane_address.clone();
+        self.inspector_view.update(cx, |view, cx| {
+            view.note_vp_editor_mode_explicit(EditorMode::On);
+            view.sync_shell_active_lane(active_lane.as_deref(), cx);
+            view.sync_lazy_hub(true, super::rrail::RrailTab::Inspector, EditorMode::On, cx);
+        });
         self.editor_host.update(cx, |host, cx| {
             host.set_mode(EditorMode::On, cx);
         });
-        let port = crate::daemon::default_daemon_port();
-        match self.inspector_proc.ensure_running(port) {
-            Ok(()) => {
-                if super::status_strip::has_inspector_launch_error(self.ui.last_error.as_deref()) {
-                    self.ui.last_error = None;
-                }
-                self.start_inspector_exit_watcher(cx);
-            }
-            Err(msg) => {
-                tracing::warn!(port, error = %msg, "failed to launch creo-inspector");
-                self.ui.last_error = Some(msg);
-                self.editor_host.update(cx, |host, cx| {
-                    host.set_mode(EditorMode::Off, cx);
-                });
-            }
-        }
         self.sync_midi_feedback(cx);
         cx.notify();
     }
 
-    /// Editor Mode Off + creo-inspector を止める
+    /// Editor Mode Off に倒し、R-Peek が Inspector タブを表示中なら閉じる。
     pub(crate) fn stop_inspector(&mut self, cx: &mut Context<Self>) {
+        self.inspector_view.update(cx, |view, _cx| {
+            view.note_vp_editor_mode_explicit(EditorMode::Off);
+        });
         self.editor_host.update(cx, |host, cx| {
             host.set_mode(EditorMode::Off, cx);
         });
-        self.stop_inspector_process();
+        if self.rrail_ui.open && self.rrail_ui.active_tab == super::rrail::RrailTab::Inspector {
+            self.rrail_ui.open = false;
+            self.rrail_ui.drawer_resize_drag = None;
+            self.persist_rrail_layout();
+            self.sync_rrail_subscriptions();
+        }
         self.sync_midi_feedback(cx);
         cx.notify();
-    }
-
-    fn start_inspector_exit_watcher(&mut self, cx: &mut Context<Self>) {
-        if !self.inspector_proc.has_managed_child() {
-            return;
-        }
-        self.inspector_watch_gen = self.inspector_watch_gen.wrapping_add(1);
-        let watch_gen = self.inspector_watch_gen;
-        self.inspector_watch_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(INSPECTOR_EXIT_POLL_INTERVAL)
-                    .await;
-                let keep_watching = this
-                    .update(cx, |shell, cx| {
-                        shell.poll_inspector_unexpected_exit(watch_gen, cx)
-                    })
-                    .unwrap_or(false);
-                if !keep_watching {
-                    break;
-                }
-            }
-        }));
-    }
-
-    fn poll_inspector_unexpected_exit(&mut self, watch_gen: u64, cx: &mut Context<Self>) -> bool {
-        if self.inspector_watch_gen != watch_gen {
-            return false;
-        }
-        if self.inspector_proc.poll_unexpected_exit() {
-            if self.editor_host.read(cx).mode() == EditorMode::On {
-                self.editor_host.update(cx, |host, cx| {
-                    host.set_mode(EditorMode::Off, cx);
-                });
-            }
-            self.sync_midi_feedback(cx);
-            cx.notify();
-            return false;
-        }
-        self.inspector_proc.has_managed_child()
-    }
-
-    pub(crate) fn stop_inspector_process(&mut self) {
-        self.inspector_watch_gen = self.inspector_watch_gen.wrapping_add(1);
-        self.inspector_watch_task = None;
-        self.inspector_proc.stop();
     }
 
     pub(crate) fn handle_midi_device_event(&mut self, payload: &Value, cx: &mut Context<Self>) {
