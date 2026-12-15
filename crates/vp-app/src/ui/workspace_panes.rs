@@ -262,7 +262,17 @@ pub(crate) fn session_mode_label(mode: &str) -> &'static str {
     if mode == "gui" { "Chat" } else { "Console" }
 }
 
-/// タブの本文 `#1 agy · Chat · working`（状態ドットと Engine アイコンは描画側が前に置く）。
+/// 左から表示するモードと選択状態。切り替えられない場合は現在の面だけ示す。
+pub(crate) fn session_mode_icons(entry: &LaneSessionEntryWire) -> &'static [(&'static str, bool)] {
+    match (entry.chat_capable, entry.mode.as_str()) {
+        (true, "gui") => &[("gui", true), ("tui", false)],
+        (true, "tui") => &[("gui", false), ("tui", true)],
+        (_, "gui") => &[("gui", true)],
+        _ => &[("tui", true)],
+    }
+}
+
+/// タブの読み上げと分割ペインの見出しに使うテキスト。
 #[must_use]
 pub(crate) fn session_tab_text(
     entry: &LaneSessionEntryWire,
@@ -475,6 +485,22 @@ mod tests {
             PresenceState::Reconnecting
         );
         assert_eq!(SessionAttention::Idle.presence(), PresenceState::Online);
+    }
+
+    #[test]
+    fn mode_icons_keep_chat_first_and_mark_only_the_current_mode() {
+        assert_eq!(
+            session_mode_icons(&entry(1, "codex", "gui", None)),
+            &[("gui", true), ("tui", false)]
+        );
+        assert_eq!(
+            session_mode_icons(&entry(1, "codex", "tui", None)),
+            &[("gui", false), ("tui", true)]
+        );
+        assert_eq!(
+            session_mode_icons(&entry(2, "shell", "tui", None)),
+            &[("tui", true)]
+        );
     }
 
     #[test]
