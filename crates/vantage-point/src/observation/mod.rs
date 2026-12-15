@@ -97,27 +97,6 @@ pub fn read(snapshot: &str, limit: usize) -> Result<ObservationPage, String> {
     )
 }
 
-/// Unison observation channel の薄い dispatcher。CLI/MCP と同じ reader を使う。
-pub fn dispatch(method: &str, payload: &serde_json::Value) -> Result<serde_json::Value, String> {
-    match method {
-        "list" => serde_json::to_value(list_page(
-            payload["cursor"].as_str(),
-            payload["limit"].as_u64().unwrap_or(50) as usize,
-        )?),
-        "inspect" => serde_json::to_value(inspect(
-            payload["target"].as_str().ok_or("target がありません")?,
-        )?),
-        "read" => serde_json::to_value(read(
-            payload["snapshot"]
-                .as_str()
-                .ok_or("snapshot がありません")?,
-            payload["limit"].as_u64().unwrap_or(20) as usize,
-        )?),
-        _ => return Err(format!("不明な observation method: {method}")),
-    }
-    .map_err(|e| e.to_string())
-}
-
 fn home_dir() -> Result<std::path::PathBuf, String> {
     dirs::home_dir().ok_or_else(|| "HOME がありません".into())
 }

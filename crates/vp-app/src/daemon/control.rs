@@ -129,16 +129,6 @@ impl DaemonControl {
         decode_processes(resp)
     }
 
-    /// 保存記録だけを読む独立した Unison channel。対象 engine の操作経路を通らない。
-    pub async fn observation_request(
-        &self,
-        method: &str,
-        payload: serde_json::Value,
-    ) -> Result<serde_json::Value> {
-        self.call_on("observation", method, payload, Duration::from_secs(30))
-            .await
-    }
-
     pub async fn add_repo(&self, name: &str, path: &str) -> Result<()> {
         self.control(
             "repos/add",

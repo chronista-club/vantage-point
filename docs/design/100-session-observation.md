@@ -2,11 +2,11 @@
 
 > **Status**: Draft
 > **Related**: [spec](../spec/session-observation.md)、`mem_1Ci37fbsHDP6MmFxyGiGg7`
-> **対象**: `crates/vantage-point/src/observation/`、`crates/vantage-point/schema/vp-observation.kdl`
+> **対象**: `crates/vantage-point/src/observation/`、`crates/vp-app/src/ui/observation.rs`
 
 ## Abstract
 
-Unison 上の独立した観測契約を KDL で定義する。VP の読取核は保存済み記録だけを開き、engine の spawn / resume / session focus を参照しない。
+CLI / MCP / GUI は同じローカル reader から保存済み記録を読む。engine の spawn / resume / session focus を参照しない。
 
 ## 記録能力（2026-12-15、この Mac の実物と実装から）
 
@@ -25,11 +25,11 @@ Unison 上の独立した観測契約を KDL で定義する。VP の読取核�
 
 ## Architecture
 
-`list → inspect → read` の共通 reader を CLI / MCP / GUI が呼ぶ。Data は target、record identity、snapshot、coverage。Calculations は可視 field の選択、整列、ページ化、mask。Actions は registry/native file の read-only open と GUI 描画。観測 API は `conversation_demand_start` を使わない。同 method は `ensure_chat_engine` を呼び得る。独立した `vp-observation.kdl` を契約の正本とし、daemon の runtime discovery 用 `vp-daemon.kdl` に同じ channel を記述する。
+`list → inspect → read` の共通 reader を CLI / MCP が直接呼び、GUI は同じ OS ユーザーでローカル `vp observe` subprocess を呼ぶ。Data は target、record identity、snapshot、coverage。Calculations は可視 field の選択、整列、ページ化、mask。Actions は registry/native file の read-only open と GUI 描画。観測は daemon / Unison channel と `conversation_demand_start` を使わない。
 
 registry が消えた native 記録は出典パスを含む ID で個別に列挙し、repo / lane は `unknown` とする。同じ conversation ID の別ファイルも統合しない。現在の registry に記録されない過去の所属や session 世代を後から断定しない。将来の削除・再作成を識別するには、遷移時に永続 index を記録する必要がある。
 
-Unison の既存 QUIC endpoint には同一 OS ユーザー確認がない。読取 channel を運用可能とする前に、ローカル process に閉じる方式か、ユーザー固有 capability を検証する方式を決定する。認証方式の変更と daemon restart はこの reader 実装の検証範囲外。
+Unison の既存 QUIC endpoint には同一 OS ユーザー確認がないため、観測 channel は daemon schema と runtime から除外する。ローカルファイル権限を読取境界とし、追加の認証情報は作らない。
 
 ## Snapshot と cursor
 
@@ -37,7 +37,7 @@ snapshot は対象 ID、出典、会話 ID、記録の file identity、上限位
 
 agy の SQLite は read-only transaction で開く。WAL sidecar があれば `mode=ro` で未 checkpoint step を含めて読む。sidecar がない停止済み WAL DB は `mode=ro` が開けないため `immutable=1` で読む。digest とページ取得は同じ transaction 内で行う。各 read は prefix を再走査するため、1 step 1 MiB・prefix 合計 128 MiB を超える記録を `record_too_large` として明示する。
 
-JSONL は file identity と行単位の prefix digest を照合する。Codex の zstd 記録は展開後 128 MiB を上限とする。OpenCode は SQLite read-only transaction で part と message の prefix を digest に含め、role 変更も snapshot 失効にする。KDL の独立契約と daemon discovery は parsed schema の全フィールド属性をテストで一致させる。
+JSONL は file identity と行単位の prefix digest を照合する。Codex の zstd 記録は展開後 128 MiB を上限とする。OpenCode は SQLite read-only transaction で part と message の prefix を digest に含め、role 変更も snapshot 失効にする。daemon schema に observation channel が無いことをテストする。
 
 ## やってはいけない
 
@@ -52,3 +52,4 @@ JSONL は file identity と行単位の prefix digest を照合する。Codex �
 - 2026-12-15: CLI/MCP/GUI の入口を共通 reader に接続。実 #10 で inspect/read を確認し、独立レビューの指摘に従って read transaction、安定した list 順序、GUI の coverage 表示、読取上限を追加した。
 - 2026-12-15: Claude / Codex / Grok / Muse / OpenCode、VP replay、vpcode transcript と daemon ログの個別 reader を追加。native-only の所属は `unknown` とし、過去の association は推測しない。
 - 2026-12-15: bokka CLI と vpcode process の将来記録を 0600 JSONL に追加。daemon ログ中の同名 sub-lane と他 engine の model 行を bokka の成否として扱わない。
+- 2026-12-16: 同一 OS ユーザーのローカル reader 方式を採用。GUI は `vp observe` を呼び、daemon の observation channel と独立 KDL を削除した。

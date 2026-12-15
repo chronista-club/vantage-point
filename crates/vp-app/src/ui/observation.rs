@@ -7,6 +7,26 @@ use gpui::{
 };
 use serde::Deserialize;
 
+/// GUI と同じ OS ユーザーの CLI reader を別 process で呼ぶ。daemon transport を経由しない。
+async fn local_observe(args: Vec<String>) -> anyhow::Result<serde_json::Value> {
+    tokio::task::spawn_blocking(move || {
+        let vp = crate::daemon::launcher::locate_vp_binary();
+        let output = std::process::Command::new(vp)
+            .arg("observe")
+            .args(args)
+            .output()?;
+        if !output.status.success() {
+            let error = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!(
+                "vp observe: {}",
+                error.chars().take(1000).collect::<String>()
+            );
+        }
+        Ok(serde_json::from_slice(&output.stdout)?)
+    })
+    .await?
+}
+
 #[derive(Clone, Deserialize)]
 pub(crate) struct ObservationTarget {
     id: String,
@@ -80,20 +100,18 @@ fn load_targets(shell: &mut VpShell, cx: &mut Context<VpShell>) {
     shell.observation_ui.generation += 1;
     let generation = shell.observation_ui.generation;
     let runtime = shell.runtime.rt_handle.clone();
-    let conn = shell.runtime.daemon_conn.clone();
     cx.spawn(async move |this, cx| {
         let result = runtime
             .spawn(async move {
-                let control = conn.control().await?;
                 let mut targets = Vec::new();
                 let mut cursor: Option<String> = None;
                 loop {
-                    let value = control
-                        .observation_request(
-                            "list",
-                            serde_json::json!({"limit":100,"cursor":cursor}),
-                        )
-                        .await?;
+                    let mut args = vec!["list".into(), "--limit".into(), "100".into()];
+                    if let Some(value) = cursor.as_ref() {
+                        args.push("--cursor".into());
+                        args.push(value.clone());
+                    }
+                    let value = local_observe(args).await?;
                     let page: ListReply = serde_json::from_value(value)?;
                     targets.extend(page.targets);
                     match page.next_cursor {
@@ -132,14 +150,10 @@ fn select(shell: &mut VpShell, target: String, cx: &mut Context<VpShell>) {
     shell.observation_ui.generation += 1;
     let generation = shell.observation_ui.generation;
     let runtime = shell.runtime.rt_handle.clone();
-    let conn = shell.runtime.daemon_conn.clone();
     cx.spawn(async move |this, cx| {
         let result = runtime
             .spawn(async move {
-                let control = conn.control().await?;
-                let value = control
-                    .observation_request("inspect", serde_json::json!({"target":target}))
-                    .await?;
+                let value = local_observe(vec!["inspect".into(), target]).await?;
                 Ok::<Inspection, anyhow::Error>(serde_json::from_value(value)?)
             })
             .await;
@@ -178,14 +192,12 @@ fn older(shell: &mut VpShell, cx: &mut Context<VpShell>) {
     shell.observation_ui.generation += 1;
     let generation = shell.observation_ui.generation;
     let runtime = shell.runtime.rt_handle.clone();
-    let conn = shell.runtime.daemon_conn.clone();
     cx.spawn(async move |this, cx| {
         let result = runtime
             .spawn(async move {
-                let control = conn.control().await?;
-                let value = control
-                    .observation_request("read", serde_json::json!({"snapshot":cursor,"limit":20}))
-                    .await?;
+                let value =
+                    local_observe(vec!["read".into(), cursor, "--limit".into(), "20".into()])
+                        .await?;
                 Ok::<Page, anyhow::Error>(serde_json::from_value(value)?)
             })
             .await;

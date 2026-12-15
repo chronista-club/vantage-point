@@ -95,7 +95,7 @@ unison = { workspace = true }
 # base64 は別 line で既に dep 済 (= 共通利用)。
 sha2 = "0.11"
 regex = "1"
-rusqlite = "0.37"
+rusqlite = "0.41"
 rand = "0.10"
 url = "2"
 webbrowser = "1"

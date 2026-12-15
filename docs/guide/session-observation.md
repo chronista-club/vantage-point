@@ -1,6 +1,6 @@
 # 保存済み session の観測
 
-別の agent の会話記録を、対象を起こさずに読む。CLI、MCP の `observation_list` / `observation_inspect` / `observation_read`、GUI の Observation Pane は同じ読取実装を使う。
+別の agent の会話記録を、対象を起こさずに読む。CLI、MCP の `observation_list` / `observation_inspect` / `observation_read`、GUI の Observation Pane は同じローカル読取実装を使う。GUI は同じ OS ユーザーで `vp observe` を起動する。
 
 ```sh
 vp observe list
