@@ -11,10 +11,14 @@ use serde::Deserialize;
 async fn local_observe(args: Vec<String>) -> anyhow::Result<serde_json::Value> {
     tokio::task::spawn_blocking(move || {
         let vp = crate::daemon::launcher::locate_vp_binary();
-        let output = std::process::Command::new(vp)
-            .arg("observe")
-            .args(args)
-            .output()?;
+        let mut command = std::process::Command::new(vp);
+        command.arg("observe").args(args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(crate::daemon::launcher::CREATE_NO_WINDOW);
+        }
+        let output = command.output()?;
         if !output.status.success() {
             let error = String::from_utf8_lossy(&output.stderr);
             anyhow::bail!(
@@ -236,6 +240,7 @@ fn event_text(event: &serde_json::Value) -> Option<String> {
     match event["kind"].as_str()? {
         "user_message" => Some(format!("USER: {}", event["text"].as_str()?)),
         "message_chunk" => Some(format!("ASSISTANT: {}", event["text"].as_str()?)),
+        "notice" => Some(format!("NOTICE: {}", event["message"].as_str()?)),
         "tool_call" => Some(format!(
             "TOOL {}: {}",
             event["name"].as_str()?,
@@ -252,6 +257,16 @@ fn event_text(event: &serde_json::Value) -> Option<String> {
         )),
         _ => None,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn service_notice_has_visible_text() {
+    let event = serde_json::json!({"kind":"notice","message":"daemon stopped"});
+    assert_eq!(
+        event_text(&event).as_deref(),
+        Some("NOTICE: daemon stopped")
+    );
 }
 
 pub(crate) fn render_pane(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {

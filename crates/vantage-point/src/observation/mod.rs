@@ -546,7 +546,12 @@ fn read_in(
         .ok_or_else(|| "snapshot_invalid: 出典がありません".to_string())?;
     let mut page = match target.engine.as_str() {
         "agy" => read_agy_in(&path, &envelope.record, limit)?,
-        "opencode" => opencode::read(&path, &envelope.record, limit)?,
+        "opencode" => opencode::read(
+            &path,
+            target.conversation.as_deref().unwrap_or_default(),
+            &envelope.record,
+            limit,
+        )?,
         _ => file::read(&path, &target.engine, &envelope.record, limit)?,
     };
     if let Some(next) = page.next_cursor.take() {
@@ -649,6 +654,7 @@ fn bounded_events(position: i64, events: Vec<ConversationEvent>) -> (Vec<Convers
                 message: clip(mask_known_secrets(&message), &mut clipped),
             }),
             ConversationEvent::ToolCall { id, name, input } => {
+                let input = mask_json(input);
                 let rendered = input.to_string();
                 let input = if rendered.len() > 8192 {
                     serde_json::Value::String(clip(rendered, &mut clipped))
@@ -662,7 +668,7 @@ fn bounded_events(position: i64, events: Vec<ConversationEvent>) -> (Vec<Convers
                         clip(mask_known_secrets(&id), &mut clipped)
                     },
                     name: clip(mask_known_secrets(&name), &mut clipped),
-                    input: mask_json(input),
+                    input,
                 })
             }
             ConversationEvent::ToolCallUpdate {
@@ -1196,5 +1202,23 @@ mod tests {
             matches!(&events[0], ConversationEvent::ToolCallUpdate { tool_use_id, content, .. }
             if tool_use_id == "agy:7" && content.len() < 8300 && content.contains("[TRUNCATED"))
         );
+    }
+
+    #[test]
+    fn large_tool_input_masks_sensitive_key_before_clipping() {
+        let input =
+            serde_json::json!({"my_token":"plainvalue123456789", "padding":"x".repeat(9000)});
+        let (events, truncated) = bounded_events(
+            1,
+            vec![ConversationEvent::ToolCall {
+                id: "call".into(),
+                name: "demo".into(),
+                input,
+            }],
+        );
+        assert!(truncated);
+        let rendered = serde_json::to_string(&events).unwrap();
+        assert!(!rendered.contains("plainvalue123456789"));
+        assert!(rendered.contains("[REDACTED]"));
     }
 }

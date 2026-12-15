@@ -1,5 +1,5 @@
 //! Native JSONL transcript reader. A cursor binds a fixed byte prefix and inode.
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
@@ -35,40 +35,43 @@ fn lines(path: &Path, upper: Option<usize>) -> Result<(Vec<String>, String), Str
     let size = std::fs::metadata(path)
         .map_err(|e| format!("record を読めません: {e}"))?
         .len();
-    if size > MAX_BYTES {
+    if upper.is_none() && size > MAX_BYTES {
         return Err("record_too_large".into());
     }
-    let mut bytes = Vec::new();
-    if path.extension().and_then(|ext| ext.to_str()) == Some("zst") {
-        let source = std::fs::File::open(path).map_err(|e| format!("record を読めません: {e}"))?;
-        let decoder = zstd::Decoder::new(source).map_err(|e| format!("zstd を読めません: {e}"))?;
-        decoder
-            .take(MAX_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("zstd を読めません: {e}"))?;
+    let source = std::fs::File::open(path).map_err(|e| format!("record を読めません: {e}"))?;
+    let stream: Box<dyn Read> = if path.extension().and_then(|ext| ext.to_str()) == Some("zst") {
+        Box::new(zstd::Decoder::new(source).map_err(|e| format!("zstd を読めません: {e}"))?)
     } else {
-        bytes = std::fs::read(path).map_err(|e| format!("record を読めません: {e}"))?;
-    }
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err("record_too_large: expanded".into());
-    }
-    let complete = bytes
-        .iter()
-        .rposition(|b| *b == b'\n')
-        .map(|end| &bytes[..end])
-        .unwrap_or(&[]);
-    let mut rows: Vec<String> = complete
-        .split(|b| *b == b'\n')
-        .map(|line| {
-            if line.len() > MAX_LINE {
-                return Err("record_too_large: line".to_string());
-            }
-            String::from_utf8(line.to_vec())
-                .map_err(|_| "record は UTF-8 ではありません".to_string())
-        })
-        .collect::<Result<_, _>>()?;
-    if complete.is_empty() {
-        rows.clear();
+        Box::new(source)
+    };
+    let mut reader = BufReader::new(stream.take(MAX_BYTES + 1));
+    let mut rows = Vec::new();
+    let mut total = 0u64;
+    loop {
+        if upper.is_some_and(|count| rows.len() >= count) {
+            break;
+        }
+        let mut line = Vec::new();
+        let size = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|e| format!("record を読めません: {e}"))?;
+        if size == 0 {
+            break;
+        }
+        total += size as u64;
+        if total > MAX_BYTES {
+            return Err("record_too_large: prefix".into());
+        }
+        if line.last() != Some(&b'\n') {
+            break;
+        }
+        line.pop();
+        if line.len() > MAX_LINE {
+            return Err("record_too_large: line".into());
+        }
+        rows.push(
+            String::from_utf8(line).map_err(|_| "record は UTF-8 ではありません".to_string())?,
+        );
     }
     let count = upper.unwrap_or(rows.len());
     if count > rows.len() {
@@ -84,7 +87,6 @@ fn lines(path: &Path, upper: Option<usize>) -> Result<(Vec<String>, String), Str
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    rows.truncate(count);
     Ok((rows, digest))
 }
 
@@ -433,6 +435,32 @@ mod tests {
         );
         std::fs::write(&path, b"{\"type\":\"user\",\"content\":\"bad\"}\n").unwrap();
         assert!(read(&path, "grok", &inspection.snapshot, 10).is_err());
+    }
+
+    #[test]
+    fn fixed_prefix_survives_file_growth_past_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record.jsonl");
+        std::fs::write(&path, b"{\"type\":\"user\",\"content\":\"one\"}\n").unwrap();
+        let inspection = inspect(&path, "grok").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            read(&path, "grok", &inspection.snapshot, 10)
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
+        assert!(
+            inspect(&path, "grok")
+                .unwrap_err()
+                .contains("record_too_large")
+        );
     }
 
     #[test]

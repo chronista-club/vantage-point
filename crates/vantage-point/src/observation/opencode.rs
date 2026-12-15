@@ -120,7 +120,7 @@ pub(super) fn inspect(path: &Path, session: &str) -> Result<ObservationInspectio
         digest: digest(&db, session, upper)?,
     };
     let snapshot = super::encode_json(&cursor)?;
-    let page = read(path, &snapshot, 12)?;
+    let page = read(path, session, &snapshot, 12)?;
     Ok(ObservationInspection {
         snapshot,
         items: page.items,
@@ -128,8 +128,16 @@ pub(super) fn inspect(path: &Path, session: &str) -> Result<ObservationInspectio
     })
 }
 
-pub(super) fn read(path: &Path, value: &str, limit: usize) -> Result<ObservationPage, String> {
+pub(super) fn read(
+    path: &Path,
+    expected_session: &str,
+    value: &str,
+    limit: usize,
+) -> Result<ObservationPage, String> {
     let cursor: Cursor = super::decode_json(value)?;
+    if cursor.session != expected_session {
+        return Err("snapshot_invalid: OpenCode session が target と一致しません".into());
+    }
     if file_id(path)? != cursor.file_id {
         return Err("snapshot_invalid: OpenCode DB が置換されました".into());
     }
@@ -224,6 +232,11 @@ mod tests {
         let db = rusqlite::Connection::open(&path).unwrap();
         db.execute_batch("CREATE TABLE session (id TEXT); CREATE TABLE message (id TEXT, data TEXT); CREATE TABLE part (session_id TEXT, message_id TEXT, data TEXT, time_created INTEGER); INSERT INTO session VALUES ('s1'); INSERT INTO message VALUES ('m1', '{\"role\":\"user\"}'); INSERT INTO part VALUES ('s1','m1','{\"type\":\"text\",\"text\":\"hello\"}',1);").unwrap();
         let inspection = inspect(&path, "s1").unwrap();
+        assert!(
+            read(&path, "s2", &inspection.snapshot, 10)
+                .unwrap_err()
+                .contains("snapshot_invalid")
+        );
         assert_eq!(
             inspection.items[0].events,
             vec![ConversationEvent::UserMessage {
@@ -233,7 +246,7 @@ mod tests {
         db.execute("UPDATE message SET data = '{\"role\":\"assistant\"}'", [])
             .unwrap();
         assert!(
-            read(&path, &inspection.snapshot, 10)
+            read(&path, "s1", &inspection.snapshot, 10)
                 .unwrap_err()
                 .contains("snapshot_invalid")
         );
