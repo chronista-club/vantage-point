@@ -1,6 +1,78 @@
 use unison::network::{ProtocolCache, SchemaRegistry};
 
 #[test]
+fn observation_contract_matches_daemon_discovery() {
+    let standalone = SchemaRegistry::from_kdl(include_str!("../schema/vp-observation.kdl"))
+        .expect("observation schema");
+    let daemon = registry();
+    let left = standalone
+        .channel("observation")
+        .expect("standalone channel");
+    let right = daemon.channel("observation").expect("daemon channel");
+    assert_eq!(left.from, right.from);
+    assert_eq!(left.lifetime, right.lifetime);
+    assert_eq!(left.backend(), right.backend());
+    assert_eq!(left.channel_id, right.channel_id);
+    assert_eq!(left.events.len(), right.events.len());
+    assert_eq!(left.requests.len(), right.requests.len());
+    for request in &left.requests {
+        let other = right
+            .requests
+            .iter()
+            .find(|r| r.name == request.name)
+            .expect("request missing in daemon");
+        assert_eq!(request.readonly, other.readonly, "{}", request.name);
+        assert_eq!(request.description, other.description, "{}", request.name);
+        assert_eq!(request.destructive, other.destructive, "{}", request.name);
+        assert_eq!(request.idempotent, other.idempotent, "{}", request.name);
+        macro_rules! signature {
+            ($fields:expr) => {
+                $fields
+                    .iter()
+                    .map(|f| {
+                        (
+                            (
+                                f.name.as_str(),
+                                f.field_type_str.as_str(),
+                                f.required,
+                                f.description.as_deref(),
+                                f.default_str.as_deref(),
+                                f.items.as_deref(),
+                                f.keys.as_deref(),
+                                f.values.as_deref(),
+                            ),
+                            (
+                                f.min,
+                                f.max,
+                                f.min_length,
+                                f.max_length,
+                                f.pattern.as_deref(),
+                            ),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+        }
+        assert_eq!(
+            signature!(request.fields),
+            signature!(other.fields),
+            "{} inputs",
+            request.name
+        );
+        assert_eq!(
+            signature!(request.returns.as_ref().unwrap().fields),
+            signature!(other.returns.as_ref().unwrap().fields),
+            "{} outputs",
+            request.name
+        );
+        assert_eq!(
+            request.returns.as_ref().unwrap().name,
+            other.returns.as_ref().unwrap().name
+        );
+    }
+}
+
+#[test]
 fn repo_proxy_exposes_only_session_create_remove_mode_switch_and_lane_read() {
     let reg = registry();
     let channel = reg.channel("repo-proxy").expect("repo-proxy missing");

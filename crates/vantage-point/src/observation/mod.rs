@@ -6,6 +6,10 @@ use crate::conversation::event::ConversationEvent;
 use base64::Engine;
 
 mod agy;
+mod file;
+mod opencode;
+mod service_log;
+pub(crate) use service_log::{record_bokka, record_vpcode};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ObservationItem {
@@ -77,18 +81,7 @@ pub fn list_page(cursor: Option<&str>, limit: usize) -> Result<ObservationList, 
 }
 
 pub fn list() -> Result<Vec<ObservationTarget>, String> {
-    let mut targets = list_in(&crate::config::vp_state_dir(), &home_dir()?)?;
-    targets.push(ObservationTarget {
-        id: "service:bokka".into(),
-        repo: "world".into(),
-        lane: "service".into(),
-        session: 0,
-        engine: "bokka".into(),
-        conversation: None,
-        source: None,
-        availability: "no_conversation".into(),
-    });
-    Ok(targets)
+    list_in(&crate::config::vp_state_dir(), &home_dir()?)
 }
 
 pub fn inspect(target_id: &str) -> Result<ObservationInspection, String> {
@@ -136,6 +129,8 @@ struct TargetKey {
     session: u32,
     engine: String,
     conversation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -167,16 +162,89 @@ fn valid_record_id(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-fn source_path(home: &std::path::Path, target: &ObservationTarget) -> Option<std::path::PathBuf> {
+fn source_path(
+    state: &std::path::Path,
+    home: &std::path::Path,
+    target: &ObservationTarget,
+) -> Option<std::path::PathBuf> {
+    if target.availability == "readable_source_only" {
+        return target.source.as_ref().map(std::path::PathBuf::from);
+    }
+    if target.engine == "world" {
+        let suffix = target
+            .id
+            .strip_prefix(&format!("service:{}:", target.engine))?;
+        if !matches!(suffix, "current" | "1" | "2" | "3" | "4" | "5") {
+            return None;
+        }
+        return Some(state.join("log").join(if suffix == "current" {
+            "daemon.kdl.log".to_string()
+        } else {
+            format!("daemon.kdl.log.{suffix}")
+        }));
+    }
+    if matches!(target.engine.as_str(), "bokka" | "vpcode")
+        && target.id == format!("service:{}", target.engine)
+    {
+        return Some(state.join(format!("observation/{}.jsonl", target.engine)));
+    }
     let id = target.conversation.as_deref()?;
     if !valid_record_id(id) {
         return None;
     }
     match target.engine.as_str() {
+        "replay" => Some(
+            state
+                .join("conversation_replay")
+                .join(format!("{id}.jsonl")),
+        ),
+        "vpcode_transcript" => Some(state.join("vpcode_transcript").join(format!("{id}.jsonl"))),
         "agy" => Some(
             home.join(".gemini/antigravity-cli/conversations")
                 .join(format!("{id}.db")),
         ),
+        "claude" => std::fs::read_dir(home.join(".claude/projects"))
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path().join(format!("{id}.jsonl")))
+            .find(|path| path.is_file()),
+        "codex" => {
+            let base = home
+                .join(".codex/sessions/*/*/*")
+                .join(format!("rollout-*{id}.jsonl"));
+            for pattern in [
+                base.clone(),
+                std::path::PathBuf::from(format!("{}.zst", base.display())),
+            ] {
+                if let Some(path) = glob::glob(pattern.to_str()?)
+                    .ok()?
+                    .flatten()
+                    .find(|path| path.is_file())
+                {
+                    return Some(path);
+                }
+            }
+            None
+        }
+        "grok" => {
+            let pattern = home
+                .join(".grok/sessions/**")
+                .join(format!("{id}/chat_history.jsonl"));
+            glob::glob(pattern.to_str()?)
+                .ok()?
+                .flatten()
+                .find(|path| path.is_file())
+        }
+        "muse" => {
+            let pattern = home
+                .join(".local/share/muse/sessions/*/*/*")
+                .join(format!("{id}/session.jsonl"));
+            glob::glob(pattern.to_str()?)
+                .ok()?
+                .flatten()
+                .find(|path| path.is_file())
+        }
+        "opencode" => Some(home.join(".local/share/opencode/opencode.db")),
         _ => None,
     }
 }
@@ -187,12 +255,12 @@ fn list_in(
 ) -> Result<Vec<ObservationTarget>, String> {
     let dir = state.join("conversation_sessions");
     let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Ok(entries) => Some(entries),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("session registry を列挙できません: {e}")),
     };
     let mut targets = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries.into_iter().flatten().flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
             continue;
@@ -216,6 +284,7 @@ fn list_in(
                 session: session.key,
                 engine: session.agent,
                 conversation: session.conversation,
+                source: None,
             };
             let id = encode_json(&key)?;
             let mut target = ObservationTarget {
@@ -228,7 +297,7 @@ fn list_in(
                 source: None,
                 availability: "unsupported".into(),
             };
-            if let Some(path) = source_path(home, &target) {
+            if let Some(path) = source_path(state, home, &target) {
                 target.source = Some(path.display().to_string());
                 target.availability = if path.is_file() {
                     "readable"
@@ -238,13 +307,226 @@ fn list_in(
                 .into();
             } else if target.conversation.is_none() {
                 target.availability = "no_conversation_id".into();
+            } else if matches!(target.engine.as_str(), "claude" | "codex" | "grok" | "muse") {
+                target.availability = "missing".into();
             }
             targets.push(target);
         }
     }
+    append_native_only(home, &mut targets)?;
+    append_vp_records(state, &mut targets)?;
+    let opencode_db = home.join(".local/share/opencode/opencode.db");
+    for id in opencode::sessions(&opencode_db)? {
+        if !valid_record_id(&id)
+            || targets.iter().any(|target| {
+                target.engine == "opencode" && target.conversation.as_deref() == Some(&id)
+            })
+        {
+            continue;
+        }
+        let key = TargetKey {
+            repo: "".into(),
+            lane: "".into(),
+            session: 0,
+            engine: "opencode".into(),
+            conversation: Some(id.clone()),
+            source: Some(opencode_db.display().to_string()),
+        };
+        targets.push(ObservationTarget {
+            id: encode_json(&key)?,
+            repo: "unknown".into(),
+            lane: "unknown".into(),
+            session: 0,
+            engine: "opencode".into(),
+            conversation: Some(id),
+            source: Some(opencode_db.display().to_string()),
+            availability: "readable_source_only".into(),
+        });
+    }
+    for engine in ["world"] {
+        for suffix in ["current", "1", "2", "3", "4", "5"] {
+            let target = ObservationTarget {
+                id: format!("service:{engine}:{suffix}"),
+                repo: "world".into(),
+                lane: "service".into(),
+                session: 0,
+                engine: engine.into(),
+                conversation: None,
+                source: None,
+                availability: String::new(),
+            };
+            let path = source_path(state, home, &target).expect("known service log suffix");
+            if !path.is_file() && suffix != "current" {
+                continue;
+            }
+            targets.push(ObservationTarget {
+                source: Some(path.display().to_string()),
+                availability: if path.is_file() {
+                    "readable"
+                } else {
+                    "missing"
+                }
+                .into(),
+                ..target
+            });
+        }
+    }
+    for engine in ["bokka", "vpcode"] {
+        let log = state.join(format!("observation/{engine}.jsonl"));
+        targets.push(ObservationTarget {
+            id: format!("service:{engine}"),
+            repo: "world".into(),
+            lane: "service".into(),
+            session: 0,
+            engine: engine.into(),
+            conversation: None,
+            source: Some(log.display().to_string()),
+            availability: if log.is_file() {
+                "readable"
+            } else {
+                "no_record"
+            }
+            .into(),
+        });
+    }
     // availability は作業中に変わる。ページ cursor の順序は identity だけで固定する。
     targets.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(targets)
+}
+
+fn append_vp_records(
+    state: &std::path::Path,
+    targets: &mut Vec<ObservationTarget>,
+) -> Result<(), String> {
+    for (engine, dir) in [
+        ("replay", "conversation_replay"),
+        ("vpcode_transcript", "vpcode_transcript"),
+    ] {
+        let entries = match std::fs::read_dir(state.join(dir)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{dir} を列挙できません: {e}")),
+        };
+        for (index, entry) in entries.flatten().enumerate() {
+            if index >= 2000 {
+                return Err(format!("{dir} の記録が多すぎます (2000 件超)"));
+            }
+            let path = entry.path();
+            let Some(id) = path.file_stem().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl")
+                || !valid_record_id(id)
+                || !path.is_file()
+            {
+                continue;
+            }
+            let key = TargetKey {
+                repo: "".into(),
+                lane: "".into(),
+                session: 0,
+                engine: engine.into(),
+                conversation: Some(id.into()),
+                source: Some(path.display().to_string()),
+            };
+            targets.push(ObservationTarget {
+                id: encode_json(&key)?,
+                repo: "unknown".into(),
+                lane: "unknown".into(),
+                session: 0,
+                engine: engine.into(),
+                conversation: Some(id.into()),
+                source: Some(path.display().to_string()),
+                availability: "readable_source_only".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn append_native_only(
+    home: &std::path::Path,
+    targets: &mut Vec<ObservationTarget>,
+) -> Result<(), String> {
+    let patterns = [
+        (
+            "agy",
+            home.join(".gemini/antigravity-cli/conversations/*.db"),
+        ),
+        ("claude", home.join(".claude/projects/*/*.jsonl")),
+        ("codex", home.join(".codex/sessions/*/*/*/rollout-*.jsonl")),
+        (
+            "codex",
+            home.join(".codex/sessions/*/*/*/rollout-*.jsonl.zst"),
+        ),
+        ("grok", home.join(".grok/sessions/**/chat_history.jsonl")),
+        (
+            "muse",
+            home.join(".local/share/muse/sessions/*/*/*/*/session.jsonl"),
+        ),
+    ];
+    for (engine, pattern) in patterns {
+        let Some(pattern) = pattern.to_str() else {
+            continue;
+        };
+        let Ok(paths) = glob::glob(pattern) else {
+            continue;
+        };
+        for (index, path) in paths.flatten().enumerate() {
+            if index >= 2000 {
+                return Err(format!(
+                    "{engine} native 記録が多すぎます (pattern あたり 2000 件超)"
+                ));
+            }
+            let id = match engine {
+                "grok" | "muse" => path.parent().and_then(|p| p.file_name()),
+                _ => path.file_stem(),
+            }
+            .and_then(|name| name.to_str());
+            let Some(id) = id else { continue };
+            let id = if engine == "codex" {
+                let id = id.strip_suffix(".jsonl").unwrap_or(id);
+                id.rsplit('-')
+                    .take(5)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join("-")
+            } else {
+                id.to_string()
+            };
+            if !valid_record_id(&id)
+                || targets.iter().any(|target| {
+                    target.engine == engine
+                        && target.conversation.as_deref() == Some(&id)
+                        && target.availability != "readable_source_only"
+                        && target.source.as_deref() == path.to_str()
+                })
+            {
+                continue;
+            }
+            let key = TargetKey {
+                repo: "".into(),
+                lane: "".into(),
+                session: 0,
+                engine: engine.into(),
+                conversation: Some(id.clone()),
+                source: Some(path.display().to_string()),
+            };
+            targets.push(ObservationTarget {
+                id: encode_json(&key)?,
+                repo: "unknown".into(),
+                lane: "unknown".into(),
+                session: 0,
+                engine: engine.into(),
+                conversation: Some(id),
+                source: Some(path.display().to_string()),
+                availability: "readable_source_only".into(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn inspect_in(
@@ -256,9 +538,13 @@ fn inspect_in(
         .into_iter()
         .find(|target| target.id == target_id)
         .ok_or_else(|| "target identity が現在の registry にありません".to_string())?;
-    let path = source_path(home, &target)
+    let path = source_path(state, home, &target)
         .ok_or_else(|| format!("{} の native reader は未対応", target.engine))?;
-    let mut inspection = inspect_agy_in(&path, target.conversation.as_deref().unwrap_or_default())?;
+    let mut inspection = match target.engine.as_str() {
+        "agy" => inspect_agy_in(&path, target.conversation.as_deref().unwrap_or_default())?,
+        "opencode" => opencode::inspect(&path, target.conversation.as_deref().unwrap_or_default())?,
+        _ => file::inspect(&path, &target.engine)?,
+    };
     inspection.snapshot = encode_json(&SnapshotEnvelope {
         target: target_id.into(),
         record: inspection.snapshot,
@@ -277,9 +563,13 @@ fn read_in(
         .into_iter()
         .find(|target| target.id == envelope.target)
         .ok_or_else(|| "snapshot_invalid: target identity が変わりました".to_string())?;
-    let path = source_path(home, &target)
+    let path = source_path(state, home, &target)
         .ok_or_else(|| "snapshot_invalid: 出典がありません".to_string())?;
-    let mut page = read_agy_in(&path, &envelope.record, limit)?;
+    let mut page = match target.engine.as_str() {
+        "agy" => read_agy_in(&path, &envelope.record, limit)?,
+        "opencode" => opencode::read(&path, &envelope.record, limit)?,
+        _ => file::read(&path, &target.engine, &envelope.record, limit)?,
+    };
     if let Some(next) = page.next_cursor.take() {
         page.next_cursor = Some(encode_json(&SnapshotEnvelope {
             target: envelope.target,
@@ -369,34 +659,47 @@ fn bounded_events(position: i64, events: Vec<ConversationEvent>) -> (Vec<Convers
     let mut clipped = false;
     let events = events
         .into_iter()
-        .map(|event| match event {
-            ConversationEvent::UserMessage { text } => ConversationEvent::UserMessage {
-                text: clip(text, &mut clipped),
-            },
-            ConversationEvent::MessageChunk { text } => ConversationEvent::MessageChunk {
-                text: clip(text, &mut clipped),
-            },
-            ConversationEvent::ToolCall { name, input, .. } => {
+        .filter_map(|event| match event {
+            ConversationEvent::UserMessage { text } => Some(ConversationEvent::UserMessage {
+                text: clip(mask_known_secrets(&text), &mut clipped),
+            }),
+            ConversationEvent::MessageChunk { text } => Some(ConversationEvent::MessageChunk {
+                text: clip(mask_known_secrets(&text), &mut clipped),
+            }),
+            ConversationEvent::Notice { message } => Some(ConversationEvent::Notice {
+                message: clip(mask_known_secrets(&message), &mut clipped),
+            }),
+            ConversationEvent::ToolCall { id, name, input } => {
                 let rendered = input.to_string();
                 let input = if rendered.len() > 8192 {
                     serde_json::Value::String(clip(rendered, &mut clipped))
                 } else {
                     input
                 };
-                ConversationEvent::ToolCall {
-                    id: format!("agy:{position}"),
-                    name: clip(name, &mut clipped),
-                    input,
-                }
+                Some(ConversationEvent::ToolCall {
+                    id: if id == "agy-tool" {
+                        format!("agy:{position}")
+                    } else {
+                        clip(mask_known_secrets(&id), &mut clipped)
+                    },
+                    name: clip(mask_known_secrets(&name), &mut clipped),
+                    input: mask_json(input),
+                })
             }
             ConversationEvent::ToolCallUpdate {
-                content, is_error, ..
-            } => ConversationEvent::ToolCallUpdate {
-                tool_use_id: format!("agy:{position}"),
-                content: clip(content, &mut clipped),
+                tool_use_id,
+                content,
                 is_error,
-            },
-            other => other,
+            } => Some(ConversationEvent::ToolCallUpdate {
+                tool_use_id: if tool_use_id == "agy-tool" {
+                    format!("agy:{position}")
+                } else {
+                    clip(mask_known_secrets(&tool_use_id), &mut clipped)
+                },
+                content: clip(mask_result(&content), &mut clipped),
+                is_error,
+            }),
+            _ => None,
         })
         .collect();
     (events, clipped)
@@ -591,6 +894,57 @@ mod tests {
     }
 
     // Memory: mem_1Ci37fbsHDP6MmFxyGiGg7
+    #[test]
+    fn native_record_survives_missing_registry_without_invented_lane() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let project = home.join(".claude/projects/project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("conversation-1.jsonl"),
+            b"{\"type\":\"user\",\"message\":{\"content\":\"hello\"}}\n",
+        )
+        .unwrap();
+        let targets = list_in(&state, &home).unwrap();
+        let target = targets
+            .iter()
+            .find(|target| target.engine == "claude")
+            .unwrap();
+        assert_eq!(target.repo, "unknown");
+        assert_eq!(target.lane, "unknown");
+        assert_eq!(target.availability, "readable_source_only");
+        let inspection = inspect_in(&state, &home, &target.id).unwrap();
+        assert_eq!(inspection.items.len(), 1);
+    }
+
+    #[test]
+    fn native_same_id_keeps_distinct_source_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        for project in ["one", "two"] {
+            let dir = home.join(".claude/projects").join(project);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("same-id.jsonl"),
+                b"{\"type\":\"user\",\"message\":{\"content\":\"hello\"}}\n",
+            )
+            .unwrap();
+        }
+        let targets: Vec<_> = list_in(&state, &home)
+            .unwrap()
+            .into_iter()
+            .filter(|target| target.engine == "claude")
+            .collect();
+        assert_eq!(targets.len(), 2);
+        assert_ne!(targets[0].id, targets[1].id);
+        for target in targets {
+            let inspection = inspect_in(&state, &home, &target.id).unwrap();
+            assert_eq!(inspection.items[0].source, target.source.unwrap());
+        }
+    }
+
     #[test]
     fn agy_visible_fields_exclude_private_reasoning() {
         let user = field(19, &field(2, b"user instruction"));
@@ -833,9 +1187,12 @@ mod tests {
         .unwrap();
 
         let targets = list_in(&state, &home).unwrap();
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].availability, "readable");
-        let inspection = inspect_in(&state, &home, &targets[0].id).unwrap();
+        let target = targets
+            .iter()
+            .find(|target| target.repo == "creo-ui")
+            .unwrap();
+        assert_eq!(target.availability, "readable");
+        let inspection = inspect_in(&state, &home, &target.id).unwrap();
         assert!(inspection.items.iter().any(|i| i.position == 1));
         write_registry("conversation-2");
         assert!(
@@ -850,7 +1207,7 @@ mod tests {
         let (events, truncated) = bounded_events(
             7,
             vec![ConversationEvent::ToolCallUpdate {
-                tool_use_id: "old".into(),
+                tool_use_id: "agy-tool".into(),
                 content: "あ".repeat(10_000),
                 is_error: false,
             }],

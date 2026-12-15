@@ -10,6 +10,12 @@ use tokio::task::JoinHandle;
 use super::event::ConversationEvent;
 use super::host::{InFlight, PermissionDecision};
 
+fn observe_vpcode(operation: &str, outcome: &str, repo: &str, lane: &str) {
+    if let Err(e) = crate::observation::record_vpcode(operation, outcome, repo, lane) {
+        tracing::warn!("vpcode observation の記録に失敗: {e}");
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VpcodeHostConfig {
     pub cwd: String,
@@ -86,6 +92,7 @@ impl VpcodeHost {
     pub fn spawn(config: VpcodeHostConfig) -> anyhow::Result<Self> {
         let model = resolve_model(config.model.clone(), std::env::var("VPCODE_MODEL").ok())
             .ok_or_else(|| {
+                observe_vpcode("model_resolve", "failed", &config.repo, &config.lane);
                 anyhow::anyhow!(
                     "vpcode の model を解決できません（session の model 指定か、daemon 環境の VPCODE_MODEL）。候補は `vpcode --models` で一覧できます"
                 )
@@ -124,9 +131,12 @@ impl VpcodeHost {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        observe_vpcode("process_start", "started", &config.repo, &config.lane);
         let mut child = cmd.spawn().map_err(|e| {
+            observe_vpcode("process_start", "failed", &config.repo, &config.lane);
             anyhow::anyhow!("vpcode の起動に失敗（PATH に vpcode が要ります）: {e}")
         })?;
+        observe_vpcode("process_start", "succeeded", &config.repo, &config.lane);
         let stdin = child.stdin.take();
         let stdout = child
             .stdout
@@ -459,6 +469,7 @@ async fn run_reader(inner: Arc<VcpInner>, stdout: tokio::process::ChildStdout, h
         };
         match translate_line(&v) {
             Translated::Ready(event) => {
+                observe_vpcode("model_ready", "succeeded", &inner.repo, &inner.lane);
                 inner.emit(event);
                 let drained: Vec<String> = {
                     let mut st = inner.state.lock().expect("vcp state lock");
@@ -498,6 +509,9 @@ async fn run_reader(inner: Arc<VcpInner>, stdout: tokio::process::ChildStdout, h
                 }
             }
             Translated::Event(event) => {
+                if matches!(&event, ConversationEvent::Error { .. }) {
+                    observe_vpcode("runtime_error", "failed", &inner.repo, &inner.lane);
+                }
                 if let ConversationEvent::PermissionRequest { request_id, .. } = &event
                     && inner.state.lock().expect("vcp state lock").auto_approve
                 {
@@ -530,6 +544,7 @@ async fn run_reader(inner: Arc<VcpInner>, stdout: tokio::process::ChildStdout, h
         )
     };
     if !stopping {
+        observe_vpcode("process_exit", "failed", &inner.repo, &inner.lane);
         let detail = if tail.is_empty() {
             String::new()
         } else {
@@ -540,6 +555,8 @@ async fn run_reader(inner: Arc<VcpInner>, stdout: tokio::process::ChildStdout, h
                 "vpcode が終了しました。次のメッセージ送信で再起動します（会話は transcript から再開）。{detail}"
             ),
         });
+    } else {
+        observe_vpcode("process_exit", "succeeded", &inner.repo, &inner.lane);
     }
 }
 

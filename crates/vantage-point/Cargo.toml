@@ -64,6 +64,7 @@ clap = { workspace = true }
 # lane lib — Wing Lane 管理
 club-kdl = { workspace = true }
 glob = { workspace = true }
+zstd = "0.14"
 
 # lifecycle / Outcome / drive primitives (doc 24 §4.6、 worktree add retry が最初の consumer)
 nostos = { workspace = true }
