@@ -116,6 +116,7 @@ const DAEMON_CHANNELS: &[&str] = &[
     "wire",
     "link",
     "daemon-usage",
+    "observation",
 ];
 
 const DAEMON_SERVER_RS: &str = include_str!("../src/daemon/server.rs");
@@ -168,6 +169,24 @@ fn starter_channels_present() {
             "channel '{want}' が vp-daemon.kdl に無い"
         );
     }
+}
+
+#[test]
+fn observation_channel_exposes_only_read_operations() {
+    let reg = registry();
+    let channel = reg.channel("observation").expect("observation missing");
+    let names: std::collections::BTreeSet<_> = channel
+        .requests
+        .iter()
+        .map(|request| request.name.as_str())
+        .collect();
+    assert_eq!(names, ["list", "inspect", "read"].into());
+    assert!(
+        channel
+            .requests
+            .iter()
+            .all(|request| request.readonly == Some(true))
+    );
 }
 
 #[test]

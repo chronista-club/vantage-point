@@ -1963,6 +1963,49 @@ pub(crate) async fn register_daemon_channels(server: &ProtocolServer, state: &Ar
 
     register_usage_channel(server, state.usage.clone()).await;
 
+    // 観測は repo runtime と独立する。停止済み repo の記録も読み、engine を起こさない。
+    server
+        .register_channel("observation", move |_ctx, stream| async move {
+            let channel = UnisonChannel::new(stream);
+            loop {
+                let msg = match channel.recv().await {
+                    Ok(msg) => msg,
+                    Err(_) => break,
+                };
+                if msg.msg_type != MessageType::Request {
+                    continue;
+                }
+                let method = msg.method.clone();
+                let payload = msg.payload_as_value().unwrap_or_default();
+                let request_id = msg.id;
+                let method_for_reader = method.clone();
+                let response = tokio::task::spawn_blocking(move || {
+                    crate::observation::dispatch(&method_for_reader, &payload)
+                })
+                .await;
+                match response {
+                    Ok(Ok(value)) => {
+                        if channel
+                            .send_response(request_id, &method, &value)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        let _ = send_refusal(&channel, request_id, &method, &error).await;
+                    }
+                    Err(error) => {
+                        let _ =
+                            send_refusal(&channel, request_id, &method, &error.to_string()).await;
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await;
+
     if let Some(ref running_repos) = state.running_repos {
         let running_repos = running_repos.clone();
         server

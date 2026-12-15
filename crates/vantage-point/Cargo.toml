@@ -93,6 +93,8 @@ unison = { workspace = true }
 # (= RFC 8252 推奨の client-side path、 nexus は介在しない)。
 # base64 は別 line で既に dep 済 (= 共通利用)。
 sha2 = "0.11"
+regex = "1"
+rusqlite = "0.37"
 rand = "0.10"
 url = "2"
 webbrowser = "1"

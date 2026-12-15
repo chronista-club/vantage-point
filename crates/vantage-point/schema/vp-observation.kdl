@@ -1,0 +1,32 @@
+// Session Observation v1。Unison framing に会話型を追加しない独立した読取契約。
+// ConversationEvent の可視 subset を payload の events に再利用する。
+protocol "vp-observation" version="1.0.0" {
+    namespace "club.chronista.vantage-point.observation"
+    channel "observation" from="client" lifetime="persistent" {
+        request "list" readonly=#true description="保存記録から観測対象を列挙する。対象 agent を起動しない。" {
+            field "cursor" type="string" description="次ページの opaque cursor。"
+            field "limit" type="int" min=1 max=100 description="返す対象数。"
+            returns "ObservationList" {
+                field "targets" type="json" required=#true description="対象と記録能力の配列。"
+                field "next_cursor" type="json" required=#true description="次ページ。終端は null。"
+            }
+        }
+        request "inspect" readonly=#true description="指定対象の保存記録の末尾と固定 snapshot を取得する。" {
+            field "target" type="string" required=#true description="list が返した opaque target ID。"
+            returns "ObservationInspect" {
+                field "snapshot" type="string" required=#true description="固定記録の identity と上限を表す opaque 値。"
+                field "items" type="json" required=#true description="少数の根拠付き可視 item。"
+                field "coverage" type="json" required=#true description="欠落・未対応の情報。"
+            }
+        }
+        request "read" readonly=#true description="固定 snapshot から遡って可視 item を読む。" {
+            field "snapshot" type="string" required=#true description="inspect の snapshot または read の cursor。"
+            field "limit" type="int" min=1 max=100 description="返す item 数。"
+            returns "ObservationRead" {
+                field "items" type="json" required=#true description="出典付きの可視 item。"
+                field "next_cursor" type="json" required=#true description="過去へ進む opaque cursor。終端は null。"
+                field "coverage" type="json" required=#true description="未対応・欠落・切詰め。"
+            }
+        }
+    }
+}
