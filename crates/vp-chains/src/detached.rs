@@ -49,11 +49,14 @@ impl LaunchEnv {
     /// いまの process の環境から読む。
     #[must_use]
     pub fn current() -> Self {
-        let get = |k: &str| {
-            std::env::var(k)
-                .ok()
-                .filter(|v| !v.is_empty() && !v.contains('\0'))
-        };
+        Self::from_vars(|k| std::env::var(k).ok())
+    }
+
+    /// 環境の読み口から作る（calculation）。読むのは `HOME` / `USER` と [`CARRIED_ENV`] だけ。
+    /// lane の識別子（`VP_LANE` / `VP_SESSION_KEY` / `VP_REPO` …）はここを通らない。
+    #[must_use]
+    pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Self {
+        let get = |k: &str| var(k).filter(|v| !v.is_empty() && !v.contains('\0'));
         Self {
             home: get("HOME").unwrap_or_default(),
             user: get("USER").unwrap_or_default(),
@@ -105,6 +108,29 @@ pub fn tag_of_label(label: &str) -> Option<&str> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
     ok.then_some(tag)
+}
+
+/// `label` が `run_id` の job の label か（tag が `<run_id>` か `<run_id>.<n>`）。
+#[must_use]
+pub fn label_belongs_to(label: &str, run_id: &str) -> bool {
+    tag_of_label(label).is_some_and(|tag| {
+        tag == run_id
+            || tag
+                .strip_prefix(run_id)
+                .is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
+/// `exe` が `chains_root` に退避した worker の binary（`<chains_root>/bin/vp-<tag>`）か（calculation）。
+/// `~/.cargo/bin/vp-app` のような「`bin` の中の `vp-` で始まる別の binary」を取り違えない。
+#[must_use]
+pub fn is_staged_binary(exe: &Path, chains_root: &Path) -> bool {
+    exe.parent() == Some(chains_root.join("bin").as_path())
+        && exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("vp-"))
+            .is_some_and(|tag| tag_of_label(&label_for(tag)).is_some())
 }
 
 fn bin_path(store: &ChainStore, tag: &str) -> PathBuf {
@@ -284,6 +310,86 @@ mod tests {
             "/state/vp/chains/logs/0000000000001-aaaaaaaa.log"
         );
         assert_eq!(j["StandardErrorPath"], j["StandardOutPath"]);
+    }
+
+    #[test]
+    fn launch_env_reads_only_home_user_and_the_carried_keys() {
+        let vars = std::collections::HashMap::from([
+            ("HOME", "/Users/me"),
+            ("USER", "me"),
+            ("VP_LANE", "chains-nostos"),
+            ("VP_SESSION_KEY", "42"),
+            ("VP_REPO", "vantage-point"),
+            ("VP_PROFILE", "dev"),
+            ("VP_SWAP_RESTART_DAEMON", "1"),
+            ("TMPDIR", ""),
+        ]);
+        let env = LaunchEnv::from_vars(|k| vars.get(k).map(|v| (*v).to_string()));
+        assert_eq!(env.home, "/Users/me");
+        assert_eq!(env.user, "me");
+        assert_eq!(
+            env.carried,
+            vec![
+                ("VP_PROFILE".to_string(), "dev".to_string()),
+                ("VP_SWAP_RESTART_DAEMON".to_string(), "1".to_string()),
+            ],
+            "lane の識別子と空の値は持ち込まない"
+        );
+    }
+
+    #[test]
+    fn staged_binaries_and_label_ownership_are_recognised_strictly() {
+        let root = Path::new("/state/vp/chains");
+        assert!(is_staged_binary(
+            Path::new("/state/vp/chains/bin/vp-0000000000001-aaaaaaaa"),
+            root
+        ));
+        assert!(is_staged_binary(
+            Path::new("/state/vp/chains/bin/vp-0000000000001-aaaaaaaa.42"),
+            root
+        ));
+        for other in [
+            "/Users/me/.cargo/bin/vp-app",
+            "/Users/me/.local/opt/vp-dev/bin/vp-app",
+            "/state/vp/chains/bin/vp",
+            "/state/vp/chains/bin/vp-",
+            "/state/vp/chains/other/vp-0000000000001-aaaaaaaa",
+        ] {
+            assert!(!is_staged_binary(Path::new(other), root), "{other}");
+        }
+        let label = label_for("0000000000001-aaaaaaaa.42");
+        assert!(label_belongs_to(&label, "0000000000001-aaaaaaaa"));
+        assert!(label_belongs_to(
+            &label_for("0000000000001-aaaaaaaa"),
+            "0000000000001-aaaaaaaa"
+        ));
+        assert!(!label_belongs_to(&label, "0000000000001-aaaaaaa"));
+        assert!(!label_belongs_to(&label, "0000000000002-bbbbbbbb"));
+    }
+
+    #[test]
+    fn removing_a_settled_run_cleans_what_its_job_left_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ChainStore::at(tmp.path().join("chains"));
+        let src = tmp.path().join("vp");
+        fs::write(&src, b"x").unwrap();
+        // job は登録されたが worker が起きずに終わった（後始末をする者がいない）run
+        let mut r = run("0000000000001-aaaaaaaa");
+        let p = plan(&store, &r, &LaunchEnv::default()).unwrap();
+        stage(&p, &src).unwrap();
+        r.launchd_label = Some(p.label.clone());
+        r.finish(
+            crate::run::ChainRunState::Failed {
+                phase_index: None,
+                round: None,
+                exit_code: None,
+                error: crate::run::WORKER_EXITED_ERROR.into(),
+            },
+            2,
+        );
+        store.save(&r).unwrap();
+        store.remove(&r.run_id).unwrap();
+        assert!(!p.staged_bin.exists() && !p.plist_path.exists());
     }
 
     #[test]

@@ -6,6 +6,23 @@ require 'tmpdir'
 
 ENV['MISE_PROJECT_ROOT'] ||= File.expand_path('../../..', __dir__)
 load File.join(ENV.fetch('MISE_PROJECT_ROOT'), '.mise/tasks/app/swap')
+# 安全柵: テストで差し替え忘れても本物の /Applications と GUI に触らない（with_stub が一時的に上書きする）
+def replace_installed_app(*) = raise('テストから本物の /Applications を差し替えようとした')
+def start_installed_app = raise('テストから本物の GUI を起こそうとした')
+def restart_daemon_macos = raise('テストから本物の daemon を再起動しようとした')
+
+# 本物の daemon に繋ぎに行かないよう、Net::HTTP.start をテストの間だけ差し替える口。
+module Net
+  class HTTP
+    def self.stub_start(impl)
+      original = method(:start)
+      define_singleton_method(:start) { |*a, **kw, &b| impl.call(*a, **kw, &b) }
+      yield
+    ensure
+      define_singleton_method(:start, original)
+    end
+  end
+end
 
 class SwapPhaseTest < Minitest::Test
   def setup
@@ -50,7 +67,20 @@ class SwapPhaseTest < Minitest::Test
     assert_equal 30, events.last
   end
 
+  # 旧 swap_detached_test.rb の addresses の検査を移した（`vp repos list` の表示を読む）
+  def test_lane_addresses_reads_running_repos_and_refuses_unknown_output
+    lanes = '{"lanes":[{"address":{"repo":"other","name":"root"}},{"address":{"repo":"other","name":"sub1"}}]}'
+    with_stub(:capture, ->(*args, **_) { args[1] == 'repos' ? "○ other [running]  /tmp/other\n" : lanes }) do
+      assert_equal ['agent@other', 'agent@other/sub1'], lane_addresses
+    end
+    with_stub(:capture, ->(*) { "○ other  /tmp/other\n" }) { assert_empty lane_addresses }
+    with_stub(:capture, ->(*) { "(登録 repo なし)\n" }) { assert_empty lane_addresses }
+    with_stub(:capture, ->(*) { 'unrecognized output' }) { assert_raises(RuntimeError) { lane_addresses } }
+    with_stub(:capture, ->(*) { 'broken [running]' }) { assert_raises(RuntimeError) { lane_addresses } }
+  end
+
   def test_announce_failure_stops_the_swap_phase_before_anything_is_stopped
+    ENV['VP_CHAIN_RUN_ID'] = '0000000000001-aaaaaaaa'
     Dir.mktmpdir do |dir|
       Dir.chdir(dir) do
         FileUtils.mkdir_p(File.join('target', 'dist', APP_BUNDLE))
@@ -65,13 +95,58 @@ class SwapPhaseTest < Minitest::Test
     end
   end
 
+  def test_manual_swap_does_not_announce_like_before
+    ENV.delete('VP_CHAIN_RUN_ID')
+    Dir.mktmpdir do |dir|
+      Dir.chdir(dir) do
+        FileUtils.mkdir_p(File.join('target', 'dist', APP_BUNDLE))
+        announced = false
+        with_stub(:announce_restart, -> { announced = true }) do
+          with_stub(:restart_daemon_macos, -> {}) do
+            with_stub(:replace_installed_app, ->(*) {}) do
+              with_vp_stub(sh: ->(*) {}, try: ->(*) { true }) do
+                with_stub(:sleep, ->(*) {}) { swap_phase_swap(true) }
+              end
+            end
+          end
+        end
+        refute announced, '手で打った app:swap は予告しない（Chains の detached swap の中だけ）'
+      end
+    end
+  end
+
+  def test_gui_is_brought_back_when_the_swap_fails_after_stopping_it
+    Dir.mktmpdir do |dir|
+      Dir.chdir(dir) do
+        FileUtils.mkdir_p(File.join('target', 'dist', APP_BUNDLE))
+        restarted = []
+        with_stub(:start_installed_app, -> { restarted << :start }) do
+          with_stub(:sleep, ->(*) {}) do
+            # GUI を止めた後、差し替え（ditto）で失敗する。本物の /Applications には触らない
+            with_stub(:replace_installed_app, ->(*) { raise 'ditto failed' }) do
+              with_vp_stub(sh: ->(*) {}, try: ->(*) { true }) do
+                assert_raises(RuntimeError) { swap_phase_swap(false) }
+              end
+            end
+          end
+        end
+        assert_equal [:start], restarted, '止めた後の失敗は GUI を戻してから失敗にする'
+      end
+    end
+  end
+
   def test_readiness_timeout_fails_only_inside_a_chain_run
     define_singleton_method(:app_log_path) { '/nonexistent/swap-phase-test.log' }
     ENV.delete('VP_CHAIN_RUN_ID')
+    refused = ->(*) { raise Errno::ECONNREFUSED }
     with_vp_stub do
-      assert_equal false, wait_app_ready(0, timeout: -1)
-      ENV['VP_CHAIN_RUN_ID'] = '0000000000001-aaaaaaaa'
-      assert_raises(RuntimeError) { wait_app_ready(0, timeout: -1) }
+      Net::HTTP.stub_start(refused) do
+        assert_equal false, wait_app_ready(0, timeout: -1)
+        assert_equal false, wait_daemon_ready(timeout: -1)
+        ENV['VP_CHAIN_RUN_ID'] = '0000000000001-aaaaaaaa'
+        assert_raises(RuntimeError) { wait_app_ready(0, timeout: -1) }
+        assert_raises(RuntimeError) { wait_daemon_ready(timeout: -1) }
+      end
     end
   ensure
     singleton_class.send(:remove_method, :app_log_path)

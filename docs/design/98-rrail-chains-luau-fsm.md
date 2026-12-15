@@ -10,7 +10,8 @@ Chains は、repo に明示された `.luau` だけを定義として、phase �
 phase は直線の 1 段ではなく **閉じた輪**（`club-nostos` の Bracket）で、結末は `nostos::Outcome` の三相
 （`Done` / `Reborn` / `Failed`）。`Reborn` は同じ輪の次の周（螺旋）で、周の上限に届くと run は止まらずに
 **一時停止**（サーキットブレーカー）して再開を待つ。輪の繋ぎ方（次の輪・リカバリの輪・終わり）はルーティング核
-`vp_chains::topology` が決め、鎖同士の連結（`links`）は `Voyage::OneWay` として Succeeded の後に起こす。
+`vp_chains::topology` が決める。鎖同士の連結（`links`）は意味としては `Voyage::OneWay`（還らない往相）で、
+Succeeded の後に worker が直接 enqueue する（核の `step` は通さない）。
 
 評価は sandbox の Luau VM、実行は隔離した worker（または Agent の `begin` / `step` / `reborn`）が行う。
 `detached = true` の chain は、macOS では worker 自身を launchd の job として切り離す（`app:swap:detached`）。
@@ -154,7 +155,9 @@ run (run-id)"0001797306312671-1a2b3c4d" chain=review slot=review version=1 link-
 - club-kdl 0.17 の `Entry` には型注釈を付ける公開 API が無い。`run_kdl::typed` は club-kdl が書いた `key=(ty)value` を club-kdl に読ませて entry を得る。引用・エスケープは club-kdl のもの
 - 旧形式 `runs/<run_id>.json` は読める（`.kdl` が無い時だけ）。`save` は `.kdl` を書いたあと同じ id の `.json` を消す
 - CLI の `--json` 出力と MCP の応答は `ChainRun` の serde JSON。`running` は `round` / `ceiling` を持つ（旧 JSON の省略は 1）
-- 形式の変更は一方通行。`(reborn)state` や `resume` を知らない版（v0.109 まで）へ戻すと、その run は `Corrupt` として一覧から落ちる
+- 形式の変更は一方通行。v0.109 までの版へ戻すと、`(reborn)state` の run だけが `Corrupt` として一覧から落ちる。
+  それ以外の新しい欄（`resume` / `link` / `link-depth` / `round` / `ceiling` / phase の `max-rounds` などの繋ぎ方）は黙って読み飛ばされる。
+  `resume` を持つ Queued の run は 1 つ目の phase から走り直し、2 周目以降の Running は周を失う
 
 ## Multi-Luau サンドボックス
 
@@ -199,7 +202,14 @@ run (run-id)"0001797306312671-1a2b3c4d" chain=review slot=review version=1 link-
    lane の識別子（`VP_LANE` / `VP_SESSION_KEY` / `VP_REPO` …）は持ち込まない。path と run id は位置引数で渡し、shell の文字列に埋め込まない。
    worker は phase の子からも `VP_PROFILE` / `VP_SWAP_RESTART_DAEMON` 以外の `VP_*` を外す（login shell が足し直しても渡さない）
 5. `run.launchd_label` を保存してから、`plutil -convert xml1` で XML にし、`launchctl bootstrap gui/<uid>` で起こす。登録に失敗したら退避物を消して run を Failed にする
-6. worker は全 phase を進め、抜ける時（成功・失敗・一時停止のどれでも）に自分の label の退避 binary と plist を消し、最後に自分の job を `launchctl bootout` する（自分も終わりうるので、それより後に何もしない）
+6. worker は全 phase を進め、抜ける時（成功・失敗・一時停止のどれでも）に自分の label の退避 binary と plist を消し、最後に自分の job を `launchctl bootout` する（自分も終わりうるので、それより後に何もしない）。
+   片付けるのは `VP_CHAIN_LAUNCHD_LABEL` の tag がその run のもの（`<run_id>` か `<run_id>.<n>`）の時だけ。
+   worker が起こす links の worker からはこの env を外す（親の job を片付けさせない）
+7. worker が起きずに終わった job（`exec` の失敗・強制終了など）の退避 binary と plist は、その run を `clear` した時に消す。
+   launchd の登録（終わった job）は残りうるが、label は起こすたびに変わるので次の登録と衝突しない
+
+自分が退避 binary かどうかは「`<chains>/bin/vp-<tag>` で tag が label にできる形」で判定する（`detached::is_staged_binary`）。
+`bin` の中の `vp-` で始まる別の binary（`~/.cargo/bin/vp-app` など）を worker に選ばない。
 
 起こし方は `WorkerLauncher` trait（`spawn_process` / `uses_launchd` / `worker_binary` / `launch_env` / `bootstrap` / `bootout`）で差し替えられる。
 単体テストは記録するだけの launcher を使い、実機の `launchctl` を叩かない。非 macOS の detached は通常の隔離 worker で走る。
@@ -219,6 +229,7 @@ body は `category: command`、`kind: event`、`source: vp-chain`。command な�
 - 一時停止した輪（`ChainNode::Reborn`）は warning 色の二重の輪で止まる。周を回る輪は進み具合の pill に `R2/3` を添え、一時停止は先頭に `↻`
 - Execution Queue は Queued / Running / 一時停止の run を先に並べ、一時停止の run には Resume（その輪の `max_rounds` ぶん延長）と Cancel を出す。R-Rail のバッジは一時停止の run も数える
 - 終わったノードとヘアラインバーの fill は Settle（`gravity = -1`、0.42 秒）。2 周目以降の Running は同じ輪に居続けるので、手前の輪の Settle を起こさない
+- 鎖トラックは「いまの輪より前は Done」と描く。`on_done` / `on_failed` で飛んだ run では、走っていない輪も Done に見える（表示の限界。状態とログが正本）
 - `reduced_motion` のときトラックもバーも `request_animation_frame` を呼ばない。Idle と一時停止も RAF を呼ばない
 - 1 秒 tick はタブが開いているとき、active な run があるとき、止まってから短い窓のあいだだけ。RAF とは別
 - Bottom Edge は active な run → 一時停止（`↻ … · Resume 待ち`）→ 約 20 秒の成功 → 見ていない失敗の順。クリックで Chains タブを開く

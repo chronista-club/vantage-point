@@ -121,7 +121,6 @@ pub struct ChainSpec {
     pub description: Option<String>,
     /// 排他の FIFO キュー。同じ slot の run は 1 本ずつ順に走る。
     pub slot: String,
-    /// 最後の phase が外部（launchd）へ仕事を引き渡すか（`app:swap:detached` など）。
     /// worker を呼び出し元から切り離して走らせるか（macOS は launchd の job。`app:swap:detached` など）。
     #[serde(default)]
     pub detached: bool,

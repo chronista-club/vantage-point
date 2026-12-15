@@ -24,13 +24,14 @@ task は `vp chain run app:swap:detached`（`VP_REPO` があれば `--notify` �
 
 ## 4 段
 
-`app-swap.luau` の 4 phase はそれぞれ `mise run app:swap -- --phase <id>`。`.mise/tasks/app/swap` は引数なしなら従来どおり 4 段を通しで、`--phase` なら 1 段だけ走る（macOS。Windows は通しのみ）。
+`app-swap.luau` の 4 phase はそれぞれ `mise run app:swap -- --phase <id>`。`.mise/tasks/app/swap` は引数なしなら 4 段を通しで、`--phase` なら 1 段だけ走る（macOS。Windows は通しのみ）。
+引数なしの通しは以前の `app:swap` と同じ順で、先頭に `preflight` の確認（version / commit のログ、`ditto` / `codesign` の存在）が加わった。再起動の予告は以前と同じく detached の swap の中だけで、手で打った `app:swap` は予告しない。
 
 | id | 表示 | 中身 |
 |---|---|---|
 | `preflight` | Preflight | version / commit をログに残し、`ditto` / `codesign` を確かめる。何も止めない |
 | `build` | Build & Sign | `VP_RELEASE_DRY=1 mise run release:mac`（組立経路を release と共有） |
-| `swap` | Stop & Swap | （`VP_SWAP_RESTART_DAEMON=1` なら全 lane へ 30 秒前の予告）→ GUI を止める → `ditto` で差し替え → `codesign --verify` →（daemon を `launchctl kickstart -k` で載せ替え） |
+| `swap` | Stop & Swap | （Chains の中で `VP_SWAP_RESTART_DAEMON=1` なら全 lane へ 30 秒前の予告）→ GUI を止める → `ditto` で差し替え → `codesign --verify` →（daemon を `launchctl kickstart -k` で載せ替え） |
 | `launch` | Launch & Ready | 差し替えた bundle の `vp app start` で起こし、`app.kdl.log` の ready を待つ |
 
 - 予告は既存 CLI `vp repos list` で稼働 repo を列挙し、それぞれの cwd で `vp lane ls --detail` を読み、全 lane へ wire event を送ってから 30 秒待つ。
@@ -55,7 +56,7 @@ macOS の `vp app start` は、選んだ実行ファイルが `.app/Contents/Mac
 
 - 受付成功はジョブ完了ではない。Chains の run（R-Peek / `vp chain status`）と wire 通知で判断する
 - 二重受付は拒否せず、slot `app-swap` の FIFO で後ろに並ぶ（前の swap が終わってから走る）。走っている swap は cancel を断る（途中で止めると `/Applications` が欠けうる）。待っている swap は cancel できる
-- job が worker の起動前に死んだ（退避 binary が無い等）run は、launchd の job の生死を見て幽霊として Failed にする。その job の plist と退避 binary は残る（次に同じ run を resume した時は別の label なので衝突しない）
+- job が worker の起動前に死んだ（退避 binary が無い等）run は、launchd の job の生死を見て幽霊として Failed にする。その job の plist と退避 binary は、run を `clear` した時に消す
 - 既存の直接 `app:swap` は Chains を通らない。detached の swap と同時実行しない
 - 実行中は対象 worktree を変更・削除しない。`preflight` の段がログに残す commit は開始時の source HEAD
 - 本番の daemon 再起動を含む通し確認は merge 後、lead が mako の合図で実施する
@@ -63,7 +64,9 @@ macOS の `vp app start` は、選んだ実行ファイルが `.app/Contents/Mac
 ## 検証
 
 - `cargo test -p vp-chains`: launchd の計画（`env -i`・lane の識別子を持ち込まない・位置引数・plist の欄）、記録するだけの launcher での退避・登録・失敗時の後始末・worker の bootout（実機の `launchctl` は叩かない）
-- `ruby scripts/mise/tests/swap_phase_test.rb`（`mise run test` に入っている）: `--phase` の解釈、luau の phase と id の並びの一致、通しの順序、予告の宛先と 30 秒、予告の失敗で何も止めないこと、readiness の timeout が Chains の中でだけ失敗になること
+- `ruby scripts/mise/tests/swap_phase_test.rb`（`mise run test` に入っている）: `--phase` の解釈、luau の phase と id の並びの一致、通しの順序、予告の重複宛先と 30 秒、予告の失敗で何も止めないこと、手で打った swap は予告しないこと、止めた後の失敗で GUI を戻すこと、daemon / app の readiness の timeout が Chains の中でだけ失敗になること。
+  `vp repos list` の表示から稼働 repo の lane を読む `lane_addresses`（旧 `swap_detached_test.rb` の検査を移した）。
+  task の定義だけを読み、`/Applications` の差し替え・GUI の起動・daemon の再起動は「呼ばれたら例外」で塞いでから差し替える
 - 実機の launchd の通し（job が起きる・4 段・bootout・通知）と実際の swap / daemon 再起動の証拠は分ける
 
 ## Status log

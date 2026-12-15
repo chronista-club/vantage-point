@@ -168,8 +168,8 @@ pub fn launchd_status_from_output(
 #[cfg(target_os = "macos")]
 #[must_use]
 pub fn launchd_alive(label: &str) -> Option<bool> {
-    // label は Chains の detached（`club.chronista.vantage-point.chain.<tag>`）と v0.109 の swap
-    // （`….swap.<id>`）の形だけを受け付ける（英数と `.` `-` `_`）
+    // label は英数と `.` `-` `_` だけを受け付ける（Chains の `club.chronista.vantage-point.chain.<tag>` と
+    // v0.109 の swap の `….swap.<id>` はこの形。launchctl の引数に他の文字を渡さない）
     if label.is_empty()
         || !label
             .bytes()

@@ -354,12 +354,21 @@ rescue StandardError, SystemExit => e
   VP.log "GUI 復旧起動も失敗: #{e.message}"
 end
 
+# /Applications の .app を build で置き換える（テストはここを差し替えて本物に触らない）。
+def replace_installed_app(built)
+  VP.log "#{VP.icon(:arrow)} swapping #{INSTALLED_APP}"
+  FileUtils.rm_rf(INSTALLED_APP)
+  VP.sh "ditto '#{built}' '#{INSTALLED_APP}'"
+  VP.sh "codesign --verify --strict '#{INSTALLED_APP}'"
+end
+
 # 3/4 Stop & Swap: (予告) → GUI を止める → .app を差し替える → (daemon を載せ替える)。
 def swap_phase_swap(restart_daemon)
   built = File.join("target", "dist", APP_BUNDLE)
   File.directory?(built) or VP.die("build 成果物が無い: #{built}（build の段を先に）")
+  # 予告は Chains の detached swap の中だけ（手で打った app:swap は従来どおり予告しない）。
   # 予告に失敗したら何も止めない
-  announce_restart if restart_daemon
+  announce_restart if restart_daemon && strict_readiness?
   gui_stopped = false
   begin
     # vp の実体は .app 同梱 CLI。 cargo_bin 決め打ちだと brew 運用の機で不在 → サイレント失敗する
@@ -373,10 +382,7 @@ def swap_phase_swap(restart_daemon)
     # 差し替え (ditto = 署名と xattr を保つ。 cp -r は署名を壊す)
     # installed は brew cask 管理下。 壊しても `brew reinstall --cask vantage-point` で戻せる
     # (この出口は brew_restore_hint が実行時にも出す — comment だけでは踏む人に届かない)。
-    VP.log "#{VP.icon(:arrow)} swapping #{INSTALLED_APP}"
-    FileUtils.rm_rf(INSTALLED_APP)
-    VP.sh "ditto '#{built}' '#{INSTALLED_APP}'"
-    VP.sh "codesign --verify --strict '#{INSTALLED_APP}'"
+    replace_installed_app(built)
 
     # server 側も入れ替えるなら daemon を落とす (lane が道連れになる)
     restart_daemon_macos if restart_daemon

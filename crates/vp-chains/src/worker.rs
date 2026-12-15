@@ -103,6 +103,9 @@ impl WorkerLauncher for SystemLauncher {
     fn spawn_process(&self, store: &ChainStore, run: &ChainRun) -> Result<u32, WorkerError> {
         let mut cmd = Command::new(self.bin()?);
         cmd.args(["chain", "__worker", "--run-id", &run.run_id])
+            // launchd の worker から起こした links の worker に、親の job の label を持たせない
+            // （持たせると、抜ける時に親の退避物を消して親の job を bootout する）
+            .env_remove(detached::LAUNCHD_LABEL_ENV)
             .env(STATE_DIR_ENV, store.root())
             .env("PATH", vp_paths::spawn_env::augmented_spawn_path())
             .current_dir(&run.repo_root)
@@ -198,15 +201,8 @@ pub(crate) fn entropy() -> u64 {
 pub fn resolve_vp_binary() -> Option<PathBuf> {
     let name = if cfg!(windows) { "vp.exe" } else { "vp" };
     if let Ok(exe) = std::env::current_exe() {
-        // launchd の worker は `vp-<tag>` に退避した自分自身（`vp` という名前ではない）
-        let staged = exe
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("vp-"))
-            && exe
-                .parent()
-                .and_then(Path::file_name)
-                .is_some_and(|d| d == "bin");
+        // launchd の worker は `<chains>/bin/vp-<tag>` に退避した自分自身（`vp` という名前ではない）
+        let staged = detached::is_staged_binary(&exe, ChainStore::from_env().root());
         // 退避した binary は worker が抜ける時に消える。消えた後に起きた子（links の worker など）は PATH へ倒す
         if (staged || exe.file_name().is_some_and(|n| n == name)) && exe.is_file() {
             return Some(exe);
@@ -317,7 +313,10 @@ fn launch_launchd(
         .worker_binary()
         .ok_or_else(|| refused("detached の worker に退避する vp が見つからない"))?;
     let plan = detached::plan(store, run, &launcher.launch_env()).map_err(refused)?;
-    detached::stage(&plan, &src)?;
+    if let Err(e) = detached::stage(&plan, &src) {
+        detached::release(store, &plan.label);
+        return Err(e.into());
+    }
     // 登録より先に label を書く（job が生きている間の幽霊回収が launchd を見られるように）
     store.update(&run.run_id, |r| {
         r.launchd_label = Some(plan.label.clone());
@@ -422,11 +421,9 @@ fn run_phase(store: &ChainStore, run: &ChainRun, at: RunCursor, log: &mut fs::Fi
     let mut cmd = Command::new(program);
     // launchd の worker は login shell の環境で起きる。そこへ lane の識別子が入り直していても子へ渡さない
     if run.launchd_label.is_some() {
-        for (k, _) in std::env::vars_os() {
-            let key = k.to_string_lossy();
-            if key.starts_with("VP_") && !KEPT_VP_ENV.contains(&key.as_ref()) {
-                cmd.env_remove(&k);
-            }
+        let keys = std::env::vars_os().map(|(k, _)| k.to_string_lossy().into_owned());
+        for k in scrubbed_vp_keys(keys) {
+            cmd.env_remove(k);
         }
     }
     cmd.args(args)
@@ -478,6 +475,14 @@ fn run_phase(store: &ChainStore, run: &ChainRun, at: RunCursor, log: &mut fs::Fi
         std::thread::sleep(wait);
         wait = (wait * 2).min(CHILD_POLL);
     }
+}
+
+/// launchd の worker が phase の子から外す環境変数（calculation）。`VP_*` のうち [`KEPT_VP_ENV`] 以外。
+/// worker 自身の `VP_CHAIN_*` は外した後に明示して入れ直す。
+fn scrubbed_vp_keys(keys: impl IntoIterator<Item = String>) -> Vec<String> {
+    keys.into_iter()
+        .filter(|k| k.starts_with("VP_") && !KEPT_VP_ENV.contains(&k.as_str()))
+        .collect()
 }
 
 /// 子の結末を輪の結末にする（calculation）。
@@ -536,7 +541,8 @@ pub fn run_worker_with(
     own_label: Option<&str>,
 ) -> Result<ChainRun, WorkerError> {
     let result = drive(store, run_id, probe, launcher, MAX_TOTAL_STEPS);
-    if let Some(label) = own_label
+    // 片付けるのはこの run の job の label だけ（環境に紛れ込んだ他の run の label では動かない）
+    if let Some(label) = own_label.filter(|l| detached::label_belongs_to(l, run_id))
         && detached::release(store, label)
     {
         // 自分の job を外す。外れた瞬間に自分も終わりうるので、これより後に何もしない
@@ -1288,8 +1294,28 @@ mod tests {
         assert_eq!(done.state, ChainRunState::Succeeded);
         assert!(!staged.exists() && !plist.exists());
         assert_eq!(rec.booted_out.lock().unwrap().last(), Some(&label));
-        // 走っている detached の run は cancel できない（ここでは終わっているので「終わっている」で断る）
+        // 終わった run は cancel できない
         assert!(cancel_run(&store, &run.run_id).is_err());
+        // 走っている detached の run は cancel を断る（待っている間は止められる）
+        let running = enqueue(&store, tmp.path(), &s);
+        store
+            .update(&running.run_id, |r| {
+                r.state = ChainRunState::running(0);
+                true
+            })
+            .unwrap();
+        let err = cancel_run(&store, &running.run_id).unwrap_err().to_string();
+        assert!(err.contains("detached"), "{err}");
+        let queued = enqueue(&store, tmp.path(), &s);
+        assert_eq!(
+            cancel_run(&store, &queued.run_id).unwrap().state,
+            ChainRunState::Cancelled
+        );
+        // 環境に紛れ込んだ他の run の label では、片付けも bootout もしない
+        let other = enqueue(&store, tmp.path(), &spec("plain", "p", &["true"]));
+        let before = rec.booted_out.lock().unwrap().len();
+        run_worker_with(&store, &other.run_id, &SystemLiveness, &rec, Some(&label)).unwrap();
+        assert_eq!(rec.booted_out.lock().unwrap().len(), before);
 
         // 登録に失敗したら退避物を残さず run を Failed にする
         let bad = Recorder {
@@ -1310,6 +1336,30 @@ mod tests {
                 .join("bin")
                 .join(format!("vp-{}", failed.run_id))
                 .exists()
+        );
+    }
+
+    #[test]
+    fn launchd_phase_children_lose_lane_identity_but_keep_profile_and_restart_flag() {
+        let keys = [
+            "VP_LANE",
+            "VP_SESSION_KEY",
+            "VP_REPO",
+            "VP_CHAIN_LAUNCHD_LABEL",
+            "VP_PROFILE",
+            "VP_SWAP_RESTART_DAEMON",
+            "PATH",
+            "HOME",
+        ]
+        .map(String::from);
+        assert_eq!(
+            scrubbed_vp_keys(keys),
+            vec![
+                "VP_LANE",
+                "VP_SESSION_KEY",
+                "VP_REPO",
+                "VP_CHAIN_LAUNCHD_LABEL"
+            ]
         );
     }
 

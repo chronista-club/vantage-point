@@ -8,7 +8,8 @@
 //!   locks/<run_id>.lock       … read-modify-write の排他（worker / cancel / resume / 幽霊回収）
 //!   logs/<run_id>.log         … phase の stdout / stderr（detached の launchd job もここに書く）
 //!   slots/<slot>.lock         … 同じ slot の run を 1 本ずつにする排他
-//!   bin/vp-<run_id>           … detached（launchd）の worker に退避した vp（worker が終わる時に消す）
+//!   bin/vp-<tag>              … detached（launchd）の worker に退避した vp。tag は run id（resume 後は
+//!                               `<run_id>.<resumed_at_ms>`）。worker が抜ける時か、run を消す時に消す
 //!   launchd/<label>.plist     … detached の launchd job の定義（同上）
 //! ```
 //!
@@ -300,7 +301,7 @@ pub struct ChainRun {
     /// 表示するログ（既定は `logs/<run_id>.log`。v0.109 の swap の run は launchd job のログを指す）。
     #[serde(default)]
     pub log_path: Option<PathBuf>,
-    /// 終状態になった時に wire で知らせる宛先（`agent@<repo>[/<lane>]`）。
+    /// 止まった時（終状態・一時停止）に wire で知らせる宛先（`agent@<repo>[/<lane>]`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_to: Option<String>,
     /// 外部（Agent の `vp chain begin` / `step`）が進める run の lease。この時刻までは worker が居なくても
@@ -502,8 +503,8 @@ pub struct LivenessObservation {
 ///
 /// - 終わった run は触らない
 /// - pid が生きていれば生きている
-/// - launchd の job が残っていれば生きている（swap は pid が死んでも launchd が進める）
-/// - pid がまだ無い run は作成から [`WORKER_PID_GRACE_MS`] の間だけ待つ
+/// - launchd の job が残っていれば生きている（detached の worker の pid が付く前も、job を見て判断する）
+/// - pid がまだ無い run は作成（resume した run は resume）から [`WORKER_PID_GRACE_MS`] の間だけ待つ
 /// - 外部（Agent）が進める run は lease で決める（CLI の呼び出しの合間は worker が居ないのが正常）
 #[must_use]
 pub fn reap_decision(run: &ChainRun, now_ms: u64, obs: LivenessObservation) -> bool {
@@ -861,6 +862,11 @@ impl ChainStore {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
+        }
+        // detached の job が後始末できずに残した退避 binary と plist（worker が起きなかった時など）を消す。
+        // launchd の登録（終わった job）は残りうるが、label は起こすたびに変わるので次の登録と衝突しない
+        if let Some(label) = &run.launchd_label {
+            crate::detached::release(self, label);
         }
         // ログは chains の置き場の中のものだけ消す（v0.109 の swap の launchd ログは swap 側の持ち物）
         let _ = fs::remove_file(self.default_log_path(run_id)?);
