@@ -134,7 +134,7 @@ pub fn pid_alive(_pid: u32) -> Option<bool> {
 
 /// `launchctl print gui/<uid>/<label>` の結果から job の生死を読む（calculation）。
 ///
-/// `scripts/mise/swap_detached.rb` の `job_status` と同じ読み方: 見つからなければ死、`pid = N` があれば生、
+/// 読み方: 見つからなければ死、`pid = N` があれば生、
 /// `state = not running|exited` と最後の終了記録があれば死、それ以外は判断しない。
 #[must_use]
 pub fn launchd_status_from_output(
@@ -168,7 +168,8 @@ pub fn launchd_status_from_output(
 #[cfg(target_os = "macos")]
 #[must_use]
 pub fn launchd_alive(label: &str) -> Option<bool> {
-    // label は ruby が作る `club.chronista.vantage-point.swap.<id>` の形だけを受け付ける
+    // label は Chains の detached（`club.chronista.vantage-point.chain.<tag>`）と v0.109 の swap
+    // （`….swap.<id>`）の形だけを受け付ける（英数と `.` `-` `_`）
     if label.is_empty()
         || !label
             .bytes()
@@ -276,6 +277,7 @@ mod tests {
             slot: "x".into(),
             detached: true,
             phases: vec![],
+            links: vec![],
         };
         let mut run = crate::run::new_run("r".into(), std::path::Path::new("/r"), &spec, 0);
         run.worker_pid = Some(1);

@@ -168,6 +168,8 @@ pub(crate) enum ChainStripUiState {
         running: bool,
         others: usize,
     },
+    /// 周の上限で一時停止して再開を待つ run（Resume / Cancel されるまで）
+    Paused { run_id: String, text: String },
     /// 終わって 20 秒以内の成功（`app:swap:detached` の後の新しい vp-app でもすぐ見える）
     SettledSuccess { run_id: String, text: String },
     /// 失敗（クリアされるかクリックされるまで）
@@ -179,6 +181,7 @@ impl ChainStripUiState {
         match self {
             Self::Idle => None,
             Self::Active { run_id, .. }
+            | Self::Paused { run_id, .. }
             | Self::SettledSuccess { run_id, .. }
             | Self::SettledFailed { run_id, .. } => Some(run_id),
         }
@@ -186,7 +189,7 @@ impl ChainStripUiState {
 }
 
 /// 入力から表示状態を決める（calculation）。走っている run（Running を Queued より先、新しい順）→
-/// 20 秒以内の成功 → 見ていない最新の失敗 → Idle の順。
+/// 再開待ち（Reborn）→ 20 秒以内の成功 → 見ていない最新の失敗 → Idle の順。
 pub(crate) fn chain_strip_state(i: ChainStripInputs<'_>) -> ChainStripUiState {
     use vp_chains::ChainRunState;
     use vp_chains::run::format_elapsed;
@@ -211,6 +214,12 @@ pub(crate) fn chain_strip_state(i: ChainStripInputs<'_>) -> ChainStripUiState {
             text,
             running: matches!(r.state, ChainRunState::Running { .. }),
             others,
+        };
+    }
+    if let Some(r) = i.runs.iter().find(|r| r.state.is_paused()) {
+        return ChainStripUiState::Paused {
+            run_id: r.run_id.clone(),
+            text: format!("{} · {} · Resume 待ち", r.chain_id, r.progress_label()),
         };
     }
     let mut settled: Vec<&vp_chains::ChainRun> = i
@@ -550,6 +559,12 @@ fn render_chain_cluster(
             text.clone(),
             None,
         ),
+        ChainStripUiState::Paused { text, .. } => (
+            PresenceState::Reconnecting,
+            theme.semantic_warning,
+            text.clone(),
+            None,
+        ),
         ChainStripUiState::SettledSuccess { text, .. } => (
             PresenceState::Online,
             theme.semantic_success,
@@ -625,13 +640,15 @@ mod tests {
             detached: true,
             phases: ["Preflight", "Build & Sign", "Stop & Swap", "Launch & Ready"]
                 .iter()
-                .map(|l| vp_chains::ChainPhaseSpec {
-                    id: l.to_lowercase().replace(' ', "-"),
-                    label: (*l).to_string(),
-                    cmd: vec!["true".into()],
-                    env: Default::default(),
+                .map(|l| {
+                    vp_chains::ChainPhaseSpec::new(
+                        l.to_lowercase().replace(' ', "-"),
+                        *l,
+                        vec!["true".into()],
+                    )
                 })
                 .collect(),
+            links: vec![],
         };
         let mut r = vp_chains::run::new_run(id.into(), std::path::Path::new("/r"), &spec, created);
         r.state = state;
@@ -653,7 +670,7 @@ mod tests {
 
         let runs = vec![
             chain_run("q", Queued, 50_000, None),
-            chain_run("r", Running { phase_index: 1 }, 0, None),
+            chain_run("r", vp_chains::ChainRunState::running(1), 0, None),
         ];
         let st = chain_strip_state(ChainStripInputs {
             runs: &runs,
@@ -667,6 +684,35 @@ mod tests {
                 text: "app:swap:detached · 2/4 Build & Sign 01:12 (+1)".into(),
                 running: true,
                 others: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn chain_strip_shows_a_paused_spiral_until_it_is_resumed() {
+        let none = std::collections::HashSet::new();
+        let paused = chain_run(
+            "p",
+            vp_chains::ChainRunState::Reborn {
+                phase_index: 1,
+                round: 3,
+                ceiling: 3,
+                note: None,
+            },
+            0,
+            Some(10_000),
+        );
+        let ok = chain_run("ok", vp_chains::ChainRunState::Succeeded, 0, Some(11_000));
+        let st = chain_strip_state(ChainStripInputs {
+            runs: &[ok, paused],
+            dismissed_failed: &none,
+            now_ms: 12_000,
+        });
+        assert_eq!(
+            st,
+            ChainStripUiState::Paused {
+                run_id: "p".into(),
+                text: "app:swap:detached · ↻ 2/4 Build & Sign R3/3 · Resume 待ち".into(),
             }
         );
     }
@@ -695,6 +741,7 @@ mod tests {
             "bad",
             Failed {
                 phase_index: Some(2),
+                round: None,
                 exit_code: None,
                 error: "x".into(),
             },

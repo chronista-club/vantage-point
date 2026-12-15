@@ -1,20 +1,18 @@
 //! `vp chain` — 明示定義の chain（`.vp.kdl` の `chain` / `.vp/{chains,tasks}/*.luau`）の一覧・検証・実行と、
-//! Agent が自分で進める run（begin / step / finish / fail）。
+//! Agent が自分で進める run（begin / step / reborn / finish / fail）、一時停止した run の再開（resume）。
 //!
 //! 実装の正本は `vp-chains`（R-Peek の Chains タブと同じもの）。ここは引数・表示と、CLI と MCP
 //! （`mcp::chain`）が共有する操作層 [`perform`] を持つ。状態は `<vp_state_dir>/chains/` のファイルで、
 //! daemon を介さない（design 98）。daemon を使うのは `--notify` の wire 送信だけ。
 //!
-//! `swap-handoff` / `swap-phase` / `swap-finish`（hidden）は、swap の detached job
-//! （`scripts/mise/swap_detached.rb`）が run の状態を書く口。ruby は状態ファイルを直接触らない。
+//! `__worker`（hidden）は隔離 worker の本体。`detached` の chain は launchd の job がこれを呼ぶ。
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{ArgGroup, Subcommand};
+use clap::Subcommand;
 use serde_json::{Value, json};
 use vp_chains::driver::{self, BeginRequest};
-use vp_chains::handoff::{self, HandoffOutcome, HandoffRequest};
 use vp_chains::liveness::SystemLiveness;
 use vp_chains::run::{format_elapsed, now_ms};
 use vp_chains::{ChainLoadEntry, ChainRun, ChainStore};
@@ -58,7 +56,18 @@ pub enum ChainCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Queued / Running の run を止める
+    /// 周の上限で一時停止（Reborn）した run を、上限を延ばして続きから再開する
+    Resume {
+        run_id: String,
+        /// 延ばす周の数（1〜32。省略時はその phase の max_rounds）
+        #[arg(long)]
+        rounds: Option<u32>,
+        #[arg(long)]
+        message: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Queued / Running / 一時停止中の run を止める
     Cancel {
         run_id: String,
         #[arg(long)]
@@ -87,6 +96,9 @@ pub enum ChainCommands {
         /// lease（秒、既定 1800）。step のたびに延ばす
         #[arg(long)]
         ttl_secs: Option<u64>,
+        /// 各 phase が 1 回の突入で回ってよい周（1〜32、既定 1）。`reborn` で周を進める
+        #[arg(long)]
+        max_rounds: Option<u32>,
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         notify: Option<String>,
         #[arg(long)]
@@ -97,6 +109,16 @@ pub enum ChainCommands {
         run_id: String,
         #[arg(long)]
         phase: Option<String>,
+        #[arg(long)]
+        message: Option<String>,
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// いまの phase をもう 1 周回す（Reborn）。周の上限に届いたら一時停止（resume で延長）
+    Reborn {
+        run_id: String,
         #[arg(long)]
         message: Option<String>,
         #[arg(long)]
@@ -122,80 +144,18 @@ pub enum ChainCommands {
         #[arg(long)]
         json: bool,
     },
-    /// 隔離 worker の本体（`vp chain run` と R-Peek が起こす。手で打たない）
-    #[command(hide = true)]
+    /// 隔離 worker の本体（`vp chain run` / R-Peek / launchd の job が起こす。手で打たない）
+    #[command(name = "__worker", alias = "worker", hide = true)]
     Worker {
         #[arg(long)]
         run_id: String,
     },
-    /// 終状態の wire 通知を送る（vp-chains が起こす。手で打たない）
+    /// 止まった時の wire 通知を送る（vp-chains が起こす。手で打たない）
     #[command(hide = true)]
     Notify {
         #[arg(long)]
         run_id: String,
     },
-    /// swap の受付直後の引き渡し（4 phase・launchd の label・ログを書いて Running{0}）。swap_detached.rb が呼ぶ
-    #[command(hide = true)]
-    SwapHandoff {
-        #[arg(long)]
-        run_id: String,
-        #[arg(long)]
-        repo_root: PathBuf,
-        #[arg(long)]
-        launchd_label: String,
-        #[arg(long)]
-        log_path: PathBuf,
-    },
-    /// swap の phase を進める（終わった run は巻き戻さない）。swap_detached.rb が呼ぶ
-    #[command(hide = true)]
-    SwapPhase {
-        #[arg(long)]
-        run_id: String,
-        #[arg(long)]
-        index: usize,
-        #[arg(long)]
-        worker_pid: Option<u32>,
-    },
-    /// swap の結末を書く（初めて終状態に入った時だけ notify 先へ 1 回知らせる）。swap_detached.rb が呼ぶ
-    #[command(hide = true, group(ArgGroup::new("outcome").required(true).args(["succeeded", "error"])))]
-    SwapFinish {
-        #[arg(long)]
-        run_id: String,
-        #[arg(long)]
-        succeeded: bool,
-        #[arg(long)]
-        error: Option<String>,
-    },
-}
-
-/// swap の detached job が状態を書く操作（`vp chain swap-*`）。
-#[derive(Debug, Clone)]
-pub enum SwapOp {
-    Handoff(HandoffRequest),
-    Phase {
-        run_id: String,
-        index: usize,
-        worker_pid: Option<u32>,
-    },
-    /// `error` が `None` なら Succeeded。
-    Finish {
-        run_id: String,
-        error: Option<String>,
-    },
-}
-
-/// swap の操作を行い、`{ "wrote": bool, "run": … }` を返す。
-pub fn perform_swap(store: &ChainStore, op: SwapOp) -> Result<Value> {
-    let HandoffOutcome { run, wrote } = match op {
-        SwapOp::Handoff(req) => handoff::handoff(store, &req)?,
-        SwapOp::Phase {
-            run_id,
-            index,
-            worker_pid,
-        } => handoff::phase(store, &run_id, index, worker_pid)?,
-        SwapOp::Finish { run_id, error } => handoff::finish(store, &run_id, error.as_deref())?,
-    };
-    Ok(json!({ "wrote": wrote, "run": run_value(store, &run) }))
 }
 
 /// CLI と MCP が共有する操作。
@@ -216,6 +176,11 @@ pub enum ChainOp {
         run_id: String,
         lines: usize,
     },
+    Resume {
+        run_id: String,
+        rounds: Option<u32>,
+        message: Option<String>,
+    },
     Cancel {
         run_id: String,
     },
@@ -227,6 +192,11 @@ pub enum ChainOp {
     Step {
         run_id: String,
         phase: Option<String>,
+        message: Option<String>,
+        ttl_secs: Option<u64>,
+    },
+    Reborn {
+        run_id: String,
         message: Option<String>,
         ttl_secs: Option<u64>,
     },
@@ -405,6 +375,20 @@ pub fn perform(store: &ChainStore, root: &Path, op: ChainOp) -> Result<ChainOutc
             let text = driver::read_logs(store, &run_id, lines)?;
             done(json!({ "run_id": run_id, "lines": lines, "log": text }))
         }
+        ChainOp::Resume {
+            run_id,
+            rounds,
+            message,
+        } => {
+            let run = vp_chains::resume_run(
+                store,
+                &run_id,
+                rounds,
+                message.as_deref(),
+                &vp_chains::SystemLauncher::detect(),
+            )?;
+            done(run_value(store, &run))
+        }
         ChainOp::Cancel { run_id } => {
             let run = vp_chains::cancel_run(store, &run_id)?;
             done(run_value(store, &run))
@@ -437,6 +421,14 @@ pub fn perform(store: &ChainStore, root: &Path, op: ChainOp) -> Result<ChainOutc
                 message.as_deref(),
                 ttl_secs,
             )?;
+            done(run_value(store, &run))
+        }
+        ChainOp::Reborn {
+            run_id,
+            message,
+            ttl_secs,
+        } => {
+            let run = driver::reborn_external(store, &run_id, message.as_deref(), ttl_secs)?;
             done(run_value(store, &run))
         }
         ChainOp::Finish { run_id, message } => {
@@ -543,60 +535,17 @@ fn send_notify(store: &ChainStore, run_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn print_swap(value: Value) -> Result<()> {
-    println!("{}", serde_json::to_string(&value)?);
-    Ok(())
-}
-
 pub fn execute(cmd: ChainCommands) -> Result<()> {
     let store = ChainStore::from_env();
     let (kind, op, json_out) = match cmd {
         ChainCommands::Worker { run_id } => {
             let run = vp_chains::run_worker(&store, &run_id)?;
-            if run.state.is_active() && run.launchd_label.is_none() {
-                bail!("run '{run_id}' が終わらないまま worker が抜けた");
+            if run.state.is_active() {
+                bail!("run '{run_id}' が止まらないまま worker が抜けた");
             }
             return Ok(());
         }
         ChainCommands::Notify { run_id } => return send_notify(&store, &run_id),
-        ChainCommands::SwapHandoff {
-            run_id,
-            repo_root,
-            launchd_label,
-            log_path,
-        } => {
-            return print_swap(perform_swap(
-                &store,
-                SwapOp::Handoff(HandoffRequest {
-                    run_id,
-                    repo_root,
-                    launchd_label,
-                    log_path,
-                }),
-            )?);
-        }
-        ChainCommands::SwapPhase {
-            run_id,
-            index,
-            worker_pid,
-        } => {
-            return print_swap(perform_swap(
-                &store,
-                SwapOp::Phase {
-                    run_id,
-                    index,
-                    worker_pid,
-                },
-            )?);
-        }
-        ChainCommands::SwapFinish {
-            run_id,
-            succeeded,
-            error,
-        } => {
-            let error = if succeeded { None } else { error };
-            return print_swap(perform_swap(&store, SwapOp::Finish { run_id, error })?);
-        }
         ChainCommands::List { json } => ("list", ChainOp::List, json),
         ChainCommands::Check { target, json } => ("check", ChainOp::Check { target }, json),
         ChainCommands::Run { id, notify, json } => (
@@ -613,6 +562,20 @@ pub fn execute(cmd: ChainCommands) -> Result<()> {
             lines,
             json,
         } => ("logs", ChainOp::Logs { run_id, lines }, json),
+        ChainCommands::Resume {
+            run_id,
+            rounds,
+            message,
+            json,
+        } => (
+            "resume",
+            ChainOp::Resume {
+                run_id,
+                rounds,
+                message,
+            },
+            json,
+        ),
         ChainCommands::Cancel { run_id, json } => ("cancel", ChainOp::Cancel { run_id }, json),
         ChainCommands::Clear {
             run_id,
@@ -625,6 +588,7 @@ pub fn execute(cmd: ChainCommands) -> Result<()> {
             phases,
             slot,
             ttl_secs,
+            max_rounds,
             notify,
             json,
         } => (
@@ -636,7 +600,22 @@ pub fn execute(cmd: ChainCommands) -> Result<()> {
                 slot,
                 ttl_secs,
                 notify_to: resolve_notify(notify, || None)?,
+                max_rounds,
             }),
+            json,
+        ),
+        ChainCommands::Reborn {
+            run_id,
+            message,
+            ttl_secs,
+            json,
+        } => (
+            "reborn",
+            ChainOp::Reborn {
+                run_id,
+                message,
+                ttl_secs,
+            },
             json,
         ),
         ChainCommands::Step {
@@ -704,95 +683,80 @@ mod tests {
     }
 
     #[test]
-    fn swap_ops_write_the_kdl_run_and_status_reads_it() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let store = ChainStore::at(root.join("state"));
-        let handed = perform_swap(
-            &store,
-            SwapOp::Handoff(HandoffRequest {
-                run_id: "swap-20261215-101010-abcd1234".into(),
-                repo_root: root.to_path_buf(),
-                launchd_label: "club.chronista.vantage-point.swap.t".into(),
-                log_path: root.join("swap.log"),
-            }),
-        )
-        .unwrap();
-        assert_eq!(handed["wrote"], true);
-        assert_eq!(handed["run"]["progress"], "1/4 Preflight");
-        assert_eq!(handed["run"]["log"], json!(root.join("swap.log")));
-        let id = "swap-20261215-101010-abcd1234".to_string();
-        assert!(store.runs_dir().join(format!("{id}.kdl")).is_file());
-
-        let stepped = perform_swap(
-            &store,
-            SwapOp::Phase {
-                run_id: id.clone(),
-                index: 1,
-                worker_pid: Some(std::process::id()),
-            },
-        )
-        .unwrap();
-        assert_eq!(stepped["run"]["progress"], "2/4 Build & Sign");
-        let done = perform_swap(
-            &store,
-            SwapOp::Finish {
-                run_id: id.clone(),
-                error: Some("build failed".into()),
-            },
-        )
-        .unwrap();
-        assert_eq!(done["wrote"], true);
-        assert_eq!(done["run"]["state"]["kind"], "failed");
-        assert_eq!(done["run"]["state"]["phase_index"], 1);
-        let again = perform_swap(
-            &store,
-            SwapOp::Finish {
-                run_id: id.clone(),
-                error: None,
-            },
-        )
-        .unwrap();
-        assert_eq!(again["wrote"], false, "二度目の finish は何もしない");
-
-        let status = perform(&store, root, ChainOp::Status { run_id: Some(id) }).unwrap();
-        assert_eq!(status.value["state"]["error"], "build failed");
-        assert!(
-            perform_swap(
-                &store,
-                SwapOp::Phase {
-                    run_id: "nope".into(),
-                    index: 0,
-                    worker_pid: None
-                }
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn swap_finish_requires_an_outcome() {
+    fn worker_is_reachable_as_double_underscore_and_swap_writers_are_gone() {
         use clap::Parser;
         #[derive(Parser)]
         struct Cli {
             #[command(subcommand)]
             cmd: ChainCommands,
         }
-        assert!(Cli::try_parse_from(["vp", "swap-finish", "--run-id", "x"]).is_err());
-        assert!(
-            Cli::try_parse_from([
-                "vp",
-                "swap-finish",
-                "--run-id",
-                "x",
-                "--succeeded",
-                "--error",
-                "e"
-            ])
-            .is_err()
-        );
-        assert!(Cli::try_parse_from(["vp", "swap-finish", "--run-id", "x", "--succeeded"]).is_ok());
-        assert!(Cli::try_parse_from(["vp", "swap-finish", "--run-id", "x", "--error", ""]).is_ok());
+        // launchd の job は `chain __worker`、v0.109 までに起こした worker は `chain worker` で呼ぶ
+        for name in ["__worker", "worker"] {
+            assert!(
+                matches!(
+                    Cli::try_parse_from(["vp", name, "--run-id", "x"]).map(|c| c.cmd),
+                    Ok(ChainCommands::Worker { .. })
+                ),
+                "{name}"
+            );
+        }
+        // ruby の書き手（swap-*）は廃止した
+        for gone in ["swap-handoff", "swap-phase", "swap-finish"] {
+            assert!(
+                Cli::try_parse_from(["vp", gone, "--run-id", "x"]).is_err(),
+                "{gone}"
+            );
+        }
+        assert!(Cli::try_parse_from(["vp", "resume", "r", "--rounds", "3"]).is_ok());
+        assert!(Cli::try_parse_from(["vp", "reborn", "r", "--message", "m"]).is_ok());
+    }
+
+    #[test]
+    fn reborn_and_resume_walk_an_external_spiral() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = ChainStore::at(root.join("state"));
+        let begun = perform(
+            &store,
+            root,
+            ChainOp::Begin(BeginRequest {
+                chain_id: "review".into(),
+                phases: vec!["Review".into()],
+                max_rounds: Some(2),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let id = begun.value["run_id"].as_str().unwrap().to_string();
+        let reborn = |store: &ChainStore| {
+            perform(
+                store,
+                root,
+                ChainOp::Reborn {
+                    run_id: id.clone(),
+                    message: None,
+                    ttl_secs: None,
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(reborn(&store).value["progress"], "1/1 Review R2/2");
+        let paused = reborn(&store);
+        assert_eq!(paused.value["state"]["kind"], "reborn");
+        assert_eq!(paused.value["progress"], "↻ 1/1 Review R2/2");
+        let resumed = perform(
+            &store,
+            root,
+            ChainOp::Resume {
+                run_id: id.clone(),
+                rounds: Some(1),
+                message: Some("あと 1 周".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(resumed.value["state"]["kind"], "running");
+        assert_eq!(resumed.value["state"]["round"], 3);
+        assert_eq!(resumed.value["state"]["ceiling"], 3);
     }
 
     #[test]

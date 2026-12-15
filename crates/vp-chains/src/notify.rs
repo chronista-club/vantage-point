@@ -1,7 +1,7 @@
-//! run が終状態に入った時の wire 通知（`--notify`）。
+//! run が止まった時（終状態、または周の上限での一時停止 Reborn）の wire 通知（`--notify`）。
 //!
 //! 送るのは `vp chain notify --run-id <id>`（vantage-point の CLI。daemon へ wire を送る口を持つ）で、
-//! vp-chains はそれを切り離して起こすだけ（GUI・worker・CLI・MCP のどこで終状態に入っても同じ経路）。
+//! vp-chains はそれを切り離して起こすだけ（GUI・worker・CLI・MCP のどこで止まっても同じ経路）。
 //! best-effort — 起こせなくても run の状態遷移は止めない。二重送信を防ぐ判定は
 //! [`crate::run::ChainStore::transition`] が lock の中で行う。
 
@@ -72,6 +72,10 @@ pub fn notify_body(run: &ChainRun, log_path: Option<&std::path::Path>) -> serde_
     let state = serde_json::to_value(&run.state).unwrap_or(serde_json::Value::Null);
     let detail = match &run.state {
         crate::run::ChainRunState::Failed { error, .. } => format!(" — {error}"),
+        crate::run::ChainRunState::Reborn { round, ceiling, .. } => format!(
+            " — round {round}/{ceiling} で一時停止（`vp chain resume {}` で続ける）",
+            run.run_id
+        ),
         _ => String::new(),
     };
     let message = format!(
@@ -151,11 +155,13 @@ mod tests {
             slot: "s".into(),
             detached: false,
             phases: vec![],
+            links: vec![],
         };
         let mut run = crate::run::new_run("r1".into(), std::path::Path::new("/r"), &spec, 0);
         run.finish(
             crate::run::ChainRunState::Failed {
                 phase_index: Some(0),
+                round: None,
                 exit_code: Some(2),
                 error: "exit code 2".into(),
             },
@@ -167,5 +173,20 @@ mod tests {
         assert_eq!(b["state"]["kind"], "failed");
         assert_eq!(b["log_path"], "/l.log");
         assert!(b["message"].as_str().unwrap().contains("exit code 2"));
+        // 一時停止は再開の仕方を添える（受け手の Agent がそのまま resume できる）
+        run.state = crate::run::ChainRunState::Reborn {
+            phase_index: 0,
+            round: 3,
+            ceiling: 3,
+            note: None,
+        };
+        let b = notify_body(&run, None);
+        assert_eq!(b["state"]["kind"], "reborn");
+        assert!(
+            b["message"]
+                .as_str()
+                .unwrap()
+                .contains("round 3/3 で一時停止（`vp chain resume r1` で続ける）")
+        );
     }
 }

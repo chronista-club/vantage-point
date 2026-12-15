@@ -1,4 +1,8 @@
-//! 外部（Agent）が自分で進める run — `begin` / `step` / `finish` / `fail`。
+//! 外部（Agent）が自分で進める run — `begin` / `step` / `reborn` / `finish` / `fail`（一時停止からの再開は
+//! [`crate::worker::resume_run`]。worker の run と同じ口）。
+//!
+//! `reborn` は「いまの輪をもう 1 周」（`Outcome::Reborn`）。周の上限（`--max-rounds`）に届いたら run は
+//! Reborn（一時停止）になり、`resume` で上限を延ばすまで `step` / `reborn` を受け付けない。
 //!
 //! worker を持たない run なので、CLI / MCP の呼び出しの合間は誰も生きていない。代わりに `lease_until_ms`
 //! を持たせ、その時刻までは幽霊として回収しない（[`crate::run::reap_decision`]）。`step` のたびに延ばし、
@@ -10,8 +14,14 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use crate::run::{ChainRun, ChainRunState, ChainStore, RunPhase, new_run_id, now_ms, tail_log};
-use crate::spec::{MAX_LABEL_BYTES, MAX_PHASES, valid_ident};
+use nostos::{Outcome, Voyage};
+
+use crate::run::{
+    CEILING_REACHED_NOTE, ChainRun, ChainRunState, ChainStore, RunCursor, RunPhase, new_run_id,
+    now_ms, tail_log,
+};
+use crate::spec::{MAX_LABEL_BYTES, MAX_PHASES, MAX_ROUNDS, valid_ident};
+use crate::topology::{Checkpoint, Transition};
 use crate::worker::{WorkerError, entropy};
 
 /// lease の既定（秒）。
@@ -31,13 +41,15 @@ pub struct BeginRequest {
     pub slot: Option<String>,
     pub ttl_secs: Option<u64>,
     pub notify_to: Option<String>,
+    /// 各 phase が 1 回の突入で回ってよい周（`1..=32`、既定 1）。`reborn` で周を進める。
+    pub max_rounds: Option<u32>,
 }
 
 fn refused(msg: impl Into<String>) -> WorkerError {
     WorkerError::Refused(msg.into())
 }
 
-fn lease_ms(ttl_secs: Option<u64>) -> u64 {
+pub(crate) fn lease_ms(ttl_secs: Option<u64>) -> u64 {
     ttl_secs
         .unwrap_or(DEFAULT_LEASE_SECS)
         .clamp(1, MAX_LEASE_SECS)
@@ -85,7 +97,11 @@ fn phase_id(label: &str, index: usize, taken: &[RunPhase]) -> String {
 }
 
 /// ログに 1 行足す（改行・制御文字は空白にする）。
-fn append_log(store: &ChainStore, run: &ChainRun, line: &str) -> Result<(), WorkerError> {
+pub(crate) fn append_log(
+    store: &ChainStore,
+    run: &ChainRun,
+    line: &str,
+) -> Result<(), WorkerError> {
     let path = store.log_path_of(run)?;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -146,6 +162,10 @@ pub fn begin_external(
     if req.phases.is_empty() || req.phases.len() > MAX_PHASES {
         return Err(refused(format!("phase は 1〜{MAX_PHASES} 個")));
     }
+    let max_rounds = req.max_rounds.unwrap_or(1);
+    if !(1..=MAX_ROUNDS).contains(&max_rounds) {
+        return Err(refused(format!("--max-rounds は 1〜{MAX_ROUNDS}")));
+    }
     let mut phases: Vec<RunPhase> = Vec::with_capacity(req.phases.len());
     for (i, label) in req.phases.iter().enumerate() {
         let label = label.trim();
@@ -155,13 +175,9 @@ pub fn begin_external(
                 i + 1
             )));
         }
-        let id = phase_id(label, i, &phases);
-        phases.push(RunPhase {
-            id,
-            label: label.to_string(),
-            cmd: Vec::new(),
-            env: Default::default(),
-        });
+        let mut phase = RunPhase::external(phase_id(label, i, &phases), label.to_string());
+        phase.max_rounds = max_rounds;
+        phases.push(phase);
     }
     let label = req
         .label
@@ -178,7 +194,11 @@ pub fn begin_external(
         slot,
         detached: false,
         phases,
-        state: ChainRunState::Running { phase_index: 0 },
+        state: ChainRunState::Running {
+            phase_index: 0,
+            round: 1,
+            ceiling: max_rounds,
+        },
         created_at_ms: now,
         started_at_ms: Some(now),
         phase_started_at_ms: Some(now),
@@ -188,6 +208,10 @@ pub fn begin_external(
         log_path: None,
         notify_to: req.notify_to,
         lease_until_ms: Some(now + lease_ms(req.ttl_secs)),
+        links: Vec::new(),
+        resume_at: None,
+        resumed_at_ms: None,
+        link_depth: 0,
     };
     store.save(&run)?;
     append_log(
@@ -219,7 +243,7 @@ fn apply_step(
     now: u64,
 ) -> Result<(), WorkerError> {
     ensure_external(run)?;
-    let ChainRunState::Running { phase_index } = run.state else {
+    let ChainRunState::Running { phase_index, .. } = run.state else {
         return Err(refused("Running ではない run は step できない"));
     };
     let next = match phase {
@@ -240,11 +264,89 @@ fn apply_step(
     if next >= total {
         run.finish(ChainRunState::Succeeded, now);
     } else {
-        run.state = ChainRunState::Running { phase_index: next };
+        run.state = ChainRunState::Running {
+            phase_index: next,
+            round: 1,
+            ceiling: run.phases[next].max_rounds,
+        };
         run.phase_started_at_ms = Some(now);
         run.lease_until_ms = Some(now + lease_ms(ttl_secs));
     }
     Ok(())
+}
+
+/// いまの輪をもう 1 周進める（calculation。lock の中で当てる）。上限に届いていれば一時停止にする。
+fn apply_reborn(
+    run: &mut ChainRun,
+    note: Option<&str>,
+    ttl_secs: Option<u64>,
+    now: u64,
+) -> Result<(), WorkerError> {
+    ensure_external(run)?;
+    let Some(at) = run.state.cursor().filter(|_| run.state.is_active()) else {
+        return Err(refused("Running ではない run は reborn できない"));
+    };
+    let topo = run
+        .topology()
+        .map_err(|e| refused(format!("phase の繋ぎ方が壊れている: {e}")))?;
+    let note = note
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string);
+    match topo
+        .step(at.to_cursor(), Voyage::RoundTrip(Outcome::Reborn(note)))
+        .map_err(|e| refused(e.to_string()))?
+    {
+        Transition::Next { cursor, .. } => {
+            run.state = RunCursor::from_cursor(cursor).running();
+            run.phase_started_at_ms = Some(now);
+            run.lease_until_ms = Some(now + lease_ms(ttl_secs));
+        }
+        Transition::Halted(Voyage::RoundTrip(Outcome::Reborn(Checkpoint { cursor, value }))) => {
+            let c = RunCursor::from_cursor(cursor);
+            run.finish(
+                ChainRunState::Reborn {
+                    phase_index: c.phase_index,
+                    round: c.round,
+                    ceiling: c.ceiling,
+                    note: Some(value.unwrap_or_else(|| CEILING_REACHED_NOTE.to_string())),
+                },
+                now,
+            );
+        }
+        other => return Err(refused(format!("reborn の遷移が想定外: {other:?}"))),
+    }
+    Ok(())
+}
+
+/// いまの輪をもう 1 周（`Outcome::Reborn`）。上限に届いたら一時停止（`vp chain resume` で延長）。
+pub fn reborn_external(
+    store: &ChainStore,
+    run_id: &str,
+    message: Option<&str>,
+    ttl_secs: Option<u64>,
+) -> Result<ChainRun, WorkerError> {
+    let mut lost: Option<WorkerError> = None;
+    let run = store.transition(run_id, |r| {
+        match apply_reborn(r, message, ttl_secs, now_ms()) {
+            Ok(()) => true,
+            Err(e) => {
+                lost = Some(e);
+                false
+            }
+        }
+    })?;
+    if let Some(e) = lost {
+        return Err(e);
+    }
+    let line = match &run.state {
+        ChainRunState::Reborn { round, ceiling, .. } => {
+            format!("⏸ round {round}/{ceiling} で一時停止（resume で続ける）")
+        }
+        _ => format!("↻ {}", run.progress_label()),
+    };
+    append_log(store, &run, &line)?;
+    Ok(run)
 }
 
 /// 次の phase へ進める（`phase` 指定があればそこへ。最後を抜けたら Succeeded）。lease を延ばす。
@@ -301,12 +403,10 @@ pub fn fail_external(
     let error = error.to_string();
     let line = format!("✗ {error}");
     settle_external(store, run_id, Some(&line), move |r| {
-        let phase_index = match r.state {
-            ChainRunState::Running { phase_index } => Some(phase_index),
-            _ => None,
-        };
+        let at = r.state.cursor();
         ChainRunState::Failed {
-            phase_index,
+            phase_index: at.map(|c| c.phase_index),
+            round: at.map(|c| c.round),
             exit_code,
             error,
         }
@@ -350,7 +450,7 @@ pub fn clear_settled(store: &ChainStore) -> Vec<String> {
     store
         .list()
         .into_iter()
-        .filter(|r| !r.state.is_active())
+        .filter(|r| r.state.is_settled())
         .filter_map(|r| store.remove(&r.run_id).ok().map(|()| r.run_id))
         .collect()
 }
@@ -390,7 +490,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (store, notified) = store(tmp.path());
         let run = begin(&store, true);
-        assert_eq!(run.state, ChainRunState::Running { phase_index: 0 });
+        assert_eq!(run.state, ChainRunState::running(0));
         assert_eq!(
             run.phases.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
             vec!["gate", "build-sign", "publish"]
@@ -398,9 +498,9 @@ mod tests {
         assert!(run.lease_until_ms.unwrap() >= run.created_at_ms + DEFAULT_LEASE_SECS * 1000);
 
         let r = step_external(&store, &run.run_id, None, Some("gate ok"), Some(60)).unwrap();
-        assert_eq!(r.state, ChainRunState::Running { phase_index: 1 });
+        assert_eq!(r.state, ChainRunState::running(1));
         let r = step_external(&store, &run.run_id, Some("publish"), None, None).unwrap();
-        assert_eq!(r.state, ChainRunState::Running { phase_index: 2 });
+        assert_eq!(r.state, ChainRunState::running(2));
         assert!(
             step_external(&store, &run.run_id, Some("0"), None, None).is_err(),
             "戻せない"
@@ -436,6 +536,7 @@ mod tests {
             failed.state,
             ChainRunState::Failed {
                 phase_index: Some(0),
+                round: Some(1),
                 exit_code: Some(1),
                 error: "gate red".into()
             }
@@ -483,12 +584,12 @@ mod tests {
             description: None,
             slot: "s".into(),
             detached: false,
-            phases: vec![crate::spec::ChainPhaseSpec {
-                id: "p".into(),
-                label: "P".into(),
-                cmd: vec!["true".into()],
-                env: Default::default(),
-            }],
+            phases: vec![crate::spec::ChainPhaseSpec::new(
+                "p",
+                "P",
+                vec!["true".into()],
+            )],
+            links: vec![],
         };
         let worker_run =
             crate::run::new_run("0000000000001-aaaaaaaa".into(), Path::new("/r"), &spec, 1);
@@ -517,6 +618,116 @@ mod tests {
             phases: (0..17).map(|i| i.to_string()).collect(),
             ..Default::default()
         }));
+    }
+
+    #[test]
+    fn reborn_spirals_pauses_at_the_ceiling_and_resume_extends_the_lease_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, notified) = store(tmp.path());
+        let run = begin_external(
+            &store,
+            Path::new("/repo"),
+            BeginRequest {
+                chain_id: "review".into(),
+                phases: vec!["Review".into(), "Ship".into()],
+                max_rounds: Some(2),
+                notify_to: Some("agent@vp/x".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            run.state,
+            ChainRunState::Running {
+                phase_index: 0,
+                round: 1,
+                ceiling: 2
+            }
+        );
+        let r = reborn_external(&store, &run.run_id, Some("指摘 3 件"), None).unwrap();
+        assert_eq!(
+            r.state,
+            ChainRunState::Running {
+                phase_index: 0,
+                round: 2,
+                ceiling: 2
+            }
+        );
+        // 上限の周で Reborn すると一時停止（終わりではない）し、止まったことを 1 回知らせる
+        let paused = reborn_external(&store, &run.run_id, Some("まだ 1 件"), None).unwrap();
+        assert_eq!(
+            paused.state,
+            ChainRunState::Reborn {
+                phase_index: 0,
+                round: 2,
+                ceiling: 2,
+                note: Some("まだ 1 件".into())
+            }
+        );
+        assert_eq!(notified.lock().unwrap().len(), 1);
+        assert!(step_external(&store, &run.run_id, None, None, None).is_err());
+        assert!(reborn_external(&store, &run.run_id, None, None).is_err());
+
+        // resume（外部の run）はその場で Running に戻り、lease が延びる。上限は延ばした分と比べる
+        struct NoLaunch;
+        impl crate::worker::WorkerLauncher for NoLaunch {
+            fn spawn_process(&self, _: &ChainStore, _: &ChainRun) -> Result<u32, WorkerError> {
+                panic!("外部の run は worker を起こさない")
+            }
+            fn uses_launchd(&self) -> bool {
+                false
+            }
+            fn worker_binary(&self) -> Option<std::path::PathBuf> {
+                None
+            }
+            fn launch_env(&self) -> crate::detached::LaunchEnv {
+                crate::detached::LaunchEnv::default()
+            }
+            fn bootstrap(&self, _: &Path) -> Result<(), WorkerError> {
+                unreachable!()
+            }
+            fn bootout(&self, _: &str) {}
+        }
+        let resumed =
+            crate::worker::resume_run(&store, &run.run_id, Some(3), Some("続ける"), &NoLaunch)
+                .unwrap();
+        assert_eq!(
+            resumed.state,
+            ChainRunState::Running {
+                phase_index: 0,
+                round: 3,
+                ceiling: 5
+            }
+        );
+        assert!(resumed.finished_at_ms.is_none());
+        assert!(resumed.lease_until_ms.unwrap() > paused.lease_until_ms.unwrap_or(0));
+        assert!(crate::worker::resume_run(&store, &run.run_id, Some(0), None, &NoLaunch).is_err());
+        // 次の輪は 1 周目から（上限はその輪の max_rounds）
+        let r = step_external(&store, &run.run_id, None, None, None).unwrap();
+        assert_eq!(
+            r.state,
+            ChainRunState::Running {
+                phase_index: 1,
+                round: 1,
+                ceiling: 2
+            }
+        );
+        let log = read_logs(&store, &run.run_id, 80).unwrap();
+        assert!(log.contains("⏸ round 2/2"), "{log}");
+        assert!(log.contains("▶ resume → round 3/5 — 続ける"), "{log}");
+        assert!(
+            begin_external(
+                &store,
+                Path::new("/r"),
+                BeginRequest {
+                    chain_id: "x".into(),
+                    phases: vec!["a".into()],
+                    max_rounds: Some(33),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -563,9 +774,9 @@ mod tests {
         let mut run = begin(&store, false);
         // 同じ run に 2 回当てると 2 段進む。lock の外で計算した next を後から書くと、2 回目も同じ段になる。
         apply_step(&mut run, None, Some(10), 1_000).unwrap();
-        assert_eq!(run.state, ChainRunState::Running { phase_index: 1 });
+        assert_eq!(run.state, ChainRunState::running(1));
         apply_step(&mut run, None, None, 2_000).unwrap();
-        assert_eq!(run.state, ChainRunState::Running { phase_index: 2 });
+        assert_eq!(run.state, ChainRunState::running(2));
         assert_eq!(run.lease_until_ms, Some(2_000 + DEFAULT_LEASE_SECS * 1000));
     }
 }

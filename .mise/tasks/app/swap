@@ -2,6 +2,14 @@
 # frozen_string_literal: true
 #MISE description="普段使いの VP を作業ツリーの build で差し替えて再起動 (dogfood ループ、 mac=/Applications/*.app / win=~/.cargo/bin)"
 #
+# 使い方:
+#   mise run app:swap                          # 4 段を通しで (preflight → build → swap → launch)
+#   mise run app:swap -- --phase <phase>       # 1 段だけ (macOS)。phase = preflight | build | swap | launch
+#
+# `--phase` は R-Peek Chains の `app:swap:detached`（scripts/chains/app-swap.luau、design 98 / 83）が使う口。
+# Chains の detached worker（macOS は launchd の job）が 4 段を 1 つずつ呼び、進み具合・失敗した段・完了通知を
+# Chains の run に残す。この task 自身は run の状態を書かない。
+#
 # dogfood 差し替えループ (2026-07-10)。 「今書いたコードを、普段使っている形で触る」 ための task。
 #
 # なぜ dev profile (VP_PROFILE=dev) ではなくこれか:
@@ -31,11 +39,33 @@
 #    server 側 (crates/vantage-point) を触ったなら `VP_SWAP_RESTART_DAEMON=1` を付ける。
 #    その場合 SP の子である lane の claude が全部落ちる (会話は cc_session の --resume で復帰)。
 require "fileutils"
+require "json"
+require "open3"
 require "net/http"
-require File.join(ENV.fetch("MISE_PROJECT_ROOT"), "scripts/mise/swap_detached.rb")
 require File.join(ENV.fetch("MISE_PROJECT_ROOT"), "scripts/mise/vp.rb")
 
 RESTART_DAEMON = ENV["VP_SWAP_RESTART_DAEMON"] == "1"
+# macOS の 4 段（R-Peek Chains の app-swap.luau の phase と同じ id）。
+SWAP_PHASES = %w[preflight build swap launch].freeze
+APP_BUNDLE = "VantagePoint.app"
+INSTALLED_APP = File.join("/Applications", APP_BUNDLE)
+
+# `--phase <id>` / `--phase=<id>` を読む。引数なしは nil（4 段を通しで）。それ以外は使い方の誤り。
+def parse_swap_phase(argv)
+  return nil if argv.empty?
+  phase = case argv
+          in ["--phase", String => p] then p
+          in [String => a] if a.start_with?("--phase=") then a.delete_prefix("--phase=")
+          else nil
+          end
+  return phase if SWAP_PHASES.include?(phase)
+
+  raise ArgumentError, "使い方: mise run app:swap [-- --phase #{SWAP_PHASES.join('|')}] (#{argv.join(' ')})"
+end
+
+# Chains の worker の中（VP_CHAIN_RUN_ID がある）では、readiness を待ちきれなかったことを失敗にする。
+# 手で打った swap は従来どおり警告だけで続ける（人が触る分には数秒で追いつく）。
+def strict_readiness? = !ENV["VP_CHAIN_RUN_ID"].to_s.empty?
 
 # 「daemon は旧 binary のまま」 の注意書き (両 OS 共通の締め)。
 def swap_epilogue(restart_daemon)
@@ -115,7 +145,7 @@ def wait_daemon_ready(timeout: 30)
     if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
       # daemon 不在でも app 自身が spawn を試みるので、 die せず警告に留める。
       VP.log "#{VP.icon(:warn)} daemon が #{timeout}s 以内に health を返さず — app 起動を続行"
-      raise "detached swap: readiness timeout" if ENV["VP_SWAP_JOB"]
+      raise "app:swap: daemon readiness timeout" if strict_readiness?
       return false
     end
     sleep 0.5
@@ -160,7 +190,7 @@ def wait_app_ready(base, timeout: 30)
     if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
       # 待てなくても致命ではない (人が触る分には数秒で追いつく)。die せず警告に留める。
       VP.log "#{VP.icon(:warn)} app が #{timeout}s 以内に ready を返さず — 続行"
-      raise "detached swap: readiness timeout" if ENV["VP_SWAP_JOB"]
+      raise "app:swap: app readiness timeout" if strict_readiness?
       return false
     end
     sleep 0.3
@@ -242,84 +272,156 @@ end
 # macOS: /Applications/VantagePoint.app を差し替える
 # ══════════════════════════════════════════════════════════════════════════════
 
-def swap_macos(restart_daemon)
-  app_bundle = "VantagePoint.app"
-  built      = File.join("target", "dist", app_bundle)
-  installed  = File.join("/Applications", app_bundle)
+# ── 全 lane への再起動予告 ─────────────────────────────────────────────────────
 
-  # ── 1. build + codesign (release:mac の DRY = 組立経路を release と共有し drift させない) ──
-  # Chains（design 98）へ phase を書く。detached の job の中でだけ働き、失敗しても swap は止めない。
-  SwapDetached.chain_progress(1) # 2/4 Build & Sign
+def capture(*args, **opts)
+  out, err, status = Open3.capture3(*args, **opts)
+  raise "#{args.first}: #{err}" unless status.success?
+  out
+end
+
+# 予告は event（強制起床させない・再起動後に未 ack として再掲示されない）。
+def send_wire_event(to, text)
+  capture("vp", "wire", "send", "--to", to, "--category", "event", "--from", "app:swap", "--body", text)
+end
+
+# 稼働中の repo の全 lane の宛先。CLI の repo list は name / path を表示する。未知の形式は再起動せず失敗させる。
+def lane_addresses
+  lines = capture("vp", "repos", "list").lines.map(&:strip).reject(&:empty?)
+  return [] if lines == ["(登録 repo なし)"]
+  raise "repo 一覧が空です" if lines.empty?
+  paths = lines.filter_map do |line|
+    match = line.match(/\A[●○] .+?( \[running\])?  (.+)\z/)
+    raise "repo 一覧の形式が不明: #{line}" unless match
+    match[2] if match[1]
+  end
+  paths.flat_map do |path|
+    JSON.parse(capture("vp", "lane", "ls", "--detail", chdir: path)).fetch("lanes").map do |lane|
+      addr = lane.fetch("address")
+      name = addr.fetch("name")
+      "agent@#{addr.fetch('repo')}#{%w[lead root main conductor].include?(name) ? '' : "/#{name}"}"
+    end
+  end.uniq
+end
+
+# daemon の再起動の 30 秒前に全 lane へ知らせる。送れなければ例外（再起動へ進まない）。
+def announce_restart(addresses: lane_addresses, send: method(:send_wire_event), wait: method(:sleep))
+  text = "30 秒後に daemon を再起動します（app:swap）"
+  addresses.uniq.each { |address| send.call(address, text) }
+  wait.call(30)
+end
+
+# ── macOS の 4 段 ──────────────────────────────────────────────────────────────
+
+# 1/4 Preflight: 何を差し替えるかを記録し、前提を確かめる（何も止めない・書かない）。
+def swap_phase_preflight(restart_daemon)
+  VP.die("app:swap の --phase は macOS 専用です") if VP.windows?
+  commit = begin
+    capture("git", "rev-parse", "HEAD").strip
+  rescue StandardError
+    "unknown"
+  end
+  version = File.read(File.join(VP.root, "Cargo.toml"))[/^version\s*=\s*"([^"]+)"/, 1] || "unknown"
+  VP.log "swap start version=#{version} commit=#{commit}#{restart_daemon ? ' (daemon 再起動込み)' : ''}"
+  VP.need_exec("/usr/bin/ditto", hint: "macOS の ditto が要る")
+  VP.need_exec("/usr/bin/codesign", hint: "Xcode Command Line Tools の codesign が要る")
+end
+
+# 2/4 Build & Sign: release:mac の DRY（組立経路を release と共有し drift させない）。
+def swap_phase_build(_restart_daemon)
+  built = File.join("target", "dist", APP_BUNDLE)
   VP.log "#{VP.icon(:build)} building signed .app (VP_RELEASE_DRY=1)…"
   VP.sh "VP_RELEASE_DRY=1 LANG=en_US.UTF-8 mise run release:mac"
   File.directory?(built) or VP.die("build 成果物が無い: #{built}")
+end
 
-  SwapDetached.chain_progress(2) # 3/4 Stop & Swap
-  SwapDetached.before_restart if restart_daemon
-  gui_stopped = true
-
-  # ── 2. 走っている GUI を止める (差し替え先を掴んだままにしない) ──
-  # vp の実体は .app 同梱 CLI。 cargo_bin 決め打ちだと brew 運用の機で不在 → サイレント失敗する
-  # (2026-07-14 事故)。 VP.vp_bin は「実行できる物」を選ぶ。
-  vp = VP.vp_bin
-  VP.try(vp, "app", "stop") if vp
-  VP.sh "pkill -f '#{installed}' || true"
-  sleep 2
-
-  # ── 3. 差し替え (ditto = 署名と xattr を保つ。 cp -r は署名を壊す) ──
-  # installed は brew cask 管理下。 壊しても `brew reinstall --cask vantage-point` で戻せる
-  # (この出口は brew_restore_hint が実行時にも出す — comment だけでは踏む人に届かない)。
-  VP.log "#{VP.icon(:arrow)} swapping #{installed}"
-  FileUtils.rm_rf(installed)
-  VP.sh "ditto '#{built}' '#{installed}'"
-  VP.sh "codesign --verify --strict '#{installed}'"
-
-  # ── 4. server 側も入れ替えるなら daemon + SP を落とす (lane が道連れになる) ──
-  restart_daemon_macos if restart_daemon
-
-  # ── 5. 起動 (daemon は app が必要に応じて spawn する) ──
-  #
-  # ⚠️ 生の `open` ではなく **差し替えた bundle 自身の `vp app start`** を使う。
-  # `vp app start` は bundle を LaunchServices 経由で起動し、job の QoS clamp を
-  # GUI へ継承させない。単なる `open` と違って次のログ設定も行う:
-  #   - stdout/stderr を `app.stdout.log` に redirect
-  #   - `VP_DAEMON_LOG_FILE` を渡す
-  #   - ghost repo の除去 (`notify_daemon_sync`)
-  #   - LaunchServices 受付の成否報告 (GUI ready は下で別途待つ)
-  # をしてくれる。bundle 内の `vp` から呼べば隣の `vp-app` を見つける
-  # (`find_vp_app_binary` の「自分の隣」候補、canonicalize 込み)。
-  #
-  # ⚠️ `mise run app:start` ではない。あちらは `VP.cargo_bin` で **cargo dev binary** を
-  # 掴むので、swap した `.app` ではなく別物が起動してしまう (Windows は cargo binary が
-  # 実体なので同 task で正しい — OS で実体が違うだけ)。
-  SwapDetached.chain_progress(3) # 4/4 Launch & Ready
-  ready_base = app_log_pos # ⚠️ 起動要求より前に取る (TOCTOU)
-  bundled_vp = File.join(installed, "Contents", "MacOS", "vp")
-  # GUI は job より長く生きるため worker.lock を継承させない。
+# 差し替えた（またはまだ残っている）.app を起こす。
+def start_installed_app
+  bundled_vp = File.join(INSTALLED_APP, "Contents", "MacOS", "vp")
+  # GUI は job より長く生きるため、手元の fd を継承させない。
   if File.executable?(bundled_vp)
     VP.run(bundled_vp, "app", "start", close_others: true)
   else
     VP.log "#{VP.icon(:warn)} bundle 内に vp が無い (#{bundled_vp}) — open にフォールバック"
-    VP.run("open", installed, close_others: true)
+    VP.run("open", INSTALLED_APP, close_others: true)
+  end
+end
+
+# 止めた後に失敗したら、届く GUI を戻す（元の例外は保つ）。
+def recover_gui
+  start_installed_app
+rescue StandardError, SystemExit => e
+  VP.log "GUI 復旧起動も失敗: #{e.message}"
+end
+
+# 3/4 Stop & Swap: (予告) → GUI を止める → .app を差し替える → (daemon を載せ替える)。
+def swap_phase_swap(restart_daemon)
+  built = File.join("target", "dist", APP_BUNDLE)
+  File.directory?(built) or VP.die("build 成果物が無い: #{built}（build の段を先に）")
+  # 予告に失敗したら何も止めない
+  announce_restart if restart_daemon
+  gui_stopped = false
+  begin
+    # vp の実体は .app 同梱 CLI。 cargo_bin 決め打ちだと brew 運用の機で不在 → サイレント失敗する
+    # (2026-07-14 事故)。 VP.vp_bin は「実行できる物」を選ぶ。
+    vp = VP.vp_bin
+    gui_stopped = true
+    VP.try(vp, "app", "stop") if vp
+    VP.sh "pkill -f '#{INSTALLED_APP}' || true"
+    sleep 2
+
+    # 差し替え (ditto = 署名と xattr を保つ。 cp -r は署名を壊す)
+    # installed は brew cask 管理下。 壊しても `brew reinstall --cask vantage-point` で戻せる
+    # (この出口は brew_restore_hint が実行時にも出す — comment だけでは踏む人に届かない)。
+    VP.log "#{VP.icon(:arrow)} swapping #{INSTALLED_APP}"
+    FileUtils.rm_rf(INSTALLED_APP)
+    VP.sh "ditto '#{built}' '#{INSTALLED_APP}'"
+    VP.sh "codesign --verify --strict '#{INSTALLED_APP}'"
+
+    # server 側も入れ替えるなら daemon を落とす (lane が道連れになる)
+    restart_daemon_macos if restart_daemon
+  rescue StandardError, SystemExit
+    recover_gui if gui_stopped
+    raise
+  end
+end
+
+# 4/4 Launch & Ready: 差し替えた bundle 自身の `vp app start` で起こし、ready を待つ。
+#
+# ⚠️ 生の `open` ではなく **差し替えた bundle 自身の `vp app start`** を使う。
+# `vp app start` は bundle を LaunchServices 経由で起動し、job の QoS clamp を
+# GUI へ継承させない。単なる `open` と違って次のログ設定も行う:
+#   - stdout/stderr を `app.stdout.log` に redirect
+#   - `VP_DAEMON_LOG_FILE` を渡す
+#   - ghost repo の除去 (`notify_daemon_sync`)
+#   - LaunchServices 受付の成否報告 (GUI ready は下で別途待つ)
+# をしてくれる。bundle 内の `vp` から呼べば隣の `vp-app` を見つける
+# (`find_vp_app_binary` の「自分の隣」候補、canonicalize 込み)。
+#
+# ⚠️ `mise run app:start` ではない。あちらは `VP.cargo_bin` で **cargo dev binary** を
+# 掴むので、swap した `.app` ではなく別物が起動してしまう (Windows は cargo binary が
+# 実体なので同 task で正しい — OS で実体が違うだけ)。
+def swap_phase_launch(restart_daemon)
+  ready_base = app_log_pos # ⚠️ 起動要求より前に取る (TOCTOU)
+  begin
+    start_installed_app
+  rescue StandardError, SystemExit
+    VP.log "#{VP.icon(:warn)} 起動に失敗 — open で戻す"
+    VP.try("open", INSTALLED_APP, close_others: true)
+    raise
   end
   wait_app_ready(ready_base)
   swap_epilogue(restart_daemon)
-  brew_restore_hint(installed)
-rescue StandardError, SystemExit
-  # Restore a reachable GUI after a post-stop failure; retain the original error.
-  if gui_stopped
-    begin
-      recovery_vp = File.join(installed, "Contents", "MacOS", "vp")
-      if File.executable?(recovery_vp)
-        VP.run(recovery_vp, "app", "start", close_others: true)
-      else
-        VP.run("open", installed, close_others: true)
-      end
-    rescue StandardError, SystemExit => recovery_error
-      VP.log "GUI 復旧起動も失敗: #{recovery_error.message}"
-    end
-  end
-  raise
+  brew_restore_hint(INSTALLED_APP)
+end
+
+def run_swap_phase(phase, restart_daemon)
+  send(:"swap_phase_#{phase}", restart_daemon)
+end
+
+# 引数なし = 4 段を通しで（従来の `mise run app:swap`）。
+def swap_macos(restart_daemon, phase: nil)
+  (phase ? [phase] : SWAP_PHASES).each { |p| run_swap_phase(p, restart_daemon) }
 end
 
 # daemon + SP を新 binary に載せ替える (macOS)。
@@ -345,7 +447,7 @@ def restart_daemon_macos
   # VP の lane の中から実行すると、daemon 再起動で自分自身が落ちる (fold-in 後は
   # project = daemon の一部なので逃げ場がない)。黙って落ちると「反映したつもり」で
   # 終わるため事前に警告する。
-  if ENV["VP_LANE"]
+  if ENV["VP_LANE"] && !strict_readiness?
     VP.log "#{VP.icon(:warn)} VP の lane の中から実行しています — この再起動で自分も落ちます。" \
            " lane 内では mise run app:swap:detached を使ってください"
   end
@@ -367,4 +469,17 @@ def restart_daemon_macos
   wait_daemon_ready
 end
 
-VP.windows? ? swap_windows(RESTART_DAEMON) : swap_macos(RESTART_DAEMON)
+def main(argv)
+  phase = parse_swap_phase(argv)
+  if VP.windows?
+    VP.die("app:swap の --phase は macOS 専用です（Windows は通しで実行する）") if phase
+    swap_windows(RESTART_DAEMON)
+  else
+    swap_macos(RESTART_DAEMON, phase: phase)
+  end
+rescue ArgumentError => e
+  VP.die(e.message, code: 2)
+end
+
+# テストは定義だけを読む（`load` しても main は走らない）。
+main(ARGV) if $PROGRAM_NAME == __FILE__

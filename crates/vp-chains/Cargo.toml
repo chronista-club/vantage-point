@@ -12,6 +12,8 @@ description = "Chains — 明示定義の Luau chain（sandbox 評価）と、�
 # run の状態ファイル（runs/<run_id>.kdl）の読み書き
 club-kdl = { workspace = true }
 mlua = { workspace = true }
+# 螺旋（Outcome::Reborn）と鎖の連結（Voyage::OneWay）の型。ルーティング核 topology が使う
+nostos = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

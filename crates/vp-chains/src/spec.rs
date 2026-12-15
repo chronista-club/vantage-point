@@ -42,6 +42,10 @@ pub const MAX_IDENT_BYTES: usize = 64;
 pub const MAX_LABEL_BYTES: usize = 120;
 /// description / cmd の 1 要素 / env の値の長さの上限。
 pub const MAX_TEXT_BYTES: usize = 2048;
+/// 1 つの phase（輪）が 1 回の突入で回ってよい周の上限。
+pub const MAX_ROUNDS: u32 = 32;
+/// 1 つの chain が終わった後に連鎖起動する chain（`links`）の数の上限。
+pub const MAX_LINKS: usize = 8;
 
 /// worker が phase に渡す環境変数。chain の `env` では上書きさせない。
 pub const RESERVED_ENV_PREFIX: &str = "VP_CHAIN_";
@@ -57,6 +61,55 @@ pub struct ChainPhaseSpec {
     pub cmd: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// 1 回の突入で回ってよい周の数（`1..=32`、既定 1）。上限に届いた Reborn は run を一時停止する。
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub max_rounds: u32,
+    /// この exit code で終わったら「もう 1 周」（`Outcome::Reborn`）。省略時は Reborn しない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reborn_exit: Option<i32>,
+    /// 完了した時の行き先（phase の id か `"exit"`）。省略時は次の phase（末尾なら完了）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_done: Option<String>,
+    /// 失敗した時の行き先（リカバリの phase の id か `"exit"`）。省略時は chain 全体の失敗。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failed: Option<String>,
+}
+
+pub(crate) const fn one() -> u32 {
+    1
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+pub(crate) const fn is_one(n: &u32) -> bool {
+    *n == 1
+}
+
+impl ChainPhaseSpec {
+    /// 直線の既定（1 周・Reborn なし・次の phase へ）で作る。
+    #[must_use]
+    pub fn new(id: impl Into<String>, label: impl Into<String>, cmd: Vec<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            cmd,
+            env: BTreeMap::new(),
+            max_rounds: 1,
+            reborn_exit: None,
+            on_done: None,
+            on_failed: None,
+        }
+    }
+
+    /// ルーティング核に渡す繋ぎ方。
+    #[must_use]
+    pub fn links(&self) -> crate::topology::PhaseLinks<'_> {
+        crate::topology::PhaseLinks {
+            id: &self.id,
+            on_done: self.on_done.as_deref(),
+            on_failed: self.on_failed.as_deref(),
+            max_rounds: self.max_rounds,
+        }
+    }
 }
 
 /// 検証済みの chain 定義。
@@ -69,9 +122,13 @@ pub struct ChainSpec {
     /// 排他の FIFO キュー。同じ slot の run は 1 本ずつ順に走る。
     pub slot: String,
     /// 最後の phase が外部（launchd）へ仕事を引き渡すか（`app:swap:detached` など）。
+    /// worker を呼び出し元から切り離して走らせるか（macOS は launchd の job。`app:swap:detached` など）。
     #[serde(default)]
     pub detached: bool,
     pub phases: Vec<ChainPhaseSpec>,
+    /// 完了（Succeeded）で終わった時に、同じ repo で順に起こす chain の id（鎖同士の連結 = `Voyage::OneWay`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<String>,
 }
 
 /// script に渡す読み取り専用の文脈（`ctx`）。
@@ -166,6 +223,30 @@ fn str_field(t: &Table, key: &str, max: usize) -> Result<Field<String>, String> 
     }
 }
 
+/// 整数の欄（Luau の number は f64 なので、整数値であることを確かめる）。
+fn int_field(t: &Table, key: &str, at: &str) -> Result<Option<i64>, String> {
+    let v = t.raw_get::<Value>(key).map_err(|e| e.to_string())?;
+    let n = match v {
+        Value::Nil => return Ok(None),
+        Value::Integer(i) => i as f64,
+        Value::Number(n) => n,
+        other => return Err(format!("{at}.{key} は整数（{} が来た）", other.type_name())),
+    };
+    if !n.is_finite() || n.fract() != 0.0 || n.abs() > 1e9 {
+        return Err(format!("{at}.{key} は整数（{n} が来た）"));
+    }
+    Ok(Some(n as i64))
+}
+
+/// 行き先の欄（phase の id か `"exit"`。実在するかは全 phase を読んだ後に確かめる）。
+fn route_field(t: &Table, key: &str, at: &str) -> Result<Option<String>, String> {
+    match str_field(t, key, MAX_IDENT_BYTES)? {
+        Field::Missing => Ok(None),
+        Field::Ok(s) if valid_ident(&s) => Ok(Some(s)),
+        Field::Ok(s) => Err(format!("{at}.{key} '{s}' は phase の id か \"exit\"")),
+    }
+}
+
 fn bool_field(t: &Table, key: &str) -> Result<Option<bool>, String> {
     match t.raw_get::<Value>(key).map_err(|e| e.to_string())? {
         Value::Nil => Ok(None),
@@ -250,11 +331,30 @@ fn parse_phase(v: Value, index: usize) -> Result<ChainPhaseSpec, String> {
         Value::Nil => BTreeMap::new(),
         v => parse_env(v, &at)?,
     };
+    let max_rounds = match int_field(&t, "max_rounds", &at)? {
+        None => 1,
+        Some(n) if (1..=i64::from(MAX_ROUNDS)).contains(&n) => n as u32,
+        Some(n) => return Err(format!("{at}.max_rounds は 1〜{MAX_ROUNDS}（{n} が来た）")),
+    };
+    let reborn_exit = match int_field(&t, "reborn_exit", &at)? {
+        None => None,
+        // 0 は Done と区別できない。負の値・256 以上は exit code として届かない
+        Some(n) if (1..=255).contains(&n) => Some(n as i32),
+        Some(n) => {
+            return Err(format!(
+                "{at}.reborn_exit は 1〜255（0 は完了と区別できない。{n} が来た）"
+            ));
+        }
+    };
     Ok(ChainPhaseSpec {
         id,
         label,
         cmd,
         env,
+        max_rounds,
+        reborn_exit,
+        on_done: route_field(&t, "on_done", &at)?,
+        on_failed: route_field(&t, "on_failed", &at)?,
     })
 }
 
@@ -295,6 +395,33 @@ fn spec_from_table(t: &Table, default_id: &str) -> Result<ChainSpec, String> {
         }
         phases.push(phase);
     }
+    // 行き先が実在するか（判定の正本はルーティング核）
+    crate::topology::Topology::from_phases(phases.iter().map(ChainPhaseSpec::links))
+        .map_err(|e| e.to_string())?;
+    let links = match t.raw_get::<Value>("links").map_err(|e| e.to_string())? {
+        Value::Nil => Vec::new(),
+        Value::Table(list) => {
+            let n = array_len(&list, "links", MAX_LINKS)?;
+            let mut out = Vec::with_capacity(n);
+            for i in 1..=n {
+                let v: Value = list.raw_get(i).map_err(|e| e.to_string())?;
+                let s = lua_string(&v, &format!("links[{i}]"), MAX_IDENT_BYTES)?;
+                if !valid_ident(&s) {
+                    return Err(format!(
+                        "links[{i}] '{s}' は chain の id（[a-zA-Z0-9:_-]+）"
+                    ));
+                }
+                out.push(s);
+            }
+            out
+        }
+        other => {
+            return Err(format!(
+                "links は chain の id の配列（{} が来た）",
+                other.type_name()
+            ));
+        }
+    };
     Ok(ChainSpec {
         id,
         label,
@@ -302,6 +429,7 @@ fn spec_from_table(t: &Table, default_id: &str) -> Result<ChainSpec, String> {
         slot,
         detached,
         phases,
+        links,
     })
 }
 
@@ -599,6 +727,80 @@ mod tests {
         ))
         .unwrap_err();
         assert!(err.contains("label が長すぎる"), "{err}");
+    }
+
+    #[test]
+    fn spiral_and_routing_fields_default_to_the_straight_line() {
+        let plain = compile(r#"return { phases = { { cmd = {"x"} } } }"#).unwrap();
+        let p = &plain.phases[0];
+        assert_eq!(
+            (
+                p.max_rounds,
+                p.reborn_exit,
+                p.on_done.as_deref(),
+                p.on_failed.as_deref()
+            ),
+            (1, None, None, None)
+        );
+        assert!(plain.links.is_empty());
+        // 既定値は JSON にも出さない（既存の出力の形を変えない）
+        let v = serde_json::to_value(p).unwrap();
+        for k in ["max_rounds", "reborn_exit", "on_done", "on_failed"] {
+            assert!(v.get(k).is_none(), "{k}");
+        }
+
+        let s = compile(
+            r#"return { links = { "test", "next:chain" }, phases = {
+                 { id = "build", cmd = {"x"}, max_rounds = 3, reborn_exit = 75, on_failed = "fix" },
+                 { id = "fix", cmd = {"y"}, on_done = "build", on_failed = "exit" },
+               } }"#,
+        )
+        .unwrap();
+        assert_eq!(s.links, vec!["test", "next:chain"]);
+        assert_eq!(s.phases[0].max_rounds, 3);
+        assert_eq!(s.phases[0].reborn_exit, Some(75));
+        assert_eq!(s.phases[0].on_failed.as_deref(), Some("fix"));
+        assert_eq!(s.phases[1].on_done.as_deref(), Some("build"));
+        assert_eq!(s.phases[1].on_failed.as_deref(), Some("exit"));
+    }
+
+    #[test]
+    fn spiral_and_routing_fields_are_validated() {
+        let cases = [
+            (r#"{ cmd = {"x"}, max_rounds = 0 }"#, "max_rounds は 1〜32"),
+            (r#"{ cmd = {"x"}, max_rounds = 33 }"#, "max_rounds は 1〜32"),
+            (r#"{ cmd = {"x"}, max_rounds = 1.5 }"#, "整数"),
+            (r#"{ cmd = {"x"}, max_rounds = "3" }"#, "整数"),
+            (
+                r#"{ cmd = {"x"}, reborn_exit = 0 }"#,
+                "reborn_exit は 1〜255",
+            ),
+            (
+                r#"{ cmd = {"x"}, reborn_exit = 256 }"#,
+                "reborn_exit は 1〜255",
+            ),
+            (r#"{ cmd = {"x"}, on_done = "nope" }"#, "'nope' は無い"),
+            (r#"{ cmd = {"x"}, on_failed = "nope" }"#, "'nope' は無い"),
+            (r#"{ cmd = {"x"}, on_done = "a b" }"#, "phase の id か"),
+        ];
+        for (phase, needle) in cases {
+            let err = compile(&format!("return {{ phases = {{ {phase} }} }}")).unwrap_err();
+            assert!(err.contains(needle), "{phase} → {err}");
+        }
+        for (links, needle) in [
+            (r#""x""#, "chain の id の配列"),
+            (r#"{ "a b" }"#, "links[1]"),
+            (
+                r#"{ "a", "b", "c", "d", "e", "f", "g", "h", "i" }"#,
+                "links が多すぎる",
+            ),
+        ] {
+            let err = compile(&format!(
+                r#"return {{ links = {links}, phases = {{ {{ cmd = {{"x"}} }} }} }}"#
+            ))
+            .unwrap_err();
+            assert!(err.contains(needle), "{links} → {err}");
+        }
     }
 
     #[test]

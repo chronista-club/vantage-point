@@ -1,10 +1,15 @@
 # 83. lane からの detached swap
 
 > **Status**: Draft — 本番の通し確認待ち
-> **Related**: `mem_1Cg5ZMy8oPgcvmM1oq8X5W`, `mem_1CgDrXvGhTr9k3kqbV4M2N`
-> **対象**: `.mise/tasks/app/swap-detached`, `.mise/tasks/app/swap`, `scripts/mise/swap_detached.rb`, `crates/vantage-point/src/commands/app.rs`, `crates/vantage-point/src/commands/app_launch.rs`
+> **Related**: `mem_1Cg5ZMy8oPgcvmM1oq8X5W`, `mem_1CgDrXvGhTr9k3kqbV4M2N`, `mem_1Ci2rXQyxyEYBV4rpEZqZx`（Chains への統合）
+> **対象**: `.mise/tasks/app/swap-detached`, `.mise/tasks/app/swap`, `scripts/chains/app-swap.luau`, `crates/vp-chains/src/detached.rs`, `crates/vp-chains/src/worker.rs`, `crates/vantage-point/src/commands/app.rs`, `crates/vantage-point/src/commands/app_launch.rs`
 
-lane の session は daemon の子なので、再起動を自分で最後まで実行できない。macOS の GUI domain に一回きりの launchd job を登録し、受付側は即 return する。
+lane の session は daemon の子なので、再起動を自分で最後まで実行できない。swap を Chains の `detached` な chain
+（`scripts/chains/app-swap.luau`、id `app:swap:detached`）として起こし、macOS では Chains の worker 自身を
+一回きりの launchd job にする。受付側は即 return する。
+
+2026-12-15 まで受付と実行を担っていた `scripts/mise/swap_detached.rb`（と hidden の `vp chain swap-*`）は廃止した。
+受付・直列化・進み具合・完了通知・後始末は `vp-chains` の detached worker（[design 98](98-rrail-chains-luau-fsm.md) の「detached」）が持つ。
 
 ## 実行
 
@@ -14,33 +19,56 @@ VP_SWAP_RESTART_DAEMON=1 mise run app:swap:detached
 ```
 
 `app:swap:detached` は file task `app:swap-detached` の alias。plugin の guard が許可するのは上記二つの完全一致だけ。shell の連結・追記は許可しない。
+task は `vp chain run app:swap:detached`（`VP_REPO` があれば `--notify` を付けて起動元 lane へ知らせる）を呼ぶだけの数行の shell。
+使う `vp` は `VP_BIN` で差し替えられる（既定は PATH の `vp`）。R-Peek の Chains タブの ▶ Run も同じ chain を起こす。
 
-受付時に `~/.local/state/vp/swap/active.lock` に所有 job の label を保存する。受付処理は flock で直列化し、worker と子コマンドにも別の flock を保持させる。子コマンドが生存中なら stale 回収を拒否する。実行中・状態不明の二重受付は拒否する。`XDG_STATE_HOME` があればログの基底に使う。日時と乱数で名前を付けた JSON・plist・log を残す。plist は RunAtLoad=true、KeepAlive=false、AbandonProcessGroup=true。終了結果を `.json.result` に保存し、lock を解放してから自身を bootout する。
+## 4 段
 
-launchd の環境を `env -i` で捨て、`TMPDIR` は保持して login shell から PATH を構成する。lane identity は環境として継承せず、JSON に wire の宛先だけを保持する。再起動フラグと `VP_PROFILE` は引き継ぎ、既存 swap に渡す。アプリの差し替え先と daemon の選び方は既存 swap に従う（profile を指定しても別の .app を作る機能ではない）。
+`app-swap.luau` の 4 phase はそれぞれ `mise run app:swap -- --phase <id>`。`.mise/tasks/app/swap` は引数なしなら従来どおり 4 段を通しで、`--phase` なら 1 段だけ走る（macOS。Windows は通しのみ）。
 
-GUI 起動（通常・復旧の `vp app start` と `open` fallback）は `close_others: true` で worker.lock の fd を渡さず、build・差し替え・daemon 再起動の子コマンドには従来どおり継承させる。
+| id | 表示 | 中身 |
+|---|---|---|
+| `preflight` | Preflight | version / commit をログに残し、`ditto` / `codesign` を確かめる。何も止めない |
+| `build` | Build & Sign | `VP_RELEASE_DRY=1 mise run release:mac`（組立経路を release と共有） |
+| `swap` | Stop & Swap | （`VP_SWAP_RESTART_DAEMON=1` なら全 lane へ 30 秒前の予告）→ GUI を止める → `ditto` で差し替え → `codesign --verify` →（daemon を `launchctl kickstart -k` で載せ替え） |
+| `launch` | Launch & Ready | 差し替えた bundle の `vp app start` で起こし、`app.kdl.log` の ready を待つ |
+
+- 予告は既存 CLI `vp repos list` で稼働 repo を列挙し、それぞれの cwd で `vp lane ls --detail` を読み、全 lane へ wire event を送ってから 30 秒待つ。
+  event なのは、`command` にすると待機中 lane を強制起床させ、daemon 再起動で delivery 台帳がリセットされた後に未 ack の予告が全 lane へ重複再掲示されるため。
+  列挙や配信が失敗したら GUI も止めない（`swap` の段の失敗）
+- `swap` の段で GUI を止めた後に失敗したら、bundle の `vp app start`（無ければ `open`）で GUI を戻し、元のエラーで段を失敗にする。`launch` の段の起動失敗も `open` で戻す
+- daemon / app の readiness の timeout は、Chains の worker の中（`VP_CHAIN_RUN_ID` がある）では失敗にする。手で打った `app:swap` は従来どおり警告で続ける
+- どの段で止まったか・経過・ログは Chains の run（`<chains>/runs/<run_id>.kdl`、ログは `<chains>/logs/<run_id>.log`）に残る。完了・失敗は `--notify` の宛先へ `vp chain notify` が wire で知らせる（version / commit は `preflight` の段のログ行）
+
+## launchd の job
+
+detached worker の起こし方は [design 98](98-rrail-chains-luau-fsm.md) の「detached」が正本。swap に効くところ:
+
+- 実行中の `vp` を `<chains>/bin/vp-<tag>` に退避してから job にする。`swap` の段が `/Applications/VantagePoint.app/Contents/MacOS/vp` を消しても worker は動き続ける
+- plist は `RunAtLoad = true`、`KeepAlive = false`、`AbandonProcessGroup = true`。launchd の環境を `env -i` で捨て、`TMPDIR` を保持して login shell から PATH を構成する。lane identity は持ち込まず、`VP_PROFILE` と `VP_SWAP_RESTART_DAEMON` だけを引き継ぐ（アプリの差し替え先と daemon の選び方は既存 swap に従う。profile を指定しても別の .app を作る機能ではない）
+- worker は daemon の子でも GUI の子でもないので、`swap` の段の daemon 再起動でも GUI の停止でも落ちない
+- worker は抜ける時に退避 binary と plist を消し、最後に自分の job を bootout する
 
 macOS の `vp app start` は、選んだ実行ファイルが `.app/Contents/MacOS/` 内なら symlink を解決し、`open -a <bundle> --stdout <log> --stderr <log>` で LaunchServices に起動を頼む。親の job の QoS clamp を GUI へ継承させないためで、job の ProcessType は変えない。stdout/stderr は `app.stdout.log` へ追記し、環境（`VP_DAEMON_LOG_FILE`、`VP_PROFILE`、`XDG_*` 等）を保持する。`open` の非 0 はエラーとし、直接 spawn へ戻さない。受付成功は GUI ready の証拠ではなく、既存の `app.kdl.log` の ready 判定を続ける。bundle 外の開発用 `VP_APP_BIN` と他 OS は従来の直接 spawn を維持する。
 
-実行側は既存 `mise run app:swap` を呼ぶ。build・署名の後、GUI 停止・差し替えの前に既存 CLI `vp repos list` で稼働 repo を列挙し、それぞれの cwd で `vp lane ls --detail` を読む。全 lane へ wire event（非割り込み FYI — `command` にすると 30 秒後に落とす待機中 lane を強制起床させ、さらに daemon 再起動で delivery 台帳がリセットされた後に未 ack の過去予告が全 lane へ重複再掲示されるため `event` とする）を送り、配信要求が全件成功してから30秒待つ。列挙や配信が失敗したら GUI 停止も差し替えも行わない。稼働 repo が0件なら配信先は空とする。CLI の表示形式が変わり稼働 repo を列挙できなくなった場合も失敗として止まる。
-
-完了・失敗、対象 version / commit、ログの場所を起動元 lane へ送る。daemon / webview readiness の timeout は detached 経路では失敗にする。通知が失敗しても結果保存を試み、結果保存や lock 解放が失敗しても bootout を試みる。GUI 停止後に例外が出た場合は bundle の app start（CLI が無ければ open）を再試行し、元のエラーは失敗として返す。
-
 ## 復旧と境界
 
-- 受付成功はジョブ完了ではない。log と `.result` または wire 通知で判断する。
-- worker 起動前の shell エラー・強制終了で lock が残った場合、次回受付が所有 label を `launchctl print` で確認する。不在または終了記録のある停止済み job のみ回収する。停止済み job は先に bootout する。実行中・判別不能・所有情報が無い旧 lock は拒否し、手動確認を求める。
-- 既存の直接 `app:swap` はこの受付 lock を使わない。同時実行しない。
-- 実行中は対象 worktree を変更・削除しない。通知の commit は開始時の source HEAD。
-- 本番の daemon 再起動を含む通し確認は merge 後、lead が mako の合図で実施する。
+- 受付成功はジョブ完了ではない。Chains の run（R-Peek / `vp chain status`）と wire 通知で判断する
+- 二重受付は拒否せず、slot `app-swap` の FIFO で後ろに並ぶ（前の swap が終わってから走る）。走っている swap は cancel を断る（途中で止めると `/Applications` が欠けうる）。待っている swap は cancel できる
+- job が worker の起動前に死んだ（退避 binary が無い等）run は、launchd の job の生死を見て幽霊として Failed にする。その job の plist と退避 binary は残る（次に同じ run を resume した時は別の label なので衝突しない）
+- 既存の直接 `app:swap` は Chains を通らない。detached の swap と同時実行しない
+- 実行中は対象 worktree を変更・削除しない。`preflight` の段がログに残す commit は開始時の source HEAD
+- 本番の daemon 再起動を含む通し確認は merge 後、lead が mako の合図で実施する
 
 ## 検証
 
-`ruby scripts/mise/tests/swap_detached_test.rb` で一回きりの設定・環境・lock・登録失敗・予告順序を検査する。実機の launchd では無害な dummy を登録し、即 return、ログ、lock 解放、PATH、Developer ID 署名、完了通知を確認する。実際の swap / daemon 再起動の証拠とは分ける。
+- `cargo test -p vp-chains`: launchd の計画（`env -i`・lane の識別子を持ち込まない・位置引数・plist の欄）、記録するだけの launcher での退避・登録・失敗時の後始末・worker の bootout（実機の `launchctl` は叩かない）
+- `ruby scripts/mise/tests/swap_phase_test.rb`（`mise run test` に入っている）: `--phase` の解釈、luau の phase と id の並びの一致、通しの順序、予告の宛先と 30 秒、予告の失敗で何も止めないこと、readiness の timeout が Chains の中でだけ失敗になること
+- 実機の launchd の通し（job が起きる・4 段・bootout・通知）と実際の swap / daemon 再起動の証拠は分ける
 
 ## Status log
 
 - 2026-10-17: detached 受付と既存 swap 接続を追加。dummy と配信を確認。本番 swap は未実行。
 - 2026-10-21: `vp app start` の bundle 起動を LaunchServices に変更（`mem_1CgDrXvGhTr9k3kqbV4M2N`）。コマンド構築の単体テストと一時アプリのログ追記・環境継承 probe を用意。本番 swap 後の GUI QoS は lead が `~/.local/state/vp/tools/qos_probe.py app=<vp-app pid>` で測り、user_interactive が中心になることを確認する。
-- 2026-12-02: 再起動 30 秒前予告の wire category を `command` から `event` に変更（`mem_1ChaZwAzw6CGZXbst9Z3RK`）。待機中 lane の不要なターン強制起床と、daemon 再起動後の未 ack 再掲示（重複通知）を防ぐ。完了報告（起動元 `job['to']` 宛て単発）は従来どおり `command`。
+- 2026-12-02: 再起動 30 秒前予告の wire category を `command` から `event` に変更（`mem_1ChaZwAzw6CGZXbst9Z3RK`）。待機中 lane の不要なターン強制起床と、daemon 再起動後の未 ack 再掲示（重複通知）を防ぐ。
+- 2026-12-15: `swap_detached.rb` を廃止し、Chains の detached worker（launchd）+ `app-swap.luau` の 4 段に統合（`mem_1Ci2rXQyxyEYBV4rpEZqZx`）。受付 lock は slot FIFO に、`.result` と完了通知は Chains の run と `--notify` に置き換えた。実機の launchd での通しは未実施。
