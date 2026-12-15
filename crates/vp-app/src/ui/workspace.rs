@@ -1,6 +1,6 @@
 //! Main Area Workspace:
 //! - Active Lane header（1 行の図・地: Repo[地] → Lane[図] → ブランチ[地] → home dir[地]、右端に地側チップの Board / Open in Terminal）
-//! - Session tabs: 1 タブ = 状態ドット + Engine アイコン + `#1 agy · Chat · working`。
+//! - Session tabs: 1 タブ = 状態ドット +（Engine アイコン・番号・名前・モード切替）+ 状態名。
 //!   通常クリックで solo、⌘+クリック / 分割チップで並列表示トグル、Chat⇄Console 切替、`×` 閉じる
 //! - `+` new-session popover driven by `new_pane` (`order` / `hidden` / `quick` shortcut badge)
 //! - 本体は `CreoPaneContainer` × `CreoPane`（lane ごとの `PaneLayout`、計算は `workspace_panes`）
@@ -23,8 +23,8 @@ use super::lanes_panel::{
     render_lane_agent_icon, render_lead_compass, resolve_session_entry_model_label,
 };
 use super::workspace_panes::{
-    SessionAttention, TabClick, resolve_session_attention, session_mode_label, session_tab_text,
-    tab_click_kind,
+    SessionAttention, TabClick, resolve_session_attention, session_mode_icons, session_mode_label,
+    session_tab_text, tab_click_kind,
 };
 use crate::app::lane_view::lane_branch;
 use crate::chat::model::{
@@ -671,7 +671,7 @@ pub(crate) fn render_workspace(
         None => (creo_ui_gpui::PaneLayout::default(), 1),
     };
     let visible_keys = super::workspace_panes::visible_session_keys(&layout);
-    // 3. Session Tabs Row（1 タブ = 状態ドット + Engine アイコン + `#1 agy · Chat · working`）+ `+`
+    // 3. Session Tabs Row（1 タブ = 状態ドット +（Engine アイコン・番号・名前・モード切替）+ 状態名）+ `+`
     let mut tabs_row = div()
         .w_full()
         .px(logical_px(tokens::SPACING_M))
@@ -865,6 +865,89 @@ pub(crate) const fn session_tab_emphasis(focused: bool, visible: bool) -> Sessio
     }
 }
 
+/// 小さな表示でも輪郭が重ならないように、奥の吹き出しは見える部分だけ描く。
+const CHAT_BUBBLES: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
+    fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M5 3h9a3 3 0 0 1 3 3v5a3 3 0 0 1-3 3H8l-5 4v-5a3 3 0 0 1-1-2V6a3 3 0 0 1 3-3Z"/>
+    <path d="M20 8a3 3 0 0 1 2 3v5a3 3 0 0 1-1 2v4l-5-4h-5a3 3 0 0 1-2-1"/>
+</svg>"#;
+
+fn render_session_modes(
+    lane: &str,
+    s: &LaneSessionEntryWire,
+    theme: &creo_ui_gpui::CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let modes = session_mode_icons(s);
+    let mut row = div()
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .gap(logical_px(1.0));
+    for &(mode, selected) in modes {
+        let label = session_mode_label(mode);
+        let icon = if mode == "gui" {
+            CreoIcon::from_svg_bytes(CHAT_BUBBLES)
+        } else {
+            CreoIcon::new(CreoIconName::Terminal)
+        };
+        if modes.len() == 1 {
+            return icon
+                .size(CreoIconSize::M)
+                .aria_label(label)
+                .color(creo_ui_gpui::to_hsla(theme.text_secondary))
+                .into_any_element();
+        }
+        let color = if selected {
+            theme.brand_primary
+        } else {
+            theme.text_secondary
+        };
+        let mut button = div()
+            .id(SharedString::from(format!(
+                "ws-mode-{lane}-{}-{mode}",
+                s.key
+            )))
+            .role(gpui::Role::Button)
+            .aria_label(SharedString::from(if selected {
+                format!("{label}（選択中）")
+            } else {
+                format!("{label} に切り替え")
+            }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(logical_px(23.0))
+            .h(logical_px(20.0))
+            .rounded(logical_px(tokens::RADIUS_XS))
+            .child(
+                icon.size(CreoIconSize::M)
+                    .color(creo_ui_gpui::to_hsla(color)),
+            );
+        button = if selected {
+            button.bg(to_rgba(color).alpha(0.16))
+        } else {
+            let hover = to_rgba(theme.surface_border_subtle);
+            button.cursor_pointer().hover(move |st| st.bg(hover))
+        };
+        let lane = lane.to_string();
+        let key = s.key;
+        row = row.child(button.on_click(cx.listener(
+            move |shell, ev: &gpui::ClickEvent, _win, cx| {
+                // ⌘クリックは親タブの並列表示トグルに渡す。
+                if ev.modifiers().platform {
+                    return;
+                }
+                cx.stop_propagation();
+                if !selected {
+                    shell.set_session_mode(lane.clone(), key, mode.to_string(), cx);
+                }
+            },
+        )));
+    }
+    row.into_any_element()
+}
+
 fn render_session_tab(
     lane: &str,
     tab: &SessionTabView<'_>,
@@ -893,13 +976,13 @@ fn render_session_tab(
 
     let tab_lane = lane.to_string();
     let tab_key = s.key;
-    let mut main = div()
+    let main = div()
         .id(SharedString::from(format!("ws-sess-{lane}-{}", s.key)))
         .role(gpui::Role::Tab)
         .aria_label(SharedString::from(session_tab_text(s, tab.attention)))
         .cursor_pointer()
-        .h(logical_px(22.0))
-        .px(logical_px(6.0))
+        .h(logical_px(26.0))
+        .px(logical_px(3.0))
         .rounded(logical_px(tokens::RADIUS_XS))
         .flex()
         .items_center()
@@ -919,6 +1002,22 @@ fn render_session_tab(
                 .diameter(7.0),
             ),
         );
+
+    // フォーカス枠はセッションの識別情報とモード切替まで。状態は枠外でもタブのクリック領域に含める。
+    let mut identity = div()
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .h(logical_px(26.0))
+        .pl(logical_px(6.0))
+        .pr(logical_px(2.0))
+        .gap(logical_px(4.0))
+        .rounded(logical_px(tokens::RADIUS_S))
+        .border_1()
+        .border_color(border);
+    if let Some(bg) = bg {
+        identity = identity.bg(bg);
+    }
     let tab_model = resolve_session_entry_model_label(s);
     if let Some(icon) = render_lane_agent_icon(
         &s.agent,
@@ -927,36 +1026,33 @@ fn render_session_tab(
         creo_ui_gpui::to_hsla(text_color),
         1.0,
     ) {
-        main = main.child(icon);
+        identity = identity.child(icon);
     }
     if tab.show_lead_mark {
         // root（Lead）session の印は地側の `Compass`（図にしない）
-        main = main.child(render_lead_compass(10.0, 1.0, theme));
+        identity = identity.child(render_lead_compass(10.0, 1.0, theme));
     }
-    main = main.child(
+    let identity = identity
+        .child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .font_weight(if tab.focused {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .text_color(to_rgba(text_color))
+                .child(format!("#{} {}", s.key, s.agent)),
+        )
+        .child(render_session_modes(lane, s, theme, cx));
+    let main = main.child(identity).child(
         div()
             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-            .font_weight(if tab.focused {
-                gpui::FontWeight::SEMIBOLD
-            } else {
-                gpui::FontWeight::NORMAL
-            })
-            .text_color(to_rgba(text_color))
-            .child(SharedString::from(session_tab_text(s, tab.attention))),
+            .text_color(to_rgba(theme.text_secondary))
+            .child(tab.attention.label()),
     );
 
-    let mut group = div()
-        .flex()
-        .items_center()
-        .gap(logical_px(1.0))
-        .p(logical_px(1.0))
-        .rounded(logical_px(tokens::RADIUS_S))
-        .border_1()
-        .border_color(border)
-        .child(main);
-    if let Some(bg) = bg {
-        group = group.bg(bg);
-    }
+    let mut group = div().flex().items_center().gap(logical_px(1.0)).child(main);
 
     // 並列表示トグル（⌘+クリックと同じ）
     if tab.show_split_toggle {
@@ -978,25 +1074,6 @@ fn render_session_tab(
             })
             .on_click(cx.listener(move |shell, _ev, _win, cx| {
                 shell.click_session_tab(split_lane.clone(), split_key, TabClick::ToggleSplit, cx);
-            })),
-        );
-    }
-
-    if s.chat_capable {
-        let target_mode = if s.mode == "gui" { "tui" } else { "gui" };
-        let mode_lane = lane.to_string();
-        let mode_key = s.key;
-        group = group.child(
-            render_ground_chip(
-                SharedString::from(format!("ws-mode-{lane}-{}", s.key)),
-                format!("→{}", session_mode_label(target_mode)),
-                None,
-                false,
-                false,
-                theme,
-            )
-            .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                shell.set_session_mode(mode_lane.clone(), mode_key, target_mode.to_string(), cx);
             })),
         );
     }
