@@ -70,7 +70,12 @@ fn typed(key: Option<&str>, ty: &str, value: Value<'_>) -> Entry<'static> {
         .and_then(|d| d.into_nodes().into_iter().next())
         .and_then(|n| n.into_parts().0.into_iter().next())
         .map(Entry::into_owned);
-    // club-kdl が書いたものを club-kdl が読めないことは無いが、念のため注釈なしに倒す（値は失わない）
+    // club-kdl が書いたものを club-kdl が読めないことは無い。起きたら club-kdl の退行なので、テスト（debug）では
+    // 落として気づく。release では注釈なしに倒す（値は失わない。読む側は注釈を省略してよい）
+    debug_assert!(
+        parsed.as_ref().is_some_and(|e| e.ty() == Some(ty)),
+        "club-kdl が {src:?} を型注釈付きで読み戻せない"
+    );
     parsed.unwrap_or_else(|| {
         let v = value.into_owned();
         match key {

@@ -85,6 +85,8 @@ run (run-id)"0001797306312671-1a2b3c4d" chain=check slot=check version=1 detache
 - 旧形式 `runs/<run_id>.json`（v0.109.0 と、KDL への移行より前の nightly が書いた）は読める。`load` は `.kdl` が無い時だけ `.json` を読む。`save` は `.kdl` を書いたあと同じ id の `.json` を消す。`list` は両方を拾い、同じ id は `.kdl` を読む。`remove` は両方を消す
 - CLI の `--json` 出力と MCP の応答は従来どおり `ChainRun` の serde JSON
 - 移行期（`.kdl` を知らない旧版の app / worker と同時に動く間）の限界: 旧 worker は `<id>.json` だけを読み書きするので、新版の `save` が `.json` を消すと旧 worker は途中で run を見失う。旧版の app の R-Peek から swap を起こすと、旧 worker は `VP_CHAIN_BIN` を渡さず、`launchd_label` も `.json` からしか読まない。新版の `vp` が `.kdl` に書いた引き渡しは旧 worker に見えないので、phase の子が 0 で抜けた時点で run を Succeeded にするか、`.json` が消えて run を見失う（swap 自体は続く）。どちらも app を新版にすれば起きない
+- 形式の変更は一方通行。`.kdl` を知らない版へ戻す（`brew reinstall --cask` などの downgrade）と、その版には `.kdl` の run が見えない。戻した版が書いた `.json` は、同じ id の古い `.kdl` が残っていれば新版では `.kdl` に負け、次の save で消える
+- `swap-phase` / `swap-finish` は run が無ければ NotFound で失敗する（旧 ruby は空の run を作って書いていた）。引き渡しに失敗した swap は Chains に出ない
 
 ## Multi-Luau サンドボックス
 
