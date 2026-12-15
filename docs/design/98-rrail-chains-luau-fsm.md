@@ -84,6 +84,7 @@ run (run-id)"0001797306312671-1a2b3c4d" chain=check slot=check version=1 detache
 - club-kdl 0.17 の `Entry` には型注釈を付ける公開 API が無い。`run_kdl::typed` は club-kdl が書いた `key=(ty)value` を club-kdl に読ませて entry を得る。引用・エスケープは club-kdl のもの
 - 旧形式 `runs/<run_id>.json`（v0.109.0 と、KDL への移行より前の nightly が書いた）は読める。`load` は `.kdl` が無い時だけ `.json` を読む。`save` は `.kdl` を書いたあと同じ id の `.json` を消す。`list` は両方を拾い、同じ id は `.kdl` を読む。`remove` は両方を消す
 - CLI の `--json` 出力と MCP の応答は従来どおり `ChainRun` の serde JSON
+- 移行期（`.kdl` を知らない旧版の app / worker と同時に動く間）の限界: 旧 worker は `<id>.json` だけを読み書きするので、新版の `save` が `.json` を消すと旧 worker は途中で run を見失う。旧版の app の R-Peek から swap を起こすと、旧 worker は `VP_CHAIN_BIN` を渡さず、`launchd_label` も `.json` からしか読まない。新版の `vp` が `.kdl` に書いた引き渡しは旧 worker に見えないので、phase の子が 0 で抜けた時点で run を Succeeded にするか、`.json` が消えて run を見失う（swap 自体は続く）。どちらも app を新版にすれば起きない
 
 ## Multi-Luau サンドボックス
 
@@ -115,7 +116,7 @@ run (run-id)"0001797306312671-1a2b3c4d" chain=check slot=check version=1 detache
   - `swap-handoff`: 4 phase（Preflight / Build & Sign / Stop & Swap / Launch & Ready）・`launchd_label`・`log_path` を書いて Running{0}。run が無ければ（CLI から打った swap）`swap-<job id>` の run を起こす。同じ label の引き渡しが済んでいれば何もしない
   - `swap-phase --index N [--worker-pid P]`: 終わった run は巻き戻さない。launchd に引き渡されていない run と無い phase は拒否する
   - `swap-finish --succeeded | --error <msg>`: `ChainStore::transition` で終状態にする。今回初めて終状態に入った時だけ、lock を放したあと `notify_to` へ `vp chain notify` を 1 回起こす。2 回目の finish は何もしない
-- ruby が使う `vp` は受付時に決めて job の JSON（`chain.bin`）に畳む（work は `VP_*` を消すため）。順は `VP_CHAIN_BIN`（worker が phase に自分の `vp` を渡す）→ `/Applications/VantagePoint.app/Contents/MacOS/vp` → repo の `target/release/vp` → `target/debug/vp` → PATH の `vp`。どれも best-effort で、失敗しても swap は止めない。`swap-*` を持たない古い `vp` に当たった時は進み具合が書けない（warn だけ）
+- ruby が使う `vp` は受付時に決めて job の JSON（`chain.bin`）に畳む（work は `VP_*` を消すため）。順は `VP_CHAIN_BIN`（worker が phase に自分の `vp` を渡す）→ `/Applications/VantagePoint.app/Contents/MacOS/vp` → repo の `target/release/vp` → `target/debug/vp` → PATH の `vp`。候補は「実行できる」だけでなく `vp chain swap-phase --help` が 0 で終わる（`swap-*` を持つ）ものを選ぶ。差し替え前の `/Applications` が `swap-*` を持たない旧版だと、それを選んだ swap は引き渡しから全部失敗して Chains に残らないため。どれも best-effort で、失敗しても swap は止めない
 - 生存確認は観測と判定を分ける。pid が生きていれば launchd は見ない。観測できないものは死んだと決めつけない。Windows の `OpenProcess` が `ERROR_ACCESS_DENIED` のときは生きている（Unix の `EPERM` と同じ）。居ない process の `ERROR_INVALID_PARAMETER` だけを死んでいるとする
 - `cancel` は `launchd_label` 付きの run を止めない（途中で止めると `/Applications` が欠けたままになりうる）
 

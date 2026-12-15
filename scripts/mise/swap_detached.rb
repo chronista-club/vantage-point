@@ -118,8 +118,20 @@ module SwapDetached
   # `vp chain swap-*` に使う vp。VP_CHAIN_BIN → 候補（相対は repo root から）→ PATH の vp。
   def chain_bin(env, root) = resolve_chain_bin(env['VP_CHAIN_BIN'], CHAIN_BIN_CANDIDATES.map { |c| File.expand_path(c, root) })
 
+  # 実行できて、かつ `swap-*` を持つ最初の候補。受付時に 1 回だけ決める（work は VP_* を消すので job に畳む）。
+  # 置いてあるだけでは選ばない — swap-* を持たない旧版（例: 差し替え前の /Applications の v0.109.0）を選ぶと、
+  # 受付の引き渡しから全部失敗して、その swap が Chains に残らない。
   def resolve_chain_bin(explicit, candidates)
-    [explicit, *candidates].find { |c| c.to_s.start_with?('/') && File.file?(c) && File.executable?(c) } || 'vp'
+    [explicit, *candidates].find do |c|
+      c.to_s.start_with?('/') && File.file?(c) && File.executable?(c) && chain_bin_supports_swap?(c)
+    end || 'vp'
+  end
+
+  # hidden の subcommand も --help には 0 で答える。無ければ clap の usage error（2）。
+  def chain_bin_supports_swap?(bin)
+    system(bin, 'chain', 'swap-phase', '--help', out: File::NULL, err: File::NULL) == true
+  rescue StandardError
+    false
   end
 
   # `vp chain <sub> --run-id <id> ...` を同期で呼ぶ。`:wrote` / `:skip` / `:error` を返し、例外は外へ出さない。

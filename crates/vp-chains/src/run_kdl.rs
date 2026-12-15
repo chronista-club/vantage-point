@@ -1,19 +1,19 @@
 //! run の状態ファイル（`runs/<run_id>.kdl`）の形 — [`ChainRun`] ⇄ 型注釈付き KDL v2（calculations だけ）。
 //!
 //! ```kdl
-//! run (run-id)"0001797306312671-1a2b3c4d" chain="check" slot="check" version=1 detached=#true {
-//!     label "Check"
+//! run (run-id)"0001797306312671-1a2b3c4d" chain=check slot=check version=1 detached=#true {
+//!     label Check
 //!     repo-root (path)"/Users/me/repos/vantage-point"
 //!     (failed)state "exit code 2" phase=(phase-index)1 exit=(exit-code)2
 //!     timestamps created=(epoch-ms)1797306312671 started=(epoch-ms)1797306312700
 //!     worker (pid)51234
-//!     launchd "club.chronista.vantage-point.swap.x"
+//!     launchd club.chronista.vantage-point.swap.x
 //!     log-path (path)"/Users/me/.local/state/vp/swap/x.log"
 //!     notify (wire-addr)"agent@vantage-point/lane"
 //!     lease until=(epoch-ms)1797308112671
-//!     phase "check" label="Check" {
-//!         cmd "mise" "run" "check"
-//!         env "RUST_LOG" "info"
+//!     phase check label=Check {
+//!         cmd mise run check
+//!         env RUST_LOG info
 //!     }
 //! }
 //! ```
@@ -22,7 +22,7 @@
 //!   `(cancelled)`）で書く。無い・知らない注釈は壊れた run として扱う
 //! - 値の型注釈（`(epoch-ms)` など）は読む時は省略してよい。付いていれば期待する名前と一致しなければ壊れている
 //! - `env` は 1 組 1 ノードの引数形式（`env "KEY" "VALUE"`）。property 名に使えない key でもそのまま往復する
-//! - 文字列の引用・エスケープはすべて club-kdl に任せる（ここでは書かない）
+//! - 文字列の引用・エスケープはすべて club-kdl に任せる（ここでは書かない）。識別子として書ける値は引用符なしになる
 //! - 任意の欄（`Option` / 空の `cmd` / 空の `env` / `detached=#false`）は書かない
 
 use std::borrow::Cow;
@@ -305,7 +305,10 @@ fn decode_phase(node: &Node<'_>) -> R<RunPhase> {
     let mut cmd = Vec::new();
     let mut env = BTreeMap::new();
     for child in node.children() {
-        check_node_ty(child)?;
+        // 知らない子は（型注釈が付いていても）読み飛ばす。run 直下と同じ扱い
+        if matches!(child.name(), "cmd" | "env") {
+            check_node_ty(child)?;
+        }
         match child.name() {
             "cmd" => {
                 for e in child.entries() {
@@ -676,5 +679,16 @@ mod tests {
             1,
         );
         assert_eq!(decode_run(&text).unwrap(), full());
+        // 型注釈付きの知らないノードも、run の直下でも phase の中でも同じく読み飛ばす
+        let text = encode_run(&full())
+            .unwrap()
+            .replacen("    label", "    (x)future-thing 1\n    label", 1)
+            .replacen("        cmd", "        (x)future-child 1\n        cmd", 1);
+        assert_eq!(decode_run(&text).unwrap(), full());
+        // 知っているノードの型注釈は検める
+        let text = encode_run(&full())
+            .unwrap()
+            .replacen("        cmd", "        (x)cmd", 1);
+        assert!(decode_run(&text).is_err());
     }
 }

@@ -540,14 +540,17 @@ class SwapChainProgressTest < Minitest::Test
 
   def test_chain_bin_resolution_order
     Dir.mktmpdir do |dir|
-      exe = ->(name) { File.join(dir, name).tap { |p| File.write(p, ''); File.chmod(0o755, p) } }
-      a = exe.call('a')
-      b = exe.call('b')
+      # swap-* を持つ vp（--help が 0）と、持たない古い vp（clap の usage error = 2）
+      exe = ->(name, code) { File.join(dir, name).tap { |p| File.write(p, "#!/bin/sh\nexit #{code}\n"); File.chmod(0o755, p) } }
+      a = exe.call('a', 0)
+      b = exe.call('b', 0)
+      old = exe.call('old', 2)
       plain = File.join(dir, 'plain').tap { |p| File.write(p, '') }
       assert_equal a, SwapDetached.resolve_chain_bin(a, [b])
       assert_equal b, SwapDetached.resolve_chain_bin(nil, [plain, File.join(dir, 'missing'), b])
       assert_equal b, SwapDetached.resolve_chain_bin('relative/vp', [b]), '相対の VP_CHAIN_BIN は使わない'
-      assert_equal 'vp', SwapDetached.resolve_chain_bin('', [plain]), '見つからなければ PATH の vp'
+      assert_equal b, SwapDetached.resolve_chain_bin(old, [old, b]), 'swap-* を持たない古い vp（/Applications の旧版など）は飛ばす'
+      assert_equal 'vp', SwapDetached.resolve_chain_bin('', [plain, old]), '見つからなければ PATH の vp'
     end
     assert_equal '/Applications/VantagePoint.app/Contents/MacOS/vp', SwapDetached::CHAIN_BIN_CANDIDATES.first
   end
