@@ -366,7 +366,7 @@ end
 def swap_phase_swap(restart_daemon)
   built = File.join("target", "dist", APP_BUNDLE)
   File.directory?(built) or VP.die("build 成果物が無い: #{built}（build の段を先に）")
-  # 予告は Chains の detached swap の中だけ（手で打った app:swap は従来どおり予告しない）。
+  # 予告は Chains の run の中（VP_CHAIN_RUN_ID がある時）だけ。手で打った app:swap は従来どおり予告しない。
   # 予告に失敗したら何も止めない
   announce_restart if restart_daemon && strict_readiness?
   gui_stopped = false

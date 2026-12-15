@@ -25,7 +25,7 @@ task は `vp chain run app:swap:detached`（`VP_REPO` があれば `--notify` �
 ## 4 段
 
 `app-swap.luau` の 4 phase はそれぞれ `mise run app:swap -- --phase <id>`。`.mise/tasks/app/swap` は引数なしなら 4 段を通しで、`--phase` なら 1 段だけ走る（macOS。Windows は通しのみ）。
-引数なしの通しは以前の `app:swap` と同じ順で、先頭に `preflight` の確認（version / commit のログ、`ditto` / `codesign` の存在）が加わった。再起動の予告は以前と同じく detached の swap の中だけで、手で打った `app:swap` は予告しない。
+引数なしの通しは以前の `app:swap` と同じ順で、先頭に `preflight` の確認（version / commit のログ、`ditto` / `codesign` の存在）が加わった。再起動の予告は以前と同じく Chains の run の中（`VP_CHAIN_RUN_ID` がある時。実際に呼ぶのは detached の swap の chain だけ）で、手で打った `app:swap` は予告しない。
 
 | id | 表示 | 中身 |
 |---|---|---|
