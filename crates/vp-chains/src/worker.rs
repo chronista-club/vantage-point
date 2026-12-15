@@ -6,8 +6,8 @@
 //!   `vp_paths::spawn_env` で補った PATH と `VP_CHAIN_RUN_ID` / `VP_CHAIN_PHASE_INDEX` / `VP_CHAIN_STATE_DIR` を渡す
 //! - [`cancel_run`] / [`clear_run`]
 //!
-//! launchd への引き渡し（`app:swap:detached`）: phase の子（`mise run app:swap:detached`）が run の JSON に
-//! `launchd_label` を書いたら、それ以降の進行は launchd 側の ruby が持つ。worker は状態に触らずに抜ける。
+//! launchd への引き渡し（`app:swap:detached`）: phase の子（`mise run app:swap:detached`）が `vp chain swap-handoff` で
+//! `launchd_label` を書いたら、それ以降の進行は launchd 側の ruby（`vp chain swap-*`）が持つ。worker は状態に触らずに抜ける。
 
 use std::fs;
 use std::io::Write;
@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use crate::liveness::{Liveness, SystemLiveness};
 use crate::run::{
-    ChainRun, ChainRunState, ChainStore, PHASE_INDEX_ENV, RUN_ID_ENV, STATE_DIR_ENV, StoreError,
-    new_run, new_run_id, now_ms,
+    CHAIN_BIN_ENV, ChainRun, ChainRunState, ChainStore, PHASE_INDEX_ENV, RUN_ID_ENV, STATE_DIR_ENV,
+    StoreError, new_run, new_run_id, now_ms,
 };
 use crate::spec::ChainSpec;
 
@@ -249,6 +249,10 @@ fn run_phase(store: &ChainStore, run: &ChainRun, index: usize, log: &mut fs::Fil
         .env(PHASE_INDEX_ENV, index.to_string())
         .env(STATE_DIR_ENV, store.root())
         .stdin(Stdio::null());
+    // phase の中の書き手（swap の ruby）が状態を書く時は、この run を書いている `vp` と同じものを使う
+    if let Some(vp) = resolve_vp_binary() {
+        cmd.env(CHAIN_BIN_ENV, vp);
+    }
     match (log.try_clone(), log.try_clone()) {
         (Ok(out), Ok(err)) => {
             cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err));
@@ -653,16 +657,33 @@ mod tests {
             tmp.path(),
             &spec("swap", "app-swap", &["true", "touch never"]),
         );
-        // phase 0 の子が ruby の代わりに引き渡しを書いたことにする
-        let path = store.run_path(&run.run_id).unwrap();
-        let script = format!(
-            "python3 - <<'EOF'\nimport json\np={path:?}\nd=json.load(open(p))\nd['launchd_label']='club.chronista.vantage-point.swap.t'\nd['state']={{'kind':'running','phase_index':1}}\njson.dump(d,open(p,'w'))\nEOF"
-        );
+        // phase 0 の子（swap の ruby の代わり）が走っている間に、引き渡しを書く（`vp chain swap-handoff` と同じ口）
+        let go = tmp.path().join("go");
+        let script = format!("while [ ! -f {go:?} ]; do sleep 0.02; done");
         let mut s = spec("swap", "app-swap", &[&script, "touch never"]);
         s.detached = true;
         let run2 = new_run(run.run_id.clone(), tmp.path(), &s, run.created_at_ms);
         store.save(&run2).unwrap();
+        let (st, id) = (store.clone(), run.run_id.clone());
+        let writer = std::thread::spawn(move || {
+            while st.load(&id).unwrap().state != (ChainRunState::Running { phase_index: 0 }) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            crate::handoff::handoff(
+                &st,
+                &crate::handoff::HandoffRequest {
+                    run_id: id.clone(),
+                    repo_root: std::path::PathBuf::from("/r"),
+                    launchd_label: "club.chronista.vantage-point.swap.t".into(),
+                    log_path: std::path::PathBuf::from("/l.log"),
+                },
+            )
+            .unwrap();
+            crate::handoff::phase(&st, &id, 1, None).unwrap();
+            std::fs::write(go, "").unwrap();
+        });
         let done = run_worker(&store, &run.run_id).unwrap();
+        writer.join().unwrap();
         assert_eq!(done.state, ChainRunState::Running { phase_index: 1 });
         assert_eq!(
             done.launchd_label.as_deref(),
