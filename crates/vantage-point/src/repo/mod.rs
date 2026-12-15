@@ -15,6 +15,7 @@ pub(crate) mod lane;
 pub(crate) mod repo_registry;
 pub(crate) mod retained;
 mod server;
+pub(crate) mod session_title_watcher;
 pub(crate) mod state;
 pub(crate) mod terminal_ops;
 pub(crate) mod terminal_pump;
