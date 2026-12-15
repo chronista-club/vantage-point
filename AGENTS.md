@@ -133,6 +133,12 @@ git config branch-step.test 'env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -
 
 lane の作成は `vp lane new <name>` を使う。branch 命名・base 解決・worktree 配置・並列作成時の一意性担保を VP が行う（`<name>` は slug。branch は `wip/<slug>` — VP 本体側の対応は別 PR、それまでは下の raw-git 手順で `wip/` を切る）。
 
+`vp lane new` と raw-git で作った worktree は **engine を持たない軽量 worktree** になる。daemon は起動時にも稼働中にも
+engine を起こさない（engine を起こすのは GUI の `+` / `vp flow handoff` / MCP など、daemon が自分で作った lane だけ）。
+軽量 worktree も lane の一覧と `vp lane cleanup` / `vp tidy` の対象になる（[design 96](docs/design/96-repo-tidy.md) §4）。
+例外: 2026-12-13 より前に旧 lane watcher が engine 付きで拾った worktree は agent の記録を持つので、
+`vp lane rm` / cleanup で記録が消えるまで、repo 起動時に記録された agent で起き直す。
+
 ### raw-git fallback（`vp` CLI が使えない agent 向け）
 
 `vp` が無い環境で lane 相当を作る場合は以下の規約に従う:
@@ -149,7 +155,7 @@ git -C .vp/lanes/<slug> submodule update --init --recursive   # vendor/agent-cha
 
 - submodule: `vendor/agent-chat` は worktree add だけでは空のまま（`cargo` が path 依存を見つけられず落ちる）。raw-git で作ったら上の `submodule update --init --recursive` を一度流す。`vp lane new` は作成時に自動で流す（失敗は warn で続行、その時は手で）
 
-- PR は `git next --memory <mem_id>` で開く（`review/<slug>` に昇格し、base = **nightly** で `gh pr create`。body 冒頭に memory ID）。手で開くなら base を明示する: `gh pr create --base nightly`（GitHub default が main のため、省略すると main に向いてしまう）
+- PR は `git next --memory <mem_id>` で開く（`review/<slug>` に昇格し、base = **nightly** で `gh pr create`。body 最下部の `---` フッターに `Memory: <mem_id>`）。手で開くなら base を明示する: `gh pr create --base nightly`（GitHub default が main のため、省略すると main に向いてしまう）
 
 ### discovery
 
@@ -183,6 +189,7 @@ spec の頭に `段: A | B | C | 調査` を書く。書き忘れは **B 扱い*
 - Ready の wire（`kind: "ready"` または `"complete"`）には、最新の `vp flow classify --format json` の
   `tier: "A" | "B" | "C"` と `tier_reasons`（出力の `reasons`）を添える。
   C は lead レビュー後に `needs_user` で mako の merge 可否を確認する
+- PR（および GitHub Issue）本文のメタデータ（`Memory` / `Tier`）は本文冒頭ではなく**最下部に `---` 区切りのフッター**として置く（例: `---\nMemory: <mem_id>\nTier: <A|B|C> (vp flow classify: <reasons>)`）
 - TDD、gate（`cargo fmt` / `mise run check` / clippy `-D warnings` / `mise run test` / `mise run claims`）、
   Ready は証拠付き（何を検証し、何を未検証で残したか、実機で見るべき手順）
 - 禁止: daemon 再起動 / `app:swap`、merge、他 lane の worktree を触る、実機の書き込み系（MIDI 設定・Serial 書き込み）
@@ -210,9 +217,8 @@ VP の lead 以外の session（他の repo の lead、VP の外で動く Claude
 
 - PR を出したら VP の lead（`agent@vantage-point`）に wire で知らせる（`vp wire send`）。段は上の表で決め、
   C は lead のレビューの後に mako が可否を決める
-- `.vp/lanes/` の下に worktree を作ると、VP の daemon がそれを lane として拾い、engine を立ち上げる
-  （上の raw-git fallback の配置）。作ったら VP の lead に wire で一言。lane にしない作業用の worktree は
-  `.vp/lanes/` の外に置く
+- 作業用の worktree は `.vp/lanes/<slug>` に置く（上の raw-git fallback の配置）。daemon はそれを lane の一覧に
+  載せるが、engine は起こさない（軽量 worktree）。作ったら VP の lead に wire で一言
 - 経緯: 2026-11-23、VP の外の session が `.vp/lanes/` に worktree を直接作り、PR #1282 を出して、作成の
   36 秒後（06:12:26 → 06:13:02 UTC。CI が走り始める前で、CI は merge の後に走って緑）に自分で merge した。中身に問題は無かったが、
   VP の lead も mako も把握していなかった
@@ -310,6 +316,7 @@ artifact の掃除は `VP_GC_DRY=1 mise run dev:gc` で対象を見てから `mi
 | `vp repos add\|remove\|rename\|enable\|disable\|reorder\|list` | 登録 repo 管理 |
 | `vp repos start\|stop` | 単一 repo の起動・停止 |
 | `vp sync` | repo 登録の同期 |
+| `vp tidy [--repo] [--apply] [--json]` | 登録 repo 横断の整理整頓（既定は読むだけ。[design 96](docs/design/96-repo-tidy.md)） |
 | `vp daemon start\|stop\|status\|restart` | daemon 管理（全 repo に影響） |
 | `vp daemon install\|uninstall` | daemon の常駐設定 |
 | `vp app start\|stop` | GUI 起動・停止 |
@@ -345,6 +352,10 @@ Luau は `vp midi scripts list|eject|check`、nanoKONTROL2 は `vp midi nanokont
 | config | `XDG_CONFIG_HOME` | `~/.config/vp/` |
 | data | `XDG_DATA_HOME` | `~/.local/share/vp/` |
 | state | `XDG_STATE_HOME` | `~/.local/state/vp/` |
+
+一時出力（スクショ・検証ログ・一時メモ）は repo の中、特に `.vp/` に置かない。VP の既定は
+`<state>/scratch/`（`vp shot` は `scratch/shots/`）で、7 日より古いものは daemon が回収する。
+`.vp/` に置いてよいのは `lanes/`・`sub-files.kdl`・`chains/`・`tasks/`（Chains のローカル定義、[design 98](docs/design/98-rrail-chains-luau-fsm.md)）だけ。
 
 設定の所有（[design 59](docs/design/59-settings-page.md)）:
 

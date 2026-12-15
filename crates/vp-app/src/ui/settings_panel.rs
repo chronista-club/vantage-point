@@ -1,15 +1,16 @@
 //! Settings sidebar panel (tabbed into 3 categories, default: `表示`):
 //! - `表示` (`SettingsTab::Display`):
 //!   1. UI 表示 (Shortcut hints ON/OFF)
-//!   2. Theme (Creo Design System 8 themes)
-//!   3. Typography (UI & Monospace system font pickers with OS default fallback)
+//!   2. Chat ユーザーアイコン (8 presets, `vp-app.toml` の `user_chat_icon`)
+//!   3. Theme (Creo Design System 8 themes)
+//!   4. Typography (UI & Monospace system font pickers with OS default fallback)
 //! - `動作` (`SettingsTab::Workspace`):
-//!   4. Default Repo Folder (`settings:pick_repo_root`)
-//!   5. Default Lane Agent & Model (`settings:save`)
-//!   6. `+` Menu & `⌘D` Shortcut Matrix (`new_pane_order`, `new_pane_hidden`, `quick_pane`)
+//!   5. Default Repo Folder (`settings:pick_repo_root`)
+//!   6. Default Lane Agent & Model (`settings:save`)
+//!   7. `+` Menu & `⌘D` Shortcut Matrix (`new_pane_order`, `new_pane_hidden`, `quick_pane`)
 //! - `システム` (`SettingsTab::System`):
-//!   7. Creo ID & Hub Auth (`auth:login`, `auth:logout`, `auth:cancel`)
-//!   8. Runtime & Maintenance (Idle Timeout, Log Level, Developer Mode, App Update, Daemon Restart)
+//!   8. サービス連携 (`auth:login`, `auth:logout`, `auth:cancel`)
+//!   9. Runtime & Maintenance (Idle Timeout, Log Level, Developer Mode, App Update, Daemon Restart)
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -30,6 +31,7 @@ use gpui::{
 use super::VpShell;
 use super::world_panel::auth_action_ipc;
 use crate::app::on_sidebar::{confirmed_daemon_seq, settings_snapshot};
+use crate::chat::user_icon::{UserChatIcon, user_chat_icon};
 use crate::pane::PaneSlot;
 
 const SELECTABLE_AGENTS: &[(&str, &str)] = &[
@@ -56,6 +58,7 @@ const ENGINE_LABELS: &[(&str, &str)] = &[
     ("grok", "Grok"),
     ("opencode", "OpenCode"),
     ("muse", "Muse"),
+    ("vpcode", "VPCode"),
     ("shell", "Shell"),
 ];
 
@@ -64,11 +67,16 @@ pub(crate) const QUICK_SHORTCUT_LABEL: &str = "⌘D";
 #[cfg(not(target_os = "macos"))]
 pub(crate) const QUICK_SHORTCUT_LABEL: &str = "Ctrl+Shift+D";
 
-pub(crate) fn engine_display_label(engine: &str) -> &str {
+/// 既知の engine id（完全一致）の表示名。未知は `None`。Engine 表示名の正本はこの表だけにする。
+pub(crate) fn known_engine_label(engine: &str) -> Option<&'static str> {
     ENGINE_LABELS
         .iter()
         .find(|(id, _)| *id == engine)
-        .map_or(engine, |(_, label)| *label)
+        .map(|(_, label)| *label)
+}
+
+pub(crate) fn engine_display_label(engine: &str) -> &str {
+    known_engine_label(engine).unwrap_or(engine)
 }
 
 fn mode_display_label(mode: &str) -> &str {
@@ -421,6 +429,7 @@ pub(crate) enum SettingsTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum SettingsSection {
     ShortcutHints,
+    UserChatIcon,
     Theme,
     Typography,
     DefaultRepoFolder,
@@ -469,6 +478,7 @@ impl SettingsTab {
         match self {
             Self::Display => &[
                 SettingsSection::ShortcutHints,
+                SettingsSection::UserChatIcon,
                 SettingsSection::Theme,
                 SettingsSection::Typography,
             ],
@@ -685,23 +695,44 @@ fn current_matrix_live(shell: &VpShell) -> Option<NewPaneMatrixState> {
     active_matrix(shell, daemon_new_pane)
 }
 
-fn auth_status_label(in_flight: Option<&str>, target: &str, state: &str) -> String {
+fn is_auth_state_connected(state: &str) -> bool {
+    matches!(state, "valid" | "credentialed")
+}
+
+fn auth_status_pill(
+    in_flight: Option<&str>,
+    target: &str,
+    state: &str,
+) -> (&'static str, CreoPillVariant) {
     if in_flight == Some(target) {
-        "ブラウザ待機中…".to_string()
-    } else if state.is_empty() {
-        "未確認".to_string()
+        ("連携手続き中…", CreoPillVariant::Info)
     } else {
-        state.to_string()
+        match state {
+            "valid" | "credentialed" => ("連携中", CreoPillVariant::Success),
+            "expired" => ("再連携が必要", CreoPillVariant::Warning),
+            "none" | "anonymous" => ("未連携", CreoPillVariant::Neutral),
+            _ => ("確認中…", CreoPillVariant::Neutral),
+        }
     }
 }
 
-fn auth_btn_label(in_flight: Option<&str>, target: &str, valid: bool) -> &'static str {
+fn auth_btn_label(in_flight: Option<&str>, target: &str, state: &str) -> &'static str {
     if in_flight == Some(target) {
         "キャンセル"
-    } else if valid {
-        "ログアウト"
     } else {
-        "ログイン"
+        match state {
+            "valid" | "credentialed" => "解除",
+            "expired" => "再連携",
+            _ => "連携する",
+        }
+    }
+}
+
+fn auth_btn_variant(in_flight: Option<&str>, target: &str, state: &str) -> CreoButtonVariant {
+    if in_flight == Some(target) || is_auth_state_connected(state) {
+        CreoButtonVariant::Secondary
+    } else {
+        CreoButtonVariant::Primary
     }
 }
 
@@ -732,6 +763,7 @@ pub(crate) fn render_settings_panel(
         .iter()
         .map(|section| match section {
             SettingsSection::ShortcutHints => render_shortcut_hints_card(shell, &theme, cx),
+            SettingsSection::UserChatIcon => render_user_chat_icon_card(shell, &theme, cx),
             SettingsSection::Theme => render_theme_card(&theme, active_theme_id),
             SettingsSection::Typography => render_typography_card(shell, &theme, cx),
             SettingsSection::DefaultRepoFolder => {
@@ -922,6 +954,88 @@ fn render_shortcut_hints_card(
         .into_any_element()
 }
 
+/// Chat ユーザーアイコン選択タイルの一辺（px）。
+const USER_CHAT_ICON_TILE_PX: f32 = 32.0;
+
+fn render_user_chat_icon_card(
+    shell: &VpShell,
+    theme: &creo_ui_gpui::CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let current = shell.ui.settings.user_chat_icon();
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let mut buttons = div().flex().flex_wrap().gap(logical_px(tokens::SPACING_XS));
+    for icon in UserChatIcon::ALL {
+        let selected = icon == current;
+        // 選択中は Chat ヘッダーのバッジと同じブランド色トーンにして、見たままを選べるようにする
+        let (bg, border, fg) = if selected {
+            (
+                to_rgba(theme.brand_primary_subtle),
+                to_rgba(theme.brand_primary),
+                readable_brand_text(theme, theme.brand_primary_subtle),
+            )
+        } else {
+            (
+                to_rgba(theme.surface_bg_subtle),
+                to_rgba(theme.surface_border),
+                to_rgba(theme.text_secondary),
+            )
+        };
+        let mut tile = div()
+            .id(SharedString::from(format!(
+                "settings-user-chat-icon-{}",
+                icon.slug()
+            )))
+            .role(Role::Button)
+            .aria_label(SharedString::from(icon.label()))
+            .aria_toggled(if selected {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+            .cursor_pointer()
+            .size(logical_px(USER_CHAT_ICON_TILE_PX))
+            .rounded(logical_px(tokens::RADIUS_S))
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                shell.set_user_chat_icon(icon, cx);
+            }))
+            .child(
+                user_chat_icon(icon)
+                    .size(CreoIconSize::Custom(logical_px(16.0)))
+                    .color(fg),
+            );
+        if !selected {
+            tile = tile.hover(move |s| s.bg(hover_bg));
+        }
+        buttons = buttons.child(tile);
+    }
+    section_card(theme, "Chat ユーザーアイコン")
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(buttons)
+                .child(
+                    div()
+                        .text_size(logical_px(10.0))
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .child(SharedString::from(format!(
+                            "Chat の自分の発言に出すアイコン（{}）",
+                            current.label()
+                        ))),
+                ),
+        )
+        .into_any_element()
+}
+
 fn render_theme_card(theme: &creo_ui_gpui::CreoTheme, active_theme_id: CreoThemeId) -> AnyElement {
     let mut theme_buttons = div().flex().flex_wrap().gap(logical_px(tokens::SPACING_XS));
     for id in CreoThemeId::ALL {
@@ -996,17 +1110,20 @@ fn render_auth_card(
         .auth_targets
         .get("hub")
         .map(String::as_str)
+        .filter(|s| !s.is_empty())
         .unwrap_or(act.hub_auth.as_str());
-    let hub_valid = hub_state == "valid";
+    let hub_valid = is_auth_state_connected(hub_state);
     let creo_state = act
         .auth_targets
         .get("creo")
         .map(String::as_str)
         .unwrap_or("");
-    let creo_valid = creo_state == "valid";
+    let creo_valid = is_auth_state_connected(creo_state);
     let hub_ipc = auth_action_ipc(in_flight, "hub", hub_valid);
     let creo_ipc = auth_action_ipc(in_flight, "creo", creo_valid);
-    section_card(theme, "Creo ID & Hub Auth")
+    let (hub_pill_label, hub_pill_variant) = auth_status_pill(in_flight, "hub", hub_state);
+    let (creo_pill_label, creo_pill_variant) = auth_status_pill(in_flight, "creo", creo_state);
+    section_card(theme, "サービス連携")
         .child(
             div()
                 .w_full()
@@ -1023,32 +1140,20 @@ fn render_auth_card(
                             div()
                                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                                 .text_color(to_rgba(theme.text_primary))
-                                .child("Hub"),
+                                .child("Chronista Hub"),
                         )
                         .child(
-                            CreoPill::new(SharedString::from(auth_status_label(
-                                in_flight, "hub", hub_state,
-                            )))
-                            .variant(if hub_valid {
-                                CreoPillVariant::Success
-                            } else if in_flight == Some("hub") {
-                                CreoPillVariant::Info
-                            } else {
-                                CreoPillVariant::Neutral
-                            })
-                            .size(CreoPillSize::S),
+                            CreoPill::new(hub_pill_label)
+                                .variant(hub_pill_variant)
+                                .size(CreoPillSize::S),
                         ),
                 )
                 .child(
                     CreoButton::new(
                         "settings-auth-hub",
-                        auth_btn_label(in_flight, "hub", hub_valid),
+                        auth_btn_label(in_flight, "hub", hub_state),
                     )
-                    .variant(if hub_valid || in_flight == Some("hub") {
-                        CreoButtonVariant::Secondary
-                    } else {
-                        CreoButtonVariant::Primary
-                    })
+                    .variant(auth_btn_variant(in_flight, "hub", hub_state))
                     .size(CreoButtonSize::S)
                     .on_click(cx.listener(move |shell, _ev, _win, cx| {
                         shell.send_sidebar_ipc(&hub_ipc);
@@ -1072,32 +1177,20 @@ fn render_auth_card(
                             div()
                                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                                 .text_color(to_rgba(theme.text_primary))
-                                .child("Creo ID"),
+                                .child("Creo Memories"),
                         )
                         .child(
-                            CreoPill::new(SharedString::from(auth_status_label(
-                                in_flight, "creo", creo_state,
-                            )))
-                            .variant(if creo_valid {
-                                CreoPillVariant::Success
-                            } else if in_flight == Some("creo") {
-                                CreoPillVariant::Info
-                            } else {
-                                CreoPillVariant::Neutral
-                            })
-                            .size(CreoPillSize::S),
+                            CreoPill::new(creo_pill_label)
+                                .variant(creo_pill_variant)
+                                .size(CreoPillSize::S),
                         ),
                 )
                 .child(
                     CreoButton::new(
                         "settings-auth-creo",
-                        auth_btn_label(in_flight, "creo", creo_valid),
+                        auth_btn_label(in_flight, "creo", creo_state),
                     )
-                    .variant(if creo_valid || in_flight == Some("creo") {
-                        CreoButtonVariant::Secondary
-                    } else {
-                        CreoButtonVariant::Primary
-                    })
+                    .variant(auth_btn_variant(in_flight, "creo", creo_state))
                     .size(CreoButtonSize::S)
                     .on_click(cx.listener(move |shell, _ev, _win, cx| {
                         shell.send_sidebar_ipc(&creo_ipc);
@@ -2872,6 +2965,7 @@ mod tests {
             SettingsTab::Display.sections(),
             &[
                 SettingsSection::ShortcutHints,
+                SettingsSection::UserChatIcon,
                 SettingsSection::Theme,
                 SettingsSection::Typography,
             ]
@@ -2901,7 +2995,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 8);
+        assert_eq!(seen.len(), 9);
     }
 
     #[test]
@@ -2928,5 +3022,91 @@ mod tests {
         let other = shortcut_hints_description(false);
         assert!(other.contains("Ctrl+K"));
         assert!(!other.contains("⌘K"));
+    }
+
+    #[test]
+    fn service_integration_pill_and_button_cover_all_states_without_raw_strings() {
+        // in_flight takes precedence over any state (even valid)
+        for state in ["", "none", "anonymous", "expired", "valid", "credentialed"] {
+            assert_eq!(
+                auth_status_pill(Some("hub"), "hub", state),
+                ("連携手続き中…", CreoPillVariant::Info)
+            );
+            assert_eq!(auth_btn_label(Some("hub"), "hub", state), "キャンセル");
+            assert_eq!(
+                auth_btn_variant(Some("hub"), "hub", state),
+                CreoButtonVariant::Secondary
+            );
+        }
+
+        // Another target in_flight must not affect this target
+        assert_eq!(
+            auth_status_pill(Some("creo"), "hub", "valid"),
+            ("連携中", CreoPillVariant::Success)
+        );
+        assert_eq!(auth_btn_label(Some("creo"), "hub", "valid"), "解除");
+
+        // Connected states ("valid" | "credentialed")
+        for state in ["valid", "credentialed"] {
+            assert!(is_auth_state_connected(state));
+            assert_eq!(
+                auth_status_pill(None, "hub", state),
+                ("連携中", CreoPillVariant::Success)
+            );
+            assert_eq!(auth_btn_label(None, "hub", state), "解除");
+            assert_eq!(
+                auth_btn_variant(None, "hub", state),
+                CreoButtonVariant::Secondary
+            );
+        }
+
+        // Expired state triggers re-link (not logout)
+        assert!(!is_auth_state_connected("expired"));
+        assert_eq!(
+            auth_status_pill(None, "creo", "expired"),
+            ("再連携が必要", CreoPillVariant::Warning)
+        );
+        assert_eq!(auth_btn_label(None, "creo", "expired"), "再連携");
+        assert_eq!(
+            auth_btn_variant(None, "creo", "expired"),
+            CreoButtonVariant::Primary
+        );
+        let expired_ipc: serde_json::Value = serde_json::from_str(&auth_action_ipc(
+            None,
+            "creo",
+            is_auth_state_connected("expired"),
+        ))
+        .unwrap();
+        assert_eq!(
+            expired_ipc,
+            serde_json::json!({"t": "auth:login", "target": "creo"})
+        );
+
+        // Unlinked states ("none" | "anonymous")
+        for state in ["none", "anonymous"] {
+            assert!(!is_auth_state_connected(state));
+            assert_eq!(
+                auth_status_pill(None, "hub", state),
+                ("未連携", CreoPillVariant::Neutral)
+            );
+            assert_eq!(auth_btn_label(None, "hub", state), "連携する");
+            assert_eq!(
+                auth_btn_variant(None, "hub", state),
+                CreoButtonVariant::Primary
+            );
+        }
+
+        // Empty or unknown state falls back cleanly without exposing raw string
+        for state in ["", "unexpected_raw_state"] {
+            assert!(!is_auth_state_connected(state));
+            let (label, variant) = auth_status_pill(None, "hub", state);
+            assert_eq!((label, variant), ("確認中…", CreoPillVariant::Neutral));
+            assert_ne!(label, state);
+            assert_eq!(auth_btn_label(None, "hub", state), "連携する");
+            assert_eq!(
+                auth_btn_variant(None, "hub", state),
+                CreoButtonVariant::Primary
+            );
+        }
     }
 }

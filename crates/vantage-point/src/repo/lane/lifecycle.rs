@@ -104,6 +104,29 @@ pub async fn build_lanes_snapshot(state: &RepoState) -> Vec<LaneInfo> {
     lanes
 }
 
+/// repo 起動時に engine を起こし直す lane と、起こさずに置いておく軽量 worktree の振り分け。
+#[derive(Debug, Default)]
+pub(crate) struct StartupSpawnPlan {
+    pub spawn: Vec<(crate::lane::commands::InactiveSubEntry, String)>,
+    pub idle: Vec<crate::lane::commands::InactiveSubEntry>,
+}
+
+// agent の記録は daemon が lane を作った時だけ付き、`vp lane rm` / cleanup で消える。
+// 記録が無い = engine を持たない軽量 worktree（`vp lane new` / 素の `git worktree add`）なので起こさない。
+pub(crate) fn startup_spawn_plan(
+    subs: Vec<crate::lane::commands::InactiveSubEntry>,
+    recorded_agent: impl Fn(&str) -> Option<String>,
+) -> StartupSpawnPlan {
+    let mut plan = StartupSpawnPlan::default();
+    for entry in subs {
+        match recorded_agent(&entry.name) {
+            Some(agent) => plan.spawn.push((entry, agent)),
+            None => plan.idle.push(entry),
+        }
+    }
+    plan
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreateLaneReq {
     pub name: String,
@@ -476,7 +499,7 @@ pub(crate) async fn create_sub_orchestrated(
     // ⚠️ 実 insert 確定後に記録する（失敗した create が既存 lane の永続 agent を上書きしないため）。
     if let Err(e) = crate::lane::agent_store::record(&repo_id, &req.name, &agent) {
         tracing::warn!(
-            "lane agent の永続に失敗（再起動後は default に fallback）: addr={addr} agent={agent}: {e}"
+            "lane agent の永続に失敗（記録が無いので repo 再起動後はこの lane の engine を起こさない）: addr={addr} agent={agent}: {e}"
         );
     }
 
@@ -769,6 +792,39 @@ mod core_tests {
         })) if lane == addr.canonical() && !message.is_empty())
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    fn sub(name: &str) -> crate::lane::commands::InactiveSubEntry {
+        crate::lane::commands::InactiveSubEntry {
+            name: name.to_string(),
+            path: format!("/repo/.vp/lanes/{name}"),
+            branch: None,
+        }
+    }
+
+    #[test]
+    fn startup_respawns_only_lanes_the_daemon_created() {
+        // agent の記録は daemon が lane を作った時（create_sub_orchestrated）だけ付く。
+        // `vp lane new` や素の `git worktree add` で作った軽量 worktree には無い。
+        let recorded = |name: &str| (name == "engine-lane").then(|| "codex".to_string());
+        let plan = startup_spawn_plan(vec![sub("engine-lane"), sub("bare-worktree")], recorded);
+
+        let spawned: Vec<(&str, &str)> = plan
+            .spawn
+            .iter()
+            .map(|(e, agent)| (e.name.as_str(), agent.as_str()))
+            .collect();
+        assert_eq!(
+            spawned,
+            vec![("engine-lane", "codex")],
+            "記録された agent で respawn する（既定 agent に化けない）"
+        );
+        let idle: Vec<&str> = plan.idle.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            idle,
+            vec!["bare-worktree"],
+            "記録の無い worktree は engine を起こさず、そのまま置いておく"
+        );
     }
 
     fn req(name: &str) -> CreateLaneReq {

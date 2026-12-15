@@ -236,6 +236,13 @@ pub(crate) async fn build_test_app_state_with(
     use super::lane::LanePool;
 
     let topic_router = Arc::new(TopicRouter::new());
+    let system_event_tx = tokio::sync::broadcast::channel::<super::lane::SystemEvent>(64).0;
+    let projection_notify: crate::repo::session_title_watcher::TitleUpdateNotifier = {
+        let tx = system_event_tx.clone();
+        Arc::new(move || {
+            let _ = tx.send(super::lane::SystemEvent::LanesProjectionChanged);
+        })
+    };
     Arc::new(RepoState {
         replay_flights: ReplayFlights::default(),
         hub: Hub::new(),
@@ -246,9 +253,11 @@ pub(crate) async fn build_test_app_state_with(
         topic_router: topic_router.clone(),
         vpdb,
         lane_pool: Arc::new(RwLock::new(
-            LanePool::new().with_conversation_progress(topic_router.conversation_progress.clone()),
+            LanePool::new()
+                .with_conversation_progress(topic_router.conversation_progress.clone())
+                .with_projection_notify(projection_notify),
         )),
-        system_event_tx: tokio::sync::broadcast::channel::<super::lane::SystemEvent>(64).0,
+        system_event_tx,
         terminal_pumps: Arc::new(RwLock::new(std::collections::HashMap::new())),
         editor_pending: Default::default(),
         wire_unread_override: std::sync::Mutex::new(Some(Arc::new(|_| {

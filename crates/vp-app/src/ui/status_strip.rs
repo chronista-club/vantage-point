@@ -2,13 +2,17 @@
 //! - Daemon connection `PresenceDot` + version + running repo ratio
 //! - Hub connection status + connected peer count
 //! - AI engine usage quota meters from `usage.rs` + manual Refresh trigger
-//! - `CreoEditorHost` (`vp-app#0`) connection dot + Editor Mode ON/OFF toggle
+//! - Inspector status（R-Peek 内蔵 Inspector × editor link × Editor Mode）+ 開閉/切替
+//! - Chains の地ステータス（走っている chain の phase と経過。Idle では何も描かない、design 98）
 //! - Live Creo Theme switcher + live-tunable `status.height` from `CreoEditorHost`
+//!
+//! 右下の Inspector / Usage / Theme は「地（Ground）」の UI — 枠も背景も持たず、
+//! hover のときだけ `surface_bg_emphasis` が浮く。文字は creo-ui のトークン（`TYPOGRAPHY_SIZE_XS`）
+//! だけを使い、高さは固定せず同じ上下余白（`GROUND_ITEM_PAD_Y_PX`）で揃える。
 
 use creo_ui_gpui::{
-    CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
-    CreoIconSize, CreoPill, CreoPillSize, CreoPillVariant, EditorMode, PresenceDot, PresenceState,
-    logical_px, readable_brand_text, to_hsla, to_rgba, tokens,
+    CreoAppThemeExt, CreoIcon, CreoIconName, CreoIconSize, CreoPill, CreoPillSize, CreoPillVariant,
+    EditorMode, PresenceDot, PresenceState, logical_px, to_hsla, to_rgba, tokens,
 };
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
@@ -18,6 +22,235 @@ use gpui::{
 use super::VpShell;
 use super::editor_host::EditorMetrics;
 use crate::usage::{short_name, summary_window};
+
+/// 右下の地 UI（Inspector / Usage / Theme）の上下余白。高さを固定すると、gpui の既定の行の高さ
+/// （文字サイズ × φ）が収まらず文字がはみ出すので、余白だけ揃えて高さは中身に任せる。
+/// どの項目も一番背の高い中身は `TYPOGRAPHY_SIZE_XS` の 1 行なので、高さとベースラインが揃う。
+const GROUND_ITEM_PAD_Y_PX: f32 = 2.0;
+/// 地 UI の左右余白（6〜8px の範囲で、hover 面が文字に詰まらない値）
+const GROUND_ITEM_PAD_X_PX: f32 = 6.0;
+/// 地 UI の文字サイズ。creo-ui のトークンを正本にする（それより小さいトークンは creo-ui に無い）
+const GROUND_TEXT_PX: f32 = tokens::TYPOGRAPHY_SIZE_XS;
+/// Theme の色見本ドットの直径
+const THEME_SWATCH_PX: f32 = 8.0;
+
+/// Inspector 表示の判定に使う入力（data）。描画からは `VpShell` の実物を詰めて渡す
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InspectorInputs {
+    /// R-Peek の Inspector タブが開いているか
+    pub(crate) inspector_open: bool,
+    /// editor link（`CreoEditorHost`）が繋がっているか
+    pub(crate) link_connected: bool,
+    pub(crate) editor_mode: EditorMode,
+    pub(crate) picking: bool,
+}
+
+/// Inspector の表示状態。上から順に優先する
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InspectorUiState {
+    /// Editor Mode On・link 済みで、要素を選んでいる最中
+    Picking,
+    /// Editor Mode On・link 済み（`open` = R-Peek の Inspector タブも開いている）
+    Active {
+        open: bool,
+    },
+    /// R-Peek の Inspector タブが開いており link 済み（VP 本体の Editor Mode は明示的に Off）
+    Open,
+    /// Inspector 開または Editor Mode On だが、link がまだ繋がっていない
+    Connecting,
+    Off,
+}
+
+/// Inspector の隣に置く操作
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InspectorAction {
+    /// R-Peek Inspector を開き Editor Mode On にする
+    Open,
+    /// Editor Mode Off にし、R-Peek Inspector を閉じる
+    Close,
+}
+
+/// `VpShell` の実物から入力を集めて表示状態を決める。描画と MIDI の toggle が同じ判定を使う
+pub(crate) fn current_inspector_ui_state(shell: &VpShell, cx: &gpui::App) -> InspectorUiState {
+    let editor = shell.editor_host.read(cx);
+    let inspector_open =
+        shell.rrail_ui.open && shell.rrail_ui.active_tab == super::rrail::RrailTab::Inspector;
+    inspector_ui_state(InspectorInputs {
+        inspector_open,
+        link_connected: editor.is_connected(),
+        editor_mode: editor.mode(),
+        picking: editor.picking(),
+    })
+}
+
+/// 入力から表示状態を決める（calculation）
+pub(crate) fn inspector_ui_state(i: InspectorInputs) -> InspectorUiState {
+    let mode_on = i.editor_mode == EditorMode::On;
+    let wanted = i.inspector_open || mode_on;
+    if mode_on && i.link_connected && i.picking {
+        InspectorUiState::Picking
+    } else if mode_on && i.link_connected {
+        InspectorUiState::Active {
+            open: i.inspector_open,
+        }
+    } else if i.inspector_open && i.link_connected {
+        InspectorUiState::Open
+    } else if wanted {
+        InspectorUiState::Connecting
+    } else {
+        InspectorUiState::Off
+    }
+}
+
+impl InspectorUiState {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Picking => "Inspector · picking",
+            Self::Active { open: true } => "Inspector · on",
+            Self::Active { open: false } => "Inspector · linked",
+            Self::Open => "Inspector · open",
+            Self::Connecting => "Inspector · connecting",
+            Self::Off => "Inspector · off",
+        }
+    }
+
+    pub(crate) const fn presence(self) -> PresenceState {
+        match self {
+            Self::Picking | Self::Active { .. } | Self::Open => PresenceState::Online,
+            Self::Connecting => PresenceState::Reconnecting,
+            Self::Off => PresenceState::Offline,
+        }
+    }
+
+    pub(crate) const fn action(self) -> InspectorAction {
+        match self {
+            Self::Off => InspectorAction::Open,
+            Self::Picking | Self::Active { .. } | Self::Open | Self::Connecting => {
+                InspectorAction::Close
+            }
+        }
+    }
+}
+
+impl InspectorAction {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Open => "開く",
+            Self::Close => "閉じる",
+        }
+    }
+}
+
+/// Inspector の操作の aria label
+pub(crate) fn inspector_aria_label(state: InspectorUiState) -> String {
+    format!("{} — {}", state.label(), state.action().label())
+}
+
+/// Chains の地ステータスの判定に使う入力（data）
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ChainStripInputs<'a> {
+    /// 全 run（新しい順）
+    pub(crate) runs: &'a [vp_chains::ChainRun],
+    /// クリックして見た失敗の run
+    pub(crate) dismissed_failed: &'a std::collections::HashSet<String>,
+    pub(crate) now_ms: u64,
+}
+
+/// Chains の地ステータスの表示状態
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChainStripUiState {
+    /// 何も描かない（静かな Ground）
+    Idle,
+    /// Running / Queued の run がある（`others` = それ以外の走っている・待っている run の数）
+    Active {
+        run_id: String,
+        text: String,
+        running: bool,
+        others: usize,
+    },
+    /// 終わって 20 秒以内の成功（`app:swap:detached` の後の新しい vp-app でもすぐ見える）
+    SettledSuccess { run_id: String, text: String },
+    /// 失敗（クリアされるかクリックされるまで）
+    SettledFailed { run_id: String, text: String },
+}
+
+impl ChainStripUiState {
+    pub(crate) fn run_id(&self) -> Option<&str> {
+        match self {
+            Self::Idle => None,
+            Self::Active { run_id, .. }
+            | Self::SettledSuccess { run_id, .. }
+            | Self::SettledFailed { run_id, .. } => Some(run_id),
+        }
+    }
+}
+
+/// 入力から表示状態を決める（calculation）。走っている run（Running を Queued より先、新しい順）→
+/// 20 秒以内の成功 → 見ていない最新の失敗 → Idle の順。
+pub(crate) fn chain_strip_state(i: ChainStripInputs<'_>) -> ChainStripUiState {
+    use vp_chains::ChainRunState;
+    use vp_chains::run::format_elapsed;
+    let active: Vec<&vp_chains::ChainRun> = i.runs.iter().filter(|r| r.state.is_active()).collect();
+    let primary = active
+        .iter()
+        .find(|r| matches!(r.state, ChainRunState::Running { .. }))
+        .or_else(|| active.first());
+    if let Some(r) = primary {
+        let others = active.len() - 1;
+        let mut text = format!(
+            "{} · {} {}",
+            r.chain_id,
+            r.progress_label(),
+            format_elapsed(r.elapsed_ms(i.now_ms))
+        );
+        if others > 0 {
+            text.push_str(&format!(" (+{others})"));
+        }
+        return ChainStripUiState::Active {
+            run_id: r.run_id.clone(),
+            text,
+            running: matches!(r.state, ChainRunState::Running { .. }),
+            others,
+        };
+    }
+    let mut settled: Vec<&vp_chains::ChainRun> = i
+        .runs
+        .iter()
+        .filter(|r| r.finished_at_ms.is_some())
+        .collect();
+    settled.sort_by_key(|r| std::cmp::Reverse(r.finished_at_ms));
+    if let Some(r) = settled.iter().find(|r| {
+        r.state == ChainRunState::Succeeded
+            && r.finished_at_ms.is_some_and(|t| {
+                i.now_ms.saturating_sub(t) < super::rrail_chains::SETTLED_SUCCESS_WINDOW_MS
+            })
+    }) {
+        return ChainStripUiState::SettledSuccess {
+            run_id: r.run_id.clone(),
+            text: format!(
+                "{} · Done ✓ {}",
+                r.chain_id,
+                format_elapsed(r.elapsed_ms(i.now_ms))
+            ),
+        };
+    }
+    if let Some(r) = settled.iter().find(|r| {
+        matches!(r.state, ChainRunState::Failed { .. }) && !i.dismissed_failed.contains(&r.run_id)
+    }) {
+        let at = match r.state {
+            ChainRunState::Failed {
+                phase_index: Some(p),
+                ..
+            } => format!(" at {}/{}", p + 1, r.phases.len()),
+            _ => String::new(),
+        };
+        return ChainStripUiState::SettledFailed {
+            run_id: r.run_id.clone(),
+            text: format!("{} · Failed{at}", r.chain_id),
+        };
+    }
+    ChainStripUiState::Idle
+}
 
 pub(crate) fn usage_pill_variant(used_pct: f32) -> CreoPillVariant {
     if used_pct >= 85.0 {
@@ -29,13 +262,6 @@ pub(crate) fn usage_pill_variant(used_pct: f32) -> CreoPillVariant {
     }
 }
 
-pub(crate) fn next_editor_mode(current: EditorMode) -> EditorMode {
-    match current {
-        EditorMode::On => EditorMode::Off,
-        EditorMode::Off => EditorMode::On,
-    }
-}
-
 pub(crate) fn render_status_strip(
     shell: &VpShell,
     metrics: EditorMetrics,
@@ -44,10 +270,7 @@ pub(crate) fn render_status_strip(
     let theme = cx.creo_theme();
     let theme_id = cx.creo_theme_id();
     let act = &shell.ui.sidebar_state.activity;
-    let editor_read = shell.editor_host.read(cx);
-    let editor_connected = editor_read.is_connected();
-    let editor_mode = editor_read.mode();
-    let editor_on = editor_mode == EditorMode::On;
+    let inspector_state = current_inspector_ui_state(shell, cx);
 
     let daemon_state = if act.node_online {
         PresenceState::Online
@@ -93,7 +316,7 @@ pub(crate) fn render_status_strip(
                 .child(PresenceDot::new("daemon-status-dot", daemon_state).diameter(8.0))
                 .child(
                     div()
-                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .text_size(logical_px(GROUND_TEXT_PX))
                         .text_color(to_rgba(theme.text_secondary))
                         .child(SharedString::from(daemon_label)),
                 ),
@@ -130,117 +353,82 @@ pub(crate) fn render_status_strip(
         left_group = left_group.child(meter_row);
     }
 
-    let editor_bg = if editor_on {
-        to_rgba(theme.brand_primary_subtle)
-    } else {
-        to_rgba(theme.surface_surface).alpha(0.0)
-    };
-    let editor_border = if editor_on {
-        to_rgba(theme.brand_primary)
-    } else {
-        to_rgba(theme.surface_border)
-    };
-    let editor_fg = if editor_on {
-        readable_brand_text(&theme, theme.brand_primary_subtle)
-    } else {
-        to_rgba(theme.text_secondary)
-    };
     let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let inspector = render_inspector_cluster(inspector_state, cx);
+    let chains = render_chain_cluster(shell, metrics, cx);
 
-    let editor_toggle = div()
-        .id("status-editor-mode-toggle")
+    let refresh_usage = div()
+        .id("status-refresh-usage")
         .role(Role::Button)
-        .aria_label(if editor_on {
-            "Disable Editor Mode (vp-app#0)"
-        } else {
-            "Enable Editor Mode (vp-app#0)"
-        })
+        .aria_label("Refresh engine usage")
         .cursor_pointer()
-        .px(logical_px(tokens::SPACING_S))
-        .py(logical_px(3.0))
-        .rounded(logical_px(tokens::RADIUS_FULL))
-        .bg(editor_bg)
-        .border_1()
-        .border_color(editor_border)
-        .hover(move |s| if editor_on { s } else { s.bg(hover_bg) })
-        .on_click(cx.listener(|shell, _ev, _win, cx| {
-            shell.toggle_editor_mode(cx);
+        .py(logical_px(GROUND_ITEM_PAD_Y_PX))
+        .px(logical_px(GROUND_ITEM_PAD_X_PX))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(cx.listener(|shell, _ev, _win, _cx| {
+            shell.request_usage_refresh();
         }))
         .flex()
         .items_center()
-        .gap(logical_px(tokens::LAYOUT_GAP_TIGHT))
+        .gap(logical_px(4.0))
         .child(
-            PresenceDot::new(
-                "status-editor-link-dot",
-                if editor_connected {
-                    PresenceState::Online
-                } else {
-                    PresenceState::Offline
-                },
-            )
-            .diameter(6.0),
-        )
-        .child(
-            CreoIcon::new(CreoIconName::Sliders)
+            CreoIcon::new(CreoIconName::Refresh)
                 .size(CreoIconSize::Xs)
-                .color(editor_fg),
+                .color(to_hsla(theme.text_secondary)),
         )
         .child(
             div()
-                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                .font_weight(if editor_on {
-                    gpui::FontWeight::SEMIBOLD
-                } else {
-                    gpui::FontWeight::NORMAL
-                })
-                .text_color(editor_fg)
-                .child(if editor_on { "Editor ON" } else { "Editor" }),
+                .text_size(logical_px(GROUND_TEXT_PX))
+                .text_color(to_rgba(theme.text_secondary))
+                .child("Usage"),
+        );
+
+    let cycle_theme = div()
+        .id("status-cycle-theme")
+        .role(Role::Button)
+        .aria_label("Cycle Creo theme")
+        .cursor_pointer()
+        .py(logical_px(GROUND_ITEM_PAD_Y_PX))
+        .px(logical_px(GROUND_ITEM_PAD_X_PX))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(|_ev, _win, cx| {
+            cx.cycle_creo_theme();
+        })
+        .flex()
+        .items_center()
+        .gap(logical_px(4.0))
+        .child(
+            div()
+                .flex_shrink_0()
+                .size(logical_px(THEME_SWATCH_PX))
+                .rounded(logical_px(tokens::RADIUS_FULL))
+                .bg(to_rgba(theme.brand_primary))
+                .border_1()
+                .border_color(to_rgba(theme.surface_border)),
+        )
+        .child(
+            div()
+                .text_size(logical_px(GROUND_TEXT_PX))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child("Theme"),
+        )
+        .child(
+            div()
+                .text_size(logical_px(GROUND_TEXT_PX))
+                .text_color(to_rgba(theme.text_secondary))
+                .child(SharedString::from(theme_id.as_str().to_string())),
         );
 
     let right_group = div()
         .flex()
         .items_center()
         .gap(logical_px(tokens::SPACING_XS))
-        .child(editor_toggle)
-        .child(
-            div()
-                .id("status-refresh-usage")
-                .role(Role::Button)
-                .aria_label("Refresh engine usage")
-                .cursor_pointer()
-                .px(logical_px(tokens::SPACING_S))
-                .py(logical_px(3.0))
-                .rounded(logical_px(tokens::RADIUS_XS))
-                .hover(move |s| s.bg(to_rgba(theme.surface_bg_emphasis)))
-                .on_click(cx.listener(|shell, _ev, _win, _cx| {
-                    shell.request_usage_refresh();
-                }))
-                .flex()
-                .items_center()
-                .gap(logical_px(4.0))
-                .child(
-                    CreoIcon::new(CreoIconName::Refresh)
-                        .size(CreoIconSize::Xs)
-                        .color(to_hsla(theme.text_secondary)),
-                )
-                .child(
-                    div()
-                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                        .text_color(to_rgba(theme.text_secondary))
-                        .child("Usage"),
-                ),
-        )
-        .child(
-            CreoButton::new(
-                "status-cycle-theme",
-                SharedString::from(format!("Theme: {}", theme_id.as_str())),
-            )
-            .variant(CreoButtonVariant::Ghost)
-            .size(CreoButtonSize::S)
-            .on_click(|_ev, _win, cx| {
-                cx.cycle_creo_theme();
-            }),
-        );
+        .children(chains)
+        .child(inspector)
+        .child(refresh_usage)
+        .child(cycle_theme);
 
     div()
         .w_full()
@@ -259,9 +447,281 @@ pub(crate) fn render_status_strip(
         .into_any_element()
 }
 
+/// Inspector の地クラスター: [dot ⚙ Inspector · state] │ [開く / 閉じる]
+/// 状態表示は押せない（読むだけ）。押せるのは右の動詞だけにして、何が起きるかを文字で示す。
+fn render_inspector_cluster(state: InspectorUiState, cx: &mut Context<VpShell>) -> AnyElement {
+    let theme = cx.creo_theme();
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let status_fg = to_rgba(theme.text_secondary);
+    let action = state.action();
+    let aria = inspector_aria_label(state);
+
+    let status = div()
+        .id("status-inspector-state")
+        .py(logical_px(GROUND_ITEM_PAD_Y_PX))
+        .pl(logical_px(GROUND_ITEM_PAD_X_PX))
+        .flex()
+        .items_center()
+        .gap(logical_px(tokens::LAYOUT_GAP_TIGHT))
+        .child(PresenceDot::new("status-inspector-dot", state.presence()).diameter(6.0))
+        .child(
+            CreoIcon::new(CreoIconName::Faders)
+                .size(CreoIconSize::Xs)
+                .color(status_fg),
+        )
+        .child(
+            div()
+                .text_size(logical_px(GROUND_TEXT_PX))
+                .text_color(status_fg)
+                .child(state.label()),
+        );
+
+    let separator = div()
+        .flex_shrink_0()
+        .w(logical_px(1.0))
+        .h(logical_px(10.0))
+        .bg(to_rgba(theme.surface_border_subtle));
+
+    let action_button = div()
+        .id("status-inspector-action")
+        .role(Role::Button)
+        .aria_label(SharedString::from(aria))
+        .cursor_pointer()
+        .py(logical_px(GROUND_ITEM_PAD_Y_PX))
+        .px(logical_px(GROUND_ITEM_PAD_X_PX))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(cx.listener(move |shell, _ev, _win, cx| match action {
+            InspectorAction::Open => shell.start_inspector(cx),
+            InspectorAction::Close => shell.stop_inspector(cx),
+        }))
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .text_size(logical_px(GROUND_TEXT_PX))
+                .text_color(to_rgba(theme.text_secondary))
+                .child(action.label()),
+        );
+
+    div()
+        .flex()
+        .items_center()
+        .gap(logical_px(4.0))
+        .child(status)
+        .child(separator)
+        .child(action_button)
+        .into_any_element()
+}
+
+/// Chains の地ボタン: [dot ●─◉─○ app:swap:detached · 2/4 Build & Sign 01:12]。Idle では何も返さない。
+/// 押すと R-Peek の Chains タブを開く（失敗はそこで見たことにして消える）。
+fn render_chain_cluster(
+    shell: &VpShell,
+    metrics: EditorMetrics,
+    cx: &mut Context<VpShell>,
+) -> Option<AnyElement> {
+    use super::rrail_chains::{
+        TrackInput, TrackPalette, paint_track, phase_nodes, settle_progress, settling_node,
+    };
+    let now = vp_chains::run::now_ms();
+    let state = chain_strip_state(ChainStripInputs {
+        runs: &shell.rrail_ui.chains.runs,
+        dismissed_failed: &shell.rrail_ui.chains.dismissed_failed,
+        now_ms: now,
+    });
+    let run = shell
+        .rrail_ui
+        .chains
+        .runs
+        .iter()
+        .find(|r| Some(r.run_id.as_str()) == state.run_id())?;
+    let theme = cx.creo_theme();
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let (presence, color, text, dismiss) = match &state {
+        ChainStripUiState::Idle => return None,
+        ChainStripUiState::Active { text, running, .. } => (
+            if *running {
+                PresenceState::Online
+            } else {
+                PresenceState::Reconnecting
+            },
+            theme.text_secondary,
+            text.clone(),
+            None,
+        ),
+        ChainStripUiState::SettledSuccess { text, .. } => (
+            PresenceState::Online,
+            theme.semantic_success,
+            text.clone(),
+            None,
+        ),
+        ChainStripUiState::SettledFailed { text, run_id } => (
+            PresenceState::Grace,
+            theme.semantic_error,
+            text.clone(),
+            Some(run_id.clone()),
+        ),
+    };
+    let tuning =
+        super::ambient_path::AmbientTuning::from_metrics(&metrics, cx.creo_reduced_motion());
+    let track = TrackInput {
+        nodes: phase_nodes(run),
+        settling: settling_node(run).map(|(i, since)| (i, settle_progress(now, since))),
+        palette: TrackPalette::from_theme(&theme),
+        tuning,
+        radius: 2.5,
+    };
+    let dots_w = (run.phases.len().max(1) as f32) * 9.0;
+    let dots = gpui::canvas(
+        |b, _, _| b,
+        move |b, _, window, _| paint_track(window, b, &track),
+    )
+    .w(logical_px(dots_w))
+    .h(logical_px(8.0));
+    Some(
+        div()
+            .id("status-chain")
+            .role(Role::Button)
+            .aria_label(SharedString::from(format!("{text} — Chains を開く")))
+            .cursor_pointer()
+            .py(logical_px(GROUND_ITEM_PAD_Y_PX))
+            .px(logical_px(GROUND_ITEM_PAD_X_PX))
+            .rounded(logical_px(tokens::RADIUS_XS))
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                shell.open_chains_from_strip(dismiss.clone(), cx);
+            }))
+            .flex()
+            .items_center()
+            .gap(logical_px(tokens::LAYOUT_GAP_TIGHT))
+            .child(PresenceDot::new("status-chain-dot", presence).diameter(6.0))
+            .child(dots)
+            .child(
+                div()
+                    .text_size(logical_px(GROUND_TEXT_PX))
+                    .text_color(to_rgba(color))
+                    .child(SharedString::from(text)),
+            )
+            .into_any_element(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn chain_run(
+        id: &str,
+        state: vp_chains::ChainRunState,
+        created: u64,
+        finished: Option<u64>,
+    ) -> vp_chains::ChainRun {
+        let spec = vp_chains::ChainSpec {
+            id: "app:swap:detached".into(),
+            label: "App Swap".into(),
+            description: None,
+            slot: "app-swap".into(),
+            detached: true,
+            phases: ["Preflight", "Build & Sign", "Stop & Swap", "Launch & Ready"]
+                .iter()
+                .map(|l| vp_chains::ChainPhaseSpec {
+                    id: l.to_lowercase().replace(' ', "-"),
+                    label: (*l).to_string(),
+                    cmd: vec!["true".into()],
+                    env: Default::default(),
+                })
+                .collect(),
+        };
+        let mut r = vp_chains::run::new_run(id.into(), std::path::Path::new("/r"), &spec, created);
+        r.state = state;
+        r.started_at_ms = Some(created);
+        r.finished_at_ms = finished;
+        r
+    }
+
+    #[test]
+    fn chain_strip_is_idle_without_runs_and_shows_running_first() {
+        use vp_chains::ChainRunState::*;
+        let none = std::collections::HashSet::new();
+        let idle = chain_strip_state(ChainStripInputs {
+            runs: &[],
+            dismissed_failed: &none,
+            now_ms: 0,
+        });
+        assert_eq!(idle, ChainStripUiState::Idle);
+
+        let runs = vec![
+            chain_run("q", Queued, 50_000, None),
+            chain_run("r", Running { phase_index: 1 }, 0, None),
+        ];
+        let st = chain_strip_state(ChainStripInputs {
+            runs: &runs,
+            dismissed_failed: &none,
+            now_ms: 72_000,
+        });
+        assert_eq!(
+            st,
+            ChainStripUiState::Active {
+                run_id: "r".into(),
+                text: "app:swap:detached · 2/4 Build & Sign 01:12 (+1)".into(),
+                running: true,
+                others: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn chain_strip_settles_success_for_20s_and_keeps_failure_until_dismissed() {
+        use vp_chains::ChainRunState::*;
+        let mut dismissed = std::collections::HashSet::new();
+        let ok = chain_run("ok", Succeeded, 0, Some(100_000));
+        let st = chain_strip_state(ChainStripInputs {
+            runs: std::slice::from_ref(&ok),
+            dismissed_failed: &dismissed,
+            now_ms: 110_000,
+        });
+        assert!(
+            matches!(st, ChainStripUiState::SettledSuccess { ref text, .. } if text.contains("Done ✓"))
+        );
+        let st = chain_strip_state(ChainStripInputs {
+            runs: std::slice::from_ref(&ok),
+            dismissed_failed: &dismissed,
+            now_ms: 120_000,
+        });
+        assert_eq!(st, ChainStripUiState::Idle, "20 秒で静かに消える");
+
+        let failed = chain_run(
+            "bad",
+            Failed {
+                phase_index: Some(2),
+                exit_code: None,
+                error: "x".into(),
+            },
+            0,
+            Some(100_000),
+        );
+        let runs = vec![failed];
+        let st = chain_strip_state(ChainStripInputs {
+            runs: &runs,
+            dismissed_failed: &dismissed,
+            now_ms: 999_999,
+        });
+        assert_eq!(
+            st,
+            ChainStripUiState::SettledFailed {
+                run_id: "bad".into(),
+                text: "app:swap:detached · Failed at 3/4".into()
+            }
+        );
+        dismissed.insert("bad".to_string());
+        let st = chain_strip_state(ChainStripInputs {
+            runs: &runs,
+            dismissed_failed: &dismissed,
+            now_ms: 999_999,
+        });
+        assert_eq!(st, ChainStripUiState::Idle);
+    }
 
     #[test]
     fn usage_pill_variant_thresholds_match_policy() {
@@ -273,9 +733,131 @@ mod tests {
         assert_eq!(usage_pill_variant(100.0), CreoPillVariant::Error);
     }
 
+    fn inputs(
+        inspector_open: bool,
+        link_connected: bool,
+        editor_mode: EditorMode,
+        picking: bool,
+    ) -> InspectorInputs {
+        InspectorInputs {
+            inspector_open,
+            link_connected,
+            editor_mode,
+            picking,
+        }
+    }
+
     #[test]
-    fn next_editor_mode_toggles_between_on_and_off() {
-        assert_eq!(next_editor_mode(EditorMode::Off), EditorMode::On);
-        assert_eq!(next_editor_mode(EditorMode::On), EditorMode::Off);
+    fn inspector_state_picking_needs_mode_on_link_and_picking() {
+        let on = EditorMode::On;
+        assert_eq!(
+            inspector_ui_state(inputs(true, true, on, true)),
+            InspectorUiState::Picking
+        );
+        assert_eq!(
+            inspector_ui_state(inputs(false, true, on, true)),
+            InspectorUiState::Picking
+        );
+        // mode Off の picking は Picking にしない（R-Peek が開いていれば Open）
+        assert_eq!(
+            inspector_ui_state(inputs(true, true, EditorMode::Off, true)),
+            InspectorUiState::Open
+        );
+        // link が無い picking は Connecting
+        assert_eq!(
+            inspector_ui_state(inputs(true, false, on, true)),
+            InspectorUiState::Connecting
+        );
+        assert_eq!(InspectorUiState::Picking.label(), "Inspector · picking");
+        assert_eq!(InspectorUiState::Picking.presence(), PresenceState::Online);
+        assert_eq!(InspectorUiState::Picking.action(), InspectorAction::Close);
+    }
+
+    #[test]
+    fn inspector_state_distinguishes_active_open_and_linked() {
+        assert_eq!(
+            inspector_ui_state(inputs(true, true, EditorMode::On, false)),
+            InspectorUiState::Active { open: true }
+        );
+        assert_eq!(
+            inspector_ui_state(inputs(false, true, EditorMode::On, false)),
+            InspectorUiState::Active { open: false }
+        );
+        assert_eq!(
+            inspector_ui_state(inputs(true, true, EditorMode::Off, false)),
+            InspectorUiState::Open
+        );
+        assert_eq!(
+            InspectorUiState::Active { open: true }.label(),
+            "Inspector · on"
+        );
+        assert_eq!(
+            InspectorUiState::Active { open: false }.label(),
+            "Inspector · linked"
+        );
+        assert_eq!(InspectorUiState::Open.label(), "Inspector · open");
+        assert_eq!(
+            InspectorUiState::Active { open: true }.presence(),
+            PresenceState::Online
+        );
+        assert_eq!(InspectorUiState::Open.presence(), PresenceState::Online);
+        assert_eq!(
+            InspectorUiState::Active { open: true }.action(),
+            InspectorAction::Close
+        );
+        assert_eq!(InspectorUiState::Open.action(), InspectorAction::Close);
+    }
+
+    #[test]
+    fn inspector_state_connecting_when_wanted_but_not_linked() {
+        assert_eq!(
+            inspector_ui_state(inputs(true, false, EditorMode::Off, false)),
+            InspectorUiState::Connecting
+        );
+        assert_eq!(
+            inspector_ui_state(inputs(false, false, EditorMode::On, false)),
+            InspectorUiState::Connecting
+        );
+        assert_eq!(
+            InspectorUiState::Connecting.label(),
+            "Inspector · connecting"
+        );
+        assert_eq!(
+            InspectorUiState::Connecting.presence(),
+            PresenceState::Reconnecting
+        );
+        assert_eq!(
+            InspectorUiState::Connecting.action(),
+            InspectorAction::Close
+        );
+    }
+
+    #[test]
+    fn inspector_state_off_ignores_link_without_inspector_or_mode() {
+        for linked in [false, true] {
+            for picking in [false, true] {
+                assert_eq!(
+                    inspector_ui_state(inputs(false, linked, EditorMode::Off, picking)),
+                    InspectorUiState::Off
+                );
+            }
+        }
+        assert_eq!(InspectorUiState::Off.label(), "Inspector · off");
+        assert_eq!(InspectorUiState::Off.presence(), PresenceState::Offline);
+        assert_eq!(InspectorUiState::Off.action(), InspectorAction::Open);
+    }
+
+    #[test]
+    fn inspector_action_labels_and_aria() {
+        assert_eq!(InspectorAction::Open.label(), "開く");
+        assert_eq!(InspectorAction::Close.label(), "閉じる");
+        assert_eq!(
+            inspector_aria_label(InspectorUiState::Off),
+            "Inspector · off — 開く"
+        );
+        assert_eq!(
+            inspector_aria_label(InspectorUiState::Active { open: true }),
+            "Inspector · on — 閉じる"
+        );
     }
 }

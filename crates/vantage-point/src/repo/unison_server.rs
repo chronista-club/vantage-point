@@ -102,6 +102,7 @@ pub(crate) async fn dispatch_repo_method(
             conversation_ops::handle_conversation_session_remove(state, payload).await
         }
         "session_set_mode" => conversation_ops::handle_session_set_mode(state, payload).await,
+        "session_set_title" => conversation_ops::handle_session_set_title(state, payload).await,
         "conversation_set_settings" => {
             conversation_ops::handle_conversation_set_settings(state, payload).await
         }

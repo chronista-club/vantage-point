@@ -1,7 +1,7 @@
 //! vp-app の session UI state の永続化（instance ごとに `session.json` / `session.<N>.json`）。
 //! 共有 1 file だと複数 process が互いの値を上書きするので、instance ごとに file を分ける。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use std::path::PathBuf;
 
@@ -44,6 +44,8 @@ pub const SIDEBAR_MIN_WIDTH: f64 = 180.0;
 pub const SIDEBAR_MAX_WIDTH: f64 = 640.0;
 pub const RIGHT_SIDEBAR_MIN_PCT: f64 = 15.0;
 pub const RIGHT_SIDEBAR_MAX_PCT: f64 = 60.0;
+pub const RRAIL_DRAWER_MIN_WIDTH: f64 = 320.0;
+pub const RRAIL_DRAWER_MAX_WIDTH: f64 = 560.0;
 
 /// ⚠️ slim の幅（rail 列 48px）は [`ShellLayout::sidebar_width`] に含めない。含めると slim で終了 → full に戻した時に
 /// peek が下限に潰れる。
@@ -67,6 +69,8 @@ pub struct ShellLayout {
     pub right_sidebar_open: bool,
     #[serde(default)]
     pub right_sidebar_pct: Option<f64>,
+    #[serde(default)]
+    pub rrail_drawer_width: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -77,6 +81,8 @@ struct ShellLayoutOnDisk {
     sidebar_form: SidebarForm,
     right_sidebar_open: bool,
     right_sidebar_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rrail_drawer_width: Option<f64>,
 }
 
 const LEGACY_RIGHT_SIDEBAR_WIDTH: f64 = 420.0;
@@ -89,6 +95,7 @@ impl From<ShellLayout> for ShellLayoutOnDisk {
             sidebar_form: l.sidebar_form,
             right_sidebar_open: l.right_sidebar_open,
             right_sidebar_pct: l.right_sidebar_pct,
+            rrail_drawer_width: l.rrail_drawer_width,
         }
     }
 }
@@ -100,6 +107,9 @@ impl ShellLayout {
             && self
                 .right_sidebar_pct
                 .is_none_or(|p| (RIGHT_SIDEBAR_MIN_PCT..=RIGHT_SIDEBAR_MAX_PCT).contains(&p))
+            && self.rrail_drawer_width.is_none_or(|w| {
+                w.is_finite() && (RRAIL_DRAWER_MIN_WIDTH..=RRAIL_DRAWER_MAX_WIDTH).contains(&w)
+            })
     }
 
     pub fn clamped(mut self) -> Self {
@@ -114,6 +124,10 @@ impl ShellLayout {
             .right_sidebar_pct
             .filter(|p| p.is_finite())
             .map(|p| p.clamp(RIGHT_SIDEBAR_MIN_PCT, RIGHT_SIDEBAR_MAX_PCT));
+        self.rrail_drawer_width = self
+            .rrail_drawer_width
+            .filter(|w| w.is_finite())
+            .map(|w| w.clamp(RRAIL_DRAWER_MIN_WIDTH, RRAIL_DRAWER_MAX_WIDTH));
         self
     }
 }
@@ -151,6 +165,24 @@ impl WindowGeometry {
     }
 }
 
+/// 1 Repo ぶんの熱量（data）。`heat_score` は `last_heat_ms` 時点の値で、読むときに
+/// 半減期 4 時間で減衰させる（[`crate::ui::lanes_layers::decayed_heat`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct RepoWarmthEntry {
+    #[serde(default)]
+    pub heat_score: f64,
+    #[serde(default)]
+    pub last_heat_ms: u64,
+}
+
+impl RepoWarmthEntry {
+    /// `now_ms` 時点の熱量。
+    #[must_use]
+    pub fn warmth_at(&self, now_ms: u64) -> f64 {
+        crate::ui::lanes_layers::decayed_heat(self.heat_score, self.last_heat_ms, now_ms)
+    }
+}
+
 /// ⚠️ 撤去した旧 field を持つ file も読めるよう `deny_unknown_fields` は付けない（読めないと file ごと `.corrupt-*` に退避される）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionState {
@@ -166,6 +198,14 @@ pub struct SessionState {
     pub shell_layout: Option<ShellLayout>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub pane_stow: HashMap<String, serde_json::Value>,
+    /// lane（address key）ごとの Workspace の並列ペイン配置。pane id は `s<session key>`。
+    /// 旧版は知らない key を無視して読む（`deny_unknown_fields` を付けないので互換）。
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub lane_pane_layouts: HashMap<String, creo_ui_gpui::PaneLayout>,
+    /// repo path ごとの熱量（Lanes の `PROCESSINGS` で、ピン無しの稼働 Repo を並べる元）。
+    /// 旧版は知らない key を無視して読むので互換。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub repo_warmth: BTreeMap<String, RepoWarmthEntry>,
     #[serde(default = "default_open")]
     pub open: bool,
 
@@ -182,6 +222,8 @@ impl Default for SessionState {
             window_geometry: None,
             shell_layout: None,
             pane_stow: HashMap::new(),
+            lane_pane_layouts: HashMap::new(),
+            repo_warmth: BTreeMap::new(),
             open: true,
             instance_index: 0,
         }
@@ -189,6 +231,32 @@ impl Default for SessionState {
 }
 
 impl SessionState {
+    /// Repo に熱を加える。窓でまとめる種類で、前回から [`WARMTH_COALESCE_MS`] 以内なら何もしない。
+    /// 変わったら `true`（呼び手が保存する）。
+    ///
+    /// [`WARMTH_COALESCE_MS`]: crate::ui::lanes_layers::WARMTH_COALESCE_MS
+    pub fn note_repo_heat(
+        &mut self,
+        repo_path: &str,
+        kind: crate::ui::lanes_layers::HeatKind,
+        now_ms: u64,
+    ) -> bool {
+        if repo_path.is_empty() {
+            return false;
+        }
+        let entry = self.repo_warmth.entry(repo_path.to_string()).or_default();
+        if kind.coalesces()
+            && entry.last_heat_ms > 0
+            && now_ms.saturating_sub(entry.last_heat_ms)
+                < crate::ui::lanes_layers::WARMTH_COALESCE_MS
+        {
+            return false;
+        }
+        entry.heat_score = entry.warmth_at(now_ms) + kind.weight();
+        entry.last_heat_ms = now_ms;
+        true
+    }
+
     pub fn path(instance_index: usize) -> Option<PathBuf> {
         Some(vp_paths::vp_state_dir().join(session_file_name(instance_index)))
     }
@@ -412,6 +480,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn note_repo_heat_adds_weight_decays_and_coalesces_console_input() {
+        use crate::ui::lanes_layers::{HeatKind, WARMTH_COALESCE_MS, WARMTH_HALF_LIFE_MS};
+        let mut s = SessionState::default();
+        assert!(!s.note_repo_heat("", HeatKind::Resume, 1));
+        assert!(s.note_repo_heat("/a", HeatKind::ChatSubmit, 1_000));
+        assert!((s.repo_warmth["/a"].warmth_at(1_000) - 1.0).abs() < 1e-9);
+        // 半減期後に再加熱: 0.5 + 1.0
+        let later = 1_000 + WARMTH_HALF_LIFE_MS;
+        assert!(s.note_repo_heat("/a", HeatKind::Resume, later));
+        assert!((s.repo_warmth["/a"].warmth_at(later) - 1.5).abs() < 1e-9);
+        // コンソール入力は窓の中ではまとめる
+        assert!(!s.note_repo_heat("/a", HeatKind::ConsoleInput, later + 10));
+        assert!(s.note_repo_heat("/a", HeatKind::ConsoleInput, later + WARMTH_COALESCE_MS));
+    }
+
+    #[test]
+    fn repo_warmth_round_trips_and_old_files_without_it_still_load() {
+        let mut s = SessionState::default();
+        s.note_repo_heat("/a", crate::ui::lanes_layers::HeatKind::Resume, 42);
+        let json = serde_json::to_string(&s).expect("ser");
+        let parsed: SessionState = serde_json::from_str(&json).expect("de");
+        assert_eq!(parsed.repo_warmth, s.repo_warmth);
+        let old: SessionState = serde_json::from_str(r#"{"open":true}"#).expect("old");
+        assert!(old.repo_warmth.is_empty());
+        // 空なら書き出さない
+        assert!(
+            !serde_json::to_string(&SessionState::default())
+                .expect("ser")
+                .contains("repo_warmth")
+        );
+    }
+
+    #[test]
     fn default_is_empty_and_open() {
         let s = SessionState::default();
         assert!(s.repos.is_empty());
@@ -521,6 +622,7 @@ mod tests {
             sidebar_form: SidebarForm::Full,
             right_sidebar_open: true,
             right_sidebar_pct: Some(30.0),
+            rrail_drawer_width: Some(440.0),
         });
         let v = serde_json::to_value(&s).unwrap();
         let px = v["shell_layout"]["right_sidebar_width"]
@@ -532,6 +634,7 @@ mod tests {
         );
         let back: SessionState = serde_json::from_value(v).unwrap();
         assert_eq!(back.shell_layout().unwrap().right_sidebar_pct, Some(30.0));
+        assert_eq!(back.shell_layout().unwrap().rrail_drawer_width, Some(440.0));
     }
 
     #[test]
@@ -558,9 +661,11 @@ mod tests {
             sidebar_form: SidebarForm::Slim,
             right_sidebar_open: true,
             right_sidebar_pct: Some(99.0),
+            rrail_drawer_width: Some(999.0),
         });
         let l = s.shell_layout().expect("clamp 後は valid");
         assert_eq!(l.right_sidebar_pct, Some(RIGHT_SIDEBAR_MAX_PCT));
+        assert_eq!(l.rrail_drawer_width, Some(RRAIL_DRAWER_MAX_WIDTH));
         assert_eq!(l.sidebar_width, SIDEBAR_MIN_WIDTH);
         assert_eq!(l.sidebar_form, SidebarForm::Slim);
         assert!(l.right_sidebar_open);
@@ -574,12 +679,14 @@ mod tests {
             sidebar_form: SidebarForm::Full,
             right_sidebar_open: false,
             right_sidebar_pct: Some(f64::NAN),
+            rrail_drawer_width: Some(f64::NAN),
         });
         let l = s.shell_layout().expect("NaN でも既定へ倒して valid に");
         assert_eq!(
             l.right_sidebar_pct, None,
             "壊れた比率は未 drag（既定 25%）に戻す"
         );
+        assert_eq!(l.rrail_drawer_width, None);
     }
 
     #[test]
@@ -590,6 +697,7 @@ mod tests {
             sidebar_form: SidebarForm::Slim,
             right_sidebar_open: false,
             right_sidebar_pct: None,
+            rrail_drawer_width: None,
         });
         let l = s.shell_layout().expect("valid");
         assert_eq!(l.sidebar_width, 320.0, "slim 中でも full の幅を覚えている");
@@ -603,6 +711,7 @@ mod tests {
                 sidebar_form: SidebarForm::Full,
                 right_sidebar_open: false,
                 right_sidebar_pct: None,
+                rrail_drawer_width: None,
             }),
             ..SessionState::default()
         };
@@ -773,5 +882,53 @@ mod pane_stow_tests {
         assert_eq!(saved["pane_stow"], value["pane_stow"]);
         let old: SessionState = serde_json::from_str("{}").unwrap();
         assert!(serde_json::to_value(old).unwrap()["pane_stow"].is_null());
+    }
+}
+
+#[cfg(test)]
+mod lane_pane_layout_tests {
+    use super::*;
+    use creo_ui_gpui::PaneLayout;
+
+    #[test]
+    fn lane_pane_layouts_round_trip_per_lane() {
+        let mut state = SessionState::default();
+        let mut split = PaneLayout::from_notation_equal("s1 | s2/s3").unwrap();
+        split.attention.insert("s3".into(), 0.0);
+        state
+            .lane_pane_layouts
+            .insert("vp/lane/gpui".into(), split.clone());
+        state
+            .lane_pane_layouts
+            .insert("vp/lane/lead".into(), PaneLayout::from_single("s1"));
+
+        let json = serde_json::to_string(&state).unwrap();
+        let back: SessionState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.lane_pane_layouts.len(), 2);
+        assert_eq!(back.lane_pane_layouts["vp/lane/gpui"], split);
+        assert_eq!(
+            back.lane_pane_layouts["vp/lane/lead"],
+            PaneLayout::from_single("s1")
+        );
+    }
+
+    #[test]
+    fn lane_pane_layouts_absent_on_old_file_and_omitted_when_empty() {
+        let old: SessionState = serde_json::from_str(r#"{"active_lane_address":"a"}"#).unwrap();
+        assert!(old.lane_pane_layouts.is_empty());
+        let saved = serde_json::to_value(&old).unwrap();
+        assert!(saved.get("lane_pane_layouts").is_none());
+    }
+
+    #[test]
+    fn session_state_ignores_keys_it_does_not_know() {
+        // 旧版がこの key を知らずに読むのと同じ性質を、実物の SessionState で確かめる:
+        // 知らない key（ここでは将来の key）があっても file ごと捨てない（deny_unknown_fields を付けていない）
+        let json = r#"{"lane_pane_layouts":{"vp/lane/gpui":{"structure":{"columns":[{"panes":["s1"]}]},"attention":{"s1":1.0}}},"future_key":{"x":1}}"#;
+        let state: SessionState = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            state.lane_pane_layouts["vp/lane/gpui"],
+            PaneLayout::from_single("s1")
+        );
     }
 }

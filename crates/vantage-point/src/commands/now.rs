@@ -4,7 +4,7 @@ use crate::commands::lane_ctl::repo_path_for_lane;
 use crate::commands::process_client::daemon_repo_request_blocking;
 use crate::config::Config;
 
-fn lane_addr_from_env() -> Option<String> {
+pub(crate) fn lane_addr_from_env() -> Option<String> {
     let repo = std::env::var("VP_REPO").ok().filter(|s| !s.is_empty())?;
     let label = std::env::var("VP_LANE").ok().filter(|s| !s.is_empty())?;
     Some(crate::repo::lane::LaneAddress::new(repo, label).canonical())

@@ -11,29 +11,42 @@ use std::path::PathBuf;
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
     CreoIconSize, CreoInput, CreoListGap, CreoPill, CreoPillSize, CreoPillVariant, CreoScrollList,
-    CreoSurface, SurfaceElevation, SurfacePadding, logical_px,
-    primitives::textarea::Paste as TextareaPaste, to_hsla, to_rgba, tokens,
+    CreoTextarea, CreoTheme, SurfacePadding, logical_px,
+    primitives::textarea::{
+        Down as TextareaDown, EnterAction as TextareaEnterAction, Paste as TextareaPaste,
+        Up as TextareaUp,
+    },
+    to_hsla, to_rgba, tokens,
 };
 use gpui::{
-    AnyElement, AppContext, ClipboardEntry, ClipboardItem, Context, Entity, EntityInputHandler,
-    Focusable, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent, Keystroke,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    AnyElement, App, AppContext, ClipboardEntry, ClipboardItem, Context, Entity,
+    EntityInputHandler, Focusable, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent,
+    Keystroke, MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    Window, div,
 };
 
-use super::markdown::{SelectableTextCache, render_markdown};
+use super::guided_button::{GuidedButton, GuidedVariant};
+use super::markdown::SelectableTextCache;
 use super::model::{
-    ActivitySegment, AttachedImage, ChatItem, ChatState, CodexInteraction, CodexQueueView,
-    ComposerDispatch, ComposerMode, ConversationStatusKind, MAX_ATTACHED_IMAGES,
-    MAX_TOOL_DISPLAY_CHARS, OTHER_LABEL, PendingFollowup, PermissionPrompt, PromptDecision,
-    QuestionSpec, SubmitIntent, build_codex_queue_add_payload, build_codex_queue_refresh_payload,
-    build_codex_queue_reorder_payload, build_codex_queue_steer_payload,
-    build_codex_queue_update_payload, clamp_display_text, decide_composer_dispatch,
-    evaluate_mcp_elicitation, format_bytes, format_one_liner, head_line, media_type_for_path,
-    read_attached_image, read_attached_image_from_bytes, resolve_answer, resolve_composer_mode,
-    segment_timeline, summarize_activity_group_with_max, tool_one_liner_with_max,
+    ActivitySegment, ActivitySummary, AttachedImage, ChatItem, ChatState, CodexInteraction,
+    CodexQueueView, ComposerDispatch, ComposerMode, ConversationStatusKind, MAX_ATTACHED_IMAGES,
+    MAX_TOOL_DISPLAY_CHARS, OTHER_LABEL, PendingFollowup, PermissionPrompt, PillId,
+    PillSettleTracker, PromptDecision, QuestionSpec, SubmitIntent, build_codex_queue_add_payload,
+    build_codex_queue_refresh_payload, build_codex_queue_reorder_payload,
+    build_codex_queue_steer_payload, build_codex_queue_update_payload, clamp_display_text,
+    decide_composer_dispatch, evaluate_mcp_elicitation, format_bytes, format_one_liner, head_line,
+    media_type_for_path, read_attached_image, read_attached_image_from_bytes, resolve_answer,
+    resolve_composer_mode, segment_timeline, summarize_activity_group_with_max,
+    tool_one_liner_with_max,
+};
+use super::slash::{
+    MAX_VISIBLE_SLASH_ITEMS, SlashCommandCandidate, SlashFallbackCache, SlashPaneState,
+    apply_completion, filter_slash_commands, move_selection, needs_fallback_scan,
+    parse_rename_command, resolve_composer_slash_candidates, slash_query, visible_len,
 };
 use crate::daemon_wire::LaneSessionEntryWire;
 use crate::ui::VpShell;
+use crate::ui::buffer::{BufferRenderContext, ContentBuffer, MarkdownBuffer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VoiceUiPhase {
@@ -48,6 +61,17 @@ pub enum VoiceUiPhase {
 pub const CHAT_AUTOSCROLL_THRESHOLD_PX: f32 = 48.0;
 
 const CHAT_SCROLL_EPSILON_PX: f32 = 0.5;
+
+/// Chat 面の左右インセット（フラット・ストリーム）。タイムラインの各要素・Status Header・Notices・
+/// Plan・Dock・Engine Strip・Composer のテキスト開始位置をこの 1 本の縦ラインに揃える。
+/// `tokens::SPACING_M` は 18px なので使えず、実値 12px を持つ（`SPACING_S` は 8px）。
+pub(super) const CHAT_CONTENT_PAD_X_PX: f32 = 12.0;
+/// 左端アクセント線（User 帯・HITL の図・作業の縦ガイド）の太さ。
+const CHAT_ACCENT_W_PX: f32 = 2.0;
+/// タイムライン上端の余白。外側ガターを撤去したので 0（各要素が自分の縦 padding を持つ）。
+const CHAT_TIMELINE_PAD_TOP_PX: f32 = 0.0;
+/// タイムライン最下端の余白。Composer 上縁の区切り線との隙間だけ残す。
+const CHAT_TIMELINE_PAD_BOTTOM_PX: f32 = 6.0;
 
 /// Sanitize and clamp GPUI `ScrollHandle` vertical metrics to valid prepaint bounds:
 /// - `max_offset_y`: clamped to `>= 0.0` (non-finite -> `0.0`)
@@ -338,18 +362,6 @@ pub(crate) fn extract_clipboard_paste(
     }
 }
 
-/// Returns `true` if a flushed pending follow-up belongs to the currently active `(lane, session)`.
-#[must_use]
-fn should_scroll_after_followup_flush(
-    active: Option<&(String, u32)>,
-    flushed_lane: &str,
-    flushed_session: u32,
-) -> bool {
-    active.is_some_and(|(active_lane, active_session)| {
-        active_lane == flushed_lane && *active_session == flushed_session
-    })
-}
-
 /// Per-frame scroll action computed by [`ChatAutoScrollState::sync_frame`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChatScrollDecision {
@@ -548,15 +560,67 @@ impl ChatAutoScrollState {
     }
 }
 
+/// Chat ペインを識別する `(lane address key, session key)`。
+pub(crate) type ChatPaneKey = (String, u32);
+
+/// Chat ペインごとの自動スクロール状態。並列表示で 2 つの Chat を同時に描いても、
+/// 片方のスクロール位置・最下部追従がもう片方に漏れないよう `(lane, session)` で分ける。
+#[derive(Debug, Default)]
+pub struct ChatPaneScrolls {
+    states: HashMap<ChatPaneKey, ChatAutoScrollState>,
+}
+
+impl ChatPaneScrolls {
+    pub fn state_mut(&mut self, lane: &str, session_key: u32) -> &mut ChatAutoScrollState {
+        self.states
+            .entry((lane.to_string(), session_key))
+            .or_default()
+    }
+
+    #[must_use]
+    pub fn get(&self, lane: &str, session_key: u32) -> Option<&ChatAutoScrollState> {
+        self.states.get(&(lane.to_string(), session_key))
+    }
+
+    /// そのペインだけ、次のフレームで最下部へ戻す。
+    pub fn request_scroll_to_bottom(&mut self, lane: &str, session_key: u32) {
+        self.state_mut(lane, session_key).request_scroll_to_bottom();
+    }
+
+    /// このフレームで表示中（Board 最大化で一時的に隠れているものを含む）の Chat ペイン以外は
+    /// target を外し、次に表示されたとき最下部から始める。
+    pub fn sync_inactive(&mut self, keep: &[ChatPaneKey]) {
+        for (key, state) in &mut self.states {
+            if !keep.contains(key) {
+                state.sync_inactive_target(None);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.states.is_empty()
+    }
+
+    /// `lane` の消えた session の状態を捨てる。
+    pub fn retain_sessions(&mut self, lane: &str, live_keys: &[u32]) {
+        self.states
+            .retain(|(l, s), _| l != lane || live_keys.contains(s));
+    }
+}
+
 /// UI-only transient state owned by `VpShell` for the Agent Chat view.
 pub struct ChatUiState {
     pub text_cache: SelectableTextCache,
-    pub scroll: ChatAutoScrollState,
+    pub scrolls: ChatPaneScrolls,
     pub copied_code_key: Option<String>,
-    pub expanded_thinking: HashSet<u64>,
-    pub expanded_tools: HashSet<u64>,
-    pub expanded_activity_groups: HashSet<u64>,
-    pub plan_expanded: bool,
+    /// 展開状態は `(lane, session, item id)`。item id は session ごとに 1 から振られるので、
+    /// id だけで持つと並列表示の別ペインに展開状態が漏れる。
+    pub expanded_thinking: HashSet<(String, u32, u64)>,
+    pub expanded_tools: HashSet<(String, u32, u64)>,
+    pub expanded_activity_groups: HashSet<(String, u32, u64)>,
+    /// Plan を畳んでいる Chat ペイン（既定は開いている）。ペインごとに持ち、並列表示で連動させない。
+    pub plan_collapsed: HashSet<ChatPaneKey>,
     /// Engine Control Strip で選択肢を開いているチップ（`(lane, session, chip_id)`）。
     pub engine_strip_open: Option<(String, u32, String)>,
     pub prompt_selections: HashMap<String, HashMap<String, Vec<String>>>,
@@ -576,18 +640,27 @@ pub struct ChatUiState {
     pub voice_error: Option<String>,
     pub new_pane_menu_open: bool,
     pub pending_codex_full_access: Option<(String, u32, String)>,
+    /// Slash Commands 補完の選択行と Esc 閉鎖（ペインごと。並列表示で連動させない）。
+    pub slash_panes: HashMap<ChatPaneKey, SlashPaneState>,
+    /// live の候補が無い engine 向けの Skills スキャン結果（ペインごと）。
+    pub slash_fallback: HashMap<ChatPaneKey, SlashFallbackCache>,
+    /// 入力欄に直近で掛けた最大行数（ペインごと）。window の高さが変わった時だけ掛け直す。
+    /// 入力欄 entity が作り直されたら掛け直すため、entity id も一緒に持つ。
+    pub composer_max_rows: HashMap<ChatPaneKey, (gpui::EntityId, usize)>,
+    /// Chat ピルの Figure → Ground の Settle（稼働中として見たピルだけを覚える）。
+    pub pill_settle: PillSettleTracker,
 }
 
 impl Default for ChatUiState {
     fn default() -> Self {
         Self {
             text_cache: SelectableTextCache::default(),
-            scroll: ChatAutoScrollState::default(),
+            scrolls: ChatPaneScrolls::default(),
             copied_code_key: None,
             expanded_thinking: HashSet::new(),
             expanded_tools: HashSet::new(),
             expanded_activity_groups: HashSet::new(),
-            plan_expanded: true,
+            plan_collapsed: HashSet::new(),
             engine_strip_open: None,
             prompt_selections: HashMap::new(),
             prompt_other_inputs: HashMap::new(),
@@ -601,6 +674,10 @@ impl Default for ChatUiState {
             voice_error: None,
             new_pane_menu_open: false,
             pending_codex_full_access: None,
+            slash_panes: HashMap::new(),
+            slash_fallback: HashMap::new(),
+            composer_max_rows: HashMap::new(),
+            pill_settle: PillSettleTracker::default(),
         }
     }
 }
@@ -647,7 +724,7 @@ impl ChatUiState {
             let val = input.read(cx).text().to_string();
             if val != last_seen {
                 last_seen = val.clone();
-                shell.set_active_codex_draft(&req, &fid, val, cx);
+                shell.set_codex_draft(&req, &fid, val, cx);
             }
         })
         .detach();
@@ -753,6 +830,81 @@ impl ChatUiState {
             .map(String::as_str)
     }
 
+    #[cfg(test)]
+    fn scroll_states_are_empty_for_test(&self) -> bool {
+        self.scrolls.is_empty()
+    }
+
+    /// `lane` の消えた session の添付・エラー・展開状態・Codex 編集欄を捨てる。
+    pub fn retain_sessions(&mut self, lane: &str, live_keys: &[u32]) {
+        let keep = |l: &str, s: u32| l != lane || live_keys.contains(&s);
+        self.attached_images_by_session
+            .retain(|(l, s), _| keep(l, *s));
+        self.attachment_errors_by_session
+            .retain(|(l, s), _| keep(l, *s));
+        self.pending_codex_edit_close
+            .retain(|(l, s), _| keep(l, *s));
+        self.codex_queue_edit_inputs
+            .retain(|(l, s, _), _| keep(l, *s));
+        self.expanded_thinking.retain(|(l, s, _)| keep(l, *s));
+        self.expanded_tools.retain(|(l, s, _)| keep(l, *s));
+        self.expanded_activity_groups
+            .retain(|(l, s, _)| keep(l, *s));
+        self.plan_collapsed.retain(|(l, s)| keep(l, *s));
+        self.slash_panes.retain(|(l, s), _| keep(l, *s));
+        self.slash_fallback.retain(|(l, s), _| keep(l, *s));
+        self.composer_max_rows.retain(|(l, s), _| keep(l, *s));
+    }
+
+    /// そのペインの Slash 補完状態（無ければ初期値）。
+    #[must_use]
+    pub fn slash_pane(&self, lane: &str, session_key: u32) -> SlashPaneState {
+        self.slash_panes
+            .get(&(lane.to_string(), session_key))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn update_slash_pane(
+        &mut self,
+        lane: &str,
+        session_key: u32,
+        f: impl FnOnce(&mut SlashPaneState),
+    ) {
+        let key = (lane.to_string(), session_key);
+        let mut st = self.slash_panes.remove(&key).unwrap_or_default();
+        f(&mut st);
+        if !st.is_default() {
+            self.slash_panes.insert(key, st);
+        }
+    }
+
+    /// 入力の絞り込み語が変わった（選択を先頭へ、違う語なら Esc 閉鎖を解く）。
+    pub fn slash_query_changed(&mut self, lane: &str, session_key: u32, query: Option<&str>) {
+        self.update_slash_pane(lane, session_key, |st| st.on_query_changed(query));
+    }
+
+    /// Esc: 入力は変えず、この語の間だけポップアップを閉じる。
+    pub fn slash_dismiss(&mut self, lane: &str, session_key: u32, query: &str) {
+        self.update_slash_pane(lane, session_key, |st| {
+            st.dismissed_query = Some(query.to_string());
+        });
+    }
+
+    /// 選択行を `from`（画面上の選択行）から `dir` だけ動かす（端で巻く。`len` は画面に出ている件数）。
+    pub fn slash_move(
+        &mut self,
+        lane: &str,
+        session_key: u32,
+        from: usize,
+        dir: isize,
+        len: usize,
+    ) {
+        self.update_slash_pane(lane, session_key, |st| {
+            st.selected = move_selection(from, dir, len);
+        });
+    }
+
     pub fn set_attachment_error(&mut self, lane: &str, session_key: u32, error: Option<String>) {
         let key = (lane.to_string(), session_key);
         match error {
@@ -764,6 +916,23 @@ impl ChatUiState {
             }
         }
     }
+}
+
+/// Codex の対話要求 `request_id` を持っている `(lane, session)`（無ければ `None`）。
+#[must_use]
+fn codex_request_owner(
+    chat_models: &HashMap<String, HashMap<u32, ChatState>>,
+    request_id: &str,
+) -> Option<(String, u32)> {
+    chat_models.iter().find_map(|(lane, sessions)| {
+        sessions.iter().find_map(|(session, st)| {
+            st.codex_interactions
+                .requests
+                .iter()
+                .any(|r| r.request_id == request_id)
+                .then(|| (lane.clone(), *session))
+        })
+    })
 }
 
 /// Pure guard validating whether a Codex queue item edit can be saved right now
@@ -789,7 +958,7 @@ pub(crate) fn render_chat_view(
     session_key: u32,
     session_entry: Option<&LaneSessionEntryWire>,
     cwd: &str,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let chat = shell
@@ -804,46 +973,73 @@ pub(crate) fn render_chat_view(
     let image_capable = session_entry.is_none_or(|s| s.image_capable);
 
     let timeline_fp = ChatTimelineFingerprint::from_state(&chat);
-    let scroll_decision = shell.chat_ui.scroll.sync_frame(
-        lane,
-        session_key,
-        timeline_fp,
-        chat.history_load_seq,
-        f32::from(shell.chat_scroll.offset().y),
-        f32::from(shell.chat_scroll.max_offset().y),
-    );
+    let chat_scroll = shell.chat_scroll_for(lane, session_key);
+    let scroll_decision = shell
+        .chat_ui
+        .scrolls
+        .state_mut(lane, session_key)
+        .sync_frame(
+            lane,
+            session_key,
+            timeline_fp,
+            chat.history_load_seq,
+            f32::from(chat_scroll.offset().y),
+            f32::from(chat_scroll.max_offset().y),
+        );
     if scroll_decision.scroll_to_bottom {
-        shell.chat_scroll.scroll_to_bottom();
+        chat_scroll.scroll_to_bottom();
     }
+    let chat_input = shell.chat_input_for(lane, session_key, cx);
+    sync_composer_max_rows(shell, lane, session_key, &chat_input, window, cx);
 
-    shell.chat_ui.text_cache.begin_frame();
+    // ピルの Settle: このペインの描画回を進める（見えていなかったピルの稼働中の記録はここで捨てる）
+    let settle_now = crate::ui::ambient_path::ambient_elapsed_secs();
+    shell
+        .chat_ui
+        .pill_settle
+        .begin_pane(lane, session_key, settle_now);
 
-    // 1. 軽量 Status Header（状態 + `$cost` + now line ｜ ★ Lead）
+    // 1. 軽量 Status Header（状態 + `$cost` + now line ｜ Lead の印）
     let status_header = render_status_header(shell, lane, session_key, &chat, is_attached, cwd, cx);
 
     // 2. Notices Banner
     let notices_el = render_notices(lane, session_key, &chat, cx);
 
     // 3. PlanWidget
-    let plan_el = render_plan_widget(shell, &chat, cx);
+    let plan_el = render_plan_widget(shell, lane, session_key, &chat, cx);
 
     // 4. Conversation Timeline (`CreoScrollList`)
     let timeline_elements = render_timeline_items(shell, lane, session_key, &chat, cx);
+    // Settle の途中のピルがある間だけ次のコマを要求する（終われば 0 RAF で静止）
+    if shell.chat_ui.pill_settle.has_live_settle(settle_now) {
+        window.request_animation_frame();
+    }
+    // 余白は上下で非対称（下だけ詰める）にするため、スクロールリスト自体の padding は None にして
+    // 内側ラッパー div に持たせる。空のときは empty_text を効かせるためラッパーで包まない。
+    let timeline_children: Vec<AnyElement> = if timeline_elements.is_empty() {
+        Vec::new()
+    } else {
+        vec![
+            timeline_inner()
+                .children(timeline_elements)
+                .into_any_element(),
+        ]
+    };
     let chat_list = CreoScrollList::new("ws-chat-scroll")
         .gap(CreoListGap::S)
-        .padding(SurfacePadding::M)
+        .padding(SurfacePadding::None)
         .aria_label("Agent Conversation Timeline")
-        .track_scroll(&shell.chat_scroll)
+        .track_scroll(&chat_scroll)
         .empty_text("会話イベント待機中 — 下の入力欄からメッセージを送信できます（Enter 送信 / Shift+Enter 改行）")
-        .children(timeline_elements);
+        .children(timeline_children);
 
     // 4.5. Jump-to-bottom bar when user scrolled up to read history
     let jump_to_bottom_bar = scroll_decision
         .show_jump_to_bottom
-        .then(|| render_jump_to_bottom_bar(&chat, cx));
+        .then(|| render_jump_to_bottom_bar(lane, session_key, &chat, cx));
 
-    // 5. SubagentDock (running subagents)
-    let subagent_dock = render_subagent_dock(&chat, cx);
+    // 5. Subagent 連動チップ（Rsidebar の Subagents タブを見ていない時だけ）
+    let subagent_dock = render_subagent_dock(shell, &chat, cx);
 
     // 6. Codex Interactions (unmatched requests) & CodexQueue
     shell
@@ -867,23 +1063,24 @@ pub(crate) fn render_chat_view(
         cx,
     );
 
-    // 7. Composer (`CreoTextarea` + Image Attachments + Voice + Send/Steer/Queue/Stop)
+    // 7. Composer — Pattern B の 2 段デッキ（上段 `CreoTextarea` / 下段 Image・Voice・Send/Steer/Queue/Stop）
     let composer = render_composer(
         shell,
+        &chat_input,
         lane,
         session_key,
         session_entry,
         &chat,
         image_capable,
+        window,
         cx,
     );
-
-    shell.chat_ui.text_cache.end_frame();
 
     let mut root = div()
         .flex_1()
         .min_h_0()
         .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .child(status_header);
@@ -907,9 +1104,9 @@ pub(crate) fn render_chat_view(
     if let Some(pf) = pending_followup_dock {
         root = root.child(pf);
     }
-    // Composer 固定エリア: 上縁の極細帯（稼働中だけシングルスイープ）+ Engine Strip + 入力欄を、
-    // 落ち着いた面の 1 ブロックとして静かに区切る
-    let sweep_band = super::engine_strip::render_composer_sweep_band(shell, &chat, cx);
+    // Composer 固定エリア: 上縁の極細帯（稼働中・応答待ちだけシングルスイープ。応答待ちは引力で
+    // 加速）+ Engine Strip + 入力欄を、落ち着いた面の 1 ブロックとして静かに区切る
+    let sweep_band = super::engine_strip::render_composer_sweep_band(shell, lane, &chat, cx);
     let composer_area = div()
         .w_full()
         .flex_shrink_0()
@@ -922,7 +1119,12 @@ pub(crate) fn render_chat_view(
     root.child(composer_area).into_any_element()
 }
 
-fn render_jump_to_bottom_bar(chat: &ChatState, cx: &mut Context<VpShell>) -> AnyElement {
+fn render_jump_to_bottom_bar(
+    lane: &str,
+    session_key: u32,
+    chat: &ChatState,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
     let theme = cx.creo_theme();
     let label = if chat.is_streaming {
         "↓ 応答中… 最新へ移動"
@@ -937,7 +1139,7 @@ fn render_jump_to_bottom_bar(chat: &ChatState, cx: &mut Context<VpShell>) -> Any
     div()
         .w_full()
         .flex_shrink_0()
-        .px(logical_px(tokens::SPACING_M))
+        .px(logical_px(CHAT_CONTENT_PAD_X_PX))
         .py(logical_px(tokens::SPACING_XS))
         .border_t_1()
         .border_color(to_rgba(theme.surface_border_subtle))
@@ -949,17 +1151,256 @@ fn render_jump_to_bottom_bar(chat: &ChatState, cx: &mut Context<VpShell>) -> Any
             CreoButton::new("chat-scroll-to-bottom", label)
                 .variant(variant)
                 .size(CreoButtonSize::S)
-                .on_click(cx.listener(|shell, _ev, _win, cx| {
-                    shell.scroll_chat_to_bottom(cx);
-                })),
+                .on_click({
+                    let lane = lane.to_string();
+                    cx.listener(move |shell, _ev, _win, cx| {
+                        shell.scroll_chat_to_bottom(&lane, session_key, cx);
+                    })
+                }),
         )
         .into_any_element()
 }
 
-/// 軽量 1 行の Status Header: `[待機中 / 考え中…]` + `$cost` + now line ｜ 右端 `★ Lead` / `★ Lead に昇格`。
+// ── Chat ピル: [2 色ソリッドのアイコン + テキスト] と Figure → Ground の一段 Settle ────────────
+
+/// ピルの落ち着き先（Ground）の色調。稼働中（Figure）は種別を問わずブランド色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PillTone {
+    Neutral,
+    Warning,
+    Error,
+}
+
+/// Figure（`u = 0`）の第 2 色の影のずらし（px）。前面のアイコンを浮かせて見せる。
+const PILL_FIGURE_SHADOW_PX: (f32, f32) = (1.8, 2.0);
+/// Ground（`u = 1`）の影のずらし（px）。控えめに残す。
+const PILL_GROUND_SHADOW_PX: (f32, f32) = (0.4, 0.4);
+/// ピル先頭のアイコンの一辺（px）。
+const PILL_ICON_PX: f32 = 10.0;
+
+/// ピル 1 つの塗り（calculation の結果）。どれも不透明（ぼかし・透明に逃げない）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SettlePillPaint {
+    pub(crate) bg: gpui::Rgba,
+    pub(crate) fg: gpui::Rgba,
+    pub(crate) shadow: gpui::Rgba,
+    pub(crate) offset: (f32, f32),
+}
+
+fn mix_rgba(a: gpui::Rgba, b: gpui::Rgba, t: f32) -> gpui::Rgba {
+    gpui::Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
+
+/// Settle の線形の進み `t` を `vp-rhythm` の Settle 重力（`gravity = -1`、粘性減速）で曲げる。
+#[must_use]
+pub(crate) fn settle_u(t: f32) -> f32 {
+    crate::ui::ambient_path::gravity_progress(t, -1.0)
+}
+
+/// `u`（`0` = Figure、`1` = Ground）でのピルの塗り（calculation）。色はすべてテーマのトークンから
+/// 導くので Light / Dark の両方で成り立つ。Error / Warning の Ground はその色調を保つ。
+#[must_use]
+pub(crate) fn settle_pill_paint(theme: &CreoTheme, tone: PillTone, u: f32) -> SettlePillPaint {
+    let u = if u.is_finite() {
+        u.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let figure_bg = theme.brand_primary_subtle;
+    let figure = (
+        to_rgba(figure_bg),
+        creo_ui_gpui::readable_brand_text(theme, figure_bg),
+        to_rgba(theme.brand_primary),
+    );
+    let ground = match tone {
+        PillTone::Neutral => (
+            to_rgba(theme.surface_bg_emphasis),
+            to_rgba(theme.text_secondary),
+            to_rgba(theme.text_tertiary),
+        ),
+        PillTone::Warning => (
+            to_rgba(theme.semantic_warning_subtle),
+            to_rgba(theme.semantic_warning_text),
+            to_rgba(theme.semantic_warning),
+        ),
+        PillTone::Error => (
+            to_rgba(theme.semantic_error_subtle),
+            to_rgba(theme.semantic_error_text),
+            to_rgba(theme.semantic_error),
+        ),
+    };
+    // `u = 0 / 1` は端点そのもの。`a + (b - a) * 1` は f32 で `0.4` が `0.39999998` になる。
+    if u == 0.0 {
+        return SettlePillPaint {
+            bg: figure.0,
+            fg: figure.1,
+            shadow: figure.2,
+            offset: PILL_FIGURE_SHADOW_PX,
+        };
+    }
+    if u == 1.0 {
+        return SettlePillPaint {
+            bg: ground.0,
+            fg: ground.1,
+            shadow: ground.2,
+            offset: PILL_GROUND_SHADOW_PX,
+        };
+    }
+    let lerp = |a: f32, b: f32| a + (b - a) * u;
+    SettlePillPaint {
+        bg: mix_rgba(figure.0, ground.0, u),
+        fg: mix_rgba(figure.1, ground.1, u),
+        shadow: mix_rgba(figure.2, ground.2, u),
+        offset: (
+            lerp(PILL_FIGURE_SHADOW_PX.0, PILL_GROUND_SHADOW_PX.0),
+            lerp(PILL_FIGURE_SHADOW_PX.1, PILL_GROUND_SHADOW_PX.1),
+        ),
+    }
+}
+
+/// `[2 色ソリッドのアイコン + テキスト]` のピル。前面のアイコン（`0, 0`）の右下背面に、第 2 色の
+/// ハードオフセット影のアイコンを重ねる。アイコンの箱は Figure の影の分まで確保し、Settle 中も幅が揺れない。
+pub(crate) fn render_settle_pill(
+    label: impl Into<SharedString>,
+    icon: CreoIconName,
+    tone: PillTone,
+    u: f32,
+    theme: &CreoTheme,
+) -> AnyElement {
+    let paint = settle_pill_paint(theme, tone, u);
+    let (dx, dy) = paint.offset;
+    let glyph_size = CreoIconSize::Custom(logical_px(PILL_ICON_PX));
+    let glyph = div()
+        .relative()
+        .flex_shrink_0()
+        .w(logical_px(PILL_ICON_PX + PILL_FIGURE_SHADOW_PX.0))
+        .h(logical_px(PILL_ICON_PX + PILL_FIGURE_SHADOW_PX.1))
+        .child(
+            div()
+                .absolute()
+                .left(logical_px(dx))
+                .top(logical_px(dy))
+                .child(
+                    CreoIcon::new(icon)
+                        .size(glyph_size)
+                        .color(gpui::Hsla::from(paint.shadow)),
+                ),
+        )
+        .child(
+            div().absolute().left_0().top_0().child(
+                CreoIcon::new(icon)
+                    .size(glyph_size)
+                    .color(gpui::Hsla::from(paint.fg)),
+            ),
+        );
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(logical_px(4.0))
+        .px(logical_px(tokens::SPACING_S))
+        .py(logical_px(2.0))
+        .rounded_full()
+        .bg(paint.bg)
+        .text_size(logical_px(11.0))
+        .text_color(paint.fg)
+        .whitespace_nowrap()
+        .child(glyph)
+        .child(label.into())
+        .into_any_element()
+}
+
+/// Status Header の状態ピルの中身（calculation）: `(アイコン, Ground の色調, 稼働中か)`。
+/// 待機中は会話の session に繋がっていれば `Chat`、繋がっていなければ `Robot`。
+#[must_use]
+pub(crate) const fn status_pill_spec(
+    kind: ConversationStatusKind,
+    is_attached: bool,
+) -> (CreoIconName, PillTone, bool) {
+    match kind {
+        ConversationStatusKind::Streaming | ConversationStatusKind::Thinking => {
+            (CreoIconName::Sparkles, PillTone::Neutral, true)
+        }
+        ConversationStatusKind::Tool => (CreoIconName::Wrench, PillTone::Neutral, true),
+        ConversationStatusKind::Awaiting => (CreoIconName::Info, PillTone::Warning, false),
+        ConversationStatusKind::Error => (CreoIconName::Warning, PillTone::Error, false),
+        ConversationStatusKind::Idle => (
+            if is_attached {
+                CreoIconName::Chat
+            } else {
+                CreoIconName::Robot
+            },
+            PillTone::Neutral,
+            false,
+        ),
+    }
+}
+
+/// Activity グループのピルの文言と色調（calculation）。完了の印（`✓`）は付けない。
+#[must_use]
+pub(crate) fn activity_group_pill(summary: &ActivitySummary) -> (String, PillTone) {
+    if summary.running {
+        (
+            format!("{}/{} 実行中", summary.done_tools, summary.total_tools),
+            PillTone::Neutral,
+        )
+    } else if summary.any_error {
+        (
+            format!("{}/{} error", summary.done_tools, summary.total_tools),
+            PillTone::Error,
+        )
+    } else {
+        (format!("{} tools", summary.total_tools), PillTone::Neutral)
+    }
+}
+
+/// Tool 行のバッジの文言・色調・稼働中か（calculation）。完了は `✓` でなく `done`。
+#[must_use]
+pub(crate) const fn tool_badge_pill(
+    done: bool,
+    error: bool,
+    interrupted: bool,
+) -> (&'static str, PillTone, bool) {
+    if interrupted {
+        ("中断", PillTone::Warning, false)
+    } else if !done {
+        ("実行中", PillTone::Neutral, true)
+    } else if error {
+        ("error", PillTone::Error, false)
+    } else {
+        ("done", PillTone::Neutral, false)
+    }
+}
+
+/// いまの時刻と reduced motion で 1 つのピルを観測し、描く `u` を返す（Settle の状態を進める）。
+fn observe_pill(
+    shell: &mut VpShell,
+    lane: &str,
+    session_key: u32,
+    pill: PillId,
+    active: bool,
+    cx: &Context<VpShell>,
+) -> f32 {
+    let now = crate::ui::ambient_path::ambient_elapsed_secs();
+    let reduced_motion = cx.creo_reduced_motion();
+    let t = shell.chat_ui.pill_settle.observe(
+        (lane.to_string(), session_key, pill),
+        active,
+        now,
+        reduced_motion,
+    );
+    settle_u(t)
+}
+
+/// 軽量 1 行の Status Header: `[待機中 / 考え中…]` + `$cost` + now line ｜ 右端 `Lead` の印 / `Lead に昇格` チップ（どちらも地側の `Compass` アイコン付き）。
 /// Model / Permission / Context と engine 設定は Composer 直上の Engine Control Strip が持つ。
 fn render_status_header(
-    shell: &VpShell,
+    shell: &mut VpShell,
     lane: &str,
     session_key: u32,
     chat: &ChatState,
@@ -971,20 +1412,8 @@ fn render_status_header(
     let editor_metrics = crate::ui::editor_host::read_editor_metrics(&shell.editor_host, cx);
     let status_max = editor_metrics.chat_status_max_chars;
     let status = chat.derive_status();
-    let status_variant = match status.kind {
-        ConversationStatusKind::Streaming
-        | ConversationStatusKind::Thinking
-        | ConversationStatusKind::Tool => CreoPillVariant::Brand,
-        ConversationStatusKind::Awaiting => CreoPillVariant::Warning,
-        ConversationStatusKind::Error => CreoPillVariant::Error,
-        ConversationStatusKind::Idle => {
-            if is_attached {
-                CreoPillVariant::Success
-            } else {
-                CreoPillVariant::Neutral
-            }
-        }
-    };
+    let (status_icon, status_tone, status_active) = status_pill_spec(status.kind, is_attached);
+    let status_u = observe_pill(shell, lane, session_key, PillId::Status, status_active, cx);
     let status_text = match status.detail {
         Some(detail) => {
             let clamped_detail = format_one_liner(&detail, status_max);
@@ -1004,13 +1433,13 @@ fn render_status_header(
         .flex()
         .items_center()
         .gap(logical_px(tokens::SPACING_XS))
-        .child(
-            div().flex_shrink_0().whitespace_nowrap().child(
-                CreoPill::new(SharedString::from(status_text))
-                    .variant(status_variant)
-                    .size(CreoPillSize::S),
-            ),
-        );
+        .child(render_settle_pill(
+            status_text,
+            status_icon,
+            status_tone,
+            status_u,
+            &theme,
+        ));
 
     if let Some(cost) = chat.cost_usd {
         left_pills = left_pills.child(
@@ -1051,30 +1480,32 @@ fn render_status_header(
                 shell.ui.settings.show_shortcut_hints_enabled(),
                 cfg!(target_os = "macos"),
             );
+            // 地側チップ（Engine Control Strip と同じトーン）。浮き出たボタンにしない
             right_row = right_row.child(
-                div().flex_shrink_0().whitespace_nowrap().child(
-                    CreoButton::new("chat-promote-lead-btn", SharedString::from(promote_label))
-                        .variant(CreoButtonVariant::Secondary)
-                        .size(CreoButtonSize::S)
-                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                            shell.promote_session_to_lead(promote_lane.clone(), session_key, cx);
-                        })),
-                ),
+                crate::ui::workspace::render_ground_chip(
+                    "chat-promote-lead-btn",
+                    promote_label,
+                    Some(CreoIconName::Compass),
+                    false,
+                    false,
+                    &theme,
+                )
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    shell.promote_session_to_lead(promote_lane.clone(), session_key, cx);
+                })),
             );
         } else if crate::ui::workspace::should_show_lead_badge(reg, session_key) {
-            right_row = right_row.child(
-                div().flex_shrink_0().whitespace_nowrap().child(
-                    CreoPill::new("★ Lead")
-                        .variant(CreoPillVariant::Brand)
-                        .size(CreoPillSize::S),
-                ),
-            );
+            right_row = right_row.child(crate::ui::workspace::render_ground_badge(
+                "Lead",
+                Some(CreoIconName::Compass),
+                &theme,
+            ));
         }
     }
 
     let mut wrapper = div()
         .w_full()
-        .px(logical_px(tokens::SPACING_M))
+        .px(logical_px(CHAT_CONTENT_PAD_X_PX))
         .py(logical_px(tokens::SPACING_XS))
         .border_b_1()
         .border_color(to_rgba(theme.surface_border_subtle))
@@ -1110,6 +1541,291 @@ fn render_status_header(
     wrapper.into_any_element()
 }
 
+// ── 長文の横溢れ防止（layout 契約） ──────────────────────────────────────
+// GPUI（taffy）の flex item は既定で `min-width: auto` ＝ 中身の min-content 幅より縮まない。
+// しかも GPUI のテキストは min-content を測る時に折り返さない（`elements/text.rs` で
+// available space が Definite 以外なら `wrap_width = None`）ため、min-content ＝ 1 行ぶんの幅になる。
+// 長文を横並びの行に置くと親を突き抜け、隣のボタンも画面外へ押し出される。
+// そこで行・長文・固定部品・カード面の 4 役に分け、役ごとの style を下のヘルパに固定する。
+// 1 行で切る契約のヘッダ（status / Thinking / Tool / ActivityGroup）は対象外で、
+// 従来どおり `.whitespace_nowrap().truncate()` を使う。
+
+/// 親の幅に収め、横のはみ出しを切るブロック（カード面・列）。（`CreoSurface` を使う面にも渡せる）。
+/// overflow 指定は x だけ（layout 上 y は Visible のまま。描画マスクは要素の範囲で掛かる）。
+/// `overflow_hidden()`（x/y 両方）にすると、flex item の自動最小高さが 0 になり、
+/// 高さが確定した `CreoScrollList` や root 列の中で縦に潰れてスクロールできなくなる。
+fn bounded_block(d: gpui::Div) -> gpui::Div {
+    d.w_full().min_w_0().overflow_x_hidden()
+}
+
+/// 横並びの行。子が縮めるよう幅を拘束し、長文が折り返して高さが揃わない時は上揃えにする。
+/// `flex_col()` 済みの面（`flat_figure` / `flat_quiet_band` 等）に重ねても横並びになるよう `flex_row()` を明示する。
+fn wrap_row(d: gpui::Div) -> gpui::Div {
+    d.w_full().min_w_0().flex().flex_row().items_start()
+}
+
+/// 行の中の長文。残り幅を取り、中身より狭くなれる（＝折り返す）。
+fn wrap_text_slot(d: gpui::Div) -> gpui::Div {
+    d.flex_1().min_w_0()
+}
+
+/// 行の中で縮ませない部品（ボタン・短いバッジ）。長文に押し出されない。
+fn fixed_slot(d: gpui::Div) -> gpui::Div {
+    d.flex_shrink_0()
+}
+
+/// 行頭の見出しピル（Question の header 等）。縮ませないが、異常に長い header でも
+/// 行幅の 4 割で止めて切る（`CreoPill` の中身は 1 行のまま縮まないので、枠側で切る）。
+fn header_pill_slot(d: gpui::Div) -> gpui::Div {
+    fixed_slot(d)
+        .max_w(gpui::relative(0.4))
+        .min_w_0()
+        .overflow_x_hidden()
+}
+
+// ── フラット・ストリーム（Q5 案 A）──
+// タイムライン・各 Dock の角丸 `CreoSurface` カードを撤去し、役割を「図と地」で表す。
+//   地 = Assistant 本文・作業の節・回答済みの帯 … 枠なしで流れる
+//   図 = User 帯・未回答 HITL・Error … 左右エッジまで届く面 + 左端 2px のアクセント線
+// 左端アクセント線を持つ面は、線の幅ぶん左 padding を詰めて、テキスト開始を常に 12px に揃える。
+// 全て `min_w_0` + `overflow_x_hidden`（幅 100% の面は `bounded_block`、左マージン付きの展開部は幅 auto）
+// の上に載せ、横溢れ防止契約（x のみ overflow hidden）を保つ。
+
+/// 左アクセント線ありの面の左 padding（線を含めてテキストが 12px に乗る）。
+const CHAT_ACCENT_PAD_L_PX: f32 = CHAT_CONTENT_PAD_X_PX - CHAT_ACCENT_W_PX;
+
+/// タイムライン内側ラッパー。外側ガター（左右 px）とカード間 gap を持たず、
+/// 各要素の背景帯・アクセント線が左右エッジまで届く。上下は余白定数だけ。
+fn timeline_inner() -> gpui::Div {
+    bounded_block(div())
+        .pt(logical_px(CHAT_TIMELINE_PAD_TOP_PX))
+        .pb(logical_px(CHAT_TIMELINE_PAD_BOTTOM_PX))
+        .flex()
+        .flex_col()
+}
+
+/// 地: Assistant 本文（幹）。`surface_bg_base` にそのまま流し、枠・角丸なし。
+fn flat_trunk(theme: &CreoTheme) -> gpui::Div {
+    bounded_block(div())
+        .px(logical_px(CHAT_CONTENT_PAD_X_PX))
+        .py(logical_px(tokens::SPACING_S))
+        .bg(to_rgba(theme.surface_bg_base))
+        .text_color(to_rgba(theme.text_primary))
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS))
+}
+
+/// 図: User 発言。エッジ到達の薄い帯 + 左端 2px の `brand_primary`。
+fn flat_user_band(theme: &CreoTheme) -> gpui::Div {
+    bounded_block(div())
+        .pl(logical_px(CHAT_ACCENT_PAD_L_PX))
+        .pr(logical_px(CHAT_CONTENT_PAD_X_PX))
+        .py(logical_px(tokens::SPACING_S))
+        .bg(to_rgba(theme.surface_bg_subtle))
+        .text_color(to_rgba(theme.text_primary))
+        .border_l(logical_px(CHAT_ACCENT_W_PX))
+        .border_color(to_rgba(theme.brand_primary))
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS))
+}
+
+/// 地: 作業の節（ActivityGroup / Thinking / Tool）の 1 行ヘッダ。枠なし、ホバー時だけうっすら面。
+/// 呼び出し側が `.id(..)` を付けるので、そこで `.hover(..)` も足す（`flat_hover` を使う）。
+fn flat_work_header() -> gpui::Div {
+    bounded_block(div())
+        .px(logical_px(CHAT_CONTENT_PAD_X_PX))
+        .py(logical_px(4.0))
+}
+
+/// 作業ヘッダのホバー面。`.id` 付き要素にだけ掛けられる。
+fn flat_hover(theme: &CreoTheme) -> impl Fn(gpui::StyleRefinement) -> gpui::StyleRefinement {
+    let bg = to_rgba(theme.surface_bg_subtle);
+    move |s| s.bg(bg)
+}
+
+/// 作業の節（ActivityGroup）の展開コンテナ。箱の中の箱にせず、左の縦ガイド線 1 本 + インデントだけ。
+/// `ml(12px)` を持つため `w_full()`（100%）は付けず、親 `flex_col` の `stretch` で残り幅に収める。
+/// 子の `flat_work_header` / `flat_work_detail` が自前で右 `12px` padding を持つため、ここでは `pr` を足さない。
+fn flat_work_group(theme: &CreoTheme) -> gpui::Div {
+    div()
+        .min_w_0()
+        .overflow_x_hidden()
+        .ml(logical_px(CHAT_CONTENT_PAD_X_PX))
+        .pl(logical_px(tokens::SPACING_S))
+        .border_l(logical_px(CHAT_ACCENT_W_PX))
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS))
+}
+
+/// 作業の節（Thinking / Tool）の展開本文。縦ガイド線 + 右端 `12px` インセット。
+fn flat_work_detail(theme: &CreoTheme) -> gpui::Div {
+    flat_work_group(theme).pr(logical_px(CHAT_CONTENT_PAD_X_PX))
+}
+
+/// 左端アクセント線。GPUI の枠色は 1 要素 1 色なので、hairline と色を分けたい「図」では
+/// 親（`relative`）の左端に絶対配置する細いバーとして持つ。
+fn accent_bar(accent: creo_ui::tokens::Rgb) -> gpui::Div {
+    div()
+        .absolute()
+        .left_0()
+        .top_0()
+        .bottom_0()
+        .w(logical_px(CHAT_ACCENT_W_PX))
+        .bg(to_rgba(accent))
+}
+
+/// 図: 未回答 HITL / Error / 送信失敗。エッジ到達の面 + 左端 2px のセマンティック線（`accent_bar`）
+/// + 上下の 1px hairline。
+fn flat_figure(theme: &CreoTheme, accent: creo_ui::tokens::Rgb) -> gpui::Div {
+    bounded_block(div())
+        .relative()
+        .px(logical_px(CHAT_CONTENT_PAD_X_PX))
+        .py(logical_px(tokens::SPACING_S))
+        .bg(to_rgba(theme.surface_bg_emphasis))
+        .text_color(to_rgba(theme.text_primary))
+        .border_t(logical_px(1.0))
+        .border_b(logical_px(1.0))
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(accent_bar(accent))
+}
+
+/// Dock（Codex queue / Pending follow-up）の中身。枠・角丸なしで、12px インセットと縦 padding は
+/// 外側の dock wrapper（`codex_dock_band` / `render_pending_followup_dock`）が持つ。
+fn flat_dock() -> gpui::Div {
+    bounded_block(div()).flex().flex_col().gap(logical_px(4.0))
+}
+
+/// Codex dock 外側コンテナ。未紐付けの対話要求（`flat_figure`）が左右エッジまで届くよう、
+/// 外側には左右ガターを持たせない。
+fn codex_dock_outer() -> gpui::Div {
+    bounded_block(div()).flex().flex_col()
+}
+
+/// Codex dock の地側バンド（入力エラー・送信キュー）。`12px` インセットと上境界線を持つ。
+fn codex_dock_band(theme: &CreoTheme) -> gpui::Div {
+    bounded_block(div())
+        .px(logical_px(CHAT_CONTENT_PAD_X_PX))
+        .py(logical_px(tokens::SPACING_XS))
+        .border_t_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS))
+}
+
+/// 地: 回答済み Question / Permission / Plan の静かな 1 行帯。
+fn flat_quiet_band() -> gpui::Div {
+    bounded_block(div())
+        .px(logical_px(CHAT_CONTENT_PAD_X_PX))
+        .py(logical_px(4.0))
+        .flex()
+        .flex_col()
+        .gap(logical_px(4.0))
+}
+
+/// 折り返しバナーの色調。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BannerTone {
+    Info,
+    Error,
+}
+
+/// バナーの (背景, 文字色)。テーマトークンだけを使う。
+fn banner_colors(tone: BannerTone, theme: &CreoTheme) -> (gpui::Rgba, gpui::Rgba) {
+    match tone {
+        BannerTone::Info => (
+            to_rgba(theme.semantic_info_subtle),
+            to_rgba(theme.semantic_info_text),
+        ),
+        BannerTone::Error => (
+            to_rgba(theme.semantic_error_subtle),
+            to_rgba(theme.semantic_error_text),
+        ),
+    }
+}
+
+/// 長文メッセージ用の折り返しバナー。本文は折り返し、右端に足すボタンは
+/// 呼び出し側で `fixed_slot` に包んで `.child()` する（`CreoPill` は短いラベル向けで、
+/// 中身のテキストが 1 行幅より縮まないので長文に使わない）。
+fn wrapping_banner(
+    tone: BannerTone,
+    text: impl Into<SharedString>,
+    theme: &CreoTheme,
+) -> gpui::Div {
+    let (bg, fg) = banner_colors(tone, theme);
+    bounded_block(wrap_row(div()))
+        .justify_between()
+        .gap(logical_px(tokens::SPACING_S))
+        .px(logical_px(tokens::SPACING_S))
+        .py(logical_px(tokens::SPACING_XS))
+        .rounded(logical_px(tokens::RADIUS_S))
+        .bg(bg)
+        .text_color(fg)
+        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .child(wrap_text_slot(div()).child(text.into()))
+}
+
+/// 長い選択肢用の折り返す選択ボタン。`CreoButton`（Secondary / S）と同じ配色・寸法で、
+/// 行幅を超えずにラベルを折り返す（`CreoButton` は単一行のまま横に溢れるため）。
+fn wrapping_choice_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    theme: &CreoTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let label: SharedString = label.into();
+    let (bg, fg, border) = if selected {
+        (
+            to_rgba(theme.brand_primary_subtle),
+            creo_ui_gpui::readable_brand_text(theme, theme.brand_primary_subtle),
+            to_rgba(theme.brand_primary),
+        )
+    } else {
+        (
+            to_rgba(theme.surface_surface),
+            to_rgba(theme.text_primary),
+            to_rgba(theme.surface_border),
+        )
+    };
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let active_bg = to_rgba(theme.surface_bg_subtle);
+    let focus_ring = to_rgba(theme.focus_ring_color);
+    div()
+        .max_w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .min_h(logical_px(tokens::LAYOUT_TARGET_FOCUS))
+        .px(logical_px(10.0))
+        .py(logical_px(tokens::SPACING_XS))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .bg(bg)
+        .text_color(fg)
+        .border_1()
+        .border_color(border)
+        // ボタンは幅 auto なので、ラベルは basis auto（中身の幅）のまま、行幅で縮んだ時だけ折り返す
+        .child(div().min_w_0().child(label.clone()))
+        .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(active_bg))
+        .focus_visible(move |s| s.border_2().border_color(focus_ring))
+}
+
 fn render_notices(
     lane: &str,
     session_key: u32,
@@ -1120,9 +1836,8 @@ fn render_notices(
         return None;
     }
     let theme = cx.creo_theme();
-    let mut stack = div()
-        .w_full()
-        .px(logical_px(tokens::SPACING_M))
+    let mut stack = bounded_block(div())
+        .px(logical_px(CHAT_CONTENT_PAD_X_PX))
         .py(logical_px(tokens::SPACING_XS))
         .flex()
         .flex_col()
@@ -1139,18 +1854,8 @@ fn render_notices(
         let lane_owned = lane.to_string();
         let msg_owned = msg.clone();
         stack = stack.child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(logical_px(tokens::SPACING_S))
-                .child(
-                    CreoPill::new(SharedString::from(msg.clone()))
-                        .variant(CreoPillVariant::Info)
-                        .size(CreoPillSize::S),
-                )
-                .child(
+            wrapping_banner(BannerTone::Info, msg.clone(), &theme).child(
+                fixed_slot(div()).child(
                     CreoButton::new(SharedString::from(format!("notice-dismiss-{idx}")), "✕")
                         .variant(CreoButtonVariant::Ghost)
                         .size(CreoButtonSize::S)
@@ -1166,13 +1871,16 @@ fn render_notices(
                             }
                         })),
                 ),
+            ),
         );
     }
     Some(stack.into_any_element())
 }
 
 fn render_plan_widget(
-    shell: &VpShell,
+    shell: &mut VpShell,
+    lane: &str,
+    session_key: u32,
     chat: &ChatState,
     cx: &mut Context<VpShell>,
 ) -> Option<AnyElement> {
@@ -1186,11 +1894,12 @@ fn render_plan_widget(
         .filter(|e| e.status == "completed" || e.status == "done")
         .count();
     let total = chat.plan.len();
-    let expanded = shell.chat_ui.plan_expanded;
+    let plan_u = observe_pill(shell, lane, session_key, PillId::Plan, done < total, cx);
+    let plan_key = (lane.to_string(), session_key);
+    let expanded = !shell.chat_ui.plan_collapsed.contains(&plan_key);
 
-    let mut card = div()
-        .w_full()
-        .px(logical_px(tokens::SPACING_M))
+    let mut card = bounded_block(div())
+        .px(logical_px(CHAT_CONTENT_PAD_X_PX))
         .py(logical_px(tokens::SPACING_XS))
         .bg(to_rgba(theme.surface_bg_subtle))
         .border_b_1()
@@ -1205,8 +1914,10 @@ fn render_plan_widget(
                 .flex()
                 .items_center()
                 .justify_between()
-                .on_click(cx.listener(|shell, _ev, _win, cx| {
-                    shell.chat_ui.plan_expanded = !shell.chat_ui.plan_expanded;
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    if !shell.chat_ui.plan_collapsed.remove(&plan_key) {
+                        shell.chat_ui.plan_collapsed.insert(plan_key.clone());
+                    }
                     cx.notify();
                 }))
                 .child(
@@ -1230,20 +1941,18 @@ fn render_plan_widget(
                                 .text_color(to_rgba(theme.text_primary))
                                 .child("Plan"),
                         )
-                        .child(
-                            CreoPill::new(SharedString::from(format!("{done}/{total}")))
-                                .variant(if done == total {
-                                    CreoPillVariant::Success
-                                } else {
-                                    CreoPillVariant::Brand
-                                })
-                                .size(CreoPillSize::S),
-                        ),
+                        .child(render_settle_pill(
+                            format!("{done}/{total}"),
+                            CreoIconName::List,
+                            PillTone::Neutral,
+                            plan_u,
+                            &theme,
+                        )),
                 ),
         );
 
     if expanded {
-        let mut list = div()
+        let mut list = bounded_block(div())
             .pl(logical_px(tokens::SPACING_M))
             .flex()
             .flex_col()
@@ -1261,18 +1970,16 @@ fn render_plan_widget(
                 &entry.content
             };
             list = list.child(
-                div()
-                    .flex()
-                    .items_center()
+                wrap_row(div())
                     .gap(logical_px(tokens::SPACING_XS))
                     .child(
-                        div()
+                        fixed_slot(div())
                             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                             .text_color(to_rgba(color))
                             .child(glyph),
                     )
                     .child(
-                        div()
+                        wrap_text_slot(div())
                             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                             .text_color(to_rgba(if entry.status == "completed" {
                                 theme.text_secondary
@@ -1320,36 +2027,33 @@ fn render_timeline_items(
                     .filter(|line| !line.is_empty())
                     .unwrap_or_else(|| "Activity".into());
                 let group_id = chat.items[indices[0]].item_id();
-                let expanded = shell.chat_ui.expanded_activity_groups.contains(&group_id);
+                let group_key = (lane.to_string(), session_key, group_id);
+                let expanded = shell.chat_ui.expanded_activity_groups.contains(&group_key);
 
-                let status_label = if summary.running {
-                    format!("{}/{} 実行中", summary.done_tools, summary.total_tools)
-                } else if summary.any_error {
-                    format!("{}/{} error", summary.done_tools, summary.total_tools)
-                } else {
-                    format!("{} tools ✓", summary.total_tools)
-                };
-                let status_variant = if summary.running {
-                    CreoPillVariant::Brand
-                } else if summary.any_error {
-                    CreoPillVariant::Error
-                } else {
-                    CreoPillVariant::Success
-                };
+                let (status_label, status_tone) = activity_group_pill(&summary);
+                let group_u = observe_pill(
+                    shell,
+                    lane,
+                    session_key,
+                    PillId::ActivityGroup(group_id),
+                    summary.running,
+                    cx,
+                );
 
-                let mut header = div()
+                let mut header = flat_work_header()
                     .id(SharedString::from(format!("act-grp-{group_id}")))
                     .cursor_pointer()
-                    .w_full()
-                    .min_w_0()
-                    .overflow_hidden()
+                    .hover(flat_hover(&theme))
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(logical_px(tokens::SPACING_S))
                     .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                        if !shell.chat_ui.expanded_activity_groups.remove(&group_id) {
-                            shell.chat_ui.expanded_activity_groups.insert(group_id);
+                        if !shell.chat_ui.expanded_activity_groups.remove(&group_key) {
+                            shell
+                                .chat_ui
+                                .expanded_activity_groups
+                                .insert(group_key.clone());
                         }
                         cx.notify();
                     }))
@@ -1372,13 +2076,13 @@ fn render_timeline_items(
                                     .rgb(theme.text_secondary),
                                 ),
                             )
-                            .child(
-                                div().flex_shrink_0().whitespace_nowrap().child(
-                                    CreoPill::new(SharedString::from(status_label))
-                                        .variant(status_variant)
-                                        .size(CreoPillSize::S),
-                                ),
-                            )
+                            .child(render_settle_pill(
+                                status_label,
+                                CreoIconName::Wrench,
+                                status_tone,
+                                group_u,
+                                &theme,
+                            ))
                             .child(
                                 div()
                                     .flex_1()
@@ -1404,26 +2108,10 @@ fn render_timeline_items(
                     );
                 }
 
-                let mut card = CreoSurface::new()
-                    .elevation(SurfaceElevation::Subtle)
-                    .padding(SurfacePadding::S)
-                    .map_div(|d| {
-                        d.w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(logical_px(tokens::SPACING_XS))
-                    })
-                    .child(header);
+                let mut card = bounded_block(div()).flex().flex_col().child(header);
 
                 if expanded {
-                    let mut nested = div()
-                        .pl(logical_px(tokens::SPACING_S))
-                        .border_l_2()
-                        .border_color(to_rgba(theme.surface_border))
-                        .flex()
-                        .flex_col()
-                        .gap(logical_px(tokens::SPACING_XS));
+                    let mut nested = flat_work_group(&theme);
                     for idx in indices {
                         nested = nested.child(render_single_item(
                             shell,
@@ -1461,7 +2149,8 @@ fn render_timeline_items(
                 .flex()
                 .items_center()
                 .gap(logical_px(tokens::SPACING_XS))
-                .px(logical_px(tokens::SPACING_XS))
+                .px(logical_px(CHAT_CONTENT_PAD_X_PX))
+                .py(logical_px(4.0))
                 .child(
                     CreoIcon::new(CreoIconName::Sparkles)
                         .size(CreoIconSize::S)
@@ -1487,28 +2176,24 @@ fn render_timeline_items(
             .clone()
             .unwrap_or_else(|| "送信に失敗しました".to_string());
         elements.push(
-            CreoSurface::new()
-                .elevation(SurfaceElevation::Emphasis)
-                .padding(SurfacePadding::S)
-                .map_div(|d| {
-                    d.w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(logical_px(tokens::SPACING_S))
-                })
+            wrap_row(flat_figure(&theme, theme.semantic_error))
+                .justify_between()
+                .gap(logical_px(tokens::SPACING_S))
+                .child(wrapping_banner(BannerTone::Error, err_text, &theme).flex_1())
                 .child(
-                    CreoPill::new(SharedString::from(err_text))
-                        .variant(CreoPillVariant::Error)
-                        .size(CreoPillSize::S),
-                )
-                .child(
-                    CreoButton::new("chat-recover-submission", "入力欄に戻す")
-                        .variant(CreoButtonVariant::Secondary)
-                        .size(CreoButtonSize::S)
-                        .on_click(cx.listener(move |shell, _ev, window, cx| {
-                            shell.recover_failed_submission(&lane_owned, session_key, window, cx);
-                        })),
+                    fixed_slot(div()).child(
+                        CreoButton::new("chat-recover-submission", "入力欄に戻す")
+                            .variant(CreoButtonVariant::Secondary)
+                            .size(CreoButtonSize::S)
+                            .on_click(cx.listener(move |shell, _ev, window, cx| {
+                                shell.recover_failed_submission(
+                                    &lane_owned,
+                                    session_key,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
                 )
                 .into_any_element(),
         );
@@ -1537,24 +2222,20 @@ fn render_single_item(
             submission_id,
             ..
         } => {
-            let key = format!("user:{lane}:{session_key}:{id}");
-            let body = shell.chat_ui.text_cache.get_or_sync(
-                &key,
-                text,
-                tokens::TYPOGRAPHY_SIZE_S,
-                false,
-                None,
-                cx,
-            );
+            let prefix = format!("user:{lane}:{session_key}:{id}");
+            let copied_key = shell.chat_ui.copied_code_key.clone();
+            let on_link = VpShell::markdown_link_handler(Some(lane.to_string()), cx);
             let mut header = div()
+                .min_w_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(logical_px(tokens::SPACING_XS))
-                .child(
-                    CreoPill::new("You")
-                        .variant(CreoPillVariant::Brand)
-                        .size(CreoPillSize::S),
-                );
+                .child(super::user_icon::render_user_chat_badge(
+                    shell.ui.settings.user_chat_icon(),
+                    super::user_icon::user_chat_badge_id(lane, session_key, *id),
+                    &theme,
+                ));
             if *image_count > 0 {
                 header = header.child(
                     CreoPill::new(SharedString::from(format!("画像 {image_count} 枚")))
@@ -1569,17 +2250,15 @@ fn render_single_item(
                         .size(CreoPillSize::S),
                 );
             }
-            CreoSurface::new()
-                .elevation(SurfaceElevation::Emphasis)
-                .padding(SurfacePadding::S)
-                .map_div(|d| {
-                    d.w_full()
-                        .border_l_2()
-                        .border_color(to_rgba(theme.brand_primary))
-                        .flex()
-                        .flex_col()
-                        .gap(logical_px(tokens::SPACING_XS))
+            let mut buf_ctx = BufferRenderContext::new(&prefix, &mut shell.chat_ui.text_cache)
+                .with_copied_key(copied_key.as_deref())
+                .with_on_copy(|shell: &mut VpShell, block_id, _code, cx| {
+                    shell.chat_ui.copied_code_key = Some(block_id);
+                    cx.notify();
                 })
+                .with_on_link(on_link);
+            let body = MarkdownBuffer::parse(text).render(&mut buf_ctx, cx);
+            flat_user_band(&theme)
                 .child(header)
                 .child(body)
                 .into_any_element()
@@ -1602,33 +2281,37 @@ fn render_single_item(
                 return render_codex_interaction_card(shell, lane, session_key, chat, req, cx);
             }
 
+            // BufferRenderContext が shell を可変で借りる前に取っておく
+            let agent = shell.session_display_agent(lane, session_key);
+            let agent_model = shell.session_display_model(lane, session_key, chat);
             let prefix = format!("asst:{lane}:{session_key}:{id}");
             let copied_key = shell.chat_ui.copied_code_key.clone();
-            let md = render_markdown(
-                &prefix,
-                text,
-                &mut shell.chat_ui.text_cache,
-                copied_key.as_deref(),
-                |shell, block_id, _code, cx| {
+            let on_link = VpShell::markdown_link_handler(Some(lane.to_string()), cx);
+
+            // Engine に連動した Agent バッジ（User バッジの対）。文字は添えずアイコンだけ
+            let header = div()
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(super::user_icon::render_agent_chat_badge(
+                    &agent,
+                    agent_model.as_deref(),
+                    super::user_icon::agent_chat_badge_id(lane, session_key, *id),
+                    &theme,
+                ));
+
+            let mut buf_ctx = BufferRenderContext::new(&prefix, &mut shell.chat_ui.text_cache)
+                .with_copied_key(copied_key.as_deref())
+                .with_on_copy(|shell: &mut VpShell, block_id, _code, cx| {
                     shell.chat_ui.copied_code_key = Some(block_id);
                     cx.notify();
-                },
-                cx,
-            );
-
-            let mut card = CreoSurface::new()
-                .elevation(SurfaceElevation::Card)
-                .padding(SurfacePadding::S)
-                .map_div(|d| {
-                    d.w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(logical_px(tokens::SPACING_XS))
                 })
-                .child(md);
+                .with_on_link(on_link);
+            let md = MarkdownBuffer::parse(text).render(&mut buf_ctx, cx);
+            let mut card = flat_trunk(&theme).child(header).child(md);
 
             if !codex_questions.is_empty() {
-                let mut q_box = div()
+                let mut q_box = bounded_block(div())
                     .mt(logical_px(tokens::SPACING_XS))
                     .p(logical_px(tokens::SPACING_XS))
                     .rounded(logical_px(tokens::RADIUS_XS))
@@ -1645,7 +2328,7 @@ fn render_single_item(
                     );
                 for q in codex_questions {
                     q_box = q_box.child(
-                        div()
+                        bounded_block(div())
                             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                             .text_color(to_rgba(theme.text_primary))
                             .child(SharedString::from(q.question.clone())),
@@ -1653,81 +2336,85 @@ fn render_single_item(
                 }
                 card = card.child(q_box);
             }
-
             card.into_any_element()
         }
         ChatItem::Thinking { id, text } => {
             let item_id = *id;
-            let expanded = shell.chat_ui.expanded_thinking.contains(&item_id);
+            let think_key = (lane.to_string(), session_key, item_id);
+            let expanded = shell.chat_ui.expanded_thinking.contains(&think_key);
             let preview = format_one_liner(text, activity_max);
-            let mut box_el = CreoSurface::new()
-                .elevation(SurfaceElevation::Subtle)
-                .padding(SurfacePadding::Xs)
-                .map_div(|d| {
-                    d.w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(logical_px(tokens::SPACING_XS))
-                })
-                .child(
-                    div()
-                        .id(SharedString::from(format!("think-hdr-{item_id}")))
-                        .cursor_pointer()
-                        .w_full()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .flex()
-                        .items_center()
-                        .gap(logical_px(tokens::SPACING_XS))
-                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                            if !shell.chat_ui.expanded_thinking.remove(&item_id) {
-                                shell.chat_ui.expanded_thinking.insert(item_id);
-                            }
-                            cx.notify();
-                        }))
-                        .child(
-                            div().flex_shrink_0().child(
-                                CreoIcon::new(if expanded {
-                                    CreoIconName::ChevronDown
-                                } else {
-                                    CreoIconName::ChevronRight
-                                })
-                                .size(CreoIconSize::Xs)
-                                .rgb(theme.text_tertiary),
-                            ),
-                        )
-                        .child(
-                            div().flex_shrink_0().whitespace_nowrap().child(
-                                CreoPill::new("Thinking")
-                                    .variant(CreoPillVariant::Neutral)
-                                    .size(CreoPillSize::S),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .whitespace_nowrap()
-                                .truncate()
-                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                                .text_color(to_rgba(theme.text_tertiary))
-                                .child(SharedString::from(preview)),
+            // 稼働中 = いま流れている最後の item が自分
+            let thinking_live =
+                chat.is_streaming && chat.items.last().map(ChatItem::item_id) == Some(item_id);
+            let think_u = observe_pill(
+                shell,
+                lane,
+                session_key,
+                PillId::Thinking(item_id),
+                thinking_live,
+                cx,
+            );
+            let mut box_el = bounded_block(div()).flex().flex_col().child(
+                flat_work_header()
+                    .id(SharedString::from(format!("think-hdr-{item_id}")))
+                    .cursor_pointer()
+                    .hover(flat_hover(&theme))
+                    .flex()
+                    .items_center()
+                    .gap(logical_px(tokens::SPACING_XS))
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        if !shell.chat_ui.expanded_thinking.remove(&think_key) {
+                            shell.chat_ui.expanded_thinking.insert(think_key.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div().flex_shrink_0().child(
+                            CreoIcon::new(if expanded {
+                                CreoIconName::ChevronDown
+                            } else {
+                                CreoIconName::ChevronRight
+                            })
+                            .size(CreoIconSize::Xs)
+                            .rgb(theme.text_tertiary),
                         ),
-                );
+                    )
+                    .child(render_settle_pill(
+                        "Thinking",
+                        CreoIconName::Sparkles,
+                        PillTone::Neutral,
+                        think_u,
+                        &theme,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                            .text_color(to_rgba(theme.text_tertiary))
+                            .child(SharedString::from(preview)),
+                    ),
+            );
 
             if expanded {
-                let key = format!("think:{lane}:{session_key}:{item_id}");
+                let prefix = format!("think:{lane}:{session_key}:{item_id}");
+                let copied_key = shell.chat_ui.copied_code_key.clone();
+                let on_link = VpShell::markdown_link_handler(Some(lane.to_string()), cx);
                 let clamped = clamp_display_text(text, MAX_TOOL_DISPLAY_CHARS);
-                let entity = shell.chat_ui.text_cache.get_or_sync(
-                    &key,
-                    &clamped,
-                    tokens::TYPOGRAPHY_SIZE_XS,
-                    false,
-                    Some(to_hsla(theme.text_secondary)),
-                    cx,
-                );
-                box_el = box_el.child(div().pl(logical_px(tokens::SPACING_M)).child(entity));
+                let mut buf_ctx = BufferRenderContext::new(&prefix, &mut shell.chat_ui.text_cache)
+                    .with_copied_key(copied_key.as_deref())
+                    .with_on_copy(|shell: &mut VpShell, block_id, _code, cx| {
+                        shell.chat_ui.copied_code_key = Some(block_id);
+                        cx.notify();
+                    })
+                    .with_on_link(on_link);
+                let detail = MarkdownBuffer::parse(&clamped)
+                    .with_font_size(tokens::TYPOGRAPHY_SIZE_XS)
+                    .with_text_color(theme.text_secondary)
+                    .render(&mut buf_ctx, cx);
+                box_el = box_el.child(flat_work_detail(&theme).child(detail));
             }
             box_el.into_any_element()
         }
@@ -1744,33 +2431,33 @@ fn render_single_item(
             ..
         } => {
             let item_id = *id;
-            let expanded = shell.chat_ui.expanded_tools.contains(&item_id);
+            let tool_key = (lane.to_string(), session_key, item_id);
+            let expanded = shell.chat_ui.expanded_tools.contains(&tool_key);
             let raw_one_liner =
                 tool_one_liner_with_max(name, input, activity_max).unwrap_or_default();
             let one_liner = format_one_liner(&raw_one_liner, activity_max);
-            let (badge_label, badge_variant) = if *interrupted {
-                ("中断", CreoPillVariant::Warning)
-            } else if !*done {
-                ("実行中", CreoPillVariant::Brand)
-            } else if *error {
-                ("error", CreoPillVariant::Error)
-            } else {
-                ("✓", CreoPillVariant::Success)
-            };
+            let (badge_label, badge_tone, badge_active) =
+                tool_badge_pill(*done, *error, *interrupted);
+            let badge_u = observe_pill(
+                shell,
+                lane,
+                session_key,
+                PillId::Tool(item_id),
+                badge_active,
+                cx,
+            );
 
-            let mut header = div()
+            let mut header = flat_work_header()
                 .id(SharedString::from(format!("tool-hdr-{item_id}")))
                 .cursor_pointer()
-                .w_full()
-                .min_w_0()
-                .overflow_hidden()
+                .hover(flat_hover(&theme))
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(logical_px(tokens::SPACING_XS))
                 .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                    if !shell.chat_ui.expanded_tools.remove(&item_id) {
-                        shell.chat_ui.expanded_tools.insert(item_id);
+                    if !shell.chat_ui.expanded_tools.remove(&tool_key) {
+                        shell.chat_ui.expanded_tools.insert(tool_key.clone());
                     }
                     cx.notify();
                 }))
@@ -1811,21 +2498,25 @@ fn render_single_item(
                                 .child(SharedString::from(one_liner)),
                         ),
                 )
-                .child(
-                    div().flex_shrink_0().whitespace_nowrap().child(
-                        CreoPill::new(badge_label)
-                            .variant(badge_variant)
-                            .size(CreoPillSize::S),
-                    ),
-                );
+                .child(render_settle_pill(
+                    badge_label,
+                    CreoIconName::Wrench,
+                    badge_tone,
+                    badge_u,
+                    &theme,
+                ));
 
             if let Some(t) = task.as_ref() {
                 let t_line = format_one_liner(&t.summary_line(), status_max);
                 if !t_line.is_empty() {
+                    // 1 行 truncate の契約は保ったまま縮めるようにし、ヘッダ行（ステータスバッジ含む）を突き抜けない
                     header = header.child(
                         div()
-                            .flex_shrink_0()
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .max_w(gpui::relative(0.4))
                             .whitespace_nowrap()
+                            .truncate()
                             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                             .text_color(to_rgba(theme.text_tertiary))
                             .child(SharedString::from(t_line)),
@@ -1833,25 +2524,10 @@ fn render_single_item(
                 }
             }
 
-            let mut card = CreoSurface::new()
-                .elevation(SurfaceElevation::Subtle)
-                .padding(SurfacePadding::Xs)
-                .map_div(|d| {
-                    d.w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(logical_px(tokens::SPACING_XS))
-                })
-                .child(header);
+            let mut card = bounded_block(div()).flex().flex_col().child(header);
 
             if expanded {
-                let mut detail = div()
-                    .w_full()
-                    .pl(logical_px(tokens::SPACING_M))
-                    .flex()
-                    .flex_col()
-                    .gap(logical_px(tokens::SPACING_XS));
+                let mut detail = flat_work_detail(&theme);
 
                 if !input.is_null() {
                     let raw =
@@ -1992,17 +2668,7 @@ fn render_single_item(
                 Some(to_hsla(theme.semantic_error)),
                 cx,
             );
-            CreoSurface::new()
-                .elevation(SurfaceElevation::Emphasis)
-                .padding(SurfacePadding::S)
-                .map_div(|d| {
-                    d.w_full()
-                        .border_l_2()
-                        .border_color(to_rgba(theme.semantic_error))
-                        .flex()
-                        .flex_col()
-                        .gap(logical_px(tokens::SPACING_XS))
-                })
+            flat_figure(&theme, theme.semantic_error)
                 .child(
                     CreoPill::new("Engine Error")
                         .variant(CreoPillVariant::Error)
@@ -2030,10 +2696,7 @@ fn render_question_prompt_card(
     let theme = cx.creo_theme();
 
     if answered {
-        let mut summary = CreoSurface::new()
-            .elevation(SurfaceElevation::Subtle)
-            .padding(SurfacePadding::S)
-            .map_div(|d| d.w_full().flex().flex_col().gap(logical_px(4.0)));
+        let mut summary = flat_quiet_band();
         if expired || decision == Some(PromptDecision::Deny) {
             summary = summary.child(
                 CreoPill::new(if expired {
@@ -2048,17 +2711,17 @@ fn render_question_prompt_card(
             for q in questions {
                 let ans = answers.get(&q.question).cloned().unwrap_or_default();
                 summary = summary.child(
-                    div()
-                        .flex()
-                        .items_center()
+                    wrap_row(div())
                         .gap(logical_px(tokens::SPACING_XS))
                         .child(
-                            CreoPill::new(SharedString::from(q.header.clone()))
-                                .variant(CreoPillVariant::Neutral)
-                                .size(CreoPillSize::S),
+                            header_pill_slot(div()).child(
+                                CreoPill::new(SharedString::from(q.header.clone()))
+                                    .variant(CreoPillVariant::Neutral)
+                                    .size(CreoPillSize::S),
+                            ),
                         )
                         .child(
-                            div()
+                            wrap_text_slot(div())
                                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
                                 .text_color(to_rgba(theme.text_primary))
                                 .child(SharedString::from(ans)),
@@ -2102,7 +2765,10 @@ fn render_question_prompt_card(
         }
         resolved_map.insert(q.question.clone(), resolved);
 
-        let mut opts_row = div().flex().flex_wrap().gap(logical_px(tokens::SPACING_XS));
+        let mut opts_row = bounded_block(div())
+            .flex()
+            .flex_wrap()
+            .gap(logical_px(tokens::SPACING_XS));
 
         for (o_idx, opt) in q.options.iter().enumerate() {
             let is_sel = selected_labels.iter().any(|l| l == &opt.label);
@@ -2116,13 +2782,12 @@ fn render_question_prompt_card(
                 format!("{} — {}", opt.label, opt.description)
             };
             opts_row = opts_row.child(
-                CreoButton::new(
+                wrapping_choice_button(
                     SharedString::from(format!("q-opt-{request_id}-{q_idx}-{o_idx}")),
-                    SharedString::from(btn_label),
+                    btn_label,
+                    is_sel,
+                    &theme,
                 )
-                .variant(CreoButtonVariant::Secondary)
-                .size(CreoButtonSize::S)
-                .selected(is_sel)
                 .on_click(cx.listener(move |shell, _ev, _win, cx| {
                     let entry = shell
                         .chat_ui
@@ -2152,13 +2817,12 @@ fn render_question_prompt_card(
             let q_key = q.question.clone();
             let multi = q.multi_select;
             opts_row = opts_row.child(
-                CreoButton::new(
+                wrapping_choice_button(
                     SharedString::from(format!("q-other-{request_id}-{q_idx}")),
                     "Other — 自分で書く",
+                    other_selected,
+                    &theme,
                 )
-                .variant(CreoButtonVariant::Secondary)
-                .size(CreoButtonSize::S)
-                .selected(other_selected)
                 .on_click(cx.listener(move |shell, _ev, _win, cx| {
                     let entry = shell
                         .chat_ui
@@ -2182,26 +2846,26 @@ fn render_question_prompt_card(
             );
         }
 
-        let mut q_el = div()
+        let mut q_el = bounded_block(div())
             .flex()
             .flex_col()
             .gap(logical_px(tokens::SPACING_XS))
             .child(
-                div()
-                    .flex()
-                    .items_center()
+                wrap_row(div())
                     .gap(logical_px(tokens::SPACING_XS))
                     .child(
-                        CreoPill::new(SharedString::from(if q.header.is_empty() {
-                            "質問".to_string()
-                        } else {
-                            q.header.clone()
-                        }))
-                        .variant(CreoPillVariant::Brand)
-                        .size(CreoPillSize::S),
+                        header_pill_slot(div()).child(
+                            CreoPill::new(SharedString::from(if q.header.is_empty() {
+                                "質問".to_string()
+                            } else {
+                                q.header.clone()
+                            }))
+                            .variant(CreoPillVariant::Brand)
+                            .size(CreoPillSize::S),
+                        ),
                     )
                     .child(
-                        div()
+                        wrap_text_slot(div())
                             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(to_rgba(theme.text_primary))
@@ -2223,17 +2887,7 @@ fn render_question_prompt_card(
     let lane_cancel = lane.to_string();
     let req_cancel = request_id.to_string();
 
-    let mut card = CreoSurface::new()
-        .elevation(SurfaceElevation::Card)
-        .padding(SurfacePadding::M)
-        .map_div(|d| {
-            d.w_full()
-                .border_l_2()
-                .border_color(to_rgba(theme.brand_primary))
-                .flex()
-                .flex_col()
-                .gap(logical_px(tokens::SPACING_S))
-        });
+    let mut card = flat_figure(&theme, theme.brand_primary).gap(logical_px(tokens::SPACING_S));
 
     for qb in question_blocks {
         card = card.child(qb);
@@ -2307,22 +2961,17 @@ fn render_permission_card(
                 _ => "✓ 許可",
             }
         };
-        return CreoSurface::new()
-            .elevation(SurfaceElevation::Subtle)
-            .padding(SurfacePadding::S)
-            .map_div(|d| {
-                d.w_full()
-                    .flex()
-                    .items_center()
-                    .gap(logical_px(tokens::SPACING_XS))
-            })
+        return wrap_row(flat_quiet_band())
+            .gap(logical_px(tokens::SPACING_XS))
             .child(
-                CreoPill::new(SharedString::from(title.to_string()))
-                    .variant(CreoPillVariant::Neutral)
-                    .size(CreoPillSize::S),
+                header_pill_slot(div()).child(
+                    CreoPill::new(SharedString::from(title.to_string()))
+                        .variant(CreoPillVariant::Neutral)
+                        .size(CreoPillSize::S),
+                ),
             )
             .child(
-                div()
+                wrap_text_slot(div())
                     .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
                     .text_color(to_rgba(theme.text_secondary))
                     .child(verdict),
@@ -2414,41 +3063,30 @@ fn render_permission_card(
         })),
     );
 
-    let mut card = CreoSurface::new()
-        .elevation(SurfaceElevation::Card)
-        .padding(SurfacePadding::M)
-        .map_div(|d| {
-            d.w_full()
-                .border_l_2()
-                .border_color(to_rgba(theme.semantic_warning))
-                .flex()
-                .flex_col()
-                .gap(logical_px(tokens::SPACING_XS))
-        })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(logical_px(tokens::SPACING_XS))
-                .child(
+    let mut card = flat_figure(&theme, theme.semantic_warning).child(
+        wrap_row(div())
+            .gap(logical_px(tokens::SPACING_XS))
+            .child(
+                fixed_slot(div()).child(
                     CreoPill::new("Tool 承認")
                         .variant(CreoPillVariant::Warning)
                         .size(CreoPillSize::S),
-                )
-                .child(
-                    div()
-                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(to_rgba(theme.text_primary))
-                        .child(SharedString::from(format!(
-                            "{title} の実行を許可しますか？"
-                        ))),
                 ),
-        );
+            )
+            .child(
+                wrap_text_slot(div())
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(to_rgba(theme.text_primary))
+                    .child(SharedString::from(format!(
+                        "{title} の実行を許可しますか？"
+                    ))),
+            ),
+    );
 
     if let Some(desc) = perm.description.as_deref().filter(|s| !s.is_empty()) {
         card = card.child(
-            div()
+            bounded_block(div())
                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                 .text_color(to_rgba(theme.text_secondary))
                 .child(SharedString::from(desc.to_string())),
@@ -2479,22 +3117,17 @@ fn render_plan_approval_card(
         } else {
             "✓ 承認"
         };
-        return CreoSurface::new()
-            .elevation(SurfaceElevation::Subtle)
-            .padding(SurfacePadding::S)
-            .map_div(|d| {
-                d.w_full()
-                    .flex()
-                    .items_center()
-                    .gap(logical_px(tokens::SPACING_XS))
-            })
+        return wrap_row(flat_quiet_band())
+            .gap(logical_px(tokens::SPACING_XS))
             .child(
-                CreoPill::new("Plan")
-                    .variant(CreoPillVariant::Brand)
-                    .size(CreoPillSize::S),
+                fixed_slot(div()).child(
+                    CreoPill::new("Plan")
+                        .variant(CreoPillVariant::Brand)
+                        .size(CreoPillSize::S),
+                ),
             )
             .child(
-                div()
+                wrap_text_slot(div())
                     .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
                     .text_color(to_rgba(theme.text_secondary))
                     .child(verdict),
@@ -2516,34 +3149,24 @@ fn render_plan_approval_card(
 
     let prefix = format!("plan-card:{lane}:{session_key}:{request_id}");
     let copied_key = shell.chat_ui.copied_code_key.clone();
-    let body = render_markdown(
-        &prefix,
-        &plan_text,
-        &mut shell.chat_ui.text_cache,
-        copied_key.as_deref(),
-        |shell, block_id, _code, cx| {
-            shell.chat_ui.copied_code_key = Some(block_id);
-            cx.notify();
-        },
-        cx,
-    );
+    let on_link = VpShell::markdown_link_handler(Some(lane.to_string()), cx);
 
     let lane_allow = lane.to_string();
     let req_allow = request_id.to_string();
     let lane_deny = lane.to_string();
     let req_deny = request_id.to_string();
 
-    CreoSurface::new()
-        .elevation(SurfaceElevation::Card)
-        .padding(SurfacePadding::M)
-        .map_div(|d| {
-            d.w_full()
-                .border_l_2()
-                .border_color(to_rgba(theme.brand_primary))
-                .flex()
-                .flex_col()
-                .gap(logical_px(tokens::SPACING_S))
+    let mut buf_ctx = BufferRenderContext::new(&prefix, &mut shell.chat_ui.text_cache)
+        .with_copied_key(copied_key.as_deref())
+        .with_on_copy(|shell: &mut VpShell, block_id, _code, cx| {
+            shell.chat_ui.copied_code_key = Some(block_id);
+            cx.notify();
         })
+        .with_on_link(on_link);
+    let body = MarkdownBuffer::parse(&plan_text).render(&mut buf_ctx, cx);
+
+    flat_figure(&theme, theme.brand_primary)
+        .gap(logical_px(tokens::SPACING_S))
         .child(
             CreoPill::new("Plan 承認")
                 .variant(CreoPillVariant::Brand)
@@ -2595,60 +3218,65 @@ fn render_plan_approval_card(
         .into_any_element()
 }
 
-fn render_subagent_dock(chat: &ChatState, cx: &mut Context<VpShell>) -> Option<AnyElement> {
+/// Composer 直上の Subagent 連動チップ（1 行・地トーン）。
+/// Rsidebar で Subagents タブを見ている間は重複するので出さない。クリックで同タブを開く。
+fn render_subagent_dock(
+    shell: &VpShell,
+    chat: &ChatState,
+    cx: &mut Context<VpShell>,
+) -> Option<AnyElement> {
     let running = chat.running_subagents();
-    if running.is_empty() {
+    if !crate::ui::rrail::composer_subagent_chip_visible(
+        shell.rrail_ui.open,
+        shell.rrail_ui.active_tab,
+        running.len(),
+    ) {
         return None;
     }
     let theme = cx.creo_theme();
-    let mut row = div()
-        .w_full()
-        .px(logical_px(tokens::SPACING_M))
-        .py(logical_px(tokens::SPACING_XS))
-        .bg(to_rgba(theme.surface_bg_subtle))
-        .border_t_1()
-        .border_color(to_rgba(theme.surface_border_subtle))
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(logical_px(tokens::SPACING_S))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(logical_px(4.0))
-                .child(
-                    CreoIcon::new(CreoIconName::Cpu)
-                        .size(CreoIconSize::Xs)
-                        .rgb(theme.brand_primary),
-                )
-                .child(
-                    div()
-                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(to_rgba(theme.text_secondary))
-                        .child("Subagents"),
-                ),
-        );
-
-    for agent in running {
-        let detail = agent
-            .task
-            .as_ref()
-            .map(|t| t.summary_line())
-            .filter(|s| !s.is_empty());
-        let label = match detail {
-            Some(d) => format!("{} · {}", agent.title, d),
-            None => agent.title,
-        };
-        row = row.child(
-            CreoPill::new(SharedString::from(label))
-                .variant(CreoPillVariant::Info)
-                .size(CreoPillSize::S),
-        );
-    }
-
-    Some(row.into_any_element())
+    let label = crate::ui::rrail_subagents::subagent_chip_label(&running);
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    Some(
+        div()
+            .id("ws-subagent-chip")
+            .role(gpui::Role::Button)
+            .aria_label("Subagents パネルを開く")
+            .cursor_pointer()
+            .w_full()
+            .flex_shrink_0()
+            .px(logical_px(CHAT_CONTENT_PAD_X_PX))
+            .py(logical_px(4.0))
+            .bg(to_rgba(theme.surface_bg_subtle))
+            .border_t_1()
+            .border_color(to_rgba(theme.surface_border_subtle))
+            .hover(move |s| s.bg(hover_bg))
+            .flex()
+            .items_center()
+            .gap(logical_px(6.0))
+            .on_click(cx.listener(|shell, _ev, _win, cx| {
+                shell.open_rrail_subagents(cx);
+            }))
+            .child(
+                CreoIcon::new(CreoIconName::Cpu)
+                    .size(CreoIconSize::Xs)
+                    .rgb(theme.brand_primary),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(theme.text_secondary))
+                    .child(SharedString::from(label)),
+            )
+            .child(
+                CreoIcon::new(CreoIconName::ChevronRight)
+                    .size(CreoIconSize::Xs)
+                    .rgb(theme.text_tertiary),
+            )
+            .into_any_element(),
+    )
 }
 
 fn render_codex_dock(
@@ -2681,15 +3309,7 @@ fn render_codex_dock(
     }
 
     let theme = cx.creo_theme();
-    let mut col = div()
-        .w_full()
-        .px(logical_px(tokens::SPACING_M))
-        .py(logical_px(tokens::SPACING_XS))
-        .border_t_1()
-        .border_color(to_rgba(theme.surface_border_subtle))
-        .flex()
-        .flex_col()
-        .gap(logical_px(tokens::SPACING_XS));
+    let mut col = codex_dock_outer();
 
     for req in &unmatched_requests {
         col = col.child(render_codex_interaction_card(
@@ -2702,43 +3322,47 @@ fn render_codex_dock(
         ));
     }
 
-    if let Some(err) = chat.codex_input_error.as_deref() {
-        let mut err_row = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(logical_px(tokens::SPACING_S))
-            .child(
-                CreoPill::new(SharedString::from(err.to_string()))
-                    .variant(CreoPillVariant::Error)
-                    .size(CreoPillSize::S),
-            );
-        if chat.failed_codex_input.is_some() {
-            let lane_rec = lane.to_string();
-            err_row = err_row.child(
-                CreoButton::new("cx-recover-input", "入力欄に戻す")
-                    .variant(CreoButtonVariant::Secondary)
-                    .size(CreoButtonSize::S)
-                    .on_click(cx.listener(move |shell, _ev, window, cx| {
-                        shell.recover_failed_codex_input(&lane_rec, session_key, window, cx);
-                    })),
-            );
+    if chat.codex_input_error.is_some() || has_queue {
+        let mut band = codex_dock_band(&theme);
+        if let Some(err) = chat.codex_input_error.as_deref() {
+            let mut err_row = bounded_block(wrap_row(div()))
+                .justify_between()
+                .gap(logical_px(tokens::SPACING_S))
+                .child(wrapping_banner(BannerTone::Error, err.to_string(), &theme).flex_1());
+            if chat.failed_codex_input.is_some() {
+                let lane_rec = lane.to_string();
+                err_row = err_row.child(
+                    fixed_slot(div()).child(
+                        CreoButton::new("cx-recover-input", "入力欄に戻す")
+                            .variant(CreoButtonVariant::Secondary)
+                            .size(CreoButtonSize::S)
+                            .on_click(cx.listener(move |shell, _ev, window, cx| {
+                                shell.recover_failed_codex_input(
+                                    &lane_rec,
+                                    session_key,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
+                );
+            }
+            band = band.child(err_row);
         }
-        col = col.child(err_row);
-    }
 
-    if let Some(queue) = chat.codex_queue.as_ref()
-        && (!queue.items.is_empty() || queue.error.is_some())
-    {
-        col = col.child(render_codex_queue_bar(
-            shell,
-            lane,
-            session_key,
-            chat,
-            queue,
-            cx,
-        ));
+        if let Some(queue) = chat.codex_queue.as_ref()
+            && (!queue.items.is_empty() || queue.error.is_some())
+        {
+            band = band.child(render_codex_queue_bar(
+                shell,
+                lane,
+                session_key,
+                chat,
+                queue,
+                cx,
+            ));
+        }
+        col = col.child(band);
     }
 
     Some(col.into_any_element())
@@ -2757,23 +3381,11 @@ fn render_codex_interaction_card(
     let error = chat.codex_interactions.errors.get(&req.request_id).cloned();
     let drafts = chat.codex_interactions.draft_for(&req.request_id);
 
-    let mut card = CreoSurface::new()
-        .elevation(SurfaceElevation::Card)
-        .padding(SurfacePadding::M)
-        .map_div(|d| {
-            d.w_full()
-                .border_l_2()
-                .border_color(to_rgba(theme.semantic_warning))
-                .flex()
-                .flex_col()
-                .gap(logical_px(tokens::SPACING_XS))
-        })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(logical_px(tokens::SPACING_XS))
-                .child(
+    let mut card = flat_figure(&theme, theme.semantic_warning).child(
+        wrap_row(div())
+            .gap(logical_px(tokens::SPACING_XS))
+            .child(
+                header_pill_slot(div()).child(
                     CreoPill::new(SharedString::from(if req.kind.is_empty() {
                         "Codex".to_string()
                     } else {
@@ -2781,15 +3393,16 @@ fn render_codex_interaction_card(
                     }))
                     .variant(CreoPillVariant::Warning)
                     .size(CreoPillSize::S),
-                )
-                .child(
-                    div()
-                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(to_rgba(theme.text_primary))
-                        .child(SharedString::from(req.title.clone())),
                 ),
-        );
+            )
+            .child(
+                wrap_text_slot(div())
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(to_rgba(theme.text_primary))
+                    .child(SharedString::from(req.title.clone())),
+            ),
+    );
 
     if !req.details.is_empty() {
         let det_key = format!("codex-det:{lane}:{session_key}:{}", req.request_id);
@@ -2810,7 +3423,7 @@ fn render_codex_interaction_card(
     {
         if !elic.server_name.is_empty() || !elic.message.is_empty() {
             card = card.child(
-                div()
+                bounded_block(div())
                     .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
                     .text_color(to_rgba(theme.text_primary))
                     .child(SharedString::from(format!(
@@ -2826,12 +3439,12 @@ fn render_codex_interaction_card(
             let completed = drafts.get("url-complete").map(String::as_str) == Some("true");
             card = card
                 .child(
-                    CreoButton::new(
+                    wrapping_choice_button(
                         SharedString::from(format!("mcp-url-{}", req.request_id)),
-                        SharedString::from(format!("外部ページを開く: {}", head_line(&url, 48))),
+                        format!("外部ページを開く: {}", head_line(&url, 48)),
+                        false,
+                        &theme,
                     )
-                    .variant(CreoButtonVariant::Secondary)
-                    .size(CreoButtonSize::S)
                     .on_click(cx.listener(move |shell, _ev, _win, _cx| {
                         shell.open_external_url(open_url.clone());
                     })),
@@ -2849,7 +3462,7 @@ fn render_codex_interaction_card(
                     .size(CreoButtonSize::S)
                     .selected(completed)
                     .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                        shell.set_active_codex_draft(
+                        shell.set_codex_draft(
                             &req_id,
                             "url-complete",
                             if completed { "false" } else { "true" }.to_string(),
@@ -2874,12 +3487,12 @@ fn render_codex_interaction_card(
                 cx,
             );
             card = card.child(
-                div()
+                bounded_block(div())
                     .flex()
                     .flex_col()
                     .gap(logical_px(2.0))
                     .child(
-                        div()
+                        bounded_block(div())
                             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                             .text_color(to_rgba(theme.text_secondary))
                             .child(SharedString::from(format!(
@@ -3021,12 +3634,7 @@ fn render_codex_interaction_card(
                                 .selected(cur_scope == "turn")
                                 .on_click(cx.listener(
                                     move |shell, _ev, _win, cx| {
-                                        shell.set_active_codex_draft(
-                                            &req_t,
-                                            "scope",
-                                            "turn".into(),
-                                            cx,
-                                        );
+                                        shell.set_codex_draft(&req_t, "scope", "turn".into(), cx);
                                     },
                                 )),
                             )
@@ -3040,7 +3648,7 @@ fn render_codex_interaction_card(
                                 .selected(cur_scope == "session")
                                 .on_click(cx.listener(
                                     move |shell, _ev, _win, cx| {
-                                        shell.set_active_codex_draft(
+                                        shell.set_codex_draft(
                                             &req_s,
                                             "scope",
                                             "session".into(),
@@ -3053,20 +3661,15 @@ fn render_codex_interaction_card(
                 } else {
                     let checked = drafts.get(&q.id).map(String::as_str) == Some("allow");
                     card = card.child(
-                        CreoButton::new(
+                        wrapping_choice_button(
                             SharedString::from(format!("cx-perm-{}-{}", req.request_id, q.id)),
-                            SharedString::from(format!(
-                                "{} {}",
-                                if checked { "☑" } else { "☐" },
-                                q.question
-                            )),
+                            format!("{} {}", if checked { "☑" } else { "☐" }, q.question),
+                            checked,
+                            &theme,
                         )
-                        .variant(CreoButtonVariant::Secondary)
-                        .size(CreoButtonSize::S)
-                        .selected(checked)
                         .on_click(cx.listener(
                             move |shell, _ev, _win, cx| {
-                                shell.set_active_codex_draft(
+                                shell.set_codex_draft(
                                     &req_id,
                                     &q_id,
                                     if checked { "deny" } else { "allow" }.into(),
@@ -3078,30 +3681,36 @@ fn render_codex_interaction_card(
                 }
             } else {
                 let cur = drafts.get(&q.id).cloned().unwrap_or_default();
-                let mut q_box = div().flex().flex_col().gap(logical_px(4.0)).child(
-                    div()
-                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                        .text_color(to_rgba(theme.text_primary))
-                        .child(SharedString::from(q.question.clone())),
-                );
+                let mut q_box = bounded_block(div())
+                    .flex()
+                    .flex_col()
+                    .gap(logical_px(4.0))
+                    .child(
+                        bounded_block(div())
+                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                            .text_color(to_rgba(theme.text_primary))
+                            .child(SharedString::from(q.question.clone())),
+                    );
                 if !q.options.is_empty() {
-                    let mut opts = div().flex().flex_wrap().gap(logical_px(tokens::SPACING_XS));
+                    let mut opts = bounded_block(div())
+                        .flex()
+                        .flex_wrap()
+                        .gap(logical_px(tokens::SPACING_XS));
                     for (idx, opt) in q.options.iter().enumerate() {
                         let req_id = req.request_id.clone();
                         let q_id = q.id.clone();
                         let lbl = opt.label.clone();
                         let is_sel = cur == opt.label;
                         opts = opts.child(
-                            CreoButton::new(
+                            wrapping_choice_button(
                                 SharedString::from(format!(
                                     "cx-qopt-{}-{}-{idx}",
                                     req.request_id, q.id
                                 )),
-                                SharedString::from(opt.label.clone()),
+                                opt.label.clone(),
+                                is_sel,
+                                &theme,
                             )
-                            .variant(CreoButtonVariant::Secondary)
-                            .size(CreoButtonSize::S)
-                            .selected(is_sel)
                             .on_click(cx.listener(
                                 move |shell, _ev, win, cx| {
                                     if let Some(ent) = shell
@@ -3114,7 +3723,7 @@ fn render_codex_interaction_card(
                                             input.set_text(lbl.clone(), win, cx);
                                         });
                                     }
-                                    shell.set_active_codex_draft(&req_id, &q_id, lbl.clone(), cx);
+                                    shell.set_codex_draft(&req_id, &q_id, lbl.clone(), cx);
                                 },
                             )),
                         );
@@ -3163,6 +3772,7 @@ fn render_codex_interaction_card(
         card = card.child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(logical_px(tokens::SPACING_S))
                 .child(
@@ -3216,11 +3826,7 @@ fn render_codex_interaction_card(
     }
 
     if let Some(err) = error {
-        card = card.child(
-            CreoPill::new(SharedString::from(err))
-                .variant(CreoPillVariant::Error)
-                .size(CreoPillSize::S),
-        );
+        card = card.child(wrapping_banner(BannerTone::Error, err, &theme));
     }
 
     card.into_any_element()
@@ -3238,30 +3844,28 @@ fn render_codex_queue_bar(
     let codex_busy = chat.codex_input_request.is_some();
     let queue_disabled = codex_busy || !queue.ready;
 
-    let mut title_group = div()
-        .flex()
-        .items_center()
+    let mut title_group = wrap_text_slot(wrap_row(div()))
         .gap(logical_px(tokens::SPACING_XS))
         .child(
-            CreoPill::new(SharedString::from(format!(
-                "応答後に送信 · {}件",
-                queue.items.len()
-            )))
-            .variant(CreoPillVariant::Info)
-            .size(CreoPillSize::S),
+            fixed_slot(div()).child(
+                CreoPill::new(SharedString::from(format!(
+                    "応答後に送信 · {}件",
+                    queue.items.len()
+                )))
+                .variant(CreoPillVariant::Info)
+                .size(CreoPillSize::S),
+            ),
         );
     if !queue.ready {
         title_group = title_group.child(
-            div()
+            wrap_text_slot(div())
                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                 .text_color(to_rgba(theme.text_tertiary))
                 .child("一覧を更新中…"),
         );
     }
 
-    let mut heading = div()
-        .flex()
-        .items_center()
+    let mut heading = wrap_row(div())
         .justify_between()
         .gap(logical_px(tokens::SPACING_XS))
         .child(title_group);
@@ -3270,34 +3874,28 @@ fn render_codex_queue_bar(
         let lane_ref = lane.to_string();
         let thread_ref = queue.thread_id.clone();
         heading = heading.child(
-            CreoButton::new("cxq-refresh", "再取得")
-                .variant(CreoButtonVariant::Secondary)
-                .size(CreoButtonSize::S)
-                .disabled(codex_busy)
-                .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                    shell.send_codex_input(
-                        lane_ref.clone(),
-                        session_key,
-                        thread_ref.clone(),
-                        build_codex_queue_refresh_payload(),
-                        cx,
-                    );
-                })),
+            fixed_slot(div()).child(
+                CreoButton::new("cxq-refresh", "再取得")
+                    .variant(CreoButtonVariant::Secondary)
+                    .size(CreoButtonSize::S)
+                    .disabled(codex_busy)
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell.send_codex_input(
+                            lane_ref.clone(),
+                            session_key,
+                            thread_ref.clone(),
+                            build_codex_queue_refresh_payload(),
+                            cx,
+                        );
+                    })),
+            ),
         );
     }
 
-    let mut box_el = CreoSurface::new()
-        .elevation(SurfaceElevation::Subtle)
-        .padding(SurfacePadding::S)
-        .map_div(|d| d.w_full().flex().flex_col().gap(logical_px(4.0)))
-        .child(heading);
+    let mut box_el = flat_dock().child(heading);
 
     if let Some(err) = queue.error.as_deref() {
-        box_el = box_el.child(
-            CreoPill::new(SharedString::from(err.to_string()))
-                .variant(CreoPillVariant::Error)
-                .size(CreoPillSize::S),
-        );
+        box_el = box_el.child(wrapping_banner(BannerTone::Error, err.to_string(), &theme));
     }
 
     let total = queue.items.len();
@@ -3320,15 +3918,14 @@ fn render_codex_queue_bar(
             let id_cancel = item.id.clone();
 
             box_el = box_el.child(
-                div()
-                    .w_full()
+                bounded_block(div())
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(logical_px(tokens::SPACING_XS))
-                    .child(div().flex_1().min_w_0().child(edit_entity))
+                    .child(wrap_text_slot(div()).overflow_x_hidden().child(edit_entity))
                     .child(
-                        div()
+                        fixed_slot(div())
                             .flex()
                             .items_center()
                             .gap(logical_px(4.0))
@@ -3398,7 +3995,7 @@ fn render_codex_queue_bar(
 
         let can_start = !queue_disabled && !chat.is_streaming && queue.turn_id.is_none();
 
-        let mut actions = div()
+        let mut actions = fixed_slot(div())
             .flex()
             .items_center()
             .gap(logical_px(4.0))
@@ -3408,7 +4005,7 @@ fn render_codex_queue_bar(
                     .size(CreoButtonSize::S)
                     .disabled(!can_start)
                     .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                        shell.request_chat_scroll_to_bottom();
+                        shell.request_chat_scroll_to_bottom(&lane_start, session_key);
                         shell.send_codex_input(
                             lane_start.clone(),
                             session_key,
@@ -3494,16 +4091,14 @@ fn render_codex_queue_bar(
         );
 
         box_el = box_el.child(
-            div()
-                .w_full()
+            bounded_block(div())
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(logical_px(tokens::SPACING_XS))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
+                    wrap_text_slot(div())
+                        .overflow_x_hidden()
                         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                         .text_color(to_rgba(theme.text_primary))
                         .child(SharedString::from(head_line(&item.text, 100))),
@@ -3527,36 +4122,35 @@ fn render_pending_followup_dock(
     }
     let theme = cx.creo_theme();
     let total = chat.pending_followups.len();
-    let composer_has_draft = !shell.chat_input.read(cx).text().trim().is_empty()
+    let composer_has_draft = !shell
+        .chat_input_text(lane, session_key, cx)
+        .trim()
+        .is_empty()
         || !shell
             .chat_ui
             .attached_images_for(lane, session_key)
             .is_empty();
 
-    let mut header_row = div()
-        .flex()
-        .items_center()
+    let mut header_row = wrap_row(div())
         .justify_between()
         .gap(logical_px(tokens::SPACING_XS))
         .child(
-            CreoPill::new(SharedString::from(format!("応答後に送信 · {total}件")))
-                .variant(CreoPillVariant::Warning)
-                .size(CreoPillSize::S),
+            fixed_slot(div()).child(
+                CreoPill::new(SharedString::from(format!("応答後に送信 · {total}件")))
+                    .variant(CreoPillVariant::Warning)
+                    .size(CreoPillSize::S),
+            ),
         );
     if composer_has_draft {
         header_row = header_row.child(
-            div()
+            wrap_text_slot(div())
                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                 .text_color(to_rgba(theme.text_tertiary))
                 .child("入力欄が空のとき「編集」で戻せます"),
         );
     }
 
-    let mut card = CreoSurface::new()
-        .elevation(SurfaceElevation::Subtle)
-        .padding(SurfacePadding::S)
-        .map_div(|d| d.w_full().flex().flex_col().gap(logical_px(4.0)))
-        .child(header_row);
+    let mut card = flat_dock().child(header_row);
 
     for (idx, item) in chat.pending_followups.iter().enumerate() {
         let item_id = item.id;
@@ -3565,16 +4159,14 @@ fn render_pending_followup_dock(
         let lane_down = lane.to_string();
         let lane_del = lane.to_string();
 
-        let mut summary = div()
-            .flex_1()
-            .min_w_0()
+        let mut summary = wrap_text_slot(div())
+            .overflow_x_hidden()
             .flex()
             .items_center()
             .gap(logical_px(tokens::SPACING_XS))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
+                wrap_text_slot(div())
+                    .overflow_x_hidden()
                     .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                     .text_color(to_rgba(theme.text_primary))
                     .child(SharedString::from(head_line(&item.text, 100))),
@@ -3582,21 +4174,33 @@ fn render_pending_followup_dock(
 
         if !item.images.is_empty() {
             summary = summary.child(
-                CreoPill::new(SharedString::from(format!("画像 {}枚", item.images.len())))
-                    .variant(CreoPillVariant::Info)
-                    .size(CreoPillSize::S),
+                fixed_slot(div()).child(
+                    CreoPill::new(SharedString::from(format!("画像 {}枚", item.images.len())))
+                        .variant(CreoPillVariant::Info)
+                        .size(CreoPillSize::S),
+                ),
             );
         }
 
-        let mut actions = div().flex().items_center().gap(logical_px(4.0)).child(
-            CreoButton::new(SharedString::from(format!("pf-edit-{item_id}")), "編集")
-                .variant(CreoButtonVariant::Ghost)
-                .size(CreoButtonSize::S)
-                .disabled(composer_has_draft)
-                .on_click(cx.listener(move |shell, _ev, window, cx| {
-                    shell.edit_pending_followup_item(&lane_edit, session_key, item_id, window, cx);
-                })),
-        );
+        let mut actions = fixed_slot(div())
+            .flex()
+            .items_center()
+            .gap(logical_px(4.0))
+            .child(
+                CreoButton::new(SharedString::from(format!("pf-edit-{item_id}")), "編集")
+                    .variant(CreoButtonVariant::Ghost)
+                    .size(CreoButtonSize::S)
+                    .disabled(composer_has_draft)
+                    .on_click(cx.listener(move |shell, _ev, window, cx| {
+                        shell.edit_pending_followup_item(
+                            &lane_edit,
+                            session_key,
+                            item_id,
+                            window,
+                            cx,
+                        );
+                    })),
+            );
 
         if total > 1 {
             actions = actions
@@ -3630,8 +4234,7 @@ fn render_pending_followup_dock(
         );
 
         card = card.child(
-            div()
-                .w_full()
+            bounded_block(div())
                 .flex()
                 .items_center()
                 .justify_between()
@@ -3642,9 +4245,8 @@ fn render_pending_followup_dock(
     }
 
     Some(
-        div()
-            .w_full()
-            .px(logical_px(tokens::SPACING_M))
+        bounded_block(div())
+            .px(logical_px(CHAT_CONTENT_PAD_X_PX))
             .py(logical_px(tokens::SPACING_XS))
             .border_t_1()
             .border_color(to_rgba(theme.surface_border_subtle))
@@ -3653,19 +4255,147 @@ fn render_pending_followup_dock(
     )
 }
 
+/// Slash 補完のカード。行は mouse_down で確定する（click だと先に textarea の blur が走る）。
+fn render_slash_popup(
+    popup: &SlashPopup,
+    lane: &str,
+    session_key: u32,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = cx.creo_theme();
+    let mut card = div()
+        .id("chat-slash-popup")
+        .w_full()
+        .flex()
+        .flex_col()
+        .py(logical_px(tokens::SPACING_XS))
+        .rounded(logical_px(tokens::RADIUS_M))
+        .bg(to_rgba(theme.surface_surface))
+        .border_1()
+        .border_color(to_rgba(theme.surface_border));
+    for (i, cand) in popup.visible().iter().enumerate() {
+        let selected = i == popup.selected;
+        let lane_pick = lane.to_string();
+        let mut row = div()
+            .id(("chat-slash-item", i))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(logical_px(tokens::SPACING_S))
+            .px(logical_px(tokens::SPACING_S))
+            .py(logical_px(3.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(to_rgba(theme.surface_bg_subtle)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |shell, _ev, window, cx| {
+                    cx.stop_propagation();
+                    shell.slash_accept(&lane_pick, session_key, Some(i), window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(to_rgba(theme.text_primary))
+                    .child(SharedString::from(format!("/{}", cand.name))),
+            );
+        if let Some(desc) = &cand.description {
+            row = row.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(theme.text_tertiary))
+                    .child(SharedString::from(desc.clone())),
+            );
+        }
+        if selected {
+            row = row.bg(to_rgba(theme.surface_bg_emphasis));
+        }
+        card = card.child(row);
+    }
+    let hidden = popup.hidden_count();
+    if hidden > 0 {
+        card = card.child(
+            div()
+                .px(logical_px(tokens::SPACING_S))
+                .pt(logical_px(2.0))
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child(SharedString::from(format!("ほか {hidden} 件"))),
+        );
+    }
+    card.into_any_element()
+}
+
+/// 開いている Slash 補完ポップアップの中身。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashPopup {
+    /// 絞り込み後の全候補（表示は先頭 [`MAX_VISIBLE_SLASH_ITEMS`] 件）。
+    pub hits: Vec<SlashCommandCandidate>,
+    /// 選択行（常に表示範囲内）。
+    pub selected: usize,
+}
+
+impl SlashPopup {
+    #[must_use]
+    pub fn visible(&self) -> &[SlashCommandCandidate] {
+        &self.hits[..visible_len(self.hits.len())]
+    }
+
+    #[must_use]
+    pub fn hidden_count(&self) -> usize {
+        self.hits.len().saturating_sub(MAX_VISIBLE_SLASH_ITEMS)
+    }
+
+    #[must_use]
+    pub fn picked(&self) -> Option<&SlashCommandCandidate> {
+        self.visible().get(self.selected)
+    }
+}
+
+/// 入力文字列・会話状態・ペイン状態・フォールバック結果から、ポップアップを開くか決める。
+/// 行頭 `/` で、Esc 閉鎖中でなく、候補が 1 件以上あるときだけ `Some`。
+#[must_use]
+pub fn compute_slash_popup(
+    text: &str,
+    chat: Option<&ChatState>,
+    pane: Option<&SlashPaneState>,
+    fallback: Option<&crate::ui::agent_skills::AgentSkillsSnapshot>,
+) -> Option<SlashPopup> {
+    let query = slash_query(text)?;
+    if pane.is_some_and(|p| p.is_dismissed(query)) {
+        return None;
+    }
+    let chat = chat?;
+    let all = resolve_composer_slash_candidates(&chat.slash_commands, &chat.command_docs, fallback);
+    let hits = filter_slash_commands(&all, query);
+    if hits.is_empty() {
+        return None;
+    }
+    let len = visible_len(hits.len());
+    let selected = pane.map_or(0, |p| p.selected).min(len - 1);
+    Some(SlashPopup { hits, selected })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_composer(
     shell: &VpShell,
+    chat_input: &Entity<CreoTextarea>,
     lane: &str,
     session_key: u32,
     session_entry: Option<&LaneSessionEntryWire>,
     chat: &ChatState,
     image_capable: bool,
+    window: &Window,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let theme = cx.creo_theme();
-    let is_composing = shell.chat_input.read(cx).is_composing();
-    let prompt_empty = shell.chat_input.read(cx).text().trim().is_empty();
+    let is_composing = chat_input.read(cx).is_composing();
+    let prompt_empty = chat_input.read(cx).text().trim().is_empty();
     let voice_phase = shell.chat_ui.voice_phase;
     let is_recording = voice_phase == VoiceUiPhase::Recording;
     let is_transcribing = voice_phase == VoiceUiPhase::Transcribing;
@@ -3684,11 +4414,16 @@ fn render_composer(
 
     let mut wrapper = div()
         .w_full()
-        .px(logical_px(tokens::SPACING_M))
+        .px(logical_px(CHAT_CONTENT_PAD_X_PX))
         .py(logical_px(tokens::SPACING_S))
         .flex()
         .flex_col()
         .gap(logical_px(tokens::SPACING_XS));
+
+    // Slash Commands 補完（行頭 `/`）。添付・入力欄の上に出す。
+    if let Some(popup) = shell.slash_popup(lane, session_key, cx) {
+        wrapper = wrapper.child(render_slash_popup(&popup, lane, session_key, cx));
+    }
 
     // Attachment chips row (scoped to the active `(lane, session)`).
     let session_images = shell.chat_ui.attached_images_for(lane, session_key);
@@ -3741,18 +4476,14 @@ fn render_composer(
     }
 
     if let Some(err) = shell.chat_ui.attachment_error_for(lane, session_key) {
-        wrapper = wrapper.child(
-            CreoPill::new(SharedString::from(err.to_string()))
-                .variant(CreoPillVariant::Error)
-                .size(CreoPillSize::S),
-        );
+        wrapper = wrapper.child(wrapping_banner(BannerTone::Error, err.to_string(), &theme));
     }
     if let Some(err) = shell.chat_ui.voice_error.as_deref() {
-        wrapper = wrapper.child(
-            CreoPill::new(SharedString::from(format!("音声: {err}")))
-                .variant(CreoPillVariant::Error)
-                .size(CreoPillSize::S),
-        );
+        wrapper = wrapper.child(wrapping_banner(
+            BannerTone::Error,
+            format!("音声: {err}"),
+            &theme,
+        ));
     } else if is_recording || is_transcribing {
         wrapper = wrapper.child(
             CreoPill::new(if is_recording {
@@ -3768,224 +4499,223 @@ fn render_composer(
     let lane_voice = lane.to_string();
     let lane_stop = lane.to_string();
 
+    // 下段のボタンはすべて 2 要素ガイド枠ボタン（受け皿 + キートップ）。element id は既存のまま。
+    // GuidedButton は focusable なので、クリックでボタンがフォーカスを取る。画像・マイクは押した後も
+    // 入力を続ける操作なので、処理の後に入力欄へフォーカスを戻す（戻さないと、続けて押した
+    // Enter / Space がボタンをキーボードで押し直し、録音停止やファイル選択の再表示が起きる）。
+
     let attach_disabled = !image_capable || is_transcribing;
-    let attach_hover = to_rgba(theme.surface_bg_emphasis);
-    let mut attach_btn = div()
-        .id("chat-attach-image")
-        .role(gpui::Role::Button)
-        .aria_label("画像を添付")
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(logical_px(4.0))
-        .min_h(logical_px(tokens::LAYOUT_TARGET_FOCUS))
-        .px(logical_px(tokens::SPACING_S))
-        .rounded(logical_px(tokens::RADIUS_XS))
-        .bg(to_rgba(theme.surface_surface))
-        .border_1()
-        .border_color(to_rgba(theme.surface_border))
-        .child(
-            CreoIcon::new(CreoIconName::Plus)
-                .size(CreoIconSize::S)
-                .rgb(theme.text_primary),
-        )
-        .child(
-            div()
-                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                .text_color(to_rgba(theme.text_primary))
-                .child("画像"),
-        );
     let lane_pick = lane.to_string();
-    if attach_disabled {
-        attach_btn = attach_btn.opacity(0.5);
-    } else {
-        attach_btn = attach_btn
-            .cursor_pointer()
-            .hover(move |s| s.bg(attach_hover))
-            .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                shell.pick_chat_images(lane_pick.clone(), session_key, cx);
-            }));
-    }
+    let attach_btn = GuidedButton::new(
+        "chat-attach-image",
+        "画像を添付",
+        GuidedVariant::Secondary,
+        &theme,
+    )
+    .icon(CreoIconName::Plus)
+    .label("画像")
+    .disabled(attach_disabled)
+    .on_click({
+        let input = chat_input.clone();
+        cx.listener(move |shell, _ev, window, cx| {
+            shell.pick_chat_images(lane_pick.clone(), session_key, cx);
+            refocus_composer_input(&input, window, cx);
+        })
+    });
 
     let voice_disabled = is_transcribing || is_composing;
-    let (voice_bg, voice_fg, voice_border) = if is_recording {
-        (
-            to_rgba(theme.semantic_error),
-            creo_ui_gpui::on_solid_fill(theme.semantic_error),
-            to_rgba(theme.semantic_error),
-        )
-    } else {
-        (
-            to_rgba(theme.surface_surface),
-            to_rgba(theme.text_primary),
-            to_rgba(theme.surface_border),
-        )
-    };
-    let voice_hover = if is_recording {
-        to_rgba(theme.semantic_error_hover)
-    } else {
-        to_rgba(theme.surface_bg_emphasis)
-    };
-    let mut voice_btn = div()
-        .id("chat-voice-toggle")
-        .role(gpui::Role::Button)
-        .aria_label(if is_recording {
+    let mut voice_btn = GuidedButton::new(
+        "chat-voice-toggle",
+        if is_recording {
             "音声録音を停止"
         } else {
             "音声入力を開始"
+        },
+        if is_recording {
+            GuidedVariant::Danger
+        } else {
+            GuidedVariant::Secondary
+        },
+        &theme,
+    )
+    .icon(CreoIconName::Microphone)
+    .disabled(voice_disabled)
+    .on_click({
+        let input = chat_input.clone();
+        cx.listener(move |shell, _ev, window, cx| {
+            shell.toggle_voice_recording(lane_voice.clone(), session_key, cx);
+            refocus_composer_input(&input, window, cx);
         })
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(logical_px(4.0))
-        .min_h(logical_px(tokens::LAYOUT_TARGET_FOCUS))
-        .px(logical_px(tokens::SPACING_S))
-        .rounded(logical_px(tokens::RADIUS_XS))
-        .bg(voice_bg)
-        .border_1()
-        .border_color(voice_border)
-        .text_color(voice_fg)
-        .child(
-            CreoIcon::new(CreoIconName::Microphone)
-                .size(CreoIconSize::S)
-                .color(voice_fg),
-        );
+    });
     if is_recording {
-        voice_btn = voice_btn.child(
-            div()
-                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .child("停止"),
-        );
-    }
-    if voice_disabled {
-        voice_btn = voice_btn.opacity(0.5);
-    } else {
-        voice_btn = voice_btn
-            .cursor_pointer()
-            .hover(move |s| s.bg(voice_hover))
-            .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                shell.toggle_voice_recording(lane_voice.clone(), session_key, cx);
-            }));
+        voice_btn = voice_btn.label("停止");
     }
 
-    let mut action_col = div()
+    // 全ボタン右寄せの 1 塊（狭い split pane で streaming 時の 5 ボタンがデッキ外へはみ出さないよう折り返す）
+    let mut action_row = div()
+        .w_full()
         .flex()
+        .flex_wrap()
         .items_center()
+        .justify_end()
         .gap(logical_px(tokens::SPACING_XS))
+        .px(logical_px(tokens::SPACING_S))
+        .py(logical_px(tokens::SPACING_XS))
         .child(attach_btn)
         .child(voice_btn);
 
+    let make_stop_btn = |cx: &Context<VpShell>| {
+        GuidedButton::new("chat-stop-stream", "停止", GuidedVariant::Danger, &theme)
+            .label("停止")
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                shell.interrupt_chat(lane_stop.clone(), session_key, cx);
+            }))
+    };
+
     match composer_mode {
         ComposerMode::Idle => {
-            action_col = action_col.child(
-                CreoButton::new("ws-chat-send", "送信")
-                    .variant(CreoButtonVariant::Primary)
-                    .size(CreoButtonSize::S)
+            action_row = action_row.child(
+                GuidedButton::new("ws-chat-send", "送信", GuidedVariant::Primary, &theme)
+                    .label("送信")
                     .disabled(base_disabled || primary_blocked)
-                    .on_click(cx.listener(|shell, _ev, window, cx| {
-                        if !shell.chat_input.read(cx).can_submit() {
-                            return;
-                        }
-                        let text = shell.chat_input.read(cx).text().to_string();
-                        shell.submit_chat_prompt_with_intent(
-                            text,
-                            SubmitIntent::Primary,
-                            window,
-                            cx,
-                        );
-                    })),
+                    .on_click(composer_submit_listener(
+                        chat_input,
+                        lane,
+                        session_key,
+                        SubmitIntent::Primary,
+                        cx,
+                    )),
             );
         }
         ComposerMode::SteerStreaming | ComposerMode::CodexStreaming => {
-            action_col = action_col
+            action_row = action_row
+                .child(make_stop_btn(cx))
                 .child(
-                    CreoButton::new("chat-stop-stream", "停止")
-                        .variant(CreoButtonVariant::Danger)
-                        .size(CreoButtonSize::S)
-                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                            shell.interrupt_chat(lane_stop.clone(), session_key, cx);
-                        })),
+                    GuidedButton::new(
+                        "chat-queue-after-turn",
+                        "応答後に送信",
+                        GuidedVariant::Secondary,
+                        &theme,
+                    )
+                    .label("応答後に送信")
+                    .disabled(base_disabled || queue_blocked)
+                    .on_click(composer_submit_listener(
+                        chat_input,
+                        lane,
+                        session_key,
+                        SubmitIntent::QueueAfterTurn,
+                        cx,
+                    )),
                 )
                 .child(
-                    CreoButton::new("chat-queue-after-turn", "応答後に送信")
-                        .variant(CreoButtonVariant::Secondary)
-                        .size(CreoButtonSize::S)
-                        .disabled(base_disabled || queue_blocked)
-                        .on_click(cx.listener(|shell, _ev, window, cx| {
-                            if !shell.chat_input.read(cx).can_submit() {
-                                return;
-                            }
-                            let text = shell.chat_input.read(cx).text().to_string();
-                            shell.submit_chat_prompt_with_intent(
-                                text,
-                                SubmitIntent::QueueAfterTurn,
-                                window,
-                                cx,
-                            );
-                        })),
-                )
-                .child(
-                    CreoButton::new("chat-send-now", "今すぐ送信")
-                        .variant(CreoButtonVariant::Primary)
-                        .size(CreoButtonSize::S)
-                        .disabled(base_disabled || primary_blocked)
-                        .on_click(cx.listener(|shell, _ev, window, cx| {
-                            if !shell.chat_input.read(cx).can_submit() {
-                                return;
-                            }
-                            let text = shell.chat_input.read(cx).text().to_string();
-                            shell.submit_chat_prompt_with_intent(
-                                text,
-                                SubmitIntent::Primary,
-                                window,
-                                cx,
-                            );
-                        })),
+                    GuidedButton::new(
+                        "chat-send-now",
+                        "今すぐ送信",
+                        GuidedVariant::Primary,
+                        &theme,
+                    )
+                    .label("今すぐ送信")
+                    .disabled(base_disabled || primary_blocked)
+                    .on_click(composer_submit_listener(
+                        chat_input,
+                        lane,
+                        session_key,
+                        SubmitIntent::Primary,
+                        cx,
+                    )),
                 );
         }
         ComposerMode::QueueOnlyStreaming => {
-            action_col = action_col
-                .child(
-                    CreoButton::new("chat-stop-stream", "停止")
-                        .variant(CreoButtonVariant::Danger)
-                        .size(CreoButtonSize::S)
-                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                            shell.interrupt_chat(lane_stop.clone(), session_key, cx);
-                        })),
+            action_row = action_row.child(make_stop_btn(cx)).child(
+                GuidedButton::new(
+                    "chat-queue-after-turn",
+                    "応答後に送信",
+                    GuidedVariant::Primary,
+                    &theme,
                 )
-                .child(
-                    CreoButton::new("chat-queue-after-turn", "応答後に送信")
-                        .variant(CreoButtonVariant::Primary)
-                        .size(CreoButtonSize::S)
-                        .disabled(base_disabled || queue_blocked)
-                        .on_click(cx.listener(|shell, _ev, window, cx| {
-                            if !shell.chat_input.read(cx).can_submit() {
-                                return;
-                            }
-                            let text = shell.chat_input.read(cx).text().to_string();
-                            shell.submit_chat_prompt_with_intent(
-                                text,
-                                SubmitIntent::QueueAfterTurn,
-                                window,
-                                cx,
-                            );
-                        })),
-                );
+                .label("応答後に送信")
+                .disabled(base_disabled || queue_blocked)
+                .on_click(composer_submit_listener(
+                    chat_input,
+                    lane,
+                    session_key,
+                    SubmitIntent::QueueAfterTurn,
+                    cx,
+                )),
+            );
         }
     }
 
     let lane_paste_action = lane.to_string();
     let lane_paste_key = lane.to_string();
+    let input_paste_action = chat_input.clone();
+    let input_paste_key = chat_input.clone();
     // GPUI 0.3.0 dispatches bound actions (`cmd-v` / `ctrl-v` -> `CreoTextarea::Paste`) BEFORE
     // `capture_key_down`, so we intercept `TextareaPaste` in the action Capture phase here while
     // keeping `capture_key_down` for unbound `Shift+Insert` paste and `Alt+Enter` queue submit.
+    // Slash 補完: ↑↓ / Enter は CreoTextarea の Action（`Up` / `Down` / `EnterAction`）なので、
+    // capture_key_down より先に走る capture_action で奪う。IME 変換中・音声入力中は絶対に奪わない。
+    let slash_guard = {
+        let input = chat_input.clone();
+        move |shell: &VpShell, cx: &App| {
+            !input.read(cx).is_composing() && shell.chat_ui.voice_phase == VoiceUiPhase::Idle
+        }
+    };
+    let (lane_up, lane_down, lane_enter) = (lane.to_string(), lane.to_string(), lane.to_string());
+    let (guard_up, guard_down, guard_enter) = (
+        slash_guard.clone(),
+        slash_guard.clone(),
+        slash_guard.clone(),
+    );
+    // 上段 = 入力欄。`CreoTextarea` 自前の枠（1px・角丸）を、overflow_hidden の器（gpui のクリップは矩形）の
+    // 外へ押し出して切る。textarea の地は `surface_bg_base` でデッキの地と同色なので、切った縁は見えない。
+    // 器を上と左右に 1px 内側へ入れるのは、押し出した textarea の角丸（半径 RADIUS_S）の中心を
+    // デッキ外縁の角丸の中心に重ねるため（入れないと、上の 2 隅で地がデッキの角丸の外へ僅かにはみ出す）。
     let input_wrapper = div()
-        .flex_1()
         .min_w_0()
+        .mt(logical_px(super::composer_input::COMPOSER_INPUT_INSET_PX))
+        .mx(logical_px(super::composer_input::COMPOSER_INPUT_INSET_PX))
+        .overflow_hidden()
+        .capture_action::<TextareaUp>(cx.listener(move |shell, _: &TextareaUp, _window, cx| {
+            if !guard_up(shell, cx) {
+                return;
+            }
+            if let Some(popup) = shell.slash_popup(&lane_up, session_key, cx) {
+                let len = popup.visible().len();
+                shell
+                    .chat_ui
+                    .slash_move(&lane_up, session_key, popup.selected, -1, len);
+                cx.notify();
+                cx.stop_propagation();
+            }
+        }))
+        .capture_action::<TextareaDown>(cx.listener(move |shell, _: &TextareaDown, _window, cx| {
+            if !guard_down(shell, cx) {
+                return;
+            }
+            if let Some(popup) = shell.slash_popup(&lane_down, session_key, cx) {
+                let len = popup.visible().len();
+                shell
+                    .chat_ui
+                    .slash_move(&lane_down, session_key, popup.selected, 1, len);
+                cx.notify();
+                cx.stop_propagation();
+            }
+        }))
+        .capture_action::<TextareaEnterAction>(cx.listener(
+            move |shell, _: &TextareaEnterAction, window, cx| {
+                if !guard_enter(shell, cx) {
+                    return;
+                }
+                // 確定したら on_submit（誤送信）へ流さない。
+                if shell.slash_accept(&lane_enter, session_key, None, window, cx) {
+                    cx.stop_propagation();
+                }
+            },
+        ))
         .capture_action::<TextareaPaste>(cx.listener(
             move |shell, _action: &TextareaPaste, window, cx| {
-                if shell.chat_input.read(cx).is_composing() {
+                if input_paste_action.read(cx).is_composing() {
                     return;
                 }
                 if shell.handle_composer_paste(
@@ -4000,7 +4730,27 @@ fn render_composer(
             },
         ))
         .capture_key_down(cx.listener(move |shell, ev: &KeyDownEvent, window, cx| {
-            if shell.chat_input.read(cx).is_composing() {
+            if input_paste_key.read(cx).is_composing() {
+                return;
+            }
+            // Tab / Esc は CreoTextarea に bind が無いので key_down で受ける（修飾キー無しのみ）。
+            if shell.chat_ui.voice_phase == VoiceUiPhase::Idle
+                && !ev.keystroke.modifiers.modified()
+                && matches!(ev.keystroke.key.as_str(), "tab" | "escape")
+                && shell
+                    .slash_popup(&lane_paste_key, session_key, cx)
+                    .is_some()
+            {
+                if ev.keystroke.key == "tab" {
+                    shell.slash_accept(&lane_paste_key, session_key, None, window, cx);
+                } else {
+                    let text = input_paste_key.read(cx).text().to_string();
+                    if let Some(q) = slash_query(&text) {
+                        shell.chat_ui.slash_dismiss(&lane_paste_key, session_key, q);
+                    }
+                    cx.notify();
+                }
+                cx.stop_propagation();
                 return;
             }
             if is_paste_keystroke(&ev.keystroke, cfg!(target_os = "macos")) {
@@ -4017,11 +4767,13 @@ fn render_composer(
             }
             if is_queue_submit_keystroke(&ev.keystroke)
                 && shell.chat_ui.voice_phase == VoiceUiPhase::Idle
-                && shell.chat_input.read(cx).can_submit()
+                && input_paste_key.read(cx).can_submit()
             {
                 cx.stop_propagation();
-                let text = shell.chat_input.read(cx).text().to_string();
-                shell.submit_chat_prompt_with_intent(
+                let text = input_paste_key.read(cx).text().to_string();
+                shell.submit_chat_prompt_for(
+                    &lane_paste_key,
+                    session_key,
                     text,
                     SubmitIntent::QueueAfterTurn,
                     window,
@@ -4029,17 +4781,91 @@ fn render_composer(
                 );
             }
         }))
-        .child(shell.chat_input.clone());
+        .child(
+            div()
+                .m(logical_px(
+                    -super::composer_input::COMPOSER_TEXTAREA_BLEED_PX,
+                ))
+                .child(chat_input.clone()),
+        );
 
-    let input_row = div()
+    // Pattern B の一体型デッキ: 外枠は 1 本だけで、入力欄にフォーカスがある間だけ点灯する
+    let input_focused = chat_input.read(cx).focus_handle(cx).is_focused(window);
+    let deck_border = if input_focused {
+        to_rgba(theme.focus_ring_color)
+    } else {
+        to_rgba(theme.surface_border)
+    };
+    let deck = div()
         .w_full()
         .flex()
-        .items_end()
-        .gap(logical_px(tokens::SPACING_S))
+        .flex_col()
+        .rounded(logical_px(tokens::RADIUS_S))
+        .bg(to_rgba(theme.surface_bg_base))
+        .border_1()
+        .border_color(deck_border)
         .child(input_wrapper)
-        .child(action_col);
+        .child(
+            div()
+                .w_full()
+                .h(logical_px(1.0))
+                .bg(to_rgba(theme.surface_border_subtle)),
+        )
+        .child(action_row);
 
-    wrapper.child(input_row).into_any_element()
+    wrapper.child(deck).into_any_element()
+}
+
+/// 入力欄へフォーカスを戻す（ボタンを押した後も入力を続ける操作用）。
+fn refocus_composer_input(input: &Entity<CreoTextarea>, window: &mut Window, cx: &mut App) {
+    let focus_handle = input.read(cx).focus_handle(cx);
+    window.focus(&focus_handle, cx);
+}
+
+/// 送信系ボタン（送信・応答後に送信・今すぐ送信）の click。IME 変換中など送れない時は何もしない。
+fn composer_submit_listener(
+    chat_input: &Entity<CreoTextarea>,
+    lane: &str,
+    session_key: u32,
+    intent: SubmitIntent,
+    cx: &Context<VpShell>,
+) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
+    let input = chat_input.clone();
+    let lane = lane.to_string();
+    cx.listener(move |shell, _ev: &gpui::ClickEvent, window, cx| {
+        if !input.read(cx).can_submit() {
+            return;
+        }
+        let text = input.read(cx).text().to_string();
+        shell.submit_chat_prompt_for(&lane, session_key, text, intent, window, cx);
+    })
+}
+
+/// 入力欄の最大行数を window の高さ（約 50%）に合わせる。値が変わった時・入力欄が作り直された時だけ掛け直す
+/// （毎 frame 掛けると使い捨ての focus handle を作り続けるため）。
+fn sync_composer_max_rows(
+    shell: &mut VpShell,
+    lane: &str,
+    session_key: u32,
+    chat_input: &Entity<CreoTextarea>,
+    window: &Window,
+    cx: &mut Context<VpShell>,
+) {
+    use super::composer_input::{
+        COMPOSER_DECK_CHROME_BUDGET_PX, COMPOSER_LINE_HEIGHT_PX, apply_composer_rows,
+        compute_composer_max_rows,
+    };
+    let rows = compute_composer_max_rows(
+        f32::from(window.viewport_size().height),
+        COMPOSER_LINE_HEIGHT_PX,
+        COMPOSER_DECK_CHROME_BUDGET_PX,
+    );
+    let next = (chat_input.entity_id(), rows);
+    let key = (lane.to_string(), session_key);
+    if shell.chat_ui.composer_max_rows.get(&key) != Some(&next) {
+        apply_composer_rows(chat_input, rows, cx);
+        shell.chat_ui.composer_max_rows.insert(key, next);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4047,6 +4873,7 @@ fn render_composer(
 // ---------------------------------------------------------------------------
 
 impl VpShell {
+    /// active lane と、その UI の focus（Workspace が強調しているペイン）の session。
     pub(crate) fn active_lane_and_session(&self) -> Option<(String, u32)> {
         let lane = self.ui.sidebar_state.active_lane_address.clone()?;
         let session = self
@@ -4056,8 +4883,9 @@ impl VpShell {
             .values()
             .flatten()
             .find(|l| l.address.key() == lane)
-            .and_then(|l| l.sessions.as_ref().map(|s| s.focused))
-            .unwrap_or(1);
+            .map_or(1, |l| {
+                crate::ui::workspace::ui_focus_for_lane(&self.ui_focused_session, l)
+            });
         Some((lane, session))
     }
 
@@ -4072,6 +4900,207 @@ impl VpShell {
             .and_then(|reg| reg.sessions.iter().find(|s| s.key == session))
             .map(|s| s.agent.clone())
             .unwrap_or_default()
+    }
+
+    /// 表示用（Agent バッジ）の session の agent。[`Self::session_agent`] と違い、session の agent が空・
+    /// 未到着なら lane の agent に倒す。Composer の dispatch は表示側（`render_composer`）と同じ生の値で
+    /// 判定するので、こちらを dispatch に使ってはいけない（表示と送信がずれる）。
+    pub(crate) fn session_display_agent(&self, lane: &str, session: u32) -> String {
+        self.ui
+            .sidebar_state
+            .lanes_by_repo
+            .values()
+            .flatten()
+            .find(|l| l.address.key() == lane)
+            .map(|l| crate::ui::lanes_panel::resolve_lane_session_agent(l, session).to_string())
+            .unwrap_or_default()
+    }
+
+    /// Chat の Agent バッジに渡す model 名（モデル名優先のブランド色アイコン用）。live の会話
+    /// （`header_model` / `codex_config`）→ session の ACP options → 保存済み settings の順に見る。
+    pub(crate) fn session_display_model(
+        &self,
+        lane: &str,
+        session: u32,
+        chat: &ChatState,
+    ) -> Option<String> {
+        let lane_info = self
+            .ui
+            .sidebar_state
+            .lanes_by_repo
+            .values()
+            .flatten()
+            .find(|l| l.address.key() == lane);
+        let entry = lane_info
+            .and_then(|l| l.sessions.as_ref())
+            .and_then(|reg| reg.sessions.iter().find(|s| s.key == session));
+        let agent = lane_info
+            .map(|l| crate::ui::lanes_panel::resolve_lane_session_agent(l, session))
+            .filter(|a| !a.is_empty());
+        crate::ui::lanes_panel::resolve_session_model_label(agent, entry, Some(chat))
+    }
+
+    /// Slash 補完のフォールバック候補（Skills スキャン結果）。Rrail Skills タブが同じペイン・agent を
+    /// 既にスキャン済みならそれを使い、無ければ Chat 側のキャッシュを見る。
+    fn slash_fallback_snapshot(
+        &self,
+        lane: &str,
+        session: u32,
+        agent: &str,
+    ) -> Option<&crate::ui::agent_skills::AgentSkillsSnapshot> {
+        let rrail = self
+            .rrail_ui
+            .skills_target
+            .as_ref()
+            .filter(|t| t.lane_addr == lane && t.session_key == session && t.agent == agent)
+            .and(self.rrail_ui.skills_snapshot.as_ref());
+        rrail.or_else(|| {
+            self.chat_ui
+                .slash_fallback
+                .get(&(lane.to_string(), session))
+                .and_then(|c| c.snapshot_for(agent))
+        })
+    }
+
+    /// `(lane, session)` の Slash 補完ポップアップ（閉じていれば `None`）。
+    pub(crate) fn slash_popup(&self, lane: &str, session: u32, cx: &App) -> Option<SlashPopup> {
+        let text = self.chat_input_text(lane, session, cx);
+        slash_query(&text)?;
+        let chat = self
+            .ui
+            .chat_models
+            .get(lane)
+            .and_then(|sessions| sessions.get(&session));
+        let agent = self.session_display_agent(lane, session);
+        // live が空なら候補そのもの、live があれば説明の補助として使う（候補は増やさない）。
+        let fallback = self.slash_fallback_snapshot(lane, session, &agent);
+        compute_slash_popup(
+            &text,
+            chat,
+            self.chat_ui.slash_panes.get(&(lane.to_string(), session)),
+            fallback,
+        )
+    }
+
+    /// composer の文字列が変わって絞り込み語が変わった時に呼ぶ（`chat_input_for` の observe から）。
+    pub(crate) fn on_chat_slash_query_changed(
+        &mut self,
+        lane: &str,
+        session: u32,
+        query: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.chat_ui.slash_query_changed(lane, session, query);
+        if query.is_some() {
+            self.ensure_slash_fallback_scan(lane, session, cx);
+        }
+    }
+
+    /// live の slash 候補が無い engine のために、Skills スキャンを 1 回だけ裏で起こす。
+    /// `discover_agent_skills` は同期 FS スキャンなので UI スレッドでは呼ばない（spawn_blocking）。
+    fn ensure_slash_fallback_scan(&mut self, lane: &str, session: u32, cx: &mut Context<Self>) {
+        let live = self
+            .ui
+            .chat_models
+            .get(lane)
+            .and_then(|sessions| sessions.get(&session))
+            .map(|c| c.slash_commands.clone())
+            .unwrap_or_default();
+        let agent = self.session_display_agent(lane, session);
+        let key = (lane.to_string(), session);
+        if !needs_fallback_scan(&live, true, &agent, self.chat_ui.slash_fallback.get(&key)) {
+            return;
+        }
+        if self
+            .slash_fallback_snapshot(lane, session, &agent)
+            .is_some()
+        {
+            return;
+        }
+        let repo_cwd = self
+            .ui
+            .sidebar_state
+            .lanes_by_repo
+            .iter()
+            .find_map(|(repo_path, lanes)| {
+                let l = lanes.iter().find(|l| l.address.key() == lane)?;
+                let cwd = if l.cwd.trim().is_empty() {
+                    repo_path.trim()
+                } else {
+                    l.cwd.trim()
+                };
+                (!cwd.is_empty()).then(|| PathBuf::from(cwd))
+            });
+        let ctx = crate::ui::agent_skills::SkillDiscoveryContext {
+            agent: agent.clone(),
+            repo_cwd,
+            live_slash_commands: Vec::new(),
+            live_command_docs: HashMap::new(),
+        };
+        self.chat_ui.slash_fallback.insert(
+            key.clone(),
+            SlashFallbackCache::Scanning {
+                agent: agent.clone(),
+            },
+        );
+        let rt = self.runtime.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn_blocking(move || crate::ui::agent_skills::discover_agent_skills(&ctx))
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                // スキャン中に agent が変わった / session が消えた結果は捨てる。
+                let still_ours = shell.chat_ui.slash_fallback.get(&key).is_some_and(
+                    |c| matches!(c, SlashFallbackCache::Scanning { agent: a } if *a == agent),
+                );
+                if !still_ours {
+                    return;
+                }
+                match result {
+                    Ok(snapshot) => {
+                        shell
+                            .chat_ui
+                            .slash_fallback
+                            .insert(key, SlashFallbackCache::Ready { agent, snapshot });
+                    }
+                    Err(_) => {
+                        shell.chat_ui.slash_fallback.remove(&key);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 候補を確定して入力欄を `/<name> ` にする（`index` 省略時は選択行）。確定したら `true`。
+    pub(crate) fn slash_accept(
+        &mut self,
+        lane: &str,
+        session: u32,
+        index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(popup) = self.slash_popup(lane, session, cx) else {
+            return false;
+        };
+        let pick = match index {
+            Some(i) => popup.visible().get(i),
+            None => popup.picked(),
+        };
+        let Some(pick) = pick else {
+            return false;
+        };
+        let Some(input) = self.chat_inputs.get(&(lane.to_string(), session)).cloned() else {
+            return false;
+        };
+        let next = apply_completion(&pick.name);
+        input.update(cx, |ta, cx| ta.set_text(next, window, cx));
+        let focus_handle = input.focus_handle(cx);
+        window.focus(&focus_handle, cx);
+        cx.notify();
+        true
     }
 
     pub(crate) fn handle_composer_paste(
@@ -4105,33 +5134,27 @@ impl VpShell {
         self.chat_ui
             .set_attachment_error(lane, session, final_error);
         if let Some(text) = extraction.text_to_insert {
-            self.chat_input.update(cx, |textarea, cx| {
-                textarea.replace_text_in_range(None, &text, window, cx);
-            });
+            self.chat_input_for(lane, session, cx)
+                .update(cx, |textarea, cx| {
+                    textarea.replace_text_in_range(None, &text, window, cx);
+                });
         }
         cx.notify();
         true
     }
 
-    pub(crate) fn submit_chat_prompt_with_attachments(
+    /// `(lane, session)` の composer から送る。送信先は必ず呼び出し側が明示する
+    /// （並列表示では focused 以外の Chat ペインからも送るので、active session に頼らない）。
+    pub(crate) fn submit_chat_prompt_for(
         &mut self,
-        prompt: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.submit_chat_prompt_with_intent(prompt, SubmitIntent::Primary, window, cx);
-    }
-
-    pub(crate) fn submit_chat_prompt_with_intent(
-        &mut self,
+        lane: &str,
+        session: u32,
         prompt: String,
         intent: SubmitIntent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((lane, session)) = self.active_lane_and_session() else {
-            return;
-        };
+        let lane = lane.to_string();
         let trimmed = prompt.trim().to_string();
         if trimmed.is_empty() {
             if !self.chat_ui.attached_images_for(&lane, session).is_empty() {
@@ -4142,6 +5165,18 @@ impl VpShell {
                 );
                 cx.notify();
             }
+            return;
+        }
+
+        // `/rename` は VP の組み込み。engine へは送らず session 名を変える（画像添付時は通常送信）。
+        if self.chat_ui.attached_images_for(&lane, session).is_empty()
+            && let Some(title) = parse_rename_command(&trimmed)
+        {
+            self.chat_input_for(&lane, session, cx)
+                .update(cx, |input, cx| {
+                    input.set_text("", window, cx);
+                });
+            self.set_session_title(lane, Some(session), title, cx);
             return;
         }
 
@@ -4172,9 +5207,10 @@ impl VpShell {
             .map(AttachedImage::to_wire_json)
             .collect();
 
-        self.chat_input.update(cx, |input, cx| {
-            input.set_text("", window, cx);
-        });
+        self.chat_input_for(&lane, session, cx)
+            .update(cx, |input, cx| {
+                input.set_text("", window, cx);
+            });
         self.chat_ui.set_attachment_error(&lane, session, None);
 
         match dispatch {
@@ -4191,7 +5227,7 @@ impl VpShell {
                 cx.notify();
             }
             ComposerDispatch::CodexSteer { thread_id, turn_id } => {
-                self.request_chat_scroll_to_bottom();
+                self.request_chat_scroll_to_bottom(&lane, session);
                 let client_id = self.next_chat_request_id("codex-in");
                 let action =
                     build_codex_queue_steer_payload(&trimmed, &turn_id, &client_id, images_json);
@@ -4217,7 +5253,7 @@ impl VpShell {
                 );
             }
             ComposerDispatch::SubmitNow => {
-                self.request_chat_scroll_to_bottom();
+                self.request_chat_scroll_to_bottom(&lane, session);
                 if has_failed_submission
                     && let Some(st) = self
                         .ui
@@ -4253,12 +5289,9 @@ impl VpShell {
                 }
             }
         }
-        let active = self.active_lane_and_session();
-        let mut flushed_active = false;
         for (lane, session, followup) in ready_to_send {
-            if should_scroll_after_followup_flush(active.as_ref(), &lane, session) {
-                flushed_active = true;
-            }
+            // 送った follow-up のペインだけ最下部へ戻す（ペインごとの状態なので他のペインは動かない）
+            self.request_chat_scroll_to_bottom(&lane, session);
             let images: Vec<serde_json::Value> = followup
                 .images
                 .iter()
@@ -4276,9 +5309,6 @@ impl VpShell {
                 &mut self.ui,
                 &self.runtime,
             );
-        }
-        if flushed_active {
-            self.request_chat_scroll_to_bottom();
         }
     }
 
@@ -4398,7 +5428,7 @@ impl VpShell {
     }
 
     pub(crate) fn drain_voice_result(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some((_lane, _session, res)) = self.ui.last_voice_result.take() else {
+        let Some((lane, session, res)) = self.ui.last_voice_result.take() else {
             return;
         };
         self.chat_ui.voice_phase = VoiceUiPhase::Idle;
@@ -4406,17 +5436,18 @@ impl VpShell {
             Ok(transcript) => {
                 let text = transcript.trim();
                 if !text.is_empty() {
-                    self.chat_input.update(cx, |textarea, cx| {
-                        let existing = textarea.text().to_string();
-                        let combined = if existing.is_empty() {
-                            text.to_string()
-                        } else if existing.ends_with('\n') || existing.ends_with(' ') {
-                            format!("{existing}{text}")
-                        } else {
-                            format!("{existing} {text}")
-                        };
-                        textarea.set_text(combined, window, cx);
-                    });
+                    self.chat_input_for(&lane, session, cx)
+                        .update(cx, |textarea, cx| {
+                            let existing = textarea.text().to_string();
+                            let combined = if existing.is_empty() {
+                                text.to_string()
+                            } else if existing.ends_with('\n') || existing.ends_with(' ') {
+                                format!("{existing}{text}")
+                            } else {
+                                format!("{existing} {text}")
+                            };
+                            textarea.set_text(combined, window, cx);
+                        });
                 }
                 self.chat_ui.voice_error = None;
             }
@@ -4536,14 +5567,16 @@ impl VpShell {
         cx.notify();
     }
 
-    pub(crate) fn set_active_codex_draft(
+    /// Codex の対話要求（質問・権限・elicitation）の下書きを、その要求を出した session に書く。
+    /// 宛先は request id から引くので、並列表示でキーボードや UI の focus が別のペインにあってもずれない。
+    pub(crate) fn set_codex_draft(
         &mut self,
         request_id: &str,
         key: &str,
         value: String,
         cx: &mut Context<Self>,
     ) {
-        if let Some((lane, session)) = self.active_lane_and_session()
+        if let Some((lane, session)) = codex_request_owner(&self.ui.chat_models, request_id)
             && let Some(st) = self
                 .ui
                 .chat_models
@@ -4803,9 +5836,10 @@ impl VpShell {
         else {
             return;
         };
-        self.chat_input.update(cx, |textarea, cx| {
-            textarea.set_text(failed.text, window, cx);
-        });
+        self.chat_input_for(lane, session, cx)
+            .update(cx, |textarea, cx| {
+                textarea.set_text(failed.text, window, cx);
+            });
         for img in failed.images {
             let preview_id = self.chat_ui.next_image_id;
             let bytes = img.data.len() * 3 / 4;
@@ -4832,7 +5866,8 @@ impl VpShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let composer_has_draft = !self.chat_input.read(cx).text().trim().is_empty()
+        let input = self.chat_input_for(lane, session, cx);
+        let composer_has_draft = !input.read(cx).text().trim().is_empty()
             || !self.chat_ui.attached_images_for(lane, session).is_empty();
         if composer_has_draft {
             return;
@@ -4846,14 +5881,14 @@ impl VpShell {
         else {
             return;
         };
-        self.chat_input.update(cx, |textarea, cx| {
+        input.update(cx, |textarea, cx| {
             textarea.set_text(item.text, window, cx);
         });
         for img in item.images {
             let _ = self.chat_ui.push_attached_image(lane, session, img);
         }
         self.chat_ui.set_attachment_error(lane, session, None);
-        let focus_handle = self.chat_input.read(cx).focus_handle(cx);
+        let focus_handle = input.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
         cx.notify();
     }
@@ -4952,14 +5987,15 @@ impl VpShell {
         else {
             return;
         };
-        self.chat_input.update(cx, |textarea, cx| {
+        let input = self.chat_input_for(lane, session, cx);
+        input.update(cx, |textarea, cx| {
             textarea.set_text(failed.text, window, cx);
         });
         for img in failed.images {
             let _ = self.chat_ui.push_attached_image(lane, session, img);
         }
         self.chat_ui.set_attachment_error(lane, session, None);
-        let focus_handle = self.chat_input.read(cx).focus_handle(cx);
+        let focus_handle = input.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
         cx.notify();
     }
@@ -5037,6 +6073,332 @@ impl VpShell {
 mod tests {
     use super::*;
 
+    // ── 長文の横溢れ防止: layout 契約 ──
+    fn zero_min_width(s: &gpui::StyleRefinement) -> bool {
+        s.min_size.width == Some(gpui::px(0.).into())
+    }
+    fn full_width(s: &gpui::StyleRefinement) -> bool {
+        s.size.width == Some(gpui::relative(1.).into())
+    }
+
+    #[test]
+    fn bounded_block_constrains_width_and_clips_overflow() {
+        let mut d = bounded_block(div());
+        let s = d.style();
+        assert!(full_width(s));
+        assert!(zero_min_width(s));
+        assert_eq!(s.overflow.x, Some(gpui::Overflow::Hidden));
+        assert_eq!(s.overflow.y, None);
+    }
+
+    #[test]
+    fn wrap_row_lets_children_shrink_and_top_aligns_wrapped_lines() {
+        let mut d = wrap_row(div());
+        let s = d.style();
+        assert!(full_width(s));
+        assert!(zero_min_width(s));
+        assert_eq!(s.display, Some(gpui::Display::Flex));
+        assert_eq!(s.flex_direction, Some(gpui::FlexDirection::Row));
+        assert_eq!(s.align_items, Some(gpui::AlignItems::FlexStart));
+    }
+
+    #[test]
+    fn wrap_row_sets_horizontal_direction_even_over_flex_col_bands() {
+        let theme = creo_ui_gpui::CreoTheme::MINT_DARK;
+        let mut quiet = wrap_row(flat_quiet_band());
+        assert_eq!(quiet.style().flex_direction, Some(gpui::FlexDirection::Row));
+        let mut fig = wrap_row(flat_figure(&theme, theme.semantic_error));
+        assert_eq!(fig.style().flex_direction, Some(gpui::FlexDirection::Row));
+    }
+
+    #[test]
+    fn wrap_text_slot_takes_remaining_width_and_can_shrink_below_content() {
+        let mut d = wrap_text_slot(div());
+        let s = d.style();
+        assert_eq!(s.flex_grow, Some(1.));
+        assert_eq!(s.flex_shrink, Some(1.));
+        assert!(zero_min_width(s));
+        // 折り返しを殺す nowrap を付けない（1 行ヘッダの truncate 契約とは別物）
+        assert_ne!(s.text.white_space, Some(gpui::WhiteSpace::Nowrap));
+    }
+
+    #[test]
+    fn header_pill_slot_does_not_shrink_but_caps_very_long_headers() {
+        let mut d = header_pill_slot(div());
+        let s = d.style();
+        assert_eq!(s.flex_shrink, Some(0.));
+        assert_eq!(s.max_size.width, Some(gpui::relative(0.4).into()));
+        assert!(zero_min_width(s));
+        assert_eq!(s.overflow.x, Some(gpui::Overflow::Hidden));
+        assert_eq!(s.overflow.y, None);
+    }
+
+    #[test]
+    fn fixed_slot_never_shrinks_so_buttons_stay_on_screen() {
+        let mut d = fixed_slot(div());
+        assert_eq!(d.style().flex_shrink, Some(0.));
+    }
+
+    #[test]
+    fn wrapping_banner_is_bounded_row_with_tone_colors() {
+        let theme = creo_ui_gpui::CreoTheme::MINT_DARK;
+        for (tone, bg) in [
+            (BannerTone::Info, theme.semantic_info_subtle),
+            (BannerTone::Error, theme.semantic_error_subtle),
+        ] {
+            let mut d = wrapping_banner(tone, "長い長いエラー文", &theme);
+            let s = d.style();
+            assert!(full_width(s));
+            assert!(zero_min_width(s));
+            assert_eq!(s.overflow.x, Some(gpui::Overflow::Hidden));
+            assert_eq!(s.overflow.y, None);
+            assert_eq!(s.align_items, Some(gpui::AlignItems::FlexStart));
+            assert_eq!(
+                s.background,
+                Some(gpui::Fill::from(to_rgba(bg))),
+                "{tone:?} の背景はテーマの subtle トークン"
+            );
+        }
+    }
+
+    #[test]
+    fn banner_tone_text_colors_come_from_theme_tokens() {
+        let theme = creo_ui_gpui::CreoTheme::MINT_DARK;
+        assert_eq!(
+            banner_colors(BannerTone::Info, &theme),
+            (
+                to_rgba(theme.semantic_info_subtle),
+                to_rgba(theme.semantic_info_text)
+            )
+        );
+        assert_eq!(
+            banner_colors(BannerTone::Error, &theme),
+            (
+                to_rgba(theme.semantic_error_subtle),
+                to_rgba(theme.semantic_error_text)
+            )
+        );
+    }
+
+    #[test]
+    fn wrapping_choice_button_is_width_bounded_and_mirrors_secondary_colors() {
+        let theme = creo_ui_gpui::CreoTheme::MINT_DARK;
+        let mut off = wrapping_choice_button("c-off", "とても長い選択肢 — 説明", false, &theme);
+        let s = off.style();
+        assert_eq!(s.max_size.width, Some(gpui::relative(1.).into()));
+        assert!(zero_min_width(s));
+        assert_eq!(
+            s.background,
+            Some(gpui::Fill::from(to_rgba(theme.surface_surface)))
+        );
+        let mut on = wrapping_choice_button("c-on", "選択済み", true, &theme);
+        assert_eq!(
+            on.style().background,
+            Some(gpui::Fill::from(to_rgba(theme.brand_primary_subtle)))
+        );
+    }
+
+    // ── フラット・ストリーム: layout 契約（外側ガター 0・12px インセット統一・枠なし） ──
+    fn pad_left(s: &gpui::StyleRefinement) -> Option<gpui::DefiniteLength> {
+        s.padding.left
+    }
+    fn px_len(v: f32) -> Option<gpui::DefiniteLength> {
+        Some(gpui::px(v).into())
+    }
+    fn border_left(s: &gpui::StyleRefinement) -> Option<gpui::AbsoluteLength> {
+        s.border_widths.left
+    }
+    fn no_rounding_or_box_border(s: &gpui::StyleRefinement) -> bool {
+        s.corner_radii.top_left.is_none()
+            && s.corner_radii.top_right.is_none()
+            && s.corner_radii.bottom_left.is_none()
+            && s.corner_radii.bottom_right.is_none()
+            && s.border_widths.right.is_none()
+    }
+
+    #[test]
+    fn chat_timeline_has_no_outer_gutter_and_content_inset_is_12px() {
+        // 外側ガターは撤去済み（各要素が自分で 12px を持つ）。縦の 1 本線は 12px に揃える
+        assert_eq!(std::hint::black_box(CHAT_CONTENT_PAD_X_PX), 12.0);
+        assert_eq!(std::hint::black_box(CHAT_TIMELINE_PAD_TOP_PX), 0.0);
+        assert!(std::hint::black_box(CHAT_TIMELINE_PAD_BOTTOM_PX) > 0.0);
+    }
+
+    #[test]
+    fn timeline_inner_has_zero_side_gutter_and_zero_gap_so_items_reach_edges() {
+        let mut d = timeline_inner();
+        let s = d.style();
+        assert!(full_width(s));
+        assert_eq!(s.overflow.y, None);
+        assert_eq!(s.padding.left, None);
+        assert_eq!(s.padding.right, None);
+        assert_eq!(s.gap.height, None);
+        assert_eq!(s.padding.top, px_len(CHAT_TIMELINE_PAD_TOP_PX));
+        assert_eq!(s.padding.bottom, px_len(CHAT_TIMELINE_PAD_BOTTOM_PX));
+    }
+
+    #[test]
+    fn flat_trunk_has_no_card_chrome_and_flows_on_base_surface() {
+        let theme = creo_ui_gpui::CreoTheme::MINT_DARK;
+        let mut d = flat_trunk(&theme);
+        let s = d.style();
+        assert!(full_width(s));
+        assert!(zero_min_width(s));
+        assert_eq!(s.overflow.x, Some(gpui::Overflow::Hidden));
+        assert_eq!(s.overflow.y, None);
+        assert_eq!(pad_left(s), px_len(CHAT_CONTENT_PAD_X_PX));
+        assert_eq!(s.padding.right, px_len(CHAT_CONTENT_PAD_X_PX));
+        assert_eq!(
+            s.background,
+            Some(gpui::Fill::from(to_rgba(theme.surface_bg_base)))
+        );
+        assert!(no_rounding_or_box_border(s));
+        assert_eq!(border_left(s), None);
+    }
+
+    #[test]
+    fn flat_user_band_reaches_edges_with_left_accent_and_aligned_text() {
+        let theme = creo_ui_gpui::CreoTheme::MINT_DARK;
+        let mut d = flat_user_band(&theme);
+        let s = d.style();
+        assert!(full_width(s));
+        assert_eq!(s.overflow.y, None);
+        assert_eq!(
+            s.background,
+            Some(gpui::Fill::from(to_rgba(theme.surface_bg_subtle)))
+        );
+        assert_eq!(s.border_color, Some(to_rgba(theme.brand_primary).into()));
+        assert_eq!(border_left(s), Some(gpui::px(CHAT_ACCENT_W_PX).into()));
+        // アクセント線の幅ぶん詰めて、テキスト開始は 12px の縦ラインに乗る
+        assert_eq!(
+            pad_left(s),
+            px_len(CHAT_CONTENT_PAD_X_PX - CHAT_ACCENT_W_PX)
+        );
+        assert!(no_rounding_or_box_border(s));
+    }
+
+    #[test]
+    fn flat_work_header_is_quiet_row_with_12px_inset_and_no_chrome() {
+        let mut d = flat_work_header();
+        let s = d.style();
+        assert!(full_width(s));
+        assert_eq!(s.overflow.y, None);
+        assert_eq!(pad_left(s), px_len(CHAT_CONTENT_PAD_X_PX));
+        assert_eq!(s.padding.right, px_len(CHAT_CONTENT_PAD_X_PX));
+        assert_eq!(s.background, None);
+        assert!(no_rounding_or_box_border(s));
+    }
+
+    #[test]
+    fn flat_work_detail_is_guide_line_plus_indent_not_a_nested_box() {
+        let theme = creo_ui_gpui::CreoTheme::MINT_DARK;
+        let mut grp = flat_work_group(&theme);
+        let gs = grp.style();
+        assert_eq!(gs.size.width, None);
+        assert!(zero_min_width(gs));
+        assert_eq!(gs.overflow.x, Some(gpui::Overflow::Hidden));
+        assert_eq!(gs.overflow.y, None);
+        assert_eq!(gs.margin.left, Some(gpui::px(CHAT_CONTENT_PAD_X_PX).into()));
+        assert_eq!(pad_left(gs), px_len(tokens::SPACING_S));
+        assert_eq!(gs.padding.right, None);
+        assert_eq!(border_left(gs), Some(gpui::px(CHAT_ACCENT_W_PX).into()));
+
+        let mut d = flat_work_detail(&theme);
+        let s = d.style();
+        // ml(12px) と w_full(100%) を同時に持つと右へ 12px 溢れるため、幅は auto（flex_col で残り幅に stretch）
+        assert_eq!(s.size.width, None);
+        assert!(zero_min_width(s));
+        assert_eq!(s.overflow.x, Some(gpui::Overflow::Hidden));
+        assert_eq!(s.overflow.y, None);
+        // 左の縦ガイド線 1 本 + インデント（12px 内側へ、線の右に 8px）、右端も 12px インセット
+        assert_eq!(s.margin.left, Some(gpui::px(CHAT_CONTENT_PAD_X_PX).into()));
+        assert_eq!(pad_left(s), px_len(tokens::SPACING_S));
+        assert_eq!(s.padding.right, px_len(CHAT_CONTENT_PAD_X_PX));
+        assert_eq!(border_left(s), Some(gpui::px(CHAT_ACCENT_W_PX).into()));
+        assert_eq!(
+            s.border_color,
+            Some(to_rgba(theme.surface_border_subtle).into())
+        );
+        assert_eq!(s.background, None);
+        assert!(no_rounding_or_box_border(s));
+    }
+
+    #[test]
+    fn codex_dock_outer_has_no_side_gutter_so_unmatched_figures_reach_edges() {
+        let theme = creo_ui_gpui::CreoTheme::MINT_DARK;
+        let mut d = codex_dock_outer();
+        let s = d.style();
+        assert!(full_width(s));
+        assert_eq!(s.overflow.y, None);
+        assert_eq!(s.padding.left, None);
+        assert_eq!(s.padding.right, None);
+
+        let mut band = codex_dock_band(&theme);
+        let bs = band.style();
+        assert!(full_width(bs));
+        assert_eq!(bs.overflow.y, None);
+        assert_eq!(pad_left(bs), px_len(CHAT_CONTENT_PAD_X_PX));
+        assert_eq!(bs.padding.right, px_len(CHAT_CONTENT_PAD_X_PX));
+    }
+
+    #[test]
+    fn flat_figure_is_edge_reaching_with_hairlines_and_12px_inset() {
+        let theme = creo_ui_gpui::CreoTheme::MINT_DARK;
+        for accent in [
+            theme.brand_primary,
+            theme.semantic_warning,
+            theme.semantic_error,
+        ] {
+            let mut d = flat_figure(&theme, accent);
+            let s = d.style();
+            assert!(full_width(s));
+            assert!(zero_min_width(s));
+            assert_eq!(s.overflow.x, Some(gpui::Overflow::Hidden));
+            assert_eq!(s.overflow.y, None);
+            assert_eq!(
+                s.background,
+                Some(gpui::Fill::from(to_rgba(theme.surface_bg_emphasis)))
+            );
+            assert_eq!(s.border_widths.top, Some(gpui::px(1.).into()));
+            assert_eq!(s.border_widths.bottom, Some(gpui::px(1.).into()));
+            assert_eq!(s.border_widths.left, None);
+            assert_eq!(pad_left(s), px_len(CHAT_CONTENT_PAD_X_PX));
+            assert_eq!(s.padding.right, px_len(CHAT_CONTENT_PAD_X_PX));
+            assert!(no_rounding_or_box_border(s));
+        }
+    }
+
+    #[test]
+    fn accent_bar_is_2px_semantic_line_pinned_to_left_edge() {
+        let theme = creo_ui_gpui::CreoTheme::MINT_DARK;
+        for accent in [
+            theme.brand_primary,
+            theme.semantic_warning,
+            theme.semantic_error,
+        ] {
+            let mut d = accent_bar(accent);
+            let s = d.style();
+            assert_eq!(s.position, Some(gpui::Position::Absolute));
+            assert_eq!(s.size.width, Some(gpui::px(CHAT_ACCENT_W_PX).into()));
+            // 親の左端・上端・下端に貼り付く
+            assert_eq!(s.inset.left, Some(gpui::px(0.).into()));
+            assert_eq!(s.inset.top, Some(gpui::px(0.).into()));
+            assert_eq!(s.inset.bottom, Some(gpui::px(0.).into()));
+            assert_eq!(s.background, Some(gpui::Fill::from(to_rgba(accent))));
+        }
+    }
+
+    #[test]
+    fn flat_quiet_band_is_quiet_band_with_12px_inset() {
+        let mut d = flat_quiet_band();
+        let s = d.style();
+        assert!(full_width(s));
+        assert_eq!(s.overflow.y, None);
+        assert_eq!(pad_left(s), px_len(CHAT_CONTENT_PAD_X_PX));
+        assert_eq!(s.padding.right, px_len(CHAT_CONTENT_PAD_X_PX));
+        assert!(no_rounding_or_box_border(s));
+    }
+
     #[test]
     fn voice_ui_phase_defaults_to_idle() {
         assert_eq!(VoiceUiPhase::default(), VoiceUiPhase::Idle);
@@ -5045,13 +6407,12 @@ mod tests {
     #[test]
     fn chat_ui_state_defaults_plan_open_and_empty_attachments() {
         let st = ChatUiState::default();
-        assert!(st.plan_expanded);
+        assert!(st.plan_collapsed.is_empty());
         assert!(st.engine_strip_open.is_none());
         assert!(st.attached_images_by_session.is_empty());
         assert!(st.attachment_errors_by_session.is_empty());
         assert!(!st.new_pane_menu_open);
-        assert!(st.scroll.pinned_to_bottom);
-        assert!(st.scroll.active_scroll_target.is_none());
+        assert!(st.scroll_states_are_empty_for_test());
     }
 
     #[test]
@@ -5548,24 +6909,227 @@ mod tests {
     }
 
     #[test]
-    fn followup_flush_only_scrolls_when_active_lane_and_session_match() {
-        let active = Some(("lane-a".to_string(), 2));
-        assert!(should_scroll_after_followup_flush(
-            active.as_ref(),
-            "lane-a",
-            2
-        ));
-        assert!(!should_scroll_after_followup_flush(
-            active.as_ref(),
-            "lane-a",
-            1
-        ));
-        assert!(!should_scroll_after_followup_flush(
-            active.as_ref(),
-            "lane-b",
-            2
-        ));
-        assert!(!should_scroll_after_followup_flush(None, "lane-a", 2));
+    fn chat_ui_state_retain_sessions_drops_pane_state_of_removed_sessions_only() {
+        let mut st = ChatUiState::default();
+        for key in [1, 2] {
+            st.plan_collapsed.insert(("lane-a".to_string(), key));
+            st.expanded_tools.insert(("lane-a".to_string(), key, 7));
+            st.set_attachment_error("lane-a", key, Some("e".into()));
+        }
+        st.plan_collapsed.insert(("lane-b".to_string(), 2));
+        st.retain_sessions("lane-a", &[1]);
+        assert!(st.plan_collapsed.contains(&("lane-a".to_string(), 1)));
+        assert!(!st.plan_collapsed.contains(&("lane-a".to_string(), 2)));
+        assert!(st.plan_collapsed.contains(&("lane-b".to_string(), 2)));
+        assert!(st.expanded_tools.contains(&("lane-a".to_string(), 1, 7)));
+        assert!(!st.expanded_tools.contains(&("lane-a".to_string(), 2, 7)));
+        assert!(st.attachment_error_for("lane-a", 1).is_some());
+        assert!(st.attachment_error_for("lane-a", 2).is_none());
+    }
+
+    #[test]
+    fn chat_ui_state_retain_sessions_drops_slash_state_of_removed_sessions_only() {
+        let mut st = ChatUiState::default();
+        for key in [1, 2] {
+            st.slash_dismiss("lane-a", key, "co");
+            st.slash_fallback.insert(
+                ("lane-a".to_string(), key),
+                SlashFallbackCache::Scanning {
+                    agent: "codex".to_string(),
+                },
+            );
+            st.composer_max_rows.insert(
+                ("lane-a".to_string(), key),
+                (gpui::EntityId::from(u64::from(key)), 8),
+            );
+        }
+        st.slash_dismiss("lane-b", 2, "co");
+        st.composer_max_rows
+            .insert(("lane-b".to_string(), 2), (gpui::EntityId::from(99u64), 8));
+        st.retain_sessions("lane-a", &[1]);
+        assert!(st.slash_panes.contains_key(&("lane-a".to_string(), 1)));
+        assert!(!st.slash_panes.contains_key(&("lane-a".to_string(), 2)));
+        assert!(st.slash_panes.contains_key(&("lane-b".to_string(), 2)));
+        assert!(st.slash_fallback.contains_key(&("lane-a".to_string(), 1)));
+        assert!(!st.slash_fallback.contains_key(&("lane-a".to_string(), 2)));
+        assert!(
+            st.composer_max_rows
+                .contains_key(&("lane-a".to_string(), 1))
+        );
+        assert!(
+            !st.composer_max_rows
+                .contains_key(&("lane-a".to_string(), 2))
+        );
+        assert!(
+            st.composer_max_rows
+                .contains_key(&("lane-b".to_string(), 2))
+        );
+    }
+
+    #[test]
+    fn slash_move_starts_from_the_on_screen_selection() {
+        let mut st = ChatUiState::default();
+        // 候補が減って保存値（15）が画面外に残っていても、画面上の選択行（11）から動く。
+        st.update_slash_pane("lane-a", 1, |p| p.selected = 15);
+        st.slash_move("lane-a", 1, 11, 1, 12);
+        assert_eq!(st.slash_pane("lane-a", 1).selected, 0);
+        st.slash_move("lane-a", 1, 0, -1, 12);
+        assert_eq!(st.slash_pane("lane-a", 1).selected, 11);
+    }
+
+    #[test]
+    fn slash_state_is_per_pane_and_query_change_reopens() {
+        let mut st = ChatUiState::default();
+        st.slash_dismiss("lane-a", 1, "co");
+        assert!(st.slash_pane("lane-a", 1).is_dismissed("co"));
+        assert!(!st.slash_pane("lane-a", 2).is_dismissed("co"));
+        st.slash_query_changed("lane-a", 1, Some("com"));
+        assert!(!st.slash_pane("lane-a", 1).is_dismissed("co"));
+        // 状態が初期値に戻ったペインは map から消える
+        assert!(!st.slash_panes.contains_key(&("lane-a".to_string(), 1)));
+    }
+
+    fn chat_with_commands(cmds: &[&str]) -> ChatState {
+        let mut chat = ChatState::default();
+        chat.slash_commands = cmds.iter().map(|c| (*c).to_string()).collect();
+        chat
+    }
+
+    #[test]
+    fn slash_popup_opens_only_on_leading_slash_with_hits() {
+        let chat = chat_with_commands(&["compact", "clear"]);
+        let popup = compute_slash_popup("/co", Some(&chat), None, None).expect("open");
+        assert_eq!(popup.hits[0].name, "compact");
+        assert_eq!(popup.selected, 0);
+        assert!(compute_slash_popup("co", Some(&chat), None, None).is_none());
+        assert!(compute_slash_popup("/zzz", Some(&chat), None, None).is_none());
+        assert!(compute_slash_popup("/co", None, None, None).is_none());
+    }
+
+    #[test]
+    fn slash_popup_stays_closed_for_dismissed_query() {
+        let chat = chat_with_commands(&["compact"]);
+        let st = SlashPaneState {
+            selected: 0,
+            dismissed_query: Some("co".to_string()),
+        };
+        assert!(compute_slash_popup("/co", Some(&chat), Some(&st), None).is_none());
+        assert!(compute_slash_popup("/com", Some(&chat), Some(&st), None).is_some());
+    }
+
+    #[test]
+    fn slash_popup_clamps_selection_into_visible_rows() {
+        let names: Vec<String> = (0..20).map(|i| format!("cmd{i:02}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let chat = chat_with_commands(&refs);
+        let st = SlashPaneState {
+            selected: 15,
+            dismissed_query: None,
+        };
+        let popup = compute_slash_popup("/", Some(&chat), Some(&st), None).expect("open");
+        // engine の 20 件 + VP 組み込みの `/rename`
+        assert_eq!(popup.hits.len(), 21);
+        assert_eq!(popup.hits[0].name, "rename");
+        assert!(popup.selected < MAX_VISIBLE_SLASH_ITEMS);
+        assert_eq!(popup.hidden_count(), 9);
+    }
+
+    #[test]
+    fn codex_draft_goes_to_the_session_that_owns_the_request() {
+        let interaction = |id: &str| -> crate::chat::model::CodexInteraction {
+            serde_json::from_value(serde_json::json!({ "request_id": id })).unwrap()
+        };
+        let mut models: HashMap<String, HashMap<u32, ChatState>> = HashMap::new();
+        let mut a = ChatState::default();
+        a.codex_interactions.requests.push(interaction("req-a"));
+        let mut b = ChatState::default();
+        b.codex_interactions.requests.push(interaction("req-b"));
+        models.entry("lane-x".into()).or_default().insert(1, a);
+        models.entry("lane-x".into()).or_default().insert(2, b);
+
+        // 並列表示でキーボードや UI の focus がどこにあっても、要求を出した session に書く
+        assert_eq!(
+            codex_request_owner(&models, "req-a"),
+            Some(("lane-x".to_string(), 1))
+        );
+        assert_eq!(
+            codex_request_owner(&models, "req-b"),
+            Some(("lane-x".to_string(), 2))
+        );
+        assert_eq!(codex_request_owner(&models, "req-gone"), None);
+    }
+
+    #[test]
+    fn chat_pane_scrolls_keep_each_pane_independent() {
+        let fp = ChatTimelineFingerprint {
+            item_count: 10,
+            ..ChatTimelineFingerprint::default()
+        };
+        let mut scrolls = ChatPaneScrolls::default();
+        // 2 つの Chat ペインを同じフレームで描く: 片方を上へスクロールしても、もう片方は最下部追従のまま
+        let _ = scrolls
+            .state_mut("lane-a", 1)
+            .sync_frame("lane-a", 1, fp, 1, -2400.0, 2400.0);
+        let _ = scrolls
+            .state_mut("lane-a", 2)
+            .sync_frame("lane-a", 2, fp, 1, -2400.0, 2400.0);
+        let up = scrolls
+            .state_mut("lane-a", 1)
+            .sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
+        let other = scrolls
+            .state_mut("lane-a", 2)
+            .sync_frame("lane-a", 2, fp, 1, -2400.0, 2400.0);
+        assert!(up.show_jump_to_bottom);
+        assert!(!scrolls.get("lane-a", 1).unwrap().pinned_to_bottom);
+        assert!(!other.show_jump_to_bottom);
+        assert!(scrolls.get("lane-a", 2).unwrap().pinned_to_bottom);
+
+        // 送信で最下部へ戻すのは送信先のペインだけ
+        scrolls.request_scroll_to_bottom("lane-a", 2);
+        let still_up = scrolls
+            .state_mut("lane-a", 1)
+            .sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
+        assert!(!still_up.scroll_to_bottom);
+        let jumped = scrolls
+            .state_mut("lane-a", 2)
+            .sync_frame("lane-a", 2, fp, 1, -2400.0, 2400.0);
+        assert!(jumped.scroll_to_bottom);
+    }
+
+    #[test]
+    fn chat_pane_scrolls_sync_inactive_preserves_kept_panes_and_resets_hidden_ones() {
+        let fp = ChatTimelineFingerprint {
+            item_count: 10,
+            ..ChatTimelineFingerprint::default()
+        };
+        let mut scrolls = ChatPaneScrolls::default();
+        for key in [1, 2] {
+            let st = scrolls.state_mut("lane-a", key);
+            let _ = st.sync_frame("lane-a", key, fp, 1, -2400.0, 2400.0);
+            let _ = st.sync_frame("lane-a", key, fp, 1, -200.0, 2400.0);
+        }
+        // pane 1 は表示中（Board 最大化で一時的に隠れているだけ）、pane 2 は隠した
+        scrolls.sync_inactive(&[("lane-a".to_string(), 1)]);
+        let kept = scrolls
+            .state_mut("lane-a", 1)
+            .sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
+        assert!(!kept.scroll_to_bottom);
+        let returned = scrolls
+            .state_mut("lane-a", 2)
+            .sync_frame("lane-a", 2, fp, 1, -200.0, 2400.0);
+        assert!(returned.scroll_to_bottom);
+    }
+
+    #[test]
+    fn chat_pane_scrolls_retain_sessions_drops_only_removed_sessions_of_that_lane() {
+        let mut scrolls = ChatPaneScrolls::default();
+        let _ = scrolls.state_mut("lane-a", 1);
+        let _ = scrolls.state_mut("lane-a", 2);
+        let _ = scrolls.state_mut("lane-b", 2);
+        scrolls.retain_sessions("lane-a", &[1]);
+        assert!(scrolls.get("lane-a", 1).is_some());
+        assert!(scrolls.get("lane-a", 2).is_none());
+        assert!(scrolls.get("lane-b", 2).is_some());
     }
 
     #[test]
@@ -5803,5 +7367,154 @@ mod tests {
         let non_img_out = extract_clipboard_paste(&non_img_paths, 1, 0, true);
         assert!(!non_img_out.has_image_content);
         assert!(!non_img_out.should_stop_propagation);
+    }
+
+    // ── Chat ピル: ✓ 廃止 / 2 色ソリッド / Settle ──
+
+    fn summary(running: bool, done: usize, total: usize, any_error: bool) -> ActivitySummary {
+        ActivitySummary {
+            running,
+            done_tools: done,
+            total_tools: total,
+            agents: 0,
+            any_error,
+            liner: None,
+        }
+    }
+
+    #[test]
+    fn activity_and_tool_pills_never_carry_a_check_mark() {
+        assert_eq!(
+            activity_group_pill(&summary(false, 3, 3, false)),
+            ("3 tools".to_string(), PillTone::Neutral)
+        );
+        assert_eq!(
+            activity_group_pill(&summary(true, 1, 3, false)),
+            ("1/3 実行中".to_string(), PillTone::Neutral)
+        );
+        assert_eq!(
+            activity_group_pill(&summary(false, 2, 3, true)),
+            ("2/3 error".to_string(), PillTone::Error)
+        );
+        assert_eq!(
+            tool_badge_pill(true, false, false),
+            ("done", PillTone::Neutral, false)
+        );
+        assert_eq!(
+            tool_badge_pill(false, false, false),
+            ("実行中", PillTone::Neutral, true)
+        );
+        assert_eq!(
+            tool_badge_pill(true, true, false),
+            ("error", PillTone::Error, false)
+        );
+        assert_eq!(
+            tool_badge_pill(false, false, true),
+            ("中断", PillTone::Warning, false)
+        );
+        for s in [
+            summary(false, 3, 3, false),
+            summary(true, 0, 1, false),
+            summary(false, 0, 1, true),
+        ] {
+            assert!(!activity_group_pill(&s).0.contains('✓'));
+        }
+        for (d, e, i) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (false, false, true),
+        ] {
+            assert!(!tool_badge_pill(d, e, i).0.contains('✓'));
+        }
+    }
+
+    #[test]
+    fn status_pill_spec_marks_only_working_states_active_with_fixed_icons() {
+        use ConversationStatusKind as K;
+        assert_eq!(
+            status_pill_spec(K::Streaming, true),
+            (CreoIconName::Sparkles, PillTone::Neutral, true)
+        );
+        assert_eq!(
+            status_pill_spec(K::Thinking, false),
+            (CreoIconName::Sparkles, PillTone::Neutral, true)
+        );
+        assert_eq!(
+            status_pill_spec(K::Tool, true),
+            (CreoIconName::Wrench, PillTone::Neutral, true)
+        );
+        assert_eq!(
+            status_pill_spec(K::Awaiting, true),
+            (CreoIconName::Info, PillTone::Warning, false)
+        );
+        assert_eq!(
+            status_pill_spec(K::Error, true),
+            (CreoIconName::Warning, PillTone::Error, false)
+        );
+        assert_eq!(
+            status_pill_spec(K::Idle, true),
+            (CreoIconName::Chat, PillTone::Neutral, false)
+        );
+        assert_eq!(
+            status_pill_spec(K::Idle, false),
+            (CreoIconName::Robot, PillTone::Neutral, false)
+        );
+    }
+
+    #[test]
+    fn settle_pill_paint_moves_from_brand_figure_to_toned_ground_on_every_theme() {
+        for theme in CreoTheme::ALL {
+            for tone in [PillTone::Neutral, PillTone::Warning, PillTone::Error] {
+                let figure = settle_pill_paint(&theme, tone, 0.0);
+                assert_eq!(
+                    figure.bg,
+                    to_rgba(theme.brand_primary_subtle),
+                    "{}",
+                    theme.id
+                );
+                assert_eq!(figure.shadow, to_rgba(theme.brand_primary), "{}", theme.id);
+                assert_eq!(
+                    figure.fg,
+                    creo_ui_gpui::readable_brand_text(&theme, theme.brand_primary_subtle)
+                );
+                assert_eq!(figure.offset, PILL_FIGURE_SHADOW_PX);
+
+                let ground = settle_pill_paint(&theme, tone, 1.0);
+                assert_eq!(ground.offset, PILL_GROUND_SHADOW_PX);
+                let expect_bg = match tone {
+                    PillTone::Neutral => theme.surface_bg_emphasis,
+                    PillTone::Warning => theme.semantic_warning_subtle,
+                    PillTone::Error => theme.semantic_error_subtle,
+                };
+                assert_eq!(ground.bg, to_rgba(expect_bg), "{} {tone:?}", theme.id);
+                if tone == PillTone::Error {
+                    assert_eq!(ground.fg, to_rgba(theme.semantic_error_text));
+                    assert_eq!(ground.shadow, to_rgba(theme.semantic_error));
+                }
+
+                // 不透明（ぼかし・透明に逃げない）
+                for paint in [figure, ground, settle_pill_paint(&theme, tone, 0.5)] {
+                    assert!(paint.bg.a > 0.99 && paint.fg.a > 0.99 && paint.shadow.a > 0.99);
+                }
+                // 範囲外・非有限は Ground に倒す
+                assert_eq!(settle_pill_paint(&theme, tone, f32::NAN), ground);
+                assert_eq!(settle_pill_paint(&theme, tone, 3.0), ground);
+            }
+        }
+    }
+
+    #[test]
+    fn settle_u_uses_settle_gravity_and_pins_the_ends() {
+        assert_eq!(settle_u(0.0), 0.0);
+        assert_eq!(settle_u(1.0), 1.0);
+        // Settle（粘性減速）は等速より先に進む
+        assert!(settle_u(0.3) > 0.3);
+        let mut prev = 0.0;
+        for i in 1..=10 {
+            let u = settle_u(i as f32 / 10.0);
+            assert!(u >= prev);
+            prev = u;
+        }
     }
 }

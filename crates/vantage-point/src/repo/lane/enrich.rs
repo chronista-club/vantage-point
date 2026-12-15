@@ -71,8 +71,32 @@ fn sessions_view_from_registry(reg: &session_registry::SessionRegistry) -> LaneS
                     last_response_at: s.response_at(),
                     progress: None,
                     acp_config: None,
+                    title: s.title.clone(),
                 }
             })
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_title_is_projected_into_session_view() {
+        let mut reg: session_registry::SessionRegistry =
+            serde_json::from_value(serde_json::json!({
+                "focused": 1, "root": 1, "next": 3,
+                "sessions": [
+                    {"key": 1, "agent": "claude", "title": "名前つき"},
+                    {"key": 2, "agent": "codex"}
+                ]
+            }))
+            .unwrap();
+        let view = sessions_view_from_registry(&reg);
+        assert_eq!(view.sessions[0].title.as_deref(), Some("名前つき"));
+        assert_eq!(view.sessions[1].title, None);
+        reg.sessions[0].title = None;
+        assert_eq!(sessions_view_from_registry(&reg).sessions[0].title, None);
     }
 }

@@ -1,17 +1,14 @@
-//! Lanes sidebar panel — 3-layer spatial model:
-//! - Pin Deck (`4×2` quick jump & MIDI pin slots)
-//! - ① `CURRENT` list: running repos stay in their `ordered_repos` order. Only the active repo
-//!   (the one owning the Main Pane lane) switches **in place** from flat rows to a 3-level nested
-//!   tree (`project > ╰─ lead > ├─ sub-lane / ╰─ sub-lane`) with a vertical panel-reveal transition.
-//!   Tree guidelines are thin ground-toned rounded-elbow lines; only working branches carry a single
-//!   light sweep (`lanes_tree` +
-//!   `ambient_path`), and the active repo card is smooth-scrolled into a comfortable Lside position
-//! - ② Other running repos render as flat 1D lane rows (clicking any lane makes its repo active)
-//! - ③ Bottom-docked `PAUSED` Shelf: collapsible drawer with instant 0ms optimistic `PAUSED <-> CURRENT`
-//!   transitions and automatic focus handoff on pause
-//! - Full lane actions preserved: `flow_state` badge, git meta, `now` line, Pin `#N`, Restart/Delete,
-//!   inline `LocalUrls` probe dots & browser launch (`local_urls:request`),
-//!   and expandable inline Wire Inbox (`wire:fetch` + `wire:ack`)
+//! Lanes sidebar panel — 3 層の空間モデル（design 97、2026-12-14 に `CURRENT` 層を廃止）:
+//! - ① `4×2` Current Lanes Status（`#1..#8` ピン枠。`⌘1..8` / MIDI ジャンプ、空き枠 `+` 割当、`✕` 解除）
+//! - ② `PROCESSINGS` 主リスト（常時展開・`flex_1` の専用スクロール領域）: 全稼働 Repo。ピン → needs_you →
+//!   熱対流の順、ホバー中は並びを凍結し、席替えは vp-rhythm 半拍（既定 363ms、`rhythm.bpm` に連動）の
+//!   FLIP グライド。選択中の Repo は定位置のまま **Selected カード**（`project > lead > sub-lane` の動的
+//!   ツリー。lane ごとに now / 状態語 / agent・model / branch / `SubStatusWire` の地トークン / 複数
+//!   セッションチップ / 稼働中 Subagent の子枝 / inline Wire inbox / Local URLs / Pin / Restart / Delete）
+//!   として開き、非選択の Repo は root 行 1 本（配下のグルーピングドット付き）に畳む
+//! - ③ `PAUSED` 引き出し（既定は閉）: 停止中 Repo
+//!
+//! 全層で「選択中の 1 lane だけが通電して光る」（通電ネオン ON / 消灯ネオン管、[`super::lanes_layers`]）。
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -31,23 +28,35 @@ use gpui::{
 };
 
 use super::VpShell;
-use super::ambient_path::AmbientTuning;
+use super::ambient_path::{AmbientFlowActivity, AmbientTuning};
 use super::devices_panel::{
     PIN_SLOT_COUNT, PinLaneTarget, PinSettings, resolve_assignable_lane, restore_pin_settings,
 };
 pub use super::devices_panel::{first_free_pin_slot, pin_number_of, pin_number_of_target};
 use super::editor_host::EditorMetrics;
+use super::lanes_layers::{
+    CHILD_DOTS_MAX, CHILD_DOTS_MAX_COMPACT, ChildDotTone, ChildDotsSummary,
+    DOT_SELECTION_RING_OUTSET_PX, FLIP_FRAME, FlipTrack, MeasuredRow, NEON_OFF_FILL_ALPHA,
+    NEON_OFF_OUTLINE_ALPHA, NEON_PREHEAT_TITLE_ALPHA, NeonState, ProcessingSortKey, TailAlpha,
+    VSpan, apply_frozen_order, capped_count_and_overflow, child_dot_tone, compute_flip_starts,
+    display_repo_name, dot_ring_stub_drop, dot_selection_ring_diameter, lane_neon, lane_order_key,
+    order_processing_repos, pin_slot_state_word, reveal_scroll_offset, session_chips,
+    sub_status_tokens, tail_alpha, visible_dots_and_overflow,
+};
 use super::lanes_tree::{
-    FOCUS_SCROLL_DURATION, FOCUS_SCROLL_FRAME, FOCUS_SCROLL_MARGIN_PX,
-    FOCUS_SCROLL_MEASURE_RETRIES, FocusLaneRole, LANE_TITLE_LINE_PX, LEAD_DOT_DIAMETER_PX,
+    BranchFlags, FocusLaneRole, LANE_ROW_BORDER_PX, LANE_TITLE_LINE_PX, LEAD_DOT_DIAMETER_PX,
     LEAD_ROW_PAD_LEFT_PX, PROJECT_DOT_DIAMETER_PX, PROJECT_HEADER_PAD_X_PX, PROJECT_HEADER_ROW_PX,
-    SUB_DOT_DIAMETER_PX, SUB_ROW_PAD_LEFT_PX, SUB_ROW_WRAP_PAD_Y_PX, ScrollAim, TREE_L1_TRUNK_X,
+    SUB_DOT_DIAMETER_PX, SUB_ROW_PAD_LEFT_PX, SUB_ROW_WRAP_PAD_Y_PX, TREE_L1_TRUNK_X,
     TREE_L2_TRUNK_X, TreeGuide, TreeGuideStyle, TreeGuideStyles, focus_lane_guides,
-    focus_row_is_compact, focus_scroll_target, lane_row_dot_center_y, lane_row_pad_y,
-    project_header_stub_top, render_tree_gutter, render_tree_stub_overlay, scroll_anim_offset,
-    user_scrolled_during_anim,
+    focus_row_is_compact, lane_row_dot_center_y, lane_row_pad_y, project_header_stub_top,
+    render_tree_gutter, render_tree_stub_overlay,
 };
 pub use super::midi_navigation::parse_hex_rgba;
+use super::repo_icon::{
+    REPO_ICON_FIGURE_PX, REPO_ICON_GROUND_PX, REPO_ICON_PAUSED_PX, RepoIconCtx,
+    icon_state_from_activity, repo_icon_element,
+};
+use super::repo_icon_luau::{IconRhythm, IconState};
 use crate::chat::model::ChatState;
 use crate::daemon_wire::{LaneInfo, LaneSessionEntryWire};
 use crate::generated::sidebar_ipc::LocalUrlsResult;
@@ -81,25 +90,38 @@ pub(crate) struct PendingFocusOnReady {
     pub(crate) select_dispatched: bool,
 }
 
-/// Pure spatial & optimistic transition state for the 3-layer Lanes panel.
+/// Lanes パネル 3 層の空間状態と、楽観的な `PAUSED <-> PROCESSINGS` 遷移の状態。
 pub(crate) struct LanesSpatialState {
     pub(crate) optimistic_resuming: HashMap<String, OptimisticResume>,
     pub(crate) optimistic_pausing: HashMap<String, Instant>,
     pub(crate) pending_focus_repo_on_ready: Option<PendingFocusOnReady>,
     pub(crate) has_initialized_focus: bool,
     pub(crate) last_focus_repo_path: Option<String>,
+    /// Selected カードに出す Repo が変わった回数（ツリーカードの reveal transition の世代）。
     pub(crate) focus_spotlight_gen: u64,
-    /// アクティブ Repo が変わり、そのツリーカードを Lside の見やすい位置へ運ぶ要求が残っている。
-    pub(crate) pending_focus_scroll: bool,
-    /// スムーズスクロールの世代。新しい要求が来たら古いアニメーションタスクを止める。
-    pub(crate) scroll_anim_gen: u64,
-    /// 前のフレームでアクティブ Repo が `current_entries` の何番目にいたか。
-    /// daemon から上側に Repo が届いて押し下げられたら、同じ Repo のままでも追従スクロールする。
-    pub(crate) last_focus_entry_index: Option<usize>,
     pub(crate) collapsed_focus_trees: HashSet<String>,
     pub(crate) paused_drawer_open: bool,
     pub(crate) paused_drawer_gen: u64,
     pub(crate) paused_scroll: ScrollHandle,
+    pub(crate) processings_scroll: ScrollHandle,
+    /// `PROCESSINGS` で Selected カードとして開いている Repo を一度でも見たか（初回の検知用）。
+    pub(crate) processings_selected_seen: bool,
+    /// 前のコマで Selected カードとして開いていた Repo。
+    pub(crate) processings_last_selected: Option<String>,
+    /// 視界外なら見える位置へ寄せる予約（Selected に切り替わった Repo の path）。
+    pub(crate) processings_pending_reveal: Option<String>,
+    /// 予約した reveal を試したコマ数（測れないまま居座らないための上限に使う）。
+    pub(crate) processings_reveal_attempts: u8,
+    /// `PROCESSINGS` の一覧にカーソルが乗っている。
+    pub(crate) processings_hovered: bool,
+    /// ホバー中に凍結した並び（カーソルが外れるか、ピン / `⏸` 操作で解く）。
+    pub(crate) processings_frozen: Option<Vec<String>>,
+    /// 前のコマで描いた `PROCESSINGS` の並び（FLIP の旧位置の元）。
+    pub(crate) processings_last_order: Vec<String>,
+    /// 走っている席替え（repo path → 動き始めのずれ）。
+    pub(crate) flip_tracks: HashMap<String, FlipTrack>,
+    /// 席替えの描画ループの世代（新しいループが来たら古いループは止まる）。
+    pub(crate) flip_anim_gen: u64,
 }
 
 impl Default for LanesSpatialState {
@@ -117,13 +139,20 @@ impl LanesSpatialState {
             has_initialized_focus: false,
             last_focus_repo_path: None,
             focus_spotlight_gen: 0,
-            pending_focus_scroll: false,
-            scroll_anim_gen: 0,
-            last_focus_entry_index: None,
             collapsed_focus_trees: HashSet::new(),
             paused_drawer_open: false,
             paused_drawer_gen: 0,
             paused_scroll: ScrollHandle::new(),
+            processings_scroll: ScrollHandle::new(),
+            processings_selected_seen: false,
+            processings_last_selected: None,
+            processings_pending_reveal: None,
+            processings_reveal_attempts: 0,
+            processings_hovered: false,
+            processings_frozen: None,
+            processings_last_order: Vec::new(),
+            flip_tracks: HashMap::new(),
+            flip_anim_gen: 0,
         }
     }
 
@@ -291,44 +320,136 @@ impl LanesSpatialState {
             self.last_focus_repo_path = current_focus_path.map(str::to_string);
             if current_focus_path.is_some() {
                 self.focus_spotlight_gen = self.focus_spotlight_gen.wrapping_add(1).max(1);
-                self.pending_focus_scroll = true;
                 return true;
             }
         }
         false
     }
 
-    /// アクティブ Repo の位置（`current_entries` の何番目か）を記録し、初めて現れたとき・
-    /// 位置が変わったとき（上側に Repo が増えて押し下げられた等）にスクロール要求を立てる。
-    /// 展開アニメーション（`focus_spotlight_gen`）は Repo が変わったときだけで、ここでは進めない。
-    pub(crate) fn sync_focus_entry_index(&mut self, current: Option<usize>) {
-        if current.is_some() && current != self.last_focus_entry_index {
-            self.pending_focus_scroll = true;
-        }
-        self.last_focus_entry_index = current;
-    }
-
-    /// 残っているスクロール要求を取り出す（1 回の Repo 切替につき 1 回だけ `true`）。
-    pub(crate) fn take_focus_scroll_request(&mut self) -> bool {
-        std::mem::take(&mut self.pending_focus_scroll)
-    }
-
-    /// 新しいスムーズスクロールを始め、その世代を返す（古い世代は無効になる）。
-    pub(crate) fn begin_scroll_anim(&mut self) -> u64 {
-        self.scroll_anim_gen = self.scroll_anim_gen.wrapping_add(1);
-        self.scroll_anim_gen
-    }
-
-    /// `anim_gen` がまだ最新のスムーズスクロールか。
-    pub(crate) fn is_scroll_anim_current(&self, anim_gen: u64) -> bool {
-        self.scroll_anim_gen == anim_gen
-    }
-
+    /// `PAUSED` 引き出しを開閉する（`PROCESSINGS` は常時展開の主リストなので排他は無い）。
     pub(crate) fn toggle_paused_drawer(&mut self) {
         self.paused_drawer_open = !self.paused_drawer_open;
         if self.paused_drawer_open {
             self.paused_drawer_gen = self.paused_drawer_gen.wrapping_add(1).max(1);
         }
+    }
+
+    /// Selected カードとして開く Repo を記録し、前のコマから変わっていれば `true`（最初の実 Selected も `true`）。
+    /// 変わったコマは Selected カードと畳んだ行の高さが入れ替わるので、FLIP の旧位置（古い高さ）を使わない。
+    /// `None` だけの起動直後コマでは `processings_selected_seen` を立てない。
+    pub(crate) fn observe_processings_selected(&mut self, selected: Option<&str>) -> bool {
+        let first = !self.processings_selected_seen && selected.is_some();
+        if selected.is_some() {
+            self.processings_selected_seen = true;
+        }
+        let changed = first || self.processings_last_selected.as_deref() != selected;
+        if changed {
+            self.processings_last_selected = selected.map(str::to_string);
+        }
+        changed
+    }
+
+    /// [`Self::observe_processings_selected`] に加えて、別の Repo へ切り替わったら視界外 reveal を予約する。
+    /// 最初の実 Selected の描画では予約しない（起動直後にスクロール位置を動かさない）。選択が消えたら予約も消す。
+    pub(crate) fn observe_processings_selected_and_arm_reveal(
+        &mut self,
+        selected: Option<&str>,
+    ) -> bool {
+        let first = !self.processings_selected_seen && selected.is_some();
+        let changed = self.observe_processings_selected(selected);
+        if changed {
+            self.processings_reveal_attempts = 0;
+            self.processings_pending_reveal = if first {
+                None
+            } else {
+                selected.map(str::to_string)
+            };
+        }
+        changed
+    }
+
+    /// `PROCESSINGS` の一覧へのホバーの出入り。外れたら凍結を解く。
+    pub(crate) fn set_processings_hovered(&mut self, hovered: bool) {
+        self.processings_hovered = hovered;
+        if !hovered {
+            self.processings_frozen = None;
+        }
+    }
+
+    /// ピン / `⏸` の操作をしたら、ホバー中でも最新の並びへ反映する。
+    pub(crate) fn refresh_processings_order(&mut self) {
+        self.processings_frozen = None;
+    }
+
+    /// 描く並びを決める（ホバー中なら凍結した並び）。
+    pub(crate) fn resolve_processings_order(&mut self, latest: &[String]) -> Vec<String> {
+        if !self.processings_hovered {
+            self.processings_frozen = None;
+            return latest.to_vec();
+        }
+        let frozen = self
+            .processings_frozen
+            .get_or_insert_with(|| latest.to_vec());
+        let resolved = apply_frozen_order(frozen, latest);
+        frozen.clone_from(&resolved);
+        resolved
+    }
+
+    /// 描く並びを記録し、前のコマから並びが変わっていれば席替えを始める（長さはライブの `bpm` の半拍）。
+    /// 席替えの描画ループを回す必要があれば `true`。
+    pub(crate) fn observe_processings_order(
+        &mut self,
+        order: &[String],
+        measured: &HashMap<String, MeasuredRow>,
+        gap: f32,
+        animate: bool,
+        now: Instant,
+        bpm: f32,
+    ) -> bool {
+        let changed = self.processings_last_order.as_slice() != order;
+        if !animate {
+            self.flip_tracks.clear();
+        } else if changed && !self.processings_last_order.is_empty() {
+            // 走っている途中のずれ（反転の途中）も旧位置に含めて、見えている位置から滑り直す
+            let offsets: HashMap<String, f32> = self
+                .flip_tracks
+                .iter()
+                .filter_map(|(k, t)| t.offset_at(now).map(|dy| (k.clone(), dy)))
+                .collect();
+            let starts =
+                compute_flip_starts(&self.processings_last_order, measured, &offsets, order, gap);
+            self.flip_tracks = starts
+                .into_iter()
+                .map(|(key, from_dy)| (key, FlipTrack::with_bpm(from_dy, now, bpm)))
+                .collect();
+        }
+        self.flip_tracks
+            .retain(|_, track| track.offset_at(now).is_some());
+        if changed {
+            self.processings_last_order = order.to_vec();
+        }
+        changed && !self.flip_tracks.is_empty()
+    }
+
+    /// `key` の要素の、いまの縦ずれ（席替えしていなければ 0）。
+    pub(crate) fn flip_offset(&self, key: &str, now: Instant) -> f32 {
+        self.flip_tracks
+            .get(key)
+            .and_then(|t| t.offset_at(now))
+            .unwrap_or(0.0)
+    }
+
+    /// 走っている席替えがあるか。
+    pub(crate) fn has_running_flip(&self, now: Instant) -> bool {
+        self.flip_tracks
+            .values()
+            .any(|t| t.offset_at(now).is_some())
+    }
+
+    /// 新しい席替えの描画ループを始め、その世代を返す。
+    pub(crate) fn begin_flip_anim(&mut self) -> u64 {
+        self.flip_anim_gen = self.flip_anim_gen.wrapping_add(1);
+        self.flip_anim_gen
     }
 
     pub(crate) fn toggle_focus_tree(&mut self, repo_path: &str) {
@@ -353,59 +474,54 @@ pub(crate) struct FlatCurrentLaneRow {
     pub(crate) is_resuming: bool,
 }
 
-/// `CURRENT` リストの 1 Repo ぶん（= スクロールリストの 1 item）。
+/// `PROCESSINGS` の 1 Repo ぶん（= 席替えの単位）。lane が無ければ仮置き行 1 本。
+/// `rows` は描画で畳んでも全 lane を保持する（並び替えの `needs_you`・ヘッダ集計の入力）。
 #[derive(Debug, Clone)]
-pub(crate) enum CurrentRepoEntry {
-    /// アクティブ Repo。元の並び位置のまま 3 段ツリー（`project > lead > sub-lane`）で出す。
-    FocusedTree(Box<FocusRepoView>),
-    /// それ以外の稼働 Repo。lane ごとのフラット行（lane が無ければ Repo の仮置き行 1 本）。
-    FlatRows(Vec<FlatCurrentLaneRow>),
+pub(crate) struct ProcessingRepoGroup {
+    pub(crate) repo: RepoPaneState,
+    pub(crate) rows: Vec<FlatCurrentLaneRow>,
 }
 
-impl CurrentRepoEntry {
-    #[cfg(test)]
-    pub(crate) fn repo_path(&self) -> &str {
-        match self {
-            Self::FocusedTree(focus) => focus.repo.path.as_str(),
-            Self::FlatRows(rows) => rows.first().map_or("", |r| r.repo.path.as_str()),
-        }
+/// `PROCESSINGS` の 1 Repo をどう描くか（calculation の結果）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProcessingGroupView {
+    /// 選択中の Repo: 定位置のまま Selected カード（3 段ツリー）として開く。
+    Selected,
+    /// 非選択の Repo: `rows[idx]`（root 行）1 本だけ。配下はグルーピングドットで示す。
+    RootOnly(usize),
+}
+
+/// `PROCESSINGS` の 1 Repo の描き方を決める（calculation）。非選択の 1 行は root（`lead`）行。
+/// ピン順で sub-lane が先に並んでいても root を選び、root が無ければ先頭行（仮置き行を含む）。
+#[must_use]
+pub(crate) fn processings_group_view(
+    group: &ProcessingRepoGroup,
+    selected_repo_path: Option<&str>,
+) -> ProcessingGroupView {
+    if selected_repo_path == Some(group.repo.path.as_str()) {
+        return ProcessingGroupView::Selected;
     }
+    let root_idx = group
+        .rows
+        .iter()
+        .position(|r| r.lane.as_ref().is_none_or(|l| !is_sub_lane(l)))
+        .unwrap_or(0);
+    ProcessingGroupView::RootOnly(root_idx)
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct LanesPartition {
-    /// `ordered_repos` の順を保った稼働 Repo。アクティブ Repo 1 件だけが `FocusedTree`。
-    pub(crate) current_entries: Vec<CurrentRepoEntry>,
+    /// Selected カードとして開く Repo（Center に開いている lane の Repo）のツリー。
+    pub(crate) focus: Option<FocusRepoView>,
+    /// 全稼働 Repo（選択中の Repo も定位置に残す）。`ordered_repos` の順。
+    pub(crate) processing: Vec<ProcessingRepoGroup>,
     pub(crate) paused_repos: Vec<RepoPaneState>,
 }
 
 impl LanesPartition {
-    /// アクティブ Repo のツリー。
+    /// Selected カードとして開く Repo のツリー。
     pub(crate) fn focus(&self) -> Option<&FocusRepoView> {
-        self.current_entries.iter().find_map(|e| match e {
-            CurrentRepoEntry::FocusedTree(focus) => Some(focus.as_ref()),
-            CurrentRepoEntry::FlatRows(_) => None,
-        })
-    }
-
-    /// アクティブ Repo が `current_entries` の何番目か（= スクロールリストの item 位置の元）。
-    pub(crate) fn focus_entry_index(&self) -> Option<usize> {
-        self.current_entries
-            .iter()
-            .position(|e| matches!(e, CurrentRepoEntry::FocusedTree(_)))
-    }
-
-    /// フラット行だけを並び順に取り出す（テスト用）。
-    #[cfg(test)]
-    pub(crate) fn flat_rows(&self) -> Vec<&FlatCurrentLaneRow> {
-        self.current_entries
-            .iter()
-            .filter_map(|e| match e {
-                CurrentRepoEntry::FlatRows(rows) => Some(rows.iter()),
-                CurrentRepoEntry::FocusedTree(_) => None,
-            })
-            .flatten()
-            .collect()
+        self.focus.as_ref()
     }
 }
 
@@ -465,12 +581,13 @@ pub(crate) fn preferred_root_lane<'a>(
     root.or_else(|| children.into_iter().next())
 }
 
-/// 登録 Repo と lane を、インプレースの 3 層モデルへ決定論的に投影する:
-/// 1. `current_entries`: 稼働 Repo を `ordered_repos` の順のまま並べ、アクティブ Repo 1 件だけを
-///    `FocusedTree`（`lead` root + 派生 `sub-lane`）、残りを `FlatRows` にする
-/// 2. `paused_repos`: 停止中 / 楽観的に停止中の Repo（下部の `PAUSED` シェルフ）
+/// 登録 Repo と lane を 3 層モデル（4×2 / PROCESSINGS / PAUSED）へ決定論的に投影する（calculation）:
+/// 1. `focus`: Selected カードのツリー（`lead` root + 派生 `sub-lane`）
+/// 2. `processing`: 全稼働 Repo（`focus` の Repo も含む）を `ordered_repos` の順で。並べ替えは
+///    [`order_processing_groups`] が行う
+/// 3. `paused_repos`: 停止中 / 楽観的に停止中の Repo
 ///
-/// アクティブ Repo の決め方: `pending_focus_repo_path` → `!devices_active` のときの
+/// Selected カードに出す Repo の決め方: `pending_focus_repo_path` → `!devices_active` のときの
 /// `active_lane_address` の所属 Repo → 先頭の稼働 Repo。
 pub(crate) fn partition_repos_and_lanes(
     state: &SidebarState,
@@ -490,7 +607,8 @@ pub(crate) fn partition_repos_and_lanes(
 
     if current_repos.is_empty() {
         return LanesPartition {
-            current_entries: Vec::new(),
+            focus: None,
+            processing: Vec::new(),
             paused_repos,
         };
     }
@@ -517,36 +635,39 @@ pub(crate) fn partition_repos_and_lanes(
 
     let focus_idx = pending_idx.or(active_idx).unwrap_or(0);
 
-    let current_entries = current_repos
+    let lanes_of = |repo: &RepoPaneState| -> &[LaneInfo] {
+        state
+            .lanes_by_repo
+            .get(&repo.path)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    };
+
+    let focus = current_repos.get(focus_idx).map(|repo| {
+        let origin = state.origin_by_repo.get(&repo.path).map(String::as_str);
+        let (root_ref, sub_refs) = split_focus_repo_lanes(lanes_of(repo), origin);
+        FocusRepoView {
+            repo: (*repo).clone(),
+            root_lane: root_ref.cloned(),
+            sub_lanes: sub_refs.into_iter().cloned().collect(),
+            is_resuming: spatial.optimistic_resuming.contains_key(&repo.path),
+        }
+    });
+
+    let processing = current_repos
         .into_iter()
-        .enumerate()
-        .map(|(idx, repo)| {
+        .map(|repo| {
             let is_resuming = spatial.optimistic_resuming.contains_key(&repo.path);
-            let lanes = state
-                .lanes_by_repo
-                .get(&repo.path)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            if idx == focus_idx {
-                let origin = state.origin_by_repo.get(&repo.path).map(String::as_str);
-                let (root_ref, sub_refs) = split_focus_repo_lanes(lanes, origin);
-                return CurrentRepoEntry::FocusedTree(Box::new(FocusRepoView {
-                    repo: repo.clone(),
-                    root_lane: root_ref.cloned(),
-                    sub_lanes: sub_refs.into_iter().cloned().collect(),
-                    is_resuming,
-                }));
-            }
-            if lanes.is_empty() {
-                return CurrentRepoEntry::FlatRows(vec![FlatCurrentLaneRow {
+            let lanes = lanes_of(repo);
+            let rows = if lanes.is_empty() {
+                vec![FlatCurrentLaneRow {
                     repo: repo.clone(),
                     lane: None,
                     is_resuming,
-                }]);
-            }
-            let mut sorted_lanes = lanes.to_vec();
-            sorted_lanes.sort_by_key(|l| (is_sub_lane(l), l.address.name.clone()));
-            CurrentRepoEntry::FlatRows(
+                }]
+            } else {
+                let mut sorted_lanes = lanes.to_vec();
+                sorted_lanes.sort_by_key(|l| (is_sub_lane(l), l.address.name.clone()));
                 sorted_lanes
                     .into_iter()
                     .map(|lane| FlatCurrentLaneRow {
@@ -554,15 +675,84 @@ pub(crate) fn partition_repos_and_lanes(
                         lane: Some(lane),
                         is_resuming,
                     })
-                    .collect(),
-            )
+                    .collect()
+            };
+            ProcessingRepoGroup {
+                repo: repo.clone(),
+                rows,
+            }
         })
         .collect();
 
     LanesPartition {
-        current_entries,
+        focus,
+        processing,
         paused_repos,
     }
+}
+
+/// `PROCESSINGS` の並べ替えに要る外部の入力（data）。
+pub(crate) struct ProcessingOrderInputs<'a> {
+    pub(crate) state: &'a SidebarState,
+    pub(crate) pins: &'a PinSettings,
+    pub(crate) wire_unread_counts: &'a HashMap<String, usize>,
+    pub(crate) warmth:
+        &'a std::collections::BTreeMap<String, crate::session_state::RepoWarmthEntry>,
+    pub(crate) now_ms: u64,
+}
+
+/// Repo が持つピンの最小番号（`1..=8`）。
+fn min_pin_slot_of_repo(pins: &PinSettings, repo_path: &str) -> Option<usize> {
+    pins.slots
+        .iter()
+        .take(PIN_SLOT_COUNT)
+        .position(|slot| slot.as_ref().is_some_and(|t| t.path == repo_path))
+        .map(|idx| idx + 1)
+}
+
+/// `PROCESSINGS` の Repo とその中の lane を並べ替えた、最新の並び（calculation）。
+/// Repo: ピン → needs_you → 熱対流（[`order_processing_repos`]）。lane: ピン番号昇順 → lead → sub-lane。
+pub(crate) fn order_processing_groups(
+    groups: Vec<ProcessingRepoGroup>,
+    inputs: &ProcessingOrderInputs<'_>,
+) -> Vec<ProcessingRepoGroup> {
+    let keys: Vec<ProcessingSortKey> = groups
+        .iter()
+        .map(|g| ProcessingSortKey {
+            path: g.repo.path.clone(),
+            min_pin_slot: min_pin_slot_of_repo(inputs.pins, &g.repo.path),
+            needs_you: g.rows.iter().any(|r| {
+                r.lane
+                    .as_ref()
+                    .is_some_and(|l| is_lane_needs_you(inputs.state, inputs.wire_unread_counts, l))
+            }),
+            warmth: inputs
+                .warmth
+                .get(&g.repo.path)
+                .map_or(0.0, |w| w.warmth_at(inputs.now_ms)),
+        })
+        .collect();
+    let order = order_processing_repos(&keys);
+    let mut by_path: HashMap<String, ProcessingRepoGroup> = groups
+        .into_iter()
+        .map(|g| (g.repo.path.clone(), g))
+        .collect();
+    order
+        .into_iter()
+        .filter_map(|path| by_path.remove(&path))
+        .map(|mut g| {
+            let repo_path = g.repo.path.clone();
+            g.rows.sort_by_key(|r| match r.lane.as_ref() {
+                Some(l) => lane_order_key(
+                    pin_number_of_target(inputs.pins, &repo_path, &l.address.key()),
+                    is_sub_lane(l),
+                    &l.address.name,
+                ),
+                None => (u8::MAX, 0, String::new()),
+            });
+            g
+        })
+        .collect()
 }
 
 /// 非選択のフラット行の見出し（図 = `primary`、地 = `secondary`）。
@@ -572,25 +762,32 @@ pub(crate) struct FlatRowLabels {
     pub(crate) secondary: String,
 }
 
-/// フラット行の見出しを決める。root（`lead`）行はプロジェクト名を主役にし、`lead` は地トーンで
-/// 横に添える（どの Repo の行も `lead` から始まって見分けがつかない、を避ける）。
-/// sub-lane 行は sub-lane 名が主役で、プロジェクト名を地に添える。
+/// フラット行の見出しを決める。root（`lead`）行は Repo の表示名を主役にし、`lead`（session 名が
+/// あればそれ）は地トーンで横に添える（どの Repo の行も `lead` から始まって見分けがつかない、を避ける）。
+/// sub-lane 行は session 名（無ければ sub-lane 名）が主役で、Repo の表示名を地に添える。
+///
+/// `repo_display` は表示名（`.vp.kdl` の `name`、無ければ [`display_repo_name`]。[`super::repo_icon::RepoBadge::display_name`]）。
 #[must_use]
-pub(crate) fn flat_row_labels(repo_name: &str, lane: &LaneInfo) -> FlatRowLabels {
+pub(crate) fn flat_row_labels(
+    repo_display: String,
+    lane: &LaneInfo,
+    custom_title: Option<&str>,
+) -> FlatRowLabels {
+    let lane_label = custom_title.unwrap_or(&lane.address.name).to_string();
     if is_sub_lane(lane) {
         FlatRowLabels {
-            primary: lane.address.name.clone(),
-            secondary: repo_name.to_string(),
+            primary: lane_label,
+            secondary: repo_display,
         }
     } else {
         FlatRowLabels {
-            primary: repo_name.to_string(),
-            secondary: lane.address.name.clone(),
+            primary: repo_display,
+            secondary: lane_label,
         }
     }
 }
 
-/// Returns `true` when `repo_path` is currently the active (in-place tree) repo or owns the active lane.
+/// `repo_path` が Selected カードの Repo か、active lane を持つ Repo なら `true`。
 pub(crate) fn is_repo_currently_focused_or_active(
     state: &SidebarState,
     spatial: &LanesSpatialState,
@@ -609,7 +806,7 @@ pub(crate) fn is_repo_currently_focused_or_active(
         return true;
     }
     partition_repos_and_lanes(state, spatial)
-        .focus()
+        .focus
         .is_some_and(|f| f.repo.path == repo_path)
 }
 
@@ -902,8 +1099,49 @@ impl LanesPanelState {
 }
 
 pub(crate) fn is_sub_lane(lane: &LaneInfo) -> bool {
-    let name = lane.address.name.as_str();
-    name != vp_paths::ROOT_LANE_NAME && !vp_paths::LEGACY_ROOT_LANE_NAMES.contains(&name)
+    !is_root_lane_name(lane.address.name.as_str())
+}
+
+/// lane 名が root（Lead）lane の名前か（旧 root 名も含む）。
+pub(crate) fn is_root_lane_name(name: &str) -> bool {
+    name == vp_paths::ROOT_LANE_NAME || vp_paths::LEGACY_ROOT_LANE_NAMES.contains(&name)
+}
+
+/// ピン先・切替先が root（Lead）lane か（calculation）。live lane があればそれで、無ければアドレス
+/// 末尾の lane 名で決める（末尾が空なら表示名と同じく `lead` に倒す）。
+pub(crate) fn lane_target_is_root(live_lane: Option<&LaneInfo>, address: &str) -> bool {
+    live_lane.map_or_else(
+        || {
+            let tail = address
+                .rsplit('/')
+                .next()
+                .map(str::trim)
+                .filter(|seg| !seg.is_empty())
+                .unwrap_or(vp_paths::ROOT_LANE_NAME);
+            is_root_lane_name(tail)
+        },
+        |lane| !is_sub_lane(lane),
+    )
+}
+
+/// root（Lead）lane を示す地側の印（`Compass`）。図（白いタイトル）にせず、`text_tertiary` の
+/// 控えめなサイズで置く。`alpha` は行の地の不透明度（`neon.meta_alpha()` / `alpha.body`）。
+pub(crate) fn render_lead_compass(
+    size_px: f32,
+    alpha: f32,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .opacity(alpha)
+        .child(
+            CreoIcon::new(CreoIconName::Compass)
+                .size(CreoIconSize::Custom(logical_px(size_px)))
+                .color(to_hsla(theme.text_tertiary)),
+        )
+        .into_any_element()
 }
 
 /// High-level instrument-deck status for each of the `#1..#8` pin deck slots.
@@ -927,13 +1165,22 @@ pub struct PinDeckSlotState {
     pub working: bool,
 }
 
-/// Split a pinned lane target into `(lane_label, repo_label)` for Figure / Ground rendering:
-/// - Figure (`lane_label`): live `lane.address.name`, else trailing `/` segment of `target.address`
-///   (falling back to `vp_paths::ROOT_LANE_NAME` `"lead"` when empty).
-/// - Ground (`repo_label`): matching `RepoPaneState.name`, else `lane.address.repo`, else leading `/`
-///   segment of `target.address` (omitted when empty or identical to `lane_label`).
+/// ピン枠の見出しを図 / 地に分ける（calculation）:
+/// - root（`lead`）lane: 図 = Repo の表示名（[`display_repo_name`]）、地 = session 名（無ければなし）
+///   （全マスが `lead` で並んで見分けがつかない、を避ける）
+/// - sub-lane: 図 = session 名（無ければ sub-lane 名）、地 = Repo の表示名
+///
+/// session 名は [`super::workspace::resolve_lane_custom_session_title`]（live の lane があるときだけ）。
+///
+/// lane 名は live の `lane.address.name`、無ければ `target.address` の末尾の `/` 区切り
+/// （空なら `"lead"`）。Repo 名は `RepoPaneState.name` → `lane.address.repo` → `target.address`
+/// の先頭の `/` 区切りの順。
 #[must_use]
-pub fn pin_display_parts(state: &SidebarState, target: &PinLaneTarget) -> (String, Option<String>) {
+pub fn pin_display_parts(
+    state: &SidebarState,
+    ui_focused: &HashMap<String, u32>,
+    target: &PinLaneTarget,
+) -> (String, Option<String>) {
     let found_lane = state
         .lanes_by_repo
         .get(&target.path)
@@ -973,16 +1220,29 @@ pub fn pin_display_parts(state: &SidebarState, target: &PinLaneTarget) -> (Strin
     let repo_label = repo_from_process
         .or(repo_from_lane)
         .or(repo_from_addr)
-        .map(str::to_string);
+        .map(display_repo_name)
+        .filter(|name| !name.is_empty());
 
-    (lane_label, repo_label)
+    let is_root = lane_label == vp_paths::ROOT_LANE_NAME
+        || vp_paths::LEGACY_ROOT_LANE_NAMES.contains(&lane_label.as_str());
+    let custom_title = found_lane.and_then(|lane| {
+        super::workspace::resolve_lane_custom_session_title(lane, ui_focused, &state.session_titles)
+    });
+    match (is_root, repo_label) {
+        (true, Some(repo)) => (repo, custom_title),
+        (_, repo) => (custom_title.unwrap_or(lane_label), repo),
+    }
 }
 
-/// Accessible / text display label for a pinned lane target (`"lead (vantage-point)"`,
-/// `"gpui-font (vantage-point)"`), keeping Lane as Figure and Repo as Ground.
+/// Accessible / text display label for a pinned lane target (`"Vantage Point"`,
+/// `"gpui-font (Vantage Point)"`), keeping Lane as Figure and Repo as Ground.
 #[must_use]
-pub fn pin_display_label(state: &SidebarState, target: &PinLaneTarget) -> String {
-    let (lane_label, repo_label) = pin_display_parts(state, target);
+pub fn pin_display_label(
+    state: &SidebarState,
+    ui_focused: &HashMap<String, u32>,
+    target: &PinLaneTarget,
+) -> String {
+    let (lane_label, repo_label) = pin_display_parts(state, ui_focused, target);
     match repo_label {
         Some(repo) => format!("{lane_label} ({repo})"),
         None => lane_label,
@@ -1024,6 +1284,28 @@ pub(crate) fn is_lane_needs_you(
             Some("awaiting_user" | "blocked")
         )
         || wire_unread_counts.get(&addr).copied().unwrap_or(0) > 0
+}
+
+/// lane アドレスの key（chat の `lane`）から `needs_you` を求める。lane 一覧に見つかれば
+/// [`is_lane_needs_you`] と同じ判定（応答待ち・`awaiting_user` / `blocked`・未読 wire）、
+/// 見つからなければ key で引ける応答待ちと未読 wire だけで判定する。
+pub(crate) fn is_lane_key_needs_you(
+    state: &SidebarState,
+    wire_unread_counts: &HashMap<String, usize>,
+    lane_key: &str,
+) -> bool {
+    state
+        .lanes_by_repo
+        .values()
+        .flatten()
+        .find(|l| l.address.key() == lane_key)
+        .map_or_else(
+            || {
+                state.awaiting_input.get(lane_key).copied().unwrap_or(false)
+                    || wire_unread_counts.get(lane_key).copied().unwrap_or(0) > 0
+            },
+            |lane| is_lane_needs_you(state, wire_unread_counts, lane),
+        )
 }
 
 pub(crate) fn lane_branch_trimmed(lane: &LaneInfo) -> Option<String> {
@@ -1348,8 +1630,8 @@ pub(crate) fn lane_presence(lane: &LaneInfo, awaiting_input: bool) -> PresenceSt
     }
 }
 
-// Embedded brand vector icons normalized to explicit numeric `width`/`height` + `fill="#000000"`
-// so GPUI `usvg`/`resvg` rasterizes an opaque alpha mask tinted dynamically by `CreoIcon::color`.
+// Embedded brand vector icons normalized to explicit numeric `width`/`height` + `fill="#000000"`.
+// 形（mask）だけを持ち、色は [`brand_icon_svg`] が `fill` を差し替えて付ける（ブランドの色・グラデーション）。
 // MingCute `claude-line` (Apache-2.0)
 const SVG_AGENT_CLAUDE_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#000000" d="m16.528 17.27l1.329 2.216c.091.176.139.296.143.497c.015.872-1.068 1.342-1.695.736l-.162-.205l-2.992-4.986l-.658 5.589c-.099.535-.542.943-1.11.876s-.904-.566-.876-1.11l.557-4.733l-3.258 4.441c-.29.346-.731.511-1.168.341c-.633-.246-.789-.983-.444-1.523l2.564-3.498l-3.244 1.946c-.176.091-.296.139-.497.143a1 1 0 0 1-.712-.281c-.488-.472-.346-1.212.181-1.576l4.693-2.816l-6.232-.328c-.54-.065-.976-.481-.946-1.052c.03-.57.507-.939 1.052-.946l6.219.328L3.9 7.3c-.413-.355-.543-.943-.2-1.4s.944-.498 1.4-.2l4.446 3.335l-2.931-5.569c-.221-.498-.087-1.085.419-1.351s1.066-.045 1.351.419l3.465 6.585l.655-6.224c.093-.536.531-.949 1.1-.89c.568.06.911.556.89 1.1l-.643 6.104l3.867-4.834c.367-.402.959-.513 1.406-.156s.467.959.156 1.406l-4.191 5.238l5.681-1.336c.747-.125 1.419.49 1.187 1.261c-.051.168-.145.32-.273.44c-.147.139-.266.187-.456.245l-3.768.887l3.713.655c.193.047.315.09.469.219c.202.17.33.416.353.679c.059.677-.533 1.142-1.17 1.072l-4.899-.865l4.224 3.621c.541.529.441 1.435-.319 1.702a1 1 0 0 1-.983-.184Z"/></svg>"##;
 // MingCute `openai-line` (Apache-2.0)
@@ -1361,35 +1643,220 @@ const SVG_AGENT_GROK_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg"
 // Phosphor `meta-logo` (MIT)
 const SVG_AGENT_MUSE_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256"><path fill="#000000" d="M240 149.31c0 16.11-3.17 29.89-9.17 39.84c-7.43 12.33-19 18.85-33.39 18.85c-27.94 0-47.78-37-68.78-76.22C111.64 100 92.35 64 74 64c-9.38 0-19.94 10-28.25 26.67A138.2 138.2 0 0 0 32 149.31c0 13.2 2.38 24.12 6.88 31.58S49.82 192 58.56 192c15.12 0 30.85-24.54 44.23-48.55a8 8 0 0 1 14 7.8C101.46 178.71 83.07 208 58.56 208c-14.41 0-26-6.52-33.39-18.85c-6-10-9.17-23.73-9.17-39.84a154.8 154.8 0 0 1 15.42-65.77C42.82 60.62 57.94 48 74 48c27.94 0 47.77 37 68.78 76.22C159.79 156 179.08 192 197.44 192c8.74 0 15.18-3.63 19.68-11.11s6.88-18.38 6.88-31.58a138.2 138.2 0 0 0-13.74-58.64C202 74 191.39 64 182 64c-8.36 0-17.68 7.48-28.51 22.88a8 8 0 1 1-13.08-9.21c9-12.74 23-29.67 41.59-29.67c16.05 0 31.17 12.62 42.57 35.54A154.8 154.8 0 0 1 240 149.31"/></svg>"##;
 
-static SVG_AGENT_CLAUDE: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_AGENT_CLAUDE_BYTES));
-static SVG_AGENT_CODEX: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_AGENT_CODEX_BYTES));
-static SVG_AGENT_AGY: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_AGENT_AGY_BYTES));
-static SVG_AGENT_GROK: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_AGENT_GROK_BYTES));
-static SVG_AGENT_MUSE: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_AGENT_MUSE_BYTES));
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LaneAgentIcon {
+/// Agent / Model のブランド（アイコンの形と色の単位）。`model` からベンダが分かればそれを優先し、
+/// 分からなければ session の agent に倒す（[`resolve_brand_agent_icon`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum BrandAgentIcon {
+    /// Anthropic Claude（テラコッタ）
     Claude,
+    /// Google Gemini / Antigravity（Google 4 色）
+    Antigravity,
+    /// OpenAI Codex（青紫〜ラベンダー）
     Codex,
-    Agy,
+    /// xAI Grok（暗いバッジの上に白銀）
     Grok,
+    /// Meta Muse（アズール）
     Muse,
-    Builtin(CreoIconName),
+    OpenCode,
+    VpCode,
+    Shell,
+    /// 未知の agent。ブランド色を持たず、`Robot` をニュートラル色で塗る
+    Unknown,
 }
 
-#[cfg(test)]
-impl LaneAgentIcon {
-    pub(crate) const fn custom_svg_bytes(self) -> Option<&'static [u8]> {
+/// ブランドの塗り（data）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrandPaint {
+    Solid(&'static str),
+    /// 左上 → 右下の線形グラデーション（stop は等間隔）
+    Linear(&'static [&'static str]),
+    /// 暗いバッジ（角丸の面 + 輪郭）の上に単色。白っぽいブランド色を Light / Dark どちらでも沈ませない
+    OnBadge {
+        glyph: &'static str,
+        badge: &'static str,
+        outline: &'static str,
+    },
+}
+
+impl BrandAgentIcon {
+    pub(crate) const ALL: [Self; 9] = [
+        Self::Claude,
+        Self::Antigravity,
+        Self::Codex,
+        Self::Grok,
+        Self::Muse,
+        Self::OpenCode,
+        Self::VpCode,
+        Self::Shell,
+        Self::Unknown,
+    ];
+
+    /// 形（`fill="#000000"` の mask SVG）。OpenCode / VPCode / Shell / Unknown は creo-ui 組み込みの形を借りる。
+    const fn mask_svg_bytes(self) -> &'static [u8] {
         match self {
-            Self::Claude => Some(SVG_AGENT_CLAUDE_BYTES),
-            Self::Codex => Some(SVG_AGENT_CODEX_BYTES),
-            Self::Agy => Some(SVG_AGENT_AGY_BYTES),
-            Self::Grok => Some(SVG_AGENT_GROK_BYTES),
-            Self::Muse => Some(SVG_AGENT_MUSE_BYTES),
-            Self::Builtin(_) => None,
+            Self::Claude => SVG_AGENT_CLAUDE_BYTES,
+            Self::Antigravity => SVG_AGENT_AGY_BYTES,
+            Self::Codex => SVG_AGENT_CODEX_BYTES,
+            Self::Grok => SVG_AGENT_GROK_BYTES,
+            Self::Muse => SVG_AGENT_MUSE_BYTES,
+            Self::OpenCode => CreoIconName::Code.svg_bytes(),
+            Self::VpCode => CreoIconName::Flask.svg_bytes(),
+            Self::Shell => CreoIconName::Terminal.svg_bytes(),
+            Self::Unknown => CreoIconName::Robot.svg_bytes(),
         }
     }
+
+    /// ブランドの塗り。Unknown は持たない（テーマのニュートラル色で塗る）。
+    const fn paint(self) -> Option<BrandPaint> {
+        Some(match self {
+            Self::Claude => BrandPaint::Solid("#D97757"),
+            Self::Antigravity => BrandPaint::Linear(&["#4285F4", "#34A853", "#FBBC04", "#EA4335"]),
+            Self::Codex => BrandPaint::Linear(&["#3941FF", "#7A9DFF", "#B1A7FF"]),
+            Self::Grok => BrandPaint::OnBadge {
+                glyph: "#F4F4F6",
+                badge: "#18181B",
+                outline: "#3F3F46",
+            },
+            Self::Muse => BrandPaint::Linear(&["#0081FB", "#0064E0"]),
+            Self::OpenCode => BrandPaint::Solid("#22D3EE"),
+            Self::VpCode => BrandPaint::Solid("#34D399"),
+            Self::Shell => BrandPaint::Solid("#94A3B8"),
+            Self::Unknown => return None,
+        })
+    }
 }
+
+/// mask SVG の塗り。[`brand_icon_svg`] がこの属性をブランドの塗りへ差し替える。
+const BRAND_MASK_FILL: &str = r##"fill="#000000""##;
+/// グラデーションの id（1 枚の SVG に 1 つだけ置く）。
+const BRAND_GRADIENT_ID: &str = "vp-brand-fill";
+/// キャッシュする PNG の一辺（px）。表示は 10〜13pt なので Retina の 2x でも十分な解像度。
+pub(crate) const BRAND_ICON_RASTER_PX: u32 = 64;
+
+/// `viewBox="minx miny w h"` の幅と高さ（calculation）。
+fn svg_view_box_size(svg_head: &str) -> Option<(f32, f32)> {
+    let rest = &svg_head[svg_head.find("viewBox=\"")? + "viewBox=\"".len()..];
+    let raw = &rest[..rest.find('"')?];
+    let nums: Vec<f32> = raw
+        .split([' ', ','])
+        .filter(|t| !t.is_empty())
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    match nums.as_slice() {
+        [_, _, w, h] if *w > 0.0 && *h > 0.0 => Some((*w, *h)),
+        _ => None,
+    }
+}
+
+/// ブランドの色を付けた SVG（calculation）。mask の `fill="#000000"` を単色・グラデーション参照へ差し替え、
+/// バッジ付きのブランドは形の背面に角丸の面を敷く。Unknown は `None`（テーマ色で塗る）。
+pub(crate) fn brand_icon_svg(icon: BrandAgentIcon) -> Option<String> {
+    let paint = icon.paint()?;
+    let mask = std::str::from_utf8(icon.mask_svg_bytes()).ok()?;
+    let head_end = mask.find('>')? + 1;
+    let (head, body) = mask.split_at(head_end);
+    let (fill, defs, backdrop) = match paint {
+        BrandPaint::Solid(color) => (color.to_string(), String::new(), String::new()),
+        BrandPaint::Linear(stops) => {
+            let last = stops.len().saturating_sub(1).max(1) as f32;
+            let stops_xml: String = stops
+                .iter()
+                .enumerate()
+                .map(|(i, color)| {
+                    format!(
+                        r#"<stop offset="{:.3}" stop-color="{color}"/>"#,
+                        i as f32 / last
+                    )
+                })
+                .collect();
+            (
+                format!("url(#{BRAND_GRADIENT_ID})"),
+                format!(
+                    r#"<defs><linearGradient id="{BRAND_GRADIENT_ID}" x1="0" y1="0" x2="1" y2="1">{stops_xml}</linearGradient></defs>"#
+                ),
+                String::new(),
+            )
+        }
+        BrandPaint::OnBadge {
+            glyph,
+            badge,
+            outline,
+        } => {
+            let (w, h) = svg_view_box_size(head)?;
+            let stroke = w.min(h) * 0.04;
+            (
+                glyph.to_string(),
+                String::new(),
+                format!(
+                    r#"<rect x="{x:.2}" y="{y:.2}" width="{rw:.2}" height="{rh:.2}" rx="{rx:.2}" fill="{badge}" stroke="{outline}" stroke-width="{stroke:.2}"/>"#,
+                    x = stroke / 2.0,
+                    y = stroke / 2.0,
+                    rw = w - stroke,
+                    rh = h - stroke,
+                    rx = w.min(h) * 0.24,
+                ),
+            )
+        }
+    };
+    let fill_attr = format!(r#"fill="{fill}""#);
+    let head = head.replace(BRAND_MASK_FILL, &fill_attr);
+    let body = body.replace(BRAND_MASK_FILL, &fill_attr);
+    Some(format!("{head}{defs}{backdrop}{body}"))
+}
+
+/// 色付き SVG を `px`×`px` の PNG に描く（縦横比を保って中央に置く）。
+fn rasterize_brand_svg(svg: &str, px: u32) -> Option<Vec<u8>> {
+    use resvg::tiny_skia;
+    use std::io::Cursor;
+
+    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).ok()?;
+    let size = tree.size();
+    let (sw, sh) = (size.width(), size.height());
+    if !(sw > 0.0 && sh > 0.0) {
+        return None;
+    }
+    let side = px as f32;
+    let scale = side / sw.max(sh);
+    let tx = (side - sw * scale) / 2.0;
+    let ty = (side - sh * scale) / 2.0;
+    let mut pixmap = tiny_skia::Pixmap::new(px, px)?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_row(scale, 0.0, 0.0, scale, tx, ty),
+        &mut pixmap.as_mut(),
+    );
+    // tiny-skia は premultiplied alpha。PNG は straight alpha なので戻してから書く
+    let rgba: Vec<u8> = pixmap
+        .pixels()
+        .iter()
+        .flat_map(|p| {
+            let c = p.demultiply();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        })
+        .collect();
+    let img = image::RgbaImage::from_raw(px, px, rgba)?;
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+        .ok()?;
+    Some(out)
+}
+
+/// ブランドごとの 64×64 PNG。初めて描く時に 1 度だけ全ブランドをラスタライズして使い回す。
+static BRAND_ICON_IMAGES: LazyLock<HashMap<BrandAgentIcon, Arc<gpui::Image>>> =
+    LazyLock::new(|| {
+        BrandAgentIcon::ALL
+            .into_iter()
+            .filter_map(|icon| {
+                let png = rasterize_brand_svg(&brand_icon_svg(icon)?, BRAND_ICON_RASTER_PX)?;
+                Some((
+                    icon,
+                    Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png)),
+                ))
+            })
+            .collect()
+    });
 
 fn non_empty_trimmed(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
@@ -1400,46 +1867,123 @@ fn non_empty_trimmed(raw: &str) -> Option<&str> {
     }
 }
 
-pub(crate) fn resolve_lane_agent_icon(agent: &str) -> Option<LaneAgentIcon> {
+/// model 名からベンダのブランドを決める（calculation）。`provider/` の前置きと大文字は無視する。
+/// ベンダが分からない model（空・`default`・未知の名前）は `None`。
+pub(crate) fn brand_from_model(model: &str) -> Option<BrandAgentIcon> {
+    let lower = non_empty_trimmed(model)?.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower).trim();
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|p| name.starts_with(p));
+    if starts(&["claude", "opus", "sonnet", "haiku", "fable"]) {
+        Some(BrandAgentIcon::Claude)
+    } else if starts(&["gemini"]) {
+        Some(BrandAgentIcon::Antigravity)
+    } else if starts(&["gpt-", "o1", "o3", "o4", "codex"]) {
+        Some(BrandAgentIcon::Codex)
+    } else if starts(&["grok"]) {
+        Some(BrandAgentIcon::Grok)
+    } else if starts(&["muse", "llama"]) {
+        Some(BrandAgentIcon::Muse)
+    } else {
+        None
+    }
+}
+
+/// session の agent からブランドを決める（calculation）。空・空白だけは `None`、未知の agent は `Unknown`。
+pub(crate) fn brand_from_agent(agent: &str) -> Option<BrandAgentIcon> {
     let normalized = non_empty_trimmed(agent)?.to_ascii_lowercase();
     Some(match normalized.as_str() {
-        "claude" | "hd" => LaneAgentIcon::Claude,
-        "codex" => LaneAgentIcon::Codex,
-        "agy" => LaneAgentIcon::Agy,
-        "grok" => LaneAgentIcon::Grok,
-        "muse" => LaneAgentIcon::Muse,
-        "opencode" => LaneAgentIcon::Builtin(CreoIconName::Code),
-        "vpcode" => LaneAgentIcon::Builtin(CreoIconName::Flask),
-        "shell" => LaneAgentIcon::Builtin(CreoIconName::Terminal),
-        _ => LaneAgentIcon::Builtin(CreoIconName::Robot),
+        "claude" | "hd" => BrandAgentIcon::Claude,
+        "codex" => BrandAgentIcon::Codex,
+        "agy" => BrandAgentIcon::Antigravity,
+        "grok" => BrandAgentIcon::Grok,
+        "muse" => BrandAgentIcon::Muse,
+        "opencode" => BrandAgentIcon::OpenCode,
+        "vpcode" => BrandAgentIcon::VpCode,
+        "shell" => BrandAgentIcon::Shell,
+        _ => BrandAgentIcon::Unknown,
     })
 }
 
+/// モデル名優先のブランド解決（calculation）。`model` からベンダが分かればそれ、分からなければ agent。
+/// どちらからも決まらない（agent が空で model も不明）ときは `None`（アイコンを出さない）。
+pub(crate) fn resolve_brand_agent_icon(agent: &str, model: Option<&str>) -> Option<BrandAgentIcon> {
+    model
+        .and_then(brand_from_model)
+        .or_else(|| brand_from_agent(agent))
+}
+
+/// 必ずアイコンを返す版。Chat の Agent バッジ用で、決まらなければ `Unknown`（`Robot`）に倒す。
+pub(crate) fn resolve_brand_agent_icon_or_robot(
+    agent: &str,
+    model: Option<&str>,
+) -> BrandAgentIcon {
+    resolve_brand_agent_icon(agent, model).unwrap_or(BrandAgentIcon::Unknown)
+}
+
+/// a11y（aria label）用の Engine 表示名。表は Settings の `ENGINE_LABELS` を正本として引き、
+/// ここでは表記ゆれ（前後の空白・大文字・旧名 `hd`）の正規化と、未知・未設定の `"Assistant"` だけを足す。
+pub(crate) fn agent_display_label(agent: &str) -> &'static str {
+    let normalized = agent.trim().to_ascii_lowercase();
+    let id = match normalized.as_str() {
+        "hd" => "claude",
+        other => other,
+    };
+    crate::ui::settings_panel::known_engine_label(id).unwrap_or("Assistant")
+}
+
+/// lane 内の指定 session の agent。session の agent が空・session 一覧が未到着・該当 session が無いときは
+/// lane の agent（`LaneInfo.agent`）に倒す。どちらも空なら空文字。返り値は trim 済み。
+pub(crate) fn resolve_lane_session_agent(lane: &LaneInfo, session: u32) -> &str {
+    lane.sessions
+        .as_ref()
+        .and_then(|reg| reg.sessions.iter().find(|s| s.key == session))
+        .and_then(|s| non_empty_trimmed(&s.agent))
+        .or_else(|| non_empty_trimmed(&lane.agent))
+        .unwrap_or("")
+}
+
+/// ブランドアイコンを描く。`opacity` には行の消灯（`alpha.body`）などをそのまま渡す（画像だけが明るく
+/// 浮かないように）。Unknown と、万一ラスタライズできなかったものは `CreoIcon` を `neutral` で塗る。
+pub(crate) fn render_brand_agent_icon(
+    icon: BrandAgentIcon,
+    size_px: f32,
+    neutral: gpui::Hsla,
+    opacity: f32,
+) -> AnyElement {
+    use gpui::StyledImage as _;
+
+    let size = logical_px(size_px);
+    if let Some(image) = BRAND_ICON_IMAGES.get(&icon) {
+        return gpui::img(Arc::clone(image))
+            .size(size)
+            .flex_shrink_0()
+            .object_fit(gpui::ObjectFit::Contain)
+            .opacity(opacity)
+            .into_any_element();
+    }
+    let glyph = match icon {
+        BrandAgentIcon::Unknown => CreoIcon::new(CreoIconName::Robot),
+        other => CreoIcon::from_svg_bytes(Arc::<[u8]>::from(other.mask_svg_bytes())),
+    };
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .opacity(opacity)
+        .child(glyph.size(CreoIconSize::Custom(size)).color(neutral))
+        .into_any_element()
+}
+
+/// lane 行・Session Tab・Engine Strip の agent アイコン。agent が空で model のベンダも分からなければ `None`。
 pub(crate) fn render_lane_agent_icon(
     agent: &str,
+    model: Option<&str>,
     size_px: f32,
-    color: gpui::Hsla,
+    neutral: gpui::Hsla,
+    opacity: f32,
 ) -> Option<AnyElement> {
-    let icon = match resolve_lane_agent_icon(agent)? {
-        LaneAgentIcon::Claude => CreoIcon::from_svg_bytes(SVG_AGENT_CLAUDE.clone()),
-        LaneAgentIcon::Codex => CreoIcon::from_svg_bytes(SVG_AGENT_CODEX.clone()),
-        LaneAgentIcon::Agy => CreoIcon::from_svg_bytes(SVG_AGENT_AGY.clone()),
-        LaneAgentIcon::Grok => CreoIcon::from_svg_bytes(SVG_AGENT_GROK.clone()),
-        LaneAgentIcon::Muse => CreoIcon::from_svg_bytes(SVG_AGENT_MUSE.clone()),
-        LaneAgentIcon::Builtin(name) => CreoIcon::new(name),
-    }
-    .size(CreoIconSize::Custom(logical_px(size_px)))
-    .color(color);
-
-    Some(
-        div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .opacity(0.85)
-            .child(icon)
-            .into_any_element(),
-    )
+    let icon = resolve_brand_agent_icon(agent, model)?;
+    Some(render_brand_agent_icon(icon, size_px, neutral, opacity))
 }
 
 pub(crate) fn resolve_lane_representative_session(
@@ -1489,12 +2033,28 @@ pub(crate) fn resolve_lane_model_label(
         .or_else(|| lane.sessions.as_ref().map(|r| r.root))
         .unwrap_or(1);
     let addr = lane.address.key();
-
-    // 1. Live ChatState (header_model -> codex_config selection/model)
-    if let Some(chat) = chat_models
+    let chat = chat_models
         .get(&addr)
-        .and_then(|sessions| sessions.get(&session_key))
-    {
+        .and_then(|sessions| sessions.get(&session_key));
+    resolve_session_model_label(effective_agent, entry, chat)
+}
+
+/// 会話の状態を持たない呼び出し側（Workspace の Session Tab / Split Pane Header）向け: session の
+/// 登録情報（ACP の options・保存済み settings）だけから model 名を引く（calculation）。
+pub(crate) fn resolve_session_entry_model_label(entry: &LaneSessionEntryWire) -> Option<String> {
+    resolve_session_model_label(non_empty_trimmed(&entry.agent), Some(entry), None)
+}
+
+/// 1 session の model 名（短縮済み）。live の会話 → ACP の options → 保存済みの settings の順に見る
+/// （calculation）。`agent` は settings の `settings[agent].model` を引くための実効 agent。
+/// Session Tab のように会話の状態を持たない呼び出し側は `chat` に `None` を渡す。
+pub(crate) fn resolve_session_model_label(
+    effective_agent: Option<&str>,
+    entry: Option<&LaneSessionEntryWire>,
+    chat: Option<&ChatState>,
+) -> Option<String> {
+    // 1. Live ChatState (header_model -> codex_config selection/model)
+    if let Some(chat) = chat {
         if let Some(model) = chat
             .header_model
             .as_deref()
@@ -1577,30 +2137,150 @@ pub(crate) fn build_lane_git_meta_parts(lane: &LaneInfo, include_counters: bool)
     git_parts
 }
 
+const STATUS_LINE_TEXT_PX: f32 = 10.5;
+const STATUS_LINE_HEIGHT_PX: f32 = 14.0;
+
+fn status_tone_color(tone: LaneStatusTone, theme: &creo_ui_gpui::CreoTheme) -> gpui::Rgba {
+    match tone {
+        LaneStatusTone::Neutral => to_rgba(theme.text_tertiary),
+        LaneStatusTone::Warning => to_rgba(theme.semantic_warning),
+        LaneStatusTone::Success => to_rgba(theme.semantic_success),
+    }
+}
+
+fn ground_separator(theme: &creo_ui_gpui::CreoTheme) -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .text_size(logical_px(STATUS_LINE_TEXT_PX))
+        .line_height(logical_px(STATUS_LINE_HEIGHT_PX))
+        .text_color(to_rgba(theme.text_tertiary))
+        .opacity(0.65)
+        .child("·")
+}
+
+/// 地の明度を掛けた区切りの `·`。
+fn dim_separator(theme: &creo_ui_gpui::CreoTheme, alpha: TailAlpha) -> gpui::Div {
+    ground_separator(theme).opacity(0.65 * alpha.body)
+}
+
+/// 地ワンライナーの尾（状態語 + Board 未読）。どちらも `flex_shrink_0` で見切れない。
+fn lane_status_tail(
+    line: &LaneStatusLine,
+    alpha: TailAlpha,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> Vec<AnyElement> {
+    let mut out = vec![
+        div()
+            .flex_shrink_0()
+            .text_size(logical_px(STATUS_LINE_TEXT_PX))
+            .line_height(logical_px(STATUS_LINE_HEIGHT_PX))
+            .text_color(status_tone_color(line.status.tone, theme).alpha(alpha.word))
+            .child(SharedString::from(line.status.text))
+            .into_any_element(),
+    ];
+    if let Some(n) = line.board_unread {
+        out.push(dim_separator(theme, alpha).into_any_element());
+        out.push(
+            div()
+                .flex_shrink_0()
+                .opacity(alpha.body)
+                .flex()
+                .items_center()
+                .gap(logical_px(2.0))
+                .child(
+                    CreoIcon::new(CreoIconName::SidebarRight)
+                        .size(CreoIconSize::Custom(logical_px(10.0)))
+                        .color(to_hsla(theme.text_tertiary)),
+                )
+                .child(
+                    div()
+                        .text_size(logical_px(STATUS_LINE_TEXT_PX))
+                        .line_height(logical_px(STATUS_LINE_HEIGHT_PX))
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .child(SharedString::from(n.to_string())),
+                )
+                .into_any_element(),
+        );
+    }
+    out
+}
+
+/// 選択中 repo の Focus 行 2 行目: `now ─ 状態語 · ▣n`（now 不在時は状態語から左詰め）。
+/// `lead_compass_px` を渡すと、行の先頭に root（Lead）lane の地側 `Compass` を置く。
+fn render_lane_status_line_row(
+    line: &LaneStatusLine,
+    indent_px: f32,
+    lead_compass_px: Option<f32>,
+    alpha: TailAlpha,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> AnyElement {
+    let mut row = div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .pl(logical_px(indent_px))
+        .flex()
+        .items_center()
+        .gap(logical_px(4.0));
+    if let Some(px) = lead_compass_px {
+        row = row.child(render_lead_compass(px, alpha.body, theme));
+    }
+    if let Some(now) = line.now.as_ref() {
+        row = row.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(logical_px(11.0))
+                .line_height(logical_px(STATUS_LINE_HEIGHT_PX))
+                .text_color(to_rgba(theme.text_secondary))
+                .opacity(alpha.body)
+                .truncate()
+                .child(SharedString::from(now.clone())),
+        );
+    }
+    row.children(lane_status_tail(line, alpha, theme))
+        .into_any_element()
+}
+
 #[derive(Debug, Clone, Copy)]
 struct GroundMetaStyle {
     indent_px: f32,
     agent_icon_px: f32,
     branch_icon_px: f32,
     include_git_counters: bool,
+    /// root（Lead）lane の地側 `Compass` を行の先頭（Agent アイコンの手前）に置くときのサイズ。
+    lead_compass_px: Option<f32>,
 }
 
+/// 席の属性（agent · model · ⑂ branch）の地メタ行。`status` を渡すと（非選択の Flat 行）、
+/// 同じ 1 行の後ろに `· now · 状態語 · ▣n` を凝縮する。model と branch は上限幅つきで縮み、
+/// now が残りを埋めて切り詰められる。状態語と Board 未読は縮まないので見切れない。
 fn render_lane_ground_meta_row(
     lane: &LaneInfo,
     chat_models: &HashMap<String, HashMap<u32, ChatState>>,
     style: GroundMetaStyle,
+    status: Option<&LaneStatusLine>,
+    alpha: TailAlpha,
     theme: &creo_ui_gpui::CreoTheme,
 ) -> Option<AnyElement> {
     let (agent, _entry) = resolve_lane_representative_session(lane);
-    let agent_icon = agent
-        .and_then(|a| render_lane_agent_icon(a, style.agent_icon_px, to_hsla(theme.text_tertiary)));
     let model_label = resolve_lane_model_label(lane, chat_models);
+    // モデル名優先のブランド色アイコン。消灯・非選択行の `alpha.body` は画像の opacity に直接掛け、
+    // 画像だけが明るく浮かないようにする（外側の箱では二重に掛けない）
+    let agent_icon = render_lane_agent_icon(
+        agent.unwrap_or(""),
+        model_label.as_deref(),
+        style.agent_icon_px,
+        to_hsla(theme.text_tertiary),
+        alpha.body,
+    );
     let git_parts = build_lane_git_meta_parts(lane, style.include_git_counters);
     let has_git = !git_parts.is_empty();
 
-    if agent_icon.is_none() && model_label.is_none() && !has_git {
+    if agent_icon.is_none() && model_label.is_none() && !has_git && status.is_none() {
         return None;
     }
+    let has_meta = agent_icon.is_some() || model_label.is_some() || has_git;
 
     let mut row = div()
         .w_full()
@@ -1610,20 +2290,16 @@ fn render_lane_ground_meta_row(
         .flex()
         .items_center()
         .gap(logical_px(4.0));
+    if let Some(px) = style.lead_compass_px {
+        row = row.child(render_lead_compass(px, alpha.body, theme));
+    }
 
     if let Some(icon_el) = agent_icon {
+        let mut icon_box = div().flex_shrink_0().flex().items_center().child(icon_el);
         if model_label.is_none() && has_git {
-            row = row.child(
-                div()
-                    .flex_shrink_0()
-                    .mr(logical_px(2.0))
-                    .flex()
-                    .items_center()
-                    .child(icon_el),
-            );
-        } else {
-            row = row.child(icon_el);
+            icon_box = icon_box.mr(logical_px(2.0));
         }
+        row = row.child(icon_box);
     }
 
     if let Some(model) = model_label {
@@ -1632,9 +2308,10 @@ fn render_lane_ground_meta_row(
             .text_size(logical_px(10.0))
             .line_height(logical_px(13.0))
             .text_color(to_rgba(theme.text_tertiary))
+            .opacity(alpha.body)
             .truncate()
             .child(SharedString::from(model));
-        model_el = if has_git {
+        model_el = if has_git || status.is_some() {
             model_el.flex_shrink(1.0).max_w(logical_px(110.0))
         } else {
             model_el.flex_1()
@@ -1648,18 +2325,22 @@ fn render_lane_ground_meta_row(
                     .text_size(logical_px(10.0))
                     .line_height(logical_px(13.0))
                     .text_color(to_rgba(theme.text_tertiary))
-                    .opacity(0.65)
+                    .opacity(0.65 * alpha.body)
                     .child("·"),
             );
         }
     }
 
     if has_git {
+        let git_box = div().min_w_0().overflow_hidden();
+        let git_box = if status.is_some() {
+            git_box.flex_shrink(1.0).max_w(logical_px(120.0))
+        } else {
+            git_box.flex_1()
+        };
         row = row.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
+            git_box
+                .opacity(alpha.body)
                 .flex()
                 .items_center()
                 .gap(logical_px(3.0))
@@ -1688,6 +2369,28 @@ fn render_lane_ground_meta_row(
         );
     }
 
+    if let Some(line) = status {
+        if has_meta {
+            row = row.child(dim_separator(theme, alpha));
+        }
+        if let Some(now) = line.now.as_ref() {
+            row = row
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(logical_px(10.0))
+                        .line_height(logical_px(13.0))
+                        .text_color(to_rgba(theme.text_secondary))
+                        .opacity(alpha.body)
+                        .truncate()
+                        .child(SharedString::from(now.clone())),
+                )
+                .child(dim_separator(theme, alpha));
+        }
+        row = row.children(lane_status_tail(line, alpha, theme));
+    }
+
     Some(row.into_any_element())
 }
 
@@ -1701,7 +2404,91 @@ pub(crate) fn lane_progress_phase(lane: &LaneInfo) -> Option<&str> {
     focused.progress.as_ref().map(|p| p.phase.as_str())
 }
 
-pub(crate) fn lane_now_text(state: &SidebarState, lane: &LaneInfo) -> Option<String> {
+/// 状態語の文字色の段（地トーンの中で控えめに色を差す）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaneStatusTone {
+    Neutral,
+    Warning,
+    Success,
+}
+
+/// lane の状態語。PresenceDot の色だけでは意味が伝わらないので、文字でも出す。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LaneStatusLabel {
+    pub(crate) text: &'static str,
+    pub(crate) tone: LaneStatusTone,
+}
+
+impl LaneStatusLabel {
+    const fn new(text: &'static str, tone: LaneStatusTone) -> Self {
+        Self { text, tone }
+    }
+}
+
+/// lane の状態語を一貫して導出する（calculation）。
+///
+/// 優先順: 人の手が要る（you / stuck / asking）→ いま動いている（working）→
+/// 出荷済み（ready）→ 止まっている（stopped）→ idle。flow_state は daemon の
+/// `FlowState`（snake_case）で、lead は常に `None` なので session の phase と稼働状態で補う。
+pub(crate) fn lane_status_label(lane: &LaneInfo, awaiting_input: bool) -> LaneStatusLabel {
+    use LaneStatusTone::{Neutral, Success, Warning};
+    let flow = lane.flow_state.as_deref().unwrap_or("");
+    let phase = lane_progress_phase(lane);
+    if awaiting_input || flow == "awaiting_user" || phase == Some("requesting") {
+        return LaneStatusLabel::new("you", Warning);
+    }
+    match flow {
+        "stuck" => return LaneStatusLabel::new("stuck", Warning),
+        "blocked" => return LaneStatusLabel::new("blocked", Warning),
+        "hitl_pending" => return LaneStatusLabel::new("asking", Warning),
+        _ => {}
+    }
+    if is_lane_working(lane) {
+        return LaneStatusLabel::new("working", Neutral);
+    }
+    if matches!(flow, "completed" | "complete" | "ready") {
+        return LaneStatusLabel::new("ready", Success);
+    }
+    let process_alive = lane.pid.is_some() || lane.state == "running";
+    if phase == Some("stopped") || !process_alive {
+        return LaneStatusLabel::new("stopped", Neutral);
+    }
+    LaneStatusLabel::new("idle", Neutral)
+}
+
+/// 左サイドバーの lane 行のタイトル（calculation）。lead を示す印は付けず lane 名だけを出す
+/// （lead かどうかは木の位置（project 直下）と太字の lane 名で分かる）。
+pub(crate) fn lane_title_label(lane_name: &str) -> String {
+    lane_name.to_string()
+}
+
+/// 地ワンライナー（now ─ 状態語 ─ Board 未読）の中身（data）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LaneStatusLine {
+    pub(crate) now: Option<String>,
+    pub(crate) status: LaneStatusLabel,
+    pub(crate) board_unread: Option<u32>,
+}
+
+/// 地ワンライナーを組み立てる（calculation）。`compact`（非選択の Flat 行）では
+/// 動いている時だけ now を出し、止まった lane の古い now で行を埋めない。
+pub(crate) fn build_lane_status_line(
+    status: LaneStatusLabel,
+    now: Option<String>,
+    canvas_unread: u32,
+    compact: bool,
+) -> LaneStatusLine {
+    let now = now
+        .filter(|s| !s.trim().is_empty())
+        .filter(|_| !compact || status.text == "working");
+    LaneStatusLine {
+        now,
+        status,
+        board_unread: (canvas_unread > 0).then_some(canvas_unread),
+    }
+}
+
+pub(crate) fn lane_now_text(lane: &LaneInfo) -> Option<String> {
     if let Some(reg) = lane.sessions.as_ref() {
         let focused = reg
             .sessions
@@ -1714,12 +2501,6 @@ pub(crate) fn lane_now_text(state: &SidebarState, lane: &LaneInfo) -> Option<Str
             .filter(|s| !s.trim().is_empty())
         {
             return Some(now.to_string());
-        }
-        if let Some(s) = focused {
-            let key = format!("{}#{}", lane.address.key(), s.key);
-            if let Some(title) = state.session_titles.get(&key) {
-                return Some(title.clone());
-            }
         }
     }
     lane.sub_status
@@ -1970,6 +2751,12 @@ fn resume_repo_and_focus(shell: &mut VpShell, repo_path: String, cx: &mut Contex
         .spatial
         .borrow_mut()
         .mark_resuming_with_state(&repo_path, true, live_state.as_deref(), Instant::now());
+    // PAUSED からの起床は熱イベント（PROCESSINGS の熱対流の並びに効く）
+    crate::app::on_lanes::note_repo_heat(
+        &mut shell.ui,
+        &repo_path,
+        super::lanes_layers::HeatKind::Resume,
+    );
 
     for msg in build_resume_repo_ipc_messages(&repo_path, live_state.as_deref()) {
         shell.send_sidebar_ipc(&msg);
@@ -1994,6 +2781,12 @@ fn resume_repo_background(shell: &mut VpShell, repo_path: String, cx: &mut Conte
         .spatial
         .borrow_mut()
         .mark_resuming_with_state(&repo_path, false, live_state.as_deref(), Instant::now());
+    // PAUSED からの起床は熱イベント（PROCESSINGS の熱対流の並びに効く）
+    crate::app::on_lanes::note_repo_heat(
+        &mut shell.ui,
+        &repo_path,
+        super::lanes_layers::HeatKind::Resume,
+    );
 
     for msg in build_resume_repo_ipc_messages(&repo_path, live_state.as_deref()) {
         shell.send_sidebar_ipc(&msg);
@@ -2015,11 +2808,11 @@ fn pause_repo(shell: &mut VpShell, repo_path: String, cx: &mut Context<VpShell>)
         shell.lanes_panel.add_sub_pending = false;
     }
 
-    shell
-        .lanes_panel
-        .spatial
-        .borrow_mut()
-        .mark_pausing(&repo_path, Instant::now());
+    {
+        let mut spatial = shell.lanes_panel.spatial.borrow_mut();
+        spatial.mark_pausing(&repo_path, Instant::now());
+        spatial.refresh_processings_order();
+    }
 
     if was_focus_or_active {
         let next_target = next_focus_lane_after_pause(
@@ -2044,110 +2837,6 @@ fn pause_repo(shell: &mut VpShell, repo_path: String, cx: &mut Context<VpShell>)
 
 /// アクティブ Repo のツリーカードの、右端・下端の内側余白。
 const FOCUS_CARD_PAD_END_PX: f32 = 6.0;
-
-/// スクロールリストで、稼働 Repo の item より前に置く item の数（`CURRENT` 見出し）。
-const CURRENT_LIST_LEADING_ITEMS: usize = 1;
-
-/// アクティブ Repo のツリーカード（スクロールリストの `item_idx` 番目）を、Lside の上端から
-/// [`FOCUS_SCROLL_MARGIN_PX`] の位置へ滑らかに運ぶ。
-///
-/// - render の時点ではまだ新しい layout が無いので、1 コマ（16ms）待ってから bounds を測る。
-///   測れなければ数コマ計り直し、それでも無ければ `scroll_to_item` に任せる
-/// - カードが既にビューポートに完全に収まっていれば動かさない
-/// - reduced motion では即座に `set_offset`、通常は cubic ease-out で約 220ms
-/// - 補間中も毎コマ bounds を測り直して目標を追い直す（カードの reveal transition が
-///   相対位置でずらしている間に測った分のずれを吸収する）
-/// - 新しい要求が来たら `scroll_anim_gen` が進み、古いタスクは次のコマで止まる。
-///   ユーザーがホイールで動かした場合も止めて、操作を上書きしない
-fn schedule_focus_scroll(
-    shell: &VpShell,
-    item_idx: usize,
-    reduced_motion: bool,
-    cx: &mut Context<VpShell>,
-) {
-    let anim_gen = shell.lanes_panel.spatial.borrow_mut().begin_scroll_anim();
-    let handle = shell.lanes_scroll.clone();
-    cx.spawn(async move |this, cx| {
-        let is_current = |shell: &VpShell| {
-            shell
-                .lanes_panel
-                .spatial
-                .borrow()
-                .is_scroll_anim_current(anim_gen)
-        };
-        let aim_at = |aim: ScrollAim| -> Option<f32> {
-            let item = handle.bounds_for_item(item_idx)?;
-            let viewport = handle.bounds();
-            focus_scroll_target(
-                aim,
-                (item.top() - viewport.top()).as_f32(),
-                item.size.height.as_f32(),
-                viewport.size.height.as_f32(),
-                handle.offset().y.as_f32(),
-                handle.max_offset().y.as_f32(),
-                FOCUS_SCROLL_MARGIN_PX,
-            )
-        };
-
-        // 1. 新しい layout の bounds を測る（測れるまで数コマ待つ）
-        let mut start: Option<(f32, f32)> = None;
-        for _ in 0..FOCUS_SCROLL_MEASURE_RETRIES {
-            cx.background_executor().timer(FOCUS_SCROLL_FRAME).await;
-            let Ok(still_current) = this.update(cx, |shell, _cx| is_current(shell)) else {
-                return;
-            };
-            if !still_current {
-                return;
-            }
-            if handle.bounds_for_item(item_idx).is_some() {
-                match aim_at(ScrollAim::Start) {
-                    Some(to) => start = Some((handle.offset().y.as_f32(), to)),
-                    None => return,
-                }
-                break;
-            }
-        }
-        let Some((from, mut to)) = start else {
-            // bounds が取れないまま → GPUI の最小スクロールに任せる
-            handle.scroll_to_item(item_idx);
-            let _ = this.update(cx, |_shell, cx| cx.notify());
-            return;
-        };
-
-        // 2. 補間（reduced motion は 1 回で目標へ）
-        let started = Instant::now();
-        let mut last_set = from;
-        loop {
-            let step = this.update(cx, |shell, cx| {
-                if !is_current(shell)
-                    || user_scrolled_during_anim(last_set, handle.offset().y.as_f32())
-                {
-                    return None;
-                }
-                if let Some(retarget) = aim_at(ScrollAim::Retarget) {
-                    to = retarget;
-                }
-                let (y, done) = if reduced_motion {
-                    (to, true)
-                } else {
-                    scroll_anim_offset(from, to, started.elapsed(), FOCUS_SCROLL_DURATION)
-                };
-                handle.set_offset(gpui::point(gpui::px(0.0), gpui::px(y)));
-                cx.notify();
-                Some((y, done))
-            });
-            let Ok(Some((y, done))) = step else {
-                return;
-            };
-            if done {
-                return;
-            }
-            last_set = y;
-            cx.background_executor().timer(FOCUS_SCROLL_FRAME).await;
-        }
-    })
-    .detach();
-}
 
 fn micro_icon_btn(
     id: impl Into<SharedString>,
@@ -2249,8 +2938,6 @@ fn render_pin_deck_cell(
         .map(String::as_str)
         .unwrap_or("#3b82f6");
     let pin_solid = parse_hex_rgba(pin_hex, 1.0);
-    let pin_tint = parse_hex_rgba(pin_hex, 0.18);
-    let pin_border = parse_hex_rgba(pin_hex, 0.55);
     let pin_dim = parse_hex_rgba(pin_hex, 0.28);
     let hover_bg = to_rgba(theme.surface_bg_emphasis);
 
@@ -2258,20 +2945,57 @@ fn render_pin_deck_cell(
         Some(target) => {
             let is_offline = slot_state.status == PinDeckSlotStatus::Offline;
             let is_active = slot_state.is_active;
-            let (lane_label, repo_label) = pin_display_parts(&shell.ui.sidebar_state, target);
-            let aria_label_text = pin_display_label(&shell.ui.sidebar_state, target);
+            let (lane_label, repo_label) =
+                pin_display_parts(&shell.ui.sidebar_state, &shell.ui_focused_session, target);
+            let aria_label_text =
+                pin_display_label(&shell.ui.sidebar_state, &shell.ui_focused_session, target);
             let shortcut = pin_shortcut_hint(number);
+            let live_lane =
+                super::midi_navigation::find_available_pin_lane(&shell.ui.sidebar_state, target);
+            let wire_unread = shell
+                .ui
+                .wire_unread_counts
+                .get(&target.address)
+                .copied()
+                .unwrap_or(0);
+            let neon = lane_neon(is_active, slot_state.needs_you, wire_unread);
+            let status_text = live_lane.map_or("idle", |lane| {
+                let awaiting = shell
+                    .ui
+                    .sidebar_state
+                    .awaiting_input
+                    .get(&target.address)
+                    .copied()
+                    .unwrap_or(false);
+                lane_status_label(lane, awaiting).text
+            });
+            let state_word = pin_slot_state_word(
+                is_offline,
+                slot_state.needs_you,
+                slot_state.working,
+                status_text,
+            );
+            let group = SharedString::from(format!("pin-deck-cell-{number}"));
 
-            let cell_bg = if is_active {
-                pin_tint
+            // 通電（選択中）: 緑は使わず無彩色の暗面 + 純白ラベル。点灯は `#n` と下辺のピン固有色だけ。
+            // 消灯: 未点灯ガラス管のマットな輪郭と暗面。
+            let (cell_bg, cell_border) = if neon.is_on() {
+                (
+                    to_rgba(theme.surface_bg_emphasis),
+                    to_rgba(theme.surface_border),
+                )
             } else {
-                to_rgba(theme.surface_surface)
+                (
+                    to_rgba(theme.surface_bg_subtle).alpha(NEON_OFF_FILL_ALPHA),
+                    to_rgba(theme.surface_border_subtle).alpha(NEON_OFF_OUTLINE_ALPHA),
+                )
             };
-            let cell_border = if is_active {
-                pin_border
+            let label_color = if neon.is_on() {
+                to_rgba(theme.text_primary)
             } else {
-                to_rgba(theme.surface_border_subtle)
+                to_rgba(theme.text_secondary).alpha(neon.title_alpha())
             };
+            let preheat_title = to_rgba(theme.text_primary).alpha(NEON_PREHEAT_TITLE_ALPHA);
 
             let mut top_row = div()
                 .w_full()
@@ -2287,19 +3011,20 @@ fn render_pin_deck_cell(
                         .text_size(logical_px(8.5))
                         .line_height(logical_px(12.0))
                         .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(if is_active {
+                        .text_color(if neon.is_on() {
                             pin_solid
                         } else {
-                            to_rgba(theme.text_tertiary)
+                            to_rgba(theme.text_tertiary).alpha(neon.meta_alpha())
                         })
                         .child(SharedString::from(format!("#{number}"))),
                 );
 
+            // パイロット球: needs_you は消灯中でも明度 1.0、working は通常の dot の明度
             if !is_offline && (slot_state.needs_you || slot_state.working) {
                 let dot_color = if slot_state.needs_you {
                     to_rgba(theme.semantic_error)
                 } else {
-                    to_rgba(theme.semantic_info)
+                    to_rgba(theme.semantic_info).alpha(neon.signal_alpha())
                 };
                 top_row = top_row.child(
                     div()
@@ -2311,24 +3036,93 @@ fn render_pin_deck_cell(
                 );
             }
 
-            top_row = top_row.child(
+            let mut label_el = div()
+                .flex_1()
+                .min_w_0()
+                .text_size(logical_px(10.0))
+                .line_height(logical_px(12.5))
+                .font_weight(if neon.is_on() {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .text_color(if is_offline {
+                    to_rgba(theme.text_tertiary)
+                } else {
+                    label_color
+                })
+                .truncate()
+                .child(SharedString::from(lane_label));
+            if !neon.is_on() && !is_offline {
+                label_el =
+                    label_el.group_hover(group.clone(), move |s| s.text_color(preheat_title));
+            }
+            top_row = top_row.child(label_el);
+
+            // 2 行目: 地（Repo の表示名。root は無し）+ 状態語（you はパイロットとして明度 1.0）
+            let word_color = match state_word {
+                "you" => to_rgba(theme.semantic_warning),
+                "ready" => to_rgba(theme.semantic_success).alpha(neon.meta_alpha()),
+                _ => to_rgba(theme.text_tertiary).alpha(neon.meta_alpha()),
+            };
+            let mut ground_row = div()
+                .w_full()
+                .min_w_0()
+                .pr(logical_px(3.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(logical_px(3.0));
+            // root（Lead）lane のピンは、2 行目の左端に地側の `Compass` を置く（1 行目の図には置かない）
+            if !is_offline && lane_target_is_root(live_lane, &target.address) {
+                ground_row = ground_row.child(render_lead_compass(9.0, neon.meta_alpha(), &theme));
+            }
+            ground_row = ground_row.child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(logical_px(10.0))
-                    .line_height(logical_px(12.5))
-                    .font_weight(if is_active {
-                        gpui::FontWeight::SEMIBOLD
-                    } else {
-                        gpui::FontWeight::MEDIUM
-                    })
-                    .text_color(to_rgba(if is_offline {
-                        theme.text_tertiary
-                    } else {
-                        theme.text_primary
-                    }))
+                    .text_size(logical_px(8.5))
+                    .line_height(logical_px(10.5))
+                    .font_weight(gpui::FontWeight::NORMAL)
+                    .text_color(to_rgba(theme.text_tertiary).alpha(neon.meta_alpha()))
                     .truncate()
-                    .child(SharedString::from(lane_label)),
+                    .child(SharedString::from(repo_label.unwrap_or_default())),
+            );
+            // 子の状態・数（状態語の左、コンパクト）: root ピンは Repo の全 sub-lane + Repo 全体の
+            // 稼働中 Subagent、sub-lane ピンはその sub-lane 自身の稼働中 Subagent
+            if !is_offline {
+                let repo_lanes = shell.ui.sidebar_state.lanes_by_repo.get(&target.path);
+                let pin_child_dots = match live_lane {
+                    Some(lane) if is_sub_lane(lane) => ChildDotsSummary::new(
+                        Vec::new(),
+                        running_subagents_of_lane(lane, &shell.ui.chat_models).len(),
+                    ),
+                    Some(_) => repo_lanes.map_or_else(ChildDotsSummary::default, |lanes| {
+                        ChildDotsSummary::new(
+                            sub_lane_dot_tones(
+                                lanes.iter(),
+                                &shell.ui.sidebar_state,
+                                &shell.ui.wire_unread_counts,
+                            ),
+                            running_subagents_total(lanes.iter(), &shell.ui.chat_models),
+                        )
+                    }),
+                    None => ChildDotsSummary::default(),
+                };
+                ground_row = ground_row.children(render_child_dots_clusters(
+                    &pin_child_dots,
+                    true,
+                    neon,
+                    &theme,
+                ));
+            }
+            ground_row = ground_row.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(logical_px(8.5))
+                    .line_height(logical_px(10.5))
+                    .text_color(word_color)
+                    .child(SharedString::from(state_word)),
             );
 
             let mut jump_btn = div()
@@ -2337,7 +3131,7 @@ fn render_pin_deck_cell(
                 .aria_label(SharedString::from(if is_offline {
                     format!("Pin #{number}: {aria_label_text} (offline)")
                 } else {
-                    format!("Pin #{number}: {aria_label_text} ({shortcut})")
+                    format!("Pin #{number}: {aria_label_text} — {state_word} ({shortcut})")
                 }))
                 .flex_1()
                 .w_full()
@@ -2349,35 +3143,21 @@ fn render_pin_deck_cell(
                 .flex_col()
                 .justify_center()
                 .gap(logical_px(1.0))
-                .child(top_row);
-
-            if let Some(repo) = repo_label {
-                jump_btn = jump_btn.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .pr(logical_px(2.0))
-                        .text_size(logical_px(8.5))
-                        .line_height(logical_px(10.5))
-                        .font_weight(gpui::FontWeight::NORMAL)
-                        .text_color(to_rgba(theme.text_tertiary))
-                        .truncate()
-                        .child(SharedString::from(repo)),
-                );
-            }
+                .child(top_row)
+                .child(ground_row);
 
             if !is_offline {
-                jump_btn = jump_btn
-                    .cursor_pointer()
-                    .hover(move |s| if is_active { s } else { s.bg(hover_bg) })
-                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                        shell
-                            .lanes_panel
-                            .spatial
-                            .borrow_mut()
-                            .cancel_pending_focus();
-                        shell.select_pin_by_number(number, cx);
-                    }));
+                jump_btn =
+                    jump_btn
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                            shell
+                                .lanes_panel
+                                .spatial
+                                .borrow_mut()
+                                .cancel_pending_focus();
+                            shell.select_pin_by_number(number, cx);
+                        }));
             }
 
             let clear_btn = div()
@@ -2404,11 +3184,19 @@ fn render_pin_deck_cell(
                 })
                 .on_click(cx.listener(move |shell, _ev, _win, cx| {
                     cx.stop_propagation();
+                    shell
+                        .lanes_panel
+                        .spatial
+                        .borrow_mut()
+                        .refresh_processings_order();
                     shell.set_midi_pin(slot, None, cx);
                 }))
                 .child("✕");
 
+            let preheat_bg = to_rgba(theme.surface_bg_emphasis).alpha(NEON_PREHEAT_BG_ALPHA);
+            let preheat_border = to_rgba(theme.surface_border).alpha(NEON_PREHEAT_BORDER_ALPHA);
             let mut cell = div()
+                .group(group)
                 .relative()
                 .flex_1()
                 .min_w_0()
@@ -2421,14 +3209,18 @@ fn render_pin_deck_cell(
                 .flex()
                 .flex_col()
                 .child(jump_btn)
-                .child(
-                    div()
-                        .w_full()
-                        .h(logical_px(2.0))
-                        .flex_shrink_0()
-                        .bg(if is_offline { pin_dim } else { pin_solid }),
-                )
+                .child(div().w_full().h(logical_px(2.0)).flex_shrink_0().bg(
+                    if is_offline || !neon.is_on() {
+                        pin_dim
+                    } else {
+                        pin_solid
+                    },
+                ))
                 .child(clear_btn);
+            if !neon.is_on() && !is_offline {
+                // ホバーでガラス管が半段ふわっと予熱
+                cell = cell.hover(move |s| s.bg(preheat_bg).border_color(preheat_border));
+            }
             if is_offline {
                 cell = cell.opacity(0.45);
             }
@@ -2575,6 +3367,11 @@ fn render_lane_pin_action(
                     })
                     .on_click(cx.listener(move |shell, _ev, _win, cx| {
                         cx.stop_propagation();
+                        shell
+                            .lanes_panel
+                            .spatial
+                            .borrow_mut()
+                            .refresh_processings_order();
                         shell.set_midi_pin(slot_idx, None, cx);
                     }))
                     .child(SharedString::from(format!("#{num}")))
@@ -2596,6 +3393,11 @@ fn render_lane_pin_action(
             })
             .on_click(cx.listener(move |shell, _ev, _win, cx| {
                 cx.stop_propagation();
+                shell
+                    .lanes_panel
+                    .spatial
+                    .borrow_mut()
+                    .refresh_processings_order();
                 shell.pin_lane_to_first_free_slot(
                     PinLaneTarget {
                         path: pin_repo.clone(),
@@ -2722,12 +3524,534 @@ fn render_focus_add_sub_form(
         .into_any_element()
 }
 
+/// sub-lane 行の内側で、`PresenceDot` 中心の X（行の枠線 + 左 padding + dot の半径）。
+const SUB_ROW_DOT_X: f32 = LANE_ROW_BORDER_PX + SUB_ROW_PAD_LEFT_PX + SUB_DOT_DIAMETER_PX * 0.5;
+/// Subagent 子枝の行の上端から、見出し行の縦中央までの高さ（枝を折る位置）。
+const SUBAGENT_ROW_PAD_Y_PX: f32 = 2.0;
+const SUBAGENT_TITLE_LINE_PX: f32 = 14.0;
+const SUBAGENT_ROW_CENTER_Y: f32 = SUBAGENT_ROW_PAD_Y_PX + SUBAGENT_TITLE_LINE_PX * 0.5;
+
+/// 通電ネオン ON / 消灯ネオン管の、行の面・枠・タイトル色（data）。
+#[derive(Debug, Clone, Copy)]
+struct NeonRowStyle {
+    neon: NeonState,
+    bg: gpui::Rgba,
+    border: gpui::Rgba,
+    title: gpui::Rgba,
+    preheat_bg: gpui::Rgba,
+    preheat_border: gpui::Rgba,
+}
+
+impl NeonRowStyle {
+    fn new(neon: NeonState, theme: &creo_ui_gpui::CreoTheme) -> Self {
+        // 選択中は緑の面・全周の緑枠・緑ティント文字を使わず、無彩色の暗面 + 純白タイトルにする。
+        // 緑は Status Dot の外周リング（[`render_lane_presence_dot`]）1 本だけに絞る（最小面積の選択表現）。
+        let (bg, border, title) = if neon.is_on() {
+            (
+                to_rgba(theme.surface_bg_emphasis),
+                to_rgba(theme.surface_border),
+                to_rgba(theme.text_primary),
+            )
+        } else {
+            (
+                to_rgba(theme.surface_bg_subtle).alpha(NEON_OFF_FILL_ALPHA),
+                to_rgba(theme.surface_border_subtle).alpha(NEON_OFF_OUTLINE_ALPHA),
+                to_rgba(theme.text_secondary).alpha(neon.title_alpha()),
+            )
+        };
+        Self {
+            neon,
+            bg,
+            border,
+            title,
+            preheat_bg: to_rgba(theme.surface_bg_emphasis).alpha(NEON_PREHEAT_BG_ALPHA),
+            preheat_border: to_rgba(theme.surface_border).alpha(NEON_PREHEAT_BORDER_ALPHA),
+        }
+    }
+
+    /// ホバー: 消灯中のガラス管だけ半段ふわっと予熱する（通電中はそのまま）。
+    fn hover(self, s: gpui::StyleRefinement) -> gpui::StyleRefinement {
+        if self.neon.is_on() {
+            s
+        } else {
+            s.bg(self.preheat_bg).border_color(self.preheat_border)
+        }
+    }
+}
+
+/// 非選択ホバー予熱の面の不透明度（選択中の暗面 1.0 と半段差をつける）。
+const NEON_PREHEAT_BG_ALPHA: f32 = 0.65;
+/// 非選択ホバー予熱の枠の不透明度。
+const NEON_PREHEAT_BORDER_ALPHA: f32 = 0.75;
+
+/// lane の `PresenceDot`。通電中だけ外周に `brand_primary` のリング（`◉`）を重ねる。
+/// 外側の箱は dot の直径のままで、選択の有無でレイアウト（幅・高さ・中心）は動かない。
+/// リングは箱の外へ張り出すので、祖先の `overflow_hidden` には [`with_dot_ring_clearance`] を掛ける。
+fn render_lane_presence_dot(
+    id: SharedString,
+    state: PresenceState,
+    diameter_px: f32,
+    neon: NeonState,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> AnyElement {
+    let mut dot = div()
+        .relative()
+        .flex_shrink_0()
+        .w(logical_px(diameter_px))
+        .h(logical_px(diameter_px))
+        .child(
+            div()
+                .opacity(neon.signal_alpha())
+                .child(PresenceDot::new(id, state).diameter(diameter_px)),
+        );
+    if neon.is_on() {
+        let ring = dot_selection_ring_diameter(diameter_px);
+        dot = dot.child(
+            div()
+                .absolute()
+                .top(logical_px(-DOT_SELECTION_RING_OUTSET_PX))
+                .left(logical_px(-DOT_SELECTION_RING_OUTSET_PX))
+                .w(logical_px(ring))
+                .h(logical_px(ring))
+                .rounded_full()
+                .border_1()
+                .border_color(to_rgba(theme.brand_primary)),
+        );
+    }
+    dot.into_any_element()
+}
+
+/// `overflow_hidden` の箱の左縁に dot が接しているとき、外周リングの張り出しぶんだけ箱を左へ広げる
+/// （負の margin と同じ量の padding で、中身の位置は 1px も動かさない）。
+/// 幅は `flex_1` か親の stretch に任せること。`w_full` と併用すると右端が張り出しぶん縮む。
+fn with_dot_ring_clearance(el: gpui::Div) -> gpui::Div {
+    el.ml(logical_px(-DOT_SELECTION_RING_OUTSET_PX))
+        .pl(logical_px(DOT_SELECTION_RING_OUTSET_PX))
+}
+
+/// `SubStatusWire` の地トークン列（`Tier B · ~3 · ↑2 · ↓1 · merged`）。
+fn render_ground_tokens_row(
+    tokens_list: &[String],
+    indent_px: f32,
+    neon: NeonState,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> AnyElement {
+    let mut row = div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .pl(logical_px(indent_px))
+        .flex()
+        .items_center()
+        .gap(logical_px(4.0))
+        .opacity(neon.meta_alpha());
+    for (idx, token) in tokens_list.iter().enumerate() {
+        if idx > 0 {
+            row = row.child(ground_separator(theme));
+        }
+        let color = if token == "merged" {
+            to_rgba(theme.semantic_success)
+        } else {
+            to_rgba(theme.text_tertiary)
+        };
+        row = row.child(
+            div()
+                .flex_shrink_0()
+                .text_size(logical_px(STATUS_LINE_TEXT_PX))
+                .line_height(logical_px(STATUS_LINE_HEIGHT_PX))
+                .text_color(color)
+                .child(SharedString::from(token.clone())),
+        );
+    }
+    row.into_any_element()
+}
+
+/// 複数セッションのチップ列。通常クリックは solo、`⌘+クリック` は並列トグル
+/// （layout の状態は `VpShell::click_session_tab` に任せる）。
+#[allow(clippy::too_many_arguments)]
+fn render_session_chips_row(
+    chips: &[super::lanes_layers::SessionChip],
+    lane_uid: &str,
+    repo_path: &str,
+    addr: &str,
+    lane_is_active: bool,
+    neon: NeonState,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = cx.creo_theme();
+    let mut row = div()
+        .w_full()
+        .min_w_0()
+        .pl(logical_px(14.0))
+        .pt(logical_px(1.0))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(logical_px(3.0))
+        .opacity(neon.meta_alpha().max(0.7));
+    for chip in chips {
+        let key = chip.key;
+        let chip_repo = repo_path.to_string();
+        let chip_addr = addr.to_string();
+        let selected = chip.selected && lane_is_active;
+        let (bg, border, fg) = if selected {
+            (
+                to_rgba(theme.brand_primary_subtle),
+                to_rgba(theme.brand_primary),
+                readable_brand_text(&theme, theme.brand_primary_subtle),
+            )
+        } else {
+            (
+                to_rgba(theme.surface_bg_subtle).alpha(0.6),
+                to_rgba(theme.surface_border_subtle),
+                to_rgba(theme.text_tertiary),
+            )
+        };
+        let hover_bg = to_rgba(theme.surface_bg_emphasis);
+        let mut el = div()
+            .id(SharedString::from(format!(
+                "lane-session-chip-{lane_uid}-{key}"
+            )))
+            .role(Role::Tab)
+            .aria_label(SharedString::from(format!(
+                "{}{}{}",
+                chip.label,
+                if chip.is_root { " (Lead)" } else { "" },
+                if chip.running { " (working)" } else { "" }
+            )))
+            .flex_shrink_0()
+            .h(logical_px(16.0))
+            .px(logical_px(5.0))
+            .rounded(logical_px(tokens::RADIUS_XS))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .flex()
+            .items_center()
+            .gap(logical_px(3.0))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(move |shell, ev: &gpui::ClickEvent, _win, cx| {
+                cx.stop_propagation();
+                let kind = super::workspace_panes::tab_click_kind(ev.modifiers().platform);
+                if !lane_is_active {
+                    shell
+                        .lanes_panel
+                        .spatial
+                        .borrow_mut()
+                        .cancel_pending_focus();
+                    shell.select_lane(chip_repo.clone(), chip_addr.clone(), cx);
+                }
+                shell.click_session_tab(chip_addr.clone(), key, kind, cx);
+            }));
+        if !selected {
+            el = el.hover(move |s| s.bg(hover_bg));
+        }
+        // root（Lead）session のチップだけ、先頭に極小の地側 `Compass` を添える
+        if chip.is_root {
+            el = el.child(render_lead_compass(9.5, 1.0, &theme));
+        }
+        if chip.running {
+            el = el.child(
+                div()
+                    .w(logical_px(4.5))
+                    .h(logical_px(4.5))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(to_rgba(theme.semantic_info)),
+            );
+        }
+        row = row.child(
+            el.child(
+                div()
+                    .text_size(logical_px(9.5))
+                    .line_height(logical_px(12.0))
+                    .text_color(fg)
+                    .child(SharedString::from(chip.label.clone())),
+            ),
+        );
+    }
+    row.into_any_element()
+}
+
+/// lane の chat セッション（`tui` 以外）で稼働中の Subagent を `(session key, 概要)` で集める
+/// （calculation）。session key 順に並べる。
+fn running_subagents_of_lane(
+    lane: &LaneInfo,
+    chat_models: &HashMap<String, HashMap<u32, ChatState>>,
+) -> Vec<(u32, crate::chat::model::SubagentOverview)> {
+    let Some(sessions) = chat_models.get(&lane.address.key()) else {
+        return Vec::new();
+    };
+    let is_tui = |key: u32| {
+        lane.sessions
+            .as_ref()
+            .and_then(|r| r.sessions.iter().find(|s| s.key == key))
+            .is_some_and(|s| s.mode == "tui")
+    };
+    let mut keys: Vec<u32> = sessions.keys().copied().filter(|k| !is_tui(*k)).collect();
+    keys.sort_unstable();
+    keys.into_iter()
+        .flat_map(|key| {
+            sessions[&key]
+                .subagent_overviews(crate::chat::model::SubagentListFilter::Running)
+                .into_iter()
+                .map(move |o| (key, o))
+        })
+        .collect()
+}
+
+/// sub-lane ごとの子ドットの色を集める（calculation）。並べ替えは [`ChildDotsSummary::new`] が行う。
+fn sub_lane_dot_tones<'a>(
+    lanes: impl IntoIterator<Item = &'a LaneInfo>,
+    state: &SidebarState,
+    wire_unread_counts: &HashMap<String, usize>,
+) -> Vec<ChildDotTone> {
+    lanes
+        .into_iter()
+        .filter(|lane| is_sub_lane(lane))
+        .map(|lane| {
+            let wire_unread = wire_unread_counts
+                .get(&lane.address.key())
+                .copied()
+                .unwrap_or(0);
+            child_dot_tone(
+                is_lane_needs_you(state, wire_unread_counts, lane),
+                wire_unread,
+                is_lane_working(lane),
+            )
+        })
+        .collect()
+}
+
+/// 複数 lane の稼働中 Subagent の総数（calculation）。
+fn running_subagents_total<'a>(
+    lanes: impl IntoIterator<Item = &'a LaneInfo>,
+    chat_models: &HashMap<String, HashMap<u32, ChatState>>,
+) -> usize {
+    lanes
+        .into_iter()
+        .map(|lane| running_subagents_of_lane(lane, chat_models).len())
+        .sum()
+}
+
+/// 子の状態・数のグルーピングドット（sub-lane カプセル + 稼働中 Subagent カプセル）。
+/// 両方 0 件なら `None`（枠も出さない）。0 件の側のカプセルは出さない。
+fn render_child_dots_clusters(
+    summary: &ChildDotsSummary,
+    compact: bool,
+    neon: NeonState,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> Option<AnyElement> {
+    if summary.is_empty() {
+        return None;
+    }
+    let (cap_h, cap_px, dot_gap, max_dots) = if compact {
+        (9.5, 3.0, 1.5, CHILD_DOTS_MAX_COMPACT)
+    } else {
+        (12.0, 4.0, 2.5, CHILD_DOTS_MAX)
+    };
+    let (sub_dot_px, agent_dot_px) = if compact { (3.5, 2.5) } else { (4.5, 3.0) };
+    let overflow_text_px = if compact { 7.0 } else { 8.0 };
+
+    let capsule = || {
+        div()
+            .flex_shrink_0()
+            .h(logical_px(cap_h))
+            .px(logical_px(cap_px))
+            .rounded_full()
+            .bg(to_rgba(theme.surface_bg_subtle).alpha(0.55))
+            .border_1()
+            .border_color(to_rgba(theme.surface_border_subtle).alpha(0.65))
+            .flex()
+            .items_center()
+            .gap(logical_px(dot_gap))
+    };
+    let dot = |diameter: f32, color: gpui::Rgba| {
+        div()
+            .flex_shrink_0()
+            .w(logical_px(diameter))
+            .h(logical_px(diameter))
+            .rounded_full()
+            .bg(color)
+    };
+    let overflow_label = |n: usize| {
+        div()
+            .flex_shrink_0()
+            .text_size(logical_px(overflow_text_px))
+            .line_height(logical_px(cap_h - 2.0))
+            .text_color(to_rgba(theme.text_tertiary))
+            .child(SharedString::from(format!("+{n}")))
+    };
+
+    let mut clusters = div()
+        .flex()
+        .items_center()
+        .gap(logical_px(if compact { 2.0 } else { 3.0 }));
+    // コンパクト（4×2 のマス、中身は約 60px）では、隣の状態語（パイロットの `you` を含む）を
+    // 必ず残すため、クラスタ側を縮めて右から切る。通常の行は幅に余裕があるので縮めない。
+    clusters = if compact {
+        clusters.flex_shrink(1.0).min_w_0().overflow_hidden()
+    } else {
+        clusters.flex_shrink_0()
+    };
+
+    if !summary.sub_lanes.is_empty() {
+        let (shown, overflow) = visible_dots_and_overflow(&summary.sub_lanes, max_dots);
+        let mut cap = capsule();
+        for tone in shown {
+            let color = match tone {
+                // needs_you は消灯中でもパイロットとして明度 1.0
+                ChildDotTone::NeedsYou => to_rgba(theme.semantic_warning),
+                ChildDotTone::Working => {
+                    to_rgba(theme.semantic_info).alpha(if neon.is_on() { 1.0 } else { 0.85 })
+                }
+                ChildDotTone::Idle => {
+                    to_rgba(theme.text_tertiary).alpha(if neon.is_on() { 0.55 } else { 0.38 })
+                }
+            };
+            cap = cap.child(dot(sub_dot_px, color));
+        }
+        if overflow > 0 {
+            cap = cap.child(overflow_label(overflow));
+        }
+        clusters = clusters.child(cap);
+    }
+
+    if summary.running_subagents > 0 {
+        let (shown, overflow) = capped_count_and_overflow(summary.running_subagents, max_dots);
+        let color = to_rgba(theme.brand_primary).alpha(if neon.is_on() { 0.92 } else { 0.75 });
+        let mut cap = capsule();
+        for _ in 0..shown {
+            cap = cap.child(dot(agent_dot_px, color));
+        }
+        if overflow > 0 {
+            cap = cap.child(overflow_label(overflow));
+        }
+        clusters = clusters.child(cap);
+    }
+
+    Some(clusters.into_any_element())
+}
+
+/// 稼働中 Subagent の子枝 1 行。クリックでその lane・session へ移り、Rsidebar の Subagents を開く。
+fn render_subagent_branch_row(
+    lane_uid: &str,
+    repo_path: &str,
+    addr: &str,
+    session_key: u32,
+    overview: &crate::chat::model::SubagentOverview,
+    neon: NeonState,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = cx.creo_theme();
+    let kind = overview
+        .subagent_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or("agent")
+        .to_string();
+    let title = crate::chat::model::head_line(&overview.title, 36);
+    let metrics = overview
+        .task
+        .as_ref()
+        .map(super::rrail_subagents::subagent_metrics_line)
+        .filter(|m| !m.is_empty());
+    let call_id = overview.call_id.clone();
+    let click_repo = repo_path.to_string();
+    let click_addr = addr.to_string();
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+
+    let head = div()
+        .w_full()
+        .min_w_0()
+        .h(logical_px(SUBAGENT_TITLE_LINE_PX))
+        .flex()
+        .items_center()
+        .gap(logical_px(4.0))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(logical_px(9.5))
+                .line_height(logical_px(SUBAGENT_TITLE_LINE_PX))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(to_rgba(theme.semantic_info))
+                .child(SharedString::from(kind)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(logical_px(10.5))
+                .line_height(logical_px(SUBAGENT_TITLE_LINE_PX))
+                .text_color(to_rgba(theme.text_secondary).alpha(neon.title_alpha()))
+                .truncate()
+                .child(SharedString::from(title)),
+        );
+
+    let mut row = div()
+        .id(SharedString::from(format!(
+            "lane-subagent-{lane_uid}-{}",
+            overview.call_id
+        )))
+        .role(Role::Button)
+        .aria_label(SharedString::from(format!(
+            "Running subagent: {}",
+            overview.title
+        )))
+        .flex_1()
+        .min_w_0()
+        .px(logical_px(4.0))
+        .py(logical_px(SUBAGENT_ROW_PAD_Y_PX))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .flex()
+        .flex_col()
+        .child(head)
+        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+            let active = !shell.ui.sidebar_state.devices_active
+                && shell.ui.sidebar_state.active_lane_address.as_deref()
+                    == Some(click_addr.as_str());
+            if !active {
+                shell
+                    .lanes_panel
+                    .spatial
+                    .borrow_mut()
+                    .cancel_pending_focus();
+                shell.select_lane(click_repo.clone(), click_addr.clone(), cx);
+            }
+            shell.focus_session_from_ui(click_addr.clone(), session_key, cx);
+            shell.rrail_ui.selected_subagent = Some(call_id.clone());
+            shell.open_rrail_subagents(cx);
+            cx.notify();
+        }));
+    if let Some(m) = metrics {
+        row = row.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_size(logical_px(9.5))
+                .line_height(logical_px(12.0))
+                .text_color(to_rgba(theme.text_tertiary).alpha(neon.meta_alpha()))
+                .truncate()
+                .child(SharedString::from(m)),
+        );
+    }
+    row.into_any_element()
+}
+
 struct FocusLaneRenderOpts<'a> {
     repo_path: &'a str,
     is_running: bool,
     role: FocusLaneRole,
     lane_uid: String,
     tuning: AmbientTuning,
+    /// `lead` 行が sub-lane を折りたたんでいる間、隠れている子の状態・数（展開中・sub 行は `None`）。
+    collapsed_children: Option<ChildDotsSummary>,
 }
 
 fn render_focus_lane_item(
@@ -2774,71 +4098,30 @@ fn render_focus_lane_item(
         .copied()
         .unwrap_or(0);
     let wire_unread = shell.ui.wire_unread_counts.get(&addr).copied().unwrap_or(0);
-    let is_origin = shell
-        .ui
-        .sidebar_state
-        .origin_by_repo
-        .get(&repo_path)
-        .is_some_and(|o| o == &lane.address.name);
-    let now_line = lane_now_text(&shell.ui.sidebar_state, lane);
+    let now_line = lane_now_text(lane);
     let wire_open = shell.lanes_panel.open_wire_lane.as_ref() == Some(&lane_scope_key);
     let links_open = shell.lanes_panel.open_links_lane.as_ref() == Some(&lane_scope_key);
     let confirming_lane_del =
         shell.lanes_panel.confirm_delete_lane.as_ref() == Some(&lane_scope_key);
 
-    let row_bg = if is_active {
-        to_rgba(theme.brand_primary_subtle)
-    } else {
-        to_rgba(theme.surface_surface).alpha(0.0)
-    };
-    let row_border = if is_active {
-        to_rgba(theme.brand_primary)
-    } else {
-        to_rgba(theme.surface_border).alpha(0.0)
-    };
-    let name_color = if is_active {
-        readable_brand_text(&theme, theme.brand_primary_subtle)
-    } else {
-        to_rgba(theme.text_primary)
-    };
+    let needs_you = is_lane_needs_you(&shell.ui.sidebar_state, &shell.ui.wire_unread_counts, lane);
+    let neon = lane_neon(is_active, needs_you, wire_unread);
+    let row_style = NeonRowStyle::new(neon, &theme);
+    let name_color = row_style.title;
 
-    let title_label = if is_origin {
-        format!("★ {}", lane.address.name)
-    } else {
-        lane.address.name.clone()
-    };
+    let title_label = super::workspace::resolve_lane_custom_session_title(
+        lane,
+        &shell.ui_focused_session,
+        &shell.ui.sidebar_state.session_titles,
+    )
+    .unwrap_or_else(|| lane_title_label(&lane.address.name));
 
-    let mut has_status_badges = false;
-    let mut status_badges = div()
-        .w_full()
-        .min_w_0()
-        .pl(logical_px(14.0))
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(logical_px(tokens::LAYOUT_GAP_TIGHT));
-    if let Some(flow) = lane.flow_state.as_deref().filter(|s| !s.is_empty()) {
-        let variant = match flow {
-            "awaiting_user" | "blocked" => CreoPillVariant::Warning,
-            "ready" | "complete" => CreoPillVariant::Success,
-            "working" | "in_progress" => CreoPillVariant::Info,
-            _ => CreoPillVariant::Neutral,
-        };
-        status_badges = status_badges.child(
-            CreoPill::new(SharedString::from(flow.to_string()))
-                .variant(variant)
-                .size(CreoPillSize::S),
-        );
-        has_status_badges = true;
-    }
-    if canvas_unread > 0 {
-        status_badges = status_badges.child(
-            CreoPill::new(SharedString::from(format!("B{canvas_unread}")))
-                .variant(CreoPillVariant::Info)
-                .size(CreoPillSize::S),
-        );
-        has_status_badges = true;
-    }
+    let status_line = build_lane_status_line(
+        lane_status_label(lane, awaiting),
+        now_line.filter(|_| metrics.show_now_line),
+        canvas_unread,
+        false,
+    );
 
     let click_repo = repo_path.clone();
     let click_addr = addr.clone();
@@ -2849,22 +4132,22 @@ fn render_focus_lane_item(
     } else {
         SUB_DOT_DIAMETER_PX
     };
-    let mut title_row = div()
-        .w_full()
+    // 幅は親（`left_select`、flex_col）の stretch に任せる。`w_full` にすると負の margin で右端が
+    // 張り出しぶん縮む（[`with_dot_ring_clearance`]）
+    let title_row = div()
         .min_w_0()
         .overflow_hidden()
         .flex()
         .items_center()
         .gap(logical_px(4.0))
-        .child(
-            div().flex_shrink_0().child(
-                PresenceDot::new(
-                    SharedString::from(format!("lane-dot-{lane_uid}")),
-                    lane_presence(lane, awaiting),
-                )
-                .diameter(dot_diameter),
-            ),
-        );
+        .child(render_lane_presence_dot(
+            SharedString::from(format!("lane-dot-{lane_uid}")),
+            lane_presence(lane, awaiting),
+            dot_diameter,
+            neon,
+            &theme,
+        ));
+    let mut title_row = with_dot_ring_clearance(title_row);
 
     if is_lead && has_subs {
         let toggle_tree_repo = repo_path.clone();
@@ -2912,23 +4195,59 @@ fn render_focus_lane_item(
         );
     }
 
-    title_row = title_row.child(
-        div()
-            .flex_1()
-            .min_w_0()
-            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-            .line_height(logical_px(LANE_TITLE_LINE_PX))
-            .font_weight(if is_active || is_lead {
-                gpui::FontWeight::SEMIBOLD
-            } else {
-                gpui::FontWeight::MEDIUM
-            })
-            .text_color(name_color)
-            .truncate()
-            .child(SharedString::from(title_label)),
-    );
+    // タイトルのダブルクリックで session 名を編集する（シングルクリックは親の lane 選択に流す）。
+    let title_el = match shell.render_session_title_editor(
+        &addr,
+        super::session_title_edit::TitleEditSurface::Current,
+        cx,
+    ) {
+        Some(editor) => editor,
+        None => {
+            let edit_addr = addr.clone();
+            div()
+                .id(SharedString::from(format!("lane-title-{lane_uid}")))
+                .flex_1()
+                .min_w_0()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                .line_height(logical_px(LANE_TITLE_LINE_PX))
+                .font_weight(if is_active || is_lead {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .text_color(name_color)
+                .truncate()
+                .child(SharedString::from(title_label))
+                .on_click(
+                    cx.listener(move |shell, ev: &gpui::ClickEvent, window, cx| {
+                        if super::session_title_edit::is_title_edit_click(ev.click_count()) {
+                            cx.stop_propagation();
+                            shell.begin_session_title_edit(
+                                edit_addr.clone(),
+                                super::session_title_edit::TitleEditSurface::Current,
+                                window,
+                                cx,
+                            );
+                        }
+                    }),
+                )
+                .into_any_element()
+        }
+    };
+    title_row = title_row.child(title_el);
+    if is_lead
+        && has_subs
+        && !tree_expanded
+        && let Some(dots) = opts
+            .collapsed_children
+            .as_ref()
+            .and_then(|summary| render_child_dots_clusters(summary, false, neon, &theme))
+    {
+        title_row = title_row.child(dots);
+    }
 
-    let mut left_select = div()
+    // 外周リングが dot の左に張り出すので、`overflow_hidden` の箱を張り出しぶん左へ広げる
+    let mut left_select = with_dot_ring_clearance(div())
         .id(SharedString::from(format!("lane-row-{lane_uid}")))
         .flex_1()
         .min_w_0()
@@ -2947,40 +4266,57 @@ fn render_focus_lane_item(
         }))
         .child(title_row);
 
-    if has_status_badges {
-        left_select = left_select.child(status_badges);
-    }
-
-    if metrics.show_now_line
-        && let Some(now) = now_line
-    {
-        left_select = left_select.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .pl(logical_px(14.0))
-                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                .line_height(logical_px(14.0))
-                .text_color(to_rgba(theme.text_secondary))
-                .truncate()
-                .child(SharedString::from(now)),
-        );
-    }
-
-    if metrics.show_branch_meta
-        && let Some(ground_meta) = render_lane_ground_meta_row(
+    // 2 行目（今の動き）: now ─ 状態語 · ▣n を地トーンの 1 行に
+    // 地は消灯の明度に落とすが、パイロット球の lane の `you` だけは 1.0 で灯す
+    let line_alpha = tail_alpha(neon, status_line.status.text);
+    // root（Lead）lane の地側 `Compass`: 地メタ行があればその先頭、無ければ status 地行の先頭に置く
+    let lead_compass_px = (!is_sub).then_some(10.5);
+    let ground_meta = if metrics.show_branch_meta {
+        render_lane_ground_meta_row(
             lane,
             &shell.ui.chat_models,
             GroundMetaStyle {
                 indent_px: 14.0,
                 agent_icon_px: 11.0,
                 branch_icon_px: 10.5,
-                include_git_counters: true,
+                // ↑↓ / dirty は下の地トークン行（`sub_status_tokens`）が出すので、ここでは branch だけ
+                include_git_counters: false,
+                lead_compass_px,
             },
+            None,
+            line_alpha,
             &theme,
         )
+    } else {
+        None
+    };
+    left_select = left_select.child(render_lane_status_line_row(
+        &status_line,
+        14.0,
+        lead_compass_px.filter(|_| ground_meta.is_none()),
+        line_alpha,
+        &theme,
+    ));
+    left_select = left_select.children(ground_meta);
+
+    // 地トークン（Tier / ~dirty / ↑↓ / merged）
+    if let Some(tokens_row) = lane
+        .sub_status
+        .as_ref()
+        .map(sub_status_tokens)
+        .filter(|t| !t.is_empty())
+        .map(|t| render_ground_tokens_row(&t, 14.0, neon, &theme))
     {
-        left_select = left_select.child(ground_meta);
+        left_select = left_select.child(tokens_row);
+    }
+
+    // 複数セッションチップ（2 つ以上のときだけ）
+    let ui_focused = super::workspace::ui_focus_for_lane(&shell.ui_focused_session, lane);
+    let chips = session_chips(lane.sessions.as_ref(), ui_focused);
+    if !chips.is_empty() {
+        left_select = left_select.child(render_session_chips_row(
+            &chips, &lane_uid, &repo_path, &addr, is_active, neon, cx,
+        ));
     }
 
     // Lane action buttons (Pin badge / Quick Pin, Wire inbox, LocalUrls, Restart, Delete sub)
@@ -2992,7 +4328,14 @@ fn render_focus_lane_item(
         &repo_path,
         &addr,
         cx,
-    );
+    )
+    .map(|el| {
+        div()
+            .flex_shrink_0()
+            .opacity(neon.signal_alpha())
+            .child(el)
+            .into_any_element()
+    });
 
     let wire_repo = repo_path.clone();
     let wire_addr = addr.clone();
@@ -3168,16 +4511,10 @@ fn render_focus_lane_item(
             .pr(logical_px(row_pr))
             .py(logical_px(row_py))
             .rounded(logical_px(tokens::RADIUS_S))
-            .bg(row_bg)
+            .bg(row_style.bg)
             .border_1()
-            .border_color(row_border)
-            .hover(move |s| {
-                if is_active {
-                    s
-                } else {
-                    s.bg(to_rgba(theme.surface_bg_emphasis))
-                }
-            })
+            .border_color(row_style.border)
+            .hover(move |s| row_style.hover(s))
             .flex()
             .flex_col()
             .gap(logical_px(2.0))
@@ -3191,16 +4528,10 @@ fn render_focus_lane_item(
             .pr(logical_px(row_pr))
             .py(logical_px(row_py))
             .rounded(logical_px(tokens::RADIUS_S))
-            .bg(row_bg)
+            .bg(row_style.bg)
             .border_1()
-            .border_color(row_border)
-            .hover(move |s| {
-                if is_active {
-                    s
-                } else {
-                    s.bg(to_rgba(theme.surface_bg_emphasis))
-                }
-            })
+            .border_color(row_style.border)
+            .hover(move |s| row_style.hover(s))
             .flex()
             .items_start()
             .justify_between()
@@ -3210,11 +4541,21 @@ fn render_focus_lane_item(
     };
 
     // 3 段ネストツリーのガター（`project > ╰─ lead > ├─ sub-lane / ╰─ sub-lane`）。
-    // 幾何は `focus_lane_guides`、描画は極細の canvas 線（稼働中の枝だけシングルスイープ）。
+    // 幾何は `focus_lane_guides`、描画は極細の canvas 線（稼働中・応答待ちの枝だけシングルスイープ）。
     let guides = focus_lane_guides(opts.role, lane_row_dot_center_y(metrics.card_padding));
     let working = is_lane_working(lane);
-    let base_style = TreeGuideStyle::for_branch(&theme, opts.tuning, false, false, 0.0);
-    let branch_style = TreeGuideStyle::for_branch(&theme, opts.tuning, is_active, working, 0.21);
+    // 拍単位の遅れ: 行の枝 = 1/4 拍、子の幹 = 1/2 拍、Subagent の枝 = 1/8 拍ずつ（親 → 子へ伝わる）
+    let base_style = TreeGuideStyle::for_branch(&theme, opts.tuning, BranchFlags::default(), 0.0);
+    let branch_style = TreeGuideStyle::for_branch(
+        &theme,
+        opts.tuning,
+        BranchFlags {
+            is_active,
+            is_working: working,
+            is_needs_you: needs_you,
+        },
+        ROW_BRANCH_DELAY_BEATS,
+    );
     let row_guide_count = guides.row.len();
     let row_gutters: Vec<AnyElement> = guides
         .row
@@ -3234,18 +4575,58 @@ fn render_focus_lane_item(
         })
         .collect();
 
+    let subagents = running_subagents_of_lane(lane, &shell.ui.chat_models);
     let mut row_body = div().relative().flex_1().min_w_0();
     if !is_lead {
         row_body = row_body.py(logical_px(SUB_ROW_WRAP_PAD_Y_PX));
     }
     row_body = row_body.child(lane_row);
+    if !subagents.is_empty() && guides.child_stub_top.is_none() {
+        // 稼働中の Subagent へ、この lane の dot の真下から幹を下ろす
+        let (dot_x, stub_top) = if is_lead {
+            (
+                TREE_L2_TRUNK_X,
+                lane_row_dot_center_y(metrics.card_padding) + LEAD_DOT_DIAMETER_PX * 0.5 + 1.0,
+            )
+        } else {
+            (
+                SUB_ROW_DOT_X,
+                SUB_ROW_WRAP_PAD_Y_PX
+                    + lane_row_dot_center_y(metrics.card_padding)
+                    + SUB_DOT_DIAMETER_PX * 0.5
+                    + 1.0,
+            )
+        };
+        // 通電中は外周リングの下端から生やす（内側の暗い隙間を幹が貫かない）。この lane が応答待ちなら
+        // 幹も引力で流れる（Subagent の枝そのものは稼働中のまま）
+        row_body = row_body.child(render_tree_stub_overlay(
+            0.0,
+            dot_x,
+            stub_top + dot_ring_stub_drop(neon),
+            TreeGuideStyle::for_branch(
+                &theme,
+                opts.tuning,
+                subagent_stub_flags(needs_you),
+                CHILD_STUB_DELAY_BEATS,
+            ),
+        ));
+    }
     if let Some(stub_top) = guides.child_stub_top {
         // `lead` の dot の真下から第 2 段の幹を下ろす（下のカードや sub-lane の幹へ繋がる）
         row_body = row_body.child(render_tree_stub_overlay(
             0.0,
             TREE_L2_TRUNK_X,
-            stub_top,
-            TreeGuideStyle::for_branch(&theme, opts.tuning, false, working, 0.43),
+            stub_top + dot_ring_stub_drop(neon),
+            TreeGuideStyle::for_branch(
+                &theme,
+                opts.tuning,
+                BranchFlags {
+                    is_active: false,
+                    is_working: working,
+                    is_needs_you: needs_you,
+                },
+                CHILD_STUB_DELAY_BEATS,
+            ),
         ));
     }
 
@@ -3259,6 +4640,59 @@ fn render_focus_lane_item(
             .children(row_gutters)
             .child(row_body),
     );
+
+    // 稼働中の Subagent の子枝（完了したら次の描画で消える）
+    let sub_count = subagents.len();
+    for (sa_idx, (session_key, overview)) in subagents.into_iter().enumerate() {
+        let is_last_sa = sa_idx + 1 == sub_count;
+        let continues = !is_last_sa || (is_lead && has_subs && tree_expanded);
+        let mut gutters: Vec<TreeGuide> = guides.cards.clone();
+        let connector_x = if is_lead {
+            gutters.pop();
+            TREE_L2_TRUNK_X
+        } else {
+            SUB_ROW_DOT_X
+        };
+        let row_center = SUBAGENT_ROW_CENTER_Y;
+        let connector = TreeGuide::connector(!continues, connector_x, row_center);
+        let mut gutter_els: Vec<AnyElement> = gutters
+            .iter()
+            .map(|g| render_tree_gutter(*g, TreeGuideStyles::uniform(base_style)))
+            .collect();
+        gutter_els.push(render_tree_gutter(
+            connector,
+            TreeGuideStyles {
+                trunk: base_style,
+                branch: TreeGuideStyle::for_branch(
+                    &theme,
+                    opts.tuning,
+                    BranchFlags {
+                        is_working: true,
+                        ..BranchFlags::default()
+                    },
+                    subagent_branch_delay_beats(sa_idx),
+                ),
+            },
+        ));
+        block = block.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .children(gutter_els)
+                .child(render_subagent_branch_row(
+                    &lane_uid,
+                    &repo_path,
+                    &addr,
+                    session_key,
+                    &overview,
+                    neon,
+                    cx,
+                )),
+        );
+    }
 
     let mut inline_cards: Vec<AnyElement> = Vec::new();
     if wire_open {
@@ -3301,6 +4735,113 @@ struct FocusCardRenderOpts<'a> {
     reduced_motion: bool,
 }
 
+/// `CURRENT` カード上縁の横スイープの高さ。
+const CURRENT_TOP_COMET_H_PX: f32 = 3.0;
+
+/// 行の枝のスイープの遅れ（拍）。
+const ROW_BRANCH_DELAY_BEATS: f32 = 0.25;
+/// `lead` の dot から下ろす子の幹のスイープの遅れ（拍）。
+const CHILD_STUB_DELAY_BEATS: f32 = 0.5;
+
+/// lane の dot から稼働中の Subagent へ下ろす幹の状態。幹は常に稼働中で、lane が応答待ちなら引力で流れる。
+fn subagent_stub_flags(lane_needs_you: bool) -> BranchFlags {
+    BranchFlags {
+        is_active: false,
+        is_working: true,
+        is_needs_you: lane_needs_you,
+    }
+}
+
+/// `sa_idx` 番目（0 始まり）の Subagent の枝のスイープの遅れ（1/8 拍ずつ、最初の子も親より遅れる）。
+fn subagent_branch_delay_beats(sa_idx: usize) -> f32 {
+    0.125 * (sa_idx as f32 + 1.0)
+}
+
+/// `CURRENT` 上縁の彗星の状態（calculation）。どれかの lane が `needs_you` なら `NeedsYou`
+/// （引力で視線を誘導）、そうでなく working / 稼働中の Subagent があれば `Active`、それ以外は `Calm`。
+fn current_top_activity(
+    focus: &FocusRepoView,
+    state: &SidebarState,
+    wire_unread_counts: &HashMap<String, usize>,
+    chat_models: &HashMap<String, HashMap<u32, ChatState>>,
+) -> AmbientFlowActivity {
+    let needs_you = focus
+        .root_lane
+        .iter()
+        .chain(focus.sub_lanes.iter())
+        .any(|lane| is_lane_needs_you(state, wire_unread_counts, lane));
+    if needs_you {
+        AmbientFlowActivity::NeedsYou
+    } else if current_is_busy(focus, chat_models) {
+        AmbientFlowActivity::Active
+    } else {
+        AmbientFlowActivity::Calm
+    }
+}
+
+/// `CURRENT` の Repo のどれかの lane が working か、稼働中の Subagent が 1 件以上あるか（calculation）。
+fn current_is_busy(
+    focus: &FocusRepoView,
+    chat_models: &HashMap<String, HashMap<u32, ChatState>>,
+) -> bool {
+    focus
+        .root_lane
+        .iter()
+        .chain(focus.sub_lanes.iter())
+        .any(|lane| {
+            is_lane_working(lane) || !running_subagents_of_lane(lane, chat_models).is_empty()
+        })
+}
+
+/// Repo の sub-lane の数（Luau アイコンの `ctx.sub_count`）。
+pub(crate) fn repo_sub_lane_count(state: &SidebarState, repo_path: &str) -> usize {
+    state
+        .lanes_by_repo
+        .get(repo_path)
+        .map_or(0, |lanes| lanes.iter().filter(|l| is_sub_lane(l)).count())
+}
+
+/// 1 つの lane の稼働の状態（Luau アイコンの `ctx.state` と拍に使う）。応答待ち → 稼働中 → 待機の順。
+fn lane_icon_activity(
+    lane: &LaneInfo,
+    needs_you: bool,
+    chat_models: &HashMap<String, HashMap<u32, ChatState>>,
+) -> AmbientFlowActivity {
+    if needs_you {
+        AmbientFlowActivity::NeedsYou
+    } else if is_lane_working(lane) || !running_subagents_of_lane(lane, chat_models).is_empty() {
+        AmbientFlowActivity::Active
+    } else {
+        AmbientFlowActivity::Calm
+    }
+}
+
+/// lane 1 本を代表にした Luau アイコンの ctx（PROCESSINGS の行 / Workspace ヘッダ）。
+///
+/// 状態はその lane（応答待ち → 稼働中 → 待機）、`sub_count` は Repo の sub-lane 数。拍は稼働中・応答待ちで
+/// reduced motion でない時だけ取る（アイコン自身はフレームを要求しない）。
+pub(crate) fn lane_repo_icon_ctx(
+    shell: &VpShell,
+    theme: &creo_ui_gpui::CreoTheme,
+    repo_path: &str,
+    lane: &LaneInfo,
+    needs_you: bool,
+    active: bool,
+    tuning: AmbientTuning,
+) -> RepoIconCtx {
+    let (state, rhythm) = icon_state_from_activity(
+        lane_icon_activity(lane, needs_you, &shell.ui.chat_models),
+        tuning,
+    );
+    RepoIconCtx::new(
+        theme,
+        state,
+        repo_sub_lane_count(&shell.ui.sidebar_state, repo_path),
+        active,
+        rhythm,
+    )
+}
+
 fn render_focus_repo_card(
     shell: &VpShell,
     focus: &FocusRepoView,
@@ -3327,15 +4868,45 @@ fn render_focus_repo_card(
         .is_some_and(|s| s == "stalled");
     let confirming_delete =
         shell.lanes_panel.confirm_delete_repo.as_deref() == Some(repo.path.as_str());
-    let total_lanes = usize::from(focus.root_lane.is_some()) + focus.sub_lanes.len();
+    // 数字の lane 数の代わりに、sub-lane の状態ドットをカプセルで並べる（sub-lane 0 件なら何も出さない）
+    let header_child_dots = ChildDotsSummary::new(
+        sub_lane_dot_tones(
+            focus.sub_lanes.iter(),
+            &shell.ui.sidebar_state,
+            &shell.ui.wire_unread_counts,
+        ),
+        0,
+    );
     let dot_state = if focus.is_resuming {
         PresenceState::Reconnecting
     } else {
         repo_presence(repo.state.as_deref())
     };
 
-    // Ground repo header: dot + repo.name + count on left; ground-toned ⏸ / + / ↻ / 🗑 on right。
+    // `.vp.kdl` の表示名・アイコン（無ければ従来の文字だけ）
+    let badge = shell.repo_badge(&repo.path);
+    let tuning = AmbientTuning::from_metrics(&metrics, reduced_motion);
+    let top_activity = current_top_activity(
+        focus,
+        &shell.ui.sidebar_state,
+        &shell.ui.wire_unread_counts,
+        &shell.ui.chat_models,
+    );
+    // Luau アイコンの ctx: CURRENT の Repo はフォーカス中。拍は上縁の彗星（同じ activity）に相乗りする
+    let icon_ctx = {
+        let (state, rhythm) = icon_state_from_activity(top_activity, tuning);
+        RepoIconCtx::new(
+            &theme,
+            state,
+            repo_sub_lane_count(&shell.ui.sidebar_state, &repo.path),
+            true,
+            rhythm,
+        )
+    };
+
+    // Ground repo header: dot + [icon] + repo.name + count on left; ground-toned ⏸ / + / ↻ / 🗑 on right。
     // ラベル行の高さを固定し、dot が常に縦中央（第 1 段の幹の生え際の基準）に来るようにする。
+    // アイコンは dot の右（Repo 名の直前）に置くので、dot の位置 = 幹の起点は動かない。
     let repo_label = div()
         .flex_1()
         .min_w_0()
@@ -3352,32 +4923,37 @@ fn render_focus_repo_card(
                 .diameter(PROJECT_DOT_DIAMETER_PX),
             ),
         )
+        .children(repo_icon_element(
+            &badge,
+            REPO_ICON_FIGURE_PX,
+            to_rgba(theme.text_secondary),
+            &icon_ctx,
+        ))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                .line_height(logical_px(14.0))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(to_rgba(theme.text_tertiary))
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                .line_height(logical_px(PROJECT_HEADER_ROW_PX))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(to_rgba(theme.text_secondary))
                 .truncate()
-                .child(SharedString::from(repo.name.clone())),
+                .child(SharedString::from(badge.display_name(&repo.name))),
         )
-        .child(if stalled {
-            CreoPill::new("stalled")
-                .variant(CreoPillVariant::Warning)
-                .size(CreoPillSize::S)
-                .into_any_element()
+        .children(if stalled {
+            Some(
+                CreoPill::new("stalled")
+                    .variant(CreoPillVariant::Warning)
+                    .size(CreoPillSize::S)
+                    .into_any_element(),
+            )
         } else {
-            div()
-                .flex_shrink_0()
-                .px(logical_px(2.0))
-                .text_size(logical_px(10.0))
-                .line_height(logical_px(12.0))
-                .font_weight(gpui::FontWeight::NORMAL)
-                .text_color(to_rgba(theme.text_tertiary))
-                .child(SharedString::from(total_lanes.to_string()))
-                .into_any_element()
+            render_child_dots_clusters(
+                &header_child_dots,
+                false,
+                NeonState::Off { pilot: false },
+                &theme,
+            )
         });
 
     let pause_path = repo.path.clone();
@@ -3506,8 +5082,7 @@ fn render_focus_repo_card(
     };
 
     let has_children = focus.root_lane.is_some() || !focus.sub_lanes.is_empty();
-    let tuning = AmbientTuning::from_metrics(&metrics, reduced_motion);
-    let trunk_style = TreeGuideStyle::for_branch(&theme, tuning, false, false, 0.0);
+    let trunk_style = TreeGuideStyle::for_branch(&theme, tuning, BranchFlags::default(), 0.0);
 
     // Level 0: Project ヘッダー。子がいれば dot の真下から第 1 段の幹を下ろす。
     let mut header_wrap = div()
@@ -3583,6 +5158,18 @@ fn render_focus_repo_card(
         // Level 1: `lead`（root lane）
         if let Some(root) = focus.root_lane.as_ref() {
             let root_uid = format!("focus-root-{}", root.address.key());
+            // 折りたたみ中（▸）だけ、隠れている sub-lane の状態と、その配下の稼働中 Subagent の数を
+            // `lead` 行に寄せて見せる
+            let collapsed_children = (has_subs && !tree_expanded).then(|| {
+                ChildDotsSummary::new(
+                    sub_lane_dot_tones(
+                        focus.sub_lanes.iter(),
+                        &shell.ui.sidebar_state,
+                        &shell.ui.wire_unread_counts,
+                    ),
+                    running_subagents_total(focus.sub_lanes.iter(), &shell.ui.chat_models),
+                )
+            });
             tree_body = tree_body.child(render_focus_lane_item(
                 shell,
                 root,
@@ -3595,6 +5182,7 @@ fn render_focus_repo_card(
                     },
                     lane_uid: root_uid,
                     tuning,
+                    collapsed_children,
                 },
                 pins,
                 first_free_pin,
@@ -3624,6 +5212,7 @@ fn render_focus_repo_card(
                         role,
                         lane_uid: sub_uid,
                         tuning,
+                        collapsed_children: None,
                     },
                     pins,
                     first_free_pin,
@@ -3652,18 +5241,30 @@ fn render_focus_repo_card(
         .bg(to_rgba(theme.surface_surface))
         .border_1()
         .border_color(to_rgba(theme.surface_border_subtle))
+        .relative()
         .flex()
         .flex_row()
         .items_stretch()
+        // 左端に常時のバーは引かない（Repo 全体が点灯して見えないよう、光るのは選択中の 1 lane のみ）
+        .child(content_col)
+        // 稼働中・応答待ちだけ、上縁を `vp-rhythm` の向き（既定は左端から右端）へ彗星が走る（待機中は
+        // 何も描かない）。Center Composer 上縁と同じ向き・拍・位相。応答待ちは引力で加速する
         .child(
             div()
-                .w(logical_px(2.5))
-                .flex_shrink_0()
-                .bg(to_rgba(theme.brand_primary)),
-        )
-        .child(content_col);
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(logical_px(CURRENT_TOP_COMET_H_PX))
+                .child(super::ambient_path::render_current_top_comet(
+                    CURRENT_TOP_COMET_H_PX,
+                    to_rgba(theme.brand_primary),
+                    top_activity,
+                    tuning,
+                )),
+        );
 
-    // フラット行 → ツリーの切替をその位置で縦に開く（reduced motion では即時）
+    // CURRENT に出す Repo が変わったら縦に開く（reduced motion では即時）
     if focus_gen > 0 {
         card.with_panel_reveal(
             ("lanes-focus-tree-reveal", focus_gen),
@@ -3712,6 +5313,7 @@ fn render_flat_current_row(
             pause_repo(shell, pause_path.clone(), cx);
         }));
 
+        let starting_badge = shell.repo_badge(&repo.path);
         return div()
             .id(SharedString::from(format!(
                 "flat-starting-{row_idx}-{}",
@@ -3746,6 +5348,13 @@ fn render_flat_current_row(
                             .diameter(7.5),
                         ),
                     )
+                    .children(repo_icon_element(
+                        &starting_badge,
+                        REPO_ICON_FIGURE_PX,
+                        to_rgba(theme.text_secondary),
+                        // 起動中で lane がまだ届いていない = 待機・拍なし
+                        &RepoIconCtx::new(&theme, IconState::Idle, 0, false, IconRhythm::STILL),
+                    ))
                     .child(
                         div()
                             .min_w_0()
@@ -3754,7 +5363,7 @@ fn render_flat_current_row(
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(to_rgba(theme.text_secondary))
                             .truncate()
-                            .child("lead (起動中…)"),
+                            .child(SharedString::from(starting_badge.display_name(&repo.name))),
                     )
                     .child(
                         div()
@@ -3765,7 +5374,7 @@ fn render_flat_current_row(
                             .font_weight(gpui::FontWeight::NORMAL)
                             .text_color(to_rgba(theme.text_tertiary))
                             .truncate()
-                            .child(SharedString::from(repo.name.clone())),
+                            .child("起動中…"),
                     ),
             )
             .child(pause_btn)
@@ -3791,124 +5400,187 @@ fn render_flat_current_row(
         .copied()
         .unwrap_or(0);
     let wire_unread = shell.ui.wire_unread_counts.get(&addr).copied().unwrap_or(0);
-    let working = is_lane_working(lane);
-    let needs_you = is_lane_needs_you(&shell.ui.sidebar_state, &shell.ui.wire_unread_counts, lane);
     let wire_open = shell.lanes_panel.open_wire_lane.as_ref() == Some(&lane_scope_key);
     let links_open = shell.lanes_panel.open_links_lane.as_ref() == Some(&lane_scope_key);
 
     let click_repo = repo_path.clone();
     let click_addr = addr.clone();
 
-    let labels = flat_row_labels(&repo.name, lane);
+    let custom_title = super::workspace::resolve_lane_custom_session_title(
+        lane,
+        &shell.ui_focused_session,
+        &shell.ui.sidebar_state.session_titles,
+    );
+    let badge = shell.repo_badge(&repo.path);
+    let labels = flat_row_labels(
+        badge.display_name(&repo.name),
+        lane,
+        custom_title.as_deref(),
+    );
+    let is_active = !shell.ui.sidebar_state.devices_active
+        && shell.ui.sidebar_state.active_lane_address.as_deref() == Some(addr.as_str());
+    let needs_you = is_lane_needs_you(&shell.ui.sidebar_state, &shell.ui.wire_unread_counts, lane);
+    let neon = lane_neon(is_active, needs_you, wire_unread);
+    let row_style = NeonRowStyle::new(neon, &theme);
+    // Luau アイコンの ctx（この行の lane の状態。拍は稼働中・応答待ちの時だけ、他の部品のフレームに相乗り）
+    let icon_ctx = lane_repo_icon_ctx(
+        shell,
+        &theme,
+        &repo_path,
+        lane,
+        needs_you,
+        is_active,
+        AmbientTuning::from_metrics(&metrics, cx.creo_reduced_motion()),
+    );
     let flat_dot_state = if row.is_resuming {
         PresenceState::Reconnecting
     } else {
         lane_presence(lane, awaiting)
     };
-    let mut primary_line = div()
+    // 子の状態・数: root 行はその Repo の全 sub-lane + `lead` 自身の稼働中 Subagent、
+    // sub-lane 行はその sub-lane 自身の稼働中 Subagent だけ
+    let flat_child_dots = {
+        let own_subagents = running_subagents_of_lane(lane, &shell.ui.chat_models).len();
+        let tones = if is_sub {
+            Vec::new()
+        } else {
+            shell
+                .ui
+                .sidebar_state
+                .lanes_by_repo
+                .get(&repo_path)
+                .map(|lanes| {
+                    sub_lane_dot_tones(
+                        lanes.iter(),
+                        &shell.ui.sidebar_state,
+                        &shell.ui.wire_unread_counts,
+                    )
+                })
+                .unwrap_or_default()
+        };
+        ChildDotsSummary::new(tones, own_subagents)
+    };
+    let primary_line = div()
         .w_full()
         .min_w_0()
         .flex()
         .items_center()
         .gap(logical_px(5.0))
-        .child(
-            div().flex_shrink_0().child(
-                PresenceDot::new(
-                    SharedString::from(format!("flat-dot-{lane_uid}")),
-                    flat_dot_state,
-                )
-                .diameter(7.5),
-            ),
-        )
+        .child(render_lane_presence_dot(
+            SharedString::from(format!("flat-dot-{lane_uid}")),
+            flat_dot_state,
+            7.5,
+            neon,
+            &theme,
+        ))
+        // root 行は Repo 名が図 → 図の前にアイコン（行のネオン状態の文字色で塗る）
+        .children(if is_sub {
+            None
+        } else {
+            repo_icon_element(&badge, REPO_ICON_FIGURE_PX, row_style.title, &icon_ctx)
+        })
         .child(
             div()
                 .min_w_0()
                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
                 .line_height(logical_px(15.0))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(to_rgba(theme.text_primary))
+                .font_weight(if neon.is_on() {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .text_color(row_style.title)
                 .truncate()
                 .child(SharedString::from(labels.primary)),
         )
-        .child(
-            div()
-                .flex_1()
+        .children(render_child_dots_clusters(
+            &flat_child_dots,
+            false,
+            neon,
+            &theme,
+        ))
+        .child({
+            // 地ラベル（session 名 / `lead`）。root 行だけ先頭に地側の `Compass` を添える
+            let secondary = div()
                 .min_w_0()
                 .text_size(logical_px(10.5))
                 .line_height(logical_px(14.0))
                 .font_weight(gpui::FontWeight::NORMAL)
-                .text_color(to_rgba(theme.text_tertiary))
+                .text_color(to_rgba(theme.text_tertiary).alpha(neon.meta_alpha()))
                 .truncate()
-                .child(SharedString::from(labels.secondary)),
-        );
+                .child(SharedString::from(labels.secondary));
+            let mut ground = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(logical_px(3.0));
+            if is_sub {
+                // sub-lane 行は Repo 名が地 → 地の Repo 名の前に小さいアイコン
+                ground = ground.children(repo_icon_element(
+                    &badge,
+                    REPO_ICON_GROUND_PX,
+                    to_rgba(theme.text_tertiary).alpha(neon.meta_alpha()),
+                    &icon_ctx,
+                ));
+            } else {
+                ground = ground.child(render_lead_compass(10.0, neon.meta_alpha(), &theme));
+            }
+            ground.child(secondary)
+        });
 
-    if needs_you || working {
-        let sig_color = if needs_you {
-            to_rgba(theme.semantic_warning)
-        } else {
-            to_rgba(theme.semantic_info)
-        };
-        primary_line = primary_line.child(
-            div()
-                .w(logical_px(5.0))
-                .h(logical_px(5.0))
-                .rounded_full()
-                .flex_shrink_0()
-                .bg(sig_color),
-        );
-    }
-
-    let mut left_select = div()
+    let mut left_select = with_dot_ring_clearance(div())
         .id(SharedString::from(format!("flat-lane-row-{lane_uid}")))
         .flex_1()
         .min_w_0()
         .overflow_hidden()
         .flex()
         .flex_col()
-        .gap(logical_px(1.5))
+        .gap(logical_px(2.0))
         .cursor_pointer()
         .on_click(cx.listener(move |shell, _ev, _win, cx| {
-            shell
-                .lanes_panel
-                .spatial
-                .borrow_mut()
-                .cancel_pending_focus();
+            {
+                let mut spatial = shell.lanes_panel.spatial.borrow_mut();
+                spatial.cancel_pending_focus();
+            }
             shell.select_lane(click_repo.clone(), click_addr.clone(), cx);
         }))
         .child(primary_line);
 
-    if metrics.show_branch_meta
-        && let Some(ground_meta) = render_lane_ground_meta_row(
+    // 2 行目（地ワンライナー）: agent · model · ⑂ branch · (now) · 状態語 · ▣n
+    let status_line = build_lane_status_line(
+        lane_status_label(lane, awaiting),
+        metrics.show_now_line.then(|| lane_now_text(lane)).flatten(),
+        canvas_unread,
+        true,
+    );
+    let ground_style = GroundMetaStyle {
+        indent_px: 12.5,
+        agent_icon_px: 10.5,
+        branch_icon_px: 10.0,
+        include_git_counters: false,
+        lead_compass_px: None,
+    };
+    let line_alpha = tail_alpha(neon, status_line.status.text);
+    let ground_line = if metrics.show_branch_meta {
+        render_lane_ground_meta_row(
             lane,
             &shell.ui.chat_models,
-            GroundMetaStyle {
-                indent_px: 12.5,
-                agent_icon_px: 10.5,
-                branch_icon_px: 10.0,
-                include_git_counters: false,
-            },
+            ground_style,
+            Some(&status_line),
+            line_alpha,
             &theme,
         )
-    {
-        left_select = left_select.child(ground_meta);
-    }
-
-    if canvas_unread > 0 {
-        left_select = left_select.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .pl(logical_px(12.5))
-                .flex()
-                .items_center()
-                .gap(logical_px(3.0))
-                .child(
-                    CreoPill::new(SharedString::from(format!("B{canvas_unread}")))
-                        .variant(CreoPillVariant::Info)
-                        .size(CreoPillSize::S),
-                ),
-        );
-    }
+    } else {
+        Some(render_lane_status_line_row(
+            &status_line,
+            ground_style.indent_px,
+            None,
+            line_alpha,
+            &theme,
+        ))
+    };
+    left_select = left_select.children(ground_line);
 
     let pin_action_el = render_lane_pin_action(
         pins,
@@ -3918,7 +5590,14 @@ fn render_flat_current_row(
         &repo_path,
         &addr,
         cx,
-    );
+    )
+    .map(|el| {
+        div()
+            .flex_shrink_0()
+            .opacity(neon.signal_alpha())
+            .child(el)
+            .into_any_element()
+    });
 
     let mut right_actions = div()
         .flex()
@@ -3979,9 +5658,12 @@ fn render_flat_current_row(
         .w_full()
         .min_w_0()
         .px(logical_px(6.0))
-        .py(logical_px(4.0))
+        .py(logical_px(5.0))
         .rounded(logical_px(tokens::RADIUS_S))
-        .hover(move |s| s.bg(to_rgba(theme.surface_bg_emphasis)))
+        .bg(row_style.bg)
+        .border_1()
+        .border_color(row_style.border)
+        .hover(move |s| row_style.hover(s))
         .flex()
         .items_center()
         .justify_between()
@@ -3989,10 +5671,7 @@ fn render_flat_current_row(
         .child(left_select)
         .child(right_actions);
 
-    if !wire_open && !links_open {
-        return row_el.into_any_element();
-    }
-
+    // 1 lane = 1 本のガラス管（消灯中も輪郭が残るので、区切り線は引かない）
     let mut wrapper = div()
         .w_full()
         .min_w_0()
@@ -4116,6 +5795,8 @@ fn render_paused_shelf(
 
         for (idx, repo) in paused_repos.iter().enumerate() {
             let repo_path = repo.path.clone();
+            let badge = shell.repo_badge(&repo.path);
+            let repo_display = badge.display_name(&repo.name);
             let focus_resume_path = repo_path.clone();
             let bg_resume_path = repo_path.clone();
             let del_path = repo_path.clone();
@@ -4130,7 +5811,7 @@ fn render_paused_shelf(
                 .role(Role::Button)
                 .aria_label(SharedString::from(format!(
                     "Resume and focus {}",
-                    repo.name
+                    repo_display.clone()
                 )))
                 .flex_1()
                 .min_w_0()
@@ -4151,6 +5832,18 @@ fn render_paused_shelf(
                         .diameter(6.0),
                     ),
                 )
+                .children(repo_icon_element(
+                    &badge,
+                    REPO_ICON_PAUSED_PX,
+                    to_rgba(theme.text_secondary),
+                    &RepoIconCtx::new(
+                        &theme,
+                        IconState::Paused,
+                        repo_sub_lane_count(&shell.ui.sidebar_state, &repo.path),
+                        false,
+                        IconRhythm::STILL,
+                    ),
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -4160,7 +5853,7 @@ fn render_paused_shelf(
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(to_rgba(theme.text_secondary))
                         .truncate()
-                        .child(SharedString::from(repo.name.clone())),
+                        .child(SharedString::from(repo_display.clone())),
                 );
 
             let paused_row = if confirming_delete {
@@ -4218,7 +5911,7 @@ fn render_paused_shelf(
             } else {
                 let bg_resume_btn = micro_ground_icon_btn(
                     format!("paused-resume-bg-{idx}-{}", repo.path),
-                    format!("Resume {} in background", repo.name),
+                    format!("Resume {} in background", repo_display.clone()),
                     CreoIconName::Play,
                     false,
                     &theme,
@@ -4240,7 +5933,7 @@ fn render_paused_shelf(
                     .child(
                         micro_ground_icon_btn(
                             format!("paused-del-{idx}-{}", repo.path),
-                            format!("Remove {}", repo.name),
+                            format!("Remove {}", repo_display.clone()),
                             CreoIconName::Trash,
                             false,
                             &theme,
@@ -4286,6 +5979,371 @@ fn render_paused_shelf(
     Some(shelf.into_any_element())
 }
 
+/// ② 主リストの見出し（L-Peek）。稼働中の Repo を並べる層の短い呼び名。
+pub(crate) const PROCS_HEADER_LABEL: &str = "PROCs";
+
+/// `PROCESSINGS` の Repo の塊どうしの縦の間隔。
+const PROCESSINGS_GAP_PX: f32 = 3.0;
+/// 視界外 reveal を測れないまま試し続けるコマ数の上限（起動中で行がまだ無い等）。
+const PROCESSINGS_REVEAL_MAX_ATTEMPTS: u8 = 8;
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// 席替え（FLIP グライド）が終わるまで、1 コマごとに描き直す。新しいループが始まったら古いループは止まる。
+fn schedule_flip_anim(shell: &VpShell, cx: &mut Context<VpShell>) {
+    let anim_gen = shell.lanes_panel.spatial.borrow_mut().begin_flip_anim();
+    cx.spawn(async move |this, cx| {
+        loop {
+            cx.background_executor().timer(FLIP_FRAME).await;
+            let keep_going = this
+                .update(cx, |shell, cx| {
+                    let running = {
+                        let spatial = shell.lanes_panel.spatial.borrow();
+                        if spatial.flip_anim_gen != anim_gen {
+                            return false;
+                        }
+                        spatial.has_running_flip(Instant::now())
+                    };
+                    cx.notify();
+                    running
+                })
+                .unwrap_or(false);
+            if !keep_going {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+/// 前のコマで描いた `PROCESSINGS` の塊の縦位置を測る（席替えの旧位置）。
+/// 測った位置には走っている途中のずれが含まれるので、それを引いた layout 上の位置にする。
+fn measure_processings_rows(
+    spatial: &LanesSpatialState,
+    now: Instant,
+) -> HashMap<String, MeasuredRow> {
+    spatial
+        .processings_last_order
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, key)| {
+            let b = spatial.processings_scroll.bounds_for_item(idx)?;
+            Some((
+                key.clone(),
+                MeasuredRow {
+                    top: b.top().as_f32() - spatial.flip_offset(key, now),
+                    height: b.size.height.as_f32(),
+                },
+            ))
+        })
+        .collect()
+}
+
+/// 予約した視界外 reveal を、前のコマの layout で測って当てる（action）。
+/// Selected カードの高さは切り替えたコマの layout にしか出ないので、切り替えた次のコマ以降に試す。
+/// すでに別の Repo へ切り替わっていれば古い予約は捨てる。測れなければ次のコマで試し直し、
+/// [`PROCESSINGS_REVEAL_MAX_ATTEMPTS`] で諦める。再描画が要れば `true`。
+fn apply_pending_processings_reveal(
+    spatial: &mut LanesSpatialState,
+    current_selected: Option<&str>,
+    now: Instant,
+) -> bool {
+    let Some(target) = spatial.processings_pending_reveal.clone() else {
+        return false;
+    };
+    if current_selected != Some(target.as_str()) {
+        spatial.processings_pending_reveal = None;
+        spatial.processings_reveal_attempts = 0;
+        return false;
+    }
+    // 前のコマで Selected として描いていなければ、まだ高さが測れない
+    let laid_out = spatial.processings_last_selected.as_deref() == Some(target.as_str());
+    let measured = laid_out
+        .then(|| {
+            spatial
+                .processings_last_order
+                .iter()
+                .position(|k| *k == target)
+        })
+        .flatten()
+        .and_then(|idx| spatial.processings_scroll.bounds_for_item(idx));
+    let Some(b) = measured else {
+        spatial.processings_reveal_attempts = spatial.processings_reveal_attempts.saturating_add(1);
+        if spatial.processings_reveal_attempts >= PROCESSINGS_REVEAL_MAX_ATTEMPTS {
+            spatial.processings_pending_reveal = None;
+            return false;
+        }
+        return true;
+    };
+    spatial.processings_pending_reveal = None;
+    let scroll = &spatial.processings_scroll;
+    let viewport = scroll.bounds();
+    // 測った位置には走っている途中の席替えのずれが含まれるので、layout 上の位置に戻す
+    let dy = spatial.flip_offset(&target, now);
+    let item = VSpan {
+        top: b.top().as_f32() - dy,
+        bottom: b.bottom().as_f32() - dy,
+    };
+    let offset = scroll.offset();
+    if let Some(y) = reveal_scroll_offset(
+        VSpan {
+            top: viewport.top().as_f32(),
+            bottom: viewport.bottom().as_f32(),
+        },
+        item,
+        offset.y.as_f32(),
+        scroll.max_offset().y.as_f32(),
+    ) {
+        scroll.set_offset(gpui::point(offset.x, gpui::px(y)));
+    }
+    false
+}
+
+/// 次のコマで描き直す（視界外 reveal を前のコマの layout で測るため）。
+fn schedule_next_frame(cx: &mut Context<VpShell>) {
+    cx.spawn(async move |this, cx| {
+        cx.background_executor().timer(FLIP_FRAME).await;
+        let _ = this.update(cx, |_shell, cx| cx.notify());
+    })
+    .detach();
+}
+
+struct ProcessingsShelfOpts<'a> {
+    groups: &'a [ProcessingRepoGroup],
+    offsets: &'a HashMap<String, f32>,
+    scroll: &'a ScrollHandle,
+    /// Selected カードとして定位置で開く Repo（`partition.focus()`）。
+    selected: Option<&'a FocusRepoView>,
+    focus_gen: u64,
+    tree_expanded: bool,
+    reduced_motion: bool,
+    pins: &'a PinSettings,
+    first_free_pin: Option<usize>,
+    metrics: EditorMetrics,
+    empty_text: &'static str,
+}
+
+/// ② `PROCESSINGS` 主リスト（常時展開）。`4×2` 直下の 1 行ヘッダ（右に you / working の集計）と、
+/// 選択中の Repo を定位置で Selected カードとして開き、非選択の Repo を root 行 1 本に畳んだ一覧。
+fn render_processings_shelf(
+    shell: &VpShell,
+    opts: ProcessingsShelfOpts<'_>,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let ProcessingsShelfOpts {
+        groups,
+        offsets,
+        scroll,
+        selected,
+        focus_gen,
+        tree_expanded,
+        reduced_motion,
+        pins,
+        first_free_pin,
+        metrics,
+        empty_text,
+    } = opts;
+    let theme = cx.creo_theme();
+    let count = groups.len();
+    // 集計は畳んだ sub-lane も含めて、全 lane で数える
+    let lanes = || {
+        groups
+            .iter()
+            .flat_map(|g| g.rows.iter())
+            .filter_map(|r| r.lane.as_ref())
+    };
+    let you_count = lanes()
+        .filter(|l| is_lane_needs_you(&shell.ui.sidebar_state, &shell.ui.wire_unread_counts, l))
+        .count();
+    let working_count = lanes().filter(|l| is_lane_working(l)).count();
+
+    let mut summary = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(logical_px(6.0));
+    if you_count > 0 {
+        summary = summary.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(logical_px(3.0))
+                .child(
+                    div()
+                        .w(logical_px(5.0))
+                        .h(logical_px(5.0))
+                        .rounded_full()
+                        .bg(to_rgba(theme.semantic_error)),
+                )
+                .child(
+                    div()
+                        .text_size(logical_px(10.0))
+                        .line_height(logical_px(12.0))
+                        .text_color(to_rgba(theme.semantic_warning))
+                        .child(SharedString::from(format!("{you_count} you"))),
+                ),
+        );
+    }
+    if working_count > 0 {
+        summary = summary.child(
+            div()
+                .text_size(logical_px(10.0))
+                .line_height(logical_px(12.0))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child(SharedString::from(format!("{working_count} working"))),
+        );
+    }
+
+    let header_bar = div()
+        .id("lanes-processings-header")
+        .w_full()
+        .h(logical_px(28.0))
+        .flex_shrink_0()
+        .px(logical_px(tokens::SPACING_S))
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    div()
+                        .text_size(logical_px(10.5))
+                        .line_height(logical_px(14.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .child(PROCS_HEADER_LABEL),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(logical_px(10.0))
+                        .line_height(logical_px(12.0))
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .child(SharedString::from(count.to_string())),
+                ),
+        )
+        .child(summary);
+
+    let shelf = div()
+        .id("lanes-processings-shelf")
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .border_t_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .flex_col()
+        .child(header_bar);
+
+    if groups.is_empty() {
+        // 一覧ごと消えると hover の離脱が来ないので、ここで解いておく
+        shell
+            .lanes_panel
+            .spatial
+            .borrow_mut()
+            .set_processings_hovered(false);
+        // 稼働 Repo 0 件: 主領域に空表示を出し、PAUSED は下端に留める
+        let empty = CreoScrollList::new("lanes-processings-empty")
+            .gap(CreoListGap::S)
+            .padding(SurfacePadding::S)
+            .aria_label("Processing repositories")
+            .empty_text(empty_text)
+            .children(Vec::<AnyElement>::new());
+        return shelf
+            .child(
+                div()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(empty),
+            )
+            .into_any_element();
+    }
+
+    let selected_path = selected.map(|f| f.repo.path.as_str());
+    let mut rows = div()
+        .id("lanes-processings-scroll")
+        .role(Role::List)
+        .aria_label("Processing repositories")
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .px(logical_px(tokens::SPACING_XS))
+        .pb(logical_px(tokens::SPACING_XS))
+        .flex()
+        .flex_col()
+        .gap(logical_px(PROCESSINGS_GAP_PX))
+        // ホバー中は並びを凍結し、外れたら最新の並びへ席替えする
+        .on_hover(cx.listener(|shell, hovered: &bool, _win, cx| {
+            shell
+                .lanes_panel
+                .spatial
+                .borrow_mut()
+                .set_processings_hovered(*hovered);
+            cx.notify();
+        }));
+    // scroll の子 1 つ = Repo 1 つ（`bounds_for_item(idx)` が塊の位置になる）
+    for group in groups {
+        let mut group_el = div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(logical_px(2.0));
+        if let Some(dy) = offsets.get(&group.repo.path).copied() {
+            group_el = group_el.top(logical_px(dy));
+        }
+        let view = processings_group_view(group, selected_path);
+        group_el = match (view, selected) {
+            (ProcessingGroupView::Selected, Some(focus)) => group_el.child(render_focus_repo_card(
+                shell,
+                focus,
+                FocusCardRenderOpts {
+                    focus_gen,
+                    tree_expanded,
+                    pins,
+                    first_free_pin,
+                    metrics,
+                    reduced_motion,
+                },
+                cx,
+            )),
+            (ProcessingGroupView::RootOnly(idx), _) => match group.rows.get(idx) {
+                Some(row) => group_el.child(render_flat_current_row(
+                    shell,
+                    0,
+                    row,
+                    pins,
+                    first_free_pin,
+                    metrics,
+                    cx,
+                )),
+                None => group_el,
+            },
+            // Selected なのに focus が無い組み合わせは起きない（selected_path は focus から作る）
+            (ProcessingGroupView::Selected, None) => group_el,
+        };
+        rows = rows.child(group_el);
+    }
+
+    shelf.child(rows).into_any_element()
+}
+
 pub(crate) fn render_lanes_panel(
     shell: &VpShell,
     metrics: EditorMetrics,
@@ -4296,46 +6354,23 @@ pub(crate) fn render_lanes_panel(
     let pins = restore_pin_settings(shell.runtime.midi_pins.borrow().value(), &theme);
     let first_free_pin = first_free_pin_slot(&pins);
     let total_repo_count = shell.ui.sidebar_state.processes.len();
+    let now = Instant::now();
 
-    let (
-        auto_select,
-        focus_scroll_requested,
-        focus_gen,
-        paused_drawer_open,
-        paused_drawer_gen,
-        paused_scroll,
-        focus_tree_expanded,
-        partition,
-    ) = {
+    let (auto_select, focus_gen, focus_tree_expanded, partition) = {
         let mut spatial = shell.lanes_panel.spatial.borrow_mut();
-        let auto_select = spatial.reconcile(&shell.ui.sidebar_state, Instant::now());
+        let auto_select = spatial.reconcile(&shell.ui.sidebar_state, now);
         let partition = partition_repos_and_lanes(&shell.ui.sidebar_state, &spatial);
         let focus_path = partition.focus().map(|f| f.repo.path.as_str());
         spatial.sync_focus_spotlight(focus_path);
-        spatial.sync_focus_entry_index(partition.focus_entry_index());
-        let focus_scroll_requested = spatial.take_focus_scroll_request();
         let focus_tree_expanded =
             focus_path.is_none_or(|path| !spatial.collapsed_focus_trees.contains(path));
         (
             auto_select,
-            focus_scroll_requested,
             spatial.focus_spotlight_gen,
-            spatial.paused_drawer_open,
-            spatial.paused_drawer_gen,
-            spatial.paused_scroll.clone(),
             focus_tree_expanded,
             partition,
         )
     };
-
-    if focus_scroll_requested && let Some(entry_idx) = partition.focus_entry_index() {
-        schedule_focus_scroll(
-            shell,
-            CURRENT_LIST_LEADING_ITEMS + entry_idx,
-            reduced_motion,
-            cx,
-        );
-    }
 
     if let Some((ready_repo, ready_addr)) = auto_select {
         cx.spawn(async move |this, cx| {
@@ -4346,70 +6381,82 @@ pub(crate) fn render_lanes_panel(
         .detach();
     }
 
-    // スクロールリストの item は「CURRENT 見出し 1 つ + 稼働 Repo 1 つにつき 1 つ」に揃える。
-    // これでアクティブ Repo の item 位置が `CURRENT_LIST_LEADING_ITEMS + entry_idx` に決まり、
-    // `lanes_scroll.bounds_for_item` でそのツリーカードの位置を正確に測れる。
-    let mut list_items: Vec<AnyElement> = Vec::new();
-    if !partition.current_entries.is_empty() {
-        list_items.push(
-            div()
-                .w_full()
-                .min_w_0()
-                .px(logical_px(6.0))
-                .pt(logical_px(2.0))
-                .text_size(logical_px(10.0))
-                .line_height(logical_px(13.0))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(to_rgba(theme.text_tertiary))
-                .truncate()
-                // truncate は overflow_hidden を含むので、縦リストの中で縮まないようにする
-                .flex_shrink_0()
-                .child("CURRENT")
-                .into_any_element(),
+    // ② PROCESSINGS の並び: ピン → needs_you → 熱対流。ホバー中は凍結、変わったら席替え
+    let latest_groups = order_processing_groups(
+        partition.processing.clone(),
+        &ProcessingOrderInputs {
+            state: &shell.ui.sidebar_state,
+            pins: &pins,
+            wire_unread_counts: &shell.ui.wire_unread_counts,
+            warmth: &shell.ui.persist.session.repo_warmth,
+            now_ms: now_epoch_ms(),
+        },
+    );
+    let latest_order: Vec<String> = latest_groups.iter().map(|g| g.repo.path.clone()).collect();
+    let selected_path = partition.focus().map(|f| f.repo.path.clone());
+    let (
+        display_order,
+        start_flip,
+        reveal_next_frame,
+        flip_offsets,
+        processings_scroll,
+        paused_drawer_open,
+        paused_drawer_gen,
+        paused_scroll,
+    ) = {
+        let mut spatial = shell.lanes_panel.spatial.borrow_mut();
+        // 視界外 reveal は前のコマの layout（並び・Selected の高さ）で測るので、記録を進める前に当てる
+        let reveal_next_frame =
+            apply_pending_processings_reveal(&mut spatial, selected_path.as_deref(), now);
+        let selected_changed =
+            spatial.observe_processings_selected_and_arm_reveal(selected_path.as_deref());
+        let reveal_next_frame = reveal_next_frame || spatial.processings_pending_reveal.is_some();
+        let order = spatial.resolve_processings_order(&latest_order);
+        // Selected が切り替わったコマは高さが入れ替わり、旧位置（古い高さ）からの席替えは跳ぶので滑らせない
+        let animate = !reduced_motion && !selected_changed;
+        let measured = if animate {
+            measure_processings_rows(&spatial, now)
+        } else {
+            HashMap::new()
+        };
+        let start_flip = spatial.observe_processings_order(
+            &order,
+            &measured,
+            PROCESSINGS_GAP_PX,
+            animate,
+            now,
+            metrics.rhythm_bpm,
         );
+        let offsets: HashMap<String, f32> = order
+            .iter()
+            .map(|k| (k.clone(), spatial.flip_offset(k, now)))
+            .filter(|(_, dy)| *dy != 0.0)
+            .collect();
+        (
+            order,
+            start_flip,
+            reveal_next_frame,
+            offsets,
+            spatial.processings_scroll.clone(),
+            spatial.paused_drawer_open,
+            spatial.paused_drawer_gen,
+            spatial.paused_scroll.clone(),
+        )
+    };
+    if start_flip {
+        schedule_flip_anim(shell, cx);
     }
-
-    let mut flat_row_idx = 0_usize;
-    for entry in &partition.current_entries {
-        match entry {
-            CurrentRepoEntry::FocusedTree(focus) => {
-                list_items.push(render_focus_repo_card(
-                    shell,
-                    focus,
-                    FocusCardRenderOpts {
-                        focus_gen,
-                        tree_expanded: focus_tree_expanded,
-                        pins: &pins,
-                        first_free_pin,
-                        metrics,
-                        reduced_motion,
-                    },
-                    cx,
-                ));
-            }
-            CurrentRepoEntry::FlatRows(rows) => {
-                let mut repo_rows = div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(logical_px(2.0));
-                for row in rows {
-                    repo_rows = repo_rows.child(render_flat_current_row(
-                        shell,
-                        flat_row_idx,
-                        row,
-                        &pins,
-                        first_free_pin,
-                        metrics,
-                        cx,
-                    ));
-                    flat_row_idx += 1;
-                }
-                list_items.push(repo_rows.into_any_element());
-            }
-        }
+    if reveal_next_frame {
+        schedule_next_frame(cx);
     }
+    let mut groups_by_path: HashMap<String, ProcessingRepoGroup> = latest_groups
+        .into_iter()
+        .map(|g| (g.repo.path.clone(), g))
+        .collect();
+    let processing_groups: Vec<ProcessingRepoGroup> = display_order
+        .iter()
+        .filter_map(|p| groups_by_path.remove(p))
+        .collect();
 
     let header = div()
         .w_full()
@@ -4450,6 +6497,7 @@ pub(crate) fn render_lanes_panel(
                 })),
         );
 
+    // ① 4×2 Current Lanes Status
     let pin_deck = render_pin_deck(shell, &pins, cx);
 
     let empty_text = if total_repo_count == 0 {
@@ -4458,23 +6506,26 @@ pub(crate) fn render_lanes_panel(
         "稼働中の Repo はありません（下の PAUSED からワンクリックで再開）"
     };
 
-    let scroll_list = CreoScrollList::new("lanes-scroll-list")
-        .gap(CreoListGap::S)
-        .padding(SurfacePadding::S)
-        .aria_label("Repositories and Lanes")
-        .track_scroll(&shell.lanes_scroll)
-        .empty_text(empty_text)
-        .children(list_items);
+    // ② PROCESSINGS（常時展開の主リスト。選択中の Repo は定位置で Selected カード）
+    let processings_shelf = render_processings_shelf(
+        shell,
+        ProcessingsShelfOpts {
+            groups: &processing_groups,
+            offsets: &flip_offsets,
+            scroll: &processings_scroll,
+            selected: partition.focus(),
+            focus_gen,
+            tree_expanded: focus_tree_expanded,
+            reduced_motion,
+            pins: &pins,
+            first_free_pin,
+            metrics,
+            empty_text,
+        },
+        cx,
+    );
 
-    let scroll_region = div()
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .flex()
-        .flex_col()
-        .child(scroll_list);
-
-    // ③ Bottom-docked PAUSED Shelf (0 件のときは非表示で高さ 0px)
+    // ③ PAUSED（0 件のときは非表示で高さ 0px）
     let paused_shelf = render_paused_shelf(
         shell,
         &partition.paused_repos,
@@ -4491,7 +6542,7 @@ pub(crate) fn render_lanes_panel(
         .flex_col()
         .child(header)
         .child(pin_deck)
-        .child(scroll_region)
+        .child(processings_shelf)
         .children(paused_shelf)
         .into_any_element()
 }
@@ -4958,6 +7009,203 @@ mod tests {
     use super::*;
     use crate::pane::RepoPaneState;
 
+    fn processing_group(path: &str, name: &str, lanes: &[&str]) -> ProcessingRepoGroup {
+        let repo = test_repo(path, name, Some("running"));
+        let rows = if lanes.is_empty() {
+            vec![FlatCurrentLaneRow {
+                repo: repo.clone(),
+                lane: None,
+                is_resuming: false,
+            }]
+        } else {
+            lanes
+                .iter()
+                .map(|l| FlatCurrentLaneRow {
+                    repo: repo.clone(),
+                    lane: Some(test_lane(name, l)),
+                    is_resuming: false,
+                })
+                .collect()
+        };
+        ProcessingRepoGroup { repo, rows }
+    }
+
+    #[test]
+    fn processings_group_view_expands_only_the_selected_repo_in_place() {
+        let alpha = processing_group("/repos/alpha", "alpha", &["lead", "feat-a"]);
+        // 選択中の Repo は Selected カード
+        assert_eq!(
+            processings_group_view(&alpha, Some("/repos/alpha")),
+            ProcessingGroupView::Selected
+        );
+        // 非選択は root 行 1 本だけ（sub-lane の個別行は出さない）
+        assert_eq!(
+            processings_group_view(&alpha, Some("/repos/beta")),
+            ProcessingGroupView::RootOnly(0)
+        );
+        assert_eq!(
+            processings_group_view(&alpha, None),
+            ProcessingGroupView::RootOnly(0)
+        );
+    }
+
+    #[test]
+    fn processings_group_view_picks_lead_even_when_a_pinned_sub_lane_sorts_first() {
+        // ピン順で sub-lane が先頭に来ても、非選択の 1 行は root（lead）
+        let beta = processing_group("/repos/beta", "beta", &["feat-x", "lead", "feat-y"]);
+        assert_eq!(
+            processings_group_view(&beta, None),
+            ProcessingGroupView::RootOnly(1)
+        );
+        // lane がまだ無い（起動中）なら仮置き行
+        let gamma = processing_group("/repos/gamma", "gamma", &[]);
+        assert_eq!(
+            processings_group_view(&gamma, None),
+            ProcessingGroupView::RootOnly(0)
+        );
+        // root が無い（sub-lane だけ）なら先頭行に倒す
+        let delta = processing_group("/repos/delta", "delta", &["feat-z"]);
+        assert_eq!(
+            processings_group_view(&delta, None),
+            ProcessingGroupView::RootOnly(0)
+        );
+    }
+
+    #[test]
+    fn non_selected_group_keeps_all_rows_for_needs_you_ordering() {
+        // 描画は root 1 行に絞っても、group.rows は全 lane を保持する（並びと集計の入力）
+        let mut state = SidebarState::default();
+        for name in ["alpha", "beta"] {
+            state
+                .processes
+                .push(test_repo(&format!("/repos/{name}"), name, Some("running")));
+        }
+        state
+            .lanes_by_repo
+            .insert("/repos/alpha".into(), vec![test_lane("alpha", "lead")]);
+        state.lanes_by_repo.insert(
+            "/repos/beta".into(),
+            vec![test_lane("beta", "lead"), test_lane("beta", "feat-b")],
+        );
+        state.active_lane_address = Some("alpha/lane/lead".into());
+        // 非選択 beta の sub-lane だけが needs_you
+        state.awaiting_input.insert("beta/lane/feat-b".into(), true);
+
+        let spatial = LanesSpatialState::new();
+        let part = partition_repos_and_lanes(&state, &spatial);
+        let beta = part
+            .processing
+            .iter()
+            .find(|g| g.repo.path == "/repos/beta")
+            .expect("beta group");
+        assert_eq!(beta.rows.len(), 2);
+        assert!(matches!(
+            processings_group_view(beta, part.focus().map(|f| f.repo.path.as_str())),
+            ProcessingGroupView::RootOnly(_)
+        ));
+
+        let pins = sample_pins(vec![]);
+        let unread = HashMap::new();
+        let warmth = std::collections::BTreeMap::new();
+        let ordered = order_processing_groups(
+            part.processing.clone(),
+            &ProcessingOrderInputs {
+                state: &state,
+                pins: &pins,
+                wire_unread_counts: &unread,
+                warmth: &warmth,
+                now_ms: 0,
+            },
+        );
+        // sub-lane の needs_you で beta が先頭へ
+        assert_eq!(ordered[0].repo.path, "/repos/beta");
+    }
+
+    #[test]
+    fn observe_processings_selected_reports_only_real_changes() {
+        let mut s = LanesSpatialState::new();
+        // 初回は「変わった」扱い（FLIP の旧位置は古い高さなので使わない）
+        assert!(s.observe_processings_selected(Some("/a")));
+        assert!(!s.observe_processings_selected(Some("/a")));
+        assert!(s.observe_processings_selected(Some("/b")));
+        assert!(s.observe_processings_selected(None));
+        assert!(!s.observe_processings_selected(None));
+    }
+
+    #[test]
+    fn selected_change_arms_reveal_only_for_a_new_repo() {
+        let mut s = LanesSpatialState::new();
+        // 最初の描画は「変わった」扱いだが reveal はしない（起動直後にスクロール位置を動かさない）
+        assert!(s.observe_processings_selected_and_arm_reveal(Some("/a")));
+        assert!(s.processings_pending_reveal.is_none());
+        // 別の Repo に移ったら reveal を予約する
+        assert!(s.observe_processings_selected_and_arm_reveal(Some("/b")));
+        assert_eq!(s.processings_pending_reveal.as_deref(), Some("/b"));
+        // 同じ Repo のままなら予約を増やさない
+        s.processings_pending_reveal = None;
+        assert!(!s.observe_processings_selected_and_arm_reveal(Some("/b")));
+        assert!(s.processings_pending_reveal.is_none());
+        // 選択が消えたら予約も消す
+        s.processings_pending_reveal = Some("/b".into());
+        assert!(s.observe_processings_selected_and_arm_reveal(None));
+        assert!(s.processings_pending_reveal.is_none());
+        // 一度 Selected を見た後なら、全停止（None）からの再開（Some）では reveal を予約する
+        assert!(s.observe_processings_selected_and_arm_reveal(Some("/c")));
+        assert_eq!(s.processings_pending_reveal.as_deref(), Some("/c"));
+    }
+
+    #[test]
+    fn startup_none_frames_before_initial_selected_do_not_arm_reveal() {
+        // VpShell 起動直後は daemon snapshot 到着前に None のコマが先に走る。
+        // 最初の実 Selected（None -> Some("/a")）ではスクロール位置を動かさない
+        let mut s = LanesSpatialState::new();
+        assert!(!s.observe_processings_selected_and_arm_reveal(None));
+        assert!(s.processings_pending_reveal.is_none());
+        assert!(s.observe_processings_selected_and_arm_reveal(Some("/a")));
+        assert!(s.processings_pending_reveal.is_none());
+        // その後に別の Repo へ切り替えたとき初めて reveal を予約する
+        assert!(s.observe_processings_selected_and_arm_reveal(Some("/b")));
+        assert_eq!(s.processings_pending_reveal.as_deref(), Some("/b"));
+    }
+
+    #[test]
+    fn pending_reveal_is_discarded_when_selection_already_moved_elsewhere() {
+        let mut s = LanesSpatialState::new();
+        let now = Instant::now();
+        assert!(s.observe_processings_selected_and_arm_reveal(Some("/a")));
+        assert!(s.observe_processings_selected_and_arm_reveal(Some("/b")));
+        assert_eq!(s.processings_pending_reveal.as_deref(), Some("/b"));
+        // 次のコマで /b の layout を測る前に /c へ切り替わった場合、/b の予約は即捨てる
+        assert!(!apply_pending_processings_reveal(&mut s, Some("/c"), now));
+        assert!(s.processings_pending_reveal.is_none());
+        assert_eq!(s.processings_reveal_attempts, 0);
+        // 同じコマで /c の予約が新しく立つ
+        assert!(s.observe_processings_selected_and_arm_reveal(Some("/c")));
+        assert_eq!(s.processings_pending_reveal.as_deref(), Some("/c"));
+    }
+
+    #[test]
+    fn pending_reveal_gives_up_after_max_unmeasured_attempts() {
+        let mut s = LanesSpatialState::new();
+        let now = Instant::now();
+        assert!(s.observe_processings_selected_and_arm_reveal(Some("/a")));
+        assert!(s.observe_processings_selected_and_arm_reveal(Some("/b")));
+        s.processings_last_order = vec!["/a".into(), "/b".into()];
+        // 未レイアウトの ScrollHandle は bounds_for_item が None。上限未満は再試行を続ける
+        for attempt in 1..PROCESSINGS_REVEAL_MAX_ATTEMPTS {
+            assert!(apply_pending_processings_reveal(&mut s, Some("/b"), now));
+            assert_eq!(s.processings_reveal_attempts, attempt);
+            assert_eq!(s.processings_pending_reveal.as_deref(), Some("/b"));
+        }
+        // PROCESSINGS_REVEAL_MAX_ATTEMPTS 回目で予約を消して諦める
+        assert!(!apply_pending_processings_reveal(&mut s, Some("/b"), now));
+        assert_eq!(
+            s.processings_reveal_attempts,
+            PROCESSINGS_REVEAL_MAX_ATTEMPTS
+        );
+        assert!(s.processings_pending_reveal.is_none());
+    }
+
     #[test]
     fn ordered_repos_follows_currents_order_and_appends_remaining() {
         let mut state = SidebarState::default();
@@ -5102,6 +7350,139 @@ mod tests {
         assert!(!is_sub_lane(&lane));
     }
 
+    fn status_test_lane(
+        state: &str,
+        pid: Option<u32>,
+        flow: Option<&str>,
+        phase: Option<&str>,
+    ) -> LaneInfo {
+        let mut v = serde_json::json!({
+            "address": {"repo": "vp", "name": "feat", "key": "vp/lane/feat"},
+            "state": state,
+        });
+        if let Some(pid) = pid {
+            v["pid"] = serde_json::json!(pid);
+        }
+        if let Some(flow) = flow {
+            v["flow_state"] = serde_json::json!(flow);
+        }
+        if let Some(phase) = phase {
+            v["sessions"] = serde_json::json!({"root": 1, "focused": 1, "sessions": [
+                {"key": 1, "agent": "claude", "mode": "gui", "progress": {"phase": phase, "error": false}}
+            ]});
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn lane_status_label_derives_word_for_lead_without_flow_state() {
+        // lead は flow_state が常に None — session の phase と稼働状態から語を出す
+        let working = status_test_lane("running", Some(1), None, Some("working"));
+        assert_eq!(lane_status_label(&working, false).text, "working");
+        let idle = status_test_lane("running", Some(1), None, Some("waiting"));
+        assert_eq!(lane_status_label(&idle, false).text, "idle");
+        let idle_no_session = status_test_lane("running", None, None, None);
+        assert_eq!(lane_status_label(&idle_no_session, false).text, "idle");
+        let stopped = status_test_lane("stopped", None, None, None);
+        assert_eq!(lane_status_label(&stopped, false).text, "stopped");
+        let phase_stopped = status_test_lane("running", Some(1), None, Some("stopped"));
+        assert_eq!(lane_status_label(&phase_stopped, false).text, "stopped");
+    }
+
+    #[test]
+    fn lane_status_label_maps_daemon_flow_states_and_tones() {
+        let cases = [
+            ("awaiting_user", "you", LaneStatusTone::Warning),
+            ("hitl_pending", "asking", LaneStatusTone::Warning),
+            ("stuck", "stuck", LaneStatusTone::Warning),
+            ("blocked", "blocked", LaneStatusTone::Warning),
+            ("completed", "ready", LaneStatusTone::Success),
+            ("ready", "ready", LaneStatusTone::Success),
+            ("complete", "ready", LaneStatusTone::Success),
+            ("working", "working", LaneStatusTone::Neutral),
+            ("in_progress", "working", LaneStatusTone::Neutral),
+            ("idle", "idle", LaneStatusTone::Neutral),
+        ];
+        for (flow, text, tone) in cases {
+            let lane = status_test_lane("running", Some(1), Some(flow), Some("waiting"));
+            let label = lane_status_label(&lane, false);
+            assert_eq!((label.text, label.tone), (text, tone), "flow={flow}");
+        }
+    }
+
+    #[test]
+    fn lane_status_label_prioritizes_attention_then_live_work_over_flow_ready() {
+        // 入力待ちは何よりも先
+        let lane = status_test_lane("running", Some(1), Some("completed"), Some("working"));
+        assert_eq!(lane_status_label(&lane, true).text, "you");
+        // 権限要求（requesting）も you
+        let req = status_test_lane("running", Some(1), None, Some("requesting"));
+        let label = lane_status_label(&req, false);
+        assert_eq!((label.text, label.tone), ("you", LaneStatusTone::Warning));
+        // ready を出した後でも、いま動いていれば今を出す
+        assert_eq!(lane_status_label(&lane, false).text, "working");
+        // 止まっている lane でも、出荷済み（ready）は stopped より優先して出す
+        let stale = status_test_lane("stopped", None, Some("completed"), None);
+        assert_eq!(lane_status_label(&stale, false).text, "ready");
+    }
+
+    #[test]
+    fn lane_title_label_is_plain_lane_name_for_origin_and_sub() {
+        // origin（lead）でも sub でも、左サイドバーの lane 名に「★ 」を前置しない
+        assert_eq!(lane_title_label("lead"), "lead");
+        assert_eq!(
+            lane_title_label("gpui-pill-and-sidebar-star"),
+            "gpui-pill-and-sidebar-star"
+        );
+        assert!(!lane_title_label("lead").starts_with('★'));
+    }
+
+    #[test]
+    fn build_lane_status_line_keeps_status_and_board_and_gates_now_in_compact_rows() {
+        let working = LaneStatusLabel {
+            text: "working",
+            tone: LaneStatusTone::Neutral,
+        };
+        let idle = LaneStatusLabel {
+            text: "idle",
+            tone: LaneStatusTone::Neutral,
+        };
+        // Focus 行: now はそのまま、Board 未読 0 は出さない
+        let line = build_lane_status_line(idle, Some("設計を読む".into()), 0, false);
+        assert_eq!(line.now.as_deref(), Some("設計を読む"));
+        assert_eq!(line.board_unread, None);
+        // Flat 行（compact）: idle の now は出さない（古い now で行を埋めない）
+        let line = build_lane_status_line(idle, Some("設計を読む".into()), 2, true);
+        assert_eq!(line.now, None);
+        assert_eq!(line.board_unread, Some(2));
+        assert_eq!(line.status, idle);
+        // Flat 行: working の時だけ now を出す
+        let line = build_lane_status_line(working, Some("test 中".into()), 0, true);
+        assert_eq!(line.now.as_deref(), Some("test 中"));
+        // 空白だけの now は無いものとして扱う
+        let line = build_lane_status_line(working, Some("  ".into()), 0, false);
+        assert_eq!(line.now, None);
+    }
+
+    #[test]
+    fn lane_target_is_root_uses_live_lane_then_address_tail() {
+        let root: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+        }))
+        .unwrap();
+        let sub: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "gpui-font", "key": "vp/lane/gpui-font"},
+        }))
+        .unwrap();
+        assert!(lane_target_is_root(Some(&root), "vp/lane/lead"));
+        assert!(!lane_target_is_root(Some(&sub), "vp/lane/gpui-font"));
+        // live lane が無いときはアドレス末尾の lane 名で決める（旧 root 名も root）
+        assert!(lane_target_is_root(None, "vp/lane/lead"));
+        assert!(lane_target_is_root(None, "vp/lane/main"));
+        assert!(!lane_target_is_root(None, "vp/lane/gpui-font"));
+        assert!(lane_target_is_root(None, "vp/lane/"));
+    }
+
     #[test]
     fn pin_display_parts_and_label_separate_lane_figure_and_repo_ground() {
         let mut state = SidebarState::default();
@@ -5130,69 +7511,75 @@ mod tests {
             .lanes_by_repo
             .insert("/repos/unnamed".into(), vec![unnamed_repo_root]);
 
-        // Root lane with matching process -> ("lead", Some("vantage-point"))
+        // Root lane with matching process -> 図 = Repo の表示名、地なし
         let root_target = PinLaneTarget {
             path: "/repos/vp".into(),
             address: "vp/lane/lead".into(),
         };
         assert_eq!(
-            pin_display_parts(&state, &root_target),
-            ("lead".into(), Some("vantage-point".into()))
+            pin_display_parts(&state, &HashMap::new(), &root_target),
+            ("Vantage Point".into(), None)
         );
         assert_eq!(
-            pin_display_label(&state, &root_target),
-            "lead (vantage-point)"
+            pin_display_label(&state, &HashMap::new(), &root_target),
+            "Vantage Point"
         );
 
-        // Root lane without matching process -> ("main", Some("fallback-repo"))
+        // 旧名の root lane（main）も root 扱い -> 図 = lane.address.repo の表示名
         let unnamed_target = PinLaneTarget {
             path: "/repos/unnamed".into(),
             address: "fallback-repo/lane/main".into(),
         };
         assert_eq!(
-            pin_display_parts(&state, &unnamed_target),
-            ("main".into(), Some("fallback-repo".into()))
+            pin_display_parts(&state, &HashMap::new(), &unnamed_target),
+            ("Fallback Repo".into(), None)
         );
         assert_eq!(
-            pin_display_label(&state, &unnamed_target),
-            "main (fallback-repo)"
+            pin_display_label(&state, &HashMap::new(), &unnamed_target),
+            "Fallback Repo"
         );
 
-        // Sub-lane -> ("gpui-font", Some("vantage-point"))
+        // Sub-lane -> ("gpui-font", Some("Vantage Point"))
         let sub_target = PinLaneTarget {
             path: "/repos/vp".into(),
             address: "vp/lane/gpui-font".into(),
         };
         assert_eq!(
-            pin_display_parts(&state, &sub_target),
-            ("gpui-font".into(), Some("vantage-point".into()))
+            pin_display_parts(&state, &HashMap::new(), &sub_target),
+            ("gpui-font".into(), Some("Vantage Point".into()))
         );
         assert_eq!(
-            pin_display_label(&state, &sub_target),
-            "gpui-font (vantage-point)"
+            pin_display_label(&state, &HashMap::new(), &sub_target),
+            "gpui-font (Vantage Point)"
         );
 
-        // Offline sub-lane -> ("old-sub", Some("gone"))
+        // Offline sub-lane -> ("old-sub", Some("Gone"))
         let offline_sub = PinLaneTarget {
             path: "/repos/gone".into(),
             address: "gone/lane/old-sub".into(),
         };
         assert_eq!(
-            pin_display_parts(&state, &offline_sub),
-            ("old-sub".into(), Some("gone".into()))
+            pin_display_parts(&state, &HashMap::new(), &offline_sub),
+            ("old-sub".into(), Some("Gone".into()))
         );
-        assert_eq!(pin_display_label(&state, &offline_sub), "old-sub (gone)");
+        assert_eq!(
+            pin_display_label(&state, &HashMap::new(), &offline_sub),
+            "old-sub (Gone)"
+        );
 
-        // Offline root lane -> ("lead", Some("gone"))
+        // Offline root lane -> ("Gone", None)
         let offline_root = PinLaneTarget {
             path: "/repos/gone".into(),
             address: "gone/lane/lead".into(),
         };
         assert_eq!(
-            pin_display_parts(&state, &offline_root),
-            ("lead".into(), Some("gone".into()))
+            pin_display_parts(&state, &HashMap::new(), &offline_root),
+            ("Gone".into(), None)
         );
-        assert_eq!(pin_display_label(&state, &offline_root), "lead (gone)");
+        assert_eq!(
+            pin_display_label(&state, &HashMap::new(), &offline_root),
+            "Gone"
+        );
 
         // Malformed single-segment address -> no duplicate repo ground
         let malformed = PinLaneTarget {
@@ -5200,10 +7587,13 @@ mod tests {
             address: "orphan".into(),
         };
         assert_eq!(
-            pin_display_parts(&state, &malformed),
+            pin_display_parts(&state, &HashMap::new(), &malformed),
             ("orphan".into(), None)
         );
-        assert_eq!(pin_display_label(&state, &malformed), "orphan");
+        assert_eq!(
+            pin_display_label(&state, &HashMap::new(), &malformed),
+            "orphan"
+        );
 
         // Empty address -> fallback to ROOT_LANE_NAME ("lead")
         let empty = PinLaneTarget {
@@ -5211,7 +7601,7 @@ mod tests {
             address: "".into(),
         };
         assert_eq!(
-            pin_display_parts(&state, &empty),
+            pin_display_parts(&state, &HashMap::new(), &empty),
             (vp_paths::ROOT_LANE_NAME.into(), None)
         );
     }
@@ -5392,6 +7782,99 @@ mod tests {
         }
     }
 
+    // mem_1ChzXjcPgYUX3Cb8Dmqi2v: CURRENT 上縁は needs_you で引力、稼働で Settle、静かなら 0 RAF
+    #[test]
+    fn current_top_activity_prefers_needs_you_then_busy_then_calm() {
+        let state = SidebarState::default();
+        let chat_models = HashMap::new();
+        let mut unread = HashMap::new();
+        let lead = test_lane("/repos/vp", "lead");
+        let sub = test_lane("/repos/vp", "sub");
+        let focus = FocusRepoView {
+            repo: test_repo("/repos/vp", "vp", Some("running")),
+            root_lane: Some(lead.clone()),
+            sub_lanes: vec![sub.clone()],
+            is_resuming: false,
+        };
+        assert_eq!(
+            current_top_activity(&focus, &state, &unread, &chat_models),
+            AmbientFlowActivity::Calm
+        );
+
+        let mut working_sub = sub.clone();
+        working_sub.flow_state = Some("working".into());
+        let busy = FocusRepoView {
+            sub_lanes: vec![working_sub],
+            ..focus.clone()
+        };
+        assert_eq!(
+            current_top_activity(&busy, &state, &unread, &chat_models),
+            AmbientFlowActivity::Active
+        );
+
+        // sub-lane に未読 wire があれば、稼働中でも needs_you が勝つ
+        unread.insert(sub.address.key(), 1);
+        assert_eq!(
+            current_top_activity(&busy, &state, &unread, &chat_models),
+            AmbientFlowActivity::NeedsYou
+        );
+        assert_eq!(
+            current_top_activity(&focus, &state, &unread, &chat_models),
+            AmbientFlowActivity::NeedsYou
+        );
+    }
+
+    #[test]
+    fn lane_key_needs_you_matches_lane_info_rules_and_falls_back_to_key_lookups() {
+        let mut state = SidebarState::default();
+        let mut unread = HashMap::new();
+        let mut blocked = test_lane("/repos/vp", "blocked");
+        blocked.flow_state = Some("blocked".into());
+        let quiet = test_lane("/repos/vp", "quiet");
+        state
+            .lanes_by_repo
+            .insert("/repos/vp".into(), vec![blocked.clone(), quiet.clone()]);
+        // lane 一覧に居れば flow_state（blocked / awaiting_user）も見る
+        assert!(is_lane_key_needs_you(
+            &state,
+            &unread,
+            &blocked.address.key()
+        ));
+        assert!(!is_lane_key_needs_you(
+            &state,
+            &unread,
+            &quiet.address.key()
+        ));
+        unread.insert(quiet.address.key(), 2);
+        assert!(is_lane_key_needs_you(&state, &unread, &quiet.address.key()));
+        // 一覧に居ない lane は key で引ける応答待ち・未読だけで判定する
+        let ghost = "/repos/other/lane/ghost";
+        assert!(!is_lane_key_needs_you(&state, &unread, ghost));
+        state.awaiting_input.insert(ghost.into(), true);
+        assert!(is_lane_key_needs_you(&state, &unread, ghost));
+    }
+
+    #[test]
+    fn branch_delays_are_clean_beat_fractions_that_lag_parent_to_child() {
+        assert_eq!(ROW_BRANCH_DELAY_BEATS, 0.25);
+        assert_eq!(CHILD_STUB_DELAY_BEATS, 0.5);
+        assert_eq!(subagent_branch_delay_beats(0), 0.125);
+        assert_eq!(subagent_branch_delay_beats(1), 0.25);
+        assert_eq!(subagent_branch_delay_beats(3), 0.5);
+    }
+
+    #[test]
+    fn subagent_stub_follows_the_lane_needs_you_and_stays_working() {
+        use super::super::lanes_tree::branch_activity;
+        let quiet = subagent_stub_flags(false);
+        let pulled = subagent_stub_flags(true);
+        assert!(quiet.is_working && pulled.is_working);
+        assert!(!quiet.is_active && !pulled.is_active);
+        let activity = |f: BranchFlags| branch_activity(f.is_active, f.is_working, f.is_needs_you);
+        assert_eq!(activity(quiet), AmbientFlowActivity::Active);
+        assert_eq!(activity(pulled), AmbientFlowActivity::NeedsYou);
+    }
+
     #[test]
     fn partition_repos_and_lanes_splits_focus_tree_flat_current_and_paused() {
         let mut state = SidebarState::default();
@@ -5443,50 +7926,29 @@ mod tests {
             .collect();
         assert_eq!(sub_names, vec!["sub-1", "sub-2"]);
 
-        // ② Other current repos flattened into 1D rows (alpha lead, alpha feat-a, gamma starting placeholder)
-        assert_eq!(part.flat_rows().len(), 3);
-        assert_eq!(part.flat_rows()[0].repo.name, "alpha");
+        // ② PROCESSINGS: 選択中の beta も含めて全稼働 Repo を ordered_repos の順で（Q3 = B）
+        let group_paths: Vec<&str> = part
+            .processing
+            .iter()
+            .map(|g| g.repo.path.as_str())
+            .collect();
         assert_eq!(
-            part.flat_rows()[0]
-                .lane
-                .as_ref()
-                .map(|l| l.address.name.as_str()),
-            Some("lead")
+            group_paths,
+            vec!["/repos/alpha", "/repos/beta", "/repos/gamma"]
         );
-        assert_eq!(part.flat_rows()[1].repo.name, "alpha");
-        assert_eq!(
-            part.flat_rows()[1]
-                .lane
-                .as_ref()
-                .map(|l| l.address.name.as_str()),
-            Some("feat-a")
-        );
-        assert_eq!(part.flat_rows()[2].repo.name, "gamma");
-        assert!(part.flat_rows()[2].lane.is_none());
+        let alpha_lanes: Vec<&str> = part.processing[0]
+            .rows
+            .iter()
+            .filter_map(|r| r.lane.as_ref().map(|l| l.address.name.as_str()))
+            .collect();
+        assert_eq!(alpha_lanes, vec!["lead", "feat-a"]);
+        // gamma は lane がまだ無いので仮置き行 1 本
+        assert_eq!(part.processing[2].rows.len(), 1);
+        assert!(part.processing[2].rows[0].lane.is_none());
 
         // ③ Paused repos separated cleanly
         let paused_names: Vec<&str> = part.paused_repos.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(paused_names, vec!["dormant", "idle-none"]);
-
-        // インプレース: CURRENT の並び（alpha, beta, gamma）は不変で、beta はその位置でツリーになる
-        let entry_repos: Vec<&str> = part.current_entries.iter().map(|e| e.repo_path()).collect();
-        assert_eq!(
-            entry_repos,
-            vec!["/repos/alpha", "/repos/beta", "/repos/gamma"]
-        );
-        assert!(matches!(
-            part.current_entries[0],
-            CurrentRepoEntry::FlatRows(_)
-        ));
-        assert!(matches!(
-            part.current_entries[1],
-            CurrentRepoEntry::FocusedTree(_)
-        ));
-        assert!(matches!(
-            part.current_entries[2],
-            CurrentRepoEntry::FlatRows(_)
-        ));
-        assert_eq!(part.focus_entry_index(), Some(1));
     }
 
     #[test]
@@ -5502,34 +7964,32 @@ mod tests {
         }
         let spatial = LanesSpatialState::new();
         let order = |part: &LanesPartition| -> Vec<String> {
-            part.current_entries
+            part.processing
                 .iter()
-                .map(|e| e.repo_path().to_string())
+                .map(|g| g.repo.path.clone())
                 .collect()
         };
 
-        // active なし → 先頭の稼働 Repo がツリー（index 0）
+        // active なし → 先頭の稼働 Repo が CURRENT
         let first = partition_repos_and_lanes(&state, &spatial);
-        assert_eq!(first.focus_entry_index(), Some(0));
+        assert_eq!(
+            first.focus().map(|f| f.repo.path.as_str()),
+            Some("/repos/a")
+        );
 
-        // 末尾の c を選んでも、c は先頭へワープせず index 2 のままツリーになる
+        // 末尾の c を選ぶと CURRENT は c。PROCESSINGS の元の並びは変わらない
         state.active_lane_address = Some("c/lane/lead".into());
         let last = partition_repos_and_lanes(&state, &spatial);
         assert_eq!(order(&last), vec!["/repos/a", "/repos/b", "/repos/c"]);
-        assert_eq!(last.focus_entry_index(), Some(2));
         assert_eq!(last.focus().map(|f| f.repo.path.as_str()), Some("/repos/c"));
-        assert_eq!(
-            last.current_entries
-                .iter()
-                .filter(|e| matches!(e, CurrentRepoEntry::FocusedTree(_)))
-                .count(),
-            1
-        );
 
         // devices 表示中は active lane を見ず、先頭にフォールバック
         state.devices_active = true;
         let devices = partition_repos_and_lanes(&state, &spatial);
-        assert_eq!(devices.focus_entry_index(), Some(0));
+        assert_eq!(
+            devices.focus().map(|f| f.repo.path.as_str()),
+            Some("/repos/a")
+        );
     }
 
     #[test]
@@ -5551,76 +8011,360 @@ mod tests {
     }
 
     #[test]
-    fn flat_row_labels_lead_with_repo_name_for_root_and_lane_name_for_sub() {
-        // root（lead）行: 一次認知はプロジェクト名。lead は地トーンで横に添えるだけ
-        let root = flat_row_labels("creo-memories", &test_lane("creo-memories", "lead"));
-        assert_eq!(root.primary, "creo-memories");
+    fn flat_row_labels_lead_with_display_repo_name_for_root_and_lane_name_for_sub() {
+        // root（lead）行: 一次認知は Repo の表示名。lead は地トーンで横に添えるだけ
+        let root = flat_row_labels(
+            display_repo_name("creo-memories"),
+            &test_lane("creo-memories", "lead"),
+            None,
+        );
+        assert_eq!(root.primary, "Creo Memories");
         assert_eq!(root.secondary, "lead");
 
-        // sub-lane 行: 主役は sub-lane 名、地にプロジェクト名
+        // sub-lane 行: 主役は sub-lane 名、地に Repo の表示名
         let sub = test_lane("ladyland", "starter-set-transport");
         assert!(is_sub_lane(&sub));
-        let labels = flat_row_labels("ladyland", &sub);
+        let labels = flat_row_labels(display_repo_name("ladyland"), &sub, None);
         assert_eq!(labels.primary, "starter-set-transport");
-        assert_eq!(labels.secondary, "ladyland");
+        assert_eq!(labels.secondary, "Ladyland");
     }
 
     #[test]
-    fn focus_scroll_request_fires_on_first_focus_and_when_focus_entry_is_pushed_down() {
-        let mut spatial = LanesSpatialState::new();
-        // ① 初回にアクティブ Repo が確定したとき
-        spatial.sync_focus_spotlight(Some("/repos/vp"));
-        spatial.sync_focus_entry_index(Some(0));
-        assert!(spatial.take_focus_scroll_request());
-        assert_eq!(spatial.focus_spotlight_gen, 0);
-
-        // 同じ位置のまま（ユーザーが手で動かしているだけ）なら邪魔しない
-        spatial.sync_focus_spotlight(Some("/repos/vp"));
-        spatial.sync_focus_entry_index(Some(0));
-        assert!(!spatial.take_focus_scroll_request());
-
-        // ③ 同じ Repo のまま、上側に Repo が届いて 0 → 5 に押し下げられたとき
-        spatial.sync_focus_spotlight(Some("/repos/vp"));
-        spatial.sync_focus_entry_index(Some(5));
-        assert!(spatial.take_focus_scroll_request());
-        // 展開アニメーションは再発火させない
-        assert_eq!(spatial.focus_spotlight_gen, 0);
-
-        // ② Repo が変わったとき（gen も進む）
-        spatial.sync_focus_spotlight(Some("/repos/other"));
-        spatial.sync_focus_entry_index(Some(5));
-        assert!(spatial.take_focus_scroll_request());
-        assert_eq!(spatial.focus_spotlight_gen, 1);
-
-        // アクティブ Repo が無くなったら位置も忘れ、次に現れたらまた追従する
-        spatial.sync_focus_entry_index(None);
-        assert!(!spatial.take_focus_scroll_request());
-        spatial.sync_focus_entry_index(Some(2));
-        assert!(spatial.take_focus_scroll_request());
+    fn flat_row_labels_put_custom_session_title_in_the_lane_slot() {
+        // root: Repo は主役のまま、地の lead 枠が session 名になる
+        let root = flat_row_labels(
+            display_repo_name("creo-memories"),
+            &test_lane("creo-memories", "lead"),
+            Some("設計"),
+        );
+        assert_eq!(root.primary, "Creo Memories");
+        assert_eq!(root.secondary, "設計");
+        // sub: session 名が主役、地に Repo
+        let sub = test_lane("ladyland", "starter-set-transport");
+        let labels = flat_row_labels(display_repo_name("ladyland"), &sub, Some("輸送の直し"));
+        assert_eq!(labels.primary, "輸送の直し");
+        assert_eq!(labels.secondary, "Ladyland");
     }
 
     #[test]
-    fn focus_scroll_request_follows_spotlight_changes_and_anim_gen_cancels_old_tasks() {
+    fn pin_display_parts_show_custom_session_title() {
+        let mut state = SidebarState::default();
+        state
+            .processes
+            .push(RepoPaneState::new("/repos/vp", "vantage-point"));
+        let lane = |name: &str, title: Option<&str>| -> LaneInfo {
+            serde_json::from_value(serde_json::json!({
+                "address": {"repo": "vp", "name": name, "key": format!("vp/lane/{name}")},
+                "state": "running",
+                "sessions": {"root": 1, "focused": 1, "sessions": [
+                    {"key": 1, "agent": "claude", "mode": "tui", "title": title}
+                ]}
+            }))
+            .unwrap()
+        };
+        state.lanes_by_repo.insert(
+            "/repos/vp".into(),
+            vec![
+                lane("lead", Some("lead の名前")),
+                lane("gpui-font", Some("フォント")),
+                lane("plain", None),
+            ],
+        );
+        let target = |addr: &str| PinLaneTarget {
+            path: "/repos/vp".into(),
+            address: addr.into(),
+        };
+        let none = HashMap::new();
+        assert_eq!(
+            pin_display_parts(&state, &none, &target("vp/lane/lead")),
+            ("Vantage Point".into(), Some("lead の名前".into()))
+        );
+        assert_eq!(
+            pin_display_parts(&state, &none, &target("vp/lane/gpui-font")),
+            ("フォント".into(), Some("Vantage Point".into()))
+        );
+        assert_eq!(
+            pin_display_parts(&state, &none, &target("vp/lane/plain")),
+            ("plain".into(), Some("Vantage Point".into()))
+        );
+    }
+
+    #[test]
+    fn paused_drawer_toggles_independently_of_processings() {
+        // PROCESSINGS は常時展開の主リスト。PAUSED を開閉してもホバー・凍結を壊さない
         let mut spatial = LanesSpatialState::new();
-        // 初回の観測ではスクロールしない
-        spatial.sync_focus_spotlight(Some("/repos/a"));
-        assert!(!spatial.take_focus_scroll_request());
+        assert!(!spatial.paused_drawer_open);
+        spatial.set_processings_hovered(true);
+        let _ = spatial.resolve_processings_order(&["/a".to_string()]);
+        assert!(spatial.processings_frozen.is_some());
 
-        // Repo が変わったら 1 回だけ要求が立つ
-        spatial.sync_focus_spotlight(Some("/repos/b"));
-        assert!(spatial.take_focus_scroll_request());
-        assert!(!spatial.take_focus_scroll_request());
+        spatial.toggle_paused_drawer();
+        assert!(spatial.paused_drawer_open);
+        assert_eq!(spatial.paused_drawer_gen, 1);
+        assert!(spatial.processings_hovered);
+        assert!(spatial.processings_frozen.is_some());
 
-        // PAUSED から再開（mark_resuming 経由で spotlight が変わる）も要求を立てる
-        spatial.mark_resuming("/repos/c", true, Instant::now());
-        assert!(spatial.take_focus_scroll_request());
+        spatial.toggle_paused_drawer();
+        assert!(!spatial.paused_drawer_open);
+    }
 
-        // 新しいアニメーションを始めると古い世代は無効になる
-        let g1 = spatial.begin_scroll_anim();
-        assert!(spatial.is_scroll_anim_current(g1));
-        let g2 = spatial.begin_scroll_anim();
-        assert!(!spatial.is_scroll_anim_current(g1));
-        assert!(spatial.is_scroll_anim_current(g2));
+    #[test]
+    fn processings_order_freezes_while_hovered_and_releases_on_leave_or_pin_action() {
+        let mut spatial = LanesSpatialState::new();
+        let ab = vec!["/a".to_string(), "/b".into()];
+        let ba = vec!["/b".to_string(), "/a".into()];
+
+        // ホバーしていないときは最新の並び（常時展開なので開閉は無い）
+        assert_eq!(spatial.resolve_processings_order(&ab), ab);
+        assert_eq!(spatial.resolve_processings_order(&ba), ba);
+
+        // ホバー中は最初に見た並びのまま（新しい Repo は末尾へ）
+        spatial.set_processings_hovered(true);
+        assert_eq!(spatial.resolve_processings_order(&ab), ab);
+        assert_eq!(spatial.resolve_processings_order(&ba), ab);
+        let with_c = vec!["/c".to_string(), "/b".into(), "/a".into()];
+        assert_eq!(
+            spatial.resolve_processings_order(&with_c),
+            vec!["/a", "/b", "/c"]
+        );
+
+        // ピン / ⏸ 操作をしたら、ホバー中でも最新へ
+        spatial.refresh_processings_order();
+        assert_eq!(spatial.resolve_processings_order(&with_c), with_c);
+
+        // カーソルが外れたら最新へ
+        assert_eq!(
+            spatial.resolve_processings_order(&ab),
+            with_c
+                .iter()
+                .filter(|p| ab.contains(p))
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+        spatial.set_processings_hovered(false);
+        assert_eq!(spatial.resolve_processings_order(&ab), ab);
+    }
+
+    #[test]
+    fn observe_processings_order_starts_flip_only_when_open_animated_and_reordered() {
+        let t0 = Instant::now();
+        let mut spatial = LanesSpatialState::new();
+        let ab = vec!["/a".to_string(), "/b".into()];
+        let ba = vec!["/b".to_string(), "/a".into()];
+        let measured: HashMap<String, MeasuredRow> = [
+            (
+                "/a".to_string(),
+                MeasuredRow {
+                    top: 0.0,
+                    height: 20.0,
+                },
+            ),
+            (
+                "/b".to_string(),
+                MeasuredRow {
+                    top: 23.0,
+                    height: 20.0,
+                },
+            ),
+        ]
+        .into_iter()
+        .collect();
+
+        // 初回は記録だけ
+        assert!(!spatial.observe_processings_order(&ab, &measured, 3.0, true, t0, 82.7));
+        assert_eq!(spatial.processings_last_order, ab);
+        // 並びが同じなら何もしない
+        assert!(!spatial.observe_processings_order(&ab, &measured, 3.0, true, t0, 82.7));
+
+        // 入れ替わったら席替えが始まる
+        assert!(spatial.observe_processings_order(&ba, &measured, 3.0, true, t0, 82.7));
+        assert!((spatial.flip_offset("/b", t0) - 23.0).abs() < 1e-3);
+        assert!((spatial.flip_offset("/a", t0) + 23.0).abs() < 1e-3);
+        assert!(spatial.has_running_flip(t0));
+        // 半拍後には終わる
+        let later = t0 + super::super::lanes_layers::FLIP_GLIDE_DURATION;
+        assert!(!spatial.has_running_flip(later));
+        assert_eq!(spatial.flip_offset("/a", later), 0.0);
+
+        // reduced motion（animate = false）では即座に入れ替える
+        assert!(!spatial.observe_processings_order(&ab, &measured, 3.0, false, t0, 82.7));
+        assert!(spatial.flip_tracks.is_empty());
+        assert_eq!(spatial.processings_last_order, ab);
+
+        // 席替えループの世代
+        let g1 = spatial.begin_flip_anim();
+        let g2 = spatial.begin_flip_anim();
+        assert_ne!(g1, g2);
+        assert_eq!(spatial.flip_anim_gen, g2);
+    }
+
+    #[test]
+    fn flip_glides_correctly_around_a_tall_selected_card() {
+        // Selected カード（高さ 240）と畳んだ行（高さ 24）が混ざった並びの席替え
+        let t0 = Instant::now();
+        let mut spatial = LanesSpatialState::new();
+        let row = |top: f32, height: f32| MeasuredRow { top, height };
+        let measured: HashMap<String, MeasuredRow> = [
+            ("/a".to_string(), row(0.0, 24.0)),
+            ("/sel".to_string(), row(27.0, 240.0)),
+            ("/c".to_string(), row(270.0, 24.0)),
+        ]
+        .into_iter()
+        .collect();
+        let before = vec!["/a".to_string(), "/sel".into(), "/c".into()];
+        let after = vec!["/c".to_string(), "/a".into(), "/sel".into()];
+        assert!(!spatial.observe_processings_order(&before, &measured, 3.0, true, t0, 82.7));
+        assert!(spatial.observe_processings_order(&after, &measured, 3.0, true, t0, 82.7));
+        // /c は 270 → 0、/a は 0 → 27、/sel は 27 → 54（大きな高さのぶんずれる量が違う）
+        assert!((spatial.flip_offset("/c", t0) - 270.0).abs() < 1e-3);
+        assert!((spatial.flip_offset("/a", t0) + 27.0).abs() < 1e-3);
+        assert!((spatial.flip_offset("/sel", t0) + 27.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn selected_switch_frame_snaps_instead_of_gliding_from_stale_heights() {
+        // Selected が切り替わるコマは animate = false で渡す（render_lanes_panel）。
+        // 走っていた席替えも消え、古い高さからのずれが残らない
+        let t0 = Instant::now();
+        let mut spatial = LanesSpatialState::new();
+        let row = |top: f32, height: f32| MeasuredRow { top, height };
+        let measured: HashMap<String, MeasuredRow> = [
+            ("/a".to_string(), row(0.0, 240.0)),
+            ("/b".to_string(), row(243.0, 24.0)),
+        ]
+        .into_iter()
+        .collect();
+        let ab = vec!["/a".to_string(), "/b".into()];
+        let ba = vec!["/b".to_string(), "/a".into()];
+        assert!(spatial.observe_processings_selected(Some("/a")));
+        assert!(!spatial.observe_processings_order(&ab, &measured, 3.0, true, t0, 82.7));
+        assert!(spatial.observe_processings_order(&ba, &measured, 3.0, true, t0, 82.7));
+        assert!(spatial.has_running_flip(t0));
+
+        // 選択が /b に移り、同じコマで並びも戻る
+        let changed = spatial.observe_processings_selected(Some("/b"));
+        assert!(changed);
+        assert!(!spatial.observe_processings_order(&ab, &measured, 3.0, !changed, t0, 82.7));
+        assert!(!spatial.has_running_flip(t0));
+        assert_eq!(spatial.flip_offset("/a", t0), 0.0);
+        assert_eq!(spatial.flip_offset("/b", t0), 0.0);
+        assert_eq!(spatial.processings_last_order, ab);
+    }
+
+    #[test]
+    fn tree_toggle_height_change_without_reorder_starts_no_flip() {
+        // ツリーの開閉で Selected カードの高さだけが変わっても、並びが同じなら席替えしない
+        let t0 = Instant::now();
+        let mut spatial = LanesSpatialState::new();
+        let row = |top: f32, height: f32| MeasuredRow { top, height };
+        let expanded: HashMap<String, MeasuredRow> = [
+            ("/sel".to_string(), row(0.0, 240.0)),
+            ("/b".to_string(), row(243.0, 24.0)),
+        ]
+        .into_iter()
+        .collect();
+        let collapsed: HashMap<String, MeasuredRow> = [
+            ("/sel".to_string(), row(0.0, 60.0)),
+            ("/b".to_string(), row(63.0, 24.0)),
+        ]
+        .into_iter()
+        .collect();
+        let order = vec!["/sel".to_string(), "/b".into()];
+        assert!(!spatial.observe_processings_order(&order, &expanded, 3.0, true, t0, 82.7));
+        assert!(!spatial.observe_processings_order(&order, &collapsed, 3.0, true, t0, 82.7));
+        assert!(spatial.flip_tracks.is_empty());
+        assert_eq!(spatial.flip_offset("/b", t0), 0.0);
+    }
+
+    fn sample_pins(slots: Vec<Option<(&str, &str)>>) -> PinSettings {
+        let mut padded: Vec<Option<PinLaneTarget>> = slots
+            .into_iter()
+            .map(|s| {
+                s.map(|(path, address)| PinLaneTarget {
+                    path: path.into(),
+                    address: address.into(),
+                })
+            })
+            .collect();
+        padded.resize(PIN_SLOT_COUNT, None);
+        PinSettings {
+            slots: padded,
+            colors: vec!["#3b82f6".into(); PIN_SLOT_COUNT],
+            dim_gain: 1.0,
+        }
+    }
+
+    #[test]
+    fn order_processing_groups_puts_pins_first_then_needs_you_then_warmth_and_sorts_lanes() {
+        let mut state = SidebarState::default();
+        for name in ["cold", "hot", "asking", "pinned"] {
+            state
+                .processes
+                .push(test_repo(&format!("/r/{name}"), name, Some("running")));
+        }
+        state
+            .lanes_by_repo
+            .insert("/r/cold".into(), vec![test_lane("cold", "lead")]);
+        state
+            .lanes_by_repo
+            .insert("/r/hot".into(), vec![test_lane("hot", "lead")]);
+        state
+            .lanes_by_repo
+            .insert("/r/asking".into(), vec![test_lane("asking", "lead")]);
+        state.lanes_by_repo.insert(
+            "/r/pinned".into(),
+            vec![
+                test_lane("pinned", "lead"),
+                test_lane("pinned", "b-sub"),
+                test_lane("pinned", "a-sub"),
+            ],
+        );
+        state.awaiting_input.insert("asking/lane/lead".into(), true);
+        // pinned の b-sub を #2、lead を #6 にピン
+        let pins = sample_pins(vec![
+            None,
+            Some(("/r/pinned", "pinned/lane/b-sub")),
+            None,
+            None,
+            None,
+            Some(("/r/pinned", "pinned/lane/lead")),
+        ]);
+        let mut warmth = std::collections::BTreeMap::new();
+        warmth.insert(
+            "/r/hot".to_string(),
+            crate::session_state::RepoWarmthEntry {
+                heat_score: 3.0,
+                last_heat_ms: 1_000,
+            },
+        );
+        warmth.insert(
+            "/r/cold".to_string(),
+            crate::session_state::RepoWarmthEntry {
+                heat_score: 0.5,
+                last_heat_ms: 1_000,
+            },
+        );
+        let wire = HashMap::new();
+        let part = partition_repos_and_lanes(&state, &LanesSpatialState::new());
+        let ordered = order_processing_groups(
+            part.processing,
+            &ProcessingOrderInputs {
+                state: &state,
+                pins: &pins,
+                wire_unread_counts: &wire,
+                warmth: &warmth,
+                now_ms: 1_000,
+            },
+        );
+        let paths: Vec<&str> = ordered.iter().map(|g| g.repo.path.as_str()).collect();
+        assert_eq!(paths, vec!["/r/pinned", "/r/asking", "/r/hot", "/r/cold"]);
+        // Repo 内: ピン番号昇順 → lead → sub-lane（名前順）
+        let lanes: Vec<&str> = ordered[0]
+            .rows
+            .iter()
+            .filter_map(|r| r.lane.as_ref().map(|l| l.address.name.as_str()))
+            .collect();
+        assert_eq!(lanes, vec!["b-sub", "lead", "a-sub"]);
     }
 
     #[test]
@@ -5651,13 +8395,22 @@ mod tests {
         assert_eq!(part.focus().map(|f| f.repo.path.as_str()), Some("/repos/b"));
         assert!(part.focus().unwrap().is_resuming);
         assert!(part.paused_repos.is_empty());
-        assert_eq!(part.flat_rows().len(), 1);
-        assert_eq!(part.flat_rows()[0].repo.path, "/repos/a");
+        let groups: Vec<&str> = part
+            .processing
+            .iter()
+            .map(|g| g.repo.path.as_str())
+            .collect();
+        assert_eq!(groups, vec!["/repos/a", "/repos/b"]);
 
         // 0ms optimistic pause on running repo /repos/a
         spatial.mark_pausing("/repos/a", t0);
         let part_paused = partition_repos_and_lanes(&state, &spatial);
-        assert!(part_paused.flat_rows().is_empty());
+        let groups: Vec<&str> = part_paused
+            .processing
+            .iter()
+            .map(|g| g.repo.path.as_str())
+            .collect();
+        assert_eq!(groups, vec!["/repos/b"]);
         assert_eq!(part_paused.paused_repos.len(), 1);
         assert_eq!(part_paused.paused_repos[0].path, "/repos/a");
 
@@ -5941,72 +8694,351 @@ mod tests {
     }
 
     #[test]
-    fn resolve_lane_agent_icon_maps_all_known_agents_and_validates_embedded_svgs() {
-        assert_eq!(
-            resolve_lane_agent_icon("claude"),
-            Some(LaneAgentIcon::Claude)
-        );
-        assert_eq!(resolve_lane_agent_icon("hd"), Some(LaneAgentIcon::Claude));
-        assert_eq!(
-            resolve_lane_agent_icon(" Claude "),
-            Some(LaneAgentIcon::Claude)
-        );
-        assert_eq!(resolve_lane_agent_icon("codex"), Some(LaneAgentIcon::Codex));
-        assert_eq!(resolve_lane_agent_icon("agy"), Some(LaneAgentIcon::Agy));
-        assert_eq!(resolve_lane_agent_icon("grok"), Some(LaneAgentIcon::Grok));
-        assert_eq!(resolve_lane_agent_icon("muse"), Some(LaneAgentIcon::Muse));
-        assert_eq!(
-            resolve_lane_agent_icon("opencode"),
-            Some(LaneAgentIcon::Builtin(CreoIconName::Code))
-        );
-        assert_eq!(
-            resolve_lane_agent_icon("vpcode"),
-            Some(LaneAgentIcon::Builtin(CreoIconName::Flask))
-        );
-        assert_eq!(
-            resolve_lane_agent_icon("shell"),
-            Some(LaneAgentIcon::Builtin(CreoIconName::Terminal))
-        );
-        assert_eq!(
-            resolve_lane_agent_icon("custom-agent"),
-            Some(LaneAgentIcon::Builtin(CreoIconName::Robot))
-        );
-        assert_eq!(resolve_lane_agent_icon(""), None);
-        assert_eq!(resolve_lane_agent_icon("   "), None);
+    fn brand_from_agent_maps_all_known_agents_and_blank_is_none() {
+        let cases = [
+            ("claude", BrandAgentIcon::Claude),
+            ("hd", BrandAgentIcon::Claude),
+            (" Claude ", BrandAgentIcon::Claude),
+            ("codex", BrandAgentIcon::Codex),
+            ("agy", BrandAgentIcon::Antigravity),
+            ("GROK", BrandAgentIcon::Grok),
+            ("muse ", BrandAgentIcon::Muse),
+            ("opencode", BrandAgentIcon::OpenCode),
+            ("VPCode", BrandAgentIcon::VpCode),
+            ("  shell", BrandAgentIcon::Shell),
+            ("custom-agent", BrandAgentIcon::Unknown),
+        ];
+        for (agent, expected) in cases {
+            assert_eq!(brand_from_agent(agent), Some(expected), "{agent:?}");
+            assert_eq!(
+                resolve_brand_agent_icon(agent, None),
+                Some(expected),
+                "{agent:?}"
+            );
+        }
+        assert_eq!(brand_from_agent(""), None);
+        assert_eq!(brand_from_agent("   "), None);
+        assert_eq!(resolve_brand_agent_icon("", None), None);
+    }
 
-        for kind in [
-            LaneAgentIcon::Claude,
-            LaneAgentIcon::Codex,
-            LaneAgentIcon::Agy,
-            LaneAgentIcon::Grok,
-            LaneAgentIcon::Muse,
-        ] {
-            let bytes = kind
-                .custom_svg_bytes()
-                .expect("custom brand icon must provide embedded SVG bytes");
-            let xml = std::str::from_utf8(bytes).expect("embedded SVG must be valid UTF-8");
-            assert!(xml.starts_with("<svg "), "{kind:?} must start with <svg");
-            assert!(xml.ends_with("</svg>"), "{kind:?} must end with </svg>");
+    #[test]
+    fn brand_from_model_detects_vendor_prefixes_and_ignores_provider_and_case() {
+        let cases = [
+            ("claude-opus-4-6", Some(BrandAgentIcon::Claude)),
+            ("anthropic/claude-sonnet-4", Some(BrandAgentIcon::Claude)),
+            ("opus", Some(BrandAgentIcon::Claude)),
+            ("Sonnet[1m]", Some(BrandAgentIcon::Claude)),
+            ("haiku", Some(BrandAgentIcon::Claude)),
+            ("fable", Some(BrandAgentIcon::Claude)),
+            ("gemini-3-flash", Some(BrandAgentIcon::Antigravity)),
+            ("google/Gemini-4-carbon", Some(BrandAgentIcon::Antigravity)),
+            ("gpt-5.4", Some(BrandAgentIcon::Codex)),
+            ("openai/gpt-5-codex", Some(BrandAgentIcon::Codex)),
+            ("o1-preview", Some(BrandAgentIcon::Codex)),
+            ("o3-mini", Some(BrandAgentIcon::Codex)),
+            ("o4-mini", Some(BrandAgentIcon::Codex)),
+            ("codex-mini-latest", Some(BrandAgentIcon::Codex)),
+            ("grok-4", Some(BrandAgentIcon::Grok)),
+            ("xai/grok-code-fast", Some(BrandAgentIcon::Grok)),
+            ("muse-1", Some(BrandAgentIcon::Muse)),
+            ("meta/Llama-4-maverick", Some(BrandAgentIcon::Muse)),
+            ("", None),
+            ("   ", None),
+            ("default", None),
+            ("qwen3-coder", None),
+            ("gpt5", None),
+        ];
+        for (model, expected) in cases {
+            assert_eq!(brand_from_model(model), expected, "{model:?}");
+        }
+    }
+
+    #[test]
+    fn resolve_brand_agent_icon_prefers_model_vendor_and_falls_back_to_agent() {
+        // model のベンダが分かれば agent より優先
+        assert_eq!(
+            resolve_brand_agent_icon("opencode", Some("anthropic/claude-opus-4-5")),
+            Some(BrandAgentIcon::Claude)
+        );
+        assert_eq!(
+            resolve_brand_agent_icon("claude", Some("gpt-5-codex")),
+            Some(BrandAgentIcon::Codex)
+        );
+        assert_eq!(
+            resolve_brand_agent_icon("", Some("gemini-3-pro")),
+            Some(BrandAgentIcon::Antigravity)
+        );
+        assert_eq!(
+            resolve_brand_agent_icon("custom-agent", Some("grok-4")),
+            Some(BrandAgentIcon::Grok)
+        );
+        // 未設定・不明な model は agent に倒す
+        assert_eq!(
+            resolve_brand_agent_icon("codex", Some("default")),
+            Some(BrandAgentIcon::Codex)
+        );
+        assert_eq!(
+            resolve_brand_agent_icon("shell", Some("qwen3-coder")),
+            Some(BrandAgentIcon::Shell)
+        );
+        assert_eq!(
+            resolve_brand_agent_icon("muse", Some("")),
+            Some(BrandAgentIcon::Muse)
+        );
+        // どちらからも決まらなければ None（lane 行はアイコンを出さない）/ Robot（Chat バッジ）
+        assert_eq!(resolve_brand_agent_icon(" ", Some("qwen3-coder")), None);
+        assert_eq!(
+            resolve_brand_agent_icon_or_robot(" ", Some("qwen3-coder")),
+            BrandAgentIcon::Unknown
+        );
+        assert_eq!(
+            resolve_brand_agent_icon_or_robot("", None),
+            BrandAgentIcon::Unknown
+        );
+        assert_eq!(
+            resolve_brand_agent_icon_or_robot("custom-agent", None),
+            BrandAgentIcon::Unknown
+        );
+        assert_eq!(
+            resolve_brand_agent_icon_or_robot("", Some("haiku")),
+            BrandAgentIcon::Claude
+        );
+    }
+
+    #[test]
+    fn embedded_brand_masks_are_normalized_opaque_svgs() {
+        for icon in BrandAgentIcon::ALL {
+            let xml = std::str::from_utf8(icon.mask_svg_bytes())
+                .expect("embedded SVG must be valid UTF-8");
+            assert!(xml.starts_with("<svg "), "{icon:?} must start with <svg");
+            assert!(xml.ends_with("</svg>"), "{icon:?} must end with </svg>");
             assert!(
-                xml.contains(r##"fill="#000000""##),
-                "{kind:?} must normalize fill=\"#000000\" for GPUI resvg alpha tinting"
+                xml.contains(BRAND_MASK_FILL),
+                "{icon:?} must carry fill=\"#000000\" so the brand fill can replace it"
             );
+            assert!(!xml.contains("currentColor"), "{icon:?}");
+            assert!(svg_view_box_size(xml).is_some(), "{icon:?} needs a viewBox");
+        }
+    }
+
+    #[test]
+    fn brand_icon_svg_replaces_mask_fill_with_brand_colors() {
+        let expect_colors: [(BrandAgentIcon, &[&str]); 8] = [
+            (BrandAgentIcon::Claude, &["#D97757"]),
+            (
+                BrandAgentIcon::Antigravity,
+                &["#4285F4", "#34A853", "#FBBC04", "#EA4335"],
+            ),
+            (BrandAgentIcon::Codex, &["#3941FF", "#7A9DFF", "#B1A7FF"]),
+            (BrandAgentIcon::Grok, &["#F4F4F6", "#18181B"]),
+            (BrandAgentIcon::Muse, &["#0081FB", "#0064E0"]),
+            (BrandAgentIcon::OpenCode, &["#22D3EE"]),
+            (BrandAgentIcon::VpCode, &["#34D399"]),
+            (BrandAgentIcon::Shell, &["#94A3B8"]),
+        ];
+        for (icon, colors) in expect_colors {
+            let svg = brand_icon_svg(icon).expect("brand icon has a colored SVG");
             assert!(
-                !xml.contains("currentColor"),
-                "{kind:?} must not contain currentColor"
+                !svg.contains(BRAND_MASK_FILL),
+                "{icon:?} still has the mask fill"
             );
-            assert!(!xml.contains("1em"), "{kind:?} must not contain 1em");
+            for color in colors {
+                assert!(svg.contains(color), "{icon:?} must contain {color}");
+            }
+            let gradient = svg.contains("<linearGradient");
+            assert_eq!(
+                gradient,
+                matches!(
+                    icon,
+                    BrandAgentIcon::Antigravity | BrandAgentIcon::Codex | BrandAgentIcon::Muse
+                ),
+                "{icon:?} gradient presence"
+            );
+            if gradient {
+                assert!(
+                    svg.contains(&format!("url(#{BRAND_GRADIENT_ID})")),
+                    "{icon:?}"
+                );
+            }
+            // 背面のバッジは Grok だけ（白銀を Light テーマでも沈ませない）
+            assert_eq!(
+                svg.contains("<rect"),
+                icon == BrandAgentIcon::Grok,
+                "{icon:?}"
+            );
+        }
+        // Unknown はブランド色を持たない（テーマのニュートラル色で Robot を塗る）
+        assert_eq!(brand_icon_svg(BrandAgentIcon::Unknown), None);
+    }
+
+    #[test]
+    fn brand_icons_rasterize_to_64px_pngs_in_brand_color() {
+        fn decode(png: &[u8]) -> image::RgbaImage {
+            image::load_from_memory_with_format(png, image::ImageFormat::Png)
+                .expect("valid PNG")
+                .to_rgba8()
+        }
+        for icon in BrandAgentIcon::ALL {
+            let Some(svg) = brand_icon_svg(icon) else {
+                continue;
+            };
+            let png = rasterize_brand_svg(&svg, BRAND_ICON_RASTER_PX)
+                .unwrap_or_else(|| panic!("{icon:?} must rasterize"));
+            let img = decode(&png);
+            assert_eq!(img.dimensions(), (64, 64), "{icon:?}");
+            let opaque = img.pixels().filter(|p| p[3] == 255).count();
             assert!(
-                xml.contains(r#"width="24" height="24""#)
-                    || xml.contains(r#"width="256" height="256""#),
-                "{kind:?} must specify explicit numeric width and height"
+                opaque > 64,
+                "{icon:?} must paint solid pixels (got {opaque})"
             );
         }
 
-        assert_eq!(
-            LaneAgentIcon::Builtin(CreoIconName::Code).custom_svg_bytes(),
-            None
+        // Claude はテラコッタ #D97757 一色で塗られる
+        let claude = decode(
+            &rasterize_brand_svg(
+                &brand_icon_svg(BrandAgentIcon::Claude).unwrap(),
+                BRAND_ICON_RASTER_PX,
+            )
+            .unwrap(),
         );
+        assert!(
+            claude
+                .pixels()
+                .filter(|p| p[3] == 255)
+                .all(|p| (p[0], p[1], p[2]) == (0xD9, 0x77, 0x57)),
+            "Claude solid pixels must be terracotta"
+        );
+
+        // Grok は暗いバッジ（四隅の内側）の上に白銀
+        let grok = decode(
+            &rasterize_brand_svg(
+                &brand_icon_svg(BrandAgentIcon::Grok).unwrap(),
+                BRAND_ICON_RASTER_PX,
+            )
+            .unwrap(),
+        );
+        let inner = grok.get_pixel(32, 4);
+        assert_eq!(inner[3], 255, "badge must be opaque inside");
+        assert!(
+            inner[0] < 0x40 && inner[1] < 0x40 && inner[2] < 0x40,
+            "badge fill must be dark: {inner:?}"
+        );
+        assert!(
+            grok.pixels()
+                .any(|p| p[3] == 255 && p[0] > 0xE0 && p[1] > 0xE0 && p[2] > 0xE0),
+            "Grok glyph must be silver on the badge"
+        );
+        // キャッシュは Unknown 以外の全ブランドを持つ
+        assert_eq!(BRAND_ICON_IMAGES.len(), BrandAgentIcon::ALL.len() - 1);
+        assert!(!BRAND_ICON_IMAGES.contains_key(&BrandAgentIcon::Unknown));
+    }
+
+    #[test]
+    fn session_entry_model_label_reads_acp_options_then_settings_without_chat() {
+        let entry: LaneSessionEntryWire = serde_json::from_value(serde_json::json!({
+            "key": 3,
+            "agent": "opencode",
+            "mode": "gui",
+            "settings": {"opencode": {"model": "anthropic/claude-sonnet-4-20250514"}}
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_session_entry_model_label(&entry).as_deref(),
+            Some("claude-sonnet-4")
+        );
+        // Session Tab はこの model でブランドを決める（agent は opencode でも Claude）
+        assert_eq!(
+            resolve_brand_agent_icon(
+                &entry.agent,
+                resolve_session_entry_model_label(&entry).as_deref()
+            ),
+            Some(BrandAgentIcon::Claude)
+        );
+
+        let acp: LaneSessionEntryWire = serde_json::from_value(serde_json::json!({
+            "key": 1,
+            "agent": "agy",
+            "mode": "gui",
+            "acp_config": {"options": [{"id": "model", "current_value": "google/gemini-3-pro"}]},
+            "settings": {"agy": {"model": "gpt-5.4"}}
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_session_entry_model_label(&acp).as_deref(),
+            Some("gemini-3-pro")
+        );
+
+        let bare: LaneSessionEntryWire = serde_json::from_value(serde_json::json!({
+            "key": 2,
+            "agent": "shell",
+            "mode": "tui"
+        }))
+        .unwrap();
+        assert_eq!(resolve_session_entry_model_label(&bare), None);
+    }
+
+    #[test]
+    fn procs_header_label_is_the_short_name() {
+        assert_eq!(PROCS_HEADER_LABEL, "PROCs");
+    }
+
+    #[test]
+    fn agent_display_label_names_every_known_engine_and_defaults_to_assistant() {
+        let cases = [
+            ("claude", "Claude"),
+            (" HD ", "Claude"),
+            ("Codex", "Codex"),
+            ("agy", "Antigravity"),
+            ("GROK", "Grok"),
+            ("muse ", "Muse"),
+            ("OpenCode", "OpenCode"),
+            ("vpcode", "VPCode"),
+            ("  Shell", "Shell"),
+            ("", "Assistant"),
+            ("   ", "Assistant"),
+            ("custom-agent", "Assistant"),
+        ];
+        for (agent, label) in cases {
+            assert_eq!(agent_display_label(agent), label, "{agent:?}");
+        }
+    }
+
+    #[test]
+    fn resolve_lane_session_agent_prefers_session_then_falls_back_to_lane_agent() {
+        let lane: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+            "agent": "claude",
+            "sessions": {
+                "root": 0,
+                "focused": 1,
+                "sessions": [
+                    {"key": 0, "agent": "codex"},
+                    {"key": 1, "agent": "  "}
+                ]
+            }
+        }))
+        .unwrap();
+        // session の agent が優先
+        assert_eq!(resolve_lane_session_agent(&lane, 0), "codex");
+        // session の agent が空なら lane の agent
+        assert_eq!(resolve_lane_session_agent(&lane, 1), "claude");
+        // 該当 session が無いときも lane の agent
+        assert_eq!(resolve_lane_session_agent(&lane, 9), "claude");
+
+        // sessions 未到着でも lane の agent
+        let no_sessions: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+            "agent": " grok "
+        }))
+        .unwrap();
+        assert_eq!(resolve_lane_session_agent(&no_sessions, 0), "grok");
+
+        // どちらも空なら空
+        let blank: LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"}
+        }))
+        .unwrap();
+        assert_eq!(resolve_lane_session_agent(&blank, 0), "");
     }
 
     #[test]

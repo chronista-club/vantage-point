@@ -43,6 +43,9 @@ enum Commands {
     },
     /// repos.kdl を現実と同期 — ghost repo (dir 実在せず) を除去
     Sync,
+    /// 登録 repo を横断して整理整頓 — `.vp/` の規約外・孤児 worktree・回収できる lane・
+    /// scratch の期限切れ・plugin の衛生診断と branch 掃除を描く。既定は読むだけ、`--apply` で回収
+    Tidy(commands::tidy::TidyArgs),
     /// 設定と登録済みrepoを表示 / user 設定の読み書き（`vp config set …`）
     Config {
         /// 省略時は従来どおり「設定と登録 repo の表示」。
@@ -101,6 +104,14 @@ enum Commands {
     #[command(subcommand)]
     Db(commands::db::DbCommands),
 
+    /// Chains — 明示定義の chain（`.vp.kdl` の chain / `.vp/chains/*.luau`）を一覧・隔離実行（design 98）
+    #[command(subcommand)]
+    Chain(commands::chain::ChainCommands),
+
+    /// 歩荷くん — ローカル SLM / Embedding を Hugging Face から山小屋 (~/.cache/vpcode/models/) へ荷揚げ・台帳管理（design 99）
+    #[command(subcommand)]
+    Bokka(commands::bokka::BokkaCommands),
+
     /// Sub Lane 管理（旧 vp ws、Phase 1 で統合）
     #[command(subcommand, alias = "ws", alias = "workspace")]
     Lane(LaneCommands),
@@ -120,7 +131,7 @@ enum Commands {
     /// Window screenshot — vp-app window を PNG 保存 (canonical screenshot 機構)
     #[command(alias = "screenshot")]
     Shot {
-        /// 出力 path (default: /tmp/vp/shot-latest.png)
+        /// 出力 path (default: <state>/scratch/shots/shot-latest.png)
         #[arg(short, long)]
         output: Option<std::path::PathBuf>,
         /// owner process name (default: vp-app)
@@ -153,7 +164,7 @@ enum Commands {
         /// 撮影時間 (ex: "5s" / "10s")、 count と排他
         #[arg(long)]
         duration: Option<String>,
-        /// series 出力 dir (default: /tmp/vp/series-{unix-ts}/)
+        /// series 出力 dir (default: <state>/scratch/shots/series-{unix-ts}/)
         #[arg(long)]
         output_dir: Option<std::path::PathBuf>,
         /// layout で frame を 1 枚に compose: "MxN" / "vertical" (= "v") / "horizontal" (= "h")
@@ -190,9 +201,9 @@ enum LaneCommands {
         /// sub-files.kdl の base-ref → origin/HEAD → main
         #[arg(long)]
         base: Option<String>,
-        /// lane の claude model alias（例: 'opus' / 'sonnet' / 'haiku'）。次回 spawn 時に
-        /// `--model` として読まれる。省略時は config の default-lane-model、それも
-        /// 未設定なら無記録 = engine 側の user 既定に委ねる（doc 54 §8-11）
+        /// lane の claude model alias（例: 'opus' / 'sonnet' / 'haiku'）を記録する。
+        /// ⚠ `vp lane new` / `fork` の worktree は engine を起こさない（design 96 §4）ので、今は読む側が無い。
+        /// engine 付きの lane は GUI / `vp flow handoff` で作り、model はそちらで指定する
         #[arg(long)]
         model: Option<String>,
     },
@@ -212,9 +223,9 @@ enum LaneCommands {
         /// sub-files.kdl の base-ref → origin/HEAD → main
         #[arg(long)]
         base: Option<String>,
-        /// lane の claude model alias（例: 'opus' / 'sonnet' / 'haiku'）。次回 spawn 時に
-        /// `--model` として読まれる。省略時は config の default-lane-model、それも
-        /// 未設定なら無記録 = engine 側の user 既定に委ねる（doc 54 §8-11）
+        /// lane の claude model alias（例: 'opus' / 'sonnet' / 'haiku'）を記録する。
+        /// ⚠ `vp lane new` / `fork` の worktree は engine を起こさない（design 96 §4）ので、今は読む側が無い。
+        /// engine 付きの lane は GUI / `vp flow handoff` で作り、model はそちらで指定する
         #[arg(long)]
         model: Option<String>,
     },
@@ -316,6 +327,24 @@ enum LaneCommands {
         /// lane address ("<repo>/root" / "<repo>/sub/<name>")
         lane: String,
     },
+    /// session の名前を変える（GUI のダブルクリック編集・chat の `/rename` と同じ正本）
+    ///
+    /// 名前は sidebar の CURRENT / PROCESSINGS / pin、Workspace ヘッダ、⌘K に出る。
+    /// lane 内から呼ぶと自分の lane / session が対象（`VP_REPO` / `VP_LANE` / `VP_SESSION_KEY`）。
+    /// 空文字または `--clear` で既定名（lead / slug）に戻す。
+    Rename {
+        /// 新しい名前（1 行・最大 80 文字に詰める）
+        title: Option<String>,
+        /// lane address（"<repo>/lead" / "<repo>/lane/<name>"）。省略時は現在の lane
+        #[arg(long)]
+        lane: Option<String>,
+        /// 対象 session（省略時は自分の lane なら自分の session、`--lane` 指定時や lane の外なら focused）
+        #[arg(long)]
+        session: Option<u32>,
+        /// 名前を外して既定名に戻す
+        #[arg(long, conflicts_with = "title")]
+        clear: bool,
+    },
     /// lane に console (slot) をもう 1 枚立てる (doc 46 P5 — 非 root session の producer)
     ///
     /// **新しい session を採番**してそこに console を立てる (doc 46 §1.5「Pane は必ず新しい
@@ -414,6 +443,7 @@ fn main() -> Result<()> {
             session,
         } => commands::now::report(&text, lane.as_deref(), session, &config),
         Commands::Sync => commands::sync::execute(),
+        Commands::Tidy(args) => commands::tidy::execute(args, &config),
         Commands::Config { cmd } => match cmd {
             None => commands::config::execute(&config),
             Some(cmd) => {
@@ -437,6 +467,11 @@ fn main() -> Result<()> {
         Commands::Db(cmd) => commands::db::execute(cmd),
 
         Commands::Lane(cmd) => execute_lane(cmd),
+        Commands::Chain(cmd) => commands::chain::execute(cmd),
+        Commands::Bokka(cmd) => {
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(commands::bokka::run(cmd))
+        }
         Commands::Repos(cmd) => {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::repos::execute(cmd))
@@ -580,7 +615,7 @@ fn execute_shot(
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            std::path::PathBuf::from(format!("/tmp/vp/series-{}", ts))
+            vantage_point::screenshot::default_series_dir(ts)
         });
         std::fs::create_dir_all(&dir)
             .map_err(|e| anyhow::anyhow!("mkdir {}: {}", dir.display(), e))?;
@@ -817,6 +852,15 @@ fn execute_lane(cmd: LaneCommands) -> Result<()> {
         LaneCommands::SlotClose { lane, session } => {
             let config = Config::load().unwrap_or_default();
             commands::lane_ctl::slot_close(&lane, session, &config)
+        }
+        LaneCommands::Rename {
+            title,
+            lane,
+            session,
+            clear,
+        } => {
+            let config = Config::load().unwrap_or_default();
+            commands::lane_ctl::rename(title.as_deref(), clear, lane.as_deref(), session, &config)
         }
         LaneCommands::Origin { name } => lane_origin(name.as_deref()),
         LaneCommands::Nudge {

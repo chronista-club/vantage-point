@@ -9,11 +9,14 @@ use creo_ui_gpui::{
 };
 use gpui::{AppContext, Context, Entity};
 
+use super::ambient_path::{HorizontalFlow, VerticalFlow};
+
 pub const VP_EDITOR_APP_NAME: &str = "Vantage Point";
 pub const VP_EDITOR_SURFACE_ID: &str = "vp-app#0";
 
 pub const FIELD_LRAIL_WIDTH: &str = "shell.lrail.width";
 pub const FIELD_SIDEBAR_WIDTH: &str = "shell.sidebar.width";
+pub const FIELD_RRAIL_DRAWER_WIDTH: &str = "shell.rrail.drawer_width";
 pub const FIELD_STATUS_HEIGHT: &str = "status.height";
 pub const FIELD_SIDEBAR_PADDING: &str = "sidebar.card.padding";
 pub const FIELD_SIDEBAR_GAP: &str = "sidebar.list.gap";
@@ -23,34 +26,71 @@ pub const FIELD_SHOW_BRANCH_META: &str = "sidebar.show.branch_meta";
 pub const FIELD_TERMINAL_FONT_SIZE: &str = "terminal.font_size";
 pub const FIELD_CHAT_STATUS_MAX_CHARS: &str = "chat.status.max_chars";
 pub const FIELD_CHAT_ACTIVITY_MAX_CHARS: &str = "chat.activity.max_chars";
-pub const FIELD_AMBIENT_SWEEP_SPEED: &str = "ambient.sweep.speed";
+pub const FIELD_RHYTHM_BPM: &str = "rhythm.bpm";
+pub const FIELD_RHYTHM_BAND_SWEEP_BEATS: &str = "rhythm.band.sweep_beats";
+pub const FIELD_RHYTHM_BAND_REST_BEATS: &str = "rhythm.band.rest_beats";
+pub const FIELD_RHYTHM_BRANCH_SWEEP_BEATS: &str = "rhythm.branch.sweep_beats";
+pub const FIELD_RHYTHM_BRANCH_REST_BEATS: &str = "rhythm.branch.rest_beats";
+pub const FIELD_RHYTHM_GRAVITY: &str = "rhythm.gravity";
+pub const FIELD_RHYTHM_DIRECTION_X: &str = "rhythm.direction.x";
+pub const FIELD_RHYTHM_DIRECTION_Y: &str = "rhythm.direction.y";
 pub const FIELD_AMBIENT_SWEEP_OPACITY: &str = "ambient.sweep.opacity";
 pub const FIELD_AMBIENT_GUIDE_OPACITY: &str = "ambient.guide.opacity";
 pub const FIELD_APP_VERSION: &str = "app.version";
 
 pub const DEFAULT_LRAIL_WIDTH_PX: f32 = 48.0;
-pub const DEFAULT_SIDEBAR_WIDTH_PX: f32 = 280.0;
-pub const DEFAULT_STATUS_HEIGHT_PX: f32 = 36.0;
-pub const DEFAULT_LRAIL_ICON_SIZE_PX: f32 = 18.0;
+pub const DEFAULT_SIDEBAR_WIDTH_PX: f32 = 304.0;
+pub const DEFAULT_RRAIL_DRAWER_WIDTH_PX: f32 = 380.0;
+pub const DEFAULT_STATUS_HEIGHT_PX: f32 = 38.0;
+pub const DEFAULT_LRAIL_ICON_SIZE_PX: f32 = 20.0;
+pub const DEFAULT_SIDEBAR_GAP_PX: f32 = 6.0;
 pub const DEFAULT_TERMINAL_FONT_SIZE_PX: f32 = crate::terminal::view::DEFAULT_TERMINAL_FONT_SIZE_PX;
 pub const DEFAULT_CHAT_STATUS_MAX_CHARS: usize = 64;
-pub const DEFAULT_CHAT_ACTIVITY_MAX_CHARS: usize = 80;
-pub const DEFAULT_AMBIENT_SWEEP_SPEED: f32 = 1.0;
-pub const DEFAULT_AMBIENT_SWEEP_OPACITY: f32 = 0.55;
-pub const DEFAULT_AMBIENT_GUIDE_OPACITY: f32 = 0.38;
+pub const DEFAULT_CHAT_ACTIVITY_MAX_CHARS: usize = 112;
+pub const DEFAULT_RHYTHM_BPM: f32 = 82.7;
+pub const DEFAULT_RHYTHM_BAND_SWEEP_BEATS: f32 = 8.0;
+pub const DEFAULT_RHYTHM_BAND_REST_BEATS: f32 = 4.0;
+pub const DEFAULT_RHYTHM_BRANCH_SWEEP_BEATS: f32 = 4.0;
+pub const DEFAULT_RHYTHM_BRANCH_REST_BEATS: f32 = 2.0;
+pub const DEFAULT_RHYTHM_GRAVITY: f32 = -1.0;
+pub const DEFAULT_AMBIENT_SWEEP_OPACITY: f32 = 0.83;
+pub const DEFAULT_AMBIENT_GUIDE_OPACITY: f32 = 0.68;
 
 pub const LRAIL_WIDTH_MIN: f64 = 40.0;
 pub const LRAIL_WIDTH_MAX: f64 = 96.0;
 pub const SIDEBAR_WIDTH_MIN: f64 = 200.0;
 pub const SIDEBAR_WIDTH_MAX: f64 = 520.0;
+pub const RRAIL_DRAWER_WIDTH_MIN: f64 = 320.0;
+pub const RRAIL_DRAWER_WIDTH_MAX: f64 = 560.0;
+pub const RRAIL_DRAWER_WIDTH_STEP: f64 = 4.0;
 pub const STATUS_HEIGHT_MIN: f64 = 28.0;
+
+/// Snap an R-Peek drawer width onto the `FIELD_RRAIL_DRAWER_WIDTH` 4px step grid
+/// within `[RRAIL_DRAWER_WIDTH_MIN, RRAIL_DRAWER_WIDTH_MAX]`, matching
+/// `EditorHostCore::set_value` coercion so drag resize, `editor_host`, and `session.json`
+/// never drift out of sync.
+#[must_use]
+pub fn snap_rrail_drawer_width(raw: f32) -> f32 {
+    if !raw.is_finite() {
+        return DEFAULT_RRAIL_DRAWER_WIDTH_PX;
+    }
+    let clamped = f64::from(raw).clamp(RRAIL_DRAWER_WIDTH_MIN, RRAIL_DRAWER_WIDTH_MAX);
+    let steps = ((clamped - RRAIL_DRAWER_WIDTH_MIN) / RRAIL_DRAWER_WIDTH_STEP).round();
+    (RRAIL_DRAWER_WIDTH_MIN + steps * RRAIL_DRAWER_WIDTH_STEP)
+        .clamp(RRAIL_DRAWER_WIDTH_MIN, RRAIL_DRAWER_WIDTH_MAX) as f32
+}
 pub const STATUS_HEIGHT_MAX: f64 = 56.0;
 pub const TERMINAL_FONT_SIZE_MIN: f64 = crate::terminal::view::TERMINAL_FONT_SIZE_MIN;
 pub const TERMINAL_FONT_SIZE_MAX: f64 = crate::terminal::view::TERMINAL_FONT_SIZE_MAX;
 pub const CHAT_MAX_CHARS_MIN: f64 = 16.0;
 pub const CHAT_MAX_CHARS_MAX: f64 = 240.0;
-pub const AMBIENT_SPEED_MIN: f64 = 0.1;
-pub const AMBIENT_SPEED_MAX: f64 = 3.0;
+pub const RHYTHM_BPM_MIN: f64 = 30.0;
+pub const RHYTHM_BPM_MAX: f64 = 240.0;
+pub const RHYTHM_SWEEP_BEATS_MIN: f64 = 0.5;
+pub const RHYTHM_REST_BEATS_MIN: f64 = 0.0;
+pub const RHYTHM_BEATS_MAX: f64 = 32.0;
+pub const RHYTHM_GRAVITY_MIN: f64 = -1.0;
+pub const RHYTHM_GRAVITY_MAX: f64 = 1.0;
 pub const AMBIENT_SWEEP_OPACITY_MIN: f64 = 0.05;
 pub const AMBIENT_SWEEP_OPACITY_MAX: f64 = 1.0;
 pub const AMBIENT_GUIDE_OPACITY_MIN: f64 = 0.0;
@@ -61,6 +101,7 @@ pub const AMBIENT_GUIDE_OPACITY_MAX: f64 = 1.0;
 pub(crate) struct EditorMetrics {
     pub(crate) lrail_width: f32,
     pub(crate) sidebar_width: f32,
+    pub(crate) rrail_drawer_width: f32,
     pub(crate) status_height: f32,
     pub(crate) card_padding: f32,
     pub(crate) list_gap: f32,
@@ -70,7 +111,14 @@ pub(crate) struct EditorMetrics {
     pub(crate) terminal_font_size: f32,
     pub(crate) chat_status_max_chars: usize,
     pub(crate) chat_activity_max_chars: usize,
-    pub(crate) ambient_sweep_speed: f32,
+    pub(crate) rhythm_bpm: f32,
+    pub(crate) rhythm_band_sweep_beats: f32,
+    pub(crate) rhythm_band_rest_beats: f32,
+    pub(crate) rhythm_branch_sweep_beats: f32,
+    pub(crate) rhythm_branch_rest_beats: f32,
+    pub(crate) rhythm_gravity: f32,
+    pub(crate) rhythm_dir_x: HorizontalFlow,
+    pub(crate) rhythm_dir_y: VerticalFlow,
     pub(crate) ambient_sweep_opacity: f32,
     pub(crate) ambient_guide_opacity: f32,
 }
@@ -80,16 +128,24 @@ impl Default for EditorMetrics {
         Self {
             lrail_width: DEFAULT_LRAIL_WIDTH_PX,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH_PX,
+            rrail_drawer_width: DEFAULT_RRAIL_DRAWER_WIDTH_PX,
             status_height: DEFAULT_STATUS_HEIGHT_PX,
             card_padding: tokens::SPACING_S,
-            list_gap: tokens::SPACING_XS,
+            list_gap: DEFAULT_SIDEBAR_GAP_PX,
             lrail_icon_size: DEFAULT_LRAIL_ICON_SIZE_PX,
             show_now_line: true,
             show_branch_meta: true,
             terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE_PX,
             chat_status_max_chars: DEFAULT_CHAT_STATUS_MAX_CHARS,
             chat_activity_max_chars: DEFAULT_CHAT_ACTIVITY_MAX_CHARS,
-            ambient_sweep_speed: DEFAULT_AMBIENT_SWEEP_SPEED,
+            rhythm_bpm: DEFAULT_RHYTHM_BPM,
+            rhythm_band_sweep_beats: DEFAULT_RHYTHM_BAND_SWEEP_BEATS,
+            rhythm_band_rest_beats: DEFAULT_RHYTHM_BAND_REST_BEATS,
+            rhythm_branch_sweep_beats: DEFAULT_RHYTHM_BRANCH_SWEEP_BEATS,
+            rhythm_branch_rest_beats: DEFAULT_RHYTHM_BRANCH_REST_BEATS,
+            rhythm_gravity: DEFAULT_RHYTHM_GRAVITY,
+            rhythm_dir_x: HorizontalFlow::Right,
+            rhythm_dir_y: VerticalFlow::Down,
             ambient_sweep_opacity: DEFAULT_AMBIENT_SWEEP_OPACITY,
             ambient_guide_opacity: DEFAULT_AMBIENT_GUIDE_OPACITY,
         }
@@ -106,9 +162,20 @@ pub(crate) fn vp_editor_link_config(port: u16) -> EditorLinkConfig {
 }
 
 /// Build the declarative field specifications registered on `vp-app#0`.
+#[cfg(test)]
 pub(crate) fn vp_editor_fields(initial_sidebar_width: f32) -> Vec<EditorFieldSpec> {
+    vp_editor_fields_with_rrail(initial_sidebar_width, DEFAULT_RRAIL_DRAWER_WIDTH_PX)
+}
+
+/// Build the declarative field specifications registered on `vp-app#0` with explicit
+/// initial sidebar and R-Peek drawer widths.
+pub(crate) fn vp_editor_fields_with_rrail(
+    initial_sidebar_width: f32,
+    initial_rrail_drawer_width: f32,
+) -> Vec<EditorFieldSpec> {
     let clamped_sidebar =
         f64::from(initial_sidebar_width).clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX);
+    let clamped_rrail = f64::from(snap_rrail_drawer_width(initial_rrail_drawer_width));
     vec![
         EditorFieldSpec::number(
             FIELD_LRAIL_WIDTH,
@@ -135,6 +202,18 @@ pub(crate) fn vp_editor_fields(initial_sidebar_width: f32) -> Vec<EditorFieldSpe
         .semantic("layout")
         .order(2),
         EditorFieldSpec::number(
+            FIELD_RRAIL_DRAWER_WIDTH,
+            "Right Drawer Width",
+            clamped_rrail,
+            RRAIL_DRAWER_WIDTH_MIN,
+            RRAIL_DRAWER_WIDTH_MAX,
+            RRAIL_DRAWER_WIDTH_STEP,
+        )
+        .unit("px")
+        .group("shell")
+        .semantic("layout")
+        .order(3),
+        EditorFieldSpec::number(
             FIELD_STATUS_HEIGHT,
             "Status Strip Height",
             f64::from(DEFAULT_STATUS_HEIGHT_PX),
@@ -145,7 +224,7 @@ pub(crate) fn vp_editor_fields(initial_sidebar_width: f32) -> Vec<EditorFieldSpe
         .unit("px")
         .group("status")
         .semantic("layout")
-        .order(3),
+        .order(4),
         EditorFieldSpec::number(
             FIELD_LRAIL_ICON_SIZE,
             "Lrail Icon Size",
@@ -173,7 +252,7 @@ pub(crate) fn vp_editor_fields(initial_sidebar_width: f32) -> Vec<EditorFieldSpe
         EditorFieldSpec::number(
             FIELD_SIDEBAR_GAP,
             "Sidebar List Gap",
-            f64::from(tokens::SPACING_XS),
+            f64::from(DEFAULT_SIDEBAR_GAP_PX),
             2.0,
             16.0,
             2.0,
@@ -226,18 +305,75 @@ pub(crate) fn vp_editor_fields(initial_sidebar_width: f32) -> Vec<EditorFieldSpe
         .group("chat")
         .semantic("typography")
         .order(11),
+        rhythm_number(
+            FIELD_RHYTHM_BPM,
+            "Rhythm BPM",
+            DEFAULT_RHYTHM_BPM,
+            (RHYTHM_BPM_MIN, RHYTHM_BPM_MAX, 0.5),
+            "bpm",
+            12,
+        ),
+        rhythm_number(
+            FIELD_RHYTHM_BAND_SWEEP_BEATS,
+            "Band Sweep Beats",
+            DEFAULT_RHYTHM_BAND_SWEEP_BEATS,
+            (RHYTHM_SWEEP_BEATS_MIN, RHYTHM_BEATS_MAX, 0.5),
+            "beats",
+            13,
+        ),
+        rhythm_number(
+            FIELD_RHYTHM_BAND_REST_BEATS,
+            "Band Rest Beats",
+            DEFAULT_RHYTHM_BAND_REST_BEATS,
+            (RHYTHM_REST_BEATS_MIN, RHYTHM_BEATS_MAX, 0.5),
+            "beats",
+            14,
+        ),
+        rhythm_number(
+            FIELD_RHYTHM_BRANCH_SWEEP_BEATS,
+            "Branch Sweep Beats",
+            DEFAULT_RHYTHM_BRANCH_SWEEP_BEATS,
+            (RHYTHM_SWEEP_BEATS_MIN, RHYTHM_BEATS_MAX, 0.5),
+            "beats",
+            15,
+        ),
+        rhythm_number(
+            FIELD_RHYTHM_BRANCH_REST_BEATS,
+            "Branch Rest Beats",
+            DEFAULT_RHYTHM_BRANCH_REST_BEATS,
+            (RHYTHM_REST_BEATS_MIN, RHYTHM_BEATS_MAX, 0.5),
+            "beats",
+            16,
+        ),
         EditorFieldSpec::number(
-            FIELD_AMBIENT_SWEEP_SPEED,
-            "Ambient Sweep Speed",
-            f64::from(DEFAULT_AMBIENT_SWEEP_SPEED),
-            AMBIENT_SPEED_MIN,
-            AMBIENT_SPEED_MAX,
-            0.1,
+            FIELD_RHYTHM_GRAVITY,
+            "Rhythm Gravity (Settle -1 … Pull +1)",
+            f64::from(DEFAULT_RHYTHM_GRAVITY),
+            RHYTHM_GRAVITY_MIN,
+            RHYTHM_GRAVITY_MAX,
+            0.05,
         )
-        .unit("x")
-        .group("ambient")
+        .group("rhythm")
         .semantic("motion")
-        .order(12),
+        .order(17),
+        EditorFieldSpec::select(
+            FIELD_RHYTHM_DIRECTION_X,
+            "Rhythm Direction X",
+            vec!["right".into(), "left".into()],
+            "right",
+        )
+        .group("rhythm")
+        .semantic("motion")
+        .order(18),
+        EditorFieldSpec::select(
+            FIELD_RHYTHM_DIRECTION_Y,
+            "Rhythm Direction Y",
+            vec!["down".into(), "up".into()],
+            "down",
+        )
+        .group("rhythm")
+        .semantic("motion")
+        .order(19),
         EditorFieldSpec::number(
             FIELD_AMBIENT_SWEEP_OPACITY,
             "Ambient Sweep Light Opacity",
@@ -246,9 +382,9 @@ pub(crate) fn vp_editor_fields(initial_sidebar_width: f32) -> Vec<EditorFieldSpe
             AMBIENT_SWEEP_OPACITY_MAX,
             0.03,
         )
-        .group("ambient")
+        .group("rhythm")
         .semantic("display")
-        .order(13),
+        .order(20),
         EditorFieldSpec::number(
             FIELD_AMBIENT_GUIDE_OPACITY,
             "Ambient Guide Line Opacity",
@@ -257,9 +393,9 @@ pub(crate) fn vp_editor_fields(initial_sidebar_width: f32) -> Vec<EditorFieldSpe
             AMBIENT_GUIDE_OPACITY_MAX,
             0.02,
         )
-        .group("ambient")
+        .group("rhythm")
         .semantic("display")
-        .order(14),
+        .order(21),
         EditorFieldSpec::readonly_text(
             FIELD_APP_VERSION,
             "App Version",
@@ -267,7 +403,41 @@ pub(crate) fn vp_editor_fields(initial_sidebar_width: f32) -> Vec<EditorFieldSpe
         )
         .group("app")
         .semantic("info")
-        .order(15),
+        .order(22),
+    ]
+}
+
+/// `vp-rhythm` の拍・テンポのノブ（`number`、`group("rhythm")`、`semantic("motion")`）。
+/// `range` は `(min, max, step)`。
+fn rhythm_number(
+    id: &str,
+    label: &str,
+    initial: f32,
+    range: (f64, f64, f64),
+    unit: &str,
+    order: i64,
+) -> EditorFieldSpec {
+    let (min, max, step) = range;
+    EditorFieldSpec::number(id, label, f64::from(initial), min, max, step)
+        .unit(unit)
+        .group("rhythm")
+        .semantic("motion")
+        .order(order)
+}
+
+/// `vp-rhythm` ノードに bind する 10 ノブ（拍・重力・向き・濃さ）。
+pub(crate) fn vp_rhythm_field_ids() -> Vec<String> {
+    vec![
+        FIELD_RHYTHM_BPM.into(),
+        FIELD_RHYTHM_BAND_SWEEP_BEATS.into(),
+        FIELD_RHYTHM_BAND_REST_BEATS.into(),
+        FIELD_RHYTHM_BRANCH_SWEEP_BEATS.into(),
+        FIELD_RHYTHM_BRANCH_REST_BEATS.into(),
+        FIELD_RHYTHM_GRAVITY.into(),
+        FIELD_RHYTHM_DIRECTION_X.into(),
+        FIELD_RHYTHM_DIRECTION_Y.into(),
+        FIELD_AMBIENT_SWEEP_OPACITY.into(),
+        FIELD_AMBIENT_GUIDE_OPACITY.into(),
     ]
 }
 
@@ -275,13 +445,13 @@ pub(crate) fn vp_editor_fields(initial_sidebar_width: f32) -> Vec<EditorFieldSpe
 pub(crate) fn vp_editor_tree() -> Vec<EditorTreeNode> {
     vec![
         EditorTreeNode::new("vp-shell", "shell", "Vantage Point Shell")
-            .knob_count(2)
+            .knob_count(3)
             .children(vec![
                 EditorTreeNode::new("vp-lrail", "lrail", "Lrail Navigation").knob_count(2),
                 EditorTreeNode::new("vp-sidebar", "sidebar", "Sidebar Panel").knob_count(5),
                 EditorTreeNode::new("vp-terminal", "terminal", "Terminal Console").knob_count(1),
                 EditorTreeNode::new("vp-chat", "chat", "Main Chat Status").knob_count(2),
-                EditorTreeNode::new("vp-ambient", "ambient", "Ambient Guide & Sweep").knob_count(3),
+                EditorTreeNode::new("vp-rhythm", "rhythm", "VP Rhythm & Ambient").knob_count(10),
                 EditorTreeNode::new("vp-status-strip", "status", "Status Strip").knob_count(1),
             ]),
     ]
@@ -293,7 +463,11 @@ pub(crate) fn bind_vp_editor_tree_fields(core: &mut creo_ui_gpui::EditorHostCore
     core.set_tree(vp_editor_tree());
     core.bind_node_fields(
         "vp-shell",
-        vec![FIELD_LRAIL_WIDTH.into(), FIELD_SIDEBAR_WIDTH.into()],
+        vec![
+            FIELD_LRAIL_WIDTH.into(),
+            FIELD_SIDEBAR_WIDTH.into(),
+            FIELD_RRAIL_DRAWER_WIDTH.into(),
+        ],
     );
     core.bind_node_fields(
         "vp-lrail",
@@ -317,14 +491,7 @@ pub(crate) fn bind_vp_editor_tree_fields(core: &mut creo_ui_gpui::EditorHostCore
             FIELD_CHAT_ACTIVITY_MAX_CHARS.into(),
         ],
     );
-    core.bind_node_fields(
-        "vp-ambient",
-        vec![
-            FIELD_AMBIENT_SWEEP_SPEED.into(),
-            FIELD_AMBIENT_SWEEP_OPACITY.into(),
-            FIELD_AMBIENT_GUIDE_OPACITY.into(),
-        ],
-    );
+    core.bind_node_fields("vp-rhythm", vp_rhythm_field_ids());
     core.bind_node_fields("vp-status-strip", vec![FIELD_STATUS_HEIGHT.into()]);
 }
 
@@ -334,6 +501,15 @@ fn clamp_chat_max_chars(raw: f32, default: usize) -> usize {
     }
     raw.round()
         .clamp(CHAT_MAX_CHARS_MIN as f32, CHAT_MAX_CHARS_MAX as f32) as usize
+}
+
+/// 数値ノブを `[min, max]` に収める（非有限は既定値）。
+fn clamp_knob(raw: f32, default: f32, min: f64, max: f64) -> f32 {
+    if raw.is_finite() {
+        raw.clamp(min as f32, max as f32)
+    } else {
+        default
+    }
 }
 
 /// Read current metrics from an [`creo_ui_gpui::EditorHostCore`] with safe defaults.
@@ -346,6 +522,12 @@ pub(crate) fn metrics_from_core(core: &creo_ui_gpui::EditorHostCore) -> EditorMe
         sidebar_width: core
             .get_f32(FIELD_SIDEBAR_WIDTH, defaults.sidebar_width)
             .clamp(SIDEBAR_WIDTH_MIN as f32, SIDEBAR_WIDTH_MAX as f32),
+        rrail_drawer_width: clamp_knob(
+            core.get_f32(FIELD_RRAIL_DRAWER_WIDTH, defaults.rrail_drawer_width),
+            defaults.rrail_drawer_width,
+            RRAIL_DRAWER_WIDTH_MIN,
+            RRAIL_DRAWER_WIDTH_MAX,
+        ),
         status_height: core
             .get_f32(FIELD_STATUS_HEIGHT, defaults.status_height)
             .clamp(STATUS_HEIGHT_MIN as f32, STATUS_HEIGHT_MAX as f32),
@@ -377,9 +559,58 @@ pub(crate) fn metrics_from_core(core: &creo_ui_gpui::EditorHostCore) -> EditorMe
             ),
             defaults.chat_activity_max_chars,
         ),
-        ambient_sweep_speed: core
-            .get_f32(FIELD_AMBIENT_SWEEP_SPEED, defaults.ambient_sweep_speed)
-            .clamp(AMBIENT_SPEED_MIN as f32, AMBIENT_SPEED_MAX as f32),
+        rhythm_bpm: clamp_knob(
+            core.get_f32(FIELD_RHYTHM_BPM, defaults.rhythm_bpm),
+            defaults.rhythm_bpm,
+            RHYTHM_BPM_MIN,
+            RHYTHM_BPM_MAX,
+        ),
+        rhythm_band_sweep_beats: clamp_knob(
+            core.get_f32(
+                FIELD_RHYTHM_BAND_SWEEP_BEATS,
+                defaults.rhythm_band_sweep_beats,
+            ),
+            defaults.rhythm_band_sweep_beats,
+            RHYTHM_SWEEP_BEATS_MIN,
+            RHYTHM_BEATS_MAX,
+        ),
+        rhythm_band_rest_beats: clamp_knob(
+            core.get_f32(
+                FIELD_RHYTHM_BAND_REST_BEATS,
+                defaults.rhythm_band_rest_beats,
+            ),
+            defaults.rhythm_band_rest_beats,
+            RHYTHM_REST_BEATS_MIN,
+            RHYTHM_BEATS_MAX,
+        ),
+        rhythm_branch_sweep_beats: clamp_knob(
+            core.get_f32(
+                FIELD_RHYTHM_BRANCH_SWEEP_BEATS,
+                defaults.rhythm_branch_sweep_beats,
+            ),
+            defaults.rhythm_branch_sweep_beats,
+            RHYTHM_SWEEP_BEATS_MIN,
+            RHYTHM_BEATS_MAX,
+        ),
+        rhythm_branch_rest_beats: clamp_knob(
+            core.get_f32(
+                FIELD_RHYTHM_BRANCH_REST_BEATS,
+                defaults.rhythm_branch_rest_beats,
+            ),
+            defaults.rhythm_branch_rest_beats,
+            RHYTHM_REST_BEATS_MIN,
+            RHYTHM_BEATS_MAX,
+        ),
+        rhythm_gravity: clamp_knob(
+            core.get_f32(FIELD_RHYTHM_GRAVITY, defaults.rhythm_gravity),
+            defaults.rhythm_gravity,
+            RHYTHM_GRAVITY_MIN,
+            RHYTHM_GRAVITY_MAX,
+        ),
+        rhythm_dir_x: HorizontalFlow::from_knob(
+            &core.get_string(FIELD_RHYTHM_DIRECTION_X, "right"),
+        ),
+        rhythm_dir_y: VerticalFlow::from_knob(&core.get_string(FIELD_RHYTHM_DIRECTION_Y, "down")),
         ambient_sweep_opacity: core
             .get_f32(FIELD_AMBIENT_SWEEP_OPACITY, defaults.ambient_sweep_opacity)
             .clamp(
@@ -406,18 +637,23 @@ pub(crate) fn read_editor_metrics<T>(
 /// Create and register the live `vp-app#0` [`CreoEditorHost`] entity on `App`.
 pub(crate) fn init_vp_editor_host<T>(
     initial_sidebar_width: f32,
+    initial_rrail_drawer_width: f32,
     cx: &mut Context<T>,
 ) -> Entity<CreoEditorHost> {
     let port = crate::daemon::default_daemon_port();
     let config = vp_editor_link_config(port);
-    let fields = vp_editor_fields(initial_sidebar_width);
+    let fields = vp_editor_fields_with_rrail(initial_sidebar_width, initial_rrail_drawer_width);
 
     let host = cx.new(|cx| {
         let mut host = CreoEditorHost::new(config, fields, cx);
         host.set_tree(vp_editor_tree(), cx);
         host.bind_node_fields(
             "vp-shell",
-            vec![FIELD_LRAIL_WIDTH.into(), FIELD_SIDEBAR_WIDTH.into()],
+            vec![
+                FIELD_LRAIL_WIDTH.into(),
+                FIELD_SIDEBAR_WIDTH.into(),
+                FIELD_RRAIL_DRAWER_WIDTH.into(),
+            ],
         );
         host.bind_node_fields(
             "vp-lrail",
@@ -441,14 +677,7 @@ pub(crate) fn init_vp_editor_host<T>(
                 FIELD_CHAT_ACTIVITY_MAX_CHARS.into(),
             ],
         );
-        host.bind_node_fields(
-            "vp-ambient",
-            vec![
-                FIELD_AMBIENT_SWEEP_SPEED.into(),
-                FIELD_AMBIENT_SWEEP_OPACITY.into(),
-                FIELD_AMBIENT_GUIDE_OPACITY.into(),
-            ],
-        );
+        host.bind_node_fields("vp-rhythm", vp_rhythm_field_ids());
         host.bind_node_fields("vp-status-strip", vec![FIELD_STATUS_HEIGHT.into()]);
         host
     });
@@ -557,11 +786,11 @@ mod tests {
     fn lrail_defaults_and_bounds_match_48px_compact_rail() {
         assert_eq!(DEFAULT_LRAIL_WIDTH_PX, 48.0);
         assert_eq!(LRAIL_WIDTH_MIN, 40.0);
-        assert_eq!(DEFAULT_LRAIL_ICON_SIZE_PX, 18.0);
+        assert_eq!(DEFAULT_LRAIL_ICON_SIZE_PX, 20.0);
 
         let mut core = EditorHostCore::new(vp_editor_fields(DEFAULT_SIDEBAR_WIDTH_PX));
         assert_eq!(metrics_from_core(&core).lrail_width, 48.0);
-        assert_eq!(metrics_from_core(&core).lrail_icon_size, 18.0);
+        assert_eq!(metrics_from_core(&core).lrail_icon_size, 20.0);
 
         let _ = core.apply_inbound(SurfaceInbound::Set {
             id: FIELD_LRAIL_WIDTH.into(),
@@ -574,6 +803,40 @@ mod tests {
             value: json!(40.0),
         });
         assert_eq!(metrics_from_core(&core).lrail_width, 40.0);
+    }
+
+    // mem_1ChySWohdaVtqkSzGqKCcU: Editor Link で調整した 8 項目の既定値
+    #[test]
+    fn editor_link_tuned_defaults_are_reflected_in_metrics_and_fields() {
+        assert_eq!(DEFAULT_SIDEBAR_WIDTH_PX, 304.0);
+        assert_eq!(DEFAULT_STATUS_HEIGHT_PX, 38.0);
+        assert_eq!(DEFAULT_LRAIL_ICON_SIZE_PX, 20.0);
+        assert_eq!(DEFAULT_SIDEBAR_GAP_PX, 6.0);
+        assert_eq!(DEFAULT_CHAT_ACTIVITY_MAX_CHARS, 112);
+        assert_eq!(DEFAULT_RHYTHM_BPM, 82.7);
+        assert_eq!(DEFAULT_AMBIENT_SWEEP_OPACITY, 0.83);
+        assert_eq!(DEFAULT_AMBIENT_GUIDE_OPACITY, 0.68);
+
+        let d = EditorMetrics::default();
+        assert_eq!(d.sidebar_width, 304.0);
+        assert_eq!(d.status_height, 38.0);
+        assert_eq!(d.lrail_icon_size, 20.0);
+        assert_eq!(d.list_gap, 6.0);
+        assert_eq!(d.chat_activity_max_chars, 112);
+        assert_eq!(d.rhythm_bpm, 82.7);
+        assert_eq!(d.ambient_sweep_opacity, 0.83);
+        assert_eq!(d.ambient_guide_opacity, 0.68);
+
+        let core = EditorHostCore::new(vp_editor_fields(DEFAULT_SIDEBAR_WIDTH_PX));
+        let m = metrics_from_core(&core);
+        assert_eq!(m.sidebar_width, 304.0);
+        assert_eq!(m.status_height, 38.0);
+        assert_eq!(m.lrail_icon_size, 20.0);
+        assert_eq!(m.list_gap, 6.0);
+        assert_eq!(m.chat_activity_max_chars, 112);
+        assert_eq!(m.rhythm_bpm, 82.7);
+        assert_eq!(m.ambient_sweep_opacity, 0.83);
+        assert_eq!(m.ambient_guide_opacity, 0.68);
     }
 
     // mem_1Chw1tU86rXHVqTEfSNYhA: chat one-liner max_chars live knobs & vp-chat node binding
@@ -630,5 +893,150 @@ mod tests {
         let clamped = metrics_from_core(&core);
         assert_eq!(clamped.chat_status_max_chars, CHAT_MAX_CHARS_MIN as usize);
         assert_eq!(clamped.chat_activity_max_chars, CHAT_MAX_CHARS_MAX as usize);
+    }
+
+    // mem_1ChzXjcPgYUX3Cb8Dmqi2v: vp-rhythm（拍・重力・向き・濃さ）の 10 ノブ
+    #[test]
+    fn vp_rhythm_node_binds_ten_knobs_with_beat_defaults_and_drops_the_speed_multiplier() {
+        let fields = vp_editor_fields(DEFAULT_SIDEBAR_WIDTH_PX);
+        assert!(fields.iter().all(|f| f.id != "ambient.sweep.speed"));
+        let rhythm: Vec<&str> = fields
+            .iter()
+            .filter(|f| f.group.as_deref() == Some("rhythm"))
+            .map(|f| f.id.as_str())
+            .collect();
+        assert_eq!(rhythm.len(), 10);
+        assert_eq!(
+            vp_rhythm_field_ids(),
+            rhythm.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()
+        );
+
+        let tree = vp_editor_tree();
+        let children = &tree[0].children;
+        let node = children
+            .iter()
+            .find(|n| n.id == "vp-rhythm")
+            .expect("vp-rhythm node");
+        assert_eq!(node.knob_count, 10);
+        assert!(children.iter().all(|n| n.id != "vp-ambient"));
+
+        let mut core = EditorHostCore::new(fields);
+        bind_vp_editor_tree_fields(&mut core);
+        let _ = core.apply_inbound(SurfaceInbound::SelectNode {
+            id: "vp-rhythm".into(),
+        });
+        let sel = core.selection().expect("vp-rhythm selection");
+        assert_eq!(sel.field_ids, vp_rhythm_field_ids());
+
+        let m = metrics_from_core(&core);
+        assert_eq!(m.rhythm_bpm, 82.7);
+        assert_eq!(m.rhythm_band_sweep_beats, 8.0);
+        assert_eq!(m.rhythm_band_rest_beats, 4.0);
+        assert_eq!(m.rhythm_branch_sweep_beats, 4.0);
+        assert_eq!(m.rhythm_branch_rest_beats, 2.0);
+        assert_eq!(m.rhythm_gravity, -1.0);
+        assert_eq!(m.rhythm_dir_x, HorizontalFlow::Right);
+        assert_eq!(m.rhythm_dir_y, VerticalFlow::Down);
+        assert_eq!(m.ambient_sweep_opacity, 0.83);
+        assert_eq!(m.ambient_guide_opacity, 0.68);
+    }
+
+    #[test]
+    fn vp_rhythm_knobs_apply_live_clamp_out_of_range_and_parse_directions() {
+        let mut core = EditorHostCore::new(vp_editor_fields(DEFAULT_SIDEBAR_WIDTH_PX));
+        let set = |core: &mut EditorHostCore, id: &str, v: serde_json::Value| {
+            let _ = core.apply_inbound(SurfaceInbound::Set {
+                id: id.into(),
+                value: v,
+            });
+        };
+        set(&mut core, FIELD_RHYTHM_BPM, json!(120.0));
+        set(&mut core, FIELD_RHYTHM_BAND_SWEEP_BEATS, json!(6.0));
+        set(&mut core, FIELD_RHYTHM_BRANCH_REST_BEATS, json!(0.0));
+        set(&mut core, FIELD_RHYTHM_GRAVITY, json!(0.35));
+        set(&mut core, FIELD_RHYTHM_DIRECTION_X, json!("left"));
+        set(&mut core, FIELD_RHYTHM_DIRECTION_Y, json!("up"));
+        let m = metrics_from_core(&core);
+        assert_eq!(m.rhythm_bpm, 120.0);
+        assert_eq!(m.rhythm_band_sweep_beats, 6.0);
+        assert_eq!(m.rhythm_branch_rest_beats, 0.0);
+        assert!((m.rhythm_gravity - 0.35).abs() < 1e-6);
+        assert_eq!(m.rhythm_dir_x, HorizontalFlow::Left);
+        assert_eq!(m.rhythm_dir_y, VerticalFlow::Up);
+
+        // 範囲外は収める
+        set(&mut core, FIELD_RHYTHM_BPM, json!(999.0));
+        set(&mut core, FIELD_RHYTHM_BAND_REST_BEATS, json!(-3.0));
+        set(&mut core, FIELD_RHYTHM_BRANCH_SWEEP_BEATS, json!(0.0));
+        set(&mut core, FIELD_RHYTHM_GRAVITY, json!(-7.0));
+        let m = metrics_from_core(&core);
+        assert_eq!(m.rhythm_bpm, RHYTHM_BPM_MAX as f32);
+        assert_eq!(m.rhythm_band_rest_beats, 0.0);
+        assert_eq!(m.rhythm_branch_sweep_beats, RHYTHM_SWEEP_BEATS_MIN as f32);
+        assert_eq!(m.rhythm_gravity, -1.0);
+
+        // 選択肢にない向きは受け付けず、直前の値のまま
+        set(&mut core, FIELD_RHYTHM_DIRECTION_X, json!("diagonal"));
+        assert_eq!(metrics_from_core(&core).rhythm_dir_x, HorizontalFlow::Left);
+    }
+
+    #[test]
+    fn clamp_knob_falls_back_to_default_for_non_finite_values() {
+        assert_eq!(clamp_knob(f32::NAN, 82.7, 30.0, 240.0), 82.7);
+        assert_eq!(clamp_knob(f32::INFINITY, -1.0, -1.0, 1.0), -1.0);
+        assert_eq!(clamp_knob(f32::NEG_INFINITY, 4.0, 0.0, 32.0), 4.0);
+        assert_eq!(clamp_knob(10.0, 82.7, 30.0, 240.0), 30.0);
+        assert_eq!(clamp_knob(0.5, -1.0, -1.0, 1.0), 0.5);
+    }
+
+    #[test]
+    fn rrail_drawer_width_knob_binds_to_vp_shell_with_expected_defaults_and_clamping() {
+        let fields = vp_editor_fields(DEFAULT_SIDEBAR_WIDTH_PX);
+        let field = fields
+            .iter()
+            .find(|f| f.id == FIELD_RRAIL_DRAWER_WIDTH)
+            .expect("shell.rrail.drawer_width field");
+        assert_eq!(field.initial, json!(380.0));
+        assert_eq!(field.group.as_deref(), Some("shell"));
+        let constraints = field.constraints.as_ref().expect("constraints");
+        assert_eq!(constraints.min, Some(320.0));
+        assert_eq!(constraints.max, Some(560.0));
+        assert_eq!(constraints.step, Some(4.0));
+        assert_eq!(constraints.unit.as_deref(), Some("px"));
+
+        let tree = vp_editor_tree();
+        assert_eq!(tree[0].id, "vp-shell");
+        assert_eq!(tree[0].knob_count, 3);
+
+        let mut core = EditorHostCore::new(fields);
+        bind_vp_editor_tree_fields(&mut core);
+        assert_eq!(metrics_from_core(&core).rrail_drawer_width, 380.0);
+
+        let _ = core.apply_inbound(SurfaceInbound::SelectNode {
+            id: "vp-shell".into(),
+        });
+        let sel = core.selection().expect("vp-shell selection");
+        assert!(
+            sel.field_ids
+                .contains(&FIELD_RRAIL_DRAWER_WIDTH.to_string())
+        );
+
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_RRAIL_DRAWER_WIDTH.into(),
+            value: json!(464.0),
+        });
+        assert_eq!(metrics_from_core(&core).rrail_drawer_width, 464.0);
+
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_RRAIL_DRAWER_WIDTH.into(),
+            value: json!(120.0),
+        });
+        assert_eq!(metrics_from_core(&core).rrail_drawer_width, 320.0);
+
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_RRAIL_DRAWER_WIDTH.into(),
+            value: json!(900.0),
+        });
+        assert_eq!(metrics_from_core(&core).rrail_drawer_width, 560.0);
     }
 }

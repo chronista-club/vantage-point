@@ -41,7 +41,7 @@ mode を変えても同じ会話を再開できるかは engine ごとの resume
 
 検証用 lane / session を使い、通常作業の再起動や削除を混ぜない。
 
-- [ ] `vp lane new` または GUI から対象 agent の lane を作り、表示名と mode を確認する。
+- [ ] GUI（または `vp flow handoff`）から対象 agent の lane を作り、表示名と mode を確認する。`vp lane new` は engine を持たない worktree を作るだけなので、この確認には使えない。
 - [ ] CLI 不在・認証待ち・起動失敗が、成功状態と区別できる。
 - [ ] 短い発話、長文、日本語、stream 応答、中断が期待どおり動く。
 - [ ] lane / session の切替後も対象の会話を再開する。新規 session は別の会話になる。

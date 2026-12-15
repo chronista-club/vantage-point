@@ -20,11 +20,14 @@ use gpui::{
 use super::devices_panel::{
     PIN_SLOT_COUNT, PinLaneTarget, PinSettings, pin_number_of_target, restore_pin_settings,
 };
+use super::lanes_layers::display_repo_name;
 use super::lanes_panel::{
     is_lane_needs_you, is_lane_working, is_sub_lane, lane_branch_trimmed, lane_now_text,
-    ordered_repos,
+    ordered_repos, render_lead_compass,
 };
 use super::midi_navigation::parse_hex_rgba;
+use super::repo_icon::{REPO_ICON_FIGURE_PX, REPO_ICON_GROUND_PX, RepoIconCtx, repo_icon_element};
+use super::repo_icon_luau::{IconRhythm, IconState};
 use super::{NavSection, SwitcherCancel, SwitcherConfirm, SwitcherDown, SwitcherUp, VpShell};
 use crate::pane::SidebarState;
 
@@ -44,9 +47,16 @@ pub enum SwitcherCandidateAction {
 pub struct SwitcherCandidate {
     pub action: SwitcherCandidateAction,
     pub title: String,
+    /// 表示用の Repo 名（[`display_repo_name`]）。
     pub repo_name: String,
+    /// 元の slug（`RepoPaneState.name`）。絞り込みは表示名と slug の両方に当てる。
+    pub repo_slug: String,
     pub repo_path: String,
     pub lane_name: Option<String>,
+    /// 利用者が付けた session 名（[`super::workspace::resolve_lane_custom_session_title`]）。
+    pub custom_title: Option<String>,
+    /// lane の代表（lead）か。図・地の割り当てが sub-lane と逆になる。
+    pub is_root_lane: bool,
     pub address: Option<String>,
     pub branch: Option<String>,
     pub now_summary: Option<String>,
@@ -88,6 +98,7 @@ impl LaneSwitcherState {
 #[must_use]
 pub fn collect_switcher_candidates(
     state: &SidebarState,
+    ui_focused: &HashMap<String, u32>,
     wire_unread_counts: &HashMap<String, usize>,
     pins: &PinSettings,
 ) -> Vec<SwitcherCandidate> {
@@ -111,11 +122,12 @@ pub fn collect_switcher_candidates(
             for lane in ordered_lanes {
                 let addr = lane.address.key();
                 let repo_trimmed = repo.name.trim();
-                let repo_display = if repo_trimmed.is_empty() {
+                let repo_slug = if repo_trimmed.is_empty() {
                     lane.address.repo.trim().to_string()
                 } else {
                     repo_trimmed.to_string()
                 };
+                let repo_display = display_repo_name(&repo_slug);
                 let lane_trimmed = lane.address.name.trim();
                 let lane_display = if lane_trimmed.is_empty() {
                     vp_paths::ROOT_LANE_NAME.to_string()
@@ -136,11 +148,18 @@ pub fn collect_switcher_candidates(
                     }),
                     title: lane_display.clone(),
                     repo_name: repo_display,
+                    repo_slug,
                     repo_path: repo.path.clone(),
                     lane_name: Some(lane_display),
+                    custom_title: super::workspace::resolve_lane_custom_session_title(
+                        lane,
+                        ui_focused,
+                        &state.session_titles,
+                    ),
+                    is_root_lane: !is_sub_lane(lane),
                     address: Some(addr),
                     branch: lane_branch_trimmed(lane),
-                    now_summary: lane_now_text(state, lane),
+                    now_summary: lane_now_text(lane),
                     pin_number,
                     pin_color_hex,
                     is_active,
@@ -159,10 +178,13 @@ pub fn collect_switcher_candidates(
                 action: SwitcherCandidateAction::StartOrExpandRepo {
                     repo_path: repo.path.clone(),
                 },
-                title: format!("▶ {}", repo.name),
-                repo_name: repo.name.clone(),
+                title: format!("▶ {}", display_repo_name(&repo.name)),
+                repo_name: display_repo_name(&repo.name),
+                repo_slug: repo.name.trim().to_string(),
                 repo_path: repo.path.clone(),
                 lane_name: None,
+                custom_title: None,
+                is_root_lane: false,
                 address: None,
                 branch: None,
                 now_summary: Some(status_hint.to_string()),
@@ -178,6 +200,56 @@ pub fn collect_switcher_candidates(
 
     running_candidates.extend(stopped_candidates);
     running_candidates
+}
+
+/// 候補の Repo アイコンの状態（Luau の `ctx.state`。calculation）。停止中の Repo → paused、
+/// 応答待ち → 稼働中 → 待機。
+#[must_use]
+pub(crate) fn switcher_icon_state(cand: &SwitcherCandidate) -> IconState {
+    if cand.is_stopped_repo {
+        IconState::Paused
+    } else if cand.needs_you {
+        IconState::NeedsYou
+    } else if cand.working {
+        IconState::Working
+    } else {
+        IconState::Idle
+    }
+}
+
+/// 行の図（主役）と地（添え）を決める（calculation）。
+/// root（lead）は Repo が主役で、地に session 名（無ければ lead）。sub-lane は session 名
+/// （無ければ lane 名）が主役で、地に Repo。
+#[must_use]
+pub(crate) fn switcher_figure_ground(cand: &SwitcherCandidate) -> Option<(String, String)> {
+    let lane_name = cand.lane_name.as_deref()?;
+    let lane_label = cand
+        .custom_title
+        .as_deref()
+        .unwrap_or(lane_name)
+        .to_string();
+    if cand.is_root_lane && !cand.repo_name.is_empty() {
+        Some((cand.repo_name.clone(), lane_label))
+    } else {
+        Some((lane_label, cand.repo_name.clone()))
+    }
+}
+
+/// `.vp.kdl` の `name` で Repo の表示名を上書きする（calculation）。`name_of(repo_path)` が `Some` の候補だけ
+/// 変える。絞り込みは上書き後の表示名と元の slug の両方に当たる。
+pub(crate) fn apply_repo_name_overrides(
+    candidates: &mut [SwitcherCandidate],
+    mut name_of: impl FnMut(&str) -> Option<String>,
+) {
+    for cand in candidates.iter_mut() {
+        let Some(name) = name_of(&cand.repo_path) else {
+            continue;
+        };
+        if cand.is_stopped_repo {
+            cand.title = format!("▶ {name}");
+        }
+        cand.repo_name = name;
+    }
 }
 
 fn is_word_boundary(ch: char) -> bool {
@@ -273,14 +345,18 @@ fn score_candidate_token(cand: &SwitcherCandidate, token_lower: &str) -> Option<
     };
 
     consider(&cand.repo_name, 6);
+    consider(&cand.repo_slug, 6);
     if let Some(lane) = cand.lane_name.as_deref() {
         consider(lane, 6);
-        let repo_lane_compact = format!("{}/{}", cand.repo_name, lane);
-        consider(&repo_lane_compact, 5);
-        let repo_lane_spaced = format!("{} / {}", cand.repo_name, lane);
-        consider(&repo_lane_spaced, 5);
+        for repo in [&cand.repo_name, &cand.repo_slug] {
+            consider(&format!("{repo}/{lane}"), 5);
+            consider(&format!("{repo} / {lane}"), 5);
+        }
     } else {
         consider(&cand.title, 5);
+    }
+    if let Some(title) = cand.custom_title.as_deref() {
+        consider(title, 6);
     }
     if let Some(addr) = cand.address.as_deref() {
         consider(addr, 4);
@@ -377,8 +453,13 @@ impl VpShell {
     pub(crate) fn current_switcher_candidates(&self, cx: &gpui::App) -> Vec<SwitcherCandidate> {
         let theme = cx.creo_theme();
         let pins = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
-        let all =
-            collect_switcher_candidates(&self.ui.sidebar_state, &self.ui.wire_unread_counts, &pins);
+        let mut all = collect_switcher_candidates(
+            &self.ui.sidebar_state,
+            &self.ui_focused_session,
+            &self.ui.wire_unread_counts,
+            &pins,
+        );
+        apply_repo_name_overrides(&mut all, |path| self.repo_badge(path).name);
         let query = self.lane_switcher.query_input.read(cx).text().to_string();
         filter_switcher_candidates(all, &query)
     }
@@ -624,9 +705,27 @@ pub(crate) fn render_lane_switcher_overlay(
                 .items_center()
                 .gap(logical_px(tokens::SPACING_XS));
 
+            // `.vp.kdl` のアイコン（Repo 名の直前。Repo が図なら図の大きさ、地なら地の大きさ）
+            let badge = shell.repo_badge(&cand.repo_path);
+            // Luau アイコンの ctx。⌘K は一時的な overlay なので拍は渡さない（静止。フレームも要求しない）
+            let icon_ctx = RepoIconCtx::new(
+                &theme,
+                switcher_icon_state(&cand),
+                super::lanes_panel::repo_sub_lane_count(&shell.ui.sidebar_state, &cand.repo_path),
+                is_selected,
+                IconRhythm::STILL,
+            );
             if !cand.is_stopped_repo
-                && let Some(lane_name) = cand.lane_name
+                && let Some((figure, ground)) = switcher_figure_ground(&cand)
             {
+                if cand.is_root_lane {
+                    top_line = top_line.children(repo_icon_element(
+                        &badge,
+                        REPO_ICON_FIGURE_PX,
+                        to_rgba(theme.text_primary),
+                        &icon_ctx,
+                    ));
+                }
                 top_line = top_line.child(
                     div()
                         .min_w_0()
@@ -639,30 +738,60 @@ pub(crate) fn render_lane_switcher_overlay(
                             gpui::FontWeight::MEDIUM
                         })
                         .text_color(to_rgba(theme.text_primary))
-                        .child(SharedString::from(lane_name)),
+                        .child(SharedString::from(figure)),
                 );
-                if !cand.repo_name.is_empty() {
+                if !ground.is_empty() {
+                    // root（Lead）lane は地ラベルの先頭に地側の `Compass` を添える
+                    let mut ground_el = div()
+                        .min_w_0()
+                        .flex_shrink(1.0)
+                        .flex()
+                        .items_center()
+                        .gap(logical_px(3.0));
+                    if cand.is_root_lane {
+                        ground_el = ground_el.child(render_lead_compass(10.5, 1.0, &theme));
+                    } else {
+                        ground_el = ground_el.children(repo_icon_element(
+                            &badge,
+                            REPO_ICON_GROUND_PX,
+                            to_rgba(theme.text_tertiary),
+                            &icon_ctx,
+                        ));
+                    }
                     top_line = top_line.child(
-                        div()
-                            .min_w_0()
-                            .flex_shrink(1.0)
-                            .truncate()
-                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                            .font_weight(gpui::FontWeight::NORMAL)
-                            .text_color(to_rgba(theme.text_tertiary))
-                            .child(SharedString::from(cand.repo_name)),
+                        ground_el.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                                .font_weight(gpui::FontWeight::NORMAL)
+                                .text_color(to_rgba(theme.text_tertiary))
+                                .child(SharedString::from(ground)),
+                        ),
                     );
                 }
             } else {
-                top_line = top_line.child(
+                // 停止中の Repo: `▶ [icon] Repo 名`（アイコンは Repo 名の直前）
+                let tertiary = to_rgba(theme.text_tertiary);
+                let label = |text: String| {
                     div()
                         .min_w_0()
                         .truncate()
                         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
                         .font_weight(gpui::FontWeight::NORMAL)
-                        .text_color(to_rgba(theme.text_tertiary))
-                        .child(SharedString::from(cand.title)),
-                );
+                        .text_color(tertiary)
+                        .child(SharedString::from(text))
+                };
+                top_line = match (
+                    cand.is_stopped_repo,
+                    repo_icon_element(&badge, REPO_ICON_FIGURE_PX, tertiary, &icon_ctx),
+                ) {
+                    (true, Some(icon)) => top_line
+                        .child(div().flex_shrink_0().child(label("▶".to_string())))
+                        .child(icon)
+                        .child(label(cand.repo_name.clone())),
+                    _ => top_line.child(label(cand.title)),
+                };
             }
 
             if cand.is_active {
@@ -854,6 +983,111 @@ mod tests {
     use crate::daemon_wire::LaneInfo;
     use crate::pane::{RepoPaneState, SidebarState};
 
+    fn lane_cand(is_root: bool, lane: &str, custom: Option<&str>) -> SwitcherCandidate {
+        SwitcherCandidate {
+            action: SwitcherCandidateAction::StartOrExpandRepo {
+                repo_path: "/r".into(),
+            },
+            title: lane.into(),
+            repo_name: "Vantage Point".into(),
+            repo_slug: "vantage-point".into(),
+            repo_path: "/r".into(),
+            lane_name: Some(lane.into()),
+            custom_title: custom.map(str::to_string),
+            is_root_lane: is_root,
+            address: Some(format!("vantage-point/lane/{lane}")),
+            branch: None,
+            now_summary: None,
+            pin_number: None,
+            pin_color_hex: None,
+            is_active: false,
+            needs_you: false,
+            working: false,
+            is_stopped_repo: false,
+        }
+    }
+
+    #[test]
+    fn switcher_icon_state_prefers_stopped_then_needs_you_then_working() {
+        let mut c = lane_cand(true, "lead", None);
+        assert_eq!(switcher_icon_state(&c), IconState::Idle);
+        c.working = true;
+        assert_eq!(switcher_icon_state(&c), IconState::Working);
+        c.needs_you = true;
+        assert_eq!(switcher_icon_state(&c), IconState::NeedsYou);
+        c.is_stopped_repo = true;
+        assert_eq!(switcher_icon_state(&c), IconState::Paused);
+    }
+
+    #[test]
+    fn repo_name_overrides_replace_display_name_and_stopped_title() {
+        let state = sample_state();
+        let pins = sample_pins();
+        let mut cands =
+            collect_switcher_candidates(&state, &HashMap::new(), &HashMap::new(), &pins);
+        apply_repo_name_overrides(&mut cands, |path| match path {
+            "/repos/vp" => Some("VP".to_string()),
+            "/repos/lab" => Some("Lab".to_string()),
+            _ => None,
+        });
+        let vp: Vec<_> = cands
+            .iter()
+            .filter(|c| c.repo_path == "/repos/vp")
+            .collect();
+        assert!(!vp.is_empty());
+        assert!(vp.iter().all(|c| c.repo_name == "VP"));
+        assert!(
+            vp.iter().all(|c| c.repo_slug == "vantage-point"),
+            "slug は元のまま"
+        );
+        let lab = cands.iter().find(|c| c.repo_path == "/repos/lab").unwrap();
+        assert_eq!(lab.title, "▶ Lab");
+        assert_eq!(lab.repo_name, "Lab");
+        let creo = cands.iter().find(|c| c.repo_path == "/repos/creo").unwrap();
+        assert_eq!(
+            creo.repo_name, "Creo Ui",
+            "上書きの無い repo は従来の表示名"
+        );
+        let filtered = filter_switcher_candidates(cands.clone(), "vantage");
+        assert!(
+            filtered.iter().any(|c| c.repo_path == "/repos/vp"),
+            "slug でも引ける"
+        );
+        let filtered = filter_switcher_candidates(cands, "VP");
+        assert!(
+            filtered.iter().any(|c| c.repo_path == "/repos/vp"),
+            "上書き名でも引ける"
+        );
+    }
+
+    #[test]
+    fn figure_ground_puts_repo_first_for_root_and_title_first_for_sub() {
+        let fg = |c: &SwitcherCandidate| switcher_figure_ground(c).unwrap();
+        assert_eq!(
+            fg(&lane_cand(true, "lead", None)),
+            ("Vantage Point".into(), "lead".into())
+        );
+        assert_eq!(
+            fg(&lane_cand(true, "lead", Some("設計"))),
+            ("Vantage Point".into(), "設計".into())
+        );
+        assert_eq!(
+            fg(&lane_cand(false, "fix-auth", None)),
+            ("fix-auth".into(), "Vantage Point".into())
+        );
+        assert_eq!(
+            fg(&lane_cand(false, "fix-auth", Some("認証の直し"))),
+            ("認証の直し".into(), "Vantage Point".into())
+        );
+    }
+
+    #[test]
+    fn query_matches_custom_session_title() {
+        let cand = lane_cand(false, "fix-auth", Some("認証の直し"));
+        assert!(score_switcher_candidate(&cand, "認証").is_some());
+        assert!(score_switcher_candidate(&lane_cand(false, "fix-auth", None), "認証").is_none());
+    }
+
     fn make_repo(name: &str, path: &str, state: &str) -> RepoPaneState {
         RepoPaneState {
             name: name.into(),
@@ -980,7 +1214,7 @@ mod tests {
     fn collect_candidates_follows_currents_order_roots_first_then_stopped_repos() {
         let state = sample_state();
         let pins = sample_pins();
-        let cands = collect_switcher_candidates(&state, &HashMap::new(), &pins);
+        let cands = collect_switcher_candidates(&state, &HashMap::new(), &HashMap::new(), &pins);
 
         // Running lanes expose Figure = lane name in `title` and `lane_name`, Ground = `repo_name`;
         // stopped repos keep `"▶ <repo>"` with `lane_name == None`.
@@ -991,16 +1225,20 @@ mod tests {
                 "lead",
                 "lead",
                 "gpui-switcher",
-                "▶ stopped-lab",
-                "▶ booting-app",
+                "▶ Stopped Lab",
+                "▶ Booting App",
             ]
         );
+        // 表示は決定論の表示名、slug は元のまま
+        assert_eq!(cands[0].repo_name, "Creo Ui");
+        assert_eq!(cands[1].repo_name, "Vantage Point");
+        assert_eq!(cands[3].repo_name, "Stopped Lab");
         assert_eq!(cands[0].lane_name.as_deref(), Some("lead"));
-        assert_eq!(cands[0].repo_name, "creo-ui");
+        assert_eq!(cands[0].repo_slug, "creo-ui");
         assert_eq!(cands[1].lane_name.as_deref(), Some("lead"));
-        assert_eq!(cands[1].repo_name, "vantage-point");
+        assert_eq!(cands[1].repo_slug, "vantage-point");
         assert_eq!(cands[2].lane_name.as_deref(), Some("gpui-switcher"));
-        assert_eq!(cands[2].repo_name, "vantage-point");
+        assert_eq!(cands[2].repo_slug, "vantage-point");
         assert_eq!(cands[3].lane_name, None);
         assert_eq!(cands[4].lane_name, None);
 
@@ -1036,7 +1274,7 @@ mod tests {
     fn empty_query_preserves_currents_order() {
         let state = sample_state();
         let pins = sample_pins();
-        let all = collect_switcher_candidates(&state, &HashMap::new(), &pins);
+        let all = collect_switcher_candidates(&state, &HashMap::new(), &HashMap::new(), &pins);
         let filtered = filter_switcher_candidates(all.clone(), "   ");
         assert_eq!(filtered, all);
     }
@@ -1045,17 +1283,17 @@ mod tests {
     fn pin_number_query_ranks_matching_pin_first() {
         let state = sample_state();
         let pins = sample_pins();
-        let all = collect_switcher_candidates(&state, &HashMap::new(), &pins);
+        let all = collect_switcher_candidates(&state, &HashMap::new(), &HashMap::new(), &pins);
 
         let by_hash1 = filter_switcher_candidates(all.clone(), "#1");
         assert_eq!(by_hash1.len(), 1);
         assert_eq!(by_hash1[0].lane_name.as_deref(), Some("lead"));
-        assert_eq!(by_hash1[0].repo_name, "vantage-point");
+        assert_eq!(by_hash1[0].repo_slug, "vantage-point");
 
         let by_hash = filter_switcher_candidates(all.clone(), "#2");
         assert_eq!(by_hash.len(), 1);
         assert_eq!(by_hash[0].lane_name.as_deref(), Some("gpui-switcher"));
-        assert_eq!(by_hash[0].repo_name, "vantage-point");
+        assert_eq!(by_hash[0].repo_slug, "vantage-point");
 
         let by_digit = filter_switcher_candidates(all.clone(), "2");
         assert_eq!(by_digit[0].lane_name.as_deref(), Some("gpui-switcher"));
@@ -1068,7 +1306,7 @@ mod tests {
     fn fuzzy_and_partial_scoring_matches_repo_sub_branch_now_and_stopped_repos() {
         let state = sample_state();
         let pins = sample_pins();
-        let all = collect_switcher_candidates(&state, &HashMap::new(), &pins);
+        let all = collect_switcher_candidates(&state, &HashMap::new(), &HashMap::new(), &pins);
 
         // Root lane figure search ("lead") hits both running root lanes
         let by_lead = filter_switcher_candidates(all.clone(), "lead");
@@ -1087,11 +1325,19 @@ mod tests {
         // Repo search ("vantage") hits all lanes in vantage-point
         let by_repo = filter_switcher_candidates(all.clone(), "vantage");
         assert_eq!(by_repo.len(), 2);
-        assert!(by_repo.iter().all(|c| c.repo_name == "vantage-point"));
+        assert!(by_repo.iter().all(|c| c.repo_slug == "vantage-point"));
+
+        // slug そのもの（"vantage-point"）でも、表示名（"Vantage Point" = AND の 2 語）でも当たる
+        let by_slug = filter_switcher_candidates(all.clone(), "vantage-point");
+        assert_eq!(by_slug.len(), 2);
+        let by_display = filter_switcher_candidates(all.clone(), "Vantage Point");
+        assert_eq!(by_display.len(), 2);
+        let by_slug_lane = filter_switcher_candidates(all.clone(), "vantage-point/gpui");
+        assert_eq!(by_slug_lane.len(), 1);
 
         // Subsequence match ("vp" matches "vantage-point")
         let fuzzy = filter_switcher_candidates(all.clone(), "vp");
-        assert!(fuzzy.iter().any(|c| c.repo_name == "vantage-point"));
+        assert!(fuzzy.iter().any(|c| c.repo_slug == "vantage-point"));
 
         // Branch match
         let by_branch = filter_switcher_candidates(all.clone(), "switcher-hud");
@@ -1104,13 +1350,13 @@ mod tests {
         // Now summary match (case-insensitive)
         let by_now = filter_switcher_candidates(all.clone(), "COLOR TOKEN");
         assert_eq!(by_now.len(), 1);
-        assert_eq!(by_now[0].repo_name, "creo-ui");
+        assert_eq!(by_now[0].repo_slug, "creo-ui");
 
         // Stopped repo match
         let stopped = filter_switcher_candidates(all.clone(), "stopped");
         assert_eq!(stopped.len(), 1);
         assert!(stopped[0].is_stopped_repo);
-        assert_eq!(stopped[0].repo_name, "stopped-lab");
+        assert_eq!(stopped[0].repo_slug, "stopped-lab");
 
         // Multi-token AND queries: "repo lane", "lane repo", "repo / lane", and "repo/lane"
         let multi = filter_switcher_candidates(all.clone(), "vantage sw");
@@ -1152,7 +1398,8 @@ mod tests {
                     None,
                 ),
             );
-        let competing = collect_switcher_candidates(&competing_state, &HashMap::new(), &pins);
+        let competing =
+            collect_switcher_candidates(&competing_state, &HashMap::new(), &HashMap::new(), &pins);
         let ranked = filter_switcher_candidates(competing, "vantage-point/gpui-switcher");
         assert!(ranked.len() >= 2);
         assert_eq!(ranked[0].lane_name.as_deref(), Some("gpui-switcher"));
@@ -1167,7 +1414,7 @@ mod tests {
         let state = sample_state();
         let pins = sample_pins();
         let unread = HashMap::from([("vp/lane/lead".to_string(), 2)]);
-        let cands = collect_switcher_candidates(&state, &unread, &pins);
+        let cands = collect_switcher_candidates(&state, &HashMap::new(), &unread, &pins);
         let vp_lead = cands
             .iter()
             .find(|c| c.address.as_deref() == Some("vp/lane/lead"))

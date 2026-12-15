@@ -210,6 +210,20 @@ pub enum AppEvent {
         prev_root: Option<u32>,
         error: String,
     },
+    /// session 名の保存を daemon に依頼する（sidebar は楽観更新済み）。
+    SessionSetTitle {
+        lane: String,
+        session: u32,
+        title: Option<String>,
+        prev_title: Option<String>,
+    },
+    SessionSetTitleFailed {
+        lane: String,
+        session: u32,
+        attempted: Option<String>,
+        prev_title: Option<String>,
+        error: String,
+    },
     ConversationSetSettings {
         lane: String,
         session: u64,
@@ -249,6 +263,7 @@ pub enum AppEvent {
         sidebar_form: String,
         right_sidebar_open: bool,
         right_sidebar_pct: Option<f64>,
+        rrail_drawer_width: Option<f64>,
     },
     DebugLogUnwatch,
     /// `generation` で退場直前の旧 tail が送った残 chunk を棄てる。

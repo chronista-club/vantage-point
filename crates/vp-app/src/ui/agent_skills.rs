@@ -458,8 +458,8 @@ pub fn discover_agent_skills_with_home(
             }
         }
         "vpcode" => {
+            // repo の `.vp/` は VP が所有する置き場（lanes/ と sub-files.kdl だけ）なので skill を探さない。
             if let Some(repo) = repo_cwd {
-                collector.scan_skills_dir(&repo.join(".vp/skills"), None, "repo (.vp)");
                 collector.scan_skills_dir(&repo.join(".agents/skills"), None, "repo (.agents)");
             }
             if let Some(home) = home_dir {
@@ -1286,6 +1286,32 @@ mod tests {
         let snap = discover_agent_skills_with_home(&ctx, Some(&home));
         let names: Vec<&str> = snap.skills.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["oc-skill", "shared-one"]);
+    }
+
+    #[test]
+    fn vpcode_does_not_treat_repo_dot_vp_as_a_skill_home() {
+        // `.vp/` は VP が所有する置き場（lanes/ と sub-files.kdl だけ）。repo の skill は `.agents/skills/`。
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        write_file(
+            &repo.join(".vp/skills/stray/SKILL.md"),
+            "---\nname: stray\ndescription: .vp に置かれた skill\n---\n",
+        );
+        write_file(
+            &repo.join(".agents/skills/repo-one/SKILL.md"),
+            "---\nname: repo-one\ndescription: repo shared skill\n---\n",
+        );
+
+        let ctx = SkillDiscoveryContext {
+            agent: "vpcode".to_string(),
+            repo_cwd: Some(repo),
+            live_slash_commands: Vec::new(),
+            live_command_docs: HashMap::new(),
+        };
+        let snap = discover_agent_skills_with_home(&ctx, Some(&home));
+        let names: Vec<&str> = snap.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["repo-one"]);
     }
 
     #[test]

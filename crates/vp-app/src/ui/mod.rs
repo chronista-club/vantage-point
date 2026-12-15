@@ -4,20 +4,28 @@ pub mod actions_panel;
 pub mod agent_skills;
 pub mod ambient_path;
 pub mod board_pane;
+pub mod buffer;
 pub mod devices_panel;
 pub mod editor_host;
-pub mod inspector_process;
 pub mod lane_hud;
 pub mod lane_switcher;
+pub mod lanes_layers;
 pub mod lanes_panel;
 pub mod lanes_tree;
 pub mod lrail;
 pub mod midi_navigation;
+pub mod repo_icon;
+pub mod repo_icon_luau;
 pub mod rrail;
+pub mod rrail_chains;
+pub mod rrail_inspector;
+pub mod rrail_subagents;
+pub mod session_title_edit;
 pub mod settings_panel;
 pub mod status_strip;
 pub mod titlebar;
 pub mod workspace;
+pub mod workspace_panes;
 pub mod world_panel;
 
 use std::collections::HashMap;
@@ -424,6 +432,7 @@ pub fn bind_shell_keys(cx: &mut App) {
     cx.bind_keys(section_keybindings(cfg!(target_os = "macos")));
     cx.bind_keys(promote_lead_keybindings(cfg!(target_os = "macos")));
     cx.bind_keys(switcher_context_keybindings());
+    buffer::bind_rich_text_keys(cx);
 
     cx.set_menus(vec![
         Menu {
@@ -540,19 +549,30 @@ pub struct VpShell {
     pub(crate) active_section: NavSection,
     pub(crate) sidebar_open: bool,
     pub(crate) sidebar_motion: SidebarMotionState,
-    pub(crate) lanes_scroll: ScrollHandle,
-    pub(crate) chat_scroll: ScrollHandle,
-    pub(crate) chat_input: Entity<CreoTextarea>,
+    /// Chat ペイン（`(lane, session)`）ごとの timeline の ScrollHandle。並列表示で衝突させない。
+    pub(crate) chat_scrolls: HashMap<crate::chat::view::ChatPaneKey, ScrollHandle>,
+    /// Chat ペインごとの composer 入力欄。送信先は作成時に束縛した `(lane, session)`。
+    pub(crate) chat_inputs: HashMap<crate::chat::view::ChatPaneKey, Entity<CreoTextarea>>,
     pub(crate) chat_ui: crate::chat::view::ChatUiState,
+    /// Workspace の並列ペインのスプリッタをドラッグ中なら、その状態。
+    pub(crate) pane_drag: Option<workspace_panes::PaneDragState>,
+    /// lane ごとの UI の focus（表示中の pane の中でどれを強調・操作対象にするか）。クライアントが正本で、
+    /// daemon へは片方向で伝える（daemon の snapshot で上書きしない）。
+    pub(crate) ui_focused_session: HashMap<String, u32>,
+    /// session 名のインライン編集中の状態（無ければ通常表示）。
+    pub(crate) session_title_edit: Option<session_title_edit::SessionTitleEdit>,
+    /// 並列ペイン領域の実寸（直前フレームの prepaint で測る）。ドラッグ量の正規化に使う。
+    pub(crate) pane_area_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pub(crate) terminal_views:
         HashMap<(String, u32), Entity<crate::terminal::view::TerminalSessionView>>,
     pub(crate) board_ui: board_pane::BoardUiState,
     pub(crate) rrail_ui: rrail::RrailUiState,
     pub(crate) editor_host: Entity<creo_ui_gpui::CreoEditorHost>,
-    pub(crate) inspector_proc: inspector_process::InspectorProcessManager,
-    pub(crate) inspector_watch_task: Option<gpui::Task<()>>,
-    pub(crate) inspector_watch_gen: u64,
+    pub(crate) inspector_view: Entity<rrail_inspector::RrailInspectorView>,
+    pub(crate) gear_shutdown_slot: rrail_inspector::SharedGearShutdownSlot,
     pub(crate) lanes_panel: lanes_panel::LanesPanelState,
+    /// repo ごとの `.vp.kdl`（表示名・アイコン）のスロットル付きキャッシュ。描画（`&self`）から引くので RefCell。
+    pub(crate) repo_icons: std::cell::RefCell<repo_icon::RepoIconCache>,
     pub(crate) lane_switcher: lane_switcher::LaneSwitcherState,
     pub(crate) lane_hud: lane_hud::LaneSwitchHudState,
     pub(crate) actions_panel: actions_panel::ActionsPanelState,
@@ -567,6 +587,7 @@ impl VpShell {
         runtime: WindowRuntime,
         ui: UiState,
         event_rx: async_channel::Receiver<RoutedEvent<AppEvent>>,
+        gear_shutdown_slot: rrail_inspector::SharedGearShutdownSlot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -585,45 +606,58 @@ impl VpShell {
             .shell_layout()
             .is_some_and(|layout| layout.right_sidebar_open);
 
-        let weak = cx.weak_entity();
-        let chat_input = cx.new(|cx| {
-            CreoTextarea::new(
-                "アクティブ Lane へメッセージを送信（Enter 送信 / Shift+Enter 改行）…",
-                cx,
-            )
-            .with_submit_mode(TextareaSubmitMode::EnterSubmits)
-            .with_rows(2, Some(6))
-            .on_submit(move |text, window, cx| {
-                let prompt = text.to_string();
-                let weak = weak.clone();
-                // Defer past `CreoTextarea::emit_submit`'s exclusive entity lease so
-                // `submit_chat_prompt` can safely clear the textarea without re-entrant panic.
-                window.defer(cx, move |window, cx| {
-                    let _ = weak.update(cx, |shell, cx| {
-                        shell.submit_chat_prompt(prompt, window, cx);
-                    });
-                });
-            })
-        });
-
-        let mut last_send_gate = (true, false);
-        cx.observe(&chat_input, move |_shell, textarea, cx| {
-            let ta = textarea.read(cx);
-            let next_gate = (ta.text().trim().is_empty(), ta.is_composing());
-            if next_gate != last_send_gate {
-                last_send_gate = next_gate;
-                cx.notify();
-            }
-        })
-        .detach();
-
-        let initial_sidebar_width = ui
+        let initial_rrail_width = ui
             .persist
             .session
             .shell_layout()
-            .map_or(DEFAULT_SIDEBAR_WIDTH_PX, |l| l.sidebar_width as f32);
-        let editor_host = editor_host::init_vp_editor_host(initial_sidebar_width, cx);
-        cx.observe(&editor_host, |shell, _, cx| {
+            .and_then(|layout| layout.rrail_drawer_width)
+            .map_or(rrail::RRAIL_DRAWER_WIDTH_PX, |w| w as f32);
+        let mut initial_rrail_ui =
+            rrail::RrailUiState::new_with_width(right_open, initial_rrail_width);
+        // 起動時のアクティブタブに専用幅があれば、表示幅はそれから始める（ベース幅はそのまま）
+        if let Some(w) = ui.settings.rrail_tab_width(initial_rrail_ui.active_tab) {
+            initial_rrail_ui.drawer_width = w;
+        }
+
+        // GPUI 版には左サイドバーのドラッグリサイズが無い。旧 WebView 時代の session.json の
+        // sidebar_width を読むと既定値が効かなくなるため、常に既定幅で初期化する。
+        let editor_host =
+            editor_host::init_vp_editor_host(DEFAULT_SIDEBAR_WIDTH_PX, initial_rrail_width, cx);
+        let initial_active_lane = ui.sidebar_state.active_lane_address.clone();
+        let inspector_slot = gear_shutdown_slot.clone();
+        let inspector_view = cx.new(move |_cx| {
+            rrail_inspector::RrailInspectorView::new(inspector_slot, initial_active_lane.as_deref())
+        });
+        cx.observe(&inspector_view, |_shell, _, cx| {
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&editor_host, |shell, host, cx| {
+            let mode = host.read(cx).mode();
+            let metrics = editor_host::metrics_from_core(host.read(cx).core());
+            // Live Editor の値はベース幅（共通幅）。表示幅と比べるとタブ専用幅で上書きしてしまう。
+            if shell.rrail_ui.drawer_resize_drag.is_none()
+                && (metrics.rrail_drawer_width - shell.rrail_ui.base_drawer_width).abs() >= 0.5
+            {
+                shell.rrail_ui.base_drawer_width = metrics.rrail_drawer_width;
+                // 専用幅の無いタブを表示中で、Transition 中でもないときだけ表示幅も追従させる
+                let follows_base = shell
+                    .ui
+                    .settings
+                    .rrail_tab_width(shell.rrail_ui.active_tab)
+                    .is_none();
+                if follows_base && shell.rrail_ui.width_transition.is_none() {
+                    shell.rrail_ui.drawer_width = metrics.rrail_drawer_width;
+                }
+                shell.persist_rrail_layout();
+            }
+            if mode == creo_ui_gpui::EditorMode::On {
+                let open = shell.rrail_ui.open;
+                let tab = shell.rrail_ui.active_tab;
+                shell.inspector_view.update(cx, |view, cx| {
+                    view.sync_lazy_hub(open, tab, mode, cx);
+                });
+            }
             shell.sync_midi_feedback(cx);
             cx.notify();
         })
@@ -676,6 +710,7 @@ impl VpShell {
                 shell.sync_midi_feedback(cx);
             } else {
                 shell.midi_nav.clear_held();
+                shell.end_rrail_resize_drag(cx);
             }
             on_window::focused(&mut shell.ui, &shell.runtime, active);
         })
@@ -685,8 +720,8 @@ impl VpShell {
         let close_weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             let metrics = capture_window_metrics(window);
-            let _ = close_weak.update(cx, |shell, _cx| {
-                shell.stop_inspector_process();
+            let _ = close_weak.update(cx, |shell, cx| {
+                shell.shutdown_inspector_hardware(cx);
                 shell.board_ui.teardown();
                 shell.midi_target.close(shell.runtime.window_id);
                 shell.midi_nav.clear_held();
@@ -735,18 +770,21 @@ impl VpShell {
             active_section: NavSection::Lanes,
             sidebar_open,
             sidebar_motion: SidebarMotionState::default(),
-            lanes_scroll: ScrollHandle::new(),
-            chat_scroll: ScrollHandle::new(),
-            chat_input,
+            chat_scrolls: HashMap::new(),
+            chat_inputs: HashMap::new(),
             chat_ui: crate::chat::view::ChatUiState::default(),
+            pane_drag: None,
+            ui_focused_session: HashMap::new(),
+            session_title_edit: None,
+            pane_area_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             terminal_views: HashMap::new(),
             board_ui,
-            rrail_ui: rrail::RrailUiState::new(right_open),
+            rrail_ui: initial_rrail_ui,
             editor_host,
-            inspector_proc: inspector_process::InspectorProcessManager::new(),
-            inspector_watch_task: None,
-            inspector_watch_gen: 0,
+            inspector_view,
+            gear_shutdown_slot,
             lanes_panel,
+            repo_icons: std::cell::RefCell::default(),
             lane_switcher,
             lane_hud: lane_hud::LaneSwitchHudState::default(),
             actions_panel,
@@ -761,6 +799,12 @@ impl VpShell {
         let mut should_quit = false;
         let mut follow_up_ipc: Vec<String> = Vec::new();
         let mut wire_unread_updates: Vec<(String, usize)> = Vec::new();
+        // needs_you の「発生」を熱イベントにするため、batch の前の集合と、知っている lane を覚えておく
+        let needs_you_before = crate::app::on_lanes::needs_you_lanes(
+            &self.ui.sidebar_state,
+            &self.ui.wire_unread_counts,
+        );
+        let known_lanes_before = crate::app::on_lanes::known_lane_addrs(&self.ui.sidebar_state);
         let mut saw_settings_fetched = false;
         let mut saw_activity_update = false;
         let mut saw_gears_event = false;
@@ -834,12 +878,29 @@ impl VpShell {
         for (addr, unread) in wire_unread_updates {
             self.ui.wire_unread_counts.insert(addr, unread);
         }
+        let needs_you_after = crate::app::on_lanes::needs_you_lanes(
+            &self.ui.sidebar_state,
+            &self.ui.wire_unread_counts,
+        );
+        for lane in crate::app::on_lanes::needs_you_onsets(
+            &needs_you_before,
+            &needs_you_after,
+            &known_lanes_before,
+        ) {
+            crate::app::on_lanes::note_lane_heat(
+                &mut self.ui,
+                &lane,
+                lanes_layers::HeatKind::NeedsYou,
+            );
+        }
         if saw_settings_fetched {
             let confirmed =
                 crate::app::on_sidebar::confirmed_daemon_seq(self.ui.last_daemon_settings.as_ref());
             self.settings_panel.on_daemon_settings_fetched(confirmed);
         }
         if saw_activity_update {
+            // Chains: 既存の 5 秒 tick に相乗りして runs dir の mtime だけを見る（design 98）
+            self.chains_ground_check(cx);
             self.actions_panel.sync_from_daemon(
                 &self.ui.sidebar_state.activity.actions_scope,
                 self.ui.sidebar_state.activity.actions_rev,
@@ -853,7 +914,7 @@ impl VpShell {
             }
         }
         if should_quit {
-            self.stop_inspector_process();
+            self.shutdown_inspector_hardware(cx);
             self.board_ui.teardown();
             self.ui.persist.save();
             cx.quit();
@@ -881,6 +942,7 @@ impl VpShell {
         }
         self.flush_pending_followups();
         self.sync_rrail_subscriptions();
+        self.sync_inspector_active_lane(cx);
         self.ensure_active_board_loaded();
         self.sync_midi_feedback(cx);
         if saw_gears_event
@@ -906,6 +968,7 @@ impl VpShell {
         if section == NavSection::Devices && prev != NavSection::Devices {
             self.remember_active_lane_for_devices();
             self.send_sidebar_ipc(r#"{"t":"devices:select"}"#);
+            self.sync_inspector_active_lane(cx);
             self.refresh_midi_devices(cx);
         } else if prev == NavSection::Devices && section != NavSection::Devices {
             self.devices_panel.pending_takeover = None;
@@ -929,6 +992,7 @@ impl VpShell {
                     .to_string();
                     self.send_sidebar_ipc(&msg);
                     self.sync_rrail_subscriptions();
+                    self.sync_inspector_active_lane(cx);
                 }
             }
         }
@@ -961,12 +1025,8 @@ impl VpShell {
         }
         self.sidebar_motion
             .on_sidebar_visibility_change(was_open, self.sidebar_open);
-        let width = self
-            .ui
-            .persist
-            .session
-            .shell_layout()
-            .map_or(f64::from(DEFAULT_SIDEBAR_WIDTH_PX), |l| l.sidebar_width);
+        let width =
+            f64::from(editor_host::read_editor_metrics(&self.editor_host, cx).sidebar_width);
         let right_open = self
             .ui
             .persist
@@ -989,6 +1049,8 @@ impl VpShell {
                 },
                 right_sidebar_open: right_open,
                 right_sidebar_pct: right_pct,
+                // 保存するのはベース幅（タブ専用幅で共通幅を汚さない）
+                rrail_drawer_width: Some(f64::from(self.rrail_ui.base_drawer_width)),
             },
             &mut self.ui,
             &self.runtime,
@@ -1013,6 +1075,7 @@ impl VpShell {
         .to_string();
         self.send_sidebar_ipc(&msg);
         self.sync_rrail_subscriptions();
+        self.sync_inspector_active_lane(cx);
         self.ensure_active_board_loaded();
         cx.notify();
     }
@@ -1051,6 +1114,7 @@ impl VpShell {
         .to_string();
         self.send_sidebar_ipc(&msg);
         self.sync_rrail_subscriptions();
+        self.sync_inspector_active_lane(cx);
         self.ensure_active_board_loaded();
         self.sync_midi_feedback(cx);
         if lane_hud::should_trigger_lane_switch_hud(
@@ -1099,9 +1163,52 @@ impl VpShell {
         cx.notify();
     }
 
+    /// session 名を変える（GUI のダブルクリック編集・chat の `/rename` の共通入口）。
+    /// `session` 省略時は UI で今見ている session。`title` が None / 空なら既定名に戻す。
+    pub(crate) fn set_session_title(
+        &mut self,
+        lane: String,
+        session: Option<u32>,
+        title: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let title = workspace::preview_session_title(title.as_deref());
+        let Some(session) = session.or_else(|| {
+            self.ui
+                .sidebar_state
+                .lanes_by_repo
+                .values()
+                .flatten()
+                .find(|l| l.address.key() == lane)
+                .map(|l| workspace::ui_focus_for_lane(&self.ui_focused_session, l))
+        }) else {
+            return;
+        };
+        let Some(prev_title) = workspace::apply_optimistic_session_title(
+            &mut self.ui.sidebar_state,
+            &lane,
+            session,
+            title.clone(),
+        ) else {
+            return;
+        };
+        dispatch_window_event(
+            AppEvent::SessionSetTitle {
+                lane,
+                session,
+                title,
+                prev_title,
+            },
+            &mut self.ui,
+            &self.runtime,
+        );
+        cx.notify();
+    }
+
     pub(crate) fn promote_active_focused_session_to_lead(&mut self, cx: &mut Context<Self>) {
         let Some((addr, focused_key)) = workspace::resolve_active_focused_promote_target(
             &self.ui.sidebar_state,
+            &self.ui_focused_session,
             self.lane_switcher.open,
             self.active_section == NavSection::Devices,
         ) else {
@@ -1183,6 +1290,23 @@ impl VpShell {
         cx.notify();
     }
 
+    /// Chat のユーザーアイコンを切り替えて `vp-app.toml` に保存する。
+    pub(crate) fn set_user_chat_icon(
+        &mut self,
+        icon: crate::chat::user_icon::UserChatIcon,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ui.settings.user_chat_icon.as_deref() == Some(icon.slug()) {
+            return;
+        }
+        self.ui.settings.user_chat_icon = Some(icon.slug().to_string());
+        if let Err(err) = self.ui.settings.save() {
+            tracing::warn!(error = %err, "failed to save user_chat_icon to vp-app.toml");
+            self.ui.last_error = Some(format!("表示設定の保存に失敗しました: {err}"));
+        }
+        cx.notify();
+    }
+
     pub(crate) fn ensure_terminal_view(
         &mut self,
         lane: &str,
@@ -1238,22 +1362,119 @@ impl VpShell {
         format!("{prefix}-{req_seq}")
     }
 
-    pub(crate) fn submit_chat_prompt(
+    /// `(lane, session)` の composer 入力欄。無ければ作る（送信先はこの `(lane, session)` に固定）。
+    pub(crate) fn chat_input_for(
         &mut self,
-        prompt: String,
-        window: &mut Window,
+        lane: &str,
+        session: u32,
+        cx: &mut Context<Self>,
+    ) -> Entity<CreoTextarea> {
+        let key = (lane.to_string(), session);
+        if let Some(existing) = self.chat_inputs.get(&key) {
+            return existing.clone();
+        }
+        let weak = cx.weak_entity();
+        let submit_lane = lane.to_string();
+        let input = cx.new(|cx| {
+            CreoTextarea::new(
+                "このセッションへメッセージを送信（Enter 送信 / Shift+Enter 改行）…",
+                cx,
+            )
+            .with_submit_mode(TextareaSubmitMode::EnterSubmits)
+            // 1 行から始める。上限（window 高さの約 50%）は描画時に `sync_composer_max_rows` が掛け直す
+            .with_rows(1, Some(crate::chat::composer_input::COMPOSER_MIN_MAX_ROWS))
+            .on_submit(move |text, window, cx| {
+                let prompt = text.to_string();
+                let weak = weak.clone();
+                let lane = submit_lane.clone();
+                // Defer past `CreoTextarea::emit_submit`'s exclusive entity lease so
+                // `submit_chat_prompt_for` can safely clear the textarea without re-entrant panic.
+                window.defer(cx, move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.submit_chat_prompt_for(
+                            &lane,
+                            session,
+                            prompt,
+                            crate::chat::model::SubmitIntent::Primary,
+                            window,
+                            cx,
+                        );
+                    });
+                });
+            })
+        });
+
+        let mut last_send_gate = (true, false);
+        // Slash 補完の絞り込み語。打鍵ごとに変わるので、送信可否とは別に観測して再描画する。
+        let mut last_slash_query: Option<String> = None;
+        let observe_lane = lane.to_string();
+        cx.observe(&input, move |shell, textarea, cx| {
+            let ta = textarea.read(cx);
+            let next_gate = (ta.text().trim().is_empty(), ta.is_composing());
+            let next_query = crate::chat::slash::slash_query(ta.text()).map(str::to_owned);
+            let mut dirty = false;
+            if next_gate != last_send_gate {
+                last_send_gate = next_gate;
+                dirty = true;
+            }
+            if next_query != last_slash_query {
+                shell.on_chat_slash_query_changed(
+                    &observe_lane,
+                    session,
+                    next_query.as_deref(),
+                    cx,
+                );
+                last_slash_query = next_query;
+                dirty = true;
+            }
+            if dirty {
+                cx.notify();
+            }
+        })
+        .detach();
+        self.chat_inputs.insert(key, input.clone());
+        input
+    }
+
+    /// `(lane, session)` の composer の現在の文字列（入力欄がまだ無ければ空）。
+    pub(crate) fn chat_input_text(&self, lane: &str, session: u32, cx: &App) -> String {
+        self.chat_inputs
+            .get(&(lane.to_string(), session))
+            .map(|input| input.read(cx).text().to_string())
+            .unwrap_or_default()
+    }
+
+    /// `(lane, session)` の timeline の ScrollHandle（無ければ作る。clone は同じ handle を指す）。
+    pub(crate) fn chat_scroll_for(&mut self, lane: &str, session: u32) -> ScrollHandle {
+        self.chat_scrolls
+            .entry((lane.to_string(), session))
+            .or_default()
+            .clone()
+    }
+
+    /// `lane` の消えた session の composer・スクロール・添付の状態を捨てる。
+    pub(crate) fn prune_chat_pane_state(&mut self, lane: &str, live_keys: &[u32]) {
+        let keep = |(l, s): &crate::chat::view::ChatPaneKey| l != lane || live_keys.contains(s);
+        self.chat_inputs.retain(|k, _| keep(k));
+        self.chat_scrolls.retain(|k, _| keep(k));
+        self.chat_ui.scrolls.retain_sessions(lane, live_keys);
+        self.chat_ui.retain_sessions(lane, live_keys);
+    }
+
+    pub(crate) fn request_chat_scroll_to_bottom(&mut self, lane: &str, session: u32) {
+        self.chat_ui.scrolls.request_scroll_to_bottom(lane, session);
+        if let Some(handle) = self.chat_scrolls.get(&(lane.to_string(), session)) {
+            handle.scroll_to_bottom();
+        }
+    }
+
+    pub(crate) fn scroll_chat_to_bottom(
+        &mut self,
+        lane: &str,
+        session: u32,
         cx: &mut Context<Self>,
     ) {
-        self.submit_chat_prompt_with_attachments(prompt, window, cx);
-    }
-
-    pub(crate) fn request_chat_scroll_to_bottom(&mut self) {
-        self.chat_ui.scroll.request_scroll_to_bottom();
-        self.chat_scroll.scroll_to_bottom();
-    }
-
-    pub(crate) fn scroll_chat_to_bottom(&mut self, cx: &mut Context<Self>) {
-        self.request_chat_scroll_to_bottom();
+        self.request_chat_scroll_to_bottom(lane, session);
         cx.notify();
     }
 
@@ -1287,8 +1508,22 @@ impl VpShell {
         );
     }
 
+    pub(crate) fn sync_inspector_active_lane(&mut self, cx: &mut Context<Self>) {
+        let active_lane = self.ui.sidebar_state.active_lane_address.clone();
+        self.inspector_view.update(cx, |view, cx| {
+            view.sync_shell_active_lane(active_lane.as_deref(), cx);
+        });
+    }
+
+    pub(crate) fn shutdown_inspector_hardware(&mut self, cx: &mut Context<Self>) {
+        self.inspector_view.update(cx, |view, _cx| {
+            view.shutdown_hardware_blocking();
+        });
+        rrail_inspector::shutdown_gear_slot_blocking(&self.gear_shutdown_slot);
+    }
+
     fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
-        self.stop_inspector_process();
+        self.shutdown_inspector_hardware(cx);
         self.board_ui.teardown();
         let metrics = capture_window_metrics(window);
         self.ui.persist.save_on_quit(metrics);
@@ -1446,6 +1681,11 @@ impl Render for VpShell {
             .relative()
             .key_context(SHELL_KEY_CONTEXT)
             .track_focus(&self.focus_handle)
+            // GPUI 側の押下で Board 子 WKWebView から firstResponder を取り戻す
+            // （WKWebView 内のクリックは AppKit hitTest で直接 WKWebView に入るので、ここは発火しない）
+            .capture_any_mouse_down(cx.listener(|shell, _ev, _win, _cx| {
+                shell.board_ui.focus_parent();
+            }))
             .on_action(cx.listener(Self::on_quit))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_rrail))
@@ -1548,6 +1788,84 @@ impl Render for VpShell {
         }
 
         creo_ui_gpui::apply_creo_ui_font(root, window, cx)
+    }
+}
+
+impl VpShell {
+    /// Markdown 内のリンククリックを処理する。
+    ///
+    /// - `https://` / `http://`: 既存の [`Self::open_external_url`]（`webbrowser::open`）
+    /// - `file://`: 現在アクティブなレーンの workdir 配下の通常ファイルであれば、
+    ///   既存の [`Self::open_code_file`] で R-Rail の Code ビューアに開く
+    pub(crate) fn open_markdown_link(
+        &mut self,
+        preferred_lane: Option<&str>,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match buffer::classify_markdown_link(url) {
+            buffer::MarkdownLinkTarget::ExternalUrl(target) => {
+                self.open_external_url(target);
+            }
+            buffer::MarkdownLinkTarget::FilePath { path, .. } => {
+                if let Some((lane_addr, rel_path)) =
+                    self.resolve_file_link_in_active_lane(preferred_lane, &path)
+                {
+                    let was_open = self.rrail_ui.open;
+                    let changed = self.rrail_ui.active_tab != rrail::RrailTab::Code;
+                    self.rrail_ui.open = true;
+                    self.rrail_ui.active_tab = rrail::RrailTab::Code;
+                    // ユーザーのリンククリック起点なので、Code タブの幅へ寄せる
+                    if changed || !was_open {
+                        self.apply_rrail_tab_width(was_open, cx);
+                    }
+                    self.sync_rrail_subscriptions();
+                    self.open_code_file(lane_addr, rel_path, cx);
+                } else {
+                    tracing::debug!(
+                        path = %path.display(),
+                        "markdown file:// link is outside active lane workdir or not a regular file (ignored)"
+                    );
+                }
+            }
+            buffer::MarkdownLinkTarget::Unsupported => {
+                tracing::debug!(url = %url, "unsupported markdown link scheme (ignored)");
+            }
+        }
+    }
+
+    /// `rrail.rs` の Code ビューアは `active_lane_address` と一致する `last_code_file` のみ
+    /// 表示するため、現在アクティブなレーンの workdir 配下に限定して解決する。
+    fn resolve_file_link_in_active_lane(
+        &self,
+        preferred_lane: Option<&str>,
+        target: &std::path::Path,
+    ) -> Option<(String, String)> {
+        let active_lane = self.ui.sidebar_state.active_lane_address.as_deref()?;
+        if let Some(preferred) = preferred_lane
+            && preferred != active_lane
+        {
+            return None;
+        }
+        let cwd =
+            crate::app::lane_view::lookup_lane_cwd_by_address(&self.ui.sidebar_state, active_lane)?;
+        let rel = buffer::resolve_path_within_workdir(&cwd, target)?;
+        Some((active_lane.to_string(), rel))
+    }
+
+    /// [`buffer::BufferRenderContext::with_on_link`] へ渡すリンククリックハンドラを生成する。
+    pub(crate) fn markdown_link_handler(
+        preferred_lane: Option<String>,
+        cx: &Context<Self>,
+    ) -> buffer::LinkClickHandler {
+        let weak = cx.weak_entity();
+        std::rc::Rc::new(move |url: &str, _window: &mut Window, cx: &mut App| {
+            let url_owned = url.to_string();
+            let lane_owned = preferred_lane.clone();
+            let _ = weak.update(cx, |shell, cx| {
+                shell.open_markdown_link(lane_owned.as_deref(), &url_owned, cx);
+            });
+        })
     }
 }
 

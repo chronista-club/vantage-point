@@ -63,6 +63,9 @@ pub fn run() -> anyhow::Result<()> {
         return Ok(());
     };
 
+    let gear_shutdown_slot = crate::ui::rrail_inspector::new_gear_shutdown_slot();
+    let exit_gear_slot = gear_shutdown_slot.clone();
+
     // macOS の `gpui_platform_macos` は `[GPUIApplication sharedApplication]` がプロセス内で
     // 最初に生成されることを前提とする（先に素の `NSApplication` が作られると `platform ivar
     // is missing` でパニックする）。AppKit に触れる初期化（tray / icon 等）を含む `boot::boot()`
@@ -89,6 +92,15 @@ pub fn run() -> anyhow::Result<()> {
             if cx.windows().is_empty() {
                 cx.quit();
             }
+        })
+        .detach();
+
+        let quit_gear_slot = gear_shutdown_slot.clone();
+        cx.on_app_quit(move |cx| {
+            let slot = quit_gear_slot.clone();
+            cx.background_executor().spawn(async move {
+                crate::ui::rrail_inspector::shutdown_gear_slot_blocking(&slot);
+            })
         })
         .detach();
 
@@ -128,8 +140,9 @@ pub fn run() -> anyhow::Result<()> {
             ..Default::default()
         };
 
+        let shell_gear_slot = gear_shutdown_slot.clone();
         let open_task = cx.open_window(options, move |window, cx| {
-            cx.new(|cx| crate::ui::VpShell::new(runtime, ui, event_rx, window, cx))
+            cx.new(|cx| crate::ui::VpShell::new(runtime, ui, event_rx, shell_gear_slot, window, cx))
         });
         cx.spawn(async move |cx| match open_task.await {
             Ok(_) => {
@@ -143,6 +156,10 @@ pub fn run() -> anyhow::Result<()> {
         .detach();
         cx.activate(true);
     });
+
+    // Guarantee synchronous LNX gear lease release before process exit even if `application().run`
+    // exits immediately after the last window closes.
+    crate::ui::rrail_inspector::shutdown_gear_slot_blocking(&exit_gear_slot);
 
     Ok(())
 }
@@ -255,12 +272,14 @@ pub(crate) fn dispatch_window_event(
             sidebar_form,
             right_sidebar_open,
             right_sidebar_pct,
+            rrail_drawer_width,
         } => on_window::shell_layout(
             ui,
             sidebar_width,
             sidebar_form,
             right_sidebar_open,
             right_sidebar_pct,
+            rrail_drawer_width,
         ),
         AppEvent::DebugLogWatch { source } => on_misc::debug_log_watch(ui, &proxy, source),
         AppEvent::DebugLogUnwatch => on_misc::debug_log_unwatch(ui),
@@ -298,7 +317,20 @@ pub(crate) fn dispatch_window_event(
             lane,
             session,
             data,
-        } => on_terminal::terminal_write(ui, lane, session, data),
+        } => {
+            // 見ているだけの操作（alt-screen のホイール = 矢印キー、画面クリア）は熱にしない
+            let passive = crate::terminal::emulator::decode_pty_base64(&data)
+                .map(|bytes| crate::ui::lanes_layers::is_passive_console_bytes(&bytes))
+                .unwrap_or(true);
+            if !passive {
+                on_lanes::note_lane_heat(
+                    ui,
+                    &lane,
+                    crate::ui::lanes_layers::HeatKind::ConsoleInput,
+                );
+            }
+            on_terminal::terminal_write(ui, lane, session, data);
+        }
         AppEvent::TerminalResize {
             lane,
             session,
@@ -332,16 +364,19 @@ pub(crate) fn dispatch_window_event(
             session: chat_session,
             images,
             request_id,
-        } => on_conversation::conversation_submit(
-            ui,
-            boot,
-            &async_action_proxy,
-            lane,
-            prompt,
-            chat_session,
-            images,
-            request_id,
-        ),
+        } => {
+            on_lanes::note_lane_heat(ui, &lane, crate::ui::lanes_layers::HeatKind::ChatSubmit);
+            on_conversation::conversation_submit(
+                ui,
+                boot,
+                &async_action_proxy,
+                lane,
+                prompt,
+                chat_session,
+                images,
+                request_id,
+            );
+        }
         AppEvent::ConversationRespond {
             lane,
             request_id,
@@ -408,6 +443,21 @@ pub(crate) fn dispatch_window_event(
             attempted_session,
             prev_root,
             error,
+        ),
+        AppEvent::SessionSetTitle {
+            lane,
+            session,
+            title,
+            prev_title,
+        } => on_conversation::session_set_title(ui, boot, lane, session, title, prev_title),
+        AppEvent::SessionSetTitleFailed {
+            lane,
+            session,
+            attempted,
+            prev_title,
+            error,
+        } => on_conversation::session_set_title_failed(
+            ui, lane, session, attempted, prev_title, error,
         ),
         AppEvent::ConversationSetSettings {
             lane,

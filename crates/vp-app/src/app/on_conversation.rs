@@ -421,9 +421,11 @@ pub(super) fn console_new_session(
     mode: Option<String>,
 ) {
     let Some(path) = resolve_repo_path_for_lane(&ui.sidebar_state, &lane) else {
+        // カウンタは repo を解決できてから数えるので、ここで戻す必要はない
         tracing::warn!("console:new_session skip — lane の repo 解決失敗 (lane={lane})");
         return;
     };
+    note_new_session_requested(ui, &lane);
     let want_chat = console_new_session_wants_chat(
         &ui.sidebar_state,
         &lane,
@@ -432,6 +434,7 @@ pub(super) fn console_new_session(
     );
     if want_chat {
         let conn = boot.daemon_conn.clone();
+        let fail_proxy = async_action_proxy.clone();
         boot.rt_handle.spawn(async move {
             let agent = match engine {
                 Some(e) => Some(e),
@@ -460,6 +463,8 @@ pub(super) fn console_new_session(
                 daemon_repo_request(&conn, &path, "conversation_session_create", create).await
             {
                 tracing::warn!("console:new_session（chat）session_create 失敗 (lane={lane}): {e}");
+                // 届かない session の分のカウンタを戻す（Console と同じ失敗通知に乗せる）
+                let _ = fail_proxy.send_event(AppEvent::ConsoleNewSessionFailed { lane, error: e });
                 return;
             }
             tracing::info!("console:new_session ok（chat, new draft）: lane={lane}");
@@ -518,7 +523,30 @@ pub(super) fn console_new_session(
     }
 }
 
+/// `+` から session を 1 つ作り始めた（届いた新しい session を Workspace が solo にするための数）。
+pub(super) fn note_new_session_requested(ui: &mut UiState, lane: &str) {
+    *ui.pending_new_sessions.entry(lane.to_string()).or_insert(0) += 1;
+}
+
+/// 消えた lane のカウンタを捨てる（届かないまま残らないように）。
+pub(super) fn retain_pending_new_sessions_for_live_lanes(ui: &mut UiState) {
+    let state = &ui.sidebar_state;
+    ui.pending_new_sessions.retain(|lane, _| {
+        state
+            .lanes_by_repo
+            .values()
+            .flatten()
+            .any(|l| &l.address.key() == lane)
+    });
+}
+
 pub(super) fn console_new_session_failed(ui: &mut UiState, lane: String, error: String) {
+    if let Some(count) = ui.pending_new_sessions.get_mut(&lane) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            ui.pending_new_sessions.remove(&lane);
+        }
+    }
     ui.pending_new_tui_lanes.remove(&lane);
     let has_tui = ui
         .sidebar_state
@@ -530,7 +558,7 @@ pub(super) fn console_new_session_failed(ui: &mut UiState, lane: String, error: 
     if !has_tui {
         ui.sessions.terminal_sessions.remove(&lane);
     }
-    ui.last_error = Some(format!("{lane}: コンソール作成に失敗しました: {error}"));
+    ui.last_error = Some(format!("{lane}: セッション作成に失敗しました: {error}"));
 }
 
 pub(super) fn console_switch_root(
@@ -623,6 +651,63 @@ pub(super) fn console_switch_root_failed(
     }
     ui.last_error = Some(format!(
         "{lane} #{attempted_session}: Lead に昇格できませんでした: {error}"
+    ));
+}
+
+pub(super) fn session_set_title(
+    ui: &mut UiState,
+    boot: &WindowRuntime,
+    lane: String,
+    session: u32,
+    title: Option<String>,
+    prev_title: Option<String>,
+) {
+    let Some(path) = resolve_repo_path_for_lane(&ui.sidebar_state, &lane) else {
+        session_set_title_failed(
+            ui,
+            lane,
+            session,
+            title,
+            prev_title,
+            "Lane が見つかりません".to_string(),
+        );
+        return;
+    };
+    let conn = boot.daemon_conn.clone();
+    let proxy = boot.proxy.clone();
+    boot.rt_handle.spawn(async move {
+        let payload = serde_json::json!({ "lane": &lane, "session": session, "title": &title });
+        // 成功時の正規化後の値は、daemon が `Diff::Update` を契機に再配信する lane snapshot で届く。
+        if let Err(e) = daemon_repo_request(&conn, &path, "session_set_title", payload).await {
+            tracing::warn!("session_set_title 失敗 (lane={lane} session={session}): {e}");
+            let _ = proxy.send_event(AppEvent::SessionSetTitleFailed {
+                lane,
+                session,
+                attempted: title,
+                prev_title,
+                error: e,
+            });
+        }
+    });
+}
+
+pub(super) fn session_set_title_failed(
+    ui: &mut UiState,
+    lane: String,
+    session: u32,
+    attempted: Option<String>,
+    prev_title: Option<String>,
+    error: String,
+) {
+    crate::ui::workspace::rollback_session_title(
+        &mut ui.sidebar_state,
+        &lane,
+        session,
+        attempted.as_deref(),
+        prev_title,
+    );
+    ui.last_error = Some(format!(
+        "{lane} #{session}: 名前を変更できませんでした: {error}"
     ));
 }
 
@@ -1048,6 +1133,45 @@ mod tests {
             ui.sessions.terminal_sessions.contains_key("vp/lane/lead"),
             "adding a TUI shell session must spawn terminal_sessions for the lane"
         );
+    }
+
+    #[test]
+    fn pending_new_session_counter_counts_requests_and_failures_give_them_back() {
+        let mut ui = test_ui();
+        note_new_session_requested(&mut ui, "vp/lane/lead");
+        note_new_session_requested(&mut ui, "vp/lane/lead");
+        assert_eq!(ui.pending_new_sessions.get("vp/lane/lead"), Some(&2));
+
+        console_new_session_failed(&mut ui, "vp/lane/lead".into(), "boom".into());
+        assert_eq!(ui.pending_new_sessions.get("vp/lane/lead"), Some(&1));
+        console_new_session_failed(&mut ui, "vp/lane/lead".into(), "boom".into());
+        assert!(!ui.pending_new_sessions.contains_key("vp/lane/lead"));
+        // 0 から減らしても負にならない（失敗が二重に届いても壊れない）
+        console_new_session_failed(&mut ui, "vp/lane/lead".into(), "boom".into());
+        assert!(!ui.pending_new_sessions.contains_key("vp/lane/lead"));
+        assert!(
+            ui.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("セッション作成に失敗"))
+        );
+    }
+
+    #[test]
+    fn pending_new_session_counter_is_dropped_for_lanes_that_no_longer_exist() {
+        let mut ui = test_ui();
+        let lane: crate::daemon_wire::LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+            "cwd": "/repos/vp"
+        }))
+        .unwrap();
+        ui.sidebar_state
+            .lanes_by_repo
+            .insert("/repos/vp".into(), vec![lane]);
+        ui.pending_new_sessions.insert("vp/lane/lead".into(), 1);
+        ui.pending_new_sessions.insert("vp/lane/gone".into(), 2);
+        retain_pending_new_sessions_for_live_lanes(&mut ui);
+        assert_eq!(ui.pending_new_sessions.get("vp/lane/lead"), Some(&1));
+        assert!(!ui.pending_new_sessions.contains_key("vp/lane/gone"));
     }
 
     #[test]

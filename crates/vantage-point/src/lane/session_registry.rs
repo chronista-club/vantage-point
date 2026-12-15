@@ -33,6 +33,14 @@ impl SessionMode {
     }
 }
 
+/// session 名の由来。`Manual`（明示命名・旧 JSON 互換）は裏自動命名から保護される。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TitleOrigin {
+    Manual,
+    Auto,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionEntry {
     pub key: SessionKey,
@@ -47,6 +55,12 @@ pub struct SessionEntry {
     /// 最終応答の完了。会話IDを伴うので新しい会話へ時刻を流用しない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_response: Option<ResponseStamp>,
+    /// session の表示名。None は既定名（lead / slug）に倒す。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// session 名の由来。旧 JSON で `title: Some(_)` かつ本欄が `None` の場合は実効 `Manual` とみなす。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_origin: Option<TitleOrigin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -63,6 +77,16 @@ impl SessionEntry {
                 stamp.at > 0 && self.conversation.as_deref() == Some(stamp.conversation.as_str())
             })
             .map(|stamp| stamp.at)
+    }
+
+    /// 実効的なタイトル由来を返す。
+    /// 無題なら `None`。旧 JSON で `title: Some(_)` かつ `title_origin: None` の場合は `Manual` として保護する。
+    pub fn effective_title_origin(&self) -> Option<TitleOrigin> {
+        let has_title = self.title.as_deref().is_some_and(|t| !t.trim().is_empty());
+        if !has_title {
+            return None;
+        }
+        Some(self.title_origin.unwrap_or(TitleOrigin::Manual))
     }
 }
 
@@ -93,6 +117,8 @@ impl SessionRegistry {
                 conversation: None,
                 settings: None,
                 last_response: None,
+                title: None,
+                title_origin: None,
             }],
         }
     }
@@ -265,6 +291,8 @@ pub fn create_in(
         conversation: None,
         settings: None,
         last_response: None,
+        title: None,
+        title_origin: None,
     });
     if focus {
         reg.focused = key;
@@ -292,6 +320,8 @@ pub fn create_root_in(
         conversation: None,
         settings: None,
         last_response: None,
+        title: None,
+        title_origin: None,
     });
     reg.focused = key;
     reg.root = key;
@@ -800,6 +830,123 @@ pub fn set_session_mode_in(
     Ok(true)
 }
 
+/// session 名の上限（文字数）。sidebar の 1 行に収まらない長さは保存しても読めない。
+pub const SESSION_TITLE_MAX_CHARS: usize = 80;
+
+/// 入力された session 名を保存できる形にそろえる（data → data）。
+/// 制御文字（改行を含む）は空白に倒して 1 行にし、連続空白を 1 つに詰める。
+/// 空になったら None（= 既定名に戻す）。
+pub fn normalize_session_title(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let flat: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let joined = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.is_empty() {
+        return None;
+    }
+    // 切った境目が空白なら末尾に残るので、切った後にもう一度詰める。
+    let clamped: String = joined.chars().take(SESSION_TITLE_MAX_CHARS).collect();
+    Some(clamped.trim_end().to_string())
+}
+
+/// session 名を更新する。`session` 省略時は focused（root 決め打ちにしない）。
+/// 戻り値は対象 key と保存した（正規化後の）名前。
+pub fn set_title_in(
+    base: &Path,
+    repo: &str,
+    lane: &str,
+    default_agent: &str,
+    session: Option<SessionKey>,
+    title: Option<&str>,
+) -> std::io::Result<(SessionKey, Option<String>)> {
+    let _guard = mutation_guard();
+    let mut reg = load_in(base, repo, lane, default_agent);
+    let key = session.unwrap_or(reg.focused);
+    let Some(entry) = reg.sessions.iter_mut().find(|s| s.key == key) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("session が存在しません（repo={repo}, lane={lane}, session={key}）"),
+        ));
+    };
+    let title = normalize_session_title(title);
+    let origin = title.as_ref().map(|_| TitleOrigin::Manual);
+    if entry.title != title || entry.title_origin != origin {
+        entry.title = title.clone();
+        entry.title_origin = origin;
+        save_in(base, repo, lane, &reg)?;
+    }
+    Ok((key, title))
+}
+
+pub fn set_title(
+    repo: &str,
+    lane: &str,
+    default_agent: &str,
+    session: Option<SessionKey>,
+    title: Option<&str>,
+) -> std::io::Result<(SessionKey, Option<String>)> {
+    set_title_in(
+        &crate::config::vp_state_dir(),
+        repo,
+        lane,
+        default_agent,
+        session,
+        title,
+    )
+}
+
+/// 裏自動命名専用の更新入口。`mutation_guard()` 内で最新の `entry` を検証し、
+/// 無題または `TitleOrigin::Auto` のときだけ保存する（`Manual` や旧 JSON タイトルは絶対に上書きしない）。
+/// 保存が発生したときのみ `Ok(true)`（同値・保護・不在・空入力は `Ok(false)`）。
+pub fn set_auto_title_in(
+    base: &Path,
+    repo: &str,
+    lane: &str,
+    default_agent: &str,
+    session: SessionKey,
+    title: &str,
+) -> std::io::Result<bool> {
+    let Some(normalized) = normalize_session_title(Some(title)) else {
+        return Ok(false);
+    };
+    let _guard = mutation_guard();
+    let mut reg = load_in(base, repo, lane, default_agent);
+    let Some(entry) = reg.sessions.iter_mut().find(|s| s.key == session) else {
+        return Ok(false);
+    };
+    if entry.effective_title_origin() == Some(TitleOrigin::Manual) {
+        return Ok(false);
+    }
+    if entry.title.as_deref() == Some(normalized.as_str())
+        && entry.title_origin == Some(TitleOrigin::Auto)
+    {
+        return Ok(false);
+    }
+    entry.title = Some(normalized);
+    entry.title_origin = Some(TitleOrigin::Auto);
+    save_in(base, repo, lane, &reg)?;
+    Ok(true)
+}
+
+pub fn set_auto_title(
+    repo: &str,
+    lane: &str,
+    default_agent: &str,
+    session: SessionKey,
+    title: &str,
+) -> std::io::Result<bool> {
+    set_auto_title_in(
+        &crate::config::vp_state_dir(),
+        repo,
+        lane,
+        default_agent,
+        session,
+        title,
+    )
+}
+
 pub fn clear_in(base: &Path, repo: &str, lane: &str) -> std::io::Result<()> {
     match std::fs::remove_file(registry_file_in(base, repo, lane)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1008,6 +1155,96 @@ pub fn record_conversation(
 mod tests {
     use super::*;
 
+    #[test]
+    fn normalize_session_title_trims_flattens_and_clamps() {
+        assert_eq!(normalize_session_title(None), None);
+        assert_eq!(normalize_session_title(Some("")), None);
+        assert_eq!(normalize_session_title(Some("  \n\t ")), None);
+        assert_eq!(
+            normalize_session_title(Some("  設計  レビュー \n 2 本目\u{7}")),
+            Some("設計 レビュー 2 本目".to_string())
+        );
+        let long = "あ".repeat(SESSION_TITLE_MAX_CHARS + 20);
+        let clamped = normalize_session_title(Some(&long)).unwrap();
+        assert_eq!(clamped.chars().count(), SESSION_TITLE_MAX_CHARS);
+        // 上限の境目が空白でも末尾に残さない
+        let edge = format!("{} b", "a".repeat(SESSION_TITLE_MAX_CHARS - 1));
+        assert_eq!(
+            normalize_session_title(Some(&edge)),
+            Some("a".repeat(SESSION_TITLE_MAX_CHARS - 1))
+        );
+    }
+
+    #[test]
+    fn set_title_targets_focused_session_when_key_omitted() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        create_in(
+            tmp.path(),
+            "vp",
+            "t",
+            "claude",
+            "codex",
+            SessionMode::Tui,
+            true,
+        )
+        .unwrap();
+        // key 2 が focused。root（key 1）は変わらない。
+        let (key, title) =
+            set_title_in(tmp.path(), "vp", "t", "claude", None, Some(" 調査 ")).unwrap();
+        assert_eq!((key, title.as_deref()), (2, Some("調査")));
+        let reg = load_in(tmp.path(), "vp", "t", "claude");
+        assert_eq!(reg.sessions[0].title, None);
+        assert_eq!(reg.sessions[1].title.as_deref(), Some("調査"));
+    }
+
+    #[test]
+    fn set_title_explicit_key_and_clear() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        create_in(
+            tmp.path(),
+            "vp",
+            "t",
+            "claude",
+            "codex",
+            SessionMode::Tui,
+            true,
+        )
+        .unwrap();
+        set_title_in(tmp.path(), "vp", "t", "claude", Some(1), Some("lead 名")).unwrap();
+        assert_eq!(
+            load_in(tmp.path(), "vp", "t", "claude").sessions[0]
+                .title
+                .as_deref(),
+            Some("lead 名")
+        );
+        let (key, title) =
+            set_title_in(tmp.path(), "vp", "t", "claude", Some(1), Some("   ")).unwrap();
+        assert_eq!((key, title), (1, None));
+        assert_eq!(
+            load_in(tmp.path(), "vp", "t", "claude").sessions[0].title,
+            None
+        );
+    }
+
+    #[test]
+    fn set_title_unknown_session_is_not_found() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let err = set_title_in(tmp.path(), "vp", "t", "claude", Some(9), Some("x")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn title_is_optional_in_registry_json() {
+        // title の無い旧 file はそのまま読め、None は書き出さない。
+        let reg = SessionRegistry::single("claude");
+        let wire = serde_json::to_value(&reg).unwrap();
+        assert!(wire["sessions"][0].get("title").is_none());
+        let mut with = wire.clone();
+        with["sessions"][0]["title"] = serde_json::json!("名前");
+        let back: SessionRegistry = serde_json::from_value(with).unwrap();
+        assert_eq!(back.sessions[0].title.as_deref(), Some("名前"));
+    }
+
     fn claude_model(entry: &SessionEntry) -> Option<&str> {
         entry
             .settings
@@ -1213,6 +1450,8 @@ mod tests {
                     conversation: None,
                     settings: None,
                     last_response: None,
+                    title: None,
+                    title_origin: None,
                 }],
             }
         );
@@ -1982,5 +2221,107 @@ mod tests {
                 "{non_engine:?} は chat レンズを持てない = Tui（定義）"
             );
         }
+    }
+
+    #[test]
+    fn title_origin_legacy_json_is_treated_as_manual_and_protected() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path();
+        let path = registry_file_in(base, "vp", "legacy-title");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // 旧 JSON: title あり、title_origin なし → 実効 origin は Manual
+        std::fs::write(
+            &path,
+            r#"{"focused":1,"root":1,"next":2,"sessions":[{"key":1,"agent":"claude","title":"人間が付けた名前"}]}"#,
+        )
+        .unwrap();
+        let reg = load_in(base, "vp", "legacy-title", "claude");
+        assert_eq!(reg.sessions[0].title.as_deref(), Some("人間が付けた名前"));
+        assert_eq!(reg.sessions[0].title_origin, None);
+        assert_eq!(
+            reg.sessions[0].effective_title_origin(),
+            Some(TitleOrigin::Manual)
+        );
+        // 裏自動命名は絶対に上書きしない
+        assert!(
+            !set_auto_title_in(base, "vp", "legacy-title", "claude", 1, "自動タイトル").unwrap()
+        );
+        let after = load_in(base, "vp", "legacy-title", "claude");
+        assert_eq!(after.sessions[0].title.as_deref(), Some("人間が付けた名前"));
+        assert_eq!(
+            after.sessions[0].effective_title_origin(),
+            Some(TitleOrigin::Manual)
+        );
+    }
+
+    #[test]
+    fn set_title_records_manual_and_clear_restores_auto_eligibility() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path();
+
+        // 1. 無題に対して auto 命名が成功する
+        assert!(set_auto_title_in(base, "vp", "t", "claude", 1, "初回自動名").unwrap());
+        let reg = load_in(base, "vp", "t", "claude");
+        assert_eq!(reg.sessions[0].title.as_deref(), Some("初回自動名"));
+        assert_eq!(reg.sessions[0].title_origin, Some(TitleOrigin::Auto));
+        assert_eq!(
+            reg.sessions[0].effective_title_origin(),
+            Some(TitleOrigin::Auto)
+        );
+
+        // 2. 同値の auto 更新は保存スキップ（Ok(false)）
+        assert!(!set_auto_title_in(base, "vp", "t", "claude", 1, "初回自動名").unwrap());
+
+        // 3. Auto 同士なら新しいタイトルへ追従更新できる
+        assert!(set_auto_title_in(base, "vp", "t", "claude", 1, "設計フェーズ").unwrap());
+        let reg = load_in(base, "vp", "t", "claude");
+        assert_eq!(reg.sessions[0].title.as_deref(), Some("設計フェーズ"));
+        assert_eq!(reg.sessions[0].title_origin, Some(TitleOrigin::Auto));
+
+        // 4. 明示 set_title で同名を指定しても Manual へ昇格して保護される
+        let (_, saved) =
+            set_title_in(base, "vp", "t", "claude", Some(1), Some("設計フェーズ")).unwrap();
+        assert_eq!(saved.as_deref(), Some("設計フェーズ"));
+        let reg = load_in(base, "vp", "t", "claude");
+        assert_eq!(reg.sessions[0].title_origin, Some(TitleOrigin::Manual));
+
+        // 5. Manual に昇格した後は auto が絶対に上書きできない（TOCTOU 保護）
+        assert!(!set_auto_title_in(base, "vp", "t", "claude", 1, "上書き試行").unwrap());
+        let reg = load_in(base, "vp", "t", "claude");
+        assert_eq!(reg.sessions[0].title.as_deref(), Some("設計フェーズ"));
+        assert_eq!(reg.sessions[0].title_origin, Some(TitleOrigin::Manual));
+
+        // 6. 空文字 / None でクリアすると title=None, title_origin=None に戻り再び Auto 対象になれる
+        let (_, cleared) = set_title_in(base, "vp", "t", "claude", Some(1), Some("   ")).unwrap();
+        assert_eq!(cleared, None);
+        let reg = load_in(base, "vp", "t", "claude");
+        assert_eq!(reg.sessions[0].title, None);
+        assert_eq!(reg.sessions[0].title_origin, None);
+        assert_eq!(reg.sessions[0].effective_title_origin(), None);
+
+        assert!(set_auto_title_in(base, "vp", "t", "claude", 1, "再自動命名").unwrap());
+        let reg = load_in(base, "vp", "t", "claude");
+        assert_eq!(reg.sessions[0].title.as_deref(), Some("再自動命名"));
+        assert_eq!(reg.sessions[0].title_origin, Some(TitleOrigin::Auto));
+    }
+
+    #[test]
+    fn set_auto_title_ignores_blank_and_unknown_session_and_serializes_snake_case() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path();
+        assert!(!set_auto_title_in(base, "vp", "t", "claude", 1, "  \n\t ").unwrap());
+        assert!(!set_auto_title_in(base, "vp", "t", "claude", 99, "存在しない").unwrap());
+
+        assert!(set_auto_title_in(base, "vp", "t", "claude", 1, "自動名").unwrap());
+        let raw = std::fs::read_to_string(registry_file_in(base, "vp", "t")).unwrap();
+        assert!(raw.contains("\"title_origin\": \"auto\""), "raw={raw}");
+
+        set_title_in(base, "vp", "t", "claude", Some(1), Some("手動名")).unwrap();
+        let raw = std::fs::read_to_string(registry_file_in(base, "vp", "t")).unwrap();
+        assert!(raw.contains("\"title_origin\": \"manual\""), "raw={raw}");
+
+        set_title_in(base, "vp", "t", "claude", Some(1), None).unwrap();
+        let raw = std::fs::read_to_string(registry_file_in(base, "vp", "t")).unwrap();
+        assert!(!raw.contains("title_origin"), "None は省略される: {raw}");
     }
 }

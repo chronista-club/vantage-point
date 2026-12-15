@@ -124,6 +124,14 @@ pub(crate) async fn start_repo(
             .map_err(anyhow::Error::msg)?;
     }
 
+    let system_event_tx = tokio::sync::broadcast::channel::<super::lane::SystemEvent>(64).0;
+    let projection_notify: crate::repo::session_title_watcher::TitleUpdateNotifier = {
+        let tx = system_event_tx.clone();
+        Arc::new(move || {
+            let _ = tx.send(super::lane::SystemEvent::LanesProjectionChanged);
+        })
+    };
+
     let state = Arc::new(RepoState {
         replay_flights: crate::repo::state::ReplayFlights::default(),
         hub,
@@ -135,9 +143,10 @@ pub(crate) async fn start_repo(
         vpdb: vpdb.clone(),
         lane_pool: Arc::new(RwLock::new(
             super::lane::LanePool::with_root(repo_name_for_remote.clone(), repo_dir.clone())
-                .with_conversation_progress(topic_router.conversation_progress.clone()),
+                .with_conversation_progress(topic_router.conversation_progress.clone())
+                .with_projection_notify(projection_notify),
         )),
-        system_event_tx: tokio::sync::broadcast::channel::<super::lane::SystemEvent>(64).0,
+        system_event_tx,
         terminal_pumps: Arc::new(RwLock::new(std::collections::HashMap::new())),
         editor_pending: Default::default(),
         #[cfg(test)]
@@ -172,19 +181,29 @@ pub(crate) async fn start_repo(
 
         let subs_repo_id = state.repo_name.clone();
         let subs = crate::lane::commands::list_subs_for_repo(std::path::Path::new(&state.repo_dir));
-        let total = subs.len();
-        if total > 0 {
+        let plan = super::lane::lifecycle::startup_spawn_plan(subs, |name| {
+            crate::lane::agent_store::last(&subs_repo_id, name)
+        });
+        if !plan.idle.is_empty() {
+            tracing::info!(
+                "repo startup bootstrap: engine を持たない軽量 worktree {} 本は起こさない (repo_id={}, names={:?})",
+                plan.idle.len(),
+                subs_repo_id,
+                plan.idle
+                    .iter()
+                    .map(|e| e.name.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
+        if !plan.spawn.is_empty() {
             tracing::info!(
                 "repo startup bootstrap: {} 本の Sub SpawnLane Cmd を投入 (repo_id={}, max_concurrent={})",
-                total,
+                plan.spawn.len(),
                 subs_repo_id,
                 max_concurrent
             );
-            let default_agent = crate::settings_file::default_lane_agent();
-            for entry in &subs {
-                // 記録された agent で respawn する。無いと codex/grok の sub が repo 再起動で既定 agent に化ける。
-                let agent = crate::lane::agent_store::last(&subs_repo_id, &entry.name)
-                    .unwrap_or_else(|| default_agent.clone());
+            for (entry, agent) in plan.spawn {
+                // 記録された agent で respawn する（codex/grok の sub を既定 agent に化けさせない）。
                 let cmd = super::lane::cmd::LaneCmd::SpawnLane {
                     repo_id: subs_repo_id.clone(),
                     name: entry.name.clone(),
@@ -200,7 +219,7 @@ pub(crate) async fn start_repo(
             }
         } else {
             tracing::info!(
-                "repo startup bootstrap: lane subs なし (repo_id={})",
+                "repo startup bootstrap: engine を起こす lane subs なし (repo_id={})",
                 subs_repo_id
             );
         }
@@ -564,6 +583,17 @@ pub async fn run_daemon(port: u16) -> Result<()> {
             .map_err(anyhow::Error::msg)?;
     }
 
+    // 衝突しても起動は止めない: 先行リスナー側が明け渡す設計とのデッドロックを避け、
+    // 衝突相手が消えれば再起動なしで HTTP が復旧し、その間も vp-app は QUIC の health で動ける。
+    let conflicts = detect_loopback_tcp_conflict(port).await;
+    if !conflicts.is_empty() {
+        tracing::error!(
+            "loopback TCP :{port} を別プロセスが LISTEN 中: {conflicts:?}。\
+             `[::]:{port}` + SO_REUSEADDR で二重 LISTEN すると loopback の HTTP `/api/health` は先行リスナー\
+             （単体 creo-inspector 等）に横取りされ得ます（QUIC 経由の health で vp-app は動作継続）。\
+             確認: lsof -nP -iTCP:{port} -sTCP:LISTEN"
+        );
+    }
     let listener = bind_dual_stack(port).await?;
     tracing::info!("⚙️ daemon 起動 http://[::]:{port} (dual-stack)");
 
@@ -822,6 +852,31 @@ pub async fn run_daemon(port: u16) -> Result<()> {
     Ok(())
 }
 
+/// loopback の `port` に今アクティブに LISTEN している別プロセスのアドレスを返す。
+/// connect が成立したものだけを数える（TIME_WAIT は ECONNREFUSED になり誤検知しない）。`port == 0` はテスト用で常に空。
+pub(crate) async fn detect_loopback_tcp_conflict(port: u16) -> Vec<std::net::SocketAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    if port == 0 {
+        return Vec::new();
+    }
+    let candidates = [
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port),
+    ];
+    let mut busy = Vec::new();
+    for addr in candidates {
+        let probe = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await;
+        if matches!(probe, Ok(Ok(_))) {
+            busy.push(addr);
+        }
+    }
+    busy
+}
+
 /// Windows は既定で `IPV6_V6ONLY=true` なので、明示的に false にしないと IPv4 client が繋がらない。
 async fn bind_dual_stack(port: u16) -> Result<tokio::net::TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
@@ -899,6 +954,24 @@ async fn serve_with_cleanup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn loopback_conflict_is_detected_while_listening_and_clears_after_drop() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let busy = detect_loopback_tcp_conflict(port).await;
+        assert!(
+            busy.iter().any(|a| a.is_ipv4() && a.port() == port),
+            "LISTEN 中の 127.0.0.1:{port} を検知できない: {busy:?}"
+        );
+        drop(listener);
+        assert!(detect_loopback_tcp_conflict(port).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn loopback_conflict_ignores_ephemeral_port_zero() {
+        assert!(detect_loopback_tcp_conflict(0).await.is_empty());
+    }
 
     #[tokio::test]
     async fn shutdown_closes_http_listener_before_waiting_for_cleanup() {

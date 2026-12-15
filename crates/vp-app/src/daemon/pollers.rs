@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 static SETTINGS_SAVE_GEN: AtomicU64 = AtomicU64::new(0);
@@ -16,7 +16,7 @@ use crate::event_proxy::EventLoopProxy;
 use crate::daemon::HealthProbe;
 use crate::daemon::conn::{BOOT_CONTROL_WAIT, SharedDaemonConn};
 use crate::daemon::control::DaemonControl;
-use crate::daemon_wire::RepoInfo;
+use crate::daemon_wire::{DaemonHealthInfo, RepoInfo};
 use crate::events::AppEvent;
 use crate::pane::ActivitySnapshot;
 
@@ -217,41 +217,99 @@ pub(crate) fn spawn_session_title_poller(
     });
 }
 
+/// health の取得経路の状態（ログをエッジ検知にしてスパムを避ける）。
+const HEALTH_VIA_HTTP: u8 = 0;
+const HEALTH_VIA_QUIC: u8 = 1;
+const HEALTH_UNREACHABLE: u8 = 2;
+
+static HEALTH_PATH: AtomicU8 = AtomicU8::new(HEALTH_VIA_HTTP);
+
+/// HTTP を一次経路にし、失敗したら Unison QUIC `daemon-control.health` にフォールバックする。
+/// loopback TCP が別プロセスに横取りされても、UI が「未確認」で凍結しないための二段構え。
+async fn resolve_health<Q, Fut>(
+    http: anyhow::Result<DaemonHealthInfo>,
+    quic: Q,
+    path: &AtomicU8,
+) -> Option<DaemonHealthInfo>
+where
+    Q: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<DaemonHealthInfo>>,
+{
+    match http {
+        Ok(h) => {
+            if path.swap(HEALTH_VIA_HTTP, Ordering::AcqRel) != HEALTH_VIA_HTTP {
+                tracing::info!("HTTP /api/health recovered");
+            }
+            Some(h)
+        }
+        Err(http_err) => match quic().await {
+            Ok(h) => {
+                if path.swap(HEALTH_VIA_QUIC, Ordering::AcqRel) != HEALTH_VIA_QUIC {
+                    tracing::warn!(
+                        "HTTP /api/health failed ({http_err}), fell back to Unison QUIC daemon-control.health — loopback TCP port may be hijacked"
+                    );
+                }
+                Some(h)
+            }
+            Err(quic_err) => {
+                if path.swap(HEALTH_UNREACHABLE, Ordering::AcqRel) != HEALTH_UNREACHABLE {
+                    tracing::warn!(
+                        "daemon health 取得に失敗: HTTP ({http_err}) / QUIC ({quic_err})"
+                    );
+                }
+                None
+            }
+        },
+    }
+}
+
+/// HTTP と QUIC で同じ投影を共有する。
+fn apply_health_info(snap: &mut ActivitySnapshot, h: DaemonHealthInfo) {
+    snap.node_online = !h.status.is_empty();
+    if !h.version.is_empty() {
+        snap.daemon_version = Some(h.version);
+    }
+    if !h.started_at.is_empty() {
+        snap.daemon_started_at = Some(h.started_at);
+    }
+    snap.hub = h.hub;
+    snap.hub_nodes = h.hub_nodes;
+    snap.world_path = h.world_path;
+    snap.hub_auth = h.hub_auth;
+    snap.auth_targets = h.auth_targets;
+    snap.update_available = h.update_available;
+    snap.latest_version = h.latest_version;
+    snap.idle_timeout_minutes = h.idle_timeout_minutes;
+    snap.new_pane = h.new_pane;
+    snap.actions = h.actions;
+    snap.actions_rev = h.actions_rev;
+    snap.actions_atlases = h.actions_atlases;
+    snap.actions_scope = h.actions_scope;
+    snap.actions_sidebar_settings = h.actions_sidebar_settings;
+    snap.actions_sidebar_error = h.actions_sidebar_error;
+    snap.actions_error = h.actions_error;
+    snap.actions_imported = h.actions_imported;
+    snap.presence = h
+        .processes
+        .into_iter()
+        .map(|p| (p.path, p.presence))
+        .collect();
+}
+
 async fn collect_activity(
     health: &HealthProbe,
     control: Option<&DaemonControl>,
 ) -> ActivitySnapshot {
     let mut snap = ActivitySnapshot::default();
-    if let Ok(h) = health.daemon_health().await {
-        snap.node_online = !h.status.is_empty();
-        if !h.version.is_empty() {
-            snap.daemon_version = Some(h.version);
+    let http = health.daemon_health().await;
+    let quic = || async {
+        match control {
+            Some(c) => c.daemon_health().await,
+            None => Err(anyhow::anyhow!("daemon-control 未接続")),
         }
-        if !h.started_at.is_empty() {
-            snap.daemon_started_at = Some(h.started_at);
-        }
-        snap.hub = h.hub;
-        snap.hub_nodes = h.hub_nodes;
-        snap.world_path = h.world_path;
-        snap.hub_auth = h.hub_auth;
-        snap.auth_targets = h.auth_targets;
-        snap.update_available = h.update_available;
-        snap.latest_version = h.latest_version;
-        snap.idle_timeout_minutes = h.idle_timeout_minutes;
-        snap.new_pane = h.new_pane;
-        snap.actions = h.actions;
-        snap.actions_rev = h.actions_rev;
-        snap.actions_atlases = h.actions_atlases;
-        snap.actions_scope = h.actions_scope;
-        snap.actions_sidebar_settings = h.actions_sidebar_settings;
-        snap.actions_sidebar_error = h.actions_sidebar_error;
-        snap.actions_error = h.actions_error;
-        snap.actions_imported = h.actions_imported;
-        snap.presence = h
-            .processes
-            .into_iter()
-            .map(|p| (p.path, p.presence))
-            .collect();
+    };
+    if let Some(h) = resolve_health(http, quic, &HEALTH_PATH).await {
+        apply_health_info(&mut snap, h);
     }
     if let Some(control) = control {
         if let Ok(repos) = control.list_repos().await {
@@ -262,4 +320,75 @@ async fn collect_activity(
         }
     }
     snap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::anyhow;
+
+    fn info(version: &str) -> DaemonHealthInfo {
+        DaemonHealthInfo {
+            status: "ok".into(),
+            version: version.into(),
+            hub: "connected".into(),
+            auth_targets: [("hub".to_string(), "valid".to_string())].into(),
+            ..Default::default()
+        }
+    }
+
+    async fn project(
+        http: anyhow::Result<DaemonHealthInfo>,
+        quic: anyhow::Result<DaemonHealthInfo>,
+    ) -> ActivitySnapshot {
+        let path = AtomicU8::new(HEALTH_VIA_HTTP);
+        let mut snap = ActivitySnapshot::default();
+        if let Some(h) = resolve_health(http, || async { quic }, &path).await {
+            apply_health_info(&mut snap, h);
+        }
+        snap
+    }
+
+    #[tokio::test]
+    async fn http_failure_falls_back_to_quic_and_fills_snapshot() {
+        let snap = project(Err(anyhow!("hijacked")), Ok(info("9.9.9"))).await;
+        assert!(snap.node_online);
+        assert_eq!(snap.hub, "connected");
+        assert_eq!(
+            snap.auth_targets.get("hub").map(String::as_str),
+            Some("valid")
+        );
+        assert_eq!(snap.daemon_version.as_deref(), Some("9.9.9"));
+    }
+
+    #[tokio::test]
+    async fn http_success_does_not_call_quic() {
+        let path = AtomicU8::new(HEALTH_VIA_HTTP);
+        let h = resolve_health(
+            Ok(info("1.0.0")),
+            || async { panic!("QUIC は呼ばれないはず") },
+            &path,
+        )
+        .await
+        .unwrap();
+        assert_eq!(h.version, "1.0.0");
+        assert_eq!(path.load(Ordering::Acquire), HEALTH_VIA_HTTP);
+    }
+
+    #[tokio::test]
+    async fn both_failing_leaves_node_offline() {
+        let snap = project(Err(anyhow!("http")), Err(anyhow!("quic"))).await;
+        assert!(!snap.node_online);
+    }
+
+    #[tokio::test]
+    async fn path_state_tracks_transitions() {
+        let path = AtomicU8::new(HEALTH_VIA_HTTP);
+        resolve_health(Err(anyhow!("x")), || async { Ok(info("1")) }, &path).await;
+        assert_eq!(path.load(Ordering::Acquire), HEALTH_VIA_QUIC);
+        resolve_health(Err(anyhow!("x")), || async { Err(anyhow!("y")) }, &path).await;
+        assert_eq!(path.load(Ordering::Acquire), HEALTH_UNREACHABLE);
+        resolve_health(Ok(info("1")), || async { Err(anyhow!("y")) }, &path).await;
+        assert_eq!(path.load(Ordering::Acquire), HEALTH_VIA_HTTP);
+    }
 }

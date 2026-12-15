@@ -147,3 +147,79 @@ pub fn nudge(lane: &str, session: Option<u32>, text: &str, config: &Config) -> R
     }
     Ok(())
 }
+
+/// `vp lane rename` の引数から送る title を決める（data → data）。
+/// `Ok(None)` は解除（`--clear` または空文字）。どちらも無い誤呼び出しは Err。
+fn rename_title(title: Option<&str>, clear: bool) -> Result<Option<&str>> {
+    match (title, clear) {
+        (Some(_), true) => bail!("vp lane rename: TITLE と --clear は同時に指定できません"),
+        (None, true) => Ok(None),
+        (Some(t), false) if t.trim().is_empty() => Ok(None),
+        (Some(t), false) => Ok(Some(t)),
+        (None, false) => bail!(
+            "vp lane rename: 新しい名前を指定してください（例: `vp lane rename \"設計の相談\"`）。既定名に戻すなら `--clear`"
+        ),
+    }
+}
+
+pub fn rename(
+    title: Option<&str>,
+    clear: bool,
+    lane_override: Option<&str>,
+    session_override: Option<u32>,
+    config: &Config,
+) -> Result<()> {
+    let title = rename_title(title, clear)?;
+    let (lane, from_env) = match lane_override {
+        Some(l) => (l.to_string(), false),
+        None => (
+            crate::commands::now::lane_addr_from_env().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "VP_REPO / VP_LANE が未設定です — lane の外からは `vp lane rename --lane <repo>/lead \"...\"` で明示してください"
+                )
+            })?,
+            true,
+        ),
+    };
+    // 自分の lane を対象にしたときだけ自分の session（`VP_SESSION_KEY`）を使う。`--lane` で別の lane を
+    // 指したときに自分の番号を持ち込まない。どちらも無ければ daemon が focused に倒す。
+    let session = session_override.or_else(|| {
+        from_env
+            .then(|| std::env::var("VP_SESSION_KEY").ok())
+            .flatten()
+            .and_then(|s| s.parse().ok())
+    });
+    let path = repo_path_for_lane(&lane, config)?;
+    let resp = daemon_repo_request_blocking(
+        crate::cli::daemon_port(),
+        &path,
+        "session_set_title",
+        serde_json::json!({ "lane": lane, "session": session, "title": title }),
+    )?;
+    let session = resp
+        .get("session")
+        .and_then(serde_json::Value::as_u64)
+        .map(|s| format!("#{s}"))
+        .unwrap_or_default();
+    match resp.get("title").and_then(serde_json::Value::as_str) {
+        Some(t) => println!("[vp lane rename] {lane}{session} → {t}"),
+        None => println!("[vp lane rename] {lane}{session} → 既定名に戻した"),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rename_title;
+
+    #[test]
+    fn rename_title_resolves_set_clear_and_misuse() {
+        assert_eq!(rename_title(Some("設計"), false).unwrap(), Some("設計"));
+        assert_eq!(rename_title(Some("  "), false).unwrap(), None);
+        assert_eq!(rename_title(Some(""), false).unwrap(), None);
+        assert_eq!(rename_title(None, true).unwrap(), None);
+        let err = rename_title(None, false).unwrap_err().to_string();
+        assert!(err.contains("--clear"), "誤呼び出しの案内: {err}");
+        assert!(rename_title(Some("x"), true).is_err());
+    }
+}

@@ -160,8 +160,21 @@ pub fn default_backend() -> Box<dyn Capture> {
     }
 }
 
+// 揮発物は scratch に寄せ、TTL GC に任せる（/tmp や repo の中に置かない）。
+fn shots_dir() -> PathBuf {
+    vp_paths::vp_scratch_dir().join("shots")
+}
+
 pub fn default_output_path() -> PathBuf {
-    PathBuf::from("/tmp/vp/shot-latest.png")
+    shots_dir().join("shot-latest.png")
+}
+
+pub fn default_series_dir(unix_ts: u64) -> PathBuf {
+    shots_dir().join(format!("series-{unix_ts}"))
+}
+
+pub fn default_window_capture_path(stamp: &str) -> PathBuf {
+    shots_dir().join(format!("vp-canvas-{stamp}.png"))
 }
 
 pub fn pick_window(
@@ -309,8 +322,13 @@ mod tests {
     }
 
     #[test]
-    fn default_output_path_is_under_tmp() {
-        let p = default_output_path();
-        assert!(p.starts_with("/tmp"));
+    fn default_outputs_live_under_scratch_shots() {
+        let shots = vp_paths::vp_scratch_dir().join("shots");
+        assert_eq!(default_output_path(), shots.join("shot-latest.png"));
+        assert_eq!(default_series_dir(42), shots.join("series-42"));
+        assert_eq!(
+            default_window_capture_path("20261213-010203"),
+            shots.join("vp-canvas-20261213-010203.png")
+        );
     }
 }

@@ -123,6 +123,11 @@ impl DevicesPanelState {
         } else {
             self.last_notice = None;
         }
+        // snapshot が届いた時だけ、古い Takeover 確認を実物に合わせて捨てる。
+        // snapshot の無い応答は Gear の状態を語らないので判断しない。
+        if payload.get("snapshot").is_some_and(Value::is_object) {
+            prune_stale_takeover(&mut self.pending_takeover, &parse_midi_use_status(payload));
+        }
     }
 }
 
@@ -340,6 +345,37 @@ pub fn needs_takeover_confirmation(gear: &MidiGearEntry, next_enabled: bool) -> 
             .is_some_and(|owner| !owner.is_empty() && owner != "vp")
 }
 
+/// この Gear のカードに出すべき Takeover 確認を返す（無ければ `None`）。
+///
+/// 確認は「この Gear が、確認を求めた時と同じ owner / revision のまま、まだ VP 以外に
+/// 割り当てられている」時だけ有効。owner や revision が変わったら、ユーザーが確認した
+/// 前提が崩れているので出さない（Takeover は確認時の revision を `expected_revision` として送る）。
+#[must_use]
+pub fn active_takeover_for_gear<'a>(
+    prompt: Option<&'a TakeoverPrompt>,
+    gear: &MidiGearEntry,
+) -> Option<&'a TakeoverPrompt> {
+    prompt.filter(|p| {
+        p.gear_id == gear.gear_id
+            && needs_takeover_confirmation(gear, true)
+            && gear.client_id.as_deref() == Some(p.owner.as_str())
+            && gear.revision == p.revision
+    })
+}
+
+/// snapshot に照らして、もう有効でない Takeover 確認を捨てる。
+/// 対象 Gear が消えた・VP 所有 / 未割当になった・owner や revision が変わった場合。
+pub fn prune_stale_takeover(prompt: &mut Option<TakeoverPrompt>, view: &MidiUseView) {
+    let still_valid = prompt.as_ref().is_some_and(|p| {
+        view.gears
+            .iter()
+            .any(|gear| active_takeover_for_gear(Some(p), gear).is_some())
+    });
+    if !still_valid {
+        *prompt = None;
+    }
+}
+
 #[must_use]
 pub fn build_midi_use_set_payload(
     gear_id: &str,
@@ -518,14 +554,40 @@ pub fn assign_pin_slot(
         return settings.clone();
     }
     let mut next = settings.clone();
-    for (i, existing) in next.slots.iter_mut().enumerate() {
-        if i == slot {
-            *existing = target.clone();
-        } else if let (Some(new_t), Some(cur_t)) = (target.as_ref(), existing.as_ref())
-            && cur_t.address == new_t.address
+    let Some(new_t) = target else {
+        // 解除: 対象スロットだけ空にする
+        if let Some(existing) = next.slots.get_mut(slot) {
+            *existing = None;
+        }
+        return next;
+    };
+    // 自 Lane が既に別スロットにいるなら、更新先の旧住人を元スロットへ戻して交換にする
+    let prev_slot = next
+        .slots
+        .iter()
+        .take(PIN_SLOT_COUNT)
+        .position(|cur| cur.as_ref().is_some_and(|t| t.address == new_t.address));
+    let displaced = match prev_slot {
+        Some(from) if from != slot => next.slots.get(slot).cloned().flatten(),
+        _ => None,
+    };
+    let swap_back = prev_slot.filter(|&from| from != slot);
+    // 壊れたデータの重複は一意性のため消す（更新先・戻し先は後で書く）
+    for existing in next.slots.iter_mut() {
+        if existing
+            .as_ref()
+            .is_some_and(|t| t.address == new_t.address)
         {
             *existing = None;
         }
+    }
+    if let Some(existing) = next.slots.get_mut(slot) {
+        *existing = Some(new_t);
+    }
+    if let Some(from) = swap_back
+        && let Some(existing) = next.slots.get_mut(from)
+    {
+        *existing = displaced;
     }
     next
 }
@@ -755,57 +817,7 @@ pub(crate) fn render_devices_panel(shell: &VpShell, cx: &mut Context<VpShell>) -
         );
     }
 
-    // 3. Pending Takeover Confirmation Banner
-    if let Some(ref prompt) = shell.devices_panel.pending_takeover {
-        let gear_id = prompt.gear_id.clone();
-        let revision = prompt.revision;
-        sections.push(
-            CreoSurface::new()
-                .elevation(SurfaceElevation::Emphasis)
-                .padding(SurfacePadding::S)
-                .map_div(|d| {
-                    d.w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(logical_px(tokens::SPACING_XS))
-                })
-                .child(
-                    div()
-                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(to_rgba(theme.semantic_warning_text))
-                        .child(SharedString::from(format!(
-                            "{} は {} に割り当て済みです。VP に切り替えますか？",
-                            prompt.name, prompt.owner
-                        ))),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(logical_px(tokens::SPACING_XS))
-                        .child(
-                            CreoButton::new("devices-takeover-confirm", "Takeover (VP に切替)")
-                                .variant(CreoButtonVariant::Danger)
-                                .size(CreoButtonSize::S)
-                                .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                                    shell.confirm_gear_takeover(gear_id.clone(), revision, cx);
-                                })),
-                        )
-                        .child(
-                            CreoButton::new("devices-takeover-cancel", "キャンセル")
-                                .variant(CreoButtonVariant::Ghost)
-                                .size(CreoButtonSize::S)
-                                .on_click(cx.listener(|shell, _ev, _win, cx| {
-                                    shell.cancel_gear_takeover(cx);
-                                })),
-                        ),
-                )
-                .into_any_element(),
-        );
-    }
-
-    // 4. Connected Gear Cards
+    // 3. Connected Gear Cards
     sections.push(
         div()
             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
@@ -835,10 +847,10 @@ pub(crate) fn render_devices_panel(shell: &VpShell, cx: &mut Context<VpShell>) -
         );
     }
 
-    // 5. MIDI Lane Pins (#1..#8)
+    // 4. MIDI Lane Pins (#1..#8)
     sections.push(render_midi_pins_section(shell, cx));
 
-    // 6. Luau Scripts & Live Hardware Status
+    // 5. Luau Scripts & Live Hardware Status
     sections.push(render_hardware_and_scripts_section(
         shell,
         midi_view.as_ref(),
@@ -952,10 +964,26 @@ fn render_rich_gear_card(
         );
     }
 
+    // Takeover 確認は対象 Gear のカードの中だけに出す（エリア先頭には出さない）
+    let takeover = active_takeover_for_gear(shell.devices_panel.pending_takeover.as_ref(), gear)
+        .map(|prompt| render_inline_takeover(prompt, idx, &theme, cx));
+    let has_takeover = takeover.is_some();
+
     CreoSurface::new()
         .elevation(SurfaceElevation::Card)
         .padding(SurfacePadding::S)
-        .map_div(|d| d.w_full().flex().flex_col().gap(logical_px(4.0)))
+        // 既定の縁取りは render 時に後から積まれて border_color を上書きするので、
+        // 確認中は既定を外して自前の警告色の縁取りを効かせる（太さは同じ 1px）
+        .bordered(!has_takeover)
+        .map_div(move |d| {
+            let d = d.w_full().flex().flex_col().gap(logical_px(4.0));
+            if has_takeover {
+                // 確認待ちのカードだと一目で分かるよう、控えめな警告の縁取り
+                d.border_1().border_color(warning_tint(&theme, 0.55))
+            } else {
+                d
+            }
+        })
         .child(
             div()
                 .w_full()
@@ -1008,6 +1036,77 @@ fn render_rich_gear_card(
                 .child(SharedString::from(status_text)),
         )
         .child(meta_pills)
+        .children(takeover)
+        .into_any_element()
+}
+
+/// Takeover 確認の文言。デバイス名はカード見出しにあるので owner だけを語る。
+#[must_use]
+pub fn takeover_message(prompt: &TakeoverPrompt) -> String {
+    format!("{} に割り当て済みです。VP に切り替えますか？", prompt.owner)
+}
+
+/// 警告色を α で薄めた色（確認待ちカードの控えめな縁取り・区切り線用）。
+fn warning_tint(theme: &CreoTheme, alpha: f32) -> gpui::Rgba {
+    let mut c = to_rgba(theme.semantic_warning);
+    c.a = (c.a * alpha).clamp(0.0, 1.0);
+    c
+}
+
+/// カード内の Takeover 確認領域（上境界線 + 控えめな警告トーン）。
+/// デバイス名はカード見出しに出ているので、文言では繰り返さない。
+fn render_inline_takeover(
+    prompt: &TakeoverPrompt,
+    idx: usize,
+    theme: &CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let gear_id = prompt.gear_id.clone();
+    let revision = prompt.revision;
+    div()
+        .w_full()
+        .mt(logical_px(tokens::SPACING_XS))
+        .pt(logical_px(tokens::SPACING_XS))
+        .border_t_1()
+        .border_color(warning_tint(theme, 0.35))
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(to_rgba(theme.semantic_warning_text))
+                .child(SharedString::from(takeover_message(prompt))),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    CreoButton::new(
+                        SharedString::from(format!("devices-takeover-confirm-{idx}")),
+                        "Takeover (VP に切替)",
+                    )
+                    .variant(CreoButtonVariant::Danger)
+                    .size(CreoButtonSize::S)
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell.confirm_gear_takeover(gear_id.clone(), revision, cx);
+                    })),
+                )
+                .child(
+                    CreoButton::new(
+                        SharedString::from(format!("devices-takeover-cancel-{idx}")),
+                        "キャンセル",
+                    )
+                    .variant(CreoButtonVariant::Ghost)
+                    .size(CreoButtonSize::S)
+                    .on_click(cx.listener(|shell, _ev, _win, cx| {
+                        shell.cancel_gear_takeover(cx);
+                    })),
+                ),
+        )
         .into_any_element()
 }
 
@@ -1466,6 +1565,11 @@ impl VpShell {
         let theme = cx.creo_theme();
         let current = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
         let next = assign_pin_slot(&current, slot, target);
+        // サイドバーがホバー中でも並びを即時に反映する（lanes_panel の ✕ ボタンと同じ）
+        self.lanes_panel
+            .spatial
+            .borrow_mut()
+            .refresh_processings_order();
         let settings_str = pin_settings_to_json(&next).to_string();
         let msg = serde_json::json!({
             "t": "midi:navigation",
@@ -1593,6 +1697,75 @@ mod tests {
         assert_eq!(roundtrip.colors, step2.colors);
     }
 
+    fn pin_target(name: &str) -> PinLaneTarget {
+        PinLaneTarget {
+            path: "/repos/vp".into(),
+            address: format!("vp/lane/{name}"),
+        }
+    }
+
+    fn pins_with(slots: &[(usize, &str)]) -> PinSettings {
+        let mut pins = restore_pin_settings(&Value::Null, &CreoTheme::MINT_DARK);
+        for (i, name) in slots {
+            pins.slots[*i] = Some(pin_target(name));
+        }
+        pins
+    }
+
+    #[test]
+    fn assign_pin_slot_swaps_with_occupied_destination() {
+        let pins = pins_with(&[(0, "a"), (1, "b")]);
+        let next = assign_pin_slot(&pins, 1, Some(pin_target("a")));
+        assert_eq!(next.slots[1], Some(pin_target("a")));
+        assert_eq!(next.slots[0], Some(pin_target("b")));
+        assert_eq!(next.colors, pins.colors);
+    }
+
+    #[test]
+    fn assign_pin_slot_moves_into_empty_destination() {
+        let pins = pins_with(&[(0, "a")]);
+        let next = assign_pin_slot(&pins, 3, Some(pin_target("a")));
+        assert_eq!(next.slots[3], Some(pin_target("a")));
+        assert_eq!(next.slots[0], None);
+    }
+
+    #[test]
+    fn assign_pin_slot_overwrites_when_lane_is_unassigned() {
+        let pins = pins_with(&[(1, "b")]);
+        let next = assign_pin_slot(&pins, 1, Some(pin_target("c")));
+        assert_eq!(next.slots[1], Some(pin_target("c")));
+        assert!(
+            next.slots
+                .iter()
+                .flatten()
+                .all(|t| t.address != "vp/lane/b")
+        );
+    }
+
+    #[test]
+    fn assign_pin_slot_same_slot_is_noop() {
+        let pins = pins_with(&[(0, "x"), (1, "a"), (2, "y")]);
+        let next = assign_pin_slot(&pins, 1, Some(pin_target("a")));
+        assert_eq!(next.slots, pins.slots);
+    }
+
+    #[test]
+    fn assign_pin_slot_none_clears_only_target_slot() {
+        let pins = pins_with(&[(0, "a"), (1, "b")]);
+        let next = assign_pin_slot(&pins, 0, None);
+        assert_eq!(next.slots[0], None);
+        assert_eq!(next.slots[1], Some(pin_target("b")));
+    }
+
+    #[test]
+    fn assign_pin_slot_restores_uniqueness_from_corrupt_duplicates() {
+        let pins = pins_with(&[(0, "a"), (1, "b"), (4, "a")]);
+        let next = assign_pin_slot(&pins, 1, Some(pin_target("a")));
+        assert_eq!(next.slots[1], Some(pin_target("a")));
+        assert_eq!(next.slots[0], Some(pin_target("b")));
+        assert_eq!(next.slots[4], None);
+    }
+
     #[test]
     fn parse_gear_manifest_detects_glb_and_json_entries() {
         let bytes = br#"{"schema":1,"gear":{"roto":{"glb":{"bytes":10,"sha256":"aa"},"json":{"bytes":5,"sha256":"bb"}},"lpd8":{"json":{"bytes":5,"sha256":"cc"}}}}"#;
@@ -1716,5 +1889,134 @@ mod tests {
                 address: "live/lane/lead".into(),
             })
         );
+    }
+
+    fn takeover_gear(gear_id: &str, owner: Option<&str>, revision: u64) -> MidiGearEntry {
+        MidiGearEntry {
+            gear_id: gear_id.into(),
+            profile_id: String::new(),
+            name: gear_id.to_uppercase(),
+            present: true,
+            phase: "idle".into(),
+            client_id: owner.map(str::to_string),
+            revision,
+            lease_session_id: None,
+            error: None,
+        }
+    }
+
+    fn prompt_for(gear: &MidiGearEntry) -> TakeoverPrompt {
+        TakeoverPrompt {
+            gear_id: gear.gear_id.clone(),
+            name: gear.name.clone(),
+            owner: gear.client_id.clone().unwrap_or_default(),
+            revision: gear.revision,
+        }
+    }
+
+    fn view_with(gears: Vec<MidiGearEntry>) -> MidiUseView {
+        MidiUseView {
+            connected: true,
+            gears,
+            ..MidiUseView::default()
+        }
+    }
+
+    #[test]
+    fn takeover_message_names_owner_without_repeating_device_name() {
+        let prompt = prompt_for(&takeover_gear("nk2", Some("daw"), 3));
+        assert_eq!(
+            takeover_message(&prompt),
+            "daw に割り当て済みです。VP に切り替えますか？"
+        );
+    }
+
+    #[test]
+    fn active_takeover_for_gear_matches_only_the_target_gear() {
+        let nk2 = takeover_gear("nk2", Some("daw"), 3);
+        let roto = takeover_gear("roto", Some("daw"), 5);
+        let prompt = prompt_for(&nk2);
+
+        assert_eq!(active_takeover_for_gear(Some(&prompt), &nk2), Some(&prompt));
+        // 別 Gear のカードには漏れない（同じ owner が他機材を持っていても）
+        assert_eq!(active_takeover_for_gear(Some(&prompt), &roto), None);
+        assert_eq!(active_takeover_for_gear(None, &nk2), None);
+    }
+
+    #[test]
+    fn active_takeover_for_gear_hides_when_takeover_no_longer_needed() {
+        let prompt = prompt_for(&takeover_gear("nk2", Some("daw"), 3));
+
+        // 既に vp 所有になった
+        let now_vp = takeover_gear("nk2", Some("vp"), 4);
+        assert_eq!(active_takeover_for_gear(Some(&prompt), &now_vp), None);
+        // 未割当になった
+        let unassigned = takeover_gear("nk2", None, 4);
+        assert_eq!(active_takeover_for_gear(Some(&prompt), &unassigned), None);
+        // 別の owner に移った / revision が進んだ（確認した前提が変わった）
+        let other_owner = takeover_gear("nk2", Some("live"), 4);
+        assert_eq!(active_takeover_for_gear(Some(&prompt), &other_owner), None);
+        let bumped = takeover_gear("nk2", Some("daw"), 4);
+        assert_eq!(active_takeover_for_gear(Some(&prompt), &bumped), None);
+    }
+
+    #[test]
+    fn prune_stale_takeover_keeps_valid_prompt_and_drops_stale_ones() {
+        let nk2 = takeover_gear("nk2", Some("daw"), 3);
+        let roto = takeover_gear("roto", Some("vp"), 1);
+
+        // 対象 Gear が同じ状態のまま → 残る
+        let mut prompt = Some(prompt_for(&nk2));
+        prune_stale_takeover(&mut prompt, &view_with(vec![roto.clone(), nk2.clone()]));
+        assert_eq!(prompt, Some(prompt_for(&nk2)));
+
+        // 対象 Gear が snapshot から消えた → 消える
+        let mut prompt = Some(prompt_for(&nk2));
+        prune_stale_takeover(&mut prompt, &view_with(vec![roto.clone()]));
+        assert_eq!(prompt, None);
+
+        // vp 所有に変化 → 消える
+        let mut prompt = Some(prompt_for(&nk2));
+        prune_stale_takeover(
+            &mut prompt,
+            &view_with(vec![takeover_gear("nk2", Some("vp"), 4)]),
+        );
+        assert_eq!(prompt, None);
+
+        // 未割当に変化 → 消える
+        let mut prompt = Some(prompt_for(&nk2));
+        prune_stale_takeover(&mut prompt, &view_with(vec![takeover_gear("nk2", None, 4)]));
+        assert_eq!(prompt, None);
+
+        // None はそのまま
+        let mut prompt: Option<TakeoverPrompt> = None;
+        prune_stale_takeover(&mut prompt, &view_with(vec![nk2]));
+        assert_eq!(prompt, None);
+    }
+
+    #[test]
+    fn on_midi_use_result_prunes_takeover_only_when_snapshot_is_present() {
+        let nk2 = takeover_gear("nk2", Some("daw"), 3);
+
+        // snapshot の無い応答では判断材料が無いので残す
+        let mut state = DevicesPanelState {
+            pending_takeover: Some(prompt_for(&nk2)),
+            ..DevicesPanelState::default()
+        };
+        state.on_midi_use_result(&json!({"request_error": "revision mismatch"}));
+        assert_eq!(state.pending_takeover, Some(prompt_for(&nk2)));
+
+        // snapshot で vp 所有に変わったら消える
+        state.on_midi_use_result(&json!({
+            "connected": true,
+            "snapshot": {
+                "sequence": 2,
+                "gears": [
+                    {"gear_id": "nk2", "name": "NK2", "present": true, "phase": "active",
+                     "assignment": {"client_id": "vp", "revision": 4}}
+                ]
+            }
+        }));
+        assert_eq!(state.pending_takeover, None);
     }
 }

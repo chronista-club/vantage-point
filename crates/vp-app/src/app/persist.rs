@@ -359,12 +359,14 @@ mod tests {
             sidebar_form: crate::session_state::SidebarForm::Slim,
             right_sidebar_open: true,
             right_sidebar_pct: Some(30.0),
+            rrail_drawer_width: Some(412.0),
         });
         let s = saved(0).expect("saved");
         let l = s.shell_layout().expect("layout");
         assert_eq!(l.sidebar_width, 300.0);
         assert!(l.right_sidebar_open);
         assert_eq!(l.right_sidebar_pct, Some(30.0));
+        assert_eq!(l.rrail_drawer_width, Some(412.0));
     }
 
     #[test]

@@ -1,20 +1,18 @@
 //! Lanes サイドバーの 3 段ネストツリー（`project > lead > sub-lane`）のガイド線と、
-//! アクティブ Repo を Lside の見やすい位置へ滑らかに運ぶスクロール計算。
+//! 幾何の定数。
 //!
-//! - ガイド線は `canvas` の極細の丸エルボー線（地トーン）。稼働中の枝だけ、[`super::ambient_path`]
-//!   のシングルスイープで親から子へ 1 本の淡い光が間合いを置いて通る
+//! - ガイド線は `canvas` の極細の丸エルボー線（地トーン）。稼働中・応答待ちの枝だけ、
+//!   [`super::ambient_path`] のシングルスイープで親から子へ 1 本の淡い光が拍の間合いを置いて通る
+//!   （応答待ち = `needs_you` は引力で子へ加速し、視線を誘導する）
 //! - 幾何（どこに幹を立て、どこで枝を折るか）は純粋関数 [`tree_guide_polylines`] に閉じ込め、
 //!   描画（[`tree_guide_canvas`]）と分けてテストする
-//! - スクロールの目標位置・イージングも純粋関数（[`focus_scroll_target`] / [`scroll_anim_offset`]）
-
-use std::time::Duration;
 
 use creo_ui_gpui::{CreoTheme, logical_px, to_rgba};
 use gpui::{AnyElement, Bounds, IntoElement, ParentElement, Pixels, Rgba, Styled, canvas, div};
 
 use super::ambient_path::{
-    AmbientFlowActivity, AmbientPolyline, AmbientTuning, BRANCH_SWEEP, SweepSpec,
-    ambient_elapsed_secs, paint_guide_line, paint_single_sweep, sweep_progress,
+    AmbientFlowActivity, AmbientPolyline, AmbientTuning, SweepSpec, ambient_elapsed_secs,
+    paint_guide_line, paint_single_sweep, rhythm_sweep_progress,
 };
 
 // ── 幾何の定数 ─────────────────────────────────────────────────────────────────────────────
@@ -199,25 +197,29 @@ pub(crate) struct TreeGuideStyle {
     pub(crate) line_color: Rgba,
     /// ガイド線の濃さ。
     pub(crate) line_alpha: f32,
-    /// 稼働中に通るスイープの光の色。
+    /// 稼働中・応答待ちに通るスイープの光の色（`needs_you` でも色は変えず、重力だけで誘導する）。
     pub(crate) sweep_color: Rgba,
     pub(crate) activity: AmbientFlowActivity,
     pub(crate) tuning: AmbientTuning,
-    /// スイープの通過時刻のずらし（秒）。
-    pub(crate) phase_secs: f32,
+    /// スイープの遅れ（拍）。正なら親より遅れて通り、親 → 子へ光が伝わる。
+    pub(crate) delay_beats: f32,
 }
 
 impl TreeGuideStyle {
     /// 枝の状態から色と動きを決める。アクティブな枝は `brand_primary` の線、それ以外は地トーンの
-    /// 極細線。稼働中の枝だけ、親から子へ 1 本の淡い光が間合いを置いて通る。
+    /// 極細線。稼働中・応答待ちの枝だけ、親から子へ 1 本の淡い光が拍の間合いを置いて通る。
     #[must_use]
     pub(crate) fn for_branch(
         theme: &CreoTheme,
         tuning: AmbientTuning,
-        is_active: bool,
-        is_working: bool,
-        phase_secs: f32,
+        flags: BranchFlags,
+        delay_beats: f32,
     ) -> Self {
+        let BranchFlags {
+            is_active,
+            is_working,
+            is_needs_you,
+        } = flags;
         let (line_color, line_alpha) = if is_active {
             (to_rgba(theme.brand_primary), 0.85)
         } else {
@@ -227,17 +229,32 @@ impl TreeGuideStyle {
             line_color,
             line_alpha,
             sweep_color: to_rgba(theme.brand_primary),
-            activity: branch_activity(is_active, is_working),
+            activity: branch_activity(is_active, is_working, is_needs_you),
             tuning,
-            phase_secs,
+            delay_beats,
         }
     }
 }
 
-/// 稼働中（`is_lane_working`）は `Active`、選択中は `Focused`、それ以外は `Calm`。
+/// 枝の状態（選択中・稼働中・応答待ち）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct BranchFlags {
+    pub(crate) is_active: bool,
+    pub(crate) is_working: bool,
+    pub(crate) is_needs_you: bool,
+}
+
+/// 応答待ち（`is_lane_needs_you`）は `NeedsYou`、稼働中（`is_lane_working`）は `Active`、
+/// 選択中は `Focused`、それ以外は `Calm`。
 #[must_use]
-pub(crate) fn branch_activity(is_active: bool, is_working: bool) -> AmbientFlowActivity {
-    if is_working {
+pub(crate) fn branch_activity(
+    is_active: bool,
+    is_working: bool,
+    is_needs_you: bool,
+) -> AmbientFlowActivity {
+    if is_needs_you {
+        AmbientFlowActivity::NeedsYou
+    } else if is_working {
         AmbientFlowActivity::Active
     } else if is_active {
         AmbientFlowActivity::Focused
@@ -274,8 +291,8 @@ impl TreeGuideStyles {
 }
 
 /// ガイド線を描く `canvas`（親の大きさいっぱい。呼び出し側で幅・位置を決める）。
-/// 線は常に静止して描き、稼働中の部分にだけシングルスイープを重ねる。次のフレームを要求するのは
-/// そのときだけ。
+/// 線は常に静止して描き、稼働中・応答待ちの部分にだけシングルスイープを重ねる（向きは `vp-rhythm`、
+/// 遅れは拍、進み方は状態の重力）。次のフレームを要求するのはそのときだけ。
 pub(crate) fn tree_guide_canvas(
     guide: TreeGuide,
     styles: TreeGuideStyles,
@@ -304,16 +321,18 @@ pub(crate) fn tree_guide_canvas(
                     continue;
                 }
                 animating = true;
-                if let Some(progress) = sweep_progress(
+                let delay_secs = style.delay_beats * style.tuning.beat_secs();
+                if let Some(progress) = rhythm_sweep_progress(
                     elapsed,
-                    BRANCH_SWEEP,
-                    style.tuning.speed_mult,
-                    style.phase_secs,
+                    style.tuning.branch_timing(),
+                    delay_secs,
+                    style.activity.effective_gravity(style.tuning.gravity),
                 ) {
+                    let oriented = poly.oriented(style.tuning.dir_x, style.tuning.dir_y);
                     paint_single_sweep(
                         window,
                         bounds.origin,
-                        poly,
+                        &oriented,
                         SweepSpec {
                             color: style.sweep_color,
                             width_px: 1.5,
@@ -452,97 +471,6 @@ pub(crate) fn project_header_stub_top() -> f32 {
     PROJECT_HEADER_ROW_PX * 0.5 + PROJECT_DOT_DIAMETER_PX * 0.5 + 1.0
 }
 
-// ── スクロール ──────────────────────────────────────────────────────────────────────────────
-
-/// アクティブ Repo のツリーカードを置く、ビューポート上端からの余白。
-pub(crate) const FOCUS_SCROLL_MARGIN_PX: f32 = 28.0;
-/// スムーズスクロールの長さ。
-pub(crate) const FOCUS_SCROLL_DURATION: Duration = Duration::from_millis(220);
-/// アニメーションの 1 コマ。
-pub(crate) const FOCUS_SCROLL_FRAME: Duration = Duration::from_millis(16);
-/// 新規マウント直後で item の bounds がまだ無いとき、計り直す最大回数。
-pub(crate) const FOCUS_SCROLL_MEASURE_RETRIES: usize = 6;
-
-/// スクロール目標の決め方。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ScrollAim {
-    /// 開始時。item が既に完全に見えていれば動かさない。
-    Start,
-    /// アニメーション中の追い直し。新しい bounds（reveal のスライドが落ち着いた位置）へ向け直す。
-    Retarget,
-}
-
-/// アクティブ Repo の item をどこまでスクロールするか（GPUI の offset は下へ行くほど負）。
-///
-/// - `item_top`: スクロール 0 のときの、ビューポート上端から item 上端までの距離
-/// - `ScrollAim::Start` で item が既にビューポートに完全に収まっているなら `None`（不要に揺らさない）
-/// - そうでなければ item 上端が `margin` の位置に来る offset を `[-max_offset_y, 0]` に収めて返す
-#[must_use]
-pub(crate) fn focus_scroll_target(
-    aim: ScrollAim,
-    item_top: f32,
-    item_height: f32,
-    viewport_height: f32,
-    current_offset_y: f32,
-    max_offset_y: f32,
-    margin: f32,
-) -> Option<f32> {
-    if !(item_top.is_finite()
-        && item_height.is_finite()
-        && viewport_height.is_finite()
-        && current_offset_y.is_finite())
-    {
-        return None;
-    }
-    let max = max_offset_y.max(0.0);
-    let target = (-(item_top - margin)).clamp(-max, 0.0);
-    if aim == ScrollAim::Retarget {
-        return Some(target);
-    }
-    let visible_top = item_top + current_offset_y;
-    let visible_bottom = visible_top + item_height.max(0.0);
-    if visible_top >= 0.0 && visible_bottom <= viewport_height {
-        return None;
-    }
-    if (target - current_offset_y).abs() < 0.5 {
-        return None;
-    }
-    Some(target)
-}
-
-/// アニメーション中に offset が自分の置いた値から動いていたら、ユーザーがスクロールしている。
-/// そのときはアニメーションを止めて、ユーザーの操作を上書きしない。
-#[must_use]
-pub(crate) fn user_scrolled_during_anim(last_set_y: f32, observed_y: f32) -> bool {
-    (observed_y - last_set_y).abs() > 1.0
-}
-
-/// cubic ease-out（`t` は `0..=1` に収める）。
-#[must_use]
-pub(crate) fn ease_out_cubic(t: f32) -> f32 {
-    let t = if t.is_finite() {
-        t.clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
-    1.0 - (1.0 - t).powi(3)
-}
-
-/// `from` → `to` の補間値と、終わったかどうか。
-#[must_use]
-pub(crate) fn scroll_anim_offset(
-    from: f32,
-    to: f32,
-    elapsed: Duration,
-    duration: Duration,
-) -> (f32, bool) {
-    if duration.is_zero() || elapsed >= duration {
-        return (to, true);
-    }
-    let t = elapsed.as_secs_f32() / duration.as_secs_f32();
-    (from + (to - from) * ease_out_cubic(t), false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -671,7 +599,7 @@ mod tests {
             },
             12.0,
         );
-        // `● project` ➔ `╰─ ● ★ lead` は sub-lane が 0 本でも必ず引く
+        // `● project` ➔ `╰─ ● lead` は sub-lane が 0 本でも必ず引く
         assert_eq!(
             g.row,
             vec![TreeGuide::Elbow {
@@ -767,107 +695,64 @@ mod tests {
     }
 
     #[test]
-    fn branch_activity_prefers_working_then_selected() {
-        assert_eq!(branch_activity(false, true), AmbientFlowActivity::Active);
-        assert_eq!(branch_activity(true, true), AmbientFlowActivity::Active);
-        assert_eq!(branch_activity(true, false), AmbientFlowActivity::Focused);
-        assert_eq!(branch_activity(false, false), AmbientFlowActivity::Calm);
-    }
-
-    #[test]
-    fn focus_scroll_target_keeps_visible_items_still_and_clamps_to_scroll_range() {
-        // 完全に見えている → 揺らさない
+    fn branch_activity_prefers_needs_you_then_working_then_selected() {
         assert_eq!(
-            focus_scroll_target(ScrollAim::Start, 100.0, 80.0, 400.0, 0.0, 600.0, 28.0),
-            None
-        );
-        // 下にはみ出している → 上端が 28px の位置へ
-        assert_eq!(
-            focus_scroll_target(ScrollAim::Start, 500.0, 120.0, 400.0, 0.0, 600.0, 28.0),
-            Some(-472.0)
-        );
-        // 上に隠れている（スクロール済み）→ 上へ戻す
-        assert_eq!(
-            focus_scroll_target(ScrollAim::Start, 100.0, 80.0, 400.0, -300.0, 600.0, 28.0),
-            Some(-72.0)
-        );
-        // 先頭付近は 0 より上へ行かない
-        assert_eq!(
-            focus_scroll_target(ScrollAim::Start, 10.0, 80.0, 400.0, -300.0, 600.0, 28.0),
-            Some(0.0)
-        );
-        // 末尾付近は max_offset で止める
-        assert_eq!(
-            focus_scroll_target(ScrollAim::Start, 900.0, 300.0, 400.0, 0.0, 800.0, 28.0),
-            Some(-800.0)
-        );
-        // ビューポートより背の高いカードも上端を合わせる
-        assert_eq!(
-            focus_scroll_target(ScrollAim::Start, 200.0, 900.0, 400.0, 0.0, 1000.0, 28.0),
-            Some(-172.0)
-        );
-        // 既に目標位置にいる / 値が壊れている → 何もしない
-        assert_eq!(
-            focus_scroll_target(ScrollAim::Start, 500.0, 900.0, 400.0, -472.0, 1000.0, 28.0),
-            None
+            branch_activity(false, false, true),
+            AmbientFlowActivity::NeedsYou
         );
         assert_eq!(
-            focus_scroll_target(ScrollAim::Start, f32::NAN, 80.0, 400.0, 0.0, 600.0, 28.0),
-            None
-        );
-        // 追い直しは見えていても・目標にいても目標を返す（reveal のスライド分を吸収する）
-        assert_eq!(
-            focus_scroll_target(ScrollAim::Retarget, 100.0, 80.0, 400.0, 0.0, 600.0, 28.0),
-            Some(-72.0)
+            branch_activity(true, true, true),
+            AmbientFlowActivity::NeedsYou
         );
         assert_eq!(
-            focus_scroll_target(
-                ScrollAim::Retarget,
-                500.0,
-                900.0,
-                400.0,
-                -472.0,
-                1000.0,
-                28.0
-            ),
-            Some(-472.0)
+            branch_activity(false, true, false),
+            AmbientFlowActivity::Active
         );
         assert_eq!(
-            focus_scroll_target(ScrollAim::Retarget, f32::NAN, 80.0, 400.0, 0.0, 600.0, 28.0),
-            None
+            branch_activity(true, true, false),
+            AmbientFlowActivity::Active
+        );
+        assert_eq!(
+            branch_activity(true, false, false),
+            AmbientFlowActivity::Focused
+        );
+        assert_eq!(
+            branch_activity(false, false, false),
+            AmbientFlowActivity::Calm
         );
     }
 
     #[test]
-    fn user_scroll_during_animation_is_detected_beyond_one_pixel() {
-        assert!(!user_scrolled_during_anim(-100.0, -100.0));
-        assert!(!user_scrolled_during_anim(-100.0, -100.8));
-        assert!(user_scrolled_during_anim(-100.0, -140.0));
-        assert!(user_scrolled_during_anim(-100.0, -60.0));
-    }
-
-    #[test]
-    fn ease_out_cubic_and_interpolation_reach_target_monotonically() {
-        assert!(approx(ease_out_cubic(0.0), 0.0));
-        assert!(approx(ease_out_cubic(1.0), 1.0));
-        assert!(approx(ease_out_cubic(0.5), 0.875));
-        assert!(approx(ease_out_cubic(-1.0), 0.0));
-        assert!(approx(ease_out_cubic(2.0), 1.0));
-        assert!(approx(ease_out_cubic(f32::NAN), 1.0));
-
-        let d = FOCUS_SCROLL_DURATION;
-        assert!((Duration::from_millis(200)..=Duration::from_millis(240)).contains(&d));
-        let mut prev = 0.0_f32;
-        for ms in (0..=240).step_by(16) {
-            let (y, done) = scroll_anim_offset(0.0, -100.0, Duration::from_millis(ms), d);
-            assert!(y <= prev + 1e-4, "must move monotonically toward target");
-            assert_eq!(done, Duration::from_millis(ms) >= d);
-            prev = y;
+    fn default_tree_polylines_already_flow_right_and_down() {
+        // 既定の向き（右・下）では、幾何の描き順をそのまま流れる（反転しない）
+        use super::super::ambient_path::{HorizontalFlow, VerticalFlow};
+        let guides = [
+            TreeGuide::Trunk {
+                trunk_x: TREE_L1_TRUNK_X,
+            },
+            TreeGuide::Tee {
+                trunk_x: TREE_L1_TRUNK_X,
+                branch_y: 12.0,
+                end_x: TREE_BRANCH_END_X,
+            },
+            TreeGuide::Elbow {
+                trunk_x: TREE_L1_TRUNK_X,
+                branch_y: 12.0,
+                end_x: TREE_BRANCH_END_X,
+            },
+            TreeGuide::Stub {
+                trunk_x: TREE_L2_TRUNK_X,
+                top_y: 4.0,
+            },
+        ];
+        let mut checked = 0;
+        for guide in guides {
+            for (poly, _) in tree_guide_polylines(guide, 30.0) {
+                let o = poly.oriented(HorizontalFlow::Right, VerticalFlow::Down);
+                assert_eq!(o.points(), poly.points(), "{guide:?}");
+                checked += 1;
+            }
         }
-        assert_eq!(scroll_anim_offset(0.0, -100.0, d, d), (-100.0, true));
-        assert_eq!(
-            scroll_anim_offset(0.0, -100.0, Duration::ZERO, Duration::ZERO),
-            (-100.0, true)
-        );
+        assert!(checked >= 4);
     }
 }

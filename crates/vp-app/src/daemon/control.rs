@@ -106,6 +106,17 @@ impl DaemonControl {
         Ok(resp)
     }
 
+    /// HTTP `/api/health` と同一の応答を Unison で読む。loopback TCP が横取りされた時のフォールバック。
+    pub async fn daemon_health(&self) -> Result<crate::daemon_wire::DaemonHealthInfo> {
+        let resp = self.control("health", serde_json::json!({})).await?;
+        let info: crate::daemon_wire::DaemonHealthInfo =
+            serde_json::from_value(resp).context("daemon-control.health のパースに失敗")?;
+        if info.status.is_empty() {
+            bail!("daemon-control.health: status が空");
+        }
+        Ok(info)
+    }
+
     pub async fn list_repos(&self) -> Result<Vec<RepoInfo>> {
         let resp = self.control("repos/list", serde_json::json!({})).await?;
         decode_repos(resp)

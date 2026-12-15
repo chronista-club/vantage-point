@@ -91,12 +91,12 @@ mise run release:mac
 
 `mise run release:mac`（`.mise/tasks/release/mac`）が一気通貫で行う処理:
 
-1. **前提チェック** — Developer ID Application 証明書 / notarytool keychain profile (`vp-notary`)
+1. **前提チェック** — Developer ID Application 証明書（公証の認証は手順 6 で解決する）
 2. **build** — `cargo build --release --target aarch64-apple-darwin -p vp-app -p vp-cli`
 3. **`.app` 組立** — `VantagePoint.app`（`vp-app` 主 executable + 同梱 `vp` daemon + icon + Info.plist、`LSMinimumSystemVersion = 11.0`）
 4. **codesign** — Developer ID + hardened runtime（inside-out で同梱 binary → bundle の順）
 5. **`.dmg` 作成** — `hdiutil`（`/Applications` symlink 付き drag-install UX、`VantagePoint-<ver>-arm64.dmg`）
-6. **notarize + staple** — `xcrun notarytool submit --wait` → `xcrun stapler staple` → `spctl` 検証
+6. **notarize + staple** — 認証を解決して `xcrun notarytool submit --wait` → `xcrun stapler staple` → `spctl` 検証
 7. **GitHub Release publish** — `gh release create`（既存タグなら `gh release upload --clobber`）
 8. **Homebrew cask 自動更新** — 末尾で `mise run release:cask` を best-effort 呼び出し
 
@@ -150,12 +150,24 @@ mise run release:cask
 `mise run release:mac` には以下が必要:
 
 - **Developer ID Application 証明書**（keychain に import 済）
-- **notarytool keychain profile `vp-notary`**（App Store Connect API key 推奨）:
+- **公証の認証**（どれか 1 つ）。標準は notarytool keychain profile `vp-notary`（App Store Connect API key 推奨）:
 
 ```bash
 xcrun notarytool store-credentials vp-notary \
   --key <AuthKey.p8> --key-id <KEY_ID> --issuer <ISSUER_ID>
 ```
+
+  Keychain（Data Protection Keychain）が閉じている間（PC 再起動直後・画面ロック中・LaunchAgent 経由）は
+  profile が通らないため、公証の認証は次の順に解決し、最初に疎通（`notarytool history`）したものを使う
+  （実装は `scripts/mise/notary_auth.rb`、テストは `scripts/mise/tests/notary_auth_test.rb`）:
+
+  1. `VP_NOTARY_PROFILE`（空でなければ、その keychain profile）
+  2. keychain profile を `vp-notary` → `lnx` → `midistage` → `ladyland` の順
+  3. App Store Connect API Key — `ASC_KEY_PATH` / `ASC_KEY_ID` / `ASC_ISSUER_ID`。`ASC_KEY_ID` が空で
+     `asc` があれば `asc auth status --output json` の既定鍵と `asc auth issuer-id` で補い、
+     `ASC_KEY_PATH` が空なら `~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8` を使う
+
+  どれも通らなければ、案内付きのエラーで止まる。ログに出すのは key id だけで、鍵の中身は出さない。
 
 - **Python 3.9以降とresvg**（`brew install resvg`）: ブランド生成物の一致検査に使用。
 - icon: `crates/vp-app/assets/icon.icns`（自動 embed）。正本は`assets/brand/source.svg`。

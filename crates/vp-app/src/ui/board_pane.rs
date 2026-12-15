@@ -1,7 +1,7 @@
 //! Board pane (GPUI Wave 3): pure GPUI Markdown/Text + lazy `wry::build_as_child` child WebView.
 //!
 //! - **Native pure-GPUI mode** (`markdown` without ` ```mermaid `, `text`, `log`, `json`, `code`, or closed):
-//!   zero child WebView allocation; renders via `crate::chat::markdown::render_markdown` + `CreoSelectableText`.
+//!   zero child WebView allocation; renders via `crate::ui::buffer::MarkdownBuffer` + `RichSelectableText`.
 //! - **Lazy child WebView mode** (`html`, `svg`, `mermaid`, or `markdown` containing ` ```mermaid `):
 //!   mounts `wry::WebViewBuilder::build_as_child(window)` only on first need, synchronizes bounds
 //!   via `gpui::canvas` logical coordinates, blocks arbitrary remote navigation (delegating `http(s)://`
@@ -10,13 +10,14 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::{Arc, LazyLock};
 
 use creo_ui::tokens::Rgb;
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
     CreoIconSize, CreoListGap, CreoPill, CreoPillShape, CreoPillSize, CreoPillVariant,
-    CreoScrollList, CreoSurface, CreoTheme, SurfaceElevation, SurfacePadding, logical_px, to_hsla,
-    to_rgba, tokens,
+    CreoScrollList, CreoSurface, CreoTheme, SurfaceElevation, SurfacePadding, logical_px,
+    readable_brand_text, to_hsla, to_rgba, tokens,
 };
 use gpui::{
     AnyElement, Bounds, ClipboardItem, Context, InteractiveElement, IntoElement, ParentElement,
@@ -26,8 +27,9 @@ use gpui::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use super::buffer::{BufferRenderContext, ContentBuffer, MarkdownBuffer};
 use super::{NavSection, VpShell};
-use crate::chat::markdown::{MarkdownBlock, SelectableTextCache, parse_markdown, render_markdown};
+use crate::chat::markdown::{MarkdownBlock, SelectableTextCache, parse_markdown};
 use crate::daemon_wire::LaneInfo;
 
 const BOARD_EXPORT_DIR: &str = "vp-board-export";
@@ -80,16 +82,83 @@ impl BoardWidthMode {
             Self::Maximized => Self::Split,
         }
     }
-
+    /// ズーム率（%）。Split = 50、Wide = 65、Maximized = 100。
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub const fn zoom_percent(self) -> u8 {
         match self {
-            Self::Split => "50%",
-            Self::Wide => "65%",
-            Self::Maximized => "最大化",
+            Self::Split => 50,
+            Self::Wide => 65,
+            Self::Maximized => 100,
+        }
+    }
+
+    /// アイコンボタンの aria-label（現在の段階と、クリックで次に何が起きるか）。
+    #[must_use]
+    pub const fn aria_label(self) -> &'static str {
+        match self {
+            Self::Split => "Board ズーム: 50% (標準分割 — クリックで 65% に拡大)",
+            Self::Wide => "Board ズーム: 65% (ワイド — クリックで最大化)",
+            Self::Maximized => "Board ズーム: 100% (最大化 — クリックで 50% に戻す)",
+        }
+    }
+
+    /// 段階を示すレンズアイコン（Phosphor）。Split = 標準、Wide = ＋、Maximized = −（クリックで戻す）。
+    #[must_use]
+    pub fn icon_svg(self) -> Arc<[u8]> {
+        match self {
+            Self::Split => Arc::clone(&SVG_ZOOM_SPLIT),
+            Self::Wide => Arc::clone(&SVG_ZOOM_WIDE),
+            Self::Maximized => Arc::clone(&SVG_ZOOM_MAXIMIZED),
         }
     }
 }
+
+// Phosphor Icons Regular（MIT、256×256）。`chat/user_icon.rs` と同じく `fill="#000000"` の
+// アルファマスクにして、テーマ色で tint する。
+/// Phosphor `magnifying-glass`
+const SVG_ZOOM_SPLIT_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="#000000"><path d="M229.66,218.34l-50.07-50.06a88.11,88.11,0,1,0-11.31,11.31l50.06,50.07a8,8,0,0,0,11.32-11.32ZM40,112a72,72,0,1,1,72,72A72.08,72.08,0,0,1,40,112Z"/></svg>"##;
+/// Phosphor `magnifying-glass-plus`
+const SVG_ZOOM_WIDE_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="#000000"><path d="M152,112a8,8,0,0,1-8,8H120v24a8,8,0,0,1-16,0V120H80a8,8,0,0,1,0-16h24V80a8,8,0,0,1,16,0v24h24A8,8,0,0,1,152,112Zm77.66,117.66a8,8,0,0,1-11.32,0l-50.06-50.07a88.11,88.11,0,1,1,11.31-11.31l50.07,50.06A8,8,0,0,1,229.66,229.66ZM112,184a72,72,0,1,0-72-72A72.08,72.08,0,0,0,112,184Z"/></svg>"##;
+/// Phosphor `magnifying-glass-minus`
+const SVG_ZOOM_MAXIMIZED_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="#000000"><path d="M152,112a8,8,0,0,1-8,8H80a8,8,0,0,1,0-16h64A8,8,0,0,1,152,112Zm77.66,117.66a8,8,0,0,1-11.32,0l-50.06-50.07a88.11,88.11,0,1,1,11.31-11.31l50.07,50.06A8,8,0,0,1,229.66,229.66ZM112,184a72,72,0,1,0-72-72A72.08,72.08,0,0,0,112,184Z"/></svg>"##;
+/// Phosphor `chalkboard-simple`（Pane Header の Board トグル）
+const SVG_CHALKBOARD_SIMPLE_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><path fill="#000000" d="M240 192h-8v-24a8 8 0 0 0-8-8h-64a8 8 0 0 0-8 8v24H40V56h176v80a8 8 0 0 0 16 0V56a16 16 0 0 0-16-16H40a16 16 0 0 0-16 16v136h-8a8 8 0 0 0 0 16h224a8 8 0 0 0 0-16m-72-16h48v16h-48Z"/></svg>"##;
+/// Phosphor `terminal-window`（Pane Header の Open in Terminal）
+const SVG_TERMINAL_WINDOW_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><path fill="#000000" d="M128 128a8 8 0 0 1-3 6.25l-40 32a8 8 0 1 1-10-12.5L107.19 128L75 102.25a8 8 0 1 1 10-12.5l40 32a8 8 0 0 1 3 6.25m48 24h-40a8 8 0 0 0 0 16h40a8 8 0 0 0 0-16m56-96v144a16 16 0 0 1-16 16H40a16 16 0 0 1-16-16V56a16 16 0 0 1 16-16h176a16 16 0 0 1 16 16m-16 144V56H40v144z"/></svg>"##;
+static SVG_CHALKBOARD_SIMPLE: LazyLock<Arc<[u8]>> =
+    LazyLock::new(|| Arc::from(SVG_CHALKBOARD_SIMPLE_BYTES));
+static SVG_TERMINAL_WINDOW: LazyLock<Arc<[u8]>> =
+    LazyLock::new(|| Arc::from(SVG_TERMINAL_WINDOW_BYTES));
+
+/// Board アイコン（Phosphor `chalkboard-simple`、テーマ色で tint するアルファマスク）。
+#[must_use]
+pub(crate) fn board_icon_svg() -> Arc<[u8]> {
+    Arc::clone(&SVG_CHALKBOARD_SIMPLE)
+}
+
+/// Terminal アイコン（Phosphor `terminal-window`、テーマ色で tint するアルファマスク）。
+#[must_use]
+pub(crate) fn terminal_icon_svg() -> Arc<[u8]> {
+    Arc::clone(&SVG_TERMINAL_WINDOW)
+}
+
+/// Pane Header の Board トグルのアイコン色。未読があって閉じている = ブランド色、
+/// 開いている = 主文字色、通常 = 地の文字色。
+#[must_use]
+pub(crate) fn board_toggle_icon_color(theme: &CreoTheme, open: bool, unread: u32) -> Rgb {
+    if open {
+        theme.text_primary
+    } else if unread > 0 {
+        theme.brand_primary
+    } else {
+        theme.text_tertiary
+    }
+}
+
+static SVG_ZOOM_SPLIT: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_ZOOM_SPLIT_BYTES));
+static SVG_ZOOM_WIDE: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_ZOOM_WIDE_BYTES));
+static SVG_ZOOM_MAXIMIZED: LazyLock<Arc<[u8]>> =
+    LazyLock::new(|| Arc::from(SVG_ZOOM_MAXIMIZED_BYTES));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavigationDecision {
@@ -823,7 +892,19 @@ impl BoardWebViewHost {
         }
     }
 
+    /// 子 WKWebView が握った NSWindow.firstResponder を親 GPUIView へ返す。
+    /// GPUIView は acceptsFirstResponder を持たないため、返さないとキー入力・IME が止まる。
+    pub(crate) fn focus_parent(&self) {
+        if let Some(wv) = self.webview.as_ref()
+            && let Err(err) = wv.focus_parent()
+        {
+            tracing::warn!(%err, "board child webview focus_parent failed");
+        }
+    }
+
     pub(crate) fn hide(&mut self) {
+        // visible が既に false でも focus が残っている可能性があるので、webview があれば常に返す
+        self.focus_parent();
         if self.visible
             && let Some(wv) = self.webview.as_ref()
             && let Err(err) = wv.set_visible(false)
@@ -835,6 +916,7 @@ impl BoardWebViewHost {
 
     pub(crate) fn teardown(&mut self) {
         if let Some(wv) = self.webview.take() {
+            let _ = wv.focus_parent();
             let _ = wv.set_visible(false);
             drop(wv);
         }
@@ -979,6 +1061,10 @@ impl BoardUiState {
         }
     }
 
+    pub(crate) fn focus_parent(&self) {
+        self.webview_host.borrow().focus_parent();
+    }
+
     pub(crate) fn hide_webview(&self) {
         self.webview_host.borrow_mut().hide();
     }
@@ -1005,6 +1091,73 @@ pub(crate) fn active_lane_board_snapshot(
         .and_then(|by_lane| by_lane.get(&lane_key))
         .map(parse_board_snapshot)
         .unwrap_or_default()
+}
+
+/// 幅トグル（50% → 65% → 100%）。固定正方形のアイコンボタンで、段階ごとにトーンを変えて現在位置を示す。
+/// Split = Ghost、Wide = Secondary、Maximized = Selected。ボタン幅は段階で変わらない。
+fn render_width_toggle(
+    width_mode: BoardWidthMode,
+    theme: &CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> impl IntoElement {
+    let (base_bg, border, hover_bg, active_bg, icon_color) = match width_mode {
+        BoardWidthMode::Split => (
+            None,
+            None,
+            theme.surface_bg_subtle,
+            theme.surface_bg_emphasis,
+            to_hsla(theme.text_secondary),
+        ),
+        BoardWidthMode::Wide => (
+            Some(theme.surface_surface),
+            Some(theme.surface_border),
+            theme.surface_bg_emphasis,
+            theme.surface_bg_subtle,
+            to_hsla(theme.text_primary),
+        ),
+        BoardWidthMode::Maximized => (
+            Some(theme.brand_primary_subtle),
+            Some(theme.brand_primary),
+            theme.surface_bg_emphasis,
+            theme.surface_bg_subtle,
+            readable_brand_text(theme, theme.brand_primary_subtle).into(),
+        ),
+    };
+    let hover_bg = to_rgba(hover_bg);
+    let active_bg = to_rgba(active_bg);
+    let focus_ring = to_rgba(theme.focus_ring_color);
+
+    let mut btn = div()
+        .id("board-width-btn")
+        .role(Role::Button)
+        .aria_label(width_mode.aria_label())
+        .focusable()
+        .tab_stop(true)
+        .flex_shrink_0()
+        .w(logical_px(tokens::LAYOUT_TARGET_FOCUS))
+        .h(logical_px(tokens::LAYOUT_TARGET_FOCUS))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer();
+    if let Some(bg) = base_bg {
+        btn = btn.bg(to_rgba(bg));
+    }
+    if let Some(c) = border {
+        btn = btn.border_1().border_color(to_rgba(c));
+    }
+    btn.hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(active_bg))
+        .focus_visible(move |s| s.border_2().border_color(focus_ring))
+        .child(
+            CreoIcon::from_svg_bytes(width_mode.icon_svg())
+                .size(CreoIconSize::S)
+                .color(icon_color),
+        )
+        .on_click(cx.listener(|shell, _ev, _win, cx| {
+            shell.cycle_board_width_mode(cx);
+        }))
 }
 
 pub(crate) fn render_board_pane(
@@ -1108,18 +1261,39 @@ pub(crate) fn render_board_pane(
     }
 
     actions = actions
+        .child(render_width_toggle(width_mode, &theme, cx))
         .child(
-            CreoButton::new("board-width-btn", width_mode.label())
-                .variant(CreoButtonVariant::Secondary)
-                .size(CreoButtonSize::S)
-                .on_click(cx.listener(|shell, _ev, _win, cx| {
-                    shell.cycle_board_width_mode(cx);
-                })),
-        )
-        .child(
-            CreoButton::new("board-close-btn", "✕")
-                .variant(CreoButtonVariant::Ghost)
-                .size(CreoButtonSize::S)
+            div()
+                .id("board-close-btn")
+                .role(Role::Button)
+                .aria_label("Board を閉じる")
+                .focusable()
+                .tab_stop(true)
+                .flex_shrink_0()
+                .w(logical_px(tokens::LAYOUT_TARGET_FOCUS))
+                .h(logical_px(tokens::LAYOUT_TARGET_FOCUS))
+                .rounded(logical_px(tokens::RADIUS_XS))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover({
+                    let bg = to_rgba(theme.surface_bg_subtle);
+                    move |s| s.bg(bg)
+                })
+                .active({
+                    let bg = to_rgba(theme.surface_bg_emphasis);
+                    move |s| s.bg(bg)
+                })
+                .focus_visible({
+                    let ring = to_rgba(theme.focus_ring_color);
+                    move |s| s.border_2().border_color(ring)
+                })
+                .child(
+                    CreoIcon::new(CreoIconName::Close)
+                        .size(CreoIconSize::S)
+                        .color(to_hsla(theme.text_secondary)),
+                )
                 .on_click(cx.listener(|shell, _ev, _win, cx| {
                     shell.close_board(cx);
                 })),
@@ -1321,18 +1495,16 @@ pub(crate) fn render_board_pane(
                 ) {
                     let key_prefix = format!("board:{lane_addr}:{}", item.id);
                     let copied_key = shell.board_ui.copied_item_id.clone();
-                    render_markdown(
-                        &key_prefix,
-                        &item.content,
-                        &mut shell.board_ui.text_cache,
-                        copied_key.as_deref(),
-                        |shell, key, code, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(code));
-                            shell.board_ui.copied_item_id = Some(key);
-                            cx.notify();
-                        },
-                        cx,
-                    )
+                    let on_link = VpShell::markdown_link_handler(Some(lane_addr.clone()), cx);
+                    let mut buf_ctx =
+                        BufferRenderContext::new(&key_prefix, &mut shell.board_ui.text_cache)
+                            .with_copied_key(copied_key.as_deref())
+                            .with_on_copy(|shell: &mut VpShell, key, _code, cx| {
+                                shell.board_ui.copied_item_id = Some(key);
+                                cx.notify();
+                            })
+                            .with_on_link(on_link);
+                    MarkdownBuffer::parse(&item.content).render(&mut buf_ctx, cx)
                 } else {
                     let key = format!("board-raw:{lane_addr}:{}", item.id);
                     let entity = shell.board_ui.text_cache.get_or_sync(
@@ -1454,62 +1626,6 @@ pub(crate) fn render_board_pane(
         container = container.child(meta);
     }
     container.child(body).into_any_element()
-}
-
-/// Render the slim Board button for the Right EdgeRail (with `canvas_unread` badge/dot).
-pub(crate) fn render_rrail_board_button(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
-    let theme = cx.creo_theme();
-    let open = shell.board_ui.open;
-    let unread = shell.active_lane_board_unread();
-    let bg = if open {
-        to_rgba(theme.brand_primary_subtle)
-    } else {
-        to_rgba(theme.surface_surface).alpha(0.0)
-    };
-    let fg = if open {
-        creo_ui_gpui::readable_brand_text(&theme, theme.brand_primary_subtle)
-    } else if unread > 0 {
-        to_rgba(theme.brand_primary)
-    } else {
-        to_rgba(theme.text_secondary)
-    };
-    let hover_bg = to_rgba(theme.surface_bg_emphasis);
-
-    let mut btn = div()
-        .id("rrail-board-toggle")
-        .role(Role::Button)
-        .aria_label("Toggle Board")
-        .cursor_pointer()
-        .w(logical_px(28.0))
-        .py(logical_px(6.0))
-        .rounded(logical_px(tokens::RADIUS_XS))
-        .bg(bg)
-        .hover(move |s| s.bg(hover_bg))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(logical_px(2.0))
-        .on_click(cx.listener(|shell, _ev, _win, cx| {
-            shell.toggle_board(cx);
-        }))
-        .child(
-            CreoIcon::new(CreoIconName::Sparkles)
-                .size(CreoIconSize::S)
-                .color(fg),
-        );
-
-    if unread > 0 {
-        btn = btn.child(
-            div()
-                .text_size(logical_px(9.0))
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(fg)
-                .child(SharedString::from(unread.to_string())),
-        );
-    }
-
-    btn.into_any_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -1703,6 +1819,71 @@ mod tests {
             created_at: "2026-12-10T10:00:00Z".into(),
             updated_at: None,
         }
+    }
+
+    #[test]
+    fn pane_header_icons_are_phosphor_alpha_masks() {
+        for svg in [board_icon_svg(), terminal_icon_svg()] {
+            let text = std::str::from_utf8(&svg).unwrap();
+            assert!(text.starts_with("<svg"));
+            assert!(text.contains(r#"viewBox="0 0 256 256""#));
+            // テーマ色で tint するためのアルファマスク（黒塗り 1 色）
+            assert!(text.contains(r##"fill="#000000""##));
+        }
+        assert_ne!(&*board_icon_svg(), &*terminal_icon_svg());
+    }
+
+    #[test]
+    fn board_toggle_icon_color_prefers_open_then_unread_then_ground() {
+        let theme = CreoTheme::MINT_DARK;
+        // 開いている = 主文字色（未読があっても）
+        assert!(board_toggle_icon_color(&theme, true, 0) == theme.text_primary);
+        assert!(board_toggle_icon_color(&theme, true, 3) == theme.text_primary);
+        // 閉じていて未読あり = ブランド色
+        assert!(board_toggle_icon_color(&theme, false, 2) == theme.brand_primary);
+        // 通常 = 地の文字色
+        assert!(board_toggle_icon_color(&theme, false, 0) == theme.text_tertiary);
+    }
+
+    #[test]
+    fn board_width_mode_cycles_and_exposes_distinct_zoom_metadata() {
+        use BoardWidthMode::*;
+        assert_eq!(Split.next(), Wide);
+        assert_eq!(Wide.next(), Maximized);
+        assert_eq!(Maximized.next(), Split);
+        assert_eq!(
+            [Split, Wide, Maximized].map(BoardWidthMode::zoom_percent),
+            [50, 65, 100]
+        );
+        let labels = [Split, Wide, Maximized].map(BoardWidthMode::aria_label);
+        assert!(labels.iter().all(|l| !l.is_empty()));
+        assert!(labels[0] != labels[1] && labels[1] != labels[2] && labels[0] != labels[2]);
+    }
+
+    #[test]
+    fn board_width_mode_zoom_icons_are_valid_distinct_phosphor_masks() {
+        use BoardWidthMode::*;
+        let icons = [Split, Wide, Maximized].map(BoardWidthMode::icon_svg);
+        for bytes in &icons {
+            let text = std::str::from_utf8(bytes).expect("utf-8");
+            assert!(text.contains(r#"viewBox="0 0 256 256""#));
+            assert!(text.contains(r##"fill="#000000""##));
+            assert!(!text.contains("currentColor"));
+        }
+        assert!(icons[0] != icons[1] && icons[1] != icons[2] && icons[0] != icons[2]);
+    }
+
+    #[test]
+    fn focus_parent_hide_teardown_are_noop_without_webview() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let state = BoardUiState::new(rt.handle().clone());
+        state.focus_parent();
+        state.hide_webview();
+        state.teardown();
+        state.focus_parent();
+        assert!(!state.webview_host.borrow().visible);
     }
 
     #[test]
