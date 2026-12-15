@@ -21,19 +21,27 @@ pub(crate) const COMPOSER_MAX_VIEWPORT_RATIO: f32 = 0.5;
 pub(crate) const COMPOSER_LINE_HEIGHT_PX: f32 =
     tokens::TYPOGRAPHY_SIZE_M * tokens::TYPOGRAPHY_LINE_HEIGHT_NORMAL;
 
-/// textarea を器の外へ押し出す量。`CreoTextarea` 自前の 1px 枠と角丸の内縁を、器の矩形クリップの外へ
+/// textarea を上下に器の外へ押し出す量。`CreoTextarea` 自前の 1px 枠と角丸の内縁を、器の矩形クリップの外へ
 /// 完全に追い出す（1px だと 4 隅で内側の円弧が覗く）。
-pub(crate) const COMPOSER_TEXTAREA_BLEED_PX: f32 = 2.0;
+pub(crate) const COMPOSER_TEXTAREA_BLEED_Y_PX: f32 = 2.0;
 
 /// 入力欄の器をデッキの内縁から上と左右に入れる量。デッキ外枠 1px + この 1px で、押し出した textarea の
 /// 角丸の中心がデッキ外縁の角丸の中心と重なり、地が角丸の外へはみ出さない。
 pub(crate) const COMPOSER_INPUT_INSET_PX: f32 = 1.0;
 
+/// デッキ内枠から入力テキスト開始位置までの左右余白（`CreoTextarea` 既定 `SPACING_M` = 18px の半分 = 9px）。
+pub(crate) const COMPOSER_TEXTAREA_PAD_X_PX: f32 = tokens::SPACING_M * 0.5;
+
+/// textarea を左右に器の外へ押し出す量。`CreoTextarea` 自前の 1px 枠 + `SPACING_M`（18px）の横余白のうち
+/// 余分をクリップ外へ逃がし、デッキ内縁からの実効横余白を [`COMPOSER_TEXTAREA_PAD_X_PX`]（9px）に揃える。
+pub(crate) const COMPOSER_TEXTAREA_BLEED_X_PX: f32 =
+    COMPOSER_INPUT_INSET_PX + 1.0 + tokens::SPACING_M - COMPOSER_TEXTAREA_PAD_X_PX;
+
 /// デッキのうち、入力欄の文字領域以外が使う高さ:
 /// textarea の上下 padding（`SPACING_S` × 2）と自前枠（1px × 2）から押し出し（2px × 2）を引いた残り
 /// + 器の上の inset 1px + 区切り線 1px + ボタン段（ボタン 34px + 上下 `SPACING_XS`）+ デッキ外枠の上下 1px。
 pub(crate) const COMPOSER_DECK_CHROME_BUDGET_PX: f32 = tokens::SPACING_S * 2.0 + 2.0
-    - COMPOSER_TEXTAREA_BLEED_PX * 2.0
+    - COMPOSER_TEXTAREA_BLEED_Y_PX * 2.0
     + COMPOSER_INPUT_INSET_PX
     + 1.0
     + super::guided_button::GUIDED_OUTER_H_PX
@@ -134,7 +142,9 @@ mod tests {
         let r = tokens::RADIUS_S;
         let inner_r = r - 1.0;
         // 器の 4 隅が textarea の 1px 枠の内縁（半径 r - 1）より厳密に内側にあること
-        let ta_corner_dist = (r - COMPOSER_TEXTAREA_BLEED_PX).max(0.0) * std::f32::consts::SQRT_2;
+        let dx = (r - COMPOSER_TEXTAREA_BLEED_X_PX).max(0.0);
+        let dy = (r - COMPOSER_TEXTAREA_BLEED_Y_PX).max(0.0);
+        let ta_corner_dist = dx.hypot(dy);
         assert!(
             ta_corner_dist < inner_r,
             "textarea 枠の円弧がクリップ内に覗く: dist={ta_corner_dist} inner_r={inner_r}"
@@ -145,6 +155,23 @@ mod tests {
         assert!(
             deck_corner_dist < inner_r,
             "器の隅がデッキ角丸の外へはみ出す: dist={deck_corner_dist} inner_r={inner_r}"
+        );
+    }
+
+    #[test]
+    fn effective_horizontal_pad_is_half_of_textarea_default_and_stays_unclipped() {
+        // デッキ内縁からの実効左右余白 = 器 inset (1) - 横押し出し + textarea 枠 (1) + SPACING_M (18) = 9px
+        let effective_pad_x =
+            COMPOSER_INPUT_INSET_PX - COMPOSER_TEXTAREA_BLEED_X_PX + 1.0 + tokens::SPACING_M;
+        assert!(
+            (effective_pad_x - 9.0).abs() < 1e-5,
+            "effective_pad_x={effective_pad_x}"
+        );
+        // 器のクリップ端からテキスト領域までの距離（8px）が正で、先頭カーソル（2px）が欠けないこと
+        let clip_to_text_x = -COMPOSER_TEXTAREA_BLEED_X_PX + 1.0 + tokens::SPACING_M;
+        assert!(
+            clip_to_text_x >= 4.0,
+            "テキストやカーソルがクリップに近すぎる: clip_to_text_x={clip_to_text_x}"
         );
     }
 }
