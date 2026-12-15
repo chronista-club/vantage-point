@@ -2,9 +2,10 @@
 //!
 //! ```text
 //! <vp_state_dir>/chains/
-//!   runs/<run_id>.json        … ChainRun（rename で差し替えるアトミック保存）
-//!   runs/.<run_id>.json.tmp-<pid>
-//!   locks/<run_id>.lock       … read-modify-write の排他（worker / cancel / 幽霊回収 / swap の ruby）
+//!   runs/<run_id>.kdl         … ChainRun（型注釈付き KDL v2。形は [`crate::run_kdl`]。rename で差し替える）
+//!   runs/.<run_id>.kdl.tmp-<pid>
+//!   runs/<run_id>.json        … 旧形式（読むだけ。次に書いた時に .kdl へ移り、.json は消える）
+//!   locks/<run_id>.lock       … read-modify-write の排他（worker / cancel / 幽霊回収 / vp chain swap-*）
 //!   logs/<run_id>.log         … phase の stdout / stderr
 //!   slots/<slot>.lock         … 同じ slot の run を 1 本ずつにする排他
 //! ```
@@ -32,7 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::spec::ChainSpec;
 
-/// run の JSON の形の版。
+/// run の状態ファイルの形の版。
 pub const RUN_FORMAT_VERSION: u32 = 1;
 /// worker の pid がまだ記録されていない run を幽霊とみなすまでの猶予。
 pub const WORKER_PID_GRACE_MS: u64 = 5_000;
@@ -42,6 +43,8 @@ pub const WORKER_EXITED_ERROR: &str = "worker exited unexpectedly";
 pub const LEASE_EXPIRED_ERROR: &str = "external driver lease expired";
 /// state dir を上書きする環境変数（worker と swap の ruby に置き場を伝える）。
 pub const STATE_DIR_ENV: &str = "VP_CHAIN_STATE_DIR";
+/// worker が phase に渡す、自分の `vp`（swap の ruby が `vp chain swap-*` を呼ぶ時に使う）。
+pub const CHAIN_BIN_ENV: &str = "VP_CHAIN_BIN";
 /// worker が phase に渡す run id。
 pub const RUN_ID_ENV: &str = "VP_CHAIN_RUN_ID";
 /// worker が phase に渡す phase の番号（0 始まり）。
@@ -351,7 +354,7 @@ pub enum StoreError {
     InvalidRunId(String),
     #[error("run '{0}' が無い")]
     NotFound(String),
-    #[error("run の JSON を読めない: {0}")]
+    #[error("run の状態ファイルを読めない: {0}")]
     Corrupt(String),
     #[error("{0}")]
     Io(#[from] io::Error),
@@ -423,9 +426,16 @@ impl ChainStore {
         }
     }
 
+    /// run の状態ファイル（`runs/<run_id>.kdl`）。
     pub fn run_path(&self, run_id: &str) -> Result<PathBuf, StoreError> {
         self.checked(run_id)?;
-        Ok(self.runs_dir().join(format!("{run_id}.json")))
+        Ok(self.runs_dir().join(format!("{run_id}.{RUN_EXT}")))
+    }
+
+    /// 旧形式の状態ファイル（`runs/<run_id>.json`）。読むだけ・消すだけ。
+    fn legacy_run_path(&self, run_id: &str) -> Result<PathBuf, StoreError> {
+        self.checked(run_id)?;
+        Ok(self.runs_dir().join(format!("{run_id}.{LEGACY_RUN_EXT}")))
     }
 
     /// 既定のログの path（`logs/<run_id>.log`）。
@@ -462,36 +472,40 @@ impl ChainStore {
         Ok(())
     }
 
-    /// `runs/.<id>.json.tmp-<pid>` に書いて rename で差し替える。
+    /// `runs/.<id>.kdl.tmp-<pid>` に書いて rename で差し替える。旧形式の `.json` が残っていれば消す。
     pub fn save(&self, run: &ChainRun) -> Result<(), StoreError> {
         let path = self.run_path(&run.run_id)?;
+        let text = crate::run_kdl::encode_run(run).map_err(StoreError::Corrupt)?;
         self.ensure_dirs()?;
-        let tmp = self
-            .runs_dir()
-            .join(format!(".{}.json.tmp-{}", run.run_id, std::process::id()));
-        let json =
-            serde_json::to_vec_pretty(run).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        let tmp = self.runs_dir().join(format!(
+            ".{}.{RUN_EXT}.tmp-{}",
+            run.run_id,
+            std::process::id()
+        ));
         {
             let mut f = open_private(&tmp, true)?;
-            f.write_all(&json)?;
+            f.write_all(text.as_bytes())?;
             f.sync_all()?;
         }
         fs::rename(&tmp, &path).inspect_err(|_| {
             let _ = fs::remove_file(&tmp);
         })?;
+        // .kdl が正本になったので、旧形式は静かに片付ける（list が同じ run を二度拾わないように）
+        let _ = fs::remove_file(self.legacy_run_path(&run.run_id)?);
         Ok(())
     }
 
+    /// `<id>.kdl` を読む。無い時だけ旧形式の `<id>.json` を読む。
     pub fn load(&self, run_id: &str) -> Result<ChainRun, StoreError> {
-        let path = self.run_path(run_id)?;
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err(StoreError::NotFound(run_id.to_string()));
+        if let Some(text) = read_if_exists(&self.run_path(run_id)?)? {
+            return crate::run_kdl::decode_run(&text).map_err(StoreError::Corrupt);
+        }
+        match read_if_exists(&self.legacy_run_path(run_id)?)? {
+            Some(text) => {
+                serde_json::from_str(&text).map_err(|e| StoreError::Corrupt(e.to_string()))
             }
-            Err(e) => return Err(e.into()),
-        };
-        serde_json::from_slice(&bytes).map_err(|e| StoreError::Corrupt(e.to_string()))
+            None => Err(StoreError::NotFound(run_id.to_string())),
+        }
     }
 
     /// run ごとの lock を取って read-modify-write する。`f` が `false` を返したら書かない。
@@ -499,12 +513,34 @@ impl ChainStore {
     where
         F: FnOnce(&mut ChainRun) -> bool,
     {
+        self.modify(run_id, None::<fn() -> ChainRun>, f)
+    }
+
+    /// [`Self::update`] と同じだが、run が無ければ `init` で作ってから `f` を当てる（同じ lock の中で）。
+    /// swap を CLI から打った時のように、外部の書き手が run を新しく起こす口。
+    pub fn upsert<I, F>(&self, run_id: &str, init: I, f: F) -> Result<ChainRun, StoreError>
+    where
+        I: FnOnce() -> ChainRun,
+        F: FnOnce(&mut ChainRun) -> bool,
+    {
+        self.modify(run_id, Some(init), f)
+    }
+
+    fn modify<I, F>(&self, run_id: &str, init: Option<I>, f: F) -> Result<ChainRun, StoreError>
+    where
+        I: FnOnce() -> ChainRun,
+        F: FnOnce(&mut ChainRun) -> bool,
+    {
         self.checked(run_id)?;
         self.ensure_dirs()?;
         let lock = open_private(&self.locks_dir().join(format!("{run_id}.lock")), false)?;
         lock.lock()?;
-        let mut run = self.load(run_id)?;
-        let changed = f(&mut run);
+        let (mut run, created) = match (self.load(run_id), init) {
+            (Ok(r), _) => (r, false),
+            (Err(StoreError::NotFound(_)), Some(init)) => (init(), true),
+            (Err(e), _) => return Err(e),
+        };
+        let changed = f(&mut run) || created;
         if changed {
             self.save(&run)?;
         }
@@ -531,23 +567,24 @@ impl ChainStore {
         Ok(run)
     }
 
-    /// 全 run（壊れた JSON は飛ばす）。新しい順。
+    /// 全 run（壊れたファイルは飛ばす）。新しい順。`.kdl` と旧 `.json` の両方を拾い、
+    /// 同じ run id に両方あれば `.kdl` を読む（[`Self::load`] の優先順）。
     #[must_use]
     pub fn list(&self) -> Vec<ChainRun> {
         let Ok(rd) = fs::read_dir(self.runs_dir()) else {
             return Vec::new();
         };
-        let mut runs: Vec<ChainRun> = rd
+        let ids: std::collections::BTreeSet<String> = rd
             .flatten()
             .filter_map(|e| {
                 let name = e.file_name().to_str()?.to_string();
-                let id = name.strip_suffix(".json")?;
-                if name.starts_with('.') || !valid_run_id(id) {
-                    return None;
-                }
-                self.load(id).ok()
+                let id = name
+                    .strip_suffix(&format!(".{RUN_EXT}"))
+                    .or_else(|| name.strip_suffix(&format!(".{LEGACY_RUN_EXT}")))?;
+                (!name.starts_with('.') && valid_run_id(id)).then(|| id.to_string())
             })
             .collect();
+        let mut runs: Vec<ChainRun> = ids.iter().filter_map(|id| self.load(id).ok()).collect();
         runs.sort_by(|a, b| {
             b.created_at_ms
                 .cmp(&a.created_at_ms)
@@ -591,7 +628,7 @@ impl ChainStore {
             .ok()
     }
 
-    /// 終わった run の記録（JSON・既定のログ・lock）を消す。走っている run は消さない。
+    /// 終わった run の記録（状態ファイル `.kdl` と旧 `.json`・既定のログ・lock）を消す。走っている run は消さない。
     pub fn remove(&self, run_id: &str) -> Result<(), StoreError> {
         let run = self.load(run_id)?;
         if run.state.is_active() {
@@ -599,11 +636,31 @@ impl ChainStore {
                 "走っている run は消せない（先に cancel する）",
             )));
         }
-        fs::remove_file(self.run_path(run_id)?)?;
+        for path in [self.run_path(run_id)?, self.legacy_run_path(run_id)?] {
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         // ログは chains の置き場の中のものだけ消す（swap の launchd ログは swap 側の持ち物）
         let _ = fs::remove_file(self.default_log_path(run_id)?);
         let _ = fs::remove_file(self.locks_dir().join(format!("{run_id}.lock")));
         Ok(())
+    }
+}
+
+/// run の状態ファイルの拡張子。
+const RUN_EXT: &str = "kdl";
+/// 旧形式（v0.109.0 と、この移行より前の nightly が書いた）の拡張子。
+const LEGACY_RUN_EXT: &str = "json";
+
+/// file を文字列で読む。無ければ `None`。
+fn read_if_exists(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -687,7 +744,7 @@ mod tests {
     }
 
     #[test]
-    fn state_json_shape_is_stable_for_the_ruby_writer() {
+    fn state_json_shape_is_stable_for_cli_output_and_legacy_files() {
         let s = serde_json::to_value(ChainRunState::Running { phase_index: 1 }).unwrap();
         assert_eq!(s, serde_json::json!({"kind": "running", "phase_index": 1}));
         let f: ChainRunState =
@@ -700,7 +757,7 @@ mod tests {
                 error: "x".into()
             }
         );
-        // ruby が書く最小の run（cmd の無い phase、任意欄の省略）を読める
+        // 旧 ruby が書いていた最小の run（cmd の無い phase、任意欄の省略）を読める
         let run: ChainRun = serde_json::from_value(serde_json::json!({
             "run_id": "swap-1", "chain_id": "app:swap:detached", "label": "app:swap:detached",
             "repo_root": "/r", "slot": "app-swap",
@@ -797,8 +854,9 @@ mod tests {
         let newer = new_run("0000000002000-bbbbbbbb".into(), Path::new("/r"), &s, 2_000);
         store.save(&older).unwrap();
         store.save(&newer).unwrap();
-        // 壊れた JSON と tmp は無視する
+        // 壊れたファイルと tmp は無視する
         std::fs::write(store.runs_dir().join("broken.json"), "{").unwrap();
+        std::fs::write(store.runs_dir().join("broken2.kdl"), "run {").unwrap();
         std::fs::write(store.runs_dir().join(".x.json.tmp-1"), "{}").unwrap();
         let ids: Vec<String> = store.list().into_iter().map(|r| r.run_id).collect();
         assert_eq!(ids, vec![newer.run_id.clone(), older.run_id.clone()]);
@@ -830,6 +888,150 @@ mod tests {
             store.load("../x"),
             Err(StoreError::InvalidRunId(_))
         ));
+    }
+
+    /// 旧形式（v0.109.0 と、この移行より前の nightly が書いた）の `runs/<id>.json` を置く。ruby が書いていた最小の形。
+    fn write_legacy(store: &ChainStore, id: &str, created: u64, state: serde_json::Value) {
+        std::fs::create_dir_all(store.runs_dir()).unwrap();
+        std::fs::write(
+            store.runs_dir().join(format!("{id}.json")),
+            serde_json::json!({
+                "run_id": id, "chain_id": "app:swap:detached", "label": "app:swap:detached",
+                "repo_root": "/r", "slot": "app-swap", "detached": true,
+                "phases": [{"id": "preflight", "label": "Preflight"}],
+                "state": state, "created_at_ms": created,
+                "launchd_label": "club.chronista.vantage-point.swap.x"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn legacy_json_is_read_migrated_on_write_listed_once_and_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ChainStore::at(tmp.path());
+        write_legacy(
+            &store,
+            "old-1",
+            1_000,
+            serde_json::json!({"kind": "queued"}),
+        );
+        write_legacy(
+            &store,
+            "old-2",
+            2_000,
+            serde_json::json!({"kind": "failed", "error": "x"}),
+        );
+
+        // 透過読込
+        let old1 = store.load("old-1").unwrap();
+        assert_eq!(old1.state, ChainRunState::Queued);
+        assert_eq!(old1.version, RUN_FORMAT_VERSION);
+        assert!(old1.phases[0].cmd.is_empty());
+        assert!(!store.run_path("old-1").unwrap().exists());
+
+        // 書いた時に .kdl へ移り、旧 .json は消える
+        store
+            .update("old-1", |r| {
+                r.state = ChainRunState::Running { phase_index: 0 };
+                true
+            })
+            .unwrap();
+        assert!(store.run_path("old-1").unwrap().exists());
+        assert!(!store.runs_dir().join("old-1.json").exists());
+        assert_eq!(
+            store.load("old-1").unwrap().state,
+            ChainRunState::Running { phase_index: 0 }
+        );
+
+        // 両方ある時は .kdl を読み、一覧には 1 回だけ出る
+        write_legacy(
+            &store,
+            "old-1",
+            1_000,
+            serde_json::json!({"kind": "cancelled"}),
+        );
+        let listed: Vec<(String, ChainRunState)> = store
+            .list()
+            .into_iter()
+            .map(|r| (r.run_id, r.state))
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                (
+                    "old-2".to_string(),
+                    ChainRunState::Failed {
+                        phase_index: None,
+                        exit_code: None,
+                        error: "x".into()
+                    }
+                ),
+                (
+                    "old-1".to_string(),
+                    ChainRunState::Running { phase_index: 0 }
+                ),
+            ]
+        );
+
+        // remove は .json だけの run も、両方ある run も消し切る
+        store.remove("old-2").unwrap();
+        assert!(matches!(store.load("old-2"), Err(StoreError::NotFound(_))));
+        store
+            .update("old-1", |r| {
+                r.finish(ChainRunState::Cancelled, 3_000);
+                true
+            })
+            .unwrap();
+        write_legacy(
+            &store,
+            "old-1",
+            1_000,
+            serde_json::json!({"kind": "cancelled"}),
+        );
+        store.remove("old-1").unwrap();
+        assert!(!store.run_path("old-1").unwrap().exists());
+        assert!(!store.runs_dir().join("old-1.json").exists());
+        assert!(store.list().is_empty());
+
+        // 壊れた .kdl は Corrupt（.json に倒さない）
+        std::fs::write(store.run_path("bad").unwrap(), "run {").unwrap();
+        write_legacy(&store, "bad", 1, serde_json::json!({"kind": "queued"}));
+        assert!(matches!(store.load("bad"), Err(StoreError::Corrupt(_))));
+    }
+
+    #[test]
+    fn concurrent_updates_on_one_run_are_serialized_by_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ChainStore::at(tmp.path());
+        let mut run = new_run("race".into(), Path::new("/r"), &spec("c", "s", &[]), 1);
+        run.worker_pid = Some(0);
+        store.save(&run).unwrap();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let st = store.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..25 {
+                        st.update("race", |r| {
+                            r.worker_pid = r.worker_pid.map(|n| n + 1);
+                            true
+                        })
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(store.load("race").unwrap().worker_pid, Some(200));
+        let leftovers = std::fs::read_dir(store.runs_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .count();
+        assert_eq!(leftovers, 0);
     }
 
     #[test]

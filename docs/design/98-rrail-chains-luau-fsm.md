@@ -21,17 +21,18 @@ mise task の自動取り込み、分岐、ループ、DAG はしない。
                                       │
               vp chain run / MCP run ─┴─ enqueue ─ worker プロセス
               vp chain begin/step     ─── lease 付きの外部 run（worker なし）
-              app:swap:detached       ─── worker が launchd に渡したあと ruby が phase を書く
+              app:swap:detached       ─── worker が launchd に渡したあと ruby が vp chain swap-* で phase を書く
 
 <vp_state_dir>/chains/
-  runs/<run_id>.json     ChainRun（rename で差し替え）
+  runs/<run_id>.kdl      ChainRun（型注釈付き KDL v2、rename で差し替え）
+  runs/<run_id>.json     旧形式（読むだけ。次の書き込みで .kdl に移り、消える）
   locks/<run_id>.lock    read-modify-write の flock
   logs/<run_id>.log
   slots/<slot>.lock      同じ slot の worker を 1 本ずつ
 ```
 
 共有 crate は `vp-chains`。CLI（`vp chain`）と MCP（`chain`）と vp-app はここを呼ぶ。
-vp-app は worker を起こさず、state dir の JSON を読んで描く。
+vp-app は worker を起こさず、`ChainStore` で state dir の run を読んで描く。
 
 状態:
 
@@ -42,7 +43,7 @@ Queued ──(slot)──▶ Running{0} ──▶ … ──▶ Succeeded
                      └─ cancel ──▶ Cancelled
 ```
 
-`launchd_label` が付いた run は worker も `cancel` も進めない。以後の書き手は `swap_detached.rb` だけ。
+`launchd_label` が付いた run は worker も `cancel` も進めない。以後の書き手は `swap_detached.rb` が呼ぶ `vp chain swap-*` だけ。
 
 ## Data Model
 
@@ -53,6 +54,36 @@ phase は `id` / `label` / `cmd`（argv。shell を通さない）/ `env`。
 `ChainRun`（永続、version 1）: spec のスナップショット、`state`、時刻、`worker_pid`、`launchd_label`、`log_path`、`notify_to`、`lease_until_ms`。
 run id は `[A-Za-z0-9_-]{1,64}`（`valid_run_id`）。`.` と `/` と `..` は path に使わない。
 slot の lock ファイル名は `sanitize_slot`（`:` などを `_` にし、空は `default`）。`..` のままのファイル名にはならない。
+
+### 状態ファイル `runs/<run_id>.kdl`
+
+1 run = 1 ファイル。形の正本は `vp_chains::run_kdl`（club-kdl の `Document` / `Node` で組み、club-kdl が書く・読む）。
+
+```kdl
+run (run-id)"0001797306312671-1a2b3c4d" chain=check slot=check version=1 detached=#true {
+    label Check
+    repo-root (path)"/Users/me/repos/vantage-point"
+    (failed)state "exit code 2" phase=(phase-index)1 exit=(exit-code)2
+    timestamps created=(epoch-ms)1797306312671 started=(epoch-ms)1797306312700 finished=(epoch-ms)1797306313000
+    worker (pid)51234
+    launchd club.chronista.vantage-point.swap.x
+    log-path (path)"/Users/me/.local/state/vp/swap/x.log"
+    notify (wire-addr)"agent@vantage-point/lane"
+    lease until=(epoch-ms)1797308112671
+    phase check label=Check {
+        cmd mise run check
+        env RUST_LOG info
+    }
+}
+```
+
+- 状態のバリアントは `state` ノードの型注釈（`(queued)` / `(running)` / `(succeeded)` / `(failed)` / `(cancelled)`）。無い・知らない注釈は `StoreError::Corrupt`
+- 値の型注釈（`(epoch-ms)` / `(path)` / `(pid)` など）は読む時は省略できる。付いていて名前が違えば `Corrupt`
+- `Option` の欄・空の `cmd` / `env`・`detached=#false` は書かない。知らないノードは読み飛ばす
+- `env` は 1 組 1 ノードの引数形式（`env "KEY" "VALUE"`）。property 名にできない key も往復する
+- club-kdl 0.17 の `Entry` には型注釈を付ける公開 API が無い。`run_kdl::typed` は club-kdl が書いた `key=(ty)value` を club-kdl に読ませて entry を得る。引用・エスケープは club-kdl のもの
+- 旧形式 `runs/<run_id>.json`（v0.109.0 と、KDL への移行より前の nightly が書いた）は読める。`load` は `.kdl` が無い時だけ `.json` を読む。`save` は `.kdl` を書いたあと同じ id の `.json` を消す。`list` は両方を拾い、同じ id は `.kdl` を読む。`remove` は両方を消す
+- CLI の `--json` 出力と MCP の応答は従来どおり `ChainRun` の serde JSON
 
 ## Multi-Luau サンドボックス
 
@@ -73,14 +104,18 @@ slot の lock ファイル名は `sanitize_slot`（`:` などを `_` にし、�
 
 置き場は `VP_CHAIN_STATE_DIR`（絶対 path）か `<vp_state_dir>/chains`。
 
-- 書き換えは `locks/<run_id>.lock` の排他 flock の中で読み、tmp に書いて rename する
+- 書き換えは `locks/<run_id>.lock` の排他 flock の中で読み、`runs/.<run_id>.kdl.tmp-<pid>` に書いて `sync_all` のあと rename する
 - 同じ slot の worker run は `slots/<sanitize(slot)>.lock` と、より古いか既に Running の run がいる間は待って、1 本ずつ進む
 - pid がまだ無い Queued は `WORKER_PID_GRACE_MS`（5 秒）のあいだ回収しない
 - `lease_until_ms` がある run（`begin` / `step`）は、その時刻より前は worker が居なくても回収しない。`now_ms >= lease_until_ms` で `external driver lease expired` にする。5 秒猶予は lease より先に見ない
 - `step` / `fail` の次状態は lock の中の run から計算する。lock の外の snapshot で index を決めると、重なった step が同じ段を書いて 1 段消える
 - `begin` の phase id は表示名から作り、被ったら接尾辞を足して一意にする
 - 終状態へ移った遷移だけが `notify_to` へ `vp chain notify` を起こす。判定は lock の中、起動は lock を放したあと。同じ遷移を二度知らせない
-- launchd に渡した run は worker が終状態にしない。`swap_detached.rb` が同じ lock で phase と結末を書く。結末を書いたときだけ、flock を閉じたあと `notify_to` があれば `vp chain notify` を 1 回起こす。2 回目の finish は状態が既に終わっているので飛ばす。ruby は run の lock を持ったまま `vp chain notify` を呼ばない（notify 側は lock を取らないが、順番は外に固定する）
+- launchd に渡した run は worker が終状態にしない。`swap_detached.rb` は状態ファイルを読み書きせず、hidden の `vp chain swap-handoff` / `swap-phase` / `swap-finish`（本体は `vp_chains::handoff`）を呼ぶ。どれも同じ lock の中で read-modify-write する
+  - `swap-handoff`: 4 phase（Preflight / Build & Sign / Stop & Swap / Launch & Ready）・`launchd_label`・`log_path` を書いて Running{0}。run が無ければ（CLI から打った swap）`swap-<job id>` の run を起こす。同じ label の引き渡しが済んでいれば何もしない
+  - `swap-phase --index N [--worker-pid P]`: 終わった run は巻き戻さない。launchd に引き渡されていない run と無い phase は拒否する
+  - `swap-finish --succeeded | --error <msg>`: `ChainStore::transition` で終状態にする。今回初めて終状態に入った時だけ、lock を放したあと `notify_to` へ `vp chain notify` を 1 回起こす。2 回目の finish は何もしない
+- ruby が使う `vp` は受付時に決めて job の JSON（`chain.bin`）に畳む（work は `VP_*` を消すため）。順は `VP_CHAIN_BIN`（worker が phase に自分の `vp` を渡す）→ `/Applications/VantagePoint.app/Contents/MacOS/vp` → repo の `target/release/vp` → `target/debug/vp` → PATH の `vp`。どれも best-effort で、失敗しても swap は止めない。`swap-*` を持たない古い `vp` に当たった時は進み具合が書けない（warn だけ）
 - 生存確認は観測と判定を分ける。pid が生きていれば launchd は見ない。観測できないものは死んだと決めつけない。Windows の `OpenProcess` が `ERROR_ACCESS_DENIED` のときは生きている（Unix の `EPERM` と同じ）。居ない process の `ERROR_INVALID_PARAMETER` だけを死んでいるとする
 - `cancel` は `launchd_label` 付きの run を止めない（途中で止めると `/Applications` が欠けたままになりうる）
 
@@ -119,8 +154,9 @@ path は `validate_relative_path`（空・絶対・`..`・drive prefix を字面
 - bytecode を `ChunkMode` の自動判定に任せない
 - `[target.'cfg(...)'.dependencies]` を `Cargo.toml` の途中に置かない。後続の無ヘッダの依存が Windows CI でその target に吸われる。`vp-chains` は target 節をファイル末尾に置く
 - `step` の次 index を flock の外で確定しない
-- launchd の結末と worker の `transition` の両方から通知しない。worker は `launchd_label` が付いたら終状態を書かない。通知は ruby の finish が 1 回
-- ruby が flock を持ったまま `vp chain notify` を呼ばない
+- launchd の結末と worker の `transition` の両方から通知しない。worker は `launchd_label` が付いたら終状態を書かない。通知は `vp chain swap-finish` の transition が 1 回
+- ruby に状態ファイル（KDL）の読み書きを戻さない。正規表現や文字列組み立ての KDL を ruby に書くと、形の正本が 2 つになる
+- `swap_detached_test.rb` は `mise run test` にも CI にも入っていない（手で流す）。stub の `vp` で呼び出しを、`VP_CHAIN_TEST_BIN=<vp>` を渡すと実物の `vp` で通しを見る
 - `OpenProcess` の失敗を一律「死」にしない
 - Settle の端点を lerp の丸めに任せない
 - sub lane から `app:swap`（daemon 再起動を含む本番差し替え）を打たない。detached の進行を見るのは state dir の run を読む側

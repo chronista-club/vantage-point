@@ -8,19 +8,20 @@ require 'shellwords'
 
 # launchd が所有する一回きりの swap。受付時の lane 環境は JSON の宛先にだけ畳む。
 #
-# Chains（design 98）への進み具合の書き出し: 受付時に `<chains>/runs/<run_id>.json` を launchd の label 付きで
-# 書き（R-Peek の Chains から起こした時は `VP_CHAIN_RUN_ID` の run を引き継ぐ。CLI から打った時は
-# `swap-<job id>` を新しく作る）、job が 4 phase（Preflight → Build & Sign → Stop & Swap → Launch & Ready）と
-# 結末を書く。どれも best-effort — 書けなくても swap は止めない。work は VP_* を全部消すので、
-# 書き先は受付時に job の JSON（`chain`）へ畳んでおく。
+# Chains（design 98）への進み具合の書き出し: 受付時に launchd の label 付きで run を引き渡し（R-Peek の Chains から
+# 起こした時は `VP_CHAIN_RUN_ID` の run を引き継ぐ。CLI から打った時は `swap-<job id>` を新しく作る）、job が
+# 4 phase（Preflight → Build & Sign → Stop & Swap → Launch & Ready）と結末を書く。
+# run の状態ファイル（`<chains>/runs/<run_id>.kdl`）は ruby からは触らない — 読み書き・lock・終状態の wire 通知は
+# すべて `vp chain swap-handoff / swap-phase / swap-finish`（vp-chains の handoff）に任せる。
+# どれも best-effort — 書けなくても swap は止めない。work は VP_* を全部消すので、
+# 書き先（置き場・run id・使う vp）は受付時に job の JSON（`chain`）へ畳んでおく。
 module SwapDetached
   module_function
 
-  CHAIN_PHASES = [%w[preflight Preflight], ['build', 'Build & Sign'], ['swap', 'Stop & Swap'],
-                  ['launch', 'Launch & Ready']].freeze
-  CHAIN_ID = 'app:swap:detached'
-  CHAIN_SLOT = 'app-swap'
   CHAIN_RUN_ID = /\A[A-Za-z0-9_-]{1,64}\z/
+  # `vp chain swap-*` に使う vp の候補（VP_CHAIN_BIN の次）。Chains の worker から起こした時は
+  # worker が自分の vp を VP_CHAIN_BIN で渡す。
+  CHAIN_BIN_CANDIDATES = ['/Applications/VantagePoint.app/Contents/MacOS/vp', 'target/release/vp', 'target/debug/vp'].freeze
 
   def submit(root:, env: ENV, state: nil, launch: nil, command: nil, status: method(:job_status), unload: method(:bootout), chains: nil)
     profile = env.fetch('VP_PROFILE', '')
@@ -60,7 +61,7 @@ module SwapDetached
       job = {'root'=>root, 'label'=>label, 'lock'=>lock, 'log'=>File.join(state, "#{id}.log"),
              'to'=>to, 'profile'=>profile, 'restart'=>env['VP_SWAP_RESTART_DAEMON'] == '1',
              'probe'=>!command.nil?, 'command'=>command || ['mise', 'run', 'app:swap'],
-             'chain'=>chain_target(env, id, chains)}
+             'chain'=>chain_target(env, id, chains, root)}
       config = File.join(state, "#{id}.json")
       job['config'] = config
       job['plist'] = File.join(state, "#{id}.plist")
@@ -108,61 +109,46 @@ module SwapDetached
   end
 
   # 書き先の run。VP_CHAIN_RUN_ID（Chains の worker が渡す）があれば引き継ぎ、無ければ swap-<job id>。
-  def chain_target(env, id, dir)
+  def chain_target(env, id, dir, root)
     adopted = env['VP_CHAIN_RUN_ID'].to_s
     run_id = adopted.match?(CHAIN_RUN_ID) ? adopted : "swap-#{id}"
-    {'dir'=>dir, 'run_id'=>run_id, 'adopted'=>run_id == adopted}
+    {'dir'=>dir, 'run_id'=>run_id, 'adopted'=>run_id == adopted, 'bin'=>chain_bin(env, root)}
   end
 
-  def now_ms = (Time.now.to_f * 1000).to_i
+  # `vp chain swap-*` に使う vp。VP_CHAIN_BIN → 候補（相対は repo root から）→ PATH の vp。
+  def chain_bin(env, root) = resolve_chain_bin(env['VP_CHAIN_BIN'], CHAIN_BIN_CANDIDATES.map { |c| File.expand_path(c, root) })
 
-  # run の JSON を lock の中で読み・書き換え・rename で差し替える（vp-chains の ChainStore::update と同じ lock）。
-  # `:wrote` / `:skip` / `:error` を返す。lock は返る前に閉じる（通知はこの外で行う）。
-  def chain_update(job)
+  def resolve_chain_bin(explicit, candidates)
+    [explicit, *candidates].find { |c| c.to_s.start_with?('/') && File.file?(c) && File.executable?(c) } || 'vp'
+  end
+
+  # `vp chain <sub> --run-id <id> ...` を同期で呼ぶ。`:wrote` / `:skip` / `:error` を返し、例外は外へ出さない。
+  # stdout（結果の JSON）は捨て、stderr は job のログに残す。
+  def chain_cli(job, sub, *args)
     chain = job['chain']
     return :skip unless chain.is_a?(Hash) && chain['run_id'].to_s.match?(CHAIN_RUN_ID) && chain['dir'].to_s.start_with?('/')
-    dir = chain['dir']
-    id = chain['run_id']
-    %w[runs locks].each { |d| FileUtils.mkdir_p(File.join(dir, d), mode: 0o700) }
-    File.open(File.join(dir, 'locks', "#{id}.lock"), File::RDWR | File::CREAT, 0o600) do |lock|
-      lock.flock(File::LOCK_EX)
-      path = File.join(dir, 'runs', "#{id}.json")
-      run = File.file?(path) ? JSON.parse(File.read(path)) : nil
-      run ||= {'version'=>1, 'run_id'=>id, 'chain_id'=>CHAIN_ID, 'label'=>CHAIN_ID, 'repo_root'=>job.fetch('root'),
-               'slot'=>CHAIN_SLOT, 'detached'=>true, 'phases'=>[], 'state'=>{'kind'=>'queued'},
-               'created_at_ms'=>now_ms}
-      return :skip if yield(run) == :skip
-      tmp = File.join(dir, 'runs', ".#{id}.json.tmp-#{Process.pid}")
-      File.open(tmp, 'w', 0o600) { |f| f.write(JSON.pretty_generate(run)) }
-      File.rename(tmp, path)
-    end
-    :wrote
+    bin = chain['bin'].to_s.empty? ? 'vp' : chain['bin']
+    ok = system({ 'VP_CHAIN_STATE_DIR' => chain['dir'] }, bin, 'chain', sub, '--run-id', chain['run_id'], *args.map(&:to_s),
+                out: File::NULL)
+    return :wrote if ok
+    warn "chain 状態の書き出し失敗（swap は続行）: vp chain #{sub} が失敗"
+    :error
   rescue StandardError => e
     warn "chain 状態の書き出し失敗（swap は続行）: #{e.message}"
     :error
   end
 
   # 受付直後: launchd の label・4 phase・ログを書き、所有を job に移す（以後 Chains の worker は触らない）。
+  # 同じ label の引き渡しが済んでいれば vp 側で何もしない。
   def chain_handoff(job)
-    chain_update(job) do |run|
-      next :skip if run['launchd_label'] == job['label']
-      run['phases'] = CHAIN_PHASES.map { |pid, label| {'id'=>pid, 'label'=>label} }
-      run['launchd_label'] = job['label']
-      run['log_path'] = job['log']
-      run['state'] = {'kind'=>'running', 'phase_index'=>0}
-      run['started_at_ms'] ||= now_ms
-      run['phase_started_at_ms'] = now_ms
-    end
+    chain_cli(job, 'swap-handoff', '--repo-root', job.fetch('root'), '--launchd-label', job['label'], '--log-path', job['log'])
   end
 
-  # phase を進める（終わった run は巻き戻さない）。worker_pid は job の ruby（launchd の子）。
+  # phase を進める（終わった run は vp 側で巻き戻さない）。worker_pid は job の ruby（launchd の子）。
   def chain_phase(job, index, pid: nil)
-    chain_update(job) do |run|
-      next :skip unless %w[queued running].include?(run.dig('state', 'kind'))
-      run['state'] = {'kind'=>'running', 'phase_index'=>index}
-      run['phase_started_at_ms'] = now_ms
-      run['worker_pid'] = pid if pid
-    end
+    args = ['--index', index]
+    args += ['--worker-pid', pid] if pid
+    chain_cli(job, 'swap-phase', *args)
   end
 
   # swap task（.mise/tasks/app/swap）から呼ぶ入口。detached の job の中でだけ書く。
@@ -170,46 +156,18 @@ module SwapDetached
     config = ENV['VP_SWAP_JOB']
     return unless config && File.file?(config)
     chain_phase(JSON.parse(File.read(config)), index)
+    nil
   rescue StandardError => e
     warn "chain 状態の書き出し失敗（swap は続行）: #{e.message}"
   end
 
+  # 結末。終状態に初めて入った時だけ、vp 側が notify 先へ 1 回 wire を送る（run の lock の外で）。
   def chain_finish(job, success, error)
-    wrote = chain_update(job) do |run|
-      next :skip unless %w[queued running].include?(run.dig('state', 'kind'))
-      run['state'] = if success
-                       {'kind'=>'succeeded'}
-                     else
-                       {'kind'=>'failed', 'phase_index'=>run.dig('state', 'phase_index'), 'exit_code'=>nil, 'error'=>error}
-                     end
-      run['finished_at_ms'] = now_ms
+    if success
+      chain_cli(job, 'swap-finish', '--succeeded')
+    else
+      chain_cli(job, 'swap-finish', '--error', error)
     end
-    # 通知は flock の外。worker は引き渡し後に終状態を書かないので、ここで 1 回だけ起こす。
-    # 2 回目の finish は :skip で、同じ run を二度知らせない。
-    chain_notify(job) if wrote == :wrote && chain_notify_to(job)
-  end
-
-  def chain_notify_to(job)
-    id = job.dig('chain', 'run_id').to_s
-    dir = job.dig('chain', 'dir').to_s
-    return nil unless id.match?(CHAIN_RUN_ID) && dir.start_with?('/')
-    run = JSON.parse(File.read(File.join(dir, 'runs', "#{id}.json")))
-    to = run['notify_to'].to_s
-    return nil if to.empty? || %w[queued running].include?(run.dig('state', 'kind'))
-    to
-  rescue StandardError
-    nil
-  end
-
-  # `vp chain notify` は daemon へ wire を送るだけ（run の lock は取らない）。
-  def chain_notify(job)
-    id = job.dig('chain', 'run_id').to_s
-    dir = job.dig('chain', 'dir').to_s
-    return unless id.match?(CHAIN_RUN_ID) && dir.start_with?('/')
-    system({ 'VP_CHAIN_STATE_DIR' => dir }, 'vp', 'chain', 'notify', '--run-id', id,
-           out: File::NULL, err: File::NULL)
-  rescue StandardError => e
-    warn "chain 通知失敗（swap は続行）: #{e.message}"
   end
 
   def job_status(label)

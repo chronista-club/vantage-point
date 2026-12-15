@@ -411,72 +411,89 @@ class SwapDetachedTest
 end
 
 # Chains（design 98）への書き出し。受付時の VP_CHAIN_* は job の JSON に畳まれ、work が VP_* を消した後も
-# 同じ run に 4 phase と結末を書けることを保証する。
+# 同じ run に 4 phase と結末を書けることを保証する。ruby は run の状態ファイルを触らず、`vp chain swap-*` を呼ぶだけ —
+# ここでは呼び出し（引数・置き場・順番・失敗しても止まらないこと）を stub の vp で検証する。状態ファイルの中身・
+# 冪等性・二重通知の防止は vp-chains（handoff / run_kdl）と vantage-point（commands::chain）の cargo test が持つ。
+# 実物の vp で通しを見たい時は `VP_CHAIN_TEST_BIN=<vp の path> ruby scripts/mise/tests/swap_detached_test.rb`。
+module ChainStub
+  # 呼ばれた引数と VP_CHAIN_STATE_DIR を calls.jsonl に 1 行ずつ足す vp。隣に fail があれば非 0 で終わる。
+  def self.create(dir)
+    FileUtils.mkdir_p(dir)
+    path = File.join(dir, 'vp')
+    File.write(path, <<~STUB)
+      #!#{RbConfig.ruby}
+      require 'json'
+      File.open(File.join(__dir__, 'calls.jsonl'), 'a') { |f| f.puts(JSON.generate('argv'=>ARGV, 'dir'=>ENV['VP_CHAIN_STATE_DIR'])) }
+      exit(File.exist?(File.join(__dir__, 'fail')) ? 1 : 0)
+    STUB
+    File.chmod(0o755, path)
+    path
+  end
+
+  def self.calls(bin)
+    log = File.join(File.dirname(bin), 'calls.jsonl')
+    File.file?(log) ? File.readlines(log).map { |l| JSON.parse(l) } : []
+  end
+end
+
+# VP_CHAIN_BIN を渡さないテストも、本物の vp（/Applications 等）を呼ばないように既定を stub にする。
+DEFAULT_CHAIN_STUB = ChainStub.create(Dir.mktmpdir('swap-chain-stub'))
+SwapDetached.singleton_class.prepend(Module.new do
+  def chain_bin(env, root) = env['VP_CHAIN_BIN'] || DEFAULT_CHAIN_STUB
+end)
+
 class SwapChainProgressTest < Minitest::Test
-  def read_run(dir, id) = JSON.parse(File.read(File.join(dir, 'runs', "#{id}.json")))
+  def subs(bin) = ChainStub.calls(bin).map { |c| c['argv'][1] }
 
   def test_adopts_chain_run_id_and_survives_vp_env_scrub
     Dir.mktmpdir do |dir|
       chains = File.join(dir, 'chains')
-      FileUtils.mkdir_p(File.join(chains, 'runs'))
-      # Chains の worker が先に書いた run（Running{0}、worker の phase は Submit）
-      File.write(File.join(chains, 'runs', '0001-abc.json'), JSON.generate(
-        'version'=>1, 'run_id'=>'0001-abc', 'chain_id'=>'app:swap:detached', 'label'=>'Swap', 'repo_root'=>'/r',
-        'slot'=>'app-swap', 'detached'=>true, 'phases'=>[{'id'=>'submit', 'label'=>'Submit', 'cmd'=>['mise']}],
-        'state'=>{'kind'=>'running', 'phase_index'=>0}, 'created_at_ms'=>1, 'worker_pid'=>4242,
-        'notify_to'=>'agent@vantage-point/rrail-chains-grok'))
-      env = {'VP_CHAIN_RUN_ID'=>'0001-abc', 'VP_CHAIN_STATE_DIR'=>chains, 'VP_LANE'=>'x'}
+      bin = ChainStub.create(File.join(dir, 'bin'))
+      env = {'VP_CHAIN_RUN_ID'=>'0001-abc', 'VP_CHAIN_STATE_DIR'=>chains, 'VP_LANE'=>'x', 'VP_CHAIN_BIN'=>bin}
       job = SwapDetached.submit(root: Dir.pwd, state: dir, env: env, launch: ->(_) { true })
-      assert_equal({'dir'=>chains, 'run_id'=>'0001-abc', 'adopted'=>true}, job['chain'])
+      assert_equal({'dir'=>chains, 'run_id'=>'0001-abc', 'adopted'=>true, 'bin'=>bin}, job['chain'])
       assert_equal job['chain'], JSON.parse(File.read(job['config']))['chain'], 'work が読む config に畳む'
 
-      run = read_run(chains, '0001-abc')
-      assert_equal job['label'], run['launchd_label']
-      assert_equal ['Preflight', 'Build & Sign', 'Stop & Swap', 'Launch & Ready'], run['phases'].map { |p| p['label'] }
-      assert_equal({'kind'=>'running', 'phase_index'=>0}, run['state'])
-      assert_equal 'Swap', run['label'], 'Chains の定義の表示名は残す'
-      assert_equal job['log'], run['log_path']
-      assert_equal 'agent@vantage-point/rrail-chains-grok', run['notify_to'], '引き渡しは notify_to を消さない'
+      handoff = ChainStub.calls(bin).fetch(0)
+      assert_equal chains, handoff['dir']
+      assert_equal ['chain', 'swap-handoff', '--run-id', '0001-abc', '--repo-root', Dir.pwd,
+                    '--launchd-label', job['label'], '--log-path', job['log']], handoff['argv']
 
-      # work と同じく VP_* を全部消しても、VP_SWAP_JOB の config から同じ run に書ける
+      # work と同じく VP_* を全部消しても、VP_SWAP_JOB の config から同じ run・同じ vp に書ける
       previous = ENV.to_h
       begin
         ENV.keys.grep(/\AVP_/).each { |key| ENV.delete(key) }
         ENV['VP_SWAP_JOB'] = job['config']
         refute ENV.key?('VP_CHAIN_RUN_ID')
-        SwapDetached.chain_progress(2)
-        assert_equal({'kind'=>'running', 'phase_index'=>2}, read_run(chains, '0001-abc')['state'])
-        notified = []
-        SwapDetached.stub(:chain_notify, ->(j) { notified << j.dig('chain', 'run_id') }) do
-          SwapDetached.chain_finish(job, false, 'readiness timeout')
-          SwapDetached.chain_finish(job, false, 'readiness timeout')
-        end
-        assert_equal ['0001-abc'], notified, '終状態の通知は 1 回。lock の外で、二度目は飛ばない'
-        failed = read_run(chains, '0001-abc')
-        assert_equal({'kind'=>'failed', 'phase_index'=>2, 'exit_code'=>nil, 'error'=>'readiness timeout'}, failed['state'])
-        assert failed['finished_at_ms']
-        SwapDetached.chain_progress(3)
-        assert_equal 'failed', read_run(chains, '0001-abc').dig('state', 'kind'), '終わった run は巻き戻さない'
+        assert_nil SwapDetached.chain_progress(2)
+        SwapDetached.chain_finish(job, false, 'readiness timeout')
+        SwapDetached.chain_finish(job, true, nil)
       ensure
         ENV.replace(previous)
       end
-      refute Dir.glob(File.join(chains, 'runs', '.*tmp*')).any?, 'tmp を残さない'
+      calls = ChainStub.calls(bin)
+      assert_equal ['chain', 'swap-phase', '--run-id', '0001-abc', '--index', '2'], calls[1]['argv']
+      assert_equal ['chain', 'swap-finish', '--run-id', '0001-abc', '--error', 'readiness timeout'], calls[2]['argv']
+      assert_equal ['chain', 'swap-finish', '--run-id', '0001-abc', '--succeeded'], calls[3]['argv']
+      assert calls.all? { |c| c['dir'] == chains }, '置き場は毎回 VP_CHAIN_STATE_DIR で渡す'
+      refute Dir.exist?(File.join(chains, 'runs')), 'ruby は状態ファイルを書かない'
     end
   end
 
   def test_cli_submit_creates_swap_run_and_invalid_run_id_falls_back
     Dir.mktmpdir do |dir|
+      bin = ChainStub.create(File.join(dir, 'bin'))
       ['', '../escape'].each do |given|
-        job = SwapDetached.submit(root: Dir.pwd, state: File.join(dir, given.empty? ? 'a' : 'b'),
-          env: given.empty? ? {} : {'VP_CHAIN_RUN_ID'=>given}, launch: ->(_) { true })
+        env = {'VP_CHAIN_BIN'=>bin}
+        env['VP_CHAIN_RUN_ID'] = given unless given.empty?
+        job = SwapDetached.submit(root: Dir.pwd, state: File.join(dir, given.empty? ? 'a' : 'b'), env: env, launch: ->(_) { true })
         id = job.dig('chain', 'run_id')
         assert_match(/\Aswap-\d{8}-\d{6}-\h{8}\z/, id)
         refute job.dig('chain', 'adopted')
-        run = read_run(job.dig('chain', 'dir'), id)
-        assert_equal 'app:swap:detached', run['chain_id']
-        assert_equal 'app-swap', run['slot']
-        assert_equal job['label'], run['launchd_label']
-        assert_nil run['worker_pid'], 'job の ruby が起きるまで pid は無い（Chains は launchd を見て待つ）'
+        assert_equal File.join(dir, given.empty? ? 'a' : 'b', 'chains'), job.dig('chain', 'dir'), 'sandbox の state の中に置く'
+        last = ChainStub.calls(bin).last['argv']
+        assert_equal ['swap-handoff', '--run-id', id], last[1, 3]
+        refute_includes last, '--worker-pid', 'job の ruby が起きるまで pid は無い（Chains は launchd を見て待つ）'
       end
     end
   end
@@ -487,28 +504,82 @@ class SwapChainProgressTest < Minitest::Test
     assert_nil SwapDetached.chain_progress(1)
     ENV['VP_SWAP_JOB'] = '/nonexistent/job.json'
     assert_nil SwapDetached.chain_progress(1)
-    # 書けない置き場でも例外を外へ出さない
-    SwapDetached.chain_phase({'root'=>'/r', 'chain'=>{'dir'=>'/dev/null/chains', 'run_id'=>'x'}}, 1)
+    Dir.mktmpdir do |dir|
+      bin = ChainStub.create(dir)
+      File.write(File.join(dir, 'fail'), '')
+      job = {'root'=>'/r', 'label'=>'l', 'log'=>'/l', 'chain'=>{'dir'=>dir, 'run_id'=>'x', 'bin'=>bin}}
+      # vp が失敗しても、vp が無くても、例外を外へ出さない
+      assert_equal :error, SwapDetached.chain_phase(job, 1)
+      assert_equal :error, SwapDetached.chain_finish(job, true, nil)
+      assert_equal :error, SwapDetached.chain_phase(job.merge('chain'=>job['chain'].merge('bin'=>File.join(dir, 'missing'))), 1)
+      # 置き場・run id が不正なら呼ばない
+      assert_equal :skip, SwapDetached.chain_phase(job.merge('chain'=>{'dir'=>'rel', 'run_id'=>'x', 'bin'=>bin}), 1)
+      assert_equal :skip, SwapDetached.chain_phase(job.merge('chain'=>{'dir'=>dir, 'run_id'=>'../x', 'bin'=>bin}), 1)
+      assert_equal 2, ChainStub.calls(bin).size, '存在しない vp と不正な置き場・run id では stub は呼ばれない'
+    end
   ensure
     ENV['VP_SWAP_JOB'] = previous
   end
 
-  def test_worker_writes_preflight_and_success
+  def test_worker_writes_preflight_with_pid_and_success
     Dir.mktmpdir do |dir|
-      job = SwapDetached.submit(root: Dir.pwd, state: dir, env: {}, launch: ->(_) { true }, command: ['dummy'])
+      bin = ChainStub.create(File.join(dir, 'bin'))
+      job = SwapDetached.submit(root: Dir.pwd, state: dir, env: {'VP_CHAIN_BIN'=>bin}, launch: ->(_) { true }, command: [RbConfig.ruby, '-e', 'exit 0'])
       previous = ENV.to_h
-      seen = nil
       SwapDetached.stub(:capture, 'test') do
-        SwapDetached.stub(:system, lambda { |*_args|
-          seen ||= read_run(job.dig('chain', 'dir'), job.dig('chain', 'run_id'))
-          true
-        }) { SwapDetached.work(job['config']) }
+        SwapDetached.stub(:bootout, true) { SwapDetached.work(job['config']) }
       end
-      assert_equal({'kind'=>'running', 'phase_index'=>0}, seen['state'])
-      assert_equal Process.pid, seen['worker_pid']
-      assert_equal 'succeeded', read_run(job.dig('chain', 'dir'), job.dig('chain', 'run_id')).dig('state', 'kind')
+      assert_equal %w[swap-handoff swap-phase swap-finish], subs(bin)
+      calls = ChainStub.calls(bin)
+      assert_equal ['--index', '0', '--worker-pid', Process.pid.to_s], calls[1]['argv'].last(4)
+      assert_equal '--succeeded', calls[2]['argv'].last
     ensure
       ENV.replace(previous) if previous
+    end
+  end
+
+  def test_chain_bin_resolution_order
+    Dir.mktmpdir do |dir|
+      exe = ->(name) { File.join(dir, name).tap { |p| File.write(p, ''); File.chmod(0o755, p) } }
+      a = exe.call('a')
+      b = exe.call('b')
+      plain = File.join(dir, 'plain').tap { |p| File.write(p, '') }
+      assert_equal a, SwapDetached.resolve_chain_bin(a, [b])
+      assert_equal b, SwapDetached.resolve_chain_bin(nil, [plain, File.join(dir, 'missing'), b])
+      assert_equal b, SwapDetached.resolve_chain_bin('relative/vp', [b]), '相対の VP_CHAIN_BIN は使わない'
+      assert_equal 'vp', SwapDetached.resolve_chain_bin('', [plain]), '見つからなければ PATH の vp'
+    end
+    assert_equal '/Applications/VantagePoint.app/Contents/MacOS/vp', SwapDetached::CHAIN_BIN_CANDIDATES.first
+  end
+
+  # 実物の vp で、受付 → phase → 結末 → 二度目の結末を通し、状態ファイルが .kdl だけになることを見る。
+  def test_real_vp_round_trip_when_binary_is_given
+    real = ENV['VP_CHAIN_TEST_BIN'].to_s
+    skip 'VP_CHAIN_TEST_BIN（vp の絶対 path）を渡した時だけ走る' unless real.start_with?('/') && File.executable?(real)
+    Dir.mktmpdir do |dir|
+      chains = File.join(dir, 'chains')
+      job = SwapDetached.submit(root: Dir.pwd, state: dir, env: {'VP_CHAIN_BIN'=>real}, launch: ->(_) { true })
+      id = job.dig('chain', 'run_id')
+      status = lambda do
+        out, st = Open3.capture2({'VP_CHAIN_STATE_DIR'=>chains}, real, 'chain', 'status', id, '--json')
+        assert st.success?
+        JSON.parse(out)
+      end
+      assert_equal '1/4 Preflight', status.call['progress']
+      assert_equal :wrote, SwapDetached.chain_phase(job, 0, pid: Process.pid)
+      assert_equal :wrote, SwapDetached.chain_phase(job, 2)
+      assert_equal '3/4 Stop & Swap', status.call['progress']
+      assert_equal Process.pid, status.call['worker_pid']
+      assert_equal :wrote, SwapDetached.chain_finish(job, false, "readiness \"timeout\"\nline2")
+      assert_equal :wrote, SwapDetached.chain_finish(job, true, nil), '二度目は vp 側で何もしない（成功で返る）'
+      assert_equal :wrote, SwapDetached.chain_phase(job, 1)
+      final = status.call
+      assert_equal({'kind'=>'failed', 'phase_index'=>2, 'exit_code'=>nil, 'error'=>"readiness \"timeout\"\nline2"}, final['state'])
+      assert_equal job['label'], final['launchd_label']
+      assert_equal ["#{id}.kdl"], Dir.children(File.join(chains, 'runs'))
+      text = File.read(File.join(chains, 'runs', "#{id}.kdl"))
+      assert_match(/^run \(run-id\)"?#{Regexp.escape(id)}"? /, text, "引用符を付けるかは club-kdl が決める")
+      assert_includes text, '(failed)state'
     end
   end
 end

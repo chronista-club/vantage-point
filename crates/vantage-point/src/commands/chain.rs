@@ -4,13 +4,17 @@
 //! 実装の正本は `vp-chains`（R-Peek の Chains タブと同じもの）。ここは引数・表示と、CLI と MCP
 //! （`mcp::chain`）が共有する操作層 [`perform`] を持つ。状態は `<vp_state_dir>/chains/` のファイルで、
 //! daemon を介さない（design 98）。daemon を使うのは `--notify` の wire 送信だけ。
+//!
+//! `swap-handoff` / `swap-phase` / `swap-finish`（hidden）は、swap の detached job
+//! （`scripts/mise/swap_detached.rb`）が run の状態を書く口。ruby は状態ファイルを直接触らない。
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::Subcommand;
+use clap::{ArgGroup, Subcommand};
 use serde_json::{Value, json};
 use vp_chains::driver::{self, BeginRequest};
+use vp_chains::handoff::{self, HandoffOutcome, HandoffRequest};
 use vp_chains::liveness::SystemLiveness;
 use vp_chains::run::{format_elapsed, now_ms};
 use vp_chains::{ChainLoadEntry, ChainRun, ChainStore};
@@ -130,6 +134,68 @@ pub enum ChainCommands {
         #[arg(long)]
         run_id: String,
     },
+    /// swap の受付直後の引き渡し（4 phase・launchd の label・ログを書いて Running{0}）。swap_detached.rb が呼ぶ
+    #[command(hide = true)]
+    SwapHandoff {
+        #[arg(long)]
+        run_id: String,
+        #[arg(long)]
+        repo_root: PathBuf,
+        #[arg(long)]
+        launchd_label: String,
+        #[arg(long)]
+        log_path: PathBuf,
+    },
+    /// swap の phase を進める（終わった run は巻き戻さない）。swap_detached.rb が呼ぶ
+    #[command(hide = true)]
+    SwapPhase {
+        #[arg(long)]
+        run_id: String,
+        #[arg(long)]
+        index: usize,
+        #[arg(long)]
+        worker_pid: Option<u32>,
+    },
+    /// swap の結末を書く（初めて終状態に入った時だけ notify 先へ 1 回知らせる）。swap_detached.rb が呼ぶ
+    #[command(hide = true, group(ArgGroup::new("outcome").required(true).args(["succeeded", "error"])))]
+    SwapFinish {
+        #[arg(long)]
+        run_id: String,
+        #[arg(long)]
+        succeeded: bool,
+        #[arg(long)]
+        error: Option<String>,
+    },
+}
+
+/// swap の detached job が状態を書く操作（`vp chain swap-*`）。
+#[derive(Debug, Clone)]
+pub enum SwapOp {
+    Handoff(HandoffRequest),
+    Phase {
+        run_id: String,
+        index: usize,
+        worker_pid: Option<u32>,
+    },
+    /// `error` が `None` なら Succeeded。
+    Finish {
+        run_id: String,
+        error: Option<String>,
+    },
+}
+
+/// swap の操作を行い、`{ "wrote": bool, "run": … }` を返す。
+pub fn perform_swap(store: &ChainStore, op: SwapOp) -> Result<Value> {
+    let HandoffOutcome { run, wrote } = match op {
+        SwapOp::Handoff(req) => handoff::handoff(store, &req)?,
+        SwapOp::Phase {
+            run_id,
+            index,
+            worker_pid,
+        } => handoff::phase(store, &run_id, index, worker_pid)?,
+        SwapOp::Finish { run_id, error } => handoff::finish(store, &run_id, error.as_deref())?,
+    };
+    Ok(json!({ "wrote": wrote, "run": run_value(store, &run) }))
 }
 
 /// CLI と MCP が共有する操作。
@@ -477,6 +543,11 @@ fn send_notify(store: &ChainStore, run_id: &str) -> Result<()> {
     Ok(())
 }
 
+fn print_swap(value: Value) -> Result<()> {
+    println!("{}", serde_json::to_string(&value)?);
+    Ok(())
+}
+
 pub fn execute(cmd: ChainCommands) -> Result<()> {
     let store = ChainStore::from_env();
     let (kind, op, json_out) = match cmd {
@@ -488,6 +559,44 @@ pub fn execute(cmd: ChainCommands) -> Result<()> {
             return Ok(());
         }
         ChainCommands::Notify { run_id } => return send_notify(&store, &run_id),
+        ChainCommands::SwapHandoff {
+            run_id,
+            repo_root,
+            launchd_label,
+            log_path,
+        } => {
+            return print_swap(perform_swap(
+                &store,
+                SwapOp::Handoff(HandoffRequest {
+                    run_id,
+                    repo_root,
+                    launchd_label,
+                    log_path,
+                }),
+            )?);
+        }
+        ChainCommands::SwapPhase {
+            run_id,
+            index,
+            worker_pid,
+        } => {
+            return print_swap(perform_swap(
+                &store,
+                SwapOp::Phase {
+                    run_id,
+                    index,
+                    worker_pid,
+                },
+            )?);
+        }
+        ChainCommands::SwapFinish {
+            run_id,
+            succeeded,
+            error,
+        } => {
+            let error = if succeeded { None } else { error };
+            return print_swap(perform_swap(&store, SwapOp::Finish { run_id, error })?);
+        }
         ChainCommands::List { json } => ("list", ChainOp::List, json),
         ChainCommands::Check { target, json } => ("check", ChainOp::Check { target }, json),
         ChainCommands::Run { id, notify, json } => (
@@ -592,6 +701,98 @@ mod tests {
             Some("agent@vp/x")
         );
         assert!(resolve_notify(Some("bad addr".into()), || None).is_err());
+    }
+
+    #[test]
+    fn swap_ops_write_the_kdl_run_and_status_reads_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = ChainStore::at(root.join("state"));
+        let handed = perform_swap(
+            &store,
+            SwapOp::Handoff(HandoffRequest {
+                run_id: "swap-20261215-101010-abcd1234".into(),
+                repo_root: root.to_path_buf(),
+                launchd_label: "club.chronista.vantage-point.swap.t".into(),
+                log_path: root.join("swap.log"),
+            }),
+        )
+        .unwrap();
+        assert_eq!(handed["wrote"], true);
+        assert_eq!(handed["run"]["progress"], "1/4 Preflight");
+        assert_eq!(handed["run"]["log"], json!(root.join("swap.log")));
+        let id = "swap-20261215-101010-abcd1234".to_string();
+        assert!(store.runs_dir().join(format!("{id}.kdl")).is_file());
+
+        let stepped = perform_swap(
+            &store,
+            SwapOp::Phase {
+                run_id: id.clone(),
+                index: 1,
+                worker_pid: Some(std::process::id()),
+            },
+        )
+        .unwrap();
+        assert_eq!(stepped["run"]["progress"], "2/4 Build & Sign");
+        let done = perform_swap(
+            &store,
+            SwapOp::Finish {
+                run_id: id.clone(),
+                error: Some("build failed".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(done["wrote"], true);
+        assert_eq!(done["run"]["state"]["kind"], "failed");
+        assert_eq!(done["run"]["state"]["phase_index"], 1);
+        let again = perform_swap(
+            &store,
+            SwapOp::Finish {
+                run_id: id.clone(),
+                error: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(again["wrote"], false, "二度目の finish は何もしない");
+
+        let status = perform(&store, root, ChainOp::Status { run_id: Some(id) }).unwrap();
+        assert_eq!(status.value["state"]["error"], "build failed");
+        assert!(
+            perform_swap(
+                &store,
+                SwapOp::Phase {
+                    run_id: "nope".into(),
+                    index: 0,
+                    worker_pid: None
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn swap_finish_requires_an_outcome() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: ChainCommands,
+        }
+        assert!(Cli::try_parse_from(["vp", "swap-finish", "--run-id", "x"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "vp",
+                "swap-finish",
+                "--run-id",
+                "x",
+                "--succeeded",
+                "--error",
+                "e"
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["vp", "swap-finish", "--run-id", "x", "--succeeded"]).is_ok());
+        assert!(Cli::try_parse_from(["vp", "swap-finish", "--run-id", "x", "--error", ""]).is_ok());
     }
 
     #[test]

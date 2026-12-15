@@ -6,7 +6,9 @@
 //!
 //! - [`spec`]: `.luau` を sandbox の VM で評価して [`spec::ChainSpec`] に検証する
 //! - [`discover`]: `.vp.kdl` の `chain` と `.vp/{chains,tasks}/*.luau` を集める（mise tasks は取り込まない）
-//! - [`run`]: run の FSM・JSON の形・置き場（アトミック保存、幽霊回収）
+//! - [`run`]: run の FSM・置き場（アトミック保存、幽霊回収、旧 `.json` の読み取り互換）
+//! - [`run_kdl`]: run の状態ファイル（`runs/<run_id>.kdl`、型注釈付き KDL v2）の形
+//! - [`handoff`]: launchd に引き渡した run（swap の detached job）の書き手 — `vp chain swap-*` の本体
 //! - [`liveness`]: worker の pid / launchd job の生存確認
 //! - [`worker`]: enqueue と隔離 worker、cancel / clear
 //! - [`driver`]: Agent が自分で進める run（begin / step / finish / fail、lease 付き）
@@ -14,9 +16,11 @@
 
 pub mod discover;
 pub mod driver;
+pub mod handoff;
 pub mod liveness;
 pub mod notify;
 pub mod run;
+pub mod run_kdl;
 pub mod spec;
 pub mod worker;
 

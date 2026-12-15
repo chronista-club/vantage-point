@@ -11487,6 +11487,7 @@ dependencies = [
 name = "vp-chains"
 version = "0.109.0"
 dependencies = [
+ "club-kdl",
  "libc",
  "mlua",
  "serde",
