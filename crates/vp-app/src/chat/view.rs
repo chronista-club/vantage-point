@@ -29,15 +29,14 @@ use super::guided_button::{GuidedButton, GuidedVariant};
 use super::markdown::SelectableTextCache;
 use super::model::{
     ActivitySegment, ActivitySummary, AttachedImage, ChatItem, ChatState, CodexInteraction,
-    CodexQueueView, ComposerDispatch, ComposerMode, ConversationStatusKind, MAX_ATTACHED_IMAGES,
-    MAX_TOOL_DISPLAY_CHARS, OTHER_LABEL, PendingFollowup, PermissionPrompt, PillId,
-    PillSettleTracker, PromptDecision, QuestionSpec, SubmitIntent, build_codex_queue_add_payload,
-    build_codex_queue_refresh_payload, build_codex_queue_reorder_payload,
-    build_codex_queue_steer_payload, build_codex_queue_update_payload, clamp_display_text,
-    decide_composer_dispatch, evaluate_mcp_elicitation, format_bytes, format_one_liner, head_line,
-    media_type_for_path, read_attached_image, read_attached_image_from_bytes, resolve_answer,
-    resolve_composer_mode, segment_timeline, summarize_activity_group_with_max,
-    tool_one_liner_with_max,
+    CodexQueueView, ComposerDispatch, ComposerMode, MAX_ATTACHED_IMAGES, MAX_TOOL_DISPLAY_CHARS,
+    OTHER_LABEL, PendingFollowup, PermissionPrompt, PillId, PillSettleTracker, PromptDecision,
+    QuestionSpec, SubmitIntent, build_codex_queue_add_payload, build_codex_queue_refresh_payload,
+    build_codex_queue_reorder_payload, build_codex_queue_steer_payload,
+    build_codex_queue_update_payload, clamp_display_text, decide_composer_dispatch,
+    evaluate_mcp_elicitation, format_bytes, format_one_liner, head_line, media_type_for_path,
+    read_attached_image, read_attached_image_from_bytes, resolve_answer, resolve_composer_mode,
+    segment_timeline, summarize_activity_group_with_max, tool_one_liner_with_max,
 };
 use super::slash::{
     MAX_VISIBLE_SLASH_ITEMS, SlashCommandCandidate, SlashFallbackCache, SlashPaneState,
@@ -952,11 +951,13 @@ fn can_save_codex_queue_edit(chat: &ChatState, thread_id: &str, item_id: &str) -
 }
 
 /// Render the full GPUI Agent Chat workspace for `(lane, session)`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_chat_view(
     shell: &mut VpShell,
     lane: &str,
     session_key: u32,
     session_entry: Option<&LaneSessionEntryWire>,
+    lane_awaiting: bool,
     cwd: &str,
     window: &mut Window,
     cx: &mut Context<VpShell>,
@@ -999,8 +1000,18 @@ pub(crate) fn render_chat_view(
         .pill_settle
         .begin_pane(lane, session_key, settle_now);
 
-    // 1. 軽量 Status Header（状態 + `$cost` + now line ｜ Lead の印）
-    let status_header = render_status_header(shell, lane, session_key, &chat, is_attached, cwd, cx);
+    // 1. 軽量 Status Header（英語共通活動語彙 + `$cost` + now line ｜ Lead の印）
+    let status_header = render_status_header(
+        shell,
+        lane,
+        session_key,
+        session_entry,
+        lane_awaiting,
+        &chat,
+        is_attached,
+        cwd,
+        cx,
+    );
 
     // 2. Notices Banner
     let notices_el = render_notices(lane, session_key, &chat, cx);
@@ -1315,32 +1326,6 @@ pub(crate) fn render_settle_pill(
         .into_any_element()
 }
 
-/// Status Header の状態ピルの中身（calculation）: `(アイコン, Ground の色調, 稼働中か)`。
-/// 待機中は会話の session に繋がっていれば `Chat`、繋がっていなければ `Robot`。
-#[must_use]
-pub(crate) const fn status_pill_spec(
-    kind: ConversationStatusKind,
-    is_attached: bool,
-) -> (CreoIconName, PillTone, bool) {
-    match kind {
-        ConversationStatusKind::Streaming | ConversationStatusKind::Thinking => {
-            (CreoIconName::Sparkles, PillTone::Neutral, true)
-        }
-        ConversationStatusKind::Tool => (CreoIconName::Wrench, PillTone::Neutral, true),
-        ConversationStatusKind::Awaiting => (CreoIconName::Info, PillTone::Warning, false),
-        ConversationStatusKind::Error => (CreoIconName::Warning, PillTone::Error, false),
-        ConversationStatusKind::Idle => (
-            if is_attached {
-                CreoIconName::Chat
-            } else {
-                CreoIconName::Robot
-            },
-            PillTone::Neutral,
-            false,
-        ),
-    }
-}
-
 /// Activity グループのピルの文言と色調（calculation）。完了の印（`✓`）は付けない。
 #[must_use]
 pub(crate) fn activity_group_pill(summary: &ActivitySummary) -> (String, PillTone) {
@@ -1397,12 +1382,26 @@ fn observe_pill(
     settle_u(t)
 }
 
-/// 軽量 1 行の Status Header: `[待機中 / 考え中…]` + `$cost` + now line ｜ 右端 `Lead` の印 / `Lead に昇格` チップ（どちらも地側の `Compass` アイコン付き）。
+/// Status 行先頭の活動ピルを観測し、Settle の `u` を返す（Chat / Console 共通）。
+pub(crate) fn observe_status_pill(
+    shell: &mut VpShell,
+    lane: &str,
+    session_key: u32,
+    active: bool,
+    cx: &Context<VpShell>,
+) -> f32 {
+    observe_pill(shell, lane, session_key, PillId::Status, active, cx)
+}
+
+/// 軽量 1 行の Status Header: `[working / implementing / you / idle …]` + `$cost` + now line ｜ 右端 `Lead` の印 / `Lead に昇格` チップ（どちらも地側の `Compass` アイコン付き）。
 /// Model / Permission / Context と engine 設定は Composer 直上の Engine Control Strip が持つ。
+#[allow(clippy::too_many_arguments)]
 fn render_status_header(
     shell: &mut VpShell,
     lane: &str,
     session_key: u32,
+    session_entry: Option<&LaneSessionEntryWire>,
+    lane_awaiting: bool,
     chat: &ChatState,
     is_attached: bool,
     cwd: &str,
@@ -1411,20 +1410,14 @@ fn render_status_header(
     let theme = cx.creo_theme();
     let editor_metrics = crate::ui::editor_host::read_editor_metrics(&shell.editor_host, cx);
     let status_max = editor_metrics.chat_status_max_chars;
-    let status = chat.derive_status();
-    let (status_icon, status_tone, status_active) = status_pill_spec(status.kind, is_attached);
-    let status_u = observe_pill(shell, lane, session_key, PillId::Status, status_active, cx);
-    let status_text = match status.detail {
-        Some(detail) => {
-            let clamped_detail = format_one_liner(&detail, status_max);
-            if clamped_detail.is_empty() {
-                status.label
-            } else {
-                format!("{} · {clamped_detail}", status.label)
-            }
-        }
-        None => status.label,
-    };
+    let pill = crate::ui::workspace_panes::resolve_session_status_pill(
+        session_entry,
+        Some(chat),
+        lane_awaiting,
+        is_attached,
+    );
+    let status_u = observe_status_pill(shell, lane, session_key, pill.active, cx);
+    let status_text = pill.format_text(status_max);
 
     let mut left_pills = div()
         .flex_1()
@@ -1435,8 +1428,8 @@ fn render_status_header(
         .gap(logical_px(tokens::SPACING_XS))
         .child(render_settle_pill(
             status_text,
-            status_icon,
-            status_tone,
+            pill.icon,
+            pill.tone,
             status_u,
             &theme,
         ));
@@ -1450,8 +1443,10 @@ fn render_status_header(
             ),
         );
     }
-    if let Some(now) = chat.now_line.as_deref() {
-        let clamped_now = format_one_liner(now, status_max);
+    if let Some(now) =
+        crate::ui::workspace_panes::resolve_session_status_now(session_entry, Some(chat), None)
+    {
+        let clamped_now = format_one_liner(&now, status_max);
         if !clamped_now.is_empty() {
             left_pills = left_pills.child(
                 div()
@@ -7431,39 +7426,6 @@ mod tests {
         ] {
             assert!(!tool_badge_pill(d, e, i).0.contains('✓'));
         }
-    }
-
-    #[test]
-    fn status_pill_spec_marks_only_working_states_active_with_fixed_icons() {
-        use ConversationStatusKind as K;
-        assert_eq!(
-            status_pill_spec(K::Streaming, true),
-            (CreoIconName::Sparkles, PillTone::Neutral, true)
-        );
-        assert_eq!(
-            status_pill_spec(K::Thinking, false),
-            (CreoIconName::Sparkles, PillTone::Neutral, true)
-        );
-        assert_eq!(
-            status_pill_spec(K::Tool, true),
-            (CreoIconName::Wrench, PillTone::Neutral, true)
-        );
-        assert_eq!(
-            status_pill_spec(K::Awaiting, true),
-            (CreoIconName::Info, PillTone::Warning, false)
-        );
-        assert_eq!(
-            status_pill_spec(K::Error, true),
-            (CreoIconName::Warning, PillTone::Error, false)
-        );
-        assert_eq!(
-            status_pill_spec(K::Idle, true),
-            (CreoIconName::Chat, PillTone::Neutral, false)
-        );
-        assert_eq!(
-            status_pill_spec(K::Idle, false),
-            (CreoIconName::Robot, PillTone::Neutral, false)
-        );
     }
 
     #[test]

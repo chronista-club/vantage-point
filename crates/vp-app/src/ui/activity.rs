@@ -116,16 +116,22 @@ fn tool(name: &str) -> Option<Activity> {
 }
 
 pub(crate) fn current(chat: &ChatState) -> Option<Activity> {
+    current_with_tool(chat).0
+}
+
+/// 現ターンの活動語と、稼働中の先頭ツール名（subagent 起動ツールより親ツールを優先）を同じ走査で返す。
+pub(crate) fn current_with_tool(chat: &ChatState) -> (Option<Activity>, Option<&str>) {
     if !chat.is_streaming {
-        return None;
+        return (None, None);
     }
     // 子の開始行と完了済みの並列ツールを飛ばす。前の思考断片は再表示しない。
     if matches!(
         chat.current_turn_items().next(),
         Some(ChatItem::Thinking { .. })
     ) {
-        return Some(Activity::Thinking);
+        return (Some(Activity::Thinking), None);
     }
+    let mut subagent_tool: Option<&str> = None;
     for item in chat.current_turn_items() {
         let ChatItem::Tool {
             name,
@@ -143,19 +149,20 @@ pub(crate) fn current(chat: &ChatState) -> Option<Activity> {
             || task.is_some()
             || !subagent.is_empty()
         {
+            subagent_tool = subagent_tool.or(Some(name.as_str()));
             continue;
         }
-        return match name.as_str() {
-            "shell" | "Bash" | "bash" | "run_command" | "exec_command" => command(
-                input
-                    .get("command")
-                    .or_else(|| input.get("CommandLine"))?
-                    .as_str()?,
-            ),
+        let act = match name.as_str() {
+            "shell" | "Bash" | "bash" | "run_command" | "exec_command" => input
+                .get("command")
+                .or_else(|| input.get("CommandLine"))
+                .and_then(|v| v.as_str())
+                .and_then(command),
             _ => tool(name),
         };
+        return (act, Some(name.as_str()));
     }
-    None
+    (None, subagent_tool)
 }
 
 pub(crate) fn child(task: &SubagentTaskView) -> Option<Activity> {
