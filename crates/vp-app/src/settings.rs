@@ -598,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn load_falls_back_to_default_on_broken_kdl_without_touching_toml() {
+    fn load_falls_back_to_default_on_broken_kdl_without_rewriting_it() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("vp-app.toml"), "developer_mode = true\n").unwrap();
         std::fs::write(dir.path().join("vp-app.kdl"), "developer-mode {{{ \"\n").unwrap();

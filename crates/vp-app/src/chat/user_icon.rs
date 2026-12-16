@@ -1,4 +1,4 @@
-//! Chat のユーザー発言ヘッダーに出す「自分」アイコン（`vp-app.kdl` の `user_chat_icon`）と、
+//! Chat のユーザー発言ヘッダーに出す「自分」アイコン（`vp-app.kdl` の `user-chat-icon`）と、
 //! Agent 発言ヘッダーに出す Engine バッジ（session の agent に連動、設定なし）。
 //!
 //! - data: [`UserChatIcon`] プリセット 8 種と slug / ラベル、埋め込み SVG。
@@ -275,7 +275,7 @@ mod tests {
             UserChatIcon::User
         );
         assert_eq!(UserChatIcon::from_slug("dragon"), None);
-        // 前後の空白と大文字は寛容に読む（手編集の TOML 向け）
+        // 前後の空白と大文字は寛容に読む（手編集の KDL 向け）
         assert_eq!(
             UserChatIcon::from_setting(Some("  Headphones ")),
             UserChatIcon::Headphones
