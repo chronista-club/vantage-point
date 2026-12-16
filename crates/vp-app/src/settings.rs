@@ -45,7 +45,30 @@ struct TabWidthNode {
     #[kdl(property)]
     tab: Option<String>,
     #[kdl(property)]
-    px: Option<f64>,
+    px: Option<Px>,
+}
+
+/// タブ幅（px）。手編集の `px=400`（整数）も `px=400.0` も受ける。
+///
+/// club-kdl の `f64` は float しか受けず、整数 1 つで文書全体が既定に倒れるため。
+/// 旧 TOML の f64 も整数を受けていたので、手編集の許容を保つ。
+#[derive(Debug, Clone, Copy)]
+struct Px(f64);
+
+impl<'de> club_kdl::FromKdlValue<'de> for Px {
+    fn from_kdl_value(value: &'de club_kdl::Value<'de>) -> club_kdl::Result<Self> {
+        match value {
+            club_kdl::Value::Float(f) => Ok(Self(*f)),
+            club_kdl::Value::Integer(i) => Ok(Self(*i as f64)),
+            other => Err(club_kdl::Error::type_mismatch("number", other)),
+        }
+    }
+}
+
+impl club_kdl::ser::ToKdlValue for Px {
+    fn to_kdl_value(&self) -> club_kdl::Value<'_> {
+        club_kdl::Value::Float(self.0)
+    }
 }
 
 impl From<&Settings> for SettingsDoc {
@@ -63,7 +86,7 @@ impl From<&Settings> for SettingsDoc {
                 .iter()
                 .map(|(tab, px)| TabWidthNode {
                     tab: Some(tab.clone()),
-                    px: Some(*px),
+                    px: Some(Px(*px)),
                 })
                 .collect(),
         }
@@ -83,7 +106,7 @@ impl From<SettingsDoc> for Settings {
             rrail_tab_widths: d
                 .rrail_tab_widths
                 .into_iter()
-                .filter_map(|n| Some((n.tab?, n.px?)))
+                .filter_map(|n| Some((n.tab?, n.px?.0)))
                 .collect(),
         }
     }
@@ -477,6 +500,12 @@ mod tests {
         assert_eq!(hand.rrail_tab_width(RrailTab::Prs), None);
         assert_eq!(hand.rrail_tab_width(RrailTab::Code), None);
         assert_eq!(hand.rrail_tab_width(RrailTab::Logs), Some(400.0));
+
+        // 整数の px（`px=400`）でも文書全体は既定に倒れず、他の設定も読める
+        let int =
+            Settings::from_kdl("developer-mode #true\nrrail-tab-width tab=logs px=400\n").unwrap();
+        assert_eq!(int.developer_mode, Some(true));
+        assert_eq!(int.rrail_tab_width(RrailTab::Logs), Some(400.0));
     }
 
     #[test]
@@ -575,7 +604,7 @@ mod tests {
         std::fs::write(dir.path().join("vp-app.kdl"), "developer-mode {{{ \"\n").unwrap();
         let s = Settings::load_from(dir.path());
         assert_eq!(s.developer_mode, None);
-        // 壊れた KDL は上書きしない（手で直せるように残す）
+        // 読み込みでは壊れた KDL を書き換えない（保存は別。次の保存で既定値の内容に置き換わる）
         assert_eq!(
             std::fs::read_to_string(dir.path().join("vp-app.kdl")).unwrap(),
             "developer-mode {{{ \"\n"

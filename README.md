@@ -119,7 +119,7 @@ XDG の各環境変数を未指定の場合:
 
 | 場所 | 内容 |
 |------|------|
-| `~/.config/vp/` | 環境 `config.kdl`、好み `settings.kdl`、登録 repo `repos.kdl`、GUI `vp-app.toml` |
+| `~/.config/vp/` | 環境 `config.kdl`、好み `settings.kdl`、登録 repo `repos.kdl`、GUI `vp-app.kdl` |
 | `~/.local/share/vp/` | 永続データ |
 | `~/.local/state/vp/` | runtime state とログ |
 
