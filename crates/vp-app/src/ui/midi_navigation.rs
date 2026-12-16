@@ -657,16 +657,7 @@ impl VpShell {
 
     /// R-Peek の Inspector タブを開き、Editor Mode On に倒す（外部子プロセス起動は廃止）。
     pub(crate) fn start_inspector(&mut self, cx: &mut Context<Self>) {
-        let was_open = self.rrail_ui.open;
-        let changed = self.rrail_ui.active_tab != super::rrail::RrailTab::Inspector;
-        self.rrail_ui.open = true;
-        self.rrail_ui.active_tab = super::rrail::RrailTab::Inspector;
-        // ステータスバーと MIDI toggle_editor の主入口。タブが変わるか閉じていたら幅を合わせる。
-        if changed || !was_open {
-            self.apply_rrail_tab_width(was_open, cx);
-        }
-        self.persist_rrail_layout();
-        self.sync_rrail_subscriptions();
+        self.reveal_tool(super::rrail::RrailTab::Inspector, cx);
         let active_lane = self.ui.sidebar_state.active_lane_address.clone();
         self.inspector_view.update(cx, |view, cx| {
             view.note_vp_editor_mode_explicit(EditorMode::On);
@@ -688,12 +679,8 @@ impl VpShell {
         self.editor_host.update(cx, |host, cx| {
             host.set_mode(EditorMode::Off, cx);
         });
-        if self.rrail_ui.open && self.rrail_ui.active_tab == super::rrail::RrailTab::Inspector {
-            self.rrail_ui.open = false;
-            self.rrail_ui.drawer_resize_drag = None;
-            self.cancel_rrail_width_transition();
-            self.persist_rrail_layout();
-            self.sync_rrail_subscriptions();
+        if self.rrail_ui.contains(super::rrail::RrailTab::Inspector) {
+            self.select_rrail_tab(super::rrail::RrailTab::Inspector, cx);
         }
         self.sync_midi_feedback(cx);
         cx.notify();

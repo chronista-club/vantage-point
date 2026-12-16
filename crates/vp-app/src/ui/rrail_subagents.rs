@@ -369,10 +369,7 @@ impl VpShell {
 
     /// Composer 直上チップから: Rsidebar の Subagents タブを開く（既に開いていても閉じない）。
     pub(crate) fn open_rrail_subagents(&mut self, cx: &mut Context<Self>) {
-        if self.rrail_ui.open && self.rrail_ui.active_tab == super::rrail::RrailTab::Subagents {
-            return;
-        }
-        self.select_rrail_tab(super::rrail::RrailTab::Subagents, cx);
+        self.reveal_tool(super::rrail::RrailTab::Subagents, cx);
     }
 }
 

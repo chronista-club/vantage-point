@@ -73,8 +73,7 @@ pub(crate) enum InspectorAction {
 /// `VpShell` の実物から入力を集めて表示状態を決める。描画と MIDI の toggle が同じ判定を使う
 pub(crate) fn current_inspector_ui_state(shell: &VpShell, cx: &gpui::App) -> InspectorUiState {
     let editor = shell.editor_host.read(cx);
-    let inspector_open =
-        shell.rrail_ui.open && shell.rrail_ui.active_tab == super::rrail::RrailTab::Inspector;
+    let inspector_open = shell.rrail_ui.expanded(super::rrail::RrailTab::Inspector);
     inspector_ui_state(InspectorInputs {
         inspector_open,
         link_connected: editor.is_connected(),

@@ -107,9 +107,8 @@ pub const fn should_start_hub(
         || matches!(vp_editor_mode, VpEditorMode::On)
 }
 
-/// Derive `(badge_count, lit)` for the 36px slim bar Inspector icon button.
-/// Lights up in brand color when `vp-app#0` is `EditorMode::On` or any connected
-/// surface holds unsent changes (`total_changes > 0`).
+/// Inspector の見出しの 1 行表示（「変更 N 件」/ On / Off）に使う `(変更件数, On か)` を導く。
+/// `vp-app#0` が `EditorMode::On` か、接続中の surface に未送信の変更（`total_changes > 0`）があれば On。
 #[must_use]
 pub const fn slim_bar_inspector_indicator(
     vp_editor_mode: VpEditorMode,

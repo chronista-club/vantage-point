@@ -3227,8 +3227,9 @@ fn render_subagent_dock(
 ) -> Option<AnyElement> {
     let running = chat.running_subagents();
     if !crate::ui::rrail::composer_subagent_chip_visible(
-        shell.rrail_ui.open,
-        shell.rrail_ui.active_tab,
+        shell
+            .rrail_ui
+            .expanded(crate::ui::rrail::RrailTab::Subagents),
         running.len(),
     ) {
         return None;
