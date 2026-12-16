@@ -15,13 +15,13 @@ use creo_ui_gpui::{
     EditorMode, PresenceDot, PresenceState, logical_px, to_hsla, to_rgba, tokens,
 };
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
-    StatefulInteractiveElement, Styled, div,
+    AnyElement, AppContext, Context, InteractiveElement, IntoElement, ParentElement, Role,
+    SharedString, StatefulInteractiveElement, Styled, div,
 };
 
 use super::VpShell;
 use super::editor_host::EditorMetrics;
-use crate::usage::{short_name, summary_window};
+use crate::usage::{EngineUsage, UsageWindow, display_name, summary_window};
 
 /// 右下の地 UI（Inspector / Usage / Theme）の上下余白。高さを固定すると、gpui の既定の行の高さ
 /// （文字サイズ × φ）が収まらず文字がはみ出すので、余白だけ揃えて高さは中身に任せる。
@@ -262,6 +262,127 @@ pub(crate) fn usage_pill_variant(used_pct: f32) -> CreoPillVariant {
     }
 }
 
+fn usage_badge(
+    usage: &EngineUsage,
+) -> (
+    super::lanes_panel::BrandAgentIcon,
+    Option<f32>,
+    CreoPillVariant,
+) {
+    let icon = super::lanes_panel::resolve_brand_agent_icon_or_robot(&usage.engine, None);
+    let pct = summary_window(usage).map(|w| w.used_pct);
+    (
+        icon,
+        pct.map(|p| (p / 100.).clamp(0., 1.)),
+        pct.map_or(CreoPillVariant::Neutral, usage_pill_variant),
+    )
+}
+
+fn limit_detail(w: &UsageWindow, offset: chrono::FixedOffset) -> String {
+    let mut value = format!("{}%", w.used_pct.round() as i64);
+    if let Some(at) = w
+        .resets_at_ms
+        .and_then(|ms| crate::usage::format_reset_at(ms, offset))
+    {
+        value.push_str(&format!(" · {at} にリセット"));
+    }
+    value
+}
+
+fn usage_meter(
+    fraction: f32,
+    variant: CreoPillVariant,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> impl IntoElement {
+    let color = match variant {
+        CreoPillVariant::Error => theme.semantic_error,
+        CreoPillVariant::Warning => theme.semantic_warning,
+        _ => theme.semantic_success,
+    };
+    div()
+        .w_full()
+        .h(logical_px(5.))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(to_rgba(theme.surface_border))
+        .child(
+            div()
+                .h_full()
+                .w(gpui::relative(fraction))
+                .rounded_full()
+                .bg(to_rgba(color)),
+        )
+}
+
+struct UsageDetails(EngineUsage);
+
+impl gpui::Render for UsageDetails {
+    fn render(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.creo_theme();
+        let engine = &self.0;
+        let offset = *chrono::Local::now().offset();
+        let mut header = display_name(&engine.engine).to_string();
+        if let Some(plan) = engine.plan.as_ref().or(engine.tier.as_ref()) {
+            header.push_str(&format!(" · {plan}"));
+        }
+        let mut card = div()
+            .id("usage-details")
+            .flex()
+            .flex_col()
+            .w(logical_px(304.).min(window.viewport_size().width * 0.9))
+            .max_h(window.viewport_size().height * 0.7)
+            .overflow_y_scroll()
+            .gap(logical_px(tokens::SPACING_S))
+            .p(logical_px(tokens::SPACING_M))
+            .rounded(logical_px(tokens::RADIUS_M))
+            .shadow_lg()
+            .bg(to_rgba(theme.surface_surface))
+            .border_1()
+            .border_color(to_rgba(theme.surface_border))
+            .text_color(to_rgba(theme.text_primary))
+            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(header),
+            );
+        if engine.error.is_some() {
+            card = card.child(
+                div()
+                    .text_color(to_rgba(theme.semantic_warning))
+                    .child("使用率の更新に失敗しました"),
+            );
+        } else if engine.windows.is_empty() {
+            card = card.child("使用率は未取得です");
+        }
+        for w in &engine.windows {
+            card = card.child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(logical_px(3.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(logical_px(6.))
+                            .child(div().flex_1().min_w_0().truncate().child(w.label.clone()))
+                            .child(div().flex_shrink_0().child(limit_detail(w, offset))),
+                    )
+                    .child(usage_meter(
+                        (w.used_pct / 100.).clamp(0., 1.),
+                        usage_pill_variant(w.used_pct),
+                        &theme,
+                    )),
+            );
+        }
+        card
+    }
+}
+
 pub(crate) fn render_status_strip(
     shell: &VpShell,
     metrics: EditorMetrics,
@@ -332,25 +453,53 @@ pub(crate) fn render_status_strip(
             .flex()
             .items_center()
             .gap(logical_px(tokens::LAYOUT_GAP_TIGHT));
-        for engine in &usage.engines {
-            let short = short_name(&engine.engine);
-            let (label, variant) = match summary_window(engine) {
-                Some(w) => (
-                    format!("{short} {}%", w.used_pct.round() as i64),
-                    usage_pill_variant(w.used_pct),
-                ),
-                None if engine.error.is_some() => {
-                    (format!("{short} err"), CreoPillVariant::Neutral)
-                }
-                None => (format!("{short} —"), CreoPillVariant::Neutral),
+        let rows =
+            crate::usage::usage_rows(usage, shell.ui.sidebar_state.activity.new_pane.as_ref());
+        for engine in rows.iter().filter_map(|r| r.1) {
+            let (icon, fraction, variant) = usage_badge(engine);
+            let label = crate::usage::tray_line(engine, *chrono::Local::now().offset());
+            let details = engine.clone();
+            let meter = match fraction {
+                Some(value) => usage_meter(value, variant, &theme).into_any_element(),
+                None => div()
+                    .text_color(to_rgba(theme.text_tertiary))
+                    .child(if engine.error.is_some() { "!" } else { "—" })
+                    .into_any_element(),
             };
             meter_row = meter_row.child(
-                CreoPill::new(SharedString::from(label))
-                    .variant(variant)
-                    .size(CreoPillSize::S),
+                div()
+                    .id(SharedString::from(format!("usage-{}", engine.engine)))
+                    .aria_label(SharedString::from(label))
+                    .flex()
+                    .items_center()
+                    .gap(logical_px(4.))
+                    .px(logical_px(3.))
+                    .py(logical_px(GROUND_ITEM_PAD_Y_PX))
+                    .rounded(logical_px(tokens::RADIUS_XS))
+                    .hover(|s| s.bg(to_rgba(theme.surface_bg_emphasis)))
+                    .child(super::lanes_panel::render_brand_agent_icon(
+                        icon,
+                        14.,
+                        to_hsla(theme.text_secondary),
+                        1.,
+                    ))
+                    .child(
+                        div()
+                            .w(logical_px(30.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(meter),
+                    )
+                    .hoverable_tooltip(move |_, cx| {
+                        cx.new(|_| UsageDetails(details.clone())).into()
+                    })
+                    .tooltip_show_delay(std::time::Duration::from_millis(200)),
             );
         }
-        left_group = left_group.child(meter_row);
+        if rows.iter().any(|r| r.1.is_some()) {
+            left_group = left_group.child(meter_row);
+        }
     }
 
     let hover_bg = to_rgba(theme.surface_bg_emphasis);
@@ -721,6 +870,23 @@ mod tests {
             now_ms: 999_999,
         });
         assert_eq!(st, ChainStripUiState::Idle);
+    }
+
+    #[test]
+    fn settings_center_bottom_edge_shows_icon_and_meter() {
+        let usage: crate::usage::EngineUsage = serde_json::from_value(serde_json::json!({
+            "engine":"claude","windows":[{"id":"day","label":"day","used_pct":85.0}]
+        }))
+        .unwrap();
+        let (icon, fraction, variant) = usage_badge(&usage);
+        assert_eq!(icon, crate::ui::lanes_panel::BrandAgentIcon::Claude);
+        assert_eq!(fraction, Some(0.85));
+        assert_eq!(usage_badge(&crate::usage::EngineUsage::default()).1, None);
+        let offset = chrono::FixedOffset::east_opt(9 * 3600).unwrap();
+        let mut w = usage.windows[0].clone();
+        w.resets_at_ms = Some(0);
+        assert_eq!(limit_detail(&w, offset), "85% · 01/01 09:00 にリセット");
+        assert_eq!(variant, CreoPillVariant::Error);
     }
 
     #[test]
