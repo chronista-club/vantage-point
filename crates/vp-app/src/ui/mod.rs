@@ -1829,15 +1829,7 @@ impl VpShell {
                 if let Some((lane_addr, rel_path)) =
                     self.resolve_file_link_in_active_lane(preferred_lane, &path)
                 {
-                    let was_open = self.rrail_ui.open;
-                    let changed = self.rrail_ui.active_tab != rrail::RrailTab::Code;
-                    self.rrail_ui.open = true;
-                    self.rrail_ui.active_tab = rrail::RrailTab::Code;
-                    // ユーザーのリンククリック起点なので、Code タブの幅へ寄せる
-                    if changed || !was_open {
-                        self.apply_rrail_tab_width(was_open, cx);
-                    }
-                    self.sync_rrail_subscriptions();
+                    self.reveal_tool(rrail::RrailTab::Code, cx);
                     self.open_code_file(lane_addr, rel_path, cx);
                 } else {
                     tracing::debug!(

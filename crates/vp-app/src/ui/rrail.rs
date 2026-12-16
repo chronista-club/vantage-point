@@ -1,11 +1,6 @@
-//! Right EdgeRail (36px icon bar + `Cmd+]` / `Ctrl+]` collapsible, resizable drawer) with 6 tabs:
-//! 1. **PRs**: open Pull Requests for the active lane (`last_prs_by_lane`), click opens in OS browser.
-//! 2. **Code**: lane file browser (`file_explorer.rs`) with `CreoSelectableText` monospace viewer.
-//! 3. **Skills**: per-agent Plugins & Skills inspector (`agent_skills.rs`) with Reload, search, preview, and composer insert.
-//! 4. **Agents**: Subagent 状況インスペクタ（`rrail_subagents.rs`）。既定は稼働中のみ、History で振り返り。
-//! 5. **Logs**: live `app` / `daemon` debug log viewer (`last_debug_log`) with `CreoSelectableText`.
-//! 6. **Inspect**: 内蔵 Editor Link Inspector（`rrail_inspector.rs`）。VP 本体 + 外部 `/link` アプリを単一ペインで調整。
-
+//! R-Rail で選んだツールを R-Peek にレール順で積む。見出しは状態を残して折りたためる。
+mod stack;
+use stack::{Mode, Stack};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -73,6 +68,18 @@ pub enum RrailTab {
 }
 
 impl RrailTab {
+    fn icon(self) -> CreoIconName {
+        match self {
+            Self::Prs => CreoIconName::GitBranch,
+            Self::Code => CreoIconName::FolderOpen,
+            Self::Skills => CreoIconName::Sparkles,
+            Self::Subagents => CreoIconName::Cpu,
+            Self::Chains => CreoIconName::Link,
+            Self::Logs => CreoIconName::Terminal,
+            Self::Inspector => CreoIconName::Faders,
+        }
+    }
+
     pub const ALL: [Self; 7] = [
         Self::Prs,
         Self::Code,
@@ -271,6 +278,11 @@ struct ResolvedSkillsPane {
 /// UI-only transient state for the Right EdgeRail owned by `VpShell`.
 pub struct RrailUiState {
     pub open: bool,
+    stack: Stack,
+    stack_scroll: ScrollHandle,
+    levels: [f32; RrailTab::ALL.len()],
+    fade_gen: u64,
+    /// 専用幅の対象。各ツールの表示判定には使わない。
     pub active_tab: RrailTab,
     /// 専用幅を持たないタブが従う共通のベース幅（`session.json` の `rrail_drawer_width` と
     /// `editor_host` の `FIELD_RRAIL_DRAWER_WIDTH` に同期）。保存するのはこちら。
@@ -316,13 +328,28 @@ pub struct RrailUiState {
 }
 
 impl RrailUiState {
+    pub(crate) fn contains(&self, tab: RrailTab) -> bool {
+        self.open && self.stack.mode(tab) != Mode::Hidden
+    }
+    pub(crate) fn expanded(&self, tab: RrailTab) -> bool {
+        self.open && self.stack.mode(tab) == Mode::Full
+    }
+
     pub fn new(initial_open: bool) -> Self {
         Self::new_with_width(initial_open, RRAIL_DRAWER_WIDTH_PX)
     }
 
     pub fn new_with_width(initial_open: bool, initial_width: f32) -> Self {
         let clamped_width = super::editor_host::snap_rrail_drawer_width(initial_width);
+        let mut stack = Stack::default();
+        if initial_open {
+            stack.show(RrailTab::Prs);
+        }
         Self {
+            stack_scroll: ScrollHandle::new(),
+            levels: stack.levels(initial_open),
+            stack,
+            fade_gen: 0,
             open: initial_open,
             active_tab: RrailTab::Prs,
             base_drawer_width: clamped_width,
@@ -399,12 +426,8 @@ impl RrailUiState {
 /// Composer 直上の Subagent チップを出すか（calculation）。
 /// Rsidebar で Subagents タブを開いている間は重複するので出さない。稼働 0 件でも出さない。
 #[must_use]
-pub fn composer_subagent_chip_visible(
-    rrail_open: bool,
-    active_tab: RrailTab,
-    running_count: usize,
-) -> bool {
-    running_count > 0 && !(rrail_open && active_tab == RrailTab::Subagents)
+pub fn composer_subagent_chip_visible(expanded: bool, running_count: usize) -> bool {
+    running_count > 0 && !expanded
 }
 
 /// active lane の UI の focus（Workspace が強調しているペイン）の `ChatState`。
@@ -427,8 +450,8 @@ pub(crate) fn active_focused_chat(shell: &VpShell) -> Option<&crate::chat::model
         .and_then(|sessions| sessions.get(&focused_key))
 }
 
-/// Compute the slim-bar skill badge count strictly for the currently active pane.
-/// Returns `0` for `shell` sessions or when cached target/snapshot does not match the active pane.
+/// Skills の見出しに出す件数を、いま active な pane の分だけ数える。
+/// `shell` session や、cache の target / snapshot が active pane と食い違う時は `0`。
 #[must_use]
 pub fn active_slim_skill_badge_count(
     active_target: Option<&SkillsScanTarget>,
@@ -696,6 +719,13 @@ pub(crate) fn render_rrail(shell: &mut VpShell, cx: &mut Context<VpShell>) -> An
         .map(|v| parse_lane_prs(v).prs.len())
         .unwrap_or(0);
     let active_skills_pane = resolve_active_skills_pane(shell);
+    // 折りたたみ中もフォーカス先のセッションに追従する。
+    if shell.rrail_ui.contains(RrailTab::Skills)
+        && let Some(resolved) = &active_skills_pane
+        && shell.rrail_ui.skills_target.as_ref() != Some(&resolved.target)
+    {
+        shell.start_skills_scan(resolved.target.clone(), resolved.ctx.clone(), false, cx);
+    }
     let skill_count = active_slim_skill_badge_count(
         active_skills_pane.as_ref().map(|p| &p.target),
         shell.rrail_ui.skills_target.as_ref(),
@@ -703,10 +733,9 @@ pub(crate) fn render_rrail(shell: &mut VpShell, cx: &mut Context<VpShell>) -> An
     );
 
     let subagent_count = active_focused_chat(shell).map_or(0, |c| c.running_subagents().len());
-    let chain_count = super::rrail_chains::active_count(
-        &shell.rrail_ui.chains.runs,
-        super::rrail_chains::active_repo_root(shell).as_deref(),
-    );
+    let repo = super::rrail_chains::active_repo_root(shell);
+    let chains =
+        super::rrail_chains::active_breakdown(&shell.rrail_ui.chains.runs, repo.as_deref());
     let vp_editor_mode = shell.editor_host.read(cx).mode();
     let inspector_changes = shell.inspector_view.read(cx).total_change_count();
     let (inspector_badge, inspector_lit) =
@@ -714,28 +743,25 @@ pub(crate) fn render_rrail(shell: &mut VpShell, cx: &mut Context<VpShell>) -> An
     let drawer_width = shell.rrail_ui.drawer_width;
     let is_resizing = shell.rrail_ui.drawer_resize_drag.is_some();
 
+    let badges = StackStatus {
+        chains,
+        skills_target: active_skills_pane.is_some(),
+        pr_count,
+        skill_count,
+        subagent_count,
+        inspector_badge,
+        inspector_lit,
+    };
     let drawer = if shell.rrail_ui.open {
         shell.rrail_ui.text_cache.begin_frame();
-        let panel = render_drawer(shell, active_lane.as_deref(), cx);
+        let panel = render_drawer(shell, active_lane.as_deref(), &badges, cx);
         shell.rrail_ui.text_cache.end_frame();
         Some(panel)
     } else {
         None
     };
 
-    let slim_bar = render_slim_bar(
-        shell,
-        SlimBarBadges {
-            pr_count,
-            skill_count,
-            subagent_count,
-            chain_count,
-            inspector_badge,
-            inspector_lit,
-        },
-        cx,
-    );
-
+    let slim_bar = render_slim_bar(shell, cx);
     let mut container = div().h_full().flex().flex_row().flex_shrink_0();
     if let Some(panel) = drawer {
         let handle_accent = if is_resizing {
@@ -839,160 +865,99 @@ pub(crate) fn render_rrail(shell: &mut VpShell, cx: &mut Context<VpShell>) -> An
         .into_any_element()
 }
 
-/// スリムバーのバッジ数。引数を 1 つにまとめて clippy の上限に収める。
-struct SlimBarBadges {
+/// 見出しの 1 行表示とパルス判定が読む状態（レールは読まない）。引数を 1 つにまとめて clippy の上限に収める。
+struct StackStatus {
+    chains: super::rrail_chains::ActiveBreakdown,
+    skills_target: bool,
     pr_count: usize,
     skill_count: usize,
     subagent_count: usize,
-    chain_count: usize,
     inspector_badge: Option<usize>,
     inspector_lit: bool,
 }
 
-fn render_slim_bar(
-    shell: &VpShell,
-    badges: SlimBarBadges,
-    cx: &mut Context<VpShell>,
-) -> AnyElement {
-    let SlimBarBadges {
-        pr_count,
-        skill_count,
-        subagent_count,
-        chain_count,
-        inspector_badge,
-        inspector_lit,
-    } = badges;
-    let theme = cx.creo_theme();
-    let open = shell.rrail_ui.open;
-    let active_tab = shell.rrail_ui.active_tab;
-
-    let tab_btn = |id: &'static str,
-                   icon: CreoIconName,
-                   label: &'static str,
-                   tab: RrailTab,
-                   badge: Option<usize>,
-                   lit_when_unselected: bool,
-                   cx: &mut Context<VpShell>| {
-        let selected = open && active_tab == tab;
-        // lit: 稼働中や EditorMode::On / 未送信変更を閉じたレールでも気づけるようブランド色で控えめに点灯
-        let lit = lit_when_unselected && !selected;
-        let bg = if selected {
-            to_rgba(theme.brand_primary_subtle)
-        } else {
-            to_rgba(theme.surface_surface).alpha(0.0)
-        };
-        let fg = if selected {
-            readable_brand_text(&theme, theme.brand_primary_subtle)
-        } else if lit {
-            to_rgba(theme.brand_primary)
-        } else {
-            to_rgba(theme.text_secondary)
-        };
-        let hover_bg = to_rgba(theme.surface_bg_emphasis);
-
-        let mut btn = div()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(label)
-            .cursor_pointer()
-            .w(logical_px(28.0))
-            .py(logical_px(6.0))
-            .rounded(logical_px(tokens::RADIUS_XS))
-            .bg(bg)
-            .hover(move |s| s.bg(hover_bg))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(logical_px(2.0))
-            .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                shell.select_rrail_tab(tab, cx);
-            }))
-            .child(CreoIcon::new(icon).size(CreoIconSize::S).color(fg));
-
-        if let Some(n) = badge.filter(|&n| n > 0) {
-            btn = btn.child(
-                div()
-                    .text_size(logical_px(9.0))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(fg)
-                    .child(SharedString::from(n.to_string())),
-            );
+impl StackStatus {
+    fn running(&self, tab: RrailTab) -> bool {
+        match tab {
+            RrailTab::Chains => self.chains.running > 0,
+            RrailTab::Subagents => self.subagent_count > 0,
+            _ => false,
         }
-        btn
-    };
+    }
+}
 
-    div()
+// 文字は静止したまま、実行中の状態表示の地だけを8拍で明滅させる。
+fn status_label(text: String, running: bool, shell: &VpShell, cx: &Context<VpShell>) -> AnyElement {
+    use gpui::{Animation, AnimationExt};
+    let theme = cx.creo_theme();
+    let label = div()
+        .min_w_0()
+        .truncate()
+        .px(logical_px(6.))
+        .py(logical_px(2.))
+        .rounded(logical_px(4.))
+        .text_size(logical_px(11.))
+        .text_color(to_rgba(theme.text_secondary))
+        .child(SharedString::from(text));
+    if !running {
+        return label.into_any_element();
+    }
+    let accent = to_rgba(theme.brand_primary);
+    if cx.creo_reduced_motion() {
+        return label.bg(accent.alpha(0.12)).into_any_element();
+    }
+    let bpm = super::editor_host::read_editor_metrics(&shell.editor_host, cx).rhythm_bpm;
+    let period = std::time::Duration::from_secs_f32(stack::pulse_period_secs(bpm));
+    label
+        .with_animation(
+            "status-pulse",
+            Animation::new(period).repeat_synced(),
+            move |label, phase| label.bg(accent.alpha(stack::pulse(phase))),
+        )
+        .into_any_element()
+}
+
+// レールの位置は件数に左右されない。開閉は同じ色の明度だけで表す。
+fn render_slim_bar(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
+    let theme = cx.creo_theme();
+    let mut rail = div()
         .size_full()
         .py(logical_px(tokens::SPACING_S))
         .flex()
         .flex_col()
         .items_center()
-        .gap(logical_px(tokens::SPACING_XS))
-        .child(tab_btn(
-            "rrail-tab-prs",
-            CreoIconName::GitBranch,
-            "Pull Requests",
-            RrailTab::Prs,
-            Some(pr_count),
-            false,
-            cx,
-        ))
-        .child(tab_btn(
-            "rrail-tab-code",
-            CreoIconName::FolderOpen,
-            "Code Explorer",
-            RrailTab::Code,
-            None,
-            false,
-            cx,
-        ))
-        .child(tab_btn(
-            "rrail-tab-skills",
-            CreoIconName::Sparkles,
-            "Agent Skills",
-            RrailTab::Skills,
-            Some(skill_count),
-            false,
-            cx,
-        ))
-        .child(tab_btn(
-            "rrail-tab-subagents",
-            CreoIconName::Cpu,
-            "Subagents",
-            RrailTab::Subagents,
-            Some(subagent_count),
-            subagent_count > 0,
-            cx,
-        ))
-        .child(tab_btn(
-            "rrail-tab-chains",
-            CreoIconName::Link,
-            "Chains",
-            RrailTab::Chains,
-            Some(chain_count),
-            chain_count > 0,
-            cx,
-        ))
-        .child(tab_btn(
-            "rrail-tab-logs",
-            CreoIconName::Terminal,
-            "Debug Logs",
-            RrailTab::Logs,
-            None,
-            false,
-            cx,
-        ))
-        .child(tab_btn(
-            "rrail-tab-inspector",
-            CreoIconName::Faders,
-            "Inspector",
-            RrailTab::Inspector,
-            inspector_badge,
-            inspector_lit,
-            cx,
-        ))
-        .into_any_element()
+        .gap(logical_px(tokens::SPACING_XS));
+    for tab in RrailTab::ALL {
+        let state = if shell.rrail_ui.expanded(tab) {
+            "展開中"
+        } else if shell.rrail_ui.contains(tab) {
+            "1行"
+        } else {
+            "非表示"
+        };
+        let level = shell.rrail_ui.levels[tab.index()];
+        rail = rail.child(
+            div()
+                .id(SharedString::from(format!("rrail-tab-{}", tab.slug())))
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!("{} · {state}", tab.label())))
+                .cursor_pointer()
+                .w(logical_px(28.))
+                .h(logical_px(30.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .opacity(level)
+                .hover(move |s| s.opacity((level + 0.1).min(1.)))
+                .on_click(cx.listener(move |shell, _, _, cx| shell.select_rrail_tab(tab, cx)))
+                .child(
+                    CreoIcon::new(tab.icon())
+                        .size(CreoIconSize::S)
+                        .color(to_hsla(theme.text_primary)),
+                ),
+        );
+    }
+    rail.into_any_element()
 }
 
 /// 現タブの幅を固定 / 解除する地側（Ground）トグル。固定中だけ塗りの Pin と濃い文字色にする。
@@ -1041,126 +1006,193 @@ fn render_tab_width_pin(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElemen
         .into_any_element()
 }
 
+fn summary(shell: &VpShell, tab: RrailTab, lane: Option<&str>, b: &StackStatus) -> String {
+    match tab {
+        RrailTab::Prs => {
+            if lane.is_some_and(|l| shell.ui.last_prs_by_lane.contains_key(l)) {
+                format!("{} 件", b.pr_count)
+            } else {
+                "—".into()
+            }
+        }
+        RrailTab::Code => lane
+            .and_then(|l| shell.ui.last_code_entries_by_lane.get(l))
+            .map_or_else(
+                || "—".into(),
+                |(entries, more)| format!("{}{} 件", entries.len(), if *more { "+" } else { "" }),
+            ),
+        RrailTab::Skills => {
+            if !b.skills_target {
+                "—".into()
+            } else if shell.rrail_ui.skills_scanning {
+                "検索中".into()
+            } else if shell.rrail_ui.skills_snapshot.is_none() {
+                "取得失敗".into()
+            } else {
+                format!("{} 件", b.skill_count)
+            }
+        }
+        RrailTab::Subagents => format!("{} 作業中", b.subagent_count),
+        RrailTab::Chains => {
+            let mut parts = Vec::new();
+            let c = b.chains;
+            if c.running > 0 {
+                parts.push(format!("{} 実行中", c.running));
+            }
+            if c.queued > 0 {
+                parts.push(format!("{} 待機中", c.queued));
+            }
+            if c.paused > 0 {
+                parts.push(format!("{} 再開待ち", c.paused));
+            }
+            if parts.is_empty() {
+                "待機".into()
+            } else {
+                parts.join(" · ")
+            }
+        }
+        RrailTab::Logs => {
+            let source = &shell.rrail_ui.log_source;
+            format!(
+                "{} · {} 行",
+                source,
+                shell
+                    .ui
+                    .last_debug_log
+                    .get(source)
+                    .map_or(0, |lines| lines.len())
+            )
+        }
+        RrailTab::Inspector => match b.inspector_badge {
+            Some(n) => format!("変更 {n} 件"),
+            None if b.inspector_lit => "On".into(),
+            None => "Off".into(),
+        },
+    }
+}
+
 fn render_drawer(
     shell: &mut VpShell,
     active_lane: Option<&str>,
+    badges: &StackStatus,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let theme = cx.creo_theme();
-    let active_tab = shell.rrail_ui.active_tab;
-    let hover_bg = to_rgba(theme.surface_bg_emphasis);
-    let transparent = to_rgba(theme.surface_surface).alpha(0.0);
-
-    let mut tab_strip = div()
-        .id("rrail-drawer-tabs")
-        .role(Role::TabList)
-        .aria_label("Right Drawer Tabs")
-        .flex_1()
-        .min_w_0()
-        .p(logical_px(2.0))
-        .rounded(logical_px(tokens::RADIUS_S))
-        .bg(to_rgba(theme.surface_surface))
-        .border_1()
-        .border_color(to_rgba(theme.surface_border_subtle))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(logical_px(2.0));
-
-    for tab in RrailTab::ALL {
-        let selected = tab == active_tab;
-        let (bg, border, fg, weight) = if selected {
-            (
-                to_rgba(theme.brand_primary_subtle),
-                to_rgba(theme.brand_primary),
-                readable_brand_text(&theme, theme.brand_primary_subtle),
-                gpui::FontWeight::SEMIBOLD,
-            )
-        } else {
-            (
-                transparent,
-                transparent,
-                to_rgba(theme.text_secondary),
-                gpui::FontWeight::MEDIUM,
-            )
-        };
-        tab_strip = tab_strip.child(
-            div()
-                .id(tab.drawer_tab_id())
-                .role(Role::Tab)
-                .aria_label(tab.label())
-                .cursor_pointer()
-                .flex_auto()
-                .min_w_0()
-                .overflow_hidden()
-                .py(logical_px(4.0))
-                .px(logical_px(3.0))
-                .rounded(logical_px(tokens::RADIUS_XS))
-                .bg(bg)
-                .border_1()
-                .border_color(border)
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(logical_px(11.0))
-                .line_height(logical_px(14.0))
-                .font_weight(weight)
-                .text_color(fg)
-                .hover(move |s| if selected { s } else { s.bg(hover_bg) })
-                .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                    shell.set_rrail_tab(tab, cx);
-                }))
-                .child(
-                    div()
-                        .max_w_full()
-                        .min_w_0()
-                        .whitespace_nowrap()
-                        .truncate()
-                        .child(tab.label()),
-                ),
-        );
-    }
-
-    let header = div()
-        .w_full()
-        .px(logical_px(tokens::SPACING_S))
-        .py(logical_px(tokens::SPACING_XS))
-        .border_b_1()
-        .border_color(to_rgba(theme.surface_border_subtle))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(logical_px(tokens::SPACING_XS))
-        .child(tab_strip)
-        .child(render_tab_width_pin(shell, cx))
-        .child(
-            div().flex_shrink_0().child(
-                CreoButton::new("rrail-close-drawer", "✕")
-                    .variant(CreoButtonVariant::Ghost)
-                    .size(CreoButtonSize::S)
-                    .on_click(cx.listener(|shell, _ev, _win, cx| {
-                        shell.toggle_rrail(cx);
-                    })),
-            ),
-        );
-
-    let body = match shell.rrail_ui.active_tab {
-        RrailTab::Prs => render_prs_tab(shell, active_lane, cx),
-        RrailTab::Code => render_code_tab(shell, active_lane, cx),
-        RrailTab::Skills => render_skills_tab(shell, cx),
-        RrailTab::Subagents => super::rrail_subagents::render_subagents_tab(shell, cx),
-        RrailTab::Chains => super::rrail_chains::render_chains_tab(shell, cx),
-        RrailTab::Logs => render_logs_tab(shell, cx),
-        RrailTab::Inspector => shell.inspector_view.clone().into_any_element(),
-    };
-
-    div()
+    let mut stack = div()
+        .id("rpeek-stack")
+        .track_scroll(&shell.rrail_ui.stack_scroll)
         .size_full()
         .flex()
         .flex_col()
-        .child(header)
-        .child(body)
-        .into_any_element()
+        .overflow_y_scroll();
+    for tab in RrailTab::ALL {
+        if !shell.rrail_ui.contains(tab) {
+            continue;
+        }
+        let full = shell.rrail_ui.expanded(tab);
+        let status = summary(shell, tab, active_lane, badges);
+        let arrow = if full {
+            CreoIconName::ChevronDown
+        } else {
+            CreoIconName::ChevronRight
+        };
+        let mut header = div()
+            .w_full()
+            .h(logical_px(34.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .border_t_1()
+            .border_color(to_rgba(theme.surface_border_subtle))
+            .px(logical_px(6.))
+            .gap(logical_px(4.))
+            .child(
+                div()
+                    .id(tab.drawer_tab_id())
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(format!(
+                        "{} {} {}",
+                        tab.label(),
+                        status,
+                        if full { "折りたたむ" } else { "展開" }
+                    )))
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .gap(logical_px(6.))
+                    .cursor_pointer()
+                    .opacity(shell.rrail_ui.levels[tab.index()])
+                    .hover(move |s| s.bg(to_rgba(theme.surface_bg_emphasis)))
+                    .on_click(cx.listener(move |shell, _, _, cx| shell.fold_tool(tab, cx)))
+                    .child(
+                        CreoIcon::new(arrow)
+                            .size(CreoIconSize::Xs)
+                            .color(to_hsla(theme.text_secondary)),
+                    )
+                    .child(
+                        CreoIcon::new(tab.icon())
+                            .size(CreoIconSize::Xs)
+                            .color(to_hsla(theme.text_secondary)),
+                    )
+                    .child(
+                        div()
+                            .text_size(logical_px(13.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(to_rgba(theme.text_primary))
+                            .child(tab.label()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .justify_end()
+                            .child(status_label(status, badges.running(tab), shell, cx)),
+                    ),
+            );
+        if shell.rrail_ui.active_tab == tab {
+            header = header.child(render_tab_width_pin(shell, cx));
+        }
+        stack = stack.child(
+            header.child(
+                div()
+                    .id(("rpeek-remove", tab.index()))
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(format!("{} を外す", tab.label())))
+                    .cursor_pointer()
+                    .text_color(to_rgba(theme.text_tertiary))
+                    .px(logical_px(4.))
+                    .child("×")
+                    .on_click(cx.listener(move |shell, _, _, cx| shell.select_rrail_tab(tab, cx))),
+            ),
+        );
+        if !full {
+            continue;
+        }
+        let body = match tab {
+            RrailTab::Prs => render_prs_tab(shell, active_lane, cx),
+            RrailTab::Code => render_code_tab(shell, active_lane, cx),
+            RrailTab::Skills => render_skills_tab(shell, cx),
+            RrailTab::Subagents => super::rrail_subagents::render_subagents_tab(shell, cx),
+            RrailTab::Chains => super::rrail_chains::render_chains_tab(shell, cx),
+            RrailTab::Logs => render_logs_tab(shell, cx),
+            RrailTab::Inspector => shell.inspector_view.clone().into_any_element(),
+        };
+        stack = stack.child(
+            div()
+                .id(("rpeek-body", tab.index()))
+                .flex_1()
+                .w_full()
+                .min_h(logical_px(200.))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(body),
+        );
+    }
+    stack.into_any_element()
 }
 
 fn render_prs_tab(
@@ -1591,11 +1623,6 @@ fn render_skills_tab(shell: &mut VpShell, cx: &mut Context<VpShell>) -> AnyEleme
             .child("Lane を選択すると Agent の Plugins / Skills が表示されます。")
             .into_any_element();
     };
-
-    // Auto-follow active Lane / focused session / live slash commands without blocking UI thread.
-    if shell.rrail_ui.skills_target.as_ref() != Some(&resolved.target) {
-        shell.start_skills_scan(resolved.target.clone(), resolved.ctx.clone(), false, cx);
-    }
 
     let scanning = shell.rrail_ui.skills_scanning;
     let agent_label = if resolved.target.agent.is_empty() {
@@ -2380,64 +2407,133 @@ fn render_logs_tab(shell: &mut VpShell, cx: &mut Context<VpShell>) -> AnyElement
 // ---------------------------------------------------------------------------
 
 impl VpShell {
+    // Cmd+] は並びを保持したままペイン全体を隠す。最後のツールを外した場合のみ空になる。
     pub(crate) fn toggle_rrail(&mut self, cx: &mut Context<Self>) {
-        self.rrail_ui.open = !self.rrail_ui.open;
+        let was_open = self.rrail_ui.open;
+        if !was_open && self.rrail_ui.stack.items().next().is_none() {
+            self.rrail_ui.stack.show(self.rrail_ui.active_tab);
+        }
+        self.rrail_ui.open = !was_open;
+        self.finish_stack_change(was_open, None, cx);
+    }
+
+    pub(crate) fn select_rrail_tab(&mut self, tab: RrailTab, cx: &mut Context<Self>) {
+        let was_open = self.rrail_ui.open;
+        if was_open {
+            self.rrail_ui.stack.toggle(tab);
+        } else {
+            self.rrail_ui.stack.show(tab);
+        }
+        let first = self.rrail_ui.stack.items().next();
+        self.rrail_ui.open = first.is_some();
+        if self.rrail_ui.contains(tab) {
+            self.rrail_ui.active_tab = tab;
+        } else if let Some(next) = first
+            && self.rrail_ui.active_tab == tab
+        {
+            self.rrail_ui.active_tab = next;
+        }
+        self.finish_stack_change(was_open, Some(tab), cx);
+    }
+
+    pub(crate) fn reveal_tool(&mut self, tab: RrailTab, cx: &mut Context<Self>) {
+        let was_open = self.rrail_ui.open;
+        self.rrail_ui.stack.show(tab);
+        self.rrail_ui.open = true;
+        self.rrail_ui.active_tab = tab;
+        self.finish_stack_change(was_open, Some(tab), cx);
+    }
+
+    fn fold_tool(&mut self, tab: RrailTab, cx: &mut Context<Self>) {
+        if !self.rrail_ui.contains(tab) {
+            return;
+        }
+        self.rrail_ui.stack.fold(tab);
+        if self.rrail_ui.expanded(tab) {
+            self.rrail_ui.active_tab = tab;
+        }
+        self.finish_stack_change(true, Some(tab), cx);
+    }
+
+    fn finish_stack_change(
+        &mut self,
+        was_open: bool,
+        changed: Option<RrailTab>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.rrail_ui.open {
             self.rrail_ui.drawer_resize_drag = None;
             self.cancel_rrail_width_transition();
         } else {
-            // 閉じていたドロワーを開くときは、アクティブタブの幅へ即スナップ（RAF なし）
-            let target = self.rrail_target_width(self.rrail_ui.active_tab);
-            self.snap_rrail_drawer_width(target);
-            if self.rrail_ui.active_tab == RrailTab::Inspector {
+            if let Some(tab) = changed
+                && self.rrail_ui.expanded(tab)
+            {
+                self.rrail_ui
+                    .stack_scroll
+                    .scroll_to_top_of_item(self.rrail_ui.stack.header_index(tab));
+            }
+            self.apply_rrail_tab_width(was_open, cx);
+            let shown = |tab| (!was_open || changed == Some(tab)) && self.rrail_ui.expanded(tab);
+            let inspect = shown(RrailTab::Inspector);
+            let chains = shown(RrailTab::Chains);
+            if inspect {
                 self.on_inspector_tab_shown(cx);
             }
-            if self.rrail_ui.active_tab == RrailTab::Chains {
+            if chains {
                 self.on_chains_tab_shown(cx);
             }
         }
         self.persist_rrail_layout();
         self.sync_rrail_subscriptions();
+        self.fade_tools(cx);
         cx.notify();
     }
 
-    pub(crate) fn select_rrail_tab(&mut self, tab: RrailTab, cx: &mut Context<Self>) {
-        if self.rrail_ui.open && self.rrail_ui.active_tab == tab {
-            self.rrail_ui.open = false;
-            self.rrail_ui.drawer_resize_drag = None;
-            self.cancel_rrail_width_transition();
-        } else {
-            let was_open = self.rrail_ui.open;
-            self.rrail_ui.open = true;
-            self.rrail_ui.active_tab = tab;
-            self.apply_rrail_tab_width(was_open, cx);
-            if tab == RrailTab::Inspector {
-                self.on_inspector_tab_shown(cx);
+    // 実行中の補間を起点にして、連打でも明度が飛ばないようにする。
+    fn fade_tools(&mut self, cx: &mut Context<Self>) {
+        let metrics = super::editor_host::read_editor_metrics(&self.editor_host, cx);
+        let duration = 30.0 / super::ambient_path::safe_bpm(metrics.rhythm_bpm);
+        let gravity = metrics.rhythm_gravity;
+        let from = self.rrail_ui.levels;
+        let to = self.rrail_ui.stack.levels(self.rrail_ui.open);
+        self.rrail_ui.fade_gen = self.rrail_ui.fade_gen.wrapping_add(1);
+        let generation = self.rrail_ui.fade_gen;
+        if cx.creo_reduced_motion() || from == to {
+            self.rrail_ui.levels = to;
+            return;
+        }
+        let start = std::time::Instant::now();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(RRAIL_WIDTH_TRANSITION_FRAME)
+                    .await;
+                let more = this
+                    .update(cx, |shell, cx| {
+                        if shell.rrail_ui.fade_gen != generation {
+                            return false;
+                        }
+                        let u = if cx.creo_reduced_motion() {
+                            1.0
+                        } else {
+                            (start.elapsed().as_secs_f32() / duration).min(1.0)
+                        };
+                        let t = super::ambient_path::gravity_progress(u, gravity);
+                        shell.rrail_ui.levels = if u >= 1.0 {
+                            to
+                        } else {
+                            std::array::from_fn(|i| from[i] + (to[i] - from[i]) * t)
+                        };
+                        cx.notify();
+                        u < 1.0
+                    })
+                    .unwrap_or(false);
+                if !more {
+                    break;
+                }
             }
-            if tab == RrailTab::Chains {
-                self.on_chains_tab_shown(cx);
-            }
-        }
-        self.persist_rrail_layout();
-        self.sync_rrail_subscriptions();
-        cx.notify();
-    }
-
-    pub(crate) fn set_rrail_tab(&mut self, tab: RrailTab, cx: &mut Context<Self>) {
-        let changed = self.rrail_ui.active_tab != tab;
-        self.rrail_ui.active_tab = tab;
-        if changed {
-            let was_open = self.rrail_ui.open;
-            self.apply_rrail_tab_width(was_open, cx);
-        }
-        if self.rrail_ui.open && tab == RrailTab::Inspector {
-            self.on_inspector_tab_shown(cx);
-        }
-        if self.rrail_ui.open && tab == RrailTab::Chains {
-            self.on_chains_tab_shown(cx);
-        }
-        self.sync_rrail_subscriptions();
-        cx.notify();
+        })
+        .detach();
     }
 
     /// タブの目標幅: 専用幅があればそれ、無ければベース幅。
@@ -2680,7 +2776,7 @@ impl VpShell {
             return;
         }
         self.rrail_ui.log_source = source.clone();
-        if self.rrail_ui.open && self.rrail_ui.active_tab == RrailTab::Logs {
+        if self.rrail_ui.contains(RrailTab::Logs) {
             self.rrail_ui.log_watching = true;
             crate::app::dispatch_window_event(
                 crate::events::AppEvent::DebugLogWatch { source },
@@ -2727,7 +2823,7 @@ impl VpShell {
     }
 
     pub(crate) fn sync_rrail_subscriptions(&mut self) {
-        let want_log = self.rrail_ui.open && self.rrail_ui.active_tab == RrailTab::Logs;
+        let want_log = self.rrail_ui.contains(RrailTab::Logs);
         if want_log != self.rrail_ui.log_watching {
             self.rrail_ui.log_watching = want_log;
             let ev = if want_log {
@@ -2745,32 +2841,25 @@ impl VpShell {
         let Some(lane) = self.ui.sidebar_state.active_lane_address.clone() else {
             return;
         };
-        match self.rrail_ui.active_tab {
-            RrailTab::Prs => {
-                if self.rrail_ui.last_fetched_prs_lane.as_deref() != Some(lane.as_str()) {
-                    self.rrail_ui.last_fetched_prs_lane = Some(lane.clone());
-                    crate::app::dispatch_window_event(
-                        crate::events::AppEvent::LanePrsFetch { lane },
-                        &mut self.ui,
-                        &self.runtime,
-                    );
-                }
-            }
-            RrailTab::Code => {
-                if self.rrail_ui.last_fetched_code_lane.as_deref() != Some(lane.as_str()) {
-                    self.rrail_ui.last_fetched_code_lane = Some(lane.clone());
-                    crate::app::dispatch_window_event(
-                        crate::events::AppEvent::CodeList { lane },
-                        &mut self.ui,
-                        &self.runtime,
-                    );
-                }
-            }
-            RrailTab::Skills
-            | RrailTab::Subagents
-            | RrailTab::Chains
-            | RrailTab::Logs
-            | RrailTab::Inspector => {}
+        if self.rrail_ui.contains(RrailTab::Prs)
+            && self.rrail_ui.last_fetched_prs_lane.as_deref() != Some(lane.as_str())
+        {
+            self.rrail_ui.last_fetched_prs_lane = Some(lane.clone());
+            crate::app::dispatch_window_event(
+                crate::events::AppEvent::LanePrsFetch { lane: lane.clone() },
+                &mut self.ui,
+                &self.runtime,
+            );
+        }
+        if self.rrail_ui.contains(RrailTab::Code)
+            && self.rrail_ui.last_fetched_code_lane.as_deref() != Some(lane.as_str())
+        {
+            self.rrail_ui.last_fetched_code_lane = Some(lane.clone());
+            crate::app::dispatch_window_event(
+                crate::events::AppEvent::CodeList { lane },
+                &mut self.ui,
+                &self.runtime,
+            );
         }
     }
 
@@ -3173,28 +3262,10 @@ mod tests {
 
     #[test]
     fn composer_subagent_chip_hides_while_drawer_shows_subagents_tab() {
-        // 稼働 0 件ならどの状態でも出さない
-        assert!(!composer_subagent_chip_visible(false, RrailTab::Prs, 0));
-        assert!(!composer_subagent_chip_visible(
-            true,
-            RrailTab::Subagents,
-            0
-        ));
-        // drawer 閉 → 出す
-        assert!(composer_subagent_chip_visible(
-            false,
-            RrailTab::Subagents,
-            2
-        ));
-        assert!(composer_subagent_chip_visible(false, RrailTab::Logs, 1));
-        // drawer 開・別タブ → 出す
-        assert!(composer_subagent_chip_visible(true, RrailTab::Skills, 1));
-        // drawer 開・Subagents タブ → 重複なので出さない
-        assert!(!composer_subagent_chip_visible(
-            true,
-            RrailTab::Subagents,
-            3
-        ));
+        assert!(!composer_subagent_chip_visible(false, 0));
+        assert!(!composer_subagent_chip_visible(true, 0));
+        assert!(composer_subagent_chip_visible(false, 1));
+        assert!(!composer_subagent_chip_visible(true, 1));
     }
 
     #[test]
