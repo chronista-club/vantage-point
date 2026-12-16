@@ -4,3 +4,7 @@ icon "assets/brand/generated/app-icon.png"
 chain "scripts/chains/app-swap.luau"
 chain "scripts/chains/check.luau"
 chain "scripts/chains/test.luau"
+
+creo {
+    atlas "vantage-point"
+}
