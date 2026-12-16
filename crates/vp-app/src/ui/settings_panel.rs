@@ -703,7 +703,7 @@ fn is_auth_state_connected(state: &str) -> bool {
     matches!(state, "valid" | "credentialed")
 }
 
-fn auth_status_pill(
+pub(super) fn auth_status_pill(
     in_flight: Option<&str>,
     target: &str,
     state: &str,

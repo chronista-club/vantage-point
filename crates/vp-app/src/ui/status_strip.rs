@@ -1,6 +1,6 @@
 //! Bottom Status / Usage Strip (Wave 2-B):
-//! - Daemon connection `PresenceDot` + version + running repo ratio
-//! - Hub connection status + connected peer count
+//! - World の接続状態。バージョンと稼働 repo 数はホバーで表示
+//! - Creo Memories の連携状態と Hub の接続状態
 //! - AI engine usage quota meters from `usage.rs` + manual Refresh trigger
 //! - Inspector status（R-Peek 内蔵 Inspector × editor link × Editor Mode）+ 開閉/切替
 //! - Chains の地ステータス（走っている chain の phase と経過。Idle では何も描かない、design 98）
@@ -11,8 +11,8 @@
 //! だけを使い、高さは固定せず同じ上下余白（`GROUND_ITEM_PAD_Y_PX`）で揃える。
 
 use creo_ui_gpui::{
-    CreoAppThemeExt, CreoIcon, CreoIconName, CreoIconSize, CreoPill, CreoPillSize, CreoPillVariant,
-    EditorMode, PresenceDot, PresenceState, logical_px, to_hsla, to_rgba, tokens,
+    CreoAppThemeExt, CreoIcon, CreoIconName, CreoIconSize, CreoPillVariant, EditorMode,
+    PresenceDot, PresenceState, logical_px, to_hsla, to_rgba, tokens,
 };
 use gpui::{
     AnyElement, AppContext, Context, InteractiveElement, IntoElement, ParentElement, Role,
@@ -262,6 +262,63 @@ pub(crate) fn usage_pill_variant(used_pct: f32) -> CreoPillVariant {
     }
 }
 
+fn ground_opacity(hovered: bool) -> f32 {
+    if hovered { 1.0 } else { 0.62 }
+}
+
+fn creo_badge(act: &crate::pane::ActivitySnapshot) -> (&'static str, CreoPillVariant) {
+    if !act.node_online {
+        return ("Daemon 未接続", CreoPillVariant::Neutral);
+    }
+    let state = act
+        .auth_targets
+        .get("creo")
+        .map(String::as_str)
+        .unwrap_or("");
+    super::settings_panel::auth_status_pill(act.auth_in_flight.as_deref(), "creo", state)
+}
+
+struct StatusHint(SharedString);
+
+impl gpui::Render for StatusHint {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.creo_theme();
+        div()
+            .p(logical_px(tokens::SPACING_S))
+            .rounded(logical_px(tokens::RADIUS_XS))
+            .bg(to_rgba(theme.surface_surface))
+            .border_1()
+            .border_color(to_rgba(theme.surface_border))
+            .text_size(logical_px(GROUND_TEXT_PX))
+            .text_color(to_rgba(theme.text_primary))
+            .child(self.0.clone())
+    }
+}
+
+fn status_icon(
+    id: &'static str,
+    label: String,
+    icon: CreoIconName,
+    color: gpui::Hsla,
+) -> impl IntoElement {
+    let label = SharedString::from(label);
+    div()
+        .id(id)
+        .role(Role::Image)
+        .aria_label(label.clone())
+        .flex()
+        .items_center()
+        .p(logical_px(3.))
+        .opacity(ground_opacity(false))
+        .hover(|s| s.opacity(ground_opacity(true)))
+        .child(
+            CreoIcon::new(icon)
+                .size(CreoIconSize::Custom(logical_px(16.)))
+                .color(color),
+        )
+        .tooltip(move |_, cx| cx.new(|_| StatusHint(label.clone())).into())
+}
+
 fn usage_badge(
     usage: &EngineUsage,
 ) -> (
@@ -393,59 +450,76 @@ pub(crate) fn render_status_strip(
     let act = &shell.ui.sidebar_state.activity;
     let inspector_state = current_inspector_ui_state(shell, cx);
 
-    let daemon_state = if act.node_online {
-        PresenceState::Online
-    } else {
-        PresenceState::Reconnecting
-    };
     let daemon_label = if act.node_online {
         match act.daemon_version.as_deref().filter(|v| !v.is_empty()) {
             Some(ver) => format!(
-                "Daemon v{ver} ({}/{})",
+                "World · Daemon v{ver} ({}/{})",
                 act.running_repo_count, act.repo_count
             ),
-            None => format!("Daemon ({}/{})", act.running_repo_count, act.repo_count),
+            None => format!(
+                "World · Daemon ({}/{})",
+                act.running_repo_count, act.repo_count
+            ),
         }
     } else {
-        "Daemon 接続待ち…".to_string()
+        "World · Daemon 接続待ち…".to_string()
     };
 
-    let connected_peers = act.hub_nodes.iter().filter(|n| n.connected).count();
-    let hub_label = if act.hub.is_empty() {
-        "Hub: —".to_string()
-    } else if connected_peers > 0 {
-        format!("Hub: {} ({connected_peers})", act.hub)
+    use super::world_panel::{HubTone, hub_tone_and_summary};
+    let (hub_tone, hub_summary) = hub_tone_and_summary(act);
+    let hub_color = match hub_tone {
+        HubTone::Connected => theme.semantic_success,
+        HubTone::Pending => theme.semantic_info,
+        HubTone::Down => theme.semantic_warning,
+        HubTone::Off => theme.text_tertiary,
+    };
+    let (creo_summary, creo_variant) = creo_badge(act);
+    let creo_color = match creo_variant {
+        CreoPillVariant::Success => theme.semantic_success,
+        CreoPillVariant::Info => theme.semantic_info,
+        CreoPillVariant::Warning => theme.semantic_warning,
+        _ => theme.text_tertiary,
+    };
+    let world_color = if act.node_online {
+        theme.semantic_success
     } else {
-        format!("Hub: {}", act.hub)
+        theme.semantic_info
     };
-    let hub_variant = match act.hub.as_str() {
-        "connected" | "online" => CreoPillVariant::Success,
-        "connecting" | "reconnecting" => CreoPillVariant::Info,
-        "" | "disabled" => CreoPillVariant::Neutral,
-        _ => CreoPillVariant::Warning,
-    };
-
     let mut left_group = div()
         .flex()
         .items_center()
         .gap(logical_px(tokens::SPACING_S))
+        .child(status_icon(
+            "daemon-status",
+            daemon_label,
+            super::lrail::section_icon(super::NavSection::World),
+            to_hsla(world_color),
+        ))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(logical_px(tokens::SPACING_XS))
-                .child(PresenceDot::new("daemon-status-dot", daemon_state).diameter(8.0))
+                .rounded(logical_px(tokens::RADIUS_S))
+                .border_1()
+                .border_color(to_rgba(theme.surface_border))
+                .child(status_icon(
+                    "creo-status",
+                    format!("Creo Memories · {creo_summary}"),
+                    CreoIconName::Sparkles,
+                    to_hsla(creo_color),
+                ))
                 .child(
                     div()
-                        .text_size(logical_px(GROUND_TEXT_PX))
-                        .text_color(to_rgba(theme.text_secondary))
-                        .child(SharedString::from(daemon_label)),
-                ),
-        )
-        .child(
-            CreoPill::new(SharedString::from(hub_label))
-                .variant(hub_variant)
-                .size(CreoPillSize::S),
+                        .w(logical_px(1.))
+                        .h(logical_px(12.))
+                        .bg(to_rgba(theme.surface_border)),
+                )
+                .child(status_icon(
+                    "hub-status",
+                    format!("Hub · {hub_summary}"),
+                    CreoIconName::PlugsConnected,
+                    to_hsla(hub_color),
+                )),
         );
 
     if let Some(usage) = shell.ui.sidebar_state.engine_usage.as_ref() {
@@ -476,7 +550,11 @@ pub(crate) fn render_status_strip(
                     .px(logical_px(3.))
                     .py(logical_px(GROUND_ITEM_PAD_Y_PX))
                     .rounded(logical_px(tokens::RADIUS_XS))
-                    .hover(|s| s.bg(to_rgba(theme.surface_bg_emphasis)))
+                    .opacity(ground_opacity(false))
+                    .hover(|s| {
+                        s.opacity(ground_opacity(true))
+                            .bg(to_rgba(theme.surface_bg_emphasis))
+                    })
                     .child(super::lanes_panel::render_brand_agent_icon(
                         icon,
                         14.,
@@ -873,7 +951,31 @@ mod tests {
     }
 
     #[test]
+    fn creo_and_hub_report_independently() {
+        use super::super::world_panel::HubTone;
+        let mut act = crate::pane::ActivitySnapshot::default();
+        act.auth_targets.insert("creo".into(), "valid".into());
+        assert_eq!(creo_badge(&act).1, CreoPillVariant::Neutral);
+        act.node_online = true;
+        act.hub = "disconnected".into();
+        assert_eq!(creo_badge(&act).1, CreoPillVariant::Success);
+        assert_eq!(
+            super::super::world_panel::hub_tone_and_summary(&act).0,
+            HubTone::Down
+        );
+        act.hub = "connected".into();
+        act.auth_targets.insert("creo".into(), "expired".into());
+        assert_eq!(creo_badge(&act).0, "再連携が必要");
+        assert_eq!(
+            super::super::world_panel::hub_tone_and_summary(&act).0,
+            HubTone::Connected
+        );
+    }
+
+    #[test]
     fn settings_center_bottom_edge_shows_icon_and_meter() {
+        assert!((0.5..0.8).contains(&ground_opacity(false)));
+        assert_eq!(ground_opacity(true), 1.0);
         let usage: crate::usage::EngineUsage = serde_json::from_value(serde_json::json!({
             "engine":"claude","windows":[{"id":"day","label":"day","used_pct":85.0}]
         }))
