@@ -13,7 +13,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// console を持たない子が console app を起動すると、孫ごとに新しい console 窓が開く。
 /// 窓なしの console を持たせて、daemon の子（engine / git / hook）をそこに収める。
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// `vantage-point` の `daemon/process.rs` の `LAUNCH_AGENT_LABEL` と同じ値を保つこと（vp-app はその crate に依存しない）。
 #[cfg(target_os = "macos")]

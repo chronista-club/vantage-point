@@ -64,6 +64,7 @@ clap = { workspace = true }
 # lane lib — Wing Lane 管理
 club-kdl = { workspace = true }
 glob = { workspace = true }
+zstd = "0.14"
 
 # lifecycle / Outcome / drive primitives (doc 24 §4.6、 worktree add retry が最初の consumer)
 nostos = { workspace = true }
@@ -93,6 +94,8 @@ unison = { workspace = true }
 # (= RFC 8252 推奨の client-side path、 nexus は介在しない)。
 # base64 は別 line で既に dep 済 (= 共通利用)。
 sha2 = "0.11"
+regex = "1"
+rusqlite = "0.41"
 rand = "0.10"
 url = "2"
 webbrowser = "1"

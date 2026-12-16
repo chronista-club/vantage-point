@@ -14,6 +14,8 @@ use super::codex_rpc_translate::CodexRpcTranslator;
 use super::event::ConversationEvent;
 use super::host::InFlight;
 
+#[path = "codex_children.rs"]
+mod children;
 #[path = "codex_queue.rs"]
 mod native_queue;
 #[path = "codex_permission_menu.rs"]
@@ -52,6 +54,7 @@ struct PendingPrompt {
 }
 
 struct RpcState {
+    children: children::Children,
     native_queue: super::event::CodexQueueView,
     queue_busy: bool,
     queue_dirty: bool,
@@ -84,6 +87,12 @@ struct RpcState {
 }
 
 impl RpcState {
+    fn clear_turn(&mut self) {
+        self.turn_active = false;
+        self.turn_id = None;
+        self.children = Default::default();
+    }
+
     fn interaction_snapshot(&self) -> ConversationEvent {
         self.async_questions.snapshot(self.interactions.snapshot())
     }
@@ -158,8 +167,7 @@ impl RpcInner {
         let message = format!("{message}\n送信内容は実行されていません。再送すると再試行します。");
         st.dead = true;
         st.startup_error = Some(message.clone());
-        st.turn_active = false;
-        st.turn_id = None;
+        st.clear_turn();
         st.queue.clear();
         st.pending.clear();
         st.hydration_target = None;
@@ -191,7 +199,18 @@ impl RpcInner {
         self.emit_locked(&mut st, event);
     }
 
-    fn emit_locked(&self, st: &mut RpcState, event: ConversationEvent) {
+    fn emit_locked(&self, st: &mut RpcState, mut event: ConversationEvent) {
+        if let ConversationEvent::CodexHistory {
+            thread_id,
+            events,
+            in_flight: true,
+            ..
+        } = &mut event
+            && st.turn_active
+            && st.thread_id.as_deref() == Some(thread_id.as_str())
+        {
+            st.children.append_live(events);
+        }
         {
             match &event {
                 ConversationEvent::MessageChunk { .. }
@@ -233,6 +252,7 @@ impl RpcInner {
             if let Some(questions) = self.question_session.resume(thread_id) {
                 st.async_questions = questions;
             }
+            st.children = Default::default();
             st.turn_id = thread["turns"]
                 .as_array()
                 .and_then(|turns| turns.iter().rev().find(|t| t["status"] == "inProgress"))
@@ -417,8 +437,7 @@ impl CodexAgentHost {
                     st.interactions.finish_response(&request_id);
                 } else {
                     st.dead = true;
-                    st.turn_active = false;
-                    st.turn_id = None;
+                    st.clear_turn();
                     st.queue.clear();
                     st.interactions.clear();
                     st.async_questions.clear();
@@ -488,6 +507,7 @@ impl CodexAgentHost {
             cwd: config.cwd,
             stdin: tokio::sync::Mutex::new(stdin),
             state: Mutex::new(RpcState {
+                children: Default::default(),
                 native_queue: Default::default(),
                 queue_busy: false,
                 queue_dirty: false,
@@ -748,8 +768,7 @@ impl CodexAgentHost {
         {
             let mut st = self.inner.state.lock().expect("rpc state lock");
             st.dead = true;
-            st.turn_active = false;
-            st.turn_id = None;
+            st.clear_turn();
             anyhow::bail!("codex app-server への送信に失敗（途絶）: {e}");
         }
         Ok(())
@@ -999,8 +1018,7 @@ async fn run_reader(
     let (stopping, stderr_tail) = {
         let mut st = inner.state.lock().expect("rpc state lock");
         st.dead = true;
-        st.turn_active = false;
-        st.turn_id = None;
+        st.clear_turn();
         st.interactions.clear();
         st.async_questions.disconnect();
         st.reply_waiters.clear();
@@ -1151,8 +1169,24 @@ fn process_notification(
             .unwrap_or_default();
         inner.emit_locked(&mut st, ConversationEvent::UserMessage { text });
     }
+    if matches!(method, "item/started" | "item/completed")
+        && st.turn_active
+        && st.thread_id.is_some()
+        && st.thread_id.as_deref() == params["threadId"].as_str()
+        && st.turn_id.is_some()
+        && st.turn_id.as_deref() == params["turnId"].as_str()
+    {
+        for event in st.children.observe(method, &params["item"]) {
+            inner.emit_locked(&mut st, event);
+        }
+    }
     match method {
         "turn/started" => {
+            if st.turn_id.as_deref() != params.pointer("/turn/id").and_then(|id| id.as_str()) {
+                for event in st.children.end_turn() {
+                    inner.emit_locked(&mut st, event);
+                }
+            }
             st.turn_active = true;
             st.turn_id = params
                 .pointer("/turn/id")
@@ -1161,10 +1195,12 @@ fn process_notification(
             st.queue_dirty |= !st.native_queue.thread_id.is_empty();
         }
         "turn/completed" => {
+            for event in st.children.end_turn() {
+                inner.emit_locked(&mut st, event);
+            }
             st.queue_dirty |= !st.native_queue.thread_id.is_empty();
             let session_id = {
-                st.turn_active = false;
-                st.turn_id = None;
+                st.clear_turn();
                 st.thread_id.clone().unwrap_or_default()
             };
             if let Some(err) = params.pointer("/turn/error").filter(|v| !v.is_null()) {
@@ -1480,8 +1516,7 @@ async fn handle_response(
             if let Some(err) = error {
                 {
                     let mut st = inner.state.lock().expect("rpc state lock");
-                    st.turn_active = false;
-                    st.turn_id = None;
+                    st.clear_turn();
                 }
                 inner.emit(ConversationEvent::Error {
                     message: format!("codex turn/start 失敗: {}", error_message(err)),
@@ -1498,8 +1533,7 @@ async fn handle_response(
             let mut st = inner.state.lock().expect("rpc state lock");
             if kind == ReqKind::AsyncReplyStart {
                 if error.is_some() {
-                    st.turn_active = false;
-                    st.turn_id = None;
+                    st.clear_turn();
                 } else if st.turn_active && st.turn_id.is_none() {
                     st.turn_id = msg
                         .pointer("/result/turn/id")
@@ -1717,7 +1751,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_queue_started_input_appears_once_in_history() {
+    async fn activity_projection_native_queue_started_input_appears_once_in_history() {
         let host = response_test_host();
         {
             let mut state = host.inner.state.lock().unwrap();
@@ -1731,6 +1765,10 @@ mod tests {
         }
         let mut rx = host.subscribe();
         let mut translator = CodexRpcTranslator::new();
+        let mut child = serde_json::json!({"threadId":"thread","turnId":"turn","item":{"id":"s","type":"subAgentActivity","kind":"started","agentThreadId":"a","agentPath":"/root/reviewer"}});
+        process_notification(&host.inner, &mut translator, "item/completed", &child);
+        let wait = serde_json::json!({"threadId":"thread","turnId":"turn","item":{"id":"w","type":"collabAgentToolCall","tool":"wait"}});
+        process_notification(&host.inner, &mut translator, "item/started", &wait);
         let params = serde_json::json!({"threadId":"thread","turnId":"turn","item":{"id":"native-user","type":"userMessage","clientId":"queued-client","content":[{"type":"text","text":"QUEUED INPUT"}]}});
         process_notification(&host.inner, &mut translator, "item/started", &params);
         process_notification(&host.inner, &mut translator, "item/completed", &params);
@@ -1749,6 +1787,17 @@ mod tests {
         });
         let (history, ids) = snapshot.expect("native で開始された入力を表示へ配送する");
         assert_eq!(history.iter().filter(|event| matches!(event,ConversationEvent::UserMessage{text} if text=="QUEUED INPUT")).count(),1);
+        assert!(history.iter().any(|e| matches!(e,ConversationEvent::SubagentTask{parent_tool_use_id,subagent_type:None,..} if parent_tool_use_id=="codex:child:a:s")));
+        assert!(
+            history
+                .iter()
+                .any(|e| matches!(e,ConversationEvent::ToolCall{id,..} if id=="codex:wait:w"))
+        );
+        // それぞれが確定済みの別 item。子の識別子は agentThreadId。
+        child["item"]["id"] = serde_json::json!("end");
+        child["item"]["kind"] = serde_json::json!("completed");
+        process_notification(&host.inner, &mut translator, "item/completed", &child);
+        assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|e| matches!(e,ConversationEvent::ToolCallUpdate{tool_use_id,..} if tool_use_id=="codex:child:a:s")));
         assert_eq!(ids, &["queued-client"]);
     }
 
@@ -3412,6 +3461,51 @@ for line in sys.stdin:
         }
     }
 
+    #[test]
+    fn activity_projection_codex_children_are_scoped_and_redacted() {
+        let host = response_test_host();
+        host.inner.state.lock().unwrap().thread_id = Some("parent".into());
+        let mut rx = host.subscribe();
+        let mut translator = CodexRpcTranslator::new();
+        process_notification(
+            &host.inner,
+            &mut translator,
+            "turn/started",
+            &serde_json::json!({"threadId":"parent","turn":{"id":"t"}}),
+        );
+        for (thread, turn, kind, child) in [
+            ("other", "t", "started", "wrong"),
+            ("parent", "previous", "started", "old"),
+            ("parent", "t", "started", "child"),
+            ("parent", "t", "completed", "child"),
+        ] {
+            let params = serde_json::json!({"threadId":thread,"turnId":turn,"item":{"type":"subAgentActivity","id":kind,"kind":kind,"agentThreadId":child,"agentPath":"/root/reviewer","prompt":"SECRET"}});
+            process_notification(&host.inner, &mut translator, "item/completed", &params);
+        }
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(!format!("{events:?}").contains("SECRET"));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, ConversationEvent::ToolCall { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter_map(
+                    |e| if let ConversationEvent::SubagentTask { status, .. } = e {
+                        Some(status.as_str())
+                    } else {
+                        None
+                    }
+                )
+                .collect::<Vec<_>>(),
+            ["running", "completed"]
+        );
+    }
+
     fn response_test_host() -> CodexAgentHost {
         response_test_host_with_questions(CodexQuestionSession::default(), None)
     }
@@ -3430,6 +3524,7 @@ for line in sys.stdin:
                 cwd: "/workspace".into(),
                 stdin: tokio::sync::Mutex::new(None),
                 state: Mutex::new(RpcState {
+                    children: Default::default(),
                     native_queue: Default::default(),
                     queue_busy: false,
                     queue_dirty: false,

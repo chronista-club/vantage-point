@@ -17,6 +17,8 @@ pub enum ChainAction {
     Clear,
     Begin,
     Step,
+    Reborn,
+    Resume,
     Finish,
     Fail,
 }
@@ -46,13 +48,19 @@ pub struct ChainParams {
     /// begin: slot（省略時は id）
     #[serde(default)]
     pub slot: Option<String>,
-    /// begin / step: lease（秒、既定 1800）
+    /// begin / step / reborn: lease（秒、既定 1800）
     #[serde(default)]
     pub ttl_secs: Option<u64>,
+    /// begin: 各 phase が 1 回の突入で回ってよい周（1〜32、既定 1）
+    #[serde(default)]
+    pub max_rounds: Option<u32>,
+    /// resume: 延ばす周の数（1〜32。省略時はその phase の max_rounds）
+    #[serde(default)]
+    pub rounds: Option<u32>,
     /// step: 進め先（index か phase id。省略時は次）
     #[serde(default)]
     pub phase: Option<String>,
-    /// step / finish: ログに足す 1 行
+    /// step / reborn / resume / finish: ログに足す 1 行
     #[serde(default)]
     pub message: Option<String>,
     /// fail: 失敗の理由
@@ -115,12 +123,23 @@ pub(crate) fn chain_op(p: ChainParams, self_addr: Option<String>) -> Result<Chai
             phases: p.phases.clone().unwrap_or_default(),
             slot: p.slot.clone(),
             ttl_secs: p.ttl_secs,
+            max_rounds: p.max_rounds,
         }),
         ChainAction::Step => ChainOp::Step {
             run_id: need(p.run_id.clone(), "run_id")?,
             phase: p.phase.clone(),
             message: p.message.clone(),
             ttl_secs: p.ttl_secs,
+        },
+        ChainAction::Reborn => ChainOp::Reborn {
+            run_id: need(p.run_id.clone(), "run_id")?,
+            message: p.message.clone(),
+            ttl_secs: p.ttl_secs,
+        },
+        ChainAction::Resume => ChainOp::Resume {
+            run_id: need(p.run_id.clone(), "run_id")?,
+            rounds: p.rounds,
+            message: p.message.clone(),
         },
         ChainAction::Finish => ChainOp::Finish {
             run_id: need(p.run_id.clone(), "run_id")?,
@@ -137,7 +156,7 @@ pub(crate) fn chain_op(p: ChainParams, self_addr: Option<String>) -> Result<Chai
 #[tool_router(router = chain_router, vis = "pub(crate)")]
 impl VantageMcp {
     #[tool(
-        description = "Chains (R-Peek Chains / `vp chain`): explicit Luau-defined chains and a persistent FSM. action: list | check (id or .luau path; validates in the sandbox without running) | run (id; queued on an isolated worker, returns at once) | status (optional run_id) | logs (run_id, lines) | cancel (run_id) | clear (run_id or settled=true) | begin (id, phases[], optional label/slot/ttl_secs: start an agent-driven run at phase 0 with a lease) | step (run_id, optional phase index-or-id, message, ttl_secs: advance and extend the lease; leaving the last phase succeeds) | finish (run_id, message) | fail (run_id, error, exit_code). notify=true (or notify_to) sends a wire command to your lane when the run settles, so you do not need to poll. Only explicit definitions are listed (.vp.kdl `chain` and .vp/chains|tasks/*.luau); mise tasks are not imported."
+        description = "Chains (R-Peek Chains / `vp chain`): explicit Luau-defined chains and a persistent FSM. action: list | check (id or .luau path; validates in the sandbox without running) | run (id; queued on an isolated worker, returns at once) | status (optional run_id) | logs (run_id, lines) | cancel (run_id) | clear (run_id or settled=true) | begin (id, phases[], optional label/slot/ttl_secs/max_rounds: start an agent-driven run at phase 0 with a lease) | step (run_id, optional phase index-or-id, message, ttl_secs: advance and extend the lease; leaving the last phase succeeds) | reborn (run_id, message: go round the current phase once more; at the round ceiling the run pauses as `reborn`) | resume (run_id, optional rounds, message: extend the ceiling of a paused run and continue; worker runs are re-queued) | finish (run_id, message) | fail (run_id, error, exit_code). Phases are loops: a phase may declare max_rounds / reborn_exit / on_done / on_failed and a chain may declare links (chains to start after it succeeds). notify=true (or notify_to) sends a wire command to your lane when the run stops (settles or pauses), so you do not need to poll. Only explicit definitions are listed (.vp.kdl `chain` and .vp/chains|tasks/*.luau); mise tasks are not imported."
     )]
     async fn chain(
         &self,
@@ -208,6 +227,19 @@ mod tests {
             .is_err()
         );
         assert!(chain_op(params(serde_json::json!({"action": "step"})), None).is_err());
+        assert!(chain_op(params(serde_json::json!({"action": "reborn"})), None).is_err());
+        let op = chain_op(
+            params(serde_json::json!({"action": "resume", "run_id": "r", "rounds": 3})),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            op,
+            ChainOp::Resume {
+                rounds: Some(3),
+                ..
+            }
+        ));
         assert!(
             serde_json::from_value::<ChainParams>(serde_json::json!({"action": "explode"}))
                 .is_err()

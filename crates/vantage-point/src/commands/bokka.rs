@@ -92,8 +92,32 @@ pub enum BokkaCommands {
 }
 
 pub async fn run(cmd: BokkaCommands) -> Result<()> {
-    let bokka = Bokka::from_env()?;
-    run_with(&bokka, cmd).await
+    let operation = match &cmd {
+        BokkaCommands::Init { .. } => "init",
+        BokkaCommands::Check { .. } => "check",
+        BokkaCommands::Pin { .. } => "pin",
+        BokkaCommands::Unpin { .. } => "unpin",
+        BokkaCommands::Sync { .. } => "sync",
+        BokkaCommands::Pull { .. } => "pull",
+        BokkaCommands::Ls { .. } => "ls",
+        BokkaCommands::Rm { .. } => "rm",
+    };
+    if let Err(e) = crate::observation::record_bokka(operation, "started") {
+        tracing::warn!("bokka observation の記録に失敗: {e}");
+    }
+    let result = match Bokka::from_env() {
+        Ok(bokka) => run_with(&bokka, cmd).await,
+        Err(error) => Err(error.into()),
+    };
+    let outcome = if result.is_ok() {
+        "succeeded"
+    } else {
+        "failed"
+    };
+    if let Err(e) = crate::observation::record_bokka(operation, outcome) {
+        tracing::warn!("bokka observation の記録に失敗: {e}");
+    }
+    result
 }
 
 pub async fn run_with(bokka: &Bokka, cmd: BokkaCommands) -> Result<()> {

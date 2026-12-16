@@ -18,6 +18,8 @@
 //!   落ち着いたエメラルド（semantic success）の Ground へ Settle する
 //! - 稼働中のノードは Figure で光り、その先のリンクと下のヘアラインバーをシングルスイープが走る
 //! - 未到達は静かなガイド線、失敗は `✕` のノードで鎖が止まる
+//! - 周の上限で一時停止した輪（Reborn）は warning 色の二重の輪で止まり、Queue に Resume / Cancel を出す。
+//!   周を回る輪は進み具合の pill に `R2/3` を添える（[`vp_chains::run::round_badge`]）
 //! - ヘアラインバーの fill は phase が進んでも飛ばず、Settle の減速で追従する
 
 use std::collections::{HashMap, HashSet};
@@ -131,6 +133,8 @@ pub enum ChainNode {
     Failed,
     /// Cancelled で止まった先。
     Stopped,
+    /// 周の上限で一時停止した輪（再開待ち）。
+    Reborn,
 }
 
 // ── calculations ─────────────────────────────────────────────────────────────────────────────
@@ -142,9 +146,14 @@ pub fn phase_nodes(run: &ChainRun) -> Vec<ChainNode> {
     (0..n)
         .map(|i| match &run.state {
             ChainRunState::Queued => ChainNode::Pending,
-            ChainRunState::Running { phase_index } => match i.cmp(phase_index) {
+            ChainRunState::Running { phase_index, .. } => match i.cmp(phase_index) {
                 std::cmp::Ordering::Less => ChainNode::Done,
                 std::cmp::Ordering::Equal => ChainNode::Active,
+                std::cmp::Ordering::Greater => ChainNode::Pending,
+            },
+            ChainRunState::Reborn { phase_index, .. } => match i.cmp(phase_index) {
+                std::cmp::Ordering::Less => ChainNode::Done,
+                std::cmp::Ordering::Equal => ChainNode::Reborn,
                 std::cmp::Ordering::Greater => ChainNode::Pending,
             },
             ChainRunState::Succeeded => ChainNode::Done,
@@ -174,9 +183,12 @@ pub fn done_fraction(run: &ChainRun) -> f32 {
 #[must_use]
 pub fn settling_node(run: &ChainRun) -> Option<(usize, u64)> {
     match run.state {
-        ChainRunState::Running { phase_index } if phase_index > 0 => {
-            run.phase_started_at_ms.map(|t| (phase_index - 1, t))
-        }
+        // 2 周目以降は同じ輪に居続けるので、手前の輪が今終わったわけではない
+        ChainRunState::Running {
+            phase_index,
+            round: 1,
+            ..
+        } if phase_index > 0 => run.phase_started_at_ms.map(|t| (phase_index - 1, t)),
         ChainRunState::Succeeded => run
             .finished_at_ms
             .map(|t| (run.phases.len().saturating_sub(1), t)),
@@ -198,15 +210,16 @@ pub fn settle_progress(now_ms: u64, since_ms: u64) -> f32 {
     gravity_progress(elapsed / window, SETTLE_GRAVITY)
 }
 
-/// Execution Queue に出す run（active repo のもの。走っている / 待っている run を先に、残りを新しい順で）。
+/// Execution Queue に出す run（active repo のもの。走っている / 待っている / 再開待ちの run を先に、残りを新しい順で）。
 #[must_use]
 pub fn queue_runs<'a>(runs: &'a [ChainRun], repo: Option<&Path>) -> Vec<&'a ChainRun> {
     let mine: Vec<&ChainRun> = runs
         .iter()
         .filter(|r| repo.is_none_or(|p| r.belongs_to(p)))
         .collect();
-    let (active, done): (Vec<&ChainRun>, Vec<&ChainRun>) =
-        mine.into_iter().partition(|r| r.state.is_active());
+    let (active, done): (Vec<&ChainRun>, Vec<&ChainRun>) = mine
+        .into_iter()
+        .partition(|r| r.state.is_active() || r.state.is_paused());
     active
         .into_iter()
         .chain(done)
@@ -214,11 +227,13 @@ pub fn queue_runs<'a>(runs: &'a [ChainRun], repo: Option<&Path>) -> Vec<&'a Chai
         .collect()
 }
 
-/// R-Rail のバッジ（active repo の Running + Queued の数）。
+/// R-Rail のバッジ（active repo の Running + Queued + 再開待ち（Reborn）の数）。
 #[must_use]
 pub fn active_count(runs: &[ChainRun], repo: Option<&Path>) -> usize {
     runs.iter()
-        .filter(|r| r.state.is_active() && repo.is_none_or(|p| r.belongs_to(p)))
+        .filter(|r| {
+            (r.state.is_active() || r.state.is_paused()) && repo.is_none_or(|p| r.belongs_to(p))
+        })
         .count()
 }
 
@@ -251,6 +266,7 @@ pub const fn state_pill_variant(state: &ChainRunState) -> CreoPillVariant {
     match state {
         ChainRunState::Queued => CreoPillVariant::Neutral,
         ChainRunState::Running { .. } => CreoPillVariant::Info,
+        ChainRunState::Reborn { .. } => CreoPillVariant::Warning,
         ChainRunState::Succeeded => CreoPillVariant::Success,
         ChainRunState::Failed { .. } => CreoPillVariant::Error,
         ChainRunState::Cancelled => CreoPillVariant::Warning,
@@ -261,7 +277,7 @@ pub const fn state_pill_variant(state: &ChainRunState) -> CreoPillVariant {
 pub const fn state_presence(state: &ChainRunState) -> PresenceState {
     match state {
         ChainRunState::Running { .. } | ChainRunState::Succeeded => PresenceState::Online,
-        ChainRunState::Queued => PresenceState::Reconnecting,
+        ChainRunState::Queued | ChainRunState::Reborn { .. } => PresenceState::Reconnecting,
         ChainRunState::Failed { .. } => PresenceState::Grace,
         ChainRunState::Cancelled => PresenceState::Offline,
     }
@@ -287,6 +303,17 @@ fn alpha(mut c: Rgba, a: f32) -> Rgba {
     c
 }
 
+/// Cancel を出すか（calculation）。走っている detached の run（`app:swap:detached` など）は止めない
+/// （[`vp_chains::cancel_run`] も断る）。待っている・再開待ちの run は止められる。
+#[must_use]
+pub fn can_cancel(run: &ChainRun) -> bool {
+    match run.state {
+        ChainRunState::Running { .. } => !run.detached,
+        ChainRunState::Queued | ChainRunState::Reborn { .. } => true,
+        _ => false,
+    }
+}
+
 // ── 鎖トラックの描画 ─────────────────────────────────────────────────────────────────────────
 
 /// 鎖トラックの色（テーマから）。
@@ -296,6 +323,8 @@ pub struct TrackPalette {
     pub settled: Rgba,
     pub ground: Rgba,
     pub error: Rgba,
+    /// 一時停止（Reborn）の輪。
+    pub warning: Rgba,
     pub surface: Rgba,
 }
 
@@ -307,6 +336,7 @@ impl TrackPalette {
             settled: to_rgba(theme.semantic_success),
             ground: to_rgba(theme.text_tertiary),
             error: to_rgba(theme.semantic_error),
+            warning: to_rgba(theme.semantic_warning),
             surface: to_rgba(theme.surface_surface),
         }
     }
@@ -422,7 +452,7 @@ pub(crate) fn paint_track(window: &mut Window, bounds: Bounds<Pixels>, input: &T
                     );
                 }
             }
-            ChainNode::Pending | ChainNode::Failed | ChainNode::Stopped => {
+            ChainNode::Pending | ChainNode::Failed | ChainNode::Stopped | ChainNode::Reborn => {
                 paint_guide_line(window, origin, &poly, input.palette.ground, link_w, 0.28);
             }
         }
@@ -449,6 +479,20 @@ pub(crate) fn paint_track(window: &mut Window, bounds: Bounds<Pixels>, input: &T
             ChainNode::Pending | ChainNode::Stopped => {
                 paint_dot(window, origin, x, y, r, alpha(input.palette.ground, 0.55));
                 paint_dot(window, origin, x, y, r - 1.3, input.palette.surface);
+            }
+            ChainNode::Reborn => {
+                // 螺旋が止まって次の周を待つ輪: warning の淡い外輪 + 輪 + 芯（動かさない）
+                paint_dot(
+                    window,
+                    origin,
+                    x,
+                    y,
+                    r + 2.0,
+                    alpha(input.palette.warning, 0.2),
+                );
+                paint_dot(window, origin, x, y, r, input.palette.warning);
+                paint_dot(window, origin, x, y, r - 1.4, input.palette.surface);
+                paint_dot(window, origin, x, y, r * 0.35, input.palette.warning);
             }
             ChainNode::Failed => {
                 let k = r * 0.8;
@@ -699,7 +743,18 @@ fn render_run_card(
                 .text_color(to_rgba(theme.text_tertiary))
                 .child(SharedString::from(format_elapsed(run.elapsed_ms(now)))),
         );
-    if run.state.is_active() && run.launchd_label.is_none() {
+    if run.state.is_paused() {
+        let rid = id.clone();
+        head = head.child(
+            CreoButton::new(SharedString::from(format!("chain-resume-{id}")), "Resume")
+                .variant(CreoButtonVariant::Primary)
+                .size(CreoButtonSize::S)
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    shell.resume_chain_run(rid.clone(), cx);
+                })),
+        );
+    }
+    if can_cancel(run) {
         let rid = id.clone();
         head = head.child(
             CreoButton::new(SharedString::from(format!("chain-cancel-{id}")), "Cancel")
@@ -710,7 +765,7 @@ fn render_run_card(
                 })),
         );
     }
-    if !run.state.is_active() {
+    if run.state.is_settled() {
         let rid = id.clone();
         head = head.child(
             CreoButton::new(SharedString::from(format!("chain-clear-{id}")), "Clear")
@@ -764,6 +819,7 @@ fn render_run_card(
             ChainNode::Active => theme.text_primary,
             ChainNode::Done => theme.text_secondary,
             ChainNode::Failed => theme.semantic_error,
+            ChainNode::Reborn => theme.semantic_warning,
             _ => theme.text_tertiary,
         };
         let align_end = run.phases.len() > 1 && i + 1 == run.phases.len();
@@ -796,6 +852,7 @@ fn render_run_card(
     let bar_color = match run.state {
         ChainRunState::Failed { .. } => palette.error,
         ChainRunState::Running { .. } => palette.figure,
+        ChainRunState::Reborn { .. } => palette.warning,
         _ => palette.settled,
     };
     let bar = canvas(
@@ -841,6 +898,23 @@ fn render_run_card(
                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                 .text_color(to_rgba(theme.semantic_error))
                 .child(SharedString::from(format!("✕ {error}"))),
+        );
+    }
+    if let ChainRunState::Reborn {
+        round,
+        ceiling,
+        note,
+        ..
+    } = &run.state
+    {
+        let why = note.as_deref().unwrap_or("round ceiling reached");
+        card = card.child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.semantic_warning))
+                .child(SharedString::from(format!(
+                    "↻ round {round}/{ceiling} で一時停止 — {why}（Resume で続ける）"
+                ))),
         );
     }
 
@@ -1261,6 +1335,24 @@ impl VpShell {
         );
     }
 
+    /// ↻ Resume — 周の上限で一時停止した run を、その輪の max_rounds ぶん延ばして続きから起こす。
+    pub(crate) fn resume_chain_run(&mut self, run_id: String, cx: &mut Context<Self>) {
+        self.run_chain_op(
+            move |store| {
+                vp_chains::resume_run(
+                    store,
+                    &run_id,
+                    None,
+                    Some("R-Peek から再開"),
+                    &vp_chains::SystemLauncher::detect(),
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            },
+            cx,
+        );
+    }
+
     pub(crate) fn clear_chain_run(&mut self, run_id: String, cx: &mut Context<Self>) {
         if self.rrail_ui.chains.expanded_log.as_deref() == Some(run_id.as_str()) {
             self.rrail_ui.chains.expanded_log = None;
@@ -1311,13 +1403,9 @@ mod tests {
             slot: "s".into(),
             detached: false,
             phases: (0..phases)
-                .map(|i| ChainPhaseSpec {
-                    id: format!("p{i}"),
-                    label: format!("P{i}"),
-                    cmd: vec!["true".into()],
-                    env: Default::default(),
-                })
+                .map(|i| ChainPhaseSpec::new(format!("p{i}"), format!("P{i}"), vec!["true".into()]))
                 .collect(),
+            links: vec![],
         };
         let mut r = vp_chains::run::new_run(
             format!("r{phases}"),
@@ -1337,7 +1425,7 @@ mod tests {
             vec![Pending; 3]
         );
         assert_eq!(
-            phase_nodes(&run(ChainRunState::Running { phase_index: 1 }, 4)),
+            phase_nodes(&run(ChainRunState::running(1), 4)),
             vec![Done, Active, Pending, Pending]
         );
         assert_eq!(
@@ -1348,6 +1436,7 @@ mod tests {
             phase_nodes(&run(
                 ChainRunState::Failed {
                     phase_index: Some(1),
+                    round: None,
                     exit_code: Some(1),
                     error: "x".into()
                 },
@@ -1359,15 +1448,64 @@ mod tests {
             phase_nodes(&run(ChainRunState::Cancelled, 2)),
             vec![Stopped, Stopped]
         );
-        assert!(
-            (done_fraction(&run(ChainRunState::Running { phase_index: 1 }, 4)) - 0.25).abs() < 1e-6
+        assert_eq!(
+            phase_nodes(&run(
+                ChainRunState::Reborn {
+                    phase_index: 1,
+                    round: 3,
+                    ceiling: 3,
+                    note: None
+                },
+                3
+            )),
+            vec![Done, Reborn, Pending]
         );
+        assert!((done_fraction(&run(ChainRunState::running(1), 4)) - 0.25).abs() < 1e-6);
         assert!((done_fraction(&run(ChainRunState::Succeeded, 4)) - 1.0).abs() < 1e-6);
     }
 
     #[test]
+    fn paused_runs_stay_in_the_queue_badge_and_offer_resume_and_cancel() {
+        let paused = run(
+            ChainRunState::Reborn {
+                phase_index: 0,
+                round: 2,
+                ceiling: 2,
+                note: None,
+            },
+            2,
+        );
+        let mut done = run(ChainRunState::Succeeded, 1);
+        done.created_at_ms = 9_000;
+        let runs = vec![done, paused];
+        let q = queue_runs(&runs, None);
+        assert!(q[0].state.is_paused(), "再開待ちは終わった run より先");
+        assert_eq!(active_count(&runs, None), 1);
+        assert!(can_cancel(&runs[1]));
+        assert!(!can_cancel(&runs[0]));
+        let mut swap = run(ChainRunState::running(0), 2);
+        swap.detached = true;
+        assert!(!can_cancel(&swap), "走っている detached は止めない");
+        swap.state = ChainRunState::Queued;
+        assert!(can_cancel(&swap));
+        assert_eq!(state_pill_variant(&runs[1].state), CreoPillVariant::Warning);
+        // 2 周目は同じ輪に居続けるので、手前の輪の Settle を起こさない
+        let mut second = run(
+            ChainRunState::Running {
+                phase_index: 1,
+                round: 2,
+                ceiling: 3,
+            },
+            2,
+        );
+        second.phase_started_at_ms = Some(5_000);
+        assert_eq!(settling_node(&second), None);
+        assert_eq!(second.progress_label(), "2/2 P1 R2/3");
+    }
+
+    #[test]
     fn settle_starts_from_figure_and_lands_on_ground() {
-        let mut r = run(ChainRunState::Running { phase_index: 2 }, 4);
+        let mut r = run(ChainRunState::running(2), 4);
         r.phase_started_at_ms = Some(10_000);
         assert_eq!(settling_node(&r), Some((1, 10_000)));
         assert_eq!(settle_progress(10_000, 10_000), 0.0);
@@ -1378,10 +1516,7 @@ mod tests {
         );
         assert_eq!(settle_progress(10_420, 10_000), 1.0);
         assert_eq!(settle_progress(99_999, 10_000), 1.0);
-        assert_eq!(
-            settling_node(&run(ChainRunState::Running { phase_index: 0 }, 2)),
-            None
-        );
+        assert_eq!(settling_node(&run(ChainRunState::running(0), 2)), None);
     }
 
     #[test]
@@ -1412,7 +1547,7 @@ mod tests {
     fn queue_puts_active_first_and_filters_by_repo() {
         let mut done = run(ChainRunState::Succeeded, 1);
         done.run_id = "done".into();
-        let mut active = run(ChainRunState::Running { phase_index: 0 }, 1);
+        let mut active = run(ChainRunState::running(0), 1);
         active.run_id = "active".into();
         let mut other = run(ChainRunState::Queued, 1);
         other.run_id = "other".into();
@@ -1476,6 +1611,7 @@ mod tests {
             settled: Rgba::default(),
             ground: Rgba::default(),
             error: Rgba::default(),
+            warning: Rgba::default(),
             surface: Rgba::default(),
         };
         let mk = |nodes: Vec<ChainNode>, settling, reduced| TrackInput {
@@ -1508,6 +1644,10 @@ mod tests {
                 false
             )
             .animates()
+        );
+        assert!(
+            !mk(vec![ChainNode::Done, ChainNode::Reborn], None, false).animates(),
+            "一時停止の輪はフレームを要求しない"
         );
         assert!(
             !mk(vec![ChainNode::Pending; 3], None, false).animates(),

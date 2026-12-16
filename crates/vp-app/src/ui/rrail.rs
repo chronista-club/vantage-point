@@ -2650,7 +2650,7 @@ impl VpShell {
     }
 
     /// リサイズハンドルのダブルクリック。現タブに専用幅があれば解除してベース幅へ戻す。
-    /// 無ければ従来通りベース幅を既定（380px）に戻す。
+    /// 無ければ従来通りベース幅を既定値に戻す。
     pub(crate) fn reset_rrail_drawer_width(&mut self, cx: &mut Context<Self>) {
         self.rrail_ui.drawer_resize_drag = None;
         let tab = self.rrail_ui.active_tab;
@@ -3149,7 +3149,7 @@ mod tests {
 
     #[test]
     fn rrail_drawer_drag_resize_clamps_snaps_to_step_4_and_handles_non_finite() {
-        assert_eq!(RRAIL_DRAWER_WIDTH_PX, 380.0);
+        assert_eq!(RRAIL_DRAWER_WIDTH_PX, 412.0);
         assert_eq!(RRAIL_DRAWER_WIDTH_MIN, 320.0);
         assert_eq!(RRAIL_DRAWER_WIDTH_MAX, 560.0);
         // Dragging left widens right-anchored drawer; dragging right narrows it (step = 4px).
@@ -3164,10 +3164,10 @@ mod tests {
         assert_eq!(compute_dragged_rrail_width(380.0, 500.0, 100.0), 560.0);
         assert_eq!(compute_dragged_rrail_width(380.0, 500.0, 900.0), 320.0);
         // Non-finite falls back to default.
-        assert_eq!(compute_dragged_rrail_width(f32::NAN, 500.0, 450.0), 380.0);
+        assert_eq!(compute_dragged_rrail_width(f32::NAN, 500.0, 450.0), 412.0);
         assert_eq!(
             compute_dragged_rrail_width(380.0, 500.0, f32::INFINITY),
-            380.0
+            412.0
         );
     }
 

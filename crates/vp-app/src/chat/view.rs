@@ -4783,8 +4783,11 @@ fn render_composer(
         }))
         .child(
             div()
-                .m(logical_px(
-                    -super::composer_input::COMPOSER_TEXTAREA_BLEED_PX,
+                .mx(logical_px(
+                    -super::composer_input::COMPOSER_TEXTAREA_BLEED_X_PX,
+                ))
+                .my(logical_px(
+                    -super::composer_input::COMPOSER_TEXTAREA_BLEED_Y_PX,
                 ))
                 .child(chat_input.clone()),
         );

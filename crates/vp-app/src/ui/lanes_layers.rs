@@ -542,10 +542,10 @@ pub fn pin_slot_state_word(
 ) -> &'static str {
     if offline {
         "off"
-    } else if needs_you {
+    } else if needs_you || status_text == "you" {
         "you"
     } else if working {
-        "working"
+        super::activity::Activity::reported(status_text).map_or("working", |a| a.label())
     } else if status_text == "ready" {
         "ready"
     } else {
@@ -890,8 +890,14 @@ mod tests {
 
     #[test]
     fn pin_slot_state_word_prioritizes_off_you_working_ready_idle() {
+        assert_eq!(pin_slot_state_word(false, false, true, "you"), "you");
         assert_eq!(pin_slot_state_word(true, true, true, "ready"), "off");
         assert_eq!(pin_slot_state_word(false, true, true, "ready"), "you");
+        assert_eq!(
+            pin_slot_state_word(false, false, true, "testing"),
+            "testing"
+        );
+        assert_eq!(pin_slot_state_word(false, true, true, "reviewing"), "you");
         assert_eq!(pin_slot_state_word(false, false, true, "ready"), "working");
         assert_eq!(pin_slot_state_word(false, false, false, "ready"), "ready");
         assert_eq!(pin_slot_state_word(false, false, false, "idle"), "idle");

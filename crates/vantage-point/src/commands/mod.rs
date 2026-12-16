@@ -11,6 +11,7 @@ pub mod lane_ctl;
 #[cfg(feature = "midi")]
 pub mod midi;
 pub mod now;
+pub mod observation;
 pub mod pane;
 pub mod process_client;
 pub mod repos;

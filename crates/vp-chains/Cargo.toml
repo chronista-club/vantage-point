@@ -9,7 +9,11 @@ repository.workspace = true
 description = "Chains — 明示定義の Luau chain（sandbox 評価）と、隔離 worker で進む永続 FSM。vantage-point（vp chain）と vp-app（R-Peek Chains）が共有する"
 
 [dependencies]
+# run の状態ファイル（runs/<run_id>.kdl）の読み書き
+club-kdl = { workspace = true }
 mlua = { workspace = true }
+# 螺旋（Outcome::Reborn）と鎖の連結（Voyage::OneWay）の型。ルーティング核 topology が使う
+nostos = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

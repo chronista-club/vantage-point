@@ -121,6 +121,12 @@ const DAEMON_CHANNELS: &[&str] = &[
 const DAEMON_SERVER_RS: &str = include_str!("../src/daemon/server.rs");
 
 #[test]
+fn observation_has_no_daemon_channel() {
+    assert!(registry().channel("observation").is_none());
+    assert!(!DAEMON_SERVER_RS.contains("register_channel(\"observation\""));
+}
+
+#[test]
 fn daemon_channels_const_matches_source() {
     let found: std::collections::BTreeSet<&str> = DAEMON_SERVER_RS
         .split(r#"register_channel(""#)

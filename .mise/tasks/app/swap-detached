@@ -1,9 +1,11 @@
-#!/usr/bin/env ruby
-# frozen_string_literal: true
+#!/usr/bin/env bash
 #MISE alias="app:swap:detached"
-#MISE description="launchd に swap を預けて即 return（全 lane への30秒予告・完了通知付き）"
-require File.join(ENV.fetch('MISE_PROJECT_ROOT'), 'scripts/mise/swap_detached.rb')
-abort 'app:swap:detached は macOS 専用です' unless RUBY_PLATFORM.include?('darwin')
-abort '引数は受け付けません' unless ARGV.empty?
-job = SwapDetached.submit(root: ENV.fetch('MISE_PROJECT_ROOT'))
-puts "swap 受付済み: #{job.fetch('label')} / log=#{job.fetch('log')}"
+#MISE description="Chains の app:swap:detached を起こして即 return（launchd の job で 4 段を進める。VP_REPO があれば完了を wire で通知）"
+# 本体は scripts/chains/app-swap.luau（design 83 / 98）。使う vp は VP_BIN で差し替えられる（既定は PATH の vp）。
+set -euo pipefail
+[ "$(uname -s)" = Darwin ] || { echo "app:swap:detached は macOS 専用です" >&2; exit 1; }
+[ $# -eq 0 ] || { echo "引数は受け付けません（VP_SWAP_RESTART_DAEMON=1 は環境変数で渡す）" >&2; exit 2; }
+if [ -n "${VP_REPO:-}" ]; then
+  exec "${VP_BIN:-vp}" chain run app:swap:detached --notify
+fi
+exec "${VP_BIN:-vp}" chain run app:swap:detached

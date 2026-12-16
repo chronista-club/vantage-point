@@ -40,7 +40,7 @@ pub const FIELD_APP_VERSION: &str = "app.version";
 
 pub const DEFAULT_LRAIL_WIDTH_PX: f32 = 48.0;
 pub const DEFAULT_SIDEBAR_WIDTH_PX: f32 = 304.0;
-pub const DEFAULT_RRAIL_DRAWER_WIDTH_PX: f32 = 380.0;
+pub const DEFAULT_RRAIL_DRAWER_WIDTH_PX: f32 = 412.0;
 pub const DEFAULT_STATUS_HEIGHT_PX: f32 = 38.0;
 pub const DEFAULT_LRAIL_ICON_SIZE_PX: f32 = 20.0;
 pub const DEFAULT_SIDEBAR_GAP_PX: f32 = 6.0;
@@ -996,7 +996,7 @@ mod tests {
             .iter()
             .find(|f| f.id == FIELD_RRAIL_DRAWER_WIDTH)
             .expect("shell.rrail.drawer_width field");
-        assert_eq!(field.initial, json!(380.0));
+        assert_eq!(field.initial, json!(412.0));
         assert_eq!(field.group.as_deref(), Some("shell"));
         let constraints = field.constraints.as_ref().expect("constraints");
         assert_eq!(constraints.min, Some(320.0));
@@ -1010,7 +1010,7 @@ mod tests {
 
         let mut core = EditorHostCore::new(fields);
         bind_vp_editor_tree_fields(&mut core);
-        assert_eq!(metrics_from_core(&core).rrail_drawer_width, 380.0);
+        assert_eq!(metrics_from_core(&core).rrail_drawer_width, 412.0);
 
         let _ = core.apply_inbound(SurfaceInbound::SelectNode {
             id: "vp-shell".into(),
