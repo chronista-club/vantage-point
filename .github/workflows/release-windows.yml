@@ -69,6 +69,20 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # rusqlite を使うタグでも sqlite3.dll の別配布が要らないよう、
+      # Rust の Windows 既定 CRT に合わせ、SQLite だけを静的リンクする。
+      - name: Install static SQLite
+        shell: pwsh
+        run: |
+          $triplet = 'x64-windows-static-md'
+          vcpkg install "sqlite3:$triplet"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $root = Join-Path $env:VCPKG_INSTALLATION_ROOT "installed/$triplet"
+          if (!(Test-Path "$root/lib/sqlite3.lib")) { throw "sqlite3.lib missing in $root/lib" }
+          "SQLITE3_LIB_DIR=$root/lib" >> $env:GITHUB_ENV
+          "SQLITE3_INCLUDE_DIR=$root/include" >> $env:GITHUB_ENV
+          "SQLITE3_STATIC=1" >> $env:GITHUB_ENV
+
       - name: Build release binaries
         run: cargo build --release --locked -p vp-cli -p vp-app -p vpw
 
