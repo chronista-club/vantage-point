@@ -11493,6 +11493,7 @@ dependencies = [
  "async-channel",
  "base64 0.22.1",
  "chrono",
+ "club-kdl",
  "club-kdl-codegen",
  "club-unison",
  "cpal",

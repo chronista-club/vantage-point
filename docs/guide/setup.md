@@ -83,7 +83,7 @@ server 側の変更を反映する `VP_SWAP_RESTART_DAEMON=1 mise run app:swap` 
 
 | zone | 環境変数 | 既定 | 用途 |
 |------|----------|------|------|
-| config | `XDG_CONFIG_HOME` | `~/.config/vp/` | `config.kdl`・`settings.kdl`・`repos.kdl`・`vp-app.toml` |
+| config | `XDG_CONFIG_HOME` | `~/.config/vp/` | `config.kdl`・`settings.kdl`・`repos.kdl`・`vp-app.kdl`（旧 `vp-app.toml` は初回起動で自動移行） |
 | data | `XDG_DATA_HOME` | `~/.local/share/vp/` | 永続データ |
 | state | `XDG_STATE_HOME` | `~/.local/state/vp/` | runtime state・ログ |
 

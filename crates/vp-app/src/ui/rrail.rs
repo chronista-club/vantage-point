@@ -129,7 +129,7 @@ impl RrailTab {
         }
     }
 
-    /// `vp-app.toml` の `rrail_tab_widths` の key に使う安定な識別子。
+    /// `vp-app.kdl` の `rrail-tab-width tab=…` の値に使う安定な識別子。
     #[must_use]
     pub const fn slug(self) -> &'static str {
         match self {
@@ -2648,7 +2648,7 @@ impl VpShell {
 
     fn save_settings_logged(&self) {
         if let Err(err) = self.ui.settings.save() {
-            tracing::warn!("R-Peek のタブ幅を vp-app.toml に保存できなかった: {err}");
+            tracing::warn!("R-Peek のタブ幅を vp-app.kdl に保存できなかった: {err}");
         }
     }
 

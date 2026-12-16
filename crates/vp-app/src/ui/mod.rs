@@ -1259,7 +1259,7 @@ impl VpShell {
         }
         self.ui.settings.ui_font_family = normalized;
         if let Err(err) = self.ui.settings.save() {
-            tracing::warn!(error = %err, "failed to save ui_font_family to vp-app.toml");
+            tracing::warn!(error = %err, "failed to save ui_font_family to vp-app.kdl");
             self.ui.last_error = Some(format!("フォント設定の保存に失敗しました: {err}"));
         }
         self.sync_font_families(cx);
@@ -1273,7 +1273,7 @@ impl VpShell {
         }
         self.ui.settings.mono_font_family = normalized;
         if let Err(err) = self.ui.settings.save() {
-            tracing::warn!(error = %err, "failed to save mono_font_family to vp-app.toml");
+            tracing::warn!(error = %err, "failed to save mono_font_family to vp-app.kdl");
             self.ui.last_error = Some(format!("フォント設定の保存に失敗しました: {err}"));
         }
         self.sync_font_families(cx);
@@ -1286,13 +1286,13 @@ impl VpShell {
         }
         self.ui.settings.show_shortcut_hints = Some(enabled);
         if let Err(err) = self.ui.settings.save() {
-            tracing::warn!(error = %err, "failed to save show_shortcut_hints to vp-app.toml");
+            tracing::warn!(error = %err, "failed to save show_shortcut_hints to vp-app.kdl");
             self.ui.last_error = Some(format!("表示設定の保存に失敗しました: {err}"));
         }
         cx.notify();
     }
 
-    /// Chat のユーザーアイコンを切り替えて `vp-app.toml` に保存する。
+    /// Chat のユーザーアイコンを切り替えて `vp-app.kdl` に保存する。
     pub(crate) fn set_user_chat_icon(
         &mut self,
         icon: crate::chat::user_icon::UserChatIcon,
@@ -1303,7 +1303,7 @@ impl VpShell {
         }
         self.ui.settings.user_chat_icon = Some(icon.slug().to_string());
         if let Err(err) = self.ui.settings.save() {
-            tracing::warn!(error = %err, "failed to save user_chat_icon to vp-app.toml");
+            tracing::warn!(error = %err, "failed to save user_chat_icon to vp-app.kdl");
             self.ui.last_error = Some(format!("表示設定の保存に失敗しました: {err}"));
         }
         cx.notify();
@@ -1335,7 +1335,7 @@ impl VpShell {
         self.set_window_theme(next, cx);
     }
 
-    /// ユーザ既定テーマを `vp-app.toml` に保存し、この Window の個別上書きをクリアして既定に揃える。
+    /// ユーザ既定テーマを `vp-app.kdl` に保存し、この Window の個別上書きをクリアして既定に揃える。
     pub(crate) fn set_default_theme(
         &mut self,
         id: creo_ui_gpui::CreoThemeId,
@@ -1344,7 +1344,7 @@ impl VpShell {
         if self.ui.settings.theme.as_deref() != Some(id.as_str()) {
             self.ui.settings.theme = Some(id.as_str().to_string());
             if let Err(err) = self.ui.settings.save() {
-                tracing::warn!(error = %err, "failed to save theme to vp-app.toml");
+                tracing::warn!(error = %err, "failed to save theme to vp-app.kdl");
                 self.ui.last_error = Some(format!("表示設定の保存に失敗しました: {err}"));
             }
         }
