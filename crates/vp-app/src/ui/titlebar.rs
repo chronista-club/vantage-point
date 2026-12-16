@@ -164,24 +164,18 @@ fn render_active_lane_pill(
     );
     let switcher_open = shell.lane_switcher.open;
 
-    let (bg, hover_bg, border_color) = if switcher_open {
-        (
-            to_rgba(theme.brand_primary_subtle),
-            to_rgba(theme.brand_primary_subtle),
-            to_rgba(theme.brand_primary),
-        )
-    } else if let Some(hex) = model.pin_color_hex.as_deref() {
-        (
-            to_rgba(theme.surface_surface),
-            to_rgba(theme.surface_bg_emphasis),
-            parse_hex_rgba(hex, 0.55),
-        )
+    // 開いている間は hover でも brand の面を保つ（開いた直後はカーソルが pill の上にある）
+    let hover_bg = if switcher_open {
+        to_rgba(theme.brand_primary_subtle)
     } else {
-        (
-            to_rgba(theme.surface_surface),
-            to_rgba(theme.surface_bg_emphasis),
-            to_rgba(theme.surface_border_subtle),
-        )
+        to_rgba(theme.surface_bg_emphasis)
+    };
+    let line_color = if switcher_open {
+        to_rgba(theme.brand_primary)
+    } else if let Some(hex) = model.pin_color_hex.as_deref() {
+        parse_hex_rgba(hex, 0.85)
+    } else {
+        to_rgba(theme.surface_border_subtle)
     };
 
     let mut pill = div()
@@ -199,10 +193,8 @@ fn render_active_lane_pill(
         .max_w(logical_px(360.0))
         .min_w(logical_px(120.0))
         .px(logical_px(tokens::SPACING_S))
-        .rounded(logical_px(tokens::RADIUS_S))
-        .bg(bg)
-        .border_1()
-        .border_color(border_color)
+        .border_b_1()
+        .border_color(line_color)
         .cursor(CursorStyle::PointingHand)
         .hover(move |s| s.bg(hover_bg))
         .flex()
@@ -210,6 +202,9 @@ fn render_active_lane_pill(
         .items_center()
         .gap(logical_px(tokens::SPACING_XS));
 
+    if switcher_open {
+        pill = pill.bg(to_rgba(theme.brand_primary_subtle));
+    }
     if let Some(pin_num) = model.pin_number {
         let pin_hex = model.pin_color_hex.as_deref().unwrap_or("#3b82f6");
         pill = pill

@@ -873,12 +873,22 @@ struct SessionTabView<'a> {
     show_split_toggle: bool,
 }
 
-/// タブの見た目の段: focused（brand 色の枠 + 面）/ 並列表示に含まれる（控えめな枠 + 強調面）/ 隠れている（地のまま）。
+/// タブの見た目の段: focused（ドットから並列ボタンまでの下線 + 面。閉じる×の下には引かない）/ 並列表示に含まれる（控えめな枠 + 強調面）/ 隠れている（地のまま）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SessionTabEmphasis {
     Focused,
     VisibleInSplit,
     Hidden,
+}
+
+impl SessionTabEmphasis {
+    const fn underline_px(self) -> f32 {
+        if matches!(self, Self::Focused) {
+            2.
+        } else {
+            0.
+        }
+    }
 }
 
 #[must_use]
@@ -983,18 +993,19 @@ fn render_session_tab(
 ) -> AnyElement {
     let s = tab.entry;
     let emphasis = session_tab_emphasis(tab.focused, tab.visible);
-    let (bg, border) = match emphasis {
-        SessionTabEmphasis::Focused => (
-            Some(to_rgba(theme.surface_surface)),
-            to_rgba(theme.brand_primary).alpha(0.65),
-        ),
-        SessionTabEmphasis::VisibleInSplit => (
-            Some(to_rgba(theme.surface_bg_emphasis)),
-            to_rgba(theme.surface_border_subtle).alpha(1.0),
-        ),
-        // 隠れているタブは地のまま（枠を透明にして、出し入れで幅が揺れないようにする）
-        SessionTabEmphasis::Hidden => (None, to_rgba(theme.surface_border_subtle).alpha(0.0)),
+    let bg = match emphasis {
+        SessionTabEmphasis::Focused => Some(to_rgba(theme.surface_surface)),
+        SessionTabEmphasis::VisibleInSplit => Some(to_rgba(theme.surface_bg_emphasis)),
+        SessionTabEmphasis::Hidden => None,
     };
+    // 並列表示中の非選択タブだけに控えめな枠を残す。透明時も寸法は共通。
+    let border = to_rgba(theme.surface_border_subtle).alpha(
+        if emphasis == SessionTabEmphasis::VisibleInSplit {
+            1.
+        } else {
+            0.
+        },
+    );
     let text_color = match emphasis {
         SessionTabEmphasis::Hidden => theme.text_secondary,
         _ => theme.text_primary,
@@ -1030,7 +1041,7 @@ fn render_session_tab(
             ),
         );
 
-    // フォーカス枠はセッションの識別情報とモード切替まで。状態は枠外でもタブのクリック領域に含める。
+    // 識別情報とモードは同じ面に置き、状態名までをクリック領域に含める。
     let mut identity = div()
         .flex()
         .items_center()
@@ -1105,23 +1116,42 @@ fn render_session_tab(
         );
     }
 
+    // ドットから並列ボタンまで一本で示す。閉じるボタンと隣のタブには延ばさない。
+    let thickness = emphasis.underline_px();
+    if thickness > 0. {
+        group = group.relative().child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(logical_px(thickness))
+                .bg(to_rgba(theme.brand_primary)),
+        );
+    }
+
     if tab.can_close {
         let rm_lane = lane.to_string();
         let rm_key = s.key;
-        group = group.child(
-            render_ground_chip(
-                SharedString::from(format!("ws-close-{lane}-{}", s.key)),
-                "",
-                Some(CreoIconName::Close),
-                false,
-                false,
-                theme,
-            )
-            .aria_label("セッションを閉じる")
-            .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                shell.remove_session(rm_lane.clone(), rm_key, cx);
-            })),
-        );
+        group = div()
+            .flex()
+            .items_center()
+            .gap(logical_px(1.))
+            .child(group)
+            .child(
+                render_ground_chip(
+                    SharedString::from(format!("ws-close-{lane}-{}", s.key)),
+                    "",
+                    Some(CreoIconName::Close),
+                    false,
+                    false,
+                    theme,
+                )
+                .aria_label("セッションを閉じる")
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    shell.remove_session(rm_lane.clone(), rm_key, cx);
+                })),
+            );
     }
 
     group.into_any_element()
@@ -2263,6 +2293,14 @@ mod tests {
             ],
         };
         assert!(!should_show_lead_badge(&stale_root, 9));
+    }
+
+    #[test]
+    fn session_tab_underline_only_marks_focus() {
+        assert_eq!(session_tab_emphasis(true, true).underline_px(), 2.);
+        assert_eq!(session_tab_emphasis(true, false).underline_px(), 2.);
+        assert_eq!(session_tab_emphasis(false, true).underline_px(), 0.);
+        assert_eq!(session_tab_emphasis(false, false).underline_px(), 0.);
     }
 
     #[test]
