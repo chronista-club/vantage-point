@@ -846,6 +846,101 @@ pub(crate) async fn handle_conversation_set_settings(
         return result.map(|()| serde_json::json!({"status":"ok", "lane":lane, "session":session}));
     }
 
+    if matches!(settings, Some(EngineSettings::Claude(_)) | None) {
+        let live_claude = {
+            let pool = state.lane_pool.read().await;
+            if let Some(info) = pool.get(&addr) {
+                let lane_label = crate::repo::agent_spawner::lane_label(&addr).to_string();
+                let default_agent = info.agent.clone();
+                let reg =
+                    crate::lane::session_registry::load(&addr.repo, &lane_label, &default_agent);
+                let is_claude = reg
+                    .sessions
+                    .iter()
+                    .find(|s| s.key == session)
+                    .is_some_and(|s| s.agent == "claude");
+                if is_claude {
+                    pool.claude_live_config_handle(&addr, session)
+                        .map(|handle| (handle, lane_label, default_agent))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((handle, lane_label, default_agent)) = live_claude {
+            let (apply_outcome, updated_init) = {
+                // pool の lock を手放した上で host 単位の非同期 gate を取り、current 読取〜engine 適用〜永続化を直列化する。
+                let _apply_guard = handle.lock_apply().await;
+                let prev_init = handle.session_init();
+                let reg =
+                    crate::lane::session_registry::load(&addr.repo, &lane_label, &default_agent);
+                let current = reg
+                    .sessions
+                    .iter()
+                    .find(|s| s.key == session)
+                    .and_then(|s| s.settings.as_ref())
+                    .and_then(EngineSettings::claude)
+                    .cloned()
+                    .unwrap_or_default();
+                let desired = settings
+                    .as_ref()
+                    .and_then(EngineSettings::claude)
+                    .cloned()
+                    .unwrap_or_default();
+                let outcome = match handle.apply_settings(&current, &desired).await {
+                    Ok(applied_claude) => {
+                        let next_persisted =
+                            if settings.is_none() && applied_claude == Default::default() {
+                                None
+                            } else {
+                                Some(EngineSettings::Claude(applied_claude))
+                            };
+                        crate::lane::session_registry::set_settings(
+                            &addr.repo,
+                            &lane_label,
+                            &default_agent,
+                            session,
+                            next_persisted.clone(),
+                        )
+                        .map(|_| next_persisted)
+                        .map_err(|e| {
+                            tracing::warn!(
+                                "conversation_set_settings: engine 適用後の registry 永続に失敗（lane={lane}, session={session}）: {e}"
+                            );
+                            format!("conversation_set_settings: 永続失敗: {e}")
+                        })
+                    }
+                    Err(e) => Err(format!("conversation_set_settings: {e}")),
+                };
+                let after_init = handle.session_init();
+                let changed_init = (after_init != prev_init).then_some(after_init).flatten();
+                (outcome, changed_init)
+            };
+            // `claude -p` は起動時に一度しか `system/init` を出さないため、`set_model` 応答の解決済みモデルを
+            // `SessionInit` に反映し、`conversation_progress` や `in_flight` をリセットしないよう topic_router へ直接流す。
+            if let Some(event) = updated_init {
+                state
+                    .topic_router
+                    .route(crate::protocol::RepoMessage::ConversationEvent {
+                        lane: addr.canonical(),
+                        session,
+                        event,
+                    })
+                    .await;
+            }
+            let persisted = apply_outcome?;
+            super::lane::lifecycle::emit_lane_update(state, &addr).await;
+            tracing::info!(
+                "conversation_set_settings: lane={lane} session={session} (claude live)"
+            );
+            return Ok(
+                serde_json::json!({"status": "ok", "lane": lane, "session": session, "settings": persisted}),
+            );
+        }
+    }
+
     let applied = {
         let mut pool = state.lane_pool.write().await;
         let info = pool
@@ -862,19 +957,12 @@ pub(crate) async fn handle_conversation_set_settings(
                 unreachable!("ACP の設定は lock の前で処理済み")
             }
             Some(EngineSettings::Claude(_)) | Some(EngineSettings::Vpcode(_)) | None => {
+                let reg =
+                    crate::lane::session_registry::load(&addr.repo, &lane_label, &default_agent);
+                let target_entry = reg.sessions.iter().find(|s| s.key == session);
                 // null を送っても消す intent が無く respawn だけが走る（Codex なら runtime 設定が飛ぶ）ので弾く。
                 if settings.is_none() {
-                    let reg = crate::lane::session_registry::load(
-                        &addr.repo,
-                        &lane_label,
-                        &default_agent,
-                    );
-                    let agent = reg
-                        .sessions
-                        .iter()
-                        .find(|s| s.key == session)
-                        .map(|s| s.agent.as_str())
-                        .unwrap_or("");
+                    let agent = target_entry.map(|s| s.agent.as_str()).unwrap_or("");
                     if !crate::conversation::EngineKind::from_agent(agent)
                         .is_some_and(crate::conversation::EngineKind::takes_model_intent)
                     {
@@ -883,12 +971,28 @@ pub(crate) async fn handle_conversation_set_settings(
                         ));
                     }
                 }
+                let normalized_settings = match (&settings, target_entry) {
+                    (Some(EngineSettings::Claude(desired)), Some(entry))
+                        if entry.agent == "claude" =>
+                    {
+                        let next = if let Some(catalog) = pool.claude_catalog(&addr) {
+                            let current = entry.settings.as_ref().and_then(EngineSettings::claude);
+                            catalog
+                                .normalize_desired(current, desired)
+                                .map_err(|e| format!("conversation_set_settings: {e}"))?
+                        } else {
+                            desired.normalized()
+                        };
+                        Some(EngineSettings::Claude(next))
+                    }
+                    _ => settings.clone(),
+                };
                 let changed = crate::lane::session_registry::set_settings(
                     &addr.repo,
                     &lane_label,
                     &default_agent,
                     session,
-                    settings.clone(),
+                    normalized_settings.clone(),
                 )
                 .map_err(|e| format!("conversation_set_settings: 永続失敗: {e}"))?;
                 if changed
@@ -901,7 +1005,7 @@ pub(crate) async fn handle_conversation_set_settings(
                         "conversation_set_settings: engine 再 spawn 失敗（submit で再試行）: {e}"
                     );
                 }
-                serde_json::json!({"status": "ok", "lane": lane, "session": session, "settings": settings})
+                serde_json::json!({"status": "ok", "lane": lane, "session": session, "settings": normalized_settings})
             }
         }
     };
@@ -3068,5 +3172,502 @@ mod tests {
         assert_eq!(total3, 0);
         assert_eq!(deleg3, None);
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_claude_settings_change_keeps_pid_updates_catalog_and_rejects_errors_without_saving()
+     {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        use crate::conversation::{ChatEngineSlot, ChatHost, ClaudeHost, ClaudeHostConfig};
+        use crate::lane::session_registry::{self, SessionMode};
+        use crate::repo::lane::lifecycle::build_lanes_snapshot;
+        use crate::repo::unison_server::dispatch_repo_method;
+
+        let isolated = crate::test_env::state_dir_async().await;
+        let requests_log = isolated.path().join("claude-requests.jsonl");
+        let script = isolated.path().join("fake-claude-live");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+  *--input-format*) ;;
+  *) exit 1 ;;
+esac
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{log}'
+  rid=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"models":[{{"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default (recommended)","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]}},{{"value":"claude-opus-4-6","resolvedModel":"claude-opus-4-6","displayName":"Opus 4.6","supportsEffort":true,"supportedEffortLevels":["low","medium","high","max"]}},{{"value":"claude-haiku-4-5-20251001","resolvedModel":"claude-haiku-4-5-20251001","displayName":"Haiku 4.5","supportsThinkingOff":true}}]}}}}}}\n' "$rid"
+      printf '{{"type":"system","subtype":"init","session_id":"sess-live-1","model":"claude-opus-5-5","cwd":"/tmp"}}\n'
+      ;;
+    *'"subtype":"set_model"'*'"model":"broken-model"'*)
+      printf '{{"type":"control_response","response":{{"subtype":"error","request_id":"%s","error":"Model broken-model not found"}}}}\n' "$rid"
+      ;;
+    *'"subtype":"set_model"'*)
+      m=$(printf '%s\n' "$line" | sed -n 's/.*"model":"\([^"]*\)".*/\1/p')
+      [ "$m" = "default" ] && m="claude-opus-5-5"
+      printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"model":"%s"}}}}}}\n' "$rid" "$m"
+      ;;
+    *'"subtype":"apply_flag_settings"'*)
+      printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s"}}}}\n' "$rid"
+      ;;
+  esac
+done
+"#,
+                log = requests_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let state = crate::repo::state::build_test_app_state().await;
+        let addr = insert_test_lane(&state, "claude-live", SessionMode::Gui).await;
+        let host = ClaudeHost::spawn(ClaudeHostConfig {
+            cwd: isolated.path().to_string_lossy().into_owned(),
+            repo: addr.repo.clone(),
+            lane: "lead".into(),
+            lane_label: "lead".into(),
+            session_key: 1,
+            resume_session_id: None,
+            settings: Default::default(),
+            claude_cli_path: Some(script.to_string_lossy().into_owned()),
+        })
+        .expect("spawn fake claude");
+        let initial_pid = host.pid().expect("initial pid");
+        state.lane_pool.write().await.insert_chat_engine_for_test(
+            &addr,
+            1,
+            ChatEngineSlot {
+                host: ChatHost::Claude(host),
+                pump: tokio::spawn(async {}),
+                last_event_at: Default::default(),
+                turn_active: Default::default(),
+            },
+        );
+
+        // 1. initialize 応答後に catalog 由来の model / effort 候補が投影されること
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = build_lanes_snapshot(&state).await;
+            let s1 = &snap[0].sessions.as_ref().unwrap().sessions[0];
+            if s1
+                .model_choices
+                .iter()
+                .any(|c| c.value == "claude-opus-4-6")
+            {
+                let efforts: Vec<&str> =
+                    s1.effort_choices.iter().map(|c| c.value.as_str()).collect();
+                assert_eq!(efforts, ["", "low", "medium", "high", "xhigh", "max"]);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "initialize の catalog が lane snapshot に投影されない"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+
+        // 2. model・effort 変更が再起動なし（同一 PID）で control_request として送られ、model 別の effort 候補に絞られること
+        dispatch_repo_method(
+            &state,
+            "conversation_set_settings",
+            serde_json::json!({
+                "lane": addr.canonical(),
+                "session": 1,
+                "settings": {"claude": {"model": "claude-opus-4-6", "effort": "high"}},
+            }),
+        )
+        .await
+        .expect("live settings update succeeds");
+
+        let pid_after = state.lane_pool.read().await.chat_engine_pid(&addr, 1);
+        assert_eq!(
+            pid_after,
+            Some(initial_pid),
+            "稼働中の ClaudeHost を落とさず同一 PID を維持する"
+        );
+        let log_text = std::fs::read_to_string(&requests_log).unwrap();
+        assert!(log_text.contains(r#""subtype":"set_model""#));
+        assert!(log_text.contains(r#""model":"claude-opus-4-6""#));
+        assert!(log_text.contains(r#""subtype":"apply_flag_settings""#));
+        assert!(log_text.contains(r#""effortLevel":"high""#));
+
+        let snap = build_lanes_snapshot(&state).await;
+        let s1 = &snap[0].sessions.as_ref().unwrap().sessions[0];
+        let efforts_46: Vec<&str> = s1.effort_choices.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(
+            efforts_46,
+            ["", "low", "medium", "high", "max"],
+            "Opus 4.6 では catalog に無い xhigh を出さない"
+        );
+
+        // 3. effort 非対応の Haiku 4.5 へ切り替えたとき、持ち越した effort は解除されて候補が空になること
+        dispatch_repo_method(
+            &state,
+            "conversation_set_settings",
+            serde_json::json!({
+                "lane": addr.canonical(),
+                "session": 1,
+                "settings": {"claude": {"model": "claude-haiku-4-5-20251001", "effort": "high"}},
+            }),
+        )
+        .await
+        .expect("switch to non-effort model clears carry-over effort");
+        let reg = session_registry::load(&addr.repo, "lead", "claude");
+        let saved = reg.sessions[0]
+            .settings
+            .as_ref()
+            .and_then(crate::conversation::EngineSettings::claude)
+            .unwrap();
+        assert_eq!(saved.model.as_deref(), Some("claude-haiku-4-5-20251001"));
+        assert_eq!(saved.effort, None);
+        let snap = build_lanes_snapshot(&state).await;
+        assert!(
+            snap[0].sessions.as_ref().unwrap().sessions[0]
+                .effort_choices
+                .is_empty()
+        );
+
+        // 4. engine が拒否した設定変更はエラーを返し、registry の保存値を汚さず PID も保つこと
+        let err = dispatch_repo_method(
+            &state,
+            "conversation_set_settings",
+            serde_json::json!({
+                "lane": addr.canonical(),
+                "session": 1,
+                "settings": {"claude": {"model": "broken-model"}},
+            }),
+        )
+        .await
+        .expect_err("engine error must not be treated as success");
+        assert!(err.contains("broken-model"), "unexpected err: {err}");
+        let reg_after_err = session_registry::load(&addr.repo, "lead", "claude");
+        let saved_after_err = reg_after_err.sessions[0]
+            .settings
+            .as_ref()
+            .and_then(crate::conversation::EngineSettings::claude)
+            .unwrap();
+        assert_eq!(
+            saved_after_err.model.as_deref(),
+            Some("claude-haiku-4-5-20251001"),
+            "失敗時は直前の有効な設定を保持する"
+        );
+        assert_eq!(
+            state.lane_pool.read().await.chat_engine_pid(&addr, 1),
+            Some(initial_pid)
+        );
+
+        // 5. effort 非対応 model のまま effort を明示指定したら送信前に拒否されること
+        let unsupported = dispatch_repo_method(
+            &state,
+            "conversation_set_settings",
+            serde_json::json!({
+                "lane": addr.canonical(),
+                "session": 1,
+                "settings": {"claude": {"model": "claude-haiku-4-5-20251001", "effort": "low"}},
+            }),
+        )
+        .await
+        .expect_err("effort on non-effort model must fail");
+        assert!(unsupported.contains("effort"), "{unsupported}");
+
+        // 6. 空文字 ("") や settings: null で再起動なしのまま既定へ戻り、SessionInit.model も更新され、稼働中 progress は消えないこと
+        let (_, mut conv_rx) = state
+            .topic_router
+            .subscribe("repo/conversation/data/claude-live~lane~lead/event")
+            .await;
+        dispatch_repo_method(
+            &state,
+            "session_now",
+            serde_json::json!({
+                "lane": addr.canonical(),
+                "session": 1,
+                "text": "subagent作業中",
+            }),
+        )
+        .await
+        .expect("session_now");
+        let _ = conv_rx.try_recv();
+
+        dispatch_repo_method(
+            &state,
+            "conversation_set_settings",
+            serde_json::json!({
+                "lane": addr.canonical(),
+                "session": 1,
+                "settings": {"claude": {"model": "", "effort": ""}},
+            }),
+        )
+        .await
+        .expect("empty strings normalize to default live");
+        let mut saw_updated_session_init = false;
+        while let Ok((_, msg)) = conv_rx.try_recv() {
+            if let crate::protocol::RepoMessage::ConversationEvent {
+                event: crate::conversation::ConversationEvent::SessionInit { model, .. },
+                ..
+            } = msg
+                && model.as_deref() == Some("claude-opus-5-5")
+            {
+                saw_updated_session_init = true;
+            }
+        }
+        assert!(
+            saw_updated_session_init,
+            "set_model 応答の解決済み model で SessionInit が再配信される"
+        );
+        let progress_after = state
+            .topic_router
+            .conversation_progress
+            .view(&addr.canonical(), 1);
+        assert_eq!(
+            progress_after.and_then(|p| p.now),
+            Some("subagent作業中".to_string()),
+            "live model 変更で進行中の progress / now-line を消さない"
+        );
+
+        dispatch_repo_method(
+            &state,
+            "conversation_set_settings",
+            serde_json::json!({
+                "lane": addr.canonical(),
+                "session": 1,
+                "settings": null,
+            }),
+        )
+        .await
+        .expect("null resets claude settings live");
+        let reg_after_reset = session_registry::load(&addr.repo, "lead", "claude");
+        assert_eq!(reg_after_reset.sessions[0].settings, None);
+        assert_eq!(
+            state.lane_pool.read().await.chat_engine_pid(&addr, 1),
+            Some(initial_pid)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_claude_settings_updates_are_serialized_and_catalog_survives_sleep() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use crate::conversation::{ChatEngineSlot, ChatHost, ClaudeHost, ClaudeHostConfig};
+        use crate::lane::session_registry::{self, SessionMode};
+        use crate::repo::lane::lifecycle::build_lanes_snapshot;
+        use crate::repo::unison_server::dispatch_repo_method;
+
+        let isolated = crate::test_env::state_dir_async().await;
+        let state_file = isolated.path().join("engine-state.txt");
+        let script = isolated.path().join("fake-claude-race");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+  *--input-format*) ;;
+  *) exit 1 ;;
+esac
+cur_model="default"
+cur_effort="default"
+while IFS= read -r line; do
+  rid=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"models":[{{"value":"default","displayName":"Default","supportsEffort":true,"supportedEffortLevels":["low","high"]}},{{"value":"sonnet","displayName":"Sonnet","supportsEffort":true,"supportedEffortLevels":["low","high"]}},{{"value":"opus","displayName":"Opus","supportsEffort":true,"supportedEffortLevels":["low","high"]}}]}}}}}}\n' "$rid"
+      ;;
+    *'"subtype":"set_model"'*)
+      m=$(printf '%s\n' "$line" | sed -n 's/.*"model":"\([^"]*\)".*/\1/p')
+      cur_model="$m"
+      printf '%s %s\n' "$cur_model" "$cur_effort" > '{state_file}'
+      if [ "$m" = "sonnet" ]; then
+        (sleep 0.15; printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"model":"%s"}}}}}}\n' "$rid" "$m") &
+      else
+        printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"model":"%s"}}}}}}\n' "$rid" "$m"
+      fi
+      ;;
+    *'"subtype":"apply_flag_settings"'*)
+      e=$(printf '%s\n' "$line" | sed -n 's/.*"effortLevel":"\([^"]*\)".*/\1/p')
+      [ -z "$e" ] && e="default"
+      cur_effort="$e"
+      printf '%s %s\n' "$cur_model" "$cur_effort" > '{state_file}'
+      printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s"}}}}\n' "$rid"
+      ;;
+  esac
+done
+"#,
+                state_file = state_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let state = crate::repo::state::build_test_app_state().await;
+        let addr = insert_test_lane(&state, "claude-race", SessionMode::Gui).await;
+        let notified = Arc::new(AtomicUsize::new(0));
+        let notified_cb = Arc::clone(&notified);
+        let host = ClaudeHost::spawn_with_catalog_observer(
+            ClaudeHostConfig {
+                cwd: isolated.path().to_string_lossy().into_owned(),
+                repo: addr.repo.clone(),
+                lane: "lead".into(),
+                lane_label: "lead".into(),
+                session_key: 1,
+                resume_session_id: None,
+                settings: Default::default(),
+                claude_cli_path: Some(script.to_string_lossy().into_owned()),
+            },
+            None,
+            Some(Arc::new(move || {
+                notified_cb.fetch_add(1, Ordering::SeqCst);
+            })),
+        )
+        .expect("spawn");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while notified.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "initialize 完了時に on_catalog 通知が発火しない"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        state.lane_pool.write().await.insert_chat_engine_for_test(
+            &addr,
+            1,
+            ChatEngineSlot {
+                host: ChatHost::Claude(host),
+                pump: tokio::spawn(async {}),
+                last_event_at: Default::default(),
+                turn_active: Default::default(),
+            },
+        );
+
+        // 並行する 2 件の設定変更（A: sonnet+high [遅延 150ms], B: opus+low [即時]）が交錯せず、
+        // 最終的な engine の状態と session_registry の保存値が一致すること
+        let lane = addr.canonical();
+        let call_a = dispatch_repo_method(
+            &state,
+            "conversation_set_settings",
+            serde_json::json!({
+                "lane": lane,
+                "session": 1,
+                "settings": {"claude": {"model": "sonnet", "effort": "high"}},
+            }),
+        );
+        let call_b = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            dispatch_repo_method(
+                &state,
+                "conversation_set_settings",
+                serde_json::json!({
+                    "lane": addr.canonical(),
+                    "session": 1,
+                    "settings": {"claude": {"model": "opus", "effort": "low"}},
+                }),
+            )
+            .await
+        };
+        let (ra, rb) = tokio::join!(call_a, call_b);
+        ra.expect("call_a succeeds");
+        rb.expect("call_b succeeds");
+
+        let engine_final = std::fs::read_to_string(&state_file).unwrap();
+        let reg = session_registry::load(&addr.repo, "lead", "claude");
+        let saved = reg.sessions[0]
+            .settings
+            .as_ref()
+            .and_then(crate::conversation::EngineSettings::claude)
+            .unwrap();
+        let expected_pair = format!(
+            "{} {}",
+            saved.model.as_deref().unwrap_or("default"),
+            saved.effort.as_deref().unwrap_or("default")
+        );
+        assert_eq!(
+            engine_final.trim(),
+            expected_pair,
+            "並行更新後も実 engine の最終設定と session_registry の保存値が食い違わない"
+        );
+
+        // アイドル休眠（drop_chat_engine）の後も LanePool が直近 catalog を保持し候補を維持すること
+        let snap_before = build_lanes_snapshot(&state).await;
+        assert!(
+            !snap_before[0].sessions.as_ref().unwrap().sessions[0]
+                .model_choices
+                .is_empty()
+        );
+        assert!(
+            state
+                .lane_pool
+                .write()
+                .await
+                .drop_chat_engine(&addr, Some(1))
+        );
+        let snap_after_sleep = build_lanes_snapshot(&state).await;
+        let choices_after_sleep: Vec<&str> =
+            snap_after_sleep[0].sessions.as_ref().unwrap().sessions[0]
+                .model_choices
+                .iter()
+                .map(|c| c.value.as_str())
+                .collect();
+        assert_eq!(choices_after_sleep, ["", "sonnet", "opus"]);
+
+        // 既に終了した ClaudeHost スロットが残っていても、その古い catalog でキャッシュを上書きしないこと
+        let exited_script = isolated.path().join("fake-claude-exited");
+        std::fs::write(
+            &exited_script,
+            "#!/bin/sh\ncase \"$*\" in *--input-format*) ;; *) exit 1 ;; esac\n\
+             IFS= read -r line\n\
+             rid=$(printf '%s\\n' \"$line\" | sed -n 's/.*\"request_id\":\"\\([^\"]*\\)\".*/\\1/p')\n\
+             printf '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"%s\",\"response\":{\"models\":[{\"value\":\"default\",\"displayName\":\"Default\"},{\"value\":\"haiku\",\"displayName\":\"Haiku\"}]}}}\\n' \"$rid\"\n\
+             exit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&exited_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let exited_host = ClaudeHost::spawn(ClaudeHostConfig {
+            cwd: isolated.path().to_string_lossy().into_owned(),
+            repo: addr.repo.clone(),
+            lane: "lead".into(),
+            lane_label: "lead".into(),
+            session_key: 1,
+            resume_session_id: None,
+            settings: Default::default(),
+            claude_cli_path: Some(exited_script.to_string_lossy().into_owned()),
+        })
+        .expect("spawn exited host");
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !exited_host.is_finished() {
+            assert!(tokio::time::Instant::now() < wait_deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        state.lane_pool.write().await.insert_chat_engine_for_test(
+            &addr,
+            1,
+            ChatEngineSlot {
+                host: ChatHost::Claude(exited_host),
+                pump: tokio::spawn(async {}),
+                last_event_at: Default::default(),
+                turn_active: Default::default(),
+            },
+        );
+        let snap_with_exited = build_lanes_snapshot(&state).await;
+        let choices_with_exited: Vec<&str> =
+            snap_with_exited[0].sessions.as_ref().unwrap().sessions[0]
+                .model_choices
+                .iter()
+                .map(|c| c.value.as_str())
+                .collect();
+        assert_eq!(
+            choices_with_exited,
+            ["", "sonnet", "opus"],
+            "終了済み ClaudeHost の catalog は優先せずキャッシュを汚さない"
+        );
     }
 }

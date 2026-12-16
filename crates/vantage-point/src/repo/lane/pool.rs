@@ -50,6 +50,11 @@ pub struct LanePool {
     >,
     /// セッションタイトル自動更新完了時などに `SystemEvent::LanesProjectionChanged` を送る通知口。
     projection_notify: Option<crate::repo::session_title_watcher::TitleUpdateNotifier>,
+    /// ローカル Claude CLI の `initialize` から得た repo 共通の model / effort catalog キャッシュ
+    /// （当該 lane の稼働中 host を優先しつつ、休眠後や未起動 lane でも選択肢を維持する）。
+    claude_catalog: std::sync::Arc<
+        std::sync::Mutex<Option<crate::conversation::claude_settings::ClaudeCatalog>>,
+    >,
     /// 各 chat engine session に紐づく裏タイトル監視ハンドル（`submit_identified_chat` から user 発話も渡す）。
     title_watchers: HashMap<
         (LaneAddress, SessionKey),
@@ -543,6 +548,47 @@ impl LanePool {
             .flatten()
             .filter_map(|(key, slot)| slot.host.acp_config().map(|view| (*key, view)))
             .collect()
+    }
+
+    pub fn claude_catalog(
+        &self,
+        addr: &LaneAddress,
+    ) -> Option<crate::conversation::claude_settings::ClaudeCatalog> {
+        if let Some(live) =
+            self.chat_engines
+                .get(addr)
+                .into_iter()
+                .flatten()
+                .find_map(|(_, slot)| match &slot.host {
+                    ChatHost::Claude(h) if !h.is_finished() => h.catalog(),
+                    _ => None,
+                })
+        {
+            let mut cached = self
+                .claude_catalog
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cached.as_ref() != Some(&live) {
+                *cached = Some(live.clone());
+            }
+            return Some(live);
+        }
+        self.claude_catalog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn claude_live_config_handle(
+        &self,
+        addr: &LaneAddress,
+        session: SessionKey,
+    ) -> Option<crate::conversation::ClaudeConfigHandle> {
+        let slot = self.chat_engines.get(addr)?.get(&session)?;
+        match &slot.host {
+            ChatHost::Claude(host) if !host.is_finished() => Some(host.config_handle()),
+            _ => None,
+        }
     }
 
     pub fn intent_config_handle(
@@ -1238,16 +1284,20 @@ impl LanePool {
                     .cloned()
                     .unwrap_or_default();
                 ChatHost::Claude(
-                    crate::conversation::ClaudeHost::spawn(crate::conversation::ClaudeHostConfig {
-                        cwd: cwd.clone(),
-                        repo: addr.repo.clone(),
-                        lane: label.clone(),
-                        lane_label: lane_label.clone(),
-                        session_key: resolved.key,
-                        resume_session_id: resume,
-                        settings,
-                        claude_cli_path: None,
-                    })
+                    crate::conversation::ClaudeHost::spawn_with_catalog_observer(
+                        crate::conversation::ClaudeHostConfig {
+                            cwd: cwd.clone(),
+                            repo: addr.repo.clone(),
+                            lane: label.clone(),
+                            lane_label: lane_label.clone(),
+                            session_key: resolved.key,
+                            resume_session_id: resume,
+                            settings,
+                            claude_cli_path: None,
+                        },
+                        Some(std::sync::Arc::clone(&self.claude_catalog)),
+                        self.projection_notify.clone(),
+                    )
                     .map_err(spawn_error)?,
                 )
             }
