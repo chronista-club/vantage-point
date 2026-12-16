@@ -442,3 +442,27 @@ Web 版があるので裏の HTTP を解析する手は物理的にはあるが�
   「今の開発の場」と読めば Action 側の CURRENTs（着手中）と地続きなので、今は直さない
 - **Logbook**（§7）— 完了した Action の行き先。今は `status: done` にして一覧から消えるだけで、
   「先週何を終えたか」を振り返る面が無い。creo 側には data が残っているので、読む面を足せば済む
+
+
+## 2026-12-16 — PROCs の repo カードから追加する
+
+裁定: repo board の「＋ Action」で新規入力する。repo の Creo 上の居場所は、
+Git 管理の repo 直下 `.vp.kdl` に `creo { atlas "<Atlas ID>"; }` として指定する。
+`actions` 専用の設定にはせず、repo の Creo 連携の名前空間とする。
+Memory: `mem_1Ci4hJt6UFqj8V6pLPEkm5`（Conception: `mem_1Ci4fB6YcqkXbfRVhtHXfj`）。
+
+- `vp-paths::manifest` が Atlas ID を読み、空・型違いは `rejected` に積む。
+  未指定の旧 manifest は従来どおり扱う。Atlas の存在・書込権限は認証済み一覧で判定する。
+- PROCs の選択中 repo カードに「＋ Action」を置く。カード内で入力し、保存先を明示する。
+  下書きは repo ごとに保持し、閉じる・repo を切り替えるだけでは失わない（アプリ終了時には消える）。
+- UI は開く時と保存時に manifest を読む。入力中に指定が変わった場合、その保存操作では送信せず、
+  新しい保存先を先に表示する。再読込で設定と Atlas 一覧を取り直せる。
+- 指定先が未設定・不正・書込不可、または未連携なら保存を無効にし、理由を表示する。
+  **別 Atlas への暗黙フォールバックは禁止**。認証 scope の切替時は repo 入力状態を破棄する。
+- 追加は既存 Actions の `append_captured_action` / `actions:persist` に合流する。
+  `IDEAs` に入り、全体 Actions でも同じ項目を扱う。agent や lane は自動起動しない。
+- 送信後は「同期待ち」、daemon の取得結果に Creo の正式 ID と対応する client ID が現れたら「保存しました」と表示する。
+  既存 `actions_error` もカード内に表示する。ネットワークの認証・再送・冪等性は既存 Actions 保存処理の責務。
+
+Status: 実装済み（実機確認待ち）。実機表示と Creo への実保存は未確認。
+操作手順: [repo Actions](../guide/repo-actions.md)。

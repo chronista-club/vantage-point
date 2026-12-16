@@ -16,6 +16,7 @@ pub mod lanes_tree;
 pub mod lrail;
 pub mod midi_navigation;
 pub mod observation;
+mod repo_action_capture;
 pub mod repo_icon;
 pub mod repo_icon_luau;
 pub mod rrail;

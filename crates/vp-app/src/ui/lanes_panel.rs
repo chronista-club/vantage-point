@@ -5162,6 +5162,23 @@ fn render_focus_repo_card(
         .flex_col()
         .child(header_wrap);
 
+    let capture_repo = repo_path.clone();
+    content_col = content_col
+        .child(
+            div().w_full().flex().justify_end().child(
+                CreoButton::new(
+                    SharedString::from(format!("repo-add-action-{repo_path}")),
+                    "＋ Action",
+                )
+                .variant(CreoButtonVariant::Ghost)
+                .size(CreoButtonSize::S)
+                .on_click(cx.listener(move |shell, _, window, cx| {
+                    super::repo_action_capture::open(shell, capture_repo.clone(), window, cx);
+                })),
+            ),
+        )
+        .children(super::repo_action_capture::render(shell, &repo_path, cx));
+
     if shell.lanes_panel.add_sub_repo.as_deref() == Some(repo_path.as_str()) {
         // インライン `+ Sub` フォームの横でも第 1 段の幹を途切れさせない
         let form = render_focus_add_sub_form(shell, &repo_path, cx);

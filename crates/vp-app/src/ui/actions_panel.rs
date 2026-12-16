@@ -71,6 +71,7 @@ fn now_epoch_ms() -> u64 {
 
 pub(crate) struct ActionsPanelState {
     pub(crate) capture_input: Entity<CreoTextarea>,
+    pub(crate) repo_captures: super::repo_action_capture::RepoCaptures,
     pub(crate) capture_atlas_id: Option<String>,
     pub(crate) filter_atlas_id: Option<String>,
     pub(crate) status_filter: ActionStatusFilter,
@@ -104,6 +105,7 @@ impl ActionsPanelState {
         });
         Self {
             capture_input,
+            repo_captures: Default::default(),
             capture_atlas_id: None,
             filter_atlas_id: None,
             status_filter: ActionStatusFilter::Open,
@@ -117,6 +119,9 @@ impl ActionsPanelState {
     }
 
     pub(crate) fn sync_from_daemon(&mut self, scope: &str, rev: u32, daemon_items: &[ActionItem]) {
+        if scope != self.active_scope {
+            self.repo_captures = Default::default();
+        }
         sync_optimistic_state_at(
             now_epoch_ms(),
             scope,
@@ -442,29 +447,33 @@ fn save_quick_capture(shell: &mut VpShell, window: &mut Window, cx: &mut Context
         return;
     };
     let atlas_id = target_atlas.id.clone();
+    if persist_capture(shell, &raw_text, &atlas_id).is_some() {
+        shell
+            .actions_panel
+            .capture_input
+            .update(cx, |input, cx| input.set_text("", window, cx));
+        cx.notify();
+    }
+}
+
+/// 全体 Actions と repo カードの追加を同じ snapshot に合流させる。
+pub(crate) fn persist_capture(shell: &mut VpShell, text: &str, atlas_id: &str) -> Option<String> {
+    let act = &shell.ui.sidebar_state.activity;
     let scope = act.actions_scope.clone();
     let current = effective_actions(
         &act.actions,
         &shell.actions_panel.optimistic_done,
         &shell.actions_panel.pending_captures,
     );
-    let Some((next_items, created)) =
-        append_captured_action(&current, &raw_text, &atlas_id, new_local_action_id())
-    else {
-        return;
-    };
+    let (next_items, created) =
+        append_captured_action(&current, text, atlas_id, new_local_action_id())?;
+    let id = created.id.clone();
     shell.actions_panel.pending_captures.push(created);
-    shell
-        .actions_panel
-        .capture_input
-        .update(cx, |input, cx| input.set_text("", window, cx));
-
-    let persist_msg = build_actions_persist_ipc(&scope, &next_items);
-    shell.send_sidebar_ipc(&persist_msg);
-    cx.notify();
+    shell.send_sidebar_ipc(&build_actions_persist_ipc(&scope, &next_items));
+    Some(id)
 }
 
-fn trigger_actions_refresh(shell: &mut VpShell, cx: &mut Context<VpShell>) {
+pub(crate) fn trigger_actions_refresh(shell: &mut VpShell, cx: &mut Context<VpShell>) {
     let req = shell.actions_panel.next_refresh_req();
     let msg = serde_json::json!({
         "t": "actions:refresh",
