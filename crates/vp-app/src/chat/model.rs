@@ -1261,6 +1261,8 @@ pub fn decide_composer_dispatch(
 pub struct ChatState {
     pub items: Vec<ChatItem>,
     next_item_id: u64,
+    /// 前のターンで結果が届かなかったツールを、新しい活動として拾わないための境界。
+    last_closed_item: u64,
     pub header_model: Option<String>,
     pub header_session_id: Option<String>,
     pub permission_mode: Option<String>,
@@ -1314,6 +1316,13 @@ impl ChatState {
 
     fn bump_content_rev(&mut self) {
         self.content_rev = self.content_rev.wrapping_add(1);
+    }
+
+    pub(crate) fn current_turn_items(&self) -> impl Iterator<Item = &ChatItem> {
+        self.items
+            .iter()
+            .rev()
+            .take_while(|item| item.item_id() > self.last_closed_item)
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -1726,6 +1735,12 @@ impl ChatState {
             return;
         }
 
+        if matches!(
+            kind,
+            "turn_completed" | "error" | "engine_exited" | "replay_start"
+        ) {
+            self.last_closed_item = self.next_item_id;
+        }
         match kind {
             "codex_interactions" => {
                 self.fold_codex_interactions(ev);
@@ -1836,6 +1851,9 @@ impl ChatState {
                     .get("in_flight")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                if !self.is_streaming {
+                    self.last_closed_item = self.next_item_id;
+                }
             }
             "user_message" | "user" => {
                 let text = pick_text(ev, &["text", "prompt", "content"]).unwrap_or_default();
@@ -1975,7 +1993,9 @@ impl ChatState {
                 };
                 self.is_streaming = true;
                 self.followup_flush_armed = false;
-                if let Some(ChatItem::Thinking { text: existing, .. }) = self.items.last_mut() {
+                if let Some(ChatItem::Thinking { id, text: existing }) = self.items.last_mut()
+                    && *id > self.last_closed_item
+                {
                     existing.push_str(&text);
                 } else {
                     let id = self.alloc_id();
@@ -2451,6 +2471,7 @@ impl ChatState {
                         | "codex_message"
                         | "thought_chunk"
                         | "tool_call"
+                        | "subagent_task"
                         | "tool_call_update"
                         | "turn_completed"
                 ) {

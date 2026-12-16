@@ -2456,6 +2456,54 @@ pub(crate) fn lane_status_label(lane: &LaneInfo, awaiting_input: bool) -> LaneSt
     LaneStatusLabel::new("idle", Neutral)
 }
 
+/// 入力待ちを lane に集約し、working だけを活動語で詳しくする。
+fn live_status(shell: &VpShell, lane: &LaneInfo, awaiting: bool) -> LaneStatusLabel {
+    let addr = lane.address.key();
+    let key = super::workspace::ui_focus_for_lane(&shell.ui_focused_session, lane);
+    session_status(lane, awaiting, key, |id| {
+        shell.ui.chat_models.get(&addr).and_then(|m| m.get(&id))
+    })
+}
+
+fn session_status<'a>(
+    lane: &LaneInfo,
+    awaiting: bool,
+    key: u32,
+    chat_for: impl Fn(u32) -> Option<&'a crate::chat::model::ChatState>,
+) -> LaneStatusLabel {
+    let Some(reg) = lane.sessions.as_ref() else {
+        return lane_status_label(lane, awaiting);
+    };
+    use super::workspace_panes::{SessionAttention, resolve_session_attention};
+    let attention = |id| {
+        reg.sessions
+            .iter()
+            .find(|s| s.key == id)
+            .map(|entry| resolve_session_attention(entry, chat_for(id), false))
+            .unwrap_or(SessionAttention::Idle)
+    };
+    let focused = attention(key);
+    let root = if key == reg.root {
+        focused
+    } else {
+        attention(reg.root)
+    };
+    // daemon と UI の選択が異なる場合も、入力待ちは lane の状態判定に先に渡す。
+    let needs_input = awaiting || focused == SessionAttention::You || root == SessionAttention::You;
+    let status = lane_status_label(lane, needs_input);
+    let shown = if focused == SessionAttention::Idle {
+        root
+    } else {
+        focused
+    };
+    match shown {
+        SessionAttention::Active(a) if status.text == "working" => {
+            LaneStatusLabel::new(a.label(), LaneStatusTone::Neutral)
+        }
+        _ => status,
+    }
+}
+
 /// 左サイドバーの lane 行のタイトル（calculation）。lead を示す印は付けず lane 名だけを出す
 /// （lead かどうかは木の位置（project 直下）と太字の lane 名で分かる）。
 pub(crate) fn lane_title_label(lane_name: &str) -> String {
@@ -2478,9 +2526,11 @@ pub(crate) fn build_lane_status_line(
     canvas_unread: u32,
     compact: bool,
 ) -> LaneStatusLine {
-    let now = now
-        .filter(|s| !s.trim().is_empty())
-        .filter(|_| !compact || status.text == "working");
+    let now = now.filter(|s| !s.trim().is_empty()).filter(|_| {
+        !compact
+            || status.text == "working"
+            || super::activity::Activity::reported(status.text).is_some()
+    });
     LaneStatusLine {
         now,
         status,
@@ -2967,7 +3017,7 @@ fn render_pin_deck_cell(
                     .get(&target.address)
                     .copied()
                     .unwrap_or(false);
-                lane_status_label(lane, awaiting).text
+                live_status(shell, lane, awaiting).text
             });
             let state_word = pin_slot_state_word(
                 is_offline,
@@ -4117,7 +4167,7 @@ fn render_focus_lane_item(
     .unwrap_or_else(|| lane_title_label(&lane.address.name));
 
     let status_line = build_lane_status_line(
-        lane_status_label(lane, awaiting),
+        live_status(shell, lane, awaiting),
         now_line.filter(|_| metrics.show_now_line),
         canvas_unread,
         false,
@@ -5549,7 +5599,7 @@ fn render_flat_current_row(
 
     // 2 行目（地ワンライナー）: agent · model · ⑂ branch · (now) · 状態語 · ▣n
     let status_line = build_lane_status_line(
-        lane_status_label(lane, awaiting),
+        live_status(shell, lane, awaiting),
         metrics.show_now_line.then(|| lane_now_text(lane)).flatten(),
         canvas_unread,
         true,
@@ -7372,6 +7422,47 @@ mod tests {
             ]});
         }
         serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn activity_projection_root_prompt_precedes_client_focus_with_idle_daemon_focus() {
+        let mut lane = status_test_lane("running", Some(1), None, None);
+        lane.sessions = Some(serde_json::from_value(serde_json::json!({
+            "root":1, "focused":2, "sessions":[
+                {"key":1,"agent":"codex","mode":"gui","progress":{"phase":"requesting","error":false}},
+                {"key":2,"agent":"codex","mode":"gui","progress":{"phase":"waiting","error":false}},
+                {"key":3,"agent":"codex","mode":"gui","progress":{"phase":"working","now":"testing","error":false}}
+            ]
+        })).unwrap());
+        assert_eq!(session_status(&lane, false, 3, |_| None).text, "you");
+    }
+
+    #[test]
+    fn activity_projection_root_prompt_precedes_focused_testing() {
+        let mut lane = status_test_lane("running", Some(1), None, None);
+        lane.sessions=Some(serde_json::from_value(serde_json::json!({
+            "root":1, "focused":2, "sessions":[
+                {"key":1,"agent":"codex","mode":"gui","progress":{"phase":"requesting","error":false}},
+                {"key":2,"agent":"codex","mode":"gui","progress":{"phase":"working","now":"testing","error":false}}
+            ]
+        })).unwrap());
+        assert_eq!(
+            session_status(&lane, false, 2, |_| None),
+            LaneStatusLabel::new("you", LaneStatusTone::Warning)
+        );
+        lane.sessions.as_mut().unwrap().sessions[0].progress = None;
+        assert_eq!(session_status(&lane, false, 2, |_| None).text, "testing");
+        let mut root = crate::chat::model::ChatState::new();
+        root.fold_event(&serde_json::json!({"kind":"permission_request","request_id":"p","tool_name":"Bash","input":{}}));
+        assert_eq!(
+            session_status(&lane, false, 2, |id| (id == 1).then_some(&root)).text,
+            "you"
+        );
+        root.fold_event(&serde_json::json!({"kind":"permission_cancelled","request_id":"p"}));
+        assert_eq!(
+            session_status(&lane, false, 2, |id| (id == 1).then_some(&root)).text,
+            "testing"
+        );
     }
 
     #[test]
