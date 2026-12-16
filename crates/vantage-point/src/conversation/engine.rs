@@ -107,25 +107,24 @@ impl EngineKind {
 
     pub fn model_choices(self) -> Vec<Choice> {
         match self {
-            // 固定 model ID は陳腐化するため、CLI が最新版へ解決する系列 alias を使う。
-            Self::Claude => Choice::list(&[
-                ("", "Default"),
-                ("fable", "Fable (latest)"),
-                ("opus", "Opus (latest)"),
-                ("sonnet", "Sonnet (latest)"),
-                ("haiku", "Haiku (latest)"),
-            ]),
             Self::Vpcode => super::vpcode_catalog::choices(),
-            Self::Codex | Self::Grok | Self::OpenCode | Self::Agy | Self::Muse => Vec::new(),
+            // Claude は initialize の catalog から投影し、Codex / ACP 系も各 engine の live 設定を読む。
+            Self::Claude | Self::Codex | Self::Grok | Self::OpenCode | Self::Agy | Self::Muse => {
+                Vec::new()
+            }
         }
     }
 
     pub fn effort_choices(self) -> Vec<Choice> {
         match self {
-            Self::Claude => super::claude_settings::ClaudeSettings::effort_choices(),
-            Self::Codex | Self::Grok | Self::OpenCode | Self::Agy | Self::Muse | Self::Vpcode => {
-                Vec::new()
-            }
+            // Claude の effort 候補は選択中 model ごとに initialize catalog から投影する。
+            Self::Claude
+            | Self::Codex
+            | Self::Grok
+            | Self::OpenCode
+            | Self::Agy
+            | Self::Muse
+            | Self::Vpcode => Vec::new(),
         }
     }
 
@@ -464,7 +463,10 @@ mod tests {
         assert!(EngineKind::OpenCode.chat_capable());
         assert!(EngineKind::Agy.chat_capable());
 
-        assert!(!EngineKind::Claude.model_choices().is_empty());
+        assert!(
+            EngineKind::Claude.model_choices().is_empty(),
+            "Claude の model 候補は固定表ではなく initialize catalog から投影する"
+        );
         assert!(EngineKind::Grok.model_choices().is_empty());
         assert!(EngineKind::Codex.model_choices().is_empty());
         assert!(EngineKind::OpenCode.model_choices().is_empty());
@@ -477,17 +479,10 @@ mod tests {
             "vpcode に engine 既定は無いので空 value を載せない"
         );
 
-        assert!(!EngineKind::Claude.effort_choices().is_empty());
-        for k in [
-            EngineKind::Codex,
-            EngineKind::Grok,
-            EngineKind::OpenCode,
-            EngineKind::Agy,
-            EngineKind::Vpcode,
-        ] {
+        for k in EngineKind::ALL {
             assert!(
                 k.effort_choices().is_empty(),
-                "{k:?} は effort picker を出さない"
+                "{k:?} は静的な固定 effort 表を持たない"
             );
         }
 

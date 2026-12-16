@@ -55,24 +55,21 @@ pub async fn build_lanes_snapshot(state: &RepoState) -> Vec<LaneInfo> {
     }
 
     // 下の loop は git subprocess を含み長いので、lock 内で先に集めて保持と適用を分離する。
-    type PerSession<T> = std::collections::HashMap<crate::lane::session_registry::SessionKey, T>;
-    let (activity, acp_configs): (
-        std::collections::HashMap<String, PerSession<u64>>,
-        std::collections::HashMap<
-            String,
-            PerSession<crate::conversation::acp_config::AcpConfigView>,
-        >,
-    ) = {
+    let (activity, acp_configs, claude_catalogs) = {
         let pool = state.lane_pool.read().await;
         (
             lanes
                 .iter()
                 .map(|l| (l.address.to_string(), pool.session_activity(&l.address)))
-                .collect(),
+                .collect::<std::collections::HashMap<_, _>>(),
             lanes
                 .iter()
                 .map(|l| (l.address.to_string(), pool.acp_configs(&l.address)))
-                .collect(),
+                .collect::<std::collections::HashMap<_, _>>(),
+            lanes
+                .iter()
+                .map(|l| (l.address.to_string(), pool.claude_catalog(&l.address)))
+                .collect::<std::collections::HashMap<_, _>>(),
         )
     };
 
@@ -93,6 +90,9 @@ pub async fn build_lanes_snapshot(state: &RepoState) -> Vec<LaneInfo> {
         }
         if let Some(configs) = acp_configs.get(&lane.address.to_string()) {
             super::enrich::apply_acp_configs(lane, configs);
+        }
+        if let Some(catalog) = claude_catalogs.get(&lane.address.to_string()) {
+            super::enrich::apply_claude_catalog(lane, catalog.as_ref());
         }
         apply_conversation_progress(state, lane);
     }
@@ -628,16 +628,22 @@ const RESTART_MAX_ATTEMPTS: u32 = 3;
 const RESTART_BACKOFF_MS: [u64; 2] = [200, 500];
 
 pub(crate) async fn emit_lane_update(state: &RepoState, addr: &LaneAddress) {
-    let (mut info, activity, acp_configs) = {
+    let (mut info, activity, acp_configs, claude_catalog) = {
         let pool = state.lane_pool.read().await;
         let Some(info) = pool.get(addr).cloned() else {
             return;
         };
-        (info, pool.session_activity(addr), pool.acp_configs(addr))
+        (
+            info,
+            pool.session_activity(addr),
+            pool.acp_configs(addr),
+            pool.claude_catalog(addr),
+        )
     };
     super::enrich::refresh_engine_session_id(&mut info);
     super::enrich::apply_session_activity(&mut info, &activity);
     super::enrich::apply_acp_configs(&mut info, &acp_configs);
+    super::enrich::apply_claude_catalog(&mut info, claude_catalog.as_ref());
     apply_conversation_progress(state, &mut info);
     if let Err(e) = state
         .system_event_tx
