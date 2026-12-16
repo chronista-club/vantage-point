@@ -36,6 +36,7 @@ pub const FIELD_RHYTHM_DIRECTION_X: &str = "rhythm.direction.x";
 pub const FIELD_RHYTHM_DIRECTION_Y: &str = "rhythm.direction.y";
 pub const FIELD_AMBIENT_SWEEP_OPACITY: &str = "ambient.sweep.opacity";
 pub const FIELD_AMBIENT_GUIDE_OPACITY: &str = "ambient.guide.opacity";
+pub const FIELD_UI_BUTTON_THICKNESS: &str = "ui.button.thickness";
 pub const FIELD_APP_VERSION: &str = "app.version";
 
 pub const DEFAULT_LRAIL_WIDTH_PX: f32 = 48.0;
@@ -55,6 +56,7 @@ pub const DEFAULT_RHYTHM_BRANCH_REST_BEATS: f32 = 2.0;
 pub const DEFAULT_RHYTHM_GRAVITY: f32 = -1.0;
 pub const DEFAULT_AMBIENT_SWEEP_OPACITY: f32 = 0.83;
 pub const DEFAULT_AMBIENT_GUIDE_OPACITY: f32 = 0.68;
+pub const DEFAULT_UI_BUTTON_THICKNESS: f32 = 3.0;
 
 pub const LRAIL_WIDTH_MIN: f64 = 40.0;
 pub const LRAIL_WIDTH_MAX: f64 = 96.0;
@@ -95,6 +97,8 @@ pub const AMBIENT_SWEEP_OPACITY_MIN: f64 = 0.05;
 pub const AMBIENT_SWEEP_OPACITY_MAX: f64 = 1.0;
 pub const AMBIENT_GUIDE_OPACITY_MIN: f64 = 0.0;
 pub const AMBIENT_GUIDE_OPACITY_MAX: f64 = 1.0;
+pub const UI_BUTTON_THICKNESS_MIN: f64 = 1.0;
+pub const UI_BUTTON_THICKNESS_MAX: f64 = 16.0;
 
 /// Live layout & display values sampled from [`CreoEditorHost`] during `VpShell::render`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -121,6 +125,7 @@ pub(crate) struct EditorMetrics {
     pub(crate) rhythm_dir_y: VerticalFlow,
     pub(crate) ambient_sweep_opacity: f32,
     pub(crate) ambient_guide_opacity: f32,
+    pub(crate) ui_button_thickness: f32,
 }
 
 impl Default for EditorMetrics {
@@ -148,6 +153,7 @@ impl Default for EditorMetrics {
             rhythm_dir_y: VerticalFlow::Down,
             ambient_sweep_opacity: DEFAULT_AMBIENT_SWEEP_OPACITY,
             ambient_guide_opacity: DEFAULT_AMBIENT_GUIDE_OPACITY,
+            ui_button_thickness: DEFAULT_UI_BUTTON_THICKNESS,
         }
     }
 }
@@ -396,6 +402,17 @@ pub(crate) fn vp_editor_fields_with_rrail(
         .group("rhythm")
         .semantic("display")
         .order(21),
+        EditorFieldSpec::number(
+            FIELD_UI_BUTTON_THICKNESS,
+            "厚み",
+            f64::from(DEFAULT_UI_BUTTON_THICKNESS),
+            UI_BUTTON_THICKNESS_MIN,
+            UI_BUTTON_THICKNESS_MAX,
+            1.0,
+        )
+        .group("button")
+        .semantic("layout")
+        .order(22),
         EditorFieldSpec::readonly_text(
             FIELD_APP_VERSION,
             "App Version",
@@ -403,7 +420,7 @@ pub(crate) fn vp_editor_fields_with_rrail(
         )
         .group("app")
         .semantic("info")
-        .order(22),
+        .order(23),
     ]
 }
 
@@ -454,6 +471,51 @@ pub(crate) fn vp_editor_tree() -> Vec<EditorTreeNode> {
                 EditorTreeNode::new("vp-rhythm", "rhythm", "VP Rhythm & Ambient").knob_count(10),
                 EditorTreeNode::new("vp-status-strip", "status", "Status Strip").knob_count(1),
             ]),
+        EditorTreeNode::new("vp-ui", "ui", "UI")
+            .knob_count(1)
+            .children(vec![
+                EditorTreeNode::new("vp-ui-button", "button", "ボタン").knob_count(1),
+            ]),
+    ]
+}
+
+/// `init_vp_editor_host` とテストで共有する `(node_id, field_ids)` の正本テーブル。
+fn vp_editor_node_bindings() -> Vec<(&'static str, Vec<String>)> {
+    vec![
+        (
+            "vp-shell",
+            vec![
+                FIELD_LRAIL_WIDTH.into(),
+                FIELD_SIDEBAR_WIDTH.into(),
+                FIELD_RRAIL_DRAWER_WIDTH.into(),
+            ],
+        ),
+        (
+            "vp-lrail",
+            vec![FIELD_LRAIL_WIDTH.into(), FIELD_LRAIL_ICON_SIZE.into()],
+        ),
+        (
+            "vp-sidebar",
+            vec![
+                FIELD_SIDEBAR_WIDTH.into(),
+                FIELD_SIDEBAR_PADDING.into(),
+                FIELD_SIDEBAR_GAP.into(),
+                FIELD_SHOW_NOW_LINE.into(),
+                FIELD_SHOW_BRANCH_META.into(),
+            ],
+        ),
+        ("vp-terminal", vec![FIELD_TERMINAL_FONT_SIZE.into()]),
+        (
+            "vp-chat",
+            vec![
+                FIELD_CHAT_STATUS_MAX_CHARS.into(),
+                FIELD_CHAT_ACTIVITY_MAX_CHARS.into(),
+            ],
+        ),
+        ("vp-rhythm", vp_rhythm_field_ids()),
+        ("vp-status-strip", vec![FIELD_STATUS_HEIGHT.into()]),
+        ("vp-ui", vec![FIELD_UI_BUTTON_THICKNESS.into()]),
+        ("vp-ui-button", vec![FIELD_UI_BUTTON_THICKNESS.into()]),
     ]
 }
 
@@ -461,38 +523,9 @@ pub(crate) fn vp_editor_tree() -> Vec<EditorTreeNode> {
 #[cfg(test)]
 pub(crate) fn bind_vp_editor_tree_fields(core: &mut creo_ui_gpui::EditorHostCore) {
     core.set_tree(vp_editor_tree());
-    core.bind_node_fields(
-        "vp-shell",
-        vec![
-            FIELD_LRAIL_WIDTH.into(),
-            FIELD_SIDEBAR_WIDTH.into(),
-            FIELD_RRAIL_DRAWER_WIDTH.into(),
-        ],
-    );
-    core.bind_node_fields(
-        "vp-lrail",
-        vec![FIELD_LRAIL_WIDTH.into(), FIELD_LRAIL_ICON_SIZE.into()],
-    );
-    core.bind_node_fields(
-        "vp-sidebar",
-        vec![
-            FIELD_SIDEBAR_WIDTH.into(),
-            FIELD_SIDEBAR_PADDING.into(),
-            FIELD_SIDEBAR_GAP.into(),
-            FIELD_SHOW_NOW_LINE.into(),
-            FIELD_SHOW_BRANCH_META.into(),
-        ],
-    );
-    core.bind_node_fields("vp-terminal", vec![FIELD_TERMINAL_FONT_SIZE.into()]);
-    core.bind_node_fields(
-        "vp-chat",
-        vec![
-            FIELD_CHAT_STATUS_MAX_CHARS.into(),
-            FIELD_CHAT_ACTIVITY_MAX_CHARS.into(),
-        ],
-    );
-    core.bind_node_fields("vp-rhythm", vp_rhythm_field_ids());
-    core.bind_node_fields("vp-status-strip", vec![FIELD_STATUS_HEIGHT.into()]);
+    for (node_id, field_ids) in vp_editor_node_bindings() {
+        core.bind_node_fields(node_id, field_ids);
+    }
 }
 
 fn clamp_chat_max_chars(raw: f32, default: usize) -> usize {
@@ -623,6 +656,12 @@ pub(crate) fn metrics_from_core(core: &creo_ui_gpui::EditorHostCore) -> EditorMe
                 AMBIENT_GUIDE_OPACITY_MIN as f32,
                 AMBIENT_GUIDE_OPACITY_MAX as f32,
             ),
+        ui_button_thickness: clamp_knob(
+            core.get_f32(FIELD_UI_BUTTON_THICKNESS, defaults.ui_button_thickness),
+            defaults.ui_button_thickness,
+            UI_BUTTON_THICKNESS_MIN,
+            UI_BUTTON_THICKNESS_MAX,
+        ),
     }
 }
 
@@ -647,38 +686,9 @@ pub(crate) fn init_vp_editor_host<T>(
     let host = cx.new(|cx| {
         let mut host = CreoEditorHost::new(config, fields, cx);
         host.set_tree(vp_editor_tree(), cx);
-        host.bind_node_fields(
-            "vp-shell",
-            vec![
-                FIELD_LRAIL_WIDTH.into(),
-                FIELD_SIDEBAR_WIDTH.into(),
-                FIELD_RRAIL_DRAWER_WIDTH.into(),
-            ],
-        );
-        host.bind_node_fields(
-            "vp-lrail",
-            vec![FIELD_LRAIL_WIDTH.into(), FIELD_LRAIL_ICON_SIZE.into()],
-        );
-        host.bind_node_fields(
-            "vp-sidebar",
-            vec![
-                FIELD_SIDEBAR_WIDTH.into(),
-                FIELD_SIDEBAR_PADDING.into(),
-                FIELD_SIDEBAR_GAP.into(),
-                FIELD_SHOW_NOW_LINE.into(),
-                FIELD_SHOW_BRANCH_META.into(),
-            ],
-        );
-        host.bind_node_fields("vp-terminal", vec![FIELD_TERMINAL_FONT_SIZE.into()]);
-        host.bind_node_fields(
-            "vp-chat",
-            vec![
-                FIELD_CHAT_STATUS_MAX_CHARS.into(),
-                FIELD_CHAT_ACTIVITY_MAX_CHARS.into(),
-            ],
-        );
-        host.bind_node_fields("vp-rhythm", vp_rhythm_field_ids());
-        host.bind_node_fields("vp-status-strip", vec![FIELD_STATUS_HEIGHT.into()]);
+        for (node_id, field_ids) in vp_editor_node_bindings() {
+            host.bind_node_fields(node_id, field_ids);
+        }
         host
     });
     cx.set_creo_editor_host(host.clone());
@@ -1038,5 +1048,82 @@ mod tests {
             value: json!(900.0),
         });
         assert_eq!(metrics_from_core(&core).rrail_drawer_width, 560.0);
+    }
+
+    // mem_1Ci5w5Uyh1SYUADwfm2csG: Inspector >> UI >> ボタン >> 厚み（default: 3, min/max: 1..=16）
+    #[test]
+    fn ui_button_thickness_knob_binds_to_vp_ui_tree_with_defaults_and_clamping() {
+        assert_eq!(FIELD_UI_BUTTON_THICKNESS, "ui.button.thickness");
+        assert_eq!(DEFAULT_UI_BUTTON_THICKNESS, 3.0);
+        assert_eq!(UI_BUTTON_THICKNESS_MIN, 1.0);
+        assert_eq!(UI_BUTTON_THICKNESS_MAX, 16.0);
+
+        let fields = vp_editor_fields(DEFAULT_SIDEBAR_WIDTH_PX);
+        let field = fields
+            .iter()
+            .find(|f| f.id == FIELD_UI_BUTTON_THICKNESS)
+            .expect("ui.button.thickness field");
+        assert_eq!(field.label, "厚み");
+        assert_eq!(field.initial, json!(3.0));
+        assert_eq!(field.group.as_deref(), Some("button"));
+        assert_eq!(field.semantic, "layout");
+        let constraints = field.constraints.as_ref().expect("constraints");
+        assert_eq!(constraints.min, Some(1.0));
+        assert_eq!(constraints.max, Some(16.0));
+        assert_eq!(constraints.step, Some(1.0));
+
+        let tree = vp_editor_tree();
+        let ui_node = tree.iter().find(|n| n.id == "vp-ui").expect("vp-ui node");
+        assert_eq!(ui_node.component_id, "ui");
+        assert_eq!(ui_node.label, "UI");
+        assert_eq!(ui_node.knob_count, 1);
+        let btn_node = ui_node
+            .children
+            .iter()
+            .find(|n| n.id == "vp-ui-button")
+            .expect("vp-ui-button child node");
+        assert_eq!(btn_node.component_id, "button");
+        assert_eq!(btn_node.label, "ボタン");
+        assert_eq!(btn_node.knob_count, 1);
+
+        assert_eq!(EditorMetrics::default().ui_button_thickness, 3.0);
+
+        let mut core = EditorHostCore::new(fields);
+        bind_vp_editor_tree_fields(&mut core);
+        assert_eq!(metrics_from_core(&core).ui_button_thickness, 3.0);
+
+        for target_id in ["vp-ui", "vp-ui-button"] {
+            let _ = core.apply_inbound(SurfaceInbound::SelectNode {
+                id: target_id.into(),
+            });
+            let sel = core.selection().expect("selection should be populated");
+            assert_eq!(sel.target_id, target_id);
+            assert_eq!(sel.field_ids, vec![FIELD_UI_BUTTON_THICKNESS.to_string()]);
+        }
+
+        // 1..=16（step 1）の範囲でライブ反映・クランプされる
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_UI_BUTTON_THICKNESS.into(),
+            value: json!(7.0),
+        });
+        assert_eq!(metrics_from_core(&core).ui_button_thickness, 7.0);
+
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_UI_BUTTON_THICKNESS.into(),
+            value: json!(0.0),
+        });
+        assert_eq!(metrics_from_core(&core).ui_button_thickness, 1.0);
+
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_UI_BUTTON_THICKNESS.into(),
+            value: json!(32.0),
+        });
+        assert_eq!(metrics_from_core(&core).ui_button_thickness, 16.0);
+
+        // Reset で既定値 3.0 に戻る
+        let _ = core.apply_inbound(SurfaceInbound::Reset {
+            id: Some(FIELD_UI_BUTTON_THICKNESS.into()),
+        });
+        assert_eq!(metrics_from_core(&core).ui_button_thickness, 3.0);
     }
 }

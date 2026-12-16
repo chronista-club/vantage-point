@@ -11,7 +11,7 @@
 //! - [`engine_strip`]: Composer 直上の Engine Control Strip（Context スピードメーター +
 //!   engine 設定チップ + その場で上に開く選択肢）。
 //! - [`composer_input`]: Pattern B の 2 段デッキ上段（`CreoTextarea`）の高さ計算と動的 `max_rows` 適用。
-//! - [`guided_button`]: Pattern B の 2 段デッキ下段で使う 2 要素ガイド枠タクタイルボタン（Well + Cap）。
+//! - [`guided_button`]: Pattern B の 2 段デッキ下段で使うアウトライン着地タクタイルボタン（中空アウトライン + 押せる本体）。
 
 pub mod composer_input;
 pub mod engine_strip;
