@@ -90,6 +90,13 @@ pub fn format_subagent_log(entries: &[SubagentEntry], max_chars: usize) -> Strin
 #[must_use]
 pub fn subagent_chip_label(running: &[RunningSubagent]) -> String {
     let n = running.len();
+    let activity = |agent: &RunningSubagent| agent.task.as_ref().and_then(super::activity::child);
+    if let Some(a) = running.first().and_then(activity)
+        && n > 1
+        && running.iter().all(|r| activity(r) == Some(a))
+    {
+        return format!("{} ×{n}", a.label());
+    }
     let head = format!("{n} subagent{} running", if n == 1 { "" } else { "s" });
     match running.first() {
         Some(first) if !first.title.trim().is_empty() => {
@@ -203,9 +210,16 @@ fn render_subagent_card(
         .items_center()
         .gap(logical_px(4.0))
         .child(
-            CreoPill::new(o.status.label())
-                .variant(status_pill_variant(o.status))
-                .size(CreoPillSize::S),
+            CreoPill::new(if o.status == SubagentRunStatus::Running {
+                o.task
+                    .as_ref()
+                    .and_then(super::activity::child)
+                    .map_or("working", |a| a.label())
+            } else {
+                o.status.label()
+            })
+            .variant(status_pill_variant(o.status))
+            .size(CreoPillSize::S),
         );
     if let Some(t) = o.subagent_type.as_deref() {
         meta = meta.child(
@@ -371,6 +385,26 @@ mod tests {
             role: role.to_string(),
             text: text.to_string(),
         }
+    }
+
+    #[test]
+    fn activity_projection_groups_only_matching_live_children() {
+        let child = RunningSubagent {
+            call_id: "a".into(),
+            title: "A".into(),
+            task: Some(SubagentTaskView {
+                status: "running".into(),
+                subagent_type: Some("reviewer".into()),
+                ..Default::default()
+            }),
+        };
+        let mut agents = vec![child.clone(), child];
+        agents[1].call_id = "b".into();
+        assert_eq!(subagent_chip_label(&agents), "reviewing ×2");
+        agents[1].task.as_mut().unwrap().last_tool_name = Some("Grep".into());
+        assert_eq!(subagent_chip_label(&agents), "reviewing ×2");
+        agents[1].task.as_mut().unwrap().subagent_type = Some("checker".into());
+        assert!(!subagent_chip_label(&agents).contains("×2"));
     }
 
     #[test]

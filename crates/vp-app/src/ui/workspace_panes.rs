@@ -195,6 +195,7 @@ pub(crate) fn apply_tab_click(
 pub(crate) enum SessionAttention {
     /// いま動いている（turn 実行中・送信中・progress が working）
     Working,
+    Active(super::activity::Activity),
     /// 止まって待っている
     Idle,
     /// 人の手が要る（質問・権限確認に未回答、progress が requesting、通知の awaiting）
@@ -206,6 +207,7 @@ impl SessionAttention {
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Working => "working",
+            Self::Active(a) => a.label(),
             Self::Idle => "idle",
             Self::You => "you",
         }
@@ -215,7 +217,7 @@ impl SessionAttention {
     #[must_use]
     pub(crate) const fn presence(self) -> PresenceState {
         match self {
-            Self::Working => PresenceState::Reconnecting,
+            Self::Working | Self::Active(_) => PresenceState::Reconnecting,
             Self::Idle => PresenceState::Online,
             Self::You => PresenceState::Grace,
         }
@@ -251,7 +253,16 @@ pub(crate) fn resolve_session_attention(
                     .is_some_and(|s| s.status != crate::chat::model::SubmissionStatus::Failed)
         })
     {
-        return SessionAttention::Working;
+        let reported = entry
+            .progress
+            .as_ref()
+            .filter(|p| p.phase == "working")
+            .and_then(|p| p.now.as_deref())
+            .and_then(super::activity::Activity::reported);
+        return gui_chat
+            .and_then(super::activity::current)
+            .or(reported)
+            .map_or(SessionAttention::Working, SessionAttention::Active);
     }
     SessionAttention::Idle
 }
@@ -405,6 +416,28 @@ mod tests {
             None
         );
         assert_eq!(visible_session_keys(&layout), vec![2]);
+    }
+
+    #[test]
+    fn activity_projection_follows_tool_lifetime_and_attention() {
+        let mut chat = ChatState::default();
+        let s = entry(1, "codex", "gui", Some("working"));
+        chat.fold_event(&serde_json::json!({"kind":"tool_call","id":"t","name":"shell","input":{"command":"/bin/zsh -lc 'mise run test'"}}));
+        assert_eq!(
+            resolve_session_attention(&s, Some(&chat), false).label(),
+            "testing"
+        );
+        assert_eq!(
+            resolve_session_attention(&s, Some(&chat), true).label(),
+            "you"
+        );
+        chat.fold_event(
+            &serde_json::json!({"kind":"tool_call_update","tool_use_id":"t","content":""}),
+        );
+        assert_eq!(
+            resolve_session_attention(&s, Some(&chat), false).label(),
+            "working"
+        );
     }
 
     #[test]
