@@ -39,7 +39,7 @@ pub(crate) const COMPOSER_TEXTAREA_BLEED_X_PX: f32 =
 
 /// デッキのうち、入力欄の文字領域以外が使う高さ:
 /// textarea の上下 padding（`SPACING_S` × 2）と自前枠（1px × 2）から押し出し（2px × 2）を引いた残り
-/// + 器の上の inset 1px + 区切り線 1px + ボタン段（ボタン 34px + 上下 `SPACING_XS`）+ デッキ外枠の上下 1px。
+/// + 器の上の inset 1px + 区切り線 1px + ボタン段（ボタン 32px + 上下 `SPACING_XS`）+ デッキ外枠の上下 1px。
 pub(crate) const COMPOSER_DECK_CHROME_BUDGET_PX: f32 = tokens::SPACING_S * 2.0 + 2.0
     - COMPOSER_TEXTAREA_BLEED_Y_PX * 2.0
     + COMPOSER_INPUT_INSET_PX
@@ -133,8 +133,8 @@ mod tests {
     #[test]
     fn chrome_budget_matches_the_deck_layout() {
         // 14（textarea の padding 16 + 自前枠 2 − 押し出し 4）+ 1（器の上の inset）+ 1（区切り線）
-        // + 34（ボタン）+ 8（ボタン段の上下余白）+ 2（外枠）
-        assert!((CHROME - 60.0).abs() < 1e-5, "chrome={CHROME}");
+        // + 32（ボタン）+ 8（ボタン段の上下余白）+ 2（外枠）
+        assert!((CHROME - 58.0).abs() < 1e-5, "chrome={CHROME}");
     }
 
     #[test]
