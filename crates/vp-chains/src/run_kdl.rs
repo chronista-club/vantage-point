@@ -4,26 +4,30 @@
 //! run (run-id)"0001797306312671-1a2b3c4d" chain=check slot=check version=1 detached=#true {
 //!     label Check
 //!     repo-root (path)"/Users/me/repos/vantage-point"
-//!     (failed)state "exit code 2" phase=(phase-index)1 exit=(exit-code)2
+//!     (failed)state "exit code 2" phase=(phase-index)1 round=(round)2 exit=(exit-code)2
 //!     timestamps created=(epoch-ms)1797306312671 started=(epoch-ms)1797306312700
 //!     worker (pid)51234
-//!     launchd club.chronista.vantage-point.swap.x
+//!     launchd club.chronista.vantage-point.chain.x
 //!     log-path (path)"/Users/me/.local/state/vp/swap/x.log"
 //!     notify (wire-addr)"agent@vantage-point/lane"
 //!     lease until=(epoch-ms)1797308112671
-//!     phase check label=Check {
+//!     resume phase=(phase-index)1 round=(round)4 ceiling=(round)6
+//!     link "next:chain"
+//!     phase check label=Check max-rounds=(round)3 reborn-exit=(exit-code)75 on-done=exit on-failed=fix {
 //!         cmd mise run check
 //!         env RUST_LOG info
 //!     }
 //! }
 //! ```
 //!
-//! - 状態のバリアントは `state` ノードの型注釈（`(queued)` / `(running)` / `(succeeded)` / `(failed)` /
-//!   `(cancelled)`）で書く。無い・知らない注釈は壊れた run として扱う
+//! - 状態のバリアントは `state` ノードの型注釈（`(queued)` / `(running)` / `(reborn)` / `(succeeded)` /
+//!   `(failed)` / `(cancelled)`）で書く。無い・知らない注釈は壊れた run として扱う
+//! - `(running)state` の `round` / `ceiling` は 1 なら書かない（読む時も省略は 1。旧形式と同じ形）。
+//!   `(reborn)state` は一時停止の位置なので 3 つとも必ず書き、注記があれば引数に置く
 //! - 値の型注釈（`(epoch-ms)` など）は読む時は省略してよい。付いていれば期待する名前と一致しなければ壊れている
 //! - `env` は 1 組 1 ノードの引数形式（`env "KEY" "VALUE"`）。property 名に使えない key でもそのまま往復する
 //! - 文字列の引用・エスケープはすべて club-kdl に任せる（ここでは書かない）。識別子として書ける値は引用符なしになる
-//! - 任意の欄（`Option` / 空の `cmd` / 空の `env` / `detached=#false`）は書かない
+//! - 任意の欄（`Option` / 空の `cmd` / 空の `env` / `detached=#false` / 既定の `max-rounds=1` / 空の `link`）は書かない
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -31,7 +35,7 @@ use std::path::PathBuf;
 
 use club_kdl::{Document, Entry, Node, Value};
 
-use crate::run::{ChainRun, ChainRunState, RUN_FORMAT_VERSION, RunPhase};
+use crate::run::{ChainRun, ChainRunState, RUN_FORMAT_VERSION, RunCursor, RunPhase};
 
 // 型注釈の名前（読み手が `cat` で見て分かるドメインの型）
 const TY_RUN_ID: &str = "run-id";
@@ -41,9 +45,11 @@ const TY_EXIT_CODE: &str = "exit-code";
 const TY_EPOCH_MS: &str = "epoch-ms";
 const TY_PID: &str = "pid";
 const TY_WIRE_ADDR: &str = "wire-addr";
+const TY_ROUND: &str = "round";
 
 const ST_QUEUED: &str = "queued";
 const ST_RUNNING: &str = "running";
+const ST_REBORN: &str = "reborn";
 const ST_SUCCEEDED: &str = "succeeded";
 const ST_FAILED: &str = "failed";
 const ST_CANCELLED: &str = "cancelled";
@@ -105,21 +111,43 @@ fn leaf(name: &str, entries: Vec<Entry<'static>>) -> Node<'static> {
     n
 }
 
+/// `phase=… round=… ceiling=…`（`skip_ones` なら 1 の round / ceiling を書かない）。
+fn push_cursor(e: &mut Vec<Entry<'static>>, c: RunCursor, skip_ones: bool) {
+    e.push(typed(
+        Some("phase"),
+        TY_PHASE_INDEX,
+        int(c.phase_index as u64),
+    ));
+    for (key, v) in [("round", c.round), ("ceiling", c.ceiling)] {
+        if !(skip_ones && v == 1) {
+            e.push(typed(Some(key), TY_ROUND, int(v)));
+        }
+    }
+}
+
 fn encode_state(state: &ChainRunState) -> Node<'static> {
     let mut n = Node::new("state");
     let ty = match state {
         ChainRunState::Queued => ST_QUEUED,
-        ChainRunState::Running { phase_index } => {
-            n.entries_mut().push(typed(
-                Some("phase"),
-                TY_PHASE_INDEX,
-                int(*phase_index as u64),
-            ));
+        ChainRunState::Running { .. } => {
+            if let Some(c) = state.cursor() {
+                push_cursor(n.entries_mut(), c, true);
+            }
             ST_RUNNING
+        }
+        ChainRunState::Reborn { note, .. } => {
+            if let Some(note) = note {
+                n.entries_mut().push(Entry::arg(s(note)));
+            }
+            if let Some(c) = state.cursor() {
+                push_cursor(n.entries_mut(), c, false);
+            }
+            ST_REBORN
         }
         ChainRunState::Succeeded => ST_SUCCEEDED,
         ChainRunState::Failed {
             phase_index,
+            round,
             exit_code,
             error,
         } => {
@@ -127,6 +155,9 @@ fn encode_state(state: &ChainRunState) -> Node<'static> {
             e.push(Entry::arg(s(error)));
             if let Some(i) = phase_index {
                 e.push(typed(Some("phase"), TY_PHASE_INDEX, int(*i as u64)));
+            }
+            if let Some(r) = round {
+                e.push(typed(Some("round"), TY_ROUND, int(*r)));
             }
             if let Some(c) = exit_code {
                 e.push(typed(Some("exit"), TY_EXIT_CODE, int(*c)));
@@ -141,7 +172,20 @@ fn encode_state(state: &ChainRunState) -> Node<'static> {
 
 fn encode_phase(p: &RunPhase) -> Node<'static> {
     let mut n = leaf("phase", vec![Entry::arg(s(&p.id))]);
-    n.entries_mut().push(Entry::prop("label", s(&p.label)));
+    let e = n.entries_mut();
+    e.push(Entry::prop("label", s(&p.label)));
+    if p.max_rounds != 1 {
+        e.push(typed(Some("max-rounds"), TY_ROUND, int(p.max_rounds)));
+    }
+    if let Some(code) = p.reborn_exit {
+        e.push(typed(Some("reborn-exit"), TY_EXIT_CODE, int(code)));
+    }
+    if let Some(t) = &p.on_done {
+        e.push(Entry::prop("on-done", s(t)));
+    }
+    if let Some(t) = &p.on_failed {
+        e.push(Entry::prop("on-failed", s(t)));
+    }
     if !p.cmd.is_empty() {
         n.children_mut().push(leaf(
             "cmd",
@@ -170,6 +214,10 @@ pub fn encode_run(run: &ChainRun) -> Result<String, String> {
         root.entries_mut()
             .push(Entry::prop("detached", Value::Bool(true)));
     }
+    if run.link_depth > 0 {
+        root.entries_mut()
+            .push(Entry::prop("link-depth", int(run.link_depth)));
+    }
     let c = root.children_mut();
     c.push(leaf("label", vec![Entry::arg(s(&run.label))]));
     c.push(leaf(
@@ -186,6 +234,7 @@ pub fn encode_run(run: &ChainRun) -> Result<String, String> {
         ("started", run.started_at_ms),
         ("phase-started", run.phase_started_at_ms),
         ("finished", run.finished_at_ms),
+        ("resumed", run.resumed_at_ms),
     ] {
         if let Some(ms) = v {
             ts.push(typed(Some(key), TY_EPOCH_MS, int(ms)));
@@ -213,6 +262,16 @@ pub fn encode_run(run: &ChainRun) -> Result<String, String> {
             vec![typed(Some("until"), TY_EPOCH_MS, int(until))],
         ));
     }
+    if let Some(at) = run.resume_at {
+        let mut e = Vec::new();
+        push_cursor(&mut e, at, false);
+        c.push(leaf("resume", e));
+    }
+    c.extend(
+        run.links
+            .iter()
+            .map(|l| leaf("link", vec![Entry::arg(s(l))])),
+    );
     c.extend(run.phases.iter().map(encode_phase));
     Ok(Document::from_nodes(vec![root]).to_string())
 }
@@ -278,20 +337,50 @@ fn opt_prop_int<T: TryFrom<i128>>(node: &Node<'_>, key: &str, ty: &str) -> R<Opt
         .transpose()
 }
 
+/// `phase=… round=… ceiling=…` を読む。`default_ones` なら round / ceiling の省略は 1（無ければ壊れている）。
+fn decode_cursor(node: &Node<'_>, at: &str, default_ones: bool) -> R<RunCursor> {
+    let phase_index = opt_prop_int(node, "phase", TY_PHASE_INDEX)?
+        .ok_or_else(|| format!("{at} に phase が無い"))?;
+    let pick = |key: &str| -> R<u32> {
+        match opt_prop_int::<u32>(node, key, TY_ROUND)? {
+            Some(0) => Err(format!("{at} の {key} は 1 以上")),
+            Some(v) => Ok(v),
+            None if default_ones => Ok(1),
+            None => Err(format!("{at} に {key} が無い")),
+        }
+    };
+    let round = pick("round")?;
+    let ceiling = pick("ceiling")?;
+    Ok(RunCursor {
+        phase_index,
+        round,
+        ceiling,
+    })
+}
+
 fn decode_state(node: &Node<'_>) -> R<ChainRunState> {
     let ty = node
         .ty()
         .ok_or("state に状態の型注釈（(running) など）が無い")?;
     match ty {
         ST_QUEUED => Ok(ChainRunState::Queued),
-        ST_RUNNING => {
-            let phase_index = opt_prop_int(node, "phase", TY_PHASE_INDEX)?
-                .ok_or("(running)state に phase が無い")?;
-            Ok(ChainRunState::Running { phase_index })
+        ST_RUNNING => Ok(decode_cursor(node, "(running)state", true)?.running()),
+        ST_REBORN => {
+            let c = decode_cursor(node, "(reborn)state", false)?;
+            let note = nth_arg(node, 0)
+                .map(|e| as_str(e, None, "(reborn)state の注記"))
+                .transpose()?;
+            Ok(ChainRunState::Reborn {
+                phase_index: c.phase_index,
+                round: c.round,
+                ceiling: c.ceiling,
+                note,
+            })
         }
         ST_SUCCEEDED => Ok(ChainRunState::Succeeded),
         ST_FAILED => Ok(ChainRunState::Failed {
             phase_index: opt_prop_int(node, "phase", TY_PHASE_INDEX)?,
+            round: opt_prop_int(node, "round", TY_ROUND)?,
             exit_code: opt_prop_int(node, "exit", TY_EXIT_CODE)?,
             error: req_str(node, 0, None, "(failed)state のエラー文")?,
         }),
@@ -307,6 +396,19 @@ fn decode_phase(node: &Node<'_>) -> R<RunPhase> {
         Some(e) => as_str(e, None, "phase の label")?,
         None => id.clone(),
     };
+    let max_rounds = match opt_prop_int::<u32>(node, "max-rounds", TY_ROUND)? {
+        Some(0) => return Err("phase の max-rounds は 1 以上".into()),
+        Some(n) => n,
+        None => 1,
+    };
+    let reborn_exit = opt_prop_int(node, "reborn-exit", TY_EXIT_CODE)?;
+    let route = |key: &str| {
+        prop(node, key)
+            .map(|e| as_str(e, None, &format!("phase の {key}")))
+            .transpose()
+    };
+    let on_done = route("on-done")?;
+    let on_failed = route("on-failed")?;
     let mut cmd = Vec::new();
     let mut env = BTreeMap::new();
     for child in node.children() {
@@ -336,6 +438,10 @@ fn decode_phase(node: &Node<'_>) -> R<RunPhase> {
         label,
         cmd,
         env,
+        max_rounds,
+        reborn_exit,
+        on_done,
+        on_failed,
     })
 }
 
@@ -386,6 +492,11 @@ pub fn decode_run(text: &str) -> Result<ChainRun, String> {
         None => false,
     };
 
+    let link_depth = match prop(run, "link-depth") {
+        Some(e) => as_int(e, None, "run の link-depth")?,
+        None => 0,
+    };
+
     let label = match single(run, "label")? {
         Some(e) => as_str(e, None, "label")?,
         None => chain_id.clone(),
@@ -426,6 +537,20 @@ pub fn decode_run(text: &str) -> Result<ChainRun, String> {
         .children_named("phase")
         .map(decode_phase)
         .collect::<R<Vec<_>>>()?;
+    let resume_at = match run.child("resume") {
+        Some(n) => {
+            check_node_ty(n)?;
+            Some(decode_cursor(n, "resume", false)?)
+        }
+        None => None,
+    };
+    let links = run
+        .children_named("link")
+        .map(|n| {
+            check_node_ty(n)?;
+            req_str(n, 0, None, "link の chain id")
+        })
+        .collect::<R<Vec<_>>>()?;
 
     Ok(ChainRun {
         version,
@@ -446,6 +571,10 @@ pub fn decode_run(text: &str) -> Result<ChainRun, String> {
         log_path,
         notify_to,
         lease_until_ms,
+        links,
+        resume_at,
+        resumed_at_ms: opt_prop_int(ts, "resumed", TY_EPOCH_MS)?,
+        link_depth,
     })
 }
 
@@ -473,6 +602,10 @@ mod tests {
             log_path: None,
             notify_to: None,
             lease_until_ms: None,
+            links: vec![],
+            resume_at: None,
+            resumed_at_ms: None,
+            link_depth: 0,
         }
     }
 
@@ -486,6 +619,10 @@ mod tests {
                 label: "Check".into(),
                 cmd: vec!["mise".into(), "run".into(), "check".into()],
                 env,
+                max_rounds: 3,
+                reborn_exit: Some(75),
+                on_done: Some("exit".into()),
+                on_failed: Some("fix".into()),
             }],
             started_at_ms: Some(1_797_306_312_700),
             phase_started_at_ms: Some(1_797_306_312_800),
@@ -495,8 +632,17 @@ mod tests {
             log_path: Some(PathBuf::from("/s/swap/x.log")),
             notify_to: Some("agent@vantage-point/lane".into()),
             lease_until_ms: Some(1_797_308_112_671),
+            links: vec!["next:chain".into(), "test".into()],
+            resume_at: Some(RunCursor {
+                phase_index: 0,
+                round: 4,
+                ceiling: 6,
+            }),
+            resumed_at_ms: Some(1_797_306_313_100),
+            link_depth: 2,
             ..minimal(ChainRunState::Failed {
                 phase_index: Some(1),
+                round: Some(2),
                 exit_code: Some(-2),
                 error: "exit code 2".into(),
             })
@@ -512,16 +658,40 @@ mod tests {
     fn every_state_variant_round_trips() {
         for state in [
             ChainRunState::Queued,
-            ChainRunState::Running { phase_index: 0 },
-            ChainRunState::Running { phase_index: 7 },
+            ChainRunState::running(0),
+            ChainRunState::running(7),
+            ChainRunState::Running {
+                phase_index: 1,
+                round: 2,
+                ceiling: 3,
+            },
+            ChainRunState::Running {
+                phase_index: 1,
+                round: 1,
+                ceiling: 32,
+            },
+            ChainRunState::Reborn {
+                phase_index: 1,
+                round: 3,
+                ceiling: 3,
+                note: None,
+            },
+            ChainRunState::Reborn {
+                phase_index: 0,
+                round: 1,
+                ceiling: 1,
+                note: Some("exit code 75 \"again\"".into()),
+            },
             ChainRunState::Succeeded,
             ChainRunState::Failed {
                 phase_index: None,
+                round: None,
                 exit_code: None,
                 error: String::new(),
             },
             ChainRunState::Failed {
                 phase_index: Some(1),
+                round: Some(4),
                 exit_code: Some(i32::MIN),
                 error: "x".into(),
             },
@@ -538,15 +708,19 @@ mod tests {
     fn output_is_typed_and_omits_absent_fields() {
         let text = encode_run(&full()).unwrap();
         for want in [
-            "run (run-id)\"0001797306312671-1a2b3c4d\" chain=check slot=check version=1 detached=#true {",
+            "run (run-id)\"0001797306312671-1a2b3c4d\" chain=check slot=check version=1 detached=#true link-depth=2 {",
             "    repo-root (path)\"/r\"",
-            "    (failed)state \"exit code 2\" phase=(phase-index)1 exit=(exit-code)-2",
+            "    (failed)state \"exit code 2\" phase=(phase-index)1 round=(round)2 exit=(exit-code)-2",
             "created=(epoch-ms)1797306312671",
             "phase-started=(epoch-ms)1797306312800",
+            "resumed=(epoch-ms)1797306313100",
             "    worker (pid)51234",
             "    notify (wire-addr)\"agent@vantage-point/lane\"",
             "    lease until=(epoch-ms)1797308112671",
-            "    phase check label=Check {",
+            "    resume phase=(phase-index)0 round=(round)4 ceiling=(round)6",
+            "    link next:chain",
+            "    link test",
+            "    phase check label=Check max-rounds=(round)3 reborn-exit=(exit-code)75 on-done=exit on-failed=fix {",
             "        cmd mise run check",
             "        env RUST_LOG info",
         ] {
@@ -556,8 +730,90 @@ mod tests {
         assert!(text.contains("    (queued)state\n"), "{text}");
         for absent in [
             "detached", "worker", "launchd", "log-path", "notify", "lease", "started", "phase ",
+            "resume", "link", "round",
         ] {
             assert!(!text.contains(absent), "{absent:?} は書かない:\n{text}");
+        }
+        // 1 周目・上限 1 の Running は旧形式と同じ形（round / ceiling を書かない）
+        let text = encode_run(&minimal(ChainRunState::running(2))).unwrap();
+        assert!(
+            text.contains("    (running)state phase=(phase-index)2\n"),
+            "{text}"
+        );
+        let text = encode_run(&minimal(ChainRunState::Reborn {
+            phase_index: 1,
+            round: 3,
+            ceiling: 3,
+            note: Some("again".into()),
+        }))
+        .unwrap();
+        assert!(
+            text.contains(
+                "    (reborn)state again phase=(phase-index)1 round=(round)3 ceiling=(round)3\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn spiral_fields_decode_with_back_compat_and_are_validated() {
+        let base = "run (run-id)\"r1\" chain=c slot=s { repo-root \"/r\"; STATE; timestamps created=1; EXTRA }";
+        let doc = |st: &str, extra: &str| base.replace("STATE", st).replace("EXTRA", extra);
+        // 旧形式の (running)state（round / ceiling なし）は 1 周目・上限 1
+        let old = decode_run(&doc("(running)state phase=(phase-index)1", "")).unwrap();
+        assert_eq!(old.state, ChainRunState::running(1));
+        assert!(old.links.is_empty() && old.resume_at.is_none());
+        let r = decode_run(&doc(
+            "(running)state phase=1 round=(round)2 ceiling=(round)3",
+            "link a; link \"b:c\"; phase p max-rounds=3 { cmd x; }",
+        ))
+        .unwrap();
+        assert_eq!(
+            r.state,
+            ChainRunState::Running {
+                phase_index: 1,
+                round: 2,
+                ceiling: 3
+            }
+        );
+        assert_eq!(r.links, vec!["a", "b:c"]);
+        assert_eq!(r.phases[0].max_rounds, 3);
+        for (st, extra, why) in [
+            (
+                "(reborn)state phase=1 round=3",
+                "",
+                "reborn に ceiling が無い",
+            ),
+            (
+                "(reborn)state phase=1 ceiling=3",
+                "",
+                "reborn に round が無い",
+            ),
+            ("(running)state phase=1 round=0", "", "round が 0"),
+            (
+                "(running)state phase=1 round=(pid)2",
+                "",
+                "round の注釈違い",
+            ),
+            (
+                "(queued)state",
+                "resume phase=1 round=2;",
+                "resume に ceiling が無い",
+            ),
+            ("(queued)state", "link;", "link に id が無い"),
+            ("(queued)state", "(x)link a;", "link の注釈"),
+            (
+                "(queued)state",
+                "phase p max-rounds=0 { cmd x; }",
+                "max-rounds が 0",
+            ),
+            (
+                "(queued)state",
+                "phase p reborn-exit=(pid)75 { cmd x; }",
+                "reborn-exit の注釈違い",
+            ),
+        ] {
+            assert!(decode_run(&doc(st, extra)).is_err(), "{why}");
         }
     }
 
@@ -598,16 +854,19 @@ mod tests {
                 label: String::new(),
                 cmd: nasty.iter().map(|s| (*s).to_string()).collect(),
                 env,
+                max_rounds: 32,
+                reborn_exit: Some(255),
+                on_done: Some(nasty[4].to_string()),
+                on_failed: Some(nasty[16].to_string()),
             },
             RunPhase {
-                id: "empty".into(),
-                label: "Empty".into(),
                 cmd: vec![String::new()],
-                env: BTreeMap::new(),
+                ..RunPhase::external("empty".into(), "Empty".into())
             },
         ];
         run.state = ChainRunState::Failed {
             phase_index: Some(usize::MAX >> 12),
+            round: Some(u32::MAX),
             exit_code: None,
             error: nasty.join("\n"),
         };
@@ -629,7 +888,7 @@ mod tests {
             }
         "#;
         let run = decode_run(bare).unwrap();
-        assert_eq!(run.state, ChainRunState::Running { phase_index: 0 });
+        assert_eq!(run.state, ChainRunState::running(0));
         assert_eq!(run.label, "c", "label が無ければ chain id");
         assert_eq!(run.version, RUN_FORMAT_VERSION);
         assert_eq!(run.worker_pid, Some(9));

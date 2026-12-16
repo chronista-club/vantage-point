@@ -8,23 +8,29 @@
 //! - [`discover`]: `.vp.kdl` の `chain` と `.vp/{chains,tasks}/*.luau` を集める（mise tasks は取り込まない）
 //! - [`run`]: run の FSM・置き場（アトミック保存、幽霊回収、旧 `.json` の読み取り互換）
 //! - [`run_kdl`]: run の状態ファイル（`runs/<run_id>.kdl`、型注釈付き KDL v2）の形
-//! - [`handoff`]: launchd に引き渡した run（swap の detached job）の書き手 — `vp chain swap-*` の本体
+//! - [`topology`]: 輪（phase）の繋ぎ方 — `club-nostos` と合意した純粋ルーティング核（螺旋の Reborn・
+//!   上限での一時停止・リカバリの輪）
+//! - [`detached`]: `detached = true` の worker を launchd の job として切り離す（macOS）
 //! - [`liveness`]: worker の pid / launchd job の生存確認
-//! - [`worker`]: enqueue と隔離 worker、cancel / clear
-//! - [`driver`]: Agent が自分で進める run（begin / step / finish / fail、lease 付き）
-//! - [`notify`]: 終状態の wire 通知（`--notify`）
+//! - [`worker`]: enqueue と隔離 worker、resume / cancel / clear、Succeeded 後の `links`
+//! - [`driver`]: Agent が自分で進める run（begin / step / reborn / finish / fail、lease 付き）
+//! - [`notify`]: 止まった時（終状態・一時停止）の wire 通知（`--notify`）
 
+pub mod detached;
 pub mod discover;
 pub mod driver;
-pub mod handoff;
 pub mod liveness;
 pub mod notify;
 pub mod run;
 pub mod run_kdl;
 pub mod spec;
+pub mod topology;
 pub mod worker;
 
 pub use discover::{ChainLoadEntry, ChainOrigin, discover_chains, find_chain};
-pub use run::{ChainRun, ChainRunState, ChainStore, RunPhase};
+pub use run::{ChainRun, ChainRunState, ChainStore, RunCursor, RunPhase};
 pub use spec::{ChainPhaseSpec, ChainSpec, compile_chain_spec};
-pub use worker::{cancel_run, clear_run, enqueue_and_spawn, run_worker};
+pub use worker::{
+    SystemLauncher, WorkerLauncher, cancel_run, clear_run, enqueue_and_spawn, resume_run,
+    run_worker,
+};

@@ -1,92 +1,163 @@
-# 98. Chains — 明示 `.luau` の決定論的 FSM と R-Peek / Bottom Edge
+# 98. Chains — 明示 `.luau` の輪（nostos の螺旋）を繋ぐ永続 FSM と R-Peek / Bottom Edge
 
 > **Status**: Draft
-> **Task**: `mem_1Ci21uKpKz4joboe6mDJky`
-> **対象**: `crates/vp-chains/`、`crates/vantage-point/src/commands/chain.rs`、`crates/vantage-point/src/mcp/chain.rs`、`crates/vp-app/src/ui/rrail_chains.rs`、`crates/vp-app/src/ui/status_strip.rs`、`scripts/mise/swap_detached.rb`、`.mise/tasks/app/swap`
+> **Task**: `mem_1Ci21uKpKz4joboe6mDJky`（初版）、`mem_1Ci2rXQyxyEYBV4rpEZqZx`（nostos 化・launchd detached・脱 Ruby）
+> **対象**: `crates/vp-chains/`、`crates/vantage-point/src/commands/chain.rs`、`crates/vantage-point/src/mcp/chain.rs`、`crates/vp-app/src/ui/rrail_chains.rs`、`crates/vp-app/src/ui/status_strip.rs`、`scripts/chains/app-swap.luau`、`.mise/tasks/app/swap`、`.mise/tasks/app/swap-detached`
 
 ## Abstract
 
-Chains は、repo に明示された `.luau` だけを定義として、直列の phase を永続 FSM で進める。
-評価は sandbox の Luau VM、実行は隔離した worker（または Agent の `begin` / `step`、または launchd に渡した swap）が行う。
+Chains は、repo に明示された `.luau` だけを定義として、phase を永続 FSM で進める。
+phase は直線の 1 段ではなく **閉じた輪**（`club-nostos` の Bracket）で、結末は `nostos::Outcome` の三相
+（`Done` / `Reborn` / `Failed`）。`Reborn` は同じ輪の次の周（螺旋）で、周の上限に届くと run は止まらずに
+**一時停止**（サーキットブレーカー）して再開を待つ。輪の繋ぎ方（次の輪・リカバリの輪・終わり）はルーティング核
+`vp_chains::topology` が決める。鎖同士の連結（`links`）は意味としては `Voyage::OneWay`（還らない往相）で、
+Succeeded の後に worker が直接 enqueue する（核の `step` は通さない）。
+
+評価は sandbox の Luau VM、実行は隔離した worker（または Agent の `begin` / `step` / `reborn`）が行う。
+`detached = true` の chain は、macOS では worker 自身を launchd の job として切り離す（`app:swap:detached`）。
 R-Peek の Chains タブと Bottom Edge の地ステータスは同じ run を読む。
 
-mise task の自動取り込み、分岐、ループ、DAG はしない。
+mise task の自動取り込みと DAG（並列の分岐・合流）はしない。
 
 ## Architecture
 
 ```text
 .vp.kdl chain "….luau"  ─┐
-.vp/chains/*.luau        ─┼─ discover（ローカル優先）─ compile（sandbox）─ ChainSpec
+.vp/chains/*.luau        ─┼─ discover（ローカル優先）─ compile（sandbox）─ ChainSpec ─ Topology::from_phases で検証
 .vp/tasks/*.luau         ─┘
                                       │
-              vp chain run / MCP run ─┴─ enqueue ─ worker プロセス
-              vp chain begin/step     ─── lease 付きの外部 run（worker なし）
-              app:swap:detached       ─── worker が launchd に渡したあと ruby が vp chain swap-* で phase を書く
+   vp chain run / MCP run / R-Peek ───┴─ enqueue ─ launch ─┬─ worker プロセス（`vp chain __worker`、独立 process group）
+                                                          └─ detached（macOS）: vp を退避 → plist → launchctl bootstrap
+   vp chain begin/step/reborn        ─── lease 付きの外部 run（worker なし）
+   vp chain resume                   ─── 一時停止（Reborn）の run を延長（worker の run は Queued に戻して起こし直す）
 
 <vp_state_dir>/chains/
   runs/<run_id>.kdl      ChainRun（型注釈付き KDL v2、rename で差し替え）
   runs/<run_id>.json     旧形式（読むだけ。次の書き込みで .kdl に移り、消える）
   locks/<run_id>.lock    read-modify-write の flock
-  logs/<run_id>.log
+  logs/<run_id>.log      phase の出力（detached の launchd job の stdout / stderr もここ）
   slots/<slot>.lock      同じ slot の worker を 1 本ずつ
+  bin/vp-<tag>           detached の worker に退避した vp（worker が抜ける時に消す）
+  launchd/<label>.plist  detached の job 定義（同上）
 ```
 
 共有 crate は `vp-chains`。CLI（`vp chain`）と MCP（`chain`）と vp-app はここを呼ぶ。
-vp-app は worker を起こさず、`ChainStore` で state dir の run を読んで描く。
+vp-app は state dir の run を読んで描き、Run / Resume / Cancel / Clear の操作だけを `vp-chains` に頼む。
 
-状態:
+## 輪と螺旋 — ルーティング核（`topology.rs`）
+
+`club-nostos` の `nostos-graph`（ADR-0014 予定）と 1:1 で差し替えられる純粋な data と calculation。`dyn` も closure も持たない。
+
+| 型 | 中身 |
+|---|---|
+| `NodeId` | `usize`（`phases` の index） |
+| `Route` | `Next(NodeId)` / `Exit` |
+| `Cursor` | `node` / `round`（1 始まり）/ `ceiling: Option<u32>` |
+| `Checkpoint<V>` | `cursor` / `value`。`resume(extra: NonZeroU32)` は `round + 1`、`ceiling + extra` |
+| `TopologyNode` | `done: Option<Route>` / `failed: Option<Route>` / `max_rounds: Option<NonZeroU32>` |
+| `Transition<V>` | `Next { cursor, input }` / `Halted(Voyage<V, Checkpoint<V>, V>)` |
+
+`Topology::step(cursor, Voyage<V, V, V>)`:
 
 ```text
-Queued ──(slot)──▶ Running{0} ──▶ … ──▶ Succeeded
-                     │ exit / spawn 失敗 ──▶ Failed
-                     │ 幽霊回収 / lease 切れ ──▶ Failed
-                     └─ cancel ──▶ Cancelled
+RoundTrip(Done(v))   done = Next(t) → Next { t の 1 周目（ceiling = t.max_rounds） }
+                     done = Exit    → Halted(RoundTrip(Done(v)))
+                     done = None    → Err(DanglingDone)
+RoundTrip(Reborn(v)) round ≥ ceiling → Halted(RoundTrip(Reborn(Checkpoint { cursor, v })))   ← 一時停止
+                     それ以外        → Next { 同じ輪の round + 1 }                              ← 螺旋
+RoundTrip(Failed(v)) failed = Next(t) → Next { t の 1 周目 }（リカバリの輪）
+                     Exit / None      → Halted(RoundTrip(Failed(v)))
+OneWay(v)                             → Halted(OneWay(v))
 ```
 
-`launchd_label` が付いた run は worker も `cancel` も進めない。以後の書き手は `swap_detached.rb` が呼ぶ `vp chain swap-*` だけ。
+上限は輪の静的な `max_rounds` ではなく `cursor.ceiling` と比べる。`max_rounds = 3` の輪が 3 周目で止まり、
+`resume(3)` で `round = 4, ceiling = 6` になったとき、4 周目で即座に止まり直さないため。
+
+`Topology::from_phases` は phase の `on_done` / `on_failed`（phase の id か `"exit"`）を解決する。省略した
+`on_done` は次の phase（末尾なら `Exit`）、省略した `on_failed` は run 全体の失敗。行き先が無い id は
+`UnknownTarget` で、定義の compile（`vp chain check`）と worker の起動の両方で同じ関数が判定する。
+前へ戻る行き先（ループ・リカバリの往復）は許す。暴走止めは worker の `MAX_TOTAL_STEPS`（256 輪）。
+
+## 状態
+
+```text
+Queued ──(slot)──▶ Running{p, round, ceiling} ──(Done)──▶ Running{q, 1, …} … ──▶ Succeeded ──▶ links を起こす
+  ▲                   │ Reborn（round < ceiling）──▶ Running{p, round + 1, ceiling}
+  │                   │ Reborn（round ≥ ceiling）──▶ Reborn{p, round, ceiling, note}（一時停止。slot を返す）
+  │                   │ Failed + on_failed ──▶ Running{r, 1, …}
+  │                   │ Failed / spawn 失敗 / 256 輪 ──▶ Failed{phase, round, exit, error}
+  │                   │ 幽霊回収 / lease 切れ ──▶ Failed
+  │                   └─ cancel ──▶ Cancelled（走っている detached の run は断る）
+  └── resume（resume_at に続きの位置）── Reborn ── cancel ──▶ Cancelled
+```
+
+- `is_active()` は Queued / Running だけ。Reborn は `is_paused()`（終わりではない・誰も進めていない）。
+  `is_settled()` は Succeeded / Failed / Cancelled
+- Reborn の run は幽霊回収しない（worker が居ないのが正常）。`clear` できない（先に cancel）
+- resume は lock の中で `Checkpoint::resume(extra)` を当てる。`extra` の既定はその phase の `max_rounds`、`--rounds` は 1〜32。
+  worker の run は Queued に戻して `resume_at`（続きの位置）と `resumed_at_ms` を書き、worker を起こし直す
+  （slot の FIFO を通ってから `resume_at` から走る）。外部の run はその場で Running に戻し、lease を延ばす
+- worker の pid が付くまでの猶予（5 秒）は `max(created_at, resumed_at)` から数える
 
 ## Data Model
 
-`ChainSpec`（評価結果）: `id` / `label` / `description` / `slot` / `detached` / `phases[]`。
-phase は `id` / `label` / `cmd`（argv。shell を通さない）/ `env`。
-`VP_CHAIN_` で始まる env は定義側から書けない。worker が `VP_CHAIN_RUN_ID` と `VP_CHAIN_PHASE_INDEX` を足す。
+`ChainSpec`（評価結果）: `id` / `label` / `description` / `slot` / `detached` / `phases[]` / `links[]`。
+phase は `id` / `label` / `cmd`（argv。shell を通さない）/ `env` / `max_rounds`（1〜32、既定 1）/
+`reborn_exit`（1〜255。この exit code で Reborn。0 は Done と区別できないので拒否）/ `on_done` / `on_failed`。
+`links` は chain の id の配列（8 件まで）。どれも省略できて、省略時は従来の直線の動作と同じ。
 
-`ChainRun`（永続、version 1）: spec のスナップショット、`state`、時刻、`worker_pid`、`launchd_label`、`log_path`、`notify_to`、`lease_until_ms`。
-run id は `[A-Za-z0-9_-]{1,64}`（`valid_run_id`）。`.` と `/` と `..` は path に使わない。
-slot の lock ファイル名は `sanitize_slot`（`:` などを `_` にし、空は `default`）。`..` のままのファイル名にはならない。
+```lua
+return {
+  id = "review", slot = "review",
+  links = { "test" },                        -- Succeeded の後に起こす
+  phases = {
+    { id = "fix",    cmd = { "./fix.sh" },    max_rounds = 3, reborn_exit = 75, on_failed = "triage" },
+    { id = "verify", cmd = { "./verify.sh" }, on_done = "exit" },
+    { id = "triage", cmd = { "./triage.sh" }, on_done = "fix" },
+  },
+}
+```
+
+`VP_CHAIN_` で始まる env は定義側から書けない。worker が `VP_CHAIN_RUN_ID` / `VP_CHAIN_PHASE_INDEX` /
+`VP_CHAIN_ROUND` / `VP_CHAIN_CEILING` / `VP_CHAIN_STATE_DIR` / `VP_CHAIN_BIN` を足す。
+
+`ChainRun`（永続、version 1）: spec のスナップショット（phase の繋ぎ方・`links` も焼き込む）、`state`、時刻、
+`worker_pid`、`launchd_label`、`log_path`、`notify_to`、`lease_until_ms`、`resume_at`、`resumed_at_ms`、`link_depth`。
+run id は `[A-Za-z0-9_-]{1,64}`（`valid_run_id`）。slot の lock ファイル名は `sanitize_slot`。
 
 ### 状態ファイル `runs/<run_id>.kdl`
 
 1 run = 1 ファイル。形の正本は `vp_chains::run_kdl`（club-kdl の `Document` / `Node` で組み、club-kdl が書く・読む）。
 
 ```kdl
-run (run-id)"0001797306312671-1a2b3c4d" chain=check slot=check version=1 detached=#true {
-    label Check
+run (run-id)"0001797306312671-1a2b3c4d" chain=review slot=review version=1 link-depth=1 {
+    label Review
     repo-root (path)"/Users/me/repos/vantage-point"
-    (failed)state "exit code 2" phase=(phase-index)1 exit=(exit-code)2
+    (reborn)state "round ceiling reached (exit code 75)" phase=(phase-index)0 round=(round)3 ceiling=(round)3
     timestamps created=(epoch-ms)1797306312671 started=(epoch-ms)1797306312700 finished=(epoch-ms)1797306313000
     worker (pid)51234
-    launchd club.chronista.vantage-point.swap.x
-    log-path (path)"/Users/me/.local/state/vp/swap/x.log"
     notify (wire-addr)"agent@vantage-point/lane"
-    lease until=(epoch-ms)1797308112671
-    phase check label=Check {
-        cmd mise run check
-        env RUST_LOG info
+    link test
+    phase fix label=fix max-rounds=(round)3 reborn-exit=(exit-code)75 on-failed=triage {
+        cmd ./fix.sh
     }
 }
 ```
 
-- 状態のバリアントは `state` ノードの型注釈（`(queued)` / `(running)` / `(succeeded)` / `(failed)` / `(cancelled)`）。無い・知らない注釈は `StoreError::Corrupt`
-- 値の型注釈（`(epoch-ms)` / `(path)` / `(pid)` など）は読む時は省略できる。付いていて名前が違えば `Corrupt`
+- 状態のバリアントは `state` ノードの型注釈（`(queued)` / `(running)` / `(reborn)` / `(succeeded)` / `(failed)` / `(cancelled)`）。無い・知らない注釈は `StoreError::Corrupt`
+- `(running)state phase=… round=(round)2 ceiling=(round)3`。round / ceiling が 1 なら書かない（旧形式の `(running)state phase=1` は 1 周目・上限 1 として読む）
+- `(reborn)state ["注記"] phase=… round=… ceiling=…` は 3 つとも必ず書く。`(failed)state` は `round=` を持てる
+- `resume phase=… round=… ceiling=…`（Queued の run の続きの位置）、`link "<chain id>"`（1 件 1 ノード）、
+  run の `link-depth=N`、timestamps の `resumed=`、phase の `max-rounds=` / `reborn-exit=` / `on-done=` / `on-failed=` は既定値なら書かない
+- 値の型注釈（`(epoch-ms)` / `(path)` / `(pid)` / `(round)` など）は読む時は省略できる。付いていて名前が違えば `Corrupt`。round / ceiling / max-rounds の 0 も `Corrupt`
 - `Option` の欄・空の `cmd` / `env`・`detached=#false` は書かない。知らないノードは読み飛ばす
 - `env` は 1 組 1 ノードの引数形式（`env "KEY" "VALUE"`）。property 名にできない key も往復する
 - club-kdl 0.17 の `Entry` には型注釈を付ける公開 API が無い。`run_kdl::typed` は club-kdl が書いた `key=(ty)value` を club-kdl に読ませて entry を得る。引用・エスケープは club-kdl のもの
-- 旧形式 `runs/<run_id>.json`（v0.109.0 と、KDL への移行より前の nightly が書いた）は読める。`load` は `.kdl` が無い時だけ `.json` を読む。`save` は `.kdl` を書いたあと同じ id の `.json` を消す。`list` は両方を拾い、同じ id は `.kdl` を読む。`remove` は両方を消す
-- CLI の `--json` 出力と MCP の応答は従来どおり `ChainRun` の serde JSON
-- 移行期（`.kdl` を知らない旧版の app / worker と同時に動く間）の限界: 旧 worker は `<id>.json` だけを読み書きするので、新版の `save` が `.json` を消すと旧 worker は途中で run を見失う。旧版の app の R-Peek から swap を起こすと、旧 worker は `VP_CHAIN_BIN` を渡さず、`launchd_label` も `.json` からしか読まない。新版の `vp` が `.kdl` に書いた引き渡しは旧 worker に見えないので、phase の子が 0 で抜けた時点で run を Succeeded にするか、`.json` が消えて run を見失う（swap 自体は続く）。どちらも app を新版にすれば起きない
-- 形式の変更は一方通行。`.kdl` を知らない版へ戻す（`brew reinstall --cask` などの downgrade）と、その版には `.kdl` の run が見えない。戻した版が書いた `.json` は、同じ id の古い `.kdl` が残っていれば新版では `.kdl` に負け、次の save で消える
-- `swap-phase` / `swap-finish` は run が無ければ NotFound で失敗する（旧 ruby は空の run を作って書いていた）。引き渡しに失敗した swap は Chains に出ない
+- 旧形式 `runs/<run_id>.json` は読める（`.kdl` が無い時だけ）。`save` は `.kdl` を書いたあと同じ id の `.json` を消す
+- CLI の `--json` 出力と MCP の応答は `ChainRun` の serde JSON。`running` は `round` / `ceiling` を持つ（旧 JSON の省略は 1）
+- 形式の変更は一方通行。v0.109 までの版へ戻すと、`(reborn)state` の run だけが `Corrupt` として一覧から落ちる。
+  それ以外の新しい欄（`resume` / `link` / `link-depth` / `round` / `ceiling` / phase の `max-rounds` などの繋ぎ方）は黙って読み飛ばされる。
+  `resume` を持つ Queued の run は 1 つ目の phase から走り直し、2 周目以降の Running は周を失う
 
 ## Multi-Luau サンドボックス
 
@@ -99,43 +170,69 @@ run (run-id)"0001797306312671-1a2b3c4d" chain=check slot=check version=1 detache
 - メモリ `MAX_MEMORY_BYTES`（2 MiB）、interrupt `MAX_STEPS`（25000）、壁時計 `MAX_WALL`（25 ms）
 - 予算が一度切れたら以後の interrupt はすべて失敗する。`pcall` が 1 回握っても次の interrupt で止まる
 - script は 64 KiB まで。戻り値は table か `function(ctx) -> table`。`ctx` は読み取り専用（`repo_root_name` / `os`）
-- table の読みは rawget だけ（metamethod を走らせない）
+- table の読みは rawget だけ（metamethod を走らせない）。整数の欄は Luau の number（f64）を整数値か確かめて読む
 
-型検査は rustc、メモリ上限は mlua、ファイルロックは OS の flock に委譲する。自前の正規表現リンターは持たない。
+型検査は rustc、メモリ上限は mlua、ファイルロックは OS の flock、plist の XML 化は `plutil` に委譲する。自前の正規表現リンターや XML エスケープは持たない。
 
-## 永続 FSM・slot FIFO・lease・launchd
+## worker・slot FIFO・lease・links
 
 置き場は `VP_CHAIN_STATE_DIR`（絶対 path）か `<vp_state_dir>/chains`。
 
 - 書き換えは `locks/<run_id>.lock` の排他 flock の中で読み、`runs/.<run_id>.kdl.tmp-<pid>` に書いて `sync_all` のあと rename する
-- 同じ slot の worker run は `slots/<sanitize(slot)>.lock` と、より古いか既に Running の run がいる間は待って、1 本ずつ進む
+- 同じ slot の worker run は `slots/<sanitize(slot)>.lock` と、より古いか既に Running の run がいる間は待って、1 本ずつ進む。一時停止した run は slot を返す
+- worker は輪を回すたびに `Running{p, round, ceiling}` を書き、子の exit を `Outcome` にして `Topology::step` に渡す（exit 0 = Done、`reborn_exit` = Reborn、それ以外・spawn 失敗・signal = Failed）
+- 1 回の worker が回す輪は `MAX_TOTAL_STEPS`（256）まで。超えたら Failed（`on_done` / `on_failed` のループの暴走止め）
+- Succeeded で終わったら `links` を同じ repo の定義から探して順に enqueue する（宛先 `notify_to` を引き継ぐ）。無い id はログに警告を残して飛ばし、親の Succeeded は変えない。`link_depth` が `MAX_LINK_DEPTH`（8）に届いた run は起こさない（A → B → A の循環止め）
 - pid がまだ無い Queued は `WORKER_PID_GRACE_MS`（5 秒）のあいだ回収しない
-- `lease_until_ms` がある run（`begin` / `step`）は、その時刻より前は worker が居なくても回収しない。`now_ms >= lease_until_ms` で `external driver lease expired` にする。5 秒猶予は lease より先に見ない
-- `step` / `fail` の次状態は lock の中の run から計算する。lock の外の snapshot で index を決めると、重なった step が同じ段を書いて 1 段消える
-- `begin` の phase id は表示名から作り、被ったら接尾辞を足して一意にする
-- 終状態へ移った遷移だけが `notify_to` へ `vp chain notify` を起こす。判定は lock の中、起動は lock を放したあと。同じ遷移を二度知らせない
-- launchd に渡した run は worker が終状態にしない。`swap_detached.rb` は状態ファイルを読み書きせず、hidden の `vp chain swap-handoff` / `swap-phase` / `swap-finish`（本体は `vp_chains::handoff`）を呼ぶ。どれも同じ lock の中で read-modify-write する
-  - `swap-handoff`: 4 phase（Preflight / Build & Sign / Stop & Swap / Launch & Ready）・`launchd_label`・`log_path` を書いて Running{0}。run が無ければ（CLI から打った swap）`swap-<job id>` の run を起こす。同じ label の引き渡しが済んでいれば何もしない
-  - `swap-phase --index N [--worker-pid P]`: 終わった run は巻き戻さない。launchd に引き渡されていない run と無い phase は拒否する
-  - `swap-finish --succeeded | --error <msg>`: `ChainStore::transition` で終状態にする。今回初めて終状態に入った時だけ、lock を放したあと `notify_to` へ `vp chain notify` を 1 回起こす。2 回目の finish は何もしない
-- ruby が使う `vp` は受付時に決めて job の JSON（`chain.bin`）に畳む（work は `VP_*` を消すため）。順は `VP_CHAIN_BIN`（worker が phase に自分の `vp` を渡す）→ `/Applications/VantagePoint.app/Contents/MacOS/vp` → repo の `target/release/vp` → `target/debug/vp` → PATH の `vp`。候補は「実行できる」だけでなく `vp chain swap-phase --help` が 0 で終わる（`swap-*` を持つ）ものを選ぶ。差し替え前の `/Applications` が `swap-*` を持たない旧版だと、それを選んだ swap は引き渡しから全部失敗して Chains に残らないため。最後の PATH の `vp` だけは確かめずに使う（候補が全部外れた時の最後の手）。repo に build が無く、旧版の cask しか無い環境では、その swap は Chains に残らない。どれも best-effort で、失敗しても swap は止めない
-- 生存確認は観測と判定を分ける。pid が生きていれば launchd は見ない。観測できないものは死んだと決めつけない。Windows の `OpenProcess` が `ERROR_ACCESS_DENIED` のときは生きている（Unix の `EPERM` と同じ）。居ない process の `ERROR_INVALID_PARAMETER` だけを死んでいるとする
-- `cancel` は `launchd_label` 付きの run を止めない（途中で止めると `/Applications` が欠けたままになりうる）
+- `lease_until_ms` がある run（`begin` / `step` / `reborn`）は、その時刻より前は worker が居なくても回収しない。`now_ms >= lease_until_ms` で `external driver lease expired` にする
+- `step` / `reborn` / `fail` / `resume` の次状態は lock の中の run から計算する
+- `begin` の phase id は表示名から作り、被ったら接尾辞を足して一意にする。`--max-rounds` は全 phase に効く
+- 止まった遷移（active → active でない: 終状態か一時停止）だけが `notify_to` へ `vp chain notify` を起こす。判定は lock の中、起動は lock を放したあと。resume して再び止まれば、新しい停止としてもう一度知らせる
+- 生存確認は観測と判定を分ける。pid が生きていれば launchd は見ない。観測できないものは死んだと決めつけない。Windows の `OpenProcess` が `ERROR_ACCESS_DENIED` のときは生きている。居ない process の `ERROR_INVALID_PARAMETER` だけを死んでいるとする
+
+## detached — launchd の job としての worker（macOS）
+
+`detached = true` の chain の worker は、呼び出し元（GUI / CLI / lane の Agent）から切り離す。macOS では
+`vp_chains::detached` が launchd の job にする（`app:swap:detached` が `.app` と daemon を差し替えても道連れにならない）。
+
+1. 起こすたびに変わる tag（初回は run id、resume 後は `<run_id>.<resumed_at_ms>`）を決め、label を `club.chronista.vantage-point.chain.<tag>` にする。前の job の後始末が、resume で起こし直した job の退避物を消さないため
+2. 実行中の `vp` を `<chains>/bin/vp-<tag>` に退避する（`0755`）
+3. `<chains>/launchd/<label>.plist` を JSON で書く（`RunAtLoad` / `KeepAlive = false` / `AbandonProcessGroup` / `WorkingDirectory = repo_root` / stdout・stderr = `logs/<run_id>.log`）
+4. `ProgramArguments` は `/usr/bin/env -i HOME= USER= PATH=<既定> [TMPDIR= VP_PROFILE= VP_SWAP_RESTART_DAEMON=] VP_CHAIN_STATE_DIR= VP_CHAIN_LAUNCHD_LABEL= /bin/zsh -lc 'exec "$0" chain __worker --run-id "$1"' <退避した vp> <run_id>`。
+   lane の識別子（`VP_LANE` / `VP_SESSION_KEY` / `VP_REPO` …）は持ち込まない。path と run id は位置引数で渡し、shell の文字列に埋め込まない。
+   worker は phase の子からも `VP_PROFILE` / `VP_SWAP_RESTART_DAEMON` 以外の `VP_*` を外す（login shell が足し直しても渡さない）
+5. `run.launchd_label` を保存してから、`plutil -convert xml1` で XML にし、`launchctl bootstrap gui/<uid>` で起こす。登録に失敗したら退避物を消して run を Failed にする
+6. worker は全 phase を進め、抜ける時（成功・失敗・一時停止のどれでも）に自分の label の退避 binary と plist を消し、最後に自分の job を `launchctl bootout` する（自分も終わりうるので、それより後に何もしない）。
+   片付けるのは `VP_CHAIN_LAUNCHD_LABEL` の tag がその run のもの（`<run_id>` か `<run_id>.<n>`）の時だけ。
+   worker が起こす links の worker からはこの env を外す（親の job を片付けさせない）
+7. worker が起きずに終わった job（`exec` の失敗・強制終了など）の退避 binary と plist は、その run を `clear` した時に消す。
+   launchd の登録（終わった job）は残りうるが、label は起こすたびに変わるので次の登録と衝突しない
+
+自分が退避 binary かどうかは「`<chains>/bin/vp-<tag>` で tag が label にできる形」で判定する（`detached::is_staged_binary`）。
+`bin` の中の `vp-` で始まる別の binary（`~/.cargo/bin/vp-app` など）を worker に選ばない。
+
+起こし方は `WorkerLauncher` trait（`spawn_process` / `uses_launchd` / `worker_binary` / `launch_env` / `bootstrap` / `bootout`）で差し替えられる。
+単体テストは記録するだけの launcher を使い、実機の `launchctl` を叩かない。非 macOS の detached は通常の隔離 worker で走る。
+
+走っている detached の run は cancel を断る（`app:swap:detached` を途中で止めると `/Applications` が欠けうる）。待っている・一時停止中なら止められる。
 
 ## `vp chain` / MCP / `--notify`
 
-CLI と MCP の action は同じ語彙: `list` / `check` / `run` / `status` / `logs` / `cancel` / `clear` / `begin` / `step` / `finish` / `fail`。
-`check` は sandbox で検証するだけで走らせない。`run` は enqueue してすぐ戻る。
-`--notify`（または `notify_to`）は終状態の wire を `agent@<repo>[/<lane>]` へ送る。`VP_REPO` / `VP_LANE` から宛先を組むとき、`lead` / `root` / `main` / `conductor` は repo 宛（lane セグメントなし）にする。
+CLI と MCP の action は同じ語彙: `list` / `check` / `run` / `status` / `logs` / `resume` / `cancel` / `clear` / `begin` / `step` / `reborn` / `finish` / `fail`。
+`check` は sandbox で検証するだけで走らせない。`run` は enqueue してすぐ戻る。`__worker`（hidden、旧名 `worker` も受ける）は worker の本体。
+`--notify`（または `notify_to`）は止まった時の wire を `agent@<repo>[/<lane>]` へ送る。`VP_REPO` / `VP_LANE` から宛先を組むとき、`lead` / `root` / `main` / `conductor` は repo 宛（lane セグメントなし）にする。
 body は `category: command`、`kind: event`、`source: vp-chain`。command なので受け手が ack するまで再掲される。
 
 ## R-Peek Chains と Bottom Edge
 
 - Chains タブは run の phase を鎖トラックで描く。走っているリンクだけ `vp-rhythm` のスイープを載せる
-- 終わったノードとヘアラインバーの fill は Settle（`gravity = -1`、0.42 秒）。`u == 0` は起点の色 / `from`、`u == 1` は着地の色 / `to` をそのまま返す（`from + (to - from) * 1` の丸めを通さない）。`from == to` は最初から停止で、RAF を要求しない
-- `reduced_motion` のときトラックもバーも `request_animation_frame` を呼ばない。Idle（Active が無く、Settle も終わっている）も RAF を呼ばない
-- 1 秒 tick はタブが開いているとき、active な run があるとき、成功から短い窓のあいだだけ。RAF とは別
-- Bottom Edge は active な run を優先し、成功は約 20 秒で消え、失敗は Chains を開いて見るまで残る。クリックで Chains タブを開く
+- 一時停止した輪（`ChainNode::Reborn`）は warning 色の二重の輪で止まる。周を回る輪は進み具合の pill に `R2/3` を添え、一時停止は先頭に `↻`
+- Execution Queue は Queued / Running / 一時停止の run を先に並べ、一時停止の run には Resume（その輪の `max_rounds` ぶん延長）と Cancel を出す。R-Rail のバッジは一時停止の run も数える
+- 終わったノードとヘアラインバーの fill は Settle（`gravity = -1`、0.42 秒）。2 周目以降の Running は同じ輪に居続けるので、手前の輪の Settle を起こさない
+- 鎖トラックは「いまの輪より前は Done」と描く。`on_done` / `on_failed` で飛んだ run では、走っていない輪も Done に見える（表示の限界。状態とログが正本）
+- `reduced_motion` のときトラックもバーも `request_animation_frame` を呼ばない。Idle と一時停止も RAF を呼ばない
+- 1 秒 tick はタブが開いているとき、active な run があるとき、止まってから短い窓のあいだだけ。RAF とは別
+- Bottom Edge は active な run → 一時停止（`↻ … · Resume 待ち`）→ 約 20 秒の成功 → 見ていない失敗の順。クリックで Chains タブを開く
 
 ## 発見と `vp tidy`
 
@@ -152,15 +249,14 @@ path は `validate_relative_path`（空・絶対・`..`・drive prefix を字面
 ## やってはいけない / 踏んだ地雷
 
 - `.mise/tasks` を chain 一覧へ自動で入れない。ユーザー裁定は「明示した `.luau` だけ」
-- 分岐・ループ・DAG を足さない。直列の phase だけ
+- 並列の分岐・合流（DAG）を足さない。輪は 1 本ずつ回る。ループは `on_done` / `on_failed` と `max_rounds` で書き、総数は `MAX_TOTAL_STEPS` で止める
+- 周の上限を輪の静的な `max_rounds` と比べない。`cursor.ceiling` と比べる（resume で延ばした輪が即座に止まり直す）
 - `string` / `table` / `buffer` を sandbox に戻さない。interrupt の届かない一本の C 呼び出しになる
 - bytecode を `ChunkMode` の自動判定に任せない
-- `[target.'cfg(...)'.dependencies]` を `Cargo.toml` の途中に置かない。後続の無ヘッダの依存が Windows CI でその target に吸われる。`vp-chains` は target 節をファイル末尾に置く
-- `step` の次 index を flock の外で確定しない
-- launchd の結末と worker の `transition` の両方から通知しない。worker は `launchd_label` が付いたら終状態を書かない。通知は `vp chain swap-finish` の transition が 1 回
-- ruby に状態ファイル（KDL）の読み書きを戻さない。正規表現や文字列組み立ての KDL を ruby に書くと、形の正本が 2 つになる
-- `swap_detached_test.rb` は `mise run test` にも CI にも入っていない（手で流す）。stub の `vp` で呼び出しを、`VP_CHAIN_TEST_BIN=<vp>` を渡すと実物の `vp` で通しを見る
+- `[target.'cfg(...)'.dependencies]` を `Cargo.toml` の途中に置かない。後続の無ヘッダの依存が Windows CI でその target に吸われる。`vp-chains` は `nostos` を含めて `[dependencies]` に置き、target 節をファイル末尾に置く
+- `step` / `reborn` / `resume` の次状態を flock の外で確定しない
+- 状態ファイル（KDL）や plist を手書きの文字列組み立てで作らない。KDL は club-kdl、plist は JSON → `plutil`
+- launchd の label を run id だけにしない（resume で起こし直した job の退避物を、前の job の後始末が消す）
 - `OpenProcess` の失敗を一律「死」にしない
 - Settle の端点を lerp の丸めに任せない
 - sub lane から `app:swap`（daemon 再起動を含む本番差し替え）を打たない。detached の進行を見るのは state dir の run を読む側
-- `.mise/tasks/app/swap` の末尾は `VP.windows? ? swap_windows(RESTART_DAEMON) : swap_macos(RESTART_DAEMON)` のまま。Chains はこの task の中に処理を足さない。引き渡しは `app:swap:detached` と `swap_detached.rb`
