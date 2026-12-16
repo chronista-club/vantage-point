@@ -600,6 +600,28 @@ pub fn build_fleet_feedback(
     })
 }
 
+/// MIDI `toggle_editor` の判定結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InspectorToggleAction {
+    /// R-Peek Inspector を開き Editor Mode On にする
+    Open,
+    /// Editor Mode Off にし、R-Peek Inspector を閉じる
+    Close,
+}
+
+/// R-Peek Inspector タブの開閉と Editor Mode から `toggle_editor` の次アクションを決める（calculation）。
+#[must_use]
+pub(crate) const fn inspector_toggle_action(
+    inspector_open: bool,
+    editor_mode: EditorMode,
+) -> InspectorToggleAction {
+    if inspector_open || matches!(editor_mode, EditorMode::On) {
+        InspectorToggleAction::Close
+    } else {
+        InspectorToggleAction::Open
+    }
+}
+
 impl VpShell {
     pub(crate) fn select_midi_target_lane(
         &mut self,
@@ -646,12 +668,13 @@ impl VpShell {
         }
     }
 
-    /// MIDI の toggle_editor の入口。ステータスバーの Inspector ボタンと同じ判定で
-    /// R-Peek 内蔵 Inspector の開閉と Editor Mode を切り替える。
+    /// MIDI の toggle_editor の入口。R-Peek 内蔵 Inspector の開閉と Editor Mode を切り替える。
     pub(crate) fn toggle_editor_mode(&mut self, cx: &mut Context<Self>) {
-        match super::status_strip::current_inspector_ui_state(self, cx).action() {
-            super::status_strip::InspectorAction::Open => self.start_inspector(cx),
-            super::status_strip::InspectorAction::Close => self.stop_inspector(cx),
+        let inspector_open = self.rrail_ui.expanded(super::rrail::RrailTab::Inspector);
+        let editor_mode = self.editor_host.read(cx).mode();
+        match inspector_toggle_action(inspector_open, editor_mode) {
+            InspectorToggleAction::Open => self.start_inspector(cx),
+            InspectorToggleAction::Close => self.stop_inspector(cx),
         }
     }
 
@@ -1510,5 +1533,26 @@ mod tests {
         assert_eq!(fb["pads"][4]["filled"], json!(false));
         assert_eq!(fb["pads"][5]["filled"], json!(false));
         assert_eq!(fb["pads"][6]["filled"], json!(true));
+    }
+
+    // Memory: mem_1Ci5DPcraNqsGro5LcckCt
+    #[test]
+    fn inspector_toggle_action_opens_only_when_both_tab_and_editor_mode_are_off() {
+        assert_eq!(
+            inspector_toggle_action(false, EditorMode::Off),
+            InspectorToggleAction::Open
+        );
+        assert_eq!(
+            inspector_toggle_action(true, EditorMode::Off),
+            InspectorToggleAction::Close
+        );
+        assert_eq!(
+            inspector_toggle_action(false, EditorMode::On),
+            InspectorToggleAction::Close
+        );
+        assert_eq!(
+            inspector_toggle_action(true, EditorMode::On),
+            InspectorToggleAction::Close
+        );
     }
 }

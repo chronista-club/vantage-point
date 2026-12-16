@@ -53,7 +53,7 @@ flowchart LR
 - **0ms リアクティブ配信（ポーリング禁止）**: `EventLoopProxy<AppEvent>` は `tao` 非依存となり、`async_channel::unbounded()` を内包する。`VpShell::new` は `cx.spawn` 内で `event_rx.recv().await` を直接待ち受け、到着したバーストを `try_recv()` でまとめて `dispatch_routed_event` へ流し 1 回の `cx.notify()` で再描画する。
 - **再接続の単一所有者**: `SharedDaemonConn` のみが daemon 再接続を所有する。`repos` / `lanes` / `canvas` / `device` / `usage` / `conversation` / `terminal` の各購読ループは自前の再接続ロジックを持たず、`LaneConversation` / `LaneTerminal` の `cmd_tx` は再接続越しに保持する。
 - **会話購読と可視性の契約**: `app::lane_view::keeps_conversation_subscription` の通り、展開中の repo 配下の lane と、折り畳み中 repo であっても active lane であるものは購読を維持し、初回・再接続ともに `conversation_demand_start` を発行する。
-- **永続化の所有権**: ウィンドウ矩形・折り畳み状態・active lane 復元カーソルは引き続き `app::persist::Persist` が単独所有し、GPUI の `observe_window_bounds` / `on_window_should_close` / `Quit` から論理 px ベースの `WindowMetrics` を渡して保存する。
+- **永続化の所有権**: ウィンドウ矩形・折り畳み状態・active lane 復元カーソル・ウィンドウ個別テーマ上書き（`SessionState.theme`）は引き続き `app::persist::Persist` が単独所有し、GPUI の `observe_window_bounds` / `on_window_should_close` / `Quit` から論理 px ベースの `WindowMetrics` を渡して保存する。
 
 ## 3. `crates/vp-app/src/ui/*` のモジュール責務分割
 
@@ -64,7 +64,7 @@ Wave 2〜4 の並列開発（複数 Neon sub-lane による同時実装）でフ
 | `src/ui/mod.rs` | `VpShell` ルート View、骨格レイアウト（Lrail + Sidebar Peek + Main Area + Rrail + Status Strip）、`async_channel` 受信ループ、ショートカット（`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+Shift+B`, `Cmd+D` / 非 macOS `!TerminalPane` 分離 + `Ctrl+Shift+D`）、`Persist` 接続、クローズ時の子 WebView teardown | **実働** | 共通フレーム |
 | `src/ui/lrail.rs` | v0.99.0 準拠 2 段 Lrail（上段 Agents: `Lanes` 未読ドット付 / `World` 要注目ドット付、下段 User Tools: `Actions` / `Devices` / `Settings` + 開閉トグル） | **実働** | Wave 1〜2-B |
 | `src/ui/lanes_panel.rs` | Repo アコーディオン展開/折畳（`process:toggle`）、並べ替え・Start/Stop/Restart/Remove、`+ Sub` 作成、`lead` + sub-lane 一覧、`LocalUrls` プローブ・Wire Inbox・Active Lane 切替（`lane:select`） | **実働** | Wave 2-B (`#1344`) |
-| `src/ui/status_strip.rs` | Daemon 接続 `PresenceDot`、Hub 接続、`usage.rs` 5 エンジンのクォータ表示・手動 Refresh、Creo テーマ切替 | **実働** | Wave 1〜2-B |
+| `src/ui/status_strip.rs` | 左下（共有状態）: Daemon 接続・Creo Memories・Hub 接続・`usage.rs` エンジンクォータメーター。右下（Window 個別エリア）: Chains の地ステータス・パレットアイコンによる Window テーマ切替（`session.<N>.json` 永続化） | **実働** | Wave 1〜2-B |
 | `src/ui/workspace.rs` | Active Lane ヘッダ（Repo・Branch・Address・Engine・Board トグル・「Open in Terminal」ボタン）、セッション一覧タブ・Chat⇄TUI 切替・`+` 新規セッションポップオーバー、Agent Chat / 組み込みネイティブ GPUI Terminal Console と Board ペインの分割・最大化レイアウト | **実働** | Wave 2-A (`#1343`) / Wave 3 / Wave 4 |
 | `src/terminal/` | `alacritty_terminal 0.26` 純 Rust VT エミュレータ（`emulator.rs`: Base64 Unison PTY ブリッジ・`CreoTheme` ダーク/ライト調和パレット・スクロールバック 10,000 行・セル選択・`WRAPLINE` URL 検出・OSC 52/9/99）、キー＆ブラケットペーストエンコーダ（`input.rs`: `TermMode` 準拠・`\x1b[201~` 反復サニタイズ）、GPUI `TerminalSessionView`（`view.rs`: `EntityInputHandler` 日本語 IME・背景 Quad バッチング・CJK セルスナップ描画） | **実働** | Wave 4 |
 | `src/ui/board_pane.rs` | Board ペイン本体（アイテム履歴スタック・cursor 切替・個別削除・Clear・Copy・外部ブラウザエクスポート・50%/65%/最大化幅切替）。Markdown/Text は純 GPUI、HTML/SVG/Mermaid は `gpui::canvas` 矩形同期による遅延 `wry::build_as_child` 子 WebView + CSP/ナビゲーションガード + 重なり回避 `set_visible(false)` | **実働** | Wave 3 |
@@ -73,7 +73,7 @@ Wave 2〜4 の並列開発（複数 Neon sub-lane による同時実装）でフ
 | `src/ui/world_panel.rs` | World 拠点・Hub ノード一覧と World Lane 選択・接続操作 | **実働** | Wave 2-B (`#1344`) |
 | `src/ui/actions_panel.rs` | Actions（Todo / Atlas）一覧・編集・同期面 | **実働** | Wave 2-B (`#1344`) |
 | `src/ui/devices_panel.rs` | MIDI / LNX Gear 状態カード（`Held` / `Present` / `Offline`、所有者・revision、`.glb`/`.json` マニフェスト検証、Lease ON/OFF `CreoSwitch` + 他プロセス所有時の Takeover 確認）、MIDI Lane Pins（#1〜#8、`midi-pins.json`）、Luau スクリプト・接続ポート・直近 HW 制御フィードバック | **実働** | Wave 3 |
-| `src/ui/settings_panel.rs` | 開発者モード・Repo Root・Daemon 設定・アップデート確認・Creo 8 テーマ選択 | **実働** | Wave 2-B (`#1344`) |
+| `src/ui/settings_panel.rs` | 開発者モード・Repo Root・Daemon 設定・アップデート確認・ユーザ既定の Creo 8 テーマ選択（`vp-app.toml`） | **実働** | Wave 2-B (`#1344`) |
 
 ## 4. やってはいけない
 
@@ -98,3 +98,4 @@ Wave 2〜4 の並列開発（複数 Neon sub-lane による同時実装）でフ
   - `src/ui/workspace.rs` / `src/ui/mod.rs` / `src/ui/editor_host.rs` / `src/app/on_terminal.rs` / `src/app/on_conversation.rs` / `src/app/on_lanes.rs`: TUI プレースホルダをネイティブコンソール＋コンパクトツールバー（タイトル・スクロール中ジャンプ・Copy/Paste/Clear・Chat 切替）へ置換。Chat 専用 lane への初回 `shell`/TUI 追加時の `terminal_sessions` 自動起動＆新規 slot 自動フォーカス、lane/session 削除時のエミュレータ・Entity 破棄、非 macOS の `!TerminalPane` コンテキストによる `Ctrl+D` EOF 衝突回避、`CreoEditorHost` の `terminal.font_size` ライブ調整ノブを統合。
 - 2026-12-14: Chat の長文横溢れを修正（`chat-text-overflow`）— Notice バナー・送信失敗/Codex/Composer のエラーを `CreoPill` から折り返しバナーへ、Question / Permission / Plan / Codex 対話カードの横並び行と選択肢を幅拘束・折り返し対応にし、Markdown ブロックに `min_w_0` を徹底。layout 契約は `StyleRefinement` を直接調べる単体テストで固定。
 - 2026-12-14: Chat をフラット・ストリーム化（`chat-flat-stream`）— 外側 18px（`SPACING_M`）の左右ガターとタイムライン・各 Dock の角丸 `CreoSurface` カードを撤去し、役割を「図と地」で表す。地（Assistant 本文・ActivityGroup / Thinking / Tool の 1 行ヘッダ・回答済みの帯）は枠なし、図は左右エッジまで届く面 + 左端 2px のアクセント線（`brand_primary` / `semantic_warning` / `semantic_error`）。User 帯は薄い帯 + 左アクセントのみ、未回答 HITL・Error・送信失敗はさらに上下 1px hairline を持つ。作業の節の展開は入れ子の箱をやめ、左の縦ガイド線 + インデントのみ（左マージン 12px による右溢れを防ぐため幅 auto で残り幅に追従）。Status Header・Notices・Plan・Jump bar・各 Dock・Engine Strip・Composer の左右 padding を `CHAT_CONTENT_PAD_X_PX`（12px。`tokens::SPACING_M` は 18px・`SPACING_S` は 8px で使えないため実値を定数化）に揃え、テキスト開始の縦ラインを 1 本に通した。左アクセント線を持つ User 帯は線幅ぶん左 padding を詰めて 12px に乗せ、図の線は枠色が 1 色しか持てないため絶対配置の `accent_bar` で hairline と色を分離。横溢れ防止契約（`min_w_0` + `overflow_x_hidden`、y は `None`）と 1 行ヘッダ契約はそのまま。layout 契約は `chat/view.rs` の `StyleRefinement` 単体テストで固定。
+- 2026-12-16: Bottom Edge 右下を Window 個別エリアに整理しテーマを 2 段永続化（`bottom-edge-theme`）— `status_strip.rs` 右下から `Usage` 手動リロードと `Inspector` クラスターを撤去し（R-Rail の Inspector とメニューバートレイ Refresh に一本化、MIDI `toggle_editor` の判定は `midi_navigation.rs` に移設）、テーマ切替の `"Theme"` ラベルを Phosphor `palette` アイコンに変更。テーマは `SessionState.theme`（`session.<N>.json` = Window 個別上書き）→ `Settings.theme`（`vp-app.toml` = 新規/未設定 Window の既定）→ `mint-dark` の順で解決し、右下パレットは当該 Window の `session.<N>.json` を、設定画面（`表示` → `Theme`）は `vp-app.toml` 既定を更新しつつ当該 Window の上書きを解除する。

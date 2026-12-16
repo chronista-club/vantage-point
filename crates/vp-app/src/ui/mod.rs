@@ -1309,6 +1309,50 @@ impl VpShell {
         cx.notify();
     }
 
+    /// この Window の実効テーマ（Window 個別上書き → ユーザ既定 → `MintDark`）。
+    #[must_use]
+    pub(crate) fn window_theme_id(&self) -> creo_ui_gpui::CreoThemeId {
+        self.ui
+            .persist
+            .session
+            .effective_theme_id(&self.ui.settings)
+    }
+
+    /// この Window 個別のテーマを上書きして `session.<N>.json` に保存する。
+    pub(crate) fn set_window_theme(
+        &mut self,
+        id: creo_ui_gpui::CreoThemeId,
+        cx: &mut Context<Self>,
+    ) {
+        self.ui.persist.save_theme(id);
+        cx.set_creo_theme_id(id);
+        cx.notify();
+    }
+
+    /// この Window のテーマを次のプリセットへ順送りし、`session.<N>.json` に保存する。
+    pub(crate) fn cycle_window_theme(&mut self, cx: &mut Context<Self>) {
+        let next = self.window_theme_id().next();
+        self.set_window_theme(next, cx);
+    }
+
+    /// ユーザ既定テーマを `vp-app.toml` に保存し、この Window の個別上書きをクリアして既定に揃える。
+    pub(crate) fn set_default_theme(
+        &mut self,
+        id: creo_ui_gpui::CreoThemeId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ui.settings.theme.as_deref() != Some(id.as_str()) {
+            self.ui.settings.theme = Some(id.as_str().to_string());
+            if let Err(err) = self.ui.settings.save() {
+                tracing::warn!(error = %err, "failed to save theme to vp-app.toml");
+                self.ui.last_error = Some(format!("表示設定の保存に失敗しました: {err}"));
+            }
+        }
+        self.ui.persist.clear_theme();
+        cx.set_creo_theme_id(id);
+        cx.notify();
+    }
+
     pub(crate) fn ensure_terminal_view(
         &mut self,
         lane: &str,
@@ -1478,10 +1522,6 @@ impl VpShell {
     ) {
         self.request_chat_scroll_to_bottom(lane, session);
         cx.notify();
-    }
-
-    pub(crate) fn request_usage_refresh(&self) {
-        self.runtime.request_usage_refresh();
     }
 
     pub(crate) fn fetch_daemon_settings(&mut self, cx: &mut Context<Self>) {

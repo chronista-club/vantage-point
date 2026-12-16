@@ -115,6 +115,23 @@ impl Persist {
         self.session.save();
     }
 
+    pub(crate) fn save_theme(&mut self, id: creo_ui_gpui::CreoThemeId) -> bool {
+        if self.session.theme.as_deref() == Some(id.as_str()) {
+            return false;
+        }
+        self.session.theme = Some(id.as_str().to_string());
+        self.session.save();
+        true
+    }
+
+    pub(crate) fn clear_theme(&mut self) -> bool {
+        if self.session.theme.take().is_none() {
+            return false;
+        }
+        self.session.save();
+        true
+    }
+
     pub(crate) fn save(&mut self) {
         self.session.save();
     }
@@ -411,5 +428,35 @@ mod tests {
             s.currents_order.as_deref(),
             Some(&["/w/b".to_string(), "/w/a".to_string()][..])
         );
+    }
+
+    // Memory: mem_1Ci5DPcraNqsGro5LcckCt
+    #[test]
+    fn save_theme_persists_per_window_only_when_changed() {
+        use creo_ui_gpui::CreoThemeId;
+
+        let _env = crate::test_env::state_dir();
+        let mut win0 = Persist::boot(0);
+        let mut win1 = Persist::boot(1);
+
+        assert!(win0.save_theme(CreoThemeId::SoraDark));
+        assert_eq!(saved(0).unwrap().theme_id(), Some(CreoThemeId::SoraDark));
+        assert_eq!(saved(1).unwrap().theme_id(), None);
+
+        // 同じテーマの再保存は disk I/O しない
+        std::fs::remove_file(SessionState::path(0).unwrap()).unwrap();
+        assert!(!win0.save_theme(CreoThemeId::SoraDark));
+        assert!(saved(0).is_none());
+
+        // 別ウィンドウは独立したテーマを持てる
+        assert!(win1.save_theme(CreoThemeId::MintLight));
+        assert_eq!(saved(1).unwrap().theme_id(), Some(CreoThemeId::MintLight));
+
+        // 上書きクリアで None（Default 追随）に戻り、未上書きへの再クリアは保存しない
+        assert!(win1.clear_theme());
+        assert_eq!(saved(1).unwrap().theme_id(), None);
+        std::fs::remove_file(SessionState::path(1).unwrap()).unwrap();
+        assert!(!win1.clear_theme());
+        assert!(saved(1).is_none());
     }
 }

@@ -83,8 +83,10 @@ pub fn run() -> anyhow::Result<()> {
         };
 
         let restored_geom = ui.persist.session.window_geometry().cloned();
+        let initial_theme = ui.persist.session.effective_theme_id(&ui.settings);
 
         cx.init_creo_ui();
+        cx.set_creo_theme_id(initial_theme);
         crate::icon::set_app_icon();
         crate::ui::bind_shell_keys(cx);
 
