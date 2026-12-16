@@ -2,7 +2,7 @@
 //! - World Agent (`agent@world`) card: 1-click focus to `activity.world_path`'s root lane
 //!   (or start request if not yet running)
 //! - Connected Worlds (Chronista Hub): Hub connection status (`PresenceDot`), remote node cards
-//!   (`handle`, online status, endpoint count), and unauthenticated Hub login flow
+//!   (`handle`, `PresenceDot` + borderless online/offline ground text), and unauthenticated Hub login flow
 
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconSize,
@@ -25,6 +25,20 @@ pub(crate) enum HubTone {
     Pending,
     Down,
     Off,
+}
+
+#[must_use]
+pub(crate) const fn hub_node_status_label(connected: bool) -> &'static str {
+    if connected {
+        "オンライン"
+    } else {
+        "オフライン"
+    }
+}
+
+#[must_use]
+pub(crate) const fn world_agent_status_label(is_running: bool) -> &'static str {
+    if is_running { "running" } else { "stopped" }
 }
 
 pub(crate) fn hub_tone_and_summary(act: &ActivitySnapshot) -> (HubTone, String) {
@@ -240,13 +254,16 @@ pub(crate) fn render_world_panel(shell: &VpShell, cx: &mut Context<VpShell>) -> 
                                 ),
                         )
                         .child(
-                            CreoPill::new(if is_running { "running" } else { "stopped" })
-                                .variant(if is_running {
-                                    CreoPillVariant::Success
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                                .text_color(to_rgba(if is_running {
+                                    theme.text_secondary
                                 } else {
-                                    CreoPillVariant::Neutral
-                                })
-                                .size(CreoPillSize::S),
+                                    theme.text_tertiary
+                                }))
+                                .child(world_agent_status_label(is_running)),
                         ),
                 );
 
@@ -584,13 +601,16 @@ pub(crate) fn render_world_panel(shell: &VpShell, cx: &mut Context<VpShell>) -> 
                             ),
                     )
                     .child(
-                        CreoPill::new(SharedString::from(format!("{} ep", node.endpoints_count)))
-                            .variant(if node.connected {
-                                CreoPillVariant::Success
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                            .text_color(to_rgba(if node.connected {
+                                theme.text_secondary
                             } else {
-                                CreoPillVariant::Neutral
-                            })
-                            .size(CreoPillSize::S),
+                                theme.text_tertiary
+                            }))
+                            .child(hub_node_status_label(node.connected)),
                     ),
             );
         }
@@ -753,5 +773,14 @@ mod tests {
                 .unwrap(),
             serde_json::json!({"t": "auth:cancel"})
         );
+    }
+
+    // Memory: mem_1Ci5oQDtSuzgAMjfjguGLZ
+    #[test]
+    fn presence_row_status_labels_use_ground_vocabulary_without_endpoint_jargon() {
+        assert_eq!(hub_node_status_label(true), "オンライン");
+        assert_eq!(hub_node_status_label(false), "オフライン");
+        assert_eq!(world_agent_status_label(true), "running");
+        assert_eq!(world_agent_status_label(false), "stopped");
     }
 }
