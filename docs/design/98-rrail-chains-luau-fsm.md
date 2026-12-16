@@ -227,7 +227,7 @@ body は `category: command`、`kind: event`、`source: vp-chain`。command な�
 
 - Chains タブは run の phase を鎖トラックで描く。走っているリンクだけ `vp-rhythm` のスイープを載せる
 - 一時停止した輪（`ChainNode::Reborn`）は warning 色の二重の輪で止まる。周を回る輪は進み具合の pill に `R2/3` を添え、一時停止は先頭に `↻`
-- Execution Queue は Queued / Running / 一時停止の run を先に並べ、一時停止の run には Resume（その輪の `max_rounds` ぶん延長）と Cancel を出す。R-Rail のバッジは一時停止の run も数える
+- Execution Queue は Queued / Running / 一時停止の run を先に並べ、一時停止の run には Resume（その輪の `max_rounds` ぶん延長）と Cancel を出す。Execution Queue 見出しの件数は一時停止の run も数え、R-Rail の Chains 見出しの 1 行表示は実行中・待機中・再開待ちを分けて出す（レールにバッジは無い）
 - 終わったノードとヘアラインバーの fill は Settle（`gravity = -1`、0.42 秒）。2 周目以降の Running は同じ輪に居続けるので、手前の輪の Settle を起こさない
 - 鎖トラックは「いまの輪より前は Done」と描く。`on_done` / `on_failed` で飛んだ run では、走っていない輪も Done に見える（表示の限界。状態とログが正本）
 - `reduced_motion` のときトラックもバーも `request_animation_frame` を呼ばない。Idle と一時停止も RAF を呼ばない

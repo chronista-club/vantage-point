@@ -227,14 +227,43 @@ pub fn queue_runs<'a>(runs: &'a [ChainRun], repo: Option<&Path>) -> Vec<&'a Chai
         .collect()
 }
 
-/// R-Rail のバッジ（active repo の Running + Queued + 再開待ち（Reborn）の数）。
+/// active repo で終わっていない run の内訳（data）。R-Rail の 1 行表示とパルス判定が読む。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActiveBreakdown {
+    /// Running（パルスの対象）
+    pub running: usize,
+    /// Queued（待機中）
+    pub queued: usize,
+    /// Reborn（再開待ち）
+    pub paused: usize,
+}
+
+impl ActiveBreakdown {
+    #[must_use]
+    pub const fn total(&self) -> usize {
+        self.running + self.queued + self.paused
+    }
+}
+
+/// active repo の run を状態ごとに数える（calculation）。`repo` が `None` なら全件。
+#[must_use]
+pub fn active_breakdown(runs: &[ChainRun], repo: Option<&Path>) -> ActiveBreakdown {
+    let mut b = ActiveBreakdown::default();
+    for r in runs.iter().filter(|r| repo.is_none_or(|p| r.belongs_to(p))) {
+        match r.state {
+            ChainRunState::Running { .. } => b.running += 1,
+            ChainRunState::Queued => b.queued += 1,
+            ChainRunState::Reborn { .. } => b.paused += 1,
+            ChainRunState::Succeeded | ChainRunState::Failed { .. } | ChainRunState::Cancelled => {}
+        }
+    }
+    b
+}
+
+/// Chains タブの Execution Queue 見出しの件数（active repo の Running + Queued + 再開待ち（Reborn））。
 #[must_use]
 pub fn active_count(runs: &[ChainRun], repo: Option<&Path>) -> usize {
-    runs.iter()
-        .filter(|r| {
-            (r.state.is_active() || r.state.is_paused()) && repo.is_none_or(|p| r.belongs_to(p))
-        })
-        .count()
+    active_breakdown(runs, repo).total()
 }
 
 /// 1 秒 tick が要るか（calculation）。タブが開いている / 走っている・待っている run がある /
@@ -1116,7 +1145,7 @@ fn render_entry_row(
 
 impl VpShell {
     fn chains_tab_open(&self) -> bool {
-        self.rrail_ui.open && self.rrail_ui.active_tab == RrailTab::Chains
+        self.rrail_ui.expanded(RrailTab::Chains)
     }
 
     /// 既存の 5 秒の activity tick から呼ぶ安い見張り（runs dir の mtime を見るだけ）。
@@ -1384,7 +1413,7 @@ impl VpShell {
             self.rrail_ui.chains.dismissed_failed.insert(id);
         }
         if !self.chains_tab_open() {
-            self.select_rrail_tab(RrailTab::Chains, cx);
+            self.reveal_tool(RrailTab::Chains, cx);
         }
         cx.notify();
     }
@@ -1462,6 +1491,44 @@ mod tests {
         );
         assert!((done_fraction(&run(ChainRunState::running(1), 4)) - 0.25).abs() < 1e-6);
         assert!((done_fraction(&run(ChainRunState::Succeeded, 4)) - 1.0).abs() < 1e-6);
+    }
+
+    // R-Rail の 1 行表示とパルス判定が読む内訳。実行中・待機中・再開待ちを取り違えない。
+    #[test]
+    fn active_breakdown_separates_running_queued_and_paused_within_the_repo() {
+        let reborn = ChainRunState::Reborn {
+            phase_index: 0,
+            round: 1,
+            ceiling: 2,
+            note: None,
+        };
+        let mut elsewhere = run(ChainRunState::running(0), 2);
+        elsewhere.repo_root = Path::new("/other").into();
+        let runs = vec![
+            run(ChainRunState::running(0), 2),
+            run(ChainRunState::Queued, 2),
+            run(ChainRunState::Queued, 2),
+            run(reborn, 2),
+            run(ChainRunState::Succeeded, 2),
+            run(ChainRunState::Cancelled, 2),
+            elsewhere,
+        ];
+        let mine = active_breakdown(&runs, Some(Path::new("/repo")));
+        assert_eq!(
+            mine,
+            ActiveBreakdown {
+                running: 1,
+                queued: 2,
+                paused: 1
+            }
+        );
+        assert_eq!(mine.total(), active_count(&runs, Some(Path::new("/repo"))));
+        assert_eq!(
+            active_breakdown(&runs, None).running,
+            2,
+            "repo 未指定は全件"
+        );
+        assert_eq!(active_breakdown(&[], None), ActiveBreakdown::default());
     }
 
     #[test]
