@@ -16,6 +16,7 @@
 //! icon preset="terminal"                     // 組み込みアイコン
 //! model "assets/world/repo.glb"              // World 3D 用の席（描画は将来の別 Wave）
 //! chain "scripts/chains/check.luau"          // R-Peek Chains の明示定義（複数書ける。vp-chains が評価する）
+//! creo { atlas "vantage-point"; }            // repo の保存先 Atlas ID
 //! base-ref "nightly"                         // 以下は `.vp/sub-files.kdl` と同じ worktree 設定
 //! symlink ".env"
 //! copy "config/dev.toml"
@@ -116,6 +117,8 @@ impl IconSourceSpec {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoManifest {
     pub name: Option<String>,
+    /// repo の Creo 上の居場所。表示名ではなく Atlas ID。
+    pub creo_atlas: Option<String>,
     pub icon: Option<IconSourceSpec>,
     /// World 3D 用の `.glb` / `.gltf`（repo 相対 path。描画は将来の別 Wave）。
     pub model: Option<String>,
@@ -304,6 +307,27 @@ struct RawChainDoc {
     chains: Vec<RawChain>,
 }
 
+#[derive(Debug, KdlDeserialize)]
+#[kdl(name = "atlas")]
+struct RawAtlas {
+    #[kdl(argument)]
+    id: String,
+}
+
+#[derive(Debug, KdlDeserialize)]
+#[kdl(name = "creo")]
+struct RawCreo {
+    #[kdl(child, name = "atlas")]
+    atlas: Option<RawAtlas>,
+}
+
+#[derive(Debug, KdlDeserialize)]
+#[kdl(document)]
+struct RawCreoDoc {
+    #[kdl(child, name = "creo")]
+    creo: Option<RawCreo>,
+}
+
 // ── calculations ─────────────────────────────────────────────────────────────────────────────
 
 /// repo 相対 path として受け付けられるか（fs に触らない）。
@@ -437,6 +461,25 @@ pub fn parse_manifest(content: &str) -> Result<RepoManifest, ManifestError> {
     let raw: RawManifest =
         club_kdl::from_str(content).map_err(|e| ManifestError::Parse(e.to_string()))?;
     let mut rejected = Vec::new();
+    let creo_atlas = match club_kdl::from_str::<RawCreoDoc>(content) {
+        Ok(doc) => doc.creo.and_then(|c| c.atlas).and_then(|a| {
+            let id = non_empty(a.id);
+            if id.is_none() {
+                rejected.push(ManifestError::InvalidSpec {
+                    field: "creo",
+                    message: "atlas には空でない Atlas ID を指定してください".into(),
+                });
+            }
+            id
+        }),
+        Err(e) => {
+            rejected.push(ManifestError::InvalidSpec {
+                field: "creo",
+                message: e.to_string(),
+            });
+            None
+        }
+    };
     let icon = match club_kdl::from_str::<RawIconDoc>(content) {
         Ok(doc) => doc.icon.and_then(|i| match parse_icon(i) {
             Ok(spec) => Some(spec),
@@ -492,6 +535,7 @@ pub fn parse_manifest(content: &str) -> Result<RepoManifest, ManifestError> {
     };
     Ok(RepoManifest {
         name: raw.name.and_then(|n| non_empty(n.value)),
+        creo_atlas,
         icon,
         model,
         chains,
@@ -605,6 +649,30 @@ pub fn resolve_jailed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn creo_atlas_is_repo_scoped_and_optional() {
+        let m = parse("name \"VP\"\ncreo { atlas \" vantage-point \"; }\n");
+        assert_eq!(m.creo_atlas.as_deref(), Some("vantage-point"));
+        assert!(m.rejected.is_empty());
+        assert_eq!(parse("atlas \"outside-namespace\"\n").creo_atlas, None);
+        assert_eq!(parse("creo {}\n").creo_atlas, None);
+    }
+
+    // mem_1Ci4hJt6UFqj8V6pLPEkm5: 保存先の不正を黙って未設定にしない。
+    #[test]
+    fn invalid_creo_atlas_is_rejected_without_losing_repo_name() {
+        for value in ["\"   \"", "42"] {
+            let m = parse(&format!("name \"VP\"\ncreo {{ atlas {value}; }}\n"));
+            assert_eq!(m.name.as_deref(), Some("VP"));
+            assert!(
+                m.rejected
+                    .iter()
+                    .any(|e| matches!(e, ManifestError::InvalidSpec { field: "creo", .. })),
+                "invalid Atlas must be reported: {value}"
+            );
+        }
+    }
 
     fn parse(s: &str) -> RepoManifest {
         parse_manifest(s).expect("valid kdl")

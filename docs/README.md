@@ -71,6 +71,7 @@ repo・lane・session を起点に AI と協働する開発環境のドキュメ
 | [messaging.md](guide/messaging.md) | Guide: VP メッセージング (wire / dev-flow FSM / federation) |
 | [midi-luau-scripts.md](guide/midi-luau-scripts.md) | Guide: MIDI Luau スクリプトでコントローラーをカスタマイズする |
 | [release.md](guide/release.md) | リリースフロー |
+| [repo-actions.md](guide/repo-actions.md) | PROCs の repo から Action を追加する |
 | [repo-proxy.md](guide/repo-proxy.md) | repo-proxy から session を作成・削除し、表示を切り替える |
 | [setup.md](guide/setup.md) | 開発環境セットアップ |
 | [stand-smoke-matrix.md](guide/stand-smoke-matrix.md) | Engine スモーク行列 — エンジン横断の動作チェック |
