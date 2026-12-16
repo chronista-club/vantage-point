@@ -1,7 +1,7 @@
 //! Settings center panel (tabbed into 3 categories, default: `表示`):
 //! - `表示` (`SettingsTab::Display`):
 //!   1. UI 表示 (Shortcut hints ON/OFF)
-//!   2. Chat ユーザーアイコン (8 presets, `vp-app.toml` の `user_chat_icon`)
+//!   2. Chat ユーザーアイコン (8 presets, `vp-app.kdl` の `user_chat_icon`)
 //!   3. Theme (Creo Design System 8 themes)
 //!   4. Typography (UI & Monospace system font pickers with OS default fallback)
 //! - `動作` (`SettingsTab::Workspace`):

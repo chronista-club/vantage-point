@@ -69,6 +69,7 @@ rustls = { version = "0.23", features = ["aws-lc-rs"] }
 
 # Settings 永続化 (VP-100 follow-up: 開発者モード等)
 toml = "1.1"
+club-kdl = { workspace = true }
 dirs = "6"
 sha2 = "0.11"
 

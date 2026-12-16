@@ -46,7 +46,7 @@ monitor・**将来: 表示モード**）と sidebar state（accordion 開閉 / �
 |---|---|---|---|
 | **Process state** | TheWorld daemon（daemon-canonical, Model Q） | running/dead/port、SP presence、per-project active lane | daemon（DB） |
 | **Window State（= UI state, per-window）** | **各 vp-app instance（この doc）** | window geometry、accordion 開閉、Currents 並び、直前 active lane | `session.json` / `session.<N>.json` |
-| **User preference** | `vp-app.toml`（`Settings`） | developer_mode、default_project_root | config zone |
+| **User preference** | `vp-app.kdl`（`Settings`、旧 `vp-app.toml` は自動移行） | developer_mode、default_project_root | config zone |
 
 > なぜ UI state を daemon に載せないか（`session_state.rs:13-15`）: secondary instance（`VP_APP_SECONDARY=1`）が
 > 同 World に向かう時、「私はこの Lane を見る」「私はあの Lane」が両立できなくなる。 UI state は client（window）
