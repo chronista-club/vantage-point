@@ -228,6 +228,13 @@ pub(crate) fn dispatch_window_event(
     let proxy = boot.proxy.clone();
     let respawn_proxy = proxy.clone();
     let async_action_proxy = proxy.clone();
+    let previous_prefs = matches!(
+        &event,
+        AppEvent::ActivityUpdate { .. }
+            | AppEvent::SettingsDaemonFetched { .. }
+            | AppEvent::Agents { .. }
+    )
+    .then(|| ui.sidebar_state.activity.new_pane.clone());
     match event {
         AppEvent::FleetFeedback(feedback) => {
             let _ = boot.fleet_feedback_tx.send(feedback);
@@ -557,5 +564,13 @@ pub(crate) fn dispatch_window_event(
             on_sidebar::sidebar_ipc(ui, boot, &proxy, &respawn_proxy, &async_action_proxy, msg)
         }
         AppEvent::MenuClicked(_) => {}
+    }
+    // 設定保存・health poll・＋メニュー取得の各経路で、受理済みの設定を使う。
+    if let Some(previous) = previous_prefs
+        && previous != ui.sidebar_state.activity.new_pane
+        && let Some(tray) = boot.app().tray.as_ref()
+        && let Some(prefs) = ui.sidebar_state.activity.new_pane.as_ref()
+    {
+        tray.apply_prefs(prefs, boot.app().usage.borrow().as_ref());
     }
 }

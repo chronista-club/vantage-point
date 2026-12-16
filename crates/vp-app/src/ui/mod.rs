@@ -1006,9 +1006,6 @@ impl VpShell {
             }
             self.ensure_active_board_loaded();
         }
-        if section == NavSection::Settings && prev != NavSection::Settings {
-            self.send_sidebar_ipc(r#"{"t":"settings:fetch"}"#);
-        }
         if !self.sidebar_open {
             self.sidebar_open = true;
             self.lane_hud.dismiss_now();
@@ -1589,7 +1586,7 @@ impl Render for VpShell {
             NavSection::World => world_panel::render_world_panel(self, cx),
             NavSection::Actions => actions_panel::render_actions_panel(self, cx),
             NavSection::Devices => devices_panel::render_devices_panel(self, cx),
-            NavSection::Settings => settings_panel::render_settings_panel(self, window, cx),
+            NavSection::Settings => unreachable!("設定は中央のオーバーレイで開く"),
         });
         let main_area = workspace::render_workspace(self, window, cx);
         let rrail = rrail::render_rrail(self, cx);
@@ -1677,6 +1674,22 @@ impl Render for VpShell {
             status_strip,
         );
 
+        if self.settings_panel.is_open() {
+            // 設定を開いている間は作業面のショートカットを登録しない。
+            let overlay = settings_panel::render_settings_overlay(self, window, cx);
+            let root = div()
+                .id("vp-shell-root")
+                .relative()
+                .size_full()
+                .on_action(cx.listener(Self::on_quit))
+                .on_action(cx.listener(|shell, _: &OpenSectionSettings, win, cx| {
+                    shell.close_settings(win, cx)
+                }))
+                .child(edge_shell)
+                .child(overlay);
+            return creo_ui_gpui::apply_creo_ui_font(root, window, cx);
+        }
+
         let hud_overlay = lane_hud::render_lane_switch_hud_overlay(self, lrail_width, cx);
         let switcher_overlay = lane_switcher::render_lane_switcher_overlay(self, cx);
 
@@ -1721,7 +1734,7 @@ impl Render for VpShell {
             }))
             .on_action(cx.listener(|shell, _: &OpenSectionSettings, win, cx| {
                 shell.close_lane_switcher(win, cx);
-                shell.select_section(NavSection::Settings, cx);
+                shell.open_settings(win, cx);
             }))
             .on_action(cx.listener(|shell, _: &SelectPin1, win, cx| {
                 shell.close_lane_switcher(win, cx);

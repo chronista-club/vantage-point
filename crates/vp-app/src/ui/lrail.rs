@@ -140,7 +140,11 @@ pub(crate) fn render_lrail(
                    badge_dot: bool,
                    dot_id: &'static str,
                    cx: &mut Context<VpShell>| {
-        let selected = shell.active_section == section;
+        let selected = if shell.settings_panel.is_open() {
+            section == NavSection::Settings
+        } else {
+            shell.active_section == section
+        };
         let aria_label = section_aria_label(section, is_macos);
         let icon_name = section_icon(section);
 
@@ -180,8 +184,12 @@ pub(crate) fn render_lrail(
             .justify_center()
             .hover(move |s| if selected { s } else { s.bg(hover_bg) })
             .focus_visible(move |s| s.border_2().border_color(focus_ring))
-            .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                shell.select_section(section, cx);
+            .on_click(cx.listener(move |shell, _ev, win, cx| {
+                if section == NavSection::Settings {
+                    shell.open_settings(win, cx);
+                } else {
+                    shell.select_section(section, cx);
+                }
             }))
             .child(
                 CreoIcon::new(icon_name)
@@ -224,8 +232,12 @@ pub(crate) fn render_lrail(
                         .line_height(logical_px(10.0))
                         .whitespace_nowrap()
                         .text_color(hint_color)
-                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                            shell.select_section(section, cx);
+                        .on_click(cx.listener(move |shell, _ev, win, cx| {
+                            if section == NavSection::Settings {
+                                shell.open_settings(win, cx);
+                            } else {
+                                shell.select_section(section, cx);
+                            }
                         }))
                         .child(section_shortcut_hint(section, is_macos)),
                 )

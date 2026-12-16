@@ -86,12 +86,56 @@ fn pct_text(used_pct: f32) -> String {
     format!("{}", used_pct.round() as i64)
 }
 
+pub(crate) const USAGE_ENGINES: [&str; 5] = ["claude", "codex", "agy", "grok", "muse"];
+type UsageRow<'a> = (&'a str, Option<&'a EngineUsage>);
+
+/// 使用率は engine 単位。Chat と Console の両方を隠したときだけ外す。
+/// 未取得の行はトレイの取得案内に使い、Bottom Edge は取得済みの行だけ描く。
+pub(crate) fn usage_rows<'a>(
+    snapshot: &'a UsageSnapshot,
+    prefs: Option<&crate::pane::NewPanePrefs>,
+) -> Vec<UsageRow<'a>> {
+    let mut rows: Vec<_> = snapshot
+        .engines
+        .iter()
+        .map(|e| (e.engine.as_str(), Some(e)))
+        .collect();
+    for engine in USAGE_ENGINES {
+        if !rows.iter().any(|r| r.0 == engine) {
+            rows.push((engine, None));
+        }
+    }
+    if let Some(prefs) = prefs {
+        rows.retain(|(engine, _)| {
+            !["gui", "tui"].iter().all(|mode| {
+                prefs
+                    .hidden
+                    .iter()
+                    .any(|slot| slot.engine == *engine && slot.mode == *mode)
+            })
+        });
+        rows.sort_by_key(|(engine, _)| {
+            prefs
+                .order
+                .iter()
+                .position(|e| e == engine)
+                .unwrap_or(usize::MAX)
+        });
+    }
+    rows
+}
+
+pub(crate) fn visible_title(rows: &[UsageRow<'_>]) -> String {
+    title_for(rows.iter().filter_map(|r| r.1)).unwrap_or_default()
+}
+
 pub fn tray_title(snapshot: &UsageSnapshot) -> Option<String> {
+    title_for(snapshot.engines.iter())
+}
+
+fn title_for<'a>(engines: impl Iterator<Item = &'a EngineUsage>) -> Option<String> {
     first_max(
-        snapshot
-            .engines
-            .iter()
-            .filter_map(|e| summary_window(e).map(|w| (e, w))),
+        engines.filter_map(|e| summary_window(e).map(|w| (e, w))),
         |(_, w)| w.used_pct,
     )
     .map(|(e, w)| format!("{} {}%", short_name(&e.engine), pct_text(w.used_pct)))
@@ -132,6 +176,68 @@ fn truncate(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_visibility_follows_order_and_hides_only_both_modes() {
+        let snapshot = UsageSnapshot {
+            engines: vec![
+                engine("claude", vec![window("a", 60., None)]),
+                engine("codex", vec![window("a", 60., None)]),
+                engine("muse", vec![window("a", 99., None)]),
+            ],
+            ..Default::default()
+        };
+        let mut prefs: crate::pane::NewPanePrefs = serde_json::from_value(serde_json::json!({
+            "order":["shell","codex","codex","muse","claude"],
+            "hidden":[
+                {"engine":"muse","mode":"gui"},
+                {"engine":"muse","mode":"tui"},
+                {"engine":"codex","mode":"tui"},
+                {"engine":"claude","mode":"gui"}
+            ]
+        }))
+        .unwrap();
+        let rows = usage_rows(&snapshot, Some(&prefs));
+        assert_eq!(
+            rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+            ["codex", "claude", "agy", "grok"]
+        );
+        assert_eq!(
+            rows.iter()
+                .filter_map(|r| r.1)
+                .map(|e| e.engine.as_str())
+                .collect::<Vec<_>>(),
+            ["codex", "claude"]
+        );
+        assert_eq!(visible_title(&rows), "Cdx 60%");
+        prefs.hidden.remove(0);
+        assert_eq!(
+            visible_title(&usage_rows(&snapshot, Some(&prefs))),
+            "Muse 99%"
+        );
+        assert_eq!(visible_title(&usage_rows(&snapshot, None)), "Muse 99%");
+    }
+
+    #[test]
+    fn usage_visibility_clears_title_and_placeholders_when_all_hidden() {
+        let snapshot = UsageSnapshot {
+            engines: vec![engine("muse", vec![window("a", 99., None)])],
+            ..Default::default()
+        };
+        let mut prefs = crate::pane::NewPanePrefs::default();
+        for engine in ["claude", "codex", "agy", "grok", "muse"] {
+            for mode in ["tui", "gui"] {
+                prefs.hidden.push(crate::pane::PaneSlot {
+                    engine: engine.into(),
+                    mode: mode.into(),
+                });
+            }
+        }
+        let rows = usage_rows(&snapshot, Some(&prefs));
+        assert!(rows.is_empty());
+        assert_eq!(visible_title(&rows), "");
+        assert!(usage_rows(&UsageSnapshot::default(), Some(&prefs)).is_empty());
+    }
 
     #[test]
     fn muse_uses_its_display_name() {
@@ -210,6 +316,16 @@ mod tests {
             tray_title(&snapshot).as_deref(),
             Some("Cdx 95%"),
             "Fable 100% は部分枠なのでサマリにしない"
+        );
+        let prefs = serde_json::from_value(serde_json::json!({
+            "order": ["agy","shell","claude","codex","grok","opencode","muse"],
+            "hidden": [{"engine":"muse","mode":"tui"},{"engine":"muse","mode":"gui"}]
+        }))
+        .unwrap();
+        let rows = usage_rows(&snapshot, Some(&prefs));
+        assert_eq!(
+            rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+            ["agy", "claude", "codex", "grok"]
         );
         assert_eq!(serde_json::to_value(&snapshot).unwrap(), fixture);
     }

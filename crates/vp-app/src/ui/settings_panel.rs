@@ -1,4 +1,4 @@
-//! Settings sidebar panel (tabbed into 3 categories, default: `表示`):
+//! Settings center panel (tabbed into 3 categories, default: `表示`):
 //! - `表示` (`SettingsTab::Display`):
 //!   1. UI 表示 (Shortcut hints ON/OFF)
 //!   2. Chat ユーザーアイコン (8 presets, `vp-app.toml` の `user_chat_icon`)
@@ -509,6 +509,8 @@ pub(crate) fn shortcut_hints_description(is_macos: bool) -> String {
 }
 
 pub(crate) struct SettingsPanelState {
+    return_focus: Option<gpui::FocusHandle>,
+    focus: gpui::FocusHandle,
     pub(crate) active_tab: SettingsTab,
     pub(crate) scroll: ScrollHandle,
     pub(crate) idle_input: Entity<CreoInput>,
@@ -562,6 +564,8 @@ impl SettingsPanelState {
         cx.observe(&mono_font_filter, |_, _, cx| cx.notify())
             .detach();
         Self {
+            return_focus: None,
+            focus: cx.focus_handle(),
             active_tab: SettingsTab::default(),
             scroll: ScrollHandle::new(),
             idle_input,
@@ -699,7 +703,7 @@ fn is_auth_state_connected(state: &str) -> bool {
     matches!(state, "valid" | "credentialed")
 }
 
-fn auth_status_pill(
+pub(super) fn auth_status_pill(
     in_flight: Option<&str>,
     target: &str,
     state: &str,
@@ -736,7 +740,112 @@ fn auth_btn_variant(in_flight: Option<&str>, target: &str, state: &str) -> CreoB
     }
 }
 
-pub(crate) fn render_settings_panel(
+impl SettingsPanelState {
+    pub(crate) fn is_open(&self) -> bool {
+        self.return_focus.is_some()
+    }
+}
+
+impl VpShell {
+    pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_panel.is_open() {
+            return;
+        }
+        self.close_lane_switcher(window, cx);
+        self.chat_ui.new_pane_menu_open = false;
+        self.board_ui.hide_webview();
+        self.lane_hud.dismiss_now();
+        self.settings_panel.return_focus = Some(
+            window
+                .focused(cx)
+                .unwrap_or_else(|| self.focus_handle.clone()),
+        );
+        window.focus(&self.settings_panel.focus, cx);
+        self.fetch_daemon_settings(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = &mut self.settings_panel;
+        if let Some(previous) = panel.return_focus.take() {
+            panel.confirm_daemon_restart = false;
+            panel.quick_pane_picker_open = false;
+            panel.ui_font_picker_open = false;
+            panel.mono_font_picker_open = false;
+            window.focus(&previous, cx);
+            cx.notify();
+        }
+    }
+}
+
+pub(crate) fn render_settings_overlay(
+    shell: &mut VpShell,
+    window: &mut Window,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = cx.creo_theme();
+    if !shell.settings_panel.focus.contains_focused(window, cx) {
+        window.focus(&shell.settings_panel.focus, cx);
+    }
+    let panel = render_settings_panel(shell, window, cx);
+    let card = div()
+        .id("settings-center")
+        .occlude()
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .w(gpui::relative(0.92))
+        .max_w(logical_px(720.))
+        .h(gpui::relative(0.88))
+        .max_h(logical_px(760.))
+        .rounded(logical_px(tokens::RADIUS_M))
+        .overflow_hidden()
+        .shadow_lg()
+        .border_1()
+        .border_color(to_rgba(theme.surface_border))
+        .child(
+            creo_ui_gpui::CreoEdgeShell::new()
+                .id("settings-shell")
+                .center(panel),
+        );
+    div()
+        .id("settings-scrim")
+        .role(Role::Dialog)
+        .aria_label("設定")
+        .track_focus(&shell.settings_panel.focus)
+        .tab_group()
+        .key_context("Settings")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(gpui::rgba(0x00000070))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_key_down(cx.listener(|shell, ev: &gpui::KeyDownEvent, win, cx| {
+            if ev.keystroke.key == "escape" {
+                cx.stop_propagation();
+                let panel = &mut shell.settings_panel;
+                if panel.ui_font_picker_open
+                    || panel.mono_font_picker_open
+                    || panel.quick_pane_picker_open
+                {
+                    panel.ui_font_picker_open = false;
+                    panel.mono_font_picker_open = false;
+                    panel.quick_pane_picker_open = false;
+                    cx.notify();
+                } else {
+                    shell.close_settings(win, cx);
+                }
+            }
+        }))
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|shell, _, win, cx| shell.close_settings(win, cx)),
+        )
+        .child(card)
+        .into_any_element()
+}
+
+fn render_settings_panel(
     shell: &mut VpShell,
     window: &mut Window,
     cx: &mut Context<VpShell>,
@@ -802,16 +911,28 @@ pub(crate) fn render_settings_panel(
                         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(to_rgba(theme.text_primary))
-                        .child("Settings"),
+                        .child("設定"),
                 ),
         )
         .child(
-            CreoButton::new("settings-sync", "Sync")
-                .variant(CreoButtonVariant::Ghost)
-                .size(CreoButtonSize::S)
-                .on_click(cx.listener(|shell, _ev, _win, cx| {
-                    shell.fetch_daemon_settings(cx);
-                })),
+            div()
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_S))
+                .child(
+                    CreoButton::new("settings-sync", "Sync")
+                        .variant(CreoButtonVariant::Ghost)
+                        .size(CreoButtonSize::S)
+                        .on_click(cx.listener(|shell, _ev, _win, cx| {
+                            shell.fetch_daemon_settings(cx);
+                        })),
+                )
+                .child(
+                    CreoButton::new("settings-close", "閉じる")
+                        .variant(CreoButtonVariant::Ghost)
+                        .size(CreoButtonSize::S)
+                        .on_click(cx.listener(|shell, _, win, cx| shell.close_settings(win, cx))),
+                ),
         );
 
     let hover_bg = to_rgba(theme.surface_bg_emphasis);
@@ -1290,7 +1411,7 @@ fn render_new_pane_matrix_card(
 ) -> AnyElement {
     let mut matrix_card = section_card(
         theme,
-        &format!("+ メニューと {QUICK_SHORTCUT_LABEL} ショートカット"),
+        &format!("エンジンの表示と {QUICK_SHORTCUT_LABEL} ショートカット"),
     );
     if !snap.daemon_reachable {
         matrix_card = matrix_card.child(
@@ -1300,8 +1421,18 @@ fn render_new_pane_matrix_card(
                 .child("daemon 未接続"),
         );
     } else if let Some(matrix) = active_matrix(shell, snap.new_pane.as_ref()) {
-        matrix_card = matrix_card.child(render_new_pane_matrix(
+        let help = div()
+            .w_full()
+            .min_w_0()
+            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+            .text_color(to_rgba(theme.text_secondary))
+            .child(concat!(
+                "＋メニューと使用率の一覧は、この順に並びます。",
+                "Chat と Console を両方オフにすると、画面下部とメニューバーの使用率表示からも外れます。"
+            ));
+        matrix_card = matrix_card.child(help).child(render_new_pane_matrix(
             &matrix,
+            shell.ui.sidebar_state.engine_usage.as_ref(),
             shell.settings_panel.quick_pane_picker_open,
             &shell.settings_panel.quick_pane_scroll,
             theme,
@@ -2198,8 +2329,18 @@ fn render_xs_switch(
     row.into_any_element()
 }
 
+fn matrix_usage_text(snapshot: Option<&crate::usage::UsageSnapshot>, engine: &str) -> String {
+    let usage = snapshot.and_then(|s| s.engines.iter().find(|e| e.engine == engine));
+    match usage.and_then(crate::usage::summary_window) {
+        Some(w) => format!("{}%", w.used_pct.round() as i64),
+        None if usage.is_some_and(|e| e.error.is_some()) => "取得失敗".into(),
+        None => "—".into(),
+    }
+}
+
 fn render_new_pane_matrix(
     matrix: &NewPaneMatrixState,
+    usage: Option<&crate::usage::UsageSnapshot>,
     quick_picker_open: bool,
     quick_picker_scroll: &ScrollHandle,
     theme: &creo_ui_gpui::CreoTheme,
@@ -2209,6 +2350,16 @@ fn render_new_pane_matrix(
     let total = engines.len();
     let (up_icon, down_icon) = matrix_reorder_icons();
 
+    let usage_cell = |label: String| {
+        div()
+            .w(logical_px(68.))
+            .flex_shrink_0()
+            .flex()
+            .justify_center()
+            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+            .text_color(to_rgba(theme.text_secondary))
+            .child(SharedString::from(label))
+    };
     let mut table = div()
         .w_full()
         .min_w_0()
@@ -2237,6 +2388,7 @@ fn render_new_pane_matrix(
                         .items_center()
                         .gap(logical_px(MATRIX_SLOT_COL_GAP_PX))
                         .flex_shrink_0()
+                        .child(usage_cell("使用率".into()))
                         .child(
                             div()
                                 .w(logical_px(MATRIX_SLOT_COL_WIDTH_PX))
@@ -2382,6 +2534,7 @@ fn render_new_pane_matrix(
                         .items_center()
                         .gap(logical_px(MATRIX_SLOT_COL_GAP_PX))
                         .flex_shrink_0()
+                        .child(usage_cell(matrix_usage_text(usage, &engine)))
                         .child(chat_cell)
                         .child(console_cell),
                 ),
@@ -2681,6 +2834,20 @@ fn render_matrix_slot_cell(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_center_usage_uses_unfiltered_summary() {
+        let snapshot: crate::usage::UsageSnapshot = serde_json::from_value(serde_json::json!({
+            "engines":[
+                {"engine":"muse","windows":[{"id":"day","label":"day","used_pct":71.6},{"id":"part","label":"part","scope":"model","used_pct":99.0}]},
+                {"engine":"codex","error":"unavailable"}
+            ]
+        })).unwrap();
+        assert_eq!(matrix_usage_text(Some(&snapshot), "muse"), "72%");
+        assert_eq!(matrix_usage_text(Some(&snapshot), "codex"), "取得失敗");
+        assert_eq!(matrix_usage_text(Some(&snapshot), "shell"), "—");
+        assert_eq!(matrix_usage_text(None, "claude"), "—");
+    }
 
     fn sample_matrix() -> NewPaneMatrixState {
         NewPaneMatrixState::from_json(&serde_json::json!({
