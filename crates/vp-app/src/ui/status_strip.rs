@@ -278,12 +278,42 @@ fn creo_badge(act: &crate::pane::ActivitySnapshot) -> (&'static str, CreoPillVar
     super::settings_panel::auth_status_pill(act.auth_in_flight.as_deref(), "creo", state)
 }
 
+fn hub_hint(act: &crate::pane::ActivitySnapshot) -> (super::world_panel::HubTone, String) {
+    use super::world_panel::{HubTone, hub_tone_and_summary};
+    let (tone, summary) = hub_tone_and_summary(act);
+    if tone != HubTone::Connected || act.hub_auth == "anonymous" || act.hub_nodes.is_empty() {
+        return (tone, format!("Hub · {summary}"));
+    }
+    let online = act.hub_nodes.iter().filter(|n| n.connected).count();
+    let mut text = format!("Hub · {online}/{} online", act.hub_nodes.len());
+    for node in &act.hub_nodes {
+        let name = [node.handle.trim(), node.node_id.trim()]
+            .into_iter()
+            .find(|name| !name.is_empty())
+            .unwrap_or("名称不明");
+        let (dot, state) = if node.connected {
+            ("●", "オンライン")
+        } else {
+            ("○", "オフライン")
+        };
+        text.push_str(&format!(
+            "\n{dot}  {}　{state}",
+            name.replace(['\r', '\n'], " ")
+        ));
+    }
+    (tone, text)
+}
+
 struct StatusHint(SharedString);
 
 impl gpui::Render for StatusHint {
-    fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.creo_theme();
         div()
+            .id("status-hint")
+            .max_w(window.viewport_size().width * 0.9)
+            .max_h(window.viewport_size().height * 0.7)
+            .overflow_y_scroll()
             .p(logical_px(tokens::SPACING_S))
             .rounded(logical_px(tokens::RADIUS_XS))
             .bg(to_rgba(theme.surface_surface))
@@ -316,21 +346,21 @@ fn status_icon(
                 .size(CreoIconSize::Custom(logical_px(16.)))
                 .color(color),
         )
-        .tooltip(move |_, cx| cx.new(|_| StatusHint(label.clone())).into())
+        .hoverable_tooltip(move |_, cx| cx.new(|_| StatusHint(label.clone())).into())
 }
 
 fn usage_badge(
     usage: &EngineUsage,
 ) -> (
     super::lanes_panel::BrandAgentIcon,
-    Option<f32>,
+    Option<u8>,
     CreoPillVariant,
 ) {
     let icon = super::lanes_panel::resolve_brand_agent_icon_or_robot(&usage.engine, None);
     let pct = summary_window(usage).map(|w| w.used_pct);
     (
         icon,
-        pct.map(|p| (p / 100.).clamp(0., 1.)),
+        pct.map(|p| p.round().clamp(0., 100.) as u8),
         pct.map_or(CreoPillVariant::Neutral, usage_pill_variant),
     )
 }
@@ -346,16 +376,20 @@ fn limit_detail(w: &UsageWindow, offset: chrono::FixedOffset) -> String {
     value
 }
 
+fn usage_color(variant: CreoPillVariant, theme: &creo_ui_gpui::CreoTheme) -> gpui::Rgba {
+    to_rgba(match variant {
+        CreoPillVariant::Error => theme.semantic_error,
+        CreoPillVariant::Warning => theme.semantic_warning,
+        _ => theme.semantic_success,
+    })
+}
+
 fn usage_meter(
     fraction: f32,
     variant: CreoPillVariant,
     theme: &creo_ui_gpui::CreoTheme,
 ) -> impl IntoElement {
-    let color = match variant {
-        CreoPillVariant::Error => theme.semantic_error,
-        CreoPillVariant::Warning => theme.semantic_warning,
-        _ => theme.semantic_success,
-    };
+    let color = usage_color(variant, theme);
     div()
         .w_full()
         .h(logical_px(5.))
@@ -367,7 +401,7 @@ fn usage_meter(
                 .h_full()
                 .w(gpui::relative(fraction))
                 .rounded_full()
-                .bg(to_rgba(color)),
+                .bg(color),
         )
 }
 
@@ -465,8 +499,8 @@ pub(crate) fn render_status_strip(
         "World · Daemon 接続待ち…".to_string()
     };
 
-    use super::world_panel::{HubTone, hub_tone_and_summary};
-    let (hub_tone, hub_summary) = hub_tone_and_summary(act);
+    use super::world_panel::HubTone;
+    let (hub_tone, hub_summary) = hub_hint(act);
     let hub_color = match hub_tone {
         HubTone::Connected => theme.semantic_success,
         HubTone::Pending => theme.semantic_info,
@@ -516,7 +550,7 @@ pub(crate) fn render_status_strip(
                 )
                 .child(status_icon(
                     "hub-status",
-                    format!("Hub · {hub_summary}"),
+                    hub_summary,
                     CreoIconName::PlugsConnected,
                     to_hsla(hub_color),
                 )),
@@ -530,45 +564,65 @@ pub(crate) fn render_status_strip(
         let rows =
             crate::usage::usage_rows(usage, shell.ui.sidebar_state.activity.new_pane.as_ref());
         for engine in rows.iter().filter_map(|r| r.1) {
-            let (icon, fraction, variant) = usage_badge(engine);
+            let (icon, percent, variant) = usage_badge(engine);
             let label = crate::usage::tray_line(engine, *chrono::Local::now().offset());
             let details = engine.clone();
-            let meter = match fraction {
-                Some(value) => usage_meter(value, variant, &theme).into_any_element(),
-                None => div()
-                    .text_color(to_rgba(theme.text_tertiary))
-                    .child(if engine.error.is_some() { "!" } else { "—" })
-                    .into_any_element(),
-            };
+            const SIZE: f32 = 24.;
+            let gauge = percent.map(|pct| {
+                super::ambient_path::render_context_speedometer_gauge(
+                    pct,
+                    SIZE,
+                    to_rgba(theme.text_tertiary),
+                    usage_color(variant, &theme),
+                )
+            });
             meter_row = meter_row.child(
                 div()
                     .id(SharedString::from(format!("usage-{}", engine.engine)))
+                    .role(if percent.is_some() {
+                        Role::Meter
+                    } else {
+                        Role::Image
+                    })
                     .aria_label(SharedString::from(label))
-                    .flex()
-                    .items_center()
-                    .gap(logical_px(4.))
-                    .px(logical_px(3.))
-                    .py(logical_px(GROUND_ITEM_PAD_Y_PX))
+                    .relative()
+                    .flex_shrink_0()
+                    .size(logical_px(SIZE))
                     .rounded(logical_px(tokens::RADIUS_XS))
                     .opacity(ground_opacity(false))
                     .hover(|s| {
                         s.opacity(ground_opacity(true))
                             .bg(to_rgba(theme.surface_bg_emphasis))
                     })
-                    .child(super::lanes_panel::render_brand_agent_icon(
-                        icon,
-                        14.,
-                        to_hsla(theme.text_secondary),
-                        1.,
-                    ))
+                    .children(gauge)
                     .child(
                         div()
-                            .w(logical_px(30.))
+                            .absolute()
+                            .inset_0()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(meter),
+                            .child(super::lanes_panel::render_brand_agent_icon(
+                                icon,
+                                12.,
+                                to_hsla(theme.text_secondary),
+                                1.,
+                            )),
                     )
+                    .children(percent.is_none().then(|| {
+                        div()
+                            .absolute()
+                            .right_0()
+                            .bottom_0()
+                            .text_size(logical_px(10.))
+                            .line_height(logical_px(10.))
+                            .text_color(to_rgba(if engine.error.is_some() {
+                                theme.semantic_warning
+                            } else {
+                                theme.text_tertiary
+                            }))
+                            .child(if engine.error.is_some() { "!" } else { "—" })
+                    }))
                     .hoverable_tooltip(move |_, cx| {
                         cx.new(|_| UsageDetails(details.clone())).into()
                     })
@@ -951,6 +1005,41 @@ mod tests {
     }
 
     #[test]
+    fn hub_hint_lists_the_worlds_in_the_count() {
+        use crate::pane::{ActivitySnapshot, HubNode};
+        let mut act = ActivitySnapshot {
+            node_online: true,
+            hub: "connected".into(),
+            hub_auth: "credentialed".into(),
+            hub_nodes: vec![
+                HubNode {
+                    handle: "studio".into(),
+                    connected: true,
+                    ..Default::default()
+                },
+                HubNode {
+                    node_id: "laptop".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            hub_hint(&act).1,
+            "Hub · 1/2 online\n●  studio　オンライン\n○  laptop　オフライン"
+        );
+        act.hub_nodes[1].connected = true;
+        assert_eq!(
+            hub_hint(&act).1,
+            "Hub · 2/2 online\n●  studio　オンライン\n●  laptop　オンライン"
+        );
+        act.hub_auth = "anonymous".into();
+        assert_eq!(hub_hint(&act).1, "Hub · 未連携（匿名）");
+        act.node_online = false;
+        assert_eq!(hub_hint(&act).1, "Hub · Daemon 未接続");
+    }
+
+    #[test]
     fn creo_and_hub_report_independently() {
         use super::super::world_panel::HubTone;
         let mut act = crate::pane::ActivitySnapshot::default();
@@ -980,9 +1069,9 @@ mod tests {
             "engine":"claude","windows":[{"id":"day","label":"day","used_pct":85.0}]
         }))
         .unwrap();
-        let (icon, fraction, variant) = usage_badge(&usage);
+        let (icon, percent, variant) = usage_badge(&usage);
         assert_eq!(icon, crate::ui::lanes_panel::BrandAgentIcon::Claude);
-        assert_eq!(fraction, Some(0.85));
+        assert_eq!(percent, Some(85u8));
         assert_eq!(usage_badge(&crate::usage::EngineUsage::default()).1, None);
         let offset = chrono::FixedOffset::east_opt(9 * 3600).unwrap();
         let mut w = usage.windows[0].clone();
