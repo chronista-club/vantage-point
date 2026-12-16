@@ -112,6 +112,10 @@ enum Commands {
     #[command(subcommand)]
     Bokka(commands::bokka::BokkaCommands),
 
+    /// 保存済みの別 session を起こさずに観測する
+    #[command(subcommand)]
+    Observe(commands::observation::ObservationCommands),
+
     /// Sub Lane 管理（旧 vp ws、Phase 1 で統合）
     #[command(subcommand, alias = "ws", alias = "workspace")]
     Lane(LaneCommands),
@@ -472,6 +476,7 @@ fn main() -> Result<()> {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::bokka::run(cmd))
         }
+        Commands::Observe(cmd) => commands::observation::execute(cmd),
         Commands::Repos(cmd) => {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::repos::execute(cmd))

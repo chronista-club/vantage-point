@@ -14,6 +14,7 @@ pub mod lanes_panel;
 pub mod lanes_tree;
 pub mod lrail;
 pub mod midi_navigation;
+pub mod observation;
 pub mod repo_icon;
 pub mod repo_icon_luau;
 pub mod rrail;
@@ -566,6 +567,7 @@ pub struct VpShell {
     pub(crate) terminal_views:
         HashMap<(String, u32), Entity<crate::terminal::view::TerminalSessionView>>,
     pub(crate) board_ui: board_pane::BoardUiState,
+    pub(crate) observation_ui: observation::ObservationUi,
     pub(crate) rrail_ui: rrail::RrailUiState,
     pub(crate) editor_host: Entity<creo_ui_gpui::CreoEditorHost>,
     pub(crate) inspector_view: Entity<rrail_inspector::RrailInspectorView>,
@@ -779,6 +781,7 @@ impl VpShell {
             pane_area_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             terminal_views: HashMap::new(),
             board_ui,
+            observation_ui: observation::ObservationUi::default(),
             rrail_ui: initial_rrail_ui,
             editor_host,
             inspector_view,

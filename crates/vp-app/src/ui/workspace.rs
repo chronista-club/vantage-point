@@ -657,7 +657,21 @@ pub(crate) fn render_workspace(
                 .items_center()
                 .gap(logical_px(2.0))
                 .child(board_chip)
-                .child(terminal_chip),
+                .child(terminal_chip)
+                .child(
+                    render_ground_chip(
+                        "ws-observation-btn",
+                        "Observe",
+                        None,
+                        shell.observation_ui.open,
+                        false,
+                        &theme,
+                    )
+                    .aria_label("保存済み session を観測")
+                    .on_click(cx.listener(|shell, _ev, _win, cx| {
+                        super::observation::toggle(shell, cx);
+                    })),
+                ),
         );
 
     // 2. 並列ペインの layout と UI の focus をライブな session 一覧に合わせる（クライアントが正本）
@@ -816,6 +830,19 @@ pub(crate) fn render_workspace(
     if let Some(popover) = new_pane_popover {
         root = root.child(popover);
     }
+    let main_content: AnyElement = if shell.observation_ui.open {
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_row()
+            .child(div().flex_1().min_w_0().min_h_0().child(main_content))
+            .child(super::observation::render_pane(shell, cx))
+            .into_any_element()
+    } else {
+        main_content
+    };
     root.child(main_content).into_any_element()
 }
 

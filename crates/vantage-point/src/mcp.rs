@@ -18,6 +18,7 @@ mod chain;
 mod editor;
 mod lane;
 mod layout;
+mod observation;
 mod rpc;
 
 #[cfg(test)]
@@ -172,7 +173,8 @@ impl Clone for VantageMcp {
                 + Self::editor_router()
                 + Self::lane_router()
                 + Self::layout_router()
-                + Self::chain_router(),
+                + Self::chain_router()
+                + Self::observation_router(),
         }
     }
 }
@@ -193,7 +195,8 @@ impl VantageMcp {
                 + Self::editor_router()
                 + Self::lane_router()
                 + Self::layout_router()
-                + Self::chain_router(),
+                + Self::chain_router()
+                + Self::observation_router(),
         }
     }
 

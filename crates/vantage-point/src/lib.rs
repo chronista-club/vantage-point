@@ -33,6 +33,7 @@ pub mod flow;
 pub mod host;
 pub mod lane;
 pub mod mcp;
+pub mod observation;
 pub mod panic_hook;
 pub mod platform;
 pub mod protocol;

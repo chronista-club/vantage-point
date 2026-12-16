@@ -236,4 +236,5 @@ protocol "vp-daemon" version="0.5.0" {
             }
         }
     }
+
 }
