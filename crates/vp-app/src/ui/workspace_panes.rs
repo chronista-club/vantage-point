@@ -290,6 +290,18 @@ pub(crate) fn session_tab_identity_text(entry: &LaneSessionEntryWire) -> String 
     format!("#{} {}", entry.key, entry.agent)
 }
 
+/// 一段下の Status 行右端に出す個体アドレス（`<agent>@<3文字>`）。
+/// `entry.id` が有効な `ses_...` かつ `entry.agent` が空でないときのみ返す。
+#[must_use]
+pub(crate) fn session_short_address(entry: &LaneSessionEntryWire) -> Option<String> {
+    let agent = entry.agent.trim();
+    if agent.is_empty() {
+        return None;
+    }
+    let short3 = vp_paths::session_entid_short_code(entry.id.as_deref()?)?;
+    Some(format!("{agent}@{short3}"))
+}
+
 /// 分割ペインの見出しに出すラベル（状態語は直下の Status 行に出るため重複させない）。
 #[must_use]
 pub(crate) fn session_pane_header_text(entry: &LaneSessionEntryWire) -> String {
@@ -1130,5 +1142,30 @@ mod tests {
             resolve_session_status_now(Some(&console_entry), Some(&chat), Some("zsh")).as_deref(),
             Some("テストを実行中")
         );
+    }
+
+    #[test]
+    fn session_short_address_formats_agent_and_three_char_entid_suffix_while_tab_stays_clean() {
+        let mut e = entry(2, "agy", "gui", None);
+        assert_eq!(session_short_address(&e), None);
+        assert_eq!(session_tab_identity_text(&e), "#2 agy");
+
+        e.id = Some("ses_1CXK2Q8WPAUUueD7jdRJCt".into());
+        assert_eq!(session_short_address(&e).as_deref(), Some("agy@JCt"));
+        // セッションタブ上は `#<key> <agent>` のまま維持（`@` 以降は載せない）
+        assert_eq!(session_tab_identity_text(&e), "#2 agy");
+
+        for invalid in ["", "nd_1CXK2Q8WPAUUueD7jdRJCt", "ses_0OIl12", "ses_short"] {
+            e.id = Some(invalid.into());
+            assert_eq!(
+                session_short_address(&e),
+                None,
+                "invalid id must return None: {invalid}"
+            );
+        }
+
+        e.id = Some("ses_1CXK2Q8WPAUUueD7jdRJCt".into());
+        e.agent = "   ".into();
+        assert_eq!(session_short_address(&e), None);
     }
 }

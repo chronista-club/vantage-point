@@ -1468,6 +1468,21 @@ fn render_status_header(
         .items_center()
         .gap(logical_px(tokens::SPACING_XS));
 
+    if let Some(short_addr) =
+        session_entry.and_then(crate::ui::workspace_panes::session_short_address)
+    {
+        let mono_font = creo_ui_gpui::build_mono_font_for_platform(
+            cx.creo_mono_font_family(),
+            creo_ui_gpui::FontPlatform::current(),
+        );
+        right_row = right_row.child(crate::ui::workspace::render_session_address_chip(
+            SharedString::from(format!("chat-session-addr-{lane}-{session_key}")),
+            short_addr,
+            mono_font,
+            &theme,
+        ));
+    }
+
     if let Some(reg) = crate::ui::workspace::find_lane_sessions(&shell.ui.sidebar_state, lane) {
         if crate::ui::workspace::can_promote_session_to_lead(reg, session_key) {
             let promote_lane = lane.to_string();

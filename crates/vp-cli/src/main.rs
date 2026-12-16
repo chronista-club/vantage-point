@@ -34,12 +34,12 @@ enum Commands {
     Now {
         /// 「今なにを」の 1 行（例: "panic 箇所を特定中"）
         text: String,
-        /// lane address 明示（env 不在の手動実行用: "<repo>/lead" 等）
+        /// lane address または個体ハンドル（"<repo>/lead" / "<agent>@<3文字>" / "ses_..."）
         #[arg(long)]
         lane: Option<String>,
-        /// session key 明示（省略時 VP_SESSION_KEY → それも無ければ root）
+        /// session key または個体ハンドル（`<u32>` / `<agent>@<3文字>` / `ses_...`、省略時 VP_SESSION_KEY → root）
         #[arg(long)]
-        session: Option<u32>,
+        session: Option<String>,
     },
     /// repos.kdl を現実と同期 — ghost repo (dir 実在せず) を除去
     Sync,
@@ -317,11 +317,14 @@ enum LaneCommands {
     /// doc 46 P5: slot は lane に 1 枚ではなく session ごと。`--session` で同居する別の
     /// console を読む (省略時は root = lane の代表)。枚数は `vp lane slots` で判る。
     Capture {
-        /// lane address ("<repo>/root" / "<repo>/sub/<name>")
-        lane: String,
-        /// 読む slot の session key (省略時 root)
+        /// lane address ("<repo>/lead" / "<repo>/sub/<name>") または個体ハンドル ("<agent>@<3文字>" / "ses_...")
+        lane: Option<String>,
+        /// lane address 明示（--session と同時検証したい場合など）
+        #[arg(long = "lane", conflicts_with = "lane")]
+        lane_flag: Option<String>,
+        /// 読む slot の session key または個体ハンドル（`<u32>` / `<agent>@<3文字>` / `ses_...`、省略時 root）
         #[arg(long)]
-        session: Option<u32>,
+        session: Option<String>,
     },
     /// lane が持つ console slot の一覧を表示 (doc 46 P5 — slot は session ごと)
     ///
@@ -339,12 +342,12 @@ enum LaneCommands {
     Rename {
         /// 新しい名前（1 行・最大 80 文字に詰める）
         title: Option<String>,
-        /// lane address（"<repo>/lead" / "<repo>/lane/<name>"）。省略時は現在の lane
+        /// lane address（"<repo>/lead" / "<repo>/lane/<name>" / "<agent>@<3文字>"）。省略時は現在の lane
         #[arg(long)]
         lane: Option<String>,
-        /// 対象 session（省略時は自分の lane なら自分の session、`--lane` 指定時や lane の外なら focused）
+        /// 対象 session（`<u32>` / `<agent>@<3文字>` / `ses_...`、省略時は自分の lane なら自分の session、`--lane` 指定時や外なら focused）
         #[arg(long)]
-        session: Option<u32>,
+        session: Option<String>,
         /// 名前を外して既定名に戻す
         #[arg(long, conflicts_with = "title")]
         clear: bool,
@@ -367,11 +370,14 @@ enum LaneCommands {
     /// 実体 (PtySlot / chat engine) は reconcile が畳む (doc 53 §12.4)。replay も破棄される。
     /// **root は閉じられない** (lane の代表 = mailbox の主。素に戻すのは `vp lane restart --fresh`)。
     SlotClose {
-        /// lane address ("<repo>/root" / "<repo>/sub/<name>")
-        lane: String,
-        /// 閉じる session (`vp lane slots` の SESSION 列)
+        /// lane address ("<repo>/lead" / "<repo>/sub/<name>") または個体ハンドル ("<agent>@<3文字>" / "ses_...")
+        lane: Option<String>,
+        /// lane address 明示
+        #[arg(long = "lane", conflicts_with = "lane")]
+        lane_flag: Option<String>,
+        /// 閉じる session（`<u32>` / `<agent>@<3文字>` / `ses_...`）
         #[arg(long)]
-        session: u32,
+        session: Option<String>,
     },
     /// この repo の開発起点 lane を表示 / 設定する (doc 44 D4、Repo Host の帳簿)
     ///
@@ -384,13 +390,16 @@ enum LaneCommands {
     },
     /// lane の claude / shell に text + Enter を注入。宛先が Chat session なら engine に 1 ターンとして送る (旧 `vp tmux send-keys` / `vp directmsg` の後継)
     Nudge {
-        /// lane address ("<repo>/root" / "<repo>/sub/<name>")
-        lane: String,
-        /// 注入するテキスト (Enter は自動付与、submit 意味論は repo 側 deliver_nudge)
-        text: String,
-        /// 送り先 slot の session key (省略時 root = mailbox を名乗る住人、doc 39)
+        /// lane address（または個体ハンドル）、`--session <handle>` 単独指定時は注入テキスト
+        first: String,
+        /// 注入するテキスト（Enter は自動付与、submit 意味論は repo 側 deliver_nudge）
+        second: Option<String>,
+        /// lane address 明示
+        #[arg(long = "lane")]
+        lane_flag: Option<String>,
+        /// 送り先 slot の session key または個体ハンドル（`<u32>` / `<agent>@<3文字>` / `ses_...`、省略時 root）
         #[arg(long)]
-        session: Option<u32>,
+        session: Option<String>,
     },
 }
 
@@ -445,7 +454,7 @@ fn main() -> Result<()> {
             text,
             lane,
             session,
-        } => commands::now::report(&text, lane.as_deref(), session, &config),
+        } => commands::now::report(&text, lane.as_deref(), session.as_deref(), &config),
         Commands::Sync => commands::sync::execute(),
         Commands::Tidy(args) => commands::tidy::execute(args, &config),
         Commands::Config { cmd } => match cmd {
@@ -842,9 +851,14 @@ fn execute_lane(cmd: LaneCommands) -> Result<()> {
             );
             std::process::exit(1);
         }
-        LaneCommands::Capture { lane, session } => {
+        LaneCommands::Capture {
+            lane,
+            lane_flag,
+            session,
+        } => {
             let config = Config::load().unwrap_or_default();
-            commands::lane_ctl::capture(&lane, session, &config)
+            let effective_lane = lane.as_deref().or(lane_flag.as_deref());
+            commands::lane_ctl::capture(effective_lane, session.as_deref(), &config)
         }
         LaneCommands::Slots { lane } => {
             let config = Config::load().unwrap_or_default();
@@ -854,9 +868,14 @@ fn execute_lane(cmd: LaneCommands) -> Result<()> {
             let config = Config::load().unwrap_or_default();
             commands::lane_ctl::slot_new(&lane, agent.as_deref(), &config)
         }
-        LaneCommands::SlotClose { lane, session } => {
+        LaneCommands::SlotClose {
+            lane,
+            lane_flag,
+            session,
+        } => {
             let config = Config::load().unwrap_or_default();
-            commands::lane_ctl::slot_close(&lane, session, &config)
+            let effective_lane = lane.as_deref().or(lane_flag.as_deref());
+            commands::lane_ctl::slot_close(effective_lane, session.as_deref(), &config)
         }
         LaneCommands::Rename {
             title,
@@ -865,16 +884,54 @@ fn execute_lane(cmd: LaneCommands) -> Result<()> {
             clear,
         } => {
             let config = Config::load().unwrap_or_default();
-            commands::lane_ctl::rename(title.as_deref(), clear, lane.as_deref(), session, &config)
+            commands::lane_ctl::rename(
+                title.as_deref(),
+                clear,
+                lane.as_deref(),
+                session.as_deref(),
+                &config,
+            )
         }
         LaneCommands::Origin { name } => lane_origin(name.as_deref()),
         LaneCommands::Nudge {
-            lane,
-            text,
+            first,
+            second,
+            lane_flag,
             session,
         } => {
+            let (effective_lane, effective_session, text) =
+                resolve_nudge_cli_args(first, second, lane_flag, session)?;
             let config = Config::load().unwrap_or_default();
-            commands::lane_ctl::nudge(&lane, session, &text, &config)
+            commands::lane_ctl::nudge(
+                effective_lane.as_deref(),
+                effective_session.as_deref(),
+                &text,
+                &config,
+            )
+        }
+    }
+}
+
+fn resolve_nudge_cli_args(
+    first: String,
+    second: Option<String>,
+    lane_flag: Option<String>,
+    session: Option<String>,
+) -> Result<(Option<String>, Option<String>, String)> {
+    match (second, lane_flag) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("vp lane nudge: 位置引数 <LANE> と --lane は同時に指定できません")
+        }
+        (Some(text), None) => Ok((Some(first), session, text)),
+        (None, Some(lane)) => Ok((Some(lane), session, first)),
+        (None, None) => {
+            if session.is_some() {
+                Ok((None, session, first))
+            } else {
+                anyhow::bail!(
+                    "vp lane nudge: `<LANE> <TEXT>` または `--session <agent>@<3文字> <TEXT>` を指定してください"
+                )
+            }
         }
     }
 }
@@ -1014,5 +1071,82 @@ fn try_sp_delete_sub(sub_name: &str) -> bool {
             eprintln!("  repo delete failed ({e}), falling back to fs-only");
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod cli_session_handle_tests {
+    use super::*;
+
+    #[test]
+    fn clap_parses_capture_nudge_slot_close_with_session_handles() {
+        let cli = Cli::try_parse_from(["vp", "lane", "capture", "--session", "agy@JCt"])
+            .expect("capture without lane");
+        match cli.command {
+            Some(Commands::Lane(LaneCommands::Capture {
+                lane,
+                lane_flag,
+                session,
+            })) => {
+                assert_eq!(lane, None);
+                assert_eq!(lane_flag, None);
+                assert_eq!(session.as_deref(), Some("agy@JCt"));
+            }
+            _ => panic!("expected Capture"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["vp", "lane", "nudge", "--session", "agy@JCt", "hello world"])
+                .expect("nudge without lane");
+        match cli.command {
+            Some(Commands::Lane(LaneCommands::Nudge {
+                first,
+                second,
+                lane_flag,
+                session,
+            })) => {
+                let (l, s, t) = resolve_nudge_cli_args(first, second, lane_flag, session).unwrap();
+                assert_eq!(l, None);
+                assert_eq!(s.as_deref(), Some("agy@JCt"));
+                assert_eq!(t, "hello world");
+            }
+            _ => panic!("expected Nudge"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "vp",
+            "lane",
+            "nudge",
+            "vantage-point/lead",
+            "hello",
+            "--session",
+            "2",
+        ])
+        .expect("legacy positional nudge");
+        match cli.command {
+            Some(Commands::Lane(LaneCommands::Nudge {
+                first,
+                second,
+                lane_flag,
+                session,
+            })) => {
+                let (l, s, t) = resolve_nudge_cli_args(first, second, lane_flag, session).unwrap();
+                assert_eq!(l.as_deref(), Some("vantage-point/lead"));
+                assert_eq!(s.as_deref(), Some("2"));
+                assert_eq!(t, "hello");
+            }
+            _ => panic!("expected Nudge"),
+        }
+
+        let cli = Cli::try_parse_from(["vp", "lane", "slot-close", "--session", "agy@JCt"])
+            .expect("slot-close without lane");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Lane(LaneCommands::SlotClose {
+                lane: None,
+                session: Some(ref s),
+                ..
+            })) if s == "agy@JCt"
+        ));
     }
 }

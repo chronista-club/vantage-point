@@ -26,7 +26,7 @@ use super::lanes_panel::{
 use super::workspace_panes::{
     SessionAttention, TabClick, resolve_session_attention, resolve_session_status_now,
     resolve_session_status_pill, session_mode_icons, session_mode_label, session_pane_header_text,
-    session_tab_identity_text, session_tab_text, tab_click_kind,
+    session_short_address, session_tab_identity_text, session_tab_text, tab_click_kind,
 };
 use crate::app::lane_view::lane_branch;
 use crate::chat::model::{
@@ -352,6 +352,40 @@ pub(crate) fn render_ground_badge(
         );
     }
     el.child(label.into()).into_any_element()
+}
+
+/// 一段下の Status 行右端（`Lead` / `Lead に昇格` のすぐ左隣）に出す個体アドレス（`<agent>@<3文字>`）チップ。
+/// 控えめな地テキスト（等幅・`TYPOGRAPHY_SIZE_XS`・`text_tertiary`、hover で `text_secondary`）とし、
+/// クリック時にクリップボードへコピーする。
+pub(crate) fn render_session_address_chip(
+    id: impl Into<gpui::ElementId>,
+    addr: String,
+    mono_font: gpui::Font,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let hover_text = to_rgba(theme.text_secondary);
+    let label = SharedString::from(addr.clone());
+    div()
+        .id(id.into())
+        .role(gpui::Role::Button)
+        .aria_label(SharedString::from(format!("{addr} をコピー")))
+        .flex_shrink_0()
+        .h(logical_px(20.0))
+        .px(logical_px(6.0))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .font(mono_font)
+        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+        .text_color(to_rgba(theme.text_tertiary))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).text_color(hover_text))
+        .child(label)
+        .on_click(move |_ev, _win, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(addr.clone()));
+        })
 }
 
 /// Board チップの文言。
@@ -1516,6 +1550,19 @@ fn render_console_pane_body(
                 shell.set_session_mode(switch_lane.clone(), switch_key, "gui".to_string(), cx);
             })),
         );
+    }
+
+    if let Some(short_addr) = session_short_address(entry) {
+        let mono_font = creo_ui_gpui::build_mono_font_for_platform(
+            cx.creo_mono_font_family(),
+            creo_ui_gpui::FontPlatform::current(),
+        );
+        toolbar_right = toolbar_right.child(render_session_address_chip(
+            SharedString::from(format!("ws-term-session-addr-{addr}-{}", entry.key)),
+            short_addr,
+            mono_font,
+            &theme,
+        ));
     }
 
     if can_promote_session_to_lead(reg, entry.key) {

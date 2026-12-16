@@ -990,8 +990,46 @@ fn wire_msg_view(m: &crate::capability::WireMessage) -> crate::flow::LatestMsgVi
 }
 
 pub(crate) fn collect_wire_repos(payload: &serde_json::Value) -> Vec<String> {
+    collect_wire_repos_with_lanes(payload, None)
+}
+
+pub(crate) fn collect_wire_repos_with_lanes(
+    payload: &serde_json::Value,
+    lanes: Option<&[(String, crate::repo::lane::LaneInfo)]>,
+) -> Vec<String> {
     let mut repos = std::collections::BTreeSet::new();
     let mut push_addr = |addr: &str| {
+        if let Some(handle) = crate::lane::session_registry::SessionHandle::parse(addr) {
+            if let Some(ls) = lanes {
+                let mut in_mem_repos = std::collections::BTreeSet::new();
+                for (_, lane) in ls {
+                    let Some(sv) = lane.sessions.as_ref() else {
+                        continue;
+                    };
+                    for s in &sv.sessions {
+                        if let Some(sid) = s.id.as_deref()
+                            && handle.matches_id_and_agent(
+                                &crate::lane::session_registry::SessionId::from(sid),
+                                &s.agent,
+                            )
+                            && !lane.address.repo.is_empty()
+                        {
+                            in_mem_repos.insert(lane.address.repo.clone());
+                        }
+                    }
+                }
+                if in_mem_repos.len() == 1 {
+                    repos.extend(in_mem_repos);
+                    return;
+                }
+            }
+            if let Ok(resolved) = crate::lane::session_registry::resolve_handle(&handle)
+                && !resolved.lane.repo.is_empty()
+            {
+                repos.insert(resolved.lane.repo);
+            }
+            return;
+        }
         if let Some((_, rest)) = addr.split_once('@') {
             let repo = rest.split('/').next().unwrap_or("");
             if !repo.is_empty() {
@@ -1336,26 +1374,22 @@ async fn handle_wire_channel(
             .delivery_notify
             .as_ref()
             .ok_or_else(|| "wire delivery_notify not initialized".to_string())?;
+        let lanes_snapshot: Option<Vec<(String, crate::repo::lane::LaneInfo)>> =
+            match state.lane_registry.as_ref() {
+                Some(reg) => Some(
+                    reg.read()
+                        .await
+                        .iter()
+                        .flat_map(|(k, v)| v.iter().map(move |l| (k.clone(), l.clone())))
+                        .collect(),
+                ),
+                None => None,
+            };
         let wire_repos = if matches!(sub, "send" | "federate" | "ack") {
-            collect_wire_repos(&payload)
+            collect_wire_repos_with_lanes(&payload, lanes_snapshot.as_deref())
         } else {
             Vec::new()
         };
-        let lanes_snapshot: Option<Vec<(String, crate::repo::lane::LaneInfo)>> =
-            if matches!(sub, "send" | "federate") {
-                match state.lane_registry.as_ref() {
-                    Some(reg) => Some(
-                        reg.read()
-                            .await
-                            .iter()
-                            .flat_map(|(k, v)| v.iter().map(move |l| (k.clone(), l.clone())))
-                            .collect(),
-                    ),
-                    None => None,
-                }
-            } else {
-                None
-            };
         let result = if matches!(sub, "send" | "federate") {
             crate::daemon::federation_wire::send(
                 store,

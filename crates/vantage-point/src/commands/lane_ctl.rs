@@ -1,9 +1,12 @@
+use std::path::Path;
+
 use anyhow::{Result, bail};
 
 use crate::commands::process_client::{
     daemon_repo_request_blocking, resolve_repo_path_from_target,
 };
 use crate::config::Config;
+use crate::lane::session_registry::{SessionHandle, known_repos_from_config, resolve_handle_in};
 
 pub(crate) fn repo_path_for_lane(lane: &str, config: &Config) -> Result<String> {
     let repo = lane
@@ -12,15 +15,153 @@ pub(crate) fn repo_path_for_lane(lane: &str, config: &Config) -> Result<String> 
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "lane address が不正: '{}' — '<repo>/main' か '<repo>/<name>' を指定",
+                "lane address が不正: '{}' — '<repo>/lead' か '<repo>/<name>' を指定",
                 lane
             )
         })?;
     resolve_repo_path_from_target(Some(repo), config)
 }
 
-pub fn capture(lane: &str, session: Option<u32>, config: &Config) -> Result<()> {
-    let path = repo_path_for_lane(lane, config)?;
+enum ParsedSessionArg<'a> {
+    None,
+    Key(u32),
+    Handle(SessionHandle, &'a str),
+}
+
+fn parse_session_arg(raw: Option<&str>) -> Result<ParsedSessionArg<'_>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(ParsedSessionArg::None);
+    };
+    if let Some(handle) = SessionHandle::parse(trimmed) {
+        return Ok(ParsedSessionArg::Handle(handle, trimmed));
+    }
+    if let Ok(key) = trimmed.parse::<u32>()
+        && key >= 1
+    {
+        return Ok(ParsedSessionArg::Key(key));
+    }
+    bail!(
+        "不正な --session 指定です: '{}' — 数値 key（1 以上）、`<agent>@<3文字>`、または `ses_...` を指定してください",
+        trimmed
+    )
+}
+
+pub(crate) fn resolve_lane_and_session_in(
+    base: &Path,
+    known_repos: &[String],
+    lane_arg: Option<&str>,
+    session_arg: Option<&str>,
+    require_session: bool,
+) -> Result<(String, Option<u32>)> {
+    let lane_trimmed = lane_arg.map(str::trim).filter(|s| !s.is_empty());
+    let parsed_session = parse_session_arg(session_arg)?;
+
+    if let Some(l) = lane_trimmed {
+        if let Some(lane_handle) = SessionHandle::parse(l) {
+            let resolved = resolve_handle_in(base, known_repos, &lane_handle)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            match parsed_session {
+                ParsedSessionArg::None => {
+                    return Ok((resolved.lane.canonical(), Some(resolved.session_key)));
+                }
+                ParsedSessionArg::Key(k) => {
+                    if k != resolved.session_key {
+                        bail!(
+                            "指定されたセッション '{}' (#{}) と --session {} が一致しません",
+                            l,
+                            resolved.session_key,
+                            k
+                        );
+                    }
+                    return Ok((resolved.lane.canonical(), Some(k)));
+                }
+                ParsedSessionArg::Handle(sh, s_raw) => {
+                    let resolved_s = resolve_handle_in(base, known_repos, &sh)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    if resolved_s.lane != resolved.lane
+                        || resolved_s.session_key != resolved.session_key
+                    {
+                        bail!(
+                            "指定されたセッション '{}' ({}#{}) と --session '{}' ({}#{}) が一致しません",
+                            l,
+                            resolved.lane.canonical(),
+                            resolved.session_key,
+                            s_raw,
+                            resolved_s.lane.canonical(),
+                            resolved_s.session_key
+                        );
+                    }
+                    return Ok((resolved.lane.canonical(), Some(resolved.session_key)));
+                }
+            }
+        }
+
+        match parsed_session {
+            ParsedSessionArg::None => {
+                if require_session {
+                    bail!(
+                        "--session が必要です（数値 key、`<agent>@<3文字>`、または `ses_...` を指定してください）"
+                    );
+                }
+                Ok((l.to_string(), None))
+            }
+            ParsedSessionArg::Key(k) => Ok((l.to_string(), Some(k))),
+            ParsedSessionArg::Handle(sh, s_raw) => {
+                let resolved = resolve_handle_in(base, known_repos, &sh)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let explicit_lane = crate::repo::lane::parse_address(l).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "lane address が不正: '{}' — '<repo>/lead' か '<repo>/<name>' を指定",
+                        l
+                    )
+                })?;
+                if explicit_lane != resolved.lane {
+                    bail!(
+                        "指定された lane ({}) と --session '{}' の解決先 ({}) が一致しません",
+                        explicit_lane.canonical(),
+                        s_raw,
+                        resolved.lane.canonical()
+                    );
+                }
+                Ok((resolved.lane.canonical(), Some(resolved.session_key)))
+            }
+        }
+    } else {
+        match parsed_session {
+            ParsedSessionArg::Handle(sh, _) => {
+                let resolved = resolve_handle_in(base, known_repos, &sh)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                Ok((resolved.lane.canonical(), Some(resolved.session_key)))
+            }
+            ParsedSessionArg::Key(k) => bail!(
+                "数値の --session {k} には lane の指定が必要です（lane 省略時は `<agent>@<3文字>` または `ses_...` を使ってください）"
+            ),
+            ParsedSessionArg::None => bail!(
+                "対象 lane（`<repo>/<lane>`）または個体セッション（`--session <agent>@<3文字>` / `ses_...`）を指定してください"
+            ),
+        }
+    }
+}
+
+pub(crate) fn resolve_lane_and_session(
+    lane_arg: Option<&str>,
+    session_arg: Option<&str>,
+    require_session: bool,
+    config: &Config,
+) -> Result<(String, Option<u32>)> {
+    let known = known_repos_from_config(config);
+    resolve_lane_and_session_in(
+        &crate::config::vp_state_dir(),
+        &known,
+        lane_arg,
+        session_arg,
+        require_session,
+    )
+}
+
+pub fn capture(lane: Option<&str>, session: Option<&str>, config: &Config) -> Result<()> {
+    let (lane, session) = resolve_lane_and_session(lane, session, false, config)?;
+    let path = repo_path_for_lane(&lane, config)?;
     let resp = daemon_repo_request_blocking(
         crate::cli::daemon_port(),
         &path,
@@ -113,8 +254,10 @@ pub fn slot_new(lane: &str, agent: Option<&str>, config: &Config) -> Result<()> 
     Ok(())
 }
 
-pub fn slot_close(lane: &str, session: u32, config: &Config) -> Result<()> {
-    let path = repo_path_for_lane(lane, config)?;
+pub fn slot_close(lane: Option<&str>, session: Option<&str>, config: &Config) -> Result<()> {
+    let (lane, session_opt) = resolve_lane_and_session(lane, session, true, config)?;
+    let session = session_opt.expect("require_session guarantees Some");
+    let path = repo_path_for_lane(&lane, config)?;
     let resp = daemon_repo_request_blocking(
         crate::cli::daemon_port(),
         &path,
@@ -133,8 +276,9 @@ pub fn slot_close(lane: &str, session: u32, config: &Config) -> Result<()> {
     Ok(())
 }
 
-pub fn nudge(lane: &str, session: Option<u32>, text: &str, config: &Config) -> Result<()> {
-    let path = repo_path_for_lane(lane, config)?;
+pub fn nudge(lane: Option<&str>, session: Option<&str>, text: &str, config: &Config) -> Result<()> {
+    let (lane, session) = resolve_lane_and_session(lane, session, false, config)?;
+    let path = repo_path_for_lane(&lane, config)?;
     daemon_repo_request_blocking(
         crate::cli::daemon_port(),
         &path,
@@ -166,29 +310,41 @@ pub fn rename(
     title: Option<&str>,
     clear: bool,
     lane_override: Option<&str>,
-    session_override: Option<u32>,
+    session_override: Option<&str>,
     config: &Config,
 ) -> Result<()> {
     let title = rename_title(title, clear)?;
-    let (lane, from_env) = match lane_override {
-        Some(l) => (l.to_string(), false),
-        None => (
-            crate::commands::now::lane_addr_from_env().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "VP_REPO / VP_LANE が未設定です — lane の外からは `vp lane rename --lane <repo>/lead \"...\"` で明示してください"
-                )
-            })?,
-            true,
-        ),
+    let has_handle = lane_override.is_some_and(|l| SessionHandle::parse(l).is_some())
+        || session_override.is_some_and(|s| SessionHandle::parse(s).is_some());
+    let (lane, session) = if has_handle {
+        resolve_lane_and_session(lane_override, session_override, false, config)?
+    } else {
+        let explicit_session = match parse_session_arg(session_override)? {
+            ParsedSessionArg::None => None,
+            ParsedSessionArg::Key(k) => Some(k),
+            ParsedSessionArg::Handle(_, _) => unreachable!("handled above"),
+        };
+        let (lane, from_env) = match lane_override.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(l) => (l.to_string(), false),
+            None => (
+                crate::commands::now::lane_addr_from_env().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "VP_REPO / VP_LANE が未設定です — lane の外からは `vp lane rename --lane <repo>/lead \"...\"` で明示してください"
+                    )
+                })?,
+                true,
+            ),
+        };
+        // 自分の lane を対象にしたときだけ自分の session（`VP_SESSION_KEY`）を使う。`--lane` で別の lane を
+        // 指したときに自分の番号を持ち込まない。どちらも無ければ daemon が focused に倒す。
+        let session = explicit_session.or_else(|| {
+            from_env
+                .then(|| std::env::var("VP_SESSION_KEY").ok())
+                .flatten()
+                .and_then(|s| s.parse().ok())
+        });
+        (lane, session)
     };
-    // 自分の lane を対象にしたときだけ自分の session（`VP_SESSION_KEY`）を使う。`--lane` で別の lane を
-    // 指したときに自分の番号を持ち込まない。どちらも無ければ daemon が focused に倒す。
-    let session = session_override.or_else(|| {
-        from_env
-            .then(|| std::env::var("VP_SESSION_KEY").ok())
-            .flatten()
-            .and_then(|s| s.parse().ok())
-    });
     let path = repo_path_for_lane(&lane, config)?;
     let resp = daemon_repo_request_blocking(
         crate::cli::daemon_port(),
@@ -210,7 +366,10 @@ pub fn rename(
 
 #[cfg(test)]
 mod tests {
-    use super::rename_title;
+    use super::{rename_title, resolve_lane_and_session_in};
+    use crate::lane::session_registry::{
+        SessionEntry, SessionId, SessionMode, SessionRegistry, save_in,
+    };
 
     #[test]
     fn rename_title_resolves_set_clear_and_misuse() {
@@ -221,5 +380,96 @@ mod tests {
         let err = rename_title(None, false).unwrap_err().to_string();
         assert!(err.contains("--clear"), "誤呼び出しの案内: {err}");
         assert!(rename_title(Some("x"), true).is_err());
+    }
+
+    #[test]
+    fn resolve_lane_and_session_supports_handle_without_lane_and_validates_lane_mismatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let known = vec!["anycreative.tech".to_string(), "vantage-point".to_string()];
+        save_in(
+            base,
+            "vantage-point",
+            "sub-x",
+            &SessionRegistry {
+                focused: 2,
+                root: 1,
+                next: 3,
+                sessions: vec![
+                    SessionEntry {
+                        id: SessionId::from("ses_1Ci5sYuD1iE3dmBy88Mmia"),
+                        key: 1,
+                        agent: "claude".into(),
+                        mode: SessionMode::Gui,
+                        conversation: None,
+                        settings: None,
+                        last_response: None,
+                        title: None,
+                        title_origin: None,
+                    },
+                    SessionEntry {
+                        id: SessionId::from("ses_1Ci5sb4aPCk94yGqiK5os9"),
+                        key: 2,
+                        agent: "agy".into(),
+                        mode: SessionMode::Tui,
+                        conversation: None,
+                        settings: None,
+                        last_response: None,
+                        title: None,
+                        title_origin: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        // --lane 省略 + --session <agent>@<3文字>
+        assert_eq!(
+            resolve_lane_and_session_in(base, &known, None, Some("agy@os9"), false).unwrap(),
+            ("vantage-point/lane/sub-x".to_string(), Some(2))
+        );
+        // 位置引数にそのまま <agent>@<3文字> / ses_...
+        assert_eq!(
+            resolve_lane_and_session_in(
+                base,
+                &known,
+                Some("ses_1Ci5sb4aPCk94yGqiK5os9"),
+                None,
+                true
+            )
+            .unwrap(),
+            ("vantage-point/lane/sub-x".to_string(), Some(2))
+        );
+        // --lane と --session が同じ lane を指していれば OK（短縮 `<repo>/<lane>` 表記も正規化比較）
+        assert_eq!(
+            resolve_lane_and_session_in(
+                base,
+                &known,
+                Some("vantage-point/sub-x"),
+                Some("agy@os9"),
+                false
+            )
+            .unwrap(),
+            ("vantage-point/lane/sub-x".to_string(), Some(2))
+        );
+        // --lane と --session の解決先 lane が食い違えばエラー
+        let mismatch = resolve_lane_and_session_in(
+            base,
+            &known,
+            Some("anycreative.tech/lead"),
+            Some("agy@os9"),
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(mismatch.contains("一致しません"), "mismatch={mismatch}");
+
+        // 従来の数値 --session も維持、lane 省略の数値だけは拒否
+        assert_eq!(
+            resolve_lane_and_session_in(base, &known, Some("vantage-point/sub-x"), Some("2"), true)
+                .unwrap(),
+            ("vantage-point/sub-x".to_string(), Some(2))
+        );
+        assert!(resolve_lane_and_session_in(base, &known, None, Some("2"), false).is_err());
     }
 }

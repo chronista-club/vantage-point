@@ -152,6 +152,8 @@ pub struct LaneSessionsWire {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LaneSessionEntryWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub key: u32,
     #[serde(default)]
     pub agent: String,

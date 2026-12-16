@@ -6,7 +6,209 @@ pub use crate::conversation::EngineSettings;
 
 use super::session_store::sanitize;
 
+pub use vp_paths::{SESSION_ID_PREFIX, SESSION_SHORT_CODE_LEN};
+
 pub type SessionKey = u32;
+
+const SHORT_CODE_COLLISION_RETRIES: usize = 64;
+
+/// Global セッション個体識別子（Creo EntId 互換 `ses_<Base58(UUIDv7)>`）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SessionId(String);
+
+impl SessionId {
+    #[must_use]
+    pub fn generate() -> Self {
+        Self(format!(
+            "{SESSION_ID_PREFIX}{}",
+            crate::node::node_id::encode_base58_uuid(uuid::Uuid::now_v7())
+        ))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[must_use]
+    pub fn is_valid_str(s: &str) -> bool {
+        vp_paths::is_valid_session_entid(s)
+    }
+
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        Self::is_valid_str(&self.0)
+    }
+
+    /// UUIDv7 の先頭はタイムスタンプで同日衝突するため、乱数部の末尾 3 文字（[`SESSION_SHORT_CODE_LEN`]）を使う。
+    #[must_use]
+    pub fn short_code(&self) -> &str {
+        self.suffix_code(SESSION_SHORT_CODE_LEN)
+    }
+
+    /// 末尾 `len` 文字の Base58 コードを返す（衝突時の 4〜22 文字伸長用）。
+    #[must_use]
+    pub fn suffix_code(&self, len: usize) -> &str {
+        let body = self.0.strip_prefix(SESSION_ID_PREFIX).unwrap_or(&self.0);
+        if len == 0 {
+            return "";
+        }
+        match body.char_indices().rev().nth(len - 1) {
+            Some((idx, _)) => &body[idx..],
+            None => body,
+        }
+    }
+
+    #[must_use]
+    pub fn address_for_agent(&self, agent: &str) -> String {
+        format!("{agent}@{}", self.short_code())
+    }
+}
+
+impl From<String> for SessionId {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl From<&str> for SessionId {
+    fn from(s: &str) -> Self {
+        Self(s.to_string())
+    }
+}
+
+impl std::fmt::Display for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// CLI / MCP / Wire で個体セッションを指すハンドル（`ses_...` または `<agent>@<3〜22文字>`）。
+///
+/// 既存の役割アドレス（`agent@<repo>` / `board@<repo>` / `theworld@world`）と衝突しないよう、
+/// `<agent>` 左辺は実在 engine（[`crate::conversation::EngineKind::from_agent`]）または `"shell"` のみ許可する。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SessionHandle {
+    EntId(String),
+    AgentCode { agent: String, code: String },
+}
+
+impl SessionHandle {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+            return None;
+        }
+        if SessionId::is_valid_str(trimmed) {
+            return Some(Self::EntId(trimmed.to_string()));
+        }
+        let (left, right) = trimmed.split_once('@')?;
+        if right.contains('@') {
+            return None;
+        }
+        let agent = left.to_ascii_lowercase();
+        let is_session_agent =
+            crate::conversation::EngineKind::from_agent(&agent).is_some() || agent == "shell";
+        if !is_session_agent {
+            return None;
+        }
+        if let Some(body) = right.strip_prefix(SESSION_ID_PREFIX) {
+            if SessionId::is_valid_str(right) {
+                return Some(Self::AgentCode {
+                    agent,
+                    code: body.to_string(),
+                });
+            }
+            return None;
+        }
+        if (SESSION_SHORT_CODE_LEN..=22).contains(&right.len())
+            && right.chars().all(crate::node::node_id::is_creo_base58_char)
+        {
+            return Some(Self::AgentCode {
+                agent,
+                code: right.to_string(),
+            });
+        }
+        None
+    }
+
+    #[must_use]
+    pub fn matches_id_and_agent(&self, id: &SessionId, entry_agent: &str) -> bool {
+        if !id.is_valid() {
+            return false;
+        }
+        match self {
+            Self::EntId(ent_id) => id.as_str() == ent_id,
+            Self::AgentCode { agent, code } => {
+                entry_agent.eq_ignore_ascii_case(agent)
+                    && id
+                        .as_str()
+                        .strip_prefix(SESSION_ID_PREFIX)
+                        .is_some_and(|body| body.ends_with(code))
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn matches_entry(&self, entry: &SessionEntry) -> bool {
+        self.matches_id_and_agent(&entry.id, &entry.agent)
+    }
+}
+
+impl std::fmt::Display for SessionHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EntId(id) => f.write_str(id),
+            Self::AgentCode { agent, code } => write!(f, "{agent}@{code}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSession {
+    pub id: SessionId,
+    pub lane: crate::repo::lane::LaneAddress,
+    pub lane_label: String,
+    pub session_key: SessionKey,
+    pub agent: String,
+    pub mode: SessionMode,
+    pub is_root: bool,
+}
+
+impl ResolvedSession {
+    #[must_use]
+    pub fn short_address(&self) -> String {
+        self.id.address_for_agent(&self.agent)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolveSessionError {
+    NotFound(String),
+    Ambiguous(Vec<String>),
+}
+
+impl std::fmt::Display for ResolveSessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(query) => write!(f, "セッションが見つかりません: '{query}'"),
+            Self::Ambiguous(candidates) => write!(
+                f,
+                "セッション指定が複数候補に一致しました（より長い末尾コード `<agent>@<4〜6文字>` またはフル EntId `ses_...` で指定してください）: {}",
+                candidates.join(", ")
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ResolveSessionError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +245,9 @@ pub enum TitleOrigin {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionEntry {
+    /// 旧 JSON で欠落している場合は空文字既定で読み、`load_in` で採番・write-through 永続化する。
+    #[serde(default)]
+    pub id: SessionId,
     pub key: SessionKey,
     pub agent: String,
     // mode の無い旧 file は Tui として読む。
@@ -111,6 +316,7 @@ impl SessionRegistry {
             root: 1,
             next: 2,
             sessions: vec![SessionEntry {
+                id: SessionId::generate(),
                 key: 1,
                 agent: default_agent.to_string(),
                 mode: SessionMode::Tui,
@@ -121,6 +327,39 @@ impl SessionRegistry {
                 title_origin: None,
             }],
         }
+    }
+
+    fn needs_id_backfill(&self) -> bool {
+        let mut seen = std::collections::HashSet::with_capacity(self.sessions.len());
+        self.sessions
+            .iter()
+            .any(|s| !s.id.is_valid() || !seen.insert(s.id.as_str()))
+    }
+
+    fn ensure_session_ids_avoiding(
+        &mut self,
+        used_ids: &mut std::collections::HashSet<String>,
+        used_short_codes: &mut std::collections::HashSet<String>,
+    ) -> bool {
+        let mut changed = false;
+        let mut local_seen = std::collections::HashSet::with_capacity(self.sessions.len());
+        for entry in &self.sessions {
+            if entry.id.is_valid() && local_seen.insert(entry.id.as_str().to_string()) {
+                used_ids.insert(entry.id.as_str().to_string());
+                used_short_codes.insert(entry.id.short_code().to_string());
+            }
+        }
+        let mut seen = std::collections::HashSet::with_capacity(self.sessions.len());
+        for entry in &mut self.sessions {
+            if !entry.id.is_valid() || !seen.insert(entry.id.clone()) {
+                let fresh =
+                    mint_unique_session_id_with(used_ids, used_short_codes, SessionId::generate);
+                seen.insert(fresh.clone());
+                entry.id = fresh;
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn is_valid(&self) -> bool {
@@ -232,17 +471,131 @@ fn migrate_legacy_settings(v: &mut serde_json::Value) {
     }
 }
 
+fn parse_raw_registry(raw: &str) -> Option<SessionRegistry> {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .map(|mut v| {
+            migrate_legacy_settings(&mut v);
+            v
+        })
+        .and_then(serde_json::from_value::<SessionRegistry>)
+        .ok()
+        .filter(SessionRegistry::is_valid)
+}
+
+fn collect_existing_ids_and_short_codes(
+    base: &Path,
+) -> (
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+) {
+    let mut ids = std::collections::HashSet::new();
+    let mut shorts = std::collections::HashSet::new();
+    let Ok(entries) = std::fs::read_dir(base.join("conversation_sessions")) else {
+        return (ids, shorts);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(reg) = parse_raw_registry(&raw) else {
+            continue;
+        };
+        for s in &reg.sessions {
+            if s.id.is_valid() {
+                ids.insert(s.id.as_str().to_string());
+                shorts.insert(s.id.short_code().to_string());
+            }
+        }
+    }
+    (ids, shorts)
+}
+
+fn mint_unique_session_id_with(
+    used_ids: &mut std::collections::HashSet<String>,
+    used_short_codes: &mut std::collections::HashSet<String>,
+    mut gen_fn: impl FnMut() -> SessionId,
+) -> SessionId {
+    for _ in 0..SHORT_CODE_COLLISION_RETRIES {
+        let cand = gen_fn();
+        if cand.is_valid()
+            && !used_ids.contains(cand.as_str())
+            && !used_short_codes.contains(cand.short_code())
+        {
+            used_ids.insert(cand.as_str().to_string());
+            used_short_codes.insert(cand.short_code().to_string());
+            return cand;
+        }
+    }
+    loop {
+        let cand = gen_fn();
+        if cand.is_valid() && used_ids.insert(cand.as_str().to_string()) {
+            used_short_codes.insert(cand.short_code().to_string());
+            return cand;
+        }
+    }
+}
+
+fn mint_unique_session_id_in(base: &Path, current_reg: &SessionRegistry) -> SessionId {
+    let (mut used_ids, mut used_shorts) = collect_existing_ids_and_short_codes(base);
+    for s in &current_reg.sessions {
+        if s.id.is_valid() {
+            used_ids.insert(s.id.as_str().to_string());
+            used_shorts.insert(s.id.short_code().to_string());
+        }
+    }
+    mint_unique_session_id_with(&mut used_ids, &mut used_shorts, SessionId::generate)
+}
+
+fn single_in(base: &Path, default_agent: &str) -> SessionRegistry {
+    let (mut used_ids, mut used_shorts) = collect_existing_ids_and_short_codes(base);
+    let mut reg = SessionRegistry::single(default_agent);
+    if let Some(root) = reg.sessions.first_mut() {
+        root.id = mint_unique_session_id_with(&mut used_ids, &mut used_shorts, SessionId::generate);
+    }
+    reg
+}
+
+fn load_in_locked(base: &Path, repo: &str, lane: &str, default_agent: &str) -> SessionRegistry {
+    match std::fs::read_to_string(registry_file_in(base, repo, lane)) {
+        Ok(raw) => match parse_raw_registry(&raw) {
+            Some(mut reg) => {
+                if reg.needs_id_backfill() {
+                    let (mut used_ids, mut used_shorts) =
+                        collect_existing_ids_and_short_codes(base);
+                    if reg.ensure_session_ids_avoiding(&mut used_ids, &mut used_shorts)
+                        && let Err(e) = save_in(base, repo, lane, &reg)
+                    {
+                        tracing::warn!(
+                            "session registry の EntId バックフィル保存に失敗（repo={repo}, lane={lane}）: {e}"
+                        );
+                    }
+                }
+                reg
+            }
+            None => {
+                tracing::warn!(
+                    "session registry が不正のため既定形に解決（repo={repo}, lane={lane}）"
+                );
+                single_in(base, default_agent)
+            }
+        },
+        Err(_) => single_in(base, default_agent),
+    }
+}
+
 pub fn load_in(base: &Path, repo: &str, lane: &str, default_agent: &str) -> SessionRegistry {
     match std::fs::read_to_string(registry_file_in(base, repo, lane)) {
-        Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw)
-            .map(|mut v| {
-                migrate_legacy_settings(&mut v);
-                v
-            })
-            .and_then(serde_json::from_value::<SessionRegistry>)
-        {
-            Ok(reg) if reg.is_valid() => reg,
-            _ => {
+        Ok(raw) => match parse_raw_registry(&raw) {
+            Some(reg) if !reg.needs_id_backfill() => reg,
+            Some(_) => {
+                let _guard = mutation_guard();
+                load_in_locked(base, repo, lane, default_agent)
+            }
+            None => {
                 tracing::warn!(
                     "session registry が不正のため既定形に解決（repo={repo}, lane={lane}）"
                 );
@@ -265,7 +618,14 @@ pub fn save_in(base: &Path, repo: &str, lane: &str, reg: &SessionRegistry) -> st
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let json = serde_json::to_string_pretty(reg).map_err(std::io::Error::other)?;
+    let json = if reg.needs_id_backfill() {
+        let (mut used_ids, mut used_shorts) = collect_existing_ids_and_short_codes(base);
+        let mut filled = reg.clone();
+        filled.ensure_session_ids_avoiding(&mut used_ids, &mut used_shorts);
+        serde_json::to_string_pretty(&filled).map_err(std::io::Error::other)?
+    } else {
+        serde_json::to_string_pretty(reg).map_err(std::io::Error::other)?
+    };
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, json)?;
     std::fs::rename(&tmp, &path)
@@ -281,10 +641,12 @@ pub fn create_in(
     focus: bool,
 ) -> std::io::Result<SessionKey> {
     let _guard = mutation_guard();
-    let mut reg = load_in(base, repo, lane, default_agent);
+    let mut reg = load_in_locked(base, repo, lane, default_agent);
+    let id = mint_unique_session_id_in(base, &reg);
     let key = reg.next;
     reg.next += 1;
     reg.sessions.push(SessionEntry {
+        id,
         key,
         agent: agent.to_string(),
         mode,
@@ -310,10 +672,12 @@ pub fn create_root_in(
     mode: SessionMode,
 ) -> std::io::Result<SessionKey> {
     let _guard = mutation_guard();
-    let mut reg = load_in(base, repo, lane, default_agent);
+    let mut reg = load_in_locked(base, repo, lane, default_agent);
+    let id = mint_unique_session_id_in(base, &reg);
     let key = reg.next;
     reg.next += 1;
     reg.sessions.push(SessionEntry {
+        id,
         key,
         agent: agent.to_string(),
         mode,
@@ -337,7 +701,7 @@ pub fn focus_in(
     key: SessionKey,
 ) -> std::io::Result<()> {
     let _guard = mutation_guard();
-    let mut reg = load_in(base, repo, lane, default_agent);
+    let mut reg = load_in_locked(base, repo, lane, default_agent);
     if !reg.sessions.iter().any(|s| s.key == key) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -356,7 +720,7 @@ pub fn set_root_in(
     key: SessionKey,
 ) -> std::io::Result<()> {
     let _guard = mutation_guard();
-    let mut reg = load_in(base, repo, lane, default_agent);
+    let mut reg = load_in_locked(base, repo, lane, default_agent);
     if !reg.sessions.iter().any(|s| s.key == key) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -376,7 +740,7 @@ pub fn remove_in(
     key: SessionKey,
 ) -> std::io::Result<SessionKey> {
     let _guard = mutation_guard();
-    let mut reg = load_in(base, repo, lane, default_agent);
+    let mut reg = load_in_locked(base, repo, lane, default_agent);
     if !reg.sessions.iter().any(|s| s.key == key) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -439,7 +803,7 @@ pub fn record_conversation_in(
     has_conversation: impl Fn(&str) -> bool,
 ) -> std::io::Result<ConversationRecordOutcome> {
     let _guard = mutation_guard();
-    let mut reg = load_in(base, repo, lane, default_agent);
+    let mut reg = load_in_locked(base, repo, lane, default_agent);
     let session_id = report.conversation;
     let key = match report.target {
         // session を名乗らない旧 sender の報告は、従来の宛先に相当する root へ記録する。
@@ -483,7 +847,7 @@ pub fn record_codex_conversation_in(
     thread_id: &str,
 ) -> std::io::Result<bool> {
     let _guard = mutation_guard();
-    let mut reg = load_in(base, repo, lane, default_agent);
+    let mut reg = load_in_locked(base, repo, lane, default_agent);
     let entry = reg
         .sessions
         .iter_mut()
@@ -528,7 +892,7 @@ pub fn set_conversation_in(
     conversation: Option<&str>,
 ) -> std::io::Result<bool> {
     let _guard = mutation_guard();
-    let mut reg = load_in(base, repo, lane, default_agent);
+    let mut reg = load_in_locked(base, repo, lane, default_agent);
     let Some(entry) = reg.sessions.iter_mut().find(|s| s.key == key) else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -562,7 +926,7 @@ pub fn record_response_in(
     at: u64,
 ) -> std::io::Result<bool> {
     let _guard = mutation_guard();
-    let mut reg = load_in(base, repo, lane, "");
+    let mut reg = load_in_locked(base, repo, lane, "");
     let Some(entry) = reg.sessions.iter_mut().find(|s| s.key == key) else {
         return Ok(false);
     };
@@ -602,7 +966,7 @@ pub fn update_settings_in(
     f: impl FnOnce(Option<&EngineSettings>) -> Option<EngineSettings>,
 ) -> std::io::Result<bool> {
     let _guard = mutation_guard();
-    let mut reg = load_in(base, repo, lane, default_agent);
+    let mut reg = load_in_locked(base, repo, lane, default_agent);
     let Some(entry) = reg.sessions.iter_mut().find(|s| s.key == key) else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -646,7 +1010,7 @@ pub fn set_model_in(
 ) -> std::io::Result<bool> {
     let agent = {
         let _guard = mutation_guard();
-        load_in(base, repo, lane, default_agent)
+        load_in_locked(base, repo, lane, default_agent)
             .sessions
             .iter()
             .find(|s| s.key == key)
@@ -776,6 +1140,26 @@ pub fn root_snapshot_in(base: &Path, repo: &str, lane: &str) -> Option<RootSessi
     })
 }
 
+pub fn session_snapshot_in(
+    base: &Path,
+    repo: &str,
+    lane: &str,
+    key: SessionKey,
+) -> Option<RootSessionSnapshot> {
+    let raw = std::fs::read_to_string(registry_file_in(base, repo, lane)).ok()?;
+    let reg = serde_json::from_str::<SessionRegistry>(&raw).ok()?;
+    if !reg.is_valid() {
+        return None;
+    }
+    let entry = reg.sessions.iter().find(|s| s.key == key)?;
+    Some(RootSessionSnapshot {
+        key: entry.key,
+        agent: entry.agent.clone(),
+        mode: entry.mode,
+        conversation: entry.conversation.clone(),
+    })
+}
+
 pub fn root_mode_in(base: &Path, repo: &str, lane: &str) -> SessionMode {
     root_snapshot_in(base, repo, lane)
         .map(|s| s.mode)
@@ -790,7 +1174,7 @@ pub fn set_root_mode_in(
     mode: SessionMode,
 ) -> std::io::Result<bool> {
     let _guard = mutation_guard();
-    let mut reg = load_in(base, repo, lane, default_agent);
+    let mut reg = load_in_locked(base, repo, lane, default_agent);
     let root = reg.root;
     let Some(entry) = reg.sessions.iter_mut().find(|s| s.key == root) else {
         return Err(std::io::Error::new(
@@ -798,12 +1182,13 @@ pub fn set_root_mode_in(
             format!("root session が存在しません（repo={repo}, lane={lane}, root={root}）"),
         ));
     };
-    if entry.mode == mode {
+    if entry.mode == mode && exists_in(base, repo, lane) {
         return Ok(false);
     }
+    let changed = entry.mode != mode;
     entry.mode = mode;
     save_in(base, repo, lane, &reg)?;
-    Ok(true)
+    Ok(changed)
 }
 
 pub fn set_session_mode_in(
@@ -815,19 +1200,20 @@ pub fn set_session_mode_in(
     mode: SessionMode,
 ) -> std::io::Result<bool> {
     let _guard = mutation_guard();
-    let mut reg = load_in(base, repo, lane, default_agent);
+    let mut reg = load_in_locked(base, repo, lane, default_agent);
     let Some(entry) = reg.sessions.iter_mut().find(|s| s.key == session) else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             format!("session が存在しません（repo={repo}, lane={lane}, session={session}）"),
         ));
     };
-    if entry.mode == mode {
+    if entry.mode == mode && exists_in(base, repo, lane) {
         return Ok(false);
     }
+    let changed = entry.mode != mode;
     entry.mode = mode;
     save_in(base, repo, lane, &reg)?;
-    Ok(true)
+    Ok(changed)
 }
 
 /// session 名の上限（文字数）。sidebar の 1 行に収まらない長さは保存しても読めない。
@@ -862,7 +1248,7 @@ pub fn set_title_in(
     title: Option<&str>,
 ) -> std::io::Result<(SessionKey, Option<String>)> {
     let _guard = mutation_guard();
-    let mut reg = load_in(base, repo, lane, default_agent);
+    let mut reg = load_in_locked(base, repo, lane, default_agent);
     let key = session.unwrap_or(reg.focused);
     let Some(entry) = reg.sessions.iter_mut().find(|s| s.key == key) else {
         return Err(std::io::Error::new(
@@ -912,7 +1298,7 @@ pub fn set_auto_title_in(
         return Ok(false);
     };
     let _guard = mutation_guard();
-    let mut reg = load_in(base, repo, lane, default_agent);
+    let mut reg = load_in_locked(base, repo, lane, default_agent);
     let Some(entry) = reg.sessions.iter_mut().find(|s| s.key == session) else {
         return Ok(false);
     };
@@ -963,9 +1349,11 @@ pub fn reset_to_single_in(
     mode: SessionMode,
 ) -> std::io::Result<()> {
     let _guard = mutation_guard();
+    let (mut used_ids, mut used_shorts) = collect_existing_ids_and_short_codes(base);
     let mut reg = SessionRegistry::single(default_agent);
     // `single()` は mode=Tui 固定なので、呼び手の意図（Reset 直前の mode）を必ず上書きする。
     if let Some(root) = reg.sessions.first_mut() {
+        root.id = mint_unique_session_id_with(&mut used_ids, &mut used_shorts, SessionId::generate);
         root.mode = mode;
     }
     save_in(base, repo, lane, &reg)
@@ -1149,6 +1537,144 @@ pub fn record_conversation(
         report,
         super::cc_session::transcript_has_conversation,
     )
+}
+
+#[must_use]
+pub fn known_repos_from_config(config: &crate::config::Config) -> Vec<String> {
+    let mut repos: Vec<String> = config.repos.iter().map(|r| r.name.clone()).collect();
+    let world = crate::resolve::WORLD_REPO_NAME.to_string();
+    if !repos.contains(&world) {
+        repos.push(world);
+    }
+    repos
+}
+
+fn split_registry_stem<'a>(
+    stem: &'a str,
+    known_sanitized: &[(String, String)],
+) -> Option<(String, &'a str)> {
+    for (sanitized, original) in known_sanitized {
+        let prefix = format!("{sanitized}__");
+        if let Some(lane_part) = stem.strip_prefix(&prefix)
+            && !lane_part.is_empty()
+        {
+            return Some((original.clone(), lane_part));
+        }
+    }
+    let (repo_part, lane_part) = stem.split_once("__")?;
+    if repo_part.is_empty() || lane_part.is_empty() {
+        return None;
+    }
+    Some((repo_part.to_string(), lane_part))
+}
+
+pub fn resolve_handle_in(
+    base: &Path,
+    known_repos: &[String],
+    handle: &SessionHandle,
+) -> Result<ResolvedSession, ResolveSessionError> {
+    let dir = base.join("conversation_sessions");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(_) => return Err(ResolveSessionError::NotFound(handle.to_string())),
+    };
+
+    let mut known_sanitized: Vec<(String, String)> = Vec::new();
+    let mut sorted_known: Vec<String> = known_repos.to_vec();
+    sorted_known.sort();
+    sorted_known.dedup();
+    for repo in sorted_known {
+        if repo.is_empty() {
+            continue;
+        }
+        let san = sanitize(&repo);
+        if !known_sanitized.iter().any(|(s, _)| s == &san) {
+            known_sanitized.push((san, repo));
+        }
+    }
+    // `__` を含む repo 名が短い repo 名に前方一致で吸われないよう、長い sanitized 名を先に照合する。
+    known_sanitized.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+
+    let mut matches: Vec<ResolvedSession> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some((repo, file_lane)) = split_registry_stem(stem, &known_sanitized) else {
+            continue;
+        };
+        if vp_paths::LEGACY_ROOT_LANE_NAMES.contains(&file_lane)
+            && exists_in(base, &repo, crate::repo::lane::ROOT_LANE_NAME)
+        {
+            // 新名 `__lead.json` と旧名が併存しているときは現役の新名だけを正本として扱う。
+            continue;
+        }
+        let (lane_addr, canonical_label) = if file_lane == crate::repo::lane::ROOT_LANE_NAME
+            || vp_paths::LEGACY_ROOT_LANE_NAMES.contains(&file_lane)
+        {
+            (
+                crate::repo::lane::LaneAddress::root(&repo),
+                file_lane.to_string(),
+            )
+        } else {
+            (
+                crate::repo::lane::LaneAddress::sub(&repo, file_lane),
+                file_lane.to_string(),
+            )
+        };
+
+        let reg = load_in(base, &repo, file_lane, "");
+        for session in &reg.sessions {
+            if handle.matches_entry(session) {
+                matches.push(ResolvedSession {
+                    id: session.id.clone(),
+                    lane: lane_addr.clone(),
+                    lane_label: canonical_label.clone(),
+                    session_key: session.key,
+                    agent: session.agent.clone(),
+                    mode: session.mode,
+                    is_root: session.key == reg.root,
+                });
+            }
+        }
+    }
+
+    matches.sort_by(|a, b| {
+        a.lane
+            .canonical()
+            .cmp(&b.lane.canonical())
+            .then_with(|| a.session_key.cmp(&b.session_key))
+            .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+    });
+
+    match matches.len() {
+        0 => Err(ResolveSessionError::NotFound(handle.to_string())),
+        1 => Ok(matches.into_iter().next().expect("len == 1")),
+        _ => {
+            let candidates = matches
+                .into_iter()
+                .map(|m| format!("{}#{} ({})", m.lane.canonical(), m.session_key, m.id))
+                .collect();
+            Err(ResolveSessionError::Ambiguous(candidates))
+        }
+    }
+}
+
+pub fn resolve_handle_with_config(
+    handle: &SessionHandle,
+    config: &crate::config::Config,
+) -> Result<ResolvedSession, ResolveSessionError> {
+    let known = known_repos_from_config(config);
+    resolve_handle_in(&crate::config::vp_state_dir(), &known, handle)
+}
+
+pub fn resolve_handle(handle: &SessionHandle) -> Result<ResolvedSession, ResolveSessionError> {
+    let config = crate::config::Config::load().unwrap_or_default();
+    resolve_handle_with_config(handle, &config)
 }
 
 #[cfg(test)]
@@ -1437,6 +1963,9 @@ mod tests {
     fn load_without_file_resolves_to_single_default() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let reg = load_in(tmp.path(), "vp", "root", "claude");
+        assert_eq!(reg.sessions.len(), 1);
+        assert!(reg.sessions[0].id.is_valid());
+        let expected_id = reg.sessions[0].id.clone();
         assert_eq!(
             reg,
             SessionRegistry {
@@ -1444,6 +1973,7 @@ mod tests {
                 root: 1,
                 next: 2,
                 sessions: vec![SessionEntry {
+                    id: expected_id,
                     key: 1,
                     agent: "claude".to_string(),
                     mode: SessionMode::Tui,
@@ -2323,5 +2853,320 @@ mod tests {
         set_title_in(base, "vp", "t", "claude", Some(1), None).unwrap();
         let raw = std::fs::read_to_string(registry_file_in(base, "vp", "t")).unwrap();
         assert!(!raw.contains("title_origin"), "None は省略される: {raw}");
+    }
+
+    #[test]
+    fn session_id_is_creo_entid_shaped_and_formats_three_char_agent_address() {
+        let generated = SessionId::generate();
+        assert!(generated.is_valid(), "generated={generated}");
+        assert!(generated.as_str().starts_with("ses_1"), "{generated}");
+        assert!(!generated.as_str().contains(['0', 'O', 'I', 'l']));
+        assert_eq!(generated.short_code().len(), 3);
+
+        let fixed = SessionId::from("ses_1CXK2Q8WPAUUueD7jdRJCt".to_string());
+        assert!(fixed.is_valid());
+        assert_eq!(fixed.short_code(), "JCt");
+        assert_eq!(fixed.suffix_code(4), "RJCt");
+        assert_eq!(fixed.suffix_code(6), "jdRJCt");
+        assert_eq!(fixed.address_for_agent("agy"), "agy@JCt");
+
+        for invalid in ["", "nd_1CXK2Q8WPAUUueD7jdRJCt", "ses_0OIl12", "ses_abc"] {
+            assert!(
+                !SessionId::from(invalid.to_string()).is_valid(),
+                "invalid should be rejected: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_handle_parses_entid_and_three_plus_char_codes_without_colliding_with_role_addresses()
+    {
+        assert_eq!(
+            SessionHandle::parse("agy@JCt"),
+            Some(SessionHandle::AgentCode {
+                agent: "agy".into(),
+                code: "JCt".into(),
+            })
+        );
+        assert_eq!(
+            SessionHandle::parse("agy@jdRJCt"),
+            Some(SessionHandle::AgentCode {
+                agent: "agy".into(),
+                code: "jdRJCt".into(),
+            })
+        );
+        assert_eq!(
+            SessionHandle::parse("claude@mia"),
+            Some(SessionHandle::AgentCode {
+                agent: "claude".into(),
+                code: "mia".into(),
+            })
+        );
+        assert_eq!(
+            SessionHandle::parse("shell@p2m"),
+            Some(SessionHandle::AgentCode {
+                agent: "shell".into(),
+                code: "p2m".into(),
+            })
+        );
+        assert_eq!(
+            SessionHandle::parse("ses_1CXK2Q8WPAUUueD7jdRJCt"),
+            Some(SessionHandle::EntId("ses_1CXK2Q8WPAUUueD7jdRJCt".into()))
+        );
+
+        for non_handle in [
+            "agent@vantage-point",
+            "agent@vp",
+            "agent@vp/sub",
+            "board@vantage-point",
+            "theworld@world",
+            "vantage-point/lane/lead",
+            "agy@0OI",
+            "agy@0OIl12",
+            "agy@ab",
+            "agy@a",
+            "agy@vp/sub",
+        ] {
+            assert_eq!(
+                SessionHandle::parse(non_handle),
+                None,
+                "must not parse as SessionHandle: {non_handle}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_in_backfills_missing_session_ids_and_persists_them_stably() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path();
+        let file = registry_file_in(base, "vp", "lead");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file,
+            r#"{"focused":1,"root":1,"next":3,"sessions":[{"key":1,"agent":"claude","mode":"gui"},{"key":2,"agent":"agy","mode":"gui"}]}"#,
+        )
+        .unwrap();
+
+        let first = load_in(base, "vp", "lead", "claude");
+        assert_eq!(first.sessions.len(), 2);
+        assert!(first.sessions[0].id.is_valid());
+        assert!(first.sessions[1].id.is_valid());
+        assert_ne!(first.sessions[0].id, first.sessions[1].id);
+
+        // write-through 保存されているので 2 回目の load_in でも全く同じ EntId が返る
+        let second = load_in(base, "vp", "lead", "claude");
+        assert_eq!(first.sessions[0].id, second.sessions[0].id);
+        assert_eq!(first.sessions[1].id, second.sessions[1].id);
+    }
+
+    #[test]
+    fn resolve_handle_in_finds_unique_session_across_world_and_detects_ambiguity() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path();
+        let known = vec!["anycreative.tech".to_string(), "vantage-point".to_string()];
+
+        let reg_a = SessionRegistry {
+            focused: 1,
+            root: 1,
+            next: 2,
+            sessions: vec![SessionEntry {
+                id: SessionId::from("ses_1CXK2Q8WPAUUueD7jdRJCt".to_string()),
+                key: 1,
+                agent: "agy".to_string(),
+                mode: SessionMode::Gui,
+                conversation: None,
+                settings: None,
+                last_response: None,
+                title: None,
+                title_origin: None,
+            }],
+        };
+        save_in(base, "anycreative.tech", "lead", &reg_a).unwrap();
+
+        let reg_b = SessionRegistry {
+            focused: 2,
+            root: 1,
+            next: 3,
+            sessions: vec![
+                SessionEntry {
+                    id: SessionId::from("ses_1Ci5sYuD1iE3dmBy88Mmia".to_string()),
+                    key: 1,
+                    agent: "claude".to_string(),
+                    mode: SessionMode::Gui,
+                    conversation: None,
+                    settings: None,
+                    last_response: None,
+                    title: None,
+                    title_origin: None,
+                },
+                SessionEntry {
+                    id: SessionId::from("ses_1Ci5sb4aPCk94yGqiK5os9".to_string()),
+                    key: 2,
+                    agent: "agy".to_string(),
+                    mode: SessionMode::Tui,
+                    conversation: None,
+                    settings: None,
+                    last_response: None,
+                    title: None,
+                    title_origin: None,
+                },
+            ],
+        };
+        save_in(base, "vantage-point", "sub-x", &reg_b).unwrap();
+
+        let h1 = SessionHandle::parse("agy@JCt").unwrap();
+        let r1 = resolve_handle_in(base, &known, &h1).unwrap();
+        assert_eq!(r1.lane.canonical(), "anycreative.tech/lane/lead");
+        assert_eq!(r1.session_key, 1);
+        assert!(r1.is_root);
+
+        let h2 = SessionHandle::parse("agy@os9").unwrap();
+        let r2 = resolve_handle_in(base, &known, &h2).unwrap();
+        assert_eq!(r2.lane.canonical(), "vantage-point/lane/sub-x");
+        assert_eq!(r2.session_key, 2);
+        assert!(!r2.is_root);
+
+        let full = SessionHandle::parse("ses_1Ci5sYuD1iE3dmBy88Mmia").unwrap();
+        let r3 = resolve_handle_in(base, &known, &full).unwrap();
+        assert_eq!(r3.lane.canonical(), "vantage-point/lane/sub-x");
+        assert_eq!(r3.session_key, 1);
+
+        // 末尾 3 文字衝突時は黙って誤配送せず Ambiguous を返し、4 文字以上またはフル EntId で一意解決できる
+        let colliding = SessionRegistry {
+            focused: 1,
+            root: 1,
+            next: 2,
+            sessions: vec![SessionEntry {
+                id: SessionId::from("ses_1ZZZZZZZZZZZZZZZZZZJCt".to_string()),
+                key: 1,
+                agent: "agy".to_string(),
+                mode: SessionMode::Gui,
+                conversation: None,
+                settings: None,
+                last_response: None,
+                title: None,
+                title_origin: None,
+            }],
+        };
+        save_in(base, "vantage-point", "other", &colliding).unwrap();
+        assert!(matches!(
+            resolve_handle_in(base, &known, &h1),
+            Err(ResolveSessionError::Ambiguous(_))
+        ));
+        let four_char_a = SessionHandle::parse("agy@RJCt").unwrap();
+        assert_eq!(
+            resolve_handle_in(base, &known, &four_char_a)
+                .unwrap()
+                .lane
+                .canonical(),
+            "anycreative.tech/lane/lead"
+        );
+        let four_char_b = SessionHandle::parse("agy@ZJCt").unwrap();
+        assert_eq!(
+            resolve_handle_in(base, &known, &four_char_b)
+                .unwrap()
+                .lane
+                .canonical(),
+            "vantage-point/lane/other"
+        );
+        let full_a = SessionHandle::parse("ses_1CXK2Q8WPAUUueD7jdRJCt").unwrap();
+        assert_eq!(
+            resolve_handle_in(base, &known, &full_a)
+                .unwrap()
+                .lane
+                .canonical(),
+            "anycreative.tech/lane/lead"
+        );
+    }
+
+    #[test]
+    fn load_in_backfills_invalid_and_duplicate_session_ids_and_handle_accepts_agent_entid() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path();
+        let file = registry_file_in(base, "vp", "dup");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file,
+            r#"{"focused":1,"root":1,"next":4,"sessions":[
+                {"id":"ses_1CXK2Q8WPAUUueD7jdRJCt","key":1,"agent":"claude","mode":"gui"},
+                {"id":"ses_1CXK2Q8WPAUUueD7jdRJCt","key":2,"agent":"agy","mode":"gui"},
+                {"id":"ses_0OIl12","key":3,"agent":"codex","mode":"tui"}
+            ]}"#,
+        )
+        .unwrap();
+
+        let loaded = load_in(base, "vp", "dup", "claude");
+        assert_eq!(loaded.sessions[0].id.as_str(), "ses_1CXK2Q8WPAUUueD7jdRJCt");
+        assert!(loaded.sessions[1].id.is_valid());
+        assert!(loaded.sessions[2].id.is_valid());
+        assert_ne!(loaded.sessions[0].id, loaded.sessions[1].id);
+        assert_ne!(loaded.sessions[1].id, loaded.sessions[2].id);
+
+        let again = load_in(base, "vp", "dup", "claude");
+        assert_eq!(loaded, again);
+
+        let qualified_full =
+            SessionHandle::parse(&format!("AGY@{}", loaded.sessions[1].id)).unwrap();
+        let resolved = resolve_handle_in(base, &["vp".to_string()], &qualified_full).unwrap();
+        assert_eq!(resolved.session_key, 2);
+        assert_eq!(resolved.agent, "agy");
+    }
+
+    #[test]
+    fn mint_unique_session_id_retries_on_three_char_short_code_collision() {
+        let mut used_ids =
+            std::collections::HashSet::from(["ses_1CXK2Q8WPAUUueD7jdRJCt".to_string()]);
+        let mut used_shorts = std::collections::HashSet::from(["JCt".to_string()]);
+        let seq = [
+            "ses_1AAAAAAAAAAAAAAAAAAJCt",
+            "ses_1BBBBBBBBBBBBBBBBBBJCt",
+            "ses_1CCCCCCCCCCCCCCCCCCx9Z",
+        ];
+        let mut idx = 0usize;
+        let minted = mint_unique_session_id_with(&mut used_ids, &mut used_shorts, || {
+            let s = seq[idx];
+            idx += 1;
+            SessionId::from(s)
+        });
+        assert_eq!(minted.as_str(), "ses_1CCCCCCCCCCCCCCCCCCx9Z");
+        assert_eq!(minted.short_code(), "x9Z");
+        assert!(used_shorts.contains("x9Z"));
+    }
+
+    #[test]
+    fn set_root_mode_persists_tui_default_lane_and_avoids_short_code_collisions_on_session_one() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path();
+        assert!(!exists_in(base, "vp", "shell-lane"));
+
+        // Tui 既定の shell lane でも初回 set_root_mode_in で registry ファイルが永続化され、
+        // `resolve_handle_in` で `shell@<3文字>` を一意解決できる（戻り値は mode 変化なしのため false 互換）
+        assert!(
+            !set_root_mode_in(base, "vp", "shell-lane", "shell", SessionMode::Tui).unwrap(),
+            "mode 自体は既定 Tui と同値なので false"
+        );
+        assert!(
+            exists_in(base, "vp", "shell-lane"),
+            "初回でも EntId 確定のため永続化される"
+        );
+        let shell_reg = load_in(base, "vp", "shell-lane", "shell");
+        let shell_addr = shell_reg.sessions[0].id.address_for_agent("shell");
+        let handle = SessionHandle::parse(&shell_addr).unwrap();
+        let resolved = resolve_handle_in(base, &["vp".to_string()], &handle).unwrap();
+        assert_eq!(resolved.lane.canonical(), "vp/lane/shell-lane");
+        assert_eq!(resolved.session_key, 1);
+
+        // 別 lane を新規作成する際も `#1` が single_in で採番され、既存 short_code を避ける
+        let mut shorts = std::collections::HashSet::new();
+        shorts.insert(shell_reg.sessions[0].id.short_code().to_string());
+        for i in 0..8 {
+            let lane = format!("sub-{i}");
+            set_root_mode_in(base, "vp", &lane, "claude", SessionMode::Gui).unwrap();
+            let reg = load_in(base, "vp", &lane, "claude");
+            assert!(
+                shorts.insert(reg.sessions[0].id.short_code().to_string()),
+                "#1 short_code must remain unique across newly created lanes"
+            );
+        }
     }
 }
