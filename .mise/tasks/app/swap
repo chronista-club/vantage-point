@@ -41,6 +41,7 @@
 require "fileutils"
 require "json"
 require "open3"
+require "shellwords"
 require "net/http"
 require File.join(ENV.fetch("MISE_PROJECT_ROOT"), "scripts/mise/vp.rb")
 
@@ -362,6 +363,16 @@ def replace_installed_app(built)
   VP.sh "codesign --verify --strict '#{INSTALLED_APP}'"
 end
 
+# `vp app stop` が効かなかった時のフォールバック停止。対象は bundle 内の `vp-app`（GUI）だけ。
+# ⚠️ bundle のパス全体（`pkill -f /Applications/VantagePoint.app`）で照合してはいけない:
+# 同じ bundle の `Contents/MacOS/vp daemon` まで部分一致して SIGTERM し、GUI のみの差し替えでも
+# launchd による daemon 再起動を起こす（2026-12-16 に再発）。先頭を `^` で、`vp-app` の直後を「空白か行末」で
+# 固定した ERE にして、`vp-app` の cmdline だけに当てる（`vp-app-foo` や `vp daemon` には当たらない）。
+def gui_stop_command(app_path)
+  pattern = "^#{Regexp.escape(File.join(app_path, 'Contents', 'MacOS', 'vp-app'))}( |$)"
+  "pkill -f #{Shellwords.escape(pattern)} || true"
+end
+
 # 3/4 Stop & Swap: (予告) → GUI を止める → .app を差し替える → (daemon を載せ替える)。
 def swap_phase_swap(restart_daemon)
   built = File.join("target", "dist", APP_BUNDLE)
@@ -376,7 +387,7 @@ def swap_phase_swap(restart_daemon)
     vp = VP.vp_bin
     gui_stopped = true
     VP.try(vp, "app", "stop") if vp
-    VP.sh "pkill -f '#{INSTALLED_APP}' || true"
+    VP.sh gui_stop_command(INSTALLED_APP)
     sleep 2
 
     # 差し替え (ditto = 署名と xattr を保つ。 cp -r は署名を壊す)
