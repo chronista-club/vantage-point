@@ -28,6 +28,9 @@ pub struct Settings {
     /// 解決は [`Settings::user_chat_icon`] を通す。
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub user_chat_icon: Option<String>,
+    /// ユーザ既定の Creo テーマ id（`None` / 未知 = `mint-dark`）。新規・未設定 Window の初期テーマになる。
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub theme: Option<String>,
     /// R-Peek（右ドロワー）のタブ別の専用幅（key = [`RrailTab::slug`]、値 = px）。
     /// 無いタブは共通のベース幅（`session.json` の `rrail_drawer_width`）に従う。
     /// 解決は [`Settings::rrail_tab_width`] を通す。
@@ -113,6 +116,12 @@ pub fn resolve_effective_font(
     (None, true)
 }
 
+/// 設定文字列から [`creo_ui_gpui::CreoThemeId`] を解決する（空白トリム、未知・空は `None`）。
+#[must_use]
+pub fn parse_theme_id(raw: Option<&str>) -> Option<creo_ui_gpui::CreoThemeId> {
+    creo_ui_gpui::CreoThemeId::from_id(raw?.trim())
+}
+
 impl Settings {
     #[must_use]
     pub fn show_shortcut_hints_enabled(&self) -> bool {
@@ -123,6 +132,12 @@ impl Settings {
     #[must_use]
     pub fn user_chat_icon(&self) -> UserChatIcon {
         UserChatIcon::from_setting(self.user_chat_icon.as_deref())
+    }
+
+    /// 設定からユーザ既定テーマを解決する（未設定・未知の id は `MintDark`）。
+    #[must_use]
+    pub fn default_theme_id(&self) -> creo_ui_gpui::CreoThemeId {
+        parse_theme_id(self.theme.as_deref()).unwrap_or_default()
     }
 
     /// タブの専用幅。未設定・非有限値（NaN / Inf）は `None`。有限値は `[320, 560]`・4px step にスナップする。
@@ -223,8 +238,10 @@ mod tests {
         assert!(!serialized.contains("mono_font_family"));
         assert!(!serialized.contains("show_shortcut_hints"));
         assert!(!serialized.contains("user_chat_icon"));
+        assert!(!serialized.contains("theme"));
         assert!(!serialized.contains("rrail_tab_widths"));
         assert_eq!(s.user_chat_icon(), UserChatIcon::User);
+        assert_eq!(s.default_theme_id(), creo_ui_gpui::CreoThemeId::MintDark);
     }
 
     #[test]
@@ -306,6 +323,7 @@ mod tests {
             mono_font_family: Some("UDEV Gothic NF".to_string()),
             show_shortcut_hints: Some(false),
             user_chat_icon: Some("headphones".to_string()),
+            theme: Some("sora-dark".to_string()),
             rrail_tab_widths: BTreeMap::new(),
         };
         let toml = toml::to_string(&s).unwrap();
@@ -448,5 +466,36 @@ mod tests {
 
         // Empty installed list with configured font -> safe fallback to None with missing = true.
         assert_eq!(resolve_effective_font(Some("Menlo"), &[]), (None, true));
+    }
+
+    // Memory: mem_1Ci5DPcraNqsGro5LcckCt
+    #[test]
+    fn theme_round_trips_through_toml_and_falls_back_when_unknown() {
+        use creo_ui_gpui::CreoThemeId;
+
+        let default_settings = Settings::default();
+        assert_eq!(default_settings.theme, None);
+        assert_eq!(default_settings.default_theme_id(), CreoThemeId::MintDark);
+        assert!(
+            !toml::to_string(&default_settings)
+                .unwrap()
+                .contains("theme")
+        );
+
+        let s = Settings {
+            theme: Some("sora-dark".into()),
+            ..Default::default()
+        };
+        let encoded = toml::to_string(&s).unwrap();
+        assert!(encoded.contains("theme = \"sora-dark\""));
+        let decoded: Settings = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.default_theme_id(), CreoThemeId::SoraDark);
+
+        let padded: Settings = toml::from_str("theme = \"  oldschool-light \"\n").unwrap();
+        assert_eq!(padded.default_theme_id(), CreoThemeId::OldschoolLight);
+
+        let unknown: Settings = toml::from_str("theme = \"neon-cyber\"\n").unwrap();
+        assert_eq!(unknown.theme.as_deref(), Some("neon-cyber"));
+        assert_eq!(unknown.default_theme_id(), CreoThemeId::MintDark);
     }
 }

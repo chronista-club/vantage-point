@@ -101,6 +101,17 @@ pub(crate) const fn matrix_reorder_icons() -> (CreoIconName, CreoIconName) {
     (CreoIconName::ArrowUp, CreoIconName::ArrowDown)
 }
 
+pub(crate) fn theme_card_caption(default_id: CreoThemeId, window_id: CreoThemeId) -> String {
+    if window_id == default_id {
+        "新規ウィンドウの既定テーマ（ウィンドウ個別の上書きは右下のパレットで切替）".to_string()
+    } else {
+        format!(
+            "新規ウィンドウの既定テーマ（このウィンドウは {} に上書き表示中）",
+            window_id.as_str()
+        )
+    }
+}
+
 /// Pure model for the `+` Menu & `⌘D` quick-pane matrix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NewPaneMatrixState {
@@ -851,7 +862,6 @@ fn render_settings_panel(
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let theme = cx.creo_theme();
-    let active_theme_id = cx.creo_theme_id();
     let snap = settings_snapshot(
         &shell.ui.settings,
         &shell.ui.sidebar_state,
@@ -873,7 +883,7 @@ fn render_settings_panel(
         .map(|section| match section {
             SettingsSection::ShortcutHints => render_shortcut_hints_card(shell, &theme, cx),
             SettingsSection::UserChatIcon => render_user_chat_icon_card(shell, &theme, cx),
-            SettingsSection::Theme => render_theme_card(&theme, active_theme_id),
+            SettingsSection::Theme => render_theme_card(shell, &theme, cx),
             SettingsSection::Typography => render_typography_card(shell, &theme, cx),
             SettingsSection::DefaultRepoFolder => {
                 render_default_repo_folder_card(&theme, &snap, cx)
@@ -1157,10 +1167,17 @@ fn render_user_chat_icon_card(
         .into_any_element()
 }
 
-fn render_theme_card(theme: &creo_ui_gpui::CreoTheme, active_theme_id: CreoThemeId) -> AnyElement {
+fn render_theme_card(
+    shell: &VpShell,
+    theme: &creo_ui_gpui::CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let default_id = shell.ui.settings.default_theme_id();
+    let window_id = shell.window_theme_id();
+    let caption = theme_card_caption(default_id, window_id);
     let mut theme_buttons = div().flex().flex_wrap().gap(logical_px(tokens::SPACING_XS));
     for id in CreoThemeId::ALL {
-        let is_active = id == active_theme_id;
+        let is_default = id == default_id;
         theme_buttons = theme_buttons.child(
             CreoButton::new(
                 SharedString::from(format!("settings-theme-{}", id.as_str())),
@@ -1168,14 +1185,27 @@ fn render_theme_card(theme: &creo_ui_gpui::CreoTheme, active_theme_id: CreoTheme
             )
             .variant(CreoButtonVariant::Secondary)
             .size(CreoButtonSize::S)
-            .selected(is_active)
-            .on_click(move |_ev, _win, cx| {
-                cx.set_creo_theme_id(id);
-            }),
+            .selected(is_default)
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                shell.set_default_theme(id, cx);
+            })),
         );
     }
     section_card(theme, "Theme (Creo Design System)")
-        .child(theme_buttons)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(theme_buttons)
+                .child(
+                    div()
+                        .text_size(logical_px(10.0))
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .child(SharedString::from(caption)),
+                ),
+        )
         .into_any_element()
 }
 
@@ -3275,5 +3305,17 @@ mod tests {
                 CreoButtonVariant::Primary
             );
         }
+    }
+
+    // Memory: mem_1Ci5DPcraNqsGro5LcckCt
+    #[test]
+    fn theme_card_caption_reflects_whether_window_matches_default() {
+        let same = theme_card_caption(CreoThemeId::MintDark, CreoThemeId::MintDark);
+        assert!(same.contains("新規ウィンドウの既定テーマ"));
+        assert!(!same.contains("表示中"));
+
+        let overridden = theme_card_caption(CreoThemeId::MintDark, CreoThemeId::SoraDark);
+        assert!(overridden.contains("新規ウィンドウの既定テーマ"));
+        assert!(overridden.contains("sora-dark"));
     }
 }
