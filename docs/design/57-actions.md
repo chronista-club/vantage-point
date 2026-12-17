@@ -464,5 +464,26 @@ Memory: `mem_1Ci4hJt6UFqj8V6pLPEkm5`（Conception: `mem_1Ci4fB6YcqkXbfRVhtHXfj`�
 - 送信後は「同期待ち」、daemon の取得結果に Creo の正式 ID と対応する client ID が現れたら「保存しました」と表示する。
   既存 `actions_error` もカード内に表示する。ネットワークの認証・再送・冪等性は既存 Actions 保存処理の責務。
 
-Status: 実装済み（実機確認待ち）。実機表示と Creo への実保存は未確認。
+Status: 2026-12-17 の「Repo ヘッダー Actions 自動スコープ遷移と Chat Composer 取り込み」により置換（狭いカード内インライン入力 `repo_action_capture` を廃止し、`Actions` ペインへの自動スコープ遷移に統合）。
 操作手順: [repo Actions](../guide/repo-actions.md)。
+
+## 2026-12-17 — Repo ヘッダー Actions 自動スコープ遷移と Chat Composer 取り込み
+
+裁定: Selected Repo カード内のインライン入力（旧 `＋ Action` / `repo_action_capture`）を撤去し、
+Repo ヘッダーの `Actions` ボタン（L-Rail `NavSection::Actions` と同一正本の Phosphor `Tray` アイコン、
+未完了件数があるときは `Actions · N`）から左サイドバーの `Actions` ペインへ自動スコープ遷移する。
+Memory: `mem_1Ci6gTED4r5JnMDivWCFAA`。
+
+- **Atlas 解決の拡張（`resolve_atlas_by_spec`）**: `.vp.kdl` の `creo { atlas "…" }` を Atlas ID 完全一致だけでなく、
+  表示名（大小文字非依存）および path 末尾 slug（大小文字非依存、空や `"/"` のみは除外）でも解決する。
+  同名候補が複数ある場合は書き込み可能な Atlas を優先する。
+- **自動スコープ（`compute_repo_actions_scope` / `open_for_repo`）**: 解決できた Atlas ID を `filter_atlas_id` にセットし、
+  書き込み可能なら `capture_atlas_id` にも同時セットして `NavSection::Actions` を開く。未設定・不正・未解決のときは
+  暗黙に別 Atlas へフォールバックせず、直前の選択を保ったまま `scoped_repo_notice` で理由を案内する（通常のセクション切替や手動フィルター変更でクリア）。
+- **ワンクリック往復と Chat Composer 取り込み**:
+  - `Actions` ペイン上部に `Lanes` 戻るボタン（Phosphor `ArrowLeft`）を常設し、元の Repo / Lane 選択を保ったまま往復できる。
+  - 未完了（`!done`）の Action 行に `取り込む` ボタン（Phosphor `Chat`）を置き、アクティブ lane の Chat Composer へ
+    `append_action_to_draft`（`Todo (<id>): <本文>`、既存ドラフトが非空なら消さずに `\n\n` で末尾追記）でセットして `NavSection::Lanes` に戻り、Composer にフォーカスを当てる（自動送信はしない）。
+  - アクティブ lane で TUI Console ペインが solo 表示中でも、同 lane に GUI Chat セッションがあれば `click_session_tab(..., TabClick::Solo, ...)` で pane layout ごと切り替えて Composer を確実に表示する。
+
+Status: 実装済み（実機確認待ち）。

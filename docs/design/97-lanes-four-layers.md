@@ -31,7 +31,7 @@ PAUSED の開閉は PROCESSINGS に影響しない（排他のアコーディオ
 
 - **Q1 定位置で開く**: 並び（ピン → needs_you → 熱対流、ホバー凍結、半拍の FLIP 席替え）は変えない。
   `partition.focus()` の Repo は、その並びの位置のまま `render_focus_repo_card` の Selected カードとして描く
-  （上縁の `vp-rhythm` 彗星帯・3 段ツリー・セッションチップ・Subagent 枝・`+ Sub` / `⏸` / `↻`・Local URLs・Wire・
+  （上縁の `vp-rhythm` 彗星帯・3 段ツリー・セッションチップ・Subagent 枝・`Actions` / `+` / `⏸`・Local URLs・Wire・
   `Tier` / `~dirty` / `↑↓`・ダブルクリック編集・選択リング `◉`）。選択中の Repo の二重表示は無くなる。
   常時展開なので、ホバー凍結は `processings_hovered` だけで決める
 - **Q2 非選択は root 1 行**: 非選択の Repo は root（`lead`）行 1 本だけを描く。配下の sub-lane と `lead` の
@@ -106,7 +106,7 @@ post-setup "bun install"
 - `.vp.kdl` が読めない・壊れている時は warn を出して無視する（lane 作成も GUI も止めない）。
   local `sub-files.kdl` の解析失敗は従来どおりエラー
 
-vantage-point 自身の `.vp.kdl` は `name` と `icon` だけ。`base-ref "nightly"` は OSS の fork を考えて
+vantage-point 自身の `.vp.kdl` は `name`・`icon`・`chain` 定義・`creo { atlas }` を置く。`base-ref "nightly"` は OSS の fork を考えて
 repo に焼き込まず、mako の checkout の `.vp/sub-files.kdl` に置く（2026-09-02 裁定を維持）。
 
 ### path-jail
@@ -263,18 +263,33 @@ end
 対象外: World 3D の `model`（`.glb` / `.gltf`）の描画、SVG パス文字列とテキスト、Luau アイコン専用の
 timer / RAF、`4×2` ピン・Titlebar ピル・`LaneSwitchHud` への表示。
 
-### 置き場所 — Repo 名の直前
+### 置き場所 — 縦マスター基準線（Keyline）と Repo アイコンサイズ
 
-`PresenceDot`（状態色・選択リング `◉`・第 1 段の幹 `TREE_L1_TRUNK_X` の起点）は左端のまま動かさず、
+`PresenceDot`（状態色・選択リング `◉`・第 1 段の幹 `TREE_L1_TRUNK_X = 5px` の起点）は左端のまま動かさず、
 アイコンは Repo 名の直前に置く。`.vp.kdl` か `icon` が無い Repo には何も出さない（文字だけ）。
+Selected カードのアイコン一辺は Live Editor の `sidebar.repo_icon.size`（既定 `26px`、`14..=36px`、`1px` 刻み。
+`vp-sidebar` と `vp-ui` > `vp-ui-repo-icon` から調整可）を正本とし、右カラム開始位置 `keyline_x`（[`FocusTreeLayout::compute`]:
+アイコンあり `20 + icon_px`、アイコンなし `34px`、最小サイドバー幅 200px でも本文幅 `120px` 以上を確保）を
+**縦マスター基準線** として全体を揃える。
+
+- **Repo ヘッダー**: 右カラム 1 段目はフル幅の Repo 表示名、2 段目は左に `stalled` ピルまたは子ドットカプセル、右に
+  `Actions`（L-Rail の `NavSection::Actions` と同一正本の Phosphor `Tray`、Repo の `.vp.kdl` `creo { atlas }` を
+  ID・名前・slug 大小文字非依存で自動スコープした `Actions` ペインとワンクリック往復し、未完了 Action を Chat Composer へ取り込める）/
+  `+` / `⏸` の 3 ボタン（Repo の `↻` と `🗑`、および PAUSED 行の `🗑` は廃止）。
+- **Lead カード**: ツリー開閉シェブロンをタイトル右隣へ移し、`l1_gutter_w = keyline_x - 18.0`（枠線 1 + 左 pad 3 + dot 8 + gap 6 = 18）で
+  セッションタイトル・status 行・地メタ行・地トークン・セッションチップの全文字頭を `keyline_x` に揃える。
+  第 1 段の幹（ヘッダー stub と `+ Sub` インラインフォーム横の継続幹）は Lead が居るとき Lead の `BranchFlags` を共有し、途切れも色変わりも起こさない。
+- **Sub-lane カード**: `l2_gutter_w = keyline_x - l1_gutter_w`（`18.0px`、幹 `TREE_L2_TRUNK_X = 8.0px` = Lead `◎` 中心の真下）で
+  カード枠左端を `keyline_x` に揃える。サイドバーの常時表示から裸のゴミ箱アイコンを廃し、削除動線は Sub-lane の `⋯`（Phosphor `DotsHorizontal`）
+  コンテクストメニュー内の `Sub-lane を削除` → `削除 / 戻す` 2 段確認に限定する。
 
 | 面 | 位置 | 一辺 |
 |---|---|---|
-| `CURRENT` の Project ヘッダ | `● [icon] Repo 名` | 13.5 |
-| `PROCESSINGS` root 行 | 図の Repo 名の前（行のネオンの文字色） | 13.5 |
-| `PROCESSINGS` sub-lane 行 | 地の Repo 名の前 | 11 |
-| `PAUSED` 行 | Repo 名の前 | 13 |
-| `⌘K` Switcher | root = 図の前 13.5、停止中 = `▶ [icon] Repo 名` 13.5 / sub-lane = 地の前 11 | |
+| Selected カードの Project ヘッダ | 左カラム `● [icon]`（幅 `keyline_x`）+ 右 2 段（Repo 名 / 操作バー） | `sidebar.repo_icon.size`（既定 26、`14..=36`） |
+| `PROCESSINGS` root / starting 行 | 図の Repo 名の前（行のネオンの文字色） | `(size × 0.65).round().clamp(13.5, 20.0)`（既定 17） |
+| `PROCESSINGS` sub-lane 行 | 地の Repo 名の前 | `(size × 0.5).round().clamp(11.0, 15.0)`（既定 13） |
+| `PAUSED` 行 | Repo 名の前 | `(size × 0.65).round().clamp(13.5, 20.0)`（既定 17） |
+| `⌘K` Switcher | root = 図の前 13.5、停止中 = `▶ [icon] Repo 名` 13.5 / sub-lane = 地の前 11 | 固定（13.5 / 11） |
 | `Workspace` ヘッダ | 地クラスタ `Compass → icon → Repo 名` | 11.5 |
 
 `4×2` ピン・Titlebar 中央ピル・`LaneSwitchHud` には出さない（密度と可読性を優先、Q3）。
@@ -334,7 +349,7 @@ live lane が無いピン先・切替先はアドレス末尾の lane 名で決�
 
 ## Selected カード（旧 CURRENT）の lane 行
 
-now / 状態語 / agent・model / branch / Wire inbox / Local URLs / Pin / Restart / Delete に加えて:
+now / 状態語 / agent・model / branch / Wire inbox / Local URLs / Pin / Restart / Sub-lane の `⋯` メニュー削除（Lead 行には削除動線を出さず、通常時に裸のゴミ箱アイコンは 0 個）に加えて:
 
 - `SubStatusWire` の地トークン: `Tier {diff_tier}`、`~{dirty_count}`、`↑{ahead}`、`↓{behind}`、`merged`（0 と欠けは出さない）
 - セッションが 2 つ以上ある lane はセッションチップ（`#1 Chat` / `#2 Console`。`tui` が Console）。
@@ -498,7 +513,7 @@ PAUSED・`⌘K`・MIDI の順もこれに揃う。
 
 ## 検証
 
-calculation は `lanes_layers.rs` / `lanes_panel.rs` / `session_state.rs` / `lane_switcher.rs` の単体テスト。
+calculation は `lanes_layers.rs` / `lanes_tree.rs` / `lanes_panel.rs` / `actions_panel.rs` / `session_state.rs` / `lane_switcher.rs` の単体テスト。
 WKWebView ではなく GPUI の描画なので、実機での見た目（ネオン・席替え・ホバー凍結）は別途確認する。
 
 ## Status log
@@ -508,3 +523,7 @@ WKWebView ではなく GPUI の描画なので、実機での見た目（ネオ�
   PROCESSINGS の開閉・PAUSED との排他を撤去。選択中の Repo は PROCESSINGS の定位置で Selected カードとして開き、
   非選択は root 行 1 本 + グルーピングドット。視界外のときだけ Selected へ自動スクロール（`reveal_scroll_offset`）。
   Selected が切り替わるコマは FLIP を止めて即座に入れ替える。GPUI 実機での見た目は未確認
+- 2026-12-17: 縦マスター基準線（Keyline）レイアウト + Inspector `sidebar.repo_icon.size`（既定 26px、`14..=36px`）+
+  第 1 段ツリー幹の Lead 色・スイープ統一（mem_1Ci6gTED4r5JnMDivWCFAA）。Repo ヘッダーの `↻` / `🗑` と PAUSED の `🗑` を撤去し、
+  Sub-lane の削除動線を `⋯` コンテクストメニュー内へ格納。Repo ヘッダーの `Actions`（Phosphor `Tray`、L-Rail と同一正本）から
+  Repo Atlas 自動スコープで `Actions` ペインへ遷移し、`Lanes` へのワンクリック復帰と未完了 Action の Chat Composer 取り込みを追加

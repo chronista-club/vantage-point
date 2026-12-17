@@ -16,7 +16,6 @@ pub mod lanes_tree;
 pub mod lrail;
 pub mod midi_navigation;
 pub mod observation;
-mod repo_action_capture;
 pub mod repo_icon;
 pub mod repo_icon_luau;
 pub mod rrail;
@@ -969,6 +968,7 @@ impl VpShell {
             self.lane_hud.dismiss_now();
         }
         self.lanes_panel.clear_confirmations();
+        self.actions_panel.scoped_repo_notice = None;
         self.settings_panel.confirm_daemon_restart = false;
         if section == NavSection::Devices && prev != NavSection::Devices {
             self.remember_active_lane_for_devices();
@@ -1102,6 +1102,8 @@ impl VpShell {
                 .on_section_change(prev, NavSection::Lanes);
         }
         self.ui.viewing_lanes_section = true;
+        self.lanes_panel.clear_confirmations();
+        self.actions_panel.scoped_repo_notice = None;
         self.board_ui.confirm_clear = false;
         self.devices_panel.pending_takeover = None;
         self.devices_panel.last_active_lane = Some(devices_panel::PinLaneTarget {
