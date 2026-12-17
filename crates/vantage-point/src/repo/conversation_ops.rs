@@ -14,6 +14,13 @@ pub(crate) async fn handle_conversation_codex_input(
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or("thread 未指定")?;
+    super::lane::lifecycle::ensure_lightweight_sub_adopted(
+        state,
+        &addr,
+        Some("codex"),
+        Some(crate::lane::session_registry::SessionMode::Gui),
+    )
+    .await?;
     let action = &payload["action"];
     if matches!(action["kind"].as_str(), Some("add" | "steer"))
         && !state
@@ -70,7 +77,16 @@ pub(crate) async fn handle_conversation_submit(
         .get("client_user_message_id")
         .and_then(serde_json::Value::as_str);
     let effective_prompt = match crate::repo::lane::parse_address(lane) {
-        Some(addr) => maybe_inject_wire_unread(state, &addr, session, prompt).await,
+        Some(addr) => {
+            super::lane::lifecycle::ensure_lightweight_sub_adopted(
+                state,
+                &addr,
+                None,
+                Some(crate::lane::session_registry::SessionMode::Gui),
+            )
+            .await?;
+            maybe_inject_wire_unread(state, &addr, session, prompt).await
+        }
         None => prompt.to_string(),
     };
     ensure_and_submit_chat(
@@ -267,6 +283,7 @@ pub(crate) async fn handle_conversation_nudge(
         crate::repo::unison_server::payload_session_key("conversation_nudge", &payload)?;
     // session 未指定の役割アドレス配送は常に root に解決する（focused に注入すると見ているタブ次第で誤配送になる）。
     // 個体セッション宛（`<agent>@<3文字>` / `ses_...`）で明示指定された場合のみ該当 session に届ける。
+    // 自動 wire 配送（DeliveryActor 専用の conversation_nudge）では未採用の軽量 worktree を勝手に採用・起動しない。
     let session = explicit_session.or_else(|| {
         crate::repo::lane::parse_address(lane).map(|addr| {
             crate::lane::session_registry::root(
@@ -380,6 +397,13 @@ pub(crate) async fn handle_conversation_set_permission_mode(
         super::unison_server::payload_session_key("conversation_set_permission_mode", &payload)?;
     let addr = crate::repo::lane::parse_address(lane)
         .ok_or_else(|| format!("conversation_set_permission_mode: lane パース失敗: {lane}"))?;
+    super::lane::lifecycle::ensure_lightweight_sub_adopted(
+        state,
+        &addr,
+        None,
+        Some(crate::lane::session_registry::SessionMode::Gui),
+    )
+    .await?;
     state
         .lane_pool
         .read()
@@ -400,12 +424,36 @@ pub(crate) async fn handle_conversation_session_list(
     }
     let addr = crate::repo::lane::parse_address(lane)
         .ok_or_else(|| format!("conversation_session_list: lane パース失敗: {lane}"))?;
-    let sessions = state
-        .lane_pool
-        .read()
-        .await
-        .list_chat_sessions(&addr)
-        .map_err(|e| format!("conversation_session_list: {e}"))?;
+    let sessions = {
+        let pool = state.lane_pool.read().await;
+        if pool.contains(&addr) {
+            pool.list_chat_sessions(&addr)
+                .map_err(|e| format!("conversation_session_list: {e}"))?
+        } else {
+            drop(pool);
+            if !is_disk_only_sub(state, &addr) {
+                return Err(format!("conversation_session_list: Lane not found: {addr}"));
+            }
+            let default_agent = crate::lane::agent_store::last(&addr.repo, &addr.name)
+                .unwrap_or_else(crate::settings_file::default_lane_agent);
+            let lane_label = crate::repo::agent_spawner::lane_label(&addr);
+            let reg = crate::lane::session_registry::load(&addr.repo, lane_label, &default_agent);
+            reg.sessions
+                .iter()
+                .map(|s| crate::repo::lane::pool::ChatSessionInfo {
+                    key: s.key,
+                    agent: s.agent.clone(),
+                    engine_session_id: s.conversation.clone(),
+                    live: false,
+                    focused: s.key == reg.focused,
+                    root: s.key == reg.root,
+                    mode: s.mode,
+                    chat_capable: crate::conversation::EngineKind::from_agent(&s.agent)
+                        .is_some_and(crate::conversation::EngineKind::chat_capable),
+                })
+                .collect()
+        }
+    };
     let focused = sessions.iter().find(|s| s.focused).map(|s| s.key);
     Ok(serde_json::json!({"lane": lane, "focused": focused, "sessions": sessions}))
 }
@@ -425,6 +473,30 @@ pub(crate) async fn handle_conversation_session_create(
         .unwrap_or(true);
     let addr = crate::repo::lane::parse_address(lane)
         .ok_or_else(|| format!("conversation_session_create: lane パース失敗: {lane}"))?;
+    if !state.lane_pool.read().await.contains(&addr) && is_disk_only_sub(state, &addr) {
+        let lane_label = crate::repo::agent_spawner::lane_label(&addr);
+        let fallback_agent = crate::lane::agent_store::last(&addr.repo, &addr.name)
+            .or_else(|| {
+                crate::lane::session_registry::exists(&addr.repo, lane_label)
+                    .then(|| crate::lane::session_registry::root_snapshot(&addr.repo, lane_label))
+                    .flatten()
+                    .map(|root| root.agent)
+            })
+            .unwrap_or_else(crate::settings_file::default_lane_agent);
+        let target_agent = agent.unwrap_or(fallback_agent.as_str());
+        if crate::conversation::EngineKind::from_agent(target_agent).is_none() {
+            return Err(format!(
+                "conversation_session_create: 未知の agent です（addr={addr}, agent={target_agent}）"
+            ));
+        }
+    }
+    super::lane::lifecycle::ensure_lightweight_sub_adopted(
+        state,
+        &addr,
+        agent,
+        Some(crate::lane::session_registry::SessionMode::Gui),
+    )
+    .await?;
     let key = state
         .lane_pool
         .read()
@@ -449,6 +521,13 @@ pub(crate) async fn handle_conversation_session_focus(
             .ok_or_else(|| "conversation_session_focus: session 未指定".to_string())?;
     let addr = crate::repo::lane::parse_address(lane)
         .ok_or_else(|| format!("conversation_session_focus: lane パース失敗: {lane}"))?;
+    super::lane::lifecycle::ensure_lightweight_sub_adopted(
+        state,
+        &addr,
+        None,
+        Some(crate::lane::session_registry::SessionMode::Gui),
+    )
+    .await?;
     state
         .lane_pool
         .read()
@@ -483,6 +562,13 @@ pub(crate) async fn handle_conversation_session_remove(
             .ok_or_else(|| "conversation_session_remove: session 未指定".to_string())?;
     let addr = crate::repo::lane::parse_address(lane)
         .ok_or_else(|| format!("conversation_session_remove: lane パース失敗: {lane}"))?;
+    super::lane::lifecycle::ensure_lightweight_sub_adopted(
+        state,
+        &addr,
+        None,
+        Some(crate::lane::session_registry::SessionMode::Gui),
+    )
+    .await?;
     let focused = match state.lane_pool.read().await.remove_session(&addr, session) {
         Ok(f) => Some(f),
         Err(e) if is_session_not_found(&e) => {
@@ -525,11 +611,19 @@ pub(crate) async fn handle_conversation_session_new_root(
     }
     let addr = crate::repo::lane::parse_address(lane)
         .ok_or_else(|| format!("conversation_session_new_root: lane パース失敗: {lane}"))?;
+    let agent_override = payload.get("agent").and_then(|v| v.as_str());
+    super::lane::lifecycle::ensure_lightweight_sub_adopted(
+        state,
+        &addr,
+        agent_override,
+        Some(crate::lane::session_registry::SessionMode::Gui),
+    )
+    .await?;
     let key = state
         .lane_pool
         .read()
         .await
-        .create_root_session(&addr, payload.get("agent").and_then(|v| v.as_str()))
+        .create_root_session(&addr, agent_override)
         .map_err(|e| format!("conversation_session_new_root: {e}"))?;
     state.reconcile_lane(&addr).await;
     super::lane::lifecycle::emit_lane_update(state, &addr).await;
@@ -551,6 +645,13 @@ pub(crate) async fn handle_conversation_session_switch_root(
         as crate::lane::session_registry::SessionKey;
     let addr = crate::repo::lane::parse_address(lane)
         .ok_or_else(|| format!("conversation_session_switch_root: lane パース失敗: {lane}"))?;
+    super::lane::lifecycle::ensure_lightweight_sub_adopted(
+        state,
+        &addr,
+        None,
+        Some(crate::lane::session_registry::SessionMode::Gui),
+    )
+    .await?;
     state
         .lane_pool
         .read()
@@ -576,10 +677,7 @@ fn payload_session_title(payload: &serde_json::Value) -> Result<Option<&str>, St
 
 /// pool に居ない、disk 上の sub（`build_lanes_snapshot` が placeholder で載せる lane）か。
 fn is_disk_only_sub(state: &RepoState, addr: &crate::repo::lane::LaneAddress) -> bool {
-    !addr.is_root()
-        && crate::lane::commands::list_subs_for_repo(std::path::Path::new(&state.repo_dir))
-            .iter()
-            .any(|e| e.name == addr.name)
+    super::lane::lifecycle::find_adoptable_lightweight_sub(state, addr).is_some()
 }
 
 pub(crate) async fn handle_session_set_title(
@@ -751,6 +849,27 @@ pub(crate) async fn handle_session_set_mode(
         .ok_or_else(|| format!("session_set_mode: mode 不正: {mode_str:?}（tui|gui）"))?;
     let addr = crate::repo::lane::parse_address(lane)
         .ok_or_else(|| format!("session_set_mode: lane パース失敗: {lane}"))?;
+    if !state.lane_pool.read().await.contains(&addr) && is_disk_only_sub(state, &addr) {
+        let lane_label = crate::repo::agent_spawner::lane_label(&addr);
+        let default_agent = crate::lane::agent_store::last(&addr.repo, &addr.name)
+            .unwrap_or_else(crate::settings_file::default_lane_agent);
+        let reg = crate::lane::session_registry::load(&addr.repo, lane_label, &default_agent);
+        let Some(entry) = reg.sessions.iter().find(|s| s.key == session) else {
+            return Err(format!(
+                "session_set_mode 失敗: session が存在しません（addr={addr}, session={session}）"
+            ));
+        };
+        if mode == crate::lane::session_registry::SessionMode::Gui
+            && !crate::conversation::EngineKind::from_agent(&entry.agent)
+                .is_some_and(crate::conversation::EngineKind::chat_capable)
+        {
+            return Err(format!(
+                "session_set_mode 失敗: gui（chat）は gui host を持つ engine の session のみ（addr={addr}, session={session}, agent={}）",
+                entry.agent
+            ));
+        }
+    }
+    super::lane::lifecycle::ensure_lightweight_sub_adopted(state, &addr, None, Some(mode)).await?;
     apply_session_mode(state, lane, &addr, session, mode).await
 }
 
@@ -826,6 +945,14 @@ pub(crate) async fn handle_conversation_set_settings(
     }
     let addr = crate::repo::lane::parse_address(lane)
         .ok_or_else(|| format!("conversation_set_settings: lane パース失敗: {lane}"))?;
+    let preferred_agent = settings.as_ref().map(|s| s.kind().agent_name());
+    super::lane::lifecycle::ensure_lightweight_sub_adopted(
+        state,
+        &addr,
+        preferred_agent,
+        Some(crate::lane::session_registry::SessionMode::Gui),
+    )
+    .await?;
 
     // 応答待ちの間 pool の lock を握らないよう、write lock を取る下の腕より前で分ける。
     if let Some(desired @ (EngineSettings::Agy(_) | EngineSettings::Muse(_))) = &settings {
@@ -3674,5 +3801,443 @@ done
             ["", "sonnet", "opus"],
             "終了済み ClaudeHost の catalog は優先せずキャッシュを汚さない"
         );
+    }
+
+    #[tokio::test]
+    async fn lightweight_worktree_adopts_on_chat_actions_without_spawning_tui_and_rejects_missing()
+    {
+        use crate::lane::session_registry::{self, SessionMode};
+        use crate::repo::lane::lifecycle::build_lanes_snapshot;
+        use crate::repo::lane::{LaneAddress, LaneLifecycle, LaneState};
+        use crate::repo::unison_server::dispatch_repo_method;
+        use serde_json::json;
+
+        let _isolated = crate::test_env::state_dir_async().await;
+        let db = std::sync::Arc::new(crate::db::VpDb::connect_mem().await.unwrap());
+        db.define_schema().await.unwrap();
+
+        let repo = tempfile::tempdir().unwrap();
+        let lanes_dir = crate::lane::config::repo_lanes_dir(repo.path());
+        std::fs::create_dir_all(lanes_dir.join("shared-icon-catalog")).unwrap();
+        std::fs::create_dir_all(lanes_dir.join("plus-chat")).unwrap();
+
+        let mut state = crate::repo::state::build_test_app_state_with(
+            repo.path().to_str().unwrap(),
+            Some(db.clone()),
+        )
+        .await;
+        std::sync::Arc::get_mut(&mut state).unwrap().repo_name = "creo-ui".into();
+
+        // 1. 起動直後の snapshot 取得や未初期化 TUI への conversation_demand_start では
+        //    LanePool にも agent_store にも勝手に入らず、子プロセスも起きない。
+        let snap = build_lanes_snapshot(&state).await;
+        assert_eq!(snap.len(), 2);
+        assert!(
+            snap.iter()
+                .all(|l| l.state == LaneState::Spawning && l.pid.is_none())
+        );
+        assert_eq!(state.lane_pool.read().await.count(), 0);
+        assert_eq!(
+            crate::lane::agent_store::last("creo-ui", "shared-icon-catalog"),
+            None
+        );
+
+        let demand_before = dispatch_repo_method(
+            &state,
+            "conversation_demand_start",
+            json!({ "lane": "creo-ui/lane/shared-icon-catalog" }),
+        )
+        .await
+        .expect("passive demand_start on lightweight sub");
+        assert_eq!(demand_before["status"], "not_chat");
+        assert_eq!(
+            state.lane_pool.read().await.count(),
+            0,
+            "受動購読フックだけでは軽量 worktree を採用しない"
+        );
+
+        // `+` 押下前の read-only 一覧取得も採用せず成功する。
+        let listed = dispatch_repo_method(
+            &state,
+            "conversation_session_list",
+            json!({ "lane": "creo-ui/lane/plus-chat" }),
+        )
+        .await
+        .expect("read-only session_list on lightweight sub");
+        assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(state.lane_pool.read().await.count(), 0);
+
+        // 2. `+`（conversation_session_create, agent="agy"）で on-demand 昇格:
+        //    仮の #1 も無駄に TUI として残さず Gui で初期化し、TUI PTY は一切起こさない。
+        let created = dispatch_repo_method(
+            &state,
+            "conversation_session_create",
+            json!({
+                "lane": "creo-ui/lane/plus-chat",
+                "agent": "agy",
+                "focus": true,
+            }),
+        )
+        .await
+        .expect("conversation_session_create adopts lightweight sub");
+        assert_eq!(created["status"], "ok");
+        assert_eq!(created["session"], 2);
+        let plus_addr = LaneAddress::sub("creo-ui", "plus-chat");
+        {
+            let pool = state.lane_pool.read().await;
+            let info = pool.get(&plus_addr).expect("adopted into LanePool");
+            assert_eq!(info.state, LaneState::Running);
+            assert_eq!(info.pid, None);
+            assert_eq!(info.agent, "agy");
+            assert!(
+                pool.slot_sessions(&plus_addr).is_empty(),
+                "Chat 追加で不要な TUI PTY を裏で起こさない"
+            );
+        }
+        let plus_reg = session_registry::load("creo-ui", "plus-chat", "agy");
+        assert!(
+            plus_reg.sessions.iter().all(|s| s.mode == SessionMode::Gui),
+            "root #1 を含む全 session が Gui: {:?}",
+            plus_reg.sessions
+        );
+        assert_eq!(
+            crate::lane::agent_store::last("creo-ui", "plus-chat").as_deref(),
+            Some("agy")
+        );
+
+        // 3. `💬`（session_set_mode -> gui）で on-demand 昇格し、DB にも ready 記録される。
+        let switched = dispatch_repo_method(
+            &state,
+            "session_set_mode",
+            json!({
+                "lane": "creo-ui/lane/shared-icon-catalog",
+                "session": 1,
+                "mode": "gui",
+            }),
+        )
+        .await
+        .expect("session_set_mode adopts lightweight sub");
+        assert_eq!(switched["status"], "ok");
+        assert_eq!(switched["mode"], "gui");
+        let shared_addr = LaneAddress::sub("creo-ui", "shared-icon-catalog");
+        {
+            let pool = state.lane_pool.read().await;
+            let info = pool.get(&shared_addr).expect("adopted into LanePool");
+            assert_eq!(info.state, LaneState::Running);
+            assert!(
+                pool.slot_sessions(&shared_addr).is_empty(),
+                "session_set_mode(gui) で不要な TUI PTY を起こさない"
+            );
+        }
+        assert!(
+            crate::lane::agent_store::last("creo-ui", "shared-icon-catalog").is_some(),
+            "昇格後は agent_store に記録される"
+        );
+        let db_key = crate::capability::normalize_path_key(repo.path());
+        let db_lanes = db.list_lanes().await.unwrap();
+        let (_, persisted) = db_lanes
+            .iter()
+            .find(|(rk, l)| rk == &db_key && l.address == shared_addr)
+            .expect("DB に lane descriptor が記録される");
+        assert_eq!(persisted.state, LaneState::Spawning);
+        assert_eq!(persisted.pid, None);
+        let lifecycles = db.list_lane_lifecycles().await.unwrap();
+        assert!(
+            lifecycles.iter().any(|(rk, addr, lc)| {
+                rk == &db_key
+                    && addr == &shared_addr.to_string()
+                    && lc == LaneLifecycle::Ready.as_str()
+            }),
+            "DB に lane_lifecycle=ready が記録される: {lifecycles:?}"
+        );
+
+        // 4. 実在しない sub は従来どおり `"Lane not found"` を返す（冪等判定の契約維持）。
+        for (method, payload) in [
+            (
+                "session_set_mode",
+                json!({ "lane": "creo-ui/lane/ghost", "session": 1, "mode": "gui" }),
+            ),
+            (
+                "conversation_session_create",
+                json!({ "lane": "creo-ui/lane/ghost", "agent": "agy" }),
+            ),
+            (
+                "conversation_session_list",
+                json!({ "lane": "creo-ui/lane/ghost" }),
+            ),
+            (
+                "conversation_submit",
+                json!({ "lane": "creo-ui/lane/ghost", "prompt": "hi" }),
+            ),
+        ] {
+            let err = dispatch_repo_method(&state, method, payload)
+                .await
+                .expect_err("non-existent sub must fail");
+            assert!(
+                err.contains("Lane not found"),
+                "{method} must preserve 'Lane not found': {err}"
+            );
+        }
+
+        // eager 起動された chat host があれば明示解放する。
+        let mut pool = state.lane_pool.write().await;
+        pool.remove(&shared_addr);
+        pool.remove(&plus_addr);
+    }
+
+    #[tokio::test]
+    async fn lightweight_worktree_with_existing_gui_registry_adopts_on_demand_start() {
+        use crate::lane::session_registry::{self, SessionMode};
+        use crate::repo::lane::LaneAddress;
+        use crate::repo::unison_server::dispatch_repo_method;
+        use serde_json::json;
+
+        let _isolated = crate::test_env::state_dir_async().await;
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(crate::lane::config::repo_lanes_dir(repo.path()).join("gui-sub"))
+            .unwrap();
+        session_registry::set_root_mode("creo-ui", "gui-sub", "vpcode", SessionMode::Gui).unwrap();
+
+        let mut state =
+            crate::repo::state::build_test_app_state_with(repo.path().to_str().unwrap(), None)
+                .await;
+        std::sync::Arc::get_mut(&mut state).unwrap().repo_name = "creo-ui".into();
+
+        let res = dispatch_repo_method(
+            &state,
+            "conversation_demand_start",
+            json!({ "lane": "creo-ui/lane/gui-sub" }),
+        )
+        .await
+        .expect("demand_start on pre-configured Gui lightweight sub");
+        assert_ne!(
+            res["status"], "not_chat",
+            "sessions.json 上で既に Gui の軽量 worktree は adopt して replay できる: {res}"
+        );
+        let addr = LaneAddress::sub("creo-ui", "gui-sub");
+        assert!(state.lane_pool.read().await.contains(&addr));
+        state.lane_pool.write().await.remove(&addr);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lightweight_worktree_handles_spawn_actor_race_mixed_sessions_and_prepersisted_model() {
+        use crate::lane::session_registry::{self, SessionMode};
+        use crate::repo::lane::{LaneAddress, LaneState};
+        use crate::repo::unison_server::dispatch_repo_method;
+        use serde_json::json;
+
+        let _isolated = crate::test_env::state_dir_async().await;
+        let repo = tempfile::tempdir().unwrap();
+        let lanes_dir = crate::lane::config::repo_lanes_dir(repo.path());
+        std::fs::create_dir_all(lanes_dir.join("queued-sub")).unwrap();
+        std::fs::create_dir_all(lanes_dir.join("mixed-sub")).unwrap();
+        std::fs::create_dir_all(lanes_dir.join("model-sub")).unwrap();
+        std::fs::create_dir_all(lanes_dir.join("invalid-sub")).unwrap();
+
+        let mut state =
+            crate::repo::state::build_test_app_state_with(repo.path().to_str().unwrap(), None)
+                .await;
+        std::sync::Arc::get_mut(&mut state).unwrap().repo_name = "creo-ui".into();
+
+        // 1. agent_store 記録済みの sub（起動時 LaneSpawnActor キュー待ち）は受動 demand_start で先回り採用しない。
+        crate::lane::agent_store::record("creo-ui", "queued-sub", "vpcode").unwrap();
+        session_registry::set_root_mode("creo-ui", "queued-sub", "vpcode", SessionMode::Gui)
+            .unwrap();
+        session_registry::create(
+            "creo-ui",
+            "queued-sub",
+            "vpcode",
+            "shell",
+            SessionMode::Tui,
+            false,
+        )
+        .unwrap();
+        let queued_res = dispatch_repo_method(
+            &state,
+            "conversation_demand_start",
+            json!({ "lane": "creo-ui/lane/queued-sub" }),
+        )
+        .await
+        .expect("demand_start on recorded sub queued for LaneSpawnActor");
+        assert_eq!(queued_res["status"], "not_chat");
+        assert!(
+            !state
+                .lane_pool
+                .read()
+                .await
+                .contains(&LaneAddress::sub("creo-ui", "queued-sub")),
+            "LaneSpawnActor 待ちの記録済み sub を受動 demand_start が横取りしてはならない"
+        );
+
+        // 2. 軽量 worktree で #1: Tui (shell) + #2: Gui (vpcode, focused) の複数 session が既にある場合、
+        //    Gui 側の採用時にも reconcile_lane が走り #1 の PtySlot が欠落しない。
+        session_registry::create(
+            "creo-ui",
+            "mixed-sub",
+            "shell",
+            "vpcode",
+            SessionMode::Gui,
+            true,
+        )
+        .unwrap();
+        let mixed_res = dispatch_repo_method(
+            &state,
+            "conversation_demand_start",
+            json!({ "lane": "creo-ui/lane/mixed-sub" }),
+        )
+        .await
+        .expect("demand_start on mixed Tui+Gui lightweight sub");
+        assert_ne!(mixed_res["status"], "not_chat");
+        let mixed_addr = LaneAddress::sub("creo-ui", "mixed-sub");
+        {
+            let pool = state.lane_pool.read().await;
+            let info = pool.get(&mixed_addr).expect("mixed-sub adopted");
+            assert_eq!(info.state, LaneState::Running);
+            assert!(info.pid.is_some(), "#1 (Tui shell) の PtySlot が立つ");
+            assert_eq!(pool.slot_sessions(&mixed_addr), vec![1]);
+        }
+
+        // 3. `vp lane new --model` 相当で未起動の単一 #1 (claude, Tui, conversation=None, model 設定あり) が
+        //    先に書かれていた軽量 worktree で `+` Chat を押した時、model 設定を保ったまま #1 も Gui に揃い TUI PTY を起こさない。
+        session_registry::set_model(
+            "creo-ui",
+            "model-sub",
+            "claude",
+            1,
+            Some("claude-sonnet-4-6"),
+        )
+        .unwrap();
+        let model_res = dispatch_repo_method(
+            &state,
+            "conversation_session_create",
+            json!({ "lane": "creo-ui/lane/model-sub", "agent": "agy", "focus": true }),
+        )
+        .await
+        .expect("session_create on model-prepersisted lightweight sub");
+        assert_eq!(model_res["session"], 2);
+        let model_addr = LaneAddress::sub("creo-ui", "model-sub");
+        assert!(
+            state
+                .lane_pool
+                .read()
+                .await
+                .slot_sessions(&model_addr)
+                .is_empty(),
+            "未起動だった #1 の TUI PTY を裏で起こさない"
+        );
+        let model_reg = session_registry::load("creo-ui", "model-sub", "agy");
+        assert!(
+            model_reg
+                .sessions
+                .iter()
+                .all(|s| s.mode == SessionMode::Gui)
+        );
+        assert_eq!(
+            model_reg.sessions[0]
+                .settings
+                .as_ref()
+                .and_then(|s| s.claude())
+                .and_then(|c| c.model.as_deref()),
+            Some("claude-sonnet-4-6"),
+            "`vp lane new --model` の設定値が保持される"
+        );
+
+        // 4. 不正な agent・不正な session・自動 wire 配送（DeliveryActor 専用 nudge）は軽量 worktree を採用しない。
+        assert!(
+            dispatch_repo_method(
+                &state,
+                "conversation_session_create",
+                json!({ "lane": "creo-ui/lane/invalid-sub", "agent": "bogus-engine" }),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            dispatch_repo_method(
+                &state,
+                "session_set_mode",
+                json!({ "lane": "creo-ui/lane/invalid-sub", "session": 99, "mode": "gui" }),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            dispatch_repo_method(
+                &state,
+                "terminal_write",
+                json!({ "lane": "creo-ui/lane/invalid-sub", "session": 0, "data": "eA==" }),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            dispatch_repo_method(
+                &state,
+                "conversation_nudge",
+                json!({ "lane": "creo-ui/lane/invalid-sub", "text": "auto wire" }),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            dispatch_repo_method(
+                &state,
+                "lane_nudge",
+                json!({
+                    "lane": "creo-ui/lane/invalid-sub",
+                    "text": "auto wire",
+                    "require_tui_agent": true,
+                }),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            !state
+                .lane_pool
+                .read()
+                .await
+                .contains(&LaneAddress::sub("creo-ui", "invalid-sub"))
+        );
+        assert_eq!(
+            crate::lane::agent_store::last("creo-ui", "invalid-sub"),
+            None
+        );
+
+        // 5. 採用直後に reconcile_lane が走るため、後続処理がエラー（root #1 の remove 拒否）で返っても
+        //    TUI root が Dead / PtySlot 不在のまま放置されない。
+        std::fs::create_dir_all(lanes_dir.join("err-after-adopt")).unwrap();
+        session_registry::create(
+            "creo-ui",
+            "err-after-adopt",
+            "shell",
+            "vpcode",
+            SessionMode::Gui,
+            true,
+        )
+        .unwrap();
+        assert!(
+            dispatch_repo_method(
+                &state,
+                "conversation_session_remove",
+                json!({ "lane": "creo-ui/lane/err-after-adopt", "session": 1 }),
+            )
+            .await
+            .is_err()
+        );
+        let err_addr = LaneAddress::sub("creo-ui", "err-after-adopt");
+        {
+            let pool = state.lane_pool.read().await;
+            let info = pool.get(&err_addr).expect("adopted");
+            assert_eq!(info.state, LaneState::Running);
+            assert!(info.pid.is_some());
+            assert_eq!(pool.slot_sessions(&err_addr), vec![1]);
+        }
+
+        let mut pool = state.lane_pool.write().await;
+        pool.remove(&mixed_addr);
+        pool.remove(&model_addr);
+        pool.remove(&err_addr);
     }
 }

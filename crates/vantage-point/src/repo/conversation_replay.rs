@@ -24,6 +24,32 @@ pub(crate) async fn handle_conversation_demand_start(
     };
 
     // gate は lane 単位でなくその session の mode（root=tui のまま非 root だけ chat の構成がある）。
+    // 軽量 worktree（`agent_store` 未記録）でも、disk 上の sessions.json で既に対象 session が Gui なら on-demand 採用して replay を許す。
+    // `agent_store` 記録済みの通常 sub は起動時に `LaneSpawnActor` が順次起こすため、受動 `demand_start` で先回り採用して
+    // 同居 TUI slot の spawn をスキップさせない。未初期化や Tui のままの軽量 worktree も従来通り "not_chat" で返す。
+    if !state.lane_pool.read().await.contains(&addr)
+        && super::lane::lifecycle::find_adoptable_lightweight_sub(state, &addr).is_some()
+        && crate::lane::agent_store::last(&addr.repo, &addr.name).is_none()
+    {
+        let lane_label = crate::repo::agent_spawner::lane_label(&addr);
+        if crate::lane::session_registry::exists(&addr.repo, lane_label) {
+            let fallback_agent = crate::settings_file::default_lane_agent();
+            let reg = crate::lane::session_registry::load(&addr.repo, lane_label, &fallback_agent);
+            let target_key = session.unwrap_or(reg.focused);
+            if let Some(entry) = reg.sessions.iter().find(|s| s.key == target_key)
+                && entry.mode == crate::lane::session_registry::SessionMode::Gui
+            {
+                super::lane::lifecycle::ensure_lightweight_sub_adopted(
+                    state,
+                    &addr,
+                    Some(&entry.agent),
+                    Some(crate::lane::session_registry::SessionMode::Gui),
+                )
+                .await?;
+            }
+        }
+    }
+
     let resolved = {
         let pool = state.lane_pool.read().await;
         if !pool.contains(&addr) {

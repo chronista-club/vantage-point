@@ -283,7 +283,9 @@ pub(super) fn lanes_loaded(
                 continue;
             }
             ui.pending_new_tui_lanes.remove(&addr_str);
-            ui.guards.lane_respawn_triggered.remove(&addr_str);
+            if lane.pid.is_some() || lane.state == "running" {
+                ui.guards.lane_respawn_triggered.remove(&addr_str);
+            }
             ui.sessions
                 .terminal_sessions
                 .entry(addr_str.clone())
