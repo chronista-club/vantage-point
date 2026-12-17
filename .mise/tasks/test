@@ -11,4 +11,5 @@ require File.join(ENV.fetch("MISE_PROJECT_ROOT"), "scripts/mise/vp.rb")
 VP.run RbConfig.ruby, File.join(VP.root, "scripts/mise/tests/build_priority_test.rb")
 VP.run RbConfig.ruby, File.join(VP.root, "scripts/mise/tests/notary_auth_test.rb")
 VP.run RbConfig.ruby, File.join(VP.root, "scripts/mise/tests/swap_phase_test.rb")
+VP.run RbConfig.ruby, File.join(VP.root, "scripts/mise/tests/standard_chains_test.rb")
 VP.build_run "mbx", "test"

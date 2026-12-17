@@ -1,8 +1,8 @@
 # 98. Chains — 明示 `.luau` の輪（nostos の螺旋）を繋ぐ永続 FSM と R-Peek / Bottom Edge
 
 > **Status**: Draft
-> **Task**: `mem_1Ci21uKpKz4joboe6mDJky`（初版）、`mem_1Ci2rXQyxyEYBV4rpEZqZx`（nostos 化・launchd detached・脱 Ruby）
-> **対象**: `crates/vp-chains/`、`crates/vantage-point/src/commands/chain.rs`、`crates/vantage-point/src/mcp/chain.rs`、`crates/vp-app/src/ui/rrail_chains.rs`、`crates/vp-app/src/ui/status_strip.rs`、`scripts/chains/app-swap.luau`、`.mise/tasks/app/swap`、`.mise/tasks/app/swap-detached`
+> **Task**: `mem_1Ci21uKpKz4joboe6mDJky`（初版）、`mem_1Ci2rXQyxyEYBV4rpEZqZx`（nostos 化・launchd detached・脱 Ruby）、`mem_1Ci64b55AYkoVgqnfJrdde`（`.vp.kdl` 標準 9 本と Reborn 承認ゲート）
+> **対象**: `crates/vp-chains/`、`crates/vantage-point/src/commands/chain.rs`、`crates/vantage-point/src/mcp/chain.rs`、`crates/vp-app/src/ui/rrail_chains.rs`、`crates/vp-app/src/ui/status_strip.rs`、`.vp.kdl`、`scripts/chains/*.luau`、`scripts/chains/steps.rb`、`.mise/tasks/app/swap`、`.mise/tasks/app/swap-detached`
 
 ## Abstract
 
@@ -245,6 +245,24 @@ body は `category: command`、`kind: event`、`source: vp-chain`。command な�
 
 path は `validate_relative_path`（空・絶対・`..`・drive prefix を字面で拒否）のあと `resolve_jailed`（canonicalize した実体が repo の中か）。壊れた定義は捨てず `Broken` として CLI / R-Peek に出す。
 `.vp/chains` と `.vp/tasks` は `.vp/` に置いてよい（[design 96](96-repo-tidy.md)）。`vp tidy` はこれらを規約外として退避しない。
+
+### VP 本体の標準 Chains（`.vp.kdl`）
+
+VP 本体の `.vp.kdl` は次の 9 本を順に登録する（`crates/vp-chains/tests/standard_chains.rs` で全定義の評価と `Topology::from_phases` を検査する）:
+
+| id | 定義 | slot | 役割 |
+|---|---|---|---|
+| `check` | `scripts/chains/check.luau` | `cargo-build` | `app:bundle` → `mise run check` |
+| `test` | `scripts/chains/test.luau` | `cargo-build` | `app:bundle` → `mise run test` |
+| `ship:gate` | `scripts/chains/ship-gate.luau` | `cargo-build` | `cargo fmt --check` → `app:bundle` → `check` → `clippy -D warnings` → `test` → `claims` → `flow classify` |
+| `security:preflight` | `scripts/chains/security-preflight.luau` | `cargo-build` | `cargo audit` → workspace crate の版整合・submodule 同期・`vp chain check` |
+| `sync` | `scripts/chains/sync.luau` | `git-sync` | `origin/nightly` の fetch → clean な `nightly` のみ `--ff-only`（clean なら submodule も同期）→ 全 worktree の ahead/behind 一覧 |
+| `tidy` | `scripts/chains/tidy.luau` | `repo-tidy` | `vp tidy` の dry-run で回収対象があれば `reborn_exit = 75` で一時停止し、Resume 承認後に `--apply` |
+| `dev:gc` | `scripts/chains/dev-gc.luau` | `cargo-build` | `VP_GC_DRY=1 mise run dev:gc` で削除対象があれば `reborn_exit = 75` で一時停止し、Resume 承認後に本回収 |
+| `app:swap:detached` | `scripts/chains/app-swap.luau` | `app-swap` | GUI のみ差し替え（`detached = true`、4 段） |
+| `app:swap:full` | `scripts/chains/app-swap-full.luau` | `app-swap` | 各段に `VP_SWAP_RESTART_DAEMON=1` を渡し、予告後に GUI と daemon を差し替え（`detached = true`、4 段） |
+
+`tidy` と `dev:gc` の 1 段目（`max_rounds = 1, reborn_exit = 75`）は、`VP_CHAIN_ROUND == "1"` で回収対象が 0 件ならそのまま 0 で抜けて 2 段目も skip し、1 件以上なら exit `75` で `Reborn`（`↻ Resume 待ち`）に入って slot を手放す。Resume 後の `VP_CHAIN_ROUND >= 2` で `<VP_CHAIN_STATE_DIR>/approved/` にその `run_id` の承認印を置いて 0 で抜け、2 段目が印を消費して本実行する（未承認のまま 2 段目が誤実行されないようにする）。
 
 ## やってはいけない / 踏んだ地雷
 

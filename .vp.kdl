@@ -1,9 +1,19 @@
 name "Vantage Point"
 icon "assets/brand/generated/app-icon.png"
+
 // R-Peek Chains / `vp chain` の明示定義（design 98）。mise tasks は自動で取り込まない
-chain "scripts/chains/app-swap.luau"
+// 1. 検証・出荷ゲート（cargo-build slot）
 chain "scripts/chains/check.luau"
 chain "scripts/chains/test.luau"
+chain "scripts/chains/ship-gate.luau"
+chain "scripts/chains/security-preflight.luau"
+// 2. 同期・衛生・キャッシュ保守（tidy / dev:gc は Reborn の Resume 承認 2 段ゲート）
+chain "scripts/chains/sync.luau"
+chain "scripts/chains/tidy.luau"
+chain "scripts/chains/dev-gc.luau"
+// 3. dogfood 差し替え（app-swap slot、launchd detached）
+chain "scripts/chains/app-swap.luau"
+chain "scripts/chains/app-swap-full.luau"
 
 creo {
     atlas "vantage-point"
