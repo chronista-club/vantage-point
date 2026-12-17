@@ -112,6 +112,9 @@ pub(crate) async fn handle_canvas_command(
                     serde_json::json!({"status": "skipped", "reason": "unsupported content"}),
                 );
             };
+            if let Some(path) = source_path.as_deref() {
+                crate::commands::pane::check_drawio_source_path(path)?;
+            }
             let (board_scope, lane_name, bc_lane) = board_key(scope.as_deref(), lane.as_deref());
             let created_at = chrono::Utc::now().to_rfc3339();
             let id = uuid::Uuid::new_v4().to_string();
@@ -471,6 +474,44 @@ mod tests {
         assert_eq!(
             read2["items"][0]["sourcePath"], "/repos/vp/docs/a.drawio",
             "board_update は元ファイルの path を落とさない"
+        );
+    }
+
+    /// source_path は絶対 path の `.drawio` 系だけ受ける（agent が任意の path を Board 経由で GUI に開かせない）。
+    #[tokio::test]
+    async fn drawio_show_rejects_non_drawio_or_relative_source_path() {
+        use crate::db::VpDb;
+        use crate::repo::state::build_test_app_state_with;
+        use crate::repo::unison_server::dispatch_repo_method;
+        use std::sync::Arc;
+
+        let db = Arc::new(VpDb::connect_mem().await.unwrap());
+        let state = build_test_app_state_with("/repos/vp", Some(db)).await;
+        let ok = serde_json::json!({
+            "type": "show", "pane_id": "main",
+            "content": { "markdown": "keep" }, "append": false
+        });
+        dispatch_repo_method(&state, "show", ok)
+            .await
+            .expect("show markdown");
+        for bad in ["/Applications/Evil.app", "/tmp/x.command", "docs/a.drawio"] {
+            let show = serde_json::json!({
+                "type": "show", "pane_id": "main",
+                "content": { "drawio": { "xml": "<mxfile/>", "source_path": bad } },
+                "append": false
+            });
+            assert!(
+                dispatch_repo_method(&state, "show", show).await.is_err(),
+                "{bad} は拒否する"
+            );
+        }
+        let read = dispatch_repo_method(&state, "read_board", serde_json::json!({}))
+            .await
+            .expect("read_board");
+        assert_eq!(
+            read["items"].as_array().map(Vec::len),
+            Some(1),
+            "拒否した item は残さない"
         );
     }
 

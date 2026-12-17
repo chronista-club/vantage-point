@@ -1097,6 +1097,25 @@ pub fn drawio_stage_html(render: &crate::drawio::DrawioRender, theme: &CreoTheme
     }
 }
 
+/// 描画状態とページ一覧から Board の本文 HTML を選ぶ（calculation）。
+/// 描けた SVG は、ページ一覧が取れなくても優先する（隣の SVG での代用など）。
+#[must_use]
+pub fn drawio_body_html(
+    render: &crate::drawio::DrawioRender,
+    pages: &Result<Vec<crate::drawio::DrawioPage>, String>,
+    theme: &CreoTheme,
+) -> String {
+    match (render, pages) {
+        (crate::drawio::DrawioRender::Unavailable(reason), Ok(pages)) => {
+            drawio_notice_html(pages, reason, theme)
+        }
+        (crate::drawio::DrawioRender::Unavailable(_), Err(reason)) => {
+            drawio_notice_html(&[], reason, theme)
+        }
+        _ => drawio_stage_html(render, theme),
+    }
+}
+
 /// SVG を出せない時の落ち着いた案内カード（理由とページ一覧）。
 #[must_use]
 pub fn drawio_notice_html(
@@ -1782,6 +1801,11 @@ pub(crate) fn render_board_pane(
         .map(String::as_str);
     let selected = resolve_selected_item(&snapshot, override_id).cloned();
     let render_mode = selected.as_ref().map(classify_render_mode);
+    {
+        let alive: std::collections::HashSet<&str> =
+            snapshot.items.iter().map(|it| it.id.as_str()).collect();
+        shell.board_ui.drawio.retain_items(&alive);
+    }
     // draw.io: 選択中なら現在の姿（ページ・書き出しキー）を求め、書き出しと元ファイルの見張りを手配する。
     let drawio_view = match selected.as_ref() {
         Some(item)
@@ -1833,6 +1857,10 @@ pub(crate) fn render_board_pane(
     {
         let open_path = std::path::PathBuf::from(path);
         let reload_id = item.id.clone();
+        let reload_key = drawio_view
+            .as_ref()
+            .map(|v| v.render_key.clone())
+            .unwrap_or_default();
         actions = actions
             .child(
                 CreoButton::new("board-drawio-open", "draw.io")
@@ -1847,7 +1875,7 @@ pub(crate) fn render_board_pane(
                     .variant(CreoButtonVariant::Ghost)
                     .size(CreoButtonSize::S)
                     .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                        shell.reload_drawio_item(&reload_id, cx);
+                        shell.reload_drawio_item(&reload_id, &reload_key, cx);
                     })),
             );
     }
@@ -2236,13 +2264,7 @@ pub(crate) fn render_board_pane(
                                 .get(&view.render_key)
                                 .cloned()
                                 .unwrap_or(crate::drawio::DrawioRender::Pending);
-                            let html = match (&render, view.pages.as_ref()) {
-                                (crate::drawio::DrawioRender::Unavailable(reason), Ok(pages)) => {
-                                    drawio_notice_html(pages, reason, &theme)
-                                }
-                                (_, Err(reason)) => drawio_notice_html(&[], reason, &theme),
-                                _ => drawio_stage_html(&render, &theme),
-                            };
+                            let html = drawio_body_html(&render, &view.pages, &theme);
                             let state_tag = match render {
                                 crate::drawio::DrawioRender::Pending => "pending",
                                 crate::drawio::DrawioRender::Svg(_) => "svg",
@@ -2537,6 +2559,28 @@ impl DrawioBoardState {
         }
     }
 
+    /// 書き出しを始めてよければ Pending を入れて true。書き出し中・済みのキーは false。
+    /// memo が上限に達したら、書き出し中（Pending）以外を捨てる（同じキーの二重書き出しを防ぐ）。
+    pub(crate) fn begin_render(&mut self, key: &str) -> bool {
+        if self.renders.contains_key(key) {
+            return false;
+        }
+        if self.renders.len() >= DRAWIO_RENDER_MEMO_LIMIT {
+            self.renders
+                .retain(|_, r| matches!(r, crate::drawio::DrawioRender::Pending));
+        }
+        self.renders
+            .insert(key.to_string(), crate::drawio::DrawioRender::Pending);
+        true
+    }
+
+    /// board に無くなった item の状態を捨てる（元ファイルの全文を抱え続けない）。
+    pub(crate) fn retain_items(&mut self, alive: &std::collections::HashSet<&str>) {
+        self.live.retain(|id, _| alive.contains(id.as_str()));
+        self.page_by_item
+            .retain(|id, _| alive.contains(id.as_str()));
+    }
+
     pub(crate) fn view(&self, item: &BoardItem) -> DrawioView {
         let content = self
             .live
@@ -2568,17 +2612,9 @@ impl VpShell {
         view: &DrawioView,
         cx: &mut Context<Self>,
     ) {
-        let state = &mut self.board_ui.drawio;
-        if state.renders.contains_key(&view.render_key) {
+        if !self.board_ui.drawio.begin_render(&view.render_key) {
             return;
         }
-        if state.renders.len() >= DRAWIO_RENDER_MEMO_LIMIT {
-            state.renders.clear();
-        }
-        state.renders.insert(
-            view.render_key.clone(),
-            crate::drawio::DrawioRender::Pending,
-        );
         let key = view.render_key.clone();
         let content = view.content.clone();
         let page_index = view.page_index;
@@ -2665,9 +2701,21 @@ impl VpShell {
     }
 
     /// Reload: 元ファイルを次の見張りで必ず読み直す。
-    pub(crate) fn reload_drawio_item(&mut self, item_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn reload_drawio_item(
+        &mut self,
+        item_id: &str,
+        render_key: &str,
+        cx: &mut Context<Self>,
+    ) {
         let state = &mut self.board_ui.drawio;
         state.live.remove(item_id);
+        // 失敗した書き出しも（CLI を後から入れた等）やり直せるよう、今のページの結果を捨てる。
+        if !matches!(
+            state.renders.get(render_key),
+            Some(crate::drawio::DrawioRender::Pending)
+        ) {
+            state.renders.remove(render_key);
+        }
         // 見張りを張り直して即時に読む（古い見張りは世代違いで止まる）。
         state.stop_watch();
         cx.notify();
@@ -3213,6 +3261,71 @@ mod tests {
         let v = DrawioBoardState::default().view(&broken);
         assert!(v.pages.is_err());
         assert_eq!(v.page_index, 0);
+    }
+
+    #[test]
+    fn drawio_body_prefers_svg_even_if_pages_cannot_be_listed() {
+        use crate::drawio::DrawioRender;
+        let theme = CreoTheme::MINT_DARK;
+        let svg = DrawioRender::Svg("<svg/>".into());
+        let html = drawio_body_html(&svg, &Err("XML を読めません".into()), &theme);
+        assert!(
+            html.contains("data:image/svg+xml;base64,"),
+            "描けた SVG を優先する"
+        );
+
+        let na = DrawioRender::Unavailable("CLI なし".into());
+        let pages = crate::drawio::parse_drawio_pages(DRAWIO_XML);
+        let html = drawio_body_html(&na, &pages, &theme);
+        assert!(html.contains("CLI なし") && html.contains("Overview"));
+        let html = drawio_body_html(&na, &Err("XML を読めません".into()), &theme);
+        assert!(html.contains("XML を読めません"));
+        let html = drawio_body_html(&DrawioRender::Pending, &pages, &theme);
+        assert!(html.contains("書き出しています"));
+    }
+
+    #[test]
+    fn render_memo_overflow_keeps_in_flight_exports() {
+        use crate::drawio::DrawioRender;
+        let mut state = DrawioBoardState::default();
+        state.renders.insert("busy".into(), DrawioRender::Pending);
+        for i in 0..DRAWIO_RENDER_MEMO_LIMIT {
+            state
+                .renders
+                .insert(format!("done{i}"), DrawioRender::Svg(String::new()));
+        }
+        assert!(state.begin_render("new"), "新しいキーは書き出しを始める");
+        assert_eq!(
+            state.renders.get("busy"),
+            Some(&DrawioRender::Pending),
+            "書き出し中は消さない（同じキーの二重書き出しを防ぐ）"
+        );
+        assert!(!state.renders.contains_key("done0"));
+        assert!(
+            !state.begin_render("busy"),
+            "書き出し中のキーは二度始めない"
+        );
+        assert!(!state.begin_render("new"));
+    }
+
+    #[test]
+    fn drawio_state_forgets_items_that_left_the_board() {
+        let mut state = DrawioBoardState::default();
+        for id in ["keep", "gone"] {
+            state.page_by_item.insert(id.into(), 1);
+            state.live.insert(
+                id.into(),
+                DrawioLiveSource {
+                    mtime: std::time::SystemTime::UNIX_EPOCH,
+                    content: "x".into(),
+                },
+            );
+        }
+        state.retain_items(&std::collections::HashSet::from(["keep"]));
+        assert!(state.live.contains_key("keep") && !state.live.contains_key("gone"));
+        assert!(
+            state.page_by_item.contains_key("keep") && !state.page_by_item.contains_key("gone")
+        );
     }
 
     #[test]

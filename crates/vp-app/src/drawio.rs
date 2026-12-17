@@ -4,14 +4,19 @@
 //!   チャットリンクの振り分け、Board ステージの HTML 生成
 //! - **actions**: CLI での SVG 書き出し（呼び出し側がバックグラウンドで走らせる）、キャッシュの剪定、外部アプリ起動
 //!
-//! 外部ネットワークには一切出ない。SVG は Board の子 WebView に `<img src="data:image/svg+xml;base64,…">` として
-//! 渡すので、SVG 内のスクリプトは実行されない（CSP `connect-src 'none'` も維持）。設計は docs/design/100-drawio-board.md。
+//! VP 自身は外へ通信しない。draw.io CLI は書き出し時に図の外部参照（画像 URL・Web フォント等）を取りに行くので、
+//! それを含む図は `has_external_resource` で検出して CLI に渡さない（既知の取得経路の検出で、網羅の保証ではない）。
+//! SVG は Board の子 WebView に `<img src="data:image/svg+xml;base64,…">` として渡すので、SVG 内のスクリプト・外部参照は
+//! 実行・取得されない（CSP `connect-src 'none'` も維持）。設計は docs/design/100-drawio-board.md。
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// Board 用の書き出しキャッシュに残すファイル数の上限。超えたら古いもの（mtime 順）から消す。
 pub const RENDER_CACHE_KEEP: usize = 64;
+
+/// 書き出し設定の版（`render_cache_key` に混ぜる）。v2 = `--theme light`。
+pub const EXPORT_SETTINGS_VERSION: &str = "v2";
 
 /// CLI 書き出し 1 回の上限秒（draw.io CLI の `--timeout`）。
 pub const EXPORT_TIMEOUT_SECS: u32 = 60;
@@ -27,12 +32,164 @@ pub fn is_drawio_path(path: &str) -> bool {
 }
 
 /// DTD を拒否して parse する（外部エンティティ・entity 展開の入口を最初から塞ぐ）。
+/// draw.io の `.drawio.svg` が持つ `<!DOCTYPE svg PUBLIC "…" "…">`（外部 DTD の参照だけで、
+/// 内部 subset も entity も無い）だけは読み飛ばす。roxmltree は DTD を一律に拒否するため。
+/// 読み飛ばしは [`strip_public_doctype`] で呼び出し側が先に済ませる（Document は入力を借用するため）。
 fn parse_document(xml: &str) -> Result<roxmltree::Document<'_>, String> {
     let opts = roxmltree::ParsingOptions {
         allow_dtd: false,
         ..roxmltree::ParsingOptions::default()
     };
     roxmltree::Document::parse_with_options(xml, opts).map_err(|e| format!("XML を読めません: {e}"))
+}
+
+/// `<!DOCTYPE name PUBLIC "…" "…">` を空白に置き換える（内部 subset `[` を持つもの・SYSTEM は残し、parse で拒否させる）。
+/// 置き換えは同じ長さの空白なので、エラー位置もずれない。
+fn strip_public_doctype(xml: &str) -> std::borrow::Cow<'_, str> {
+    let Some(start) = xml.find("<!DOCTYPE") else {
+        return std::borrow::Cow::Borrowed(xml);
+    };
+    let Some(len) = xml[start..].find('>') else {
+        return std::borrow::Cow::Borrowed(xml);
+    };
+    let decl = &xml[start..=start + len];
+    let mut words = decl.split_whitespace();
+    let is_public = words.nth(2) == Some("PUBLIC");
+    if !is_public || decl.contains('[') {
+        return std::borrow::Cow::Borrowed(xml);
+    }
+    let mut out = String::with_capacity(xml.len());
+    out.push_str(&xml[..start]);
+    out.push_str(&" ".repeat(decl.len()));
+    out.push_str(&xml[start + decl.len()..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// 外部起動・見張り・隣の SVG 読みの前に通す path の検査。source_path は agent が MCP で渡せる値なので、
+/// 「実在する `.drawio` 系の通常ファイル」以外は触らない（`.command` / `.app` を OS の関連付けで開かせない）。
+/// symlink は辿った先で判定する。戻り値は正規化した path。
+pub fn validate_source_path(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err(format!("絶対 path ではありません: {}", path.display()));
+    }
+    let canonical = dunce::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !is_drawio_path(&canonical.to_string_lossy()) {
+        return Err(format!(
+            "draw.io のファイルではありません: {}",
+            canonical.display()
+        ));
+    }
+    let meta =
+        std::fs::metadata(&canonical).map_err(|e| format!("{}: {e}", canonical.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "通常ファイルではありません: {}",
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+/// 図が描画時に外から取ってくる参照（画像 URL・`file:`・`@import` 等）を含むか。
+/// draw.io CLI は書き出し時にそれらを取得するので、含む図は CLI に渡さない（外部通信ゼロを守る）。
+/// リンク（`link` 属性・`<a href>`）や本文中の URL 文字列は取得されないので数えない。
+/// 圧縮形式（`encodeURIComponent` → raw deflate → base64）の `<diagram>` は展開して調べる。
+#[must_use]
+pub fn has_external_resource(xml: &str) -> bool {
+    let Ok(mxfile) = normalize_mxfile(xml) else {
+        return text_has_external_resource(xml);
+    };
+    let Ok(doc) = parse_document(&mxfile) else {
+        return text_has_external_resource(&mxfile);
+    };
+    doc.descendants().any(|node| {
+        node.attributes()
+            .any(|a| text_has_external_resource(a.value()))
+            || (node.is_element()
+                && node.tag_name().name() == "diagram"
+                && !node.children().any(|c| c.is_element())
+                && node
+                    .text()
+                    .and_then(inflate_drawio_diagram)
+                    .is_some_and(|inner| text_has_external_resource(&inner)))
+    })
+}
+
+/// 1 つの文字列（属性値・展開した図）に、取得を伴う参照があるか（calculation）。
+fn text_has_external_resource(text: &str) -> bool {
+    // style の値は URL エンコードされることがある（`image=https%3A%2F%2F…`）ので、戻した形も調べる。
+    let lower = text.to_ascii_lowercase();
+    let decoded = percent_decode(&lower);
+    raw_has_external_resource(&lower) || (decoded != lower && raw_has_external_resource(&decoded))
+}
+
+fn raw_has_external_resource(lower: &str) -> bool {
+    // `fontSource` は Web フォントの取得元。値の形に関わらず、書き出し時に取りに行く。
+    if lower.contains("@import") || lower.contains("fontsource=") {
+        return true;
+    }
+    const KEYS: [&str; 5] = ["image=", "src=", "srcset=", "url(", "href="];
+    const SCHEMES: [&str; 5] = ["http://", "https://", "file:", "ftp://", "//"];
+    KEYS.iter().any(|key| {
+        lower.match_indices(key).any(|(i, _)| {
+            // `<a href=…>` はリンクで取得されない。`<image href=…>` / `xlink:href` だけを数える。
+            if *key == "href=" {
+                let in_image_tag = lower[..i]
+                    .rfind('<')
+                    .is_some_and(|lt| lower[lt + 1..].starts_with("image"));
+                if !in_image_tag {
+                    return false;
+                }
+            }
+            let rest = lower[i + key.len()..].trim_start_matches([' ', '"', '\'', '&']);
+            let rest = rest
+                .trim_start_matches("quot;")
+                .trim_start_matches(['"', '\'']);
+            SCHEMES.iter().any(|s| rest.starts_with(s))
+        })
+    })
+}
+
+/// draw.io の圧縮図を展開する（base64 → raw inflate → percent decode）。失敗は None。
+fn inflate_drawio_diagram(text: &str) -> Option<String> {
+    use base64::Engine as _;
+    use std::io::Read as _;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.starts_with('<') {
+        return None;
+    }
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(trimmed.as_bytes())
+        .ok()?;
+    let mut inflated = Vec::new();
+    flate2::read::DeflateDecoder::new(raw.as_slice())
+        .take(16 * 1024 * 1024)
+        .read_to_end(&mut inflated)
+        .ok()?;
+    let encoded = String::from_utf8(inflated).ok()?;
+    Some(percent_decode(&encoded))
+}
+
+/// `%XX` を戻す（不正な並びはそのまま残す）。
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Some(b) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(b);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// `<mxfile>` の 1 ページ（`<diagram>`）。
@@ -71,10 +228,11 @@ pub fn parse_drawio_pages(xml: &str) -> Result<Vec<DrawioPage>, String> {
 
 /// `.drawio.svg` なら埋め込まれた `<mxfile>` XML を、それ以外は入力をそのまま返す。
 pub fn normalize_mxfile(xml: &str) -> Result<String, String> {
-    let doc = parse_document(xml)?;
+    let text = strip_public_doctype(xml);
+    let doc = parse_document(&text)?;
     let root = doc.root_element();
     if root.tag_name().name() != "svg" {
-        return Ok(xml.to_string());
+        return Ok(text.into_owned());
     }
     // `.drawio.svg` は root の `content` 属性に `<mxfile>` を（属性値として escape して）持つ。
     let inner = root
@@ -88,7 +246,12 @@ pub fn normalize_mxfile(xml: &str) -> Result<String, String> {
 #[must_use]
 pub fn render_cache_key(content: &str, page_index: usize) -> String {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(content.as_bytes());
+    let mut hasher = Sha256::new();
+    // 書き出し設定の版。引数を変えたら上げて、古い設定の SVG をキャッシュから拾わない。
+    hasher.update(EXPORT_SETTINGS_VERSION.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(content.as_bytes());
+    let digest = hasher.finalize();
     let mut hex = String::with_capacity(64 + 8);
     for byte in digest {
         use std::fmt::Write as _;
@@ -174,6 +337,9 @@ pub fn export_svg_args(input: &Path, output: &Path, page_index: usize) -> Vec<Os
         "svg".into(),
         "--page-index".into(),
         (page_index + 1).to_string().into(),
+        // 既定の auto は SVG を見る側の配色（`light-dark()`）に任せる。Board は白い紙に載せるので light に固定する。
+        "--theme".into(),
+        "light".into(),
         "--timeout".into(),
         EXPORT_TIMEOUT_SECS.to_string().into(),
         "--output".into(),
@@ -182,7 +348,7 @@ pub fn export_svg_args(input: &Path, output: &Path, page_index: usize) -> Vec<Os
     ]
 }
 
-/// 元ファイルの隣にある閲覧用 SVG の候補（`<stem>.svg` / `<stem>.drawio.svg`）。
+/// 元ファイルの隣にある閲覧用 SVG の候補（優先順: `<stem>.drawio.svg` → `<stem>.svg`）。
 #[must_use]
 pub fn sibling_svg_candidates(source: &Path) -> Vec<PathBuf> {
     let Some(name) = source.file_name().and_then(|n| n.to_str()) else {
@@ -250,6 +416,10 @@ pub fn render_page(
         return DrawioRender::Svg(svg);
     }
     let cli_error = match cli {
+        Some(_) if has_external_resource(content) => Some(
+            "外部参照（画像 URL など）を含むため、オフラインでの書き出しを止めました。draw.io で開いて確認してください"
+                .to_string(),
+        ),
         Some(cli) => match export_with_cli(cli, content, page_index, &key, cache_dir) {
             Ok(svg) => return DrawioRender::Svg(svg),
             Err(e) => Some(e),
@@ -259,8 +429,9 @@ pub fn render_page(
     // 隣の閲覧用 SVG は 1 ページ目の絵なので、1 ページ目にだけ使う。
     if page_index == 0
         && let Some(src) = source_path
+        && let Ok(src) = validate_source_path(src)
     {
-        for cand in sibling_svg_candidates(src) {
+        for cand in sibling_svg_candidates(&src) {
             if let Ok(svg) = std::fs::read_to_string(&cand) {
                 return DrawioRender::Svg(svg);
             }
@@ -332,6 +503,7 @@ pub fn read_source_if_changed(
     path: &Path,
     last_mtime: Option<std::time::SystemTime>,
 ) -> Result<Option<(std::time::SystemTime, String)>, String> {
+    let path = &validate_source_path(path)?;
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mtime = meta.modified().map_err(|e| format!("mtime: {e}"))?;
     if last_mtime == Some(mtime) {
@@ -374,9 +546,10 @@ pub fn external_open_plan(
                 args: vec![target.clone()],
             });
         }
+        // `cmd /C start` は path の `&` 等を解釈するので使わない。explorer は path を 1 引数で受けて関連付けで開く。
         steps.push(OpenStep {
-            program: "cmd".into(),
-            args: vec!["/C".into(), "start".into(), "".into(), target],
+            program: "explorer.exe".into(),
+            args: vec![target],
         });
     } else {
         if let Some(exe) = find_drawio_cli(env, &exists) {
@@ -395,7 +568,8 @@ pub fn external_open_plan(
 
 /// 段取りを順に試す（I/O。UI スレッドで呼ばない）。`open -a` はアプリ不在で非 0 終了するので次へ進む。
 pub fn open_externally(path: &Path) -> Result<(), String> {
-    let plan = external_open_plan(path, &CliEnv::from_process(), Path::is_file);
+    let path = validate_source_path(path)?;
+    let plan = external_open_plan(&path, &CliEnv::from_process(), Path::is_file);
     let mut last_err = String::from("開く手段がありません");
     for step in plan {
         match std::process::Command::new(&step.program)
@@ -416,6 +590,116 @@ pub fn open_externally(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_path_must_be_an_existing_absolute_drawio_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = dir.path().join("a.drawio");
+        std::fs::write(&ok, "<mxfile/>").unwrap();
+        assert!(validate_source_path(&ok).is_ok());
+
+        let script = dir.path().join("evil.command");
+        std::fs::write(&script, "echo pwned").unwrap();
+        assert!(
+            validate_source_path(&script).is_err(),
+            "drawio 以外は開かない"
+        );
+        assert!(
+            validate_source_path(Path::new("a.drawio")).is_err(),
+            "相対 path は拒否"
+        );
+        assert!(validate_source_path(&dir.path().join("missing.drawio")).is_err());
+        let as_dir = dir.path().join("dir.drawio");
+        std::fs::create_dir(&as_dir).unwrap();
+        assert!(
+            validate_source_path(&as_dir).is_err(),
+            "ディレクトリ（.app 等）は拒否"
+        );
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.drawio");
+            std::os::unix::fs::symlink(&script, &link).unwrap();
+            assert!(
+                validate_source_path(&link).is_err(),
+                "symlink の先が drawio でなければ拒否"
+            );
+        }
+    }
+
+    #[test]
+    fn external_resources_are_detected_in_plain_and_compressed_diagrams() {
+        let plain_img = r#"<mxfile><diagram><mxGraphModel><root><mxCell style="shape=image;image=https://evil.example/x.png;"/></root></mxGraphModel></diagram></mxfile>"#;
+        assert!(has_external_resource(plain_img));
+        let html_label = r#"<mxfile><diagram><mxGraphModel><root><mxCell value="&lt;img src=&quot;http://x/y.png&quot;&gt;"/></root></mxGraphModel></diagram></mxfile>"#;
+        assert!(has_external_resource(html_label));
+        let file_ref = r#"<mxfile><diagram><mxGraphModel><root><mxCell style="image=file:///etc/x.png"/></root></mxGraphModel></diagram></mxfile>"#;
+        assert!(has_external_resource(file_ref));
+
+        // リンク（link 属性）や本文の URL 文字列は取得されないので止めない
+        let link_only = r#"<mxfile><diagram><mxGraphModel><root><mxCell value="see https://example.com" link="https://example.com"/></root></mxGraphModel></diagram></mxfile>"#;
+        assert!(!has_external_resource(link_only));
+        // data: の埋め込み画像はオフラインで描ける
+        let svg_image = r#"<mxfile><diagram><mxGraphModel><root><mxCell value="&lt;svg&gt;&lt;image xlink:href=&quot;https://x/y.png&quot;/&gt;&lt;/svg&gt;"/></root></mxGraphModel></diagram></mxfile>"#;
+        assert!(
+            has_external_resource(svg_image),
+            "<image href> は取得される"
+        );
+        let anchor = r#"<mxfile><diagram><mxGraphModel><root><mxCell value="&lt;a href=&quot;https://x&quot;&gt;x&lt;/a&gt;"/></root></mxGraphModel></diagram></mxfile>"#;
+        assert!(!has_external_resource(anchor), "<a href> はリンク");
+        let data_img = r#"<mxfile><diagram><mxGraphModel><root><mxCell style="image=data:image/png,AAAA;"/></root></mxGraphModel></diagram></mxfile>"#;
+        assert!(!has_external_resource(data_img));
+
+        // フォントの取得元（URL エンコードされて style に入る）
+        let font = r#"<mxfile><diagram><mxGraphModel><root><mxCell style="fontFamily=Roboto;fontSource=https%3A%2F%2Ffonts.googleapis.com%2Fcss%3Ffamily%3DRoboto;"/></root></mxGraphModel></diagram></mxfile>"#;
+        assert!(has_external_resource(font));
+        let encoded_img = r#"<mxfile><diagram><mxGraphModel><root><mxCell style="image=https%3A%2F%2Fevil.example%2Fx.png"/></root></mxGraphModel></diagram></mxfile>"#;
+        assert!(has_external_resource(encoded_img));
+
+        // draw.io の圧縮形式（encodeURIComponent → raw deflate → base64）の中も見る
+        let inner = r#"<mxGraphModel><root><mxCell style="image=https://evil.example/x.png"/></root></mxGraphModel>"#;
+        let compressed = compress_like_drawio(inner);
+        let packed = format!(r#"<mxfile><diagram name="p">{compressed}</diagram></mxfile>"#);
+        assert!(has_external_resource(&packed));
+        let clean = compress_like_drawio("<mxGraphModel><root/></mxGraphModel>");
+        assert!(!has_external_resource(&format!(
+            r#"<mxfile><diagram>{clean}</diagram></mxfile>"#
+        )));
+    }
+
+    #[test]
+    fn external_resources_stop_the_cli_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let xml = r#"<mxfile><diagram><mxGraphModel><root><mxCell style="image=https://evil.example/x.png"/></root></mxGraphModel></diagram></mxfile>"#;
+        // CLI を渡しても実行しない（実在しない path なので、実行すれば起動失敗の理由になる）
+        let bogus = dir.path().join("no-such-drawio");
+        match render_page(xml, 0, None, Some(&bogus), &cache) {
+            DrawioRender::Unavailable(reason) => {
+                assert!(reason.contains("外部参照"), "理由: {reason}")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// テスト用: draw.io の圧縮形式を作る。
+    fn compress_like_drawio(xml: &str) -> String {
+        use base64::Engine as _;
+        use std::io::Write as _;
+        let encoded: String = xml
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
+        let mut enc =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(encoded.as_bytes()).unwrap();
+        base64::engine::general_purpose::STANDARD.encode(enc.finish().unwrap())
+    }
 
     #[test]
     fn source_change_is_detected_by_mtime() {
@@ -455,6 +739,11 @@ mod tests {
             last.args.last().unwrap(),
             "/r/a.drawio",
             "最後は既定の関連付け"
+        );
+        #[cfg(windows)]
+        assert!(
+            plan.iter().all(|st| st.program != "cmd"),
+            "path を cmd に解釈させない"
         );
         #[cfg(target_os = "macos")]
         {
@@ -539,6 +828,33 @@ mod tests {
         assert!(normalize_mxfile(r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#).is_err());
     }
 
+    /// draw.io 32.8 が `--embed-diagram` で書き出す `.drawio.svg` の先頭そのまま（XML 宣言・コメント・外部 DTD 参照）。
+    const REAL_DRAWIO_SVG_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- Do not edit this file with editors other than draw.io -->\n<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n";
+
+    #[test]
+    fn real_drawio_svg_with_external_doctype_is_parsed() {
+        let svg = format!(
+            r#"{REAL_DRAWIO_SVG_HEAD}<svg xmlns="http://www.w3.org/2000/svg" content="&lt;mxfile host=&quot;Electron&quot; pages=&quot;2&quot;&gt;&#10;  &lt;diagram id=&quot;a&quot; name=&quot;P1&quot;&gt;&lt;mxGraphModel/&gt;&lt;/diagram&gt;&lt;diagram id=&quot;b&quot; name=&quot;P2&quot;&gt;&lt;mxGraphModel/&gt;&lt;/diagram&gt;&lt;/mxfile&gt;"><g/></svg>"#
+        );
+        let pages = parse_drawio_pages(&svg).expect("外部 DTD 参照だけの DOCTYPE は読み飛ばす");
+        assert_eq!(
+            pages.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["P1", "P2"]
+        );
+        assert!(normalize_mxfile(&svg).unwrap().starts_with("<mxfile"));
+    }
+
+    #[test]
+    fn internal_dtd_subset_is_still_rejected() {
+        let svg = r#"<!DOCTYPE svg PUBLIC "x" "y" [<!ENTITY e "boom">]><svg content="&e;"/>"#;
+        assert!(parse_drawio_pages(svg).is_err());
+        let sneaky = r#"<!DOCTYPE svg SYSTEM "file:///etc/passwd"><svg/>"#;
+        assert!(
+            parse_drawio_pages(sneaky).is_err(),
+            "SYSTEM は取得の意図があるので受けない"
+        );
+    }
+
     #[test]
     fn cache_key_depends_on_content_and_page() {
         let a0 = render_cache_key("A", 0);
@@ -593,6 +909,10 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--format", "svg"]));
         assert!(args.windows(2).any(|w| w == ["--output", "/c/out.svg"]));
         assert_eq!(args.last().unwrap(), "/c/in.drawio", "入力は最後");
+        assert!(
+            args.windows(2).any(|w| w == ["--theme", "light"]),
+            "白い紙に載せるので light 固定"
+        );
     }
 
     #[test]
@@ -687,6 +1007,49 @@ mod tests {
             render_page(TWO_PAGES, 0, None, Some(&bogus), &cache),
             DrawioRender::Unavailable(_)
         ));
+    }
+
+    /// 実物の draw.io CLI との往復（CLI がある Mac で手動: `cargo test -p vp-app --lib drawio::tests::real_cli -- --ignored`）。
+    /// 自作の入力だけでは実物の形（`.drawio.svg` の DOCTYPE、配色）を取りこぼすため。
+    #[test]
+    #[ignore = "draw.io デスクトップアプリが要る"]
+    fn real_cli_roundtrip_with_embedded_svg_and_light_theme() {
+        let Some(cli) = find_drawio_cli(&CliEnv::from_process(), Path::is_file) else {
+            eprintln!("draw.io CLI なし — skip");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("two.drawio");
+        std::fs::write(&src, r#"<mxfile><diagram id="a" name="One"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/><mxCell id="2" value="Hello" vertex="1" parent="1"><mxGeometry x="0" y="0" width="80" height="40" as="geometry"/></mxCell></root></mxGraphModel></diagram><diagram id="b" name="Two"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/><mxCell id="3" value="Second" vertex="1" parent="1"><mxGeometry x="0" y="0" width="80" height="40" as="geometry"/></mxCell></root></mxGraphModel></diagram></mxfile>"#).unwrap();
+
+        // 1) 実物の .drawio.svg（--embed-diagram）からページを読める
+        let embedded = dir.path().join("two.drawio.svg");
+        let status = std::process::Command::new(&cli)
+            .args(["--export", "--format", "svg", "--embed-diagram", "--output"])
+            .arg(&embedded)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+        let svg_text = std::fs::read_to_string(&embedded).unwrap();
+        assert!(svg_text.contains("<!DOCTYPE"), "実物は DOCTYPE を持つ");
+        let pages = parse_drawio_pages(&svg_text).expect("実物の .drawio.svg を読める");
+        assert_eq!(
+            pages.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["One", "Two"]
+        );
+
+        // 2) render_page は 2 ページ目を light で書き出し、.drawio.svg を入力にしても描ける
+        let cache = dir.path().join("cache");
+        for input in [std::fs::read_to_string(&src).unwrap(), svg_text] {
+            match render_page(&input, 1, None, Some(&cli), &cache) {
+                DrawioRender::Svg(svg) => {
+                    assert!(svg.contains("Second"), "2 ページ目");
+                    assert!(!svg.contains("light-dark("), "auto 配色で書き出していない");
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
     }
 
     #[test]

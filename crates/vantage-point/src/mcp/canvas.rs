@@ -60,6 +60,10 @@ fn show_content(params: ShowParams) -> Result<crate::protocol::Content, McpError
             None,
         ));
     }
+    if let Some(path) = params.source_path.as_deref() {
+        crate::commands::pane::check_drawio_source_path(path)
+            .map_err(|e| McpError::invalid_params(e, None))?;
+    }
     let xml = if params.content.trim().is_empty() {
         let Some(path) = params.source_path.as_deref() else {
             return Err(McpError::invalid_params(
@@ -74,9 +78,18 @@ fn show_content(params: ShowParams) -> Result<crate::protocol::Content, McpError
                 None,
             ));
         }
-        std::fs::read_to_string(path).map_err(|e| {
+        let body = std::fs::read_to_string(path).map_err(|e| {
             McpError::invalid_params(format!("source_path {path} を読めません: {e}"), None)
-        })?
+        })?;
+        if !crate::commands::pane::looks_like_drawio(&body) {
+            return Err(McpError::invalid_params(
+                format!(
+                    "source_path {path} は draw.io の図ではありません（<mxfile> がありません）"
+                ),
+                None,
+            ));
+        }
+        body
     } else {
         params.content
     };
@@ -401,6 +414,38 @@ mod show_params_tests {
             };
             assert!(show_content(params).is_err(), "{path} は拒否する");
         }
+    }
+
+    #[test]
+    fn drawio_source_path_must_be_a_drawio_file_with_mxfile_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("id_rsa");
+        std::fs::write(&secret, "-----BEGIN PRIVATE KEY-----").unwrap();
+        let fake = dir.path().join("fake.drawio");
+        std::fs::write(&fake, "not a diagram").unwrap();
+        for path in [&secret, &fake] {
+            let params = ShowParams {
+                content: String::new(),
+                content_type: Some("drawio".into()),
+                title: None,
+                scope: None,
+                source_path: Some(path.to_string_lossy().into_owned()),
+            };
+            assert!(
+                show_content(params).is_err(),
+                "{} は読まない",
+                path.display()
+            );
+        }
+        // content 直渡しでも、source_path が drawio でなければ拒否する
+        let params = ShowParams {
+            content: "<mxfile/>".into(),
+            content_type: Some("drawio".into()),
+            title: None,
+            scope: None,
+            source_path: Some("/tmp/x.command".into()),
+        };
+        assert!(show_content(params).is_err());
     }
 
     #[test]

@@ -64,6 +64,27 @@ pub fn is_drawio_path(path: &str) -> bool {
         .any(|ext| base.len() > ext.len() && base.ends_with(ext))
 }
 
+/// drawio item に保存してよい source_path か（絶対 path かつ `.drawio` 系）。daemon の `show` と MCP `show` が使う。
+/// GUI はさらに実在・通常ファイルかを開く直前に確かめる（vp-app `drawio::validate_source_path`）。
+pub fn check_drawio_source_path(path: &str) -> Result<(), String> {
+    if !std::path::Path::new(path).is_absolute() {
+        return Err(format!(
+            "source_path は絶対 path で指定してください: {path}"
+        ));
+    }
+    if !is_drawio_path(path) {
+        return Err(format!(
+            "source_path は .drawio / .drawio.svg / .drawio.xml のファイルに限ります: {path}"
+        ));
+    }
+    Ok(())
+}
+
+/// draw.io の図らしい本文か（`<mxfile` / `<mxGraphModel` を含む）。ファイルを読んで貼る時の取り違え防止。
+pub fn looks_like_drawio(body: &str) -> bool {
+    body.contains("<mxfile") || body.contains("<mxGraphModel")
+}
+
 /// CLI `--format` / MCP `content_type` の語から [`Content`] を作る。未知の語は markdown。
 pub fn content_from_format(format: &str, body: String, source_path: Option<String>) -> Content {
     match format {

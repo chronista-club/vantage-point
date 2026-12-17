@@ -16,7 +16,8 @@ VP 内でのインライン編集はしない。
 - R-Rail `Code` では `.drawio` を XML テキストとして表示・Copy できる（中身はテキスト）
 - Board では各ページを SVG で閲覧し、ページ切替・ズーム・パンができる
 - 外部の draw.io で保存すると Board の表示が追従する
-- 外部ネットワーク通信はしない（Board の CSP `connect-src 'none'` を維持）
+- VP は外へ通信しない（Board の CSP `connect-src 'none'` を維持）。draw.io CLI が書き出し時に取りに行く外部参照を含む図は、
+  CLI に渡さない（§5。既知の取得経路の検出であり、網羅の保証ではない）
 
 ## 1. 開く 3 入口
 
@@ -42,13 +43,14 @@ BoardItem { …, contentType: "drawio", sourcePath?: "/abs/a.drawio" }
 - `BoardItem.source_path` は `#[serde(default, skip_serializing_if = "Option::is_none")]`。旧 item は path 無しで読め、path 無しの item は wire に `sourcePath` を出さない
 - `board_update` は SurrealQL で item object を組み立て直すので、`sourcePath: $it.sourcePath` を明示的に引き継ぐ（落とすと元ファイルとの紐づけが消える。`drawio_show_keeps_source_path_through_update` で固定）
 - `board_update` の `content_type` に `drawio` を許す
+- daemon 再起動時の retained 種まき（`repo/state.rs` の `restore_pane_contents`）も `drawio` を `Content::Drawio`（path 無し）で戻す。XML を markdown として流さない
 
 ### 新旧の組み合わせ
 
 | GUI | daemon | 結果 |
 |---|---|---|
 | 新 | 新 | すべての導線が動く |
-| 新 | 旧（未再起動） | R-Rail `Code` の XML 表示・Copy・`draw.io` 起動は GUI 単独で動く。`Board` ボタン / チャットリンクの `show` は旧 daemon が `Invalid RepoMessage` で明示的に拒み、GUI は warn ログを残すだけ（既存 item・既存の board RPC は壊れない） |
+| 新 | 旧（未再起動） | R-Rail `Code` の XML 表示・Copy・`draw.io` 起動は GUI 単独で動く。`Board` ボタン / チャットリンクの `show` は旧 daemon が `Invalid RepoMessage` で明示的に拒む。GUI は結果を待たずに Board を開き、lane の手動選択を外す（cursor 追従に戻す）ので、Board は開くが新しい item は増えず、失敗は warn ログにだけ残る（画面に error は出ない）。既存 item・既存の board RPC は壊れない |
 | 旧 | 新 | drawio item は未知の `content_type` として Text 表示（XML がそのまま見える）。`sourcePath` は無視される |
 
 daemon 側の型拡張は `protocol/messages.rs`・`repo/board.rs`・`db/board.rs`・`commands/pane.rs`・`mcp/canvas.rs` に閉じる。
@@ -61,7 +63,7 @@ drawio item 選択
   ├─ DrawioBoardState::view(item)        … 元ファイルの最新内容 > item.content、ページ範囲に clamp、render_cache_key
   ├─ ensure_drawio_render (未書き出しなら)  … tokio spawn_blocking で drawio::render_page → 結果を renders に入れて notify
   │     ① キャッシュ <state>/scratch/drawio-board/<sha256>-p<N>.svg があれば使う
-  │     ② draw.io CLI があれば --export --format svg --page-index <N+1> --timeout 60 で書き出す
+  │     ② draw.io CLI があり、図に外部参照が無ければ --export --format svg --page-index <N+1> --theme light --timeout 60 で書き出す
   │     ③ 無ければ（または失敗）1 ページ目に限り元ファイル隣の <stem>.drawio.svg / <stem>.svg
   │     ④ それも無ければ Unavailable(理由) → ページ一覧と案内のカード
   ├─ ensure_drawio_watch (sourcePath があれば) … 1.5 秒ごとに mtime を見て、変われば読み直して live に入れる
@@ -70,16 +72,22 @@ drawio item 選択
 
 - **ページ抽出**は `roxmltree` を `allow_dtd: false` で使う。DTD・外部エンティティは最初から拒否する。
   `<mxfile>` の `<diagram name>` を順に拾い、名前が無ければ `Page-N`。素の `<mxGraphModel>` は 1 ページ。
-  `.drawio.svg` は root の `content` 属性に埋め込まれた `<mxfile>` を取り出す（`normalize_mxfile`）
+  `.drawio.svg` は root の `content` 属性に埋め込まれた `<mxfile>` を取り出す（`normalize_mxfile`）。
+  draw.io が書き出す `.drawio.svg` は `<!DOCTYPE svg PUBLIC "…" "…">` を持つので、**外部 DTD の参照だけの PUBLIC 宣言は
+  同じ長さの空白に置き換えてから parse する**（`strip_public_doctype`）。内部 subset `[` を持つもの・SYSTEM は残して拒否させる
 - **SVG は `<img src="data:image/svg+xml;base64,…">` で載せる**。画像としての SVG はスクリプトを実行しないので、
   リポジトリ内の SVG に `<script>` があっても Board のズーム用インライン JS と同じ文脈で動かない。図版は白い「紙」の上に置く
 - **ズーム・パン**はステージ内の JS（ボタン −/＋/Fit/1:1、Cmd・Ctrl + ホイール、ドラッグ、ホイール、`+` `-` `0` `f` キー）
 - **ページ切替**はメタバーの下の GPUI ボタン列（2 ページ以上の時だけ）
-- **書き出しキャッシュ**のキーは入力内容の SHA-256 + ページ番号。書き出すたびに新しい順 64 個へ剪定し、
+- **配色**: `--theme` の既定 `auto` は SVG に `light-dark()` を埋めて見る側の配色に任せ、Dark Mode では白い紙の上で
+  線・文字が白くなる。Board は白い紙に載せるので `light` に固定する
+- **書き出しキャッシュ**のキーは書き出し設定の版（`EXPORT_SETTINGS_VERSION`、現在 `v2` = light 固定）+ 入力内容の SHA-256 + ページ番号。書き出すたびに新しい順 64 個へ剪定し、
   `<state>/scratch/` 配下なので 7 日より古いものは daemon の scratch GC も回収する。CLI への入力は内容ハッシュ名の一時
   `.drawio` を書いて渡し、書き出し後に消す
-- **追従**: 見張りは選択が他へ移る・Board を閉じる・Reload で止まる（世代カウンタ）。Reload は最新内容を捨てて即時に読み直す
-- 書き出しはバックグラウンド（tokio の blocking pool）で走り、UI スレッドは塞がない。結果の memo は 32 件で一旦捨てる
+- **追従**: 見張りは選択が他へ移る・Board を閉じる・Reload で止まる（世代カウンタ）。Reload は最新内容と今のページの
+  書き出し結果（書き出し中を除く）を捨てて即時に読み直す（失敗した書き出しや、後から draw.io を入れた時もやり直せる）
+- 書き出しはバックグラウンド（tokio の blocking pool）で走り、UI スレッドは塞がない。結果の memo は 32 件に達したら
+  書き出し中（Pending）以外を捨てる（同じキーの二重書き出しを防ぐ）。board から消えた item のページ選択・最新内容も捨てる
 
 ## 4. 外部の draw.io で開く
 
@@ -88,13 +96,30 @@ drawio item 選択
 | OS | 段取り |
 |---|---|
 | macOS | `open -a draw.io <path>` → `open <path>`（既定の関連付け） |
-| Windows | `%ProgramFiles%\draw.io\draw.io.exe` 等の実在するもの → `cmd /C start "" <path>` |
+| Windows | `%ProgramFiles%\draw.io\draw.io.exe` 等の実在するもの → `explorer.exe <path>`（`cmd /C start` は path の `&` 等を解釈するので使わない） |
 | その他 | PATH の `drawio` / `draw.io` → `xdg-open <path>` |
 
 CLI の候補（`drawio_cli_candidates`）は macOS の `/Applications` と `~/Applications` の `draw.io.app`、Windows の
 `%ProgramFiles%` / `%LOCALAPPDATA%\Programs`、PATH の `drawio` / `draw.io`（brew cask の wrapper を含む）。
 
-## 5. やらないこと
+## 5. 安全の境界
+
+`source_path` は agent が MCP `show` で任意に渡せる値なので、受け口と使う直前の 2 段で絞る。
+
+| 段 | 検査 |
+|---|---|
+| daemon `show` / MCP `show`（`commands::pane::check_drawio_source_path`） | 絶対 path かつ `.drawio` / `.drawio.svg` / `.drawio.xml`。外れたら拒否して item を作らない。MCP がファイルを読む時は本文に `<mxfile` / `<mxGraphModel` があることも確かめる |
+| GUI の外部起動・見張り・隣の SVG 読み（`drawio::validate_source_path`） | 正規化（symlink を辿る）した先が `.drawio` 系の実在する通常ファイル。`.command` / `.app` を OS の関連付けで開かせない |
+
+- **外部参照のある図は CLI に渡さない**（`drawio::has_external_resource`）。draw.io CLI は書き出し時に `image=https://…`・
+  HTML ラベルの `<img src>`・`<image href>`・`url(…)`・`@import`・`fontSource`・`file:` を取得するため。値は URL エンコード
+  （`https%3A%2F%2F…`）されることがあるので、戻した形も調べる。圧縮形式の `<diagram>`
+  （`encodeURIComponent` → raw deflate → base64）は展開して調べる。リンク（`link` 属性・`<a href>`）と `data:` 画像は止めない。
+  止めた図は案内カードに理由を出し、1 ページ目は隣の SVG があればそれを見せる
+- SVG は `<img>` として載せるので、SVG 内のスクリプトも外部リソースも実行・取得されない
+- ページ抽出は DTD を拒否する（外部エンティティを解決しない）
+
+## 6. やらないこと
 
 - VP 内でのインライン編集（draw.io の embed モードは外部通信を伴う）
 - daemon での SVG 書き出し（GUI の無い環境に draw.io を要求しない）
@@ -102,5 +127,6 @@ CLI の候補（`drawio_cli_candidates`）は macOS の `/Applications` と `~/A
 
 ## Status log
 
+- 2026-12-17: 安全の境界（§5）を追加 — source_path の 2 段検査、外部参照のある図の CLI 書き出し停止、Windows の外部起動を explorer に。
 - 2026-12-17: 初版。R-Rail `Code` の XML 表示と図版導線、チャットリンクの振り分け、CLI `--file` / MCP `source_path`、
   Board のページ切替・ズーム・パン・外部起動・保存追従を実装（`drawio-support`）
