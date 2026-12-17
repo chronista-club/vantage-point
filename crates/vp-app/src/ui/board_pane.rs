@@ -444,9 +444,10 @@ fn is_markdown_type(ct: &str) -> bool {
 }
 
 /// タイトルに単語として `diff` を含むか（`difficulty` のような部分一致は除く）。
+/// 区切りは ASCII 英数字以外。和文に直接続く `のdiff` / `diffレビュー` も単語として拾う。
 fn title_names_diff(item: &BoardItem) -> bool {
     item.title.as_deref().is_some_and(|t| {
-        t.split(|c: char| !c.is_alphanumeric())
+        t.split(|c: char| !c.is_ascii_alphanumeric())
             .any(|w| w.eq_ignore_ascii_case("diff"))
     })
 }
@@ -539,15 +540,11 @@ pub fn board_thumbnail_sublabel(item: &BoardItem) -> String {
         }
         .to_string();
     }
+    // 型名は 3 段目のピル（content_type_badge）と揃え、ピルが Text に丸める log / diff だけ名乗り直す。
     let type_label = match ct.as_str() {
         "diff" | "patch" => return "Diff".to_string(),
-        "html" => "HTML",
-        "svg" => "SVG",
-        "mermaid" => "Mermaid",
-        "json" => "JSON",
-        "code" => "Code",
         "log" => "Log",
-        _ => "Text",
+        _ => content_type_badge(item),
     };
     if kind == BoardThumbnailKind::Diff {
         format!("{type_label} · Diff")
@@ -556,7 +553,7 @@ pub fn board_thumbnail_sublabel(item: &BoardItem) -> String {
     }
 }
 
-/// サムネカードの配色。Cursor（選択中）は brand 色を使わない無彩色で、一段浮いた面にする。
+/// サムネカードの配色。Cursor（選択中）は brand 色を使わない中立の surface / text token で、一段浮いた面にする。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoardThumbnailCardStyle {
     pub bg: Rgb,
@@ -1228,6 +1225,8 @@ pub(crate) struct BoardUiState {
     pub(crate) scroll: ScrollHandle,
     /// History サムネ帯（横 1 列フィルムストリップ）の横スクロール位置。
     pub(crate) history_scroll: ScrollHandle,
+    /// 最後にサムネ帯を寄せた先（lane + item id）。選択が変わった時だけ scroll_to_item する。
+    pub(crate) history_scrolled_to: Option<String>,
     pub(crate) text_cache: SelectableTextCache,
     pub(crate) webview_host: Rc<RefCell<BoardWebViewHost>>,
 }
@@ -1243,6 +1242,7 @@ impl BoardUiState {
             last_fetched_lane: None,
             scroll: ScrollHandle::new(),
             history_scroll: ScrollHandle::new(),
+            history_scrolled_to: None,
             text_cache: SelectableTextCache::default(),
             webview_host: Rc::new(RefCell::new(BoardWebViewHost::new(rt_handle))),
         }
@@ -1477,7 +1477,7 @@ fn render_thumbnail_figure(kind: BoardThumbnailKind, theme: &CreoTheme) -> gpui:
 }
 
 /// History サムネカード（横長コンパクト 136×46）。左に構造シルエット、右に 2 行テキスト、
-/// 右上にカード hover・選択中・キーボードフォーカス時だけ浮き出る削除ボタン。
+/// 右上にカード hover・選択中・削除ボタン自身のキーボードフォーカス時だけ浮き出る削除ボタン。
 fn render_board_thumbnail_card(
     item: &BoardItem,
     idx: usize,
@@ -1538,7 +1538,7 @@ fn render_board_thumbnail_card(
                 .child(SharedString::from(board_thumbnail_sublabel(item))),
         );
 
-    // 削除ボタン: 非選択の平常時は透明、カード hover・選択中・キーボードフォーカスで浮き出る。
+    // 削除ボタン: 非選択の平常時は透明、カード hover・選択中・削除ボタン自身のフォーカスで浮き出る。
     let del_hover_bg = to_rgba(theme.surface_bg_emphasis);
     let focus_ring = to_rgba(theme.focus_ring_color);
     let delete_btn = div()
@@ -1786,17 +1786,38 @@ pub(crate) fn render_board_pane(
 
     // 2. History Stack Strip (when items exist) — 高さ固定・横 1 列スクロールのフィルムストリップ。
     //    件数が増えても縦に膨らまず、本文領域の縦幅を削らない。
+    //    カードは帯の直下に並べる（ScrollHandle::scroll_to_item は直下の子を item として数える）。
     let history_strip = if !snapshot.items.is_empty() {
         let selected_id = selected.as_ref().map(|it| it.id.as_str());
-        let mut row = div()
+        let selected_idx =
+            selected_id.and_then(|id| snapshot.items.iter().position(|it| it.id == id));
+        // 選択（新着への cursor 追従を含む）が変わった時だけ、そのカードを見える位置へ寄せる。
+        let key = selected_id.map(|id| format!("{lane_addr}\u{1f}{id}"));
+        if key != shell.board_ui.history_scrolled_to {
+            if let Some(idx) = selected_idx {
+                shell.board_ui.history_scroll.scroll_to_item(idx);
+            }
+            shell.board_ui.history_scrolled_to = key;
+        }
+        let mut strip = div()
+            .id("board-history-strip")
+            .w_full()
+            .h(logical_px(THUMB_STRIP_HEIGHT))
+            .flex_shrink_0()
+            .px(logical_px(tokens::SPACING_S))
+            .bg(to_rgba(theme.surface_bg_subtle))
+            .border_b_1()
+            .border_color(to_rgba(theme.surface_border_subtle))
             .flex()
             .flex_row()
             .flex_nowrap()
             .items_center()
-            .gap(logical_px(tokens::SPACING_XS));
+            .gap(logical_px(tokens::SPACING_XS))
+            .overflow_x_scroll()
+            .track_scroll(&shell.board_ui.history_scroll);
         for (idx, item) in snapshot.items.iter().enumerate() {
-            let is_selected = selected_id == Some(item.id.as_str());
-            row = row.child(render_board_thumbnail_card(
+            let is_selected = selected_idx == Some(idx);
+            strip = strip.child(render_board_thumbnail_card(
                 item,
                 idx,
                 is_selected,
@@ -1806,22 +1827,7 @@ pub(crate) fn render_board_pane(
                 cx,
             ));
         }
-        Some(
-            div()
-                .id("board-history-strip")
-                .w_full()
-                .h(logical_px(THUMB_STRIP_HEIGHT))
-                .flex_shrink_0()
-                .px(logical_px(tokens::SPACING_S))
-                .bg(to_rgba(theme.surface_bg_subtle))
-                .border_b_1()
-                .border_color(to_rgba(theme.surface_border_subtle))
-                .flex()
-                .items_center()
-                .overflow_x_scroll()
-                .track_scroll(&shell.board_ui.history_scroll)
-                .child(row),
-        )
+        Some(strip)
     } else {
         None
     };
@@ -2554,6 +2560,21 @@ mod tests {
             classify_board_thumbnail(&titled(sample_item("2", "markdown", "本文"), "Review DIFF")),
             Diff
         );
+        // 和文に直接続く diff も単語として拾う（CJK は区切り扱い）
+        assert_eq!(
+            classify_board_thumbnail(&titled(
+                sample_item("2b", "markdown", "本文"),
+                "PR #1428 のdiff"
+            )),
+            Diff
+        );
+        assert_eq!(
+            classify_board_thumbnail(&titled(
+                sample_item("2c", "markdown", "本文"),
+                "diffレビュー"
+            )),
+            Diff
+        );
         // 部分一致は単語ではないので Diff にしない
         assert_eq!(
             classify_board_thumbnail(&titled(sample_item("3", "markdown", "本文"), "difficulty")),
@@ -2705,6 +2726,9 @@ mod tests {
                 sample_item("14", "text", "@@ -1 +1 @@\n-a\n+b"),
                 "Text · Diff",
             ),
+            (sample_item("15", "patch", "-a\n+b"), "Diff"),
+            (sample_item("16", "md", "# T\n\n本文"), "Markdown"),
+            (sample_item("17", "MarkDown", "# T\n\n本文"), "Markdown"),
         ];
         for (item, want) in cases {
             assert_eq!(
@@ -2712,6 +2736,19 @@ mod tests {
                 want,
                 "{}",
                 item.content_type
+            );
+        }
+    }
+
+    #[test]
+    fn thumbnail_sublabel_agrees_with_metadata_badge_for_non_markdown_types() {
+        // 同じ item でサムネのサブラベルと 3 段目のピルの表記がずれない
+        for ct in ["html", "svg", "mermaid", "json", "code", "text", "plain"] {
+            let item = sample_item("1", ct, "x");
+            assert_eq!(
+                board_thumbnail_sublabel(&item),
+                content_type_badge(&item),
+                "{ct}"
             );
         }
     }
