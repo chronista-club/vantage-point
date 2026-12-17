@@ -1,32 +1,37 @@
 //! Devices パネルの `Lane` Rack — creo-ui の `LaneRack`（`ChannelRack` + `ChannelRackLabels::vp_lane()`）を
-//! VP の `#1..#8` ピン（`midi-pins.json`）と active Lane / Session に双方向で結ぶ。
+//! VP の `#1..#8` ピン（`midi-pins.json`）と Lane / Session に双方向で結ぶ。
 //!
+//! - **基準の Lane**: Rack が描かれるのは Devices 表示中だけで、その間 `active_lane_address` は空になる
+//!   （`devices:select` が消す）。Rack は「Devices に入る直前の Lane」（`DevicesPanelState::last_active_lane`）を
+//!   基準にする（[`lane_rack_focus_lane`]）。
 //! - **投影（data → rack）**: ピン 8 枠を 8 ch の strip に写す（[`build_lane_rack_channels`]）。
 //!   nanoKONTROL2 の LNX 状態を `Linked` / `Standby` / `Virtual` に写し（[`lane_rack_link_state`]）、
 //!   1U 折りたたみを機材の有無から決める（[`lane_rack_folded`]）。
 //! - **操作（rack → VP）**: strip の `S` / `R` と transport を [`LaneRackCommand`] に解決し
 //!   （[`resolve_lane_rack_button`] / [`resolve_lane_rack_transport`]）、`VpShell` の既存の入口
-//!   （`select_pin_by_number` / `assign_active_lane_to_pin` / `select_midi_target_lane` / `select_session`）へ流す。
+//!   （`select_pin_by_number` / `select_midi_target_lane` / `click_session_tab` / `pin_lane_to_first_free_slot` /
+//!   `toggle_editor_mode`）へ流す。割り当ては実機 nanoKONTROL2 の builtin Luau（`S` = ピン選択、
+//!   `TRACK ◀ ▶` = Lane 移動、`CYCLE` = Editor 開閉、`R` = 注意の点灯）に揃える。
 //!
 //! 語彙は VP の `Lane` / `Session` だけを使う（`Track` / `Marker` は出さない）。
-
-use std::collections::HashMap;
 
 use creo_ui_gpui::{
     ChannelButtonRole, ChannelRackLabels, ChannelRackLayout, ChannelStripSpec,
     ChannelTransportAction, CreoRack, LaneRack, PresenceState, RackLinkState, tokens::Rgb,
 };
 use gpui::{AnyElement, Context, IntoElement};
+use std::collections::HashMap;
 
 use super::VpShell;
 use super::devices_panel::{
-    MidiGearEntry, MidiUseView, PIN_SLOT_COUNT, PinSettings, device_presence, gear_presence,
-    pin_number_of, resolve_assignable_lane, restore_pin_settings, short_lane_label,
+    MidiUseView, PIN_SLOT_COUNT, PinLaneTarget, PinSettings, device_presence, gear_presence,
+    pin_number_of, restore_pin_settings, short_lane_label,
 };
-use super::midi_navigation::{find_available_pin_lane, parse_hex_rgb, resolve_step_lane};
+use super::midi_navigation::{
+    find_available_pin_lane, is_pin_available, parse_hex_rgb, resolve_step_lane_from,
+};
 use super::workspace::ui_focus_for_lane;
 use super::workspace_panes::TabClick;
-use crate::daemon_wire::LaneInfo;
 use crate::pane::{DeviceSnapshot, SidebarState};
 
 /// Lane Rack の操作が VP に求めること（calculation の出力）。
@@ -34,17 +39,18 @@ use crate::pane::{DeviceSnapshot, SidebarState};
 pub(crate) enum LaneRackCommand {
     /// `#n`（1-based）のピンの Lane へ移る。
     SelectPin(usize),
-    /// active Lane を `#n`（1-based）のピンに割り当てる。
-    AssignActiveToPin(usize),
-    /// 稼働中 Lane の並び（CURRENTs 順）で前後へ移る。端で止まる。
+    /// 基準の Lane から、稼働中 Lane の並び（CURRENTs 順）で前後へ移る。端で止まる。
     StepLane(i64),
-    /// active Lane の中で Session を前後へ移る。端で止まる。
+    /// 基準の Lane の中で Session を前後へ移る。端で止まる。
     StepSession(i64),
-    /// active Lane を空いている最初のピンに割り当てる。
-    PinActiveToFreeSlot,
+    /// 基準の Lane を空いている最初のピンに割り当てる（既にピンにいれば何もしない）。
+    PinFocusToFreeSlot,
+    /// Inspector（Editor Mode）の開閉。
+    ToggleEditor,
 }
 
-/// 1U 折りたたみの手動指定。指定した時の Link 種別が変わったら効力を失い、自動に戻る。
+/// 1U 折りたたみの手動指定。指定した時の Link 種別の間だけ効き、種別が変わった時点で捨てる
+/// （[`reconcile_lane_rack_fold_override`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LaneRackFoldOverride {
     pub(crate) folded: bool,
@@ -68,8 +74,42 @@ pub(crate) fn lane_rack_link_kind(state: &RackLinkState) -> LaneRackLinkKind {
     }
 }
 
-/// strip のボタンを VP の操作に解決する。`S` = そのピンへ移る、`R` = active Lane をそのピンに割り当てる。
-/// `M` は VP にまだ意味が無いので何もしない。
+/// Rack の基準にする Lane の address。Devices 表示中（`devices_active`）は `active_lane_address` が空なので、
+/// Devices に入る直前の Lane（`last_active`）を使う。
+#[must_use]
+pub(crate) fn lane_rack_focus_lane(
+    state: &SidebarState,
+    last_active: Option<&PinLaneTarget>,
+) -> Option<String> {
+    if !state.devices_active
+        && let Some(addr) = state.active_lane_address.as_deref()
+    {
+        return Some(addr.to_string());
+    }
+    last_active.map(|t| t.address.clone())
+}
+
+/// 基準の Lane をピンに入れられる形（repo の path 付き）にする。開けない Lane なら `None`。
+#[must_use]
+pub(crate) fn lane_rack_focus_target(
+    state: &SidebarState,
+    focus_lane: Option<&str>,
+) -> Option<PinLaneTarget> {
+    let addr = focus_lane?;
+    let (path, _) = state
+        .lanes_by_repo
+        .iter()
+        .find(|(_, lanes)| lanes.iter().any(|l| l.address.key() == addr))?;
+    let target = PinLaneTarget {
+        path: path.clone(),
+        address: addr.to_string(),
+    };
+    is_pin_available(state, &target).then_some(target)
+}
+
+/// strip のボタンを VP の操作に解決する。`S` = そのピンへ移る。`R` は「注意（入力待ち）」の点灯なので、
+/// 押したら同じくその Lane へ移る（割り当ては上書き事故を避けるため `SET` だけに任せる）。
+/// `M` は VP が受けない。
 #[must_use]
 pub(crate) fn resolve_lane_rack_button(
     channel: u8,
@@ -80,14 +120,16 @@ pub(crate) fn resolve_lane_rack_button(
         return None;
     }
     match role {
-        ChannelButtonRole::Solo => Some(LaneRackCommand::SelectPin(slot)),
-        ChannelButtonRole::Record => Some(LaneRackCommand::AssignActiveToPin(slot)),
+        ChannelButtonRole::Solo | ChannelButtonRole::Record => {
+            Some(LaneRackCommand::SelectPin(slot))
+        }
         ChannelButtonRole::Mute => None,
     }
 }
 
 /// transport を VP の操作に解決する。`LANE ◀ ▶` = Lane 移動、`SESSION ◀ ▶` = Session 移動、
-/// `SET` = active Lane を空きピンへ。再生系（`◀◀` `▶▶` `■` `▶` `●` `CYCLE`）は VP に意味が無いので何もしない。
+/// `SET` = 基準の Lane を空きピンへ、`CYC` = Inspector の開閉（実機 nanoKONTROL2 の `CYCLE` と同じ）。
+/// `◀◀` `▶▶` `■` `▶` `●` は VP が受けない。
 #[must_use]
 pub(crate) fn resolve_lane_rack_transport(
     action: ChannelTransportAction,
@@ -99,7 +141,8 @@ pub(crate) fn resolve_lane_rack_transport(
         ChannelTransportAction::StepSecondary(d) if d != 0 => {
             Some(LaneRackCommand::StepSession(i64::from(d.signum())))
         }
-        ChannelTransportAction::SetMarker => Some(LaneRackCommand::PinActiveToFreeSlot),
+        ChannelTransportAction::SetMarker => Some(LaneRackCommand::PinFocusToFreeSlot),
+        ChannelTransportAction::ToggleCycle => Some(LaneRackCommand::ToggleEditor),
         _ => None,
     }
 }
@@ -113,52 +156,43 @@ pub(crate) fn is_nk2_gear(profile_id: &str, gear_id: &str, name: &str) -> bool {
 }
 
 /// nanoKONTROL2 の LNX 状態を Rack の Link 表示に写す。
-/// VP が lease 中 = `Linked`、接続されているが VP が持っていない = `Standby`、未接続 = `Virtual`。
+/// VP（Devices の lease session）が lease 中 = `Linked`、接続されているがその lease ではない = `Standby`、
+/// 未接続 = `Virtual`。誰が持っているかは Devices の Gear カードが示すので、ここでは添えない。
 /// LNX の snapshot（`midi_view`）が無い時は sidebar の device 一覧（`fallback`）で判定する。
 #[must_use]
 pub(crate) fn lane_rack_link_state(
     midi_view: Option<&MidiUseView>,
     fallback: &[DeviceSnapshot],
 ) -> RackLinkState {
-    if let Some(view) = midi_view {
-        let nk2: Vec<&MidiGearEntry> = view
+    let presence: Vec<PresenceState> = match midi_view {
+        Some(view) => view
             .gears
             .iter()
             .filter(|g| is_nk2_gear(&g.profile_id, &g.gear_id, &g.name))
-            .collect();
-        let session = view.session_id.as_deref();
-        if nk2
+            .map(|g| gear_presence(g, view.session_id.as_deref()))
+            .collect(),
+        None => fallback
             .iter()
-            .any(|g| gear_presence(g, session) == PresenceState::Online)
-        {
-            return RackLinkState::linked();
-        }
-        if let Some(present) = nk2.iter().find(|g| g.present) {
-            // 他のアプリが lease 中なら、そのことを faceplate に添える
-            return if present.phase == "active" && present.lease_session_id.is_some() {
-                RackLinkState::standby_with("他で使用中")
-            } else {
-                RackLinkState::Standby { detail: None }
-            };
-        }
-        return RackLinkState::Virtual;
-    }
-    let nk2 = fallback
-        .iter()
-        .filter(|d| is_nk2_gear("", &d.gear_id, &d.name));
-    let mut standby = false;
-    for dev in nk2 {
-        match device_presence(dev) {
-            PresenceState::Online => return RackLinkState::linked(),
-            PresenceState::Grace => standby = true,
-            _ => {}
-        }
-    }
-    if standby {
+            .filter(|d| is_nk2_gear("", &d.gear_id, &d.name))
+            .map(device_presence)
+            .collect(),
+    };
+    if presence.contains(&PresenceState::Online) {
+        RackLinkState::linked()
+    } else if presence.contains(&PresenceState::Grace) {
         RackLinkState::Standby { detail: None }
     } else {
         RackLinkState::Virtual
     }
+}
+
+/// 手動指定を今の Link 種別と突き合わせる。種別が変わっていたら捨てる（機材の抜き差しで自動に戻す）。
+#[must_use]
+pub(crate) fn reconcile_lane_rack_fold_override(
+    user_override: Option<LaneRackFoldOverride>,
+    current: LaneRackLinkKind,
+) -> Option<LaneRackFoldOverride> {
+    user_override.filter(|o| o.link_kind == current)
 }
 
 /// 1U 折りたたみ。手動指定が今の Link 種別と同じ時はそれに従い、それ以外は
@@ -169,34 +203,33 @@ pub(crate) fn lane_rack_folded(
     user_override: Option<LaneRackFoldOverride>,
 ) -> bool {
     let kind = lane_rack_link_kind(link);
-    match user_override {
-        Some(o) if o.link_kind == kind => o.folded,
-        _ => kind == LaneRackLinkKind::Virtual,
+    match reconcile_lane_rack_fold_override(user_override, kind) {
+        Some(o) => o.folded,
+        None => kind == LaneRackLinkKind::Virtual,
     }
 }
 
 /// ピン 8 枠を `LaneRack` の 8 strip に写す。
 ///
 /// - 未割当: 空 strip（`#n`）
-/// - 割当済み: 題名 = Lane の短縮名、accent = ピン色、`selected` / `S` = active Lane、
-///   `M` = Lane が止まっている（offline）、`R` = 入力待ち（awaiting input）
-/// - knob は中立（0.5）。fader は Lane の中でいま見ている Session の位置（`k / N`、Session 情報が無ければ 0）
+/// - 割当済み: 題名 = Lane の短縮名、accent = ピン色、`selected` / `S` = 基準の Lane、
+///   `M` = その Lane を今は開けない（repo 停止・Lane 削除）、`R` = 入力待ち（awaiting input）
+/// - knob / fader は VP が投影しない（中立 0.5 / 0）。実機 nanoKONTROL2 の knob / fader は builtin Luau で
+///   pane share と Editor のノブに使われており、ピンの状態とは別の意味を持つため。
 #[must_use]
 pub(crate) fn build_lane_rack_channels(
     state: &SidebarState,
     pins: &PinSettings,
-    ui_focused: &HashMap<String, u32>,
+    focus_lane: Option<&str>,
 ) -> Vec<ChannelStripSpec> {
-    let active = state.active_lane_address.as_deref();
     (0..PIN_SLOT_COUNT)
         .map(|idx| {
             let channel = (idx + 1) as u8;
             let Some(target) = pins.slots.get(idx).and_then(Option::as_ref) else {
                 return ChannelStripSpec::empty(channel);
             };
-            let lane = find_available_pin_lane(state, target);
-            let fader = lane.map_or(0.0, |l| session_position_norm(l, ui_focused));
-            let selected = active == Some(target.address.as_str());
+            let available = find_available_pin_lane(state, target).is_some();
+            let selected = focus_lane == Some(target.address.as_str());
             let awaiting = state
                 .awaiting_input
                 .get(&target.address)
@@ -206,41 +239,26 @@ pub(crate) fn build_lane_rack_channels(
                 let [r, g, b] = parse_hex_rgb(hex);
                 Rgb::new(r, g, b)
             });
-            ChannelStripSpec::occupied(channel, short_lane_label(&target.address), 0.5, fader)
+            ChannelStripSpec::occupied(channel, short_lane_label(&target.address), 0.5, 0.0)
                 .accent(accent)
                 .selected(selected)
-                .smr(selected, lane.is_none(), awaiting)
+                .smr(selected, !available, awaiting)
         })
         .collect()
 }
 
-/// Lane の中でいま見ている Session の位置（`k / N`）。Session 情報が無ければ 0。
-fn session_position_norm(lane: &LaneInfo, ui_focused: &HashMap<String, u32>) -> f64 {
-    let Some(reg) = lane.sessions.as_ref() else {
-        return 0.0;
-    };
-    let count = reg.sessions.len();
-    if count == 0 {
-        return 0.0;
-    }
-    let focus = ui_focus_for_lane(ui_focused, lane);
-    reg.sessions
-        .iter()
-        .position(|s| s.key == focus)
-        .map_or(0.0, |pos| (pos + 1) as f64 / count as f64)
-}
-
-/// active Lane の中で Session を `delta` だけ動かした先（`(lane key, session key)`）。端では止まる。
+/// 基準の Lane の中で Session を `delta` だけ動かした先（`(lane key, session key)`）。端では止まる。
 #[must_use]
 pub(crate) fn resolve_step_session(
     state: &SidebarState,
     ui_focused: &HashMap<String, u32>,
+    focus_lane: Option<&str>,
     delta: i64,
 ) -> Option<(String, u32)> {
     if delta == 0 {
         return None;
     }
-    let addr = state.active_lane_address.as_deref()?;
+    let addr = focus_lane?;
     let lane = state
         .lanes_by_repo
         .values()
@@ -268,8 +286,8 @@ pub(crate) fn render_lane_rack_section(
 ) -> AnyElement {
     let theme = shell.creo_theme(cx);
     let pins = restore_pin_settings(shell.runtime.midi_pins.borrow().value(), &theme);
-    let channels =
-        build_lane_rack_channels(&shell.ui.sidebar_state, &pins, &shell.ui_focused_session);
+    let focus = shell.lane_rack_focus_lane();
+    let channels = build_lane_rack_channels(&shell.ui.sidebar_state, &pins, focus.as_deref());
     let link = lane_rack_link_state(midi_view, &shell.ui.sidebar_state.devices);
     let folded = lane_rack_folded(&link, shell.devices_panel.lane_rack_fold_override);
     let link_kind = lane_rack_link_kind(&link);
@@ -307,25 +325,60 @@ pub(crate) fn render_lane_rack_section(
 }
 
 impl VpShell {
+    /// Rack の基準にする Lane（[`lane_rack_focus_lane`]）。
+    pub(crate) fn lane_rack_focus_lane(&self) -> Option<String> {
+        lane_rack_focus_lane(
+            &self.ui.sidebar_state,
+            self.devices_panel.last_active_lane.as_ref(),
+        )
+    }
+
+    /// LNX / device の状態が届いた後に呼ぶ。nanoKONTROL2 の Link 種別が変わっていたら折りたたみの手動指定を捨てる。
+    /// Devices を表示していない間の抜き差しも拾うため、描画ではなく event の処理側で行う。
+    pub(crate) fn reconcile_lane_rack_fold(&mut self) {
+        if self.devices_panel.lane_rack_fold_override.is_none() {
+            return;
+        }
+        let view = self
+            .ui
+            .last_midi_use_result
+            .as_ref()
+            .map(super::devices_panel::parse_midi_use_status);
+        let kind = lane_rack_link_kind(&lane_rack_link_state(
+            view.as_ref(),
+            &self.ui.sidebar_state.devices,
+        ));
+        self.devices_panel.lane_rack_fold_override =
+            reconcile_lane_rack_fold_override(self.devices_panel.lane_rack_fold_override, kind);
+    }
+
     /// Lane Rack の操作を VP の既存の入口へ流す（ピン・キーボード・MIDI と同じ経路）。
+    /// ピン選択と Lane 移動は `select_lane` を通るので、Devices から Lanes 表示へ移る（Devices のピン行の
+    /// ジャンプと同じ）。Session 移動・`SET`・Inspector 開閉は Devices に留まる。
     pub(crate) fn apply_lane_rack_command(&mut self, cmd: LaneRackCommand, cx: &mut Context<Self>) {
+        let focus = self.lane_rack_focus_lane();
         match cmd {
             LaneRackCommand::SelectPin(slot) => self.select_pin_by_number(slot, cx),
-            LaneRackCommand::AssignActiveToPin(slot) => self.assign_active_lane_to_pin(slot, cx),
             LaneRackCommand::StepLane(delta) => {
-                if let Some(target) = resolve_step_lane(&self.ui.sidebar_state, delta) {
+                if let Some(target) =
+                    resolve_step_lane_from(&self.ui.sidebar_state, focus.as_deref(), delta)
+                {
                     self.select_midi_target_lane(target, cx);
                 }
             }
             LaneRackCommand::StepSession(delta) => {
-                if let Some((lane, session)) =
-                    resolve_step_session(&self.ui.sidebar_state, &self.ui_focused_session, delta)
-                {
+                if let Some((lane, session)) = resolve_step_session(
+                    &self.ui.sidebar_state,
+                    &self.ui_focused_session,
+                    focus.as_deref(),
+                    delta,
+                ) {
                     self.click_session_tab(lane, session, TabClick::Solo, cx);
                 }
             }
-            LaneRackCommand::PinActiveToFreeSlot => {
-                let Some(target) = resolve_assignable_lane(self) else {
+            LaneRackCommand::PinFocusToFreeSlot => {
+                let Some(target) = lane_rack_focus_target(&self.ui.sidebar_state, focus.as_deref())
+                else {
                     return;
                 };
                 let theme = self.creo_theme(cx);
@@ -335,6 +388,7 @@ impl VpShell {
                     self.pin_lane_to_first_free_slot(target, cx);
                 }
             }
+            LaneRackCommand::ToggleEditor => self.toggle_editor_mode(cx),
         }
     }
 }
@@ -344,7 +398,7 @@ mod tests {
     use super::*;
     use crate::daemon_wire::LaneInfo;
     use crate::pane::RepoPaneState;
-    use crate::ui::devices_panel::PinLaneTarget;
+    use crate::ui::devices_panel::MidiGearEntry;
     use serde_json::json;
 
     fn lane(repo: &str, name: &str, sessions: Option<(u32, &[u32])>) -> LaneInfo {
@@ -361,24 +415,27 @@ mod tests {
         serde_json::from_value(v).expect("LaneInfo")
     }
 
-    fn sidebar() -> SidebarState {
-        let mut state = SidebarState::default();
-        state.processes = vec![
-            RepoPaneState {
-                path: "/r/alpha".into(),
-                name: "alpha".into(),
-                expanded: true,
-                state: Some("running".into()),
-                atlas: None,
-            },
-            RepoPaneState {
-                path: "/r/stopped".into(),
-                name: "stopped".into(),
-                expanded: true,
-                state: Some("stopped".into()),
-                atlas: None,
-            },
-        ];
+    fn repo(path: &str, name: &str, state: &str) -> RepoPaneState {
+        RepoPaneState {
+            path: path.into(),
+            name: name.into(),
+            expanded: true,
+            state: Some(state.into()),
+            atlas: None,
+        }
+    }
+
+    /// Devices 表示中の実際の状態: `devices:select` が `active_lane_address` を消している。
+    fn devices_sidebar() -> SidebarState {
+        let mut state = SidebarState {
+            processes: vec![
+                repo("/r/alpha", "alpha", "running"),
+                repo("/r/stopped", "stopped", "stopped"),
+            ],
+            devices_active: true,
+            active_lane_address: None,
+            ..SidebarState::default()
+        };
         state.lanes_by_repo.insert(
             "/r/alpha".into(),
             vec![
@@ -389,23 +446,26 @@ mod tests {
         state
             .lanes_by_repo
             .insert("/r/stopped".into(), vec![lane("stopped", "lead", None)]);
-        state.active_lane_address = Some("alpha/lane/lead".into());
         state.awaiting_input.insert("alpha/lane/feat".into(), true);
         state
     }
 
-    fn target(path: &str, address: &str) -> Option<PinLaneTarget> {
-        Some(PinLaneTarget {
+    fn target(path: &str, address: &str) -> PinLaneTarget {
+        PinLaneTarget {
             path: path.into(),
             address: address.into(),
-        })
+        }
+    }
+
+    fn last_lead() -> PinLaneTarget {
+        target("/r/alpha", "alpha/lane/lead")
     }
 
     fn pins() -> PinSettings {
         let mut slots = vec![None; PIN_SLOT_COUNT];
-        slots[0] = target("/r/alpha", "alpha/lane/lead");
-        slots[2] = target("/r/alpha", "alpha/lane/feat");
-        slots[7] = target("/r/stopped", "stopped/lane/lead");
+        slots[0] = Some(target("/r/alpha", "alpha/lane/lead"));
+        slots[2] = Some(target("/r/alpha", "alpha/lane/feat"));
+        slots[7] = Some(target("/r/stopped", "stopped/lane/lead"));
         PinSettings {
             slots,
             colors: vec!["#ff0000".into(); PIN_SLOT_COUNT],
@@ -437,23 +497,58 @@ mod tests {
     }
 
     #[test]
-    fn buttons_map_solo_to_select_and_record_to_assign_and_ignore_mute() {
+    fn focus_lane_uses_last_active_lane_while_devices_is_shown() {
+        let state = devices_sidebar();
+        let last = last_lead();
+        // Devices 表示中は active_lane_address が空 → 直前の Lane
+        assert_eq!(
+            lane_rack_focus_lane(&state, Some(&last)).as_deref(),
+            Some("alpha/lane/lead")
+        );
+        assert_eq!(lane_rack_focus_lane(&state, None), None);
+        // Devices でなければ active Lane が優先
+        let mut lanes = devices_sidebar();
+        lanes.devices_active = false;
+        lanes.active_lane_address = Some("alpha/lane/feat".into());
+        assert_eq!(
+            lane_rack_focus_lane(&lanes, Some(&last)).as_deref(),
+            Some("alpha/lane/feat")
+        );
+    }
+
+    #[test]
+    fn focus_target_resolves_repo_path_and_rejects_unavailable_lanes() {
+        let state = devices_sidebar();
+        assert_eq!(
+            lane_rack_focus_target(&state, Some("alpha/lane/feat")),
+            Some(target("/r/alpha", "alpha/lane/feat"))
+        );
+        assert_eq!(
+            lane_rack_focus_target(&state, Some("stopped/lane/lead")),
+            None
+        );
+        assert_eq!(lane_rack_focus_target(&state, Some("ghost/lane/x")), None);
+        assert_eq!(lane_rack_focus_target(&state, None), None);
+    }
+
+    #[test]
+    fn buttons_map_solo_and_record_to_select_and_ignore_mute() {
         assert_eq!(
             resolve_lane_rack_button(3, ChannelButtonRole::Solo),
             Some(LaneRackCommand::SelectPin(3))
         );
+        // R は注意の点灯。押したら上書きせず、その Lane へ移る
         assert_eq!(
             resolve_lane_rack_button(8, ChannelButtonRole::Record),
-            Some(LaneRackCommand::AssignActiveToPin(8))
+            Some(LaneRackCommand::SelectPin(8))
         );
         assert_eq!(resolve_lane_rack_button(1, ChannelButtonRole::Mute), None);
-        // 範囲外の channel は捨てる
         assert_eq!(resolve_lane_rack_button(0, ChannelButtonRole::Solo), None);
         assert_eq!(resolve_lane_rack_button(9, ChannelButtonRole::Record), None);
     }
 
     #[test]
-    fn transport_maps_lane_session_and_set_and_ignores_playback() {
+    fn transport_maps_lane_session_set_and_cycle_and_ignores_playback() {
         assert_eq!(
             resolve_lane_rack_transport(ChannelTransportAction::StepPrimary(-1)),
             Some(LaneRackCommand::StepLane(-1))
@@ -464,10 +559,13 @@ mod tests {
         );
         assert_eq!(
             resolve_lane_rack_transport(ChannelTransportAction::SetMarker),
-            Some(LaneRackCommand::PinActiveToFreeSlot)
+            Some(LaneRackCommand::PinFocusToFreeSlot)
+        );
+        assert_eq!(
+            resolve_lane_rack_transport(ChannelTransportAction::ToggleCycle),
+            Some(LaneRackCommand::ToggleEditor)
         );
         for action in [
-            ChannelTransportAction::ToggleCycle,
             ChannelTransportAction::Rewind,
             ChannelTransportAction::FastForward,
             ChannelTransportAction::Stop,
@@ -491,7 +589,6 @@ mod tests {
 
     #[test]
     fn link_state_projects_lease_presence_and_absence() {
-        // VP が lease 中 → Linked
         let held = view(vec![
             gear("roto-control", true, "active", Some("vp-session")),
             gear("nanokontrol2", true, "active", Some("vp-session")),
@@ -501,17 +598,26 @@ mod tests {
             RackLinkState::linked()
         );
 
-        // 接続済みだが VP 以外が持つ → Standby（detail 付き）
-        let peer = view(vec![gear("nanokontrol2", true, "active", Some("other"))]);
-        assert!(matches!(
-            lane_rack_link_state(Some(&peer), &[]),
-            RackLinkState::Standby { detail: Some(_) }
-        ));
-
-        // 接続済みで誰も持っていない → Standby（detail なし）
-        let idle = view(vec![gear("nanokontrol2", true, "idle", None)]);
+        // 接続済みだが Devices の lease ではない（他 client / Inspector の bridge / 未 lease）→ Standby
+        for g in [
+            gear("nanokontrol2", true, "active", Some("other")),
+            gear("nanokontrol2", true, "idle", None),
+        ] {
+            assert_eq!(
+                lane_rack_link_state(Some(&view(vec![g])), &[]),
+                RackLinkState::Standby { detail: None }
+            );
+        }
+        // session id が分からない時は VP の lease と断定しない
+        let mut unknown = view(vec![gear(
+            "nanokontrol2",
+            true,
+            "active",
+            Some("vp-session"),
+        )]);
+        unknown.session_id = None;
         assert_eq!(
-            lane_rack_link_state(Some(&idle), &[]),
+            lane_rack_link_state(Some(&unknown), &[]),
             RackLinkState::Standby { detail: None }
         );
 
@@ -557,49 +663,52 @@ mod tests {
     }
 
     #[test]
-    fn fold_follows_device_and_override_expires_when_link_kind_changes() {
+    fn fold_follows_device_and_manual_override_is_dropped_on_link_change() {
         let linked = RackLinkState::linked();
-        let standby = RackLinkState::standby_with("x");
         assert!(lane_rack_folded(&RackLinkState::Virtual, None));
         assert!(!lane_rack_folded(&linked, None));
-        assert!(!lane_rack_folded(&standby, None));
-
-        // Virtual の時に開いた → Virtual の間は開いたまま
-        let open_virtual = LaneRackFoldOverride {
-            folded: false,
-            link_kind: LaneRackLinkKind::Virtual,
-        };
         assert!(!lane_rack_folded(
-            &RackLinkState::Virtual,
-            Some(open_virtual)
+            &RackLinkState::Standby { detail: None },
+            None
         ));
-        // 機材が来たら自動（開く）に戻る。Linked の時に畳んだ指定は Linked の間だけ効く
+
+        // Linked の時に手で畳む → Linked の間は畳んだまま
         let fold_linked = LaneRackFoldOverride {
             folded: true,
             link_kind: LaneRackLinkKind::Linked,
         };
         assert!(lane_rack_folded(&linked, Some(fold_linked)));
-        assert!(!lane_rack_folded(&standby, Some(fold_linked)));
-        assert_eq!(lane_rack_link_kind(&standby), LaneRackLinkKind::Standby);
+
+        // 抜く（Virtual）→ reconcile で指定を捨てる → 挿し直す（Linked）と自動（開く）に戻る
+        let mut ov = Some(fold_linked);
+        ov = reconcile_lane_rack_fold_override(ov, LaneRackLinkKind::Virtual);
+        assert_eq!(ov, None);
+        assert!(lane_rack_folded(&RackLinkState::Virtual, ov));
+        ov = reconcile_lane_rack_fold_override(ov, LaneRackLinkKind::Linked);
+        assert!(!lane_rack_folded(&linked, ov));
+
+        // 種別が同じ間は残る
+        assert_eq!(
+            reconcile_lane_rack_fold_override(Some(fold_linked), LaneRackLinkKind::Linked),
+            Some(fold_linked)
+        );
     }
 
     #[test]
-    fn channels_project_pins_active_lane_offline_and_attention() {
-        let state = sidebar();
-        let mut focused = HashMap::new();
-        focused.insert("alpha/lane/lead".to_string(), 3);
-        let ch = build_lane_rack_channels(&state, &pins(), &focused);
+    fn channels_project_pins_focus_lane_offline_and_attention_in_devices_state() {
+        let state = devices_sidebar();
+        let ch = build_lane_rack_channels(&state, &pins(), Some("alpha/lane/lead"));
         assert_eq!(ch.len(), PIN_SLOT_COUNT);
         for (i, c) in ch.iter().enumerate() {
             assert_eq!(usize::from(c.channel), i + 1);
         }
 
-        // #1 = active Lane（selected + S）、Session 3/4 を見ている → fader 0.75
+        // #1 = 基準の Lane（selected + S）。knob / fader は投影しない
         assert!(ch[0].occupied && ch[0].selected && ch[0].solo);
         assert!(!ch[0].mute && !ch[0].record);
         assert_eq!(ch[0].title.as_ref(), short_lane_label("alpha/lane/lead"));
-        assert!((ch[0].fader_norm - 0.75).abs() < 1e-9);
         assert!((ch[0].knob_norm - 0.5).abs() < 1e-9);
+        assert!(ch[0].fader_norm.abs() < 1e-9);
         assert!(
             ch[0]
                 .accent
@@ -610,47 +719,56 @@ mod tests {
         assert!(!ch[1].occupied && !ch[1].selected);
         assert_eq!(ch[1].title.as_ref(), "#2");
 
-        // #3 = 入力待ち（R）、Session 情報なし → fader 0
+        // #3 = 入力待ち（R）
         assert!(ch[2].occupied && !ch[2].selected && ch[2].record && !ch[2].mute);
-        assert!(ch[2].fader_norm.abs() < 1e-9);
 
-        // #8 = 止まっている repo → M（offline）
+        // #8 = 止まっている repo → M
         assert!(ch[7].occupied && ch[7].mute && !ch[7].solo);
+
+        // 基準の Lane が無ければ何も選ばれない
+        let none = build_lane_rack_channels(&state, &pins(), None);
+        assert!(none.iter().all(|c| !c.selected && !c.solo));
     }
 
     #[test]
-    fn channels_fall_back_to_daemon_focus_when_ui_focus_is_unknown() {
-        let state = sidebar();
-        let ch = build_lane_rack_channels(&state, &pins(), &HashMap::new());
-        // daemon の focused = 2 → 2/4
-        assert!((ch[0].fader_norm - 0.5).abs() < 1e-9);
-    }
-
-    #[test]
-    fn step_session_moves_within_active_lane_and_clamps() {
-        let state = sidebar();
+    fn step_session_moves_within_focus_lane_and_clamps() {
+        let state = devices_sidebar();
         let none = HashMap::new();
-        // daemon focus 2 → +1 = 3, -1 = 1
+        let lead = Some("alpha/lane/lead");
+        // daemon focus 2 → +1 = 3, -1 = 1（Devices 表示中でも基準の Lane で動く）
         assert_eq!(
-            resolve_step_session(&state, &none, 1),
+            resolve_step_session(&state, &none, lead, 1),
             Some(("alpha/lane/lead".into(), 3))
         );
         assert_eq!(
-            resolve_step_session(&state, &none, -1),
+            resolve_step_session(&state, &none, lead, -1),
             Some(("alpha/lane/lead".into(), 1))
         );
         // UI focus 4 は末尾 → +1 は止まる
         let mut focused = HashMap::new();
         focused.insert("alpha/lane/lead".to_string(), 4);
-        assert_eq!(resolve_step_session(&state, &focused, 1), None);
-        assert_eq!(resolve_step_session(&state, &none, 0), None);
+        assert_eq!(resolve_step_session(&state, &focused, lead, 1), None);
+        assert_eq!(resolve_step_session(&state, &none, lead, 0), None);
+        // Session 情報の無い Lane / 基準の Lane なし では動かない
+        assert_eq!(
+            resolve_step_session(&state, &none, Some("alpha/lane/feat"), 1),
+            None
+        );
+        assert_eq!(resolve_step_session(&state, &none, None, 1), None);
+    }
 
-        // Session 情報の無い Lane / active Lane なし では動かない
-        let mut feat = sidebar();
-        feat.active_lane_address = Some("alpha/lane/feat".into());
-        assert_eq!(resolve_step_session(&feat, &none, 1), None);
-        let mut idle = sidebar();
-        idle.active_lane_address = None;
-        assert_eq!(resolve_step_session(&idle, &none, 1), None);
+    #[test]
+    fn step_lane_from_focus_moves_relatively_in_devices_state() {
+        let state = devices_sidebar();
+        // 直前の Lane（lead）から +1 = feat。active_lane_address が空でも先頭へ飛ばない
+        assert_eq!(
+            resolve_step_lane_from(&state, Some("alpha/lane/lead"), 1),
+            Some(target("/r/alpha", "alpha/lane/feat"))
+        );
+        // 端（feat の次）は止まる
+        assert_eq!(
+            resolve_step_lane_from(&state, Some("alpha/lane/feat"), 1),
+            None
+        );
     }
 }

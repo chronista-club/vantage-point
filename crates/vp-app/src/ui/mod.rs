@@ -990,6 +990,7 @@ impl VpShell {
         self.sync_rrail_subscriptions();
         self.sync_inspector_active_lane(cx);
         self.ensure_active_board_loaded();
+        self.reconcile_lane_rack_fold();
         self.sync_midi_feedback(cx);
         if saw_gears_event
             && self.active_section == NavSection::Devices

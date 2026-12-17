@@ -15,8 +15,10 @@
 //!
 //! 1 ライナーの LNX Select（`[● LNX] [コントローラ ▾] [接続/解除]`）と `InspectRack`
 //! （ROTO ⇄ LPD8、1U 折りたたみ、LPD8 感圧 Pad）は pane が描く。VP は faceplate の役割名 `INSPECT` と
-//! 縦 Peek 用の `2×4` 配置（[`vp_inspect_rack_layout`]）だけを渡す。Select の「接続/解除」は
-//! 上の hardware toggle handler に届くので、LNX lease の所有と解放は VP 側のまま。
+//! 縦 Peek 用の `2×4` 配置（[`vp_inspect_rack_layout`]）を明示して渡す（上流の既定値も同じだが、VP の語彙と
+//! 配置を上流の既定の変更から切り離すため）。機材ごとの lease（Select で選ぶ・「接続/解除」）は pane が
+//! `GearBridge` へ直接送る。VP の hardware toggle handler に届くのは `[● LNX]` バッジと、bridge が無い時の
+//! ON スイッチだけ。bridge の起動と、終了時の同期解放（`SharedGearShutdownSlot`）は VP 側のまま。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -390,7 +392,7 @@ pub(crate) fn vp_inspector_pane_config(default_review_lane: Option<String>) -> I
 }
 
 /// R-Peek に埋め込む `InspectRack`（ROTO ⇄ LPD8）の VP 側の見せ方（calculation）。
-/// faceplate の役割名は VP 語彙の `INSPECT`。R-Peek は縦の Peek（drawer 幅 320〜560px）なので、
+/// faceplate の役割名は VP 語彙の `INSPECT`（上流の既定値と同じ値を、VP の契約として明示する）。R-Peek は縦の Peek（drawer 幅 320〜560px）なので、
 /// ROTO の 8 capsule は `2×4` に畳む（`1×8` は横長・下段の Peek 向け）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VpInspectRackLayout {
@@ -406,7 +408,7 @@ pub(crate) const fn vp_inspect_rack_layout() -> VpInspectRackLayout {
     }
 }
 
-/// `InspectRack` の faceplate に出す役割名（VP では `Tune` ではなく `Inspect`）。
+/// `InspectRack` の faceplate に出す役割名（VP の語彙は `Inspect`。上流の別名 `TuneRack` の語は出さない）。
 pub(crate) const VP_INSPECT_RACK_ROLE: &str = "INSPECT";
 
 /// Embedded R-Peek Inspector GPUI view (thin host around [`InspectorPane`]).
@@ -677,7 +679,7 @@ impl RrailInspectorView {
                 Some(VP_APP_DECK_LUAU.to_string()),
                 cx,
             );
-            // 1 ライナー LNX Select と InspectRack は pane が描く。VP は語彙と縦 Peek の配置だけ渡す。
+            // 1 ライナー LNX Select と InspectRack は pane が描く。VP は語彙と縦 Peek の配置を明示する。
             let rack = vp_inspect_rack_layout();
             pane.set_inspect_rack_role_label(rack.role_label, cx);
             pane.set_inspect_rack_columns(rack.columns, cx);

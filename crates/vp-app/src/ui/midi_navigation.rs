@@ -403,6 +403,17 @@ pub fn resolve_select_pin(
 /// Step relative to the active lane in CURRENTs order without wrapping past the ends.
 #[must_use]
 pub fn resolve_step_lane(state: &SidebarState, delta: i64) -> Option<PinLaneTarget> {
+    resolve_step_lane_from(state, state.active_lane_address.as_deref(), delta)
+}
+
+/// [`resolve_step_lane`] の起点 Lane を明示する版。Devices 表示中は `active_lane_address` が空になるので、
+/// Lane Rack は「Devices に入る直前の Lane」を起点に渡す。
+#[must_use]
+pub fn resolve_step_lane_from(
+    state: &SidebarState,
+    from: Option<&str>,
+    delta: i64,
+) -> Option<PinLaneTarget> {
     if delta == 0 {
         return None;
     }
@@ -410,10 +421,7 @@ pub fn resolve_step_lane(state: &SidebarState, delta: i64) -> Option<PinLaneTarg
     if lanes.is_empty() {
         return None;
     }
-    let active_idx = state
-        .active_lane_address
-        .as_deref()
-        .and_then(|addr| lanes.iter().position(|l| l.address == addr));
+    let active_idx = from.and_then(|addr| lanes.iter().position(|l| l.address == addr));
     let dest_idx = match active_idx {
         None => {
             if delta > 0 {

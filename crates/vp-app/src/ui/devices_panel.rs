@@ -2,7 +2,7 @@
 //! - Connected MIDI / LNX Gear cards with presence dot, owner/revision/phase, `.glb`/`.json` manifest
 //!   verification, Lease ON/OFF `CreoSwitch` + explicit Takeover confirmation, and Luau script status
 //! - `Lane` Rack (`CreoRack` + `LaneRack`, nanoKONTROL2 = Lane & Session) projecting the #1..#8 pins
-//!   and dispatching `S` / `R` / `LANE ◀ ▶` / `SESSION ◀ ▶` / `SET` back into VP (`ui/lane_rack.rs`)
+//!   and dispatching `S` / `R` / `LANE ◀ ▶` / `SESSION ◀ ▶` / `SET` / `CYC` back into VP (`ui/lane_rack.rs`)
 //! - MIDI Lane Pins (#1..#8) backed by `midi-pins.json` (`midi:navigation` IPC) with assign/jump/unpin
 //! - Live connected MIDI ports and hardware control / Luau script feedback indicator
 
@@ -96,7 +96,7 @@ pub(crate) struct DevicesPanelState {
     pub(crate) last_notice: Option<String>,
     pub(crate) last_active_lane: Option<PinLaneTarget>,
     pub(crate) gear_assets: BTreeMap<String, GearAssetPresence>,
-    /// Lane Rack の 1U 折りたたみの手動指定（Link 種別が変わると自動に戻る）。
+    /// Lane Rack の 1U 折りたたみの手動指定（nanoKONTROL2 の Link 種別が変わった時点で捨て、自動に戻る）。
     pub(crate) lane_rack_fold_override: Option<super::lane_rack::LaneRackFoldOverride>,
 }
 
