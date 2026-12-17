@@ -12,12 +12,21 @@
 //! - **外部ターゲット**: 稼働中 lane の Local URLs を `ExternalTargetCandidate` として `[● Target ▾]` に
 //!   注入する。選ぶとブラウザで開き、次に `/link` へ繋がった surface の Review 先をその lane に結ぶ。
 //! - **Review 先の既定 lane**: `VpShell` の active lane を wire address にして pane に渡す。
+//!
+//! 1 ライナーの LNX Select（`[● LNX] [コントローラ ▾] [接続/解除]`）と `InspectRack`
+//! （ROTO ⇄ LPD8、1U 折りたたみ、LPD8 感圧 Pad）は pane が描く。VP は faceplate の役割名 `INSPECT` と
+//! 縦 Peek 用の `2×4` 配置（[`vp_inspect_rack_layout`]）を明示して渡す（上流の既定値も同じだが、VP の語彙と
+//! 配置を上流の既定の変更から切り離すため）。機材ごとの lease（Select で選ぶ・「接続/解除」）は pane が
+//! `GearBridge` へ直接送る。VP の hardware toggle handler に届くのは `[● LNX]` バッジと、bridge が無い時の
+//! ON スイッチだけ。bridge の起動と、終了時の同期解放（`SharedGearShutdownSlot`）は VP 側のまま。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use creo_ui_gpui::{CreoAppThemeExt, EditorMode as VpEditorMode, logical_px, to_rgba};
+use creo_ui_gpui::{
+    CreoAppThemeExt, EditorMode as VpEditorMode, InspectRackColumns, logical_px, to_rgba,
+};
 use creo_ui_inspector::{
     ExternalTargetCandidate, ExternalTargetKind, InspectorPane, InspectorPaneConfig,
     gear_bridge::{GearShutdownHandle, spawn_gear_bridge_with_cleanup},
@@ -382,6 +391,26 @@ pub(crate) fn vp_inspector_pane_config(default_review_lane: Option<String>) -> I
     }
 }
 
+/// R-Peek に埋め込む `InspectRack`（ROTO ⇄ LPD8）の VP 側の見せ方（calculation）。
+/// faceplate の役割名は VP 語彙の `INSPECT`（上流の既定値と同じ値を、VP の契約として明示する）。R-Peek は縦の Peek（drawer 幅 320〜560px）なので、
+/// ROTO の 8 capsule は `2×4` に畳む（`1×8` は横長・下段の Peek 向け）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VpInspectRackLayout {
+    pub(crate) role_label: &'static str,
+    pub(crate) columns: InspectRackColumns,
+}
+
+#[must_use]
+pub(crate) const fn vp_inspect_rack_layout() -> VpInspectRackLayout {
+    VpInspectRackLayout {
+        role_label: VP_INSPECT_RACK_ROLE,
+        columns: InspectRackColumns::Grid2x4,
+    }
+}
+
+/// `InspectRack` の faceplate に出す役割名（VP の語彙は `Inspect`。上流の別名 `TuneRack` の語は出さない）。
+pub(crate) const VP_INSPECT_RACK_ROLE: &str = "INSPECT";
+
 /// Embedded R-Peek Inspector GPUI view (thin host around [`InspectorPane`]).
 pub struct RrailInspectorView {
     lifecycle: InspectorLifecycleState,
@@ -650,6 +679,10 @@ impl RrailInspectorView {
                 Some(VP_APP_DECK_LUAU.to_string()),
                 cx,
             );
+            // 1 ライナー LNX Select と InspectRack は pane が描く。VP は語彙と縦 Peek の配置を明示する。
+            let rack = vp_inspect_rack_layout();
+            pane.set_inspect_rack_role_label(rack.role_label, cx);
+            pane.set_inspect_rack_columns(rack.columns, cx);
             pane.set_external_targets(targets, cx);
             pane.set_external_target_handler(move |candidate, _window, cx| {
                 // Review 先 lane の結び付けは pane が済ませている。VP は検証済みローカル URL をブラウザで開く。
@@ -930,6 +963,14 @@ mod tests {
         assert!(!is_openable_local_url("file:///tmp/x"));
         assert!(!is_openable_local_url("javascript:alert(1)"));
         assert!(!is_openable_local_url(""));
+    }
+
+    #[test]
+    fn inspect_rack_uses_vp_vocabulary_and_vertical_peek_grid() {
+        let layout = vp_inspect_rack_layout();
+        assert_eq!(layout.role_label, "INSPECT");
+        assert_eq!(layout.columns, InspectRackColumns::Grid2x4);
+        assert!(!layout.role_label.to_ascii_lowercase().contains("tune"));
     }
 
     #[test]

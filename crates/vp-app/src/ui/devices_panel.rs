@@ -1,6 +1,8 @@
 //! Devices sidebar panel (GPUI Wave 3 full implementation):
 //! - Connected MIDI / LNX Gear cards with presence dot, owner/revision/phase, `.glb`/`.json` manifest
 //!   verification, Lease ON/OFF `CreoSwitch` + explicit Takeover confirmation, and Luau script status
+//! - `Lane` Rack (`CreoRack` + `LaneRack`, nanoKONTROL2 = Lane & Session) projecting the #1..#8 pins
+//!   and dispatching `S` / `R` / `LANE ◀ ▶` / `SESSION ◀ ▶` / `SET` / `CYC` back into VP (`ui/lane_rack.rs`)
 //! - MIDI Lane Pins (#1..#8) backed by `midi-pins.json` (`midi:navigation` IPC) with assign/jump/unpin
 //! - Live connected MIDI ports and hardware control / Luau script feedback indicator
 
@@ -94,6 +96,8 @@ pub(crate) struct DevicesPanelState {
     pub(crate) last_notice: Option<String>,
     pub(crate) last_active_lane: Option<PinLaneTarget>,
     pub(crate) gear_assets: BTreeMap<String, GearAssetPresence>,
+    /// Lane Rack の 1U 折りたたみの手動指定（nanoKONTROL2 の Link 種別が変わった時点で捨て、自動に戻る）。
+    pub(crate) lane_rack_fold_override: Option<super::lane_rack::LaneRackFoldOverride>,
 }
 
 impl Default for DevicesPanelState {
@@ -105,6 +109,7 @@ impl Default for DevicesPanelState {
             last_notice: None,
             last_active_lane: None,
             gear_assets: BTreeMap::new(),
+            lane_rack_fold_override: None,
         }
     }
 }
@@ -847,10 +852,17 @@ pub(crate) fn render_devices_panel(shell: &VpShell, cx: &mut Context<VpShell>) -
         );
     }
 
-    // 4. MIDI Lane Pins (#1..#8)
+    // 4. Lane Rack（nanoKONTROL2 = Lane & Session、#1..#8 ピンと双方向）
+    sections.push(super::lane_rack::render_lane_rack_section(
+        shell,
+        midi_view.as_ref(),
+        cx,
+    ));
+
+    // 5. MIDI Lane Pins (#1..#8)
     sections.push(render_midi_pins_section(shell, cx));
 
-    // 5. Luau Scripts & Live Hardware Status
+    // 6. Luau Scripts & Live Hardware Status
     sections.push(render_hardware_and_scripts_section(
         shell,
         midi_view.as_ref(),
