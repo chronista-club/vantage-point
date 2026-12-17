@@ -540,7 +540,7 @@ pub fn board_thumbnail_sublabel(item: &BoardItem) -> String {
         }
         .to_string();
     }
-    // 型名は 3 段目のピル（content_type_badge）と揃え、ピルが Text に丸める log / diff だけ名乗り直す。
+    // 型名は 3 段目のピル（content_type_badge）と揃え、ピルが Text に丸める diff / patch / log だけ名乗り直す。
     let type_label = match ct.as_str() {
         "diff" | "patch" => return "Diff".to_string(),
         "log" => "Log",
