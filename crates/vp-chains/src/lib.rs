@@ -28,7 +28,10 @@ pub mod topology;
 pub mod worker;
 
 pub use discover::{ChainLoadEntry, ChainOrigin, discover_chains, find_chain};
-pub use run::{ChainRun, ChainRunState, ChainStore, RunCursor, RunPhase};
+pub use run::{
+    CHAIN_HISTORY_TTL_MS, ChainRun, ChainRunState, ChainStore, MAX_HISTORY_PER_CHAIN, RunCursor,
+    RunPhase, TraceOutcome, TraceStep,
+};
 pub use spec::{ChainPhaseSpec, ChainSpec, compile_chain_spec};
 pub use worker::{
     SystemLauncher, WorkerLauncher, cancel_run, clear_run, enqueue_and_spawn, resume_run,

@@ -25,8 +25,8 @@ use crate::detached::{self, LaunchEnv};
 use crate::liveness::{Liveness, SystemLiveness};
 use crate::run::{
     CEILING_ENV, CEILING_REACHED_NOTE, CHAIN_BIN_ENV, ChainRun, ChainRunState, ChainStore,
-    PHASE_INDEX_ENV, ROUND_ENV, RUN_ID_ENV, RunCursor, STATE_DIR_ENV, StoreError, new_run,
-    new_run_id, now_ms,
+    PHASE_INDEX_ENV, ROUND_ENV, RUN_ID_ENV, RunCursor, STATE_DIR_ENV, StoreError, TraceOutcome,
+    new_run, new_run_id, now_ms,
 };
 use crate::spec::{ChainSpec, MAX_ROUNDS};
 use crate::topology::{Checkpoint, Transition};
@@ -505,10 +505,12 @@ fn settle(
     store: &ChainStore,
     run_id: &str,
     at: RunCursor,
+    outcome: TraceOutcome,
     state: ChainRunState,
 ) -> Result<ChainRun, WorkerError> {
     Ok(store.transition(run_id, |r| {
         if r.state == at.running() {
+            r.record_phase_outcome(at.phase_index, at.round, outcome);
             r.finish(state.clone(), now_ms());
             true
         } else {
@@ -541,6 +543,8 @@ pub fn run_worker_with(
     own_label: Option<&str>,
 ) -> Result<ChainRun, WorkerError> {
     let result = drive(store, run_id, probe, launcher, MAX_TOTAL_STEPS);
+    // 7 日超え・1 Chain あたり 4 件超えの古い終了済み run を軽く掃除する（Active / Reborn は触らない）
+    let _ = store.prune_default_history(now_ms());
     // 片付けるのはこの run の job の label だけ（環境に紛れ込んだ他の run の label では動かない）
     if let Some(label) = own_label.filter(|l| detached::label_belongs_to(l, run_id))
         && detached::release(store, label)
@@ -607,9 +611,11 @@ fn drive(
         .resume_at
         .filter(|c| c.phase_index < total)
         .map_or_else(|| topo.enter_cursor(0), RunCursor::to_cursor);
+    let mut prev_outcome: Option<(RunCursor, TraceOutcome)> = None;
 
     for _ in 0..max_steps {
         let at = RunCursor::from_cursor(cursor);
+        let completed_prev = prev_outcome.take();
         let run = store.update(run_id, |r| {
             if !r.state.is_active() {
                 return false;
@@ -617,6 +623,10 @@ fn drive(
             let now = now_ms();
             r.started_at_ms.get_or_insert(now);
             r.phase_started_at_ms = Some(now);
+            if let Some((prev, out)) = completed_prev {
+                r.record_phase_outcome(prev.phase_index, prev.round, out);
+            }
+            r.record_phase_enter(at.phase_index, at.round);
             r.state = at.running();
             r.resume_at = None;
             true
@@ -636,18 +646,21 @@ fn drive(
             return Ok(store.load(run_id)?);
         };
         let secs = started.elapsed().as_secs_f64();
-        match &voyage {
+        let trace_outcome = match &voyage {
             Voyage::RoundTrip(Outcome::Done(_)) => {
-                log_line(&mut log, &format!("✓ {tag} ({secs:.1}s)"))
+                log_line(&mut log, &format!("✓ {tag} ({secs:.1}s)"));
+                TraceOutcome::Done
             }
             Voyage::RoundTrip(Outcome::Reborn(r)) => {
                 log_line(&mut log, &format!("↻ {tag} — {} ({secs:.1}s)", r.message));
+                TraceOutcome::Reborn
             }
             Voyage::RoundTrip(Outcome::Failed(r)) => {
-                log_line(&mut log, &format!("✗ {tag} — {}", r.message))
+                log_line(&mut log, &format!("✗ {tag} — {}", r.message));
+                TraceOutcome::Failed
             }
-            Voyage::OneWay(_) => {}
-        }
+            Voyage::OneWay(_) => TraceOutcome::Done,
+        };
         match topo.step(cursor, voyage) {
             Ok(Transition::Next {
                 cursor: next,
@@ -657,10 +670,17 @@ fn drive(
                     let to = &run.phases[next.node].label;
                     log_line(&mut log, &format!("⤷ recover → {to}"));
                 }
+                prev_outcome = Some((at, trace_outcome));
                 cursor = next;
             }
             Ok(Transition::Halted(Voyage::RoundTrip(Outcome::Done(_)) | Voyage::OneWay(_))) => {
-                let done = settle(store, run_id, at, ChainRunState::Succeeded)?;
+                let done = settle(
+                    store,
+                    run_id,
+                    at,
+                    TraceOutcome::Done,
+                    ChainRunState::Succeeded,
+                )?;
                 if done.state == ChainRunState::Succeeded {
                     fire_links(store, &done, launcher, &mut log);
                 }
@@ -680,6 +700,7 @@ fn drive(
                     store,
                     run_id,
                     at,
+                    TraceOutcome::Reborn,
                     ChainRunState::Reborn {
                         phase_index: c.phase_index,
                         round: c.round,
@@ -693,6 +714,7 @@ fn drive(
                     store,
                     run_id,
                     at,
+                    TraceOutcome::Failed,
                     ChainRunState::Failed {
                         phase_index: Some(at.phase_index),
                         round: Some(at.round),
@@ -706,6 +728,7 @@ fn drive(
                     store,
                     run_id,
                     at,
+                    TraceOutcome::Failed,
                     ChainRunState::Failed {
                         phase_index: Some(at.phase_index),
                         round: Some(at.round),
@@ -723,6 +746,9 @@ fn drive(
         let Some(last) = r.state.cursor().filter(|_| r.state.is_active()) else {
             return false;
         };
+        if let Some((prev, out)) = prev_outcome {
+            r.record_phase_outcome(prev.phase_index, prev.round, out);
+        }
         r.finish(
             ChainRunState::Failed {
                 phase_index: Some(last.phase_index),
@@ -820,6 +846,7 @@ pub fn apply_resume(
     let at = RunCursor::from_cursor(next);
     run.finished_at_ms = None;
     if run.lease_until_ms.is_some() {
+        run.record_phase_enter(at.phase_index, at.round);
         run.state = at.running();
         run.phase_started_at_ms = Some(now);
         run.lease_until_ms = Some(now + lease_ms);
@@ -1147,6 +1174,27 @@ mod tests {
         assert_eq!(trail, "build\nfix\nbuild\n");
         let log = std::fs::read_to_string(store.default_log_path(&run.run_id).unwrap()).unwrap();
         assert!(log.contains("⤷ recover → Phase 1"), "{log}");
+        assert_eq!(
+            done.trace,
+            vec![
+                crate::run::TraceStep {
+                    phase_index: 0,
+                    round: 1,
+                    outcome: crate::run::TraceOutcome::Failed,
+                },
+                crate::run::TraceStep {
+                    phase_index: 1,
+                    round: 1,
+                    outcome: crate::run::TraceOutcome::Done,
+                },
+                crate::run::TraceStep {
+                    phase_index: 0,
+                    round: 1,
+                    outcome: crate::run::TraceOutcome::Done,
+                },
+            ],
+            "スキップされた p2 は trace に載らず、帰還 1 -> 0 が記録される"
+        );
 
         // リカバリの輪も失敗したら（on_failed なし）run 全体の失敗
         let mut s = spec("fails", "s", &["exit 2", "exit 4"]);

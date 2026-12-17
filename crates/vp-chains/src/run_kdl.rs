@@ -35,7 +35,10 @@ use std::path::PathBuf;
 
 use club_kdl::{Document, Entry, Node, Value};
 
-use crate::run::{ChainRun, ChainRunState, RUN_FORMAT_VERSION, RunCursor, RunPhase};
+use crate::run::{
+    ChainRun, ChainRunState, MAX_TRACE_STEPS, RUN_FORMAT_VERSION, RunCursor, RunPhase,
+    TraceOutcome, TraceStep,
+};
 
 // 型注釈の名前（読み手が `cat` で見て分かるドメインの型）
 const TY_RUN_ID: &str = "run-id";
@@ -53,6 +56,11 @@ const ST_REBORN: &str = "reborn";
 const ST_SUCCEEDED: &str = "succeeded";
 const ST_FAILED: &str = "failed";
 const ST_CANCELLED: &str = "cancelled";
+
+const TR_ENTERED: &str = "entered";
+const TR_DONE: &str = "done";
+const TR_REBORN: &str = "reborn";
+const TR_FAILED: &str = "failed";
 
 // ── encode ───────────────────────────────────────────────────────────────────────────────────
 
@@ -199,6 +207,32 @@ fn encode_phase(p: &RunPhase) -> Node<'static> {
     n
 }
 
+fn encode_trace(steps: &[TraceStep]) -> Node<'static> {
+    let mut n = Node::new("trace");
+    for step in steps {
+        let mut s_node = Node::new("step");
+        let ty = match step.outcome {
+            TraceOutcome::Entered => TR_ENTERED,
+            TraceOutcome::Done => TR_DONE,
+            TraceOutcome::Reborn => TR_REBORN,
+            TraceOutcome::Failed => TR_FAILED,
+        };
+        s_node.set_ty(Some(Cow::Borrowed(ty)));
+        s_node.entries_mut().push(typed(
+            Some("phase"),
+            TY_PHASE_INDEX,
+            int(step.phase_index as u64),
+        ));
+        if step.round != 1 {
+            s_node
+                .entries_mut()
+                .push(typed(Some("round"), TY_ROUND, int(step.round)));
+        }
+        n.children_mut().push(s_node);
+    }
+    n
+}
+
 /// run を KDL の文字列にする。path が UTF-8 でない時だけ失敗する（JSON の時と同じ制約）。
 pub fn encode_run(run: &ChainRun) -> Result<String, String> {
     let mut root = leaf(
@@ -272,6 +306,9 @@ pub fn encode_run(run: &ChainRun) -> Result<String, String> {
             .iter()
             .map(|l| leaf("link", vec![Entry::arg(s(l))])),
     );
+    if !run.trace.is_empty() {
+        c.push(encode_trace(&run.trace));
+    }
     c.extend(run.phases.iter().map(encode_phase));
     Ok(Document::from_nodes(vec![root]).to_string())
 }
@@ -458,6 +495,41 @@ fn single<'n, 'a>(run: &'n Node<'a>, name: &str) -> R<Option<&'n Entry<'a>>> {
     }
 }
 
+fn decode_trace(node: &Node<'_>) -> R<Vec<TraceStep>> {
+    check_node_ty(node)?;
+    let mut out = Vec::new();
+    for child in node.children() {
+        // 知らない子ノードは読み飛ばす（前方互換）
+        if child.name() != "step" {
+            continue;
+        }
+        if out.len() >= MAX_TRACE_STEPS * 2 {
+            return Err("trace の step が多すぎる".into());
+        }
+        let outcome = match child.ty() {
+            Some(TR_ENTERED) => TraceOutcome::Entered,
+            Some(TR_DONE) => TraceOutcome::Done,
+            Some(TR_REBORN) => TraceOutcome::Reborn,
+            Some(TR_FAILED) => TraceOutcome::Failed,
+            Some(other) => return Err(format!("trace step の型注釈 ({other}) を知らない")),
+            None => return Err("trace step に結末の型注釈（(done) など）が無い".into()),
+        };
+        let phase_index =
+            opt_prop_int(child, "phase", TY_PHASE_INDEX)?.ok_or("trace step に phase が無い")?;
+        let round = match opt_prop_int::<u32>(child, "round", TY_ROUND)? {
+            Some(0) => return Err("trace step の round は 1 以上".into()),
+            Some(v) => v,
+            None => 1,
+        };
+        out.push(TraceStep {
+            phase_index,
+            round,
+            outcome,
+        });
+    }
+    Ok(out)
+}
+
 /// KDL の文字列から run を読む。形が崩れていれば理由を返す（store が `Corrupt` にする）。
 pub fn decode_run(text: &str) -> Result<ChainRun, String> {
     let doc = Document::parse(text).map_err(|e| e.to_string())?;
@@ -551,6 +623,10 @@ pub fn decode_run(text: &str) -> Result<ChainRun, String> {
             req_str(n, 0, None, "link の chain id")
         })
         .collect::<R<Vec<_>>>()?;
+    let trace = match run.child("trace") {
+        Some(n) => decode_trace(n)?,
+        None => Vec::new(),
+    };
 
     Ok(ChainRun {
         version,
@@ -575,6 +651,7 @@ pub fn decode_run(text: &str) -> Result<ChainRun, String> {
         resume_at,
         resumed_at_ms: opt_prop_int(ts, "resumed", TY_EPOCH_MS)?,
         link_depth,
+        trace,
     })
 }
 
@@ -606,6 +683,7 @@ mod tests {
             resume_at: None,
             resumed_at_ms: None,
             link_depth: 0,
+            trace: vec![],
         }
     }
 
@@ -954,5 +1032,69 @@ mod tests {
             .unwrap()
             .replacen("        cmd", "        (x)cmd", 1);
         assert!(decode_run(&text).is_err());
+    }
+
+    // Memory: mem_1Ci65ZtwKKtDytdGo1Vpnv
+    #[test]
+    fn trace_round_trips_and_legacy_kdl_without_trace_stays_compatible() {
+        use crate::run::{TraceOutcome, TraceStep};
+        let mut r = minimal(ChainRunState::Running {
+            phase_index: 0,
+            round: 1,
+            ceiling: 3,
+        });
+        // 空の trace は書かず、旧形式の KDL は空の trace として読む
+        let empty_kdl = encode_run(&r).unwrap();
+        assert!(!empty_kdl.contains("trace"), "{empty_kdl}");
+        assert!(decode_run(&empty_kdl).unwrap().trace.is_empty());
+
+        r.trace = vec![
+            TraceStep {
+                phase_index: 0,
+                round: 1,
+                outcome: TraceOutcome::Reborn,
+            },
+            TraceStep {
+                phase_index: 0,
+                round: 2,
+                outcome: TraceOutcome::Failed,
+            },
+            TraceStep {
+                phase_index: 2,
+                round: 1,
+                outcome: TraceOutcome::Done,
+            },
+            TraceStep {
+                phase_index: 0,
+                round: 1,
+                outcome: TraceOutcome::Entered,
+            },
+        ];
+        let encoded = encode_run(&r).unwrap();
+        assert!(encoded.contains("trace {"), "{encoded}");
+        let decoded = decode_run(&encoded).unwrap();
+        assert_eq!(decoded.trace, r.trace);
+
+        // trace 直下の知らないノードは読み飛ばす
+        let with_unknown = encoded.replacen(
+            "    trace {\n",
+            "    trace {\n        (future)hint 123\n",
+            1,
+        );
+        assert_eq!(decode_run(&with_unknown).unwrap().trace, r.trace);
+
+        // 壊れた step はエラー
+        for bad in [
+            "trace { step phase=0; }",
+            "trace { (unknown)step phase=0; }",
+            "trace { (done)step; }",
+            "trace { (done)step phase=0 round=0; }",
+            "trace { (done)step phase=(pid)0; }",
+        ] {
+            let kdl = format!(
+                "run \"r1\" chain=c slot=s {{ repo-root \"/r\"; (queued)state; timestamps created=1; {bad} }}"
+            );
+            assert!(decode_run(&kdl).is_err(), "{bad}");
+        }
     }
 }

@@ -62,6 +62,12 @@ pub const ROUND_ENV: &str = "VP_CHAIN_ROUND";
 pub const CEILING_ENV: &str = "VP_CHAIN_CEILING";
 /// 一時停止（Reborn）を書く時の既定の注記。
 pub const CEILING_REACHED_NOTE: &str = "round ceiling reached";
+/// 完了・終了した run とログを保持する既定の期間（7 日間）。
+pub const CHAIN_HISTORY_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// `(repo_root, chain_id)` ごとに保持する完了・終了済み run の上限（直近 4 件）。
+pub const MAX_HISTORY_PER_CHAIN: usize = 4;
+/// 1 つの run に記録する航跡ステップ数の上限（異常な外部入力からの保護）。
+pub const MAX_TRACE_STEPS: usize = 512;
 
 // ── data ─────────────────────────────────────────────────────────────────────────────────────
 
@@ -272,6 +278,32 @@ impl RunPhase {
     }
 }
 
+/// 輪（phase）1 周の通過結末（航跡の記録用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceOutcome {
+    /// この周に入った（実行中、またはここで中断）。
+    Entered,
+    /// `Outcome::Done` で抜けた。
+    Done,
+    /// `Outcome::Reborn` で次の周（または一時停止）へ回った。
+    Reborn,
+    /// `Outcome::Failed` で抜けた（`on_failed` でリカバリへ飛んだ場合も含む）。
+    Failed,
+}
+
+/// 航跡（Voyage Trace）の 1 歩。どの輪の何周目をどう通過したかを順に記録する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceStep {
+    pub phase_index: usize,
+    #[serde(
+        default = "crate::spec::one",
+        skip_serializing_if = "crate::spec::is_one"
+    )]
+    pub round: u32,
+    pub outcome: TraceOutcome,
+}
+
 /// run 1 回の記録。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChainRun {
@@ -320,6 +352,9 @@ pub struct ChainRun {
     /// `links` で何段目に起こされた run か（0 = 直接起こした）。循環する links の暴走止めに使う。
     #[serde(default, skip_serializing_if = "is_zero")]
     pub link_depth: u32,
+    /// 実際に通過した輪と周の航跡（旧形式の run では空）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trace: Vec<TraceStep>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -422,6 +457,7 @@ pub fn new_run(run_id: String, repo_root: &Path, spec: &ChainSpec, now_ms: u64) 
         resume_at: None,
         resumed_at_ms: None,
         link_depth: 0,
+        trace: Vec::new(),
     }
 }
 
@@ -488,6 +524,94 @@ impl ChainRun {
         self.state = state;
         self.finished_at_ms = Some(now_ms);
     }
+
+    /// 輪の周に入ったことを航跡に記録する。
+    pub fn record_phase_enter(&mut self, phase_index: usize, round: u32) {
+        if self.trace.last().is_some_and(|s| {
+            s.phase_index == phase_index && s.round == round && s.outcome == TraceOutcome::Entered
+        }) {
+            return;
+        }
+        if self.trace.len() >= MAX_TRACE_STEPS {
+            self.trace.remove(0);
+        }
+        self.trace.push(TraceStep {
+            phase_index,
+            round: round.max(1),
+            outcome: TraceOutcome::Entered,
+        });
+    }
+
+    /// 輪の周の結末を航跡に記録する。
+    pub fn record_phase_outcome(&mut self, phase_index: usize, round: u32, outcome: TraceOutcome) {
+        let round = round.max(1);
+        if let Some(last) = self.trace.last_mut()
+            && last.phase_index == phase_index
+            && last.round == round
+            && last.outcome == TraceOutcome::Entered
+        {
+            last.outcome = outcome;
+            return;
+        }
+        if self.trace.len() >= MAX_TRACE_STEPS {
+            self.trace.remove(0);
+        }
+        self.trace.push(TraceStep {
+            phase_index,
+            round,
+            outcome,
+        });
+    }
+}
+
+/// 完了・終了（`is_settled()`）から `ttl_ms` を超えて古くなった run か（calculation）。
+///
+/// `Queued` / `Running` / `Reborn`（一時停止）は経過時間によらず絶対に期限切れにしない。
+#[must_use]
+pub fn is_expired_settled(run: &ChainRun, ttl_ms: u64, now_ms: u64) -> bool {
+    if !run.state.is_settled() {
+        return false;
+    }
+    let anchor = run.finished_at_ms.unwrap_or(run.created_at_ms);
+    now_ms.saturating_sub(anchor) > ttl_ms
+}
+
+/// `(repo_root, chain_id)` ごとに「直近 `ttl_ms` 以内 かつ 新しい順に `max_per_chain` 件」から外れた
+/// 終了済み run の `run_id` を返す（calculation）。
+///
+/// `Queued` / `Running` / `Reborn`（一時停止）は件数・日数にかかわらず絶対に含めない。
+#[must_use]
+pub fn expired_settled_run_ids(
+    runs: &[ChainRun],
+    ttl_ms: u64,
+    max_per_chain: usize,
+    now_ms: u64,
+) -> Vec<String> {
+    let mut by_chain: BTreeMap<(&Path, &str), Vec<&ChainRun>> = BTreeMap::new();
+    for run in runs {
+        if run.state.is_settled() {
+            by_chain
+                .entry((run.repo_root.as_path(), run.chain_id.as_str()))
+                .or_default()
+                .push(run);
+        }
+    }
+    let mut expired = Vec::new();
+    for group in by_chain.values_mut() {
+        group.sort_by(|a, b| {
+            let ta = a.finished_at_ms.unwrap_or(a.created_at_ms);
+            let tb = b.finished_at_ms.unwrap_or(b.created_at_ms);
+            tb.cmp(&ta)
+                .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+                .then_with(|| b.run_id.cmp(&a.run_id))
+        });
+        for (idx, run) in group.iter().enumerate() {
+            if idx >= max_per_chain || is_expired_settled(run, ttl_ms, now_ms) {
+                expired.push(run.run_id.clone());
+            }
+        }
+    }
+    expired
 }
 
 /// 幽霊回収の判定に使う観測（data）。
@@ -535,6 +659,11 @@ pub fn reap_decision(run: &ChainRun, now_ms: u64, obs: LivenessObservation) -> b
 /// 幽霊の run を Failed にする（calculation）。lease の切れた外部 run は理由を分ける。
 pub fn apply_reap(run: &mut ChainRun, now_ms: u64) {
     let cursor = run.state.cursor();
+    if !run.trace.is_empty()
+        && let Some(c) = cursor
+    {
+        run.record_phase_outcome(c.phase_index, c.round, TraceOutcome::Failed);
+    }
     let error = if run.lease_until_ms.is_some() {
         LEASE_EXPIRED_ERROR
     } else {
@@ -868,10 +997,40 @@ impl ChainStore {
         if let Some(label) = &run.launchd_label {
             crate::detached::release(self, label);
         }
+        crate::detached::release_for_run(self, run_id);
         // ログは chains の置き場の中のものだけ消す（v0.109 の swap の launchd ログは swap 側の持ち物）
         let _ = fs::remove_file(self.default_log_path(run_id)?);
         let _ = fs::remove_file(self.locks_dir().join(format!("{run_id}.lock")));
         Ok(())
+    }
+
+    /// 完了・終了（`is_settled()`）してから `ttl_ms` を超えたか、`(repo_root, chain_id)` ごとの
+    /// `max_per_chain` 件を超えた古い終了済み run（`.kdl` / 旧 `.json`）・ログ・lock、
+    /// および孤立した detached 退避物を掃除し、消した `run_id` を返す。
+    pub fn prune_expired_settled(
+        &self,
+        ttl_ms: u64,
+        max_per_chain: usize,
+        now_ms: u64,
+    ) -> Vec<String> {
+        let runs = self.list();
+        let target_ids = expired_settled_run_ids(&runs, ttl_ms, max_per_chain, now_ms);
+        let mut removed = Vec::with_capacity(target_ids.len());
+        for id in target_ids {
+            if self.remove(&id).is_ok() {
+                removed.push(id);
+            }
+        }
+        crate::detached::prune_orphaned_staging(self, |run_id| {
+            self.run_path(run_id).is_ok_and(|p| p.exists())
+                || self.legacy_run_path(run_id).is_ok_and(|p| p.exists())
+        });
+        removed
+    }
+
+    /// 既定の保持条件（7 日間 かつ 1 Chain あたり最大 4 件）で古い終了済み run を掃除する。
+    pub fn prune_default_history(&self, now_ms: u64) -> Vec<String> {
+        self.prune_expired_settled(CHAIN_HISTORY_TTL_MS, MAX_HISTORY_PER_CHAIN, now_ms)
     }
 }
 
@@ -1343,5 +1502,342 @@ mod tests {
         assert!(small.ends_with("line 199"));
         assert!(!small.starts_with("ine"), "欠けた先頭行は捨てる: {small:?}");
         assert!(tail_log(&tmp.path().join("missing"), 10, 10).is_none());
+    }
+
+    // Memory: mem_1Ci65ZtwKKtDytdGo1Vpnv
+    #[test]
+    fn expired_settled_keeps_at_most_4_within_7d_and_never_touches_active_or_reborn() {
+        let s = spec("check", "s", &[&["a"]]);
+        let base_now = 1_000_000_000_u64;
+        let mk = |id: &str,
+                  chain: &str,
+                  repo: &str,
+                  state: ChainRunState,
+                  created: u64,
+                  fin: Option<u64>| {
+            let mut r = new_run(
+                id.into(),
+                Path::new(repo),
+                &spec(chain, "s", &[&["a"]]),
+                created,
+            );
+            r.state = state;
+            r.finished_at_ms = fin;
+            r
+        };
+
+        // ちょうど 7 日以内は残し、7 日 + 1ms は期限切れ
+        let boundary_keep = mk(
+            "keep-edge",
+            "check",
+            "/repo",
+            ChainRunState::Succeeded,
+            base_now - CHAIN_HISTORY_TTL_MS - 500,
+            Some(base_now - CHAIN_HISTORY_TTL_MS),
+        );
+        let boundary_drop = mk(
+            "drop-ttl",
+            "check",
+            "/repo",
+            ChainRunState::Failed {
+                phase_index: Some(0),
+                round: Some(1),
+                exit_code: Some(1),
+                error: "err".into(),
+            },
+            base_now - CHAIN_HISTORY_TTL_MS - 500,
+            Some(base_now - CHAIN_HISTORY_TTL_MS - 1),
+        );
+        assert!(!is_expired_settled(
+            &boundary_keep,
+            CHAIN_HISTORY_TTL_MS,
+            base_now
+        ));
+        assert!(is_expired_settled(
+            &boundary_drop,
+            CHAIN_HISTORY_TTL_MS,
+            base_now
+        ));
+
+        // Reborn（一時停止）は finished_at_ms が入っていても 30 日経っていても絶対に期限切れにしない
+        let mut paused = new_run("paused-old".into(), Path::new("/repo"), &s, 1_000);
+        paused.finish(
+            ChainRunState::Reborn {
+                phase_index: 0,
+                round: 3,
+                ceiling: 3,
+                note: None,
+            },
+            2_000,
+        );
+        let running = mk(
+            "running-old",
+            "check",
+            "/repo",
+            ChainRunState::running(0),
+            1_000,
+            None,
+        );
+        let queued = mk(
+            "queued-old",
+            "check",
+            "/repo",
+            ChainRunState::Queued,
+            1_000,
+            None,
+        );
+        assert!(!is_expired_settled(&paused, CHAIN_HISTORY_TTL_MS, base_now));
+        assert!(!is_expired_settled(
+            &running,
+            CHAIN_HISTORY_TTL_MS,
+            base_now
+        ));
+        assert!(!is_expired_settled(&queued, CHAIN_HISTORY_TTL_MS, base_now));
+
+        // 同じ (repo_root, chain_id) に 7 日以内の settled が 6 件ある → 新しい 4 件を残し 5・6 件目を削除
+        let runs = vec![
+            paused,
+            running,
+            queued,
+            mk(
+                "s6",
+                "check",
+                "/repo",
+                ChainRunState::Succeeded,
+                base_now - 1_000,
+                Some(base_now - 900),
+            ),
+            mk(
+                "s5",
+                "check",
+                "/repo",
+                ChainRunState::Cancelled,
+                base_now - 2_000,
+                Some(base_now - 1_900),
+            ),
+            mk(
+                "s4",
+                "check",
+                "/repo",
+                ChainRunState::Succeeded,
+                base_now - 3_000,
+                Some(base_now - 2_900),
+            ),
+            mk(
+                "s3",
+                "check",
+                "/repo",
+                ChainRunState::Succeeded,
+                base_now - 4_000,
+                Some(base_now - 3_900),
+            ),
+            mk(
+                "s2",
+                "check",
+                "/repo",
+                ChainRunState::Succeeded,
+                base_now - 5_000,
+                Some(base_now - 4_900),
+            ),
+            mk(
+                "s1",
+                "check",
+                "/repo",
+                ChainRunState::Succeeded,
+                base_now - 6_000,
+                Some(base_now - 5_900),
+            ),
+            boundary_drop,
+            // 別 chain / 別 repo は独立した 4 件枠を持つ
+            mk(
+                "other-chain",
+                "lint",
+                "/repo",
+                ChainRunState::Succeeded,
+                base_now - 10_000,
+                Some(base_now - 9_000),
+            ),
+            mk(
+                "other-repo",
+                "check",
+                "/repo2",
+                ChainRunState::Succeeded,
+                base_now - 10_000,
+                Some(base_now - 9_000),
+            ),
+        ];
+        let mut expired =
+            expired_settled_run_ids(&runs, CHAIN_HISTORY_TTL_MS, MAX_HISTORY_PER_CHAIN, base_now);
+        expired.sort();
+        assert_eq!(expired, vec!["drop-ttl", "s1", "s2"]);
+    }
+
+    // Memory: mem_1Ci65ZtwKKtDytdGo1Vpnv
+    #[test]
+    fn prune_expired_settled_cleans_kdl_legacy_json_logs_and_orphan_detached_artifacts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ChainStore::at(tmp.path().join("chains"));
+        let now = 2_000_000_000_u64;
+        let s = spec("check", "s", &[&["a"]]);
+
+        // 1..=5 件の 7 日以内 settled（新しい 4 件 r2..=r5 が残り、5 件目の古い r1 が消える）
+        for i in 1..=5_u64 {
+            let id = format!("000000000000{i}-aaaaaaaa");
+            let mut r = new_run(id.clone(), Path::new("/repo"), &s, now - (10 - i) * 1_000);
+            r.finish(ChainRunState::Succeeded, now - (10 - i) * 1_000 + 100);
+            store.save(&r).unwrap();
+            std::fs::write(store.default_log_path(&id).unwrap(), format!("log {i}")).unwrap();
+        }
+
+        // 別 chain の 7 日超え旧 .json + log + detached 退避物（初回 + resume 後の両方）
+        let old_json_id = "0000000000099-oldjson0";
+        write_legacy(
+            &store,
+            old_json_id,
+            now - CHAIN_HISTORY_TTL_MS - 5_000,
+            serde_json::json!({"kind": "cancelled"}),
+        );
+        std::fs::create_dir_all(store.logs_dir()).unwrap();
+        std::fs::write(store.default_log_path(old_json_id).unwrap(), "legacy log").unwrap();
+
+        let src_bin = tmp.path().join("vp-src");
+        std::fs::write(&src_bin, b"vp").unwrap();
+        let mut old_detached = new_run(
+            "0000000000088-detached".into(),
+            Path::new("/repo"),
+            &spec("swap", "s", &[&["a"]]),
+            now - CHAIN_HISTORY_TTL_MS - 10_000,
+        );
+        old_detached.detached = true;
+        let plan1 = crate::detached::plan(
+            &store,
+            &old_detached,
+            &crate::detached::LaunchEnv::default(),
+        )
+        .unwrap();
+        crate::detached::stage(&plan1, &src_bin).unwrap();
+        old_detached.resumed_at_ms = Some(42);
+        let plan2 = crate::detached::plan(
+            &store,
+            &old_detached,
+            &crate::detached::LaunchEnv::default(),
+        )
+        .unwrap();
+        crate::detached::stage(&plan2, &src_bin).unwrap();
+        old_detached.launchd_label = Some(plan2.label.clone());
+        old_detached.finish(ChainRunState::Succeeded, now - CHAIN_HISTORY_TTL_MS - 9_000);
+        store.save(&old_detached).unwrap();
+
+        // run ファイルが存在しない完全孤立の detached 退避物も掃除する
+        let orphan_run = new_run("0000000000077-orphan00".into(), Path::new("/repo"), &s, 1);
+        let orphan_plan =
+            crate::detached::plan(&store, &orphan_run, &crate::detached::LaunchEnv::default())
+                .unwrap();
+        crate::detached::stage(&orphan_plan, &src_bin).unwrap();
+
+        // 古くても Reborn（一時停止）と Running は絶対に消さない
+        let mut paused = new_run(
+            "0000000000000-paused00".into(),
+            Path::new("/repo"),
+            &s,
+            1_000,
+        );
+        paused.finish(
+            ChainRunState::Reborn {
+                phase_index: 0,
+                round: 2,
+                ceiling: 2,
+                note: None,
+            },
+            2_000,
+        );
+        let paused_plan =
+            crate::detached::plan(&store, &paused, &crate::detached::LaunchEnv::default()).unwrap();
+        crate::detached::stage(&paused_plan, &src_bin).unwrap();
+        paused.launchd_label = Some(paused_plan.label.clone());
+        store.save(&paused).unwrap();
+        std::fs::write(
+            store.default_log_path(&paused.run_id).unwrap(),
+            "paused log",
+        )
+        .unwrap();
+
+        let mut pruned = store.prune_default_history(now);
+        pruned.sort();
+        assert_eq!(
+            pruned,
+            vec![
+                "0000000000001-aaaaaaaa",
+                "0000000000088-detached",
+                "0000000000099-oldjson0",
+            ]
+        );
+        // 削除確認
+        assert!(!store.run_path("0000000000001-aaaaaaaa").unwrap().exists());
+        assert!(
+            !store
+                .default_log_path("0000000000001-aaaaaaaa")
+                .unwrap()
+                .exists()
+        );
+        assert!(
+            !store
+                .runs_dir()
+                .join(format!("{old_json_id}.json"))
+                .exists()
+        );
+        assert!(!store.default_log_path(old_json_id).unwrap().exists());
+        assert!(!plan1.staged_bin.exists() && !plan1.plist_path.exists());
+        assert!(!plan2.staged_bin.exists() && !plan2.plist_path.exists());
+        assert!(!orphan_plan.staged_bin.exists() && !orphan_plan.plist_path.exists());
+
+        // 保持確認（新しい 4 件 + Reborn + その退避物とログ）
+        for keep in 2..=5 {
+            let id = format!("000000000000{keep}-aaaaaaaa");
+            assert!(store.run_path(&id).unwrap().exists(), "{id}");
+            assert!(store.default_log_path(&id).unwrap().exists(), "{id}");
+        }
+        assert!(store.load(&paused.run_id).unwrap().state.is_paused());
+        assert!(store.default_log_path(&paused.run_id).unwrap().exists());
+        assert!(paused_plan.staged_bin.exists() && paused_plan.plist_path.exists());
+    }
+
+    // Memory: mem_1Ci65ZtwKKtDytdGo1Vpnv
+    #[test]
+    fn trace_recording_updates_entered_step_in_place() {
+        let mut r = new_run(
+            "r".into(),
+            Path::new("/repo"),
+            &spec("c", "s", &[&["a"], &["b"]]),
+            1,
+        );
+        r.record_phase_enter(0, 1);
+        r.record_phase_enter(0, 1); // 冪等
+        assert_eq!(
+            r.trace,
+            vec![TraceStep {
+                phase_index: 0,
+                round: 1,
+                outcome: TraceOutcome::Entered,
+            }]
+        );
+        r.record_phase_outcome(0, 1, TraceOutcome::Reborn);
+        r.record_phase_enter(0, 2);
+        r.record_phase_outcome(0, 2, TraceOutcome::Done);
+        assert_eq!(
+            r.trace,
+            vec![
+                TraceStep {
+                    phase_index: 0,
+                    round: 1,
+                    outcome: TraceOutcome::Reborn,
+                },
+                TraceStep {
+                    phase_index: 0,
+                    round: 2,
+                    outcome: TraceOutcome::Done,
+                },
+            ]
+        );
     }
 }

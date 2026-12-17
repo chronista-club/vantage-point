@@ -602,9 +602,7 @@ fn render_chain_cluster(
     metrics: EditorMetrics,
     cx: &mut Context<VpShell>,
 ) -> Option<AnyElement> {
-    use super::rrail_chains::{
-        TrackInput, TrackPalette, paint_track, phase_nodes, settle_progress, settling_node,
-    };
+    use super::rrail_chains::{TrackInput, TrackPalette, paint_track};
     let now = vp_chains::run::now_ms();
     let state = chain_strip_state(ChainStripInputs {
         runs: &shell.rrail_ui.chains.runs,
@@ -652,17 +650,18 @@ fn render_chain_cluster(
     };
     let tuning =
         super::ambient_path::AmbientTuning::from_metrics(&metrics, cx.creo_reduced_motion());
-    let track = TrackInput {
-        nodes: phase_nodes(run),
-        settling: settling_node(run).map(|(i, since)| (i, settle_progress(now, since))),
-        palette: TrackPalette::from_theme(&theme),
+    let track = TrackInput::for_run(
+        run,
+        now,
+        TrackPalette::from_theme(&theme),
         tuning,
-        radius: 2.5,
-    };
+        2.5,
+        false,
+    );
     let dots_w = (run.phases.len().max(1) as f32) * 9.0;
     let dots = gpui::canvas(
         |b, _, _| b,
-        move |b, _, window, _| paint_track(window, b, &track),
+        move |b, _, window, cx| paint_track(window, cx, b, &track),
     )
     .w(logical_px(dots_w))
     .h(logical_px(8.0));
