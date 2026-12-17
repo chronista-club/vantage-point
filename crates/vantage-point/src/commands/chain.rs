@@ -31,7 +31,7 @@ pub enum ChainCommands {
         /// 何も書かず、作る・更新するファイルと Chain ID だけを表示する
         #[arg(long)]
         dry_run: bool,
-        /// 既存の `.luau` も上書きする（無ければ既存は触らずスキップ）
+        /// 既存の `.luau` と補助 `.rb` も上書きする（無ければ既存は触らずスキップ）
         #[arg(long)]
         force: bool,
         /// 構成（auto は Cargo.toml → package.json の順に検出）

@@ -343,9 +343,16 @@ fn normalize_dir(dir: &str) -> Result<String, String> {
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'/' | b'_' | b'-'));
     let file_like = d.ends_with(".luau") || d.ends_with(".rb");
-    if !ok_chars || file_like || d.starts_with("./") || d.contains("//") {
+    // 空・`.` の部分は別名になり、`-` で始まる部分は helper の path が ruby の option に化ける
+    let odd_segment = d
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg.starts_with('-'));
+    // `.vp/` の中で規約に載っているのは chains / tasks だけ（design 96）
+    let off_convention =
+        (d == ".vp" || d.starts_with(".vp/")) && !crate::discover::LOCAL_CHAIN_DIRS.contains(&d);
+    if !ok_chars || file_like || odd_segment || off_convention {
         return Err(format!(
-            "--dir '{dir}' は repo 相対の directory（英数字と . / _ - のみ）で指定する"
+            "--dir '{dir}' は repo 相対の directory（英数字と . / _ - のみ。`-` 始まり・`.` の部分・`.vp/chains` と `.vp/tasks` 以外の `.vp/` は不可）で指定する"
         ));
     }
     Ok(d.to_string())
@@ -401,14 +408,39 @@ pub fn build_plan(preset: Preset, dir: &str, facts: &ProjectFacts) -> Result<Ini
     })
 }
 
+fn rejected_chain(e: &vp_paths::manifest::ManifestError) -> bool {
+    use vp_paths::manifest::ManifestError as E;
+    matches!(
+        e,
+        E::InvalidPath { field: "chain", .. }
+            | E::InvalidSpec { field: "chain", .. }
+            | E::OutsideRepo { field: "chain", .. }
+    )
+}
+
+/// 登録済みとの照合用に path を正規化する（`./a//b` と `a/b` を同じにする）。
+fn norm_rel(p: &str) -> String {
+    p.trim()
+        .split(['/', '\\'])
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// `.vp.kdl` の末尾に足す文（未登録の `chain` だけ）。全部登録済みなら `None`。既存の中身は 1 バイトも変えない。
 pub fn manifest_additions(existing: &str, paths: &[String]) -> Result<Option<String>, String> {
     let manifest = vp_paths::manifest::parse_manifest(existing)
         .map_err(|e| format!(".vp.kdl を読めない: {e}"))?;
-    let registered: BTreeSet<&str> = manifest.chains.iter().map(|c| c.trim()).collect();
+    // 不正な chain があると parse は chains を空にして Ok を返す。そのまま足すと登録が重複する
+    if let Some(bad) = manifest.rejected.iter().find(|r| rejected_chain(r)) {
+        return Err(format!(
+            ".vp.kdl の chain を直してから実行してください（何も書いていない）: {bad}"
+        ));
+    }
+    let registered: BTreeSet<String> = manifest.chains.iter().map(|c| norm_rel(c)).collect();
     let missing: Vec<&String> = paths
         .iter()
-        .filter(|p| !registered.contains(p.trim()))
+        .filter(|p| !registered.contains(&norm_rel(p)))
         .collect();
     if missing.is_empty() {
         return Ok(None);
@@ -597,9 +629,18 @@ pub fn init_repo(root: &Path, opts: &InitOptions) -> Result<InitReport, String> 
         }
         if let Some(text) = manifest_new {
             let target = root.join(vp_paths::manifest::MANIFEST_FILE);
-            let tmp = root.join(".vp.kdl.init-tmp");
-            std::fs::write(&tmp, text).map_err(|e| format!(".vp.kdl: {e}"))?;
-            std::fs::rename(&tmp, &target).map_err(|e| format!(".vp.kdl: {e}"))?;
+            // create_new（O_EXCL）は symlink を辿らない。固定名だと置かれた symlink 越しに repo の外へ書ける
+            let tmp = root.join(format!(".vp.kdl.init-tmp-{}", std::process::id()));
+            let wrote = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))
+                .and_then(|()| std::fs::rename(&tmp, &target));
+            if let Err(e) = wrote {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!(".vp.kdl: {e}"));
+            }
         }
     }
 
@@ -820,7 +861,21 @@ mod tests {
 
     #[test]
     fn unsafe_dir_is_rejected() {
-        for dir in ["", "/abs", "../out", "a/../../b", "scripts/chains/x.luau"] {
+        for dir in [
+            "",
+            "/abs",
+            "../out",
+            "a/../../b",
+            "scripts/chains/x.luau",
+            // ruby の option になりうる / 正規化で別名になる / `.vp/` の規約外
+            "-r./x",
+            "a/-r",
+            ".vp/./chains",
+            "a/./b",
+            ".vp",
+            ".vp/lanes/x",
+            ".vp/chains/sub",
+        ] {
             assert!(
                 build_plan(Preset::Auto, dir, &rust_facts()).is_err(),
                 "{dir}"
@@ -843,6 +898,22 @@ mod tests {
         assert_eq!(out.matches("scripts/chains/check.luau").count(), 1);
         // 全部登録済みなら追記なし
         assert_eq!(manifest_additions(&out, &paths).unwrap(), None);
+    }
+
+    #[test]
+    fn manifest_additions_treat_dot_slash_paths_as_already_registered() {
+        let existing = "chain \"./scripts/chains/check.luau\"\n";
+        let paths = vec!["scripts/chains/check.luau".to_string()];
+        assert_eq!(manifest_additions(existing, &paths).unwrap(), None);
+    }
+
+    #[test]
+    fn manifest_additions_refuse_a_manifest_with_a_rejected_chain_node() {
+        // 不正な chain があると parse は chains を空にして Ok を返す。そのまま足すと重複登録になる
+        let err =
+            manifest_additions("chain 42\n", &["scripts/chains/check.luau".into()]).unwrap_err();
+        assert!(err.contains("chain"), "{err}");
+        assert!(manifest_additions("chain \"../x.luau\"\n", &["a.luau".into()]).is_err());
     }
 
     #[test]
@@ -875,6 +946,44 @@ mod tests {
         );
         assert!(!tmp.path().join("scripts").exists());
         assert!(!tmp.path().join(".vp.kdl").exists());
+    }
+
+    #[test]
+    fn dry_run_leaves_an_existing_manifest_byte_identical_and_no_tmp_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "Cargo.toml", "[workspace]\n");
+        let before = "name \"Demo\"\n// 手書き\n";
+        write(tmp.path(), ".vp.kdl", before);
+        let mut o = opts(DEFAULT_DIR);
+        o.dry_run = true;
+        let report = init_repo(tmp.path(), &o).unwrap();
+        assert_eq!(report.manifest.unwrap().action, FileAction::Updated);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join(".vp.kdl")).unwrap(),
+            before
+        );
+        let names: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().all(|n| !n.contains("init-tmp")), "{names:?}");
+        assert!(!tmp.path().join("scripts").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_tmp_file_is_never_written_through_a_planted_symlink() {
+        let outside = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "Cargo.toml", "[workspace]\n");
+        let target = outside.path().join("victim");
+        std::os::unix::fs::symlink(&target, tmp.path().join(".vp.kdl.init-tmp")).unwrap();
+        init_repo(tmp.path(), &opts(DEFAULT_DIR)).unwrap();
+        assert!(
+            !target.exists(),
+            "symlink 先（repo の外）に書いてはいけない"
+        );
+        assert!(tmp.path().join(".vp.kdl").is_file());
     }
 
     #[test]
