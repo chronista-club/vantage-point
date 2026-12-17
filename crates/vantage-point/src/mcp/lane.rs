@@ -523,6 +523,18 @@ impl VantageMcp {
             .map(|s| s.to_string())
             .unwrap_or_default();
 
+        // sub-lane を英語 slug のまま放置しない — task_spec から日本語タイトルを種まき（best-effort）。
+        let title_seed = match self
+            .quic_call(
+                "session_auto_title",
+                serde_json::json!({ "lane": lane_address, "seed": params.task_spec }),
+            )
+            .await
+        {
+            Ok(v) => crate::commands::flow::seed_status_text(&v),
+            Err(e) => format!("種まき失敗 (best-effort): {e}"),
+        };
+
         let mut nudge_status = if nudge { "skipped" } else { "off" }.to_string();
         if nudge {
             let nudge_text = "root から task が届いています。 mcp__vantage-point__wire_recv で確認、 内容に従って着手してください。 質問は wire_send + reply_to で thread 返信。\n".to_string();
@@ -549,6 +561,7 @@ impl VantageMcp {
             "branch": derived_branch,
             "mode": mode,
             "nudge": nudge_status,
+            "title_seed": title_seed,
         });
         Ok(CallToolResult::success(vec![
             rmcp::model::ContentBlock::text(

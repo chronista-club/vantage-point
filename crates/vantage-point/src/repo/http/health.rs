@@ -18,6 +18,10 @@ pub struct HubNodeInfo {
     pub node_id: String,
     pub endpoints_count: usize,
     pub connected: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub org: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub place: String,
 }
 
 #[derive(serde::Serialize)]
@@ -110,6 +114,8 @@ pub(crate) async fn build_health_response(state: &DaemonState) -> HealthResponse
             node_id: w.node_id,
             endpoints_count: w.endpoints.len(),
             connected: w.connected,
+            org: w.org,
+            place: w.place,
         })
         .collect();
 
@@ -375,6 +381,7 @@ mod tests {
             name: "someone".to_string(),
             registered_at: "2026-09-10T00:00:00Z".to_string(),
             connected: true,
+            ..Default::default()
         }]);
         let changed = state
             .creo_actions

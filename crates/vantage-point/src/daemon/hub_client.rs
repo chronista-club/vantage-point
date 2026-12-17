@@ -148,7 +148,7 @@ impl HubNodesCache {
 
 pub const HUB_ADDR_ENV: &str = "CHRONISTA_HUB_ADDR";
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct NodeEntry {
     #[serde(default)]
     pub node_id: String,
@@ -161,6 +161,19 @@ pub struct NodeEntry {
     pub registered_at: String,
     #[serde(default)]
     pub connected: bool,
+    #[serde(
+        default,
+        alias = "organization",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub org: String,
+    #[serde(
+        default,
+        alias = "room",
+        alias = "location",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub place: String,
 }
 
 /// env > config.kdl。launchd 起動の daemon は shell env を持たないので、常設は config 側で ON にする。
@@ -1059,6 +1072,7 @@ mod tests {
             name: String::new(),
             registered_at: registered_at.to_string(),
             connected: false,
+            ..Default::default()
         }
     }
 

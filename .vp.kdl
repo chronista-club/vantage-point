@@ -14,6 +14,8 @@ chain "scripts/chains/dev-gc.luau"
 // 3. dogfood 差し替え（app-swap slot、launchd detached）
 chain "scripts/chains/app-swap.luau"
 chain "scripts/chains/app-swap-full.luau"
+// 4. ローカル SLM（歩荷くん）母語セッション命名（session:title slot）
+chain "scripts/chains/session-title.luau"
 
 creo {
     atlas "vantage-point"

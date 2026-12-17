@@ -57,6 +57,96 @@ module ChainSteps
     File.join(state_dir, 'approved', "#{kind}-#{run_id}")
   end
 
+  def session_title_candidate_path(env = ENV)
+    state_dir = env['VP_CHAIN_STATE_DIR'].to_s.strip
+    run_id = env['VP_CHAIN_RUN_ID'].to_s.strip
+    return nil if state_dir.empty? || !VALID_RUN_ID.match?(run_id)
+
+    File.join(state_dir, 'approved', "session-title-#{run_id}.txt")
+  end
+
+  # 環境変数（`VP_REPO` / `VP_LANE`）または worktree パス（`<repo>/.vp/lanes/<slug>`）から対象 lane address を決める。
+  def resolve_target_lane_address(cwd, main_repo_name, env = ENV)
+    explicit = env['VP_SESSION_TITLE_LANE'].to_s.strip
+    return explicit unless explicit.empty?
+
+    repo = env['VP_REPO'].to_s.strip
+    lane = env['VP_LANE'].to_s.strip
+    if !repo.empty? && !lane.empty?
+      return lane == 'lead' ? "#{repo}/lead" : "#{repo}/lane/#{lane}"
+    end
+
+    normalized = cwd.to_s.tr('\\', '/')
+    if (m = %r{/\.vp/lanes/([^/]+)}.match(normalized))
+      return "#{main_repo_name}/lane/#{m[1]}"
+    end
+
+    "#{main_repo_name}/lead"
+  end
+
+  def session_title_lane_args(env = ENV)
+    explicit = env['VP_SESSION_TITLE_LANE'].to_s.strip
+    explicit.empty? ? [] : ['--lane', explicit]
+  end
+
+  def non_chat_model_id?(model_id)
+    lower = model_id.to_s.strip.downcase
+    lower.empty? ||
+      lower.include?('mmproj') ||
+      lower.include?('embed') ||
+      lower.include?('bge-') ||
+      lower.include?('e5-') ||
+      lower.include?('text-embedding') ||
+      lower.include?('rerank')
+  end
+
+  # `vp bokka status --json` の結果からローカル推論の準備状態を判定する。
+  def diagnose_bokka_status_for_title(report)
+    probe = report.is_a?(Hash) ? report['probe'] : nil
+    models = probe.is_a?(Hash) ? Array(probe['models']) : []
+    chat_models = models.reject { |m| non_chat_model_id?(m) }
+    roles = report.is_a?(Hash) ? Array(report['roles']) : []
+    naming_role = roles.find { |r| r.is_a?(Hash) && r['id'] == 'session-naming' }
+    naming_disabled = naming_role && naming_role['effective'] == false
+    diagnosis = report.is_a?(Hash) ? Array(report['diagnosis']).map(&:to_s) : []
+    no_chat_diag = diagnosis.any? { |d| d.include?('チャットモデルが載っていません') }
+
+    if !naming_disabled && !no_chat_diag && probe.is_a?(Hash) && probe['ok'] == true && !chat_models.empty?
+      lat = probe['latency_ms'] ? "#{probe['latency_ms']}ms" : 'n/a'
+      return [true, "✓ ローカル推論先: #{probe['endpoint']} (#{lat}, models: #{chat_models.join(', ')})"]
+    end
+
+    reason = if naming_disabled
+               '「セッションの命名」役割が OFF のためスキップできません'
+             elsif probe.is_a?(Hash) && probe['ok'] == true
+               "推論先 #{probe['endpoint']} にチャットモデルがロードされていません"
+             elsif probe.is_a?(Hash)
+               "推論先 #{probe['endpoint']} が応答しません (#{probe['error'] || 'unreachable'})"
+             else
+               'ローカル推論先の状態を取得できません'
+             end
+    lines = ["✗ #{reason}"]
+    diagnosis.each { |d| lines << "  → #{d}" }
+    lines << '  → 確認: vp bokka status' if diagnosis.empty?
+    [false, lines.join("\n")]
+  end
+
+  # `vp lane rename --auto` の出力行から候補タイトル文字列を抽出する。
+  def parse_proposed_title_output(output)
+    output.to_s.each_line do |raw|
+      line = raw.strip
+      if (m = /\A\[vp lane rename --auto\]\s+\S+\s+候補:\s+(.+?)（保存していません）\z/.match(line))
+        title = m[1].strip
+        return title unless title.empty?
+      end
+      if (m = /\A\[vp lane rename --auto\]\s+\S+\s+→\s+(.+)\z/.match(line))
+        title = m[1].strip
+        return title unless title.empty?
+      end
+    end
+    nil
+  end
+
   # `vp tidy --json` の結果から、`--apply` が実際に回収・退避・prune する件数を数える。
   def tidy_reclaimable_count(report)
     warnings = Array(report['warnings'])
@@ -454,6 +544,72 @@ module ChainSteps
     0
   end
 
+  def session_title_force_args(env = ENV)
+    val = env['VP_SESSION_TITLE_FORCE'].to_s.strip.downcase
+    %w[1 true yes on].include?(val) ? ['--force'] : []
+  end
+
+  def cmd_session_title_collect
+    $stdout.sync = true
+    vp = resolve_vp_bin
+    st_out, st_err, st_rc = capture3_safe(vp, 'bokka', 'status', '--json')
+    unless st_rc && st_rc.success?
+      warn "✗ vp bokka status の実行に失敗しました: #{st_err.strip}"
+      return st_rc ? st_rc.exitstatus || 1 : 1
+    end
+    begin
+      report = JSON.parse(st_out)
+    rescue JSON::ParserError => e
+      warn "✗ vp bokka status の JSON 解析に失敗しました: #{e.message}"
+      return 1
+    end
+    ok, summary = diagnose_bokka_status_for_title(report)
+    if ok
+      puts summary
+    else
+      warn summary
+      return 1
+    end
+
+    args = [vp, 'lane', 'rename', '--auto', '--stage', 'collect'] + session_title_lane_args
+    run_system(*args)
+  end
+
+  def cmd_session_title_infer
+    $stdout.sync = true
+    vp = resolve_vp_bin
+    args = [vp, 'lane', 'rename', '--auto', '--stage', 'infer'] + session_title_lane_args + session_title_force_args
+    out, err, st = capture3_safe(*args)
+    print out unless out.empty?
+    warn err unless err.strip.empty?
+    return (st ? st.exitstatus || 1 : 1) unless st && st.success?
+
+    candidate = parse_proposed_title_output(out)
+    unless candidate
+      warn '✗ ローカル SLM から候補タイトルを抽出できませんでした'
+      return 1
+    end
+    if (path = session_title_candidate_path)
+      FileUtils.mkdir_p(File.dirname(path))
+      File.write(path, "#{candidate}\n")
+    end
+    0
+  end
+
+  def cmd_session_title_apply
+    $stdout.sync = true
+    vp = resolve_vp_bin
+    path = session_title_candidate_path
+    candidate = if path && File.file?(path)
+                  val = File.read(path).strip
+                  FileUtils.rm_f(path)
+                  val.empty? ? nil : val
+                end
+    args = [vp, 'lane', 'rename', '--auto', '--stage', 'apply'] + session_title_lane_args + session_title_force_args
+    args += ['--proposed', candidate] if candidate
+    run_system(*args)
+  end
+
   def main(argv)
     case argv.first
     when 'flow-classify' then exit(cmd_flow_classify)
@@ -465,8 +621,11 @@ module ChainSteps
     when 'sync-lanes-report' then exit(cmd_sync_lanes_report)
     when 'cargo-audit' then exit(cmd_cargo_audit)
     when 'workspace-sanity' then exit(cmd_workspace_sanity)
+    when 'session-title-collect' then exit(cmd_session_title_collect)
+    when 'session-title-infer' then exit(cmd_session_title_infer)
+    when 'session-title-apply' then exit(cmd_session_title_apply)
     else
-      warn "使い方: ruby scripts/chains/steps.rb <flow-classify|tidy-scan|tidy-apply|dev-gc-dry|dev-gc-collect|sync-ff|sync-lanes-report|cargo-audit|workspace-sanity>"
+      warn '使い方: ruby scripts/chains/steps.rb <flow-classify|tidy-scan|tidy-apply|dev-gc-dry|dev-gc-collect|sync-ff|sync-lanes-report|cargo-audit|workspace-sanity|session-title-collect|session-title-infer|session-title-apply>'
       exit(2)
     end
   end

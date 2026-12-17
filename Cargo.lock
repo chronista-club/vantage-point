@@ -11528,6 +11528,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "vp-bokka",
  "vp-chains",
  "vp-local-urls",
  "vp-paths",
@@ -11548,6 +11549,7 @@ dependencies = [
  "dirs",
  "dunce",
  "futures",
+ "libc",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
@@ -11555,7 +11557,10 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+ "url",
  "vp-paths",
+ "windows 0.62.2",
 ]
 
 [[package]]

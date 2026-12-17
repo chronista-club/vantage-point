@@ -35,6 +35,19 @@ pub struct HubNode {
     pub endpoints_count: usize,
     #[serde(default)]
     pub connected: bool,
+    #[serde(
+        default,
+        alias = "organization",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub org: String,
+    #[serde(
+        default,
+        alias = "room",
+        alias = "location",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub place: String,
 }
 
 /// ⚠️ `bucket` / `order` を enum や必須にしないのは creo の値をそのまま運ぶため（空文字は webview の `normalizeActions` が丸める）。

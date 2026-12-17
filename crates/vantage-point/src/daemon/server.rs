@@ -1350,6 +1350,52 @@ async fn handle_wire_channel(
         )
         .await;
     }
+    if method == "lane/title-tick" {
+        // TUI / wire で進む session の「1 ターン進んだ」合図（Claude の UserPromptSubmit hook）。
+        // 命名は repo 側で非同期に走るので、ここは routing だけ（失敗しても hook は止めない）。
+        let repo = payload
+            .get("repo")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "lane/title-tick: 'repo' (repo 名) required".to_string())?;
+        let label = payload
+            .get("lane")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "lane/title-tick: 'lane' (lane label) required".to_string())?;
+        let lr = state
+            .lane_registry
+            .as_ref()
+            .ok_or_else(|| "lane registry not initialized".to_string())?;
+        let path_key = {
+            let registry = lr.read().await;
+            registry
+                .iter()
+                .find(|(_k, lanes)| lanes.iter().any(|l| l.address.repo == repo))
+                .map(|(k, _)| k.clone())
+        }
+        .ok_or_else(|| format!("lane/title-tick: repo '{repo}' の repo が registry に無い"))?;
+        let label = if vp_paths::LEGACY_ROOT_LANE_NAMES.contains(&label) {
+            vp_paths::ROOT_LANE_NAME
+        } else {
+            label
+        };
+        let mut fwd = serde_json::json!({
+            "lane": crate::repo::lane::LaneAddress::new(repo, label).canonical(),
+        });
+        for key in ["session", "session_id"] {
+            if let Some(v) = payload.get(key).filter(|v| !v.is_null()) {
+                fwd[key] = v.clone();
+            }
+        }
+        return forward_to_sp_control(
+            &state.control_channels,
+            &path_key,
+            "session_title_tick",
+            &fwd,
+        )
+        .await;
+    }
     if let Some(sub) = method.strip_prefix("wire/") {
         if sub == "federate"
             && payload
@@ -2827,6 +2873,7 @@ mod tests {
             name: "someone".to_string(),
             registered_at: "2026-09-10T00:00:00Z".to_string(),
             connected: true,
+            ..Default::default()
         }]);
         assert_eq!(state.hub_nodes.get()[0].handle, "@someone", "hub_nodes");
         creo_actions.set(vec![crate::creo::client::CreoAction {

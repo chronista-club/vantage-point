@@ -339,6 +339,7 @@ enum LaneCommands {
     /// 名前は sidebar の CURRENT / PROCESSINGS / pin、Workspace ヘッダ、⌘K に出る。
     /// lane 内から呼ぶと自分の lane / session が対象（`VP_REPO` / `VP_LANE` / `VP_SESSION_KEY`）。
     /// 空文字または `--clear` で既定名（lead / slug）に戻す。
+    /// `--auto` は歩荷くん（ローカル SLM）に今の会話から日本語タイトル（15 文字以内）を付けさせる。
     Rename {
         /// 新しい名前（1 行・最大 80 文字に詰める）
         title: Option<String>,
@@ -351,6 +352,21 @@ enum LaneCommands {
         /// 名前を外して既定名に戻す
         #[arg(long, conflicts_with = "title")]
         clear: bool,
+        /// ローカル SLM で会話から日本語タイトルを付ける（手動の名前は --force の時だけ上書き）
+        #[arg(long, conflicts_with_all = ["title", "clear"])]
+        auto: bool,
+        /// --auto で手動の名前（Manual）も上書きする
+        #[arg(long, requires = "auto")]
+        force: bool,
+        /// --auto の候補を表示するだけで保存しない
+        #[arg(long, requires = "auto")]
+        dry_run: bool,
+        /// session:title Chain の phase（collect / infer / apply）。Chain から呼ぶ時に使う
+        #[arg(long, requires = "auto", value_parser = ["collect", "infer", "apply"])]
+        stage: Option<String>,
+        /// session:title Chain の apply 段で前段の候補名をそのまま保存する
+        #[arg(long, requires = "auto", hide = true)]
+        proposed: Option<String>,
     },
     /// lane に console (slot) をもう 1 枚立てる (doc 46 P5 — 非 root session の producer)
     ///
@@ -882,8 +898,26 @@ fn execute_lane(cmd: LaneCommands) -> Result<()> {
             lane,
             session,
             clear,
+            auto,
+            force,
+            dry_run,
+            stage,
+            proposed,
         } => {
             let config = Config::load().unwrap_or_default();
+            if auto {
+                return commands::lane_ctl::rename_auto(
+                    lane.as_deref(),
+                    session.as_deref(),
+                    &commands::lane_ctl::AutoRenameOptions {
+                        force,
+                        dry_run,
+                        stage: stage.as_deref(),
+                        proposed: proposed.as_deref(),
+                    },
+                    &config,
+                );
+            }
             commands::lane_ctl::rename(
                 title.as_deref(),
                 clear,
