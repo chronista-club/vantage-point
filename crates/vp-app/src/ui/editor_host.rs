@@ -20,6 +20,7 @@ pub const FIELD_RRAIL_DRAWER_WIDTH: &str = "shell.rrail.drawer_width";
 pub const FIELD_STATUS_HEIGHT: &str = "status.height";
 pub const FIELD_SIDEBAR_PADDING: &str = "sidebar.card.padding";
 pub const FIELD_SIDEBAR_GAP: &str = "sidebar.list.gap";
+pub const FIELD_SIDEBAR_REPO_ICON_SIZE: &str = "sidebar.repo_icon.size";
 pub const FIELD_LRAIL_ICON_SIZE: &str = "lrail.icon.size";
 pub const FIELD_SHOW_NOW_LINE: &str = "sidebar.show.now_line";
 pub const FIELD_SHOW_BRANCH_META: &str = "sidebar.show.branch_meta";
@@ -45,6 +46,7 @@ pub const DEFAULT_RRAIL_DRAWER_WIDTH_PX: f32 = 412.0;
 pub const DEFAULT_STATUS_HEIGHT_PX: f32 = 38.0;
 pub const DEFAULT_LRAIL_ICON_SIZE_PX: f32 = 20.0;
 pub const DEFAULT_SIDEBAR_GAP_PX: f32 = 6.0;
+pub const DEFAULT_SIDEBAR_REPO_ICON_SIZE_PX: f32 = 26.0;
 pub const DEFAULT_TERMINAL_FONT_SIZE_PX: f32 = crate::terminal::view::DEFAULT_TERMINAL_FONT_SIZE_PX;
 pub const DEFAULT_CHAT_STATUS_MAX_CHARS: usize = 64;
 pub const DEFAULT_CHAT_ACTIVITY_MAX_CHARS: usize = 112;
@@ -62,6 +64,8 @@ pub const LRAIL_WIDTH_MIN: f64 = 40.0;
 pub const LRAIL_WIDTH_MAX: f64 = 96.0;
 pub const SIDEBAR_WIDTH_MIN: f64 = 200.0;
 pub const SIDEBAR_WIDTH_MAX: f64 = 520.0;
+pub const SIDEBAR_REPO_ICON_SIZE_MIN: f64 = 14.0;
+pub const SIDEBAR_REPO_ICON_SIZE_MAX: f64 = 36.0;
 pub const RRAIL_DRAWER_WIDTH_MIN: f64 = 320.0;
 pub const RRAIL_DRAWER_WIDTH_MAX: f64 = 560.0;
 pub const RRAIL_DRAWER_WIDTH_STEP: f64 = 4.0;
@@ -109,6 +113,7 @@ pub(crate) struct EditorMetrics {
     pub(crate) status_height: f32,
     pub(crate) card_padding: f32,
     pub(crate) list_gap: f32,
+    pub(crate) repo_icon_size: f32,
     pub(crate) lrail_icon_size: f32,
     pub(crate) show_now_line: bool,
     pub(crate) show_branch_meta: bool,
@@ -137,6 +142,7 @@ impl Default for EditorMetrics {
             status_height: DEFAULT_STATUS_HEIGHT_PX,
             card_padding: tokens::SPACING_S,
             list_gap: DEFAULT_SIDEBAR_GAP_PX,
+            repo_icon_size: DEFAULT_SIDEBAR_REPO_ICON_SIZE_PX,
             lrail_icon_size: DEFAULT_LRAIL_ICON_SIZE_PX,
             show_now_line: true,
             show_branch_meta: true,
@@ -267,14 +273,26 @@ pub(crate) fn vp_editor_fields_with_rrail(
         .group("sidebar")
         .semantic("spacing")
         .order(6),
+        EditorFieldSpec::number(
+            FIELD_SIDEBAR_REPO_ICON_SIZE,
+            "Repo Icon Size",
+            f64::from(DEFAULT_SIDEBAR_REPO_ICON_SIZE_PX),
+            SIDEBAR_REPO_ICON_SIZE_MIN,
+            SIDEBAR_REPO_ICON_SIZE_MAX,
+            1.0,
+        )
+        .unit("px")
+        .group("sidebar")
+        .semantic("layout")
+        .order(7),
         EditorFieldSpec::boolean(FIELD_SHOW_NOW_LINE, "Show Lane Now Line", true)
             .group("sidebar")
             .semantic("display")
-            .order(7),
+            .order(8),
         EditorFieldSpec::boolean(FIELD_SHOW_BRANCH_META, "Show Lane Git Meta", true)
             .group("sidebar")
             .semantic("display")
-            .order(8),
+            .order(9),
         EditorFieldSpec::number(
             FIELD_TERMINAL_FONT_SIZE,
             "Terminal Font Size",
@@ -286,7 +304,7 @@ pub(crate) fn vp_editor_fields_with_rrail(
         .unit("px")
         .group("terminal")
         .semantic("typography")
-        .order(9),
+        .order(10),
         EditorFieldSpec::number(
             FIELD_CHAT_STATUS_MAX_CHARS,
             "Chat Status / Now Max Length",
@@ -298,7 +316,7 @@ pub(crate) fn vp_editor_fields_with_rrail(
         .unit("chars")
         .group("chat")
         .semantic("typography")
-        .order(10),
+        .order(11),
         EditorFieldSpec::number(
             FIELD_CHAT_ACTIVITY_MAX_CHARS,
             "Thinking / Tool One-Liner Max Length",
@@ -310,14 +328,14 @@ pub(crate) fn vp_editor_fields_with_rrail(
         .unit("chars")
         .group("chat")
         .semantic("typography")
-        .order(11),
+        .order(12),
         rhythm_number(
             FIELD_RHYTHM_BPM,
             "Rhythm BPM",
             DEFAULT_RHYTHM_BPM,
             (RHYTHM_BPM_MIN, RHYTHM_BPM_MAX, 0.5),
             "bpm",
-            12,
+            13,
         ),
         rhythm_number(
             FIELD_RHYTHM_BAND_SWEEP_BEATS,
@@ -325,7 +343,7 @@ pub(crate) fn vp_editor_fields_with_rrail(
             DEFAULT_RHYTHM_BAND_SWEEP_BEATS,
             (RHYTHM_SWEEP_BEATS_MIN, RHYTHM_BEATS_MAX, 0.5),
             "beats",
-            13,
+            14,
         ),
         rhythm_number(
             FIELD_RHYTHM_BAND_REST_BEATS,
@@ -333,7 +351,7 @@ pub(crate) fn vp_editor_fields_with_rrail(
             DEFAULT_RHYTHM_BAND_REST_BEATS,
             (RHYTHM_REST_BEATS_MIN, RHYTHM_BEATS_MAX, 0.5),
             "beats",
-            14,
+            15,
         ),
         rhythm_number(
             FIELD_RHYTHM_BRANCH_SWEEP_BEATS,
@@ -341,7 +359,7 @@ pub(crate) fn vp_editor_fields_with_rrail(
             DEFAULT_RHYTHM_BRANCH_SWEEP_BEATS,
             (RHYTHM_SWEEP_BEATS_MIN, RHYTHM_BEATS_MAX, 0.5),
             "beats",
-            15,
+            16,
         ),
         rhythm_number(
             FIELD_RHYTHM_BRANCH_REST_BEATS,
@@ -349,7 +367,7 @@ pub(crate) fn vp_editor_fields_with_rrail(
             DEFAULT_RHYTHM_BRANCH_REST_BEATS,
             (RHYTHM_REST_BEATS_MIN, RHYTHM_BEATS_MAX, 0.5),
             "beats",
-            16,
+            17,
         ),
         EditorFieldSpec::number(
             FIELD_RHYTHM_GRAVITY,
@@ -361,7 +379,7 @@ pub(crate) fn vp_editor_fields_with_rrail(
         )
         .group("rhythm")
         .semantic("motion")
-        .order(17),
+        .order(18),
         EditorFieldSpec::select(
             FIELD_RHYTHM_DIRECTION_X,
             "Rhythm Direction X",
@@ -370,7 +388,7 @@ pub(crate) fn vp_editor_fields_with_rrail(
         )
         .group("rhythm")
         .semantic("motion")
-        .order(18),
+        .order(19),
         EditorFieldSpec::select(
             FIELD_RHYTHM_DIRECTION_Y,
             "Rhythm Direction Y",
@@ -379,7 +397,7 @@ pub(crate) fn vp_editor_fields_with_rrail(
         )
         .group("rhythm")
         .semantic("motion")
-        .order(19),
+        .order(20),
         EditorFieldSpec::number(
             FIELD_AMBIENT_SWEEP_OPACITY,
             "Ambient Sweep Light Opacity",
@@ -390,7 +408,7 @@ pub(crate) fn vp_editor_fields_with_rrail(
         )
         .group("rhythm")
         .semantic("display")
-        .order(20),
+        .order(21),
         EditorFieldSpec::number(
             FIELD_AMBIENT_GUIDE_OPACITY,
             "Ambient Guide Line Opacity",
@@ -401,7 +419,7 @@ pub(crate) fn vp_editor_fields_with_rrail(
         )
         .group("rhythm")
         .semantic("display")
-        .order(21),
+        .order(22),
         EditorFieldSpec::number(
             FIELD_UI_BUTTON_THICKNESS,
             "厚み",
@@ -412,7 +430,7 @@ pub(crate) fn vp_editor_fields_with_rrail(
         )
         .group("button")
         .semantic("layout")
-        .order(22),
+        .order(23),
         EditorFieldSpec::readonly_text(
             FIELD_APP_VERSION,
             "App Version",
@@ -420,7 +438,7 @@ pub(crate) fn vp_editor_fields_with_rrail(
         )
         .group("app")
         .semantic("info")
-        .order(23),
+        .order(24),
     ]
 }
 
@@ -465,16 +483,17 @@ pub(crate) fn vp_editor_tree() -> Vec<EditorTreeNode> {
             .knob_count(3)
             .children(vec![
                 EditorTreeNode::new("vp-lrail", "lrail", "Lrail Navigation").knob_count(2),
-                EditorTreeNode::new("vp-sidebar", "sidebar", "Sidebar Panel").knob_count(5),
+                EditorTreeNode::new("vp-sidebar", "sidebar", "Sidebar Panel").knob_count(6),
                 EditorTreeNode::new("vp-terminal", "terminal", "Terminal Console").knob_count(1),
                 EditorTreeNode::new("vp-chat", "chat", "Main Chat Status").knob_count(2),
                 EditorTreeNode::new("vp-rhythm", "rhythm", "VP Rhythm & Ambient").knob_count(10),
                 EditorTreeNode::new("vp-status-strip", "status", "Status Strip").knob_count(1),
             ]),
         EditorTreeNode::new("vp-ui", "ui", "UI")
-            .knob_count(1)
+            .knob_count(2)
             .children(vec![
                 EditorTreeNode::new("vp-ui-button", "button", "ボタン").knob_count(1),
+                EditorTreeNode::new("vp-ui-repo-icon", "repo-icon", "Repo Icon").knob_count(1),
             ]),
     ]
 }
@@ -500,6 +519,7 @@ fn vp_editor_node_bindings() -> Vec<(&'static str, Vec<String>)> {
                 FIELD_SIDEBAR_WIDTH.into(),
                 FIELD_SIDEBAR_PADDING.into(),
                 FIELD_SIDEBAR_GAP.into(),
+                FIELD_SIDEBAR_REPO_ICON_SIZE.into(),
                 FIELD_SHOW_NOW_LINE.into(),
                 FIELD_SHOW_BRANCH_META.into(),
             ],
@@ -514,8 +534,15 @@ fn vp_editor_node_bindings() -> Vec<(&'static str, Vec<String>)> {
         ),
         ("vp-rhythm", vp_rhythm_field_ids()),
         ("vp-status-strip", vec![FIELD_STATUS_HEIGHT.into()]),
-        ("vp-ui", vec![FIELD_UI_BUTTON_THICKNESS.into()]),
+        (
+            "vp-ui",
+            vec![
+                FIELD_UI_BUTTON_THICKNESS.into(),
+                FIELD_SIDEBAR_REPO_ICON_SIZE.into(),
+            ],
+        ),
         ("vp-ui-button", vec![FIELD_UI_BUTTON_THICKNESS.into()]),
+        ("vp-ui-repo-icon", vec![FIELD_SIDEBAR_REPO_ICON_SIZE.into()]),
     ]
 }
 
@@ -570,6 +597,12 @@ pub(crate) fn metrics_from_core(core: &creo_ui_gpui::EditorHostCore) -> EditorMe
         list_gap: core
             .get_f32(FIELD_SIDEBAR_GAP, defaults.list_gap)
             .clamp(2.0, 16.0),
+        repo_icon_size: clamp_knob(
+            core.get_f32(FIELD_SIDEBAR_REPO_ICON_SIZE, defaults.repo_icon_size),
+            defaults.repo_icon_size,
+            SIDEBAR_REPO_ICON_SIZE_MIN,
+            SIDEBAR_REPO_ICON_SIZE_MAX,
+        ),
         lrail_icon_size: core
             .get_f32(FIELD_LRAIL_ICON_SIZE, defaults.lrail_icon_size)
             .clamp(14.0, 24.0),
@@ -1076,7 +1109,7 @@ mod tests {
         let ui_node = tree.iter().find(|n| n.id == "vp-ui").expect("vp-ui node");
         assert_eq!(ui_node.component_id, "ui");
         assert_eq!(ui_node.label, "UI");
-        assert_eq!(ui_node.knob_count, 1);
+        assert_eq!(ui_node.knob_count, 2);
         let btn_node = ui_node
             .children
             .iter()
@@ -1092,14 +1125,23 @@ mod tests {
         bind_vp_editor_tree_fields(&mut core);
         assert_eq!(metrics_from_core(&core).ui_button_thickness, 3.0);
 
-        for target_id in ["vp-ui", "vp-ui-button"] {
-            let _ = core.apply_inbound(SurfaceInbound::SelectNode {
-                id: target_id.into(),
-            });
-            let sel = core.selection().expect("selection should be populated");
-            assert_eq!(sel.target_id, target_id);
-            assert_eq!(sel.field_ids, vec![FIELD_UI_BUTTON_THICKNESS.to_string()]);
-        }
+        let _ = core.apply_inbound(SurfaceInbound::SelectNode { id: "vp-ui".into() });
+        let ui_sel = core.selection().expect("vp-ui selection");
+        assert_eq!(ui_sel.target_id, "vp-ui");
+        assert_eq!(
+            ui_sel.field_ids,
+            vec![
+                FIELD_UI_BUTTON_THICKNESS.to_string(),
+                FIELD_SIDEBAR_REPO_ICON_SIZE.to_string(),
+            ]
+        );
+
+        let _ = core.apply_inbound(SurfaceInbound::SelectNode {
+            id: "vp-ui-button".into(),
+        });
+        let sel = core.selection().expect("selection should be populated");
+        assert_eq!(sel.target_id, "vp-ui-button");
+        assert_eq!(sel.field_ids, vec![FIELD_UI_BUTTON_THICKNESS.to_string()]);
 
         // 1..=16（step 1）の範囲でライブ反映・クランプされる
         let _ = core.apply_inbound(SurfaceInbound::Set {
@@ -1125,5 +1167,103 @@ mod tests {
             id: Some(FIELD_UI_BUTTON_THICKNESS.into()),
         });
         assert_eq!(metrics_from_core(&core).ui_button_thickness, 3.0);
+    }
+
+    // mem_1Ci6gTED4r5JnMDivWCFAA: Inspector sidebar.repo_icon.size（既定 26px, 14..=36px, step 1px）
+    #[test]
+    fn sidebar_repo_icon_size_knob_binds_to_sidebar_and_ui_trees_with_clamping_and_knob_parity() {
+        assert_eq!(FIELD_SIDEBAR_REPO_ICON_SIZE, "sidebar.repo_icon.size");
+        assert_eq!(DEFAULT_SIDEBAR_REPO_ICON_SIZE_PX, 26.0);
+        assert_eq!(SIDEBAR_REPO_ICON_SIZE_MIN, 14.0);
+        assert_eq!(SIDEBAR_REPO_ICON_SIZE_MAX, 36.0);
+        assert_eq!(EditorMetrics::default().repo_icon_size, 26.0);
+
+        let fields = vp_editor_fields(DEFAULT_SIDEBAR_WIDTH_PX);
+        let field = fields
+            .iter()
+            .find(|f| f.id == FIELD_SIDEBAR_REPO_ICON_SIZE)
+            .expect("sidebar.repo_icon.size field must be registered");
+        assert_eq!(field.label, "Repo Icon Size");
+        assert_eq!(field.initial, json!(26.0));
+        assert_eq!(field.group.as_deref(), Some("sidebar"));
+        assert_eq!(field.semantic, "layout");
+        let constraints = field.constraints.as_ref().expect("constraints");
+        assert_eq!(constraints.min, Some(14.0));
+        assert_eq!(constraints.max, Some(36.0));
+        assert_eq!(constraints.step, Some(1.0));
+        assert_eq!(constraints.unit.as_deref(), Some("px"));
+
+        // 全ツリーノードの knob_count が実 binding 数と 100% 一致する
+        let bindings = vp_editor_node_bindings();
+        fn assert_tree_knob_counts(
+            nodes: &[EditorTreeNode],
+            bindings: &[(&'static str, Vec<String>)],
+        ) {
+            for node in nodes {
+                let bound = bindings
+                    .iter()
+                    .find(|(id, _)| *id == node.id)
+                    .unwrap_or_else(|| panic!("missing binding for tree node {}", node.id));
+                assert_eq!(
+                    node.knob_count,
+                    bound.1.len(),
+                    "knob_count mismatch on {}",
+                    node.id
+                );
+                assert_tree_knob_counts(&node.children, bindings);
+            }
+        }
+        let tree = vp_editor_tree();
+        assert_tree_knob_counts(&tree, &bindings);
+
+        let sidebar_node = tree[0]
+            .children
+            .iter()
+            .find(|n| n.id == "vp-sidebar")
+            .expect("vp-sidebar node");
+        assert_eq!(sidebar_node.knob_count, 6);
+
+        let mut core = EditorHostCore::new(fields);
+        bind_vp_editor_tree_fields(&mut core);
+        assert_eq!(metrics_from_core(&core).repo_icon_size, 26.0);
+
+        for target_id in ["vp-sidebar", "vp-ui", "vp-ui-repo-icon"] {
+            let _ = core.apply_inbound(SurfaceInbound::SelectNode {
+                id: target_id.into(),
+            });
+            let sel = core.selection().expect("selection");
+            assert!(
+                sel.field_ids
+                    .contains(&FIELD_SIDEBAR_REPO_ICON_SIZE.to_string()),
+                "{target_id} must expose FIELD_SIDEBAR_REPO_ICON_SIZE"
+            );
+        }
+
+        // Cursor 風 29px に 1px step で合わせられ、values スナップショットにもそのまま乗る
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_SIDEBAR_REPO_ICON_SIZE.into(),
+            value: json!(29.0),
+        });
+        assert_eq!(metrics_from_core(&core).repo_icon_size, 29.0);
+        assert_eq!(core.get_f32(FIELD_SIDEBAR_REPO_ICON_SIZE, 0.0), 29.0);
+
+        // 下限 14px・上限 36px にクランプされる
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_SIDEBAR_REPO_ICON_SIZE.into(),
+            value: json!(8.0),
+        });
+        assert_eq!(metrics_from_core(&core).repo_icon_size, 14.0);
+
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_SIDEBAR_REPO_ICON_SIZE.into(),
+            value: json!(72.0),
+        });
+        assert_eq!(metrics_from_core(&core).repo_icon_size, 36.0);
+
+        // Reset で既定値 26px に戻る
+        let _ = core.apply_inbound(SurfaceInbound::Reset {
+            id: Some(FIELD_SIDEBAR_REPO_ICON_SIZE.into()),
+        });
+        assert_eq!(metrics_from_core(&core).repo_icon_size, 26.0);
     }
 }
