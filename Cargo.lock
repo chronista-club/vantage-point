@@ -11503,7 +11503,6 @@ dependencies = [
  "dirs",
  "dunce",
  "file-rotate",
- "flate2",
  "gpui",
  "gpui_platform",
  "ignore",

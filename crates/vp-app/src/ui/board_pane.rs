@@ -1393,7 +1393,8 @@ pub(crate) struct DrawioBoardState {
 }
 
 pub(crate) struct DrawioLiveSource {
-    pub(crate) mtime: std::time::SystemTime,
+    /// None は「次の見張りで必ず読み直す」（Reload）
+    pub(crate) mtime: Option<std::time::SystemTime>,
     pub(crate) content: String,
 }
 
@@ -2574,6 +2575,20 @@ impl DrawioBoardState {
         true
     }
 
+    /// Reload: 最新内容は残したまま（古い item.content に戻して余分に書き出さない）、次の見張りで必ず読み直し、
+    /// 今のページの書き出し結果（書き出し中を除く）を捨ててやり直す。
+    pub(crate) fn invalidate(&mut self, item_id: &str, render_key: &str) {
+        if let Some(live) = self.live.get_mut(item_id) {
+            live.mtime = None;
+        }
+        if !matches!(
+            self.renders.get(render_key),
+            Some(crate::drawio::DrawioRender::Pending)
+        ) {
+            self.renders.remove(render_key);
+        }
+    }
+
     /// board に無くなった item の状態を捨てる（元ファイルの全文を抱え続けない）。
     pub(crate) fn retain_items(&mut self, alive: &std::collections::HashSet<&str>) {
         self.live.retain(|id, _| alive.contains(id.as_str()));
@@ -2672,7 +2687,7 @@ impl VpShell {
                             st.watching = None;
                             return None;
                         }
-                        Some(st.live.get(&item_id).map(|l| l.mtime))
+                        Some(st.live.get(&item_id).and_then(|l| l.mtime))
                     })
                     .ok()
                     .flatten();
@@ -2686,11 +2701,13 @@ impl VpShell {
                 if let Ok(Ok(Some((mtime, content)))) = changed {
                     let id = item_id.clone();
                     let _ = this.update(cx, |shell, cx| {
-                        shell
-                            .board_ui
-                            .drawio
-                            .live
-                            .insert(id, DrawioLiveSource { mtime, content });
+                        shell.board_ui.drawio.live.insert(
+                            id,
+                            DrawioLiveSource {
+                                mtime: Some(mtime),
+                                content,
+                            },
+                        );
                         cx.notify();
                     });
                 }
@@ -2708,14 +2725,7 @@ impl VpShell {
         cx: &mut Context<Self>,
     ) {
         let state = &mut self.board_ui.drawio;
-        state.live.remove(item_id);
-        // 失敗した書き出しも（CLI を後から入れた等）やり直せるよう、今のページの結果を捨てる。
-        if !matches!(
-            state.renders.get(render_key),
-            Some(crate::drawio::DrawioRender::Pending)
-        ) {
-            state.renders.remove(render_key);
-        }
+        state.invalidate(item_id, render_key);
         // 見張りを張り直して即時に読む（古い見張りは世代違いで止まる）。
         state.stop_watch();
         cx.notify();
@@ -3240,7 +3250,7 @@ mod tests {
         state.live.insert(
             "d".into(),
             DrawioLiveSource {
-                mtime: std::time::SystemTime::UNIX_EPOCH,
+                mtime: Some(std::time::SystemTime::UNIX_EPOCH),
                 content: r#"<mxfile><diagram name="only"/></mxfile>"#.into(),
             },
         );
@@ -3309,6 +3319,40 @@ mod tests {
     }
 
     #[test]
+    fn reload_keeps_live_content_but_forces_reread_and_rerender() {
+        use crate::drawio::DrawioRender;
+        let mut state = DrawioBoardState::default();
+        state.live.insert(
+            "d".into(),
+            DrawioLiveSource {
+                mtime: Some(std::time::SystemTime::UNIX_EPOCH),
+                content: "<mxfile>new</mxfile>".into(),
+            },
+        );
+        state
+            .renders
+            .insert("k".into(), DrawioRender::Unavailable("失敗".into()));
+        state.renders.insert("busy".into(), DrawioRender::Pending);
+        state.invalidate("d", "k");
+        let live = state
+            .live
+            .get("d")
+            .expect("最新内容は残す（古い item.content に戻さない）");
+        assert_eq!(live.content, "<mxfile>new</mxfile>");
+        assert!(live.mtime.is_none(), "次の見張りで必ず読み直す");
+        assert!(
+            !state.renders.contains_key("k"),
+            "失敗した書き出しをやり直す"
+        );
+        state.invalidate("d", "busy");
+        assert_eq!(
+            state.renders.get("busy"),
+            Some(&DrawioRender::Pending),
+            "書き出し中は消さない"
+        );
+    }
+
+    #[test]
     fn drawio_state_forgets_items_that_left_the_board() {
         let mut state = DrawioBoardState::default();
         for id in ["keep", "gone"] {
@@ -3316,7 +3360,7 @@ mod tests {
             state.live.insert(
                 id.into(),
                 DrawioLiveSource {
-                    mtime: std::time::SystemTime::UNIX_EPOCH,
+                    mtime: Some(std::time::SystemTime::UNIX_EPOCH),
                     content: "x".into(),
                 },
             );

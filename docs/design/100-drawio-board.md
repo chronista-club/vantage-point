@@ -16,8 +16,8 @@ VP 内でのインライン編集はしない。
 - R-Rail `Code` では `.drawio` を XML テキストとして表示・Copy できる（中身はテキスト）
 - Board では各ページを SVG で閲覧し、ページ切替・ズーム・パンができる
 - 外部の draw.io で保存すると Board の表示が追従する
-- VP は外へ通信しない（Board の CSP `connect-src 'none'` を維持）。draw.io CLI が書き出し時に外から取りに行く恐れのある図は、
-  許可リスト型・fail-closed の判定で CLI に渡さない（§5）
+- VP は外へ通信しない（Board の CSP `connect-src 'none'` を維持）。draw.io CLI が書き出し時に図の外部参照を取りに行く通信は、
+  CLI のプロキシを VP の loopback の遮断口へ向けてすべて失敗させる（§5。`file://` は残るリスク）
 
 ## 1. 開く 3 入口
 
@@ -63,7 +63,8 @@ drawio item 選択
   ├─ DrawioBoardState::view(item)        … 元ファイルの最新内容 > item.content、ページ範囲に clamp、render_cache_key
   ├─ ensure_drawio_render (未書き出しなら)  … tokio spawn_blocking で drawio::render_page → 結果を renders に入れて notify
   │     ① キャッシュ <state>/scratch/drawio-board/<sha256>-p<N>.svg があれば使う
-  │     ② draw.io CLI があり、図に外部参照が無ければ --export --format svg --page-index <N+1> --theme light --timeout 60 で書き出す
+  │     ② draw.io CLI があれば --proxy-server=http://127.0.0.1:<sink> --proxy-bypass-list=<-loopback>
+       --export --format svg --page-index <N+1> --theme light --timeout 60 で書き出す（sink を開けなければ書き出さない）
   │     ③ 無ければ（または失敗）1 ページ目に限り元ファイル隣の <stem>.drawio.svg / <stem>.svg
   │     ④ それも無ければ Unavailable(理由) → ページ一覧と案内のカード
   ├─ ensure_drawio_watch (sourcePath があれば) … 1.5 秒ごとに mtime を見て、変われば読み直して live に入れる
@@ -84,8 +85,9 @@ drawio item 選択
 - **書き出しキャッシュ**のキーは書き出し設定の版（`EXPORT_SETTINGS_VERSION`、現在 `v2` = light 固定）+ 入力内容の SHA-256 + ページ番号。書き出すたびに新しい順 64 個へ剪定し、
   `<state>/scratch/` 配下なので 7 日より古いものは daemon の scratch GC も回収する。CLI への入力は内容ハッシュ名の一時
   `.drawio` を書いて渡し、書き出し後に消す
-- **追従**: 見張りは選択が他へ移る・Board を閉じる・Reload で止まる（世代カウンタ）。Reload は最新内容と今のページの
-  書き出し結果（書き出し中を除く）を捨てて即時に読み直す（失敗した書き出しや、後から draw.io を入れた時もやり直せる）
+- **追従**: 見張りは選択が他へ移る・Board を閉じる・Reload で止まる（世代カウンタ）。Reload は最新内容を残したまま
+  （古い item.content に戻して余分に書き出さない）mtime を無効にして即時に読み直し、今のページの書き出し結果（書き出し中を除く）を
+  捨ててやり直す（失敗した書き出しや、後から draw.io を入れた時もやり直せる）
 - 書き出しはバックグラウンド（tokio の blocking pool）で走り、UI スレッドは塞がない。結果の memo は 32 件に達したら
   書き出し中（Pending）以外を捨てる（同じキーの二重書き出しを防ぐ）。board から消えた item のページ選択・最新内容も捨てる
 
@@ -111,19 +113,24 @@ CLI の候補（`drawio_cli_candidates`）は macOS の `/Applications` と `~/A
 | daemon `show` / MCP `show`（`commands::pane::check_drawio_source_path`） | 絶対 path かつ `.drawio` / `.drawio.svg` / `.drawio.xml`。外れたら拒否して item を作らない。MCP がファイルを読む時は本文に `<mxfile` / `<mxGraphModel` があることも確かめる |
 | GUI の外部起動・見張り・隣の SVG 読み（`drawio::validate_source_path`） | 正規化（symlink を辿る）した先が `.drawio` 系の実在する通常ファイル。`.command` / `.app` を OS の関連付けで開かせない |
 
-- **外から取りに行く恐れのある図は CLI に渡さない**（`drawio::has_external_resource`、許可リスト型・fail-closed）。
-  draw.io CLI は Electron の別プロセスで Board の CSP が効かず、書き出し時に図の外部参照を取得する
-  （実測: `image=http://…` と HTML ラベルの `<img src>` を取りに行く）。判定は次のとおり。
-  - 調べる範囲: 図の**全属性と全テキスト**。圧縮形式の `<diagram>`（`encodeURIComponent` → raw deflate → base64）は展開して中も調べる。
-    除外は `link` 属性（クリック時の遷移先で、書き出しでは取得されない）だけ
-  - 正規化: HTML 実体参照（`&#104;` / `&#x68;` / 名前付き、二重 escape まで）・URL エンコード・CSS エスケープ（`\68`）を戻し、
-    小文字化して空白・制御文字を除く。`data:<mediatype>,<本体>` の本体は除く（base64 の `/` を `//` と取り違えない）
-  - 止める: `//`（`://` と protocol-relative）、`http:` `https:` `ftp:` `file:` `ws:` `wss:` `blob:` `javascript:`、`@import`、
-    `fontSource=`、`<script` `<iframe` `<frame` `<object` `<embed` `<link` `<base` `<meta`、`on…=` のイベントハンドラ
-  - 本文中の URL 文字列やラベル内の `<a href>` も区別せず止める（保守側に倒す）
-  - XML を読めない・圧縮図を展開できない時は判定できないので止める
-  止めた図は案内カードに理由を出し、1 ページ目は隣の SVG があればそれを見せる。macOS の `sandbox-exec` で CLI の通信を
-  塞ぐ案は、外向き IP を拒否すると Electron の書き出し自体が失敗（exit 1）したので採らない
+- **draw.io CLI の通信は VP の遮断口へ向けて、すべて失敗させる**（`drawio::NetworkSink` + `export_svg_args`）。
+  CLI は Electron の別プロセスで Board の CSP が効かず、書き出し時に図の外部参照（`image=http://…`、HTML ラベルの `<img src>` 等）を取得する。
+  そこで書き出しのたびに loopback に「受けた接続をすぐ切るだけ」の口を開き、Chromium のスイッチ
+  `--proxy-server=http://127.0.0.1:<port>` と `--proxy-bypass-list=<-loopback>`（localhost 宛ても bypass させない）で CLI の通信をそこへ向ける。
+  口を開けなければ CLI を走らせない。
+  - 実測（draw.io 32.8.0、macOS）: 直接の受け口と proxy 役の受け口を両方立てて書き出すと、`GET http://127.0.0.1:…`・
+    `GET http://localhost:…`・`CONNECT example.com:443` はすべて proxy 側に来て、直接の取得は 0 件。フラグ無しの対照では直接の取得が来る。
+    draw.io の GUI が起動中でも同じ（CLI の書き出しは自分のプロセスで走る）。書き出し自体は成功する
+  - 回帰: `real_cli_roundtrip_with_embedded_svg_and_light_theme`（`#[ignore]`、手動）が「直接の受け口に 1 件も来ないこと」を確かめる。
+    proxy の引数を外す変異でこのテストが落ちることも確認した
+  - **残るリスク**: `file://` の参照は proxy を通らない。macOS / Linux ではローカルファイルの読み込みにとどまるが、Windows の UNC
+    （`file://host/share/…`）は SMB で外へ出得る。WebRTC など proxy を通らない経路も、draw.io のラベルの HTML サニタイズに頼っている。
+    Windows / Linux の実機では proxy の効き目を未検証
+  - 採らなかった案:
+    - 図の文字列から外部参照を検出して CLI に渡さない方式。HTML 実体参照（ゼロ詰め・セミコロン無し）・CSS エスケープ・URL エンコード・
+      圧縮形式の表記揺れで、作り直すたびにすり抜け（実測で取得が起きた）と誤検出（圧縮図の base64 の `//`、SVG data URI の xmlns）、
+      日本語ラベルでの panic を出した
+    - macOS の `sandbox-exec` で外向き通信を拒否する方式。外向き IP を拒否すると（localhost だけ許しても）Electron の書き出し自体が exit 1 で失敗した
 - SVG は `<img>` として載せるので、SVG 内のスクリプトも外部リソースも実行・取得されない
 - ページ抽出は DTD を拒否する（外部エンティティを解決しない）
 
@@ -135,6 +142,8 @@ CLI の候補（`drawio_cli_candidates`）は macOS の `/Applications` と `~/A
 
 ## Status log
 
+- 2026-12-17: 外部参照の文字列検出を撤去し、CLI の通信を loopback の遮断口（`--proxy-server`）へ向ける方式に置き換え（§5、実測つき）。
+  Reload は最新内容を残して読み直す。
 - 2026-12-17: 外部参照の判定を許可リスト型・fail-closed に作り直し（実体参照・CSS エスケープ・`<object>`・イベントハンドラ等のすり抜け対策）。
 - 2026-12-17: 安全の境界（§5）を追加 — source_path の 2 段検査、外部参照のある図の CLI 書き出し停止、Windows の外部起動を explorer に。
 - 2026-12-17: 初版。R-Rail `Code` の XML 表示と図版導線、チャットリンクの振り分け、CLI `--file` / MCP `source_path`、

@@ -5,7 +5,7 @@
 //! - **actions**: CLI での SVG 書き出し（呼び出し側がバックグラウンドで走らせる）、キャッシュの剪定、外部アプリ起動
 //!
 //! VP 自身は外へ通信しない。draw.io CLI は書き出し時に図の外部参照（画像 URL・Web フォント等）を取りに行くので、
-//! `has_external_resource`（許可リスト型・fail-closed）が少しでも疑わしい図は CLI に渡さない。
+//! CLI の通信は `NetworkSink`（loopback の受けて切るだけの口）へ `--proxy-server` で向けて、すべて失敗させる。
 //! SVG は Board の子 WebView に `<img src="data:image/svg+xml;base64,…">` として渡すので、SVG 内のスクリプト・外部参照は
 //! 実行・取得されない（CSP `connect-src 'none'` も維持）。設計は docs/design/100-drawio-board.md。
 
@@ -88,282 +88,6 @@ pub fn validate_source_path(path: &Path) -> Result<PathBuf, String> {
         ));
     }
     Ok(canonical)
-}
-
-/// draw.io CLI に渡すと外から何かを取りに行く恐れがあるか（true なら CLI で書き出さない）。
-///
-/// 許可リスト型・fail-closed。CLI は Electron の別プロセスで、Board の CSP が効かないため。
-/// - 図（圧縮形式は展開した中身も）の**全属性と全テキスト**を調べる。除外は `link` 属性（クリック時の遷移先で、書き出しでは取得されない）だけ
-/// - 値は HTML 実体参照・URL エンコード・CSS エスケープを戻し、小文字化して空白を除いてから判定する。`data:` の埋め込み本体は除く
-/// - `//`（`://` と protocol-relative）・取得系スキーム・`@import`・`fontSource`・`javascript:`・取得や実行のできるタグ・
-///   `on…=` のイベントハンドラのどれかがあれば true。本文中の URL 文字列も区別せず true（保守側に倒す）
-/// - XML を読めない・圧縮図を展開できない時は判定できないので true
-#[must_use]
-pub fn has_external_resource(xml: &str) -> bool {
-    let Ok(mxfile) = normalize_mxfile(xml) else {
-        return true;
-    };
-    let Ok(doc) = parse_document(&mxfile) else {
-        return true;
-    };
-    !tree_is_offline_safe(&doc)
-}
-
-/// XML 木の全属性・全テキストが外部参照を持たないか（圧縮図は展開して再帰）。
-fn tree_is_offline_safe(doc: &roxmltree::Document<'_>) -> bool {
-    doc.descendants().all(|node| {
-        if node.is_text() {
-            return node.text().is_none_or(value_is_offline_safe);
-        }
-        if !node.is_element() {
-            return true;
-        }
-        let attrs_ok = node
-            .attributes()
-            .filter(|a| a.name() != "link")
-            .all(|a| value_is_offline_safe(a.value()));
-        if !attrs_ok {
-            return false;
-        }
-        let compressed = node.tag_name().name() == "diagram"
-            && !node.children().any(|c| c.is_element())
-            && node.text().is_some_and(|t| !t.trim().is_empty());
-        if !compressed {
-            return true;
-        }
-        // 圧縮図: 展開できなければ判定できない → 止める
-        let Some(inner) = node.text().and_then(inflate_drawio_diagram) else {
-            return false;
-        };
-        let Ok(inner_doc) = parse_document(&inner) else {
-            return false;
-        };
-        tree_is_offline_safe(&inner_doc)
-    })
-}
-
-/// 1 つの値（属性値・テキスト）が外部参照を持たないか（calculation）。
-fn value_is_offline_safe(value: &str) -> bool {
-    let decoded = css_unescape(&percent_decode(&decode_html_entities(value))).to_ascii_lowercase();
-    if has_event_handler(&decoded) {
-        return false;
-    }
-    let compact: String = decoded
-        .chars()
-        .filter(|c| !c.is_whitespace() && !c.is_control())
-        .collect();
-    let compact = strip_data_uris(&compact);
-    const DENY: [&str; 18] = [
-        "//",
-        "http:",
-        "https:",
-        "ftp:",
-        "file:",
-        "ws:",
-        "wss:",
-        "blob:",
-        "javascript:",
-        "@import",
-        "fontsource=",
-        "<script",
-        "<iframe",
-        "<object",
-        "<embed",
-        "<link",
-        "<base",
-        "<meta",
-    ];
-    !DENY.iter().any(|d| compact.contains(d)) && !compact.contains("<frame")
-}
-
-/// `on<文字>=`（イベントハンドラ属性）があるか。HTML ラベルのスクリプトは URL を組み立てて取得し得る。
-fn has_event_handler(lower: &str) -> bool {
-    let b = lower.as_bytes();
-    let mut i = 0;
-    while let Some(pos) = lower[i..].find("on") {
-        let at = i + pos;
-        let boundary = at == 0
-            || matches!(
-                b[at - 1],
-                b' ' | b'\t' | b'\n' | b'\r' | b'/' | b'"' | b'\'' | b'<'
-            );
-        let mut j = at + 2;
-        while j < b.len() && b[j].is_ascii_alphabetic() {
-            j += 1;
-        }
-        let mut k = j;
-        while k < b.len() && b[k].is_ascii_whitespace() {
-            k += 1;
-        }
-        if boundary && j > at + 2 && k < b.len() && b[k] == b'=' {
-            return true;
-        }
-        i = at + 2;
-    }
-    false
-}
-
-/// `data:<mediatype>,<payload>` の本体を取り除く（base64 の `/` を `//` と取り違えないため）。
-/// 本体は `;` `"` `'` `)` `<` `>` で終わる。`,` が無い `data:` は残す（判定に回す）。
-fn strip_data_uris(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(pos) = rest.find("data:") {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + 5..];
-        let Some(comma) = after.find(',') else {
-            out.push_str(&rest[pos..]);
-            return out;
-        };
-        // mediatype に終端文字が出たら data URI ではない
-        if after[..comma].contains(['"', '\'', ')', '<', '>']) {
-            out.push_str("data:");
-            rest = after;
-            continue;
-        }
-        let payload = &after[comma + 1..];
-        let end = payload
-            .find([';', '"', '\'', ')', '<', '>'])
-            .unwrap_or(payload.len());
-        rest = &payload[end..];
-    }
-    out.push_str(rest);
-    out
-}
-
-/// HTML の実体参照（`&#104;` / `&#x68;` / `&amp;` `&lt;` `&gt;` `&quot;` `&apos;` `&colon;` `&sol;` `&period;`）を戻す。
-/// 不明な名前はそのまま残す。二重 escape も戻せるよう、変化が止まるまで（最大 3 回）繰り返す。
-fn decode_html_entities(s: &str) -> String {
-    let mut cur = s.to_string();
-    for _ in 0..3 {
-        let next = decode_html_entities_once(&cur);
-        if next == cur {
-            break;
-        }
-        cur = next;
-    }
-    cur
-}
-
-fn decode_html_entities_once(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let tail = &rest[amp..];
-        let Some(semi) = tail[..tail.len().min(12)].find(';') else {
-            out.push('&');
-            rest = &tail[1..];
-            continue;
-        };
-        let name = &tail[1..semi];
-        let decoded = if let Some(num) = name.strip_prefix('#') {
-            let code = match num.strip_prefix(['x', 'X']) {
-                Some(hex) => u32::from_str_radix(hex, 16).ok(),
-                None => num.parse::<u32>().ok(),
-            };
-            code.and_then(char::from_u32)
-        } else {
-            match name.to_ascii_lowercase().as_str() {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                "colon" => Some(':'),
-                "sol" => Some('/'),
-                "period" => Some('.'),
-                _ => None,
-            }
-        };
-        match decoded {
-            Some(c) => {
-                out.push(c);
-                rest = &tail[semi + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &tail[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// CSS のエスケープ（`\68` + 任意の空白 1 つ、`\:` 等）を戻す。
-fn css_unescape(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] != '\\' || i + 1 >= chars.len() {
-            out.push(chars[i]);
-            i += 1;
-            continue;
-        }
-        let mut j = i + 1;
-        let mut hex = String::new();
-        while j < chars.len() && hex.len() < 6 && chars[j].is_ascii_hexdigit() {
-            hex.push(chars[j]);
-            j += 1;
-        }
-        if hex.is_empty() {
-            out.push(chars[i + 1]);
-            i += 2;
-            continue;
-        }
-        if let Some(c) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-            out.push(c);
-        }
-        if j < chars.len() && chars[j].is_whitespace() {
-            j += 1;
-        }
-        i = j;
-    }
-    out
-}
-
-/// draw.io の圧縮図を展開する（base64 → raw inflate → percent decode）。失敗は None。
-fn inflate_drawio_diagram(text: &str) -> Option<String> {
-    use base64::Engine as _;
-    use std::io::Read as _;
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.starts_with('<') {
-        return None;
-    }
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(trimmed.as_bytes())
-        .ok()?;
-    let mut inflated = Vec::new();
-    flate2::read::DeflateDecoder::new(raw.as_slice())
-        .take(16 * 1024 * 1024)
-        .read_to_end(&mut inflated)
-        .ok()?;
-    let encoded = String::from_utf8(inflated).ok()?;
-    Some(percent_decode(&encoded))
-}
-
-/// `%XX` を戻す（不正な並びはそのまま残す）。
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Some(b) = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .ok()
-                .and_then(|h| u8::from_str_radix(h, 16).ok())
-        {
-            out.push(b);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// `<mxfile>` の 1 ページ（`<diagram>`）。
@@ -504,8 +228,16 @@ pub fn find_drawio_cli(env: &CliEnv, exists: impl Fn(&Path) -> bool) -> Option<P
 
 /// `draw.io --export` の引数（page_index は 0 始まりで受け、CLI の 1 始まりへ直す）。
 #[must_use]
-pub fn export_svg_args(input: &Path, output: &Path, page_index: usize) -> Vec<OsString> {
+pub fn export_svg_args(
+    input: &Path,
+    output: &Path,
+    page_index: usize,
+    proxy_port: u16,
+) -> Vec<OsString> {
     vec![
+        // Chromium のスイッチ。図の外部参照（http / https / ws、localhost 宛ても）をすべて VP の sink に向けて失敗させる。
+        format!("--proxy-server=http://127.0.0.1:{proxy_port}").into(),
+        "--proxy-bypass-list=<-loopback>".into(),
         "--export".into(),
         "--format".into(),
         "svg".into(),
@@ -590,10 +322,6 @@ pub fn render_page(
         return DrawioRender::Svg(svg);
     }
     let cli_error = match cli {
-        Some(_) if has_external_resource(content) => Some(
-            "外部参照の恐れ（URL・スクリプト等）があるか中身を確かめられないため、オフラインでの書き出しを止めました。draw.io で開いて確認してください"
-                .to_string(),
-        ),
         Some(cli) => match export_with_cli(cli, content, page_index, &key, cache_dir) {
             Ok(svg) => return DrawioRender::Svg(svg),
             Err(e) => Some(e),
@@ -629,12 +357,21 @@ fn export_with_cli(
     std::fs::create_dir_all(cache_dir).map_err(|e| format!("キャッシュを作れません: {e}"))?;
     let input = cache_dir.join(format!("{key}.drawio"));
     let output = cache_dir.join(format!("{key}.svg"));
+    // sink を開けなければ CLI を走らせない（通信を塞げない状態で書き出さない）。
+    let sink = NetworkSink::start().map_err(|e| format!("通信の遮断口を開けません: {e}"))?;
     std::fs::write(&input, mxfile).map_err(|e| format!("一時ファイルを書けません: {e}"))?;
     let result = std::process::Command::new(cli)
-        .args(export_svg_args(&input, &output, page_index))
+        .args(export_svg_args(&input, &output, page_index, sink.port()))
         .stdin(std::process::Stdio::null())
         .output();
     let _ = std::fs::remove_file(&input);
+    if sink.hits() > 0 {
+        tracing::debug!(
+            hits = sink.hits(),
+            "draw.io 書き出し中の外部取得を遮断しました"
+        );
+    }
+    drop(sink);
     let status = result.map_err(|e| format!("draw.io CLI を起動できません: {e}"))?;
     if !status.status.success() {
         let stderr = String::from_utf8_lossy(&status.stderr);
@@ -647,6 +384,68 @@ fn export_with_cli(
         .map_err(|e| format!("書き出した SVG を読めません: {e}"))?;
     prune_cache(cache_dir, RENDER_CACHE_KEEP);
     Ok(svg)
+}
+
+/// draw.io CLI の通信の行き先にする loopback の受け口。受けた接続はすぐ切る（= プロキシとして何も中継しない）。
+/// Electron（Chromium）の `--proxy-server` をここへ向けると、図の外部参照の取得はすべて失敗する。
+/// 文字列で外部参照を検出する方式は、実体参照・エスケープ・圧縮の表記揺れですり抜けと誤検出を繰り返したので採らない。
+pub struct NetworkSink {
+    port: u16,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl NetworkSink {
+    pub fn start() -> std::io::Result<Self> {
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (stop_t, hits_t) = (stop.clone(), hits.clone());
+        let handle = std::thread::Builder::new()
+            .name("drawio-net-sink".into())
+            .spawn(move || {
+                for conn in listener.incoming() {
+                    if stop_t.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Ok(conn) = conn {
+                        hits_t.fetch_add(1, Ordering::SeqCst);
+                        let _ = conn.shutdown(std::net::Shutdown::Both);
+                    }
+                }
+            })?;
+        Ok(Self {
+            port,
+            stop,
+            hits,
+            handle: Some(handle),
+        })
+    }
+
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// 遮断した接続の数。
+    #[must_use]
+    pub fn hits(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for NetworkSink {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        // accept で寝ているスレッドを起こす（起こした接続は数えない）
+        let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 /// キャッシュディレクトリのファイルを新しい順に `keep` 個だけ残す。
@@ -754,6 +553,8 @@ pub fn open_externally(path: &Path) -> Result<(), String> {
             .status()
         {
             Ok(status) if status.success() => return Ok(()),
+            // explorer.exe は開けても終了コード 1 を返すことが多い。起動できた時点で成功とみなす。
+            Ok(_) if step.program == "explorer.exe" => return Ok(()),
             Ok(status) => last_err = format!("{:?} が {status} で終了", step.program),
             Err(e) => last_err = format!("{:?} を起動できません: {e}", step.program),
         }
@@ -801,135 +602,24 @@ mod tests {
     }
 
     #[test]
-    fn external_resources_are_detected_in_plain_and_compressed_diagrams() {
-        let plain_img = r#"<mxfile><diagram><mxGraphModel><root><mxCell style="shape=image;image=https://evil.example/x.png;"/></root></mxGraphModel></diagram></mxfile>"#;
-        assert!(has_external_resource(plain_img));
-        let html_label = r#"<mxfile><diagram><mxGraphModel><root><mxCell value="&lt;img src=&quot;http://x/y.png&quot;&gt;"/></root></mxGraphModel></diagram></mxfile>"#;
-        assert!(has_external_resource(html_label));
-        let file_ref = r#"<mxfile><diagram><mxGraphModel><root><mxCell style="image=file:///etc/x.png"/></root></mxGraphModel></diagram></mxfile>"#;
-        assert!(has_external_resource(file_ref));
-
-        // リンク（link 属性）や本文の URL 文字列は取得されないので止めない
-        // link 属性（クリック時の遷移先）は書き出しで取得されないので止めない
-        let link_only = r#"<mxfile><diagram><mxGraphModel><root><mxCell value="see docs" link="https://example.com"/></root></mxGraphModel></diagram></mxfile>"#;
-        assert!(!has_external_resource(link_only));
-        // 本文の URL 文字列は区別せず止める（保守側。案内カードと隣の SVG で見せる）
-        let url_text = r#"<mxfile><diagram><mxGraphModel><root><mxCell value="see https://example.com"/></root></mxGraphModel></diagram></mxfile>"#;
-        assert!(has_external_resource(url_text));
-        // data: の埋め込み画像はオフラインで描ける
-        let svg_image = r#"<mxfile><diagram><mxGraphModel><root><mxCell value="&lt;svg&gt;&lt;image xlink:href=&quot;https://x/y.png&quot;/&gt;&lt;/svg&gt;"/></root></mxGraphModel></diagram></mxfile>"#;
-        assert!(
-            has_external_resource(svg_image),
-            "<image href> は取得される"
-        );
-        let anchor = r#"<mxfile><diagram><mxGraphModel><root><mxCell value="&lt;a href=&quot;https://x&quot;&gt;x&lt;/a&gt;"/></root></mxGraphModel></diagram></mxfile>"#;
-        assert!(
-            has_external_resource(anchor),
-            "ラベル内の URL は区別せず止める"
-        );
-        let data_img = r#"<mxfile><diagram><mxGraphModel><root><mxCell style="image=data:image/png,AAAA;"/></root></mxGraphModel></diagram></mxfile>"#;
-        assert!(!has_external_resource(data_img));
-
-        // フォントの取得元（URL エンコードされて style に入る）
-        let font = r#"<mxfile><diagram><mxGraphModel><root><mxCell style="fontFamily=Roboto;fontSource=https%3A%2F%2Ffonts.googleapis.com%2Fcss%3Ffamily%3DRoboto;"/></root></mxGraphModel></diagram></mxfile>"#;
-        assert!(has_external_resource(font));
-        let encoded_img = r#"<mxfile><diagram><mxGraphModel><root><mxCell style="image=https%3A%2F%2Fevil.example%2Fx.png"/></root></mxGraphModel></diagram></mxfile>"#;
-        assert!(has_external_resource(encoded_img));
-
-        // draw.io の圧縮形式（encodeURIComponent → raw deflate → base64）の中も見る
-        let inner = r#"<mxGraphModel><root><mxCell style="image=https://evil.example/x.png"/></root></mxGraphModel>"#;
-        let compressed = compress_like_drawio(inner);
-        let packed = format!(r#"<mxfile><diagram name="p">{compressed}</diagram></mxfile>"#);
-        assert!(has_external_resource(&packed));
-        let clean = compress_like_drawio("<mxGraphModel><root/></mxGraphModel>");
-        assert!(!has_external_resource(&format!(
-            r#"<mxfile><diagram>{clean}</diagram></mxfile>"#
-        )));
-    }
-
-    #[test]
-    fn known_detector_bypasses_are_caught() {
-        let wrap = |cell: &str| {
-            format!(
-                r#"<mxfile><diagram><mxGraphModel><root>{cell}</root></mxGraphModel></diagram></mxfile>"#
-            )
-        };
-        let cases = [
-            // HTML ラベルの別の取得口
-            r#"<mxCell value="&lt;object data=&quot;http://x/a&quot;&gt;"/>"#,
-            r#"<mxCell value="&lt;link rel=stylesheet href=&quot;x.css&quot;&gt;"/>"#,
-            r#"<mxCell value="&lt;iframe srcdoc=&quot;x&quot;&gt;"/>"#,
-            r#"<mxCell value="&lt;script&gt;fetch('ht'+'tp:')&lt;/script&gt;"/>"#,
-            r#"<mxCell value="&lt;img src=x onerror=&quot;fetch(location)&quot;&gt;"/>"#,
-            r#"<mxCell value="&lt;a href=&quot;javascript:void(0)&quot;&gt;x&lt;/a&gt;"/>"#,
-            // `=` の前後の空白・実体参照・CSS エスケープ・URL エンコードした斜線
-            r#"<mxCell value="&lt;img src = &quot;http://x/a.png&quot;&gt;"/>"#,
-            r#"<mxCell value="&lt;img src=&quot;&amp;#104;ttp:&amp;#47;&amp;#47;x/a.png&quot;&gt;"/>"#,
-            r#"<mxCell value="&lt;div style=&quot;background:url(8ttpsa ff x/a.png)&quot;&gt;"/>"#,
-            r#"<mxCell style="image=https%3A%2F%2Fx%2Fa.png"/>"#,
-            // protocol-relative
-            r#"<mxCell style="image=//x/a.png"/>"#,
-        ];
-        for cell in cases {
-            assert!(has_external_resource(&wrap(cell)), "すり抜け: {cell}");
+    fn network_sink_accepts_and_drops_connections_then_stops() {
+        let sink = NetworkSink::start().expect("loopback に bind できる");
+        let port = sink.port();
+        assert_ne!(port, 0);
+        for _ in 0..2 {
+            let mut conn = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            // 受けた側はすぐ切る（読むと EOF か reset）
+            conn.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut buf = [0u8; 8];
+            let _ = std::io::Read::read(&mut conn, &mut buf);
         }
-        // base64 の `//` を含む data: 画像は止めない
-        let data_b64 = wrap(
-            r#"<mxCell value="&lt;img src=&quot;data:image/png;base64,iVBO//8AAA//+/=&quot;&gt;"/>"#,
-        );
-        assert!(!has_external_resource(&data_b64));
-        let data_style = wrap(r#"<mxCell style="image=data:image/png,iVBO//8AAA//;"/>"#);
-        assert!(!has_external_resource(&data_style));
-    }
-
-    #[test]
-    fn unverifiable_diagrams_fail_closed() {
-        assert!(has_external_resource("<mxfile"), "読めない XML は止める");
-        assert!(
-            has_external_resource(r#"<mxfile><diagram>not-base64-deflate!!</diagram></mxfile>"#),
-            "展開できない圧縮図は止める"
-        );
-        assert!(
-            !has_external_resource(
-                r#"<mxfile><diagram name="p"><mxGraphModel><root/></mxGraphModel></diagram></mxfile>"#
-            ),
-            "外部参照の無い図は通す"
-        );
-    }
-
-    #[test]
-    fn external_resources_stop_the_cli_export() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = dir.path().join("cache");
-        let xml = r#"<mxfile><diagram><mxGraphModel><root><mxCell style="image=https://evil.example/x.png"/></root></mxGraphModel></diagram></mxfile>"#;
-        // CLI を渡しても実行しない（実在しない path なので、実行すれば起動失敗の理由になる）
-        let bogus = dir.path().join("no-such-drawio");
-        match render_page(xml, 0, None, Some(&bogus), &cache) {
-            DrawioRender::Unavailable(reason) => {
-                assert!(reason.contains("外部参照"), "理由: {reason}")
-            }
-            other => panic!("unexpected {other:?}"),
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while sink.hits() < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-    }
-
-    /// テスト用: draw.io の圧縮形式を作る。
-    fn compress_like_drawio(xml: &str) -> String {
-        use base64::Engine as _;
-        use std::io::Write as _;
-        let encoded: String = xml
-            .bytes()
-            .map(|b| {
-                if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
-                    (b as char).to_string()
-                } else {
-                    format!("%{b:02X}")
-                }
-            })
-            .collect();
-        let mut enc =
-            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-        enc.write_all(encoded.as_bytes()).unwrap();
-        base64::engine::general_purpose::STANDARD.encode(enc.finish().unwrap())
+        assert_eq!(sink.hits(), 2, "受けた接続を数える");
+        drop(sink); // スレッドが止まって join できる（ハングしない）
     }
 
     #[test]
@@ -1129,7 +819,7 @@ mod tests {
 
     #[test]
     fn export_args_use_one_based_page_index() {
-        let args = export_svg_args(Path::new("/c/in.drawio"), Path::new("/c/out.svg"), 1);
+        let args = export_svg_args(Path::new("/c/in.drawio"), Path::new("/c/out.svg"), 1, 40123);
         let args: Vec<String> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -1144,6 +834,9 @@ mod tests {
             args.windows(2).any(|w| w == ["--theme", "light"]),
             "白い紙に載せるので light 固定"
         );
+        // 通信はすべて VP の sink（loopback）に向ける。localhost も bypass させない。Chromium のスイッチは先頭に置く
+        assert_eq!(args[0], "--proxy-server=http://127.0.0.1:40123");
+        assert_eq!(args[1], "--proxy-bypass-list=<-loopback>");
     }
 
     #[test]
@@ -1268,6 +961,23 @@ mod tests {
         assert_eq!(
             pages.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
             ["One", "Two"]
+        );
+
+        // 3) 図の外部参照は直接取りに行かない（sink へ向くだけ）。直接の受け口に 1 件も来ないこと
+        let direct = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        direct.set_nonblocking(true).unwrap();
+        let dport = direct.local_addr().unwrap().port();
+        let fetching = format!(
+            r#"<mxfile><diagram name="p"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/><mxCell id="2" value="&lt;img src=&quot;http://127.0.0.1:{dport}/a.png&quot;&gt;" style="html=1;shape=image;image=http://localhost:{dport}/b.png;" vertex="1" parent="1"><mxGeometry x="0" y="0" width="80" height="40" as="geometry"/></mxCell></root></mxGraphModel></diagram></mxfile>"#
+        );
+        let net_cache = dir.path().join("net-cache");
+        assert!(matches!(
+            render_page(&fetching, 0, None, Some(&cli), &net_cache),
+            DrawioRender::Svg(_)
+        ));
+        assert!(
+            direct.accept().is_err(),
+            "draw.io CLI が図の URL を直接取りに行った"
         );
 
         // 2) render_page は 2 ページ目を light で書き出し、.drawio.svg を入力にしても描ける
