@@ -151,12 +151,12 @@ pub(crate) fn resolve_lane_rack_transport(
     }
 }
 
-/// transport の点灯。`CYC` は Inspector が開いている間だけ点ける（実機 nanoKONTROL2 の CYCLE LED と同じ）。
+/// transport の点灯。`CYC` は Editor Mode が On の間だけ点ける（実機 nanoKONTROL2 の CYCLE LED と同じ条件）。
 /// 再生系は VP に状態が無いので消灯のまま。
 #[must_use]
-pub(crate) fn lane_rack_transport_state(inspector_open: bool) -> ChannelTransportState {
+pub(crate) fn lane_rack_transport_state(editor_open: bool) -> ChannelTransportState {
     ChannelTransportState {
-        cycle_active: inspector_open,
+        cycle_active: editor_open,
         ..ChannelTransportState::default()
     }
 }
@@ -305,21 +305,15 @@ pub(crate) fn render_lane_rack_section(
     let link = lane_rack_link_state(midi_view, &shell.ui.sidebar_state.devices);
     let folded = lane_rack_folded(&link, shell.devices_panel.lane_rack_fold_override);
     let link_kind = lane_rack_link_kind(&link);
-    // `toggle_editor_mode` と同じ判定（R-Peek の Inspector が開いている、または Editor Mode On）
-    let inspector_open = matches!(
-        super::midi_navigation::inspector_toggle_action(
-            shell.rrail_ui.expanded(super::rrail::RrailTab::Inspector),
-            shell.editor_host.read(cx).mode(),
-        ),
-        super::midi_navigation::InspectorToggleAction::Close
-    );
+    // 実機 nanoKONTROL2 の CYCLE LED と同じく Editor Mode だけを見る（`sync_midi_feedback` の `editor_open`）
+    let editor_open = shell.editor_host.read(cx).mode() == creo_ui_gpui::EditorMode::On;
 
     let rack = LaneRack::new("devices-lane-rack", channels)
         .labels(ChannelRackLabels::vp_lane())
         .layout(ChannelRackLayout::CompactStacked)
         .link_state(link)
         .folded(folded)
-        .transport(lane_rack_transport_state(inspector_open))
+        .transport(lane_rack_transport_state(editor_open))
         .on_channel_button(cx.listener(
             |shell, &(channel, role): &(u8, ChannelButtonRole), _win, cx| {
                 if let Some(cmd) = resolve_lane_rack_button(channel, role) {
@@ -603,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn transport_lights_only_cycle_while_inspector_is_open() {
+    fn transport_lights_only_cycle_while_editor_mode_is_on() {
         let open = lane_rack_transport_state(true);
         assert!(open.cycle_active && !open.playing && !open.recording && !open.stopped);
         assert_eq!(
