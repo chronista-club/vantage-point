@@ -10,14 +10,18 @@
 //! - **操作（rack → VP）**: strip の `S` / `R` と transport を [`LaneRackCommand`] に解決し
 //!   （[`resolve_lane_rack_button`] / [`resolve_lane_rack_transport`]）、`VpShell` の既存の入口
 //!   （`select_pin_by_number` / `select_midi_target_lane` / `click_session_tab` / `pin_lane_to_first_free_slot` /
-//!   `toggle_editor_mode`）へ流す。割り当ては実機 nanoKONTROL2 の builtin Luau（`S` = ピン選択、
-//!   `TRACK ◀ ▶` = Lane 移動、`CYCLE` = Editor 開閉、`R` = 注意の点灯）に揃える。
+//!   `toggle_editor_mode`）へ流す。`S` / `LANE ◀ ▶` / `CYC` は実機 nanoKONTROL2 の builtin Luau
+//!   （`S` = ピン選択、`TRACK ◀ ▶` = Lane 移動、`CYCLE` = Editor 開閉）に揃える。`R`（入力待ちの点灯と移動）・
+//!   `SESSION ◀ ▶`・`SET` は builtin に無い VP 独自の操作。
+//! - Devices 表示中、実機 nanoKONTROL2 への投影（`build_fleet_feedback`）は active Lane を持たず、実機の
+//!   `TRACK ◀ ▶` も `resolve_step_lane`（起点なし）を使う。画面の Rack だけが直前の Lane を基準にする。
 //!
 //! 語彙は VP の `Lane` / `Session` だけを使う（`Track` / `Marker` は出さない）。
 
 use creo_ui_gpui::{
     ChannelButtonRole, ChannelRackLabels, ChannelRackLayout, ChannelStripSpec,
-    ChannelTransportAction, CreoRack, LaneRack, PresenceState, RackLinkState, tokens::Rgb,
+    ChannelTransportAction, ChannelTransportState, CreoRack, LaneRack, PresenceState,
+    RackLinkState, tokens::Rgb,
 };
 use gpui::{AnyElement, Context, IntoElement};
 use std::collections::HashMap;
@@ -49,8 +53,8 @@ pub(crate) enum LaneRackCommand {
     ToggleEditor,
 }
 
-/// 1U 折りたたみの手動指定。指定した時の Link 種別の間だけ効き、種別が変わった時点で捨てる
-/// （[`reconcile_lane_rack_fold_override`]）。
+/// 1U 折りたたみの手動指定。Devices を表示している間、かつ指定した時の Link 種別の間だけ効く。
+/// 種別が変わった時点（[`reconcile_lane_rack_fold_override`]）と、Devices を開き直した時（`select_section`）に捨てる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LaneRackFoldOverride {
     pub(crate) folded: bool,
@@ -144,6 +148,16 @@ pub(crate) fn resolve_lane_rack_transport(
         ChannelTransportAction::SetMarker => Some(LaneRackCommand::PinFocusToFreeSlot),
         ChannelTransportAction::ToggleCycle => Some(LaneRackCommand::ToggleEditor),
         _ => None,
+    }
+}
+
+/// transport の点灯。`CYC` は Inspector が開いている間だけ点ける（実機 nanoKONTROL2 の CYCLE LED と同じ）。
+/// 再生系は VP に状態が無いので消灯のまま。
+#[must_use]
+pub(crate) fn lane_rack_transport_state(inspector_open: bool) -> ChannelTransportState {
+    ChannelTransportState {
+        cycle_active: inspector_open,
+        ..ChannelTransportState::default()
     }
 }
 
@@ -291,12 +305,21 @@ pub(crate) fn render_lane_rack_section(
     let link = lane_rack_link_state(midi_view, &shell.ui.sidebar_state.devices);
     let folded = lane_rack_folded(&link, shell.devices_panel.lane_rack_fold_override);
     let link_kind = lane_rack_link_kind(&link);
+    // `toggle_editor_mode` と同じ判定（R-Peek の Inspector が開いている、または Editor Mode On）
+    let inspector_open = matches!(
+        super::midi_navigation::inspector_toggle_action(
+            shell.rrail_ui.expanded(super::rrail::RrailTab::Inspector),
+            shell.editor_host.read(cx).mode(),
+        ),
+        super::midi_navigation::InspectorToggleAction::Close
+    );
 
     let rack = LaneRack::new("devices-lane-rack", channels)
         .labels(ChannelRackLabels::vp_lane())
         .layout(ChannelRackLayout::CompactStacked)
         .link_state(link)
         .folded(folded)
+        .transport(lane_rack_transport_state(inspector_open))
         .on_channel_button(cx.listener(
             |shell, &(channel, role): &(u8, ChannelButtonRole), _win, cx| {
                 if let Some(cmd) = resolve_lane_rack_button(channel, role) {
@@ -333,8 +356,9 @@ impl VpShell {
         )
     }
 
-    /// LNX / device の状態が届いた後に呼ぶ。nanoKONTROL2 の Link 種別が変わっていたら折りたたみの手動指定を捨てる。
-    /// Devices を表示していない間の抜き差しも拾うため、描画ではなく event の処理側で行う。
+    /// LNX / device の状態が届いた後に呼ぶ（`handle_event_batch`）。nanoKONTROL2 の Link 種別が変わっていたら
+    /// 折りたたみの手動指定を捨てる。Devices を表示していない間は LNX snapshot が更新されないので、
+    /// その間の抜き差しは Devices を開き直した時に指定ごと捨てて扱う（`select_section`）。
     pub(crate) fn reconcile_lane_rack_fold(&mut self) {
         if self.devices_panel.lane_rack_fold_override.is_none() {
             return;
@@ -576,6 +600,16 @@ mod tests {
         ] {
             assert_eq!(resolve_lane_rack_transport(action), None, "{action:?}");
         }
+    }
+
+    #[test]
+    fn transport_lights_only_cycle_while_inspector_is_open() {
+        let open = lane_rack_transport_state(true);
+        assert!(open.cycle_active && !open.playing && !open.recording && !open.stopped);
+        assert_eq!(
+            lane_rack_transport_state(false),
+            ChannelTransportState::default()
+        );
     }
 
     #[test]

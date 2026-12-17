@@ -1015,6 +1015,9 @@ impl VpShell {
         self.actions_panel.scoped_repo_notice = None;
         self.settings_panel.confirm_daemon_restart = false;
         if section == NavSection::Devices && prev != NavSection::Devices {
+            // Lane Rack の折りたたみの手動指定は Devices を表示している間だけ。開き直したら自動に戻す
+            // （表示していない間の抜き差しは LNX snapshot が更新されず、種別の変化を拾えないため）
+            self.devices_panel.lane_rack_fold_override = None;
             self.remember_active_lane_for_devices();
             self.send_sidebar_ipc(r#"{"t":"devices:select"}"#);
             self.sync_inspector_active_lane(cx);
