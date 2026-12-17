@@ -9,6 +9,7 @@ pub mod buffer;
 pub mod devices_panel;
 pub mod editor_host;
 pub mod lane_hud;
+pub mod lane_rack;
 pub mod lane_switcher;
 pub mod lanes_atlases;
 pub mod lanes_layers;
