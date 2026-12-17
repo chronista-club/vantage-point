@@ -1,7 +1,7 @@
 # 98. Chains — 明示 `.luau` の輪（nostos の螺旋）を繋ぐ永続 FSM と R-Peek / Bottom Edge
 
 > **Status**: Draft
-> **Task**: `mem_1Ci21uKpKz4joboe6mDJky`（初版）、`mem_1Ci2rXQyxyEYBV4rpEZqZx`（nostos 化・launchd detached・脱 Ruby）、`mem_1Ci64b55AYkoVgqnfJrdde`（`.vp.kdl` 標準 9 本と Reborn 承認ゲート）
+> **Task**: `mem_1Ci21uKpKz4joboe6mDJky`（初版）、`mem_1Ci2rXQyxyEYBV4rpEZqZx`（nostos 化・launchd detached・脱 Ruby）、`mem_1Ci64b55AYkoVgqnfJrdde`（`.vp.kdl` 標準 9 本と Reborn 承認ゲート）、`mem_1Ci65ZtwKKtDytdGo1Vpnv`（nostos GUI 造形・航跡 `trace`・7日/4件履歴 GC・3段レイアウト）
 > **対象**: `crates/vp-chains/`、`crates/vantage-point/src/commands/chain.rs`、`crates/vantage-point/src/mcp/chain.rs`、`crates/vp-app/src/ui/rrail_chains.rs`、`crates/vp-app/src/ui/status_strip.rs`、`.vp.kdl`、`scripts/chains/*.luau`、`scripts/chains/steps.rb`、`.mise/tasks/app/swap`、`.mise/tasks/app/swap-detached`
 
 ## Abstract
@@ -122,7 +122,8 @@ return {
 `VP_CHAIN_ROUND` / `VP_CHAIN_CEILING` / `VP_CHAIN_STATE_DIR` / `VP_CHAIN_BIN` を足す。
 
 `ChainRun`（永続、version 1）: spec のスナップショット（phase の繋ぎ方・`links` も焼き込む）、`state`、時刻、
-`worker_pid`、`launchd_label`、`log_path`、`notify_to`、`lease_until_ms`、`resume_at`、`resumed_at_ms`、`link_depth`。
+`worker_pid`、`launchd_label`、`log_path`、`notify_to`、`lease_until_ms`、`resume_at`、`resumed_at_ms`、`link_depth`、
+航跡 `trace`（実際に通過した輪・周・結末のステップ列 `Vec<TraceStep>`、上限 `MAX_TRACE_STEPS = 512`）。
 run id は `[A-Za-z0-9_-]{1,64}`（`valid_run_id`）。slot の lock ファイル名は `sanitize_slot`。
 
 ### 状態ファイル `runs/<run_id>.kdl`
@@ -138,6 +139,11 @@ run (run-id)"0001797306312671-1a2b3c4d" chain=review slot=review version=1 link-
     worker (pid)51234
     notify (wire-addr)"agent@vantage-point/lane"
     link test
+    trace {
+        (reborn)step phase=(phase-index)0
+        (reborn)step phase=(phase-index)0 round=(round)2
+        (reborn)step phase=(phase-index)0 round=(round)3
+    }
     phase fix label=fix max-rounds=(round)3 reborn-exit=(exit-code)75 on-failed=triage {
         cmd ./fix.sh
     }
@@ -148,7 +154,9 @@ run (run-id)"0001797306312671-1a2b3c4d" chain=review slot=review version=1 link-
 - `(running)state phase=… round=(round)2 ceiling=(round)3`。round / ceiling が 1 なら書かない（旧形式の `(running)state phase=1` は 1 周目・上限 1 として読む）
 - `(reborn)state ["注記"] phase=… round=… ceiling=…` は 3 つとも必ず書く。`(failed)state` は `round=` を持てる
 - `resume phase=… round=… ceiling=…`（Queued の run の続きの位置）、`link "<chain id>"`（1 件 1 ノード）、
+  `trace { (entered|done|reborn|failed)step phase=… [round=…] }`（航跡が空なら `trace` ごと書かず、`round=1` は省略）、
   run の `link-depth=N`、timestamps の `resumed=`、phase の `max-rounds=` / `reborn-exit=` / `on-done=` / `on-failed=` は既定値なら書かない
+- `trace` の無い旧 `.kdl` / `.json` は空の `trace` として読み、GUI 側は従来の位置ベース表示へフォールバックする。`trace` 直下の知らない子ノードも前方互換で読み飛ばす
 - 値の型注釈（`(epoch-ms)` / `(path)` / `(pid)` / `(round)` など）は読む時は省略できる。付いていて名前が違えば `Corrupt`。round / ceiling / max-rounds の 0 も `Corrupt`
 - `Option` の欄・空の `cmd` / `env`・`detached=#false` は書かない。知らないノードは読み飛ばす
 - `env` は 1 組 1 ノードの引数形式（`env "KEY" "VALUE"`）。property 名にできない key も往復する
@@ -189,6 +197,7 @@ run (run-id)"0001797306312671-1a2b3c4d" chain=review slot=review version=1 link-
 - `begin` の phase id は表示名から作り、被ったら接尾辞を足して一意にする。`--max-rounds` は全 phase に効く
 - 止まった遷移（active → active でない: 終状態か一時停止）だけが `notify_to` へ `vp chain notify` を起こす。判定は lock の中、起動は lock を放したあと。resume して再び止まれば、新しい停止としてもう一度知らせる
 - 生存確認は観測と判定を分ける。pid が生きていれば launchd は見ない。観測できないものは死んだと決めつけない。Windows の `OpenProcess` が `ERROR_ACCESS_DENIED` のときは生きている。居ない process の `ERROR_INVALID_PARAMETER` だけを死んでいるとする
+- 履歴保持と自動 GC（`ChainStore::prune_default_history`）: `(repo_root, chain_id)` ごとに、終了済み（`is_settled()`: `Succeeded` / `Failed` / `Cancelled`）の run は **直近 7 日間（`CHAIN_HISTORY_TTL_MS`）以内 かつ 新しい順に最大 4 件（`MAX_HISTORY_PER_CHAIN = 4`）** だけを保持し、5 件目以降または 7 日超の終了済み run（`.kdl` / 旧 `.json`）・既定ログ・lock・detached 退避物（および対応する run ファイルを持たない孤立退避物）を worker 終了時と GUI 再読込時に掃除する。`Queued` / `Running` / `Reborn`（一時停止）は経過時間や件数にかかわらず絶対に削除しない
 
 ## detached — launchd の job としての worker（macOS）
 
@@ -225,14 +234,18 @@ body は `category: command`、`kind: event`、`source: vp-chain`。command な�
 
 ## R-Peek Chains と Bottom Edge
 
-- Chains タブは run の phase を鎖トラックで描く。走っているリンクだけ `vp-rhythm` のスイープを載せる
-- 一時停止した輪（`ChainNode::Reborn`）は warning 色の二重の輪で止まる。周を回る輪は進み具合の pill に `R2/3` を添え、一時停止は先頭に `↻`
-- Execution Queue は Queued / Running / 一時停止の run を先に並べ、一時停止の run には Resume（その輪の `max_rounds` ぶん延長）と Cancel を出す。Execution Queue 見出しの件数は一時停止の run も数え、R-Rail の Chains 見出しの 1 行表示は実行中・待機中・再開待ちを分けて出す（レールにバッジは無い）
+- **3 段の縦構成（上から `Chains` → `Activities` → `Log`）**:
+  1. 最上段 **`Chains`**（常時最上部固定 — `Activities` の増減で `Run` ボタンが上下に動かない）: 1 枚の外枠コンテナの中に各 Chain 行を隙間 `0px` + 1px ヘアライン境界で縦積みし、トポロジ紋章（通常輪 `○`・螺旋輪 `◎`・出航 `⇢ <link>` を繋いだ `◎─○` / `○─○─◎─○ ⇢`）と直近結果トグルピル（`▸ ✓ 3m` / `▾ ✕ 2h`）を並べる
+  2. 中段 **`Activities`**: `Running` / `Queued` / `Reborn`（一時停止）/ 未確認の `Failed` / 完了から短い余韻窓（`AUTO_RETIRE_SUCCESS_WINDOW_MS = 2.5s`）以内の `Succeeded` のみを表示する。`Activities` 見出しと件数は 0 件時も常時表示し、0 件時はカード枠を出さず控えめな 1 行 `No Activity...` を出す。余韻を過ぎた `Succeeded` と `Cancelled` は自動退場し、`Failed` は `Dismiss` で直近履歴ログを消さずに `Activities` から畳める
+  3. 最下段 **`Log`**: いずれかの Chain（または Run カードの `Log`）を選択中のみ表示。見出し `Log · <Chain Label>` + `✕` 閉じるボタンの下に、直近 7 日間・最大 4 件（`MAX_HISTORY_PER_CHAIN = 4`）の 1 行履歴切替タブ（`✓ 3m (48s)` / `✕ 2h (19s)`）と選択中 Run のログ本文を出す
+- **正直な航跡（Voyage Trace）**: `run.trace` がある run では、実際に `Done` で抜けた輪と実際に通過した順方向リンク（実線）だけを点灯させる。`on_done` / `on_failed` でスキップされた未通過のリカバリ輪は `Done` に化けず静かな地のまま残る（`trace` の無い旧 run だけ位置ベースにフォールバック）
+- **`B-2` 螺旋ノード造形**: 周回を持つ輪（`max_rounds > 1` / `reborn_exit` あり）は中心ソリッドドット＋外側同心軌道リング（実線二重輪）と右肩マイクロ数値ピル（走行・一時停止中は `2/3`、完了後は `×2`）で描く。走行中は外輪を `vp-rhythm` 位相の光のアークが Orbit 周回し、一時停止は warning 色の実線二重輪で静止する
+- **帰還ルート（点線は差し戻し専用）**: `to < from` の後方エッジは基板配線風の `r = 3px` 微ラウンド直角ターン直交点線ルーティング（`┘←└`）＋着側ノード真下への上向き矢頭 `▲` で描く。未通過の間は控えめなグレー点線、その run で一度でも通過したらオレンジ（warning）点線に点灯して完了まで航跡を維持する
+- **`Reborn` 確認門と `OneWay` 出航バトン**: 一時停止カードでは内部の `round ceiling reached (exit code 75)` を `確認待ち（Resume で続行）` に整え（カスタム注記があればそれを表示）、直近ログ末尾数行をインラインプレビューしてその場で `Resume` / `Cancel` を判断できるようにする。`links` を持つ run にはトラック右端に `⇢ <link>` の出航バトンを添える
 - 終わったノードとヘアラインバーの fill は Settle（`gravity = -1`、0.42 秒）。2 周目以降の Running は同じ輪に居続けるので、手前の輪の Settle を起こさない
-- 鎖トラックは「いまの輪より前は Done」と描く。`on_done` / `on_failed` で飛んだ run では、走っていない輪も Done に見える（表示の限界。状態とログが正本）
 - `reduced_motion` のときトラックもバーも `request_animation_frame` を呼ばない。Idle と一時停止も RAF を呼ばない
-- 1 秒 tick はタブが開いているとき、active な run があるとき、止まってから短い窓のあいだだけ。RAF とは別
-- Bottom Edge は active な run → 一時停止（`↻ … · Resume 待ち`）→ 約 20 秒の成功 → 見ていない失敗の順。クリックで Chains タブを開く
+- 1 秒 tick はタブが開いているとき、active な run があるとき、止まってから余韻窓のあいだだけ。RAF とは別
+- R-Rail の Chains 見出しの 1 行表示は実行中・待機中・再開待ち（`ActiveBreakdown`）を分けて出し、Bottom Edge は active な run → 一時停止（`↻ … · Resume 待ち`）→ 約 20 秒の成功 → 見ていない失敗の順で出してクリックで Chains タブ（失敗時は該当ログ選択付き）を開く
 
 ## 発見と `vp tidy`
 
