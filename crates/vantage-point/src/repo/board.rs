@@ -30,11 +30,13 @@ fn board_key(scope: Option<&str>, lane: Option<&str>) -> (String, String, Option
     ("lane".to_string(), lane_name, broadcast_lane)
 }
 
-fn content_to_parts(content: &Content) -> Option<(&'static str, String)> {
+/// board item の (content_type, 本文, 元ファイル path)。url は board に貼らない。
+fn content_to_parts(content: &Content) -> Option<(&'static str, String, Option<String>)> {
     match content {
-        Content::Markdown(s) => Some(("markdown", s.clone())),
-        Content::Html(s) => Some(("html", s.clone())),
-        Content::Log(s) => Some(("text", s.clone())),
+        Content::Markdown(s) => Some(("markdown", s.clone(), None)),
+        Content::Html(s) => Some(("html", s.clone(), None)),
+        Content::Log(s) => Some(("text", s.clone(), None)),
+        Content::Drawio { xml, source_path } => Some(("drawio", xml.clone(), source_path.clone())),
         Content::Url(_) => None,
     }
 }
@@ -44,6 +46,7 @@ fn normalize_board_content_type(ct: &str) -> Option<&'static str> {
         "markdown" => Some("markdown"),
         "html" => Some("html"),
         "log" | "text" => Some("text"),
+        "drawio" => Some("drawio"),
         _ => None,
     }
 }
@@ -104,7 +107,7 @@ pub(crate) async fn handle_canvas_command(
             scope,
             ..
         } => {
-            let Some((content_type, content_str)) = content_to_parts(&content) else {
+            let Some((content_type, content_str, source_path)) = content_to_parts(&content) else {
                 return Ok(
                     serde_json::json!({"status": "skipped", "reason": "unsupported content"}),
                 );
@@ -112,7 +115,7 @@ pub(crate) async fn handle_canvas_command(
             let (board_scope, lane_name, bc_lane) = board_key(scope.as_deref(), lane.as_deref());
             let created_at = chrono::Utc::now().to_rfc3339();
             let id = uuid::Uuid::new_v4().to_string();
-            let item = serde_json::json!({
+            let mut item = serde_json::json!({
                 "id": id,
                 "content": content_str,
                 "contentType": content_type,
@@ -120,6 +123,9 @@ pub(crate) async fn handle_canvas_command(
                 "createdAt": created_at,
                 "updatedAt": created_at,
             });
+            if let Some(path) = source_path {
+                item["sourcePath"] = serde_json::Value::String(path);
+            }
             vpdb.append_board_item(
                 ctx.repo_dir,
                 &board_scope,
@@ -237,7 +243,7 @@ pub(crate) async fn handle_board_update(
         Some(ct) => normalize_board_content_type(ct)
             .ok_or_else(|| {
                 format!(
-                    "board_update: content_type '{}' は board 非対応（markdown / html / log のみ）",
+                    "board_update: content_type '{}' は board 非対応（markdown / html / log / drawio のみ）",
                     ct
                 )
             })?
@@ -421,6 +427,74 @@ mod tests {
             rx.try_recv().is_err(),
             "degrade では何も broadcast しない（no-op）"
         );
+    }
+
+    /// drawio は XML 本文と元ファイルの path を持って貼られ、board_update を経ても path を失わない。
+    #[tokio::test]
+    async fn drawio_show_keeps_source_path_through_update() {
+        use crate::db::VpDb;
+        use crate::repo::state::build_test_app_state_with;
+        use crate::repo::unison_server::dispatch_repo_method;
+        use std::sync::Arc;
+
+        let db = Arc::new(VpDb::connect_mem().await.unwrap());
+        let state = build_test_app_state_with("/repos/vp", Some(db)).await;
+
+        let show = serde_json::json!({
+            "type": "show", "pane_id": "main",
+            "content": { "drawio": { "xml": "<mxfile/>", "source_path": "/repos/vp/docs/a.drawio" } },
+            "append": false, "title": "a.drawio"
+        });
+        let res = dispatch_repo_method(&state, "show", show)
+            .await
+            .expect("show drawio");
+        let id = res["id"].as_str().expect("id").to_string();
+
+        let read = dispatch_repo_method(&state, "read_board", serde_json::json!({}))
+            .await
+            .expect("read_board");
+        assert_eq!(read["items"][0]["contentType"], "drawio");
+        assert_eq!(read["items"][0]["content"], "<mxfile/>");
+        assert_eq!(read["items"][0]["sourcePath"], "/repos/vp/docs/a.drawio");
+
+        dispatch_repo_method(
+            &state,
+            "board_update",
+            serde_json::json!({ "id": id, "content": "<mxfile><diagram/></mxfile>", "content_type": "drawio" }),
+        )
+        .await
+        .expect("board_update drawio");
+        let read2 = dispatch_repo_method(&state, "read_board", serde_json::json!({}))
+            .await
+            .expect("read_board 2");
+        assert_eq!(read2["items"][0]["contentType"], "drawio");
+        assert_eq!(
+            read2["items"][0]["sourcePath"], "/repos/vp/docs/a.drawio",
+            "board_update は元ファイルの path を落とさない"
+        );
+    }
+
+    /// path 無しの markdown item は sourcePath を wire に出さない（旧 consumer の形を保つ）。
+    #[tokio::test]
+    async fn markdown_item_omits_source_path() {
+        use crate::db::VpDb;
+        use crate::repo::state::build_test_app_state_with;
+        use crate::repo::unison_server::dispatch_repo_method;
+        use std::sync::Arc;
+
+        let db = Arc::new(VpDb::connect_mem().await.unwrap());
+        let state = build_test_app_state_with("/repos/vp", Some(db)).await;
+        let show = serde_json::json!({
+            "type": "show", "pane_id": "main",
+            "content": { "markdown": "x" }, "append": false
+        });
+        dispatch_repo_method(&state, "show", show)
+            .await
+            .expect("show");
+        let read = dispatch_repo_method(&state, "read_board", serde_json::json!({}))
+            .await
+            .expect("read_board");
+        assert!(read["items"][0].get("sourcePath").is_none());
     }
 
     #[tokio::test]

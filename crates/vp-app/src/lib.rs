@@ -12,6 +12,7 @@ pub mod conversation_submission;
 pub mod daemon;
 pub mod daemon_wire;
 pub mod debug_log;
+pub mod drawio;
 pub mod event_proxy;
 pub mod events;
 pub mod file_explorer;

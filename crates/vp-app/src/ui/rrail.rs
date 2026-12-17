@@ -1577,8 +1577,35 @@ fn render_code_tab(
                     .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(to_rgba(theme.text_primary))
-                    .child(SharedString::from(rel_path)),
+                    .child(SharedString::from(rel_path.clone())),
             );
+
+        // `.drawio` 系は図版への導線（Board に貼る / 外部の draw.io で開く）を Copy の隣に出す。
+        if copy_text.is_some()
+            && crate::drawio::is_drawio_path(&rel_path)
+            && let Some(cwd) =
+                crate::app::lane_view::lookup_lane_cwd_by_address(&shell.ui.sidebar_state, &lane)
+        {
+            let full_path = cwd.join(&rel_path);
+            let pin_path = full_path.clone();
+            viewer_header = viewer_header
+                .child(
+                    CreoButton::new("rrail-code-drawio-board", "Board")
+                        .variant(CreoButtonVariant::Ghost)
+                        .size(CreoButtonSize::S)
+                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                            shell.pin_drawio_file_to_board(pin_path.clone(), cx);
+                        })),
+                )
+                .child(
+                    CreoButton::new("rrail-code-drawio-open", "draw.io")
+                        .variant(CreoButtonVariant::Ghost)
+                        .size(CreoButtonSize::S)
+                        .on_click(cx.listener(move |shell, _ev, _win, _cx| {
+                            shell.open_in_drawio_app(full_path.clone());
+                        })),
+                );
+        }
 
         if let Some(txt) = copy_text {
             viewer_header = viewer_header.child(

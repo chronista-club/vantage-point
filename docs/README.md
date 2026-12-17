@@ -54,6 +54,7 @@ repo・lane・session を起点に AI と協働する開発環境のドキュメ
 | [97-lanes-four-layers.md](design/97-lanes-four-layers.md) | 97. Lanes サイドバーの層 — 4×2 / PROCESSINGS（Selected 展開）/ PAUSED |
 | [98-rrail-chains-luau-fsm.md](design/98-rrail-chains-luau-fsm.md) | 98. Chains — 明示 `.luau` の決定論的 FSM と R-Peek / Bottom Edge |
 | [99-vp-bokka.md](design/99-vp-bokka.md) | 99. 歩荷くん (`vp-bokka`) — ローカル SLM / Embedding の直置き荷揚げと台帳管理 |
+| [100-drawio-board.md](design/100-drawio-board.md) | 100. draw.io（`.drawio`）対応 — R-Rail `Code` の XML 表示と Board の図版閲覧 |
 | [101-claude-live-settings.md](design/101-claude-live-settings.md) | 101. Claude Chat の無再起動設定変更とカタログ投影 |
 
 - [全設計の一覧](design/) — 上表以外の設計もここから辿れる。

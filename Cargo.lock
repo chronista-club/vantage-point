@@ -11518,6 +11518,7 @@ dependencies = [
  "reqwest 0.13.5",
  "resvg",
  "rfd",
+ "roxmltree",
  "rustls",
  "serde",
  "serde_json",

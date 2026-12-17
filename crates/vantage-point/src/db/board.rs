@@ -206,7 +206,8 @@ impl VpDb {
                             contentType: $content_type,
                             title: $it.title,
                             createdAt: $it.createdAt,
-                            updatedAt: $updated_at
+                            updatedAt: $updated_at,
+                            sourcePath: $it.sourcePath
                         }
                         ELSE $it END),
                     content = IF stack.cursor = $item_id THEN $content ELSE content END,
