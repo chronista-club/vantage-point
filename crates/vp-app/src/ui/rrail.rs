@@ -711,7 +711,7 @@ pub fn order_prs<'a>(
 
 /// Render the collapsible Right Drawer (when open) + slim 36px Right EdgeRail.
 pub(crate) fn render_rrail(shell: &mut VpShell, cx: &mut Context<VpShell>) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let active_lane = shell.ui.sidebar_state.active_lane_address.clone();
     let pr_count = active_lane
         .as_deref()
@@ -737,7 +737,7 @@ pub(crate) fn render_rrail(shell: &mut VpShell, cx: &mut Context<VpShell>) -> An
     let chains =
         super::rrail_chains::active_breakdown(&shell.rrail_ui.chains.runs, repo.as_deref());
     let vp_editor_mode = shell.editor_host.read(cx).mode();
-    let inspector_changes = shell.inspector_view.read(cx).total_change_count();
+    let inspector_changes = shell.inspector_view.read(cx).total_change_count(cx);
     let (inspector_badge, inspector_lit) =
         super::rrail_inspector::slim_bar_inspector_indicator(vp_editor_mode, inspector_changes);
     let drawer_width = shell.rrail_ui.drawer_width;
@@ -889,7 +889,7 @@ impl StackStatus {
 // 文字は静止したまま、実行中の状態表示の地だけを8拍で明滅させる。
 fn status_label(text: String, running: bool, shell: &VpShell, cx: &Context<VpShell>) -> AnyElement {
     use gpui::{Animation, AnimationExt};
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let label = div()
         .min_w_0()
         .truncate()
@@ -919,7 +919,7 @@ fn status_label(text: String, running: bool, shell: &VpShell, cx: &Context<VpShe
 
 // レールの位置は件数に左右されない。開閉は同じ色の明度だけで表す。
 fn render_slim_bar(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let mut rail = div()
         .size_full()
         .py(logical_px(tokens::SPACING_S))
@@ -962,7 +962,7 @@ fn render_slim_bar(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
 
 /// 現タブの幅を固定 / 解除する地側（Ground）トグル。固定中だけ塗りの Pin と濃い文字色にする。
 fn render_tab_width_pin(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let pinned = shell
         .ui
         .settings
@@ -1077,7 +1077,7 @@ fn render_drawer(
     badges: &StackStatus,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let mut stack = div()
         .id("rpeek-stack")
         .track_scroll(&shell.rrail_ui.stack_scroll)
@@ -1200,7 +1200,7 @@ fn render_prs_tab(
     active_lane: Option<&str>,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let Some(lane) = active_lane else {
         return div()
             .flex_1()
@@ -1255,7 +1255,7 @@ fn render_prs_tab(
             .map(|p| (true, p))
             .chain(rest.into_iter().map(|p| (false, p)))
         {
-            cards.push(render_pr_card(pr, is_pinned, cx));
+            cards.push(render_pr_card(pr, is_pinned, &theme, cx));
         }
     }
 
@@ -1280,8 +1280,12 @@ fn render_prs_tab(
         .into_any_element()
 }
 
-fn render_pr_card(pr: &PrItem, pinned: bool, cx: &mut Context<VpShell>) -> AnyElement {
-    let theme = cx.creo_theme();
+fn render_pr_card(
+    pr: &PrItem,
+    pinned: bool,
+    theme: &creo_ui_gpui::CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
     let url = pr.url.clone();
     let mut meta = div()
         .flex()
@@ -1409,7 +1413,7 @@ fn render_code_tab(
     active_lane: Option<&str>,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let Some(lane) = active_lane.map(str::to_string) else {
         return div()
             .flex_1()
@@ -1613,7 +1617,7 @@ fn render_code_tab(
 }
 
 fn render_skills_tab(shell: &mut VpShell, cx: &mut Context<VpShell>) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let Some(resolved) = resolve_active_skills_pane(shell) else {
         return div()
             .flex_1()
@@ -1877,11 +1881,11 @@ fn render_skills_tab(shell: &mut VpShell, cx: &mut Context<VpShell>) -> AnyEleme
             if !filtered_plugins.is_empty() {
                 items.push(render_skills_section_heading(
                     format!("Plugins ({})", filtered_plugins.len()),
-                    cx,
+                    &theme,
                 ));
                 for (idx, plugin) in filtered_plugins.into_iter().enumerate() {
                     let is_filtered = active_plugin_filter.as_deref() == Some(plugin.name.as_str());
-                    items.push(render_plugin_card(plugin, idx, is_filtered, cx));
+                    items.push(render_plugin_card(plugin, idx, is_filtered, &theme, cx));
                 }
             }
         }
@@ -1892,12 +1896,12 @@ fn render_skills_tab(shell: &mut VpShell, cx: &mut Context<VpShell>) -> AnyEleme
             if !filtered_skills.is_empty() {
                 items.push(render_skills_section_heading(
                     format!("Skills ({})", filtered_skills.len()),
-                    cx,
+                    &theme,
                 ));
                 for (idx, skill) in filtered_skills.into_iter().enumerate() {
                     let key = skill.selection_key();
                     let is_selected = selected_skill_key.as_deref() == Some(key.as_str());
-                    items.push(render_skill_row(skill, idx, is_selected, cx));
+                    items.push(render_skill_row(skill, idx, is_selected, &theme, cx));
                 }
             }
         }
@@ -1939,8 +1943,7 @@ fn render_skills_tab(shell: &mut VpShell, cx: &mut Context<VpShell>) -> AnyEleme
     panel.into_any_element()
 }
 
-fn render_skills_section_heading(title: String, cx: &Context<VpShell>) -> AnyElement {
-    let theme = cx.creo_theme();
+fn render_skills_section_heading(title: String, theme: &creo_ui_gpui::CreoTheme) -> AnyElement {
     div()
         .w_full()
         .pt(logical_px(4.0))
@@ -1956,9 +1959,9 @@ fn render_plugin_card(
     plugin: &DiscoveredPlugin,
     idx: usize,
     is_filtered: bool,
+    theme: &creo_ui_gpui::CreoTheme,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
     let hover_bg = to_rgba(theme.surface_bg_emphasis);
     let border_col = if is_filtered {
         to_rgba(theme.brand_primary)
@@ -1971,7 +1974,7 @@ fn render_plugin_card(
         to_rgba(theme.surface_surface)
     };
     let name_fg = if is_filtered {
-        readable_brand_text(&theme, theme.brand_primary_subtle)
+        readable_brand_text(theme, theme.brand_primary_subtle)
     } else {
         to_rgba(theme.text_primary)
     };
@@ -2069,9 +2072,9 @@ fn render_skill_row(
     skill: &DiscoveredSkill,
     idx: usize,
     is_selected: bool,
+    theme: &creo_ui_gpui::CreoTheme,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
     let hover_bg = to_rgba(theme.surface_bg_emphasis);
     let bg = if is_selected {
         to_rgba(theme.brand_primary_subtle)
@@ -2084,7 +2087,7 @@ fn render_skill_row(
         to_rgba(theme.surface_border_subtle)
     };
     let title_fg = if is_selected {
-        readable_brand_text(&theme, theme.brand_primary_subtle)
+        readable_brand_text(theme, theme.brand_primary_subtle)
     } else {
         to_rgba(theme.text_primary)
     };
@@ -2160,7 +2163,7 @@ fn render_skill_preview_pane(
     is_gui_chat: bool,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let slash_name = format!("/{}", skill.name);
     let copy_slash = slash_name.clone();
     let insert_name = skill.name.clone();
@@ -2319,7 +2322,7 @@ fn render_skill_preview_pane(
 }
 
 fn render_logs_tab(shell: &mut VpShell, cx: &mut Context<VpShell>) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let source = shell.rrail_ui.log_source.clone();
     let active_idx = if source == "daemon" { 1 } else { 0 };
     let weak = cx.weak_entity();
@@ -2659,6 +2662,7 @@ impl VpShell {
             view.sync_shell_active_lane(active_lane.as_deref(), cx);
             view.on_open_inspector_tab(vp_mode, cx)
         });
+        self.sync_inspector_external_targets(true, cx);
         if should_auto_enable {
             self.editor_host.update(cx, |host, cx| {
                 host.set_mode(creo_ui_gpui::EditorMode::On, cx);

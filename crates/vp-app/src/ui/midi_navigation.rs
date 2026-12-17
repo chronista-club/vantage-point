@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use creo_ui_gpui::{CreoAppThemeExt, EditorMode};
+use creo_ui_gpui::EditorMode;
 use gpui::{App, Context};
 use serde_json::{Value, json};
 
@@ -636,7 +636,7 @@ impl VpShell {
     }
 
     pub(crate) fn select_pin_by_number(&mut self, slot_1_based: usize, cx: &mut Context<Self>) {
-        let theme = cx.creo_theme();
+        let theme = self.creo_theme(cx);
         let pins = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
         if let Some(target) = resolve_select_pin(&self.ui.sidebar_state, &pins, slot_1_based) {
             self.select_midi_target_lane(target, cx);
@@ -661,7 +661,7 @@ impl VpShell {
         target: PinLaneTarget,
         cx: &mut Context<Self>,
     ) {
-        let theme = cx.creo_theme();
+        let theme = self.creo_theme(cx);
         let pins = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
         if let Some(free_slot) = super::devices_panel::first_free_pin_slot(&pins) {
             self.set_midi_pin(free_slot, Some(target), cx);
@@ -687,6 +687,7 @@ impl VpShell {
             view.sync_shell_active_lane(active_lane.as_deref(), cx);
             view.sync_lazy_hub(true, super::rrail::RrailTab::Inspector, EditorMode::On, cx);
         });
+        self.sync_inspector_external_targets(true, cx);
         self.editor_host.update(cx, |host, cx| {
             host.set_mode(EditorMode::On, cx);
         });
@@ -726,7 +727,7 @@ impl VpShell {
             self.midi_nav.clear_held();
             return;
         }
-        let theme = cx.creo_theme();
+        let theme = self.creo_theme(cx);
         let pins = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
         let Some(cmd) = self
             .midi_nav
@@ -765,7 +766,7 @@ impl VpShell {
             self.midi_nav.clear_held();
             return;
         }
-        let theme = cx.creo_theme();
+        let theme = self.creo_theme(cx);
         let pins = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
         if let Some(MidiUiCommand::AssignPin { slot, target }) = self
             .midi_nav
@@ -777,7 +778,7 @@ impl VpShell {
 
     pub(crate) fn sync_midi_feedback(&mut self, cx: &App) {
         let accepts = self.midi_target.accepts(self.runtime.window_id);
-        let theme = cx.creo_theme();
+        let theme = self.creo_theme(cx);
         let pins = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
         let editor_open = self.editor_host.read(cx).mode() == EditorMode::On;
         if let Some(feedback) = self.midi_nav.next_feedback_to_send(

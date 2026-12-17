@@ -42,6 +42,7 @@ pub struct BufferRenderContext<'a, V: 'static> {
     pub key_prefix: String,
     pub cache: &'a mut SelectableTextCache,
     pub copied_key: Option<&'a str>,
+    pub window_id: Option<gpui::WindowId>,
     pub on_copy: Option<CopyHandler<V>>,
     pub on_link: Option<LinkClickHandler>,
 }
@@ -53,9 +54,16 @@ impl<'a, V: 'static> BufferRenderContext<'a, V> {
             key_prefix: key_prefix.into(),
             cache,
             copied_key: None,
+            window_id: None,
             on_copy: None,
             on_link: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_window_id(mut self, window_id: gpui::WindowId) -> Self {
+        self.window_id = Some(window_id);
+        self
     }
 
     #[must_use]
@@ -85,6 +93,7 @@ impl<'a, V: 'static> BufferRenderContext<'a, V> {
             key_prefix: format!("{}:{suffix}", self.key_prefix),
             cache: self.cache,
             copied_key: self.copied_key,
+            window_id: self.window_id,
             on_copy: self.on_copy.clone(),
             on_link: self.on_link.clone(),
         }

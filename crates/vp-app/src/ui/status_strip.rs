@@ -15,16 +15,16 @@
 use std::sync::{Arc, LazyLock};
 
 use creo_ui_gpui::{
-    CreoAppThemeExt, CreoIcon, CreoIconName, CreoIconSize, CreoPillVariant, PresenceDot,
-    PresenceState, logical_px, to_hsla, to_rgba, tokens,
+    CreoAppThemeExt, CreoIcon, CreoIconName, CreoIconSize, CreoInspectableExt, CreoPillVariant,
+    PresenceDot, PresenceState, logical_px, to_hsla, to_rgba, tokens,
 };
 use gpui::{
     AnyElement, AppContext, Context, InteractiveElement, IntoElement, ParentElement, Role,
-    SharedString, StatefulInteractiveElement, Styled, div,
+    SharedString, StatefulInteractiveElement, Styled, Window, div,
 };
 
 use super::VpShell;
-use super::editor_host::EditorMetrics;
+use super::editor_host::{EditorMetrics, vp_status_strip_controls};
 use crate::usage::{EngineUsage, UsageWindow, display_name, summary_window};
 
 /// 右下の地 UI（Chains / Theme）の上下余白。高さを固定すると、gpui の既定の行の高さ
@@ -211,7 +211,7 @@ struct StatusHint(SharedString);
 
 impl gpui::Render for StatusHint {
     fn render(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.creo_theme();
+        let theme = cx.creo_theme_for_window(window);
         div()
             .id("status-hint")
             .max_w(window.viewport_size().width * 0.9)
@@ -312,7 +312,7 @@ struct UsageDetails(EngineUsage);
 
 impl gpui::Render for UsageDetails {
     fn render(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.creo_theme();
+        let theme = cx.creo_theme_for_window(window);
         let engine = &self.0;
         let offset = *chrono::Local::now().offset();
         let mut header = display_name(&engine.engine).to_string();
@@ -380,10 +380,11 @@ impl gpui::Render for UsageDetails {
 pub(crate) fn render_status_strip(
     shell: &VpShell,
     metrics: EditorMetrics,
+    window: &mut Window,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
-    let theme_id = shell.window_theme_id();
+    let theme = cx.creo_theme_for_window(window);
+    let theme_id = shell.effective_window_theme_id(cx);
     let act = &shell.ui.sidebar_state.activity;
 
     let daemon_label = if act.node_online {
@@ -551,8 +552,8 @@ pub(crate) fn render_status_strip(
         .px(logical_px(GROUND_ITEM_PAD_X_PX))
         .rounded(logical_px(tokens::RADIUS_XS))
         .hover(move |s| s.bg(hover_bg))
-        .on_click(cx.listener(|shell, _ev, _win, cx| {
-            shell.cycle_window_theme(cx);
+        .on_click(cx.listener(|shell, _ev, win, cx| {
+            shell.cycle_window_theme(win, cx);
         }))
         .flex()
         .items_center()
@@ -592,6 +593,13 @@ pub(crate) fn render_status_strip(
         .gap(logical_px(tokens::SPACING_S))
         .child(left_group)
         .child(right_group)
+        .controls(
+            "vp-status-strip",
+            "Status Strip",
+            &vp_status_strip_controls(),
+            window,
+            cx,
+        )
         .into_any_element()
 }
 
@@ -615,7 +623,7 @@ fn render_chain_cluster(
         .runs
         .iter()
         .find(|r| Some(r.run_id.as_str()) == state.run_id())?;
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let hover_bg = to_rgba(theme.surface_bg_emphasis);
     let (presence, color, text, dismiss) = match &state {
         ChainStripUiState::Idle => return None,

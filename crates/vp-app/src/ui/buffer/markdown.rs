@@ -904,7 +904,9 @@ fn render_node<V: 'static>(
     ctx: &mut BufferRenderContext<'_, V>,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = ctx
+        .window_id
+        .map_or_else(|| cx.creo_theme(), |wid| cx.creo_theme_for_window_id(wid));
     let block_key = ctx.key_prefix.clone();
 
     match node {

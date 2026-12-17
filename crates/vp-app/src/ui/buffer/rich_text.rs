@@ -685,7 +685,7 @@ impl RichSelectableText {
     }
 
     fn resolve_palette(&self, window: &Window, cx: &App) -> (RichRunPalette, Pixels, Pixels) {
-        let theme = cx.creo_theme();
+        let theme = cx.creo_theme_for_window(window);
         let style = window.text_style();
         let platform = FontPlatform::current();
         let ui_font = resolve_ui_font_with_style(&style, cx.creo_ui_font_family(), platform);

@@ -7,9 +7,9 @@
 use std::collections::BTreeMap;
 
 use creo_ui_gpui::{
-    CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoColorSwatch, CreoIcon,
-    CreoIconSize, CreoListGap, CreoPill, CreoPillShape, CreoPillSize, CreoPillVariant,
-    CreoScrollList, CreoSurface, CreoSwitch, CreoSwitchSize, CreoTheme, PresenceDot, PresenceState,
+    CreoButton, CreoButtonSize, CreoButtonVariant, CreoColorSwatch, CreoIcon, CreoIconSize,
+    CreoListGap, CreoPill, CreoPillShape, CreoPillSize, CreoPillVariant, CreoScrollList,
+    CreoSurface, CreoSwitch, CreoSwitchSize, CreoTheme, PresenceDot, PresenceState,
     SurfaceElevation, SurfacePadding, logical_px, to_rgba, tokens,
 };
 use gpui::{
@@ -702,7 +702,7 @@ pub(crate) fn resolve_assignable_lane(shell: &VpShell) -> Option<PinLaneTarget> 
 }
 
 pub(crate) fn render_devices_panel(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let midi_view = shell
         .ui
         .last_midi_use_result
@@ -879,7 +879,7 @@ fn render_rich_gear_card(
     idx: usize,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let presence = gear_presence(gear, view.session_id.as_deref());
     let supported = is_gear_supported(gear, &view.supported_gears);
     let checked = gear.client_id.as_deref() == Some("vp");
@@ -1115,7 +1115,7 @@ fn render_fallback_gear_card(
     dev: &DeviceSnapshot,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let state = device_presence(dev);
     let assets = shell.devices_panel.gear_assets.get(&dev.gear_id);
 
@@ -1180,7 +1180,7 @@ fn render_fallback_gear_card(
 }
 
 fn render_midi_pins_section(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let pins = restore_pin_settings(shell.runtime.midi_pins.borrow().value(), &theme);
     let assignable = resolve_assignable_lane(shell);
 
@@ -1337,7 +1337,7 @@ fn render_hardware_and_scripts_section(
     midi_view: Option<&MidiUseView>,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let gear_dir = crate::gear::gear_root()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "—".into());
@@ -1562,7 +1562,7 @@ impl VpShell {
         target: Option<PinLaneTarget>,
         cx: &mut Context<Self>,
     ) {
-        let theme = cx.creo_theme();
+        let theme = self.creo_theme(cx);
         let current = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
         let next = assign_pin_slot(&current, slot, target);
         // サイドバーがホバー中でも並びを即時に反映する（lanes_panel の ✕ ボタンと同じ）

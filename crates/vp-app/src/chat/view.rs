@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
-    CreoIconSize, CreoInput, CreoListGap, CreoPill, CreoPillSize, CreoPillVariant, CreoScrollList,
-    CreoTextarea, CreoTheme, SurfacePadding, logical_px,
+    CreoIconSize, CreoInput, CreoInspectableExt, CreoListGap, CreoPill, CreoPillSize,
+    CreoPillVariant, CreoScrollList, CreoTextarea, CreoTheme, SurfacePadding, logical_px,
     primitives::textarea::{
         Down as TextareaDown, EnterAction as TextareaEnterAction, Paste as TextareaPaste,
         Up as TextareaUp,
@@ -1023,7 +1023,7 @@ pub(crate) fn render_chat_view(
     );
 
     // 2. Notices Banner
-    let notices_el = render_notices(lane, session_key, &chat, cx);
+    let notices_el = render_notices(shell, lane, session_key, &chat, cx);
 
     // 3. PlanWidget
     let plan_el = render_plan_widget(shell, lane, session_key, &chat, cx);
@@ -1056,7 +1056,7 @@ pub(crate) fn render_chat_view(
     // 4.5. Jump-to-bottom bar when user scrolled up to read history
     let jump_to_bottom_bar = scroll_decision
         .show_jump_to_bottom
-        .then(|| render_jump_to_bottom_bar(lane, session_key, &chat, cx));
+        .then(|| render_jump_to_bottom_bar(shell, lane, session_key, &chat, cx));
 
     // 5. Subagent 連動チップ（Rsidebar の Subagents タブを見ていない時だけ）
     let subagent_dock = render_subagent_dock(shell, &chat, cx);
@@ -1127,25 +1127,35 @@ pub(crate) fn render_chat_view(
     // Composer 固定エリア: 上縁の極細帯（稼働中・応答待ちだけシングルスイープ。応答待ちは引力で
     // 加速）+ Engine Strip + 入力欄を、落ち着いた面の 1 ブロックとして静かに区切る
     let sweep_band = super::engine_strip::render_composer_sweep_band(shell, lane, &chat, cx);
+    let pane_theme = cx.creo_theme_for_window(window);
     let composer_area = div()
         .w_full()
         .flex_shrink_0()
-        .bg(to_rgba(cx.creo_theme().surface_bg_subtle))
+        .bg(to_rgba(pane_theme.surface_bg_subtle))
         .flex()
         .flex_col()
         .child(sweep_band)
         .child(engine_strip)
         .child(composer);
-    root.child(composer_area).into_any_element()
+    root.child(composer_area)
+        .controls(
+            "vp-chat",
+            "Main Chat Status",
+            &crate::ui::editor_host::vp_chat_controls(),
+            window,
+            cx,
+        )
+        .into_any_element()
 }
 
 fn render_jump_to_bottom_bar(
+    shell: &VpShell,
     lane: &str,
     session_key: u32,
     chat: &ChatState,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let label = if chat.is_streaming {
         "↓ 応答中… 最新へ移動"
     } else {
@@ -1416,7 +1426,7 @@ fn render_status_header(
     cwd: &str,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let editor_metrics = crate::ui::editor_host::read_editor_metrics(&shell.editor_host, cx);
     let status_max = editor_metrics.chat_status_max_chars;
     let pill = crate::ui::workspace_panes::resolve_session_status_pill(
@@ -1846,6 +1856,7 @@ fn wrapping_choice_button(
 }
 
 fn render_notices(
+    shell: &VpShell,
     lane: &str,
     session_key: u32,
     chat: &ChatState,
@@ -1854,7 +1865,7 @@ fn render_notices(
     if chat.live_notices.is_empty() && chat.replay_notices.is_empty() {
         return None;
     }
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let mut stack = bounded_block(div())
         .px(logical_px(CHAT_CONTENT_PAD_X_PX))
         .py(logical_px(tokens::SPACING_XS))
@@ -1906,7 +1917,7 @@ fn render_plan_widget(
     if chat.plan.is_empty() {
         return None;
     }
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let done = chat
         .plan
         .iter()
@@ -2022,7 +2033,7 @@ fn render_timeline_items(
     chat: &ChatState,
     cx: &mut Context<VpShell>,
 ) -> Vec<AnyElement> {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let editor_metrics = crate::ui::editor_host::read_editor_metrics(&shell.editor_host, cx);
     let activity_max = editor_metrics.chat_activity_max_chars;
     let segments = segment_timeline(&chat.items);
@@ -2273,7 +2284,7 @@ fn render_single_item(
     editor_metrics: crate::ui::editor_host::EditorMetrics,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let status_max = editor_metrics.chat_status_max_chars;
     let activity_max = editor_metrics.chat_activity_max_chars;
     match item {
@@ -2322,7 +2333,9 @@ fn render_single_item(
                 ));
             }
             if !text.trim().is_empty() || thumbnails.is_empty() {
+                let win_id = shell.gpui_window_id;
                 let mut buf_ctx = BufferRenderContext::new(&prefix, &mut shell.chat_ui.text_cache)
+                    .with_window_id(win_id)
                     .with_copied_key(copied_key.as_deref())
                     .with_on_copy(|shell: &mut VpShell, block_id, _code, cx| {
                         shell.chat_ui.copied_code_key = Some(block_id);
@@ -2371,7 +2384,9 @@ fn render_single_item(
                     &theme,
                 ));
 
+            let win_id = shell.gpui_window_id;
             let mut buf_ctx = BufferRenderContext::new(&prefix, &mut shell.chat_ui.text_cache)
+                .with_window_id(win_id)
                 .with_copied_key(copied_key.as_deref())
                 .with_on_copy(|shell: &mut VpShell, block_id, _code, cx| {
                     shell.chat_ui.copied_code_key = Some(block_id);
@@ -2474,7 +2489,9 @@ fn render_single_item(
                 let copied_key = shell.chat_ui.copied_code_key.clone();
                 let on_link = VpShell::markdown_link_handler(Some(lane.to_string()), cx);
                 let clamped = clamp_display_text(text, MAX_TOOL_DISPLAY_CHARS);
+                let win_id = shell.gpui_window_id;
                 let mut buf_ctx = BufferRenderContext::new(&prefix, &mut shell.chat_ui.text_cache)
+                    .with_window_id(win_id)
                     .with_copied_key(copied_key.as_deref())
                     .with_on_copy(|shell: &mut VpShell, block_id, _code, cx| {
                         shell.chat_ui.copied_code_key = Some(block_id);
@@ -2764,7 +2781,7 @@ fn render_question_prompt_card(
     expired: bool,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
 
     if answered {
         let mut summary = flat_quiet_band();
@@ -3019,7 +3036,7 @@ fn render_permission_card(
     expired: bool,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let title = perm.display_name.as_deref().unwrap_or(&perm.tool_name);
 
     if answered {
@@ -3179,7 +3196,7 @@ fn render_plan_approval_card(
     expired: bool,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     if answered {
         let verdict = if expired {
             "回答の前に打ち切られました"
@@ -3227,7 +3244,9 @@ fn render_plan_approval_card(
     let lane_deny = lane.to_string();
     let req_deny = request_id.to_string();
 
+    let win_id = shell.gpui_window_id;
     let mut buf_ctx = BufferRenderContext::new(&prefix, &mut shell.chat_ui.text_cache)
+        .with_window_id(win_id)
         .with_copied_key(copied_key.as_deref())
         .with_on_copy(|shell: &mut VpShell, block_id, _code, cx| {
             shell.chat_ui.copied_code_key = Some(block_id);
@@ -3305,7 +3324,7 @@ fn render_subagent_dock(
     ) {
         return None;
     }
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let label = crate::ui::rrail_subagents::subagent_chip_label(&running);
     let hover_bg = to_rgba(theme.surface_bg_emphasis);
     Some(
@@ -3380,7 +3399,7 @@ fn render_codex_dock(
         return None;
     }
 
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let mut col = codex_dock_outer();
 
     for req in &unmatched_requests {
@@ -3448,7 +3467,7 @@ fn render_codex_interaction_card(
     req: &CodexInteraction,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let sending = chat.codex_interactions.sending.contains(&req.request_id);
     let error = chat.codex_interactions.errors.get(&req.request_id).cloned();
     let drafts = chat.codex_interactions.draft_for(&req.request_id);
@@ -3912,7 +3931,7 @@ fn render_codex_queue_bar(
     queue: &CodexQueueView,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let codex_busy = chat.codex_input_request.is_some();
     let queue_disabled = codex_busy || !queue.ready;
 
@@ -4192,7 +4211,7 @@ fn render_pending_followup_dock(
     if chat.pending_followups.is_empty() {
         return None;
     }
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let total = chat.pending_followups.len();
     let composer_has_draft = !shell
         .chat_input_text(lane, session_key, cx)
@@ -4351,9 +4370,9 @@ fn render_slash_popup(
     popup: &SlashPopup,
     lane: &str,
     session_key: u32,
+    theme: &CreoTheme,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
     let mut card = div()
         .id("chat-slash-popup")
         .w_full()
@@ -4484,7 +4503,7 @@ fn render_composer(
     window: &Window,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = cx.creo_theme_for_window(window);
     let is_composing = chat_input.read(cx).is_composing();
     let prompt_empty = chat_input.read(cx).text().trim().is_empty();
     let voice_phase = shell.chat_ui.voice_phase;
@@ -4513,7 +4532,7 @@ fn render_composer(
 
     // Slash Commands 補完（行頭 `/`）。添付・入力欄の上に出す。
     if let Some(popup) = shell.slash_popup(lane, session_key, cx) {
-        wrapper = wrapper.child(render_slash_popup(&popup, lane, session_key, cx));
+        wrapper = wrapper.child(render_slash_popup(&popup, lane, session_key, &theme, cx));
     }
 
     // Attachment chips row (scoped to the active `(lane, session)`).
