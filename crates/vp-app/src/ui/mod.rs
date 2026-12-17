@@ -943,8 +943,17 @@ impl VpShell {
             }
         }
         if saw_local_urls || saw_lanes_changed {
-            // Local URLs の読み込み・probe 結果または稼働中 lane 一覧が変わったら、Inspector の `[● Target ▾]` 候補も合わせる
-            self.sync_inspector_external_targets_with_sidebar(saw_local_urls, false, cx);
+            // Local URLs 変更の合図（`saw_local_urls`）または稼働中 lane 一覧の変化時は、`lane-local-urls.json`（単一 SSOT）を再同期する
+            if saw_local_urls {
+                let target_lane = self.lanes_panel.open_links_lane.clone();
+                self.sync_inspector_external_targets_for_lane(
+                    target_lane.is_none(),
+                    target_lane.as_ref(),
+                    cx,
+                );
+            } else {
+                self.sync_inspector_external_targets(false, cx);
+            }
         }
         if should_quit {
             self.shutdown_inspector_hardware(cx);
@@ -1592,35 +1601,24 @@ impl VpShell {
         );
     }
 
-    /// 稼働中 lane 一覧と sidebar Local URLs キャッシュを Inspector の外部ターゲットへ同期する。
+    /// 稼働中 lane 一覧を Inspector の外部ターゲットへ同期し、必要なら `lane-local-urls.json` を probe する。
     pub(crate) fn sync_inspector_external_targets(
         &mut self,
         force_probe: bool,
         cx: &mut Context<Self>,
     ) {
-        self.sync_inspector_external_targets_with_sidebar(false, force_probe, cx);
+        self.sync_inspector_external_targets_for_lane(force_probe, None, cx);
     }
 
-    pub(crate) fn sync_inspector_external_targets_with_sidebar(
+    pub(crate) fn sync_inspector_external_targets_for_lane(
         &mut self,
-        refresh_from_sidebar: bool,
-        force_probe: bool,
+        force_all: bool,
+        force_lane: Option<&(String, String)>,
         cx: &mut Context<Self>,
     ) {
         let live_lanes = collect_live_lane_targets(&self.ui.sidebar_state);
-        let open_links_lane = self.lanes_panel.open_links_lane.as_ref();
-        let entries = &self.lanes_panel.local_urls_by_lane;
-        let probes = &self.lanes_panel.local_url_probes;
         self.inspector_view.update(cx, |view, cx| {
-            view.sync_live_lane_targets(
-                live_lanes,
-                open_links_lane,
-                entries,
-                probes,
-                refresh_from_sidebar,
-                force_probe,
-                cx,
-            );
+            view.sync_live_lane_targets(live_lanes, force_all, force_lane, cx);
         });
     }
 
