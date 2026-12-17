@@ -118,6 +118,9 @@ DEFINE FIELD IF NOT EXISTS path ON repos TYPE string;
 DEFINE FIELD IF NOT EXISTS name ON repos TYPE string;
 DEFINE FIELD IF NOT EXISTS enabled ON repos TYPE option<bool>;
 DEFINE FIELD IF NOT EXISTS ord ON repos TYPE int DEFAULT 0;
+-- Lanes `ATLASES` 昇格のローカル設定（repos.kdl の `atlas` 属性のミラー）。
+-- NONE = `.vp.kdl` の creo { atlas } に従う / '' = 明示的に解除 / それ以外 = 昇格する Atlas 指定。
+DEFINE FIELD IF NOT EXISTS atlas ON repos TYPE option<string>;
 DEFINE INDEX IF NOT EXISTS idx_repos_path ON repos COLUMNS path UNIQUE;
 
 -- active lane (presence、 Model Q): repo ごとの選択中 lane。 daemon-canonical。
@@ -409,7 +412,7 @@ mod tests {
             .await
             .expect("旧 table / 旧列が残った DB でも schema 定義が通る");
 
-        db.upsert_repo("/repos/vp", "vp-renamed", None, 0)
+        db.upsert_repo("/repos/vp", "vp-renamed", None, None, 0)
             .await
             .expect("slot 列が残っていても upsert できる");
         let repos = db.export_repos().await.unwrap();

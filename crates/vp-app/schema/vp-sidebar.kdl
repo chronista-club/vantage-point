@@ -48,6 +48,12 @@ protocol "sidebar" version="1.0.0" {
         }
         // sidebar の repo 追加ボタン (fieldless)
         request "repo:add" {}
+        // Lanes `ATLASES` への昇格のローカル設定（repos.kdl の `atlas` 属性、daemon `repos/set_atlas`）。
+        // atlas 省略 = `.vp.kdl` の creo { atlas } に戻す / "" = 明示的に解除 / それ以外 = その Atlas 指定で昇格
+        request "repo:set_atlas" {
+            field "path" type="string"
+            field "atlas" type="string" optional=#true
+        }
         // Lane row click → main area に対応 pane を表示
         request "lane:select" {
             field "path" type="string"

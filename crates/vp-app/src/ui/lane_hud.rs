@@ -550,6 +550,7 @@ mod tests {
             path: "/repos/vp".into(),
             expanded: true,
             state: Some("running".into()),
+            atlas: None,
         });
         let root: LaneInfo = serde_json::from_value(serde_json::json!({
             "address": { "repo": "vp", "name": "lead", "key": "vp/lane/lead" },

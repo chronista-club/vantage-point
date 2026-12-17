@@ -20,6 +20,8 @@ pub(crate) struct SidebarIpcOutcome {
     pub(crate) restart_process_request: Option<(String, String)>,
     pub(crate) stop_process_request: Option<(String, String)>,
     pub(crate) delete_repo_request: Option<(String, String)>,
+    /// `(repo_path, atlas)`。atlas の意味は [`crate::pane::RepoPaneState::atlas`]。
+    pub(crate) set_atlas_request: Option<(String, Option<String>)>,
     pub(crate) reorder_request: Option<Vec<String>>,
     pub(crate) repo_spawn_release: Option<String>,
     pub(crate) conversation_reattach: bool,
@@ -219,6 +221,18 @@ pub(crate) fn handle_sidebar_ipc(
                 .to_string();
             tracing::info!("repo:delete {} (repo_name={})", m.path, repo_name);
             out.delete_repo_request = Some((repo_name, m.path));
+        }
+        IpcEnvelope::RepoSetAtlas(m) => {
+            if m.path.is_empty() {
+                tracing::warn!("repo:set_atlas with empty path: {}", msg);
+                return out;
+            }
+            // daemon の確定（ReposLoaded）を待たずに手元の写しを先に変える（ATLASES ⇄ PROCs の移動を即時に）
+            if let Some(p) = state.processes.iter_mut().find(|p| p.path == m.path) {
+                p.atlas = m.atlas.clone();
+                out.changed = true;
+            }
+            out.set_atlas_request = Some((m.path, m.atlas));
         }
         IpcEnvelope::RepoAdd => {
             tracing::debug!("sidebar IPC: picker 経路の message が handle_sidebar_ipc に到達");
@@ -737,6 +751,52 @@ mod tests {
             &mut session,
         );
         assert_eq!(out.list_stands_request.as_deref(), Some(REPO));
+    }
+
+    #[test]
+    fn repo_set_atlas_updates_local_copy_and_requests_daemon_write() {
+        let _env = crate::test_env::state_dir();
+        let mut state = SidebarState::default();
+        let mut session = SessionState::default();
+        state.processes.push(repo(REPO, false, Some("running")));
+
+        let out = apply(
+            &format!(r#"{{"t":"repo:set_atlas","path":"{REPO}","atlas":"vantage-point"}}"#),
+            &mut state,
+            &mut session,
+        );
+        assert_eq!(state.processes[0].atlas.as_deref(), Some("vantage-point"));
+        assert!(out.changed);
+        assert_eq!(
+            out.set_atlas_request,
+            Some((REPO.to_string(), Some("vantage-point".to_string())))
+        );
+
+        // 解除（""）と、`.vp.kdl` へ戻す（省略）は別物として運ぶ
+        let out = apply(
+            &format!(r#"{{"t":"repo:set_atlas","path":"{REPO}","atlas":""}}"#),
+            &mut state,
+            &mut session,
+        );
+        assert_eq!(state.processes[0].atlas.as_deref(), Some(""));
+        assert_eq!(
+            out.set_atlas_request,
+            Some((REPO.to_string(), Some(String::new())))
+        );
+        let out = apply(
+            &format!(r#"{{"t":"repo:set_atlas","path":"{REPO}"}}"#),
+            &mut state,
+            &mut session,
+        );
+        assert_eq!(state.processes[0].atlas, None);
+        assert_eq!(out.set_atlas_request, Some((REPO.to_string(), None)));
+
+        let out = apply(
+            r#"{"t":"repo:set_atlas","path":""}"#,
+            &mut state,
+            &mut session,
+        );
+        assert!(out.set_atlas_request.is_none(), "空 path は捨てる");
     }
 
     #[test]

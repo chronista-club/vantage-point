@@ -807,6 +807,7 @@ mod tests {
             name: name.to_string(),
             expanded,
             state: status.map(str::to_string),
+            atlas: None,
         }
     }
 

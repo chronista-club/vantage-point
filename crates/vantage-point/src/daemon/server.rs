@@ -556,6 +556,20 @@ pub(crate) async fn handle_daemon_control(
                 .map_err(|e| e.to_string())?;
             Ok(serde_json::json!({"status": "ok", "path": path, "enabled": enabled}))
         }
+        "repos/set_atlas" => {
+            let path = payload["path"]
+                .as_str()
+                .ok_or_else(|| "path is required".to_string())?;
+            // null / 欠落 = `.vp.kdl` に戻す、"" = 明示的に解除、それ以外 = 昇格（repos_file::AtlasOverride）
+            let atlas = payload["atlas"].as_str();
+            daemon_cap
+                .read()
+                .await
+                .set_repo_atlas(path, atlas)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({"status": "ok", "path": path, "atlas": atlas}))
+        }
         "repos/update" => {
             let path = payload["path"]
                 .as_str()

@@ -770,6 +770,7 @@ mod tests {
                 name: "vp".into(),
                 path: "/projects/vp".into(),
                 enabled: true,
+                atlas: None,
             }],
             ..Default::default()
         };
