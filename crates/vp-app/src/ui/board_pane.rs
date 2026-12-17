@@ -425,6 +425,190 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// History サムネ帯（フィルムストリップ）: 構造シルエット分類と Cursor 配色（純関数）
+// ---------------------------------------------------------------------------
+
+/// サムネ左のミニ図版が表す構造シルエット。本文を縮小描画せず、形だけを伝える。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardThumbnailKind {
+    Diff,
+    Table,
+    Diagram,
+    UiLayout,
+    Code,
+    Document,
+}
+
+fn is_markdown_type(ct: &str) -> bool {
+    matches!(ct, "markdown" | "md")
+}
+
+/// タイトルに単語として `diff` を含むか（`difficulty` のような部分一致は除く）。
+fn title_names_diff(item: &BoardItem) -> bool {
+    item.title.as_deref().is_some_and(|t| {
+        t.split(|c: char| !c.is_alphanumeric())
+            .any(|w| w.eq_ignore_ascii_case("diff"))
+    })
+}
+
+/// unified diff の hunk 見出し（`@@ … @@`）か、`--- ` 行の直後に `+++ ` 行が続く行対を含むか。
+/// Markdown の区切り線 `---` は後ろに空白と path を持たないので行対にならない。
+fn contains_diff_hunk(src: &str) -> bool {
+    let mut prev_minus = false;
+    for line in src.lines() {
+        if line.starts_with("@@ ") && line[3..].contains(" @@") {
+            return true;
+        }
+        if prev_minus && line.starts_with("+++ ") {
+            return true;
+        }
+        prev_minus = line.starts_with("--- ");
+    }
+    false
+}
+
+/// Board item の構造シルエットを決める。判定は上から順に優先する
+/// （Diff → Table → Diagram → UiLayout → Code → Document）。
+#[must_use]
+pub fn classify_board_thumbnail(item: &BoardItem) -> BoardThumbnailKind {
+    let ct = item.content_type.trim().to_ascii_lowercase();
+    // html / svg / mermaid は型そのものが形を決めるので、本文の行頭パターンでは Diff にしない。
+    let markup = matches!(ct.as_str(), "html" | "svg" | "mermaid");
+    let blocks = if is_markdown_type(&ct) {
+        parse_markdown(&item.content)
+    } else {
+        Vec::new()
+    };
+    let fence_is_diff = blocks.iter().any(|b| {
+        matches!(b, MarkdownBlock::CodeBlock { lang: Some(lang), .. }
+            if lang.trim().eq_ignore_ascii_case("diff") || lang.trim().eq_ignore_ascii_case("patch"))
+    });
+    if matches!(ct.as_str(), "diff" | "patch")
+        || title_names_diff(item)
+        || fence_is_diff
+        || (!markup && contains_diff_hunk(&item.content))
+    {
+        return BoardThumbnailKind::Diff;
+    }
+    if blocks
+        .iter()
+        .any(|b| matches!(b, MarkdownBlock::Table { .. }))
+    {
+        return BoardThumbnailKind::Table;
+    }
+    let has_mermaid_fence = blocks.iter().any(|b| {
+        matches!(b, MarkdownBlock::CodeBlock { lang: Some(lang), .. }
+            if lang.trim().eq_ignore_ascii_case("mermaid"))
+    });
+    if matches!(ct.as_str(), "mermaid" | "svg") || has_mermaid_fence {
+        return BoardThumbnailKind::Diagram;
+    }
+    if ct == "html" {
+        return BoardThumbnailKind::UiLayout;
+    }
+    if matches!(ct.as_str(), "json" | "code" | "log") {
+        return BoardThumbnailKind::Code;
+    }
+    // Markdown は本文の半分以上がコードブロックなら Code 主体とみなす。
+    let code_chars: usize = blocks
+        .iter()
+        .filter_map(|b| match b {
+            MarkdownBlock::CodeBlock { code, .. } => Some(code.trim().chars().count()),
+            _ => None,
+        })
+        .sum();
+    let total_chars = item.content.trim().chars().count();
+    if code_chars > 0 && code_chars * 2 >= total_chars {
+        return BoardThumbnailKind::Code;
+    }
+    BoardThumbnailKind::Document
+}
+
+/// サムネ下段の種別サブラベル（入れ物 · 構造）。Markdown は構造を、その他は型名を示す。
+#[must_use]
+pub fn board_thumbnail_sublabel(item: &BoardItem) -> String {
+    let ct = item.content_type.trim().to_ascii_lowercase();
+    let kind = classify_board_thumbnail(item);
+    if is_markdown_type(&ct) {
+        return match kind {
+            BoardThumbnailKind::Diff => "MD · Diff",
+            BoardThumbnailKind::Table => "MD · Table",
+            BoardThumbnailKind::Diagram => "MD · Mermaid",
+            BoardThumbnailKind::Code => "MD · Code",
+            BoardThumbnailKind::UiLayout | BoardThumbnailKind::Document => "Markdown",
+        }
+        .to_string();
+    }
+    let type_label = match ct.as_str() {
+        "diff" | "patch" => return "Diff".to_string(),
+        "html" => "HTML",
+        "svg" => "SVG",
+        "mermaid" => "Mermaid",
+        "json" => "JSON",
+        "code" => "Code",
+        "log" => "Log",
+        _ => "Text",
+    };
+    if kind == BoardThumbnailKind::Diff {
+        format!("{type_label} · Diff")
+    } else {
+        type_label.to_string()
+    }
+}
+
+/// サムネカードの配色。Cursor（選択中）は brand 色を使わない無彩色で、一段浮いた面にする。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoardThumbnailCardStyle {
+    pub bg: Rgb,
+    pub border: Rgb,
+    pub title_color: Rgb,
+    pub title_weight: gpui::FontWeight,
+    /// カード全体の明瞭度（1.0 = 減光なし）。非選択は地に沈める。
+    pub opacity: f32,
+    /// 左ミニ図版ステージの背景。
+    pub stage_bg: Rgb,
+}
+
+/// 非選択カードの減光率。
+const THUMB_IDLE_OPACITY: f32 = 0.62;
+/// 非選択カードを hover した時の減光率（押せる手触りを出す）。
+const THUMB_HOVER_OPACITY: f32 = 0.88;
+
+#[must_use]
+pub fn board_thumbnail_card_style(
+    theme: &CreoTheme,
+    selected: bool,
+    hovered: bool,
+) -> BoardThumbnailCardStyle {
+    if selected {
+        return BoardThumbnailCardStyle {
+            bg: theme.surface_surface,
+            border: theme.surface_border,
+            title_color: theme.text_primary,
+            title_weight: gpui::FontWeight::SEMIBOLD,
+            opacity: 1.0,
+            stage_bg: theme.surface_bg_base,
+        };
+    }
+    BoardThumbnailCardStyle {
+        bg: theme.surface_bg_base,
+        border: if hovered {
+            theme.surface_border
+        } else {
+            theme.surface_border_subtle
+        },
+        title_color: theme.text_secondary,
+        title_weight: gpui::FontWeight::NORMAL,
+        opacity: if hovered {
+            THUMB_HOVER_OPACITY
+        } else {
+            THUMB_IDLE_OPACITY
+        },
+        stage_bg: theme.surface_bg_subtle,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Theme-Synced HTML Wrapper (Zero Hardcoded Colors — Derived from CreoTheme)
 // ---------------------------------------------------------------------------
 
@@ -1042,6 +1226,8 @@ pub(crate) struct BoardUiState {
     pub(crate) copied_item_id: Option<String>,
     pub(crate) last_fetched_lane: Option<String>,
     pub(crate) scroll: ScrollHandle,
+    /// History サムネ帯（横 1 列フィルムストリップ）の横スクロール位置。
+    pub(crate) history_scroll: ScrollHandle,
     pub(crate) text_cache: SelectableTextCache,
     pub(crate) webview_host: Rc<RefCell<BoardWebViewHost>>,
 }
@@ -1056,6 +1242,7 @@ impl BoardUiState {
             copied_item_id: None,
             last_fetched_lane: None,
             scroll: ScrollHandle::new(),
+            history_scroll: ScrollHandle::new(),
             text_cache: SelectableTextCache::default(),
             webview_host: Rc::new(RefCell::new(BoardWebViewHost::new(rt_handle))),
         }
@@ -1158,6 +1345,266 @@ fn render_width_toggle(
         .on_click(cx.listener(|shell, _ev, _win, cx| {
             shell.cycle_board_width_mode(cx);
         }))
+}
+
+/// サムネカードの基準外寸（横長コンパクト）。
+const THUMB_CARD_W: f32 = 136.0;
+const THUMB_CARD_H: f32 = 46.0;
+/// 左ミニ図版ステージの外寸。
+const THUMB_STAGE_W: f32 = 42.0;
+const THUMB_STAGE_H: f32 = 34.0;
+/// フィルムストリップの高さ（カード + 上下の余白）。
+const THUMB_STRIP_HEIGHT: f32 = THUMB_CARD_H + 10.0;
+
+/// 色の alpha だけを差し替える（ミニ図版の控えめなインク用）。
+const fn with_alpha(c: Rgb, a: u8) -> Rgb {
+    Rgb { a, ..c }
+}
+
+/// ミニ図版の 1 本のバー。
+fn thumb_bar(w: f32, h: f32, color: Rgb) -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .w(logical_px(w))
+        .h(logical_px(h))
+        .rounded(logical_px(1.0))
+        .bg(to_rgba(color))
+}
+
+/// 構造シルエットのミニ図版（純 GPUI の矩形のみ。子 WebView は使わない）。
+fn render_thumbnail_figure(kind: BoardThumbnailKind, theme: &CreoTheme) -> gpui::Div {
+    let ink = with_alpha(theme.text_tertiary, 150);
+    let faint = with_alpha(theme.text_tertiary, 80);
+    let line = with_alpha(theme.text_tertiary, 110);
+    let col = || div().flex().flex_col().gap(logical_px(3.0));
+    match kind {
+        BoardThumbnailKind::Diff => {
+            let add = with_alpha(theme.semantic_success, 140);
+            let del = with_alpha(theme.semantic_error, 140);
+            col()
+                .child(thumb_bar(24.0, 3.0, faint))
+                .child(thumb_bar(28.0, 3.0, del))
+                .child(thumb_bar(30.0, 3.0, add))
+                .child(thumb_bar(20.0, 3.0, faint))
+        }
+        BoardThumbnailKind::Table => {
+            let cell = |c: Rgb| thumb_bar(9.0, 5.0, c);
+            let row = |c: Rgb| {
+                div()
+                    .flex()
+                    .gap(logical_px(2.0))
+                    .child(cell(c))
+                    .child(cell(c))
+                    .child(cell(c))
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(logical_px(2.0))
+                .child(row(ink))
+                .child(row(faint))
+                .child(row(faint))
+        }
+        BoardThumbnailKind::Diagram => {
+            let node = || {
+                div()
+                    .flex_shrink_0()
+                    .w(logical_px(9.0))
+                    .h(logical_px(6.0))
+                    .rounded(logical_px(1.5))
+                    .border_1()
+                    .border_color(to_rgba(ink))
+            };
+            let edge = |w: f32| thumb_bar(w, 1.0, line);
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(logical_px(2.0))
+                .child(node())
+                .child(thumb_bar(1.0, 3.0, line))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(node())
+                        .child(edge(8.0))
+                        .child(node()),
+                )
+        }
+        BoardThumbnailKind::UiLayout => div()
+            .flex()
+            .gap(logical_px(2.0))
+            .w(logical_px(32.0))
+            .h(logical_px(22.0))
+            .child(
+                div()
+                    .w(logical_px(9.0))
+                    .h_full()
+                    .rounded(logical_px(1.5))
+                    .bg(to_rgba(faint)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .rounded(logical_px(1.5))
+                    .border_1()
+                    .border_color(to_rgba(ink))
+                    .p(logical_px(2.0))
+                    .child(thumb_bar(12.0, 2.0, ink)),
+            ),
+        BoardThumbnailKind::Code => {
+            let indented = |indent: f32, w: f32, c: Rgb| {
+                div()
+                    .flex()
+                    .child(div().w(logical_px(indent)))
+                    .child(thumb_bar(w, 2.5, c))
+            };
+            col()
+                .gap(logical_px(2.5))
+                .child(indented(0.0, 20.0, ink))
+                .child(indented(5.0, 22.0, faint))
+                .child(indented(10.0, 14.0, faint))
+                .child(indented(5.0, 16.0, faint))
+                .child(indented(0.0, 6.0, ink))
+        }
+        BoardThumbnailKind::Document => col()
+            .child(thumb_bar(22.0, 4.0, ink))
+            .child(thumb_bar(30.0, 2.5, faint))
+            .child(thumb_bar(26.0, 2.5, faint)),
+    }
+}
+
+/// History サムネカード（横長コンパクト 136×46）。左に構造シルエット、右に 2 行テキスト、
+/// 右上に hover / 選択時だけ浮き出る削除ボタン。
+fn render_board_thumbnail_card(
+    item: &BoardItem,
+    idx: usize,
+    is_selected: bool,
+    lane_addr: &str,
+    lane_name: &str,
+    theme: &CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let style = board_thumbnail_card_style(theme, is_selected, false);
+    let hover_style = board_thumbnail_card_style(theme, is_selected, true);
+    let group = SharedString::from(format!("board-thumb-{idx}"));
+    let kind = classify_board_thumbnail(item);
+
+    let sel_lane = lane_addr.to_string();
+    let sel_lane_name = lane_name.to_string();
+    let sel_id = item.id.clone();
+    let del_lane_name = lane_name.to_string();
+    let del_id = item.id.clone();
+
+    let stage = div()
+        .flex_shrink_0()
+        .w(logical_px(THUMB_STAGE_W))
+        .h(logical_px(THUMB_STAGE_H))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .bg(to_rgba(style.stage_bg))
+        .border_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .child(render_thumbnail_figure(kind, theme));
+
+    let text = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(logical_px(1.0))
+        // 右上の削除ボタンとタイトルが重ならない余白
+        .pr(logical_px(12.0))
+        .child(
+            div()
+                .w_full()
+                .truncate()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .font_weight(style.title_weight)
+                .text_color(to_rgba(style.title_color))
+                .child(SharedString::from(item_label(item, idx))),
+        )
+        .child(
+            div()
+                .w_full()
+                .truncate()
+                .text_size(logical_px(10.0))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child(SharedString::from(board_thumbnail_sublabel(item))),
+        );
+
+    // 削除ボタン: 非選択の平常時は透明、カード hover・選択中・キーボードフォーカスで浮き出る。
+    let del_hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let focus_ring = to_rgba(theme.focus_ring_color);
+    let delete_btn = div()
+        .id(SharedString::from(format!("board-del-{idx}")))
+        .role(Role::Button)
+        .aria_label("この Board item を削除")
+        .focusable()
+        .tab_stop(true)
+        .absolute()
+        .top(logical_px(3.0))
+        .right(logical_px(3.0))
+        .w(logical_px(14.0))
+        .h(logical_px(14.0))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .opacity(if is_selected { 0.7 } else { 0.0 })
+        .group_hover(group.clone(), |s| s.opacity(1.0))
+        .hover(move |s| s.bg(del_hover_bg).opacity(1.0))
+        .focus_visible(move |s| s.opacity(1.0).border_1().border_color(focus_ring))
+        .child(
+            CreoIcon::new(CreoIconName::Close)
+                .size(CreoIconSize::Xs)
+                .color(to_hsla(theme.text_secondary)),
+        )
+        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+            // 親カードの select_board_item を発火させない。
+            cx.stop_propagation();
+            shell.delete_board_item(&del_lane_name, &del_id, cx);
+        }));
+
+    let hover_border = to_rgba(hover_style.border);
+    let hover_opacity = hover_style.opacity;
+    let focus_ring = to_rgba(theme.focus_ring_color);
+    div()
+        .id(SharedString::from(format!("board-item-{idx}")))
+        .group(group)
+        .role(Role::Button)
+        .aria_label(SharedString::from(item_label(item, idx)))
+        .focusable()
+        .tab_stop(true)
+        .relative()
+        .flex_shrink_0()
+        .w(logical_px(THUMB_CARD_W))
+        .h(logical_px(THUMB_CARD_H))
+        .p(logical_px(5.0))
+        .rounded(logical_px(tokens::RADIUS_S))
+        .bg(to_rgba(style.bg))
+        .border_1()
+        .border_color(to_rgba(style.border))
+        .opacity(style.opacity)
+        .flex()
+        .items_center()
+        .gap(logical_px(6.0))
+        .cursor_pointer()
+        .hover(move |s| s.border_color(hover_border).opacity(hover_opacity))
+        .focus_visible(move |s| s.border_color(focus_ring).opacity(1.0))
+        .child(stage)
+        .child(text)
+        .child(delete_btn)
+        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+            shell.select_board_item(&sel_lane, &sel_lane_name, &sel_id, cx);
+        }))
+        .into_any_element()
 }
 
 pub(crate) fn render_board_pane(
@@ -1337,73 +1784,44 @@ pub(crate) fn render_board_pane(
         )
         .child(actions);
 
-    // 2. History Stack Strip (when items exist)
+    // 2. History Stack Strip (when items exist) — 高さ固定・横 1 列スクロールのフィルムストリップ。
+    //    件数が増えても縦に膨らまず、本文領域の縦幅を削らない。
     let history_strip = if !snapshot.items.is_empty() {
         let selected_id = selected.as_ref().map(|it| it.id.as_str());
-        let mut strip = div()
-            .w_full()
-            .px(logical_px(tokens::SPACING_S))
-            .py(logical_px(tokens::SPACING_XS))
-            .bg(to_rgba(theme.surface_bg_subtle))
-            .border_b_1()
-            .border_color(to_rgba(theme.surface_border_subtle))
+        let mut row = div()
             .flex()
-            .flex_wrap()
+            .flex_row()
+            .flex_nowrap()
             .items_center()
-            .gap(logical_px(4.0));
-
+            .gap(logical_px(tokens::SPACING_XS));
         for (idx, item) in snapshot.items.iter().enumerate() {
             let is_selected = selected_id == Some(item.id.as_str());
-            let sel_lane = lane_addr.clone();
-            let sel_lane_name = lane_name.clone();
-            let sel_id = item.id.clone();
-            let del_lane_name = lane_name.clone();
-            let del_id = item.id.clone();
-            let label = item_label(item, idx);
-
-            strip = strip.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(logical_px(2.0))
-                    .p(logical_px(2.0))
-                    .rounded(logical_px(tokens::RADIUS_S))
-                    .bg(to_rgba(if is_selected {
-                        theme.brand_primary_subtle
-                    } else {
-                        theme.surface_surface
-                    }))
-                    .border_1()
-                    .border_color(to_rgba(if is_selected {
-                        theme.brand_primary
-                    } else {
-                        theme.surface_border_subtle
-                    }))
-                    .child(
-                        CreoButton::new(
-                            SharedString::from(format!("board-item-{idx}")),
-                            SharedString::from(label),
-                        )
-                        .variant(CreoButtonVariant::Ghost)
-                        .size(CreoButtonSize::S)
-                        .selected(is_selected)
-                        .on_click(cx.listener(
-                            move |shell, _ev, _win, cx| {
-                                shell.select_board_item(&sel_lane, &sel_lane_name, &sel_id, cx);
-                            },
-                        )),
-                    )
-                    .child(
-                        CreoButton::new(SharedString::from(format!("board-del-{idx}")), "✕")
-                            .variant(CreoButtonVariant::Ghost)
-                            .size(CreoButtonSize::S)
-                            .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                                shell.delete_board_item(&del_lane_name, &del_id, cx);
-                            })),
-                    ),
-            );
+            row = row.child(render_board_thumbnail_card(
+                item,
+                idx,
+                is_selected,
+                &lane_addr,
+                &lane_name,
+                &theme,
+                cx,
+            ));
         }
-        Some(strip)
+        Some(
+            div()
+                .id("board-history-strip")
+                .w_full()
+                .h(logical_px(THUMB_STRIP_HEIGHT))
+                .flex_shrink_0()
+                .px(logical_px(tokens::SPACING_S))
+                .bg(to_rgba(theme.surface_bg_subtle))
+                .border_b_1()
+                .border_color(to_rgba(theme.surface_border_subtle))
+                .flex()
+                .items_center()
+                .overflow_x_scroll()
+                .track_scroll(&shell.board_ui.history_scroll)
+                .child(row),
+        )
     } else {
         None
     };
@@ -2113,5 +2531,248 @@ mod tests {
             board_rpc_lane_arg("gpui-board-and-devices"),
             Some("gpui-board-and-devices".to_string())
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // サムネ帯（フィルムストリップ）: 構造シルエット分類・サブラベル・Cursor 減光
+    // -----------------------------------------------------------------------
+
+    fn titled(mut item: BoardItem, title: &str) -> BoardItem {
+        item.title = Some(title.into());
+        item
+    }
+
+    #[test]
+    fn thumbnail_diff_by_content_type_title_fence_and_hunk() {
+        use BoardThumbnailKind::*;
+        assert_eq!(
+            classify_board_thumbnail(&sample_item("1", "diff", "x")),
+            Diff
+        );
+        // タイトルの単語一致（大文字小文字無視）
+        assert_eq!(
+            classify_board_thumbnail(&titled(sample_item("2", "markdown", "本文"), "Review DIFF")),
+            Diff
+        );
+        // 部分一致は単語ではないので Diff にしない
+        assert_eq!(
+            classify_board_thumbnail(&titled(sample_item("3", "markdown", "本文"), "difficulty")),
+            Document
+        );
+        // fenced code block が diff / patch
+        assert_eq!(
+            classify_board_thumbnail(&sample_item(
+                "4",
+                "markdown",
+                "変更点\n\n```diff\n-a\n+b\n```\n"
+            )),
+            Diff
+        );
+        assert_eq!(
+            classify_board_thumbnail(&sample_item("5", "markdown", "```patch\n-a\n+b\n```\n")),
+            Diff
+        );
+        // diff hunk（@@ 行 / --- と +++ の行対）
+        assert_eq!(
+            classify_board_thumbnail(&sample_item("6", "text", "@@ -1,2 +1,2 @@\n-a\n+b\n")),
+            Diff
+        );
+        assert_eq!(
+            classify_board_thumbnail(&sample_item("7", "log", "--- a/x.rs\n+++ b/x.rs\n")),
+            Diff
+        );
+    }
+
+    #[test]
+    fn thumbnail_markdown_thematic_break_is_not_mistaken_for_diff() {
+        // `---` 区切り線だけでは diff の行対にならない
+        let md = sample_item("1", "markdown", "# 見出し\n\n本文\n\n---\n\n続き\n");
+        assert_eq!(classify_board_thumbnail(&md), BoardThumbnailKind::Document);
+    }
+
+    #[test]
+    fn thumbnail_table_diagram_layout_code_and_document() {
+        use BoardThumbnailKind::*;
+        let table = sample_item(
+            "1",
+            "markdown",
+            "# 一覧\n\n| a | b |\n|---|---|\n| 1 | 2 |\n",
+        );
+        assert_eq!(classify_board_thumbnail(&table), Table);
+
+        assert_eq!(
+            classify_board_thumbnail(&sample_item("2", "mermaid", "flowchart LR\nA-->B")),
+            Diagram
+        );
+        assert_eq!(
+            classify_board_thumbnail(&sample_item("3", "svg", "<svg></svg>")),
+            Diagram
+        );
+        let md_mmd = sample_item(
+            "4",
+            "markdown",
+            "# Arch\n\n```mermaid\nflowchart TD\n  A --> B\n```\n",
+        );
+        assert_eq!(classify_board_thumbnail(&md_mmd), Diagram);
+
+        assert_eq!(
+            classify_board_thumbnail(&sample_item("5", "html", "<div>hi</div>")),
+            UiLayout
+        );
+
+        for ct in ["json", "code", "log"] {
+            assert_eq!(
+                classify_board_thumbnail(&sample_item("6", ct, "{\"ok\": true}")),
+                Code,
+                "{ct}"
+            );
+        }
+        let code_md = sample_item(
+            "7",
+            "markdown",
+            "例\n\n```rust\nfn main() {\n    println!(\"hello\");\n    let x = 1 + 2;\n}\n```\n",
+        );
+        assert_eq!(classify_board_thumbnail(&code_md), Code);
+        // 本文主体でコードが少しだけなら Document
+        let prose_md = sample_item(
+            "8",
+            "markdown",
+            "# 設計メモ\n\nこれは長めの本文です。設計の背景と理由を説明する段落がいくつも続きます。\n\nさらに詳しい説明が続きます。読み手のための補足です。\n\n```sh\nls\n```\n",
+        );
+        assert_eq!(classify_board_thumbnail(&prose_md), Document);
+
+        assert_eq!(
+            classify_board_thumbnail(&sample_item("9", "markdown", "# T\n\n本文")),
+            Document
+        );
+        assert_eq!(
+            classify_board_thumbnail(&sample_item("10", "text", "plain")),
+            Document
+        );
+    }
+
+    #[test]
+    fn thumbnail_priority_diff_wins_over_table_and_diagram() {
+        let both = sample_item(
+            "1",
+            "markdown",
+            "| a | b |\n|---|---|\n| 1 | 2 |\n\n```diff\n-a\n+b\n```\n",
+        );
+        assert_eq!(classify_board_thumbnail(&both), BoardThumbnailKind::Diff);
+        let table_and_mermaid = sample_item(
+            "2",
+            "markdown",
+            "| a |\n|---|\n| 1 |\n\n```mermaid\nflowchart LR\nA-->B\n```\n",
+        );
+        assert_eq!(
+            classify_board_thumbnail(&table_and_mermaid),
+            BoardThumbnailKind::Table
+        );
+    }
+
+    #[test]
+    fn thumbnail_sublabel_names_container_and_structure() {
+        let cases = [
+            (
+                sample_item("1", "markdown", "```diff\n-a\n+b\n```"),
+                "MD · Diff",
+            ),
+            (
+                sample_item("2", "markdown", "| a |\n|---|\n| 1 |\n"),
+                "MD · Table",
+            ),
+            (
+                sample_item("3", "markdown", "```mermaid\nflowchart LR\nA-->B\n```"),
+                "MD · Mermaid",
+            ),
+            (
+                sample_item("4", "markdown", "```rust\nfn main() {}\n```"),
+                "MD · Code",
+            ),
+            (sample_item("5", "markdown", "# T\n\n本文"), "Markdown"),
+            (
+                sample_item("6", "mermaid", "flowchart LR\nA-->B"),
+                "Mermaid",
+            ),
+            (sample_item("7", "html", "<p>x</p>"), "HTML"),
+            (sample_item("8", "svg", "<svg/>"), "SVG"),
+            (sample_item("9", "json", "{}"), "JSON"),
+            (sample_item("10", "code", "let x = 1;"), "Code"),
+            (sample_item("11", "log", "started"), "Log"),
+            (sample_item("12", "text", "plain"), "Text"),
+            (sample_item("13", "diff", "-a\n+b"), "Diff"),
+            (
+                sample_item("14", "text", "@@ -1 +1 @@\n-a\n+b"),
+                "Text · Diff",
+            ),
+        ];
+        for (item, want) in cases {
+            assert_eq!(
+                board_thumbnail_sublabel(&item),
+                want,
+                "{}",
+                item.content_type
+            );
+        }
+    }
+
+    #[test]
+    fn thumbnail_card_style_selected_is_monotone_and_lifted() {
+        let theme = CreoTheme::MINT_DARK;
+        let sel = board_thumbnail_card_style(&theme, true, false);
+        assert!(sel.bg == theme.surface_surface);
+        assert!(sel.border == theme.surface_border);
+        assert!(sel.title_color == theme.text_primary);
+        assert_eq!(sel.title_weight, gpui::FontWeight::SEMIBOLD);
+        assert!((sel.opacity - 1.0).abs() < f32::EPSILON);
+        assert!(sel.stage_bg == theme.surface_bg_base);
+        // 選択中は hover しても変わらない
+        assert_eq!(board_thumbnail_card_style(&theme, true, true), sel);
+    }
+
+    #[test]
+    fn thumbnail_card_style_unselected_sinks_and_hover_lifts_partially() {
+        let theme = CreoTheme::MINT_DARK;
+        let sel = board_thumbnail_card_style(&theme, true, false);
+        let idle = board_thumbnail_card_style(&theme, false, false);
+        let hover = board_thumbnail_card_style(&theme, false, true);
+
+        assert!(idle.bg == theme.surface_bg_base);
+        assert!(idle.border == theme.surface_border_subtle);
+        assert!(idle.title_color == theme.text_secondary);
+        assert_eq!(idle.title_weight, gpui::FontWeight::NORMAL);
+        assert!(idle.stage_bg == theme.surface_bg_subtle);
+        // 選択中は非選択より一段浮いた面（別の面色）で、減光されていない
+        assert!(sel.bg != idle.bg);
+        assert!(idle.opacity < hover.opacity && hover.opacity < sel.opacity);
+
+        assert!(hover.border == theme.surface_border);
+        assert!(hover.bg == idle.bg);
+    }
+
+    #[test]
+    fn thumbnail_card_style_never_uses_brand_colors_in_any_theme() {
+        for theme in [
+            CreoTheme::MINT_DARK,
+            CreoTheme::MINT_LIGHT,
+            CreoTheme::CONTRAST_DARK,
+            CreoTheme::CONTRAST_LIGHT,
+            CreoTheme::SORA_DARK,
+            CreoTheme::SORA_LIGHT,
+            CreoTheme::OLDSCHOOL_DARK,
+            CreoTheme::OLDSCHOOL_LIGHT,
+        ] {
+            let brand = [theme.brand_primary, theme.brand_primary_subtle];
+            for (selected, hovered) in [(true, false), (true, true), (false, false), (false, true)]
+            {
+                let st = board_thumbnail_card_style(&theme, selected, hovered);
+                for c in [st.bg, st.border, st.title_color, st.stage_bg] {
+                    assert!(
+                        !brand.contains(&c),
+                        "brand color leaked: sel={selected} hover={hovered}"
+                    );
+                }
+            }
+        }
     }
 }
