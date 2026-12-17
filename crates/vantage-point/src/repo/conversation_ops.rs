@@ -263,15 +263,20 @@ pub(crate) async fn handle_conversation_nudge(
     if text.is_empty() {
         return Err("conversation_nudge: text 未指定".to_string());
     }
-    // wire 配送は常に root に解決する。focused に注入すると見ているタブ次第で誤配送になる。
-    let session = crate::repo::lane::parse_address(lane).map(|addr| {
-        crate::lane::session_registry::root(
-            &addr.repo,
-            crate::repo::agent_spawner::lane_label(&addr),
-        )
+    let explicit_session =
+        crate::repo::unison_server::payload_session_key("conversation_nudge", &payload)?;
+    // session 未指定の役割アドレス配送は常に root に解決する（focused に注入すると見ているタブ次第で誤配送になる）。
+    // 個体セッション宛（`<agent>@<3文字>` / `ses_...`）で明示指定された場合のみ該当 session に届ける。
+    let session = explicit_session.or_else(|| {
+        crate::repo::lane::parse_address(lane).map(|addr| {
+            crate::lane::session_registry::root(
+                &addr.repo,
+                crate::repo::agent_spawner::lane_label(&addr),
+            )
+        })
     });
     ensure_and_submit_chat(state, "conversation_nudge", lane, session, text, &[], None).await?;
-    Ok(serde_json::json!({"status": "ok", "lane": lane}))
+    Ok(serde_json::json!({"status": "ok", "lane": lane, "session": session}))
 }
 
 pub(crate) async fn handle_conversation_respond(

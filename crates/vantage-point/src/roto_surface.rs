@@ -90,6 +90,7 @@ mod tests {
                 root: 1,
                 focused: 1,
                 sessions: vec![LaneSessionView {
+                    id: None,
                     key: 1,
                     agent: "claude".into(),
                     mode: SessionMode::Gui,

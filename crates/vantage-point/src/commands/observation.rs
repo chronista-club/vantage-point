@@ -11,7 +11,16 @@ pub enum ObservationCommands {
         limit: usize,
     },
     /// 対象の保存記録から現在地と固定 snapshot を読む
-    Inspect { target: String },
+    Inspect {
+        /// opaque target ID、または `<agent>@<3文字>` / `ses_...`（`--lane` / `--session` 指定時は省略可）
+        target: Option<String>,
+        /// lane address（`<repo>/lane/<name>`）または `<agent>@<3文字>` / `ses_...`
+        #[arg(long)]
+        lane: Option<String>,
+        /// session key（数値）または `<agent>@<3文字>` / `ses_...`
+        #[arg(long)]
+        session: Option<String>,
+    },
     /// 固定 snapshot から古い範囲へ読む
     Read {
         snapshot: String,
@@ -25,9 +34,18 @@ pub fn execute(command: ObservationCommands) -> Result<()> {
         ObservationCommands::List { cursor, limit } => serde_json::to_value(
             crate::observation::list_page(cursor.as_deref(), limit).map_err(|e| anyhow!(e))?,
         )?,
-        ObservationCommands::Inspect { target } => {
-            serde_json::to_value(crate::observation::inspect(&target).map_err(|e| anyhow!(e))?)?
-        }
+        ObservationCommands::Inspect {
+            target,
+            lane,
+            session,
+        } => serde_json::to_value(
+            crate::observation::inspect_query(
+                target.as_deref(),
+                lane.as_deref(),
+                session.as_deref(),
+            )
+            .map_err(|e| anyhow!(e))?,
+        )?,
         ObservationCommands::Read { snapshot, limit } => serde_json::to_value(
             crate::observation::read(&snapshot, limit).map_err(|e| anyhow!(e))?,
         )?,

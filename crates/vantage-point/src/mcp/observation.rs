@@ -6,10 +6,44 @@ pub struct ObservationListParams {
     pub limit: Option<usize>,
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+fn deserialize_opt_string_or_u32<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s)),
+        Some(serde_json::Value::Number(n)) => {
+            n.as_u64().map(|u| Some(u.to_string())).ok_or_else(|| {
+                serde::de::Error::custom("session must be a positive integer or string")
+            })
+        }
+        Some(_) => Err(serde::de::Error::custom(
+            "session must be a string or integer",
+        )),
+    }
+}
+
+fn schema_opt_string_or_u32(_gen: &mut rmcp::schemars::SchemaGenerator) -> rmcp::schemars::Schema {
+    rmcp::schemars::json_schema!({
+        "type": ["string", "integer", "null"],
+        "description": "対象 session（数値 key、`<agent>@<3文字>`、または `ses_...`）。"
+    })
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ObservationInspectParams {
-    /// observation_list で得た opaque target ID。
-    pub target: String,
+    /// observation_list で得た opaque target ID、または個体ハンドル（`<agent>@<3文字>` / `ses_...`）。`lane` / `session` 指定時は省略可。
+    #[serde(default)]
+    pub target: Option<String>,
+    /// 対象 lane（`<repo>/lane/<name>`）または個体ハンドル（`<agent>@<3文字>` / `ses_...`）。
+    #[serde(default)]
+    pub lane: Option<String>,
+    /// 対象 session（数値 key、`<agent>@<3文字>`、または `ses_...`）。
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_u32")]
+    #[schemars(schema_with = "schema_opt_string_or_u32")]
+    pub session: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -48,8 +82,12 @@ impl VantageMcp {
         rmcp::handler::server::wrapper::Parameters(params): rmcp::handler::server::wrapper::Parameters<ObservationInspectParams>,
     ) -> Result<CallToolResult, McpError> {
         result(
-            crate::observation::inspect(&params.target)
-                .map_err(|e| McpError::invalid_params(e, None))?,
+            crate::observation::inspect_query(
+                params.target.as_deref(),
+                params.lane.as_deref(),
+                params.session.as_deref(),
+            )
+            .map_err(|e| McpError::invalid_params(e, None))?,
         )
     }
 

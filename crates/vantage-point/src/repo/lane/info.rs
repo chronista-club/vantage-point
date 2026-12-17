@@ -102,6 +102,8 @@ pub struct LaneSessionsView {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LaneSessionView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub key: SessionKey,
     pub agent: String,
     pub mode: SessionMode,

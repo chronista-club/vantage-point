@@ -9,6 +9,7 @@ use crate::lane::session_registry::{self, SessionKey};
 
 pub(crate) fn refresh_engine_session_id(info: &mut LaneInfo) {
     let lane_label = crate::repo::agent_spawner::lane_label(&info.address);
+    let persisted = crate::lane::session_registry::exists(&info.address.repo, lane_label);
     let reg = crate::lane::session_registry::load(&info.address.repo, lane_label, &info.agent);
     let root = reg.sessions.iter().find(|s| s.key == reg.root);
     info.engine_session_id = root.and_then(|s| s.conversation.clone());
@@ -21,7 +22,14 @@ pub(crate) fn refresh_engine_session_id(info: &mut LaneInfo) {
             )
         })
         .and_then(|s| s.conversation.clone());
-    info.sessions = Some(sessions_view_from_registry(&reg));
+    let mut view = sessions_view_from_registry(&reg);
+    if !persisted {
+        // 軽量 worktree（session registry 未永続）では毎回仮採番される ID を流さず snapshot 指紋を安定させる。
+        for s in &mut view.sessions {
+            s.id = None;
+        }
+    }
+    info.sessions = Some(view);
 }
 
 /// `publish_lanes` は snapshot の指紋が変わった時だけ push するので、活動時刻は分粒度に量子化して
@@ -79,6 +87,7 @@ fn sessions_view_from_registry(reg: &session_registry::SessionRegistry) -> LaneS
             .map(|s| {
                 let kind = EngineKind::from_agent(&s.agent);
                 LaneSessionView {
+                    id: s.id.is_valid().then(|| s.id.as_str().to_string()),
                     key: s.key,
                     agent: s.agent.clone(),
                     mode: s.mode,
@@ -188,5 +197,23 @@ mod tests {
         assert_eq!(s1_efforts, ["", "low", "high"]);
         assert!(sessions[1].effort_choices.is_empty());
         assert!(sessions[2].model_choices.is_empty());
+    }
+
+    #[test]
+    fn registry_entid_is_projected_into_session_view() {
+        let reg: session_registry::SessionRegistry = serde_json::from_value(serde_json::json!({
+            "focused": 1, "root": 1, "next": 3,
+            "sessions": [
+                {"id": "ses_1CXK2Q8WPAUUueD7jdRJCt", "key": 1, "agent": "agy"},
+                {"key": 2, "agent": "codex"}
+            ]
+        }))
+        .unwrap();
+        let view = sessions_view_from_registry(&reg);
+        assert_eq!(
+            view.sessions[0].id.as_deref(),
+            Some("ses_1CXK2Q8WPAUUueD7jdRJCt")
+        );
+        assert_eq!(view.sessions[1].id, None);
     }
 }

@@ -169,54 +169,207 @@ pub(crate) fn coerce_wire_body(
     Ok(normalize_wire_body(body))
 }
 
+fn default_known_repos(lanes: Option<&[(String, crate::repo::lane::LaneInfo)]>) -> Vec<String> {
+    let cfg_repos = crate::config::Config::load()
+        .map(|c| crate::lane::session_registry::known_repos_from_config(&c))
+        .unwrap_or_default();
+    crate::repo::delivery_actor::known_repos_with_lanes(&cfg_repos, lanes.unwrap_or(&[]))
+}
+
+/// `SessionHandle`（`ses_...` または `<agent>@<3〜22文字>`）を解決し、原則 `<agent>@<3文字>` へ正規化する。
+/// 万一 World 内で同 agent の末尾 3 文字衝突が存在する場合は、一意になる最小末尾長 `4..=22` 文字へ自動伸長する
+/// （曖昧な短縮コードのまま渡された場合は `Err` を返し、誤配送を防ぐ）。
+/// 役割アドレス（`agent@<repo>` 等）は一切書き換えずそのまま返す。
+pub(crate) fn canonicalize_session_wire_addr_in(
+    state_base: &std::path::Path,
+    known_repos: &[String],
+    lanes: Option<&[(String, crate::repo::lane::LaneInfo)]>,
+    addr: &str,
+) -> Result<String, String> {
+    use crate::lane::session_registry::{
+        ResolveSessionError, SESSION_ID_PREFIX, SESSION_SHORT_CODE_LEN, SessionHandle, SessionId,
+        resolve_handle_in,
+    };
+
+    let trimmed = addr.trim();
+    let Some(handle) = SessionHandle::parse(trimmed) else {
+        return Ok(addr.to_string());
+    };
+    let combined_repos =
+        crate::repo::delivery_actor::known_repos_with_lanes(known_repos, lanes.unwrap_or(&[]));
+
+    match resolve_handle_in(state_base, &combined_repos, &handle) {
+        Ok(resolved) => {
+            let max_len = resolved
+                .id
+                .as_str()
+                .strip_prefix(SESSION_ID_PREFIX)
+                .map_or(22, str::len);
+            for len in SESSION_SHORT_CODE_LEN..=max_len {
+                let code = resolved.id.suffix_code(len);
+                let cand_handle = SessionHandle::AgentCode {
+                    agent: resolved.agent.clone(),
+                    code: code.to_string(),
+                };
+                if resolve_handle_in(state_base, &combined_repos, &cand_handle).is_ok() {
+                    return Ok(format!("{}@{code}", resolved.agent));
+                }
+            }
+            Ok(resolved.id.as_str().to_string())
+        }
+        Err(ResolveSessionError::Ambiguous(cands)) => {
+            Err(ResolveSessionError::Ambiguous(cands).to_string())
+        }
+        Err(ResolveSessionError::NotFound(_)) => {
+            if let Some(ls) = lanes {
+                let mut matched: Vec<(String, String)> = Vec::new();
+                for (_, lane) in ls {
+                    let Some(sv) = lane.sessions.as_ref() else {
+                        continue;
+                    };
+                    for s in &sv.sessions {
+                        if let Some(sid) = s.id.as_deref()
+                            && handle.matches_id_and_agent(&SessionId::from(sid), &s.agent)
+                        {
+                            matched.push((sid.to_string(), s.agent.clone()));
+                        }
+                    }
+                }
+                matched.sort();
+                matched.dedup();
+                if matched.len() > 1 {
+                    return Err(format!(
+                        "セッション指定が複数候補に一致しました（より長い末尾コード `<agent>@<4〜6文字>` またはフル EntId `ses_...` で指定してください）: {trimmed}"
+                    ));
+                }
+                if let Some((sid, agent)) = matched.into_iter().next() {
+                    let ent = SessionId::from(sid.as_str());
+                    let max_len = sid.strip_prefix(SESSION_ID_PREFIX).map_or(22, str::len);
+                    for len in SESSION_SHORT_CODE_LEN..=max_len {
+                        let code = ent.suffix_code(len);
+                        let cand_handle = SessionHandle::AgentCode {
+                            agent: agent.clone(),
+                            code: code.to_string(),
+                        };
+                        let mut cand_matches = Vec::new();
+                        for (_, lane) in ls {
+                            if let Some(sv) = lane.sessions.as_ref() {
+                                for s in &sv.sessions {
+                                    if let Some(cand_id) = s.id.as_deref()
+                                        && cand_handle.matches_id_and_agent(
+                                            &SessionId::from(cand_id),
+                                            &s.agent,
+                                        )
+                                    {
+                                        cand_matches.push(cand_id.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        cand_matches.sort();
+                        cand_matches.dedup();
+                        if cand_matches.len() <= 1 {
+                            return Ok(format!("{agent}@{code}"));
+                        }
+                    }
+                    return Ok(sid);
+                }
+            }
+            Ok(crate::capability::wiremsg_store::WireMessage::normalize_wire_addr(trimmed))
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) async fn wire_send_store(
     store: &WiremsgStore,
     notifier: &WireNotifier,
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    wire_send_store_inner(store, notifier, None, payload)
+    let state_base = crate::config::vp_state_dir();
+    let known = default_known_repos(None);
+    wire_send_store_inner_in(&state_base, &known, store, notifier, None, payload)
         .await
         .map(|(resp, _)| resp)
 }
 
-/// 正規化済み `body` の `is_command` を一緒に返し、`delivery_notify` の起床判定・`woken`・SQL 保存値を一致させる。
-async fn wire_send_store_inner(
+async fn wire_send_store_inner_in(
+    state_base: &std::path::Path,
+    known_repos: &[String],
     store: &WiremsgStore,
     notifier: &WireNotifier,
     lanes: Option<&[(String, crate::repo::lane::LaneInfo)]>,
     payload: serde_json::Value,
 ) -> Result<(serde_json::Value, bool), String> {
     let own = super::hub_client::resolve_handle(None);
-    let msg = prepare_wire_message(store, payload, &own).await?;
-    deliver_prepared(store, notifier, lanes, msg, &own, &Default::default()).await
+    let msg = prepare_wire_message_in(state_base, known_repos, lanes, store, payload, &own).await?;
+    deliver_prepared_in(
+        state_base,
+        known_repos,
+        store,
+        notifier,
+        lanes,
+        msg,
+        &own,
+        &Default::default(),
+    )
+    .await
 }
 
+#[cfg(test)]
 pub(crate) async fn prepare_wire_message(
+    store: &WiremsgStore,
+    payload: serde_json::Value,
+    own: &str,
+) -> Result<crate::capability::wiremsg_store::WireMessage, String> {
+    prepare_wire_message_with_lanes(store, None, payload, own).await
+}
+
+pub(crate) async fn prepare_wire_message_with_lanes(
+    store: &WiremsgStore,
+    lanes: Option<&[(String, crate::repo::lane::LaneInfo)]>,
+    payload: serde_json::Value,
+    own: &str,
+) -> Result<crate::capability::wiremsg_store::WireMessage, String> {
+    let state_base = crate::config::vp_state_dir();
+    let known = default_known_repos(lanes);
+    prepare_wire_message_in(&state_base, &known, lanes, store, payload, own).await
+}
+
+pub(crate) async fn prepare_wire_message_in(
+    state_base: &std::path::Path,
+    known_repos: &[String],
+    lanes: Option<&[(String, crate::repo::lane::LaneInfo)]>,
     store: &WiremsgStore,
     payload: serde_json::Value,
     own: &str,
 ) -> Result<crate::capability::wiremsg_store::WireMessage, String> {
     let inbound = super::federation_wire::is_inbound(&payload, own);
     let payload = super::federation_wire::normalize_inbound(payload, own);
-    let from = payload
+    let raw_from = payload
         .get("from")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "wire_send: 'from' required".to_string())?
-        .to_string();
-    validate_addr(&from)?;
-    let to: Vec<String> = payload
+        .ok_or_else(|| "wire_send: 'from' required".to_string())?;
+    validate_addr(raw_from)?;
+    let mut from = if inbound {
+        raw_from.to_string()
+    } else {
+        canonicalize_session_wire_addr_in(state_base, known_repos, lanes, raw_from)?
+    };
+    let raw_to: Vec<&str> = payload
         .get("to")
         .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str())
-                .map(|s| s.to_string())
-                .collect()
-        })
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
         .unwrap_or_default();
-    for addr in &to {
+    let mut to = Vec::with_capacity(raw_to.len());
+    for addr in raw_to {
         validate_addr(addr)?;
+        to.push(canonicalize_session_wire_addr_in(
+            state_base,
+            known_repos,
+            lanes,
+            addr,
+        )?);
     }
     let body = coerce_wire_body(payload.get("body").cloned())?;
     let reply_to = payload
@@ -246,6 +399,20 @@ pub(crate) async fn prepare_wire_message(
     }
     hosts.sort();
     hosts.dedup();
+    if !inbound
+        && let Some(inferred) = infer_session_reply_sender_in(
+            state_base,
+            known_repos,
+            lanes,
+            store,
+            &from,
+            reply_to.as_deref(),
+            &hosts,
+        )
+        .await
+    {
+        from = inferred;
+    }
     let mut msg = store
         .prepare_send(&from, &to, body, reply_to.as_deref(), !inbound, hosts)
         .await
@@ -258,7 +425,102 @@ pub(crate) async fn prepare_wire_message(
     Ok(msg)
 }
 
+/// 個体セッション宛（`to: ["<agent>@<code>"]` 等）に届いたメッセージへ、その lane の agent が `from` 省略（役割アドレス既定 `agent@<repo>[/<lane>]`）で `reply_to` 返信したとき、
+/// 元メッセージに役割アドレス自身が参加しておらず、当該 lane に属する個体セッション参加者が一意に 1 件だけ存在するなら、
+/// 返信送信者をその個体セッションアドレスへ自動補完して自己宛 `reply.to` 残留（自己再通知ループ）を防ぐ。
+async fn infer_session_reply_sender_in(
+    state_base: &std::path::Path,
+    known_repos: &[String],
+    lanes: Option<&[(String, crate::repo::lane::LaneInfo)]>,
+    store: &WiremsgStore,
+    from: &str,
+    reply_to: Option<&str>,
+    hosts: &[String],
+) -> Option<String> {
+    use crate::capability::wiremsg_store::WireMessage;
+    use crate::lane::session_registry::{SessionHandle, SessionId, resolve_handle_in};
+
+    let prev_id = reply_to?;
+    if SessionHandle::parse(from).is_some() {
+        return None;
+    }
+    let prev_msg = store.get_message(prev_id).await.ok().flatten()?;
+    let mut merged_hosts = hosts.to_vec();
+    merged_hosts.extend(prev_msg.federation_hosts.iter().cloned());
+    merged_hosts.sort();
+    merged_hosts.dedup();
+
+    let from_canon = WireMessage::canonical_with_hosts(from, &merged_hosts);
+    let role_already_in_prev = std::iter::once(&prev_msg.from)
+        .chain(prev_msg.to.iter())
+        .any(|p| WireMessage::canonical_with_hosts(p, &merged_hosts) == from_canon);
+    if role_already_in_prev {
+        return None;
+    }
+
+    let from_local = WireMessage::canonicalize_query_agent(from);
+    let combined_repos =
+        crate::repo::delivery_actor::known_repos_with_lanes(known_repos, lanes.unwrap_or(&[]));
+    let mut matched = std::collections::BTreeSet::new();
+
+    for participant in std::iter::once(&prev_msg.from).chain(prev_msg.to.iter()) {
+        let Some(handle) = SessionHandle::parse(participant) else {
+            continue;
+        };
+        let on_sender_lane = match resolve_handle_in(state_base, &combined_repos, &handle) {
+            Ok(resolved) => resolved.lane.wire_agent_address() == from_local,
+            Err(_) => lanes.is_some_and(|ls| {
+                ls.iter()
+                    .filter(|(_, l)| l.address.wire_agent_address() == from_local)
+                    .any(|(_, l)| {
+                        l.sessions.as_ref().is_some_and(|sv| {
+                            sv.sessions.iter().any(|s| {
+                                s.id.as_deref().is_some_and(|sid| {
+                                    handle.matches_id_and_agent(&SessionId::from(sid), &s.agent)
+                                })
+                            })
+                        })
+                    })
+            }),
+        };
+        if on_sender_lane
+            && let Ok(canon) =
+                canonicalize_session_wire_addr_in(state_base, known_repos, lanes, participant)
+        {
+            matched.insert(canon);
+        }
+    }
+
+    (matched.len() == 1).then(|| matched.into_iter().next().unwrap())
+}
+
 pub(crate) async fn deliver_prepared(
+    store: &WiremsgStore,
+    notifier: &WireNotifier,
+    lanes: Option<&[(String, crate::repo::lane::LaneInfo)]>,
+    msg: crate::capability::wiremsg_store::WireMessage,
+    own: &str,
+    remote_hosts: &std::collections::BTreeSet<String>,
+) -> Result<(serde_json::Value, bool), String> {
+    let state_base = crate::config::vp_state_dir();
+    let known = default_known_repos(lanes);
+    deliver_prepared_in(
+        &state_base,
+        &known,
+        store,
+        notifier,
+        lanes,
+        msg,
+        own,
+        remote_hosts,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn deliver_prepared_in(
+    state_base: &std::path::Path,
+    known_repos: &[String],
     store: &WiremsgStore,
     notifier: &WireNotifier,
     lanes: Option<&[(String, crate::repo::lane::LaneInfo)]>,
@@ -292,14 +554,22 @@ pub(crate) async fn deliver_prepared(
         };
         let canonical =
             crate::capability::wiremsg_store::WireMessage::canonicalize_query_agent(agent);
-        let Some(disp) = crate::repo::delivery_actor::wire_agent_to_lane_display(&canonical) else {
-            return false;
-        };
-        let Some(target) = crate::repo::delivery_actor::pick_nudge_target(ls, &disp) else {
-            return false;
-        };
-        let eff = crate::repo::delivery_actor::resolve_effective_root(&canonical, &target);
-        crate::repo::delivery_actor::is_target_deliverable(&eff.agent, eff.mode)
+        if let Some(disp) = crate::repo::delivery_actor::wire_agent_to_lane_display(&canonical) {
+            let Some(target) = crate::repo::delivery_actor::pick_nudge_target(ls, &disp) else {
+                return false;
+            };
+            let eff = crate::repo::delivery_actor::resolve_effective_root(&canonical, &target);
+            return crate::repo::delivery_actor::is_target_deliverable(&eff.agent, eff.mode);
+        }
+        if let Some(sd) = crate::repo::delivery_actor::resolve_session_delivery_target_in(
+            state_base,
+            known_repos,
+            ls,
+            &canonical,
+        ) {
+            return crate::repo::delivery_actor::is_target_deliverable(&sd.eff.agent, sd.eff.mode);
+        }
+        false
     };
 
     let recipients: Vec<&String> = msg
@@ -327,17 +597,31 @@ pub(crate) async fn deliver_prepared(
 }
 
 /// 取りこぼし防止のため、`notified()` future を store poll の前に生成する。
+#[cfg(test)]
 pub(crate) async fn wire_recv_store(
     store: &WiremsgStore,
     notifier: &WireNotifier,
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let agent = payload
+    let state_base = crate::config::vp_state_dir();
+    let known = default_known_repos(None);
+    wire_recv_store_in(&state_base, &known, None, store, notifier, payload).await
+}
+
+pub(crate) async fn wire_recv_store_in(
+    state_base: &std::path::Path,
+    known_repos: &[String],
+    lanes: Option<&[(String, crate::repo::lane::LaneInfo)]>,
+    store: &WiremsgStore,
+    notifier: &WireNotifier,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let raw_agent = payload
         .get("agent")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "wire_recv: 'agent' required".to_string())?
-        .to_string();
-    validate_addr(&agent)?;
+        .ok_or_else(|| "wire_recv: 'agent' required".to_string())?;
+    validate_addr(raw_agent)?;
+    let agent = canonicalize_session_wire_addr_in(state_base, known_repos, lanes, raw_agent)?;
     let timeout_secs = payload
         .get("timeout")
         .and_then(|v| v.as_u64())
@@ -455,16 +739,29 @@ pub(crate) async fn wire_thread_store(
 }
 
 /// cursor は動かさない — GUI が覗いても lane の claude の未読が減らないように（cursor は per-agent に 1 本）。
+#[cfg(test)]
 pub(crate) async fn wire_history_store(
     store: &WiremsgStore,
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let agent = payload
+    let state_base = crate::config::vp_state_dir();
+    let known = default_known_repos(None);
+    wire_history_store_in(&state_base, &known, None, store, payload).await
+}
+
+pub(crate) async fn wire_history_store_in(
+    state_base: &std::path::Path,
+    known_repos: &[String],
+    lanes: Option<&[(String, crate::repo::lane::LaneInfo)]>,
+    store: &WiremsgStore,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let raw_agent = payload
         .get("agent")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "wire_history: 'agent' required".to_string())?
-        .to_string();
-    validate_addr(&agent)?;
+        .ok_or_else(|| "wire_history: 'agent' required".to_string())?;
+    validate_addr(raw_agent)?;
+    let agent = canonicalize_session_wire_addr_in(state_base, known_repos, lanes, raw_agent)?;
     let limit = payload
         .get("limit")
         .and_then(|v| v.as_u64())
@@ -503,16 +800,29 @@ pub(crate) async fn wire_history_store(
     Ok(serde_json::json!({ "agent": agent, "count": messages.len(), "messages": messages }))
 }
 
+#[cfg(test)]
 pub(crate) async fn wire_unread_count_store(
     store: &WiremsgStore,
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let agent = payload
+    let state_base = crate::config::vp_state_dir();
+    let known = default_known_repos(None);
+    wire_unread_count_store_in(&state_base, &known, None, store, payload).await
+}
+
+pub(crate) async fn wire_unread_count_store_in(
+    state_base: &std::path::Path,
+    known_repos: &[String],
+    lanes: Option<&[(String, crate::repo::lane::LaneInfo)]>,
+    store: &WiremsgStore,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let raw_agent = payload
         .get("agent")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "wire_unread_count: 'agent' required".to_string())?
-        .to_string();
-    validate_addr(&agent)?;
+        .ok_or_else(|| "wire_unread_count: 'agent' required".to_string())?;
+    validate_addr(raw_agent)?;
+    let agent = canonicalize_session_wire_addr_in(state_base, known_repos, lanes, raw_agent)?;
 
     let by_thread = store
         .unread_count_by_thread(&agent)
@@ -526,16 +836,19 @@ pub(crate) async fn wire_unread_count_store(
     }))
 }
 
-pub(crate) async fn wire_latest_msg_store(
+pub(crate) async fn wire_latest_msg_store_in(
+    state_base: &std::path::Path,
+    known_repos: &[String],
+    lanes: Option<&[(String, crate::repo::lane::LaneInfo)]>,
     store: &WiremsgStore,
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let agent = payload
+    let raw_agent = payload
         .get("agent")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "wire_latest_msg: 'agent' required".to_string())?
-        .to_string();
-    validate_addr(&agent)?;
+        .ok_or_else(|| "wire_latest_msg: 'agent' required".to_string())?;
+    validate_addr(raw_agent)?;
+    let agent = canonicalize_session_wire_addr_in(state_base, known_repos, lanes, raw_agent)?;
 
     let latest = store
         .latest_msg_for_agent(&agent)
@@ -547,16 +860,19 @@ pub(crate) async fn wire_latest_msg_store(
     }))
 }
 
-pub(crate) async fn wire_needs_user_pending_store(
+pub(crate) async fn wire_needs_user_pending_store_in(
+    state_base: &std::path::Path,
+    known_repos: &[String],
+    lanes: Option<&[(String, crate::repo::lane::LaneInfo)]>,
     store: &WiremsgStore,
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let agent = payload
+    let raw_agent = payload
         .get("agent")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "wire_needs_user_pending: 'agent' required".to_string())?
-        .to_string();
-    validate_addr(&agent)?;
+        .ok_or_else(|| "wire_needs_user_pending: 'agent' required".to_string())?;
+    validate_addr(raw_agent)?;
+    let agent = canonicalize_session_wire_addr_in(state_base, known_repos, lanes, raw_agent)?;
 
     let pending = store
         .pending_needs_user(&agent)
@@ -568,7 +884,20 @@ pub(crate) async fn wire_needs_user_pending_store(
     }))
 }
 
+#[cfg(test)]
 pub(crate) async fn wire_ack_store(
+    store: &WiremsgStore,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let state_base = crate::config::vp_state_dir();
+    let known = default_known_repos(None);
+    wire_ack_store_in(&state_base, &known, None, store, payload).await
+}
+
+pub(crate) async fn wire_ack_store_in(
+    state_base: &std::path::Path,
+    known_repos: &[String],
+    lanes: Option<&[(String, crate::repo::lane::LaneInfo)]>,
     store: &WiremsgStore,
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
@@ -576,13 +905,14 @@ pub(crate) async fn wire_ack_store(
         .get("message_id")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "wire_ack: 'message_id' required".to_string())?;
-    let agent = payload
+    let raw_agent = payload
         .get("agent")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "wire_ack: 'agent' required".to_string())?;
-    validate_addr(agent)?;
+    validate_addr(raw_agent)?;
+    let agent = canonicalize_session_wire_addr_in(state_base, known_repos, lanes, raw_agent)?;
     let newly = store
-        .ack(message_id, agent)
+        .ack(message_id, &agent)
         .await
         .map_err(|e| format!("wire_ack failed: {e}"))?;
     Ok(serde_json::json!({ "status": "ok", "acked": newly }))
@@ -623,21 +953,57 @@ pub(crate) async fn dispatch_wire_with_lanes(
     method: &str,
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    let state_base = crate::config::vp_state_dir();
+    let known = default_known_repos(lanes);
+    dispatch_wire_with_lanes_in(
+        &state_base,
+        &known,
+        store,
+        notifier,
+        delivery_notify,
+        lanes,
+        method,
+        payload,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dispatch_wire_with_lanes_in(
+    state_base: &std::path::Path,
+    known_repos: &[String],
+    store: &WiremsgStore,
+    notifier: &WireNotifier,
+    delivery_notify: &tokio::sync::Notify,
+    lanes: Option<&[(String, crate::repo::lane::LaneInfo)]>,
+    method: &str,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
     match method {
         "send" => {
-            let (v, is_command) = wire_send_store_inner(store, notifier, lanes, payload).await?;
+            let (v, is_command) =
+                wire_send_store_inner_in(state_base, known_repos, store, notifier, lanes, payload)
+                    .await?;
             if is_command {
                 delivery_notify.notify_one();
             }
             Ok(v)
         }
-        "recv" => wire_recv_store(store, notifier, payload).await,
+        "recv" => {
+            wire_recv_store_in(state_base, known_repos, lanes, store, notifier, payload).await
+        }
         "thread" => wire_thread_store(store, payload).await,
-        "unread-count" => wire_unread_count_store(store, payload).await,
-        "history" => wire_history_store(store, payload).await,
-        "latest-msg" => wire_latest_msg_store(store, payload).await,
-        "needs-user-pending" => wire_needs_user_pending_store(store, payload).await,
-        "ack" => wire_ack_store(store, payload).await,
+        "unread-count" => {
+            wire_unread_count_store_in(state_base, known_repos, lanes, store, payload).await
+        }
+        "history" => wire_history_store_in(state_base, known_repos, lanes, store, payload).await,
+        "latest-msg" => {
+            wire_latest_msg_store_in(state_base, known_repos, lanes, store, payload).await
+        }
+        "needs-user-pending" => {
+            wire_needs_user_pending_store_in(state_base, known_repos, lanes, store, payload).await
+        }
+        "ack" => wire_ack_store_in(state_base, known_repos, lanes, store, payload).await,
         _ => Err(format!("不明な wire method: {method}")),
     }
 }
@@ -1003,6 +1369,7 @@ mod tests {
                 root: 1,
                 focused: 1,
                 sessions: vec![crate::repo::lane::info::LaneSessionView {
+                    id: None,
                     key: 1,
                     agent: "vpcode".to_string(),
                     mode: crate::lane::session_registry::SessionMode::Gui,
@@ -1463,6 +1830,7 @@ mod tests {
                 root: 1,
                 focused: 1,
                 sessions: vec![crate::repo::lane::info::LaneSessionView {
+                    id: None,
                     key: 1,
                     agent: "agy".to_string(),
                     mode: crate::lane::session_registry::SessionMode::Gui,
@@ -1586,5 +1954,384 @@ mod tests {
         assert_eq!(msgs[2]["body"]["category"], "event");
         assert_eq!(msgs[2]["body"]["kind"], "ack");
         assert_eq!(msgs[3]["body"]["category"], "event");
+    }
+
+    #[tokio::test]
+    async fn session_handle_entid_and_short_code_interoperate_across_send_inbox_recv_and_ack() {
+        use crate::lane::session_registry::{
+            SessionEntry, SessionId, SessionMode, SessionRegistry, save_in,
+        };
+        use crate::repo::lane::{LaneAddress, LaneInfo, LaneState};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let known = vec!["vantage-point".to_string(), "anycreative.tech".to_string()];
+        save_in(
+            base,
+            "vantage-point",
+            "sub-x",
+            &SessionRegistry {
+                focused: 2,
+                root: 1,
+                next: 3,
+                sessions: vec![
+                    SessionEntry {
+                        id: SessionId::from("ses_1Ci5sYuD1iE3dmBy88Mmia"),
+                        key: 1,
+                        agent: "claude".into(),
+                        mode: SessionMode::Gui,
+                        conversation: None,
+                        settings: None,
+                        last_response: None,
+                        title: None,
+                        title_origin: None,
+                    },
+                    SessionEntry {
+                        id: SessionId::from("ses_1CXK2Q8WPAUUueD7jdRJCt"),
+                        key: 2,
+                        agent: "agy".into(),
+                        mode: SessionMode::Gui,
+                        conversation: None,
+                        settings: None,
+                        last_response: None,
+                        title: None,
+                        title_origin: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let sub_lane = LaneInfo {
+            id: Default::default(),
+            address: LaneAddress::sub("vantage-point", "sub-x"),
+            state: LaneState::Running,
+            agent: "claude".into(),
+            created_at: "2026-12-16T00:00:00Z".into(),
+            pid: Some(999),
+            cwd: "/repos/vp/.vp/lanes/sub-x".into(),
+            sub_status: None,
+            branch: None,
+            cc_session_id: None,
+            engine_session_id: None,
+            agent_name: Some("claude".into()),
+            sessions: None,
+            flow_state: None,
+        };
+        let lanes = vec![("/repos/vp".to_string(), sub_lane)];
+
+        let store = mem_store().await;
+        let notifier = WireNotifier::new();
+        let notify = tokio::sync::Notify::new();
+
+        // 1. フル EntId `ses_...` で送信 → 非 root (#2) の `agy@JCt` が deliverable と判定され woken=true
+        let sent1 = dispatch_wire_with_lanes_in(
+            base,
+            &known,
+            &store,
+            &notifier,
+            &notify,
+            Some(&lanes),
+            "send",
+            json!({
+                "from": "ses_1Ci5sYuD1iE3dmBy88Mmia",
+                "to": ["ses_1CXK2Q8WPAUUueD7jdRJCt"],
+                "body": {"category": "command", "message": "ping by entid"}
+            }),
+        )
+        .await
+        .expect("send by entid");
+        assert_eq!(sent1["woken"], true);
+        let msg1_id = sent1["id"].as_str().unwrap().to_string();
+
+        // `<agent>@<3文字>` で inbox & recv でき、`from` / `to` は `<agent>@<3文字>` に正規化されている
+        let inbox = dispatch_wire_with_lanes_in(
+            base,
+            &known,
+            &store,
+            &notifier,
+            &notify,
+            Some(&lanes),
+            "unread-count",
+            json!({"agent": "agy@JCt"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(inbox["total"], 1);
+
+        let recvd1 = dispatch_wire_with_lanes_in(
+            base,
+            &known,
+            &store,
+            &notifier,
+            &notify,
+            Some(&lanes),
+            "recv",
+            json!({"agent": "agy@JCt", "timeout": 0}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(recvd1["count"], 1);
+        assert_eq!(recvd1["messages"][0]["from"], "claude@mia");
+        assert_eq!(recvd1["messages"][0]["to"], json!(["agy@JCt"]));
+
+        // フル EntId で ack しても `<agent>@<3文字>` と同じ台帳に記録され unacked_commands から消える
+        let ack1 = dispatch_wire_with_lanes_in(
+            base,
+            &known,
+            &store,
+            &notifier,
+            &notify,
+            Some(&lanes),
+            "ack",
+            json!({"message_id": msg1_id, "agent": "ses_1CXK2Q8WPAUUueD7jdRJCt"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack1["acked"], true);
+        assert!(store.unacked_commands().await.unwrap().is_empty());
+
+        // 2. 逆方向: `<agent>@<3文字>` で送信 → フル EntId `ses_...`（または 6 文字コード `agy@jdRJCt`）で recv できる
+        dispatch_wire_with_lanes_in(
+            base,
+            &known,
+            &store,
+            &notifier,
+            &notify,
+            Some(&lanes),
+            "send",
+            json!({
+                "from": "agent@vantage-point",
+                "to": ["agy@JCt"],
+                "body": {"category": "event", "message": "ping by short code"}
+            }),
+        )
+        .await
+        .expect("send by short code");
+
+        let recvd2 = dispatch_wire_with_lanes_in(
+            base,
+            &known,
+            &store,
+            &notifier,
+            &notify,
+            Some(&lanes),
+            "recv",
+            json!({"agent": "ses_1CXK2Q8WPAUUueD7jdRJCt", "timeout": 0}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(recvd2["count"], 1);
+        assert_eq!(
+            recvd2["messages"][0]["body"]["message"],
+            "ping by short code"
+        );
+
+        // 3. 万一同 agent の末尾 3 文字衝突が存在する場合: 3 文字指定は Err、フル EntId 指定は一意な最小末尾長 4 文字 `agy@RJCt` へ自動伸長
+        save_in(
+            base,
+            "anycreative.tech",
+            "lead",
+            &SessionRegistry {
+                focused: 1,
+                root: 1,
+                next: 2,
+                sessions: vec![SessionEntry {
+                    id: SessionId::from("ses_1ZZZZZZZZZZZZZZZZZZJCt"),
+                    key: 1,
+                    agent: "agy".into(),
+                    mode: SessionMode::Gui,
+                    conversation: None,
+                    settings: None,
+                    last_response: None,
+                    title: None,
+                    title_origin: None,
+                }],
+            },
+        )
+        .unwrap();
+        assert!(canonicalize_session_wire_addr_in(base, &known, Some(&lanes), "agy@JCt").is_err());
+        assert_eq!(
+            canonicalize_session_wire_addr_in(
+                base,
+                &known,
+                Some(&lanes),
+                "ses_1CXK2Q8WPAUUueD7jdRJCt"
+            )
+            .unwrap(),
+            "agy@RJCt"
+        );
+        assert_eq!(
+            canonicalize_session_wire_addr_in(base, &known, Some(&lanes), "agy@jdRJCt").unwrap(),
+            "agy@RJCt"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_addressed_reply_excludes_self_for_explicit_or_inferred_lane_sender() {
+        use crate::lane::session_registry::{
+            SessionEntry, SessionId, SessionMode, SessionRegistry, save_in,
+        };
+        use crate::repo::lane::{LaneAddress, LaneInfo, LaneState};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let known = vec!["vantage-point".to_string()];
+        save_in(
+            base,
+            "vantage-point",
+            "sub-x",
+            &SessionRegistry {
+                focused: 2,
+                root: 1,
+                next: 3,
+                sessions: vec![
+                    SessionEntry {
+                        id: SessionId::from("ses_1Ci5sYuD1iE3dmBy88Mmia"),
+                        key: 1,
+                        agent: "claude".into(),
+                        mode: SessionMode::Gui,
+                        conversation: None,
+                        settings: None,
+                        last_response: None,
+                        title: None,
+                        title_origin: None,
+                    },
+                    SessionEntry {
+                        id: SessionId::from("ses_1CXK2Q8WPAUUueD7jdRJCt"),
+                        key: 2,
+                        agent: "agy".into(),
+                        mode: SessionMode::Gui,
+                        conversation: None,
+                        settings: None,
+                        last_response: None,
+                        title: None,
+                        title_origin: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let lead_lane = LaneInfo {
+            id: Default::default(),
+            address: LaneAddress::root("vantage-point"),
+            state: LaneState::Running,
+            agent: "claude".into(),
+            created_at: "2026-12-16T00:00:00Z".into(),
+            pid: Some(100),
+            cwd: "/repos/vp".into(),
+            sub_status: None,
+            branch: None,
+            cc_session_id: None,
+            engine_session_id: None,
+            agent_name: Some("claude".into()),
+            sessions: None,
+            flow_state: None,
+        };
+        let sub_lane = LaneInfo {
+            id: Default::default(),
+            address: LaneAddress::sub("vantage-point", "sub-x"),
+            state: LaneState::Running,
+            agent: "claude".into(),
+            created_at: "2026-12-16T00:00:00Z".into(),
+            pid: Some(999),
+            cwd: "/repos/vp/.vp/lanes/sub-x".into(),
+            sub_status: None,
+            branch: None,
+            cc_session_id: None,
+            engine_session_id: None,
+            agent_name: Some("claude".into()),
+            sessions: None,
+            flow_state: None,
+        };
+        let lanes = vec![
+            ("/repos/vp".to_string(), lead_lane),
+            ("/repos/vp".to_string(), sub_lane),
+        ];
+
+        let store = mem_store().await;
+        let notifier = WireNotifier::new();
+        let notify = tokio::sync::Notify::new();
+
+        // Lead sends a command to individual non-root session `agy@JCt` on `vantage-point/sub-x`
+        let root_sent = dispatch_wire_with_lanes_in(
+            base,
+            &known,
+            &store,
+            &notifier,
+            &notify,
+            Some(&lanes),
+            "send",
+            json!({
+                "from": "agent@vantage-point",
+                "to": ["agy@JCt"],
+                "body": {"category": "command", "kind": "question", "message": "status?"}
+            }),
+        )
+        .await
+        .expect("initial send");
+        let root_id = root_sent["id"].as_str().unwrap().to_string();
+        dispatch_wire_with_lanes_in(
+            base,
+            &known,
+            &store,
+            &notifier,
+            &notify,
+            Some(&lanes),
+            "ack",
+            json!({"message_id": root_id, "agent": "agy@JCt"}),
+        )
+        .await
+        .unwrap();
+
+        // 1. Reply with omitted `from` (MCP default lane role `agent@vantage-point/sub-x`)
+        //    must infer `from = "agy@JCt"` and exclude `agy@JCt` from `reply.to`!
+        let reply1 = dispatch_wire_with_lanes_in(
+            base,
+            &known,
+            &store,
+            &notifier,
+            &notify,
+            Some(&lanes),
+            "send",
+            json!({
+                "from": "agent@vantage-point/sub-x",
+                "reply_to": root_id,
+                "body": {"category": "command", "kind": "ready", "message": "done"}
+            }),
+        )
+        .await
+        .expect("reply with lane role default");
+        let reply1_id = reply1["id"].as_str().unwrap();
+        let reply1_msg = store.get_message(reply1_id).await.unwrap().unwrap();
+        assert_eq!(reply1_msg.from, "agy@JCt");
+        assert_eq!(
+            reply1_msg.to,
+            vec!["agent@vantage-point".to_string()],
+            "reply.to must NOT retain self (`agy@JCt`)"
+        );
+
+        // 2. Reply with explicit `from: "ses_1CXK2Q8WPAUUueD7jdRJCt"` also canonicalizes to `agy@JCt` and excludes self
+        let reply2 = dispatch_wire_with_lanes_in(
+            base,
+            &known,
+            &store,
+            &notifier,
+            &notify,
+            Some(&lanes),
+            "send",
+            json!({
+                "from": "ses_1CXK2Q8WPAUUueD7jdRJCt",
+                "reply_to": root_id,
+                "body": {"category": "event", "message": "follow-up note"}
+            }),
+        )
+        .await
+        .expect("reply with explicit entid");
+        let reply2_id = reply2["id"].as_str().unwrap();
+        let reply2_msg = store.get_message(reply2_id).await.unwrap().unwrap();
+        assert_eq!(reply2_msg.from, "agy@JCt");
+        assert_eq!(reply2_msg.to, vec!["agent@vantage-point".to_string()]);
     }
 }

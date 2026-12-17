@@ -163,10 +163,7 @@ pub(crate) async fn handle_wire_ack(
         .get("message_id")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "wire_ack: 'message_id' required".to_string())?;
-    let agent = payload
-        .get("agent")
-        .and_then(|v| v.as_str())
-        .map(|s| normalize_agent_addr(s, &state.repo_name))
+    let agent = resolve_relay_query_agent(&payload, &state.repo_name)
         .ok_or_else(|| "wire_ack: 'agent' required".to_string())?;
     super::daemon_wire::call(
         "/api/wire/ack",
@@ -249,5 +246,18 @@ mod tests {
                 "invalid agent_id should be rejected: {invalid}"
             );
         }
+
+        assert_eq!(
+            resolve_relay_query_agent(
+                &json!({"agent_id": "ses_1CXK2Q8WPAUUueD7jdRJCt"}),
+                "vantage-point"
+            )
+            .as_deref(),
+            Some("ses_1CXK2Q8WPAUUueD7jdRJCt")
+        );
+        assert_eq!(
+            resolve_relay_query_agent(&json!({"agent_id": "agy@JCt"}), "vantage-point").as_deref(),
+            Some("agy@JCt")
+        );
     }
 }
