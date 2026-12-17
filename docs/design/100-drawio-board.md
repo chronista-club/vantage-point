@@ -64,7 +64,9 @@ drawio item 選択
   ├─ ensure_drawio_render (未書き出しなら)  … tokio spawn_blocking で drawio::render_page → 結果を renders に入れて notify
   │     ① キャッシュ <state>/scratch/drawio-board/<sha256>-p<N>.svg があれば使う
   │     ② draw.io CLI があれば --proxy-server=http://127.0.0.1:<sink> --proxy-bypass-list=<-loopback>
-       --export --format svg --page-index <N+1> --theme light --timeout 60 で書き出す（sink を開けなければ書き出さない）
+       --host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE 127.0.0.1" --force-webrtc-ip-handling-policy=disable_non_proxied_udp
+       --disable-update --export --format svg --page-index <N+1> --theme light --embed-svg-images --timeout 60
+       で書き出す（sink を開けなければ書き出さない）
   │     ③ 無ければ（または失敗）1 ページ目に限り元ファイル隣の <stem>.drawio.svg / <stem>.svg
   │     ④ それも無ければ Unavailable(理由) → ページ一覧と案内のカード
   ├─ ensure_drawio_watch (sourcePath があれば) … 1.5 秒ごとに mtime を見て、変われば読み直して live に入れる
@@ -82,7 +84,9 @@ drawio item 選択
 - **ページ切替**はメタバーの下の GPUI ボタン列（2 ページ以上の時だけ）
 - **配色**: `--theme` の既定 `auto` は SVG に `light-dark()` を埋めて見る側の配色に任せ、Dark Mode では白い紙の上で
   線・文字が白くなる。Board は白い紙に載せるので `light` に固定する
-- **書き出しキャッシュ**のキーは書き出し設定の版（`EXPORT_SETTINGS_VERSION`、現在 `v2` = light 固定）+ 入力内容の SHA-256 + ページ番号。書き出すたびに新しい順 64 個へ剪定し、
+- **ライブラリ図形の画像**（`image=img/lib/…`）は既定だと app 内の `file:///…/app.asar/…` 参照で書き出され、`<img>` で載せる
+  Board では表示されない（「?」になる）。`--embed-svg-images` で SVG に埋め込む
+- **書き出しキャッシュ**のキーは書き出し設定の版（`EXPORT_SETTINGS_VERSION`、現在 `v3` = light 固定 + 画像の埋め込み）+ 入力内容の SHA-256 + ページ番号。書き出すたびに新しい順 64 個へ剪定し、
   `<state>/scratch/` 配下なので 7 日より古いものは daemon の scratch GC も回収する。CLI への入力は内容ハッシュ名の一時
   `.drawio` を書いて渡し、書き出し後に消す
 - **追従**: 見張りは選択が他へ移る・Board を閉じる・Reload で止まる（世代カウンタ）。Reload は最新内容を残したまま
@@ -98,8 +102,10 @@ drawio item 選択
 | OS | 段取り |
 |---|---|
 | macOS | `open -a draw.io <path>` → `open <path>`（既定の関連付け） |
-| Windows | `%ProgramFiles%\draw.io\draw.io.exe` 等の実在するもの → `explorer.exe <path>`（`cmd /C start` は path の `&` 等を解釈するので使わない） |
+| Windows | `%ProgramFiles%\draw.io\draw.io.exe` 等の実在するもの → `explorer.exe <path>`（`cmd /C start` は path の `&` 等を解釈するので使わない。explorer は開けても終了コード 1 を返すことが多いので、起動できれば成功とみなす） |
 | その他 | PATH の `drawio` / `draw.io` → `xdg-open <path>` |
+
+アプリ本体を直接起動する段は終了を待たずに切り離し、回収は別スレッドで `wait` する（閉じるまで blocking スレッドを握らない・ゾンビを残さない）。
 
 CLI の候補（`drawio_cli_candidates`）は macOS の `/Applications` と `~/Applications` の `draw.io.app`、Windows の
 `%ProgramFiles%` / `%LOCALAPPDATA%\Programs`、PATH の `drawio` / `draw.io`（brew cask の wrapper を含む）。
@@ -117,15 +123,22 @@ CLI の候補（`drawio_cli_candidates`）は macOS の `/Applications` と `~/A
   CLI は Electron の別プロセスで Board の CSP が効かず、書き出し時に図の外部参照（`image=http://…`、HTML ラベルの `<img src>` 等）を取得する。
   そこで書き出しのたびに loopback に「受けた接続をすぐ切るだけ」の口を開き、Chromium のスイッチ
   `--proxy-server=http://127.0.0.1:<port>` と `--proxy-bypass-list=<-loopback>`（localhost 宛ても bypass させない）で CLI の通信をそこへ向ける。
-  口を開けなければ CLI を走らせない。
+  proxy を通らない経路も Chromium のスイッチで狭める: `--host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"`（sink 以外の
+  名前解決をさせない）、`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`（WebRTC に proxy 外の UDP を使わせない）、
+  `--disable-update`（自動更新チェックを走らせない）。口を開けなければ CLI を走らせない。
   - 実測（draw.io 32.8.0、macOS）: 直接の受け口と proxy 役の受け口を両方立てて書き出すと、`GET http://127.0.0.1:…`・
     `GET http://localhost:…`・`CONNECT example.com:443` はすべて proxy 側に来て、直接の取得は 0 件。フラグ無しの対照では直接の取得が来る。
     draw.io の GUI が起動中でも同じ（CLI の書き出しは自分のプロセスで走る）。書き出し自体は成功する
   - 回帰: `real_cli_roundtrip_with_embedded_svg_and_light_theme`（`#[ignore]`、手動）が「直接の受け口に 1 件も来ないこと」を確かめる。
     proxy の引数を外す変異でこのテストが落ちることも確認した
-  - **残るリスク**: `file://` の参照は proxy を通らない。macOS / Linux ではローカルファイルの読み込みにとどまるが、Windows の UNC
-    （`file://host/share/…`）は SMB で外へ出得る。WebRTC など proxy を通らない経路も、draw.io のラベルの HTML サニタイズに頼っている。
-    Windows / Linux の実機では proxy の効き目を未検証
+  - **残るリスク**（Santa 3 巡目の指摘を含む）:
+    - `file://` の参照は proxy を通らない。ローカルのファイルなら読み込みにとどまるが、マウント済みの SMB / NFS（macOS の `/Volumes/…`、
+      Linux の gvfs 等）を指す `file://` は読むだけでネットワークに出る。Windows では UNC（`file://host/share/…` も、ラベルに素で書いた
+      `\\host\share\…` も）が SMB で外へ出得る（後者は未検証）
+    - Electron の main process（Node）の `http` / `https` は Chromium の proxy を通らない。draw.io の書き出し処理が main から外へ出る
+      ことは実測で観測していない（`lsof` の 50ms 抽出で非 loopback の接続 0 件）が、網羅の証明ではない
+    - ラベルのスクリプトは draw.io の HTML サニタイズに頼っている
+    - Windows / Linux の実機では proxy の効き目を未検証
   - 採らなかった案:
     - 図の文字列から外部参照を検出して CLI に渡さない方式。HTML 実体参照（ゼロ詰め・セミコロン無し）・CSS エスケープ・URL エンコード・
       圧縮形式の表記揺れで、作り直すたびにすり抜け（実測で取得が起きた）と誤検出（圧縮図の base64 の `//`、SVG data URI の xmlns）、
@@ -142,6 +155,8 @@ CLI の候補（`drawio_cli_candidates`）は macOS の `/Applications` と `~/A
 
 ## Status log
 
+- 2026-12-17: 書き出しに `--embed-svg-images`（ライブラリ図形のアイコン）、DNS / WebRTC / 自動更新を塞ぐスイッチを追加（キャッシュ版 v3）。
+  残るリスクを補強。外部起動のアプリ本体は切り離す。
 - 2026-12-17: 外部参照の文字列検出を撤去し、CLI の通信を loopback の遮断口（`--proxy-server`）へ向ける方式に置き換え（§5、実測つき）。
   Reload は最新内容を残して読み直す。
 - 2026-12-17: 外部参照の判定を許可リスト型・fail-closed に作り直し（実体参照・CSS エスケープ・`<object>`・イベントハンドラ等のすり抜け対策）。

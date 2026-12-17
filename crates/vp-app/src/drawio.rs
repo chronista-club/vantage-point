@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 /// Board 用の書き出しキャッシュに残すファイル数の上限。超えたら古いもの（mtime 順）から消す。
 pub const RENDER_CACHE_KEEP: usize = 64;
 
-/// 書き出し設定の版（`render_cache_key` に混ぜる）。v2 = `--theme light`。
-pub const EXPORT_SETTINGS_VERSION: &str = "v2";
+/// 書き出し設定の版（`render_cache_key` に混ぜる）。v2 = `--theme light`、v3 = `--embed-svg-images`。
+pub const EXPORT_SETTINGS_VERSION: &str = "v3";
 
 /// CLI 書き出し 1 回の上限秒（draw.io CLI の `--timeout`）。
 pub const EXPORT_TIMEOUT_SECS: u32 = 60;
@@ -238,6 +238,11 @@ pub fn export_svg_args(
         // Chromium のスイッチ。図の外部参照（http / https / ws、localhost 宛ても）をすべて VP の sink に向けて失敗させる。
         format!("--proxy-server=http://127.0.0.1:{proxy_port}").into(),
         "--proxy-bypass-list=<-loopback>".into(),
+        // proxy を通らない名前解決（DNS prefetch 等）は sink 以外を解決させない。WebRTC は proxy 外の UDP を使わせない
+        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1".into(),
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into(),
+        // draw.io の自動更新チェックを走らせない
+        "--disable-update".into(),
         "--export".into(),
         "--format".into(),
         "svg".into(),
@@ -246,6 +251,8 @@ pub fn export_svg_args(
         // 既定の auto は SVG を見る側の配色（`light-dark()`）に任せる。Board は白い紙に載せるので light に固定する。
         "--theme".into(),
         "light".into(),
+        // ライブラリ図形の画像は既定だと app 内の file:// 参照になり、<img> で載せる Board では表示されない
+        "--embed-svg-images".into(),
         "--timeout".into(),
         EXPORT_TIMEOUT_SECS.to_string().into(),
         "--output".into(),
@@ -491,6 +498,9 @@ pub fn read_source_if_changed(
 pub struct OpenStep {
     pub program: OsString,
     pub args: Vec<OsString>,
+    /// アプリ本体を直接起動する段は終了を待たない（閉じるまで blocking スレッドを握らない）。
+    /// `open` / `explorer.exe` / `xdg-open` は渡してすぐ戻るので終了コードを見る。
+    pub detach: bool,
 }
 
 /// 外部の draw.io で開く段取り（上から順に試し、成功した所で止める）。
@@ -505,33 +515,39 @@ pub fn external_open_plan(
     let mut steps = Vec::new();
     if cfg!(target_os = "macos") {
         steps.push(OpenStep {
+            detach: false,
             program: "open".into(),
             args: vec!["-a".into(), "draw.io".into(), target.clone()],
         });
         steps.push(OpenStep {
+            detach: false,
             program: "open".into(),
             args: vec![target],
         });
     } else if cfg!(windows) {
         if let Some(exe) = find_drawio_cli(env, &exists) {
             steps.push(OpenStep {
+                detach: true,
                 program: exe.into_os_string(),
                 args: vec![target.clone()],
             });
         }
         // `cmd /C start` は path の `&` 等を解釈するので使わない。explorer は path を 1 引数で受けて関連付けで開く。
         steps.push(OpenStep {
+            detach: false,
             program: "explorer.exe".into(),
             args: vec![target],
         });
     } else {
         if let Some(exe) = find_drawio_cli(env, &exists) {
             steps.push(OpenStep {
+                detach: true,
                 program: exe.into_os_string(),
                 args: vec![target.clone()],
             });
         }
         steps.push(OpenStep {
+            detach: false,
             program: "xdg-open".into(),
             args: vec![target],
         });
@@ -545,6 +561,29 @@ pub fn open_externally(path: &Path) -> Result<(), String> {
     let plan = external_open_plan(&path, &CliEnv::from_process(), Path::is_file);
     let mut last_err = String::from("開く手段がありません");
     for step in plan {
+        if step.detach {
+            match std::process::Command::new(&step.program)
+                .args(&step.args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    // 終了を別スレッドで回収する（Unix でゾンビを残さない）。待つのはこのスレッドだけ
+                    let _ = std::thread::Builder::new()
+                        .name("drawio-app-reaper".into())
+                        .spawn(move || {
+                            let _ = child.wait();
+                        });
+                    return Ok(());
+                }
+                Err(e) => {
+                    last_err = format!("{:?} を起動できません: {e}", step.program);
+                    continue;
+                }
+            }
+        }
         match std::process::Command::new(&step.program)
             .args(&step.args)
             .stdin(std::process::Stdio::null())
@@ -649,6 +688,28 @@ mod tests {
             .expect("変化を拾う");
         assert_eq!((m2, body.as_str()), (later, "<mxfile>2</mxfile>"));
         assert!(read_source_if_changed(&dir.path().join("gone.drawio"), None).is_err());
+    }
+
+    #[test]
+    fn launching_the_app_directly_does_not_wait_for_it_to_quit() {
+        let env = CliEnv {
+            path_dirs: vec!["/opt/bin".into()],
+            ..CliEnv::default()
+        };
+        let plan = external_open_plan(Path::new("/r/a.drawio"), &env, |p| {
+            p.starts_with("/opt/bin")
+        });
+        for step in &plan {
+            let launcher = matches!(
+                step.program.to_str(),
+                Some("open" | "explorer.exe" | "xdg-open")
+            );
+            assert_eq!(
+                step.detach, !launcher,
+                "{:?}: アプリ本体は待たずに切り離す（閉じるまで blocking スレッドを握らない）",
+                step.program
+            );
+        }
     }
 
     #[test]
@@ -837,6 +898,20 @@ mod tests {
         // 通信はすべて VP の sink（loopback）に向ける。localhost も bypass させない。Chromium のスイッチは先頭に置く
         assert_eq!(args[0], "--proxy-server=http://127.0.0.1:40123");
         assert_eq!(args[1], "--proxy-bypass-list=<-loopback>");
+        // proxy を通らない名前解決・WebRTC も塞ぎ、自動更新も止める
+        for flag in [
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--disable-update",
+            "--embed-svg-images",
+        ] {
+            assert!(args.iter().any(|a| a == flag), "{flag} が無い");
+        }
+        let export_at = args.iter().position(|a| a == "--export").unwrap();
+        assert!(
+            export_at >= 5,
+            "Chromium / アプリのスイッチは --export より前"
+        );
     }
 
     #[test]
@@ -979,6 +1054,15 @@ mod tests {
             direct.accept().is_err(),
             "draw.io CLI が図の URL を直接取りに行った"
         );
+
+        // 4) ライブラリ図形の画像（app 内の file://）は SVG に埋め込まれる（<img> で載せると file:// は読まれない）
+        let lib = r#"<mxfile><diagram name="p"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/><mxCell id="2" value="" style="image;aspect=fixed;html=1;image=img/lib/azure2/compute/Kubernetes_Services.svg;" vertex="1" parent="1"><mxGeometry x="0" y="0" width="68" height="60" as="geometry"/></mxCell></root></mxGraphModel></diagram></mxfile>"#;
+        match render_page(lib, 0, None, Some(&cli), &dir.path().join("lib-cache")) {
+            DrawioRender::Svg(svg) => {
+                assert!(!svg.contains("file://"), "app 内の画像参照が残っている")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
 
         // 2) render_page は 2 ページ目を light で書き出し、.drawio.svg を入力にしても描ける
         let cache = dir.path().join("cache");
