@@ -1,8 +1,9 @@
 // Memory: mem_1Ci64b55AYkoVgqnfJrdde
-//! リポジトリ本体の `.vp.kdl` と `scripts/chains/*.luau` の黄金セット（全 9 本）が
+//! リポジトリ本体の `.vp.kdl` と `scripts/chains/*.luau` の黄金セット（全 10 本）が
 //! 1 本の Broken も無くコンパイル・トポロジ検証を通ること、および
-//! `app:swap:full`（launchd detached での `VP_SWAP_RESTART_DAEMON=1` 伝播）と
-//! `tidy` / `dev:gc`（nostos `Reborn` による dry-run 一時停止 → Resume 承認ゲート）を検証する。
+//! `app:swap:full`（launchd detached での `VP_SWAP_RESTART_DAEMON=1` 伝播）、
+//! `tidy` / `dev:gc`（nostos `Reborn` による dry-run 一時停止 → Resume 承認ゲート）、
+//! `session:title`（3 Phase 母語命名 Chain の単一推論 → 候補受け渡し）を検証する。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -48,7 +49,7 @@ fn stage_repo_chains(dst_parent: &Path) -> PathBuf {
 }
 
 #[test]
-fn repo_manifest_discovers_all_nine_standard_chains_without_broken_entries() {
+fn repo_manifest_discovers_all_ten_standard_chains_without_broken_entries() {
     let tmp = tempfile::tempdir().unwrap();
     let root = stage_repo_chains(tmp.path());
 
@@ -90,8 +91,9 @@ fn repo_manifest_discovers_all_nine_standard_chains_without_broken_entries() {
             "dev:gc",
             "app:swap:detached",
             "app:swap:full",
+            "session:title",
         ],
-        ".vp.kdl の標準 9 本の ID と並び順"
+        ".vp.kdl の標準 10 本の ID と並び順"
     );
 
     // OS 分岐を持つ `.luau`（`function(ctx)` 形式）も含め、macos / linux / windows の 3 OS で評価と Topology 検証を通す
@@ -187,6 +189,24 @@ fn repo_manifest_discovers_all_nine_standard_chains_without_broken_entries() {
         assert_eq!(spec.phases[0].reborn_exit, Some(75));
         assert_eq!(spec.phases[1].id, second_id);
     }
+
+    // session:title の 3 Phase 契約（session_title_watcher の TITLE_CHAIN_ID / TITLE_CHAIN_PHASES と一致）
+    let st = find_chain(&entries, "session:title").expect("session:title");
+    assert_eq!(st.slot, "session:title");
+    assert!(!st.detached);
+    let st_phases: Vec<(&str, &str)> = st
+        .phases
+        .iter()
+        .map(|p| (p.id.as_str(), p.label.as_str()))
+        .collect();
+    assert_eq!(
+        st_phases,
+        vec![
+            ("collect", "Collect Context"),
+            ("infer", "Local SLM (JA)"),
+            ("apply", "Apply Title"),
+        ]
+    );
 }
 
 struct InlineLauncher;
@@ -503,5 +523,72 @@ fi
             .unwrap()
             .contains("mise:DRY=0:run dev:gc"),
         "対象 0 件の時は本回収を走らせない"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn session_title_chain_runs_three_phases_passing_proposed_title_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = stage_repo_chains(tmp.path());
+    let entries = discover_chains(&root);
+    let mut spec = find_chain(&entries, "session:title")
+        .expect("session:title")
+        .clone();
+
+    let calls_log = tmp.path().join("title-calls.log");
+    let fake_vp = tmp.path().join("bin/fake-vp-title");
+    write_executable(
+        &fake_vp,
+        &format!(
+            r#"#!/bin/sh
+echo "$*" >> '{calls}'
+case "$*" in
+  "bokka status --json")
+    cat <<'JSON'
+{{"probe":{{"endpoint":"http://127.0.0.1:39281","ok":true,"latency_ms":4,"models":["way-sft-plamo-3-8b-chat"]}},"diagnosis":[]}}
+JSON
+    ;;
+  *"--stage collect"*)
+    echo "[vp lane rename --auto] vantage-point/lead#1: 文脈 240 文字（live:watcher）"
+    ;;
+  *"--stage infer"*)
+    echo "[vp lane rename --auto] vantage-point/lead#1 候補: 常駐推論と母語命名（保存していません）"
+    ;;
+  *"--stage apply --proposed 常駐推論と母語命名"*)
+    echo "[vp lane rename --auto] vantage-point/lead#1 → 常駐推論と母語命名"
+    ;;
+  *)
+    echo "unexpected args: $*" >&2
+    exit 1
+    ;;
+esac
+"#,
+            calls = calls_log.display()
+        ),
+    );
+
+    for p in &mut spec.phases {
+        p.env
+            .insert("VP_BIN".into(), fake_vp.to_string_lossy().into_owned());
+    }
+
+    let store = ChainStore::at(tmp.path().join("state"));
+    let run = new_run("0000000000020-sesstitle".into(), &root, &spec, 20);
+    store.save(&run).unwrap();
+
+    let done = run_worker_with(&store, &run.run_id, &AliveLiveness, &InlineLauncher, None).unwrap();
+    assert_eq!(done.state, ChainRunState::Succeeded);
+
+    let logged = fs::read_to_string(&calls_log).unwrap();
+    let lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "bokka status --json",
+            "lane rename --auto --lane vantage-point/lead --stage collect",
+            "lane rename --auto --lane vantage-point/lead --stage infer",
+            "lane rename --auto --lane vantage-point/lead --stage apply --proposed 常駐推論と母語命名",
+        ]
     );
 }

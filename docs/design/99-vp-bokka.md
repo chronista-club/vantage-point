@@ -1,12 +1,16 @@
-# 99. 歩荷くん (`vp-bokka`) — ローカル SLM / Embedding の直置き荷揚げと台帳管理
+# 99. 歩荷くん (`vp-bokka` / `Bokka Base`) — 常駐ローカル推論・役割管理・直置き荷揚げ
 
 > **Status**: Active
-> **Task**: `mem_1Ci2DSdA1nyBMKKUjmShmj`（派生元: `mem_1Ci183eFG282aXVKgV12Uv`）
-> **対象**: `crates/vp-bokka/`、`crates/vantage-point/src/commands/bokka.rs`、`crates/vp-cli/src/main.rs`
+> **Task**: `mem_1Ci2DSdA1nyBMKKUjmShmj` / `mem_1Ci2rYxzLAiSW61o1UQz6p` / `mem_1Ci2qfyCZpKQ8eNEXnoMT6`
+> **対象**: `crates/vp-bokka/`、`crates/vantage-point/src/commands/bokka.rs`、`crates/vantage-point/src/repo/session_title_watcher.rs`、`crates/vantage-point/src/repo/session_title_ops.rs`、`crates/vp-app/src/ui/world_panel.rs`、`scripts/chains/session-title.luau`
 
 ## Abstract
 
-歩荷くん（`vp-bokka` / `vp bokka`）は、ローカル推論用の SLM / Embedding モデル（PLaMo-3 世代・`pfnet/plamo-embedding-1b`・`pfnet/Qwen3-1.7B-pfn-qfin` 等）を Hugging Face Hub から山小屋（`~/.cache/vpcode/models/`）へ直置き荷揚げし、台帳（`.bokka.json`）で整合・更新を管理する軽量 sub-crate である。
+歩荷くん（`vp-bokka` / `vp bokka`）とモデル常駐・保管拠点 **`Bokka Base`**（「山小屋」`~/.cache/vpcode/models/` + `~/.config/vp/bokka.kdl` + World 共有の常駐ローカル推論ランタイム `bokka-resident`）は、以下の 3 つの責務を担う：
+
+1. **直置き荷揚げと台帳管理**: ローカル推論用の SLM / Embedding モデル（国産 **PLaMo-3** 世代・`pfnet/plamo-embedding-1b`・`pfnet/Qwen3-1.7B-pfn-qfin` 等）を Hugging Face Hub から `Bokka Base`（`~/.cache/vpcode/models/`）へ直置き荷揚げし、台帳（`.bokka.json`）で整合・更新を管理する。
+2. **常駐ローカル推論（`bokka-resident`）と役割（`role`）**: `vp-daemon` 管理下（または単体 `vp bokka serve`）で loopback 専用の軽量ローカル推論サービスをウォーム待機させ、生モデル名ではなく「役割」（`セッションの命名`・`話題の変化を検知`）の ON/OFF で制御する。
+3. **母語セッション命名（`session:title` Chain & watcher）**: Lead / Sub-lane（`flow handoff`・TUI・wire・GUI Chat）の会話をクラウドへ一切出さずに 15 文字以内・体言止めの日本語タイトルへ自動命名・話題追従更新し、その航跡を `ChainStore`（`session:title`）へ記録する。
 
 `vpcode` 側は「`~/.cache/vpcode/models/` を mmap で読むだけ・ダウンロード機構を持たない」境界を守り、ネットワーク取得・認証・HTTP Range レジューム・SHA-256 検証・更新判定はすべて VP 側（`vp-bokka`）に隔離する。
 
@@ -36,22 +40,34 @@ vp bokka (CLI) ──▶ crates/vp-bokka (GPUI / SurrealDB / candle 非依存)
 | 用途 | 優先環境変数 | 既定値 |
 |---|---|---|
 | 設定ファイル | `VP_BOKKA_CONFIG` | `vp_paths::vp_config_dir().join("bokka.kdl")`（`VP_PROFILE=dev` 分離を継承） |
-| 山小屋ルート | `VP_BOKKA_MODELS_DIR` | `<home>/.cache/vpcode/models`（macOS / Linux / Windows 共通） |
+| Bokka Base（山小屋）ルート | `VP_BOKKA_MODELS_DIR` | `<home>/.cache/vpcode/models`（macOS / Linux / Windows 共通） |
 | HF ベース URL | `VP_BOKKA_HF_BASE_URL` | `https://huggingface.co` |
 | HF 認証トークン | `HF_TOKEN` → `HUGGING_FACE_HUB_TOKEN` | なし |
+| 推論エンドポイント明示上書き | `VP_BOKKA_INFER_URL` | なし（loopback のみ許可。未指定時は常駐 → `:1234` の順で解決） |
+| 常駐 `llama-server` ポート | `VP_BOKKA_RESIDENT_PORT` | `39281`（`127.0.0.1` 専用） |
+| 常駐アイドル TTL（秒） | `VP_BOKKA_IDLE_TTL_SECS` | `0`（常時ウォーム常駐。正の値なら最終推論からの経過秒数で自動アンロード） |
+| 常駐 supervisor 有効化 | `VP_BOKKA_RESIDENT` | `on`（`0` / `false` / `off` / `no` で無効化） |
+| 常駐用 GGUF 明示パス | `VP_BOKKA_GGUF` | なし（未指定時は `~/.lmstudio/models` と `Bokka Base` を探索） |
+| `llama-server` バイナリパス | `VP_BOKKA_LLAMA_SERVER` | `/opt/homebrew/bin/llama-server` → `/usr/local/bin/llama-server` → `PATH` |
 
 ## Data Model
 
-### `bokka.kdl`（pin 設定）
+### `bokka.kdl`（pin 設定と役割 `role`）
 
 ```kdl
 pin "pfnet/plamo-embedding-1b"
 pin "pfnet/plamo-3-0.8b-fin-instruct"
 pin "pfnet/plamo-3-translate-2b"
 pin "pfnet/Qwen3-1.7B-pfn-qfin"
-// revision 指定も可:
-// pin "pfnet/plamo-embedding-1b" revision="main"
+
+role "session-naming" enabled=#true
+role "topic-shift" enabled=#true
 ```
+
+- **役割（`BokkaRole`）**:
+  - `session-naming`（表示名: **`セッションの命名`**）: 会話から 15 文字以内・体言止めの日本語セッション名を付ける。
+  - `topic-shift`（表示名: **`話題の変化を検知`**）: ブランチ段の遷移や会話トピックの変化を検知して自動改名する（`session-naming` が ON のときのみ実効 ON）。
+  - `role` ノードが未記載の場合は既定で両方 ON。`vp bokka init` は既存の `role` 設定を失わずに既定 pin を補完する。
 
 - `vp bokka init` は既定の 4 モデルを書き出す。既存ファイルがある場合は `--force` 無しで上書きしない。
 - `vp bokka check --all` は `PFNET_CATALOG`（既定 4 モデル + `pfnet/plamo-2-translate`）と pin 済みモデルの和集合を重複なく確認する。
@@ -110,10 +126,45 @@ HTTP 401 / 403 の場合はモデルページ URL と `HF_TOKEN`（または `HU
 | `vp bokka check [--all] [--json]` | pin 済み（`--all` で `pfnet` カタログ含む）の更新・取得状態を確認 |
 | `vp bokka pin <REPO_ID> [--revision <REV>] [--json]` | `bokka.kdl` に pin 追加／revision 更新 |
 | `vp bokka unpin <REPO_ID> [--json]` | `bokka.kdl` から pin 解除 |
-| `vp bokka sync [--dry-run] [--json]` | pin 済み全モデルを山小屋へ同期 |
-| `vp bokka pull <REPO_ID> [--revision <REV>] [--dry-run] [--json]` | 単一モデルを山小屋へ荷揚げ |
-| `vp bokka ls [--json]` | 山小屋のモデル一覧（管理対象・非管理対象とも） |
+| `vp bokka sync [--dry-run] [--json]` | pin 済み全モデルを Bokka Base へ同期 |
+| `vp bokka pull <REPO_ID> [--revision <REV>] [--dry-run] [--json]` | 単一モデルを Bokka Base へ荷揚げ |
+| `vp bokka ls [--json]` | Bokka Base のモデル一覧（管理対象・非管理対象とも） |
 | `vp bokka rm <REPO_ID> [--force] [--json]` | モデルディレクトリ削除（非管理は `--force` 必須） |
+| `vp bokka status [--json]` | 常駐ローカル推論の状態・レイテンシ・ロード済みモデル・役割・モデル一覧と「次の一手」を診断 |
+| `vp bokka serve` | daemon 不在時に手元で常駐ローカル推論 supervisor を回す（他 supervisor 稼働時は二重起動を拒否） |
+| `vp bokka role [<ID>] [on\|off] [--json]` | 役割（`session-naming` / `topic-shift`）の一覧・切り替え |
+
+## 常駐ローカル推論（`bokka-resident`）
+
+- **起動主体**: `vp-daemon`（`ActorRegistry` の `bokka-resident` Machine タスク）が `vp_bokka::resident::supervisor::run` を常駐実行する。daemon 停止時は管理下の子プロセスを停止して `<vp_state_dir>/bokka/resident.json` を `stopped` に更新する。
+- **Loopback 厳守**: `validate_loopback_url` により `127.0.0.1` / `localhost` / `::1` の HTTP(S)（userinfo・query・fragment なし）のみを許可し、HTTP クライアントは `redirect(Policy::none())` + `no_proxy()` で構築する。非 loopback の `VP_BOKKA_INFER_URL` は別先へフォールバックせず明示拒否する。
+- **バックエンド計画（`plan_backend`）**:
+  1. `VP_BOKKA_INFER_URL` が指定されていれば loopback 検証＋疎通確認して `Existing(Override)`（不達なら明示 `Unavailable`）。
+  2. 既存の常駐ポート（既定 `:39281`）が応答すれば `Existing(Resident)`。
+  3. 稼働中の LM Studio 等（`:1234`）にチャットモデルが載っていれば `Existing(Probed)` で共存利用。
+  4. `llama-server` とローカル `.gguf` が見つかれば `--host 127.0.0.1 --port <port> --no-webui` で `SpawnLlama` してウォーム常駐させる。
+  5. `~/.lmstudio/bin/lms` があれば `lms server start` を 1 回試行し、いずれも無ければ人間と Agent が即実行できる `next_step` 付きで `Unavailable` を記録する。
+- **モデル選択順位（国産 PLaMo 最優先）**:
+  - チャット（命名）: `0` PLaMo-3 chat/instruct/sft → `1` その他 PLaMo（翻訳専用除く）→ `2` Qwen / Gemma → `3` その他チャットモデル → `4` 翻訳専用 PLaMo（Embedding / rerank 系と `mmproj` は除外）。
+  - Embedding: `plamo` を含む Embedding モデルを最優先し、無ければ他の Embedding モデルへフォールバックする。
+
+## 母語セッション命名と `session:title` Chain
+
+- **日本語必須ガード**: 生成タイトルに日本語文字（ひらがな・カタカナ・漢字）が含まれない英語のみ出力だった場合、日本語必須の補強プロンプトを添えて最大 1 回リトライする。2 回目も日本語を含まない場合は英語タイトルで上書きしない。
+- **Lead & Sub-lane 全経路対応**:
+  - GUI Chat: `SessionTurnWindow` の `TurnCompleted` で初回命名と話題追従（クールダウン + Embedding コサイン類似度 / 文字 bigram Jaccard + ブランチ段遷移即更新）を実行する。
+  - `vp flow handoff` / MCP `flow_handoff`: `task_spec` から即座に日本語ヒューリスティック種タイトルを付け、並行して裏 SLM で本命名へ育てる（`session-naming` が OFF のときはスキップ）。
+  - TUI / wire Sub-lane: Claude の `UserPromptSubmit` hook（`vp wire hook-check`）から `/api/lane/title-tick` → `session_title_tick` を送り、transcript 末尾から組んだ窓で GUI と同じ規則で命名・話題追従する。
+  - 手動・Chain 実行: `vp lane rename --auto [--lane <lane>] [--session <key>] [--force] [--dry-run]` および標準 Chain `session:title`（`.vp.kdl` / `scripts/chains/session-title.luau`、`1. Collect Context` → `2. Local SLM (JA)` → `3. Apply Title`）。`TitleOrigin::Manual` は既定で保護され、`--force` 指定時のみ更新する。
+- **航跡の統一可視化**: 自動命名推論・手動 `--auto` ともに `vp_chains::driver`（`chain_id = "session:title"`, `slot = "session:title"`）で `ChainStore` に 3 Phase の外部 Run を記録し、R-Peek `Chains` と Bottom Edge で進行と結果を観測できる。
+
+## World Peek（`crates/vp-app/src/ui/world_panel.rs`）の 3 セクション構成
+
+L-Peek `World`（`⇧⌘W`）は以下の 3 段見出しに統一する：
+
+1. **`World Agent`**: `PresenceDot` + 18px Phosphor `Robot` `CreoIcon` + `agent@world` を左に、World root session の設定モデル（例: `agy gemini-4-carbon`）を同一行の右端に併記する。
+2. **`Bokka Base`**: 生モデル名ではなく役割（`セッションの命名`・`話題の変化を検知`）の `CreoSwitch` トグルを主表示とし、その下に折りたたみでモデル一覧（`Active` / `Synced` / `Not Installed` / `Unmanaged` ピル、容量、`ChainStore` 連動の `Sync` トリガー）を配置する。
+3. **`Hub`**: 見出し右に `接続数/総数` を出し、開閉可能な `@組織 → #場所 → 接続ノード` の地トーン階層ツリーを表示する（`HubNode` の認可済み `org` / `place` のみを使い、ホスト名等から所属を推測しない。未提供ノードは `@未設定` / `#未設定` に束ねる）。
 
 ## やってはいけないこと / Non-goals
 

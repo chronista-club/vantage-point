@@ -581,6 +581,7 @@ pub struct VpShell {
     pub(crate) actions_panel: actions_panel::ActionsPanelState,
     pub(crate) devices_panel: devices_panel::DevicesPanelState,
     pub(crate) settings_panel: settings_panel::SettingsPanelState,
+    pub(crate) world_panel: world_panel::WorldPanelState,
     pub(crate) installed_fonts: Vec<String>,
     focus_handle: FocusHandle,
 }
@@ -794,6 +795,7 @@ impl VpShell {
             actions_panel,
             devices_panel: devices_panel::DevicesPanelState::default(),
             settings_panel,
+            world_panel: world_panel::WorldPanelState::default(),
             installed_fonts,
             focus_handle,
         }

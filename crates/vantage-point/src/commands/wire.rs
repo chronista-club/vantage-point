@@ -510,6 +510,36 @@ fn delegation_thread_markdown(delegations: &[serde_json::Value]) -> String {
     out
 }
 
+/// 命名の tick を送るか・何を送るか（calculation）。Claude の transcript を読むので Claude の発話時だけ。
+fn title_tick_payload(
+    event_name: &str,
+    repo: Option<&str>,
+    lane: Option<&str>,
+    session: Option<crate::lane::session_registry::SessionKey>,
+    session_id: Option<&str>,
+    engine: Option<&str>,
+) -> Option<serde_json::Value> {
+    if event_name != "UserPromptSubmit" {
+        return None;
+    }
+    if !matches!(
+        engine.map(str::trim).filter(|e| !e.is_empty()),
+        None | Some("claude")
+    ) {
+        return None;
+    }
+    let repo = repo.filter(|s| !s.is_empty())?;
+    let lane = lane.filter(|s| !s.is_empty())?;
+    let mut payload = serde_json::json!({ "repo": repo, "lane": lane });
+    if let Some(k) = session {
+        payload["session"] = serde_json::json!(k);
+    }
+    if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
+        payload["session_id"] = serde_json::json!(sid);
+    }
+    Some(payload)
+}
+
 fn conversation_report_kind(event_name: &str) -> Option<&'static str> {
     match event_name {
         "SessionStart" => Some("issued"),
@@ -584,6 +614,25 @@ async fn hook_check() -> Result<()> {
             )
             .await;
         }
+    }
+
+    // TUI / wire で進む session の命名（歩荷くん）— 発話のたびに「1 ターン進んだ」を daemon に渡す。
+    // 命名は daemon 側で非同期。ここは送るだけで、失敗しても hook の本務（未読の通知）は止めない。
+    if let Some(tick) = title_tick_payload(
+        &event_name,
+        repo.as_deref(),
+        lane.as_deref(),
+        session_key,
+        parsed
+            .as_ref()
+            .and_then(|v| v.get("session_id").and_then(|s| s.as_str())),
+        std::env::var("VP_HOOK_ENGINE").ok().as_deref(),
+    ) {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::repo::daemon_wire::call("/api/lane/title-tick", tick),
+        )
+        .await;
     }
 
     let Some(agent) = wire_address_from_env(repo.as_deref(), lane.as_deref()) else {
@@ -845,6 +894,37 @@ mod tests {
         assert_eq!(conversation_report_kind("SessionStart"), Some("issued"));
         assert_eq!(conversation_report_kind("UserPromptSubmit"), Some("spoken"));
         assert_eq!(conversation_report_kind("Stop"), None);
+        // 命名の tick は Claude の発話時だけ。
+        let tick = title_tick_payload(
+            "UserPromptSubmit",
+            Some("vantage-point"),
+            Some("bokka"),
+            Some(2),
+            Some("abc"),
+            None,
+        )
+        .expect("Claude の発話で tick");
+        assert_eq!(
+            tick,
+            serde_json::json!({"repo": "vantage-point", "lane": "bokka", "session": 2, "session_id": "abc"})
+        );
+        assert!(
+            title_tick_payload("SessionStart", Some("r"), Some("l"), None, None, None).is_none()
+        );
+        assert!(
+            title_tick_payload(
+                "UserPromptSubmit",
+                Some("r"),
+                Some("l"),
+                None,
+                None,
+                Some("codex")
+            )
+            .is_none()
+        );
+        assert!(
+            title_tick_payload("UserPromptSubmit", None, Some("l"), None, None, None).is_none()
+        );
         assert_eq!(conversation_report_kind(""), None);
     }
 

@@ -11528,6 +11528,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "vp-bokka",
  "vp-chains",
  "vp-local-urls",
  "vp-paths",
@@ -11555,6 +11556,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+ "url",
  "vp-paths",
 ]
 

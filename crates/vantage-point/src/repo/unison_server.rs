@@ -103,6 +103,12 @@ pub(crate) async fn dispatch_repo_method(
         }
         "session_set_mode" => conversation_ops::handle_session_set_mode(state, payload).await,
         "session_set_title" => conversation_ops::handle_session_set_title(state, payload).await,
+        "session_auto_title" => {
+            super::session_title_ops::handle_session_auto_title(state, payload).await
+        }
+        "session_title_tick" => {
+            super::session_title_ops::handle_session_title_tick(state, payload).await
+        }
         "conversation_set_settings" => {
             conversation_ops::handle_conversation_set_settings(state, payload).await
         }

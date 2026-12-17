@@ -6,7 +6,9 @@ use crate::commands::process_client::{
     daemon_repo_request_blocking, resolve_repo_path_from_target,
 };
 use crate::config::Config;
-use crate::lane::session_registry::{SessionHandle, known_repos_from_config, resolve_handle_in};
+use crate::lane::session_registry::{
+    SessionHandle, SessionKey, known_repos_from_config, resolve_handle_in,
+};
 
 pub(crate) fn repo_path_for_lane(lane: &str, config: &Config) -> Result<String> {
     let repo = lane
@@ -306,6 +308,43 @@ fn rename_title(title: Option<&str>, clear: bool) -> Result<Option<&str>> {
     }
 }
 
+/// rename の対象（lane, session）を決める。自分の lane なら自分の session（`VP_SESSION_KEY`）、
+/// `--lane` で別の lane を指した時は自分の番号を持ち込まない（daemon が focused に倒す）。
+fn resolve_rename_target(
+    lane_override: Option<&str>,
+    session_override: Option<&str>,
+    config: &Config,
+) -> Result<(String, Option<SessionKey>)> {
+    let has_handle = lane_override.is_some_and(|l| SessionHandle::parse(l).is_some())
+        || session_override.is_some_and(|s| SessionHandle::parse(s).is_some());
+    if has_handle {
+        return resolve_lane_and_session(lane_override, session_override, false, config);
+    }
+    let explicit_session = match parse_session_arg(session_override)? {
+        ParsedSessionArg::None => None,
+        ParsedSessionArg::Key(k) => Some(k),
+        ParsedSessionArg::Handle(_, _) => unreachable!("handled above"),
+    };
+    let (lane, from_env) = match lane_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(l) => (l.to_string(), false),
+        None => (
+            crate::commands::now::lane_addr_from_env().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "VP_REPO / VP_LANE が未設定です — lane の外からは `vp lane rename --lane <repo>/lead \"...\"` で明示してください"
+                )
+            })?,
+            true,
+        ),
+    };
+    let session = explicit_session.or_else(|| {
+        from_env
+            .then(|| std::env::var("VP_SESSION_KEY").ok())
+            .flatten()
+            .and_then(|s| s.parse().ok())
+    });
+    Ok((lane, session))
+}
+
 pub fn rename(
     title: Option<&str>,
     clear: bool,
@@ -314,37 +353,7 @@ pub fn rename(
     config: &Config,
 ) -> Result<()> {
     let title = rename_title(title, clear)?;
-    let has_handle = lane_override.is_some_and(|l| SessionHandle::parse(l).is_some())
-        || session_override.is_some_and(|s| SessionHandle::parse(s).is_some());
-    let (lane, session) = if has_handle {
-        resolve_lane_and_session(lane_override, session_override, false, config)?
-    } else {
-        let explicit_session = match parse_session_arg(session_override)? {
-            ParsedSessionArg::None => None,
-            ParsedSessionArg::Key(k) => Some(k),
-            ParsedSessionArg::Handle(_, _) => unreachable!("handled above"),
-        };
-        let (lane, from_env) = match lane_override.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(l) => (l.to_string(), false),
-            None => (
-                crate::commands::now::lane_addr_from_env().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "VP_REPO / VP_LANE が未設定です — lane の外からは `vp lane rename --lane <repo>/lead \"...\"` で明示してください"
-                    )
-                })?,
-                true,
-            ),
-        };
-        // 自分の lane を対象にしたときだけ自分の session（`VP_SESSION_KEY`）を使う。`--lane` で別の lane を
-        // 指したときに自分の番号を持ち込まない。どちらも無ければ daemon が focused に倒す。
-        let session = explicit_session.or_else(|| {
-            from_env
-                .then(|| std::env::var("VP_SESSION_KEY").ok())
-                .flatten()
-                .and_then(|s| s.parse().ok())
-        });
-        (lane, session)
-    };
+    let (lane, session) = resolve_rename_target(lane_override, session_override, config)?;
     let path = repo_path_for_lane(&lane, config)?;
     let resp = daemon_repo_request_blocking(
         crate::cli::daemon_port(),
@@ -364,9 +373,202 @@ pub fn rename(
     Ok(())
 }
 
+/// `vp lane rename --auto` の指定。
+#[derive(Debug, Clone, Default)]
+pub struct AutoRenameOptions<'a> {
+    pub force: bool,
+    pub dry_run: bool,
+    /// `session:title` Chain の phase から呼ぶ時の stage（collect / infer / apply）。
+    pub stage: Option<&'a str>,
+    /// `session:title` Chain の Phase 3 が前段で得た候補をそのまま適用する時の文字列。
+    pub proposed: Option<&'a str>,
+}
+
+/// `VP_REPO` / `VP_LANE` が無い環境（R-Peek `Chains` の隔離 worker や通常の端末）で、
+/// カレントディレクトリから `<repo>/lead` または `<repo>/lane/<slug>` を解決する（calculation）。
+fn infer_lane_from_cwd(cwd: &Path, config: &Config) -> Option<String> {
+    let normalized = cwd.to_string_lossy().replace('\\', "/");
+    if let Some((repo_root_str, rest)) = normalized.split_once("/.vp/lanes/") {
+        let slug = rest.split('/').next().filter(|s| !s.is_empty())?;
+        let repo_root = Path::new(repo_root_str);
+        let repo_name = config
+            .repos
+            .iter()
+            .find(|r| Path::new(&r.path) == repo_root)
+            .map(|r| r.name.clone())
+            .or_else(|| repo_root.file_name()?.to_str().map(str::to_string))?;
+        return Some(format!("{repo_name}/lane/{slug}"));
+    }
+    let matched = config
+        .repos
+        .iter()
+        .filter(|r| cwd.starts_with(&r.path))
+        .max_by_key(|r| r.path.len())?;
+    Some(format!("{}/{}", matched.name, vp_paths::ROOT_LANE_NAME))
+}
+
+/// `session_auto_title` へ送る payload（calculation）。
+fn auto_rename_payload(
+    lane: &str,
+    session: Option<SessionKey>,
+    opts: &AutoRenameOptions<'_>,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "lane": lane,
+        "session": session,
+        "force": opts.force,
+        "dry_run": opts.dry_run,
+    });
+    if let Some(stage) = opts.stage.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["stage"] = serde_json::json!(stage);
+    }
+    if let Some(proposed) = opts.proposed.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["proposed"] = serde_json::json!(proposed);
+    }
+    payload
+}
+
+/// 応答を 1 行にする（calculation）。
+fn format_auto_rename(lane: &str, resp: &serde_json::Value) -> String {
+    let session = resp
+        .get("session")
+        .and_then(serde_json::Value::as_u64)
+        .map(|s| format!("#{s}"))
+        .unwrap_or_default();
+    if resp.get("stage").and_then(serde_json::Value::as_str) == Some("collect") {
+        let chars = resp
+            .get("context_chars")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let source = resp
+            .get("source")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("?");
+        return format!("[vp lane rename --auto] {lane}{session}: 文脈 {chars} 文字（{source}）");
+    }
+    let title = resp
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("?");
+    if resp.get("applied").and_then(serde_json::Value::as_bool) == Some(true) {
+        format!("[vp lane rename --auto] {lane}{session} → {title}")
+    } else {
+        format!("[vp lane rename --auto] {lane}{session} 候補: {title}（保存していません）")
+    }
+}
+
+/// ローカル SLM（歩荷くん）に今の会話から日本語タイトルを付けさせる。
+/// 既定は Manual を守る。`--force` の時だけ手動の名前も上書きする。
+pub fn rename_auto(
+    lane_override: Option<&str>,
+    session_override: Option<&str>,
+    opts: &AutoRenameOptions<'_>,
+    config: &Config,
+) -> Result<()> {
+    let inferred =
+        if lane_override.is_none() && crate::commands::now::lane_addr_from_env().is_none() {
+            std::env::current_dir()
+                .ok()
+                .and_then(|cwd| infer_lane_from_cwd(&cwd, config))
+        } else {
+            None
+        };
+    let effective_lane = lane_override.or(inferred.as_deref());
+    let (lane, session) = resolve_rename_target(effective_lane, session_override, config)?;
+    let path = repo_path_for_lane(&lane, config)?;
+    let resp = daemon_repo_request_blocking(
+        crate::cli::daemon_port(),
+        &path,
+        "session_auto_title",
+        auto_rename_payload(&lane, session, opts),
+    )?;
+    println!("{}", format_auto_rename(&lane, &resp));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{rename_title, resolve_lane_and_session_in};
+    use std::path::Path;
+
+    use crate::config::{Config, RepoConfig};
+
+    use super::{
+        AutoRenameOptions, auto_rename_payload, format_auto_rename, infer_lane_from_cwd,
+        rename_title, resolve_lane_and_session_in,
+    };
+
+    #[test]
+    fn infer_lane_from_cwd_resolves_worktree_and_repo_root() {
+        let mut cfg = Config::default();
+        cfg.repos.push(RepoConfig {
+            name: "vantage-point".into(),
+            path: "/repos/vantage-point".into(),
+            enabled: true,
+        });
+        assert_eq!(
+            infer_lane_from_cwd(Path::new("/repos/vantage-point"), &cfg).as_deref(),
+            Some("vantage-point/lead")
+        );
+        assert_eq!(
+            infer_lane_from_cwd(
+                Path::new("/repos/vantage-point/.vp/lanes/bokka-resident-title/crates"),
+                &cfg
+            )
+            .as_deref(),
+            Some("vantage-point/lane/bokka-resident-title")
+        );
+        assert_eq!(infer_lane_from_cwd(Path::new("/unrelated/dir"), &cfg), None);
+    }
+
+    #[test]
+    fn auto_rename_payload_and_output() {
+        let p = auto_rename_payload(
+            "vp/lane/x",
+            Some(2),
+            &AutoRenameOptions {
+                force: true,
+                dry_run: false,
+                stage: Some("apply"),
+                proposed: Some("常駐推論の設計"),
+            },
+        );
+        assert_eq!(
+            p,
+            serde_json::json!({
+                "lane": "vp/lane/x",
+                "session": 2,
+                "force": true,
+                "dry_run": false,
+                "stage": "apply",
+                "proposed": "常駐推論の設計"
+            })
+        );
+        let p = auto_rename_payload("vp/lead", None, &AutoRenameOptions::default());
+        assert!(p.get("stage").is_none());
+        assert_eq!(p["force"], false);
+
+        assert_eq!(
+            format_auto_rename(
+                "vp/lead",
+                &serde_json::json!({"session": 1, "title": "常駐推論", "applied": true})
+            ),
+            "[vp lane rename --auto] vp/lead#1 → 常駐推論"
+        );
+        assert!(
+            format_auto_rename(
+                "vp/lead",
+                &serde_json::json!({"session": 1, "title": "候補名", "applied": false})
+            )
+            .contains("保存していません")
+        );
+        assert!(
+            format_auto_rename(
+                "vp/lead",
+                &serde_json::json!({"session": 1, "stage": "collect", "context_chars": 120, "source": "transcript:a"})
+            )
+            .contains("文脈 120 文字")
+        );
+    }
     use crate::lane::session_registry::{
         SessionEntry, SessionId, SessionMode, SessionRegistry, save_in,
     };

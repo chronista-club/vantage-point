@@ -261,7 +261,7 @@ path は `validate_relative_path`（空・絶対・`..`・drive prefix を字面
 
 ### VP 本体の標準 Chains（`.vp.kdl`）
 
-VP 本体の `.vp.kdl` は次の 9 本を順に登録する（`crates/vp-chains/tests/standard_chains.rs` で全定義の評価と `Topology::from_phases` を検査する）:
+VP 本体の `.vp.kdl` は次の 10 本を順に登録する（`crates/vp-chains/tests/standard_chains.rs` で全定義の評価と `Topology::from_phases` を検査する）:
 
 | id | 定義 | slot | 役割 |
 |---|---|---|---|
@@ -274,6 +274,7 @@ VP 本体の `.vp.kdl` は次の 9 本を順に登録する（`crates/vp-chains/
 | `dev:gc` | `scripts/chains/dev-gc.luau` | `cargo-build` | `VP_GC_DRY=1 mise run dev:gc` で削除対象があれば `reborn_exit = 75` で一時停止し、Resume 承認後に本回収 |
 | `app:swap:detached` | `scripts/chains/app-swap.luau` | `app-swap` | GUI のみ差し替え（`detached = true`、4 段） |
 | `app:swap:full` | `scripts/chains/app-swap-full.luau` | `app-swap` | 各段に `VP_SWAP_RESTART_DAEMON=1` を渡し、予告後に GUI と daemon を差し替え（`detached = true`、4 段） |
+| `session:title` | `scripts/chains/session-title.luau` | `session:title` | ローカル SLM（歩荷くん）による 3 段母語セッション命名（`Collect Context` → `Local SLM (JA)` → `Apply Title`、[design 99](99-vp-bokka.md)） |
 
 `tidy` と `dev:gc` の 1 段目（`max_rounds = 1, reborn_exit = 75`）は、`VP_CHAIN_ROUND == "1"` で回収対象が 0 件ならそのまま 0 で抜けて 2 段目も skip し、1 件以上なら exit `75` で `Reborn`（`↻ Resume 待ち`）に入って slot を手放す。Resume 後の `VP_CHAIN_ROUND >= 2` で `<VP_CHAIN_STATE_DIR>/approved/` にその `run_id` の承認印を置いて 0 で抜け、2 段目が印を消費して本実行する（未承認のまま 2 段目が誤実行されないようにする）。
 

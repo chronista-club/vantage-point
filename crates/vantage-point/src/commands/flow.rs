@@ -214,6 +214,9 @@ async fn handoff(
         .unwrap_or("")
         .to_string();
 
+    // sub-lane を英語 slug のまま放置しない — task_spec から日本語タイトルを種まき（裏で SLM が育てる）。
+    let title_seed = seed_lane_title(&repo_path, &lane_address, &task_spec).await;
+
     let nudge_status = if nudge {
         try_nudge(&repo_path, &lane_address).await
     } else {
@@ -228,9 +231,36 @@ async fn handoff(
         "branch": derived_branch,
         "mode": mode,
         "nudge": nudge_status,
+        "title_seed": title_seed,
     });
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
+}
+
+/// handoff 直後の種まき（best-effort）。種タイトルを付けられたらその名前、無ければ状態の説明を返す。
+async fn seed_lane_title(repo_path: &str, lane_address: &str, task_spec: &str) -> String {
+    match daemon_repo_request(
+        crate::cli::daemon_port(),
+        repo_path,
+        "session_auto_title",
+        serde_json::json!({ "lane": lane_address, "seed": task_spec }),
+    )
+    .await
+    {
+        Ok(v) => seed_status_text(&v),
+        Err(e) => format!("種まき失敗 (best-effort): {e}"),
+    }
+}
+
+/// `session_auto_title` の seed 応答を 1 行にする（calculation）。
+pub(crate) fn seed_status_text(v: &serde_json::Value) -> String {
+    match (
+        v.get("seeded").and_then(serde_json::Value::as_bool),
+        v.get("seed_title").and_then(serde_json::Value::as_str),
+    ) {
+        (Some(true), Some(t)) => t.to_string(),
+        _ => "SLM で命名中".to_string(),
+    }
 }
 
 async fn try_nudge(repo_path: &str, lane_address: &str) -> String {
@@ -495,6 +525,18 @@ fn render_table(view: &serde_json::Value) -> String {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn seed_status_text_prefers_seeded_title() {
+        assert_eq!(
+            super::seed_status_text(&serde_json::json!({"seeded": true, "seed_title": "常駐推論"})),
+            "常駐推論"
+        );
+        assert_eq!(
+            super::seed_status_text(&serde_json::json!({"seeded": false, "seed_title": null})),
+            "SLM で命名中"
+        );
+    }
 
     #[test]
     fn read_task_spec_from_file_returns_contents() {

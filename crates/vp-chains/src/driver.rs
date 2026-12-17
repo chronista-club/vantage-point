@@ -125,6 +125,12 @@ pub(crate) fn append_log(
     Ok(())
 }
 
+/// 外部が進める run のログに 1 行足す（phase は動かさない）。航跡の補足（文脈の量・候補名など）に使う。
+pub fn append_message(store: &ChainStore, run: &ChainRun, line: &str) -> Result<(), WorkerError> {
+    ensure_external(run)?;
+    append_log(store, run, line)
+}
+
 /// 外部が進める run か（worker / launchd が持つ run ではない）。
 fn ensure_external(run: &ChainRun) -> Result<(), WorkerError> {
     if run.lease_until_ms.is_none() || run.launchd_label.is_some() {

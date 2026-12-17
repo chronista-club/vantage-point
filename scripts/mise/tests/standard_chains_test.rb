@@ -185,6 +185,57 @@ class StandardChainsTest < Minitest::Test
     end
   end
 
+  def test_session_title_lane_resolution_status_diagnosis_and_candidate_parsing
+    assert_equal(
+      'vantage-point/lead',
+      ChainSteps.resolve_target_lane_address('/repos/vantage-point', 'vantage-point', {})
+    )
+    assert_equal(
+      'vantage-point/lane/bokka-resident-title',
+      ChainSteps.resolve_target_lane_address(
+        '/repos/vantage-point/.vp/lanes/bokka-resident-title/crates',
+        'vantage-point',
+        {}
+      )
+    )
+    assert_equal(
+      'vp/lane/sub1',
+      ChainSteps.resolve_target_lane_address('/any', 'vantage-point', { 'VP_REPO' => 'vp', 'VP_LANE' => 'sub1' })
+    )
+    assert_equal(
+      'vp/lead',
+      ChainSteps.resolve_target_lane_address('/any', 'vantage-point', { 'VP_REPO' => 'vp', 'VP_LANE' => 'lead' })
+    )
+
+    ok_flag, ok_msg = ChainSteps.diagnose_bokka_status_for_title(
+      'probe' => {
+        'endpoint' => 'http://127.0.0.1:39281',
+        'ok' => true,
+        'latency_ms' => 5,
+        'models' => ['way-sft-plamo-3-8b-chat']
+      }
+    )
+    assert ok_flag, ok_msg
+    assert_includes ok_msg, 'way-sft-plamo-3-8b-chat'
+
+    ng_flag, ng_msg = ChainSteps.diagnose_bokka_status_for_title(
+      'probe' => { 'endpoint' => 'http://127.0.0.1:1234', 'ok' => false, 'error' => '接続できません' },
+      'diagnosis' => ['vp bokka serve を実行してください']
+    )
+    refute ng_flag
+    assert_includes ng_msg, 'vp bokka serve'
+
+    assert_equal(
+      '常駐推論の統合',
+      ChainSteps.parse_proposed_title_output("[vp lane rename --auto] vp/lead#1 候補: 常駐推論の統合（保存していません）\n")
+    )
+    assert_equal(
+      '母語命名の検証',
+      ChainSteps.parse_proposed_title_output("[vp lane rename --auto] vp/lead#1 → 母語命名の検証\n")
+    )
+    assert_nil ChainSteps.parse_proposed_title_output("no candidate line\n")
+  end
+
   private
 
   def clean_git_env

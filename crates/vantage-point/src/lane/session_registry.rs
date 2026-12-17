@@ -1316,6 +1316,35 @@ pub fn set_auto_title_in(
     Ok(true)
 }
 
+/// 明示の `vp lane rename --auto --force` 専用。人が自分で頼んだ時だけ `Manual` も `Auto` で上書きする
+/// （以後は話題追従の対象に戻る）。同値・不在・空入力は `Ok(false)`。
+pub fn set_auto_title_forced_in(
+    base: &Path,
+    repo: &str,
+    lane: &str,
+    default_agent: &str,
+    session: SessionKey,
+    title: &str,
+) -> std::io::Result<bool> {
+    let Some(normalized) = normalize_session_title(Some(title)) else {
+        return Ok(false);
+    };
+    let _guard = mutation_guard();
+    let mut reg = load_in_locked(base, repo, lane, default_agent);
+    let Some(entry) = reg.sessions.iter_mut().find(|s| s.key == session) else {
+        return Ok(false);
+    };
+    if entry.title.as_deref() == Some(normalized.as_str())
+        && entry.title_origin == Some(TitleOrigin::Auto)
+    {
+        return Ok(false);
+    }
+    entry.title = Some(normalized);
+    entry.title_origin = Some(TitleOrigin::Auto);
+    save_in(base, repo, lane, &reg)?;
+    Ok(true)
+}
+
 pub fn set_auto_title(
     repo: &str,
     lane: &str,
@@ -2833,6 +2862,23 @@ mod tests {
         let reg = load_in(base, "vp", "t", "claude");
         assert_eq!(reg.sessions[0].title.as_deref(), Some("再自動命名"));
         assert_eq!(reg.sessions[0].title_origin, Some(TitleOrigin::Auto));
+    }
+
+    #[test]
+    fn forced_auto_title_overrides_manual_only_when_explicitly_requested() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path();
+        set_title_in(base, "vp", "t", "claude", Some(1), Some("手動名")).unwrap();
+        // 通常の自動命名は Manual を守る。
+        assert!(!set_auto_title_in(base, "vp", "t", "claude", 1, "自動の候補").unwrap());
+        // 明示の --auto --force だけが上書きでき、以後は Auto（話題追従の対象）に戻る。
+        assert!(set_auto_title_forced_in(base, "vp", "t", "claude", 1, "明示の自動名").unwrap());
+        let reg = load_in(base, "vp", "t", "claude");
+        assert_eq!(reg.sessions[0].title.as_deref(), Some("明示の自動名"));
+        assert_eq!(reg.sessions[0].title_origin, Some(TitleOrigin::Auto));
+        assert!(!set_auto_title_forced_in(base, "vp", "t", "claude", 1, "明示の自動名").unwrap());
+        assert!(!set_auto_title_forced_in(base, "vp", "t", "claude", 9, "不在").unwrap());
+        assert!(!set_auto_title_forced_in(base, "vp", "t", "claude", 1, "  ").unwrap());
     }
 
     #[test]

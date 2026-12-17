@@ -1,0 +1,1179 @@
+//! 歩荷くんの常駐ローカル推論（`bokka-resident`）— モデル順位・backend 計画・状態ファイル。
+//!
+//! - **loopback 厳守**: 推論先は `127.0.0.1` / `localhost` / `::1` だけ。会話をクラウドへ出さない。
+//! - **PLaMo 第一**: 国産 PLaMo の chat / instruct を第一選択、Qwen / Gemma 等は次点。翻訳専用 PLaMo は
+//!   命名に向かないので最後に回す。
+//! - **既存と共存**: `VP_BOKKA_INFER_URL` や稼働中の LM Studio（`:1234`）があればそれを使い、無い時だけ
+//!   `llama-server` で `.gguf` を loopback 専用ポートに常駐させる（[`supervisor`]）。
+//!
+//! この module は data / calculation（判定・計画・整形）と、状態ファイルの読み書きだけを持つ。
+//! プロセスの起動・停止は [`supervisor`] に分ける。
+
+pub mod supervisor;
+
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::roles::{BokkaRole, RoleStates};
+
+/// 歩荷くん自身が `llama-server` を立てる loopback ポートの既定。
+pub const DEFAULT_RESIDENT_PORT: u16 = 39_281;
+/// 既に動いている OpenAI 互換サーバーとして見に行くポート（LM Studio の既定）。
+pub const PROBE_PORTS: &[u16] = &[1234];
+/// 状態ファイルの形式。
+pub const STATUS_SCHEMA_VERSION: u32 = 1;
+
+/// 環境変数（`VP_BOKKA_*`）。
+pub const ENV_INFER_URL: &str = "VP_BOKKA_INFER_URL";
+pub const ENV_RESIDENT_PORT: &str = "VP_BOKKA_RESIDENT_PORT";
+pub const ENV_IDLE_TTL_SECS: &str = "VP_BOKKA_IDLE_TTL_SECS";
+pub const ENV_LLAMA_SERVER: &str = "VP_BOKKA_LLAMA_SERVER";
+pub const ENV_RESIDENT: &str = "VP_BOKKA_RESIDENT";
+pub const ENV_GGUF: &str = "VP_BOKKA_GGUF";
+
+// ── loopback ─────────────────────────────────────────────────────────────────────────────────
+
+/// 接続先 URL が loopback（`127.0.0.1` / `localhost` / `::1`）の http(s) だけを指すか検証する。
+/// userinfo・query・fragment 付き、外部ホスト、非 HTTP は `None`。
+#[must_use]
+pub fn validate_loopback_url(raw: &str) -> Option<reqwest::Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let is_loopback = match parsed.host()? {
+        url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+    };
+    is_loopback.then_some(parsed)
+}
+
+/// 末尾 `/` を落とした base URL（`http://127.0.0.1:1234`）。
+#[must_use]
+pub fn normalized_base(url: &reqwest::Url) -> String {
+    url.as_str().trim_end_matches('/').to_string()
+}
+
+#[must_use]
+pub fn loopback_base_for_port(port: u16) -> String {
+    format!("http://127.0.0.1:{port}")
+}
+
+// ── モデル順位 ────────────────────────────────────────────────────────────────────────────────
+
+/// embedding / rerank 系の id か（チャットに使わない）。
+#[must_use]
+pub fn is_embedding_model_id(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    lower.contains("embed")
+        || lower.contains("bge-")
+        || lower.contains("e5-")
+        || lower.contains("text-embedding")
+        || lower.contains("rerank")
+}
+
+fn is_translate_model(lower: &str) -> bool {
+    lower.contains("translate")
+}
+
+/// チャット（命名）に使うモデルの順位。小さいほど優先、`None` はチャットに使わない。
+///
+/// 0. PLaMo-3 の chat / instruct（第一選択）
+/// 1. その他の PLaMo（翻訳専用を除く）
+/// 2. Qwen / Gemma（次点のフォールバック）
+/// 3. その他のチャットモデル
+/// 4. 翻訳専用の PLaMo（命名の指示に従いにくいので最後）
+#[must_use]
+pub fn chat_model_rank(id: &str) -> Option<u8> {
+    let lower = id.trim().to_ascii_lowercase();
+    if lower.is_empty() || is_embedding_model_id(&lower) {
+        return None;
+    }
+    let plamo = lower.contains("plamo");
+    if plamo && is_translate_model(&lower) {
+        return Some(4);
+    }
+    if plamo {
+        let gen3 = lower.contains("plamo-3") || lower.contains("plamo3");
+        let chatty = lower.contains("chat") || lower.contains("instruct") || lower.contains("sft");
+        return Some(if gen3 && chatty { 0 } else { 1 });
+    }
+    if lower.contains("qwen") || lower.contains("gemma") {
+        return Some(2);
+    }
+    Some(3)
+}
+
+/// `/v1/models` の id 一覧からチャットモデルを選ぶ（順位が同じなら一覧の先頭）。
+#[must_use]
+pub fn select_chat_model(models: &[String]) -> Option<String> {
+    models
+        .iter()
+        .filter_map(|id| chat_model_rank(id).map(|r| (r, id)))
+        .min_by_key(|(r, _)| *r)
+        .map(|(_, id)| id.clone())
+}
+
+/// `/v1/models` の id 一覧から embedding モデルを選ぶ（PLaMo embedding を第一選択）。
+#[must_use]
+pub fn select_embed_model(models: &[String]) -> Option<String> {
+    let embeds: Vec<&String> = models
+        .iter()
+        .filter(|id| {
+            let lower = id.to_ascii_lowercase();
+            is_embedding_model_id(&lower) && !lower.contains("rerank")
+        })
+        .collect();
+    embeds
+        .iter()
+        .find(|id| id.to_ascii_lowercase().contains("plamo"))
+        .or_else(|| embeds.first())
+        .map(|id| (*id).clone())
+}
+
+// ── gguf の探索 ─────────────────────────────────────────────────────────────────────────────
+
+/// `llama-server` で直に起こせる `.gguf` の候補。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GgufCandidate {
+    pub path: PathBuf,
+    /// 順位付けと API の alias に使う名前（親ディレクトリ名 + ファイル名の stem）。
+    pub name: String,
+    pub bytes: u64,
+}
+
+impl GgufCandidate {
+    /// API に見せる alias（`/v1/models` の id になる）。
+    #[must_use]
+    pub fn alias(&self) -> String {
+        self.path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("bokka-local")
+            .to_string()
+    }
+}
+
+const GGUF_MAX_DEPTH: usize = 5;
+const GGUF_MAX_ENTRIES: usize = 4096;
+
+/// 既定の探索先: LM Studio の models、歩荷くんの山小屋。
+#[must_use]
+pub fn default_gguf_roots(home: Option<&Path>, models_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(h) = home {
+        roots.push(h.join(".lmstudio").join("models"));
+    }
+    if let Some(m) = models_dir {
+        roots.push(m.to_path_buf());
+    }
+    roots
+}
+
+/// root 以下の `.gguf` を探し、チャット順位（PLaMo 第一）→ 小さい順に並べる。
+/// mmproj（画像の投影器）と embedding 用は除く。symlink は辿らない。
+#[must_use]
+pub fn discover_gguf(roots: &[PathBuf]) -> Vec<GgufCandidate> {
+    let mut out = Vec::new();
+    let mut visited = 0usize;
+    for root in roots {
+        walk_gguf(root, 0, &mut out, &mut visited);
+    }
+    sort_gguf_candidates(&mut out);
+    out
+}
+
+fn walk_gguf(dir: &Path, depth: usize, out: &mut Vec<GgufCandidate>, visited: &mut usize) {
+    if depth > GGUF_MAX_DEPTH {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        *visited += 1;
+        if *visited > GGUF_MAX_ENTRIES {
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        let path = entry.path();
+        if meta.is_dir() {
+            walk_gguf(&path, depth + 1, out, visited);
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let is_gguf = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+        if !is_gguf {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if stem.to_ascii_lowercase().contains("mmproj") {
+            continue;
+        }
+        let parent = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let name = if parent.is_empty() {
+            stem
+        } else {
+            format!("{parent}/{stem}")
+        };
+        if chat_model_rank(&name).is_none() {
+            continue;
+        }
+        out.push(GgufCandidate {
+            path,
+            name,
+            bytes: meta.len(),
+        });
+    }
+}
+
+/// 順位 → サイズの小さい順（同順位なら軽い方が常駐向き）→ 名前。
+pub fn sort_gguf_candidates(list: &mut [GgufCandidate]) {
+    list.sort_by(|a, b| {
+        let ra = chat_model_rank(&a.name).unwrap_or(u8::MAX);
+        let rb = chat_model_rank(&b.name).unwrap_or(u8::MAX);
+        ra.cmp(&rb)
+            .then(a.bytes.cmp(&b.bytes))
+            .then(a.name.cmp(&b.name))
+    });
+}
+
+// ── 推論サーバーの道具 ───────────────────────────────────────────────────────────────────────
+
+/// 環境にある `llama-server` を探す（`VP_BOKKA_LLAMA_SERVER` → Homebrew → `/usr/local` → PATH）。
+#[must_use]
+pub fn detect_llama_server<F, E>(env_get: F, exists: E) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+    E: Fn(&Path) -> bool,
+{
+    if let Some(p) = env_get(ENV_LLAMA_SERVER).map(|s| s.trim().to_string())
+        && !p.is_empty()
+    {
+        let p = PathBuf::from(p);
+        return exists(&p).then_some(p);
+    }
+    let mut candidates = vec![
+        PathBuf::from("/opt/homebrew/bin/llama-server"),
+        PathBuf::from("/usr/local/bin/llama-server"),
+    ];
+    if let Some(path) = env_get("PATH") {
+        candidates.extend(std::env::split_paths(&path).map(|d| d.join("llama-server")));
+    }
+    candidates.into_iter().find(|p| exists(p))
+}
+
+/// LM Studio の CLI（`~/.lmstudio/bin/lms`）。
+#[must_use]
+pub fn detect_lms<E>(home: Option<&Path>, exists: E) -> Option<PathBuf>
+where
+    E: Fn(&Path) -> bool,
+{
+    let p = home?.join(".lmstudio").join("bin").join("lms");
+    exists(&p).then_some(p)
+}
+
+// ── backend の計画 ───────────────────────────────────────────────────────────────────────────
+
+/// 稼働中のサーバーをどこで見つけたか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExistingSource {
+    /// `VP_BOKKA_INFER_URL` の明示指定。
+    Override,
+    /// loopback を探して見つけた（LM Studio など）。
+    Probed,
+    /// 歩荷くんが以前に立てて生き残っている常駐（daemon 再起動をまたいだもの）。
+    Resident,
+}
+
+/// 計画の材料（すべて観測済みの事実。計画は純関数）。
+#[derive(Debug, Clone, Default)]
+pub struct PlanInputs {
+    /// `VP_BOKKA_INFER_URL` の生の値。
+    pub override_url: Option<String>,
+    /// override が応答したか（override がある時だけ意味を持つ）。
+    pub override_alive: bool,
+    /// 応答した既存の loopback サーバー（`PROBE_PORTS`）。
+    pub probed_url: Option<String>,
+    /// 歩荷くんの常駐ポートが既に応答しているか。
+    pub resident_alive: bool,
+    pub resident_port: u16,
+    pub llama_server: Option<PathBuf>,
+    pub lms: Option<PathBuf>,
+    pub gguf: Vec<GgufCandidate>,
+}
+
+/// どう推論先を用意するか。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendPlan {
+    /// 既に応答しているサーバーを使う。
+    Existing {
+        base_url: String,
+        source: ExistingSource,
+    },
+    /// `llama-server` で `.gguf` を loopback 専用ポートに常駐させる。
+    SpawnLlama {
+        bin: PathBuf,
+        model: GgufCandidate,
+        port: u16,
+    },
+    /// LM Studio の CLI でサーバーを起こす（`lms server start`）。
+    StartLms { bin: PathBuf },
+    /// 用意できない。`reason` は事実、`next_step` は人と Agent がすぐ打てる次の一手。
+    Unavailable { reason: String, next_step: String },
+}
+
+/// 観測から推論先の用意の仕方を決める（calculation）。
+#[must_use]
+pub fn plan_backend(inputs: &PlanInputs) -> BackendPlan {
+    if let Some(raw) = inputs
+        .override_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let Some(url) = validate_loopback_url(raw) else {
+            return BackendPlan::Unavailable {
+                reason: format!("{ENV_INFER_URL}={raw} は loopback ではないため拒否しました"),
+                next_step: format!(
+                    "{ENV_INFER_URL} を http://127.0.0.1:<port> にするか、unset して歩荷くんの常駐に任せてください"
+                ),
+            };
+        };
+        if inputs.override_alive {
+            return BackendPlan::Existing {
+                base_url: normalized_base(&url),
+                source: ExistingSource::Override,
+            };
+        }
+        return BackendPlan::Unavailable {
+            reason: format!("{ENV_INFER_URL}={raw} が応答しません"),
+            next_step: "指定先のサーバーを起動するか、unset して歩荷くんの常駐に任せてください"
+                .to_string(),
+        };
+    }
+    if inputs.resident_alive {
+        return BackendPlan::Existing {
+            base_url: loopback_base_for_port(inputs.resident_port),
+            source: ExistingSource::Resident,
+        };
+    }
+    if let Some(url) = inputs.probed_url.as_deref().and_then(validate_loopback_url) {
+        return BackendPlan::Existing {
+            base_url: normalized_base(&url),
+            source: ExistingSource::Probed,
+        };
+    }
+    if let (Some(bin), Some(model)) = (inputs.llama_server.as_ref(), inputs.gguf.first()) {
+        return BackendPlan::SpawnLlama {
+            bin: bin.clone(),
+            model: model.clone(),
+            port: inputs.resident_port,
+        };
+    }
+    if let Some(bin) = inputs.lms.as_ref() {
+        return BackendPlan::StartLms { bin: bin.clone() };
+    }
+    if inputs.llama_server.is_some() {
+        return BackendPlan::Unavailable {
+            reason: "llama-server はあるが、起こせる .gguf（PLaMo / Qwen / Gemma）が見つかりません"
+                .to_string(),
+            next_step: format!(
+                "PLaMo の .gguf を ~/.lmstudio/models か山小屋に置くか、{ENV_GGUF}=<path> を指定してください"
+            ),
+        };
+    }
+    BackendPlan::Unavailable {
+        reason: "稼働中の loopback 推論サーバーも、llama-server / lms も見つかりません".to_string(),
+        next_step: "brew install llama.cpp で llama-server を入れるか、LM Studio を起動してください（その後 vp bokka status）"
+            .to_string(),
+    }
+}
+
+/// `llama-server` の起動引数（loopback 専用・alias 付き）。
+#[must_use]
+pub fn llama_server_args(model: &GgufCandidate, port: u16) -> Vec<String> {
+    vec![
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        port.to_string(),
+        "-m".into(),
+        model.path.display().to_string(),
+        "--alias".into(),
+        model.alias(),
+        "-c".into(),
+        "4096".into(),
+        "-ngl".into(),
+        "99".into(),
+        "--no-webui".into(),
+    ]
+}
+
+// ── 設定値 ────────────────────────────────────────────────────────────────────────────────────
+
+/// 環境変数から読む常駐の設定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResidentSettings {
+    pub enabled: bool,
+    pub port: u16,
+    /// 0 = 常時ウォーム（既定）。正の値なら最後の推論からその秒数で常駐を降ろす。
+    pub idle_ttl_secs: u64,
+    pub override_url: Option<String>,
+    /// 明示の `.gguf`（探索より優先）。
+    pub gguf_override: Option<PathBuf>,
+}
+
+impl ResidentSettings {
+    #[must_use]
+    pub fn from_env_with<F>(env_get: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let get = |k: &str| {
+            env_get(k)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let enabled = get(ENV_RESIDENT).is_none_or(|v| {
+            !matches!(
+                v.to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        });
+        let port = get(ENV_RESIDENT_PORT)
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|p| *p != 0)
+            .unwrap_or(DEFAULT_RESIDENT_PORT);
+        let idle_ttl_secs = get(ENV_IDLE_TTL_SECS)
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        Self {
+            enabled,
+            port,
+            idle_ttl_secs,
+            override_url: get(ENV_INFER_URL),
+            gguf_override: get(ENV_GGUF).map(PathBuf::from),
+        }
+    }
+
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_env_with(|k| std::env::var(k).ok())
+    }
+}
+
+// ── 状態ファイル ───────────────────────────────────────────────────────────────────────────────
+
+/// 常駐の状態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResidentState {
+    /// 推論先が応答している。
+    Ready,
+    /// 起動中（モデル読み込み待ち）。
+    Starting,
+    /// 用意できない（理由と次の一手は `message` / `next_step`）。
+    Unavailable,
+    /// 「セッションの命名」が OFF なので常駐させていない。
+    Disabled,
+    /// アイドル自動アンロードで降ろした。
+    Idle,
+    /// supervisor が動いていない（daemon 停止中など）。
+    Stopped,
+}
+
+impl ResidentState {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Starting => "starting",
+            Self::Unavailable => "unavailable",
+            Self::Disabled => "disabled",
+            Self::Idle => "idle",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+/// `<state>/bokka/resident.json` — supervisor が書き、`vp bokka status` / vp-app / watcher が読む。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResidentStatus {
+    pub schema_version: u32,
+    pub state: ResidentState,
+    /// `existing` / `llama-server` / `lms` / `none`。
+    pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ExistingSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    #[serde(default)]
+    pub idle_ttl_secs: u64,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+    /// supervisor の pid（生死の確認用）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_pid: Option<u32>,
+    pub updated_at: String,
+}
+
+impl ResidentStatus {
+    #[must_use]
+    pub fn new(
+        state: ResidentState,
+        backend: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            schema_version: STATUS_SCHEMA_VERSION,
+            state,
+            backend: backend.into(),
+            source: None,
+            endpoint: None,
+            chat_model: None,
+            embed_model: None,
+            model_path: None,
+            pid: None,
+            latency_ms: None,
+            idle_ttl_secs: 0,
+            message: message.into(),
+            next_step: None,
+            supervisor_pid: Some(std::process::id()),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        }
+    }
+}
+
+/// 状態ファイルの置き場。
+#[must_use]
+pub fn status_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("bokka").join("resident.json")
+}
+
+/// 常駐 `llama-server` のログの置き場。
+#[must_use]
+pub fn server_log_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("bokka").join("llama-server.log")
+}
+
+pub fn write_status(state_dir: &Path, status: &ResidentStatus) -> crate::Result<()> {
+    let path = status_path(state_dir);
+    let body = serde_json::to_vec_pretty(status).map_err(|e| crate::BokkaError::Io {
+        context: "resident.json のシリアライズ".to_string(),
+        source: std::io::Error::other(e),
+    })?;
+    crate::store::atomic_write_bytes(&path, &body)
+}
+
+/// 状態ファイルを読む（無い・壊れている時は `None`）。
+#[must_use]
+pub fn read_status(state_dir: &Path) -> Option<ResidentStatus> {
+    let raw = std::fs::read(status_path(state_dir)).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+// ── プロセス内の共有（daemon の watcher が同じプロセスの常駐を見つける） ────────────────────
+
+static CURRENT_ENDPOINT: RwLock<Option<String>> = RwLock::new(None);
+static LAST_USE_SECS: AtomicU64 = AtomicU64::new(0);
+
+/// 推論先を公開する（supervisor が Ready にした時 / 降ろした時）。
+pub fn publish_endpoint(endpoint: Option<String>) {
+    let mut guard = CURRENT_ENDPOINT.write().unwrap_or_else(|e| e.into_inner());
+    *guard = endpoint;
+}
+
+/// 同じプロセスの supervisor が公開している推論先。
+#[must_use]
+pub fn current_endpoint() -> Option<String> {
+    CURRENT_ENDPOINT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 推論を使ったことを記録する（アイドル自動アンロードの基準 / 降ろした後の再起動の合図）。
+pub fn touch() {
+    LAST_USE_SECS.store(now_secs(), Ordering::Relaxed);
+}
+
+#[must_use]
+pub fn last_use_secs() -> u64 {
+    LAST_USE_SECS.load(Ordering::Relaxed)
+}
+
+/// watcher が使う推論先を決める（calculation + 読むだけ）:
+/// `VP_BOKKA_INFER_URL` → 同じプロセスの常駐 → 状態ファイルの Ready → LM Studio の既定 `:1234`。
+#[must_use]
+pub fn resolve_infer_base_url(
+    override_url: Option<&str>,
+    in_process: Option<&str>,
+    status: Option<&ResidentStatus>,
+) -> String {
+    if let Some(raw) = override_url.map(str::trim).filter(|s| !s.is_empty()) {
+        // 非 loopback でもそのまま返す（呼び手が validate して拒否し、黙って別の先に流さない）。
+        return raw.to_string();
+    }
+    if let Some(ep) = in_process.filter(|s| validate_loopback_url(s).is_some()) {
+        return ep.to_string();
+    }
+    if let Some(ep) = status
+        .filter(|s| s.state == ResidentState::Ready)
+        .and_then(|s| s.endpoint.as_deref())
+        .filter(|s| validate_loopback_url(s).is_some())
+    {
+        return ep.to_string();
+    }
+    loopback_base_for_port(PROBE_PORTS[0])
+}
+
+// ── 診断（`vp bokka status`） ───────────────────────────────────────────────────────────────
+
+/// live probe の結果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeResult {
+    pub endpoint: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// `/v1/models` を叩いて応答と遅延を測る（loopback 以外は叩かない）。
+pub async fn probe_models(base_url: &str, timeout: Duration) -> ProbeResult {
+    let Some(url) = validate_loopback_url(base_url) else {
+        return ProbeResult {
+            endpoint: base_url.to_string(),
+            ok: false,
+            latency_ms: None,
+            models: Vec::new(),
+            error: Some("loopback ではないため叩きません".to_string()),
+        };
+    };
+    let base = normalized_base(&url);
+    let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return ProbeResult {
+                endpoint: base,
+                ok: false,
+                latency_ms: None,
+                models: Vec::new(),
+                error: Some(e.to_string()),
+            };
+        }
+    };
+    let started = Instant::now();
+    let res = client
+        .get(format!("{base}/v1/models"))
+        .timeout(timeout)
+        .send()
+        .await;
+    let latency = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match res {
+        Ok(resp) if resp.status().is_success() => {
+            #[derive(Deserialize)]
+            struct Models {
+                #[serde(default)]
+                data: Vec<Entry>,
+            }
+            #[derive(Deserialize)]
+            struct Entry {
+                id: String,
+            }
+            let models = resp
+                .json::<Models>()
+                .await
+                .map(|m| m.data.into_iter().map(|e| e.id).collect())
+                .unwrap_or_default();
+            ProbeResult {
+                endpoint: base,
+                ok: true,
+                latency_ms: Some(latency),
+                models,
+                error: None,
+            }
+        }
+        Ok(resp) => ProbeResult {
+            endpoint: base,
+            ok: false,
+            latency_ms: Some(latency),
+            models: Vec::new(),
+            error: Some(format!("HTTP {}", resp.status())),
+        },
+        Err(e) => ProbeResult {
+            endpoint: base,
+            ok: false,
+            latency_ms: None,
+            models: Vec::new(),
+            error: Some(if e.is_timeout() {
+                "応答なし（timeout）".to_string()
+            } else {
+                "接続できません".to_string()
+            }),
+        },
+    }
+}
+
+/// 状態・役割・probe から、人と Agent がすぐ打てる次の一手を組み立てる（calculation）。
+#[must_use]
+pub fn diagnose(
+    status: Option<&ResidentStatus>,
+    roles: RoleStates,
+    probe: Option<&ProbeResult>,
+    pins_synced: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if !roles.is_effective(BokkaRole::SessionNaming) {
+        out.push(
+            "「セッションの命名」が解除されています。任せるなら: vp bokka role session-naming on"
+                .to_string(),
+        );
+        return out;
+    }
+    match status {
+        None => out.push(
+            "常駐の状態が未記録です（daemon が歩荷くんの常駐を始めていません）。daemon を起動するか、手元で vp bokka serve を実行してください"
+                .to_string(),
+        ),
+        Some(s) => match s.state {
+            ResidentState::Ready => {}
+            ResidentState::Starting => {
+                out.push("モデルを読み込み中です。数十秒後に vp bokka status で再確認してください".to_string());
+            }
+            ResidentState::Idle => out.push(
+                "アイドル自動アンロード中です。次の推論で自動的に起き直します（常時ウォームにするなら VP_BOKKA_IDLE_TTL_SECS=0）"
+                    .to_string(),
+            ),
+            ResidentState::Disabled => out.push(
+                "「セッションの命名」が OFF のため常駐を止めています。任せるなら: vp bokka role session-naming on"
+                    .to_string(),
+            ),
+            ResidentState::Stopped => out.push(
+                "supervisor が止まっています。daemon を起動するか vp bokka serve を実行してください".to_string(),
+            ),
+            ResidentState::Unavailable => {
+                out.push(format!("用意できません: {}", s.message));
+                if let Some(step) = s.next_step.as_deref() {
+                    out.push(format!("次の一手: {step}"));
+                }
+            }
+        },
+    }
+    if let Some(p) = probe
+        && !p.ok
+    {
+        out.push(format!(
+            "推論先 {} が応答しません（{}）",
+            p.endpoint,
+            p.error.as_deref().unwrap_or("不明")
+        ));
+    }
+    if let Some(p) = probe
+        && p.ok
+        && select_chat_model(&p.models).is_none()
+    {
+        out.push(
+            "推論先にチャットモデルが載っていません。PLaMo の chat / instruct を読み込んでください"
+                .to_string(),
+        );
+    }
+    if !pins_synced {
+        out.push("pin 済みモデルが山小屋に揃っていません: vp bokka sync".to_string());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn plamo3_chat_beats_plamo_translate_and_qwen_gemma_are_fallbacks() {
+        // 実機の LM Studio の並び（翻訳専用が先に来る）でも PLaMo-3 chat を選ぶ。
+        let lmstudio = s(&[
+            "text-embedding-nomic-embed-text-v1.5",
+            "qwen3.8-27b-mlx",
+            "plamo-2-translate",
+            "openai/gpt-oss-20b",
+            "way-sft-plamo-3-8b-chat",
+        ]);
+        assert_eq!(
+            select_chat_model(&lmstudio).as_deref(),
+            Some("way-sft-plamo-3-8b-chat")
+        );
+        // PLaMo が無ければ Qwen / Gemma。
+        assert_eq!(
+            select_chat_model(&s(&["openai/gpt-oss-20b", "gemma-3-4b"])).as_deref(),
+            Some("gemma-3-4b")
+        );
+        // 翻訳専用 PLaMo しか無い時は他のチャットモデルを優先する。
+        assert_eq!(
+            select_chat_model(&s(&["plamo-2-translate", "llama-3.2-3b"])).as_deref(),
+            Some("llama-3.2-3b")
+        );
+        assert_eq!(
+            select_chat_model(&s(&["plamo-2-translate"])).as_deref(),
+            Some("plamo-2-translate")
+        );
+        assert_eq!(select_chat_model(&s(&["bge-m3", "text-embedding-3"])), None);
+        assert_eq!(chat_model_rank("pfnet/plamo-3-0.8b-fin-instruct"), Some(0));
+    }
+
+    #[test]
+    fn embed_model_prefers_plamo_embedding() {
+        assert_eq!(
+            select_embed_model(&s(&[
+                "text-embedding-nomic-embed-text-v1.5",
+                "pfnet/plamo-embedding-1b",
+                "plamo-3-8b-chat"
+            ]))
+            .as_deref(),
+            Some("pfnet/plamo-embedding-1b")
+        );
+        assert_eq!(
+            select_embed_model(&s(&["x-rerank", "nomic-embed"])).as_deref(),
+            Some("nomic-embed")
+        );
+        assert_eq!(select_embed_model(&s(&["plamo-3-chat"])), None);
+    }
+
+    #[test]
+    fn loopback_validation_rejects_remote_and_userinfo() {
+        assert!(validate_loopback_url("http://127.0.0.1:1234").is_some());
+        assert!(validate_loopback_url("http://localhost:8080/").is_some());
+        assert!(validate_loopback_url("http://[::1]:1234").is_some());
+        assert!(validate_loopback_url("https://api.openai.com").is_none());
+        assert!(validate_loopback_url("http://user:pw@127.0.0.1:1234").is_none());
+        assert!(validate_loopback_url("http://127.0.0.1:1234/?x=1").is_none());
+        assert!(validate_loopback_url("ftp://127.0.0.1").is_none());
+        assert!(validate_loopback_url("").is_none());
+    }
+
+    #[test]
+    fn discover_gguf_ranks_plamo_first_and_skips_mmproj_and_embeddings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("models");
+        let mk = |rel: &str, size: usize| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, vec![0u8; size]).unwrap();
+        };
+        mk(
+            "mmnga/plamo-2-translate-gguf/plamo-2-translate-Q6_K.gguf",
+            10,
+        );
+        mk(
+            "Unigohan/Way-sft-plamo-3-8b-chat-GGUF/Way-plamo3-Q4_K_M.gguf",
+            30,
+        );
+        mk("lmstudio-community/Qwen3-4B-GGUF/Qwen3-4B-Q4_K_M.gguf", 5);
+        mk("lmstudio-community/Qwen3-4B-GGUF/mmproj-Qwen3-4B.gguf", 1);
+        mk(
+            "nomic/nomic-embed-text-v1.5-GGUF/nomic-embed-text-v1.5.Q8_0.gguf",
+            1,
+        );
+        mk("x/readme.md", 1);
+
+        let found = discover_gguf(&[root, tmp.path().join("missing")]);
+        let names: Vec<&str> = found.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Way-sft-plamo-3-8b-chat-GGUF/Way-plamo3-Q4_K_M",
+                "Qwen3-4B-GGUF/Qwen3-4B-Q4_K_M",
+                "plamo-2-translate-gguf/plamo-2-translate-Q6_K",
+            ]
+        );
+        assert_eq!(found[0].alias(), "Way-plamo3-Q4_K_M");
+        assert_eq!(found[0].bytes, 30);
+    }
+
+    fn base_inputs() -> PlanInputs {
+        PlanInputs {
+            resident_port: DEFAULT_RESIDENT_PORT,
+            ..PlanInputs::default()
+        }
+    }
+
+    fn cand() -> GgufCandidate {
+        GgufCandidate {
+            path: PathBuf::from("/m/Way-plamo3-Q4_K_M.gguf"),
+            name: "Way-sft-plamo-3-8b-chat-GGUF/Way-plamo3-Q4_K_M".into(),
+            bytes: 1,
+        }
+    }
+
+    #[test]
+    fn plan_prefers_override_then_resident_then_probed_then_spawn() {
+        // override は loopback 検証必須。
+        let mut i = base_inputs();
+        i.override_url = Some("https://example.com".into());
+        i.probed_url = Some("http://127.0.0.1:1234".into());
+        assert!(
+            matches!(plan_backend(&i), BackendPlan::Unavailable { reason, .. } if reason.contains("loopback"))
+        );
+
+        i.override_url = Some("http://127.0.0.1:9999/".into());
+        assert!(
+            matches!(plan_backend(&i), BackendPlan::Unavailable { reason, .. } if reason.contains("応答しません"))
+        );
+        i.override_alive = true;
+        assert_eq!(
+            plan_backend(&i),
+            BackendPlan::Existing {
+                base_url: "http://127.0.0.1:9999".into(),
+                source: ExistingSource::Override
+            }
+        );
+
+        let mut i = base_inputs();
+        i.resident_alive = true;
+        i.probed_url = Some("http://127.0.0.1:1234".into());
+        assert!(matches!(
+            plan_backend(&i),
+            BackendPlan::Existing {
+                source: ExistingSource::Resident,
+                ..
+            }
+        ));
+
+        let mut i = base_inputs();
+        i.probed_url = Some("http://127.0.0.1:1234".into());
+        i.llama_server = Some("/opt/homebrew/bin/llama-server".into());
+        i.gguf = vec![cand()];
+        assert!(matches!(
+            plan_backend(&i),
+            BackendPlan::Existing {
+                source: ExistingSource::Probed,
+                ..
+            }
+        ));
+
+        i.probed_url = None;
+        assert_eq!(
+            plan_backend(&i),
+            BackendPlan::SpawnLlama {
+                bin: "/opt/homebrew/bin/llama-server".into(),
+                model: cand(),
+                port: DEFAULT_RESIDENT_PORT
+            }
+        );
+    }
+
+    #[test]
+    fn plan_falls_back_to_lms_and_then_explains_next_step() {
+        let mut i = base_inputs();
+        i.llama_server = Some("/x/llama-server".into());
+        assert!(
+            matches!(plan_backend(&i), BackendPlan::Unavailable { next_step, .. } if next_step.contains("VP_BOKKA_GGUF"))
+        );
+        i.lms = Some("/h/.lmstudio/bin/lms".into());
+        assert_eq!(
+            plan_backend(&i),
+            BackendPlan::StartLms {
+                bin: "/h/.lmstudio/bin/lms".into()
+            }
+        );
+        let i = base_inputs();
+        assert!(
+            matches!(plan_backend(&i), BackendPlan::Unavailable { next_step, .. } if next_step.contains("llama-server"))
+        );
+    }
+
+    #[test]
+    fn llama_args_bind_loopback_only() {
+        let args = llama_server_args(&cand(), 39_281);
+        let host = args.iter().position(|a| a == "--host").unwrap();
+        assert_eq!(args[host + 1], "127.0.0.1");
+        assert!(args.contains(&"39281".to_string()));
+        assert!(args.contains(&"Way-plamo3-Q4_K_M".to_string()));
+    }
+
+    #[test]
+    fn settings_from_env_default_warm_and_parse_overrides() {
+        let none = ResidentSettings::from_env_with(|_| None);
+        assert!(none.enabled);
+        assert_eq!(none.port, DEFAULT_RESIDENT_PORT);
+        assert_eq!(none.idle_ttl_secs, 0, "既定は常時ウォーム");
+
+        let env = |k: &str| match k {
+            ENV_RESIDENT => Some("off".to_string()),
+            ENV_RESIDENT_PORT => Some("40000".to_string()),
+            ENV_IDLE_TTL_SECS => Some("600".to_string()),
+            ENV_GGUF => Some("/m/a.gguf".to_string()),
+            _ => None,
+        };
+        let s = ResidentSettings::from_env_with(env);
+        assert!(!s.enabled);
+        assert_eq!(s.port, 40_000);
+        assert_eq!(s.idle_ttl_secs, 600);
+        assert_eq!(s.gguf_override, Some(PathBuf::from("/m/a.gguf")));
+    }
+
+    #[test]
+    fn detect_llama_server_honors_env_then_known_paths() {
+        let exists = |p: &Path| p == Path::new("/opt/homebrew/bin/llama-server");
+        assert_eq!(
+            detect_llama_server(|_| None, exists),
+            Some(PathBuf::from("/opt/homebrew/bin/llama-server"))
+        );
+        let env = |k: &str| (k == ENV_LLAMA_SERVER).then(|| "/nope/llama-server".to_string());
+        assert_eq!(
+            detect_llama_server(env, exists),
+            None,
+            "明示指定が無ければ探さない"
+        );
+        assert_eq!(detect_lms(Some(Path::new("/h")), |_| false), None);
+    }
+
+    #[test]
+    fn resolve_infer_base_url_order() {
+        let ready = {
+            let mut s = ResidentStatus::new(ResidentState::Ready, "llama-server", "ok");
+            s.endpoint = Some("http://127.0.0.1:39281".into());
+            s
+        };
+        assert_eq!(
+            resolve_infer_base_url(
+                Some("http://127.0.0.1:7"),
+                Some("http://127.0.0.1:8"),
+                Some(&ready)
+            ),
+            "http://127.0.0.1:7"
+        );
+        assert_eq!(
+            resolve_infer_base_url(None, Some("http://127.0.0.1:8"), Some(&ready)),
+            "http://127.0.0.1:8"
+        );
+        assert_eq!(
+            resolve_infer_base_url(None, None, Some(&ready)),
+            "http://127.0.0.1:39281"
+        );
+        let mut starting = ready.clone();
+        starting.state = ResidentState::Starting;
+        assert_eq!(
+            resolve_infer_base_url(None, None, Some(&starting)),
+            "http://127.0.0.1:1234"
+        );
+    }
+
+    #[test]
+    fn status_roundtrip_and_diagnose_next_steps() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(read_status(tmp.path()).is_none());
+        let mut st = ResidentStatus::new(ResidentState::Unavailable, "none", "見つかりません");
+        st.next_step = Some("brew install llama.cpp".into());
+        write_status(tmp.path(), &st).unwrap();
+        let back = read_status(tmp.path()).unwrap();
+        assert_eq!(back, st);
+
+        let lines = diagnose(Some(&back), RoleStates::default(), None, true);
+        assert!(lines.iter().any(|l| l.contains("brew install llama.cpp")));
+
+        let off = RoleStates {
+            session_naming: false,
+            topic_shift: true,
+        };
+        let lines = diagnose(Some(&back), off, None, true);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("vp bokka role session-naming on"));
+
+        let mut ready = ResidentStatus::new(ResidentState::Ready, "existing", "ok");
+        ready.endpoint = Some("http://127.0.0.1:1234".into());
+        let probe = ProbeResult {
+            endpoint: "http://127.0.0.1:1234".into(),
+            ok: true,
+            latency_ms: Some(3),
+            models: s(&["way-sft-plamo-3-8b-chat"]),
+            error: None,
+        };
+        assert!(diagnose(Some(&ready), RoleStates::default(), Some(&probe), true).is_empty());
+        let lines = diagnose(Some(&ready), RoleStates::default(), Some(&probe), false);
+        assert!(lines.iter().any(|l| l.contains("vp bokka sync")));
+        assert!(diagnose(None, RoleStates::default(), None, true)[0].contains("vp bokka serve"));
+    }
+
+    #[test]
+    fn touch_and_publish_are_process_wide() {
+        publish_endpoint(Some("http://127.0.0.1:39281".into()));
+        assert_eq!(
+            current_endpoint().as_deref(),
+            Some("http://127.0.0.1:39281")
+        );
+        publish_endpoint(None);
+        assert_eq!(current_endpoint(), None);
+        touch();
+        assert!(last_use_secs() > 0);
+    }
+
+    #[tokio::test]
+    async fn probe_refuses_non_loopback_without_network() {
+        let r = probe_models("https://example.com", Duration::from_millis(10)).await;
+        assert!(!r.ok);
+        assert!(r.error.unwrap().contains("loopback"));
+    }
+}

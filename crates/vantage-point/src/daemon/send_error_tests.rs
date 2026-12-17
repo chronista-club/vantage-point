@@ -367,6 +367,7 @@ async fn current_federation_direct_send_gets_after_send_with_reason() {
         name: "target".into(),
         registered_at: String::new(),
         connected: true,
+        ..Default::default()
     };
     let error = crate::daemon::dialer::wire_send_direct(
         &entry,

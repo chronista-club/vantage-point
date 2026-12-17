@@ -531,6 +531,25 @@ pub async fn run_daemon(port: u16) -> Result<()> {
             .map_err(anyhow::Error::msg)?;
     }
 
+    {
+        let shutdown = shutdown_token.clone();
+        let task = async move {
+            let cfg = vp_bokka::resident::supervisor::SupervisorConfig::from_env(
+                crate::config::vp_state_dir(),
+            );
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            tokio::join!(vp_bokka::resident::supervisor::run(cfg, rx), async move {
+                shutdown.cancelled().await;
+                let _ = tx.send(true);
+            });
+        };
+        actor_registry
+            .write()
+            .await
+            .spawn_task("bokka-resident", LayerScope::Machine, task)
+            .map_err(anyhow::Error::msg)?;
+    }
+
     // 以下は DaemonState より先に作り、repo 側と daemon 側の両方へ同じ実体を配る（分裂すると到達不能）。
     let (lane_change_tx, _) = tokio::sync::broadcast::channel::<String>(64);
     // repo 起動が先行 subscribe の placeholder を養子縁組できるよう、両方より先に作る。

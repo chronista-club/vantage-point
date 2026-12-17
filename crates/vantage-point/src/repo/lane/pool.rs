@@ -963,6 +963,49 @@ impl LanePool {
         Ok((key, title))
     }
 
+    /// session の命名 handle を返す（GUI の pump が作った handle があればそれ、無ければ作って保持する）。
+    ///
+    /// TUI / wire で進む session（pump を持たない）は、ここで作った handle に transcript の窓を渡して
+    /// GUI と同じ規則で命名する。GUI の spawn は同じ key を置き換え、旧 handle を cancel する。
+    /// lane が pool に無ければ `None`。
+    pub(crate) fn title_handle_for(
+        &mut self,
+        addr: &LaneAddress,
+        key: SessionKey,
+    ) -> Option<std::sync::Arc<crate::repo::session_title_watcher::SessionTitleHandle>> {
+        if let Some(h) = self.title_watchers.get(&(addr.clone(), key)) {
+            return Some(std::sync::Arc::clone(h));
+        }
+        let info = self.lanes.get(addr)?;
+        let handle = std::sync::Arc::new(
+            crate::repo::session_title_watcher::SessionTitleHandle::for_session(
+                crate::repo::session_title_watcher::SessionTitleTarget {
+                    state_dir: crate::config::vp_state_dir(),
+                    repo: addr.repo.clone(),
+                    lane: crate::repo::agent_spawner::lane_label(addr).to_string(),
+                    default_agent: info.agent.clone(),
+                    session: key,
+                    cwd: (!info.cwd.is_empty()).then(|| std::path::PathBuf::from(&info.cwd)),
+                },
+                self.projection_notify.clone(),
+            ),
+        );
+        self.title_watchers
+            .insert((addr.clone(), key), std::sync::Arc::clone(&handle));
+        Some(handle)
+    }
+
+    /// GUI Chat セッションの watcher が保持している直近ターンの命名窓を読む（副作用なし）。
+    pub(crate) fn peek_title_snapshot(
+        &self,
+        addr: &LaneAddress,
+        key: SessionKey,
+    ) -> Option<crate::repo::session_title_watcher::CompletedTurnSnapshot> {
+        self.title_watchers
+            .get(&(addr.clone(), key))
+            .and_then(|h| h.current_snapshot())
+    }
+
     /// ⚠️ replay の破棄（[`Self::discard_session_traces`]）は reconcile の後。逆だと `PtySlot::drop` の最終 flush が書き戻す。
     pub fn remove_session(
         &self,
