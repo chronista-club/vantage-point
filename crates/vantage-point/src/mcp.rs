@@ -821,6 +821,7 @@ mod tests {
             name: "vantage-point".to_string(),
             path: "/Users/x/repos/vantage-point".to_string(),
             enabled: true,
+            atlas: None,
         });
 
         let sub = SelfLane {
@@ -875,11 +876,13 @@ mod tests {
             name: "go-fast-packing".to_string(),
             path: "/Users/x/repos/go-fast-packing".to_string(),
             enabled: true,
+            atlas: None,
         });
         cfg.repos.push(RepoConfig {
             name: "vantage-point".to_string(),
             path: "/Users/x/repos/vantage-point".to_string(),
             enabled: true,
+            atlas: None,
         });
 
         let plugin_cwd = Path::new("/Users/x/.gemini/config/plugins/vantage-point");

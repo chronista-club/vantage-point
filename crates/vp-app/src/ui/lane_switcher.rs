@@ -1094,6 +1094,7 @@ mod tests {
             path: path.into(),
             expanded: true,
             state: Some(state.into()),
+            atlas: None,
         }
     }
 

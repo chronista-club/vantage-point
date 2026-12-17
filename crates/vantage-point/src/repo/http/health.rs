@@ -419,6 +419,7 @@ mod tests {
                     port: None,
                     enabled: true,
                     active_lane: None,
+                    atlas: None,
                 },
             );
             cap.set_presence("/repos/vp", crate::capability::RepoPresenceState::Connected)

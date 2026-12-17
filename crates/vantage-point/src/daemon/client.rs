@@ -254,6 +254,16 @@ impl DaemonControlClient {
         Ok(())
     }
 
+    /// repo の Atlas 昇格のローカル設定（`None` = `.vp.kdl` に戻す、`Some("")` = 解除、それ以外 = 昇格）。
+    pub async fn repos_set_atlas(&self, path: &str, atlas: Option<&str>) -> Result<()> {
+        self.call(
+            "repos/set_atlas",
+            serde_json::json!({ "path": path, "atlas": atlas }),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn repos_reorder(&self, paths: &[String]) -> Result<()> {
         self.call("repos/reorder", serde_json::json!({ "paths": paths }))
             .await?;

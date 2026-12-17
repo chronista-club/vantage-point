@@ -1,8 +1,8 @@
 # 98. Chains — 明示 `.luau` の輪（nostos の螺旋）を繋ぐ永続 FSM と R-Peek / Bottom Edge
 
 > **Status**: Draft
-> **Task**: `mem_1Ci21uKpKz4joboe6mDJky`（初版）、`mem_1Ci2rXQyxyEYBV4rpEZqZx`（nostos 化・launchd detached・脱 Ruby）、`mem_1Ci64b55AYkoVgqnfJrdde`（`.vp.kdl` 標準 9 本と Reborn 承認ゲート）、`mem_1Ci65ZtwKKtDytdGo1Vpnv`（nostos GUI 造形・航跡 `trace`・7日/4件履歴 GC・3段レイアウト）
-> **対象**: `crates/vp-chains/`、`crates/vantage-point/src/commands/chain.rs`、`crates/vantage-point/src/mcp/chain.rs`、`crates/vp-app/src/ui/rrail_chains.rs`、`crates/vp-app/src/ui/status_strip.rs`、`.vp.kdl`、`scripts/chains/*.luau`、`scripts/chains/steps.rb`、`.mise/tasks/app/swap`、`.mise/tasks/app/swap-detached`
+> **Task**: `mem_1Ci21uKpKz4joboe6mDJky`（初版）、`mem_1Ci2rXQyxyEYBV4rpEZqZx`（nostos 化・launchd detached・脱 Ruby）、`mem_1Ci64b55AYkoVgqnfJrdde`（`.vp.kdl` 標準 9 本と Reborn 承認ゲート）、`mem_1Ci65ZtwKKtDytdGo1Vpnv`（nostos GUI 造形・航跡 `trace`・7日/4件履歴 GC・3段レイアウト）、`mem_1Ci64g68YzXXgQcoim6z7D`（`vp chain init` プリセット）
+> **対象**: `crates/vp-chains/`（`src/init.rs`、`templates/tidy-steps.rb`）、`crates/vantage-point/src/commands/chain.rs`、`crates/vantage-point/src/mcp/chain.rs`、`crates/vp-app/src/ui/rrail_chains.rs`、`crates/vp-app/src/ui/status_strip.rs`、`.vp.kdl`、`scripts/chains/*.luau`、`scripts/chains/steps.rb`、`.mise/tasks/app/swap`、`.mise/tasks/app/swap-detached`
 
 ## Abstract
 
@@ -227,7 +227,7 @@ run (run-id)"0001797306312671-1a2b3c4d" chain=review slot=review version=1 link-
 
 ## `vp chain` / MCP / `--notify`
 
-CLI と MCP の action は同じ語彙: `list` / `check` / `run` / `status` / `logs` / `resume` / `cancel` / `clear` / `begin` / `step` / `reborn` / `finish` / `fail`。
+CLI と MCP の action は同じ語彙: `list` / `init` / `check` / `run` / `status` / `logs` / `resume` / `cancel` / `clear` / `begin` / `step` / `reborn` / `finish` / `fail`。
 `check` は sandbox で検証するだけで走らせない。`run` は enqueue してすぐ戻る。`__worker`（hidden、旧名 `worker` も受ける）は worker の本体。
 `--notify`（または `notify_to`）は止まった時の wire を `agent@<repo>[/<lane>]` へ送る。`VP_REPO` / `VP_LANE` から宛先を組むとき、`lead` / `root` / `main` / `conductor` は repo 宛（lane セグメントなし）にする。
 body は `category: command`、`kind: event`、`source: vp-chain`。command なので受け手が ack するまで再掲される。
@@ -277,6 +277,49 @@ VP 本体の `.vp.kdl` は次の 10 本を順に登録する（`crates/vp-chains
 | `session:title` | `scripts/chains/session-title.luau` | `session:title` | ローカル SLM（歩荷くん）による 3 段母語セッション命名（`Collect Context` → `Local SLM (JA)` → `Apply Title`、[design 99](99-vp-bokka.md)） |
 
 `tidy` と `dev:gc` の 1 段目（`max_rounds = 1, reborn_exit = 75`）は、`VP_CHAIN_ROUND == "1"` で回収対象が 0 件ならそのまま 0 で抜けて 2 段目も skip し、1 件以上なら exit `75` で `Reborn`（`↻ Resume 待ち`）に入って slot を手放す。Resume 後の `VP_CHAIN_ROUND >= 2` で `<VP_CHAIN_STATE_DIR>/approved/` にその `run_id` の承認印を置いて 0 で抜け、2 段目が印を消費して本実行する（未承認のまま 2 段目が誤実行されないようにする）。
+
+## `vp chain init` — 定番 Chains を他の repo へ横展開する
+
+VP 本体の標準 Chains（上の 9 本のうち汎用の 5 本: `check` / `test` / `ship:gate` / `sync` / `tidy`）の雛形を、
+`creo-ui` / `dark-night` / `fleetstage` / `ladyland` など別の repo へ 1 コマンドで置く。実装は `vp_chains::init`
+（計算 = 構成の検出・計画・Luau の描画・`.vp.kdl` への追記文、動作 = repo の読み取りと書き出し）。CLI と MCP `chain` の `init` action が同じ `perform` を呼ぶ。
+
+```bash
+vp chain init [--preset auto|rust|node|minimal] [--dir scripts/chains|.vp/chains] [--dry-run] [--force] [--json]
+```
+
+**構成の検出**（`gather_facts` → `resolve_preset`。`--preset` の明示は検出に勝つ）:
+
+| 事実 | 見るもの |
+|---|---|
+| Rust | `Cargo.toml` |
+| Node / Bun | `package.json`（`scripts` のキー）、`bun.lock` / `bun.lockb` があれば `bun`、無ければ `npm` |
+| mise | `mise.toml` / `.mise.toml` の `[tasks.*]` 見出し行と `.mise/tasks/**`（階層は `:` 連結）。`mise.toml` の全文解析はしない |
+
+`auto` は Rust（`Cargo.toml`）→ Node（`package.json`）→ minimal の順。同じ入力は同じ計画になる（決定論）。
+
+**生成する Chains**（作れないものは作らない）:
+
+| id | 中身 | slot |
+|---|---|---|
+| `check` | mise に `check` task があれば `mise run check`。無ければ Rust は `cargo fmt --check` → `clippy -D warnings`、Node は存在する `typecheck` / `lint` script | Rust `cargo-build` / Node `node-build` / 他 `build` |
+| `test` | mise に `test` task があれば `mise run test`。無ければ Rust は `cargo test --workspace`、Node は `test` script があれば | 同上 |
+| `ship:gate` | `check` の phase → `test` の phase → `vp flow classify`（check / test のどちらかがあれば） | 同上 |
+| `sync` | `git fetch origin --prune` → `git worktree list`（読むだけ） | `git-sync` |
+| `tidy` | `vp tidy` の dry-run で回収対象があれば `reborn_exit = 75`（`max_rounds = 1`）で `Reborn` 一時停止 → Resume 承認後に `--apply` | `repo-tidy` |
+
+`tidy` の補助は `<dir>/tidy-steps.rb`（VP 本体の `steps.rb` の tidy 部分を縮めたもの。要約の整形は省き `vp tidy --json` をそのまま log に出す。`templates/tidy-steps.rb` を埋め込む）。
+scan が 75 で止まり、Resume 後の 2 周目が承認印（`<VP_CHAIN_STATE_DIR>/approved/tidy-<run_id>`）を置き、apply が印を消費して初めて `--apply` を実行する。run の中で印が無ければ apply は何もしない（run id が無い手動実行は直接 apply する。VP 本体の `steps.rb` と同じ）。
+
+**書き出しの安全**:
+
+- 出力先は repo 相対の directory のみ（空・絶対・`..`・`.luau` / `.rb` で終わる名前（大文字小文字を問わない）・英数字と `. / _ -` 以外・空や `.` の部分・`-` で始まる部分（ruby の option になる）・`.vp/chains` と `.vp/tasks` 以外の `.vp/` を拒否）。既存の祖先が symlink（壊れた symlink を含む）で repo の外へ出ているか通常のファイルであれば、`--dry-run` でも書く前に拒否する
+- 書き出す前に、全 `.luau` を `compile_chain_spec` と `Topology::from_phases` に通す。通らなければ 1 byte も書かずにエラー（生成側のバグを実行時ではなく生成時に落とす）
+- 既存のファイルは、中身が同じなら `unchanged`、違えば `--force` が無い限り `skipped_exists`（利用者のカスタマイズを守る）。`--force` で `updated`
+- `--dry-run` は何も書かず、作る・更新するファイル・`.vp.kdl` の追記・Chain ID を同じ形で報告する
+- `<dir>` が `.vp/chains` / `.vp/tasks` のときは discover が自動で拾うので `.vp.kdl` を触らない。それ以外は `.vp.kdl` の**末尾に未登録の `chain "<path>"` だけ**を追記する。既存の `name` / `icon` / `creo { atlas }` / コメント / 既存の `chain` は 1 byte も変えない（`parse_manifest` で登録済みを判定し、保存は一時ファイル → rename）。`.vp.kdl` 自体が通常ファイルではない（symlink 等）・上限（`MAX_MANIFEST_BYTES`）を超える・壊れている（KDL として読めない・不正な `chain` node がある）場合は何も書かずにエラー。登録済みの照合と `manifest.added` の算出は `./` や重複スラッシュを正規化した同一計算で行う。一時ファイルは `.luau` / `.rb` を書く前に `create_new` で確保し、置かれた symlink 越しに repo の外へ書かない。run の状態ファイルと違い、ここだけは club-kdl で再構築せず文字列の追記にしている（再構築するとコメントと並びを失うため。追記する path は検査済みの文字だけ）
+
+終了の報告（`--json`）: `dry_run` / `preset` / `dir` / `chains`（id の列）/ `files[]`（`path` / `kind: chain|helper` / `action: created|updated|skipped_exists|unchanged`）/ `manifest`（`path` / `action` / `added[]`、`.vp/chains` / `.vp/tasks` のときは `null`）。
 
 ## やってはいけない / 踏んだ地雷
 

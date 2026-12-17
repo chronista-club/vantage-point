@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RepoPaneState {
     pub path: String,
     pub name: String,
@@ -8,6 +8,10 @@ pub struct RepoPaneState {
     pub expanded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// Lanes `ATLASES` 昇格のローカル設定（daemon の `repos.kdl` `atlas` 属性の写し）。
+    /// `None` = `.vp.kdl` の `creo { atlas }` に従う、`Some("")` = 解除、それ以外 = 昇格。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atlas: Option<String>,
 }
 
 impl RepoPaneState {
@@ -17,6 +21,7 @@ impl RepoPaneState {
             name: name.into(),
             expanded: false,
             state: None,
+            atlas: None,
         }
     }
 }

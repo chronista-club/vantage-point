@@ -1,11 +1,12 @@
-# 97. Lanes サイドバーの層 — 4×2 / PROCESSINGS（Selected 展開）/ PAUSED
+# 97. Lanes サイドバーの層 — 4×2 / ATLASES / PROCs（Selected 展開）/ PAUSED
 
-Status: implemented, native app verification pending (2026-12-14、3 層へ統合)
-Memory: mem_1ChyEc79Mgr8ZBe2Z7u1r4（4 層）/ mem_1ChzuSELhyC8tykWPCs4KR（3 層統合）
-Branch slug: gpui-lanes-current-and-processings → lanes-processings-selected
+Status: implemented, native app verification pending (2026-12-17、`ATLASES` 昇格層を追加した新 4 層)
+Memory: mem_1ChyEc79Mgr8ZBe2Z7u1r4（旧 4 層）/ mem_1ChzuSELhyC8tykWPCs4KR（3 層統合）/ mem_1Ci6nNNwjUsd4Dhep2y7Xu（`ATLASES` 昇格層）
+Branch slug: gpui-lanes-current-and-processings → lanes-processings-selected → lanes-atlas-grouping
 
-> ファイル名は旧称（4 層）のまま。2026-12-14 に `CURRENT` 層を廃止して 3 層へ統合した（下の「3 層統合」と Status log）。
-> 以降の節で `CURRENT` と書いているものは、PROCESSINGS の中で定位置に開く **Selected カード**のことと読む。
+> 2026-12-14 に旧 `CURRENT` 層を廃止して 3 層へ統合したのち、2026-12-17 に兄弟 Repo を Creo Atlas 単位で束ねる
+> **`ATLASES` 昇格層** を `4×2` 直下・`PROCs` の上段に追加して現在の 4 層（`#1..#8` → `ATLASES` → `PROCs` → `PAUSED`）になった。
+> 以降の旧節で `CURRENT` と書いているものは、`ATLASES` / `PROCs` の中で定位置に開く **Selected カード**のことと読む。
 
 GPUI 版 vp-app（[design 95](95-vp-app-gpui.md)）の Lanes サイドバー。以前は稼働 Repo の一覧の途中で
 選択中の Repo だけを 3 段ツリーへその場で開き、その位置まで自動スクロールしていた。一覧の途中が
@@ -14,18 +15,36 @@ GPUI 版 vp-app（[design 95](95-vp-app-gpui.md)）の Lanes サイドバー。�
 その 4 層では選択中の Repo が `CURRENT` と `PROCESSINGS` に二重に出て、`PROCESSINGS` を開くと `CURRENT`（45% 上限）と
 縦の領域を奪い合った。2026-12-14 に `CURRENT` 層と `PROCESSINGS` の開閉をやめ、3 層へ統合した（mako 裁定 Q1〜Q4）。
 
-## 層（3 層統合、2026-12-14）
+## 層（新 4 層: `4×2` / `ATLASES` / `PROCs` / `PAUSED`、2026-12-17）
 
 | 層 | 場所 | 中身 |
 |---|---|---|
 | ① 4×2 Current Lanes Status | 最上部 | `#1〜#8` のピン枠（`midi-pins.json` / `⌘1〜8` / MIDI ジャンプ / 空き枠 `+` で割当 / `✕` で解除）。各マスに状態語 `you` / `working` / `ready` / `idle` / `off` |
-| ② PROCESSINGS | 中央の主リスト（常時展開。`flex_1().min_h_0()` で `4×2` と PAUSED の間をすべて使い、専用スクロール） | 全稼働 Repo。選択中の Repo は定位置のまま **Selected カード**（3 段ツリー）として開き、非選択の Repo は root 行 1 本 |
-| ③ PAUSED | 下端の引き出し（既定は閉、`flex_shrink_0`、0 件なら出さない） | 停止中の Repo |
+| ② ATLASES | 中央の単一共通スクロール上段（昇格済み Repo が 0 件のときは見出し自体を出さない） | Creo Atlas に紐付けた（昇格させた）Repo 群を Atlas グループ枠ごとに**位置固定**で束ねる。同じ枠内で稼働中 `●` Repo（Selected 時は 3 段ツリー、非選択は root 1 行）と停止中 `○` Repo（1 行 + `▶`）が隣接して並び、グループ見出し右端の `Actions` からインラインドロワーを開閉する |
+| ③ PROCs | 中央の単一共通スクロール下段（常時展開。`ATLASES` と同じ 1 本の `flex_1().min_h_0()` 縦スクロール領域を共有） | 未昇格の全稼働 Repo（熱対流 + FLIP 席替え）。選択中の Repo は定位置のまま **Selected カード**（3 段ツリー）として開き、非選択の Repo は root 行 1 本 |
+| ④ PAUSED | 下端の引き出し（既定は閉、`flex_shrink_0`、未昇格の停止中 Repo が 0 件なら出さない） | 未昇格の停止中 Repo |
 
-PROCESSINGS の常設ヘッダは `4×2` 直下の高さ 28px の 1 行バー: `PROCESSINGS {count}` と、右に `● {n} you` /
+### `ATLASES` 昇格層（`crates/vp-app/src/ui/lanes_atlases.rs`）
+
+同じプロダクト（Creo Atlas）に属する兄弟 Repo（例: 本体・ポータル・プラグイン）が稼働中 `PROCs` と最下部 `PAUSED` に分断されるのを防ぐ昇格層（Memory: `mem_1Ci6nNNwjUsd4Dhep2y7Xu`）。
+
+1. **単一共通スクロールと位置固定**:
+   - `ATLASES` と `PROCs` は別々のスクロール箱に分けず、中央の **1 本の共通縦スクロール（`lanes-processings-scroll`）** の中に上下に流す（Atlas が増えても `PROCs` が潰れない）。
+   - `ATLASES` 内のグループ順（所属 Repo のうち `ordered_repos` 登録順で最初に来るものの順）とグループ内の Repo 順（登録順）は**位置固定**で、熱対流や FLIP 席替えを行わない。各 Atlas グループは `ChevronDown` / `ChevronRight` で開閉でき、折りたたんだグループでも Selected カードの Repo だけは見失わないよう残す（`visible_atlas_members`）。
+   - 停止した兄弟 Repo も `PAUSED` へ落ちず、同じ Atlas グループ枠内に `○` 1 行（行クリックで起動＆フォーカス、右端 `▶` でバックグラウンド起動）として留まる。
+   - 共通スクロール内で `ATLASES` の有無・開閉・インラインドロワー開閉により下段 `PROCs` の開始 Y 座標が変化したコマ（`atlas_layout_signature` / `compute_shared_scroll_layout`）では、その 1 コマだけ `PROCs` の FLIP グライドを抑止して旧座標からの跳びを防ぐ。視界外 reveal（`resolve_reveal_scroll_item_idx`）は `PROCs` と `ATLASES` の両方を解決する。
+2. **昇格の 2 階層正本と GUI / CLI 操作**:
+   - 実効 Atlas 指定（`effective_atlas_spec`）は **VP ローカル設定（`repos.kdl` の `atlas` 属性、SurrealDB `repos.atlas` ミラー、`AtlasOverride` の 3 状態: 属性なし = `.vp.kdl` 継承 / `atlas=""` = 明示的解除 / `atlas="<id|名前|slug>"` = 昇格）→ `<repo>/.vp.kdl` の `creo { atlas "..." }`** の優先順で解決する。ID・表示名・path slug の違いは `resolve_atlas_by_spec`（`atlas_identity`）で同一 Atlas グループへ束ねる。
+   - GUI: Selected カード 1 段目右端、稼働フラット root 行右端、および停止中 Repo 行右端の `⋯`（`CreoIconName::DotsHorizontal`）コンテクストメニュー（`atlas_menu_entries` → `repo:set_atlas` → daemon `repos/set_atlas`）から、コミット不要でワンクリック昇格・別 Atlas への移動・`ATLASES から外す`・`.vp.kdl の Atlas に戻す` ができる（メニュー内にもゴミ箱アイコンは出さない）。
+   - CLI: `vp repos atlas <path> [<atlas> | --off | --inherit]` で確認・変更できる。
+3. **Atlas 見出し直結のインライン `Actions` ドロワー**:
+   - 各 Atlas グループ見出し右端に `CreoIconName::Tray`（`lrail::section_icon(NavSection::Actions)` と同一正本）の `Actions`（未完了件数があるときは `Actions · N`）ボタンを **1 つだけ** 置く。
+   - クリックすると見出し直下にインライン `Actions` ドロワー（同時に 1 つ）が開閉し、`Lanes` 画面のまま兄弟 Repo を見ながらその Atlas への Quick Capture、未完了 Action の完了トグル、アクティブ lane の Chat Composer への `取り込む`（`CreoIconName::Chat`、`append_action_to_draft` 共通化）、および `Actions ペインで開く` ジャンプ（`open_for_atlas`）を行える。
+   - `ATLASES` 内の Selected Repo カード 2 段目ヘッダーからは重複する `Actions` ボタンを省き、`+` と `⏸` の 2 ボタンのみに削ぎ落とす（`focus_repo_header_actions_for(true)`。未昇格 `PROCs` の Selected カードは `Actions` / `+` / `⏸` の 3 ボタンを維持）。
+
+PROCs の常設ヘッダは高さ 26px の 1 行バー: `PROCs {count}` と、右に `● {n} you` /
 `{n} working` の集計（0 のときは出さない）。開閉のシェブロンもトグルも無い。集計は畳んだ sub-lane も含めた全 lane で数える。
-PAUSED の開閉は PROCESSINGS に影響しない（排他のアコーディオンは廃止）。稼働 Repo が 0 件のときは PROCESSINGS の
-主領域に空表示（`+ Repo` / PAUSED からの再開の案内）を出し、PAUSED は下端に留まる。
+PAUSED の開閉は中央スクロールに影響しない（排他のアコーディオンは廃止）。昇格 Repo も稼働 Repo も 0 件のときは主領域に空表示（`+ Repo` / PAUSED からの再開の案内）を出し、PAUSED は下端に留まる。
 
 ## 3 層統合 — Selected のインプレース展開（Q1〜Q4）
 
@@ -272,10 +291,10 @@ Selected カードのアイコン一辺は Live Editor の `sidebar.repo_icon.si
 アイコンあり `20 + icon_px`、アイコンなし `34px`、最小サイドバー幅 200px でも本文幅 `120px` 以上を確保）を
 **縦マスター基準線** として全体を揃える。
 
-- **Repo ヘッダー**: 右カラム 1 段目はフル幅の Repo 表示名、2 段目は左に `stalled` ピルまたは子ドットカプセル、右に
-  `Actions`（L-Rail の `NavSection::Actions` と同一正本の Phosphor `Tray`、Repo の `.vp.kdl` `creo { atlas }` を
+- **Repo ヘッダー**: 右カラム 1 段目はフル幅の Repo 表示名 + 右端 `⋯`（Phosphor `DotsHorizontal`、Creo Atlas への昇格・移動・解除メニュー）、2 段目は左に `stalled` ピルまたは子ドットカプセル、右に
+  未昇格 `PROCs` では `Actions`（L-Rail の `NavSection::Actions` と同一正本の Phosphor `Tray`、Repo の Atlas を
   ID・名前・slug 大小文字非依存で自動スコープした `Actions` ペインとワンクリック往復し、未完了 Action を Chat Composer へ取り込める）/
-  `+` / `⏸` の 3 ボタン（Repo の `↻` と `🗑`、および PAUSED 行の `🗑` は廃止）。
+  `+` / `⏸` の 3 ボタン、`ATLASES` 昇格中はグループ見出しの `Actions` と重複させず `+` / `⏸` の 2 ボタンスリム構成（Repo の `↻` と `🗑`、および停止行の `🗑` は廃止）。
 - **Lead カード**: ツリー開閉シェブロンをタイトル右隣へ移し、`l1_gutter_w = keyline_x - 18.0`（枠線 1 + 左 pad 3 + dot 8 + gap 6 = 18）で
   セッションタイトル・status 行・地メタ行・地トークン・セッションチップの全文字頭を `keyline_x` に揃える。
   第 1 段の幹（ヘッダー stub と `+ Sub` インラインフォーム横の継続幹）は Lead が居るとき Lead の `BranchFlags` を共有し、途切れも色変わりも起こさない。
@@ -513,7 +532,7 @@ PAUSED・`⌘K`・MIDI の順もこれに揃う。
 
 ## 検証
 
-calculation は `lanes_layers.rs` / `lanes_tree.rs` / `lanes_panel.rs` / `actions_panel.rs` / `session_state.rs` / `lane_switcher.rs` の単体テスト。
+calculation は `lanes_atlases.rs` / `lanes_layers.rs` / `lanes_tree.rs` / `lanes_panel.rs` / `actions_panel.rs` / `session_state.rs` / `lane_switcher.rs` の単体テスト。
 WKWebView ではなく GPUI の描画なので、実機での見た目（ネオン・席替え・ホバー凍結）は別途確認する。
 
 ## Status log
@@ -527,3 +546,7 @@ WKWebView ではなく GPUI の描画なので、実機での見た目（ネオ�
   第 1 段ツリー幹の Lead 色・スイープ統一（mem_1Ci6gTED4r5JnMDivWCFAA）。Repo ヘッダーの `↻` / `🗑` と PAUSED の `🗑` を撤去し、
   Sub-lane の削除動線を `⋯` コンテクストメニュー内へ格納。Repo ヘッダーの `Actions`（Phosphor `Tray`、L-Rail と同一正本）から
   Repo Atlas 自動スコープで `Actions` ペインへ遷移し、`Lanes` へのワンクリック復帰と未完了 Action の Chat Composer 取り込みを追加
+- 2026-12-17: `ATLASES` 昇格層の追加（新 4 層 `#1..#8` → `ATLASES` → `PROCs` → `PAUSED`、mem_1Ci6nNNwjUsd4Dhep2y7Xu）。
+  `repos.kdl` `atlas` 属性（`vp repos atlas` / GUI `⋯` メニュー `repo:set_atlas`）と `.vp.kdl` `creo { atlas }` の 2 階層正本で
+  兄弟 Repo を稼働・停止の別なく位置固定の Atlas グループ枠へ束ね、`ATLASES` と `PROCs` を単一共通縦スクロールに統合。
+  Atlas グループ見出し右端の `Actions` からインラインドロワーを開閉し、`ATLASES` 内 Selected カードの重複 `Actions` ボタンを省略

@@ -160,6 +160,7 @@ mod tests {
                     name: name.into(),
                     path: Config::normalize_path(path),
                     enabled: true,
+                    atlas: None,
                 })
                 .collect(),
             ..Config::default()

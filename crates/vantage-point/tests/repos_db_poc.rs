@@ -19,11 +19,13 @@ fn sample() -> Vec<RepoEntry> {
             name: "vantage-point".into(),
             path: "/repos/vantage-point".into(),
             enabled: None,
+            atlas: None,
         },
         RepoEntry {
             name: "creo-memories".into(),
             path: "/repos/creo-memories".into(),
             enabled: Some(false),
+            atlas: None,
         },
     ]
 }
@@ -114,16 +116,19 @@ async fn b1a_replace_all_removes_stale_and_reorders() {
             name: "a".into(),
             path: "/r/a".into(),
             enabled: None,
+            atlas: None,
         },
         RepoEntry {
             name: "b".into(),
             path: "/r/b".into(),
             enabled: None,
+            atlas: None,
         },
         RepoEntry {
             name: "c".into(),
             path: "/r/c".into(),
             enabled: None,
+            atlas: None,
         },
     ];
     db.import_repos(&three).await.unwrap();
@@ -134,11 +139,13 @@ async fn b1a_replace_all_removes_stale_and_reorders() {
             name: "b".into(),
             path: "/r/b".into(),
             enabled: None,
+            atlas: None,
         },
         RepoEntry {
             name: "a".into(),
             path: "/r/a".into(),
             enabled: None,
+            atlas: None,
         },
     ];
     db.replace_all_repos(&two).await.unwrap();
@@ -181,11 +188,13 @@ async fn b1c_replace_all_dup_path_last_wins() {
             name: "first".into(),
             path: "/r/same".into(),
             enabled: None,
+            atlas: None,
         },
         RepoEntry {
             name: "second".into(),
             path: "/r/same".into(),
             enabled: None,
+            atlas: None,
         },
     ];
     db.replace_all_repos(&dups).await.unwrap();

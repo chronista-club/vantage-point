@@ -23,6 +23,7 @@ fn repo_cfg(name: &str, path: &Path) -> crate::config::RepoConfig {
         name: name.to_string(),
         path: path.to_string_lossy().into_owned(),
         enabled: true,
+        atlas: None,
     }
 }
 

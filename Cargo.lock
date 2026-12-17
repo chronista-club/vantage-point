@@ -11569,6 +11569,7 @@ version = "0.110.0"
 dependencies = [
  "club-kdl",
  "club-nostos",
+ "dunce",
  "libc",
  "mlua",
  "serde",

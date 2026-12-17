@@ -1,6 +1,12 @@
-# Repo から Actions を開いて追加・Chat に取り込む
+# Repo を ATLASES に束ねて Actions を開く・Chat に取り込む
 
-repo 直下の `.vp.kdl` に連携先の **Atlas ID** または **Atlas 名 / slug**（大小文字は区別しません）を指定します。
+repo と Creo Atlas を紐付ける方法は 2 つあります（大小文字は区別せず、**Atlas ID**・**表示名**・**path slug** のいずれも指定できます）。
+
+1. **VP ローカル設定（コミット不要・優先）**:
+   - GUI: `Lanes` の各 Repo 行（Selected カード右上、`PROCs` root 行右端、`PAUSED` 行右端）の **`⋯`** メニューから Atlas を選ぶと、即座に **`ATLASES`** 層へ昇格します。`ATLASES から外す` でいつでも元に戻せます。
+   - CLI: `vp repos atlas <path> <atlas>`（昇格）、`vp repos atlas <path> --off`（`.vp.kdl` に設定があっても解除）、`vp repos atlas <path> --inherit`（`.vp.kdl` の設定に戻す）。
+2. **Git 共有設定（`.vp.kdl`）**:
+   repo 直下の `.vp.kdl` に書くと、clone した全員で同じ Atlas グループが使われます（認証情報は書きません）。
 
 ```kdl
 creo {
@@ -8,20 +14,27 @@ creo {
 }
 ```
 
-`.vp.kdl` は Git で共有する設定です。認証情報は書きません。
+## ATLASES グループ見出しのインライン Actions ドロワー
 
-## Repo の Actions を開いて追加する
+Atlas が紐付いた兄弟 Repo は、稼働中（`●`）・停止中（`○`）の別なく `4×2` ピン枠直下の **`ATLASES`** セクション内の同じグループ枠に定位置で並びます。
 
 1. 設定の「サービス連携」で Creo Memories に連携します。
-2. `Lanes`（PROCESSINGS）で対象 repo を選び、Selected カード右上の **Actions**（未完了件数があるときは `Actions · N`）を押します。
-3. 左サイドバーが `Actions` ペインへ切り替わり、フィルターと Quick Capture の保存先 Atlas がその repo の Atlas に自動で絞られます。
-4. Quick Capture に本文を入力し、「保存」または ⌘Enter で追加します（`IDEAs` に入ります）。
+2. `ATLASES` のグループ見出し右端にある **Actions**（未完了件数があるときは `Actions · N`）を押すと、左サイドバーを切り替えずに見出し直下へインラインドロワーが開きます。
+3. `Lanes` 画面で兄弟 Repo を見ながら、以下をそのまま操作できます:
+   - **Quick Capture**: 入力欄にメモ / Todo を書いて Enter または **追加** で保存（`IDEAs` に入ります）。
+   - **完了トグル**: 未完了 Action 左のチェックボックスで完了にします。
+   - **取り込む**: 未完了 Action 右の **取り込む** で現在アクティブな lane の Chat Composer に下書き追記します。
+   - **Actions ペインで開く**: ドロワー右下のボタンからその Atlas に絞られた全画面 `Actions` ペインへ移動します。
 
-`.vp.kdl` の `creo { atlas "…" }` が未設定・不正・未解決の場合はフィルター欄の下に理由が表示され、別の Atlas へ暗黙に切り替わることはありません。保存先 Atlas が読み取り専用のときは一覧フィルターのみその Atlas に合わせます。
+## 未昇格 Repo（PROCs）から Actions ペインを開く
 
-## Action を Chat Composer に取り込んで Lanes に戻る
+ローカルで `ATLASES` から外した Repo や未昇格 Repo では、`PROCs` の Selected カード右上の **Actions** を押すと左サイドバーが `Actions` ペインへ切り替わり、フィルターと保存先 Atlas が自動スコープされます。
 
-- 未完了（Open）の Action 行にある **取り込む** を押すと、現在アクティブな lane の Chat Composer に `Todo (<id>): <本文>` が追記され、左サイドバーがそのまま `Lanes` ペインへ戻ります。
+Atlas が未設定・不正・未解決の場合はフィルター欄の下に理由が表示され、別の Atlas へ暗黙に切り替わることはありません。保存先 Atlas が読み取り専用のときは一覧フィルターのみその Atlas に合わせます。
+
+## Action を Chat Composer に取り込む
+
+- 未完了（Open）の Action 行にある **取り込む**（`ATLASES` インラインドロワー・`Actions` ペイン共通）を押すと、現在アクティブな lane の Chat Composer に `Todo (<id>): <本文>` が追記され、`Lanes` を表示したまま Composer にフォーカスします。
 - Composer に書きかけの下書きがある場合は消さずに末尾へ空行（`\n\n`）で繋ぎます。自動送信はしないため、一言添えてから送信できます。
 - アクティブな lane で Console（TUI）タブだけが表示されていた場合でも、同じ lane に Chat（GUI）セッションがあれば自動でそちらを表示・フォーカスして取り込みます。
-- 何も取り込まずに戻るときは、`Actions` ペイン上部の **Lanes** ボタンでワンクリックで元のフォーカス位置へ戻れます。
+- `Actions` ペインから何も取り込まずに戻るときは、上部の **Lanes** ボタンでワンクリックで元のフォーカス位置へ戻れます。
