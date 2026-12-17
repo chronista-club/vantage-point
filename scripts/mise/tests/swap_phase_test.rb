@@ -47,6 +47,11 @@ class SwapPhaseTest < Minitest::Test
     luau = File.read(File.join(ENV.fetch('MISE_PROJECT_ROOT'), 'scripts/chains/app-swap.luau'))
     ids = luau.scan(/phase\("([a-z]+)",/).flatten
     assert_equal SWAP_PHASES, ids, 'app-swap.luau の phase と --phase の id は同じ並び'
+
+    full_luau = File.read(File.join(ENV.fetch('MISE_PROJECT_ROOT'), 'scripts/chains/app-swap-full.luau'))
+    full_ids = full_luau.scan(/phase\("([a-z]+)",/).flatten
+    assert_equal SWAP_PHASES, full_ids, 'app-swap-full.luau の phase と --phase の id は同じ並び'
+    assert_includes full_luau, 'VP_SWAP_RESTART_DAEMON = "1"'
   end
 
   def test_no_phase_runs_all_four_in_order_and_a_phase_runs_alone
