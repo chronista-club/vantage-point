@@ -685,7 +685,7 @@ impl VpShell {
         self.inspector_view.update(cx, |view, cx| {
             view.note_vp_editor_mode_explicit(EditorMode::On);
             view.sync_shell_active_lane(active_lane.as_deref(), cx);
-            view.sync_lazy_hub(true, super::rrail::RrailTab::Inspector, EditorMode::On, cx);
+            let _ = view.sync_lazy_hub(true, super::rrail::RrailTab::Inspector, EditorMode::On, cx);
         });
         self.sync_inspector_external_targets(true, cx);
         self.editor_host.update(cx, |host, cx| {

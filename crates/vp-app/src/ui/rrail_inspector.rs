@@ -13,7 +13,7 @@
 //!   注入する。選ぶとブラウザで開き、次に `/link` へ繋がった surface の Review 先をその lane に結ぶ。
 //! - **Review 先の既定 lane**: `VpShell` の active lane を wire address にして pane に渡す。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -129,16 +129,25 @@ pub(crate) fn is_openable_local_url(url: &str) -> bool {
     crate::local_urls::validate_url(url.trim()).is_ok()
 }
 
-/// sidebar で読み込み済みの Local URLs キャッシュを `(repo_path, address)` 単位の [`LaneLocalUrl`] に変換する（calculation）。
+/// sidebar で現在開いている Links ドロワー（`open_links_lane`）の Local URLs キャッシュだけを
+/// `(repo_path, address)` 単位の [`LaneLocalUrl`] に変換する（calculation）。
+/// 既に閉じた過去ドロワーの `local_urls_by_lane` 履歴は再 probe されないため取り込まない。
 #[must_use]
 pub(crate) fn extract_sidebar_local_urls(
     live_lanes: &[LiveLaneTarget],
+    open_links_lane: Option<&(String, String)>,
     sidebar_entries: &HashMap<(String, String), Vec<super::lanes_panel::LocalUrlEntryView>>,
     sidebar_probes: &HashMap<(String, String, String), super::lanes_panel::LocalUrlProbeView>,
 ) -> HashMap<(String, String), Vec<LaneLocalUrl>> {
     let mut out = HashMap::new();
+    let Some(open_key) = open_links_lane else {
+        return out;
+    };
     for lane in live_lanes {
         let key = (lane.repo_path.clone(), lane.address.clone());
+        if &key != open_key {
+            continue;
+        }
         if let Some(entries) = sidebar_entries.get(&key) {
             let mapped = entries
                 .iter()
@@ -240,17 +249,45 @@ pub(crate) fn load_disk_entries_for_targets(
     pairs
 }
 
-/// 非同期 probe バッチの結果を `disk_probed_urls` キャッシュへ反映する。
+/// probe 対象にする稼働中 lane を選ぶ（calculation）。
+/// - `force = true`（Inspector タブを開いた瞬間など）は `sidebar_urls` の有無に関わらず全 `live_lanes` を再 probe する。
+/// - `force = false` はまだ probe しておらず `sidebar_urls` にも無い新規稼働 lane だけを probe する。
+#[must_use]
+pub(crate) fn select_disk_probe_targets(
+    live_lanes: &[LiveLaneTarget],
+    sidebar_urls: &HashMap<(String, String), Vec<LaneLocalUrl>>,
+    probed_lanes: &HashSet<(String, String)>,
+    force: bool,
+) -> Vec<LiveLaneTarget> {
+    if force {
+        return live_lanes.to_vec();
+    }
+    live_lanes
+        .iter()
+        .filter(|l| {
+            let key = (l.repo_path.clone(), l.address.clone());
+            !probed_lanes.contains(&key) && !sidebar_urls.contains_key(&key)
+        })
+        .cloned()
+        .collect()
+}
+
+/// 非同期 probe バッチの結果を `disk_probed_urls`（および `supersede_sidebar = true` 時は古い `sidebar_urls`）へ反映する。
 pub(crate) fn apply_disk_probed_batch(
     disk_probed_urls: &mut HashMap<(String, String), Vec<LaneLocalUrl>>,
+    sidebar_urls: &mut HashMap<(String, String), Vec<LaneLocalUrl>>,
     live_lanes: &[LiveLaneTarget],
     probed: HashMap<(String, String), Vec<LaneLocalUrl>>,
+    supersede_sidebar: bool,
 ) {
     for (key, urls) in probed {
         if live_lanes
             .iter()
             .any(|l| l.repo_path == key.0 && l.address == key.1)
         {
+            if supersede_sidebar {
+                sidebar_urls.remove(&key);
+            }
             if urls.is_empty() {
                 disk_probed_urls.remove(&key);
             } else {
@@ -357,7 +394,7 @@ pub struct RrailInspectorView {
     live_lanes: Vec<LiveLaneTarget>,
     sidebar_urls: HashMap<(String, String), Vec<LaneLocalUrl>>,
     disk_probed_urls: HashMap<(String, String), Vec<LaneLocalUrl>>,
-    last_probed_lanes: Vec<LiveLaneTarget>,
+    probed_lanes: HashSet<(String, String)>,
     probe_gen: u64,
     _probe_task: Option<Task<()>>,
     rt_handle: Option<tokio::runtime::Handle>,
@@ -383,7 +420,7 @@ impl RrailInspectorView {
             live_lanes: Vec::new(),
             sidebar_urls: HashMap::new(),
             disk_probed_urls: HashMap::new(),
-            last_probed_lanes: Vec::new(),
+            probed_lanes: HashSet::new(),
             probe_gen: 0,
             _probe_task: None,
             rt_handle,
@@ -394,22 +431,24 @@ impl RrailInspectorView {
     }
 
     /// Lazily spawn the `/link` hybrid hub if Inspector is open or `EditorMode::On`.
+    /// Returns `true` when the hub transitioned from unstarted to started.
     pub(crate) fn sync_lazy_hub(
         &mut self,
         rrail_open: bool,
         active_tab: RrailTab,
         vp_editor_mode: VpEditorMode,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self
             .lifecycle
             .mark_hub_started_if_needed(rrail_open, active_tab, vp_editor_mode)
         {
             let port = crate::daemon::default_daemon_port();
             self.pending_hub = Some(spawn_hybrid_hub(port));
-            self.trigger_disk_local_url_probe(true, cx);
             cx.notify();
+            return true;
         }
+        false
     }
 
     /// Record opening the Inspector tab; returns `true` when `vp-app#0` should auto-enable `EditorMode::On`.
@@ -418,8 +457,7 @@ impl RrailInspectorView {
         vp_editor_mode: VpEditorMode,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.sync_lazy_hub(true, RrailTab::Inspector, vp_editor_mode, cx);
-        self.trigger_disk_local_url_probe(true, cx);
+        let _ = self.sync_lazy_hub(true, RrailTab::Inspector, vp_editor_mode, cx);
         self.lifecycle.on_open_inspector_tab(vp_editor_mode)
     }
 
@@ -443,23 +481,52 @@ impl RrailInspectorView {
 
     /// `VpShell` の稼働中 lane 一覧と sidebar Local URLs キャッシュを同期し、
     /// Inspector 起動済みなら未読込 lane の `lane-local-urls.json` を非同期 probe する（0 Idle CPU）。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn sync_live_lane_targets(
         &mut self,
         mut live_lanes: Vec<LiveLaneTarget>,
+        open_links_lane: Option<&(String, String)>,
         sidebar_entries: &HashMap<(String, String), Vec<super::lanes_panel::LocalUrlEntryView>>,
         sidebar_probes: &HashMap<(String, String, String), super::lanes_panel::LocalUrlProbeView>,
+        refresh_from_sidebar: bool,
         force_probe: bool,
         cx: &mut Context<Self>,
     ) {
         live_lanes.sort();
         live_lanes.dedup();
-        self.sidebar_urls =
-            extract_sidebar_local_urls(&live_lanes, sidebar_entries, sidebar_probes);
+        if refresh_from_sidebar {
+            let extracted = extract_sidebar_local_urls(
+                &live_lanes,
+                open_links_lane,
+                sidebar_entries,
+                sidebar_probes,
+            );
+            for (k, urls) in &extracted {
+                if urls.is_empty() {
+                    self.disk_probed_urls.remove(k);
+                } else {
+                    self.disk_probed_urls.insert(k.clone(), urls.clone());
+                }
+                self.probed_lanes.insert(k.clone());
+            }
+            self.sidebar_urls = extracted;
+        } else {
+            self.sidebar_urls.retain(|k, _| {
+                open_links_lane == Some(k)
+                    && live_lanes
+                        .iter()
+                        .any(|l| l.repo_path == k.0 && l.address == k.1)
+            });
+        }
         self.disk_probed_urls.retain(|(rp, addr), _| {
-            !self.sidebar_urls.contains_key(&(rp.clone(), addr.clone()))
-                && live_lanes
-                    .iter()
-                    .any(|l| l.repo_path == *rp && l.address == *addr)
+            live_lanes
+                .iter()
+                .any(|l| l.repo_path == *rp && l.address == *addr)
+        });
+        self.probed_lanes.retain(|(rp, addr)| {
+            live_lanes
+                .iter()
+                .any(|l| l.repo_path == *rp && l.address == *addr)
         });
         self.live_lanes = live_lanes;
         self.recompute_external_targets(cx);
@@ -496,26 +563,23 @@ impl RrailInspectorView {
         let Some(rt) = self.rt_handle.clone() else {
             return;
         };
-        if !force && self.live_lanes == self.last_probed_lanes {
-            return;
-        }
-        self.last_probed_lanes = self.live_lanes.clone();
-        let targets: Vec<LiveLaneTarget> = self
-            .live_lanes
-            .iter()
-            .filter(|l| {
-                !self
-                    .sidebar_urls
-                    .contains_key(&(l.repo_path.clone(), l.address.clone()))
-            })
-            .cloned()
-            .collect();
+        let targets = select_disk_probe_targets(
+            &self.live_lanes,
+            &self.sidebar_urls,
+            &self.probed_lanes,
+            force,
+        );
         if targets.is_empty() {
             return;
+        }
+        for t in &targets {
+            self.probed_lanes
+                .insert((t.repo_path.clone(), t.address.clone()));
         }
 
         self.probe_gen = self.probe_gen.wrapping_add(1);
         let generation = self.probe_gen;
+        let supersede_sidebar = force;
         let (tx, rx) = async_channel::bounded::<HashMap<(String, String), Vec<LaneLocalUrl>>>(1);
         let rt_inner = rt.clone();
         rt.spawn(async move {
@@ -566,7 +630,13 @@ impl RrailInspectorView {
                     if view.probe_gen != generation {
                         return;
                     }
-                    apply_disk_probed_batch(&mut view.disk_probed_urls, &view.live_lanes, probed);
+                    apply_disk_probed_batch(
+                        &mut view.disk_probed_urls,
+                        &mut view.sidebar_urls,
+                        &view.live_lanes,
+                        probed,
+                        supersede_sidebar,
+                    );
                     view.recompute_external_targets(cx);
                 });
             }
@@ -993,7 +1063,9 @@ mod tests {
             )],
         );
 
-        let sidebar_urls = extract_sidebar_local_urls(&live, &sidebar_entries, &sidebar_probes);
+        let open_a = ("/repos/vp".to_string(), "vp/lane/a".to_string());
+        let sidebar_urls =
+            extract_sidebar_local_urls(&live, Some(&open_a), &sidebar_entries, &sidebar_probes);
         let merged = merge_live_lane_local_urls(&live, &sidebar_urls, &disk_probed);
         let targets = build_external_targets(&merged);
         assert_eq!(targets.len(), 2);
@@ -1086,12 +1158,114 @@ mod tests {
                 slot.push(url(&target_lane.address, &e.id, &e.label, &e.url, true));
             }
         }
-        apply_disk_probed_batch(&mut disk_probed, &live, probed);
+        apply_disk_probed_batch(&mut disk_probed, &mut HashMap::new(), &live, probed, true);
 
         let merged = merge_live_lane_local_urls(&live, &HashMap::new(), &disk_probed);
         assert!(
             build_external_targets(&merged).is_empty(),
             "deleted disk URLs must be evicted from external targets: {disk_probed:?}"
+        );
+    }
+
+    #[test]
+    fn closed_or_stale_sidebar_links_cache_does_not_poison_external_targets_or_block_force_probe() {
+        use crate::ui::lanes_panel::{LocalUrlEntryView, LocalUrlProbeView};
+
+        let lane_a = LiveLaneTarget {
+            repo_path: "/repos/vp".into(),
+            address: "vp/lane/a".into(),
+            lane_name: "a".into(),
+        };
+        let lane_b = LiveLaneTarget {
+            repo_path: "/repos/vp".into(),
+            address: "vp/lane/b".into(),
+            lane_name: "b".into(),
+        };
+        let live = vec![lane_a.clone(), lane_b.clone()];
+
+        // Both lane A (drawer now closed) and lane B (drawer left open) have historical entries in lanes_panel.
+        let mut sidebar_entries = HashMap::new();
+        sidebar_entries.insert(
+            ("/repos/vp".into(), "vp/lane/a".into()),
+            vec![LocalUrlEntryView {
+                id: "closed-stale".into(),
+                label: "Old Vite".into(),
+                url: "http://127.0.0.1:5173".into(),
+            }],
+        );
+        sidebar_entries.insert(
+            ("/repos/vp".into(), "vp/lane/b".into()),
+            vec![LocalUrlEntryView {
+                id: "open-stale".into(),
+                label: "Old Docs".into(),
+                url: "http://127.0.0.1:4321".into(),
+            }],
+        );
+        let mut sidebar_probes = HashMap::new();
+        sidebar_probes.insert(
+            (
+                "/repos/vp".into(),
+                "vp/lane/a".into(),
+                "closed-stale".into(),
+            ),
+            LocalUrlProbeView {
+                state: "responding".into(),
+                message: None,
+            },
+        );
+        sidebar_probes.insert(
+            ("/repos/vp".into(), "vp/lane/b".into(), "open-stale".into()),
+            LocalUrlProbeView {
+                state: "responding".into(),
+                message: None,
+            },
+        );
+
+        // 1. When Links drawer is closed (`open_links_lane = None`), historical `lanes_panel` cache must be ignored.
+        let closed_sidebar =
+            extract_sidebar_local_urls(&live, None, &sidebar_entries, &sidebar_probes);
+        assert!(
+            closed_sidebar.is_empty(),
+            "closed sidebar Links drawers must not leak historical URLs: {closed_sidebar:?}"
+        );
+
+        // Even when `lane_b`'s Links drawer is open, `lane_a` (closed) is excluded from `active_sidebar`.
+        let open_key = ("/repos/vp".to_string(), "vp/lane/b".to_string());
+        let mut active_sidebar =
+            extract_sidebar_local_urls(&live, Some(&open_key), &sidebar_entries, &sidebar_probes);
+        assert_eq!(active_sidebar.len(), 1);
+        assert!(active_sidebar.contains_key(&open_key));
+
+        // 2. Non-force background probe skips `lane_b` (open in sidebar) and already-probed lanes,
+        // whereas opening Inspector (`force = true`) probes ALL live lanes (including `lane_b`).
+        let mut probed_lanes = HashSet::new();
+        assert_eq!(
+            select_disk_probe_targets(&live, &active_sidebar, &probed_lanes, false),
+            vec![lane_a.clone()]
+        );
+        probed_lanes.insert((lane_a.repo_path.clone(), lane_a.address.clone()));
+        assert!(select_disk_probe_targets(&live, &active_sidebar, &probed_lanes, false).is_empty());
+        let force_targets = select_disk_probe_targets(&live, &active_sidebar, &probed_lanes, true);
+        assert_eq!(
+            force_targets, live,
+            "force probe on Inspector open must include lanes with cached sidebar URLs"
+        );
+
+        // 3. When force disk probe finds `lane_b`'s URL was deleted (`vec![]`), applying the batch evicts `active_sidebar[lane_b]` too.
+        let mut disk_probed = HashMap::new();
+        let mut probed_batch = HashMap::new();
+        probed_batch.insert(open_key, Vec::new());
+        apply_disk_probed_batch(
+            &mut disk_probed,
+            &mut active_sidebar,
+            &live,
+            probed_batch,
+            true,
+        );
+        let merged = merge_live_lane_local_urls(&live, &active_sidebar, &disk_probed);
+        assert!(
+            build_external_targets(&merged).is_empty(),
+            "fresh disk probe must supersede stale sidebar cache: {merged:?}"
         );
     }
 }

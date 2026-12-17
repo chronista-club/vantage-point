@@ -671,10 +671,10 @@ impl VpShell {
             if mode == creo_ui_gpui::EditorMode::On {
                 let open = shell.rrail_ui.open;
                 let tab = shell.rrail_ui.active_tab;
-                shell.inspector_view.update(cx, |view, cx| {
-                    view.sync_lazy_hub(open, tab, mode, cx);
-                });
-                shell.sync_inspector_external_targets(false, cx);
+                let just_started = shell
+                    .inspector_view
+                    .update(cx, |view, cx| view.sync_lazy_hub(open, tab, mode, cx));
+                shell.sync_inspector_external_targets(just_started, cx);
             }
             shell.sync_midi_feedback(cx);
             cx.notify();
@@ -944,7 +944,7 @@ impl VpShell {
         }
         if saw_local_urls || saw_lanes_changed {
             // Local URLs の読み込み・probe 結果または稼働中 lane 一覧が変わったら、Inspector の `[● Target ▾]` 候補も合わせる
-            self.sync_inspector_external_targets(false, cx);
+            self.sync_inspector_external_targets_with_sidebar(saw_local_urls, false, cx);
         }
         if should_quit {
             self.shutdown_inspector_hardware(cx);
@@ -1598,11 +1598,29 @@ impl VpShell {
         force_probe: bool,
         cx: &mut Context<Self>,
     ) {
+        self.sync_inspector_external_targets_with_sidebar(false, force_probe, cx);
+    }
+
+    pub(crate) fn sync_inspector_external_targets_with_sidebar(
+        &mut self,
+        refresh_from_sidebar: bool,
+        force_probe: bool,
+        cx: &mut Context<Self>,
+    ) {
         let live_lanes = collect_live_lane_targets(&self.ui.sidebar_state);
+        let open_links_lane = self.lanes_panel.open_links_lane.as_ref();
         let entries = &self.lanes_panel.local_urls_by_lane;
         let probes = &self.lanes_panel.local_url_probes;
         self.inspector_view.update(cx, |view, cx| {
-            view.sync_live_lane_targets(live_lanes, entries, probes, force_probe, cx);
+            view.sync_live_lane_targets(
+                live_lanes,
+                open_links_lane,
+                entries,
+                probes,
+                refresh_from_sidebar,
+                force_probe,
+                cx,
+            );
         });
     }
 
@@ -1668,7 +1686,12 @@ impl Render for VpShell {
         }
         self.drain_voice_result(window, cx);
         self.sync_font_families(cx);
-        if window.is_window_active() || cx.windows().len() <= 1 {
+        let active_window_id = if window.is_window_active() || cx.windows().len() <= 1 {
+            Some(self.gpui_window_id)
+        } else {
+            cx.active_window().map(|h| h.window_id())
+        };
+        if active_window_id == Some(self.gpui_window_id) {
             sync_focused_window_theme_fallback(self.gpui_window_id, cx);
         }
         let theme = cx.creo_theme_for_window(window);
@@ -1681,12 +1704,17 @@ impl Render for VpShell {
 
         let titlebar = titlebar::render_titlebar(self, cx);
         let lrail = lrail::render_lrail(self, editor_metrics, cx);
-        let sidebar_panel = self.sidebar_open.then(|| match self.active_section {
-            NavSection::Lanes => lanes_panel::render_lanes_panel(self, editor_metrics, cx),
-            NavSection::World => world_panel::render_world_panel(self, cx),
-            NavSection::Actions => actions_panel::render_actions_panel(self, cx),
-            NavSection::Devices => devices_panel::render_devices_panel(self, cx),
-            NavSection::Settings => unreachable!("設定は中央のオーバーレイで開く"),
+        let render_wid = self.gpui_window_id;
+        let sidebar_panel = self.sidebar_open.then(|| {
+            with_window_theme_fallback_scope(render_wid, active_window_id, cx, |cx| {
+                match self.active_section {
+                    NavSection::Lanes => lanes_panel::render_lanes_panel(self, editor_metrics, cx),
+                    NavSection::World => world_panel::render_world_panel(self, cx),
+                    NavSection::Actions => actions_panel::render_actions_panel(self, cx),
+                    NavSection::Devices => devices_panel::render_devices_panel(self, cx),
+                    NavSection::Settings => unreachable!("設定は中央のオーバーレイで開く"),
+                }
+            })
         });
         let main_area = workspace::render_workspace(self, window, cx);
         let rrail = rrail::render_rrail(self, cx);
@@ -2124,6 +2152,63 @@ pub(crate) fn on_gpui_window_closed_theme_cleanup(
         changed |= sync_global_fallback_to_window_in(global, rem);
     }
     changed
+}
+
+/// `VpShell::render` で `&Window` を受け取らないパネル（`lanes_panel` / `actions_panel` / `world_panel`）を
+/// 同期構築する間だけ `CreoThemeGlobal` のフォールバックを `render_window_id` の実効テーマに合わせ、
+/// 構築直後にフォーカス中 `active_window_id`（または全 Window 非フォーカス時は直前の値）へ戻す（calculation）。
+/// これにより複数 Window 同時表示で非フォーカス背景 Window が再描画されても、サイドバーの文字色・背景色が混線しない。
+pub(crate) fn with_render_window_theme_fallback_in<R>(
+    global: &mut CreoThemeGlobal,
+    render_window_id: gpui::WindowId,
+    active_window_id: Option<gpui::WindowId>,
+    f: impl FnOnce(&CreoThemeGlobal) -> R,
+) -> R {
+    let prev = (global.theme, global.theme_id);
+    sync_global_fallback_to_window_in(global, render_window_id);
+    let out = f(global);
+    match active_window_id {
+        Some(active_id) if active_id != render_window_id => {
+            sync_global_fallback_to_window_in(global, active_id);
+        }
+        None => {
+            global.theme = prev.0;
+            global.theme_id = prev.1;
+        }
+        Some(_) => {}
+    }
+    out
+}
+
+fn with_window_theme_fallback_scope<R>(
+    render_window_id: gpui::WindowId,
+    active_window_id: Option<gpui::WindowId>,
+    cx: &mut Context<VpShell>,
+    f: impl FnOnce(&mut Context<VpShell>) -> R,
+) -> R {
+    let prev = cx.has_global::<CreoThemeGlobal>().then(|| {
+        let g = cx.global_mut::<CreoThemeGlobal>();
+        let saved = (g.theme, g.theme_id);
+        sync_global_fallback_to_window_in(g, render_window_id);
+        saved
+    });
+    let out = f(cx);
+    if let Some(saved) = prev
+        && cx.has_global::<CreoThemeGlobal>()
+    {
+        let g = cx.global_mut::<CreoThemeGlobal>();
+        match active_window_id {
+            Some(active_id) if active_id != render_window_id => {
+                sync_global_fallback_to_window_in(g, active_id);
+            }
+            None => {
+                g.theme = saved.0;
+                g.theme_id = saved.1;
+            }
+            Some(_) => {}
+        }
+    }
+    out
 }
 
 fn sync_focused_window_theme_fallback(window_id: gpui::WindowId, cx: &mut App) {
@@ -2859,6 +2944,48 @@ mod tests {
             None
         ));
         assert!(global.window_themes.is_empty());
+    }
+
+    #[test]
+    fn unfocused_window_render_scopes_global_fallback_without_bleeding_focused_theme() {
+        use creo_ui_gpui::{CreoTheme, CreoThemeId, tokens::Rgb};
+
+        let mut global = CreoThemeGlobal::default();
+        let win_a = gpui::WindowId::from(10);
+        let win_b = gpui::WindowId::from(20);
+
+        global.set_window_theme_id(win_a, CreoThemeId::MintDark);
+        let mut preview_b = CreoTheme::SORA_LIGHT;
+        preview_b.id = "studio-b";
+        preview_b.brand_primary = Rgb::new(220, 80, 30);
+        global.set_window_theme_id(win_b, CreoThemeId::SoraLight);
+        global.set_window_custom_theme(win_b, preview_b);
+
+        // Window B is focused -> global fallback holds Window B's custom SoraLight preview.
+        assert!(sync_global_fallback_to_window_in(&mut global, win_b));
+        assert_eq!(global.theme, preview_b);
+
+        // Unfocused Window A re-renders its sidebar (`lanes_panel` / `actions_panel` / `world_panel` read `global.theme`).
+        let sampled_during_unfocused_a =
+            with_render_window_theme_fallback_in(&mut global, win_a, Some(win_b), |g| g.theme);
+        assert_eq!(
+            sampled_during_unfocused_a,
+            CreoTheme::MINT_DARK,
+            "unfocused Window A sidebar must read Window A's MintDark theme, not focused Window B's SoraLight"
+        );
+        assert_eq!(
+            global.theme, preview_b,
+            "focused Window B's custom preview fallback must be restored immediately after unfocused render"
+        );
+
+        // Closing unfocused Window A while Window B stays focused removes win_a and keeps win_b's fallback intact.
+        assert!(on_gpui_window_closed_theme_cleanup(
+            &mut global,
+            win_a,
+            Some(win_b)
+        ));
+        assert!(global.window_theme_override(win_a).is_none());
+        assert_eq!(global.theme, preview_b);
     }
 
     #[test]
