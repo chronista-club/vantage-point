@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
@@ -21,8 +22,8 @@ use creo_ui_gpui::{
 use gpui::{
     AnyElement, App, AppContext, ClipboardEntry, ClipboardItem, Context, Entity,
     EntityInputHandler, Focusable, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent,
-    Keystroke, MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled,
-    Window, div,
+    Keystroke, MouseButton, ObjectFit, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, StyledImage, Window, div, img,
 };
 
 use super::guided_button::{GuidedButton, GuidedVariant};
@@ -43,6 +44,7 @@ use super::slash::{
     apply_completion, filter_slash_commands, move_selection, needs_fallback_scan,
     parse_rename_command, resolve_composer_slash_candidates, slash_query, visible_len,
 };
+use super::thumb_cache::ThumbCacheStore;
 use crate::daemon_wire::LaneSessionEntryWire;
 use crate::ui::VpShell;
 use crate::ui::buffer::{BufferRenderContext, ContentBuffer, MarkdownBuffer};
@@ -71,6 +73,10 @@ const CHAT_ACCENT_W_PX: f32 = 2.0;
 const CHAT_TIMELINE_PAD_TOP_PX: f32 = 0.0;
 /// タイムライン最下端の余白。Composer 上縁の区切り線との隙間だけ残す。
 const CHAT_TIMELINE_PAD_BOTTOM_PX: f32 = 6.0;
+/// Composer 添付チップ内の角丸サムネイルの一辺（px）。
+const COMPOSER_THUMB_SIZE_PX: f32 = 36.0;
+/// タイムライン（`ChatItem::User`）およびフォローアップ待機行のサムネイルタイル一辺（px）。
+const TIMELINE_THUMB_SIZE_PX: f32 = 64.0;
 
 /// Sanitize and clamp GPUI `ScrollHandle` vertical metrics to valid prepaint bounds:
 /// - `max_offset_y`: clamped to `>= 0.0` (non-finite -> `0.0`)
@@ -648,6 +654,8 @@ pub struct ChatUiState {
     pub composer_max_rows: HashMap<ChatPaneKey, (gpui::EntityId, usize)>,
     /// Chat ピルの Figure → Ground の Settle（稼働中として見たピルだけを覚える）。
     pub pill_settle: PillSettleTracker,
+    /// `vp-app` 再起動・`app:swap` 後の Replay でも添付画像サムネイルを復元する軽量キャッシュ。
+    pub thumb_cache: ThumbCacheStore,
 }
 
 impl Default for ChatUiState {
@@ -677,6 +685,7 @@ impl Default for ChatUiState {
             slash_fallback: HashMap::new(),
             composer_max_rows: HashMap::new(),
             pill_settle: PillSettleTracker::default(),
+            thumb_cache: ThumbCacheStore::default_state_dir(),
         }
     }
 }
@@ -2212,6 +2221,49 @@ fn render_timeline_items(
     elements
 }
 
+fn render_thumbnail_tile(
+    thumb: &Arc<gpui::Image>,
+    tile_px: f32,
+    radius_px: f32,
+    theme: &CreoTheme,
+) -> gpui::Div {
+    div()
+        .size(logical_px(tile_px))
+        .flex_shrink_0()
+        .overflow_hidden()
+        .rounded(logical_px(radius_px))
+        .bg(to_rgba(theme.surface_bg_subtle))
+        .border_1()
+        .border_color(to_rgba(theme.surface_border))
+        .child(
+            img(Arc::clone(thumb))
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .rounded(logical_px(radius_px)),
+        )
+}
+
+fn render_thumbnail_strip(
+    thumbnails: &[Arc<gpui::Image>],
+    tile_px: f32,
+    theme: &CreoTheme,
+) -> gpui::Div {
+    let mut strip = bounded_block(div())
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(logical_px(tokens::SPACING_XS));
+    for thumb in thumbnails {
+        strip = strip.child(render_thumbnail_tile(
+            thumb,
+            tile_px,
+            tokens::RADIUS_S,
+            theme,
+        ));
+    }
+    strip
+}
+
 fn render_single_item(
     shell: &mut VpShell,
     lane: &str,
@@ -2230,6 +2282,7 @@ fn render_single_item(
             text,
             image_count,
             submission_id,
+            thumbnails,
             ..
         } => {
             let prefix = format!("user:{lane}:{session_key}:{id}");
@@ -2260,18 +2313,26 @@ fn render_single_item(
                         .size(CreoPillSize::S),
                 );
             }
-            let mut buf_ctx = BufferRenderContext::new(&prefix, &mut shell.chat_ui.text_cache)
-                .with_copied_key(copied_key.as_deref())
-                .with_on_copy(|shell: &mut VpShell, block_id, _code, cx| {
-                    shell.chat_ui.copied_code_key = Some(block_id);
-                    cx.notify();
-                })
-                .with_on_link(on_link);
-            let body = MarkdownBuffer::parse(text).render(&mut buf_ctx, cx);
-            flat_user_band(&theme)
-                .child(header)
-                .child(body)
-                .into_any_element()
+            let mut band = flat_user_band(&theme).child(header);
+            if !thumbnails.is_empty() {
+                band = band.child(render_thumbnail_strip(
+                    thumbnails,
+                    TIMELINE_THUMB_SIZE_PX,
+                    &theme,
+                ));
+            }
+            if !text.trim().is_empty() || thumbnails.is_empty() {
+                let mut buf_ctx = BufferRenderContext::new(&prefix, &mut shell.chat_ui.text_cache)
+                    .with_copied_key(copied_key.as_deref())
+                    .with_on_copy(|shell: &mut VpShell, block_id, _code, cx| {
+                        shell.chat_ui.copied_code_key = Some(block_id);
+                        cx.notify();
+                    })
+                    .with_on_link(on_link);
+                let body = MarkdownBuffer::parse(text).render(&mut buf_ctx, cx);
+                band = band.child(body);
+            }
+            band.into_any_element()
         }
         ChatItem::Assistant {
             id,
@@ -4244,15 +4305,34 @@ fn render_pending_followup_dock(
                 })),
         );
 
-        card = card.child(
-            bounded_block(div())
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(logical_px(tokens::SPACING_XS))
-                .child(summary)
-                .child(actions),
-        );
+        let thumbs: Vec<Arc<gpui::Image>> = item
+            .images
+            .iter()
+            .filter_map(|img| img.thumbnail().cloned())
+            .collect();
+
+        let mut item_row = bounded_block(div())
+            .flex()
+            .flex_col()
+            .gap(logical_px(tokens::SPACING_XS))
+            .child(
+                bounded_block(div())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(logical_px(tokens::SPACING_XS))
+                    .child(summary)
+                    .child(actions),
+            );
+        if !thumbs.is_empty() {
+            item_row = item_row.child(render_thumbnail_strip(
+                &thumbs,
+                TIMELINE_THUMB_SIZE_PX,
+                &theme,
+            ));
+        }
+
+        card = card.child(item_row);
     }
 
     Some(
@@ -4444,33 +4524,38 @@ fn render_composer(
             .flex_wrap()
             .items_center()
             .gap(logical_px(tokens::SPACING_XS));
-        for img in session_images {
-            let img_id = img.id;
+        for att in session_images {
+            let img_id = att.id;
             let lane_rm = lane.to_string();
+            let lead_visual: AnyElement = if let Some(thumb) = att.thumbnail() {
+                render_thumbnail_tile(thumb, COMPOSER_THUMB_SIZE_PX, tokens::RADIUS_XS, &theme)
+                    .into_any_element()
+            } else {
+                CreoIcon::new(CreoIconName::File)
+                    .size(CreoIconSize::Xs)
+                    .rgb(theme.brand_primary)
+                    .into_any_element()
+            };
             chips = chips.child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(logical_px(4.0))
+                    .gap(logical_px(6.0))
                     .px(logical_px(tokens::SPACING_XS))
-                    .py(logical_px(2.0))
+                    .py(logical_px(3.0))
                     .rounded(logical_px(tokens::RADIUS_S))
                     .bg(to_rgba(theme.surface_surface))
                     .border_1()
                     .border_color(to_rgba(theme.surface_border))
-                    .child(
-                        CreoIcon::new(CreoIconName::File)
-                            .size(CreoIconSize::Xs)
-                            .rgb(theme.brand_primary),
-                    )
+                    .child(lead_visual)
                     .child(
                         div()
                             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                             .text_color(to_rgba(theme.text_primary))
                             .child(SharedString::from(format!(
                                 "{} ({})",
-                                img.filename,
-                                format_bytes(img.bytes)
+                                att.filename,
+                                format_bytes(att.bytes)
                             ))),
                     )
                     .child(
@@ -5245,43 +5330,108 @@ impl VpShell {
                 let client_id = self.next_chat_request_id("codex-in");
                 let action =
                     build_codex_queue_steer_payload(&trimmed, &turn_id, &client_id, images_json);
-                self.send_codex_input_with_draft(
-                    lane,
+                let image_count = attached_images.len();
+                let sent = self.send_codex_input_with_draft(
+                    lane.clone(),
                     session,
                     thread_id,
                     action,
-                    Some((trimmed, attached_images)),
+                    Some((trimmed.clone(), attached_images.clone())),
                     cx,
                 );
+                if sent.is_some() {
+                    if let Some(st) = self
+                        .ui
+                        .chat_models
+                        .get_mut(&lane)
+                        .and_then(|m| m.get_mut(&session))
+                    {
+                        st.ensure_thumb_cache_bound(&self.chat_ui.thumb_cache, &lane, session);
+                    }
+                    let thumbnails = self.record_attached_images_to_cache(
+                        &lane,
+                        session,
+                        &client_id,
+                        &trimmed,
+                        &attached_images,
+                    );
+                    if let Some(st) = self
+                        .ui
+                        .chat_models
+                        .get_mut(&lane)
+                        .and_then(|m| m.get_mut(&session))
+                    {
+                        st.register_pending_client_thumbnails(
+                            client_id,
+                            &trimmed,
+                            image_count,
+                            thumbnails,
+                        );
+                    }
+                }
             }
             ComposerDispatch::CodexQueueAdd { thread_id } => {
                 let client_id = self.next_chat_request_id("codex-in");
                 let action = build_codex_queue_add_payload(&trimmed, &client_id, images_json);
-                self.send_codex_input_with_draft(
-                    lane,
+                let image_count = attached_images.len();
+                let sent = self.send_codex_input_with_draft(
+                    lane.clone(),
                     session,
                     thread_id,
                     action,
-                    Some((trimmed, attached_images)),
+                    Some((trimmed.clone(), attached_images.clone())),
                     cx,
                 );
-            }
-            ComposerDispatch::SubmitNow => {
-                self.request_chat_scroll_to_bottom(&lane, session);
-                if has_failed_submission
+                if sent.is_some()
                     && let Some(st) = self
                         .ui
                         .chat_models
                         .get_mut(&lane)
                         .and_then(|m| m.get_mut(&session))
                 {
-                    st.submission = None;
+                    st.ensure_thumb_cache_bound(&self.chat_ui.thumb_cache, &lane, session);
+                    let thumb_pngs: Vec<Option<Arc<[u8]>>> = attached_images
+                        .iter()
+                        .map(|img| img.thumb_png.clone())
+                        .collect();
+                    let thumbnails: Vec<Arc<gpui::Image>> = attached_images
+                        .iter()
+                        .filter_map(|img| img.thumbnail().cloned())
+                        .collect();
+                    st.enqueue_codex_submission_thumbnails(
+                        client_id,
+                        &trimmed,
+                        image_count,
+                        thumb_pngs,
+                        thumbnails,
+                    );
+                }
+            }
+            ComposerDispatch::SubmitNow => {
+                self.request_chat_scroll_to_bottom(&lane, session);
+                if let Some(st) = self
+                    .ui
+                    .chat_models
+                    .get_mut(&lane)
+                    .and_then(|m| m.get_mut(&session))
+                {
+                    st.ensure_thumb_cache_bound(&self.chat_ui.thumb_cache, &lane, session);
+                    if has_failed_submission {
+                        st.submission = None;
+                    }
                 }
                 let request_id = self.next_chat_request_id("gpui-req");
+                let thumbnails = self.record_attached_images_to_cache(
+                    &lane,
+                    session,
+                    &request_id,
+                    &trimmed,
+                    &attached_images,
+                );
                 crate::app::dispatch_window_event(
                     crate::events::AppEvent::ConversationSubmit {
-                        request_id,
-                        lane,
+                        request_id: request_id.clone(),
+                        lane: lane.clone(),
                         prompt: trimmed,
                         session: Some(session),
                         images: images_json,
@@ -5289,15 +5439,52 @@ impl VpShell {
                     &mut self.ui,
                     &self.runtime,
                 );
+                if let Some(st) = self
+                    .ui
+                    .chat_models
+                    .get_mut(&lane)
+                    .and_then(|m| m.get_mut(&session))
+                {
+                    st.ensure_thumb_cache_bound(&self.chat_ui.thumb_cache, &lane, session);
+                    st.set_submission_thumbnails(&request_id, thumbnails);
+                }
                 cx.notify();
             }
         }
+    }
+
+    fn record_attached_images_to_cache(
+        &self,
+        lane: &str,
+        session: u32,
+        client_id: &str,
+        text: &str,
+        attached: &[AttachedImage],
+    ) -> Vec<Arc<gpui::Image>> {
+        if attached.is_empty() {
+            return Vec::new();
+        }
+        let thumb_pngs: Vec<Option<Arc<[u8]>>> =
+            attached.iter().map(|img| img.thumb_png.clone()).collect();
+        self.chat_ui.thumb_cache.record_submission(
+            lane,
+            session,
+            Some(client_id),
+            text,
+            attached.len(),
+            &thumb_pngs,
+        );
+        attached
+            .iter()
+            .filter_map(|img| img.thumbnail().cloned())
+            .collect()
     }
 
     pub(crate) fn flush_pending_followups(&mut self) {
         let mut ready_to_send: Vec<(String, u32, PendingFollowup)> = Vec::new();
         for (lane, sessions) in &mut self.ui.chat_models {
             for (&session, state) in sessions.iter_mut() {
+                state.ensure_thumb_cache_bound(&self.chat_ui.thumb_cache, lane, session);
                 if let Some(followup) = state.take_ready_followup() {
                     ready_to_send.push((lane.clone(), session, followup));
                 }
@@ -5312,10 +5499,17 @@ impl VpShell {
                 .map(AttachedImage::to_wire_json)
                 .collect();
             let request_id = self.next_chat_request_id("gpui-followup");
+            let thumbnails = self.record_attached_images_to_cache(
+                &lane,
+                session,
+                &request_id,
+                &followup.text,
+                &followup.images,
+            );
             crate::app::dispatch_window_event(
                 crate::events::AppEvent::ConversationSubmit {
-                    request_id,
-                    lane,
+                    request_id: request_id.clone(),
+                    lane: lane.clone(),
                     prompt: followup.text,
                     session: Some(session),
                     images,
@@ -5323,6 +5517,15 @@ impl VpShell {
                 &mut self.ui,
                 &self.runtime,
             );
+            if let Some(st) = self
+                .ui
+                .chat_models
+                .get_mut(&lane)
+                .and_then(|m| m.get_mut(&session))
+            {
+                st.ensure_thumb_cache_bound(&self.chat_ui.thumb_cache, &lane, session);
+                st.set_submission_thumbnails(&request_id, thumbnails);
+            }
         }
     }
 
@@ -5674,6 +5877,7 @@ impl VpShell {
             st.codex_input_request = Some(request_id.clone());
             st.codex_input_error = None;
             st.failed_codex_input = None;
+            st.note_codex_queue_action(&action);
             if let Some((text, images)) = draft {
                 st.begin_codex_input_draft(request_id.clone(), text, images);
             }
@@ -5856,17 +6060,10 @@ impl VpShell {
             });
         for img in failed.images {
             let preview_id = self.chat_ui.next_image_id;
-            let bytes = img.data.len() * 3 / 4;
             let _ = self.chat_ui.push_attached_image(
                 lane,
                 session,
-                AttachedImage {
-                    id: preview_id,
-                    filename: format!("image-{preview_id}"),
-                    media_type: img.media_type,
-                    data_base64: img.data,
-                    bytes,
-                },
+                AttachedImage::from_wire_image(preview_id, format!("image-{preview_id}"), img),
             );
         }
         cx.notify();
@@ -6432,12 +6629,8 @@ mod tests {
     #[test]
     fn chat_ui_state_isolates_attachments_and_errors_per_lane_and_session() {
         let mut st = ChatUiState::default();
-        let make_img = |name: &str| AttachedImage {
-            id: 0,
-            filename: name.into(),
-            media_type: "image/png".into(),
-            data_base64: "AAAA".into(),
-            bytes: 3,
+        let make_img = |name: &str| {
+            AttachedImage::new(0, name.into(), "image/png".into(), "AAAA".into(), 3, None)
         };
 
         st.push_attached_image("lane-a", 1, make_img("a.png"))
@@ -7497,5 +7690,57 @@ mod tests {
             assert!(u >= prev);
             prev = u;
         }
+    }
+
+    #[test]
+    fn thumbnail_tile_and_strip_enforce_rounded_bordered_wrapping_layout_and_real_paste_thumbs() {
+        let theme = CreoTheme::MINT_DARK;
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            240,
+            180,
+            image::Rgba([30, 160, 220, 255]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+
+        let item = ClipboardItem::new_image(&gpui::Image {
+            format: ImageFormat::Png,
+            bytes: png_bytes,
+            id: 901,
+        });
+        let extracted = extract_clipboard_paste(&item, 1, 0, true);
+        assert_eq!(extracted.images.len(), 1);
+        let thumb = extracted.images[0]
+            .thumbnail()
+            .expect("real pasted PNG must populate cached gpui::Image thumbnail");
+
+        let mut tile =
+            render_thumbnail_tile(thumb, TIMELINE_THUMB_SIZE_PX, tokens::RADIUS_S, &theme);
+        let ts = tile.style();
+        assert_eq!(ts.size.width, Some(gpui::px(TIMELINE_THUMB_SIZE_PX).into()));
+        assert_eq!(
+            ts.size.height,
+            Some(gpui::px(TIMELINE_THUMB_SIZE_PX).into())
+        );
+        assert_eq!(ts.flex_shrink, Some(0.));
+        assert_eq!(ts.overflow.x, Some(gpui::Overflow::Hidden));
+        assert_eq!(ts.overflow.y, Some(gpui::Overflow::Hidden));
+        assert_eq!(
+            ts.background,
+            Some(gpui::Fill::from(to_rgba(theme.surface_bg_subtle)))
+        );
+        assert_eq!(ts.border_widths.top, Some(gpui::px(1.).into()));
+        assert_eq!(ts.border_color, Some(to_rgba(theme.surface_border).into()));
+
+        let mut strip =
+            render_thumbnail_strip(std::slice::from_ref(thumb), TIMELINE_THUMB_SIZE_PX, &theme);
+        let ss = strip.style();
+        assert!(full_width(ss));
+        assert!(zero_min_width(ss));
+        assert_eq!(ss.flex_wrap, Some(gpui::FlexWrap::Wrap));
     }
 }
