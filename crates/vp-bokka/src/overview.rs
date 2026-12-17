@@ -234,7 +234,10 @@ pub fn load_overview(
     let roles = RoleStates::from_entries(&cfg.roles);
     let local = crate::store::list_models(&env.models_dir).unwrap_or_default();
     let gguf = discover_gguf(&default_gguf_roots(home, None));
-    let resident = crate::resident::read_status(state_dir);
+    let mut resident = crate::resident::read_status(state_dir);
+    if let Some(st) = resident.as_mut() {
+        let _ = crate::resident::normalize_status_liveness(st);
+    }
     let models = model_rows(&cfg.pins, &local, &gguf, resident.as_ref());
     BokkaOverview {
         config_path: env.config_path.clone(),
@@ -348,5 +351,37 @@ mod tests {
         assert!(ov.resident.is_none());
         assert!(ov.config_error.is_none());
         assert!(!ov.role_states().topic_shift);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_overview_downgrades_stale_ready_when_supervisor_pid_is_dead() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = crate::BokkaEnv::new(
+            tmp.path().join("bokka.kdl"),
+            tmp.path().join("models"),
+            "http://127.0.0.1:1",
+            None,
+        );
+        let mut dead_child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = dead_child.id();
+        dead_child.wait().unwrap();
+
+        let mut st = ready("way-sft-plamo-3-8b-chat", None);
+        st.supervisor_pid = Some(dead_pid);
+        crate::resident::write_status(tmp.path(), &st).unwrap();
+
+        let ov = load_overview(&env, tmp.path(), None);
+        let res = ov.resident.expect("status present");
+        assert_eq!(
+            res.state,
+            ResidentState::Stopped,
+            "死んだ supervisor の Ready は Stopped に正規化すべき"
+        );
+        assert!(
+            !ov.models.iter().any(|m| m.pill == ModelPill::Active),
+            "Stopped 化後に古い Active ピルが残ってはならない: {:?}",
+            ov.models
+        );
     }
 }

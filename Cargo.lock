@@ -11549,6 +11549,7 @@ dependencies = [
  "dirs",
  "dunce",
  "futures",
+ "libc",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
@@ -11559,6 +11560,7 @@ dependencies = [
  "tracing",
  "url",
  "vp-paths",
+ "windows 0.62.2",
 ]
 
 [[package]]

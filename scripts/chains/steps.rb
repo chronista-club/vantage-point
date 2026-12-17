@@ -84,18 +84,42 @@ module ChainSteps
     "#{main_repo_name}/lead"
   end
 
+  def session_title_lane_args(env = ENV)
+    explicit = env['VP_SESSION_TITLE_LANE'].to_s.strip
+    explicit.empty? ? [] : ['--lane', explicit]
+  end
+
+  def non_chat_model_id?(model_id)
+    lower = model_id.to_s.strip.downcase
+    lower.empty? ||
+      lower.include?('mmproj') ||
+      lower.include?('embed') ||
+      lower.include?('bge-') ||
+      lower.include?('e5-') ||
+      lower.include?('text-embedding') ||
+      lower.include?('rerank')
+  end
+
   # `vp bokka status --json` の結果からローカル推論の準備状態を判定する。
   def diagnose_bokka_status_for_title(report)
     probe = report.is_a?(Hash) ? report['probe'] : nil
     models = probe.is_a?(Hash) ? Array(probe['models']) : []
+    chat_models = models.reject { |m| non_chat_model_id?(m) }
+    roles = report.is_a?(Hash) ? Array(report['roles']) : []
+    naming_role = roles.find { |r| r.is_a?(Hash) && r['id'] == 'session-naming' }
+    naming_disabled = naming_role && naming_role['effective'] == false
     diagnosis = report.is_a?(Hash) ? Array(report['diagnosis']).map(&:to_s) : []
-    if probe.is_a?(Hash) && probe['ok'] == true && !models.empty?
+    no_chat_diag = diagnosis.any? { |d| d.include?('チャットモデルが載っていません') }
+
+    if !naming_disabled && !no_chat_diag && probe.is_a?(Hash) && probe['ok'] == true && !chat_models.empty?
       lat = probe['latency_ms'] ? "#{probe['latency_ms']}ms" : 'n/a'
-      return [true, "✓ ローカル推論先: #{probe['endpoint']} (#{lat}, models: #{models.join(', ')})"]
+      return [true, "✓ ローカル推論先: #{probe['endpoint']} (#{lat}, models: #{chat_models.join(', ')})"]
     end
 
-    reason = if probe.is_a?(Hash) && probe['ok'] == true
-               "推論先 #{probe['endpoint']} にモデルがロードされていません"
+    reason = if naming_disabled
+               '「セッションの命名」役割が OFF のためスキップできません'
+             elsif probe.is_a?(Hash) && probe['ok'] == true
+               "推論先 #{probe['endpoint']} にチャットモデルがロードされていません"
              elsif probe.is_a?(Hash)
                "推論先 #{probe['endpoint']} が応答しません (#{probe['error'] || 'unreachable'})"
              else
@@ -547,22 +571,25 @@ module ChainSteps
       return 1
     end
 
-    lane = resolve_target_lane_address(Dir.pwd, resolve_main_repo_name)
-    run_system(vp, 'lane', 'rename', '--auto', '--lane', lane, '--stage', 'collect')
+    args = [vp, 'lane', 'rename', '--auto', '--stage', 'collect'] + session_title_lane_args
+    run_system(*args)
   end
 
   def cmd_session_title_infer
     $stdout.sync = true
     vp = resolve_vp_bin
-    lane = resolve_target_lane_address(Dir.pwd, resolve_main_repo_name)
-    args = [vp, 'lane', 'rename', '--auto', '--lane', lane, '--stage', 'infer'] + session_title_force_args
+    args = [vp, 'lane', 'rename', '--auto', '--stage', 'infer'] + session_title_lane_args + session_title_force_args
     out, err, st = capture3_safe(*args)
     print out unless out.empty?
     warn err unless err.strip.empty?
     return (st ? st.exitstatus || 1 : 1) unless st && st.success?
 
     candidate = parse_proposed_title_output(out)
-    if candidate && (path = session_title_candidate_path)
+    unless candidate
+      warn '✗ ローカル SLM から候補タイトルを抽出できませんでした'
+      return 1
+    end
+    if (path = session_title_candidate_path)
       FileUtils.mkdir_p(File.dirname(path))
       File.write(path, "#{candidate}\n")
     end
@@ -572,14 +599,13 @@ module ChainSteps
   def cmd_session_title_apply
     $stdout.sync = true
     vp = resolve_vp_bin
-    lane = resolve_target_lane_address(Dir.pwd, resolve_main_repo_name)
     path = session_title_candidate_path
     candidate = if path && File.file?(path)
                   val = File.read(path).strip
                   FileUtils.rm_f(path)
                   val.empty? ? nil : val
                 end
-    args = [vp, 'lane', 'rename', '--auto', '--lane', lane, '--stage', 'apply'] + session_title_force_args
+    args = [vp, 'lane', 'rename', '--auto', '--stage', 'apply'] + session_title_lane_args + session_title_force_args
     args += ['--proposed', candidate] if candidate
     run_system(*args)
   end

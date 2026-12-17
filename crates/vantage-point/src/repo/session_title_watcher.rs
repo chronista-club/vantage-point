@@ -1154,9 +1154,12 @@ pub(crate) const TITLE_CHAIN_PHASES: [&str; 3] =
 const TITLE_CHAIN_LEASE_SECS: u64 = 120;
 
 /// 1 回の命名の航跡（`vp_chains::driver` の外部 run）。記録に失敗しても命名は止めない。
+/// 未完了のまま drop された場合（lane 削除・reset・engine 再起動での `cancel` 等）は
+/// `Running` のまま放置せず `Failed` に畳む。
 pub(crate) struct TitleTrace {
     store: vp_chains::ChainStore,
     run_id: String,
+    settled: bool,
 }
 
 impl TitleTrace {
@@ -1183,6 +1186,7 @@ impl TitleTrace {
                 let trace = Self {
                     store: store.clone(),
                     run_id: run.run_id,
+                    settled: false,
                 };
                 trace.log(context_note);
                 Some(trace)
@@ -1212,12 +1216,28 @@ impl TitleTrace {
         }
     }
 
-    pub(crate) fn finish(self, message: &str) {
+    pub(crate) fn finish(mut self, message: &str) {
+        self.settled = true;
         let _ = vp_chains::driver::finish_external(&self.store, &self.run_id, Some(message));
     }
 
-    pub(crate) fn fail(self, error: &str) {
+    pub(crate) fn fail(mut self, error: &str) {
+        self.settled = true;
         let _ = vp_chains::driver::fail_external(&self.store, &self.run_id, error, None);
+    }
+}
+
+impl Drop for TitleTrace {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.settled = true;
+            let _ = vp_chains::driver::fail_external(
+                &self.store,
+                &self.run_id,
+                "session:title がキャンセルされました",
+                None,
+            );
+        }
     }
 }
 
@@ -1341,6 +1361,10 @@ impl SessionTitleHandle {
     /// 削除済み session / lane への遅延書き込み（ゾンビファイル生成）を防ぐ。
     pub(crate) fn cancel(&self) {
         self.cancel_token.cancel();
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel_token.is_cancelled()
     }
 
     /// バッファ済みの live 会話ターンから命名窓を返す（GUI Chat セッション用）。
@@ -1513,10 +1537,17 @@ impl SessionTitleHandle {
             );
         }
         let trace = self.begin_trace(why, &snapshot);
-        let Some(title) = self
-            .generate_traced(trace.as_ref(), &snapshot, current.as_deref())
-            .await
-        else {
+        let generated = tokio::select! {
+            biased;
+            () = self.cancel_token.cancelled() => {
+                if let Some(t) = trace {
+                    t.fail("session が閉じられました");
+                }
+                return AutoTitleOutcome::Failed("session が閉じられました".to_string());
+            }
+            res = self.generate_traced(trace.as_ref(), &snapshot, current.as_deref()) => res,
+        };
+        let Some(title) = generated else {
             let reason =
                 "ローカル SLM から日本語タイトルを得られません（vp bokka status で推論先を確認）";
             if let Some(t) = trace {
@@ -1821,26 +1852,25 @@ impl SessionTitleHandle {
         let target = self.target.clone();
         let cancel = self.cancel_token.clone();
         match tokio::task::spawn_blocking(move || {
-            if cancel.is_cancelled() {
-                return Ok(false);
-            }
             if force {
-                session_registry::set_auto_title_forced_in(
+                session_registry::set_auto_title_forced_checked_in(
                     &target.state_dir,
                     &target.repo,
                     &target.lane,
                     &target.default_agent,
                     target.session,
                     &title,
+                    || cancel.is_cancelled(),
                 )
             } else {
-                session_registry::set_auto_title_in(
+                session_registry::set_auto_title_checked_in(
                     &target.state_dir,
                     &target.repo,
                     &target.lane,
                     &target.default_agent,
                     target.session,
                     &title,
+                    || cancel.is_cancelled(),
                 )
             }
         })
@@ -2808,6 +2838,106 @@ mod tests {
             runs[0].state,
             vp_chains::ChainRunState::Failed { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn cancelling_in_flight_turn_or_name_now_settles_chain_trace_and_prevents_zombie_registry()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = vp_chains::ChainStore::at(tmp.path().join("chains"));
+        let cwd = tmp.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        // 1) on_external_snapshot_at の推論中に cancel() された場合、TitleTrace の Drop が Failed に畳む
+        let entered1 = Arc::new(tokio::sync::Notify::new());
+        let gate1 = Arc::new(tokio::sync::Notify::new());
+        let infer1 = FakeInfer::gated(
+            vec![Some("キャンセル後の幽霊名")],
+            Arc::clone(&entered1),
+            Arc::clone(&gate1),
+        );
+        let handle1 = Arc::new(
+            SessionTitleHandle::with_components(
+                test_target(tmp.path(), Some(cwd.clone())),
+                WatcherPolicy::default(),
+                infer1,
+                None,
+                true,
+            )
+            .with_chain_store(Some(store.clone())),
+        );
+        let task1 = handle1
+            .on_external_snapshot_at(snapshot("User: テスト\nAssistant: 応答"), 1000)
+            .unwrap();
+        entered1.notified().await;
+        handle1.cancel();
+        session_registry::clear_in(tmp.path(), "vp", "lead").unwrap();
+        task1.await.unwrap();
+
+        let runs = store.list();
+        assert_eq!(runs.len(), 1);
+        assert!(
+            matches!(runs[0].state, vp_chains::ChainRunState::Failed { .. }),
+            "cancel で中断された外部 run が Running のまま残ってはならない: {:?}",
+            runs[0].state
+        );
+        assert!(
+            !tmp.path()
+                .join("conversation_sessions/vp__lead.json")
+                .exists(),
+            "削除済み lane の registry ファイルが復活してはならない"
+        );
+
+        // 2) name_now (handoff seed 等) の推論中に cancel() された場合も gate を待たず即座に中断・Failed 記録する
+        let entered2 = Arc::new(tokio::sync::Notify::new());
+        let gate2 = Arc::new(tokio::sync::Notify::new());
+        let infer2 = FakeInfer::gated(
+            vec![Some("種まき幽霊名")],
+            Arc::clone(&entered2),
+            Arc::clone(&gate2),
+        );
+        let handle2 = Arc::new(
+            SessionTitleHandle::with_components(
+                test_target(tmp.path(), Some(cwd)),
+                WatcherPolicy::default(),
+                infer2,
+                None,
+                true,
+            )
+            .with_chain_store(Some(store.clone())),
+        );
+        let h2 = Arc::clone(&handle2);
+        let task2 = tokio::spawn(async move {
+            h2.name_now(
+                snapshot("User: 種まき\nAssistant: 了解"),
+                false,
+                false,
+                "handoff の種まき",
+            )
+            .await
+        });
+        entered2.notified().await;
+        handle2.cancel();
+        session_registry::clear_in(tmp.path(), "vp", "lead").unwrap();
+        let out2 = tokio::time::timeout(Duration::from_millis(500), task2)
+            .await
+            .expect("cancel() で name_now が即座に中断すべき")
+            .unwrap();
+        assert!(matches!(out2, AutoTitleOutcome::Failed(_)));
+
+        let runs = store.list();
+        assert_eq!(runs.len(), 2);
+        assert!(
+            runs.iter()
+                .all(|r| matches!(r.state, vp_chains::ChainRunState::Failed { .. })),
+            "両方の run が Failed に落ち着いていること: {runs:?}"
+        );
+        assert!(
+            !tmp.path()
+                .join("conversation_sessions/vp__lead.json")
+                .exists(),
+            "削除済み lane の registry ファイルが復活してはならない"
+        );
     }
 
     #[tokio::test]

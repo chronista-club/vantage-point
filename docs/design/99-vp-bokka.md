@@ -136,7 +136,7 @@ HTTP 401 / 403 の場合はモデルページ URL と `HF_TOKEN`（または `HU
 
 ## 常駐ローカル推論（`bokka-resident`）
 
-- **起動主体**: `vp-daemon`（`ActorRegistry` の `bokka-resident` Machine タスク）が `vp_bokka::resident::supervisor::run` を常駐実行する。daemon 停止時は管理下の子プロセスを停止して `<vp_state_dir>/bokka/resident.json` を `stopped` に更新する。
+- **起動主体と単一所有ロック**: `vp-daemon`（`ActorRegistry` の `bokka-resident` Machine タスク）が `vp_bokka::resident::supervisor::run` を常駐実行する。`<vp_state_dir>/bokka/supervisor.lock` の OS ファイルロックにより単一 supervisor を保証し、`vp bokka serve` 稼働中に `vp-daemon` が起動した場合は `vp-daemon` 側がロック取得まで状態ファイルや子プロセスに触れず待機し、`serve` 終了後に引き継ぐ（逆方向の `vp bokka serve` 二重起動はロック競合時点で即エラー終了）。ロック保持中の supervisor 停止時は進行中の tick を即中断して管理下の子プロセスを停止し、`<vp_state_dir>/bokka/resident.json` を `stopped` に更新する。
 - **Loopback 厳守**: `validate_loopback_url` により `127.0.0.1` / `localhost` / `::1` の HTTP(S)（userinfo・query・fragment なし）のみを許可し、HTTP クライアントは `redirect(Policy::none())` + `no_proxy()` で構築する。非 loopback の `VP_BOKKA_INFER_URL` は別先へフォールバックせず明示拒否する。
 - **バックエンド計画（`plan_backend`）**:
   1. `VP_BOKKA_INFER_URL` が指定されていれば loopback 検証＋疎通確認して `Existing(Override)`（不達なら明示 `Unavailable`）。

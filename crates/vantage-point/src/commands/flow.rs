@@ -254,6 +254,11 @@ async fn seed_lane_title(repo_path: &str, lane_address: &str, task_spec: &str) -
 
 /// `session_auto_title` の seed 応答を 1 行にする（calculation）。
 pub(crate) fn seed_status_text(v: &serde_json::Value) -> String {
+    if v.get("seeded").and_then(serde_json::Value::as_bool) == Some(false)
+        && v.get("reason").and_then(serde_json::Value::as_str) == Some("session-naming disabled")
+    {
+        return "スキップ (session-naming OFF)".to_string();
+    }
     match (
         v.get("seeded").and_then(serde_json::Value::as_bool),
         v.get("seed_title").and_then(serde_json::Value::as_str),
@@ -535,6 +540,14 @@ mod tests {
         assert_eq!(
             super::seed_status_text(&serde_json::json!({"seeded": false, "seed_title": null})),
             "SLM で命名中"
+        );
+        assert_eq!(
+            super::seed_status_text(&serde_json::json!({
+                "seeded": false,
+                "seed_title": null,
+                "reason": "session-naming disabled"
+            })),
+            "スキップ (session-naming OFF)"
         );
     }
 

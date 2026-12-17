@@ -8,7 +8,7 @@
 //! - `VP_BOKKA_IDLE_TTL_SECS` > 0 の時だけ、最後の推論からその秒数で降ろす（次の推論で起き直す）。
 //! - 自分で起こした子は `kill_on_drop`。daemon が落ちて孤児になった常駐は、次の起動で `Resident` として拾う。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use tokio::process::{Child, Command};
@@ -17,8 +17,9 @@ use tokio::sync::watch;
 use super::{
     BackendPlan, ExistingSource, GgufCandidate, PROBE_PORTS, PlanInputs, ProbeResult,
     ResidentSettings, ResidentState, ResidentStatus, detect_llama_server, detect_lms,
-    discover_gguf, llama_server_args, loopback_base_for_port, plan_backend, probe_models,
-    publish_endpoint, select_chat_model, select_embed_model, server_log_path, write_status,
+    discover_gguf, gguf_candidate_from_path, llama_server_args, loopback_base_for_port,
+    plan_backend, probe_models, publish_endpoint, read_status, select_chat_model,
+    select_embed_model, server_log_path, write_status,
 };
 use crate::roles::{BokkaRole, load_role_states};
 
@@ -99,15 +100,70 @@ struct Supervisor {
     last_written: Option<(ResidentStatus, Instant)>,
 }
 
+/// supervisor 単一所有ロックファイルの置き場（daemon と `vp bokka serve` の二重稼働防止）。
+#[must_use]
+pub fn supervisor_lock_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("bokka").join("supervisor.lock")
+}
+
+/// OS ファイルロック（プロセス終了・クラッシュ時にカーネルが自動解放する）。
+pub struct SupervisorLock(#[allow(dead_code)] std::fs::File);
+
+/// supervisor の単一所有ロックを非ブロッキングで取得する。
+/// 既に別プロセス／タスクが保持していれば `Ok(None)` を返す。
+pub fn try_acquire_lock(state_dir: &Path) -> crate::Result<Option<SupervisorLock>> {
+    let lock_path = supervisor_lock_path(state_dir);
+    if let Some(dir) = lock_path.parent() {
+        std::fs::create_dir_all(dir).map_err(|source| crate::BokkaError::Io {
+            context: format!("create {}", dir.display()),
+            source,
+        })?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|source| crate::BokkaError::Io {
+            context: format!("open {}", lock_path.display()),
+            source,
+        })?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(SupervisorLock(file))),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(source)) => Err(crate::BokkaError::Io {
+            context: format!("lock {}", lock_path.display()),
+            source,
+        }),
+    }
+}
+
 /// supervisor を回す。`shutdown` が `true` になったら子を降ろして `stopped` を書いて戻る。
-pub async fn run(cfg: SupervisorConfig, mut shutdown: watch::Receiver<bool>) {
+pub async fn run(cfg: SupervisorConfig, shutdown: watch::Receiver<bool>) {
+    run_with_lock(cfg, None, shutdown).await;
+}
+
+/// 事前取得済みの [`SupervisorLock`]（`vp bokka serve` 等）または遅延ロック取得（daemon）で supervisor を回す。
+/// 別プロセスが既にロックを保持している間は、状態ファイルも子プロセスも触らず待機し、相手が降りたら引き継ぐ。
+pub async fn run_with_lock(
+    cfg: SupervisorConfig,
+    mut held_lock: Option<SupervisorLock>,
+    mut shutdown: watch::Receiver<bool>,
+) {
     if !cfg.settings.enabled {
-        let st = ResidentStatus::new(
-            ResidentState::Stopped,
-            "none",
-            "VP_BOKKA_RESIDENT=off のため常駐を管理しません",
-        );
-        let _ = write_status(&cfg.state_dir, &st);
+        let lock = match held_lock.take() {
+            Some(l) => Some(l),
+            None => try_acquire_lock(&cfg.state_dir).ok().flatten(),
+        };
+        if let Some(_guard) = lock {
+            let st = ResidentStatus::new(
+                ResidentState::Stopped,
+                "none",
+                "VP_BOKKA_RESIDENT=off のため常駐を管理しません",
+            );
+            let _ = write_status(&cfg.state_dir, &st);
+        }
         return;
     }
     let poll = cfg.poll_interval;
@@ -121,7 +177,41 @@ pub async fn run(cfg: SupervisorConfig, mut shutdown: watch::Receiver<bool>) {
         last_written: None,
     };
     loop {
-        sup.tick().await;
+        if *shutdown.borrow() {
+            break;
+        }
+        if held_lock.is_none() {
+            match try_acquire_lock(&sup.cfg.state_dir) {
+                Ok(Some(lock)) => {
+                    held_lock = Some(lock);
+                }
+                Ok(None) => {
+                    // 別 supervisor（`vp bokka serve` 等）が稼働中: 相手の Ready endpoint だけ同期して譲る
+                    let ext_ep = read_status(&sup.cfg.state_dir)
+                        .filter(|s| s.state == ResidentState::Ready)
+                        .filter(|s| s.supervisor_pid.and_then(super::pid_alive) != Some(false))
+                        .and_then(|s| s.endpoint);
+                    publish_endpoint(ext_ep);
+                }
+                Err(e) => {
+                    tracing::debug!("bokka-resident: supervisor.lock 取得エラー: {e}");
+                }
+            }
+        }
+        if held_lock.is_some() {
+            tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                () = sup.tick() => {}
+            }
+        }
+        if *shutdown.borrow() {
+            break;
+        }
         tokio::select! {
             _ = tokio::time::sleep(poll) => {}
             changed = shutdown.changed() => {
@@ -134,10 +224,14 @@ pub async fn run(cfg: SupervisorConfig, mut shutdown: watch::Receiver<bool>) {
             break;
         }
     }
-    sup.stop_child().await;
-    publish_endpoint(None);
-    let st = ResidentStatus::new(ResidentState::Stopped, "none", "supervisor を停止しました");
-    let _ = write_status(&sup.cfg.state_dir, &st);
+    if let Some(_guard) = held_lock {
+        sup.stop_child().await;
+        publish_endpoint(None);
+        let st = ResidentStatus::new(ResidentState::Stopped, "none", "supervisor を停止しました");
+        let _ = write_status(&sup.cfg.state_dir, &st);
+    } else {
+        publish_endpoint(None);
+    }
 }
 
 impl Supervisor {
@@ -158,7 +252,7 @@ impl Supervisor {
     async fn stop_child(&mut self) {
         if let Some(mut m) = self.child.take() {
             let _ = m.child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(5), m.child.wait()).await;
+            let _ = tokio::time::timeout(Duration::from_millis(1500), m.child.wait()).await;
         }
     }
 
@@ -298,13 +392,18 @@ impl Supervisor {
             ..PlanInputs::default()
         };
         let mut reuse = None;
-        if let Some(raw) = s.override_url.as_deref()
-            && super::validate_loopback_url(raw).is_some()
+        if let Some(raw) = s
+            .override_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
         {
-            let p = probe_models(raw, PROBE_TIMEOUT).await;
-            inputs.override_alive = p.ok;
-            if p.ok {
-                reuse = Some(p);
+            if super::validate_loopback_url(raw).is_some() {
+                let p = probe_models(raw, PROBE_TIMEOUT).await;
+                inputs.override_alive = p.ok;
+                if p.ok {
+                    reuse = Some(p);
+                }
             }
             return (inputs, reuse);
         }
@@ -325,20 +424,21 @@ impl Supervisor {
         let exists = |p: &std::path::Path| p.is_file();
         inputs.llama_server = detect_llama_server(|k| std::env::var(k).ok(), exists);
         inputs.lms = detect_lms(self.cfg.home.as_deref(), exists);
-        inputs.gguf = match s.gguf_override.as_ref().filter(|p| p.is_file()) {
-            Some(p) => vec![GgufCandidate {
-                name: p
-                    .file_stem()
-                    .and_then(|x| x.to_str())
-                    .unwrap_or("bokka-local")
-                    .to_string(),
-                bytes: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
-                path: p.clone(),
-            }],
-            None => discover_gguf(&super::default_gguf_roots(
-                self.cfg.home.as_deref(),
-                self.cfg.models_dir.as_deref(),
-            )),
+        inputs.gguf = match s.gguf_override.clone() {
+            Some(p) => tokio::task::spawn_blocking(move || {
+                gguf_candidate_from_path(&p).into_iter().collect()
+            })
+            .await
+            .unwrap_or_default(),
+            None => {
+                let roots = super::default_gguf_roots(
+                    self.cfg.home.as_deref(),
+                    self.cfg.models_dir.as_deref(),
+                );
+                tokio::task::spawn_blocking(move || discover_gguf(&roots))
+                    .await
+                    .unwrap_or_default()
+            }
         };
         (inputs, reuse)
     }
@@ -480,5 +580,129 @@ impl Supervisor {
             "llama-server",
             "llama-server が応答しないため再起動を待っています",
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resident::read_status;
+
+    fn test_cfg(dir: &std::path::Path) -> SupervisorConfig {
+        SupervisorConfig {
+            state_dir: dir.join("state"),
+            config_path: dir.join("bokka.kdl"),
+            models_dir: Some(dir.join("models")),
+            home: Some(dir.join("home")),
+            settings: ResidentSettings {
+                enabled: true,
+                port: 39_999,
+                idle_ttl_secs: 0,
+                override_url: Some("http://127.0.0.1:1".into()),
+                gguf_override: None,
+            },
+            poll_interval: Duration::from_secs(60),
+        }
+    }
+
+    #[tokio::test]
+    async fn gguf_override_rejects_mmproj_and_embedding_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mmproj = tmp.path().join("mmproj-plamo-3-8b.gguf");
+        std::fs::write(&mmproj, b"fake").unwrap();
+
+        let mut cfg = test_cfg(tmp.path());
+        cfg.settings.override_url = None;
+        cfg.settings.gguf_override = Some(mmproj);
+        let sup = Supervisor {
+            cfg,
+            child: None,
+            failures: 0,
+            next_spawn_at: None,
+            lms_attempted: false,
+            idle_at_secs: None,
+            last_written: None,
+        };
+        let (inputs, _) = sup.observe().await;
+        assert!(
+            inputs.gguf.is_empty(),
+            "VP_BOKKA_GGUF が mmproj を指すときは候補から除外すべき: {:?}",
+            inputs.gguf
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_in_flight_tick_promptly_and_writes_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        // accept するが一切応答しない TCP サーバーで tick() 内の probe (1500ms) を意図的にブロックさせる
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _hold = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let mut cfg = test_cfg(tmp.path());
+        cfg.settings.override_url = Some(format!("http://127.0.0.1:{port}"));
+        let state_dir = cfg.state_dir.clone();
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(run(cfg, rx));
+
+        // tick() が stalled probe に入るのを待ってから shutdown を送る
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = tx.send(true);
+
+        // PROBE_TIMEOUT (1500ms) を待たずに即座に中断・Stopped 書き込みまで完了すること
+        tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("1500ms の probe 完了を待たずに tick を即キャンセルして終了すべき")
+            .unwrap();
+
+        let st = read_status(&state_dir).expect("resident.json が書かれていること");
+        assert_eq!(st.state, ResidentState::Stopped);
+    }
+
+    #[tokio::test]
+    async fn concurrent_supervisor_yields_without_clobbering_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg1 = test_cfg(tmp.path());
+        cfg1.poll_interval = Duration::from_secs(60);
+        let cfg2 = cfg1.clone();
+        let state_dir = cfg1.state_dir.clone();
+
+        let (tx1, rx1) = watch::channel(false);
+        let t1 = tokio::spawn(run(cfg1, rx1));
+
+        // t1 が初回ステータスを書いた後に、手動で Ready マーカーを書いておく
+        for _ in 0..40 {
+            if read_status(&state_dir).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let mut marker = ResidentStatus::new(ResidentState::Ready, "llama-server", "owner-active");
+        marker.endpoint = Some("http://127.0.0.1:39999".into());
+        write_status(&state_dir, &marker).unwrap();
+
+        // 2 本目の supervisor を起動してすぐ止めても、1 本目の resident.json を上書きしないこと
+        let (tx2, rx2) = watch::channel(false);
+        let t2 = tokio::spawn(run(cfg2, rx2));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = tx2.send(true);
+        t2.await.unwrap();
+
+        let after_second = read_status(&state_dir).expect("status preserved");
+        assert_eq!(
+            after_second.message, "owner-active",
+            "待機側 supervisor が稼働中オーナーの resident.json を壊してはならない: {after_second:?}"
+        );
+        assert_eq!(after_second.state, ResidentState::Ready);
+
+        let _ = tx1.send(true);
+        t1.await.unwrap();
+        assert_eq!(
+            read_status(&state_dir).unwrap().state,
+            ResidentState::Stopped
+        );
     }
 }

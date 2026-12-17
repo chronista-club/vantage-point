@@ -94,15 +94,17 @@ fn is_translate_model(lower: &str) -> bool {
 
 /// チャット（命名）に使うモデルの順位。小さいほど優先、`None` はチャットに使わない。
 ///
-/// 0. PLaMo-3 の chat / instruct（第一選択）
+/// 0. PLaMo-3 の chat / instruct / sft（第一選択）
 /// 1. その他の PLaMo（翻訳専用を除く）
 /// 2. Qwen / Gemma（次点のフォールバック）
 /// 3. その他のチャットモデル
 /// 4. 翻訳専用の PLaMo（命名の指示に従いにくいので最後）
+///
+/// Embedding / rerank 系と `mmproj`（視覚投影器）は除外（`None`）。
 #[must_use]
 pub fn chat_model_rank(id: &str) -> Option<u8> {
     let lower = id.trim().to_ascii_lowercase();
-    if lower.is_empty() || is_embedding_model_id(&lower) {
+    if lower.is_empty() || lower.contains("mmproj") || is_embedding_model_id(&lower) {
         return None;
     }
     let plamo = lower.contains("plamo");
@@ -199,6 +201,43 @@ pub fn discover_gguf(roots: &[PathBuf]) -> Vec<GgufCandidate> {
     out
 }
 
+/// 単一ファイルがチャット用 `.gguf` として有効なら [`GgufCandidate`] を組む（`mmproj`・embedding は除外）。
+#[must_use]
+pub fn gguf_candidate_from_path(path: &Path) -> Option<GgufCandidate> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let is_gguf = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    if !is_gguf {
+        return None;
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let parent = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let name = if parent.is_empty() {
+        stem
+    } else {
+        format!("{parent}/{stem}")
+    };
+    chat_model_rank(&name)?;
+    Some(GgufCandidate {
+        path: path.to_path_buf(),
+        name,
+        bytes: meta.len(),
+    })
+}
+
 fn walk_gguf(dir: &Path, depth: usize, out: &mut Vec<GgufCandidate>, visited: &mut usize) {
     if depth > GGUF_MAX_DEPTH {
         return;
@@ -211,50 +250,17 @@ fn walk_gguf(dir: &Path, depth: usize, out: &mut Vec<GgufCandidate>, visited: &m
         if *visited > GGUF_MAX_ENTRIES {
             return;
         }
-        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        let path = entry.path();
         if meta.is_dir() {
             walk_gguf(&path, depth + 1, out, visited);
             continue;
         }
-        if !meta.is_file() {
-            continue;
+        if let Some(cand) = gguf_candidate_from_path(&path) {
+            out.push(cand);
         }
-        let is_gguf = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-        if !is_gguf {
-            continue;
-        }
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_string();
-        if stem.to_ascii_lowercase().contains("mmproj") {
-            continue;
-        }
-        let parent = path
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or_default();
-        let name = if parent.is_empty() {
-            stem
-        } else {
-            format!("{parent}/{stem}")
-        };
-        if chat_model_rank(&name).is_none() {
-            continue;
-        }
-        out.push(GgufCandidate {
-            path,
-            name,
-            bytes: meta.len(),
-        });
     }
 }
 
@@ -617,6 +623,85 @@ pub fn read_status(state_dir: &Path) -> Option<ResidentStatus> {
     serde_json::from_slice(&raw).ok()
 }
 
+/// 指定 PID のプロセスが生存しているか確認する（観測不能な環境は `None`）。
+#[cfg(unix)]
+#[must_use]
+pub fn pid_alive(pid: u32) -> Option<bool> {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return Some(false);
+    };
+    if pid <= 0 {
+        return Some(false);
+    }
+    // SAFETY: signal 0 は存在確認のみで対象プロセスへシグナルを送らない
+    let r = unsafe { libc::kill(pid, 0) };
+    if r == 0 {
+        return Some(true);
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::ESRCH) => Some(false),
+        Some(libc::EPERM) => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+#[must_use]
+pub fn pid_alive(pid: u32) -> Option<bool> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const STILL_ACTIVE: u32 = 259;
+
+    if pid == 0 {
+        return Some(false);
+    }
+    // SAFETY: 取得したハンドルは同一スコープ内で必ず CloseHandle する
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(handle) => {
+                let mut code = 0u32;
+                let ok = GetExitCodeProcess(handle, &mut code).is_ok();
+                let _ = CloseHandle(handle);
+                ok.then_some(code == STILL_ACTIVE)
+            }
+            Err(e) => {
+                let raw = e.code().0 as u32;
+                let code = if raw & 0xFFFF_0000 == 0x8007_0000 {
+                    raw & 0xFFFF
+                } else {
+                    raw
+                };
+                match code {
+                    ERROR_ACCESS_DENIED => Some(true),
+                    ERROR_INVALID_PARAMETER => Some(false),
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+#[must_use]
+pub fn pid_alive(_pid: u32) -> Option<bool> {
+    None
+}
+
+/// `supervisor_pid` の生存を検証し、supervisor が死んでいるのに `Ready` 等のまま残った状態を
+/// `Stopped` に正規化して生存判定（`Option<bool>`）を返す。
+pub fn normalize_status_liveness(status: &mut ResidentStatus) -> Option<bool> {
+    let alive = status.supervisor_pid.and_then(pid_alive);
+    if alive == Some(false) && status.state != ResidentState::Stopped {
+        status.message = format!("（記録時点: {}）{}", status.state.label(), status.message);
+        status.state = ResidentState::Stopped;
+    }
+    alive
+}
+
 // ── プロセス内の共有（daemon の watcher が同じプロセスの常駐を見つける） ────────────────────
 
 static CURRENT_ENDPOINT: RwLock<Option<String>> = RwLock::new(None);
@@ -881,6 +966,22 @@ mod tests {
         );
         assert_eq!(select_chat_model(&s(&["bge-m3", "text-embedding-3"])), None);
         assert_eq!(chat_model_rank("pfnet/plamo-3-0.8b-fin-instruct"), Some(0));
+    }
+
+    #[test]
+    fn select_chat_model_excludes_mmproj_projectors() {
+        assert_eq!(chat_model_rank("mmproj-plamo-3-8b-chat"), None);
+        assert_eq!(chat_model_rank("mmproj-Qwen3-VL-4B"), None);
+        assert_eq!(chat_model_rank("mmproj-model-f16"), None);
+        assert_eq!(
+            select_chat_model(&s(&["mmproj-plamo-3-8b-chat", "qwen3-4b"])).as_deref(),
+            Some("qwen3-4b")
+        );
+        assert_eq!(
+            select_chat_model(&s(&["mmproj-Qwen3-VL-4B", "llama-3.2-3b"])).as_deref(),
+            Some("llama-3.2-3b")
+        );
+        assert_eq!(select_chat_model(&s(&["mmproj-model-f16", "bge-m3"])), None);
     }
 
     #[test]

@@ -589,21 +589,13 @@ pub struct StatusReport {
 async fn status_report(bokka: &Bokka) -> StatusReport {
     use vp_bokka::resident;
     let state_dir = crate::config::vp_state_dir();
-    let mut overview =
+    let overview =
         vp_bokka::overview::load_overview(bokka.env(), &state_dir, dirs::home_dir().as_deref());
     let supervisor_alive = overview
         .resident
         .as_ref()
         .and_then(|s| s.supervisor_pid)
-        .and_then(vp_chains::liveness::pid_alive);
-    // supervisor が死んでいるのに Ready のままの古い状態は信じない。
-    if supervisor_alive == Some(false)
-        && let Some(st) = overview.resident.as_mut()
-        && st.state != resident::ResidentState::Stopped
-    {
-        st.message = format!("（記録時点: {}）{}", st.state.label(), st.message);
-        st.state = resident::ResidentState::Stopped;
-    }
+        .and_then(resident::pid_alive);
     let settings = resident::ResidentSettings::from_env();
     let target = resident::resolve_infer_base_url(
         settings.override_url.as_deref(),
@@ -719,22 +711,21 @@ pub fn format_status(r: &StatusReport) -> String {
 async fn serve(bokka: &Bokka) -> Result<()> {
     use vp_bokka::resident::{self, supervisor};
     let state_dir = crate::config::vp_state_dir();
-    if let Some(st) = resident::read_status(&state_dir)
-        && let Some(pid) = st.supervisor_pid
-        && pid != std::process::id()
-        && st.state != resident::ResidentState::Stopped
-        && vp_chains::liveness::pid_alive(pid) == Some(true)
-    {
+    let Some(lock) = supervisor::try_acquire_lock(&state_dir)? else {
+        let pid_note = resident::read_status(&state_dir)
+            .and_then(|s| s.supervisor_pid)
+            .map(|p| format!("pid {p}、"))
+            .unwrap_or_default();
         anyhow::bail!(
-            "別の supervisor（pid {pid}、daemon の可能性）が常駐を管理しています。二重に回さないため終了します（vp bokka status で確認）"
+            "別の supervisor（{pid_note}daemon または別 serve の可能性）が常駐を管理しています。二重に回さないため終了します（vp bokka status で確認）"
         );
-    }
+    };
     let mut cfg = supervisor::SupervisorConfig::from_env(state_dir);
     cfg.config_path = bokka.env().config_path.clone();
     cfg.models_dir = Some(bokka.env().models_dir.clone());
     let (tx, rx) = tokio::sync::watch::channel(false);
     println!("歩荷くんの常駐を開始します（Ctrl-C で停止）。状態: vp bokka status");
-    let task = tokio::spawn(supervisor::run(cfg, rx));
+    let task = tokio::spawn(supervisor::run_with_lock(cfg, Some(lock), rx));
     tokio::signal::ctrl_c().await?;
     let _ = tx.send(true);
     let _ = task.await;

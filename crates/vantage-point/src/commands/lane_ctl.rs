@@ -384,27 +384,55 @@ pub struct AutoRenameOptions<'a> {
     pub proposed: Option<&'a str>,
 }
 
+fn normalize_lane_path(path: &Path) -> String {
+    let raw = Config::normalize_path(path).replace('\\', "/");
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// `VP_REPO` / `VP_LANE` が無い環境（R-Peek `Chains` の隔離 worker や通常の端末）で、
 /// カレントディレクトリから `<repo>/lead` または `<repo>/lane/<slug>` を解決する（calculation）。
 fn infer_lane_from_cwd(cwd: &Path, config: &Config) -> Option<String> {
-    let normalized = cwd.to_string_lossy().replace('\\', "/");
+    let normalized = normalize_lane_path(cwd);
+    let world_norm = normalize_lane_path(Path::new(&crate::resolve::world_dir()));
+    if normalized == world_norm || normalized.starts_with(&format!("{world_norm}/")) {
+        return Some(format!(
+            "{}/{}",
+            crate::resolve::WORLD_REPO_NAME,
+            vp_paths::ROOT_LANE_NAME
+        ));
+    }
     if let Some((repo_root_str, rest)) = normalized.split_once("/.vp/lanes/") {
         let slug = rest.split('/').next().filter(|s| !s.is_empty())?;
-        let repo_root = Path::new(repo_root_str);
+        let repo_root_norm = normalize_lane_path(Path::new(repo_root_str));
         let repo_name = config
             .repos
             .iter()
-            .find(|r| Path::new(&r.path) == repo_root)
+            .find(|r| normalize_lane_path(Path::new(&r.path)) == repo_root_norm)
             .map(|r| r.name.clone())
-            .or_else(|| repo_root.file_name()?.to_str().map(str::to_string))?;
+            .or_else(|| {
+                Path::new(&repo_root_norm)
+                    .file_name()?
+                    .to_str()
+                    .map(str::to_string)
+            })?;
         return Some(format!("{repo_name}/lane/{slug}"));
     }
     let matched = config
         .repos
         .iter()
-        .filter(|r| cwd.starts_with(&r.path))
-        .max_by_key(|r| r.path.len())?;
-    Some(format!("{}/{}", matched.name, vp_paths::ROOT_LANE_NAME))
+        .filter_map(|r| {
+            let repo_norm = normalize_lane_path(Path::new(&r.path));
+            let matches =
+                normalized == repo_norm || normalized.starts_with(&format!("{repo_norm}/"));
+            matches.then_some((repo_norm.len(), &r.name))
+        })
+        .max_by_key(|(len, _)| *len)?;
+    Some(format!("{}/{}", matched.1, vp_paths::ROOT_LANE_NAME))
 }
 
 /// `session_auto_title` へ送る payload（calculation）。
@@ -516,6 +544,30 @@ mod tests {
             )
             .as_deref(),
             Some("vantage-point/lane/bokka-resident-title")
+        );
+        // vp repos rename でディレクトリ名と異なる登録名 + 末尾スラッシュ付きパスでも解決できること
+        let mut renamed_cfg = Config::default();
+        renamed_cfg.repos.push(RepoConfig {
+            name: "vp-custom".into(),
+            path: "/repos/vantage-point/".into(),
+            enabled: true,
+        });
+        assert_eq!(
+            infer_lane_from_cwd(Path::new("/repos/vantage-point/crates"), &renamed_cfg).as_deref(),
+            Some("vp-custom/lead")
+        );
+        assert_eq!(
+            infer_lane_from_cwd(
+                Path::new("/repos/vantage-point/.vp/lanes/sub-a"),
+                &renamed_cfg
+            )
+            .as_deref(),
+            Some("vp-custom/lane/sub-a")
+        );
+        let world_path = crate::resolve::world_dir();
+        assert_eq!(
+            infer_lane_from_cwd(Path::new(&world_path), &renamed_cfg).as_deref(),
+            Some("world/lead")
         );
         assert_eq!(infer_lane_from_cwd(Path::new("/unrelated/dir"), &cfg), None);
     }

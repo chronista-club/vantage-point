@@ -973,7 +973,9 @@ impl LanePool {
         addr: &LaneAddress,
         key: SessionKey,
     ) -> Option<std::sync::Arc<crate::repo::session_title_watcher::SessionTitleHandle>> {
-        if let Some(h) = self.title_watchers.get(&(addr.clone(), key)) {
+        if let Some(h) = self.title_watchers.get(&(addr.clone(), key))
+            && !h.is_cancelled()
+        {
             return Some(std::sync::Arc::clone(h));
         }
         let info = self.lanes.get(addr)?;
@@ -990,8 +992,12 @@ impl LanePool {
                 self.projection_notify.clone(),
             ),
         );
-        self.title_watchers
-            .insert((addr.clone(), key), std::sync::Arc::clone(&handle));
+        if let Some(prev) = self
+            .title_watchers
+            .insert((addr.clone(), key), std::sync::Arc::clone(&handle))
+        {
+            prev.cancel();
+        }
         Some(handle)
     }
 
@@ -1374,19 +1380,23 @@ impl LanePool {
             .get(addr)
             .map(|l| l.agent.clone())
             .unwrap_or_else(|| resolved.agent.clone());
-        let title_watcher = std::sync::Arc::new(
-            crate::repo::session_title_watcher::SessionTitleHandle::for_session(
-                crate::repo::session_title_watcher::SessionTitleTarget {
-                    state_dir: crate::config::vp_state_dir(),
-                    repo: addr.repo.clone(),
-                    lane: lane_label.clone(),
-                    default_agent,
-                    session: resolved.key,
-                    cwd: Some(std::path::PathBuf::from(&cwd)),
-                },
-                self.projection_notify.clone(),
-            ),
-        );
+        let title_watcher = self
+            .title_handle_for(addr, resolved.key)
+            .unwrap_or_else(|| {
+                std::sync::Arc::new(
+                    crate::repo::session_title_watcher::SessionTitleHandle::for_session(
+                        crate::repo::session_title_watcher::SessionTitleTarget {
+                            state_dir: crate::config::vp_state_dir(),
+                            repo: addr.repo.clone(),
+                            lane: lane_label.clone(),
+                            default_agent,
+                            session: resolved.key,
+                            cwd: Some(std::path::PathBuf::from(&cwd)),
+                        },
+                        self.projection_notify.clone(),
+                    ),
+                )
+            });
         let pump =
             crate::repo::conversation_pump::spawn_recovering_conversation_pump_with_title_watcher(
                 addr.to_string(),
@@ -1408,9 +1418,10 @@ impl LanePool {
             info.pid = pid;
             info.state = LaneState::Running;
         }
-        if let Some(prev) = self
-            .title_watchers
-            .insert((addr.clone(), resolved.key), title_watcher)
+        if let Some(prev) = self.title_watchers.insert(
+            (addr.clone(), resolved.key),
+            std::sync::Arc::clone(&title_watcher),
+        ) && !std::sync::Arc::ptr_eq(&prev, &title_watcher)
         {
             prev.cancel();
         }

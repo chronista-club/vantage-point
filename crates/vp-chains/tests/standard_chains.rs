@@ -586,9 +586,9 @@ esac
         lines,
         vec![
             "bokka status --json",
-            "lane rename --auto --lane vantage-point/lead --stage collect",
-            "lane rename --auto --lane vantage-point/lead --stage infer",
-            "lane rename --auto --lane vantage-point/lead --stage apply --proposed 常駐推論と母語命名",
+            "lane rename --auto --stage collect",
+            "lane rename --auto --stage infer",
+            "lane rename --auto --stage apply --proposed 常駐推論と母語命名",
         ]
     );
 }

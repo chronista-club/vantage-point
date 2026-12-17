@@ -211,7 +211,16 @@ pub(crate) async fn handle_session_auto_title(
             notify_projection(state);
         }
         if let Some(snapshot) = watcher::snapshot_from_seed(&seed) {
-            let handle = transient_handle(&target, key, true);
+            let handle: Arc<SessionTitleHandle> = if target.in_pool {
+                state
+                    .lane_pool
+                    .write()
+                    .await
+                    .title_handle_for(&target.addr, key)
+                    .unwrap_or_else(|| Arc::new(transient_handle(&target, key, true)))
+            } else {
+                Arc::new(transient_handle(&target, key, true))
+            };
             let state2 = Arc::clone(state);
             tokio::spawn(async move {
                 let out = handle

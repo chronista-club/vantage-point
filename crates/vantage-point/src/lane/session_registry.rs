@@ -1294,10 +1294,25 @@ pub fn set_auto_title_in(
     session: SessionKey,
     title: &str,
 ) -> std::io::Result<bool> {
+    set_auto_title_checked_in(base, repo, lane, default_agent, session, title, || false)
+}
+
+pub fn set_auto_title_checked_in(
+    base: &Path,
+    repo: &str,
+    lane: &str,
+    default_agent: &str,
+    session: SessionKey,
+    title: &str,
+    is_cancelled: impl FnOnce() -> bool,
+) -> std::io::Result<bool> {
     let Some(normalized) = normalize_session_title(Some(title)) else {
         return Ok(false);
     };
     let _guard = mutation_guard();
+    if is_cancelled() {
+        return Ok(false);
+    }
     let mut reg = load_in_locked(base, repo, lane, default_agent);
     let Some(entry) = reg.sessions.iter_mut().find(|s| s.key == session) else {
         return Ok(false);
@@ -1326,10 +1341,25 @@ pub fn set_auto_title_forced_in(
     session: SessionKey,
     title: &str,
 ) -> std::io::Result<bool> {
+    set_auto_title_forced_checked_in(base, repo, lane, default_agent, session, title, || false)
+}
+
+pub fn set_auto_title_forced_checked_in(
+    base: &Path,
+    repo: &str,
+    lane: &str,
+    default_agent: &str,
+    session: SessionKey,
+    title: &str,
+    is_cancelled: impl FnOnce() -> bool,
+) -> std::io::Result<bool> {
     let Some(normalized) = normalize_session_title(Some(title)) else {
         return Ok(false);
     };
     let _guard = mutation_guard();
+    if is_cancelled() {
+        return Ok(false);
+    }
     let mut reg = load_in_locked(base, repo, lane, default_agent);
     let Some(entry) = reg.sessions.iter_mut().find(|s| s.key == session) else {
         return Ok(false);
@@ -1363,6 +1393,7 @@ pub fn set_auto_title(
 }
 
 pub fn clear_in(base: &Path, repo: &str, lane: &str) -> std::io::Result<()> {
+    let _guard = mutation_guard();
     match std::fs::remove_file(registry_file_in(base, repo, lane)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         r => r,
