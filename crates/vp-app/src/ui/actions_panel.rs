@@ -480,6 +480,64 @@ pub(crate) fn compute_repo_actions_scope(
     }
 }
 
+/// Repo のローカル `atlas` 指定（非空なら最優先）と `.vp.kdl` `creo { atlas }` を重ねる（calculation）。
+/// ローカルが `Some("")`（`ATLASES` 昇格のみ解除）のときは `.vp.kdl` にフォールバックするため、
+/// `PROCs` に残した Repo の `Actions` ボタンからも `.vp.kdl` の Atlas で開ける。
+pub(crate) fn effective_repo_actions_atlas_spec(
+    local: Option<&str>,
+    manifest: Result<Option<String>, String>,
+) -> Result<Option<String>, String> {
+    if let Some(spec) = local.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some(spec.to_string()));
+    }
+    manifest
+}
+
+/// 解決済み `atlas_id` に紐付く未完了（Open）Action 件数を返す（calculation）。
+#[must_use]
+pub(crate) fn open_actions_count_for_atlas_id(
+    items: &[ActionItem],
+    atlas_id: Option<&str>,
+) -> Option<usize> {
+    let target = atlas_id?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    Some(
+        items
+            .iter()
+            .filter(|item| !item.done && item.atlas_id.as_deref() == Some(target))
+            .count(),
+    )
+}
+
+/// `ATLASES` 見出しのインラインドロワーから `Actions` ペインへジャンプするときのスコープ（calculation）。
+#[must_use]
+pub(crate) fn compute_atlas_actions_scope(
+    atlas_id: Option<&str>,
+    writable: bool,
+    display_name: &str,
+    prev_filter_atlas_id: Option<&str>,
+    prev_capture_atlas_id: Option<&str>,
+) -> RepoActionsScope {
+    match atlas_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => RepoActionsScope {
+            filter_atlas_id: Some(id.to_string()),
+            capture_atlas_id: if writable {
+                Some(id.to_string())
+            } else {
+                prev_capture_atlas_id.map(str::to_string)
+            },
+            notice: None,
+        },
+        None => RepoActionsScope {
+            filter_atlas_id: prev_filter_atlas_id.map(str::to_string),
+            capture_atlas_id: prev_capture_atlas_id.map(str::to_string),
+            notice: Some(format!("Atlas \"{display_name}\" が見つかりません")),
+        },
+    }
+}
+
 /// Repo のキャッシュ済み `creo_atlas` 指定に対応する未完了（Open）Action 件数を返す（0 syscall）。
 #[must_use]
 pub(crate) fn open_actions_count_for_atlas_spec(
@@ -497,20 +555,43 @@ pub(crate) fn open_actions_count_for_atlas_spec(
         &shell.actions_panel.optimistic_done,
         &shell.actions_panel.pending_captures,
     );
-    Some(
-        all_items
-            .iter()
-            .filter(|item| !item.done && item.atlas_id.as_deref() == Some(atlas.id.as_str()))
-            .count(),
-    )
+    open_actions_count_for_atlas_id(&all_items, Some(&atlas.id))
 }
 
 /// Repo ヘッダーの `Actions` ボタンから、Repo の Atlas に自動スコープした状態で `Actions` ペインを開く。
 pub(crate) fn open_for_repo(shell: &mut VpShell, repo_path: &str, cx: &mut Context<VpShell>) {
-    let configured = configured_repo_atlas(repo_path);
+    let local = shell
+        .ui
+        .sidebar_state
+        .processes
+        .iter()
+        .find(|p| p.path == repo_path)
+        .and_then(|p| p.atlas.clone());
+    let configured =
+        effective_repo_actions_atlas_spec(local.as_deref(), configured_repo_atlas(repo_path));
     let scope = compute_repo_actions_scope(
         configured,
         &shell.ui.sidebar_state.activity.actions_atlases,
+        shell.actions_panel.filter_atlas_id.as_deref(),
+        shell.actions_panel.capture_atlas_id.as_deref(),
+    );
+    shell.select_section(super::NavSection::Actions, cx);
+    shell.actions_panel.filter_atlas_id = scope.filter_atlas_id;
+    shell.actions_panel.capture_atlas_id = scope.capture_atlas_id;
+    shell.actions_panel.scoped_repo_notice = scope.notice;
+    cx.notify();
+}
+
+/// `ATLASES` グループ見出しのドロワーから、その Atlas にスコープした状態で `Actions` ペインを開く。
+pub(crate) fn open_for_atlas(
+    shell: &mut VpShell,
+    identity: &super::lanes_atlases::AtlasIdentity,
+    cx: &mut Context<VpShell>,
+) {
+    let scope = compute_atlas_actions_scope(
+        identity.atlas_id.as_deref(),
+        identity.writable,
+        &identity.name,
         shell.actions_panel.filter_atlas_id.as_deref(),
         shell.actions_panel.capture_atlas_id.as_deref(),
     );
@@ -582,7 +663,7 @@ pub(crate) fn resolve_import_chat_session(
     }
 }
 
-fn import_action_to_active_chat(
+pub(crate) fn import_action_to_active_chat(
     shell: &mut VpShell,
     action_id: &str,
     action_text: &str,
@@ -719,7 +800,11 @@ pub(crate) fn trigger_actions_refresh(shell: &mut VpShell, cx: &mut Context<VpSh
     cx.notify();
 }
 
-fn toggle_item_done_and_persist(shell: &mut VpShell, item_id: String, cx: &mut Context<VpShell>) {
+pub(crate) fn toggle_item_done_and_persist(
+    shell: &mut VpShell,
+    item_id: String,
+    cx: &mut Context<VpShell>,
+) {
     let act = &shell.ui.sidebar_state.activity;
     let scope = act.actions_scope.clone();
     let current = effective_actions(
@@ -1717,6 +1802,94 @@ mod tests {
         assert_eq!(
             configured_repo_atlas(repo),
             Ok(Some("vantage-point".into()))
+        );
+    }
+
+    #[test]
+    fn open_actions_count_for_atlas_id_counts_only_open_items_for_resolved_atlas() {
+        let mk = |id: &str, atlas_id: &str, done: bool| ActionItem {
+            id: id.into(),
+            atlas_id: Some(atlas_id.into()),
+            kind: None,
+            locked: None,
+            client_id: None,
+            text: id.into(),
+            done,
+            bucket: "nexts".into(),
+            order: id.into(),
+        };
+        let items = vec![
+            mk("1", "atl-vp", false),
+            mk("2", "atl-vp", true),
+            mk("3", "atl-creo", false),
+        ];
+        assert_eq!(open_actions_count_for_atlas_id(&items, None), None);
+        assert_eq!(open_actions_count_for_atlas_id(&items, Some("  ")), None);
+        assert_eq!(
+            open_actions_count_for_atlas_id(&items, Some("atl-vp")),
+            Some(1)
+        );
+        assert_eq!(
+            open_actions_count_for_atlas_id(&items, Some("atl-empty")),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn effective_repo_actions_atlas_spec_prefers_non_empty_local_and_falls_back_to_manifest() {
+        assert_eq!(
+            effective_repo_actions_atlas_spec(Some("atl-vp"), Err("bad kdl".into())),
+            Ok(Some("atl-vp".into()))
+        );
+        assert_eq!(
+            effective_repo_actions_atlas_spec(Some(""), Ok(Some("from-manifest".into()))),
+            Ok(Some("from-manifest".into())),
+            "ATLASES から外した PROCs の Repo でも .vp.kdl の Atlas で Actions ペインを開ける"
+        );
+        assert_eq!(
+            effective_repo_actions_atlas_spec(None, Ok(Some("from-manifest".into()))),
+            Ok(Some("from-manifest".into()))
+        );
+    }
+
+    #[test]
+    fn compute_atlas_actions_scope_scopes_resolved_atlas_and_keeps_prev_when_unresolved() {
+        let writable = compute_atlas_actions_scope(
+            Some("atl-vp"),
+            true,
+            "Vantage Point",
+            Some("prev-f"),
+            Some("prev-c"),
+        );
+        assert_eq!(
+            writable,
+            RepoActionsScope {
+                filter_atlas_id: Some("atl-vp".into()),
+                capture_atlas_id: Some("atl-vp".into()),
+                notice: None,
+            }
+        );
+
+        let readonly = compute_atlas_actions_scope(
+            Some("atl-ro"),
+            false,
+            "Read Only",
+            Some("prev-f"),
+            Some("prev-c"),
+        );
+        assert_eq!(readonly.filter_atlas_id.as_deref(), Some("atl-ro"));
+        assert_eq!(readonly.capture_atlas_id.as_deref(), Some("prev-c"));
+        assert_eq!(readonly.notice, None);
+
+        let unresolved =
+            compute_atlas_actions_scope(None, false, "Ghost Atlas", Some("prev-f"), Some("prev-c"));
+        assert_eq!(unresolved.filter_atlas_id.as_deref(), Some("prev-f"));
+        assert_eq!(unresolved.capture_atlas_id.as_deref(), Some("prev-c"));
+        assert!(
+            unresolved
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Ghost Atlas"))
         );
     }
 }

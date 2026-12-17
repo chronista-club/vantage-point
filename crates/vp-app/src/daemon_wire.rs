@@ -43,6 +43,10 @@ pub struct RepoInfo {
     pub state: RepoStatus,
     #[serde(default)]
     pub active_lane: Option<String>,
+    /// Lanes `ATLASES` 昇格のローカル設定（daemon の `repos.kdl` `atlas` 属性）。`None` = `.vp.kdl` に従う、
+    /// `Some("")` = 明示的に解除、それ以外 = その Atlas 指定で昇格。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atlas: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]

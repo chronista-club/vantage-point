@@ -217,6 +217,7 @@ mod tests {
                     name: name.to_string(),
                     path: path.to_string(),
                     enabled: true,
+                    atlas: None,
                 })
                 .collect(),
             ..Default::default()

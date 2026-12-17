@@ -1854,6 +1854,7 @@ mod tests {
             name: "stopped".into(),
             expanded: false,
             state: Some("stopped".into()),
+            atlas: None,
         });
         state
             .lanes_by_repo
@@ -1878,6 +1879,7 @@ mod tests {
             name: "live".into(),
             expanded: true,
             state: Some("running".into()),
+            atlas: None,
         });
         state
             .lanes_by_repo

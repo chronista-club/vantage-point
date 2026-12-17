@@ -68,6 +68,9 @@ pub struct RepoConfig {
     pub path: String,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// `repos.kdl` の `atlas` 属性（Lanes `ATLASES` 昇格のローカル設定、[`crate::repos_file::AtlasOverride`]）。
+    #[serde(default)]
+    pub atlas: Option<String>,
 }
 
 fn default_enabled() -> bool {
@@ -102,6 +105,7 @@ impl Config {
                     name: e.name.clone(),
                     path: e.path.clone(),
                     enabled: e.is_enabled(),
+                    atlas: e.atlas.clone(),
                 })
                 .collect();
         }
@@ -124,6 +128,7 @@ impl Config {
                     name: p.name.clone(),
                     path: p.path.clone(),
                     enabled: if p.enabled { None } else { Some(false) },
+                    atlas: p.atlas.clone(),
                 })
                 .collect(),
         };

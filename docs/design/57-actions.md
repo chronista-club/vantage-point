@@ -487,3 +487,17 @@ Memory: `mem_1Ci6gTED4r5JnMDivWCFAA`。
   - アクティブ lane で TUI Console ペインが solo 表示中でも、同 lane に GUI Chat セッションがあれば `click_session_tab(..., TabClick::Solo, ...)` で pane layout ごと切り替えて Composer を確実に表示する。
 
 Status: 実装済み（実機確認待ち）。
+
+## 2026-12-17 — `ATLASES` 見出し直結のインライン Actions ドロワー
+
+裁定: `Lanes` サイドバーの `ATLASES` 昇格層（[design 97](./97-lanes-four-layers.md)）では、同じ Creo Atlas に属する兄弟 Repo が 1 つのグループ枠に並ぶため、個別 Repo カードごとに `Actions` ボタンを繰り返さず、**Atlas グループ見出し右端に `Actions`（Phosphor `Tray`、未完了件数があれば `Actions · N`）を 1 つだけ置く**。
+Memory: `mem_1Ci6nNNwjUsd4Dhep2y7Xu`。
+
+- **インライン `Actions` ドロワー（`lanes_atlases::render_atlas_inline_actions_drawer`）**:
+  - 見出しの `Actions` を押すと左サイドバーを切り替えず、その Atlas 見出しの直下にインラインで開閉する（同時に 1 グループのみ。開くと折りたたみ中のグループも自動展開する）。
+  - `Lanes` 画面のまま兄弟 Repo を見渡しながら、① その Atlas への Quick Capture（`persist_capture` 合流）、② 未完了 Action 一覧（`open_atlas_actions_sorted`: `BUCKET_DEFS` 順 → `order` → `id`）の完了トグル（`toggle_item_done_and_persist`）、③ アクティブ lane の Chat Composer への `取り込む`（Phosphor `Chat`、`import_action_to_active_chat` / `append_action_to_draft` 共通化）、④ `Actions ペインで開く`（`open_for_atlas`）をすべて行える。
+- **重複ボタンの削減**:
+  - `ATLASES` グループ内の Selected Repo カード 2 段目ヘッダーからは `Actions` を外し、`+`（Sub-lane 追加）と `⏸`（一時停止）の 2 ボタンのみとする（`focus_repo_header_actions_for(true)`）。
+  - 未昇格 `PROCs` に残る Selected Repo カードは従来どおり `Actions` / `+` / `⏸` を維持する（ローカルで `ATLASES` 昇格だけ解除 `atlas=""` している Repo でも、`.vp.kdl` に `creo { atlas }` があればその Atlas スコープで `Actions` ペインを開ける: `effective_repo_actions_atlas_spec`）。
+
+Status: 実装済み（実機確認待ち）。

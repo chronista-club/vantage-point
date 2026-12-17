@@ -25,6 +25,22 @@ pub enum ReposCommands {
     Enable { path: String },
     /// repo の repo 自動起動を無効化
     Disable { path: String },
+    /// Lanes サイドバー `ATLASES` への昇格（repos.kdl の `atlas` 属性、Git commit 不要）
+    ///
+    /// `<atlas>` を渡すと昇格、`--off` で `.vp.kdl` に Atlas があっても解除、`--inherit` で
+    /// ローカル設定を消して `.vp.kdl` の `creo { atlas }` に戻す。どれも無ければ現在の設定を表示。
+    Atlas {
+        /// repo の path
+        path: String,
+        /// Atlas の ID・表示名・path slug（大小文字は区別しない）
+        atlas: Option<String>,
+        /// `.vp.kdl` に Atlas があっても昇格しない
+        #[arg(long, conflicts_with_all = ["atlas", "inherit"])]
+        off: bool,
+        /// ローカル設定を消して `.vp.kdl` の `creo { atlas }` に従う
+        #[arg(long, conflicts_with_all = ["atlas", "off"])]
+        inherit: bool,
+    },
     /// 並び順を変更 (path を順に列挙)
     Reorder { paths: Vec<String> },
     /// repo を起動する (旧 `vp sp start`)
@@ -104,6 +120,32 @@ pub async fn execute(cmd: ReposCommands) -> Result<()> {
             println!("無効化: {}", path);
             Ok(())
         }
+        ReposCommands::Atlas {
+            path,
+            atlas,
+            off,
+            inherit,
+        } => {
+            let path = resolve_dir(Some(path))?;
+            match atlas_command_value(atlas.as_deref(), off, inherit) {
+                None => {
+                    let list = client.repos_list().await?;
+                    let raw = list
+                        .iter()
+                        .find(|p| p.get("path").and_then(|v| v.as_str()) == Some(path.as_str()))
+                        .ok_or_else(|| anyhow::anyhow!("未登録の repo です: {}", path))?
+                        .get("atlas")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    println!("{}", describe_atlas_override(raw.as_deref()));
+                }
+                Some(value) => {
+                    client.repos_set_atlas(&path, value).await?;
+                    println!("{}: {}", path, describe_atlas_override(value));
+                }
+            }
+            Ok(())
+        }
         ReposCommands::Reorder { paths } => {
             client.repos_reorder(&paths).await?;
             println!("並び替え: {} 件", paths.len());
@@ -120,6 +162,30 @@ pub async fn execute(cmd: ReposCommands) -> Result<()> {
             println!("停止: {}", name);
             Ok(())
         }
+    }
+}
+
+/// `vp repos atlas` の引数 → daemon に渡す値（calculation）。外側の `None` = 表示だけ。
+fn atlas_command_value(atlas: Option<&str>, off: bool, inherit: bool) -> Option<Option<&str>> {
+    if inherit {
+        Some(None)
+    } else if off {
+        Some(Some(""))
+    } else {
+        atlas.map(Some)
+    }
+}
+
+/// ローカル設定の運び形を人向けの 1 行にする（calculation）。
+fn describe_atlas_override(raw: Option<&str>) -> String {
+    match crate::repos_file::AtlasOverride::from_raw(raw) {
+        crate::repos_file::AtlasOverride::Inherit => {
+            "atlas: (.vp.kdl の creo { atlas } に従う)".to_string()
+        }
+        crate::repos_file::AtlasOverride::OptOut => {
+            "atlas: (解除 — ATLASES に昇格しない)".to_string()
+        }
+        crate::repos_file::AtlasOverride::Promote(spec) => format!("atlas: {spec}"),
     }
 }
 
@@ -148,5 +214,23 @@ mod tests {
             !explicit.starts_with(r"\\?\"),
             "verbatim prefix が付いた: {explicit}"
         );
+    }
+
+    #[test]
+    fn atlas_command_value_maps_flags_to_three_states() {
+        assert_eq!(atlas_command_value(None, false, false), None, "表示だけ");
+        assert_eq!(
+            atlas_command_value(Some("creo"), false, false),
+            Some(Some("creo"))
+        );
+        assert_eq!(atlas_command_value(None, true, false), Some(Some("")));
+        assert_eq!(atlas_command_value(None, false, true), Some(None));
+    }
+
+    #[test]
+    fn describe_atlas_override_names_each_state() {
+        assert!(describe_atlas_override(None).contains(".vp.kdl"));
+        assert!(describe_atlas_override(Some("")).contains("解除"));
+        assert_eq!(describe_atlas_override(Some("creo")), "atlas: creo");
     }
 }

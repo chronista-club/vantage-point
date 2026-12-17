@@ -479,6 +479,7 @@ mod tests {
             path: "/repos/vp".into(),
             expanded: true,
             state: Some("running".into()),
+            atlas: None,
         });
         state
             .lanes_by_repo
@@ -507,6 +508,7 @@ mod tests {
             path: "/repos/vp".into(),
             expanded: true,
             state: Some("running".into()),
+            atlas: None,
         });
         state.lanes_by_repo.insert(
             "/repos/vp".into(),

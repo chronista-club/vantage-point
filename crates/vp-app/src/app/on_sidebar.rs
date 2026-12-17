@@ -403,6 +403,26 @@ pub(crate) fn sidebar_ipc(
             }
         });
     }
+    if let Some((repo_path, atlas)) = outcome.set_atlas_request {
+        let proxy = async_action_proxy.clone();
+        let conn = boot.daemon_conn.clone();
+        boot.rt_handle.spawn(async move {
+            let control = match conn.control().await {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!("set_repo_atlas: {}", e);
+                    return;
+                }
+            };
+            if let Err(e) = control.set_repo_atlas(&repo_path, atlas.as_deref()).await {
+                tracing::warn!("set_repo_atlas failed for {}: {}", repo_path, e);
+            }
+            // 成否どちらでも daemon の正本で写しを上書きする（失敗時は楽観更新が戻る）
+            if let Ok(repos) = fetch_repos(&control).await {
+                let _ = proxy.send_event(AppEvent::ReposLoaded(repos));
+            }
+        });
+    }
     if let Some(order) = outcome.reorder_request {
         let proxy = async_action_proxy.clone();
         let conn = boot.daemon_conn.clone();
