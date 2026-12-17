@@ -224,6 +224,42 @@ pub(crate) fn build_external_targets(urls: &[LaneLocalUrl]) -> Vec<ExternalTarge
         .collect()
 }
 
+/// ディスク上の `lane-local-urls.json` から probe 対象 lane の URL 定義を読み込む。
+/// URL が全削除された lane（`Ok(vec![])`）も空ベクタとして返し、旧キャッシュを確実に破棄させる。
+#[must_use]
+pub(crate) fn load_disk_entries_for_targets(
+    state_path: &std::path::Path,
+    targets: &[LiveLaneTarget],
+) -> Vec<(LiveLaneTarget, Vec<crate::local_urls::Entry>)> {
+    let mut pairs = Vec::new();
+    for lane in targets {
+        if let Ok(entries) = crate::local_urls::load(state_path, &lane.repo_path, &lane.lane_name) {
+            pairs.push((lane.clone(), entries));
+        }
+    }
+    pairs
+}
+
+/// 非同期 probe バッチの結果を `disk_probed_urls` キャッシュへ反映する。
+pub(crate) fn apply_disk_probed_batch(
+    disk_probed_urls: &mut HashMap<(String, String), Vec<LaneLocalUrl>>,
+    live_lanes: &[LiveLaneTarget],
+    probed: HashMap<(String, String), Vec<LaneLocalUrl>>,
+) {
+    for (key, urls) in probed {
+        if live_lanes
+            .iter()
+            .any(|l| l.repo_path == key.0 && l.address == key.1)
+        {
+            if urls.is_empty() {
+                disk_probed_urls.remove(&key);
+            } else {
+                disk_probed_urls.insert(key, urls);
+            }
+        }
+    }
+}
+
 /// Pure state machine governing lazy hub startup, first-open `EditorMode::On` policy,
 /// manual physical hardware (`ROTO / LNX`) ON/OFF lifecycle, and `VpShell` active lane
 /// synchronization for the Review dock's default lane.
@@ -417,13 +453,14 @@ impl RrailInspectorView {
     ) {
         live_lanes.sort();
         live_lanes.dedup();
-        self.disk_probed_urls.retain(|(rp, addr), _| {
-            live_lanes
-                .iter()
-                .any(|l| l.repo_path == *rp && l.address == *addr)
-        });
         self.sidebar_urls =
             extract_sidebar_local_urls(&live_lanes, sidebar_entries, sidebar_probes);
+        self.disk_probed_urls.retain(|(rp, addr), _| {
+            !self.sidebar_urls.contains_key(&(rp.clone(), addr.clone()))
+                && live_lanes
+                    .iter()
+                    .any(|l| l.repo_path == *rp && l.address == *addr)
+        });
         self.live_lanes = live_lanes;
         self.recompute_external_targets(cx);
         if self.lifecycle.hub_started {
@@ -484,23 +521,15 @@ impl RrailInspectorView {
         rt.spawn(async move {
             let state_path = vp_paths::vp_state_dir().join("lane-local-urls.json");
             let loaded = rt_inner
-                .spawn_blocking(move || {
-                    let mut pairs = Vec::new();
-                    for lane in targets {
-                        if let Ok(entries) =
-                            crate::local_urls::load(&state_path, &lane.repo_path, &lane.lane_name)
-                            && !entries.is_empty()
-                        {
-                            pairs.push((lane, entries));
-                        }
-                    }
-                    pairs
-                })
+                .spawn_blocking(move || load_disk_entries_for_targets(&state_path, &targets))
                 .await
                 .unwrap_or_default();
 
+            let mut map: HashMap<(String, String), Vec<LaneLocalUrl>> = HashMap::new();
             let mut set = tokio::task::JoinSet::new();
             for (lane, entries) in loaded {
+                map.entry((lane.repo_path.clone(), lane.address.clone()))
+                    .or_default();
                 for entry in entries {
                     let repo_path = lane.repo_path.clone();
                     let address = lane.address.clone();
@@ -523,7 +552,6 @@ impl RrailInspectorView {
                 }
             }
 
-            let mut map: HashMap<(String, String), Vec<LaneLocalUrl>> = HashMap::new();
             while let Some(res) = set.join_next().await {
                 if let Ok((key, url)) = res {
                     map.entry(key).or_default().push(url);
@@ -538,15 +566,7 @@ impl RrailInspectorView {
                     if view.probe_gen != generation {
                         return;
                     }
-                    for (key, urls) in probed {
-                        if view
-                            .live_lanes
-                            .iter()
-                            .any(|l| l.repo_path == key.0 && l.address == key.1)
-                        {
-                            view.disk_probed_urls.insert(key, urls);
-                        }
-                    }
+                    apply_disk_probed_batch(&mut view.disk_probed_urls, &view.live_lanes, probed);
                     view.recompute_external_targets(cx);
                 });
             }
@@ -1001,6 +1021,77 @@ mod tests {
         assert!(
             cfg.decks_dir.is_none(),
             "既定の ~/.config/creo/decks を使う"
+        );
+    }
+
+    #[test]
+    fn disk_probe_clears_cached_urls_when_lane_entries_deleted_on_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join("lane-local-urls.json");
+        let lane = LiveLaneTarget {
+            repo_path: "/repos/vp".into(),
+            address: "vp/lane/web".into(),
+            lane_name: "web".into(),
+        };
+        let live = vec![lane.clone()];
+
+        // Initially register 1 URL on disk and cache it as responding in `disk_probed_urls`.
+        let entry = crate::local_urls::Entry {
+            id: "dev".into(),
+            label: "Vite".into(),
+            url: "http://127.0.0.1:5173".into(),
+        };
+        crate::local_urls::save(
+            &state_path,
+            &lane.repo_path,
+            &lane.lane_name,
+            &[],
+            &[entry.clone()],
+        )
+        .expect("save initial url");
+
+        let mut disk_probed = HashMap::new();
+        disk_probed.insert(
+            (lane.repo_path.clone(), lane.address.clone()),
+            vec![url(
+                "vp/lane/web",
+                "dev",
+                "Vite",
+                "http://127.0.0.1:5173",
+                true,
+            )],
+        );
+        assert_eq!(
+            build_external_targets(&merge_live_lane_local_urls(
+                &live,
+                &HashMap::new(),
+                &disk_probed
+            ))
+            .len(),
+            1
+        );
+
+        // Delete all URLs for that running lane on disk (`save` with `&[]` removes the lane key).
+        crate::local_urls::save(&state_path, &lane.repo_path, &lane.lane_name, &[entry], &[])
+            .expect("delete lane urls");
+
+        // Re-running disk load + batch apply must clear the stale cached entry rather than keeping it stuck.
+        let loaded = load_disk_entries_for_targets(&state_path, &live);
+        let mut probed: HashMap<(String, String), Vec<LaneLocalUrl>> = HashMap::new();
+        for (target_lane, entries) in loaded {
+            let slot = probed
+                .entry((target_lane.repo_path, target_lane.address.clone()))
+                .or_default();
+            for e in entries {
+                slot.push(url(&target_lane.address, &e.id, &e.label, &e.url, true));
+            }
+        }
+        apply_disk_probed_batch(&mut disk_probed, &live, probed);
+
+        let merged = merge_live_lane_local_urls(&live, &HashMap::new(), &disk_probed);
+        assert!(
+            build_external_targets(&merged).is_empty(),
+            "deleted disk URLs must be evicted from external targets: {disk_probed:?}"
         );
     }
 }
