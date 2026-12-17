@@ -538,8 +538,8 @@ pub enum PinReadout {
     Hidden,
     /// ピンはあるが、ホバーも選択中のピンも無い。控えめな操作ガイドを出す。
     Guide,
-    /// ピン留め済みのスロット。`hovered` はホバー由来か（false なら選択中のピン由来）。
-    Pinned { slot: usize, hovered: bool },
+    /// ピン留め済みのスロット（ホバー中、無ければ選択中のピン）。
+    Pinned { slot: usize },
     /// ホバー中の空き枠。「アクティブ Lane をピン留め」の案内を出す。
     EmptySlot { slot: usize },
 }
@@ -555,19 +555,13 @@ pub fn resolve_pin_readout(
     let is_filled = |slot: usize| filled.get(slot).copied().unwrap_or(false);
     if let Some(slot) = hovered.filter(|slot| *slot < filled.len()) {
         return if is_filled(slot) {
-            PinReadout::Pinned {
-                slot,
-                hovered: true,
-            }
+            PinReadout::Pinned { slot }
         } else {
             PinReadout::EmptySlot { slot }
         };
     }
     if let Some(slot) = active.filter(|slot| is_filled(*slot)) {
-        return PinReadout::Pinned {
-            slot,
-            hovered: false,
-        };
+        return PinReadout::Pinned { slot };
     }
     if filled.iter().any(|f| *f) {
         PinReadout::Guide
@@ -1023,10 +1017,7 @@ mod tests {
         let filled = [true, false, true, false, false, false, false, false];
         assert_eq!(
             resolve_pin_readout(Some(2), Some(0), &filled),
-            PinReadout::Pinned {
-                slot: 2,
-                hovered: true
-            }
+            PinReadout::Pinned { slot: 2 }
         );
         // ホバーが空き枠なら、選択中のピンがあっても空き枠の案内
         assert_eq!(
@@ -1040,10 +1031,7 @@ mod tests {
         let filled = [true, false, true, false, false, false, false, false];
         assert_eq!(
             resolve_pin_readout(None, Some(2), &filled),
-            PinReadout::Pinned {
-                slot: 2,
-                hovered: false
-            }
+            PinReadout::Pinned { slot: 2 }
         );
         // 選択中が空き枠を指していても（ありえないが）ピン扱いしない
         assert_eq!(

@@ -1176,6 +1176,13 @@ impl LanesPanelState {
         }
     }
 
+    /// ピンストリップのホバーを忘れる（action）。セクション切替・サイドバー開閉でデッキが描かれなくなると、
+    /// セルの `on_hover(false)` は届かない（gpui の hover は描かれている要素の出入りでしか発火しない）。
+    /// 残すと次に開いた時に `✕` が出たまま・フォーカス帯が古いスロットを指したままになる。
+    pub(crate) fn forget_pin_hover(&mut self) {
+        self.hovered_pin_slot = None;
+    }
+
     pub(crate) fn clear_confirmations(&mut self) {
         self.sub_menu.clear();
         self.atlases.menu_repo = None;
@@ -3653,7 +3660,7 @@ fn render_pin_readout(
                 },
                 to_rgba(theme.text_tertiary),
             )),
-        PinReadout::Pinned { slot, .. } => {
+        PinReadout::Pinned { slot } => {
             let target = slot_targets.get(slot).copied().flatten()?;
             let slot_state = inspect_pin_deck_slot(
                 &shell.ui.sidebar_state,
@@ -8665,6 +8672,36 @@ mod tests {
         // 空白だけの now は無いものとして扱う
         let line = build_lane_status_line(working, Some("  ".into()), 0, false);
         assert_eq!(line.now, None);
+    }
+
+    #[test]
+    fn pin_repo_display_name_prefers_vp_kdl_name_then_repo_side_of_parts() {
+        use super::super::repo_icon::RepoBadge;
+        let plain = RepoBadge::default();
+        // root ピン: parts = (Repo 表示名, セッション名)
+        assert_eq!(
+            pin_repo_display_name(&plain, ("Vantage Point".into(), Some("設計".into())), true),
+            "Vantage Point"
+        );
+        // sub-lane ピン: parts = (lane / セッション名, Repo 表示名)
+        assert_eq!(
+            pin_repo_display_name(&plain, ("fix-auth".into(), Some("Creo Ui".into())), false),
+            "Creo Ui"
+        );
+        // Repo 名が引けない sub-lane は 1 つ目に倒す
+        assert_eq!(
+            pin_repo_display_name(&plain, ("fix-auth".into(), None), false),
+            "fix-auth"
+        );
+        // `.vp.kdl` の name が最優先
+        let named = RepoBadge {
+            name: Some("VP".into()),
+            ..RepoBadge::default()
+        };
+        assert_eq!(
+            pin_repo_display_name(&named, ("fix-auth".into(), Some("Creo Ui".into())), false),
+            "VP"
+        );
     }
 
     #[test]

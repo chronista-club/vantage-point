@@ -35,8 +35,8 @@ Memory: mem_1Ci73dfoRHG2xy1p8cLqQQ。以前の `4×2` グリッドは狭いマ�
   - 中央に Repo アイコン 20px（`.vp.kdl` の画像 / 組み込み / Luau。無い Repo は表示名の最初の英数字のモノグラム
     = `pin_monogram`）。選択中・ホバー中は 1.0、それ以外は 0.72（`pin_icon_alpha`）。拍は取らない（8 個が同時に脈打たないように）
   - sub-lane のピンはアイコン右下に 9px の角丸 `S` バッジ。Lead のピンはアイコン単体（同じ Repo の Lead と sub-lane を並べた時の見分け）
-  - 左上に極小のトラック番号 `1..8`（選択中はピン固有色、非選択は `text_tertiary`）
-  - 下辺 2px のバー = ピン固有色（選択中は solid、非選択・offline は 0.28）。ピンの識別色はここだけ
+  - 左上に極小のトラック番号 `1..8`（選択中はピン固有色、非選択は `text_tertiary` × 地の明度 `meta_alpha`）
+  - 下辺 2px のバー = ピン固有色（選択中は solid、非選択・offline は 0.28）。セルの中でピン固有色を使うのは、このバーと選択中のトラック番号だけ
   - **外枠 = 状態**（`pin_deck_cell_border_tone` / `pin_border_tone_alpha`）。優先順は offline → needs_you → working → ready → 待機:
 
     | 状態 | 色 | 不透明度（選択中 / 非選択） |
@@ -58,7 +58,7 @@ Memory: mem_1Ci73dfoRHG2xy1p8cLqQQ。以前の `4×2` グリッドは狭いマ�
   `ready` = `semantic_success` / `idle`・`offline` = `text_tertiary`）。ホバー中の空き枠は「アクティブ Lane をピン留め」。
   ピンが 1 つも無くホバーも無い時は帯ごと出さない（高さを使わない）
 - 維持したもの: クリックで `select_pin_by_number`、`⌘1..8` / MIDI ジャンプ、各ボタンの `aria_label`
-  （`Pin #n: <フル名> — <状態語> (⌘n)`）、offline の `opacity(0.45)`
+  （`Pin #n: <フル名> — <状態語> (⌘n)`、offline は `Pin #n: <フル名> (offline)`）、offline の `opacity(0.45)`
 
 ### `ATLASES` 昇格層（`crates/vp-app/src/ui/lanes_atlases.rs`）
 
@@ -442,7 +442,7 @@ PAUSED・`⌘K`・MIDI の順もこれに揃う。
 
 ## 通電ネオン ON / 消灯ネオン管（Q5 / Q7 = A、選択表現は案 B で最小面積化）
 
-ピン・CURRENT・PROCESSINGS のどこでも、光るのは選択中の 1 lane だけ。選択の緑は面積を最小にする
+ピン・CURRENT・PROCESSINGS のどこでも、光るのは選択中の 1 lane だけ（1×8 ピンの外枠の状態色は選択ではなく lane の状態の信号。① の節）。選択の緑は面積を最小にする
 （mako 裁定「BかAだな。Bから見てみたい」、Todo `mem_1ChzLF5sppqfVZyqd6uSXw`）。
 
 - 選択中（CURRENT・PROCESSINGS の行）: 行の面・枠・タイトルに緑は使わない。無彩色の暗面
@@ -458,7 +458,7 @@ PAUSED・`⌘K`・MIDI の順もこれに揃う。
   CURRENT のツリーの枝の通電色はそのまま
 - 選択中（1×8 ピンのセル）: 面・枠に緑は使わない。暗面は行と同じで、選択を示すのはトラック番号と下辺 2px のバーの
   ピン固有色、アイコンの不透明度 1.0。セルの外枠は選択ではなく lane の状態を表す（① の節）
-- 選択の表現とは別の信号は、選択中の行・マスの中でも自分の色を持つ: 稼働中 Subagent のドット
+- 選択の表現とは別の信号は、選択中の行の中でも自分の色を持つ: 稼働中 Subagent のドット
   （`brand_primary`、下の「子の状態・数のグルーピングドット」）と、セッションチップの選択中の 1 つ
   （`brand_primary_subtle` の面・`brand_primary` の枠・緑ティントの文字。lane ではなく session の選択）
 - 非選択: 枠を消さず、未点灯のガラス管の輪郭（`surface_border_subtle` × 0.45）と暗面（`surface_bg_subtle` × 0.28）を残す。
