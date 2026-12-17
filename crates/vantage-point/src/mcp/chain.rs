@@ -3,12 +3,14 @@
 use super::*;
 use crate::commands::chain::{ChainOp, perform, repo_root_from, resolve_notify};
 use vp_chains::driver::BeginRequest;
+use vp_chains::init::{self, InitOptions, Preset};
 
 /// `chain` tool の操作。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ChainAction {
     List,
+    Init,
     Check,
     Run,
     Status,
@@ -75,6 +77,18 @@ pub struct ChainParams {
     /// clear: 終わった run を全部消す
     #[serde(default)]
     pub settled: Option<bool>,
+    /// init: 構成（auto | rust | node | minimal、既定 auto）
+    #[serde(default)]
+    pub preset: Option<String>,
+    /// init: 出力先（repo 相対、既定 `scripts/chains`。`.vp/chains` または `.vp/tasks` なら `.vp.kdl` は変えない）
+    #[serde(default)]
+    pub dir: Option<String>,
+    /// init: 何も書かず計画だけを返す
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+    /// init: 既存の `.luau` と補助 `.rb` も上書きする
+    #[serde(default)]
+    pub force: Option<bool>,
 }
 
 fn need(v: Option<String>, what: &str) -> Result<String, McpError> {
@@ -95,6 +109,19 @@ pub(crate) fn chain_op(p: ChainParams, self_addr: Option<String>) -> Result<Chai
     };
     Ok(match p.action {
         ChainAction::List => ChainOp::List,
+        ChainAction::Init => ChainOp::Init(InitOptions {
+            preset: p
+                .preset
+                .as_deref()
+                .map_or(Ok(Preset::Auto), str::parse::<Preset>)
+                .map_err(|e| McpError::invalid_params(e, None))?,
+            dir: p
+                .dir
+                .clone()
+                .unwrap_or_else(|| init::DEFAULT_DIR.to_string()),
+            dry_run: p.dry_run.unwrap_or(false),
+            force: p.force.unwrap_or(false),
+        }),
         ChainAction::Check => ChainOp::Check {
             target: p.id.clone(),
         },
@@ -156,7 +183,7 @@ pub(crate) fn chain_op(p: ChainParams, self_addr: Option<String>) -> Result<Chai
 #[tool_router(router = chain_router, vis = "pub(crate)")]
 impl VantageMcp {
     #[tool(
-        description = "Chains (R-Peek Chains / `vp chain`): explicit Luau-defined chains and a persistent FSM. action: list | check (id or .luau path; validates in the sandbox without running) | run (id; queued on an isolated worker, returns at once) | status (optional run_id) | logs (run_id, lines) | cancel (run_id) | clear (run_id or settled=true) | begin (id, phases[], optional label/slot/ttl_secs/max_rounds: start an agent-driven run at phase 0 with a lease) | step (run_id, optional phase index-or-id, message, ttl_secs: advance and extend the lease; leaving the last phase succeeds) | reborn (run_id, message: go round the current phase once more; at the round ceiling the run pauses as `reborn`) | resume (run_id, optional rounds, message: extend the ceiling of a paused run and continue; worker runs are re-queued) | finish (run_id, message) | fail (run_id, error, exit_code). Phases are loops: a phase may declare max_rounds / reborn_exit / on_done / on_failed and a chain may declare links (chains to start after it succeeds). notify=true (or notify_to) sends a wire command to your lane when the run stops (settles or pauses), so you do not need to poll. Only explicit definitions are listed (.vp.kdl `chain` and .vp/chains|tasks/*.luau); mise tasks are not imported."
+        description = "Chains (R-Peek Chains / `vp chain`): explicit Luau-defined chains and a persistent FSM. action: list | init (optional preset auto|rust|node|minimal, dir, dry_run, force: write standard chains check/test/ship:gate/sync/tidy as .luau under dir (default scripts/chains) and register them in .vp.kdl (not when dir is .vp/chains or .vp/tasks, which are discovered automatically); existing files (.luau and the tidy-steps.rb helper) are kept unless force; dry_run writes nothing) | check (id or .luau path; validates in the sandbox without running) | run (id; queued on an isolated worker, returns at once) | status (optional run_id) | logs (run_id, lines) | cancel (run_id) | clear (run_id or settled=true) | begin (id, phases[], optional label/slot/ttl_secs/max_rounds: start an agent-driven run at phase 0 with a lease) | step (run_id, optional phase index-or-id, message, ttl_secs: advance and extend the lease; leaving the last phase succeeds) | reborn (run_id, message: go round the current phase once more; at the round ceiling the run pauses as `reborn`) | resume (run_id, optional rounds, message: extend the ceiling of a paused run and continue; worker runs are re-queued) | finish (run_id, message) | fail (run_id, error, exit_code). Phases are loops: a phase may declare max_rounds / reborn_exit / on_done / on_failed and a chain may declare links (chains to start after it succeeds). notify=true (or notify_to) sends a wire command to your lane when the run stops (settles or pauses), so you do not need to poll. Only explicit definitions are listed (.vp.kdl `chain` and .vp/chains|tasks/*.luau); mise tasks are not imported."
     )]
     async fn chain(
         &self,
@@ -240,6 +267,27 @@ mod tests {
                 ..
             }
         ));
+        let op = chain_op(
+            params(serde_json::json!({"action": "init", "preset": "node", "dry_run": true, "dir": ".vp/chains"})),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            op,
+            ChainOp::Init(InitOptions { preset: Preset::Node, dry_run: true, force: false, ref dir })
+                if dir == ".vp/chains"
+        ));
+        assert!(matches!(
+            chain_op(params(serde_json::json!({"action": "init"})), None).unwrap(),
+            ChainOp::Init(InitOptions { preset: Preset::Auto, ref dir, .. }) if dir == "scripts/chains"
+        ));
+        assert!(
+            chain_op(
+                params(serde_json::json!({"action": "init", "preset": "python"})),
+                None
+            )
+            .is_err()
+        );
         assert!(
             serde_json::from_value::<ChainParams>(serde_json::json!({"action": "explode"}))
                 .is_err()

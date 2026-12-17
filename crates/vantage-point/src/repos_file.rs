@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use club_kdl::{KdlDeserialize, KdlSerialize};
 
-#[derive(Debug, Clone, KdlDeserialize, KdlSerialize)]
+#[derive(Debug, Clone, Default, KdlDeserialize, KdlSerialize)]
 #[kdl(name = "repo")]
 pub struct RepoEntry {
     #[kdl(property)]
@@ -12,11 +12,50 @@ pub struct RepoEntry {
     pub path: String,
     #[kdl(property)]
     pub enabled: Option<bool>,
+    /// Lanes サイドバー `ATLASES` への昇格のローカル設定（Git commit 不要で試せる正本）。
+    /// 属性なし = `.vp.kdl` の `creo { atlas }` に従う / `atlas="<id|名前|slug>"` = 昇格 /
+    /// `atlas=""` = `.vp.kdl` に Atlas があっても明示的に昇格を解除する。意味は [`AtlasOverride`]。
+    #[kdl(property)]
+    pub atlas: Option<String>,
 }
 
 impl RepoEntry {
     pub fn is_enabled(&self) -> bool {
         self.enabled.unwrap_or(true)
+    }
+}
+
+/// repo ごとの Atlas 昇格のローカル設定（data）。`repos.kdl` の `atlas` 属性・daemon の `repos/list`・
+/// GUI はすべてこの 3 状態を `Option<String>` で運ぶ（`None` = 継承、`Some("")` = 解除、それ以外 = 昇格）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AtlasOverride {
+    /// `.vp.kdl` の `creo { atlas }` に従う。
+    Inherit,
+    /// `.vp.kdl` に関係なく昇格しない。
+    OptOut,
+    /// この Atlas 指定（ID・表示名・path slug）で昇格する。
+    Promote(String),
+}
+
+impl AtlasOverride {
+    /// `Option<String>` の運び形から読む（前後の空白は落とす。空白だけは解除）。
+    #[must_use]
+    pub fn from_raw(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            None => Self::Inherit,
+            Some("") => Self::OptOut,
+            Some(spec) => Self::Promote(spec.to_string()),
+        }
+    }
+
+    /// 運び形へ戻す。
+    #[must_use]
+    pub fn into_raw(self) -> Option<String> {
+        match self {
+            Self::Inherit => None,
+            Self::OptOut => Some(String::new()),
+            Self::Promote(spec) => Some(spec),
+        }
     }
 }
 
@@ -183,11 +222,13 @@ mod tests {
                     name: "vantage-point".to_string(),
                     path: r"\\?\C:\Users\mito\repos\vantage-point".to_string(),
                     enabled: None,
+                    atlas: None,
                 },
                 RepoEntry {
                     name: "on-share".to_string(),
                     path: r"\\?\UNC\server\share\proj".to_string(),
                     enabled: None,
+                    atlas: None,
                 },
             ],
         };
@@ -203,6 +244,7 @@ mod tests {
                 name: "vp".to_string(),
                 path: "/Users/makoto/repos/vp".to_string(),
                 enabled: None,
+                atlas: None,
             }],
         };
         assert!(!clean.strip_verbatim_paths());
@@ -212,6 +254,7 @@ mod tests {
                 name: "vp".to_string(),
                 path: r"\\?\C:\vp".to_string(),
                 enabled: None,
+                atlas: None,
             }],
         };
         assert!(dirty.strip_verbatim_paths());
@@ -226,11 +269,13 @@ mod tests {
                     name: "vantage-point".to_string(),
                     path: "/Users/makoto/repos/vantage-point".to_string(),
                     enabled: None,
+                    atlas: None,
                 },
                 RepoEntry {
                     name: "creo-memories".to_string(),
                     path: "/Users/makoto/repos/creo-memories".to_string(),
                     enabled: Some(false),
+                    atlas: None,
                 },
             ],
         };
@@ -251,16 +296,19 @@ mod tests {
                     name: "vantage-point".into(),
                     path: "/Users/makoto/repos/vantage-point".into(),
                     enabled: None,
+                    atlas: None,
                 },
                 RepoEntry {
                     name: "creo \"memories\"".into(),
                     path: r"C:\Users\mako\repos\creo".into(),
                     enabled: Some(false),
+                    atlas: None,
                 },
                 RepoEntry {
                     name: "日本語 repo".into(),
                     path: "/tmp/a b/tab\there".into(),
                     enabled: Some(true),
+                    atlas: None,
                 },
             ],
         }
@@ -307,6 +355,57 @@ mod tests {
     }
 
     #[test]
+    fn atlas_override_round_trips_through_repos_kdl() {
+        let pf = ReposFile {
+            repos: vec![
+                RepoEntry {
+                    name: "inherit".into(),
+                    path: "/repos/a".into(),
+                    ..Default::default()
+                },
+                RepoEntry {
+                    name: "promoted".into(),
+                    path: "/repos/b".into(),
+                    atlas: Some("vantage-point".into()),
+                    ..Default::default()
+                },
+                RepoEntry {
+                    name: "opted-out".into(),
+                    path: "/repos/c".into(),
+                    atlas: Some(String::new()),
+                    ..Default::default()
+                },
+            ],
+        };
+        let kdl = pf.to_kdl().unwrap();
+        // 継承は属性を書かない（既存の repos.kdl の見た目を変えない）
+        assert!(kdl.lines().next().is_some_and(|l| !l.contains("atlas")));
+        assert!(kdl.contains("atlas=vantage-point") || kdl.contains("atlas=\"vantage-point\""));
+        let back = ReposFile::from_kdl(&kdl).unwrap();
+        assert_eq!(back.repos[0].atlas, None);
+        assert_eq!(back.repos[1].atlas.as_deref(), Some("vantage-point"));
+        assert_eq!(back.repos[2].atlas.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn atlas_override_from_raw_distinguishes_three_states() {
+        assert_eq!(AtlasOverride::from_raw(None), AtlasOverride::Inherit);
+        assert_eq!(AtlasOverride::from_raw(Some("")), AtlasOverride::OptOut);
+        assert_eq!(AtlasOverride::from_raw(Some("  ")), AtlasOverride::OptOut);
+        assert_eq!(
+            AtlasOverride::from_raw(Some(" creo ")),
+            AtlasOverride::Promote("creo".into())
+        );
+        for v in [
+            AtlasOverride::Inherit,
+            AtlasOverride::OptOut,
+            AtlasOverride::Promote("x".into()),
+        ] {
+            assert_eq!(AtlasOverride::from_raw(v.clone().into_raw().as_deref()), v);
+        }
+    }
+
+    #[test]
     fn empty_repos_file_round_trip() {
         let pf = ReposFile::default();
         let kdl = club_kdl::to_string_pretty(&pf).expect("serialize");
@@ -322,16 +421,19 @@ mod tests {
                     name: "alive-a".into(),
                     path: "/repos/a".into(),
                     enabled: None,
+                    atlas: None,
                 },
                 RepoEntry {
                     name: "ghost".into(),
                     path: "/repos/gone".into(),
                     enabled: None,
+                    atlas: None,
                 },
                 RepoEntry {
                     name: "alive-b".into(),
                     path: "/repos/b".into(),
                     enabled: None,
+                    atlas: None,
                 },
             ],
         };
@@ -349,6 +451,7 @@ mod tests {
                 name: "a".into(),
                 path: "/repos/a".into(),
                 enabled: None,
+                atlas: None,
             }],
         };
         let removed = prune_ghosts_with(&mut pf, |_| true);

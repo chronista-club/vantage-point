@@ -6,10 +6,16 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::thumb_cache::{
+    ThumbCacheStore, ThumbReplayCursor, build_thumbnail_png, gpui_image_from_png,
+    strip_codex_omitted_placeholders,
+};
 use crate::pane::{NewPanePrefs, PaneSlot};
 
 /// Maximum attachment size per image (5 MiB, matching `vendor/agent-chat/packages/chat/src/images.tsx`).
@@ -55,16 +61,68 @@ pub struct WireImage {
 }
 
 /// Composer image attachment awaiting submission.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct AttachedImage {
     pub id: u64,
     pub filename: String,
     pub media_type: String,
     pub data_base64: String,
     pub bytes: usize,
+    pub thumb_png: Option<Arc<[u8]>>,
+    thumb_image: Option<Arc<gpui::Image>>,
 }
 
+impl PartialEq for AttachedImage {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.filename == other.filename
+            && self.media_type == other.media_type
+            && self.data_base64 == other.data_base64
+            && self.bytes == other.bytes
+    }
+}
+
+impl Eq for AttachedImage {}
+
 impl AttachedImage {
+    #[must_use]
+    pub fn new(
+        id: u64,
+        filename: String,
+        media_type: String,
+        data_base64: String,
+        bytes: usize,
+        thumb_png: Option<Arc<[u8]>>,
+    ) -> Self {
+        let thumb_image = thumb_png.as_ref().map(gpui_image_from_png);
+        Self {
+            id,
+            filename,
+            media_type,
+            data_base64,
+            bytes,
+            thumb_png,
+            thumb_image,
+        }
+    }
+
+    #[must_use]
+    pub fn from_wire_image(id: u64, filename: String, wire: WireImage) -> Self {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&wire.data)
+            .ok();
+        let bytes = decoded
+            .as_ref()
+            .map_or_else(|| wire.data.len() * 3 / 4, Vec::len);
+        let thumb_png = decoded.as_deref().and_then(build_thumbnail_png);
+        Self::new(id, filename, wire.media_type, wire.data, bytes, thumb_png)
+    }
+
+    #[must_use]
+    pub fn thumbnail(&self) -> Option<&Arc<gpui::Image>> {
+        self.thumb_image.as_ref()
+    }
+
     #[must_use]
     pub fn to_wire(&self) -> WireImage {
         WireImage {
@@ -149,13 +207,15 @@ pub fn read_attached_image_from_bytes(
             bytes.len() as f64 / (1024.0 * 1024.0)
         ));
     }
-    Ok(AttachedImage {
+    let thumb_png = build_thumbnail_png(bytes);
+    Ok(AttachedImage::new(
         id,
         filename,
-        media_type: media_type.to_string(),
-        data_base64: base64_encode(bytes),
-        bytes: bytes.len(),
-    })
+        media_type.to_string(),
+        base64_encode(bytes),
+        bytes.len(),
+        thumb_png,
+    ))
 }
 
 /// Load and base64-encode a local image file with 5 MiB limit enforcement.
@@ -911,6 +971,7 @@ pub enum ChatItem {
         client_id: Option<String>,
         image_count: usize,
         images: Vec<WireImage>,
+        thumbnails: Vec<Arc<gpui::Image>>,
     },
     Assistant {
         id: u64,
@@ -1256,6 +1317,30 @@ pub fn decide_composer_dispatch(
     }
 }
 
+#[derive(Debug, Clone)]
+struct BoundThumbCache {
+    store: ThumbCacheStore,
+    lane: String,
+    session_key: u32,
+}
+
+#[derive(Debug, Clone)]
+struct PendingClientThumbnails {
+    client_id: String,
+    text_trimmed: String,
+    image_count: usize,
+    thumbnails: Vec<Arc<gpui::Image>>,
+}
+
+#[derive(Debug, Clone)]
+struct QueuedCodexSubmission {
+    client_id: String,
+    text_trimmed: String,
+    image_count: usize,
+    thumb_pngs: Vec<Option<Arc<[u8]>>>,
+    thumbnails: Vec<Arc<gpui::Image>>,
+}
+
 /// Complete per-`(lane, session)` pure Rust conversation state machine.
 #[derive(Debug, Clone, Default)]
 pub struct ChatState {
@@ -1306,12 +1391,239 @@ pub struct ChatState {
     pub pending_codex_input: Option<PendingCodexInputDraft>,
     pub failed_codex_input: Option<PendingCodexInputDraft>,
     pub mcp_statuses: BTreeMap<String, String>,
+    thumb_cache: Option<BoundThumbCache>,
+    replay_thumb_cursor: Option<ThumbReplayCursor>,
+    pending_client_thumbnails: Vec<PendingClientThumbnails>,
+    queued_codex_submissions: Vec<QueuedCodexSubmission>,
+    pending_codex_client_id: Option<String>,
+    pending_codex_delete_client_id: Option<String>,
 }
 
 impl ChatState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Construct a [`ChatState`] bound to a [`ThumbCacheStore`] for `(lane, session_key)`.
+    #[must_use]
+    pub fn with_thumb_cache(
+        store: ThumbCacheStore,
+        lane: impl Into<String>,
+        session_key: u32,
+    ) -> Self {
+        Self {
+            thumb_cache: Some(BoundThumbCache {
+                store,
+                lane: lane.into(),
+                session_key,
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Bind `(store, lane, session_key)` if not already bound, and retroactively reconcile any
+    /// initial replay `ChatItem::User` items that arrived before binding.
+    pub fn ensure_thumb_cache_bound(
+        &mut self,
+        store: &ThumbCacheStore,
+        lane: &str,
+        session_key: u32,
+    ) {
+        let already_bound = self.thumb_cache.as_ref().is_some_and(|b| {
+            b.lane == lane
+                && b.session_key == session_key
+                && b.store.base_dir() == store.base_dir()
+                && b.store.boot_id() == store.boot_id()
+        });
+        if already_bound {
+            return;
+        }
+        self.thumb_cache = Some(BoundThumbCache {
+            store: store.clone(),
+            lane: lane.to_string(),
+            session_key,
+        });
+        if !self.replaying && self.history_load_seq == 0 {
+            return;
+        }
+        let mut cursor = store.begin_replay(lane, session_key);
+        let mut changed = false;
+        for item in &mut self.items {
+            if let ChatItem::User {
+                text,
+                submission_id: None,
+                client_id,
+                image_count,
+                thumbnails,
+                ..
+            } = item
+                && thumbnails.is_empty()
+                && let Some(restored) = cursor.match_next(text, client_id.as_deref(), store)
+            {
+                let (stripped, placeholder_count) = strip_codex_omitted_placeholders(text);
+                *image_count = (*image_count)
+                    .max(restored.image_count)
+                    .max(placeholder_count);
+                if !restored.thumbnails.is_empty() && placeholder_count > 0 {
+                    *text = stripped.to_string();
+                }
+                *thumbnails = restored.thumbnails;
+                changed = true;
+            }
+        }
+        self.replay_thumb_cursor = self.replaying.then_some(cursor);
+        if changed {
+            self.bump_content_rev();
+        }
+    }
+
+    /// Attach downscaled GPUI thumbnails to an optimistic `ChatItem::User` matching `request_id`.
+    pub fn set_submission_thumbnails(
+        &mut self,
+        request_id: &str,
+        thumbnails: Vec<Arc<gpui::Image>>,
+    ) {
+        if request_id.is_empty() || thumbnails.is_empty() {
+            return;
+        }
+        if let Some(ChatItem::User {
+            thumbnails: dst, ..
+        }) = self.items.iter_mut().rev().find(|item| {
+            matches!(
+                item,
+                ChatItem::User {
+                    submission_id,
+                    client_id,
+                    ..
+                } if submission_id.as_deref() == Some(request_id)
+                    || client_id.as_deref() == Some(request_id)
+            )
+        }) {
+            *dst = thumbnails;
+            self.bump_content_rev();
+        }
+    }
+
+    /// Register thumbnails for a Codex mid-turn `steer` / `add` action (which does not create an
+    /// optimistic `ChatItem::User` via `begin_submission`) so the echoed `user_message` receives them.
+    pub fn register_pending_client_thumbnails(
+        &mut self,
+        client_id: String,
+        text: &str,
+        image_count: usize,
+        thumbnails: Vec<Arc<gpui::Image>>,
+    ) {
+        self.pending_codex_client_id = Some(client_id.clone());
+        if image_count == 0 {
+            return;
+        }
+        const MAX_PENDING_CLIENT_THUMBS: usize = 32;
+        if self.pending_client_thumbnails.len() >= MAX_PENDING_CLIENT_THUMBS {
+            self.pending_client_thumbnails.remove(0);
+        }
+        self.pending_client_thumbnails
+            .push(PendingClientThumbnails {
+                client_id,
+                text_trimmed: text.trim().to_string(),
+                image_count,
+                thumbnails,
+            });
+    }
+
+    /// Record thumbnails for a `CodexQueueAdd` item in memory until Codex confirms execution
+    /// (via `codex_history`'s `user_message_ids` or live `user_message`), so unexecuted queue items
+    /// never desynchronize `manifest.json` against `CodexSteer`, `SubmitNow`, `reorder`, or `start`.
+    pub fn enqueue_codex_submission_thumbnails(
+        &mut self,
+        client_id: String,
+        text: &str,
+        image_count: usize,
+        thumb_pngs: Vec<Option<Arc<[u8]>>>,
+        thumbnails: Vec<Arc<gpui::Image>>,
+    ) {
+        self.pending_codex_client_id = Some(client_id.clone());
+        if image_count == 0 {
+            return;
+        }
+        const MAX_QUEUED_CODEX_THUMBS: usize = 32;
+        if self.queued_codex_submissions.len() >= MAX_QUEUED_CODEX_THUMBS {
+            self.queued_codex_submissions.remove(0);
+        }
+        self.queued_codex_submissions.push(QueuedCodexSubmission {
+            client_id,
+            text_trimmed: text.trim().to_string(),
+            image_count,
+            thumb_pngs,
+            thumbnails,
+        });
+    }
+
+    /// Record a pending Codex queue mutation (`delete`) so `fold_codex_queue` can drop cancelled
+    /// drafts from memory when the RPC succeeds.
+    pub fn note_codex_queue_action(&mut self, action: &Value) {
+        self.pending_codex_delete_client_id = None;
+        if action.get("kind").and_then(Value::as_str) != Some("delete") {
+            return;
+        }
+        let Some(id) = action.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        if let Some(cid) = self
+            .codex_queue
+            .as_ref()
+            .and_then(|q| q.items.iter().find(|item| item.id == id))
+            .map(|item| item.client_id.as_str())
+            .filter(|cid| !cid.is_empty())
+        {
+            self.pending_codex_delete_client_id = Some(cid.to_string());
+        }
+    }
+
+    fn take_matching_pending_client_thumbnails(
+        &mut self,
+        text: &str,
+        echo_client_id: Option<&str>,
+    ) -> Option<PendingClientThumbnails> {
+        if let Some(cid) = echo_client_id.filter(|s| !s.is_empty()) {
+            if let Some(pos) = self
+                .queued_codex_submissions
+                .iter()
+                .position(|q| q.client_id == cid)
+            {
+                let executed = self.queued_codex_submissions.remove(pos);
+                if let Some(bound) = self.thumb_cache.as_ref() {
+                    bound.store.record_submission(
+                        &bound.lane,
+                        bound.session_key,
+                        Some(&executed.client_id),
+                        &executed.text_trimmed,
+                        executed.image_count,
+                        &executed.thumb_pngs,
+                    );
+                }
+                return Some(PendingClientThumbnails {
+                    client_id: executed.client_id,
+                    text_trimmed: executed.text_trimmed,
+                    image_count: executed.image_count,
+                    thumbnails: executed.thumbnails,
+                });
+            }
+            let pos = self
+                .pending_client_thumbnails
+                .iter()
+                .position(|p| p.client_id == cid)?;
+            return Some(self.pending_client_thumbnails.remove(pos));
+        }
+        if self.pending_client_thumbnails.is_empty() {
+            return None;
+        }
+        let trimmed = text.trim();
+        let (stripped, placeholder_count) = strip_codex_omitted_placeholders(trimmed);
+        let pos = self.pending_client_thumbnails.iter().position(|p| {
+            p.text_trimmed == trimmed || (placeholder_count > 0 && p.text_trimmed == stripped)
+        })?;
+        Some(self.pending_client_thumbnails.remove(pos))
     }
 
     fn bump_content_rev(&mut self) {
@@ -1422,6 +1734,7 @@ impl ChatState {
             client_id: Some(request_id),
             image_count,
             images,
+            thumbnails: Vec::new(),
         });
         self.bump_content_rev();
         true
@@ -1842,10 +2155,15 @@ impl ChatState {
                 self.followup_flush_armed = false;
                 self.cost_usd = None;
                 self.replaying = true;
+                self.replay_thumb_cursor = self
+                    .thumb_cache
+                    .as_ref()
+                    .map(|b| b.store.begin_replay(&b.lane, b.session_key));
             }
             "replay_end" => {
                 self.notice_replay_active = false;
                 self.replaying = false;
+                self.replay_thumb_cursor = None;
                 self.history_load_seq = self.history_load_seq.wrapping_add(1);
                 self.is_streaming = ev
                     .get("in_flight")
@@ -1856,7 +2174,7 @@ impl ChatState {
                 }
             }
             "user_message" | "user" => {
-                let text = pick_text(ev, &["text", "prompt", "content"]).unwrap_or_default();
+                let mut text = pick_text(ev, &["text", "prompt", "content"]).unwrap_or_default();
                 let echo_client_id = ev
                     .get("client_user_message_id")
                     .or_else(|| ev.get("client_id"))
@@ -1866,10 +2184,33 @@ impl ChatState {
                     return;
                 }
                 self.close_open_subagents();
-                let image_count = ev
+                let mut image_count = ev
                     .get("images")
                     .and_then(Value::as_array)
                     .map_or(0, Vec::len);
+                let mut thumbnails = Vec::new();
+                let (stripped, placeholder_count) = strip_codex_omitted_placeholders(&text);
+                let stripped_owned = (placeholder_count > 0).then(|| stripped.to_string());
+                if self.replaying {
+                    if let (Some(bound), Some(cursor)) =
+                        (self.thumb_cache.as_ref(), self.replay_thumb_cursor.as_mut())
+                        && let Some(restored) =
+                            cursor.match_next(&text, echo_client_id, &bound.store)
+                    {
+                        image_count = image_count.max(restored.image_count).max(placeholder_count);
+                        thumbnails = restored.thumbnails;
+                    }
+                } else if let Some(pending) =
+                    self.take_matching_pending_client_thumbnails(&text, echo_client_id)
+                {
+                    image_count = image_count.max(pending.image_count).max(placeholder_count);
+                    thumbnails = pending.thumbnails;
+                }
+                if !thumbnails.is_empty()
+                    && let Some(clean_text) = stripped_owned
+                {
+                    text = clean_text;
+                }
                 let id = self.alloc_id();
                 self.push_item(ChatItem::User {
                     id,
@@ -1878,6 +2219,7 @@ impl ChatState {
                     client_id: echo_client_id.map(str::to_string),
                     image_count,
                     images: Vec::new(),
+                    thumbnails,
                 });
             }
             "session_init" => {
@@ -2230,6 +2572,7 @@ impl ChatState {
                 self.is_streaming = false;
                 self.followup_flush_armed = false;
                 self.replaying = false;
+                self.replay_thumb_cursor = None;
                 self.seal_last_assistant();
                 let message =
                     pick_text(ev, &["message", "error"]).unwrap_or_else(|| "Unknown error".into());
@@ -2240,6 +2583,7 @@ impl ChatState {
                 let was_replaying = self.replaying;
                 self.is_streaming = false;
                 self.replaying = false;
+                self.replay_thumb_cursor = None;
                 self.notice_replay_active = false;
                 if let Some(queue) = self.codex_queue.as_mut() {
                     queue.ready = false;
@@ -2379,6 +2723,7 @@ impl ChatState {
             sub.status = SubmissionStatus::Failed;
             sub.error = Some(err);
             self.replaying = false;
+            self.replay_thumb_cursor = None;
             self.items.retain(|item| {
                 !matches!(
                     item,
@@ -2390,6 +2735,11 @@ impl ChatState {
             });
             self.unconfirmed_codex_inputs
                 .retain(|input| input.id != request_id);
+            if let Some(bound) = self.thumb_cache.as_ref() {
+                bound
+                    .store
+                    .remove_by_client_id(&bound.lane, bound.session_key, request_id);
+            }
         } else {
             for item in &mut self.items {
                 if let ChatItem::User {
@@ -2403,6 +2753,11 @@ impl ChatState {
                     images.clear();
                 }
             }
+            for input in &mut self.unconfirmed_codex_inputs {
+                if input.id == request_id {
+                    input.images.clear();
+                }
+            }
             self.submission = None;
         }
     }
@@ -2413,7 +2768,7 @@ impl ChatState {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let included: HashSet<String> = ev
+        let ordered_ids: Vec<String> = ev
             .get("user_message_ids")
             .and_then(Value::as_array)
             .map(|arr| {
@@ -2423,6 +2778,7 @@ impl ChatState {
                     .collect()
             })
             .unwrap_or_default();
+        let included: HashSet<String> = ordered_ids.iter().cloned().collect();
 
         let mut local: BTreeMap<String, UnconfirmedCodexInput> = self
             .unconfirmed_codex_inputs
@@ -2452,8 +2808,33 @@ impl ChatState {
             .as_deref()
             .is_some_and(|prev| prev != thread_id)
         {
+            self.pending_client_thumbnails.clear();
+            self.queued_codex_submissions.clear();
             Vec::new()
         } else {
+            // Commit any newly executed `CodexQueueAdd` items to `ThumbCacheStore` in the exact
+            // execution order reported by `user_message_ids` BEFORE `replay_start` loads manifest.json.
+            for cid in &ordered_ids {
+                if let Some(pos) = self
+                    .queued_codex_submissions
+                    .iter()
+                    .position(|q| &q.client_id == cid)
+                {
+                    let executed = self.queued_codex_submissions.remove(pos);
+                    if let Some(bound) = self.thumb_cache.as_ref() {
+                        bound.store.record_submission(
+                            &bound.lane,
+                            bound.session_key,
+                            Some(&executed.client_id),
+                            &executed.text_trimmed,
+                            executed.image_count,
+                            &executed.thumb_pngs,
+                        );
+                    }
+                }
+            }
+            self.pending_client_thumbnails
+                .retain(|p| !included.contains(&p.client_id));
             local
                 .into_values()
                 .filter(|input| !included.contains(&input.id))
@@ -2608,10 +2989,35 @@ impl ChatState {
             && self.codex_input_request.as_deref() == Some(req_id)
         {
             self.codex_input_request = None;
+            let pending_cid = self.pending_codex_client_id.take();
+            let delete_cid = self.pending_codex_delete_client_id.take();
             let err = ev.get("error").and_then(Value::as_str).map(str::to_string);
             self.codex_input_error = err.clone();
+            if err.is_none()
+                && let Some(client_id) = delete_cid
+            {
+                self.queued_codex_submissions
+                    .retain(|q| q.client_id != client_id);
+                self.pending_client_thumbnails
+                    .retain(|p| p.client_id != client_id);
+                if let Some(bound) = self.thumb_cache.as_ref() {
+                    bound
+                        .store
+                        .remove_by_client_id(&bound.lane, bound.session_key, &client_id);
+                }
+            }
             if let Some(pending) = self.pending_codex_input.take() {
                 if pending.request_id == req_id && err.is_some() {
+                    if let Some(cid) = pending_cid {
+                        self.queued_codex_submissions.retain(|q| q.client_id != cid);
+                        self.pending_client_thumbnails
+                            .retain(|p| p.client_id != cid);
+                        if let Some(bound) = self.thumb_cache.as_ref() {
+                            bound
+                                .store
+                                .remove_by_client_id(&bound.lane, bound.session_key, &cid);
+                        }
+                    }
                     self.failed_codex_input = Some(pending);
                 } else {
                     self.failed_codex_input = None;
@@ -3803,13 +4209,14 @@ mod tests {
         // Verify flush gating against question, permission_request, replay_start, error vs turn_completed & engine_exited.
         let mut st = ChatState::new();
         st.fold_event(&json!({"kind": "message_chunk", "text": "working"}));
-        let img = AttachedImage {
-            id: 1,
-            filename: "shot.png".into(),
-            media_type: "image/png".into(),
-            data_base64: "AAAA".into(),
-            bytes: 3,
-        };
+        let img = AttachedImage::new(
+            1,
+            "shot.png".into(),
+            "image/png".into(),
+            "AAAA".into(),
+            3,
+            None,
+        );
         st.enqueue_followup("first follow-up".into(), vec![img.clone()]);
         st.enqueue_followup("second follow-up".into(), vec![]);
 
@@ -4085,13 +4492,14 @@ mod tests {
         assert_eq!(resolve_composer_mode("codex", &st), ComposerMode::Idle);
 
         // Failed `codex_input` RPC retains the user's draft text + attached images for recovery.
-        let img = AttachedImage {
-            id: 7,
-            filename: "clip.png".into(),
-            media_type: "image/png".into(),
-            data_base64: "AAAA".into(),
-            bytes: 3,
-        };
+        let img = AttachedImage::new(
+            7,
+            "clip.png".into(),
+            "image/png".into(),
+            "AAAA".into(),
+            3,
+            None,
+        );
         st.codex_input_request = Some("codex-q-1".into());
         st.begin_codex_input_draft("codex-q-1".into(), "save me".into(), vec![img.clone()]);
         st.fold_event(&json!({
@@ -4308,5 +4716,456 @@ mod tests {
         assert_eq!(t.observe(other, false, 0.2, false), 1.0);
         // 他ペインの描画は lead/1 の稼働中の記録を捨てない
         assert_eq!(t.tracked(), 1);
+    }
+
+    fn real_png_bytes(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn attached_image_caches_gpui_thumbnail_once_and_preserves_value_equality() {
+        let png = real_png_bytes(320, 240, [40, 120, 240, 255]);
+        let a = read_attached_image_from_bytes(1, "shot.png".into(), "image/png", &png).unwrap();
+        let b = read_attached_image_from_bytes(1, "shot.png".into(), "image/png", &png).unwrap();
+        assert!(a.thumb_png.is_some());
+        let thumb_ref_1 = a.thumbnail().expect("cached gpui::Image");
+        let thumb_ref_2 = a.thumbnail().expect("cached gpui::Image");
+        assert!(
+            Arc::ptr_eq(thumb_ref_1, thumb_ref_2),
+            "thumbnail() must return the same Arc<gpui::Image> across frames"
+        );
+        // Manual PartialEq compares attachment identity/payload, unaffected by gpui::Image atomic ID.
+        assert_eq!(a, b);
+
+        // Wire round-trip recovery reconstructs thumbnail cleanly.
+        let recovered = AttachedImage::from_wire_image(9, "recovered.png".into(), a.to_wire());
+        assert_eq!(recovered.bytes, png.len());
+        assert!(recovered.thumbnail().is_some());
+    }
+
+    #[test]
+    fn chat_state_retains_thumbnails_after_releasing_wire_base64_and_restores_on_replay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ThumbCacheStore::new(tmp.path().join("chat-thumbs"));
+        let png1 = real_png_bytes(200, 100, [240, 50, 50, 255]);
+        let png2 = real_png_bytes(100, 200, [50, 200, 90, 255]);
+        let att1 = read_attached_image_from_bytes(1, "one.png".into(), "image/png", &png1).unwrap();
+        let att2 = read_attached_image_from_bytes(2, "two.png".into(), "image/png", &png2).unwrap();
+
+        // 1) Live optimistic submission -> submit_result(ok) drops WireImage base64 but keeps thumbnails.
+        let mut live = ChatState::with_thumb_cache(store.clone(), "vp/lane/lead", 1);
+        store.record_submission(
+            "vp/lane/lead",
+            1,
+            Some("req-1"),
+            "スクショ見て",
+            1,
+            std::slice::from_ref(&att1.thumb_png),
+        );
+        assert!(live.begin_submission(
+            "req-1".into(),
+            "スクショ見て".into(),
+            vec![att1.to_wire()],
+            false,
+        ));
+        live.set_submission_thumbnails("req-1", vec![Arc::clone(att1.thumbnail().unwrap())]);
+        live.fold_event(&json!({"kind": "submit_result", "request_id": "req-1", "error": null}));
+        // Live echo must deduplicate without wiping thumbnails.
+        live.fold_event(&json!({"kind": "user_message", "text": "スクショ見て"}));
+        match &live.items[0] {
+            ChatItem::User {
+                image_count,
+                images,
+                thumbnails,
+                ..
+            } => {
+                assert_eq!(*image_count, 1);
+                assert!(
+                    images.is_empty(),
+                    "full base64 WireImage payload must be released after submit_result"
+                );
+                assert_eq!(thumbnails.len(), 1);
+            }
+            other => panic!("expected ChatItem::User, got {other:?}"),
+        }
+
+        // Record a second message with the SAME prompt text and 2 images (2nd having None thumb).
+        store.record_submission(
+            "vp/lane/lead",
+            1,
+            Some("req-2"),
+            "スクショ見て",
+            2,
+            &[att2.thumb_png.clone(), None],
+        );
+
+        // Failed submission recorded before RPC error must be auto-removed from ThumbCacheStore.
+        store.record_submission(
+            "vp/lane/lead",
+            1,
+            Some("req-fail"),
+            "失敗する送信",
+            1,
+            std::slice::from_ref(&att1.thumb_png),
+        );
+        assert!(live.begin_submission(
+            "req-fail".into(),
+            "失敗する送信".into(),
+            vec![att1.to_wire()],
+            false,
+        ));
+        live.fold_event(&json!({
+            "kind": "submit_result",
+            "request_id": "req-fail",
+            "error": "daemon unavailable"
+        }));
+        assert_eq!(store.load_manifest("vp/lane/lead", 1).entries.len(), 2);
+
+        // 2) Simulated vp-app restart: bound ChatState folds ReplayStart -> UserMessages -> ReplayEnd.
+        let mut restarted = ChatState::with_thumb_cache(store.clone(), "vp/lane/lead", 1);
+        restarted.fold_event(&json!({"kind": "replay_start"}));
+        restarted.fold_event(&json!({"kind": "user_message", "text": "スクショ見て"}));
+        restarted.fold_event(&json!({"kind": "message_chunk", "text": "1枚目確認"}));
+        restarted.fold_event(&json!({"kind": "turn_completed"}));
+        restarted.fold_event(&json!({"kind": "user_message", "text": "画像なしの質問"}));
+        restarted.fold_event(&json!({"kind": "message_chunk", "text": "回答"}));
+        restarted.fold_event(&json!({"kind": "turn_completed"}));
+        restarted.fold_event(&json!({"kind": "user_message", "text": "スクショ見て"}));
+        restarted.fold_event(&json!({"kind": "replay_end", "in_flight": false}));
+
+        let users: Vec<(&str, usize, usize)> = restarted
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ChatItem::User {
+                    text,
+                    image_count,
+                    thumbnails,
+                    ..
+                } => Some((text.as_str(), *image_count, thumbnails.len())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            users,
+            vec![
+                ("スクショ見て", 1, 1),
+                ("画像なしの質問", 0, 0),
+                ("スクショ見て", 2, 1),
+            ]
+        );
+        if let ChatItem::User { thumbnails: t0, .. } = &restarted.items[0] {
+            assert_eq!(t0[0].bytes(), &**att1.thumb_png.as_ref().unwrap());
+        }
+        if let ChatItem::User { thumbnails: t2, .. } = &restarted.items[4] {
+            assert_eq!(t2[0].bytes(), &**att2.thumb_png.as_ref().unwrap());
+        }
+
+        // 3) Cold-start batch where ChatState::default() folded replay BEFORE ensure_thumb_cache_bound.
+        let mut unbound_first = ChatState::new();
+        unbound_first.fold_event(&json!({"kind": "replay_start"}));
+        unbound_first.fold_event(&json!({"kind": "user_message", "text": "スクショ見て"}));
+        unbound_first.fold_event(&json!({"kind": "user_message", "text": "画像なしの質問"}));
+        unbound_first.fold_event(&json!({"kind": "user_message", "text": "スクショ見て"}));
+        unbound_first.fold_event(&json!({"kind": "replay_end", "in_flight": false}));
+        unbound_first.ensure_thumb_cache_bound(&store, "vp/lane/lead", 1);
+
+        let cold_users: Vec<(&str, usize, usize)> = unbound_first
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ChatItem::User {
+                    text,
+                    image_count,
+                    thumbnails,
+                    ..
+                } => Some((text.as_str(), *image_count, thumbnails.len())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cold_users,
+            vec![
+                ("スクショ見て", 1, 1),
+                ("画像なしの質問", 0, 0),
+                ("スクショ見て", 2, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn codex_submit_releases_unconfirmed_base64_restores_placeholder_history_and_syncs_queue_delete_reorder()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ThumbCacheStore::new(tmp.path().join("chat-thumbs"));
+        let png_a = real_png_bytes(180, 120, [240, 40, 40, 255]);
+        let png_b = real_png_bytes(120, 180, [40, 120, 240, 255]);
+        let att_a = read_attached_image_from_bytes(1, "a.png".into(), "image/png", &png_a).unwrap();
+        let att_b = read_attached_image_from_bytes(2, "b.png".into(), "image/png", &png_b).unwrap();
+
+        // 1) Codex optimistic SubmitNow (`is_codex == true`): `submit_result(ok)` must release
+        //    base64 WireImage bytes from `unconfirmed_codex_inputs` as well as `ChatItem::User`.
+        let mut st = ChatState::with_thumb_cache(store.clone(), "vp/lane/codex", 1);
+        store.record_submission(
+            "vp/lane/codex",
+            1,
+            Some("req-cx-1"),
+            "スクショ見て",
+            1,
+            std::slice::from_ref(&att_a.thumb_png),
+        );
+        assert!(st.begin_submission(
+            "req-cx-1".into(),
+            "スクショ見て".into(),
+            vec![att_a.to_wire()],
+            true,
+        ));
+        st.set_submission_thumbnails("req-cx-1", vec![Arc::clone(att_a.thumbnail().unwrap())]);
+        assert_eq!(st.unconfirmed_codex_inputs[0].images.len(), 1);
+        st.fold_event(&json!({"kind": "submit_result", "request_id": "req-cx-1", "error": null}));
+        assert!(
+            st.unconfirmed_codex_inputs[0].images.is_empty(),
+            "unconfirmed_codex_inputs must release multi-MB WireImage base64 payloads on submit_result ack"
+        );
+
+        // 2) Record an empty-text 2-image Codex turn, then fold real `codex_history` containing
+        //    CodexHistory's `［テキスト以外の入力は省略されています］` placeholder lines.
+        store.record_submission(
+            "vp/lane/codex",
+            1,
+            Some("req-cx-2"),
+            "",
+            2,
+            &[att_b.thumb_png.clone(), att_a.thumb_png.clone()],
+        );
+        st.fold_event(&json!({
+            "kind": "codex_history",
+            "thread_id": "th-cx",
+            "user_message_ids": ["req-cx-1", "req-cx-2"],
+            "in_flight": false,
+            "events": [
+                {
+                    "kind": "user_message",
+                    "text": "スクショ見て\n［テキスト以外の入力は省略されています］"
+                },
+                {"kind": "codex_message", "item_id": "m1", "text": "見えました", "append": false},
+                {
+                    "kind": "user_message",
+                    "text": "［テキスト以外の入力は省略されています］\n［テキスト以外の入力は省略されています］"
+                }
+            ]
+        }));
+
+        let replayed_users: Vec<(&str, usize, usize)> = st
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ChatItem::User {
+                    text,
+                    image_count,
+                    thumbnails,
+                    ..
+                } => Some((text.as_str(), *image_count, thumbnails.len())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            replayed_users,
+            vec![("スクショ見て", 1, 1), ("", 2, 2)],
+            "codex_history placeholder lines must match manifest entries and strip synthetic placeholder text"
+        );
+
+        // 3) CodexQueueAdd -> Delete drops q-1 before execution, and q-2 commits only on execution.
+        st.enqueue_codex_submission_thumbnails(
+            "codex-in-1".into(),
+            "待機1",
+            1,
+            vec![att_a.thumb_png.clone()],
+            vec![Arc::clone(att_a.thumbnail().unwrap())],
+        );
+        st.enqueue_codex_submission_thumbnails(
+            "codex-in-2".into(),
+            "待機2",
+            1,
+            vec![att_b.thumb_png.clone()],
+            vec![Arc::clone(att_b.thumbnail().unwrap())],
+        );
+        st.fold_event(&json!({
+            "kind": "codex_queue",
+            "queue": {
+                "thread_id": "th-cx",
+                "turn_id": "turn-1",
+                "ready": true,
+                "items": [
+                    {"id": "q-1", "client_id": "codex-in-1", "text": "待機1", "editable": false},
+                    {"id": "q-2", "client_id": "codex-in-2", "text": "待機2", "editable": false}
+                ]
+            }
+        }));
+
+        // Delete q-1 ("取り消す").
+        st.codex_input_request = Some("rpc-del".into());
+        st.note_codex_queue_action(&json!({"kind": "delete", "id": "q-1"}));
+        st.fold_event(
+            &json!({"kind": "codex_queue", "queue": null, "request_id": "rpc-del", "error": null}),
+        );
+
+        // Execute q-2 via codex_history.
+        st.fold_event(&json!({
+            "kind": "codex_history",
+            "thread_id": "th-cx",
+            "user_message_ids": ["req-cx-1", "req-cx-2", "codex-in-2"],
+            "in_flight": false,
+            "events": [
+                {"kind": "user_message", "text": "スクショ見て\n［テキスト以外の入力は省略されています］"},
+                {"kind": "user_message", "text": "［テキスト以外の入力は省略されています］\n［テキスト以外の入力は省略されています］"},
+                {"kind": "user_message", "text": "待機2\n［テキスト以外の入力は省略されています］"}
+            ]
+        }));
+
+        let manifest = store.load_manifest("vp/lane/codex", 1);
+        let texts: Vec<&str> = manifest
+            .entries
+            .iter()
+            .map(|e| e.text_trimmed.as_str())
+            .collect();
+        assert_eq!(texts, vec!["スクショ見て", "", "待機2"]);
+    }
+
+    #[test]
+    fn codex_queue_commits_to_manifest_strictly_in_execution_order_across_steer_and_non_head_start()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ThumbCacheStore::new(tmp.path().join("chat-thumbs"));
+        let png_q1 = real_png_bytes(40, 40, [240, 20, 20, 255]);
+        let png_q2 = real_png_bytes(40, 40, [20, 240, 20, 255]);
+        let png_s1 = real_png_bytes(40, 40, [20, 20, 240, 255]);
+        let att_q1 =
+            read_attached_image_from_bytes(1, "q1.png".into(), "image/png", &png_q1).unwrap();
+        let att_q2 =
+            read_attached_image_from_bytes(2, "q2.png".into(), "image/png", &png_q2).unwrap();
+        let att_s1 =
+            read_attached_image_from_bytes(3, "s1.png".into(), "image/png", &png_s1).unwrap();
+
+        let mut st = ChatState::with_thumb_cache(store.clone(), "vp/lane/codex-order", 1);
+
+        // Enqueue Q1 and Q2 with the EXACT SAME text ("これ見て") via CodexQueueAdd.
+        st.enqueue_codex_submission_thumbnails(
+            "cid-q1".into(),
+            "これ見て",
+            1,
+            vec![att_q1.thumb_png.clone()],
+            vec![Arc::clone(att_q1.thumbnail().unwrap())],
+        );
+        st.enqueue_codex_submission_thumbnails(
+            "cid-q2".into(),
+            "これ見て",
+            1,
+            vec![att_q2.thumb_png.clone()],
+            vec![Arc::clone(att_q2.thumbnail().unwrap())],
+        );
+        // Unexecuted queue items must NOT pollute manifest.json before execution!
+        assert!(
+            store
+                .load_manifest("vp/lane/codex-order", 1)
+                .entries
+                .is_empty(),
+            "queued Codex items must not write to manifest.json before execution"
+        );
+
+        // Now user sends immediate CodexSteer S1 (also "これ見て"!) while Q1 & Q2 are still queued.
+        store.record_submission(
+            "vp/lane/codex-order",
+            1,
+            Some("cid-s1"),
+            "これ見て",
+            1,
+            std::slice::from_ref(&att_s1.thumb_png),
+        );
+        st.register_pending_client_thumbnails(
+            "cid-s1".into(),
+            "これ見て",
+            1,
+            vec![Arc::clone(att_s1.thumbnail().unwrap())],
+        );
+
+        // CodexHistory for S1 arrives BEFORE codex_queue RPC ack: S1 must get png_s1 (NOT steal Q1!).
+        st.fold_event(&json!({
+            "kind": "codex_history",
+            "thread_id": "th-order",
+            "user_message_ids": ["cid-s1"],
+            "in_flight": true,
+            "events": [
+                {"kind": "user_message", "text": "これ見て\n［テキスト以外の入力は省略されています］"}
+            ]
+        }));
+        if let ChatItem::User { thumbnails, .. } = &st.items[0] {
+            assert_eq!(thumbnails[0].bytes(), &**att_s1.thumb_png.as_ref().unwrap());
+        } else {
+            panic!("expected User item for S1");
+        }
+
+        // Next, user clicks "開始" (`start`) on non-head Q2 ahead of Q1, and CodexHistory arrives
+        // BEFORE the `codex_queue` RPC ack!
+        st.fold_event(&json!({
+            "kind": "codex_history",
+            "thread_id": "th-order",
+            "user_message_ids": ["cid-s1", "cid-q2"],
+            "in_flight": true,
+            "events": [
+                {"kind": "user_message", "text": "これ見て\n［テキスト以外の入力は省略されています］"},
+                {"kind": "user_message", "text": "これ見て\n［テキスト以外の入力は省略されています］"}
+            ]
+        }));
+        if let ChatItem::User { thumbnails, .. } = &st.items[1] {
+            assert_eq!(thumbnails[0].bytes(), &**att_q2.thumb_png.as_ref().unwrap());
+        } else {
+            panic!("expected User item for Q2");
+        }
+
+        // Finally Q1 executes.
+        st.fold_event(&json!({
+            "kind": "codex_history",
+            "thread_id": "th-order",
+            "user_message_ids": ["cid-s1", "cid-q2", "cid-q1"],
+            "in_flight": false,
+            "events": [
+                {"kind": "user_message", "text": "これ見て\n［テキスト以外の入力は省略されています］"},
+                {"kind": "user_message", "text": "これ見て\n［テキスト以外の入力は省略されています］"},
+                {"kind": "user_message", "text": "これ見て\n［テキスト以外の入力は省略されています］"}
+            ]
+        }));
+
+        // Cold restart replay from disk must restore [S1, Q2, Q1] in true execution order!
+        let mut restarted = ChatState::with_thumb_cache(store, "vp/lane/codex-order", 1);
+        restarted.fold_event(&json!({"kind": "replay_start"}));
+        for _ in 0..3 {
+            restarted.fold_event(&json!({
+                "kind": "user_message",
+                "text": "これ見て\n［テキスト以外の入力は省略されています］"
+            }));
+        }
+        restarted.fold_event(&json!({"kind": "replay_end", "in_flight": false}));
+        let restored_bytes: Vec<&[u8]> = restarted
+            .items
+            .iter()
+            .map(|item| match item {
+                ChatItem::User { thumbnails, .. } => thumbnails[0].bytes(),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            restored_bytes,
+            vec![
+                &**att_s1.thumb_png.as_ref().unwrap(),
+                &**att_q2.thumb_png.as_ref().unwrap(),
+                &**att_q1.thumb_png.as_ref().unwrap(),
+            ]
+        );
     }
 }

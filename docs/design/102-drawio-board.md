@@ -1,4 +1,4 @@
-# 100. draw.io（`.drawio`）対応 — R-Rail `Code` の XML 表示と Board の図版閲覧
+# 102. draw.io（`.drawio`）対応 — R-Rail `Code` の XML 表示と Board の図版閲覧
 
 > **Status**: Active
 > **Task**: `mem_1Ci6epYv3nRELq38xZGD9o`（関連: `mem_1Ci4VnncTr6uNKpu4m1XRd` — `diagram` スキルの決定）

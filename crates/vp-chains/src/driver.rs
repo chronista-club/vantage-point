@@ -17,8 +17,8 @@ use std::path::Path;
 use nostos::{Outcome, Voyage};
 
 use crate::run::{
-    CEILING_REACHED_NOTE, ChainRun, ChainRunState, ChainStore, RunCursor, RunPhase, new_run_id,
-    now_ms, tail_log,
+    CEILING_REACHED_NOTE, ChainRun, ChainRunState, ChainStore, RunCursor, RunPhase, TraceOutcome,
+    TraceStep, new_run_id, now_ms, tail_log,
 };
 use crate::spec::{MAX_LABEL_BYTES, MAX_PHASES, MAX_ROUNDS, valid_ident};
 use crate::topology::{Checkpoint, Transition};
@@ -125,6 +125,12 @@ pub(crate) fn append_log(
     Ok(())
 }
 
+/// 外部が進める run のログに 1 行足す（phase は動かさない）。航跡の補足（文脈の量・候補名など）に使う。
+pub fn append_message(store: &ChainStore, run: &ChainRun, line: &str) -> Result<(), WorkerError> {
+    ensure_external(run)?;
+    append_log(store, run, line)
+}
+
 /// 外部が進める run か（worker / launchd が持つ run ではない）。
 fn ensure_external(run: &ChainRun) -> Result<(), WorkerError> {
     if run.lease_until_ms.is_none() || run.launchd_label.is_some() {
@@ -212,6 +218,11 @@ pub fn begin_external(
         resume_at: None,
         resumed_at_ms: None,
         link_depth: 0,
+        trace: vec![TraceStep {
+            phase_index: 0,
+            round: 1,
+            outcome: TraceOutcome::Entered,
+        }],
     };
     store.save(&run)?;
     append_log(
@@ -243,7 +254,10 @@ fn apply_step(
     now: u64,
 ) -> Result<(), WorkerError> {
     ensure_external(run)?;
-    let ChainRunState::Running { phase_index, .. } = run.state else {
+    let ChainRunState::Running {
+        phase_index, round, ..
+    } = run.state
+    else {
         return Err(refused("Running ではない run は step できない"));
     };
     let next = match phase {
@@ -260,10 +274,12 @@ fn apply_step(
         }
         None => phase_index + 1,
     };
+    run.record_phase_outcome(phase_index, round, TraceOutcome::Done);
     let total = run.phases.len();
     if next >= total {
         run.finish(ChainRunState::Succeeded, now);
     } else {
+        run.record_phase_enter(next, 1);
         run.state = ChainRunState::Running {
             phase_index: next,
             round: 1,
@@ -298,11 +314,15 @@ fn apply_reborn(
         .map_err(|e| refused(e.to_string()))?
     {
         Transition::Next { cursor, .. } => {
-            run.state = RunCursor::from_cursor(cursor).running();
+            run.record_phase_outcome(at.phase_index, at.round, TraceOutcome::Reborn);
+            let next = RunCursor::from_cursor(cursor);
+            run.record_phase_enter(next.phase_index, next.round);
+            run.state = next.running();
             run.phase_started_at_ms = Some(now);
             run.lease_until_ms = Some(now + lease_ms(ttl_secs));
         }
         Transition::Halted(Voyage::RoundTrip(Outcome::Reborn(Checkpoint { cursor, value }))) => {
+            run.record_phase_outcome(at.phase_index, at.round, TraceOutcome::Reborn);
             let c = RunCursor::from_cursor(cursor);
             run.finish(
                 ChainRunState::Reborn {
@@ -425,7 +445,16 @@ fn settle_external(
             lost = Some(e);
             return false;
         }
+        let cursor = r.state.cursor();
         let state = state_of(r);
+        if let Some(at) = cursor {
+            let out = match &state {
+                ChainRunState::Succeeded => TraceOutcome::Done,
+                ChainRunState::Failed { .. } => TraceOutcome::Failed,
+                _ => TraceOutcome::Entered,
+            };
+            r.record_phase_outcome(at.phase_index, at.round, out);
+        }
         r.finish(state, now_ms());
         true
     })?;
@@ -513,6 +542,47 @@ mod tests {
             r.state,
             ChainRunState::Succeeded,
             "最後を抜けたら Succeeded"
+        );
+        assert_eq!(
+            r.trace,
+            vec![
+                TraceStep {
+                    phase_index: 0,
+                    round: 1,
+                    outcome: TraceOutcome::Done,
+                },
+                TraceStep {
+                    phase_index: 1,
+                    round: 1,
+                    outcome: TraceOutcome::Done,
+                },
+                TraceStep {
+                    phase_index: 2,
+                    round: 1,
+                    outcome: TraceOutcome::Done,
+                },
+            ],
+        );
+
+        // 0 -> publish(2) に直接飛んだ時は中間の index 1 は trace に載らない
+        let skip_run = begin(&store, false);
+        step_external(&store, &skip_run.run_id, Some("publish"), None, None).unwrap();
+        let skip_done = finish_external(&store, &skip_run.run_id, None).unwrap();
+        assert_eq!(
+            skip_done.trace,
+            vec![
+                TraceStep {
+                    phase_index: 0,
+                    round: 1,
+                    outcome: TraceOutcome::Done,
+                },
+                TraceStep {
+                    phase_index: 2,
+                    round: 1,
+                    outcome: TraceOutcome::Done,
+                },
+            ],
+            "step --phase publish でスキップした index 1 は trace に載らない"
         );
         assert_eq!(*notified.lock().unwrap(), vec![run.run_id.clone()]);
         // 終わった run は step / finish / fail できず、二度は知らせない

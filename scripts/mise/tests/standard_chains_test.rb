@@ -185,6 +185,102 @@ class StandardChainsTest < Minitest::Test
     end
   end
 
+  def test_session_title_lane_resolution_status_diagnosis_and_candidate_parsing
+    assert_equal(
+      'vantage-point/lead',
+      ChainSteps.resolve_target_lane_address('/repos/vantage-point', 'vantage-point', {})
+    )
+    assert_equal(
+      'vantage-point/lane/bokka-resident-title',
+      ChainSteps.resolve_target_lane_address(
+        '/repos/vantage-point/.vp/lanes/bokka-resident-title/crates',
+        'vantage-point',
+        {}
+      )
+    )
+    assert_equal(
+      'vp/lane/sub1',
+      ChainSteps.resolve_target_lane_address('/any', 'vantage-point', { 'VP_REPO' => 'vp', 'VP_LANE' => 'sub1' })
+    )
+    assert_equal(
+      'vp/lead',
+      ChainSteps.resolve_target_lane_address('/any', 'vantage-point', { 'VP_REPO' => 'vp', 'VP_LANE' => 'lead' })
+    )
+
+    ok_flag, ok_msg = ChainSteps.diagnose_bokka_status_for_title(
+      'probe' => {
+        'endpoint' => 'http://127.0.0.1:39281',
+        'ok' => true,
+        'latency_ms' => 5,
+        'models' => ['way-sft-plamo-3-8b-chat']
+      }
+    )
+    assert ok_flag, ok_msg
+    assert_includes ok_msg, 'way-sft-plamo-3-8b-chat'
+
+    ng_flag, ng_msg = ChainSteps.diagnose_bokka_status_for_title(
+      'probe' => { 'endpoint' => 'http://127.0.0.1:1234', 'ok' => false, 'error' => '接続できません' },
+      'diagnosis' => ['vp bokka serve を実行してください']
+    )
+    refute ng_flag
+    assert_includes ng_msg, 'vp bokka serve'
+
+    # Embedding / mmproj のみでチャットモデルが載っていない場合や session-naming OFF は Phase 1 で弾く
+    emb_only_ok, emb_only_msg = ChainSteps.diagnose_bokka_status_for_title(
+      'probe' => {
+        'endpoint' => 'http://127.0.0.1:1234',
+        'ok' => true,
+        'latency_ms' => 4,
+        'models' => ['pfnet/plamo-embedding-1b', 'mmproj-plamo-3-8b']
+      },
+      'diagnosis' => ['推論先にチャットモデルが載っていません。PLaMo の chat / instruct を読み込んでください']
+    )
+    refute emb_only_ok, emb_only_msg
+    assert_includes emb_only_msg, 'チャットモデル'
+
+    role_off_ok, role_off_msg = ChainSteps.diagnose_bokka_status_for_title(
+      'roles' => [{ 'id' => 'session-naming', 'enabled' => false, 'effective' => false }],
+      'probe' => {
+        'endpoint' => 'http://127.0.0.1:39281',
+        'ok' => true,
+        'latency_ms' => 3,
+        'models' => ['way-sft-plamo-3-8b-chat']
+      },
+      'diagnosis' => ['「セッションの命名」が解除されています。任せるなら: vp bokka role session-naming on']
+    )
+    refute role_off_ok, role_off_msg
+    assert_includes role_off_msg, 'session-naming'
+
+    # `--lane` は VP_SESSION_TITLE_LANE 明示時のみ渡し、通常時は vp 側の Config 解決（vp repos rename 対応）に任せる
+    assert_equal [], ChainSteps.session_title_lane_args({})
+    assert_equal [], ChainSteps.session_title_lane_args({ 'VP_REPO' => 'custom-name', 'VP_LANE' => 'lead' })
+    assert_equal ['--lane', 'custom-name/lane/sub1'], ChainSteps.session_title_lane_args({ 'VP_SESSION_TITLE_LANE' => 'custom-name/lane/sub1' })
+
+    assert_equal(
+      '常駐推論の統合',
+      ChainSteps.parse_proposed_title_output("[vp lane rename --auto] vp/lead#1 候補: 常駐推論の統合（保存していません）\n")
+    )
+    assert_equal(
+      '母語命名の検証',
+      ChainSteps.parse_proposed_title_output("[vp lane rename --auto] vp/lead#1 → 母語命名の検証\n")
+    )
+    assert_nil ChainSteps.parse_proposed_title_output("no candidate line\n")
+
+    # Phase 2 (infer) で候補行が抽出できなかった場合は exit 0 にせず失敗させる（Phase 3 の二重推論防止）
+    Dir.mktmpdir do |dir|
+      fake_vp = File.join(dir, 'fake-vp')
+      File.write(fake_vp, "#!/bin/sh\necho 'unexpected output without candidate'\nexit 0\n")
+      File.chmod(0o755, fake_vp)
+      env = clean_git_env.merge(
+        'VP_BIN' => fake_vp,
+        'VP_CHAIN_STATE_DIR' => dir,
+        'VP_CHAIN_RUN_ID' => 'run-test-01'
+      )
+      out_infer, st_infer = Open3.capture2e(env, RbConfig.ruby, STEPS_PATH, 'session-title-infer', chdir: dir)
+      refute st_infer.success?, "候補を抽出できない場合は失敗すべき: #{out_infer}"
+    end
+  end
+
   private
 
   def clean_git_env

@@ -451,7 +451,7 @@ pub fn step_selected_index(selected: usize, len: usize, delta: isize) -> usize {
 
 impl VpShell {
     pub(crate) fn current_switcher_candidates(&self, cx: &gpui::App) -> Vec<SwitcherCandidate> {
-        let theme = cx.creo_theme();
+        let theme = self.creo_theme(cx);
         let pins = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
         let mut all = collect_switcher_candidates(
             &self.ui.sidebar_state,
@@ -571,7 +571,7 @@ pub(crate) fn render_lane_switcher_overlay(
     // Ensure native child WebView remains hidden for the entire time the modal is open.
     shell.board_ui.hide_webview();
 
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let reduced_motion = cx.creo_reduced_motion();
     let candidates = shell.current_switcher_candidates(cx);
     let selected_idx = clamp_selected_index(shell.lane_switcher.selected_index, candidates.len());
@@ -1094,6 +1094,7 @@ mod tests {
             path: path.into(),
             expanded: true,
             state: Some(state.into()),
+            atlas: None,
         }
     }
 

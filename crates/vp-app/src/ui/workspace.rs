@@ -9,8 +9,9 @@
 
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
-    CreoIconSize, CreoPane, CreoPaneContainer, CreoPill, CreoPillSize, CreoPillVariant,
-    CreoSurface, PresenceDot, SurfaceElevation, SurfacePadding, logical_px, to_rgba, tokens,
+    CreoIconSize, CreoInspectableExt, CreoPane, CreoPaneContainer, CreoPill, CreoPillSize,
+    CreoPillVariant, CreoSurface, PresenceDot, SurfaceElevation, SurfacePadding, logical_px,
+    to_rgba, tokens,
 };
 use gpui::{
     AnyElement, Context, DispatchPhase, InteractiveElement, IntoElement, MouseMoveEvent,
@@ -405,7 +406,7 @@ pub(crate) fn render_workspace(
     window: &mut Window,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let Some((repo_path, lane)) = find_active_lane(shell).map(|(r, l)| (r.to_string(), l.clone()))
     else {
         shell.board_ui.hide_webview();
@@ -1222,7 +1223,7 @@ fn render_pane_area(
     window: &mut Window,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let multi_pane = visible_keys.len() > 1;
     shell.chat_ui.text_cache.begin_frame();
     let mut container =
@@ -1403,7 +1404,7 @@ fn render_console_pane_body(
     window: &mut Window,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = cx.creo_theme_for_window(window);
     let editor_metrics = super::editor_host::read_editor_metrics(&shell.editor_host, cx);
     let font_size_px = editor_metrics.terminal_font_size;
     let status_max = editor_metrics.chat_status_max_chars;
@@ -1625,11 +1626,18 @@ fn render_console_pane_body(
                 .flex()
                 .child(term_view),
         )
+        .controls(
+            "vp-terminal",
+            "Terminal Console",
+            &super::editor_host::vp_terminal_controls(),
+            window,
+            cx,
+        )
         .into_any_element()
 }
 
 fn render_new_pane_popover(shell: &VpShell, lane: &str, cx: &mut Context<VpShell>) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let prefs = resolve_new_pane_prefs(
         shell
             .ui

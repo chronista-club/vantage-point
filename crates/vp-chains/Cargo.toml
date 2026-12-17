@@ -11,6 +11,8 @@ description = "Chains — 明示定義の Luau chain（sandbox 評価）と、�
 [dependencies]
 # run の状態ファイル（runs/<run_id>.kdl）の読み書き
 club-kdl = { workspace = true }
+# init の出力先が symlink で repo の外へ出ないかの確認（vp-paths と同じ版）
+dunce = "1"
 mlua = { workspace = true }
 # 螺旋（Outcome::Reborn）と鎖の連結（Voyage::OneWay）の型。ルーティング核 topology が使う
 nostos = { workspace = true }

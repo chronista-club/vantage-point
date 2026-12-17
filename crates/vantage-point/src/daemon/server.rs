@@ -556,6 +556,20 @@ pub(crate) async fn handle_daemon_control(
                 .map_err(|e| e.to_string())?;
             Ok(serde_json::json!({"status": "ok", "path": path, "enabled": enabled}))
         }
+        "repos/set_atlas" => {
+            let path = payload["path"]
+                .as_str()
+                .ok_or_else(|| "path is required".to_string())?;
+            // null / 欠落 = `.vp.kdl` に戻す、"" = 明示的に解除、それ以外 = 昇格（repos_file::AtlasOverride）
+            let atlas = payload["atlas"].as_str();
+            daemon_cap
+                .read()
+                .await
+                .set_repo_atlas(path, atlas)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({"status": "ok", "path": path, "atlas": atlas}))
+        }
         "repos/update" => {
             let path = payload["path"]
                 .as_str()
@@ -1332,6 +1346,52 @@ async fn handle_wire_channel(
             &state.control_channels,
             &path_key,
             "lane_session_changed",
+            &fwd,
+        )
+        .await;
+    }
+    if method == "lane/title-tick" {
+        // TUI / wire で進む session の「1 ターン進んだ」合図（Claude の UserPromptSubmit hook）。
+        // 命名は repo 側で非同期に走るので、ここは routing だけ（失敗しても hook は止めない）。
+        let repo = payload
+            .get("repo")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "lane/title-tick: 'repo' (repo 名) required".to_string())?;
+        let label = payload
+            .get("lane")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "lane/title-tick: 'lane' (lane label) required".to_string())?;
+        let lr = state
+            .lane_registry
+            .as_ref()
+            .ok_or_else(|| "lane registry not initialized".to_string())?;
+        let path_key = {
+            let registry = lr.read().await;
+            registry
+                .iter()
+                .find(|(_k, lanes)| lanes.iter().any(|l| l.address.repo == repo))
+                .map(|(k, _)| k.clone())
+        }
+        .ok_or_else(|| format!("lane/title-tick: repo '{repo}' の repo が registry に無い"))?;
+        let label = if vp_paths::LEGACY_ROOT_LANE_NAMES.contains(&label) {
+            vp_paths::ROOT_LANE_NAME
+        } else {
+            label
+        };
+        let mut fwd = serde_json::json!({
+            "lane": crate::repo::lane::LaneAddress::new(repo, label).canonical(),
+        });
+        for key in ["session", "session_id"] {
+            if let Some(v) = payload.get(key).filter(|v| !v.is_null()) {
+                fwd[key] = v.clone();
+            }
+        }
+        return forward_to_sp_control(
+            &state.control_channels,
+            &path_key,
+            "session_title_tick",
             &fwd,
         )
         .await;
@@ -2813,6 +2873,7 @@ mod tests {
             name: "someone".to_string(),
             registered_at: "2026-09-10T00:00:00Z".to_string(),
             connected: true,
+            ..Default::default()
         }]);
         assert_eq!(state.hub_nodes.get()[0].handle, "@someone", "hub_nodes");
         creo_actions.set(vec![crate::creo::client::CreoAction {

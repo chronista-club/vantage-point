@@ -1,6 +1,6 @@
 //! 別 session の保存記録を読む専用 Pane。対象の chat / console / focus を操作しない。
 
-use creo_ui_gpui::{CreoAppThemeExt, CreoPane, logical_px, to_rgba, tokens};
+use creo_ui_gpui::{CreoPane, logical_px, to_rgba, tokens};
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div,
@@ -270,7 +270,7 @@ fn service_notice_has_visible_text() {
 }
 
 pub(crate) fn render_pane(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let mut body = div()
         .id("observation-body")
         .size_full()

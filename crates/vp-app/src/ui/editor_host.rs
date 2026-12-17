@@ -4,8 +4,8 @@
 //! over the daemon's `/link` WebSocket surface (`vp_paths::default_daemon_port()`).
 
 use creo_ui_gpui::{
-    CreoAppEditorExt, CreoEditorHost, EditorFieldSpec, EditorLinkConfig, EditorMode,
-    EditorTreeNode, tokens,
+    ControlColor, ControlDef, ControlSemanticColor, ControlSpec, CreoAppEditorExt, CreoEditorHost,
+    CreoTheme, EditorFieldSpec, EditorLinkConfig, EditorMode, EditorTreeNode, tokens,
 };
 use gpui::{AppContext, Context, Entity};
 
@@ -13,6 +13,9 @@ use super::ambient_path::{HorizontalFlow, VerticalFlow};
 
 pub const VP_EDITOR_APP_NAME: &str = "Vantage Point";
 pub const VP_EDITOR_SURFACE_ID: &str = "vp-app#0";
+pub const VP_APP_DECK_STEM: &str = "vp-app";
+pub const VP_APP_DECK_KDL: &str = include_str!("../../decks/vp-app.kdl");
+pub const VP_APP_DECK_LUAU: &str = include_str!("../../decks/vp-app.luau");
 
 pub const FIELD_LRAIL_WIDTH: &str = "shell.lrail.width";
 pub const FIELD_SIDEBAR_WIDTH: &str = "shell.sidebar.width";
@@ -20,6 +23,7 @@ pub const FIELD_RRAIL_DRAWER_WIDTH: &str = "shell.rrail.drawer_width";
 pub const FIELD_STATUS_HEIGHT: &str = "status.height";
 pub const FIELD_SIDEBAR_PADDING: &str = "sidebar.card.padding";
 pub const FIELD_SIDEBAR_GAP: &str = "sidebar.list.gap";
+pub const FIELD_SIDEBAR_REPO_ICON_SIZE: &str = "sidebar.repo_icon.size";
 pub const FIELD_LRAIL_ICON_SIZE: &str = "lrail.icon.size";
 pub const FIELD_SHOW_NOW_LINE: &str = "sidebar.show.now_line";
 pub const FIELD_SHOW_BRANCH_META: &str = "sidebar.show.branch_meta";
@@ -45,6 +49,7 @@ pub const DEFAULT_RRAIL_DRAWER_WIDTH_PX: f32 = 412.0;
 pub const DEFAULT_STATUS_HEIGHT_PX: f32 = 38.0;
 pub const DEFAULT_LRAIL_ICON_SIZE_PX: f32 = 20.0;
 pub const DEFAULT_SIDEBAR_GAP_PX: f32 = 6.0;
+pub const DEFAULT_SIDEBAR_REPO_ICON_SIZE_PX: f32 = 26.0;
 pub const DEFAULT_TERMINAL_FONT_SIZE_PX: f32 = crate::terminal::view::DEFAULT_TERMINAL_FONT_SIZE_PX;
 pub const DEFAULT_CHAT_STATUS_MAX_CHARS: usize = 64;
 pub const DEFAULT_CHAT_ACTIVITY_MAX_CHARS: usize = 112;
@@ -62,6 +67,8 @@ pub const LRAIL_WIDTH_MIN: f64 = 40.0;
 pub const LRAIL_WIDTH_MAX: f64 = 96.0;
 pub const SIDEBAR_WIDTH_MIN: f64 = 200.0;
 pub const SIDEBAR_WIDTH_MAX: f64 = 520.0;
+pub const SIDEBAR_REPO_ICON_SIZE_MIN: f64 = 14.0;
+pub const SIDEBAR_REPO_ICON_SIZE_MAX: f64 = 36.0;
 pub const RRAIL_DRAWER_WIDTH_MIN: f64 = 320.0;
 pub const RRAIL_DRAWER_WIDTH_MAX: f64 = 560.0;
 pub const RRAIL_DRAWER_WIDTH_STEP: f64 = 4.0;
@@ -109,6 +116,7 @@ pub(crate) struct EditorMetrics {
     pub(crate) status_height: f32,
     pub(crate) card_padding: f32,
     pub(crate) list_gap: f32,
+    pub(crate) repo_icon_size: f32,
     pub(crate) lrail_icon_size: f32,
     pub(crate) show_now_line: bool,
     pub(crate) show_branch_meta: bool,
@@ -137,6 +145,7 @@ impl Default for EditorMetrics {
             status_height: DEFAULT_STATUS_HEIGHT_PX,
             card_padding: tokens::SPACING_S,
             list_gap: DEFAULT_SIDEBAR_GAP_PX,
+            repo_icon_size: DEFAULT_SIDEBAR_REPO_ICON_SIZE_PX,
             lrail_icon_size: DEFAULT_LRAIL_ICON_SIZE_PX,
             show_now_line: true,
             show_branch_meta: true,
@@ -173,273 +182,445 @@ pub(crate) fn vp_editor_fields(initial_sidebar_width: f32) -> Vec<EditorFieldSpe
     vp_editor_fields_with_rrail(initial_sidebar_width, DEFAULT_RRAIL_DRAWER_WIDTH_PX)
 }
 
+/// Typed `ControlSpec` definitions (SSOT for Physical Control Shape, range/step/unit,
+/// 12-char ASCII Mini LCD key, and hardware LED accent color across all 24 live VP controls).
+pub(crate) fn lrail_width_spec() -> ControlSpec<f32> {
+    ControlSpec::fader(
+        FIELD_LRAIL_WIDTH,
+        "Lrail Width",
+        DEFAULT_LRAIL_WIDTH_PX,
+        LRAIL_WIDTH_MIN as f32,
+        LRAIL_WIDTH_MAX as f32,
+    )
+    .step(2.0)
+    .unit("px")
+    .lcd("LRAIL W")
+    .semantic_color(ControlSemanticColor::Info)
+}
+
+pub(crate) fn sidebar_width_spec(initial_sidebar_width: f32) -> ControlSpec<f32> {
+    let clamped =
+        f64::from(initial_sidebar_width).clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX) as f32;
+    ControlSpec::fader(
+        FIELD_SIDEBAR_WIDTH,
+        "Sidebar Width",
+        clamped,
+        SIDEBAR_WIDTH_MIN as f32,
+        SIDEBAR_WIDTH_MAX as f32,
+    )
+    .step(4.0)
+    .unit("px")
+    .lcd("SIDEBAR W")
+    .semantic_color(ControlSemanticColor::Info)
+}
+
+pub(crate) fn rrail_drawer_width_spec(initial_rrail_drawer_width: f32) -> ControlSpec<f32> {
+    let clamped = snap_rrail_drawer_width(initial_rrail_drawer_width);
+    ControlSpec::fader(
+        FIELD_RRAIL_DRAWER_WIDTH,
+        "Right Drawer Width",
+        clamped,
+        RRAIL_DRAWER_WIDTH_MIN as f32,
+        RRAIL_DRAWER_WIDTH_MAX as f32,
+    )
+    .step(RRAIL_DRAWER_WIDTH_STEP)
+    .unit("px")
+    .lcd("RRAIL W")
+    .semantic_color(ControlSemanticColor::Info)
+}
+
+pub(crate) fn status_height_spec() -> ControlSpec<f32> {
+    ControlSpec::fader(
+        FIELD_STATUS_HEIGHT,
+        "Status Strip Height",
+        DEFAULT_STATUS_HEIGHT_PX,
+        STATUS_HEIGHT_MIN as f32,
+        STATUS_HEIGHT_MAX as f32,
+    )
+    .step(2.0)
+    .unit("px")
+    .lcd("STATUS H")
+    .semantic_color(ControlSemanticColor::Info)
+}
+
+pub(crate) fn lrail_icon_size_spec() -> ControlSpec<f32> {
+    ControlSpec::knob(
+        FIELD_LRAIL_ICON_SIZE,
+        "Lrail Icon Size",
+        DEFAULT_LRAIL_ICON_SIZE_PX,
+        14.0,
+        24.0,
+    )
+    .step(2.0)
+    .unit("px")
+    .lcd("LRAIL ICON")
+    .semantic_color(ControlSemanticColor::Brand)
+}
+
+pub(crate) fn sidebar_padding_spec() -> ControlSpec<f32> {
+    ControlSpec::fader(
+        FIELD_SIDEBAR_PADDING,
+        "Sidebar Card Padding",
+        tokens::SPACING_S,
+        4.0,
+        20.0,
+    )
+    .step(2.0)
+    .unit("px")
+    .lcd("CARD PAD")
+    .semantic_color(ControlSemanticColor::Brand)
+}
+
+pub(crate) fn sidebar_gap_spec() -> ControlSpec<f32> {
+    ControlSpec::fader(
+        FIELD_SIDEBAR_GAP,
+        "Sidebar List Gap",
+        DEFAULT_SIDEBAR_GAP_PX,
+        2.0,
+        16.0,
+    )
+    .step(2.0)
+    .unit("px")
+    .lcd("LIST GAP")
+    .semantic_color(ControlSemanticColor::Brand)
+}
+
+pub(crate) fn sidebar_repo_icon_size_spec() -> ControlSpec<f32> {
+    ControlSpec::knob(
+        FIELD_SIDEBAR_REPO_ICON_SIZE,
+        "Repo Icon Size",
+        DEFAULT_SIDEBAR_REPO_ICON_SIZE_PX,
+        SIDEBAR_REPO_ICON_SIZE_MIN as f32,
+        SIDEBAR_REPO_ICON_SIZE_MAX as f32,
+    )
+    .step(1.0)
+    .unit("px")
+    .lcd("ICON SIZE")
+    .semantic_color(ControlSemanticColor::Brand)
+}
+
+pub(crate) fn show_now_line_spec() -> ControlSpec<bool> {
+    ControlSpec::toggle(FIELD_SHOW_NOW_LINE, "Show Lane Now Line", true)
+        .lcd("NOW LINE")
+        .semantic_color(ControlSemanticColor::Success)
+}
+
+pub(crate) fn show_branch_meta_spec() -> ControlSpec<bool> {
+    ControlSpec::toggle(FIELD_SHOW_BRANCH_META, "Show Lane Git Meta", true)
+        .lcd("GIT META")
+        .semantic_color(ControlSemanticColor::Success)
+}
+
+pub(crate) fn terminal_font_size_spec() -> ControlSpec<f32> {
+    ControlSpec::knob(
+        FIELD_TERMINAL_FONT_SIZE,
+        "Terminal Font Size",
+        DEFAULT_TERMINAL_FONT_SIZE_PX,
+        TERMINAL_FONT_SIZE_MIN as f32,
+        TERMINAL_FONT_SIZE_MAX as f32,
+    )
+    .step(0.5)
+    .unit("px")
+    .lcd("TERM FONT")
+    .semantic_color(ControlSemanticColor::Warning)
+}
+
+pub(crate) fn chat_status_max_chars_spec() -> ControlSpec<f32> {
+    ControlSpec::knob(
+        FIELD_CHAT_STATUS_MAX_CHARS,
+        "Chat Status / Now Max Length",
+        DEFAULT_CHAT_STATUS_MAX_CHARS as f32,
+        CHAT_MAX_CHARS_MIN as f32,
+        CHAT_MAX_CHARS_MAX as f32,
+    )
+    .step(4.0)
+    .unit("chars")
+    .lcd("STATUS LEN")
+    .semantic_color(ControlSemanticColor::Warning)
+}
+
+pub(crate) fn chat_activity_max_chars_spec() -> ControlSpec<f32> {
+    ControlSpec::knob(
+        FIELD_CHAT_ACTIVITY_MAX_CHARS,
+        "Thinking / Tool One-Liner Max Length",
+        DEFAULT_CHAT_ACTIVITY_MAX_CHARS as f32,
+        CHAT_MAX_CHARS_MIN as f32,
+        CHAT_MAX_CHARS_MAX as f32,
+    )
+    .step(4.0)
+    .unit("chars")
+    .lcd("ACTVTY LEN")
+    .semantic_color(ControlSemanticColor::Warning)
+}
+
+pub(crate) fn rhythm_bpm_spec() -> ControlSpec<f32> {
+    ControlSpec::knob(
+        FIELD_RHYTHM_BPM,
+        "Rhythm BPM",
+        DEFAULT_RHYTHM_BPM,
+        RHYTHM_BPM_MIN as f32,
+        RHYTHM_BPM_MAX as f32,
+    )
+    .step(0.1)
+    .unit("bpm")
+    .lcd("RHYTHM BPM")
+    .color(ControlColor::rgb(244, 63, 94))
+}
+
+pub(crate) fn rhythm_band_sweep_beats_spec() -> ControlSpec<f32> {
+    ControlSpec::knob(
+        FIELD_RHYTHM_BAND_SWEEP_BEATS,
+        "Band Sweep Beats",
+        DEFAULT_RHYTHM_BAND_SWEEP_BEATS,
+        RHYTHM_SWEEP_BEATS_MIN as f32,
+        RHYTHM_BEATS_MAX as f32,
+    )
+    .step(0.5)
+    .unit("beats")
+    .lcd("BAND SWEEP")
+    .color(ControlColor::rgb(244, 63, 94))
+}
+
+pub(crate) fn rhythm_band_rest_beats_spec() -> ControlSpec<f32> {
+    ControlSpec::knob(
+        FIELD_RHYTHM_BAND_REST_BEATS,
+        "Band Rest Beats",
+        DEFAULT_RHYTHM_BAND_REST_BEATS,
+        RHYTHM_REST_BEATS_MIN as f32,
+        RHYTHM_BEATS_MAX as f32,
+    )
+    .step(0.5)
+    .unit("beats")
+    .lcd("BAND REST")
+    .color(ControlColor::rgb(244, 63, 94))
+}
+
+pub(crate) fn rhythm_branch_sweep_beats_spec() -> ControlSpec<f32> {
+    ControlSpec::knob(
+        FIELD_RHYTHM_BRANCH_SWEEP_BEATS,
+        "Branch Sweep Beats",
+        DEFAULT_RHYTHM_BRANCH_SWEEP_BEATS,
+        RHYTHM_SWEEP_BEATS_MIN as f32,
+        RHYTHM_BEATS_MAX as f32,
+    )
+    .step(0.5)
+    .unit("beats")
+    .lcd("BRCH SWEEP")
+    .color(ControlColor::rgb(244, 63, 94))
+}
+
+pub(crate) fn rhythm_branch_rest_beats_spec() -> ControlSpec<f32> {
+    ControlSpec::knob(
+        FIELD_RHYTHM_BRANCH_REST_BEATS,
+        "Branch Rest Beats",
+        DEFAULT_RHYTHM_BRANCH_REST_BEATS,
+        RHYTHM_REST_BEATS_MIN as f32,
+        RHYTHM_BEATS_MAX as f32,
+    )
+    .step(0.5)
+    .unit("beats")
+    .lcd("BRCH REST")
+    .color(ControlColor::rgb(244, 63, 94))
+}
+
+pub(crate) fn rhythm_gravity_spec() -> ControlSpec<f32> {
+    ControlSpec::bipolar_knob(
+        FIELD_RHYTHM_GRAVITY,
+        "Rhythm Gravity (Settle -1 … Pull +1)",
+        DEFAULT_RHYTHM_GRAVITY,
+        RHYTHM_GRAVITY_MIN as f32,
+        RHYTHM_GRAVITY_MAX as f32,
+    )
+    .step(0.05)
+    .lcd("GRAVITY")
+    .color(ControlColor::rgb(167, 139, 250))
+}
+
+pub(crate) fn rhythm_direction_x_spec() -> ControlSpec<String> {
+    ControlSpec::stepped_knob(
+        FIELD_RHYTHM_DIRECTION_X,
+        "Rhythm Direction X",
+        ["right", "left"],
+        "right",
+    )
+    .lcd("FLOW DIR X")
+    .color(ControlColor::rgb(167, 139, 250))
+}
+
+pub(crate) fn rhythm_direction_y_spec() -> ControlSpec<String> {
+    ControlSpec::stepped_knob(
+        FIELD_RHYTHM_DIRECTION_Y,
+        "Rhythm Direction Y",
+        ["down", "up"],
+        "down",
+    )
+    .lcd("FLOW DIR Y")
+    .color(ControlColor::rgb(167, 139, 250))
+}
+
+pub(crate) fn ambient_sweep_opacity_spec() -> ControlSpec<f32> {
+    ControlSpec::fader(
+        FIELD_AMBIENT_SWEEP_OPACITY,
+        "Ambient Sweep Light Opacity",
+        DEFAULT_AMBIENT_SWEEP_OPACITY,
+        AMBIENT_SWEEP_OPACITY_MIN as f32,
+        AMBIENT_SWEEP_OPACITY_MAX as f32,
+    )
+    .step(0.03)
+    .lcd("SWEEP OPAC")
+    .color(ControlColor::rgb(167, 139, 250))
+}
+
+pub(crate) fn ambient_guide_opacity_spec() -> ControlSpec<f32> {
+    ControlSpec::fader(
+        FIELD_AMBIENT_GUIDE_OPACITY,
+        "Ambient Guide Line Opacity",
+        DEFAULT_AMBIENT_GUIDE_OPACITY,
+        AMBIENT_GUIDE_OPACITY_MIN as f32,
+        AMBIENT_GUIDE_OPACITY_MAX as f32,
+    )
+    .step(0.02)
+    .lcd("GUIDE OPAC")
+    .color(ControlColor::rgb(167, 139, 250))
+}
+
+pub(crate) fn ui_button_thickness_spec() -> ControlSpec<f32> {
+    ControlSpec::knob(
+        FIELD_UI_BUTTON_THICKNESS,
+        "厚み",
+        DEFAULT_UI_BUTTON_THICKNESS,
+        UI_BUTTON_THICKNESS_MIN as f32,
+        UI_BUTTON_THICKNESS_MAX as f32,
+    )
+    .step(1.0)
+    .lcd("BTN DEPTH")
+    .color(ControlColor::rgb(59, 130, 246))
+}
+
+/// All 24 hardware-bindable [`ControlDef`]s with `(group, semantic, order)` metadata.
+pub(crate) fn vp_control_entries(
+    initial_sidebar_width: f32,
+    initial_rrail_drawer_width: f32,
+) -> Vec<(ControlDef, &'static str, &'static str, i64)> {
+    vec![
+        (lrail_width_spec().def(), "shell", "layout", 1),
+        (
+            sidebar_width_spec(initial_sidebar_width).def(),
+            "shell",
+            "layout",
+            2,
+        ),
+        (
+            rrail_drawer_width_spec(initial_rrail_drawer_width).def(),
+            "shell",
+            "layout",
+            3,
+        ),
+        (status_height_spec().def(), "status", "layout", 4),
+        (lrail_icon_size_spec().def(), "lrail", "typography", 5),
+        (sidebar_padding_spec().def(), "sidebar", "spacing", 6),
+        (sidebar_gap_spec().def(), "sidebar", "spacing", 7),
+        (sidebar_repo_icon_size_spec().def(), "sidebar", "layout", 8),
+        (show_now_line_spec().def(), "sidebar", "display", 9),
+        (show_branch_meta_spec().def(), "sidebar", "display", 10),
+        (
+            terminal_font_size_spec().def(),
+            "terminal",
+            "typography",
+            11,
+        ),
+        (chat_status_max_chars_spec().def(), "chat", "typography", 12),
+        (
+            chat_activity_max_chars_spec().def(),
+            "chat",
+            "typography",
+            13,
+        ),
+        (rhythm_bpm_spec().def(), "rhythm", "motion", 14),
+        (rhythm_band_sweep_beats_spec().def(), "rhythm", "motion", 15),
+        (rhythm_band_rest_beats_spec().def(), "rhythm", "motion", 16),
+        (
+            rhythm_branch_sweep_beats_spec().def(),
+            "rhythm",
+            "motion",
+            17,
+        ),
+        (
+            rhythm_branch_rest_beats_spec().def(),
+            "rhythm",
+            "motion",
+            18,
+        ),
+        (rhythm_gravity_spec().def(), "rhythm", "motion", 19),
+        (rhythm_direction_x_spec().def(), "rhythm", "motion", 20),
+        (rhythm_direction_y_spec().def(), "rhythm", "motion", 21),
+        (ambient_sweep_opacity_spec().def(), "rhythm", "display", 22),
+        (ambient_guide_opacity_spec().def(), "rhythm", "display", 23),
+        (ui_button_thickness_spec().def(), "button", "layout", 24),
+    ]
+}
+
+/// Component-scoped `ControlDef` slices passed to `.controls(node_id, label, &defs, window, cx)`.
+pub(crate) fn vp_lrail_controls() -> [ControlDef; 2] {
+    [lrail_width_spec().def(), lrail_icon_size_spec().def()]
+}
+
+pub(crate) fn vp_sidebar_controls() -> [ControlDef; 6] {
+    [
+        sidebar_width_spec(DEFAULT_SIDEBAR_WIDTH_PX).def(),
+        sidebar_padding_spec().def(),
+        sidebar_gap_spec().def(),
+        sidebar_repo_icon_size_spec().def(),
+        show_now_line_spec().def(),
+        show_branch_meta_spec().def(),
+    ]
+}
+
+pub(crate) fn vp_terminal_controls() -> [ControlDef; 1] {
+    [terminal_font_size_spec().def()]
+}
+
+pub(crate) fn vp_chat_controls() -> [ControlDef; 2] {
+    [
+        chat_status_max_chars_spec().def(),
+        chat_activity_max_chars_spec().def(),
+    ]
+}
+
+pub(crate) fn vp_status_strip_controls() -> [ControlDef; 1] {
+    [status_height_spec().def()]
+}
+
+pub(crate) fn vp_ui_button_controls() -> [ControlDef; 1] {
+    [ui_button_thickness_spec().def()]
+}
+
 /// Build the declarative field specifications registered on `vp-app#0` with explicit
 /// initial sidebar and R-Peek drawer widths.
 pub(crate) fn vp_editor_fields_with_rrail(
     initial_sidebar_width: f32,
     initial_rrail_drawer_width: f32,
 ) -> Vec<EditorFieldSpec> {
-    let clamped_sidebar =
-        f64::from(initial_sidebar_width).clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX);
-    let clamped_rrail = f64::from(snap_rrail_drawer_width(initial_rrail_drawer_width));
-    vec![
-        EditorFieldSpec::number(
-            FIELD_LRAIL_WIDTH,
-            "Lrail Width",
-            f64::from(DEFAULT_LRAIL_WIDTH_PX),
-            LRAIL_WIDTH_MIN,
-            LRAIL_WIDTH_MAX,
-            2.0,
-        )
-        .unit("px")
-        .group("shell")
-        .semantic("layout")
-        .order(1),
-        EditorFieldSpec::number(
-            FIELD_SIDEBAR_WIDTH,
-            "Sidebar Width",
-            clamped_sidebar,
-            SIDEBAR_WIDTH_MIN,
-            SIDEBAR_WIDTH_MAX,
-            4.0,
-        )
-        .unit("px")
-        .group("shell")
-        .semantic("layout")
-        .order(2),
-        EditorFieldSpec::number(
-            FIELD_RRAIL_DRAWER_WIDTH,
-            "Right Drawer Width",
-            clamped_rrail,
-            RRAIL_DRAWER_WIDTH_MIN,
-            RRAIL_DRAWER_WIDTH_MAX,
-            RRAIL_DRAWER_WIDTH_STEP,
-        )
-        .unit("px")
-        .group("shell")
-        .semantic("layout")
-        .order(3),
-        EditorFieldSpec::number(
-            FIELD_STATUS_HEIGHT,
-            "Status Strip Height",
-            f64::from(DEFAULT_STATUS_HEIGHT_PX),
-            STATUS_HEIGHT_MIN,
-            STATUS_HEIGHT_MAX,
-            2.0,
-        )
-        .unit("px")
-        .group("status")
-        .semantic("layout")
-        .order(4),
-        EditorFieldSpec::number(
-            FIELD_LRAIL_ICON_SIZE,
-            "Lrail Icon Size",
-            f64::from(DEFAULT_LRAIL_ICON_SIZE_PX),
-            14.0,
-            24.0,
-            2.0,
-        )
-        .unit("px")
-        .group("lrail")
-        .semantic("typography")
-        .order(4),
-        EditorFieldSpec::number(
-            FIELD_SIDEBAR_PADDING,
-            "Sidebar Card Padding",
-            f64::from(tokens::SPACING_S),
-            4.0,
-            20.0,
-            2.0,
-        )
-        .unit("px")
-        .group("sidebar")
-        .semantic("spacing")
-        .order(5),
-        EditorFieldSpec::number(
-            FIELD_SIDEBAR_GAP,
-            "Sidebar List Gap",
-            f64::from(DEFAULT_SIDEBAR_GAP_PX),
-            2.0,
-            16.0,
-            2.0,
-        )
-        .unit("px")
-        .group("sidebar")
-        .semantic("spacing")
-        .order(6),
-        EditorFieldSpec::boolean(FIELD_SHOW_NOW_LINE, "Show Lane Now Line", true)
-            .group("sidebar")
-            .semantic("display")
-            .order(7),
-        EditorFieldSpec::boolean(FIELD_SHOW_BRANCH_META, "Show Lane Git Meta", true)
-            .group("sidebar")
-            .semantic("display")
-            .order(8),
-        EditorFieldSpec::number(
-            FIELD_TERMINAL_FONT_SIZE,
-            "Terminal Font Size",
-            f64::from(DEFAULT_TERMINAL_FONT_SIZE_PX),
-            TERMINAL_FONT_SIZE_MIN,
-            TERMINAL_FONT_SIZE_MAX,
-            0.5,
-        )
-        .unit("px")
-        .group("terminal")
-        .semantic("typography")
-        .order(9),
-        EditorFieldSpec::number(
-            FIELD_CHAT_STATUS_MAX_CHARS,
-            "Chat Status / Now Max Length",
-            DEFAULT_CHAT_STATUS_MAX_CHARS as f64,
-            CHAT_MAX_CHARS_MIN,
-            CHAT_MAX_CHARS_MAX,
-            4.0,
-        )
-        .unit("chars")
-        .group("chat")
-        .semantic("typography")
-        .order(10),
-        EditorFieldSpec::number(
-            FIELD_CHAT_ACTIVITY_MAX_CHARS,
-            "Thinking / Tool One-Liner Max Length",
-            DEFAULT_CHAT_ACTIVITY_MAX_CHARS as f64,
-            CHAT_MAX_CHARS_MIN,
-            CHAT_MAX_CHARS_MAX,
-            4.0,
-        )
-        .unit("chars")
-        .group("chat")
-        .semantic("typography")
-        .order(11),
-        rhythm_number(
-            FIELD_RHYTHM_BPM,
-            "Rhythm BPM",
-            DEFAULT_RHYTHM_BPM,
-            (RHYTHM_BPM_MIN, RHYTHM_BPM_MAX, 0.5),
-            "bpm",
-            12,
-        ),
-        rhythm_number(
-            FIELD_RHYTHM_BAND_SWEEP_BEATS,
-            "Band Sweep Beats",
-            DEFAULT_RHYTHM_BAND_SWEEP_BEATS,
-            (RHYTHM_SWEEP_BEATS_MIN, RHYTHM_BEATS_MAX, 0.5),
-            "beats",
-            13,
-        ),
-        rhythm_number(
-            FIELD_RHYTHM_BAND_REST_BEATS,
-            "Band Rest Beats",
-            DEFAULT_RHYTHM_BAND_REST_BEATS,
-            (RHYTHM_REST_BEATS_MIN, RHYTHM_BEATS_MAX, 0.5),
-            "beats",
-            14,
-        ),
-        rhythm_number(
-            FIELD_RHYTHM_BRANCH_SWEEP_BEATS,
-            "Branch Sweep Beats",
-            DEFAULT_RHYTHM_BRANCH_SWEEP_BEATS,
-            (RHYTHM_SWEEP_BEATS_MIN, RHYTHM_BEATS_MAX, 0.5),
-            "beats",
-            15,
-        ),
-        rhythm_number(
-            FIELD_RHYTHM_BRANCH_REST_BEATS,
-            "Branch Rest Beats",
-            DEFAULT_RHYTHM_BRANCH_REST_BEATS,
-            (RHYTHM_REST_BEATS_MIN, RHYTHM_BEATS_MAX, 0.5),
-            "beats",
-            16,
-        ),
-        EditorFieldSpec::number(
-            FIELD_RHYTHM_GRAVITY,
-            "Rhythm Gravity (Settle -1 … Pull +1)",
-            f64::from(DEFAULT_RHYTHM_GRAVITY),
-            RHYTHM_GRAVITY_MIN,
-            RHYTHM_GRAVITY_MAX,
-            0.05,
-        )
-        .group("rhythm")
-        .semantic("motion")
-        .order(17),
-        EditorFieldSpec::select(
-            FIELD_RHYTHM_DIRECTION_X,
-            "Rhythm Direction X",
-            vec!["right".into(), "left".into()],
-            "right",
-        )
-        .group("rhythm")
-        .semantic("motion")
-        .order(18),
-        EditorFieldSpec::select(
-            FIELD_RHYTHM_DIRECTION_Y,
-            "Rhythm Direction Y",
-            vec!["down".into(), "up".into()],
-            "down",
-        )
-        .group("rhythm")
-        .semantic("motion")
-        .order(19),
-        EditorFieldSpec::number(
-            FIELD_AMBIENT_SWEEP_OPACITY,
-            "Ambient Sweep Light Opacity",
-            f64::from(DEFAULT_AMBIENT_SWEEP_OPACITY),
-            AMBIENT_SWEEP_OPACITY_MIN,
-            AMBIENT_SWEEP_OPACITY_MAX,
-            0.03,
-        )
-        .group("rhythm")
-        .semantic("display")
-        .order(20),
-        EditorFieldSpec::number(
-            FIELD_AMBIENT_GUIDE_OPACITY,
-            "Ambient Guide Line Opacity",
-            f64::from(DEFAULT_AMBIENT_GUIDE_OPACITY),
-            AMBIENT_GUIDE_OPACITY_MIN,
-            AMBIENT_GUIDE_OPACITY_MAX,
-            0.02,
-        )
-        .group("rhythm")
-        .semantic("display")
-        .order(21),
-        EditorFieldSpec::number(
-            FIELD_UI_BUTTON_THICKNESS,
-            "厚み",
-            f64::from(DEFAULT_UI_BUTTON_THICKNESS),
-            UI_BUTTON_THICKNESS_MIN,
-            UI_BUTTON_THICKNESS_MAX,
-            1.0,
-        )
-        .group("button")
-        .semantic("layout")
-        .order(22),
+    let entries = vp_control_entries(initial_sidebar_width, initial_rrail_drawer_width);
+    let mut fields: Vec<EditorFieldSpec> = entries
+        .into_iter()
+        .map(|(def, group, semantic, order)| {
+            def.to_editor_field_spec(Some(group), order, Some(&CreoTheme::MINT_DARK))
+                .semantic(semantic)
+        })
+        .collect();
+    fields.push(
         EditorFieldSpec::readonly_text(
             FIELD_APP_VERSION,
             "App Version",
             format!("v{}", env!("CARGO_PKG_VERSION")),
         )
+        .short("APP VER")
         .group("app")
         .semantic("info")
-        .order(23),
-    ]
-}
-
-/// `vp-rhythm` の拍・テンポのノブ（`number`、`group("rhythm")`、`semantic("motion")`）。
-/// `range` は `(min, max, step)`。
-fn rhythm_number(
-    id: &str,
-    label: &str,
-    initial: f32,
-    range: (f64, f64, f64),
-    unit: &str,
-    order: i64,
-) -> EditorFieldSpec {
-    let (min, max, step) = range;
-    EditorFieldSpec::number(id, label, f64::from(initial), min, max, step)
-        .unit(unit)
-        .group("rhythm")
-        .semantic("motion")
-        .order(order)
+        .order(25),
+    );
+    fields
 }
 
 /// `vp-rhythm` ノードに bind する 10 ノブ（拍・重力・向き・濃さ）。
@@ -465,16 +646,17 @@ pub(crate) fn vp_editor_tree() -> Vec<EditorTreeNode> {
             .knob_count(3)
             .children(vec![
                 EditorTreeNode::new("vp-lrail", "lrail", "Lrail Navigation").knob_count(2),
-                EditorTreeNode::new("vp-sidebar", "sidebar", "Sidebar Panel").knob_count(5),
+                EditorTreeNode::new("vp-sidebar", "sidebar", "Sidebar Panel").knob_count(6),
                 EditorTreeNode::new("vp-terminal", "terminal", "Terminal Console").knob_count(1),
                 EditorTreeNode::new("vp-chat", "chat", "Main Chat Status").knob_count(2),
                 EditorTreeNode::new("vp-rhythm", "rhythm", "VP Rhythm & Ambient").knob_count(10),
                 EditorTreeNode::new("vp-status-strip", "status", "Status Strip").knob_count(1),
             ]),
         EditorTreeNode::new("vp-ui", "ui", "UI")
-            .knob_count(1)
+            .knob_count(2)
             .children(vec![
                 EditorTreeNode::new("vp-ui-button", "button", "ボタン").knob_count(1),
+                EditorTreeNode::new("vp-ui-repo-icon", "repo-icon", "Repo Icon").knob_count(1),
             ]),
     ]
 }
@@ -500,6 +682,7 @@ fn vp_editor_node_bindings() -> Vec<(&'static str, Vec<String>)> {
                 FIELD_SIDEBAR_WIDTH.into(),
                 FIELD_SIDEBAR_PADDING.into(),
                 FIELD_SIDEBAR_GAP.into(),
+                FIELD_SIDEBAR_REPO_ICON_SIZE.into(),
                 FIELD_SHOW_NOW_LINE.into(),
                 FIELD_SHOW_BRANCH_META.into(),
             ],
@@ -514,18 +697,26 @@ fn vp_editor_node_bindings() -> Vec<(&'static str, Vec<String>)> {
         ),
         ("vp-rhythm", vp_rhythm_field_ids()),
         ("vp-status-strip", vec![FIELD_STATUS_HEIGHT.into()]),
-        ("vp-ui", vec![FIELD_UI_BUTTON_THICKNESS.into()]),
+        (
+            "vp-ui",
+            vec![
+                FIELD_UI_BUTTON_THICKNESS.into(),
+                FIELD_SIDEBAR_REPO_ICON_SIZE.into(),
+            ],
+        ),
         ("vp-ui-button", vec![FIELD_UI_BUTTON_THICKNESS.into()]),
+        ("vp-ui-repo-icon", vec![FIELD_SIDEBAR_REPO_ICON_SIZE.into()]),
     ]
 }
 
-/// Bind each advertised tree node to its live-tunable field IDs.
+/// Bind each advertised tree node to its live-tunable field IDs and bundled KDL×Luau Deck.
 #[cfg(test)]
 pub(crate) fn bind_vp_editor_tree_fields(core: &mut creo_ui_gpui::EditorHostCore) {
     core.set_tree(vp_editor_tree());
     for (node_id, field_ids) in vp_editor_node_bindings() {
         core.bind_node_fields(node_id, field_ids);
     }
+    core.set_deck(VP_APP_DECK_KDL, Some(VP_APP_DECK_LUAU.to_string()));
 }
 
 fn clamp_chat_max_chars(raw: f32, default: usize) -> usize {
@@ -570,6 +761,12 @@ pub(crate) fn metrics_from_core(core: &creo_ui_gpui::EditorHostCore) -> EditorMe
         list_gap: core
             .get_f32(FIELD_SIDEBAR_GAP, defaults.list_gap)
             .clamp(2.0, 16.0),
+        repo_icon_size: clamp_knob(
+            core.get_f32(FIELD_SIDEBAR_REPO_ICON_SIZE, defaults.repo_icon_size),
+            defaults.repo_icon_size,
+            SIDEBAR_REPO_ICON_SIZE_MIN,
+            SIDEBAR_REPO_ICON_SIZE_MAX,
+        ),
         lrail_icon_size: core
             .get_f32(FIELD_LRAIL_ICON_SIZE, defaults.lrail_icon_size)
             .clamp(14.0, 24.0),
@@ -689,6 +886,7 @@ pub(crate) fn init_vp_editor_host<T>(
         for (node_id, field_ids) in vp_editor_node_bindings() {
             host.bind_node_fields(node_id, field_ids);
         }
+        host.set_deck(VP_APP_DECK_KDL, Some(VP_APP_DECK_LUAU.to_string()), cx);
         host
     });
     cx.set_creo_editor_host(host.clone());
@@ -1076,7 +1274,7 @@ mod tests {
         let ui_node = tree.iter().find(|n| n.id == "vp-ui").expect("vp-ui node");
         assert_eq!(ui_node.component_id, "ui");
         assert_eq!(ui_node.label, "UI");
-        assert_eq!(ui_node.knob_count, 1);
+        assert_eq!(ui_node.knob_count, 2);
         let btn_node = ui_node
             .children
             .iter()
@@ -1092,14 +1290,23 @@ mod tests {
         bind_vp_editor_tree_fields(&mut core);
         assert_eq!(metrics_from_core(&core).ui_button_thickness, 3.0);
 
-        for target_id in ["vp-ui", "vp-ui-button"] {
-            let _ = core.apply_inbound(SurfaceInbound::SelectNode {
-                id: target_id.into(),
-            });
-            let sel = core.selection().expect("selection should be populated");
-            assert_eq!(sel.target_id, target_id);
-            assert_eq!(sel.field_ids, vec![FIELD_UI_BUTTON_THICKNESS.to_string()]);
-        }
+        let _ = core.apply_inbound(SurfaceInbound::SelectNode { id: "vp-ui".into() });
+        let ui_sel = core.selection().expect("vp-ui selection");
+        assert_eq!(ui_sel.target_id, "vp-ui");
+        assert_eq!(
+            ui_sel.field_ids,
+            vec![
+                FIELD_UI_BUTTON_THICKNESS.to_string(),
+                FIELD_SIDEBAR_REPO_ICON_SIZE.to_string(),
+            ]
+        );
+
+        let _ = core.apply_inbound(SurfaceInbound::SelectNode {
+            id: "vp-ui-button".into(),
+        });
+        let sel = core.selection().expect("selection should be populated");
+        assert_eq!(sel.target_id, "vp-ui-button");
+        assert_eq!(sel.field_ids, vec![FIELD_UI_BUTTON_THICKNESS.to_string()]);
 
         // 1..=16（step 1）の範囲でライブ反映・クランプされる
         let _ = core.apply_inbound(SurfaceInbound::Set {
@@ -1125,5 +1332,381 @@ mod tests {
             id: Some(FIELD_UI_BUTTON_THICKNESS.into()),
         });
         assert_eq!(metrics_from_core(&core).ui_button_thickness, 3.0);
+    }
+
+    // mem_1Ci6gTED4r5JnMDivWCFAA: Inspector sidebar.repo_icon.size（既定 26px, 14..=36px, step 1px）
+    #[test]
+    fn sidebar_repo_icon_size_knob_binds_to_sidebar_and_ui_trees_with_clamping_and_knob_parity() {
+        assert_eq!(FIELD_SIDEBAR_REPO_ICON_SIZE, "sidebar.repo_icon.size");
+        assert_eq!(DEFAULT_SIDEBAR_REPO_ICON_SIZE_PX, 26.0);
+        assert_eq!(SIDEBAR_REPO_ICON_SIZE_MIN, 14.0);
+        assert_eq!(SIDEBAR_REPO_ICON_SIZE_MAX, 36.0);
+        assert_eq!(EditorMetrics::default().repo_icon_size, 26.0);
+
+        let fields = vp_editor_fields(DEFAULT_SIDEBAR_WIDTH_PX);
+        let field = fields
+            .iter()
+            .find(|f| f.id == FIELD_SIDEBAR_REPO_ICON_SIZE)
+            .expect("sidebar.repo_icon.size field must be registered");
+        assert_eq!(field.label, "Repo Icon Size");
+        assert_eq!(field.initial, json!(26.0));
+        assert_eq!(field.group.as_deref(), Some("sidebar"));
+        assert_eq!(field.semantic, "layout");
+        let constraints = field.constraints.as_ref().expect("constraints");
+        assert_eq!(constraints.min, Some(14.0));
+        assert_eq!(constraints.max, Some(36.0));
+        assert_eq!(constraints.step, Some(1.0));
+        assert_eq!(constraints.unit.as_deref(), Some("px"));
+
+        // 全ツリーノードの knob_count が実 binding 数と 100% 一致する
+        let bindings = vp_editor_node_bindings();
+        fn assert_tree_knob_counts(
+            nodes: &[EditorTreeNode],
+            bindings: &[(&'static str, Vec<String>)],
+        ) {
+            for node in nodes {
+                let bound = bindings
+                    .iter()
+                    .find(|(id, _)| *id == node.id)
+                    .unwrap_or_else(|| panic!("missing binding for tree node {}", node.id));
+                assert_eq!(
+                    node.knob_count,
+                    bound.1.len(),
+                    "knob_count mismatch on {}",
+                    node.id
+                );
+                assert_tree_knob_counts(&node.children, bindings);
+            }
+        }
+        let tree = vp_editor_tree();
+        assert_tree_knob_counts(&tree, &bindings);
+
+        let sidebar_node = tree[0]
+            .children
+            .iter()
+            .find(|n| n.id == "vp-sidebar")
+            .expect("vp-sidebar node");
+        assert_eq!(sidebar_node.knob_count, 6);
+
+        let mut core = EditorHostCore::new(fields);
+        bind_vp_editor_tree_fields(&mut core);
+        assert_eq!(metrics_from_core(&core).repo_icon_size, 26.0);
+
+        for target_id in ["vp-sidebar", "vp-ui", "vp-ui-repo-icon"] {
+            let _ = core.apply_inbound(SurfaceInbound::SelectNode {
+                id: target_id.into(),
+            });
+            let sel = core.selection().expect("selection");
+            assert!(
+                sel.field_ids
+                    .contains(&FIELD_SIDEBAR_REPO_ICON_SIZE.to_string()),
+                "{target_id} must expose FIELD_SIDEBAR_REPO_ICON_SIZE"
+            );
+        }
+
+        // Cursor 風 29px に 1px step で合わせられ、values スナップショットにもそのまま乗る
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_SIDEBAR_REPO_ICON_SIZE.into(),
+            value: json!(29.0),
+        });
+        assert_eq!(metrics_from_core(&core).repo_icon_size, 29.0);
+        assert_eq!(core.get_f32(FIELD_SIDEBAR_REPO_ICON_SIZE, 0.0), 29.0);
+
+        // 下限 14px・上限 36px にクランプされる
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_SIDEBAR_REPO_ICON_SIZE.into(),
+            value: json!(8.0),
+        });
+        assert_eq!(metrics_from_core(&core).repo_icon_size, 14.0);
+
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_SIDEBAR_REPO_ICON_SIZE.into(),
+            value: json!(72.0),
+        });
+        assert_eq!(metrics_from_core(&core).repo_icon_size, 36.0);
+
+        // Reset で既定値 26px に戻る
+        let _ = core.apply_inbound(SurfaceInbound::Reset {
+            id: Some(FIELD_SIDEBAR_REPO_ICON_SIZE.into()),
+        });
+        assert_eq!(metrics_from_core(&core).repo_icon_size, 26.0);
+    }
+
+    // mem_1Ci62hwDbuorcAr2GULnyS: 全 24 調整項目が Physical Control Shape・12文字以内 ASCII LCD 名・
+    // アクセント色を持ち、6 つの View Mixin `.controls(...)` が再登録なしで冪等一致する
+    #[test]
+    fn all_24_tunable_controls_expose_physical_shapes_clear_12char_lcd_keys_and_mixin_parity() {
+        use creo_ui_gpui::{ControlShape, derive_mini_lcd_label, normalize_short_ascii_12};
+        use std::collections::HashSet;
+
+        let fields = vp_editor_fields(DEFAULT_SIDEBAR_WIDTH_PX);
+        assert_eq!(
+            fields.len(),
+            25,
+            "24 tunable controls + 1 readonly app.version"
+        );
+
+        let tunable: Vec<&EditorFieldSpec> = fields
+            .iter()
+            .filter(|f| f.field_type != "readonly-text")
+            .collect();
+        assert_eq!(tunable.len(), 24);
+
+        let mut seen_shorts = HashSet::new();
+        for (idx, field) in fields.iter().enumerate() {
+            let short = field
+                .short
+                .as_deref()
+                .unwrap_or_else(|| panic!("field {} missing explicit .short() LCD key", field.id));
+            assert!(
+                !short.is_empty() && short.len() <= 12,
+                "field {} short `{short}` must be 1..=12 chars",
+                field.id
+            );
+            assert!(
+                short.bytes().all(|b| (0x20..=0x7E).contains(&b)),
+                "field {} short `{short}` must be printable ASCII",
+                field.id
+            );
+            assert_eq!(
+                normalize_short_ascii_12(short).as_deref(),
+                Some(short),
+                "field {} short `{short}` must already be normalized",
+                field.id
+            );
+            assert_eq!(
+                derive_mini_lcd_label(
+                    field.short.as_deref(),
+                    &field.label,
+                    &field.id,
+                    field.css_var.as_deref(),
+                    idx + 1,
+                ),
+                short,
+            );
+            assert!(
+                seen_shorts.insert(short.to_string()),
+                "duplicate Mini LCD label `{short}` on field {}",
+                field.id
+            );
+
+            if field.field_type != "readonly-text" {
+                assert!(
+                    field.control_shape.is_some(),
+                    "tunable field {} must declare control_shape",
+                    field.id
+                );
+                assert!(
+                    field
+                        .accent
+                        .as_deref()
+                        .is_some_and(|a| a.starts_with('#') && a.len() == 7),
+                    "tunable field {} must declare #RRGGBB accent, got {:?}",
+                    field.id,
+                    field.accent
+                );
+            }
+        }
+
+        // Verify key LCD labels & Physical Control Shapes explicitly
+        let by_id = |id: &str| fields.iter().find(|f| f.id == id).expect(id);
+        assert_eq!(by_id(FIELD_LRAIL_WIDTH).short.as_deref(), Some("LRAIL W"));
+        assert_eq!(
+            by_id(FIELD_LRAIL_WIDTH).control_shape,
+            Some(ControlShape::Fader)
+        );
+        assert_eq!(
+            by_id(FIELD_SIDEBAR_WIDTH).short.as_deref(),
+            Some("SIDEBAR W")
+        );
+        assert_eq!(
+            by_id(FIELD_RRAIL_DRAWER_WIDTH).short.as_deref(),
+            Some("RRAIL W")
+        );
+        assert_eq!(
+            by_id(FIELD_STATUS_HEIGHT).short.as_deref(),
+            Some("STATUS H")
+        );
+        assert_eq!(
+            by_id(FIELD_SIDEBAR_REPO_ICON_SIZE).short.as_deref(),
+            Some("ICON SIZE")
+        );
+        assert_eq!(
+            by_id(FIELD_UI_BUTTON_THICKNESS).short.as_deref(),
+            Some("BTN DEPTH")
+        );
+        assert_eq!(
+            by_id(FIELD_RHYTHM_GRAVITY).center_detent,
+            Some(true),
+            "rhythm.gravity (-1..+1) must carry bipolar center_detent"
+        );
+        assert_eq!(
+            by_id(FIELD_SHOW_NOW_LINE).control_shape,
+            Some(ControlShape::Toggle)
+        );
+        assert_eq!(
+            by_id(FIELD_RHYTHM_DIRECTION_X).control_shape,
+            Some(ControlShape::Knob)
+        );
+
+        // Verify all 6 `.controls(...)` View mixins are already registered with zero diff churn
+        let mut core = EditorHostCore::new(fields);
+        bind_vp_editor_tree_fields(&mut core);
+        let theme = CreoTheme::MINT_DARK;
+        for (node_id, label, defs) in [
+            ("vp-lrail", "Lrail Navigation", vp_lrail_controls().to_vec()),
+            (
+                "vp-sidebar",
+                "Sidebar Panel",
+                vp_sidebar_controls().to_vec(),
+            ),
+            (
+                "vp-terminal",
+                "Terminal Console",
+                vp_terminal_controls().to_vec(),
+            ),
+            ("vp-chat", "Main Chat Status", vp_chat_controls().to_vec()),
+            (
+                "vp-status-strip",
+                "Status Strip",
+                vp_status_strip_controls().to_vec(),
+            ),
+            ("vp-ui-button", "ボタン", vp_ui_button_controls().to_vec()),
+        ] {
+            assert!(
+                core.is_control_node_registered(node_id, label, &defs, Some(&theme)),
+                "View mixin node `{node_id}` ({label}) must match pre-bound tree without re-registration churn"
+            );
+        }
+    }
+
+    // mem_1Ci62hwDbuorcAr2GULnyS: 同梱 `vp-app.kdl` + `vp-app.luau` が全 24 フィールドを
+    // ROTO 1 Setup（4 ページ × 8 席 = 32 席）に収め、`~/.config/creo/decks/vp-app.kdl` ローカル上書きに対応する
+    #[test]
+    fn bundled_vp_app_kdl_and_luau_deck_projects_all_24_controls_and_yields_to_local_override() {
+        use creo_ui_inspector::{
+            DeckManager, DeckSourceKind, DeckSpec,
+            protocol::{
+                LinkDeckPayload, LinkField, SurfaceInbound as InspectorInbound, SurfaceSnapshot,
+            },
+        };
+
+        let spec = DeckSpec::parse_kdl(VP_APP_DECK_KDL).expect("bundled vp-app.kdl must parse");
+        assert_eq!(spec.id, VP_APP_DECK_STEM);
+        assert_eq!(
+            spec.pages.len(),
+            4,
+            "bundled deck fits 1 ROTO Setup (4 pages)"
+        );
+        for page in &spec.pages {
+            assert!(
+                !page.controls.is_empty() && page.controls.len() <= 8,
+                "page `{}` has {} controls (must be 1..=8 so it never spills across 8-knob banks)",
+                page.id,
+                page.controls.len()
+            );
+        }
+
+        let fields = vp_editor_fields(DEFAULT_SIDEBAR_WIDTH_PX);
+        let tunable_ids: Vec<&str> = fields
+            .iter()
+            .filter(|f| f.field_type != "readonly-text")
+            .map(|f| f.id.as_str())
+            .collect();
+        let deck_bound_ids: Vec<&str> = spec
+            .pages
+            .iter()
+            .flat_map(|p| p.controls.iter())
+            .map(|c| c.bind.as_deref().unwrap_or(c.id.as_str()))
+            .collect();
+        assert_eq!(deck_bound_ids.len(), 24);
+        for fid in &tunable_ids {
+            assert!(
+                deck_bound_ids.contains(fid),
+                "tunable field `{fid}` missing from bundled vp-app.kdl"
+            );
+        }
+
+        // Build wire SurfaceSnapshot from EditorHostCore and verify DeckManager projection + Luau VM
+        let mut core = EditorHostCore::new(fields.clone());
+        bind_vp_editor_tree_fields(&mut core);
+        let link_fields: Vec<LinkField> = serde_json::from_value(
+            serde_json::to_value(core.fields()).expect("serialize EditorFieldSpec"),
+        )
+        .expect("deserialize LinkField");
+        let mut raw = SurfaceSnapshot::new(VP_EDITOR_SURFACE_ID.into(), VP_EDITOR_APP_NAME.into());
+        raw.fields = link_fields;
+        raw.values = core.values().clone();
+        raw.deck = Some(LinkDeckPayload {
+            kdl: VP_APP_DECK_KDL.into(),
+            luau: Some(VP_APP_DECK_LUAU.into()),
+        });
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "vp-app-deck-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("create temp decks dir");
+
+        let mut mgr = DeckManager::new(temp_dir.clone());
+        let projected = mgr.project_surface(&raw);
+        assert_eq!(
+            projected.source.kind,
+            DeckSourceKind::AppBundled { has_luau: true }
+        );
+        assert_eq!(projected.source.error, None);
+        let slots = projected.global_bank_slots.expect("curated 8-slot banks");
+        assert_eq!(slots.len(), 32, "4 pages * 8 seats = 32 ROTO seats");
+
+        // 1:1 bound control passes through Luau (`return nil`) to declarative KDL bind
+        let routed = mgr.route_set(&raw, FIELD_SIDEBAR_REPO_ICON_SIZE, json!(30.0));
+        assert_eq!(
+            routed,
+            vec![InspectorInbound::Set {
+                id: FIELD_SIDEBAR_REPO_ICON_SIZE.into(),
+                value: json!(30.0),
+            }]
+        );
+
+        // Local `~/.config/creo/decks/vp-app.kdl` override + bundled `vp-app.luau` macro expansion
+        let local_kdl = r#"
+deck "vp-app" title="VP Custom" {
+    page "custom" label="Custom" {
+        knob "macro.sidebar_density" label="Sidebar Density" lcd="DENSITY" accent="mint" min=0.0 max=1.0 step=0.1 default=0.5
+        knob "ui.button.thickness" bind="ui.button.thickness" lcd="CUSTOM BTN" accent="amber"
+    }
+}
+"#;
+        let kdl_path = temp_dir.join("vp-app.kdl");
+        let luau_path = temp_dir.join("vp-app.luau");
+        std::fs::write(&kdl_path, local_kdl).expect("write local vp-app.kdl");
+        std::fs::write(&luau_path, VP_APP_DECK_LUAU).expect("write local vp-app.luau");
+
+        let overridden = mgr.project_surface(&raw);
+        assert_eq!(
+            overridden.source.kind,
+            DeckSourceKind::UserFile {
+                kdl_path,
+                luau_path: Some(luau_path),
+            }
+        );
+        assert_eq!(overridden.source.error, None);
+        let btn_field = overridden
+            .snapshot
+            .fields
+            .iter()
+            .find(|f| f.id == FIELD_UI_BUTTON_THICKNESS)
+            .expect("overridden button field");
+        assert_eq!(btn_field.short.as_deref(), Some("CUSTOM BTN"));
+
+        let macro_mutations = mgr.route_set(&raw, "macro.sidebar_density", json!(0.5));
+        assert_eq!(macro_mutations.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

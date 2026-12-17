@@ -135,6 +135,7 @@ pub(super) fn repos_loaded(
                 s
             };
             pane_state.state = Some(state_str);
+            pane_state.atlas = p.atlas;
             pane_state
         })
         .collect();

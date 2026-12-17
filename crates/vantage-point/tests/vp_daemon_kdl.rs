@@ -195,6 +195,7 @@ const DAEMON_CONTROL_OMITTED_BY_DESIGN: &[&str] = &[
     "repos/remove",
     "repos/rename",
     "repos/set_enabled",
+    "repos/set_atlas",
     "repos/reorder",
     "repos/start",
     "repos/stop",

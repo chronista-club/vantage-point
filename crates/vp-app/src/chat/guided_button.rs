@@ -21,8 +21,8 @@
 //! Inspector の `ui.button.thickness` を読んで当てるだけにする。
 
 use creo_ui_gpui::{
-    CreoAppEditorExt, CreoIconName, CreoIconSize, CreoTheme, logical_px, on_solid_fill, to_rgba,
-    tokens,
+    CreoControlReaderExt, CreoIconName, CreoIconSize, CreoInspectableExt, CreoTheme, logical_px,
+    on_solid_fill, to_rgba, tokens,
 };
 use gpui::{
     App, ClickEvent, CursorStyle, ElementId, InteractiveElement, IntoElement, ParentElement,
@@ -30,8 +30,8 @@ use gpui::{
 };
 
 use crate::ui::editor_host::{
-    DEFAULT_UI_BUTTON_THICKNESS, FIELD_UI_BUTTON_THICKNESS, UI_BUTTON_THICKNESS_MAX,
-    UI_BUTTON_THICKNESS_MIN,
+    DEFAULT_UI_BUTTON_THICKNESS, UI_BUTTON_THICKNESS_MAX, UI_BUTTON_THICKNESS_MIN,
+    ui_button_thickness_spec, vp_ui_button_controls,
 };
 
 /// ガイド外箱の基準外寸（高さ）。押下・hover で変えない。
@@ -338,7 +338,7 @@ impl GuidedButton {
 }
 
 impl RenderOnce for GuidedButton {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = &self.theme;
         let group = self.id.clone();
         let rest_state = if self.disabled {
@@ -346,13 +346,7 @@ impl RenderOnce for GuidedButton {
         } else {
             GuidedState::Rest
         };
-        let thickness_level = cx
-            .creo_editor_host()
-            .map(|host| {
-                host.read(cx)
-                    .get_f32(FIELD_UI_BUTTON_THICKNESS, DEFAULT_UI_BUTTON_THICKNESS)
-            })
-            .unwrap_or(DEFAULT_UI_BUTTON_THICKNESS);
+        let thickness_level = cx.control(&ui_button_thickness_spec());
         let travel_px = guided_travel_px_for_thickness(thickness_level);
         let outer_h = guided_outer_height_px(travel_px);
         let rest = guided_button_style_with_travel(theme, self.variant, rest_state, travel_px);
@@ -510,6 +504,13 @@ impl RenderOnce for GuidedButton {
             .flex()
             .flex_col()
             .child(well_el)
+            .controls(
+                "vp-ui-button",
+                "ボタン",
+                &vp_ui_button_controls(),
+                window,
+                cx,
+            )
     }
 }
 

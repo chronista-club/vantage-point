@@ -7,7 +7,7 @@
 //! VP 自身は外へ通信しない。draw.io CLI は書き出し時に図の外部参照（画像 URL・Web フォント等）を取りに行くので、
 //! CLI の通信は `NetworkSink`（loopback の受けて切るだけの口）へ `--proxy-server` で向けて、すべて失敗させる。
 //! SVG は Board の子 WebView に `<img src="data:image/svg+xml;base64,…">` として渡すので、SVG 内のスクリプト・外部参照は
-//! 実行・取得されない（CSP `connect-src 'none'` も維持）。設計は docs/design/100-drawio-board.md。
+//! 実行・取得されない（CSP `connect-src 'none'` も維持）。設計は docs/design/102-drawio-board.md。
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

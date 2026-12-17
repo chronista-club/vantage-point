@@ -1791,7 +1791,7 @@ pub(crate) fn render_board_pane(
     lane: &LaneInfo,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let lane_addr = lane.address.key();
     let lane_name = lane.address.name.clone();
     let snapshot = active_lane_board_snapshot(shell, repo_path, lane);
@@ -1901,8 +1901,8 @@ pub(crate) fn render_board_pane(
             CreoButton::new("board-browser-btn", "Browser")
                 .variant(CreoButtonVariant::Ghost)
                 .size(CreoButtonSize::S)
-                .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                    let theme = cx.creo_theme();
+                .on_click(cx.listener(move |shell, _ev, win, cx| {
+                    let theme = cx.creo_theme_for_window(win);
                     shell.open_board_item_in_browser(&export_item, &theme);
                 })),
         );
@@ -2203,6 +2203,7 @@ pub(crate) fn render_board_pane(
                     let on_link = VpShell::markdown_link_handler(Some(lane_addr.clone()), cx);
                     let mut buf_ctx =
                         BufferRenderContext::new(&key_prefix, &mut shell.board_ui.text_cache)
+                            .with_window_id(shell.gpui_window_id)
                             .with_copied_key(copied_key.as_deref())
                             .with_on_copy(|shell: &mut VpShell, key, _code, cx| {
                                 shell.board_ui.copied_item_id = Some(key);

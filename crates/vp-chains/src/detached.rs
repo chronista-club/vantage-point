@@ -234,6 +234,77 @@ pub fn release(store: &ChainStore, label: &str) -> bool {
     true
 }
 
+fn base_run_id_of_tag(tag: &str) -> &str {
+    tag.split('.').next().unwrap_or(tag)
+}
+
+/// `run_id` に属する退避 binary と plist（初回 `<run_id>` と resume 後 `<run_id>.<ts>` の両方）をすべて消す。
+pub fn release_for_run(store: &ChainStore, run_id: &str) {
+    if let Ok(rd) = fs::read_dir(store.root().join("bin")) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if is_staged_binary(&path, store.root())
+                && let Some(tag) = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_prefix("vp-"))
+                && label_belongs_to(&label_for(tag), run_id)
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    if let Ok(rd) = fs::read_dir(store.root().join("launchd")) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if let Some(label) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".plist"))
+                && label_belongs_to(label, run_id)
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// 対応する run 状態ファイルが存在しない孤立した detached 退避 binary / plist を掃除する。
+pub fn prune_orphaned_staging(store: &ChainStore, has_run: impl Fn(&str) -> bool) {
+    if let Ok(rd) = fs::read_dir(store.root().join("bin")) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if is_staged_binary(&path, store.root())
+                && let Some(tag) = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_prefix("vp-"))
+            {
+                let run_id = base_run_id_of_tag(tag);
+                if !crate::run::valid_run_id(run_id) || !has_run(run_id) {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+    }
+    if let Ok(rd) = fs::read_dir(store.root().join("launchd")) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if let Some(label) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".plist"))
+                && let Some(tag) = tag_of_label(label)
+            {
+                let run_id = base_run_id_of_tag(tag);
+                if !crate::run::valid_run_id(run_id) || !has_run(run_id) {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

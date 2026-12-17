@@ -90,7 +90,30 @@ pub fn run() -> anyhow::Result<()> {
         crate::icon::set_app_icon();
         crate::ui::bind_shell_keys(cx);
 
-        cx.on_window_closed(|cx, _| {
+        cx.on_window_closed(|cx, closed_id| {
+            let remaining_active = cx
+                .active_window()
+                .map(|h| h.window_id())
+                .filter(|&id| id != closed_id)
+                .or_else(|| {
+                    cx.windows()
+                        .into_iter()
+                        .map(|h| h.window_id())
+                        .find(|&id| id != closed_id)
+                });
+            if cx.has_global::<creo_ui_gpui::CreoThemeGlobal>() {
+                let fallback_changed = crate::ui::on_gpui_window_closed_theme_cleanup(
+                    cx.global_mut::<creo_ui_gpui::CreoThemeGlobal>(),
+                    closed_id,
+                    remaining_active,
+                );
+                if fallback_changed
+                    && let Some(rem_id) = remaining_active
+                    && let Some(handle) = cx.windows().into_iter().find(|h| h.window_id() == rem_id)
+                {
+                    let _ = handle.update(cx, |_, win, _| win.refresh());
+                }
+            }
             if cx.windows().is_empty() {
                 cx.quit();
             }

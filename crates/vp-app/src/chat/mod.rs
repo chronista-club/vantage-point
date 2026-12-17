@@ -12,6 +12,7 @@
 //!   engine 設定チップ + その場で上に開く選択肢）。
 //! - [`composer_input`]: Pattern B の 2 段デッキ上段（`CreoTextarea`）の高さ計算と動的 `max_rows` 適用。
 //! - [`guided_button`]: Pattern B の 2 段デッキ下段で使うアウトライン着地タクタイルボタン（中空アウトライン + 押せる本体）。
+//! - [`thumb_cache`]: 添付画像の縮小サムネイル生成（展開爆弾ガード付き）と `scratch/chat-thumbs` 軽量キャッシュ。
 
 pub mod composer_input;
 pub mod engine_strip;
@@ -19,5 +20,6 @@ pub mod guided_button;
 pub mod markdown;
 pub mod model;
 pub mod slash;
+pub mod thumb_cache;
 pub mod user_icon;
 pub mod view;
