@@ -16,8 +16,8 @@ VP 内でのインライン編集はしない。
 - R-Rail `Code` では `.drawio` を XML テキストとして表示・Copy できる（中身はテキスト）
 - Board では各ページを SVG で閲覧し、ページ切替・ズーム・パンができる
 - 外部の draw.io で保存すると Board の表示が追従する
-- VP は外へ通信しない（Board の CSP `connect-src 'none'` を維持）。draw.io CLI が書き出し時に取りに行く外部参照を含む図は、
-  CLI に渡さない（§5。既知の取得経路の検出であり、網羅の保証ではない）
+- VP は外へ通信しない（Board の CSP `connect-src 'none'` を維持）。draw.io CLI が書き出し時に外から取りに行く恐れのある図は、
+  許可リスト型・fail-closed の判定で CLI に渡さない（§5）
 
 ## 1. 開く 3 入口
 
@@ -111,11 +111,19 @@ CLI の候補（`drawio_cli_candidates`）は macOS の `/Applications` と `~/A
 | daemon `show` / MCP `show`（`commands::pane::check_drawio_source_path`） | 絶対 path かつ `.drawio` / `.drawio.svg` / `.drawio.xml`。外れたら拒否して item を作らない。MCP がファイルを読む時は本文に `<mxfile` / `<mxGraphModel` があることも確かめる |
 | GUI の外部起動・見張り・隣の SVG 読み（`drawio::validate_source_path`） | 正規化（symlink を辿る）した先が `.drawio` 系の実在する通常ファイル。`.command` / `.app` を OS の関連付けで開かせない |
 
-- **外部参照のある図は CLI に渡さない**（`drawio::has_external_resource`）。draw.io CLI は書き出し時に `image=https://…`・
-  HTML ラベルの `<img src>`・`<image href>`・`url(…)`・`@import`・`fontSource`・`file:` を取得するため。値は URL エンコード
-  （`https%3A%2F%2F…`）されることがあるので、戻した形も調べる。圧縮形式の `<diagram>`
-  （`encodeURIComponent` → raw deflate → base64）は展開して調べる。リンク（`link` 属性・`<a href>`）と `data:` 画像は止めない。
-  止めた図は案内カードに理由を出し、1 ページ目は隣の SVG があればそれを見せる
+- **外から取りに行く恐れのある図は CLI に渡さない**（`drawio::has_external_resource`、許可リスト型・fail-closed）。
+  draw.io CLI は Electron の別プロセスで Board の CSP が効かず、書き出し時に図の外部参照を取得する
+  （実測: `image=http://…` と HTML ラベルの `<img src>` を取りに行く）。判定は次のとおり。
+  - 調べる範囲: 図の**全属性と全テキスト**。圧縮形式の `<diagram>`（`encodeURIComponent` → raw deflate → base64）は展開して中も調べる。
+    除外は `link` 属性（クリック時の遷移先で、書き出しでは取得されない）だけ
+  - 正規化: HTML 実体参照（`&#104;` / `&#x68;` / 名前付き、二重 escape まで）・URL エンコード・CSS エスケープ（`\68`）を戻し、
+    小文字化して空白・制御文字を除く。`data:<mediatype>,<本体>` の本体は除く（base64 の `/` を `//` と取り違えない）
+  - 止める: `//`（`://` と protocol-relative）、`http:` `https:` `ftp:` `file:` `ws:` `wss:` `blob:` `javascript:`、`@import`、
+    `fontSource=`、`<script` `<iframe` `<frame` `<object` `<embed` `<link` `<base` `<meta`、`on…=` のイベントハンドラ
+  - 本文中の URL 文字列やラベル内の `<a href>` も区別せず止める（保守側に倒す）
+  - XML を読めない・圧縮図を展開できない時は判定できないので止める
+  止めた図は案内カードに理由を出し、1 ページ目は隣の SVG があればそれを見せる。macOS の `sandbox-exec` で CLI の通信を
+  塞ぐ案は、外向き IP を拒否すると Electron の書き出し自体が失敗（exit 1）したので採らない
 - SVG は `<img>` として載せるので、SVG 内のスクリプトも外部リソースも実行・取得されない
 - ページ抽出は DTD を拒否する（外部エンティティを解決しない）
 
@@ -127,6 +135,7 @@ CLI の候補（`drawio_cli_candidates`）は macOS の `/Applications` と `~/A
 
 ## Status log
 
+- 2026-12-17: 外部参照の判定を許可リスト型・fail-closed に作り直し（実体参照・CSS エスケープ・`<object>`・イベントハンドラ等のすり抜け対策）。
 - 2026-12-17: 安全の境界（§5）を追加 — source_path の 2 段検査、外部参照のある図の CLI 書き出し停止、Windows の外部起動を explorer に。
 - 2026-12-17: 初版。R-Rail `Code` の XML 表示と図版導線、チャットリンクの振り分け、CLI `--file` / MCP `source_path`、
   Board のページ切替・ズーム・パン・外部起動・保存追従を実装（`drawio-support`）

@@ -5,7 +5,7 @@
 //! - **actions**: CLI での SVG 書き出し（呼び出し側がバックグラウンドで走らせる）、キャッシュの剪定、外部アプリ起動
 //!
 //! VP 自身は外へ通信しない。draw.io CLI は書き出し時に図の外部参照（画像 URL・Web フォント等）を取りに行くので、
-//! それを含む図は `has_external_resource` で検出して CLI に渡さない（既知の取得経路の検出で、網羅の保証ではない）。
+//! `has_external_resource`（許可リスト型・fail-closed）が少しでも疑わしい図は CLI に渡さない。
 //! SVG は Board の子 WebView に `<img src="data:image/svg+xml;base64,…">` として渡すので、SVG 内のスクリプト・外部参照は
 //! 実行・取得されない（CSP `connect-src 'none'` も維持）。設計は docs/design/100-drawio-board.md。
 
@@ -90,64 +90,238 @@ pub fn validate_source_path(path: &Path) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
-/// 図が描画時に外から取ってくる参照（画像 URL・`file:`・`@import` 等）を含むか。
-/// draw.io CLI は書き出し時にそれらを取得するので、含む図は CLI に渡さない（外部通信ゼロを守る）。
-/// リンク（`link` 属性・`<a href>`）や本文中の URL 文字列は取得されないので数えない。
-/// 圧縮形式（`encodeURIComponent` → raw deflate → base64）の `<diagram>` は展開して調べる。
+/// draw.io CLI に渡すと外から何かを取りに行く恐れがあるか（true なら CLI で書き出さない）。
+///
+/// 許可リスト型・fail-closed。CLI は Electron の別プロセスで、Board の CSP が効かないため。
+/// - 図（圧縮形式は展開した中身も）の**全属性と全テキスト**を調べる。除外は `link` 属性（クリック時の遷移先で、書き出しでは取得されない）だけ
+/// - 値は HTML 実体参照・URL エンコード・CSS エスケープを戻し、小文字化して空白を除いてから判定する。`data:` の埋め込み本体は除く
+/// - `//`（`://` と protocol-relative）・取得系スキーム・`@import`・`fontSource`・`javascript:`・取得や実行のできるタグ・
+///   `on…=` のイベントハンドラのどれかがあれば true。本文中の URL 文字列も区別せず true（保守側に倒す）
+/// - XML を読めない・圧縮図を展開できない時は判定できないので true
 #[must_use]
 pub fn has_external_resource(xml: &str) -> bool {
     let Ok(mxfile) = normalize_mxfile(xml) else {
-        return text_has_external_resource(xml);
+        return true;
     };
     let Ok(doc) = parse_document(&mxfile) else {
-        return text_has_external_resource(&mxfile);
-    };
-    doc.descendants().any(|node| {
-        node.attributes()
-            .any(|a| text_has_external_resource(a.value()))
-            || (node.is_element()
-                && node.tag_name().name() == "diagram"
-                && !node.children().any(|c| c.is_element())
-                && node
-                    .text()
-                    .and_then(inflate_drawio_diagram)
-                    .is_some_and(|inner| text_has_external_resource(&inner)))
-    })
-}
-
-/// 1 つの文字列（属性値・展開した図）に、取得を伴う参照があるか（calculation）。
-fn text_has_external_resource(text: &str) -> bool {
-    // style の値は URL エンコードされることがある（`image=https%3A%2F%2F…`）ので、戻した形も調べる。
-    let lower = text.to_ascii_lowercase();
-    let decoded = percent_decode(&lower);
-    raw_has_external_resource(&lower) || (decoded != lower && raw_has_external_resource(&decoded))
-}
-
-fn raw_has_external_resource(lower: &str) -> bool {
-    // `fontSource` は Web フォントの取得元。値の形に関わらず、書き出し時に取りに行く。
-    if lower.contains("@import") || lower.contains("fontsource=") {
         return true;
-    }
-    const KEYS: [&str; 5] = ["image=", "src=", "srcset=", "url(", "href="];
-    const SCHEMES: [&str; 5] = ["http://", "https://", "file:", "ftp://", "//"];
-    KEYS.iter().any(|key| {
-        lower.match_indices(key).any(|(i, _)| {
-            // `<a href=…>` はリンクで取得されない。`<image href=…>` / `xlink:href` だけを数える。
-            if *key == "href=" {
-                let in_image_tag = lower[..i]
-                    .rfind('<')
-                    .is_some_and(|lt| lower[lt + 1..].starts_with("image"));
-                if !in_image_tag {
-                    return false;
-                }
-            }
-            let rest = lower[i + key.len()..].trim_start_matches([' ', '"', '\'', '&']);
-            let rest = rest
-                .trim_start_matches("quot;")
-                .trim_start_matches(['"', '\'']);
-            SCHEMES.iter().any(|s| rest.starts_with(s))
-        })
+    };
+    !tree_is_offline_safe(&doc)
+}
+
+/// XML 木の全属性・全テキストが外部参照を持たないか（圧縮図は展開して再帰）。
+fn tree_is_offline_safe(doc: &roxmltree::Document<'_>) -> bool {
+    doc.descendants().all(|node| {
+        if node.is_text() {
+            return node.text().is_none_or(value_is_offline_safe);
+        }
+        if !node.is_element() {
+            return true;
+        }
+        let attrs_ok = node
+            .attributes()
+            .filter(|a| a.name() != "link")
+            .all(|a| value_is_offline_safe(a.value()));
+        if !attrs_ok {
+            return false;
+        }
+        let compressed = node.tag_name().name() == "diagram"
+            && !node.children().any(|c| c.is_element())
+            && node.text().is_some_and(|t| !t.trim().is_empty());
+        if !compressed {
+            return true;
+        }
+        // 圧縮図: 展開できなければ判定できない → 止める
+        let Some(inner) = node.text().and_then(inflate_drawio_diagram) else {
+            return false;
+        };
+        let Ok(inner_doc) = parse_document(&inner) else {
+            return false;
+        };
+        tree_is_offline_safe(&inner_doc)
     })
+}
+
+/// 1 つの値（属性値・テキスト）が外部参照を持たないか（calculation）。
+fn value_is_offline_safe(value: &str) -> bool {
+    let decoded = css_unescape(&percent_decode(&decode_html_entities(value))).to_ascii_lowercase();
+    if has_event_handler(&decoded) {
+        return false;
+    }
+    let compact: String = decoded
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect();
+    let compact = strip_data_uris(&compact);
+    const DENY: [&str; 18] = [
+        "//",
+        "http:",
+        "https:",
+        "ftp:",
+        "file:",
+        "ws:",
+        "wss:",
+        "blob:",
+        "javascript:",
+        "@import",
+        "fontsource=",
+        "<script",
+        "<iframe",
+        "<object",
+        "<embed",
+        "<link",
+        "<base",
+        "<meta",
+    ];
+    !DENY.iter().any(|d| compact.contains(d)) && !compact.contains("<frame")
+}
+
+/// `on<文字>=`（イベントハンドラ属性）があるか。HTML ラベルのスクリプトは URL を組み立てて取得し得る。
+fn has_event_handler(lower: &str) -> bool {
+    let b = lower.as_bytes();
+    let mut i = 0;
+    while let Some(pos) = lower[i..].find("on") {
+        let at = i + pos;
+        let boundary = at == 0
+            || matches!(
+                b[at - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b'/' | b'"' | b'\'' | b'<'
+            );
+        let mut j = at + 2;
+        while j < b.len() && b[j].is_ascii_alphabetic() {
+            j += 1;
+        }
+        let mut k = j;
+        while k < b.len() && b[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        if boundary && j > at + 2 && k < b.len() && b[k] == b'=' {
+            return true;
+        }
+        i = at + 2;
+    }
+    false
+}
+
+/// `data:<mediatype>,<payload>` の本体を取り除く（base64 の `/` を `//` と取り違えないため）。
+/// 本体は `;` `"` `'` `)` `<` `>` で終わる。`,` が無い `data:` は残す（判定に回す）。
+fn strip_data_uris(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find("data:") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 5..];
+        let Some(comma) = after.find(',') else {
+            out.push_str(&rest[pos..]);
+            return out;
+        };
+        // mediatype に終端文字が出たら data URI ではない
+        if after[..comma].contains(['"', '\'', ')', '<', '>']) {
+            out.push_str("data:");
+            rest = after;
+            continue;
+        }
+        let payload = &after[comma + 1..];
+        let end = payload
+            .find([';', '"', '\'', ')', '<', '>'])
+            .unwrap_or(payload.len());
+        rest = &payload[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// HTML の実体参照（`&#104;` / `&#x68;` / `&amp;` `&lt;` `&gt;` `&quot;` `&apos;` `&colon;` `&sol;` `&period;`）を戻す。
+/// 不明な名前はそのまま残す。二重 escape も戻せるよう、変化が止まるまで（最大 3 回）繰り返す。
+fn decode_html_entities(s: &str) -> String {
+    let mut cur = s.to_string();
+    for _ in 0..3 {
+        let next = decode_html_entities_once(&cur);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+fn decode_html_entities_once(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let tail = &rest[amp..];
+        let Some(semi) = tail[..tail.len().min(12)].find(';') else {
+            out.push('&');
+            rest = &tail[1..];
+            continue;
+        };
+        let name = &tail[1..semi];
+        let decoded = if let Some(num) = name.strip_prefix('#') {
+            let code = match num.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None => num.parse::<u32>().ok(),
+            };
+            code.and_then(char::from_u32)
+        } else {
+            match name.to_ascii_lowercase().as_str() {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "colon" => Some(':'),
+                "sol" => Some('/'),
+                "period" => Some('.'),
+                _ => None,
+            }
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &tail[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// CSS のエスケープ（`\68` + 任意の空白 1 つ、`\:` 等）を戻す。
+fn css_unescape(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '\\' || i + 1 >= chars.len() {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        let mut hex = String::new();
+        while j < chars.len() && hex.len() < 6 && chars[j].is_ascii_hexdigit() {
+            hex.push(chars[j]);
+            j += 1;
+        }
+        if hex.is_empty() {
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if let Some(c) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+            out.push(c);
+        }
+        if j < chars.len() && chars[j].is_whitespace() {
+            j += 1;
+        }
+        i = j;
+    }
+    out
 }
 
 /// draw.io の圧縮図を展開する（base64 → raw inflate → percent decode）。失敗は None。
@@ -417,7 +591,7 @@ pub fn render_page(
     }
     let cli_error = match cli {
         Some(_) if has_external_resource(content) => Some(
-            "外部参照（画像 URL など）を含むため、オフラインでの書き出しを止めました。draw.io で開いて確認してください"
+            "外部参照の恐れ（URL・スクリプト等）があるか中身を確かめられないため、オフラインでの書き出しを止めました。draw.io で開いて確認してください"
                 .to_string(),
         ),
         Some(cli) => match export_with_cli(cli, content, page_index, &key, cache_dir) {
@@ -636,8 +810,12 @@ mod tests {
         assert!(has_external_resource(file_ref));
 
         // リンク（link 属性）や本文の URL 文字列は取得されないので止めない
-        let link_only = r#"<mxfile><diagram><mxGraphModel><root><mxCell value="see https://example.com" link="https://example.com"/></root></mxGraphModel></diagram></mxfile>"#;
+        // link 属性（クリック時の遷移先）は書き出しで取得されないので止めない
+        let link_only = r#"<mxfile><diagram><mxGraphModel><root><mxCell value="see docs" link="https://example.com"/></root></mxGraphModel></diagram></mxfile>"#;
         assert!(!has_external_resource(link_only));
+        // 本文の URL 文字列は区別せず止める（保守側。案内カードと隣の SVG で見せる）
+        let url_text = r#"<mxfile><diagram><mxGraphModel><root><mxCell value="see https://example.com"/></root></mxGraphModel></diagram></mxfile>"#;
+        assert!(has_external_resource(url_text));
         // data: の埋め込み画像はオフラインで描ける
         let svg_image = r#"<mxfile><diagram><mxGraphModel><root><mxCell value="&lt;svg&gt;&lt;image xlink:href=&quot;https://x/y.png&quot;/&gt;&lt;/svg&gt;"/></root></mxGraphModel></diagram></mxfile>"#;
         assert!(
@@ -645,7 +823,10 @@ mod tests {
             "<image href> は取得される"
         );
         let anchor = r#"<mxfile><diagram><mxGraphModel><root><mxCell value="&lt;a href=&quot;https://x&quot;&gt;x&lt;/a&gt;"/></root></mxGraphModel></diagram></mxfile>"#;
-        assert!(!has_external_resource(anchor), "<a href> はリンク");
+        assert!(
+            has_external_resource(anchor),
+            "ラベル内の URL は区別せず止める"
+        );
         let data_img = r#"<mxfile><diagram><mxGraphModel><root><mxCell style="image=data:image/png,AAAA;"/></root></mxGraphModel></diagram></mxfile>"#;
         assert!(!has_external_resource(data_img));
 
@@ -664,6 +845,56 @@ mod tests {
         assert!(!has_external_resource(&format!(
             r#"<mxfile><diagram>{clean}</diagram></mxfile>"#
         )));
+    }
+
+    #[test]
+    fn known_detector_bypasses_are_caught() {
+        let wrap = |cell: &str| {
+            format!(
+                r#"<mxfile><diagram><mxGraphModel><root>{cell}</root></mxGraphModel></diagram></mxfile>"#
+            )
+        };
+        let cases = [
+            // HTML ラベルの別の取得口
+            r#"<mxCell value="&lt;object data=&quot;http://x/a&quot;&gt;"/>"#,
+            r#"<mxCell value="&lt;link rel=stylesheet href=&quot;x.css&quot;&gt;"/>"#,
+            r#"<mxCell value="&lt;iframe srcdoc=&quot;x&quot;&gt;"/>"#,
+            r#"<mxCell value="&lt;script&gt;fetch('ht'+'tp:')&lt;/script&gt;"/>"#,
+            r#"<mxCell value="&lt;img src=x onerror=&quot;fetch(location)&quot;&gt;"/>"#,
+            r#"<mxCell value="&lt;a href=&quot;javascript:void(0)&quot;&gt;x&lt;/a&gt;"/>"#,
+            // `=` の前後の空白・実体参照・CSS エスケープ・URL エンコードした斜線
+            r#"<mxCell value="&lt;img src = &quot;http://x/a.png&quot;&gt;"/>"#,
+            r#"<mxCell value="&lt;img src=&quot;&amp;#104;ttp:&amp;#47;&amp;#47;x/a.png&quot;&gt;"/>"#,
+            r#"<mxCell value="&lt;div style=&quot;background:url(8ttpsa ff x/a.png)&quot;&gt;"/>"#,
+            r#"<mxCell style="image=https%3A%2F%2Fx%2Fa.png"/>"#,
+            // protocol-relative
+            r#"<mxCell style="image=//x/a.png"/>"#,
+        ];
+        for cell in cases {
+            assert!(has_external_resource(&wrap(cell)), "すり抜け: {cell}");
+        }
+        // base64 の `//` を含む data: 画像は止めない
+        let data_b64 = wrap(
+            r#"<mxCell value="&lt;img src=&quot;data:image/png;base64,iVBO//8AAA//+/=&quot;&gt;"/>"#,
+        );
+        assert!(!has_external_resource(&data_b64));
+        let data_style = wrap(r#"<mxCell style="image=data:image/png,iVBO//8AAA//;"/>"#);
+        assert!(!has_external_resource(&data_style));
+    }
+
+    #[test]
+    fn unverifiable_diagrams_fail_closed() {
+        assert!(has_external_resource("<mxfile"), "読めない XML は止める");
+        assert!(
+            has_external_resource(r#"<mxfile><diagram>not-base64-deflate!!</diagram></mxfile>"#),
+            "展開できない圧縮図は止める"
+        );
+        assert!(
+            !has_external_resource(
+                r#"<mxfile><diagram name="p"><mxGraphModel><root/></mxGraphModel></diagram></mxfile>"#
+            ),
+            "外部参照の無い図は通す"
+        );
     }
 
     #[test]
