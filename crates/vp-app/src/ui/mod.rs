@@ -1106,7 +1106,6 @@ impl VpShell {
         }
         self.ui.viewing_lanes_section = true;
         self.lanes_panel.clear_confirmations();
-        self.lanes_panel.forget_pin_hover();
         self.actions_panel.scoped_repo_notice = None;
         self.board_ui.confirm_clear = false;
         self.devices_panel.pending_takeover = None;
