@@ -1,4 +1,4 @@
-//! Lanes サイドバー 3 層（`4×2` / `PROCESSINGS`（Selected 展開）/ `PAUSED`）の calculation 群。
+//! Lanes サイドバー 3 層（`1×8` / `PROCESSINGS`（Selected 展開）/ `PAUSED`）の calculation 群。
 //!
 //! 描画（`lanes_panel`）から切り離した純粋関数だけを置く:
 //! - [`display_repo_name`]: Repo slug を決定論的に表示名へ（略語テーブルなし）
@@ -339,8 +339,6 @@ pub const NEON_OFF_DOT_ALPHA: f32 = 0.48;
 pub const NEON_OFF_OUTLINE_ALPHA: f32 = 0.45;
 /// 消灯ガラス管の暗面の不透明度（`surface_bg_subtle` に掛ける）。
 pub const NEON_OFF_FILL_ALPHA: f32 = 0.28;
-/// ホバーで予熱したときのタイトルの不透明度。
-pub const NEON_PREHEAT_TITLE_ALPHA: f32 = 0.92;
 /// 通電中の lane の `PresenceDot` を囲む外周リング（`◉`、`brand_primary`）の張り出し。
 /// dot の外側に暗い隙間を挟んで 1px のリングを描く（8px dot なら外径 13px）。
 /// リングは dot の箱に重ねるだけで、行のレイアウト（幅・高さ・幹の X）は変えない。
@@ -425,8 +423,6 @@ pub enum ChildDotTone {
 
 /// 子ドットの標準の上限。超えた分は `+n` で添える。
 pub const CHILD_DOTS_MAX: usize = 5;
-/// コンパクト（4×2 Pin Grid）の上限。
-pub const CHILD_DOTS_MAX_COMPACT: usize = 4;
 
 /// sub-lane 1 本のドットの色を決める（calculation）。needs_you / wire 未読が working より先。
 #[must_use]
@@ -530,27 +526,161 @@ pub fn is_passive_console_bytes(bytes: &[u8]) -> bool {
     true
 }
 
-// ── 4×2 の状態語 ────────────────────────────────────────────────────────────────────────────
+// ── 1×8 ストリップとフォーカス帯 ───────────────────────────────────────────────────────────
 
-/// `4×2` の 1 マスに出す状態語（calculation）。`off` は lane が見つからない（停止 / 未起動）。
+/// 1×8 ストリップで、選択中でもホバー中でもないセルの Repo アイコンの不透明度。
+pub const PIN_ICON_DIM_ALPHA: f32 = 0.72;
+
+/// ストリップ直下の 1 行フォーカス帯に何を出すか（data）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinReadout {
+    /// ピンが 1 つも無く、ホバーも無い。帯ごと出さない（高さを使わない）。
+    Hidden,
+    /// ピンはあるが、ホバーも選択中のピンも無い。控えめな操作ガイドを出す。
+    Guide,
+    /// ピン留め済みのスロット。`hovered` はホバー由来か（false なら選択中のピン由来）。
+    Pinned { slot: usize, hovered: bool },
+    /// ホバー中の空き枠。「アクティブ Lane をピン留め」の案内を出す。
+    EmptySlot { slot: usize },
+}
+
+/// フォーカス帯の対象を決める（calculation）。ホバー中のスロットが最優先、無ければ選択中のピン。
+/// `filled[i]` はスロット `i` がピン留め済みか。範囲外の `hovered` / `active` は無視する。
 #[must_use]
-pub fn pin_slot_state_word(
+pub fn resolve_pin_readout(
+    hovered: Option<usize>,
+    active: Option<usize>,
+    filled: &[bool],
+) -> PinReadout {
+    let is_filled = |slot: usize| filled.get(slot).copied().unwrap_or(false);
+    if let Some(slot) = hovered.filter(|slot| *slot < filled.len()) {
+        return if is_filled(slot) {
+            PinReadout::Pinned {
+                slot,
+                hovered: true,
+            }
+        } else {
+            PinReadout::EmptySlot { slot }
+        };
+    }
+    if let Some(slot) = active.filter(|slot| is_filled(*slot)) {
+        return PinReadout::Pinned {
+            slot,
+            hovered: false,
+        };
+    }
+    if filled.iter().any(|f| *f) {
+        PinReadout::Guide
+    } else {
+        PinReadout::Hidden
+    }
+}
+
+/// セルの `on_hover` を受けてホバー中のスロットを更新する（calculation）。入った時はそのスロット、
+/// 出た時は「今ホバー中として持っているのが自分」の時だけ外す（隣のセルへの移動で、先に来た
+/// 隣の enter を後から来た自分の leave が消さないように）。
+#[must_use]
+pub fn next_hovered_pin_slot(current: Option<usize>, slot: usize, entered: bool) -> Option<usize> {
+    if entered {
+        Some(slot)
+    } else if current == Some(slot) {
+        None
+    } else {
+        current
+    }
+}
+
+/// フォーカス帯の状態語（calculation）: `offline` → `you` → `run` → `ready` → `idle` の優先順。
+/// ストリップのセルは文字を持たないので、帯では短い 5 語に揃える（稼働の種類は出さない）。
+#[must_use]
+pub fn pin_readout_word(
     offline: bool,
     needs_you: bool,
     working: bool,
     status_text: &str,
 ) -> &'static str {
     if offline {
-        "off"
+        "offline"
     } else if needs_you || status_text == "you" {
         "you"
     } else if working {
-        super::activity::Activity::reported(status_text).map_or("working", |a| a.label())
+        "run"
     } else if status_text == "ready" {
         "ready"
     } else {
         "idle"
     }
+}
+
+/// 1×8 セルの外枠が表す状態（data）。色はテーマのトークンへ描画側で写す。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinBorderTone {
+    /// 応答待ち: `semantic_error`（赤）。
+    NeedsYou,
+    /// 稼働中: `semantic_info`（青）。
+    Working,
+    /// 完了報告済み: `semantic_success`（緑）。
+    Ready,
+    /// 待機・選択中: `surface_border`。
+    ActiveIdle,
+    /// 待機・非選択: `surface_border_subtle`（消灯の輪郭）。
+    InactiveIdle,
+    /// lane が見つからない: `surface_border_subtle`（セルごと `opacity(0.45)`）。
+    Offline,
+}
+
+/// 外枠の状態を決める（calculation）。優先順: `offline` → `needs_you` → `working` → `ready` →
+/// 待機（選択中 / 非選択）。`ready` は `status_text == "ready"`。
+#[must_use]
+pub fn pin_deck_cell_border_tone(
+    offline: bool,
+    needs_you: bool,
+    working: bool,
+    status_text: &str,
+    active: bool,
+) -> PinBorderTone {
+    if offline {
+        PinBorderTone::Offline
+    } else if needs_you || status_text == "you" {
+        PinBorderTone::NeedsYou
+    } else if working {
+        PinBorderTone::Working
+    } else if status_text == "ready" {
+        PinBorderTone::Ready
+    } else if active {
+        PinBorderTone::ActiveIdle
+    } else {
+        PinBorderTone::InactiveIdle
+    }
+}
+
+/// 外枠の不透明度（calculation）。応答待ちは選択に関わらず 1.0、稼働中は選択 1.0 / 非選択 0.65、
+/// ready は 0.85 / 0.55、待機の非選択は消灯の輪郭（[`NEON_OFF_OUTLINE_ALPHA`]）。
+#[must_use]
+pub fn pin_border_tone_alpha(tone: PinBorderTone, active: bool) -> f32 {
+    match (tone, active) {
+        (PinBorderTone::Working, false) => 0.65,
+        (PinBorderTone::Ready, true) => 0.85,
+        (PinBorderTone::Ready, false) => 0.55,
+        (PinBorderTone::InactiveIdle, _) => NEON_OFF_OUTLINE_ALPHA,
+        _ => 1.0,
+    }
+}
+
+/// セルの Repo アイコンの不透明度（calculation）。選択中・ホバー中は 1.0、それ以外は控えめ。
+#[must_use]
+pub fn pin_icon_alpha(emphasized: bool) -> f32 {
+    if emphasized { 1.0 } else { PIN_ICON_DIM_ALPHA }
+}
+
+/// アイコンを持たない Repo のモノグラム（calculation）。表示名の最初の英数字（Unicode の文字・数字）を
+/// 大文字で 1 文字。無ければ `#`。
+#[must_use]
+pub fn pin_monogram(display_name: &str) -> String {
+    display_name
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map_or_else(|| "#".to_string(), |c| c.to_uppercase().collect())
 }
 
 // ── Selected カードの地トークン ─────────────────────────────────────────────────────────────
@@ -889,19 +1019,139 @@ mod tests {
     }
 
     #[test]
-    fn pin_slot_state_word_prioritizes_off_you_working_ready_idle() {
-        assert_eq!(pin_slot_state_word(false, false, true, "you"), "you");
-        assert_eq!(pin_slot_state_word(true, true, true, "ready"), "off");
-        assert_eq!(pin_slot_state_word(false, true, true, "ready"), "you");
+    fn pin_readout_prefers_hovered_slot_over_active_pin() {
+        let filled = [true, false, true, false, false, false, false, false];
         assert_eq!(
-            pin_slot_state_word(false, false, true, "testing"),
-            "testing"
+            resolve_pin_readout(Some(2), Some(0), &filled),
+            PinReadout::Pinned {
+                slot: 2,
+                hovered: true
+            }
         );
-        assert_eq!(pin_slot_state_word(false, true, true, "reviewing"), "you");
-        assert_eq!(pin_slot_state_word(false, false, true, "ready"), "working");
-        assert_eq!(pin_slot_state_word(false, false, false, "ready"), "ready");
-        assert_eq!(pin_slot_state_word(false, false, false, "idle"), "idle");
-        assert_eq!(pin_slot_state_word(false, false, false, "stopped"), "idle");
+        // ホバーが空き枠なら、選択中のピンがあっても空き枠の案内
+        assert_eq!(
+            resolve_pin_readout(Some(1), Some(0), &filled),
+            PinReadout::EmptySlot { slot: 1 }
+        );
+    }
+
+    #[test]
+    fn pin_readout_falls_back_to_active_pin_then_guide_then_hidden() {
+        let filled = [true, false, true, false, false, false, false, false];
+        assert_eq!(
+            resolve_pin_readout(None, Some(2), &filled),
+            PinReadout::Pinned {
+                slot: 2,
+                hovered: false
+            }
+        );
+        // 選択中が空き枠を指していても（ありえないが）ピン扱いしない
+        assert_eq!(
+            resolve_pin_readout(None, Some(1), &filled),
+            PinReadout::Guide
+        );
+        assert_eq!(resolve_pin_readout(None, None, &filled), PinReadout::Guide);
+        let none = [false; 8];
+        assert_eq!(resolve_pin_readout(None, None, &none), PinReadout::Hidden);
+        // ピンが無くても空き枠のホバーは案内を出す
+        assert_eq!(
+            resolve_pin_readout(Some(4), None, &none),
+            PinReadout::EmptySlot { slot: 4 }
+        );
+        // 範囲外は無視
+        assert_eq!(
+            resolve_pin_readout(Some(9), Some(9), &filled),
+            PinReadout::Guide
+        );
+    }
+
+    #[test]
+    fn hovered_pin_slot_leave_only_clears_its_own_slot() {
+        assert_eq!(next_hovered_pin_slot(None, 3, true), Some(3));
+        assert_eq!(next_hovered_pin_slot(Some(2), 3, true), Some(3));
+        assert_eq!(next_hovered_pin_slot(Some(3), 3, false), None);
+        // 隣（3）の enter が先に来た後の、自分（2）の leave は 3 を消さない
+        assert_eq!(next_hovered_pin_slot(Some(3), 2, false), Some(3));
+        assert_eq!(next_hovered_pin_slot(None, 2, false), None);
+    }
+
+    #[test]
+    fn pin_readout_word_uses_five_words_in_priority_order() {
+        assert_eq!(pin_readout_word(true, true, true, "you"), "offline");
+        assert_eq!(pin_readout_word(false, true, true, "ready"), "you");
+        assert_eq!(pin_readout_word(false, false, false, "you"), "you");
+        assert_eq!(pin_readout_word(false, false, true, "testing"), "run");
+        assert_eq!(pin_readout_word(false, false, true, "ready"), "run");
+        assert_eq!(pin_readout_word(false, false, false, "ready"), "ready");
+        assert_eq!(pin_readout_word(false, false, false, "stopped"), "idle");
+    }
+
+    #[test]
+    fn pin_border_tone_priority_is_offline_you_working_ready_idle() {
+        use PinBorderTone as T;
+        assert_eq!(
+            pin_deck_cell_border_tone(true, true, true, "ready", true),
+            T::Offline
+        );
+        assert_eq!(
+            pin_deck_cell_border_tone(false, true, true, "ready", false),
+            T::NeedsYou
+        );
+        assert_eq!(
+            pin_deck_cell_border_tone(false, false, false, "you", false),
+            T::NeedsYou
+        );
+        assert_eq!(
+            pin_deck_cell_border_tone(false, false, true, "ready", true),
+            T::Working
+        );
+        assert_eq!(
+            pin_deck_cell_border_tone(false, false, false, "ready", false),
+            T::Ready
+        );
+        assert_eq!(
+            pin_deck_cell_border_tone(false, false, false, "idle", true),
+            T::ActiveIdle
+        );
+        assert_eq!(
+            pin_deck_cell_border_tone(false, false, false, "idle", false),
+            T::InactiveIdle
+        );
+    }
+
+    #[test]
+    fn pin_border_alpha_keeps_needs_you_bright_and_dims_inactive_states() {
+        use PinBorderTone as T;
+        let eq = |a: f32, b: f32| (a - b).abs() < f32::EPSILON;
+        assert!(eq(pin_border_tone_alpha(T::NeedsYou, false), 1.0));
+        assert!(eq(pin_border_tone_alpha(T::NeedsYou, true), 1.0));
+        assert!(eq(pin_border_tone_alpha(T::Working, true), 1.0));
+        assert!(eq(pin_border_tone_alpha(T::Working, false), 0.65));
+        assert!(eq(pin_border_tone_alpha(T::Ready, true), 0.85));
+        assert!(eq(pin_border_tone_alpha(T::Ready, false), 0.55));
+        assert!(eq(pin_border_tone_alpha(T::ActiveIdle, true), 1.0));
+        assert!(eq(
+            pin_border_tone_alpha(T::InactiveIdle, false),
+            NEON_OFF_OUTLINE_ALPHA
+        ));
+        assert!(eq(pin_border_tone_alpha(T::Offline, false), 1.0));
+    }
+
+    #[test]
+    fn pin_icon_alpha_dims_only_unemphasized_cells() {
+        assert!((pin_icon_alpha(true) - 1.0).abs() < f32::EPSILON);
+        assert!((pin_icon_alpha(false) - PIN_ICON_DIM_ALPHA).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn pin_monogram_takes_first_alphanumeric_uppercased() {
+        assert_eq!(pin_monogram("Vantage Point"), "V");
+        assert_eq!(pin_monogram("  creo-memories"), "C");
+        assert_eq!(pin_monogram(".dotfiles"), "D");
+        assert_eq!(pin_monogram("日本語"), "日");
+        assert_eq!(pin_monogram("42-lab"), "4");
+        assert_eq!(pin_monogram(""), "#");
+        assert_eq!(pin_monogram(" -_ "), "#");
     }
 
     #[test]
@@ -1044,10 +1294,6 @@ mod tests {
             (&items[..5], 2)
         );
         assert_eq!(
-            visible_dots_and_overflow(&items, CHILD_DOTS_MAX_COMPACT),
-            (&items[..4], 3)
-        );
-        assert_eq!(
             visible_dots_and_overflow(&items[..5], CHILD_DOTS_MAX),
             (&items[..5], 0)
         );
@@ -1063,8 +1309,6 @@ mod tests {
         assert_eq!(capped_count_and_overflow(0, CHILD_DOTS_MAX), (0, 0));
         assert_eq!(capped_count_and_overflow(5, CHILD_DOTS_MAX), (5, 0));
         assert_eq!(capped_count_and_overflow(6, CHILD_DOTS_MAX), (5, 1));
-        assert_eq!(capped_count_and_overflow(4, CHILD_DOTS_MAX_COMPACT), (4, 0));
-        assert_eq!(capped_count_and_overflow(9, CHILD_DOTS_MAX_COMPACT), (4, 5));
     }
 
     // ── 視界外の Selected だけ見える位置へ（Q3） ──

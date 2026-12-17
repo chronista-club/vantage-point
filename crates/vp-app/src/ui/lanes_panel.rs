@@ -1,5 +1,5 @@
 //! Lanes sidebar panel — 4 層の空間モデル（design 97）:
-//! - ① `4×2` Current Lanes Status（`#1..#8` ピン枠。`⌘1..8` / MIDI ジャンプ、空き枠 `+` 割当、`✕` 解除）
+//! - ① `1×8` ピンストリップ + 1 行フォーカス帯（`#1..#8` ピン枠。`⌘1..8` / MIDI ジャンプ、空き枠 `+` 割当、ホバー時の `✕` 解除）
 //! - ② `ATLASES` 昇格層（位置固定・単一共通スクロール上段、0 件なら非表示）: Creo Atlas に紐付けた兄弟 Repo を
 //!   稼働中 `●`（Selected 時はツリー展開、非選択は root 1 行）・停止中 `○`（1 行 + `▶`）の別なく同じグループ枠に束ね、
 //!   見出し右端の `Actions` からその場でインラインドロワーを開閉する
@@ -35,13 +35,14 @@ use super::devices_panel::{
 pub use super::devices_panel::{first_free_pin_slot, pin_number_of, pin_number_of_target};
 use super::editor_host::EditorMetrics;
 use super::lanes_layers::{
-    CHILD_DOTS_MAX, CHILD_DOTS_MAX_COMPACT, ChildDotTone, ChildDotsSummary,
-    DOT_SELECTION_RING_OUTSET_PX, FLIP_FRAME, FlipTrack, MeasuredRow, NEON_OFF_FILL_ALPHA,
-    NEON_OFF_OUTLINE_ALPHA, NEON_PREHEAT_TITLE_ALPHA, NeonState, ProcessingSortKey, TailAlpha,
-    VSpan, apply_frozen_order, capped_count_and_overflow, child_dot_tone, compute_flip_starts,
-    display_repo_name, dot_ring_stub_drop, dot_selection_ring_diameter, lane_neon, lane_order_key,
-    order_processing_repos, pin_slot_state_word, reveal_scroll_offset, session_chips,
-    sub_status_tokens, tail_alpha, visible_dots_and_overflow,
+    CHILD_DOTS_MAX, ChildDotTone, ChildDotsSummary, DOT_SELECTION_RING_OUTSET_PX, FLIP_FRAME,
+    FlipTrack, MeasuredRow, NEON_OFF_FILL_ALPHA, NEON_OFF_META_ALPHA, NEON_OFF_OUTLINE_ALPHA,
+    NeonState, PinBorderTone, PinReadout, ProcessingSortKey, TailAlpha, VSpan, apply_frozen_order,
+    capped_count_and_overflow, child_dot_tone, compute_flip_starts, display_repo_name,
+    dot_ring_stub_drop, dot_selection_ring_diameter, lane_neon, lane_order_key,
+    next_hovered_pin_slot, order_processing_repos, pin_border_tone_alpha,
+    pin_deck_cell_border_tone, pin_icon_alpha, pin_monogram, pin_readout_word, resolve_pin_readout,
+    reveal_scroll_offset, session_chips, sub_status_tokens, tail_alpha, visible_dots_and_overflow,
 };
 use super::lanes_tree::{
     BranchFlags, FocusLaneRole, FocusTreeLayout, LANE_ROW_BORDER_PX, LANE_TITLE_LINE_PX,
@@ -589,7 +590,7 @@ pub(crate) fn preferred_root_lane<'a>(
     root.or_else(|| children.into_iter().next())
 }
 
-/// 登録 Repo と lane を 3 層モデル（4×2 / PROCESSINGS / PAUSED）へ決定論的に投影する（calculation）:
+/// 登録 Repo と lane を 3 層モデル（`#1..#8` / PROCESSINGS / PAUSED）へ決定論的に投影する（calculation）:
 /// 1. `focus`: Selected カードのツリー（`lead` root + 派生 `sub-lane`）
 /// 2. `processing`: 全稼働 Repo（`focus` の Repo も含む）を `ordered_repos` の順で。並べ替えは
 ///    [`order_processing_groups`] が行う
@@ -1104,6 +1105,8 @@ pub(crate) struct LanesPanelState {
     pending_local_url_reqs: HashMap<String, LocalUrlReqMeta>,
     next_local_url_req: u64,
     pub(crate) spatial: RefCell<LanesSpatialState>,
+    /// 1×8 ピンストリップでホバー中のスロット（0 始まり）。フォーカス帯と `✕` の出し分けに使う。
+    pub(crate) hovered_pin_slot: Option<usize>,
 }
 
 impl LanesPanelState {
@@ -1169,6 +1172,7 @@ impl LanesPanelState {
             pending_local_url_reqs: HashMap::new(),
             next_local_url_req: 1,
             spatial: RefCell::new(LanesSpatialState::new()),
+            hovered_pin_slot: None,
         }
     }
 
@@ -3173,6 +3177,152 @@ fn pin_shortcut_hint(number: usize) -> String {
     }
 }
 
+/// ピン先の状態文字列（`live_status` の text。lane が無ければ `idle`）。セルの枠色とフォーカス帯の
+/// 状態語が同じ入力から決まるように 1 か所にまとめる。
+fn pin_slot_status_text(
+    shell: &VpShell,
+    target: &PinLaneTarget,
+    live_lane: Option<&LaneInfo>,
+) -> &'static str {
+    live_lane.map_or("idle", |lane| {
+        let awaiting = shell
+            .ui
+            .sidebar_state
+            .awaiting_input
+            .get(&target.address)
+            .copied()
+            .unwrap_or(false);
+        live_status(shell, lane, awaiting).text
+    })
+}
+
+/// ピン先の Repo 表示名（モノグラム用）。`.vp.kdl` の `name` があればそれ、無ければ
+/// [`pin_display_parts`] の Repo 側（root ピンは 1 つ目、sub-lane ピンは 2 つ目）。
+fn pin_repo_display_name(
+    badge: &super::repo_icon::RepoBadge,
+    parts: (String, Option<String>),
+    is_root: bool,
+) -> String {
+    if let Some(name) = badge.name.clone() {
+        return name;
+    }
+    let (first, second) = parts;
+    if is_root {
+        first
+    } else {
+        second.unwrap_or(first)
+    }
+}
+
+/// セル中央の Repo アイコン（`.vp.kdl` の画像 / 組み込み / Luau。無ければモノグラム）+ sub-lane の
+/// `S` バッジ。`alpha` は非選択時の控えめさ（[`pin_icon_alpha`]）。
+fn render_pin_cell_icon(
+    badge: &super::repo_icon::RepoBadge,
+    monogram_source: &str,
+    icon_ctx: &RepoIconCtx,
+    is_sub: bool,
+    alpha: f32,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> AnyElement {
+    let icon = repo_icon_element(
+        badge,
+        PIN_CELL_ICON_PX,
+        to_rgba(theme.text_secondary),
+        icon_ctx,
+    )
+    .unwrap_or_else(|| {
+        div()
+            .size(logical_px(PIN_CELL_ICON_PX))
+            .rounded(logical_px(tokens::RADIUS_XS))
+            .bg(to_rgba(theme.surface_bg_emphasis))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(logical_px(11.0))
+            .line_height(logical_px(12.0))
+            .font_weight(gpui::FontWeight::BOLD)
+            .text_color(to_rgba(theme.text_secondary))
+            .child(SharedString::from(pin_monogram(monogram_source)))
+            .into_any_element()
+    });
+    let mut holder = div()
+        .relative()
+        .size(logical_px(PIN_CELL_ICON_PX))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .opacity(alpha)
+        .child(icon);
+    if is_sub {
+        // 同じ Repo の Lead と並べた時の見分け: アイコン右下の極小 `S`（Lead はアイコン単体）
+        holder = holder.child(
+            div()
+                .absolute()
+                .right(logical_px(-3.0))
+                .bottom(logical_px(-3.0))
+                .w(logical_px(9.0))
+                .h(logical_px(9.0))
+                .rounded(logical_px(2.0))
+                .bg(to_rgba(theme.surface_bg_emphasis))
+                .border_1()
+                .border_color(to_rgba(theme.surface_border))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(logical_px(6.5))
+                .line_height(logical_px(7.0))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(to_rgba(theme.text_primary))
+                .child("S"),
+        );
+    }
+    holder.into_any_element()
+}
+
+/// `#1..#8` の 1×8 ストリップのセルの一辺のアイコン（pt）。
+const PIN_CELL_ICON_PX: f32 = 20.0;
+/// 1×8 ストリップのセルの高さ（下辺の 2px バーを含む）。
+const PIN_CELL_HEIGHT_PX: f32 = 36.0;
+
+/// 外枠の状態をテーマ色に写す。
+fn pin_border_color(
+    tone: PinBorderTone,
+    active: bool,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> gpui::Rgba {
+    let base = match tone {
+        PinBorderTone::NeedsYou => theme.semantic_error,
+        PinBorderTone::Working => theme.semantic_info,
+        PinBorderTone::Ready => theme.semantic_success,
+        PinBorderTone::ActiveIdle => theme.surface_border,
+        PinBorderTone::InactiveIdle | PinBorderTone::Offline => theme.surface_border_subtle,
+    };
+    to_rgba(base).alpha(pin_border_tone_alpha(tone, active))
+}
+
+/// セルのホバー出入りで `hovered_pin_slot` を更新する（変わった時だけ再描画）。
+fn on_pin_cell_hover(shell: &mut VpShell, slot: usize, entered: bool, cx: &mut Context<VpShell>) {
+    let next = next_hovered_pin_slot(shell.lanes_panel.hovered_pin_slot, slot, entered);
+    if next != shell.lanes_panel.hovered_pin_slot {
+        shell.lanes_panel.hovered_pin_slot = next;
+        cx.notify();
+    }
+}
+
+/// 左上の極小トラック番号 `1..8`。
+fn render_pin_cell_number(number: usize, color: gpui::Rgba) -> gpui::Div {
+    div()
+        .absolute()
+        .top(logical_px(1.0))
+        .left(logical_px(3.0))
+        .text_size(logical_px(8.0))
+        .line_height(logical_px(10.0))
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_color(color)
+        .child(SharedString::from(number.to_string()))
+}
+
 fn render_pin_deck_cell(
     shell: &VpShell,
     pins: &PinSettings,
@@ -3196,12 +3346,14 @@ fn render_pin_deck_cell(
     let pin_solid = parse_hex_rgba(pin_hex, 1.0);
     let pin_dim = parse_hex_rgba(pin_hex, 0.28);
     let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let is_hovered = shell.lanes_panel.hovered_pin_slot == Some(slot);
+    let bar = |color: gpui::Rgba| div().w_full().h(logical_px(2.0)).flex_shrink_0().bg(color);
 
     match target {
         Some(target) => {
             let is_offline = slot_state.status == PinDeckSlotStatus::Offline;
             let is_active = slot_state.is_active;
-            let (lane_label, repo_label) =
+            let parts =
                 pin_display_parts(&shell.ui.sidebar_state, &shell.ui_focused_session, target);
             let aria_label_text =
                 pin_display_label(&shell.ui.sidebar_state, &shell.ui_focused_session, target);
@@ -3215,170 +3367,47 @@ fn render_pin_deck_cell(
                 .copied()
                 .unwrap_or(0);
             let neon = lane_neon(is_active, slot_state.needs_you, wire_unread);
-            let status_text = live_lane.map_or("idle", |lane| {
-                let awaiting = shell
-                    .ui
-                    .sidebar_state
-                    .awaiting_input
-                    .get(&target.address)
-                    .copied()
-                    .unwrap_or(false);
-                live_status(shell, lane, awaiting).text
-            });
-            let state_word = pin_slot_state_word(
+            let status_text = pin_slot_status_text(shell, target, live_lane);
+            let state_word = pin_readout_word(
                 is_offline,
                 slot_state.needs_you,
                 slot_state.working,
                 status_text,
             );
-            let group = SharedString::from(format!("pin-deck-cell-{number}"));
-
-            // 通電（選択中）: 緑は使わず無彩色の暗面 + 純白ラベル。点灯は `#n` と下辺のピン固有色だけ。
-            // 消灯: 未点灯ガラス管のマットな輪郭と暗面。
-            let (cell_bg, cell_border) = if neon.is_on() {
-                (
-                    to_rgba(theme.surface_bg_emphasis),
-                    to_rgba(theme.surface_border),
-                )
-            } else {
-                (
-                    to_rgba(theme.surface_bg_subtle).alpha(NEON_OFF_FILL_ALPHA),
-                    to_rgba(theme.surface_border_subtle).alpha(NEON_OFF_OUTLINE_ALPHA),
-                )
-            };
-            let label_color = if neon.is_on() {
-                to_rgba(theme.text_primary)
-            } else {
-                to_rgba(theme.text_secondary).alpha(neon.title_alpha())
-            };
-            let preheat_title = to_rgba(theme.text_primary).alpha(NEON_PREHEAT_TITLE_ALPHA);
-
-            let mut top_row = div()
-                .w_full()
-                .min_w_0()
-                .pr(logical_px(13.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(logical_px(2.0))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(logical_px(8.5))
-                        .line_height(logical_px(12.0))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(if neon.is_on() {
-                            pin_solid
-                        } else {
-                            to_rgba(theme.text_tertiary).alpha(neon.meta_alpha())
-                        })
-                        .child(SharedString::from(format!("#{number}"))),
-                );
-
-            // パイロット球: needs_you は消灯中でも明度 1.0、working は通常の dot の明度
-            if !is_offline && (slot_state.needs_you || slot_state.working) {
-                let dot_color = if slot_state.needs_you {
-                    to_rgba(theme.semantic_error)
-                } else {
-                    to_rgba(theme.semantic_info).alpha(neon.signal_alpha())
-                };
-                top_row = top_row.child(
-                    div()
-                        .w(logical_px(4.5))
-                        .h(logical_px(4.5))
-                        .rounded_full()
-                        .flex_shrink_0()
-                        .bg(dot_color),
-                );
-            }
-
-            let mut label_el = div()
-                .flex_1()
-                .min_w_0()
-                .text_size(logical_px(10.0))
-                .line_height(logical_px(12.5))
-                .font_weight(if neon.is_on() {
-                    gpui::FontWeight::SEMIBOLD
-                } else {
-                    gpui::FontWeight::MEDIUM
-                })
-                .text_color(if is_offline {
-                    to_rgba(theme.text_tertiary)
-                } else {
-                    label_color
-                })
-                .truncate()
-                .child(SharedString::from(lane_label));
-            if !neon.is_on() && !is_offline {
-                label_el =
-                    label_el.group_hover(group.clone(), move |s| s.text_color(preheat_title));
-            }
-            top_row = top_row.child(label_el);
-
-            // 2 行目: 地（Repo の表示名。root は無し）+ 状態語（you はパイロットとして明度 1.0）
-            let word_color = match state_word {
-                "you" => to_rgba(theme.semantic_warning),
-                "ready" => to_rgba(theme.semantic_success).alpha(neon.meta_alpha()),
-                _ => to_rgba(theme.text_tertiary).alpha(neon.meta_alpha()),
-            };
-            let mut ground_row = div()
-                .w_full()
-                .min_w_0()
-                .pr(logical_px(3.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(logical_px(3.0));
-            // root（Lead）lane のピンは、2 行目の左端に地側の `Compass` を置く（1 行目の図には置かない）
-            if !is_offline && lane_target_is_root(live_lane, &target.address) {
-                ground_row = ground_row.child(render_lead_compass(9.0, neon.meta_alpha(), &theme));
-            }
-            ground_row = ground_row.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(logical_px(8.5))
-                    .line_height(logical_px(10.5))
-                    .font_weight(gpui::FontWeight::NORMAL)
-                    .text_color(to_rgba(theme.text_tertiary).alpha(neon.meta_alpha()))
-                    .truncate()
-                    .child(SharedString::from(repo_label.unwrap_or_default())),
+            let border_tone = pin_deck_cell_border_tone(
+                is_offline,
+                slot_state.needs_you,
+                slot_state.working,
+                status_text,
+                neon.is_on(),
             );
-            // 子の状態・数（状態語の左、コンパクト）: root ピンは Repo の全 sub-lane + Repo 全体の
-            // 稼働中 Subagent、sub-lane ピンはその sub-lane 自身の稼働中 Subagent
-            if !is_offline {
-                let repo_lanes = shell.ui.sidebar_state.lanes_by_repo.get(&target.path);
-                let pin_child_dots = match live_lane {
-                    Some(lane) if is_sub_lane(lane) => ChildDotsSummary::new(
-                        Vec::new(),
-                        running_subagents_of_lane(lane, &shell.ui.chat_models).len(),
-                    ),
-                    Some(_) => repo_lanes.map_or_else(ChildDotsSummary::default, |lanes| {
-                        ChildDotsSummary::new(
-                            sub_lane_dot_tones(
-                                lanes.iter(),
-                                &shell.ui.sidebar_state,
-                                &shell.ui.wire_unread_counts,
-                            ),
-                            running_subagents_total(lanes.iter(), &shell.ui.chat_models),
-                        )
-                    }),
-                    None => ChildDotsSummary::default(),
-                };
-                ground_row = ground_row.children(render_child_dots_clusters(
-                    &pin_child_dots,
-                    true,
-                    neon,
-                    &theme,
-                ));
-            }
-            ground_row = ground_row.child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(logical_px(8.5))
-                    .line_height(logical_px(10.5))
-                    .text_color(word_color)
-                    .child(SharedString::from(state_word)),
+            let is_root = lane_target_is_root(live_lane, &target.address);
+            let badge = shell.repo_badge(&target.path);
+            let monogram_source = pin_repo_display_name(&badge, parts, is_root);
+            let icon_state = if is_offline {
+                IconState::Paused
+            } else if slot_state.needs_you {
+                IconState::NeedsYou
+            } else if slot_state.working {
+                IconState::Working
+            } else {
+                IconState::Idle
+            };
+            // ストリップのアイコンは静止（拍は外枠・フォーカス帯に任せ、8 個が同時に脈打たないように）
+            let icon_ctx = RepoIconCtx::new(
+                &theme,
+                icon_state,
+                repo_sub_lane_count(&shell.ui.sidebar_state, &target.path),
+                neon.is_on(),
+                IconRhythm::STILL,
+            );
+            let icon = render_pin_cell_icon(
+                &badge,
+                &monogram_source,
+                &icon_ctx,
+                !is_root,
+                pin_icon_alpha(neon.is_on() || is_hovered),
+                &theme,
             );
 
             let mut jump_btn = div()
@@ -3392,16 +3421,10 @@ fn render_pin_deck_cell(
                 .flex_1()
                 .w_full()
                 .min_w_0()
-                .overflow_hidden()
-                .pl(logical_px(4.0))
-                .py(logical_px(2.0))
                 .flex()
-                .flex_col()
+                .items_center()
                 .justify_center()
-                .gap(logical_px(1.0))
-                .child(top_row)
-                .child(ground_row);
-
+                .child(icon);
             if !is_offline {
                 jump_btn =
                     jump_btn
@@ -3416,66 +3439,82 @@ fn render_pin_deck_cell(
                         }));
             }
 
-            let clear_btn = div()
-                .id(SharedString::from(format!("pin-deck-clear-{number}")))
-                .role(Role::Button)
-                .aria_label(SharedString::from(format!("Unpin #{number}")))
-                .absolute()
-                .top(logical_px(2.0))
-                .right(logical_px(2.0))
-                .w(logical_px(12.0))
-                .h(logical_px(12.0))
-                .rounded(logical_px(2.0))
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_size(logical_px(8.5))
-                .line_height(logical_px(10.0))
-                .text_color(to_rgba(theme.text_tertiary))
-                .hover(move |s| s.bg(hover_bg).text_color(to_rgba(theme.text_primary)))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                    cx.stop_propagation();
-                    shell
-                        .lanes_panel
-                        .spatial
-                        .borrow_mut()
-                        .refresh_processings_order();
-                    shell.set_midi_pin(slot, None, cx);
-                }))
-                .child("✕");
-
+            let cell_bg = if neon.is_on() {
+                to_rgba(theme.surface_bg_emphasis)
+            } else {
+                to_rgba(theme.surface_bg_subtle).alpha(NEON_OFF_FILL_ALPHA)
+            };
+            let number_color = if neon.is_on() {
+                pin_solid
+            } else {
+                to_rgba(theme.text_tertiary).alpha(neon.meta_alpha())
+            };
             let preheat_bg = to_rgba(theme.surface_bg_emphasis).alpha(NEON_PREHEAT_BG_ALPHA);
-            let preheat_border = to_rgba(theme.surface_border).alpha(NEON_PREHEAT_BORDER_ALPHA);
             let mut cell = div()
-                .group(group)
+                .id(SharedString::from(format!("pin-deck-cell-{number}")))
                 .relative()
                 .flex_1()
                 .min_w_0()
-                .h(logical_px(36.0))
+                .h(logical_px(PIN_CELL_HEIGHT_PX))
                 .rounded(logical_px(tokens::RADIUS_XS))
                 .overflow_hidden()
                 .bg(cell_bg)
                 .border_1()
-                .border_color(cell_border)
+                .border_color(pin_border_color(border_tone, neon.is_on(), &theme))
                 .flex()
                 .flex_col()
+                .on_hover(cx.listener(move |shell, hovered: &bool, _win, cx| {
+                    on_pin_cell_hover(shell, slot, *hovered, cx);
+                }))
                 .child(jump_btn)
-                .child(div().w_full().h(logical_px(2.0)).flex_shrink_0().bg(
-                    if is_offline || !neon.is_on() {
-                        pin_dim
-                    } else {
-                        pin_solid
-                    },
-                ))
-                .child(clear_btn);
+                .child(bar(if is_offline || !neon.is_on() {
+                    pin_dim
+                } else {
+                    pin_solid
+                }))
+                .child(render_pin_cell_number(number, number_color));
+
+            // 解除 `✕` はホバー中だけ右上に出す（状態は外枠が担うので右上に常設の印は置かない）。
+            // occlude しない: ✕ に乗った時にセルの hover が外れて ✕ が消える、を起こさないため。
+            // jump への伝播は mouse down / click の stop_propagation で止める。
+            if is_hovered {
+                cell = cell.child(
+                    div()
+                        .id(SharedString::from(format!("pin-deck-clear-{number}")))
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(format!("Unpin #{number}")))
+                        .absolute()
+                        .top(logical_px(1.0))
+                        .right(logical_px(1.0))
+                        .w(logical_px(12.0))
+                        .h(logical_px(12.0))
+                        .rounded(logical_px(2.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_size(logical_px(8.5))
+                        .line_height(logical_px(10.0))
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .hover(move |s| s.bg(hover_bg).text_color(to_rgba(theme.text_primary)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            shell
+                                .lanes_panel
+                                .spatial
+                                .borrow_mut()
+                                .refresh_processings_order();
+                            shell.set_midi_pin(slot, None, cx);
+                        }))
+                        .child("✕"),
+                );
+            }
             if !neon.is_on() && !is_offline {
-                // ホバーでガラス管が半段ふわっと予熱
-                cell = cell.hover(move |s| s.bg(preheat_bg).border_color(preheat_border));
+                // ホバーでガラス管が半段ふわっと予熱（枠は状態色のまま）
+                cell = cell.hover(move |s| s.bg(preheat_bg));
             }
             if is_offline {
                 cell = cell.opacity(0.45);
@@ -3492,18 +3531,15 @@ fn render_pin_deck_cell(
                 .flex_1()
                 .w_full()
                 .min_w_0()
-                .px(logical_px(4.0))
                 .flex()
-                .flex_row()
                 .items_center()
                 .justify_center()
                 .child(
                     div()
-                        .text_size(logical_px(10.0))
-                        .line_height(logical_px(12.0))
+                        .text_size(logical_px(12.0))
+                        .line_height(logical_px(14.0))
                         .text_color(to_rgba(theme.text_tertiary))
-                        .truncate()
-                        .child(SharedString::from(format!("#{number} +"))),
+                        .child("+"),
                 );
             if has_assignable {
                 empty_btn = empty_btn
@@ -3517,48 +3553,167 @@ fn render_pin_deck_cell(
             }
 
             div()
+                .id(SharedString::from(format!("pin-deck-cell-{number}")))
+                .relative()
                 .flex_1()
                 .min_w_0()
-                .h(logical_px(36.0))
+                .h(logical_px(PIN_CELL_HEIGHT_PX))
                 .rounded(logical_px(tokens::RADIUS_XS))
                 .overflow_hidden()
-                .bg(to_rgba(theme.surface_surface).alpha(0.0))
                 .border_1()
                 .border_color(to_rgba(theme.surface_border_subtle))
                 .flex()
                 .flex_col()
+                .on_hover(cx.listener(move |shell, hovered: &bool, _win, cx| {
+                    on_pin_cell_hover(shell, slot, *hovered, cx);
+                }))
                 .child(empty_btn)
-                .child(
-                    div()
-                        .w_full()
-                        .h(logical_px(2.0))
-                        .flex_shrink_0()
-                        .bg(pin_dim),
-                )
+                .child(bar(pin_dim))
+                .child(render_pin_cell_number(number, to_rgba(theme.text_tertiary)))
                 .into_any_element()
         }
     }
 }
 
+/// ストリップ直下の 1 行フォーカス帯。ホバー中のスロット → 選択中のピン → ガイドの順で 1 つだけ出す。
+/// ピンが無くホバーも無い時は `None`（帯ごと出さない）。
+fn render_pin_readout(
+    shell: &VpShell,
+    pins: &PinSettings,
+    has_assignable: bool,
+    cx: &mut Context<VpShell>,
+) -> Option<AnyElement> {
+    let theme = cx.creo_theme();
+    let slot_targets: Vec<Option<&PinLaneTarget>> = (0..PIN_SLOT_COUNT)
+        .map(|slot| pins.slots.get(slot).and_then(Option::as_ref))
+        .collect();
+    let filled: Vec<bool> = slot_targets.iter().map(Option::is_some).collect();
+    let active = slot_targets.iter().position(|target| {
+        target.is_some()
+            && inspect_pin_deck_slot(
+                &shell.ui.sidebar_state,
+                &shell.ui.wire_unread_counts,
+                *target,
+            )
+            .is_active
+    });
+    let readout = resolve_pin_readout(shell.lanes_panel.hovered_pin_slot, active, &filled);
+    let pin_color = |slot: usize| {
+        parse_hex_rgba(
+            pins.colors
+                .get(slot)
+                .map(String::as_str)
+                .unwrap_or("#3b82f6"),
+            1.0,
+        )
+    };
+    let row = || {
+        div()
+            .id("lanes-pin-readout")
+            .w_full()
+            .min_w_0()
+            .h(logical_px(16.0))
+            .px(logical_px(2.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(logical_px(4.0))
+            .text_size(logical_px(10.0))
+            .line_height(logical_px(14.0))
+    };
+    let number_el = |slot: usize, color: gpui::Rgba| {
+        div()
+            .flex_shrink_0()
+            .font_weight(gpui::FontWeight::BOLD)
+            .text_color(color)
+            .child(SharedString::from(format!("#{}", slot + 1)))
+    };
+    let label_el = |text: String, color: gpui::Rgba| {
+        div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_color(color)
+            .child(SharedString::from(text))
+    };
+
+    let el = match readout {
+        PinReadout::Hidden => return None,
+        PinReadout::Guide => row().child(label_el(
+            format!("{}–8 でジャンプ ・ ホバーで詳細", pin_shortcut_hint(1)),
+            to_rgba(theme.text_tertiary).alpha(NEON_OFF_META_ALPHA),
+        )),
+        PinReadout::EmptySlot { slot } => row()
+            .child(number_el(slot, to_rgba(theme.text_tertiary)))
+            .child(label_el(
+                if has_assignable {
+                    "アクティブ Lane をピン留め".to_string()
+                } else {
+                    "ピン留めできる Lane がありません".to_string()
+                },
+                to_rgba(theme.text_tertiary),
+            )),
+        PinReadout::Pinned { slot, .. } => {
+            let target = slot_targets.get(slot).copied().flatten()?;
+            let slot_state = inspect_pin_deck_slot(
+                &shell.ui.sidebar_state,
+                &shell.ui.wire_unread_counts,
+                Some(target),
+            );
+            let is_offline = slot_state.status == PinDeckSlotStatus::Offline;
+            let live_lane =
+                super::midi_navigation::find_available_pin_lane(&shell.ui.sidebar_state, target);
+            let word = pin_readout_word(
+                is_offline,
+                slot_state.needs_you,
+                slot_state.working,
+                pin_slot_status_text(shell, target, live_lane),
+            );
+            let word_color = match word {
+                "you" => to_rgba(theme.semantic_error),
+                "run" => to_rgba(theme.semantic_info),
+                "ready" => to_rgba(theme.semantic_success),
+                _ => to_rgba(theme.text_tertiary),
+            };
+            let label =
+                pin_display_label(&shell.ui.sidebar_state, &shell.ui_focused_session, target);
+            row()
+                .child(number_el(slot, pin_color(slot)))
+                .child(label_el(
+                    label,
+                    if is_offline {
+                        to_rgba(theme.text_tertiary)
+                    } else {
+                        to_rgba(theme.text_primary)
+                    },
+                ))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(word_color)
+                        .child(SharedString::from(word)),
+                )
+        }
+    };
+    Some(el.into_any_element())
+}
+
+/// `#1..#8` のピンデッキ: nanoKONTROL2 の 8 トラックと左から 1:1 の 1×8 アイコンストリップ +
+/// 直下の 1 行フォーカス帯。
 fn render_pin_deck(shell: &VpShell, pins: &PinSettings, cx: &mut Context<VpShell>) -> AnyElement {
     let theme = cx.creo_theme();
     let has_assignable = resolve_assignable_lane(shell).is_some();
 
-    let row1 = div()
+    let strip = div()
         .w_full()
         .flex()
         .flex_row()
-        .gap(logical_px(4.0))
-        .children((0..4).map(|slot| render_pin_deck_cell(shell, pins, slot, has_assignable, cx)));
-    let row2 = div()
-        .w_full()
-        .flex()
-        .flex_row()
-        .gap(logical_px(4.0))
+        .gap(logical_px(3.0))
         .children(
-            (4..PIN_SLOT_COUNT)
+            (0..PIN_SLOT_COUNT)
                 .map(|slot| render_pin_deck_cell(shell, pins, slot, has_assignable, cx)),
         );
+    let readout = render_pin_readout(shell, pins, has_assignable, cx);
 
     div()
         .id("lanes-pin-deck")
@@ -3570,9 +3725,9 @@ fn render_pin_deck(shell: &VpShell, pins: &PinSettings, cx: &mut Context<VpShell
         .border_color(to_rgba(theme.surface_border_subtle))
         .flex()
         .flex_col()
-        .gap(logical_px(4.0))
-        .child(row1)
-        .child(row2)
+        .gap(logical_px(3.0))
+        .child(strip)
+        .children(readout)
         .into_any_element()
 }
 
@@ -4097,20 +4252,15 @@ fn running_subagents_total<'a>(
 /// 両方 0 件なら `None`（枠も出さない）。0 件の側のカプセルは出さない。
 fn render_child_dots_clusters(
     summary: &ChildDotsSummary,
-    compact: bool,
     neon: NeonState,
     theme: &creo_ui_gpui::CreoTheme,
 ) -> Option<AnyElement> {
     if summary.is_empty() {
         return None;
     }
-    let (cap_h, cap_px, dot_gap, max_dots) = if compact {
-        (9.5, 3.0, 1.5, CHILD_DOTS_MAX_COMPACT)
-    } else {
-        (12.0, 4.0, 2.5, CHILD_DOTS_MAX)
-    };
-    let (sub_dot_px, agent_dot_px) = if compact { (3.5, 2.5) } else { (4.5, 3.0) };
-    let overflow_text_px = if compact { 7.0 } else { 8.0 };
+    let (cap_h, cap_px, dot_gap, max_dots) = (12.0, 4.0, 2.5, CHILD_DOTS_MAX);
+    let (sub_dot_px, agent_dot_px) = (4.5, 3.0);
+    let overflow_text_px = 8.0;
 
     let capsule = || {
         div()
@@ -4145,14 +4295,8 @@ fn render_child_dots_clusters(
     let mut clusters = div()
         .flex()
         .items_center()
-        .gap(logical_px(if compact { 2.0 } else { 3.0 }));
-    // コンパクト（4×2 のマス、中身は約 60px）では、隣の状態語（パイロットの `you` を含む）を
-    // 必ず残すため、クラスタ側を縮めて右から切る。通常の行は幅に余裕があるので縮めない。
-    clusters = if compact {
-        clusters.flex_shrink(1.0).min_w_0().overflow_hidden()
-    } else {
-        clusters.flex_shrink_0()
-    };
+        .gap(logical_px(3.0))
+        .flex_shrink_0();
 
     if !summary.sub_lanes.is_empty() {
         let (shown, overflow) = visible_dots_and_overflow(&summary.sub_lanes, max_dots);
@@ -4618,7 +4762,7 @@ fn render_focus_lane_item(
         && let Some(dots) = opts
             .collapsed_children
             .as_ref()
-            .and_then(|summary| render_child_dots_clusters(summary, false, neon, &theme))
+            .and_then(|summary| render_child_dots_clusters(summary, neon, &theme))
     {
         title_row = title_row.child(dots);
     }
@@ -5372,12 +5516,7 @@ fn render_focus_repo_card(
                 .into_any_element(),
         )
     } else {
-        render_child_dots_clusters(
-            &header_child_dots,
-            false,
-            NeonState::Off { pilot: false },
-            &theme,
-        )
+        render_child_dots_clusters(&header_child_dots, NeonState::Off { pilot: false }, &theme)
     };
 
     let open_actions_count =
@@ -5996,12 +6135,7 @@ fn render_flat_current_row(
                 .truncate()
                 .child(SharedString::from(labels.primary)),
         )
-        .children(render_child_dots_clusters(
-            &flat_child_dots,
-            false,
-            neon,
-            &theme,
-        ))
+        .children(render_child_dots_clusters(&flat_child_dots, neon, &theme))
         .child({
             // 地ラベル（session 名 / `lead`）。root 行だけ先頭に地側の `Compass` を添える
             let secondary = div()
@@ -7519,7 +7653,7 @@ pub(crate) fn render_lanes_panel(
                 })),
         );
 
-    // ① 4×2 Current Lanes Status
+    // ① 1×8 ピンストリップ + フォーカス帯
     let pin_deck = render_pin_deck(shell, &pins, cx);
 
     let empty_text = if total_repo_count == 0 {
