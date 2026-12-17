@@ -1477,7 +1477,7 @@ fn render_thumbnail_figure(kind: BoardThumbnailKind, theme: &CreoTheme) -> gpui:
 }
 
 /// History サムネカード（横長コンパクト 136×46）。左に構造シルエット、右に 2 行テキスト、
-/// 右上に hover / 選択時だけ浮き出る削除ボタン。
+/// 右上にカード hover・選択中・キーボードフォーカス時だけ浮き出る削除ボタン。
 fn render_board_thumbnail_card(
     item: &BoardItem,
     idx: usize,
