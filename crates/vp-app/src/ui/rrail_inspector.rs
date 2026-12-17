@@ -1,62 +1,39 @@
-//! Embedded R-Peek Inspector (`RrailInspectorView`) driving `creo_ui_inspector`
-//! pure logic, hybrid `/link` controller hub, and opt-in LNX/ROTO/nK2 `GearBridge`.
+//! R-Peek Inspector タブ（`RrailInspectorView`）— creo-ui 共通の埋め込み `InspectorPane` を包む薄い殻。
 //!
-//! ## Design Invariants
-//! - Never instantiates standalone `creo_ui_inspector::ui::InspectorView` (which bundles
-//!   `CreoTitlebar` and `set_window_always_on_top`).
-//! - **0 Idle CPU**: `spawn_hybrid_hub` is lazy-started only when Inspector opens or
-//!   `vp-app#0` enters `EditorMode::On`. State & hardware subscriptions are purely
-//!   event-driven (`watch::Receiver::changed().await` / `poll_fn` on `mpsc`), with no
-//!   32ms polling timer.
-//! - **Manual Hardware Lease**: `GearBridge` defaults to `OFF` (`false`) so VP never
-//!   contends with `vp midi use` or external apps at startup. Turning hardware `ON`
-//!   spawns `spawn_gear_bridge_with_cleanup(None)`; turning `OFF` or quitting releases
-//!   leases via `shutdown_blocking(800ms)`.
+//! Inspector の本体（Target picker / 全体・部品タブ / bank / Review dock / Deck 投影 / Theme Studio /
+//! ROTO・nanoKONTROL2 の Script 処理）は `creo_ui_inspector::InspectorPane` が正本。VP 側が持つのは
+//! VP にしか分からない次の 4 つだけ:
+//!
+//! - **Lazy hub**: `/link` controller hub は Inspector タブを開いたとき、または `vp-app#0` が
+//!   `EditorMode::On` になったときに初めて起こす（0 Idle CPU）。`InspectorPane::new` は Window を要るので、
+//!   hub を起こした後の最初の `render` で pane を作る。
+//! - **LNX lease の所有**: 物理機材（ROTO / LNX / nanoKONTROL2）は既定 OFF。pane の Latent drawer の
+//!   スイッチで ON にした時だけ `GearBridge` を起こし、`SharedGearShutdownSlot` で終了時に同期解放する。
+//! - **外部ターゲット**: 稼働中 lane の Local URLs を `ExternalTargetCandidate` として `[● Target ▾]` に
+//!   注入する。選ぶとブラウザで開き、次に `/link` へ繋がった surface の Review 先をその lane に結ぶ。
+//! - **Review 先の既定 lane**: `VpShell` の active lane を wire address にして pane に渡す。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use creo_ui_gpui::{
-    CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoColorSwatch, CreoIcon,
-    CreoIconName, CreoIconSize, CreoInput, CreoKnobBadge, CreoListGap, CreoPill, CreoPillSize,
-    CreoPillVariant, CreoScrollList, CreoSegmented, CreoSegmentedSize, CreoSelect, CreoSlider,
-    CreoSwitch, CreoSwitchSize, EditorMode as VpEditorMode, PresenceDot, PresenceState, logical_px,
-    readable_brand_text, to_rgba, tokens,
-};
+use creo_ui_gpui::{CreoAppThemeExt, EditorMode as VpEditorMode, logical_px, to_rgba};
 use creo_ui_inspector::{
-    bank::{
-        InspectorTab, ROTO_SEAT_COUNT, SurfaceTabDescriptor, SurfaceTabStore, SurfaceTabVisualTier,
-        build_ground_key_map, build_roto_seat_specs, build_roto_target_norms,
-        build_surface_tab_descriptors, can_submit_review, collect_review_changes,
-        field_is_modified, field_number_value, parse_hex_rgb, slider_spec_for,
-    },
-    gear_bridge::{
-        GearBridgeHandle, GearBridgeSnapshot, GearHardwareEvent, GearShutdownHandle, GearUiCommand,
-        spawn_gear_bridge_with_cleanup,
-    },
-    hub::{HubConnectionMode, HubHandle, HubStateSnapshot, spawn_hybrid_hub},
-    luau::{ScriptAction, ScriptEditorState},
-    protocol::{
-        ControllerInbound, EditorMode as LinkEditorMode, LinkField, LinkTreeNode, SurfaceInbound,
-        SurfaceSnapshot, format_review_markdown,
-    },
+    ExternalTargetCandidate, ExternalTargetKind, InspectorPane, InspectorPaneConfig,
+    gear_bridge::{GearShutdownHandle, spawn_gear_bridge_with_cleanup},
+    hub::{HubHandle, spawn_hybrid_hub},
 };
 use gpui::{
-    AnyElement, AppContext, ClipboardItem, Context, Entity, Focusable, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, Render, Rgba, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Task, Window, div,
+    App, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription,
+    Task, Window, div,
 };
-use serde_json::{Value, json};
 
-use super::editor_host::VP_EDITOR_SURFACE_ID;
+use super::editor_host::{
+    VP_APP_DECK_KDL, VP_APP_DECK_LUAU, VP_APP_DECK_STEM, VP_EDITOR_SURFACE_ID,
+};
 use super::rrail::RrailTab;
 
 pub(crate) const GEAR_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(800);
-/// Slightly longer than `creo_ui_inspector::bank::LOCAL_BANNER_TTL` (5s) so sub-ms OS
-/// timer undershoot never leaves an expired banner stuck on screen.
-const BANNER_EXPIRE_TIMER_DURATION: Duration = Duration::from_millis(5_100);
 
 /// Shared handle allowing `VpShell` and `cx.on_app_quit` to synchronously release
 /// any active LNX gear leases before process exit.
@@ -123,22 +100,205 @@ pub const fn slim_bar_inspector_indicator(
     (badge, lit)
 }
 
-/// Choose the initial `全体 | 部品` tab for a newly connected surface:
-/// if the surface declares no `semantic == "global"` fields (such as `vp-app#0`),
-/// open directly on `Component` so its tree and knobs are visible on first open.
+/// 稼働中 repo の lane 1 件（Local URLs 読み込み・外部ターゲット解決の入力）。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct LiveLaneTarget {
+    pub(crate) repo_path: String,
+    pub(crate) address: String,
+    pub(crate) lane_name: String,
+}
+
+/// `[● Target ▾]` に載せる、ある lane の Local URL 1 件（data）。
+/// `lane-local-urls.json`（`vp-local-urls` SSOT）の非同期ディスク読込 + HTTP probe から組み立てる。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LaneLocalUrl {
+    /// lane address（`<repo>/lane/<name>` など）。
+    pub(crate) address: String,
+    /// `vp-local-urls` の entry id（lane 内で一意）。
+    pub(crate) entry_id: String,
+    pub(crate) label: String,
+    pub(crate) url: String,
+    /// 最新の probe が `responding`（＝今そのポートで応答している）か。
+    pub(crate) responding: bool,
+}
+
+/// ブラウザで開いてよいローカル URL か（`vp_local_urls::validate_url` と同一正本:
+/// 資格情報なしの `http(s)://localhost` / `127.0.0.0/8` / `::1` のみ許可）。
 #[must_use]
-pub fn preferred_initial_tab_for_surface(surface: &SurfaceSnapshot) -> InspectorTab {
-    let has_global = surface.fields.iter().any(|f| f.semantic == "global");
-    if has_global || (surface.fields.is_empty() && surface.tree.is_empty()) {
-        InspectorTab::Global
-    } else {
-        InspectorTab::Component
+pub(crate) fn is_openable_local_url(url: &str) -> bool {
+    crate::local_urls::validate_url(url.trim()).is_ok()
+}
+
+/// 稼働中（probe が `responding`）の lane Local URL を `ExternalTargetCandidate` に写す（calculation）。
+///
+/// - 応答していない URL、http(s) 以外の URL、wire address に解決できない lane（`<unnamed>` 等）は落とす
+/// - 並びは `(address, label, entry_id)` の昇順で決定的にする（pane は `!=` の時だけ再描画する）
+#[must_use]
+pub(crate) fn build_external_targets(urls: &[LaneLocalUrl]) -> Vec<ExternalTargetCandidate> {
+    let mut live: Vec<&LaneLocalUrl> = urls
+        .iter()
+        .filter(|u| u.responding && is_openable_local_url(&u.url))
+        .collect();
+    live.sort_by(|a, b| {
+        (a.address.as_str(), a.label.as_str(), a.entry_id.as_str()).cmp(&(
+            b.address.as_str(),
+            b.label.as_str(),
+            b.entry_id.as_str(),
+        ))
+    });
+    live.into_iter()
+        .filter_map(|u| {
+            let wire = lane_key_to_wire_address(&u.address)?;
+            let lane_name = u.address.rsplit('/').next().unwrap_or(&u.address);
+            let label = if u.label.trim().is_empty() {
+                lane_name.to_string()
+            } else {
+                format!("{lane_name} · {}", u.label.trim())
+            };
+            Some(
+                ExternalTargetCandidate::local_url(
+                    format!("lane:{}:{}", u.address, u.entry_id),
+                    label,
+                    u.url.trim(),
+                )
+                .lane_wire_address(wire),
+            )
+        })
+        .collect()
+}
+
+/// ディスク上の `lane-local-urls.json` から probe 対象 lane の URL 定義を読み込む。
+/// URL が全削除された lane（`Ok(vec![])`）も空ベクタとして返し、旧キャッシュを確実に破棄させる。
+#[must_use]
+pub(crate) fn load_disk_entries_for_targets(
+    state_path: &std::path::Path,
+    targets: &[LiveLaneTarget],
+) -> Vec<(LiveLaneTarget, Vec<crate::local_urls::Entry>)> {
+    let mut pairs = Vec::new();
+    for lane in targets {
+        if let Ok(entries) = crate::local_urls::load(state_path, &lane.repo_path, &lane.lane_name) {
+            pairs.push((lane.clone(), entries));
+        }
+    }
+    pairs
+}
+
+/// `lane-local-urls.json`（`vp-local-urls` SSOT）に対する単一キャッシュ + 世代付き非キャンセル probe 状態機械。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DiskProbeState {
+    pub(crate) live_lanes: Vec<LiveLaneTarget>,
+    pub(crate) probed_urls: HashMap<(String, String), Vec<LaneLocalUrl>>,
+    pub(crate) probed_lanes: HashSet<(String, String)>,
+    pub(crate) in_flight_epochs: HashMap<(String, String), u64>,
+    pub(crate) lane_epochs: HashMap<(String, String), u64>,
+    next_epoch: u64,
+}
+
+impl DiskProbeState {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// 稼働中 lane 集合を同期し、停止・削除された lane のキャッシュと世代・in-flight 状態を掃除する。
+    pub(crate) fn sync_live_lanes(&mut self, mut live_lanes: Vec<LiveLaneTarget>) {
+        live_lanes.sort();
+        live_lanes.dedup();
+        let is_live = |rp: &str, addr: &str| {
+            live_lanes
+                .iter()
+                .any(|l| l.repo_path == rp && l.address == addr)
+        };
+        self.probed_urls.retain(|(rp, addr), _| is_live(rp, addr));
+        self.probed_lanes.retain(|(rp, addr)| is_live(rp, addr));
+        self.in_flight_epochs
+            .retain(|(rp, addr), _| is_live(rp, addr));
+        self.lane_epochs.retain(|(rp, addr), _| is_live(rp, addr));
+        self.live_lanes = live_lanes;
+    }
+
+    /// 次回 probe すべき lane バッチと単調増加の `batch_epoch` を決定する。
+    /// - `force_all = true`: 全稼働中 lane を対象にし、各 lane の `lane_epochs` を更新する。
+    /// - `force_lane = Some(key)`: 指定 lane（および未 probe かつ非 in-flight の新規 lane）を対象にする。
+    /// - それ以外: まだ `probed_lanes` に無く `in_flight_epochs` にも無い新規 lane のみを対象にし、
+    ///   先行バッチはキャンセルせず並行完走させる。
+    #[must_use]
+    pub(crate) fn plan_probe_batch(
+        &mut self,
+        force_all: bool,
+        force_lane: Option<&(String, String)>,
+    ) -> Option<(u64, Vec<LiveLaneTarget>)> {
+        let targets: Vec<LiveLaneTarget> = self
+            .live_lanes
+            .iter()
+            .filter(|l| {
+                if force_all {
+                    return true;
+                }
+                let key = (l.repo_path.clone(), l.address.clone());
+                if force_lane == Some(&key) {
+                    return true;
+                }
+                !self.probed_lanes.contains(&key) && !self.in_flight_epochs.contains_key(&key)
+            })
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            return None;
+        }
+        self.next_epoch = self.next_epoch.wrapping_add(1);
+        let epoch = self.next_epoch;
+        for t in &targets {
+            let key = (t.repo_path.clone(), t.address.clone());
+            self.lane_epochs.insert(key.clone(), epoch);
+            self.in_flight_epochs.insert(key, epoch);
+        }
+        Some((epoch, targets))
+    }
+
+    /// 非同期 probe バッチ完了時に結果をマージする。
+    /// - `lane_epochs[key] == Some(batch_epoch)` の最新世代のみ適用し、後着した古い世代や停止済み lane は無視する。
+    /// - `probed` に結果が存在する lane のみ `probed_lanes` へ完了記録し、空ベクタなら旧キャッシュを破棄する。
+    /// - 一時的な読込失敗（`probed` 欠落）は `in_flight_epochs` のみ解除して次回リトライ可能にする。
+    pub(crate) fn complete_probe_batch(
+        &mut self,
+        batch_epoch: u64,
+        batch_targets: &[(String, String)],
+        probed: HashMap<(String, String), Vec<LaneLocalUrl>>,
+    ) {
+        for key in batch_targets {
+            if self.lane_epochs.get(key) != Some(&batch_epoch) {
+                continue;
+            }
+            self.in_flight_epochs.remove(key);
+            if let Some(urls) = probed.get(key) {
+                self.probed_lanes.insert(key.clone());
+                if urls.is_empty() {
+                    self.probed_urls.remove(key);
+                } else {
+                    self.probed_urls.insert(key.clone(), urls.clone());
+                }
+            }
+        }
+    }
+
+    /// 現在稼働中 lane に対する確定済み URL 一覧を返す。
+    #[must_use]
+    pub(crate) fn active_urls(&self) -> Vec<LaneLocalUrl> {
+        let mut out = Vec::new();
+        for lane in &self.live_lanes {
+            let key = (lane.repo_path.clone(), lane.address.clone());
+            if let Some(entries) = self.probed_urls.get(&key) {
+                out.extend(entries.iter().cloned());
+            }
+        }
+        out
     }
 }
 
 /// Pure state machine governing lazy hub startup, first-open `EditorMode::On` policy,
 /// manual physical hardware (`ROTO / LNX`) ON/OFF lifecycle, and `VpShell` active lane
-/// synchronization for the Bottom Send Dock.
+/// synchronization for the Review dock's default lane.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InspectorLifecycleState {
     pub hub_started: bool,
@@ -182,8 +342,8 @@ impl InspectorLifecycleState {
         vp_editor_mode == VpEditorMode::Off
     }
 
-    /// Record an explicit user toggle of `vp-app#0`'s `EditorMode` (Inspector switch,
-    /// Status Strip action, MIDI toggle, or ROTO `EDITOR` button).
+    /// Record an explicit user toggle of `vp-app#0`'s `EditorMode` (Status Strip action,
+    /// MIDI toggle, or the Inspector start/stop command).
     pub fn note_vp_editor_mode_explicit(&mut self, mode: VpEditorMode) {
         self.auto_enabled_once = true;
         self.user_disabled_vp_editor = mode == VpEditorMode::Off;
@@ -208,114 +368,78 @@ impl InspectorLifecycleState {
         self.shell_active_lane_wire = next;
         true
     }
+}
 
-    /// Resolve the default target wire lane for `ControllerInbound::Review`:
-    /// 1. Explicit manual override selected in the dock (if still present in `hub_lanes`)
-    /// 2. `VpShell`'s active lane (`shell_active_lane_wire`) if present in `hub_lanes`
-    ///    (or directly when `hub_lanes` is empty)
-    /// 3. Daemon hub's `active_lane` (if present in `hub_lanes`)
-    /// 4. First available lane in `hub_lanes`
-    #[must_use]
-    pub fn resolve_target_lane(
-        &self,
-        manual_selected: Option<&str>,
-        hub_lanes: &[String],
-        hub_active_lane: Option<&str>,
-    ) -> Option<String> {
-        if let Some(manual) = manual_selected
-            && hub_lanes.iter().any(|l| l == manual)
-        {
-            return Some(manual.to_owned());
-        }
-        if let Some(shell_lane) = self.shell_active_lane_wire.as_deref()
-            && (hub_lanes.is_empty() || hub_lanes.iter().any(|l| l == shell_lane))
-        {
-            return Some(shell_lane.to_owned());
-        }
-        hub_active_lane
-            .filter(|l| hub_lanes.iter().any(|h| h == l))
-            .map(str::to_owned)
-            .or_else(|| hub_lanes.first().cloned())
+/// `InspectorPane` を作るときの設定（calculation）。最初は `vp-app#0` に合わせ、Review 先は
+/// `VpShell` の active lane。Deck は `~/.config/creo/decks`（`$CREO_DECKS_DIR` / `$XDG_CONFIG_HOME` 優先）。
+#[must_use]
+pub(crate) fn vp_inspector_pane_config(default_review_lane: Option<String>) -> InspectorPaneConfig {
+    InspectorPaneConfig {
+        initial_focus_surface: Some(VP_EDITOR_SURFACE_ID.to_string()),
+        default_review_lane,
+        show_embedded_header: true,
+        decks_dir: None,
     }
 }
 
-/// Per-surface GPUI entity handles (independent scroll, review note input, search input).
-struct SurfaceUiHandles {
-    scroll: ScrollHandle,
-    review_note_input: Entity<CreoInput>,
-    search_input: Entity<CreoInput>,
-    tree_expanded_override: bool,
-}
-
-/// Embedded R-Peek Inspector GPUI view.
+/// Embedded R-Peek Inspector GPUI view (thin host around [`InspectorPane`]).
 pub struct RrailInspectorView {
     lifecycle: InspectorLifecycleState,
-    hub: Option<HubHandle>,
-    hub_snap: HubStateSnapshot,
-    hub_task: Option<Task<()>>,
-    gear: Option<GearBridgeHandle>,
-    gear_snap: GearBridgeSnapshot,
-    gear_state_task: Option<Task<()>>,
-    gear_event_task: Option<Task<()>>,
+    /// hub は起こしたが、pane（Window が要る）をまだ作っていない間だけ持つ。
+    pending_hub: Option<HubHandle>,
+    pane: Option<Entity<InspectorPane>>,
+    _pane_observation: Option<Subscription>,
+    external_targets: Vec<ExternalTargetCandidate>,
+    probe_state: DiskProbeState,
+    probe_tasks: HashMap<u64, Task<()>>,
+    rt_handle: Option<tokio::runtime::Handle>,
     gear_shutdown_slot: SharedGearShutdownSlot,
     #[cfg(target_os = "macos")]
     coremidi_main_anchor: Option<midir::MidiInput>,
-    show_unplugged_gears: bool,
-    tabs_core: SurfaceTabStore,
-    initialized_surface_tabs: HashSet<String>,
-    tabs_ui: HashMap<String, SurfaceUiHandles>,
-    field_inputs: HashMap<String, Entity<CreoInput>>,
-    consumed_hub_review_status: Option<String>,
-    last_review_surface_id: Option<String>,
-    banner_expire_task: Option<Task<()>>,
-    banner_timer_gen: u64,
 }
 
 impl RrailInspectorView {
     pub(crate) fn new(
         gear_shutdown_slot: SharedGearShutdownSlot,
         initial_active_lane: Option<&str>,
+        rt_handle: Option<tokio::runtime::Handle>,
     ) -> Self {
         let mut lifecycle = InspectorLifecycleState::new();
         lifecycle.set_shell_active_lane(initial_active_lane);
         Self {
             lifecycle,
-            hub: None,
-            hub_snap: HubStateSnapshot::default(),
-            hub_task: None,
-            gear: None,
-            gear_snap: GearBridgeSnapshot::default(),
-            gear_state_task: None,
-            gear_event_task: None,
+            pending_hub: None,
+            pane: None,
+            _pane_observation: None,
+            external_targets: Vec::new(),
+            probe_state: DiskProbeState::new(),
+            probe_tasks: HashMap::new(),
+            rt_handle,
             gear_shutdown_slot,
             #[cfg(target_os = "macos")]
             coremidi_main_anchor: None,
-            show_unplugged_gears: false,
-            tabs_core: SurfaceTabStore::default(),
-            initialized_surface_tabs: HashSet::new(),
-            tabs_ui: HashMap::new(),
-            field_inputs: HashMap::new(),
-            consumed_hub_review_status: None,
-            last_review_surface_id: None,
-            banner_expire_task: None,
-            banner_timer_gen: 0,
         }
     }
 
     /// Lazily spawn the `/link` hybrid hub if Inspector is open or `EditorMode::On`.
+    /// Returns `true` when the hub transitioned from unstarted to started.
     pub(crate) fn sync_lazy_hub(
         &mut self,
         rrail_open: bool,
         active_tab: RrailTab,
         vp_editor_mode: VpEditorMode,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self
             .lifecycle
             .mark_hub_started_if_needed(rrail_open, active_tab, vp_editor_mode)
         {
-            self.start_hub(cx);
+            let port = crate::daemon::default_daemon_port();
+            self.pending_hub = Some(spawn_hybrid_hub(port));
+            cx.notify();
+            return true;
         }
+        false
     }
 
     /// Record opening the Inspector tab; returns `true` when `vp-app#0` should auto-enable `EditorMode::On`.
@@ -324,7 +448,7 @@ impl RrailInspectorView {
         vp_editor_mode: VpEditorMode,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.sync_lazy_hub(true, RrailTab::Inspector, vp_editor_mode, cx);
+        let _ = self.sync_lazy_hub(true, RrailTab::Inspector, vp_editor_mode, cx);
         self.lifecycle.on_open_inspector_tab(vp_editor_mode)
     }
 
@@ -338,100 +462,139 @@ impl RrailInspectorView {
         cx: &mut Context<Self>,
     ) {
         if self.lifecycle.set_shell_active_lane(lane_key) {
+            let lane = self.lifecycle.shell_active_lane_wire.clone();
+            if let Some(pane) = self.pane.clone() {
+                pane.update(cx, |pane, cx| pane.set_default_review_lane(lane, cx));
+            }
             cx.notify();
         }
     }
 
-    #[must_use]
-    pub(crate) fn total_change_count(&self) -> usize {
-        self.hub_snap
-            .surfaces
+    /// `VpShell` の稼働中 lane 一覧を同期し、Inspector 起動済みなら `lane-local-urls.json`（単一 SSOT）を
+    /// 完了時記録・世代付き非キャンセル方式で非同期 probe する（0 Idle CPU）。
+    pub(crate) fn sync_live_lane_targets(
+        &mut self,
+        live_lanes: Vec<LiveLaneTarget>,
+        force_all: bool,
+        force_lane: Option<&(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.probe_state.sync_live_lanes(live_lanes);
+        self.recompute_external_targets(cx);
+        if self.lifecycle.hub_started {
+            self.trigger_disk_local_url_probe(force_all, force_lane, cx);
+        }
+    }
+
+    /// 稼働中 lane の Local URLs を `[● Target ▾]` の候補として差し替える（同じなら何もしない）。
+    pub(crate) fn sync_external_targets(&mut self, urls: &[LaneLocalUrl], cx: &mut Context<Self>) {
+        let next = build_external_targets(urls);
+        if next == self.external_targets {
+            return;
+        }
+        self.external_targets = next.clone();
+        if let Some(pane) = self.pane.clone() {
+            pane.update(cx, |pane, cx| pane.set_external_targets(next, cx));
+        }
+    }
+
+    fn recompute_external_targets(&mut self, cx: &mut Context<Self>) {
+        let urls = self.probe_state.active_urls();
+        self.sync_external_targets(&urls, cx);
+    }
+
+    fn trigger_disk_local_url_probe(
+        &mut self,
+        force_all: bool,
+        force_lane: Option<&(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.lifecycle.hub_started {
+            return;
+        }
+        let Some(rt) = self.rt_handle.clone() else {
+            return;
+        };
+        let Some((batch_epoch, targets)) = self.probe_state.plan_probe_batch(force_all, force_lane)
+        else {
+            return;
+        };
+        let target_keys: Vec<(String, String)> = targets
             .iter()
-            .map(|s| collect_review_changes(s).len())
-            .sum()
+            .map(|t| (t.repo_path.clone(), t.address.clone()))
+            .collect();
+
+        let (tx, rx) = async_channel::bounded::<HashMap<(String, String), Vec<LaneLocalUrl>>>(1);
+        let rt_inner = rt.clone();
+        rt.spawn(async move {
+            let state_path = vp_paths::vp_state_dir().join("lane-local-urls.json");
+            let loaded = rt_inner
+                .spawn_blocking(move || load_disk_entries_for_targets(&state_path, &targets))
+                .await
+                .unwrap_or_default();
+
+            let mut map: HashMap<(String, String), Vec<LaneLocalUrl>> = HashMap::new();
+            let mut set = tokio::task::JoinSet::new();
+            for (lane, entries) in loaded {
+                map.entry((lane.repo_path.clone(), lane.address.clone()))
+                    .or_default();
+                for entry in entries {
+                    let repo_path = lane.repo_path.clone();
+                    let address = lane.address.clone();
+                    set.spawn(async move {
+                        let responding = matches!(
+                            crate::local_urls::probe(&entry.url).await,
+                            crate::local_urls::Probe::Responding { .. }
+                        );
+                        (
+                            (repo_path, address.clone()),
+                            LaneLocalUrl {
+                                address,
+                                entry_id: entry.id,
+                                label: entry.label,
+                                url: entry.url,
+                                responding,
+                            },
+                        )
+                    });
+                }
+            }
+
+            while let Some(res) = set.join_next().await {
+                if let Ok((key, url)) = res {
+                    map.entry(key).or_default().push(url);
+                }
+            }
+            let _ = tx.send(map).await;
+        });
+
+        let task = cx.spawn(async move |this, cx| {
+            let probed = rx.recv().await.unwrap_or_default();
+            let _ = this.update(cx, |view, cx| {
+                view.probe_tasks.remove(&batch_epoch);
+                view.probe_state
+                    .complete_probe_batch(batch_epoch, &target_keys, probed);
+                view.recompute_external_targets(cx);
+            });
+        });
+        self.probe_tasks.insert(batch_epoch, task);
+    }
+
+    #[must_use]
+    pub(crate) fn total_change_count(&self, cx: &App) -> usize {
+        self.pane
+            .as_ref()
+            .map_or(0, |pane| pane.read(cx).total_change_count())
     }
 
     /// Synchronously stop `GearBridge` and release all LNX leases (`shutdown_blocking(800ms)`).
-    pub(crate) fn shutdown_hardware_blocking(&mut self) {
+    pub(crate) fn shutdown_hardware_blocking(&mut self, cx: &mut Context<Self>) {
         self.lifecycle.set_hardware_enabled(false);
-        self.gear_state_task = None;
-        self.gear_event_task = None;
-        self.gear = None;
-        self.gear_snap = GearBridgeSnapshot::default();
-        self.show_unplugged_gears = false;
+        if let Some(pane) = self.pane.clone() {
+            // pane から外した handle はここで drop する。lease の解放は下の shutdown slot が同期で待つ。
+            let _detached = pane.update(cx, |pane, cx| pane.detach_gear_bridge(cx));
+        }
         shutdown_gear_slot_blocking(&self.gear_shutdown_slot);
-    }
-
-    fn start_hub(&mut self, cx: &mut Context<Self>) {
-        if self.hub.is_some() {
-            return;
-        }
-        let port = crate::daemon::default_daemon_port();
-        let hub = spawn_hybrid_hub(port);
-        let mut state_rx = hub.state_rx.clone();
-        self.hub_snap = state_rx.borrow_and_update().clone();
-        self.consumed_hub_review_status = self.hub_snap.last_review_status.clone();
-        self.tabs_core.request_focus_surface(VP_EDITOR_SURFACE_ID);
-        let _ = hub.cmd_tx.send(ControllerInbound::Focus {
-            surface: VP_EDITOR_SURFACE_ID.into(),
-        });
-
-        self.hub_task = Some(cx.spawn(async move |this, cx| {
-            while state_rx.changed().await.is_ok() {
-                let snap = state_rx.borrow_and_update().clone();
-                let keep = this
-                    .update(cx, |view, cx| {
-                        view.on_hub_snapshot(snap, cx);
-                    })
-                    .is_ok();
-                if !keep {
-                    break;
-                }
-            }
-        }));
-        self.hub = Some(hub);
-        cx.notify();
-    }
-
-    fn on_hub_snapshot(&mut self, snap: HubStateSnapshot, cx: &mut Context<Self>) {
-        self.hub_snap = snap;
-        let live_surfaces: HashSet<&str> = self
-            .hub_snap
-            .surfaces
-            .iter()
-            .map(|s| s.surface.as_str())
-            .collect();
-        self.tabs_ui
-            .retain(|k, _| live_surfaces.contains(k.as_str()));
-        self.initialized_surface_tabs
-            .retain(|k| live_surfaces.contains(k.as_str()));
-        self.field_inputs.retain(|k, _| {
-            k.split_once("::")
-                .is_some_and(|(surf, _)| live_surfaces.contains(surf))
-        });
-        for s in &self.hub_snap.surfaces {
-            if (!s.fields.is_empty() || !s.tree.is_empty())
-                && self.initialized_surface_tabs.insert(s.surface.clone())
-            {
-                let pref = preferred_initial_tab_for_surface(s);
-                self.tabs_core.state_mut(&s.surface).bank.set_tab(pref);
-            }
-        }
-        if self.hub_snap.last_review_status != self.consumed_hub_review_status {
-            self.consumed_hub_review_status = self.hub_snap.last_review_status.clone();
-            if let Some(ack_msg) = self.consumed_hub_review_status.clone()
-                && let Some(target_surf) = self
-                    .last_review_surface_id
-                    .clone()
-                    .or_else(|| self.active_surface_id())
-            {
-                self.set_banner_with_expiry(&target_surf, ack_msg, cx);
-            }
-        }
-        if self.gear.is_some() {
-            self.push_hardware_projection();
-        }
-        cx.notify();
     }
 
     fn set_hardware_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -439,10 +602,15 @@ impl RrailInspectorView {
             return;
         }
         if !enabled {
-            self.shutdown_hardware_blocking();
+            self.shutdown_hardware_blocking(cx);
             cx.notify();
             return;
         }
+        let Some(pane) = self.pane.clone() else {
+            // pane が無い（= スイッチも出ていない）状態で ON は来ないが、来たら何もせず OFF に戻す。
+            self.lifecycle.set_hardware_enabled(false);
+            return;
+        };
 
         // Anchor the process-first CoreMIDI `MIDIClientCreate` onto the macOS main thread
         // (`CFRunLoopGetMain`, pumped continuously by GPUI / `NSApplication::run`) BEFORE spawning
@@ -453,2200 +621,97 @@ impl RrailInspectorView {
             self.coremidi_main_anchor = midir::MidiInput::new("vp-app-inspector-coremidi").ok();
         }
 
-        // Manual ON only: passing `None` skips the standalone `SingletonGuard` socket-cleanup hook
-        // (`creo-ui-inspector` only runs this worker while the user has explicitly toggled LNX ON).
+        // Manual ON only: passing `None` skips the standalone `SingletonGuard` socket-cleanup hook.
         let gear = spawn_gear_bridge_with_cleanup(None);
         if let Ok(mut guard) = self.gear_shutdown_slot.lock() {
             *guard = Some(gear.shutdown_handle());
         }
-
-        let mut gear_state_rx = gear.state_rx.clone();
-        self.gear_snap = gear_state_rx.borrow_and_update().clone();
-        let gear_event_rx = Arc::clone(&gear.event_rx);
-
-        self.gear_state_task = Some(cx.spawn(async move |this, cx| {
-            while gear_state_rx.changed().await.is_ok() {
-                let snap = gear_state_rx.borrow_and_update().clone();
-                let keep = this
-                    .update(cx, |view, cx| {
-                        view.gear_snap = snap;
-                        view.push_hardware_projection();
-                        cx.notify();
-                    })
-                    .is_ok();
-                if !keep {
-                    break;
-                }
-            }
-        }));
-
-        // Pure event-driven hardware MIDI receiver (`poll_fn` releases Mutex before yielding).
-        self.gear_event_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                let next_ev = std::future::poll_fn(|wcx| {
-                    let Ok(mut rx) = gear_event_rx.lock() else {
-                        return Poll::Ready(None);
-                    };
-                    rx.poll_recv(wcx)
-                })
-                .await;
-                let Some(first) = next_ev else {
-                    break;
-                };
-                let mut batch = vec![first];
-                if let Ok(mut rx) = gear_event_rx.lock() {
-                    while let Ok(more) = rx.try_recv() {
-                        batch.push(more);
-                    }
-                }
-                let keep = this
-                    .update(cx, |view, cx| {
-                        for ev in batch {
-                            view.handle_hardware_event(ev, cx);
-                        }
-                        view.push_hardware_projection();
-                        cx.notify();
-                    })
-                    .is_ok();
-                if !keep {
-                    break;
-                }
-            }
-        }));
-
-        self.gear = Some(gear);
-        self.push_hardware_projection();
+        pane.update(cx, |pane, cx| pane.attach_gear_bridge(gear, cx));
         cx.notify();
     }
 
-    fn set_banner_with_expiry(
-        &mut self,
-        surface_id: &str,
-        message: impl Into<String>,
-        cx: &mut Context<Self>,
-    ) {
-        self.tabs_core
-            .state_mut(surface_id)
-            .set_banner(message, Instant::now());
-        self.schedule_banner_expiry(cx);
-    }
-
-    fn schedule_banner_expiry(&mut self, cx: &mut Context<Self>) {
-        self.banner_timer_gen = self.banner_timer_gen.wrapping_add(1);
-        let timer_gen = self.banner_timer_gen;
-        self.banner_expire_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(BANNER_EXPIRE_TIMER_DURATION)
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                if view.banner_timer_gen != timer_gen {
-                    return;
-                }
-                if view.tabs_core.expire_banners(Instant::now()) {
-                    cx.notify();
-                }
-            });
-        }));
-    }
-
-    fn active_surface_id(&mut self) -> Option<String> {
-        self.tabs_core.resolve_active_surface_id(
-            &self.hub_snap.surfaces,
-            self.hub_snap.active_surface.as_deref(),
-        )
-    }
-
-    fn current_surface(&mut self) -> Option<SurfaceSnapshot> {
-        let active_id = self.active_surface_id()?;
-        self.hub_snap
-            .surfaces
-            .iter()
-            .find(|s| s.surface == active_id)
-            .cloned()
-    }
-
-    fn send_controller_cmd(&self, cmd: ControllerInbound) {
-        if let Some(hub) = &self.hub {
-            let _ = hub.cmd_tx.send(cmd);
-        }
-    }
-
-    fn send_surface_cmd(&self, surface_id: &str, cmd: SurfaceInbound) {
-        self.send_controller_cmd(ControllerInbound::SurfaceCmd {
-            surface: surface_id.to_string(),
-            cmd,
-        });
-    }
-
-    fn switch_to_surface(&mut self, surface_id: String, cx: &mut Context<Self>) {
-        self.tabs_core.select_surface(surface_id.clone());
-        self.send_controller_cmd(ControllerInbound::Focus {
-            surface: surface_id,
-        });
-        if let Some(gear) = &self.gear {
-            let _ = gear.cmd_tx.send(GearUiCommand::ReclaimAutoGears);
-            self.push_hardware_projection();
-        }
-        cx.notify();
-    }
-
-    fn ensure_surface_ui(&mut self, surface_id: &str, cx: &mut Context<Self>) {
-        if self.tabs_ui.contains_key(surface_id) {
+    /// hub を起こした後の最初の render で `InspectorPane` を作る（`InspectorPane::new` は Window を要る）。
+    fn ensure_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pane.is_some() {
             return;
         }
-        let surf_for_note = surface_id.to_owned();
-        let weak_for_note = cx.weak_entity();
-        let review_note_input = cx.new(|cx| {
-            CreoInput::new("メモを添えて送信（Enter で送信）…", cx).on_submit(
-                move |_text, window, cx| {
-                    let target = surf_for_note.clone();
-                    let weak = weak_for_note.clone();
-                    // `CreoInput::submit` holds an exclusive borrow on `review_note_input`;
-                    // defer reading & clearing until after release.
-                    window.defer(cx, move |window, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.submit_review_for(&target, window, cx);
-                        });
-                    });
-                },
-            )
-        });
-
-        let surf_for_search = surface_id.to_owned();
-        let search_input = cx.new(|cx| CreoInput::new("項目名・CSS変数で絞り込み…", cx));
-        cx.observe(&search_input, move |this, input, cx| {
-            let q = input.read(cx).text().to_owned();
-            let state = this.tabs_core.state_mut(&surf_for_search);
-            if state.search_query != q {
-                state.search_query = q;
-                cx.notify();
-            }
-        })
-        .detach();
-
-        self.tabs_ui.insert(
-            surface_id.to_owned(),
-            SurfaceUiHandles {
-                scroll: ScrollHandle::new(),
-                review_note_input,
-                search_input,
-                tree_expanded_override: false,
-            },
-        );
-    }
-
-    fn roto_is_held(&self) -> bool {
-        self.lifecycle.hardware_enabled
-            && self
-                .gear_snap
-                .gears
-                .iter()
-                .any(|g| g.held_by_us && g.is_roto_native)
-    }
-
-    fn any_gear_held(&self) -> bool {
-        self.lifecycle.hardware_enabled && self.gear_snap.gears.iter().any(|g| g.held_by_us)
-    }
-
-    fn held_gear_short_summary(&self) -> Option<String> {
-        if !self.lifecycle.hardware_enabled {
-            return None;
-        }
-        let names: Vec<&str> = self
-            .gear_snap
-            .gears
-            .iter()
-            .filter(|g| g.held_by_us)
-            .map(|g| {
-                if g.is_roto_native {
-                    "ROTO"
-                } else if g.gear_id.contains("nanokontrol") || g.name.contains("nanoKONTROL") {
-                    "nK2"
-                } else {
-                    g.name.as_str()
-                }
-            })
-            .collect();
-        if names.is_empty() {
-            None
-        } else {
-            Some(names.join("+"))
-        }
-    }
-
-    fn any_luau_error(&self) -> Option<String> {
-        if !self.lifecycle.hardware_enabled {
-            return None;
-        }
-        self.gear_snap
-            .gears
-            .iter()
-            .find_map(|g| g.luau_error.as_ref().map(|e| format!("{}: {e}", g.name)))
-    }
-
-    fn handle_hardware_event(&mut self, ev: GearHardwareEvent, cx: &mut Context<Self>) {
-        match ev {
-            GearHardwareEvent::Script(act) => match act {
-                ScriptAction::ToggleEditor => {
-                    if let Some(s) = self.current_surface() {
-                        let next = if s.mode == LinkEditorMode::On {
-                            LinkEditorMode::Off
-                        } else {
-                            LinkEditorMode::On
-                        };
-                        if s.surface == VP_EDITOR_SURFACE_ID {
-                            self.lifecycle.note_vp_editor_mode_explicit(match next {
-                                LinkEditorMode::On => VpEditorMode::On,
-                                LinkEditorMode::Off => VpEditorMode::Off,
-                            });
-                        }
-                        self.send_surface_cmd(&s.surface, SurfaceInbound::Mode { mode: next });
-                    }
-                }
-                ScriptAction::TogglePick => {
-                    if let Some(s) = self.current_surface() {
-                        self.send_surface_cmd(
-                            &s.surface,
-                            SurfaceInbound::Pick { active: !s.picking },
-                        );
-                    }
-                }
-                ScriptAction::StepEditorTab(delta) => {
-                    if let Some(id) = self.active_surface_id() {
-                        self.tabs_core.state_mut(&id).bank.step_tab(delta);
-                    }
-                }
-                ScriptAction::StepEditorBank(delta) => {
-                    let roto_held = self.roto_is_held();
-                    if let Some(s) = self.current_surface() {
-                        let state = self.tabs_core.state_mut(&s.surface);
-                        let len = state.bank.knob_fields(&s, roto_held).len();
-                        state.bank.step_bank(delta, len);
-                    }
-                }
-                ScriptAction::SetEditorKnob { slot, value } => {
-                    let idx = (slot.saturating_sub(1)) as usize;
-                    if let Some(surf) = self.current_surface() {
-                        let next_cmd = {
-                            let state = self.tabs_core.state_mut(&surf.surface);
-                            let kf = state.bank.knob_fields(&surf, false);
-                            let slice = state.bank.active_bank_slice(&kf);
-                            slice.get(idx).and_then(|field| {
-                                let cur = surf.values.get(&field.id);
-                                state
-                                    .bank
-                                    .apply_pickup_knob(idx, value, field, cur)
-                                    .map(|v| (field.id.clone(), v))
-                            })
-                        };
-                        if let Some((fid, next_val)) = next_cmd {
-                            self.send_surface_cmd(
-                                &surf.surface,
-                                SurfaceInbound::Set {
-                                    id: fid,
-                                    value: next_val,
-                                },
-                            );
-                        }
-                    }
-                }
-                ScriptAction::SetRotoKnob { seat, value } => {
-                    let seat_idx = (seat.saturating_sub(1)) as usize;
-                    if let Some(surf) = self.current_surface() {
-                        let next_cmd = {
-                            let state = self.tabs_core.state_mut(&surf.surface);
-                            let kf = state.bank.knob_fields(&surf, true);
-                            state.bank.apply_roto_seat(seat_idx, value, &kf)
-                        };
-                        if let Some((fid, next_val)) = next_cmd {
-                            self.send_surface_cmd(
-                                &surf.surface,
-                                SurfaceInbound::Set {
-                                    id: fid,
-                                    value: next_val,
-                                },
-                            );
-                        }
-                    }
-                }
-                ScriptAction::SendEditorReview => {
-                    if let Some(id) = self.active_surface_id() {
-                        let _ = self.dispatch_review_headless(&id, cx);
-                    }
-                }
-                ScriptAction::ResetAll => {
-                    if let Some(s) = self.current_surface() {
-                        self.reset_surface_all(&s.surface);
-                    }
-                }
-                ScriptAction::StepSurface(delta) => {
-                    let next_opt = self.tabs_core.step_surface(
-                        &self.hub_snap.surfaces,
-                        self.hub_snap.active_surface.as_deref(),
-                        delta,
-                    );
-                    if let Some(next_id) = next_opt {
-                        self.send_controller_cmd(ControllerInbound::Focus { surface: next_id });
-                    }
-                }
-                _ => {}
-            },
-        }
-    }
-
-    fn reset_surface_all(&mut self, surface_id: &str) {
-        let prefix = format!("{surface_id}::");
-        self.field_inputs.retain(|k, _| !k.starts_with(&prefix));
-        self.tabs_core.state_mut(surface_id).modified_only = false;
-        self.send_surface_cmd(surface_id, SurfaceInbound::Reset { id: None });
-        if self.gear.is_some() {
-            self.push_hardware_projection();
-        }
-    }
-
-    fn push_hardware_projection(&mut self) {
-        let Some(gear_cmd_tx) = self.gear.as_ref().map(|g| g.cmd_tx.clone()) else {
+        let Some(hub) = self.pending_hub.take() else {
             return;
         };
-        let roto_held = self.roto_is_held();
-        let surface_opt = self.current_surface();
-        let (editor_state, roto_seats, roto_targets) = if let Some(surf) = &surface_opt {
-            let tab_state = self.tabs_core.state_mut(&surf.surface);
-            let kf = tab_state.bank.knob_fields(surf, roto_held);
-            let slice = tab_state.bank.active_bank_slice(&kf);
-            tab_state.bank.sync_bank_slots(&slice, surf);
-            let count = tab_state.bank.bank_count(kf.len());
-            let idx = tab_state.bank.clamped_bank_index(kf.len());
-            let changes = collect_review_changes(surf);
-            let mut armed_slots = [false; 8];
-            for (i, slot) in tab_state.bank.pickup.iter().enumerate() {
-                armed_slots[i] = roto_held || slot.armed;
-            }
-            let roto_kf = tab_state.bank.knob_fields(surf, true);
-            let seats = build_roto_seat_specs(&roto_kf);
-            let targets = build_roto_target_norms(&roto_kf, surf);
-            (
-                ScriptEditorState {
-                    open: surf.mode == LinkEditorMode::On,
-                    picking: surf.picking,
-                    section: Some(tab_state.bank.tab.label().into()),
-                    bank_index: if count == 0 { 0 } else { idx + 1 },
-                    bank_count: count,
-                    has_prev_bank: idx > 0,
-                    has_next_bank: count > 0 && idx + 1 < count,
-                    change_count: changes.len(),
-                    armed_slots,
-                },
-                seats,
-                Box::new(targets),
-            )
-        } else {
-            (
-                ScriptEditorState::default(),
-                Vec::new(),
-                Box::new([None; ROTO_SEAT_COUNT]),
-            )
-        };
-
-        let _ = gear_cmd_tx.send(GearUiCommand::SyncEditorState {
-            editor: editor_state,
-            roto_seats,
-            roto_targets,
-        });
-    }
-
-    fn resolve_target_lane(&self, surface_id: &str) -> Option<String> {
-        let manual = self
-            .tabs_core
-            .state(surface_id)
-            .and_then(|s| s.selected_lane.as_deref());
-        self.lifecycle.resolve_target_lane(
-            manual,
-            &self.hub_snap.lanes,
-            self.hub_snap.active_lane.as_deref(),
-        )
-    }
-
-    fn dispatch_review_headless(&mut self, surface_id: &str, cx: &mut Context<Self>) -> bool {
-        let Some(surf) = self
-            .hub_snap
-            .surfaces
-            .iter()
-            .find(|s| s.surface == surface_id)
-            .cloned()
-        else {
-            return false;
-        };
-        let note = self
-            .tabs_ui
-            .get(surface_id)
-            .map(|ui| ui.review_note_input.read(cx).text().to_string())
-            .unwrap_or_default();
-        let changes = collect_review_changes(&surf);
-        if !can_submit_review(&changes, &note) {
-            self.set_banner_with_expiry(
-                surface_id,
-                "変更またはメモを入力してから送信してください",
+        let config = vp_inspector_pane_config(self.lifecycle.shell_active_lane_wire.clone());
+        let targets = self.external_targets.clone();
+        let rt_for_open = self.rt_handle.clone();
+        let weak_self = cx.weak_entity();
+        let pane = cx.new(|cx| {
+            let mut pane = InspectorPane::new(hub, config, window, cx);
+            pane.set_bundled_deck(
+                VP_APP_DECK_STEM,
+                VP_APP_DECK_KDL,
+                Some(VP_APP_DECK_LUAU.to_string()),
                 cx,
             );
-            return false;
-        }
-        let target_lane = self.resolve_target_lane(surface_id);
-        let md = format_review_markdown(
-            &surf.app,
-            &surf.surface,
-            &note,
-            surf.selection.as_ref(),
-            &changes,
-        );
-        cx.write_to_clipboard(ClipboardItem::new_string(md));
-        self.last_review_surface_id = Some(surface_id.to_owned());
-
-        if matches!(
-            self.hub_snap.mode,
-            HubConnectionMode::VpControllerPeer { .. }
-        ) {
-            self.send_controller_cmd(ControllerInbound::Review {
-                surface: surf.surface,
-                app: surf.app,
-                target_lane,
-                note,
-                selection: surf.selection,
-                changes,
-            });
-            self.set_banner_with_expiry(
-                surface_id,
-                "VP wire へ送信しました（クリップボード控え済）",
-                cx,
-            );
-        } else {
-            self.set_banner_with_expiry(
-                surface_id,
-                "✓ Review Markdown をクリップボードへコピーしました",
-                cx,
-            );
-        }
-        true
-    }
-
-    fn submit_review_for(&mut self, surface_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dispatch_review_headless(surface_id, cx)
-            && let Some(ui) = self.tabs_ui.get(surface_id)
-        {
-            let input = ui.review_note_input.clone();
-            input.update(cx, |inp, cx| {
-                inp.set_text("", window, cx);
-            });
-        }
-        cx.notify();
-    }
-
-    fn ensure_text_input(
-        &mut self,
-        surface_id: &str,
-        field: &LinkField,
-        current_str: &str,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<CreoInput> {
-        let key = format!("{surface_id}::{}", field.id);
-        if let Some(existing) = self.field_inputs.get(&key).cloned() {
-            let needs_sync = !existing.focus_handle(cx).is_focused(window)
-                && !existing.read(cx).is_composing()
-                && existing.read(cx).text() != current_str;
-            if needs_sync {
-                let next_text = current_str.to_string();
-                existing.update(cx, |input, cx| {
-                    input.set_text(next_text, window, cx);
-                });
-            }
-            return existing;
-        }
-        let initial_text = current_str.to_string();
-        let surf = surface_id.to_string();
-        let fid = field.id.clone();
-        let weak = cx.weak_entity();
-        let entity = cx.new(|cx| {
-            CreoInput::new(format!("{} (Enter で適用)", field.label), cx)
-                .with_text(initial_text)
-                .on_submit(move |txt, _win, cx| {
-                    let s = surf.clone();
-                    let id = fid.clone();
-                    let val = txt.to_string();
-                    let _ = weak.update(cx, |this, _cx| {
-                        this.send_surface_cmd(
-                            &s,
-                            SurfaceInbound::Set {
-                                id,
-                                value: json!(val),
-                            },
-                        );
-                    });
-                })
-        });
-        self.field_inputs.insert(key, entity.clone());
-        entity
-    }
-
-    fn render_surface_pill(
-        &self,
-        desc: &SurfaceTabDescriptor,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = cx.creo_theme();
-        let surf_id = desc.surface_id.clone();
-
-        let (bg, hover_bg, fg, border, weight) = match desc.tier {
-            SurfaceTabVisualTier::ActiveFigure => (
-                to_rgba(theme.surface_surface),
-                to_rgba(theme.surface_surface),
-                to_rgba(theme.text_primary),
-                to_rgba(theme.brand_primary).alpha(0.55),
-                FontWeight::SEMIBOLD,
-            ),
-            SurfaceTabVisualTier::WarmPeer => (
-                to_rgba(theme.surface_bg_subtle).alpha(0.0),
-                to_rgba(theme.surface_bg_emphasis),
-                to_rgba(theme.text_secondary),
-                to_rgba(theme.surface_border_subtle),
-                FontWeight::MEDIUM,
-            ),
-            SurfaceTabVisualTier::LatentGround => (
-                to_rgba(theme.surface_bg_subtle).alpha(0.0),
-                to_rgba(theme.surface_bg_emphasis).alpha(0.6),
-                to_rgba(theme.text_tertiary),
-                to_rgba(theme.surface_border_subtle).alpha(0.0),
-                FontWeight::NORMAL,
-            ),
-        };
-
-        let dot_color = if desc.is_mode_on {
-            to_rgba(theme.brand_primary)
-        } else {
-            to_rgba(theme.text_tertiary).alpha(0.45)
-        };
-
-        let mut pill = div()
-            .id(SharedString::from(format!("rrail-insp-surf-{surf_id}")))
-            .role(Role::Button)
-            .aria_label(SharedString::from(desc.display_title.clone()))
-            .cursor_pointer()
-            .h(logical_px(24.0))
-            .px(logical_px(8.0))
-            .rounded(logical_px(6.0))
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .hover(move |s| s.bg(hover_bg))
-            .flex()
-            .items_center()
-            .gap(logical_px(5.0))
-            .child(
-                div()
-                    .w(logical_px(6.0))
-                    .h(logical_px(6.0))
-                    .rounded(logical_px(tokens::RADIUS_FULL))
-                    .bg(dot_color),
-            )
-            .child(
-                div()
-                    .text_size(logical_px(11.0))
-                    .font_weight(weight)
-                    .text_color(fg)
-                    .max_w(logical_px(130.0))
-                    .truncate()
-                    .child(SharedString::from(desc.display_title.clone())),
-            );
-
-        if desc.change_count > 0 {
-            let count_fg = readable_brand_text(&theme, theme.brand_primary_subtle);
-            pill = pill.child(
-                div()
-                    .px(logical_px(5.0))
-                    .h(logical_px(15.0))
-                    .rounded(logical_px(tokens::RADIUS_FULL))
-                    .bg(to_rgba(theme.brand_primary_subtle))
-                    .font(cx.resolve_creo_mono_font())
-                    .text_size(logical_px(10.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(count_fg)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(SharedString::from(desc.change_count.to_string())),
-            );
-        }
-
-        pill.on_click(cx.listener(move |this, _ev, _win, cx| {
-            this.switch_to_surface(surf_id.clone(), cx);
-        }))
-        .into_any_element()
-    }
-
-    fn render_hardware_strip(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.creo_theme();
-        let present_gears: Vec<_> = self
-            .gear_snap
-            .gears
-            .iter()
-            .filter(|g| g.present || g.held_by_us || g.assigned_to_us)
-            .collect();
-        let unplugged_gears: Vec<_> = self
-            .gear_snap
-            .gears
-            .iter()
-            .filter(|g| !g.present && !g.held_by_us && !g.assigned_to_us)
-            .collect();
-
-        let mut header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(logical_px(6.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(logical_px(5.0))
-                    .child(
-                        PresenceDot::new(
-                            "rrail-insp-lnx-dot",
-                            if self.gear_snap.lnx_connected {
-                                PresenceState::Online
-                            } else {
-                                PresenceState::Offline
-                            },
-                        )
-                        .diameter(6.0),
-                    )
-                    .child(
-                        div()
-                            .text_size(logical_px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(to_rgba(theme.text_secondary))
-                            .child(SharedString::from(self.gear_snap.lnx_status.clone())),
-                    ),
-            );
-
-        if !unplugged_gears.is_empty() {
-            let show = self.show_unplugged_gears;
-            let toggle_label = if show {
-                "未接続を隠す".to_owned()
-            } else {
-                format!("未接続 ({})", unplugged_gears.len())
-            };
-            let hover_fg = to_rgba(theme.text_primary);
-            header = header.child(
-                div()
-                    .id("rrail-insp-toggle-unplugged")
-                    .role(Role::Button)
-                    .cursor_pointer()
-                    .text_size(logical_px(10.5))
-                    .text_color(to_rgba(theme.text_tertiary))
-                    .hover(move |s| s.text_color(hover_fg))
-                    .on_click(cx.listener(|this, _ev, _win, cx| {
-                        this.show_unplugged_gears = !this.show_unplugged_gears;
-                        cx.notify();
-                    }))
-                    .child(SharedString::from(toggle_label)),
-            );
-        }
-
-        let mut chips = div().flex().flex_wrap().items_center().gap(logical_px(5.0));
-
-        let visible_gears = present_gears.iter().copied().chain(
-            unplugged_gears
-                .iter()
-                .copied()
-                .filter(|_| self.show_unplugged_gears),
-        );
-
-        let mut count_rendered = 0usize;
-        for g in visible_gears {
-            count_rendered += 1;
-            let gid = g.gear_id.clone();
-            let next_enable = !g.held_by_us && !g.assigned_to_us;
-            let btn_label = format!("{} · {}", g.name, g.phase_label);
-            let gear_cmd_tx = self.gear.as_ref().map(|h| h.cmd_tx.clone());
-            chips = chips.child(
-                CreoButton::new(
-                    SharedString::from(format!("rrail-insp-gear-{gid}")),
-                    SharedString::from(btn_label),
-                )
-                .variant(CreoButtonVariant::Secondary)
-                .size(CreoButtonSize::S)
-                .selected(g.held_by_us)
-                .disabled(!g.present)
-                .on_click(move |_ev, _win, _cx| {
-                    if let Some(tx) = &gear_cmd_tx {
-                        let _ = tx.send(GearUiCommand::SetGearEnabled {
-                            gear_id: gid.clone(),
-                            enabled: next_enable,
+            pane.set_external_targets(targets, cx);
+            pane.set_external_target_handler(move |candidate, _window, cx| {
+                // Review 先 lane の結び付けは pane が済ませている。VP は検証済みローカル URL をブラウザで開く。
+                if candidate.kind == ExternalTargetKind::LocalUrl
+                    && let Some(url) = candidate
+                        .detail
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|u| is_openable_local_url(u))
+                {
+                    if let Some(rt) = &rt_for_open {
+                        let url_owned = url.to_string();
+                        rt.spawn_blocking(move || {
+                            if let Err(err) = webbrowser::open(&url_owned) {
+                                tracing::warn!(
+                                    url = %url_owned,
+                                    error = %err,
+                                    "failed to open external target URL in browser"
+                                );
+                            }
                         });
-                    }
-                }),
-            );
-            if let Some(err) = &g.luau_error {
-                chips = chips.child(
-                    CreoPill::new(SharedString::from(format!("Luau: {err}")))
-                        .variant(CreoPillVariant::Error)
-                        .size(CreoPillSize::S),
-                );
-            }
-        }
-
-        if count_rendered == 0 {
-            chips = chips.child(
-                div()
-                    .text_size(logical_px(10.5))
-                    .text_color(to_rgba(theme.text_tertiary))
-                    .child("接続中の物理機材はありません（USB / MIDI 接続で認識）"),
-            );
-        }
-
-        div()
-            .w_full()
-            .px(logical_px(10.0))
-            .py(logical_px(6.0))
-            .bg(to_rgba(theme.surface_bg_subtle))
-            .border_b_1()
-            .border_color(to_rgba(theme.surface_border_subtle))
-            .flex()
-            .flex_col()
-            .gap(logical_px(5.0))
-            .child(header)
-            .child(chips)
-            .into_any_element()
-    }
-
-    fn render_tree_nodes(
-        &self,
-        surface_id: &str,
-        selected_target_id: Option<&str>,
-        nodes: &[LinkTreeNode],
-        depth: usize,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let theme = cx.creo_theme();
-        let mut out = Vec::new();
-        for node in nodes {
-            let nid = node.id.clone();
-            let surf = surface_id.to_string();
-            let is_selected = selected_target_id == Some(node.id.as_str());
-            let indent_px = 12.0 + (depth as f32) * 12.0;
-            let hover_bg = to_rgba(theme.surface_bg_subtle);
-            let row_bg = if is_selected {
-                to_rgba(theme.brand_primary_subtle)
-            } else {
-                to_rgba(theme.surface_bg_base).alpha(0.0)
-            };
-            let label_fg = if is_selected {
-                readable_brand_text(&theme, theme.brand_primary_subtle)
-            } else {
-                to_rgba(theme.text_primary)
-            };
-
-            let meta_text = if node.count > 1 {
-                format!("×{} · {}", node.count, node.knob_count)
-            } else {
-                format!("{}", node.knob_count)
-            };
-
-            out.push(
-                div()
-                    .id(SharedString::from(format!("rrail-insp-tree-{surf}-{nid}")))
-                    .role(Role::Button)
-                    .cursor_pointer()
-                    .w_full()
-                    .pl(logical_px(indent_px))
-                    .pr(logical_px(12.0))
-                    .py(logical_px(5.0))
-                    .bg(row_bg)
-                    .border_b_1()
-                    .border_color(to_rgba(theme.surface_border_subtle).alpha(0.5))
-                    .hover(move |s| s.bg(hover_bg))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(logical_px(tokens::SPACING_S))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(logical_px(6.0))
-                            .min_w_0()
-                            .child(
-                                CreoIcon::new(if node.children.is_empty() {
-                                    CreoIconName::Code
-                                } else {
-                                    CreoIconName::TreeStructure
-                                })
-                                .size(CreoIconSize::Xs)
-                                .color(to_rgba(theme.text_tertiary)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                                    .font_weight(if is_selected {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(label_fg)
-                                    .truncate()
-                                    .child(SharedString::from(node.label.clone())),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .font(cx.resolve_creo_mono_font())
-                            .text_size(logical_px(10.5))
-                            .text_color(to_rgba(theme.text_tertiary))
-                            .flex_shrink_0()
-                            .child(SharedString::from(meta_text)),
-                    )
-                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        this.send_surface_cmd(
-                            &surf,
-                            SurfaceInbound::SelectNode { id: nid.clone() },
-                        );
-                        if let Some(ui) = this.tabs_ui.get_mut(&surf) {
-                            ui.tree_expanded_override = false;
-                        }
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            );
-            if !node.children.is_empty() {
-                out.extend(self.render_tree_nodes(
-                    surface_id,
-                    selected_target_id,
-                    &node.children,
-                    depth + 1,
-                    cx,
-                ));
-            }
-        }
-        out
-    }
-
-    fn render_field_strip(
-        &mut self,
-        surface: &SurfaceSnapshot,
-        field: &LinkField,
-        badge: Option<CreoKnobBadge>,
-        ground_key: Option<&str>,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = cx.creo_theme();
-        let surf_id = surface.surface.clone();
-        let fid = field.id.clone();
-        let current_val = surface.values.get(&fid);
-        let modified = field_is_modified(field, current_val);
-        let ground_key_str = SharedString::from(ground_key.unwrap_or("").to_owned());
-        let ground_accent: Option<Rgba> = field
-            .accent
-            .as_deref()
-            .and_then(parse_hex_rgb)
-            .map(|(r, g, b)| to_rgba(tokens::Rgb { r, g, b, a: 255 }));
-
-        let control_el: AnyElement = match field.field_type.as_str() {
-            "number" => {
-                let spec = slider_spec_for(field);
-                let num = field_number_value(field, current_val);
-                let init_num = field.initial.as_f64();
-                let surf_set = surf_id.clone();
-                let fid_set = fid.clone();
-                let surf_rst = surf_id.clone();
-                let fid_rst = fid.clone();
-                let weak_set = cx.weak_entity();
-                let weak_rst = cx.weak_entity();
-                CreoSlider::new(
-                    SharedString::from(format!("rrail-sl-{surf_id}-{fid}")),
-                    SharedString::from(field.label.clone()),
-                    num,
-                    spec,
-                )
-                .initial_value(init_num)
-                .compact_strip(true)
-                .knob_badge(badge)
-                .ground_key(ground_key_str)
-                .ground_accent(ground_accent)
-                .modified(modified)
-                .on_change(move |next, _win, cx| {
-                    let s = surf_set.clone();
-                    let id = fid_set.clone();
-                    let val = *next;
-                    let _ = weak_set.update(cx, |this, _cx| {
-                        this.send_surface_cmd(
-                            &s,
-                            SurfaceInbound::Set {
-                                id,
-                                value: json!(val),
-                            },
-                        );
-                    });
-                })
-                .on_reset(move |_win, cx| {
-                    let s = surf_rst.clone();
-                    let id = fid_rst.clone();
-                    let _ = weak_rst.update(cx, |this, _cx| {
-                        this.send_surface_cmd(&s, SurfaceInbound::Reset { id: Some(id) });
-                    });
-                })
-                .into_any_element()
-            }
-            "boolean" => {
-                let checked = current_val
-                    .and_then(Value::as_bool)
-                    .or_else(|| field.initial.as_bool())
-                    .unwrap_or(false);
-                let surf_sw = surf_id.clone();
-                let fid_sw = fid.clone();
-                let weak_sw = cx.weak_entity();
-                CreoSwitch::new(
-                    SharedString::from(format!("rrail-sw-{surf_id}-{fid}")),
-                    checked,
-                )
-                .label(SharedString::from(field.label.clone()))
-                .knob_badge(badge)
-                .ground_key(ground_key_str)
-                .ground_accent(ground_accent)
-                .size(CreoSwitchSize::S)
-                .on_change(move |next, _win, cx| {
-                    let s = surf_sw.clone();
-                    let id = fid_sw.clone();
-                    let val = *next;
-                    let _ = weak_sw.update(cx, |this, _cx| {
-                        this.send_surface_cmd(
-                            &s,
-                            SurfaceInbound::Set {
-                                id,
-                                value: json!(val),
-                            },
-                        );
-                    });
-                })
-                .into_any_element()
-            }
-            "select" => {
-                let opts = field
-                    .constraints
-                    .as_ref()
-                    .and_then(|c| c.options.clone())
-                    .unwrap_or_default();
-                let cur_str = current_val
-                    .and_then(Value::as_str)
-                    .or_else(|| field.initial.as_str())
-                    .unwrap_or("");
-                let sel_idx = opts.iter().position(|o| o == cur_str).unwrap_or(0);
-                let opts_for_cb = opts.clone();
-                let surf_sel = surf_id.clone();
-                let fid_sel = fid.clone();
-                let surf_rst = surf_id.clone();
-                let fid_rst = fid.clone();
-                let weak_sel = cx.weak_entity();
-                let weak_rst = cx.weak_entity();
-                CreoSelect::new(
-                    SharedString::from(format!("rrail-sel-{surf_id}-{fid}")),
-                    opts,
-                    sel_idx,
-                )
-                .label(SharedString::from(field.label.clone()))
-                .knob_badge(badge)
-                .ground_key(ground_key_str)
-                .ground_accent(ground_accent)
-                .modified(modified)
-                .on_select(move |idx, _win, cx| {
-                    if let Some(chosen) = opts_for_cb.get(*idx).cloned() {
-                        let s = surf_sel.clone();
-                        let id = fid_sel.clone();
-                        let _ = weak_sel.update(cx, |this, _cx| {
-                            this.send_surface_cmd(
-                                &s,
-                                SurfaceInbound::Set {
-                                    id,
-                                    value: json!(chosen),
-                                },
-                            );
-                        });
-                    }
-                })
-                .on_reset(move |_win, cx| {
-                    let s = surf_rst.clone();
-                    let id = fid_rst.clone();
-                    let _ = weak_rst.update(cx, |this, _cx| {
-                        this.send_surface_cmd(&s, SurfaceInbound::Reset { id: Some(id) });
-                    });
-                })
-                .into_any_element()
-            }
-            "color" => {
-                let cur_str = current_val
-                    .and_then(Value::as_str)
-                    .or_else(|| field.initial.as_str())
-                    .unwrap_or("");
-                let input = self.ensure_text_input(&surf_id, field, cur_str, window, cx);
-                let mut head = div().flex().items_center().gap(logical_px(6.0));
-                head = head.child(
-                    CreoColorSwatch::new(
-                        SharedString::from(format!("rrail-col-{surf_id}-{fid}")),
-                        SharedString::from(cur_str.to_string()),
-                    )
-                    .label(SharedString::from(field.label.clone())),
-                );
-                if !ground_key_str.is_empty() {
-                    head = head.child(
-                        div()
-                            .font(cx.resolve_creo_mono_font())
-                            .text_size(logical_px(10.0))
-                            .text_color(to_rgba(theme.text_tertiary))
-                            .child(ground_key_str),
-                    );
-                }
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(logical_px(tokens::SPACING_XS))
-                    .child(head)
-                    .child(input)
-                    .into_any_element()
-            }
-            _ => {
-                let cur_str = current_val
-                    .and_then(Value::as_str)
-                    .or_else(|| field.initial.as_str())
-                    .unwrap_or("");
-                if field.field_type == "readonly-text" {
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(logical_px(tokens::SPACING_S))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                                .text_color(to_rgba(theme.text_tertiary))
-                                .child(SharedString::from(field.label.clone())),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .font(cx.resolve_creo_mono_font())
-                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                                .text_color(to_rgba(theme.text_secondary))
-                                .truncate()
-                                .child(SharedString::from(cur_str.to_string())),
-                        )
-                        .into_any_element()
-                } else {
-                    let input = self.ensure_text_input(&surf_id, field, cur_str, window, cx);
-                    let mut head = div().flex().items_center().gap(logical_px(6.0));
-                    head = head.child(
-                        div()
-                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                            .text_color(if modified {
-                                to_rgba(theme.text_primary)
-                            } else {
-                                to_rgba(theme.text_secondary)
-                            })
-                            .child(SharedString::from(field.label.clone())),
-                    );
-                    if !ground_key_str.is_empty() {
-                        head = head.child(
-                            div()
-                                .font(cx.resolve_creo_mono_font())
-                                .text_size(logical_px(10.0))
-                                .text_color(to_rgba(theme.text_tertiary))
-                                .child(ground_key_str),
-                        );
-                    }
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(logical_px(4.0))
-                        .child(head)
-                        .child(input)
-                        .into_any_element()
-                }
-            }
-        };
-
-        let hover_bg = to_rgba(theme.surface_bg_subtle).alpha(0.6);
-        let row_bg = if modified {
-            to_rgba(theme.brand_primary_subtle).alpha(0.22)
-        } else {
-            to_rgba(theme.surface_bg_base).alpha(0.0)
-        };
-        let accent_bar = if modified {
-            to_rgba(theme.brand_primary)
-        } else {
-            to_rgba(theme.surface_bg_base).alpha(0.0)
-        };
-
-        div()
-            .w_full()
-            .relative()
-            .pl(logical_px(12.0))
-            .pr(logical_px(12.0))
-            .py(logical_px(6.0))
-            .bg(row_bg)
-            .border_b_1()
-            .border_color(to_rgba(theme.surface_border_subtle).alpha(0.45))
-            .hover(move |s| s.bg(hover_bg))
-            .child(
-                div()
-                    .absolute()
-                    .left(logical_px(0.0))
-                    .top(logical_px(4.0))
-                    .bottom(logical_px(4.0))
-                    .w(logical_px(2.0))
-                    .rounded(logical_px(2.0))
-                    .bg(accent_bar),
-            )
-            .child(control_el)
-            .into_any_element()
-    }
-    fn render_hardware_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.creo_theme();
-        let hw_enabled = self.lifecycle.hardware_enabled;
-        let hover_bg = to_rgba(theme.surface_bg_emphasis);
-        let hw_label = if !hw_enabled {
-            "LNX".to_string()
-        } else if let Some(held) = self.held_gear_short_summary() {
-            held
-        } else {
-            "LNX".to_string()
-        };
-        let (hw_bg, hw_border, hw_fg) = if hw_enabled {
-            (
-                to_rgba(theme.brand_primary_subtle),
-                to_rgba(theme.brand_primary).alpha(0.45),
-                readable_brand_text(&theme, theme.brand_primary_subtle),
-            )
-        } else {
-            (
-                to_rgba(theme.surface_bg_subtle),
-                to_rgba(theme.surface_border_subtle),
-                to_rgba(theme.text_tertiary),
-            )
-        };
-        div()
-            .id("rrail-insp-hw-toggle")
-            .role(Role::Button)
-            .aria_label(if hw_enabled {
-                "物理コントローラ (ROTO / LNX) を OFF にして lease を解放"
-            } else {
-                "物理コントローラ (ROTO / LNX) を ON にする"
-            })
-            .cursor_pointer()
-            .h(logical_px(22.0))
-            .px(logical_px(6.0))
-            .rounded(logical_px(tokens::RADIUS_XS))
-            .bg(hw_bg)
-            .border_1()
-            .border_color(hw_border)
-            .hover(move |s| s.bg(hover_bg))
-            .flex()
-            .items_center()
-            .gap(logical_px(4.0))
-            .child(
-                CreoIcon::new(CreoIconName::Faders)
-                    .size(CreoIconSize::Xs)
-                    .color(hw_fg),
-            )
-            .child(
-                div()
-                    .max_w(logical_px(80.0))
-                    .truncate()
-                    .font(cx.resolve_creo_mono_font())
-                    .text_size(logical_px(10.0))
-                    .font_weight(if hw_enabled {
-                        FontWeight::SEMIBOLD
                     } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(hw_fg)
-                    .child(SharedString::from(hw_label)),
-            )
-            .on_click(cx.listener(move |this, _ev, _win, cx| {
-                this.set_hardware_enabled(!hw_enabled, cx);
-            }))
-            .into_any_element()
+                        cx.open_url(url);
+                    }
+                }
+            });
+            pane.set_hardware_toggle_handler(move |enabled, _window, cx| {
+                let _ = weak_self.update(cx, |view, cx| view.set_hardware_enabled(enabled, cx));
+            });
+            pane
+        });
+        // 未送信の変更件数（R-Peek の見出し）を VpShell に伝えるため、pane の変化をこの view の変化にする。
+        self._pane_observation = Some(cx.observe(&pane, |_, _, cx| cx.notify()));
+        self.pane = Some(pane);
     }
 }
 
 impl Drop for RrailInspectorView {
     fn drop(&mut self) {
-        self.shutdown_hardware_blocking();
+        shutdown_gear_slot_blocking(&self.gear_shutdown_slot);
     }
 }
 
 impl Render for RrailInspectorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.creo_theme();
-        let roto_held = self.roto_is_held();
-        let any_gear_held = self.any_gear_held();
-        let hw_enabled = self.lifecycle.hardware_enabled;
-        let active_id = self.active_surface_id();
-        let active_surface = self.current_surface();
-
-        // 1. Surface switcher bar (`vp-app#0` + external `/link` apps)
-        let tab_descriptors =
-            build_surface_tab_descriptors(&self.hub_snap.surfaces, active_id.as_deref());
-
-        let mut surface_bar = div()
-            .w_full()
-            .px(logical_px(10.0))
-            .py(logical_px(6.0))
-            .bg(to_rgba(theme.surface_bg_subtle))
-            .border_b_1()
-            .border_color(to_rgba(theme.surface_border_subtle))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(logical_px(4.0));
-
-        if tab_descriptors.is_empty() {
-            let conn_state = match &self.hub_snap.mode {
-                HubConnectionMode::VpControllerPeer { .. }
-                | HubConnectionMode::StandaloneServer { .. } => PresenceState::Online,
-                HubConnectionMode::Connecting => PresenceState::Reconnecting,
-                HubConnectionMode::Disconnected { .. } => PresenceState::Offline,
-            };
-            let conn_label = match &self.hub_snap.mode {
-                HubConnectionMode::VpControllerPeer { port } => format!("VP Hub :{port}"),
-                HubConnectionMode::StandaloneServer { port } => format!("単体 Hub :{port}"),
-                HubConnectionMode::Connecting => "Hub 接続中…".into(),
-                HubConnectionMode::Disconnected { reason } => reason.clone(),
-            };
-            surface_bar = surface_bar
-                .child(PresenceDot::new("rrail-insp-hub-dot", conn_state).diameter(6.0))
-                .child(
-                    div()
-                        .text_size(logical_px(11.0))
-                        .text_color(to_rgba(theme.text_tertiary))
-                        .child(SharedString::from(conn_label)),
-                );
-        } else {
-            for desc in &tab_descriptors {
-                surface_bar = surface_bar.child(self.render_surface_pill(desc, cx));
-            }
-        }
-
-        if let HubConnectionMode::Disconnected { reason } = &self.hub_snap.mode
-            && !tab_descriptors.is_empty()
-        {
-            surface_bar = surface_bar.child(
-                CreoPill::new(SharedString::from(reason.clone()))
-                    .variant(CreoPillVariant::Warning)
-                    .size(CreoPillSize::S),
-            );
-        } else if let Some(luau_err) = self.any_luau_error() {
-            surface_bar = surface_bar.child(
-                CreoPill::new(SharedString::from(format!("Luau: {luau_err}")))
-                    .variant(CreoPillVariant::Error)
-                    .size(CreoPillSize::S),
-            );
-        }
-
-        // Empty waiting state when 0 surfaces are connected (still keep LNX toggle + hardware strip
-        // accessible so the user can always turn hardware OFF and release active leases).
-        let Some(surf) = active_surface else {
-            let empty_header = div()
-                .w_full()
-                .px(logical_px(10.0))
-                .py(logical_px(6.0))
-                .bg(to_rgba(theme.surface_bg_subtle))
-                .border_b_1()
-                .border_color(to_rgba(theme.surface_border_subtle))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(logical_px(6.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(logical_px(4.0))
-                        .child(surface_bar.border_b_0().p_0()),
-                )
-                .child(div().flex_shrink_0().child(self.render_hardware_toggle(cx)));
-
-            let mut empty_root = div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .bg(to_rgba(theme.surface_bg_base))
-                .flex()
-                .flex_col()
-                .child(empty_header);
-            if hw_enabled {
-                empty_root = empty_root.child(self.render_hardware_strip(cx));
-            }
-            return empty_root
-                .child(
-                    div()
-                        .flex_1()
-                        .px(logical_px(tokens::SPACING_M))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(logical_px(tokens::SPACING_S))
-                        .child(
-                            CreoIcon::new(CreoIconName::PlugsConnected)
-                                .size(CreoIconSize::L)
-                                .color(to_rgba(theme.text_tertiary)),
-                        )
-                        .child(
-                            div()
-                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(to_rgba(theme.text_secondary))
-                                .child("接続中の対象アプリを待機しています"),
-                        )
-                        .child(
-                            div()
-                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                                .text_color(to_rgba(theme.text_tertiary))
-                                .child(
-                                    "VP 本体または /link 対応アプリが接続すると上に表示されます",
-                                ),
-                        ),
-                )
-                .into_any_element();
-        };
-
-        let surf_id = surf.surface.clone();
-        self.ensure_surface_ui(&surf_id, cx);
-        let (scroll_handle, search_input, review_note_input, tree_expanded_override) = {
-            let ui = self.tabs_ui.get(&surf_id).expect("surface ui");
-            (
-                ui.scroll.clone(),
-                ui.search_input.clone(),
-                ui.review_note_input.clone(),
-                ui.tree_expanded_override,
-            )
-        };
-
-        let change_count = collect_review_changes(&surf).len();
-        if change_count == 0 {
-            self.tabs_core.state_mut(&surf_id).modified_only = false;
-        }
-
-        let (
-            current_scope,
-            modified_only,
-            search_open,
-            bank_count,
-            bank_idx,
-            badge_by_id,
-            ground_key_by_id,
-            visible_fields,
-            collapsed_groups,
-            local_banner,
-        ) = {
-            let tab_state = self.tabs_core.state_mut(&surf_id);
-            let kf = tab_state.bank.knob_fields(&surf, roto_held);
-            let slice = tab_state.bank.active_bank_slice(&kf);
-            tab_state.bank.sync_bank_slots(&slice, &surf);
-            let b_count = tab_state.bank.bank_count(kf.len());
-            let b_idx = tab_state.bank.clamped_bank_index(kf.len());
-
-            let roto_kf = tab_state.bank.knob_fields(&surf, true);
-            let ground_keys = build_ground_key_map(&roto_kf, &surf.fields);
-
-            let mut badges: HashMap<String, CreoKnobBadge> = HashMap::new();
-            if any_gear_held {
-                for (slot_i, f) in slice.iter().enumerate() {
-                    let armed = roto_held || tab_state.bank.pickup[slot_i].armed;
-                    if let Some(b) = CreoKnobBadge::new((slot_i + 1) as u8, armed) {
-                        badges.insert(f.id.clone(), b);
-                    }
-                }
-            }
-
-            let filtered: Vec<LinkField> = tab_state
-                .filtered_fields(&surf)
-                .into_iter()
-                .cloned()
-                .collect();
-
-            (
-                tab_state.bank.tab,
-                tab_state.modified_only,
-                tab_state.search_open,
-                b_count,
-                b_idx,
-                badges,
-                ground_keys,
-                filtered,
-                tab_state.collapsed_groups.clone(),
-                tab_state.local_banner.clone(),
-            )
-        };
-
-        // 2. 1-row Context Bar (`全体 | 部品`, Pick, Editor Mode ON/OFF, Search, All Reset, manual ROTO/LNX toggle)
-        let scope_labels = [SharedString::from("全体"), SharedString::from("部品")];
-        let surf_for_scope = surf_id.clone();
-        let scope_seg =
-            CreoSegmented::new("rrail-insp-scope-seg", scope_labels, current_scope.index())
-                .size(CreoSegmentedSize::S)
-                .on_select(cx.listener(move |this, idx: &usize, _win, cx| {
-                    let next_tab = InspectorTab::from_index(*idx);
-                    let prev_idx = this.tabs_core.state_mut(&surf_for_scope).bank.tab.index();
-                    if prev_idx != next_tab.index() {
-                        this.tabs_core
-                            .state_mut(&surf_for_scope)
-                            .bank
-                            .set_tab(next_tab);
-                        this.push_hardware_projection();
-                        cx.notify();
-                    }
-                }));
-
-        let is_on = surf.mode == LinkEditorMode::On;
-        let is_picking = surf.picking;
-        let surf_for_pick = surf_id.clone();
-        let surf_for_mode = surf_id.clone();
-        let hover_bg = to_rgba(theme.surface_bg_emphasis);
-        let transparent = to_rgba(theme.surface_bg_base).alpha(0.0);
-
-        let icon_toggle = |id: &'static str,
-                           icon: CreoIconName,
-                           aria: &'static str,
-                           active: bool,
-                           disabled: bool| {
-            let (bg, fg) = if active {
-                (
-                    to_rgba(theme.brand_primary_subtle),
-                    readable_brand_text(&theme, theme.brand_primary_subtle),
-                )
-            } else if disabled {
-                (transparent, to_rgba(theme.text_tertiary).alpha(0.4))
-            } else {
-                (transparent, to_rgba(theme.text_secondary))
-            };
-            div()
-                .id(id)
-                .role(Role::Button)
-                .aria_label(aria)
-                .w(logical_px(24.0))
-                .h(logical_px(24.0))
-                .rounded(logical_px(tokens::RADIUS_XS))
-                .bg(bg)
-                .when(!disabled, |d| {
-                    d.cursor_pointer().hover(move |s| s.bg(hover_bg))
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(CreoIcon::new(icon).size(CreoIconSize::Xs).color(fg))
-        };
-
-        let left_ctx = div()
-            .flex()
-            .items_center()
-            .gap(logical_px(5.0))
-            .child(scope_seg)
-            .child(
-                icon_toggle(
-                    "rrail-insp-pick",
-                    CreoIconName::Crosshair,
-                    "画面から部品を選択 (Pick)",
-                    is_picking,
-                    false,
-                )
-                .on_click(cx.listener(move |this, _ev, _win, cx| {
-                    this.send_surface_cmd(
-                        &surf_for_pick,
-                        SurfaceInbound::Pick {
-                            active: !is_picking,
-                        },
-                    );
-                    if !is_picking {
-                        this.tabs_core
-                            .state_mut(&surf_for_pick)
-                            .bank
-                            .set_tab(InspectorTab::Component);
-                        this.push_hardware_projection();
-                    }
-                    cx.notify();
-                })),
-            )
-            .child(
-                CreoSwitch::new("rrail-insp-mode-switch", is_on)
-                    .size(CreoSwitchSize::S)
-                    .on_change(cx.listener(move |this, next: &bool, _win, cx| {
-                        let next_mode = if *next {
-                            LinkEditorMode::On
-                        } else {
-                            LinkEditorMode::Off
-                        };
-                        if surf_for_mode == VP_EDITOR_SURFACE_ID {
-                            this.lifecycle.note_vp_editor_mode_explicit(if *next {
-                                VpEditorMode::On
-                            } else {
-                                VpEditorMode::Off
-                            });
-                        }
-                        this.send_surface_cmd(
-                            &surf_for_mode,
-                            SurfaceInbound::Mode { mode: next_mode },
-                        );
-                        cx.notify();
-                    })),
-            );
-
-        // Manual ROTO / LNX toggle pill (initial OFF)
-        let hw_toggle = self.render_hardware_toggle(cx);
-
-        let surf_for_search_btn = surf_id.clone();
-        let search_input_for_clear = search_input.clone();
-        let mut right_ctx = div()
-            .flex()
-            .items_center()
-            .gap(logical_px(3.0))
-            .child(hw_toggle)
-            .child(
-                icon_toggle(
-                    "rrail-insp-search-toggle",
-                    CreoIconName::Search,
-                    "絞り込み検索",
-                    search_open,
-                    false,
-                )
-                .on_click(cx.listener(move |this, _ev, win, cx| {
-                    let next_open = {
-                        let st = this.tabs_core.state_mut(&surf_for_search_btn);
-                        st.search_open = !st.search_open;
-                        if !st.search_open {
-                            st.search_query.clear();
-                        }
-                        st.search_open
-                    };
-                    if !next_open {
-                        search_input_for_clear.update(cx, |inp, cx| {
-                            inp.set_text("", win, cx);
-                        });
-                    }
-                    cx.notify();
-                })),
-            );
-
-        if change_count > 0 {
-            let surf_for_reset = surf_id.clone();
-            right_ctx = right_ctx.child(
-                icon_toggle(
-                    "rrail-insp-reset-all",
-                    CreoIconName::Refresh,
-                    "すべての変更を初期値に戻す",
-                    false,
-                    false,
-                )
-                .on_click(cx.listener(move |this, _ev, _win, cx| {
-                    this.reset_surface_all(&surf_for_reset);
-                    cx.notify();
-                })),
-            );
-        }
-
-        let context_bar = div()
-            .w_full()
-            .px(logical_px(10.0))
-            .py(logical_px(5.0))
-            .bg(to_rgba(theme.surface_bg_base))
-            .border_b_1()
-            .border_color(to_rgba(theme.surface_border_subtle))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(logical_px(4.0))
-            .child(left_ctx)
-            .child(right_ctx);
-
-        let mut top_stack = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .child(surface_bar)
-            .child(context_bar);
-
-        // Hardware strip (only when manually turned ON)
-        if hw_enabled {
-            top_stack = top_stack.child(self.render_hardware_strip(cx));
-        }
-
-        // Bank switcher bar (only when >1 bank or hardware gear is held)
-        if bank_count > 1 || any_gear_held {
-            let surf_prev = surf_id.clone();
-            let surf_next = surf_id.clone();
-            let bank_prev_disabled = bank_idx == 0;
-            let bank_next_disabled = bank_idx + 1 >= bank_count;
-            let bank_bar = div()
-                .w_full()
-                .px(logical_px(10.0))
-                .py(logical_px(4.0))
-                .bg(to_rgba(theme.surface_bg_subtle).alpha(0.6))
-                .border_b_1()
-                .border_color(to_rgba(theme.surface_border_subtle))
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .font(cx.resolve_creo_mono_font())
-                        .text_size(logical_px(10.5))
-                        .text_color(to_rgba(theme.text_tertiary))
-                        .child(SharedString::from(format!(
-                            "Bank {}/{}",
-                            if bank_count == 0 { 0 } else { bank_idx + 1 },
-                            bank_count
-                        ))),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(logical_px(2.0))
-                        .child(
-                            icon_toggle(
-                                "rrail-insp-bank-prev",
-                                CreoIconName::ChevronLeft,
-                                "前のバンク",
-                                false,
-                                bank_prev_disabled,
-                            )
-                            .when(!bank_prev_disabled, |d| {
-                                d.on_click(cx.listener(move |this, _ev, _win, cx| {
-                                    if let Some(s) = this.current_surface() {
-                                        let rh = this.roto_is_held();
-                                        let st = this.tabs_core.state_mut(&surf_prev);
-                                        let len = st.bank.knob_fields(&s, rh).len();
-                                        st.bank.step_bank(-1, len);
-                                        this.push_hardware_projection();
-                                        cx.notify();
-                                    }
-                                }))
-                            }),
-                        )
-                        .child(
-                            icon_toggle(
-                                "rrail-insp-bank-next",
-                                CreoIconName::ChevronRight,
-                                "次のバンク",
-                                false,
-                                bank_next_disabled,
-                            )
-                            .when(!bank_next_disabled, |d| {
-                                d.on_click(cx.listener(move |this, _ev, _win, cx| {
-                                    if let Some(s) = this.current_surface() {
-                                        let rh = this.roto_is_held();
-                                        let st = this.tabs_core.state_mut(&surf_next);
-                                        let len = st.bank.knob_fields(&s, rh).len();
-                                        st.bank.step_bank(1, len);
-                                        this.push_hardware_projection();
-                                        cx.notify();
-                                    }
-                                }))
-                            }),
-                        ),
-                );
-            top_stack = top_stack.child(bank_bar);
-        }
-
-        if search_open {
-            top_stack = top_stack.child(
+        self.ensure_pane(window, cx);
+        match &self.pane {
+            Some(pane) => div().size_full().child(pane.clone()),
+            None => {
+                let theme = cx.creo_theme_for_window(window);
                 div()
-                    .w_full()
-                    .px(logical_px(10.0))
-                    .py(logical_px(5.0))
-                    .bg(to_rgba(theme.surface_bg_subtle))
-                    .border_b_1()
-                    .border_color(to_rgba(theme.surface_border_subtle))
-                    .child(search_input),
-            );
-        }
-
-        // 3. Component tree & Figure/Ground parameter list
-        let mut list_items: Vec<AnyElement> = Vec::new();
-        if current_scope == InspectorTab::Component {
-            if let Some(sel) = &surf.selection {
-                let surf_re_pick = surf_id.clone();
-                let surf_tree_toggle = surf_id.clone();
-                let has_tree = !surf.tree.is_empty();
-                let fg_sel = readable_brand_text(&theme, theme.brand_primary_subtle);
-                let mut actions = div().flex().items_center().gap(logical_px(4.0));
-                if has_tree {
-                    actions = actions.child(
-                        CreoButton::new(
-                            "rrail-insp-toggle-tree",
-                            if tree_expanded_override {
-                                "ツリー隠す"
-                            } else {
-                                "ツリー"
-                            },
-                        )
-                        .variant(CreoButtonVariant::Ghost)
-                        .size(CreoButtonSize::S)
-                        .on_click(cx.listener(
-                            move |this, _ev, _win, cx| {
-                                if let Some(ui) = this.tabs_ui.get_mut(&surf_tree_toggle) {
-                                    ui.tree_expanded_override = !ui.tree_expanded_override;
-                                }
-                                cx.notify();
-                            },
-                        )),
-                    );
-                }
-                actions = actions.child(
-                    CreoButton::new("rrail-insp-pick-another", "選び直す")
-                        .variant(CreoButtonVariant::Ghost)
-                        .size(CreoButtonSize::S)
-                        .on_click(cx.listener(move |this, _ev, _win, _cx| {
-                            this.send_surface_cmd(
-                                &surf_re_pick,
-                                SurfaceInbound::Pick { active: true },
-                            );
-                        })),
-                );
-
-                list_items.push(
-                    div()
-                        .w_full()
-                        .px(logical_px(12.0))
-                        .py(logical_px(6.0))
-                        .bg(to_rgba(theme.brand_primary_subtle).alpha(0.45))
-                        .border_b_1()
-                        .border_color(to_rgba(theme.brand_primary).alpha(0.35))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(logical_px(tokens::SPACING_S))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(logical_px(6.0))
-                                .min_w_0()
-                                .child(
-                                    CreoIcon::new(CreoIconName::Crosshair)
-                                        .size(CreoIconSize::S)
-                                        .color(fg_sel),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(fg_sel)
-                                        .truncate()
-                                        .child(SharedString::from(sel.target_id.clone())),
-                                ),
-                        )
-                        .child(actions)
-                        .into_any_element(),
-                );
-                if tree_expanded_override && has_tree {
-                    list_items.extend(self.render_tree_nodes(
-                        &surf_id,
-                        Some(sel.target_id.as_str()),
-                        &surf.tree,
-                        0,
-                        cx,
-                    ));
-                }
-            } else if !surf.tree.is_empty() {
-                list_items.push(
-                    div()
-                        .w_full()
-                        .px(logical_px(12.0))
-                        .py(logical_px(5.0))
-                        .bg(to_rgba(theme.surface_bg_subtle).alpha(0.5))
-                        .border_b_1()
-                        .border_color(to_rgba(theme.surface_border_subtle))
-                        .text_size(logical_px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(to_rgba(theme.text_tertiary))
-                        .child("コンポーネント階層（クリックで選択）")
-                        .into_any_element(),
-                );
-                list_items.extend(self.render_tree_nodes(&surf_id, None, &surf.tree, 0, cx));
-            }
-        }
-
-        let distinct_groups: usize = {
-            let mut seen = std::collections::HashSet::new();
-            for f in &visible_fields {
-                if let Some(g) = f.group.as_deref().filter(|s| !s.is_empty()) {
-                    seen.insert(g);
-                }
-            }
-            seen.len()
-        };
-
-        let mut last_group: Option<String> = None;
-        for (field_idx, field) in visible_fields.iter().enumerate() {
-            let grp = field.group.clone().filter(|g| !g.is_empty());
-            if distinct_groups > 1
-                && let Some(ref g_name) = grp
-                && last_group.as_deref() != Some(g_name.as_str())
-            {
-                last_group = Some(g_name.clone());
-                let is_collapsed = collapsed_groups.contains(g_name);
-                let g_for_cb = g_name.clone();
-                let surf_for_grp = surf_id.clone();
-                let grp_hover = to_rgba(theme.surface_bg_subtle);
-                list_items.push(
-                    div()
-                        .id(SharedString::from(format!(
-                            "rrail-grp-{surf_id}-{field_idx}-{g_name}"
-                        )))
-                        .role(Role::Button)
-                        .cursor_pointer()
-                        .w_full()
-                        .px(logical_px(12.0))
-                        .py(logical_px(5.0))
-                        .bg(to_rgba(theme.surface_bg_subtle).alpha(0.45))
-                        .border_b_1()
-                        .border_color(to_rgba(theme.surface_border_subtle).alpha(0.5))
-                        .hover(move |s| s.bg(grp_hover))
-                        .flex()
-                        .items_center()
-                        .gap(logical_px(5.0))
-                        .child(
-                            CreoIcon::new(if is_collapsed {
-                                CreoIconName::ChevronRight
-                            } else {
-                                CreoIconName::ChevronDown
-                            })
-                            .size(CreoIconSize::Xs)
-                            .color(to_rgba(theme.text_tertiary)),
-                        )
-                        .child(
-                            div()
-                                .text_size(logical_px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(to_rgba(theme.text_tertiary))
-                                .child(SharedString::from(g_name.clone())),
-                        )
-                        .on_click(cx.listener(move |this, _ev, _win, cx| {
-                            this.tabs_core
-                                .state_mut(&surf_for_grp)
-                                .toggle_group_collapsed(&g_for_cb);
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                );
-            }
-
-            if distinct_groups > 1
-                && let Some(ref g_name) = grp
-                && collapsed_groups.contains(g_name)
-            {
-                continue;
-            }
-
-            let badge = badge_by_id.get(&field.id).copied();
-            let gkey = ground_key_by_id.get(&field.id).map(String::as_str);
-            let strip = self.render_field_strip(&surf, field, badge, gkey, window, cx);
-            list_items.push(strip);
-        }
-
-        let scroll_list = CreoScrollList::new("rrail-inspector-fields-scroll")
-            .track_scroll(&scroll_handle)
-            .gap(CreoListGap::None)
-            .empty_text(if modified_only {
-                "変更済みの項目はありません"
-            } else {
-                "表示する調整項目がありません（部品を選ぶか Editor Mode を ON にしてください）"
-            })
-            .children(list_items);
-
-        // 4. Bottom Send Dock (only when change_count >= 1 or status banner exists)
-        let mut root = div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .bg(to_rgba(theme.surface_bg_base))
-            .flex()
-            .flex_col()
-            .child(top_stack)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .child(scroll_list),
-            );
-
-        if change_count > 0 || local_banner.is_some() {
-            let is_vp_hub = matches!(
-                self.hub_snap.mode,
-                HubConnectionMode::VpControllerPeer { .. }
-            );
-            let brand_fg = readable_brand_text(&theme, theme.surface_bg_subtle);
-            let surf_for_filter = surf_id.clone();
-            let surf_for_send = surf_id.clone();
-            let surf_for_copy = surf_id.clone();
-            let surf_for_dismiss = surf_id.clone();
-
-            let mut dock = div()
-                .w_full()
-                .flex_shrink_0()
-                .px(logical_px(10.0))
-                .py(logical_px(if change_count > 0 { 8.0 } else { 6.0 }))
-                .bg(to_rgba(theme.surface_bg_subtle))
-                .border_t_1()
-                .border_color(to_rgba(theme.brand_primary).alpha(0.38))
-                .flex()
-                .flex_col()
-                .gap(logical_px(6.0));
-
-            if change_count > 0 {
-                let filter_bg = if modified_only {
-                    to_rgba(theme.brand_primary_subtle)
-                } else {
-                    to_rgba(theme.surface_surface)
-                };
-                let filter_border = if modified_only {
-                    to_rgba(theme.brand_primary)
-                } else {
-                    to_rgba(theme.surface_border)
-                };
-                let filter_fg = if modified_only {
-                    readable_brand_text(&theme, theme.brand_primary_subtle)
-                } else {
-                    to_rgba(theme.text_secondary)
-                };
-
-                let meta_left = div()
+                    .size_full()
                     .flex()
                     .items_center()
-                    .gap(logical_px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(logical_px(4.0))
-                            .child(
-                                div()
-                                    .w(logical_px(6.0))
-                                    .h(logical_px(6.0))
-                                    .rounded(logical_px(tokens::RADIUS_FULL))
-                                    .bg(to_rgba(theme.brand_primary)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(logical_px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(brand_fg)
-                                    .child(SharedString::from(format!("{change_count} 件の変更"))),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("rrail-dock-filter-modified")
-                            .role(Role::Button)
-                            .cursor_pointer()
-                            .px(logical_px(6.0))
-                            .py(logical_px(2.0))
-                            .rounded(logical_px(tokens::RADIUS_FULL))
-                            .bg(filter_bg)
-                            .border_1()
-                            .border_color(filter_border)
-                            .text_size(logical_px(10.5))
-                            .text_color(filter_fg)
-                            .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                let st = this.tabs_core.state_mut(&surf_for_filter);
-                                st.modified_only = !st.modified_only;
-                                cx.notify();
-                            }))
-                            .child(if modified_only {
-                                "変更のみ表示中"
-                            } else {
-                                "変更のみ絞込"
-                            }),
-                    );
-
-                let mut top_meta_row = div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(logical_px(6.0))
-                    .child(meta_left);
-
-                if is_vp_hub && !self.hub_snap.lanes.is_empty() {
-                    let resolved_lane = self.resolve_target_lane(&surf_id);
-                    if self.hub_snap.lanes.len() == 1 {
-                        if let Some(single) = resolved_lane {
-                            top_meta_row = top_meta_row.child(
-                                div()
-                                    .min_w_0()
-                                    .font(cx.resolve_creo_mono_font())
-                                    .text_size(logical_px(10.5))
-                                    .text_color(to_rgba(theme.text_tertiary))
-                                    .truncate()
-                                    .child(SharedString::from(format!("→ {single}"))),
-                            );
-                        }
-                        dock = dock.child(top_meta_row);
-                    } else {
-                        let lane_opts: Vec<SharedString> = self
-                            .hub_snap
-                            .lanes
-                            .iter()
-                            .cloned()
-                            .map(SharedString::from)
-                            .collect();
-                        let lane_idx = resolved_lane
-                            .as_deref()
-                            .and_then(|cur| self.hub_snap.lanes.iter().position(|l| l == cur))
-                            .unwrap_or(0);
-                        let lanes_for_cb = self.hub_snap.lanes.clone();
-                        let surf_for_lane = surf_id.clone();
-                        dock = dock.child(top_meta_row).child(
-                            CreoSelect::new("rrail-dock-lane-select", lane_opts, lane_idx)
-                                .on_select(cx.listener(move |this, idx: &usize, _win, cx| {
-                                    if let Some(chosen) = lanes_for_cb.get(*idx) {
-                                        // Selecting the current active lane returns to auto-follow mode.
-                                        let is_active =
-                                            this.lifecycle.shell_active_lane_wire.as_deref()
-                                                == Some(chosen.as_str());
-                                        this.tabs_core.state_mut(&surf_for_lane).selected_lane =
-                                            if is_active {
-                                                None
-                                            } else {
-                                                Some(chosen.clone())
-                                            };
-                                        cx.notify();
-                                    }
-                                })),
-                        );
-                    }
-                } else {
-                    dock = dock.child(top_meta_row);
-                }
-
-                let note_for_copy = review_note_input.clone();
-                dock = dock.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(logical_px(5.0))
-                        .child(div().flex_1().min_w_0().child(review_note_input))
-                        .child(
-                            CreoButton::new(
-                                "rrail-dock-send-wire",
-                                if is_vp_hub {
-                                    "wire 送信"
-                                } else {
-                                    "MD コピー"
-                                },
-                            )
-                            .variant(CreoButtonVariant::Primary)
-                            .size(CreoButtonSize::S)
-                            .on_click(cx.listener(
-                                move |this, _ev, win, cx| {
-                                    this.submit_review_for(&surf_for_send, win, cx);
-                                },
-                            )),
-                        )
-                        .child(
-                            icon_toggle(
-                                "rrail-dock-copy-md",
-                                CreoIconName::Copy,
-                                "Review Markdown をクリップボードへコピー",
-                                false,
-                                false,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _ev, _win, cx| {
-                                    if let Some(s) = this
-                                        .hub_snap
-                                        .surfaces
-                                        .iter()
-                                        .find(|s| s.surface == surf_for_copy)
-                                        .cloned()
-                                    {
-                                        let note = note_for_copy.read(cx).text().to_string();
-                                        let changes = collect_review_changes(&s);
-                                        let md = format_review_markdown(
-                                            &s.app,
-                                            &s.surface,
-                                            &note,
-                                            s.selection.as_ref(),
-                                            &changes,
-                                        );
-                                        cx.write_to_clipboard(ClipboardItem::new_string(md));
-                                        this.set_banner_with_expiry(
-                                            &surf_for_copy,
-                                            "✓ Review Markdown をコピーしました",
-                                            cx,
-                                        );
-                                        cx.notify();
-                                    }
-                                },
-                            )),
-                        ),
-                );
+                    .justify_center()
+                    .text_size(logical_px(12.0))
+                    .text_color(to_rgba(theme.text_tertiary))
+                    .child("Inspector を起動しています…")
             }
-
-            if let Some(msg) = local_banner {
-                dock = dock.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(logical_px(6.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(logical_px(10.5))
-                                .text_color(to_rgba(theme.text_secondary))
-                                .child(SharedString::from(msg)),
-                        )
-                        .child(
-                            icon_toggle(
-                                "rrail-dock-dismiss-banner",
-                                CreoIconName::Close,
-                                "ステータスメッセージを閉じる",
-                                false,
-                                false,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _ev, _win, cx| {
-                                    this.tabs_core.state_mut(&surf_for_dismiss).clear_banner();
-                                    cx.notify();
-                                },
-                            )),
-                        ),
-                );
-            }
-
-            root = root.child(dock);
         }
-
-        root.into_any_element()
     }
 }
-
-trait DivWhenExt: Sized {
-    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
-        if cond { f(self) } else { self }
-    }
-}
-
-impl<T> DivWhenExt for T {}
 
 #[cfg(test)]
 mod tests {
@@ -2756,63 +821,6 @@ mod tests {
     }
 
     #[test]
-    fn target_lane_auto_follows_vp_shell_active_lane_and_honors_manual_override() {
-        let mut state = InspectorLifecycleState::new();
-        let lanes = vec![
-            "agent@vantage-point".to_string(),
-            "agent@vantage-point/rrail-inspector".to_string(),
-            "agent@creo-ui".to_string(),
-        ];
-
-        // Tracks active lane from VpShell automatically.
-        assert!(state.set_shell_active_lane(Some("vantage-point/lane/rrail-inspector")));
-        assert_eq!(
-            state
-                .resolve_target_lane(None, &lanes, Some("agent@vantage-point"))
-                .as_deref(),
-            Some("agent@vantage-point/rrail-inspector")
-        );
-
-        // Switching active lane in VpShell updates default target immediately.
-        assert!(state.set_shell_active_lane(Some("vantage-point/lane/lead")));
-        assert_eq!(
-            state
-                .resolve_target_lane(None, &lanes, Some("agent@creo-ui"))
-                .as_deref(),
-            Some("agent@vantage-point")
-        );
-
-        // Explicit manual selection overrides active lane when still present.
-        assert_eq!(
-            state
-                .resolve_target_lane(Some("agent@creo-ui"), &lanes, Some("agent@vantage-point"))
-                .as_deref(),
-            Some("agent@creo-ui")
-        );
-
-        // Stale manual selection falls back to VpShell active lane.
-        assert_eq!(
-            state
-                .resolve_target_lane(Some("agent@deleted-repo"), &lanes, Some("agent@creo-ui"))
-                .as_deref(),
-            Some("agent@vantage-point")
-        );
-
-        // When active lane isn't in hub_lanes, falls back to hub_active_lane -> first lane.
-        assert!(state.set_shell_active_lane(Some("other/lane/sub")));
-        assert_eq!(
-            state
-                .resolve_target_lane(None, &lanes, Some("agent@creo-ui"))
-                .as_deref(),
-            Some("agent@creo-ui")
-        );
-        assert_eq!(
-            state.resolve_target_lane(None, &lanes, None).as_deref(),
-            Some("agent@vantage-point")
-        );
-    }
-
-    #[test]
     fn slim_bar_indicator_lights_up_on_editor_mode_on_or_unsent_changes() {
         assert_eq!(
             slim_bar_inspector_indicator(VpEditorMode::Off, 0),
@@ -2832,42 +840,334 @@ mod tests {
         );
     }
 
+    fn url(address: &str, id: &str, label: &str, url: &str, responding: bool) -> LaneLocalUrl {
+        LaneLocalUrl {
+            address: address.into(),
+            entry_id: id.into(),
+            label: label.into(),
+            url: url.into(),
+            responding,
+        }
+    }
+
     #[test]
-    fn preferred_initial_tab_selects_component_when_surface_has_no_global_fields() {
-        let mk_field = |id: &str, semantic: &str| LinkField {
-            id: id.into(),
-            label: id.into(),
-            field_type: "number".into(),
-            semantic: semantic.into(),
-            scope: None,
-            group: None,
-            order: None,
-            role: None,
-            persistence: None,
-            constraints: None,
-            initial: json!(1.0),
-            css_var: None,
-            short: None,
-            accent: None,
+    fn external_targets_keep_only_responding_http_urls_with_resolved_wire_lane() {
+        let urls = vec![
+            url(
+                "vantage-point/lane/docs",
+                "a",
+                "Vite",
+                "http://127.0.0.1:5173",
+                true,
+            ),
+            // 応答していない URL は「稼働中」ではないので出さない
+            url(
+                "vantage-point/lane/docs",
+                "b",
+                "Storybook",
+                "http://127.0.0.1:6006",
+                false,
+            ),
+            // http(s) 以外は開かない
+            url(
+                "vantage-point/lane/docs",
+                "c",
+                "File",
+                "file:///etc/hosts",
+                true,
+            ),
+            // wire address に解決できない spawning 中の placeholder は落とす
+            url(
+                "vantage-point/lane/<unnamed>",
+                "d",
+                "Dev",
+                "http://127.0.0.1:3000",
+                true,
+            ),
+            url("creo-ui/lane/lead", "e", "", "https://localhost:4443", true),
+        ];
+        let targets = build_external_targets(&urls);
+        assert_eq!(targets.len(), 2, "{targets:?}");
+
+        // (address, label, entry_id) 昇順: creo-ui が先
+        assert_eq!(targets[0].id, "lane:creo-ui/lane/lead:e");
+        assert_eq!(targets[0].label, "lead");
+        assert_eq!(targets[0].detail.as_deref(), Some("https://localhost:4443"));
+        assert_eq!(
+            targets[0].lane_wire_address.as_deref(),
+            Some("agent@creo-ui")
+        );
+        assert_eq!(targets[0].kind, ExternalTargetKind::LocalUrl);
+
+        assert_eq!(targets[1].id, "lane:vantage-point/lane/docs:a");
+        assert_eq!(targets[1].label, "docs · Vite");
+        assert_eq!(
+            targets[1].lane_wire_address.as_deref(),
+            Some("agent@vantage-point/docs")
+        );
+        assert!(targets[1].surface_hint.is_none());
+    }
+
+    #[test]
+    fn external_targets_are_order_stable_regardless_of_input_order() {
+        let a = url("r/lane/b", "1", "B", "http://127.0.0.1:2", true);
+        let b = url("r/lane/a", "1", "A", "http://127.0.0.1:1", true);
+        assert_eq!(
+            build_external_targets(&[a.clone(), b.clone()]),
+            build_external_targets(&[b, a])
+        );
+        assert!(build_external_targets(&[]).is_empty());
+    }
+
+    #[test]
+    fn only_http_and_https_urls_are_openable() {
+        assert!(is_openable_local_url("http://127.0.0.1:5173"));
+        assert!(is_openable_local_url("  HTTPS://localhost  "));
+        assert!(is_openable_local_url("http://[::1]:3000/app"));
+        assert!(!is_openable_local_url("http://evil.example.com:5173"));
+        assert!(!is_openable_local_url("http://user:pass@127.0.0.1:5173"));
+        assert!(!is_openable_local_url("http://127.0.0.1:0"));
+        assert!(!is_openable_local_url("file:///tmp/x"));
+        assert!(!is_openable_local_url("javascript:alert(1)"));
+        assert!(!is_openable_local_url(""));
+    }
+
+    #[test]
+    fn pane_config_focuses_vp_surface_and_uses_shell_lane_for_review() {
+        let cfg = vp_inspector_pane_config(Some("agent@vantage-point/docs".into()));
+        assert_eq!(
+            cfg.initial_focus_surface.as_deref(),
+            Some(VP_EDITOR_SURFACE_ID)
+        );
+        assert_eq!(
+            cfg.default_review_lane.as_deref(),
+            Some("agent@vantage-point/docs")
+        );
+        assert!(
+            cfg.show_embedded_header,
+            "埋め込みは pane 自身の Target bar を出す"
+        );
+        assert!(
+            cfg.decks_dir.is_none(),
+            "既定の ~/.config/creo/decks を使う"
+        );
+    }
+
+    #[test]
+    fn disk_probe_state_merges_overlapping_batches_and_records_probed_only_on_completion() {
+        let lane_a = LiveLaneTarget {
+            repo_path: "/repos/vp".into(),
+            address: "vp/lane/a".into(),
+            lane_name: "a".into(),
         };
+        let lane_b = LiveLaneTarget {
+            repo_path: "/repos/vp".into(),
+            address: "vp/lane/b".into(),
+            lane_name: "b".into(),
+        };
+        let lane_c = LiveLaneTarget {
+            repo_path: "/repos/other".into(),
+            address: "other/lane/c".into(),
+            lane_name: "c".into(),
+        };
+        let key_a = (lane_a.repo_path.clone(), lane_a.address.clone());
+        let key_b = (lane_b.repo_path.clone(), lane_b.address.clone());
+        let key_c = (lane_c.repo_path.clone(), lane_c.address.clone());
 
-        let mut vp_surface = SurfaceSnapshot::new("vp-app#0".into(), "Vantage Point".into());
-        vp_surface
-            .fields
-            .push(mk_field("shell.lrail.width", "layout"));
-        assert_eq!(
-            preferred_initial_tab_for_surface(&vp_surface),
-            InspectorTab::Component
+        let mut state = DiskProbeState::new();
+        state.sync_live_lanes(vec![lane_a.clone(), lane_b.clone()]);
+
+        // Batch 1 plans [lane_a, lane_b] -> marked in_flight, NOT prematurely in probed_lanes.
+        let (epoch1, batch1) = state
+            .plan_probe_batch(false, None)
+            .expect("batch 1 planned");
+        assert_eq!(batch1, vec![lane_a.clone(), lane_b.clone()]);
+        assert!(
+            state.probed_lanes.is_empty(),
+            "probed_lanes must remain empty until completion"
+        );
+        assert!(state.plan_probe_batch(false, None).is_none());
+
+        // While Batch 1 is still in flight, another repo's LanesLoaded adds lane_c.
+        state.sync_live_lanes(vec![lane_a.clone(), lane_b.clone(), lane_c.clone()]);
+        let (epoch2, batch2) = state
+            .plan_probe_batch(false, None)
+            .expect("batch 2 planned for new lane_c only");
+        assert!(epoch2 > epoch1);
+        assert_eq!(batch2, vec![lane_c.clone()]);
+
+        // Batch 2 finishes first, then Batch 1 finishes -> BOTH merge cleanly without cancelling Batch 1!
+        let mut res2 = HashMap::new();
+        res2.insert(
+            key_c.clone(),
+            vec![url(
+                "other/lane/c",
+                "app",
+                "App",
+                "http://127.0.0.1:4000",
+                true,
+            )],
+        );
+        state.complete_probe_batch(epoch2, std::slice::from_ref(&key_c), res2);
+        assert!(state.probed_lanes.contains(&key_c));
+        assert!(!state.probed_lanes.contains(&key_a));
+
+        let mut res1 = HashMap::new();
+        res1.insert(
+            key_a.clone(),
+            vec![url(
+                "vp/lane/a",
+                "vite",
+                "Vite",
+                "http://127.0.0.1:5173",
+                true,
+            )],
+        );
+        res1.insert(key_b.clone(), Vec::new());
+        state.complete_probe_batch(epoch1, &[key_a.clone(), key_b.clone()], res1);
+
+        assert!(state.in_flight_epochs.is_empty());
+        assert_eq!(state.probed_lanes.len(), 3);
+        let targets = build_external_targets(&state.active_urls());
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].id, "lane:other/lane/c:app");
+        assert_eq!(targets[1].id, "lane:vp/lane/a:vite");
+    }
+
+    #[test]
+    fn disk_probe_state_evicts_deleted_disk_urls_and_rejects_late_stale_epoch_results() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join("lane-local-urls.json");
+        let lane = LiveLaneTarget {
+            repo_path: "/repos/vp".into(),
+            address: "vp/lane/web".into(),
+            lane_name: "web".into(),
+        };
+        let key = (lane.repo_path.clone(), lane.address.clone());
+
+        let entry = crate::local_urls::Entry {
+            id: "dev".into(),
+            label: "Vite".into(),
+            url: "http://127.0.0.1:5173".into(),
+        };
+        crate::local_urls::save(
+            &state_path,
+            &lane.repo_path,
+            &lane.lane_name,
+            &[],
+            std::slice::from_ref(&entry),
+        )
+        .expect("save initial url");
+
+        let mut state = DiskProbeState::new();
+        state.sync_live_lanes(vec![lane.clone()]);
+
+        // Epoch 1 starts while URL exists on disk.
+        let (epoch1, targets1) = state.plan_probe_batch(false, None).expect("epoch 1");
+        let loaded1 = load_disk_entries_for_targets(&state_path, &targets1);
+        assert_eq!(loaded1.len(), 1);
+        assert_eq!(loaded1[0].1.len(), 1);
+
+        // Before slow Epoch 1 finishes HTTP probe, URL is deleted on disk and force_lane triggers Epoch 2.
+        crate::local_urls::save(&state_path, &lane.repo_path, &lane.lane_name, &[entry], &[])
+            .expect("delete url on disk");
+        let (epoch2, targets2) = state
+            .plan_probe_batch(false, Some(&key))
+            .expect("epoch 2 for force_lane");
+        assert!(epoch2 > epoch1);
+        let loaded2 = load_disk_entries_for_targets(&state_path, &targets2);
+        let mut probed2: HashMap<(String, String), Vec<LaneLocalUrl>> = HashMap::new();
+        for (t, entries) in loaded2 {
+            let slot = probed2.entry((t.repo_path, t.address.clone())).or_default();
+            for e in entries {
+                slot.push(url(&t.address, &e.id, &e.label, &e.url, true));
+            }
+        }
+
+        // Fast Epoch 2 finishes first (0 HTTP calls) -> evicts URL.
+        state.complete_probe_batch(epoch2, std::slice::from_ref(&key), probed2);
+        assert!(build_external_targets(&state.active_urls()).is_empty());
+
+        // Late Epoch 1 arrives with stale responding=true -> MUST be ignored by epoch guard!
+        let mut stale_probed1 = HashMap::new();
+        stale_probed1.insert(
+            key.clone(),
+            vec![url(
+                "vp/lane/web",
+                "dev",
+                "Vite",
+                "http://127.0.0.1:5173",
+                true,
+            )],
+        );
+        state.complete_probe_batch(epoch1, std::slice::from_ref(&key), stale_probed1);
+        assert!(
+            build_external_targets(&state.active_urls()).is_empty(),
+            "late stale epoch must not resurrect deleted URLs"
+        );
+    }
+
+    #[test]
+    fn disk_probe_state_retries_transient_failure_and_prunes_stopped_or_restarted_lanes() {
+        let lane = LiveLaneTarget {
+            repo_path: "/repos/vp".into(),
+            address: "vp/lane/a".into(),
+            lane_name: "a".into(),
+        };
+        let key = (lane.repo_path.clone(), lane.address.clone());
+
+        let mut state = DiskProbeState::new();
+        state.sync_live_lanes(vec![lane.clone()]);
+
+        // Simulate transient load failure / dropped channel (`probed` map omits `key`).
+        let (epoch1, _) = state.plan_probe_batch(false, None).expect("epoch 1");
+        state.complete_probe_batch(epoch1, std::slice::from_ref(&key), HashMap::new());
+        assert!(state.in_flight_epochs.is_empty());
+        assert!(
+            !state.probed_lanes.contains(&key),
+            "failed load must not mark lane as probed"
         );
 
-        let mut external_surface = SurfaceSnapshot::new("site#1".into(), "creo-ui".into());
-        external_surface
-            .fields
-            .push(mk_field("brand.hue", "global"));
-        external_surface.fields.push(mk_field("card.pad", "tool"));
-        assert_eq!(
-            preferred_initial_tab_for_surface(&external_surface),
-            InspectorTab::Global
+        // Next non-force check retries `lane` cleanly.
+        let (epoch2, _) = state
+            .plan_probe_batch(false, None)
+            .expect("retry planned after transient failure");
+
+        // Lane stops while epoch2 is in flight, then restarts -> gets epoch3 and ignores late epoch2.
+        state.sync_live_lanes(Vec::new());
+        assert!(state.active_urls().is_empty());
+        state.sync_live_lanes(vec![lane]);
+        let (epoch3, _) = state
+            .plan_probe_batch(false, None)
+            .expect("epoch 3 after restart");
+        assert!(epoch3 > epoch2);
+
+        let mut stale2 = HashMap::new();
+        stale2.insert(
+            key.clone(),
+            vec![url(
+                "vp/lane/a",
+                "old",
+                "Old",
+                "http://127.0.0.1:9999",
+                true,
+            )],
         );
+        state.complete_probe_batch(epoch2, std::slice::from_ref(&key), stale2);
+        assert!(state.active_urls().is_empty());
+
+        let mut fresh3 = HashMap::new();
+        fresh3.insert(
+            key.clone(),
+            vec![url(
+                "vp/lane/a",
+                "new",
+                "New",
+                "http://127.0.0.1:3000",
+                true,
+            )],
+        );
+        state.complete_probe_batch(epoch3, std::slice::from_ref(&key), fresh3);
+        assert_eq!(build_external_targets(&state.active_urls()).len(), 1);
     }
 }

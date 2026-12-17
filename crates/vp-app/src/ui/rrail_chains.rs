@@ -1619,8 +1619,11 @@ pub(crate) fn active_repo_root(shell: &VpShell) -> Option<PathBuf> {
     crate::daemon::pollers::resolve_active_repo_path(&shell.ui.sidebar_state).map(PathBuf::from)
 }
 
-fn section_heading(title: &str, right: Option<AnyElement>, cx: &Context<VpShell>) -> AnyElement {
-    let theme = cx.creo_theme();
+fn section_heading(
+    title: &str,
+    right: Option<AnyElement>,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> AnyElement {
     let mut row = div()
         .w_full()
         .px(logical_px(tokens::SPACING_S))
@@ -1653,7 +1656,7 @@ fn chain_display_label(entries: &[ChainLoadEntry], runs: &[ChainRun], chain_id: 
 }
 
 pub(crate) fn render_chains_tab(shell: &mut VpShell, cx: &mut Context<VpShell>) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let repo = active_repo_root(shell);
     let now = now_ms();
     let metrics = super::editor_host::read_editor_metrics(&shell.editor_host, cx);
@@ -1686,7 +1689,7 @@ pub(crate) fn render_chains_tab(shell: &mut VpShell, cx: &mut Context<VpShell>) 
             shell.reload_chain_entries(true, cx);
         }))
         .into_any_element();
-    body = body.child(section_heading("Chains", Some(reload), cx));
+    body = body.child(section_heading("Chains", Some(reload), &theme));
 
     let entries = shell.rrail_ui.chains.entries.clone();
     if shell.rrail_ui.chains.entries_loading && entries.is_empty() {
@@ -1742,7 +1745,7 @@ pub(crate) fn render_chains_tab(shell: &mut VpShell, cx: &mut Context<VpShell>) 
                     .child(SharedString::from(sec.count.to_string()))
                     .into_any_element(),
             ),
-            cx,
+            &theme,
         ));
         if let Some(placeholder) = sec.placeholder {
             body = body.child(
@@ -1799,7 +1802,7 @@ fn render_run_card(
     tuning: AmbientTuning,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let id = run.run_id.clone();
     let chain_id = run.chain_id.clone();
     let running = matches!(run.state, ChainRunState::Running { .. });
@@ -2129,7 +2132,7 @@ fn render_entry_row(
     now: u64,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let mut row_box = div()
         .w_full()
         .px(logical_px(tokens::SPACING_S))
@@ -2308,7 +2311,7 @@ fn render_log_section(
     now: u64,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let label = chain_display_label(entries, &shell.rrail_ui.chains.runs, &sel.chain_id);
     let close_btn = CreoButton::new("rrail-chains-log-close", "✕")
         .variant(CreoButtonVariant::Ghost)
@@ -2317,7 +2320,7 @@ fn render_log_section(
             shell.close_log_history(cx);
         }))
         .into_any_element();
-    let heading = section_heading(&format!("Log · {label}"), Some(close_btn), cx);
+    let heading = section_heading(&format!("Log · {label}"), Some(close_btn), &theme);
 
     let (history, active_run): (Vec<ChainRun>, Option<ChainRun>) = {
         let (tabs, active) = resolve_log_history(&shell.rrail_ui.chains.runs, sel, repo, now);

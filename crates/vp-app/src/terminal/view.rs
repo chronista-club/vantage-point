@@ -1042,7 +1042,7 @@ impl Element for TerminalGridElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let theme = cx.creo_theme();
+        let theme = cx.creo_theme_for_window(window);
         let palette = TerminalPalette::from_creo_theme(&theme);
 
         let (emulator, font_size_px, font_family, focus_handle, marked_text) = {

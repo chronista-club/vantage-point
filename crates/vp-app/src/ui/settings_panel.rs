@@ -794,7 +794,7 @@ pub(crate) fn render_settings_overlay(
     window: &mut Window,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = cx.creo_theme_for_window(window);
     if !shell.settings_panel.focus.contains_focused(window, cx) {
         window.focus(&shell.settings_panel.focus, cx);
     }
@@ -861,7 +861,7 @@ fn render_settings_panel(
     window: &mut Window,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = cx.creo_theme_for_window(window);
     let snap = settings_snapshot(
         &shell.ui.settings,
         &shell.ui.sidebar_state,
@@ -1173,7 +1173,7 @@ fn render_theme_card(
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let default_id = shell.ui.settings.default_theme_id();
-    let window_id = shell.window_theme_id();
+    let window_id = shell.effective_window_theme_id(cx);
     let caption = theme_card_caption(default_id, window_id);
     let mut theme_buttons = div().flex().flex_wrap().gap(logical_px(tokens::SPACING_XS));
     for id in CreoThemeId::ALL {
@@ -1186,8 +1186,8 @@ fn render_theme_card(
             .variant(CreoButtonVariant::Secondary)
             .size(CreoButtonSize::S)
             .selected(is_default)
-            .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                shell.set_default_theme(id, cx);
+            .on_click(cx.listener(move |shell, _ev, win, cx| {
+                shell.set_default_theme(id, win, cx);
             })),
         );
     }

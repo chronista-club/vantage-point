@@ -203,7 +203,7 @@ impl VpShell {
             self.lane_hud.dismiss_now();
             return;
         }
-        let theme = cx.creo_theme();
+        let theme = self.creo_theme(cx);
         let pins = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
         let Some(payload) = build_lane_switch_hud_payload(
             &self.ui.sidebar_state,
@@ -250,7 +250,7 @@ pub(crate) fn render_lane_switch_hud_overlay(
     }
     let payload = shell.lane_hud.visible.as_ref()?.clone();
     let hud_gen = shell.lane_hud.hud_gen;
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let reduced_motion = cx.creo_reduced_motion();
 
     let accent_border = payload

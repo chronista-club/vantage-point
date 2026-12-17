@@ -7,8 +7,8 @@
 use std::collections::HashMap;
 
 use creo_ui_gpui::{
-    CreoAppThemeExt, CreoIcon, CreoIconName, CreoIconSize, CreoTitlebar, CreoTitlebarButton,
-    creo_titlebar_options, logical_px, to_rgba, tokens,
+    CreoIcon, CreoIconName, CreoIconSize, CreoTitlebar, CreoTitlebarButton, creo_titlebar_options,
+    logical_px, to_rgba, tokens,
 };
 use gpui::{
     AnyElement, Context, CursorStyle, FontWeight, InteractiveElement, IntoElement, MouseButton,
@@ -153,7 +153,7 @@ fn render_active_lane_pill(
     is_macos: bool,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let pins = restore_pin_settings(shell.runtime.midi_pins.borrow().value(), &theme);
     let model = resolve_titlebar_lane_pill(
         &shell.ui.sidebar_state,
