@@ -2156,25 +2156,43 @@ pub(crate) fn on_gpui_window_closed_theme_cleanup(
 /// 同期構築する間だけ `CreoThemeGlobal` のフォールバックを `render_window_id` の実効テーマに合わせ、
 /// 構築直後にフォーカス中 `active_window_id`（または全 Window 非フォーカス時は直前の値）へ戻す（calculation）。
 /// これにより複数 Window 同時表示で非フォーカス背景 Window が再描画されても、サイドバーの文字色・背景色が混線しない。
+fn begin_render_window_theme_fallback_in(
+    global: &mut CreoThemeGlobal,
+    render_window_id: gpui::WindowId,
+) -> (creo_ui_gpui::CreoTheme, creo_ui_gpui::CreoThemeId) {
+    let saved = (global.theme, global.theme_id);
+    sync_global_fallback_to_window_in(global, render_window_id);
+    saved
+}
+
+fn restore_render_window_theme_fallback_in(
+    global: &mut CreoThemeGlobal,
+    render_window_id: gpui::WindowId,
+    active_window_id: Option<gpui::WindowId>,
+    saved: (creo_ui_gpui::CreoTheme, creo_ui_gpui::CreoThemeId),
+) {
+    match active_window_id {
+        Some(active_id) if active_id != render_window_id => {
+            sync_global_fallback_to_window_in(global, active_id);
+        }
+        None => {
+            global.theme = saved.0;
+            global.theme_id = saved.1;
+        }
+        Some(_) => {}
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn with_render_window_theme_fallback_in<R>(
     global: &mut CreoThemeGlobal,
     render_window_id: gpui::WindowId,
     active_window_id: Option<gpui::WindowId>,
     f: impl FnOnce(&CreoThemeGlobal) -> R,
 ) -> R {
-    let prev = (global.theme, global.theme_id);
-    sync_global_fallback_to_window_in(global, render_window_id);
+    let saved = begin_render_window_theme_fallback_in(global, render_window_id);
     let out = f(global);
-    match active_window_id {
-        Some(active_id) if active_id != render_window_id => {
-            sync_global_fallback_to_window_in(global, active_id);
-        }
-        None => {
-            global.theme = prev.0;
-            global.theme_id = prev.1;
-        }
-        Some(_) => {}
-    }
+    restore_render_window_theme_fallback_in(global, render_window_id, active_window_id, saved);
     out
 }
 
@@ -2185,26 +2203,18 @@ fn with_window_theme_fallback_scope<R>(
     f: impl FnOnce(&mut Context<VpShell>) -> R,
 ) -> R {
     let prev = cx.has_global::<CreoThemeGlobal>().then(|| {
-        let g = cx.global_mut::<CreoThemeGlobal>();
-        let saved = (g.theme, g.theme_id);
-        sync_global_fallback_to_window_in(g, render_window_id);
-        saved
+        begin_render_window_theme_fallback_in(cx.global_mut::<CreoThemeGlobal>(), render_window_id)
     });
     let out = f(cx);
     if let Some(saved) = prev
         && cx.has_global::<CreoThemeGlobal>()
     {
-        let g = cx.global_mut::<CreoThemeGlobal>();
-        match active_window_id {
-            Some(active_id) if active_id != render_window_id => {
-                sync_global_fallback_to_window_in(g, active_id);
-            }
-            None => {
-                g.theme = saved.0;
-                g.theme_id = saved.1;
-            }
-            Some(_) => {}
-        }
+        restore_render_window_theme_fallback_in(
+            cx.global_mut::<CreoThemeGlobal>(),
+            render_window_id,
+            active_window_id,
+            saved,
+        );
     }
     out
 }
