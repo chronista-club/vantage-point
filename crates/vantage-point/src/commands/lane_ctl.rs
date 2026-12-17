@@ -532,6 +532,7 @@ mod tests {
             name: "vantage-point".into(),
             path: "/repos/vantage-point".into(),
             enabled: true,
+            atlas: Default::default(),
         });
         assert_eq!(
             infer_lane_from_cwd(Path::new("/repos/vantage-point"), &cfg).as_deref(),
@@ -551,6 +552,7 @@ mod tests {
             name: "vp-custom".into(),
             path: "/repos/vantage-point/".into(),
             enabled: true,
+            atlas: Default::default(),
         });
         assert_eq!(
             infer_lane_from_cwd(Path::new("/repos/vantage-point/crates"), &renamed_cfg).as_deref(),
