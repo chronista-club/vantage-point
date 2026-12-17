@@ -19,6 +19,16 @@ pub(crate) async fn handle_lane_nudge(
         .get("require_tui_agent")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    // `require_tui_agent=true` は DeliveryActor の自動 wire 配送専用。未採用の軽量 worktree を勝手に採用・起動しない。
+    if !require_tui_agent {
+        super::lifecycle::ensure_lightweight_sub_adopted(
+            state,
+            &addr,
+            None,
+            Some(crate::lane::session_registry::SessionMode::Gui),
+        )
+        .await?;
+    }
     // 宛先が chat session なら PtySlot は無いので engine へ 1 ターンとして注入する（CLI は mode を知らずに叩く）。
     let (target, target_mode, target_agent) = {
         let pool = state.lane_pool.read().await;
@@ -120,6 +130,24 @@ pub(crate) async fn handle_lane_slot_new(
         return Err(format!("lane_slot_new: lane パース失敗: {}", lane));
     };
     let agent = payload.get("agent").and_then(|v| v.as_str());
+    if !state.lane_pool.read().await.contains(&addr)
+        && super::lifecycle::find_adoptable_lightweight_sub(state, &addr).is_some()
+        && let Some(a) = agent.map(str::trim).filter(|s| !s.is_empty())
+        && crate::conversation::EngineKind::from_agent(a).is_none()
+        && a != "shell"
+    {
+        return Err(format!(
+            "lane_slot_new: engine が未知の agent では console を立てられません（addr={addr}, agent={a}）。\
+             engine を明示指定してください（conversation / codex / grok / opencode / shell）"
+        ));
+    }
+    super::lifecycle::ensure_lightweight_sub_adopted(
+        state,
+        &addr,
+        None,
+        Some(crate::lane::session_registry::SessionMode::Gui),
+    )
+    .await?;
     let session = state
         .lane_pool
         .read()
@@ -1435,5 +1463,114 @@ mod tests {
             lane_pumps.contains_key(&new_session),
             "新 session の pump がある（無いと出力が永久に届かない）"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lightweight_worktree_adopts_on_nudge_slot_new_and_restart_while_missing_keeps_lane_not_found()
+     {
+        use crate::repo::lane::LaneAddress;
+        use crate::repo::state::build_test_app_state_with;
+        use crate::repo::unison_server::dispatch_repo_method;
+        use serde_json::json;
+
+        let _isolated = crate::test_env::state_dir_async().await;
+        let repo = tempfile::tempdir().unwrap();
+        let lanes_dir = crate::lane::config::repo_lanes_dir(repo.path());
+        std::fs::create_dir_all(lanes_dir.join("nudge-sub")).unwrap();
+        std::fs::create_dir_all(lanes_dir.join("slot-sub")).unwrap();
+        std::fs::create_dir_all(lanes_dir.join("restart-sub")).unwrap();
+
+        // 外部 AI CLI に依存せず実 PTY で検証するため nudge-sub / restart-sub の root は shell に設定。
+        crate::lane::session_registry::set_root_mode(
+            "vp",
+            "nudge-sub",
+            "shell",
+            crate::lane::session_registry::SessionMode::Tui,
+        )
+        .unwrap();
+        crate::lane::agent_store::record("vp", "nudge-sub", "shell").unwrap();
+        crate::lane::session_registry::set_root_mode(
+            "vp",
+            "restart-sub",
+            "shell",
+            crate::lane::session_registry::SessionMode::Tui,
+        )
+        .unwrap();
+        crate::lane::agent_store::record("vp", "restart-sub", "shell").unwrap();
+
+        let mut state = build_test_app_state_with(repo.path().to_str().unwrap(), None).await;
+        std::sync::Arc::get_mut(&mut state).unwrap().repo_name = "vp".into();
+
+        // 1. lane_slot_new (未初期化の軽量 worktree に shell slot 追加 → root #1 は Gui、#2 のみ PTY 起動)
+        let slot_res = dispatch_repo_method(
+            &state,
+            "lane_slot_new",
+            json!({ "lane": "vp/lane/slot-sub", "agent": "shell" }),
+        )
+        .await
+        .expect("lane_slot_new adopts lightweight sub");
+        assert_eq!(slot_res["status"], "ok");
+        assert_eq!(slot_res["session"], 2);
+        assert_eq!(
+            slot_res["count"], 1,
+            "追加した #2 のみ PTY が立ち、未起動だった #1 の TUI は勝手に立たない"
+        );
+
+        // 2. lane_nudge
+        let nudge_res = dispatch_repo_method(
+            &state,
+            "lane_nudge",
+            json!({ "lane": "vp/lane/nudge-sub", "text": "echo hi" }),
+        )
+        .await
+        .expect("lane_nudge adopts lightweight sub");
+        assert_eq!(nudge_res["status"], "ok");
+        assert!(
+            state
+                .lane_pool
+                .read()
+                .await
+                .contains(&LaneAddress::sub("vp", "nudge-sub"))
+        );
+
+        // 3. lane_restart
+        let restart_res = dispatch_repo_method(
+            &state,
+            "lane_restart",
+            json!({ "address": "vp/lane/restart-sub", "fresh": false }),
+        )
+        .await
+        .expect("lane_restart adopts lightweight sub");
+        assert_eq!(restart_res["restarted"], "vp/lane/restart-sub");
+
+        // 4. 実在しない sub は引き続き "Lane not found"
+        for (method, payload) in [
+            (
+                "lane_nudge",
+                json!({ "lane": "vp/lane/missing", "text": "x" }),
+            ),
+            (
+                "lane_slot_new",
+                json!({ "lane": "vp/lane/missing", "agent": "shell" }),
+            ),
+            (
+                "lane_restart",
+                json!({ "address": "vp/lane/missing", "fresh": false }),
+            ),
+        ] {
+            let err = dispatch_repo_method(&state, method, payload)
+                .await
+                .expect_err("non-existent sub must fail");
+            assert!(
+                err.contains("Lane not found"),
+                "{method} must preserve 'Lane not found': {err}"
+            );
+        }
+
+        let mut pool = state.lane_pool.write().await;
+        pool.remove(&LaneAddress::sub("vp", "slot-sub"));
+        pool.remove(&LaneAddress::sub("vp", "nudge-sub"));
+        pool.remove(&LaneAddress::sub("vp", "restart-sub"));
     }
 }

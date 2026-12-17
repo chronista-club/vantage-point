@@ -212,6 +212,12 @@ pub(crate) fn activate_lane(
     );
 }
 
+/// auto-respawn 対象は実体 PTY が死んだ TUI lane（`state == "dead"` かつ `pid == None` かつ `root_mode != "gui"`）のみ。
+/// 未採用の軽量 worktree や起動途中の sub（`state == "spawning"`）、終了処理中（`"exiting"`）、稼働中（`"running"`）には撃たない。
+pub(crate) fn should_auto_respawn_lane(lane: &crate::daemon_wire::LaneInfo) -> bool {
+    lane.state == "dead" && lane.pid.is_none() && root_mode_of(lane) != "gui"
+}
+
 /// repo の lifecycle monitor は Dead lane を auto-respawn しないので、開いた時点で復活させる。
 /// triggered set で連打を防ぎ、Running 復帰時と LaneRespawnFailed で解除する（失敗が永続 suppression にならないように）。
 pub(crate) fn maybe_respawn_dead_lane(
@@ -222,22 +228,15 @@ pub(crate) fn maybe_respawn_dead_lane(
     proxy: &EventLoopProxy<AppEvent>,
     conn: &SharedDaemonConn,
 ) {
-    let entry = state.lanes_by_repo.iter().find_map(|(path, lanes)| {
+    let repo_path = state.lanes_by_repo.iter().find_map(|(path, lanes)| {
         lanes
             .iter()
-            .find(|l| l.address.key() == addr)
-            .map(|l| (path.clone(), l.pid, root_mode_of(l).to_string()))
+            .find(|l| l.address.key() == addr && should_auto_respawn_lane(l))
+            .map(|_| path.clone())
     });
-    let Some((repo_path, pid, root_mode)) = entry else {
+    let Some(repo_path) = repo_path else {
         return;
     };
-    if pid.is_some() {
-        return;
-    }
-    // chat lane は pid=None が正常形。respawn 対象は root mode=tui かつ pid=None のみ。
-    if root_mode == "gui" {
-        return;
-    }
     if !triggered.insert(addr.to_string()) {
         return;
     }
@@ -490,6 +489,44 @@ mod tests {
         assert_eq!(
             focused_session_agent(&serde_json::json!({"sessions": []})),
             None
+        );
+    }
+
+    #[test]
+    fn should_auto_respawn_lane_skips_spawning_lightweight_and_gui_lanes() {
+        let make = |state: &str, pid: Option<u32>, mode: &str| -> LaneInfo {
+            serde_json::from_value(serde_json::json!({
+                "address": {"kind": "sub", "repo": "creo-ui", "name": "shared-icon-catalog"},
+                "state": state,
+                "pid": pid,
+                "sessions": {"root": 1, "focused": 1, "sessions": [s(1, mode)]},
+            }))
+            .expect("LaneInfo deserialize")
+        };
+
+        assert!(
+            !should_auto_respawn_lane(&make("spawning", None, "tui")),
+            "未採用の軽量 worktree / 起動途中の sub (spawning) を選択しても勝手に TUI を起こさない"
+        );
+        assert!(
+            !should_auto_respawn_lane(&make("running", None, "tui")),
+            "running では auto-respawn しない"
+        );
+        assert!(
+            !should_auto_respawn_lane(&make("exiting", None, "tui")),
+            "exiting では auto-respawn しない"
+        );
+        assert!(
+            !should_auto_respawn_lane(&make("dead", Some(1234), "tui")),
+            "pid が生きているなら auto-respawn しない"
+        );
+        assert!(
+            !should_auto_respawn_lane(&make("dead", None, "gui")),
+            "chat (gui) lane は pid=None が正常形なので auto-respawn しない"
+        );
+        assert!(
+            should_auto_respawn_lane(&make("dead", None, "tui")),
+            "実体 PTY が死んだ TUI lane のみ on-demand で復活させる"
         );
     }
 }

@@ -161,6 +161,7 @@ fn setup_sub(
         eprintln!("⚠ .gitignore への .vp/ 追記失敗 (続行): {e}");
     }
 
+    let mut newly_symlinked = Vec::new();
     for file in &cfg.symlinks {
         let src = repo_root.join(file);
         let dst = sub_dir.join(file);
@@ -168,10 +169,21 @@ fn setup_sub(
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
+            let existed = dst.symlink_metadata().is_ok();
             let _ = fs::remove_file(&dst);
             symlink(&src, &dst).map_err(|e| e.to_string())?;
+            if !existed {
+                newly_symlinked.push(file.as_str());
+            }
             eprintln!("  symlink: {file}");
         }
+    }
+    if cfg.auto_default_symlinks && !newly_symlinked.is_empty() {
+        tracing::info!(
+            "zero-config sub: auto-symlinking {} default file(s): {}",
+            newly_symlinked.len(),
+            newly_symlinked.join(", ")
+        );
     }
 
     for file in &cfg.copies {
@@ -563,6 +575,17 @@ pub struct InactiveSubEntry {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+}
+
+pub fn find_sub_for_repo(repo_root: &Path, name: &str) -> Option<PathBuf> {
+    let pl_dir = config::repo_lanes_dir(repo_root);
+    let entries = fs::read_dir(&pl_dir).ok()?;
+    for entry in entries.flatten() {
+        if is_sub_entry(&entry) && entry.file_name() == std::ffi::OsStr::new(name) {
+            return Some(entry.path());
+        }
+    }
+    None
 }
 
 pub fn list_subs_for_repo(repo_root: &Path) -> Vec<InactiveSubEntry> {
