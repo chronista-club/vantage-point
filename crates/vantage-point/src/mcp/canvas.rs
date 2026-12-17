@@ -21,12 +21,14 @@ fn validate_board_scope(scope: Option<&str>) -> Result<Option<String>, McpError>
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ShowParams {
     /// Content to display
-    #[schemars(description = "Content to display (markdown, html, or plain text)")]
+    #[schemars(
+        description = "Content to display (markdown, html, plain text, or draw.io <mxfile> XML). For content_type='drawio' you may pass an empty string together with source_path to read the file."
+    )]
     pub content: String,
 
     /// Content type (markdown, html, log, url)
     #[schemars(
-        description = "Content type: 'markdown' (default), 'html', 'log', or 'url' (display a web page in an iframe). For 'html', write PLAIN SEMANTIC HTML — no <!DOCTYPE>, no <html>/<head>/<body>, and NO <style>. Vantage Point injects the board's stylesheet, so bare <h1>/<h2>/<p>/<ul>/<table>/<code>/<pre>/<blockquote>/<a>/<hr> already match the app's look. Use semantic elements (<article>, <section>, <table>) rather than <div class=...>: it keeps the saved content small and searchable. Only hand-write <style> when you genuinely need a layout the defaults cannot express (it overrides the base)."
+        description = "Content type: 'markdown' (default), 'html', 'log', 'url' (display a web page in an iframe), or 'drawio' (a draw.io <mxfile> XML diagram; the board shows its pages as SVG and can open the source file in the draw.io app). For 'html', write PLAIN SEMANTIC HTML — no <!DOCTYPE>, no <html>/<head>/<body>, and NO <style>. Vantage Point injects the board's stylesheet, so bare <h1>/<h2>/<p>/<ul>/<table>/<code>/<pre>/<blockquote>/<a>/<hr> already match the app's look. Use semantic elements (<article>, <section>, <table>) rather than <div class=...>: it keeps the saved content small and searchable. Only hand-write <style> when you genuinely need a layout the defaults cannot express (it overrides the base)."
     )]
     pub content_type: Option<String>,
 
@@ -39,6 +41,62 @@ pub struct ShowParams {
         description = "Board to pin this content to. Only 'lane' (default; the current lane's board) is supported."
     )]
     pub scope: Option<String>,
+
+    /// drawio の元ファイル（絶対 path）
+    #[schemars(
+        description = "Only for content_type='drawio': absolute path of the source .drawio file. The board keeps it so the user can open the file in the draw.io app and see saved edits. If content is empty, the file is read from this path."
+    )]
+    #[serde(default)]
+    pub source_path: Option<String>,
+}
+
+/// show の params から board に貼る [`crate::protocol::Content`] を作る（data + calculation、I/O は drawio の file 読みだけ）。
+fn show_content(params: ShowParams) -> Result<crate::protocol::Content, McpError> {
+    let content_type = params.content_type.as_deref().unwrap_or("markdown");
+    if content_type != "drawio" {
+        return Ok(crate::commands::pane::content_from_format(
+            content_type,
+            params.content,
+            None,
+        ));
+    }
+    if let Some(path) = params.source_path.as_deref() {
+        crate::commands::pane::check_drawio_source_path(path)
+            .map_err(|e| McpError::invalid_params(e, None))?;
+    }
+    let xml = if params.content.trim().is_empty() {
+        let Some(path) = params.source_path.as_deref() else {
+            return Err(McpError::invalid_params(
+                "content_type='drawio' には content（<mxfile> XML）か source_path が必要です"
+                    .to_string(),
+                None,
+            ));
+        };
+        if !std::path::Path::new(path).is_absolute() {
+            return Err(McpError::invalid_params(
+                format!("source_path は絶対 path で指定してください: {path}"),
+                None,
+            ));
+        }
+        let body = std::fs::read_to_string(path).map_err(|e| {
+            McpError::invalid_params(format!("source_path {path} を読めません: {e}"), None)
+        })?;
+        if !crate::commands::pane::looks_like_drawio(&body) {
+            return Err(McpError::invalid_params(
+                format!(
+                    "source_path {path} は draw.io の図ではありません（<mxfile> がありません）"
+                ),
+                None,
+            ));
+        }
+        body
+    } else {
+        params.content
+    };
+    Ok(crate::protocol::Content::Drawio {
+        xml,
+        source_path: params.source_path,
+    })
 }
 
 /// Parameters for the clear tool
@@ -95,30 +153,22 @@ pub struct CaptureWindowParams {
 impl VantageMcp {
     /// Show content in the browser viewer
     #[tool(
-        description = "Pin content to the current lane's board. Prefer 'markdown' for prose and 'html' when you need tables, layout, or richer structure — for html write PLAIN SEMANTIC HTML with no <style> block (Vantage Point supplies the styling). Use content_type='url' to embed a web page in an iframe."
+        description = "Pin content to the current lane's board. Prefer 'markdown' for prose and 'html' when you need tables, layout, or richer structure — for html write PLAIN SEMANTIC HTML with no <style> block (Vantage Point supplies the styling). Use content_type='url' to embed a web page in an iframe, and content_type='drawio' (with source_path when it comes from a file) for draw.io diagrams."
     )]
     async fn show(
         &self,
         rmcp::handler::server::wrapper::Parameters(params): rmcp::handler::server::wrapper::Parameters<ShowParams>,
     ) -> Result<CallToolResult, McpError> {
-        let content_type = params
-            .content_type
-            .unwrap_or_else(|| "markdown".to_string());
-
-        let content = match content_type.as_str() {
-            "html" => crate::protocol::Content::Html(params.content),
-            "log" => crate::protocol::Content::Log(params.content),
-            "url" => crate::protocol::Content::Url(params.content),
-            _ => crate::protocol::Content::Markdown(params.content),
-        };
+        let scope = validate_board_scope(params.scope.as_deref())?;
+        let title = params.title.clone();
+        let content = show_content(params)?;
 
         // 古い wire consumer との互換のため pane_id と append は残し、MCP では main に固定する。
-        let scope = validate_board_scope(params.scope.as_deref())?;
         let msg = RepoMessage::Show {
             pane_id: "main".to_string(),
             content,
             append: false,
-            title: params.title,
+            title,
             lane: Some(SelfLane::detect().lane_name),
             scope,
         };
@@ -318,6 +368,84 @@ mod show_params_tests {
         assert_eq!(params.content, "world");
         assert_eq!(params.content_type.as_deref(), Some("html"));
         assert_eq!(params.title.as_deref(), Some("My Page"));
+    }
+
+    #[test]
+    fn show_params_accepts_drawio_with_source_path() {
+        let json = r#"{"content":"<mxfile/>","content_type":"drawio","source_path":"/r/a.drawio"}"#;
+        let params: ShowParams = serde_json::from_str(json).expect("deserialize 失敗");
+        assert_eq!(params.source_path.as_deref(), Some("/r/a.drawio"));
+        match show_content(params).expect("drawio") {
+            crate::protocol::Content::Drawio { xml, source_path } => {
+                assert_eq!(xml, "<mxfile/>");
+                assert_eq!(source_path.as_deref(), Some("/r/a.drawio"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn drawio_with_empty_content_reads_source_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.drawio");
+        std::fs::write(&file, "<mxfile><diagram name=\"p\"/></mxfile>").unwrap();
+        let params = ShowParams {
+            content: String::new(),
+            content_type: Some("drawio".into()),
+            title: None,
+            scope: None,
+            source_path: Some(file.to_string_lossy().into_owned()),
+        };
+        match show_content(params).expect("file 読み込み") {
+            crate::protocol::Content::Drawio { xml, .. } => assert!(xml.contains("<diagram")),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn drawio_with_relative_or_missing_source_path_is_rejected_when_content_is_empty() {
+        for path in ["a.drawio", "/definitely/missing/a.drawio"] {
+            let params = ShowParams {
+                content: String::new(),
+                content_type: Some("drawio".into()),
+                title: None,
+                scope: None,
+                source_path: Some(path.into()),
+            };
+            assert!(show_content(params).is_err(), "{path} は拒否する");
+        }
+    }
+
+    #[test]
+    fn drawio_source_path_must_be_a_drawio_file_with_mxfile_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("id_rsa");
+        std::fs::write(&secret, "-----BEGIN PRIVATE KEY-----").unwrap();
+        let fake = dir.path().join("fake.drawio");
+        std::fs::write(&fake, "not a diagram").unwrap();
+        for path in [&secret, &fake] {
+            let params = ShowParams {
+                content: String::new(),
+                content_type: Some("drawio".into()),
+                title: None,
+                scope: None,
+                source_path: Some(path.to_string_lossy().into_owned()),
+            };
+            assert!(
+                show_content(params).is_err(),
+                "{} は読まない",
+                path.display()
+            );
+        }
+        // content 直渡しでも、source_path が drawio でなければ拒否する
+        let params = ShowParams {
+            content: "<mxfile/>".into(),
+            content_type: Some("drawio".into()),
+            title: None,
+            scope: None,
+            source_path: Some("/tmp/x.command".into()),
+        };
+        assert!(show_content(params).is_err());
     }
 
     #[test]

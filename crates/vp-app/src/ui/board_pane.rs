@@ -43,6 +43,8 @@ pub struct BoardItem {
     pub title: Option<String>,
     pub created_at: String,
     pub updated_at: Option<String>,
+    /// 元ファイルの絶対 path（drawio item のみ。旧 daemon / 旧 item は None）
+    pub source_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -57,6 +59,8 @@ pub enum BoardWebViewKind {
     Svg,
     Mermaid,
     MarkdownWithMermaid,
+    /// draw.io（`<mxfile>`）。ページの SVG を `<img>` で載せ、ズーム・パンを付ける
+    Drawio,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,6 +260,12 @@ pub fn parse_board_snapshot(value: &Value) -> BoardSnapshotView {
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
+                    let source_path = raw
+                        .get("sourcePath")
+                        .or_else(|| raw.get("source_path"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                     Some(BoardItem {
                         id,
                         content,
@@ -263,6 +273,7 @@ pub fn parse_board_snapshot(value: &Value) -> BoardSnapshotView {
                         title,
                         created_at,
                         updated_at,
+                        source_path,
                     })
                 })
                 .collect()
@@ -306,6 +317,7 @@ pub fn classify_render_mode(item: &BoardItem) -> BoardRenderMode {
         "html" => BoardRenderMode::ChildWebView(BoardWebViewKind::Html),
         "svg" => BoardRenderMode::ChildWebView(BoardWebViewKind::Svg),
         "mermaid" => BoardRenderMode::ChildWebView(BoardWebViewKind::Mermaid),
+        "drawio" => BoardRenderMode::ChildWebView(BoardWebViewKind::Drawio),
         "markdown" | "md" => {
             if contains_mermaid_fence(&item.content) {
                 BoardRenderMode::ChildWebView(BoardWebViewKind::MarkdownWithMermaid)
@@ -389,6 +401,7 @@ pub fn content_type_badge(item: &BoardItem) -> &'static str {
         "html" => "HTML",
         "svg" => "SVG",
         "mermaid" => "Mermaid",
+        "drawio" => "Draw.io",
         "markdown" | "md" => "Markdown",
         "json" => "JSON",
         "code" => "Code",
@@ -474,7 +487,7 @@ fn contains_diff_hunk(src: &str) -> bool {
 pub fn classify_board_thumbnail(item: &BoardItem) -> BoardThumbnailKind {
     let ct = item.content_type.trim().to_ascii_lowercase();
     // html / svg / mermaid は型そのものが形を決めるので、本文の行頭パターンでは Diff にしない。
-    let markup = matches!(ct.as_str(), "html" | "svg" | "mermaid");
+    let markup = matches!(ct.as_str(), "html" | "svg" | "mermaid" | "drawio");
     let blocks = if is_markdown_type(&ct) {
         parse_markdown(&item.content)
     } else {
@@ -501,7 +514,7 @@ pub fn classify_board_thumbnail(item: &BoardItem) -> BoardThumbnailKind {
         matches!(b, MarkdownBlock::CodeBlock { lang: Some(lang), .. }
             if lang.trim().eq_ignore_ascii_case("mermaid"))
     });
-    if matches!(ct.as_str(), "mermaid" | "svg") || has_mermaid_fence {
+    if matches!(ct.as_str(), "mermaid" | "svg" | "drawio") || has_mermaid_fence {
         return BoardThumbnailKind::Diagram;
     }
     if ct == "html" {
@@ -992,7 +1005,140 @@ pub fn wrap_board_html(item: &BoardItem, kind: BoardWebViewKind, theme: &CreoThe
                 r#"<!DOCTYPE html><html><head><meta charset="utf-8">{csp}<style>{vars}{BOARD_BASE_STYLE}</style></head><body>{body}<script>{MERMAID_LITE_SCRIPT}</script></body></html>"#
             )
         }
+        // 描画状態を持たない経路（Browser 書き出し等）はページ一覧の案内にする。
+        // Board 上の表示は `drawio_stage_html` / `drawio_notice_html` を描画状態から選ぶ。
+        BoardWebViewKind::Drawio => match crate::drawio::parse_drawio_pages(&item.content) {
+            Ok(pages) => drawio_notice_html(
+                &pages,
+                "SVG は Board 上で draw.io デスクトップアプリから書き出して表示します",
+                theme,
+            ),
+            Err(reason) => drawio_notice_html(&[], &reason, theme),
+        },
     }
+}
+
+/// draw.io ステージ固有の見た目（白い「紙」・ズームバー）。Board の基本スタイルの後に足す。
+const DRAWIO_STAGE_STYLE: &str = r#"
+html,body.vp-drawio{padding:0;height:100%;overflow:hidden;}
+.vp-drawio-toolbar{position:fixed;top:8px;right:8px;z-index:2;display:flex;gap:4px;align-items:center;
+padding:4px;border-radius:6px;background:var(--color-surface-bg-subtle);
+border:1px solid var(--color-surface-border-subtle);}
+.vp-drawio-toolbar button{background:var(--color-surface-surface);color:var(--color-text-primary);
+border:1px solid var(--color-surface-border);border-radius:4px;padding:2px 8px;font-size:11px;cursor:pointer;}
+.vp-drawio-toolbar span{min-width:44px;text-align:center;font-size:11px;color:var(--color-text-secondary);}
+#vp-drawio-viewport{position:absolute;inset:0;overflow:hidden;cursor:grab;touch-action:none;}
+#vp-drawio-viewport.dragging{cursor:grabbing;}
+#vp-drawio-paper{position:absolute;left:0;top:0;transform-origin:0 0;background:#fff;
+border-radius:4px;box-shadow:0 1px 6px rgba(0,0,0,.35);padding:12px;}
+#vp-drawio-paper img{display:block;max-width:none;height:auto;user-select:none;-webkit-user-drag:none;}
+.vp-drawio-notice{max-width:520px;margin:32px auto;padding:16px 20px;border-radius:8px;
+background:var(--color-surface-bg-subtle);border:1px solid var(--color-surface-border-subtle);}
+.vp-drawio-notice ol{color:var(--color-text-secondary);}
+"#;
+
+/// ズーム（ボタン / Cmd・Ctrl + ホイール / キー）とパン（ドラッグ / ホイール）。外部通信なし。
+const DRAWIO_STAGE_SCRIPT: &str = r#"
+(function(){
+var vp=document.getElementById('vp-drawio-viewport'),paper=document.getElementById('vp-drawio-paper'),
+img=document.getElementById('vp-drawio-img'),label=document.getElementById('vp-zoom-label');
+var s=1,tx=0,ty=0,MIN=0.1,MAX=8;
+function apply(){paper.style.transform='translate('+tx+'px,'+ty+'px) scale('+s+')';
+label.textContent=Math.round(s*100)+'%';}
+function zoomAt(f,cx,cy){var n=Math.min(MAX,Math.max(MIN,s*f));tx=cx-(cx-tx)*n/s;ty=cy-(cy-ty)*n/s;s=n;apply();}
+function center(){zoomAt(1,0,0);var r=vp.getBoundingClientRect();
+tx=(r.width-paper.offsetWidth*s)/2;ty=(r.height-paper.offsetHeight*s)/2;apply();}
+function fit(){var r=vp.getBoundingClientRect(),w=paper.offsetWidth||1,h=paper.offsetHeight||1;
+s=Math.min(MAX,Math.max(MIN,Math.min((r.width-32)/w,(r.height-32)/h,1)));center();}
+function reset(){s=1;center();}
+function mid(){var r=vp.getBoundingClientRect();return [r.width/2,r.height/2];}
+document.getElementById('vp-zoom-in').onclick=function(){var m=mid();zoomAt(1.25,m[0],m[1]);};
+document.getElementById('vp-zoom-out').onclick=function(){var m=mid();zoomAt(0.8,m[0],m[1]);};
+document.getElementById('vp-zoom-fit').onclick=fit;
+document.getElementById('vp-zoom-reset').onclick=reset;
+vp.addEventListener('wheel',function(e){e.preventDefault();var r=vp.getBoundingClientRect();
+if(e.ctrlKey||e.metaKey){zoomAt(Math.exp(-e.deltaY*0.002),e.clientX-r.left,e.clientY-r.top);}
+else{tx-=e.deltaX;ty-=e.deltaY;apply();}},{passive:false});
+var drag=null;
+vp.addEventListener('pointerdown',function(e){drag={x:e.clientX,y:e.clientY,tx:tx,ty:ty};
+vp.setPointerCapture(e.pointerId);vp.classList.add('dragging');});
+vp.addEventListener('pointermove',function(e){if(!drag)return;tx=drag.tx+e.clientX-drag.x;
+ty=drag.ty+e.clientY-drag.y;apply();});
+function end(){drag=null;vp.classList.remove('dragging');}
+vp.addEventListener('pointerup',end);vp.addEventListener('pointercancel',end);
+document.addEventListener('keydown',function(e){var m=mid();
+if(e.key==='+'||e.key==='='){zoomAt(1.25,m[0],m[1]);}else if(e.key==='-'){zoomAt(0.8,m[0],m[1]);}
+else if(e.key==='0'){reset();}else if(e.key==='f'||e.key==='F'){fit();}});
+if(img.complete){fit();}else{img.addEventListener('load',fit);}
+window.addEventListener('resize',fit);
+})();
+"#;
+
+/// 書き出した 1 ページの SVG を、ズーム・パン付きのステージにする。
+/// SVG は `<img>` の data URI として載せる（画像としての SVG はスクリプトを実行しない）。
+#[must_use]
+pub fn drawio_stage_html(render: &crate::drawio::DrawioRender, theme: &CreoTheme) -> String {
+    use base64::Engine as _;
+    let vars = theme_css_variables(theme);
+    let csp = format!(
+        r#"<meta http-equiv="Content-Security-Policy" content="{CONTENT_SECURITY_POLICY}">"#
+    );
+    match render {
+        crate::drawio::DrawioRender::Svg(svg) => {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(svg.as_bytes());
+            format!(
+                r#"<!DOCTYPE html><html><head><meta charset="utf-8">{csp}<style>{vars}{BOARD_BASE_STYLE}{DRAWIO_STAGE_STYLE}</style></head><body class="vp-drawio"><div class="vp-drawio-toolbar" role="toolbar" aria-label="ズーム"><button id="vp-zoom-out" aria-label="縮小">−</button><span id="vp-zoom-label">100%</span><button id="vp-zoom-in" aria-label="拡大">＋</button><button id="vp-zoom-fit" aria-label="全体を表示">Fit</button><button id="vp-zoom-reset" aria-label="等倍">1:1</button></div><div id="vp-drawio-viewport"><div id="vp-drawio-paper"><img id="vp-drawio-img" alt="draw.io page" src="data:image/svg+xml;base64,{b64}"></div></div><script>{DRAWIO_STAGE_SCRIPT}</script></body></html>"#
+            )
+        }
+        crate::drawio::DrawioRender::Pending => {
+            drawio_notice_html(&[], "draw.io で SVG を書き出しています…", theme)
+        }
+        crate::drawio::DrawioRender::Unavailable(reason) => drawio_notice_html(&[], reason, theme),
+    }
+}
+
+/// 描画状態とページ一覧から Board の本文 HTML を選ぶ（calculation）。
+/// 描けた SVG は、ページ一覧が取れなくても優先する（隣の SVG での代用など）。
+#[must_use]
+pub fn drawio_body_html(
+    render: &crate::drawio::DrawioRender,
+    pages: &Result<Vec<crate::drawio::DrawioPage>, String>,
+    theme: &CreoTheme,
+) -> String {
+    match (render, pages) {
+        (crate::drawio::DrawioRender::Unavailable(reason), Ok(pages)) => {
+            drawio_notice_html(pages, reason, theme)
+        }
+        (crate::drawio::DrawioRender::Unavailable(_), Err(reason)) => {
+            drawio_notice_html(&[], reason, theme)
+        }
+        _ => drawio_stage_html(render, theme),
+    }
+}
+
+/// SVG を出せない時の落ち着いた案内カード（理由とページ一覧）。
+#[must_use]
+pub fn drawio_notice_html(
+    pages: &[crate::drawio::DrawioPage],
+    reason: &str,
+    theme: &CreoTheme,
+) -> String {
+    let vars = theme_css_variables(theme);
+    let csp = format!(
+        r#"<meta http-equiv="Content-Security-Policy" content="{CONTENT_SECURITY_POLICY}">"#
+    );
+    let mut list = String::new();
+    if !pages.is_empty() {
+        list.push_str("<p>ページ</p><ol>");
+        for page in pages {
+            list.push_str(&format!("<li>{}</li>", escape_html(&page.name)));
+        }
+        list.push_str("</ol>");
+    }
+    format!(
+        r#"<!DOCTYPE html><html><head><meta charset="utf-8">{csp}<style>{vars}{BOARD_BASE_STYLE}{DRAWIO_STAGE_STYLE}</style></head><body><div class="vp-drawio-notice"><h3>Draw.io</h3><p>{}</p>{list}</div></body></html>"#,
+        escape_html(reason)
+    )
 }
 
 #[must_use]
@@ -1229,6 +1375,37 @@ pub(crate) struct BoardUiState {
     pub(crate) history_scrolled_to: Option<String>,
     pub(crate) text_cache: SelectableTextCache,
     pub(crate) webview_host: Rc<RefCell<BoardWebViewHost>>,
+    pub(crate) drawio: DrawioBoardState,
+}
+
+/// draw.io item の閲覧状態（ページ選択・書き出し結果・元ファイルの最新内容）。
+#[derive(Default)]
+pub(crate) struct DrawioBoardState {
+    /// item id → 表示中のページ（0 始まり）
+    pub(crate) page_by_item: std::collections::HashMap<String, usize>,
+    /// `drawio::render_cache_key` → 書き出し結果
+    pub(crate) renders: std::collections::HashMap<String, crate::drawio::DrawioRender>,
+    /// item id → 元ファイルから読み直した最新の内容（外部の draw.io で保存された後の追従）
+    pub(crate) live: std::collections::HashMap<String, DrawioLiveSource>,
+    /// 元ファイルを見張っている item id と世代（選択が変われば古い見張りは止まる）
+    pub(crate) watching: Option<String>,
+    pub(crate) watch_gen: u64,
+}
+
+pub(crate) struct DrawioLiveSource {
+    /// None は「次の見張りで必ず読み直す」（Reload）
+    pub(crate) mtime: Option<std::time::SystemTime>,
+    pub(crate) content: String,
+}
+
+/// 書き出し結果を覚えておく上限。超えたら一旦捨てる（ディスクのキャッシュは残るので再取得は軽い）。
+const DRAWIO_RENDER_MEMO_LIMIT: usize = 32;
+/// 元ファイルの mtime を見に行く間隔。
+const DRAWIO_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// 書き出しキャッシュの置き場（`<state>/scratch/` 配下。7 日より古いものは daemon が回収する）。
+fn drawio_cache_dir() -> std::path::PathBuf {
+    vp_paths::vp_scratch_dir().join("drawio-board")
 }
 
 impl BoardUiState {
@@ -1245,6 +1422,7 @@ impl BoardUiState {
             history_scrolled_to: None,
             text_cache: SelectableTextCache::default(),
             webview_host: Rc::new(RefCell::new(BoardWebViewHost::new(rt_handle))),
+            drawio: DrawioBoardState::default(),
         }
     }
 
@@ -1624,6 +1802,32 @@ pub(crate) fn render_board_pane(
         .map(String::as_str);
     let selected = resolve_selected_item(&snapshot, override_id).cloned();
     let render_mode = selected.as_ref().map(classify_render_mode);
+    {
+        let alive: std::collections::HashSet<&str> =
+            snapshot.items.iter().map(|it| it.id.as_str()).collect();
+        shell.board_ui.drawio.retain_items(&alive);
+    }
+    // draw.io: 選択中なら現在の姿（ページ・書き出しキー）を求め、書き出しと元ファイルの見張りを手配する。
+    let drawio_view = match selected.as_ref() {
+        Some(item)
+            if render_mode == Some(BoardRenderMode::ChildWebView(BoardWebViewKind::Drawio)) =>
+        {
+            let view = shell.board_ui.drawio.view(item);
+            if shell.board_ui.open {
+                shell.ensure_drawio_render(item, &view, cx);
+                if item.source_path.is_some() {
+                    shell.ensure_drawio_watch(item, cx);
+                } else {
+                    shell.board_ui.drawio.stop_watch();
+                }
+            }
+            Some(view)
+        }
+        _ => {
+            shell.board_ui.drawio.stop_watch();
+            None
+        }
+    };
 
     let overlay_open = shell.chat_ui.new_pane_menu_open
         || shell.lane_switcher.open
@@ -1647,6 +1851,35 @@ pub(crate) fn render_board_pane(
         .flex()
         .items_center()
         .gap(logical_px(tokens::SPACING_XS));
+
+    if let Some(ref item) = selected
+        && drawio_view.is_some()
+        && let Some(path) = item.source_path.clone()
+    {
+        let open_path = std::path::PathBuf::from(path);
+        let reload_id = item.id.clone();
+        let reload_key = drawio_view
+            .as_ref()
+            .map(|v| v.render_key.clone())
+            .unwrap_or_default();
+        actions = actions
+            .child(
+                CreoButton::new("board-drawio-open", "draw.io")
+                    .variant(CreoButtonVariant::Ghost)
+                    .size(CreoButtonSize::S)
+                    .on_click(cx.listener(move |shell, _ev, _win, _cx| {
+                        shell.open_in_drawio_app(open_path.clone());
+                    })),
+            )
+            .child(
+                CreoButton::new("board-drawio-reload", "Reload")
+                    .variant(CreoButtonVariant::Ghost)
+                    .size(CreoButtonSize::S)
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell.reload_drawio_item(&reload_id, &reload_key, cx);
+                    })),
+            );
+    }
 
     if let Some(ref item) = selected {
         let copy_id = item.id.clone();
@@ -1877,6 +2110,52 @@ pub(crate) fn render_board_pane(
         bar
     });
 
+    // 3b. draw.io のページ切替（複数ページの時だけ）
+    let page_bar = match (selected.as_ref(), drawio_view.as_ref()) {
+        (Some(item), Some(view)) => match view.pages.as_ref() {
+            Ok(pages) if pages.len() > 1 => {
+                let mut bar = div()
+                    .id("board-drawio-pages")
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(logical_px(tokens::SPACING_S))
+                    .py(logical_px(4.0))
+                    .border_b_1()
+                    .border_color(to_rgba(theme.surface_border_subtle))
+                    .flex()
+                    .flex_row()
+                    .flex_nowrap()
+                    .items_center()
+                    .gap(logical_px(tokens::SPACING_XS))
+                    .overflow_x_scroll();
+                for (idx, page) in pages.iter().enumerate() {
+                    let item_id = item.id.clone();
+                    let variant = if idx == view.page_index {
+                        CreoButtonVariant::Secondary
+                    } else {
+                        CreoButtonVariant::Ghost
+                    };
+                    bar = bar.child(
+                        CreoButton::new(
+                            SharedString::from(format!("board-drawio-page-{idx}")),
+                            SharedString::from(truncate_label(&page.name, 24)),
+                        )
+                        .variant(variant)
+                        .size(CreoButtonSize::S)
+                        .on_click(cx.listener(
+                            move |shell, _ev, _win, cx| {
+                                shell.select_drawio_page(&item_id, idx, cx);
+                            },
+                        )),
+                    );
+                }
+                Some(bar)
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+
     // 4. Body (Empty / Pure GPUI Markdown / Pure GPUI Text / Lazy Child WebView Canvas)
     let body: AnyElement = match selected {
         None => div()
@@ -1908,7 +2187,7 @@ pub(crate) fn render_board_pane(
                         div()
                             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                             .text_color(to_rgba(theme.text_secondary))
-                            .child("Agent が show ツールで Markdown / HTML / SVG / Mermaid を送るとここに表示されます。"),
+                            .child("Agent が show ツールで Markdown / HTML / SVG / Mermaid / draw.io を送るとここに表示されます。"),
                     ),
             )
             .into_any_element(),
@@ -1978,8 +2257,35 @@ pub(crate) fn render_board_pane(
                 } else {
                     let init_err = shell.board_ui.webview_host.borrow().init_error.clone();
                     let host = shell.board_ui.webview_host.clone();
-                    let content_key = content_fingerprint(theme.id, &item);
-                    let wrapped_html = wrap_board_html(&item, kind, &theme);
+                    let (content_key, wrapped_html) = match drawio_view.as_ref() {
+                        Some(view) => {
+                            let render = shell
+                                .board_ui
+                                .drawio
+                                .renders
+                                .get(&view.render_key)
+                                .cloned()
+                                .unwrap_or(crate::drawio::DrawioRender::Pending);
+                            let html = drawio_body_html(&render, &view.pages, &theme);
+                            let state_tag = match render {
+                                crate::drawio::DrawioRender::Pending => "pending",
+                                crate::drawio::DrawioRender::Svg(_) => "svg",
+                                crate::drawio::DrawioRender::Unavailable(_) => "unavailable",
+                            };
+                            (
+                                format!(
+                                    "{}:{}:{state_tag}",
+                                    content_fingerprint(theme.id, &item),
+                                    view.render_key
+                                ),
+                                html,
+                            )
+                        }
+                        None => (
+                            content_fingerprint(theme.id, &item),
+                            wrap_board_html(&item, kind, &theme),
+                        ),
+                    };
 
                     let mut stage = div()
                         .flex_1()
@@ -2051,6 +2357,9 @@ pub(crate) fn render_board_pane(
     }
     if let Some(meta) = meta_bar {
         container = container.child(meta);
+    }
+    if let Some(bar) = page_bar {
+        container = container.child(bar);
     }
     container.child(body).into_any_element()
 }
@@ -2232,6 +2541,298 @@ impl VpShell {
     }
 }
 
+// ---------------------------------------------------------------------------
+// draw.io: 書き出し・元ファイル追従・外部起動・ピン留め（actions）
+// ---------------------------------------------------------------------------
+
+/// 表示する draw.io item の現在の姿（data）。元ファイルの最新内容があればそちらを使う。
+pub(crate) struct DrawioView {
+    pub(crate) content: String,
+    pub(crate) pages: Result<Vec<crate::drawio::DrawioPage>, String>,
+    pub(crate) page_index: usize,
+    pub(crate) render_key: String,
+}
+
+impl DrawioBoardState {
+    /// 元ファイルの見張りを止める（世代を進めると走っているループは次の周回で抜ける）。
+    pub(crate) fn stop_watch(&mut self) {
+        if self.watching.take().is_some() {
+            self.watch_gen = self.watch_gen.wrapping_add(1);
+        }
+    }
+
+    /// 書き出しを始めてよければ Pending を入れて true。書き出し中・済みのキーは false。
+    /// memo が上限に達したら、書き出し中（Pending）以外を捨てる（同じキーの二重書き出しを防ぐ）。
+    pub(crate) fn begin_render(&mut self, key: &str) -> bool {
+        if self.renders.contains_key(key) {
+            return false;
+        }
+        if self.renders.len() >= DRAWIO_RENDER_MEMO_LIMIT {
+            self.renders
+                .retain(|_, r| matches!(r, crate::drawio::DrawioRender::Pending));
+        }
+        self.renders
+            .insert(key.to_string(), crate::drawio::DrawioRender::Pending);
+        true
+    }
+
+    /// Reload: 最新内容は残したまま（古い item.content に戻して余分に書き出さない）、次の見張りで必ず読み直し、
+    /// 今のページの書き出し結果（書き出し中を除く）を捨ててやり直す。
+    pub(crate) fn invalidate(&mut self, item_id: &str, render_key: &str) {
+        if let Some(live) = self.live.get_mut(item_id) {
+            live.mtime = None;
+        }
+        if !matches!(
+            self.renders.get(render_key),
+            Some(crate::drawio::DrawioRender::Pending)
+        ) {
+            self.renders.remove(render_key);
+        }
+    }
+
+    /// board に無くなった item の状態を捨てる（元ファイルの全文を抱え続けない）。
+    pub(crate) fn retain_items(&mut self, alive: &std::collections::HashSet<&str>) {
+        self.live.retain(|id, _| alive.contains(id.as_str()));
+        self.page_by_item
+            .retain(|id, _| alive.contains(id.as_str()));
+    }
+
+    pub(crate) fn view(&self, item: &BoardItem) -> DrawioView {
+        let content = self
+            .live
+            .get(&item.id)
+            .map_or_else(|| item.content.clone(), |l| l.content.clone());
+        let pages = crate::drawio::parse_drawio_pages(&content);
+        let count = pages.as_ref().map_or(1, |p| p.len().max(1));
+        let page_index = self
+            .page_by_item
+            .get(&item.id)
+            .copied()
+            .unwrap_or(0)
+            .min(count - 1);
+        let render_key = crate::drawio::render_cache_key(&content, page_index);
+        DrawioView {
+            content,
+            pages,
+            page_index,
+            render_key,
+        }
+    }
+}
+
+impl VpShell {
+    /// まだ書き出していないページなら、バックグラウンドで SVG にする（UI スレッドは塞がない）。
+    pub(crate) fn ensure_drawio_render(
+        &mut self,
+        item: &BoardItem,
+        view: &DrawioView,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.board_ui.drawio.begin_render(&view.render_key) {
+            return;
+        }
+        let key = view.render_key.clone();
+        let content = view.content.clone();
+        let page_index = view.page_index;
+        let source = item.source_path.clone().map(std::path::PathBuf::from);
+        let job = self.runtime.rt_handle.spawn_blocking(move || {
+            let cli = crate::drawio::find_drawio_cli(
+                &crate::drawio::CliEnv::from_process(),
+                std::path::Path::is_file,
+            );
+            crate::drawio::render_page(
+                &content,
+                page_index,
+                source.as_deref(),
+                cli.as_deref(),
+                &drawio_cache_dir(),
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let render = job.await.unwrap_or_else(|e| {
+                crate::drawio::DrawioRender::Unavailable(format!("書き出しが中断されました: {e}"))
+            });
+            let _ = this.update(cx, |shell, cx| {
+                shell.board_ui.drawio.renders.insert(key, render);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 元ファイルを持つ draw.io item を表示している間、mtime を定期的に見て内容の変化に追従する。
+    pub(crate) fn ensure_drawio_watch(&mut self, item: &BoardItem, cx: &mut Context<Self>) {
+        let Some(path) = item.source_path.clone() else {
+            return;
+        };
+        let state = &mut self.board_ui.drawio;
+        if state.watching.as_deref() == Some(item.id.as_str()) {
+            return;
+        }
+        state.watching = Some(item.id.clone());
+        state.watch_gen = state.watch_gen.wrapping_add(1);
+        let generation = state.watch_gen;
+        let item_id = item.id.clone();
+        let rt = self.runtime.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let last = this
+                    .update(cx, |shell, _| {
+                        let open = shell.board_ui.open;
+                        let st = &mut shell.board_ui.drawio;
+                        if st.watch_gen != generation {
+                            return None;
+                        }
+                        if !open {
+                            // 閉じたら見張りを畳む（再び開いた時に張り直せるよう watching も外す）。
+                            st.watching = None;
+                            return None;
+                        }
+                        Some(st.live.get(&item_id).and_then(|l| l.mtime))
+                    })
+                    .ok()
+                    .flatten();
+                let Some(last_mtime) = last else {
+                    break;
+                };
+                let p = std::path::PathBuf::from(&path);
+                let changed = rt
+                    .spawn_blocking(move || crate::drawio::read_source_if_changed(&p, last_mtime))
+                    .await;
+                if let Ok(Ok(Some((mtime, content)))) = changed {
+                    let id = item_id.clone();
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.board_ui.drawio.live.insert(
+                            id,
+                            DrawioLiveSource {
+                                mtime: Some(mtime),
+                                content,
+                            },
+                        );
+                        cx.notify();
+                    });
+                }
+                cx.background_executor().timer(DRAWIO_WATCH_INTERVAL).await;
+            }
+        })
+        .detach();
+    }
+
+    /// Reload: 元ファイルを次の見張りで必ず読み直す。
+    pub(crate) fn reload_drawio_item(
+        &mut self,
+        item_id: &str,
+        render_key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let state = &mut self.board_ui.drawio;
+        state.invalidate(item_id, render_key);
+        // 見張りを張り直して即時に読む（古い見張りは世代違いで止まる）。
+        state.stop_watch();
+        cx.notify();
+    }
+
+    pub(crate) fn select_drawio_page(
+        &mut self,
+        item_id: &str,
+        page: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.board_ui
+            .drawio
+            .page_by_item
+            .insert(item_id.to_string(), page);
+        cx.notify();
+    }
+
+    /// 外部の draw.io（無ければ OS の関連付け）で開く。
+    pub(crate) fn open_in_drawio_app(&self, path: std::path::PathBuf) {
+        self.runtime.rt_handle.spawn_blocking(move || {
+            if let Err(err) = crate::drawio::open_externally(&path) {
+                tracing::warn!(path = %path.display(), %err, "draw.io で開けませんでした");
+            }
+        });
+    }
+
+    /// `.drawio` ファイルをアクティブな lane の Board に図版として貼り、Board を開いて選択する。
+    pub(crate) fn pin_drawio_file_to_board(
+        &mut self,
+        full_path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, lane)) = super::workspace::find_active_lane_in(&self.ui.sidebar_state)
+            .map(|(r, l)| (r.to_string(), l.clone()))
+        else {
+            tracing::debug!("drawio pin skip — active lane 無し");
+            return;
+        };
+        let lane_addr = lane.address.key();
+        let lane_arg = board_rpc_lane_arg(&lane.address.name);
+        let read_path = full_path.clone();
+        let job = self
+            .runtime
+            .rt_handle
+            .spawn_blocking(move || std::fs::read_to_string(&read_path));
+        cx.spawn(async move |this, cx| {
+            let xml = match job.await {
+                Ok(Ok(xml)) => xml,
+                Ok(Err(e)) => {
+                    tracing::warn!(path = %full_path.display(), %e, "drawio を読めません");
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(%e, "drawio 読み込みが中断されました");
+                    return;
+                }
+            };
+            let title = full_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned());
+            let body = drawio_show_body(&xml, &full_path, title, lane_arg);
+            let _ = this.update(cx, |shell, cx| {
+                // 新しい item へ cursor が移るので、lane の手動選択は外して追従させる。
+                shell.board_ui.selected_item_by_lane.remove(&lane_addr);
+                crate::app::dispatch_window_event(
+                    crate::events::AppEvent::BoardMutate {
+                        method: "show".to_string(),
+                        body,
+                    },
+                    &mut shell.ui,
+                    &shell.runtime,
+                );
+                shell.open_board(cx);
+            });
+        })
+        .detach();
+    }
+}
+
+/// daemon `show` に渡す drawio の RepoMessage（`protocol::RepoMessage::Show` + `Content::Drawio` の wire 形）。
+#[must_use]
+pub fn drawio_show_body(
+    xml: &str,
+    source_path: &std::path::Path,
+    title: Option<String>,
+    lane: Option<String>,
+) -> Value {
+    let mut body = serde_json::json!({
+        "type": "show",
+        "pane_id": "main",
+        "content": { "drawio": {
+            "xml": xml,
+            "source_path": source_path.to_string_lossy(),
+        } },
+        "append": false,
+    });
+    if let Some(title) = title {
+        body["title"] = Value::String(title);
+    }
+    if let Some(lane) = lane {
+        body["lane"] = Value::String(lane);
+    }
+    body
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2245,6 +2846,7 @@ mod tests {
             title: None,
             created_at: "2026-12-10T10:00:00Z".into(),
             updated_at: None,
+            source_path: None,
         }
     }
 
@@ -2543,6 +3145,245 @@ mod tests {
     // -----------------------------------------------------------------------
     // サムネ帯（フィルムストリップ）: 構造シルエット分類・サブラベル・Cursor 減光
     // -----------------------------------------------------------------------
+
+    // --- draw.io -----------------------------------------------------------
+
+    const DRAWIO_XML: &str = r#"<mxfile><diagram id="a" name="Overview"/><diagram id="b" name="&lt;Detail&gt;"/></mxfile>"#;
+
+    #[test]
+    fn snapshot_keeps_drawio_source_path() {
+        let snap = parse_board_snapshot(&serde_json::json!({
+            "items": [
+                {"id": "d", "content": DRAWIO_XML, "contentType": "drawio", "createdAt": "t",
+                 "sourcePath": "/r/docs/flow.drawio"},
+                {"id": "m", "content": "x", "contentType": "markdown", "createdAt": "t"}
+            ]
+        }));
+        assert_eq!(
+            snap.items[0].source_path.as_deref(),
+            Some("/r/docs/flow.drawio")
+        );
+        assert!(snap.items[1].source_path.is_none(), "旧 item は path 無し");
+    }
+
+    #[test]
+    fn drawio_items_render_in_webview_as_diagram_named_draw_io() {
+        let item = sample_item("d", "drawio", DRAWIO_XML);
+        assert_eq!(
+            classify_render_mode(&item),
+            BoardRenderMode::ChildWebView(BoardWebViewKind::Drawio)
+        );
+        assert_eq!(classify_board_thumbnail(&item), BoardThumbnailKind::Diagram);
+        assert_eq!(content_type_badge(&item), "Draw.io");
+        assert_eq!(board_thumbnail_sublabel(&item), "Draw.io");
+        // XML 本文の `--- ` / `+++ ` 風の行で Diff に化けない
+        let tricky = sample_item("d2", "drawio", "--- a\n+++ b\n<mxfile/>");
+        assert_eq!(
+            classify_board_thumbnail(&tricky),
+            BoardThumbnailKind::Diagram
+        );
+    }
+
+    #[test]
+    fn drawio_stage_embeds_svg_as_image_not_inline_markup() {
+        let theme = CreoTheme::MINT_DARK;
+        let html = drawio_stage_html(
+            &crate::drawio::DrawioRender::Svg("<svg><script>alert(1)</script></svg>".into()),
+            &theme,
+        );
+        assert!(html.contains("data:image/svg+xml;base64,"));
+        assert!(!html.contains("<svg><script>"), "SVG を DOM に直挿ししない");
+        assert!(html.contains(CONTENT_SECURITY_POLICY), "CSP を保つ");
+        for control in ["vp-zoom-in", "vp-zoom-out", "vp-zoom-fit", "vp-zoom-reset"] {
+            assert!(html.contains(control), "{control} が無い");
+        }
+    }
+
+    #[test]
+    fn drawio_notice_lists_escaped_pages_and_reason() {
+        let theme = CreoTheme::MINT_DARK;
+        let html = drawio_notice_html(
+            &crate::drawio::parse_drawio_pages(DRAWIO_XML).unwrap(),
+            "draw.io デスクトップアプリが見つかりません",
+            &theme,
+        );
+        assert!(html.contains("Overview"));
+        assert!(html.contains("&lt;Detail&gt;"), "ページ名は escape する");
+        assert!(html.contains("draw.io デスクトップアプリが見つかりません"));
+        assert!(html.contains(CONTENT_SECURITY_POLICY));
+    }
+
+    #[test]
+    fn drawio_show_body_matches_daemon_show_wire_shape() {
+        let body = drawio_show_body(
+            "<mxfile/>",
+            std::path::Path::new("/r/docs/a.drawio"),
+            Some("a.drawio".into()),
+            Some("drawio-support".into()),
+        );
+        assert_eq!(body["type"], "show");
+        assert_eq!(body["content"]["drawio"]["xml"], "<mxfile/>");
+        assert_eq!(body["content"]["drawio"]["source_path"], "/r/docs/a.drawio");
+        assert_eq!(body["title"], "a.drawio");
+        assert_eq!(body["lane"], "drawio-support");
+        let lead = drawio_show_body("<mxfile/>", std::path::Path::new("/a.drawio"), None, None);
+        assert!(
+            lead.get("lane").is_none(),
+            "lead は lane を省く（旧 consumer の main 扱い）"
+        );
+    }
+
+    #[test]
+    fn drawio_view_prefers_live_source_and_clamps_page() {
+        let mut state = DrawioBoardState::default();
+        let item = sample_item("d", "drawio", DRAWIO_XML);
+        let v = state.view(&item);
+        assert_eq!(v.pages.as_ref().unwrap().len(), 2);
+        assert_eq!(v.page_index, 0);
+
+        state.page_by_item.insert("d".into(), 9);
+        assert_eq!(
+            state.view(&item).page_index,
+            1,
+            "範囲外のページは末尾に寄せる"
+        );
+
+        state.live.insert(
+            "d".into(),
+            DrawioLiveSource {
+                mtime: Some(std::time::SystemTime::UNIX_EPOCH),
+                content: r#"<mxfile><diagram name="only"/></mxfile>"#.into(),
+            },
+        );
+        let v = state.view(&item);
+        assert_eq!(
+            v.pages.as_ref().unwrap()[0].name,
+            "only",
+            "元ファイルの最新内容を使う"
+        );
+        assert_eq!(v.page_index, 0);
+        assert_ne!(
+            v.render_key,
+            crate::drawio::render_cache_key(DRAWIO_XML, 0),
+            "内容が変われば書き出しキーも変わる"
+        );
+
+        let broken = sample_item("x", "drawio", "<mxfile");
+        let v = DrawioBoardState::default().view(&broken);
+        assert!(v.pages.is_err());
+        assert_eq!(v.page_index, 0);
+    }
+
+    #[test]
+    fn drawio_body_prefers_svg_even_if_pages_cannot_be_listed() {
+        use crate::drawio::DrawioRender;
+        let theme = CreoTheme::MINT_DARK;
+        let svg = DrawioRender::Svg("<svg/>".into());
+        let html = drawio_body_html(&svg, &Err("XML を読めません".into()), &theme);
+        assert!(
+            html.contains("data:image/svg+xml;base64,"),
+            "描けた SVG を優先する"
+        );
+
+        let na = DrawioRender::Unavailable("CLI なし".into());
+        let pages = crate::drawio::parse_drawio_pages(DRAWIO_XML);
+        let html = drawio_body_html(&na, &pages, &theme);
+        assert!(html.contains("CLI なし") && html.contains("Overview"));
+        let html = drawio_body_html(&na, &Err("XML を読めません".into()), &theme);
+        assert!(html.contains("XML を読めません"));
+        let html = drawio_body_html(&DrawioRender::Pending, &pages, &theme);
+        assert!(html.contains("書き出しています"));
+    }
+
+    #[test]
+    fn render_memo_overflow_keeps_in_flight_exports() {
+        use crate::drawio::DrawioRender;
+        let mut state = DrawioBoardState::default();
+        state.renders.insert("busy".into(), DrawioRender::Pending);
+        for i in 0..DRAWIO_RENDER_MEMO_LIMIT {
+            state
+                .renders
+                .insert(format!("done{i}"), DrawioRender::Svg(String::new()));
+        }
+        assert!(state.begin_render("new"), "新しいキーは書き出しを始める");
+        assert_eq!(
+            state.renders.get("busy"),
+            Some(&DrawioRender::Pending),
+            "書き出し中は消さない（同じキーの二重書き出しを防ぐ）"
+        );
+        assert!(!state.renders.contains_key("done0"));
+        assert!(
+            !state.begin_render("busy"),
+            "書き出し中のキーは二度始めない"
+        );
+        assert!(!state.begin_render("new"));
+    }
+
+    #[test]
+    fn reload_keeps_live_content_but_forces_reread_and_rerender() {
+        use crate::drawio::DrawioRender;
+        let mut state = DrawioBoardState::default();
+        state.live.insert(
+            "d".into(),
+            DrawioLiveSource {
+                mtime: Some(std::time::SystemTime::UNIX_EPOCH),
+                content: "<mxfile>new</mxfile>".into(),
+            },
+        );
+        state
+            .renders
+            .insert("k".into(), DrawioRender::Unavailable("失敗".into()));
+        state.renders.insert("busy".into(), DrawioRender::Pending);
+        state.invalidate("d", "k");
+        let live = state
+            .live
+            .get("d")
+            .expect("最新内容は残す（古い item.content に戻さない）");
+        assert_eq!(live.content, "<mxfile>new</mxfile>");
+        assert!(live.mtime.is_none(), "次の見張りで必ず読み直す");
+        assert!(
+            !state.renders.contains_key("k"),
+            "失敗した書き出しをやり直す"
+        );
+        state.invalidate("d", "busy");
+        assert_eq!(
+            state.renders.get("busy"),
+            Some(&DrawioRender::Pending),
+            "書き出し中は消さない"
+        );
+    }
+
+    #[test]
+    fn drawio_state_forgets_items_that_left_the_board() {
+        let mut state = DrawioBoardState::default();
+        for id in ["keep", "gone"] {
+            state.page_by_item.insert(id.into(), 1);
+            state.live.insert(
+                id.into(),
+                DrawioLiveSource {
+                    mtime: Some(std::time::SystemTime::UNIX_EPOCH),
+                    content: "x".into(),
+                },
+            );
+        }
+        state.retain_items(&std::collections::HashSet::from(["keep"]));
+        assert!(state.live.contains_key("keep") && !state.live.contains_key("gone"));
+        assert!(
+            state.page_by_item.contains_key("keep") && !state.page_by_item.contains_key("gone")
+        );
+    }
+
+    #[test]
+    fn drawio_export_without_render_state_shows_page_notice() {
+        let theme = CreoTheme::MINT_DARK;
+        let html = build_export_html(&sample_item("d", "drawio", DRAWIO_XML), &theme);
+        assert!(html.contains("Overview"));
+        let broken = build_export_html(&sample_item("d", "drawio", "<mxfile"), &theme);
+        assert!(
+            broken.contains("XML を読めません"),
+            "不正 XML でも panic しない"
+        );
+    }
 
     fn titled(mut item: BoardItem, title: &str) -> BoardItem {
         item.title = Some(title.into());

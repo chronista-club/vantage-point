@@ -1974,12 +1974,25 @@ impl VpShell {
             buffer::MarkdownLinkTarget::ExternalUrl(target) => {
                 self.open_external_url(target);
             }
-            buffer::MarkdownLinkTarget::FilePath { path, .. } => {
+            buffer::MarkdownLinkTarget::FilePath { path, line } => {
                 if let Some((lane_addr, rel_path)) =
                     self.resolve_file_link_in_active_lane(preferred_lane, &path)
                 {
-                    self.reveal_tool(rrail::RrailTab::Code, cx);
-                    self.open_code_file(lane_addr, rel_path, cx);
+                    match crate::drawio::file_link_action(&path, line) {
+                        // `.drawio` で行指定なし → 図版として Board に貼る
+                        crate::drawio::FileLinkAction::PinDrawioToBoard => {
+                            if let Some(cwd) = crate::app::lane_view::lookup_lane_cwd_by_address(
+                                &self.ui.sidebar_state,
+                                &lane_addr,
+                            ) {
+                                self.pin_drawio_file_to_board(cwd.join(&rel_path), cx);
+                            }
+                        }
+                        crate::drawio::FileLinkAction::OpenCode => {
+                            self.reveal_tool(rrail::RrailTab::Code, cx);
+                            self.open_code_file(lane_addr, rel_path, cx);
+                        }
+                    }
                 } else {
                     tracing::debug!(
                         path = %path.display(),

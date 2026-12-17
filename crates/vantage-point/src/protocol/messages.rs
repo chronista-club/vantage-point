@@ -9,6 +9,13 @@ pub enum Content {
     Markdown(String),
     Html(String),
     Url(String),
+    /// draw.io（`.drawio`）の `<mxfile>` XML。元ファイルの path があれば Board が外部の draw.io で開き、
+    /// 保存後の内容に追従する。旧 daemon はこの variant を知らないので `Invalid RepoMessage` で明示的に拒む。
+    Drawio {
+        xml: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_path: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,6 +30,9 @@ pub struct BoardItem {
     // 更新時刻の無い旧 item は createdAt で表示できるよう、optional にする。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    /// 元ファイルの絶対 path（現状は drawio item だけが持つ）。無い item は wire から省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +121,45 @@ mod tests {
         assert!(json.contains(r#""type":"show""#));
         assert!(json.contains(r#""title":"設計書""#));
         assert!(json.contains(r#""pane_id":"design""#));
+    }
+
+    #[test]
+    fn drawio_content_roundtrips_with_optional_source_path() {
+        let c: Content =
+            serde_json::from_str(r#"{"drawio":{"xml":"<mxfile/>","source_path":"/a.drawio"}}"#)
+                .unwrap();
+        match &c {
+            Content::Drawio { xml, source_path } => {
+                assert_eq!(xml, "<mxfile/>");
+                assert_eq!(source_path.as_deref(), Some("/a.drawio"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let c: Content = serde_json::from_str(r#"{"drawio":{"xml":"<mxfile/>"}}"#).unwrap();
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(
+            !json.contains("source_path"),
+            "None は wire から省く: {json}"
+        );
+    }
+
+    #[test]
+    fn board_item_source_path_is_optional_and_camel_case() {
+        let old: BoardItem = serde_json::from_str(
+            r#"{"id":"1","content":"x","contentType":"markdown","createdAt":"t"}"#,
+        )
+        .unwrap();
+        assert!(
+            old.source_path.is_none(),
+            "旧 item は sourcePath 無しで読める"
+        );
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(!json.contains("sourcePath"));
+        let new: BoardItem = serde_json::from_str(
+            r#"{"id":"1","content":"x","contentType":"drawio","createdAt":"t","sourcePath":"/a.drawio"}"#,
+        )
+        .unwrap();
+        assert_eq!(new.source_path.as_deref(), Some("/a.drawio"));
     }
 
     #[test]

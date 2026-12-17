@@ -147,14 +147,17 @@ fn classify_extension(rel_path: &str) -> FileKind {
         _ => "",
     };
 
+    // `.drawio.svg` は図を埋め込んだ XML。R-Rail `Code` で本文を見せ、Board への導線を出す。
+    if crate::drawio::is_drawio_path(basename) {
+        return FileKind::Text;
+    }
     match ext {
         "md" | "markdown" => FileKind::Markdown,
         "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "toml" | "json" | "yaml" | "yml"
         | "txt" | "py" | "go" | "rb" | "sh" | "zsh" | "bash" | "css" | "scss" | "html" | "htm"
         | "kdl" | "lock" | "sql" | "nix" | "swift" | "kt" | "java" | "c" | "h" | "cpp" | "hpp"
-        | "vue" | "svelte" | "ini" | "conf" | "env" | "fish" | "ps1" | "bat" | "cmd" => {
-            FileKind::Text
-        }
+        | "vue" | "svelte" | "ini" | "conf" | "env" | "fish" | "ps1" | "bat" | "cmd" | "xml"
+        | "drawio" => FileKind::Text,
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" => FileKind::Image,
         "pdf" => FileKind::Unsupported("pdf (v1 未対応)".into()),
         _ => match basename {
@@ -309,6 +312,41 @@ mod tests {
             classify_extension("noext"),
             FileKind::Unsupported(_)
         ));
+    }
+
+    #[test]
+    fn drawio_and_xml_are_text_so_code_can_show_the_xml() {
+        assert!(matches!(
+            classify_extension("docs/flow.drawio"),
+            FileKind::Text
+        ));
+        assert!(matches!(classify_extension("FLOW.DRAWIO"), FileKind::Text));
+        assert!(matches!(
+            classify_extension("flow.drawio.xml"),
+            FileKind::Text
+        ));
+        assert!(matches!(classify_extension("pom.xml"), FileKind::Text));
+        // `.drawio.svg` は図を埋め込んだ XML なので本文表示する。素の `.svg` は従来どおり画像。
+        assert!(matches!(
+            classify_extension("flow.drawio.svg"),
+            FileKind::Text
+        ));
+        assert!(matches!(classify_extension("icon.svg"), FileKind::Image));
+    }
+
+    #[test]
+    fn read_drawio_returns_xml_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        touch(
+            tmp.path(),
+            "a.drawio",
+            b"<mxfile><diagram name=\"p\"/></mxfile>",
+        );
+        let v = read_file(tmp.path(), "a.drawio");
+        assert_eq!(
+            v["text"],
+            serde_json::json!("<mxfile><diagram name=\"p\"/></mxfile>")
+        );
     }
 
     #[test]
