@@ -37,7 +37,7 @@ pub enum ChainCommands {
         /// 構成（auto は Cargo.toml → package.json の順に検出）
         #[arg(long, default_value = "auto", value_parser = ["auto", "rust", "node", "minimal"])]
         preset: String,
-        /// 出力先（repo 相対）。`.vp/chains` を選ぶと `.vp.kdl` は変えない
+        /// 出力先（repo 相対）。`.vp/chains` または `.vp/tasks` を選ぶと `.vp.kdl` は変えない
         #[arg(long, default_value = init::DEFAULT_DIR)]
         dir: String,
         #[arg(long)]

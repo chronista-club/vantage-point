@@ -80,7 +80,7 @@ pub struct ChainParams {
     /// init: 構成（auto | rust | node | minimal、既定 auto）
     #[serde(default)]
     pub preset: Option<String>,
-    /// init: 出力先（repo 相対、既定 `scripts/chains`。`.vp/chains` なら `.vp.kdl` は変えない）
+    /// init: 出力先（repo 相対、既定 `scripts/chains`。`.vp/chains` または `.vp/tasks` なら `.vp.kdl` は変えない）
     #[serde(default)]
     pub dir: Option<String>,
     /// init: 何も書かず計画だけを返す

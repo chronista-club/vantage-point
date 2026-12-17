@@ -312,11 +312,11 @@ scan が 75 で止まり、Resume 後の 2 周目が承認印（`<VP_CHAIN_STATE
 
 **書き出しの安全**:
 
-- 出力先は repo 相対の directory のみ（空・絶対・`..`・`.luau` / `.rb` で終わる名前・英数字と `. / _ -` 以外・空や `.` の部分・`-` で始まる部分（ruby の option になる）・`.vp/chains` と `.vp/tasks` 以外の `.vp/` を拒否）。既存の祖先が symlink で repo の外へ出ていれば書かない
+- 出力先は repo 相対の directory のみ（空・絶対・`..`・`.luau` / `.rb` で終わる名前（大文字小文字を問わない）・英数字と `. / _ -` 以外・空や `.` の部分・`-` で始まる部分（ruby の option になる）・`.vp/chains` と `.vp/tasks` 以外の `.vp/` を拒否）。既存の祖先が symlink（壊れた symlink を含む）で repo の外へ出ているか通常のファイルであれば、`--dry-run` でも書く前に拒否する
 - 書き出す前に、全 `.luau` を `compile_chain_spec` と `Topology::from_phases` に通す。通らなければ 1 byte も書かずにエラー（生成側のバグを実行時ではなく生成時に落とす）
 - 既存のファイルは、中身が同じなら `unchanged`、違えば `--force` が無い限り `skipped_exists`（利用者のカスタマイズを守る）。`--force` で `updated`
 - `--dry-run` は何も書かず、作る・更新するファイル・`.vp.kdl` の追記・Chain ID を同じ形で報告する
-- `<dir>` が `.vp/chains` / `.vp/tasks` のときは discover が自動で拾うので `.vp.kdl` を触らない。それ以外は `.vp.kdl` の**末尾に未登録の `chain "<path>"` だけ**を追記する。既存の `name` / `icon` / `creo { atlas }` / コメント / 既存の `chain` は 1 byte も変えない（`parse_manifest` で登録済みを判定し、保存は一時ファイル → rename）。壊れた `.vp.kdl`（KDL として読めない・不正な `chain` node がある）は何も書かずにエラー。登録済みの照合は `./` や重複スラッシュを正規化して行う。一時ファイルは `create_new` で作り、置かれた symlink 越しに repo の外へ書かない。run の状態ファイルと違い、ここだけは club-kdl で再構築せず文字列の追記にしている（再構築するとコメントと並びを失うため。追記する path は検査済みの文字だけ）
+- `<dir>` が `.vp/chains` / `.vp/tasks` のときは discover が自動で拾うので `.vp.kdl` を触らない。それ以外は `.vp.kdl` の**末尾に未登録の `chain "<path>"` だけ**を追記する。既存の `name` / `icon` / `creo { atlas }` / コメント / 既存の `chain` は 1 byte も変えない（`parse_manifest` で登録済みを判定し、保存は一時ファイル → rename）。`.vp.kdl` 自体が通常ファイルではない（symlink 等）・上限（`MAX_MANIFEST_BYTES`）を超える・壊れている（KDL として読めない・不正な `chain` node がある）場合は何も書かずにエラー。登録済みの照合と `manifest.added` の算出は `./` や重複スラッシュを正規化した同一計算で行う。一時ファイルは `.luau` / `.rb` を書く前に `create_new` で確保し、置かれた symlink 越しに repo の外へ書かない。run の状態ファイルと違い、ここだけは club-kdl で再構築せず文字列の追記にしている（再構築するとコメントと並びを失うため。追記する path は検査済みの文字だけ）
 
 終了の報告（`--json`）: `dry_run` / `preset` / `dir` / `chains`（id の列）/ `files[]`（`path` / `kind: chain|helper` / `action: created|updated|skipped_exists|unchanged`）/ `manifest`（`path` / `action` / `added[]`、`.vp/chains` / `.vp/tasks` のときは `null`）。
 

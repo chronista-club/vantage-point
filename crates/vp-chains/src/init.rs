@@ -342,7 +342,8 @@ fn normalize_dir(dir: &str) -> Result<String, String> {
     let ok_chars = d
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'/' | b'_' | b'-'));
-    let file_like = d.ends_with(".luau") || d.ends_with(".rb");
+    let lower = d.to_ascii_lowercase();
+    let file_like = lower.ends_with(".luau") || lower.ends_with(".rb");
     // 空・`.` の部分は別名になり、`-` で始まる部分は helper の path が ruby の option に化ける
     let odd_segment = d
         .split('/')
@@ -427,8 +428,12 @@ fn norm_rel(p: &str) -> String {
         .join("/")
 }
 
-/// `.vp.kdl` の末尾に足す文（未登録の `chain` だけ）。全部登録済みなら `None`。既存の中身は 1 バイトも変えない。
-pub fn manifest_additions(existing: &str, paths: &[String]) -> Result<Option<String>, String> {
+/// `.vp.kdl` の末尾に足す文と、今回追記する `chain` path 一覧（未登録のものだけ）。
+/// 全部登録済みなら `None`。既存の中身は 1 バイトも変えない。
+pub fn manifest_additions(
+    existing: &str,
+    paths: &[String],
+) -> Result<Option<(String, Vec<String>)>, String> {
     let manifest = vp_paths::manifest::parse_manifest(existing)
         .map_err(|e| format!(".vp.kdl を読めない: {e}"))?;
     // 不正な chain があると parse は chains を空にして Ok を返す。そのまま足すと登録が重複する
@@ -438,9 +443,10 @@ pub fn manifest_additions(existing: &str, paths: &[String]) -> Result<Option<Str
         ));
     }
     let registered: BTreeSet<String> = manifest.chains.iter().map(|c| norm_rel(c)).collect();
-    let missing: Vec<&String> = paths
+    let missing: Vec<String> = paths
         .iter()
         .filter(|p| !registered.contains(&norm_rel(p)))
+        .cloned()
         .collect();
     if missing.is_empty() {
         return Ok(None);
@@ -453,10 +459,16 @@ pub fn manifest_additions(existing: &str, paths: &[String]) -> Result<Option<Str
         out.push('\n');
     }
     out.push_str("// `vp chain init` が登録（design 98）\n");
-    for p in missing {
+    for p in &missing {
         out.push_str(&format!("chain \"{p}\"\n"));
     }
-    Ok(Some(out))
+    if out.len() as u64 > vp_paths::manifest::MAX_MANIFEST_BYTES {
+        return Err(format!(
+            ".vp.kdl が大きすぎる（上限 {} bytes）",
+            vp_paths::manifest::MAX_MANIFEST_BYTES
+        ));
+    }
+    Ok(Some((out, missing)))
 }
 
 // ── actions ──────────────────────────────────────────────────────────────────────────────────
@@ -526,26 +538,65 @@ pub fn gather_facts(root: &Path) -> ProjectFacts {
     facts
 }
 
-/// 既存の祖先が symlink で repo の外へ出ていないか（まだ無い部分は見ない）。
+/// 既存の祖先が通常の directory（または repo 内の directory を指す symlink）であることを確かめる。
+/// 壊れた symlink・repo 外を指す symlink・通常ファイルが途中にあれば書く前に拒否する。
 fn ensure_inside(root: &Path, rel: &str) -> Result<(), String> {
     let canon_root = dunce::canonicalize(root).map_err(|e| e.to_string())?;
     let mut cur = root.to_path_buf();
     for seg in rel.split('/') {
         cur.push(seg);
-        if cur.exists() {
-            let c = dunce::canonicalize(&cur).map_err(|e| e.to_string())?;
-            if !c.starts_with(&canon_root) {
-                return Err(format!("'{rel}' が repo の外を指している（symlink）"));
+        match std::fs::symlink_metadata(&cur) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(format!("'{rel}' を確認できない: {e}")),
+            Ok(_) => {
+                let c = dunce::canonicalize(&cur).map_err(|e| {
+                    format!("'{rel}' の途中に壊れた symlink または解決できない path がある: {e}")
+                })?;
+                if !c.starts_with(&canon_root) {
+                    return Err(format!("'{rel}' が repo の外を指している（symlink）"));
+                }
+                if !c.is_dir() {
+                    return Err(format!("'{rel}' の途中が directory ではない"));
+                }
             }
         }
     }
     Ok(())
 }
 
+/// `<repo_root>/.vp.kdl` を安全に読む（存在しなければ `Ok(None)`）。
+/// symlink・FIFO/device・[`vp_paths::manifest::MAX_MANIFEST_BYTES`] 超過は書く前に拒否する。
+fn read_existing_manifest(root: &Path) -> Result<Option<String>, String> {
+    let mpath = root.join(vp_paths::manifest::MANIFEST_FILE);
+    let meta = match std::fs::symlink_metadata(&mpath) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!(".vp.kdl を確認できない: {e}")),
+        Ok(m) => m,
+    };
+    if !meta.is_file() {
+        return Err(".vp.kdl が通常のファイルではない（symlink 等は上書きしない）".to_string());
+    }
+    let file = std::fs::File::open(&mpath).map_err(|e| format!(".vp.kdl を読めない: {e}"))?;
+    let mut content = String::new();
+    std::io::Read::read_to_string(
+        &mut std::io::Read::take(file, vp_paths::manifest::MAX_MANIFEST_BYTES + 1),
+        &mut content,
+    )
+    .map_err(|e| format!(".vp.kdl を読めない: {e}"))?;
+    if content.len() as u64 > vp_paths::manifest::MAX_MANIFEST_BYTES {
+        return Err(format!(
+            ".vp.kdl が大きすぎる（上限 {} bytes）",
+            vp_paths::manifest::MAX_MANIFEST_BYTES
+        ));
+    }
+    Ok(Some(content))
+}
+
 fn decide(root: &Path, f: &PlannedFile, force: bool) -> Result<FileAction, String> {
     let path = root.join(&f.path);
     match std::fs::symlink_metadata(&path) {
-        Err(_) => Ok(FileAction::Created),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(FileAction::Created),
+        Err(e) => Err(format!("{} を確認できない: {e}", f.path)),
         Ok(m) if m.is_file() => {
             let same = std::fs::read_to_string(&path).is_ok_and(|t| t == f.content);
             Ok(if same {
@@ -580,32 +631,18 @@ pub fn init_repo(root: &Path, opts: &InitOptions) -> Result<InitReport, String> 
     let (manifest_report, manifest_new) = if is_auto_discovered(&plan.dir) {
         (None, None)
     } else {
-        let mpath = root.join(vp_paths::manifest::MANIFEST_FILE);
-        let existing = match std::fs::read_to_string(&mpath) {
-            Ok(t) => Some(t),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(format!(".vp.kdl を読めない: {e}")),
-        };
+        let existing = read_existing_manifest(root)?;
         let paths: Vec<String> = plan
             .files
             .iter()
             .filter(|f| f.kind == FileKind::Chain)
             .map(|f| f.path.clone())
             .collect();
-        let new = manifest_additions(existing.as_deref().unwrap_or(""), &paths)?;
-        let added: Vec<String> = match &new {
-            Some(_) => {
-                let reg = vp_paths::manifest::parse_manifest(existing.as_deref().unwrap_or(""))
-                    .map(|m| m.chains)
-                    .unwrap_or_default();
-                paths.into_iter().filter(|p| !reg.contains(p)).collect()
-            }
-            None => Vec::new(),
-        };
-        let action = match (&new, existing.is_some()) {
-            (None, _) => FileAction::Unchanged,
-            (Some(_), false) => FileAction::Created,
-            (Some(_), true) => FileAction::Updated,
+        let additions = manifest_additions(existing.as_deref().unwrap_or(""), &paths)?;
+        let (new_text, added, action) = match (additions, existing.is_some()) {
+            (None, _) => (None, Vec::new(), FileAction::Unchanged),
+            (Some((text, added)), false) => (Some(text), added, FileAction::Created),
+            (Some((text, added)), true) => (Some(text), added, FileAction::Updated),
         };
         (
             Some(ManifestReport {
@@ -613,31 +650,53 @@ pub fn init_repo(root: &Path, opts: &InitOptions) -> Result<InitReport, String> 
                 action,
                 added,
             }),
-            new,
+            new_text,
         )
     };
 
     if !opts.dry_run {
-        for (f, action) in &files {
-            if matches!(action, FileAction::Created | FileAction::Updated) {
-                let path = root.join(&f.path);
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", f.path))?;
-                }
-                std::fs::write(&path, &f.content).map_err(|e| format!("{}: {e}", f.path))?;
-            }
-        }
-        if let Some(text) = manifest_new {
-            let target = root.join(vp_paths::manifest::MANIFEST_FILE);
-            // create_new（O_EXCL）は symlink を辿らない。固定名だと置かれた symlink 越しに repo の外へ書ける
+        // `.vp.kdl` の一時ファイルを先に確定させてから `.luau`/`.rb` を書く（一時ファイルの衝突や
+        // 置かれた symlink による失敗で半端な書き出しを残さない）
+        let staged_manifest = if let Some(text) = manifest_new {
             let tmp = root.join(format!(".vp.kdl.init-tmp-{}", std::process::id()));
+            // create_new（O_EXCL）は symlink を辿らない。置かれた symlink 越しに repo の外へ書けない
             let wrote = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&tmp)
-                .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))
-                .and_then(|()| std::fs::rename(&tmp, &target));
+                .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
             if let Err(e) = wrote {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!(".vp.kdl: {e}"));
+            }
+            Some(tmp)
+        } else {
+            None
+        };
+
+        for (f, action) in &files {
+            if matches!(action, FileAction::Created | FileAction::Updated) {
+                let path = root.join(&f.path);
+                if let Some(parent) = path.parent()
+                    && let Err(e) = std::fs::create_dir_all(parent)
+                {
+                    if let Some(tmp) = &staged_manifest {
+                        let _ = std::fs::remove_file(tmp);
+                    }
+                    return Err(format!("{}: {e}", f.path));
+                }
+                if let Err(e) = std::fs::write(&path, &f.content) {
+                    if let Some(tmp) = &staged_manifest {
+                        let _ = std::fs::remove_file(tmp);
+                    }
+                    return Err(format!("{}: {e}", f.path));
+                }
+            }
+        }
+
+        if let Some(tmp) = staged_manifest {
+            let target = root.join(vp_paths::manifest::MANIFEST_FILE);
+            if let Err(e) = std::fs::rename(&tmp, &target) {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(format!(".vp.kdl: {e}"));
             }
@@ -867,6 +926,8 @@ mod tests {
             "../out",
             "a/../../b",
             "scripts/chains/x.luau",
+            "scripts/chains/X.LUAU",
+            "scripts/chains/helper.RB",
             // ruby の option になりうる / 正規化で別名になる / `.vp/` の規約外
             "-r./x",
             "a/-r",
@@ -892,10 +953,11 @@ mod tests {
             "scripts/chains/check.luau".to_string(),
             "scripts/chains/test.luau".to_string(),
         ];
-        let out = manifest_additions(existing, &paths).unwrap().unwrap();
+        let (out, added) = manifest_additions(existing, &paths).unwrap().unwrap();
         assert!(out.starts_with(existing), "既存の中身は 1 バイトも変えない");
         assert!(out.contains("chain \"scripts/chains/test.luau\""));
         assert_eq!(out.matches("scripts/chains/check.luau").count(), 1);
+        assert_eq!(added, vec!["scripts/chains/test.luau".to_string()]);
         // 全部登録済みなら追記なし
         assert_eq!(manifest_additions(&out, &paths).unwrap(), None);
     }
@@ -903,8 +965,17 @@ mod tests {
     #[test]
     fn manifest_additions_treat_dot_slash_paths_as_already_registered() {
         let existing = "chain \"./scripts/chains/check.luau\"\n";
-        let paths = vec!["scripts/chains/check.luau".to_string()];
-        assert_eq!(manifest_additions(existing, &paths).unwrap(), None);
+        let paths = vec![
+            "scripts/chains/check.luau".to_string(),
+            "scripts/chains/test.luau".to_string(),
+        ];
+        let (out, added) = manifest_additions(existing, &paths).unwrap().unwrap();
+        assert_eq!(added, vec!["scripts/chains/test.luau".to_string()]);
+        assert!(!out.contains("\nchain \"scripts/chains/check.luau\""));
+        assert_eq!(
+            manifest_additions(existing, &["scripts/chains/check.luau".to_string()]).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -917,12 +988,23 @@ mod tests {
     }
 
     #[test]
-    fn manifest_additions_handle_missing_trailing_newline_and_broken_kdl() {
-        let out = manifest_additions("name \"Demo\"", &["scripts/chains/sync.luau".into()])
-            .unwrap()
-            .unwrap();
+    fn manifest_additions_handle_missing_trailing_newline_and_broken_kdl_and_size_limit() {
+        let (out, added) =
+            manifest_additions("name \"Demo\"", &["scripts/chains/sync.luau".into()])
+                .unwrap()
+                .unwrap();
         assert!(out.starts_with("name \"Demo\"\n"));
+        assert_eq!(added, vec!["scripts/chains/sync.luau".to_string()]);
         assert!(manifest_additions("name \"unterminated", &["x.luau".into()]).is_err());
+
+        let near_cap = format!(
+            "// {}\n",
+            "x".repeat(vp_paths::manifest::MAX_MANIFEST_BYTES as usize - 20)
+        );
+        assert!(
+            manifest_additions(&near_cap, &["scripts/chains/sync.luau".into()]).is_err(),
+            "追記後に MAX_MANIFEST_BYTES を超える場合は拒否する"
+        );
     }
 
     // ── init_repo（tempdir の仮想 repo） ──
@@ -972,18 +1054,93 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn manifest_tmp_file_is_never_written_through_a_planted_symlink() {
+    fn manifest_tmp_file_is_never_written_through_a_planted_symlink_and_aborts_cleanly() {
         let outside = tempfile::tempdir().unwrap();
         let tmp = tempfile::tempdir().unwrap();
         write(tmp.path(), "Cargo.toml", "[workspace]\n");
         let target = outside.path().join("victim");
-        std::os::unix::fs::symlink(&target, tmp.path().join(".vp.kdl.init-tmp")).unwrap();
-        init_repo(tmp.path(), &opts(DEFAULT_DIR)).unwrap();
+        let actual_tmp = tmp
+            .path()
+            .join(format!(".vp.kdl.init-tmp-{}", std::process::id()));
+        std::os::unix::fs::symlink(&target, &actual_tmp).unwrap();
+        assert!(
+            init_repo(tmp.path(), &opts(DEFAULT_DIR)).is_err(),
+            "実際の pid 付き一時ファイル名に置かれた symlink を O_EXCL で拒否する"
+        );
         assert!(
             !target.exists(),
             "symlink 先（repo の外）に書いてはいけない"
         );
-        assert!(tmp.path().join(".vp.kdl").is_file());
+        assert!(
+            !tmp.path().join("scripts").exists(),
+            ".vp.kdl の一時ファイル確保に失敗したら .luau/.rb も書き出さない"
+        );
+        assert!(!tmp.path().join(".vp.kdl").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_itself_as_symlink_or_dangling_symlink_is_refused_before_any_write() {
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim.kdl");
+        std::fs::write(&victim, "name \"Outside\"\n").unwrap();
+
+        // 1. repo 外の実在ファイルを指す `.vp.kdl` symlink
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "Cargo.toml", "[workspace]\n");
+        std::os::unix::fs::symlink(&victim, tmp.path().join(".vp.kdl")).unwrap();
+        let mut dry = opts(DEFAULT_DIR);
+        dry.dry_run = true;
+        assert!(init_repo(tmp.path(), &dry).is_err());
+        assert!(init_repo(tmp.path(), &opts(DEFAULT_DIR)).is_err());
+        assert!(!tmp.path().join("scripts").exists());
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "name \"Outside\"\n"
+        );
+
+        // 2. 壊れた `.vp.kdl` symlink（dangling）を上書きしない
+        let tmp2 = tempfile::tempdir().unwrap();
+        write(tmp2.path(), "Cargo.toml", "[workspace]\n");
+        std::os::unix::fs::symlink(
+            outside.path().join("missing.kdl"),
+            tmp2.path().join(".vp.kdl"),
+        )
+        .unwrap();
+        assert!(init_repo(tmp2.path(), &dry).is_err());
+        assert!(init_repo(tmp2.path(), &opts(DEFAULT_DIR)).is_err());
+        assert!(
+            std::fs::symlink_metadata(tmp2.path().join(".vp.kdl"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!tmp2.path().join("scripts").exists());
+    }
+
+    #[test]
+    fn partial_dot_slash_registration_reports_only_truly_added_chains() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "Cargo.toml", "[workspace]\n");
+        write(
+            tmp.path(),
+            ".vp.kdl",
+            "name \"Demo\"\nchain \"./scripts/chains/check.luau\"\nchain \"scripts//chains/test.luau\"\n",
+        );
+        let report = init_repo(tmp.path(), &opts(DEFAULT_DIR)).unwrap();
+        let m = report.manifest.unwrap();
+        assert_eq!(m.action, FileAction::Updated);
+        assert_eq!(
+            m.added,
+            vec![
+                "scripts/chains/ship-gate.luau",
+                "scripts/chains/sync.luau",
+                "scripts/chains/tidy.luau",
+            ]
+        );
+        let kdl = std::fs::read_to_string(tmp.path().join(".vp.kdl")).unwrap();
+        assert_eq!(kdl.matches("check.luau").count(), 1);
+        assert_eq!(kdl.matches("test.luau").count(), 1);
     }
 
     #[test]
@@ -1070,15 +1227,156 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn dir_through_a_symlink_out_of_the_repo_is_refused_before_any_write() {
+    fn dir_through_a_symlink_or_dangling_symlink_or_regular_file_is_refused_in_dry_run_too() {
         let outside = tempfile::tempdir().unwrap();
+        let mut dry = opts(DEFAULT_DIR);
+        dry.dry_run = true;
+
+        // 1. 実在する repo 外 dir への symlink
         let tmp = tempfile::tempdir().unwrap();
         write(tmp.path(), "Cargo.toml", "[workspace]\n");
         std::os::unix::fs::symlink(outside.path(), tmp.path().join("scripts")).unwrap();
+        let err = init_repo(tmp.path(), &dry).unwrap_err();
+        assert!(err.contains("repo の外"), "{err}");
         let err = init_repo(tmp.path(), &opts(DEFAULT_DIR)).unwrap_err();
         assert!(err.contains("repo の外"), "{err}");
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
         assert!(!tmp.path().join(".vp.kdl").exists());
+
+        // 2. 壊れた symlink（dangling）が祖先にある場合
+        let tmp2 = tempfile::tempdir().unwrap();
+        write(tmp2.path(), "Cargo.toml", "[workspace]\n");
+        std::os::unix::fs::symlink(
+            outside.path().join("nonexistent"),
+            tmp2.path().join("scripts"),
+        )
+        .unwrap();
+        assert!(init_repo(tmp2.path(), &dry).is_err());
+        assert!(init_repo(tmp2.path(), &opts(DEFAULT_DIR)).is_err());
+        assert!(!tmp2.path().join(".vp.kdl").exists());
+
+        // 3. 祖先が通常ファイルの場合（dry-run でも Created に倒さずエラーにする）
+        let tmp3 = tempfile::tempdir().unwrap();
+        write(tmp3.path(), "Cargo.toml", "[workspace]\n");
+        write(tmp3.path(), "scripts", "not a dir");
+        assert!(init_repo(tmp3.path(), &dry).is_err());
+        assert!(init_repo(tmp3.path(), &opts(DEFAULT_DIR)).is_err());
+        assert!(!tmp3.path().join(".vp.kdl").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_tidy_chain_and_helper_execute_reborn_pause_resume_apply_and_clean_skip() {
+        use crate::detached::LaunchEnv;
+        use crate::liveness::Liveness;
+        use crate::resume_run;
+        use crate::run::{ChainRun, ChainRunState, ChainStore, new_run};
+        use crate::worker::{WorkerError, WorkerLauncher, run_worker_with};
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+
+        struct Alive;
+        impl Liveness for Alive {
+            fn pid_alive(&self, _pid: u32) -> Option<bool> {
+                Some(true)
+            }
+            fn launchd_alive(&self, _label: &str) -> Option<bool> {
+                Some(true)
+            }
+        }
+        struct InlineLauncher;
+        impl WorkerLauncher for InlineLauncher {
+            fn spawn_process(
+                &self,
+                _store: &ChainStore,
+                _run: &ChainRun,
+            ) -> Result<u32, WorkerError> {
+                Ok(std::process::id())
+            }
+            fn uses_launchd(&self) -> bool {
+                false
+            }
+            fn worker_binary(&self) -> Option<PathBuf> {
+                None
+            }
+            fn launch_env(&self) -> LaunchEnv {
+                LaunchEnv::default()
+            }
+            fn bootstrap(&self, _plist: &Path) -> Result<(), WorkerError> {
+                Ok(())
+            }
+            fn bootout(&self, _label: &str) {}
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("demo-repo");
+        std::fs::create_dir_all(&root).unwrap();
+        write(&root, "Cargo.toml", "[workspace]\n");
+        init_repo(&root, &opts(DEFAULT_DIR)).unwrap();
+
+        let calls_log = tmp.path().join("calls.log");
+        let mode_file = tmp.path().join("mode.txt");
+        let fake_vp = tmp.path().join("fake-vp");
+        let script = format!(
+            "#!/bin/sh\necho \"vp:$*\" >> '{}'\nmode=\"$(cat '{}')\"\ncase \"$*\" in\n  *--apply*) echo applied ;;\n  *--json*)\n    if [ \"$mode\" = \"dirty\" ]; then\n      echo '{{\"apply\":false,\"repos\":[{{\"name\":\"demo-repo\",\"root\":\"/tmp/demo-repo\",\"vp_dir\":{{\"entries\":[{{\"name\":\"stale.log\",\"kind\":\"clutter\",\"files\":1,\"bytes\":12}}],\"evacuation\":null}},\"prunable_worktrees\":{{\"worktrees\":[],\"pruned\":false,\"error\":null}},\"lanes\":{{\"held\":null,\"lanes\":[],\"removed\":[],\"error\":null}},\"sweep\":{{\"status\":\"skipped\",\"reason\":\"skip\"}},\"hygiene\":{{\"status\":\"skipped\",\"reason\":\"skip\"}}}}],\"scratch\":{{\"root\":\"/tmp/s\",\"ttl_days\":7,\"expired_files\":0,\"expired_dirs\":0,\"expired_bytes\":0,\"applied\":false,\"errors\":[]}},\"warnings\":[]}}'\n    else\n      echo '{{\"apply\":false,\"repos\":[],\"scratch\":{{\"root\":\"/tmp/s\",\"ttl_days\":7,\"expired_files\":0,\"expired_dirs\":0,\"expired_bytes\":0,\"applied\":false,\"errors\":[]}},\"warnings\":[]}}'\n    fi ;;\nesac\n",
+            calls_log.display(),
+            mode_file.display(),
+        );
+        std::fs::write(&fake_vp, script).unwrap();
+        std::fs::set_permissions(&fake_vp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let entries = crate::discover_chains(&root);
+        let mut tidy_spec = entries
+            .into_iter()
+            .find_map(|e| match e {
+                crate::ChainLoadEntry::Ready { spec, .. } if spec.id == "tidy" => Some(spec),
+                _ => None,
+            })
+            .unwrap();
+        for p in &mut tidy_spec.phases {
+            p.env
+                .insert("VP_BIN".into(), fake_vp.to_string_lossy().into_owned());
+        }
+
+        let store = ChainStore::at(tmp.path().join("state"));
+
+        // 1. 回収対象あり → Round 1 exit 75 で Reborn 一時停止 → Resume → apply
+        std::fs::write(&mode_file, "dirty").unwrap();
+        std::fs::write(&calls_log, "").unwrap();
+        let dirty_run = new_run("0000000000001-initdirty".into(), &root, &tidy_spec, 1);
+        store.save(&dirty_run).unwrap();
+        let paused =
+            run_worker_with(&store, &dirty_run.run_id, &Alive, &InlineLauncher, None).unwrap();
+        assert!(matches!(paused.state, ChainRunState::Reborn { .. }));
+        assert!(
+            !std::fs::read_to_string(&calls_log)
+                .unwrap()
+                .contains("--apply")
+        );
+
+        resume_run(&store, &dirty_run.run_id, None, None, &InlineLauncher).unwrap();
+        let done =
+            run_worker_with(&store, &dirty_run.run_id, &Alive, &InlineLauncher, None).unwrap();
+        assert_eq!(done.state, ChainRunState::Succeeded);
+        assert!(
+            std::fs::read_to_string(&calls_log)
+                .unwrap()
+                .contains("vp:tidy --repo demo-repo --apply")
+        );
+
+        // 2. 回収対象 0 件 → 止まらず Succeeded（--apply は呼ばない）
+        std::fs::write(&mode_file, "clean").unwrap();
+        std::fs::write(&calls_log, "").unwrap();
+        let clean_run = new_run("0000000000002-initclean".into(), &root, &tidy_spec, 2);
+        store.save(&clean_run).unwrap();
+        let clean_done =
+            run_worker_with(&store, &clean_run.run_id, &Alive, &InlineLauncher, None).unwrap();
+        assert_eq!(clean_done.state, ChainRunState::Succeeded);
+        assert!(
+            !std::fs::read_to_string(&calls_log)
+                .unwrap()
+                .contains("--apply")
+        );
     }
 
     #[test]
