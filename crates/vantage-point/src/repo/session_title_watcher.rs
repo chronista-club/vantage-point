@@ -405,10 +405,10 @@ impl LocalTitleInfer for LocalHttpInferClient {
         let model = match &self.chat_model_override {
             Some(m) => m.clone(),
             None => {
-                let models = self
-                    .fetch_models(&ep)
-                    .await
-                    .ok_or_else(|| "/v1/models を取得できません（接続不可・非 2xx）".to_string())?;
+                let models = self.fetch_models(&ep).await.ok_or_else(|| {
+                    "/v1/models を取得できません（接続不可・タイムアウト・非 2xx・JSON 不正）"
+                        .to_string()
+                })?;
                 select_chat_model(&models)
                     .ok_or_else(|| "命名に使えるチャットモデルがありません".to_string())?
             }
@@ -1448,7 +1448,7 @@ impl SessionTitleHandle {
         TitleTrace::begin(store, &self.trace_root(), &label, &note)
     }
 
-    /// 背景の自動命名（初回命名 / 話題変化 / handoff の種まき）で SLM が答えられなかった時の畳み方。
+    /// 背景の自動命名（初回命名 / 話題変化・ブランチの段の変化 / handoff の種まき）で SLM が答えられなかった時の畳み方。
     /// 既存タイトルを維持し、理由だけ chain ログに残して成功終了する
     /// （`Failed` にすると bottom direct に赤く居座り、ユーザーの作業ノイズになる）。
     fn skip_quietly(&self, trace: Option<TitleTrace>, why: &str) {
@@ -1633,7 +1633,7 @@ impl SessionTitleHandle {
         }))
     }
 
-    /// `vp lane rename --auto` / handoff の種まき — いま 1 回だけ命名する（クールダウン・話題判定なし）。
+    /// `vp lane rename --auto`（手動）— いま 1 回だけ命名する（クールダウン・話題判定なし）。
     /// `force` は Manual も上書きする（人が明示的に `--auto` を打った時だけ）。`dry_run` は保存しない。
     pub(crate) async fn name_now(
         &self,
@@ -1647,7 +1647,7 @@ impl SessionTitleHandle {
     }
 
     /// 人が頼んでいない背景の命名（handoff の種まき）。SLM が答えられなくても chain は
-    /// `Failed` にせず静かにスキップする（戻り値は従来どおり `Failed` だが、呼び出し側は読まない）。
+    /// `Failed` にせず静かにスキップする（戻り値は従来どおり `Failed` だが、呼び出し側は `Applied` 以外を無視する）。
     pub(crate) async fn name_now_background(
         &self,
         snapshot: CompletedTurnSnapshot,
@@ -3161,7 +3161,7 @@ mod tests {
             "削除済み lane の registry ファイルが復活してはならない"
         );
 
-        // 2) name_now (handoff seed 等) の推論中に cancel() された場合も gate を待たず即座に中断・Failed 記録する
+        // 2) name_now (手動 --auto 等) の推論中に cancel() された場合も gate を待たず即座に中断・Failed 記録する
         let entered2 = Arc::new(tokio::sync::Notify::new());
         let gate2 = Arc::new(tokio::sync::Notify::new());
         let infer2 = FakeInfer::gated(
