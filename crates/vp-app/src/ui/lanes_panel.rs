@@ -1092,11 +1092,15 @@ pub(crate) struct LanesPanelState {
     pub(crate) atlas_capture_input: Entity<CreoInput>,
     pub(crate) atlas_actions_scroll: ScrollHandle,
     pub(crate) open_wire_lane: Option<(String, String)>,
+    /// `open_wire_lane` を開いた区画（[`RowScope::scope`]）。同じ lane が複数の Atlas 枠に出ても、開いた枠にだけ出す。
+    pub(crate) open_wire_scope: Option<String>,
     /// Wire broker addresses (`agent@<repo>/<lane>`) are globally keyed by `address`.
     pub(crate) wire_loading: HashSet<String>,
     pub(crate) wire_histories: HashMap<String, WireInboxSnapshot>,
     pub(crate) wire_expanded_msgs: HashSet<String>,
     pub(crate) open_links_lane: Option<(String, String)>,
+    /// `open_links_lane` を開いた区画（[`RowScope::scope`]）。
+    pub(crate) open_links_scope: Option<String>,
     pub(crate) local_urls_by_lane: HashMap<(String, String), Vec<LocalUrlEntryView>>,
     pub(crate) local_url_probes: HashMap<(String, String, String), LocalUrlProbeView>,
     pub(crate) local_url_errors: HashMap<(String, String), String>,
@@ -1160,10 +1164,12 @@ impl LanesPanelState {
             atlas_capture_input,
             atlas_actions_scroll: ScrollHandle::new(),
             open_wire_lane: None,
+            open_wire_scope: None,
             wire_loading: HashSet::new(),
             wire_histories: HashMap::new(),
             wire_expanded_msgs: HashSet::new(),
             open_links_lane: None,
+            open_links_scope: None,
             local_urls_by_lane: HashMap::new(),
             local_url_probes: HashMap::new(),
             local_url_errors: HashMap::new(),
@@ -2828,19 +2834,53 @@ fn submit_add_sub(shell: &mut VpShell, _window: &mut Window, cx: &mut Context<Vp
     cx.notify();
 }
 
+/// lane のインラインパネル（wire inbox / local URLs）がこの区画で開いているか（calculation）。
+/// 同じ lane が複数の Atlas 枠に出ても、開いた区画（`open_scope`）にだけ出す。区画の記録が無ければ従来通りどこでも。
+#[must_use]
+pub(crate) fn inline_lane_panel_open_here(
+    open: Option<&(String, String)>,
+    open_scope: Option<&str>,
+    key: &(String, String),
+    here: &str,
+) -> bool {
+    open == Some(key) && open_scope.is_none_or(|s| s == here)
+}
+
+/// インラインパネルのトグル後の状態（calculation）。同じ区画で開いていれば閉じ、別の区画で開いていればそちらへ移す。
+/// 戻り値の 3 つ目は「開いた（中身を取りに行く）」か。
+#[must_use]
+pub(crate) fn toggled_inline_lane_panel(
+    open: Option<&(String, String)>,
+    open_scope: Option<&str>,
+    key: (String, String),
+    here: &str,
+) -> (Option<(String, String)>, Option<String>, bool) {
+    if inline_lane_panel_open_here(open, open_scope, &key, here) {
+        (None, None, false)
+    } else {
+        (Some(key), Some(here.to_string()), true)
+    }
+}
+
 fn toggle_wire_inbox(
     shell: &mut VpShell,
+    scope: &str,
     repo_path: String,
     address: String,
     cx: &mut Context<VpShell>,
 ) {
-    let key = (repo_path.clone(), address.clone());
-    if shell.lanes_panel.open_wire_lane.as_ref() == Some(&key) {
-        shell.lanes_panel.open_wire_lane = None;
+    let (open, open_scope, opened) = toggled_inline_lane_panel(
+        shell.lanes_panel.open_wire_lane.as_ref(),
+        shell.lanes_panel.open_wire_scope.as_deref(),
+        (repo_path.clone(), address.clone()),
+        scope,
+    );
+    shell.lanes_panel.open_wire_lane = open;
+    shell.lanes_panel.open_wire_scope = open_scope;
+    if !opened {
         cx.notify();
         return;
     }
-    shell.lanes_panel.open_wire_lane = Some(key);
     fetch_wire_inbox(shell, repo_path, address, cx);
 }
 
@@ -2888,17 +2928,23 @@ fn ack_wire_message(
 
 fn toggle_local_urls(
     shell: &mut VpShell,
+    scope: &str,
     repo_path: String,
     address: String,
     cx: &mut Context<VpShell>,
 ) {
-    let key = (repo_path.clone(), address.clone());
-    if shell.lanes_panel.open_links_lane.as_ref() == Some(&key) {
-        shell.lanes_panel.open_links_lane = None;
+    let (open, open_scope, opened) = toggled_inline_lane_panel(
+        shell.lanes_panel.open_links_lane.as_ref(),
+        shell.lanes_panel.open_links_scope.as_deref(),
+        (repo_path.clone(), address.clone()),
+        scope,
+    );
+    shell.lanes_panel.open_links_lane = open;
+    shell.lanes_panel.open_links_scope = open_scope;
+    if !opened {
         cx.notify();
         return;
     }
-    shell.lanes_panel.open_links_lane = Some(key);
     load_local_urls(shell, repo_path, address, cx);
 }
 
@@ -4559,6 +4605,8 @@ fn render_sub_lane_delete_confirm_buttons(
 
 struct FocusLaneRenderOpts<'a> {
     repo_path: &'a str,
+    /// 描いている区画（[`RowScope::scope`]）。インラインパネルの開閉を枠ごとに分ける。
+    panel_scope: &'a str,
     is_running: bool,
     role: FocusLaneRole,
     layout: FocusTreeLayout,
@@ -4613,8 +4661,19 @@ fn render_focus_lane_item(
         .unwrap_or(0);
     let wire_unread = shell.ui.wire_unread_counts.get(&addr).copied().unwrap_or(0);
     let now_line = lane_now_text(lane);
-    let wire_open = shell.lanes_panel.open_wire_lane.as_ref() == Some(&lane_scope_key);
-    let links_open = shell.lanes_panel.open_links_lane.as_ref() == Some(&lane_scope_key);
+    let panel_scope = opts.panel_scope.to_string();
+    let wire_open = inline_lane_panel_open_here(
+        shell.lanes_panel.open_wire_lane.as_ref(),
+        shell.lanes_panel.open_wire_scope.as_deref(),
+        &lane_scope_key,
+        &panel_scope,
+    );
+    let links_open = inline_lane_panel_open_here(
+        shell.lanes_panel.open_links_lane.as_ref(),
+        shell.lanes_panel.open_links_scope.as_deref(),
+        &lane_scope_key,
+        &panel_scope,
+    );
     let action_spec = lane_action_bar_spec(
         is_sub,
         shell.lanes_panel.sub_menu.is_menu_open(&lane_scope_key),
@@ -4866,6 +4925,7 @@ fn render_focus_lane_item(
     });
 
     let wire_repo = repo_path.clone();
+    let wire_scope = panel_scope.clone();
     let wire_addr = addr.clone();
     let wire_btn: AnyElement = if wire_unread > 0 {
         div()
@@ -4881,7 +4941,7 @@ fn render_focus_lane_item(
             })
             .on_click(cx.listener(move |shell, _ev, _win, cx| {
                 cx.stop_propagation();
-                toggle_wire_inbox(shell, wire_repo.clone(), wire_addr.clone(), cx);
+                toggle_wire_inbox(shell, &wire_scope, wire_repo.clone(), wire_addr.clone(), cx);
             }))
             .child(
                 CreoPill::new(SharedString::from(format!("W{wire_unread}")))
@@ -4902,12 +4962,13 @@ fn render_focus_lane_item(
         })
         .on_click(cx.listener(move |shell, _ev, _win, cx| {
             cx.stop_propagation();
-            toggle_wire_inbox(shell, wire_repo.clone(), wire_addr.clone(), cx);
+            toggle_wire_inbox(shell, &wire_scope, wire_repo.clone(), wire_addr.clone(), cx);
         }))
         .into_any_element()
     };
 
     let links_repo = repo_path.clone();
+    let links_scope = panel_scope.clone();
     let links_addr = addr.clone();
     let links_btn = micro_ground_icon_btn(
         format!("lane-links-btn-{lane_uid}"),
@@ -4921,7 +4982,13 @@ fn render_focus_lane_item(
     })
     .on_click(cx.listener(move |shell, _ev, _win, cx| {
         cx.stop_propagation();
-        toggle_local_urls(shell, links_repo.clone(), links_addr.clone(), cx);
+        toggle_local_urls(
+            shell,
+            &links_scope,
+            links_repo.clone(),
+            links_addr.clone(),
+            cx,
+        );
     }));
 
     let restart_lane_repo = repo_path.clone();
@@ -5832,6 +5899,7 @@ fn render_focus_repo_card(
                 root,
                 FocusLaneRenderOpts {
                     repo_path: &repo_path,
+                    panel_scope: scope.scope,
                     is_running,
                     role: FocusLaneRole::Lead {
                         has_subs,
@@ -5866,6 +5934,7 @@ fn render_focus_repo_card(
                     sub,
                     FocusLaneRenderOpts {
                         repo_path: &repo_path,
+                        panel_scope: scope.scope,
                         is_running,
                         role,
                         layout,
@@ -6108,8 +6177,19 @@ fn render_flat_current_row(
         .copied()
         .unwrap_or(0);
     let wire_unread = shell.ui.wire_unread_counts.get(&addr).copied().unwrap_or(0);
-    let wire_open = shell.lanes_panel.open_wire_lane.as_ref() == Some(&lane_scope_key);
-    let links_open = shell.lanes_panel.open_links_lane.as_ref() == Some(&lane_scope_key);
+    let panel_scope = scope.scope.to_string();
+    let wire_open = inline_lane_panel_open_here(
+        shell.lanes_panel.open_wire_lane.as_ref(),
+        shell.lanes_panel.open_wire_scope.as_deref(),
+        &lane_scope_key,
+        &panel_scope,
+    );
+    let links_open = inline_lane_panel_open_here(
+        shell.lanes_panel.open_links_lane.as_ref(),
+        shell.lanes_panel.open_links_scope.as_deref(),
+        &lane_scope_key,
+        &panel_scope,
+    );
 
     let click_repo = repo_path.clone();
     let click_addr = addr.clone();
@@ -6333,6 +6413,7 @@ fn render_flat_current_row(
 
         if wire_unread > 0 {
             let wire_repo = repo_path.clone();
+            let wire_scope = panel_scope.clone();
             let wire_addr = addr.clone();
             actions = actions.child(
                 div()
@@ -6348,7 +6429,13 @@ fn render_flat_current_row(
                     })
                     .on_click(cx.listener(move |shell, _ev, _win, cx| {
                         cx.stop_propagation();
-                        toggle_wire_inbox(shell, wire_repo.clone(), wire_addr.clone(), cx);
+                        toggle_wire_inbox(
+                            shell,
+                            &wire_scope,
+                            wire_repo.clone(),
+                            wire_addr.clone(),
+                            cx,
+                        );
                     }))
                     .child(
                         CreoPill::new(SharedString::from(format!("W{wire_unread}")))
@@ -8411,6 +8498,41 @@ mod tests {
                 .collect()
         };
         ProcessingRepoGroup { repo, rows }
+    }
+
+    #[test]
+    fn inline_lane_panel_opens_only_in_the_frame_it_was_opened_from() {
+        let key = ("/r/vp".to_string(), "vp/lane/lead".to_string());
+        // 枠 A で開く
+        let (open, scope, opened) = toggled_inline_lane_panel(None, None, key.clone(), "atlas-a");
+        assert!(opened);
+        assert!(inline_lane_panel_open_here(
+            open.as_ref(),
+            scope.as_deref(),
+            &key,
+            "atlas-a"
+        ));
+        assert!(
+            !inline_lane_panel_open_here(open.as_ref(), scope.as_deref(), &key, "atlas-b"),
+            "同じ lane でも別の Atlas 枠には出さない"
+        );
+        // 枠 B で押すと B へ移る（閉じない）
+        let (open_b, scope_b, opened_b) =
+            toggled_inline_lane_panel(open.as_ref(), scope.as_deref(), key.clone(), "atlas-b");
+        assert!(opened_b);
+        assert!(inline_lane_panel_open_here(
+            open_b.as_ref(),
+            scope_b.as_deref(),
+            &key,
+            "atlas-b"
+        ));
+        // 同じ枠でもう一度押すと閉じる
+        let (closed, closed_scope, reopened) =
+            toggled_inline_lane_panel(open_b.as_ref(), scope_b.as_deref(), key.clone(), "atlas-b");
+        assert!(!reopened);
+        assert_eq!((closed, closed_scope), (None, None));
+        // 区画の記録が無い（外から開いた）ならどこでも出す
+        assert!(inline_lane_panel_open_here(Some(&key), None, &key, "procs"));
     }
 
     #[test]

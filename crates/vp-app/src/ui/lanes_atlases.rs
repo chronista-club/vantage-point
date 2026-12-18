@@ -126,6 +126,13 @@ pub(crate) fn atlas_member_id_scope(atlas_key: &str) -> String {
     format!("atlas-{atlas_key}")
 }
 
+/// Atlas 枠の中に描く Repo の `⋯` メニューの鍵（calculation）。描画側（`RowScope::menu_key` に
+/// [`atlas_member_id_scope`] を渡したもの）と高さの署名（[`atlas_layout_signature`]）が同じ鍵を使うための単一正本。
+#[must_use]
+pub(crate) fn atlas_frame_menu_key(atlas_key: &str, repo_path: &str) -> String {
+    atlas_scope_key(&atlas_member_id_scope(atlas_key), repo_path)
+}
+
 /// Secondary 枠に並ぶ Repo の右に添える主所属ヒント（calculation）。この枠が Primary なら `None`。
 #[must_use]
 pub(crate) fn primary_atlas_hint(
@@ -704,7 +711,7 @@ pub(crate) fn atlas_layout_signature(
             path.hash(&mut hasher);
             member.is_running().hash(&mut hasher);
             (selected_repo_path == Some(path) && expanded_key == Some(key)).hash(&mut hasher);
-            view.is_menu_open(&atlas_scope_key(key, path))
+            view.is_menu_open(&atlas_frame_menu_key(key, path))
                 .hash(&mut hasher);
         }
     }
@@ -1992,11 +1999,16 @@ mod tests {
             atlas_layout_signature(&groups, &view, Some("/r/other"), None, 3),
             "ドロワー内の Action 件数が変われば高さが変わる"
         );
-        view.toggle_menu(&atlas_scope_key("atl-vp", "/r/vp"));
+        // 描画側と同じ鍵（RowScope に atlas_member_id_scope を渡したもの）で開く
+        view.toggle_menu(&atlas_scope_key(&atlas_member_id_scope("atl-vp"), "/r/vp"));
         assert_ne!(
             drawer_sig,
             atlas_layout_signature(&groups, &view, Some("/r/other"), None, 2),
             "ATLASES 内の ⋯ メニューが開閉すれば高さが変わる"
+        );
+        assert_eq!(
+            atlas_frame_menu_key("atl-vp", "/r/vp"),
+            atlas_scope_key(&atlas_member_id_scope("atl-vp"), "/r/vp")
         );
     }
 

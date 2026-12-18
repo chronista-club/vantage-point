@@ -384,13 +384,18 @@ pub(crate) fn resolve_capture_atlas<'a>(
 
 /// `<repo_path>/.vp.kdl` の `creo { atlas "..." }` 設定を読む。
 ///
-/// - 構文エラー・`creo` 指定不正は `Err`
+/// - 構文エラー・`creo` 指定不正（有効な所属が 1 つも残らない）は `Err`
 /// - ファイル不在または `creo { atlas }` 未設定は `Ok(None)`
 /// - 設定ありは `Ok(Some(trimmed))` — 複数所属なら **Primary（先頭）** だけ（Actions の自動スコープは単一 Atlas）
 pub(crate) fn configured_repo_atlas(repo_path: &str) -> Result<Option<String>, String> {
     let manifest =
         vp_paths::manifest::load_manifest(Path::new(repo_path)).map_err(|e| e.to_string())?;
+    // 複数所属のうち一部だけ不正なら、残った Primary でスコープする（不正な値はその値だけ落とす）。
+    // 有効な所属が 1 つも残らないときだけ、理由を Err で見せる
     if let Some(error) = manifest.as_ref().and_then(|m| {
+        if !m.creo_atlases.is_empty() {
+            return None;
+        }
         m.rejected.iter().find(|e| {
             matches!(
                 e,
@@ -1807,6 +1812,17 @@ mod tests {
             configured_repo_atlas(repo),
             Ok(Some("vantage-point".into()))
         );
+        // 複数所属は Primary（先頭）
+        std::fs::write(&path, "creo { atlas \"creo-memories\" \"plugins\"; }\n").unwrap();
+        assert_eq!(
+            configured_repo_atlas(repo),
+            Ok(Some("creo-memories".into()))
+        );
+        // 一部だけ不正なら残った Primary を使う。有効な所属が無いときだけ Err
+        std::fs::write(&path, "creo { atlas \"a,b\" \"plugins\"; }\n").unwrap();
+        assert_eq!(configured_repo_atlas(repo), Ok(Some("plugins".into())));
+        std::fs::write(&path, "creo { atlas \"a,b\"; }\n").unwrap();
+        assert!(configured_repo_atlas(repo).is_err());
     }
 
     #[test]

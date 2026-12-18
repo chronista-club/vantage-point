@@ -153,7 +153,7 @@ pub async fn execute(cmd: ReposCommands) -> Result<()> {
             let manifest = vp_paths::manifest::load_manifest_lenient(std::path::Path::new(&path))
                 .map(|m| m.creo_atlases)
                 .unwrap_or_default();
-            match atlas_command_edit(atlases, add, remove, primary, off, inherit) {
+            match atlas_command_edit(atlases, add, remove, primary, off, inherit)? {
                 None => {
                     println!(
                         "{}",
@@ -193,7 +193,10 @@ pub async fn execute(cmd: ReposCommands) -> Result<()> {
     }
 }
 
-/// `vp repos atlas` の引数 → 1 操作（calculation）。`None` = 表示だけ。
+/// `vp repos atlas` の引数 → 1 操作（calculation）。`Ok(None)` = 表示だけ。
+///
+/// 位置引数は `repos.kdl` と同じくカンマ区切りも受ける（`a,b` = 2 つ）。`--add` / `--remove` / `--primary` は
+/// 1 つの Atlas 指定なので、カンマ入りは弾く（Atlas 指定にカンマは使えない）。
 fn atlas_command_edit(
     atlases: Vec<String>,
     add: Option<String>,
@@ -201,23 +204,36 @@ fn atlas_command_edit(
     primary: Option<String>,
     off: bool,
     inherit: bool,
-) -> Option<crate::repos_file::AtlasEdit> {
+) -> Result<Option<crate::repos_file::AtlasEdit>> {
     use crate::repos_file::AtlasEdit;
-    if inherit {
+    let single = |flag: &str, spec: String| -> Result<String> {
+        if spec.contains(vp_paths::atlas_list::ATLAS_LIST_SEPARATOR) {
+            anyhow::bail!(
+                "--{flag} には Atlas を 1 つだけ指定してください（カンマは使えません）: {spec}"
+            );
+        }
+        Ok(spec)
+    };
+    Ok(if inherit {
         Some(AtlasEdit::Inherit)
     } else if off {
         Some(AtlasEdit::Off)
     } else if let Some(spec) = add {
-        Some(AtlasEdit::Add(spec))
+        Some(AtlasEdit::Add(single("add", spec)?))
     } else if let Some(spec) = remove {
-        Some(AtlasEdit::Remove(spec))
+        Some(AtlasEdit::Remove(single("remove", spec)?))
     } else if let Some(spec) = primary {
-        Some(AtlasEdit::Primary(spec))
+        Some(AtlasEdit::Primary(single("primary", spec)?))
     } else if !atlases.is_empty() {
-        Some(AtlasEdit::Set(atlases))
+        Some(AtlasEdit::Set(
+            atlases
+                .iter()
+                .flat_map(|a| vp_paths::atlas_list::parse_atlas_list(a))
+                .collect(),
+        ))
     } else {
         None
-    }
+    })
 }
 
 /// ローカル設定の運び形を人向けの 1 行にする（calculation）。継承中は `.vp.kdl` の実効の所属も添える。
@@ -276,13 +292,21 @@ mod tests {
     fn atlas_command_edit_maps_args_to_one_edit() {
         use crate::repos_file::AtlasEdit;
         let none = || None::<String>;
+        let edit = |a: Vec<String>,
+                    add: Option<String>,
+                    rm: Option<String>,
+                    pr: Option<String>,
+                    off: bool,
+                    inherit: bool| {
+            atlas_command_edit(a, add, rm, pr, off, inherit).expect("valid args")
+        };
         assert_eq!(
-            atlas_command_edit(vec![], none(), none(), none(), false, false),
+            edit(vec![], none(), none(), none(), false, false),
             None,
             "表示だけ"
         );
         assert_eq!(
-            atlas_command_edit(
+            edit(
                 vec!["creo-memories".into(), "plugins".into()],
                 none(),
                 none(),
@@ -296,25 +320,46 @@ mod tests {
             ]))
         );
         assert_eq!(
-            atlas_command_edit(vec![], Some("p".into()), none(), none(), false, false),
+            edit(vec![], Some("p".into()), none(), none(), false, false),
             Some(AtlasEdit::Add("p".into()))
         );
         assert_eq!(
-            atlas_command_edit(vec![], none(), Some("p".into()), none(), false, false),
+            edit(vec![], none(), Some("p".into()), none(), false, false),
             Some(AtlasEdit::Remove("p".into()))
         );
         assert_eq!(
-            atlas_command_edit(vec![], none(), none(), Some("p".into()), false, false),
+            edit(vec![], none(), none(), Some("p".into()), false, false),
             Some(AtlasEdit::Primary("p".into()))
         );
         assert_eq!(
-            atlas_command_edit(vec![], none(), none(), none(), true, false),
+            edit(vec![], none(), none(), none(), true, false),
             Some(AtlasEdit::Off)
         );
         assert_eq!(
-            atlas_command_edit(vec![], none(), none(), none(), false, true),
+            edit(vec![], none(), none(), none(), false, true),
             Some(AtlasEdit::Inherit)
         );
+        assert_eq!(
+            edit(
+                vec!["creo, plugins".into(), "vp".into()],
+                none(),
+                none(),
+                none(),
+                false,
+                false
+            ),
+            Some(AtlasEdit::Set(vec![
+                "creo".into(),
+                "plugins".into(),
+                "vp".into()
+            ])),
+            "位置引数は repos.kdl と同じくカンマ区切りも受ける"
+        );
+        assert!(
+            atlas_command_edit(vec![], Some("a,b".into()), None, None, false, false).is_err(),
+            "--add は 1 つだけ（カンマ入りは弾く）"
+        );
+        assert!(atlas_command_edit(vec![], None, None, Some("a,b".into()), false, false).is_err());
     }
 
     #[test]
