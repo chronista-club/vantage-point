@@ -271,7 +271,8 @@ fn section_keybindings(is_macos: bool) -> Vec<KeyBinding> {
 
 /// R-Peek の出しっぱなしツール間のフォーカス巡回。表示は `rrail::rrail_cycle_shortcut_hint`。
 /// macOS は `⌥⌘[` / `⌥⌘]`（`⌘[` / `⌘]` の Sidebar / R-Peek 開閉の隣）。Windows / Linux は
-/// `Ctrl+Alt+[` / `Ctrl+Alt+]` で、Terminal には渡す。
+/// `Ctrl+Alt+PageUp` / `Ctrl+Alt+PageDown` で、Terminal には渡す（`Ctrl+Alt` は AltGr を兼ねる配列があり、
+/// `[` / `]` だと AltGr での文字入力を奪うため、文字を生まないキーにする）。
 fn rrail_focus_keybindings(is_macos: bool) -> Vec<KeyBinding> {
     if is_macos {
         vec![
@@ -281,12 +282,12 @@ fn rrail_focus_keybindings(is_macos: bool) -> Vec<KeyBinding> {
     } else {
         vec![
             KeyBinding::new(
-                "ctrl-alt-[",
+                "ctrl-alt-pageup",
                 FocusPrevRrailTool,
                 Some(NOT_TERMINAL_PANE_CONTEXT),
             ),
             KeyBinding::new(
-                "ctrl-alt-]",
+                "ctrl-alt-pagedown",
                 FocusNextRrailTool,
                 Some(NOT_TERMINAL_PANE_CONTEXT),
             ),
@@ -2839,7 +2840,7 @@ mod tests {
             let (prev, next, toggle) = if is_macos {
                 ("alt-cmd-[", "alt-cmd-]", "cmd-]")
             } else {
-                ("ctrl-alt-[", "ctrl-alt-]", "ctrl-]")
+                ("ctrl-alt-pageup", "ctrl-alt-pagedown", "ctrl-]")
             };
             let ctx = [shell_ctx.clone()];
             assert_eq!(
@@ -2867,8 +2868,12 @@ mod tests {
                     vec![gpui::Action::name(&FocusNextRrailTool).to_string()]
                 );
             } else {
-                assert_eq!(hint(rrail::RrailCycleDir::Prev), "Ctrl+Alt+[");
-                assert_eq!(hint(rrail::RrailCycleDir::Next), "Ctrl+Alt+]");
+                assert_eq!(hint(rrail::RrailCycleDir::Prev), "Ctrl+Alt+PageUp");
+                assert_eq!(hint(rrail::RrailCycleDir::Next), "Ctrl+Alt+PageDown");
+                // AltGr（= Ctrl+Alt）で打つ `[` / `]` は奪わない
+                for key in ["ctrl-alt-[", "ctrl-alt-]"] {
+                    assert!(resolve(key, &ctx).is_empty(), "{key} は文字入力に残す");
+                }
                 // Windows / Linux は Terminal に渡す
                 let in_term = [shell_ctx.clone(), term_ctx.clone()];
                 assert!(resolve(next, &in_term).is_empty());

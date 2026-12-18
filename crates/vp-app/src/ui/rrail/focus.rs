@@ -122,7 +122,8 @@ pub(super) fn cycle_focus(stack: &Stack, focus: RrailTab, dir: CycleDir) -> Opti
     Some(items[next])
 }
 
-/// `tab` を外したあとのフォーカス。外したのがフォーカス中なら、レール順で次（無ければ前）へ。
+/// `tab` を外したあとのフォーカス。外したのがフォーカス中なら、展開中のツールをレール順で次（無ければ前）へ。
+/// 展開中が無ければ畳み中を同じ順で選ぶ。
 /// スタックが空になれば `None`（R-Peek を閉じる）。`stack` は外した後の状態を渡す。
 #[must_use]
 pub(super) fn focus_after_remove(
@@ -133,9 +134,18 @@ pub(super) fn focus_after_remove(
     if focus != removed && stack.mode(focus) != Mode::Hidden {
         return Some(focus);
     }
-    stack
+    // 見た目のフォーカス（`fill_target`）とずれないよう、展開中を先に探す。
+    let after = |t: &RrailTab| t.index() > removed.index();
+    let expanded: Vec<RrailTab> = stack
         .items()
-        .find(|t| t.index() > removed.index())
+        .filter(|&t| stack.mode(t) == Mode::Full)
+        .collect();
+    expanded
+        .iter()
+        .copied()
+        .find(after)
+        .or_else(|| expanded.last().copied())
+        .or_else(|| stack.items().find(after))
         .or_else(|| stack.items().last())
 }
 
@@ -316,6 +326,18 @@ mod tests {
         assert_eq!(focus_after_remove(&s2, Prs, Inspector), Some(Prs));
         // 空になったら閉じる
         assert_eq!(focus_after_remove(&Stack::default(), Prs, Prs), None);
+    }
+
+    #[test]
+    fn remove_prefers_an_expanded_tool_over_a_folded_neighbor() {
+        // Code（フォーカス・展開）を外した後: 次の Logs は畳み中、前の Prs が展開中
+        let s = stack_of(&[Prs], &[Logs]);
+        let next = focus_after_remove(&s, Code, Code);
+        assert_eq!(next, Some(Prs), "見た目のフォーカス（fill_target）と揃える");
+        assert_eq!(fill_target(&s, next.unwrap()), next);
+        // 展開中が無ければ畳み中でも残す
+        let s2 = stack_of(&[], &[Logs]);
+        assert_eq!(focus_after_remove(&s2, Code, Code), Some(Logs));
     }
 
     #[test]

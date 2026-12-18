@@ -1085,8 +1085,8 @@ pub(crate) const fn rrail_cycle_shortcut_hint(
     match (dir, is_macos) {
         (focus::CycleDir::Prev, true) => "⌥⌘[",
         (focus::CycleDir::Next, true) => "⌥⌘]",
-        (focus::CycleDir::Prev, false) => "Ctrl+Alt+[",
-        (focus::CycleDir::Next, false) => "Ctrl+Alt+]",
+        (focus::CycleDir::Prev, false) => "Ctrl+Alt+PageUp",
+        (focus::CycleDir::Next, false) => "Ctrl+Alt+PageDown",
     }
 }
 
@@ -1383,8 +1383,10 @@ fn render_drawer(
                 .flex_none()
                 .max_h(logical_px(max_h))
                 .overflow_y_scroll()
-                // 本文に触れたらその Pane へフォーカスを移す（中の操作はそのまま届く）
-                .on_mouse_down(
+                // 本文を押し終えたらその Pane へフォーカスを移す。mouse up の bubble で受けるので、
+                // 中の on_click が先に走ってから配置が変わる（mouse down で変えると押した行が動き、
+                // クリックが落ちる）。
+                .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(move |shell, _, _, cx| shell.focus_rrail_pane(tab, cx)),
                 ),
@@ -2729,6 +2731,10 @@ impl VpShell {
         self.rrail_ui.stack.fold(tab);
         self.rrail_ui.active_tab =
             focus::focus_after_fold(&self.rrail_ui.stack, self.rrail_ui.active_tab, tab);
+        // 展開中が無くなれば Solo は意味を持たないので外す（ボタンだけ ON で残さない）
+        if focus::fill_target(&self.rrail_ui.stack, self.rrail_ui.active_tab).is_none() {
+            self.rrail_ui.solo = false;
+        }
         self.finish_stack_change(true, Some(tab), cx);
     }
 
@@ -2742,6 +2748,12 @@ impl VpShell {
             self.rrail_ui.drawer_resize_drag = None;
             self.cancel_rrail_width_transition();
         } else {
+            // フォーカスの正本は 1 つ。描画（Fill・見出しの強調）が使う `fill_target` に
+            // `active_tab` を揃え、巡回・R-Rail の押下・幅ピンが見えているツールを基準にする。
+            if let Some(shown) = focus::fill_target(&self.rrail_ui.stack, self.rrail_ui.active_tab)
+            {
+                self.rrail_ui.active_tab = shown;
+            }
             if let Some(tab) = changed
                 && !self.rrail_ui.solo
                 && self.rrail_ui.expanded(tab)
