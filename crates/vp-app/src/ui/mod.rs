@@ -75,6 +75,8 @@ actions!(
         FocusPrevRrailTool,
         FocusNextRrailTool,
         ToggleBoard,
+        OpenInTerminal,
+        ToggleLaneSummary,
         QuickNewPane,
         PromoteFocusedSessionToLead,
         ToggleLaneSwitcher,
@@ -301,6 +303,31 @@ fn rrail_focus_keybindings(is_macos: bool) -> Vec<KeyBinding> {
     }
 }
 
+/// Center 右上ヘッダの Board / Open in Terminal / Lane Summary のショートカット。
+/// 鍵と案内の文字は `workspace::HeaderShortcut` が正本（ヘッダの表示とずれない）。
+/// 非 macOS の新設 2 つは TerminalPane 内では奪わない（`ctrl-shift-b` は既存どおりどこでも効く）。
+fn header_shortcut_keybindings(is_macos: bool) -> Vec<KeyBinding> {
+    use workspace::HeaderShortcut;
+    let new_ctx = if is_macos {
+        None
+    } else {
+        Some(NOT_TERMINAL_PANE_CONTEXT)
+    };
+    vec![
+        KeyBinding::new(HeaderShortcut::Board.keystroke(is_macos), ToggleBoard, None),
+        KeyBinding::new(
+            HeaderShortcut::Terminal.keystroke(is_macos),
+            OpenInTerminal,
+            new_ctx,
+        ),
+        KeyBinding::new(
+            HeaderShortcut::LaneSummary.keystroke(is_macos),
+            ToggleLaneSummary,
+            new_ctx,
+        ),
+    ]
+}
+
 fn promote_lead_keybindings(is_macos: bool) -> Vec<KeyBinding> {
     vec![KeyBinding::new(
         workspace::promote_lead_shortcut_keystroke(is_macos),
@@ -309,7 +336,7 @@ fn promote_lead_keybindings(is_macos: bool) -> Vec<KeyBinding> {
     )]
 }
 
-/// Register top-level GPUI keyboard shortcuts (`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+Shift+B`, `Cmd+D`,
+/// Register top-level GPUI keyboard shortcuts (`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+Shift+B/T/O`, `Cmd+D`,
 /// `Cmd+Shift+P`, `Cmd+K` / `Cmd+S`, `Cmd+Shift+L/W/A/D`, `Cmd+,`, `Cmd+1..8`, `Cmd+Shift+1..8`)
 /// and native macOS menus.
 pub fn bind_shell_keys(cx: &mut App) {
@@ -322,7 +349,6 @@ pub fn bind_shell_keys(cx: &mut App) {
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-[", ToggleSidebar, None),
             KeyBinding::new("cmd-]", ToggleRrail, None),
-            KeyBinding::new("cmd-shift-b", ToggleBoard, None),
             KeyBinding::new("cmd-d", QuickNewPane, None),
             KeyBinding::new("cmd-k", ToggleLaneSwitcher, None),
             KeyBinding::new("cmd-s", ToggleLaneSwitcher, None),
@@ -374,7 +400,6 @@ pub fn bind_shell_keys(cx: &mut App) {
             KeyBinding::new("ctrl-q", Quit, Some(NOT_TERMINAL_PANE_CONTEXT)),
             KeyBinding::new("ctrl-[", ToggleSidebar, Some(NOT_TERMINAL_PANE_CONTEXT)),
             KeyBinding::new("ctrl-]", ToggleRrail, Some(NOT_TERMINAL_PANE_CONTEXT)),
-            KeyBinding::new("ctrl-shift-b", ToggleBoard, None),
             KeyBinding::new("ctrl-d", QuickNewPane, Some(NOT_TERMINAL_PANE_CONTEXT)),
             KeyBinding::new("ctrl-shift-d", QuickNewPane, None),
             KeyBinding::new(
@@ -417,7 +442,6 @@ pub fn bind_shell_keys(cx: &mut App) {
             KeyBinding::new("ctrl-q", Quit, Some(NOT_TERMINAL_PANE_CONTEXT)),
             KeyBinding::new("ctrl-[", ToggleSidebar, Some(NOT_TERMINAL_PANE_CONTEXT)),
             KeyBinding::new("ctrl-]", ToggleRrail, Some(NOT_TERMINAL_PANE_CONTEXT)),
-            KeyBinding::new("ctrl-shift-b", ToggleBoard, None),
             KeyBinding::new("ctrl-d", QuickNewPane, Some(NOT_TERMINAL_PANE_CONTEXT)),
             KeyBinding::new("ctrl-shift-d", QuickNewPane, None),
             KeyBinding::new(
@@ -468,6 +492,7 @@ pub fn bind_shell_keys(cx: &mut App) {
         .detach();
     }
 
+    cx.bind_keys(header_shortcut_keybindings(cfg!(target_os = "macos")));
     cx.bind_keys(section_keybindings(cfg!(target_os = "macos")));
     cx.bind_keys(promote_lead_keybindings(cfg!(target_os = "macos")));
     cx.bind_keys(rrail_focus_keybindings(cfg!(target_os = "macos")));
@@ -492,6 +517,8 @@ pub fn bind_shell_keys(cx: &mut App) {
                 MenuItem::action("Focus Previous Right Panel Tool", FocusPrevRrailTool),
                 MenuItem::action("Focus Next Right Panel Tool", FocusNextRrailTool),
                 MenuItem::action("Toggle Board", ToggleBoard),
+                MenuItem::action("Open in Terminal", OpenInTerminal),
+                MenuItem::action("Toggle Lane Summary", ToggleLaneSummary),
                 MenuItem::action("New Quick Session", QuickNewPane),
                 MenuItem::separator(),
                 MenuItem::action("Open Lanes", OpenSectionLanes),
@@ -1726,6 +1753,27 @@ impl VpShell {
         self.toggle_board(cx);
     }
 
+    fn on_open_in_terminal(
+        &mut self,
+        _: &OpenInTerminal,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        // ヘッダの Terminal アイコンと同じ — アクティブ lane の作業ディレクトリを外部 Terminal で開く
+        if let Some((_, lane)) = workspace::find_active_lane_in(&self.ui.sidebar_state) {
+            self.open_lane_in_terminal(lane.cwd.clone());
+        }
+    }
+
+    fn on_toggle_lane_summary(
+        &mut self,
+        _: &ToggleLaneSummary,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        observation::toggle(self, cx);
+    }
+
     fn on_quick_new_pane(
         &mut self,
         _: &QuickNewPane,
@@ -1914,6 +1962,8 @@ impl Render for VpShell {
             .on_action(cx.listener(Self::on_focus_prev_rrail_tool))
             .on_action(cx.listener(Self::on_focus_next_rrail_tool))
             .on_action(cx.listener(Self::on_toggle_board))
+            .on_action(cx.listener(Self::on_open_in_terminal))
+            .on_action(cx.listener(Self::on_toggle_lane_summary))
             .on_action(cx.listener(Self::on_quick_new_pane))
             .on_action(
                 cx.listener(|shell, _: &PromoteFocusedSessionToLead, _win, cx| {
@@ -2911,7 +2961,6 @@ mod tests {
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-[", ToggleSidebar, None),
             KeyBinding::new("cmd-]", ToggleRrail, None),
-            KeyBinding::new("cmd-shift-b", ToggleBoard, None),
             KeyBinding::new("cmd-d", QuickNewPane, None),
             KeyBinding::new("cmd-k", ToggleLaneSwitcher, None),
             KeyBinding::new("cmd-s", ToggleLaneSwitcher, None),
@@ -2932,6 +2981,7 @@ mod tests {
             KeyBinding::new("cmd-shift-7", AssignPin7, None),
             KeyBinding::new("cmd-shift-8", AssignPin8, None),
         ]);
+        mac_keymap.add_bindings(header_shortcut_keybindings(true));
         mac_keymap.add_bindings(section_keybindings(true));
         mac_keymap.add_bindings(promote_lead_keybindings(true));
         mac_keymap.add_bindings(switcher_context_keybindings());
@@ -2975,7 +3025,6 @@ mod tests {
             KeyBinding::new("ctrl-q", Quit, Some(NOT_TERMINAL_PANE_CONTEXT)),
             KeyBinding::new("ctrl-[", ToggleSidebar, Some(NOT_TERMINAL_PANE_CONTEXT)),
             KeyBinding::new("ctrl-]", ToggleRrail, Some(NOT_TERMINAL_PANE_CONTEXT)),
-            KeyBinding::new("ctrl-shift-b", ToggleBoard, None),
             KeyBinding::new("ctrl-d", QuickNewPane, Some(NOT_TERMINAL_PANE_CONTEXT)),
             KeyBinding::new("ctrl-shift-d", QuickNewPane, None),
             KeyBinding::new(
@@ -3007,6 +3056,7 @@ mod tests {
             KeyBinding::new("ctrl-shift-7", AssignPin7, None),
             KeyBinding::new("ctrl-shift-8", AssignPin8, None),
         ]);
+        non_mac_keymap.add_bindings(header_shortcut_keybindings(false));
         non_mac_keymap.add_bindings(section_keybindings(false));
         non_mac_keymap.add_bindings(promote_lead_keybindings(false));
         non_mac_keymap.add_bindings(switcher_context_keybindings());
@@ -3046,6 +3096,68 @@ mod tests {
             ctrl_matched.is_empty(),
             "ctrl-shift-p must remain unbound on non-macOS"
         );
+    }
+
+    #[test]
+    fn header_shortcut_keybindings_resolve_uniquely_and_respect_terminal_pane() {
+        use workspace::HeaderShortcut;
+        let shell_ctx = gpui::KeyContext::parse(SHELL_KEY_CONTEXT).expect("VpShell ctx");
+        let term_ctx =
+            gpui::KeyContext::parse(crate::terminal::TERMINAL_PANE_KEY_CONTEXT).expect("term ctx");
+        let action_name = |shortcut: HeaderShortcut| match shortcut {
+            HeaderShortcut::Board => gpui::Action::name(&ToggleBoard),
+            HeaderShortcut::Terminal => gpui::Action::name(&OpenInTerminal),
+            HeaderShortcut::LaneSummary => gpui::Action::name(&ToggleLaneSummary),
+        };
+
+        for is_macos in [true, false] {
+            // ヘッダ以外の shell 鍵（section / promote / switcher）と一緒に積んでも衝突しない
+            let mut keymap = gpui::Keymap::default();
+            keymap.add_bindings(header_shortcut_keybindings(is_macos));
+            keymap.add_bindings(section_keybindings(is_macos));
+            keymap.add_bindings(promote_lead_keybindings(is_macos));
+            keymap.add_bindings(switcher_context_keybindings());
+
+            for shortcut in HeaderShortcut::ALL {
+                let ks = gpui::Keystroke::parse(shortcut.keystroke(is_macos))
+                    .expect("valid header keystroke");
+                let (matched, _) = keymap.bindings_for_input(
+                    std::slice::from_ref(&ks),
+                    std::slice::from_ref(&shell_ctx),
+                );
+                let names: Vec<&str> = matched.iter().map(|b| b.action().name()).collect();
+                assert_eq!(
+                    names,
+                    vec![action_name(shortcut)],
+                    "{} must resolve uniquely (macos={is_macos})",
+                    shortcut.keystroke(is_macos)
+                );
+
+                let (in_term, _) = keymap.bindings_for_input(
+                    std::slice::from_ref(&ks),
+                    &[shell_ctx.clone(), term_ctx.clone()],
+                );
+                // macOS の Cmd 鍵は terminal に届かないのでどこでも効く。非 macOS は Board（既存）以外を奪わない
+                let expect_in_term = is_macos || shortcut == HeaderShortcut::Board;
+                assert_eq!(
+                    in_term
+                        .iter()
+                        .any(|b| b.action().name() == action_name(shortcut)),
+                    expect_in_term,
+                    "{} inside TerminalPane (macos={is_macos})",
+                    shortcut.keystroke(is_macos)
+                );
+            }
+
+            // NSMenu の表示用に、各 action に binding がある
+            assert!(keymap.bindings_for_action(&OpenInTerminal).next().is_some());
+            assert!(
+                keymap
+                    .bindings_for_action(&ToggleLaneSummary)
+                    .next()
+                    .is_some()
+            );
+        }
     }
 
     // mem_1Ci62hwDbuorcAr2GULnyS: 複数 Window 別テーマ同時解決 + フォーカス Window フォールバック同期 + クローズ掃除

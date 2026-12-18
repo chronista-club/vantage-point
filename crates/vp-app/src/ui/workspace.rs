@@ -114,6 +114,63 @@ pub(crate) fn promote_lead_button_label(show_shortcut_hints: bool, is_macos: boo
     }
 }
 
+/// Center 右上ヘッダの 3 つのアイコン（Board / Open in Terminal / Lane Summary）のショートカット。
+/// keymap（`ui::header_shortcut_keybindings`）とヘッダの案内表示は、どちらもここから読む。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeaderShortcut {
+    Board,
+    Terminal,
+    LaneSummary,
+}
+
+impl HeaderShortcut {
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 3] = [Self::Board, Self::Terminal, Self::LaneSummary];
+
+    /// GPUI の keystroke 表記。
+    #[must_use]
+    pub(crate) const fn keystroke(self, is_macos: bool) -> &'static str {
+        match (self, is_macos) {
+            (Self::Board, true) => "cmd-shift-b",
+            (Self::Terminal, true) => "cmd-shift-t",
+            (Self::LaneSummary, true) => "cmd-shift-o",
+            (Self::Board, false) => "ctrl-shift-b",
+            (Self::Terminal, false) => "ctrl-shift-t",
+            (Self::LaneSummary, false) => "ctrl-shift-o",
+        }
+    }
+
+    /// ヘッダのアイコンの隣に添える案内（地側トーン）。
+    #[must_use]
+    pub(crate) const fn hint(self, is_macos: bool) -> &'static str {
+        match (self, is_macos) {
+            (Self::Board, true) => "⇧⌘B",
+            (Self::Terminal, true) => "⇧⌘T",
+            (Self::LaneSummary, true) => "⇧⌘O",
+            (Self::Board, false) => "Ctrl+Shift+B",
+            (Self::Terminal, false) => "Ctrl+Shift+T",
+            (Self::LaneSummary, false) => "Ctrl+Shift+O",
+        }
+    }
+
+    /// 案内の表示可否（Settings の「ショートカット表示」）。OFF ならアイコンだけ。
+    #[must_use]
+    pub(crate) const fn visible_hint(
+        self,
+        show_shortcut_hints: bool,
+        is_macos: bool,
+    ) -> Option<&'static str> {
+        if show_shortcut_hints {
+            Some(self.hint(is_macos))
+        } else {
+            None
+        }
+    }
+}
+
+/// Lane Summary アイコンの読み上げ名。
+pub(crate) const LANE_SUMMARY_ARIA_LABEL: &str = "Lane Summary（他セッションの記録を閲覧）";
+
 /// lane の表示名に使う、利用者が明示的に付けた session 名を解決する（data → data）。
 /// 対象は UI で今見ている session（session チップの切替に連動）。
 /// 1. registry の `title`（全 engine 共通）
@@ -389,6 +446,16 @@ pub(crate) fn render_session_address_chip(
         })
 }
 
+/// ヘッダのアイコンの隣に添えるショートカット案内（地側・極小。図のアイコンより目立たせない）。
+fn header_shortcut_hint(hint: &'static str, theme: &creo_ui_gpui::CreoTheme) -> gpui::Div {
+    div()
+        .whitespace_nowrap()
+        .text_size(logical_px(10.0))
+        .font_weight(gpui::FontWeight::NORMAL)
+        .text_color(to_rgba(theme.text_tertiary))
+        .child(hint)
+}
+
 /// Board チップの文言。
 #[must_use]
 pub(crate) fn board_chip_label(unread: u32, count: usize) -> String {
@@ -616,6 +683,9 @@ pub(crate) fn render_workspace(
     // 右上の Board / Open in Terminal はアイコンだけの地側チップ（浮き出たボタンにしない）。
     // Board は未読があるときだけ数字のバッジを添え、閉じていればブランド色で知らせる。
     let chip_hover_bg = to_rgba(theme.surface_bg_emphasis);
+    // アイコンの隣のショートカット案内は Settings の「ショートカット表示」に従う（OFF ならアイコンだけ）
+    let show_hints = shell.ui.settings.show_shortcut_hints_enabled();
+    let is_macos = cfg!(target_os = "macos");
     let board_fg = super::board_pane::board_toggle_icon_color(&theme, board_open, board_unread);
     let mut board_chip = div()
         .id("ws-toggle-board")
@@ -644,6 +714,9 @@ pub(crate) fn render_workspace(
                 .child(SharedString::from(board_unread.to_string())),
         );
     }
+    if let Some(hint) = HeaderShortcut::Board.visible_hint(show_hints, is_macos) {
+        board_chip = board_chip.child(header_shortcut_hint(hint, &theme));
+    }
     if board_open {
         board_chip = board_chip.bg(chip_hover_bg);
     }
@@ -660,11 +733,15 @@ pub(crate) fn render_workspace(
         .rounded(logical_px(tokens::RADIUS_XS))
         .flex()
         .items_center()
+        .gap(logical_px(3.0))
         .child(
             CreoIcon::from_svg_bytes(super::board_pane::terminal_icon_svg())
                 .size(CreoIconSize::Xs)
                 .color(creo_ui_gpui::to_hsla(theme.text_tertiary)),
         );
+    if let Some(hint) = HeaderShortcut::Terminal.visible_hint(show_hints, is_macos) {
+        terminal_chip = terminal_chip.child(header_shortcut_hint(hint, &theme));
+    }
     if cwd.is_empty() {
         terminal_chip = terminal_chip.opacity(0.5);
     } else {
@@ -675,6 +752,39 @@ pub(crate) fn render_workspace(
                 shell.open_lane_in_terminal(open_cwd.clone());
             }));
     }
+
+    // Lane Summary（他セッションの活動ダイジェスト）— メガフォンの単色アイコン。開いている間は Board と同じ選択ハイライト。
+    let mut lane_summary_chip = div()
+        .id("ws-lane-summary")
+        .role(gpui::Role::Button)
+        .aria_label(LANE_SUMMARY_ARIA_LABEL)
+        .flex_shrink_0()
+        .h(logical_px(20.0))
+        .px(logical_px(5.0))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .flex()
+        .items_center()
+        .gap(logical_px(3.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(chip_hover_bg))
+        .child(
+            CreoIcon::from_svg_bytes(super::observation::lane_summary_icon_svg())
+                .size(CreoIconSize::Xs)
+                .color(creo_ui_gpui::to_hsla(if shell.observation_ui.open {
+                    theme.text_primary
+                } else {
+                    theme.text_tertiary
+                })),
+        );
+    if let Some(hint) = HeaderShortcut::LaneSummary.visible_hint(show_hints, is_macos) {
+        lane_summary_chip = lane_summary_chip.child(header_shortcut_hint(hint, &theme));
+    }
+    if shell.observation_ui.open {
+        lane_summary_chip = lane_summary_chip.bg(chip_hover_bg);
+    }
+    let lane_summary_chip = lane_summary_chip.on_click(cx.listener(|shell, _ev, _win, cx| {
+        super::observation::toggle(shell, cx);
+    }));
 
     let header = div()
         .w_full()
@@ -696,20 +806,7 @@ pub(crate) fn render_workspace(
                 .gap(logical_px(2.0))
                 .child(board_chip)
                 .child(terminal_chip)
-                .child(
-                    render_ground_chip(
-                        "ws-observation-btn",
-                        "Observe",
-                        None,
-                        shell.observation_ui.open,
-                        false,
-                        &theme,
-                    )
-                    .aria_label("保存済み session を観測")
-                    .on_click(cx.listener(|shell, _ev, _win, cx| {
-                        super::observation::toggle(shell, cx);
-                    })),
-                ),
+                .child(lane_summary_chip),
         );
 
     // 2. 並列ペインの layout と UI の focus をライブな session 一覧に合わせる（クライアントが正本）
@@ -2438,6 +2535,53 @@ mod tests {
         assert_eq!(board_chip_label(0, 0), "Board");
         assert_eq!(board_chip_label(0, 3), "Board (3)");
         assert_eq!(board_chip_label(2, 3), "Board (2 new)");
+    }
+
+    #[test]
+    fn header_shortcuts_pair_keystroke_and_hint_per_platform() {
+        let expected = [
+            (
+                HeaderShortcut::Board,
+                "cmd-shift-b",
+                "⇧⌘B",
+                "ctrl-shift-b",
+                "Ctrl+Shift+B",
+            ),
+            (
+                HeaderShortcut::Terminal,
+                "cmd-shift-t",
+                "⇧⌘T",
+                "ctrl-shift-t",
+                "Ctrl+Shift+T",
+            ),
+            (
+                HeaderShortcut::LaneSummary,
+                "cmd-shift-o",
+                "⇧⌘O",
+                "ctrl-shift-o",
+                "Ctrl+Shift+O",
+            ),
+        ];
+        for (shortcut, mac_key, mac_hint, other_key, other_hint) in expected {
+            assert_eq!(shortcut.keystroke(true), mac_key);
+            assert_eq!(shortcut.hint(true), mac_hint);
+            assert_eq!(shortcut.keystroke(false), other_key);
+            assert_eq!(shortcut.hint(false), other_hint);
+        }
+        assert_eq!(HeaderShortcut::ALL.len(), expected.len());
+    }
+
+    #[test]
+    fn header_shortcut_hint_follows_show_shortcut_hints_setting() {
+        for shortcut in HeaderShortcut::ALL {
+            assert_eq!(shortcut.visible_hint(false, true), None);
+            assert_eq!(shortcut.visible_hint(false, false), None);
+            assert_eq!(shortcut.visible_hint(true, true), Some(shortcut.hint(true)));
+            assert_eq!(
+                shortcut.visible_hint(true, false),
+                Some(shortcut.hint(false))
+            );
+        }
     }
 
     #[test]
