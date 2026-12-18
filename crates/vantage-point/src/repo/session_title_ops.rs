@@ -224,7 +224,7 @@ pub(crate) async fn handle_session_auto_title(
             let state2 = Arc::clone(state);
             tokio::spawn(async move {
                 let out = handle
-                    .name_now(snapshot, false, false, "handoff の種まき")
+                    .name_now_background(snapshot, "handoff の種まき")
                     .await;
                 if matches!(out, AutoTitleOutcome::Applied(_)) {
                     notify_projection(&state2);

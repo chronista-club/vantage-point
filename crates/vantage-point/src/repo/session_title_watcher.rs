@@ -1447,7 +1447,7 @@ impl SessionTitleHandle {
         TitleTrace::begin(store, &self.trace_root(), &label, &note)
     }
 
-    /// 自動バックグラウンド命名で SLM が答えられなかった時の畳み方。
+    /// 背景の自動命名（初回命名 / 話題変化 / handoff の種まき）で SLM が答えられなかった時の畳み方。
     /// 既存タイトルを維持し、理由だけ chain ログに残して成功終了する
     /// （`Failed` にすると bottom direct に赤く居座り、ユーザーの作業ノイズになる）。
     fn skip_quietly(&self, trace: Option<TitleTrace>, why: &str) {
@@ -1641,6 +1641,28 @@ impl SessionTitleHandle {
         dry_run: bool,
         why: &str,
     ) -> AutoTitleOutcome {
+        self.name_now_inner(snapshot, force, dry_run, why, false)
+            .await
+    }
+
+    /// 人が頼んでいない背景の命名（handoff の種まき）。SLM が答えられなくても chain は
+    /// `Failed` にせず静かにスキップする（戻り値は従来どおり `Failed` だが、呼び出し側は読まない）。
+    pub(crate) async fn name_now_background(
+        &self,
+        snapshot: CompletedTurnSnapshot,
+        why: &str,
+    ) -> AutoTitleOutcome {
+        self.name_now_inner(snapshot, false, false, why, true).await
+    }
+
+    async fn name_now_inner(
+        &self,
+        snapshot: CompletedTurnSnapshot,
+        force: bool,
+        dry_run: bool,
+        why: &str,
+        quiet_on_infer_failure: bool,
+    ) -> AutoTitleOutcome {
         if self.cancel_token.is_cancelled() {
             return AutoTitleOutcome::Failed("session が閉じられました".to_string());
         }
@@ -1670,7 +1692,9 @@ impl SessionTitleHandle {
                 let reason = format!(
                     "ローカル SLM から日本語タイトルを得られません: {why}（vp bokka status で推論先を確認）"
                 );
-                if let Some(t) = trace {
+                if quiet_on_infer_failure {
+                    self.skip_quietly(trace, &why);
+                } else if let Some(t) = trace {
                     t.fail(&reason);
                 }
                 return AutoTitleOutcome::Failed(reason);
@@ -3029,6 +3053,33 @@ mod tests {
         assert!(
             logs.contains("日本語を含まない"),
             "理由がログに残る: {logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_name_now_skips_quietly_when_slm_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = vp_chains::ChainStore::at(tmp.path().join("chains"));
+        let infer = FakeInfer::new(vec![Some("English"), Some("Again")], vec![]);
+        let handle = Arc::new(
+            SessionTitleHandle::with_components(
+                test_target(tmp.path(), Some(tmp.path().to_path_buf())),
+                WatcherPolicy::default(),
+                infer,
+                None,
+                true,
+            )
+            .with_chain_store(Some(store.clone())),
+        );
+        let out = handle
+            .name_now_background(snapshot("User: x\nAssistant: y"), "handoff の種まき")
+            .await;
+        assert!(matches!(out, AutoTitleOutcome::Failed(_)));
+        let runs = store.list();
+        assert!(
+            matches!(runs[0].state, vp_chains::ChainRunState::Succeeded),
+            "背景命名の失敗で chain を Failed にしない: {:?}",
+            runs[0].state
         );
     }
 
