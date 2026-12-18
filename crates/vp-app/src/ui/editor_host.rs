@@ -1580,8 +1580,8 @@ mod tests {
         }
     }
 
-    // mem_1Ci62hwDbuorcAr2GULnyS: 同梱 `vp-app.kdl` + `vp-app.luau` が全 24 フィールドを
-    // ROTO 1 Setup（4 ページ × 8 席 = 32 席）に収め、`~/.config/creo/decks/vp-app.kdl` ローカル上書きに対応する
+    // mem_1Ci62hwDbuorcAr2GULnyS: 同梱 `vp-app.kdl` + `vp-app.luau` が全 24 フィールド（+ 2 マクロ = 26 コントロール）を
+    // ROTO 1 Setup（4 ページ = 4 バンク、各 8 席以内）に収め、`~/.config/creo/decks/vp-app.kdl` ローカル上書きに対応する
     #[test]
     fn bundled_vp_app_kdl_and_luau_deck_projects_all_24_controls_and_yields_to_local_override() {
         use creo_ui_inspector::{
@@ -1596,7 +1596,7 @@ mod tests {
         assert_eq!(
             spec.pages.len(),
             4,
-            "bundled deck fits 1 ROTO Setup (4 pages)"
+            "bundled deck fits 1 ROTO Setup (4 pages = 4 banks)"
         );
         for page in &spec.pages {
             assert!(
@@ -1619,7 +1619,20 @@ mod tests {
             .flat_map(|p| p.controls.iter())
             .map(|c| c.bind.as_deref().unwrap_or(c.id.as_str()))
             .collect();
-        assert_eq!(deck_bound_ids.len(), 24);
+        // 26 コントロール = 24 実フィールド + 2 マクロ（`macro.*` は bind を持たず Luau が展開する）
+        assert_eq!(deck_bound_ids.len(), 26);
+        assert_eq!(
+            deck_bound_ids
+                .iter()
+                .filter(|id| id.starts_with("macro."))
+                .count(),
+            2
+        );
+        assert_eq!(
+            tunable_ids.len(),
+            24,
+            "24 real tunable fields must all be in the deck"
+        );
         for fid in &tunable_ids {
             assert!(
                 deck_bound_ids.contains(fid),
@@ -1662,6 +1675,12 @@ mod tests {
         assert_eq!(projected.source.error, None);
         let slots = projected.global_bank_slots.expect("curated 8-slot banks");
         assert_eq!(slots.len(), 32, "4 pages * 8 seats = 32 ROTO seats");
+        let page_sizes: Vec<usize> = spec.pages.iter().map(|p| p.controls.len()).collect();
+        assert_eq!(
+            page_sizes,
+            vec![8, 6, 8, 4],
+            "Layout / View / Rhythm / Ambient"
+        );
 
         // 1:1 bound control passes through Luau (`return nil`) to declarative KDL bind
         let routed = mgr.route_set(&raw, FIELD_SIDEBAR_REPO_ICON_SIZE, json!(30.0));

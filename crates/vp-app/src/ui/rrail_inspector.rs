@@ -29,6 +29,7 @@ use creo_ui_gpui::{
 };
 use creo_ui_inspector::{
     ExternalTargetCandidate, ExternalTargetKind, InspectorPane, InspectorPaneConfig,
+    ReviewTargetCandidate,
     gear_bridge::{GearShutdownHandle, spawn_gear_bridge_with_cleanup},
     hub::{HubHandle, spawn_hybrid_hub},
 };
@@ -174,6 +175,92 @@ pub(crate) fn build_external_targets(urls: &[LaneLocalUrl]) -> Vec<ExternalTarge
             )
         })
         .collect()
+}
+
+/// Review 送信先ピッカーの候補を、全 Repo / lane から組み立てる（calculation）。
+///
+/// - `group` = Repo 表示名（`display_repo_name`）。wire address は、稼働中 lane は `lane.address.key()`、待機 Repo は slug の `repo.name` から作る、
+///   `short_label` = `session_short_address` の `<engine>@<3文字>`（id 未確定は engine 名、engine も空なら lane 名 / `Lead`）、
+///   `detail` = 利用者が付けた session 名 → lane 名 / `Lead`
+/// - 稼働中 Repo は lane 1 件ずつ（ラベルは UI の focus session）で `running = true`。待機中 Repo は Lead 1 件（`running = false`）
+/// - wire address に解決できない lane（`<unnamed>` 等）は落とす。並びは `processes` 順 → Lead 先頭 → lane 名
+#[must_use]
+pub(crate) fn build_review_targets(
+    state: &crate::pane::SidebarState,
+    ui_focused: &HashMap<String, u32>,
+) -> Vec<ReviewTargetCandidate> {
+    use crate::ui::workspace::{session_custom_title, ui_focus_for_lane};
+    use crate::ui::workspace_panes::session_short_address;
+
+    let is_lead = |name: &str| {
+        name == crate::lane_address::ROOT_LANE_NAME
+            || vp_paths::LEGACY_ROOT_LANE_NAMES.contains(&name)
+    };
+    let mut out = Vec::new();
+    for repo in &state.processes {
+        let group = crate::ui::lanes_layers::display_repo_name(&repo.name);
+        let running = repo.state.as_deref().is_none_or(|s| s == "running");
+        if !running {
+            if let Some(wire) = lane_key_to_wire_address(&repo.name) {
+                out.push(ReviewTargetCandidate {
+                    group,
+                    short_label: "Lead".into(),
+                    detail: Some("Lead".into()),
+                    wire_address: wire,
+                    focused: false,
+                    running: false,
+                });
+            }
+            continue;
+        }
+        let mut lanes: Vec<&crate::daemon_wire::LaneInfo> = state
+            .lanes_by_repo
+            .get(&repo.path)
+            .map(|v| v.iter().collect())
+            .unwrap_or_default();
+        lanes.sort_by(|a, b| {
+            (!is_lead(&a.address.name), a.address.name.as_str())
+                .cmp(&(!is_lead(&b.address.name), b.address.name.as_str()))
+        });
+        for lane in lanes {
+            let key = lane.address.key();
+            let Some(wire) = lane_key_to_wire_address(&key) else {
+                continue;
+            };
+            let lane_focused = state.active_lane_address.as_deref() == Some(key.as_str());
+            let lane_title = if is_lead(&lane.address.name) {
+                "Lead".to_string()
+            } else {
+                lane.address.name.clone()
+            };
+            // wire address は lane 単位で session を区別できない（creo-ui は選択を wire_address で照合する）。
+            // よって候補は lane 1 件とし、ラベルは UI が今見ている session（`ui_focus_for_lane`）から取る。
+            let focus_key = ui_focus_for_lane(ui_focused, lane);
+            let entry = lane
+                .sessions
+                .as_ref()
+                .and_then(|r| r.sessions.iter().find(|s| s.key == focus_key));
+            let engine = entry.map_or(lane.agent.trim(), |e| e.agent.trim());
+            let short_label = entry.and_then(session_short_address).unwrap_or_else(|| {
+                if engine.is_empty() {
+                    lane_title.clone()
+                } else {
+                    engine.to_string()
+                }
+            });
+            let detail =
+                session_custom_title(lane, focus_key, &state.session_titles).unwrap_or(lane_title);
+            out.push(ReviewTargetCandidate {
+                group: group.clone(),
+                short_label,
+                detail: Some(detail),
+                wire_address: wire,
+                focused: lane_focused,
+                running: true,
+            });
+        }
+    }
+    out
 }
 
 /// ディスク上の `lane-local-urls.json` から probe 対象 lane の URL 定義を読み込む。
@@ -454,6 +541,7 @@ pub struct RrailInspectorView {
     pane: Option<Entity<InspectorPane>>,
     _pane_observation: Option<Subscription>,
     external_targets: Vec<ExternalTargetCandidate>,
+    review_targets: Vec<ReviewTargetCandidate>,
     probe_state: DiskProbeState,
     probe_tasks: HashMap<u64, Task<()>>,
     rt_handle: Option<tokio::runtime::Handle>,
@@ -476,6 +564,7 @@ impl RrailInspectorView {
             pane: None,
             _pane_observation: None,
             external_targets: Vec::new(),
+            review_targets: Vec::new(),
             probe_state: DiskProbeState::new(),
             probe_tasks: HashMap::new(),
             rt_handle,
@@ -559,6 +648,21 @@ impl RrailInspectorView {
         self.external_targets = next.clone();
         if let Some(pane) = self.pane.clone() {
             pane.update(cx, |pane, cx| pane.set_external_targets(next, cx));
+        }
+    }
+
+    /// Review 送信先ピッカーの候補（全 Repo / lane）を差し替える（同じなら何もしない）。
+    pub(crate) fn sync_review_targets(
+        &mut self,
+        next: Vec<ReviewTargetCandidate>,
+        cx: &mut Context<Self>,
+    ) {
+        if next == self.review_targets {
+            return;
+        }
+        self.review_targets = next.clone();
+        if let Some(pane) = self.pane.clone() {
+            pane.update(cx, |pane, cx| pane.set_review_targets(next, cx));
         }
     }
 
@@ -732,6 +836,7 @@ impl RrailInspectorView {
         };
         let config = vp_inspector_pane_config(self.lifecycle.shell_active_lane_wire.clone());
         let targets = self.external_targets.clone();
+        let review_targets = self.review_targets.clone();
         let rt_for_open = self.rt_handle.clone();
         let weak_self = cx.weak_entity();
         let pane = cx.new(|cx| {
@@ -747,6 +852,7 @@ impl RrailInspectorView {
             pane.set_inspect_rack_role_label(rack.role_label, cx);
             pane.set_inspect_rack_columns(rack.columns, cx);
             pane.set_external_targets(targets, cx);
+            pane.set_review_targets(review_targets, cx);
             pane.set_external_target_handler(move |candidate, _window, cx| {
                 // Review 先 lane の結び付けは pane が済ませている。VP は検証済みローカル URL をブラウザで開く。
                 if candidate.kind == ExternalTargetKind::LocalUrl
@@ -871,6 +977,81 @@ mod tests {
         assert!(!state.set_hardware_enabled(true));
         assert!(state.set_hardware_enabled(false));
         assert!(!state.hardware_enabled);
+    }
+
+    fn review_state() -> crate::pane::SidebarState {
+        serde_json::from_value(serde_json::json!({
+            "processes": [
+                {"path": "/r/vp", "name": "vantage-point", "state": "running"},
+                {"path": "/r/old", "name": "old", "state": "stopped"}
+            ],
+            "active_lane_address": "vp/lane/docs",
+            "lanes_by_repo": {
+                "/r/vp": [
+                    {"address": {"repo": "vp", "name": "docs", "key": "vp/lane/docs"},
+                     "agent": "claude",
+                     "sessions": {"root": 1, "focused": 2, "sessions": [
+                        {"id": "ses_1CXK2Q8WPAUUueD7jdRJCt", "key": 1, "agent": "claude"},
+                        {"key": 2, "agent": "agy", "title": "Chat画像プレビュー"}
+                     ]}},
+                    {"address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+                     "agent": "claude"},
+                    {"address": {"repo": "vp", "name": "<unnamed>", "key": "vp/lane/<unnamed>"},
+                     "agent": "claude"}
+                ]
+            }
+        }))
+        .expect("sidebar state")
+    }
+
+    #[test]
+    fn review_targets_one_per_lane_labelled_by_ui_focused_session_and_idle_repo_lead() {
+        let state = review_state();
+        let summarize = |ts: &[ReviewTargetCandidate]| {
+            ts.iter()
+                .map(|t| {
+                    (
+                        t.short_label.clone(),
+                        t.wire_address.clone(),
+                        t.focused,
+                        t.running,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        // Lead 先頭 → docs（session が 2 つでも 1 件）→ 待機 Repo の Lead。<unnamed> は落ちる。
+        let targets = build_review_targets(&state, &HashMap::new());
+        let s = summarize(&targets);
+        assert_eq!(s.len(), 3, "{s:?}");
+        assert_eq!(targets[0].group, "Vantage Point");
+        assert_eq!(s[0], ("claude".into(), "agent@vp".into(), false, true));
+        assert_eq!(targets[0].detail.as_deref(), Some("Lead"));
+        // UI の focus 未設定なら daemon の focused（key=2 = agy）に倒れる
+        assert_eq!(
+            (s[1].0.as_str(), s[1].1.as_str(), s[1].2),
+            ("agy", "agent@vp/docs", true)
+        );
+        assert_eq!(targets[1].detail.as_deref(), Some("Chat画像プレビュー"));
+        assert_eq!(s[2], ("Lead".into(), "agent@old".into(), false, false));
+        assert_eq!(targets[2].group, "Old");
+
+        // UI が key=1 を見ているなら、ラベルはそちらへ追随する
+        let ui_focus = HashMap::from([("vp/lane/docs".to_string(), 1u32)]);
+        let targets = build_review_targets(&state, &ui_focus);
+        assert_eq!(targets[1].short_label, "claude@JCt");
+        assert_eq!(targets[1].detail.as_deref(), Some("docs"));
+    }
+
+    #[test]
+    fn review_targets_are_deterministic_and_empty_for_empty_state() {
+        let s = review_state();
+        assert_eq!(
+            build_review_targets(&s, &HashMap::new()),
+            build_review_targets(&s, &HashMap::new())
+        );
+        assert!(
+            build_review_targets(&crate::pane::SidebarState::default(), &HashMap::new()).is_empty()
+        );
     }
 
     #[test]

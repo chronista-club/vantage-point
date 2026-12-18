@@ -2015,6 +2015,7 @@ impl VpShell {
         cx: &mut Context<Self>,
     ) {
         self.ui_focused_session.insert(lane.clone(), session);
+        self.sync_inspector_review_targets(cx);
         self.select_session(lane, session, cx);
     }
 

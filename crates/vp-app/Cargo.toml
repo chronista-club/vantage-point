@@ -31,11 +31,11 @@ vp-bokka = { path = "../vp-bokka" }
 # Native GPU GUI (公式 gpui 0.3.0 Apache-2.0 + creo-ui-gpui)
 gpui = { version = "0.3.0", default-features = false }
 gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
-creo-ui = { git = "https://github.com/chronista-club/creo-ui.git", rev = "2e5c085a5cbb3208c51ea0791c897daddc62f1f0" }
-creo-ui-gpui = { git = "https://github.com/chronista-club/creo-ui.git", rev = "2e5c085a5cbb3208c51ea0791c897daddc62f1f0" }
+creo-ui = { git = "https://github.com/chronista-club/creo-ui.git", rev = "c396a202ffd98863247609bb9125b59bdbb0fb9d" }
+creo-ui-gpui = { git = "https://github.com/chronista-club/creo-ui.git", rev = "c396a202ffd98863247609bb9125b59bdbb0fb9d" }
 # R-Peek 内蔵 Inspector（ui/rrail_inspector.rs）: `/link` の controller hub・bank 計算・LNX ブリッジを再利用する。
 # `desktop`（単独ウィンドウの creo-inspector バイナリ用）は入れない。`midi-io` = ROTO / nanoKONTROL2 の LNX lease。
-creo-ui-inspector = { git = "https://github.com/chronista-club/creo-ui.git", rev = "2e5c085a5cbb3208c51ea0791c897daddc62f1f0", default-features = false, features = ["midi-io"] }
+creo-ui-inspector = { git = "https://github.com/chronista-club/creo-ui.git", rev = "c396a202ffd98863247609bb9125b59bdbb0fb9d", default-features = false, features = ["midi-io"] }
 
 # Board ペイン専用: 任意の HTML / SVG / Mermaid を描画する遅延子 WebView (`build_as_child`)
 wry = "0.56"
