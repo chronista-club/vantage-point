@@ -1432,6 +1432,8 @@ pub(crate) struct BoardUiState {
 #[derive(Default)]
 pub(crate) struct BoardImageState {
     pub(crate) item_id: Option<String>,
+    /// `board_update` による `source_path` / `thumb` 変更を検知する署名 `(source_path, hash(content))`
+    pub(crate) item_signature: Option<(Option<String>, u64)>,
     pub(crate) file_key: Option<crate::chat::media::ImageFileKey>,
     pub(crate) last_checked: Option<std::time::Instant>,
     pub(crate) generation: u64,
@@ -1451,22 +1453,45 @@ pub(crate) enum BoardImageStatus {
     Unavailable(String),
 }
 
+impl BoardImageStatus {
+    fn into_image(self) -> Option<Arc<gpui::Image>> {
+        match self {
+            Self::Original(img) | Self::ThumbFallback(img) => Some(img),
+            Self::Empty | Self::Unavailable(_) => None,
+        }
+    }
+}
+
+fn board_image_item_signature(item: &BoardItem) -> (Option<String>, u64) {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    item.content.hash(&mut hasher);
+    (item.source_path.clone(), hasher.finish())
+}
+
 impl BoardImageState {
-    /// 保持している原寸画像を即座に解放し、進行中の古いロードも世代更新で無効化する。
-    pub(crate) fn clear(&mut self) {
+    /// 保持している画像を返し、進行中の古いロードも世代更新で無効化する。
+    /// 呼び出し側（[`BoardUiState::clear_image_viewer`]）は返った画像に `remove_asset(cx)` を呼ぶ。
+    pub(crate) fn clear(&mut self) -> Option<Arc<gpui::Image>> {
         if self.item_id.is_none()
+            && self.item_signature.is_none()
             && self.file_key.is_none()
             && !self.loading
             && matches!(self.status, BoardImageStatus::Empty)
         {
-            return;
+            return None;
         }
         self.item_id = None;
+        self.item_signature = None;
         self.file_key = None;
         self.last_checked = None;
         self.loading = false;
-        self.status = BoardImageStatus::Empty;
         self.generation = self.generation.wrapping_add(1);
+        std::mem::replace(&mut self.status, BoardImageStatus::Empty).into_image()
+    }
+
+    pub(crate) fn replace_status(&mut self, next: BoardImageStatus) -> Option<Arc<gpui::Image>> {
+        std::mem::replace(&mut self.status, next).into_image()
     }
 }
 
@@ -1621,6 +1646,13 @@ impl BoardUiState {
 
     pub(crate) fn teardown(&self) {
         self.webview_host.borrow_mut().teardown();
+    }
+
+    /// 表示中の Board 画像と GPUI のデコード済みアセットキャッシュ（`App::loading_assets`）を解放する。
+    pub(crate) fn clear_image_viewer(&mut self, cx: &mut gpui::App) {
+        if let Some(old) = self.image_viewer.clear() {
+            old.remove_asset(cx);
+        }
     }
 }
 
@@ -2045,7 +2077,7 @@ pub(crate) fn render_board_pane(
             shell.sync_board_image_for_item(item, cx);
         }
         _ => {
-            shell.board_ui.image_viewer.clear();
+            shell.board_ui.clear_image_viewer(cx);
         }
     }
 
@@ -2700,16 +2732,19 @@ impl VpShell {
         self.board_ui.open = false;
         self.board_ui.confirm_clear = false;
         self.ui.board_open = false;
-        self.board_ui.image_viewer.clear();
+        self.board_ui.clear_image_viewer(cx);
         self.board_ui.hide_webview();
         cx.notify();
     }
 
     /// Board で選択中の `image` item について、表示中の 1 枚だけ原寸（元ファイル）または縮小版（thumb）を
-    /// blocking pool で読み込む。同パス上書き時は 2 秒間隔のメタデータ照合で差し替える。
+    /// blocking pool で読み込む。同パス上書きや `board_update` 変更時は古い GPUI アセットを解放して差し替える。
     pub(crate) fn sync_board_image_for_item(&mut self, item: &BoardItem, cx: &mut Context<Self>) {
-        let same_item = self.board_ui.image_viewer.item_id.as_deref() == Some(item.id.as_str());
-        if same_item {
+        let sig = board_image_item_signature(item);
+        let same_item_and_sig = self.board_ui.image_viewer.item_id.as_deref()
+            == Some(item.id.as_str())
+            && self.board_ui.image_viewer.item_signature.as_ref() == Some(&sig);
+        if same_item_and_sig {
             if self.board_ui.image_viewer.loading {
                 return;
             }
@@ -2722,8 +2757,9 @@ impl VpShell {
                 return;
             }
         } else {
-            self.board_ui.image_viewer.clear();
+            self.board_ui.clear_image_viewer(cx);
             self.board_ui.image_viewer.item_id = Some(item.id.clone());
+            self.board_ui.image_viewer.item_signature = Some(sig);
         }
 
         self.board_ui.image_viewer.loading = true;
@@ -2734,7 +2770,12 @@ impl VpShell {
         let item_id = item.id.clone();
         let source_path = item.source_path.clone();
         let thumb = item.content.clone();
-        let prev_key = if same_item
+        let already_thumb_fallback = same_item_and_sig
+            && matches!(
+                self.board_ui.image_viewer.status,
+                BoardImageStatus::ThumbFallback(_)
+            );
+        let prev_key = if same_item_and_sig
             && matches!(
                 self.board_ui.image_viewer.status,
                 BoardImageStatus::Original(_)
@@ -2758,6 +2799,9 @@ impl VpShell {
                         status: BoardImageStatus::Original(image),
                     };
                 }
+            }
+            if already_thumb_fallback {
+                return BoardImageLoadOutcome::Unchanged;
             }
             match crate::chat::media::decode_image_data_uri(&thumb) {
                 Ok(image) => BoardImageLoadOutcome::Loaded {
@@ -2788,14 +2832,18 @@ impl VpShell {
                     Ok(BoardImageLoadOutcome::Unchanged) => {}
                     Ok(BoardImageLoadOutcome::Loaded { file_key, status }) => {
                         viewer.file_key = file_key;
-                        viewer.status = status;
+                        if let Some(old) = viewer.replace_status(status) {
+                            old.remove_asset(cx);
+                        }
                         cx.notify();
                     }
                     Err(e) => {
                         viewer.file_key = None;
-                        viewer.status = BoardImageStatus::Unavailable(format!(
-                            "画像の読み込みが中断されました: {e}"
-                        ));
+                        if let Some(old) = viewer.replace_status(BoardImageStatus::Unavailable(
+                            format!("画像の読み込みが中断されました: {e}"),
+                        )) {
+                            old.remove_asset(cx);
+                        }
                         cx.notify();
                     }
                 }
@@ -3781,17 +3829,30 @@ mod tests {
     fn board_image_state_clear_releases_image_and_advances_generation() {
         let mut state = BoardImageState::default();
         let before_gen = state.generation;
-        state.item_id = Some("img-1".into());
-        state.loading = true;
-        state.status = BoardImageStatus::Original(Arc::new(gpui::Image::from_bytes(
+        let orig = Arc::new(gpui::Image::from_bytes(
             gpui::ImageFormat::Png,
             vec![1, 2, 3],
-        )));
-        state.clear();
+        ));
+        state.item_id = Some("img-1".into());
+        state.item_signature = Some((None, 42));
+        state.loading = true;
+        state.status = BoardImageStatus::Original(Arc::clone(&orig));
+        let released = state.clear().expect("remove_asset 対象の画像を返す");
+        assert!(Arc::ptr_eq(&released, &orig));
         assert!(state.item_id.is_none());
+        assert!(state.item_signature.is_none());
         assert!(!state.loading);
         assert!(matches!(state.status, BoardImageStatus::Empty));
         assert_ne!(state.generation, before_gen);
+        assert!(state.clear().is_none(), "2 回目の clear は no-op");
+
+        // item_signature は thumb や source_path の変化を検出する
+        let a = sample_item("img-1", "image", "data:image/png;base64,AAAA");
+        let b = sample_item("img-1", "image", "data:image/png;base64,BBBB");
+        assert_ne!(
+            board_image_item_signature(&a),
+            board_image_item_signature(&b)
+        );
     }
 
     #[test]

@@ -22,13 +22,13 @@ fn validate_board_scope(scope: Option<&str>) -> Result<Option<String>, McpError>
 pub struct ShowParams {
     /// Content to display
     #[schemars(
-        description = "Content to display (markdown, html, plain text, or draw.io <mxfile> XML). For content_type='drawio' you may pass an empty string together with source_path to read the file."
+        description = "Content to display (markdown, html, plain text, draw.io <mxfile> XML, or an image data: URI thumbnail for content_type='image'). For content_type='drawio' you may pass an empty string together with source_path to read the file."
     )]
     pub content: String,
 
-    /// Content type (markdown, html, log, url)
+    /// Content type (markdown, html, log, url, drawio, image)
     #[schemars(
-        description = "Content type: 'markdown' (default), 'html', 'log', 'url' (display a web page in an iframe), or 'drawio' (a draw.io <mxfile> XML diagram; the board shows its pages as SVG and can open the source file in the draw.io app). For 'html', write PLAIN SEMANTIC HTML — no <!DOCTYPE>, no <html>/<head>/<body>, and NO <style>. Vantage Point injects the board's stylesheet, so bare <h1>/<h2>/<p>/<ul>/<table>/<code>/<pre>/<blockquote>/<a>/<hr> already match the app's look. Use semantic elements (<article>, <section>, <table>) rather than <div class=...>: it keeps the saved content small and searchable. Only hand-write <style> when you genuinely need a layout the defaults cannot express (it overrides the base)."
+        description = "Content type: 'markdown' (default), 'html', 'log', 'url' (display a web page in an iframe), 'drawio' (a draw.io <mxfile> XML diagram; the board shows its pages as SVG and can open the source file in the draw.io app), or 'image' (a local image rendered natively in GPUI; pass a downscaled data:image/*;base64,... thumbnail up to 1 MiB in content and an optional absolute image file path in source_path). For 'html', write PLAIN SEMANTIC HTML — no <!DOCTYPE>, no <html>/<head>/<body>, and NO <style>. Vantage Point injects the board's stylesheet, so bare <h1>/<h2>/<p>/<ul>/<table>/<code>/<pre>/<blockquote>/<a>/<hr> already match the app's look. Use semantic elements (<article>, <section>, <table>) rather than <div class=...>: it keeps the saved content small and searchable. Only hand-write <style> when you genuinely need a layout the defaults cannot express (it overrides the base)."
     )]
     pub content_type: Option<String>,
 
@@ -42,9 +42,9 @@ pub struct ShowParams {
     )]
     pub scope: Option<String>,
 
-    /// drawio の元ファイル（絶対 path）
+    /// drawio / image の元ファイル（絶対 path）
     #[schemars(
-        description = "Only for content_type='drawio': absolute path of the source .drawio file. The board keeps it so the user can open the file in the draw.io app and see saved edits. If content is empty, the file is read from this path."
+        description = "For content_type='drawio' or 'image': absolute path of the source file. For drawio, the board keeps it to open in draw.io and track edits (and reads from it if content is empty). For image, the board loads the original from this path while displayed and falls back to the thumbnail in content if missing."
     )]
     #[serde(default)]
     pub source_path: Option<String>,

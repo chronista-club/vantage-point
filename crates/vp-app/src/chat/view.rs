@@ -2299,13 +2299,16 @@ fn render_thumbnail_strip(
 /// タイムラインの添付画像。押すたびに タイル → ほどほど → Chat の横幅いっぱい → タイル と巡る。
 /// 拡大段では送信時の元画像を覚えていればそれを、無ければ（再起動後など）縮小版を広げる。
 fn render_zoomable_thumbnail_strip(
-    shell: &VpShell,
+    shell: &mut VpShell,
     thumbnails: &[Arc<gpui::Image>],
     id_prefix: &str,
     theme: &CreoTheme,
     cx: &mut Context<VpShell>,
 ) -> gpui::Div {
     use super::media_view::{ThumbZoom, image_aspect_ratio, render_zoomed_attachment};
+    for old in shell.chat_ui.original_images.drain_evicted() {
+        old.remove_asset(cx);
+    }
     let mut strip = bounded_block(div())
         .flex()
         .flex_wrap()

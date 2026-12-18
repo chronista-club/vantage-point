@@ -23,11 +23,11 @@ use gpui::{
 };
 
 use super::media::{
-    ImageFileKey, LocalFileKind, LocalFileRef, MAX_BOARD_HTML_BYTES, MAX_DISPLAY_IMAGE_BYTES,
-    build_board_image_thumb_data_uri, classify_local_file_kind, display_file_name,
-    extract_local_file_refs, html_show_body, image_file_key, image_show_body,
-    load_local_image_for_display, load_shelf_thumbnail, media_shelf_entries, open_with_default_app,
-    read_capped,
+    ImageFileKey, LocalFileKind, LocalFileRef, MAX_BOARD_HTML_BYTES, MAX_BOARD_SVG_SOURCE_BYTES,
+    MAX_DISPLAY_IMAGE_BYTES, build_board_image_thumb_data_uri, classify_local_file_kind,
+    display_file_name, extract_local_file_refs, html_show_body, image_file_key, image_show_body,
+    is_svg_path, load_local_image_for_display, load_shelf_thumbnail, media_shelf_entries,
+    open_with_default_app, read_capped,
 };
 use crate::ui::VpShell;
 
@@ -96,31 +96,47 @@ impl MediaThumbCache {
         }
     }
 
+    /// キャッシュへ書き込み、追い出した／差し替えた古い画像（GPUI `remove_asset` 対象）と
+    /// 見た目が変わったか（`None -> None` の連続失敗は `false`）を返す。
     pub fn finish_loaded(
         &mut self,
         path: PathBuf,
         file_key: Option<ImageFileKey>,
         image: Option<Arc<gpui::Image>>,
         now: Instant,
-    ) {
+    ) -> (Vec<Arc<gpui::Image>>, bool) {
         self.in_flight.remove(&path);
         self.order.retain(|p| p != &path);
+        let mut released = Vec::new();
         while self.entries.len() >= MAX_SHELF_THUMB_CACHE && !self.entries.contains_key(&path) {
             if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
+                if let Some(removed) = self.entries.remove(&oldest)
+                    && let Some(img) = removed.image
+                {
+                    released.push(img);
+                }
             } else {
                 break;
             }
         }
+        let had_image = self
+            .entries
+            .get(&path)
+            .is_some_and(|prev| prev.image.is_some());
+        let has_image = image.is_some();
         self.order.push_back(path.clone());
-        self.entries.insert(
+        if let Some(prev) = self.entries.insert(
             path,
             ShelfThumbEntry {
                 file_key,
                 image,
                 checked_at: now,
             },
-        );
+        ) && let Some(old_img) = prev.image
+        {
+            released.push(old_img);
+        }
+        (released, had_image || has_image)
     }
 
     #[must_use]
@@ -145,6 +161,15 @@ pub enum MediaLightboxImage {
     Loading,
     Ready(Arc<gpui::Image>),
     Failed(String),
+}
+
+impl MediaLightboxState {
+    fn take_image(&mut self) -> Option<Arc<gpui::Image>> {
+        match std::mem::replace(&mut self.image, MediaLightboxImage::Loading) {
+            MediaLightboxImage::Ready(img) => Some(img),
+            _ => None,
+        }
+    }
 }
 
 /// 本文ごとのメディア棚キャッシュ（key = 描画 prefix、値 = 本文 hash と棚）。
@@ -225,6 +250,8 @@ pub fn image_aspect_ratio(image: &gpui::Image) -> Option<f32> {
 #[derive(Default)]
 pub struct OriginalImageStore {
     entries: std::collections::VecDeque<(Arc<gpui::Image>, Arc<gpui::Image>)>,
+    /// 上限超過で手放した元画像。呼び出し側が `drain_evicted` で `gpui::Image::remove_asset(cx)` を呼ぶ。
+    evicted: Vec<Arc<gpui::Image>>,
 }
 
 /// 元画像を残す件数上限（縮小版を常駐し、拡大用の元画像は直近だけに絞る）。
@@ -234,13 +261,30 @@ pub const MAX_ORIGINAL_IMAGE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 
 impl OriginalImageStore {
     pub fn remember(&mut self, thumb: Arc<gpui::Image>, original: Arc<gpui::Image>) {
-        self.entries.retain(|(t, _)| !Arc::ptr_eq(t, &thumb));
+        let mut i = 0;
+        while i < self.entries.len() {
+            if Arc::ptr_eq(&self.entries[i].0, &thumb) {
+                if let Some((_, old)) = self.entries.remove(i)
+                    && !Arc::ptr_eq(&old, &original)
+                {
+                    self.evicted.push(old);
+                }
+            } else {
+                i += 1;
+            }
+        }
         self.entries.push_back((thumb, original));
         while self.entries.len() > MAX_ORIGINAL_IMAGES
             || (self.entries.len() > 1 && self.total_bytes() > MAX_ORIGINAL_IMAGE_TOTAL_BYTES)
         {
-            self.entries.pop_front();
+            if let Some((_, old)) = self.entries.pop_front() {
+                self.evicted.push(old);
+            }
         }
+    }
+
+    pub fn drain_evicted(&mut self) -> Vec<Arc<gpui::Image>> {
+        std::mem::take(&mut self.evicted)
     }
 
     #[must_use]
@@ -724,6 +768,50 @@ enum ShelfThumbRefreshOutcome {
     Failed,
 }
 
+/// ローカルファイル（HTML / Image）を canonicalize 後に種類再確認して Board `show` body を作る（I/O）。
+///
+/// symlink による別ファイル読み出し（例: `report.html -> ~/.ssh/id_rsa`）や、
+/// SVG の 64 MiB 読み込みスパイクをここで止める。
+pub(crate) fn prepare_board_pin_body(
+    path: &Path,
+    expected_kind: LocalFileKind,
+    lane_arg: Option<String>,
+) -> Result<serde_json::Value, String> {
+    if !path.is_absolute() {
+        return Err(format!("絶対 path ではありません: {}", path.display()));
+    }
+    let canonical = dunce::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let actual_kind = classify_local_file_kind(&canonical);
+    if actual_kind != expected_kind {
+        return Err(format!(
+            "Board へ送れない種類のファイルです: {}",
+            canonical.display()
+        ));
+    }
+    let title = display_file_name(&canonical);
+    match actual_kind {
+        LocalFileKind::Html => {
+            let bytes = read_capped(&canonical, MAX_BOARD_HTML_BYTES)?;
+            let html = String::from_utf8_lossy(&bytes).into_owned();
+            Ok(html_show_body(html, Some(title), lane_arg))
+        }
+        LocalFileKind::Image => {
+            let cap = if is_svg_path(&canonical) {
+                MAX_BOARD_SVG_SOURCE_BYTES as u64
+            } else {
+                MAX_DISPLAY_IMAGE_BYTES
+            };
+            let bytes = read_capped(&canonical, cap)?;
+            let thumb = build_board_image_thumb_data_uri(&canonical, &bytes)?;
+            Ok(image_show_body(&canonical, thumb, Some(title), lane_arg))
+        }
+        LocalFileKind::Drawio | LocalFileKind::Other => Err(format!(
+            "Board へ送れない種類のファイルです: {}",
+            canonical.display()
+        )),
+    }
+}
+
 impl VpShell {
     /// 棚カード用の縮小サムネイルをキャッシュから返す。未生成または再照合間隔を過ぎていれば
     /// UI スレッド外（blocking pool）で `(path, mtime, size)` を確認・生成し、完了時に再描画する。
@@ -761,22 +849,28 @@ impl VpShell {
                                 .finish_unchanged(&target_path, done_at);
                         }
                         Ok(ShelfThumbRefreshOutcome::Loaded(key, image)) => {
-                            shell.chat_ui.media_thumb_cache.finish_loaded(
-                                target_path,
-                                Some(key),
-                                Some(image),
-                                done_at,
-                            );
-                            cx.notify();
+                            let (released, changed) = shell
+                                .chat_ui
+                                .media_thumb_cache
+                                .finish_loaded(target_path, Some(key), Some(image), done_at);
+                            for old in released {
+                                old.remove_asset(cx);
+                            }
+                            if changed {
+                                cx.notify();
+                            }
                         }
                         Ok(ShelfThumbRefreshOutcome::Failed) | Err(_) => {
-                            shell.chat_ui.media_thumb_cache.finish_loaded(
-                                target_path,
-                                None,
-                                None,
-                                done_at,
-                            );
-                            cx.notify();
+                            let (released, changed) = shell
+                                .chat_ui
+                                .media_thumb_cache
+                                .finish_loaded(target_path, None, None, done_at);
+                            for old in released {
+                                old.remove_asset(cx);
+                            }
+                            if changed {
+                                cx.notify();
+                            }
                         }
                     }
                 });
@@ -786,13 +880,18 @@ impl VpShell {
         cached
     }
 
-    /// 画像をライトボックスで拡大する（開いている間だけ原寸を読み、閉じたら解放する）。
+    /// 画像をライトボックスで拡大する（開いている間だけ原寸を読み、閉じたら GPUI アセットも含め解放する）。
     pub(crate) fn open_media_lightbox(
         &mut self,
         path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(mut prev) = self.chat_ui.media_lightbox.take()
+            && let Some(old_img) = prev.take_image()
+        {
+            old_img.remove_asset(cx);
+        }
         self.board_ui.hide_webview();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -818,6 +917,9 @@ impl VpShell {
                 if lb.generation != generation {
                     return;
                 }
+                if let Some(old_img) = lb.take_image() {
+                    old_img.remove_asset(cx);
+                }
                 lb.image = match result {
                     Ok(Ok((_, image))) => MediaLightboxImage::Ready(image),
                     Ok(Err(err)) => MediaLightboxImage::Failed(err),
@@ -833,8 +935,11 @@ impl VpShell {
     }
 
     pub(crate) fn close_media_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.chat_ui.media_lightbox.take().is_none() {
+        let Some(mut prev) = self.chat_ui.media_lightbox.take() else {
             return;
+        };
+        if let Some(old_img) = prev.take_image() {
+            old_img.remove_asset(cx);
         }
         self.chat_ui.media_lightbox_focus = None;
         window.focus(&self.focus_handle, cx);
@@ -853,8 +958,8 @@ impl VpShell {
     /// ローカルファイルを現在の lane の Board にピンして Board を開く。
     ///
     /// - draw.io → 既存の [`Self::pin_drawio_file_to_board`]（`content_type = drawio` + `source_path`）
-    /// - HTML → 中身を読んで `content_type = html`
-    /// - 画像 → `Content::Image { source_path, thumb }`（元ファイル path + 長辺 1280px 縮小 thumb）
+    /// - HTML → canonicalize 後に HTML 種別を確認し中身を読んで `content_type = html`
+    /// - 画像 → canonicalize 後に画像種別を確認し `Content::Image { source_path, thumb }`
     pub(crate) fn pin_local_file_to_board(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let kind = classify_local_file_kind(&path);
         if kind == LocalFileKind::Drawio {
@@ -873,19 +978,10 @@ impl VpShell {
         let lane_addr = lane.address.key();
         let lane_arg = crate::ui::board_pane::board_rpc_lane_arg(&lane.address.name);
         let read_path = path.clone();
-        let job = self.runtime.rt_handle.spawn_blocking(move || {
-            let title = display_file_name(&read_path);
-            if kind == LocalFileKind::Html {
-                let bytes = read_capped(&read_path, MAX_BOARD_HTML_BYTES)?;
-                let html = String::from_utf8_lossy(&bytes).into_owned();
-                Ok::<_, String>(html_show_body(html, Some(title), lane_arg))
-            } else {
-                let source_path = dunce::canonicalize(&read_path).unwrap_or(read_path);
-                let bytes = read_capped(&source_path, MAX_DISPLAY_IMAGE_BYTES)?;
-                let thumb = build_board_image_thumb_data_uri(&source_path, &bytes)?;
-                Ok::<_, String>(image_show_body(&source_path, thumb, Some(title), lane_arg))
-            }
-        });
+        let job = self
+            .runtime
+            .rt_handle
+            .spawn_blocking(move || prepare_board_pin_body(&read_path, kind, lane_arg));
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |shell, cx| {
@@ -1045,11 +1141,18 @@ mod zoom_tests {
     fn media_thumb_cache_bounds_entries_and_rechecks_after_interval() {
         let mut cache = MediaThumbCache::default();
         let now = Instant::now();
+        let mut released_count = 0usize;
         for i in 0..(MAX_SHELF_THUMB_CACHE + 5) {
             let p = PathBuf::from(format!("/tmp/thumb-{i}.png"));
-            cache.finish_loaded(p, None, Some(image(i as u8)), now);
+            let (released, changed) = cache.finish_loaded(p, None, Some(image(i as u8)), now);
+            assert!(changed);
+            released_count += released.len();
         }
         assert_eq!(cache.len(), MAX_SHELF_THUMB_CACHE);
+        assert_eq!(
+            released_count, 5,
+            "追い出した 5 枚を remove_asset 対象として返す"
+        );
         assert!(
             cache.get(Path::new("/tmp/thumb-0.png")).is_none(),
             "最古から追い出す"
@@ -1058,5 +1161,34 @@ mod zoom_tests {
         assert!(cache.get(&newest).is_some());
         assert!(!cache.needs_refresh(&newest, now));
         assert!(cache.needs_refresh(&newest, now + SHELF_THUMB_RECHECK_INTERVAL));
+
+        // 失敗の連続（None -> None）では changed == false を返す
+        let missing = PathBuf::from("/tmp/missing-thumb.png");
+        let (_, changed1) = cache.finish_loaded(missing.clone(), None, None, now);
+        assert!(!changed1);
+        let (_, changed2) = cache.finish_loaded(missing, None, None, now);
+        assert!(!changed2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_board_pin_rejects_symlink_to_non_matching_kind() {
+        let dir = std::env::temp_dir().join(format!("vp-media-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = dir.join("secret.txt");
+        std::fs::write(&secret, "TOP SECRET").unwrap();
+        let fake_html = dir.join("report.html");
+        std::os::unix::fs::symlink(&secret, &fake_html).unwrap();
+
+        let err = prepare_board_pin_body(&fake_html, LocalFileKind::Html, None).unwrap_err();
+        assert!(err.contains("Board へ送れない種類"), "{err}");
+
+        let real_html = dir.join("ok.html");
+        std::fs::write(&real_html, "<p>ok</p>").unwrap();
+        let ok = prepare_board_pin_body(&real_html, LocalFileKind::Html, None).unwrap();
+        assert_eq!(ok["content"]["html"], "<p>ok</p>");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

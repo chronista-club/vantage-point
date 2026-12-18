@@ -810,6 +810,7 @@ impl VpShell {
             let metrics = capture_window_metrics(window);
             let _ = close_weak.update(cx, |shell, cx| {
                 shell.shutdown_inspector_hardware(cx);
+                shell.board_ui.clear_image_viewer(cx);
                 shell.board_ui.teardown();
                 shell.midi_target.close(shell.runtime.window_id);
                 shell.midi_nav.clear_held();
@@ -1030,6 +1031,7 @@ impl VpShell {
         }
         if should_quit {
             self.shutdown_inspector_hardware(cx);
+            self.board_ui.clear_image_viewer(cx);
             self.board_ui.teardown();
             self.ui.persist.save();
             cx.quit();
@@ -1076,6 +1078,7 @@ impl VpShell {
         self.active_section = section;
         self.ui.viewing_lanes_section = section == NavSection::Lanes;
         if section != NavSection::Lanes {
+            self.board_ui.clear_image_viewer(cx);
             self.board_ui.hide_webview();
             self.lane_hud.dismiss_now();
         }
@@ -1722,6 +1725,7 @@ impl VpShell {
 
     fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
         self.shutdown_inspector_hardware(cx);
+        self.board_ui.clear_image_viewer(cx);
         self.board_ui.teardown();
         let metrics = capture_window_metrics(window);
         self.ui.persist.save_on_quit(metrics);
@@ -1955,6 +1959,9 @@ impl Render for VpShell {
 
         let hud_overlay = lane_hud::render_lane_switch_hud_overlay(self, lrail_width, cx);
         let switcher_overlay = lane_switcher::render_lane_switcher_overlay(self, cx);
+        for old in self.chat_ui.original_images.drain_evicted() {
+            old.remove_asset(cx);
+        }
         let lightbox_overlay = crate::chat::media_view::render_media_lightbox(self, cx);
 
         let mut root = div()

@@ -490,6 +490,7 @@ pub(crate) fn render_workspace(
     let theme = shell.creo_theme(cx);
     let Some((repo_path, lane)) = find_active_lane(shell).map(|(r, l)| (r.to_string(), l.clone()))
     else {
+        shell.board_ui.clear_image_viewer(cx);
         shell.board_ui.hide_webview();
         shell.chat_ui.scrolls.sync_inactive(&[]);
         shell.pane_drag = None;
@@ -981,6 +982,7 @@ pub(crate) fn render_workspace(
                 .into_any_element()
         }
     } else {
+        shell.board_ui.clear_image_viewer(cx);
         shell.board_ui.hide_webview();
         body.expect("workspace body is always rendered when board is closed")
     };

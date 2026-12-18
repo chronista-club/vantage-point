@@ -35,6 +35,9 @@ pub const MAX_DISPLAY_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 /// SVG をそのまま読み込むときの上限（4 MiB）。
 pub const MAX_SVG_DISPLAY_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Board へ SVG を送るときの生ファイル上限（768 KiB。base64 後に 1 MiB data URI 上限へ収まる最大値）。
+pub const MAX_BOARD_SVG_SOURCE_BYTES: usize = 768 * 1024;
+
 /// メディア棚カードの縮小サムネイル長辺（カード幅 200px・Retina 2x 考慮で 320px）。
 pub const SHELF_THUMB_MAX_SIDE_PX: u32 = 320;
 
@@ -172,6 +175,7 @@ pub fn extract_local_file_refs(md: &str) -> Vec<LocalFileRef> {
         }
     };
     let mut in_code_block = false;
+    let mut link_depth = 0usize;
     // 描画側（`parse_markdown_ast`）と同じく Text を結合してから見る。結合しないと `_` / `[` で
     // 分かれた断片ごとに素の URL を探し、`file:///s/_a.png` を `file:///s/` で切ってしまう。
     for event in TextMergeStream::new(Parser::new_ext(md, opts)) {
@@ -179,18 +183,22 @@ pub fn extract_local_file_refs(md: &str) -> Vec<LocalFileRef> {
             Event::Start(Tag::CodeBlock(_)) => in_code_block = true,
             Event::End(TagEnd::CodeBlock) => in_code_block = false,
             Event::Start(Tag::Link { dest_url, .. }) => {
+                link_depth = link_depth.saturating_add(1);
                 // 通常リンクは `file://` のみ拾う（クリック時の `open_markdown_link` と対象を一致させる）
                 if let MarkdownLinkTarget::FilePath { path, .. } = classify_markdown_link(&dest_url)
                 {
                     push(path);
                 }
             }
+            Event::End(TagEnd::Link) => {
+                link_depth = link_depth.saturating_sub(1);
+            }
             Event::Start(Tag::Image { dest_url, .. }) => {
                 if let Some(path) = local_path_from_reference(&dest_url) {
                     push(path);
                 }
             }
-            Event::Text(text) if !in_code_block => {
+            Event::Text(text) if !in_code_block && link_depth == 0 => {
                 for url in find_bare_file_urls(&text) {
                     if let Some(path) = local_path_from_reference(url) {
                         push(path);
@@ -231,10 +239,15 @@ pub fn display_file_name(path: &Path) -> String {
     )
 }
 
-fn is_svg_path(path: &Path) -> bool {
+pub fn is_svg_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+}
+
+fn is_unc_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    raw.starts_with("//") || raw.starts_with("\\\\") || raw.starts_with("/\\")
 }
 
 fn gpui_format_from_image_format(fmt: image::ImageFormat) -> Option<gpui::ImageFormat> {
@@ -285,6 +298,13 @@ pub fn build_board_image_thumb_data_uri(path: &Path, bytes: &[u8]) -> Result<Str
         return Err(format!("空の画像ファイルです: {}", path.display()));
     }
     if is_svg_path(path) {
+        if bytes.len() > MAX_BOARD_SVG_SOURCE_BYTES {
+            return Err(format!(
+                "SVG が Board サムネイル上限（生 {} KiB / data URI {} KiB）を超えています",
+                MAX_BOARD_SVG_SOURCE_BYTES / 1024,
+                MAX_BOARD_IMAGE_THUMB_DATA_URI_BYTES / 1024
+            ));
+        }
         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
         let uri = format!("data:image/svg+xml;base64,{b64}");
         if uri.len() > MAX_BOARD_IMAGE_THUMB_DATA_URI_BYTES {
@@ -435,7 +455,14 @@ pub fn html_show_body(html: String, title: Option<String>, lane: Option<String>)
 }
 
 /// ファイルの更新時刻・サイズからキャッシュキーを取る（I/O。UI スレッドで呼ばない）。
+/// UNC / ネットワーク path は自動 stat を防ぐため拒否する。
 pub fn image_file_key(path: &Path) -> Result<ImageFileKey, String> {
+    if is_unc_path(path) {
+        return Err(format!(
+            "UNC / ネットワーク path は読み込めません: {}",
+            path.display()
+        ));
+    }
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("通常ファイルではありません: {}", path.display()));
@@ -449,8 +476,8 @@ pub fn image_file_key(path: &Path) -> Result<ImageFileKey, String> {
 
 /// ローカル画像を原寸表示用の [`gpui::Image`] として安全に読み込む（I/O。UI スレッドで呼ばない）。
 ///
-/// GPUI の永久 `ImageAssetLoader` キャッシュ（`img(PathBuf)`）を避け、表示中の間だけ保持・解放できる
-/// `Arc<gpui::Image>` と [`ImageFileKey`] を返す。
+/// 返した `Arc<gpui::Image>` は表示終了・置換時に呼び出し側で [`gpui::Image::remove_asset`] を呼び、
+/// GPUI のデコード済みアセットキャッシュ（`App::loading_assets`）からも明示的に解放する。
 pub fn load_local_image_for_display(
     path: &Path,
 ) -> Result<(ImageFileKey, Arc<gpui::Image>), String> {
@@ -473,6 +500,13 @@ pub fn load_local_image_for_display(
                 path.display()
             )
         })?;
+    // IHDR だけ正常で途中切れのファイルを原寸表示へ通さないよう、blocking pool でデコード検証も行う
+    if decode_safe_raster(&bytes, MAX_DISPLAY_IMAGE_BYTES as usize).is_none() {
+        return Err(format!(
+            "画像データが破損しているか上限を超えています: {}",
+            path.display()
+        ));
+    }
     let gpui_fmt = gpui_format_from_image_format(fmt)
         .ok_or_else(|| format!("未対応の画像フォーマットです: {}", path.display()))?;
     Ok((key, Arc::new(gpui::Image::from_bytes(gpui_fmt, bytes))))
@@ -852,10 +886,34 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn extract_ignores_plain_absolute_link_but_accepts_plain_absolute_image() {
-        let refs = extract_local_file_refs("[lbl](/s/plain-link.png) ![alt](/s/plain-img.png)");
+    fn extract_ignores_plain_absolute_link_and_bare_url_inside_link_label() {
+        let refs = extract_local_file_refs(
+            "[lbl](/s/plain-link.png) [file:///s/in-label.png](https://example.com) ![alt](/s/plain-img.png)",
+        );
         let paths: Vec<_> = refs.iter().map(|r| r.path.clone()).collect();
         assert_eq!(paths, vec![p("/s/plain-img.png")]);
+    }
+
+    #[test]
+    fn unc_paths_oversized_svg_and_truncated_png_are_rejected() {
+        assert!(image_file_key(&p("//evil/share/a.png")).is_err());
+        assert!(image_file_key(&p(r"\\evil\share\a.png")).is_err());
+        assert!(image_file_key(&p(r"/\evil/share/a.png")).is_err());
+
+        let huge_svg = vec![b'a'; MAX_BOARD_SVG_SOURCE_BYTES + 1];
+        assert!(build_board_image_thumb_data_uri(&p("/tmp/big.svg"), &huge_svg).is_err());
+
+        // IHDR だけ正常で途中切れの PNG は load_local_image_for_display で拒否する
+        let dir = std::env::temp_dir().join(format!("vp-media-trunc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let trunc = dir.join("trunc.png");
+        let mut valid = Vec::new();
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([1, 2, 3, 255]))
+            .write_to(&mut Cursor::new(&mut valid), image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&trunc, &valid[..40]).unwrap();
+        assert!(load_local_image_for_display(&trunc).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
