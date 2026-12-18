@@ -268,7 +268,7 @@ fn render_active_lane_pill(
                     .flex_shrink(0.01)
                     .truncate()
                     .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(super::SESSION_TITLE_FONT_WEIGHT)
                     .text_color(to_rgba(theme.text_primary))
                     .child(SharedString::from(model.lane_label)),
             );

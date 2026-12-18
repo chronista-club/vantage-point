@@ -4687,11 +4687,7 @@ fn render_focus_lane_item(
                 .min_w_0()
                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
                 .line_height(logical_px(LANE_TITLE_LINE_PX))
-                .font_weight(if is_active || is_lead {
-                    gpui::FontWeight::SEMIBOLD
-                } else {
-                    gpui::FontWeight::MEDIUM
-                })
+                .font_weight(super::SESSION_TITLE_FONT_WEIGHT)
                 .text_color(name_color)
                 .truncate()
                 .child(SharedString::from(title_label))
@@ -5977,7 +5973,7 @@ fn render_flat_current_row(
                             .min_w_0()
                             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
                             .line_height(logical_px(15.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .font_weight(super::SESSION_TITLE_FONT_WEIGHT)
                             .text_color(to_rgba(theme.text_secondary))
                             .truncate()
                             .child(SharedString::from(starting_badge.display_name(&repo.name))),
@@ -6133,11 +6129,7 @@ fn render_flat_current_row(
                 .min_w_0()
                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
                 .line_height(logical_px(15.0))
-                .font_weight(if neon.is_on() {
-                    gpui::FontWeight::SEMIBOLD
-                } else {
-                    gpui::FontWeight::MEDIUM
-                })
+                .font_weight(super::SESSION_TITLE_FONT_WEIGHT)
                 .text_color(row_style.title)
                 .truncate()
                 .child(SharedString::from(labels.primary)),

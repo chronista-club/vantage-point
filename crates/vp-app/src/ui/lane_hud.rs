@@ -309,7 +309,7 @@ pub(crate) fn render_lane_switch_hud_overlay(
                 .flex_shrink(0.01)
                 .truncate()
                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(super::SESSION_TITLE_FONT_WEIGHT)
                 .text_color(to_rgba(theme.text_primary))
                 .child(SharedString::from(payload.lane_label)),
         );

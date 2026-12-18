@@ -56,6 +56,12 @@ use crate::event_proxy::{RoutedEvent, WindowId};
 use crate::events::AppEvent;
 use crate::session_state::SidebarForm;
 
+/// セッション／Lane タイトルを描く全サーフェス共通の太さ。
+/// 日本語タイトルは SEMIBOLD / BOLD だと字面が重くなるため、レギュラーで統一する。
+/// 階層差（セクション見出し・Selected カード / PAUSED 行の Repo 見出し・Atlas グループ名・`#n` バッジ）は
+/// 別の太さで保つので、ここには含めない。
+pub(crate) const SESSION_TITLE_FONT_WEIGHT: gpui::FontWeight = gpui::FontWeight::NORMAL;
+
 static NEXT_CHAT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
 const DEFAULT_SIDEBAR_WIDTH_PX: f32 = editor_host::DEFAULT_SIDEBAR_WIDTH_PX;
@@ -2252,6 +2258,12 @@ fn sync_focused_window_theme_fallback(window_id: gpui::WindowId, cx: &mut App) {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn session_title_weight_is_regular() {
+        // 日本語タイトルが太く見えないよう、全サーフェスの共通値はレギュラーに固定する
+        assert_eq!(SESSION_TITLE_FONT_WEIGHT, gpui::FontWeight::NORMAL);
+    }
 
     #[test]
     fn count_unread_lanes_aggregates_awaiting_canvas_and_wire() {
