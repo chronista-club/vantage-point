@@ -3267,8 +3267,10 @@ fn prepare_drawio_pin(path: &std::path::Path) -> Result<(std::path::PathBuf, Str
             canonical.display()
         ));
     }
-    let xml =
-        std::fs::read_to_string(&canonical).map_err(|e| format!("{}: {e}", canonical.display()))?;
+    let bytes =
+        crate::chat::media::read_capped(&canonical, crate::chat::media::MAX_BOARD_HTML_BYTES)?;
+    let xml = String::from_utf8(bytes)
+        .map_err(|e| format!("UTF-8 として読めません（{}）: {e}", canonical.display()))?;
     Ok((canonical, xml))
 }
 

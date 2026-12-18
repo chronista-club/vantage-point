@@ -712,6 +712,22 @@ impl Default for ChatUiState {
 }
 
 impl ChatUiState {
+    /// ウィンドウ終了時に Chat 側の画像アセットを GPUI の `App::loading_assets` から解放する。
+    pub(crate) fn clear_media_assets(&mut self, cx: &mut gpui::App) {
+        if let Some(mut lb) = self.media_lightbox.take()
+            && let Some(img) = lb.take_image()
+        {
+            img.remove_asset(cx);
+        }
+        self.media_lightbox_focus = None;
+        for img in self.media_thumb_cache.clear() {
+            img.remove_asset(cx);
+        }
+        for img in self.original_images.clear() {
+            img.remove_asset(cx);
+        }
+    }
+
     pub fn ensure_prompt_other_input(
         &mut self,
         request_id: &str,
@@ -2058,6 +2074,48 @@ fn render_timeline_items(
     let editor_metrics = crate::ui::editor_host::read_editor_metrics(&shell.editor_host, cx);
     let activity_max = editor_metrics.chat_activity_max_chars;
     let segments = segment_timeline(&chat.items);
+    // 仮想スクロール無しのタイムラインで MAX_SHELF_THUMB_CACHE (64) 超の画像が並んでも
+    // 追い出し→再読込スラッシングが起きないよう、新しい順に最大 64 パスだけをサムネイルロード対象にする。
+    let newest_first_shelves: Vec<std::rc::Rc<Vec<super::media::LocalFileRef>>> = chat
+        .items
+        .iter()
+        .rev()
+        .filter_map(|item| match item {
+            ChatItem::User {
+                id,
+                text,
+                thumbnails,
+                ..
+            } if !text.trim().is_empty() || thumbnails.is_empty() => {
+                let prefix = format!("user:{lane}:{session_key}:{id}");
+                Some(super::media_view::shelf_refs_for(
+                    &mut shell.chat_ui.media_shelf_cache,
+                    &prefix,
+                    text,
+                ))
+            }
+            ChatItem::Assistant { id, text, .. } => {
+                let prefix = format!("asst:{lane}:{session_key}:{id}");
+                Some(super::media_view::shelf_refs_for(
+                    &mut shell.chat_ui.media_shelf_cache,
+                    &prefix,
+                    text,
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    let hydrated_images = super::media_view::select_hydrated_image_paths(
+        newest_first_shelves.iter().map(|r| r.as_slice()),
+        super::media_view::MAX_SHELF_THUMB_CACHE,
+    );
+    let item_ctx = TimelineItemCtx {
+        lane,
+        session_key,
+        chat,
+        hydrated_images: &hydrated_images,
+        editor_metrics,
+    };
     let mut elements = Vec::with_capacity(segments.len() + 3);
 
     for (seg_idx, segment) in segments.into_iter().enumerate() {
@@ -2166,11 +2224,8 @@ fn render_timeline_items(
                     for idx in indices {
                         nested = nested.child(render_single_item(
                             shell,
-                            lane,
-                            session_key,
-                            chat,
+                            &item_ctx,
                             &chat.items[idx],
-                            editor_metrics,
                             cx,
                         ));
                     }
@@ -2180,15 +2235,7 @@ fn render_timeline_items(
             }
             ActivitySegment::Single(idx) => {
                 let _ = seg_idx;
-                elements.push(render_single_item(
-                    shell,
-                    lane,
-                    session_key,
-                    chat,
-                    &chat.items[idx],
-                    editor_metrics,
-                    cx,
-                ));
+                elements.push(render_single_item(shell, &item_ctx, &chat.items[idx], cx));
             }
         }
     }
@@ -2372,15 +2419,27 @@ fn render_zoomable_thumbnail_strip(
     strip
 }
 
+struct TimelineItemCtx<'a> {
+    lane: &'a str,
+    session_key: u32,
+    chat: &'a ChatState,
+    hydrated_images: &'a HashSet<PathBuf>,
+    editor_metrics: crate::ui::editor_host::EditorMetrics,
+}
+
 fn render_single_item(
     shell: &mut VpShell,
-    lane: &str,
-    session_key: u32,
-    chat: &ChatState,
+    item_ctx: &TimelineItemCtx<'_>,
     item: &ChatItem,
-    editor_metrics: crate::ui::editor_host::EditorMetrics,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
+    let TimelineItemCtx {
+        lane,
+        session_key,
+        chat,
+        hydrated_images,
+        editor_metrics,
+    } = *item_ctx;
     let theme = shell.creo_theme(cx);
     let status_max = editor_metrics.chat_status_max_chars;
     let activity_max = editor_metrics.chat_activity_max_chars;
@@ -2447,6 +2506,7 @@ fn render_single_item(
                 band = band.children(super::media_view::render_media_shelf(
                     shell,
                     &shelf_refs,
+                    hydrated_images,
                     &prefix,
                     &theme,
                     cx,
@@ -2507,7 +2567,14 @@ fn render_single_item(
                 .with_on_link(on_link);
             let md = MarkdownBuffer::parse(text).render(&mut buf_ctx, cx);
             let mut card = flat_trunk(&theme).child(header).child(md).children(
-                super::media_view::render_media_shelf(shell, &shelf_refs, &prefix, &theme, cx),
+                super::media_view::render_media_shelf(
+                    shell,
+                    &shelf_refs,
+                    hydrated_images,
+                    &prefix,
+                    &theme,
+                    cx,
+                ),
             );
 
             if !codex_questions.is_empty() {

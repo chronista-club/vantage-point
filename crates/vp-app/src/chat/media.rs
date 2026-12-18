@@ -440,6 +440,9 @@ pub fn decode_image_data_uri(uri: &str) -> Result<Arc<gpui::Image>, String> {
     }
     let (fmt, _, _) = inspect_safe_raster_header(&bytes, MAX_BOARD_IMAGE_THUMB_DATA_URI_BYTES)
         .ok_or_else(|| "画像ヘッダの検証に失敗しました".to_string())?;
+    if decode_safe_raster(&bytes, MAX_BOARD_IMAGE_THUMB_DATA_URI_BYTES).is_none() {
+        return Err("サムネイル画像データが破損しているか上限を超えています".to_string());
+    }
     let gpui_fmt = gpui_format_from_image_format(fmt)
         .ok_or_else(|| "未対応の画像フォーマットです".to_string())?;
     Ok(Arc::new(gpui::Image::from_bytes(gpui_fmt, bytes)))

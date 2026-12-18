@@ -148,6 +148,40 @@ impl MediaThumbCache {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    pub fn clear(&mut self) -> Vec<Arc<gpui::Image>> {
+        self.order.clear();
+        self.in_flight.clear();
+        self.entries
+            .drain()
+            .filter_map(|(_, entry)| entry.image)
+            .collect()
+    }
+}
+
+/// 1 タイムライン内でサムネイルを読み込む画像パスの作業集合を、新しい順に最大 `limit` 件へ絞る（calculation）。
+///
+/// Chat のタイムラインは仮想スクロールせず全件を描画するため、1 セッションに `MAX_SHELF_THUMB_CACHE` を
+/// 超える画像が並ぶと追い出し → 再描画 → 再読込の無限スラッシングが起きる。新しい順に上限以内だけを
+/// ロード対象にすることでスラッシングを構造的に防ぐ（古いカードもクリックで原寸ライトボックスが開く）。
+#[must_use]
+pub fn select_hydrated_image_paths<'a>(
+    newest_first_shelves: impl IntoIterator<Item = &'a [LocalFileRef]>,
+    limit: usize,
+) -> HashSet<PathBuf> {
+    let mut selected = HashSet::with_capacity(limit);
+    for refs in newest_first_shelves {
+        for r in refs.iter().rev() {
+            if r.kind != LocalFileKind::Image {
+                continue;
+            }
+            if selected.len() >= limit {
+                return selected;
+            }
+            selected.insert(r.path.clone());
+        }
+    }
+    selected
 }
 
 /// ライトボックスの表示状態（開いている間だけ原寸を持ち、閉じたら `None` で解放する）。
@@ -164,7 +198,7 @@ pub enum MediaLightboxImage {
 }
 
 impl MediaLightboxState {
-    fn take_image(&mut self) -> Option<Arc<gpui::Image>> {
+    pub(crate) fn take_image(&mut self) -> Option<Arc<gpui::Image>> {
         match std::mem::replace(&mut self.image, MediaLightboxImage::Loading) {
             MediaLightboxImage::Ready(img) => Some(img),
             _ => None,
@@ -285,6 +319,12 @@ impl OriginalImageStore {
 
     pub fn drain_evicted(&mut self) -> Vec<Arc<gpui::Image>> {
         std::mem::take(&mut self.evicted)
+    }
+
+    pub fn clear(&mut self) -> Vec<Arc<gpui::Image>> {
+        let mut released = std::mem::take(&mut self.evicted);
+        released.extend(self.entries.drain(..).map(|(_, orig)| orig));
+        released
     }
 
     #[must_use]
@@ -525,9 +565,13 @@ fn render_file_chip(
 }
 
 /// メッセージ直下のメディア棚。棚が空なら `None`（余白を足さない）。
+///
+/// `hydrated_images` に含まれる画像パスだけ縮小サムネイルをロードし、キャッシュ上限を超える古いカードは
+/// プレースホルダのまま保つ（クリックすればライトボックスで原寸を開ける）。
 pub(crate) fn render_media_shelf(
     shell: &mut VpShell,
     refs: &[LocalFileRef],
+    hydrated_images: &HashSet<PathBuf>,
     id_prefix: &str,
     theme: &CreoTheme,
     cx: &mut Context<VpShell>,
@@ -550,7 +594,11 @@ pub(crate) fn render_media_shelf(
     for (idx, file) in refs.iter().enumerate() {
         let id_base = format!("media:{id_prefix}:{idx}");
         if file.kind == LocalFileKind::Image {
-            let thumb = shell.resolve_shelf_thumbnail(&file.path, cx);
+            let thumb = if hydrated_images.contains(&file.path) {
+                shell.resolve_shelf_thumbnail(&file.path, cx)
+            } else {
+                None
+            };
             images = images.child(render_image_card(&id_base, &file.path, thumb, theme, cx));
             has_images = true;
         } else {
@@ -1180,6 +1228,35 @@ mod zoom_tests {
         assert!(!changed1);
         let (_, changed2) = cache.finish_loaded(missing, None, None, now);
         assert!(!changed2);
+    }
+
+    #[test]
+    fn select_hydrated_image_paths_caps_to_newest_entries_and_prevents_thrashing() {
+        let shelves: Vec<Vec<LocalFileRef>> = (0..75)
+            .map(|i| {
+                vec![
+                    LocalFileRef {
+                        path: PathBuf::from(format!("/tmp/img-{i}.png")),
+                        kind: LocalFileKind::Image,
+                    },
+                    LocalFileRef {
+                        path: PathBuf::from(format!("/tmp/doc-{i}.html")),
+                        kind: LocalFileKind::Html,
+                    },
+                ]
+            })
+            .collect();
+        let selected = select_hydrated_image_paths(
+            shelves.iter().rev().map(Vec::as_slice),
+            MAX_SHELF_THUMB_CACHE,
+        );
+        assert_eq!(selected.len(), MAX_SHELF_THUMB_CACHE);
+        assert!(selected.contains(Path::new("/tmp/img-74.png")));
+        assert!(selected.contains(Path::new("/tmp/img-11.png")));
+        assert!(
+            !selected.contains(Path::new("/tmp/img-0.png")),
+            "上限を超える古い画像パスはロード対象外にしてスラッシングを防ぐ"
+        );
     }
 
     #[cfg(unix)]

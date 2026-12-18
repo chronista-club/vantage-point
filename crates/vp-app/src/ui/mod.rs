@@ -810,6 +810,7 @@ impl VpShell {
             let metrics = capture_window_metrics(window);
             let _ = close_weak.update(cx, |shell, cx| {
                 shell.shutdown_inspector_hardware(cx);
+                shell.chat_ui.clear_media_assets(cx);
                 shell.board_ui.clear_image_viewer(cx);
                 shell.board_ui.teardown();
                 shell.midi_target.close(shell.runtime.window_id);
@@ -1031,6 +1032,7 @@ impl VpShell {
         }
         if should_quit {
             self.shutdown_inspector_hardware(cx);
+            self.chat_ui.clear_media_assets(cx);
             self.board_ui.clear_image_viewer(cx);
             self.board_ui.teardown();
             self.ui.persist.save();
@@ -1725,6 +1727,7 @@ impl VpShell {
 
     fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
         self.shutdown_inspector_hardware(cx);
+        self.chat_ui.clear_media_assets(cx);
         self.board_ui.clear_image_viewer(cx);
         self.board_ui.teardown();
         let metrics = capture_window_metrics(window);
