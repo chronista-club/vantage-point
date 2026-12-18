@@ -553,7 +553,7 @@ pub(crate) fn render_workspace(
                 .flex_shrink(0.02)
                 .truncate()
                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_M))
-                .font_weight(gpui::FontWeight::BOLD)
+                .font_weight(super::SESSION_TITLE_FONT_WEIGHT)
                 .text_color(to_rgba(theme.text_primary))
                 .child(SharedString::from(lane_label))
                 .on_click(
@@ -1120,11 +1120,7 @@ fn render_session_tab(
         .child(
             div()
                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                .font_weight(if tab.focused {
-                    gpui::FontWeight::SEMIBOLD
-                } else {
-                    gpui::FontWeight::NORMAL
-                })
+                .font_weight(super::SESSION_TITLE_FONT_WEIGHT)
                 .text_color(to_rgba(text_color))
                 .child(session_tab_identity_text(s)),
         )

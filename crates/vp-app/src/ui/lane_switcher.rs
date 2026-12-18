@@ -732,11 +732,7 @@ pub(crate) fn render_lane_switcher_overlay(
                         .flex_shrink(0.01)
                         .truncate()
                         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                        .font_weight(if is_selected || cand.is_active {
-                            gpui::FontWeight::SEMIBOLD
-                        } else {
-                            gpui::FontWeight::MEDIUM
-                        })
+                        .font_weight(super::SESSION_TITLE_FONT_WEIGHT)
                         .text_color(to_rgba(theme.text_primary))
                         .child(SharedString::from(figure)),
                 );
