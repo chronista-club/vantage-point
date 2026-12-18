@@ -1,5 +1,7 @@
 //! R-Rail で選んだツールを R-Peek にレール順で積む。見出しは状態を残して折りたためる。
+mod focus;
 mod stack;
+pub(crate) use focus::CycleDir as RrailCycleDir;
 use stack::{Mode, Stack};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -294,6 +296,8 @@ pub struct RrailUiState {
     /// Transition ループの世代。新しい Transition / スナップで進め、古いループを止める。
     pub width_transition_gen: u64,
     pub drawer_resize_drag: Option<RrailResizeDrag>,
+    /// フォーカス中のツールだけを全面に出す（スタックの構成はそのまま。保存しない）。
+    pub solo: bool,
     pub log_source: String,
     pub log_watching: bool,
     pub prs_scroll: ScrollHandle,
@@ -357,6 +361,7 @@ impl RrailUiState {
             width_transition: None,
             width_transition_gen: 0,
             drawer_resize_drag: None,
+            solo: false,
             log_source: "app".to_string(),
             log_watching: false,
             prs_scroll: ScrollHandle::new(),
@@ -1071,6 +1076,162 @@ fn summary(shell: &VpShell, tab: RrailTab, lane: Option<&str>, b: &StackStatus) 
     }
 }
 
+/// 共通ヘッダの巡回ショートカット表示（`bind_shell_keys` の割り当てと揃える）。
+#[must_use]
+pub(crate) const fn rrail_cycle_shortcut_hint(
+    dir: focus::CycleDir,
+    is_macos: bool,
+) -> &'static str {
+    match (dir, is_macos) {
+        (focus::CycleDir::Prev, true) => "⌥⌘[",
+        (focus::CycleDir::Next, true) => "⌥⌘]",
+        (focus::CycleDir::Prev, false) => "Ctrl+Alt+PageUp",
+        (focus::CycleDir::Next, false) => "Ctrl+Alt+PageDown",
+    }
+}
+
+/// 共通ヘッダの小さな地側ボタン（単色アイコン 1 つ）。
+fn ground_icon_button(
+    id: impl Into<gpui::ElementId>,
+    icon: CreoIconName,
+    label: SharedString,
+    active: bool,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let color = if active {
+        theme.text_primary
+    } else {
+        theme.text_tertiary
+    };
+    let mut button = div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .flex_shrink_0()
+        .cursor_pointer()
+        .w(logical_px(20.))
+        .h(logical_px(20.))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(move |s| s.bg(hover_bg))
+        .child(
+            CreoIcon::new(icon)
+                .size(CreoIconSize::Xs)
+                .color(to_hsla(color)),
+        );
+    if active {
+        button = button.bg(to_rgba(theme.surface_bg_emphasis).alpha(0.6));
+    }
+    button
+}
+
+/// R-Peek 最上部の常設ヘッダ（地側）。左に出しっぱなしのツール、右に巡回・Solo・幅ピン。
+fn render_peek_header(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
+    let theme = shell.creo_theme(cx);
+    let focus_tab = focus::fill_target(&shell.rrail_ui.stack, shell.rrail_ui.active_tab)
+        .unwrap_or(shell.rrail_ui.active_tab);
+    let mut tools = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(logical_px(2.))
+        .overflow_hidden();
+    for tab in shell.rrail_ui.stack.items() {
+        let focused = tab == focus_tab;
+        let folded = !shell.rrail_ui.expanded(tab);
+        let label = SharedString::from(format!(
+            "{}{}",
+            tab.label(),
+            if focused {
+                "（フォーカス中）"
+            } else if folded {
+                "へフォーカス（展開）"
+            } else {
+                "へフォーカス"
+            }
+        ));
+        tools = tools.child(
+            ground_icon_button(
+                ("rpeek-header-tool", tab.index()),
+                tab.icon(),
+                label,
+                focused,
+                &theme,
+            )
+            .on_click(cx.listener(move |shell, _, _, cx| shell.reveal_tool(tab, cx))),
+        );
+    }
+    let is_macos = cfg!(target_os = "macos");
+    let solo = shell.rrail_ui.solo;
+    let (solo_icon, solo_label) = if solo {
+        (CreoIconName::List, "出しっぱなしの一覧へ戻す")
+    } else {
+        (
+            CreoIconName::Crosshair,
+            "Solo: フォーカス中のツールだけを全面に出す",
+        )
+    };
+    div()
+        .id("rpeek-header")
+        .w_full()
+        .h(logical_px(28.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(logical_px(2.))
+        .px(logical_px(6.))
+        .bg(to_rgba(theme.surface_bg_subtle))
+        .border_b_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .child(tools)
+        .child(
+            ground_icon_button(
+                "rpeek-focus-prev",
+                CreoIconName::ChevronUp,
+                SharedString::from(format!(
+                    "前のツールへ ({})",
+                    rrail_cycle_shortcut_hint(focus::CycleDir::Prev, is_macos)
+                )),
+                false,
+                &theme,
+            )
+            .on_click(cx.listener(|shell, _, _, cx| {
+                shell.cycle_rrail_focus(focus::CycleDir::Prev, cx);
+            })),
+        )
+        .child(
+            ground_icon_button(
+                "rpeek-focus-next",
+                CreoIconName::ChevronDown,
+                SharedString::from(format!(
+                    "次のツールへ ({})",
+                    rrail_cycle_shortcut_hint(focus::CycleDir::Next, is_macos)
+                )),
+                false,
+                &theme,
+            )
+            .on_click(cx.listener(|shell, _, _, cx| {
+                shell.cycle_rrail_focus(focus::CycleDir::Next, cx);
+            })),
+        )
+        .child(
+            ground_icon_button(
+                "rpeek-solo",
+                solo_icon,
+                SharedString::from(solo_label),
+                solo,
+                &theme,
+            )
+            .on_click(cx.listener(|shell, _, _, cx| shell.toggle_rrail_solo(cx))),
+        )
+        .child(render_tab_width_pin(shell, cx))
+        .into_any_element()
+}
+
 fn render_drawer(
     shell: &mut VpShell,
     active_lane: Option<&str>,
@@ -1078,25 +1239,37 @@ fn render_drawer(
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let theme = shell.creo_theme(cx);
+    let header = render_peek_header(shell, cx);
     let mut stack = div()
         .id("rpeek-stack")
         .track_scroll(&shell.rrail_ui.stack_scroll)
-        .size_full()
+        .w_full()
+        .flex_1()
+        .min_h_0()
         .flex()
         .flex_col()
         .overflow_y_scroll();
-    for tab in RrailTab::ALL {
-        if !shell.rrail_ui.contains(tab) {
-            continue;
-        }
-        let full = shell.rrail_ui.expanded(tab);
+    let slots = focus::plan_panes(
+        &shell.rrail_ui.stack,
+        shell.rrail_ui.active_tab,
+        shell.rrail_ui.solo,
+    );
+    for slot in slots {
+        let tab = slot.tab;
+        let focused = slot.focused;
+        let full = slot.body.is_some();
         let status = summary(shell, tab, active_lane, badges);
         let arrow = if full {
             CreoIconName::ChevronDown
         } else {
             CreoIconName::ChevronRight
         };
-        let mut header = div()
+        let title_color = if focused {
+            theme.text_primary
+        } else {
+            theme.text_secondary
+        };
+        let mut header_row = div()
             .w_full()
             .h(logical_px(34.))
             .flex_shrink_0()
@@ -1105,16 +1278,38 @@ fn render_drawer(
             .border_t_1()
             .border_color(to_rgba(theme.surface_border_subtle))
             .px(logical_px(6.))
-            .gap(logical_px(4.))
+            .gap(logical_px(2.));
+        if focused {
+            header_row = header_row.bg(to_rgba(theme.surface_bg_emphasis).alpha(0.35));
+        }
+        header_row = header_row
+            .child(
+                ground_icon_button(
+                    ("rpeek-fold", tab.index()),
+                    arrow,
+                    SharedString::from(format!(
+                        "{} を{}",
+                        tab.label(),
+                        if full { "折りたたむ" } else { "展開" }
+                    )),
+                    false,
+                    &theme,
+                )
+                .on_click(cx.listener(move |shell, _, _, cx| shell.fold_tool(tab, cx))),
+            )
             .child(
                 div()
                     .id(tab.drawer_tab_id())
                     .role(Role::Button)
                     .aria_label(SharedString::from(format!(
-                        "{} {} {}",
+                        "{} {}{}",
                         tab.label(),
                         status,
-                        if full { "折りたたむ" } else { "展開" }
+                        if focused {
+                            "（フォーカス中）"
+                        } else {
+                            " · フォーカス"
+                        }
                     )))
                     .flex_1()
                     .min_w_0()
@@ -1122,25 +1317,22 @@ fn render_drawer(
                     .flex()
                     .items_center()
                     .gap(logical_px(6.))
+                    .px(logical_px(2.))
+                    .rounded(logical_px(tokens::RADIUS_XS))
                     .cursor_pointer()
                     .opacity(shell.rrail_ui.levels[tab.index()])
                     .hover(move |s| s.bg(to_rgba(theme.surface_bg_emphasis)))
-                    .on_click(cx.listener(move |shell, _, _, cx| shell.fold_tool(tab, cx)))
-                    .child(
-                        CreoIcon::new(arrow)
-                            .size(CreoIconSize::Xs)
-                            .color(to_hsla(theme.text_secondary)),
-                    )
+                    .on_click(cx.listener(move |shell, _, _, cx| shell.reveal_tool(tab, cx)))
                     .child(
                         CreoIcon::new(tab.icon())
                             .size(CreoIconSize::Xs)
-                            .color(to_hsla(theme.text_secondary)),
+                            .color(to_hsla(title_color)),
                     )
                     .child(
                         div()
                             .text_size(logical_px(13.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(to_rgba(theme.text_primary))
+                            .text_color(to_rgba(title_color))
                             .child(tab.label()),
                     )
                     .child(
@@ -1151,26 +1343,21 @@ fn render_drawer(
                             .justify_end()
                             .child(status_label(status, badges.running(tab), shell, cx)),
                     ),
+            )
+            .child(
+                ground_icon_button(
+                    ("rpeek-remove", tab.index()),
+                    CreoIconName::Close,
+                    SharedString::from(format!("{} を外す", tab.label())),
+                    false,
+                    &theme,
+                )
+                .on_click(cx.listener(move |shell, _, _, cx| shell.remove_rrail_tool(tab, cx))),
             );
-        if shell.rrail_ui.active_tab == tab {
-            header = header.child(render_tab_width_pin(shell, cx));
-        }
-        stack = stack.child(
-            header.child(
-                div()
-                    .id(("rpeek-remove", tab.index()))
-                    .role(Role::Button)
-                    .aria_label(SharedString::from(format!("{} を外す", tab.label())))
-                    .cursor_pointer()
-                    .text_color(to_rgba(theme.text_tertiary))
-                    .px(logical_px(4.))
-                    .child("×")
-                    .on_click(cx.listener(move |shell, _, _, cx| shell.select_rrail_tab(tab, cx))),
-            ),
-        );
-        if !full {
+        stack = stack.child(header_row);
+        let Some(sizing) = slot.body else {
             continue;
-        }
+        };
         let body = match tab {
             RrailTab::Prs => render_prs_tab(shell, active_lane, cx),
             RrailTab::Code => render_code_tab(shell, active_lane, cx),
@@ -1180,19 +1367,39 @@ fn render_drawer(
             RrailTab::Logs => render_logs_tab(shell, cx),
             RrailTab::Inspector => shell.inspector_view.clone().into_any_element(),
         };
-        stack = stack.child(
-            div()
-                .id(("rpeek-body", tab.index()))
-                .flex_1()
-                .w_full()
-                .min_h(logical_px(200.))
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .child(body),
-        );
+        let wrapper = div()
+            .id(("rpeek-body", tab.index()))
+            .w_full()
+            .flex()
+            .flex_col();
+        let wrapper = match sizing {
+            // 残りの縦領域を全部使う。中身の flex_1 / size_full はこの確定した高さに従う。
+            focus::RrailPaneSizing::Fill { min_h } => {
+                wrapper.flex_1().min_h(logical_px(min_h)).overflow_hidden()
+            }
+            // 中身の自然高さ（親の高さが不定なので、中身の flex_1 は内容の高さに倒れる）。
+            // 上限を超える分はこの枠でスクロールし、フォーカス中を画面外に押し出さない。
+            focus::RrailPaneSizing::NaturalCapped { max_h } => wrapper
+                .flex_none()
+                .max_h(logical_px(max_h))
+                .overflow_y_scroll()
+                // 本文を押し終えたらその Pane へフォーカスを移す。mouse up の bubble で受けるので、
+                // 中の on_click が先に走ってから配置が変わる（mouse down で変えると押した行が動き、
+                // クリックが落ちる）。
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |shell, _, _, cx| shell.focus_rrail_pane(tab, cx)),
+                ),
+        };
+        stack = stack.child(wrapper.child(body));
     }
-    stack.into_any_element()
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(header)
+        .child(stack)
+        .into_any_element()
 }
 
 fn render_prs_tab(
@@ -2447,25 +2654,32 @@ impl VpShell {
         self.finish_stack_change(was_open, None, cx);
     }
 
+    /// R-Rail のアイコン。出しっぱなしが前提で、外すのはフォーカス中・展開中をもう一度押した時だけ。
     pub(crate) fn select_rrail_tab(&mut self, tab: RrailTab, cx: &mut Context<Self>) {
-        let was_open = self.rrail_ui.open;
-        if was_open {
-            self.rrail_ui.stack.toggle(tab);
-        } else {
-            self.rrail_ui.stack.show(tab);
+        match focus::rail_click(
+            self.rrail_ui.open,
+            &self.rrail_ui.stack,
+            self.rrail_ui.active_tab,
+            tab,
+        ) {
+            focus::RailClick::Focus => self.reveal_tool(tab, cx),
+            focus::RailClick::Remove => self.remove_rrail_tool(tab, cx),
         }
-        let first = self.rrail_ui.stack.items().next();
-        self.rrail_ui.open = first.is_some();
-        if self.rrail_ui.contains(tab) {
-            self.rrail_ui.active_tab = tab;
-        } else if let Some(next) = first
-            && self.rrail_ui.active_tab == tab
-        {
-            self.rrail_ui.active_tab = next;
-        }
-        self.finish_stack_change(was_open, Some(tab), cx);
     }
 
+    /// スタックから外す（見出しの × とフォーカス中アイコンの再押下）。空になれば R-Peek を閉じる。
+    pub(crate) fn remove_rrail_tool(&mut self, tab: RrailTab, cx: &mut Context<Self>) {
+        let was_open = self.rrail_ui.open;
+        self.rrail_ui.stack.hide(tab);
+        match focus::focus_after_remove(&self.rrail_ui.stack, self.rrail_ui.active_tab, tab) {
+            Some(next) => self.rrail_ui.active_tab = next,
+            None => self.rrail_ui.open = false,
+        }
+        let focus = self.rrail_ui.active_tab;
+        self.finish_stack_change(was_open, Some(focus), cx);
+    }
+
+    /// スタックに入れて展開し、フォーカスを移す（Solo 中なら全面表示も新フォーカスへ）。
     pub(crate) fn reveal_tool(&mut self, tab: RrailTab, cx: &mut Context<Self>) {
         let was_open = self.rrail_ui.open;
         self.rrail_ui.stack.show(tab);
@@ -2474,14 +2688,49 @@ impl VpShell {
         self.finish_stack_change(was_open, Some(tab), cx);
     }
 
+    /// 展開中の Pane の本文に触れた時。フォーカス（と専用幅）だけを移し、スクロール位置や
+    /// 「表示された」時の再読込には触れない（押している内容を跳ねさせない）。
+    fn focus_rrail_pane(&mut self, tab: RrailTab, cx: &mut Context<Self>) {
+        if self.rrail_ui.active_tab == tab || !self.rrail_ui.expanded(tab) {
+            return;
+        }
+        self.rrail_ui.active_tab = tab;
+        self.apply_rrail_tab_width(true, cx);
+        cx.notify();
+    }
+
+    /// 出しっぱなしのツールをレール順でループ巡回する（畳んでいれば展開）。
+    pub(crate) fn cycle_rrail_focus(&mut self, dir: RrailCycleDir, cx: &mut Context<Self>) {
+        if !self.rrail_ui.open {
+            return;
+        }
+        if let Some(next) = focus::cycle_focus(&self.rrail_ui.stack, self.rrail_ui.active_tab, dir)
+        {
+            self.reveal_tool(next, cx);
+        }
+    }
+
+    /// フォーカス中のツールだけを全面に出す ⇄ 出しっぱなしの一覧へ戻す。構成は保持する。
+    pub(crate) fn toggle_rrail_solo(&mut self, cx: &mut Context<Self>) {
+        if !self.rrail_ui.open {
+            return;
+        }
+        self.rrail_ui.solo = !self.rrail_ui.solo;
+        let focus = self.rrail_ui.active_tab;
+        if self.rrail_ui.solo {
+            self.rrail_ui.stack.show(focus);
+        }
+        self.finish_stack_change(true, Some(focus), cx);
+    }
+
+    /// 見出し左端のシェブロン。フォーカス中を畳んだら、残りの展開中へフォーカスを譲る。
     fn fold_tool(&mut self, tab: RrailTab, cx: &mut Context<Self>) {
         if !self.rrail_ui.contains(tab) {
             return;
         }
         self.rrail_ui.stack.fold(tab);
-        if self.rrail_ui.expanded(tab) {
-            self.rrail_ui.active_tab = tab;
-        }
+        self.rrail_ui.active_tab =
+            focus::focus_after_fold(&self.rrail_ui.stack, self.rrail_ui.active_tab, tab);
         self.finish_stack_change(true, Some(tab), cx);
     }
 
@@ -2491,11 +2740,24 @@ impl VpShell {
         changed: Option<RrailTab>,
         cx: &mut Context<Self>,
     ) {
+        // 展開中が 1 つも無くなれば Solo を外す（開閉どちらの経路でも。ボタンだけ ON で残さない）
+        self.rrail_ui.solo = focus::keep_solo(
+            &self.rrail_ui.stack,
+            self.rrail_ui.active_tab,
+            self.rrail_ui.solo,
+        );
         if !self.rrail_ui.open {
             self.rrail_ui.drawer_resize_drag = None;
             self.cancel_rrail_width_transition();
         } else {
+            // フォーカスの正本は 1 つ。描画（Fill・見出しの強調）が使う `fill_target` に
+            // `active_tab` を揃え、巡回・R-Rail の押下・幅ピンが見えているツールを基準にする。
+            if let Some(shown) = focus::fill_target(&self.rrail_ui.stack, self.rrail_ui.active_tab)
+            {
+                self.rrail_ui.active_tab = shown;
+            }
             if let Some(tab) = changed
+                && !self.rrail_ui.solo
                 && self.rrail_ui.expanded(tab)
             {
                 self.rrail_ui

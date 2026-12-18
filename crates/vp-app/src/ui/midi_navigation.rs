@@ -712,7 +712,7 @@ impl VpShell {
             host.set_mode(EditorMode::Off, cx);
         });
         if self.rrail_ui.contains(super::rrail::RrailTab::Inspector) {
-            self.select_rrail_tab(super::rrail::RrailTab::Inspector, cx);
+            self.remove_rrail_tool(super::rrail::RrailTab::Inspector, cx);
         }
         self.sync_midi_feedback(cx);
         cx.notify();

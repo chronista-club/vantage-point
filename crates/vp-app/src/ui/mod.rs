@@ -66,6 +66,8 @@ actions!(
         Quit,
         ToggleSidebar,
         ToggleRrail,
+        FocusPrevRrailTool,
+        FocusNextRrailTool,
         ToggleBoard,
         QuickNewPane,
         PromoteFocusedSessionToLead,
@@ -267,6 +269,32 @@ fn section_keybindings(is_macos: bool) -> Vec<KeyBinding> {
     bindings
 }
 
+/// R-Peek の出しっぱなしツール間のフォーカス巡回。表示は `rrail::rrail_cycle_shortcut_hint`。
+/// macOS は `⌥⌘[` / `⌥⌘]`（`⌘[` / `⌘]` の Sidebar / R-Peek 開閉の隣）。Windows / Linux は
+/// `Ctrl+Alt+PageUp` / `Ctrl+Alt+PageDown` で、Terminal には渡す（`Ctrl+Alt` は AltGr を兼ねる配列があり、
+/// `[` / `]` だと AltGr での文字入力を奪うため、文字を生まないキーにする）。
+fn rrail_focus_keybindings(is_macos: bool) -> Vec<KeyBinding> {
+    if is_macos {
+        vec![
+            KeyBinding::new("alt-cmd-[", FocusPrevRrailTool, None),
+            KeyBinding::new("alt-cmd-]", FocusNextRrailTool, None),
+        ]
+    } else {
+        vec![
+            KeyBinding::new(
+                "ctrl-alt-pageup",
+                FocusPrevRrailTool,
+                Some(NOT_TERMINAL_PANE_CONTEXT),
+            ),
+            KeyBinding::new(
+                "ctrl-alt-pagedown",
+                FocusNextRrailTool,
+                Some(NOT_TERMINAL_PANE_CONTEXT),
+            ),
+        ]
+    }
+}
+
 fn promote_lead_keybindings(is_macos: bool) -> Vec<KeyBinding> {
     vec![KeyBinding::new(
         workspace::promote_lead_shortcut_keystroke(is_macos),
@@ -436,6 +464,7 @@ pub fn bind_shell_keys(cx: &mut App) {
 
     cx.bind_keys(section_keybindings(cfg!(target_os = "macos")));
     cx.bind_keys(promote_lead_keybindings(cfg!(target_os = "macos")));
+    cx.bind_keys(rrail_focus_keybindings(cfg!(target_os = "macos")));
     cx.bind_keys(switcher_context_keybindings());
     buffer::bind_rich_text_keys(cx);
 
@@ -454,6 +483,8 @@ pub fn bind_shell_keys(cx: &mut App) {
             items: vec![
                 MenuItem::action("Toggle Sidebar", ToggleSidebar),
                 MenuItem::action("Toggle Right Panel", ToggleRrail),
+                MenuItem::action("Focus Previous Right Panel Tool", FocusPrevRrailTool),
+                MenuItem::action("Focus Next Right Panel Tool", FocusNextRrailTool),
                 MenuItem::action("Toggle Board", ToggleBoard),
                 MenuItem::action("New Quick Session", QuickNewPane),
                 MenuItem::separator(),
@@ -1667,6 +1698,24 @@ impl VpShell {
         self.toggle_rrail(cx);
     }
 
+    fn on_focus_prev_rrail_tool(
+        &mut self,
+        _: &FocusPrevRrailTool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cycle_rrail_focus(rrail::RrailCycleDir::Prev, cx);
+    }
+
+    fn on_focus_next_rrail_tool(
+        &mut self,
+        _: &FocusNextRrailTool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cycle_rrail_focus(rrail::RrailCycleDir::Next, cx);
+    }
+
     fn on_toggle_board(&mut self, _: &ToggleBoard, _window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_board(cx);
     }
@@ -1856,6 +1905,8 @@ impl Render for VpShell {
             .on_action(cx.listener(Self::on_quit))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_rrail))
+            .on_action(cx.listener(Self::on_focus_prev_rrail_tool))
+            .on_action(cx.listener(Self::on_focus_next_rrail_tool))
             .on_action(cx.listener(Self::on_toggle_board))
             .on_action(cx.listener(Self::on_quick_new_pane))
             .on_action(
@@ -2752,6 +2803,82 @@ mod tests {
                 .any(|b| b.action().name() == gpui::Action::name(&OpenSectionSettings)),
             "runtime-emitted ctrl-< (Ctrl+Shift+,) should dispatch OpenSectionSettings inside TerminalPane"
         );
+    }
+
+    #[test]
+    fn rrail_focus_keybindings_resolve_uniquely_and_keep_toggle_rrail() {
+        let shell_ctx = gpui::KeyContext::parse(SHELL_KEY_CONTEXT).expect("VpShell ctx");
+        let term_ctx =
+            gpui::KeyContext::parse(crate::terminal::TERMINAL_PANE_KEY_CONTEXT).expect("term ctx");
+        for is_macos in [true, false] {
+            let mut keymap = gpui::Keymap::default();
+            if is_macos {
+                keymap.add_bindings([
+                    KeyBinding::new("cmd-[", ToggleSidebar, None),
+                    KeyBinding::new("cmd-]", ToggleRrail, None),
+                    KeyBinding::new("cmd-shift-b", ToggleBoard, None),
+                ]);
+            } else {
+                keymap.add_bindings([
+                    KeyBinding::new("ctrl-[", ToggleSidebar, Some(NOT_TERMINAL_PANE_CONTEXT)),
+                    KeyBinding::new("ctrl-]", ToggleRrail, Some(NOT_TERMINAL_PANE_CONTEXT)),
+                ]);
+            }
+            keymap.add_bindings(section_keybindings(is_macos));
+            keymap.add_bindings(promote_lead_keybindings(is_macos));
+            keymap.add_bindings(switcher_context_keybindings());
+            keymap.add_bindings(rrail_focus_keybindings(is_macos));
+
+            let resolve = |key: &'static str, ctx: &[gpui::KeyContext]| -> Vec<String> {
+                let ks = gpui::Keystroke::parse(key).expect("valid keystroke");
+                let (matched, _) = keymap.bindings_for_input(std::slice::from_ref(&ks), ctx);
+                matched
+                    .iter()
+                    .map(|b| b.action().name().to_string())
+                    .collect()
+            };
+            let (prev, next, toggle) = if is_macos {
+                ("alt-cmd-[", "alt-cmd-]", "cmd-]")
+            } else {
+                ("ctrl-alt-pageup", "ctrl-alt-pagedown", "ctrl-]")
+            };
+            let ctx = [shell_ctx.clone()];
+            assert_eq!(
+                resolve(prev, &ctx),
+                vec![gpui::Action::name(&FocusPrevRrailTool).to_string()]
+            );
+            assert_eq!(
+                resolve(next, &ctx),
+                vec![gpui::Action::name(&FocusNextRrailTool).to_string()]
+            );
+            // 既存の R-Peek 開閉は奪わない
+            assert_eq!(
+                resolve(toggle, &ctx),
+                vec![gpui::Action::name(&ToggleRrail).to_string()]
+            );
+            // 表示ヒントと実際の割り当てを揃える
+            let hint = |dir| rrail::rrail_cycle_shortcut_hint(dir, is_macos);
+            if is_macos {
+                assert_eq!(hint(rrail::RrailCycleDir::Prev), "⌥⌘[");
+                assert_eq!(hint(rrail::RrailCycleDir::Next), "⌥⌘]");
+                // macOS は Terminal の中でも効く
+                let in_term = [shell_ctx.clone(), term_ctx.clone()];
+                assert_eq!(
+                    resolve(next, &in_term),
+                    vec![gpui::Action::name(&FocusNextRrailTool).to_string()]
+                );
+            } else {
+                assert_eq!(hint(rrail::RrailCycleDir::Prev), "Ctrl+Alt+PageUp");
+                assert_eq!(hint(rrail::RrailCycleDir::Next), "Ctrl+Alt+PageDown");
+                // AltGr（= Ctrl+Alt）で打つ `[` / `]` は奪わない
+                for key in ["ctrl-alt-[", "ctrl-alt-]"] {
+                    assert!(resolve(key, &ctx).is_empty(), "{key} は文字入力に残す");
+                }
+                // Windows / Linux は Terminal に渡す
+                let in_term = [shell_ctx.clone(), term_ctx.clone()];
+                assert!(resolve(next, &in_term).is_empty());
+            }
+        }
     }
 
     #[test]
