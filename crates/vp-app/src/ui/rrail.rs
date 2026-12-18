@@ -1128,6 +1128,70 @@ fn ground_icon_button(
     button
 }
 
+/// `Inspect` 見出し右隣の対象アプリチップ `[● app ▾]`。単一ターゲットは静的、複数 / 外部候補ありで picker を開く。
+fn render_inspect_target_chip(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
+    let theme = shell.creo_theme(cx);
+    let chip = shell
+        .inspector_view
+        .clone()
+        .update(cx, |view, cx| view.target_chip(cx));
+    let dot = if chip.live {
+        theme.brand_primary
+    } else {
+        theme.text_tertiary
+    };
+    let mut el = div()
+        .id("rpeek-inspect-target")
+        .flex_shrink_0()
+        .max_w(logical_px(140.))
+        .h(logical_px(20.))
+        .px(logical_px(6.))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .flex()
+        .items_center()
+        .gap(logical_px(4.))
+        .text_size(logical_px(11.))
+        .text_color(to_rgba(theme.text_secondary))
+        .child(
+            div()
+                .flex_shrink_0()
+                .size(logical_px(6.))
+                .rounded_full()
+                .bg(to_rgba(dot)),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .child(SharedString::from(chip.label.clone())),
+        );
+    if chip.clickable {
+        let hover_bg = to_rgba(theme.surface_bg_emphasis);
+        el = el
+            .role(Role::Button)
+            .aria_label(SharedString::from(format!(
+                "対象アプリを選ぶ（{}）",
+                chip.label
+            )))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .child(
+                CreoIcon::new(CreoIconName::ChevronDown)
+                    .size(CreoIconSize::Xs)
+                    .color(to_hsla(theme.text_tertiary)),
+            )
+            .on_click(cx.listener(|shell, _, _, cx| {
+                // 親の見出し行（reveal_tool）へ伝えない。
+                cx.stop_propagation();
+                shell
+                    .inspector_view
+                    .clone()
+                    .update(cx, |view, cx| view.toggle_surface_picker(cx));
+            }));
+    }
+    el.into_any_element()
+}
+
 /// R-Peek 最上部の常設ヘッダ（地側）。左に出しっぱなしのツール、右に巡回・Solo・幅ピン。
 fn render_peek_header(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
     let theme = shell.creo_theme(cx);
@@ -1334,6 +1398,9 @@ fn render_drawer(
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(to_rgba(title_color))
                             .child(tab.label()),
+                    )
+                    .children(
+                        (tab == RrailTab::Inspector).then(|| render_inspect_target_chip(shell, cx)),
                     )
                     .child(
                         div()

@@ -386,8 +386,43 @@ pub(crate) fn vp_inspector_pane_config(default_review_lane: Option<String>) -> I
     InspectorPaneConfig {
         initial_focus_surface: Some(VP_EDITOR_SURFACE_ID.to_string()),
         default_review_lane,
-        show_embedded_header: true,
+        // Rack（ROTO / LPD8）を最上部 ROOT に固定し、対象アプリは R-Peek のセクションヘッダへ寄せる。
+        show_embedded_header: false,
         decks_dir: None,
+    }
+}
+
+/// R-Peek `Inspect` セクションヘッダに出す対象アプリチップ（`[● app ▾]`）の表示内容（data）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InspectTargetChip {
+    pub(crate) label: String,
+    /// Live（編集 On）の surface があるか。ドットの色に使う。
+    pub(crate) live: bool,
+    /// クリックで picker を開けるか。`false` のとき chevron も出さない。
+    pub(crate) clickable: bool,
+    pub(crate) picker_open: bool,
+}
+
+/// 未接続時のチップ文言。
+pub(crate) const INSPECT_TARGET_STANDBY_LABEL: &str = "待機中";
+
+/// 対象アプリ名・Live・picker 可否からチップを組む（calculation）。
+/// 接続数は pane が公開しないため、呼び出し側は「active surface がある = 1」で数える。
+#[must_use]
+pub(crate) fn inspect_target_chip(
+    app: Option<&str>,
+    live: bool,
+    connected_count: usize,
+    external_count: usize,
+    picker_open: bool,
+) -> InspectTargetChip {
+    let app = app.map(str::trim).filter(|a| !a.is_empty());
+    let clickable = creo_ui_inspector::can_open_target_picker(connected_count, external_count);
+    InspectTargetChip {
+        label: app.unwrap_or(INSPECT_TARGET_STANDBY_LABEL).to_string(),
+        live: live && app.is_some(),
+        clickable,
+        picker_open: clickable && picker_open,
     }
 }
 
@@ -614,6 +649,34 @@ impl RrailInspectorView {
         self.pane
             .as_ref()
             .map_or(0, |pane| pane.read(cx).total_change_count())
+    }
+
+    /// R-Peek セクションヘッダ用の対象アプリチップ。pane 未作成なら「待機中」。
+    pub(crate) fn target_chip(&self, cx: &mut Context<Self>) -> InspectTargetChip {
+        let external = self.external_targets.len();
+        let Some(pane) = self.pane.clone() else {
+            return inspect_target_chip(None, false, 0, external, false);
+        };
+        pane.update(cx, |pane, _| {
+            let snap = pane.active_surface_snapshot();
+            let live = pane.is_any_surface_live();
+            let open = pane.surface_picker_open();
+            let connected = usize::from(snap.is_some());
+            inspect_target_chip(
+                snap.as_ref().map(|s| s.app.as_str()),
+                live,
+                connected,
+                external,
+                open,
+            )
+        })
+    }
+
+    /// 対象アプリ picker（`InspectorPane` の up_stack 内）を開閉する。
+    pub(crate) fn toggle_surface_picker(&mut self, cx: &mut Context<Self>) {
+        if let Some(pane) = self.pane.clone() {
+            pane.update(cx, |pane, cx| pane.toggle_surface_picker(cx));
+        }
     }
 
     /// Synchronously stop `GearBridge` and release all LNX leases (`shutdown_blocking(800ms)`).
@@ -985,13 +1048,41 @@ mod tests {
             Some("agent@vantage-point/docs")
         );
         assert!(
-            cfg.show_embedded_header,
-            "埋め込みは pane 自身の Target bar を出す"
+            !cfg.show_embedded_header,
+            "Rack を最上部に固定するため pane 自身の Target bar は出さない"
         );
         assert!(
             cfg.decks_dir.is_none(),
             "既定の ~/.config/creo/decks を使う"
         );
+    }
+
+    #[test]
+    fn target_chip_standby_when_no_app() {
+        let c = inspect_target_chip(None, true, 0, 0, true);
+        assert_eq!(c.label, INSPECT_TARGET_STANDBY_LABEL);
+        assert!(!c.live, "app が無いなら Live ドットは点けない");
+        assert!(!c.clickable && !c.picker_open);
+        assert_eq!(
+            inspect_target_chip(Some("  "), false, 0, 0, false).label,
+            "待機中"
+        );
+    }
+
+    #[test]
+    fn target_chip_single_target_is_static() {
+        let c = inspect_target_chip(Some("Vantage Point"), true, 1, 0, true);
+        assert_eq!(c.label, "Vantage Point");
+        assert!(c.live);
+        assert!(!c.clickable, "単一ターゲットは空 dropdown を開かない");
+        assert!(!c.picker_open);
+    }
+
+    #[test]
+    fn target_chip_clickable_with_external_or_multiple() {
+        assert!(inspect_target_chip(Some("VP"), false, 1, 1, false).clickable);
+        assert!(inspect_target_chip(Some("VP"), false, 2, 0, false).clickable);
+        assert!(inspect_target_chip(None, false, 0, 1, true).picker_open);
     }
 
     #[test]
