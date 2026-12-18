@@ -163,6 +163,18 @@ pub(crate) trait LocalTitleInfer: Send + Sync {
         current_title: Option<&str>,
         strict_japanese: bool,
     ) -> Option<String>;
+    /// `generate_title` の理由付き版。失敗時は chain ログに出せる 1 行の理由を返す。
+    /// 既定実装は理由を持たない実装（テスト用 fake 等）向けの汎用文言。
+    async fn generate_title_diag(
+        &self,
+        prompt_context: &str,
+        current_title: Option<&str>,
+        strict_japanese: bool,
+    ) -> Result<String, String> {
+        self.generate_title(prompt_context, current_title, strict_japanese)
+            .await
+            .ok_or_else(|| "推論先から使えるタイトルが返りませんでした".to_string())
+    }
     async fn embed_text(&self, text: &str) -> Option<Vec<f32>>;
 }
 
@@ -376,12 +388,29 @@ impl LocalTitleInfer for LocalHttpInferClient {
         current_title: Option<&str>,
         strict_japanese: bool,
     ) -> Option<String> {
-        let ep = self.call_endpoint()?;
+        self.generate_title_diag(prompt_context, current_title, strict_japanese)
+            .await
+            .ok()
+    }
+
+    async fn generate_title_diag(
+        &self,
+        prompt_context: &str,
+        current_title: Option<&str>,
+        strict_japanese: bool,
+    ) -> Result<String, String> {
+        let ep = self
+            .call_endpoint()
+            .ok_or_else(|| "推論先が無効です（非 loopback / 未構成）".to_string())?;
         let model = match &self.chat_model_override {
             Some(m) => m.clone(),
             None => {
-                let models = self.fetch_models(&ep).await?;
-                select_chat_model(&models)?
+                let models = self
+                    .fetch_models(&ep)
+                    .await
+                    .ok_or_else(|| "/v1/models を取得できません（接続不可・非 2xx）".to_string())?;
+                select_chat_model(&models)
+                    .ok_or_else(|| "命名に使えるチャットモデルがありません".to_string())?
             }
         };
         let user_content = build_title_user_prompt(prompt_context, current_title, strict_japanese);
@@ -417,26 +446,39 @@ impl LocalTitleInfer for LocalHttpInferClient {
                 tracing::debug!(
                     "session_title_watcher: /v1/chat/completions 失敗 (model={model}, no-op): {e}"
                 );
-                e
-            })
-            .ok()?;
+                if e.is_timeout() {
+                    format!("推論がタイムアウトしました (model={model})")
+                } else {
+                    format!("推論先へ接続できません (model={model})")
+                }
+            })?;
         if !resp.status().is_success() {
             tracing::debug!(
                 "session_title_watcher: /v1/chat/completions 非2xx (model={model}, status={})",
                 resp.status()
             );
-            return None;
+            return Err(format!(
+                "推論先が HTTP {} を返しました (model={model})",
+                resp.status().as_u16()
+            ));
         }
-        let body: ChatCompletionResponse = resp
-            .json()
-            .await
-            .map_err(|e| {
-                tracing::debug!("session_title_watcher: /v1/chat/completions JSON パース失敗: {e}");
-                e
-            })
-            .ok()?;
-        let raw = body.choices.into_iter().next()?.message?.content?;
-        sanitize_generated_title(&raw)
+        let body: ChatCompletionResponse = resp.json().await.map_err(|e| {
+            tracing::debug!("session_title_watcher: /v1/chat/completions JSON パース失敗: {e}");
+            format!("推論応答の JSON を解釈できません (model={model})")
+        })?;
+        let raw = body
+            .choices
+            .into_iter()
+            .next()
+            .and_then(|c| c.message)
+            .and_then(|m| m.content)
+            .ok_or_else(|| format!("推論応答が空です (model={model})"))?;
+        sanitize_generated_title(&raw).ok_or_else(|| {
+            format!(
+                "応答からタイトルを抽出できません (model={model}, raw=\"{}\")",
+                truncate_for_log(&raw, 80)
+            )
+        })
     }
 
     async fn embed_text(&self, text: &str) -> Option<Vec<f32>> {
@@ -512,6 +554,20 @@ pub(crate) fn build_title_user_prompt(
     }
 }
 
+/// ログ用に改行を潰して先頭 `max_chars` 文字へ切り詰める。
+fn truncate_for_log(text: &str, max_chars: usize) -> String {
+    let flat: String = text
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    let flat = flat.trim();
+    if flat.chars().count() > max_chars {
+        format!("{}…", flat.chars().take(max_chars).collect::<String>())
+    } else {
+        flat.to_string()
+    }
+}
+
 /// 日本語必須ガード付きの命名。1 回目が日本語を含まなければ、補強指示付きで 1 回だけ再試行する。
 /// 2 回目も英語だけなら `None`（英語タイトルで上書きしない）。
 pub(crate) async fn generate_japanese_title(
@@ -519,17 +575,36 @@ pub(crate) async fn generate_japanese_title(
     prompt_context: &str,
     current_title: Option<&str>,
 ) -> Option<String> {
-    if let Some(first) = infer
-        .generate_title(prompt_context, current_title, false)
+    generate_japanese_title_diag(infer, prompt_context, current_title)
         .await
-        && contains_japanese(&first)
+        .ok()
+}
+
+/// `generate_japanese_title` の理由付き版。失敗理由は chain ログに出せる 1 行。
+pub(crate) async fn generate_japanese_title_diag(
+    infer: &dyn LocalTitleInfer,
+    prompt_context: &str,
+    current_title: Option<&str>,
+) -> Result<String, String> {
+    let first_err = match infer
+        .generate_title_diag(prompt_context, current_title, false)
+        .await
     {
-        return Some(first);
+        Ok(first) if contains_japanese(&first) => return Ok(first),
+        Ok(first) => format!("日本語を含まない応答: {}", truncate_for_log(&first, 80)),
+        Err(e) => e,
+    };
+    match infer
+        .generate_title_diag(prompt_context, current_title, true)
+        .await
+    {
+        Ok(second) if contains_japanese(&second) => Ok(second),
+        Ok(second) => Err(format!(
+            "日本語を含まない応答（再試行後）: {}",
+            truncate_for_log(&second, 80)
+        )),
+        Err(e) => Err(format!("{e}（1 回目: {first_err}）")),
     }
-    let second = infer
-        .generate_title(prompt_context, current_title, true)
-        .await?;
-    contains_japanese(&second).then_some(second)
 }
 
 /// `<think>...</think>` ブロックを大文字小文字無視で除去する（未閉じの `<think>` は末尾まで除去）。
@@ -548,6 +623,33 @@ fn strip_think_blocks(raw: &str) -> String {
         s.replace_range(start..end, "");
     }
     s
+}
+
+/// Markdown の装飾（見出し `#`、強調 `**` / `__` / `*`）を先頭・末尾から剥がす（calculation）。
+/// 本文中の `_` / `*` は触らない。`` ` `` は後段の括弧・引用符処理が扱う。
+fn strip_markdown_decoration(s: &str) -> String {
+    let mut s = s.trim().to_string();
+    if s.starts_with('#') {
+        let rest = s.trim_start_matches('#');
+        if rest.starts_with(' ') {
+            s = rest.trim().to_string();
+        }
+    }
+    loop {
+        let before = s.clone();
+        for mark in ["**", "__"] {
+            if let Some(rest) = s.strip_prefix(mark) {
+                s = rest.trim().to_string();
+            }
+            if let Some(rest) = s.strip_suffix(mark) {
+                s = rest.trim().to_string();
+            }
+        }
+        s = s.trim_matches('*').trim().to_string();
+        if s == before {
+            return s;
+        }
+    }
 }
 
 /// SLM の生応答から 15 文字以内の自然なセッションタイトルを抽出・正規化する。
@@ -581,6 +683,7 @@ pub(crate) fn sanitize_generated_title(raw: &str) -> Option<String> {
                 s = rest.trim().to_string();
             }
         }
+        s = strip_markdown_decoration(&s);
         for (open, close) in [
             ('「', '」'),
             ('『', '』'),
@@ -1344,17 +1447,31 @@ impl SessionTitleHandle {
         TitleTrace::begin(store, &self.trace_root(), &label, &note)
     }
 
+    /// 自動バックグラウンド命名で SLM が答えられなかった時の畳み方。
+    /// 既存タイトルを維持し、理由だけ chain ログに残して成功終了する
+    /// （`Failed` にすると bottom direct に赤く居座り、ユーザーの作業ノイズになる）。
+    fn skip_quietly(&self, trace: Option<TitleTrace>, why: &str) {
+        tracing::debug!(
+            "session_title_watcher: 自動命名をスキップ (session={}): {why}",
+            self.target.session
+        );
+        if let Some(t) = trace {
+            t.finish(&format!("スキップ（既存タイトルを維持）: {why}"));
+        }
+    }
+
     /// 航跡付きで日本語タイトルを生成する（Collect Context → Local SLM (JA)）。
     async fn generate_traced(
         &self,
         trace: Option<&TitleTrace>,
         snapshot: &CompletedTurnSnapshot,
         current_title: Option<&str>,
-    ) -> Option<String> {
+    ) -> Result<String, String> {
         if let Some(t) = trace {
             t.step("ローカル SLM に日本語タイトルを問い合わせます");
         }
-        generate_japanese_title(self.infer.as_ref(), &snapshot.window_text, current_title).await
+        generate_japanese_title_diag(self.infer.as_ref(), &snapshot.window_text, current_title)
+            .await
     }
 
     /// engine drop / lane remove / reset 時に進行中の裏推論を中断し、
@@ -1547,13 +1664,17 @@ impl SessionTitleHandle {
             }
             res = self.generate_traced(trace.as_ref(), &snapshot, current.as_deref()) => res,
         };
-        let Some(title) = generated else {
-            let reason =
-                "ローカル SLM から日本語タイトルを得られません（vp bokka status で推論先を確認）";
-            if let Some(t) = trace {
-                t.fail(reason);
+        let title = match generated {
+            Ok(title) => title,
+            Err(why) => {
+                let reason = format!(
+                    "ローカル SLM から日本語タイトルを得られません: {why}（vp bokka status で推論先を確認）"
+                );
+                if let Some(t) = trace {
+                    t.fail(&reason);
+                }
+                return AutoTitleOutcome::Failed(reason);
             }
-            return AutoTitleOutcome::Failed(reason.to_string());
         };
         if let Some(t) = trace.as_ref() {
             t.step(&format!("候補: {title}"));
@@ -1658,12 +1779,12 @@ impl SessionTitleHandle {
         // ① 初回命名（無題）
         if origin.is_none() {
             let trace = self.begin_trace("初回命名", &snapshot);
-            let Some(new_title) = self.generate_traced(trace.as_ref(), &snapshot, None).await
-            else {
-                if let Some(t) = trace {
-                    t.fail("ローカル SLM から日本語タイトルを得られませんでした");
+            let new_title = match self.generate_traced(trace.as_ref(), &snapshot, None).await {
+                Ok(title) => title,
+                Err(why) => {
+                    self.skip_quietly(trace, &why);
+                    return;
                 }
-                return;
             };
             if let Some(t) = trace.as_ref() {
                 t.step(&format!("候補: {new_title}"));
@@ -1782,14 +1903,15 @@ impl SessionTitleHandle {
             "話題の変化を検知"
         };
         let trace = self.begin_trace(why, &snapshot);
-        let Some(new_title) = self
+        let new_title = match self
             .generate_traced(trace.as_ref(), &snapshot, entry.title.as_deref())
             .await
-        else {
-            if let Some(t) = trace {
-                t.fail("ローカル SLM から日本語タイトルを得られませんでした");
+        {
+            Ok(title) => title,
+            Err(why) => {
+                self.skip_quietly(trace, &why);
+                return;
             }
-            return;
         };
         if let Some(t) = trace.as_ref() {
             t.step(&format!("候補: {new_title}"));
@@ -2812,8 +2934,71 @@ mod tests {
         assert!(logs.contains("→ 航跡つきの命名"), "logs={logs}");
     }
 
+    #[test]
+    fn sanitize_generated_title_strips_markdown_decoration() {
+        // 実機ログで先頭の `**` が残った事例。
+        assert_eq!(
+            sanitize_generated_title("**プロトコル / デーモン").as_deref(),
+            Some("プロトコル / デーモン")
+        );
+        assert_eq!(
+            sanitize_generated_title("**命名の改善**").as_deref(),
+            Some("命名の改善")
+        );
+        assert_eq!(
+            sanitize_generated_title("__命名の改善__").as_deref(),
+            Some("命名の改善")
+        );
+        assert_eq!(
+            sanitize_generated_title("`タイトル`").as_deref(),
+            Some("タイトル")
+        );
+        assert_eq!(
+            sanitize_generated_title("# 見出し").as_deref(),
+            Some("見出し")
+        );
+        assert_eq!(
+            sanitize_generated_title("## 見出し二").as_deref(),
+            Some("見出し二")
+        );
+        assert_eq!(
+            sanitize_generated_title("*強調タイトル*").as_deref(),
+            Some("強調タイトル")
+        );
+        // 本文中の `_` は壊さない。
+        assert_eq!(
+            sanitize_generated_title("snake_case の整理").as_deref(),
+            Some("snake_case の整理")
+        );
+    }
+
+    #[test]
+    fn truncate_for_log_flattens_newlines_and_clamps() {
+        assert_eq!(truncate_for_log("a\nb\r\nc", 80), "a b  c");
+        let long = "あ".repeat(100);
+        let got = truncate_for_log(&long, 80);
+        assert_eq!(got.chars().count(), 81);
+        assert!(got.ends_with('…'));
+    }
+
     #[tokio::test]
-    async fn failed_inference_records_failed_trace() {
+    async fn japanese_diag_reports_reason_for_english_only_and_missing_reply() {
+        let infer = FakeInfer::new(vec![Some("English only"), Some("Still English")], vec![]);
+        let err = generate_japanese_title_diag(infer.as_ref(), "ctx", None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("日本語を含まない"), "err={err}");
+        assert!(err.contains("Still English"), "err={err}");
+
+        let infer = FakeInfer::new(vec![None, None], vec![]);
+        let err = generate_japanese_title_diag(infer.as_ref(), "ctx", None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("推論先"), "err={err}");
+    }
+
+    #[tokio::test]
+    async fn auto_naming_failure_skips_quietly_and_keeps_chain_succeeded() {
         let tmp = tempfile::tempdir().unwrap();
         let store = vp_chains::ChainStore::at(tmp.path().join("chains"));
         let infer = FakeInfer::new(vec![Some("English"), Some("Again")], vec![]);
@@ -2834,6 +3019,42 @@ mod tests {
             .unwrap();
         let runs = store.list();
         assert_eq!(runs.len(), 1);
+        assert!(
+            matches!(runs[0].state, vp_chains::ChainRunState::Succeeded),
+            "自動命名の失敗で chain を Failed にしない: {:?}",
+            runs[0].state
+        );
+        let logs = vp_chains::driver::read_logs(&store, &runs[0].run_id, 50).unwrap();
+        assert!(logs.contains("スキップ"), "logs={logs}");
+        assert!(
+            logs.contains("日本語を含まない"),
+            "理由がログに残る: {logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_name_now_still_fails_with_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = vp_chains::ChainStore::at(tmp.path().join("chains"));
+        let infer = FakeInfer::new(vec![Some("English"), Some("Again")], vec![]);
+        let handle = Arc::new(
+            SessionTitleHandle::with_components(
+                test_target(tmp.path(), Some(tmp.path().to_path_buf())),
+                WatcherPolicy::default(),
+                infer,
+                None,
+                true,
+            )
+            .with_chain_store(Some(store.clone())),
+        );
+        let out = handle
+            .name_now(snapshot("User: x\nAssistant: y"), false, false, "手動")
+            .await;
+        match out {
+            AutoTitleOutcome::Failed(r) => assert!(r.contains("日本語を含まない"), "r={r}"),
+            other => panic!("手動経路は Failed を返す: {other:?}"),
+        }
+        let runs = store.list();
         assert!(matches!(
             runs[0].state,
             vp_chains::ChainRunState::Failed { .. }
