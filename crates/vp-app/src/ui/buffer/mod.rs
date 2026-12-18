@@ -21,7 +21,7 @@ use gpui::{AnyElement, App, Context, IntoElement, ParentElement, Styled, Window,
 
 pub use markdown::{
     ListItem, ListMarker, MarkdownBuffer, MarkdownNode, TableAlignment, extract_memory_refs,
-    list_indent_px, list_marker, parse_markdown_ast,
+    find_bare_file_urls, list_indent_px, list_marker, parse_markdown_ast,
 };
 pub use rich_text::{
     InlineStyle, LinkSpan, RICH_TEXT_KEY_CONTEXT, RichSelectableText, RichSpan, RichText,

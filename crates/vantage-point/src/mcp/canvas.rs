@@ -22,13 +22,13 @@ fn validate_board_scope(scope: Option<&str>) -> Result<Option<String>, McpError>
 pub struct ShowParams {
     /// Content to display
     #[schemars(
-        description = "Content to display (markdown, html, plain text, or draw.io <mxfile> XML). For content_type='drawio' you may pass an empty string together with source_path to read the file."
+        description = "Content to display (markdown, html, plain text, draw.io <mxfile> XML, or an image data: URI thumbnail for content_type='image'). For content_type='drawio' you may pass an empty string together with source_path to read the file."
     )]
     pub content: String,
 
-    /// Content type (markdown, html, log, url)
+    /// Content type (markdown, html, log, url, drawio, image)
     #[schemars(
-        description = "Content type: 'markdown' (default), 'html', 'log', 'url' (display a web page in an iframe), or 'drawio' (a draw.io <mxfile> XML diagram; the board shows its pages as SVG and can open the source file in the draw.io app). For 'html', write PLAIN SEMANTIC HTML — no <!DOCTYPE>, no <html>/<head>/<body>, and NO <style>. Vantage Point injects the board's stylesheet, so bare <h1>/<h2>/<p>/<ul>/<table>/<code>/<pre>/<blockquote>/<a>/<hr> already match the app's look. Use semantic elements (<article>, <section>, <table>) rather than <div class=...>: it keeps the saved content small and searchable. Only hand-write <style> when you genuinely need a layout the defaults cannot express (it overrides the base)."
+        description = "Content type: 'markdown' (default), 'html', 'log', 'url' (display a web page in an iframe), 'drawio' (a draw.io <mxfile> XML diagram; the board shows its pages as SVG and can open the source file in the draw.io app), or 'image' (a local image rendered natively in GPUI; pass a downscaled data:image/*;base64,... thumbnail up to 1 MiB in content and an optional absolute image file path in source_path). For 'html', write PLAIN SEMANTIC HTML — no <!DOCTYPE>, no <html>/<head>/<body>, and NO <style>. Vantage Point injects the board's stylesheet, so bare <h1>/<h2>/<p>/<ul>/<table>/<code>/<pre>/<blockquote>/<a>/<hr> already match the app's look. Use semantic elements (<article>, <section>, <table>) rather than <div class=...>: it keeps the saved content small and searchable. Only hand-write <style> when you genuinely need a layout the defaults cannot express (it overrides the base)."
     )]
     pub content_type: Option<String>,
 
@@ -42,9 +42,9 @@ pub struct ShowParams {
     )]
     pub scope: Option<String>,
 
-    /// drawio の元ファイル（絶対 path）
+    /// drawio / image の元ファイル（絶対 path）
     #[schemars(
-        description = "Only for content_type='drawio': absolute path of the source .drawio file. The board keeps it so the user can open the file in the draw.io app and see saved edits. If content is empty, the file is read from this path."
+        description = "For content_type='drawio' or 'image': absolute path of the source file. For drawio, the board keeps it to open in draw.io and track edits (and reads from it if content is empty). For image, the board loads the original from this path while displayed and falls back to the thumbnail in content if missing."
     )]
     #[serde(default)]
     pub source_path: Option<String>,
@@ -53,6 +53,18 @@ pub struct ShowParams {
 /// show の params から board に貼る [`crate::protocol::Content`] を作る（data + calculation、I/O は drawio の file 読みだけ）。
 fn show_content(params: ShowParams) -> Result<crate::protocol::Content, McpError> {
     let content_type = params.content_type.as_deref().unwrap_or("markdown");
+    if content_type == "image" {
+        if let Some(path) = params.source_path.as_deref() {
+            crate::commands::pane::check_image_source_path(path)
+                .map_err(|e| McpError::invalid_params(e, None))?;
+        }
+        crate::commands::pane::check_image_thumb(&params.content)
+            .map_err(|e| McpError::invalid_params(e, None))?;
+        return Ok(crate::protocol::Content::Image {
+            source_path: params.source_path,
+            thumb: params.content,
+        });
+    }
     if content_type != "drawio" {
         return Ok(crate::commands::pane::content_from_format(
             content_type,
@@ -147,6 +159,56 @@ pub struct CaptureWindowParams {
         description = "Save path for the PNG screenshot (default: <VP state dir>/scratch/shots/vp-canvas-{timestamp}.png, auto-removed after 7 days)"
     )]
     pub path: Option<String>,
+}
+
+/// `read_board` の 1 item 分の表示テキストを組み立てる（calculation）。
+///
+/// `image` item は base64 の縮小版 `thumb` を agent の context へ流さず、`sourcePath` だけを返す。
+fn format_board_item_for_read_board(it: &serde_json::Value, cursor: Option<&str>) -> String {
+    let id = it.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+    let title = it
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("(untitled)");
+    let ct = it
+        .get("contentType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("?");
+    let updated = it
+        .get("updatedAt")
+        .or_else(|| it.get("createdAt"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let viewing = if cursor == Some(id) {
+        " ★ 今表示中"
+    } else {
+        ""
+    };
+    let stamp = if updated.is_empty() {
+        String::new()
+    } else {
+        format!(" · 更新 {}", updated)
+    };
+    let body = if ct == "image" {
+        match it
+            .get("sourcePath")
+            .or_else(|| it.get("source_path"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            Some(path) => format!("image: {path}"),
+            None => "(image: source_path なし)".to_string(),
+        }
+    } else {
+        it.get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    format!(
+        "\n\n─── id={} [{}] {}{}{} ───\n{}",
+        id, ct, title, stamp, viewing, body
+    )
 }
 
 #[tool_router(router = canvas_router, vis = "pub(crate)")]
@@ -251,35 +313,7 @@ impl VantageMcp {
         }
         let mut out = format!("Board ({} items, newest first):", items.len());
         for it in &items {
-            let id = it.get("id").and_then(|v| v.as_str()).unwrap_or("?");
-            let title = it
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("(untitled)");
-            let ct = it
-                .get("contentType")
-                .and_then(|v| v.as_str())
-                .unwrap_or("?");
-            let content = it.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            let updated = it
-                .get("updatedAt")
-                .or_else(|| it.get("createdAt"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let viewing = if cursor == Some(id) {
-                " ★ 今表示中"
-            } else {
-                ""
-            };
-            let stamp = if updated.is_empty() {
-                String::new()
-            } else {
-                format!(" · 更新 {}", updated)
-            };
-            out.push_str(&format!(
-                "\n\n─── id={} [{}] {}{}{} ───\n{}",
-                id, ct, title, stamp, viewing, content
-            ));
+            out.push_str(&format_board_item_for_read_board(it, cursor));
         }
         Ok(CallToolResult::success(vec![
             rmcp::model::ContentBlock::text(out),
@@ -446,6 +480,36 @@ mod show_params_tests {
             source_path: Some("/tmp/x.command".into()),
         };
         assert!(show_content(params).is_err());
+    }
+
+    #[test]
+    fn read_board_formats_image_with_source_path_and_omits_base64() {
+        let item = serde_json::json!({
+            "id": "img-1",
+            "title": "shot.png",
+            "contentType": "image",
+            "content": "data:image/png;base64,VERYSECRETBASE64PAYLOAD",
+            "sourcePath": "/tmp/shot.png",
+            "createdAt": "2026-12-18T00:00:00Z"
+        });
+        let formatted = format_board_item_for_read_board(&item, Some("img-1"));
+        assert!(formatted.contains("id=img-1 [image] shot.png"));
+        assert!(formatted.contains("image: /tmp/shot.png"));
+        assert!(
+            !formatted.contains("VERYSECRETBASE64PAYLOAD"),
+            "base64 thumb を agent context に流さない: {formatted}"
+        );
+
+        let no_path = serde_json::json!({
+            "id": "img-2",
+            "title": "shot2.png",
+            "contentType": "image",
+            "content": "data:image/png;base64,AAAA",
+            "createdAt": "2026-12-18T00:00:00Z"
+        });
+        let formatted2 = format_board_item_for_read_board(&no_path, None);
+        assert!(formatted2.contains("(image: source_path なし)"));
+        assert!(!formatted2.contains("AAAA"));
     }
 
     #[test]

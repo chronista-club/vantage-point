@@ -117,6 +117,10 @@ pub enum AppEvent {
         method: String,
         body: serde_json::Value,
     },
+    BoardMutateFailed {
+        method: String,
+        error: String,
+    },
     BoardRead {
         repo_path: String,
         lane: Option<String>,

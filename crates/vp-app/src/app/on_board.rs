@@ -145,18 +145,30 @@ fn resolve_board_lane_address(
 pub(super) fn board_mutate(
     ui: &mut UiState,
     boot: &WindowRuntime,
+    proxy: &EventLoopProxy<AppEvent>,
     method: String,
     body: serde_json::Value,
 ) {
     let Some(path) = resolve_board_mutate_repo_path(&ui.sidebar_state) else {
         tracing::debug!("board mutate skip — active repo 解決失敗");
+        let _ = proxy.send_event(AppEvent::BoardMutateFailed {
+            method,
+            error: "アクティブな repo が見つかりません".to_string(),
+        });
         return;
     };
     let conn = boot.daemon_conn.clone();
+    let proxy = proxy.clone();
     boot.rt_handle.spawn(async move {
         match daemon_repo_request(&conn, &path, &method, body).await {
             Ok(_) => tracing::debug!("board mutate ({}) → Daemon OK", method),
-            Err(e) => tracing::warn!("board mutate ({}) 失敗: {}", method, e),
+            Err(e) => {
+                tracing::warn!("board mutate ({}) 失敗: {}", method, e);
+                let _ = proxy.send_event(AppEvent::BoardMutateFailed {
+                    method,
+                    error: e.to_string(),
+                });
+            }
         }
     });
 }

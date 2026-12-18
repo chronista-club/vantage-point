@@ -656,6 +656,20 @@ pub struct ChatUiState {
     pub pill_settle: PillSettleTracker,
     /// `vp-app` 再起動・`app:swap` 後の Replay でも添付画像サムネイルを復元する軽量キャッシュ。
     pub thumb_cache: ThumbCacheStore,
+    /// ライトボックスで拡大中のローカル画像（開いている間だけ原寸を持ち、閉じたら解放する）。
+    pub media_lightbox: Option<super::media_view::MediaLightboxState>,
+    /// ライトボックスの非同期読み込み世代（連打・閉じ後の stale 完了を無視）。
+    pub media_lightbox_gen: u64,
+    /// ライトボックスが Esc を受けるためのフォーカス（開いている間だけ持つ）。
+    pub media_lightbox_focus: Option<gpui::FocusHandle>,
+    /// 本文ごとのメディア棚（本文が変わった時だけ取り直す）。
+    pub media_shelf_cache: super::media_view::MediaShelfCache,
+    /// メディア棚カードの縮小サムネイルキャッシュ（有界・UI スレッド外生成）。
+    pub media_thumb_cache: super::media_view::MediaThumbCache,
+    /// 添付画像タイルの拡大段（key = タイルの element id。無ければ Tile）。
+    pub thumb_zoom: HashMap<String, super::media_view::ThumbZoom>,
+    /// 送信した添付画像の元画像（タイルを拡大した時に使う。新しい順に件数・総容量上限付き）。
+    pub original_images: super::media_view::OriginalImageStore,
 }
 
 impl Default for ChatUiState {
@@ -686,11 +700,34 @@ impl Default for ChatUiState {
             composer_max_rows: HashMap::new(),
             pill_settle: PillSettleTracker::default(),
             thumb_cache: ThumbCacheStore::default_state_dir(),
+            media_lightbox: None,
+            media_lightbox_gen: 0,
+            media_lightbox_focus: None,
+            media_shelf_cache: HashMap::new(),
+            media_thumb_cache: super::media_view::MediaThumbCache::default(),
+            thumb_zoom: HashMap::new(),
+            original_images: super::media_view::OriginalImageStore::default(),
         }
     }
 }
 
 impl ChatUiState {
+    /// ウィンドウ終了時に Chat 側の画像アセットを GPUI の `App::loading_assets` から解放する。
+    pub(crate) fn clear_media_assets(&mut self, cx: &mut gpui::App) {
+        if let Some(mut lb) = self.media_lightbox.take()
+            && let Some(img) = lb.take_image()
+        {
+            img.remove_asset(cx);
+        }
+        self.media_lightbox_focus = None;
+        for img in self.media_thumb_cache.clear() {
+            img.remove_asset(cx);
+        }
+        for img in self.original_images.clear() {
+            img.remove_asset(cx);
+        }
+    }
+
     pub fn ensure_prompt_other_input(
         &mut self,
         request_id: &str,
@@ -2037,6 +2074,48 @@ fn render_timeline_items(
     let editor_metrics = crate::ui::editor_host::read_editor_metrics(&shell.editor_host, cx);
     let activity_max = editor_metrics.chat_activity_max_chars;
     let segments = segment_timeline(&chat.items);
+    // 仮想スクロール無しのタイムラインで MAX_SHELF_THUMB_CACHE (64) 超の画像が並んでも
+    // 追い出し→再読込スラッシングが起きないよう、新しい順に最大 64 パスだけをサムネイルロード対象にする。
+    let newest_first_shelves: Vec<std::rc::Rc<Vec<super::media::LocalFileRef>>> = chat
+        .items
+        .iter()
+        .rev()
+        .filter_map(|item| match item {
+            ChatItem::User {
+                id,
+                text,
+                thumbnails,
+                ..
+            } if !text.trim().is_empty() || thumbnails.is_empty() => {
+                let prefix = format!("user:{lane}:{session_key}:{id}");
+                Some(super::media_view::shelf_refs_for(
+                    &mut shell.chat_ui.media_shelf_cache,
+                    &prefix,
+                    text,
+                ))
+            }
+            ChatItem::Assistant { id, text, .. } => {
+                let prefix = format!("asst:{lane}:{session_key}:{id}");
+                Some(super::media_view::shelf_refs_for(
+                    &mut shell.chat_ui.media_shelf_cache,
+                    &prefix,
+                    text,
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    let hydrated_images = super::media_view::select_hydrated_image_paths(
+        newest_first_shelves.iter().map(|r| r.as_slice()),
+        super::media_view::MAX_SHELF_THUMB_CACHE,
+    );
+    let item_ctx = TimelineItemCtx {
+        lane,
+        session_key,
+        chat,
+        hydrated_images: &hydrated_images,
+        editor_metrics,
+    };
     let mut elements = Vec::with_capacity(segments.len() + 3);
 
     for (seg_idx, segment) in segments.into_iter().enumerate() {
@@ -2145,11 +2224,8 @@ fn render_timeline_items(
                     for idx in indices {
                         nested = nested.child(render_single_item(
                             shell,
-                            lane,
-                            session_key,
-                            chat,
+                            &item_ctx,
                             &chat.items[idx],
-                            editor_metrics,
                             cx,
                         ));
                     }
@@ -2159,15 +2235,7 @@ fn render_timeline_items(
             }
             ActivitySegment::Single(idx) => {
                 let _ = seg_idx;
-                elements.push(render_single_item(
-                    shell,
-                    lane,
-                    session_key,
-                    chat,
-                    &chat.items[idx],
-                    editor_metrics,
-                    cx,
-                ));
+                elements.push(render_single_item(shell, &item_ctx, &chat.items[idx], cx));
             }
         }
     }
@@ -2275,15 +2343,103 @@ fn render_thumbnail_strip(
     strip
 }
 
+/// タイムラインの添付画像。押すたびに タイル → ほどほど → Chat の横幅いっぱい → タイル と巡る。
+/// 拡大段では送信時の元画像を覚えていればそれを、無ければ（再起動後など）縮小版を広げる。
+fn render_zoomable_thumbnail_strip(
+    shell: &mut VpShell,
+    thumbnails: &[Arc<gpui::Image>],
+    id_prefix: &str,
+    theme: &CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> gpui::Div {
+    use super::media_view::{ThumbZoom, image_aspect_ratio, render_zoomed_attachment};
+    for old in shell.chat_ui.original_images.drain_evicted() {
+        old.remove_asset(cx);
+    }
+    let mut strip = bounded_block(div())
+        .flex()
+        .flex_wrap()
+        .items_start()
+        .gap(logical_px(tokens::SPACING_XS));
+    for (idx, thumb) in thumbnails.iter().enumerate() {
+        let key = format!("thumb-zoom:{id_prefix}:{idx}");
+        let zoom = shell
+            .chat_ui
+            .thumb_zoom
+            .get(&key)
+            .copied()
+            .unwrap_or_default();
+        let aspect = image_aspect_ratio(thumb);
+        let visual: AnyElement = match (zoom, aspect) {
+            (ThumbZoom::Medium | ThumbZoom::Full, Some(aspect)) => {
+                let source = shell
+                    .chat_ui
+                    .original_images
+                    .original_for(thumb)
+                    .unwrap_or_else(|| Arc::clone(thumb));
+                render_zoomed_attachment(source, aspect, zoom, theme).into_any_element()
+            }
+            _ => render_thumbnail_tile(thumb, TIMELINE_THUMB_SIZE_PX, tokens::RADIUS_S, theme)
+                .into_any_element(),
+        };
+        let label = match zoom {
+            ThumbZoom::Tile => "添付画像を拡大",
+            ThumbZoom::Medium => "添付画像を横幅いっぱいに拡大",
+            ThumbZoom::Full => "添付画像を元の大きさに戻す",
+        };
+        let mut item = div()
+            .id(SharedString::from(key.clone()))
+            .role(gpui::Role::Button)
+            .aria_label(label)
+            .min_w_0()
+            .cursor_pointer()
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                let next = shell
+                    .chat_ui
+                    .thumb_zoom
+                    .get(&key)
+                    .copied()
+                    .unwrap_or_default()
+                    .next();
+                if next == ThumbZoom::Tile {
+                    shell.chat_ui.thumb_zoom.remove(&key);
+                } else {
+                    shell.chat_ui.thumb_zoom.insert(key.clone(), next);
+                }
+                cx.notify();
+            }));
+        // Full は 1 行を占有する（flex-wrap の中で横幅いっぱい）
+        item = if zoom == ThumbZoom::Full && aspect.is_some() {
+            item.w_full()
+        } else {
+            item.flex_shrink_0().max_w(gpui::relative(1.0))
+        };
+        strip = strip.child(item.child(visual));
+    }
+    strip
+}
+
+struct TimelineItemCtx<'a> {
+    lane: &'a str,
+    session_key: u32,
+    chat: &'a ChatState,
+    hydrated_images: &'a HashSet<PathBuf>,
+    editor_metrics: crate::ui::editor_host::EditorMetrics,
+}
+
 fn render_single_item(
     shell: &mut VpShell,
-    lane: &str,
-    session_key: u32,
-    chat: &ChatState,
+    item_ctx: &TimelineItemCtx<'_>,
     item: &ChatItem,
-    editor_metrics: crate::ui::editor_host::EditorMetrics,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
+    let TimelineItemCtx {
+        lane,
+        session_key,
+        chat,
+        hydrated_images,
+        editor_metrics,
+    } = *item_ctx;
     let theme = shell.creo_theme(cx);
     let status_max = editor_metrics.chat_status_max_chars;
     let activity_max = editor_metrics.chat_activity_max_chars;
@@ -2326,13 +2482,16 @@ fn render_single_item(
             }
             let mut band = flat_user_band(&theme).child(header);
             if !thumbnails.is_empty() {
-                band = band.child(render_thumbnail_strip(
-                    thumbnails,
-                    TIMELINE_THUMB_SIZE_PX,
-                    &theme,
+                band = band.child(render_zoomable_thumbnail_strip(
+                    shell, thumbnails, &prefix, &theme, cx,
                 ));
             }
             if !text.trim().is_empty() || thumbnails.is_empty() {
+                let shelf_refs = super::media_view::shelf_refs_for(
+                    &mut shell.chat_ui.media_shelf_cache,
+                    &prefix,
+                    text,
+                );
                 let win_id = shell.gpui_window_id;
                 let mut buf_ctx = BufferRenderContext::new(&prefix, &mut shell.chat_ui.text_cache)
                     .with_window_id(win_id)
@@ -2344,6 +2503,14 @@ fn render_single_item(
                     .with_on_link(on_link);
                 let body = MarkdownBuffer::parse(text).render(&mut buf_ctx, cx);
                 band = band.child(body);
+                band = band.children(super::media_view::render_media_shelf(
+                    shell,
+                    &shelf_refs,
+                    hydrated_images,
+                    &prefix,
+                    &theme,
+                    cx,
+                ));
             }
             band.into_any_element()
         }
@@ -2384,6 +2551,11 @@ fn render_single_item(
                     &theme,
                 ));
 
+            let shelf_refs = super::media_view::shelf_refs_for(
+                &mut shell.chat_ui.media_shelf_cache,
+                &prefix,
+                text,
+            );
             let win_id = shell.gpui_window_id;
             let mut buf_ctx = BufferRenderContext::new(&prefix, &mut shell.chat_ui.text_cache)
                 .with_window_id(win_id)
@@ -2394,7 +2566,16 @@ fn render_single_item(
                 })
                 .with_on_link(on_link);
             let md = MarkdownBuffer::parse(text).render(&mut buf_ctx, cx);
-            let mut card = flat_trunk(&theme).child(header).child(md);
+            let mut card = flat_trunk(&theme).child(header).child(md).children(
+                super::media_view::render_media_shelf(
+                    shell,
+                    &shelf_refs,
+                    hydrated_images,
+                    &prefix,
+                    &theme,
+                    cx,
+                ),
+            );
 
             if !codex_questions.is_empty() {
                 let mut q_box = bounded_block(div())
@@ -5473,7 +5654,7 @@ impl VpShell {
     }
 
     fn record_attached_images_to_cache(
-        &self,
+        &mut self,
         lane: &str,
         session: u32,
         client_id: &str,
@@ -5493,10 +5674,20 @@ impl VpShell {
             attached.len(),
             &thumb_pngs,
         );
-        attached
-            .iter()
-            .filter_map(|img| img.thumbnail().cloned())
-            .collect()
+        let mut thumbs = Vec::with_capacity(attached.len());
+        for img in attached {
+            let Some(thumb) = img.thumbnail().cloned() else {
+                continue;
+            };
+            // タイルを拡大した時に元画像で見られるよう、サムネイルの Arc に結びつけて覚える
+            if let Some(original) = super::media_view::original_image_from_attachment(img) {
+                self.chat_ui
+                    .original_images
+                    .remember(Arc::clone(&thumb), original);
+            }
+            thumbs.push(thumb);
+        }
+        thumbs
     }
 
     pub(crate) fn flush_pending_followups(&mut self) {

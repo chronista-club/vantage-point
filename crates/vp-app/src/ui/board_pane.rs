@@ -20,9 +20,9 @@ use creo_ui_gpui::{
     readable_brand_text, to_hsla, to_rgba, tokens,
 };
 use gpui::{
-    AnyElement, Bounds, ClipboardItem, Context, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, canvas,
-    div, relative,
+    AnyElement, Bounds, ClipboardItem, Context, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, Pixels, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage, Window, canvas, div, img, relative,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -43,7 +43,7 @@ pub struct BoardItem {
     pub title: Option<String>,
     pub created_at: String,
     pub updated_at: Option<String>,
-    /// 元ファイルの絶対 path（drawio item のみ。旧 daemon / 旧 item は None）
+    /// 元ファイルの絶対 path（drawio / image item が持つ。旧 daemon / 旧 item は None）
     pub source_path: Option<String>,
 }
 
@@ -318,6 +318,7 @@ pub fn classify_render_mode(item: &BoardItem) -> BoardRenderMode {
         "svg" => BoardRenderMode::ChildWebView(BoardWebViewKind::Svg),
         "mermaid" => BoardRenderMode::ChildWebView(BoardWebViewKind::Mermaid),
         "drawio" => BoardRenderMode::ChildWebView(BoardWebViewKind::Drawio),
+        "image" => BoardRenderMode::NativeGpui,
         "markdown" | "md" => {
             if contains_mermaid_fence(&item.content) {
                 BoardRenderMode::ChildWebView(BoardWebViewKind::MarkdownWithMermaid)
@@ -402,6 +403,7 @@ pub fn content_type_badge(item: &BoardItem) -> &'static str {
         "svg" => "SVG",
         "mermaid" => "Mermaid",
         "drawio" => "Draw.io",
+        "image" => "Image",
         "markdown" | "md" => "Markdown",
         "json" => "JSON",
         "code" => "Code",
@@ -413,6 +415,18 @@ pub fn content_type_badge(item: &BoardItem) -> &'static str {
 pub fn item_label(item: &BoardItem, index: usize) -> String {
     if let Some(title) = item.title.as_deref().filter(|s| !s.trim().is_empty()) {
         return format!("#{} {}", index + 1, truncate_label(title.trim(), 24));
+    }
+    if item.content_type.trim().eq_ignore_ascii_case("image") {
+        if let Some(name) = item
+            .source_path
+            .as_deref()
+            .and_then(|p| std::path::Path::new(p).file_name())
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+        {
+            return format!("#{} {}", index + 1, truncate_label(name, 24));
+        }
+        return format!("#{} {}", index + 1, content_type_badge(item));
     }
     let first_line = item
         .content
@@ -447,6 +461,7 @@ pub enum BoardThumbnailKind {
     Diff,
     Table,
     Diagram,
+    Image,
     UiLayout,
     Code,
     Document,
@@ -486,8 +501,8 @@ fn contains_diff_hunk(src: &str) -> bool {
 #[must_use]
 pub fn classify_board_thumbnail(item: &BoardItem) -> BoardThumbnailKind {
     let ct = item.content_type.trim().to_ascii_lowercase();
-    // html / svg / mermaid は型そのものが形を決めるので、本文の行頭パターンでは Diff にしない。
-    let markup = matches!(ct.as_str(), "html" | "svg" | "mermaid" | "drawio");
+    // html / svg / mermaid / drawio / image は型そのものが形を決めるので、本文の行頭パターンでは Diff にしない。
+    let markup = matches!(ct.as_str(), "html" | "svg" | "mermaid" | "drawio" | "image");
     let blocks = if is_markdown_type(&ct) {
         parse_markdown(&item.content)
     } else {
@@ -514,6 +529,9 @@ pub fn classify_board_thumbnail(item: &BoardItem) -> BoardThumbnailKind {
         matches!(b, MarkdownBlock::CodeBlock { lang: Some(lang), .. }
             if lang.trim().eq_ignore_ascii_case("mermaid"))
     });
+    if ct == "image" {
+        return BoardThumbnailKind::Image;
+    }
     if matches!(ct.as_str(), "mermaid" | "svg" | "drawio") || has_mermaid_fence {
         return BoardThumbnailKind::Diagram;
     }
@@ -549,7 +567,9 @@ pub fn board_thumbnail_sublabel(item: &BoardItem) -> String {
             BoardThumbnailKind::Table => "MD · Table",
             BoardThumbnailKind::Diagram => "MD · Mermaid",
             BoardThumbnailKind::Code => "MD · Code",
-            BoardThumbnailKind::UiLayout | BoardThumbnailKind::Document => "Markdown",
+            BoardThumbnailKind::UiLayout
+            | BoardThumbnailKind::Image
+            | BoardThumbnailKind::Document => "Markdown",
         }
         .to_string();
     }
@@ -1147,7 +1167,33 @@ pub fn build_export_html(item: &BoardItem, theme: &CreoTheme) -> String {
         BoardRenderMode::ChildWebView(kind) => wrap_board_html(item, kind, theme),
         BoardRenderMode::NativeGpui => {
             let vars = theme_css_variables(theme);
-            let body = if matches!(
+            let body = if item.content_type.trim().eq_ignore_ascii_case("image") {
+                let caption = item
+                    .title
+                    .as_deref()
+                    .or_else(|| {
+                        item.source_path
+                            .as_deref()
+                            .and_then(|p| std::path::Path::new(p).file_name())
+                            .and_then(|n| n.to_str())
+                    })
+                    .unwrap_or("Image");
+                if item.content.starts_with("data:image/") {
+                    format!(
+                        "<figure style=\"margin:0;display:flex;flex-direction:column;align-items:center;gap:8px\">\
+<img src=\"{}\" alt=\"{}\" style=\"display:block;max-width:100%;height:auto\">\
+<figcaption style=\"opacity:.7;font-size:12px\">{}</figcaption></figure>",
+                        escape_html(&item.content),
+                        escape_html(caption),
+                        escape_html(caption),
+                    )
+                } else {
+                    format!(
+                        "<p>{}</p>",
+                        escape_html(item.source_path.as_deref().unwrap_or(caption))
+                    )
+                }
+            } else if matches!(
                 item.content_type.trim().to_ascii_lowercase().as_str(),
                 "markdown" | "md"
             ) {
@@ -1376,6 +1422,168 @@ pub(crate) struct BoardUiState {
     pub(crate) text_cache: SelectableTextCache,
     pub(crate) webview_host: Rc<RefCell<BoardWebViewHost>>,
     pub(crate) drawio: DrawioBoardState,
+    /// 現在 Board で表示中の image item（1 枚だけ保持し、切替・閉鎖時に原寸を解放する）
+    pub(crate) image_viewer: BoardImageState,
+    /// ピン失敗・daemon エラー等の控えめなインライン通知（閉じるか次の board_updated で消える）
+    pub(crate) notice: Option<String>,
+}
+
+/// Board の `image` item を GPUI で直接描く状態（表示中の 1 枚だけを保持）。
+#[derive(Default)]
+pub(crate) struct BoardImageState {
+    pub(crate) item_id: Option<String>,
+    /// `board_update` による `source_path` / `thumb` 変更を検知する署名 `(source_path, hash(content))`
+    pub(crate) item_signature: Option<(Option<String>, u64)>,
+    pub(crate) file_key: Option<crate::chat::media::ImageFileKey>,
+    pub(crate) last_checked: Option<std::time::Instant>,
+    pub(crate) generation: u64,
+    pub(crate) loading: bool,
+    pub(crate) status: BoardImageStatus,
+}
+
+#[derive(Default, Clone)]
+pub(crate) enum BoardImageStatus {
+    #[default]
+    Empty,
+    /// 元ファイルから原寸で表示中
+    Original(Arc<gpui::Image>),
+    /// 元ファイルが無いため縮小版 `thumb` で表示中
+    ThumbFallback(Arc<gpui::Image>),
+    /// 元ファイル・`thumb` のどちらも表示できない
+    Unavailable(String),
+}
+
+impl BoardImageStatus {
+    fn into_image(self) -> Option<Arc<gpui::Image>> {
+        match self {
+            Self::Original(img) | Self::ThumbFallback(img) => Some(img),
+            Self::Empty | Self::Unavailable(_) => None,
+        }
+    }
+}
+
+fn board_image_item_signature(item: &BoardItem) -> (Option<String>, u64) {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    item.content.hash(&mut hasher);
+    (item.source_path.clone(), hasher.finish())
+}
+
+impl BoardImageState {
+    /// 保持している画像を返し、進行中の古いロードも世代更新で無効化する。
+    /// 呼び出し側（[`BoardUiState::clear_image_viewer`]）は返った画像に `remove_asset(cx)` を呼ぶ。
+    pub(crate) fn clear(&mut self) -> Option<Arc<gpui::Image>> {
+        if self.item_id.is_none()
+            && self.item_signature.is_none()
+            && self.file_key.is_none()
+            && !self.loading
+            && matches!(self.status, BoardImageStatus::Empty)
+        {
+            return None;
+        }
+        self.item_id = None;
+        self.item_signature = None;
+        self.file_key = None;
+        self.last_checked = None;
+        self.loading = false;
+        self.generation = self.generation.wrapping_add(1);
+        std::mem::replace(&mut self.status, BoardImageStatus::Empty).into_image()
+    }
+
+    pub(crate) fn replace_status(&mut self, next: BoardImageStatus) -> Option<Arc<gpui::Image>> {
+        std::mem::replace(&mut self.status, next).into_image()
+    }
+}
+
+/// Board 画像の元ファイル更新チェック間隔（同パス上書きの反映）。
+const BOARD_IMAGE_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+enum BoardImageLoadOutcome {
+    Unchanged,
+    Loaded {
+        file_key: Option<crate::chat::media::ImageFileKey>,
+        status: BoardImageStatus,
+    },
+}
+
+fn render_board_image_body(status: &BoardImageStatus, theme: &CreoTheme) -> AnyElement {
+    let stage = |image: Arc<gpui::Image>, banner: Option<&'static str>| {
+        let mut col = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden();
+        if let Some(note) = banner {
+            col = col.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .px(logical_px(tokens::SPACING_S))
+                    .py(logical_px(4.0))
+                    .bg(to_rgba(theme.surface_bg_subtle))
+                    .border_b_1()
+                    .border_color(to_rgba(theme.surface_border_subtle))
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(theme.text_tertiary))
+                    .child(note),
+            );
+        }
+        col.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .p(logical_px(tokens::SPACING_M))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(img(image).size_full().object_fit(ObjectFit::Contain)),
+        )
+        .into_any_element()
+    };
+
+    match status {
+        BoardImageStatus::Original(image) => stage(Arc::clone(image), None),
+        BoardImageStatus::ThumbFallback(image) => stage(
+            Arc::clone(image),
+            Some("元ファイルが見つからないため縮小版を表示しています"),
+        ),
+        BoardImageStatus::Unavailable(reason) => div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .p(logical_px(tokens::SPACING_L))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w(logical_px(420.0))
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(theme.text_tertiary))
+                    .child(SharedString::from(reason.clone())),
+            )
+            .into_any_element(),
+        BoardImageStatus::Empty => div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .p(logical_px(tokens::SPACING_L))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(theme.text_tertiary))
+                    .child("画像を読み込み中…"),
+            )
+            .into_any_element(),
+    }
 }
 
 /// draw.io item の閲覧状態（ページ選択・書き出し結果・元ファイルの最新内容）。
@@ -1423,6 +1631,8 @@ impl BoardUiState {
             text_cache: SelectableTextCache::default(),
             webview_host: Rc::new(RefCell::new(BoardWebViewHost::new(rt_handle))),
             drawio: DrawioBoardState::default(),
+            image_viewer: BoardImageState::default(),
+            notice: None,
         }
     }
 
@@ -1436,6 +1646,13 @@ impl BoardUiState {
 
     pub(crate) fn teardown(&self) {
         self.webview_host.borrow_mut().teardown();
+    }
+
+    /// 表示中の Board 画像と GPUI のデコード済みアセットキャッシュ（`App::loading_assets`）を解放する。
+    pub(crate) fn clear_image_viewer(&mut self, cx: &mut gpui::App) {
+        if let Some(old) = self.image_viewer.clear() {
+            old.remove_asset(cx);
+        }
     }
 }
 
@@ -1610,6 +1827,31 @@ fn render_thumbnail_figure(kind: BoardThumbnailKind, theme: &CreoTheme) -> gpui:
                         .child(node()),
                 )
         }
+        BoardThumbnailKind::Image => div()
+            .w(logical_px(28.0))
+            .h(logical_px(20.0))
+            .rounded(logical_px(2.0))
+            .border_1()
+            .border_color(to_rgba(ink))
+            .p(logical_px(2.5))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .child(
+                div()
+                    .w(logical_px(5.0))
+                    .h(logical_px(5.0))
+                    .rounded_full()
+                    .bg(to_rgba(ink)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap(logical_px(2.0))
+                    .child(thumb_bar(10.0, 5.0, faint))
+                    .child(thumb_bar(9.0, 8.0, ink)),
+            ),
         BoardThumbnailKind::UiLayout => div()
             .flex()
             .gap(logical_px(2.0))
@@ -1829,7 +2071,18 @@ pub(crate) fn render_board_pane(
         }
     };
 
+    // image: 選択中かつ Board が開いていれば表示中 1 枚だけ原寸を読み（無ければ thumb）、離れたら即解放する。
+    match selected.as_ref() {
+        Some(item) if shell.board_ui.open && item.content_type.eq_ignore_ascii_case("image") => {
+            shell.sync_board_image_for_item(item, cx);
+        }
+        _ => {
+            shell.board_ui.clear_image_viewer(cx);
+        }
+    }
+
     let overlay_open = shell.chat_ui.new_pane_menu_open
+        || shell.chat_ui.media_lightbox.is_some()
         || shell.lane_switcher.open
         || shell.settings_panel.is_open();
     let can_show_webview = should_show_child_webview(
@@ -1881,20 +2134,42 @@ pub(crate) fn render_board_pane(
             );
     }
 
-    if let Some(ref item) = selected {
-        let copy_id = item.id.clone();
-        let copy_content = item.content.clone();
-        let copied = shell.board_ui.copied_item_id.as_deref() == Some(item.id.as_str());
+    if let Some(ref item) = selected
+        && item.content_type.eq_ignore_ascii_case("image")
+        && let Some(path) = item.source_path.clone()
+    {
+        let open_path = std::path::PathBuf::from(path);
         actions = actions.child(
-            CreoButton::new("board-copy-btn", if copied { "Copied" } else { "Copy" })
+            CreoButton::new("board-image-open", "外部で開く")
                 .variant(CreoButtonVariant::Ghost)
                 .size(CreoButtonSize::S)
-                .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy_content.clone()));
-                    shell.board_ui.copied_item_id = Some(copy_id.clone());
-                    cx.notify();
+                .on_click(cx.listener(move |shell, _ev, _win, _cx| {
+                    shell.open_local_file_externally(open_path.clone());
                 })),
         );
+    }
+
+    if let Some(ref item) = selected {
+        let is_image = item.content_type.eq_ignore_ascii_case("image");
+        let copy_target = if is_image {
+            item.source_path.clone()
+        } else {
+            Some(item.content.clone())
+        };
+        if let Some(copy_content) = copy_target {
+            let copy_id = item.id.clone();
+            let copied = shell.board_ui.copied_item_id.as_deref() == Some(item.id.as_str());
+            actions = actions.child(
+                CreoButton::new("board-copy-btn", if copied { "Copied" } else { "Copy" })
+                    .variant(CreoButtonVariant::Ghost)
+                    .size(CreoButtonSize::S)
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_content.clone()));
+                        shell.board_ui.copied_item_id = Some(copy_id.clone());
+                        cx.notify();
+                    })),
+            );
+        }
 
         let export_item = item.clone();
         actions = actions.child(
@@ -2192,6 +2467,9 @@ pub(crate) fn render_board_pane(
             )
             .into_any_element(),
         Some(item) => match classify_render_mode(&item) {
+            BoardRenderMode::NativeGpui if item.content_type.eq_ignore_ascii_case("image") => {
+                render_board_image_body(&shell.board_ui.image_viewer.status, &theme)
+            }
             BoardRenderMode::NativeGpui => {
                 shell.board_ui.text_cache.begin_frame();
                 let content_el = if matches!(
@@ -2352,6 +2630,47 @@ pub(crate) fn render_board_pane(
     };
 
     container = container.child(header);
+    if let Some(notice) = shell.board_ui.notice.clone() {
+        container = container.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .px(logical_px(tokens::SPACING_S))
+                .py(logical_px(tokens::SPACING_XS))
+                .bg(to_rgba(theme.surface_bg_subtle))
+                .border_b_1()
+                .border_color(to_rgba(theme.semantic_error))
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .text_color(to_rgba(theme.semantic_error))
+                        .child(SharedString::from(notice)),
+                )
+                .child(
+                    div()
+                        .id("board-notice-dismiss")
+                        .role(Role::Button)
+                        .aria_label("通知を閉じる")
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .child(
+                            CreoIcon::new(CreoIconName::Close)
+                                .size(CreoIconSize::Xs)
+                                .color(to_hsla(theme.text_tertiary)),
+                        )
+                        .on_click(cx.listener(|shell, _ev, _win, cx| {
+                            shell.board_ui.notice = None;
+                            cx.notify();
+                        })),
+                ),
+        );
+    }
     if let Some(strip) = history_strip {
         container = container.child(strip);
     }
@@ -2413,8 +2732,124 @@ impl VpShell {
         self.board_ui.open = false;
         self.board_ui.confirm_clear = false;
         self.ui.board_open = false;
+        self.board_ui.clear_image_viewer(cx);
         self.board_ui.hide_webview();
         cx.notify();
+    }
+
+    /// Board で選択中の `image` item について、表示中の 1 枚だけ原寸（元ファイル）または縮小版（thumb）を
+    /// blocking pool で読み込む。同パス上書きや `board_update` 変更時は古い GPUI アセットを解放して差し替える。
+    pub(crate) fn sync_board_image_for_item(&mut self, item: &BoardItem, cx: &mut Context<Self>) {
+        let sig = board_image_item_signature(item);
+        let same_item_and_sig = self.board_ui.image_viewer.item_id.as_deref()
+            == Some(item.id.as_str())
+            && self.board_ui.image_viewer.item_signature.as_ref() == Some(&sig);
+        if same_item_and_sig {
+            if self.board_ui.image_viewer.loading {
+                return;
+            }
+            let due = self
+                .board_ui
+                .image_viewer
+                .last_checked
+                .is_none_or(|t| t.elapsed() >= BOARD_IMAGE_RECHECK_INTERVAL);
+            if !due || item.source_path.is_none() {
+                return;
+            }
+        } else {
+            self.board_ui.clear_image_viewer(cx);
+            self.board_ui.image_viewer.item_id = Some(item.id.clone());
+            self.board_ui.image_viewer.item_signature = Some(sig);
+        }
+
+        self.board_ui.image_viewer.loading = true;
+        self.board_ui.image_viewer.last_checked = Some(std::time::Instant::now());
+        self.board_ui.image_viewer.generation =
+            self.board_ui.image_viewer.generation.wrapping_add(1);
+        let generation = self.board_ui.image_viewer.generation;
+        let item_id = item.id.clone();
+        let source_path = item.source_path.clone();
+        let thumb = item.content.clone();
+        let already_thumb_fallback = same_item_and_sig
+            && matches!(
+                self.board_ui.image_viewer.status,
+                BoardImageStatus::ThumbFallback(_)
+            );
+        let prev_key = if same_item_and_sig
+            && matches!(
+                self.board_ui.image_viewer.status,
+                BoardImageStatus::Original(_)
+            ) {
+            self.board_ui.image_viewer.file_key.clone()
+        } else {
+            None
+        };
+
+        let job = self.runtime.rt_handle.spawn_blocking(move || {
+            if let Some(ref path_str) = source_path {
+                let path = std::path::Path::new(path_str);
+                if let Some(ref existing_key) = prev_key
+                    && crate::chat::media::image_file_key(path).ok().as_ref() == Some(existing_key)
+                {
+                    return BoardImageLoadOutcome::Unchanged;
+                }
+                if let Ok((key, image)) = crate::chat::media::load_local_image_for_display(path) {
+                    return BoardImageLoadOutcome::Loaded {
+                        file_key: Some(key),
+                        status: BoardImageStatus::Original(image),
+                    };
+                }
+            }
+            if already_thumb_fallback {
+                return BoardImageLoadOutcome::Unchanged;
+            }
+            match crate::chat::media::decode_image_data_uri(&thumb) {
+                Ok(image) => BoardImageLoadOutcome::Loaded {
+                    file_key: None,
+                    status: BoardImageStatus::ThumbFallback(image),
+                },
+                Err(reason) => BoardImageLoadOutcome::Loaded {
+                    file_key: None,
+                    status: BoardImageStatus::Unavailable(format!(
+                        "画像を表示できません（元ファイル不在・縮小版なし: {reason}）"
+                    )),
+                },
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            let outcome = job.await;
+            let _ = this.update(cx, |shell, cx| {
+                let viewer = &mut shell.board_ui.image_viewer;
+                if viewer.generation != generation
+                    || viewer.item_id.as_deref() != Some(item_id.as_str())
+                {
+                    return;
+                }
+                viewer.loading = false;
+                viewer.last_checked = Some(std::time::Instant::now());
+                match outcome {
+                    Ok(BoardImageLoadOutcome::Unchanged) => {}
+                    Ok(BoardImageLoadOutcome::Loaded { file_key, status }) => {
+                        viewer.file_key = file_key;
+                        if let Some(old) = viewer.replace_status(status) {
+                            old.remove_asset(cx);
+                        }
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        viewer.file_key = None;
+                        if let Some(old) = viewer.replace_status(BoardImageStatus::Unavailable(
+                            format!("画像の読み込みが中断されました: {e}"),
+                        )) {
+                            old.remove_asset(cx);
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn cycle_board_width_mode(&mut self, cx: &mut Context<Self>) {
@@ -2772,24 +3207,34 @@ impl VpShell {
         let job = self
             .runtime
             .rt_handle
-            .spawn_blocking(move || std::fs::read_to_string(&read_path));
+            .spawn_blocking(move || prepare_drawio_pin(&read_path));
         cx.spawn(async move |this, cx| {
-            let xml = match job.await {
-                Ok(Ok(xml)) => xml,
-                Ok(Err(e)) => {
-                    tracing::warn!(path = %full_path.display(), %e, "drawio を読めません");
-                    return;
-                }
-                Err(e) => {
-                    tracing::warn!(%e, "drawio 読み込みが中断されました");
-                    return;
-                }
-            };
-            let title = full_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned());
-            let body = drawio_show_body(&xml, &full_path, title, lane_arg);
+            let result = job.await;
             let _ = this.update(cx, |shell, cx| {
+                let (canonical_path, xml) = match result {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(e)) => {
+                        tracing::warn!(path = %full_path.display(), %e, "drawio を読めません");
+                        shell.board_ui.notice = Some(format!(
+                            "Board へ送れませんでした（{}）: {e}",
+                            crate::chat::media::display_file_name(&full_path)
+                        ));
+                        shell.open_board(cx);
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::warn!(%e, "drawio 読み込みが中断されました");
+                        shell.board_ui.notice =
+                            Some(format!("draw.io の読み込みが中断されました: {e}"));
+                        shell.open_board(cx);
+                        return;
+                    }
+                };
+                shell.board_ui.notice = None;
+                let title = canonical_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned());
+                let body = drawio_show_body(&xml, &canonical_path, title, lane_arg);
                 // 新しい item へ cursor が移るので、lane の手動選択は外して追従させる。
                 shell.board_ui.selected_item_by_lane.remove(&lane_addr);
                 crate::app::dispatch_window_event(
@@ -2805,6 +3250,28 @@ impl VpShell {
         })
         .detach();
     }
+}
+
+/// `.drawio` ピン前に UNC を拒否し、`drawio::validate_source_path` で canonicalize・種別検証してから読む。
+fn prepare_drawio_pin(path: &std::path::Path) -> Result<(std::path::PathBuf, String), String> {
+    if crate::chat::media::is_unc_path(path) {
+        return Err(format!(
+            "UNC / ネットワーク path は Board へ送れません: {}",
+            path.display()
+        ));
+    }
+    let canonical = crate::drawio::validate_source_path(path)?;
+    if crate::chat::media::is_unc_path(&canonical) {
+        return Err(format!(
+            "UNC / ネットワーク path は Board へ送れません: {}",
+            canonical.display()
+        ));
+    }
+    let bytes =
+        crate::chat::media::read_capped(&canonical, crate::chat::media::MAX_BOARD_HTML_BYTES)?;
+    let xml = String::from_utf8(bytes)
+        .map_err(|e| format!("UTF-8 として読めません（{}）: {e}", canonical.display()))?;
+    Ok((canonical, xml))
 }
 
 /// daemon `show` に渡す drawio の RepoMessage（`protocol::RepoMessage::Show` + `Content::Drawio` の wire 形）。
@@ -3371,6 +3838,74 @@ mod tests {
         assert!(
             state.page_by_item.contains_key("keep") && !state.page_by_item.contains_key("gone")
         );
+    }
+
+    #[test]
+    fn image_board_item_renders_natively_and_never_uses_data_uri_as_label() {
+        let mut item = sample_item("img-1", "image", "data:image/png;base64,AAAA");
+        item.source_path = Some("/tmp/shots/01-dark.png".into());
+        assert_eq!(classify_render_mode(&item), BoardRenderMode::NativeGpui);
+        assert_eq!(content_type_badge(&item), "Image");
+        assert_eq!(classify_board_thumbnail(&item), BoardThumbnailKind::Image);
+        assert_eq!(board_thumbnail_sublabel(&item), "Image");
+        let label = item_label(&item, 0);
+        assert_eq!(label, "#1 01-dark.png");
+        assert!(!label.contains("data:image"));
+
+        let html = build_export_html(&item, &CreoTheme::MINT_DARK);
+        assert!(html.contains("<img src=\"data:image/png;base64,AAAA\""));
+        assert!(!html.contains("<pre><code>"));
+    }
+
+    #[test]
+    fn board_image_state_clear_releases_image_and_advances_generation() {
+        let mut state = BoardImageState::default();
+        let before_gen = state.generation;
+        let orig = Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            vec![1, 2, 3],
+        ));
+        state.item_id = Some("img-1".into());
+        state.item_signature = Some((None, 42));
+        state.loading = true;
+        state.status = BoardImageStatus::Original(Arc::clone(&orig));
+        let released = state.clear().expect("remove_asset 対象の画像を返す");
+        assert!(Arc::ptr_eq(&released, &orig));
+        assert!(state.item_id.is_none());
+        assert!(state.item_signature.is_none());
+        assert!(!state.loading);
+        assert!(matches!(state.status, BoardImageStatus::Empty));
+        assert_ne!(state.generation, before_gen);
+        assert!(state.clear().is_none(), "2 回目の clear は no-op");
+
+        // item_signature は thumb や source_path の変化を検出する
+        let a = sample_item("img-1", "image", "data:image/png;base64,AAAA");
+        let b = sample_item("img-1", "image", "data:image/png;base64,BBBB");
+        assert_ne!(
+            board_image_item_signature(&a),
+            board_image_item_signature(&b)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_drawio_pin_rejects_symlink_to_non_drawio() {
+        let dir = std::env::temp_dir().join(format!("vp-drawio-pin-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = dir.join("secret.txt");
+        std::fs::write(&secret, "TOP SECRET").unwrap();
+        let fake = dir.join("evil.drawio");
+        std::os::unix::fs::symlink(&secret, &fake).unwrap();
+        assert!(prepare_drawio_pin(&fake).is_err());
+
+        let real = dir.join("ok.drawio");
+        std::fs::write(&real, DRAWIO_XML).unwrap();
+        let (canonical, xml) = prepare_drawio_pin(&real).unwrap();
+        assert!(canonical.ends_with("ok.drawio"));
+        assert_eq!(xml, DRAWIO_XML);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
