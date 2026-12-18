@@ -80,6 +80,77 @@ pub fn check_drawio_source_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Board に載せる image thumb（data URI）の 1 枚あたり最大バイト数（1 MiB）。
+/// app↔daemon の Unison 1 メッセージ 8 MiB 上限に対して余裕を保つ。
+pub const MAX_BOARD_IMAGE_THUMB_BYTES: usize = 1024 * 1024;
+
+/// Board で扱う画像ファイル拡張子か（`.png` / `.jpg` / `.jpeg` / `.webp` / `.svg`、大文字小文字不問）。
+/// `.drawio.svg` は draw.io 側を優先して除外する。
+pub fn is_image_path(path: &str) -> bool {
+    if is_drawio_path(path) {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    let base = lower.rsplit(['/', '\\']).next().unwrap_or("");
+    let Some((stem, ext)) = base.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty() && matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "svg")
+}
+
+/// image item に保存してよい source_path か（絶対 path・制御文字無し・画像拡張子）。
+/// daemon の `show` と MCP `show` が使う。
+pub fn check_image_source_path(path: &str) -> Result<(), String> {
+    if path.chars().any(char::is_control) {
+        return Err("source_path に制御文字は使えません".to_string());
+    }
+    if !std::path::Path::new(path).is_absolute() {
+        return Err(format!(
+            "source_path は絶対 path で指定してください: {path}"
+        ));
+    }
+    if !is_image_path(path) {
+        return Err(format!(
+            "source_path は画像ファイル（png / jpg / jpeg / webp / svg）に限ります: {path}"
+        ));
+    }
+    Ok(())
+}
+
+/// image item の縮小版 `thumb` が安全な data URI かつ上限以内か検証する。
+pub fn check_image_thumb(thumb: &str) -> Result<(), String> {
+    if thumb.len() > MAX_BOARD_IMAGE_THUMB_BYTES {
+        return Err(format!(
+            "image thumb が上限（{} バイト）を超えています: {} バイト",
+            MAX_BOARD_IMAGE_THUMB_BYTES,
+            thumb.len()
+        ));
+    }
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "data:image/png;base64,",
+        "data:image/jpeg;base64,",
+        "data:image/webp;base64,",
+        "data:image/gif;base64,",
+        "data:image/svg+xml;base64,",
+    ];
+    let Some(rest) = ALLOWED_PREFIXES
+        .iter()
+        .find_map(|prefix| thumb.strip_prefix(prefix))
+    else {
+        return Err(
+            "image thumb は許可された data:image/<type>;base64,... 形式に限ります".to_string(),
+        );
+    };
+    if rest.is_empty()
+        || !rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return Err("image thumb の base64 部分が不正です".to_string());
+    }
+    Ok(())
+}
+
 /// draw.io の図らしい本文か（`<mxfile` / `<mxGraphModel` を含む）。ファイルを読んで貼る時の取り違え防止。
 pub fn looks_like_drawio(body: &str) -> bool {
     body.contains("<mxfile") || body.contains("<mxGraphModel")
@@ -94,6 +165,10 @@ pub fn content_from_format(format: &str, body: String, source_path: Option<Strin
         "drawio" => Content::Drawio {
             xml: body,
             source_path,
+        },
+        "image" => Content::Image {
+            source_path,
+            thumb: body,
         },
         _ => Content::Markdown(body),
     }
@@ -241,6 +316,42 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+        match content_from_format(
+            "image",
+            "data:image/png;base64,AAAA".into(),
+            Some("/tmp/a.png".into()),
+        ) {
+            Content::Image { source_path, thumb } => {
+                assert_eq!(source_path.as_deref(), Some("/tmp/a.png"));
+                assert_eq!(thumb, "data:image/png;base64,AAAA");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn image_source_path_and_thumb_validation() {
+        assert!(is_image_path("/tmp/shot.png"));
+        assert!(is_image_path("/tmp/SHOT.WEBP"));
+        assert!(!is_image_path("/tmp/a.drawio.svg"));
+        assert!(!is_image_path("/tmp/.png"));
+        assert!(!is_image_path("/tmp/a.html"));
+
+        assert!(check_image_source_path("/tmp/shot.png").is_ok());
+        assert!(check_image_source_path("rel/shot.png").is_err());
+        assert!(check_image_source_path("/tmp/evil.command").is_err());
+        assert!(check_image_source_path("/tmp/a\0b.png").is_err());
+
+        assert!(check_image_thumb("data:image/png;base64,AAAA").is_ok());
+        assert!(check_image_thumb("data:image/jpeg;base64,abcd1234+/=").is_ok());
+        assert!(check_image_thumb("data:text/html;base64,AAAA").is_err());
+        assert!(check_image_thumb("data:image/png;base64,").is_err());
+        assert!(check_image_thumb("data:image/png;base64,bad!char").is_err());
+        let oversized = format!(
+            "data:image/png;base64,{}",
+            "A".repeat(MAX_BOARD_IMAGE_THUMB_BYTES)
+        );
+        assert!(check_image_thumb(&oversized).is_err());
     }
 
     #[test]

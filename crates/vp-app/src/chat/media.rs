@@ -6,27 +6,58 @@
 //!   - [`local_path_from_reference`]: リンク先 / 画像 src をローカル絶対 path にする（UNC・NUL・遠隔 host を拒否）
 //!   - [`extract_local_file_refs`]: Markdown 本文から参照を出現順・path 重複は先勝ちで集める
 //!   - [`media_shelf_entries`]: 棚に出すもの（実在する Image / Drawio / Html）だけに絞る
-//!   - [`image_board_html`] / [`html_show_body`]: Board の `show` に渡す形を作る
+//!   - [`build_board_image_thumb_data_uri`] / [`decode_image_data_uri`] / [`image_show_body`] / [`html_show_body`]:
+//!     Board の `show`（`Content::Image` / `Content::Html`）とフォールバック thumb 復元
 //!   - [`default_open_command`]: OS 既定アプリで開くコマンド
 //! - Actions（I/O。UI スレッドで呼ばない）:
-//!   - [`read_capped`] / [`open_with_default_app`]
+//!   - [`read_capped`] / [`image_file_key`] / [`load_local_image_for_display`] / [`load_shelf_thumbnail`] / [`open_with_default_app`]
 
 use std::ffi::OsString;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, TextMergeStream};
 use serde_json::Value;
 
+use super::thumb_cache::{
+    build_scaled_png, decode_safe_raster, gpui_image_from_png, inspect_safe_raster_header,
+};
 use crate::ui::buffer::{MarkdownLinkTarget, classify_markdown_link, find_bare_file_urls};
 
 /// 1 メッセージの棚に並べる上限（巨大なログ貼り付けで棚が画面を埋めないように）。
 pub const MAX_SHELF_ENTRIES: usize = 12;
 
-/// Board へ画像を送るときの元ファイル上限（base64 で約 4/3 倍になって daemon へ渡る）。
-pub const MAX_BOARD_IMAGE_BYTES: u64 = 12 * 1024 * 1024;
+/// 原寸表示・縮小生成のためにローカル画像ファイルを読む時の安全上限（64 MiB）。
+pub const MAX_DISPLAY_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// SVG をそのまま読み込むときの上限（4 MiB）。
+pub const MAX_SVG_DISPLAY_BYTES: u64 = 4 * 1024 * 1024;
+
+/// メディア棚カードの縮小サムネイル長辺（カード幅 200px・Retina 2x 考慮で 320px）。
+pub const SHELF_THUMB_MAX_SIDE_PX: u32 = 320;
+
+/// Board へ送る `Content::Image.thumb` の長辺目安。
+pub const BOARD_IMAGE_THUMB_MAX_SIDE_PX: u32 = 1280;
+
+/// Board へ送る `Content::Image.thumb`（data URI）の目標サイズ（384 KiB）。
+/// PNG で超える写真系は JPEG へ落として複数枚ピンでも Unison 8 MiB 上限へ余裕を残す。
+pub const BOARD_IMAGE_THUMB_TARGET_BYTES: usize = 384 * 1024;
+
+/// Board へ送る `Content::Image.thumb`（data URI）の厳格上限（daemon 側 `MAX_BOARD_IMAGE_THUMB_BYTES` と同一 = 1 MiB）。
+pub const MAX_BOARD_IMAGE_THUMB_DATA_URI_BYTES: usize = 1024 * 1024;
 
 /// Board へ HTML を送るときの上限。
 pub const MAX_BOARD_HTML_BYTES: u64 = 4 * 1024 * 1024;
+
+/// ファイルの内容同一性を判定する軽量キー（同パス上書き時のキャッシュ無効化に使う）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ImageFileKey {
+    pub path: PathBuf,
+    pub modified: Option<SystemTime>,
+    pub len: u64,
+}
 
 /// ローカルファイルの種類（Chat のメディア棚と Board 連携の振り分け）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -147,7 +178,14 @@ pub fn extract_local_file_refs(md: &str) -> Vec<LocalFileRef> {
         match event {
             Event::Start(Tag::CodeBlock(_)) => in_code_block = true,
             Event::End(TagEnd::CodeBlock) => in_code_block = false,
-            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                // 通常リンクは `file://` のみ拾う（クリック時の `open_markdown_link` と対象を一致させる）
+                if let MarkdownLinkTarget::FilePath { path, .. } = classify_markdown_link(&dest_url)
+                {
+                    push(path);
+                }
+            }
+            Event::Start(Tag::Image { dest_url, .. }) => {
                 if let Some(path) = local_path_from_reference(&dest_url) {
                     push(path);
                 }
@@ -193,31 +231,189 @@ pub fn display_file_name(path: &Path) -> String {
     )
 }
 
-fn escape_html(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
+fn is_svg_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
 }
 
-/// Board に画像を出す HTML 断片。Board の HTML WebView の CSP は `img-src data: blob:` なので
-/// `file://` ではなく data URI で埋め込む（native の Markdown 描画は画像を描かない）。
+fn gpui_format_from_image_format(fmt: image::ImageFormat) -> Option<gpui::ImageFormat> {
+    match fmt {
+        image::ImageFormat::Png => Some(gpui::ImageFormat::Png),
+        image::ImageFormat::Jpeg => Some(gpui::ImageFormat::Jpeg),
+        image::ImageFormat::WebP => Some(gpui::ImageFormat::Webp),
+        image::ImageFormat::Gif => Some(gpui::ImageFormat::Gif),
+        _ => None,
+    }
+}
+
+fn rgba_to_rgb_over_white(rgba: &image::RgbaImage) -> image::RgbImage {
+    let mut rgb = image::RgbImage::new(rgba.width(), rgba.height());
+    for (x, y, px) in rgba.enumerate_pixels() {
+        let [r, g, b, a] = px.0;
+        let alpha = u16::from(a);
+        let inv = 255 - alpha;
+        let blend = |c: u8| ((u16::from(c) * alpha + 255 * inv + 127) / 255) as u8;
+        rgb.put_pixel(x, y, image::Rgb([blend(r), blend(g), blend(b)]));
+    }
+    rgb
+}
+
+fn encode_jpeg_data_uri(img: &image::DynamicImage, max_side: u32, quality: u8) -> Option<String> {
+    use base64::Engine as _;
+    let scaled = if img.width() > max_side || img.height() > max_side {
+        img.resize(max_side, max_side, image::imageops::FilterType::CatmullRom)
+    } else {
+        img.clone()
+    };
+    let rgb = rgba_to_rgb_over_white(&scaled.into_rgba8());
+    let mut out = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+    encoder.encode_image(&rgb).ok()?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(out);
+    Some(format!("data:image/jpeg;base64,{b64}"))
+}
+
+/// Board の `Content::Image.thumb` 用に縮小 data URI を作る（calculation）。
+///
+/// - SVG はそのまま `data:image/svg+xml;base64,…` にする（1 MiB 上限）。
+/// - ラスタ画像は [`decode_safe_raster`] の爆弾ガード（8192px / 256 MiB）を通し、長辺 1280px 以下に
+///   縮小した PNG を作る。384 KiB を超える写真系は JPEG へ段階的に落として 1 MiB 以内へ収める。
+pub fn build_board_image_thumb_data_uri(path: &Path, bytes: &[u8]) -> Result<String, String> {
+    use base64::Engine as _;
+    if bytes.is_empty() {
+        return Err(format!("空の画像ファイルです: {}", path.display()));
+    }
+    if is_svg_path(path) {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let uri = format!("data:image/svg+xml;base64,{b64}");
+        if uri.len() > MAX_BOARD_IMAGE_THUMB_DATA_URI_BYTES {
+            return Err(format!(
+                "SVG が Board サムネイル上限（{} KiB）を超えています",
+                MAX_BOARD_IMAGE_THUMB_DATA_URI_BYTES / 1024
+            ));
+        }
+        return Ok(uri);
+    }
+
+    let decoded = decode_safe_raster(bytes, MAX_DISPLAY_IMAGE_BYTES as usize).ok_or_else(|| {
+        format!(
+            "画像を安全にデコードできません（非対応形式・壊れたデータ・または 8192px 超）: {}",
+            path.display()
+        )
+    })?;
+    let scaled = if decoded.width() > BOARD_IMAGE_THUMB_MAX_SIDE_PX
+        || decoded.height() > BOARD_IMAGE_THUMB_MAX_SIDE_PX
+    {
+        decoded.resize(
+            BOARD_IMAGE_THUMB_MAX_SIDE_PX,
+            BOARD_IMAGE_THUMB_MAX_SIDE_PX,
+            image::imageops::FilterType::CatmullRom,
+        )
+    } else {
+        decoded
+    };
+    let mut png_out = Vec::new();
+    if image::DynamicImage::ImageRgba8(scaled.to_rgba8())
+        .write_to(&mut Cursor::new(&mut png_out), image::ImageFormat::Png)
+        .is_ok()
+    {
+        let uri = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png_out)
+        );
+        if uri.len() <= BOARD_IMAGE_THUMB_TARGET_BYTES {
+            return Ok(uri);
+        }
+    }
+
+    for (side, quality) in [(BOARD_IMAGE_THUMB_MAX_SIDE_PX, 82), (960, 78), (640, 72)] {
+        if let Some(uri) = encode_jpeg_data_uri(&scaled, side, quality)
+            && uri.len() <= BOARD_IMAGE_THUMB_TARGET_BYTES
+        {
+            return Ok(uri);
+        }
+    }
+    // 極めて高周波な画像でも 1 MiB の厳格上限に収まる最小縮小を試す
+    if let Some(uri) = encode_jpeg_data_uri(&scaled, 512, 65)
+        && uri.len() <= MAX_BOARD_IMAGE_THUMB_DATA_URI_BYTES
+    {
+        return Ok(uri);
+    }
+    Err(format!(
+        "縮小サムネイルを上限内に収められませんでした: {}",
+        path.display()
+    ))
+}
+
+/// Board の `Content::Image.thumb` data URI を [`gpui::Image`] へ安全にデコードする（calculation）。
+pub fn decode_image_data_uri(uri: &str) -> Result<Arc<gpui::Image>, String> {
+    use base64::Engine as _;
+    if uri.is_empty() {
+        return Err("サムネイルデータが空です".to_string());
+    }
+    if uri.len() > MAX_BOARD_IMAGE_THUMB_DATA_URI_BYTES {
+        return Err("サムネイルデータが上限を超えています".to_string());
+    }
+    let (expected_svg, rest) = if let Some(r) = uri.strip_prefix("data:image/svg+xml;base64,") {
+        (true, r)
+    } else if let Some(r) = [
+        "data:image/png;base64,",
+        "data:image/jpeg;base64,",
+        "data:image/webp;base64,",
+        "data:image/gif;base64,",
+    ]
+    .iter()
+    .find_map(|p| uri.strip_prefix(p))
+    {
+        (false, r)
+    } else {
+        return Err("未対応の画像 data URI 形式です".to_string());
+    };
+
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(rest.as_bytes())
+        .map_err(|e| format!("base64 デコード失敗: {e}"))?;
+    if bytes.is_empty() {
+        return Err("画像データが空です".to_string());
+    }
+    if expected_svg {
+        return Ok(Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Svg,
+            bytes,
+        )));
+    }
+    let (fmt, _, _) = inspect_safe_raster_header(&bytes, MAX_BOARD_IMAGE_THUMB_DATA_URI_BYTES)
+        .ok_or_else(|| "画像ヘッダの検証に失敗しました".to_string())?;
+    let gpui_fmt = gpui_format_from_image_format(fmt)
+        .ok_or_else(|| "未対応の画像フォーマットです".to_string())?;
+    Ok(Arc::new(gpui::Image::from_bytes(gpui_fmt, bytes)))
+}
+
+/// daemon `show` に渡す画像の RepoMessage（`protocol::RepoMessage::Show` + `Content::Image` の wire 形）。
 #[must_use]
-pub fn image_board_html(file_name: &str, mime: &str, base64: &str) -> String {
-    let name = escape_html(file_name);
-    format!(
-        "<figure style=\"margin:0;display:flex;flex-direction:column;align-items:center;gap:8px\">\
-<img src=\"data:{mime};base64,{base64}\" alt=\"{name}\" style=\"display:block;max-width:100%;height:auto\">\
-<figcaption style=\"font:12px system-ui,sans-serif;opacity:.7\">{name}</figcaption></figure>"
-    )
+pub fn image_show_body(
+    source_path: &Path,
+    thumb: String,
+    title: Option<String>,
+    lane: Option<String>,
+) -> Value {
+    let mut body = serde_json::json!({
+        "type": "show",
+        "pane_id": "main",
+        "content": { "image": {
+            "source_path": source_path.to_string_lossy(),
+            "thumb": thumb,
+        } },
+        "append": false,
+    });
+    if let Some(title) = title {
+        body["title"] = Value::String(title);
+    }
+    if let Some(lane) = lane {
+        body["lane"] = Value::String(lane);
+    }
+    body
 }
 
 /// daemon `show` に渡す HTML の RepoMessage（`protocol::RepoMessage::Show` + `Content::Html` の wire 形）。
@@ -236,6 +432,81 @@ pub fn html_show_body(html: String, title: Option<String>, lane: Option<String>)
         body["lane"] = Value::String(lane);
     }
     body
+}
+
+/// ファイルの更新時刻・サイズからキャッシュキーを取る（I/O。UI スレッドで呼ばない）。
+pub fn image_file_key(path: &Path) -> Result<ImageFileKey, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("通常ファイルではありません: {}", path.display()));
+    }
+    Ok(ImageFileKey {
+        path: path.to_path_buf(),
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
+/// ローカル画像を原寸表示用の [`gpui::Image`] として安全に読み込む（I/O。UI スレッドで呼ばない）。
+///
+/// GPUI の永久 `ImageAssetLoader` キャッシュ（`img(PathBuf)`）を避け、表示中の間だけ保持・解放できる
+/// `Arc<gpui::Image>` と [`ImageFileKey`] を返す。
+pub fn load_local_image_for_display(
+    path: &Path,
+) -> Result<(ImageFileKey, Arc<gpui::Image>), String> {
+    let key = image_file_key(path)?;
+    if is_svg_path(path) {
+        let bytes = read_capped(path, MAX_SVG_DISPLAY_BYTES)?;
+        if bytes.is_empty() {
+            return Err(format!("空の SVG ファイルです: {}", path.display()));
+        }
+        return Ok((
+            key,
+            Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, bytes)),
+        ));
+    }
+    let bytes = read_capped(path, MAX_DISPLAY_IMAGE_BYTES)?;
+    let (fmt, _, _) = inspect_safe_raster_header(&bytes, MAX_DISPLAY_IMAGE_BYTES as usize)
+        .ok_or_else(|| {
+            format!(
+                "画像を読み込めません（非対応形式・壊れたデータ・または 8192px 超）: {}",
+                path.display()
+            )
+        })?;
+    let gpui_fmt = gpui_format_from_image_format(fmt)
+        .ok_or_else(|| format!("未対応の画像フォーマットです: {}", path.display()))?;
+    Ok((key, Arc::new(gpui::Image::from_bytes(gpui_fmt, bytes))))
+}
+
+/// メディア棚カード用の縮小サムネイルを作る（I/O。UI スレッドで呼ばない）。
+///
+/// ラスタ画像は [`build_scaled_png`]（8192px 爆弾ガード付き）で長辺 [`SHELF_THUMB_MAX_SIDE_PX`] へ縮小し、
+/// 棚に原寸バイト列を常駐させない。
+pub fn load_shelf_thumbnail(path: &Path) -> Result<(ImageFileKey, Arc<gpui::Image>), String> {
+    let key = image_file_key(path)?;
+    if is_svg_path(path) {
+        let bytes = read_capped(path, MAX_SVG_DISPLAY_BYTES)?;
+        if bytes.is_empty() {
+            return Err(format!("空の SVG ファイルです: {}", path.display()));
+        }
+        return Ok((
+            key,
+            Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, bytes)),
+        ));
+    }
+    let bytes = read_capped(path, MAX_DISPLAY_IMAGE_BYTES)?;
+    let png = build_scaled_png(
+        &bytes,
+        SHELF_THUMB_MAX_SIDE_PX,
+        MAX_DISPLAY_IMAGE_BYTES as usize,
+    )
+    .ok_or_else(|| {
+        format!(
+            "サムネイルを作成できません（非対応形式・壊れたデータ・または 8192px 超）: {}",
+            path.display()
+        )
+    })?;
+    Ok((key, gpui_image_from_png(&png)))
 }
 
 /// OS 既定アプリで開くコマンド（実行ファイルと引数）。path は 1 引数で渡し、shell は通さない。
@@ -485,12 +756,106 @@ mod tests {
     }
 
     #[test]
-    fn image_board_html_embeds_data_uri_and_escapes_name() {
-        let html = image_board_html("a\"<b>.png", "image/png", "QUJD");
-        assert!(html.contains("src=\"data:image/png;base64,QUJD\""));
-        assert!(html.contains("a&quot;&lt;b&gt;.png"));
-        assert!(!html.contains("file://"));
-        assert!(!html.contains("<b>"));
+    fn board_image_thumb_downscales_and_decodes_roundtrip() {
+        let mut raw = Vec::new();
+        image::RgbaImage::from_pixel(2400, 1200, image::Rgba([20, 140, 200, 255]))
+            .write_to(&mut Cursor::new(&mut raw), image::ImageFormat::Png)
+            .unwrap();
+        let uri = build_board_image_thumb_data_uri(&p("/tmp/shot.png"), &raw).unwrap();
+        assert!(
+            uri.starts_with("data:image/png;base64,") || uri.starts_with("data:image/jpeg;base64,")
+        );
+        assert!(uri.len() <= MAX_BOARD_IMAGE_THUMB_DATA_URI_BYTES);
+        let decoded = decode_image_data_uri(&uri).unwrap();
+        let (w, h) = image::ImageReader::new(Cursor::new(&decoded.bytes))
+            .with_guessed_format()
+            .unwrap()
+            .into_dimensions()
+            .unwrap();
+        assert!(w <= BOARD_IMAGE_THUMB_MAX_SIDE_PX && h <= BOARD_IMAGE_THUMB_MAX_SIDE_PX);
+        assert_eq!(w, BOARD_IMAGE_THUMB_MAX_SIDE_PX);
+        assert_eq!(h, BOARD_IMAGE_THUMB_MAX_SIDE_PX / 2);
+    }
+
+    #[test]
+    fn board_image_thumb_accepts_svg_and_rejects_bad_data_uri() {
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"></svg>";
+        let uri = build_board_image_thumb_data_uri(&p("/tmp/a.svg"), svg).unwrap();
+        assert!(uri.starts_with("data:image/svg+xml;base64,"));
+        assert!(decode_image_data_uri(&uri).is_ok());
+        assert!(decode_image_data_uri("data:text/html;base64,AAAA").is_err());
+        assert!(decode_image_data_uri("").is_err());
+    }
+
+    #[test]
+    fn image_show_body_matches_repo_message_show_wire() {
+        let body = image_show_body(
+            &p("/tmp/shot.png"),
+            "data:image/png;base64,AAAA".into(),
+            Some("shot.png".into()),
+            Some("feat".into()),
+        );
+        assert_eq!(body["type"], "show");
+        assert_eq!(body["pane_id"], "main");
+        assert_eq!(body["content"]["image"]["source_path"], "/tmp/shot.png");
+        assert_eq!(
+            body["content"]["image"]["thumb"],
+            "data:image/png;base64,AAAA"
+        );
+        assert_eq!(body["append"], false);
+        assert_eq!(body["title"], "shot.png");
+        assert_eq!(body["lane"], "feat");
+    }
+
+    #[test]
+    fn load_shelf_thumbnail_shrinks_and_tracks_file_key() {
+        let dir = std::env::temp_dir().join(format!("vp-media-thumb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("big.png");
+        let mut raw = Vec::new();
+        image::RgbaImage::from_pixel(1600, 800, image::Rgba([90, 200, 120, 255]))
+            .write_to(&mut Cursor::new(&mut raw), image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&file, &raw).unwrap();
+
+        let (key1, thumb) = load_shelf_thumbnail(&file).unwrap();
+        let (w, h) = image::ImageReader::new(Cursor::new(&thumb.bytes))
+            .with_guessed_format()
+            .unwrap()
+            .into_dimensions()
+            .unwrap();
+        assert_eq!(
+            (w, h),
+            (SHELF_THUMB_MAX_SIDE_PX, SHELF_THUMB_MAX_SIDE_PX / 2)
+        );
+
+        let (key_full, full) = load_local_image_for_display(&file).unwrap();
+        assert_eq!(key1, key_full);
+        let (fw, fh) = image::ImageReader::new(Cursor::new(&full.bytes))
+            .with_guessed_format()
+            .unwrap()
+            .into_dimensions()
+            .unwrap();
+        assert_eq!((fw, fh), (1600, 800));
+
+        // 同じパスを別サイズで上書きするとキーが変わる
+        let mut raw2 = Vec::new();
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([10, 10, 10, 255]))
+            .write_to(&mut Cursor::new(&mut raw2), image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&file, &raw2).unwrap();
+        let key2 = image_file_key(&file).unwrap();
+        assert_ne!(key1, key2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_ignores_plain_absolute_link_but_accepts_plain_absolute_image() {
+        let refs = extract_local_file_refs("[lbl](/s/plain-link.png) ![alt](/s/plain-img.png)");
+        let paths: Vec<_> = refs.iter().map(|r| r.path.clone()).collect();
+        assert_eq!(paths, vec![p("/s/plain-img.png")]);
     }
 
     #[test]

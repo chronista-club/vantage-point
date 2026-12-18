@@ -917,7 +917,12 @@ impl VpShell {
                 AppEvent::CanvasMessage { message, .. } => {
                     if message.get("type").and_then(|v| v.as_str()) == Some("board_updated") {
                         self.board_ui.selected_item_by_lane.clear();
+                        self.board_ui.notice = None;
                     }
+                }
+                AppEvent::BoardMutateFailed { method, error } => {
+                    self.board_ui.notice =
+                        Some(format!("Board 操作（{method}）に失敗しました: {error}"));
                 }
                 AppEvent::BoardReadResult { .. } => {
                     self.board_ui.selected_item_by_lane.clear();

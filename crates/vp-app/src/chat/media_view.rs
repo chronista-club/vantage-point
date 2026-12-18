@@ -7,11 +7,12 @@
 //! - draw.io / HTML: ファイル名 + Board / 外部で開く のコンパクトなチップ
 //! - ライトボックス: 画像本体 + ファイル名 + Board へ送る / 外部で開く / 閉じる。Esc・背景クリックで閉じる
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use creo_ui_gpui::{
     CreoIcon, CreoIconName, CreoIconSize, CreoTheme, logical_px, to_hsla, to_rgba, tokens,
@@ -22,9 +23,11 @@ use gpui::{
 };
 
 use super::media::{
-    LocalFileKind, LocalFileRef, MAX_BOARD_HTML_BYTES, MAX_BOARD_IMAGE_BYTES,
-    classify_local_file_kind, display_file_name, extract_local_file_refs, html_show_body,
-    image_board_html, image_mime, media_shelf_entries, open_with_default_app, read_capped,
+    ImageFileKey, LocalFileKind, LocalFileRef, MAX_BOARD_HTML_BYTES, MAX_DISPLAY_IMAGE_BYTES,
+    build_board_image_thumb_data_uri, classify_local_file_kind, display_file_name,
+    extract_local_file_refs, html_show_body, image_file_key, image_show_body,
+    load_local_image_for_display, load_shelf_thumbnail, media_shelf_entries, open_with_default_app,
+    read_capped,
 };
 use crate::ui::VpShell;
 
@@ -36,6 +39,113 @@ const CARD_HEADER_H_PX: f32 = 22.0;
 const ICON_BTN_PX: f32 = 18.0;
 /// 棚キャッシュの上限（超えたら丸ごと捨てて取り直す。描画中の本文だけがすぐ戻る）。
 const MAX_SHELF_CACHE_ENTRIES: usize = 4096;
+/// 棚カードの縮小サムネイル保持上限（320px PNG × 64 枚 ≈ 数 MB 程度）。
+pub const MAX_SHELF_THUMB_CACHE: usize = 64;
+/// 同パス上書き（スクショ撮り直し等）を検知する再照合間隔。
+const SHELF_THUMB_RECHECK_INTERVAL: Duration = Duration::from_secs(2);
+
+struct ShelfThumbEntry {
+    file_key: Option<ImageFileKey>,
+    image: Option<Arc<gpui::Image>>,
+    checked_at: Instant,
+}
+
+/// メディア棚カード用の有界縮小サムネイルキャッシュ（key = path、内容照合 = `ImageFileKey`）。
+///
+/// `gpui::img(PathBuf)` の永久・原寸キャッシュを使わず、UI スレッド外で安全に縮小した `Arc<gpui::Image>`
+/// だけを上限付きで保持する。
+#[derive(Default)]
+pub struct MediaThumbCache {
+    entries: HashMap<PathBuf, ShelfThumbEntry>,
+    order: VecDeque<PathBuf>,
+    in_flight: HashSet<PathBuf>,
+}
+
+impl MediaThumbCache {
+    #[must_use]
+    pub fn get(&self, path: &Path) -> Option<Arc<gpui::Image>> {
+        self.entries
+            .get(path)
+            .and_then(|entry| entry.image.as_ref().map(Arc::clone))
+    }
+
+    #[must_use]
+    pub fn needs_refresh(&self, path: &Path, now: Instant) -> bool {
+        if self.in_flight.contains(path) {
+            return false;
+        }
+        match self.entries.get(path) {
+            None => true,
+            Some(entry) => {
+                now.saturating_duration_since(entry.checked_at) >= SHELF_THUMB_RECHECK_INTERVAL
+            }
+        }
+    }
+
+    pub fn begin_refresh(&mut self, path: &Path) -> Option<ImageFileKey> {
+        self.in_flight.insert(path.to_path_buf());
+        self.entries
+            .get(path)
+            .and_then(|entry| entry.file_key.clone())
+    }
+
+    pub fn finish_unchanged(&mut self, path: &Path, now: Instant) {
+        self.in_flight.remove(path);
+        if let Some(entry) = self.entries.get_mut(path) {
+            entry.checked_at = now;
+        }
+    }
+
+    pub fn finish_loaded(
+        &mut self,
+        path: PathBuf,
+        file_key: Option<ImageFileKey>,
+        image: Option<Arc<gpui::Image>>,
+        now: Instant,
+    ) {
+        self.in_flight.remove(&path);
+        self.order.retain(|p| p != &path);
+        while self.entries.len() >= MAX_SHELF_THUMB_CACHE && !self.entries.contains_key(&path) {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(path.clone());
+        self.entries.insert(
+            path,
+            ShelfThumbEntry {
+                file_key,
+                image,
+                checked_at: now,
+            },
+        );
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// ライトボックスの表示状態（開いている間だけ原寸を持ち、閉じたら `None` で解放する）。
+pub struct MediaLightboxState {
+    pub path: PathBuf,
+    pub generation: u64,
+    pub image: MediaLightboxImage,
+}
+
+pub enum MediaLightboxImage {
+    Loading,
+    Ready(Arc<gpui::Image>),
+    Failed(String),
+}
 
 /// 本文ごとのメディア棚キャッシュ（key = 描画 prefix、値 = 本文 hash と棚）。
 pub type MediaShelfCache = HashMap<String, (u64, Rc<Vec<LocalFileRef>>)>;
@@ -117,16 +227,25 @@ pub struct OriginalImageStore {
     entries: std::collections::VecDeque<(Arc<gpui::Image>, Arc<gpui::Image>)>,
 }
 
-/// 元画像を残す件数（1 枚 5 MiB 上限 × この件数がメモリの上限の目安）。
-pub const MAX_ORIGINAL_IMAGES: usize = 24;
+/// 元画像を残す件数上限（縮小版を常駐し、拡大用の元画像は直近だけに絞る）。
+pub const MAX_ORIGINAL_IMAGES: usize = 8;
+/// 元画像の合計エンコードバイト数上限（32 MiB。これを超えたら古い方から手放す）。
+pub const MAX_ORIGINAL_IMAGE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 
 impl OriginalImageStore {
     pub fn remember(&mut self, thumb: Arc<gpui::Image>, original: Arc<gpui::Image>) {
         self.entries.retain(|(t, _)| !Arc::ptr_eq(t, &thumb));
-        if self.entries.len() >= MAX_ORIGINAL_IMAGES {
+        self.entries.push_back((thumb, original));
+        while self.entries.len() > MAX_ORIGINAL_IMAGES
+            || (self.entries.len() > 1 && self.total_bytes() > MAX_ORIGINAL_IMAGE_TOTAL_BYTES)
+        {
             self.entries.pop_front();
         }
-        self.entries.push_back((thumb, original));
+    }
+
+    #[must_use]
+    pub fn total_bytes(&self) -> usize {
+        self.entries.iter().map(|(_, o)| o.bytes.len()).sum()
     }
 
     #[must_use]
@@ -256,6 +375,7 @@ fn action_icons(
 fn render_image_card(
     id_base: &str,
     path: &Path,
+    thumb: Option<Arc<gpui::Image>>,
     theme: &CreoTheme,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
@@ -279,6 +399,21 @@ fn render_image_card(
                 .child(SharedString::from(name.clone())),
         )
         .children(action_icons(id_base, path, theme, cx));
+    let visual: AnyElement = match thumb {
+        Some(image) => img(image)
+            .size_full()
+            .object_fit(ObjectFit::Contain)
+            .into_any_element(),
+        None => div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+            .text_color(to_rgba(theme.text_tertiary))
+            .child("…")
+            .into_any_element(),
+    };
     let image = div()
         .id(SharedString::from(format!("{id_base}-img")))
         .role(gpui::Role::Button)
@@ -289,11 +424,7 @@ fn render_image_card(
         .on_click(cx.listener(move |shell, _ev, window, cx| {
             shell.open_media_lightbox(lightbox_path.clone(), window, cx);
         }))
-        .child(
-            img(path.to_path_buf())
-                .size_full()
-                .object_fit(ObjectFit::Contain),
-        );
+        .child(visual);
     div()
         .flex_shrink_0()
         .w(logical_px(CARD_W_PX))
@@ -351,6 +482,7 @@ fn render_file_chip(
 
 /// メッセージ直下のメディア棚。棚が空なら `None`（余白を足さない）。
 pub(crate) fn render_media_shelf(
+    shell: &mut VpShell,
     refs: &[LocalFileRef],
     id_prefix: &str,
     theme: &CreoTheme,
@@ -374,7 +506,8 @@ pub(crate) fn render_media_shelf(
     for (idx, file) in refs.iter().enumerate() {
         let id_base = format!("media:{id_prefix}:{idx}");
         if file.kind == LocalFileKind::Image {
-            images = images.child(render_image_card(&id_base, &file.path, theme, cx));
+            let thumb = shell.resolve_shelf_thumbnail(&file.path, cx);
+            images = images.child(render_image_card(&id_base, &file.path, thumb, theme, cx));
             has_images = true;
         } else {
             files = files.child(render_file_chip(&id_base, file, theme, cx));
@@ -431,7 +564,36 @@ pub(crate) fn render_media_lightbox(
     shell: &mut VpShell,
     cx: &mut Context<VpShell>,
 ) -> Option<AnyElement> {
-    let path = shell.chat_ui.media_lightbox.clone()?;
+    let (path, image_el) = {
+        let lb = shell.chat_ui.media_lightbox.as_ref()?;
+        let path = lb.path.clone();
+        let theme = shell.creo_theme(cx);
+        let el: AnyElement = match &lb.image {
+            MediaLightboxImage::Ready(image) => img(Arc::clone(image))
+                .size_full()
+                .object_fit(ObjectFit::Contain)
+                .into_any_element(),
+            MediaLightboxImage::Loading => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child("画像を読み込み中…")
+                .into_any_element(),
+            MediaLightboxImage::Failed(err) => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.semantic_error))
+                .child(SharedString::from(err.clone()))
+                .into_any_element(),
+        };
+        (path, el)
+    };
     // native の Board WebView は GPUI の上に描かれるので、開いている間は隠す
     shell.board_ui.hide_webview();
     let theme = shell.creo_theme(cx);
@@ -517,7 +679,7 @@ pub(crate) fn render_media_lightbox(
                 .min_h_0()
                 .w_full()
                 .p(logical_px(tokens::SPACING_S))
-                .child(img(path).size_full().object_fit(ObjectFit::Contain)),
+                .child(image_el),
         );
 
     let mut scrim = div()
@@ -556,8 +718,75 @@ pub(crate) fn render_media_lightbox(
     Some(scrim.into_any_element())
 }
 
+enum ShelfThumbRefreshOutcome {
+    Unchanged,
+    Loaded(ImageFileKey, Arc<gpui::Image>),
+    Failed,
+}
+
 impl VpShell {
-    /// 画像をライトボックスで拡大する（Esc・背景クリックで閉じる）。
+    /// 棚カード用の縮小サムネイルをキャッシュから返す。未生成または再照合間隔を過ぎていれば
+    /// UI スレッド外（blocking pool）で `(path, mtime, size)` を確認・生成し、完了時に再描画する。
+    pub(crate) fn resolve_shelf_thumbnail(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<gpui::Image>> {
+        let now = Instant::now();
+        let cached = self.chat_ui.media_thumb_cache.get(path);
+        if self.chat_ui.media_thumb_cache.needs_refresh(path, now) {
+            let prev_key = self.chat_ui.media_thumb_cache.begin_refresh(path);
+            let target_path = path.to_path_buf();
+            let job_path = target_path.clone();
+            let job = self.runtime.rt_handle.spawn_blocking(move || {
+                if let Some(ref existing) = prev_key
+                    && image_file_key(&job_path).ok().as_ref() == Some(existing)
+                {
+                    return ShelfThumbRefreshOutcome::Unchanged;
+                }
+                match load_shelf_thumbnail(&job_path) {
+                    Ok((key, image)) => ShelfThumbRefreshOutcome::Loaded(key, image),
+                    Err(_) => ShelfThumbRefreshOutcome::Failed,
+                }
+            });
+            cx.spawn(async move |this, cx| {
+                let outcome = job.await;
+                let _ = this.update(cx, |shell, cx| {
+                    let done_at = Instant::now();
+                    match outcome {
+                        Ok(ShelfThumbRefreshOutcome::Unchanged) => {
+                            shell
+                                .chat_ui
+                                .media_thumb_cache
+                                .finish_unchanged(&target_path, done_at);
+                        }
+                        Ok(ShelfThumbRefreshOutcome::Loaded(key, image)) => {
+                            shell.chat_ui.media_thumb_cache.finish_loaded(
+                                target_path,
+                                Some(key),
+                                Some(image),
+                                done_at,
+                            );
+                            cx.notify();
+                        }
+                        Ok(ShelfThumbRefreshOutcome::Failed) | Err(_) => {
+                            shell.chat_ui.media_thumb_cache.finish_loaded(
+                                target_path,
+                                None,
+                                None,
+                                done_at,
+                            );
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+        cached
+    }
+
+    /// 画像をライトボックスで拡大する（開いている間だけ原寸を読み、閉じたら解放する）。
     pub(crate) fn open_media_lightbox(
         &mut self,
         path: PathBuf,
@@ -568,7 +797,38 @@ impl VpShell {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         self.chat_ui.media_lightbox_focus = Some(focus);
-        self.chat_ui.media_lightbox = Some(path);
+        self.chat_ui.media_lightbox_gen = self.chat_ui.media_lightbox_gen.wrapping_add(1);
+        let generation = self.chat_ui.media_lightbox_gen;
+        let load_path = path.clone();
+        self.chat_ui.media_lightbox = Some(MediaLightboxState {
+            path,
+            generation,
+            image: MediaLightboxImage::Loading,
+        });
+        let job = self
+            .runtime
+            .rt_handle
+            .spawn_blocking(move || load_local_image_for_display(&load_path));
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |shell, cx| {
+                let Some(lb) = shell.chat_ui.media_lightbox.as_mut() else {
+                    return;
+                };
+                if lb.generation != generation {
+                    return;
+                }
+                lb.image = match result {
+                    Ok(Ok((_, image))) => MediaLightboxImage::Ready(image),
+                    Ok(Err(err)) => MediaLightboxImage::Failed(err),
+                    Err(err) => {
+                        MediaLightboxImage::Failed(format!("読み込みが中断されました: {err}"))
+                    }
+                };
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -594,7 +854,7 @@ impl VpShell {
     ///
     /// - draw.io → 既存の [`Self::pin_drawio_file_to_board`]（`content_type = drawio` + `source_path`）
     /// - HTML → 中身を読んで `content_type = html`
-    /// - 画像 → data URI の `<img>` を `html` で（Board の HTML WebView の CSP は `img-src data: blob:`）
+    /// - 画像 → `Content::Image { source_path, thumb }`（元ファイル path + 長辺 1280px 縮小 thumb）
     pub(crate) fn pin_local_file_to_board(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let kind = classify_local_file_kind(&path);
         if kind == LocalFileKind::Drawio {
@@ -615,32 +875,40 @@ impl VpShell {
         let read_path = path.clone();
         let job = self.runtime.rt_handle.spawn_blocking(move || {
             let title = display_file_name(&read_path);
-            let html = if kind == LocalFileKind::Html {
+            if kind == LocalFileKind::Html {
                 let bytes = read_capped(&read_path, MAX_BOARD_HTML_BYTES)?;
-                String::from_utf8_lossy(&bytes).into_owned()
+                let html = String::from_utf8_lossy(&bytes).into_owned();
+                Ok::<_, String>(html_show_body(html, Some(title), lane_arg))
             } else {
-                use base64::Engine as _;
-                let mime = image_mime(&read_path)
-                    .ok_or_else(|| format!("画像の種類が分かりません: {}", read_path.display()))?;
-                let bytes = read_capped(&read_path, MAX_BOARD_IMAGE_BYTES)?;
-                let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-                image_board_html(&title, mime, &b64)
-            };
-            Ok::<_, String>(html_show_body(html, Some(title), lane_arg))
+                let source_path = dunce::canonicalize(&read_path).unwrap_or(read_path);
+                let bytes = read_capped(&source_path, MAX_DISPLAY_IMAGE_BYTES)?;
+                let thumb = build_board_image_thumb_data_uri(&source_path, &bytes)?;
+                Ok::<_, String>(image_show_body(&source_path, thumb, Some(title), lane_arg))
+            }
         });
         cx.spawn(async move |this, cx| {
-            let body = match job.await {
-                Ok(Ok(body)) => body,
-                Ok(Err(e)) => {
-                    tracing::warn!(path = %path.display(), %e, "Board へ送れませんでした");
-                    return;
-                }
-                Err(e) => {
-                    tracing::warn!(%e, "Board への読み込みが中断されました");
-                    return;
-                }
-            };
+            let result = job.await;
             let _ = this.update(cx, |shell, cx| {
+                let body = match result {
+                    Ok(Ok(body)) => body,
+                    Ok(Err(e)) => {
+                        tracing::warn!(path = %path.display(), %e, "Board へ送れませんでした");
+                        shell.board_ui.notice = Some(format!(
+                            "Board へ送れませんでした（{}）: {e}",
+                            display_file_name(&path)
+                        ));
+                        shell.open_board(cx);
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::warn!(%e, "Board への読み込みが中断されました");
+                        shell.board_ui.notice =
+                            Some(format!("Board への読み込みが中断されました: {e}"));
+                        shell.open_board(cx);
+                        return;
+                    }
+                };
+                shell.board_ui.notice = None;
                 // 新しい item へ cursor が移るので、lane の手動選択は外して追従させる。
                 shell.board_ui.selected_item_by_lane.remove(&lane_addr);
                 crate::app::dispatch_window_event(
@@ -749,5 +1017,46 @@ mod zoom_tests {
         // 同じサムネイルを覚え直しても重複しない
         store.remember(Arc::clone(thumbs.last().unwrap()), image(0));
         assert_eq!(store.len(), MAX_ORIGINAL_IMAGES);
+    }
+
+    #[test]
+    fn store_evicts_oldest_when_total_bytes_exceed_cap() {
+        let mut store = OriginalImageStore::default();
+        let big = |seed: u8| {
+            Arc::new(gpui::Image::from_bytes(
+                gpui::ImageFormat::Png,
+                vec![seed; MAX_ORIGINAL_IMAGE_TOTAL_BYTES / 2 + 1024],
+            ))
+        };
+        let t1 = image(1);
+        let t2 = image(2);
+        store.remember(Arc::clone(&t1), big(1));
+        store.remember(Arc::clone(&t2), big(2));
+        assert_eq!(
+            store.len(),
+            1,
+            "合計バイト上限を超えたら古い元画像を解放する"
+        );
+        assert!(store.original_for(&t1).is_none());
+        assert!(store.original_for(&t2).is_some());
+    }
+
+    #[test]
+    fn media_thumb_cache_bounds_entries_and_rechecks_after_interval() {
+        let mut cache = MediaThumbCache::default();
+        let now = Instant::now();
+        for i in 0..(MAX_SHELF_THUMB_CACHE + 5) {
+            let p = PathBuf::from(format!("/tmp/thumb-{i}.png"));
+            cache.finish_loaded(p, None, Some(image(i as u8)), now);
+        }
+        assert_eq!(cache.len(), MAX_SHELF_THUMB_CACHE);
+        assert!(
+            cache.get(Path::new("/tmp/thumb-0.png")).is_none(),
+            "最古から追い出す"
+        );
+        let newest = PathBuf::from(format!("/tmp/thumb-{}.png", MAX_SHELF_THUMB_CACHE + 4));
+        assert!(cache.get(&newest).is_some());
+        assert!(!cache.needs_refresh(&newest, now));
+        assert!(cache.needs_refresh(&newest, now + SHELF_THUMB_RECHECK_INTERVAL));
     }
 }

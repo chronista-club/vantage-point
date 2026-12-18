@@ -427,6 +427,10 @@ fn restored_pane_content(content_type: Option<&str>, content: String) -> Content
             xml: content,
             source_path: None,
         },
+        Some("image") => Content::Image {
+            source_path: None,
+            thumb: content,
+        },
         _ => Content::Markdown(content),
     }
 }
@@ -441,6 +445,13 @@ mod restored_pane_content_tests {
             Content::Drawio { xml, source_path } => {
                 assert_eq!(xml, "<mxfile/>");
                 assert!(source_path.is_none());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match restored_pane_content(Some("image"), "data:image/png;base64,AAAA".into()) {
+            Content::Image { source_path, thumb } => {
+                assert!(source_path.is_none());
+                assert_eq!(thumb, "data:image/png;base64,AAAA");
             }
             other => panic!("unexpected {other:?}"),
         }

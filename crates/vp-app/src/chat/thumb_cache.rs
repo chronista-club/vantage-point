@@ -78,14 +78,14 @@ fn is_supported_raster_format(format: image::ImageFormat) -> bool {
     )
 }
 
-/// Downscale raw raster image bytes (PNG / JPEG / WebP / GIF) into an 8-bit RGBA PNG
-/// whose longer side is at most [`MAX_THUMB_SIDE_PX`].
-///
-/// Returns `None` without error when the input is empty, exceeds size/dimension guards,
-/// uses an unsupported format, or fails to decode.
+/// Inspect raster image bytes without allocating full pixel buffers, enforcing size,
+/// format allowlist (PNG / JPEG / WebP / GIF), and [`MAX_SOURCE_SIDE_PX`] guards.
 #[must_use]
-pub fn build_thumbnail_png(bytes: &[u8]) -> Option<Arc<[u8]>> {
-    if bytes.is_empty() || bytes.len() > MAX_THUMB_INPUT_BYTES {
+pub fn inspect_safe_raster_header(
+    bytes: &[u8],
+    max_input_bytes: usize,
+) -> Option<(image::ImageFormat, u32, u32)> {
+    if bytes.is_empty() || bytes.len() > max_input_bytes {
         return None;
     }
     let guessed = image::ImageReader::new(Cursor::new(bytes))
@@ -95,14 +95,19 @@ pub fn build_thumbnail_png(bytes: &[u8]) -> Option<Arc<[u8]>> {
     if !is_supported_raster_format(format) {
         return None;
     }
-
-    // Inspect header dimensions before allocating full pixel buffers.
     let (w, h) = image::ImageReader::with_format(Cursor::new(bytes), format)
         .into_dimensions()
         .ok()?;
     if w == 0 || h == 0 || w > MAX_SOURCE_SIDE_PX || h > MAX_SOURCE_SIDE_PX {
         return None;
     }
+    Some((format, w, h))
+}
+
+/// Safely decode raster image bytes with size, header-dimension, and decode-allocation guards.
+#[must_use]
+pub fn decode_safe_raster(bytes: &[u8], max_input_bytes: usize) -> Option<image::DynamicImage> {
+    let (format, _, _) = inspect_safe_raster_header(bytes, max_input_bytes)?;
 
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_SOURCE_SIDE_PX);
@@ -119,11 +124,25 @@ pub fn build_thumbnail_png(bytes: &[u8]) -> Option<Arc<[u8]>> {
     {
         return None;
     }
+    Some(decoded)
+}
 
-    let scaled = if decoded.width() > MAX_THUMB_SIDE_PX || decoded.height() > MAX_THUMB_SIDE_PX {
+/// Downscale raw raster image bytes (PNG / JPEG / WebP / GIF) into an 8-bit RGBA PNG
+/// whose longer side is at most `max_side_px`.
+#[must_use]
+pub fn build_scaled_png(
+    bytes: &[u8],
+    max_side_px: u32,
+    max_input_bytes: usize,
+) -> Option<Arc<[u8]>> {
+    if max_side_px == 0 {
+        return None;
+    }
+    let decoded = decode_safe_raster(bytes, max_input_bytes)?;
+    let scaled = if decoded.width() > max_side_px || decoded.height() > max_side_px {
         decoded.resize(
-            MAX_THUMB_SIDE_PX,
-            MAX_THUMB_SIDE_PX,
+            max_side_px,
+            max_side_px,
             image::imageops::FilterType::CatmullRom,
         )
     } else {
@@ -135,6 +154,16 @@ pub fn build_thumbnail_png(bytes: &[u8]) -> Option<Arc<[u8]>> {
         .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
         .ok()?;
     Some(Arc::from(out))
+}
+
+/// Downscale raw raster image bytes (PNG / JPEG / WebP / GIF) into an 8-bit RGBA PNG
+/// whose longer side is at most [`MAX_THUMB_SIDE_PX`].
+///
+/// Returns `None` without error when the input is empty, exceeds size/dimension guards,
+/// uses an unsupported format, or fails to decode.
+#[must_use]
+pub fn build_thumbnail_png(bytes: &[u8]) -> Option<Arc<[u8]>> {
+    build_scaled_png(bytes, MAX_THUMB_SIDE_PX, MAX_THUMB_INPUT_BYTES)
 }
 
 /// Construct a shared [`gpui::Image`] from PNG bytes.

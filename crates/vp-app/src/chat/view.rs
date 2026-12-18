@@ -656,15 +656,19 @@ pub struct ChatUiState {
     pub pill_settle: PillSettleTracker,
     /// `vp-app` 再起動・`app:swap` 後の Replay でも添付画像サムネイルを復元する軽量キャッシュ。
     pub thumb_cache: ThumbCacheStore,
-    /// ライトボックスで拡大中のローカル画像（Esc・背景クリックで閉じる）。
-    pub media_lightbox: Option<PathBuf>,
+    /// ライトボックスで拡大中のローカル画像（開いている間だけ原寸を持ち、閉じたら解放する）。
+    pub media_lightbox: Option<super::media_view::MediaLightboxState>,
+    /// ライトボックスの非同期読み込み世代（連打・閉じ後の stale 完了を無視）。
+    pub media_lightbox_gen: u64,
     /// ライトボックスが Esc を受けるためのフォーカス（開いている間だけ持つ）。
     pub media_lightbox_focus: Option<gpui::FocusHandle>,
     /// 本文ごとのメディア棚（本文が変わった時だけ取り直す）。
     pub media_shelf_cache: super::media_view::MediaShelfCache,
+    /// メディア棚カードの縮小サムネイルキャッシュ（有界・UI スレッド外生成）。
+    pub media_thumb_cache: super::media_view::MediaThumbCache,
     /// 添付画像タイルの拡大段（key = タイルの element id。無ければ Tile）。
     pub thumb_zoom: HashMap<String, super::media_view::ThumbZoom>,
-    /// 送信した添付画像の元画像（タイルを拡大した時に使う。新しい順に上限付き）。
+    /// 送信した添付画像の元画像（タイルを拡大した時に使う。新しい順に件数・総容量上限付き）。
     pub original_images: super::media_view::OriginalImageStore,
 }
 
@@ -697,8 +701,10 @@ impl Default for ChatUiState {
             pill_settle: PillSettleTracker::default(),
             thumb_cache: ThumbCacheStore::default_state_dir(),
             media_lightbox: None,
+            media_lightbox_gen: 0,
             media_lightbox_focus: None,
             media_shelf_cache: HashMap::new(),
+            media_thumb_cache: super::media_view::MediaThumbCache::default(),
             thumb_zoom: HashMap::new(),
             original_images: super::media_view::OriginalImageStore::default(),
         }
@@ -2436,6 +2442,7 @@ fn render_single_item(
                 let body = MarkdownBuffer::parse(text).render(&mut buf_ctx, cx);
                 band = band.child(body);
                 band = band.children(super::media_view::render_media_shelf(
+                    shell,
                     &shelf_refs,
                     &prefix,
                     &theme,
@@ -2497,7 +2504,7 @@ fn render_single_item(
                 .with_on_link(on_link);
             let md = MarkdownBuffer::parse(text).render(&mut buf_ctx, cx);
             let mut card = flat_trunk(&theme).child(header).child(md).children(
-                super::media_view::render_media_shelf(&shelf_refs, &prefix, &theme, cx),
+                super::media_view::render_media_shelf(shell, &shelf_refs, &prefix, &theme, cx),
             );
 
             if !codex_questions.is_empty() {

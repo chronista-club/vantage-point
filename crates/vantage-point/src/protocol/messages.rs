@@ -16,6 +16,15 @@ pub enum Content {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_path: Option<String>,
     },
+    /// ローカル画像。正本は元ファイルの `source_path`（Board は在ればそれを原寸で描く）。
+    /// `thumb` は元ファイルが無い時に出す縮小版の data URI（`data:image/png;base64,…`、
+    /// 長辺 1280px 程度・約 1 MiB まで。app↔daemon の 1 メッセージ 8 MiB 上限に届かせない）。
+    /// 旧 daemon はこの variant を知らないので `Invalid RepoMessage` で明示的に拒む。
+    Image {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_path: Option<String>,
+        thumb: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,7 +39,7 @@ pub struct BoardItem {
     // 更新時刻の無い旧 item は createdAt で表示できるよう、optional にする。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
-    /// 元ファイルの絶対 path（現状は drawio item だけが持つ）。無い item は wire から省く。
+    /// 元ファイルの絶対 path（drawio / image item が持つ）。無い item は wire から省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_path: Option<String>,
 }
@@ -137,6 +146,28 @@ mod tests {
         }
         let c: Content = serde_json::from_str(r#"{"drawio":{"xml":"<mxfile/>"}}"#).unwrap();
         let json = serde_json::to_string(&c).unwrap();
+        assert!(
+            !json.contains("source_path"),
+            "None は wire から省く: {json}"
+        );
+    }
+
+    #[test]
+    fn image_content_roundtrips_with_optional_source_path() {
+        let c: Content = serde_json::from_str(
+            r#"{"image":{"source_path":"/tmp/shot.png","thumb":"data:image/png;base64,AAAA"}}"#,
+        )
+        .unwrap();
+        match &c {
+            Content::Image { source_path, thumb } => {
+                assert_eq!(source_path.as_deref(), Some("/tmp/shot.png"));
+                assert_eq!(thumb, "data:image/png;base64,AAAA");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let without_path: Content =
+            serde_json::from_str(r#"{"image":{"thumb":"data:image/png;base64,AAAA"}}"#).unwrap();
+        let json = serde_json::to_string(&without_path).unwrap();
         assert!(
             !json.contains("source_path"),
             "None は wire から省く: {json}"
