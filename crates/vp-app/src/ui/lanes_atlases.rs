@@ -126,8 +126,9 @@ pub(crate) fn atlas_member_id_scope(atlas_key: &str) -> String {
     format!("atlas-{atlas_key}")
 }
 
-/// Atlas 枠の中に描く Repo の `⋯` メニューの鍵（calculation）。描画側（`RowScope::menu_key` に
-/// [`atlas_member_id_scope`] を渡したもの）と高さの署名（[`atlas_layout_signature`]）が同じ鍵を使うための単一正本。
+/// Atlas 枠の中に描く Repo の `⋯` メニューの鍵（calculation）。描画側は `RowScope::menu_key` に
+/// [`atlas_member_id_scope`] を区画として渡して同じ文字列を組み立てる。高さの署名（[`atlas_layout_signature`]）は
+/// これで見る（両者の一致はテストで固定）。
 #[must_use]
 pub(crate) fn atlas_frame_menu_key(atlas_key: &str, repo_path: &str) -> String {
     atlas_scope_key(&atlas_member_id_scope(atlas_key), repo_path)

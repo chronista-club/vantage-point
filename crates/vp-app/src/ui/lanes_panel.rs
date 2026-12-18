@@ -8112,6 +8112,7 @@ fn render_inline_wire_inbox(
                             .on_click(cx.listener(
                                 |shell, _ev, _win, cx| {
                                     shell.lanes_panel.open_wire_lane = None;
+                                    shell.lanes_panel.open_wire_scope = None;
                                     cx.notify();
                                 },
                             )),
@@ -8364,6 +8365,7 @@ fn render_inline_local_urls(
                             .on_click(cx.listener(
                                 |shell, _ev, _win, cx| {
                                     shell.lanes_panel.open_links_lane = None;
+                                    shell.lanes_panel.open_links_scope = None;
                                     cx.notify();
                                 },
                             )),
