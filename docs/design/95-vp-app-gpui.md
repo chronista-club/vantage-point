@@ -72,7 +72,7 @@ Wave 2〜4 の並列開発（複数 Neon sub-lane による同時実装）でフ
 | `src/ui/editor_host.rs` | `CreoEditorHost` (`vp-app#0`) による `/link` ライブレイアウト・密度・`terminal.font_size` 調整統合 | **実働** | Wave 2-B (`#1344`) / Wave 4 |
 | `src/ui/world_panel.rs` | World 拠点・Hub ノード一覧と World Lane 選択・接続操作 | **実働** | Wave 2-B (`#1344`) |
 | `src/ui/actions_panel.rs` | Actions（Todo / Atlas）一覧・編集・同期面 | **実働** | Wave 2-B (`#1344`) |
-| `src/ui/devices_panel.rs` | MIDI / LNX Gear 状態カード（`Held` / `Present` / `Offline`、所有者・revision、`.glb`/`.json` マニフェスト検証、Lease ON/OFF `CreoSwitch` + 他プロセス所有時の Takeover 確認）、MIDI Lane Pins（#1〜#8、`midi-pins.json`）、Luau スクリプト・接続ポート・直近 HW 制御フィードバック | **実働** | Wave 3 |
+| `src/ui/devices_panel.rs` | MIDI / LNX Gear 状態カード（`Held` / `Present` / `Offline`、所有者・revision、`.glb`/`.json` マニフェスト検証、Lease ON/OFF `CreoSwitch` + 他プロセス所有時の Takeover 確認。ただし `ROTO` / `LPD8` は Inspect 専用で Lease トグルを出さず `Inspect 専用` バッジと「Inspect を開く」だけを置き、旧設定で VP が握っていれば「VP から解放して Inspect へ渡す」で OFF + Inspect を開く）、MIDI Lane Pins（#1〜#8、`midi-pins.json`）、Luau スクリプト・接続ポート・直近 HW 制御フィードバック | **実働** | Wave 3 |
 | `src/ui/lane_rack.rs` | Devices パネルの `Lane` Rack（`CreoRack` 縦 + `LaneRack` / `ChannelRackLabels::vp_lane()`）。`#1..#8` ピンを 8 strip に投影し、`S` / `R` / `LANE ◀ ▶` / `SESSION ◀ ▶` / `SET` / `CYC` を VP のピン・Lane・Session・Inspector 操作へ戻す。基準の Lane は Devices に入る直前の Lane。nanoKONTROL2 の LNX 状態から Link（`Linked` / `Standby` / `Virtual`）と 1U 折りたたみを決める純粋計算を持つ | **実働** | `vp-creo-rack-integration` |
 | `src/ui/settings_panel.rs` | 開発者モード・Repo Root・Daemon 設定・アップデート確認・ユーザ既定の Creo 8 テーマ選択（`vp-app.kdl`、旧 `vp-app.toml` は自動移行） | **実働** | Wave 2-B (`#1344`) |
 
