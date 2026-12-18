@@ -1129,7 +1129,11 @@ fn ground_icon_button(
 }
 
 /// `Inspect` 見出し右隣の対象アプリチップ `[● app ▾]`。単一ターゲットは静的、複数 / 外部候補ありで picker を開く。
-fn render_inspect_target_chip(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
+fn render_inspect_target_chip(
+    shell: &VpShell,
+    expanded: bool,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
     let theme = shell.creo_theme(cx);
     let chip = shell
         .inspector_view
@@ -1165,7 +1169,8 @@ fn render_inspect_target_chip(shell: &VpShell, cx: &mut Context<VpShell>) -> Any
                 .truncate()
                 .child(SharedString::from(chip.label.clone())),
         );
-    if chip.clickable {
+    // 畳み中は pane が描かれず picker の開閉が見えないので、静的チップのままにする。
+    if chip.clickable && expanded {
         let hover_bg = to_rgba(theme.surface_bg_emphasis);
         el = el
             .role(Role::Button)
@@ -1400,7 +1405,8 @@ fn render_drawer(
                             .child(tab.label()),
                     )
                     .children(
-                        (tab == RrailTab::Inspector).then(|| render_inspect_target_chip(shell, cx)),
+                        (tab == RrailTab::Inspector)
+                            .then(|| render_inspect_target_chip(shell, full, cx)),
                     )
                     .child(
                         div()
