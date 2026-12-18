@@ -651,7 +651,7 @@ pub struct VpShell {
     pub(crate) settings_panel: settings_panel::SettingsPanelState,
     pub(crate) world_panel: world_panel::WorldPanelState,
     pub(crate) installed_fonts: Vec<String>,
-    focus_handle: FocusHandle,
+    pub(crate) focus_handle: FocusHandle,
 }
 
 impl VpShell {
@@ -1950,6 +1950,7 @@ impl Render for VpShell {
 
         let hud_overlay = lane_hud::render_lane_switch_hud_overlay(self, lrail_width, cx);
         let switcher_overlay = lane_switcher::render_lane_switcher_overlay(self, cx);
+        let lightbox_overlay = crate::chat::media_view::render_media_lightbox(self, cx);
 
         let mut root = div()
             .id("vp-shell-root")
@@ -2065,6 +2066,9 @@ impl Render for VpShell {
         if let Some(switcher) = switcher_overlay {
             root = root.child(switcher);
         }
+        if let Some(lightbox) = lightbox_overlay {
+            root = root.child(lightbox);
+        }
 
         creo_ui_gpui::apply_creo_ui_font(root, window, cx)
     }
@@ -2074,19 +2078,35 @@ impl VpShell {
     /// Markdown 内のリンククリックを処理する。
     ///
     /// - `https://` / `http://`: 既存の [`Self::open_external_url`]（`webbrowser::open`）
-    /// - `file://`: 現在アクティブなレーンの workdir 配下の通常ファイルであれば、
-    ///   既存の [`Self::open_code_file`] で R-Rail の Code ビューアに開く
+    /// - `file://`（パーセントデコード・`#L..` 除去・UNC / NUL / 遠隔 host の拒否は
+    ///   [`buffer::classify_markdown_link`]）:
+    ///   - 画像（png / jpg / jpeg / webp / svg）→ 実在すれば VP 内のライトボックスで拡大
+    ///     （Code ビューアは画像を描けない）
+    ///   - アクティブ lane の workdir 配下 → `.drawio` は Board、それ以外は R-Rail の Code
+    ///   - workdir の外（scratch のスクショ等）→ 実在する draw.io は Board、HTML は既定アプリ。
+    ///     それ以外の種類は 1 クリックで実行させないために開かない
     pub(crate) fn open_markdown_link(
         &mut self,
         preferred_lane: Option<&str>,
         url: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        use crate::chat::media::{LocalFileKind, classify_local_file_kind};
         match buffer::classify_markdown_link(url) {
             buffer::MarkdownLinkTarget::ExternalUrl(target) => {
                 self.open_external_url(target);
             }
             buffer::MarkdownLinkTarget::FilePath { path, line } => {
+                let kind = classify_local_file_kind(&path);
+                if kind == LocalFileKind::Image {
+                    if path.is_absolute() && path.is_file() {
+                        self.open_media_lightbox(path, window, cx);
+                    } else {
+                        tracing::debug!(path = %path.display(), "markdown file:// image is not a regular file (ignored)");
+                    }
+                    return;
+                }
                 if let Some((lane_addr, rel_path)) =
                     self.resolve_file_link_in_active_lane(preferred_lane, &path)
                 {
@@ -2105,10 +2125,16 @@ impl VpShell {
                             self.open_code_file(lane_addr, rel_path, cx);
                         }
                     }
+                } else if kind.is_media() && path.is_absolute() && path.is_file() {
+                    if kind == LocalFileKind::Drawio && line.is_none() {
+                        self.pin_drawio_file_to_board(path, cx);
+                    } else {
+                        self.open_local_file_externally(path);
+                    }
                 } else {
                     tracing::debug!(
                         path = %path.display(),
-                        "markdown file:// link is outside active lane workdir or not a regular file (ignored)"
+                        "markdown file:// link is outside active lane workdir and not an openable media file (ignored)"
                     );
                 }
             }
@@ -2143,11 +2169,11 @@ impl VpShell {
         cx: &Context<Self>,
     ) -> buffer::LinkClickHandler {
         let weak = cx.weak_entity();
-        std::rc::Rc::new(move |url: &str, _window: &mut Window, cx: &mut App| {
+        std::rc::Rc::new(move |url: &str, window: &mut Window, cx: &mut App| {
             let url_owned = url.to_string();
             let lane_owned = preferred_lane.clone();
             let _ = weak.update(cx, |shell, cx| {
-                shell.open_markdown_link(lane_owned.as_deref(), &url_owned, cx);
+                shell.open_markdown_link(lane_owned.as_deref(), &url_owned, window, cx);
             });
         })
     }

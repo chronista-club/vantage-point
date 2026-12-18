@@ -656,6 +656,12 @@ pub struct ChatUiState {
     pub pill_settle: PillSettleTracker,
     /// `vp-app` 再起動・`app:swap` 後の Replay でも添付画像サムネイルを復元する軽量キャッシュ。
     pub thumb_cache: ThumbCacheStore,
+    /// ライトボックスで拡大中のローカル画像（Esc・背景クリックで閉じる）。
+    pub media_lightbox: Option<PathBuf>,
+    /// ライトボックスが Esc を受けるためのフォーカス（開いている間だけ持つ）。
+    pub media_lightbox_focus: Option<gpui::FocusHandle>,
+    /// 本文ごとのメディア棚（本文が変わった時だけ取り直す）。
+    pub media_shelf_cache: super::media_view::MediaShelfCache,
 }
 
 impl Default for ChatUiState {
@@ -686,6 +692,9 @@ impl Default for ChatUiState {
             composer_max_rows: HashMap::new(),
             pill_settle: PillSettleTracker::default(),
             thumb_cache: ThumbCacheStore::default_state_dir(),
+            media_lightbox: None,
+            media_lightbox_focus: None,
+            media_shelf_cache: HashMap::new(),
         }
     }
 }
@@ -2333,6 +2342,11 @@ fn render_single_item(
                 ));
             }
             if !text.trim().is_empty() || thumbnails.is_empty() {
+                let shelf_refs = super::media_view::shelf_refs_for(
+                    &mut shell.chat_ui.media_shelf_cache,
+                    &prefix,
+                    text,
+                );
                 let win_id = shell.gpui_window_id;
                 let mut buf_ctx = BufferRenderContext::new(&prefix, &mut shell.chat_ui.text_cache)
                     .with_window_id(win_id)
@@ -2344,6 +2358,12 @@ fn render_single_item(
                     .with_on_link(on_link);
                 let body = MarkdownBuffer::parse(text).render(&mut buf_ctx, cx);
                 band = band.child(body);
+                band = band.children(super::media_view::render_media_shelf(
+                    &shelf_refs,
+                    &prefix,
+                    &theme,
+                    cx,
+                ));
             }
             band.into_any_element()
         }
@@ -2384,6 +2404,11 @@ fn render_single_item(
                     &theme,
                 ));
 
+            let shelf_refs = super::media_view::shelf_refs_for(
+                &mut shell.chat_ui.media_shelf_cache,
+                &prefix,
+                text,
+            );
             let win_id = shell.gpui_window_id;
             let mut buf_ctx = BufferRenderContext::new(&prefix, &mut shell.chat_ui.text_cache)
                 .with_window_id(win_id)
@@ -2394,7 +2419,9 @@ fn render_single_item(
                 })
                 .with_on_link(on_link);
             let md = MarkdownBuffer::parse(text).render(&mut buf_ctx, cx);
-            let mut card = flat_trunk(&theme).child(header).child(md);
+            let mut card = flat_trunk(&theme).child(header).child(md).children(
+                super::media_view::render_media_shelf(&shelf_refs, &prefix, &theme, cx),
+            );
 
             if !codex_questions.is_empty() {
                 let mut q_box = bounded_block(div())

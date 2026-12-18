@@ -805,6 +805,30 @@ fn scan_bare_url_end(text: &str, start: usize, scheme_len: usize) -> usize {
     start + candidate.len()
 }
 
+/// 本文中の素の `file:///` URL を、自動リンク化（[`push_inline_with_autolinks`]）と
+/// 同じ境界規則で拾う。Chat のメディア棚が「本文でリンクになっているもの」と同じ集合を見るため。
+#[must_use]
+pub fn find_bare_file_urls(text: &str) -> Vec<&str> {
+    const SCHEME: &str = "file:///";
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = text[cursor..].find(SCHEME) {
+        let url_start = cursor + rel;
+        let prev_blocks = text[..url_start]
+            .chars()
+            .next_back()
+            .is_some_and(|prev| prev.is_ascii_alphanumeric() || matches!(prev, '_' | '/' | '@'));
+        let url_end = scan_bare_url_end(text, url_start, SCHEME.len());
+        if !prev_blocks && url_end > url_start + SCHEME.len() {
+            out.push(&text[url_start..url_end]);
+            cursor = url_end;
+        } else {
+            cursor = url_start + SCHEME.len();
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // MarkdownBuffer（ContentBuffer 実装）
 // ---------------------------------------------------------------------------

@@ -1830,6 +1830,7 @@ pub(crate) fn render_board_pane(
     };
 
     let overlay_open = shell.chat_ui.new_pane_menu_open
+        || shell.chat_ui.media_lightbox.is_some()
         || shell.lane_switcher.open
         || shell.settings_panel.is_open();
     let can_show_webview = should_show_child_webview(
