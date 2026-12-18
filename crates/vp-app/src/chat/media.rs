@@ -140,7 +140,12 @@ pub fn local_path_from_reference(dest: &str) -> Option<PathBuf> {
             _ => None,
         };
     }
-    if t.contains("://") || t.starts_with("//") || t.starts_with("\\\\") || t.starts_with("/\\") {
+    if t.contains("://")
+        || t.starts_with("//")
+        || t.starts_with("\\\\")
+        || t.starts_with("/\\")
+        || t.starts_with("\\/")
+    {
         return None;
     }
     // `C:` のような 1 文字以外のスキーム（`data:` / `javascript:` / `mailto:`）は弾く
@@ -245,9 +250,39 @@ pub fn is_svg_path(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
 }
 
-fn is_unc_path(path: &Path) -> bool {
+pub(crate) fn is_unc_path(path: &Path) -> bool {
     let raw = path.to_string_lossy();
-    raw.starts_with("//") || raw.starts_with("\\\\") || raw.starts_with("/\\")
+    raw.starts_with("//")
+        || raw.starts_with("\\\\")
+        || raw.starts_with("/\\")
+        || raw.starts_with("\\/")
+}
+
+/// ローカル画像を読む前の正規化・種類確認（symlink 越しに任意ファイルを読ませない）。
+fn canonicalize_local_image(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err(format!("絶対 path ではありません: {}", path.display()));
+    }
+    if is_unc_path(path) {
+        return Err(format!(
+            "UNC / ネットワーク path は読み込めません: {}",
+            path.display()
+        ));
+    }
+    let canonical = dunce::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if is_unc_path(&canonical) {
+        return Err(format!(
+            "UNC / ネットワーク path は読み込めません: {}",
+            canonical.display()
+        ));
+    }
+    if classify_local_file_kind(&canonical) != LocalFileKind::Image {
+        return Err(format!(
+            "画像ファイルではありません: {}",
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
 }
 
 fn gpui_format_from_image_format(fmt: image::ImageFormat) -> Option<gpui::ImageFormat> {
@@ -454,21 +489,20 @@ pub fn html_show_body(html: String, title: Option<String>, lane: Option<String>)
     body
 }
 
-/// ファイルの更新時刻・サイズからキャッシュキーを取る（I/O。UI スレッドで呼ばない）。
-/// UNC / ネットワーク path は自動 stat を防ぐため拒否する。
+/// ファイルの正規化 path・更新時刻・サイズからキャッシュキーを取る（I/O。UI スレッドで呼ばない）。
+/// UNC / ネットワーク path および非画像への symlink は拒否する。
 pub fn image_file_key(path: &Path) -> Result<ImageFileKey, String> {
-    if is_unc_path(path) {
+    let canonical = canonicalize_local_image(path)?;
+    let meta =
+        std::fs::metadata(&canonical).map_err(|e| format!("{}: {e}", canonical.display()))?;
+    if !meta.is_file() {
         return Err(format!(
-            "UNC / ネットワーク path は読み込めません: {}",
-            path.display()
+            "通常ファイルではありません: {}",
+            canonical.display()
         ));
     }
-    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("通常ファイルではありません: {}", path.display()));
-    }
     Ok(ImageFileKey {
-        path: path.to_path_buf(),
+        path: canonical,
         modified: meta.modified().ok(),
         len: meta.len(),
     })
@@ -482,33 +516,34 @@ pub fn load_local_image_for_display(
     path: &Path,
 ) -> Result<(ImageFileKey, Arc<gpui::Image>), String> {
     let key = image_file_key(path)?;
-    if is_svg_path(path) {
-        let bytes = read_capped(path, MAX_SVG_DISPLAY_BYTES)?;
+    let canonical = &key.path;
+    if is_svg_path(canonical) {
+        let bytes = read_capped(canonical, MAX_SVG_DISPLAY_BYTES)?;
         if bytes.is_empty() {
-            return Err(format!("空の SVG ファイルです: {}", path.display()));
+            return Err(format!("空の SVG ファイルです: {}", canonical.display()));
         }
         return Ok((
             key,
             Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, bytes)),
         ));
     }
-    let bytes = read_capped(path, MAX_DISPLAY_IMAGE_BYTES)?;
+    let bytes = read_capped(canonical, MAX_DISPLAY_IMAGE_BYTES)?;
     let (fmt, _, _) = inspect_safe_raster_header(&bytes, MAX_DISPLAY_IMAGE_BYTES as usize)
         .ok_or_else(|| {
             format!(
                 "画像を読み込めません（非対応形式・壊れたデータ・または 8192px 超）: {}",
-                path.display()
+                canonical.display()
             )
         })?;
     // IHDR だけ正常で途中切れのファイルを原寸表示へ通さないよう、blocking pool でデコード検証も行う
     if decode_safe_raster(&bytes, MAX_DISPLAY_IMAGE_BYTES as usize).is_none() {
         return Err(format!(
             "画像データが破損しているか上限を超えています: {}",
-            path.display()
+            canonical.display()
         ));
     }
     let gpui_fmt = gpui_format_from_image_format(fmt)
-        .ok_or_else(|| format!("未対応の画像フォーマットです: {}", path.display()))?;
+        .ok_or_else(|| format!("未対応の画像フォーマットです: {}", canonical.display()))?;
     Ok((key, Arc::new(gpui::Image::from_bytes(gpui_fmt, bytes))))
 }
 
@@ -518,17 +553,18 @@ pub fn load_local_image_for_display(
 /// 棚に原寸バイト列を常駐させない。
 pub fn load_shelf_thumbnail(path: &Path) -> Result<(ImageFileKey, Arc<gpui::Image>), String> {
     let key = image_file_key(path)?;
-    if is_svg_path(path) {
-        let bytes = read_capped(path, MAX_SVG_DISPLAY_BYTES)?;
+    let canonical = &key.path;
+    if is_svg_path(canonical) {
+        let bytes = read_capped(canonical, MAX_SVG_DISPLAY_BYTES)?;
         if bytes.is_empty() {
-            return Err(format!("空の SVG ファイルです: {}", path.display()));
+            return Err(format!("空の SVG ファイルです: {}", canonical.display()));
         }
         return Ok((
             key,
             Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, bytes)),
         ));
     }
-    let bytes = read_capped(path, MAX_DISPLAY_IMAGE_BYTES)?;
+    let bytes = read_capped(canonical, MAX_DISPLAY_IMAGE_BYTES)?;
     let png = build_scaled_png(
         &bytes,
         SHELF_THUMB_MAX_SIDE_PX,
@@ -537,7 +573,7 @@ pub fn load_shelf_thumbnail(path: &Path) -> Result<(ImageFileKey, Arc<gpui::Imag
     .ok_or_else(|| {
         format!(
             "サムネイルを作成できません（非対応形式・壊れたデータ・または 8192px 超）: {}",
-            path.display()
+            canonical.display()
         )
     })?;
     Ok((key, gpui_image_from_png(&png)))
@@ -590,7 +626,19 @@ pub fn open_with_default_app(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err(format!("絶対 path ではありません: {}", path.display()));
     }
+    if is_unc_path(path) {
+        return Err(format!(
+            "UNC / ネットワーク path は開けません: {}",
+            path.display()
+        ));
+    }
     let canonical = dunce::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if is_unc_path(&canonical) {
+        return Err(format!(
+            "UNC / ネットワーク path は開けません: {}",
+            canonical.display()
+        ));
+    }
     let kind = classify_local_file_kind(&canonical);
     match kind {
         LocalFileKind::Other => {
@@ -899,6 +947,7 @@ mod tests {
         assert!(image_file_key(&p("//evil/share/a.png")).is_err());
         assert!(image_file_key(&p(r"\\evil\share\a.png")).is_err());
         assert!(image_file_key(&p(r"/\evil/share/a.png")).is_err());
+        assert!(image_file_key(&p(r"\/evil/share/a.png")).is_err());
 
         let huge_svg = vec![b'a'; MAX_BOARD_SVG_SOURCE_BYTES + 1];
         assert!(build_board_image_thumb_data_uri(&p("/tmp/big.svg"), &huge_svg).is_err());
@@ -913,6 +962,22 @@ mod tests {
             .unwrap();
         std::fs::write(&trunc, &valid[..40]).unwrap();
         assert!(load_local_image_for_display(&trunc).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn image_loaders_reject_symlink_to_non_image() {
+        let dir = std::env::temp_dir().join(format!("vp-media-img-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = dir.join("secret.txt");
+        std::fs::write(&secret, "<svg>not really</svg>").unwrap();
+        let fake_svg = dir.join("fake.svg");
+        std::os::unix::fs::symlink(&secret, &fake_svg).unwrap();
+
+        assert!(load_local_image_for_display(&fake_svg).is_err());
+        assert!(load_shelf_thumbnail(&fake_svg).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

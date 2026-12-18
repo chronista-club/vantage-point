@@ -3207,24 +3207,34 @@ impl VpShell {
         let job = self
             .runtime
             .rt_handle
-            .spawn_blocking(move || std::fs::read_to_string(&read_path));
+            .spawn_blocking(move || prepare_drawio_pin(&read_path));
         cx.spawn(async move |this, cx| {
-            let xml = match job.await {
-                Ok(Ok(xml)) => xml,
-                Ok(Err(e)) => {
-                    tracing::warn!(path = %full_path.display(), %e, "drawio を読めません");
-                    return;
-                }
-                Err(e) => {
-                    tracing::warn!(%e, "drawio 読み込みが中断されました");
-                    return;
-                }
-            };
-            let title = full_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned());
-            let body = drawio_show_body(&xml, &full_path, title, lane_arg);
+            let result = job.await;
             let _ = this.update(cx, |shell, cx| {
+                let (canonical_path, xml) = match result {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(e)) => {
+                        tracing::warn!(path = %full_path.display(), %e, "drawio を読めません");
+                        shell.board_ui.notice = Some(format!(
+                            "Board へ送れませんでした（{}）: {e}",
+                            crate::chat::media::display_file_name(&full_path)
+                        ));
+                        shell.open_board(cx);
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::warn!(%e, "drawio 読み込みが中断されました");
+                        shell.board_ui.notice =
+                            Some(format!("draw.io の読み込みが中断されました: {e}"));
+                        shell.open_board(cx);
+                        return;
+                    }
+                };
+                shell.board_ui.notice = None;
+                let title = canonical_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned());
+                let body = drawio_show_body(&xml, &canonical_path, title, lane_arg);
                 // 新しい item へ cursor が移るので、lane の手動選択は外して追従させる。
                 shell.board_ui.selected_item_by_lane.remove(&lane_addr);
                 crate::app::dispatch_window_event(
@@ -3240,6 +3250,26 @@ impl VpShell {
         })
         .detach();
     }
+}
+
+/// `.drawio` ピン前に UNC を拒否し、`drawio::validate_source_path` で canonicalize・種別検証してから読む。
+fn prepare_drawio_pin(path: &std::path::Path) -> Result<(std::path::PathBuf, String), String> {
+    if crate::chat::media::is_unc_path(path) {
+        return Err(format!(
+            "UNC / ネットワーク path は Board へ送れません: {}",
+            path.display()
+        ));
+    }
+    let canonical = crate::drawio::validate_source_path(path)?;
+    if crate::chat::media::is_unc_path(&canonical) {
+        return Err(format!(
+            "UNC / ネットワーク path は Board へ送れません: {}",
+            canonical.display()
+        ));
+    }
+    let xml =
+        std::fs::read_to_string(&canonical).map_err(|e| format!("{}: {e}", canonical.display()))?;
+    Ok((canonical, xml))
 }
 
 /// daemon `show` に渡す drawio の RepoMessage（`protocol::RepoMessage::Show` + `Content::Drawio` の wire 形）。
@@ -3853,6 +3883,27 @@ mod tests {
             board_image_item_signature(&a),
             board_image_item_signature(&b)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_drawio_pin_rejects_symlink_to_non_drawio() {
+        let dir = std::env::temp_dir().join(format!("vp-drawio-pin-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = dir.join("secret.txt");
+        std::fs::write(&secret, "TOP SECRET").unwrap();
+        let fake = dir.join("evil.drawio");
+        std::os::unix::fs::symlink(&secret, &fake).unwrap();
+        assert!(prepare_drawio_pin(&fake).is_err());
+
+        let real = dir.join("ok.drawio");
+        std::fs::write(&real, DRAWIO_XML).unwrap();
+        let (canonical, xml) = prepare_drawio_pin(&real).unwrap();
+        assert!(canonical.ends_with("ok.drawio"));
+        assert_eq!(xml, DRAWIO_XML);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -26,8 +26,8 @@ use super::media::{
     ImageFileKey, LocalFileKind, LocalFileRef, MAX_BOARD_HTML_BYTES, MAX_BOARD_SVG_SOURCE_BYTES,
     MAX_DISPLAY_IMAGE_BYTES, build_board_image_thumb_data_uri, classify_local_file_kind,
     display_file_name, extract_local_file_refs, html_show_body, image_file_key, image_show_body,
-    is_svg_path, load_local_image_for_display, load_shelf_thumbnail, media_shelf_entries,
-    open_with_default_app, read_capped,
+    is_svg_path, is_unc_path, load_local_image_for_display, load_shelf_thumbnail,
+    media_shelf_entries, open_with_default_app, read_capped,
 };
 use crate::ui::VpShell;
 
@@ -780,7 +780,19 @@ pub(crate) fn prepare_board_pin_body(
     if !path.is_absolute() {
         return Err(format!("絶対 path ではありません: {}", path.display()));
     }
+    if is_unc_path(path) {
+        return Err(format!(
+            "UNC / ネットワーク path は Board へ送れません: {}",
+            path.display()
+        ));
+    }
     let canonical = dunce::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if is_unc_path(&canonical) {
+        return Err(format!(
+            "UNC / ネットワーク path は Board へ送れません: {}",
+            canonical.display()
+        ));
+    }
     let actual_kind = classify_local_file_kind(&canonical);
     if actual_kind != expected_kind {
         return Err(format!(

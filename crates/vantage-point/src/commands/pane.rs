@@ -104,7 +104,11 @@ pub fn check_image_source_path(path: &str) -> Result<(), String> {
     if path.chars().any(char::is_control) {
         return Err("source_path に制御文字は使えません".to_string());
     }
-    if path.starts_with("//") || path.starts_with("\\\\") || path.starts_with("/\\") {
+    if path.starts_with("//")
+        || path.starts_with("\\\\")
+        || path.starts_with("/\\")
+        || path.starts_with("\\/")
+    {
         return Err(format!(
             "UNC / ネットワーク path は許可されていません: {path}"
         ));
@@ -347,6 +351,7 @@ mod tests {
         assert!(check_image_source_path("//evil/share/shot.png").is_err());
         assert!(check_image_source_path(r"\\evil\share\shot.png").is_err());
         assert!(check_image_source_path(r"/\evil/share/shot.png").is_err());
+        assert!(check_image_source_path(r"\/evil/share/shot.png").is_err());
         assert!(check_image_source_path("/tmp/evil.command").is_err());
         assert!(check_image_source_path("/tmp/a\0b.png").is_err());
 
