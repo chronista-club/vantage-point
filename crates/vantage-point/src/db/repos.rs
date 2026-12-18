@@ -127,13 +127,25 @@ mod tests {
                 atlas: Some(String::new()),
                 ..Default::default()
             },
+            RepoEntry {
+                name: "multi".into(),
+                path: "/repos/d".into(),
+                // 複数所属（カンマ区切り、先頭 = Primary）も文字列のまま往復する
+                atlas: Some("creo-memories,plugins".into()),
+                ..Default::default()
+            },
         ];
         db.replace_all_repos(&entries).await.expect("replace");
         let back = db.export_repos().await.expect("export");
         let atlases: Vec<Option<&str>> = back.iter().map(|e| e.atlas.as_deref()).collect();
         assert_eq!(
             atlases,
-            vec![None, Some("0193f1c2-7a5e-7c3b-9d21-3f4a5b6c7d8e"), Some("")]
+            vec![
+                None,
+                Some("0193f1c2-7a5e-7c3b-9d21-3f4a5b6c7d8e"),
+                Some(""),
+                Some("creo-memories,plugins")
+            ]
         );
     }
 }

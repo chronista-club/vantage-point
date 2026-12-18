@@ -13,8 +13,9 @@ pub struct RepoEntry {
     #[kdl(property)]
     pub enabled: Option<bool>,
     /// Lanes サイドバー `ATLASES` への昇格のローカル設定（Git commit 不要で試せる正本）。
-    /// 属性なし = `.vp.kdl` の `creo { atlas }` に従う / `atlas="<id|名前|slug>"` = 昇格 /
-    /// `atlas=""` = `.vp.kdl` に Atlas があっても明示的に昇格を解除する。意味は [`AtlasOverride`]。
+    /// 属性なし = `.vp.kdl` の `creo { atlas }` に従う / `atlas="a,b"`（カンマ区切り、先頭 = Primary）=
+    /// その Atlas 群に所属（`.vp.kdl` を完全に上書き）/ `atlas=""` = `.vp.kdl` に Atlas があっても明示的に
+    /// 昇格を解除する。意味は [`AtlasOverride`]。
     #[kdl(property)]
     pub atlas: Option<String>,
 }
@@ -26,25 +27,54 @@ impl RepoEntry {
 }
 
 /// repo ごとの Atlas 昇格のローカル設定（data）。`repos.kdl` の `atlas` 属性・daemon の `repos/list`・
-/// GUI はすべてこの 3 状態を `Option<String>` で運ぶ（`None` = 継承、`Some("")` = 解除、それ以外 = 昇格）。
+/// GUI はすべてこの 3 状態を `Option<String>` で運ぶ（`None` = 継承、`Some("")` = 解除、それ以外 = 昇格。
+/// 複数所属はカンマ区切りで先頭 = Primary。解釈の正本は [`vp_paths::atlas_list`]）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AtlasOverride {
     /// `.vp.kdl` の `creo { atlas }` に従う。
     Inherit,
     /// `.vp.kdl` に関係なく昇格しない。
     OptOut,
-    /// この Atlas 指定（ID・表示名・path slug）で昇格する。
-    Promote(String),
+    /// この Atlas 指定（ID・表示名・path slug）の列で昇格する（先頭 = Primary、空にはならない）。
+    /// `.vp.kdl` の所属を足し合わせず、完全に上書きする。
+    Promote(Vec<String>),
+}
+
+/// `vp repos atlas` の 1 操作（data）。[`AtlasOverride::apply`] で次のローカル設定を計算する。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AtlasEdit {
+    /// 列を一括で置き換える（空なら `--off` と同じ）。
+    Set(Vec<String>),
+    /// 実効の列の末尾に足す。
+    Add(String),
+    /// 実効の列から外す。0 件になれば解除。
+    Remove(String),
+    /// 先頭（Primary）へ昇格する。無ければ先頭に足す。
+    Primary(String),
+    /// `.vp.kdl` に Atlas があっても昇格しない。
+    Off,
+    /// ローカル設定を消して `.vp.kdl` に戻す。
+    Inherit,
 }
 
 impl AtlasOverride {
-    /// `Option<String>` の運び形から読む（前後の空白は落とす。空白だけは解除）。
+    /// `Option<String>` の運び形から読む（カンマで分け、前後の空白・空要素・重複を落とす。何も残らなければ解除）。
     #[must_use]
     pub fn from_raw(raw: Option<&str>) -> Self {
-        match raw.map(str::trim) {
+        match raw {
             None => Self::Inherit,
-            Some("") => Self::OptOut,
-            Some(spec) => Self::Promote(spec.to_string()),
+            Some(raw) => Self::from_list(vp_paths::atlas_list::parse_atlas_list(raw)),
+        }
+    }
+
+    /// 列から作る（正規化して空なら解除）。
+    #[must_use]
+    pub fn from_list<S: AsRef<str>>(list: impl IntoIterator<Item = S>) -> Self {
+        let list = vp_paths::atlas_list::normalize_atlas_list(list);
+        if list.is_empty() {
+            Self::OptOut
+        } else {
+            Self::Promote(list)
         }
     }
 
@@ -54,7 +84,41 @@ impl AtlasOverride {
         match self {
             Self::Inherit => None,
             Self::OptOut => Some(String::new()),
-            Self::Promote(spec) => Some(spec),
+            Self::Promote(list) => Some(vp_paths::atlas_list::join_atlas_list(&list)),
+        }
+    }
+
+    /// 実効の所属列（`.vp.kdl` の列 `manifest` と合わせて決まる。先頭 = Primary）。
+    #[must_use]
+    pub fn effective(&self, manifest: &[String]) -> Vec<String> {
+        match self {
+            Self::Inherit => vp_paths::atlas_list::normalize_atlas_list(manifest),
+            Self::OptOut => Vec::new(),
+            Self::Promote(list) => list.clone(),
+        }
+    }
+
+    /// 1 操作を当てた次のローカル設定（calculation）。`--add` / `--remove` / `--primary` は実効の列を起点にする。
+    /// 列が空になったときは、`.vp.kdl` に Atlas があれば明示的な解除（`OptOut`）、無ければローカル設定ごと消す
+    /// （`Inherit` — `repos.kdl` を素に戻す。実効は同じ「所属なし」）。
+    #[must_use]
+    pub fn apply(&self, manifest: &[String], edit: AtlasEdit) -> Self {
+        use vp_paths::atlas_list::{with_atlas_added, with_atlas_primary, with_atlas_removed};
+        let current = self.effective(manifest);
+        let next = match edit {
+            AtlasEdit::Inherit => return Self::Inherit,
+            AtlasEdit::Off => return Self::OptOut,
+            AtlasEdit::Set(list) => return Self::from_list(list),
+            AtlasEdit::Add(spec) => with_atlas_added(&current, &spec),
+            AtlasEdit::Remove(spec) => with_atlas_removed(&current, &spec),
+            AtlasEdit::Primary(spec) => with_atlas_primary(&current, &spec),
+        };
+        if !next.is_empty() {
+            Self::Promote(next)
+        } else if vp_paths::atlas_list::normalize_atlas_list(manifest).is_empty() {
+            Self::Inherit
+        } else {
+            Self::OptOut
         }
     }
 }
@@ -375,9 +439,21 @@ mod tests {
                     atlas: Some(String::new()),
                     ..Default::default()
                 },
+                RepoEntry {
+                    name: "multi".into(),
+                    path: "/repos/d".into(),
+                    atlas: Some("creo-memories,plugins".into()),
+                    ..Default::default()
+                },
             ],
         };
         let kdl = pf.to_kdl().unwrap();
+        // 複数所属も 1 行形式のまま（カンマ区切りの 1 属性）
+        assert!(
+            kdl.lines()
+                .any(|l| l.contains("/repos/d") && l.contains("creo-memories,plugins")),
+            "{kdl}"
+        );
         // 継承は属性を書かない（既存の repos.kdl の見た目を変えない）
         assert!(kdl.lines().next().is_some_and(|l| !l.contains("atlas")));
         assert!(kdl.contains("atlas=vantage-point") || kdl.contains("atlas=\"vantage-point\""));
@@ -385,6 +461,10 @@ mod tests {
         assert_eq!(back.repos[0].atlas, None);
         assert_eq!(back.repos[1].atlas.as_deref(), Some("vantage-point"));
         assert_eq!(back.repos[2].atlas.as_deref(), Some(""));
+        assert_eq!(
+            back.repos[3].atlas.as_deref(),
+            Some("creo-memories,plugins")
+        );
     }
 
     #[test]
@@ -392,17 +472,100 @@ mod tests {
         assert_eq!(AtlasOverride::from_raw(None), AtlasOverride::Inherit);
         assert_eq!(AtlasOverride::from_raw(Some("")), AtlasOverride::OptOut);
         assert_eq!(AtlasOverride::from_raw(Some("  ")), AtlasOverride::OptOut);
+        assert_eq!(AtlasOverride::from_raw(Some(" , ")), AtlasOverride::OptOut);
         assert_eq!(
             AtlasOverride::from_raw(Some(" creo ")),
-            AtlasOverride::Promote("creo".into())
+            AtlasOverride::Promote(vec!["creo".into()])
         );
         for v in [
             AtlasOverride::Inherit,
             AtlasOverride::OptOut,
-            AtlasOverride::Promote("x".into()),
+            AtlasOverride::Promote(vec!["x".into()]),
+            AtlasOverride::Promote(vec!["creo-memories".into(), "plugins".into()]),
         ] {
             assert_eq!(AtlasOverride::from_raw(v.clone().into_raw().as_deref()), v);
         }
+    }
+
+    #[test]
+    fn atlas_override_reads_comma_list_with_primary_first_and_dedup() {
+        let v = AtlasOverride::from_raw(Some(" creo-memories, plugins ,Creo-Memories,"));
+        assert_eq!(
+            v,
+            AtlasOverride::Promote(vec!["creo-memories".into(), "plugins".into()])
+        );
+        assert_eq!(v.into_raw().as_deref(), Some("creo-memories,plugins"));
+    }
+
+    #[test]
+    fn atlas_override_effective_overrides_manifest_completely() {
+        let manifest = vec!["vp".to_string(), "plugins".to_string()];
+        assert_eq!(AtlasOverride::Inherit.effective(&manifest), manifest);
+        assert!(AtlasOverride::OptOut.effective(&manifest).is_empty());
+        assert_eq!(
+            AtlasOverride::Promote(vec!["creo".into()]).effective(&manifest),
+            vec!["creo"],
+            "ローカル設定は .vp.kdl と足し合わせない"
+        );
+    }
+
+    #[test]
+    fn atlas_edit_add_remove_primary_start_from_the_effective_list() {
+        let manifest = vec!["vp".to_string()];
+        let inherit = AtlasOverride::Inherit;
+        assert_eq!(
+            inherit.apply(&manifest, AtlasEdit::Add("plugins".into())),
+            AtlasOverride::Promote(vec!["vp".into(), "plugins".into()])
+        );
+        assert_eq!(
+            inherit.apply(&manifest, AtlasEdit::Primary("plugins".into())),
+            AtlasOverride::Promote(vec!["plugins".into(), "vp".into()])
+        );
+        let both = AtlasOverride::Promote(vec!["vp".into(), "plugins".into()]);
+        assert_eq!(
+            both.apply(&manifest, AtlasEdit::Remove("VP".into())),
+            AtlasOverride::Promote(vec!["plugins".into()]),
+            "Primary を外すと次が Primary に繰り上がる"
+        );
+        assert_eq!(
+            both.apply(&manifest, AtlasEdit::Primary("plugins".into())),
+            AtlasOverride::Promote(vec!["plugins".into(), "vp".into()])
+        );
+        assert_eq!(
+            AtlasOverride::OptOut.apply(&manifest, AtlasEdit::Add("creo".into())),
+            AtlasOverride::Promote(vec!["creo".into()])
+        );
+    }
+
+    #[test]
+    fn atlas_edit_removing_the_last_entry_opts_out_or_clears() {
+        // .vp.kdl に Atlas がある → 明示的な解除
+        assert_eq!(
+            AtlasOverride::Inherit.apply(&["vp".to_string()], AtlasEdit::Remove("vp".into())),
+            AtlasOverride::OptOut
+        );
+        // .vp.kdl に Atlas が無い → ローカル設定ごと消す（実効は同じ「所属なし」）
+        assert_eq!(
+            AtlasOverride::Promote(vec!["creo".into()])
+                .apply(&[], AtlasEdit::Remove("creo".into())),
+            AtlasOverride::Inherit
+        );
+    }
+
+    #[test]
+    fn atlas_edit_set_off_inherit() {
+        let m = vec!["vp".to_string()];
+        let cur = AtlasOverride::Promote(vec!["creo".into()]);
+        assert_eq!(
+            cur.apply(
+                &m,
+                AtlasEdit::Set(vec!["a".into(), " A ".into(), "b".into()])
+            ),
+            AtlasOverride::Promote(vec!["a".into(), "b".into()])
+        );
+        assert_eq!(cur.apply(&m, AtlasEdit::Set(vec![])), AtlasOverride::OptOut);
+        assert_eq!(cur.apply(&m, AtlasEdit::Off), AtlasOverride::OptOut);
+        assert_eq!(cur.apply(&m, AtlasEdit::Inherit), AtlasOverride::Inherit);
     }
 
     #[test]

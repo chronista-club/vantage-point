@@ -560,7 +560,8 @@ pub(crate) async fn handle_daemon_control(
             let path = payload["path"]
                 .as_str()
                 .ok_or_else(|| "path is required".to_string())?;
-            // null / 欠落 = `.vp.kdl` に戻す、"" = 明示的に解除、それ以外 = 昇格（repos_file::AtlasOverride）
+            // null / 欠落 = `.vp.kdl` に戻す、"" = 明示的に解除、それ以外 = 昇格（カンマ区切りで複数所属、
+            // 先頭 = Primary。正規化は repos_file::AtlasOverride）
             let atlas = payload["atlas"].as_str();
             daemon_cap
                 .read()

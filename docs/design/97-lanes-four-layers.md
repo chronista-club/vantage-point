@@ -1,8 +1,8 @@
 # 97. Lanes サイドバーの層 — 1×8 ピン / ATLASES / PROCs（Selected 展開）/ PAUSED
 
 Status: implemented, native app verification pending (2026-12-17、`ATLASES` 昇格層を追加した新 4 層)
-Memory: mem_1ChyEc79Mgr8ZBe2Z7u1r4（旧 4 層）/ mem_1ChzuSELhyC8tykWPCs4KR（3 層統合）/ mem_1Ci6nNNwjUsd4Dhep2y7Xu（`ATLASES` 昇格層）/ mem_1Ci73dfoRHG2xy1p8cLqQQ（1×8 ピンストリップ）
-Branch slug: gpui-lanes-current-and-processings → lanes-processings-selected → lanes-atlas-grouping → lanes-pin-1x8-icon-strip
+Memory: mem_1ChyEc79Mgr8ZBe2Z7u1r4（旧 4 層）/ mem_1ChzuSELhyC8tykWPCs4KR（3 層統合）/ mem_1Ci6nNNwjUsd4Dhep2y7Xu（`ATLASES` 昇格層）/ mem_1Ci73dfoRHG2xy1p8cLqQQ（1×8 ピンストリップ）/ mem_1Ci8LHDpQGBcZpKNNgsYoH（Multi-Atlas 所属 + グループ並び替え）
+Branch slug: gpui-lanes-current-and-processings → lanes-processings-selected → lanes-atlas-grouping → lanes-pin-1x8-icon-strip → lanes-multi-atlas-reorder
 
 > 2026-12-14 に旧 `CURRENT` 層を廃止して 3 層へ統合したのち、2026-12-17 に兄弟 Repo を Creo Atlas 単位で束ねる
 > **`ATLASES` 昇格層** をピンデッキ直下・`PROCs` の上段に追加して現在の 4 層（`#1..#8` → `ATLASES` → `PROCs` → `PAUSED`）になった。
@@ -66,13 +66,19 @@ Memory: mem_1Ci73dfoRHG2xy1p8cLqQQ。以前の `4×2` グリッドは狭いマ�
 
 1. **単一共通スクロールと位置固定**:
    - `ATLASES` と `PROCs` は別々のスクロール箱に分けず、中央の **1 本の共通縦スクロール（`lanes-processings-scroll`）** の中に上下に流す（Atlas が増えても `PROCs` が潰れない）。
-   - `ATLASES` 内のグループ順（所属 Repo のうち `ordered_repos` 登録順で最初に来るものの順）とグループ内の Repo 順（登録順）は**位置固定**で、熱対流や FLIP 席替えを行わない。各 Atlas グループは `ChevronDown` / `ChevronRight` で開閉でき、折りたたんだグループでも Selected カードの Repo だけは見失わないよう残す（`visible_atlas_members`）。
+   - `ATLASES` 内のグループ順とグループ内の Repo 順（登録順）は**位置固定**で、熱対流や FLIP 席替えを行わない。グループ順は `vp-app.kdl` の `atlas-order "<鍵>" …`（`Settings::atlas_order`、Atlas 鍵 = 解決できた Atlas は ID、できない指定は `spec:<小文字>`）に書かれたグループがその順で先、残りは所属 Repo のうち `ordered_repos` 登録順で最初に来るものの順で後ろに並ぶ（`promote_to_atlases`）。各 Atlas グループは `ChevronDown` / `ChevronRight` で開閉でき、折りたたんだグループでも Selected カードの Repo だけは見失わないよう残す（`visible_atlas_members`。複数所属の Repo は Selected を開く枠でだけ残す）。
+   - **グループの並び替え**: 各グループ見出しに **ホバーした時だけ** 単色 Phosphor `ChevronUp` / `ChevronDown` が現れ（待機中の見出しは静かなまま。先頭の `↑`・末尾の `↓` は無効の薄い表示）、1 クリックで隣と入れ替えて `atlas-order` を即時保存する（`moved_atlas_order` → `move_atlas_group`）。保存するのは押した時点の表示順そのもの（書かれていなかったグループの位置も見たままで固定）で、今は所属 Repo の無い保存済みの鍵は後ろに残す。
    - 停止した兄弟 Repo も `PAUSED` へ落ちず、同じ Atlas グループ枠内に `○` 1 行（行クリックで起動＆フォーカス、右端 `▶` でバックグラウンド起動）として留まる。
    - 共通スクロール内で `ATLASES` の有無・開閉・インラインドロワー開閉により下段 `PROCs` の開始 Y 座標が変化したコマ（`atlas_layout_signature` / `compute_shared_scroll_layout`）では、その 1 コマだけ `PROCs` の FLIP グライドを抑止して旧座標からの跳びを防ぐ。視界外 reveal（`resolve_reveal_scroll_item_idx`）は `PROCs` と `ATLASES` の両方を解決する。
 2. **昇格の 2 階層正本と GUI / CLI 操作**:
-   - 実効 Atlas 指定（`effective_atlas_spec`）は **VP ローカル設定（`repos.kdl` の `atlas` 属性、SurrealDB `repos.atlas` ミラー、`AtlasOverride` の 3 状態: 属性なし = `.vp.kdl` 継承 / `atlas=""` = 明示的解除 / `atlas="<id|名前|slug>"` = 昇格）→ `<repo>/.vp.kdl` の `creo { atlas "..." }`** の優先順で解決する。ID・表示名・path slug の違いは `resolve_atlas_by_spec`（`atlas_identity`）で同一 Atlas グループへ束ねる。
-   - GUI: Selected カード 1 段目右端、稼働フラット root 行右端、および停止中 Repo 行右端の `⋯`（`CreoIconName::DotsHorizontal`）コンテクストメニュー（`atlas_menu_entries` → `repo:set_atlas` → daemon `repos/set_atlas`）から、コミット不要でワンクリック昇格・別 Atlas への移動・`ATLASES から外す`・`.vp.kdl の Atlas に戻す` ができる（メニュー内にもゴミ箱アイコンは出さない）。
-   - CLI: `vp repos atlas <path> [<atlas> | --off | --inherit]` で確認・変更できる。
+   - 実効の所属 Atlas 指定列（`effective_atlas_specs`、**先頭 = Primary**）は **VP ローカル設定（`repos.kdl` の `atlas` 属性、SurrealDB `repos.atlas` ミラー、`AtlasOverride` の 3 状態: 属性なし = `.vp.kdl` 継承 / `atlas=""` = 明示的解除 / `atlas="a,b"`（カンマ区切り）= その列で昇格）→ `<repo>/.vp.kdl` の `creo { atlas … }`** の優先順で解決する。ローカル設定は `.vp.kdl` の列と足し合わせず **完全に上書き** する。ID・表示名・path slug の違いは `resolve_atlas_by_spec`（`atlas_identity` / `atlas_keys_of`）で同一 Atlas グループへ束ねる。
+   - **Multi-Atlas 所属**: 1 つの Repo は複数の Atlas に所属できる（例: `plugin-creo-memories` = 本体の `creo-memories`（Primary）+ 横串の `plugins`）。`.vp.kdl` は `creo { atlas "creo-memories" "plugins" }`（1 行複数引数）と `atlas` の複数行の両方を受け、`repos.kdl` は 1 行のまま `atlas="creo-memories,plugins"`。正規化（trim・空要素除去・大小文字を無視した重複除去、先勝ち）の正本は `vp_paths::atlas_list`。daemon / Unison / sidebar IPC / DB はカンマ区切りの文字列のまま運ぶ（旧来の単一指定は 1 要素の列として読める）。Atlas 指定にカンマは使えない（`.vp.kdl` に書けば理由付きでその値だけ弾く。CLI の位置引数は `repos.kdl` と同じくカンマで分け、`--add` / `--remove` / `--primary` のカンマ入りはエラー）。Actions の自動スコープは、一部の値だけ不正でも残った Primary を使う（有効な所属が 1 つも無いときだけ理由を出す）。
+   - Repo は **所属する全 Atlas グループのメンバー** になり、1 つでも所属があれば `PROCs` / `PAUSED` から抜ける。ただし Selected カード（3 段ツリー）を開くのは 1 枠だけ（`expanded_atlas_key`）: その枠の中で Repo をクリックしたならその枠（`AtlasesViewState::selected_atlas_key` + `selected_atlas_repo`）、枠外（`⌘K`・`#1..#8` ピン・`PROCs`・外部からの選択、記録が別の Repo のもの）なら **Primary の枠**。他の所属枠では選択中でも 1 行のコンパクト行のまま。別の Repo を選ぶと `select_lane` がクリック枠の記憶を捨てる（同じ Repo を枠外から選び直したときはクリック枠のまま — 停止中の行の「起動してフォーカス」は枠の記憶の後に `select_lane` が届くため、同じ Repo では消さない）。視界外 reveal もこの枠を指す（`compute_shared_scroll_layout` の `home_keys`）。
+   - **Secondary 枠の主所属ヒント**: Secondary 枠（Primary ではない所属の枠）に並ぶ Repo の名前の右横に、Primary Atlas の表示名を地側の控えめなタグで添える（`primary_atlas_hint` → `render_primary_atlas_hint`）。
+   - **要素 ID と状態の鍵**: 同じ Repo が複数枠と `PROCs` に出ても GPUI の `ElementId` と `⋯` メニューの開閉が混線しないよう、行・カードは区画（`RowScope`: `procs` / `paused` / `atlas-<鍵>`）で ID を区切り、`⋯` の開閉は `atlas_scope_key(区画, repo_path)` を鍵にする（Atlas 枠の区画は `atlas_member_id_scope(鍵)`。高さの署名 `atlas_layout_signature` は同じ組み立ての `atlas_frame_menu_key` で見て、両者の一致はテストで固定している）。lane のインライン wire inbox / ローカル URL も開いた区画を覚え（`open_wire_scope` / `open_links_scope`、`inline_lane_panel_open_here`）、開いた枠にだけ出す。
+   - **Primary の責務**: 単一 Atlas を要する文脈 — Repo の `Actions` ボタンの自動スコープ（`effective_repo_actions_atlas_spec`）、`RepoManifest::creo_atlas` / `RepoBadge::creo_atlas`（= `creo_atlases.first()`）を読む Creo 連携先 — は先頭（Primary）だけを使う。
+   - GUI: Selected カード 1 段目右端、稼働フラット root 行右端、および停止中 Repo 行右端の `⋯`（`CreoIconName::DotsHorizontal`）コンテクストメニュー（`atlas_menu_entries` → `repo:set_atlas` → daemon `repos/set_atlas`）から、コミット不要で所属を編集できる。Creo の各 Atlas はチェックボックス式（単色 Phosphor `Check`）に **クリックで追加（末尾、Atlas ID で）/ 解除**、Primary には控えめな `主` バッジ、Secondary の右端に `主にする`。Creo 一覧に無い指定で所属している分も外せるよう後ろに並ぶ。下段に `すべて解除（PROCs へ戻す）`（所属があるとき）と `.vp.kdl に従う（…）`（ローカル設定があり `.vp.kdl` に所属があるとき）。所属が 0 件になる操作は、`.vp.kdl` に所属があれば `atlas=""`（明示的解除）、無ければ属性ごと消す。メニュー内にもゴミ箱アイコンは出さない。
+   - CLI: `vp repos atlas <path>` で確認、`vp repos atlas <path> <atlas>...`（列を一括設定、先頭 = Primary）、`--add <atlas>`（実効の列の末尾へ）/ `--remove <atlas>`（0 件になれば解除）/ `--primary <atlas>`（先頭へ、無ければ先頭に足す）/ `--off` / `--inherit` で変更できる（`AtlasOverride::apply`）。
 3. **Atlas 見出し直結のインライン `Actions` ドロワー**:
    - 各 Atlas グループ見出し右端に `CreoIconName::Tray`（`lrail::section_icon(NavSection::Actions)` と同一正本）の `Actions`（未完了件数があるときは `Actions · N`）ボタンを **1 つだけ** 置く。
    - クリックすると見出し直下にインライン `Actions` ドロワー（同時に 1 つ）が開閉し、`Lanes` 画面のまま兄弟 Repo を見ながらその Atlas への Quick Capture、未完了 Action の完了トグル、アクティブ lane の Chat Composer への `取り込む`（`CreoIconName::Chat`、`append_action_to_draft` 共通化）、および `Actions ペインで開く` ジャンプ（`open_for_atlas`）を行える。
@@ -586,6 +592,11 @@ WKWebView ではなく GPUI の描画なので、実機での見た目（ネオ�
   `repos.kdl` `atlas` 属性（`vp repos atlas` / GUI `⋯` メニュー `repo:set_atlas`）と `.vp.kdl` `creo { atlas }` の 2 階層正本で
   兄弟 Repo を稼働・停止の別なく位置固定の Atlas グループ枠へ束ね、`ATLASES` と `PROCs` を単一共通縦スクロールに統合。
   Atlas グループ見出し右端の `Actions` からインラインドロワーを開閉し、`ATLASES` 内 Selected カードの重複 `Actions` ボタンを省略
+- 2026-12-18: Multi-Atlas 所属と Atlas グループの並び替え（mem_1Ci8LHDpQGBcZpKNNgsYoH）。`.vp.kdl` の `creo { atlas }` を
+  複数引数・複数行で、`repos.kdl` の `atlas` をカンマ区切りで書けるようにし（先頭 = Primary、正規化は `vp_paths::atlas_list`）、
+  複数所属の Repo を全所属枠へ出す。Selected はクリックした枠（枠外からは Primary 枠）でだけ開き、Secondary 枠には主所属タグ。
+  `⋯` はチェックボックス式 + `主` バッジ + `主にする`、CLI は `--add` / `--remove` / `--primary`。グループ見出しのホバー時 `↑` / `↓` で
+  `vp-app.kdl` の `atlas-order` へ即時保存。GPUI 実機での見た目は未確認
 - 2026-12-17: ① を `4×2` グリッドから 1×8 アイコンストリップ + 1 行フォーカス帯へ（案 B-2、mem_1Ci73dfoRHG2xy1p8cLqQQ）。
   セルは Repo アイコン 20px + sub-lane の `S` バッジ + 左上の番号 + 外枠の状態色 + 下辺のピン固有色バー。名前と状態語は
   ホバー中 → 選択中のピンの順でフォーカス帯へ。旧マスの 2 行テキストと子ドット（コンパクト版）は撤去。GPUI 実機での見た目は未確認
