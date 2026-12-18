@@ -1010,6 +1010,7 @@ impl VpShell {
                 let _ = self.lanes_panel.on_local_urls_result(&res);
             }
         }
+        self.sync_inspector_review_targets(cx);
         if saw_local_urls || saw_lanes_changed {
             // Local URLs 変更の合図（`saw_local_urls`）または稼働中 lane 一覧の変化時は、`lane-local-urls.json`（単一 SSOT）を再同期する
             if saw_local_urls {
@@ -1701,11 +1702,21 @@ impl VpShell {
         });
     }
 
+    /// 全 Repo / lane 一覧を Inspector の Review 送信先ピッカーへ同期する（変化時のみ pane が再描画）。
+    pub(crate) fn sync_inspector_review_targets(&mut self, cx: &mut Context<Self>) {
+        let targets =
+            rrail_inspector::build_review_targets(&self.ui.sidebar_state, &self.ui_focused_session);
+        self.inspector_view.update(cx, |view, cx| {
+            view.sync_review_targets(targets, cx);
+        });
+    }
+
     pub(crate) fn sync_inspector_active_lane(&mut self, cx: &mut Context<Self>) {
         let active_lane = self.ui.sidebar_state.active_lane_address.clone();
         self.inspector_view.update(cx, |view, cx| {
             view.sync_shell_active_lane(active_lane.as_deref(), cx);
         });
+        self.sync_inspector_review_targets(cx);
     }
 
     pub(crate) fn shutdown_inspector_hardware(&mut self, cx: &mut Context<Self>) {
