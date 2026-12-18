@@ -183,7 +183,21 @@ pub(crate) fn resolve_lane_custom_session_title(
     ui_focused: &std::collections::HashMap<String, u32>,
     claude_session_titles: &std::collections::HashMap<String, String>,
 ) -> Option<String> {
-    let key = ui_focus_for_lane(ui_focused, lane);
+    session_custom_title(
+        lane,
+        ui_focus_for_lane(ui_focused, lane),
+        claude_session_titles,
+    )
+}
+
+/// lane の指定 session に利用者が付けた名前（registry の `title` → Claude の `/rename`）。
+/// Center ヘッダと Lane Summary の一覧が共有する（data → data）。
+#[must_use]
+pub(crate) fn session_custom_title(
+    lane: &LaneInfo,
+    key: u32,
+    claude_session_titles: &std::collections::HashMap<String, String>,
+) -> Option<String> {
     let non_empty = |s: &str| {
         let t = s.trim();
         (!t.is_empty()).then(|| t.to_string())
@@ -680,7 +694,7 @@ pub(crate) fn render_workspace(
         );
     }
 
-    // 右上の Board / Open in Terminal はアイコンだけの地側チップ（浮き出たボタンにしない）。
+    // 右上の Board / Open in Terminal / Lane Summary は地側チップ（浮き出たボタンにしない）。
     // Board は未読があるときだけ数字のバッジを添え、閉じていればブランド色で知らせる。
     let chip_hover_bg = to_rgba(theme.surface_bg_emphasis);
     // アイコンの隣のショートカット案内は Settings の「ショートカット表示」に従う（OFF ならアイコンだけ）

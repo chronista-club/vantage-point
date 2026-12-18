@@ -2867,6 +2867,73 @@ mod tests {
         );
     }
 
+    /// `bind_shell_keys` の platform 別ブロックにある基本の shell 鍵（テスト用の写し）。
+    /// ヘッダ（`header_shortcut_keybindings`）と section / promote / switcher は別関数から足す。
+    fn base_shell_bindings_for_test(is_macos: bool) -> Vec<KeyBinding> {
+        if is_macos {
+            vec![
+                KeyBinding::new("cmd-q", Quit, None),
+                KeyBinding::new("cmd-[", ToggleSidebar, None),
+                KeyBinding::new("cmd-]", ToggleRrail, None),
+                KeyBinding::new("cmd-d", QuickNewPane, None),
+                KeyBinding::new("cmd-k", ToggleLaneSwitcher, None),
+                KeyBinding::new("cmd-s", ToggleLaneSwitcher, None),
+                KeyBinding::new("cmd-1", SelectPin1, None),
+                KeyBinding::new("cmd-2", SelectPin2, None),
+                KeyBinding::new("cmd-3", SelectPin3, None),
+                KeyBinding::new("cmd-4", SelectPin4, None),
+                KeyBinding::new("cmd-5", SelectPin5, None),
+                KeyBinding::new("cmd-6", SelectPin6, None),
+                KeyBinding::new("cmd-7", SelectPin7, None),
+                KeyBinding::new("cmd-8", SelectPin8, None),
+                KeyBinding::new("cmd-shift-1", AssignPin1, None),
+                KeyBinding::new("cmd-shift-2", AssignPin2, None),
+                KeyBinding::new("cmd-shift-3", AssignPin3, None),
+                KeyBinding::new("cmd-shift-4", AssignPin4, None),
+                KeyBinding::new("cmd-shift-5", AssignPin5, None),
+                KeyBinding::new("cmd-shift-6", AssignPin6, None),
+                KeyBinding::new("cmd-shift-7", AssignPin7, None),
+                KeyBinding::new("cmd-shift-8", AssignPin8, None),
+            ]
+        } else {
+            vec![
+                KeyBinding::new("ctrl-q", Quit, Some(NOT_TERMINAL_PANE_CONTEXT)),
+                KeyBinding::new("ctrl-[", ToggleSidebar, Some(NOT_TERMINAL_PANE_CONTEXT)),
+                KeyBinding::new("ctrl-]", ToggleRrail, Some(NOT_TERMINAL_PANE_CONTEXT)),
+                KeyBinding::new("ctrl-d", QuickNewPane, Some(NOT_TERMINAL_PANE_CONTEXT)),
+                KeyBinding::new("ctrl-shift-d", QuickNewPane, None),
+                KeyBinding::new(
+                    "ctrl-k",
+                    ToggleLaneSwitcher,
+                    Some(NOT_TERMINAL_PANE_CONTEXT),
+                ),
+                KeyBinding::new("ctrl-shift-k", ToggleLaneSwitcher, None),
+                KeyBinding::new(
+                    "ctrl-s",
+                    ToggleLaneSwitcher,
+                    Some(NOT_TERMINAL_PANE_CONTEXT),
+                ),
+                KeyBinding::new("ctrl-shift-s", ToggleLaneSwitcher, None),
+                KeyBinding::new("ctrl-1", SelectPin1, None),
+                KeyBinding::new("ctrl-2", SelectPin2, None),
+                KeyBinding::new("ctrl-3", SelectPin3, None),
+                KeyBinding::new("ctrl-4", SelectPin4, None),
+                KeyBinding::new("ctrl-5", SelectPin5, None),
+                KeyBinding::new("ctrl-6", SelectPin6, None),
+                KeyBinding::new("ctrl-7", SelectPin7, None),
+                KeyBinding::new("ctrl-8", SelectPin8, None),
+                KeyBinding::new("ctrl-shift-1", AssignPin1, None),
+                KeyBinding::new("ctrl-shift-2", AssignPin2, None),
+                KeyBinding::new("ctrl-shift-3", AssignPin3, None),
+                KeyBinding::new("ctrl-shift-4", AssignPin4, None),
+                KeyBinding::new("ctrl-shift-5", AssignPin5, None),
+                KeyBinding::new("ctrl-shift-6", AssignPin6, None),
+                KeyBinding::new("ctrl-shift-7", AssignPin7, None),
+                KeyBinding::new("ctrl-shift-8", AssignPin8, None),
+            ]
+        }
+    }
+
     #[test]
     fn rrail_focus_keybindings_resolve_uniquely_and_keep_toggle_rrail() {
         let shell_ctx = gpui::KeyContext::parse(SHELL_KEY_CONTEXT).expect("VpShell ctx");
@@ -2957,30 +3024,7 @@ mod tests {
 
         // macOS keymap with all shell + section + promote + switcher bindings
         let mut mac_keymap = gpui::Keymap::default();
-        mac_keymap.add_bindings([
-            KeyBinding::new("cmd-q", Quit, None),
-            KeyBinding::new("cmd-[", ToggleSidebar, None),
-            KeyBinding::new("cmd-]", ToggleRrail, None),
-            KeyBinding::new("cmd-d", QuickNewPane, None),
-            KeyBinding::new("cmd-k", ToggleLaneSwitcher, None),
-            KeyBinding::new("cmd-s", ToggleLaneSwitcher, None),
-            KeyBinding::new("cmd-1", SelectPin1, None),
-            KeyBinding::new("cmd-2", SelectPin2, None),
-            KeyBinding::new("cmd-3", SelectPin3, None),
-            KeyBinding::new("cmd-4", SelectPin4, None),
-            KeyBinding::new("cmd-5", SelectPin5, None),
-            KeyBinding::new("cmd-6", SelectPin6, None),
-            KeyBinding::new("cmd-7", SelectPin7, None),
-            KeyBinding::new("cmd-8", SelectPin8, None),
-            KeyBinding::new("cmd-shift-1", AssignPin1, None),
-            KeyBinding::new("cmd-shift-2", AssignPin2, None),
-            KeyBinding::new("cmd-shift-3", AssignPin3, None),
-            KeyBinding::new("cmd-shift-4", AssignPin4, None),
-            KeyBinding::new("cmd-shift-5", AssignPin5, None),
-            KeyBinding::new("cmd-shift-6", AssignPin6, None),
-            KeyBinding::new("cmd-shift-7", AssignPin7, None),
-            KeyBinding::new("cmd-shift-8", AssignPin8, None),
-        ]);
+        mac_keymap.add_bindings(base_shell_bindings_for_test(true));
         mac_keymap.add_bindings(header_shortcut_keybindings(true));
         mac_keymap.add_bindings(section_keybindings(true));
         mac_keymap.add_bindings(promote_lead_keybindings(true));
@@ -3021,41 +3065,7 @@ mod tests {
 
         // Non-macOS (Windows / Linux) keymap with all shell + section + promote + switcher bindings
         let mut non_mac_keymap = gpui::Keymap::default();
-        non_mac_keymap.add_bindings([
-            KeyBinding::new("ctrl-q", Quit, Some(NOT_TERMINAL_PANE_CONTEXT)),
-            KeyBinding::new("ctrl-[", ToggleSidebar, Some(NOT_TERMINAL_PANE_CONTEXT)),
-            KeyBinding::new("ctrl-]", ToggleRrail, Some(NOT_TERMINAL_PANE_CONTEXT)),
-            KeyBinding::new("ctrl-d", QuickNewPane, Some(NOT_TERMINAL_PANE_CONTEXT)),
-            KeyBinding::new("ctrl-shift-d", QuickNewPane, None),
-            KeyBinding::new(
-                "ctrl-k",
-                ToggleLaneSwitcher,
-                Some(NOT_TERMINAL_PANE_CONTEXT),
-            ),
-            KeyBinding::new("ctrl-shift-k", ToggleLaneSwitcher, None),
-            KeyBinding::new(
-                "ctrl-s",
-                ToggleLaneSwitcher,
-                Some(NOT_TERMINAL_PANE_CONTEXT),
-            ),
-            KeyBinding::new("ctrl-shift-s", ToggleLaneSwitcher, None),
-            KeyBinding::new("ctrl-1", SelectPin1, None),
-            KeyBinding::new("ctrl-2", SelectPin2, None),
-            KeyBinding::new("ctrl-3", SelectPin3, None),
-            KeyBinding::new("ctrl-4", SelectPin4, None),
-            KeyBinding::new("ctrl-5", SelectPin5, None),
-            KeyBinding::new("ctrl-6", SelectPin6, None),
-            KeyBinding::new("ctrl-7", SelectPin7, None),
-            KeyBinding::new("ctrl-8", SelectPin8, None),
-            KeyBinding::new("ctrl-shift-1", AssignPin1, None),
-            KeyBinding::new("ctrl-shift-2", AssignPin2, None),
-            KeyBinding::new("ctrl-shift-3", AssignPin3, None),
-            KeyBinding::new("ctrl-shift-4", AssignPin4, None),
-            KeyBinding::new("ctrl-shift-5", AssignPin5, None),
-            KeyBinding::new("ctrl-shift-6", AssignPin6, None),
-            KeyBinding::new("ctrl-shift-7", AssignPin7, None),
-            KeyBinding::new("ctrl-shift-8", AssignPin8, None),
-        ]);
+        non_mac_keymap.add_bindings(base_shell_bindings_for_test(false));
         non_mac_keymap.add_bindings(header_shortcut_keybindings(false));
         non_mac_keymap.add_bindings(section_keybindings(false));
         non_mac_keymap.add_bindings(promote_lead_keybindings(false));
@@ -3111,8 +3121,9 @@ mod tests {
         };
 
         for is_macos in [true, false] {
-            // ヘッダ以外の shell 鍵（section / promote / switcher）と一緒に積んでも衝突しない
+            // 基本の shell 鍵・section / promote / switcher と一緒に積んでも衝突しない
             let mut keymap = gpui::Keymap::default();
+            keymap.add_bindings(base_shell_bindings_for_test(is_macos));
             keymap.add_bindings(header_shortcut_keybindings(is_macos));
             keymap.add_bindings(section_keybindings(is_macos));
             keymap.add_bindings(promote_lead_keybindings(is_macos));

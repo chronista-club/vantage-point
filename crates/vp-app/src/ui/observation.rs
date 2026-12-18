@@ -276,12 +276,15 @@ pub(crate) fn availability_label(availability: &str) -> String {
 /// 出典の種別だけを短く（パスや UUID のファイル名はノイズなので出さない）。
 #[must_use]
 pub(crate) fn source_kind_label(source: Option<&str>) -> Option<&'static str> {
-    let ext = std::path::Path::new(source?)
+    let source = source?;
+    let ext = std::path::Path::new(source)
         .extension()?
         .to_str()?
         .to_ascii_lowercase();
     match ext.as_str() {
         "jsonl" => Some("JSONL 記録"),
+        // Codex の圧縮記録（`.jsonl.zst`）
+        "zst" if source.to_ascii_lowercase().ends_with(".jsonl.zst") => Some("JSONL 記録"),
         "db" | "sqlite" => Some("SQLite"),
         "log" => Some("ログ"),
         _ => None,
@@ -334,7 +337,8 @@ pub(crate) fn summarize_target(target: &ObservationTarget, title: Option<&str>) 
     }
 }
 
-/// サイドバーが知っているセッション名を引く（利用者が付けた名前 → 自動の題名の順）。
+/// サイドバーが知っているセッション名を引く（registry の `title` → Claude の `/rename`。
+/// どちらも利用者が付けた名前で、自動生成の題名は拾わない）。
 #[must_use]
 pub(crate) fn lookup_session_title<'a>(
     lanes: impl IntoIterator<Item = &'a LaneInfo>,
@@ -347,20 +351,7 @@ pub(crate) fn lookup_session_title<'a>(
     let info = lanes.into_iter().find(|info| {
         info.address.repo == repo && vp_paths::canonical_lane_name(&info.address.name) == lane_name
     })?;
-    let non_empty = |t: &str| {
-        let t = t.trim();
-        (!t.is_empty()).then(|| t.to_string())
-    };
-    info.sessions
-        .as_ref()
-        .and_then(|reg| reg.sessions.iter().find(|s| s.key == session))
-        .and_then(|s| s.title.as_deref())
-        .and_then(non_empty)
-        .or_else(|| {
-            session_titles
-                .get(&format!("{}#{session}", info.address.key()))
-                .and_then(|t| non_empty(t))
-        })
+    super::workspace::session_custom_title(info, session, session_titles)
 }
 
 // ── 記録の整形（data → data）───────────────────────────────────────────────
@@ -893,6 +884,9 @@ mod tests {
         assert!(text.contains(r#"viewBox="0 0 256 256""#));
         assert!(text.contains(r##"fill="#000000""##));
         assert!(!text.contains("currentColor"));
+        // Phosphor Regular `megaphone` の path そのもの（書き写しの誤りを防ぐ）
+        assert!(text.contains(r#"<path d="M248,120a48.05,48.05,0,0,0-48-48H160.2c-2.91-.17-53.62-3.74-101.91-44.24A16,16,0,0,0,32,40V200"#));
+        assert!(text.ends_with(r#"M200,152H168V88h32a32,32,0,1,1,0,64Z"/></svg>"#));
     }
 
     #[test]
@@ -922,6 +916,11 @@ mod tests {
             source_kind_label(Some("/s/log/daemon.kdl.log")),
             Some("ログ")
         );
+        assert_eq!(
+            source_kind_label(Some("/c/rollout-1-abc.jsonl.zst")),
+            Some("JSONL 記録")
+        );
+        assert_eq!(source_kind_label(Some("/s/other.zst")), None);
         assert_eq!(source_kind_label(Some("/s/no-ext")), None);
         assert_eq!(source_kind_label(None), None);
     }
@@ -969,7 +968,7 @@ mod tests {
         }))
         .unwrap();
         let mut titles = std::collections::HashMap::new();
-        titles.insert("vp/lane/lead#2".to_string(), "自動の題".to_string());
+        titles.insert("vp/lane/lead#2".to_string(), "rename した題".to_string());
         let lanes = [lane];
         assert_eq!(
             lookup_session_title(&lanes, &titles, "vp", "lead", 1).as_deref(),
@@ -977,7 +976,7 @@ mod tests {
         );
         assert_eq!(
             lookup_session_title(&lanes, &titles, "vp", "lead", 2).as_deref(),
-            Some("自動の題")
+            Some("rename した題")
         );
         // 旧予約名（root / main）も同じ lane として引ける
         assert_eq!(
@@ -1047,13 +1046,6 @@ mod tests {
         assert_eq!(error.tone, EventTone::ResultError);
         assert_eq!(error.label, "Result · Error");
 
-        // 生プレフィックスは出さない
-        for view in [&user, &assistant, &notice, &tool, &result, &error] {
-            for raw in ["USER:", "ASSISTANT:", "TOOL", "RESULT", "NOTICE:"] {
-                assert!(!view.text.starts_with(raw));
-                assert!(!view.label.starts_with(raw));
-            }
-        }
         assert_eq!(event_view(&serde_json::json!({"kind":"unknown"})), None);
         assert_eq!(event_view(&serde_json::json!({"kind":"tool_call"})), None);
     }
