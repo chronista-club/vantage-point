@@ -442,3 +442,62 @@ Web 版があるので裏の HTTP を解析する手は物理的にはあるが�
   「今の開発の場」と読めば Action 側の CURRENTs（着手中）と地続きなので、今は直さない
 - **Logbook**（§7）— 完了した Action の行き先。今は `status: done` にして一覧から消えるだけで、
   「先週何を終えたか」を振り返る面が無い。creo 側には data が残っているので、読む面を足せば済む
+
+
+## 2026-12-16 — PROCs の repo カードから追加する
+
+裁定: repo board の「＋ Action」で新規入力する。repo の Creo 上の居場所は、
+Git 管理の repo 直下 `.vp.kdl` に `creo { atlas "<Atlas ID>"; }` として指定する。
+`actions` 専用の設定にはせず、repo の Creo 連携の名前空間とする。
+Memory: `mem_1Ci4hJt6UFqj8V6pLPEkm5`（Conception: `mem_1Ci4fB6YcqkXbfRVhtHXfj`）。
+
+- `vp-paths::manifest` が Atlas ID を読み、空・型違いは `rejected` に積む。
+  未指定の旧 manifest は従来どおり扱う。Atlas の存在・書込権限は認証済み一覧で判定する。
+- PROCs の選択中 repo カードに「＋ Action」を置く。カード内で入力し、保存先を明示する。
+  下書きは repo ごとに保持し、閉じる・repo を切り替えるだけでは失わない（アプリ終了時には消える）。
+- UI は開く時と保存時に manifest を読む。入力中に指定が変わった場合、その保存操作では送信せず、
+  新しい保存先を先に表示する。再読込で設定と Atlas 一覧を取り直せる。
+- 指定先が未設定・不正・書込不可、または未連携なら保存を無効にし、理由を表示する。
+  **別 Atlas への暗黙フォールバックは禁止**。認証 scope の切替時は repo 入力状態を破棄する。
+- 追加は既存 Actions の `append_captured_action` / `actions:persist` に合流する。
+  `IDEAs` に入り、全体 Actions でも同じ項目を扱う。agent や lane は自動起動しない。
+- 送信後は「同期待ち」、daemon の取得結果に Creo の正式 ID と対応する client ID が現れたら「保存しました」と表示する。
+  既存 `actions_error` もカード内に表示する。ネットワークの認証・再送・冪等性は既存 Actions 保存処理の責務。
+
+Status: 2026-12-17 の「Repo ヘッダー Actions 自動スコープ遷移と Chat Composer 取り込み」により置換（狭いカード内インライン入力 `repo_action_capture` を廃止し、`Actions` ペインへの自動スコープ遷移に統合）。
+操作手順: [repo Actions](../guide/repo-actions.md)。
+
+## 2026-12-17 — Repo ヘッダー Actions 自動スコープ遷移と Chat Composer 取り込み
+
+裁定: Selected Repo カード内のインライン入力（旧 `＋ Action` / `repo_action_capture`）を撤去し、
+Repo ヘッダーの `Actions` ボタン（L-Rail `NavSection::Actions` と同一正本の Phosphor `Tray` アイコン、
+未完了件数があるときは `Actions · N`）から左サイドバーの `Actions` ペインへ自動スコープ遷移する。
+Memory: `mem_1Ci6gTED4r5JnMDivWCFAA`。
+
+- **Atlas 解決の拡張（`resolve_atlas_by_spec`）**: `.vp.kdl` の `creo { atlas "…" }` を Atlas ID 完全一致だけでなく、
+  表示名（大小文字非依存）および path 末尾 slug（大小文字非依存、空や `"/"` のみは除外）でも解決する。
+  同名候補が複数ある場合は書き込み可能な Atlas を優先する。
+- **自動スコープ（`compute_repo_actions_scope` / `open_for_repo`）**: 解決できた Atlas ID を `filter_atlas_id` にセットし、
+  書き込み可能なら `capture_atlas_id` にも同時セットして `NavSection::Actions` を開く。未設定・不正・未解決のときは
+  暗黙に別 Atlas へフォールバックせず、直前の選択を保ったまま `scoped_repo_notice` で理由を案内する（通常のセクション切替や手動フィルター変更でクリア）。
+- **ワンクリック往復と Chat Composer 取り込み**:
+  - `Actions` ペイン上部に `Lanes` 戻るボタン（Phosphor `ArrowLeft`）を常設し、元の Repo / Lane 選択を保ったまま往復できる。
+  - 未完了（`!done`）の Action 行に `取り込む` ボタン（Phosphor `Chat`）を置き、アクティブ lane の Chat Composer へ
+    `append_action_to_draft`（`Todo (<id>): <本文>`、既存ドラフトが非空なら消さずに `\n\n` で末尾追記）でセットして `NavSection::Lanes` に戻り、Composer にフォーカスを当てる（自動送信はしない）。
+  - アクティブ lane で TUI Console ペインが solo 表示中でも、同 lane に GUI Chat セッションがあれば `click_session_tab(..., TabClick::Solo, ...)` で pane layout ごと切り替えて Composer を確実に表示する。
+
+Status: 実装済み（実機確認待ち）。
+
+## 2026-12-17 — `ATLASES` 見出し直結のインライン Actions ドロワー
+
+裁定: `Lanes` サイドバーの `ATLASES` 昇格層（[design 97](./97-lanes-four-layers.md)）では、同じ Creo Atlas に属する兄弟 Repo が 1 つのグループ枠に並ぶため、個別 Repo カードごとに `Actions` ボタンを繰り返さず、**Atlas グループ見出し右端に `Actions`（Phosphor `Tray`、未完了件数があれば `Actions · N`）を 1 つだけ置く**。
+Memory: `mem_1Ci6nNNwjUsd4Dhep2y7Xu`。
+
+- **インライン `Actions` ドロワー（`lanes_atlases::render_atlas_inline_actions_drawer`）**:
+  - 見出しの `Actions` を押すと左サイドバーを切り替えず、その Atlas 見出しの直下にインラインで開閉する（同時に 1 グループのみ。開くと折りたたみ中のグループも自動展開する）。
+  - `Lanes` 画面のまま兄弟 Repo を見渡しながら、① その Atlas への Quick Capture（`persist_capture` 合流）、② 未完了 Action 一覧（`open_atlas_actions_sorted`: `BUCKET_DEFS` 順 → `order` → `id`）の完了トグル（`toggle_item_done_and_persist`）、③ アクティブ lane の Chat Composer への `取り込む`（Phosphor `Chat`、`import_action_to_active_chat` / `append_action_to_draft` 共通化）、④ `Actions ペインで開く`（`open_for_atlas`）をすべて行える。
+- **重複ボタンの削減**:
+  - `ATLASES` グループ内の Selected Repo カード 2 段目ヘッダーからは `Actions` を外し、`+`（Sub-lane 追加）と `⏸`（一時停止）の 2 ボタンのみとする（`focus_repo_header_actions_for(true)`）。
+  - 未昇格 `PROCs` に残る Selected Repo カードは従来どおり `Actions` / `+` / `⏸` を維持する（ローカルで `ATLASES` 昇格だけ解除 `atlas=""` している Repo でも、`.vp.kdl` に `creo { atlas }` があればその Atlas スコープで `Actions` ペインを開ける: `effective_repo_actions_atlas_spec`）。
+
+Status: 実装済み（実機確認待ち）。

@@ -556,6 +556,21 @@ pub(crate) async fn handle_daemon_control(
                 .map_err(|e| e.to_string())?;
             Ok(serde_json::json!({"status": "ok", "path": path, "enabled": enabled}))
         }
+        "repos/set_atlas" => {
+            let path = payload["path"]
+                .as_str()
+                .ok_or_else(|| "path is required".to_string())?;
+            // null / 欠落 = `.vp.kdl` に戻す、"" = 明示的に解除、それ以外 = 昇格（カンマ区切りで複数所属、
+            // 先頭 = Primary。正規化は repos_file::AtlasOverride）
+            let atlas = payload["atlas"].as_str();
+            daemon_cap
+                .read()
+                .await
+                .set_repo_atlas(path, atlas)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({"status": "ok", "path": path, "atlas": atlas}))
+        }
         "repos/update" => {
             let path = payload["path"]
                 .as_str()
@@ -990,8 +1005,46 @@ fn wire_msg_view(m: &crate::capability::WireMessage) -> crate::flow::LatestMsgVi
 }
 
 pub(crate) fn collect_wire_repos(payload: &serde_json::Value) -> Vec<String> {
+    collect_wire_repos_with_lanes(payload, None)
+}
+
+pub(crate) fn collect_wire_repos_with_lanes(
+    payload: &serde_json::Value,
+    lanes: Option<&[(String, crate::repo::lane::LaneInfo)]>,
+) -> Vec<String> {
     let mut repos = std::collections::BTreeSet::new();
     let mut push_addr = |addr: &str| {
+        if let Some(handle) = crate::lane::session_registry::SessionHandle::parse(addr) {
+            if let Some(ls) = lanes {
+                let mut in_mem_repos = std::collections::BTreeSet::new();
+                for (_, lane) in ls {
+                    let Some(sv) = lane.sessions.as_ref() else {
+                        continue;
+                    };
+                    for s in &sv.sessions {
+                        if let Some(sid) = s.id.as_deref()
+                            && handle.matches_id_and_agent(
+                                &crate::lane::session_registry::SessionId::from(sid),
+                                &s.agent,
+                            )
+                            && !lane.address.repo.is_empty()
+                        {
+                            in_mem_repos.insert(lane.address.repo.clone());
+                        }
+                    }
+                }
+                if in_mem_repos.len() == 1 {
+                    repos.extend(in_mem_repos);
+                    return;
+                }
+            }
+            if let Ok(resolved) = crate::lane::session_registry::resolve_handle(&handle)
+                && !resolved.lane.repo.is_empty()
+            {
+                repos.insert(resolved.lane.repo);
+            }
+            return;
+        }
         if let Some((_, rest)) = addr.split_once('@') {
             let repo = rest.split('/').next().unwrap_or("");
             if !repo.is_empty() {
@@ -1298,6 +1351,52 @@ async fn handle_wire_channel(
         )
         .await;
     }
+    if method == "lane/title-tick" {
+        // TUI / wire で進む session の「1 ターン進んだ」合図（Claude の UserPromptSubmit hook）。
+        // 命名は repo 側で非同期に走るので、ここは routing だけ（失敗しても hook は止めない）。
+        let repo = payload
+            .get("repo")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "lane/title-tick: 'repo' (repo 名) required".to_string())?;
+        let label = payload
+            .get("lane")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "lane/title-tick: 'lane' (lane label) required".to_string())?;
+        let lr = state
+            .lane_registry
+            .as_ref()
+            .ok_or_else(|| "lane registry not initialized".to_string())?;
+        let path_key = {
+            let registry = lr.read().await;
+            registry
+                .iter()
+                .find(|(_k, lanes)| lanes.iter().any(|l| l.address.repo == repo))
+                .map(|(k, _)| k.clone())
+        }
+        .ok_or_else(|| format!("lane/title-tick: repo '{repo}' の repo が registry に無い"))?;
+        let label = if vp_paths::LEGACY_ROOT_LANE_NAMES.contains(&label) {
+            vp_paths::ROOT_LANE_NAME
+        } else {
+            label
+        };
+        let mut fwd = serde_json::json!({
+            "lane": crate::repo::lane::LaneAddress::new(repo, label).canonical(),
+        });
+        for key in ["session", "session_id"] {
+            if let Some(v) = payload.get(key).filter(|v| !v.is_null()) {
+                fwd[key] = v.clone();
+            }
+        }
+        return forward_to_sp_control(
+            &state.control_channels,
+            &path_key,
+            "session_title_tick",
+            &fwd,
+        )
+        .await;
+    }
     if let Some(sub) = method.strip_prefix("wire/") {
         if sub == "federate"
             && payload
@@ -1336,26 +1435,22 @@ async fn handle_wire_channel(
             .delivery_notify
             .as_ref()
             .ok_or_else(|| "wire delivery_notify not initialized".to_string())?;
+        let lanes_snapshot: Option<Vec<(String, crate::repo::lane::LaneInfo)>> =
+            match state.lane_registry.as_ref() {
+                Some(reg) => Some(
+                    reg.read()
+                        .await
+                        .iter()
+                        .flat_map(|(k, v)| v.iter().map(move |l| (k.clone(), l.clone())))
+                        .collect(),
+                ),
+                None => None,
+            };
         let wire_repos = if matches!(sub, "send" | "federate" | "ack") {
-            collect_wire_repos(&payload)
+            collect_wire_repos_with_lanes(&payload, lanes_snapshot.as_deref())
         } else {
             Vec::new()
         };
-        let lanes_snapshot: Option<Vec<(String, crate::repo::lane::LaneInfo)>> =
-            if matches!(sub, "send" | "federate") {
-                match state.lane_registry.as_ref() {
-                    Some(reg) => Some(
-                        reg.read()
-                            .await
-                            .iter()
-                            .flat_map(|(k, v)| v.iter().map(move |l| (k.clone(), l.clone())))
-                            .collect(),
-                    ),
-                    None => None,
-                }
-            } else {
-                None
-            };
         let result = if matches!(sub, "send" | "federate") {
             crate::daemon::federation_wire::send(
                 store,
@@ -2779,6 +2874,7 @@ mod tests {
             name: "someone".to_string(),
             registered_at: "2026-09-10T00:00:00Z".to_string(),
             connected: true,
+            ..Default::default()
         }]);
         assert_eq!(state.hub_nodes.get()[0].handle, "@someone", "hub_nodes");
         creo_actions.set(vec![crate::creo::client::CreoAction {

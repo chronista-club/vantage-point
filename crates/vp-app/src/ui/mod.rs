@@ -9,7 +9,9 @@ pub mod buffer;
 pub mod devices_panel;
 pub mod editor_host;
 pub mod lane_hud;
+pub mod lane_rack;
 pub mod lane_switcher;
+pub mod lanes_atlases;
 pub mod lanes_layers;
 pub mod lanes_panel;
 pub mod lanes_tree;
@@ -34,9 +36,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use creo_ui_gpui::{
-    CreoAppThemeExt, CreoEdgeShell, CreoPill, CreoPillSize, CreoPillVariant, CreoSpatialExt,
-    CreoSurface, CreoTextarea, DeckDirection, PeekAxis, SurfaceElevation, SurfacePadding,
-    TextareaSubmitMode, deck_direction, logical_px, to_rgba, tokens,
+    CreoAppThemeExt, CreoEdgeShell, CreoInspectableExt, CreoPill, CreoPillSize, CreoPillVariant,
+    CreoSpatialExt, CreoSurface, CreoTextarea, CreoThemeGlobal, CreoWindowThemeExt, DeckDirection,
+    PeekAxis, SurfaceElevation, SurfacePadding, TextareaSubmitMode, deck_direction, logical_px,
+    to_rgba, tokens,
 };
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable,
@@ -53,6 +56,12 @@ use crate::event_proxy::{RoutedEvent, WindowId};
 use crate::events::AppEvent;
 use crate::session_state::SidebarForm;
 
+/// セッション／Lane タイトルを描く全サーフェス共通の太さ。
+/// 日本語タイトルは SEMIBOLD / BOLD だと字面が重くなるため、レギュラーで統一する。
+/// 階層差（セクション見出し・Selected カード / PAUSED 行の Repo 見出し・Atlas グループ名・`#n` バッジ）は
+/// 別の太さで保つので、ここには含めない。
+pub(crate) const SESSION_TITLE_FONT_WEIGHT: gpui::FontWeight = gpui::FontWeight::NORMAL;
+
 static NEXT_CHAT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
 const DEFAULT_SIDEBAR_WIDTH_PX: f32 = editor_host::DEFAULT_SIDEBAR_WIDTH_PX;
@@ -63,7 +72,11 @@ actions!(
         Quit,
         ToggleSidebar,
         ToggleRrail,
+        FocusPrevRrailTool,
+        FocusNextRrailTool,
         ToggleBoard,
+        OpenInTerminal,
+        ToggleLaneSummary,
         QuickNewPane,
         PromoteFocusedSessionToLead,
         ToggleLaneSwitcher,
@@ -264,6 +277,57 @@ fn section_keybindings(is_macos: bool) -> Vec<KeyBinding> {
     bindings
 }
 
+/// R-Peek の出しっぱなしツール間のフォーカス巡回。表示は `rrail::rrail_cycle_shortcut_hint`。
+/// macOS は `⌥⌘[` / `⌥⌘]`（`⌘[` / `⌘]` の Sidebar / R-Peek 開閉の隣）。Windows / Linux は
+/// `Ctrl+Alt+PageUp` / `Ctrl+Alt+PageDown` で、Terminal には渡す（`Ctrl+Alt` は AltGr を兼ねる配列があり、
+/// `[` / `]` だと AltGr での文字入力を奪うため、文字を生まないキーにする）。
+fn rrail_focus_keybindings(is_macos: bool) -> Vec<KeyBinding> {
+    if is_macos {
+        vec![
+            KeyBinding::new("alt-cmd-[", FocusPrevRrailTool, None),
+            KeyBinding::new("alt-cmd-]", FocusNextRrailTool, None),
+        ]
+    } else {
+        vec![
+            KeyBinding::new(
+                "ctrl-alt-pageup",
+                FocusPrevRrailTool,
+                Some(NOT_TERMINAL_PANE_CONTEXT),
+            ),
+            KeyBinding::new(
+                "ctrl-alt-pagedown",
+                FocusNextRrailTool,
+                Some(NOT_TERMINAL_PANE_CONTEXT),
+            ),
+        ]
+    }
+}
+
+/// Center 右上ヘッダの Board / Open in Terminal / Lane Summary のショートカット。
+/// 鍵と案内の文字は `workspace::HeaderShortcut` が正本（ヘッダの表示とずれない）。
+/// 非 macOS の新設 2 つは TerminalPane 内では奪わない（`ctrl-shift-b` は既存どおりどこでも効く）。
+fn header_shortcut_keybindings(is_macos: bool) -> Vec<KeyBinding> {
+    use workspace::HeaderShortcut;
+    let new_ctx = if is_macos {
+        None
+    } else {
+        Some(NOT_TERMINAL_PANE_CONTEXT)
+    };
+    vec![
+        KeyBinding::new(HeaderShortcut::Board.keystroke(is_macos), ToggleBoard, None),
+        KeyBinding::new(
+            HeaderShortcut::Terminal.keystroke(is_macos),
+            OpenInTerminal,
+            new_ctx,
+        ),
+        KeyBinding::new(
+            HeaderShortcut::LaneSummary.keystroke(is_macos),
+            ToggleLaneSummary,
+            new_ctx,
+        ),
+    ]
+}
+
 fn promote_lead_keybindings(is_macos: bool) -> Vec<KeyBinding> {
     vec![KeyBinding::new(
         workspace::promote_lead_shortcut_keystroke(is_macos),
@@ -272,7 +336,7 @@ fn promote_lead_keybindings(is_macos: bool) -> Vec<KeyBinding> {
     )]
 }
 
-/// Register top-level GPUI keyboard shortcuts (`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+Shift+B`, `Cmd+D`,
+/// Register top-level GPUI keyboard shortcuts (`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+Shift+B/T/O`, `Cmd+D`,
 /// `Cmd+Shift+P`, `Cmd+K` / `Cmd+S`, `Cmd+Shift+L/W/A/D`, `Cmd+,`, `Cmd+1..8`, `Cmd+Shift+1..8`)
 /// and native macOS menus.
 pub fn bind_shell_keys(cx: &mut App) {
@@ -285,7 +349,6 @@ pub fn bind_shell_keys(cx: &mut App) {
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-[", ToggleSidebar, None),
             KeyBinding::new("cmd-]", ToggleRrail, None),
-            KeyBinding::new("cmd-shift-b", ToggleBoard, None),
             KeyBinding::new("cmd-d", QuickNewPane, None),
             KeyBinding::new("cmd-k", ToggleLaneSwitcher, None),
             KeyBinding::new("cmd-s", ToggleLaneSwitcher, None),
@@ -337,7 +400,6 @@ pub fn bind_shell_keys(cx: &mut App) {
             KeyBinding::new("ctrl-q", Quit, Some(NOT_TERMINAL_PANE_CONTEXT)),
             KeyBinding::new("ctrl-[", ToggleSidebar, Some(NOT_TERMINAL_PANE_CONTEXT)),
             KeyBinding::new("ctrl-]", ToggleRrail, Some(NOT_TERMINAL_PANE_CONTEXT)),
-            KeyBinding::new("ctrl-shift-b", ToggleBoard, None),
             KeyBinding::new("ctrl-d", QuickNewPane, Some(NOT_TERMINAL_PANE_CONTEXT)),
             KeyBinding::new("ctrl-shift-d", QuickNewPane, None),
             KeyBinding::new(
@@ -380,7 +442,6 @@ pub fn bind_shell_keys(cx: &mut App) {
             KeyBinding::new("ctrl-q", Quit, Some(NOT_TERMINAL_PANE_CONTEXT)),
             KeyBinding::new("ctrl-[", ToggleSidebar, Some(NOT_TERMINAL_PANE_CONTEXT)),
             KeyBinding::new("ctrl-]", ToggleRrail, Some(NOT_TERMINAL_PANE_CONTEXT)),
-            KeyBinding::new("ctrl-shift-b", ToggleBoard, None),
             KeyBinding::new("ctrl-d", QuickNewPane, Some(NOT_TERMINAL_PANE_CONTEXT)),
             KeyBinding::new("ctrl-shift-d", QuickNewPane, None),
             KeyBinding::new(
@@ -431,8 +492,10 @@ pub fn bind_shell_keys(cx: &mut App) {
         .detach();
     }
 
+    cx.bind_keys(header_shortcut_keybindings(cfg!(target_os = "macos")));
     cx.bind_keys(section_keybindings(cfg!(target_os = "macos")));
     cx.bind_keys(promote_lead_keybindings(cfg!(target_os = "macos")));
+    cx.bind_keys(rrail_focus_keybindings(cfg!(target_os = "macos")));
     cx.bind_keys(switcher_context_keybindings());
     buffer::bind_rich_text_keys(cx);
 
@@ -451,7 +514,11 @@ pub fn bind_shell_keys(cx: &mut App) {
             items: vec![
                 MenuItem::action("Toggle Sidebar", ToggleSidebar),
                 MenuItem::action("Toggle Right Panel", ToggleRrail),
+                MenuItem::action("Focus Previous Right Panel Tool", FocusPrevRrailTool),
+                MenuItem::action("Focus Next Right Panel Tool", FocusNextRrailTool),
                 MenuItem::action("Toggle Board", ToggleBoard),
+                MenuItem::action("Open in Terminal", OpenInTerminal),
+                MenuItem::action("Toggle Lane Summary", ToggleLaneSummary),
                 MenuItem::action("New Quick Session", QuickNewPane),
                 MenuItem::separator(),
                 MenuItem::action("Open Lanes", OpenSectionLanes),
@@ -544,6 +611,7 @@ impl SidebarMotionState {
 }
 
 pub struct VpShell {
+    pub(crate) gpui_window_id: gpui::WindowId,
     pub(crate) runtime: WindowRuntime,
     pub(crate) ui: UiState,
     midi_target: MidiTarget<WindowId>,
@@ -581,8 +649,9 @@ pub struct VpShell {
     pub(crate) actions_panel: actions_panel::ActionsPanelState,
     pub(crate) devices_panel: devices_panel::DevicesPanelState,
     pub(crate) settings_panel: settings_panel::SettingsPanelState,
+    pub(crate) world_panel: world_panel::WorldPanelState,
     pub(crate) installed_fonts: Vec<String>,
-    focus_handle: FocusHandle,
+    pub(crate) focus_handle: FocusHandle,
 }
 
 impl VpShell {
@@ -594,6 +663,13 @@ impl VpShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let gpui_window_id = window.window_handle().window_id();
+        let initial_window_theme = ui.persist.session.effective_theme_id(&ui.settings);
+        window.set_creo_theme_id(initial_window_theme, cx);
+        if window.is_window_active() || cx.windows().len() <= 1 {
+            sync_focused_window_theme_fallback(gpui_window_id, cx);
+        }
+
         let mut midi_target = MidiTarget::new();
         midi_target.focus(runtime.window_id);
 
@@ -628,8 +704,13 @@ impl VpShell {
             editor_host::init_vp_editor_host(DEFAULT_SIDEBAR_WIDTH_PX, initial_rrail_width, cx);
         let initial_active_lane = ui.sidebar_state.active_lane_address.clone();
         let inspector_slot = gear_shutdown_slot.clone();
+        let inspector_rt = runtime.rt_handle.clone();
         let inspector_view = cx.new(move |_cx| {
-            rrail_inspector::RrailInspectorView::new(inspector_slot, initial_active_lane.as_deref())
+            rrail_inspector::RrailInspectorView::new(
+                inspector_slot,
+                initial_active_lane.as_deref(),
+                Some(inspector_rt),
+            )
         });
         cx.observe(&inspector_view, |_shell, _, cx| {
             cx.notify();
@@ -657,9 +738,10 @@ impl VpShell {
             if mode == creo_ui_gpui::EditorMode::On {
                 let open = shell.rrail_ui.open;
                 let tab = shell.rrail_ui.active_tab;
-                shell.inspector_view.update(cx, |view, cx| {
-                    view.sync_lazy_hub(open, tab, mode, cx);
-                });
+                let just_started = shell
+                    .inspector_view
+                    .update(cx, |view, cx| view.sync_lazy_hub(open, tab, mode, cx));
+                shell.sync_inspector_external_targets(just_started, cx);
             }
             shell.sync_midi_feedback(cx);
             cx.notify();
@@ -704,13 +786,16 @@ impl VpShell {
         })
         .detach();
 
-        // Sync OS window focus state for daemon active-lane & MIDI target ownership.
+        // Sync OS window focus state for daemon active-lane, MIDI target ownership,
+        // and global fallback theme used by panels without `&Window`.
         cx.observe_window_activation(window, |shell, window, cx| {
             let active = window.is_window_active();
             if active {
+                sync_focused_window_theme_fallback(shell.gpui_window_id, cx);
                 shell.midi_target.focus(shell.runtime.window_id);
                 shell.midi_nav.invalidate_feedback();
                 shell.sync_midi_feedback(cx);
+                cx.notify();
             } else {
                 shell.midi_nav.clear_held();
                 shell.end_rrail_resize_drag(cx);
@@ -725,6 +810,8 @@ impl VpShell {
             let metrics = capture_window_metrics(window);
             let _ = close_weak.update(cx, |shell, cx| {
                 shell.shutdown_inspector_hardware(cx);
+                shell.chat_ui.clear_media_assets(cx);
+                shell.board_ui.clear_image_viewer(cx);
                 shell.board_ui.teardown();
                 shell.midi_target.close(shell.runtime.window_id);
                 shell.midi_nav.clear_held();
@@ -766,6 +853,7 @@ impl VpShell {
         cx.set_creo_font_families(initial_ui_font, initial_mono_font);
 
         Self {
+            gpui_window_id,
             runtime,
             ui,
             midi_target,
@@ -794,6 +882,7 @@ impl VpShell {
             actions_panel,
             devices_panel: devices_panel::DevicesPanelState::default(),
             settings_panel,
+            world_panel: world_panel::WorldPanelState::default(),
             installed_fonts,
             focus_handle,
         }
@@ -811,6 +900,8 @@ impl VpShell {
         let known_lanes_before = crate::app::on_lanes::known_lane_addrs(&self.ui.sidebar_state);
         let mut saw_settings_fetched = false;
         let mut saw_activity_update = false;
+        let mut saw_local_urls = false;
+        let mut saw_lanes_changed = false;
         let mut saw_gears_event = false;
         let mut midi_device_events: Vec<serde_json::Value> = Vec::new();
         let mut touched_terminals: Vec<(String, u32)> = Vec::new();
@@ -828,7 +919,12 @@ impl VpShell {
                 AppEvent::CanvasMessage { message, .. } => {
                     if message.get("type").and_then(|v| v.as_str()) == Some("board_updated") {
                         self.board_ui.selected_item_by_lane.clear();
+                        self.board_ui.notice = None;
                     }
+                }
+                AppEvent::BoardMutateFailed { method, error } => {
+                    self.board_ui.notice =
+                        Some(format!("Board 操作（{method}）に失敗しました: {error}"));
                 }
                 AppEvent::BoardReadResult { .. } => {
                     self.board_ui.selected_item_by_lane.clear();
@@ -855,6 +951,10 @@ impl VpShell {
                 }
                 AppEvent::LocalUrlsResult(result) => {
                     follow_up_ipc.extend(self.lanes_panel.on_local_urls_result(result));
+                    saw_local_urls = true;
+                }
+                AppEvent::ReposLoaded(_) | AppEvent::LanesLoaded { .. } => {
+                    saw_lanes_changed = true;
                 }
                 AppEvent::SubCreateResult {
                     repo_path, error, ..
@@ -917,8 +1017,24 @@ impl VpShell {
                 let _ = self.lanes_panel.on_local_urls_result(&res);
             }
         }
+        self.sync_inspector_review_targets(cx);
+        if saw_local_urls || saw_lanes_changed {
+            // Local URLs 変更の合図（`saw_local_urls`）または稼働中 lane 一覧の変化時は、`lane-local-urls.json`（単一 SSOT）を再同期する
+            if saw_local_urls {
+                let target_lane = self.lanes_panel.open_links_lane.clone();
+                self.sync_inspector_external_targets_for_lane(
+                    target_lane.is_none(),
+                    target_lane.as_ref(),
+                    cx,
+                );
+            } else {
+                self.sync_inspector_external_targets(false, cx);
+            }
+        }
         if should_quit {
             self.shutdown_inspector_hardware(cx);
+            self.chat_ui.clear_media_assets(cx);
+            self.board_ui.clear_image_viewer(cx);
             self.board_ui.teardown();
             self.ui.persist.save();
             cx.quit();
@@ -948,6 +1064,7 @@ impl VpShell {
         self.sync_rrail_subscriptions();
         self.sync_inspector_active_lane(cx);
         self.ensure_active_board_loaded();
+        self.reconcile_lane_rack_fold();
         self.sync_midi_feedback(cx);
         if saw_gears_event
             && self.active_section == NavSection::Devices
@@ -964,12 +1081,18 @@ impl VpShell {
         self.active_section = section;
         self.ui.viewing_lanes_section = section == NavSection::Lanes;
         if section != NavSection::Lanes {
+            self.board_ui.clear_image_viewer(cx);
             self.board_ui.hide_webview();
             self.lane_hud.dismiss_now();
         }
         self.lanes_panel.clear_confirmations();
+        self.lanes_panel.forget_pin_hover();
+        self.actions_panel.scoped_repo_notice = None;
         self.settings_panel.confirm_daemon_restart = false;
         if section == NavSection::Devices && prev != NavSection::Devices {
+            // Lane Rack の折りたたみの手動指定は Devices を表示している間だけ。開き直したら自動に戻す
+            // （表示していない間の抜き差しは LNX snapshot が更新されず、種別の変化を拾えないため）
+            self.devices_panel.lane_rack_fold_override = None;
             self.remember_active_lane_for_devices();
             self.send_sidebar_ipc(r#"{"t":"devices:select"}"#);
             self.sync_inspector_active_lane(cx);
@@ -1021,6 +1144,7 @@ impl VpShell {
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         let was_open = self.sidebar_open;
         self.sidebar_open = !self.sidebar_open;
+        self.lanes_panel.forget_pin_hover();
         if self.sidebar_open {
             self.lane_hud.dismiss_now();
         }
@@ -1101,6 +1225,13 @@ impl VpShell {
                 .on_section_change(prev, NavSection::Lanes);
         }
         self.ui.viewing_lanes_section = true;
+        // 別の Repo を選んだら「この枠で開く」の記憶を捨てる（Selected は Primary 枠で開く）。
+        // Atlas 枠の中のクリックは、この後の枠の on_click が記憶し直す（lanes_atlases::expanded_atlas_key）
+        if self.lanes_panel.atlases.selected_atlas_repo.as_deref() != Some(repo_path.as_str()) {
+            self.lanes_panel.atlases.forget_frame_click();
+        }
+        self.lanes_panel.clear_confirmations();
+        self.actions_panel.scoped_repo_notice = None;
         self.board_ui.confirm_clear = false;
         self.devices_panel.pending_takeover = None;
         self.devices_panel.last_active_lane = Some(devices_panel::PinLaneTarget {
@@ -1258,7 +1389,7 @@ impl VpShell {
         }
         self.ui.settings.ui_font_family = normalized;
         if let Err(err) = self.ui.settings.save() {
-            tracing::warn!(error = %err, "failed to save ui_font_family to vp-app.toml");
+            tracing::warn!(error = %err, "failed to save ui_font_family to vp-app.kdl");
             self.ui.last_error = Some(format!("フォント設定の保存に失敗しました: {err}"));
         }
         self.sync_font_families(cx);
@@ -1272,7 +1403,7 @@ impl VpShell {
         }
         self.ui.settings.mono_font_family = normalized;
         if let Err(err) = self.ui.settings.save() {
-            tracing::warn!(error = %err, "failed to save mono_font_family to vp-app.toml");
+            tracing::warn!(error = %err, "failed to save mono_font_family to vp-app.kdl");
             self.ui.last_error = Some(format!("フォント設定の保存に失敗しました: {err}"));
         }
         self.sync_font_families(cx);
@@ -1285,13 +1416,13 @@ impl VpShell {
         }
         self.ui.settings.show_shortcut_hints = Some(enabled);
         if let Err(err) = self.ui.settings.save() {
-            tracing::warn!(error = %err, "failed to save show_shortcut_hints to vp-app.toml");
+            tracing::warn!(error = %err, "failed to save show_shortcut_hints to vp-app.kdl");
             self.ui.last_error = Some(format!("表示設定の保存に失敗しました: {err}"));
         }
         cx.notify();
     }
 
-    /// Chat のユーザーアイコンを切り替えて `vp-app.toml` に保存する。
+    /// Chat のユーザーアイコンを切り替えて `vp-app.kdl` に保存する。
     pub(crate) fn set_user_chat_icon(
         &mut self,
         icon: crate::chat::user_icon::UserChatIcon,
@@ -1302,8 +1433,63 @@ impl VpShell {
         }
         self.ui.settings.user_chat_icon = Some(icon.slug().to_string());
         if let Err(err) = self.ui.settings.save() {
-            tracing::warn!(error = %err, "failed to save user_chat_icon to vp-app.toml");
+            tracing::warn!(error = %err, "failed to save user_chat_icon to vp-app.kdl");
             self.ui.last_error = Some(format!("表示設定の保存に失敗しました: {err}"));
+        }
+        cx.notify();
+    }
+
+    /// この Window の現在の実効 `CreoTheme`（Window 個別テーマ → `App` 既定テーマ）。
+    #[must_use]
+    pub(crate) fn creo_theme(&self, cx: &App) -> creo_ui_gpui::CreoTheme {
+        cx.creo_theme_for_window_id(self.gpui_window_id)
+    }
+
+    /// GPUI `WindowThemeOverride`（Inspector Latent 切替を含む）を反映した現在の実効 `CreoThemeId`。
+    #[must_use]
+    pub(crate) fn effective_window_theme_id(&self, cx: &App) -> creo_ui_gpui::CreoThemeId {
+        cx.creo_theme_id_for_window_id(self.gpui_window_id)
+    }
+
+    /// この Window 個別のテーマを上書きして `session.<N>.json` に保存する。
+    pub(crate) fn set_window_theme(
+        &mut self,
+        id: creo_ui_gpui::CreoThemeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ui.persist.save_theme(id);
+        window.set_creo_theme_id(id, cx);
+        if window.is_window_active() || cx.windows().len() <= 1 {
+            sync_focused_window_theme_fallback(self.gpui_window_id, cx);
+        }
+        cx.notify();
+    }
+
+    /// この Window のテーマを次のプリセットへ順送りし、`session.<N>.json` に保存する。
+    pub(crate) fn cycle_window_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = window.creo_theme_id(cx).next();
+        self.set_window_theme(next, window, cx);
+    }
+
+    /// ユーザ既定テーマを `vp-app.kdl` に保存し、この Window の個別上書きをクリアして既定に揃える。
+    pub(crate) fn set_default_theme(
+        &mut self,
+        id: creo_ui_gpui::CreoThemeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ui.settings.theme.as_deref() != Some(id.as_str()) {
+            self.ui.settings.theme = Some(id.as_str().to_string());
+            if let Err(err) = self.ui.settings.save() {
+                tracing::warn!(error = %err, "failed to save theme to vp-app.kdl");
+                self.ui.last_error = Some(format!("表示設定の保存に失敗しました: {err}"));
+            }
+        }
+        self.ui.persist.clear_theme();
+        window.set_creo_theme_id(id, cx);
+        if window.is_window_active() || cx.windows().len() <= 1 {
+            sync_focused_window_theme_fallback(self.gpui_window_id, cx);
         }
         cx.notify();
     }
@@ -1479,10 +1665,6 @@ impl VpShell {
         cx.notify();
     }
 
-    pub(crate) fn request_usage_refresh(&self) {
-        self.runtime.request_usage_refresh();
-    }
-
     pub(crate) fn fetch_daemon_settings(&mut self, cx: &mut Context<Self>) {
         self.send_sidebar_ipc(r#"{"t":"settings:fetch"}"#);
         cx.notify();
@@ -1509,22 +1691,55 @@ impl VpShell {
         );
     }
 
+    /// 稼働中 lane 一覧を Inspector の外部ターゲットへ同期し、必要なら `lane-local-urls.json` を probe する。
+    pub(crate) fn sync_inspector_external_targets(
+        &mut self,
+        force_probe: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_inspector_external_targets_for_lane(force_probe, None, cx);
+    }
+
+    pub(crate) fn sync_inspector_external_targets_for_lane(
+        &mut self,
+        force_all: bool,
+        force_lane: Option<&(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let live_lanes = collect_live_lane_targets(&self.ui.sidebar_state);
+        self.inspector_view.update(cx, |view, cx| {
+            view.sync_live_lane_targets(live_lanes, force_all, force_lane, cx);
+        });
+    }
+
+    /// 全 Repo / lane 一覧を Inspector の Review 送信先ピッカーへ同期する（変化時のみ pane が再描画）。
+    pub(crate) fn sync_inspector_review_targets(&mut self, cx: &mut Context<Self>) {
+        let targets =
+            rrail_inspector::build_review_targets(&self.ui.sidebar_state, &self.ui_focused_session);
+        self.inspector_view.update(cx, |view, cx| {
+            view.sync_review_targets(targets, cx);
+        });
+    }
+
     pub(crate) fn sync_inspector_active_lane(&mut self, cx: &mut Context<Self>) {
         let active_lane = self.ui.sidebar_state.active_lane_address.clone();
         self.inspector_view.update(cx, |view, cx| {
             view.sync_shell_active_lane(active_lane.as_deref(), cx);
         });
+        self.sync_inspector_review_targets(cx);
     }
 
     pub(crate) fn shutdown_inspector_hardware(&mut self, cx: &mut Context<Self>) {
-        self.inspector_view.update(cx, |view, _cx| {
-            view.shutdown_hardware_blocking();
+        self.inspector_view.update(cx, |view, cx| {
+            view.shutdown_hardware_blocking(cx);
         });
         rrail_inspector::shutdown_gear_slot_blocking(&self.gear_shutdown_slot);
     }
 
     fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
         self.shutdown_inspector_hardware(cx);
+        self.chat_ui.clear_media_assets(cx);
+        self.board_ui.clear_image_viewer(cx);
         self.board_ui.teardown();
         let metrics = capture_window_metrics(window);
         self.ui.persist.save_on_quit(metrics);
@@ -1544,8 +1759,47 @@ impl VpShell {
         self.toggle_rrail(cx);
     }
 
+    fn on_focus_prev_rrail_tool(
+        &mut self,
+        _: &FocusPrevRrailTool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cycle_rrail_focus(rrail::RrailCycleDir::Prev, cx);
+    }
+
+    fn on_focus_next_rrail_tool(
+        &mut self,
+        _: &FocusNextRrailTool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cycle_rrail_focus(rrail::RrailCycleDir::Next, cx);
+    }
+
     fn on_toggle_board(&mut self, _: &ToggleBoard, _window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_board(cx);
+    }
+
+    fn on_open_in_terminal(
+        &mut self,
+        _: &OpenInTerminal,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        // ヘッダの Terminal アイコンと同じ — アクティブ lane の作業ディレクトリを外部 Terminal で開く
+        if let Some((_, lane)) = workspace::find_active_lane_in(&self.ui.sidebar_state) {
+            self.open_lane_in_terminal(lane.cwd.clone());
+        }
+    }
+
+    fn on_toggle_lane_summary(
+        &mut self,
+        _: &ToggleLaneSummary,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        observation::toggle(self, cx);
     }
 
     fn on_quick_new_pane(
@@ -1571,7 +1825,15 @@ impl Render for VpShell {
         }
         self.drain_voice_result(window, cx);
         self.sync_font_families(cx);
-        let theme = cx.creo_theme();
+        let active_window_id = if window.is_window_active() || cx.windows().len() <= 1 {
+            Some(self.gpui_window_id)
+        } else {
+            cx.active_window().map(|h| h.window_id())
+        };
+        if active_window_id == Some(self.gpui_window_id) {
+            sync_focused_window_theme_fallback(self.gpui_window_id, cx);
+        }
+        let theme = cx.creo_theme_for_window(window);
         self.ui.terminal_palette =
             crate::terminal::emulator::TerminalPalette::from_creo_theme(&theme);
         let editor_metrics = editor_host::read_editor_metrics(&self.editor_host, cx);
@@ -1581,23 +1843,35 @@ impl Render for VpShell {
 
         let titlebar = titlebar::render_titlebar(self, cx);
         let lrail = lrail::render_lrail(self, editor_metrics, cx);
-        let sidebar_panel = self.sidebar_open.then(|| match self.active_section {
-            NavSection::Lanes => lanes_panel::render_lanes_panel(self, editor_metrics, cx),
-            NavSection::World => world_panel::render_world_panel(self, cx),
-            NavSection::Actions => actions_panel::render_actions_panel(self, cx),
-            NavSection::Devices => devices_panel::render_devices_panel(self, cx),
-            NavSection::Settings => unreachable!("設定は中央のオーバーレイで開く"),
+        let render_wid = self.gpui_window_id;
+        let sidebar_panel = self.sidebar_open.then(|| {
+            with_window_theme_fallback_scope(render_wid, active_window_id, cx, |cx| {
+                match self.active_section {
+                    NavSection::Lanes => lanes_panel::render_lanes_panel(self, editor_metrics, cx),
+                    NavSection::World => world_panel::render_world_panel(self, cx),
+                    NavSection::Actions => actions_panel::render_actions_panel(self, cx),
+                    NavSection::Devices => devices_panel::render_devices_panel(self, cx),
+                    NavSection::Settings => unreachable!("設定は中央のオーバーレイで開く"),
+                }
+            })
         });
         let main_area = workspace::render_workspace(self, window, cx);
         let rrail = rrail::render_rrail(self, cx);
-        let status_strip = status_strip::render_status_strip(self, editor_metrics, cx);
+        let status_strip = status_strip::render_status_strip(self, editor_metrics, window, cx);
 
         let mut left_edge = div().h_full().flex().flex_row().child(
             div()
                 .w(logical_px(lrail_width))
                 .h_full()
                 .flex_shrink_0()
-                .child(lrail),
+                .child(lrail)
+                .controls(
+                    "vp-lrail",
+                    "Lrail Navigation",
+                    &editor_host::vp_lrail_controls(),
+                    window,
+                    cx,
+                ),
         );
 
         if let Some(panel) = sidebar_panel {
@@ -1633,7 +1907,14 @@ impl Render for VpShell {
                     .h_full()
                     .flex_shrink_0()
                     .overflow_hidden()
-                    .child(reveal_surface),
+                    .child(reveal_surface)
+                    .controls(
+                        "vp-sidebar",
+                        "Sidebar Panel",
+                        &editor_host::vp_sidebar_controls(),
+                        window,
+                        cx,
+                    ),
             );
         }
 
@@ -1692,6 +1973,10 @@ impl Render for VpShell {
 
         let hud_overlay = lane_hud::render_lane_switch_hud_overlay(self, lrail_width, cx);
         let switcher_overlay = lane_switcher::render_lane_switcher_overlay(self, cx);
+        for old in self.chat_ui.original_images.drain_evicted() {
+            old.remove_asset(cx);
+        }
+        let lightbox_overlay = crate::chat::media_view::render_media_lightbox(self, cx);
 
         let mut root = div()
             .id("vp-shell-root")
@@ -1706,7 +1991,11 @@ impl Render for VpShell {
             .on_action(cx.listener(Self::on_quit))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_rrail))
+            .on_action(cx.listener(Self::on_focus_prev_rrail_tool))
+            .on_action(cx.listener(Self::on_focus_next_rrail_tool))
             .on_action(cx.listener(Self::on_toggle_board))
+            .on_action(cx.listener(Self::on_open_in_terminal))
+            .on_action(cx.listener(Self::on_toggle_lane_summary))
             .on_action(cx.listener(Self::on_quick_new_pane))
             .on_action(
                 cx.listener(|shell, _: &PromoteFocusedSessionToLead, _win, cx| {
@@ -1803,6 +2092,9 @@ impl Render for VpShell {
         if let Some(switcher) = switcher_overlay {
             root = root.child(switcher);
         }
+        if let Some(lightbox) = lightbox_overlay {
+            root = root.child(lightbox);
+        }
 
         creo_ui_gpui::apply_creo_ui_font(root, window, cx)
     }
@@ -1812,36 +2104,63 @@ impl VpShell {
     /// Markdown 内のリンククリックを処理する。
     ///
     /// - `https://` / `http://`: 既存の [`Self::open_external_url`]（`webbrowser::open`）
-    /// - `file://`: 現在アクティブなレーンの workdir 配下の通常ファイルであれば、
-    ///   既存の [`Self::open_code_file`] で R-Rail の Code ビューアに開く
+    /// - `file://`（パーセントデコード・`#L..` 除去・UNC / NUL / 遠隔 host の拒否は
+    ///   [`buffer::classify_markdown_link`]）:
+    ///   - 画像（png / jpg / jpeg / webp / svg）→ 実在すれば VP 内のライトボックスで拡大
+    ///     （Code ビューアは画像を描けない）
+    ///   - アクティブ lane の workdir 配下 → `.drawio` は Board、それ以外は R-Rail の Code
+    ///   - workdir の外（scratch のスクショ等）→ 実在する draw.io は Board、HTML は既定アプリ。
+    ///     それ以外の種類は 1 クリックで実行させないために開かない
     pub(crate) fn open_markdown_link(
         &mut self,
         preferred_lane: Option<&str>,
         url: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        use crate::chat::media::{LocalFileKind, classify_local_file_kind};
         match buffer::classify_markdown_link(url) {
             buffer::MarkdownLinkTarget::ExternalUrl(target) => {
                 self.open_external_url(target);
             }
-            buffer::MarkdownLinkTarget::FilePath { path, .. } => {
+            buffer::MarkdownLinkTarget::FilePath { path, line } => {
+                let kind = classify_local_file_kind(&path);
+                if kind == LocalFileKind::Image {
+                    if path.is_absolute() && path.is_file() {
+                        self.open_media_lightbox(path, window, cx);
+                    } else {
+                        tracing::debug!(path = %path.display(), "markdown file:// image is not a regular file (ignored)");
+                    }
+                    return;
+                }
                 if let Some((lane_addr, rel_path)) =
                     self.resolve_file_link_in_active_lane(preferred_lane, &path)
                 {
-                    let was_open = self.rrail_ui.open;
-                    let changed = self.rrail_ui.active_tab != rrail::RrailTab::Code;
-                    self.rrail_ui.open = true;
-                    self.rrail_ui.active_tab = rrail::RrailTab::Code;
-                    // ユーザーのリンククリック起点なので、Code タブの幅へ寄せる
-                    if changed || !was_open {
-                        self.apply_rrail_tab_width(was_open, cx);
+                    match crate::drawio::file_link_action(&path, line) {
+                        // `.drawio` で行指定なし → 図版として Board に貼る
+                        crate::drawio::FileLinkAction::PinDrawioToBoard => {
+                            if let Some(cwd) = crate::app::lane_view::lookup_lane_cwd_by_address(
+                                &self.ui.sidebar_state,
+                                &lane_addr,
+                            ) {
+                                self.pin_drawio_file_to_board(cwd.join(&rel_path), cx);
+                            }
+                        }
+                        crate::drawio::FileLinkAction::OpenCode => {
+                            self.reveal_tool(rrail::RrailTab::Code, cx);
+                            self.open_code_file(lane_addr, rel_path, cx);
+                        }
                     }
-                    self.sync_rrail_subscriptions();
-                    self.open_code_file(lane_addr, rel_path, cx);
+                } else if kind.is_media() && path.is_absolute() && path.is_file() {
+                    if kind == LocalFileKind::Drawio && line.is_none() {
+                        self.pin_drawio_file_to_board(path, cx);
+                    } else {
+                        self.open_local_file_externally(path);
+                    }
                 } else {
                     tracing::debug!(
                         path = %path.display(),
-                        "markdown file:// link is outside active lane workdir or not a regular file (ignored)"
+                        "markdown file:// link is outside active lane workdir and not an openable media file (ignored)"
                     );
                 }
             }
@@ -1876,11 +2195,11 @@ impl VpShell {
         cx: &Context<Self>,
     ) -> buffer::LinkClickHandler {
         let weak = cx.weak_entity();
-        std::rc::Rc::new(move |url: &str, _window: &mut Window, cx: &mut App| {
+        std::rc::Rc::new(move |url: &str, window: &mut Window, cx: &mut App| {
             let url_owned = url.to_string();
             let lane_owned = preferred_lane.clone();
             let _ = weak.update(cx, |shell, cx| {
-                shell.open_markdown_link(lane_owned.as_deref(), &url_owned, cx);
+                shell.open_markdown_link(lane_owned.as_deref(), &url_owned, window, cx);
             });
         })
     }
@@ -1961,10 +2280,148 @@ pub(crate) fn count_unread_lanes(
     awaiting + canvas + wire
 }
 
+/// 稼働中（`state == "running"` または `processes` 未確定）の repo に属する全 lane を列挙する（calculation）。
+#[must_use]
+pub(crate) fn collect_live_lane_targets(
+    state: &crate::pane::SidebarState,
+) -> Vec<rrail_inspector::LiveLaneTarget> {
+    let mut out = Vec::new();
+    for (repo_path, lanes) in &state.lanes_by_repo {
+        let is_running = state
+            .processes
+            .iter()
+            .find(|p| &p.path == repo_path)
+            .is_none_or(|p| matches!(p.state.as_deref(), Some("running") | None));
+        if !is_running {
+            continue;
+        }
+        for lane in lanes {
+            out.push(rrail_inspector::LiveLaneTarget {
+                repo_path: repo_path.clone(),
+                address: lane.address.key(),
+                lane_name: lane.address.name.clone(),
+            });
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// `&Window` を受け取らないパネル（`lanes_panel` / `actions_panel` / `world_panel`）が読む
+/// `CreoThemeGlobal` の既定テーマを、フォーカス中 `window_id` の実効テーマに同期する（calculation）。
+/// 他 Window は `window_themes[other_id]` の個別オーバーライドを保持するため影響を受けない。
+pub(crate) fn sync_global_fallback_to_window_in(
+    global: &mut CreoThemeGlobal,
+    window_id: gpui::WindowId,
+) -> bool {
+    let resolved_theme = global.resolve_theme_for_window_id(window_id);
+    let resolved_id = global.resolve_theme_id_for_window_id(window_id);
+    if global.theme == resolved_theme && global.theme_id == resolved_id {
+        return false;
+    }
+    global.theme = resolved_theme;
+    global.theme_id = resolved_id;
+    true
+}
+
+/// Window クローズ時に `window_themes[closed_id]` を掃除し、残存アクティブ Window があれば
+/// `CreoThemeGlobal` のフォールバックテーマをその Window へ引き継ぐ（calculation）。
+pub(crate) fn on_gpui_window_closed_theme_cleanup(
+    global: &mut CreoThemeGlobal,
+    closed_id: gpui::WindowId,
+    remaining_active_window: Option<gpui::WindowId>,
+) -> bool {
+    let mut changed = global.clear_window_theme(closed_id);
+    if let Some(rem) = remaining_active_window {
+        changed |= sync_global_fallback_to_window_in(global, rem);
+    }
+    changed
+}
+
+/// `VpShell::render` で `&Window` を受け取らないパネル（`lanes_panel` / `actions_panel` / `world_panel`）を
+/// 同期構築する間だけ `CreoThemeGlobal` のフォールバックを `render_window_id` の実効テーマに合わせ、
+/// 構築直後にフォーカス中 `active_window_id`（または全 Window 非フォーカス時は直前の値）へ戻す（calculation）。
+/// これにより複数 Window 同時表示で非フォーカス背景 Window が再描画されても、サイドバーの文字色・背景色が混線しない。
+fn begin_render_window_theme_fallback_in(
+    global: &mut CreoThemeGlobal,
+    render_window_id: gpui::WindowId,
+) -> (creo_ui_gpui::CreoTheme, creo_ui_gpui::CreoThemeId) {
+    let saved = (global.theme, global.theme_id);
+    sync_global_fallback_to_window_in(global, render_window_id);
+    saved
+}
+
+fn restore_render_window_theme_fallback_in(
+    global: &mut CreoThemeGlobal,
+    render_window_id: gpui::WindowId,
+    active_window_id: Option<gpui::WindowId>,
+    saved: (creo_ui_gpui::CreoTheme, creo_ui_gpui::CreoThemeId),
+) {
+    match active_window_id {
+        Some(active_id) if active_id != render_window_id => {
+            sync_global_fallback_to_window_in(global, active_id);
+        }
+        None => {
+            global.theme = saved.0;
+            global.theme_id = saved.1;
+        }
+        Some(_) => {}
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn with_render_window_theme_fallback_in<R>(
+    global: &mut CreoThemeGlobal,
+    render_window_id: gpui::WindowId,
+    active_window_id: Option<gpui::WindowId>,
+    f: impl FnOnce(&CreoThemeGlobal) -> R,
+) -> R {
+    let saved = begin_render_window_theme_fallback_in(global, render_window_id);
+    let out = f(global);
+    restore_render_window_theme_fallback_in(global, render_window_id, active_window_id, saved);
+    out
+}
+
+fn with_window_theme_fallback_scope<R>(
+    render_window_id: gpui::WindowId,
+    active_window_id: Option<gpui::WindowId>,
+    cx: &mut Context<VpShell>,
+    f: impl FnOnce(&mut Context<VpShell>) -> R,
+) -> R {
+    let prev = cx.has_global::<CreoThemeGlobal>().then(|| {
+        begin_render_window_theme_fallback_in(cx.global_mut::<CreoThemeGlobal>(), render_window_id)
+    });
+    let out = f(cx);
+    if let Some(saved) = prev
+        && cx.has_global::<CreoThemeGlobal>()
+    {
+        restore_render_window_theme_fallback_in(
+            cx.global_mut::<CreoThemeGlobal>(),
+            render_window_id,
+            active_window_id,
+            saved,
+        );
+    }
+    out
+}
+
+fn sync_focused_window_theme_fallback(window_id: gpui::WindowId, cx: &mut App) {
+    if cx.has_global::<CreoThemeGlobal>() {
+        sync_global_fallback_to_window_in(cx.global_mut::<CreoThemeGlobal>(), window_id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn session_title_weight_is_regular() {
+        // 日本語タイトルが太く見えないよう、全サーフェスの共通値はレギュラーに固定する
+        assert_eq!(SESSION_TITLE_FONT_WEIGHT, gpui::FontWeight::NORMAL);
+    }
 
     #[test]
     fn count_unread_lanes_aggregates_awaiting_canvas_and_wire() {
@@ -2467,6 +2924,149 @@ mod tests {
         );
     }
 
+    /// `bind_shell_keys` の platform 別ブロックにある基本の shell 鍵（テスト用の写し）。
+    /// ヘッダ（`header_shortcut_keybindings`）と section / promote / switcher は別関数から足す。
+    fn base_shell_bindings_for_test(is_macos: bool) -> Vec<KeyBinding> {
+        if is_macos {
+            vec![
+                KeyBinding::new("cmd-q", Quit, None),
+                KeyBinding::new("cmd-[", ToggleSidebar, None),
+                KeyBinding::new("cmd-]", ToggleRrail, None),
+                KeyBinding::new("cmd-d", QuickNewPane, None),
+                KeyBinding::new("cmd-k", ToggleLaneSwitcher, None),
+                KeyBinding::new("cmd-s", ToggleLaneSwitcher, None),
+                KeyBinding::new("cmd-1", SelectPin1, None),
+                KeyBinding::new("cmd-2", SelectPin2, None),
+                KeyBinding::new("cmd-3", SelectPin3, None),
+                KeyBinding::new("cmd-4", SelectPin4, None),
+                KeyBinding::new("cmd-5", SelectPin5, None),
+                KeyBinding::new("cmd-6", SelectPin6, None),
+                KeyBinding::new("cmd-7", SelectPin7, None),
+                KeyBinding::new("cmd-8", SelectPin8, None),
+                KeyBinding::new("cmd-shift-1", AssignPin1, None),
+                KeyBinding::new("cmd-shift-2", AssignPin2, None),
+                KeyBinding::new("cmd-shift-3", AssignPin3, None),
+                KeyBinding::new("cmd-shift-4", AssignPin4, None),
+                KeyBinding::new("cmd-shift-5", AssignPin5, None),
+                KeyBinding::new("cmd-shift-6", AssignPin6, None),
+                KeyBinding::new("cmd-shift-7", AssignPin7, None),
+                KeyBinding::new("cmd-shift-8", AssignPin8, None),
+            ]
+        } else {
+            vec![
+                KeyBinding::new("ctrl-q", Quit, Some(NOT_TERMINAL_PANE_CONTEXT)),
+                KeyBinding::new("ctrl-[", ToggleSidebar, Some(NOT_TERMINAL_PANE_CONTEXT)),
+                KeyBinding::new("ctrl-]", ToggleRrail, Some(NOT_TERMINAL_PANE_CONTEXT)),
+                KeyBinding::new("ctrl-d", QuickNewPane, Some(NOT_TERMINAL_PANE_CONTEXT)),
+                KeyBinding::new("ctrl-shift-d", QuickNewPane, None),
+                KeyBinding::new(
+                    "ctrl-k",
+                    ToggleLaneSwitcher,
+                    Some(NOT_TERMINAL_PANE_CONTEXT),
+                ),
+                KeyBinding::new("ctrl-shift-k", ToggleLaneSwitcher, None),
+                KeyBinding::new(
+                    "ctrl-s",
+                    ToggleLaneSwitcher,
+                    Some(NOT_TERMINAL_PANE_CONTEXT),
+                ),
+                KeyBinding::new("ctrl-shift-s", ToggleLaneSwitcher, None),
+                KeyBinding::new("ctrl-1", SelectPin1, None),
+                KeyBinding::new("ctrl-2", SelectPin2, None),
+                KeyBinding::new("ctrl-3", SelectPin3, None),
+                KeyBinding::new("ctrl-4", SelectPin4, None),
+                KeyBinding::new("ctrl-5", SelectPin5, None),
+                KeyBinding::new("ctrl-6", SelectPin6, None),
+                KeyBinding::new("ctrl-7", SelectPin7, None),
+                KeyBinding::new("ctrl-8", SelectPin8, None),
+                KeyBinding::new("ctrl-shift-1", AssignPin1, None),
+                KeyBinding::new("ctrl-shift-2", AssignPin2, None),
+                KeyBinding::new("ctrl-shift-3", AssignPin3, None),
+                KeyBinding::new("ctrl-shift-4", AssignPin4, None),
+                KeyBinding::new("ctrl-shift-5", AssignPin5, None),
+                KeyBinding::new("ctrl-shift-6", AssignPin6, None),
+                KeyBinding::new("ctrl-shift-7", AssignPin7, None),
+                KeyBinding::new("ctrl-shift-8", AssignPin8, None),
+            ]
+        }
+    }
+
+    #[test]
+    fn rrail_focus_keybindings_resolve_uniquely_and_keep_toggle_rrail() {
+        let shell_ctx = gpui::KeyContext::parse(SHELL_KEY_CONTEXT).expect("VpShell ctx");
+        let term_ctx =
+            gpui::KeyContext::parse(crate::terminal::TERMINAL_PANE_KEY_CONTEXT).expect("term ctx");
+        for is_macos in [true, false] {
+            let mut keymap = gpui::Keymap::default();
+            if is_macos {
+                keymap.add_bindings([
+                    KeyBinding::new("cmd-[", ToggleSidebar, None),
+                    KeyBinding::new("cmd-]", ToggleRrail, None),
+                    KeyBinding::new("cmd-shift-b", ToggleBoard, None),
+                ]);
+            } else {
+                keymap.add_bindings([
+                    KeyBinding::new("ctrl-[", ToggleSidebar, Some(NOT_TERMINAL_PANE_CONTEXT)),
+                    KeyBinding::new("ctrl-]", ToggleRrail, Some(NOT_TERMINAL_PANE_CONTEXT)),
+                ]);
+            }
+            keymap.add_bindings(section_keybindings(is_macos));
+            keymap.add_bindings(promote_lead_keybindings(is_macos));
+            keymap.add_bindings(switcher_context_keybindings());
+            keymap.add_bindings(rrail_focus_keybindings(is_macos));
+
+            let resolve = |key: &'static str, ctx: &[gpui::KeyContext]| -> Vec<String> {
+                let ks = gpui::Keystroke::parse(key).expect("valid keystroke");
+                let (matched, _) = keymap.bindings_for_input(std::slice::from_ref(&ks), ctx);
+                matched
+                    .iter()
+                    .map(|b| b.action().name().to_string())
+                    .collect()
+            };
+            let (prev, next, toggle) = if is_macos {
+                ("alt-cmd-[", "alt-cmd-]", "cmd-]")
+            } else {
+                ("ctrl-alt-pageup", "ctrl-alt-pagedown", "ctrl-]")
+            };
+            let ctx = [shell_ctx.clone()];
+            assert_eq!(
+                resolve(prev, &ctx),
+                vec![gpui::Action::name(&FocusPrevRrailTool).to_string()]
+            );
+            assert_eq!(
+                resolve(next, &ctx),
+                vec![gpui::Action::name(&FocusNextRrailTool).to_string()]
+            );
+            // 既存の R-Peek 開閉は奪わない
+            assert_eq!(
+                resolve(toggle, &ctx),
+                vec![gpui::Action::name(&ToggleRrail).to_string()]
+            );
+            // 表示ヒントと実際の割り当てを揃える
+            let hint = |dir| rrail::rrail_cycle_shortcut_hint(dir, is_macos);
+            if is_macos {
+                assert_eq!(hint(rrail::RrailCycleDir::Prev), "⌥⌘[");
+                assert_eq!(hint(rrail::RrailCycleDir::Next), "⌥⌘]");
+                // macOS は Terminal の中でも効く
+                let in_term = [shell_ctx.clone(), term_ctx.clone()];
+                assert_eq!(
+                    resolve(next, &in_term),
+                    vec![gpui::Action::name(&FocusNextRrailTool).to_string()]
+                );
+            } else {
+                assert_eq!(hint(rrail::RrailCycleDir::Prev), "Ctrl+Alt+PageUp");
+                assert_eq!(hint(rrail::RrailCycleDir::Next), "Ctrl+Alt+PageDown");
+                // AltGr（= Ctrl+Alt）で打つ `[` / `]` は奪わない
+                for key in ["ctrl-alt-[", "ctrl-alt-]"] {
+                    assert!(resolve(key, &ctx).is_empty(), "{key} は文字入力に残す");
+                }
+                // Windows / Linux は Terminal に渡す
+                let in_term = [shell_ctx.clone(), term_ctx.clone()];
+                assert!(resolve(next, &in_term).is_empty());
+            }
+        }
+    }
+
     #[test]
     fn promote_lead_keybindings_resolve_cleanly_without_collisions() {
         let shell_ctx = gpui::KeyContext::parse(SHELL_KEY_CONTEXT).expect("VpShell ctx");
@@ -2481,31 +3081,8 @@ mod tests {
 
         // macOS keymap with all shell + section + promote + switcher bindings
         let mut mac_keymap = gpui::Keymap::default();
-        mac_keymap.add_bindings([
-            KeyBinding::new("cmd-q", Quit, None),
-            KeyBinding::new("cmd-[", ToggleSidebar, None),
-            KeyBinding::new("cmd-]", ToggleRrail, None),
-            KeyBinding::new("cmd-shift-b", ToggleBoard, None),
-            KeyBinding::new("cmd-d", QuickNewPane, None),
-            KeyBinding::new("cmd-k", ToggleLaneSwitcher, None),
-            KeyBinding::new("cmd-s", ToggleLaneSwitcher, None),
-            KeyBinding::new("cmd-1", SelectPin1, None),
-            KeyBinding::new("cmd-2", SelectPin2, None),
-            KeyBinding::new("cmd-3", SelectPin3, None),
-            KeyBinding::new("cmd-4", SelectPin4, None),
-            KeyBinding::new("cmd-5", SelectPin5, None),
-            KeyBinding::new("cmd-6", SelectPin6, None),
-            KeyBinding::new("cmd-7", SelectPin7, None),
-            KeyBinding::new("cmd-8", SelectPin8, None),
-            KeyBinding::new("cmd-shift-1", AssignPin1, None),
-            KeyBinding::new("cmd-shift-2", AssignPin2, None),
-            KeyBinding::new("cmd-shift-3", AssignPin3, None),
-            KeyBinding::new("cmd-shift-4", AssignPin4, None),
-            KeyBinding::new("cmd-shift-5", AssignPin5, None),
-            KeyBinding::new("cmd-shift-6", AssignPin6, None),
-            KeyBinding::new("cmd-shift-7", AssignPin7, None),
-            KeyBinding::new("cmd-shift-8", AssignPin8, None),
-        ]);
+        mac_keymap.add_bindings(base_shell_bindings_for_test(true));
+        mac_keymap.add_bindings(header_shortcut_keybindings(true));
         mac_keymap.add_bindings(section_keybindings(true));
         mac_keymap.add_bindings(promote_lead_keybindings(true));
         mac_keymap.add_bindings(switcher_context_keybindings());
@@ -2545,42 +3122,8 @@ mod tests {
 
         // Non-macOS (Windows / Linux) keymap with all shell + section + promote + switcher bindings
         let mut non_mac_keymap = gpui::Keymap::default();
-        non_mac_keymap.add_bindings([
-            KeyBinding::new("ctrl-q", Quit, Some(NOT_TERMINAL_PANE_CONTEXT)),
-            KeyBinding::new("ctrl-[", ToggleSidebar, Some(NOT_TERMINAL_PANE_CONTEXT)),
-            KeyBinding::new("ctrl-]", ToggleRrail, Some(NOT_TERMINAL_PANE_CONTEXT)),
-            KeyBinding::new("ctrl-shift-b", ToggleBoard, None),
-            KeyBinding::new("ctrl-d", QuickNewPane, Some(NOT_TERMINAL_PANE_CONTEXT)),
-            KeyBinding::new("ctrl-shift-d", QuickNewPane, None),
-            KeyBinding::new(
-                "ctrl-k",
-                ToggleLaneSwitcher,
-                Some(NOT_TERMINAL_PANE_CONTEXT),
-            ),
-            KeyBinding::new("ctrl-shift-k", ToggleLaneSwitcher, None),
-            KeyBinding::new(
-                "ctrl-s",
-                ToggleLaneSwitcher,
-                Some(NOT_TERMINAL_PANE_CONTEXT),
-            ),
-            KeyBinding::new("ctrl-shift-s", ToggleLaneSwitcher, None),
-            KeyBinding::new("ctrl-1", SelectPin1, None),
-            KeyBinding::new("ctrl-2", SelectPin2, None),
-            KeyBinding::new("ctrl-3", SelectPin3, None),
-            KeyBinding::new("ctrl-4", SelectPin4, None),
-            KeyBinding::new("ctrl-5", SelectPin5, None),
-            KeyBinding::new("ctrl-6", SelectPin6, None),
-            KeyBinding::new("ctrl-7", SelectPin7, None),
-            KeyBinding::new("ctrl-8", SelectPin8, None),
-            KeyBinding::new("ctrl-shift-1", AssignPin1, None),
-            KeyBinding::new("ctrl-shift-2", AssignPin2, None),
-            KeyBinding::new("ctrl-shift-3", AssignPin3, None),
-            KeyBinding::new("ctrl-shift-4", AssignPin4, None),
-            KeyBinding::new("ctrl-shift-5", AssignPin5, None),
-            KeyBinding::new("ctrl-shift-6", AssignPin6, None),
-            KeyBinding::new("ctrl-shift-7", AssignPin7, None),
-            KeyBinding::new("ctrl-shift-8", AssignPin8, None),
-        ]);
+        non_mac_keymap.add_bindings(base_shell_bindings_for_test(false));
+        non_mac_keymap.add_bindings(header_shortcut_keybindings(false));
         non_mac_keymap.add_bindings(section_keybindings(false));
         non_mac_keymap.add_bindings(promote_lead_keybindings(false));
         non_mac_keymap.add_bindings(switcher_context_keybindings());
@@ -2620,5 +3163,227 @@ mod tests {
             ctrl_matched.is_empty(),
             "ctrl-shift-p must remain unbound on non-macOS"
         );
+    }
+
+    #[test]
+    fn header_shortcut_keybindings_resolve_uniquely_and_respect_terminal_pane() {
+        use workspace::HeaderShortcut;
+        let shell_ctx = gpui::KeyContext::parse(SHELL_KEY_CONTEXT).expect("VpShell ctx");
+        let term_ctx =
+            gpui::KeyContext::parse(crate::terminal::TERMINAL_PANE_KEY_CONTEXT).expect("term ctx");
+        let action_name = |shortcut: HeaderShortcut| match shortcut {
+            HeaderShortcut::Board => gpui::Action::name(&ToggleBoard),
+            HeaderShortcut::Terminal => gpui::Action::name(&OpenInTerminal),
+            HeaderShortcut::LaneSummary => gpui::Action::name(&ToggleLaneSummary),
+        };
+
+        for is_macos in [true, false] {
+            // 基本の shell 鍵・section / promote / switcher と一緒に積んでも衝突しない
+            let mut keymap = gpui::Keymap::default();
+            keymap.add_bindings(base_shell_bindings_for_test(is_macos));
+            keymap.add_bindings(header_shortcut_keybindings(is_macos));
+            keymap.add_bindings(section_keybindings(is_macos));
+            keymap.add_bindings(promote_lead_keybindings(is_macos));
+            keymap.add_bindings(switcher_context_keybindings());
+
+            for shortcut in HeaderShortcut::ALL {
+                let ks = gpui::Keystroke::parse(shortcut.keystroke(is_macos))
+                    .expect("valid header keystroke");
+                let (matched, _) = keymap.bindings_for_input(
+                    std::slice::from_ref(&ks),
+                    std::slice::from_ref(&shell_ctx),
+                );
+                let names: Vec<&str> = matched.iter().map(|b| b.action().name()).collect();
+                assert_eq!(
+                    names,
+                    vec![action_name(shortcut)],
+                    "{} must resolve uniquely (macos={is_macos})",
+                    shortcut.keystroke(is_macos)
+                );
+
+                let (in_term, _) = keymap.bindings_for_input(
+                    std::slice::from_ref(&ks),
+                    &[shell_ctx.clone(), term_ctx.clone()],
+                );
+                // macOS の Cmd 鍵は terminal に届かないのでどこでも効く。非 macOS は Board（既存）以外を奪わない
+                let expect_in_term = is_macos || shortcut == HeaderShortcut::Board;
+                assert_eq!(
+                    in_term
+                        .iter()
+                        .any(|b| b.action().name() == action_name(shortcut)),
+                    expect_in_term,
+                    "{} inside TerminalPane (macos={is_macos})",
+                    shortcut.keystroke(is_macos)
+                );
+            }
+
+            // NSMenu の表示用に、各 action に binding がある
+            assert!(keymap.bindings_for_action(&OpenInTerminal).next().is_some());
+            assert!(
+                keymap
+                    .bindings_for_action(&ToggleLaneSummary)
+                    .next()
+                    .is_some()
+            );
+        }
+    }
+
+    // mem_1Ci62hwDbuorcAr2GULnyS: 複数 Window 別テーマ同時解決 + フォーカス Window フォールバック同期 + クローズ掃除
+    #[test]
+    fn per_window_themes_stay_isolated_while_focused_fallback_and_close_cleanup_sync() {
+        use creo_ui_gpui::{CreoTheme, CreoThemeId, tokens::Rgb};
+
+        let mut global = CreoThemeGlobal::default();
+        let win_a = gpui::WindowId::from(1);
+        let win_b = gpui::WindowId::from(2);
+
+        // Window A = MintDark, Window B = SoraLight
+        assert!(global.set_window_theme_id(win_a, CreoThemeId::MintDark));
+        assert!(global.set_window_theme_id(win_b, CreoThemeId::SoraLight));
+
+        // Focusing Window B syncs global fallback (`cx.creo_theme()` for forbidden panels) to SoraLight,
+        // while Window A's `resolve_theme_for_window_id(win_a)` stays MintDark!
+        assert!(sync_global_fallback_to_window_in(&mut global, win_b));
+        assert!(!sync_global_fallback_to_window_in(&mut global, win_b)); // idempotent
+        assert_eq!(global.theme, CreoTheme::SORA_LIGHT);
+        assert_eq!(global.theme_id, CreoThemeId::SoraLight);
+        assert_eq!(
+            global.resolve_theme_for_window_id(win_a),
+            CreoTheme::MINT_DARK
+        );
+        assert_eq!(
+            global.resolve_theme_id_for_window_id(win_a),
+            CreoThemeId::MintDark
+        );
+        assert_eq!(
+            global.resolve_theme_for_window_id(win_b),
+            CreoTheme::SORA_LIGHT
+        );
+
+        // Theme Studio Live Preview custom theme on focused Window B syncs to fallback without touching Window A.
+        let mut preview = CreoTheme::SORA_LIGHT;
+        preview.id = "studio-live";
+        preview.brand_primary = Rgb::new(240, 90, 40);
+        global.set_window_custom_theme(win_b, preview);
+        assert!(sync_global_fallback_to_window_in(&mut global, win_b));
+        assert_eq!(global.theme, preview);
+        assert_eq!(
+            global.resolve_theme_for_window_id(win_a),
+            CreoTheme::MINT_DARK
+        );
+
+        // Closing focused Window B removes `window_themes[win_b]` and restores fallback to remaining Window A.
+        assert!(on_gpui_window_closed_theme_cleanup(
+            &mut global,
+            win_b,
+            Some(win_a),
+        ));
+        assert!(global.window_theme_override(win_b).is_none());
+        assert_eq!(global.theme, CreoTheme::MINT_DARK);
+        assert_eq!(global.theme_id, CreoThemeId::MintDark);
+
+        // Closing last window cleans up idempotently.
+        assert!(on_gpui_window_closed_theme_cleanup(
+            &mut global,
+            win_a,
+            None
+        ));
+        assert!(!on_gpui_window_closed_theme_cleanup(
+            &mut global,
+            win_a,
+            None
+        ));
+        assert!(global.window_themes.is_empty());
+    }
+
+    #[test]
+    fn unfocused_window_render_scopes_global_fallback_without_bleeding_focused_theme() {
+        use creo_ui_gpui::{CreoTheme, CreoThemeId, tokens::Rgb};
+
+        let mut global = CreoThemeGlobal::default();
+        let win_a = gpui::WindowId::from(10);
+        let win_b = gpui::WindowId::from(20);
+
+        global.set_window_theme_id(win_a, CreoThemeId::MintDark);
+        let mut preview_b = CreoTheme::SORA_LIGHT;
+        preview_b.id = "studio-b";
+        preview_b.brand_primary = Rgb::new(220, 80, 30);
+        global.set_window_theme_id(win_b, CreoThemeId::SoraLight);
+        global.set_window_custom_theme(win_b, preview_b);
+
+        // Window B is focused -> global fallback holds Window B's custom SoraLight preview.
+        assert!(sync_global_fallback_to_window_in(&mut global, win_b));
+        assert_eq!(global.theme, preview_b);
+
+        // Unfocused Window A re-renders its sidebar (`lanes_panel` / `actions_panel` / `world_panel` read `global.theme`).
+        let sampled_during_unfocused_a =
+            with_render_window_theme_fallback_in(&mut global, win_a, Some(win_b), |g| g.theme);
+        assert_eq!(
+            sampled_during_unfocused_a,
+            CreoTheme::MINT_DARK,
+            "unfocused Window A sidebar must read Window A's MintDark theme, not focused Window B's SoraLight"
+        );
+        assert_eq!(
+            global.theme, preview_b,
+            "focused Window B's custom preview fallback must be restored immediately after unfocused render"
+        );
+
+        // Closing unfocused Window A while Window B stays focused removes win_a and keeps win_b's fallback intact.
+        assert!(on_gpui_window_closed_theme_cleanup(
+            &mut global,
+            win_a,
+            Some(win_b)
+        ));
+        assert!(global.window_theme_override(win_a).is_none());
+        assert_eq!(global.theme, preview_b);
+    }
+
+    #[test]
+    fn collect_live_lane_targets_includes_running_repos_and_skips_stopped_ones() {
+        use crate::daemon_wire::LaneInfo;
+        use crate::lane_address::LaneAddressWire;
+        use crate::pane::{RepoPaneState, SidebarState};
+
+        let mk_lane = |repo: &str, name: &str| LaneInfo {
+            address: LaneAddressWire {
+                repo: repo.into(),
+                name: name.into(),
+                key: format!("{repo}/lane/{name}"),
+            },
+            state: "running".into(),
+            agent: "claude".into(),
+            created_at: String::new(),
+            pid: None,
+            cwd: String::new(),
+            sub_status: None,
+            branch: None,
+            engine_session_id: None,
+            agent_name: None,
+            sessions: None,
+            flow_state: None,
+        };
+
+        let mut running = RepoPaneState::new("/repos/vp", "vp");
+        running.state = Some("running".into());
+        let mut stopped = RepoPaneState::new("/repos/old", "old");
+        stopped.state = Some("stopped".into());
+
+        let mut state = SidebarState {
+            processes: vec![running, stopped],
+            ..SidebarState::default()
+        };
+        state.lanes_by_repo.insert(
+            "/repos/vp".into(),
+            vec![mk_lane("vp", "docs"), mk_lane("vp", "lead")],
+        );
+        state
+            .lanes_by_repo
+            .insert("/repos/old".into(), vec![mk_lane("old", "lead")]);
+
+        let targets = collect_live_lane_targets(&state);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].address, "vp/lane/docs");
+        assert_eq!(targets[0].lane_name, "docs");
+        assert_eq!(targets[1].address, "vp/lane/lead");
     }
 }

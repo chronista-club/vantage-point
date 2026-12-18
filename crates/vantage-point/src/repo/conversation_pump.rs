@@ -1520,6 +1520,7 @@ mod tests {
                 &self,
                 _prompt_context: &str,
                 _current_title: Option<&str>,
+                _strict_japanese: bool,
             ) -> Option<String> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 Some("ライブ命名テスト".to_string())

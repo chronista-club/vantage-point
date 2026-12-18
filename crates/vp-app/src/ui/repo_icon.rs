@@ -84,6 +84,10 @@ impl std::fmt::Debug for ResolvedRepoIcon {
 pub struct RepoBadge {
     pub name: Option<String>,
     pub icon: Option<ResolvedRepoIcon>,
+    /// `.vp.kdl` の Primary Atlas 指定（`creo_atlases.first()`）。単一 Atlas を要する文脈が使う。
+    pub creo_atlas: Option<String>,
+    /// `.vp.kdl` の所属 Atlas 指定列（先頭 = Primary）。Lanes `ATLASES` の複数枠表示が使う。
+    pub creo_atlases: Vec<String>,
 }
 
 impl RepoBadge {
@@ -683,7 +687,7 @@ impl RepoIconCache {
         } else {
             None
         };
-        let (name, icon, asset) = match parsed {
+        let (name, icon, creo_atlases, asset) = match parsed {
             Some(m) => {
                 // 見張る先は `.vp.kdl` に書かれた path そのもの。実在しなくても見張る（後から作られたアイコンを
                 // 拾う）。中身を読むのは resolve_icon（path-jail を通す）だけ
@@ -694,16 +698,22 @@ impl RepoIconCache {
                     })
                 });
                 let icon = m.icon.as_ref().and_then(|spec| resolve_icon(root, spec));
-                (m.name, icon, asset)
+                let creo_atlases = vp_paths::atlas_list::normalize_atlas_list(&m.creo_atlases);
+                (m.name, icon, creo_atlases, asset)
             }
-            None => (None, None, None),
+            None => (None, None, Vec::new(), None),
         };
         Entry {
             fingerprint: Fingerprint {
                 manifest: manifest_mtime,
                 asset: asset.as_ref().and_then(asset_mtime),
             },
-            badge: RepoBadge { name, icon },
+            badge: RepoBadge {
+                name,
+                icon,
+                creo_atlas: creo_atlases.first().cloned(),
+                creo_atlases,
+            },
             checked_at: now,
             asset,
         }
@@ -721,10 +731,9 @@ impl super::VpShell {
 
 // ── 描画 ─────────────────────────────────────────────────────────────────────────────────────
 
-/// アイコンの一辺（pt）。図（Repo が主役の行）/ 地（Repo が添え物の行）/ PAUSED / Workspace ヘッダ。
+/// アイコンの一辺（pt）の下限・基準値。図（Repo が主役の行）/ 地（Repo が添え物の行）/ Workspace ヘッダ。
 pub const REPO_ICON_FIGURE_PX: f32 = 13.5;
 pub const REPO_ICON_GROUND_PX: f32 = 11.0;
-pub const REPO_ICON_PAUSED_PX: f32 = 13.0;
 pub const REPO_ICON_WORKSPACE_PX: f32 = 11.5;
 
 /// アイコンを描く場所の文脈。Luau アイコンの `render(ctx)` に渡す状態と、名前付きの色の実体。

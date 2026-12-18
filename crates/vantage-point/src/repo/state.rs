@@ -189,12 +189,10 @@ impl RepoState {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let content = match row.get("content_type").and_then(|v| v.as_str()) {
-                Some("html") => Content::Html(content_str),
-                Some("log") => Content::Log(content_str),
-                Some("url") => Content::Url(content_str),
-                _ => Content::Markdown(content_str),
-            };
+            let content = restored_pane_content(
+                row.get("content_type").and_then(|v| v.as_str()),
+                content_str,
+            );
             let title = row
                 .get("title")
                 .and_then(|v| v.as_str())
@@ -415,5 +413,55 @@ mod replay_flight_tests {
             std::time::Instant::now() - (REPLAY_FLIGHT_STALE + std::time::Duration::from_secs(1));
         assert!(f.begin_at("vp/root", 1, past), "（過去時刻で開始した体）");
         assert!(f.begin("vp/root", 1), "stale entry は合流でなく奪い直し");
+    }
+}
+
+/// 永続化した pane 行の content_type から [`Content`] を戻す（calculation）。未知の型は markdown に fallback。
+/// drawio は行に元 path を持たないので path 無しで戻す（XML を markdown として流さない）。
+fn restored_pane_content(content_type: Option<&str>, content: String) -> Content {
+    match content_type {
+        Some("html") => Content::Html(content),
+        Some("log") => Content::Log(content),
+        Some("url") => Content::Url(content),
+        Some("drawio") => Content::Drawio {
+            xml: content,
+            source_path: None,
+        },
+        Some("image") => Content::Image {
+            source_path: None,
+            thumb: content,
+        },
+        _ => Content::Markdown(content),
+    }
+}
+
+#[cfg(test)]
+mod restored_pane_content_tests {
+    use super::*;
+
+    #[test]
+    fn drawio_rows_are_restored_as_drawio_not_markdown() {
+        match restored_pane_content(Some("drawio"), "<mxfile/>".into()) {
+            Content::Drawio { xml, source_path } => {
+                assert_eq!(xml, "<mxfile/>");
+                assert!(source_path.is_none());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match restored_pane_content(Some("image"), "data:image/png;base64,AAAA".into()) {
+            Content::Image { source_path, thumb } => {
+                assert!(source_path.is_none());
+                assert_eq!(thumb, "data:image/png;base64,AAAA");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(
+            restored_pane_content(Some("nope"), "x".into()),
+            Content::Markdown(_)
+        ));
+        assert!(matches!(
+            restored_pane_content(None, "x".into()),
+            Content::Markdown(_)
+        ));
     }
 }

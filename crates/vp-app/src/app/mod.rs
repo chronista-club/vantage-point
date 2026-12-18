@@ -83,12 +83,37 @@ pub fn run() -> anyhow::Result<()> {
         };
 
         let restored_geom = ui.persist.session.window_geometry().cloned();
+        let initial_theme = ui.persist.session.effective_theme_id(&ui.settings);
 
         cx.init_creo_ui();
+        cx.set_creo_theme_id(initial_theme);
         crate::icon::set_app_icon();
         crate::ui::bind_shell_keys(cx);
 
-        cx.on_window_closed(|cx, _| {
+        cx.on_window_closed(|cx, closed_id| {
+            let remaining_active = cx
+                .active_window()
+                .map(|h| h.window_id())
+                .filter(|&id| id != closed_id)
+                .or_else(|| {
+                    cx.windows()
+                        .into_iter()
+                        .map(|h| h.window_id())
+                        .find(|&id| id != closed_id)
+                });
+            if cx.has_global::<creo_ui_gpui::CreoThemeGlobal>() {
+                let fallback_changed = crate::ui::on_gpui_window_closed_theme_cleanup(
+                    cx.global_mut::<creo_ui_gpui::CreoThemeGlobal>(),
+                    closed_id,
+                    remaining_active,
+                );
+                if fallback_changed
+                    && let Some(rem_id) = remaining_active
+                    && let Some(handle) = cx.windows().into_iter().find(|h| h.window_id() == rem_id)
+                {
+                    let _ = handle.update(cx, |_, win, _| win.refresh());
+                }
+            }
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -499,7 +524,10 @@ pub(crate) fn dispatch_window_event(
             on_conversation::agents_fetch(ui, boot, &async_action_proxy, lane, req)
         }
         AppEvent::Agents { lane, payload, req } => on_conversation::agents(ui, lane, payload, req),
-        AppEvent::BoardMutate { method, body } => on_board::board_mutate(ui, boot, method, body),
+        AppEvent::BoardMutate { method, body } => {
+            on_board::board_mutate(ui, boot, &async_action_proxy, method, body)
+        }
+        AppEvent::BoardMutateFailed { .. } => {}
         AppEvent::BoardRead { repo_path, lane } => {
             on_board::board_read(boot, &async_action_proxy, repo_path, lane)
         }

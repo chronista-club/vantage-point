@@ -50,6 +50,11 @@ pub struct LanePool {
     >,
     /// セッションタイトル自動更新完了時などに `SystemEvent::LanesProjectionChanged` を送る通知口。
     projection_notify: Option<crate::repo::session_title_watcher::TitleUpdateNotifier>,
+    /// ローカル Claude CLI の `initialize` から得た repo 共通の model / effort catalog キャッシュ
+    /// （当該 lane の稼働中 host を優先しつつ、休眠後や未起動 lane でも選択肢を維持する）。
+    claude_catalog: std::sync::Arc<
+        std::sync::Mutex<Option<crate::conversation::claude_settings::ClaudeCatalog>>,
+    >,
     /// 各 chat engine session に紐づく裏タイトル監視ハンドル（`submit_identified_chat` から user 発話も渡す）。
     title_watchers: HashMap<
         (LaneAddress, SessionKey),
@@ -545,6 +550,47 @@ impl LanePool {
             .collect()
     }
 
+    pub fn claude_catalog(
+        &self,
+        addr: &LaneAddress,
+    ) -> Option<crate::conversation::claude_settings::ClaudeCatalog> {
+        if let Some(live) =
+            self.chat_engines
+                .get(addr)
+                .into_iter()
+                .flatten()
+                .find_map(|(_, slot)| match &slot.host {
+                    ChatHost::Claude(h) if !h.is_finished() => h.catalog(),
+                    _ => None,
+                })
+        {
+            let mut cached = self
+                .claude_catalog
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cached.as_ref() != Some(&live) {
+                *cached = Some(live.clone());
+            }
+            return Some(live);
+        }
+        self.claude_catalog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn claude_live_config_handle(
+        &self,
+        addr: &LaneAddress,
+        session: SessionKey,
+    ) -> Option<crate::conversation::ClaudeConfigHandle> {
+        let slot = self.chat_engines.get(addr)?.get(&session)?;
+        match &slot.host {
+            ChatHost::Claude(host) if !host.is_finished() => Some(host.config_handle()),
+            _ => None,
+        }
+    }
+
     pub fn intent_config_handle(
         &self,
         kind: EngineKind,
@@ -917,6 +963,55 @@ impl LanePool {
         Ok((key, title))
     }
 
+    /// session の命名 handle を返す（GUI の pump が作った handle があればそれ、無ければ作って保持する）。
+    ///
+    /// TUI / wire で進む session（pump を持たない）は、ここで作った handle に transcript の窓を渡して
+    /// GUI と同じ規則で命名する。GUI の spawn は同じ key を置き換え、旧 handle を cancel する。
+    /// lane が pool に無ければ `None`。
+    pub(crate) fn title_handle_for(
+        &mut self,
+        addr: &LaneAddress,
+        key: SessionKey,
+    ) -> Option<std::sync::Arc<crate::repo::session_title_watcher::SessionTitleHandle>> {
+        if let Some(h) = self.title_watchers.get(&(addr.clone(), key))
+            && !h.is_cancelled()
+        {
+            return Some(std::sync::Arc::clone(h));
+        }
+        let info = self.lanes.get(addr)?;
+        let handle = std::sync::Arc::new(
+            crate::repo::session_title_watcher::SessionTitleHandle::for_session(
+                crate::repo::session_title_watcher::SessionTitleTarget {
+                    state_dir: crate::config::vp_state_dir(),
+                    repo: addr.repo.clone(),
+                    lane: crate::repo::agent_spawner::lane_label(addr).to_string(),
+                    default_agent: info.agent.clone(),
+                    session: key,
+                    cwd: (!info.cwd.is_empty()).then(|| std::path::PathBuf::from(&info.cwd)),
+                },
+                self.projection_notify.clone(),
+            ),
+        );
+        if let Some(prev) = self
+            .title_watchers
+            .insert((addr.clone(), key), std::sync::Arc::clone(&handle))
+        {
+            prev.cancel();
+        }
+        Some(handle)
+    }
+
+    /// GUI Chat セッションの watcher が保持している直近ターンの命名窓を読む（副作用なし）。
+    pub(crate) fn peek_title_snapshot(
+        &self,
+        addr: &LaneAddress,
+        key: SessionKey,
+    ) -> Option<crate::repo::session_title_watcher::CompletedTurnSnapshot> {
+        self.title_watchers
+            .get(&(addr.clone(), key))
+            .and_then(|h| h.current_snapshot())
+    }
+
     /// ⚠️ replay の破棄（[`Self::discard_session_traces`]）は reconcile の後。逆だと `PtySlot::drop` の最終 flush が書き戻す。
     pub fn remove_session(
         &self,
@@ -1238,16 +1333,20 @@ impl LanePool {
                     .cloned()
                     .unwrap_or_default();
                 ChatHost::Claude(
-                    crate::conversation::ClaudeHost::spawn(crate::conversation::ClaudeHostConfig {
-                        cwd: cwd.clone(),
-                        repo: addr.repo.clone(),
-                        lane: label.clone(),
-                        lane_label: lane_label.clone(),
-                        session_key: resolved.key,
-                        resume_session_id: resume,
-                        settings,
-                        claude_cli_path: None,
-                    })
+                    crate::conversation::ClaudeHost::spawn_with_catalog_observer(
+                        crate::conversation::ClaudeHostConfig {
+                            cwd: cwd.clone(),
+                            repo: addr.repo.clone(),
+                            lane: label.clone(),
+                            lane_label: lane_label.clone(),
+                            session_key: resolved.key,
+                            resume_session_id: resume,
+                            settings,
+                            claude_cli_path: None,
+                        },
+                        Some(std::sync::Arc::clone(&self.claude_catalog)),
+                        self.projection_notify.clone(),
+                    )
                     .map_err(spawn_error)?,
                 )
             }
@@ -1281,19 +1380,23 @@ impl LanePool {
             .get(addr)
             .map(|l| l.agent.clone())
             .unwrap_or_else(|| resolved.agent.clone());
-        let title_watcher = std::sync::Arc::new(
-            crate::repo::session_title_watcher::SessionTitleHandle::for_session(
-                crate::repo::session_title_watcher::SessionTitleTarget {
-                    state_dir: crate::config::vp_state_dir(),
-                    repo: addr.repo.clone(),
-                    lane: lane_label.clone(),
-                    default_agent,
-                    session: resolved.key,
-                    cwd: Some(std::path::PathBuf::from(&cwd)),
-                },
-                self.projection_notify.clone(),
-            ),
-        );
+        let title_watcher = self
+            .title_handle_for(addr, resolved.key)
+            .unwrap_or_else(|| {
+                std::sync::Arc::new(
+                    crate::repo::session_title_watcher::SessionTitleHandle::for_session(
+                        crate::repo::session_title_watcher::SessionTitleTarget {
+                            state_dir: crate::config::vp_state_dir(),
+                            repo: addr.repo.clone(),
+                            lane: lane_label.clone(),
+                            default_agent,
+                            session: resolved.key,
+                            cwd: Some(std::path::PathBuf::from(&cwd)),
+                        },
+                        self.projection_notify.clone(),
+                    ),
+                )
+            });
         let pump =
             crate::repo::conversation_pump::spawn_recovering_conversation_pump_with_title_watcher(
                 addr.to_string(),
@@ -1315,9 +1418,10 @@ impl LanePool {
             info.pid = pid;
             info.state = LaneState::Running;
         }
-        if let Some(prev) = self
-            .title_watchers
-            .insert((addr.clone(), resolved.key), title_watcher)
+        if let Some(prev) = self.title_watchers.insert(
+            (addr.clone(), resolved.key),
+            std::sync::Arc::clone(&title_watcher),
+        ) && !std::sync::Arc::ptr_eq(&prev, &title_watcher)
         {
             prev.cancel();
         }

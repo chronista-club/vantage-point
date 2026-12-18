@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+pub mod atlas_list;
 pub mod manifest;
 pub mod scratch;
 pub mod shell;
@@ -37,6 +38,63 @@ pub fn app_user_model_id() -> &'static str {
 }
 
 pub const ROOT_LANE_NAME: &str = "lead";
+
+pub const SESSION_ID_PREFIX: &str = "ses_";
+
+/// 個体アドレス `<agent>@<code>` の既定短縮コード文字数（`58^3 = 195,112` 通り）。
+pub const SESSION_SHORT_CODE_LEN: usize = 3;
+
+pub const CREO_BASE58_ALPHABET: &[u8; 58] =
+    b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/// Creo Base58 文字（`0`, `O`, `I`, `l` を除いた 58 文字）か判定する。
+#[must_use]
+pub const fn is_creo_base58_char(c: char) -> bool {
+    matches!(
+        c,
+        '1'..='9' | 'A'..='H' | 'J'..='N' | 'P'..='Z' | 'a'..='k' | 'm'..='z'
+    )
+}
+
+/// Creo EntId 互換の 128-bit Base58 エンコード。
+/// byte 単位でなく hex 表現の先頭 `0` nibble ごとに `'1'` を前置する。
+#[must_use]
+pub fn encode_creo_base58_u128(mut value: u128) -> String {
+    if value == 0 {
+        return (CREO_BASE58_ALPHABET[0] as char).to_string();
+    }
+    let original = value;
+    let mut body: Vec<u8> = Vec::with_capacity(22);
+    while value > 0 {
+        body.push(CREO_BASE58_ALPHABET[(value % 58) as usize]);
+        value /= 58;
+    }
+    body.reverse();
+
+    let hex = format!("{original:032x}");
+    let leading = hex.bytes().take_while(|&c| c == b'0').count();
+    let mut out = vec![CREO_BASE58_ALPHABET[0]; leading];
+    out.extend_from_slice(&body);
+    String::from_utf8(out).expect("base58 output is ASCII")
+}
+
+/// `ses_<21..=22文字のCreo Base58>` 形式として有効か検証する。
+#[must_use]
+pub fn is_valid_session_entid(s: &str) -> bool {
+    s.strip_prefix(SESSION_ID_PREFIX).is_some_and(|body| {
+        (21..=22).contains(&body.len()) && body.chars().all(is_creo_base58_char)
+    })
+}
+
+/// 有効な `ses_...` から末尾 3 文字（[`SESSION_SHORT_CODE_LEN`]）の短縮コードを取り出す（無効な場合は `None`）。
+#[must_use]
+pub fn session_entid_short_code(s: &str) -> Option<&str> {
+    if !is_valid_session_entid(s) {
+        return None;
+    }
+    let body = s.strip_prefix(SESSION_ID_PREFIX)?;
+    Some(&body[body.len() - SESSION_SHORT_CODE_LEN..])
+}
 
 // 複数世代の予約名が disk に同時に残りうるため、すべて移行対象として保持する。
 pub const LEGACY_ROOT_LANE_NAMES: &[&str] = &["conductor", "root", "main"];
@@ -631,5 +689,29 @@ mod tests {
             "world"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn creo_base58_helpers_match_alphabet_and_session_entid_shape() {
+        for b in 0u8..=127u8 {
+            let c = b as char;
+            assert_eq!(
+                is_creo_base58_char(c),
+                CREO_BASE58_ALPHABET.contains(&b),
+                "mismatch at char {c:?}"
+            );
+        }
+        assert_eq!(
+            encode_creo_base58_u128(0x019bdc73_aace_766c_8064_f43e2a8cfcd5),
+            "1CXK2Q8WPAUUueD7jdRJCt"
+        );
+        assert!(is_valid_session_entid("ses_1CXK2Q8WPAUUueD7jdRJCt"));
+        assert_eq!(
+            session_entid_short_code("ses_1CXK2Q8WPAUUueD7jdRJCt"),
+            Some("JCt")
+        );
+        assert!(!is_valid_session_entid("nd_1CXK2Q8WPAUUueD7jdRJCt"));
+        assert!(!is_valid_session_entid("ses_0OIl12"));
+        assert_eq!(session_entid_short_code("ses_abc"), None);
     }
 }

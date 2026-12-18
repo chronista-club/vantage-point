@@ -83,15 +83,13 @@ pub(crate) async fn handle_terminal_write(
     let Some(addr) = crate::repo::lane::parse_address(lane) else {
         return Err(format!("terminal_write: lane パース失敗: {}", lane));
     };
+    let session = super::unison_server::payload_session_key("terminal_write", &payload)?;
+    super::lane::lifecycle::ensure_lightweight_sub_adopted(state, &addr, None, None).await?;
     state
         .lane_pool
         .read()
         .await
-        .write_to_lane(
-            &addr,
-            super::unison_server::payload_session_key("terminal_write", &payload)?,
-            &bytes,
-        )
+        .write_to_lane(&addr, session, &bytes)
         .map_err(|e| format!("terminal_write 失敗: {}", e))?;
     Ok(serde_json::json!({"status": "ok", "lane": lane}))
 }

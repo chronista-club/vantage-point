@@ -11,7 +11,9 @@ use crate::protocol::RepoMessage;
 
 #[path = "generated/agent_tools.rs"]
 mod agent_tools_generated;
-use agent_tools_generated::{CompleteParams, WireInboxParams, WireRecvParams, WireSendParams};
+use agent_tools_generated::{
+    CompleteParams, WireAckParams, WireInboxParams, WireRecvParams, WireSendParams,
+};
 
 mod canvas;
 mod chain;
@@ -406,6 +408,20 @@ impl VantageMcp {
         ]))
     }
 
+    async fn wire_ack_impl(&self, params: WireAckParams) -> Result<CallToolResult, McpError> {
+        let agent = resolve_mcp_query_agent(&self.self_lane, params.agent_id.as_deref())?;
+        let payload = serde_json::json!({
+            "agent": agent,
+            "message_id": params.message_id,
+        });
+        let resp = self.quic_call("wire_ack", payload).await?;
+        Ok(CallToolResult::success(vec![
+            rmcp::model::ContentBlock::text(
+                serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "null".to_string()),
+            ),
+        ]))
+    }
+
     async fn complete_impl(&self, params: CompleteParams) -> Result<CallToolResult, McpError> {
         let kind = params.outcome.trim().to_lowercase();
         let outcome = match kind.as_str() {
@@ -431,10 +447,10 @@ impl VantageMcp {
     }
 
     async fn wire_send_impl(&self, params: WireSendParams) -> Result<CallToolResult, McpError> {
-        let __self_lane = self.self_lane.from_address()?;
+        let from = resolve_mcp_query_agent(&self.self_lane, params.from.as_deref())?;
         let body = prepare_mcp_wire_body(params.body)?;
         let payload = serde_json::json!({
-            "from": __self_lane,
+            "from": from,
             "to": params.to,
             "body": body,
             "reply_to": params.reply_to,
@@ -805,6 +821,7 @@ mod tests {
             name: "vantage-point".to_string(),
             path: "/Users/x/repos/vantage-point".to_string(),
             enabled: true,
+            atlas: None,
         });
 
         let sub = SelfLane {
@@ -859,11 +876,13 @@ mod tests {
             name: "go-fast-packing".to_string(),
             path: "/Users/x/repos/go-fast-packing".to_string(),
             enabled: true,
+            atlas: None,
         });
         cfg.repos.push(RepoConfig {
             name: "vantage-point".to_string(),
             path: "/Users/x/repos/vantage-point".to_string(),
             enabled: true,
+            atlas: None,
         });
 
         let plugin_cwd = Path::new("/Users/x/.gemini/config/plugins/vantage-point");

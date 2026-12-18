@@ -1,0 +1,39 @@
+// Creo Inspector Bundled Deck — Vantage Point (vp-app#0)
+// `~/.config/creo/decks/vp-app.kdl` に書き出す（Eject）と、再ビルドなしで Inspector 画面と
+// ROTO-CONTROL 4 バンク（1 Page = 1 Tab = 1 Bank、各 8 席以内）へ即時ホットリロード上書きされます。
+deck "vp-app" title="Vantage Point" {
+    page "layout" label="Layout" {
+        fader "shell.lrail.width" bind="shell.lrail.width" lcd="LRAIL W" accent="cyan"
+        fader "shell.sidebar.width" bind="shell.sidebar.width" lcd="SIDEBAR W" accent="cyan"
+        fader "shell.rrail.drawer_width" bind="shell.rrail.drawer_width" lcd="RRAIL W" accent="cyan"
+        fader "status.height" bind="status.height" lcd="STATUS H" accent="cyan"
+        knob "lrail.icon.size" bind="lrail.icon.size" lcd="LRAIL ICON" accent="mint"
+        knob "sidebar.repo_icon.size" bind="sidebar.repo_icon.size" lcd="ICON SIZE" accent="mint"
+        fader "sidebar.card.padding" bind="sidebar.card.padding" lcd="CARD PAD" accent="mint"
+        fader "sidebar.list.gap" bind="sidebar.list.gap" lcd="LIST GAP" accent="mint"
+    }
+    page "view" label="View" {
+        knob "terminal.font_size" bind="terminal.font_size" lcd="TERM FONT" accent="amber"
+        knob "ui.button.thickness" bind="ui.button.thickness" lcd="BTN DEPTH" accent="blue"
+        toggle "sidebar.show.now_line" bind="sidebar.show.now_line" lcd="NOW LINE" accent="emerald"
+        toggle "sidebar.show.branch_meta" bind="sidebar.show.branch_meta" lcd="GIT META" accent="emerald"
+        knob "chat.status.max_chars" bind="chat.status.max_chars" lcd="STATUS LEN" accent="amber"
+        knob "chat.activity.max_chars" bind="chat.activity.max_chars" lcd="ACTVTY LEN" accent="amber"
+    }
+    page "rhythm" label="Rhythm" {
+        knob "rhythm.bpm" bind="rhythm.bpm" lcd="RHYTHM BPM" accent="rose"
+        knob "rhythm.gravity" bind="rhythm.gravity" lcd="GRAVITY" accent="violet" detent=#true
+        knob "rhythm.direction.x" bind="rhythm.direction.x" lcd="FLOW DIR X" accent="violet"
+        knob "rhythm.direction.y" bind="rhythm.direction.y" lcd="FLOW DIR Y" accent="violet"
+        knob "rhythm.band.sweep_beats" bind="rhythm.band.sweep_beats" lcd="BAND SWEEP" accent="rose"
+        knob "rhythm.band.rest_beats" bind="rhythm.band.rest_beats" lcd="BAND REST" accent="rose"
+        knob "rhythm.branch.sweep_beats" bind="rhythm.branch.sweep_beats" lcd="BRCH SWEEP" accent="rose"
+        knob "rhythm.branch.rest_beats" bind="rhythm.branch.rest_beats" lcd="BRCH REST" accent="rose"
+    }
+    page "ambient" label="Ambient" {
+        knob "macro.ambient_glow" label="Ambient Glow" lcd="GLOW" accent="violet" min=0.0 max=1.0 step=0.05 default=0.75
+        fader "ambient.sweep.opacity" bind="ambient.sweep.opacity" lcd="SWEEP OPAC" accent="violet"
+        fader "ambient.guide.opacity" bind="ambient.guide.opacity" lcd="GUIDE OPAC" accent="violet"
+        knob "macro.sidebar_density" label="Sidebar Density" lcd="DENSITY" accent="mint" min=0.0 max=1.0 step=0.05 default=0.5
+    }
+}

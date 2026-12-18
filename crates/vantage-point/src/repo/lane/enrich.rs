@@ -9,6 +9,7 @@ use crate::lane::session_registry::{self, SessionKey};
 
 pub(crate) fn refresh_engine_session_id(info: &mut LaneInfo) {
     let lane_label = crate::repo::agent_spawner::lane_label(&info.address);
+    let persisted = crate::lane::session_registry::exists(&info.address.repo, lane_label);
     let reg = crate::lane::session_registry::load(&info.address.repo, lane_label, &info.agent);
     let root = reg.sessions.iter().find(|s| s.key == reg.root);
     info.engine_session_id = root.and_then(|s| s.conversation.clone());
@@ -21,7 +22,14 @@ pub(crate) fn refresh_engine_session_id(info: &mut LaneInfo) {
             )
         })
         .and_then(|s| s.conversation.clone());
-    info.sessions = Some(sessions_view_from_registry(&reg));
+    let mut view = sessions_view_from_registry(&reg);
+    if !persisted {
+        // 軽量 worktree（session registry 未永続）では毎回仮採番される ID を流さず snapshot 指紋を安定させる。
+        for s in &mut view.sessions {
+            s.id = None;
+        }
+    }
+    info.sessions = Some(view);
 }
 
 /// `publish_lanes` は snapshot の指紋が変わった時だけ push するので、活動時刻は分粒度に量子化して
@@ -45,6 +53,30 @@ pub(crate) fn apply_acp_configs(
     }
 }
 
+pub(crate) fn apply_claude_catalog(
+    info: &mut LaneInfo,
+    catalog: Option<&crate::conversation::claude_settings::ClaudeCatalog>,
+) {
+    let Some(catalog) = catalog else {
+        return;
+    };
+    let Some(view) = info.sessions.as_mut() else {
+        return;
+    };
+    for s in view.sessions.iter_mut() {
+        if EngineKind::from_agent(&s.agent) != Some(EngineKind::Claude) {
+            continue;
+        }
+        let selected_model = s
+            .settings
+            .as_ref()
+            .and_then(crate::conversation::EngineSettings::claude)
+            .and_then(|c| c.model.as_deref());
+        s.model_choices = catalog.model_choices_for(selected_model);
+        s.effort_choices = catalog.effort_choices_for(selected_model);
+    }
+}
+
 fn sessions_view_from_registry(reg: &session_registry::SessionRegistry) -> LaneSessionsView {
     LaneSessionsView {
         root: reg.root,
@@ -55,6 +87,7 @@ fn sessions_view_from_registry(reg: &session_registry::SessionRegistry) -> LaneS
             .map(|s| {
                 let kind = EngineKind::from_agent(&s.agent);
                 LaneSessionView {
+                    id: s.id.is_valid().then(|| s.id.as_str().to_string()),
                     key: s.key,
                     agent: s.agent.clone(),
                     mode: s.mode,
@@ -98,5 +131,89 @@ mod tests {
         assert_eq!(view.sessions[1].title, None);
         reg.sessions[0].title = None;
         assert_eq!(sessions_view_from_registry(&reg).sessions[0].title, None);
+    }
+
+    #[test]
+    fn claude_catalog_projects_model_and_effort_choices_per_session_model() {
+        use crate::conversation::claude_settings::{ClaudeCatalog, ClaudeModelInfo};
+
+        let reg: session_registry::SessionRegistry = serde_json::from_value(serde_json::json!({
+            "focused": 1, "root": 1, "next": 4,
+            "sessions": [
+                {"key": 1, "agent": "claude", "settings": {"claude": {"model": "claude-opus-4-6"}}},
+                {"key": 2, "agent": "claude", "settings": {"claude": {"model": "claude-haiku-4-5-20251001"}}},
+                {"key": 3, "agent": "codex"}
+            ]
+        }))
+        .unwrap();
+        let mut info = LaneInfo {
+            id: Default::default(),
+            address: crate::repo::lane::LaneAddress::root("vp"),
+            state: crate::repo::lane::LaneState::Running,
+            agent: "claude".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            pid: None,
+            cwd: "/tmp".into(),
+            sub_status: None,
+            branch: None,
+            cc_session_id: None,
+            sessions: Some(sessions_view_from_registry(&reg)),
+            engine_session_id: None,
+            agent_name: None,
+            flow_state: None,
+        };
+        let catalog = ClaudeCatalog {
+            models: vec![
+                ClaudeModelInfo {
+                    value: "default".into(),
+                    resolved_model: Some("claude-opus-5-5".into()),
+                    display_name: "Default (recommended)".into(),
+                    supports_effort: true,
+                    supported_effort_levels: vec!["low".into(), "high".into(), "xhigh".into()],
+                },
+                ClaudeModelInfo {
+                    value: "claude-opus-4-6".into(),
+                    resolved_model: Some("claude-opus-4-6".into()),
+                    display_name: "Opus 4.6".into(),
+                    supports_effort: true,
+                    supported_effort_levels: vec!["low".into(), "high".into()],
+                },
+                ClaudeModelInfo {
+                    value: "claude-haiku-4-5-20251001".into(),
+                    resolved_model: Some("claude-haiku-4-5-20251001".into()),
+                    display_name: "Haiku 4.5".into(),
+                    supports_effort: false,
+                    supported_effort_levels: vec![],
+                },
+            ],
+        };
+        apply_claude_catalog(&mut info, Some(&catalog));
+        let sessions = &info.sessions.unwrap().sessions;
+        let s1_efforts: Vec<&str> = sessions[0]
+            .effort_choices
+            .iter()
+            .map(|c| c.value.as_str())
+            .collect();
+        assert_eq!(s1_efforts, ["", "low", "high"]);
+        assert!(sessions[1].effort_choices.is_empty());
+        assert!(sessions[2].model_choices.is_empty());
+    }
+
+    #[test]
+    fn registry_entid_is_projected_into_session_view() {
+        let reg: session_registry::SessionRegistry = serde_json::from_value(serde_json::json!({
+            "focused": 1, "root": 1, "next": 3,
+            "sessions": [
+                {"id": "ses_1CXK2Q8WPAUUueD7jdRJCt", "key": 1, "agent": "agy"},
+                {"key": 2, "agent": "codex"}
+            ]
+        }))
+        .unwrap();
+        let view = sessions_view_from_registry(&reg);
+        assert_eq!(
+            view.sessions[0].id.as_deref(),
+            Some("ses_1CXK2Q8WPAUUueD7jdRJCt")
+        );
+        assert_eq!(view.sessions[1].id, None);
     }
 }

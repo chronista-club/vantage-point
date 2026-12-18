@@ -51,9 +51,11 @@ repo・lane・session を起点に AI と協働する開発環境のドキュメ
 | [94-world-agent.md](design/94-world-agent.md) | 94. World Agent — daemon 固有の対話拠点 |
 | [95-vp-app-gpui.md](design/95-vp-app-gpui.md) | 95. `vp-app` の GPUI + `creo-ui-gpui` ネイティブ化設計 |
 | [96-repo-tidy.md](design/96-repo-tidy.md) | 96. 整理整頓の基盤 — scratch の TTL GC・`.vp/` の純化・軽量 worktree・`vp tidy` |
-| [97-lanes-four-layers.md](design/97-lanes-four-layers.md) | 97. Lanes サイドバーの層 — 4×2 / PROCESSINGS（Selected 展開）/ PAUSED |
+| [97-lanes-four-layers.md](design/97-lanes-four-layers.md) | 97. Lanes サイドバーの層 — 1×8 ピン / ATLASES / PROCs（Selected 展開）/ PAUSED |
 | [98-rrail-chains-luau-fsm.md](design/98-rrail-chains-luau-fsm.md) | 98. Chains — 明示 `.luau` の決定論的 FSM と R-Peek / Bottom Edge |
-| [99-vp-bokka.md](design/99-vp-bokka.md) | 99. 歩荷くん (`vp-bokka`) — ローカル SLM / Embedding の直置き荷揚げと台帳管理 |
+| [99-vp-bokka.md](design/99-vp-bokka.md) | 99. 歩荷くん (`vp-bokka` / `Bokka Base`) — 常駐ローカル推論・役割管理・直置き荷揚げ |
+| [101-claude-live-settings.md](design/101-claude-live-settings.md) | 101. Claude Chat の無再起動設定変更とカタログ投影 |
+| [102-drawio-board.md](design/102-drawio-board.md) | 102. draw.io（`.drawio`）対応 — R-Rail `Code` の XML 表示と Board の図版閲覧 |
 
 - [全設計の一覧](design/) — 上表以外の設計もここから辿れる。
 - [初期 architecture](design/01-architecture.md) は歴史資料。現行のプロセス境界は設計 44 / 45 を読む。
@@ -71,6 +73,7 @@ repo・lane・session を起点に AI と協働する開発環境のドキュメ
 | [messaging.md](guide/messaging.md) | Guide: VP メッセージング (wire / dev-flow FSM / federation) |
 | [midi-luau-scripts.md](guide/midi-luau-scripts.md) | Guide: MIDI Luau スクリプトでコントローラーをカスタマイズする |
 | [release.md](guide/release.md) | リリースフロー |
+| [repo-actions.md](guide/repo-actions.md) | Repo から Actions を開いて追加・Chat に取り込む |
 | [repo-proxy.md](guide/repo-proxy.md) | repo-proxy から session を作成・削除し、表示を切り替える |
 | [setup.md](guide/setup.md) | 開発環境セットアップ |
 | [stand-smoke-matrix.md](guide/stand-smoke-matrix.md) | Engine スモーク行列 — エンジン横断の動作チェック |

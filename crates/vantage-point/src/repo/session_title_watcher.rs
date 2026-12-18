@@ -36,13 +36,22 @@ const SYSTEM_PROMPT: &str = "\
 与えられた会話内容から、現在の作業テーマを表す15文字以内・体言止めの自然な日本語タイトルを1行だけ出力してください。\
 括弧・引用符・句点・説明文・思考過程は出力せず、タイトル文字列のみを返してください。";
 
+/// 1 回目が英語だけだった時の補強指示（日本語必須ガード）。
+const JAPANESE_REINFORCEMENT: &str = "\
+重要: 出力は必ず日本語（ひらがな・カタカナ・漢字を含む）にしてください。\
+英語だけのタイトルは不可です。固有名詞やコード名は英字のままでも構いませんが、\
+「〜の設計」「〜修正」のように日本語の語を必ず含めてください。";
+
 /// セッションタイトルが自動更新されたときに UI 投影（`LanesProjectionChanged`）を通知するコールバック。
 pub type TitleUpdateNotifier = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub(crate) struct WatcherConfig {
     pub enabled: bool,
+    /// 明示の推論先。`follow_resident` が true の時は既定値（使われない）。
     pub base_url: String,
+    /// `VP_BOKKA_INFER_URL` が無い時は、歩荷くんの常駐（同じプロセス / 状態ファイル）を per call で追う。
+    pub follow_resident: bool,
     pub chat_model_override: Option<String>,
     pub embed_model_override: Option<String>,
 }
@@ -53,11 +62,12 @@ impl WatcherConfig {
             .ok()
             .map(|v| !is_disabled_flag(&v))
             .unwrap_or(true);
-        let base_url = std::env::var("VP_BOKKA_INFER_URL")
+        let explicit = std::env::var(vp_bokka::resident::ENV_INFER_URL)
             .ok()
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_INFER_BASE_URL.to_string());
+            .filter(|s| !s.is_empty());
+        let follow_resident = explicit.is_none();
+        let base_url = explicit.unwrap_or_else(|| DEFAULT_INFER_BASE_URL.to_string());
         let chat_model_override = std::env::var("VP_BOKKA_CHAT_MODEL")
             .ok()
             .map(|s| s.trim().to_string())
@@ -69,6 +79,7 @@ impl WatcherConfig {
         Self {
             enabled,
             base_url,
+            follow_resident,
             chat_model_override,
             embed_model_override,
         }
@@ -80,6 +91,21 @@ fn is_disabled_flag(raw: &str) -> bool {
         raw.trim().to_ascii_lowercase().as_str(),
         "0" | "false" | "off" | "no"
     )
+}
+
+/// 文字列にひらがな・カタカナ・漢字が含まれるか（日本語必須ガード）。
+pub(crate) fn contains_japanese(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(c,
+            '\u{3040}'..='\u{309F}'   // ひらがな
+            | '\u{30A0}'..='\u{30FF}' // カタカナ
+            | '\u{31F0}'..='\u{31FF}' // カタカナ拡張
+            | '\u{FF66}'..='\u{FF9F}' // 半角カタカナ
+            | '\u{3400}'..='\u{4DBF}' // CJK 拡張 A
+            | '\u{4E00}'..='\u{9FFF}' // CJK 統合漢字
+            | '\u{F900}'..='\u{FAFF}' // CJK 互換漢字
+        )
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -112,89 +138,43 @@ pub(crate) struct SessionTitleTarget {
 }
 
 /// 接続先 URL が loopback（`127.0.0.1` / `localhost` / `::1`）のみを指すことを検証する。
-/// 外部ホスト・非 HTTP(S)・userinfo 付き URL はすべて拒否して `None` を返す。
+/// 外部ホスト・非 HTTP(S)・userinfo 付き URL はすべて拒否して `None` を返す（正本は `vp_bokka::resident`）。
 pub(crate) fn validate_loopback_base_url(raw: &str) -> Option<url::Url> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let parsed = url::Url::parse(trimmed).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return None;
-    }
-    if !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return None;
-    }
-    let is_loopback = match parsed.host()? {
-        url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
-        url::Host::Ipv4(ip) => ip.is_loopback(),
-        url::Host::Ipv6(ip) => ip.is_loopback(),
-    };
-    if !is_loopback {
-        return None;
-    }
-    Some(parsed)
+    vp_bokka::resident::validate_loopback_url(raw)
 }
 
-pub(crate) fn is_embedding_model_id(id: &str) -> bool {
-    let lower = id.to_ascii_lowercase();
-    lower.contains("embed")
-        || lower.contains("bge-")
-        || lower.contains("e5-")
-        || lower.contains("text-embedding")
-        || lower.contains("rerank")
-}
-
-/// `/v1/models` の一覧からチャットモデルを選択する。
-/// embedding 系を除外した上で `plamo` → `qwen` / `gemma` → 先頭の優先順で選ぶ。
+/// `/v1/models` の一覧からチャットモデルを選択する（PLaMo-3 chat / instruct 第一、Qwen / Gemma 次点、
+/// 翻訳専用 PLaMo は最後。正本は `vp_bokka::resident::chat_model_rank`）。
 pub(crate) fn select_chat_model(models: &[String]) -> Option<String> {
-    let candidates: Vec<&String> = models
-        .iter()
-        .filter(|id| !id.trim().is_empty() && !is_embedding_model_id(id))
-        .collect();
-    if let Some(m) = candidates
-        .iter()
-        .find(|id| id.to_ascii_lowercase().contains("plamo"))
-    {
-        return Some((*m).clone());
-    }
-    if let Some(m) = candidates.iter().find(|id| {
-        let lower = id.to_ascii_lowercase();
-        lower.contains("qwen") || lower.contains("gemma")
-    }) {
-        return Some((*m).clone());
-    }
-    candidates.first().map(|id| (*id).clone())
+    vp_bokka::resident::select_chat_model(models)
 }
 
-/// `/v1/models` の一覧から embedding モデルを選択する。
+/// `/v1/models` の一覧から embedding モデルを選択する（PLaMo embedding 第一）。
 pub(crate) fn select_embed_model(models: &[String]) -> Option<String> {
-    if let Some(m) = models
-        .iter()
-        .find(|id| id.to_ascii_lowercase().contains("embed"))
-    {
-        return Some(m.clone());
-    }
-    models
-        .iter()
-        .find(|id| {
-            let lower = id.to_ascii_lowercase();
-            is_embedding_model_id(&lower) && !lower.contains("rerank")
-        })
-        .cloned()
+    vp_bokka::resident::select_embed_model(models)
 }
 
 #[async_trait::async_trait]
 pub(crate) trait LocalTitleInfer: Send + Sync {
+    /// `strict_japanese` は日本語必須の補強指示を付けた再試行（日本語必須ガードの 2 回目）。
     async fn generate_title(
         &self,
         prompt_context: &str,
         current_title: Option<&str>,
+        strict_japanese: bool,
     ) -> Option<String>;
+    /// `generate_title` の理由付き版。失敗時は chain ログに出せる 1 行の理由を返す。
+    /// 既定実装は理由を持たない実装（テスト用 fake 等）向けの汎用文言。
+    async fn generate_title_diag(
+        &self,
+        prompt_context: &str,
+        current_title: Option<&str>,
+        strict_japanese: bool,
+    ) -> Result<String, String> {
+        self.generate_title(prompt_context, current_title, strict_japanese)
+            .await
+            .ok_or_else(|| "推論先から使えるタイトルが返りませんでした".to_string())
+    }
     async fn embed_text(&self, text: &str) -> Option<Vec<f32>>;
 }
 
@@ -206,8 +186,18 @@ struct ValidatedHttpEndpoint {
     chat_timeout: Duration,
 }
 
+/// 1 回の呼び出しで使う推論先（base URL は呼ぶたびに決める）。
+struct CallEndpoint<'a> {
+    base_url: String,
+    client: &'a reqwest::Client,
+    models_timeout: Duration,
+    embeddings_timeout: Duration,
+    chat_timeout: Duration,
+}
+
 pub(crate) struct LocalHttpInferClient {
     endpoint: Option<ValidatedHttpEndpoint>,
+    follow_resident: bool,
     chat_model_override: Option<String>,
     embed_model_override: Option<String>,
 }
@@ -228,7 +218,13 @@ impl LocalHttpInferClient {
         embeddings_timeout: Duration,
         chat_timeout: Duration,
     ) -> Self {
-        let endpoint = match validate_loopback_base_url(&config.base_url) {
+        // 常駐を追う時は既定の loopback で client を作り、base URL だけ per call で差し替える。
+        let initial = if config.follow_resident {
+            DEFAULT_INFER_BASE_URL.to_string()
+        } else {
+            config.base_url.clone()
+        };
+        let endpoint = match validate_loopback_base_url(&initial) {
             Some(url) => {
                 // リダイレクトと外部プロキシを無効化し、loopback 外への流出経路を断つ。
                 match reqwest::Client::builder()
@@ -261,13 +257,39 @@ impl LocalHttpInferClient {
         };
         Self {
             endpoint,
+            follow_resident: config.follow_resident,
             chat_model_override: config.chat_model_override,
             embed_model_override: config.embed_model_override,
         }
     }
 
-    async fn fetch_models(&self) -> Option<Vec<String>> {
+    /// この呼び出しの推論先。常駐を追う時は `同じプロセスの常駐 → 状態ファイルの Ready → :1234`。
+    /// どの経路でも loopback 以外は使わない（検証できなければ no-op）。
+    fn call_endpoint(&self) -> Option<CallEndpoint<'_>> {
         let ep = self.endpoint.as_ref()?;
+        let base_url = if self.follow_resident {
+            let status = vp_bokka::resident::read_status(&crate::config::vp_state_dir());
+            let resolved = vp_bokka::resident::resolve_infer_base_url(
+                None,
+                vp_bokka::resident::current_endpoint().as_deref(),
+                status.as_ref(),
+            );
+            let url = validate_loopback_base_url(&resolved)?;
+            url.as_str().trim_end_matches('/').to_string()
+        } else {
+            ep.base_url.clone()
+        };
+        vp_bokka::resident::touch();
+        Some(CallEndpoint {
+            base_url,
+            client: &ep.client,
+            models_timeout: ep.models_timeout,
+            embeddings_timeout: ep.embeddings_timeout,
+            chat_timeout: ep.chat_timeout,
+        })
+    }
+
+    async fn fetch_models(&self, ep: &CallEndpoint<'_>) -> Option<Vec<String>> {
         let url = format!("{}/v1/models", ep.base_url);
         let resp = ep
             .client
@@ -364,29 +386,47 @@ impl LocalTitleInfer for LocalHttpInferClient {
         &self,
         prompt_context: &str,
         current_title: Option<&str>,
+        strict_japanese: bool,
     ) -> Option<String> {
-        let ep = self.endpoint.as_ref()?;
+        self.generate_title_diag(prompt_context, current_title, strict_japanese)
+            .await
+            .ok()
+    }
+
+    async fn generate_title_diag(
+        &self,
+        prompt_context: &str,
+        current_title: Option<&str>,
+        strict_japanese: bool,
+    ) -> Result<String, String> {
+        let ep = self
+            .call_endpoint()
+            .ok_or_else(|| "推論先が無効です（非 loopback / 未構成）".to_string())?;
         let model = match &self.chat_model_override {
             Some(m) => m.clone(),
             None => {
-                let models = self.fetch_models().await?;
-                select_chat_model(&models)?
+                let models = self.fetch_models(&ep).await.ok_or_else(|| {
+                    "/v1/models を取得できません（接続不可・タイムアウト・非 2xx・JSON 不正）"
+                        .to_string()
+                })?;
+                select_chat_model(&models)
+                    .ok_or_else(|| "命名に使えるチャットモデルがありません".to_string())?
             }
         };
-        let user_content = match current_title {
-            Some(cur) if !cur.trim().is_empty() => format!(
-                "現在のタイトル: {cur}\n\n直近の会話:\n{prompt_context}\n\n15文字以内・体言止めの日本語タイトル:"
-            ),
-            _ => format!("直近の会話:\n{prompt_context}\n\n15文字以内・体言止めの日本語タイトル:"),
+        let user_content = build_title_user_prompt(prompt_context, current_title, strict_japanese);
+        let system = if strict_japanese {
+            format!("{SYSTEM_PROMPT}{JAPANESE_REINFORCEMENT}")
+        } else {
+            SYSTEM_PROMPT.to_string()
         };
         let req_body = ChatCompletionRequest {
             model: &model,
-            temperature: 0.1,
+            temperature: if strict_japanese { 0.2 } else { 0.1 },
             max_tokens: 64,
             messages: vec![
                 ChatMessage {
                     role: "system",
-                    content: SYSTEM_PROMPT,
+                    content: &system,
                 },
                 ChatMessage {
                     role: "user",
@@ -406,37 +446,50 @@ impl LocalTitleInfer for LocalHttpInferClient {
                 tracing::debug!(
                     "session_title_watcher: /v1/chat/completions 失敗 (model={model}, no-op): {e}"
                 );
-                e
-            })
-            .ok()?;
+                if e.is_timeout() {
+                    format!("推論がタイムアウトしました (model={model})")
+                } else {
+                    format!("推論先へ接続できません (model={model})")
+                }
+            })?;
         if !resp.status().is_success() {
             tracing::debug!(
                 "session_title_watcher: /v1/chat/completions 非2xx (model={model}, status={})",
                 resp.status()
             );
-            return None;
+            return Err(format!(
+                "推論先が HTTP {} を返しました (model={model})",
+                resp.status().as_u16()
+            ));
         }
-        let body: ChatCompletionResponse = resp
-            .json()
-            .await
-            .map_err(|e| {
-                tracing::debug!("session_title_watcher: /v1/chat/completions JSON パース失敗: {e}");
-                e
-            })
-            .ok()?;
-        let raw = body.choices.into_iter().next()?.message?.content?;
-        sanitize_generated_title(&raw)
+        let body: ChatCompletionResponse = resp.json().await.map_err(|e| {
+            tracing::debug!("session_title_watcher: /v1/chat/completions JSON パース失敗: {e}");
+            format!("推論応答の JSON を解釈できません (model={model})")
+        })?;
+        let raw = body
+            .choices
+            .into_iter()
+            .next()
+            .and_then(|c| c.message)
+            .and_then(|m| m.content)
+            .ok_or_else(|| format!("推論応答が空です (model={model})"))?;
+        sanitize_generated_title(&raw).ok_or_else(|| {
+            format!(
+                "応答からタイトルを抽出できません (model={model}, raw=\"{}\")",
+                truncate_for_log(&raw, 80)
+            )
+        })
     }
 
     async fn embed_text(&self, text: &str) -> Option<Vec<f32>> {
-        let ep = self.endpoint.as_ref()?;
         if text.trim().is_empty() {
             return None;
         }
+        let ep = self.call_endpoint()?;
         let model = match &self.embed_model_override {
             Some(m) => m.clone(),
             None => {
-                let models = self.fetch_models().await?;
+                let models = self.fetch_models(&ep).await?;
                 select_embed_model(&models)?
             }
         };
@@ -482,6 +535,79 @@ impl LocalTitleInfer for LocalHttpInferClient {
     }
 }
 
+/// 命名の user prompt（calculation）。
+pub(crate) fn build_title_user_prompt(
+    prompt_context: &str,
+    current_title: Option<&str>,
+    strict_japanese: bool,
+) -> String {
+    let ask = if strict_japanese {
+        "15文字以内・体言止めの日本語タイトル（必ず日本語を含める）:"
+    } else {
+        "15文字以内・体言止めの日本語タイトル:"
+    };
+    match current_title {
+        Some(cur) if !cur.trim().is_empty() => {
+            format!("現在のタイトル: {cur}\n\n直近の会話:\n{prompt_context}\n\n{ask}")
+        }
+        _ => format!("直近の会話:\n{prompt_context}\n\n{ask}"),
+    }
+}
+
+/// ログ用に改行を潰して先頭 `max_chars` 文字へ切り詰める。
+fn truncate_for_log(text: &str, max_chars: usize) -> String {
+    let flat: String = text
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    let flat = flat.trim();
+    if flat.chars().count() > max_chars {
+        format!("{}…", flat.chars().take(max_chars).collect::<String>())
+    } else {
+        flat.to_string()
+    }
+}
+
+/// 日本語必須ガード付きの命名。1 回目が日本語を含まなければ、補強指示付きで 1 回だけ再試行する。
+/// 2 回目も英語だけなら `None`（英語タイトルで上書きしない）。
+#[cfg(test)]
+pub(crate) async fn generate_japanese_title(
+    infer: &dyn LocalTitleInfer,
+    prompt_context: &str,
+    current_title: Option<&str>,
+) -> Option<String> {
+    generate_japanese_title_diag(infer, prompt_context, current_title)
+        .await
+        .ok()
+}
+
+/// `generate_japanese_title` の理由付き版。失敗理由は chain ログに出せる 1 行。
+pub(crate) async fn generate_japanese_title_diag(
+    infer: &dyn LocalTitleInfer,
+    prompt_context: &str,
+    current_title: Option<&str>,
+) -> Result<String, String> {
+    let first_err = match infer
+        .generate_title_diag(prompt_context, current_title, false)
+        .await
+    {
+        Ok(first) if contains_japanese(&first) => return Ok(first),
+        Ok(first) => format!("日本語を含まない応答: {}", truncate_for_log(&first, 80)),
+        Err(e) => e,
+    };
+    match infer
+        .generate_title_diag(prompt_context, current_title, true)
+        .await
+    {
+        Ok(second) if contains_japanese(&second) => Ok(second),
+        Ok(second) => Err(format!(
+            "日本語を含まない応答（再試行後）: {}",
+            truncate_for_log(&second, 80)
+        )),
+        Err(e) => Err(format!("{e}（1 回目: {first_err}）")),
+    }
+}
+
 /// `<think>...</think>` ブロックを大文字小文字無視で除去する（未閉じの `<think>` は末尾まで除去）。
 fn strip_think_blocks(raw: &str) -> String {
     let mut s = raw.to_string();
@@ -498,6 +624,33 @@ fn strip_think_blocks(raw: &str) -> String {
         s.replace_range(start..end, "");
     }
     s
+}
+
+/// Markdown の装飾（見出し `#`、強調 `**` / `__` / `*`）を先頭・末尾から剥がす（calculation）。
+/// 本文中の `_` / `*` は触らない。`` ` `` は後段の括弧・引用符処理が扱う。
+fn strip_markdown_decoration(s: &str) -> String {
+    let mut s = s.trim().to_string();
+    if s.starts_with('#') {
+        let rest = s.trim_start_matches('#');
+        if rest.starts_with(' ') {
+            s = rest.trim().to_string();
+        }
+    }
+    loop {
+        let before = s.clone();
+        for mark in ["**", "__"] {
+            if let Some(rest) = s.strip_prefix(mark) {
+                s = rest.trim().to_string();
+            }
+            if let Some(rest) = s.strip_suffix(mark) {
+                s = rest.trim().to_string();
+            }
+        }
+        s = s.trim_matches('*').trim().to_string();
+        if s == before {
+            return s;
+        }
+    }
 }
 
 /// SLM の生応答から 15 文字以内の自然なセッションタイトルを抽出・正規化する。
@@ -531,6 +684,7 @@ pub(crate) fn sanitize_generated_title(raw: &str) -> Option<String> {
                 s = rest.trim().to_string();
             }
         }
+        s = strip_markdown_decoration(&s);
         for (open, close) in [
             ('「', '」'),
             ('『', '』'),
@@ -748,7 +902,231 @@ impl SessionTurnWindow {
             recent_text,
         })
     }
+
+    /// 既に確定済みのターン列から現在の命名窓を組む（`vp lane rename --auto` の GUI セッション対応）。
+    pub(crate) fn current_snapshot(&self) -> Option<CompletedTurnSnapshot> {
+        let last = self.turns.back()?;
+        let window_text = self
+            .turns
+            .iter()
+            .map(|t| format!("User: {}\nAssistant: {}", t.user, t.assistant))
+            .collect::<Vec<_>>()
+            .join("\n---\n");
+        let recent_text = format!("User: {}\nAssistant: {}", last.user, last.assistant);
+        Some(CompletedTurnSnapshot {
+            window_text,
+            recent_text,
+        })
+    }
 }
+
+/// transcript（Claude の jsonl）から読む末尾の上限。長い会話でも直近だけ読めば足りる。
+pub(crate) const TRANSCRIPT_TAIL_BYTES: u64 = 256 * 1024;
+
+/// ファイル末尾 `max_bytes` を読む（先頭の途中行は捨てる）。
+pub(crate) fn read_tail(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(max_bytes);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity(usize::try_from(len - start).unwrap_or(0));
+    f.take(max_bytes).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    if start == 0 {
+        return Some(text);
+    }
+    // 途中から読んだので、最初の改行までは壊れた行。
+    Some(
+        text.split_once('\n')
+            .map(|(_, rest)| rest.to_string())
+            .unwrap_or_default(),
+    )
+}
+
+/// transcript の event 列から、GUI の pump と同じ形の命名窓（直近 4 ターン）を組む（calculation）。
+///
+/// wire / nudge で進む sub-lane は「人の発話」がほぼ定型文（除去される）なので、user が空のターンも
+/// assistant の応答があれば数える（GUI の `complete_turn` より緩い — TUI sub-lane が無名のまま残る原因）。
+pub(crate) fn snapshot_from_events(events: &[ConversationEvent]) -> Option<CompletedTurnSnapshot> {
+    let mut turns: Vec<(String, String)> = Vec::new();
+    let mut user = String::new();
+    let mut assistant = String::new();
+    let flush = |user: &mut String, assistant: &mut String, turns: &mut Vec<(String, String)>| {
+        let a = clean_assistant_text_for_title(assistant);
+        let u = user.trim().to_string();
+        if let Some(a) = a {
+            turns.push((truncate_chars(&u, MAX_USER_TURN_CHARS), a));
+        }
+        user.clear();
+        assistant.clear();
+    };
+    for event in events {
+        match event {
+            ConversationEvent::UserMessage { text } => {
+                if !assistant.trim().is_empty() {
+                    flush(&mut user, &mut assistant, &mut turns);
+                }
+                if let Some(cleaned) = clean_user_text_for_title(text) {
+                    if !user.is_empty() {
+                        user.push(' ');
+                    }
+                    user.push_str(&cleaned);
+                }
+            }
+            ConversationEvent::MessageChunk { text } => {
+                if assistant.chars().count() < MAX_PENDING_ASSISTANT_CHARS {
+                    if !assistant.is_empty() {
+                        assistant.push(' ');
+                    }
+                    assistant.push_str(text);
+                }
+            }
+            ConversationEvent::CodexMessage { text, append, .. } => {
+                if !append {
+                    assistant.clear();
+                }
+                if assistant.chars().count() < MAX_PENDING_ASSISTANT_CHARS {
+                    if !assistant.is_empty() && *append {
+                        assistant.push(' ');
+                    }
+                    assistant.push_str(text);
+                }
+            }
+            _ => {}
+        }
+    }
+    flush(&mut user, &mut assistant, &mut turns);
+    let start = turns.len().saturating_sub(MAX_WINDOW_TURNS);
+    let window: Vec<String> = turns[start..]
+        .iter()
+        .map(|(u, a)| format_turn(u, a))
+        .collect();
+    let (lu, la) = turns.last()?;
+    Some(CompletedTurnSnapshot {
+        window_text: window.join("\n---\n"),
+        recent_text: format_turn(lu, la),
+    })
+}
+
+fn format_turn(user: &str, assistant: &str) -> String {
+    if user.is_empty() {
+        format!("Assistant: {assistant}")
+    } else {
+        format!("User: {user}\nAssistant: {assistant}")
+    }
+}
+
+/// handoff の task_spec を命名窓にする（`段:` / `Memory:` 等のメタ行は落とす）。
+pub(crate) fn snapshot_from_seed(seed: &str) -> Option<CompletedTurnSnapshot> {
+    let body: Vec<&str> = seed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !is_spec_meta_line(l))
+        .collect();
+    if body.is_empty() {
+        return None;
+    }
+    let text = truncate_chars(&body.join("\n"), 1200);
+    let turn = format!("User: {text}\nAssistant: 了解しました。この仕様で着手します。");
+    Some(CompletedTurnSnapshot {
+        window_text: turn.clone(),
+        recent_text: turn,
+    })
+}
+
+fn is_spec_meta_line(line: &str) -> bool {
+    let l = line.trim_start_matches(['#', '>', '-', '*', ' ']).trim();
+    [
+        "段:",
+        "段：",
+        "Memory:",
+        "Memory：",
+        "Branch slug:",
+        "Tier:",
+    ]
+    .iter()
+    .any(|p| l.starts_with(p))
+}
+
+/// SLM を待たずに付ける種タイトル（calculation）。task_spec の最初の「日本語を含む本文の行」を
+/// 15 文字に詰める。`## 目的` のような見出しや、メタ行・コードは飛ばす。日本語が無ければ `None`。
+pub(crate) fn heuristic_seed_title(seed: &str) -> Option<String> {
+    let mut in_code = false;
+    for raw in seed.lines() {
+        let line = raw.trim();
+        if line.starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code || line.is_empty() || is_spec_meta_line(line) {
+            continue;
+        }
+        // 見出しは「目的」「背景」等の汎用語が多いので、汎用でない見出しだけ使う。
+        let is_heading = line.starts_with('#');
+        let stripped: String = line
+            .trim_start_matches(['#', '>', '-', '*', ' '])
+            .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')')
+            .replace("**", "")
+            .replace('`', "")
+            .trim()
+            .to_string();
+        if is_heading && GENERIC_HEADINGS.iter().any(|h| stripped.starts_with(h)) {
+            continue;
+        }
+        if !contains_japanese(&stripped) {
+            continue;
+        }
+        // 文の区切りまでを主題とみなす。
+        let head = stripped
+            .split(['。', '：', ':', '（', '('])
+            .next()
+            .unwrap_or(&stripped);
+        let head = clamp_at_phrase_boundary(head.trim(), MAX_AUTO_TITLE_CHARS);
+        if let Some(t) = sanitize_generated_title(&head)
+            && contains_japanese(&t)
+        {
+            return Some(t);
+        }
+    }
+    None
+}
+
+/// `max` 文字を超える句を、空白や助詞の手前で切って詰める（「…起」のような切れ端を避ける）。
+fn clamp_at_phrase_boundary(text: &str, max: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max {
+        return text.to_string();
+    }
+    let window = &chars[..max];
+    let cut = window
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(i, c)| {
+            *i >= 4
+                && matches!(
+                    c,
+                    ' ' | '　' | 'の' | 'を' | 'に' | 'で' | 'と' | 'が' | 'は' | '、'
+                )
+        })
+        .map_or(max, |(i, _)| i);
+    chars[..cut].iter().collect::<String>().trim().to_string()
+}
+
+const GENERIC_HEADINGS: &[&str] = &[
+    "目的",
+    "背景",
+    "確定要件",
+    "要件",
+    "境界",
+    "概要",
+    "やること",
+    "手順",
+    "注意",
+    "補足",
+    "非目標",
+];
 
 pub(crate) fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f32> {
     if a.is_empty() || a.len() != b.len() {
@@ -872,12 +1250,122 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// `session:title` Chain の 3 phase（R-Peek Chains / Bottom Edge に航跡として出る）。
+pub(crate) const TITLE_CHAIN_ID: &str = "session:title";
+pub(crate) const TITLE_CHAIN_PHASES: [&str; 3] =
+    ["Collect Context", "Local SLM (JA)", "Apply Title"];
+/// 1 回の命名は数秒で終わる。止まった run を長く Running に残さない。
+const TITLE_CHAIN_LEASE_SECS: u64 = 120;
+
+/// 1 回の命名の航跡（`vp_chains::driver` の外部 run）。記録に失敗しても命名は止めない。
+/// 未完了のまま drop された場合（lane 削除・reset・engine 再起動での `cancel` 等）は
+/// `Running` のまま放置せず `Failed` に畳む。
+pub(crate) struct TitleTrace {
+    store: vp_chains::ChainStore,
+    run_id: String,
+    settled: bool,
+}
+
+impl TitleTrace {
+    pub(crate) fn begin(
+        store: &vp_chains::ChainStore,
+        repo_root: &Path,
+        label: &str,
+        context_note: &str,
+    ) -> Option<Self> {
+        let req = vp_chains::driver::BeginRequest {
+            chain_id: TITLE_CHAIN_ID.to_string(),
+            label: Some(label.to_string()),
+            phases: TITLE_CHAIN_PHASES
+                .iter()
+                .map(|p| (*p).to_string())
+                .collect(),
+            slot: Some(TITLE_CHAIN_ID.to_string()),
+            ttl_secs: Some(TITLE_CHAIN_LEASE_SECS),
+            notify_to: None,
+            max_rounds: None,
+        };
+        match vp_chains::driver::begin_external(store, repo_root, req) {
+            Ok(run) => {
+                let trace = Self {
+                    store: store.clone(),
+                    run_id: run.run_id,
+                    settled: false,
+                };
+                trace.log(context_note);
+                Some(trace)
+            }
+            Err(e) => {
+                tracing::debug!("session_title_watcher: session:title の航跡を始められず: {e}");
+                None
+            }
+        }
+    }
+
+    fn log(&self, message: &str) {
+        if let Ok(run) = self.store.load(&self.run_id) {
+            let _ = vp_chains::driver::append_message(&self.store, &run, message);
+        }
+    }
+
+    pub(crate) fn step(&self, message: &str) {
+        if let Err(e) = vp_chains::driver::step_external(
+            &self.store,
+            &self.run_id,
+            None,
+            Some(message),
+            Some(TITLE_CHAIN_LEASE_SECS),
+        ) {
+            tracing::debug!("session_title_watcher: session:title の step に失敗: {e}");
+        }
+    }
+
+    pub(crate) fn finish(mut self, message: &str) {
+        self.settled = true;
+        let _ = vp_chains::driver::finish_external(&self.store, &self.run_id, Some(message));
+    }
+
+    pub(crate) fn fail(mut self, error: &str) {
+        self.settled = true;
+        let _ = vp_chains::driver::fail_external(&self.store, &self.run_id, error, None);
+    }
+}
+
+impl Drop for TitleTrace {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.settled = true;
+            let _ = vp_chains::driver::fail_external(
+                &self.store,
+                &self.run_id,
+                "session:title がキャンセルされました",
+                None,
+            );
+        }
+    }
+}
+
+/// 強制命名（`vp lane rename --auto`）の結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AutoTitleOutcome {
+    /// 保存した。
+    Applied(String),
+    /// 生成したが保存しなかった（同値・Manual 保護・dry-run）。
+    Proposed(String),
+    /// 生成できなかった（推論先なし・日本語にならない等）。理由付き。
+    Failed(String),
+}
+
 pub(crate) struct SessionTitleHandle {
     target: SessionTitleTarget,
     policy: WatcherPolicy,
     infer: Arc<dyn LocalTitleInfer>,
     on_updated: Option<TitleUpdateNotifier>,
     enabled: bool,
+    /// 役割（`bokka.kdl` の `role`）の置き場。`None` は全 ON 扱い（テスト）。
+    roles_path: Option<PathBuf>,
+    /// `session:title` の航跡の置き場。`None` は記録しない（テスト）。
+    chain_store: Option<vp_chains::ChainStore>,
     window: Mutex<SessionTurnWindow>,
     phase: Mutex<WatcherPhaseState>,
     in_flight: Arc<AtomicBool>,
@@ -890,9 +1378,13 @@ impl SessionTitleHandle {
         on_updated: Option<TitleUpdateNotifier>,
     ) -> Self {
         let config = WatcherConfig::from_env();
-        let enabled = config.enabled && validate_loopback_base_url(&config.base_url).is_some();
+        let enabled = config.enabled
+            && (config.follow_resident || validate_loopback_base_url(&config.base_url).is_some());
         let infer: Arc<dyn LocalTitleInfer> = Arc::new(LocalHttpInferClient::new(config));
+        let roles_path = vp_bokka::BokkaEnv::from_env().ok().map(|e| e.config_path);
         Self::with_components(target, WatcherPolicy::default(), infer, on_updated, enabled)
+            .with_roles_path(roles_path)
+            .with_chain_store(Some(vp_chains::ChainStore::from_env()))
     }
 
     pub(crate) fn with_components(
@@ -908,6 +1400,8 @@ impl SessionTitleHandle {
             infer,
             on_updated,
             enabled,
+            roles_path: None,
+            chain_store: None,
             window: Mutex::new(SessionTurnWindow::default()),
             phase: Mutex::new(WatcherPhaseState::default()),
             in_flight: Arc::new(AtomicBool::new(false)),
@@ -915,10 +1409,128 @@ impl SessionTitleHandle {
         }
     }
 
+    #[must_use]
+    pub(crate) fn with_roles_path(mut self, path: Option<PathBuf>) -> Self {
+        self.roles_path = path;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_chain_store(mut self, store: Option<vp_chains::ChainStore>) -> Self {
+        self.chain_store = store;
+        self
+    }
+
+    fn roles(&self) -> vp_bokka::RoleStates {
+        self.roles_path
+            .as_deref()
+            .map(vp_bokka::load_role_states)
+            .unwrap_or_default()
+    }
+
+    fn trace_root(&self) -> PathBuf {
+        self.target
+            .cwd
+            .clone()
+            .unwrap_or_else(|| self.target.state_dir.clone())
+    }
+
+    fn begin_trace(&self, why: &str, snapshot: &CompletedTurnSnapshot) -> Option<TitleTrace> {
+        let store = self.chain_store.as_ref()?;
+        let label = format!(
+            "Session Title · {}#{}",
+            self.target.lane, self.target.session
+        );
+        let note = format!(
+            "{why}: 直近 {} 文字の会話から命名します",
+            snapshot.window_text.chars().count()
+        );
+        TitleTrace::begin(store, &self.trace_root(), &label, &note)
+    }
+
+    /// 背景の自動命名（初回命名 / 話題変化・ブランチの段の変化 / handoff の種まき）で SLM が答えられなかった時の畳み方。
+    /// 既存タイトルを維持し、理由だけ chain ログに残して成功終了する
+    /// （`Failed` にすると bottom direct に赤く居座り、ユーザーの作業ノイズになる）。
+    fn skip_quietly(&self, trace: Option<TitleTrace>, why: &str) {
+        tracing::debug!(
+            "session_title_watcher: 自動命名をスキップ (session={}): {why}",
+            self.target.session
+        );
+        if let Some(t) = trace {
+            t.finish(&format!("スキップ（既存タイトルを維持）: {why}"));
+        }
+    }
+
+    /// 航跡付きで日本語タイトルを生成する（Collect Context → Local SLM (JA)）。
+    async fn generate_traced(
+        &self,
+        trace: Option<&TitleTrace>,
+        snapshot: &CompletedTurnSnapshot,
+        current_title: Option<&str>,
+    ) -> Result<String, String> {
+        if let Some(t) = trace {
+            t.step("ローカル SLM に日本語タイトルを問い合わせます");
+        }
+        generate_japanese_title_diag(self.infer.as_ref(), &snapshot.window_text, current_title)
+            .await
+    }
+
     /// engine drop / lane remove / reset 時に進行中の裏推論を中断し、
     /// 削除済み session / lane への遅延書き込み（ゾンビファイル生成）を防ぐ。
     pub(crate) fn cancel(&self) {
         self.cancel_token.cancel();
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel_token.is_cancelled()
+    }
+
+    /// バッファ済みの live 会話ターンから命名窓を返す（GUI Chat セッション用）。
+    pub(crate) fn current_snapshot(&self) -> Option<CompletedTurnSnapshot> {
+        let window = self.window.lock().unwrap_or_else(|e| e.into_inner());
+        window.current_snapshot()
+    }
+
+    /// `session:title` Chain の Phase 3（Apply Title）専用: 前段で生成済みの日本語候補を検証して保存する。
+    pub(crate) async fn apply_proposed_title(
+        &self,
+        raw_title: &str,
+        force: bool,
+        dry_run: bool,
+    ) -> AutoTitleOutcome {
+        if self.cancel_token.is_cancelled() {
+            return AutoTitleOutcome::Failed("session が閉じられました".to_string());
+        }
+        let Some(title) = sanitize_generated_title(raw_title).filter(|t| contains_japanese(t))
+        else {
+            return AutoTitleOutcome::Failed(
+                "候補タイトルが空または日本語を含んでいません".to_string(),
+            );
+        };
+        let entry = self.load_entry().await;
+        if !force
+            && entry.as_ref().and_then(|e| e.effective_title_origin()) == Some(TitleOrigin::Manual)
+        {
+            return AutoTitleOutcome::Failed(
+                "手動で付けた名前は保護されています（上書きするなら --force）".to_string(),
+            );
+        }
+        if dry_run {
+            return AutoTitleOutcome::Proposed(title);
+        }
+        let saved = if force {
+            self.persist_forced_title(title.clone()).await
+        } else {
+            self.persist_auto_title(title.clone()).await
+        };
+        if saved {
+            if let Some(notify) = &self.on_updated {
+                notify();
+            }
+            AutoTitleOutcome::Applied(title)
+        } else {
+            AutoTitleOutcome::Proposed(title)
+        }
     }
 
     /// `pool.submit_identified_chat` や live の `UserMessage` からユーザー発話を記録する。
@@ -959,11 +1571,7 @@ impl SessionTitleHandle {
     /// `!replaying` 中の `TurnCompleted` で呼ばれる。同一セッションで in-flight があればスキップし、
     /// 無ければ非同期裏タスクを 1 本だけ起動する。
     pub(crate) fn on_turn_completed(self: &Arc<Self>) -> Option<JoinHandle<()>> {
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        self.on_turn_completed_at(now_secs)
+        self.on_turn_completed_at(unix_now_secs())
     }
 
     pub(crate) fn on_turn_completed_at(self: &Arc<Self>, now_secs: u64) -> Option<JoinHandle<()>> {
@@ -974,6 +1582,27 @@ impl SessionTitleHandle {
             let mut window = self.window.lock().unwrap_or_else(|e| e.into_inner());
             window.complete_turn()?
         };
+        self.spawn_for_snapshot(snapshot, now_secs)
+    }
+
+    /// GUI の pump を持たない session（TUI / wire で進む sub-lane）向け。transcript から組んだ
+    /// スナップショットを 1 ターンとして受け、GUI と同じ規則（初回命名 → 話題追従）で裏推論する。
+    pub(crate) fn on_external_snapshot_at(
+        self: &Arc<Self>,
+        snapshot: CompletedTurnSnapshot,
+        now_secs: u64,
+    ) -> Option<JoinHandle<()>> {
+        if !self.enabled || self.cancel_token.is_cancelled() {
+            return None;
+        }
+        self.spawn_for_snapshot(snapshot, now_secs)
+    }
+
+    fn spawn_for_snapshot(
+        self: &Arc<Self>,
+        snapshot: CompletedTurnSnapshot,
+        now_secs: u64,
+    ) -> Option<JoinHandle<()>> {
         let turn_count = {
             let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
             phase.turn_count = phase.turn_count.saturating_add(1);
@@ -1004,12 +1633,151 @@ impl SessionTitleHandle {
         }))
     }
 
+    /// `vp lane rename --auto`（手動）— いま 1 回だけ命名する（クールダウン・話題判定なし）。
+    /// `force` は Manual も上書きする（人が明示的に `--auto` を打った時だけ）。`dry_run` は保存しない。
+    pub(crate) async fn name_now(
+        &self,
+        snapshot: CompletedTurnSnapshot,
+        force: bool,
+        dry_run: bool,
+        why: &str,
+    ) -> AutoTitleOutcome {
+        self.name_now_inner(snapshot, force, dry_run, why, false)
+            .await
+    }
+
+    /// 人が頼んでいない背景の命名（handoff の種まき）。SLM が答えられなくても chain は
+    /// `Failed` にせず静かにスキップする（戻り値は従来どおり `Failed` だが、呼び出し側は `Applied` 以外を無視する）。
+    pub(crate) async fn name_now_background(
+        &self,
+        snapshot: CompletedTurnSnapshot,
+        why: &str,
+    ) -> AutoTitleOutcome {
+        self.name_now_inner(snapshot, false, false, why, true).await
+    }
+
+    async fn name_now_inner(
+        &self,
+        snapshot: CompletedTurnSnapshot,
+        force: bool,
+        dry_run: bool,
+        why: &str,
+        quiet_on_infer_failure: bool,
+    ) -> AutoTitleOutcome {
+        if self.cancel_token.is_cancelled() {
+            return AutoTitleOutcome::Failed("session が閉じられました".to_string());
+        }
+        let entry = self.load_entry().await;
+        let current = entry.as_ref().and_then(|e| e.title.clone());
+        if !force
+            && entry.as_ref().and_then(|e| e.effective_title_origin()) == Some(TitleOrigin::Manual)
+        {
+            return AutoTitleOutcome::Failed(
+                "手動で付けた名前は保護されています（上書きするなら --force）".to_string(),
+            );
+        }
+        let trace = self.begin_trace(why, &snapshot);
+        let generated = tokio::select! {
+            biased;
+            () = self.cancel_token.cancelled() => {
+                if let Some(t) = trace {
+                    t.fail("session が閉じられました");
+                }
+                return AutoTitleOutcome::Failed("session が閉じられました".to_string());
+            }
+            res = self.generate_traced(trace.as_ref(), &snapshot, current.as_deref()) => res,
+        };
+        let title = match generated {
+            Ok(title) => title,
+            Err(why) => {
+                let reason = format!(
+                    "ローカル SLM から日本語タイトルを得られません: {why}（vp bokka status で推論先を確認）"
+                );
+                if quiet_on_infer_failure {
+                    self.skip_quietly(trace, &why);
+                } else if let Some(t) = trace {
+                    t.fail(&reason);
+                }
+                return AutoTitleOutcome::Failed(reason);
+            }
+        };
+        if let Some(t) = trace.as_ref() {
+            t.step(&format!("候補: {title}"));
+        }
+        if dry_run {
+            if let Some(t) = trace {
+                t.finish(&format!("dry-run（保存しない）: {title}"));
+            }
+            return AutoTitleOutcome::Proposed(title);
+        }
+        let saved = if force {
+            self.persist_forced_title(title.clone()).await
+        } else {
+            self.persist_auto_title(title.clone()).await
+        };
+        if saved {
+            if let Some(t) = trace {
+                t.finish(&format!("→ {title}"));
+            }
+            self.mark_named(unix_now_secs(), &snapshot, None, None);
+            if let Some(notify) = &self.on_updated {
+                notify();
+            }
+            AutoTitleOutcome::Applied(title)
+        } else {
+            if let Some(t) = trace {
+                t.finish(&format!("変更なし（同じ名前 / 保護）: {title}"));
+            }
+            AutoTitleOutcome::Proposed(title)
+        }
+    }
+
+    async fn load_entry(&self) -> Option<session_registry::SessionEntry> {
+        let target = self.target.clone();
+        tokio::task::spawn_blocking(move || {
+            session_registry::load_in(
+                &target.state_dir,
+                &target.repo,
+                &target.lane,
+                &target.default_agent,
+            )
+            .sessions
+            .into_iter()
+            .find(|s| s.key == target.session)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    fn mark_named(
+        &self,
+        now_secs: u64,
+        snapshot: &CompletedTurnSnapshot,
+        embedding: Option<Vec<f32>>,
+        branch_stage: Option<String>,
+    ) {
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        let turn = phase.turn_count;
+        phase.last_named_turn = Some(turn);
+        phase.last_named_at_secs = Some(now_secs);
+        phase.last_named_snapshot = Some(snapshot.recent_text.clone());
+        phase.last_named_embedding = embedding;
+        if branch_stage.is_some() {
+            phase.last_named_branch_stage = branch_stage;
+        }
+    }
+
     async fn process_completed_turn(
         &self,
         snapshot: CompletedTurnSnapshot,
         turn_count: usize,
         now_secs: u64,
     ) {
+        let roles = self.roles();
+        if !roles.is_effective(vp_bokka::BokkaRole::SessionNaming) {
+            return;
+        }
         let target = self.target.clone();
         let state_read = tokio::task::spawn_blocking(move || {
             let reg = session_registry::load_in(
@@ -1035,11 +1803,25 @@ impl SessionTitleHandle {
 
         // ① 初回命名（無題）
         if origin.is_none() {
-            let Some(new_title) = self.infer.generate_title(&snapshot.window_text, None).await
-            else {
-                return;
+            let trace = self.begin_trace("初回命名", &snapshot);
+            let new_title = match self.generate_traced(trace.as_ref(), &snapshot, None).await {
+                Ok(title) => title,
+                Err(why) => {
+                    self.skip_quietly(trace, &why);
+                    return;
+                }
             };
-            let saved = self.persist_auto_title(new_title).await;
+            if let Some(t) = trace.as_ref() {
+                t.step(&format!("候補: {new_title}"));
+            }
+            let saved = self.persist_auto_title(new_title.clone()).await;
+            if let Some(t) = trace {
+                if saved {
+                    t.finish(&format!("→ {new_title}"));
+                } else {
+                    t.finish(&format!("保存せず（保護 / 同値）: {new_title}"));
+                }
+            }
             if saved {
                 {
                     let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
@@ -1063,7 +1845,10 @@ impl SessionTitleHandle {
             return;
         }
 
-        // ② フェーズ追従更新（Auto）
+        // ② フェーズ追従更新（Auto）— 「話題の変化を検知」を任せている時だけ。
+        if !roles.is_effective(vp_bokka::BokkaRole::TopicShift) {
+            return;
+        }
         let (last_turn, last_at, prev_snapshot, prev_embedding, prev_branch_stage) = {
             let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
             if phase.last_named_turn.is_none() {
@@ -1137,16 +1922,35 @@ impl SessionTitleHandle {
             return;
         }
 
-        let Some(new_title) = self
-            .infer
-            .generate_title(&snapshot.window_text, entry.title.as_deref())
-            .await
-        else {
-            return;
+        let why = if branch_stage_changed {
+            "ブランチの段が変化"
+        } else {
+            "話題の変化を検知"
         };
+        let trace = self.begin_trace(why, &snapshot);
+        let new_title = match self
+            .generate_traced(trace.as_ref(), &snapshot, entry.title.as_deref())
+            .await
+        {
+            Ok(title) => title,
+            Err(why) => {
+                self.skip_quietly(trace, &why);
+                return;
+            }
+        };
+        if let Some(t) = trace.as_ref() {
+            t.step(&format!("候補: {new_title}"));
+        }
 
         let same_as_before = entry.title.as_deref() == Some(new_title.as_str());
-        let saved = self.persist_auto_title(new_title).await;
+        let saved = self.persist_auto_title(new_title.clone()).await;
+        if let Some(t) = trace {
+            if saved {
+                t.finish(&format!("→ {new_title}"));
+            } else {
+                t.finish(&format!("変更なし: {new_title}"));
+            }
+        }
         if saved {
             {
                 let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
@@ -1181,23 +1985,41 @@ impl SessionTitleHandle {
     }
 
     async fn persist_auto_title(&self, title: String) -> bool {
+        self.persist_with(title, false).await
+    }
+
+    async fn persist_forced_title(&self, title: String) -> bool {
+        self.persist_with(title, true).await
+    }
+
+    async fn persist_with(&self, title: String, force: bool) -> bool {
         if self.cancel_token.is_cancelled() {
             return false;
         }
         let target = self.target.clone();
         let cancel = self.cancel_token.clone();
         match tokio::task::spawn_blocking(move || {
-            if cancel.is_cancelled() {
-                return Ok(false);
+            if force {
+                session_registry::set_auto_title_forced_checked_in(
+                    &target.state_dir,
+                    &target.repo,
+                    &target.lane,
+                    &target.default_agent,
+                    target.session,
+                    &title,
+                    || cancel.is_cancelled(),
+                )
+            } else {
+                session_registry::set_auto_title_checked_in(
+                    &target.state_dir,
+                    &target.repo,
+                    &target.lane,
+                    &target.default_agent,
+                    target.session,
+                    &title,
+                    || cancel.is_cancelled(),
+                )
             }
-            session_registry::set_auto_title_in(
-                &target.state_dir,
-                &target.repo,
-                &target.lane,
-                &target.default_agent,
-                target.session,
-                &title,
-            )
         })
         .await
         {
@@ -1212,6 +2034,13 @@ impl SessionTitleHandle {
             }
         }
     }
+}
+
+pub(crate) fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -1273,6 +2102,7 @@ mod tests {
             &self,
             _prompt_context: &str,
             _current_title: Option<&str>,
+            _strict_japanese: bool,
         ) -> Option<String> {
             self.chat_calls.fetch_add(1, Ordering::SeqCst);
             if let Some(entered) = &self.entered {
@@ -1332,11 +2162,12 @@ mod tests {
         let client = LocalHttpInferClient::new(WatcherConfig {
             enabled: true,
             base_url: "https://api.openai.com".to_string(),
+            follow_resident: false,
             chat_model_override: Some("gpt-4o".to_string()),
             embed_model_override: Some("text-embedding-3-small".to_string()),
         });
         assert!(client.endpoint.is_none());
-        assert_eq!(client.generate_title("hello", None).await, None);
+        assert_eq!(client.generate_title("hello", None, false).await, None);
         assert_eq!(client.embed_text("hello").await, None);
     }
 
@@ -1833,6 +2664,7 @@ mod tests {
         let client = Arc::new(LocalHttpInferClient::new(WatcherConfig {
             enabled: true,
             base_url: format!("http://{addr}"),
+            follow_resident: false,
             chat_model_override: None,
             embed_model_override: None,
         }));
@@ -1890,6 +2722,7 @@ mod tests {
             WatcherConfig {
                 enabled: true,
                 base_url: format!("http://{slow_addr}"),
+                follow_resident: false,
                 chat_model_override: None,
                 embed_model_override: None,
             },
@@ -1897,7 +2730,10 @@ mod tests {
             Duration::from_millis(30),
             Duration::from_millis(30),
         );
-        assert_eq!(timeout_client.generate_title("hello", None).await, None);
+        assert_eq!(
+            timeout_client.generate_title("hello", None, false).await,
+            None
+        );
         assert_eq!(timeout_client.embed_text("hello").await, None);
         slow_server.abort();
     }
@@ -1940,5 +2776,626 @@ mod tests {
             handle.on_turn_completed_at(200).is_none(),
             "cancel 後は新しい推論タスクも起動しない"
         );
+    }
+
+    // ── bokka-resident / session-title-chain（mem_1Ci2rYxzLAiSW61o1UQz6p / mem_1Ci2qfyCZpKQ8eNEXnoMT6）──
+
+    fn snapshot(text: &str) -> CompletedTurnSnapshot {
+        CompletedTurnSnapshot {
+            window_text: text.to_string(),
+            recent_text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn contains_japanese_detects_kana_and_kanji_only() {
+        assert!(contains_japanese("設計"));
+        assert!(contains_japanese("ひらがな"));
+        assert!(contains_japanese("カタカナ"));
+        assert!(contains_japanese("ﾊﾝｶｸ"));
+        assert!(contains_japanese("VP の修正"));
+        assert!(!contains_japanese("Refactor session title"));
+        assert!(!contains_japanese("123 / -"));
+        assert!(!contains_japanese(""));
+    }
+
+    #[tokio::test]
+    async fn japanese_guard_retries_once_with_reinforcement_and_rejects_english_twice() {
+        // 1 回目が英語 → 補強指示で 2 回目 → 日本語なら採用。
+        let infer = FakeInfer::new(
+            vec![Some("Session title chain"), Some("命名チェーンの実装")],
+            vec![],
+        );
+        let got = generate_japanese_title(infer.as_ref(), "ctx", None).await;
+        assert_eq!(got.as_deref(), Some("命名チェーンの実装"));
+        assert_eq!(infer.chat_calls.load(Ordering::SeqCst), 2);
+
+        // 1 回目が日本語なら再試行しない。
+        let infer = FakeInfer::new(vec![Some("常駐推論の設計")], vec![]);
+        assert_eq!(
+            generate_japanese_title(infer.as_ref(), "ctx", None)
+                .await
+                .as_deref(),
+            Some("常駐推論の設計")
+        );
+        assert_eq!(infer.chat_calls.load(Ordering::SeqCst), 1);
+
+        // 2 回とも英語なら採用しない（英語タイトルで上書きしない）。最大 1 回の再試行で止まる。
+        let infer = FakeInfer::new(vec![Some("English only"), Some("Still English")], vec![]);
+        assert_eq!(
+            generate_japanese_title(infer.as_ref(), "ctx", None).await,
+            None
+        );
+        assert_eq!(infer.chat_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn strict_prompt_asks_for_japanese_explicitly() {
+        let normal = build_title_user_prompt("会話", Some("旧名"), false);
+        let strict = build_title_user_prompt("会話", None, true);
+        assert!(normal.contains("現在のタイトル: 旧名"));
+        assert!(strict.contains("必ず日本語を含める"));
+        assert!(!normal.contains("必ず日本語を含める"));
+    }
+
+    #[test]
+    fn model_selection_skips_translate_only_plamo_for_naming() {
+        let lmstudio = vec![
+            "plamo-2-translate".to_string(),
+            "way-sft-plamo-3-8b-chat".to_string(),
+        ];
+        assert_eq!(
+            select_chat_model(&lmstudio).as_deref(),
+            Some("way-sft-plamo-3-8b-chat")
+        );
+    }
+
+    fn write_roles(dir: &Path, naming: bool, topic: bool) -> PathBuf {
+        let path = dir.join("bokka.kdl");
+        vp_bokka::set_role_enabled(&path, vp_bokka::BokkaRole::SessionNaming, naming).unwrap();
+        vp_bokka::set_role_enabled(&path, vp_bokka::BokkaRole::TopicShift, topic).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn naming_role_off_skips_inference_entirely() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roles = write_roles(tmp.path(), false, true);
+        let infer = FakeInfer::new(vec![Some("呼ばれない")], vec![]);
+        let handle = Arc::new(
+            SessionTitleHandle::with_components(
+                test_target(tmp.path(), None),
+                WatcherPolicy::default(),
+                infer.clone(),
+                None,
+                true,
+            )
+            .with_roles_path(Some(roles)),
+        );
+        let task = handle
+            .on_external_snapshot_at(snapshot("User: 設計\nAssistant: はい"), 1000)
+            .unwrap();
+        task.await.unwrap();
+        assert_eq!(infer.chat_calls.load(Ordering::SeqCst), 0);
+        let reg = session_registry::load_in(tmp.path(), "vp", "lead", "claude");
+        assert_eq!(reg.sessions[0].title, None);
+    }
+
+    #[tokio::test]
+    async fn topic_shift_role_off_keeps_initial_naming_but_stops_follow_updates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roles = write_roles(tmp.path(), true, false);
+        let policy = WatcherPolicy {
+            min_turns_between_updates: 1,
+            min_elapsed_secs_between_updates: 0,
+            embed_similarity_threshold: 0.99,
+            bigram_jaccard_threshold: 0.99,
+        };
+        let infer = FakeInfer::new(vec![Some("初回の名前"), Some("二回目の名前")], vec![]);
+        let handle = Arc::new(
+            SessionTitleHandle::with_components(
+                test_target(tmp.path(), None),
+                policy,
+                infer.clone(),
+                None,
+                true,
+            )
+            .with_roles_path(Some(roles)),
+        );
+        handle
+            .on_external_snapshot_at(snapshot("User: 初回\nAssistant: はい"), 1000)
+            .unwrap()
+            .await
+            .unwrap();
+        handle
+            .on_external_snapshot_at(snapshot("User: 全く別の話題\nAssistant: 了解"), 5000)
+            .unwrap()
+            .await
+            .unwrap();
+        let reg = session_registry::load_in(tmp.path(), "vp", "lead", "claude");
+        assert_eq!(reg.sessions[0].title.as_deref(), Some("初回の名前"));
+        assert_eq!(
+            infer.chat_calls.load(Ordering::SeqCst),
+            1,
+            "話題追従は呼ばない"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_naming_records_session_title_chain_trace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = vp_chains::ChainStore::at(tmp.path().join("chains"));
+        let cwd = tmp.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let infer = FakeInfer::new(vec![Some("航跡つきの命名")], vec![]);
+        let handle = Arc::new(
+            SessionTitleHandle::with_components(
+                test_target(tmp.path(), Some(cwd.clone())),
+                WatcherPolicy::default(),
+                infer,
+                None,
+                true,
+            )
+            .with_chain_store(Some(store.clone())),
+        );
+        handle
+            .on_external_snapshot_at(snapshot("User: 航跡\nAssistant: はい"), 1000)
+            .unwrap()
+            .await
+            .unwrap();
+        let runs = store.list();
+        assert_eq!(runs.len(), 1);
+        let run = &runs[0];
+        assert_eq!(run.chain_id, TITLE_CHAIN_ID);
+        assert_eq!(run.slot, TITLE_CHAIN_ID);
+        assert!(run.belongs_to(&cwd));
+        let labels: Vec<&str> = run.phases.iter().map(|p| p.label.as_str()).collect();
+        assert_eq!(labels, TITLE_CHAIN_PHASES.to_vec());
+        assert_eq!(
+            run.state.label(),
+            vp_chains::ChainRunState::Succeeded.label()
+        );
+        let logs = vp_chains::driver::read_logs(&store, &run.run_id, 50).unwrap();
+        assert!(logs.contains("→ 航跡つきの命名"), "logs={logs}");
+    }
+
+    #[test]
+    fn sanitize_generated_title_strips_markdown_decoration() {
+        // 実機ログで先頭の `**` が残った事例。
+        assert_eq!(
+            sanitize_generated_title("**プロトコル / デーモン").as_deref(),
+            Some("プロトコル / デーモン")
+        );
+        assert_eq!(
+            sanitize_generated_title("**命名の改善**").as_deref(),
+            Some("命名の改善")
+        );
+        assert_eq!(
+            sanitize_generated_title("__命名の改善__").as_deref(),
+            Some("命名の改善")
+        );
+        assert_eq!(
+            sanitize_generated_title("`タイトル`").as_deref(),
+            Some("タイトル")
+        );
+        assert_eq!(
+            sanitize_generated_title("# 見出し").as_deref(),
+            Some("見出し")
+        );
+        assert_eq!(
+            sanitize_generated_title("## 見出し二").as_deref(),
+            Some("見出し二")
+        );
+        assert_eq!(
+            sanitize_generated_title("*強調タイトル*").as_deref(),
+            Some("強調タイトル")
+        );
+        // 本文中の `_` は壊さない。
+        assert_eq!(
+            sanitize_generated_title("snake_case の整理").as_deref(),
+            Some("snake_case の整理")
+        );
+    }
+
+    #[test]
+    fn truncate_for_log_flattens_newlines_and_clamps() {
+        assert_eq!(truncate_for_log("a\nb\r\nc", 80), "a b  c");
+        let long = "あ".repeat(100);
+        let got = truncate_for_log(&long, 80);
+        assert_eq!(got.chars().count(), 81);
+        assert!(got.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn japanese_diag_reports_reason_for_english_only_and_missing_reply() {
+        let infer = FakeInfer::new(vec![Some("English only"), Some("Still English")], vec![]);
+        let err = generate_japanese_title_diag(infer.as_ref(), "ctx", None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("日本語を含まない"), "err={err}");
+        assert!(err.contains("Still English"), "err={err}");
+
+        let infer = FakeInfer::new(vec![None, None], vec![]);
+        let err = generate_japanese_title_diag(infer.as_ref(), "ctx", None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("推論先"), "err={err}");
+    }
+
+    #[tokio::test]
+    async fn auto_naming_failure_skips_quietly_and_keeps_chain_succeeded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = vp_chains::ChainStore::at(tmp.path().join("chains"));
+        let infer = FakeInfer::new(vec![Some("English"), Some("Again")], vec![]);
+        let handle = Arc::new(
+            SessionTitleHandle::with_components(
+                test_target(tmp.path(), Some(tmp.path().to_path_buf())),
+                WatcherPolicy::default(),
+                infer,
+                None,
+                true,
+            )
+            .with_chain_store(Some(store.clone())),
+        );
+        handle
+            .on_external_snapshot_at(snapshot("User: x\nAssistant: y"), 1000)
+            .unwrap()
+            .await
+            .unwrap();
+        let runs = store.list();
+        assert_eq!(runs.len(), 1);
+        assert!(
+            matches!(runs[0].state, vp_chains::ChainRunState::Succeeded),
+            "自動命名の失敗で chain を Failed にしない: {:?}",
+            runs[0].state
+        );
+        let logs = vp_chains::driver::read_logs(&store, &runs[0].run_id, 50).unwrap();
+        assert!(logs.contains("スキップ"), "logs={logs}");
+        assert!(
+            logs.contains("日本語を含まない"),
+            "理由がログに残る: {logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_name_now_skips_quietly_when_slm_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = vp_chains::ChainStore::at(tmp.path().join("chains"));
+        let infer = FakeInfer::new(vec![Some("English"), Some("Again")], vec![]);
+        let handle = Arc::new(
+            SessionTitleHandle::with_components(
+                test_target(tmp.path(), Some(tmp.path().to_path_buf())),
+                WatcherPolicy::default(),
+                infer,
+                None,
+                true,
+            )
+            .with_chain_store(Some(store.clone())),
+        );
+        let out = handle
+            .name_now_background(snapshot("User: x\nAssistant: y"), "handoff の種まき")
+            .await;
+        assert!(matches!(out, AutoTitleOutcome::Failed(_)));
+        let runs = store.list();
+        assert!(
+            matches!(runs[0].state, vp_chains::ChainRunState::Succeeded),
+            "背景命名の失敗で chain を Failed にしない: {:?}",
+            runs[0].state
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_name_now_still_fails_with_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = vp_chains::ChainStore::at(tmp.path().join("chains"));
+        let infer = FakeInfer::new(vec![Some("English"), Some("Again")], vec![]);
+        let handle = Arc::new(
+            SessionTitleHandle::with_components(
+                test_target(tmp.path(), Some(tmp.path().to_path_buf())),
+                WatcherPolicy::default(),
+                infer,
+                None,
+                true,
+            )
+            .with_chain_store(Some(store.clone())),
+        );
+        let out = handle
+            .name_now(snapshot("User: x\nAssistant: y"), false, false, "手動")
+            .await;
+        match out {
+            AutoTitleOutcome::Failed(r) => assert!(r.contains("日本語を含まない"), "r={r}"),
+            other => panic!("手動経路は Failed を返す: {other:?}"),
+        }
+        let runs = store.list();
+        assert!(matches!(
+            runs[0].state,
+            vp_chains::ChainRunState::Failed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancelling_in_flight_turn_or_name_now_settles_chain_trace_and_prevents_zombie_registry()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = vp_chains::ChainStore::at(tmp.path().join("chains"));
+        let cwd = tmp.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        // 1) on_external_snapshot_at の推論中に cancel() された場合、TitleTrace の Drop が Failed に畳む
+        let entered1 = Arc::new(tokio::sync::Notify::new());
+        let gate1 = Arc::new(tokio::sync::Notify::new());
+        let infer1 = FakeInfer::gated(
+            vec![Some("キャンセル後の幽霊名")],
+            Arc::clone(&entered1),
+            Arc::clone(&gate1),
+        );
+        let handle1 = Arc::new(
+            SessionTitleHandle::with_components(
+                test_target(tmp.path(), Some(cwd.clone())),
+                WatcherPolicy::default(),
+                infer1,
+                None,
+                true,
+            )
+            .with_chain_store(Some(store.clone())),
+        );
+        let task1 = handle1
+            .on_external_snapshot_at(snapshot("User: テスト\nAssistant: 応答"), 1000)
+            .unwrap();
+        entered1.notified().await;
+        handle1.cancel();
+        session_registry::clear_in(tmp.path(), "vp", "lead").unwrap();
+        task1.await.unwrap();
+
+        let runs = store.list();
+        assert_eq!(runs.len(), 1);
+        assert!(
+            matches!(runs[0].state, vp_chains::ChainRunState::Failed { .. }),
+            "cancel で中断された外部 run が Running のまま残ってはならない: {:?}",
+            runs[0].state
+        );
+        assert!(
+            !tmp.path()
+                .join("conversation_sessions/vp__lead.json")
+                .exists(),
+            "削除済み lane の registry ファイルが復活してはならない"
+        );
+
+        // 2) name_now (手動 --auto 等) の推論中に cancel() された場合も gate を待たず即座に中断・Failed 記録する
+        let entered2 = Arc::new(tokio::sync::Notify::new());
+        let gate2 = Arc::new(tokio::sync::Notify::new());
+        let infer2 = FakeInfer::gated(
+            vec![Some("種まき幽霊名")],
+            Arc::clone(&entered2),
+            Arc::clone(&gate2),
+        );
+        let handle2 = Arc::new(
+            SessionTitleHandle::with_components(
+                test_target(tmp.path(), Some(cwd)),
+                WatcherPolicy::default(),
+                infer2,
+                None,
+                true,
+            )
+            .with_chain_store(Some(store.clone())),
+        );
+        let h2 = Arc::clone(&handle2);
+        let task2 = tokio::spawn(async move {
+            h2.name_now(
+                snapshot("User: 種まき\nAssistant: 了解"),
+                false,
+                false,
+                "handoff の種まき",
+            )
+            .await
+        });
+        entered2.notified().await;
+        handle2.cancel();
+        session_registry::clear_in(tmp.path(), "vp", "lead").unwrap();
+        let out2 = tokio::time::timeout(Duration::from_millis(500), task2)
+            .await
+            .expect("cancel() で name_now が即座に中断すべき")
+            .unwrap();
+        assert!(matches!(out2, AutoTitleOutcome::Failed(_)));
+
+        let runs = store.list();
+        assert_eq!(runs.len(), 2);
+        assert!(
+            runs.iter()
+                .all(|r| matches!(r.state, vp_chains::ChainRunState::Failed { .. })),
+            "両方の run が Failed に落ち着いていること: {runs:?}"
+        );
+        assert!(
+            !tmp.path()
+                .join("conversation_sessions/vp__lead.json")
+                .exists(),
+            "削除済み lane の registry ファイルが復活してはならない"
+        );
+    }
+
+    #[tokio::test]
+    async fn name_now_respects_manual_unless_forced_and_supports_dry_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        session_registry::set_title_in(tmp.path(), "vp", "lead", "claude", Some(1), Some("手動名"))
+            .unwrap();
+        let infer = FakeInfer::new(vec![Some("提案だけの名前"), Some("強制した名前")], vec![]);
+        let handle = SessionTitleHandle::with_components(
+            test_target(tmp.path(), None),
+            WatcherPolicy::default(),
+            infer.clone(),
+            None,
+            true,
+        );
+        let snap = snapshot("User: 再命名\nAssistant: はい");
+        let out = handle.name_now(snap.clone(), false, false, "test").await;
+        assert!(matches!(out, AutoTitleOutcome::Failed(ref m) if m.contains("--force")));
+        assert_eq!(
+            infer.chat_calls.load(Ordering::SeqCst),
+            0,
+            "保護時は推論しない"
+        );
+
+        let out = handle.name_now(snap.clone(), true, true, "test").await;
+        assert_eq!(out, AutoTitleOutcome::Proposed("提案だけの名前".into()));
+        let reg = session_registry::load_in(tmp.path(), "vp", "lead", "claude");
+        assert_eq!(
+            reg.sessions[0].title.as_deref(),
+            Some("手動名"),
+            "dry-run は保存しない"
+        );
+
+        let out = handle.name_now(snap, true, false, "test").await;
+        assert_eq!(out, AutoTitleOutcome::Applied("強制した名前".into()));
+        let reg = session_registry::load_in(tmp.path(), "vp", "lead", "claude");
+        assert_eq!(reg.sessions[0].title.as_deref(), Some("強制した名前"));
+        assert_eq!(reg.sessions[0].title_origin, Some(TitleOrigin::Auto));
+    }
+
+    #[test]
+    fn snapshot_from_events_counts_assistant_only_turns_for_wire_driven_subs() {
+        let events = vec![
+            ConversationEvent::UserMessage {
+                text: "root から task が届いています。 mcp__vantage-point__wire_recv で確認".into(),
+            },
+            ConversationEvent::MessageChunk {
+                text: "常駐ローカル推論の設計を読みます".into(),
+            },
+            ConversationEvent::UserMessage {
+                text: "World Peek の Hub ツリーも頼む".into(),
+            },
+            ConversationEvent::MessageChunk {
+                text: "Hub を組織と場所で束ねます".into(),
+            },
+        ];
+        let snap = snapshot_from_events(&events).expect("assistant があれば窓を作る");
+        assert!(snap.window_text.starts_with("Assistant: 常駐ローカル推論"));
+        assert!(
+            snap.window_text
+                .contains("---\nUser: World Peek の Hub ツリーも頼む")
+        );
+        assert_eq!(
+            snap.recent_text,
+            "User: World Peek の Hub ツリーも頼む\nAssistant: Hub を組織と場所で束ねます"
+        );
+        assert!(
+            snapshot_from_events(&[ConversationEvent::UserMessage { text: "x".into() }]).is_none()
+        );
+    }
+
+    #[test]
+    fn read_tail_drops_partial_first_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("t.jsonl");
+        std::fs::write(&p, "aaaaaaaaaa\nbbb\nccc\n").unwrap();
+        assert_eq!(read_tail(&p, 1024).unwrap(), "aaaaaaaaaa\nbbb\nccc\n");
+        // ちょうど改行の直後から読む時は 1 行目も完全な行。
+        assert_eq!(read_tail(&p, 9).unwrap(), "bbb\nccc\n");
+        assert_eq!(read_tail(&p, 7).unwrap(), "ccc\n");
+        assert!(read_tail(&tmp.path().join("none"), 10).is_none());
+    }
+
+    #[test]
+    fn seed_title_skips_meta_and_generic_headings() {
+        let spec = "段: C\nMemory: `mem_x`\n\n## 目的\n手動の LM Studio 起動待ちによる無音スキップを根本解決する。\n";
+        assert_eq!(
+            heuristic_seed_title(spec).as_deref(),
+            Some("手動の LM Studio")
+        );
+        assert_eq!(
+            heuristic_seed_title("## 目的\n# Repo アイコンの基準線レイアウト\n").as_deref(),
+            Some("Repo アイコンの基準線レイアウト")
+                .filter(|t| t.chars().count() <= 15)
+                .or(Some("Repo アイコン"))
+        );
+        // 英字が先頭で 15 文字に日本語が入らない行は種にしない（SLM に任せる）。
+        assert_eq!(
+            heuristic_seed_title("# Sidebar Repo Icon サイズ Inspector 調整"),
+            None
+        );
+        assert_eq!(
+            heuristic_seed_title("only english\n```\n日本語のコード\n```"),
+            None
+        );
+        let seed = snapshot_from_seed(spec).unwrap();
+        assert!(!seed.window_text.contains("Memory:"));
+        assert!(seed.window_text.contains("無音スキップ"));
+    }
+
+    #[tokio::test]
+    async fn apply_proposed_title_enforces_japanese_and_manual_protection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let infer = FakeInfer::new(vec![], vec![]);
+        let handle = SessionTitleHandle::with_components(
+            test_target(tmp.path(), None),
+            WatcherPolicy::default(),
+            infer.clone(),
+            None,
+            true,
+        );
+
+        // 英語のみ候補は拒否
+        assert!(matches!(
+            handle
+                .apply_proposed_title("English only", false, false)
+                .await,
+            AutoTitleOutcome::Failed(_)
+        ));
+        // 日本語候補は保存され Auto になる
+        assert_eq!(
+            handle
+                .apply_proposed_title("「常駐推論の統合。」", false, false)
+                .await,
+            AutoTitleOutcome::Applied("常駐推論の統合".into())
+        );
+        let reg = session_registry::load_in(tmp.path(), "vp", "lead", "claude");
+        assert_eq!(reg.sessions[0].title.as_deref(), Some("常駐推論の統合"));
+        assert_eq!(reg.sessions[0].title_origin, Some(TitleOrigin::Auto));
+
+        // Manual 設定後は force=false で拒否、force=true で上書き
+        session_registry::set_title_in(tmp.path(), "vp", "lead", "claude", Some(1), Some("手動名"))
+            .unwrap();
+        assert!(matches!(
+            handle
+                .apply_proposed_title("別の自動名", false, false)
+                .await,
+            AutoTitleOutcome::Failed(_)
+        ));
+        assert_eq!(
+            handle.apply_proposed_title("別の自動名", true, false).await,
+            AutoTitleOutcome::Applied("別の自動名".into())
+        );
+        assert_eq!(infer.chat_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn current_snapshot_and_codex_events_build_window() {
+        let mut w = SessionTurnWindow::default();
+        assert!(w.current_snapshot().is_none());
+        w.record_user_prompt("World Peek の 3 段統合");
+        w.record_codex_message("item-1", "Bokka Base と Hub ツリーを実装します", false);
+        let snap1 = w.complete_turn().unwrap();
+        let snap2 = w.current_snapshot().unwrap();
+        assert_eq!(snap1, snap2);
+
+        let events = vec![
+            ConversationEvent::UserMessage {
+                text: "Codex セッションの履歴".into(),
+            },
+            ConversationEvent::CodexMessage {
+                item_id: "i1".into(),
+                text: "途中".into(),
+                questions: Vec::new(),
+                append: false,
+            },
+            ConversationEvent::CodexMessage {
+                item_id: "i1".into(),
+                text: "最終応答です".into(),
+                questions: Vec::new(),
+                append: false,
+            },
+        ];
+        let from_ev = snapshot_from_events(&events).unwrap();
+        assert!(from_ev.recent_text.contains("最終応答です"));
+        assert!(!from_ev.recent_text.contains("途中"));
     }
 }

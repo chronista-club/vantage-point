@@ -3,6 +3,7 @@
 # （`main` は `$PROGRAM_NAME == __FILE__` の時だけ走る）。OS に触る口（VP.run / sh / try、wire、sleep）は全部差し替える。
 require 'minitest/autorun'
 require 'tmpdir'
+require 'English'
 
 ENV['MISE_PROJECT_ROOT'] ||= File.expand_path('../../..', __dir__)
 load File.join(ENV.fetch('MISE_PROJECT_ROOT'), '.mise/tasks/app/swap')
@@ -46,6 +47,11 @@ class SwapPhaseTest < Minitest::Test
     luau = File.read(File.join(ENV.fetch('MISE_PROJECT_ROOT'), 'scripts/chains/app-swap.luau'))
     ids = luau.scan(/phase\("([a-z]+)",/).flatten
     assert_equal SWAP_PHASES, ids, 'app-swap.luau の phase と --phase の id は同じ並び'
+
+    full_luau = File.read(File.join(ENV.fetch('MISE_PROJECT_ROOT'), 'scripts/chains/app-swap-full.luau'))
+    full_ids = full_luau.scan(/phase\("([a-z]+)",/).flatten
+    assert_equal SWAP_PHASES, full_ids, 'app-swap-full.luau の phase と --phase の id は同じ並び'
+    assert_includes full_luau, 'VP_SWAP_RESTART_DAEMON = "1"'
   end
 
   def test_no_phase_runs_all_four_in_order_and_a_phase_runs_alone
@@ -111,6 +117,59 @@ class SwapPhaseTest < Minitest::Test
           end
         end
         refute announced, '手で打った app:swap は予告しない（Chains の detached swap の中だけ）'
+      end
+    end
+  end
+
+  # swap の GUI 停止（フォールバックの pkill）が同じ bundle 内の daemon を巻き込まない回帰
+  # （2026-12-16: VP_SWAP_RESTART_DAEMON=0 でも `pkill -f /Applications/VantagePoint.app` が
+  # `Contents/MacOS/vp daemon` まで SIGTERM して launchd 再起動を起こした）。本物の /Applications には触らない。
+  def test_swap_gui_stop_pattern_matches_vp_app_but_never_the_bundled_daemon
+    cmds = []
+    Dir.mktmpdir do |dir|
+      Dir.chdir(dir) do
+        FileUtils.mkdir_p(File.join('target', 'dist', APP_BUNDLE))
+        with_stub(:replace_installed_app, ->(*) {}) do
+          with_vp_stub(sh: ->(c) { cmds << c }, try: ->(*) { true }) do
+            with_stub(:sleep, ->(*) {}) { swap_phase_swap(false) }
+          end
+        end
+      end
+    end
+    kill = cmds.grep(/pkill/)
+    assert_equal 1, kill.size, 'GUI 停止の pkill は 1 本'
+    pattern = Shellwords.split(kill.first.sub(/\s*\|\|\s*true\s*\z/, ''))[2]
+    re = Regexp.new(pattern)
+    app = "#{INSTALLED_APP}/Contents/MacOS"
+    assert_match re, "#{app}/vp-app", 'vp-app は止める対象'
+    refute_match re, "#{app}/vp daemon --port 32000", '同じ bundle の daemon は対象にしない'
+    refute_match re, "#{app}/vp daemon --port 32100"
+    refute_match re, "#{app}/vp app start"
+    refute_match re, "#{app}/vp mcp", '同じ bundle の vp は何であれ対象にしない'
+  end
+
+  def test_swap_gui_stop_kills_only_dummy_vp_app_in_the_same_bundle
+    Dir.mktmpdir do |dir|
+      app = File.join(dir, 'Fake.app')
+      macos = File.join(app, 'Contents', 'MacOS')
+      FileUtils.mkdir_p(macos)
+      %w[vp-app vp].each { |n| File.symlink('/bin/sleep', File.join(macos, n)) }
+      gui = spawn(File.join(macos, 'vp-app'), '60')
+      daemon = spawn(File.join(macos, 'vp'), '60')
+      begin
+        sleep 0.3
+        cmd = gui_stop_command(app)
+        system(cmd)
+        Process.wait(gui)
+        assert_equal Signal.list['TERM'], $CHILD_STATUS.termsig, '偽 vp-app は SIGTERM で止まる'
+        assert_nil Process.wait(daemon, Process::WNOHANG), '同じ bundle の偽 daemon は生きている'
+      ensure
+        [gui, daemon].each do |pid|
+          Process.kill('KILL', pid)
+          Process.wait(pid)
+        rescue Errno::ESRCH, Errno::ECHILD
+          nil
+        end
       end
     end
   end

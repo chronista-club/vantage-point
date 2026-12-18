@@ -123,6 +123,14 @@ impl WireMessage {
             trimmed.to_string()
         }
         let trimmed = addr.trim();
+        if crate::lane::session_registry::SessionId::is_valid_str(trimmed) {
+            return trimmed.to_string();
+        }
+        if let Some(crate::lane::session_registry::SessionHandle::AgentCode { agent, code }) =
+            crate::lane::session_registry::SessionHandle::parse(trimmed)
+        {
+            return format!("{agent}@{code}");
+        }
         if let Some((actor, location)) = trimmed.split_once('@')
             && let Some((host, local)) = location.split_once('/')
             && host.contains('.')
@@ -172,6 +180,8 @@ impl WireMessage {
         if norm.is_empty()
             || norm == "agent"
             || norm == "vp-cli"
+            || crate::lane::session_registry::SessionId::is_valid_str(&norm)
+            || crate::lane::session_registry::SessionHandle::parse(&norm).is_some()
             || norm.contains('@')
             || norm.contains(':')
             || norm.chars().any(char::is_whitespace)
@@ -288,7 +298,7 @@ impl WireMessage {
         Self::normalize_wire_addr(addr)
     }
 
-    fn canonical_with_hosts(addr: &str, hosts: &[String]) -> String {
+    pub(crate) fn canonical_with_hosts(addr: &str, hosts: &[String]) -> String {
         let normalized = Self::normalize_with_hosts(addr, hosts);
         if normalized.contains('@') {
             normalized
@@ -922,7 +932,7 @@ impl WiremsgStore {
     }
 
     /// `WHERE id = $id` は返却 id が `wire_messages:<uuid>` 形式で bare uuid と一致しないので `type::record` で直引きする。
-    async fn get_message(&self, id: &str) -> Result<Option<WireMessage>> {
+    pub(crate) async fn get_message(&self, id: &str) -> Result<Option<WireMessage>> {
         let mut res = self
             .db
             .query("SELECT * FROM type::record('wire_messages', $id);")
@@ -2529,5 +2539,31 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_millis(200), notified)
             .await
             .expect("alias 宛の notify で canonical 待機者が起床する");
+    }
+
+    #[test]
+    fn canonicalize_query_agent_preserves_session_entids_and_handles_without_agent_prefix() {
+        assert_eq!(
+            WireMessage::canonicalize_query_agent("ses_1CXK2Q8WPAUUueD7jdRJCt"),
+            "ses_1CXK2Q8WPAUUueD7jdRJCt"
+        );
+        assert_eq!(WireMessage::canonicalize_query_agent("agy@JCt"), "agy@JCt");
+        assert_eq!(
+            WireMessage::canonicalize_query_agent("agy@RJCt"),
+            "agy@RJCt"
+        );
+        assert_eq!(
+            WireMessage::canonicalize_query_agent("AGY@ses_1CXK2Q8WPAUUueD7jdRJCt"),
+            "agy@1CXK2Q8WPAUUueD7jdRJCt"
+        );
+        // 既存の役割アドレスと裸 repo 名の正規化は不変
+        assert_eq!(
+            WireMessage::canonicalize_query_agent("vantage-point"),
+            "agent@vantage-point"
+        );
+        assert_eq!(
+            WireMessage::canonicalize_query_agent("agent@vantage-point/lane/lead"),
+            "agent@vantage-point"
+        );
     }
 }

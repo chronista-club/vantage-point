@@ -5,7 +5,7 @@
 //! Left sidebar fold toggle lives in the unified `CreoTitlebar`.
 
 use creo_ui_gpui::{
-    CreoAppThemeExt, CreoIcon, CreoIconName, CreoIconSize, PresenceDot, PresenceState, logical_px,
+    CreoIcon, CreoIconName, CreoIconSize, PresenceDot, PresenceState, logical_px,
     readable_brand_text, to_rgba, tokens,
 };
 use gpui::{
@@ -128,7 +128,7 @@ pub(crate) fn render_lrail(
     metrics: EditorMetrics,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let unread = shell.total_unread_lanes();
     let world_attention = world_has_attention(&shell.ui.sidebar_state);
     let icon_px = logical_px(metrics.lrail_icon_size);

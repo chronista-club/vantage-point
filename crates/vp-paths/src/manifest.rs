@@ -16,6 +16,8 @@
 //! icon preset="terminal"                     // 組み込みアイコン
 //! model "assets/world/repo.glb"              // World 3D 用の席（描画は将来の別 Wave）
 //! chain "scripts/chains/check.luau"          // R-Peek Chains の明示定義（複数書ける。vp-chains が評価する）
+//! creo { atlas "vantage-point"; }            // repo の保存先 Atlas ID（先頭 = Primary）
+//! creo { atlas "creo-memories" "plugins"; }  // 複数所属（1 行に並べても、atlas を複数行書いてもよい）
 //! base-ref "nightly"                         // 以下は `.vp/sub-files.kdl` と同じ worktree 設定
 //! symlink ".env"
 //! copy "config/dev.toml"
@@ -116,6 +118,12 @@ impl IconSourceSpec {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoManifest {
     pub name: Option<String>,
+    /// repo の Creo 上の居場所（Primary）。表示名ではなく Atlas ID。常に `creo_atlases.first()` と同じ。
+    /// 単一 Atlas を要する文脈（Actions の自動スコープ・Creo 連携先）はこれを使う。
+    pub creo_atlas: Option<String>,
+    /// repo が所属する Atlas 指定の全体（書いた順、先頭 = Primary。trim・大小文字を無視した重複除去済み）。
+    /// Lanes の `ATLASES` は全所属 Atlas の枠に Repo を出す。正規化は [`crate::atlas_list`]。
+    pub creo_atlases: Vec<String>,
     pub icon: Option<IconSourceSpec>,
     /// World 3D 用の `.glb` / `.gltf`（repo 相対 path。描画は将来の別 Wave）。
     pub model: Option<String>,
@@ -304,6 +312,29 @@ struct RawChainDoc {
     chains: Vec<RawChain>,
 }
 
+#[derive(Debug, KdlDeserialize)]
+#[kdl(name = "atlas")]
+struct RawAtlas {
+    /// `atlas "a"` も `atlas "a" "b"` も受ける（1 行複数引数）。
+    #[kdl(arguments)]
+    ids: Vec<String>,
+}
+
+#[derive(Debug, KdlDeserialize)]
+#[kdl(name = "creo")]
+struct RawCreo {
+    /// `atlas` は複数行書ける（書いた順に連結する）。
+    #[kdl(children, name = "atlas")]
+    atlases: Vec<RawAtlas>,
+}
+
+#[derive(Debug, KdlDeserialize)]
+#[kdl(document)]
+struct RawCreoDoc {
+    #[kdl(child, name = "creo")]
+    creo: Option<RawCreo>,
+}
+
 // ── calculations ─────────────────────────────────────────────────────────────────────────────
 
 /// repo 相対 path として受け付けられるか（fs に触らない）。
@@ -421,6 +452,42 @@ fn parse_chain(raw: RawChain) -> Result<String, ManifestError> {
     Ok(path)
 }
 
+/// `creo { atlas … }` を所属リストへ（calculation）。空の指定・カンマ入りの指定はその値だけを落として
+/// `rejected` に理由を積む（運び形 `atlas="a,b"` の区切りと衝突するため、カンマは Atlas 指定に使えない）。
+fn parse_creo_atlases(creo: Option<RawCreo>, rejected: &mut Vec<ManifestError>) -> Vec<String> {
+    let Some(creo) = creo else {
+        return Vec::new();
+    };
+    let mut specs: Vec<String> = Vec::new();
+    for atlas in creo.atlases {
+        if atlas.ids.is_empty() {
+            rejected.push(ManifestError::InvalidSpec {
+                field: "creo",
+                message: "atlas には空でない Atlas ID を指定してください".into(),
+            });
+        }
+        for id in atlas.ids {
+            let id = id.trim();
+            if id.is_empty() {
+                rejected.push(ManifestError::InvalidSpec {
+                    field: "creo",
+                    message: "atlas には空でない Atlas ID を指定してください".into(),
+                });
+            } else if id.contains(crate::atlas_list::ATLAS_LIST_SEPARATOR) {
+                rejected.push(ManifestError::InvalidSpec {
+                    field: "creo",
+                    message: format!(
+                        "Atlas 指定 '{id}' にカンマは使えません（複数なら atlas \"a\" \"b\" と並べる）"
+                    ),
+                });
+            } else {
+                specs.push(id.to_string());
+            }
+        }
+    }
+    crate::atlas_list::normalize_atlas_list(specs)
+}
+
 fn non_empty(s: String) -> Option<String> {
     let t = s.trim();
     (!t.is_empty()).then(|| t.to_string())
@@ -437,6 +504,16 @@ pub fn parse_manifest(content: &str) -> Result<RepoManifest, ManifestError> {
     let raw: RawManifest =
         club_kdl::from_str(content).map_err(|e| ManifestError::Parse(e.to_string()))?;
     let mut rejected = Vec::new();
+    let creo_atlases = match club_kdl::from_str::<RawCreoDoc>(content) {
+        Ok(doc) => parse_creo_atlases(doc.creo, &mut rejected),
+        Err(e) => {
+            rejected.push(ManifestError::InvalidSpec {
+                field: "creo",
+                message: e.to_string(),
+            });
+            Vec::new()
+        }
+    };
     let icon = match club_kdl::from_str::<RawIconDoc>(content) {
         Ok(doc) => doc.icon.and_then(|i| match parse_icon(i) {
             Ok(spec) => Some(spec),
@@ -492,6 +569,8 @@ pub fn parse_manifest(content: &str) -> Result<RepoManifest, ManifestError> {
     };
     Ok(RepoManifest {
         name: raw.name.and_then(|n| non_empty(n.value)),
+        creo_atlas: creo_atlases.first().cloned(),
+        creo_atlases,
         icon,
         model,
         chains,
@@ -605,6 +684,74 @@ pub fn resolve_jailed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn creo_atlas_is_repo_scoped_and_optional() {
+        let m = parse("name \"VP\"\ncreo { atlas \" vantage-point \"; }\n");
+        assert_eq!(m.creo_atlas.as_deref(), Some("vantage-point"));
+        assert!(m.rejected.is_empty());
+        assert_eq!(parse("atlas \"outside-namespace\"\n").creo_atlas, None);
+        assert_eq!(parse("creo {}\n").creo_atlas, None);
+    }
+
+    #[test]
+    fn creo_atlases_accept_multiple_lines_and_multiple_arguments() {
+        let multi_line = parse("creo {\n  atlas \"creo-memories\"\n  atlas \"plugins\"\n}\n");
+        assert_eq!(multi_line.creo_atlases, vec!["creo-memories", "plugins"]);
+        assert_eq!(multi_line.creo_atlas.as_deref(), Some("creo-memories"));
+        assert!(multi_line.rejected.is_empty());
+
+        let one_line = parse("creo { atlas \"creo-memories\" \"plugins\"; }\n");
+        assert_eq!(one_line.creo_atlases, vec!["creo-memories", "plugins"]);
+        assert_eq!(one_line.creo_atlas.as_deref(), Some("creo-memories"));
+
+        // 後方互換: 単一指定は 1 要素
+        let single = parse("creo { atlas \"vantage-point\"; }\n");
+        assert_eq!(single.creo_atlases, vec!["vantage-point"]);
+        assert_eq!(single.creo_atlas.as_deref(), Some("vantage-point"));
+        assert!(parse("name \"x\"\n").creo_atlases.is_empty());
+    }
+
+    #[test]
+    fn creo_atlases_dedup_case_insensitively_and_keep_first_as_primary() {
+        let m = parse("creo {\n  atlas \" Plugins \" \"creo\"\n  atlas \"plugins\" \"vp\"\n}\n");
+        assert_eq!(m.creo_atlases, vec!["Plugins", "creo", "vp"]);
+        assert_eq!(m.creo_atlas.as_deref(), Some("Plugins"));
+    }
+
+    #[test]
+    fn creo_atlases_drop_only_the_invalid_values() {
+        let m = parse("creo { atlas \"creo\" \"  \" \"a,b\" \"plugins\"; }\n");
+        assert_eq!(m.creo_atlases, vec!["creo", "plugins"]);
+        assert_eq!(
+            m.rejected
+                .iter()
+                .filter(|e| matches!(e, ManifestError::InvalidSpec { field: "creo", .. }))
+                .count(),
+            2,
+            "空とカンマ入りの 2 つを理由付きで報告する: {:?}",
+            m.rejected
+        );
+        // 引数なしの atlas も黙って無視しない
+        let empty = parse("creo { atlas; }\n");
+        assert!(empty.creo_atlases.is_empty());
+        assert!(!empty.rejected.is_empty());
+    }
+
+    // mem_1Ci4hJt6UFqj8V6pLPEkm5: 保存先の不正を黙って未設定にしない。
+    #[test]
+    fn invalid_creo_atlas_is_rejected_without_losing_repo_name() {
+        for value in ["\"   \"", "42"] {
+            let m = parse(&format!("name \"VP\"\ncreo {{ atlas {value}; }}\n"));
+            assert_eq!(m.name.as_deref(), Some("VP"));
+            assert!(
+                m.rejected
+                    .iter()
+                    .any(|e| matches!(e, ManifestError::InvalidSpec { field: "creo", .. })),
+                "invalid Atlas must be reported: {value}"
+            );
+        }
+    }
 
     fn parse(s: &str) -> RepoManifest {
         parse_manifest(s).expect("valid kdl")

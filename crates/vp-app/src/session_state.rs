@@ -206,6 +206,9 @@ pub struct SessionState {
     /// 旧版は知らない key を無視して読むので互換。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub repo_warmth: BTreeMap<String, RepoWarmthEntry>,
+    /// この Window 個別の Creo テーマ id（`None` = ユーザ既定 [`crate::settings::Settings::default_theme_id`] に従う）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
     #[serde(default = "default_open")]
     pub open: bool,
 
@@ -224,6 +227,7 @@ impl Default for SessionState {
             pane_stow: HashMap::new(),
             lane_pane_layouts: HashMap::new(),
             repo_warmth: BTreeMap::new(),
+            theme: None,
             open: true,
             instance_index: 0,
         }
@@ -367,6 +371,22 @@ impl SessionState {
 
     pub fn instance_index(&self) -> usize {
         self.instance_index
+    }
+
+    /// この Window に明示保存されたテーマ id（未設定・未知の値は `None`）。
+    #[must_use]
+    pub fn theme_id(&self) -> Option<creo_ui_gpui::CreoThemeId> {
+        crate::settings::parse_theme_id(self.theme.as_deref())
+    }
+
+    /// この Window で使う実効テーマ（Window 個別 → ユーザ既定 → `MintDark`）。
+    #[must_use]
+    pub fn effective_theme_id(
+        &self,
+        settings: &crate::settings::Settings,
+    ) -> creo_ui_gpui::CreoThemeId {
+        self.theme_id()
+            .unwrap_or_else(|| settings.default_theme_id())
     }
 
     pub fn repo_expanded(&self, path: &str) -> Option<bool> {
@@ -929,6 +949,46 @@ mod lane_pane_layout_tests {
         assert_eq!(
             state.lane_pane_layouts["vp/lane/gpui"],
             PaneLayout::from_single("s1")
+        );
+    }
+
+    // Memory: mem_1Ci5DPcraNqsGro5LcckCt
+    #[test]
+    fn window_theme_resolves_override_before_user_default_and_omits_when_none() {
+        use crate::settings::Settings;
+        use creo_ui_gpui::CreoThemeId;
+
+        let default_json = serde_json::to_value(SessionState::default()).unwrap();
+        assert!(default_json.get("theme").is_none());
+
+        let settings = Settings {
+            theme: Some("oldschool-dark".into()),
+            ..Default::default()
+        };
+        let mut win = SessionState::default();
+        assert_eq!(win.theme_id(), None);
+        assert_eq!(
+            win.effective_theme_id(&settings),
+            CreoThemeId::OldschoolDark
+        );
+
+        win.theme = Some("contrast-light".into());
+        assert_eq!(win.theme_id(), Some(CreoThemeId::ContrastLight));
+        assert_eq!(
+            win.effective_theme_id(&settings),
+            CreoThemeId::ContrastLight
+        );
+
+        let round_trip: SessionState =
+            serde_json::from_str(&serde_json::to_string(&win).unwrap()).unwrap();
+        assert_eq!(round_trip.theme_id(), Some(CreoThemeId::ContrastLight));
+
+        // 手編集などで未知の値が入っていても JSON 破損扱いせずユーザ既定にフォールバックする
+        let unknown: SessionState = serde_json::from_str(r#"{"theme":"unknown-theme"}"#).unwrap();
+        assert_eq!(unknown.theme_id(), None);
+        assert_eq!(
+            unknown.effective_theme_id(&settings),
+            CreoThemeId::OldschoolDark
         );
     }
 }

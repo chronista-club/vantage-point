@@ -571,9 +571,9 @@ fn render_chip(
     lane: &str,
     session_key: u32,
     is_open: bool,
+    theme: &creo_ui_gpui::CreoTheme,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
     let interactive = chip.is_interactive();
     let hover_bg = to_rgba(theme.surface_bg_emphasis);
     let mut el = div()
@@ -650,9 +650,9 @@ fn render_chip_picker(
     chip: &EngineChip,
     lane: &str,
     session_key: u32,
+    theme: &creo_ui_gpui::CreoTheme,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
     let mut choices = div()
         .w_full()
         .flex()
@@ -792,7 +792,7 @@ pub(crate) fn render_composer_sweep_band(
     chat: &ChatState,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let metrics = crate::ui::editor_host::read_editor_metrics(&shell.editor_host, cx);
     let tuning = AmbientTuning::from_metrics(&metrics, cx.creo_reduced_motion());
     let lane_needs_you = crate::ui::lanes_panel::is_lane_key_needs_you(
@@ -817,7 +817,7 @@ pub(crate) fn render_engine_strip(
     chat: &ChatState,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let model = build_engine_strip(entry, chat);
 
     let mut row = div()
@@ -875,7 +875,7 @@ pub(crate) fn render_engine_strip(
         if is_open {
             open_chip = Some(chip);
         }
-        row = row.child(render_chip(chip, lane, session_key, is_open, cx));
+        row = row.child(render_chip(chip, lane, session_key, is_open, &theme, cx));
     }
 
     for notice in &model.notices {
@@ -902,7 +902,7 @@ pub(crate) fn render_engine_strip(
         .gap(logical_px(2.0));
 
     if let Some(chip) = open_chip {
-        strip = strip.child(render_chip_picker(chip, lane, session_key, cx));
+        strip = strip.child(render_chip_picker(chip, lane, session_key, &theme, cx));
     }
     if let Some((p_lane, p_sess, p_tid)) = shell.chat_ui.pending_codex_full_access.as_ref()
         && p_lane == lane

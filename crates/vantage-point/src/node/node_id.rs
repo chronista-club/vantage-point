@@ -2,26 +2,11 @@ use uuid::Uuid;
 
 pub const NODE_ID_PREFIX: &str = "nd_";
 
-const BASE58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+pub(crate) use vp_paths::is_creo_base58_char;
 
 // Creo EntId は byte でなく hex の先頭 0 nibble ごとに 1 を前置するため、通常の base58 と区別する。
-fn encode_base58_uuid(uuid: Uuid) -> String {
-    let mut num = uuid.as_u128();
-    if num == 0 {
-        return (BASE58_ALPHABET[0] as char).to_string();
-    }
-    let mut body: Vec<u8> = Vec::with_capacity(22);
-    while num > 0 {
-        body.push(BASE58_ALPHABET[(num % 58) as usize]);
-        num /= 58;
-    }
-    body.reverse();
-
-    let hex = format!("{:032x}", uuid.as_u128());
-    let leading = hex.bytes().take_while(|&c| c == b'0').count();
-    let mut out = vec![BASE58_ALPHABET[0]; leading];
-    out.extend_from_slice(&body);
-    String::from_utf8(out).expect("base58 output is ASCII")
+pub(crate) fn encode_base58_uuid(uuid: Uuid) -> String {
+    vp_paths::encode_creo_base58_u128(uuid.as_u128())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]

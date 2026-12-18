@@ -2,16 +2,26 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot, watch};
 
+use super::claude_settings::{
+    ClaudeCatalog, ClaudeSettings, normalized_effort, normalized_non_default_model,
+};
 use super::claude_translate::ClaudeTranslator;
 use super::event::{ConversationEvent, QuestionOption, QuestionSpec};
 
 const INIT_REQUEST_ID: &str = "vp-init-1";
+// Claude CLI 2.1.307+ の set_model は API 側の確認と過負荷リトライで最大 15〜18 秒待つため余裕を持たせる。
+const CONTROL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+const INIT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+type PendingControlMap = HashMap<String, oneshot::Sender<Result<serde_json::Value, String>>>;
+pub type CatalogObserver = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageInput {
@@ -85,8 +95,165 @@ pub struct ClaudeHost {
     in_flight: Arc<Mutex<InFlight>>,
     // 回答時に元の questions を updatedInput へそのまま返すため、request の input を保持する。
     pending_permissions: Arc<Mutex<HashMap<String, serde_json::Value>>>,
+    pending_controls: Arc<Mutex<PendingControlMap>>,
+    apply_gate: Arc<tokio::sync::Mutex<()>>,
+    catalog: Arc<Mutex<Option<ClaudeCatalog>>>,
+    init_ready: watch::Receiver<bool>,
+    exited: Arc<AtomicBool>,
     // SessionInit は一度しか流れず transcript にも無いため、GUI 再接続用に保持する。
     session_init: Arc<Mutex<Option<ConversationEvent>>>,
+}
+
+#[derive(Clone)]
+pub struct ClaudeConfigHandle {
+    stdin: Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>,
+    pending_controls: Arc<Mutex<PendingControlMap>>,
+    apply_gate: Arc<tokio::sync::Mutex<()>>,
+    catalog: Arc<Mutex<Option<ClaudeCatalog>>>,
+    session_init: Arc<Mutex<Option<ConversationEvent>>>,
+    init_ready: watch::Receiver<bool>,
+    exited: Arc<AtomicBool>,
+}
+
+impl ClaudeConfigHandle {
+    pub fn is_finished(&self) -> bool {
+        self.exited.load(Ordering::Acquire)
+    }
+
+    pub fn catalog(&self) -> Option<ClaudeCatalog> {
+        self.catalog.lock().expect("catalog lock").clone()
+    }
+
+    pub fn session_init(&self) -> Option<ConversationEvent> {
+        self.session_init.lock().expect("session_init lock").clone()
+    }
+
+    /// 同一 `ClaudeHost` への並行 `conversation_set_settings` で `current` 読取・stdin 送信・registry 保存が交錯しないよう直列化する。
+    pub async fn lock_apply(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.apply_gate.lock().await
+    }
+
+    async fn wait_for_init(&self) {
+        let mut rx = self.init_ready.clone();
+        if *rx.borrow() {
+            return;
+        }
+        let _ = tokio::time::timeout(INIT_WAIT_TIMEOUT, async move {
+            while !*rx.borrow_and_update() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+
+    async fn send_control(&self, request: serde_json::Value) -> Result<serde_json::Value, String> {
+        if self.is_finished() {
+            return Err("Claude engine が終了しました".to_string());
+        }
+        let seq = CONTROL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let request_id = format!("vp-ctrl-{seq}");
+        let (tx, rx) = oneshot::channel();
+        self.pending_controls
+            .lock()
+            .expect("pending_controls lock")
+            .insert(request_id.clone(), tx);
+        if self.is_finished() {
+            self.pending_controls
+                .lock()
+                .expect("pending_controls lock")
+                .remove(&request_id);
+            return Err("Claude engine が終了しました".to_string());
+        }
+        let frame = serde_json::json!({
+            "type": "control_request",
+            "request_id": request_id,
+            "request": request,
+        });
+        if let Err(e) = write_json_line(&self.stdin, &frame).await {
+            self.pending_controls
+                .lock()
+                .expect("pending_controls lock")
+                .remove(&request_id);
+            return Err(format!("Claude への設定送信に失敗: {e}"));
+        }
+        match tokio::time::timeout(CONTROL_REQUEST_TIMEOUT, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("Claude engine が終了しました".to_string()),
+            Err(_) => {
+                self.pending_controls
+                    .lock()
+                    .expect("pending_controls lock")
+                    .remove(&request_id);
+                Err("Claude の設定応答がタイムアウトしました".to_string())
+            }
+        }
+    }
+
+    pub(crate) async fn set_model(&self, model: Option<&str>) -> Result<serde_json::Value, String> {
+        let wire_model = normalized_non_default_model(model).unwrap_or("default");
+        let payload = self
+            .send_control(serde_json::json!({
+                "subtype": "set_model",
+                "model": wire_model,
+            }))
+            .await?;
+        if let Some(resolved) = payload
+            .get("model")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            && let Some(ConversationEvent::SessionInit {
+                model: ref mut init_model,
+                ..
+            }) = *self.session_init.lock().expect("session_init lock")
+        {
+            *init_model = Some(resolved.to_string());
+        }
+        Ok(payload)
+    }
+
+    pub(crate) async fn set_effort(&self, effort: Option<&str>) -> Result<(), String> {
+        let wire_effort = match normalized_effort(effort) {
+            Some(lvl) => serde_json::Value::String(lvl.to_string()),
+            None => serde_json::Value::Null,
+        };
+        self.send_control(serde_json::json!({
+            "subtype": "apply_flag_settings",
+            "settings": { "effortLevel": wire_effort },
+        }))
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn apply_settings(
+        &self,
+        current: &ClaudeSettings,
+        desired: &ClaudeSettings,
+    ) -> Result<ClaudeSettings, String> {
+        desired.validate_shape()?;
+        self.wait_for_init().await;
+        let effective = match self.catalog() {
+            Some(cat) => cat.normalize_desired(Some(current), desired)?,
+            None => desired.normalized(),
+        };
+        let cur_model = normalized_non_default_model(current.model.as_deref());
+        let cur_effort = normalized_effort(current.effort.as_deref());
+        let model_changed = cur_model != effective.model.as_deref();
+        let effort_changed = cur_effort != effective.effort.as_deref();
+        if model_changed {
+            self.set_model(effective.model.as_deref()).await?;
+        }
+        if effort_changed && let Err(err) = self.set_effort(effective.effort.as_deref()).await {
+            if model_changed && let Err(rollback_err) = self.set_model(cur_model).await {
+                tracing::warn!(
+                    "conversation: set_effort 失敗後の set_model 巻き戻しにも失敗: {rollback_err}"
+                );
+            }
+            return Err(err);
+        }
+        Ok(effective)
+    }
 }
 
 // --help / --version は未知 option を黙殺するため probe に使わない。
@@ -177,6 +344,14 @@ fn get_claude_cli_path(config_path: Option<&str>) -> String {
 
 impl ClaudeHost {
     pub fn spawn(config: ClaudeHostConfig) -> anyhow::Result<Self> {
+        Self::spawn_with_catalog_observer(config, None, None)
+    }
+
+    pub fn spawn_with_catalog_observer(
+        config: ClaudeHostConfig,
+        catalog_sink: Option<Arc<Mutex<Option<ClaudeCatalog>>>>,
+        on_catalog: Option<CatalogObserver>,
+    ) -> anyhow::Result<Self> {
         let claude_path = get_claude_cli_path(config.claude_cli_path.as_deref());
         let mut cmd = Command::new(&claude_path);
         cmd.envs(std::env::vars());
@@ -252,6 +427,11 @@ impl ClaudeHost {
         let session_init: Arc<Mutex<Option<ConversationEvent>>> = Arc::new(Mutex::new(None));
         let pending_permissions: Arc<Mutex<HashMap<String, serde_json::Value>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let pending_controls: Arc<Mutex<PendingControlMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let apply_gate = Arc::new(tokio::sync::Mutex::new(()));
+        let catalog: Arc<Mutex<Option<ClaudeCatalog>>> = Arc::new(Mutex::new(None));
+        let (init_ready_tx, init_ready) = watch::channel(false);
+        let exited = Arc::new(AtomicBool::new(false));
 
         let handshake_stdin = stdin.clone();
         tokio::spawn(async move {
@@ -284,6 +464,9 @@ impl ClaudeHost {
         let lane = config.lane.clone();
         let pump_in_flight = in_flight.clone();
         let pump_pending = pending_permissions.clone();
+        let pump_controls = pending_controls.clone();
+        let pump_catalog = catalog.clone();
+        let pump_exited = exited.clone();
         let pump_session_init = session_init.clone();
         tokio::spawn(async move {
             let mut translator = ClaudeTranslator::new();
@@ -292,7 +475,16 @@ impl ClaudeHost {
             let mut lines = reader.lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if let Some(frame) = classify_control_frame(&line) {
-                    handle_control_frame(frame, &tx, &pump_pending);
+                    handle_control_frame(
+                        frame,
+                        &tx,
+                        &pump_pending,
+                        &pump_controls,
+                        &pump_catalog,
+                        catalog_sink.as_ref(),
+                        on_catalog.as_ref(),
+                        &init_ready_tx,
+                    );
                     continue;
                 }
                 crate::usage::passive::observe_claude_line(&line);
@@ -329,6 +521,11 @@ impl ClaudeHost {
                 }
             }
             tracing::debug!("ClaudeHost stdout ポンプ終了（repo={repo}, lane={lane}）");
+            pump_exited.store(true, Ordering::Release);
+            let _ = init_ready_tx.send(true);
+            for (_, responder) in pump_controls.lock().expect("pending_controls lock").drain() {
+                let _ = responder.send(Err("Claude engine が終了しました".to_string()));
+            }
             pump_in_flight.lock().expect("in_flight lock").reset();
             pump_pending.lock().expect("pending lock").clear();
             // stdout EOF と stderr の最終行の race を避ける。stderr が開いたままでも
@@ -358,8 +555,33 @@ impl ClaudeHost {
             pid,
             in_flight,
             pending_permissions,
+            pending_controls,
+            apply_gate,
+            catalog,
+            init_ready,
+            exited,
             session_init,
         })
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.exited.load(Ordering::Acquire)
+    }
+
+    pub fn catalog(&self) -> Option<ClaudeCatalog> {
+        self.catalog.lock().expect("catalog lock").clone()
+    }
+
+    pub fn config_handle(&self) -> ClaudeConfigHandle {
+        ClaudeConfigHandle {
+            stdin: self.stdin.clone(),
+            pending_controls: self.pending_controls.clone(),
+            apply_gate: self.apply_gate.clone(),
+            catalog: self.catalog.clone(),
+            session_init: self.session_init.clone(),
+            init_ready: self.init_ready.clone(),
+            exited: self.exited.clone(),
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<ConversationEvent> {
@@ -513,6 +735,7 @@ enum ControlFrame {
     },
     ControlResponse {
         request_id: Option<String>,
+        result: Result<serde_json::Value, String>,
     },
 }
 
@@ -536,13 +759,34 @@ fn classify_control_frame(line: &str) -> Option<ControlFrame> {
                 input,
             })
         }
-        "control_response" => Some(ControlFrame::ControlResponse {
-            request_id: v
+        "control_response" => {
+            let resp = v.get("response");
+            let request_id = v
                 .get("request_id")
-                .or_else(|| v.get("response").and_then(|r| r.get("request_id")))
+                .or_else(|| resp.and_then(|r| r.get("request_id")))
                 .and_then(|r| r.as_str())
-                .map(str::to_string),
-        }),
+                .map(str::to_string);
+            let subtype = resp
+                .and_then(|r| r.get("subtype"))
+                .or_else(|| v.get("subtype"))
+                .and_then(|s| s.as_str());
+            let result = match subtype {
+                Some("success") => Ok(resp
+                    .and_then(|r| r.get("response"))
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null)),
+                _ => {
+                    let msg = resp
+                        .and_then(|r| r.get("error"))
+                        .or_else(|| v.get("error"))
+                        .and_then(|e| e.as_str())
+                        .unwrap_or("Claude control request が失敗しました")
+                        .to_string();
+                    Err(msg)
+                }
+            };
+            Some(ControlFrame::ControlResponse { request_id, result })
+        }
         _ => None,
     }
 }
@@ -614,10 +858,16 @@ fn build_permission_response(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_control_frame(
     frame: ControlFrame,
     tx: &broadcast::Sender<ConversationEvent>,
     pending: &Arc<Mutex<HashMap<String, serde_json::Value>>>,
+    pending_controls: &Arc<Mutex<PendingControlMap>>,
+    catalog: &Arc<Mutex<Option<ClaudeCatalog>>>,
+    catalog_sink: Option<&Arc<Mutex<Option<ClaudeCatalog>>>>,
+    on_catalog: Option<&CatalogObserver>,
+    init_ready_tx: &watch::Sender<bool>,
 ) {
     match frame {
         ControlFrame::CanUseTool {
@@ -651,11 +901,31 @@ fn handle_control_frame(
                 });
             }
         }
-        ControlFrame::ControlResponse { request_id } => {
+        ControlFrame::ControlResponse { request_id, result } => {
             if request_id.as_deref() == Some(INIT_REQUEST_ID) {
                 tracing::debug!(
                     "conversation: initialize handshake 確認（request_id={INIT_REQUEST_ID}）"
                 );
+                if let Ok(ref payload) = result
+                    && let Some(parsed) = ClaudeCatalog::from_initialize_response(payload)
+                {
+                    *catalog.lock().expect("catalog lock") = Some(parsed.clone());
+                    if let Some(sink) = catalog_sink {
+                        *sink.lock().expect("catalog_sink lock") = Some(parsed);
+                    }
+                    if let Some(notify) = on_catalog {
+                        notify();
+                    }
+                }
+                let _ = init_ready_tx.send(true);
+            }
+            if let Some(rid) = request_id
+                && let Some(responder) = pending_controls
+                    .lock()
+                    .expect("pending_controls lock")
+                    .remove(&rid)
+            {
+                let _ = responder.send(result);
             }
         }
     }
@@ -818,12 +1088,24 @@ mod tests {
         let (tx, mut rx) = broadcast::channel::<ConversationEvent>(4);
         let pending: Arc<Mutex<HashMap<String, serde_json::Value>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let pending_controls: Arc<Mutex<PendingControlMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let catalog: Arc<Mutex<Option<ClaudeCatalog>>> = Arc::new(Mutex::new(None));
+        let (init_tx, _init_rx) = watch::channel(false);
         let frame = ControlFrame::CanUseTool {
             request_id: "r-perm".to_string(),
             tool_name: "Bash".to_string(),
             input: serde_json::json!({ "command": "ls" }),
         };
-        handle_control_frame(frame, &tx, &pending);
+        handle_control_frame(
+            frame,
+            &tx,
+            &pending,
+            &pending_controls,
+            &catalog,
+            None,
+            None,
+            &init_tx,
+        );
         assert!(
             pending.lock().unwrap().contains_key("r-perm"),
             "原 input が pending に退避される"
@@ -865,7 +1147,24 @@ mod tests {
         assert_eq!(
             classify_control_frame(line),
             Some(ControlFrame::ControlResponse {
-                request_id: Some("vp-init-1".to_string())
+                request_id: Some("vp-init-1".to_string()),
+                result: Ok(serde_json::json!({"commands": []})),
+            })
+        );
+        let err_line = r#"{"type":"control_response","response":{"subtype":"error","request_id":"r-5","error":"Model not found"}}"#;
+        assert_eq!(
+            classify_control_frame(err_line),
+            Some(ControlFrame::ControlResponse {
+                request_id: Some("r-5".to_string()),
+                result: Err("Model not found".to_string()),
+            })
+        );
+        let missing_subtype = r#"{"type":"control_response","response":{"request_id":"r-6","error":"Malformed failure"}}"#;
+        assert_eq!(
+            classify_control_frame(missing_subtype),
+            Some(ControlFrame::ControlResponse {
+                request_id: Some("r-6".to_string()),
+                result: Err("Malformed failure".to_string()),
             })
         );
     }
@@ -1231,5 +1530,123 @@ mod tests {
 
         assert!(got_question, "Question event を受信");
         assert!(got_done, "回答後 turn が継続して TurnCompleted に到達");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn control_requests_correlate_out_of_order_rollback_on_effort_error_and_wake_on_eof() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let log_path = tmp.path().join("ctrl.jsonl");
+        let script = tmp.path().join("fake-claude-ctrl");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+  *--input-format*) ;;
+  *) exit 1 ;;
+esac
+hold_rid=""
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{log}'
+  rid=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"models":[{{"value":"default","displayName":"Default","supportsEffort":true,"supportedEffortLevels":["low","high"]}},{{"value":"opus","displayName":"Opus","supportsEffort":true,"supportedEffortLevels":["low","high"]}},{{"value":"sonnet","displayName":"Sonnet","supportsEffort":true,"supportedEffortLevels":["low","high"]}}]}}}}}}\n' "$rid"
+      ;;
+    *'"model":"hold-first"'*)
+      hold_rid="$rid"
+      ;;
+    *'"model":"fast-second"'*)
+      printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"model":"fast-second"}}}}}}\n' "$rid"
+      if [ -n "$hold_rid" ]; then
+        printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"model":"hold-first"}}}}}}\n' "$hold_rid"
+        hold_rid=""
+      fi
+      ;;
+    *'"model":"drop-eof"'*)
+      exit 0
+      ;;
+    *'"subtype":"set_model"'*)
+      printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"model":"ok"}}}}}}\n' "$rid"
+      ;;
+    *'"effortLevel":"high"'*)
+      printf '{{"type":"control_response","response":{{"subtype":"error","request_id":"%s","error":"effort rejected by engine"}}}}\n' "$rid"
+      ;;
+    *'"subtype":"apply_flag_settings"'*)
+      printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s"}}}}\n' "$rid"
+      ;;
+  esac
+done
+"#,
+                log = log_path.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let host = ClaudeHost::spawn(ClaudeHostConfig {
+            cwd: tmp.path().to_string_lossy().to_string(),
+            repo: "vp-test".to_string(),
+            lane: "ctrl".to_string(),
+            lane_label: "ctrl".to_string(),
+            session_key: 1,
+            resume_session_id: None,
+            settings: Default::default(),
+            claude_cli_path: Some(script.to_string_lossy().to_string()),
+        })
+        .expect("spawn");
+        let handle = host.config_handle();
+
+        // 1. out-of-order response でも request_id ごとに対応する応答が返ること
+        let h1 = handle.clone();
+        let h2 = handle.clone();
+        let (r1, r2) = tokio::join!(h1.set_model(Some("hold-first")), async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            h2.set_model(Some("fast-second")).await
+        });
+        assert_eq!(r1.expect("first")["model"], "hold-first");
+        assert_eq!(r2.expect("second")["model"], "fast-second");
+
+        // 2. apply_flag_settings が失敗した場合、直前に変えた set_model を元の model へ巻き戻すこと
+        let current = ClaudeSettings {
+            model: Some("opus".into()),
+            effort: Some("low".into()),
+        };
+        let desired = ClaudeSettings {
+            model: Some("sonnet".into()),
+            effort: Some("high".into()),
+        };
+        let err = handle
+            .apply_settings(&current, &desired)
+            .await
+            .expect_err("effort rejection fails apply_settings");
+        assert!(err.contains("effort rejected by engine"), "{err}");
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        let set_models: Vec<&str> = logged
+            .lines()
+            .filter(|l| l.contains(r#""subtype":"set_model""#))
+            .collect();
+        assert!(
+            set_models
+                .last()
+                .is_some_and(|l| l.contains(r#""model":"opus""#)),
+            "set_effort 失敗後に元の opus へ set_model で巻き戻されている: {set_models:?}"
+        );
+
+        // 3. 待機中に stdout EOF になった場合、10 秒タイムアウトを待たず即座にエラー解放されること
+        let start = tokio::time::Instant::now();
+        let eof_err = handle
+            .set_model(Some("drop-eof"))
+            .await
+            .expect_err("EOF wakes pending request");
+        assert!(eof_err.contains("終了"), "{eof_err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "タイムアウトまで待たず EOF で即座に返る"
+        );
     }
 }

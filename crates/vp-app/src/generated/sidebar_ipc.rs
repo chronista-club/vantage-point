@@ -40,6 +40,13 @@ pub struct RepoDelete {
 pub struct RepoAdd;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoSetAtlas {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub atlas: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LaneSelect {
     pub path: String,
     pub address: String,
@@ -291,6 +298,8 @@ pub enum IpcEnvelope {
     RepoDelete(RepoDelete),
     #[serde(rename = "repo:add")]
     RepoAdd,
+    #[serde(rename = "repo:set_atlas")]
+    RepoSetAtlas(RepoSetAtlas),
     #[serde(rename = "lane:select")]
     LaneSelect(LaneSelect),
     #[serde(rename = "lane:delete")]

@@ -5,9 +5,10 @@
 //! pane id は `s<session key>`。数字だけでも `PaneStructure` の id としては通るが、保存値を読んだとき
 //! session 由来の id かどうかを見分けられるよう接頭辞を付ける（`s` で始まらない id は捨てる）。
 
-use creo_ui_gpui::{PaneLayout, PaneSplitter, PresenceState};
+use creo_ui_gpui::{CreoIconName, PaneLayout, PaneSplitter, PresenceState};
 
-use crate::chat::model::ChatState;
+use crate::chat::model::{ChatState, ConversationStatusKind, SubmissionStatus, format_one_liner};
+use crate::chat::view::PillTone;
 use crate::daemon_wire::LaneSessionEntryWire;
 
 /// session key → pane id。
@@ -283,7 +284,36 @@ pub(crate) fn session_mode_icons(entry: &LaneSessionEntryWire) -> &'static [(&'s
     }
 }
 
-/// タブの読み上げと分割ペインの見出しに使うテキスト。
+/// タブ本体に出す識別ラベル（Lane 番号と agent 名のみ。状態語や `@` 以降の ID は載せない）。
+#[must_use]
+pub(crate) fn session_tab_identity_text(entry: &LaneSessionEntryWire) -> String {
+    format!("#{} {}", entry.key, entry.agent)
+}
+
+/// 一段下の Status 行右端に出す個体アドレス（`<agent>@<3文字>`）。
+/// `entry.id` が有効な `ses_...` かつ `entry.agent` が空でないときのみ返す。
+#[must_use]
+pub(crate) fn session_short_address(entry: &LaneSessionEntryWire) -> Option<String> {
+    let agent = entry.agent.trim();
+    if agent.is_empty() {
+        return None;
+    }
+    let short3 = vp_paths::session_entid_short_code(entry.id.as_deref()?)?;
+    Some(format!("{agent}@{short3}"))
+}
+
+/// 分割ペインの見出しに出すラベル（状態語は直下の Status 行に出るため重複させない）。
+#[must_use]
+pub(crate) fn session_pane_header_text(entry: &LaneSessionEntryWire) -> String {
+    format!(
+        "#{} {} · {}",
+        entry.key,
+        entry.agent,
+        session_mode_label(&entry.mode)
+    )
+}
+
+/// タブのスクリーンリーダー読み上げ（`aria_label`）用テキスト。
 #[must_use]
 pub(crate) fn session_tab_text(
     entry: &LaneSessionEntryWire,
@@ -296,6 +326,179 @@ pub(crate) fn session_tab_text(
         session_mode_label(&entry.mode),
         attention.label()
     )
+}
+
+/// 一段下の Status 行（Chat / Console 共通）左端に出す英語共通活動語彙ピルの計算結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionStatusPillSpec {
+    pub(crate) word: &'static str,
+    pub(crate) detail: Option<String>,
+    pub(crate) icon: CreoIconName,
+    pub(crate) tone: PillTone,
+    pub(crate) active: bool,
+}
+
+impl SessionStatusPillSpec {
+    #[must_use]
+    pub(crate) fn format_text(&self, max_chars: usize) -> String {
+        match self.detail.as_deref() {
+            Some(detail) => {
+                let clamped = format_one_liner(detail, max_chars);
+                if clamped.is_empty() {
+                    self.word.to_string()
+                } else {
+                    format!("{} · {clamped}", self.word)
+                }
+            }
+            None => self.word.to_string(),
+        }
+    }
+}
+
+/// Chat / Console 共通で一段下の Status 行に出す英語共通活動語彙ピルを導出する（calculation）。
+///
+/// 優先順: `you` → 稼働中の活動語（`thinking` / `implementing` / … / `working`） → `error` → `idle`。
+#[must_use]
+pub(crate) fn resolve_session_status_pill(
+    entry: Option<&LaneSessionEntryWire>,
+    chat: Option<&ChatState>,
+    lane_awaiting: bool,
+    is_attached: bool,
+) -> SessionStatusPillSpec {
+    use super::activity::Activity;
+
+    let is_console = entry.is_some_and(|e| e.mode == "tui");
+    let gui_chat = (!is_console).then_some(chat).flatten();
+    let progress = entry.and_then(|e| e.progress.as_ref());
+    let phase = progress.map(|p| p.phase.as_str());
+    let derived = gui_chat.map(ChatState::derive_status);
+
+    if lane_awaiting
+        || phase == Some("requesting")
+        || gui_chat.is_some_and(ChatState::has_unanswered_prompt)
+        || derived
+            .as_ref()
+            .is_some_and(|s| s.kind == ConversationStatusKind::Awaiting)
+    {
+        let detail = derived
+            .filter(|s| s.kind == ConversationStatusKind::Awaiting)
+            .and_then(|s| s.detail);
+        return SessionStatusPillSpec {
+            word: "you",
+            detail,
+            icon: CreoIconName::Info,
+            tone: PillTone::Warning,
+            active: false,
+        };
+    }
+
+    let is_working = phase == Some("working")
+        || gui_chat.is_some_and(|c| {
+            c.is_streaming
+                || c.submission
+                    .as_ref()
+                    .is_some_and(|s| s.status != SubmissionStatus::Failed)
+        });
+    if is_working {
+        let reported = progress
+            .filter(|p| p.phase == "working")
+            .and_then(|p| p.now.as_deref())
+            .and_then(Activity::reported);
+        let (gui_activity, active_tool) = gui_chat
+            .map(super::activity::current_with_tool)
+            .unwrap_or((None, None));
+        let activity = gui_activity.or(reported);
+        let word = activity.map_or("working", Activity::label);
+        let detail = if matches!(activity, Some(Activity::Thinking)) {
+            None
+        } else {
+            active_tool.map(str::to_string)
+        };
+        let icon = match activity {
+            Some(
+                Activity::Exploring
+                | Activity::Implementing
+                | Activity::Testing
+                | Activity::Checking
+                | Activity::Reviewing,
+            ) => CreoIconName::Wrench,
+            Some(Activity::Thinking | Activity::Waiting) => CreoIconName::Sparkles,
+            None if detail.is_some() => CreoIconName::Wrench,
+            None => CreoIconName::Sparkles,
+        };
+        return SessionStatusPillSpec {
+            word,
+            detail,
+            icon,
+            tone: PillTone::Neutral,
+            active: true,
+        };
+    }
+
+    if progress.is_some_and(|p| p.error || p.phase == "error")
+        || derived
+            .as_ref()
+            .is_some_and(|s| s.kind == ConversationStatusKind::Error)
+    {
+        return SessionStatusPillSpec {
+            word: "error",
+            detail: None,
+            icon: CreoIconName::Warning,
+            tone: PillTone::Error,
+            active: false,
+        };
+    }
+
+    let icon = if is_console {
+        CreoIconName::Terminal
+    } else if is_attached {
+        CreoIconName::Chat
+    } else {
+        CreoIconName::Robot
+    };
+    SessionStatusPillSpec {
+        word: "idle",
+        detail: None,
+        icon,
+        tone: PillTone::Neutral,
+        active: false,
+    }
+}
+
+/// 一段下の Status 行に添える `now` テキストを導出する（calculation）。
+///
+/// - Chat: `ChatState::now_line` → `progress.now`（単なる活動語 1 語だけはピルと重複するため除外）
+/// - Console: `progress.now`（同上） → 端末タイトル（`console_title`）
+#[must_use]
+pub(crate) fn resolve_session_status_now(
+    entry: Option<&LaneSessionEntryWire>,
+    chat: Option<&ChatState>,
+    console_title: Option<&str>,
+) -> Option<String> {
+    let is_console = entry.is_some_and(|e| e.mode == "tui");
+    let chat_now = (!is_console)
+        .then_some(chat)
+        .flatten()
+        .and_then(|c| c.now_line.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && super::activity::Activity::reported(s).is_none());
+    if let Some(now) = chat_now {
+        return Some(now.to_string());
+    }
+
+    let progress_now = entry
+        .and_then(|e| e.progress.as_ref())
+        .and_then(|p| p.now.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && super::activity::Activity::reported(s).is_none());
+    if let Some(now) = progress_now {
+        return Some(now.to_string());
+    }
+
+    if is_console && let Some(title) = console_title.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(title.to_string());
+    }
+    None
 }
 
 /// スプリッタが動かす軸。
@@ -751,5 +954,218 @@ mod tests {
             reconcile_lane_pane_layout(Some(&layout), &[1, 2, 3], 2, &mut pending_new);
         assert_eq!(visible_session_keys(&later), vec![2]);
         assert_eq!(soloed, None);
+    }
+
+    #[test]
+    fn session_tab_identity_and_pane_header_omit_dynamic_status_word() {
+        let agy_chat = entry(102, "agy", "gui", Some("working"));
+        let claude_console = entry(2, "claude", "tui", Some("requesting"));
+
+        assert_eq!(session_tab_identity_text(&agy_chat), "#102 agy");
+        assert_eq!(session_tab_identity_text(&claude_console), "#2 claude");
+
+        assert_eq!(session_pane_header_text(&agy_chat), "#102 agy · Chat");
+        assert_eq!(
+            session_pane_header_text(&claude_console),
+            "#2 claude · Console"
+        );
+
+        // スクリーンリーダー用 aria_label は状態語を残す
+        assert_eq!(
+            session_tab_text(&agy_chat, SessionAttention::Working),
+            "#102 agy · Chat · working"
+        );
+    }
+
+    #[test]
+    fn resolve_session_status_pill_unifies_english_activity_vocabulary_across_chat_and_console() {
+        use crate::chat::view::PillTone;
+        use creo_ui_gpui::CreoIconName;
+
+        let chat_entry = entry(102, "agy", "gui", None);
+
+        // Idle: attached = Chat icon, detached = Robot icon
+        let idle_attached = resolve_session_status_pill(Some(&chat_entry), None, false, true);
+        assert_eq!(idle_attached.word, "idle");
+        assert_eq!(idle_attached.icon, CreoIconName::Chat);
+        assert_eq!(idle_attached.tone, PillTone::Neutral);
+        assert!(!idle_attached.active);
+        assert_eq!(idle_attached.format_text(40), "idle");
+
+        let idle_detached = resolve_session_status_pill(Some(&chat_entry), None, false, false);
+        assert_eq!(idle_detached.word, "idle");
+        assert_eq!(idle_detached.icon, CreoIconName::Robot);
+
+        // Streaming text without specific tool/thought -> working
+        let mut chat = ChatState::default();
+        chat.is_streaming = true;
+        chat.fold_event(&serde_json::json!({"kind": "message_chunk", "text": "hello"}));
+        let working = resolve_session_status_pill(Some(&chat_entry), Some(&chat), false, true);
+        assert_eq!(working.word, "working");
+        assert_eq!(working.icon, CreoIconName::Sparkles);
+        assert!(working.active);
+
+        // Thinking -> thinking
+        let mut thinking_chat = ChatState::default();
+        thinking_chat.is_streaming = true;
+        thinking_chat.fold_event(&serde_json::json!({"kind": "thought_chunk", "text": "hmm"}));
+        let thinking =
+            resolve_session_status_pill(Some(&chat_entry), Some(&thinking_chat), false, true);
+        assert_eq!(thinking.word, "thinking");
+        assert_eq!(thinking.icon, CreoIconName::Sparkles);
+        assert!(thinking.active);
+
+        // Tool (Edit) -> implementing · Edit
+        let mut edit_chat = ChatState::default();
+        edit_chat.is_streaming = true;
+        edit_chat.fold_event(&serde_json::json!({
+            "kind": "tool_call",
+            "id": "t1",
+            "name": "Edit",
+            "input": {}
+        }));
+        let implementing =
+            resolve_session_status_pill(Some(&chat_entry), Some(&edit_chat), false, true);
+        assert_eq!(implementing.word, "implementing");
+        assert_eq!(implementing.icon, CreoIconName::Wrench);
+        assert!(implementing.active);
+        assert_eq!(implementing.format_text(40), "implementing · Edit");
+
+        // 並列ツール + subagent (Agent) でも親の活動と detail が食い違わない
+        let mut parallel_chat = ChatState::default();
+        parallel_chat.fold_event(&serde_json::json!({
+            "kind": "tool_call",
+            "id": "p",
+            "name": "shell",
+            "input": {"command": "cargo test"}
+        }));
+        parallel_chat.fold_event(&serde_json::json!({
+            "kind": "tool_call",
+            "id": "c",
+            "name": "Agent"
+        }));
+        let parallel_pill =
+            resolve_session_status_pill(Some(&chat_entry), Some(&parallel_chat), false, true);
+        assert_eq!(parallel_pill.word, "testing");
+        assert_eq!(parallel_pill.format_text(40), "testing · shell");
+
+        // 前ターンで閉じなかったツールが次のターンの開始直後に漏れない
+        parallel_chat.fold_event(&serde_json::json!({"kind": "turn_completed"}));
+        parallel_chat.is_streaming = true;
+        let next_turn_pill =
+            resolve_session_status_pill(Some(&chat_entry), Some(&parallel_chat), false, true);
+        assert_eq!(next_turn_pill.word, "working");
+        assert_eq!(next_turn_pill.detail, None);
+        assert_eq!(next_turn_pill.icon, CreoIconName::Sparkles);
+
+        // Unanswered prompt / lane_awaiting -> you (takes priority over working)
+        let awaiting_lane =
+            resolve_session_status_pill(Some(&chat_entry), Some(&edit_chat), true, true);
+        assert_eq!(awaiting_lane.word, "you");
+        assert_eq!(awaiting_lane.icon, CreoIconName::Info);
+        assert_eq!(awaiting_lane.tone, PillTone::Warning);
+        assert!(!awaiting_lane.active);
+
+        // Error when not working -> error
+        let mut err_chat = ChatState::default();
+        err_chat.last_event = Some("error".to_string());
+        let err = resolve_session_status_pill(Some(&chat_entry), Some(&err_chat), false, true);
+        assert_eq!(err.word, "error");
+        assert_eq!(err.icon, CreoIconName::Warning);
+        assert_eq!(err.tone, PillTone::Error);
+        assert!(!err.active);
+
+        // Console (tui) ignores stale GUI ChatState and uses progress + Terminal idle icon
+        let mut console_entry = entry(2, "claude", "tui", None);
+        let console_idle =
+            resolve_session_status_pill(Some(&console_entry), Some(&edit_chat), false, true);
+        assert_eq!(console_idle.word, "idle");
+        assert_eq!(console_idle.icon, CreoIconName::Terminal);
+        assert!(!console_idle.active);
+
+        console_entry.progress = Some(crate::daemon_wire::LaneProgressWire {
+            phase: "working".into(),
+            now: Some("reviewing".into()),
+            error: false,
+        });
+        let console_reviewing =
+            resolve_session_status_pill(Some(&console_entry), None, false, true);
+        assert_eq!(console_reviewing.word, "reviewing");
+        assert_eq!(console_reviewing.icon, CreoIconName::Wrench);
+        assert!(console_reviewing.active);
+    }
+
+    #[test]
+    fn resolve_session_status_now_prefers_live_now_and_deduplicates_bare_activity_word() {
+        let mut chat_entry = entry(102, "agy", "gui", Some("working"));
+        chat_entry.progress = Some(crate::daemon_wire::LaneProgressWire {
+            phase: "working".into(),
+            now: Some("progress 側の now".into()),
+            error: false,
+        });
+        let mut chat = ChatState::default();
+        chat.now_line = Some("  chat 側の now  ".into());
+
+        // ChatState.now_line が優先、空なら progress.now にフォールバック
+        assert_eq!(
+            resolve_session_status_now(Some(&chat_entry), Some(&chat), Some("ignored")).as_deref(),
+            Some("chat 側の now")
+        );
+        chat.now_line = None;
+        assert_eq!(
+            resolve_session_status_now(Some(&chat_entry), Some(&chat), Some("ignored")).as_deref(),
+            Some("progress 側の now")
+        );
+
+        // progress.now が単なる活動語（"reviewing" 等）だけならピルと重複するので出さない
+        chat_entry.progress.as_mut().unwrap().now = Some("reviewing".into());
+        chat.now_line = Some("reviewing".into());
+        assert_eq!(
+            resolve_session_status_now(Some(&chat_entry), Some(&chat), None),
+            None
+        );
+
+        // Console は ChatState.now_line を見ず、progress.now → terminal title の順
+        let mut console_entry = entry(2, "claude", "tui", None);
+        chat.now_line = Some("古い chat now".into());
+        assert_eq!(
+            resolve_session_status_now(Some(&console_entry), Some(&chat), Some("  zsh  "))
+                .as_deref(),
+            Some("zsh")
+        );
+        console_entry.progress = Some(crate::daemon_wire::LaneProgressWire {
+            phase: "working".into(),
+            now: Some("テストを実行中".into()),
+            error: false,
+        });
+        assert_eq!(
+            resolve_session_status_now(Some(&console_entry), Some(&chat), Some("zsh")).as_deref(),
+            Some("テストを実行中")
+        );
+    }
+
+    #[test]
+    fn session_short_address_formats_agent_and_three_char_entid_suffix_while_tab_stays_clean() {
+        let mut e = entry(2, "agy", "gui", None);
+        assert_eq!(session_short_address(&e), None);
+        assert_eq!(session_tab_identity_text(&e), "#2 agy");
+
+        e.id = Some("ses_1CXK2Q8WPAUUueD7jdRJCt".into());
+        assert_eq!(session_short_address(&e).as_deref(), Some("agy@JCt"));
+        // セッションタブ上は `#<key> <agent>` のまま維持（`@` 以降は載せない）
+        assert_eq!(session_tab_identity_text(&e), "#2 agy");
+
+        for invalid in ["", "nd_1CXK2Q8WPAUUueD7jdRJCt", "ses_0OIl12", "ses_short"] {
+            e.id = Some(invalid.into());
+            assert_eq!(
+                session_short_address(&e),
+                None,
+                "invalid id must return None: {invalid}"
+            );
+        }
+
+        e.id = Some("ses_1CXK2Q8WPAUUueD7jdRJCt".into());
+        e.agent = "   ".into();
+        assert_eq!(session_short_address(&e), None);
     }
 }

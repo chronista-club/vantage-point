@@ -9,7 +9,10 @@
 pub mod config;
 pub mod error;
 pub mod hf;
+pub mod overview;
 pub mod repo_id;
+pub mod resident;
+pub mod roles;
 pub mod store;
 
 use std::collections::BTreeSet;
@@ -26,6 +29,7 @@ pub use config::{
 pub use error::{BokkaError, Result};
 pub use hf::{DownloadedFile, HfClient, RemoteFileSpec, RemoteModelMeta};
 pub use repo_id::{DEFAULT_REVISION, RepoId, format_bytes, validate_revision};
+pub use roles::{BokkaRole, RoleEntry, RoleStates, load_role_states, set_role_enabled};
 pub use store::{
     LEDGER_FILE_NAME, LEDGER_SCHEMA_VERSION, LedgerFile, LocalModelEntry, ModelLedger, RmResult,
 };

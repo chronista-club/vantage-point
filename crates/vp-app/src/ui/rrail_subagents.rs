@@ -6,10 +6,10 @@
 //! - 開閉はユーザー操作のみ。Subagent の起動・終了で drawer を自動で開閉しない
 
 use creo_ui_gpui::{
-    CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
-    CreoIconSize, CreoListGap, CreoPill, CreoPillSize, CreoPillVariant, CreoScrollList,
-    CreoSegmentOption, CreoSegmented, CreoSegmentedSize, CreoSurface, SurfaceElevation,
-    SurfacePadding, logical_px, to_hsla, to_rgba, tokens,
+    CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName, CreoIconSize,
+    CreoListGap, CreoPill, CreoPillSize, CreoPillVariant, CreoScrollList, CreoSegmentOption,
+    CreoSegmented, CreoSegmentedSize, CreoSurface, SurfaceElevation, SurfacePadding, logical_px,
+    to_hsla, to_rgba, tokens,
 };
 use gpui::{
     AnyElement, ClipboardItem, Context, InteractiveElement, IntoElement, ParentElement,
@@ -120,7 +120,7 @@ const fn status_pill_variant(status: SubagentRunStatus) -> CreoPillVariant {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn render_subagents_tab(shell: &mut VpShell, cx: &mut Context<VpShell>) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let filter = shell.rrail_ui.subagents_filter;
     let overviews: Vec<SubagentOverview> =
         active_focused_chat(shell).map_or_else(Vec::new, |c| c.subagent_overviews(filter));
@@ -201,7 +201,7 @@ fn render_subagent_card(
     expanded: bool,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let theme = cx.creo_theme();
+    let theme = shell.creo_theme(cx);
     let call_id = o.call_id.clone();
 
     let mut meta = div()
@@ -369,10 +369,7 @@ impl VpShell {
 
     /// Composer 直上チップから: Rsidebar の Subagents タブを開く（既に開いていても閉じない）。
     pub(crate) fn open_rrail_subagents(&mut self, cx: &mut Context<Self>) {
-        if self.rrail_ui.open && self.rrail_ui.active_tab == super::rrail::RrailTab::Subagents {
-            return;
-        }
-        self.select_rrail_tab(super::rrail::RrailTab::Subagents, cx);
+        self.reveal_tool(super::rrail::RrailTab::Subagents, cx);
     }
 }
 

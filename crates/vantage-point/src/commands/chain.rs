@@ -13,6 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::Subcommand;
 use serde_json::{Value, json};
 use vp_chains::driver::{self, BeginRequest};
+use vp_chains::init::{self, InitOptions, Preset};
 use vp_chains::liveness::SystemLiveness;
 use vp_chains::run::{format_elapsed, now_ms};
 use vp_chains::{ChainLoadEntry, ChainRun, ChainStore};
@@ -22,6 +23,23 @@ pub enum ChainCommands {
     /// repo の chain 定義を一覧（壊れた定義もエラー付きで出す）
     #[command(alias = "ls")]
     List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 定番 Chains（check / test / ship:gate / sync / tidy）の雛形を repo に書き出し、`.vp.kdl` に登録する
+    Init {
+        /// 何も書かず、作る・更新するファイルと Chain ID だけを表示する
+        #[arg(long)]
+        dry_run: bool,
+        /// 既存の `.luau` と補助 `.rb` も上書きする（無ければ既存は触らずスキップ）
+        #[arg(long)]
+        force: bool,
+        /// 構成（auto は Cargo.toml → package.json の順に検出）
+        #[arg(long, default_value = "auto", value_parser = ["auto", "rust", "node", "minimal"])]
+        preset: String,
+        /// 出力先（repo 相対）。`.vp/chains` または `.vp/tasks` を選ぶと `.vp.kdl` は変えない
+        #[arg(long, default_value = init::DEFAULT_DIR)]
+        dir: String,
         #[arg(long)]
         json: bool,
     },
@@ -162,6 +180,7 @@ pub enum ChainCommands {
 #[derive(Debug, Clone)]
 pub enum ChainOp {
     List,
+    Init(InitOptions),
     Check {
         target: Option<String>,
     },
@@ -332,6 +351,10 @@ pub fn perform(store: &ChainStore, root: &Path, op: ChainOp) -> Result<ChainOutc
                 "repo_root": root,
                 "chains": entries.iter().map(entry_json).collect::<Vec<_>>(),
             }))
+        }
+        ChainOp::Init(opts) => {
+            let report = init::init_repo(root, &opts).map_err(|e| anyhow!("{e}"))?;
+            done(serde_json::to_value(report)?)
         }
         ChainOp::Check { target } => {
             let entries = check_entries(root, target.as_deref())?;
@@ -508,6 +531,37 @@ fn print_human(op_kind: &str, value: &Value) {
             Some(runs) => runs.iter().for_each(|r| println!("{}", run_line(r))),
             None => println!("{}", run_line(value)),
         },
+        "init" => {
+            let s = |v: &Value| v.as_str().unwrap_or("").to_string();
+            println!(
+                "vp chain init{} — preset={} dir={}",
+                if value["dry_run"] == true {
+                    " (dry-run: 何も書いていない)"
+                } else {
+                    ""
+                },
+                s(&value["preset"]),
+                s(&value["dir"]),
+            );
+            for f in value["files"].as_array().into_iter().flatten() {
+                println!("  {:<14} {}", s(&f["action"]), s(&f["path"]));
+            }
+            if let Some(m) = value.get("manifest").filter(|m| !m.is_null()) {
+                let added = m["added"].as_array().map_or(0, Vec::len);
+                println!(
+                    "  {:<14} {} (+{added} chain)",
+                    s(&m["action"]),
+                    s(&m["path"])
+                );
+            }
+            let ids: Vec<String> = value["chains"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(s)
+                .collect();
+            println!("chains: {}", ids.join(", "));
+        }
         "logs" => println!("{}", value["log"].as_str().unwrap_or("")),
         "clear" => {
             let n = value["cleared"].as_array().map_or(0, Vec::len);
@@ -547,6 +601,22 @@ pub fn execute(cmd: ChainCommands) -> Result<()> {
         }
         ChainCommands::Notify { run_id } => return send_notify(&store, &run_id),
         ChainCommands::List { json } => ("list", ChainOp::List, json),
+        ChainCommands::Init {
+            dry_run,
+            force,
+            preset,
+            dir,
+            json,
+        } => (
+            "init",
+            ChainOp::Init(InitOptions {
+                preset: preset.parse::<Preset>().map_err(|e| anyhow!("{e}"))?,
+                dir,
+                dry_run,
+                force,
+            }),
+            json,
+        ),
         ChainCommands::Check { target, json } => ("check", ChainOp::Check { target }, json),
         ChainCommands::Run { id, notify, json } => (
             "run",
@@ -680,6 +750,69 @@ mod tests {
             Some("agent@vp/x")
         );
         assert!(resolve_notify(Some("bad addr".into()), || None).is_err());
+    }
+
+    #[test]
+    fn init_parses_flags_and_rejects_unknown_preset() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: ChainCommands,
+        }
+        let ok = Cli::try_parse_from([
+            "vp",
+            "init",
+            "--dry-run",
+            "--force",
+            "--preset",
+            "node",
+            "--dir",
+            ".vp/chains",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            ok.cmd,
+            ChainCommands::Init { dry_run: true, force: true, json: true, ref preset, ref dir }
+                if preset == "node" && dir == ".vp/chains"
+        ));
+        assert!(Cli::try_parse_from(["vp", "init", "--preset", "python"]).is_err());
+        assert!(matches!(
+            Cli::try_parse_from(["vp", "init"]).unwrap().cmd,
+            ChainCommands::Init {
+                dry_run: false,
+                force: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn init_op_writes_into_a_temp_repo_and_reports_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let store = ChainStore::at(root.join("state"));
+        let op = |dry_run| {
+            ChainOp::Init(InitOptions {
+                preset: Preset::Auto,
+                dir: init::DEFAULT_DIR.into(),
+                dry_run,
+                force: false,
+            })
+        };
+        let dry = perform(&store, root, op(true)).unwrap();
+        assert_eq!(dry.value["dry_run"], true);
+        assert!(!root.join("scripts").exists());
+        let done = perform(&store, root, op(false)).unwrap();
+        assert!(done.ok);
+        assert_eq!(done.value["chains"][2], "ship:gate");
+        // 書いた定義は list で全部 ready
+        let list = perform(&store, root, ChainOp::List).unwrap();
+        let chains = list.value["chains"].as_array().unwrap();
+        assert_eq!(chains.len(), 5);
+        assert!(chains.iter().all(|c| c["status"] == "ready"));
     }
 
     #[test]

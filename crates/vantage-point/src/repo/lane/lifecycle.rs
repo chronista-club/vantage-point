@@ -31,48 +31,51 @@ pub async fn build_lanes_snapshot(state: &RepoState) -> Vec<LaneInfo> {
         lanes.iter().map(|l| l.address.to_string()).collect();
     let default_agent = crate::settings_file::default_lane_agent();
     // ⚠️ placeholder の field は呼ぶたびに変えない。`publish_lanes` は指紋が変わった時だけ push する。
-    for entry in crate::lane::commands::list_subs_for_repo(std::path::Path::new(&state.repo_dir)) {
-        let address = crate::repo::lane::LaneAddress::sub(repo.clone(), entry.name.clone());
-        if present.contains(&address.to_string()) {
-            continue;
+    if !state.repo_dir.is_empty() {
+        for entry in
+            crate::lane::commands::list_subs_for_repo(std::path::Path::new(&state.repo_dir))
+        {
+            let address = crate::repo::lane::LaneAddress::sub(repo.clone(), entry.name.clone());
+            if present.contains(&address.to_string()) {
+                continue;
+            }
+            let agent = crate::lane::agent_store::last(&repo, &entry.name)
+                .unwrap_or_else(|| default_agent.clone());
+            lanes.push(LaneInfo {
+                id: crate::lane::lane_id::load_or_create(&repo, &entry.name),
+                address,
+                state: crate::repo::lane::LaneState::Spawning,
+                agent,
+                created_at: ground_created_at(&entry.path),
+                pid: None,
+                cwd: entry.path,
+                sub_status: None,
+                branch: None,
+                cc_session_id: None,
+                sessions: None,
+                engine_session_id: None,
+                agent_name: None,
+                flow_state: None,
+            });
         }
-        lanes.push(LaneInfo {
-            id: crate::lane::lane_id::load_or_create(&repo, &entry.name),
-            address,
-            state: crate::repo::lane::LaneState::Spawning,
-            agent: default_agent.clone(),
-            created_at: ground_created_at(&entry.path),
-            pid: None,
-            cwd: entry.path,
-            sub_status: None,
-            branch: None,
-            cc_session_id: None,
-            sessions: None,
-            engine_session_id: None,
-            agent_name: None,
-            flow_state: None,
-        });
     }
 
     // 下の loop は git subprocess を含み長いので、lock 内で先に集めて保持と適用を分離する。
-    type PerSession<T> = std::collections::HashMap<crate::lane::session_registry::SessionKey, T>;
-    let (activity, acp_configs): (
-        std::collections::HashMap<String, PerSession<u64>>,
-        std::collections::HashMap<
-            String,
-            PerSession<crate::conversation::acp_config::AcpConfigView>,
-        >,
-    ) = {
+    let (activity, acp_configs, claude_catalogs) = {
         let pool = state.lane_pool.read().await;
         (
             lanes
                 .iter()
                 .map(|l| (l.address.to_string(), pool.session_activity(&l.address)))
-                .collect(),
+                .collect::<std::collections::HashMap<_, _>>(),
             lanes
                 .iter()
                 .map(|l| (l.address.to_string(), pool.acp_configs(&l.address)))
-                .collect(),
+                .collect::<std::collections::HashMap<_, _>>(),
+            lanes
+                .iter()
+                .map(|l| (l.address.to_string(), pool.claude_catalog(&l.address)))
+                .collect::<std::collections::HashMap<_, _>>(),
         )
     };
 
@@ -93,6 +96,9 @@ pub async fn build_lanes_snapshot(state: &RepoState) -> Vec<LaneInfo> {
         }
         if let Some(configs) = acp_configs.get(&lane.address.to_string()) {
             super::enrich::apply_acp_configs(lane, configs);
+        }
+        if let Some(catalog) = claude_catalogs.get(&lane.address.to_string()) {
+            super::enrich::apply_claude_catalog(lane, catalog.as_ref());
         }
         apply_conversation_progress(state, lane);
     }
@@ -179,7 +185,7 @@ async fn persist_lane_intent(state: &Arc<RepoState>, key: &str, info: &LaneInfo)
 
 /// ⚠️ 永続 descriptor は `Spawning` / `pid=None` に正規化する。`Running` のまま焼くと
 /// repo 停止中も「稼働中」を主張し、`vp lane cleanup` の稼働 guard が見送りを止める。
-async fn persist_lane_ready(state: &Arc<RepoState>, key: &str, info: &LaneInfo) {
+async fn persist_lane_ready(state: &RepoState, key: &str, info: &LaneInfo) {
     let Some(db) = &state.vpdb else { return };
     let addr = info.address.to_string();
     let descriptor = LaneInfo {
@@ -196,6 +202,158 @@ async fn persist_lane_ready(state: &Arc<RepoState>, key: &str, info: &LaneInfo) 
     {
         tracing::warn!("lane_lifecycle=ready の db 永続に失敗: {}", e);
     }
+}
+
+fn is_valid_adopt_agent(agent: &str) -> bool {
+    crate::conversation::EngineKind::from_agent(agent).is_some() || agent == "shell"
+}
+
+/// `LanePool` の外で `.vp/lanes/<name>` に実在する sub worktree の path を返す。
+pub(crate) fn find_adoptable_lightweight_sub(
+    state: &RepoState,
+    addr: &LaneAddress,
+) -> Option<std::path::PathBuf> {
+    if addr.is_root() || state.repo_dir.is_empty() {
+        return None;
+    }
+    if !state.repo_name.is_empty() && addr.repo != state.repo_name {
+        return None;
+    }
+    crate::lane::commands::find_sub_for_repo(std::path::Path::new(&state.repo_dir), &addr.name)
+}
+
+/// `LanePool` に未登録だが `.vp/lanes/<name>` に実在する軽量 worktree を、明示的な操作の時点で昇格登録する。
+///
+/// 既に `LanePool` に居る、または対象 worktree が実在しない場合は `Ok(false)` を返す（後続の既存経路が
+/// `Lane not found: {addr}` を返す）。採用時は後続処理が途中でエラー終了しても未 reconcile / `Dead` 放置に
+/// ならないよう、この関数内で `reconcile_lane` と `emit_lane_update` まで完了させる。
+pub(crate) async fn ensure_lightweight_sub_adopted(
+    state: &RepoState,
+    addr: &LaneAddress,
+    preferred_agent: Option<&str>,
+    initial_root_mode: Option<crate::lane::session_registry::SessionMode>,
+) -> Result<bool, String> {
+    adopt_lightweight_sub_inner(state, addr, preferred_agent, initial_root_mode, true).await
+}
+
+async fn adopt_lightweight_sub_inner(
+    state: &RepoState,
+    addr: &LaneAddress,
+    preferred_agent: Option<&str>,
+    initial_root_mode: Option<crate::lane::session_registry::SessionMode>,
+    reconcile_now: bool,
+) -> Result<bool, String> {
+    if state.lane_pool.read().await.contains(addr) {
+        return Ok(false);
+    }
+    let Some(sub_path) = find_adoptable_lightweight_sub(state, addr) else {
+        return Ok(false);
+    };
+
+    let lane_label = crate::repo::agent_spawner::lane_label(addr);
+    let recorded_agent =
+        crate::lane::agent_store::last(&addr.repo, &addr.name).filter(|a| is_valid_adopt_agent(a));
+    let had_recorded_agent = recorded_agent.is_some();
+    let existing_root_agent = crate::lane::session_registry::exists(&addr.repo, lane_label)
+        .then(|| crate::lane::session_registry::root_snapshot(&addr.repo, lane_label))
+        .flatten()
+        .map(|root| root.agent)
+        .filter(|a| is_valid_adopt_agent(a));
+    let agent = recorded_agent
+        .or(existing_root_agent)
+        .or_else(|| {
+            preferred_agent
+                .map(str::trim)
+                .filter(|a| is_valid_adopt_agent(a))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(crate::settings_file::default_lane_agent);
+
+    let cwd = sub_path.to_string_lossy().into_owned();
+    let created_at = ground_created_at(&cwd);
+    let lane_id = crate::lane::lane_id::load_or_create(&addr.repo, &addr.name);
+
+    let info = {
+        let mut pool = state.lane_pool.write().await;
+        if pool.contains(addr) {
+            return Ok(false);
+        }
+        let mut root_is_gui = false;
+        if initial_root_mode == Some(crate::lane::session_registry::SessionMode::Gui) {
+            let should_init_root_gui =
+                if !crate::lane::session_registry::exists(&addr.repo, lane_label) {
+                    crate::conversation::EngineKind::from_agent(&agent)
+                        .is_some_and(crate::conversation::EngineKind::chat_capable)
+                } else if !had_recorded_agent {
+                    // `vp lane new --model` や採用前の `session_set_title` が書いた未起動の単一 root (#1, conversation=None) も
+                    // 無駄に TUI として残さず Gui に揃える（設定済みの model / title は set_root_mode が保持する）。
+                    let reg = crate::lane::session_registry::load(&addr.repo, lane_label, &agent);
+                    reg.sessions.len() == 1
+                        && reg.sessions[0].key == reg.root
+                        && reg.sessions[0].conversation.is_none()
+                        && crate::conversation::EngineKind::from_agent(&reg.sessions[0].agent)
+                            .is_some_and(crate::conversation::EngineKind::chat_capable)
+                } else {
+                    false
+                };
+            if should_init_root_gui {
+                crate::lane::session_registry::set_root_mode(
+                    &addr.repo,
+                    lane_label,
+                    &agent,
+                    crate::lane::session_registry::SessionMode::Gui,
+                )
+                .map_err(|e| format!("軽量 lane の root mode 初期化に失敗（addr={addr}）: {e}"))?;
+                root_is_gui = true;
+            }
+        }
+        if !root_is_gui {
+            root_is_gui = crate::lane::session_registry::root_mode(&addr.repo, lane_label)
+                == crate::lane::session_registry::SessionMode::Gui;
+        }
+        // TUI root の PTY が `reconcile_lane` で立ち上がるまでの窓で `Dead` と観測されないよう `Spawning` で登録する。
+        let initial_state = if root_is_gui {
+            LaneState::Running
+        } else {
+            LaneState::Spawning
+        };
+        let info = LaneInfo {
+            id: lane_id,
+            address: addr.clone(),
+            state: initial_state,
+            agent: agent.clone(),
+            created_at,
+            pid: None,
+            cwd,
+            sub_status: None,
+            branch: None,
+            cc_session_id: None,
+            sessions: None,
+            engine_session_id: None,
+            agent_name: None,
+            flow_state: None,
+        };
+        pool.insert(info.clone());
+        info
+    };
+
+    if let Err(e) = crate::lane::agent_store::record(&addr.repo, &addr.name, &agent) {
+        tracing::warn!(
+            "軽量 lane 採用時の agent 永続に失敗（次回起動時は自動 respawn されない）: addr={addr} agent={agent}: {e}"
+        );
+    }
+    persist_lane_ready(state, &lane_db_key(state), &info).await;
+    tracing::info!(
+        "Lightweight sub adopted on-demand: addr={} agent={} initial_root_mode={:?}",
+        addr,
+        agent,
+        initial_root_mode
+    );
+    if reconcile_now {
+        state.reconcile_lane(addr).await;
+        emit_lane_update(state, addr).await;
+    }
+    Ok(true)
 }
 
 async fn discard_lane_rows(state: &Arc<RepoState>, key: &str, addr: &LaneAddress) {
@@ -628,16 +786,22 @@ const RESTART_MAX_ATTEMPTS: u32 = 3;
 const RESTART_BACKOFF_MS: [u64; 2] = [200, 500];
 
 pub(crate) async fn emit_lane_update(state: &RepoState, addr: &LaneAddress) {
-    let (mut info, activity, acp_configs) = {
+    let (mut info, activity, acp_configs, claude_catalog) = {
         let pool = state.lane_pool.read().await;
         let Some(info) = pool.get(addr).cloned() else {
             return;
         };
-        (info, pool.session_activity(addr), pool.acp_configs(addr))
+        (
+            info,
+            pool.session_activity(addr),
+            pool.acp_configs(addr),
+            pool.claude_catalog(addr),
+        )
     };
     super::enrich::refresh_engine_session_id(&mut info);
     super::enrich::apply_session_activity(&mut info, &activity);
     super::enrich::apply_acp_configs(&mut info, &acp_configs);
+    super::enrich::apply_claude_catalog(&mut info, claude_catalog.as_ref());
     apply_conversation_progress(state, &mut info);
     if let Err(e) = state
         .system_event_tx
@@ -667,6 +831,7 @@ pub async fn restart_lane_orchestrated(
     state: &Arc<RepoState>,
     addr: LaneAddress,
 ) -> Result<serde_json::Value, String> {
+    adopt_lightweight_sub_inner(state, &addr, None, None, false).await?;
     // ⚠️ `drop_root_entities` も reconcile も不在で静かに返るので、実在確認はここでしかできない。
     {
         let mut pool = state.lane_pool.write().await;
@@ -682,6 +847,7 @@ pub async fn reset_lane_orchestrated(
     state: &Arc<RepoState>,
     addr: LaneAddress,
 ) -> Result<serde_json::Value, String> {
+    adopt_lightweight_sub_inner(state, &addr, None, None, false).await?;
     state
         .lane_pool
         .write()

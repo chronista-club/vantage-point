@@ -20,6 +20,11 @@ pub struct RepoInfo {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_lane: Option<String>,
+    /// Lanes `ATLASES` 昇格のローカル設定（`repos.kdl` の `atlas` 属性）。`None` = `.vp.kdl` に従う、
+    /// `Some("")` = 明示的に解除、それ以外 = その Atlas 指定（カンマ区切りで複数所属、先頭 = Primary）で昇格
+    /// （[`crate::repos_file::AtlasOverride`]）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atlas: Option<String>,
 }
 
 fn default_enabled() -> bool {
@@ -82,6 +87,7 @@ fn config_repos_to_entries(config: &Config) -> Vec<crate::repos_file::RepoEntry>
             name: p.name.clone(),
             path: p.path.clone(),
             enabled: if p.enabled { None } else { Some(false) },
+            atlas: p.atlas.clone(),
         })
         .collect()
 }
@@ -255,6 +261,7 @@ impl RepoManagerCapability {
                     port: None,
                     enabled: e.is_enabled(),
                     active_lane: None,
+                    atlas: e.atlas.clone(),
                 },
             );
         }
@@ -383,6 +390,7 @@ impl RepoManagerCapability {
                         name: p.name.clone(),
                         path: p.path.to_string_lossy().to_string(),
                         enabled: if p.enabled { None } else { Some(false) },
+                        atlas: p.atlas.clone(),
                     })
                 })
                 .collect()
@@ -477,6 +485,7 @@ impl RepoManagerCapability {
                     .and_modify(|p| {
                         p.name = repo.name.clone();
                         p.enabled = repo.enabled;
+                        p.atlas = repo.atlas.clone();
                     })
                     .or_insert_with(|| RepoInfo {
                         name: repo.name.clone(),
@@ -485,6 +494,7 @@ impl RepoManagerCapability {
                         port: None,
                         enabled: repo.enabled,
                         active_lane: None,
+                        atlas: repo.atlas.clone(),
                     });
                 if !order.contains(&key) {
                     order.push(key);
@@ -528,6 +538,7 @@ impl RepoManagerCapability {
             port: None,
             enabled: true,
             active_lane: None,
+            atlas: None,
         };
 
         {
@@ -706,6 +717,28 @@ impl RepoManagerCapability {
 
         self.persist_repos().await?;
         tracing::info!("Repo enabled={}: {}", enabled, path);
+
+        Ok(())
+    }
+
+    /// repo の Atlas 昇格のローカル設定を書き換えて永続化する（`repos.kdl` の `atlas` 属性）。
+    /// `atlas` は運び形のまま受ける（`None` = `.vp.kdl` に戻す、`Some("")` = 解除、それ以外 = 昇格）。
+    /// 保存前に正規化する（カンマ区切りの trim・空要素除去・大小文字を無視した重複除去）。
+    pub async fn set_repo_atlas(&self, path: &str, atlas: Option<&str>) -> CapabilityResult<()> {
+        let key = normalize_path_key(&PathBuf::from(path));
+        let next = crate::repos_file::AtlasOverride::from_raw(atlas).into_raw();
+
+        {
+            let mut repos = self.repos.write().await;
+            if let Some(p) = repos.get_mut(&key) {
+                p.atlas = next.clone();
+            } else {
+                return Err(CapabilityError::Other(format!("Repo not found: {}", path)));
+            }
+        }
+
+        self.persist_repos().await?;
+        tracing::info!("Repo atlas={:?}: {}", next, path);
 
         Ok(())
     }
@@ -1586,6 +1619,7 @@ mod tests {
             port: Some(33005),
             enabled: true,
             active_lane: None,
+            atlas: None,
         };
         let json = serde_json::to_string(&info).unwrap();
         assert!(json.contains("33005"));
@@ -1597,6 +1631,7 @@ mod tests {
             port: None,
             enabled: true,
             active_lane: None,
+            atlas: None,
         };
         let json_no_port = serde_json::to_string(&info_no_port).unwrap();
         assert!(!json_no_port.contains("port"));
@@ -1614,6 +1649,7 @@ mod tests {
             port,
             enabled: true,
             active_lane: None,
+            atlas: None,
         }
     }
 
@@ -2236,6 +2272,66 @@ mod tests {
                 Err(tokio::sync::broadcast::error::TryRecvError::Empty)
             ),
             "1 操作で 2 回流さない"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_repo_atlas_normalizes_three_states_and_emits_repos_changed() {
+        use crate::daemon::protocol::ProcessLifecycleEvent;
+
+        let mut cap = make_test_cap();
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        cap.set_process_lifecycle_tx(tx);
+        cap.repos_ref()
+            .write()
+            .await
+            .insert("/tmp/proj-a".to_string(), test_repo("proj-a", None));
+        *cap.repo_order.write().await = vec!["/tmp/proj-a".to_string()];
+
+        let atlas_of =
+            |cap: RepoManagerCapability| async move { cap.list_repos().await[0].atlas.clone() };
+
+        cap.set_repo_atlas("/tmp/proj-a", Some(" vantage-point "))
+            .await
+            .expect("promote");
+        assert_eq!(
+            atlas_of(cap.clone()).await.as_deref(),
+            Some("vantage-point")
+        );
+        assert_eq!(
+            rx.try_recv().expect("昇格で流れる"),
+            ProcessLifecycleEvent::ReposChanged
+        );
+
+        cap.set_repo_atlas(
+            "/tmp/proj-a",
+            Some(" creo-memories , plugins,CREO-MEMORIES "),
+        )
+        .await
+        .expect("multi");
+        assert_eq!(
+            atlas_of(cap.clone()).await.as_deref(),
+            Some("creo-memories,plugins"),
+            "複数所属は正規化したカンマ区切りで保存する（先頭 = Primary）"
+        );
+
+        cap.set_repo_atlas("/tmp/proj-a", Some("  "))
+            .await
+            .expect("opt out");
+        assert_eq!(
+            atlas_of(cap.clone()).await.as_deref(),
+            Some(""),
+            "空白だけは解除"
+        );
+
+        cap.set_repo_atlas("/tmp/proj-a", None)
+            .await
+            .expect("inherit");
+        assert_eq!(atlas_of(cap.clone()).await, None);
+
+        assert!(
+            cap.set_repo_atlas("/tmp/missing", Some("x")).await.is_err(),
+            "未登録の repo は Err"
         );
     }
 

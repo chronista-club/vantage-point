@@ -224,7 +224,7 @@ dependencies = [
  "rustix-openpty",
  "serde",
  "signal-hook",
- "unicode-width",
+ "unicode-width 0.2.2",
  "vte",
  "windows-sys 0.59.0",
 ]
@@ -1654,7 +1654,7 @@ checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
  "serde",
  "termcolor",
- "unicode-width",
+ "unicode-width 0.2.2",
 ]
 
 [[package]]
@@ -1932,19 +1932,23 @@ dependencies = [
 
 [[package]]
 name = "creo-ui"
-version = "0.9.0"
-source = "git+https://github.com/chronista-club/creo-ui.git?rev=59c0abb329e3ea77ce01b614d9f28194b8760a29#59c0abb329e3ea77ce01b614d9f28194b8760a29"
+version = "0.12.0"
+source = "git+https://github.com/chronista-club/creo-ui.git?rev=43b00c827a2cb615bf077ce7e15daf83d0cb9f6d#43b00c827a2cb615bf077ce7e15daf83d0cb9f6d"
+dependencies = [
+ "kdl",
+]
 
 [[package]]
 name = "creo-ui-gpui"
 version = "0.1.0"
-source = "git+https://github.com/chronista-club/creo-ui.git?rev=59c0abb329e3ea77ce01b614d9f28194b8760a29#59c0abb329e3ea77ce01b614d9f28194b8760a29"
+source = "git+https://github.com/chronista-club/creo-ui.git?rev=43b00c827a2cb615bf077ce7e15daf83d0cb9f6d#43b00c827a2cb615bf077ce7e15daf83d0cb9f6d"
 dependencies = [
  "async-channel",
  "creo-ui",
  "gpui",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "serde",
  "serde_json",
  "smallvec",
@@ -1956,13 +1960,14 @@ dependencies = [
 [[package]]
 name = "creo-ui-inspector"
 version = "0.1.0"
-source = "git+https://github.com/chronista-club/creo-ui.git?rev=59c0abb329e3ea77ce01b614d9f28194b8760a29#59c0abb329e3ea77ce01b614d9f28194b8760a29"
+source = "git+https://github.com/chronista-club/creo-ui.git?rev=43b00c827a2cb615bf077ce7e15daf83d0cb9f6d#43b00c827a2cb615bf077ce7e15daf83d0cb9f6d"
 dependencies = [
  "anyhow",
  "creo-ui",
  "creo-ui-gpui",
  "futures-util",
  "gpui",
+ "kdl",
  "lnx-client 0.4.1",
  "lnx-gear 0.4.1",
  "midir",
@@ -2721,6 +2726,17 @@ name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
+
+[[package]]
+name = "erased-serde"
+version = "0.4.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c54bb9649de9c5a40d6b8cca14d0f3d5e785b4351af73ba52de5e3b98809075"
+dependencies = [
+ "serde",
+ "serde_core",
+ "typeid",
+]
 
 [[package]]
 name = "errno"
@@ -5313,6 +5329,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kdl"
+version = "6.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "082ddf81b2acd76fe04412655d17befedfff1837db772f8e74c38050d25ed670"
+dependencies = [
+ "miette",
+ "num-traits",
+ "winnow 0.7.15",
+]
+
+[[package]]
 name = "keyboard-types"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5597,11 +5624,12 @@ dependencies = [
 [[package]]
 name = "lnx-client"
 version = "0.4.1"
-source = "git+https://github.com/chronista-club/lnx.git?tag=v0.4.1#5c3767094f591e3fda937af63748bbf8f0cb814b"
+source = "git+https://github.com/chronista-club/lnx.git?rev=f81ad29b70f306c23470c0c480961693b605035a#f81ad29b70f306c23470c0c480961693b605035a"
 dependencies = [
  "anyhow",
  "club-unison",
  "lnx-protocol 0.4.1",
+ "lnx-vp-plugin",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -5620,10 +5648,13 @@ dependencies = [
 [[package]]
 name = "lnx-gear"
 version = "0.4.1"
-source = "git+https://github.com/chronista-club/lnx.git?tag=v0.4.1#5c3767094f591e3fda937af63748bbf8f0cb814b"
+source = "git+https://github.com/chronista-club/lnx.git?rev=f81ad29b70f306c23470c0c480961693b605035a#f81ad29b70f306c23470c0c480961693b605035a"
 dependencies = [
+ "club-kdl",
  "serde",
+ "serde_json",
  "sha1 0.11.0",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5639,8 +5670,34 @@ dependencies = [
 [[package]]
 name = "lnx-protocol"
 version = "0.4.1"
-source = "git+https://github.com/chronista-club/lnx.git?tag=v0.4.1#5c3767094f591e3fda937af63748bbf8f0cb814b"
+source = "git+https://github.com/chronista-club/lnx.git?rev=f81ad29b70f306c23470c0c480961693b605035a#f81ad29b70f306c23470c0c480961693b605035a"
 dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "lnx-surface"
+version = "0.4.1"
+source = "git+https://github.com/chronista-club/lnx.git?rev=f81ad29b70f306c23470c0c480961693b605035a#f81ad29b70f306c23470c0c480961693b605035a"
+dependencies = [
+ "club-kdl",
+ "lnx-gear 0.4.1",
+ "mlua",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "lnx-vp-plugin"
+version = "0.4.1"
+source = "git+https://github.com/chronista-club/lnx.git?rev=f81ad29b70f306c23470c0c480961693b605035a#f81ad29b70f306c23470c0c480961693b605035a"
+dependencies = [
+ "club-kdl",
+ "lnx-protocol 0.4.1",
+ "lnx-surface",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -5946,6 +6003,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "miette"
+version = "7.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f98efec8807c63c752b5bd61f862c165c115b0a35685bdcfd9238c7aeb592b7"
+dependencies = [
+ "cfg-if",
+ "unicode-width 0.1.14",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6016,12 +6083,15 @@ checksum = "b9d9ed6deb2d17dbd89b71140f7fb8c6a3e5d897cd1bbc82ffaec1658bed6983"
 dependencies = [
  "bstr",
  "either",
+ "erased-serde",
  "libc",
  "maybe-dangling",
  "mlua-sys",
  "num-traits",
  "parking_lot",
  "rustc-hash 2.1.3",
+ "serde",
+ "serde-value",
 ]
 
 [[package]]
@@ -7014,6 +7084,15 @@ name = "option-ext"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
+
+[[package]]
+name = "ordered-float"
+version = "2.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68f19d67e5a2795c94e73e0bb1cc1a7edeb2e28efd39e2e1c9b7a40c1108b11c"
+dependencies = [
+ "num-traits",
+]
 
 [[package]]
 name = "ordered-float"
@@ -8976,6 +9055,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde-value"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3a1a3341211875ef120e117ea7fd5228530ae7e7036a779fdc9117be6b3282c"
+dependencies = [
+ "ordered-float 2.10.1",
+ "serde",
+]
+
+[[package]]
 name = "serde_bytes"
 version = "0.11.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10351,7 +10440,7 @@ version = "0.2.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c2499c2d826531388872b2268718aed907a39bd785ab0dcfe57fab26283f92e"
 dependencies = [
- "skrifa 0.44.0",
+ "skrifa 0.40.0",
  "yazi",
  "zeno",
 ]
@@ -11170,6 +11259,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
+name = "typeid"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc7d623258602320d5c55d1bc22793b57daff0ec7efc270ea7d55ce1d5f5471c"
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11259,6 +11354,12 @@ name = "unicode-vo"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1d386ff53b415b7fe27b50bb44679e2cc4660272694b7b6f3326d8480823a94"
+
+[[package]]
+name = "unicode-width"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7dd6e30e90baa6f72411720665d41d89b9a3d039dc45b8faea1ddd07f617f6af"
 
 [[package]]
 name = "unicode-width"
@@ -11396,7 +11497,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vantage-point"
-version = "0.110.0"
+version = "0.111.0"
 dependencies = [
  "agent-chat-acp",
  "agent-chat-host",
@@ -11486,13 +11587,14 @@ checksum = "051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1"
 
 [[package]]
 name = "vp-app"
-version = "0.110.0"
+version = "0.111.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
  "async-channel",
  "base64 0.22.1",
  "chrono",
+ "club-kdl",
  "club-kdl-codegen",
  "club-unison",
  "cpal",
@@ -11500,6 +11602,7 @@ dependencies = [
  "creo-ui-gpui",
  "creo-ui-inspector",
  "dirs",
+ "dunce",
  "file-rotate",
  "gpui",
  "gpui_platform",
@@ -11517,6 +11620,7 @@ dependencies = [
  "reqwest 0.13.5",
  "resvg",
  "rfd",
+ "roxmltree",
  "rustls",
  "serde",
  "serde_json",
@@ -11527,6 +11631,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "vp-bokka",
  "vp-chains",
  "vp-local-urls",
  "vp-paths",
@@ -11539,7 +11644,7 @@ dependencies = [
 
 [[package]]
 name = "vp-bokka"
-version = "0.110.0"
+version = "0.111.0"
 dependencies = [
  "axum",
  "chrono",
@@ -11547,6 +11652,7 @@ dependencies = [
  "dirs",
  "dunce",
  "futures",
+ "libc",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
@@ -11554,15 +11660,19 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+ "url",
  "vp-paths",
+ "windows 0.62.2",
 ]
 
 [[package]]
 name = "vp-chains"
-version = "0.110.0"
+version = "0.111.0"
 dependencies = [
  "club-kdl",
  "club-nostos",
+ "dunce",
  "libc",
  "mlua",
  "serde",
@@ -11575,7 +11685,7 @@ dependencies = [
 
 [[package]]
 name = "vp-cli"
-version = "0.110.0"
+version = "0.111.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -11592,7 +11702,7 @@ dependencies = [
 
 [[package]]
 name = "vp-local-urls"
-version = "0.110.0"
+version = "0.111.0"
 dependencies = [
  "reqwest 0.13.5",
  "serde",
@@ -11603,7 +11713,7 @@ dependencies = [
 
 [[package]]
 name = "vp-midi-script"
-version = "0.110.0"
+version = "0.111.0"
 dependencies = [
  "mlua",
  "serde",
@@ -11615,7 +11725,7 @@ dependencies = [
 
 [[package]]
 name = "vp-paths"
-version = "0.110.0"
+version = "0.111.0"
 dependencies = [
  "club-kdl",
  "dirs",
@@ -11627,7 +11737,7 @@ dependencies = [
 
 [[package]]
 name = "vpw"
-version = "0.110.0"
+version = "0.111.0"
 dependencies = [
  "dunce",
  "tempfile",
@@ -12188,7 +12298,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
- "ordered-float",
+ "ordered-float 5.5.1",
  "profiling",
  "range-alloc",
  "raw-window-handle",

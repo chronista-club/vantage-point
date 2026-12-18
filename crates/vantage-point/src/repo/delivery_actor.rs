@@ -127,6 +127,140 @@ pub(crate) struct EffectiveRoot {
     pub progress: Option<crate::conversation::progress::ProgressPhase>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedSessionDelivery {
+    pub path_key: String,
+    pub lane_display: String,
+    pub repo: String,
+    pub lane_label: String,
+    pub cwd: String,
+    pub session_key: crate::lane::session_registry::SessionKey,
+    pub eff: EffectiveRoot,
+}
+
+pub(crate) fn known_repos_with_lanes(
+    known_repos: &[String],
+    lanes: &[(String, LaneInfo)],
+) -> Vec<String> {
+    let mut out: Vec<String> = known_repos.to_vec();
+    for (_, lane) in lanes {
+        if !lane.address.repo.is_empty() && !out.contains(&lane.address.repo) {
+            out.push(lane.address.repo.clone());
+        }
+    }
+    let world = crate::resolve::WORLD_REPO_NAME.to_string();
+    if !out.contains(&world) {
+        out.push(world);
+    }
+    out
+}
+
+pub(crate) fn resolve_session_delivery_target_in(
+    state_base: &std::path::Path,
+    known_repos: &[String],
+    lanes: &[(String, LaneInfo)],
+    recipient: &str,
+) -> Option<ResolvedSessionDelivery> {
+    use crate::conversation::engine::EngineKind;
+    use crate::lane::session_registry::{
+        ResolveSessionError, SessionHandle, SessionId, resolve_handle_in, session_snapshot_in,
+    };
+
+    let handle = SessionHandle::parse(recipient)?;
+    let combined_repos = known_repos_with_lanes(known_repos, lanes);
+
+    match resolve_handle_in(state_base, &combined_repos, &handle) {
+        Err(ResolveSessionError::Ambiguous(_)) => None,
+        Ok(resolved) => {
+            let (path_key, lane_info) = lanes.iter().find(|(_, l)| {
+                l.address == resolved.lane && matches!(l.state, LaneState::Running)
+            })?;
+            let snap = session_snapshot_in(
+                state_base,
+                &resolved.lane.repo,
+                &resolved.lane_label,
+                resolved.session_key,
+            );
+            let in_mem = lane_info
+                .sessions
+                .as_ref()
+                .and_then(|sv| sv.sessions.iter().find(|s| s.key == resolved.session_key));
+            let agent = snap
+                .as_ref()
+                .map(|s| s.agent.clone())
+                .unwrap_or_else(|| resolved.agent.clone());
+            let mode = snap.as_ref().map(|s| s.mode).unwrap_or(resolved.mode);
+            let conversation = match &snap {
+                Some(s) => s.conversation.clone(),
+                None => in_mem.and_then(|s| s.conversation.clone()),
+            };
+            let cc_session_id = if EngineKind::from_agent(&agent) == Some(EngineKind::Claude) {
+                conversation.clone()
+            } else {
+                None
+            };
+            let progress = in_mem
+                .filter(|s| s.agent == agent && s.mode == mode && s.conversation == conversation)
+                .and_then(|s| s.progress.as_ref().map(|p| p.phase));
+            Some(ResolvedSessionDelivery {
+                path_key: path_key.clone(),
+                lane_display: lane_info.address.to_string(),
+                repo: resolved.lane.repo,
+                lane_label: resolved.lane_label,
+                cwd: lane_info.cwd.clone(),
+                session_key: resolved.session_key,
+                eff: EffectiveRoot {
+                    agent,
+                    mode,
+                    cc_session_id,
+                    progress,
+                },
+            })
+        }
+        Err(ResolveSessionError::NotFound(_)) => {
+            let mut matched = Vec::new();
+            for (path_key, lane_info) in lanes {
+                let Some(sv) = lane_info.sessions.as_ref() else {
+                    continue;
+                };
+                for s in &sv.sessions {
+                    if let Some(sid) = s.id.as_deref()
+                        && handle.matches_id_and_agent(&SessionId::from(sid), &s.agent)
+                    {
+                        matched.push((path_key, lane_info, s));
+                    }
+                }
+            }
+            if matched.len() != 1 {
+                return None;
+            }
+            let (path_key, lane_info, s) = matched[0];
+            if !matches!(lane_info.state, LaneState::Running) {
+                return None;
+            }
+            let cc_session_id = if EngineKind::from_agent(&s.agent) == Some(EngineKind::Claude) {
+                s.conversation.clone()
+            } else {
+                None
+            };
+            Some(ResolvedSessionDelivery {
+                path_key: path_key.clone(),
+                lane_display: lane_info.address.to_string(),
+                repo: lane_info.address.repo.clone(),
+                lane_label: crate::repo::agent_spawner::lane_label(&lane_info.address).to_string(),
+                cwd: lane_info.cwd.clone(),
+                session_key: s.key,
+                eff: EffectiveRoot {
+                    agent: s.agent.clone(),
+                    mode: s.mode,
+                    cc_session_id,
+                    progress: s.progress.as_ref().map(|p| p.phase),
+                },
+            })
+        }
+    }
+}
+
 pub(crate) fn resolve_effective_root_with_snapshot(
     target: &NudgeTarget,
     snap: Option<crate::lane::session_registry::RootSessionSnapshot>,
@@ -330,6 +464,51 @@ fn nudge_text(message_id: &str, renudge_count: u32) -> String {
     )
 }
 
+fn session_nudge_text(recipient: &str, message_id: &str, renudge_count: u32) -> String {
+    let prefix = if renudge_count == 0 {
+        format!("📨 wire ({recipient} 宛): command が届いています")
+    } else {
+        format!(
+            "📨 wire ({recipient} 宛): 未 ack の command があります (再掲示 {}回目)",
+            renudge_count
+        )
+    };
+    format!(
+        "{}。 mcp__vantage-point__wire_recv (agent_id=\"{recipient}\") で受信し、 返信時は wire_send (from=\"{recipient}\", reply_to=...) を指定のうえ、 処理後に mcp__vantage-point__wire_ack (message_id={message_id}, agent_id=\"{recipient}\") してください。",
+        prefix
+    )
+}
+
+pub(crate) fn build_nudge_payload(
+    lane_display: &str,
+    mode: SessionMode,
+    explicit_session: Option<crate::lane::session_registry::SessionKey>,
+    recipient: &str,
+    message_id: &str,
+    renudge_count: u32,
+) -> serde_json::Value {
+    let text = if explicit_session.is_some() {
+        session_nudge_text(recipient, message_id, renudge_count)
+    } else {
+        nudge_text(message_id, renudge_count)
+    };
+    let mut payload = match mode {
+        SessionMode::Tui => serde_json::json!({
+            "lane": lane_display,
+            "text": text,
+            "require_tui_agent": true,
+        }),
+        SessionMode::Gui => serde_json::json!({
+            "lane": lane_display,
+            "text": text,
+        }),
+    };
+    if let Some(session_key) = explicit_session {
+        payload["session"] = serde_json::Value::from(session_key);
+    }
+    payload
+}
+
 pub(crate) fn lane_identity_from_agent(addr: &str) -> Option<(String, String)> {
     let rest = addr.strip_prefix("agent@")?;
     if rest.is_empty() {
@@ -354,6 +533,24 @@ fn bg_dispatch_prompt(message_id: &str) -> String {
          このセッションは VP が headless 配信 (R3-c channel D) で起動しています。",
         message_id
     )
+}
+
+pub(crate) fn build_bg_dispatch_prompt(
+    recipient: &str,
+    explicit_session: Option<crate::lane::session_registry::SessionKey>,
+    message_id: &str,
+) -> String {
+    if explicit_session.is_some() {
+        format!(
+            "📨 未処理の wire command ({recipient} 宛) があります。 \
+             mcp__vantage-point__wire_recv (agent_id=\"{recipient}\") で受信し、 \
+             返信時は mcp__vantage-point__wire_send (from=\"{recipient}\", reply_to=...) を指定のうえ、 \
+             内容に従って処理した後 mcp__vantage-point__wire_ack (message_id={message_id}, agent_id=\"{recipient}\") してください。 \
+             このセッションは VP が headless 配信 (R3-c channel D) で起動しています。"
+        )
+    } else {
+        bg_dispatch_prompt(message_id)
+    }
 }
 
 fn build_bg_args(cc_session_id: Option<&str>, prompt: &str) -> Vec<String> {
@@ -494,17 +691,26 @@ async fn pulse(
     if lanes.is_empty() {
         return Ok(None);
     }
+    let state_base = crate::config::vp_state_dir();
+    let cfg_repos = crate::config::Config::load()
+        .map(|c| crate::lane::session_registry::known_repos_from_config(&c))
+        .unwrap_or_default();
     let needs_cc_poll = pending
         .iter()
         .flat_map(|(_, agents)| agents.iter())
         .any(|agent| {
-            let Some(lane_display) = wire_agent_to_lane_display(agent) else {
+            let eff = if let Some(lane_display) = wire_agent_to_lane_display(agent) {
+                let Some(t) = pick_nudge_target(&lanes, &lane_display) else {
+                    return false;
+                };
+                resolve_effective_root(agent, &t)
+            } else if let Some(sd) =
+                resolve_session_delivery_target_in(&state_base, &cfg_repos, &lanes, agent)
+            {
+                sd.eff
+            } else {
                 return false;
             };
-            let Some(t) = pick_nudge_target(&lanes, &lane_display) else {
-                return false;
-            };
-            let eff = resolve_effective_root(agent, &t);
             eff.mode == SessionMode::Tui
                 && EngineKind::from_agent(&eff.agent) == Some(EngineKind::Claude)
         });
@@ -518,19 +724,38 @@ async fn pulse(
 
     for (msg, agents) in &pending {
         for agent in agents {
-            let Some(lane_display) = wire_agent_to_lane_display(agent) else {
-                continue;
-            };
-            let target = pick_nudge_target(&lanes, &lane_display);
-            let act_view = activity.as_ref().map(|s| match &target {
-                Some(t) => crate::repo::cc_activity::state_for_cwd(s, &t.cwd),
-                None => None,
-            });
-            let Some(t) = target else {
-                continue;
-            };
-            // root の (agent, mode, conversation) は同一 entry から一体で取る（root 切替窓の torn read 防止）。
-            let eff = resolve_effective_root(agent, &t);
+            let (path_key, lane_display, cwd, bg_identity, explicit_session, eff) =
+                if let Some(ld) = wire_agent_to_lane_display(agent) {
+                    let Some(t) = pick_nudge_target(&lanes, &ld) else {
+                        continue;
+                    };
+                    // root の (agent, mode, conversation) は同一 entry から一体で取る（root 切替窓の torn read 防止）。
+                    let eff = resolve_effective_root(agent, &t);
+                    (
+                        t.path_key,
+                        t.lane_display,
+                        t.cwd,
+                        lane_identity_from_agent(agent),
+                        None,
+                        eff,
+                    )
+                } else if let Some(sd) =
+                    resolve_session_delivery_target_in(&state_base, &cfg_repos, &lanes, agent)
+                {
+                    (
+                        sd.path_key,
+                        sd.lane_display,
+                        sd.cwd,
+                        Some((sd.repo, sd.lane_label)),
+                        Some(sd.session_key),
+                        sd.eff,
+                    )
+                } else {
+                    continue;
+                };
+            let act_view = activity
+                .as_ref()
+                .map(|s| crate::repo::cc_activity::state_for_cwd(s, &cwd));
             if !is_target_deliverable(&eff.agent, eff.mode) {
                 continue;
             }
@@ -549,19 +774,26 @@ async fn pulse(
                             MAX_BG_DISPATCHES,
                         ) {
                             NudgeDecision::Send => {
-                                if let Some((repo, lane_label)) = lane_identity_from_agent(agent) {
+                                if let Some((repo, lane_label)) = bg_identity {
                                     let count = bg_ledger.get(&key).map(|r| r.count).unwrap_or(0);
-                                    let prompt = bg_dispatch_prompt(&msg.id);
+                                    let prompt =
+                                        build_bg_dispatch_prompt(agent, explicit_session, &msg.id);
                                     let resume = eff.cc_session_id.as_deref().filter(|id| {
                                         crate::lane::cc_session::transcript_has_conversation(id)
                                     });
                                     let args = build_bg_args(resume, &prompt);
-                                    spawn_bg_dispatch(t.cwd.clone(), repo, lane_label, args);
+                                    spawn_bg_dispatch(
+                                        cwd.clone(),
+                                        repo,
+                                        lane_label,
+                                        explicit_session,
+                                        args,
+                                    );
                                     tracing::info!(
                                         "wire delivery: bg dispatch 起動 (msg={}, agent={}, cwd={}, resume={}, count={})",
                                         msg.id,
                                         agent,
-                                        t.cwd,
+                                        cwd,
                                         resume.is_some(),
                                         count + 1
                                     );
@@ -611,21 +843,17 @@ async fn pulse(
             ) {
                 NudgeDecision::Send => {
                     let count = ledger.get(&key).map(|r| r.count).unwrap_or(0);
-                    let text = nudge_text(&msg.id, count);
-                    let nudge_payload = match eff.mode {
-                        SessionMode::Tui => serde_json::json!({
-                            "lane": t.lane_display,
-                            "text": text,
-                            "require_tui_agent": true,
-                        }),
-                        SessionMode::Gui => serde_json::json!({
-                            "lane": t.lane_display,
-                            "text": text,
-                        }),
-                    };
+                    let nudge_payload = build_nudge_payload(
+                        &lane_display,
+                        eff.mode,
+                        explicit_session,
+                        agent,
+                        &msg.id,
+                        count,
+                    );
                     let forwarded = crate::daemon::server::forward_to_sp_control(
                         control_channels,
-                        &t.path_key,
+                        &path_key,
                         nudge_method_for(eff.mode),
                         &nudge_payload,
                     )
@@ -643,10 +871,11 @@ async fn pulse(
                                 "degraded"
                             };
                             tracing::info!(
-                                "wire delivery: nudge 送出 (msg={}, agent={}, lane={}, method={}, count={}, activity={})",
+                                "wire delivery: nudge 送出 (msg={}, agent={}, lane={}, session={:?}, method={}, count={}, activity={})",
                                 msg.id,
                                 agent,
-                                t.lane_display,
+                                lane_display,
+                                explicit_session,
                                 nudge_method_for(eff.mode),
                                 count + 1,
                                 activity_label
@@ -663,10 +892,11 @@ async fn pulse(
                             let retry = record_forward_error(err_counts, key.clone(), now);
                             let err_n = err_counts.get(&key).copied().unwrap_or(1);
                             tracing::warn!(
-                                "wire delivery: nudge 失敗 (msg={}, agent={}, lane={}, retry={}/{}, short_retry={}): {}",
+                                "wire delivery: nudge 失敗 (msg={}, agent={}, lane={}, session={:?}, retry={}/{}, short_retry={}): {}",
                                 msg.id,
                                 agent,
-                                t.lane_display,
+                                lane_display,
+                                explicit_session,
                                 err_n,
                                 MAX_ERROR_RETRIES,
                                 retry.is_some(),
@@ -690,7 +920,13 @@ async fn pulse(
 
 /// 子プロセスは別 task が await して reap する（zombie 防止）。shutdown で孤立しても ack が無ければ
 /// 次回起動の pulse で再 dispatch され、重複は wire_ack の冪等性で吸収される。
-fn spawn_bg_dispatch(cwd: String, repo: String, lane: String, args: Vec<String>) {
+fn spawn_bg_dispatch(
+    cwd: String,
+    repo: String,
+    lane: String,
+    session_key: Option<crate::lane::session_registry::SessionKey>,
+    args: Vec<String>,
+) {
     tokio::spawn(async move {
         let mut cmd = tokio::process::Command::new("claude");
         cmd.args(&args)
@@ -700,6 +936,9 @@ fn spawn_bg_dispatch(cwd: String, repo: String, lane: String, args: Vec<String>)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
+        if let Some(sk) = session_key {
+            cmd.env("VP_SESSION_KEY", sk.to_string());
+        }
         match cmd.status().await {
             Ok(st) => tracing::info!(
                 "wire delivery: bg dispatch 完了 (repo={}, lane={}, status={})",
@@ -1109,6 +1348,7 @@ mod tests {
                 focused: 1,
                 sessions: vec![
                     LaneSessionView {
+                        id: None,
                         key: 1,
                         agent: "claude".to_string(),
                         mode: SessionMode::Tui,
@@ -1130,6 +1370,7 @@ mod tests {
                         acp_config: None,
                     },
                     LaneSessionView {
+                        id: None,
                         key: 2,
                         agent: "codex".to_string(),
                         mode: SessionMode::Gui,
@@ -1270,5 +1511,150 @@ mod tests {
             &eff_fallback.agent,
             eff_fallback.mode
         ));
+    }
+
+    #[test]
+    fn resolve_session_delivery_target_routes_to_non_root_session_and_rejects_ambiguity() {
+        use crate::lane::session_registry::{SessionEntry, SessionId, SessionRegistry, save_in};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        save_in(
+            base,
+            "anycreative.tech",
+            "sub-x",
+            &SessionRegistry {
+                focused: 1,
+                root: 1,
+                next: 3,
+                sessions: vec![
+                    SessionEntry {
+                        id: SessionId::from("ses_1Ci5sYuD1iE3dmBy88Mmia"),
+                        key: 1,
+                        agent: "claude".into(),
+                        mode: SessionMode::Gui,
+                        conversation: Some("conv-root".into()),
+                        settings: None,
+                        last_response: None,
+                        title: None,
+                        title_origin: None,
+                    },
+                    SessionEntry {
+                        id: SessionId::from("ses_1Ci5sb4aPCk94yGqiK5os9"),
+                        key: 2,
+                        agent: "agy".into(),
+                        mode: SessionMode::Tui,
+                        conversation: Some("conv-agy-2".into()),
+                        settings: None,
+                        last_response: None,
+                        title: None,
+                        title_origin: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let sub_lane = LaneInfo {
+            address: LaneAddress::sub("anycreative.tech", "sub-x"),
+            cwd: "/repos/anycreative.tech/.vp/lanes/sub-x".into(),
+            ..test_lane(LaneState::Running)
+        };
+        let lanes = vec![("/repos/anycreative.tech".to_string(), sub_lane)];
+
+        // 非 root (#2) の個体セッション `agy@os9` が正確に repo + lane + session_key=2 へ解決される
+        let target =
+            resolve_session_delivery_target_in(base, &[], &lanes, "agy@os9").expect("target #2");
+        assert_eq!(target.path_key, "/repos/anycreative.tech");
+        assert_eq!(target.lane_display, "anycreative.tech/lane/sub-x");
+        assert_eq!(target.session_key, 2);
+        assert_eq!(target.eff.agent, "agy");
+        assert_eq!(target.eff.mode, SessionMode::Tui);
+
+        let payload = build_nudge_payload(
+            &target.lane_display,
+            target.eff.mode,
+            Some(target.session_key),
+            "agy@os9",
+            "msg-123",
+            0,
+        );
+        assert_eq!(payload["lane"], "anycreative.tech/lane/sub-x");
+        assert_eq!(payload["session"], 2);
+        assert_eq!(payload["require_tui_agent"], true);
+        assert!(
+            payload["text"]
+                .as_str()
+                .unwrap()
+                .contains("agent_id=\"agy@os9\"")
+        );
+
+        // 従来の役割アドレス payload は session フィールドを持たず 1 ミリも変わらない
+        let role_payload = build_nudge_payload(
+            "anycreative.tech/lane/sub-x",
+            SessionMode::Gui,
+            None,
+            "agent@anycreative.tech/sub-x",
+            "msg-123",
+            0,
+        );
+        assert!(role_payload.get("session").is_none());
+        assert!(!role_payload["text"].as_str().unwrap().contains("agent_id="));
+
+        // 末尾 3 文字衝突時は誤配送せず None、4 文字以上 (`agy@5os9`) またはフル ses_... 指定なら一意解決
+        save_in(
+            base,
+            "vp",
+            "lead",
+            &SessionRegistry {
+                focused: 1,
+                root: 1,
+                next: 2,
+                sessions: vec![SessionEntry {
+                    id: SessionId::from("ses_1ZZZZZZZZZZZZZZZZZZos9"),
+                    key: 1,
+                    agent: "agy".into(),
+                    mode: SessionMode::Gui,
+                    conversation: None,
+                    settings: None,
+                    last_response: None,
+                    title: None,
+                    title_origin: None,
+                }],
+            },
+        )
+        .unwrap();
+        let mut both_lanes = lanes;
+        both_lanes.push(("/repos/vp".into(), test_lane(LaneState::Running)));
+        assert_eq!(
+            resolve_session_delivery_target_in(base, &[], &both_lanes, "agy@os9"),
+            None
+        );
+        let disambiguated_four =
+            resolve_session_delivery_target_in(base, &[], &both_lanes, "agy@5os9")
+                .expect("4-char suffix resolves uniquely");
+        assert_eq!(
+            disambiguated_four.lane_display,
+            "anycreative.tech/lane/sub-x"
+        );
+        assert_eq!(disambiguated_four.session_key, 2);
+        let disambiguated = resolve_session_delivery_target_in(
+            base,
+            &[],
+            &both_lanes,
+            "ses_1Ci5sb4aPCk94yGqiK5os9",
+        )
+        .expect("full EntId resolves uniquely");
+        assert_eq!(disambiguated.lane_display, "anycreative.tech/lane/sub-x");
+        assert_eq!(disambiguated.session_key, 2);
+
+        // Offline Claude TUI の bg dispatch prompt も個体セッション宛なら agent_id と from を明示し、役割アドレス宛は従来文面を維持する
+        let session_bg = build_bg_dispatch_prompt("claude@mia", Some(2), "msg-999");
+        assert!(session_bg.contains("agent_id=\"claude@mia\""));
+        assert!(session_bg.contains("from=\"claude@mia\""));
+        assert!(session_bg.contains("message_id=msg-999"));
+        let role_bg = build_bg_dispatch_prompt("agent@anycreative.tech/sub-x", None, "msg-999");
+        assert!(!role_bg.contains("agent_id="));
+        assert!(!role_bg.contains("from="));
     }
 }

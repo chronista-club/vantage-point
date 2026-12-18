@@ -73,6 +73,7 @@ pub struct SubConfig {
     pub symlink_patterns: Vec<String>,
     pub post_setup: Option<String>,
     pub base_ref: Option<String>,
+    pub auto_default_symlinks: bool,
 }
 
 impl From<RawConfig> for SubConfig {
@@ -87,6 +88,7 @@ impl From<RawConfig> for SubConfig {
                 .collect(),
             post_setup: raw.post_setup.map(|e| e.command),
             base_ref: raw.base_ref.map(|e| e.name),
+            auto_default_symlinks: false,
         }
     }
 }
@@ -216,6 +218,7 @@ fn manifest_to_sub_config(m: vp_paths::manifest::RepoManifest) -> SubConfig {
             }
             ok
         }),
+        auto_default_symlinks: false,
     }
 }
 
@@ -244,15 +247,17 @@ fn merge_configs(
         symlink_patterns: concat_dedup(m.symlink_patterns, l.symlink_patterns),
         post_setup: l.post_setup.or(m.post_setup),
         base_ref: l.base_ref.or(m.base_ref),
+        auto_default_symlinks: false,
     };
     let declares_lists = !merged.symlinks.is_empty()
         || !merged.copies.is_empty()
         || !merged.symlink_patterns.is_empty();
     if !has_local && !declares_lists {
         merged.symlinks = defaults();
-        if !merged.symlinks.is_empty() {
-            tracing::info!(
-                "zero-config sub: auto-symlinking {} default file(s): {}",
+        merged.auto_default_symlinks = !merged.symlinks.is_empty();
+        if merged.auto_default_symlinks {
+            tracing::debug!(
+                "zero-config sub: resolved {} default symlink(s): {}",
                 merged.symlinks.len(),
                 merged.symlinks.join(", ")
             );
@@ -525,6 +530,7 @@ mod tests {
             "不在 file は skip"
         );
         assert_eq!(cfg.symlinks.len(), 2);
+        assert!(cfg.auto_default_symlinks);
         let _ = fs::remove_dir_all(&tmp);
     }
 

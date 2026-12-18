@@ -37,6 +37,7 @@ tools "agent" version="1.0.0" {
             field "to" type="array<string>" description="Destination agent addresses (e.g. ['agent@vantage-point', 'agent@vantage-point/chore']). At least one recipient is expected for a new thread."
             field "body" type="json-object" description="Message body as a JSON object (if a plain string is passed, it is automatically wrapped as {\"message\": \"...\"})."
             field "reply_to" type="string" optional=#true description="If set, this message is a reply within the existing thread of the given message ID (a wire message id returned by a previous wire_send / wire_recv). If omitted, a new thread is started."
+            field "from" type="string" optional=#true description="Optional sender identity override (e.g. 'agy@JCt' or 'ses_...' when sending or replying as an individual session). Omit to send as this lane."
         }
 
         // body="custom": timeout clamp + quic_call_with_timeout（server が最大 timeout 秒
@@ -59,10 +60,10 @@ tools "agent" version="1.0.0" {
             field "agent_id" type="string" optional=#true description="Optional target lane/agent alias (e.g. 'agent@creo-memories', 'creo-memories', 'creo-memories/lane/lead'). Omit to count unread messages across all aliases of this lane."
         }
 
-        tool "wire_ack" method="wire_ack" fallback="null" {
+        tool "wire_ack" body="custom" fallback="null" {
             description "Acknowledge (ack) a wire message AFTER you have actually handled it. The ack ledger is independent of the wire_recv read cursor: receiving a command via wire_recv does NOT count as handling it — an unacked command stays eligible for re-notification by the delivery loop. Returns `acked: true` for a new ack, `false` if this agent already acked the message (idempotent). Use the `id` field of a message returned by wire_recv."
-            inject "agent" source="self_lane"
             field "message_id" type="string" description="The wire message id (returned by wire_recv) to acknowledge. Ack the message after you have actually handled it."
+            field "agent_id" type="string" optional=#true description="Optional target lane/agent alias (e.g. 'agy@JCt', 'ses_...', 'agent@creo-memories'). Omit to acknowledge as this lane."
         }
 
         tool "delegate" method="delegate" fallback="delegated" {

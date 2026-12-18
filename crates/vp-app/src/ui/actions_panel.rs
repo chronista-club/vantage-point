@@ -4,6 +4,7 @@
 //! - Bucketed Action list with 1-click completion toggle (`done` flip → `actions:persist`)
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,8 +15,9 @@ use creo_ui_gpui::{
     SurfacePadding, TextareaSubmitMode, logical_px, to_hsla, to_rgba, tokens,
 };
 use gpui::{
-    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Role,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    AnyElement, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
+    ParentElement, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window,
+    div,
 };
 
 use super::VpShell;
@@ -73,6 +75,8 @@ pub(crate) struct ActionsPanelState {
     pub(crate) capture_input: Entity<CreoTextarea>,
     pub(crate) capture_atlas_id: Option<String>,
     pub(crate) filter_atlas_id: Option<String>,
+    /// Repo ヘッダーの `Actions` から遷移したとき、Atlas 未設定・未解決の案内を保持する。
+    pub(crate) scoped_repo_notice: Option<String>,
     pub(crate) status_filter: ActionStatusFilter,
     pub(crate) scroll: ScrollHandle,
     /// Active account/scope tracked to prevent stale optimistic edits leaking across accounts.
@@ -106,6 +110,7 @@ impl ActionsPanelState {
             capture_input,
             capture_atlas_id: None,
             filter_atlas_id: None,
+            scoped_repo_notice: None,
             status_filter: ActionStatusFilter::Open,
             scroll: ScrollHandle::new(),
             active_scope: String::new(),
@@ -117,6 +122,9 @@ impl ActionsPanelState {
     }
 
     pub(crate) fn sync_from_daemon(&mut self, scope: &str, rev: u32, daemon_items: &[ActionItem]) {
+        if scope != self.active_scope {
+            self.scoped_repo_notice = None;
+        }
         sync_optimistic_state_at(
             now_epoch_ms(),
             scope,
@@ -374,6 +382,328 @@ pub(crate) fn resolve_capture_atlas<'a>(
     atlases.iter().find(|a| a.writable)
 }
 
+/// `<repo_path>/.vp.kdl` の `creo { atlas "..." }` 設定を読む。
+///
+/// - 構文エラー・`creo` 指定不正（有効な所属が 1 つも残らない）は `Err`
+/// - ファイル不在または `creo { atlas }` 未設定は `Ok(None)`
+/// - 設定ありは `Ok(Some(trimmed))` — 複数所属なら **Primary（先頭）** だけ（Actions の自動スコープは単一 Atlas）
+pub(crate) fn configured_repo_atlas(repo_path: &str) -> Result<Option<String>, String> {
+    let manifest =
+        vp_paths::manifest::load_manifest(Path::new(repo_path)).map_err(|e| e.to_string())?;
+    // 複数所属のうち一部だけ不正なら、残った Primary でスコープする（不正な値はその値だけ落とす）。
+    // 有効な所属が 1 つも残らないときだけ、理由を Err で見せる
+    if let Some(error) = manifest.as_ref().and_then(|m| {
+        if !m.creo_atlases.is_empty() {
+            return None;
+        }
+        m.rejected.iter().find(|e| {
+            matches!(
+                e,
+                vp_paths::manifest::ManifestError::InvalidSpec { field: "creo", .. }
+            )
+        })
+    }) {
+        return Err(error.to_string());
+    }
+    Ok(manifest
+        .and_then(|m| m.creo_atlas)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+/// `.vp.kdl` の `creo { atlas "..." }` 指定文字列（Atlas ID または名前 / slug）から実 `ActionAtlas` を解決する。
+#[must_use]
+pub(crate) fn resolve_atlas_by_spec<'a>(
+    atlases: &'a [ActionAtlas],
+    configured: &str,
+) -> Option<&'a ActionAtlas> {
+    let q = configured.trim();
+    if q.is_empty() {
+        return None;
+    }
+    if let Some(by_id) = atlases.iter().find(|a| a.id == q) {
+        return Some(by_id);
+    }
+    if let Some(by_name) = atlases
+        .iter()
+        .filter(|a| a.name.trim().eq_ignore_ascii_case(q))
+        .max_by_key(|a| a.writable)
+    {
+        return Some(by_name);
+    }
+    let q_slug = q.trim_matches('/');
+    if q_slug.is_empty() {
+        return None;
+    }
+    atlases
+        .iter()
+        .filter(|a| {
+            let p = a.path.trim_matches('/');
+            p.eq_ignore_ascii_case(q_slug)
+                || p.rsplit('/')
+                    .next()
+                    .is_some_and(|leaf| !leaf.is_empty() && leaf.eq_ignore_ascii_case(q_slug))
+        })
+        .max_by_key(|a| a.writable)
+}
+
+/// Repo の `.vp.kdl` から解決した `Actions` ペインのスコープ結果（calculation）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RepoActionsScope {
+    pub(crate) filter_atlas_id: Option<String>,
+    pub(crate) capture_atlas_id: Option<String>,
+    pub(crate) notice: Option<String>,
+}
+
+#[must_use]
+pub(crate) fn compute_repo_actions_scope(
+    configured_atlas: Result<Option<String>, String>,
+    atlases: &[ActionAtlas],
+    prev_filter_atlas_id: Option<&str>,
+    prev_capture_atlas_id: Option<&str>,
+) -> RepoActionsScope {
+    let keep = |msg: String| RepoActionsScope {
+        filter_atlas_id: prev_filter_atlas_id.map(str::to_string),
+        capture_atlas_id: prev_capture_atlas_id.map(str::to_string),
+        notice: Some(msg),
+    };
+    match configured_atlas {
+        Err(err) => keep(err),
+        Ok(None) => keep(".vp.kdl の creo { atlas \"…\" } が未設定です".into()),
+        Ok(Some(spec)) => match resolve_atlas_by_spec(atlases, &spec) {
+            Some(atlas) => RepoActionsScope {
+                filter_atlas_id: Some(atlas.id.clone()),
+                capture_atlas_id: if atlas.writable {
+                    Some(atlas.id.clone())
+                } else {
+                    prev_capture_atlas_id.map(str::to_string)
+                },
+                notice: None,
+            },
+            None => keep(format!("Atlas \"{spec}\" が見つかりません")),
+        },
+    }
+}
+
+/// Repo のローカル `atlas` 指定（非空なら最優先）と `.vp.kdl` `creo { atlas }` を重ねる（calculation）。
+/// ローカルが `Some("")`（`ATLASES` 昇格のみ解除）のときは `.vp.kdl` にフォールバックするため、
+/// `PROCs` に残した Repo の `Actions` ボタンからも `.vp.kdl` の Atlas で開ける。
+/// ローカルが複数所属（カンマ区切り）なら **Primary（先頭）** を使う。
+pub(crate) fn effective_repo_actions_atlas_spec(
+    local: Option<&str>,
+    manifest: Result<Option<String>, String>,
+) -> Result<Option<String>, String> {
+    if let Some(primary) = local
+        .map(vp_paths::atlas_list::parse_atlas_list)
+        .and_then(|list| list.into_iter().next())
+    {
+        return Ok(Some(primary));
+    }
+    manifest
+}
+
+/// 解決済み `atlas_id` に紐付く未完了（Open）Action 件数を返す（calculation）。
+#[must_use]
+pub(crate) fn open_actions_count_for_atlas_id(
+    items: &[ActionItem],
+    atlas_id: Option<&str>,
+) -> Option<usize> {
+    let target = atlas_id?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    Some(
+        items
+            .iter()
+            .filter(|item| !item.done && item.atlas_id.as_deref() == Some(target))
+            .count(),
+    )
+}
+
+/// `ATLASES` 見出しのインラインドロワーから `Actions` ペインへジャンプするときのスコープ（calculation）。
+#[must_use]
+pub(crate) fn compute_atlas_actions_scope(
+    atlas_id: Option<&str>,
+    writable: bool,
+    display_name: &str,
+    prev_filter_atlas_id: Option<&str>,
+    prev_capture_atlas_id: Option<&str>,
+) -> RepoActionsScope {
+    match atlas_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => RepoActionsScope {
+            filter_atlas_id: Some(id.to_string()),
+            capture_atlas_id: if writable {
+                Some(id.to_string())
+            } else {
+                prev_capture_atlas_id.map(str::to_string)
+            },
+            notice: None,
+        },
+        None => RepoActionsScope {
+            filter_atlas_id: prev_filter_atlas_id.map(str::to_string),
+            capture_atlas_id: prev_capture_atlas_id.map(str::to_string),
+            notice: Some(format!("Atlas \"{display_name}\" が見つかりません")),
+        },
+    }
+}
+
+/// Repo のキャッシュ済み `creo_atlas` 指定に対応する未完了（Open）Action 件数を返す（0 syscall）。
+#[must_use]
+pub(crate) fn open_actions_count_for_atlas_spec(
+    shell: &VpShell,
+    spec: Option<&str>,
+) -> Option<usize> {
+    let configured = spec?.trim();
+    if configured.is_empty() {
+        return None;
+    }
+    let act = &shell.ui.sidebar_state.activity;
+    let atlas = resolve_atlas_by_spec(&act.actions_atlases, configured)?;
+    let all_items = effective_actions(
+        &act.actions,
+        &shell.actions_panel.optimistic_done,
+        &shell.actions_panel.pending_captures,
+    );
+    open_actions_count_for_atlas_id(&all_items, Some(&atlas.id))
+}
+
+/// Repo ヘッダーの `Actions` ボタンから、Repo の Atlas に自動スコープした状態で `Actions` ペインを開く。
+pub(crate) fn open_for_repo(shell: &mut VpShell, repo_path: &str, cx: &mut Context<VpShell>) {
+    let local = shell
+        .ui
+        .sidebar_state
+        .processes
+        .iter()
+        .find(|p| p.path == repo_path)
+        .and_then(|p| p.atlas.clone());
+    let configured =
+        effective_repo_actions_atlas_spec(local.as_deref(), configured_repo_atlas(repo_path));
+    let scope = compute_repo_actions_scope(
+        configured,
+        &shell.ui.sidebar_state.activity.actions_atlases,
+        shell.actions_panel.filter_atlas_id.as_deref(),
+        shell.actions_panel.capture_atlas_id.as_deref(),
+    );
+    shell.select_section(super::NavSection::Actions, cx);
+    shell.actions_panel.filter_atlas_id = scope.filter_atlas_id;
+    shell.actions_panel.capture_atlas_id = scope.capture_atlas_id;
+    shell.actions_panel.scoped_repo_notice = scope.notice;
+    cx.notify();
+}
+
+/// `ATLASES` グループ見出しのドロワーから、その Atlas にスコープした状態で `Actions` ペインを開く。
+pub(crate) fn open_for_atlas(
+    shell: &mut VpShell,
+    identity: &super::lanes_atlases::AtlasIdentity,
+    cx: &mut Context<VpShell>,
+) {
+    let scope = compute_atlas_actions_scope(
+        identity.atlas_id.as_deref(),
+        identity.writable,
+        &identity.name,
+        shell.actions_panel.filter_atlas_id.as_deref(),
+        shell.actions_panel.capture_atlas_id.as_deref(),
+    );
+    shell.select_section(super::NavSection::Actions, cx);
+    shell.actions_panel.filter_atlas_id = scope.filter_atlas_id;
+    shell.actions_panel.capture_atlas_id = scope.capture_atlas_id;
+    shell.actions_panel.scoped_repo_notice = scope.notice;
+    cx.notify();
+}
+
+/// Action を Chat Composer のドラフトへ追記・整形する（既存入力は消さず末尾 `\n\n` で繋ぐ）。
+#[must_use]
+pub(crate) fn append_action_to_draft(existing: &str, id: &str, text: &str) -> String {
+    let trimmed_text = text.trim();
+    let trimmed_id = id.trim();
+    let entry = if trimmed_id.is_empty() {
+        trimmed_text.to_string()
+    } else {
+        format!("Todo ({trimmed_id}): {trimmed_text}")
+    };
+    if existing.trim().is_empty() {
+        entry
+    } else {
+        format!("{}\n\n{entry}", existing.trim_end())
+    }
+}
+
+/// アクティブ lane から Action 取り込み先の `(lane_address, session_key, switch_ui_focus)` を解決する。
+#[must_use]
+pub(crate) fn resolve_import_chat_session(
+    state: &crate::pane::SidebarState,
+    ui_focused: &HashMap<String, u32>,
+) -> Option<(String, u32, bool)> {
+    let addr = state.active_lane_address.as_deref()?;
+    let lane = state
+        .lanes_by_repo
+        .values()
+        .flatten()
+        .find(|l| l.address.key() == addr);
+    let Some(l) = lane else {
+        return Some((addr.to_string(), 1, false));
+    };
+    let focused = super::workspace::ui_focus_for_lane(ui_focused, l);
+    if let Some(reg) = l.sessions.as_ref() {
+        if reg
+            .sessions
+            .iter()
+            .any(|s| s.key == focused && s.mode != "tui")
+        {
+            return Some((addr.to_string(), focused, false));
+        }
+        if let Some(gui) = reg
+            .sessions
+            .iter()
+            .find(|s| s.key == reg.root && s.mode != "tui")
+            .or_else(|| reg.sessions.iter().find(|s| s.mode != "tui"))
+        {
+            return Some((addr.to_string(), gui.key, true));
+        }
+        if reg.sessions.is_empty() {
+            return Some((addr.to_string(), focused, false));
+        }
+        return None;
+    }
+    if l.agent.trim().eq_ignore_ascii_case("shell") {
+        None
+    } else {
+        Some((addr.to_string(), focused, false))
+    }
+}
+
+pub(crate) fn import_action_to_active_chat(
+    shell: &mut VpShell,
+    action_id: &str,
+    action_text: &str,
+    window: &mut Window,
+    cx: &mut Context<VpShell>,
+) {
+    let Some((lane, session_key, switch_ui_focus)) =
+        resolve_import_chat_session(&shell.ui.sidebar_state, &shell.ui_focused_session)
+    else {
+        return;
+    };
+    if switch_ui_focus {
+        shell.click_session_tab(
+            lane.clone(),
+            session_key,
+            super::workspace_panes::TabClick::Solo,
+            cx,
+        );
+    }
+    let chat_input = shell.chat_input_for(&lane, session_key, cx);
+    let existing = chat_input.read(cx).text().to_string();
+    let merged = append_action_to_draft(&existing, action_id, action_text);
+    chat_input.update(cx, |input, cx| {
+        input.set_text(merged, window, cx);
+    });
+    shell.select_section(super::NavSection::Lanes, cx);
+    let focus_handle = chat_input.read(cx).focus_handle(cx);
+    window.focus(&focus_handle, cx);
+    cx.notify();
+}
+
 pub(crate) fn append_captured_action(
     existing: &[ActionItem],
     text: &str,
@@ -442,29 +772,33 @@ fn save_quick_capture(shell: &mut VpShell, window: &mut Window, cx: &mut Context
         return;
     };
     let atlas_id = target_atlas.id.clone();
+    if persist_capture(shell, &raw_text, &atlas_id).is_some() {
+        shell
+            .actions_panel
+            .capture_input
+            .update(cx, |input, cx| input.set_text("", window, cx));
+        cx.notify();
+    }
+}
+
+/// 全体 Actions と repo カードの追加を同じ snapshot に合流させる。
+pub(crate) fn persist_capture(shell: &mut VpShell, text: &str, atlas_id: &str) -> Option<String> {
+    let act = &shell.ui.sidebar_state.activity;
     let scope = act.actions_scope.clone();
     let current = effective_actions(
         &act.actions,
         &shell.actions_panel.optimistic_done,
         &shell.actions_panel.pending_captures,
     );
-    let Some((next_items, created)) =
-        append_captured_action(&current, &raw_text, &atlas_id, new_local_action_id())
-    else {
-        return;
-    };
+    let (next_items, created) =
+        append_captured_action(&current, text, atlas_id, new_local_action_id())?;
+    let id = created.id.clone();
     shell.actions_panel.pending_captures.push(created);
-    shell
-        .actions_panel
-        .capture_input
-        .update(cx, |input, cx| input.set_text("", window, cx));
-
-    let persist_msg = build_actions_persist_ipc(&scope, &next_items);
-    shell.send_sidebar_ipc(&persist_msg);
-    cx.notify();
+    shell.send_sidebar_ipc(&build_actions_persist_ipc(&scope, &next_items));
+    Some(id)
 }
 
-fn trigger_actions_refresh(shell: &mut VpShell, cx: &mut Context<VpShell>) {
+pub(crate) fn trigger_actions_refresh(shell: &mut VpShell, cx: &mut Context<VpShell>) {
     let req = shell.actions_panel.next_refresh_req();
     let msg = serde_json::json!({
         "t": "actions:refresh",
@@ -475,7 +809,11 @@ fn trigger_actions_refresh(shell: &mut VpShell, cx: &mut Context<VpShell>) {
     cx.notify();
 }
 
-fn toggle_item_done_and_persist(shell: &mut VpShell, item_id: String, cx: &mut Context<VpShell>) {
+pub(crate) fn toggle_item_done_and_persist(
+    shell: &mut VpShell,
+    item_id: String,
+    cx: &mut Context<VpShell>,
+) {
     let act = &shell.ui.sidebar_state.activity;
     let scope = act.actions_scope.clone();
     let current = effective_actions(
@@ -505,6 +843,10 @@ pub(crate) fn creo_capture_empty_hint(creo_valid: bool) -> &'static str {
 
 pub(crate) const CREO_UNLINKED_NOTICE: &str =
     "Creo Memories 未連携のため Actions を取得できません。";
+/// `Actions` ペイン上部から `Lanes` へ戻るボタンの Phosphor 単色ベクターアイコン。
+pub(crate) const ACTIONS_BACK_TO_LANES_ICON: CreoIconName = CreoIconName::ArrowLeft;
+/// 未完了 Action を Chat Composer へ取り込むボタンの Phosphor 単色ベクターアイコン。
+pub(crate) const ACTION_IMPORT_TO_CHAT_ICON: CreoIconName = CreoIconName::Chat;
 
 pub(crate) fn creo_auth_cta_label(in_flight: Option<&str>, state: &str) -> &'static str {
     if in_flight == Some("creo") {
@@ -650,6 +992,7 @@ pub(crate) fn render_actions_panel(shell: &VpShell, cx: &mut Context<VpShell>) -
         filter_block = filter_block.child(
             CreoSelect::new("actions-atlas-filter", atlas_labels, selected_filter_idx).on_select(
                 cx.listener(move |shell, idx: &usize, _win, cx| {
+                    shell.actions_panel.scoped_repo_notice = None;
                     shell.actions_panel.filter_atlas_id = if *idx == 0 {
                         None
                     } else {
@@ -660,6 +1003,17 @@ pub(crate) fn render_actions_panel(shell: &VpShell, cx: &mut Context<VpShell>) -
             ),
         );
     }
+    if let Some(notice) = shell.actions_panel.scoped_repo_notice.as_ref() {
+        filter_block = filter_block.child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child(SharedString::from(notice.clone())),
+        );
+    }
+
+    let can_import_to_chat =
+        resolve_import_chat_session(&shell.ui.sidebar_state, &shell.ui_focused_session).is_some();
 
     // --- Bucketed items list ---
     let atlas_name_map: HashMap<&str, &str> = act
@@ -828,6 +1182,72 @@ pub(crate) fn render_actions_panel(shell: &VpShell, cx: &mut Context<VpShell>) -
                 check_btn = check_btn.opacity(0.45);
             }
 
+            let import_btn = (!is_done).then(|| {
+                let import_id = item.id.clone();
+                let import_text = item.text.clone();
+                let hover_bg = to_rgba(theme.surface_bg_emphasis);
+                let hover_fg = to_rgba(theme.text_primary);
+                let mut btn = div()
+                    .id(SharedString::from(format!(
+                        "action-import-{bucket_id}-{item_idx}-{}",
+                        item.id
+                    )))
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(format!(
+                        "Import '{}' into chat composer",
+                        title
+                    )))
+                    .flex_shrink_0()
+                    .h(logical_px(20.0))
+                    .px(logical_px(6.0))
+                    .rounded(logical_px(tokens::RADIUS_XS))
+                    .flex()
+                    .items_center()
+                    .gap(logical_px(3.0))
+                    .text_size(logical_px(10.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(to_rgba(theme.text_secondary))
+                    .child(
+                        CreoIcon::new(ACTION_IMPORT_TO_CHAT_ICON)
+                            .size(CreoIconSize::Xs)
+                            .color(to_hsla(theme.text_secondary)),
+                    )
+                    .child("取り込む");
+                if can_import_to_chat {
+                    btn = btn
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                        .on_click(cx.listener(move |shell, _ev, window, cx| {
+                            import_action_to_active_chat(
+                                shell,
+                                &import_id,
+                                &import_text,
+                                window,
+                                cx,
+                            );
+                        }));
+                } else {
+                    btn = btn.opacity(0.4);
+                }
+                btn.into_any_element()
+            });
+
+            let right_cluster = (atlas_tag.is_some() || import_btn.is_some()).then(|| {
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(logical_px(4.0))
+                    .children(atlas_tag.map(|tag| {
+                        CreoPill::new(SharedString::from(tag))
+                            .variant(CreoPillVariant::Neutral)
+                            .size(CreoPillSize::S)
+                            .into_any_element()
+                    }))
+                    .children(import_btn)
+                    .into_any_element()
+            });
+
             let row = CreoSurface::new()
                 .elevation(SurfaceElevation::Card)
                 .padding(SurfacePadding::Xs)
@@ -860,17 +1280,41 @@ pub(crate) fn render_actions_panel(shell: &VpShell, cx: &mut Context<VpShell>) -
                                 .child(SharedString::from(title)),
                         ),
                 )
-                .children(atlas_tag.map(|tag| {
-                    CreoPill::new(SharedString::from(tag))
-                        .variant(CreoPillVariant::Neutral)
-                        .size(CreoPillSize::S)
-                }));
+                .children(right_cluster);
 
             section = section.child(row);
         }
 
         list_elements.push(section.into_any_element());
     }
+
+    let back_hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let back_hover_fg = to_rgba(theme.text_primary);
+    let back_to_lanes_btn = div()
+        .id("actions-back-to-lanes")
+        .role(Role::Button)
+        .aria_label("Back to Lanes")
+        .flex_shrink_0()
+        .cursor_pointer()
+        .h(logical_px(22.0))
+        .px(logical_px(6.0))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .flex()
+        .items_center()
+        .gap(logical_px(3.0))
+        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(to_rgba(theme.text_secondary))
+        .hover(move |s| s.bg(back_hover_bg).text_color(back_hover_fg))
+        .on_click(cx.listener(|shell, _ev, _win, cx| {
+            shell.select_section(super::NavSection::Lanes, cx);
+        }))
+        .child(
+            CreoIcon::new(ACTIONS_BACK_TO_LANES_ICON)
+                .size(CreoIconSize::Xs)
+                .color(to_hsla(theme.text_secondary)),
+        )
+        .child("Lanes");
 
     let header = div()
         .w_full()
@@ -884,9 +1328,11 @@ pub(crate) fn render_actions_panel(shell: &VpShell, cx: &mut Context<VpShell>) -
         .gap(logical_px(tokens::SPACING_XS))
         .child(
             div()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap(logical_px(tokens::SPACING_XS))
+                .child(back_to_lanes_btn)
                 .child(
                     div()
                         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
@@ -1187,5 +1633,291 @@ mod tests {
             "Creo Memories と連携する"
         );
         assert_eq!(creo_auth_cta_label(None, ""), "Creo Memories と連携する");
+    }
+
+    // mem_1Ci6gTED4r5JnMDivWCFAA: Repo ヘッダー `Actions` 自動スコープ（ID / 名前大小文字非依存解決）& `取り込む` 整形
+    #[test]
+    fn resolve_atlas_by_spec_matches_id_and_case_insensitive_name_and_updates_filter_and_capture() {
+        let atlases = vec![
+            ActionAtlas {
+                id: "019cf83d-0302-7c32-8308-dfefa7394341".into(),
+                name: "vantage-point".into(),
+                path: "/vantage-point".into(),
+                writable: true,
+                ..Default::default()
+            },
+            ActionAtlas {
+                id: "atl_readonly_docs".into(),
+                name: "Chronista Docs".into(),
+                path: "/org/chronista-docs".into(),
+                writable: false,
+                ..Default::default()
+            },
+        ];
+
+        // 1. Exact ID match
+        assert_eq!(
+            resolve_atlas_by_spec(&atlases, "019cf83d-0302-7c32-8308-dfefa7394341")
+                .map(|a| a.id.as_str()),
+            Some("019cf83d-0302-7c32-8308-dfefa7394341")
+        );
+        // 2. Name match (exact & case-insensitive, matching `.vp.kdl` `creo { atlas "vantage-point" }`)
+        assert_eq!(
+            resolve_atlas_by_spec(&atlases, "vantage-point").map(|a| a.id.as_str()),
+            Some("019cf83d-0302-7c32-8308-dfefa7394341")
+        );
+        assert_eq!(
+            resolve_atlas_by_spec(&atlases, "Vantage-Point").map(|a| a.id.as_str()),
+            Some("019cf83d-0302-7c32-8308-dfefa7394341")
+        );
+        assert_eq!(
+            resolve_atlas_by_spec(&atlases, "chronista docs").map(|a| a.id.as_str()),
+            Some("atl_readonly_docs")
+        );
+        // 3. Path leaf slug match
+        assert_eq!(
+            resolve_atlas_by_spec(&atlases, "chronista-docs").map(|a| a.id.as_str()),
+            Some("atl_readonly_docs")
+        );
+        assert!(resolve_atlas_by_spec(&atlases, "unknown-atlas").is_none());
+        assert!(resolve_atlas_by_spec(&atlases, "   ").is_none());
+        assert!(resolve_atlas_by_spec(&atlases, "/").is_none());
+        assert!(resolve_atlas_by_spec(&atlases, "///").is_none());
+
+        // Writable Atlas sets both filter_atlas_id and capture_atlas_id
+        let rw_scope = compute_repo_actions_scope(
+            Ok(Some("vantage-point".into())),
+            &atlases,
+            Some("old-filter"),
+            Some("old-capture"),
+        );
+        assert_eq!(
+            rw_scope.filter_atlas_id.as_deref(),
+            Some("019cf83d-0302-7c32-8308-dfefa7394341")
+        );
+        assert_eq!(
+            rw_scope.capture_atlas_id.as_deref(),
+            Some("019cf83d-0302-7c32-8308-dfefa7394341")
+        );
+        assert_eq!(rw_scope.notice, None);
+
+        // Read-only Atlas sets filter_atlas_id while keeping previous capture_atlas_id intact
+        let ro_scope = compute_repo_actions_scope(
+            Ok(Some("Chronista Docs".into())),
+            &atlases,
+            None,
+            Some("019cf83d-0302-7c32-8308-dfefa7394341"),
+        );
+        assert_eq!(
+            ro_scope.filter_atlas_id.as_deref(),
+            Some("atl_readonly_docs")
+        );
+        assert_eq!(
+            ro_scope.capture_atlas_id.as_deref(),
+            Some("019cf83d-0302-7c32-8308-dfefa7394341")
+        );
+
+        // Unconfigured or unresolved repo keeps previous filter/capture and provides a guidance notice
+        let unconfigured =
+            compute_repo_actions_scope(Ok(None), &atlases, Some("prev-f"), Some("prev-c"));
+        assert_eq!(unconfigured.filter_atlas_id.as_deref(), Some("prev-f"));
+        assert_eq!(unconfigured.capture_atlas_id.as_deref(), Some("prev-c"));
+        assert!(unconfigured.notice.is_some());
+    }
+
+    #[test]
+    fn append_action_to_draft_formats_todo_and_preserves_existing_composer_draft() {
+        assert_eq!(ACTIONS_BACK_TO_LANES_ICON, CreoIconName::ArrowLeft);
+        assert_eq!(ACTION_IMPORT_TO_CHAT_ICON, CreoIconName::Chat);
+        assert_eq!(
+            append_action_to_draft("", "mem_1Ci6gTED", "  Keyline を揃える\n詳細メモ  "),
+            "Todo (mem_1Ci6gTED): Keyline を揃える\n詳細メモ"
+        );
+        assert_eq!(
+            append_action_to_draft("   \n ", "mem_123", "テスト追加"),
+            "Todo (mem_123): テスト追加"
+        );
+        assert_eq!(
+            append_action_to_draft("今の作業メモ   \n", "mem_456", "次の一手"),
+            "今の作業メモ\n\nTodo (mem_456): 次の一手"
+        );
+    }
+
+    #[test]
+    fn resolve_import_chat_session_picks_focused_gui_or_falls_back_to_gui_sibling() {
+        let mut state = crate::pane::SidebarState::default();
+        let mut ui_focused = HashMap::new();
+        assert_eq!(resolve_import_chat_session(&state, &ui_focused), None);
+
+        let lane: crate::daemon_wire::LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "lead", "key": "vp/lane/lead"},
+            "state": "running",
+            "sessions": {
+                "root": 1,
+                "focused": 1,
+                "sessions": [
+                    {"key": 1, "agent": "claude", "mode": "gui"},
+                    {"key": 2, "agent": "shell", "mode": "tui"}
+                ]
+            }
+        }))
+        .unwrap();
+        state.lanes_by_repo.insert("/repos/vp".into(), vec![lane]);
+        state.active_lane_address = Some("vp/lane/lead".into());
+
+        // GUI session focused -> direct import without pane focus switch
+        ui_focused.insert("vp/lane/lead".into(), 1);
+        assert_eq!(
+            resolve_import_chat_session(&state, &ui_focused),
+            Some(("vp/lane/lead".into(), 1, false))
+        );
+
+        // TUI console focused -> resolves sibling GUI session #1 and flags UI focus switch
+        ui_focused.insert("vp/lane/lead".into(), 2);
+        assert_eq!(
+            resolve_import_chat_session(&state, &ui_focused),
+            Some(("vp/lane/lead".into(), 1, true))
+        );
+
+        // TUI-only lane -> None (no Chat composer to import into)
+        let tui_only: crate::daemon_wire::LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "vp", "name": "shell-only", "key": "vp/lane/shell-only"},
+            "state": "running",
+            "sessions": {
+                "root": 1,
+                "focused": 1,
+                "sessions": [
+                    {"key": 1, "agent": "shell", "mode": "tui"}
+                ]
+            }
+        }))
+        .unwrap();
+        state
+            .lanes_by_repo
+            .insert("/repos/vp".into(), vec![tui_only]);
+        state.active_lane_address = Some("vp/lane/shell-only".into());
+        assert_eq!(resolve_import_chat_session(&state, &ui_focused), None);
+    }
+
+    #[test]
+    fn configured_repo_atlas_reads_and_validates_vp_kdl_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_str().unwrap();
+        let path = dir.path().join(".vp.kdl");
+        assert_eq!(configured_repo_atlas(repo), Ok(None));
+        std::fs::write(&path, "creo { atlas 42; }\n").unwrap();
+        assert!(configured_repo_atlas(repo).is_err());
+        std::fs::write(&path, "creo { atlas \"vantage-point\"; }\n").unwrap();
+        assert_eq!(
+            configured_repo_atlas(repo),
+            Ok(Some("vantage-point".into()))
+        );
+        // 複数所属は Primary（先頭）
+        std::fs::write(&path, "creo { atlas \"creo-memories\" \"plugins\"; }\n").unwrap();
+        assert_eq!(
+            configured_repo_atlas(repo),
+            Ok(Some("creo-memories".into()))
+        );
+        // 一部だけ不正なら残った Primary を使う。有効な所属が無いときだけ Err
+        std::fs::write(&path, "creo { atlas \"a,b\" \"plugins\"; }\n").unwrap();
+        assert_eq!(configured_repo_atlas(repo), Ok(Some("plugins".into())));
+        std::fs::write(&path, "creo { atlas \"a,b\"; }\n").unwrap();
+        assert!(configured_repo_atlas(repo).is_err());
+    }
+
+    #[test]
+    fn open_actions_count_for_atlas_id_counts_only_open_items_for_resolved_atlas() {
+        let mk = |id: &str, atlas_id: &str, done: bool| ActionItem {
+            id: id.into(),
+            atlas_id: Some(atlas_id.into()),
+            kind: None,
+            locked: None,
+            client_id: None,
+            text: id.into(),
+            done,
+            bucket: "nexts".into(),
+            order: id.into(),
+        };
+        let items = vec![
+            mk("1", "atl-vp", false),
+            mk("2", "atl-vp", true),
+            mk("3", "atl-creo", false),
+        ];
+        assert_eq!(open_actions_count_for_atlas_id(&items, None), None);
+        assert_eq!(open_actions_count_for_atlas_id(&items, Some("  ")), None);
+        assert_eq!(
+            open_actions_count_for_atlas_id(&items, Some("atl-vp")),
+            Some(1)
+        );
+        assert_eq!(
+            open_actions_count_for_atlas_id(&items, Some("atl-empty")),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn effective_repo_actions_atlas_spec_prefers_non_empty_local_and_falls_back_to_manifest() {
+        assert_eq!(
+            effective_repo_actions_atlas_spec(Some("atl-vp"), Err("bad kdl".into())),
+            Ok(Some("atl-vp".into()))
+        );
+        assert_eq!(
+            effective_repo_actions_atlas_spec(Some(""), Ok(Some("from-manifest".into()))),
+            Ok(Some("from-manifest".into())),
+            "ATLASES から外した PROCs の Repo でも .vp.kdl の Atlas で Actions ペインを開ける"
+        );
+        assert_eq!(
+            effective_repo_actions_atlas_spec(None, Ok(Some("from-manifest".into()))),
+            Ok(Some("from-manifest".into()))
+        );
+        assert_eq!(
+            effective_repo_actions_atlas_spec(
+                Some(" creo-memories , plugins"),
+                Ok(Some("from-manifest".into()))
+            ),
+            Ok(Some("creo-memories".into())),
+            "複数所属は Primary（先頭）で Actions をスコープする"
+        );
+    }
+
+    #[test]
+    fn compute_atlas_actions_scope_scopes_resolved_atlas_and_keeps_prev_when_unresolved() {
+        let writable = compute_atlas_actions_scope(
+            Some("atl-vp"),
+            true,
+            "Vantage Point",
+            Some("prev-f"),
+            Some("prev-c"),
+        );
+        assert_eq!(
+            writable,
+            RepoActionsScope {
+                filter_atlas_id: Some("atl-vp".into()),
+                capture_atlas_id: Some("atl-vp".into()),
+                notice: None,
+            }
+        );
+
+        let readonly = compute_atlas_actions_scope(
+            Some("atl-ro"),
+            false,
+            "Read Only",
+            Some("prev-f"),
+            Some("prev-c"),
+        );
+        assert_eq!(readonly.filter_atlas_id.as_deref(), Some("atl-ro"));
+        assert_eq!(readonly.capture_atlas_id.as_deref(), Some("prev-c"));
+        assert_eq!(readonly.notice, None);
+
+        let unresolved =
+            compute_atlas_actions_scope(None, false, "Ghost Atlas", Some("prev-f"), Some("prev-c"));
+        assert_eq!(unresolved.filter_atlas_id.as_deref(), Some("prev-f"));
+        assert_eq!(unresolved.capture_atlas_id.as_deref(), Some("prev-c"));
+        assert!(
+            unresolved
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Ghost Atlas"))
+        );
     }
 }

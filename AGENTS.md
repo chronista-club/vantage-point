@@ -361,7 +361,7 @@ Luau は `vp midi scripts list|eject|check`、nanoKONTROL2 は `vp midi nanokont
 
 - 環境の事実: `config.kdl`（人が編集、VP は書き戻さない）。
 - ユーザーの好み: `settings.kdl`（daemon が書き手、CLI / GUI は操作を依頼）。
-- 開いている repo: `repos.kdl`（VP が書く）。GUI 固有設定は `vp-app.toml`。
+- 開いている repo: `repos.kdl`（VP が書く）。GUI 固有設定は `vp-app.kdl`（旧 `vp-app.toml` は初回起動で自動移行）。
 - federation は `config.kdl` の `hub-addr`、開発時の override は `CHRONISTA_HUB_ADDR`。
   未設定なら machine-local。状態は `vp daemon status` または health 応答で確認する。
 

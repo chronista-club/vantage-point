@@ -12,6 +12,10 @@ pub(crate) struct BoardContext<'a> {
 
 const BOARD_PANE_ID: &str = "board";
 const BOARD_CAPACITY: usize = 50;
+/// 1 lane の Board で wire に載せる `image` thumb の合計上限（4 MiB）。
+/// Unison の 1 メッセージ 8 MiB 上限を複数画像ピンでも絶対に超えさせないための予算。
+/// 新しい item を優先して thumb を残し、予算超過分の古い image item は `source_path` を保ったまま thumb を落とす。
+const MAX_BOARD_IMAGE_THUMBS_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
 fn board_key(scope: Option<&str>, lane: Option<&str>) -> (String, String, Option<String>) {
     if scope == Some("proj") {
@@ -30,11 +34,16 @@ fn board_key(scope: Option<&str>, lane: Option<&str>) -> (String, String, Option
     ("lane".to_string(), lane_name, broadcast_lane)
 }
 
-fn content_to_parts(content: &Content) -> Option<(&'static str, String)> {
+/// board item の (content_type, 本文, 元ファイル path)。url は board に貼らない。
+fn content_to_parts(content: &Content) -> Option<(&'static str, String, Option<String>)> {
     match content {
-        Content::Markdown(s) => Some(("markdown", s.clone())),
-        Content::Html(s) => Some(("html", s.clone())),
-        Content::Log(s) => Some(("text", s.clone())),
+        Content::Markdown(s) => Some(("markdown", s.clone(), None)),
+        Content::Html(s) => Some(("html", s.clone(), None)),
+        Content::Log(s) => Some(("text", s.clone(), None)),
+        Content::Drawio { xml, source_path } => Some(("drawio", xml.clone(), source_path.clone())),
+        Content::Image { source_path, thumb } => {
+            Some(("image", thumb.clone(), source_path.clone()))
+        }
         Content::Url(_) => None,
     }
 }
@@ -44,7 +53,26 @@ fn normalize_board_content_type(ct: &str) -> Option<&'static str> {
         "markdown" => Some("markdown"),
         "html" => Some("html"),
         "log" | "text" => Some("text"),
+        "drawio" => Some("drawio"),
+        "image" => Some("image"),
         _ => None,
+    }
+}
+
+/// wire 送出前に `image` item の thumb 合計バイト数を `max_bytes` 以内へ収める（calculation）。
+/// 先頭（最新）から順に予算を割り当て、収まらない古い image item は `source_path` を残して `content` を空にする。
+fn cap_image_thumbs(items: &mut [BoardItem], max_bytes: usize) {
+    let mut used = 0usize;
+    for item in items.iter_mut() {
+        if item.content_type != "image" || item.content.is_empty() {
+            continue;
+        }
+        let len = item.content.len();
+        if used.saturating_add(len) <= max_bytes {
+            used += len;
+        } else {
+            item.content.clear();
+        }
     }
 }
 
@@ -53,10 +81,11 @@ fn extract_stack(rec: Option<&serde_json::Value>) -> (Vec<BoardItem>, Option<Str
         return (Vec::new(), None);
     };
     let stack = rec.get("stack");
-    let items = stack
+    let mut items = stack
         .and_then(|s| s.get("items"))
         .and_then(|v| serde_json::from_value::<Vec<BoardItem>>(v.clone()).ok())
         .unwrap_or_default();
+    cap_image_thumbs(&mut items, MAX_BOARD_IMAGE_THUMBS_TOTAL_BYTES);
     let cursor = stack
         .and_then(|s| s.get("cursor"))
         .and_then(|v| v.as_str())
@@ -104,15 +133,29 @@ pub(crate) async fn handle_canvas_command(
             scope,
             ..
         } => {
-            let Some((content_type, content_str)) = content_to_parts(&content) else {
+            let Some((content_type, content_str, source_path)) = content_to_parts(&content) else {
                 return Ok(
                     serde_json::json!({"status": "skipped", "reason": "unsupported content"}),
                 );
             };
+            match content_type {
+                "drawio" => {
+                    if let Some(path) = source_path.as_deref() {
+                        crate::commands::pane::check_drawio_source_path(path)?;
+                    }
+                }
+                "image" => {
+                    if let Some(path) = source_path.as_deref() {
+                        crate::commands::pane::check_image_source_path(path)?;
+                    }
+                    crate::commands::pane::check_image_thumb(&content_str)?;
+                }
+                _ => {}
+            }
             let (board_scope, lane_name, bc_lane) = board_key(scope.as_deref(), lane.as_deref());
             let created_at = chrono::Utc::now().to_rfc3339();
             let id = uuid::Uuid::new_v4().to_string();
-            let item = serde_json::json!({
+            let mut item = serde_json::json!({
                 "id": id,
                 "content": content_str,
                 "contentType": content_type,
@@ -120,6 +163,9 @@ pub(crate) async fn handle_canvas_command(
                 "createdAt": created_at,
                 "updatedAt": created_at,
             });
+            if let Some(path) = source_path {
+                item["sourcePath"] = serde_json::Value::String(path);
+            }
             vpdb.append_board_item(
                 ctx.repo_dir,
                 &board_scope,
@@ -237,12 +283,15 @@ pub(crate) async fn handle_board_update(
         Some(ct) => normalize_board_content_type(ct)
             .ok_or_else(|| {
                 format!(
-                    "board_update: content_type '{}' は board 非対応（markdown / html / log のみ）",
+                    "board_update: content_type '{}' は board 非対応（markdown / html / log / drawio / image のみ）",
                     ct
                 )
             })?
             .to_string(),
     };
+    if content_type == "image" {
+        crate::commands::pane::check_image_thumb(&content)?;
+    }
     vpdb.update_board_item(
         ctx.repo_dir,
         &board_scope,
@@ -421,6 +470,232 @@ mod tests {
             rx.try_recv().is_err(),
             "degrade では何も broadcast しない（no-op）"
         );
+    }
+
+    /// drawio は XML 本文と元ファイルの path を持って貼られ、board_update を経ても path を失わない。
+    #[tokio::test]
+    async fn drawio_show_keeps_source_path_through_update() {
+        use crate::db::VpDb;
+        use crate::repo::state::build_test_app_state_with;
+        use crate::repo::unison_server::dispatch_repo_method;
+        use std::sync::Arc;
+
+        let db = Arc::new(VpDb::connect_mem().await.unwrap());
+        let state = build_test_app_state_with("/repos/vp", Some(db)).await;
+
+        let show = serde_json::json!({
+            "type": "show", "pane_id": "main",
+            "content": { "drawio": { "xml": "<mxfile/>", "source_path": "/repos/vp/docs/a.drawio" } },
+            "append": false, "title": "a.drawio"
+        });
+        let res = dispatch_repo_method(&state, "show", show)
+            .await
+            .expect("show drawio");
+        let id = res["id"].as_str().expect("id").to_string();
+
+        let read = dispatch_repo_method(&state, "read_board", serde_json::json!({}))
+            .await
+            .expect("read_board");
+        assert_eq!(read["items"][0]["contentType"], "drawio");
+        assert_eq!(read["items"][0]["content"], "<mxfile/>");
+        assert_eq!(read["items"][0]["sourcePath"], "/repos/vp/docs/a.drawio");
+
+        dispatch_repo_method(
+            &state,
+            "board_update",
+            serde_json::json!({ "id": id, "content": "<mxfile><diagram/></mxfile>", "content_type": "drawio" }),
+        )
+        .await
+        .expect("board_update drawio");
+        let read2 = dispatch_repo_method(&state, "read_board", serde_json::json!({}))
+            .await
+            .expect("read_board 2");
+        assert_eq!(read2["items"][0]["contentType"], "drawio");
+        assert_eq!(
+            read2["items"][0]["sourcePath"], "/repos/vp/docs/a.drawio",
+            "board_update は元ファイルの path を落とさない"
+        );
+    }
+
+    /// source_path は絶対 path の `.drawio` 系だけ受ける（agent が任意の path を Board 経由で GUI に開かせない）。
+    #[tokio::test]
+    async fn drawio_show_rejects_non_drawio_or_relative_source_path() {
+        use crate::db::VpDb;
+        use crate::repo::state::build_test_app_state_with;
+        use crate::repo::unison_server::dispatch_repo_method;
+        use std::sync::Arc;
+
+        let db = Arc::new(VpDb::connect_mem().await.unwrap());
+        let state = build_test_app_state_with("/repos/vp", Some(db)).await;
+        let ok = serde_json::json!({
+            "type": "show", "pane_id": "main",
+            "content": { "markdown": "keep" }, "append": false
+        });
+        dispatch_repo_method(&state, "show", ok)
+            .await
+            .expect("show markdown");
+        for bad in ["/Applications/Evil.app", "/tmp/x.command", "docs/a.drawio"] {
+            let show = serde_json::json!({
+                "type": "show", "pane_id": "main",
+                "content": { "drawio": { "xml": "<mxfile/>", "source_path": bad } },
+                "append": false
+            });
+            assert!(
+                dispatch_repo_method(&state, "show", show).await.is_err(),
+                "{bad} は拒否する"
+            );
+        }
+        let read = dispatch_repo_method(&state, "read_board", serde_json::json!({}))
+            .await
+            .expect("read_board");
+        assert_eq!(
+            read["items"].as_array().map(Vec::len),
+            Some(1),
+            "拒否した item は残さない"
+        );
+    }
+
+    #[tokio::test]
+    async fn image_show_persists_and_reads_back() {
+        use crate::db::VpDb;
+        use crate::repo::state::build_test_app_state_with;
+        use crate::repo::unison_server::dispatch_repo_method;
+        use std::sync::Arc;
+
+        let db = Arc::new(VpDb::connect_mem().await.unwrap());
+        let state = build_test_app_state_with("/repos/vp", Some(db)).await;
+
+        let show = serde_json::json!({
+            "type": "show", "pane_id": "main",
+            "content": { "image": {
+                "source_path": "/tmp/shot.png",
+                "thumb": "data:image/png;base64,AAAA"
+            } },
+            "append": false, "title": "shot.png"
+        });
+        let res = dispatch_repo_method(&state, "show", show)
+            .await
+            .expect("show image");
+        assert!(res["id"].as_str().is_some());
+
+        let read = dispatch_repo_method(&state, "read_board", serde_json::json!({}))
+            .await
+            .expect("read_board");
+        assert_eq!(read["items"][0]["contentType"], "image");
+        assert_eq!(read["items"][0]["content"], "data:image/png;base64,AAAA");
+        assert_eq!(read["items"][0]["sourcePath"], "/tmp/shot.png");
+    }
+
+    #[tokio::test]
+    async fn image_show_rejects_bad_source_path_or_oversized_thumb() {
+        use crate::db::VpDb;
+        use crate::repo::state::build_test_app_state_with;
+        use crate::repo::unison_server::dispatch_repo_method;
+        use std::sync::Arc;
+
+        let db = Arc::new(VpDb::connect_mem().await.unwrap());
+        let state = build_test_app_state_with("/repos/vp", Some(db)).await;
+
+        let bad_cases = [
+            serde_json::json!({
+                "type": "show", "pane_id": "main",
+                "content": { "image": { "source_path": "rel/shot.png", "thumb": "data:image/png;base64,AAAA" } },
+                "append": false
+            }),
+            serde_json::json!({
+                "type": "show", "pane_id": "main",
+                "content": { "image": { "source_path": "/tmp/evil.command", "thumb": "data:image/png;base64,AAAA" } },
+                "append": false
+            }),
+            serde_json::json!({
+                "type": "show", "pane_id": "main",
+                "content": { "image": { "source_path": "/tmp/shot.png", "thumb": "not-a-data-uri" } },
+                "append": false
+            }),
+            serde_json::json!({
+                "type": "show", "pane_id": "main",
+                "content": { "image": {
+                    "source_path": "/tmp/shot.png",
+                    "thumb": format!("data:image/png;base64,{}", "A".repeat(crate::commands::pane::MAX_BOARD_IMAGE_THUMB_BYTES))
+                } },
+                "append": false
+            }),
+        ];
+        for bad in bad_cases {
+            assert!(
+                dispatch_repo_method(&state, "show", bad).await.is_err(),
+                "不正な image show は拒否する"
+            );
+        }
+    }
+
+    #[test]
+    fn cap_image_thumbs_keeps_newest_within_budget_and_preserves_source_path() {
+        use super::{BoardItem, cap_image_thumbs};
+        let mut items = vec![
+            BoardItem {
+                id: "new".into(),
+                content: "a".repeat(300),
+                content_type: "image".into(),
+                title: None,
+                created_at: "t3".into(),
+                updated_at: None,
+                source_path: Some("/tmp/new.png".into()),
+            },
+            BoardItem {
+                id: "md".into(),
+                content: "x".repeat(500),
+                content_type: "markdown".into(),
+                title: None,
+                created_at: "t2".into(),
+                updated_at: None,
+                source_path: None,
+            },
+            BoardItem {
+                id: "old".into(),
+                content: "b".repeat(300),
+                content_type: "image".into(),
+                title: None,
+                created_at: "t1".into(),
+                updated_at: None,
+                source_path: Some("/tmp/old.png".into()),
+            },
+        ];
+        cap_image_thumbs(&mut items, 400);
+        assert_eq!(items[0].content.len(), 300, "新しい image thumb は残す");
+        assert_eq!(items[1].content.len(), 500, "markdown は触らない");
+        assert!(
+            items[2].content.is_empty(),
+            "予算超過の古い image thumb は落とす"
+        );
+        assert_eq!(
+            items[2].source_path.as_deref(),
+            Some("/tmp/old.png"),
+            "source_path は保つ"
+        );
+    }
+
+    /// path 無しの markdown item は sourcePath を wire に出さない（旧 consumer の形を保つ）。
+    #[tokio::test]
+    async fn markdown_item_omits_source_path() {
+        use crate::db::VpDb;
+        use crate::repo::state::build_test_app_state_with;
+        use crate::repo::unison_server::dispatch_repo_method;
+        use std::sync::Arc;
+
+        let db = Arc::new(VpDb::connect_mem().await.unwrap());
+        let state = build_test_app_state_with("/repos/vp", Some(db)).await;
+        let show = serde_json::json!({
+            "type": "show", "pane_id": "main",
+            "content": { "markdown": "x" }, "append": false
+        });
+        dispatch_repo_method(&state, "show", show)
+            .await
+            .expect("show");
+        let read = dispatch_repo_method(&state, "read_board", serde_json::json!({}))
+            .await
+            .expect("read_board");
+        assert!(read["items"][0].get("sourcePath").is_none());
     }
 
     #[tokio::test]

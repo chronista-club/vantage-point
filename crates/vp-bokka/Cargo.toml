@@ -20,8 +20,17 @@ serde_json = { workspace = true }
 sha2 = "0.11"
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tracing = { workspace = true }
+url = "2"
 vp-paths = { path = "../vp-paths" }
 
 [dev-dependencies]
 axum = { workspace = true }
 tempfile = "3"
+
+# target 別の依存は最末尾にまとめる（Windows CI の回帰を防ぐ規約）。vantage-point / vp-chains と同じ版。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Threading"] }

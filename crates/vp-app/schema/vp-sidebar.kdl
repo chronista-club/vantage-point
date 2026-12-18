@@ -48,6 +48,12 @@ protocol "sidebar" version="1.0.0" {
         }
         // sidebar の repo 追加ボタン (fieldless)
         request "repo:add" {}
+        // Lanes `ATLASES` への昇格のローカル設定（repos.kdl の `atlas` 属性、daemon `repos/set_atlas`）。
+        // atlas 省略 = `.vp.kdl` の creo { atlas } に戻す / "" = 明示的に解除 / それ以外 = その Atlas 指定で昇格
+        request "repo:set_atlas" {
+            field "path" type="string"
+            field "atlas" type="string" optional=#true
+        }
         // Lane row click → main area に対応 pane を表示
         request "lane:select" {
             field "path" type="string"
@@ -153,7 +159,7 @@ protocol "sidebar" version="1.0.0" {
         // `wire:fetch` と同じ流儀 — 開いた時に取りに行き、常時 push はしない）。
         request "settings:fetch" {}
         // 設定の保存。**変えた field だけ**を送る（省略 = 不変）。Rust 側が
-        // `vp-app.toml` へ atomic に書き、確定値を `settings:result` で push back する
+        // `vp-app.kdl` へ atomic に書き、確定値を `settings:result` で push back する
         // （楽観更新の巻き戻しを client に持たせない）。
         request "settings:save" {
             field "developer_mode" type="bool" optional=#true
@@ -274,11 +280,11 @@ protocol "sidebar" version="1.0.0" {
         // 設定の現在値（`settings:fetch` / `settings:save` / `settings:pick_repo_root` の戻り、
         // doc 59 P1）。
         //
-        // - `developer_mode` = **実効値**（env > vp-app.toml > debug_assertions の解決後）
+        // - `developer_mode` = **実効値**（env > vp-app.kdl > debug_assertions の解決後）
         // - `developer_mode_locked` = `VP_DEVELOPER_MODE` で固定されている（= 設定ページで
         //   変えても効かない）。UI はこの時 toggle を無効化する — 「押しても効かない
         //   選択肢を並べない」ため
-        // - `default_repo_root` = vp-app.toml の明示値（未設定なら省略）
+        // - `default_repo_root` = vp-app.kdl の明示値（未設定なら省略）
         // - `resolved_repo_root` = 明示値が無い時に**実際に使われる**パス
         //   （`resolve_default_repo_root` の推定結果）。空欄の入力欄に placeholder として
         //   出し、「空だが実際はここ」を見せる

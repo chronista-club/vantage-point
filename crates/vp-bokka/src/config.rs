@@ -69,6 +69,10 @@ impl PinEntry {
 pub struct BokkaConfig {
     #[kdl(children, name = "pin")]
     pub pins: Vec<PinEntry>,
+    /// 歩荷くんに任せる役割の ON / OFF（[`crate::roles`]）。無い役割は既定 ON。
+    #[kdl(children, name = "role")]
+    #[serde(default)]
+    pub roles: Vec<crate::roles::RoleEntry>,
 }
 
 impl BokkaConfig {
@@ -80,6 +84,7 @@ impl BokkaConfig {
                 .iter()
                 .map(|id| PinEntry::new(*id, None))
                 .collect(),
+            roles: Vec::new(),
         }
     }
 
@@ -110,7 +115,16 @@ impl BokkaConfig {
                 deduped.push(normalized);
             }
         }
-        Ok(Self { pins: deduped })
+        // 役割は未知の id を捨てて 1 役割 1 行にそろえる（後勝ち）。
+        let roles = if raw.roles.is_empty() {
+            Vec::new()
+        } else {
+            crate::roles::RoleStates::from_entries(&raw.roles).to_entries()
+        };
+        Ok(Self {
+            pins: deduped,
+            roles,
+        })
     }
 
     /// 整形済み KDL 文字列へシリアライズする。
@@ -173,8 +187,15 @@ pub struct UnpinResult {
 /// 既に存在し `force == false` の場合は上書きせず `already_exists: true` を返す。
 pub fn init_config(path: &Path, force: bool) -> Result<InitResult> {
     let existed = path.exists();
-    if existed && !force {
-        let existing = BokkaConfig::load(path)?.unwrap_or_default();
+    let existing = if existed {
+        BokkaConfig::load(path).ok().flatten()
+    } else {
+        None
+    };
+    // 役割だけ書かれたファイル（World Peek のトグルで作られる）は pin が空なので、既定 pin を足してよい。
+    let has_pins = existing.as_ref().is_some_and(|c| !c.pins.is_empty());
+    if existed && !force && (has_pins || existing.is_none()) {
+        let existing = existing.unwrap_or_default();
         return Ok(InitResult {
             path: path.to_path_buf(),
             created: false,
@@ -183,7 +204,9 @@ pub fn init_config(path: &Path, force: bool) -> Result<InitResult> {
             pins: existing.pins,
         });
     }
-    let cfg = BokkaConfig::default_preset();
+    let mut cfg = BokkaConfig::default_preset();
+    // 役割の ON / OFF は pin の初期化で失わない。
+    cfg.roles = existing.map(|c| c.roles).unwrap_or_default();
     cfg.save_atomic(path)?;
     Ok(InitResult {
         path: path.to_path_buf(),

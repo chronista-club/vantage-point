@@ -165,6 +165,16 @@ impl DaemonControl {
         Ok(())
     }
 
+    /// Lanes `ATLASES` 昇格のローカル設定（`None` = `.vp.kdl` に戻す、`Some("")` = 解除、それ以外 = 昇格）。
+    pub async fn set_repo_atlas(&self, repo_path: &str, atlas: Option<&str>) -> Result<()> {
+        self.control(
+            "repos/set_atlas",
+            serde_json::json!({ "path": repo_path, "atlas": atlas }),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn stop_process(&self, repo_name: &str) -> Result<()> {
         self.control("repos/stop", serde_json::json!({ "name": repo_name }))
             .await?;

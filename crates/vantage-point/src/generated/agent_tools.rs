@@ -26,6 +26,10 @@ pub struct WireSendParams {
         description = "If set, this message is a reply within the existing thread of the given message ID (a wire message id returned by a previous wire_send / wire_recv). If omitted, a new thread is started."
     )]
     pub reply_to: Option<String>,
+    #[schemars(
+        description = "Optional sender identity override (e.g. 'agy@JCt' or 'ses_...' when sending or replying as an individual session). Omit to send as this lane."
+    )]
+    pub from: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -62,6 +66,10 @@ pub struct WireAckParams {
         description = "The wire message id (returned by wire_recv) to acknowledge. Ack the message after you have actually handled it."
     )]
     pub message_id: String,
+    #[schemars(
+        description = "Optional target lane/agent alias (e.g. 'agy@JCt', 'ses_...', 'agent@creo-memories'). Omit to acknowledge as this lane."
+    )]
+    pub agent_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -161,17 +169,7 @@ impl VantageMcp {
         &self,
         rmcp::handler::server::wrapper::Parameters(params): rmcp::handler::server::wrapper::Parameters<WireAckParams>,
     ) -> Result<CallToolResult, McpError> {
-        let __self_lane = self.self_lane.from_address()?;
-        let payload = serde_json::json!({
-            "agent": __self_lane,
-            "message_id": params.message_id,
-        });
-        let resp = self.quic_call("wire_ack", payload).await?;
-        Ok(CallToolResult::success(vec![
-            rmcp::model::ContentBlock::text(
-                serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "null".to_string()),
-            ),
-        ]))
+        self.wire_ack_impl(params).await
     }
 
     #[tool(

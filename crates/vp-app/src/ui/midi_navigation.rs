@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use creo_ui_gpui::{CreoAppThemeExt, EditorMode};
+use creo_ui_gpui::EditorMode;
 use gpui::{App, Context};
 use serde_json::{Value, json};
 
@@ -403,6 +403,17 @@ pub fn resolve_select_pin(
 /// Step relative to the active lane in CURRENTs order without wrapping past the ends.
 #[must_use]
 pub fn resolve_step_lane(state: &SidebarState, delta: i64) -> Option<PinLaneTarget> {
+    resolve_step_lane_from(state, state.active_lane_address.as_deref(), delta)
+}
+
+/// [`resolve_step_lane`] の起点 Lane を明示する版。Devices 表示中は `active_lane_address` が空になるので、
+/// Lane Rack は「Devices に入る直前の Lane」を起点に渡す。
+#[must_use]
+pub fn resolve_step_lane_from(
+    state: &SidebarState,
+    from: Option<&str>,
+    delta: i64,
+) -> Option<PinLaneTarget> {
     if delta == 0 {
         return None;
     }
@@ -410,10 +421,7 @@ pub fn resolve_step_lane(state: &SidebarState, delta: i64) -> Option<PinLaneTarg
     if lanes.is_empty() {
         return None;
     }
-    let active_idx = state
-        .active_lane_address
-        .as_deref()
-        .and_then(|addr| lanes.iter().position(|l| l.address == addr));
+    let active_idx = from.and_then(|addr| lanes.iter().position(|l| l.address == addr));
     let dest_idx = match active_idx {
         None => {
             if delta > 0 {
@@ -600,6 +608,28 @@ pub fn build_fleet_feedback(
     })
 }
 
+/// MIDI `toggle_editor` の判定結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InspectorToggleAction {
+    /// R-Peek Inspector を開き Editor Mode On にする
+    Open,
+    /// Editor Mode Off にし、R-Peek Inspector を閉じる
+    Close,
+}
+
+/// R-Peek Inspector タブの開閉と Editor Mode から `toggle_editor` の次アクションを決める（calculation）。
+#[must_use]
+pub(crate) const fn inspector_toggle_action(
+    inspector_open: bool,
+    editor_mode: EditorMode,
+) -> InspectorToggleAction {
+    if inspector_open || matches!(editor_mode, EditorMode::On) {
+        InspectorToggleAction::Close
+    } else {
+        InspectorToggleAction::Open
+    }
+}
+
 impl VpShell {
     pub(crate) fn select_midi_target_lane(
         &mut self,
@@ -614,7 +644,7 @@ impl VpShell {
     }
 
     pub(crate) fn select_pin_by_number(&mut self, slot_1_based: usize, cx: &mut Context<Self>) {
-        let theme = cx.creo_theme();
+        let theme = self.creo_theme(cx);
         let pins = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
         if let Some(target) = resolve_select_pin(&self.ui.sidebar_state, &pins, slot_1_based) {
             self.select_midi_target_lane(target, cx);
@@ -639,40 +669,33 @@ impl VpShell {
         target: PinLaneTarget,
         cx: &mut Context<Self>,
     ) {
-        let theme = cx.creo_theme();
+        let theme = self.creo_theme(cx);
         let pins = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
         if let Some(free_slot) = super::devices_panel::first_free_pin_slot(&pins) {
             self.set_midi_pin(free_slot, Some(target), cx);
         }
     }
 
-    /// MIDI の toggle_editor の入口。ステータスバーの Inspector ボタンと同じ判定で
-    /// R-Peek 内蔵 Inspector の開閉と Editor Mode を切り替える。
+    /// MIDI の toggle_editor の入口。R-Peek 内蔵 Inspector の開閉と Editor Mode を切り替える。
     pub(crate) fn toggle_editor_mode(&mut self, cx: &mut Context<Self>) {
-        match super::status_strip::current_inspector_ui_state(self, cx).action() {
-            super::status_strip::InspectorAction::Open => self.start_inspector(cx),
-            super::status_strip::InspectorAction::Close => self.stop_inspector(cx),
+        let inspector_open = self.rrail_ui.expanded(super::rrail::RrailTab::Inspector);
+        let editor_mode = self.editor_host.read(cx).mode();
+        match inspector_toggle_action(inspector_open, editor_mode) {
+            InspectorToggleAction::Open => self.start_inspector(cx),
+            InspectorToggleAction::Close => self.stop_inspector(cx),
         }
     }
 
     /// R-Peek の Inspector タブを開き、Editor Mode On に倒す（外部子プロセス起動は廃止）。
     pub(crate) fn start_inspector(&mut self, cx: &mut Context<Self>) {
-        let was_open = self.rrail_ui.open;
-        let changed = self.rrail_ui.active_tab != super::rrail::RrailTab::Inspector;
-        self.rrail_ui.open = true;
-        self.rrail_ui.active_tab = super::rrail::RrailTab::Inspector;
-        // ステータスバーと MIDI toggle_editor の主入口。タブが変わるか閉じていたら幅を合わせる。
-        if changed || !was_open {
-            self.apply_rrail_tab_width(was_open, cx);
-        }
-        self.persist_rrail_layout();
-        self.sync_rrail_subscriptions();
+        self.reveal_tool(super::rrail::RrailTab::Inspector, cx);
         let active_lane = self.ui.sidebar_state.active_lane_address.clone();
         self.inspector_view.update(cx, |view, cx| {
             view.note_vp_editor_mode_explicit(EditorMode::On);
             view.sync_shell_active_lane(active_lane.as_deref(), cx);
-            view.sync_lazy_hub(true, super::rrail::RrailTab::Inspector, EditorMode::On, cx);
+            let _ = view.sync_lazy_hub(true, super::rrail::RrailTab::Inspector, EditorMode::On, cx);
         });
+        self.sync_inspector_external_targets(true, cx);
         self.editor_host.update(cx, |host, cx| {
             host.set_mode(EditorMode::On, cx);
         });
@@ -688,12 +711,8 @@ impl VpShell {
         self.editor_host.update(cx, |host, cx| {
             host.set_mode(EditorMode::Off, cx);
         });
-        if self.rrail_ui.open && self.rrail_ui.active_tab == super::rrail::RrailTab::Inspector {
-            self.rrail_ui.open = false;
-            self.rrail_ui.drawer_resize_drag = None;
-            self.cancel_rrail_width_transition();
-            self.persist_rrail_layout();
-            self.sync_rrail_subscriptions();
+        if self.rrail_ui.contains(super::rrail::RrailTab::Inspector) {
+            self.remove_rrail_tool(super::rrail::RrailTab::Inspector, cx);
         }
         self.sync_midi_feedback(cx);
         cx.notify();
@@ -716,7 +735,7 @@ impl VpShell {
             self.midi_nav.clear_held();
             return;
         }
-        let theme = cx.creo_theme();
+        let theme = self.creo_theme(cx);
         let pins = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
         let Some(cmd) = self
             .midi_nav
@@ -755,7 +774,7 @@ impl VpShell {
             self.midi_nav.clear_held();
             return;
         }
-        let theme = cx.creo_theme();
+        let theme = self.creo_theme(cx);
         let pins = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
         if let Some(MidiUiCommand::AssignPin { slot, target }) = self
             .midi_nav
@@ -767,7 +786,7 @@ impl VpShell {
 
     pub(crate) fn sync_midi_feedback(&mut self, cx: &App) {
         let accepts = self.midi_target.accepts(self.runtime.window_id);
-        let theme = cx.creo_theme();
+        let theme = self.creo_theme(cx);
         let pins = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
         let editor_open = self.editor_host.read(cx).mode() == EditorMode::On;
         if let Some(feedback) = self.midi_nav.next_feedback_to_send(
@@ -797,6 +816,7 @@ mod tests {
             name: name.to_string(),
             expanded,
             state: status.map(str::to_string),
+            atlas: None,
         }
     }
 
@@ -1523,5 +1543,26 @@ mod tests {
         assert_eq!(fb["pads"][4]["filled"], json!(false));
         assert_eq!(fb["pads"][5]["filled"], json!(false));
         assert_eq!(fb["pads"][6]["filled"], json!(true));
+    }
+
+    // Memory: mem_1Ci5DPcraNqsGro5LcckCt
+    #[test]
+    fn inspector_toggle_action_opens_only_when_both_tab_and_editor_mode_are_off() {
+        assert_eq!(
+            inspector_toggle_action(false, EditorMode::Off),
+            InspectorToggleAction::Open
+        );
+        assert_eq!(
+            inspector_toggle_action(true, EditorMode::Off),
+            InspectorToggleAction::Close
+        );
+        assert_eq!(
+            inspector_toggle_action(false, EditorMode::On),
+            InspectorToggleAction::Close
+        );
+        assert_eq!(
+            inspector_toggle_action(true, EditorMode::On),
+            InspectorToggleAction::Close
+        );
     }
 }

@@ -42,6 +42,10 @@ pub struct ObservationTarget {
     pub lane: String,
     pub session: u32,
     pub engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
     pub conversation: Option<String>,
     pub source: Option<String>,
     pub availability: String,
@@ -85,7 +89,21 @@ pub fn list() -> Result<Vec<ObservationTarget>, String> {
 }
 
 pub fn inspect(target_id: &str) -> Result<ObservationInspection, String> {
-    inspect_in(&crate::config::vp_state_dir(), &home_dir()?, target_id)
+    inspect_query(Some(target_id), None, None)
+}
+
+pub fn inspect_query(
+    target: Option<&str>,
+    lane: Option<&str>,
+    session: Option<&str>,
+) -> Result<ObservationInspection, String> {
+    inspect_query_in(
+        &crate::config::vp_state_dir(),
+        &home_dir()?,
+        target,
+        lane,
+        session,
+    )
 }
 
 pub fn read(snapshot: &str, limit: usize) -> Result<ObservationPage, String> {
@@ -233,7 +251,7 @@ fn list_in(
     home: &std::path::Path,
 ) -> Result<Vec<ObservationTarget>, String> {
     let dir = state.join("conversation_sessions");
-    let entries = match std::fs::read_dir(dir) {
+    let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => Some(entries),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("session registry を列挙できません: {e}")),
@@ -247,6 +265,14 @@ fn list_in(
         let Some((repo, lane)) = name.split_once("__") else {
             continue;
         };
+        if vp_paths::LEGACY_ROOT_LANE_NAMES.contains(&lane)
+            && dir
+                .join(format!("{repo}__{}.json", vp_paths::ROOT_LANE_NAME))
+                .is_file()
+        {
+            // 新名 `__lead.json` と移行衝突残骸の旧名が併存しているときは現役の新名だけを列挙する。
+            continue;
+        }
         let raw = match std::fs::read(entry.path()) {
             Ok(raw) => raw,
             Err(_) => continue,
@@ -257,6 +283,14 @@ fn list_in(
                 Err(_) => continue,
             };
         for session in registry.sessions {
+            let session_id = session
+                .id
+                .is_valid()
+                .then(|| session.id.as_str().to_string());
+            let address = session
+                .id
+                .is_valid()
+                .then(|| session.id.address_for_agent(&session.agent));
             let key = TargetKey {
                 repo: repo.to_string(),
                 lane: lane.to_string(),
@@ -272,6 +306,8 @@ fn list_in(
                 lane: key.lane,
                 session: key.session,
                 engine: key.engine,
+                session_id,
+                address,
                 conversation: key.conversation,
                 source: None,
                 availability: "unsupported".into(),
@@ -317,6 +353,8 @@ fn list_in(
             lane: "unknown".into(),
             session: 0,
             engine: "opencode".into(),
+            session_id: None,
+            address: None,
             conversation: Some(id),
             source: Some(opencode_db.display().to_string()),
             availability: "readable_source_only".into(),
@@ -330,6 +368,8 @@ fn list_in(
                 lane: "service".into(),
                 session: 0,
                 engine: engine.into(),
+                session_id: None,
+                address: None,
                 conversation: None,
                 source: None,
                 availability: String::new(),
@@ -358,6 +398,8 @@ fn list_in(
             lane: "service".into(),
             session: 0,
             engine: engine.into(),
+            session_id: None,
+            address: None,
             conversation: None,
             source: Some(log.display().to_string()),
             availability: if log.is_file() {
@@ -414,6 +456,8 @@ fn append_vp_records(
                 lane: "unknown".into(),
                 session: 0,
                 engine: engine.into(),
+                session_id: None,
+                address: None,
                 conversation: Some(id.into()),
                 source: Some(path.display().to_string()),
                 availability: "readable_source_only".into(),
@@ -499,6 +543,8 @@ fn append_native_only(
                 lane: "unknown".into(),
                 session: 0,
                 engine: engine.into(),
+                session_id: None,
+                address: None,
                 conversation: Some(id),
                 source: Some(path.display().to_string()),
                 availability: "readable_source_only".into(),
@@ -508,24 +554,231 @@ fn append_native_only(
     Ok(())
 }
 
+fn find_target_by_handle(
+    targets: &[ObservationTarget],
+    handle: &crate::lane::session_registry::SessionHandle,
+) -> Result<ObservationTarget, String> {
+    use crate::lane::session_registry::SessionId;
+    let matched: Vec<&ObservationTarget> = targets
+        .iter()
+        .filter(|t| {
+            t.session_id
+                .as_deref()
+                .is_some_and(|sid| handle.matches_id_and_agent(&SessionId::from(sid), &t.engine))
+        })
+        .collect();
+    match matched.len() {
+        0 => Err(format!(
+            "target identity が現在の registry にありません: {handle}"
+        )),
+        1 => Ok(matched[0].clone()),
+        _ => {
+            let candidates: Vec<String> = matched
+                .into_iter()
+                .map(|t| {
+                    format!(
+                        "{}/{}#{} ({})",
+                        t.repo,
+                        t.lane,
+                        t.session,
+                        t.session_id.as_deref().unwrap_or("?")
+                    )
+                })
+                .collect();
+            Err(format!(
+                "セッション指定が複数候補に一致しました（より長い末尾コード `<agent>@<4〜6文字>` またはフル EntId `ses_...` で指定してください）: {}",
+                candidates.join(", ")
+            ))
+        }
+    }
+}
+
+fn target_matches_lane_address(lane_raw: &str, target: &ObservationTarget) -> Result<bool, String> {
+    let addr = crate::repo::lane::parse_address(lane_raw)
+        .ok_or_else(|| format!("不正な lane 指定です: '{lane_raw}'"))?;
+    let sanitized_repo = crate::lane::session_store::sanitize(&addr.repo);
+    let sanitized_lane = crate::lane::session_store::sanitize(&addr.name);
+    let lane_ok = target.lane == sanitized_lane
+        || (addr.is_root() && vp_paths::LEGACY_ROOT_LANE_NAMES.contains(&target.lane.as_str()));
+    Ok(target.repo == sanitized_repo && lane_ok)
+}
+
+fn resolve_lane_root_key_in(state: &std::path::Path, addr: &crate::repo::lane::LaneAddress) -> u32 {
+    if !addr.is_root() || crate::lane::session_registry::exists_in(state, &addr.repo, &addr.name) {
+        return crate::lane::session_registry::root_in(state, &addr.repo, &addr.name);
+    }
+    for legacy in vp_paths::LEGACY_ROOT_LANE_NAMES.iter().rev() {
+        if crate::lane::session_registry::exists_in(state, &addr.repo, legacy) {
+            return crate::lane::session_registry::root_in(state, &addr.repo, legacy);
+        }
+    }
+    1
+}
+
+fn find_target_by_lane_and_key(
+    state: &std::path::Path,
+    targets: &[ObservationTarget],
+    lane_raw: &str,
+    session_key: Option<u32>,
+) -> Result<ObservationTarget, String> {
+    let addr = crate::repo::lane::parse_address(lane_raw)
+        .ok_or_else(|| format!("不正な lane 指定です: '{lane_raw}'"))?;
+    let expected_key = match session_key {
+        Some(k) => k,
+        None => resolve_lane_root_key_in(state, &addr),
+    };
+    let mut matched = Vec::new();
+    for t in targets {
+        if t.session == expected_key && target_matches_lane_address(lane_raw, t)? {
+            matched.push(t.clone());
+        }
+    }
+    match matched.len() {
+        0 => Err(format!(
+            "target identity が現在の registry にありません: {lane_raw}#{expected_key}"
+        )),
+        1 => Ok(matched.into_iter().next().expect("len == 1")),
+        _ => Err(format!(
+            "target が複数候補に一致しました: {lane_raw}#{expected_key}"
+        )),
+    }
+}
+
+fn resolve_inspect_target(
+    state: &std::path::Path,
+    targets: &[ObservationTarget],
+    target: Option<&str>,
+    lane: Option<&str>,
+    session: Option<&str>,
+) -> Result<ObservationTarget, String> {
+    use crate::lane::session_registry::SessionHandle;
+
+    let target = target.map(str::trim).filter(|s| !s.is_empty());
+    let lane = lane.map(str::trim).filter(|s| !s.is_empty());
+    let session = session.map(str::trim).filter(|s| !s.is_empty());
+
+    let validate_extra = |found: &ObservationTarget,
+                          lane_opt: Option<&str>,
+                          session_opt: Option<&str>|
+     -> Result<(), String> {
+        if let Some(l) = lane_opt {
+            if let Some(lh) = SessionHandle::parse(l) {
+                let by_lane = find_target_by_handle(targets, &lh)?;
+                if by_lane.id != found.id {
+                    return Err(format!(
+                        "指定された lane ({l}) と対象セッションの解決先が一致しません"
+                    ));
+                }
+            } else if !target_matches_lane_address(l, found)? {
+                return Err(format!(
+                    "指定された lane ({l}) と対象セッション ({}/{}) が一致しません",
+                    found.repo, found.lane
+                ));
+            }
+        }
+        if let Some(s) = session_opt {
+            if let Some(sh) = SessionHandle::parse(s) {
+                let by_sess = find_target_by_handle(targets, &sh)?;
+                if by_sess.id != found.id {
+                    return Err(format!(
+                        "指定された session ({s}) と対象の解決先が一致しません"
+                    ));
+                }
+            } else {
+                let key = s
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|k| *k >= 1)
+                    .ok_or_else(|| format!("不正な session 指定です: '{s}'"))?;
+                if found.session != key {
+                    return Err(format!(
+                        "指定された session ({key}) と対象の session (#{}) が一致しません",
+                        found.session
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    if let Some(tid) = target {
+        if let Some(exact) = targets.iter().find(|t| t.id == tid) {
+            validate_extra(exact, lane, session)?;
+            return Ok(exact.clone());
+        }
+        if let Some(handle) = SessionHandle::parse(tid) {
+            let found = find_target_by_handle(targets, &handle)?;
+            validate_extra(&found, lane, session)?;
+            return Ok(found);
+        }
+        if lane.is_none() && crate::repo::lane::parse_address(tid).is_some() {
+            return resolve_inspect_target(state, targets, None, Some(tid), session);
+        }
+        return Err("target identity が現在の registry にありません".to_string());
+    }
+
+    if let Some(s) = session
+        && let Some(sh) = SessionHandle::parse(s)
+    {
+        let found = find_target_by_handle(targets, &sh)?;
+        validate_extra(&found, lane, None)?;
+        return Ok(found);
+    }
+
+    if let Some(l) = lane {
+        if let Some(lh) = SessionHandle::parse(l) {
+            let found = find_target_by_handle(targets, &lh)?;
+            validate_extra(&found, None, session)?;
+            return Ok(found);
+        }
+        let key = match session {
+            None => None,
+            Some(s) => Some(
+                s.parse::<u32>()
+                    .ok()
+                    .filter(|k| *k >= 1)
+                    .ok_or_else(|| format!("不正な session 指定です: '{s}'"))?,
+            ),
+        };
+        return find_target_by_lane_and_key(state, targets, l, key);
+    }
+
+    Err(
+        "target、lane、または session（`<agent>@<3文字>` / `ses_...`）のいずれかを指定してください"
+            .to_string(),
+    )
+}
+
+#[cfg(test)]
 fn inspect_in(
     state: &std::path::Path,
     home: &std::path::Path,
     target_id: &str,
 ) -> Result<ObservationInspection, String> {
-    let target = list_in(state, home)?
-        .into_iter()
-        .find(|target| target.id == target_id)
-        .ok_or_else(|| "target identity が現在の registry にありません".to_string())?;
-    let path = source_path(state, home, &target)
-        .ok_or_else(|| format!("{} の native reader は未対応", target.engine))?;
-    let mut inspection = match target.engine.as_str() {
-        "agy" => inspect_agy_in(&path, target.conversation.as_deref().unwrap_or_default())?,
-        "opencode" => opencode::inspect(&path, target.conversation.as_deref().unwrap_or_default())?,
-        _ => file::inspect(&path, &target.engine)?,
+    inspect_query_in(state, home, Some(target_id), None, None)
+}
+
+fn inspect_query_in(
+    state: &std::path::Path,
+    home: &std::path::Path,
+    target: Option<&str>,
+    lane: Option<&str>,
+    session: Option<&str>,
+) -> Result<ObservationInspection, String> {
+    let targets = list_in(state, home)?;
+    let resolved = resolve_inspect_target(state, &targets, target, lane, session)?;
+    let canonical_target_id = resolved.id.clone();
+    let path = source_path(state, home, &resolved)
+        .ok_or_else(|| format!("{} の native reader は未対応", resolved.engine))?;
+    let mut inspection = match resolved.engine.as_str() {
+        "agy" => inspect_agy_in(&path, resolved.conversation.as_deref().unwrap_or_default())?,
+        "opencode" => {
+            opencode::inspect(&path, resolved.conversation.as_deref().unwrap_or_default())?
+        }
+        _ => file::inspect(&path, &resolved.engine)?,
     };
     inspection.snapshot = encode_json(&SnapshotEnvelope {
-        target: target_id.into(),
+        target: canonical_target_id,
         record: inspection.snapshot,
     })?;
     Ok(inspection)
@@ -1220,5 +1473,110 @@ mod tests {
         let rendered = serde_json::to_string(&events).unwrap();
         assert!(!rendered.contains("plainvalue123456789"));
         assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn observation_projects_session_id_and_address_and_inspects_by_handle_in_lane_or_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let home = tmp.path().join("home");
+        let registry = state.join("conversation_sessions");
+        std::fs::create_dir_all(&registry).unwrap();
+        std::fs::write(
+            registry.join("vantage-point__sub-x.json"),
+            r#"{"root":1,"focused":2,"next":3,"sessions":[
+                {"id":"ses_1Ci5sYuD1iE3dmBy88Mmia","key":1,"agent":"claude","mode":"gui","conversation":"conv-root"},
+                {"id":"ses_1CXK2Q8WPAUUueD7jdRJCt","key":2,"agent":"agy","mode":"gui","conversation":"conv-agy-2"}
+            ]}"#,
+        )
+        .unwrap();
+
+        let source = home.join(".gemini/antigravity-cli/conversations/conv-agy-2.db");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        let db = rusqlite::Connection::open(&source).unwrap();
+        db.execute_batch(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, step_payload BLOB NOT NULL); \
+             CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO trajectory_meta VALUES ('run-2','conv-agy-2')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO steps VALUES (1,14,?1)",
+            [field(19, &field(2, b"hello from non-root agy"))],
+        )
+        .unwrap();
+
+        let targets = list_in(&state, &home).unwrap();
+        let agy_target = targets
+            .iter()
+            .find(|t| t.repo == "vantage-point" && t.session == 2)
+            .unwrap();
+        assert_eq!(
+            agy_target.session_id.as_deref(),
+            Some("ses_1CXK2Q8WPAUUueD7jdRJCt")
+        );
+        assert_eq!(agy_target.address.as_deref(), Some("agy@JCt"));
+
+        // target / lane / session いずれに `agy@JCt`（3文字）、`agy@jdRJCt`（6文字）、または `ses_...` を渡しても inspect & read できる
+        for (t, l, s) in [
+            (Some("agy@JCt"), None, None),
+            (None, Some("agy@JCt"), None),
+            (None, Some("agy@jdRJCt"), None),
+            (None, None, Some("ses_1CXK2Q8WPAUUueD7jdRJCt")),
+            (None, Some("vantage-point/lane/sub-x"), Some("agy@JCt")),
+        ] {
+            let inspection = inspect_query_in(&state, &home, t, l, s).unwrap();
+            assert_eq!(inspection.items.len(), 1);
+            let page = read_in(&state, &home, &inspection.snapshot, 10).unwrap();
+            assert_eq!(page.items.len(), 1);
+        }
+
+        // lane と session ハンドルの不一致はエラー
+        assert!(
+            inspect_query_in(
+                &state,
+                &home,
+                None,
+                Some("other-repo/lead"),
+                Some("agy@JCt")
+            )
+            .is_err()
+        );
+
+        // `__lead.json` と移行前の `__root.json` 残骸が併存していても `__lead.json` だけが選ばれ衝突しない
+        std::fs::write(
+            registry.join("vantage-point__lead.json"),
+            r#"{"root":1,"focused":1,"next":2,"sessions":[
+                {"id":"ses_1CXK2Q8WPAUUueD7jdRJCt","key":1,"agent":"agy","mode":"gui","conversation":"conv-agy-2"}
+            ]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            registry.join("vantage-point__root.json"),
+            r#"{"root":1,"focused":1,"next":2,"sessions":[
+                {"id":"ses_1CXK2Q8WPAUUueD7jdRJCt","key":1,"agent":"agy","mode":"gui","conversation":"conv-stale"}
+            ]}"#,
+        )
+        .unwrap();
+        let lead_insp =
+            inspect_query_in(&state, &home, None, Some("vantage-point/lead"), None).unwrap();
+        assert_eq!(lead_insp.items.len(), 1);
+
+        // 未移行で `legacy__root.json` のみが存在し `root: 2` の repo でも `legacy/lead` で root(#2) を引く
+        std::fs::write(
+            registry.join("legacy-repo__root.json"),
+            r#"{"root":2,"focused":1,"next":3,"sessions":[
+                {"id":"ses_1Ci5sYuD1iE3dmBy88Mmia","key":1,"agent":"claude","mode":"gui","conversation":"missing"},
+                {"id":"ses_1Ci5sb4aPCk94yGqiK5os9","key":2,"agent":"agy","mode":"gui","conversation":"conv-agy-2"}
+            ]}"#,
+        )
+        .unwrap();
+        let legacy_insp =
+            inspect_query_in(&state, &home, None, Some("legacy-repo/lead"), None).unwrap();
+        assert_eq!(legacy_insp.items.len(), 1);
     }
 }

@@ -179,7 +179,8 @@ pub(crate) async fn send(
             }
         }
     }
-    let message = super::wire_ops::prepare_wire_message(store, payload, own).await?;
+    let message =
+        super::wire_ops::prepare_wire_message_with_lanes(store, lanes, payload, own).await?;
     let mut hosts = if inbound {
         BTreeSet::new()
     } else {
