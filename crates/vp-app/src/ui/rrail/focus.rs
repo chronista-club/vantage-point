@@ -78,6 +78,13 @@ pub(super) fn plan_panes(stack: &Stack, focus: RrailTab, solo: bool) -> Vec<Pane
         .collect()
 }
 
+/// Solo を保ってよいか。展開中のツールが 1 つも無ければ（全部畳んだ・外した・スタックが空）外す。
+/// R-Peek の開閉には依らない（`⌘]` で閉じても展開中が残っていれば保つ）。
+#[must_use]
+pub(super) fn keep_solo(stack: &Stack, focus: RrailTab, solo: bool) -> bool {
+    solo && fill_target(stack, focus).is_some()
+}
+
 /// R-Rail のアイコンを押したときにすること。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RailClick {
@@ -275,6 +282,18 @@ mod tests {
         let all_line = stack_of(&[], &[Prs]);
         assert_eq!(plan_panes(&all_line, Prs, true).len(), 1);
         assert_eq!(plan_panes(&all_line, Prs, true)[0].body, None);
+    }
+
+    #[test]
+    fn solo_survives_only_while_something_is_expanded() {
+        // 展開中が残っていれば保つ（R-Peek を閉じても構成ごと保持）
+        assert!(keep_solo(&stack_of(&[Prs], &[Logs]), Prs, true));
+        // 全部畳んだ
+        assert!(!keep_solo(&stack_of(&[], &[Prs, Logs]), Prs, true));
+        // 最後の 1 つを外してスタックが空
+        assert!(!keep_solo(&Stack::default(), Prs, true));
+        // OFF は OFF のまま
+        assert!(!keep_solo(&stack_of(&[Prs], &[]), Prs, false));
     }
 
     #[test]

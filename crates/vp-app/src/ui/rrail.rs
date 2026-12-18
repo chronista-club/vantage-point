@@ -2740,16 +2740,21 @@ impl VpShell {
         changed: Option<RrailTab>,
         cx: &mut Context<Self>,
     ) {
+        // 展開中が 1 つも無くなれば Solo を外す（開閉どちらの経路でも。ボタンだけ ON で残さない）
+        self.rrail_ui.solo = focus::keep_solo(
+            &self.rrail_ui.stack,
+            self.rrail_ui.active_tab,
+            self.rrail_ui.solo,
+        );
         if !self.rrail_ui.open {
             self.rrail_ui.drawer_resize_drag = None;
             self.cancel_rrail_width_transition();
         } else {
             // フォーカスの正本は 1 つ。描画（Fill・見出しの強調）が使う `fill_target` に
             // `active_tab` を揃え、巡回・R-Rail の押下・幅ピンが見えているツールを基準にする。
-            // 展開中が無くなれば Solo は意味を持たないので外す（畳む・外すのどちらでも）。
-            match focus::fill_target(&self.rrail_ui.stack, self.rrail_ui.active_tab) {
-                Some(shown) => self.rrail_ui.active_tab = shown,
-                None => self.rrail_ui.solo = false,
+            if let Some(shown) = focus::fill_target(&self.rrail_ui.stack, self.rrail_ui.active_tab)
+            {
+                self.rrail_ui.active_tab = shown;
             }
             if let Some(tab) = changed
                 && !self.rrail_ui.solo
