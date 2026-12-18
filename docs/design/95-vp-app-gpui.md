@@ -61,7 +61,7 @@ Wave 2〜4 の並列開発（複数 Neon sub-lane による同時実装）でフ
 
 | モジュール | 責務 | 現行状態 (Wave 4) | 担当 Wave |
 |---|---|---|---|
-| `src/ui/mod.rs` | `VpShell` ルート View、骨格レイアウト（Lrail + Sidebar Peek + Main Area + Rrail + Status Strip）、`async_channel` 受信ループ、ショートカット（`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+Shift+B`, `Cmd+D` / 非 macOS `!TerminalPane` 分離 + `Ctrl+Shift+D`）、`Persist` 接続、クローズ時の子 WebView teardown | **実働** | 共通フレーム |
+| `src/ui/mod.rs` | `VpShell` ルート View、骨格レイアウト（Lrail + Sidebar Peek + Main Area + Rrail + Status Strip）、`async_channel` 受信ループ、ショートカット（`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+Shift+B`（Board）/ `Cmd+Shift+T`（Open in Terminal）/ `Cmd+Shift+O`（Lane Summary）— 鍵と Center 右上の案内表示は `workspace::HeaderShortcut` が正本、`Cmd+D` / 非 macOS `!TerminalPane` 分離 + `Ctrl+Shift+D`）、`Persist` 接続、クローズ時の子 WebView teardown | **実働** | 共通フレーム |
 | `src/ui/lrail.rs` | v0.99.0 準拠 2 段 Lrail（上段 Agents: `Lanes` 未読ドット付 / `World` 要注目ドット付、下段 User Tools: `Actions` / `Devices` / `Settings` + 開閉トグル） | **実働** | Wave 1〜2-B |
 | `src/ui/lanes_panel.rs` | Repo アコーディオン展開/折畳（`process:toggle`）、並べ替え・Start/Stop/Restart/Remove、`+ Sub` 作成、`lead` + sub-lane 一覧、`LocalUrls` プローブ・Wire Inbox・Active Lane 切替（`lane:select`） | **実働** | Wave 2-B (`#1344`) |
 | `src/ui/status_strip.rs` | 左下（共有状態）: Daemon 接続・Creo Memories・Hub 接続・`usage.rs` エンジンクォータメーター。右下（Window 個別エリア）: Chains の地ステータス・パレットアイコンによる Window テーマ切替（`session.<N>.json` 永続化） | **実働** | Wave 1〜2-B |

@@ -53,3 +53,4 @@ JSONL は file identity と行単位の prefix digest を照合する。Codex �
 - 2026-12-15: Claude / Codex / Grok / Muse / OpenCode、VP replay、vpcode transcript と daemon ログの個別 reader を追加。native-only の所属は `unknown` とし、過去の association は推測しない。
 - 2026-12-15: bokka CLI と vpcode process の将来記録を 0600 JSONL に追加。daemon ログ中の同名 sub-lane と他 engine の model 行を bokka の成否として扱わない。
 - 2026-12-16: 同一 OS ユーザーのローカル reader 方式を採用。GUI は `vp observe` を呼び、daemon の observation channel と独立 KDL を削除した。
+- 2026-12-18: GUI の入口を「Observe」ボタンから Lane Summary（メガフォンのアイコン、`⇧⌘O` / `Ctrl+Shift+O`）へ変えた。表示の整形（読取状態の日本語化、話者ラベル、tool の 1 行要約、短い時刻）は `ui/observation.rs` の純粋関数で行い、reader の出力は変えない。
