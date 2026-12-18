@@ -386,7 +386,7 @@ pub(crate) fn resolve_capture_atlas<'a>(
 ///
 /// - 構文エラー・`creo` 指定不正は `Err`
 /// - ファイル不在または `creo { atlas }` 未設定は `Ok(None)`
-/// - 設定ありは `Ok(Some(trimmed))`
+/// - 設定ありは `Ok(Some(trimmed))` — 複数所属なら **Primary（先頭）** だけ（Actions の自動スコープは単一 Atlas）
 pub(crate) fn configured_repo_atlas(repo_path: &str) -> Result<Option<String>, String> {
     let manifest =
         vp_paths::manifest::load_manifest(Path::new(repo_path)).map_err(|e| e.to_string())?;
@@ -483,12 +483,16 @@ pub(crate) fn compute_repo_actions_scope(
 /// Repo のローカル `atlas` 指定（非空なら最優先）と `.vp.kdl` `creo { atlas }` を重ねる（calculation）。
 /// ローカルが `Some("")`（`ATLASES` 昇格のみ解除）のときは `.vp.kdl` にフォールバックするため、
 /// `PROCs` に残した Repo の `Actions` ボタンからも `.vp.kdl` の Atlas で開ける。
+/// ローカルが複数所属（カンマ区切り）なら **Primary（先頭）** を使う。
 pub(crate) fn effective_repo_actions_atlas_spec(
     local: Option<&str>,
     manifest: Result<Option<String>, String>,
 ) -> Result<Option<String>, String> {
-    if let Some(spec) = local.map(str::trim).filter(|s| !s.is_empty()) {
-        return Ok(Some(spec.to_string()));
+    if let Some(primary) = local
+        .map(vp_paths::atlas_list::parse_atlas_list)
+        .and_then(|list| list.into_iter().next())
+    {
+        return Ok(Some(primary));
     }
     manifest
 }
@@ -1849,6 +1853,14 @@ mod tests {
         assert_eq!(
             effective_repo_actions_atlas_spec(None, Ok(Some("from-manifest".into()))),
             Ok(Some("from-manifest".into()))
+        );
+        assert_eq!(
+            effective_repo_actions_atlas_spec(
+                Some(" creo-memories , plugins"),
+                Ok(Some("from-manifest".into()))
+            ),
+            Ok(Some("creo-memories".into())),
+            "複数所属は Primary（先頭）で Actions をスコープする"
         );
     }
 

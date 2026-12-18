@@ -84,7 +84,10 @@ impl std::fmt::Debug for ResolvedRepoIcon {
 pub struct RepoBadge {
     pub name: Option<String>,
     pub icon: Option<ResolvedRepoIcon>,
+    /// `.vp.kdl` の Primary Atlas 指定（`creo_atlases.first()`）。単一 Atlas を要する文脈が使う。
     pub creo_atlas: Option<String>,
+    /// `.vp.kdl` の所属 Atlas 指定列（先頭 = Primary）。Lanes `ATLASES` の複数枠表示が使う。
+    pub creo_atlases: Vec<String>,
 }
 
 impl RepoBadge {
@@ -684,7 +687,7 @@ impl RepoIconCache {
         } else {
             None
         };
-        let (name, icon, creo_atlas, asset) = match parsed {
+        let (name, icon, creo_atlases, asset) = match parsed {
             Some(m) => {
                 // 見張る先は `.vp.kdl` に書かれた path そのもの。実在しなくても見張る（後から作られたアイコンを
                 // 拾う）。中身を読むのは resolve_icon（path-jail を通す）だけ
@@ -695,13 +698,10 @@ impl RepoIconCache {
                     })
                 });
                 let icon = m.icon.as_ref().and_then(|spec| resolve_icon(root, spec));
-                let creo_atlas = m
-                    .creo_atlas
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                (m.name, icon, creo_atlas, asset)
+                let creo_atlases = vp_paths::atlas_list::normalize_atlas_list(&m.creo_atlases);
+                (m.name, icon, creo_atlases, asset)
             }
-            None => (None, None, None, None),
+            None => (None, None, Vec::new(), None),
         };
         Entry {
             fingerprint: Fingerprint {
@@ -711,7 +711,8 @@ impl RepoIconCache {
             badge: RepoBadge {
                 name,
                 icon,
-                creo_atlas,
+                creo_atlas: creo_atlases.first().cloned(),
+                creo_atlases,
             },
             checked_at: now,
             asset,

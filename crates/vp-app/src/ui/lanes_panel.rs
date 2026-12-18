@@ -5258,19 +5258,75 @@ fn render_focus_lane_item(
     block.into_any_element()
 }
 
+/// Repo 行・カードを描く区画（data）。同じ Repo が複数の Atlas 枠と `PROCs` に出ても、要素 ID と
+/// `⋯` メニューの開閉が混線しないよう区画名で区切る。`primary_hint` は Secondary 枠で添える主所属の Atlas 名。
+#[derive(Debug, Clone, Copy)]
+struct RowScope<'a> {
+    /// `procs` / `paused` / Atlas 枠なら [`super::lanes_atlases::atlas_member_id_scope`]。
+    scope: &'a str,
+    primary_hint: Option<&'a str>,
+    /// 区画の中での並び位置（コンパクト行の要素 ID に使う）。
+    row_idx: usize,
+}
+
+impl RowScope<'static> {
+    const PROCS: Self = Self {
+        scope: "procs",
+        primary_hint: None,
+        row_idx: 0,
+    };
+    const PAUSED: Self = Self {
+        scope: "paused",
+        primary_hint: None,
+        row_idx: 0,
+    };
+}
+
+impl RowScope<'_> {
+    /// `⋯` メニューの開閉の鍵（[`super::lanes_atlases::atlas_scope_key`]）。
+    fn menu_key(&self, repo_path: &str) -> String {
+        super::lanes_atlases::atlas_scope_key(self.scope, repo_path)
+    }
+}
+
+/// Secondary 枠に並ぶ Repo の右横に添える、主所属（Primary Atlas 名）の控えめな地側タグ。
+fn render_primary_atlas_hint(
+    name: Option<&str>,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> Option<AnyElement> {
+    let name = name?;
+    Some(
+        div()
+            .flex_shrink_0()
+            .max_w(logical_px(96.0))
+            .px(logical_px(4.0))
+            .rounded(logical_px(tokens::RADIUS_XS))
+            .border_1()
+            .border_color(to_rgba(theme.surface_border_subtle))
+            .text_size(logical_px(9.5))
+            .line_height(logical_px(13.0))
+            .text_color(to_rgba(theme.text_tertiary))
+            .truncate()
+            .child(SharedString::from(name.to_string()))
+            .into_any_element(),
+    )
+}
+
 struct FocusCardRenderOpts<'a> {
     focus_gen: u64,
     tree_expanded: bool,
     in_atlas: bool,
+    scope: RowScope<'a>,
     pins: &'a PinSettings,
     first_free_pin: Option<usize>,
     metrics: EditorMetrics,
     reduced_motion: bool,
 }
 
-fn toggle_repo_atlas_menu(shell: &mut VpShell, repo_path: &str, cx: &mut Context<VpShell>) {
+/// `menu_key` は [`RowScope::menu_key`]（枠ごとに別の鍵 — 同じ Repo の別の枠のメニューは開かない）。
+fn toggle_repo_atlas_menu(shell: &mut VpShell, menu_key: &str, cx: &mut Context<VpShell>) {
     shell.lanes_panel.sub_menu.open_menu_lane = None;
-    shell.lanes_panel.atlases.toggle_menu(repo_path);
+    shell.lanes_panel.atlases.toggle_menu(menu_key);
     cx.notify();
 }
 
@@ -5391,6 +5447,7 @@ fn render_focus_repo_card(
         focus_gen,
         tree_expanded,
         in_atlas,
+        scope,
         pins,
         first_free_pin,
         metrics,
@@ -5477,8 +5534,8 @@ fn render_focus_repo_card(
     // 右カラム（左端 = keyline_x、縦 2 段）:
     // 1 段目 = フル幅の Repo 表示名 + 右端 `⋯`（Atlas 昇格/解除メニュー）
     // 2 段目 = sub-lane 状態ピル +（PROCs は Actions / + / ⏸、ATLASES 内は + / ⏸ の 2 ボタンのみ）
-    let atlas_menu_open = shell.lanes_panel.atlases.is_menu_open(&repo_path);
-    let menu_repo_path = repo_path.clone();
+    let menu_repo_key = scope.menu_key(&repo_path);
+    let atlas_menu_open = shell.lanes_panel.atlases.is_menu_open(&menu_repo_key);
     let repo_title_row = div()
         .w_full()
         .min_w_0()
@@ -5498,9 +5555,10 @@ fn render_focus_repo_card(
                 .truncate()
                 .child(SharedString::from(badge.display_name(&repo.name))),
         )
+        .children(render_primary_atlas_hint(scope.primary_hint, &theme))
         .child(
             micro_ground_icon_btn(
-                format!("focus-repo-atlas-menu-{}", repo.path),
+                format!("focus-repo-atlas-menu-{}-{}", scope.scope, repo.path),
                 "Repository Atlas settings",
                 super::lanes_atlases::ATLAS_MORE_MENU_ICON,
                 atlas_menu_open,
@@ -5511,7 +5569,7 @@ fn render_focus_repo_card(
             })
             .on_click(cx.listener(move |shell, _ev, _win, cx| {
                 cx.stop_propagation();
-                toggle_repo_atlas_menu(shell, &menu_repo_path, cx);
+                toggle_repo_atlas_menu(shell, &menu_repo_key, cx);
             })),
         );
 
@@ -5677,7 +5735,7 @@ fn render_focus_repo_card(
     if atlas_menu_open {
         let menu_el = super::lanes_atlases::render_repo_atlas_context_menu(
             shell,
-            &format!("focus-{}", repo.path),
+            &format!("focus-{}-{}", scope.scope, repo.path),
             &repo_path,
             repo.atlas.as_deref(),
             cx,
@@ -5879,7 +5937,7 @@ fn render_focus_repo_card(
 
 fn render_flat_current_row(
     shell: &VpShell,
-    row_idx: usize,
+    scope: RowScope<'_>,
     row: &FlatCurrentLaneRow,
     pins: &PinSettings,
     first_free_pin: Option<usize>,
@@ -5887,6 +5945,7 @@ fn render_flat_current_row(
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let theme = cx.creo_theme();
+    let row_idx = scope.row_idx;
     let repo = &row.repo;
     let repo_path = repo.path.clone();
     let is_running = repo.state.as_deref() == Some("running");
@@ -5894,15 +5953,19 @@ fn render_flat_current_row(
     let Some(lane) = row.lane.as_ref() else {
         // Starting / resuming repo with no lanes received yet: single flat placeholder row
         let pause_path = repo_path.clone();
-        let placeholder_menu_path = repo_path.clone();
-        let placeholder_menu_open = shell.lanes_panel.atlases.is_menu_open(&repo_path);
+        let placeholder_menu_path = scope.menu_key(&repo_path);
+        let placeholder_menu_open = shell
+            .lanes_panel
+            .atlases
+            .is_menu_open(&placeholder_menu_path);
+        let sc = scope.scope;
         let placeholder_dot = if row.is_resuming {
             PresenceState::Reconnecting
         } else {
             repo_presence(repo.state.as_deref())
         };
         let atlas_menu_btn = micro_ground_icon_btn(
-            format!("flat-atlas-placeholder-{row_idx}-{}", repo.path),
+            format!("flat-atlas-placeholder-{sc}-{row_idx}-{}", repo.path),
             "Repository Atlas settings",
             super::lanes_atlases::ATLAS_MORE_MENU_ICON,
             placeholder_menu_open,
@@ -5916,7 +5979,7 @@ fn render_flat_current_row(
             toggle_repo_atlas_menu(shell, &placeholder_menu_path, cx);
         }));
         let pause_btn = micro_ground_icon_btn(
-            format!("flat-pause-placeholder-{row_idx}-{}", repo.path),
+            format!("flat-pause-placeholder-{sc}-{row_idx}-{}", repo.path),
             "Pause repo",
             CreoIconName::Pause,
             false,
@@ -5933,7 +5996,7 @@ fn render_flat_current_row(
         let starting_badge = shell.repo_badge(&repo.path);
         let starting_row = div()
             .id(SharedString::from(format!(
-                "flat-starting-{row_idx}-{}",
+                "flat-starting-{sc}-{row_idx}-{}",
                 repo.path
             )))
             .w_full()
@@ -5957,7 +6020,7 @@ fn render_flat_current_row(
                         div().flex_shrink_0().child(
                             PresenceDot::new(
                                 SharedString::from(format!(
-                                    "flat-dot-starting-{row_idx}-{}",
+                                    "flat-dot-starting-{sc}-{row_idx}-{}",
                                     repo.path
                                 )),
                                 placeholder_dot,
@@ -6014,7 +6077,7 @@ fn render_flat_current_row(
                 .child(div().w_full().flex().justify_end().child(
                     super::lanes_atlases::render_repo_atlas_context_menu(
                         shell,
-                        &format!("starting-{row_idx}-{}", repo.path),
+                        &format!("starting-{sc}-{row_idx}-{}", repo.path),
                         &repo_path,
                         repo.atlas.as_deref(),
                         cx,
@@ -6026,7 +6089,8 @@ fn render_flat_current_row(
     };
 
     let addr = lane.address.key();
-    let lane_uid = format!("flat-{row_idx}-{addr}");
+    let lane_uid = format!("flat-{}-{row_idx}-{addr}", scope.scope);
+    let atlas_menu_key = scope.menu_key(&repo_path);
     let lane_scope_key = (repo_path.clone(), addr.clone());
     let is_sub = is_sub_lane(lane);
     let awaiting = shell
@@ -6142,6 +6206,11 @@ fn render_flat_current_row(
                 .truncate()
                 .child(SharedString::from(labels.primary)),
         )
+        .children(if is_sub {
+            None
+        } else {
+            render_primary_atlas_hint(scope.primary_hint, &theme)
+        })
         .children(render_child_dots_clusters(&flat_child_dots, neon, &theme))
         .child({
             // 地ラベル（session 名 / `lead`）。root 行だけ先頭に地側の `Compass` を添える
@@ -6291,8 +6360,8 @@ fn render_flat_current_row(
 
         // Ground-toned `⋯` Atlas menu + `⏸` Pause button on root (`lead`) rows
         if !is_sub {
-            let atlas_menu_path = repo_path.clone();
-            let atlas_menu_open = shell.lanes_panel.atlases.is_menu_open(&repo_path);
+            let atlas_menu_path = atlas_menu_key.clone();
+            let atlas_menu_open = shell.lanes_panel.atlases.is_menu_open(&atlas_menu_key);
             let pause_path = repo_path.clone();
             actions = actions
                 .child(
@@ -6376,7 +6445,7 @@ fn render_flat_current_row(
         .flex_col()
         .gap(logical_px(2.0))
         .child(row_el);
-    if !is_sub && shell.lanes_panel.atlases.is_menu_open(&repo_path) {
+    if !is_sub && shell.lanes_panel.atlases.is_menu_open(&atlas_menu_key) {
         wrapper = wrapper.child(div().w_full().flex().justify_end().child(
             super::lanes_atlases::render_repo_atlas_context_menu(
                 shell,
@@ -6409,6 +6478,7 @@ fn render_flat_current_row(
 /// 行本体クリックで起動＆フォーカス、右端に `⋯`（Atlas 昇格/解除メニュー）と `▶`（バックグラウンド起動）。
 fn render_paused_repo_row(
     shell: &VpShell,
+    scope: RowScope<'_>,
     uid_prefix: &str,
     idx: usize,
     repo: &RepoPaneState,
@@ -6422,7 +6492,8 @@ fn render_paused_repo_row(
     let repo_display = badge.display_name(&repo.name);
     let focus_resume_path = repo_path.clone();
     let bg_resume_path = repo_path.clone();
-    let menu_open = shell.lanes_panel.atlases.is_menu_open(&repo_path);
+    let menu_key = scope.menu_key(&repo_path);
+    let menu_open = shell.lanes_panel.atlases.is_menu_open(&menu_key);
 
     let row_body = div()
         .id(SharedString::from(format!(
@@ -6475,7 +6546,8 @@ fn render_paused_repo_row(
                 .text_color(to_rgba(theme.text_secondary))
                 .truncate()
                 .child(SharedString::from(repo_display.clone())),
-        );
+        )
+        .children(render_primary_atlas_hint(scope.primary_hint, &theme));
 
     let mut actions = div()
         .flex()
@@ -6485,7 +6557,7 @@ fn render_paused_repo_row(
     for &paused_action in paused_repo_row_actions() {
         match paused_action {
             PausedRepoRowAction::AtlasMenu => {
-                let menu_path = repo_path.clone();
+                let menu_path = menu_key.clone();
                 let menu_btn = micro_ground_icon_btn(
                     format!("{uid_prefix}-atlas-menu-{idx}-{}", repo.path),
                     format!("Atlas settings for {}", repo_display.clone()),
@@ -6677,6 +6749,7 @@ fn render_paused_shelf(
         for (idx, repo) in paused_repos.iter().enumerate() {
             rows = rows.child(render_paused_repo_row(
                 shell,
+                RowScope::PAUSED,
                 "paused",
                 idx,
                 repo,
@@ -6851,6 +6924,10 @@ fn schedule_next_frame(cx: &mut Context<VpShell>) {
 
 struct ProcessingsShelfOpts<'a> {
     atlas_groups: &'a [super::lanes_atlases::AtlasGroup],
+    /// Repo path → 実効の所属 Atlas 指定列（先頭 = Primary）。
+    atlas_specs: &'a HashMap<String, Vec<String>>,
+    /// Selected の Repo のカードを開く Atlas 枠。
+    atlas_expanded_key: Option<&'a str>,
     action_items: &'a [crate::pane::ActionItem],
     groups: &'a [ProcessingRepoGroup],
     offsets: &'a HashMap<String, f32>,
@@ -6958,6 +7035,12 @@ fn render_section_header_bar(
 
 struct AtlasGroupRenderOpts<'a> {
     action_items: &'a [crate::pane::ActionItem],
+    /// Repo path → 実効の所属 Atlas 指定列（先頭 = Primary）。Secondary 枠の主所属ヒントに使う。
+    repo_specs: &'a HashMap<String, Vec<String>>,
+    /// 今の `ATLASES` の表示順（Atlas 鍵）。見出しの `↑` / `↓` の有効・無効と並び替えの起点。
+    displayed_keys: &'a [String],
+    /// Selected の Repo のカードを開く枠（[`super::lanes_atlases::expanded_atlas_key`]）。
+    expanded_key: Option<&'a str>,
     selected: Option<&'a FocusRepoView>,
     focus_gen: u64,
     tree_expanded: bool,
@@ -6967,7 +7050,11 @@ struct AtlasGroupRenderOpts<'a> {
     metrics: EditorMetrics,
 }
 
-/// ② `ATLASES` の 1 グループ枠（位置固定。見出し右端に `Actions` 1 個 + インラインドロワー + 稼働中 `●` / 停止中 `○` 兄弟 Repo）。
+/// ② `ATLASES` の 1 グループ枠（位置固定。見出しにホバー時だけの `↑` / `↓` と右端に `Actions` 1 個 +
+/// インラインドロワー + 稼働中 `●` / 停止中 `○` 兄弟 Repo）。
+///
+/// 複数所属の Repo は所属する全枠に出るが、Selected カードを開くのは `expanded_key` の枠だけ（他の枠は 1 行の
+/// コンパクト行）。要素 ID と `⋯` メニューの鍵は枠ごとに区切る（[`RowScope`]）。
 fn render_atlas_group_card(
     shell: &VpShell,
     group: &super::lanes_atlases::AtlasGroup,
@@ -6979,6 +7066,10 @@ fn render_atlas_group_card(
     let is_collapsed = shell.lanes_panel.atlases.is_collapsed(&key);
     let is_actions_open = shell.lanes_panel.atlases.is_actions_open(&key);
     let selected_path = opts.selected.map(|f| f.repo.path.as_str());
+    // この枠で Selected を開くか（複数枠に居る Repo の二重展開を防ぐ）
+    let expands_here = opts.expanded_key == Some(key.as_str());
+    let member_id_scope = super::lanes_atlases::atlas_member_id_scope(&key);
+    let catalog = &shell.ui.sidebar_state.activity.actions_atlases;
 
     let group_you = group
         .members
@@ -7107,7 +7198,50 @@ fn render_atlas_group_card(
         actions_btn = actions_btn.bg(to_rgba(theme.surface_bg_emphasis));
     }
 
+    // 並び替え `↑` / `↓`: 待機中の見出しをすっきり保つため、見出しにホバーした時だけ見せる（先頭・末尾は無効）
+    let hover_group = SharedString::from(format!("atlas-group-head-{key}"));
+    let mut move_btns = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(logical_px(1.0));
+    for dir in [
+        super::lanes_atlases::AtlasMoveDir::Up,
+        super::lanes_atlases::AtlasMoveDir::Down,
+    ] {
+        let enabled = super::lanes_atlases::atlas_move_enabled(opts.displayed_keys, &key, dir);
+        let (id_part, label) = match dir {
+            super::lanes_atlases::AtlasMoveDir::Up => ("up", "Move Atlas group up"),
+            super::lanes_atlases::AtlasMoveDir::Down => ("down", "Move Atlas group down"),
+        };
+        let mut btn = micro_ground_icon_btn(
+            format!("atlas-group-move-{id_part}-{key}"),
+            label,
+            super::lanes_atlases::atlas_move_icon(dir),
+            !enabled,
+            &theme,
+        )
+        .opacity(0.0)
+        .group_hover(hover_group.clone(), move |s| {
+            s.opacity(if enabled { 0.42 } else { 0.22 })
+        });
+        if enabled {
+            let displayed = opts.displayed_keys.to_vec();
+            let move_key = key.clone();
+            btn = btn
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    cx.stop_propagation();
+                    super::lanes_atlases::move_atlas_group(shell, &displayed, &move_key, dir, cx);
+                }));
+        }
+        move_btns = move_btns.child(btn);
+    }
+
     let header_row = div()
+        .group(hover_group)
         .w_full()
         .min_w_0()
         .px(logical_px(2.0))
@@ -7117,6 +7251,7 @@ fn render_atlas_group_card(
         .justify_between()
         .gap(logical_px(4.0))
         .child(left_toggle)
+        .child(move_btns)
         .child(actions_btn);
 
     let mut frame = div()
@@ -7141,7 +7276,12 @@ fn render_atlas_group_card(
         ));
     }
 
-    let visible = super::lanes_atlases::visible_atlas_members(group, is_collapsed, selected_path);
+    let visible = super::lanes_atlases::visible_atlas_members(
+        group,
+        is_collapsed,
+        selected_path,
+        opts.expanded_key,
+    );
     if !visible.is_empty() {
         let mut body = div()
             .w_full()
@@ -7152,10 +7292,22 @@ fn render_atlas_group_card(
             .flex_col()
             .gap(logical_px(2.0));
         for (member_idx, member) in visible.into_iter().enumerate() {
+            let member_path = member.repo().path.clone();
+            let primary_hint = opts
+                .repo_specs
+                .get(&member_path)
+                .and_then(|specs| super::lanes_atlases::primary_atlas_hint(&key, specs, catalog));
+            let scope = RowScope {
+                scope: &member_id_scope,
+                primary_hint: primary_hint.as_deref(),
+                row_idx: member_idx,
+            };
             let member_el = match member {
                 super::lanes_atlases::AtlasMember::Running(proc_group) => {
+                    // Selected を開かない枠では、選択中の Repo も 1 行のコンパクト行
+                    let view_selected = if expands_here { selected_path } else { None };
                     match (
-                        processings_group_view(proc_group, selected_path),
+                        processings_group_view(proc_group, view_selected),
                         opts.selected,
                     ) {
                         (ProcessingGroupView::Selected, Some(focus)) => render_focus_repo_card(
@@ -7165,6 +7317,7 @@ fn render_atlas_group_card(
                                 focus_gen: opts.focus_gen,
                                 tree_expanded: opts.tree_expanded,
                                 in_atlas: true,
+                                scope,
                                 pins: opts.pins,
                                 first_free_pin: opts.first_free_pin,
                                 metrics: opts.metrics,
@@ -7175,7 +7328,7 @@ fn render_atlas_group_card(
                         (ProcessingGroupView::RootOnly(idx), _) => match proc_group.rows.get(idx) {
                             Some(row) => render_flat_current_row(
                                 shell,
-                                member_idx,
+                                scope,
                                 row,
                                 opts.pins,
                                 opts.first_free_pin,
@@ -7189,14 +7342,33 @@ fn render_atlas_group_card(
                 }
                 super::lanes_atlases::AtlasMember::Paused(paused_repo) => render_paused_repo_row(
                     shell,
-                    &format!("atlas-{key}"),
+                    scope,
+                    &member_id_scope,
                     member_idx,
                     paused_repo,
                     opts.metrics.repo_icon_size,
                     cx,
                 ),
             };
-            body = body.child(member_el);
+            // この枠の中で Repo を選んだら、その枠で Selected を開く（行の on_click → select_lane の後に届く）
+            let click_key = key.clone();
+            let click_path = member_path.clone();
+            body = body.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "atlas-member-{key}-{member_path}"
+                    )))
+                    .w_full()
+                    .min_w_0()
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell
+                            .lanes_panel
+                            .atlases
+                            .remember_frame_click(&click_key, &click_path);
+                        cx.notify();
+                    }))
+                    .child(member_el),
+            );
         }
         frame = frame.child(body);
     }
@@ -7213,6 +7385,8 @@ fn render_processings_shelf(
 ) -> AnyElement {
     let ProcessingsShelfOpts {
         atlas_groups,
+        atlas_specs,
+        atlas_expanded_key,
         action_items,
         groups,
         offsets,
@@ -7349,8 +7523,15 @@ fn render_processings_shelf(
             false,
             &theme,
         ));
+        let displayed_keys: Vec<String> = atlas_groups
+            .iter()
+            .map(|g| g.identity.key.clone())
+            .collect();
         let atlas_opts = AtlasGroupRenderOpts {
             action_items,
+            repo_specs: atlas_specs,
+            displayed_keys: &displayed_keys,
+            expanded_key: atlas_expanded_key,
             selected,
             focus_gen,
             tree_expanded,
@@ -7359,7 +7540,7 @@ fn render_processings_shelf(
             first_free_pin,
             metrics,
         };
-        // item 1..=N: 各 AtlasGroup（登録順の位置固定・熱対流なし）
+        // item 1..=N: 各 AtlasGroup（`atlas-order` → 登録順の位置固定・熱対流なし）
         for atlas_group in atlas_groups {
             rows = rows.child(render_atlas_group_card(shell, atlas_group, &atlas_opts, cx));
         }
@@ -7416,6 +7597,7 @@ fn render_processings_shelf(
                             focus_gen,
                             tree_expanded,
                             in_atlas: false,
+                            scope: RowScope::PROCS,
                             pins,
                             first_free_pin,
                             metrics,
@@ -7427,7 +7609,7 @@ fn render_processings_shelf(
                 (ProcessingGroupView::RootOnly(idx), _) => match group.rows.get(idx) {
                     Some(row) => group_el.child(render_flat_current_row(
                         shell,
-                        0,
+                        RowScope::PROCS,
                         row,
                         pins,
                         first_free_pin,
@@ -7484,23 +7666,24 @@ pub(crate) fn render_lanes_panel(
     }
 
     // ② ATLASES への昇格: ローカル `repos.kdl` `atlas` 属性 → `.vp.kdl` `creo { atlas }` の優先順で束ねる。
-    // 並び順は登録順（`ordered_repos`）の位置固定で、熱対流や FLIP 席替えから隔離する。
+    // 複数所属の Repo は所属する全枠に出る（先頭 = Primary）。グループの並びは `vp-app.kdl` の `atlas-order` →
+    // 登録順（`ordered_repos`）の位置固定で、熱対流や FLIP 席替えから隔離する。
     let registration_order: Vec<String> = ordered_repos(&shell.ui.sidebar_state)
         .into_iter()
         .map(|r| r.path.clone())
         .collect();
-    let atlas_specs: HashMap<String, String> = shell
+    let atlas_specs: HashMap<String, Vec<String>> = shell
         .ui
         .sidebar_state
         .processes
         .iter()
         .filter_map(|repo| {
             let badge = shell.repo_badge(&repo.path);
-            super::lanes_atlases::effective_atlas_spec(
+            let specs = super::lanes_atlases::effective_atlas_specs(
                 repo.atlas.as_deref(),
-                badge.creo_atlas.as_deref(),
-            )
-            .map(|spec| (repo.path.clone(), spec))
+                &badge.creo_atlases,
+            );
+            (!specs.is_empty()).then(|| (repo.path.clone(), specs))
         })
         .collect();
     let (partition, atlas_groups) = super::lanes_atlases::promote_to_atlases(
@@ -7508,7 +7691,31 @@ pub(crate) fn render_lanes_panel(
         &registration_order,
         &atlas_specs,
         &shell.ui.sidebar_state.activity.actions_atlases,
+        &shell.ui.settings.atlas_order,
     );
+    // 各 Repo の所属鍵（先頭 = Primary）と、Repo を見せに行く枠（Selected を開く枠、ふだんは Primary）
+    let atlas_keys: HashMap<String, Vec<String>> = atlas_specs
+        .iter()
+        .map(|(path, specs)| {
+            (
+                path.clone(),
+                super::lanes_atlases::atlas_keys_of(
+                    specs,
+                    &shell.ui.sidebar_state.activity.actions_atlases,
+                ),
+            )
+        })
+        .collect();
+    let atlas_home_keys: HashMap<String, String> = atlas_keys
+        .iter()
+        .filter_map(|(path, keys)| {
+            shell
+                .lanes_panel
+                .atlases
+                .expanded_key_for(path, keys)
+                .map(|k| (path.clone(), k.to_string()))
+        })
+        .collect();
     let action_items = super::actions_panel::effective_actions(
         &shell.ui.sidebar_state.activity.actions,
         &shell.actions_panel.optimistic_done,
@@ -7545,11 +7752,16 @@ pub(crate) fn render_lanes_panel(
     );
     let latest_order: Vec<String> = latest_groups.iter().map(|g| g.repo.path.clone()).collect();
     let selected_path = partition.focus().map(|f| f.repo.path.clone());
-    let scroll_layout = super::lanes_atlases::compute_shared_scroll_layout(&atlas_groups);
+    let atlas_expanded_key: Option<String> = selected_path
+        .as_deref()
+        .and_then(|p| atlas_home_keys.get(p).cloned());
+    let scroll_layout =
+        super::lanes_atlases::compute_shared_scroll_layout(&atlas_groups, &atlas_home_keys);
     let atlas_layout_sig = super::lanes_atlases::atlas_layout_signature(
         &atlas_groups,
         &shell.lanes_panel.atlases,
         selected_path.as_deref(),
+        atlas_expanded_key.as_deref(),
         open_drawer_item_count,
     );
     let (
@@ -7674,6 +7886,8 @@ pub(crate) fn render_lanes_panel(
         shell,
         ProcessingsShelfOpts {
             atlas_groups: &atlas_groups,
+            atlas_specs: &atlas_specs,
+            atlas_expanded_key: atlas_expanded_key.as_deref(),
             action_items: &action_items,
             groups: &processing_groups,
             offsets: &flip_offsets,

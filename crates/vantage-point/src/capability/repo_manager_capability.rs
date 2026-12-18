@@ -21,7 +21,8 @@ pub struct RepoInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_lane: Option<String>,
     /// Lanes `ATLASES` 昇格のローカル設定（`repos.kdl` の `atlas` 属性）。`None` = `.vp.kdl` に従う、
-    /// `Some("")` = 明示的に解除、それ以外 = その Atlas 指定で昇格（[`crate::repos_file::AtlasOverride`]）。
+    /// `Some("")` = 明示的に解除、それ以外 = その Atlas 指定（カンマ区切りで複数所属、先頭 = Primary）で昇格
+    /// （[`crate::repos_file::AtlasOverride`]）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub atlas: Option<String>,
 }
@@ -722,6 +723,7 @@ impl RepoManagerCapability {
 
     /// repo の Atlas 昇格のローカル設定を書き換えて永続化する（`repos.kdl` の `atlas` 属性）。
     /// `atlas` は運び形のまま受ける（`None` = `.vp.kdl` に戻す、`Some("")` = 解除、それ以外 = 昇格）。
+    /// 保存前に正規化する（カンマ区切りの trim・空要素除去・大小文字を無視した重複除去）。
     pub async fn set_repo_atlas(&self, path: &str, atlas: Option<&str>) -> CapabilityResult<()> {
         let key = normalize_path_key(&PathBuf::from(path));
         let next = crate::repos_file::AtlasOverride::from_raw(atlas).into_raw();
@@ -2299,6 +2301,18 @@ mod tests {
         assert_eq!(
             rx.try_recv().expect("昇格で流れる"),
             ProcessLifecycleEvent::ReposChanged
+        );
+
+        cap.set_repo_atlas(
+            "/tmp/proj-a",
+            Some(" creo-memories , plugins,CREO-MEMORIES "),
+        )
+        .await
+        .expect("multi");
+        assert_eq!(
+            atlas_of(cap.clone()).await.as_deref(),
+            Some("creo-memories,plugins"),
+            "複数所属は正規化したカンマ区切りで保存する（先頭 = Primary）"
         );
 
         cap.set_repo_atlas("/tmp/proj-a", Some("  "))

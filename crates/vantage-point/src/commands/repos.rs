@@ -25,20 +25,32 @@ pub enum ReposCommands {
     Enable { path: String },
     /// repo の repo 自動起動を無効化
     Disable { path: String },
-    /// Lanes サイドバー `ATLASES` への昇格（repos.kdl の `atlas` 属性、Git commit 不要）
+    /// Lanes サイドバー `ATLASES` への所属（repos.kdl の `atlas` 属性、Git commit 不要）
     ///
-    /// `<atlas>` を渡すと昇格、`--off` で `.vp.kdl` に Atlas があっても解除、`--inherit` で
-    /// ローカル設定を消して `.vp.kdl` の `creo { atlas }` に戻す。どれも無ければ現在の設定を表示。
+    /// `<atlas>...` を並べると所属を一括設定（先頭 = Primary、`.vp.kdl` を完全に上書き）。
+    /// `--add` / `--remove` / `--primary` は今の実効の所属を起点に 1 つずつ編集する。
+    /// `--off` で `.vp.kdl` に Atlas があっても解除、`--inherit` でローカル設定を消して
+    /// `.vp.kdl` の `creo { atlas }` に戻す。どれも無ければ現在の設定を表示。
     Atlas {
         /// repo の path
         path: String,
-        /// Atlas の ID・表示名・path slug（大小文字は区別しない）
-        atlas: Option<String>,
+        /// Atlas の ID・表示名・path slug（大小文字は区別しない。複数なら先頭が Primary）
+        #[arg(conflicts_with_all = ["add", "remove", "primary", "off", "inherit"])]
+        atlases: Vec<String>,
+        /// 実効の所属の末尾に Atlas を足す
+        #[arg(long, value_name = "ATLAS", conflicts_with_all = ["remove", "primary", "off", "inherit"])]
+        add: Option<String>,
+        /// 実効の所属から Atlas を外す（0 件になれば解除）
+        #[arg(long, value_name = "ATLAS", conflicts_with_all = ["add", "primary", "off", "inherit"])]
+        remove: Option<String>,
+        /// Atlas を先頭（Primary）にする（無ければ先頭に足す）
+        #[arg(long, value_name = "ATLAS", conflicts_with_all = ["add", "remove", "off", "inherit"])]
+        primary: Option<String>,
         /// `.vp.kdl` に Atlas があっても昇格しない
-        #[arg(long, conflicts_with_all = ["atlas", "inherit"])]
+        #[arg(long, conflicts_with_all = ["add", "remove", "primary", "inherit"])]
         off: bool,
         /// ローカル設定を消して `.vp.kdl` の `creo { atlas }` に従う
-        #[arg(long, conflicts_with_all = ["atlas", "off"])]
+        #[arg(long, conflicts_with_all = ["add", "remove", "primary", "off"])]
         inherit: bool,
     },
     /// 並び順を変更 (path を順に列挙)
@@ -122,26 +134,42 @@ pub async fn execute(cmd: ReposCommands) -> Result<()> {
         }
         ReposCommands::Atlas {
             path,
-            atlas,
+            atlases,
+            add,
+            remove,
+            primary,
             off,
             inherit,
         } => {
             let path = resolve_dir(Some(path))?;
-            match atlas_command_value(atlas.as_deref(), off, inherit) {
+            let list = client.repos_list().await?;
+            let current_raw = list
+                .iter()
+                .find(|p| p.get("path").and_then(|v| v.as_str()) == Some(path.as_str()))
+                .ok_or_else(|| anyhow::anyhow!("未登録の repo です: {}", path))?
+                .get("atlas")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let manifest = vp_paths::manifest::load_manifest_lenient(std::path::Path::new(&path))
+                .map(|m| m.creo_atlases)
+                .unwrap_or_default();
+            match atlas_command_edit(atlases, add, remove, primary, off, inherit) {
                 None => {
-                    let list = client.repos_list().await?;
-                    let raw = list
-                        .iter()
-                        .find(|p| p.get("path").and_then(|v| v.as_str()) == Some(path.as_str()))
-                        .ok_or_else(|| anyhow::anyhow!("未登録の repo です: {}", path))?
-                        .get("atlas")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string);
-                    println!("{}", describe_atlas_override(raw.as_deref()));
+                    println!(
+                        "{}",
+                        describe_atlas_override(current_raw.as_deref(), &manifest)
+                    );
                 }
-                Some(value) => {
-                    client.repos_set_atlas(&path, value).await?;
-                    println!("{}: {}", path, describe_atlas_override(value));
+                Some(edit) => {
+                    let next = crate::repos_file::AtlasOverride::from_raw(current_raw.as_deref())
+                        .apply(&manifest, edit)
+                        .into_raw();
+                    client.repos_set_atlas(&path, next.as_deref()).await?;
+                    println!(
+                        "{}: {}",
+                        path,
+                        describe_atlas_override(next.as_deref(), &manifest)
+                    );
                 }
             }
             Ok(())
@@ -165,27 +193,55 @@ pub async fn execute(cmd: ReposCommands) -> Result<()> {
     }
 }
 
-/// `vp repos atlas` の引数 → daemon に渡す値（calculation）。外側の `None` = 表示だけ。
-fn atlas_command_value(atlas: Option<&str>, off: bool, inherit: bool) -> Option<Option<&str>> {
+/// `vp repos atlas` の引数 → 1 操作（calculation）。`None` = 表示だけ。
+fn atlas_command_edit(
+    atlases: Vec<String>,
+    add: Option<String>,
+    remove: Option<String>,
+    primary: Option<String>,
+    off: bool,
+    inherit: bool,
+) -> Option<crate::repos_file::AtlasEdit> {
+    use crate::repos_file::AtlasEdit;
     if inherit {
-        Some(None)
+        Some(AtlasEdit::Inherit)
     } else if off {
-        Some(Some(""))
+        Some(AtlasEdit::Off)
+    } else if let Some(spec) = add {
+        Some(AtlasEdit::Add(spec))
+    } else if let Some(spec) = remove {
+        Some(AtlasEdit::Remove(spec))
+    } else if let Some(spec) = primary {
+        Some(AtlasEdit::Primary(spec))
+    } else if !atlases.is_empty() {
+        Some(AtlasEdit::Set(atlases))
     } else {
-        atlas.map(Some)
+        None
     }
 }
 
-/// ローカル設定の運び形を人向けの 1 行にする（calculation）。
-fn describe_atlas_override(raw: Option<&str>) -> String {
-    match crate::repos_file::AtlasOverride::from_raw(raw) {
-        crate::repos_file::AtlasOverride::Inherit => {
-            "atlas: (.vp.kdl の creo { atlas } に従う)".to_string()
+/// ローカル設定の運び形を人向けの 1 行にする（calculation）。継承中は `.vp.kdl` の実効の所属も添える。
+fn describe_atlas_override(raw: Option<&str>, manifest: &[String]) -> String {
+    use crate::repos_file::AtlasOverride;
+    let list = |l: &[String]| -> String {
+        match l.split_first() {
+            None => String::new(),
+            Some((primary, [])) => primary.clone(),
+            Some((primary, rest)) => format!("{primary} (Primary), {}", rest.join(", ")),
         }
-        crate::repos_file::AtlasOverride::OptOut => {
-            "atlas: (解除 — ATLASES に昇格しない)".to_string()
+    };
+    match AtlasOverride::from_raw(raw) {
+        AtlasOverride::Inherit if manifest.is_empty() => {
+            "atlas: (.vp.kdl の creo { atlas } に従う — 所属なし)".to_string()
         }
-        crate::repos_file::AtlasOverride::Promote(spec) => format!("atlas: {spec}"),
+        AtlasOverride::Inherit => {
+            format!(
+                "atlas: (.vp.kdl の creo {{ atlas }} に従う) {}",
+                list(manifest)
+            )
+        }
+        AtlasOverride::OptOut => "atlas: (解除 — ATLASES に昇格しない)".to_string(),
+        AtlasOverride::Promote(specs) => format!("atlas: {}", list(&specs)),
     }
 }
 
@@ -217,20 +273,76 @@ mod tests {
     }
 
     #[test]
-    fn atlas_command_value_maps_flags_to_three_states() {
-        assert_eq!(atlas_command_value(None, false, false), None, "表示だけ");
+    fn atlas_command_edit_maps_args_to_one_edit() {
+        use crate::repos_file::AtlasEdit;
+        let none = || None::<String>;
         assert_eq!(
-            atlas_command_value(Some("creo"), false, false),
-            Some(Some("creo"))
+            atlas_command_edit(vec![], none(), none(), none(), false, false),
+            None,
+            "表示だけ"
         );
-        assert_eq!(atlas_command_value(None, true, false), Some(Some("")));
-        assert_eq!(atlas_command_value(None, false, true), Some(None));
+        assert_eq!(
+            atlas_command_edit(
+                vec!["creo-memories".into(), "plugins".into()],
+                none(),
+                none(),
+                none(),
+                false,
+                false
+            ),
+            Some(AtlasEdit::Set(vec![
+                "creo-memories".into(),
+                "plugins".into()
+            ]))
+        );
+        assert_eq!(
+            atlas_command_edit(vec![], Some("p".into()), none(), none(), false, false),
+            Some(AtlasEdit::Add("p".into()))
+        );
+        assert_eq!(
+            atlas_command_edit(vec![], none(), Some("p".into()), none(), false, false),
+            Some(AtlasEdit::Remove("p".into()))
+        );
+        assert_eq!(
+            atlas_command_edit(vec![], none(), none(), Some("p".into()), false, false),
+            Some(AtlasEdit::Primary("p".into()))
+        );
+        assert_eq!(
+            atlas_command_edit(vec![], none(), none(), none(), true, false),
+            Some(AtlasEdit::Off)
+        );
+        assert_eq!(
+            atlas_command_edit(vec![], none(), none(), none(), false, true),
+            Some(AtlasEdit::Inherit)
+        );
+    }
+
+    #[test]
+    fn atlas_command_args_conflict_with_each_other() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: ReposCommands,
+        }
+        let parse = |args: &[&str]| Cli::try_parse_from(args).map(|c| c.cmd);
+        assert!(parse(&["vp", "atlas", "/r", "a", "b"]).is_ok());
+        assert!(parse(&["vp", "atlas", "/r", "--add", "a"]).is_ok());
+        assert!(parse(&["vp", "atlas", "/r", "a", "--add", "b"]).is_err());
+        assert!(parse(&["vp", "atlas", "/r", "--add", "a", "--remove", "b"]).is_err());
+        assert!(parse(&["vp", "atlas", "/r", "--off", "--inherit"]).is_err());
+        assert!(parse(&["vp", "atlas", "/r", "--primary", "a", "--off"]).is_err());
     }
 
     #[test]
     fn describe_atlas_override_names_each_state() {
-        assert!(describe_atlas_override(None).contains(".vp.kdl"));
-        assert!(describe_atlas_override(Some("")).contains("解除"));
-        assert_eq!(describe_atlas_override(Some("creo")), "atlas: creo");
+        assert!(describe_atlas_override(None, &[]).contains(".vp.kdl"));
+        assert!(describe_atlas_override(None, &["vp".into()]).ends_with("vp"));
+        assert!(describe_atlas_override(Some(""), &[]).contains("解除"));
+        assert_eq!(describe_atlas_override(Some("creo"), &[]), "atlas: creo");
+        assert_eq!(
+            describe_atlas_override(Some("creo,plugins"), &["vp".into()]),
+            "atlas: creo (Primary), plugins"
+        );
     }
 }

@@ -1150,6 +1150,11 @@ impl VpShell {
                 .on_section_change(prev, NavSection::Lanes);
         }
         self.ui.viewing_lanes_section = true;
+        // 別の Repo を選んだら「この枠で開く」の記憶を捨てる（Selected は Primary 枠で開く）。
+        // Atlas 枠の中のクリックは、この後の枠の on_click が記憶し直す（lanes_atlases::expanded_atlas_key）
+        if self.lanes_panel.atlases.selected_atlas_repo.as_deref() != Some(repo_path.as_str()) {
+            self.lanes_panel.atlases.forget_frame_click();
+        }
         self.lanes_panel.clear_confirmations();
         self.actions_panel.scoped_repo_notice = None;
         self.board_ui.confirm_clear = false;

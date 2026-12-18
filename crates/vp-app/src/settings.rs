@@ -36,6 +36,16 @@ struct SettingsDoc {
     /// `rrail-tab-width tab=inspector px=520.0` を 1 タブ 1 行で並べる。
     #[kdl(children, name = "rrail-tab-width")]
     rrail_tab_widths: Vec<TabWidthNode>,
+    /// `atlas-order "atl-creo" "atl-vp" "spec:plugins"` — Lanes `ATLASES` のグループの並び（1 行）。
+    #[kdl(child, name = "atlas-order")]
+    atlas_order: Option<AtlasOrderNode>,
+}
+
+#[derive(Debug, Default, KdlDeserialize, KdlSerialize)]
+#[kdl(name = "atlas-order")]
+struct AtlasOrderNode {
+    #[kdl(arguments)]
+    keys: Vec<String>,
 }
 
 #[derive(Debug, Default, KdlDeserialize, KdlSerialize)]
@@ -89,6 +99,9 @@ impl From<&Settings> for SettingsDoc {
                     px: Some(Px(*px)),
                 })
                 .collect(),
+            atlas_order: (!s.atlas_order.is_empty()).then(|| AtlasOrderNode {
+                keys: s.atlas_order.clone(),
+            }),
         }
     }
 }
@@ -108,6 +121,7 @@ impl From<SettingsDoc> for Settings {
                 .into_iter()
                 .filter_map(|n| Some((n.tab?, n.px?.0)))
                 .collect(),
+            atlas_order: d.atlas_order.map(|n| n.keys).unwrap_or_default(),
         }
     }
 }
@@ -139,6 +153,25 @@ pub struct Settings {
     /// 解決は [`Settings::rrail_tab_width`] を通す。
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
     pub rrail_tab_widths: BTreeMap<String, f64>,
+    /// Lanes `ATLASES` のグループの並び（Atlas 鍵 = 解決できた Atlas は ID、できない指定は `spec:<小文字>`）。
+    /// 書かれたグループがこの順で先に並び、残りは登録順で後ろ（[`crate::ui::lanes_atlases::promote_to_atlases`]）。
+    /// 正規化は [`Settings::normalized`]（trim・空除去・重複除去）。
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub atlas_order: Vec<String>,
+}
+
+/// `atlas_order` を正規化する（前後の空白・空要素・重複を落とす。鍵は大小文字を区別する —
+/// Atlas ID と `spec:<小文字>` は既に正規形）。
+#[must_use]
+pub fn normalized_atlas_order(raw: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for key in raw {
+        let key = key.trim();
+        if !key.is_empty() && !out.iter().any(|k| k == key) {
+            out.push(key.to_string());
+        }
+    }
+    out
 }
 
 /// Normalize an optional font family name.
@@ -290,6 +323,7 @@ impl Settings {
     fn normalized(mut self) -> Self {
         self.ui_font_family = normalized_font_name(self.ui_font_family.as_deref());
         self.mono_font_family = normalized_font_name(self.mono_font_family.as_deref());
+        self.atlas_order = normalized_atlas_order(std::mem::take(&mut self.atlas_order));
         self
     }
 
@@ -418,6 +452,7 @@ mod tests {
         assert!(!serialized.contains("user-chat-icon"));
         assert!(!serialized.contains("theme"));
         assert!(!serialized.contains("rrail-tab-width"));
+        assert!(!serialized.contains("atlas-order"));
         assert!(!serialized.contains("null"));
         assert_eq!(s.user_chat_icon(), UserChatIcon::User);
         assert_eq!(s.default_theme_id(), creo_ui_gpui::CreoThemeId::MintDark);
@@ -519,6 +554,7 @@ mod tests {
             user_chat_icon: Some("headphones".to_string()),
             theme: Some("sora-dark".to_string()),
             rrail_tab_widths: BTreeMap::new(),
+            atlas_order: Vec::new(),
         };
         let parsed = Settings::from_kdl(&s.to_kdl().unwrap()).unwrap();
         assert_eq!(parsed.developer_mode, Some(true));
@@ -776,5 +812,26 @@ mod tests {
         let unknown = Settings::from_kdl("theme \"neon-cyber\"\n").unwrap();
         assert_eq!(unknown.theme.as_deref(), Some("neon-cyber"));
         assert_eq!(unknown.default_theme_id(), CreoThemeId::MintDark);
+    }
+
+    #[test]
+    fn atlas_order_round_trips_as_one_line_and_normalizes() {
+        let s = Settings {
+            atlas_order: vec!["atl-creo".into(), "atl-vp".into(), "spec:plugins".into()],
+            ..Default::default()
+        };
+        let kdl = s.to_kdl().unwrap();
+        assert!(
+            kdl.lines().any(|l| l.starts_with("atlas-order")
+                && l.contains("atl-creo")
+                && l.contains("spec:plugins")),
+            "{kdl}"
+        );
+        let back = Settings::from_kdl(&kdl).unwrap();
+        assert_eq!(back.atlas_order, s.atlas_order);
+
+        let messy = Settings::from_kdl("atlas-order \" a \" \"\" \"b\" \"a\"\n").unwrap();
+        assert_eq!(messy.atlas_order, vec!["a", "b"]);
+        assert!(Settings::from_kdl("").unwrap().atlas_order.is_empty());
     }
 }

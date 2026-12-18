@@ -1,10 +1,21 @@
 # Repo を ATLASES に束ねて Actions を開く・Chat に取り込む
 
 repo と Creo Atlas を紐付ける方法は 2 つあります（大小文字は区別せず、**Atlas ID**・**表示名**・**path slug** のいずれも指定できます）。
+1 つの repo を **複数の Atlas** に所属させることもできます。**先頭が Primary**（主所属）で、`Actions` ボタンの自動スコープなど
+Atlas を 1 つに決める必要がある場面では Primary が使われます。
 
 1. **VP ローカル設定（コミット不要・優先）**:
-   - GUI: `Lanes` の各 Repo 行（Selected カード右上、`PROCs` root 行右端、`PAUSED` 行右端）の **`⋯`** メニューから Atlas を選ぶと、即座に **`ATLASES`** 層へ昇格します。`ATLASES から外す` でいつでも元に戻せます。
-   - CLI: `vp repos atlas <path> <atlas>`（昇格）、`vp repos atlas <path> --off`（`.vp.kdl` に設定があっても解除）、`vp repos atlas <path> --inherit`（`.vp.kdl` の設定に戻す）。
+   - GUI: `Lanes` の各 Repo 行（Selected カード右上、`PROCs` root 行右端、`PAUSED` 行右端、`ATLASES` 内の各行）の **`⋯`** メニューに
+     Creo の Atlas がチェックボックス付きで並びます。クリックで所属を **追加 / 解除** でき、Primary には `主` バッジ、
+     それ以外の所属の右端には **主にする** が出ます。**すべて解除（PROCs へ戻す）** で `ATLASES` から外し、
+     **.vp.kdl に従う** でローカル設定を消せます。
+   - CLI:
+     - `vp repos atlas <path>` — 今の設定を表示
+     - `vp repos atlas <path> creo-memories plugins` — 所属をまとめて設定（先頭が Primary）
+     - `vp repos atlas <path> --add plugins` / `--remove plugins` / `--primary plugins` — 今の所属を起点に 1 つずつ編集
+     - `vp repos atlas <path> --off`（`.vp.kdl` に設定があっても解除）、`vp repos atlas <path> --inherit`（`.vp.kdl` の設定に戻す）
+   - ローカル設定は `repos.kdl` に `atlas="creo-memories,plugins"` の 1 行で保存され、`.vp.kdl` の所属を **完全に上書き** します
+     （足し合わせません）。
 2. **Git 共有設定（`.vp.kdl`）**:
    repo 直下の `.vp.kdl` に書くと、clone した全員で同じ Atlas グループが使われます（認証情報は書きません）。
 
@@ -13,6 +24,27 @@ creo {
     atlas "vantage-point"
 }
 ```
+
+複数に所属させるときは 1 行に並べるか、`atlas` を複数行書きます（どちらも先頭が Primary。Atlas 指定にカンマは使えません）。
+
+```kdl
+creo {
+    atlas "creo-memories" "plugins"
+}
+```
+
+### 複数の Atlas に所属している Repo の見え方
+
+- 所属する **すべての Atlas グループ枠** に同じ Repo が並びます。
+- 選択中の Repo の詳細（Selected カード）が開くのは 1 枠だけです。その枠の中でクリックしたならその枠、`⌘K` やピン、`PROCs` など
+  枠の外から選んだときは Primary の枠で開き、他の枠では 1 行のまま並びます。
+- Primary ではない枠に並ぶ Repo には、名前の右に Primary の Atlas 名が薄いタグで添えられます。
+
+### グループの並び順を変える
+
+`ATLASES` のグループ見出しにマウスを乗せると **`↑` / `↓`** が現れます。押すたびに隣のグループと入れ替わり、並びは
+`vp-app.kdl` の `atlas-order` に即座に保存されます（先頭の `↑`・末尾の `↓` は押せません）。並びを書いていないグループは、
+所属 Repo の登録順で後ろに並びます。
 
 ## ATLASES グループ見出しのインライン Actions ドロワー
 
