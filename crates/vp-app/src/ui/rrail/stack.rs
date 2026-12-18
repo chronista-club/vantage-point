@@ -29,11 +29,8 @@ impl Stack {
     pub(super) fn show(&mut self, tab: RrailTab) {
         self.0[tab.index()] = Mode::Full;
     }
-    pub(super) fn toggle(&mut self, tab: RrailTab) {
-        self.0[tab.index()] = match self.mode(tab) {
-            Mode::Hidden => Mode::Full,
-            _ => Mode::Hidden,
-        };
+    pub(super) fn hide(&mut self, tab: RrailTab) {
+        self.0[tab.index()] = Mode::Hidden;
     }
     pub(super) fn fold(&mut self, tab: RrailTab) {
         self.0[tab.index()] = match self.mode(tab) {
@@ -69,17 +66,17 @@ mod tests {
     #[test]
     fn stack_order_and_fold_are_independent_of_width_owner() {
         let mut s = Stack::default();
-        s.toggle(Logs);
-        s.toggle(Prs);
+        s.show(Logs);
+        s.show(Prs);
         s.fold(Logs);
         assert_eq!(s.items().collect::<Vec<_>>(), [Prs, Logs]);
         assert_eq!(s.mode(Logs), Mode::Line);
         assert_eq!(s.mode(Prs), Mode::Full);
-        s.toggle(Prs);
+        s.hide(Prs);
         assert_eq!(s.items().next(), Some(Logs));
         s.show(Logs);
         assert_eq!(s.mode(Logs), Mode::Full);
-        s.toggle(Logs);
+        s.hide(Logs);
         assert!(s.items().next().is_none());
     }
     #[test]
@@ -90,7 +87,7 @@ mod tests {
         }
         assert_eq!(s.header_index(Inspector), 6);
         s.fold(Skills);
-        s.toggle(Prs);
+        s.hide(Prs);
         assert_eq!(s.header_index(Inspector), 3);
         assert_eq!(s.header_index(Skills), 0);
     }
