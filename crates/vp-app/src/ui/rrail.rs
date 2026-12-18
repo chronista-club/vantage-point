@@ -2731,10 +2731,6 @@ impl VpShell {
         self.rrail_ui.stack.fold(tab);
         self.rrail_ui.active_tab =
             focus::focus_after_fold(&self.rrail_ui.stack, self.rrail_ui.active_tab, tab);
-        // 展開中が無くなれば Solo は意味を持たないので外す（ボタンだけ ON で残さない）
-        if focus::fill_target(&self.rrail_ui.stack, self.rrail_ui.active_tab).is_none() {
-            self.rrail_ui.solo = false;
-        }
         self.finish_stack_change(true, Some(tab), cx);
     }
 
@@ -2750,9 +2746,10 @@ impl VpShell {
         } else {
             // フォーカスの正本は 1 つ。描画（Fill・見出しの強調）が使う `fill_target` に
             // `active_tab` を揃え、巡回・R-Rail の押下・幅ピンが見えているツールを基準にする。
-            if let Some(shown) = focus::fill_target(&self.rrail_ui.stack, self.rrail_ui.active_tab)
-            {
-                self.rrail_ui.active_tab = shown;
+            // 展開中が無くなれば Solo は意味を持たないので外す（畳む・外すのどちらでも）。
+            match focus::fill_target(&self.rrail_ui.stack, self.rrail_ui.active_tab) {
+                Some(shown) => self.rrail_ui.active_tab = shown,
+                None => self.rrail_ui.solo = false,
             }
             if let Some(tab) = changed
                 && !self.rrail_ui.solo
