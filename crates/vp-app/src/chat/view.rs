@@ -662,6 +662,10 @@ pub struct ChatUiState {
     pub media_lightbox_focus: Option<gpui::FocusHandle>,
     /// 本文ごとのメディア棚（本文が変わった時だけ取り直す）。
     pub media_shelf_cache: super::media_view::MediaShelfCache,
+    /// 添付画像タイルの拡大段（key = タイルの element id。無ければ Tile）。
+    pub thumb_zoom: HashMap<String, super::media_view::ThumbZoom>,
+    /// 送信した添付画像の元画像（タイルを拡大した時に使う。新しい順に上限付き）。
+    pub original_images: super::media_view::OriginalImageStore,
 }
 
 impl Default for ChatUiState {
@@ -695,6 +699,8 @@ impl Default for ChatUiState {
             media_lightbox: None,
             media_lightbox_focus: None,
             media_shelf_cache: HashMap::new(),
+            thumb_zoom: HashMap::new(),
+            original_images: super::media_view::OriginalImageStore::default(),
         }
     }
 }
@@ -2284,6 +2290,79 @@ fn render_thumbnail_strip(
     strip
 }
 
+/// タイムラインの添付画像。押すたびに タイル → ほどほど → Chat の横幅いっぱい → タイル と巡る。
+/// 拡大段では送信時の元画像を覚えていればそれを、無ければ（再起動後など）縮小版を広げる。
+fn render_zoomable_thumbnail_strip(
+    shell: &VpShell,
+    thumbnails: &[Arc<gpui::Image>],
+    id_prefix: &str,
+    theme: &CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> gpui::Div {
+    use super::media_view::{ThumbZoom, image_aspect_ratio, render_zoomed_attachment};
+    let mut strip = bounded_block(div())
+        .flex()
+        .flex_wrap()
+        .items_start()
+        .gap(logical_px(tokens::SPACING_XS));
+    for (idx, thumb) in thumbnails.iter().enumerate() {
+        let key = format!("thumb-zoom:{id_prefix}:{idx}");
+        let zoom = shell
+            .chat_ui
+            .thumb_zoom
+            .get(&key)
+            .copied()
+            .unwrap_or_default();
+        let aspect = image_aspect_ratio(thumb);
+        let visual: AnyElement = match (zoom, aspect) {
+            (ThumbZoom::Medium | ThumbZoom::Full, Some(aspect)) => {
+                let source = shell
+                    .chat_ui
+                    .original_images
+                    .original_for(thumb)
+                    .unwrap_or_else(|| Arc::clone(thumb));
+                render_zoomed_attachment(source, aspect, zoom, theme).into_any_element()
+            }
+            _ => render_thumbnail_tile(thumb, TIMELINE_THUMB_SIZE_PX, tokens::RADIUS_S, theme)
+                .into_any_element(),
+        };
+        let label = match zoom {
+            ThumbZoom::Tile => "添付画像を拡大",
+            ThumbZoom::Medium => "添付画像を横幅いっぱいに拡大",
+            ThumbZoom::Full => "添付画像を元の大きさに戻す",
+        };
+        let mut item = div()
+            .id(SharedString::from(key.clone()))
+            .role(gpui::Role::Button)
+            .aria_label(label)
+            .min_w_0()
+            .cursor_pointer()
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                let next = shell
+                    .chat_ui
+                    .thumb_zoom
+                    .get(&key)
+                    .copied()
+                    .unwrap_or_default()
+                    .next();
+                if next == ThumbZoom::Tile {
+                    shell.chat_ui.thumb_zoom.remove(&key);
+                } else {
+                    shell.chat_ui.thumb_zoom.insert(key.clone(), next);
+                }
+                cx.notify();
+            }));
+        // Full は 1 行を占有する（flex-wrap の中で横幅いっぱい）
+        item = if zoom == ThumbZoom::Full && aspect.is_some() {
+            item.w_full()
+        } else {
+            item.flex_shrink_0().max_w(gpui::relative(1.0))
+        };
+        strip = strip.child(item.child(visual));
+    }
+    strip
+}
+
 fn render_single_item(
     shell: &mut VpShell,
     lane: &str,
@@ -2335,10 +2414,8 @@ fn render_single_item(
             }
             let mut band = flat_user_band(&theme).child(header);
             if !thumbnails.is_empty() {
-                band = band.child(render_thumbnail_strip(
-                    thumbnails,
-                    TIMELINE_THUMB_SIZE_PX,
-                    &theme,
+                band = band.child(render_zoomable_thumbnail_strip(
+                    shell, thumbnails, &prefix, &theme, cx,
                 ));
             }
             if !text.trim().is_empty() || thumbnails.is_empty() {
@@ -5500,7 +5577,7 @@ impl VpShell {
     }
 
     fn record_attached_images_to_cache(
-        &self,
+        &mut self,
         lane: &str,
         session: u32,
         client_id: &str,
@@ -5520,10 +5597,20 @@ impl VpShell {
             attached.len(),
             &thumb_pngs,
         );
-        attached
-            .iter()
-            .filter_map(|img| img.thumbnail().cloned())
-            .collect()
+        let mut thumbs = Vec::with_capacity(attached.len());
+        for img in attached {
+            let Some(thumb) = img.thumbnail().cloned() else {
+                continue;
+            };
+            // タイルを拡大した時に元画像で見られるよう、サムネイルの Arc に結びつけて覚える
+            if let Some(original) = super::media_view::original_image_from_attachment(img) {
+                self.chat_ui
+                    .original_images
+                    .remember(Arc::clone(&thumb), original);
+            }
+            thumbs.push(thumb);
+        }
+        thumbs
     }
 
     pub(crate) fn flush_pending_followups(&mut self) {

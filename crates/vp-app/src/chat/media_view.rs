@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use creo_ui_gpui::{
     CreoIcon, CreoIconName, CreoIconSize, CreoTheme, logical_px, to_hsla, to_rgba, tokens,
@@ -66,6 +67,124 @@ pub(crate) fn shelf_refs_for(
     ));
     cache.insert(key.to_string(), (hash, Rc::clone(&refs)));
     refs
+}
+
+/// Chat の添付画像タイルの拡大段（押すたびに Tile → Medium → Full → Tile と巡る）。
+/// 中身を確かめる用途なので、モーダルではなくタイムラインのその場で広げる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThumbZoom {
+    /// 64px のタイル（既定）
+    #[default]
+    Tile,
+    /// ほどほど（幅 [`ZOOM_MEDIUM_W_PX`]・高さ [`ZOOM_MEDIUM_MAX_H_PX`] まで）
+    Medium,
+    /// Chat の横幅いっぱい（高さは縦横比なり）
+    Full,
+}
+
+/// Medium 段の幅と高さの上限。
+pub const ZOOM_MEDIUM_W_PX: f32 = 480.0;
+pub const ZOOM_MEDIUM_MAX_H_PX: f32 = 360.0;
+
+impl ThumbZoom {
+    #[must_use]
+    pub fn next(self) -> Self {
+        match self {
+            Self::Tile => Self::Medium,
+            Self::Medium => Self::Full,
+            Self::Full => Self::Tile,
+        }
+    }
+}
+
+/// 画像の縦横比（幅 / 高さ）をヘッダだけ読んで求める。縮小サムネイルでも比は元画像と同じ。
+#[must_use]
+pub fn image_aspect_ratio(image: &gpui::Image) -> Option<f32> {
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(&image.bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    (w > 0 && h > 0).then(|| w as f32 / h as f32)
+}
+
+/// 送信した添付画像の元画像を、タイムラインの縮小サムネイル（`Arc` の同一性）から引けるように持つ。
+///
+/// 元画像は送信後に手放す設計（再起動後はディスクの縮小版から復元）なので、拡大表示のために
+/// 新しい順に [`MAX_ORIGINAL_IMAGES`] 件だけ残す。古いもの・再起動後のものは縮小版を拡大する。
+#[derive(Default)]
+pub struct OriginalImageStore {
+    entries: std::collections::VecDeque<(Arc<gpui::Image>, Arc<gpui::Image>)>,
+}
+
+/// 元画像を残す件数（1 枚 5 MiB 上限 × この件数がメモリの上限の目安）。
+pub const MAX_ORIGINAL_IMAGES: usize = 24;
+
+impl OriginalImageStore {
+    pub fn remember(&mut self, thumb: Arc<gpui::Image>, original: Arc<gpui::Image>) {
+        self.entries.retain(|(t, _)| !Arc::ptr_eq(t, &thumb));
+        if self.entries.len() >= MAX_ORIGINAL_IMAGES {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((thumb, original));
+    }
+
+    #[must_use]
+    pub fn original_for(&self, thumb: &Arc<gpui::Image>) -> Option<Arc<gpui::Image>> {
+        self.entries
+            .iter()
+            .find(|(t, _)| Arc::ptr_eq(t, thumb))
+            .map(|(_, o)| Arc::clone(o))
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// 添付画像（base64）から元画像を作る。対応しない MIME・壊れた base64 は `None`。
+#[must_use]
+pub fn original_image_from_attachment(
+    att: &super::model::AttachedImage,
+) -> Option<Arc<gpui::Image>> {
+    use base64::Engine as _;
+    let format = gpui::ImageFormat::from_mime_type(&att.media_type)?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(att.data_base64.as_bytes())
+        .ok()?;
+    Some(Arc::new(gpui::Image::from_bytes(format, bytes)))
+}
+
+/// 拡大段の添付画像（Medium / Full）。外側の箱に縦横比を持たせ、中の `img` を `Contain` で
+/// 箱いっぱいに描く（`img` に横幅だけ渡すと高さが元画像の px に固定され、横長の余白が出るため）。
+pub(crate) fn render_zoomed_attachment(
+    image: Arc<gpui::Image>,
+    aspect: f32,
+    zoom: ThumbZoom,
+    theme: &CreoTheme,
+) -> gpui::Div {
+    let frame = div()
+        .flex_shrink_0()
+        .overflow_hidden()
+        .rounded(logical_px(tokens::RADIUS_S))
+        .border_1()
+        .border_color(to_rgba(theme.surface_border))
+        .bg(to_rgba(theme.surface_bg_subtle))
+        .max_w(gpui::relative(1.0))
+        .aspect_ratio(aspect);
+    let frame = match zoom {
+        ThumbZoom::Full => frame.w_full(),
+        _ => frame
+            .w(logical_px(ZOOM_MEDIUM_W_PX))
+            .max_h(logical_px(ZOOM_MEDIUM_MAX_H_PX)),
+    };
+    frame.child(img(image).size_full().object_fit(ObjectFit::Contain))
 }
 
 fn icon_button(
@@ -571,5 +690,64 @@ mod tests {
         assert_eq!(refs[0].path, png);
         assert_eq!(refs[0].kind, LocalFileKind::Image);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    use super::*;
+
+    fn image(id: u8) -> Arc<gpui::Image> {
+        Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![id]))
+    }
+
+    #[test]
+    fn zoom_cycles_tile_medium_full_tile() {
+        assert_eq!(ThumbZoom::default(), ThumbZoom::Tile);
+        assert_eq!(ThumbZoom::Tile.next(), ThumbZoom::Medium);
+        assert_eq!(ThumbZoom::Medium.next(), ThumbZoom::Full);
+        assert_eq!(ThumbZoom::Full.next(), ThumbZoom::Tile);
+    }
+
+    #[test]
+    fn aspect_ratio_comes_from_png_header() {
+        let mut png = Vec::new();
+        image::RgbaImage::new(40, 10)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let img = gpui::Image::from_bytes(gpui::ImageFormat::Png, png);
+        assert_eq!(image_aspect_ratio(&img), Some(4.0));
+        assert_eq!(image_aspect_ratio(&image(1)), None, "壊れたバイト列は None");
+    }
+
+    #[test]
+    fn original_is_found_by_thumbnail_identity_not_content() {
+        let mut store = OriginalImageStore::default();
+        let thumb = image(1);
+        let same_bytes_other_arc = image(1);
+        let original = image(9);
+        store.remember(Arc::clone(&thumb), Arc::clone(&original));
+        assert!(Arc::ptr_eq(&store.original_for(&thumb).unwrap(), &original));
+        assert!(store.original_for(&same_bytes_other_arc).is_none());
+    }
+
+    #[test]
+    fn store_keeps_only_newest_entries() {
+        let mut store = OriginalImageStore::default();
+        let thumbs: Vec<_> = (0..(MAX_ORIGINAL_IMAGES + 3))
+            .map(|i| image(i as u8))
+            .collect();
+        for t in &thumbs {
+            store.remember(Arc::clone(t), image(0));
+        }
+        assert_eq!(store.len(), MAX_ORIGINAL_IMAGES);
+        assert!(
+            store.original_for(&thumbs[0]).is_none(),
+            "古いものから捨てる"
+        );
+        assert!(store.original_for(thumbs.last().unwrap()).is_some());
+        // 同じサムネイルを覚え直しても重複しない
+        store.remember(Arc::clone(thumbs.last().unwrap()), image(0));
+        assert_eq!(store.len(), MAX_ORIGINAL_IMAGES);
     }
 }
