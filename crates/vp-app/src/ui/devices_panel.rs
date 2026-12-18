@@ -1,6 +1,9 @@
 //! Devices sidebar panel (GPUI Wave 3 full implementation):
 //! - Connected MIDI / LNX Gear cards with presence dot, owner/revision/phase, `.glb`/`.json` manifest
 //!   verification, Lease ON/OFF `CreoSwitch` + explicit Takeover confirmation, and Luau script status
+//! - `ROTO` / `LPD8` are Inspect-only (owned by `creo-inspector`): their cards show an `Inspect 専用` pill and an
+//!   "open Inspect" button instead of the VP Lease switch (`is_inspect_dedicated_gear`); a stale VP lease gets a
+//!   one-click release-to-Inspect (`needs_release_to_inspect`)
 //! - `Lane` Rack (`CreoRack` + `LaneRack`, nanoKONTROL2 = Lane & Session) projecting the #1..#8 pins
 //!   and dispatching `S` / `R` / `LANE ◀ ▶` / `SESSION ◀ ▶` / `SET` / `CYC` back into VP (`ui/lane_rack.rs`)
 //! - MIDI Lane Pins (#1..#8) backed by `midi-pins.json` (`midi:navigation` IPC) with assign/jump/unpin
@@ -339,6 +342,29 @@ pub fn is_gear_supported(gear: &MidiGearEntry, supported: &[String]) -> bool {
     supported
         .iter()
         .any(|id| id == &gear.gear_id || (!gear.profile_id.is_empty() && id == &gear.profile_id))
+}
+
+/// ROTO / LPD8 は R-Peek `Inspect`（`creo-inspector` / Setup 9）が一元所有する Inspect 専用機材。
+/// VP の Lane 用 Lease（Setup 8）で掴むと取り合うので、Devices では Lease 操作を出さない。
+/// profile / gear / 表示名のいずれかに、英数字トークンとして `roto*` か `lpd8*` が現れれば該当する
+/// （`Protocol` のような部分一致は拾わない）。
+#[must_use]
+pub fn is_inspect_dedicated_gear(profile_id: &str, gear_id: &str, name: &str) -> bool {
+    [profile_id, gear_id, name].iter().any(|s| {
+        s.to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|t| t.starts_with("roto") || t.starts_with("lpd8"))
+    })
+}
+
+/// Inspect 専用機材を VP がまだ握っている（旧設定の名残）か。
+/// 握っている = VP に割り当て済み、またはこの session の lease が active。
+#[must_use]
+pub fn needs_release_to_inspect(gear: &MidiGearEntry, session_id: Option<&str>) -> bool {
+    gear.client_id.as_deref() == Some("vp")
+        || (gear.phase == "active"
+            && session_id.is_some()
+            && gear.lease_session_id.as_deref() == session_id)
 }
 
 #[must_use]
@@ -913,8 +939,20 @@ fn render_rich_gear_card(
 
     let status_text = gear_status_label(gear, view);
 
+    // ROTO / LPD8 は Inspect 専用。VP の Lease トグルは出さず、Inspect への導線だけを置く
+    let inspect_only = is_inspect_dedicated_gear(&gear.profile_id, &gear.gear_id, &gear.name);
+    let release_needed = inspect_only && needs_release_to_inspect(gear, view.session_id.as_deref());
+
     let weak = cx.weak_entity();
     let gear_for_toggle = gear.clone();
+    let gear_for_release = gear.clone();
+    // 解放ボタンもスイッチと同じ理由で押せなくする（未接続・旧 master 停止・解放中・要求中）。
+    // Inspect 専用なので「対応 Gear か」は問わない。単なる「開く」は常に押せる
+    let release_disabled = release_needed
+        && (!view.connected
+            || view.legacy_master_off
+            || gear.phase == "releasing"
+            || shell.devices_panel.pending_request);
 
     let mut meta_pills = div()
         .flex()
@@ -978,6 +1016,7 @@ fn render_rich_gear_card(
 
     // Takeover 確認は対象 Gear のカードの中だけに出す（エリア先頭には出さない）
     let takeover = active_takeover_for_gear(shell.devices_panel.pending_takeover.as_ref(), gear)
+        .filter(|_| !inspect_only)
         .map(|prompt| render_inline_takeover(prompt, idx, &theme, cx));
     let has_takeover = takeover.is_some();
 
@@ -1025,7 +1064,12 @@ fn render_rich_gear_card(
                                 .child(SharedString::from(gear.name.clone())),
                         ),
                 )
-                .child(
+                .child(if inspect_only {
+                    CreoPill::new("Inspect 専用")
+                        .variant(CreoPillVariant::Info)
+                        .size(CreoPillSize::S)
+                        .into_any_element()
+                } else {
                     CreoSwitch::new(
                         SharedString::from(format!("dev-lease-switch-{idx}")),
                         checked,
@@ -1038,8 +1082,9 @@ fn render_rich_gear_card(
                         let _ = weak.update(cx, |shell, cx| {
                             shell.request_gear_lease_toggle(&target, next_enabled, cx);
                         });
-                    }),
-                ),
+                    })
+                    .into_any_element()
+                }),
         )
         .child(
             div()
@@ -1048,6 +1093,28 @@ fn render_rich_gear_card(
                 .child(SharedString::from(status_text)),
         )
         .child(meta_pills)
+        .children(inspect_only.then(|| {
+            let (label, variant) = if release_needed {
+                ("VP から解放して Inspect へ渡す", CreoButtonVariant::Danger)
+            } else {
+                ("Inspect を開く", CreoButtonVariant::Secondary)
+            };
+            CreoButton::new(
+                SharedString::from(format!("devices-inspect-open-{idx}")),
+                label,
+            )
+            .disabled(release_disabled)
+            .variant(variant)
+            .size(CreoButtonSize::S)
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                // 旧設定で VP が握っていれば、先に VP 側の Lease を OFF にしてから Inspect を開く
+                if release_needed {
+                    shell.request_gear_lease_toggle(&gear_for_release, false, cx);
+                }
+                shell.reveal_tool(super::rrail::RrailTab::Inspector, cx);
+            }))
+            .into_any_element()
+        }))
         .children(takeover)
         .into_any_element()
 }
@@ -2032,5 +2099,41 @@ mod tests {
             }
         }));
         assert_eq!(state.pending_takeover, None);
+    }
+
+    #[test]
+    fn is_inspect_dedicated_gear_matches_roto_and_lpd8_only() {
+        // ROTO / LPD8 は profile・gear・表示名のどれで来ても Inspect 専用
+        assert!(is_inspect_dedicated_gear("roto", "x", "x"));
+        assert!(is_inspect_dedicated_gear("roto-control", "x", "x"));
+        assert!(is_inspect_dedicated_gear("", "", "ROTO-CONTROL"));
+        assert!(is_inspect_dedicated_gear("lpd8", "x", "x"));
+        assert!(is_inspect_dedicated_gear("", "", "LPD8"));
+        assert!(is_inspect_dedicated_gear("", "lpd8-mk2", ""));
+        // Lane 専用機材と、部分文字列だけ似た名前は対象外
+        assert!(!is_inspect_dedicated_gear(
+            "nanokontrol",
+            "nk2",
+            "nanoKONTROL2"
+        ));
+        assert!(!is_inspect_dedicated_gear("fgdp", "fgdp", "FGDP"));
+        assert!(!is_inspect_dedicated_gear("", "", "Protocol Bridge"));
+        assert!(!is_inspect_dedicated_gear("", "", ""));
+    }
+
+    #[test]
+    fn needs_release_to_inspect_detects_vp_lease_only() {
+        let mut roto = takeover_gear("roto", Some("vp"), 2);
+        // VP が割り当て済み → 解放が要る
+        assert!(needs_release_to_inspect(&roto, None));
+        // 他のクライアント所有 → VP からは触らない
+        roto.client_id = Some("creo-inspector".into());
+        assert!(!needs_release_to_inspect(&roto, None));
+        // 未割り当てでも、この session の lease を実際に握っていれば解放が要る
+        roto.client_id = None;
+        roto.phase = "active".into();
+        roto.lease_session_id = Some("s1".into());
+        assert!(needs_release_to_inspect(&roto, Some("s1")));
+        assert!(!needs_release_to_inspect(&roto, Some("other")));
     }
 }
