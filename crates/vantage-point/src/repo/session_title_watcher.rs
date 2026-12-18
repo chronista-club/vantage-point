@@ -570,6 +570,7 @@ fn truncate_for_log(text: &str, max_chars: usize) -> String {
 
 /// 日本語必須ガード付きの命名。1 回目が日本語を含まなければ、補強指示付きで 1 回だけ再試行する。
 /// 2 回目も英語だけなら `None`（英語タイトルで上書きしない）。
+#[cfg(test)]
 pub(crate) async fn generate_japanese_title(
     infer: &dyn LocalTitleInfer,
     prompt_context: &str,
