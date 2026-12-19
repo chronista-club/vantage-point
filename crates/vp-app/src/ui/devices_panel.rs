@@ -878,18 +878,8 @@ pub(crate) fn render_devices_panel(shell: &VpShell, cx: &mut Context<VpShell>) -
         );
     }
 
-    // 4. Lane Rack（nanoKONTROL2 = Lane & Session、#1..#8 ピンと双方向）
-    sections.push(super::lane_rack::render_lane_rack_section(
-        shell,
-        midi_view.as_ref(),
-        cx,
-    ));
-
-    // 5. MIDI Lane Pins (#1..#8)
-    sections.push(render_midi_pins_section(shell, cx));
-
-    // 6. Luau Scripts & Live Hardware Status
-    sections.push(render_hardware_and_scripts_section(
+    // 4〜6. Lane Rack / MIDI Lane Pins / Luau Scripts（R-Peek の HostSlot `vp.midi_navigation` と共有）
+    sections.extend(render_midi_navigation_sections(
         shell,
         midi_view.as_ref(),
         cx,
@@ -1409,6 +1399,21 @@ fn render_midi_pins_section(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyEl
         )
         .child(rows)
         .into_any_element()
+}
+
+/// Devices パネルと R-Peek Plugin の `HostSlot { slot_id: "vp.midi_navigation" }` が共有する 3 セクション:
+/// Lane Rack（nanoKONTROL2 = Lane & Session、#1..#8 ピンと双方向）・MIDI Lane Pins (#1..#8)・
+/// Luau Scripts & Live Hardware Status。描画元は 1 つ（コードを複製しない）。
+pub(crate) fn render_midi_navigation_sections(
+    shell: &VpShell,
+    midi_view: Option<&MidiUseView>,
+    cx: &mut Context<VpShell>,
+) -> Vec<AnyElement> {
+    vec![
+        super::lane_rack::render_lane_rack_section(shell, midi_view, cx),
+        render_midi_pins_section(shell, cx),
+        render_hardware_and_scripts_section(shell, midi_view, cx),
+    ]
 }
 
 fn render_hardware_and_scripts_section(

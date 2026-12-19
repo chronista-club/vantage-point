@@ -20,6 +20,7 @@ pub mod midi_navigation;
 pub mod observation;
 pub mod repo_icon;
 pub mod repo_icon_luau;
+pub(crate) mod rpeek_host;
 pub mod rrail;
 pub mod rrail_chains;
 pub mod rrail_inspector;
@@ -648,6 +649,8 @@ pub struct VpShell {
     pub(crate) lane_hud: lane_hud::LaneSwitchHudState,
     pub(crate) actions_panel: actions_panel::ActionsPanelState,
     pub(crate) devices_panel: devices_panel::DevicesPanelState,
+    /// R-Peek Plugin Host（`vp-rpeek` v1）の発見結果・接続・開閉状態。
+    pub(crate) rpeek_host: rpeek_host::RpeekHostState,
     pub(crate) settings_panel: settings_panel::SettingsPanelState,
     pub(crate) world_panel: world_panel::WorldPanelState,
     pub(crate) installed_fonts: Vec<String>,
@@ -881,6 +884,8 @@ impl VpShell {
             lane_hud: lane_hud::LaneSwitchHudState::default(),
             actions_panel,
             devices_panel: devices_panel::DevicesPanelState::default(),
+            // マニフェストは数個の小さな KDL なので起動時に同期で読む（接続は Plugins タブを開くまで始めない）
+            rpeek_host: rpeek_host::RpeekHostState::new(rpeek_host::discovery::scan_default()),
             settings_panel,
             world_panel: world_panel::WorldPanelState::default(),
             installed_fonts,
@@ -1066,8 +1071,10 @@ impl VpShell {
         self.ensure_active_board_loaded();
         self.reconcile_lane_rack_fold();
         self.sync_midi_feedback(cx);
+        // HostSlot `vp.midi_navigation`（R-Peek Plugins）も Devices と同じ LNX snapshot を描くので取り直す
         if saw_gears_event
-            && self.active_section == NavSection::Devices
+            && (self.active_section == NavSection::Devices
+                || self.rrail_ui.expanded(rrail::RrailTab::Plugins))
             && !self.devices_panel.pending_request
         {
             self.refresh_midi_devices(cx);
@@ -2019,7 +2026,10 @@ impl Render for VpShell {
             }))
             .on_action(cx.listener(|shell, _: &OpenSectionDevices, win, cx| {
                 shell.close_lane_switcher(win, cx);
-                shell.select_section(NavSection::Devices, cx);
+                // ⇧⌘D を名乗る R-Peek Plugin（Lnx）があればそちらを開く。無ければ従来どおり L-Rail Devices
+                if !shell.open_devices_shortcut_plugin(cx) {
+                    shell.select_section(NavSection::Devices, cx);
+                }
             }))
             .on_action(cx.listener(|shell, _: &OpenSectionSettings, win, cx| {
                 shell.close_lane_switcher(win, cx);
