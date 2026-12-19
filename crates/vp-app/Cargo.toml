@@ -37,6 +37,10 @@ creo-ui-gpui = { git = "https://github.com/chronista-club/creo-ui.git", rev = "4
 # `desktop`（単独ウィンドウの creo-inspector バイナリ用）は入れない。`midi-io` = ROTO / nanoKONTROL2 の LNX lease。
 creo-ui-inspector = { git = "https://github.com/chronista-club/creo-ui.git", rev = "43b00c827a2cb615bf077ce7e15daf83d0cb9f6d", default-features = false, features = ["midi-io"] }
 
+# R-Peek Plugin Host（ui/rpeek_host/、`vp-rpeek` v1）: マニフェスト / PaneSnapshot の型（lnx-vp-plugin を
+# `lnx_client::rpeek` として再公開）と `RpeekClient`。rev は crates/vantage-point と同一（Cargo.lock に rev を増やさない）。
+lnx-client = { git = "https://github.com/chronista-club/lnx.git", rev = "0c31bbc85fca271141331a942ad53a8bc9f89f52" }
+
 # Board ペイン専用: 任意の HTML / SVG / Mermaid を描画する遅延子 WebView (`build_as_child`)
 wry = "0.56"
 
