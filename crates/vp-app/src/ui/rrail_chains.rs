@@ -2726,6 +2726,28 @@ impl VpShell {
         cx.notify();
     }
 
+    /// Bottom Edge の `×` — 終了済みの `Failed` をすべて閉じ、閉じた時刻を `vp-app.kdl` に残す
+    /// （再起動後に古い赤字が復活しない。これより後に起きた `Failed` は通常どおり出る）。
+    pub(crate) fn dismiss_all_failed_from_strip(&mut self, cx: &mut Context<Self>) {
+        let latest = self
+            .rrail_ui
+            .chains
+            .runs
+            .iter()
+            .filter(|r| matches!(r.state, vp_chains::ChainRunState::Failed { .. }))
+            .filter_map(|r| r.finished_at_ms)
+            .max();
+        if let Some(t) = latest {
+            let prev = self.ui.settings.dismissed_failed_before_ms.unwrap_or(0);
+            self.ui.settings.dismissed_failed_before_ms = Some(prev.max(t));
+            if let Err(err) = self.ui.settings.save() {
+                tracing::warn!(error = %err, "failed to save dismissed_failed_before_ms to vp-app.kdl");
+                self.ui.last_error = Some(format!("失敗通知の保存に失敗しました: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
     /// カタログの Chain 行から下段 `Log` ペインを選択トグルする。
     pub(crate) fn toggle_chain_history(&mut self, chain_id: String, cx: &mut Context<Self>) {
         if self
