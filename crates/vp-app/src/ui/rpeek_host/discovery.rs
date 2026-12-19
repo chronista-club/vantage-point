@@ -5,7 +5,8 @@
 //! - **action**: ディレクトリを読んで上の計算に流す [`scan`]。ファイル数は数個なので同期で読む。
 //!
 //! 重複解決の規則（spec 04）: `endpoint-file` が実在する方を優先し、同条件なら `mtime` が新しい方。
-//! 非 Sandbox の lnx-server は XDG と App Group の両方へ同じ内容を書くので、普段は同一内容の重複になる。
+//! lnx の `manifest_output_paths` は非 Sandbox の既定起動で XDG と App Group の両方を出力先にする（書き出しは
+//! ベストエフォート）ので、同じ plugin が 2 か所に並ぶことがある。
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
