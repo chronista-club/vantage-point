@@ -41,8 +41,8 @@ vp-chains = { path = "../vp-chains" }
 vp-bokka = { path = "../vp-bokka" }
 
 # MIDI ランタイム制御プロトコル + 純粋計算 (GearProfile / GearInput / palette、 I/O なし)
-lnx-gear = { git = "https://github.com/chronista-club/lnx.git", tag = "v0.3.0", optional = true }
-lnx-client = { git = "https://github.com/chronista-club/lnx.git", tag = "v0.3.0", optional = true }
+lnx-gear = { git = "https://github.com/chronista-club/lnx.git", rev = "0c31bbc85fca271141331a942ad53a8bc9f89f52", optional = true }
+lnx-client = { git = "https://github.com/chronista-club/lnx.git", rev = "0c31bbc85fca271141331a942ad53a8bc9f89f52", optional = true }
 # MIDI Luau スクリプティング層（mlua を隔離）
 vp-midi-script = { path = "../vp-midi-script", optional = true }
 
