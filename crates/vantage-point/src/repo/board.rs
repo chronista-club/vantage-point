@@ -272,6 +272,14 @@ pub(crate) async fn handle_board_update(
         payload.get("scope").and_then(|v| v.as_str()),
         payload.get("lane").and_then(|v| v.as_str()),
     );
+    let loc = BoardLoc {
+        board_scope: board_scope.clone(),
+        lane_name: lane_name.clone(),
+        bc_lane: bc_lane.clone(),
+    };
+    // 読んでから書くまでを item の DB ロックで Creorize の確定と排他にする（DB の数 ms だけ、通信は持たない）。
+    let db_lock = item_db_lock(&creo_key(ctx, &loc, &item_id));
+    let db_guard = db_lock.lock().await;
     let rec = vpdb
         .load_board(ctx.repo_dir, &board_scope, &lane_name, BOARD_PANE_ID)
         .await
@@ -317,62 +325,15 @@ pub(crate) async fn handle_board_update(
     )
     .await
     .map_err(|e| format!("board update: {}", e))?;
-    broadcast_board(ctx, &board_scope, &lane_name, bc_lane.clone()).await?;
-    let prev_type = existing.content_type.clone();
-    let loc = BoardLoc {
-        board_scope,
-        lane_name,
-        bc_lane,
-    };
-    let scheduled =
-        follow_up_creo_after_update(ctx, loc, item_id, creorized, &prev_type, &content_type)
-            .await?;
-    if scheduled {
-        Ok(serde_json::json!({"status": "ok", "creo_sync": "scheduled"}))
-    } else {
-        Ok(serde_json::json!({"status": "ok"}))
+    drop(db_guard);
+    broadcast_board(ctx, &board_scope, &lane_name, bc_lane).await?;
+    if !creorized {
+        return Ok(serde_json::json!({"status": "ok"}));
     }
-}
-
-/// board_update を書いた後の Creo への反映（action）。Board の更新は Creo の成否を待たない（失敗は item の
-/// memorySyncError に残し、UI の「Creo へ同期」でやり直せる）。戻り値は同期を予約したか。
-///
-/// 読んだ時は未保存（`seen_creorized == false`）でも、書くまでの間に Creorize が完了していることがある。
-/// その Creorize の後片付け（作成後の比較）がこの更新より前の版を見ていた場合に備え、書いた後の item を
-/// 読み直してここで拾う。どちらの順序でも、少なくとも片方が更新を見る（両方が拾っても予約は合流する）。
-async fn follow_up_creo_after_update(
-    ctx: BoardContext<'_>,
-    loc: BoardLoc,
-    item_id: String,
-    seen_creorized: bool,
-    prev_type: &str,
-    new_type: &str,
-) -> Result<bool, String> {
-    use crate::creo::board_sync as sync;
-    if seen_creorized {
-        spawn_creo_auto_sync(ctx, loc, item_id);
-        return Ok(true);
-    }
-    let latest = load_item(ctx, &loc, &item_id).await?;
-    let Some(memory_id) = latest.memory_id else {
-        return Ok(false);
-    };
-    if !sync::changes_creo_type(prev_type, new_type) {
-        spawn_creo_auto_sync(ctx, loc, item_id);
-        return Ok(true);
-    }
-    // 作った memory は元の種類のまま。同期の記録と競合しないよう item の gate の中で書く。
-    let gate = creo_gate(&creo_key(ctx, &loc, &item_id));
-    let _gate = gate.lock().await;
-    record_creo_state(
-        ctx,
-        &loc,
-        &item_id,
-        &memory_id,
-        Some(sync::TYPE_CHANGED_DURING_CREORIZE),
-    )
-    .await?;
-    Ok(false)
+    // Creorize 済みなら Creo へも背景で反映する。Board の更新は Creo の成否を待たない（失敗は item の
+    // memorySyncError に残し、UI の「Creo へ同期」でやり直せる）。
+    spawn_creo_auto_sync(ctx, loc, item_id);
+    Ok(serde_json::json!({"status": "ok", "creo_sync": "scheduled"}))
 }
 
 // ---------------------------------------------------------------------------
@@ -424,6 +385,21 @@ fn creo_key(ctx: BoardContext<'_>, loc: &BoardLoc, item_id: &str) -> String {
 fn creo_gate(key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     let mut gates = CREO_GATES.lock().unwrap_or_else(|e| e.into_inner());
     gates.entry(key.to_string()).or_default().clone()
+}
+
+/// item の DB の読み書きだけを直列にする短いロック（通信は一切持たない。保持は DB の load + write の間だけ）。
+/// `board_update` と Creorize の確定（作成後に最新 item と送った版を比べて状態を書く）を排他にして、
+/// どちらの順序でも後の側が前の側の結果を必ず見るようにする。
+/// ロック順序は `creo_gate`（外側・通信を含む）→ この DB ロック（内側）の一方向に固定する。
+static BOARD_ITEM_DB_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn item_db_lock(key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let mut locks = BOARD_ITEM_DB_LOCKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    locks.entry(key.to_string()).or_default().clone()
 }
 
 /// 自動同期の予約（calculation 寄りの action）。既に予約済みなら false（task を起こさない）。
@@ -504,6 +480,18 @@ async fn record_creo_state(
     memory_id: &str,
     sync_error: Option<&str>,
 ) -> Result<(), String> {
+    write_creo_state(ctx, loc, item_id, memory_id, sync_error).await?;
+    broadcast_board(ctx, &loc.board_scope, &loc.lane_name, loc.bc_lane.clone()).await
+}
+
+/// Creo の参照と同期状態を DB に書くだけ（broadcast しない。DB ロックの中で使う）。
+async fn write_creo_state(
+    ctx: BoardContext<'_>,
+    loc: &BoardLoc,
+    item_id: &str,
+    memory_id: &str,
+    sync_error: Option<&str>,
+) -> Result<(), String> {
     let vpdb = ctx.vpdb.ok_or("board: vpdb 未初期化")?;
     vpdb.set_board_item_creo(
         ctx.repo_dir,
@@ -515,8 +503,7 @@ async fn record_creo_state(
         sync_error,
     )
     .await
-    .map_err(|e| format!("board creo: {}", e))?;
-    broadcast_board(ctx, &loc.board_scope, &loc.lane_name, loc.bc_lane.clone()).await
+    .map_err(|e| format!("board creo: {}", e))
 }
 
 /// 本物の Creo への接続（action）。テストでは mako の credential で本物の Creo を叩かないよう、必ず失敗させる
@@ -568,23 +555,28 @@ pub(crate) async fn creorize_item(
     }
     let source = drawio_source(&item).await;
     let creo_payload = sync::creo_payload(&item, source.as_deref())?;
+    // 作成の通信は DB ロックを持たずに行う（Board の更新を待たせない）。
     let memory_id = sync::creorize(backend, &item, &creo_payload, atlas.as_deref())
         .await
         .map_err(|e| format!("{e:#}"))?;
-    record_creo_state(ctx, &loc, &item_id, &memory_id, None).await?;
-    // 作成の通信中に board_update が来ていたら、その時点では memoryId が無かったので同期の予約も
-    // 種類の検査もされていない。送った版と DB の最新を比べて、ここで埋める。
-    let latest = load_item(ctx, &loc, &item_id).await?;
-    if sync::changes_creo_type(&item.content_type, &latest.content_type) {
-        record_creo_state(
-            ctx,
-            &loc,
-            &item_id,
-            &memory_id,
-            Some(sync::TYPE_CHANGED_DURING_CREORIZE),
-        )
-        .await?;
-    } else if latest.content != item.content {
+    // 確定: DB ロックの中で最新の item を読み、実際に送った版と比べて状態を 1 回だけ書く。
+    // 通信中に来た board_update は、ここより前に書き終えている（その時点では memoryId が無いので同期の
+    // 予約も種類の検査もしていない）か、ここより後に memoryId を見て通常の同期経路に入るかのどちらか。
+    let needs_resync = {
+        let lock = item_db_lock(&creo_key(ctx, &loc, &item_id));
+        let _db = lock.lock().await;
+        let latest = load_item(ctx, &loc, &item_id).await?;
+        let (sync_error, needs_resync) =
+            if sync::changes_creo_type(&item.content_type, &latest.content_type) {
+                (Some(sync::TYPE_CHANGED_DURING_CREORIZE), false)
+            } else {
+                (None, latest.content != item.content)
+            };
+        write_creo_state(ctx, &loc, &item_id, &memory_id, sync_error).await?;
+        needs_resync
+    };
+    broadcast_board(ctx, &loc.board_scope, &loc.lane_name, loc.bc_lane.clone()).await?;
+    if needs_resync {
         spawn_creo_auto_sync(ctx, loc.clone(), item_id.clone());
     }
     Ok(serde_json::json!({
@@ -1461,10 +1453,10 @@ mod tests {
         assert!(fake.calls().is_empty(), "{:?}", fake.calls());
     }
 
-    /// TOCTOU: board_update が「未保存」と読んだ後、書くまでの間に Creorize が完了していた
-    /// （Creorize の作成後の比較は更新前の版を見た）場合も、書いた後に拾う。
+    /// 4 巡目の誤爆の再現: 種類を変えた後に Creorize した item は、送った種類と最新が同じなので
+    /// 「保存中に種類が変わった」と記録しない（比べるのは実際に送った版）。
     #[tokio::test]
-    async fn update_that_read_before_creorize_finished_is_still_synced() {
+    async fn creorize_after_a_type_change_is_not_flagged() {
         use crate::creo::board_sync::fake::FakeCreo;
         let (db, hub, id) = creo_board().await;
         let ctx = BoardContext {
@@ -1472,87 +1464,25 @@ mod tests {
             vpdb: Some(&db),
             hub: &hub,
         };
-        // T3/T4: Creorize が完了（作成後の比較では本文に差が無い）。
-        creorize_item(
+        handle_board_update(
             ctx,
-            serde_json::json!({ "item_id": id }),
-            &FakeCreo::new(),
-            None,
+            serde_json::json!({ "id": id, "content": "<p>x</p>", "content_type": "html" }),
         )
         .await
         .unwrap();
-        // T5: 未保存と読んだ board_update が書く。
-        db.update_board_item(
-            "/repos/vp",
-            "lane",
-            "",
-            BOARD_PANE_ID,
-            &id,
-            "# 後から",
-            "markdown",
-        )
-        .await
-        .unwrap();
-        let loc = BoardLoc::of(&serde_json::json!({}));
-        let scheduled =
-            follow_up_creo_after_update(ctx, loc, id.clone(), false, "markdown", "markdown")
-                .await
-                .unwrap();
-        assert!(
-            scheduled,
-            "書いた後に Creorize 済みと分かったら同期を予約する"
-        );
-        let item = wait_for_sync_error(ctx).await;
-        assert_eq!(item["content"], "# 後から");
-        assert!(
-            item["memorySyncError"]
-                .as_str()
-                .is_some_and(|e| e.contains("本物の Creo に繋がない")),
-            "{item}"
-        );
-    }
-
-    #[tokio::test]
-    async fn type_change_that_read_before_creorize_finished_is_recorded() {
-        use crate::creo::board_sync::{TYPE_CHANGED_DURING_CREORIZE, fake::FakeCreo};
-        let (db, hub, id) = creo_board().await;
-        let ctx = BoardContext {
-            repo_dir: "/repos/vp",
-            vpdb: Some(&db),
-            hub: &hub,
-        };
-        creorize_item(
-            ctx,
-            serde_json::json!({ "item_id": id }),
-            &FakeCreo::new(),
-            None,
-        )
-        .await
-        .unwrap();
-        db.update_board_item(
-            "/repos/vp",
-            "lane",
-            "",
-            BOARD_PANE_ID,
-            &id,
-            "<p>x</p>",
-            "html",
-        )
-        .await
-        .unwrap();
-        let loc = BoardLoc::of(&serde_json::json!({}));
-        let scheduled =
-            follow_up_creo_after_update(ctx, loc, id.clone(), false, "markdown", "html")
-                .await
-                .unwrap();
-        assert!(!scheduled, "種類が変わった本文は同期しない");
+        let fake = FakeCreo::new();
+        creorize_item(ctx, serde_json::json!({ "item_id": id }), &fake, None)
+            .await
+            .unwrap();
+        assert!(fake.calls()[0].contains(r#""contentType":"text/html""#));
         let item = read_first(ctx).await;
-        assert_eq!(item["memorySyncError"], TYPE_CHANGED_DURING_CREORIZE);
+        assert_eq!(item["memoryId"], "mem_fake");
+        assert!(item.get("memorySyncError").is_none(), "{item}");
     }
 
-    /// 未保存のまま（Creorize が来ていない）なら何もしない。
+    /// board_update の読み書きは item の DB ロックと排他（Creorize の確定と交互に挟まらない）。
     #[tokio::test]
-    async fn update_of_unsaved_item_does_nothing_after_write() {
+    async fn board_update_waits_for_the_item_db_lock() {
         let (db, hub, id) = creo_board().await;
         let ctx = BoardContext {
             repo_dir: "/repos/vp",
@@ -1560,12 +1490,26 @@ mod tests {
             hub: &hub,
         };
         let loc = BoardLoc::of(&serde_json::json!({}));
-        assert!(
-            !follow_up_creo_after_update(ctx, loc, id, false, "markdown", "markdown")
-                .await
-                .unwrap()
+        let lock = item_db_lock(&creo_key(ctx, &loc, &id));
+        let guard = lock.lock().await;
+        let (db2, hub2, id2) = (db.clone(), hub.clone(), id.clone());
+        let task = tokio::spawn(async move {
+            let ctx = BoardContext {
+                repo_dir: "/repos/vp",
+                vpdb: Some(&db2),
+                hub: &hub2,
+            };
+            handle_board_update(ctx, serde_json::json!({ "id": id2, "content": "# 待った" })).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            read_first(ctx).await["content"],
+            "# 初版",
+            "ロック中は書かない"
         );
-        assert!(read_first(ctx).await.get("memorySyncError").is_none());
+        drop(guard);
+        task.await.unwrap().unwrap();
+        assert_eq!(read_first(ctx).await["content"], "# 待った");
     }
 
     /// `a.drawio` という名前の symlink でも、辿った先が draw.io でなければ同期に使わない。
