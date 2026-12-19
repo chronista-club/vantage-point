@@ -544,7 +544,8 @@ impl CreoMenuAction {
     }
 }
 
-/// 保存済み item の共有メニュー（calculation）。画像は Creo 側が説明文 + 添付なので再読込を出さない。
+/// 保存済み item の共有メニュー（calculation）。再読込は daemon が断る item には出さない — 画像（Creo 側は
+/// 説明文 + 添付）と、元ファイルのある draw.io（元ファイルが正本）。
 #[must_use]
 pub fn creo_menu_actions(item: &BoardItem) -> Vec<CreoMenuAction> {
     let mut actions = vec![
@@ -552,10 +553,23 @@ pub fn creo_menu_actions(item: &BoardItem) -> Vec<CreoMenuAction> {
         CreoMenuAction::OpenInCreo,
         CreoMenuAction::Push,
     ];
-    if !item.content_type.eq_ignore_ascii_case("image") {
+    let image = item.content_type.eq_ignore_ascii_case("image");
+    let drawio_with_source = item.content_type.eq_ignore_ascii_case("drawio")
+        && item.source_path.as_deref().is_some_and(|p| !p.is_empty());
+    if !image && !drawio_with_source {
         actions.push(CreoMenuAction::Pull);
     }
     actions
+}
+
+/// 実行中の Creo 操作の文言（calculation）。
+#[must_use]
+pub fn creo_busy_label(method: &str) -> &'static str {
+    match method {
+        METHOD_CREORIZE => "保存中…",
+        METHOD_CREO_PULL => "再読込中…",
+        _ => "同期中…",
+    }
 }
 
 #[must_use]
@@ -1910,7 +1924,6 @@ const THUMB_STAGE_H: f32 = 34.0;
 /// フィルムストリップの高さ（カード + 上下の余白）。
 const THUMB_STRIP_HEIGHT: f32 = THUMB_CARD_H + 10.0;
 
-/// 色の alpha だけを差し替える（ミニ図版の控えめなインク用）。
 /// メタ情報ラインの Creo 操作（未保存 = `Creorize` ボタン / 保存済み = `mem_…` チップ + 共有メニュー）。
 fn render_creo_control(
     shell: &VpShell,
@@ -1919,14 +1932,19 @@ fn render_creo_control(
     theme: &CreoTheme,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let pending = shell.board_ui.creo_pending.contains_key(&item.id);
-    let state = creo_chip_state(item, pending);
+    let pending_method = shell
+        .board_ui
+        .creo_pending
+        .get(&item.id)
+        .map(String::as_str);
+    let state = creo_chip_state(item, pending_method.is_some());
+    let busy_label = creo_busy_label(pending_method.unwrap_or_default());
     let Some(memory_id) = item.memory_id.clone() else {
         // 未保存: バッジと同じ高さの枠付きボタン。実行中は文言で知らせ、押しても何もしない（連打抑止）。
         let item_id = item.id.clone();
         let lane = lane_name.to_string();
         let label = if state == CreoChipState::Busy {
-            "保存中…"
+            busy_label
         } else {
             "Creorize"
         };
@@ -1989,7 +2007,7 @@ fn render_creo_control(
                 .color(to_hsla(theme.text_secondary)),
         )
         .child(SharedString::from(if state == CreoChipState::Busy {
-            "同期中…".to_string()
+            busy_label.to_string()
         } else {
             short_memory_id(&memory_id)
         }));
@@ -2092,6 +2110,7 @@ fn render_creo_control(
     wrap.into_any_element()
 }
 
+/// 色の alpha だけを差し替える（ミニ図版の控えめなインク用）。
 const fn with_alpha(c: Rgb, a: u8) -> Rgb {
     Rgb { a, ..c }
 }
@@ -3905,6 +3924,16 @@ mod tests {
         );
         let img = sample_item("a", "image", "data:image/png;base64,AA==");
         assert!(!creo_menu_actions(&img).contains(&CreoMenuAction::Pull));
+        let mut sourced = sample_item("a", "drawio", "<mxfile/>");
+        assert!(creo_menu_actions(&sourced).contains(&CreoMenuAction::Pull));
+        sourced.source_path = Some("/tmp/a.drawio".into());
+        assert!(
+            !creo_menu_actions(&sourced).contains(&CreoMenuAction::Pull),
+            "元ファイルのある draw.io は再読込を出さない"
+        );
+        assert_eq!(creo_busy_label(METHOD_CREORIZE), "保存中…");
+        assert_eq!(creo_busy_label(METHOD_CREO_PULL), "再読込中…");
+        assert_eq!(creo_busy_label(METHOD_CREO_PUSH), "同期中…");
         let labels: Vec<&str> = creo_menu_actions(&md).iter().map(|a| a.label()).collect();
         assert_eq!(
             labels,

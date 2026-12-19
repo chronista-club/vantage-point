@@ -298,6 +298,14 @@ pub(crate) async fn handle_board_update(
         crate::commands::pane::check_image_thumb(&content)?;
     }
     let creorized = existing.memory_id.is_some();
+    if creorized
+        && crate::creo::board_sync::changes_creo_type(&existing.content_type, &content_type)
+    {
+        return Err(format!(
+            "board_update: {}",
+            crate::creo::board_sync::TYPE_CHANGE_REFUSED
+        ));
+    }
     vpdb.update_board_item(
         ctx.repo_dir,
         &board_scope,
@@ -353,10 +361,45 @@ impl BoardLoc {
     }
 }
 
-/// Creo とのやり取りを直列にする。毎回 DB の最新の item を読んでから送るので、続けて更新されても
-/// 先の PUT が後の PUT を追い越して古い本文が残ることはなく、同じ item を二重に Creorize もしない。
-static CREO_GATE: std::sync::LazyLock<tokio::sync::Mutex<()>> =
-    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+/// Creo とのやり取りを item ごとに直列にする（gate）。毎回 DB の最新の item を読んでから送るので、続けて
+/// 更新されても先の PUT が後の PUT を追い越して古い本文が残ることはなく、同じ item を二重に Creorize もしない。
+/// 別の item・別の repo の通信は待たない（遅い Creo の背後で無関係な操作が app の 30 秒上限に掛からない）。
+static CREO_GATES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// 自動同期を予約済みで、まだ item を読みに行っていない item。予約済みなら新しい task を起こさない
+/// （task は走る時に最新の本文を読むので、間の更新はまとめて 1 回で届く）。
+static CREO_SYNC_SCHEDULED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn creo_key(ctx: BoardContext<'_>, loc: &BoardLoc, item_id: &str) -> String {
+    format!(
+        "{}\u{1f}{}\u{1f}{}\u{1f}{item_id}",
+        ctx.repo_dir, loc.board_scope, loc.lane_name
+    )
+}
+
+fn creo_gate(key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let mut gates = CREO_GATES.lock().unwrap_or_else(|e| e.into_inner());
+    gates.entry(key.to_string()).or_default().clone()
+}
+
+/// 自動同期の予約（calculation 寄りの action）。既に予約済みなら false（task を起こさない）。
+fn try_schedule_creo_sync(key: &str) -> bool {
+    CREO_SYNC_SCHEDULED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.to_string())
+}
+
+fn take_creo_sync_schedule(key: &str) {
+    CREO_SYNC_SCHEDULED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
+}
 
 fn required_item_id(payload: &serde_json::Value, ctx_name: &str) -> Result<String, String> {
     payload
@@ -454,7 +497,8 @@ pub(crate) async fn creorize_item(
     use crate::creo::board_sync as sync;
     let item_id = required_item_id(&payload, "board_creorize")?;
     let loc = BoardLoc::of(&payload);
-    let _gate = CREO_GATE.lock().await;
+    let gate = creo_gate(&creo_key(ctx, &loc, &item_id));
+    let _gate = gate.lock().await;
     let item = load_item(ctx, &loc, &item_id).await?;
     let web_base = backend.web_base();
     if let Some(id) = item.memory_id.as_deref() {
@@ -508,8 +552,19 @@ pub(crate) async fn push_item(
     item_id: &str,
     backend: Result<&dyn crate::creo::board_sync::CreoBoardBackend, String>,
 ) -> Result<(), String> {
+    let gate = creo_gate(&creo_key(ctx, loc, item_id));
+    let _gate = gate.lock().await;
+    push_item_locked(ctx, loc, item_id, backend).await
+}
+
+/// gate を握った後の本体（自動同期は gate を握ってから予約を外すので、ここを直接呼ぶ）。
+async fn push_item_locked(
+    ctx: BoardContext<'_>,
+    loc: &BoardLoc,
+    item_id: &str,
+    backend: Result<&dyn crate::creo::board_sync::CreoBoardBackend, String>,
+) -> Result<(), String> {
     use crate::creo::board_sync as sync;
-    let _gate = CREO_GATE.lock().await;
     let item = load_item(ctx, loc, item_id).await?;
     let memory_id = item
         .memory_id
@@ -528,7 +583,10 @@ pub(crate) async fn push_item(
         }
     };
     let error = result.as_ref().err().map(String::as_str);
-    record_creo_state(ctx, loc, item_id, &memory_id, error).await?;
+    // 状態が変わらない時は書かない（更新のたびに Board 全体を broadcast しない）。
+    if item.memory_sync_error.as_deref() != error {
+        record_creo_state(ctx, loc, item_id, &memory_id, error).await?;
+    }
     result
 }
 
@@ -537,6 +595,10 @@ fn spawn_creo_auto_sync(ctx: BoardContext<'_>, loc: BoardLoc, item_id: String) {
     let Some(vpdb) = ctx.vpdb.cloned() else {
         return;
     };
+    let key = creo_key(ctx, &loc, &item_id);
+    if !try_schedule_creo_sync(&key) {
+        return;
+    }
     let repo_dir = ctx.repo_dir.to_string();
     let hub = ctx.hub.clone();
     tokio::spawn(async move {
@@ -545,8 +607,12 @@ fn spawn_creo_auto_sync(ctx: BoardContext<'_>, loc: BoardLoc, item_id: String) {
             vpdb: Some(&vpdb),
             hub: &hub,
         };
+        let gate = creo_gate(&key);
+        let _gate = gate.lock().await;
+        // ここから先の更新は新しい予約になる（この task が読む本文より後の更新を取りこぼさない）。
+        take_creo_sync_schedule(&key);
         let backend = connect_live().await;
-        let result = push_item(
+        let result = push_item_locked(
             ctx,
             &loc,
             &item_id,
@@ -580,15 +646,16 @@ pub(crate) async fn pull_item(
     let vpdb = ctx.vpdb.ok_or("board_creo_pull: vpdb 未初期化")?;
     let item_id = required_item_id(&payload, "board_creo_pull")?;
     let loc = BoardLoc::of(&payload);
-    let _gate = CREO_GATE.lock().await;
+    let gate = creo_gate(&creo_key(ctx, &loc, &item_id));
+    let _gate = gate.lock().await;
     let item = load_item(ctx, &loc, &item_id).await?;
     let memory_id = item
         .memory_id
         .clone()
         .ok_or("この item はまだ Creorize されていません")?;
-    // 画像は Creo 側が説明文 + 添付なので、HTTP の前に断る。
-    if item.content_type.eq_ignore_ascii_case("image") {
-        return Err(sync::IMAGE_PULL_REFUSED.to_string());
+    // 画像・元ファイルのある draw.io は、HTTP の前に断る。
+    if let Some(reason) = sync::pull_refusal(&item) {
+        return Err(reason.to_string());
     }
     let fetched = backend
         .fetch_memory(&memory_id)
@@ -1127,6 +1194,123 @@ mod tests {
                 .as_str()
                 .is_some_and(|e| e.contains("本物の Creo に繋がない")),
             "{item}"
+        );
+    }
+
+    /// Creorize 済み item は Creo の型が変わる種類変更を断る（Creo の型は作成時に決まる）。
+    #[tokio::test]
+    async fn creorized_item_refuses_a_creo_type_change() {
+        use crate::creo::board_sync::fake::FakeCreo;
+        let (db, hub, id) = creo_board().await;
+        let ctx = BoardContext {
+            repo_dir: "/repos/vp",
+            vpdb: Some(&db),
+            hub: &hub,
+        };
+        creorize_item(
+            ctx,
+            serde_json::json!({ "item_id": id }),
+            &FakeCreo::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let err = handle_board_update(
+            ctx,
+            serde_json::json!({ "id": id, "content": "<p>x</p>", "content_type": "html" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("種類は変えられません"), "{err}");
+        let item = read_first(ctx).await;
+        assert_eq!(item["contentType"], "markdown");
+        assert_eq!(item["content"], "# 初版");
+    }
+
+    /// 元ファイルのある draw.io は、Creo から再読込しない（元ファイルが正本。HTTP の前に断る）。
+    #[tokio::test]
+    async fn pull_refuses_drawio_with_a_source_file_before_http() {
+        use crate::creo::board_sync::fake::FakeCreo;
+        let db = std::sync::Arc::new(crate::db::VpDb::connect_mem().await.unwrap());
+        let hub = Hub::new();
+        let ctx = BoardContext {
+            repo_dir: "/repos/vp",
+            vpdb: Some(&db),
+            hub: &hub,
+        };
+        let res = handle_canvas_command(
+            ctx,
+            serde_json::json!({
+                "type": "show", "pane_id": "main",
+                "content": { "drawio": { "xml": "<mxfile/>", "source_path": "/repos/vp/docs/a.drawio" } },
+                "append": false, "title": "a.drawio"
+            }),
+        )
+        .await
+        .unwrap();
+        let id = res["id"].as_str().unwrap().to_string();
+        let fake = FakeCreo::new();
+        creorize_item(ctx, serde_json::json!({ "item_id": id }), &fake, None)
+            .await
+            .unwrap();
+        let err = pull_item(ctx, serde_json::json!({ "item_id": id }), &fake)
+            .await
+            .unwrap_err();
+        assert!(err.contains("元ファイル"), "{err}");
+        assert!(
+            !fake.calls().iter().any(|c| c.starts_with("fetch")),
+            "{:?}",
+            fake.calls()
+        );
+    }
+
+    /// 自動同期は予約済みの item に 2 本目の task を起こさない（走る時に最新を読むので 1 回で足りる）。
+    #[test]
+    fn auto_sync_schedule_coalesces_per_item() {
+        let key = "test-coalesce\u{1f}lane\u{1f}\u{1f}it";
+        assert!(try_schedule_creo_sync(key));
+        assert!(!try_schedule_creo_sync(key), "予約済みなら起こさない");
+        assert!(
+            try_schedule_creo_sync("test-coalesce-other"),
+            "別 item は別の予約"
+        );
+        take_creo_sync_schedule(key);
+        assert!(
+            try_schedule_creo_sync(key),
+            "読みに行った後の更新は新しい予約"
+        );
+        take_creo_sync_schedule(key);
+        take_creo_sync_schedule("test-coalesce-other");
+    }
+
+    /// 同期済みのまま成功した同期は、DB にも書かず broadcast もしない（更新のたびに Board 全体を流さない）。
+    #[tokio::test]
+    async fn unchanged_sync_state_is_not_rebroadcast() {
+        use crate::creo::board_sync::{CreoBoardBackend, fake::FakeCreo};
+        let (db, hub, id) = creo_board().await;
+        let ctx = BoardContext {
+            repo_dir: "/repos/vp",
+            vpdb: Some(&db),
+            hub: &hub,
+        };
+        creorize_item(
+            ctx,
+            serde_json::json!({ "item_id": id }),
+            &FakeCreo::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut rx = hub.subscribe();
+        let loc = BoardLoc::of(&serde_json::json!({}));
+        let ok = FakeCreo::new();
+        push_item(ctx, &loc, &id, Ok(&ok as &dyn CreoBoardBackend))
+            .await
+            .unwrap();
+        assert_eq!(ok.calls().len(), 1, "PUT はする");
+        assert!(
+            rx.try_recv().is_err(),
+            "状態が変わらないので broadcast しない"
         );
     }
 

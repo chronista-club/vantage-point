@@ -16,8 +16,9 @@ use base64::Engine as _;
 
 use crate::protocol::BoardItem;
 
-/// 外部 HTTP なので短めに切る（app → daemon の要求は 30 秒で切れるので、作成 + 添付が収まる長さ）。
-const CREO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+/// 外部 HTTP なので短めに切る。app → daemon の要求は 30 秒で切れるので、画像の Creorize の最悪
+/// （作成 + 添付 + 失敗時の削除 = 3 回）でも収まる長さにする。
+const CREO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(9);
 
 /// 失敗理由として表に出す server の `error` 文言の上限（Board の通知 1 行に収める）。
 const ERROR_MESSAGE_CHARS: usize = 160;
@@ -30,6 +31,14 @@ pub const DRAWIO_MIME: &str = "application/vnd.jgraph.mxfile";
 /// 画像 item の再読込を断る理由（Creo 側は説明文 + 添付なので、Board の画像を説明文で潰さない）。
 pub const IMAGE_PULL_REFUSED: &str =
     "画像の item は Creo から再読込できません（Creo 側の本体は添付ファイルです）";
+
+/// 元ファイルのある draw.io の再読込を断る理由。表示も同期も元ファイルが正本なので、Board の本文だけ
+/// 置き換えても見えず、次の同期で元ファイルの内容が Creo を上書きしてしまう。
+pub const DRAWIO_SOURCE_PULL_REFUSED: &str = "元ファイルのある draw.io は Creo から再読込できません（元ファイルが正本です。Creo 側の変更は draw.io で元ファイルに反映してください）";
+
+/// Creorize 済み item の種類変更を断る理由（Creo の contentType は作成時に決まり、PUT で変えられない）。
+pub const TYPE_CHANGE_REFUSED: &str =
+    "Creorize 済みの item の種類は変えられません（Creo 側の種類は保存時に決まります）";
 
 /// 画像 item の本体の出どころ（data）。元ファイルがあればそれ、無ければ Board の縮小版 data URI。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,7 +154,8 @@ pub fn creo_payload(item: &BoardItem, drawio_source: Option<&str>) -> Result<Cre
         });
     }
     let content = match (item.content_type.as_str(), drawio_source) {
-        ("drawio", Some(src)) if !src.trim().is_empty() => src.to_string(),
+        ("drawio", Some(src)) if !src.trim().is_empty() => mxfile_of(src)?,
+        ("drawio", _) if !item.content.trim().is_empty() => mxfile_of(&item.content)?,
         _ => item.content.clone(),
     };
     if content.trim().is_empty() {
@@ -180,6 +190,69 @@ pub fn create_body(
         body["atlasId"] = serde_json::Value::String(atlas.to_string());
     }
     body
+}
+
+/// 再読込できない item の理由（calculation）。画像と、元ファイルのある draw.io は断る。
+#[must_use]
+pub fn pull_refusal(item: &BoardItem) -> Option<&'static str> {
+    if item.content_type.eq_ignore_ascii_case("image") {
+        return Some(IMAGE_PULL_REFUSED);
+    }
+    if item.content_type.eq_ignore_ascii_case("drawio")
+        && item.source_path.as_deref().is_some_and(|p| !p.is_empty())
+    {
+        return Some(DRAWIO_SOURCE_PULL_REFUSED);
+    }
+    None
+}
+
+/// Creorize 済み item の種類変更が Creo の型を変えてしまうか（calculation）。`log` → `text` のように
+/// Creo 側で同じ型になる変更は通す。
+#[must_use]
+pub fn changes_creo_type(from: &str, to: &str) -> bool {
+    creo_content_type(from) != creo_content_type(to)
+}
+
+/// draw.io の本文を Creo が受ける `<mxfile>` に揃える（calculation）。`.drawio.svg` は root `<svg>` の
+/// `content` 属性に `<mxfile>` を持つので取り出す。規則は vp-app `drawio::normalize_mxfile` と同じ
+/// （片方を変えたらもう片方も）。
+pub fn mxfile_of(xml: &str) -> Result<String, String> {
+    let text = strip_public_doctype(xml);
+    let opts = roxmltree::ParsingOptions {
+        allow_dtd: false,
+        ..roxmltree::ParsingOptions::default()
+    };
+    let doc = roxmltree::Document::parse_with_options(&text, opts)
+        .map_err(|e| format!("draw.io の XML を読めません: {e}"))?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "svg" {
+        return Ok(text.into_owned());
+    }
+    root.attribute("content")
+        .filter(|c| !c.trim().is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "SVG に draw.io の図が埋め込まれていません".to_string())
+}
+
+/// `<!DOCTYPE name PUBLIC "…" "…">` を同じ長さの空白に置き換える（roxmltree は DTD を一律に拒否するため。
+/// 内部 subset を持つもの・SYSTEM は残して parse に拒否させる）。vp-app `drawio::strip_public_doctype` と同じ。
+fn strip_public_doctype(xml: &str) -> std::borrow::Cow<'_, str> {
+    let Some(start) = xml.find("<!DOCTYPE") else {
+        return std::borrow::Cow::Borrowed(xml);
+    };
+    let Some(len) = xml[start..].find('>') else {
+        return std::borrow::Cow::Borrowed(xml);
+    };
+    let decl = &xml[start..=start + len];
+    let is_public = decl.split_whitespace().nth(2) == Some("PUBLIC");
+    if !is_public || decl.contains('[') {
+        return std::borrow::Cow::Borrowed(xml);
+    }
+    let mut out = String::with_capacity(xml.len());
+    out.push_str(&xml[..start]);
+    out.push_str(&" ".repeat(decl.len()));
+    out.push_str(&xml[start + decl.len()..]);
+    std::borrow::Cow::Owned(out)
 }
 
 /// Creo から取り込んだ本文を Board の (本文, content_type) へ（calculation）。
@@ -287,13 +360,14 @@ pub fn image_from_data_uri(uri: &str) -> Result<ImageUpload, String> {
 }
 
 /// 画像の本体を読む（action。元ファイルは読めなければ縮小版に戻らず失敗にする — 黙って画質を落とさない）。
-pub fn load_image(source: &ImageSource) -> Result<ImageUpload, String> {
+pub async fn load_image(source: &ImageSource) -> Result<ImageUpload, String> {
     match source {
         ImageSource::DataUri(uri) => image_from_data_uri(uri),
         ImageSource::File(path) => {
             let mime = image_mime_for_path(path)
                 .ok_or_else(|| format!("この画像ファイルは添付できません: {path}"))?;
-            let bytes = std::fs::read(path)
+            let bytes = tokio::fs::read(path)
+                .await
                 .map_err(|e| format!("画像ファイルを読めません（{path}）: {e}"))?;
             let file_name = std::path::Path::new(path)
                 .file_name()
@@ -334,12 +408,10 @@ pub async fn creorize(
         payload.image.is_some() || !item.content_type.eq_ignore_ascii_case("image"),
         "画像の本体（元ファイル・縮小版）がありません"
     );
-    let image = payload
-        .image
-        .as_ref()
-        .map(load_image)
-        .transpose()
-        .map_err(anyhow::Error::msg)?;
+    let image = match payload.image.as_ref() {
+        Some(source) => Some(load_image(source).await.map_err(anyhow::Error::msg)?),
+        None => None,
+    };
     let created = backend
         .create_memory(create_body(payload, atlas, item))
         .await?;
@@ -607,6 +679,53 @@ mod tests {
         assert!(p.content.starts_with("# shot.png"), "{}", p.content);
         let bodiless = creo_payload(&item("image", ""), None).expect("説明文の同期はできる");
         assert_eq!(bodiless.image, None);
+    }
+
+    /// `.drawio.svg` は SVG のまま送らず、埋め込みの `<mxfile>` を取り出す（Creo は root が mxfile 以外を拒否）。
+    #[test]
+    fn drawio_svg_sends_the_embedded_mxfile() {
+        let svg = r#"<?xml version="1.0"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns="http://www.w3.org/2000/svg" content="&lt;mxfile&gt;&lt;diagram name=&quot;p&quot;/&gt;&lt;/mxfile&gt;"><g/></svg>"#;
+        let want = r#"<mxfile><diagram name="p"/></mxfile>"#;
+        let pinned = creo_payload(&item("drawio", svg), None).unwrap();
+        assert_eq!(pinned.content, want, "Board に貼った SVG 本文");
+        let mut it = item("drawio", "<mxfile>old</mxfile>");
+        it.source_path = Some("/tmp/a.drawio.svg".into());
+        assert_eq!(
+            creo_payload(&it, Some(svg)).unwrap().content,
+            want,
+            "元ファイルの SVG"
+        );
+        assert!(
+            creo_payload(
+                &item("drawio", r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#),
+                None
+            )
+            .is_err(),
+            "図の埋め込まれていない SVG は送らない"
+        );
+    }
+
+    #[test]
+    fn pull_is_refused_for_images_and_drawio_with_a_source_file() {
+        assert_eq!(pull_refusal(&item("image", "x")), Some(IMAGE_PULL_REFUSED));
+        assert_eq!(pull_refusal(&item("drawio", "<mxfile/>")), None);
+        let mut it = item("drawio", "<mxfile/>");
+        it.source_path = Some("/tmp/a.drawio".into());
+        assert_eq!(pull_refusal(&it), Some(DRAWIO_SOURCE_PULL_REFUSED));
+        assert_eq!(pull_refusal(&item("markdown", "x")), None);
+    }
+
+    #[test]
+    fn type_changes_are_judged_by_the_creo_type() {
+        assert!(
+            !changes_creo_type("log", "text"),
+            "Creo では同じ text/plain"
+        );
+        assert!(!changes_creo_type("md", "markdown"));
+        assert!(changes_creo_type("markdown", "html"));
+        assert!(changes_creo_type("drawio", "markdown"));
     }
 
     #[test]
