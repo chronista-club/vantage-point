@@ -1,6 +1,6 @@
 # Vantage Point ブランド正本
 
-**図案の唯一の編集元は `source.svg`。** 2026-10-09に採用したGenerator調整版。4色の山・太陽と、青紫の光がにじむアプリ背景を含む。`vp-mark` groupが背景なしのロゴ、外側の構成がアプリアイコン。
+**図案の唯一の編集元は `source.svg`。** 2026-10-09に採用したGenerator調整版を、2026-12-19にシンプル版 VP-1（雪の境界・中央仕切りなし）へ更新したもの。4色の山・太陽と、青紫の光がにじむアプリ背景を含む。`vp-mark` groupが背景なしのロゴ、外側の構成がアプリアイコン。
 
 生成方法・配色・同期先は [design 74](../../docs/design/74-brand-identity.md)。`generated/` と `crates/vp-app/assets/icon.*`、portal側のファイルは生成物であり、直接変更しない。
 
