@@ -39,7 +39,7 @@ creo-ui-inspector = { git = "https://github.com/chronista-club/creo-ui.git", rev
 
 # R-Peek Plugin Host（ui/rpeek_host/、`vp-rpeek` v1）: マニフェスト / PaneSnapshot の型（lnx-vp-plugin を
 # `lnx_client::rpeek` として再公開）と `RpeekClient`。rev は crates/vantage-point と同一（Cargo.lock に rev を増やさない）。
-lnx-client = { git = "https://github.com/chronista-club/lnx.git", rev = "0c31bbc85fca271141331a942ad53a8bc9f89f52" }
+lnx-client = { git = "https://github.com/chronista-club/lnx.git", rev = "2de830f3fffe09641f1b56afb37929cdbcde93da" }
 
 # Board ペイン専用: 任意の HTML / SVG / Mermaid を描画する遅延子 WebView (`build_as_child`)
 wry = "0.56"

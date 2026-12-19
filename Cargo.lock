@@ -5610,12 +5610,12 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 [[package]]
 name = "lnx-client"
 version = "0.4.1"
-source = "git+https://github.com/chronista-club/lnx.git?rev=0c31bbc85fca271141331a942ad53a8bc9f89f52#0c31bbc85fca271141331a942ad53a8bc9f89f52"
+source = "git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da#2de830f3fffe09641f1b56afb37929cdbcde93da"
 dependencies = [
  "anyhow",
  "club-unison",
- "lnx-protocol 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=0c31bbc85fca271141331a942ad53a8bc9f89f52)",
- "lnx-vp-plugin 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=0c31bbc85fca271141331a942ad53a8bc9f89f52)",
+ "lnx-protocol 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da)",
+ "lnx-vp-plugin 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da)",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -5640,7 +5640,7 @@ dependencies = [
 [[package]]
 name = "lnx-gear"
 version = "0.4.1"
-source = "git+https://github.com/chronista-club/lnx.git?rev=0c31bbc85fca271141331a942ad53a8bc9f89f52#0c31bbc85fca271141331a942ad53a8bc9f89f52"
+source = "git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da#2de830f3fffe09641f1b56afb37929cdbcde93da"
 dependencies = [
  "club-kdl",
  "serde",
@@ -5664,7 +5664,7 @@ dependencies = [
 [[package]]
 name = "lnx-protocol"
 version = "0.4.1"
-source = "git+https://github.com/chronista-club/lnx.git?rev=0c31bbc85fca271141331a942ad53a8bc9f89f52#0c31bbc85fca271141331a942ad53a8bc9f89f52"
+source = "git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da#2de830f3fffe09641f1b56afb37929cdbcde93da"
 dependencies = [
  "serde",
  "serde_json",
@@ -5684,10 +5684,10 @@ dependencies = [
 [[package]]
 name = "lnx-surface"
 version = "0.4.1"
-source = "git+https://github.com/chronista-club/lnx.git?rev=0c31bbc85fca271141331a942ad53a8bc9f89f52#0c31bbc85fca271141331a942ad53a8bc9f89f52"
+source = "git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da#2de830f3fffe09641f1b56afb37929cdbcde93da"
 dependencies = [
  "club-kdl",
- "lnx-gear 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=0c31bbc85fca271141331a942ad53a8bc9f89f52)",
+ "lnx-gear 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da)",
  "mlua",
  "serde",
  "serde_json",
@@ -5710,11 +5710,11 @@ dependencies = [
 [[package]]
 name = "lnx-vp-plugin"
 version = "0.4.1"
-source = "git+https://github.com/chronista-club/lnx.git?rev=0c31bbc85fca271141331a942ad53a8bc9f89f52#0c31bbc85fca271141331a942ad53a8bc9f89f52"
+source = "git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da#2de830f3fffe09641f1b56afb37929cdbcde93da"
 dependencies = [
  "club-kdl",
- "lnx-protocol 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=0c31bbc85fca271141331a942ad53a8bc9f89f52)",
- "lnx-surface 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=0c31bbc85fca271141331a942ad53a8bc9f89f52)",
+ "lnx-protocol 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da)",
+ "lnx-surface 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da)",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -11551,8 +11551,8 @@ dependencies = [
  "hostname",
  "image",
  "libc",
- "lnx-client 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=0c31bbc85fca271141331a942ad53a8bc9f89f52)",
- "lnx-gear 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=0c31bbc85fca271141331a942ad53a8bc9f89f52)",
+ "lnx-client 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da)",
+ "lnx-gear 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da)",
  "midir",
  "notify",
  "portable-pty",
@@ -11639,7 +11639,7 @@ dependencies = [
  "ignore",
  "image",
  "libc",
- "lnx-client 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=0c31bbc85fca271141331a942ad53a8bc9f89f52)",
+ "lnx-client 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da)",
  "midir",
  "mlua",
  "muda",
