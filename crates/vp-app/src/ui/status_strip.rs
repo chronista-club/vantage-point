@@ -47,6 +47,8 @@ pub(crate) struct ChainStripInputs<'a> {
     pub(crate) runs: &'a [vp_chains::ChainRun],
     /// クリックして見た失敗の run
     pub(crate) dismissed_failed: &'a std::collections::HashSet<String>,
+    /// `×` で閉じた時刻（epoch ms）。`finished_at_ms` がこれ以下の `Failed` は出さない（永続、0 = 無し）
+    pub(crate) dismissed_failed_before_ms: u64,
     pub(crate) now_ms: u64,
 }
 
@@ -138,7 +140,10 @@ pub(crate) fn chain_strip_state(i: ChainStripInputs<'_>) -> ChainStripUiState {
         };
     }
     if let Some(r) = settled.iter().find(|r| {
-        matches!(r.state, ChainRunState::Failed { .. }) && !i.dismissed_failed.contains(&r.run_id)
+        matches!(r.state, ChainRunState::Failed { .. })
+            && !i.dismissed_failed.contains(&r.run_id)
+            && r.finished_at_ms
+                .is_some_and(|t| t > i.dismissed_failed_before_ms)
     }) {
         let at = match r.state {
             ChainRunState::Failed {
@@ -615,6 +620,7 @@ fn render_chain_cluster(
     let state = chain_strip_state(ChainStripInputs {
         runs: &shell.rrail_ui.chains.runs,
         dismissed_failed: &shell.rrail_ui.chains.dismissed_failed,
+        dismissed_failed_before_ms: shell.ui.settings.dismissed_failed_before_ms.unwrap_or(0),
         now_ms: now,
     });
     let run = shell
@@ -673,32 +679,70 @@ fn render_chain_cluster(
     )
     .w(logical_px(dots_w))
     .h(logical_px(8.0));
+    let show_close = dismiss.is_some();
+    let button = div()
+        .id("status-chain")
+        .role(Role::Button)
+        .aria_label(SharedString::from(format!("{text} — Chains を開く")))
+        .cursor_pointer()
+        .py(logical_px(GROUND_ITEM_PAD_Y_PX))
+        .px(logical_px(GROUND_ITEM_PAD_X_PX))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+            shell.open_chains_from_strip(dismiss.clone(), cx);
+        }))
+        .flex()
+        .items_center()
+        .gap(logical_px(tokens::LAYOUT_GAP_TIGHT))
+        .child(PresenceDot::new("status-chain-dot", presence).diameter(6.0))
+        .child(dots)
+        .child(
+            div()
+                .text_size(logical_px(GROUND_TEXT_PX))
+                .text_color(to_rgba(color))
+                .child(SharedString::from(text)),
+        );
+    let close = show_close.then(|| render_failed_close_button(&theme, cx));
     Some(
         div()
-            .id("status-chain")
-            .role(Role::Button)
-            .aria_label(SharedString::from(format!("{text} — Chains を開く")))
-            .cursor_pointer()
-            .py(logical_px(GROUND_ITEM_PAD_Y_PX))
-            .px(logical_px(GROUND_ITEM_PAD_X_PX))
-            .rounded(logical_px(tokens::RADIUS_XS))
-            .hover(move |s| s.bg(hover_bg))
-            .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                shell.open_chains_from_strip(dismiss.clone(), cx);
-            }))
             .flex()
             .items_center()
-            .gap(logical_px(tokens::LAYOUT_GAP_TIGHT))
-            .child(PresenceDot::new("status-chain-dot", presence).diameter(6.0))
-            .child(dots)
-            .child(
-                div()
-                    .text_size(logical_px(GROUND_TEXT_PX))
-                    .text_color(to_rgba(color))
-                    .child(SharedString::from(text)),
-            )
+            .child(button)
+            .children(close)
             .into_any_element(),
     )
+}
+
+/// 失敗表示の右隣の `×`。押すとその時点までの `Failed` をまとめて閉じる（R-Peek は開かない）。
+fn render_failed_close_button(
+    theme: &creo_ui_gpui::CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    div()
+        .id("status-chain-failed-close")
+        .role(Role::Button)
+        .aria_label("失敗通知を閉じる")
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(logical_px(GROUND_ITEM_PAD_Y_PX))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .opacity(ground_opacity(false))
+        .hover(move |s| s.opacity(ground_opacity(true)).bg(hover_bg))
+        .child(
+            CreoIcon::new(CreoIconName::Close)
+                .size(CreoIconSize::Xs)
+                .color(to_hsla(theme.text_secondary)),
+        )
+        .on_click(cx.listener(|shell, _ev, _win, cx| {
+            cx.stop_propagation();
+            shell.dismiss_all_failed_from_strip(cx);
+        }))
+        .hoverable_tooltip(|_, cx| cx.new(|_| StatusHint("失敗通知を閉じる".into())).into())
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -743,6 +787,7 @@ mod tests {
         let idle = chain_strip_state(ChainStripInputs {
             runs: &[],
             dismissed_failed: &none,
+            dismissed_failed_before_ms: 0,
             now_ms: 0,
         });
         assert_eq!(idle, ChainStripUiState::Idle);
@@ -754,6 +799,7 @@ mod tests {
         let st = chain_strip_state(ChainStripInputs {
             runs: &runs,
             dismissed_failed: &none,
+            dismissed_failed_before_ms: 0,
             now_ms: 72_000,
         });
         assert_eq!(
@@ -785,6 +831,7 @@ mod tests {
         let st = chain_strip_state(ChainStripInputs {
             runs: &[ok, paused],
             dismissed_failed: &none,
+            dismissed_failed_before_ms: 0,
             now_ms: 12_000,
         });
         assert_eq!(
@@ -804,6 +851,7 @@ mod tests {
         let st = chain_strip_state(ChainStripInputs {
             runs: std::slice::from_ref(&ok),
             dismissed_failed: &dismissed,
+            dismissed_failed_before_ms: 0,
             now_ms: 110_000,
         });
         assert!(
@@ -812,6 +860,7 @@ mod tests {
         let st = chain_strip_state(ChainStripInputs {
             runs: std::slice::from_ref(&ok),
             dismissed_failed: &dismissed,
+            dismissed_failed_before_ms: 0,
             now_ms: 120_000,
         });
         assert_eq!(st, ChainStripUiState::Idle, "20 秒で静かに消える");
@@ -831,6 +880,7 @@ mod tests {
         let st = chain_strip_state(ChainStripInputs {
             runs: &runs,
             dismissed_failed: &dismissed,
+            dismissed_failed_before_ms: 0,
             now_ms: 999_999,
         });
         assert_eq!(
@@ -844,9 +894,51 @@ mod tests {
         let st = chain_strip_state(ChainStripInputs {
             runs: &runs,
             dismissed_failed: &dismissed,
+            dismissed_failed_before_ms: 0,
             now_ms: 999_999,
         });
         assert_eq!(st, ChainStripUiState::Idle);
+    }
+
+    #[test]
+    fn dismiss_before_hides_all_past_failures_but_not_newer_ones() {
+        use vp_chains::ChainRunState::*;
+        let fail = || Failed {
+            phase_index: Some(0),
+            round: None,
+            exit_code: None,
+            error: "x".into(),
+        };
+        let none = std::collections::HashSet::new();
+        // 新しい順: 最新の失敗 + 1 つ前の古い失敗
+        let runs = vec![
+            chain_run("new", fail(), 0, Some(200_000)),
+            chain_run("old", fail(), 0, Some(100_000)),
+        ];
+        let state = |runs: &[vp_chains::ChainRun], before| {
+            chain_strip_state(ChainStripInputs {
+                runs,
+                dismissed_failed: &none,
+                dismissed_failed_before_ms: before,
+                now_ms: 999_999,
+            })
+        };
+        assert!(matches!(
+            state(&runs, 0),
+            ChainStripUiState::SettledFailed { .. }
+        ));
+        // × で「最新の finished_at」まで閉じる → 古い Failed も湧かず Idle
+        assert_eq!(state(&runs, 200_000), ChainStripUiState::Idle);
+        // 閉じたあとに起きた Failed は従来どおり出る
+        let mut later = vec![chain_run("later", fail(), 0, Some(300_000))];
+        later.extend(runs);
+        assert_eq!(
+            state(&later, 200_000),
+            ChainStripUiState::SettledFailed {
+                run_id: "later".into(),
+                text: "app:swap:detached · Failed at 1/4".into()
+            }
+        );
     }
 
     #[test]
