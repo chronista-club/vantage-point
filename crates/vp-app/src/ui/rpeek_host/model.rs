@@ -158,7 +158,7 @@ impl FoldState {
 /// 1 plugin の接続状態（UI 表示用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConnState {
-    /// まだ接続を始めていない（Plugins タブを開いていない）。
+    /// 接続していない（Plugins を表示していない。表示すると接続する）。
     Idle,
     /// 接続試行中。`attempt` は 0 始まりの連続失敗回数。
     Connecting { attempt: u32 },
@@ -177,7 +177,8 @@ impl ConnState {
     #[must_use]
     pub(crate) fn summary(&self) -> String {
         match self {
-            Self::Idle => "未接続".into(),
+            // 接続は Plugins を表示している間だけ持つので、Idle は「止まっている」ではない
+            Self::Idle => "開くと接続".into(),
             Self::Connecting { attempt: 0 } => "接続を試行中".into(),
             Self::Connecting { attempt } => format!("再接続中（{} 回目）", attempt + 1),
             Self::Connected => "接続中".into(),
@@ -690,7 +691,7 @@ mod tests {
 
     #[test]
     fn conn_state_summary_and_presence() {
-        assert_eq!(ConnState::Idle.summary(), "未接続");
+        assert_eq!(ConnState::Idle.summary(), "開くと接続");
         assert_eq!(
             ConnState::Connecting { attempt: 0 }.summary(),
             "接続を試行中"

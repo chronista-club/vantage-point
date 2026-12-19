@@ -423,6 +423,11 @@ impl VpShell {
                 request,
                 result,
             } => {
+                // 再接続をまたいで遅れて届いた古い接続の返答は丸ごと捨てる（pane・feedback・スライダーの
+                // 送信中フラグを新しい接続へ持ち込まない）。0 は未接続のまま返したもの。
+                if generation != 0 && generation != session.generation {
+                    return;
+                }
                 if matches!(request.value, ActionValue::Number(_))
                     && let Some(next) = session.sliders.finish(&request.action_id)
                 {
@@ -437,7 +442,6 @@ impl VpShell {
                             .error
                             .map(|e| (NoticeTone::Error, e))
                             .or_else(|| reply.notice.map(|n| (NoticeTone::Info, n)));
-                        // 再接続をまたいで遅れて届いた返答の pane は、revision の振り直しで比べられないので捨てる
                         if session.conn == ConnState::Connected
                             && generation == session.generation
                             && model::accept_revision(
