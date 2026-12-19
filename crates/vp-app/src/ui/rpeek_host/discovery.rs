@@ -4,7 +4,8 @@
 //!   同一 `plugin_id` の重複解決（[`resolve_duplicates`]）。
 //! - **action**: ディレクトリを読んで上の計算に流す [`scan`]。ファイル数は数個なので同期で読む。
 //!
-//! 重複解決の規則（spec 04）: `endpoint-file` が実在する方を優先し、同条件なら `mtime` が新しい方。
+//! 重複解決の規則: `endpoint-file` が実在する方を優先し、同条件なら `mtime` が新しい方（spec 04 は両条件を
+//! 挙げるだけで順序を決めていない。順序は VP 側の判断で、壊れた / 古い endpoint を指す方を後回しにする）。
 //! lnx の `manifest_output_paths` は非 Sandbox の既定起動で XDG と App Group の両方を出力先にする（書き出しは
 //! ベストエフォート）ので、同じ plugin が 2 か所に並ぶことがある。
 
@@ -246,7 +247,7 @@ mod tests {
 
     #[test]
     fn real_world_manifest_shape_parses() {
-        let text = "plugin \"lnx\" title=\"Lnx\" icon=\"plugs-connected\" shortcut=\"cmd-shift-d\" protocol-version=1 {\n    endpoint-file \"/Users/makomac/Library/Application Support/tech.anycreative.lnx-server/endpoint.json\"\n    channel \"vp-rpeek\"\n    host-slot \"vp.midi_navigation\"\n}\n";
+        let text = "plugin \"lnx\" title=\"Lnx\" icon=\"plugs-connected\" shortcut=\"cmd-shift-d\" protocol-version=1 {\n    endpoint-file \"/Users/alice/Library/Application Support/tech.anycreative.lnx-server/endpoint.json\"\n    channel \"vp-rpeek\"\n    host-slot \"vp.midi_navigation\"\n}\n";
         let c = parse_candidate(text, PathBuf::from("lnx.kdl"), None, |_| false).unwrap();
         assert_eq!(c.manifest.title, "Lnx");
         assert_eq!(c.manifest.shortcut.as_deref(), Some("cmd-shift-d"));

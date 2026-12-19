@@ -353,6 +353,21 @@ impl RrailUiState {
         Self::new_with_width(initial_open, RRAIL_DRAWER_WIDTH_PX)
     }
 
+    /// 開閉に依らず、スタックに入っているか（`contains` は閉じている間は常に false）。
+    pub(crate) fn in_stack(&self, tab: RrailTab) -> bool {
+        self.stack.mode(tab) != Mode::Hidden
+    }
+
+    /// 閉じている間にツールを外す（R-Peek を開きも閉じもしない）。フォーカスが外したツールなら、
+    /// 残りのツール（無ければ PRs）へ移す。次の `⌘]` で外したツールが入り直さないようにするため。
+    pub(crate) fn hide_while_closed(&mut self, tab: RrailTab) {
+        self.stack.hide(tab);
+        if self.active_tab == tab {
+            self.active_tab =
+                focus::focus_after_remove(&self.stack, tab, tab).unwrap_or(RrailTab::Prs);
+        }
+    }
+
     pub fn new_with_width(initial_open: bool, initial_width: f32) -> Self {
         let clamped_width = super::editor_host::snap_rrail_drawer_width(initial_width);
         let mut stack = Stack::default();
@@ -975,10 +990,27 @@ fn render_slim_bar(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
                 .opacity(level)
                 .hover(move |s| s.opacity((level + 0.1).min(1.)))
                 .on_click(cx.listener(move |shell, _, _, cx| shell.select_rrail_tab(tab, cx)))
+                .relative()
                 .child(
                     CreoIcon::new(shell.rrail_tab_icon(tab))
                         .size(CreoIconSize::S)
                         .color(to_hsla(theme.text_primary)),
+                )
+                // R-Peek Plugin の `PaneBadge.presence`（接続中のみ）をアイコン右上に重ねる
+                .children(
+                    (tab == RrailTab::Plugins)
+                        .then(|| shell.rpeek_host.rail_badge())
+                        .flatten()
+                        .map(|(_, presence)| {
+                            div()
+                                .absolute()
+                                .top(logical_px(4.))
+                                .right(logical_px(4.))
+                                .child(
+                                    creo_ui_gpui::PresenceDot::new("rrail-plugins-badge", presence)
+                                        .diameter(6.0),
+                                )
+                        }),
                 ),
         );
     }
@@ -2894,6 +2926,8 @@ impl VpShell {
                 self.on_plugins_tab_shown(cx);
             }
         }
+        // 見えていない Plugin の接続は畳む（PaneChanged ごとにルートを再描画させない。0 Idle CPU）
+        self.sync_rpeek_visibility();
         self.persist_rrail_layout();
         self.sync_rrail_subscriptions();
         self.fade_tools(cx);
@@ -3593,6 +3627,33 @@ mod tests {
         assert_eq!(pinned.map(|p| p.number), Some(101));
         assert_eq!(rest.len(), 1);
         assert_eq!(rest[0].number, 100);
+    }
+
+    #[test]
+    fn hide_while_closed_drops_tool_without_reopening_and_moves_focus() {
+        // Plugins だけを出したまま閉じ、閉じている間に plugin が消えた
+        let mut ui = RrailUiState::new(false);
+        ui.stack.show(RrailTab::Plugins);
+        ui.active_tab = RrailTab::Plugins;
+        assert!(
+            !ui.contains(RrailTab::Plugins),
+            "閉じている間 contains は false"
+        );
+        assert!(ui.in_stack(RrailTab::Plugins));
+        ui.hide_while_closed(RrailTab::Plugins);
+        assert!(!ui.open);
+        assert!(!ui.in_stack(RrailTab::Plugins));
+        // 次の ⌘] が `stack.show(active_tab)` で入れ直すのは Plugins ではない
+        assert_eq!(ui.active_tab, RrailTab::Prs);
+
+        // 他のツールが残っていればそちらへ
+        let mut ui = RrailUiState::new(false);
+        ui.stack.show(RrailTab::Code);
+        ui.stack.show(RrailTab::Plugins);
+        ui.active_tab = RrailTab::Plugins;
+        ui.hide_while_closed(RrailTab::Plugins);
+        assert_eq!(ui.active_tab, RrailTab::Code);
+        assert!(ui.in_stack(RrailTab::Code));
     }
 
     #[test]

@@ -16,9 +16,9 @@ use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
     StatefulInteractiveElement, Styled, div,
 };
-use lnx_client::rpeek::{ActionValue, NoticeTone, PaneNode, PaneSection, PaneSnapshot};
+use lnx_client::rpeek::{NoticeTone, PaneNode, PaneSection, PaneSnapshot};
 
-use super::model::{self, ConnState, FoldKey, HostSlotKind};
+use super::model::{self, ConnState, FoldKey, HostSlotKind, MuteControl, NodeInput};
 use crate::ui::VpShell;
 
 /// 描画中の plugin（id と、マニフェストが宣言した host-slot）。
@@ -67,6 +67,15 @@ pub(crate) fn render_plugins_tab(shell: &mut VpShell, cx: &mut Context<VpShell>)
                 )
             })
             .collect();
+        // ⇧⌘D で開いた plugin を先頭に
+        let ids: Vec<&str> = plugins.iter().map(|p| p.0.as_str()).collect();
+        let order: Vec<String> =
+            model::plugin_order(&ids, shell.rpeek_host.focused_plugin.as_deref())
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+        let mut plugins = plugins;
+        plugins.sort_by_key(|p| order.iter().position(|id| *id == p.0));
         for (plugin_id, title, icon, host_slots) in plugins {
             let pctx = PluginCtx {
                 plugin_id,
@@ -127,11 +136,14 @@ fn render_plugin_heading(
     icon: &str,
     theme: &CreoTheme,
 ) -> AnyElement {
-    let presence = shell
-        .rpeek_host
-        .sessions
-        .get(&pctx.plugin_id)
-        .map_or(ConnState::Idle.presence(), |s| s.conn.presence());
+    // 接続中は server の `PaneBadge`（件数・presence）、それ以外は接続状態
+    let (count, presence) = shell.rpeek_host.sessions.get(&pctx.plugin_id).map_or(
+        (None, ConnState::Idle.presence()),
+        |s| {
+            model::rail_badge(&s.conn, s.pane.as_ref().and_then(|p| p.badge.as_ref()))
+                .unwrap_or((None, s.conn.presence()))
+        },
+    );
     div()
         .w_full()
         .pt(logical_px(tokens::SPACING_XS))
@@ -151,6 +163,11 @@ fn render_plugin_heading(
                 .child(SharedString::from(title.to_string())),
         )
         .child(PresenceDot::new(el_id(&pctx.plugin_id, "presence", "head"), presence).diameter(8.0))
+        .children(count.map(|n| {
+            CreoPill::new(SharedString::from(n.to_string()))
+                .variant(CreoPillVariant::Info)
+                .size(CreoPillSize::S)
+        }))
         .into_any_element()
 }
 
@@ -360,7 +377,7 @@ fn render_node(
             id,
             selected_id,
             items,
-            action_id,
+            ..
         } => {
             let mut row = div()
                 .w_full()
@@ -368,9 +385,9 @@ fn render_node(
                 .flex_wrap()
                 .items_center()
                 .gap(logical_px(4.0));
-            for item in items {
+            for (idx, item) in items.iter().enumerate() {
                 let selected = &item.id == selected_id;
-                let (pid, aid, value) = (pid.clone(), action_id.clone(), item.id.clone());
+                let (pid, target) = (pid.clone(), model::input_target(node));
                 let mut chip = div().flex().items_center().gap(logical_px(2.0));
                 if let Some(p) = item.presence {
                     chip = chip.child(
@@ -387,20 +404,11 @@ fn render_node(
                             el_id(&sid, "chip", &format!("{id}-{}", item.id)),
                             SharedString::from(item.label.clone()),
                         )
-                        .variant(if selected {
-                            CreoButtonVariant::Primary
-                        } else {
-                            CreoButtonVariant::Secondary
-                        })
+                        .variant(model::chip_variant(selected))
                         .size(CreoButtonSize::S)
                         .selected(selected)
                         .on_click(cx.listener(move |shell, _, _, cx| {
-                            shell.dispatch_rpeek_action(
-                                &pid,
-                                &aid,
-                                ActionValue::Select(value.clone()),
-                                cx,
-                            );
+                            shell.dispatch_rpeek_input(&pid, &target, NodeInput::Pick(idx), cx);
                         })),
                     ),
                 );
@@ -454,7 +462,7 @@ fn render_node(
                 .gap(logical_px(tokens::SPACING_XS))
                 .child(head_left);
             if let Some(sw) = trailing_switch {
-                let (pid, aid) = (pid.clone(), sw.action_id.clone());
+                let (pid, target) = (pid.clone(), model::input_target(node));
                 head = head.child(
                     CreoSwitch::new(
                         el_id(&sid, "card-switch", &format!("{id}-{}", sw.id)),
@@ -465,7 +473,7 @@ fn render_node(
                     .disabled(!sw.enabled)
                     .on_change(cx.listener(
                         move |shell, next: &bool, _, cx| {
-                            shell.dispatch_rpeek_action(&pid, &aid, ActionValue::Bool(*next), cx);
+                            shell.dispatch_rpeek_input(&pid, &target, NodeInput::Toggle(*next), cx);
                         },
                     )),
                 );
@@ -516,17 +524,16 @@ fn render_node(
             tone,
             message,
             confirm_label,
-            confirm_action_id,
             cancel_label,
-            cancel_action_id,
+            ..
         } => {
             let border = match tone {
                 NoticeTone::Info => to_rgba(theme.surface_border_subtle),
                 NoticeTone::Warning => to_rgba(theme.semantic_warning),
                 NoticeTone::Error => to_rgba(theme.semantic_error),
             };
-            let (p1, a1) = (pid.clone(), confirm_action_id.clone());
-            let (p2, a2) = (pid.clone(), cancel_action_id.clone());
+            let (p1, t1) = (pid.clone(), model::input_target(node));
+            let (p2, t2) = (pid.clone(), model::input_target(node));
             div()
                 .w_full()
                 .p(logical_px(tokens::SPACING_XS))
@@ -553,15 +560,11 @@ fn render_node(
                                 el_id(&sid, "confirm", id),
                                 SharedString::from(confirm_label.clone()),
                             )
-                            .variant(if *tone == NoticeTone::Info {
-                                CreoButtonVariant::Primary
-                            } else {
-                                CreoButtonVariant::Danger
-                            })
+                            .variant(model::confirm_variant(*tone))
                             .size(CreoButtonSize::S)
                             .on_click(cx.listener(
                                 move |shell, _, _, cx| {
-                                    shell.dispatch_rpeek_action(&p1, &a1, ActionValue::Click, cx);
+                                    shell.dispatch_rpeek_input(&p1, &t1, NodeInput::Confirm, cx);
                                 },
                             )),
                         )
@@ -574,7 +577,7 @@ fn render_node(
                             .size(CreoButtonSize::S)
                             .on_click(cx.listener(
                                 move |shell, _, _, cx| {
-                                    shell.dispatch_rpeek_action(&p2, &a2, ActionValue::Click, cx);
+                                    shell.dispatch_rpeek_input(&p2, &t2, NodeInput::Cancel, cx);
                                 },
                             )),
                         ),
@@ -585,14 +588,13 @@ fn render_node(
             id,
             selected_id,
             options,
-            action_id,
+            ..
         } => {
-            let ids: Vec<String> = options.iter().map(|o| o.id.clone()).collect();
+            let target = model::input_target(node);
             let labels: Vec<CreoSegmentOption> = options
                 .iter()
                 .map(|o| CreoSegmentOption::new(SharedString::from(o.label.clone())))
                 .collect();
-            let aid = action_id.clone();
             CreoSegmented::new(
                 el_id(&sid, "seg", id),
                 labels,
@@ -601,9 +603,7 @@ fn render_node(
             .size(CreoSegmentedSize::S)
             .full_width(true)
             .on_select(cx.listener(move |shell, idx: &usize, _, cx| {
-                if let Some(value) = ids.get(*idx) {
-                    shell.dispatch_rpeek_action(&pid, &aid, ActionValue::Select(value.clone()), cx);
-                }
+                shell.dispatch_rpeek_input(&pid, &target, NodeInput::Pick(*idx), cx);
             }))
             .into_any_element()
         }
@@ -626,7 +626,7 @@ fn render_node(
             if let Some(u) = unit {
                 spec = spec.unit(SharedString::from(u.clone()));
             }
-            let (p1, a1) = (pid.clone(), action_id.clone());
+            let (p1, t1) = (pid.clone(), model::input_target(node));
             let slider = CreoSlider::new(
                 el_id(&sid, "slider", id),
                 SharedString::from(label.clone()),
@@ -635,7 +635,7 @@ fn render_node(
             )
             .disabled(action_id.is_empty())
             .on_change(cx.listener(move |shell, v: &f64, _, cx| {
-                shell.dispatch_rpeek_action(&p1, &a1, ActionValue::Number(*v), cx);
+                shell.dispatch_rpeek_input(&p1, &t1, NodeInput::Number(*v), cx);
             }));
             let mut row = div()
                 .w_full()
@@ -644,31 +644,31 @@ fn render_node(
                 .gap(logical_px(tokens::SPACING_XS))
                 .child(div().flex_1().min_w_0().child(slider))
                 .child(small_text(theme, display_value.clone()).flex_shrink_0());
-            match (muted, mute_action_id) {
-                (Some(is_muted), Some(mute_aid)) => {
-                    let (p2, a2, next) = (pid.clone(), mute_aid.clone(), !*is_muted);
+            match model::mute_control(*muted, mute_action_id.as_deref()) {
+                MuteControl::Button { muted: is_muted } => {
+                    let (p2, t2) = (pid.clone(), model::input_target(node));
                     row = row.child(
                         CreoButton::new(el_id(&sid, "mute", id), "Mute")
-                            .variant(if *is_muted {
+                            .variant(if is_muted {
                                 CreoButtonVariant::Danger
                             } else {
                                 CreoButtonVariant::Ghost
                             })
                             .size(CreoButtonSize::S)
-                            .selected(*is_muted)
+                            .selected(is_muted)
                             .on_click(cx.listener(move |shell, _, _, cx| {
-                                shell.dispatch_rpeek_action(&p2, &a2, ActionValue::Bool(next), cx);
+                                shell.dispatch_rpeek_input(&p2, &t2, NodeInput::Mute, cx);
                             })),
                     );
                 }
-                (Some(true), None) => {
+                MuteControl::Indicator => {
                     row = row.child(
                         CreoPill::new("Muted")
                             .variant(CreoPillVariant::Warning)
                             .size(CreoPillSize::S),
                     );
                 }
-                _ => {}
+                MuteControl::None => {}
             }
             row.into_any_element()
         }
@@ -679,13 +679,13 @@ fn render_node(
             accent: _,
             action_id,
         } => {
-            let aid = action_id.clone();
+            let target = model::input_target(node);
             CreoSwitch::new(el_id(&sid, "toggle", id), *checked)
                 .label(SharedString::from(label.clone()))
                 .size(CreoSwitchSize::S)
                 .disabled(action_id.is_empty())
                 .on_change(cx.listener(move |shell, next: &bool, _, cx| {
-                    shell.dispatch_rpeek_action(&pid, &aid, ActionValue::Bool(*next), cx);
+                    shell.dispatch_rpeek_input(&pid, &target, NodeInput::Toggle(*next), cx);
                 }))
                 .into_any_element()
         }
@@ -696,8 +696,8 @@ fn render_node(
                 .flex_wrap()
                 .items_center()
                 .gap(logical_px(4.0));
-            for b in buttons {
-                let (p, a) = (pid.clone(), b.action_id.clone());
+            for (idx, b) in buttons.iter().enumerate() {
+                let (p, target) = (pid.clone(), model::input_target(node));
                 row = row.child(
                     CreoButton::new(
                         el_id(&sid, "btn", &format!("{id}-{}", b.id)),
@@ -708,7 +708,7 @@ fn render_node(
                     .selected(b.selected)
                     .disabled(b.action_id.is_empty())
                     .on_click(cx.listener(move |shell, _, _, cx| {
-                        shell.dispatch_rpeek_action(&p, &a, ActionValue::Click, cx);
+                        shell.dispatch_rpeek_input(&p, &target, NodeInput::Pick(idx), cx);
                     })),
                 );
             }
@@ -727,12 +727,12 @@ fn render_node(
             submit_label,
             enabled,
             last_reply,
-            action_id,
+            ..
         } => {
             let mut col = div().w_full().flex().flex_col().gap(logical_px(4.0));
             if *enabled {
-                let input = shell.ensure_rpeek_input(&pid, id, placeholder, action_id, cx);
-                let (p, n, a) = (pid.clone(), id.clone(), action_id.clone());
+                let input = shell.ensure_rpeek_input(&pid, id, placeholder, cx);
+                let (p, n) = (pid.clone(), id.clone());
                 col = col.child(
                     div()
                         .w_full()
@@ -749,7 +749,7 @@ fn render_node(
                             .size(CreoButtonSize::S)
                             .on_click(cx.listener(
                                 move |shell, _, window, cx| {
-                                    shell.submit_rpeek_prompt(&p, &n, &a, window, cx);
+                                    shell.submit_rpeek_prompt(&p, &n, window, cx);
                                 },
                             )),
                         ),
@@ -773,7 +773,7 @@ fn render_node(
             collapsible,
             default_collapsed,
         } => {
-            let key = FoldKey::new(&pid, slot_id);
+            let key = FoldKey::slot(&pid, slot_id);
             let collapsed =
                 shell
                     .rpeek_host

@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use creo_ui_gpui::{CreoButtonVariant, CreoIconName, CreoPillVariant, PresenceState};
 use lnx_client::rpeek::{
-    ButtonVariant, HOST_SLOT_MIDI_NAVIGATION, NoticeTone, PaneNode, PanePresence, PaneSection,
-    SegmentOption,
+    ActionValue, ButtonVariant, HOST_SLOT_MIDI_NAVIGATION, NoticeTone, PaneBadge, PaneNode,
+    PanePresence, PaneSection, SegmentOption,
 };
 
 /// マニフェストの `icon` が creo-ui に無いときのアイコン（単色 Phosphor）。
@@ -91,39 +91,6 @@ pub(crate) fn devices_shortcut_plugin<'a>(
         .map(|id| (*id).to_string())
 }
 
-/// 正規形のショートカットを表示用に（macOS は記号、他は `Ctrl+Alt+Shift+Cmd+K`）。
-#[must_use]
-pub(crate) fn shortcut_hint(raw: &str, is_macos: bool) -> Option<String> {
-    let norm = normalize_shortcut(raw)?;
-    let mut parts: Vec<&str> = norm.split('-').collect();
-    let key = parts.pop()?.to_ascii_uppercase();
-    if is_macos {
-        let mut out = String::new();
-        for m in parts {
-            out.push_str(match m {
-                "ctrl" => "⌃",
-                "alt" => "⌥",
-                "shift" => "⇧",
-                _ => "⌘",
-            });
-        }
-        out.push_str(&key);
-        Some(out)
-    } else {
-        let mut out: Vec<String> = parts
-            .into_iter()
-            .map(|m| match m {
-                "ctrl" => "Ctrl".to_string(),
-                "alt" => "Alt".to_string(),
-                "shift" => "Shift".to_string(),
-                _ => "Cmd".to_string(),
-            })
-            .collect();
-        out.push(key);
-        Some(out.join("+"))
-    }
-}
-
 /// ローカル開閉状態の key。plugin をまたいで section / slot id が衝突しないよう plugin で区切る。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct FoldKey {
@@ -137,6 +104,11 @@ impl FoldKey {
             plugin_id: plugin_id.to_string(),
             id: id.to_string(),
         }
+    }
+
+    /// `HostSlot` 用。section id と同じ名前空間に入れない（同名でも開閉をつなげない）。
+    pub(crate) fn slot(plugin_id: &str, slot_id: &str) -> Self {
+        Self::new(plugin_id, &format!("slot:{slot_id}"))
     }
 }
 
@@ -206,10 +178,13 @@ impl ConnState {
     pub(crate) fn summary(&self) -> String {
         match self {
             Self::Idle => "未接続".into(),
-            Self::Connecting { attempt: 0 } => "接続中".into(),
+            Self::Connecting { attempt: 0 } => "接続を試行中".into(),
             Self::Connecting { attempt } => format!("再接続中（{} 回目）", attempt + 1),
             Self::Connected => "接続中".into(),
-            Self::Waiting { retry_in, .. } => format!("{} 秒後に再接続", retry_in.as_secs().max(1)),
+            // 受け取った時点の待ち時間（カウントダウンはしない）
+            Self::Waiting { retry_in, .. } => {
+                format!("再接続待ち（{} 秒間隔）", retry_in.as_secs().max(1))
+            }
         }
     }
 
@@ -404,6 +379,205 @@ pub(crate) fn prompt_input_ids(sections: &[PaneSection]) -> Vec<String> {
     out
 }
 
+/// 利用者の操作（描画のクロージャが受け取るもの）。どの `PaneNode` に対する操作かは別に渡す。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum NodeInput {
+    /// Chips / Segmented / ButtonRow の i 番目を押した。
+    Pick(usize),
+    /// Toggle / Card の trailing switch。
+    Toggle(bool),
+    /// Slider の値。
+    Number(f64),
+    /// Slider のインライン Mute を押した。
+    Mute,
+    Confirm,
+    Cancel,
+    /// PromptInput の送信。
+    Text(String),
+}
+
+/// `PaneNode` × 操作 → 送る `(action_id, value)`（投影の正本。描画はこれを呼ぶだけ）。
+/// 送れない操作（範囲外・無効・空の action_id・空文字・非有限値）は `None`。
+#[must_use]
+pub(crate) fn resolve_action(node: &PaneNode, input: NodeInput) -> Option<(String, ActionValue)> {
+    let (action_id, value) = match (node, input) {
+        (
+            PaneNode::Chips {
+                items, action_id, ..
+            },
+            NodeInput::Pick(i),
+        ) => (
+            action_id.clone(),
+            ActionValue::Select(items.get(i)?.id.clone()),
+        ),
+        (
+            PaneNode::Segmented {
+                options, action_id, ..
+            },
+            NodeInput::Pick(i),
+        ) => (
+            action_id.clone(),
+            ActionValue::Select(options.get(i)?.id.clone()),
+        ),
+        (PaneNode::ButtonRow { buttons, .. }, NodeInput::Pick(i)) => {
+            (buttons.get(i)?.action_id.clone(), ActionValue::Click)
+        }
+        (
+            PaneNode::ConfirmBanner {
+                confirm_action_id, ..
+            },
+            NodeInput::Confirm,
+        ) => (confirm_action_id.clone(), ActionValue::Click),
+        (
+            PaneNode::ConfirmBanner {
+                cancel_action_id, ..
+            },
+            NodeInput::Cancel,
+        ) => (cancel_action_id.clone(), ActionValue::Click),
+        (
+            PaneNode::Slider {
+                min,
+                max,
+                step,
+                action_id,
+                ..
+            },
+            NodeInput::Number(v),
+        ) => {
+            if !v.is_finite() {
+                return None;
+            }
+            let (lo, hi, _) = sanitize_slider_range(*min, *max, *step);
+            (action_id.clone(), ActionValue::Number(v.clamp(lo, hi)))
+        }
+        (
+            PaneNode::Slider {
+                muted,
+                mute_action_id: Some(mute),
+                ..
+            },
+            NodeInput::Mute,
+        ) => (mute.clone(), ActionValue::Bool(!muted.unwrap_or(false))),
+        (PaneNode::Toggle { action_id, .. }, NodeInput::Toggle(b)) => {
+            (action_id.clone(), ActionValue::Bool(b))
+        }
+        (
+            PaneNode::Card {
+                trailing_switch: Some(sw),
+                ..
+            },
+            NodeInput::Toggle(b),
+        ) if sw.enabled => (sw.action_id.clone(), ActionValue::Bool(b)),
+        (
+            PaneNode::PromptInput {
+                enabled: true,
+                action_id,
+                ..
+            },
+            NodeInput::Text(text),
+        ) => {
+            let text = text.trim();
+            if text.is_empty() {
+                return None;
+            }
+            (action_id.clone(), ActionValue::Text(text.to_string()))
+        }
+        _ => return None,
+    };
+    (!action_id.is_empty()).then_some((action_id, value))
+}
+
+/// 操作のクロージャに持たせる軽い複製（Card は子を落とす。子は自分のクロージャを持つ）。
+#[must_use]
+pub(crate) fn input_target(node: &PaneNode) -> PaneNode {
+    match node {
+        PaneNode::Card {
+            id,
+            title,
+            subtitle,
+            presence,
+            pills,
+            trailing_switch,
+            children: _,
+        } => PaneNode::Card {
+            id: id.clone(),
+            title: title.clone(),
+            subtitle: subtitle.clone(),
+            presence: *presence,
+            pills: pills.clone(),
+            trailing_switch: trailing_switch.clone(),
+            children: Vec::new(),
+        },
+        other => other.clone(),
+    }
+}
+
+/// Slider のインライン Mute の出し方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MuteControl {
+    /// 押せる Mute ボタン（`muted` は現在値）。
+    Button {
+        muted: bool,
+    },
+    /// 押せない（action が無い）が Mute 中であることだけ示す。
+    Indicator,
+    None,
+}
+
+#[must_use]
+pub(crate) fn mute_control(muted: Option<bool>, mute_action_id: Option<&str>) -> MuteControl {
+    match (muted, mute_action_id.filter(|a| !a.is_empty())) {
+        (m, Some(_)) => MuteControl::Button {
+            muted: m.unwrap_or(false),
+        },
+        (Some(true), None) => MuteControl::Indicator,
+        _ => MuteControl::None,
+    }
+}
+
+/// ConfirmBanner の確定ボタン。Info は通常の確定、Warning / Error（Takeover 等）は Danger。
+#[must_use]
+pub(crate) const fn confirm_variant(tone: NoticeTone) -> CreoButtonVariant {
+    match tone {
+        NoticeTone::Info => CreoButtonVariant::Primary,
+        NoticeTone::Warning | NoticeTone::Error => CreoButtonVariant::Danger,
+    }
+}
+
+/// Chips の 1 つ。選択中だけ塗る。
+#[must_use]
+pub(crate) const fn chip_variant(selected: bool) -> CreoButtonVariant {
+    if selected {
+        CreoButtonVariant::Primary
+    } else {
+        CreoButtonVariant::Secondary
+    }
+}
+
+/// レールのアイコンに重ねるバッジ（`PaneBadge`）。接続中で server が出しているときだけ。
+#[must_use]
+pub(crate) fn rail_badge(
+    conn: &ConnState,
+    badge: Option<&PaneBadge>,
+) -> Option<(Option<u32>, PresenceState)> {
+    match (conn, badge) {
+        (ConnState::Connected, Some(b)) => Some((b.count, presence_state(b.presence))),
+        _ => None,
+    }
+}
+
+/// 本文に plugin を積む順。⇧⌘D で開いた plugin を先頭に、残りは発見順（id 昇順）。
+#[must_use]
+pub(crate) fn plugin_order<'a>(ids: &[&'a str], focus: Option<&str>) -> Vec<&'a str> {
+    let mut out: Vec<&'a str> = ids
+        .iter()
+        .copied()
+        .filter(|id| Some(*id) == focus)
+        .collect();
+    out.extend(ids.iter().copied().filter(|id| Some(*id) != focus));
+    out
+}
+
 /// R-Rail の `Plugins` タブの見出し。1 つだけならその plugin の title / icon、複数なら総称。
 #[must_use]
 pub(crate) fn tab_presentation<'a>(
@@ -476,17 +650,6 @@ mod tests {
         assert_eq!(devices_shortcut_plugin(std::iter::empty()), None);
     }
 
-    #[test]
-    fn shortcut_hint_renders_platform_symbols() {
-        assert_eq!(shortcut_hint("cmd-shift-d", true).as_deref(), Some("⇧⌘D"));
-        assert_eq!(
-            shortcut_hint("cmd-shift-d", false).as_deref(),
-            Some("Shift+Cmd+D")
-        );
-        assert_eq!(shortcut_hint("ctrl-alt-k", true).as_deref(), Some("⌃⌥K"));
-        assert_eq!(shortcut_hint("shift", true), None);
-    }
-
     fn section(id: &str, collapsible: bool, default_collapsed: bool) -> PaneSection {
         PaneSection {
             id: id.into(),
@@ -528,7 +691,11 @@ mod tests {
     #[test]
     fn conn_state_summary_and_presence() {
         assert_eq!(ConnState::Idle.summary(), "未接続");
-        assert_eq!(ConnState::Connecting { attempt: 0 }.summary(), "接続中");
+        assert_eq!(
+            ConnState::Connecting { attempt: 0 }.summary(),
+            "接続を試行中"
+        );
+        assert_eq!(ConnState::Connected.summary(), "接続中");
         assert_eq!(
             ConnState::Connecting { attempt: 2 }.summary(),
             "再接続中（3 回目）"
@@ -538,7 +705,7 @@ mod tests {
             retry_in: Duration::from_secs(4),
             error: "refused".into(),
         };
-        assert_eq!(waiting.summary(), "4 秒後に再接続");
+        assert_eq!(waiting.summary(), "再接続待ち（4 秒間隔）");
         assert_eq!(waiting.presence(), PresenceState::Grace);
         assert_eq!(ConnState::Connected.presence(), PresenceState::Online);
     }
@@ -740,7 +907,7 @@ mod tests {
     }
 
     #[test]
-    fn node_kinds_cover_all_ten_and_prompt_inputs_are_found_in_cards() {
+    fn fixture_covers_all_ten_kinds_and_prompt_inputs_are_found_in_cards() {
         let nodes = every_node_kind();
         let mut kinds: Vec<&str> = Vec::new();
         fn walk(nodes: &[PaneNode], out: &mut Vec<&'static str>) {
@@ -763,6 +930,227 @@ mod tests {
             nodes,
         }];
         assert_eq!(prompt_input_ids(&sections), ["agent:l6", "profile-save"]);
+    }
+
+    fn find<'a>(nodes: &'a [PaneNode], kind: &str) -> &'a PaneNode {
+        fn walk<'a>(nodes: &'a [PaneNode], kind: &str) -> Option<&'a PaneNode> {
+            for n in nodes {
+                if node_kind(n) == kind {
+                    return Some(n);
+                }
+                if let PaneNode::Card { children, .. } = n
+                    && let Some(found) = walk(children, kind)
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        walk(nodes, kind).unwrap()
+    }
+
+    /// 10 種それぞれについて、描画が送る `(action_id, ActionValue)` を検証する（lnx の `LnxAction::parse`
+    /// が期待する型: Chips / Segmented = Select、Toggle / switch / mute = Bool、ボタン類 = Click、入力 = Text）。
+    #[test]
+    fn resolve_action_projects_every_interactive_node_kind() {
+        let nodes = every_node_kind();
+        let sel = |s: &str| ActionValue::Select(s.into());
+        assert_eq!(
+            resolve_action(find(&nodes, "chips"), NodeInput::Pick(0)),
+            Some(("rack.profile.select".into(), sel("default")))
+        );
+        assert_eq!(
+            resolve_action(find(&nodes, "chips"), NodeInput::Pick(9)),
+            None
+        );
+        assert_eq!(
+            resolve_action(find(&nodes, "card"), NodeInput::Toggle(false)),
+            Some(("gear.lease:l6".into(), ActionValue::Bool(false)))
+        );
+        assert_eq!(
+            resolve_action(find(&nodes, "confirm_banner"), NodeInput::Confirm),
+            Some(("gear.takeover.confirm:l6".into(), ActionValue::Click))
+        );
+        assert_eq!(
+            resolve_action(find(&nodes, "confirm_banner"), NodeInput::Cancel),
+            Some(("gear.takeover.cancel".into(), ActionValue::Click))
+        );
+        assert_eq!(
+            resolve_action(find(&nodes, "segmented"), NodeInput::Pick(0)),
+            Some(("surface.section".into(), sel("faders")))
+        );
+        assert_eq!(
+            resolve_action(find(&nodes, "slider"), NodeInput::Number(0.25)),
+            Some(("surface.set:l6:fader1".into(), ActionValue::Number(0.25)))
+        );
+        // 範囲外は丸める・非有限は送らない
+        assert_eq!(
+            resolve_action(find(&nodes, "slider"), NodeInput::Number(7.0)),
+            Some(("surface.set:l6:fader1".into(), ActionValue::Number(1.0)))
+        );
+        assert_eq!(
+            resolve_action(find(&nodes, "slider"), NodeInput::Number(f64::NAN)),
+            None
+        );
+        // muted = Some(false) → 押すと true を送る
+        assert_eq!(
+            resolve_action(find(&nodes, "slider"), NodeInput::Mute),
+            Some(("surface.set:l6:mute1".into(), ActionValue::Bool(true)))
+        );
+        assert_eq!(
+            resolve_action(find(&nodes, "toggle"), NodeInput::Toggle(true)),
+            Some(("surface.set:l6:m".into(), ActionValue::Bool(true)))
+        );
+        assert_eq!(
+            resolve_action(find(&nodes, "button_row"), NodeInput::Pick(0)),
+            Some(("surface.trigger:l6:scene1".into(), ActionValue::Click))
+        );
+        assert_eq!(
+            resolve_action(
+                find(&nodes, "prompt_input"),
+                NodeInput::Text("  L6 を下げて ".into())
+            ),
+            Some((
+                "agent.ask:l6".into(),
+                ActionValue::Text("L6 を下げて".into())
+            ))
+        );
+        assert_eq!(
+            resolve_action(find(&nodes, "prompt_input"), NodeInput::Text("   ".into())),
+            None
+        );
+        // 表示専用の 2 種は何も送らない
+        assert_eq!(
+            resolve_action(find(&nodes, "host_slot"), NodeInput::Confirm),
+            None
+        );
+        assert_eq!(
+            resolve_action(find(&nodes, "key_value"), NodeInput::Pick(0)),
+            None
+        );
+        // 型が合わない操作も送らない
+        assert_eq!(
+            resolve_action(find(&nodes, "toggle"), NodeInput::Pick(0)),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_action_refuses_disabled_and_empty_targets() {
+        let disabled_switch = PaneNode::Card {
+            id: "c".into(),
+            title: "ROTO".into(),
+            subtitle: None,
+            presence: None,
+            pills: vec![],
+            trailing_switch: Some(SwitchControl {
+                id: "s".into(),
+                label: "VP".into(),
+                checked: false,
+                enabled: false,
+                action_id: "gear.lease:roto".into(),
+            }),
+            children: vec![],
+        };
+        assert_eq!(
+            resolve_action(&disabled_switch, NodeInput::Toggle(true)),
+            None
+        );
+        let disabled_prompt = PaneNode::PromptInput {
+            id: "p".into(),
+            placeholder: String::new(),
+            submit_label: String::new(),
+            enabled: false,
+            last_reply: None,
+            action_id: "agent.ask:x".into(),
+        };
+        assert_eq!(
+            resolve_action(&disabled_prompt, NodeInput::Text("hi".into())),
+            None
+        );
+        let no_action = PaneNode::Toggle {
+            id: "t".into(),
+            label: String::new(),
+            checked: false,
+            accent: None,
+            action_id: String::new(),
+        };
+        assert_eq!(resolve_action(&no_action, NodeInput::Toggle(true)), None);
+    }
+
+    #[test]
+    fn input_target_drops_card_children_but_keeps_the_switch() {
+        let nodes = every_node_kind();
+        let card = find(&nodes, "card");
+        let light = input_target(card);
+        let PaneNode::Card { children, .. } = &light else {
+            panic!("card expected")
+        };
+        assert!(children.is_empty());
+        assert_eq!(
+            resolve_action(&light, NodeInput::Toggle(true)),
+            resolve_action(card, NodeInput::Toggle(true))
+        );
+    }
+
+    #[test]
+    fn mute_confirm_and_chip_projection() {
+        assert_eq!(
+            mute_control(Some(true), Some("m")),
+            MuteControl::Button { muted: true }
+        );
+        assert_eq!(
+            mute_control(None, Some("m")),
+            MuteControl::Button { muted: false }
+        );
+        assert_eq!(mute_control(Some(true), None), MuteControl::Indicator);
+        assert_eq!(mute_control(Some(true), Some("")), MuteControl::Indicator);
+        assert_eq!(mute_control(Some(false), None), MuteControl::None);
+        assert_eq!(
+            confirm_variant(NoticeTone::Warning),
+            CreoButtonVariant::Danger
+        );
+        assert_eq!(
+            confirm_variant(NoticeTone::Info),
+            CreoButtonVariant::Primary
+        );
+        assert_eq!(chip_variant(true), CreoButtonVariant::Primary);
+        assert_eq!(chip_variant(false), CreoButtonVariant::Secondary);
+    }
+
+    #[test]
+    fn rail_badge_only_while_connected() {
+        let badge = PaneBadge {
+            count: Some(2),
+            presence: PanePresence::Online,
+        };
+        assert_eq!(
+            rail_badge(&ConnState::Connected, Some(&badge)),
+            Some((Some(2), PresenceState::Online))
+        );
+        assert_eq!(
+            rail_badge(&ConnState::Connecting { attempt: 0 }, Some(&badge)),
+            None
+        );
+        assert_eq!(rail_badge(&ConnState::Connected, None), None);
+    }
+
+    #[test]
+    fn plugin_order_puts_focus_first() {
+        assert_eq!(
+            plugin_order(&["a", "lnx", "z"], Some("lnx")),
+            ["lnx", "a", "z"]
+        );
+        assert_eq!(plugin_order(&["a", "z"], Some("gone")), ["a", "z"]);
+        assert_eq!(plugin_order(&["a", "z"], None), ["a", "z"]);
+    }
+
+    #[test]
+    fn host_slot_fold_key_does_not_collide_with_section_id() {
+        let mut folds = FoldState::default();
+        folds.toggle(FoldKey::slot("lnx", "x"), true, true);
+        assert!(folds.is_collapsed(&FoldKey::new("lnx", "x"), true, true));
+        assert!(!folds.is_collapsed(&FoldKey::slot("lnx", "x"), true, true));
     }
 
     #[test]
