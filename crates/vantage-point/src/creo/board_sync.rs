@@ -36,6 +36,10 @@ pub const IMAGE_PULL_REFUSED: &str =
 /// 置き換えても見えず、次の同期で元ファイルの内容が Creo を上書きしてしまう。
 pub const DRAWIO_SOURCE_PULL_REFUSED: &str = "元ファイルのある draw.io は Creo から再読込できません（元ファイルが正本です。Creo 側の変更は draw.io で元ファイルに反映してください）";
 
+/// Creorize の通信中に item の種類が変わった時に残す理由。作った memory は元の種類のままなので、
+/// 以後の同期もこの理由で断る（新しい種類の本文を元の種類の memory に入れない）。
+pub const TYPE_CHANGED_DURING_CREORIZE: &str = "保存中に item の種類が変わったため Creo と同期できません（この item を消して貼り直し、もう一度 Creorize してください）";
+
 /// Creorize 済み item の種類変更を断る理由（Creo の contentType は作成時に決まり、PUT で変えられない）。
 pub const TYPE_CHANGE_REFUSED: &str =
     "Creorize 済みの item の種類は変えられません（Creo 側の種類は保存時に決まります）";
@@ -318,7 +322,19 @@ pub fn resolve_primary_atlas(repo_dir: &str) -> Option<String> {
     primary_atlas(local.as_deref(), &manifest)
 }
 
+/// 添付する画像ファイルの上限（VP 側の選択。Creo は 100 MiB まで受けるが、1 リクエスト 9 秒で切るので
+/// スクリーンショット・図版が収まる大きさに留める）。
+pub const MAX_IMAGE_UPLOAD_BYTES: u64 = 20 * 1024 * 1024;
+
+/// 同期で読む `.drawio` 元ファイルの上限（VP 側の選択）。
+pub const MAX_DRAWIO_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// 画像ファイルの MIME（calculation）。拡張子の判定は Board の `show` と同じ
+/// [`crate::commands::pane::is_image_path`] を正本にする（ここで別の拡張子を足さない）。
 fn image_mime_for_path(path: &str) -> Option<&'static str> {
+    if !crate::commands::pane::is_image_path(path) {
+        return None;
+    }
     let ext = std::path::Path::new(path)
         .extension()?
         .to_str()?
@@ -326,11 +342,57 @@ fn image_mime_for_path(path: &str) -> Option<&'static str> {
     match ext.as_str() {
         "png" => Some("image/png"),
         "jpg" | "jpeg" => Some("image/jpeg"),
-        "gif" => Some("image/gif"),
         "webp" => Some("image/webp"),
         "svg" => Some("image/svg+xml"),
         _ => None,
     }
+}
+
+/// item の source_path を Creo へ送る前に読む（action）。source_path は agent が MCP で渡せる値なので、
+/// symlink を辿った先で「通常ファイル・期待する種類・上限以内」を確かめてから、上限付きで読む
+/// （`a.png` → `~/.ssh/id_rsa` の symlink、FIFO、巨大ファイルを Creo に送らない）。
+pub async fn read_checked_file(
+    path: &str,
+    max_bytes: u64,
+    kind_ok: fn(&str) -> bool,
+) -> Result<(std::path::PathBuf, Vec<u8>), String> {
+    use tokio::io::AsyncReadExt as _;
+    let resolved = tokio::fs::canonicalize(path)
+        .await
+        .map_err(|e| format!("ファイルを開けません（{path}）: {e}"))?;
+    let resolved_str = resolved.to_string_lossy().into_owned();
+    if !kind_ok(&resolved_str) {
+        return Err(format!(
+            "リンク先がこの種類のファイルではありません: {path} → {resolved_str}"
+        ));
+    }
+    let meta = tokio::fs::metadata(&resolved)
+        .await
+        .map_err(|e| format!("ファイルを開けません（{path}）: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("通常のファイルではありません: {path}"));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "ファイルが大きすぎます（{} バイト、上限 {max_bytes} バイト）: {path}",
+            meta.len()
+        ));
+    }
+    let file = tokio::fs::File::open(&resolved)
+        .await
+        .map_err(|e| format!("ファイルを開けません（{path}）: {e}"))?;
+    let mut bytes = Vec::new();
+    // 検査の後に伸びたファイルも上限で止める。
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| format!("ファイルを読めません（{path}）: {e}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "ファイルが大きすぎます（上限 {max_bytes} バイト）: {path}"
+        ));
+    }
+    Ok((resolved, bytes))
 }
 
 /// Board の縮小版 data URI を添付用の画像へ（calculation）。
@@ -364,11 +426,16 @@ pub async fn load_image(source: &ImageSource) -> Result<ImageUpload, String> {
     match source {
         ImageSource::DataUri(uri) => image_from_data_uri(uri),
         ImageSource::File(path) => {
-            let mime = image_mime_for_path(path)
+            crate::commands::pane::check_image_source_path(path)?;
+            let (resolved, bytes) = read_checked_file(
+                path,
+                MAX_IMAGE_UPLOAD_BYTES,
+                crate::commands::pane::is_image_path,
+            )
+            .await?;
+            // MIME は辿った先の拡張子で決める（symlink の名前ではなく実体）。
+            let mime = image_mime_for_path(&resolved.to_string_lossy())
                 .ok_or_else(|| format!("この画像ファイルは添付できません: {path}"))?;
-            let bytes = tokio::fs::read(path)
-                .await
-                .map_err(|e| format!("画像ファイルを読めません（{path}）: {e}"))?;
             let file_name = std::path::Path::new(path)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -607,7 +674,7 @@ impl CreoBoardBackend for LiveCreo {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn item(ct: &str, content: &str) -> BoardItem {
@@ -946,6 +1013,64 @@ pub(crate) mod fake {
         // 同期（説明文の上書き）は本体が無くてもできる。
         push(&fake, "mem_1", &p).await.unwrap();
         assert_eq!(fake.calls().len(), 1);
+    }
+
+    /// `a.png` という名前の symlink でも、辿った先が画像でなければ読まない（秘密鍵などを送らない）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn image_symlink_to_non_image_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("id_rsa");
+        std::fs::write(&secret, "SECRET").unwrap();
+        let link = dir.path().join("shot.png");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let err = load_image(&ImageSource::File(link.to_string_lossy().into_owned()))
+            .await
+            .unwrap_err();
+        assert!(err.contains("リンク先"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn checked_read_refuses_directories_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("dir.png");
+        std::fs::create_dir(&folder).unwrap();
+        let err = read_checked_file(
+            &folder.to_string_lossy(),
+            1024,
+            crate::commands::pane::is_image_path,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("通常のファイルではありません"), "{err}");
+
+        let big = dir.path().join("big.png");
+        std::fs::write(&big, [0u8; 10]).unwrap();
+        let err = read_checked_file(
+            &big.to_string_lossy(),
+            4,
+            crate::commands::pane::is_image_path,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("大きすぎます"), "{err}");
+
+        let (_, bytes) = read_checked_file(
+            &big.to_string_lossy(),
+            10,
+            crate::commands::pane::is_image_path,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bytes.len(), 10);
+    }
+
+    /// 添付する拡張子は Board の `show` と同じ（gif のファイルは Board に貼れないので添付もしない）。
+    #[test]
+    fn image_file_types_follow_the_board_show_rule() {
+        assert_eq!(image_mime_for_path("/a/b.PNG"), Some("image/png"));
+        assert_eq!(image_mime_for_path("/a/b.gif"), None);
+        assert_eq!(image_mime_for_path("/a/b.drawio.svg"), None);
     }
 
     #[tokio::test]

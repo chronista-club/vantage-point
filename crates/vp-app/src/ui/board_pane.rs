@@ -513,6 +513,64 @@ pub fn board_failure_notice(method: &str, error: &str) -> String {
     }
 }
 
+/// 実行中の Creo 操作を、その操作の完了・失敗でだけ解く（calculation）。同じ item への別の操作
+/// （`board_set_cursor` 等）の完了で「保存中…」が途中で外れないようにする。
+pub fn settle_creo_pending(
+    pending: &mut std::collections::HashMap<String, String>,
+    method: &str,
+    item_id: &str,
+) {
+    if pending.get(item_id).map(String::as_str) == Some(method) {
+        pending.remove(item_id);
+    }
+}
+
+/// 本文・並び・cursor のどれかが変わる `board_updated` か（calculation）。Creo の参照・同期状態
+/// （`memoryId` / `memorySyncError`）だけの変化は false。前回が無ければ true。
+#[must_use]
+pub fn board_update_changes_view(prev: Option<&Value>, next: &Value) -> bool {
+    let Some(prev) = prev else {
+        return true;
+    };
+    fn view_of(v: &Value) -> (Value, Value) {
+        let items = v
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|it| {
+                        let mut it = it.clone();
+                        if let Some(obj) = it.as_object_mut() {
+                            obj.remove("memoryId");
+                            obj.remove("memorySyncError");
+                        }
+                        it
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let cursor = v.get("cursor").cloned().unwrap_or(Value::Null);
+        (Value::Array(items), cursor)
+    }
+    view_of(prev) != view_of(next)
+}
+
+/// `board_updated` に対応する前回の snapshot（calculation。保存側 `app::on_board` と同じ鍵）。
+#[must_use]
+pub fn board_snapshot_for_message<'a>(
+    snapshots: &'a std::collections::HashMap<String, std::collections::HashMap<String, Value>>,
+    repo_path: &str,
+    message: &Value,
+) -> Option<&'a Value> {
+    let proj = std::path::Path::new(repo_path).file_name()?.to_str()?;
+    let lane_key = message
+        .get("lane")
+        .and_then(Value::as_str)
+        .map(vp_paths::canonical_lane_name)
+        .unwrap_or(vp_paths::ROOT_LANE_NAME);
+    snapshots.get(proj)?.get(lane_key)
+}
+
 /// 共有メニューの項目（data）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreoMenuAction {
@@ -3114,6 +3172,9 @@ impl VpShell {
         self.ui.board_open = false;
         self.board_ui.clear_image_viewer(cx);
         self.board_ui.hide_webview();
+        // 開いたままのメニューを持ち越すと、次に開いた時に WebView が隠れ続ける。
+        self.board_ui.creo_menu_item = None;
+        self.board_ui.creo_copied_item = None;
         cx.notify();
     }
 
@@ -3964,6 +4025,67 @@ mod tests {
             "別 item に移ったらメニューは閉じる"
         );
         assert!(!creo_menu_open_for(None, Some("a")));
+    }
+
+    #[test]
+    fn creo_pending_is_settled_only_by_its_own_operation() {
+        let mut pending = std::collections::HashMap::new();
+        pending.insert("a".to_string(), METHOD_CREORIZE.to_string());
+        settle_creo_pending(&mut pending, "board_set_cursor", "a");
+        assert!(pending.contains_key("a"), "別の操作の完了では解かない");
+        settle_creo_pending(&mut pending, METHOD_CREO_PUSH, "a");
+        assert!(pending.contains_key("a"));
+        settle_creo_pending(&mut pending, METHOD_CREORIZE, "a");
+        assert!(pending.is_empty());
+    }
+
+    /// Creo の参照・同期状態だけの broadcast は「見た目の変化」に数えない（通知・選択を消さない）。
+    #[test]
+    fn creo_only_board_update_does_not_count_as_a_view_change() {
+        let prev = serde_json::json!({ "cursor": "a", "items": [
+            { "id": "a", "content": "x", "contentType": "markdown", "memoryId": "mem_1" }
+        ]});
+        let creo_only = serde_json::json!({ "cursor": "a", "items": [
+            { "id": "a", "content": "x", "contentType": "markdown", "memoryId": "mem_1",
+              "memorySyncError": "offline" }
+        ]});
+        assert!(!board_update_changes_view(Some(&prev), &creo_only));
+        let edited = serde_json::json!({ "cursor": "a", "items": [
+            { "id": "a", "content": "y", "contentType": "markdown", "memoryId": "mem_1" }
+        ]});
+        assert!(board_update_changes_view(Some(&prev), &edited));
+        let moved = serde_json::json!({ "cursor": "b", "items": prev["items"].clone() });
+        assert!(board_update_changes_view(Some(&prev), &moved));
+        assert!(
+            board_update_changes_view(None, &creo_only),
+            "前回が無ければ変化扱い"
+        );
+    }
+
+    #[test]
+    fn snapshot_for_message_uses_the_same_keys_as_the_store() {
+        let mut snapshots = std::collections::HashMap::new();
+        let mut lanes = std::collections::HashMap::new();
+        lanes.insert(
+            vp_paths::ROOT_LANE_NAME.to_string(),
+            serde_json::json!({ "n": 1 }),
+        );
+        lanes.insert("feat".to_string(), serde_json::json!({ "n": 2 }));
+        snapshots.insert("vp".to_string(), lanes);
+        let root = serde_json::json!({ "type": "board_updated" });
+        assert_eq!(
+            board_snapshot_for_message(&snapshots, "/repos/vp", &root),
+            Some(&serde_json::json!({ "n": 1 }))
+        );
+        let feat = serde_json::json!({ "type": "board_updated", "lane": "feat" });
+        assert_eq!(
+            board_snapshot_for_message(&snapshots, "/repos/vp", &feat),
+            Some(&serde_json::json!({ "n": 2 }))
+        );
+        assert_eq!(
+            board_snapshot_for_message(&snapshots, "/repos/other", &feat),
+            None
+        );
     }
 
     #[test]

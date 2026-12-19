@@ -432,13 +432,29 @@ async fn load_item(
 }
 
 /// drawio item の元ファイルの最新 XML（読めた時だけ。Board に貼った後の編集・保存を Creo に載せる）。
+/// symlink の先・種類・大きさを確かめてから読む。読めない時は Board の本文で代える（理由は log に残す）。
 async fn drawio_source(item: &BoardItem) -> Option<String> {
     if !item.content_type.eq_ignore_ascii_case("drawio") {
         return None;
     }
     let path = item.source_path.as_deref()?;
     crate::commands::pane::check_drawio_source_path(path).ok()?;
-    tokio::fs::read_to_string(path).await.ok()
+    let read = crate::creo::board_sync::read_checked_file(
+        path,
+        crate::creo::board_sync::MAX_DRAWIO_SOURCE_BYTES,
+        crate::commands::pane::is_drawio_path,
+    )
+    .await
+    .and_then(|(_, bytes)| {
+        String::from_utf8(bytes).map_err(|_| format!("UTF-8 ではありません: {path}"))
+    });
+    match read {
+        Ok(xml) => Some(xml),
+        Err(e) => {
+            tracing::warn!(item = %item.id, "Creorize: draw.io の元ファイルを使いません: {e}");
+            None
+        }
+    }
 }
 
 async fn record_creo_state(
@@ -516,6 +532,21 @@ pub(crate) async fn creorize_item(
         .await
         .map_err(|e| format!("{e:#}"))?;
     record_creo_state(ctx, &loc, &item_id, &memory_id, None).await?;
+    // 作成の通信中に board_update が来ていたら、その時点では memoryId が無かったので同期の予約も
+    // 種類の検査もされていない。送った版と DB の最新を比べて、ここで埋める。
+    let latest = load_item(ctx, &loc, &item_id).await?;
+    if sync::changes_creo_type(&item.content_type, &latest.content_type) {
+        record_creo_state(
+            ctx,
+            &loc,
+            &item_id,
+            &memory_id,
+            Some(sync::TYPE_CHANGED_DURING_CREORIZE),
+        )
+        .await?;
+    } else if latest.content != item.content {
+        spawn_creo_auto_sync(ctx, loc.clone(), item_id.clone());
+    }
     Ok(serde_json::json!({
         "status": "ok",
         "memory_id": memory_id,
@@ -570,6 +601,9 @@ async fn push_item_locked(
         .memory_id
         .clone()
         .ok_or("この item はまだ Creorize されていません")?;
+    if item.memory_sync_error.as_deref() == Some(sync::TYPE_CHANGED_DURING_CREORIZE) {
+        return Err(sync::TYPE_CHANGED_DURING_CREORIZE.to_string());
+    }
     let result = match backend {
         Err(e) => Err(e),
         Ok(backend) => {
@@ -1261,6 +1295,151 @@ mod tests {
             !fake.calls().iter().any(|c| c.starts_with("fetch")),
             "{:?}",
             fake.calls()
+        );
+    }
+
+    /// Creorize の POST 中に割り込んだ更新を取りこぼさない（本文の差は同期を予約、種類の変更は同期済みと書かない）。
+    struct RacingCreo {
+        db: std::sync::Arc<crate::db::VpDb>,
+        hub: Hub,
+        update: serde_json::Value,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::creo::board_sync::CreoBoardBackend for RacingCreo {
+        async fn create_memory(
+            &self,
+            _body: serde_json::Value,
+        ) -> anyhow::Result<crate::creo::board_sync::CreatedMemory> {
+            let ctx = BoardContext {
+                repo_dir: "/repos/vp",
+                vpdb: Some(&self.db),
+                hub: &self.hub,
+            };
+            handle_board_update(ctx, self.update.clone())
+                .await
+                .map_err(anyhow::Error::msg)?;
+            Ok(crate::creo::board_sync::CreatedMemory {
+                id: "mem_race".into(),
+                atlas_id: None,
+            })
+        }
+        async fn attach_image(
+            &self,
+            _: &str,
+            _: &str,
+            _: crate::creo::board_sync::ImageUpload,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn delete_memory(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn update_content(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn fetch_memory(
+            &self,
+            _: &str,
+        ) -> anyhow::Result<crate::creo::board_sync::FetchedMemory> {
+            anyhow::bail!("unused")
+        }
+        fn web_base(&self) -> String {
+            "https://creo.test".into()
+        }
+    }
+
+    async fn wait_for_sync_error(ctx: BoardContext<'_>) -> serde_json::Value {
+        let mut item = read_first(ctx).await;
+        for _ in 0..100 {
+            if item.get("memorySyncError").is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            item = read_first(ctx).await;
+        }
+        item
+    }
+
+    #[tokio::test]
+    async fn update_during_creorize_is_synced_afterwards() {
+        let (db, hub, id) = creo_board().await;
+        let ctx = BoardContext {
+            repo_dir: "/repos/vp",
+            vpdb: Some(&db),
+            hub: &hub,
+        };
+        let racing = RacingCreo {
+            db: db.clone(),
+            hub: hub.clone(),
+            update: serde_json::json!({ "id": id, "content": "# 割り込み" }),
+        };
+        creorize_item(ctx, serde_json::json!({ "item_id": id }), &racing, None)
+            .await
+            .unwrap();
+        // 予約された自動同期が走った印 = test の connect_live の失敗が未同期として残る。
+        let item = wait_for_sync_error(ctx).await;
+        assert_eq!(item["content"], "# 割り込み");
+        assert_eq!(item["memoryId"], "mem_race");
+        assert!(
+            item["memorySyncError"]
+                .as_str()
+                .is_some_and(|e| e.contains("本物の Creo に繋がない")),
+            "割り込んだ本文の同期が予約されていない: {item}"
+        );
+    }
+
+    #[tokio::test]
+    async fn type_change_during_creorize_is_not_recorded_as_synced() {
+        use crate::creo::board_sync::{
+            CreoBoardBackend, TYPE_CHANGED_DURING_CREORIZE, fake::FakeCreo,
+        };
+        let (db, hub, id) = creo_board().await;
+        let ctx = BoardContext {
+            repo_dir: "/repos/vp",
+            vpdb: Some(&db),
+            hub: &hub,
+        };
+        let racing = RacingCreo {
+            db: db.clone(),
+            hub: hub.clone(),
+            update: serde_json::json!({ "id": id, "content": "<p>x</p>", "content_type": "html" }),
+        };
+        creorize_item(ctx, serde_json::json!({ "item_id": id }), &racing, None)
+            .await
+            .unwrap();
+        let item = read_first(ctx).await;
+        assert_eq!(item["memorySyncError"], TYPE_CHANGED_DURING_CREORIZE);
+        // 以後の同期も断る（html の本文を markdown の memory に入れない）。
+        let fake = FakeCreo::new();
+        let loc = BoardLoc::of(&serde_json::json!({}));
+        assert!(
+            push_item(ctx, &loc, &id, Ok(&fake as &dyn CreoBoardBackend))
+                .await
+                .is_err()
+        );
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    }
+
+    /// `a.drawio` という名前の symlink でも、辿った先が draw.io でなければ同期に使わない。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drawio_source_ignores_symlinks_to_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "SECRET").unwrap();
+        let link = dir.path().join("a.drawio");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let mut item = crate::creo::board_sync::tests::item("drawio", "<mxfile/>");
+        item.source_path = Some(link.to_string_lossy().into_owned());
+        assert_eq!(drawio_source(&item).await, None);
+
+        let real = dir.path().join("b.drawio");
+        std::fs::write(&real, "<mxfile>b</mxfile>").unwrap();
+        item.source_path = Some(real.to_string_lossy().into_owned());
+        assert_eq!(
+            drawio_source(&item).await.as_deref(),
+            Some("<mxfile>b</mxfile>")
         );
     }
 
