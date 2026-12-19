@@ -19,6 +19,7 @@ use creo_ui_gpui::{
     CreoScrollList, CreoSurface, CreoTheme, SurfaceElevation, SurfacePadding, logical_px,
     readable_brand_text, to_hsla, to_rgba, tokens,
 };
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Bounds, ClipboardItem, Context, InteractiveElement, IntoElement, ObjectFit,
     ParentElement, Pixels, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
@@ -45,6 +46,10 @@ pub struct BoardItem {
     pub updated_at: Option<String>,
     /// 元ファイルの絶対 path（drawio / image item が持つ。旧 daemon / 旧 item は None）
     pub source_path: Option<String>,
+    /// Creorize 済みなら参照する Creo memory の EntId（`mem_…`）。未保存・旧 daemon は None
+    pub memory_id: Option<String>,
+    /// Board → Creo の最後の同期が失敗した理由（None = 同期済み）
+    pub memory_sync_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -266,6 +271,15 @@ pub fn parse_board_snapshot(value: &Value) -> BoardSnapshotView {
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
+                    let text_field = |camel: &str, snake: &str| {
+                        raw.get(camel)
+                            .or_else(|| raw.get(snake))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string)
+                    };
+                    let memory_id = text_field("memoryId", "memory_id");
+                    let memory_sync_error = text_field("memorySyncError", "memory_sync_error");
                     Some(BoardItem {
                         id,
                         content,
@@ -274,6 +288,8 @@ pub fn parse_board_snapshot(value: &Value) -> BoardSnapshotView {
                         created_at,
                         updated_at,
                         source_path,
+                        memory_id,
+                        memory_sync_error,
                     })
                 })
                 .collect()
@@ -409,6 +425,137 @@ pub fn content_type_badge(item: &BoardItem) -> &'static str {
         "code" => "Code",
         _ => "Text",
     }
+}
+
+// ---------------------------------------------------------------------------
+// Creorize（Board item → Creo memory）— calculation
+// ---------------------------------------------------------------------------
+
+/// 未保存 item の `Creorize` ボタン（単色 Phosphor）。
+pub(crate) const CREORIZE_ICON: CreoIconName = CreoIconName::Tray;
+/// 保存済み item の `mem_…` チップ（参照 = リンク、単色 Phosphor）。
+pub(crate) const MEMORY_CHIP_ICON: CreoIconName = CreoIconName::Link;
+
+/// daemon の Creo 操作（`board_*` 命名）。
+pub(crate) const METHOD_CREORIZE: &str = "board_creorize";
+pub(crate) const METHOD_CREO_PUSH: &str = "board_creo_push";
+pub(crate) const METHOD_CREO_PULL: &str = "board_creo_pull";
+
+/// メタ情報ラインに出す Creo の状態（data）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreoChipState {
+    /// 未保存（`Creorize` ボタン）
+    Unsaved,
+    /// Creorize / 同期 / 再読込を実行中（押せない・ローディング表示）
+    Busy,
+    /// 保存済みで同期済み
+    Synced,
+    /// 保存済みだが最後の同期が失敗（控えめな警告ドット）
+    Unsynced,
+}
+
+#[must_use]
+pub fn creo_chip_state(item: &BoardItem, pending: bool) -> CreoChipState {
+    if pending {
+        return CreoChipState::Busy;
+    }
+    match (&item.memory_id, &item.memory_sync_error) {
+        (None, _) => CreoChipState::Unsaved,
+        (Some(_), Some(_)) => CreoChipState::Unsynced,
+        (Some(_), None) => CreoChipState::Synced,
+    }
+}
+
+/// 共有メニューが今の選択に対して開いているか（calculation）。別 item のメニューは開いていない扱い。
+/// 開いている間は GPUI の浮き要素なので、子 WebView を隠す（[`should_show_child_webview`] の overlay）。
+#[must_use]
+pub fn creo_menu_open_for(menu_item: Option<&str>, selected: Option<&str>) -> bool {
+    menu_item.is_some() && menu_item == selected
+}
+
+/// Creorize できる種類か（daemon の対象 6 形式: markdown / text / log / html / drawio / image）。
+#[must_use]
+pub fn is_creorizable(item: &BoardItem) -> bool {
+    matches!(
+        item.content_type.trim().to_ascii_lowercase().as_str(),
+        "markdown" | "md" | "text" | "log" | "html" | "drawio" | "image"
+    )
+}
+
+/// チップに出す短い `mem_…`（calculation）。`mem_` + 先頭 4 文字 + `…`。
+#[must_use]
+pub fn short_memory_id(id: &str) -> String {
+    const KEEP: usize = 8;
+    if id.chars().count() <= KEEP + 1 {
+        return id.to_string();
+    }
+    let head: String = id.chars().take(KEEP).collect();
+    format!("{head}…")
+}
+
+/// Board 操作の失敗を通知の 1 行に（calculation）。Creo 操作は何をしようとしたかを言い、
+/// daemon の経路情報（`repo dispatch 失敗 (key=…): `）は剥がして理由だけを見せる。
+#[must_use]
+pub fn board_failure_notice(method: &str, error: &str) -> String {
+    const DISPATCH_PREFIX: &str = "repo dispatch 失敗 (key=";
+    let reason = match error.find(DISPATCH_PREFIX) {
+        Some(at) => error[at..]
+            .split_once("): ")
+            .map_or(error, |(_, rest)| rest),
+        None => error,
+    };
+    match method {
+        METHOD_CREORIZE => format!("Creorize できませんでした: {reason}"),
+        METHOD_CREO_PUSH => format!("Creo へ同期できませんでした: {reason}"),
+        METHOD_CREO_PULL => format!("Creo から再読込できませんでした: {reason}"),
+        "board_creo_url" => format!("Creo で開けませんでした: {reason}"),
+        _ => format!("Board 操作（{method}）に失敗しました: {reason}"),
+    }
+}
+
+/// 共有メニューの項目（data）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreoMenuAction {
+    CopyId,
+    OpenInCreo,
+    Push,
+    Pull,
+}
+
+impl CreoMenuAction {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CopyId => "ID をコピー",
+            Self::OpenInCreo => "Creo で開く",
+            Self::Push => "Creo へ同期",
+            Self::Pull => "Creo から再読込",
+        }
+    }
+
+    #[must_use]
+    pub const fn icon(self) -> CreoIconName {
+        match self {
+            Self::CopyId => CreoIconName::Copy,
+            Self::OpenInCreo => CreoIconName::ExternalLink,
+            Self::Push => CreoIconName::ArrowUp,
+            Self::Pull => CreoIconName::ArrowDown,
+        }
+    }
+}
+
+/// 保存済み item の共有メニュー（calculation）。画像は Creo 側が説明文 + 添付なので再読込を出さない。
+#[must_use]
+pub fn creo_menu_actions(item: &BoardItem) -> Vec<CreoMenuAction> {
+    let mut actions = vec![
+        CreoMenuAction::CopyId,
+        CreoMenuAction::OpenInCreo,
+        CreoMenuAction::Push,
+    ];
+    if !item.content_type.eq_ignore_ascii_case("image") {
+        actions.push(CreoMenuAction::Pull);
+    }
+    actions
 }
 
 #[must_use]
@@ -1426,6 +1573,13 @@ pub(crate) struct BoardUiState {
     pub(crate) image_viewer: BoardImageState,
     /// ピン失敗・daemon エラー等の控えめなインライン通知（閉じるか次の board_updated で消える）
     pub(crate) notice: Option<String>,
+    /// `mem_…` チップの共有メニューを開いている item。開いている間は子 WebView を隠す（GPUI の浮き要素は
+    /// native の WebView の下に潜るため）
+    pub(crate) creo_menu_item: Option<String>,
+    /// 実行中の Creo 操作（item id → daemon method）。連打抑止とローディング表示に使う
+    pub(crate) creo_pending: std::collections::HashMap<String, String>,
+    /// `ID をコピー` を押した直後の item（メニューの文言で知らせる）
+    pub(crate) creo_copied_item: Option<String>,
 }
 
 /// Board の `image` item を GPUI で直接描く状態（表示中の 1 枚だけを保持）。
@@ -1598,6 +1752,8 @@ pub(crate) struct DrawioBoardState {
     /// 元ファイルを見張っている item id と世代（選択が変われば古い見張りは止まる）
     pub(crate) watching: Option<String>,
     pub(crate) watch_gen: u64,
+    /// 表示中の Creorize 済み drawio item（item id, lane 引数）。元ファイルの保存を Board と Creo に流す先
+    pub(crate) creo_link: Option<(String, Option<String>)>,
 }
 
 pub(crate) struct DrawioLiveSource {
@@ -1633,6 +1789,9 @@ impl BoardUiState {
             drawio: DrawioBoardState::default(),
             image_viewer: BoardImageState::default(),
             notice: None,
+            creo_menu_item: None,
+            creo_pending: std::collections::HashMap::new(),
+            creo_copied_item: None,
         }
     }
 
@@ -1752,6 +1911,187 @@ const THUMB_STAGE_H: f32 = 34.0;
 const THUMB_STRIP_HEIGHT: f32 = THUMB_CARD_H + 10.0;
 
 /// 色の alpha だけを差し替える（ミニ図版の控えめなインク用）。
+/// メタ情報ラインの Creo 操作（未保存 = `Creorize` ボタン / 保存済み = `mem_…` チップ + 共有メニュー）。
+fn render_creo_control(
+    shell: &VpShell,
+    item: &BoardItem,
+    lane_name: &str,
+    theme: &CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let pending = shell.board_ui.creo_pending.contains_key(&item.id);
+    let state = creo_chip_state(item, pending);
+    let Some(memory_id) = item.memory_id.clone() else {
+        // 未保存: バッジと同じ高さの枠付きボタン。実行中は文言で知らせ、押しても何もしない（連打抑止）。
+        let item_id = item.id.clone();
+        let lane = lane_name.to_string();
+        let label = if state == CreoChipState::Busy {
+            "保存中…"
+        } else {
+            "Creorize"
+        };
+        return div()
+            .id("board-creorize")
+            .role(Role::Button)
+            .aria_label("この item を Creo Memories に保存する")
+            .flex()
+            .items_center()
+            .gap(logical_px(4.0))
+            .px(logical_px(6.0))
+            .py(logical_px(1.0))
+            .rounded(logical_px(tokens::RADIUS_XS))
+            .border_1()
+            .border_color(to_rgba(theme.surface_border_subtle))
+            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+            .text_color(to_rgba(theme.text_secondary))
+            .when(state != CreoChipState::Busy, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(to_rgba(theme.surface_bg_subtle)))
+            })
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                shell.run_creo_op(METHOD_CREORIZE, &lane, &item_id, cx);
+            }))
+            .child(
+                CreoIcon::new(CREORIZE_ICON)
+                    .size(CreoIconSize::Xs)
+                    .color(to_hsla(theme.text_secondary)),
+            )
+            .child(label)
+            .into_any_element();
+    };
+
+    let item_id = item.id.clone();
+    let menu_open = shell.board_ui.creo_menu_item.as_deref() == Some(item.id.as_str());
+    let toggle_id = item.id.clone();
+    let mut chip = div()
+        .id("board-memory-chip")
+        .role(Role::Button)
+        .aria_label(SharedString::from(format!("Creo memory {memory_id}")))
+        .flex()
+        .items_center()
+        .gap(logical_px(4.0))
+        .px(logical_px(6.0))
+        .py(logical_px(1.0))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .border_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .when(menu_open, |d| d.bg(to_rgba(theme.surface_bg_subtle)))
+        .cursor_pointer()
+        .hover(|s| s.bg(to_rgba(theme.surface_bg_subtle)))
+        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+        .text_color(to_rgba(theme.text_secondary))
+        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+            shell.toggle_creo_menu(&toggle_id, cx);
+        }))
+        .child(
+            CreoIcon::new(MEMORY_CHIP_ICON)
+                .size(CreoIconSize::Xs)
+                .color(to_hsla(theme.text_secondary)),
+        )
+        .child(SharedString::from(if state == CreoChipState::Busy {
+            "同期中…".to_string()
+        } else {
+            short_memory_id(&memory_id)
+        }));
+    if state == CreoChipState::Unsynced {
+        chip = chip.child(
+            div()
+                .size(logical_px(6.0))
+                .rounded_full()
+                .bg(to_rgba(theme.semantic_warning)),
+        );
+    }
+
+    let mut wrap = div().flex().items_center().child(chip);
+    if menu_open {
+        let copied = shell.board_ui.creo_copied_item.as_deref() == Some(item_id.as_str());
+        let mut menu = div()
+            .id("board-creo-menu")
+            .occlude()
+            .mt(logical_px(14.0))
+            .min_w(logical_px(220.0))
+            .p(logical_px(3.0))
+            .rounded(logical_px(tokens::RADIUS_S))
+            .bg(to_rgba(theme.surface_surface))
+            .border_1()
+            .border_color(to_rgba(theme.surface_border))
+            .shadow_sm()
+            .flex()
+            .flex_col()
+            .on_mouse_down_out(cx.listener(|shell, _ev, _win, cx| {
+                shell.board_ui.creo_menu_item = None;
+                cx.notify();
+            }));
+        if let Some(error) = item.memory_sync_error.as_deref() {
+            menu = menu.child(
+                div()
+                    .px(logical_px(8.0))
+                    .py(logical_px(4.0))
+                    .max_w(logical_px(320.0))
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(theme.semantic_warning))
+                    .child(SharedString::from(format!("未同期: {error}"))),
+            );
+        }
+        for action in creo_menu_actions(item) {
+            let label = if action == CreoMenuAction::CopyId && copied {
+                "コピーしました"
+            } else {
+                action.label()
+            };
+            let mut row = div()
+                .id(SharedString::from(format!("board-creo-menu-{action:?}")))
+                .role(Role::Button)
+                .aria_label(action.label())
+                .px(logical_px(8.0))
+                .py(logical_px(4.0))
+                .rounded(logical_px(tokens::RADIUS_XS))
+                .flex()
+                .items_center()
+                .gap(logical_px(6.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(to_rgba(theme.surface_bg_subtle)))
+                .child(
+                    CreoIcon::new(action.icon())
+                        .size(CreoIconSize::Xs)
+                        .color(to_hsla(theme.text_secondary)),
+                )
+                .child(
+                    div()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .text_color(to_rgba(theme.text_primary))
+                        .child(label),
+                );
+            if action == CreoMenuAction::CopyId {
+                row = row.child(
+                    div()
+                        .ml_auto()
+                        .pl(logical_px(tokens::SPACING_S))
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .child(SharedString::from(memory_id.clone())),
+                );
+            }
+            let id = item_id.clone();
+            let mem = memory_id.clone();
+            let lane = lane_name.to_string();
+            row = row.on_click(cx.listener(move |shell, _ev, _win, cx| {
+                shell.run_creo_menu_action(action, &lane, &id, &mem, cx);
+            }));
+            menu = menu.child(row);
+        }
+        // native の子 WebView はこの浮き要素より上に描かれるので、開いている間は render 側で隠す
+        // （`overlay_open` に `creo_menu_item` を含めている）。
+        wrap = wrap.child(gpui::deferred(
+            gpui::anchored()
+                .anchor(gpui::Anchor::TopRight)
+                .snap_to_window_with_margin(logical_px(8.0))
+                .child(menu),
+        ));
+    }
+    wrap.into_any_element()
+}
+
 const fn with_alpha(c: Rgb, a: u8) -> Rgb {
     Rgb { a, ..c }
 }
@@ -2057,6 +2397,10 @@ pub(crate) fn render_board_pane(
             let view = shell.board_ui.drawio.view(item);
             if shell.board_ui.open {
                 shell.ensure_drawio_render(item, &view, cx);
+                shell.board_ui.drawio.creo_link = item
+                    .memory_id
+                    .is_some()
+                    .then(|| (item.id.clone(), board_rpc_lane_arg(&lane_name)));
                 if item.source_path.is_some() {
                     shell.ensure_drawio_watch(item, cx);
                 } else {
@@ -2081,10 +2425,19 @@ pub(crate) fn render_board_pane(
         }
     }
 
+    // 選択が変わったら別 item のメニューは畳む（開いたまま隠れた WebView が戻らなくなるのを防ぐ）。
+    let creo_menu_open = creo_menu_open_for(
+        shell.board_ui.creo_menu_item.as_deref(),
+        selected.as_ref().map(|it| it.id.as_str()),
+    );
+    if !creo_menu_open {
+        shell.board_ui.creo_menu_item = None;
+    }
     let overlay_open = shell.chat_ui.new_pane_menu_open
         || shell.chat_ui.media_lightbox.is_some()
         || shell.lane_switcher.open
-        || shell.settings_panel.is_open();
+        || shell.settings_panel.is_open()
+        || creo_menu_open;
     let can_show_webview = should_show_child_webview(
         shell.board_ui.open,
         shell.active_section,
@@ -2347,7 +2700,7 @@ pub(crate) fn render_board_pane(
             BoardRenderMode::ChildWebView(_) => ("WebView", CreoPillVariant::Brand),
         };
         let freshness = format_freshness(item);
-        let mut bar = div()
+        let bar = div()
             .w_full()
             .px(logical_px(tokens::SPACING_S))
             .py(logical_px(4.0))
@@ -2374,15 +2727,23 @@ pub(crate) fn render_board_pane(
                             .size(CreoPillSize::S),
                     ),
             );
+        // 右側: Creo（`Creorize` / `mem_…` チップ）→「更新」の順。
+        let mut right = div()
+            .flex()
+            .items_center()
+            .gap(logical_px(tokens::SPACING_XS));
+        if is_creorizable(item) {
+            right = right.child(render_creo_control(shell, item, &lane_name, &theme, cx));
+        }
         if !freshness.is_empty() {
-            bar = bar.child(
+            right = right.child(
                 div()
                     .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                     .text_color(to_rgba(theme.text_tertiary))
                     .child(SharedString::from(freshness)),
             );
         }
-        bar
+        bar.child(right)
     });
 
     // 3b. draw.io のページ切替（複数ページの時だけ）
@@ -2954,6 +3315,80 @@ impl VpShell {
         cx.notify();
     }
 
+    /// Creo 操作（Creorize / 同期 / 再読込）を daemon に頼む。実行中の item は押しても何もしない（連打抑止）。
+    pub(crate) fn run_creo_op(
+        &mut self,
+        method: &str,
+        lane_name: &str,
+        item_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.board_ui.creo_pending.contains_key(item_id) {
+            return;
+        }
+        self.board_ui
+            .creo_pending
+            .insert(item_id.to_string(), method.to_string());
+        self.board_ui.creo_menu_item = None;
+        self.board_ui.notice = None;
+        crate::app::dispatch_window_event(
+            crate::events::AppEvent::BoardMutate {
+                method: method.to_string(),
+                body: serde_json::json!({
+                    "scope": "lane",
+                    "lane": board_rpc_lane_arg(lane_name),
+                    "item_id": item_id,
+                }),
+            },
+            &mut self.ui,
+            &self.runtime,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_creo_menu(&mut self, item_id: &str, cx: &mut Context<Self>) {
+        if self.board_ui.creo_menu_item.as_deref() == Some(item_id) {
+            self.board_ui.creo_menu_item = None;
+        } else {
+            self.board_ui.creo_menu_item = Some(item_id.to_string());
+            self.board_ui.creo_copied_item = None;
+            // 浮きメニューの下に WebView が残らないよう、この frame で先に隠す。
+            self.board_ui.hide_webview();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn run_creo_menu_action(
+        &mut self,
+        action: CreoMenuAction,
+        lane_name: &str,
+        item_id: &str,
+        memory_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            CreoMenuAction::CopyId => {
+                cx.write_to_clipboard(ClipboardItem::new_string(memory_id.to_string()));
+                // メニューは開いたまま「コピーしました」で知らせる（外をクリックで閉じる）。
+                self.board_ui.creo_copied_item = Some(item_id.to_string());
+                cx.notify();
+            }
+            CreoMenuAction::OpenInCreo => {
+                self.board_ui.creo_menu_item = None;
+                crate::app::dispatch_window_event(
+                    crate::events::AppEvent::BoardCreoOpen {
+                        memory_id: memory_id.to_string(),
+                    },
+                    &mut self.ui,
+                    &self.runtime,
+                );
+                cx.notify();
+            }
+            CreoMenuAction::Push => self.run_creo_op(METHOD_CREO_PUSH, lane_name, item_id, cx),
+            CreoMenuAction::Pull => self.run_creo_op(METHOD_CREO_PULL, lane_name, item_id, cx),
+        }
+    }
+
     pub(crate) fn open_board_item_in_browser(&self, item: &BoardItem, theme: &CreoTheme) {
         let html = build_export_html(item, theme);
         let token = sanitize_filename_token(&item.id);
@@ -3137,6 +3572,10 @@ impl VpShell {
                 if let Ok(Ok(Some((mtime, content)))) = changed {
                     let id = item_id.clone();
                     let _ = this.update(cx, |shell, cx| {
+                        // 見張り始め（前回の mtime 無し）の読み込みは保存ではないので流さない。
+                        if last_mtime.is_some() {
+                            shell.forward_drawio_save_to_creo(&id, &content);
+                        }
                         shell.board_ui.drawio.live.insert(
                             id,
                             DrawioLiveSource {
@@ -3151,6 +3590,31 @@ impl VpShell {
             }
         })
         .detach();
+    }
+
+    /// Creorize 済みの drawio item の元ファイルが保存されたら、Board の本文を最新にする（daemon の
+    /// `board_update` が Creo への自動同期を予約する）。未保存の item は従来どおり表示だけ追従する。
+    pub(crate) fn forward_drawio_save_to_creo(&mut self, item_id: &str, xml: &str) {
+        let Some((linked_id, lane)) = self.board_ui.drawio.creo_link.clone() else {
+            return;
+        };
+        if linked_id != item_id {
+            return;
+        }
+        crate::app::dispatch_window_event(
+            crate::events::AppEvent::BoardMutate {
+                method: "board_update".to_string(),
+                body: serde_json::json!({
+                    "scope": "lane",
+                    "lane": lane,
+                    "id": item_id,
+                    "content": xml,
+                    "content_type": "drawio",
+                }),
+            },
+            &mut self.ui,
+            &self.runtime,
+        );
     }
 
     /// Reload: 元ファイルを次の見張りで必ず読み直す。
@@ -3314,6 +3778,8 @@ mod tests {
             created_at: "2026-12-10T10:00:00Z".into(),
             updated_at: None,
             source_path: None,
+            memory_id: None,
+            memory_sync_error: None,
         }
     }
 
@@ -3380,6 +3846,110 @@ mod tests {
         state.teardown();
         state.focus_parent();
         assert!(!state.webview_host.borrow().visible);
+    }
+
+    #[test]
+    fn snapshot_reads_memory_reference_and_sync_state() {
+        let snap = parse_board_snapshot(&serde_json::json!({
+            "items": [
+                { "id": "a", "content": "x", "contentType": "markdown", "createdAt": "t",
+                  "memoryId": "mem_1CiA9xyz", "memorySyncError": "offline" },
+                { "id": "b", "content": "y", "contentType": "markdown", "createdAt": "t",
+                  "memoryId": "  " }
+            ]
+        }));
+        assert_eq!(snap.items[0].memory_id.as_deref(), Some("mem_1CiA9xyz"));
+        assert_eq!(snap.items[0].memory_sync_error.as_deref(), Some("offline"));
+        assert_eq!(snap.items[1].memory_id, None, "空の参照は未保存扱い");
+    }
+
+    #[test]
+    fn creo_chip_state_follows_pending_then_reference_then_sync_error() {
+        let mut item = sample_item("a", "markdown", "x");
+        assert_eq!(creo_chip_state(&item, false), CreoChipState::Unsaved);
+        assert_eq!(creo_chip_state(&item, true), CreoChipState::Busy);
+        item.memory_id = Some("mem_1".into());
+        assert_eq!(creo_chip_state(&item, false), CreoChipState::Synced);
+        item.memory_sync_error = Some("offline".into());
+        assert_eq!(creo_chip_state(&item, false), CreoChipState::Unsynced);
+        assert_eq!(creo_chip_state(&item, true), CreoChipState::Busy);
+    }
+
+    #[test]
+    fn creorize_targets_the_six_daemon_formats() {
+        for ct in ["markdown", "text", "log", "html", "drawio", "image"] {
+            assert!(is_creorizable(&sample_item("a", ct, "x")), "{ct}");
+        }
+        for ct in ["svg", "mermaid", "json"] {
+            assert!(!is_creorizable(&sample_item("a", ct, "x")), "{ct}");
+        }
+    }
+
+    #[test]
+    fn short_memory_id_keeps_prefix_and_marks_cut() {
+        assert_eq!(short_memory_id("mem_1CiBanU85aPtv1wYrZZH7A"), "mem_1CiB…");
+        assert_eq!(short_memory_id("mem_1Ci"), "mem_1Ci");
+    }
+
+    #[test]
+    fn creo_menu_offers_copy_open_push_and_pull_except_pull_for_images() {
+        let md = sample_item("a", "markdown", "x");
+        assert_eq!(
+            creo_menu_actions(&md),
+            vec![
+                CreoMenuAction::CopyId,
+                CreoMenuAction::OpenInCreo,
+                CreoMenuAction::Push,
+                CreoMenuAction::Pull
+            ]
+        );
+        let img = sample_item("a", "image", "data:image/png;base64,AA==");
+        assert!(!creo_menu_actions(&img).contains(&CreoMenuAction::Pull));
+        let labels: Vec<&str> = creo_menu_actions(&md).iter().map(|a| a.label()).collect();
+        assert_eq!(
+            labels,
+            [
+                "ID をコピー",
+                "Creo で開く",
+                "Creo へ同期",
+                "Creo から再読込"
+            ]
+        );
+    }
+
+    /// 共有メニューは GPUI の浮き要素なので、開いている間は子 WebView を隠す。
+    #[test]
+    fn open_creo_menu_hides_the_child_webview() {
+        let html = Some(BoardRenderMode::ChildWebView(BoardWebViewKind::Html));
+        let open = creo_menu_open_for(Some("a"), Some("a"));
+        assert!(open);
+        assert!(!should_show_child_webview(
+            true,
+            NavSection::Lanes,
+            true,
+            open,
+            html
+        ));
+        assert!(
+            !creo_menu_open_for(Some("a"), Some("b")),
+            "別 item に移ったらメニューは閉じる"
+        );
+        assert!(!creo_menu_open_for(None, Some("a")));
+    }
+
+    #[test]
+    fn failure_notice_names_the_creo_action_and_drops_dispatch_prefix() {
+        let raw = "repo dispatch 失敗 (key=/Users/x/vp): Creo にログインしていません";
+        assert_eq!(
+            board_failure_notice(METHOD_CREORIZE, raw),
+            "Creorize できませんでした: Creo にログインしていません"
+        );
+        assert!(board_failure_notice(METHOD_CREO_PUSH, "x").starts_with("Creo へ同期"));
+        assert!(board_failure_notice(METHOD_CREO_PULL, "x").starts_with("Creo から再読込"));
+        assert_eq!(
+            board_failure_notice("board_clear", "boom"),
+            "Board 操作（board_clear）に失敗しました: boom"
+        );
     }
 
     #[test]

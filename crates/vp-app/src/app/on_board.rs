@@ -149,10 +149,15 @@ pub(super) fn board_mutate(
     method: String,
     body: serde_json::Value,
 ) {
+    let item_id = body
+        .get("item_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     let Some(path) = resolve_board_mutate_repo_path(&ui.sidebar_state) else {
         tracing::debug!("board mutate skip — active repo 解決失敗");
         let _ = proxy.send_event(AppEvent::BoardMutateFailed {
             method,
+            item_id,
             error: "アクティブな repo が見つかりません".to_string(),
         });
         return;
@@ -161,14 +166,60 @@ pub(super) fn board_mutate(
     let proxy = proxy.clone();
     boot.rt_handle.spawn(async move {
         match daemon_repo_request(&conn, &path, &method, body).await {
-            Ok(_) => tracing::debug!("board mutate ({}) → Daemon OK", method),
+            Ok(_) => {
+                tracing::debug!("board mutate ({}) → Daemon OK", method);
+                if item_id.is_some() {
+                    let _ = proxy.send_event(AppEvent::BoardMutateDone { method, item_id });
+                }
+            }
             Err(e) => {
                 tracing::warn!("board mutate ({}) 失敗: {}", method, e);
                 let _ = proxy.send_event(AppEvent::BoardMutateFailed {
                     method,
+                    item_id,
                     error: e.to_string(),
                 });
             }
+        }
+    });
+}
+
+/// Creo Web で memory を開く。URL の起点（`VP_CREO_URL`）は daemon が正本なので daemon に引いてから開く。
+pub(super) fn board_creo_open(
+    ui: &mut UiState,
+    boot: &WindowRuntime,
+    proxy: &EventLoopProxy<AppEvent>,
+    memory_id: String,
+) {
+    const METHOD: &str = "board_creo_url";
+    let Some(path) = resolve_board_mutate_repo_path(&ui.sidebar_state) else {
+        let _ = proxy.send_event(AppEvent::BoardMutateFailed {
+            method: METHOD.to_string(),
+            item_id: None,
+            error: "アクティブな repo が見つかりません".to_string(),
+        });
+        return;
+    };
+    let conn = boot.daemon_conn.clone();
+    let proxy = proxy.clone();
+    boot.rt_handle.spawn(async move {
+        let body = serde_json::json!({ "memory_id": memory_id });
+        let opened = match daemon_repo_request(&conn, &path, METHOD, body).await {
+            Ok(res) => match res.get("url").and_then(|v| v.as_str()) {
+                Some(url) => {
+                    webbrowser::open(url).map_err(|e| format!("ブラウザを開けません: {e}"))
+                }
+                None => Err("daemon の応答に URL がありません".to_string()),
+            },
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(error) = opened {
+            tracing::warn!("Creo で開けませんでした: {error}");
+            let _ = proxy.send_event(AppEvent::BoardMutateFailed {
+                method: METHOD.to_string(),
+                item_id: None,
+                error,
+            });
         }
     });
 }

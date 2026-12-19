@@ -119,7 +119,18 @@ pub enum AppEvent {
     },
     BoardMutateFailed {
         method: String,
+        /// 操作した Board item（`item_id` を持つ操作だけ。実行中表示の解除に使う）
+        item_id: Option<String>,
         error: String,
+    },
+    /// Board 操作の成功（実行中表示を解く。`item_id` を持つ操作だけ送る）
+    BoardMutateDone {
+        method: String,
+        item_id: Option<String>,
+    },
+    /// Board item が参照する Creo memory を Creo Web で開く（URL は daemon に引く）
+    BoardCreoOpen {
+        memory_id: String,
     },
     BoardRead {
         repo_path: String,

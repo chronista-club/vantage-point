@@ -76,15 +76,20 @@ fn cap_image_thumbs(items: &mut [BoardItem], max_bytes: usize) {
     }
 }
 
+/// DB の stack をそのまま読む（thumb の予算をかけない。Creo へ送る時は画像の本体を落とさない）。
+fn stack_items(rec: Option<&serde_json::Value>) -> Vec<BoardItem> {
+    rec.and_then(|r| r.get("stack"))
+        .and_then(|s| s.get("items"))
+        .and_then(|v| serde_json::from_value::<Vec<BoardItem>>(v.clone()).ok())
+        .unwrap_or_default()
+}
+
 fn extract_stack(rec: Option<&serde_json::Value>) -> (Vec<BoardItem>, Option<String>) {
     let Some(rec) = rec else {
         return (Vec::new(), None);
     };
     let stack = rec.get("stack");
-    let mut items = stack
-        .and_then(|s| s.get("items"))
-        .and_then(|v| serde_json::from_value::<Vec<BoardItem>>(v.clone()).ok())
-        .unwrap_or_default();
+    let mut items = stack_items(Some(rec));
     cap_image_thumbs(&mut items, MAX_BOARD_IMAGE_THUMBS_TOTAL_BYTES);
     let cursor = stack
         .and_then(|s| s.get("cursor"))
@@ -292,6 +297,7 @@ pub(crate) async fn handle_board_update(
     if content_type == "image" {
         crate::commands::pane::check_image_thumb(&content)?;
     }
+    let creorized = existing.memory_id.is_some();
     vpdb.update_board_item(
         ctx.repo_dir,
         &board_scope,
@@ -303,8 +309,323 @@ pub(crate) async fn handle_board_update(
     )
     .await
     .map_err(|e| format!("board update: {}", e))?;
-    broadcast_board(ctx, &board_scope, &lane_name, bc_lane).await?;
+    broadcast_board(ctx, &board_scope, &lane_name, bc_lane.clone()).await?;
+    if !creorized {
+        return Ok(serde_json::json!({"status": "ok"}));
+    }
+    // Creorize 済みなら Creo へも背景で反映する。Board の更新は Creo の成否を待たない（失敗は item の
+    // memorySyncError に残し、UI の「Creo へ同期」でやり直せる）。
+    spawn_creo_auto_sync(
+        ctx,
+        BoardLoc {
+            board_scope,
+            lane_name,
+            bc_lane,
+        },
+        item_id,
+    );
+    Ok(serde_json::json!({"status": "ok", "creo_sync": "scheduled"}))
+}
+
+// ---------------------------------------------------------------------------
+// Creorize — Board item を Creo memory に永続化し、memoryId で参照・同期する
+// ---------------------------------------------------------------------------
+
+/// Board の置き場（data）。
+#[derive(Clone)]
+pub(crate) struct BoardLoc {
+    board_scope: String,
+    lane_name: String,
+    bc_lane: Option<String>,
+}
+
+impl BoardLoc {
+    fn of(payload: &serde_json::Value) -> Self {
+        let (board_scope, lane_name, bc_lane) = board_key(
+            payload.get("scope").and_then(|v| v.as_str()),
+            payload.get("lane").and_then(|v| v.as_str()),
+        );
+        Self {
+            board_scope,
+            lane_name,
+            bc_lane,
+        }
+    }
+}
+
+/// Creo とのやり取りを直列にする。毎回 DB の最新の item を読んでから送るので、続けて更新されても
+/// 先の PUT が後の PUT を追い越して古い本文が残ることはなく、同じ item を二重に Creorize もしない。
+static CREO_GATE: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+fn required_item_id(payload: &serde_json::Value, ctx_name: &str) -> Result<String, String> {
+    payload
+        .get("item_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("{ctx_name}: item_id 必須"))
+}
+
+async fn load_item(
+    ctx: BoardContext<'_>,
+    loc: &BoardLoc,
+    item_id: &str,
+) -> Result<BoardItem, String> {
+    let vpdb = ctx.vpdb.ok_or("board: vpdb 未初期化")?;
+    let rec = vpdb
+        .load_board(
+            ctx.repo_dir,
+            &loc.board_scope,
+            &loc.lane_name,
+            BOARD_PANE_ID,
+        )
+        .await
+        .map_err(|e| format!("board load: {}", e))?;
+    stack_items(rec.as_ref())
+        .into_iter()
+        .find(|it| it.id == item_id)
+        .ok_or_else(|| format!("id '{item_id}' が board に無い"))
+}
+
+/// drawio item の元ファイルの最新 XML（読めた時だけ。Board に貼った後の編集・保存を Creo に載せる）。
+async fn drawio_source(item: &BoardItem) -> Option<String> {
+    if !item.content_type.eq_ignore_ascii_case("drawio") {
+        return None;
+    }
+    let path = item.source_path.as_deref()?;
+    crate::commands::pane::check_drawio_source_path(path).ok()?;
+    tokio::fs::read_to_string(path).await.ok()
+}
+
+async fn record_creo_state(
+    ctx: BoardContext<'_>,
+    loc: &BoardLoc,
+    item_id: &str,
+    memory_id: &str,
+    sync_error: Option<&str>,
+) -> Result<(), String> {
+    let vpdb = ctx.vpdb.ok_or("board: vpdb 未初期化")?;
+    vpdb.set_board_item_creo(
+        ctx.repo_dir,
+        &loc.board_scope,
+        &loc.lane_name,
+        BOARD_PANE_ID,
+        item_id,
+        memory_id,
+        sync_error,
+    )
+    .await
+    .map_err(|e| format!("board creo: {}", e))?;
+    broadcast_board(ctx, &loc.board_scope, &loc.lane_name, loc.bc_lane.clone()).await
+}
+
+/// 本物の Creo への接続（action）。テストでは mako の credential で本物の Creo を叩かないよう、必ず失敗させる
+/// （失敗時の経路 — 未同期の記録 — がそのまま検証できる）。
+async fn connect_live() -> Result<crate::creo::board_sync::LiveCreo, String> {
+    #[cfg(test)]
+    {
+        Err("test では本物の Creo に繋がない".to_string())
+    }
+    #[cfg(not(test))]
+    {
+        crate::creo::board_sync::LiveCreo::connect()
+            .await
+            .map_err(|e| format!("{e:#}"))
+    }
+}
+
+/// `board_creorize`: item を Creo に新しい memory として保存し、返った `mem_…` を item の memoryId にする。
+pub(crate) async fn handle_board_creorize(
+    ctx: BoardContext<'_>,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let backend = connect_live().await?;
+    let atlas = crate::creo::board_sync::resolve_primary_atlas(ctx.repo_dir);
+    creorize_item(ctx, payload, &backend, atlas).await
+}
+
+pub(crate) async fn creorize_item(
+    ctx: BoardContext<'_>,
+    payload: serde_json::Value,
+    backend: &dyn crate::creo::board_sync::CreoBoardBackend,
+    atlas: Option<String>,
+) -> Result<serde_json::Value, String> {
+    use crate::creo::board_sync as sync;
+    let item_id = required_item_id(&payload, "board_creorize")?;
+    let loc = BoardLoc::of(&payload);
+    let _gate = CREO_GATE.lock().await;
+    let item = load_item(ctx, &loc, &item_id).await?;
+    let web_base = backend.web_base();
+    if let Some(id) = item.memory_id.as_deref() {
+        // 連打・二重送信は新しい memory を作らず、今の参照を返す。
+        return Ok(serde_json::json!({
+            "status": "ok",
+            "memory_id": id,
+            "url": sync::memory_web_url(&web_base, id),
+            "already": true,
+        }));
+    }
+    let source = drawio_source(&item).await;
+    let creo_payload = sync::creo_payload(&item, source.as_deref())?;
+    let memory_id = sync::creorize(backend, &item, &creo_payload, atlas.as_deref())
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    record_creo_state(ctx, &loc, &item_id, &memory_id, None).await?;
+    Ok(serde_json::json!({
+        "status": "ok",
+        "memory_id": memory_id,
+        "url": sync::memory_web_url(&web_base, &memory_id),
+        "atlas": atlas,
+    }))
+}
+
+/// `board_creo_push`: Board の今の本文で Creo の memory を上書きする（未同期の再送もこれ）。
+pub(crate) async fn handle_board_creo_push(
+    ctx: BoardContext<'_>,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let item_id = required_item_id(&payload, "board_creo_push")?;
+    let loc = BoardLoc::of(&payload);
+    let backend = connect_live().await;
+    push_item(
+        ctx,
+        &loc,
+        &item_id,
+        backend
+            .as_ref()
+            .map(|b| b as &dyn crate::creo::board_sync::CreoBoardBackend)
+            .map_err(String::clone),
+    )
+    .await?;
     Ok(serde_json::json!({"status": "ok"}))
+}
+
+/// Board → Creo の上書き（action）。成否を item の memorySyncError に残す。失敗しても Board の本文は変えない。
+pub(crate) async fn push_item(
+    ctx: BoardContext<'_>,
+    loc: &BoardLoc,
+    item_id: &str,
+    backend: Result<&dyn crate::creo::board_sync::CreoBoardBackend, String>,
+) -> Result<(), String> {
+    use crate::creo::board_sync as sync;
+    let _gate = CREO_GATE.lock().await;
+    let item = load_item(ctx, loc, item_id).await?;
+    let memory_id = item
+        .memory_id
+        .clone()
+        .ok_or("この item はまだ Creorize されていません")?;
+    let result = match backend {
+        Err(e) => Err(e),
+        Ok(backend) => {
+            let source = drawio_source(&item).await;
+            match sync::creo_payload(&item, source.as_deref()) {
+                Err(e) => Err(e),
+                Ok(p) => sync::push(backend, &memory_id, &p)
+                    .await
+                    .map_err(|e| format!("{e:#}")),
+            }
+        }
+    };
+    let error = result.as_ref().err().map(String::as_str);
+    record_creo_state(ctx, loc, item_id, &memory_id, error).await?;
+    result
+}
+
+/// Creorize 済み item の更新を、背景で Creo へ反映する（board_update の応答は待たせない）。
+fn spawn_creo_auto_sync(ctx: BoardContext<'_>, loc: BoardLoc, item_id: String) {
+    let Some(vpdb) = ctx.vpdb.cloned() else {
+        return;
+    };
+    let repo_dir = ctx.repo_dir.to_string();
+    let hub = ctx.hub.clone();
+    tokio::spawn(async move {
+        let ctx = BoardContext {
+            repo_dir: &repo_dir,
+            vpdb: Some(&vpdb),
+            hub: &hub,
+        };
+        let backend = connect_live().await;
+        let result = push_item(
+            ctx,
+            &loc,
+            &item_id,
+            backend
+                .as_ref()
+                .map(|b| b as &dyn crate::creo::board_sync::CreoBoardBackend)
+                .map_err(String::clone),
+        )
+        .await;
+        if let Err(e) = result {
+            tracing::warn!(item = %item_id, "Board の自動同期（Creo）に失敗: {e}");
+        }
+    });
+}
+
+/// `board_creo_pull`: Creo の最新本文で Board item を置き換える。
+pub(crate) async fn handle_board_creo_pull(
+    ctx: BoardContext<'_>,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let backend = connect_live().await?;
+    pull_item(ctx, payload, &backend).await
+}
+
+pub(crate) async fn pull_item(
+    ctx: BoardContext<'_>,
+    payload: serde_json::Value,
+    backend: &dyn crate::creo::board_sync::CreoBoardBackend,
+) -> Result<serde_json::Value, String> {
+    use crate::creo::board_sync as sync;
+    let vpdb = ctx.vpdb.ok_or("board_creo_pull: vpdb 未初期化")?;
+    let item_id = required_item_id(&payload, "board_creo_pull")?;
+    let loc = BoardLoc::of(&payload);
+    let _gate = CREO_GATE.lock().await;
+    let item = load_item(ctx, &loc, &item_id).await?;
+    let memory_id = item
+        .memory_id
+        .clone()
+        .ok_or("この item はまだ Creorize されていません")?;
+    // 画像は Creo 側が説明文 + 添付なので、HTTP の前に断る。
+    if item.content_type.eq_ignore_ascii_case("image") {
+        return Err(sync::IMAGE_PULL_REFUSED.to_string());
+    }
+    let fetched = backend
+        .fetch_memory(&memory_id)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    let (content, content_type) = sync::pulled_board_content(&item.content_type, &fetched)?;
+    vpdb.update_board_item(
+        ctx.repo_dir,
+        &loc.board_scope,
+        &loc.lane_name,
+        BOARD_PANE_ID,
+        &item_id,
+        &content,
+        content_type,
+    )
+    .await
+    .map_err(|e| format!("board update: {}", e))?;
+    // Creo と同じ本文になったので未同期の印も消す（broadcast もここで 1 回）。
+    record_creo_state(ctx, &loc, &item_id, &memory_id, None).await?;
+    Ok(serde_json::json!({"status": "ok", "content_type": content_type}))
+}
+
+/// `board_creo_url`: memory を Creo Web で開く URL。Creo の起点（`VP_CREO_URL`）は daemon が正本なので
+/// app はここで引く。
+pub(crate) fn handle_board_creo_url(
+    payload: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let memory_id = payload
+        .get("memory_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("board_creo_url: memory_id 必須")?;
+    let base = crate::creo::client::creo_base_url();
+    Ok(serde_json::json!({
+        "url": crate::creo::board_sync::memory_web_url(&base, memory_id),
+    }))
 }
 
 pub(crate) async fn handle_board_set_cursor(
@@ -413,6 +734,8 @@ pub(crate) async fn seed_boards(ctx: BoardContext<'_>) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[tokio::test]
     async fn board_handlers_need_only_the_board_context() {
         use super::*;
@@ -629,6 +952,291 @@ mod tests {
         }
     }
 
+    /// memoryId / memorySyncError の無い旧 item も読め、ある item は camelCase で往復する。
+    #[test]
+    fn board_item_memory_fields_are_backward_compatible() {
+        use super::BoardItem;
+        let old: BoardItem = serde_json::from_value(serde_json::json!({
+            "id": "a", "content": "x", "contentType": "markdown", "createdAt": "t"
+        }))
+        .expect("旧 item");
+        assert_eq!(old.memory_id, None);
+        assert_eq!(old.memory_sync_error, None);
+        let wire = serde_json::to_value(&old).unwrap();
+        assert!(wire.get("memoryId").is_none(), "無い参照は wire に載せない");
+
+        let new: BoardItem = serde_json::from_value(serde_json::json!({
+            "id": "a", "content": "x", "contentType": "markdown", "createdAt": "t",
+            "memoryId": "mem_1", "memorySyncError": "offline"
+        }))
+        .unwrap();
+        assert_eq!(new.memory_id.as_deref(), Some("mem_1"));
+        let wire = serde_json::to_value(&new).unwrap();
+        assert_eq!(wire["memoryId"], "mem_1");
+        assert_eq!(wire["memorySyncError"], "offline");
+    }
+
+    async fn creo_board() -> (std::sync::Arc<crate::db::VpDb>, Hub, String) {
+        use crate::db::VpDb;
+        let db = std::sync::Arc::new(VpDb::connect_mem().await.unwrap());
+        let hub = Hub::new();
+        let ctx = BoardContext {
+            repo_dir: "/repos/vp",
+            vpdb: Some(&db),
+            hub: &hub,
+        };
+        let res = handle_canvas_command(
+            ctx,
+            serde_json::json!({
+                "type": "show", "pane_id": "main",
+                "content": { "markdown": "# 初版" }, "append": false, "title": "メモ"
+            }),
+        )
+        .await
+        .expect("show");
+        let id = res["id"].as_str().unwrap().to_string();
+        (db, hub, id)
+    }
+
+    async fn read_first(ctx: BoardContext<'_>) -> serde_json::Value {
+        handle_board_read(ctx, serde_json::json!({})).await.unwrap()["items"][0].clone()
+    }
+
+    /// Creorize は memory を 1 つ作って memoryId を item に残し、連打しても 2 つ目を作らない。
+    #[tokio::test]
+    async fn creorize_records_memory_id_once_and_broadcasts() {
+        use crate::creo::board_sync::fake::FakeCreo;
+        let (db, hub, id) = creo_board().await;
+        let mut rx = hub.subscribe();
+        let ctx = BoardContext {
+            repo_dir: "/repos/vp",
+            vpdb: Some(&db),
+            hub: &hub,
+        };
+        let fake = FakeCreo::new();
+        let res = creorize_item(
+            ctx,
+            serde_json::json!({ "item_id": id }),
+            &fake,
+            Some("vantage-point".into()),
+        )
+        .await
+        .expect("creorize");
+        assert_eq!(res["memory_id"], "mem_fake");
+        assert_eq!(res["url"], "https://creo.test/memories/mem_fake");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            calls[0].contains(r#""atlasId":"vantage-point""#),
+            "{}",
+            calls[0]
+        );
+        assert!(
+            calls[0].contains(r#""contentType":"text/markdown""#),
+            "{}",
+            calls[0]
+        );
+
+        let item = read_first(ctx).await;
+        assert_eq!(item["memoryId"], "mem_fake");
+        assert_eq!(item["content"], "# 初版", "Creorize は本文に触らない");
+        match rx.try_recv().expect("BoardUpdated") {
+            RepoMessage::BoardUpdated { items, .. } => {
+                assert_eq!(items[0].memory_id.as_deref(), Some("mem_fake"));
+            }
+            other => panic!("BoardUpdated 以外: {other:?}"),
+        }
+
+        let again = creorize_item(ctx, serde_json::json!({ "item_id": id }), &fake, None)
+            .await
+            .unwrap();
+        assert_eq!(again["already"], true);
+        assert_eq!(fake.calls().len(), 1, "2 つ目の memory を作らない");
+    }
+
+    /// Creo が落ちていても Creorize の失敗は item を壊さない（memoryId は付かない）。
+    #[tokio::test]
+    async fn creorize_failure_leaves_the_item_untouched() {
+        use crate::creo::board_sync::fake::FakeCreo;
+        let (db, hub, id) = creo_board().await;
+        let ctx = BoardContext {
+            repo_dir: "/repos/vp",
+            vpdb: Some(&db),
+            hub: &hub,
+        };
+        let err = creorize_item(
+            ctx,
+            serde_json::json!({ "item_id": id }),
+            &FakeCreo::failing("create"),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("fake: create 失敗"), "{err}");
+        let item = read_first(ctx).await;
+        assert!(item.get("memoryId").is_none());
+        assert_eq!(item["content"], "# 初版");
+    }
+
+    /// Creorize 済み item の board_update は Board を先に更新して自動同期を予約し、Creo が使えなくても
+    /// Board の更新は成功のまま、item に「未同期」の理由が残る。memoryId も board_update で落ちない。
+    #[tokio::test]
+    async fn update_of_creorized_item_schedules_sync_and_survives_creo_failure() {
+        use crate::creo::board_sync::fake::FakeCreo;
+        let (db, hub, id) = creo_board().await;
+        let ctx = BoardContext {
+            repo_dir: "/repos/vp",
+            vpdb: Some(&db),
+            hub: &hub,
+        };
+        // 未保存の item の更新は同期を予約しない。
+        let plain = handle_board_update(ctx, serde_json::json!({ "id": id, "content": "# 二版" }))
+            .await
+            .unwrap();
+        assert!(plain.get("creo_sync").is_none(), "{plain}");
+
+        creorize_item(
+            ctx,
+            serde_json::json!({ "item_id": id }),
+            &FakeCreo::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        // test の connect_live は必ず失敗する = オフライン・未ログインと同じ経路。
+        let res = handle_board_update(ctx, serde_json::json!({ "id": id, "content": "# 三版" }))
+            .await
+            .expect("Creo が使えなくても board_update は成功する");
+        assert_eq!(res["creo_sync"], "scheduled");
+
+        let mut item = read_first(ctx).await;
+        for _ in 0..100 {
+            if item.get("memorySyncError").is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            item = read_first(ctx).await;
+        }
+        assert_eq!(item["content"], "# 三版", "Board の本文は更新されたまま");
+        assert_eq!(
+            item["memoryId"], "mem_fake",
+            "board_update は参照を落とさない"
+        );
+        assert!(
+            item["memorySyncError"]
+                .as_str()
+                .is_some_and(|e| e.contains("本物の Creo に繋がない")),
+            "{item}"
+        );
+    }
+
+    /// 手動の Creo へ同期: 成功で未同期の印を消し、失敗で理由を残す。どちらも本文は Board のまま。
+    #[tokio::test]
+    async fn push_records_success_and_failure_without_touching_board_content() {
+        use crate::creo::board_sync::{CreoBoardBackend, fake::FakeCreo};
+        let (db, hub, id) = creo_board().await;
+        let ctx = BoardContext {
+            repo_dir: "/repos/vp",
+            vpdb: Some(&db),
+            hub: &hub,
+        };
+        let loc = BoardLoc::of(&serde_json::json!({}));
+        assert!(
+            push_item(ctx, &loc, &id, Err("x".into())).await.is_err(),
+            "未 Creorize の item は同期できない"
+        );
+        creorize_item(
+            ctx,
+            serde_json::json!({ "item_id": id }),
+            &FakeCreo::new(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let broken = FakeCreo::failing("update");
+        let err = push_item(ctx, &loc, &id, Ok(&broken as &dyn CreoBoardBackend))
+            .await
+            .unwrap_err();
+        assert!(err.contains("fake: update 失敗"), "{err}");
+        let item = read_first(ctx).await;
+        assert!(item["memorySyncError"].as_str().is_some(), "{item}");
+        assert_eq!(item["content"], "# 初版");
+
+        let ok = FakeCreo::new();
+        push_item(ctx, &loc, &id, Ok(&ok as &dyn CreoBoardBackend))
+            .await
+            .unwrap();
+        assert_eq!(ok.calls(), vec!["update mem_fake # 初版".to_string()]);
+        let item = read_first(ctx).await;
+        assert!(item.get("memorySyncError").is_none(), "{item}");
+    }
+
+    #[test]
+    fn creo_url_requires_memory_id() {
+        let res = handle_board_creo_url(&serde_json::json!({ "memory_id": "mem_1CiA" })).unwrap();
+        assert!(
+            res["url"].as_str().unwrap().ends_with("/memories/mem_1CiA"),
+            "{res}"
+        );
+        assert!(handle_board_creo_url(&serde_json::json!({ "memory_id": " " })).is_err());
+    }
+
+    /// Creo から再読込: Creo の本文と型で item を置き換える。画像は HTTP の前に断る。
+    #[tokio::test]
+    async fn pull_replaces_board_content_from_creo() {
+        use crate::creo::board_sync::{FetchedMemory, fake::FakeCreo};
+        let (db, hub, id) = creo_board().await;
+        let ctx = BoardContext {
+            repo_dir: "/repos/vp",
+            vpdb: Some(&db),
+            hub: &hub,
+        };
+        let fake = FakeCreo::new();
+        assert!(
+            pull_item(ctx, serde_json::json!({ "item_id": id }), &fake)
+                .await
+                .is_err(),
+            "未 Creorize の item は再読込できない"
+        );
+        creorize_item(ctx, serde_json::json!({ "item_id": id }), &fake, None)
+            .await
+            .unwrap();
+        *fake.stored.lock().unwrap() = Some(FetchedMemory {
+            content: "Creo で直した".into(),
+            content_type: Some("text/plain".into()),
+        });
+        let res = pull_item(ctx, serde_json::json!({ "item_id": id }), &fake)
+            .await
+            .expect("pull");
+        assert_eq!(res["content_type"], "text");
+        let item = read_first(ctx).await;
+        assert_eq!(item["content"], "Creo で直した");
+        assert_eq!(item["contentType"], "text");
+        assert_eq!(item["memoryId"], "mem_fake", "再読込でも参照は保つ");
+    }
+
+    /// wire 用の thumb 予算は broadcast / read_board だけに掛け、Creo へ送る item 読み込みには掛けない。
+    #[test]
+    fn creo_reads_are_not_cut_by_the_wire_thumb_budget() {
+        let big = format!(
+            "data:image/png;base64,{}",
+            "A".repeat(MAX_BOARD_IMAGE_THUMBS_TOTAL_BYTES)
+        );
+        let rec = serde_json::json!({ "stack": { "items": [
+            { "id": "new", "content": big, "contentType": "image", "createdAt": "t2" },
+            { "id": "old", "content": big, "contentType": "image", "createdAt": "t1" },
+        ]}});
+        let (wire, _) = extract_stack(Some(&rec));
+        assert!(wire[1].content.is_empty(), "wire には予算を掛ける");
+        let raw = stack_items(Some(&rec));
+        assert_eq!(
+            raw[1].content.len(),
+            big.len(),
+            "Creo へ送る読み込みは落とさない"
+        );
+    }
+
     #[test]
     fn cap_image_thumbs_keeps_newest_within_budget_and_preserves_source_path() {
         use super::{BoardItem, cap_image_thumbs};
@@ -641,6 +1249,8 @@ mod tests {
                 created_at: "t3".into(),
                 updated_at: None,
                 source_path: Some("/tmp/new.png".into()),
+                memory_id: None,
+                memory_sync_error: None,
             },
             BoardItem {
                 id: "md".into(),
@@ -650,6 +1260,8 @@ mod tests {
                 created_at: "t2".into(),
                 updated_at: None,
                 source_path: None,
+                memory_id: None,
+                memory_sync_error: None,
             },
             BoardItem {
                 id: "old".into(),
@@ -659,6 +1271,8 @@ mod tests {
                 created_at: "t1".into(),
                 updated_at: None,
                 source_path: Some("/tmp/old.png".into()),
+                memory_id: None,
+                memory_sync_error: None,
             },
         ];
         cap_image_thumbs(&mut items, 400);

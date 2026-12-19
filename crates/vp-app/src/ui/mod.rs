@@ -927,9 +927,20 @@ impl VpShell {
                         self.board_ui.notice = None;
                     }
                 }
-                AppEvent::BoardMutateFailed { method, error } => {
-                    self.board_ui.notice =
-                        Some(format!("Board 操作（{method}）に失敗しました: {error}"));
+                AppEvent::BoardMutateFailed {
+                    method,
+                    item_id,
+                    error,
+                } => {
+                    if let Some(id) = item_id {
+                        self.board_ui.creo_pending.remove(id);
+                    }
+                    self.board_ui.notice = Some(board_pane::board_failure_notice(method, error));
+                }
+                AppEvent::BoardMutateDone {
+                    item_id: Some(id), ..
+                } => {
+                    self.board_ui.creo_pending.remove(id);
                 }
                 AppEvent::BoardReadResult { .. } => {
                     self.board_ui.selected_item_by_lane.clear();
