@@ -67,6 +67,8 @@ impl Service {
                                 session_id: "test-session".into(),
                                 gears: vec![],
                                 service: Default::default(),
+                                clients: Default::default(),
+                                rack: Default::default(),
                             }),
                             error: None,
                         };
@@ -102,6 +104,7 @@ impl Service {
             server_epoch: "test".into(),
             certificate_der: certs[0].as_ref().to_vec(),
             auth_token: String::new(),
+            pid: None,
         };
         Self {
             server: handle,
@@ -216,6 +219,29 @@ async fn shutdown_recovers_client_from_in_flight_hello() {
         .unwrap()
         .unwrap();
     service.assert_disconnected().await;
+}
+
+#[tokio::test]
+async fn endpoint_path_is_reevaluated_on_every_reconnect() {
+    // lnx-server の再起動や App Group 切替で endpoint.json の場所が変わっても追従できる:
+    // 再接続ループの周回ごとに path resolver が呼ばれる。
+    let registry = registry();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = calls.clone();
+    let task = start_with_resolver(Arc::downgrade(&registry), move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+        None
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while calls.load(Ordering::SeqCst) < 3 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("再接続のたびに resolver が再評価される");
+    tokio::time::timeout(Duration::from_secs(1), task.shutdown())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
