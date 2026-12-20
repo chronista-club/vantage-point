@@ -68,7 +68,7 @@ engine が人を待っている合図（doc 35）が死ぬ。
 ```
 走行中:  ▸ ⟳ cargo test -p vantage-point --lib (12/15 · agent 1)
 完了:    ▸ ✓ 15 tools · 1 agent · 3m12s
-error:   ▸ ✗ 15 tools · 1 agent · 3m12s（error 色。1 件でも error なら）
+error:   ▸ ✗ 15 tools · 1 agent · 3m12s（件数付き `· N err`。error 色にするのは最後のツールが error のときだけ）
 ```
 
 - 走行中の 1 ライナー = **未 done の最新 tool** の 1 ライナー（§4.4）。「今なにをしているか」

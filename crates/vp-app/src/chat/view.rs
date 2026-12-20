@@ -1390,10 +1390,19 @@ pub(crate) fn activity_group_pill(summary: &ActivitySummary) -> (String, PillTon
             format!("{}/{} 実行中", summary.done_tools, summary.total_tools),
             PillTone::Neutral,
         )
-    } else if summary.any_error {
+    } else if summary.error_tools > 0 {
+        // 色は最終ツールの状態で決め、途中エラーの存在は件数で伝える。
+        let tone = if summary.last_tool_error {
+            PillTone::Error
+        } else {
+            PillTone::Neutral
+        };
         (
-            format!("{}/{} error", summary.done_tools, summary.total_tools),
-            PillTone::Error,
+            format!(
+                "{} tools · {} err",
+                summary.total_tools, summary.error_tools
+            ),
+            tone,
         )
     } else {
         (format!("{} tools", summary.total_tools), PillTone::Neutral)
@@ -7788,30 +7797,61 @@ mod tests {
 
     // ── Chat ピル: ✓ 廃止 / 2 色ソリッド / Settle ──
 
-    fn summary(running: bool, done: usize, total: usize, any_error: bool) -> ActivitySummary {
+    fn summary(
+        running: bool,
+        done: usize,
+        total: usize,
+        error_tools: usize,
+        last_tool_error: bool,
+    ) -> ActivitySummary {
         ActivitySummary {
             running,
             done_tools: done,
             total_tools: total,
             agents: 0,
-            any_error,
+            error_tools,
+            last_tool_error,
             liner: None,
         }
     }
 
     #[test]
+    fn activity_pill_color_follows_last_tool_count_shows_errors() {
+        // 1. 実行中
+        assert_eq!(
+            activity_group_pill(&summary(true, 3, 10, 0, false)),
+            ("3/10 実行中".to_string(), PillTone::Neutral)
+        );
+        // 2. 全成功
+        assert_eq!(
+            activity_group_pill(&summary(false, 10, 10, 0, false)),
+            ("10 tools".to_string(), PillTone::Neutral)
+        );
+        // 3. 途中 1 件エラー・最終成功 → 通常色 + 件数
+        assert_eq!(
+            activity_group_pill(&summary(false, 10, 10, 1, false)),
+            ("10 tools · 1 err".to_string(), PillTone::Neutral)
+        );
+        // 4. 最終エラー（複数エラー）→ 赤 + 件数
+        assert_eq!(
+            activity_group_pill(&summary(false, 10, 10, 2, true)),
+            ("10 tools · 2 err".to_string(), PillTone::Error)
+        );
+    }
+
+    #[test]
     fn activity_and_tool_pills_never_carry_a_check_mark() {
         assert_eq!(
-            activity_group_pill(&summary(false, 3, 3, false)),
+            activity_group_pill(&summary(false, 3, 3, 0, false)),
             ("3 tools".to_string(), PillTone::Neutral)
         );
         assert_eq!(
-            activity_group_pill(&summary(true, 1, 3, false)),
+            activity_group_pill(&summary(true, 1, 3, 0, false)),
             ("1/3 実行中".to_string(), PillTone::Neutral)
         );
         assert_eq!(
-            activity_group_pill(&summary(false, 2, 3, true)),
-            ("2/3 error".to_string(), PillTone::Error)
+            activity_group_pill(&summary(false, 3, 3, 1, true)),
+            ("3 tools · 1 err".to_string(), PillTone::Error)
         );
         assert_eq!(
             tool_badge_pill(true, false, false),
@@ -7830,9 +7870,9 @@ mod tests {
             ("中断", PillTone::Warning, false)
         );
         for s in [
-            summary(false, 3, 3, false),
-            summary(true, 0, 1, false),
-            summary(false, 0, 1, true),
+            summary(false, 3, 3, 0, false),
+            summary(true, 0, 1, 0, false),
+            summary(false, 1, 1, 1, true),
         ] {
             assert!(!activity_group_pill(&s).0.contains('✓'));
         }
