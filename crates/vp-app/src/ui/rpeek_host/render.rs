@@ -422,6 +422,8 @@ fn render_node(
             presence,
             pills,
             trailing_switch,
+            header_action_id,
+            expanded,
             children,
         } => {
             let mut head_left = div()
@@ -429,6 +431,19 @@ fn render_node(
                 .items_center()
                 .gap(logical_px(tokens::SPACING_XS))
                 .min_w_0();
+            // 見出しクリック展開: header_action_id があるときだけ、シェブロン + クリックを足す。
+            let chevron = model::card_chevron(header_action_id.as_deref(), *expanded);
+            if let Some(open) = chevron {
+                head_left = head_left.child(
+                    CreoIcon::new(if open {
+                        CreoIconName::ChevronDown
+                    } else {
+                        CreoIconName::ChevronRight
+                    })
+                    .size(CreoIconSize::Xs)
+                    .rgb(theme.text_tertiary),
+                );
+            }
             if let Some(p) = presence {
                 head_left = head_left.child(
                     PresenceDot::new(el_id(&sid, "card-dot", id), model::presence_state(*p))
@@ -454,6 +469,19 @@ fn render_node(
                             .map(|s| small_text(theme, s.clone()).truncate()),
                     ),
             );
+            // クリック領域は見出し左だけ（右端の switch は兄弟要素なので誤発火しない）。
+            let head_left = if chevron.is_some() {
+                let (pid, target) = (pid.clone(), model::input_target(node));
+                head_left
+                    .id(el_id(&sid, "card-head", id))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        shell.dispatch_rpeek_input(&pid, &target, NodeInput::HeaderClick, cx);
+                    }))
+                    .into_any_element()
+            } else {
+                head_left.into_any_element()
+            };
             let mut head = div()
                 .w_full()
                 .flex()

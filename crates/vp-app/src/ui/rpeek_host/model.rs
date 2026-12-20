@@ -387,6 +387,8 @@ pub(crate) enum NodeInput {
     Pick(usize),
     /// Toggle / Card の trailing switch。
     Toggle(bool),
+    /// Card の見出し（trailing switch を除く左領域）のクリック＝展開トグル。
+    HeaderClick,
     /// Slider の値。
     Number(f64),
     /// Slider のインライン Mute を押した。
@@ -470,6 +472,13 @@ pub(crate) fn resolve_action(node: &PaneNode, input: NodeInput) -> Option<(Strin
             NodeInput::Toggle(b),
         ) if sw.enabled => (sw.action_id.clone(), ActionValue::Bool(b)),
         (
+            PaneNode::Card {
+                header_action_id: Some(act),
+                ..
+            },
+            NodeInput::HeaderClick,
+        ) => (act.clone(), ActionValue::Click),
+        (
             PaneNode::PromptInput {
                 enabled: true,
                 action_id,
@@ -488,6 +497,15 @@ pub(crate) fn resolve_action(node: &PaneNode, input: NodeInput) -> Option<(Strin
     (!action_id.is_empty()).then_some((action_id, value))
 }
 
+/// Card 見出しのシェブロン。`header_action_id` があるときだけ `Some(開いているか)`、無ければ `None`
+/// （クリックできない見出しに矢印を出さない）。`expanded` 未指定は閉じている扱い。
+#[must_use]
+pub(crate) fn card_chevron(header_action_id: Option<&str>, expanded: Option<bool>) -> Option<bool> {
+    header_action_id
+        .filter(|a| !a.is_empty())
+        .map(|_| expanded == Some(true))
+}
+
 /// 操作のクロージャに持たせる軽い複製（Card は子を落とす。子は自分のクロージャを持つ）。
 #[must_use]
 pub(crate) fn input_target(node: &PaneNode) -> PaneNode {
@@ -499,6 +517,8 @@ pub(crate) fn input_target(node: &PaneNode) -> PaneNode {
             presence,
             pills,
             trailing_switch,
+            header_action_id,
+            expanded,
             children: _,
         } => PaneNode::Card {
             id: id.clone(),
@@ -507,6 +527,8 @@ pub(crate) fn input_target(node: &PaneNode) -> PaneNode {
             presence: *presence,
             pills: pills.clone(),
             trailing_switch: trailing_switch.clone(),
+            header_action_id: header_action_id.clone(),
+            expanded: *expanded,
             children: Vec::new(),
         },
         other => other.clone(),
@@ -824,6 +846,8 @@ mod tests {
                     enabled: true,
                     action_id: "gear.lease:l6".into(),
                 }),
+                header_action_id: Some("gear.toggle_expand:l6".into()),
+                expanded: Some(true),
                 children: vec![
                     PaneNode::Segmented {
                         id: "section".into(),
@@ -1037,6 +1061,63 @@ mod tests {
     }
 
     #[test]
+    fn card_chevron_follows_header_action_and_expanded() {
+        assert_eq!(card_chevron(Some("a"), Some(true)), Some(true));
+        assert_eq!(card_chevron(Some("a"), Some(false)), Some(false));
+        assert_eq!(card_chevron(Some("a"), None), Some(false));
+        assert_eq!(card_chevron(None, Some(true)), None);
+        assert_eq!(card_chevron(Some(""), Some(true)), None);
+    }
+
+    #[test]
+    fn header_click_resolves_to_click_and_is_separate_from_switch() {
+        let card = PaneNode::Card {
+            id: "c".into(),
+            title: "ROTO".into(),
+            subtitle: None,
+            presence: None,
+            pills: vec![],
+            trailing_switch: Some(SwitchControl {
+                id: "s".into(),
+                label: "VP".into(),
+                checked: false,
+                enabled: true,
+                action_id: "gear.lease:roto".into(),
+            }),
+            header_action_id: Some("gear.toggle_expand:roto".into()),
+            expanded: Some(false),
+            children: vec![],
+        };
+        assert_eq!(
+            resolve_action(&card, NodeInput::HeaderClick),
+            Some(("gear.toggle_expand:roto".into(), ActionValue::Click))
+        );
+        // switch は別 action（見出しクリックと取り違えない）
+        assert_eq!(
+            resolve_action(&card, NodeInput::Toggle(true)),
+            Some(("gear.lease:roto".into(), ActionValue::Bool(true)))
+        );
+        // input_target を経由しても見出し action を落とさない
+        assert_eq!(
+            resolve_action(&input_target(&card), NodeInput::HeaderClick),
+            Some(("gear.toggle_expand:roto".into(), ActionValue::Click))
+        );
+        // header_action_id が無い Card では HeaderClick は送れない
+        let plain = PaneNode::Card {
+            id: "c".into(),
+            title: "t".into(),
+            subtitle: None,
+            presence: None,
+            pills: vec![],
+            trailing_switch: None,
+            header_action_id: None,
+            expanded: None,
+            children: vec![],
+        };
+        assert_eq!(resolve_action(&plain, NodeInput::HeaderClick), None);
+    }
+
+    #[test]
     fn resolve_action_refuses_disabled_and_empty_targets() {
         let disabled_switch = PaneNode::Card {
             id: "c".into(),
@@ -1051,6 +1132,8 @@ mod tests {
                 enabled: false,
                 action_id: "gear.lease:roto".into(),
             }),
+            header_action_id: None,
+            expanded: None,
             children: vec![],
         };
         assert_eq!(
