@@ -6,6 +6,7 @@ pub mod agent_skills;
 pub mod ambient_path;
 pub mod board_pane;
 pub mod buffer;
+pub mod code_highlight;
 pub mod devices_panel;
 pub mod editor_host;
 pub mod lane_hud;

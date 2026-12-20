@@ -213,6 +213,7 @@ impl InlineTracker {
             strikethrough: self.strike_depth > 0,
             code,
             is_link: self.current_link().is_some(),
+            token: 0,
         }
     }
 

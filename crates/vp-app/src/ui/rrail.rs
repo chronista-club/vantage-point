@@ -26,6 +26,8 @@ use super::agent_skills::{
     SkillsViewFilter, build_composer_skill_insertion, discover_agent_skills, filter_plugins,
     filter_skills, read_skill_preview_file, should_apply_scan_result, truncate_utf8_chars,
 };
+use super::buffer::{RichText, rich_text_from_highlights};
+use super::code_highlight;
 use super::workspace::find_active_lane_in;
 use crate::chat::markdown::SelectableTextCache;
 use crate::chat::model::SubagentListFilter;
@@ -324,6 +326,9 @@ pub struct RrailUiState {
     /// Chains タブと Bottom Edge の地ステータスの状態。
     pub chains: super::rrail_chains::ChainsUiState,
     pub text_cache: SelectableTextCache,
+    /// Code ビューアの色分け済み本文（key = `rrail-code:<lane>:<path>`）。
+    /// Shell は毎フレーム描き直すので、本文が変わらない間は再トークナイズしない。
+    pub code_rich_cache: Option<(String, RichText)>,
     pub code_filter: Option<Entity<CreoInput>>,
     pub skills_filter: Option<Entity<CreoInput>>,
     pub skills_view_filter: SkillsViewFilter,
@@ -400,6 +405,7 @@ impl RrailUiState {
             selected_subagent: None,
             chains: super::rrail_chains::ChainsUiState::default(),
             text_cache: SelectableTextCache::default(),
+            code_rich_cache: None,
             code_filter: None,
             skills_filter: None,
             skills_view_filter: SkillsViewFilter::All,
@@ -1873,11 +1879,32 @@ fn render_code_tab(
         let (content_el, copy_text) =
             if let Some(text) = payload.get("text").and_then(Value::as_str) {
                 let key = format!("rrail-code:{lane}:{rel_path}");
-                let entity = shell.rrail_ui.text_cache.get_or_sync(
+                // 拡張子から言語を判定して `CreoTheme` 連動で色分けする（未知の拡張子は無着色）。
+                let cache_hit = shell
+                    .rrail_ui
+                    .code_rich_cache
+                    .as_ref()
+                    .is_some_and(|(k, r)| *k == key && r.text == text);
+                if !cache_hit {
+                    let lang = code_highlight::detect_lang(&rel_path);
+                    let highlights = code_highlight::highlight_document(lang, text);
+                    shell.rrail_ui.code_rich_cache =
+                        Some((key.clone(), rich_text_from_highlights(text, &highlights)));
+                }
+                let rich = &shell
+                    .rrail_ui
+                    .code_rich_cache
+                    .as_ref()
+                    .expect("cache は直前に設定済み")
+                    .1;
+                let entity = shell.rrail_ui.text_cache.get_or_sync_rich(
                     &key,
-                    text,
+                    rich,
                     tokens::TYPOGRAPHY_SIZE_XS,
                     true,
+                    false,
+                    gpui::TextAlign::Left,
+                    None,
                     None,
                     cx,
                 );
