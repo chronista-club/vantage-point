@@ -158,13 +158,9 @@ HTTP 401 / 403 の場合はモデルページ URL と `HF_TOKEN`（または `HU
   - 手動・Chain 実行: `vp lane rename --auto [--lane <lane>] [--session <key>] [--force] [--dry-run]` および標準 Chain `session:title`（`.vp.kdl` / `scripts/chains/session-title.luau`、`1. Collect Context` → `2. Local SLM (JA)` → `3. Apply Title`）。`TitleOrigin::Manual` は既定で保護され、`--force` 指定時のみ更新する。
 - **航跡の統一可視化**: 自動命名推論・手動 `--auto` ともに `vp_chains::driver`（`chain_id = "session:title"`, `slot = "session:title"`）で `ChainStore` に 3 Phase の外部 Run を記録し、R-Peek `Chains` と Bottom Edge で進行と結果を観測できる。
 
-## World Peek（`crates/vp-app/src/ui/world_panel.rs`）の 3 セクション構成
+## World Peek での歩荷くん（`crates/vp-app/src/ui/world_panel.rs` / `bokka_bot.rs`）
 
-L-Peek `World`（`⇧⌘W`）は以下の 3 段見出しに統一する：
-
-1. **`World Agent`**: `PresenceDot` + 18px Phosphor `Robot` `CreoIcon` + `agent@world` を左に、World root session の設定モデル（例: `agy gemini-4-carbon`）を同一行の右端に併記する。
-2. **`Bokka Base`**: 生モデル名ではなく役割（`セッションの命名`・`話題の変化を検知`）の `CreoSwitch` トグルを主表示とし、その下に折りたたみでモデル一覧（`Active` / `Synced` / `Not Installed` / `Unmanaged` ピル、容量、`ChainStore` 連動の `Sync` トリガー）を配置する。
-3. **`Hub`**: 見出し右に `接続数/総数` を出し、開閉可能な `@組織 → #場所 → 接続ノード` の地トーン階層ツリーを表示する（`HubNode` の認可済み `org` / `place` のみを使い、ホスト名等から所属を推測しない。未提供ノードは `@未設定` / `#未設定` に束ねる）。
+L-Peek `World`（`⇧⌘W`）は「World ツリー（Lead `World Agent` → 子 `Bokka`・World の sub-lane）+ `Hub`」の 2 区画。歩荷くんは World Agent の最初の子ノード `Bokka` として住み、既定はコンパクトな Bot プレゼンス行（アバター・常駐の状態・ひとこと）。開くと役割（`セッションの命名`・`話題の変化を検知`）の `CreoSwitch` トグルを主表示に、その下に折りたたみのモデル一覧（`Active` / `Synced` / `Not Installed` / `Unmanaged` ピル、容量、`ChainStore` 連動の `Sync` トリガー）とエラーを出す。気分・モーション・ひとことの規則は [design 95 §7](95-vp-app-gpui.md#7-world-peek--world-ツリーと歩荷くんbokka) が正本。
 
 ## やってはいけないこと / Non-goals
 

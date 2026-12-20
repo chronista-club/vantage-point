@@ -25,7 +25,7 @@ async-channel = "2"
 vp-paths = { path = "../vp-paths" }
 # R-Peek の Chains タブ / Bottom Edge の地ステータス（`vp chain` と同じ実装、design 98）
 vp-chains = { path = "../vp-chains" }
-# L-Peek World の Bokka Base（ローカル SLM 役割 ON/OFF・常駐状態・山小屋モデル一覧、design 99）
+# L-Peek World の `Bokka` ノード（ローカル SLM 役割 ON/OFF・常駐状態・山小屋モデル一覧、design 99）
 vp-bokka = { path = "../vp-bokka" }
 
 # Native GPU GUI (公式 gpui 0.3.0 Apache-2.0 + creo-ui-gpui)
