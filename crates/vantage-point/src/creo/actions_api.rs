@@ -28,24 +28,7 @@ pub(super) fn account_scope(base: &str, token: &str) -> Result<String> {
 }
 
 pub(super) fn canonical_atlas_id(id: &str) -> String {
-    let raw = id
-        .strip_prefix("atlas:")
-        .unwrap_or(id)
-        .trim_matches(['`', '⟨', '⟩']);
-    if let Ok(uuid) = uuid::Uuid::parse_str(raw) {
-        return uuid.to_string();
-    }
-    if let Some(short) = raw.strip_prefix("atl_") {
-        let alphabet = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-        let decoded = short.bytes().try_fold(0u128, |n, c| {
-            let digit = alphabet.iter().position(|b| *b == c)? as u128;
-            n.checked_mul(58)?.checked_add(digit)
-        });
-        if let Some(value) = decoded.filter(|_| !short.is_empty()) {
-            return uuid::Uuid::from_u128(value).to_string();
-        }
-    }
-    raw.to_string()
+    vp_paths::canonical_creo_atlas_id(id)
 }
 
 pub(super) struct Api {

@@ -421,7 +421,11 @@ pub(crate) fn resolve_atlas_by_spec<'a>(
     if q.is_empty() {
         return None;
     }
-    if let Some(by_id) = atlases.iter().find(|a| a.id == q) {
+    // 生 UUID と `atl_<base58>`（EntId）の表記ゆれも同じ Atlas として解決する。
+    if let Some(by_id) = atlases
+        .iter()
+        .find(|a| vp_paths::creo_atlas_id_matches(&a.id, q))
+    {
         return Some(by_id);
     }
     if let Some(by_name) = atlases
@@ -1633,6 +1637,35 @@ mod tests {
             "Creo Memories と連携する"
         );
         assert_eq!(creo_auth_cta_label(None, ""), "Creo Memories と連携する");
+    }
+
+    #[test]
+    fn resolve_atlas_by_spec_matches_entid_against_uuid_in_both_directions() {
+        let uuid = "01a26cfe-2493-7394-93e7-a2c6b976a7d8";
+        let ent = "atl_1ChxrBym7q9VjxrjgEgibR";
+        let named = |id: &str| {
+            vec![ActionAtlas {
+                id: id.into(),
+                name: "Field Club".into(),
+                path: "/field-club".into(),
+                writable: true,
+                ..Default::default()
+            }]
+        };
+        // a.id が UUID、`.vp.kdl` が atl_...
+        let by_uuid = named(uuid);
+        assert_eq!(
+            resolve_atlas_by_spec(&by_uuid, ent).map(|a| a.name.as_str()),
+            Some("Field Club")
+        );
+        // a.id が atl_...、設定が UUID
+        let by_ent = named(ent);
+        assert_eq!(
+            resolve_atlas_by_spec(&by_ent, uuid).map(|a| a.id.as_str()),
+            Some(ent)
+        );
+        // 別 Atlas の EntId はヒットしない
+        assert!(resolve_atlas_by_spec(&by_uuid, "atl_1CXK2Q8WPAUUueD7jdRJCt").is_none());
     }
 
     // mem_1Ci6gTED4r5JnMDivWCFAA: Repo ヘッダー `Actions` 自動スコープ（ID / 名前大小文字非依存解決）& `取り込む` 整形
