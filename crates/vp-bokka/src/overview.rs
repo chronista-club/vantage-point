@@ -1,4 +1,4 @@
-//! 歩荷くんの一覧（`vp bokka status` と World Peek の Bokka Base が同じものを見る）。
+//! 歩荷くんの一覧（`vp bokka status` と World Peek の `Bokka` ノードが同じものを見る）。
 //!
 //! - 役割（主表示）: [`crate::roles`]
 //! - 常駐の状態: [`crate::resident::ResidentStatus`]

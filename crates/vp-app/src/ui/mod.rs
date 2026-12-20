@@ -5,6 +5,7 @@ mod activity;
 pub mod agent_skills;
 pub mod ambient_path;
 pub mod board_pane;
+pub mod bokka_bot;
 pub mod buffer;
 pub mod code_highlight;
 pub mod devices_panel;
