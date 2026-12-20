@@ -1945,6 +1945,14 @@ fn render_code_tab(
                     .child(SharedString::from(rel_path.clone())),
             );
 
+        // 未知拡張子のテキストは `unknown (.ext)` を控えめなバッジで残す（本文はプレーン表示）。
+        if copy_text.is_some()
+            && let Some(label) = payload.get("label").and_then(Value::as_str)
+        {
+            viewer_header = viewer_header
+                .child(CreoPill::new(SharedString::from(label.to_string())).size(CreoPillSize::S));
+        }
+
         // `.drawio` 系は図版への導線（Board に貼る / 外部の draw.io で開く）を Copy の隣に出す。
         if copy_text.is_some()
             && crate::drawio::is_drawio_path(&rel_path)
