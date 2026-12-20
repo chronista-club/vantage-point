@@ -28,7 +28,7 @@ pub struct ShowParams {
 
     /// Content type (markdown, html, log, url, drawio, image)
     #[schemars(
-        description = "Content type: 'markdown' (default), 'html', 'log', 'url' (display a web page in an iframe), 'drawio' (a draw.io <mxfile> XML diagram; the board shows its pages as SVG and can open the source file in the draw.io app), or 'image' (a local image rendered natively in GPUI; pass a downscaled data:image/*;base64,... thumbnail up to 1 MiB in content and an optional absolute image file path in source_path). For 'html', write PLAIN SEMANTIC HTML — no <!DOCTYPE>, no <html>/<head>/<body>, and NO <style>. Vantage Point injects the board's stylesheet, so bare <h1>/<h2>/<p>/<ul>/<table>/<code>/<pre>/<blockquote>/<a>/<hr> already match the app's look. Use semantic elements (<article>, <section>, <table>) rather than <div class=...>: it keeps the saved content small and searchable. Only hand-write <style> when you genuinely need a layout the defaults cannot express (it overrides the base)."
+        description = "Content type: 'markdown' (default), 'html', 'log', 'url' (display a web page in an iframe), 'drawio' (a draw.io <mxfile> XML diagram; the board shows its pages as SVG and can open the source file in the draw.io app), or 'image' (a local image rendered natively in GPUI; pass a downscaled data:image/*;base64,... thumbnail up to 1 MiB in content and an optional absolute image file path in source_path). Use 'markdown' for reports, tables and documents (rendered natively in GPUI). Use 'html' for a UI-First Blueprint / interactive visual mock: Vantage Point auto-injects the `--color-*` theme variables, so <style>, <script> and inline SVG are all allowed."
     )]
     pub content_type: Option<String>,
 
@@ -134,7 +134,7 @@ pub struct UpdateParams {
 
     /// Content type
     #[schemars(
-        description = "Content type: 'markdown', 'html', or 'log'. Omit to keep the item's current type (only pass this when you intend to change how the content is rendered). For 'html', write plain semantic HTML with no <style> — the board's stylesheet is injected for you."
+        description = "Content type: 'markdown', 'html', or 'log'. Omit to keep the item's current type (only pass this when you intend to change how the content is rendered). 'markdown' is for reports, tables and documents; 'html' is for a UI-First Blueprint / interactive visual mock (the `--color-*` theme variables are auto-injected; <style>, <script> and inline SVG are allowed)."
     )]
     pub content_type: Option<String>,
 
@@ -215,7 +215,7 @@ fn format_board_item_for_read_board(it: &serde_json::Value, cursor: Option<&str>
 impl VantageMcp {
     /// Show content in the browser viewer
     #[tool(
-        description = "Pin content to the current lane's board. Prefer 'markdown' for prose and 'html' when you need tables, layout, or richer structure — for html write PLAIN SEMANTIC HTML with no <style> block (Vantage Point supplies the styling). Use content_type='url' to embed a web page in an iframe, and content_type='drawio' (with source_path when it comes from a file) for draw.io diagrams."
+        description = "Pin content to the current lane's board. Use 'markdown' for reports, tables and documents (pure GPUI rendering) and 'html' for a UI-First Blueprint / interactive visual mock (Vantage Point auto-injects the `--color-*` theme variables; <style>, <script> and inline SVG are allowed). Use content_type='url' to embed a web page in an iframe, and content_type='drawio' (with source_path when it comes from a file) for draw.io diagrams."
     )]
     async fn show(
         &self,
