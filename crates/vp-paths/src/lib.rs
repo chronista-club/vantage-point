@@ -78,6 +78,71 @@ pub fn encode_creo_base58_u128(mut value: u128) -> String {
     String::from_utf8(out).expect("base58 output is ASCII")
 }
 
+/// Creo Atlas の EntId 接頭辞。
+const ATLAS_ID_PREFIX: &str = "atl_";
+
+/// UUID 文字列（ハイフンなし 32 hex、または 8-4-4-4-12。大小文字無視）を `u128` に読む。
+fn parse_uuid_u128(s: &str) -> Option<u128> {
+    let hex: String = if s.len() == 36 {
+        let bytes = s.as_bytes();
+        if [8, 13, 18, 23].iter().any(|&i| bytes[i] != b'-') {
+            return None;
+        }
+        s.chars().filter(|c| *c != '-').collect()
+    } else {
+        s.to_string()
+    };
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u128::from_str_radix(&hex, 16).ok()
+}
+
+/// `u128` を小文字ハイフン区切り（8-4-4-4-12）の UUID 文字列にする。
+fn format_uuid_u128(value: u128) -> String {
+    let h = format!("{value:032x}");
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
+/// Creo Atlas ID の標準形（小文字ハイフン区切りの UUID）に正規化する。
+/// `atlas:` 接頭辞・`` ` ``・`⟨⟩` を外し、`atl_<Creo Base58>` は復号して UUID にする。
+/// どれにも当たらない文字列（名前・slug など）はそのまま返す。
+#[must_use]
+pub fn canonical_creo_atlas_id(id: &str) -> String {
+    let raw = id
+        .trim()
+        .strip_prefix("atlas:")
+        .unwrap_or(id.trim())
+        .trim_matches(['`', '⟨', '⟩']);
+    if let Some(value) = parse_uuid_u128(raw) {
+        return format_uuid_u128(value);
+    }
+    if let Some(short) = raw.strip_prefix(ATLAS_ID_PREFIX).filter(|s| !s.is_empty()) {
+        let decoded = short.bytes().try_fold(0u128, |n, c| {
+            let digit = CREO_BASE58_ALPHABET.iter().position(|b| *b == c)? as u128;
+            n.checked_mul(58)?.checked_add(digit)
+        });
+        if let Some(value) = decoded {
+            return format_uuid_u128(value);
+        }
+    }
+    raw.to_string()
+}
+
+/// 2 つの Atlas ID が同じ Atlas を指すか判定する（表記ゆれは [`canonical_creo_atlas_id`] で吸収）。
+#[must_use]
+pub fn creo_atlas_id_matches(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    !a.is_empty() && !b.is_empty() && canonical_creo_atlas_id(a) == canonical_creo_atlas_id(b)
+}
+
 /// `ses_<21..=22文字のCreo Base58>` 形式として有効か検証する。
 #[must_use]
 pub fn is_valid_session_entid(s: &str) -> bool {
@@ -689,6 +754,34 @@ mod tests {
             "world"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn atlas_ent_id_matches_uuid_in_both_directions() {
+        // Field Club: atl_1ChxrBym7q9VjxrjgEgibR ⇔ 01a26cfe-2493-7394-93e7-a2c6b976a7d8
+        let ent = "atl_1ChxrBym7q9VjxrjgEgibR";
+        let uuid = "01a26cfe-2493-7394-93e7-a2c6b976a7d8";
+        assert_eq!(canonical_creo_atlas_id(ent), uuid);
+        assert_eq!(
+            canonical_creo_atlas_id("01A26CFE2493739493E7A2C6B976A7D8"),
+            uuid
+        );
+        assert_eq!(canonical_creo_atlas_id(&format!("atlas:⟨{uuid}⟩")), uuid);
+        // EntId を encode し直すと元の EntId に戻る（既存エンコーダとの整合）
+        let value = u128::from_str_radix(&uuid.replace('-', ""), 16).unwrap();
+        assert_eq!(format!("atl_{}", encode_creo_base58_u128(value)), ent);
+        assert!(creo_atlas_id_matches(uuid, ent));
+        assert!(creo_atlas_id_matches(ent, uuid));
+        assert!(creo_atlas_id_matches(ent, ent));
+        // 別 Atlas / 空 / UUID でない文字列は不一致
+        assert!(!creo_atlas_id_matches(
+            "019cf83d-0302-7c32-8308-dfefa7394341",
+            ent
+        ));
+        assert!(!creo_atlas_id_matches("", ""));
+        assert!(!creo_atlas_id_matches("Field Club", ent));
+        assert_eq!(canonical_creo_atlas_id("not-a-uuid"), "not-a-uuid");
+        assert_eq!(canonical_creo_atlas_id("atl_0OIl"), "atl_0OIl");
     }
 
     #[test]
