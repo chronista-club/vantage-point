@@ -399,6 +399,22 @@ async fn authenticated_api() -> Result<Option<api::Api>> {
     }))
 }
 
+/// Creo REST を叩く認証済みの接続（Board の Creorize 用。ACTIONS の journal / label には関わらない）。
+pub(crate) struct CreoSession {
+    pub base: String,
+    pub token: String,
+    pub client: reqwest::Client,
+}
+
+/// 未ログイン・巻き直し不能な失効は `Ok(None)`。refresh の一時失敗は Err（ACTIONS と同じ判定）。
+pub(crate) async fn authenticated_session() -> Result<Option<CreoSession>> {
+    Ok(authenticated_api().await?.map(|api| CreoSession {
+        base: api.base,
+        token: api.token,
+        client: api.client,
+    }))
+}
+
 // 未到着の push で一覧が部分的な場合があるため、不在を削除の意図とみなさない。
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ActionsWrite {

@@ -922,15 +922,41 @@ impl VpShell {
                 AppEvent::MidiUseResult { payload } => {
                     self.devices_panel.on_midi_use_result(payload);
                 }
-                AppEvent::CanvasMessage { message, .. } => {
+                AppEvent::CanvasMessage { repo_path, message } => {
+                    // 本文・並び・cursor が変わらない更新（Creo の参照・同期状態だけ）では、選択も
+                    // 通知も残す（同期の失敗通知が、その失敗を記録した broadcast で消えないように）。
+                    // dispatch は後なので、ここで見える snapshot は前回のもの。
                     if message.get("type").and_then(|v| v.as_str()) == Some("board_updated") {
-                        self.board_ui.selected_item_by_lane.clear();
-                        self.board_ui.notice = None;
+                        let prev = board_pane::board_snapshot_for_message(
+                            &self.ui.board_snapshots,
+                            repo_path,
+                            message,
+                        );
+                        if board_pane::board_update_changes_view(prev, message) {
+                            self.board_ui.selected_item_by_lane.clear();
+                            self.board_ui.notice = None;
+                        }
                     }
                 }
-                AppEvent::BoardMutateFailed { method, error } => {
-                    self.board_ui.notice =
-                        Some(format!("Board 操作（{method}）に失敗しました: {error}"));
+                AppEvent::BoardMutateFailed {
+                    method,
+                    item_id,
+                    error,
+                } => {
+                    if let Some(id) = item_id {
+                        board_pane::settle_creo_pending(
+                            &mut self.board_ui.creo_pending,
+                            method,
+                            id,
+                        );
+                    }
+                    self.board_ui.notice = Some(board_pane::board_failure_notice(method, error));
+                }
+                AppEvent::BoardMutateDone {
+                    method,
+                    item_id: Some(id),
+                } => {
+                    board_pane::settle_creo_pending(&mut self.board_ui.creo_pending, method, id);
                 }
                 AppEvent::BoardReadResult { .. } => {
                     self.board_ui.selected_item_by_lane.clear();

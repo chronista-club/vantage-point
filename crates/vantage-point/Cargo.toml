@@ -98,6 +98,8 @@ regex = "1"
 rusqlite = "0.41"
 rand = "0.10"
 url = "2"
+# `.drawio.svg` から埋め込みの `<mxfile>` を取り出す（Creorize。vp-app の drawio.rs と同じ版）
+roxmltree = "0.21"
 webbrowser = "1"
 
 # Configuration

@@ -527,7 +527,10 @@ pub(crate) fn dispatch_window_event(
         AppEvent::BoardMutate { method, body } => {
             on_board::board_mutate(ui, boot, &async_action_proxy, method, body)
         }
-        AppEvent::BoardMutateFailed { .. } => {}
+        AppEvent::BoardMutateFailed { .. } | AppEvent::BoardMutateDone { .. } => {}
+        AppEvent::BoardCreoOpen { memory_id } => {
+            on_board::board_creo_open(ui, boot, &async_action_proxy, memory_id)
+        }
         AppEvent::BoardRead { repo_path, lane } => {
             on_board::board_read(boot, &async_action_proxy, repo_path, lane)
         }

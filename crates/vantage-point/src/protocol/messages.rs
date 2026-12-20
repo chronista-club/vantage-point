@@ -42,6 +42,12 @@ pub struct BoardItem {
     /// 元ファイルの絶対 path（drawio / image item が持つ）。無い item は wire から省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_path: Option<String>,
+    /// Creorize 済みの item が参照する Creo memory の EntId（`mem_…`）。未保存・旧 item は None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_id: Option<String>,
+    /// Board → Creo の最後の同期が失敗した理由（「未同期」表示と再同期の手がかり）。同期済みなら None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_sync_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
