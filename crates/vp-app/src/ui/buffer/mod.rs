@@ -26,6 +26,7 @@ pub use markdown::{
 pub use rich_text::{
     InlineStyle, LinkSpan, RICH_TEXT_KEY_CONTEXT, RichSelectableText, RichSpan, RichText,
     RichTextBuilder, SelectableTextCache, bind_rich_text_keys, compose_text_runs,
+    rich_text_from_highlights,
 };
 
 /// コードブロック等のコピー完了を親ビューへ伝えるハンドラ。

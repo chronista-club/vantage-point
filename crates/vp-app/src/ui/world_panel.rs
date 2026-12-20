@@ -1,10 +1,13 @@
-//! World sidebar panel (`NavSection::World` / `⇧⌘W`) — 3-section ground layout:
-//! 1. **`World Agent`**: `PresenceDot` + 18px Phosphor `Robot` `CreoIcon` + `agent@world`,
-//!    with the World root session's configured model badge on the right, and 1-click focus/start.
-//! 2. **`Bokka Base`**: Role-first toggles (`セッションの命名` / `話題の変化を検知`) over `bokka.kdl`,
-//!    resident runtime health, and a collapsible model drawer (`Active` / `Synced` /
-//!    `Not Installed` / `Unmanaged` pills, byte capacity, and `Sync` trigger wired to `ChainStore`).
-//! 3. **`Hub`**: Header right `接続数/総数` counter and a collapsible `@組織 → #場所 → 接続ノード`
+//! World sidebar panel (`NavSection::World` / `⇧⌘W`) — Lanes と同じ「Lead → 子供」のツリー + Hub:
+//! 1. **`World` ツリー**: Lead = **`World Agent`**（`PresenceDot` + 18px Phosphor `Robot` + configured
+//!    model badge、1 クリックでフォーカス / 起動）。その下に Lanes の sub-lane と同じガイド線
+//!    （`lanes_tree::TreeGuide`）で子供がぶら下がる:
+//!    - **`Bokka`**（歩荷くん / Bokka Base）: 常駐の最初の子。既定はコンパクトな Bot プレゼンス行
+//!      （[`super::bokka_bot`] のアバター + 状態 / レイテンシ + ひとこと吹き出し + 展開シェブロン）。
+//!      アバターをつつくと反応し、行をクリックすると役割トグル（`セッションの命名` / `話題の変化を検知`）・
+//!      モデル棚・`Sync`・エラー表示をインラインで開く
+//!    - **World の sub-lane**（あれば）: 将来の World 配下エージェントの席
+//! 2. **`Hub`**: Header right `接続数/総数` counter and a collapsible `@組織 → #場所 → 接続ノード`
 //!    ground-tone hierarchy tree (never guessing unauthorized org/place metadata).
 
 use std::cell::RefCell;
@@ -29,21 +32,48 @@ use vp_bokka::resident::{ResidentState, ResidentStatus};
 use vp_bokka::{BokkaRole, RoleStates, format_bytes};
 
 use super::VpShell;
+use super::ambient_path::AmbientTuning;
+use super::bokka_bot::{
+    self, BokkaMood, BokkaSignals, TitleActivity, TitleOutcome, bokka_mood, bokka_pose,
+    bokka_speech, next_beat_delay, parse_title_outcome, title_activity, title_runs_needing_outcome,
+};
 use super::lanes_panel::{
     is_sub_lane, lane_now_text, lane_presence, resolve_lane_model_label,
     resolve_lane_representative_session,
+};
+use super::lanes_tree::{
+    BranchFlags, SizedTreeGuide, TREE_L2_TRUNK_X, TREE_LEVEL_GUTTER_PX, TreeGuide, TreeGuideStyle,
+    TreeGuideStyles, render_sized_tree_gutter,
 };
 use crate::chat::model::ChatState;
 use crate::daemon_wire::LaneInfo;
 use crate::pane::{ActivitySnapshot, HubNode, SidebarState};
 
-/// Canonical 3-section headings in World Peek (Memory: `mem_1Ci2rYxzLAiSW61o1UQz6p`).
-pub(crate) const SECTION_WORLD_AGENT: &str = "World Agent";
-pub(crate) const SECTION_BOKKA_BASE: &str = "Bokka Base";
+/// World Peek の 2 区画（上 = World ツリー、下 = Hub。Memory: `mem_1CiCYpYw8KL1KXfWNY8Wyx`）。
+/// World ツリーの見出しはパネルの見出し（`World`）が兼ねる。
+pub(crate) const SECTION_WORLD: &str = "World";
 pub(crate) const SECTION_HUB: &str = "Hub";
 #[cfg(test)]
-pub(crate) const WORLD_PANEL_SECTIONS: [&str; 3] =
-    [SECTION_WORLD_AGENT, SECTION_BOKKA_BASE, SECTION_HUB];
+pub(crate) const WORLD_PANEL_SECTIONS: [&str; 2] = [SECTION_WORLD, SECTION_HUB];
+/// World ツリーの Lead（親）の名前。
+pub(crate) const WORLD_LEAD_LABEL: &str = "World Agent";
+/// World Agent の宛先（Lead カードの補足行）。
+const WORLD_AGENT_ADDRESS: &str = "agent@world";
+/// World ツリーの常駐の子（歩荷くん）の名前。
+pub(crate) const BOKKA_NODE_LABEL: &str = "Bokka";
+/// World ツリーの子の行の上下 padding と、行の最小の高さ（ガイド線の枝はこの行の縦中央へ折れる）。
+const WORLD_CHILD_ROW_PAD_Y_PX: f32 = 3.0;
+const WORLD_CHILD_BRANCH_Y_PX: f32 = WORLD_CHILD_ROW_PAD_Y_PX + bokka_bot::AVATAR_PX * 0.5;
+/// Lead カード（`CreoSurface` Card・`SurfacePadding::S`）の `PresenceDot` 直径。
+const WORLD_LEAD_DOT_DIAMETER_PX: f32 = 9.0;
+/// Card の枠線幅（`border_1`）。
+const WORLD_LEAD_CARD_BORDER_PX: f32 = 1.0;
+/// 子供の幹の X = Lead カードの `PresenceDot` 中心の真下（枠 1 + padding 8 + dot 9 の半分 = 13.5px）。
+pub(crate) const WORLD_TREE_TRUNK_X_PX: f32 =
+    WORLD_LEAD_CARD_BORDER_PX + SurfacePadding::S.px_value() + WORLD_LEAD_DOT_DIAMETER_PX * 0.5;
+/// 子供のガター幅。枝の長さ（幹 → 子の左端）を Lanes の sub-lane（16 − 8 = 8px）と同じにする。
+pub(crate) const WORLD_TREE_GUTTER_PX: f32 =
+    WORLD_TREE_TRUNK_X_PX + (TREE_LEVEL_GUTTER_PX - TREE_L2_TRUNK_X);
 
 const BOKKA_OVERVIEW_TTL: Duration = Duration::from_secs(4);
 const BOKKA_SYNC_CHAIN_ID: &str = "bokka:sync";
@@ -64,6 +94,20 @@ pub(crate) struct WorldPanelState {
     pub(crate) last_bokka_error: Option<String>,
     pub(crate) collapsed_orgs: HashSet<String>,
     pub(crate) collapsed_places: HashSet<(String, String)>,
+    /// `Bokka` の子ノードをインラインで開いているか（既定はコンパクトなプレゼンス行）。
+    pub(crate) bokka_expanded: bool,
+    /// つつかれて反応している期限。
+    pub(crate) bokka_poked_until: Option<Instant>,
+    /// つつかれた回数（ひとことの巡回に使う）。
+    pub(crate) bokka_poke_count: u32,
+    /// 歩荷くんの拍（表情・モーションの番号）。
+    pub(crate) bokka_beat: u32,
+    /// 拍の tick の世代（つつかれたら新しい世代で間合いを測り直し、古い tick は黙って止まる）。
+    bokka_tick_gen: u64,
+    bokka_ticking: Arc<AtomicBool>,
+    /// 命名の航跡（`session:title`）が実際にタイトルを付けたか（run id → 結果。ログ末尾を 1 回だけ読む）。
+    title_outcomes: RefCell<HashMap<String, TitleOutcome>>,
+    title_probe_in_flight: Arc<AtomicBool>,
     overview_cache: RefCell<BokkaOverviewCache>,
     refresh_in_flight: Arc<AtomicBool>,
 }
@@ -77,6 +121,14 @@ impl Default for WorldPanelState {
             last_bokka_error: None,
             collapsed_orgs: HashSet::new(),
             collapsed_places: HashSet::new(),
+            bokka_expanded: false,
+            bokka_poked_until: None,
+            bokka_poke_count: 0,
+            bokka_beat: 0,
+            bokka_tick_gen: 0,
+            bokka_ticking: Arc::new(AtomicBool::new(false)),
+            title_outcomes: RefCell::new(HashMap::new()),
+            title_probe_in_flight: Arc::new(AtomicBool::new(false)),
             overview_cache: RefCell::new(BokkaOverviewCache::default()),
             refresh_in_flight: Arc::new(AtomicBool::new(false)),
         }
@@ -111,6 +163,31 @@ impl WorldPanelState {
         !self
             .collapsed_places
             .contains(&(org_key.to_string(), place_key.to_string()))
+    }
+
+    /// `now` の時点でつつかれて反応中か。
+    #[must_use]
+    pub(crate) fn is_bokka_poked(&self, now: Instant) -> bool {
+        self.bokka_poked_until.is_some_and(|until| now < until)
+    }
+
+    /// 歩荷くんをつつく（反応を始め、ひとことを次の言い回しへ進め、拍を頭から数え直す）。
+    pub(crate) fn poke_bokka(&mut self, now: Instant) {
+        self.bokka_poked_until = Some(now + bokka_bot::REACT_DURATION);
+        self.bokka_poke_count = self.bokka_poke_count.wrapping_add(1);
+        self.bokka_beat = 0;
+        self.bokka_tick_gen = self.bokka_tick_gen.wrapping_add(1);
+        self.bokka_ticking.store(false, Ordering::Release);
+    }
+
+    /// 反応の期限が過ぎていれば待機へ戻す（戻した時 `true`）。
+    pub(crate) fn settle_bokka_poke(&mut self, now: Instant) -> bool {
+        if self.bokka_poked_until.is_some_and(|until| now >= until) {
+            self.bokka_poked_until = None;
+            self.bokka_beat = 0;
+            return true;
+        }
+        false
     }
 }
 
@@ -290,6 +367,57 @@ pub(crate) fn world_lane_count(state: &SidebarState) -> usize {
         .as_deref()
         .and_then(|p| state.lanes_by_repo.get(p))
         .map_or(0, Vec::len)
+}
+
+// ── World ツリー（Lead = `World Agent` → 子供）の投影（calculation） ──────────────────────────
+
+/// World ツリーの子の種類。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorldChildKind {
+    /// 歩荷くん（常駐の最初の子。World の lane が無くても居る）。
+    Bokka,
+    /// World repo の sub-lane（`lanes_by_repo[world_path][lane_index]`）。
+    SubLane { lane_index: usize, key: String },
+}
+
+/// World ツリーの子 1 つ（`is_last` で `├─` / `╰─` を選ぶ）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorldChildNode {
+    pub(crate) kind: WorldChildKind,
+    pub(crate) is_last: bool,
+}
+
+/// Lead（`World Agent`）の下にぶら下げる子を並べる: 先頭に `Bokka`、続いて World の sub-lane。
+#[must_use]
+pub(crate) fn project_world_children(state: &SidebarState) -> Vec<WorldChildNode> {
+    let mut kinds = vec![WorldChildKind::Bokka];
+    if let Some(lanes) = state
+        .activity
+        .world_path
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .and_then(|p| state.lanes_by_repo.get(p))
+    {
+        kinds.extend(
+            lanes
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| is_sub_lane(l))
+                .map(|(lane_index, l)| WorldChildKind::SubLane {
+                    lane_index,
+                    key: l.address.key(),
+                }),
+        );
+    }
+    let last = kinds.len().saturating_sub(1);
+    kinds
+        .into_iter()
+        .enumerate()
+        .map(|(i, kind)| WorldChildNode {
+            kind,
+            is_last: i == last,
+        })
+        .collect()
 }
 
 // ── Hub `@組織 → #場所 → 接続ノード` ground-tone tree (calculation) ──────────────────────────
@@ -690,7 +818,7 @@ fn render_section_heading(
     row.into_any_element()
 }
 
-fn render_world_agent_section(
+fn render_world_lead_card(
     shell: &VpShell,
     theme: &CreoTheme,
     cx: &mut Context<VpShell>,
@@ -753,7 +881,10 @@ fn render_world_agent_section(
                                 .items_center()
                                 .gap(logical_px(tokens::SPACING_XS))
                                 .min_w_0()
-                                .child(PresenceDot::new("world-agent-dot", dot_state).diameter(9.0))
+                                .child(
+                                    PresenceDot::new("world-agent-dot", dot_state)
+                                        .diameter(WORLD_LEAD_DOT_DIAMETER_PX),
+                                )
                                 .child(
                                     CreoIcon::new(CreoIconName::Robot)
                                         .size(CreoIconSize::Custom(logical_px(18.0)))
@@ -766,14 +897,14 @@ fn render_world_agent_section(
                                 .child(
                                     div()
                                         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .font_weight(super::SESSION_TITLE_FONT_WEIGHT)
                                         .text_color(if is_active {
                                             readable_brand_text(theme, theme.brand_primary_subtle)
                                         } else {
                                             to_rgba(theme.text_primary)
                                         })
                                         .truncate()
-                                        .child("agent@world"),
+                                        .child(WORLD_LEAD_LABEL),
                                 ),
                         )
                         .child(
@@ -791,15 +922,18 @@ fn render_world_agent_section(
                         ),
                 );
 
-            if let Some(now) = now_line {
-                card = card.child(
-                    div()
-                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                        .text_color(to_rgba(theme.text_secondary))
-                        .truncate()
-                        .child(SharedString::from(now)),
-                );
-            }
+            // `now` が無い時は宛先（`agent@world`）を添えて、Lead が誰かを示す
+            let (sub_text, sub_color) = match now_line {
+                Some(now) => (now, theme.text_secondary),
+                None => (WORLD_AGENT_ADDRESS.to_string(), theme.text_tertiary),
+            };
+            card = card.child(
+                div()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(sub_color))
+                    .truncate()
+                    .child(SharedString::from(sub_text)),
+            );
 
             let focus_path = world_path.to_string();
             let focus_addr = root_addr.clone();
@@ -873,7 +1007,7 @@ fn render_world_agent_section(
                                 .min_w_0()
                                 .child(
                                     PresenceDot::new("world-offline-dot", PresenceState::Offline)
-                                        .diameter(8.0),
+                                        .diameter(WORLD_LEAD_DOT_DIAMETER_PX),
                                 )
                                 .child(
                                     CreoIcon::new(CreoIconName::Robot)
@@ -883,9 +1017,9 @@ fn render_world_agent_section(
                                 .child(
                                     div()
                                         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .font_weight(super::SESSION_TITLE_FONT_WEIGHT)
                                         .text_color(to_rgba(theme.text_primary))
-                                        .child("agent@world"),
+                                        .child(WORLD_LEAD_LABEL),
                                 ),
                         )
                         .child(
@@ -929,69 +1063,7 @@ fn render_world_agent_section(
         }
     };
 
-    let mut section = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(logical_px(tokens::SPACING_S))
-        .child(render_section_heading(SECTION_WORLD_AGENT, None, theme))
-        .child(world_card);
-
-    if let Some(world_path) = act.world_path.as_deref()
-        && let Some(lanes) = state.lanes_by_repo.get(world_path)
-    {
-        let mut extra_world_lanes = div().flex().flex_col().gap(logical_px(tokens::SPACING_XS));
-        let mut has_sub = false;
-        let hover_bg = to_rgba(theme.surface_bg_emphasis);
-        for (lane_idx, lane) in lanes.iter().filter(|l| is_sub_lane(l)).enumerate() {
-            has_sub = true;
-            let addr = lane.address.key();
-            let is_active = active_addr == Some(addr.as_str());
-            let awaiting = state.awaiting_input.get(&addr).copied().unwrap_or(false);
-            let click_path = world_path.to_string();
-            let click_addr = addr.clone();
-            extra_world_lanes = extra_world_lanes.child(
-                div()
-                    .id(SharedString::from(format!("world-sub-{lane_idx}-{addr}")))
-                    .w_full()
-                    .px(logical_px(tokens::SPACING_S))
-                    .py(logical_px(tokens::SPACING_XS))
-                    .rounded(logical_px(tokens::RADIUS_S))
-                    .bg(if is_active {
-                        to_rgba(theme.brand_primary_subtle)
-                    } else {
-                        to_rgba(theme.surface_surface).alpha(0.0)
-                    })
-                    .cursor_pointer()
-                    .hover(move |s| if is_active { s } else { s.bg(hover_bg) })
-                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                        shell.select_lane(click_path.clone(), click_addr.clone(), cx);
-                    }))
-                    .flex()
-                    .items_center()
-                    .gap(logical_px(tokens::SPACING_XS))
-                    .child(
-                        PresenceDot::new(
-                            SharedString::from(format!("world-sub-dot-{lane_idx}-{addr}")),
-                            lane_presence(lane, awaiting),
-                        )
-                        .diameter(7.0),
-                    )
-                    .child(
-                        div()
-                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                            .text_color(to_rgba(theme.text_primary))
-                            .truncate()
-                            .child(SharedString::from(lane.address.name.clone())),
-                    ),
-            );
-        }
-        if has_sub {
-            section = section.child(extra_world_lanes);
-        }
-    }
-
-    section.into_any_element()
+    world_card
 }
 
 fn render_bokka_model_row(idx: usize, row: &ModelRow, theme: &CreoTheme) -> AnyElement {
@@ -1038,28 +1110,13 @@ fn render_bokka_model_row(idx: usize, row: &ModelRow, theme: &CreoTheme) -> AnyE
         .into_any_element()
 }
 
-fn render_bokka_base_section(
+/// `Bokka` を開いた時のインラインカード: 役割トグル・モデル棚・`Sync`・エラー表示（旧 Bokka Base 区画の中身）。
+fn render_bokka_detail_card(
     shell: &VpShell,
     overview: &BokkaOverview,
     theme: &CreoTheme,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
-    let resident_dot = bokka_resident_presence(overview.resident.as_ref());
-    let resident_summary = bokka_resident_summary(overview.resident.as_ref());
-
-    let heading_right = div()
-        .flex()
-        .items_center()
-        .gap(logical_px(tokens::SPACING_XS))
-        .child(PresenceDot::new("world-bokka-dot", resident_dot).diameter(8.0))
-        .child(
-            div()
-                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                .text_color(to_rgba(theme.text_tertiary))
-                .child(SharedString::from(resident_summary)),
-        )
-        .into_any_element();
-
     let role_states = overview.role_states();
     let naming_enabled = role_states.is_enabled(BokkaRole::SessionNaming);
 
@@ -1239,20 +1296,476 @@ fn render_bokka_base_section(
         );
     }
 
-    div()
-        .w_full()
-        .pt(logical_px(tokens::SPACING_XS))
-        .border_t_1()
-        .border_color(to_rgba(theme.surface_border_subtle))
+    card.into_any_element()
+}
+
+// ── World ツリー: 歩荷くん（Bokka）の子ノード ──────────────────────────────────────────────────
+
+/// World Peek が見えているか（拍の tick はこの間だけ回す）。
+fn world_peek_visible(shell: &VpShell) -> bool {
+    shell.sidebar_open && shell.active_section == super::NavSection::World
+}
+
+/// 直近の命名（ChainStore の `session:title`）の様子。
+fn bokka_title_activity(shell: &VpShell) -> TitleActivity {
+    title_activity(
+        &shell.rrail_ui.chains.runs,
+        vp_chains::run::now_ms(),
+        &shell.world_panel.title_outcomes.borrow(),
+    )
+}
+
+/// 窓の中で成功した命名の run のうち、結果をまだ読んでいないものの航跡ログ末尾を裏で読む（1 run 1 回）。
+fn ensure_title_outcomes(shell: &VpShell, cx: &mut Context<VpShell>) {
+    let pending: Vec<vp_chains::ChainRun> = title_runs_needing_outcome(
+        &shell.rrail_ui.chains.runs,
+        vp_chains::run::now_ms(),
+        &shell.world_panel.title_outcomes.borrow(),
+    )
+    .into_iter()
+    .cloned()
+    .collect();
+    if pending.is_empty()
+        || shell
+            .world_panel
+            .title_probe_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        return;
+    }
+    let rt = shell.runtime.rt_handle.clone();
+    let flag = Arc::clone(&shell.world_panel.title_probe_in_flight);
+    cx.spawn(async move |this, cx| {
+        let read = rt
+            .spawn_blocking(move || {
+                let store = vp_chains::ChainStore::from_env();
+                pending
+                    .into_iter()
+                    .map(|run| {
+                        let tail = store
+                            .log_path_of(&run)
+                            .ok()
+                            .and_then(|p| vp_chains::run::tail_log(&p, 4096, 16))
+                            .unwrap_or_default();
+                        (run.run_id, parse_title_outcome(&tail))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await;
+        flag.store(false, Ordering::Release);
+        let _ = this.update(cx, |shell, cx| {
+            if let Ok(found) = read {
+                let live: HashSet<&str> = shell
+                    .rrail_ui
+                    .chains
+                    .runs
+                    .iter()
+                    .map(|r| r.run_id.as_str())
+                    .collect();
+                let mut outcomes = shell.world_panel.title_outcomes.borrow_mut();
+                // 消えた run の結果は捨てる（覚えておくのは今ある run の分だけ）
+                outcomes.retain(|id, _| live.contains(id.as_str()));
+                outcomes.extend(found);
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+/// いまの shell から歩荷くんの気分を決める（tick の中で次の間合いを測るのに使う）。
+fn current_bokka_mood(shell: &VpShell, now: Instant) -> BokkaMood {
+    let title = bokka_title_activity(shell);
+    let guard = shell.world_panel.overview_cache.borrow();
+    let resident = guard.snapshot.as_ref().and_then(|o| o.resident.as_ref());
+    bokka_mood(&BokkaSignals {
+        resident,
+        sync_in_flight: shell.world_panel.sync_in_flight,
+        title: &title,
+        poked: shell.world_panel.is_bokka_poked(now),
+        has_error: false,
+    })
+}
+
+/// 歩荷くんの拍を進める tick を（要る時だけ）回す。間合いは [`next_beat_delay`] が決め、
+/// World Peek が閉じたら止まる。reduced motion の時は、つつかれた反応を待機へ戻すためだけに回す。
+fn ensure_bokka_tick(shell: &VpShell, mood: BokkaMood, cx: &mut Context<VpShell>) {
+    if cx.creo_reduced_motion() && mood != BokkaMood::Reacting {
+        return;
+    }
+    let wp = &shell.world_panel;
+    if wp
+        .bokka_ticking
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let generation = wp.bokka_tick_gen;
+    let first = next_beat_delay(mood, wp.bokka_beat);
+    cx.spawn(async move |this, cx| {
+        let mut delay = first;
+        loop {
+            cx.background_executor().timer(delay).await;
+            let next = this
+                .update(cx, |shell, cx| -> Option<Duration> {
+                    // つつかれて新しい世代が始まっていれば、こちらは黙って降りる（flag は新しい世代のもの）
+                    if shell.world_panel.bokka_tick_gen != generation {
+                        return None;
+                    }
+                    let stop = |shell: &mut VpShell| {
+                        shell
+                            .world_panel
+                            .bokka_ticking
+                            .store(false, Ordering::Release);
+                        None
+                    };
+                    if !world_peek_visible(shell) {
+                        return stop(shell);
+                    }
+                    let now = Instant::now();
+                    if !shell.world_panel.settle_bokka_poke(now) {
+                        shell.world_panel.bokka_beat = shell.world_panel.bokka_beat.wrapping_add(1);
+                    }
+                    let mood = current_bokka_mood(shell, now);
+                    cx.notify();
+                    if cx.creo_reduced_motion() && mood != BokkaMood::Reacting {
+                        return stop(shell);
+                    }
+                    Some(next_beat_delay(mood, shell.world_panel.bokka_beat))
+                })
+                .ok()
+                .flatten();
+            match next {
+                Some(d) => delay = d,
+                None => break,
+            }
+        }
+    })
+    .detach();
+}
+
+/// 子ノードの左に置く 1 段ぶんのガター（Lanes の sub-lane 枝と同じ幅・太さ・地トーン）。
+fn world_child_gutter(guide: TreeGuide, style: TreeGuideStyle) -> AnyElement {
+    render_sized_tree_gutter(
+        SizedTreeGuide {
+            width_px: WORLD_TREE_GUTTER_PX,
+            guide,
+        },
+        TreeGuideStyles::uniform(style),
+    )
+}
+
+/// 枝の描き方（選択中だけ brand 色。稼働中のスイープは 60fps で描き続けるので World ツリーでは使わない）。
+fn world_branch_style(theme: &CreoTheme, tuning: AmbientTuning, is_active: bool) -> TreeGuideStyle {
+    TreeGuideStyle::for_branch(
+        theme,
+        tuning,
+        BranchFlags {
+            is_active,
+            ..BranchFlags::default()
+        },
+        0.0,
+    )
+}
+
+/// `Bokka` の子ノード: コンパクトな Bot プレゼンス行（+ 開いていればインラインカード）。
+fn render_bokka_child(
+    shell: &VpShell,
+    overview: &BokkaOverview,
+    is_last: bool,
+    theme: &CreoTheme,
+    tuning: AmbientTuning,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    ensure_title_outcomes(shell, cx);
+    let wp = &shell.world_panel;
+    let now = Instant::now();
+    let title = bokka_title_activity(shell);
+    let has_error = wp.last_bokka_error.is_some() || overview.config_error.is_some();
+    let signals = BokkaSignals {
+        resident: overview.resident.as_ref(),
+        sync_in_flight: wp.sync_in_flight,
+        title: &title,
+        poked: wp.is_bokka_poked(now),
+        has_error,
+    };
+    let mood = bokka_mood(&signals);
+    let reduced_motion = cx.creo_reduced_motion();
+    // reduced motion では拍を進めず、拍 1 の姿勢で止めて描く（Reacting の跳ね = 拍 0 を避ける）
+    let pose_beat = if reduced_motion { 1 } else { wp.bokka_beat };
+    let pose = bokka_pose(mood, pose_beat);
+    let speech = bokka_speech(&signals, wp.bokka_poke_count.saturating_sub(1));
+    ensure_bokka_tick(shell, mood, cx);
+
+    let expanded = wp.bokka_expanded;
+    let resident_dot = bokka_resident_presence(overview.resident.as_ref());
+    let resident_summary = bokka_resident_summary(overview.resident.as_ref());
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+
+    let avatar = div()
+        .id("bokka-avatar")
+        .flex_shrink_0()
+        .cursor_pointer()
+        .on_click(cx.listener(|shell, _ev, _win, cx| {
+            shell.world_panel.poke_bokka(Instant::now());
+            cx.notify();
+        }))
+        .child(bokka_bot::render_bokka_avatar(mood, pose, theme));
+
+    let bubble = div()
+        .max_w_full()
+        .px(logical_px(6.0))
+        .py(logical_px(1.5))
+        .rounded(logical_px(tokens::RADIUS_S))
+        .bg(to_rgba(theme.surface_bg_subtle))
+        .border_1()
+        .border_color(to_rgba(if speech.event_linked {
+            theme.brand_primary
+        } else {
+            theme.surface_border_subtle
+        }))
+        .text_size(logical_px(10.0))
+        .text_color(to_rgba(if speech.event_linked {
+            theme.text_primary
+        } else {
+            theme.text_secondary
+        }))
+        .whitespace_nowrap()
+        .truncate()
+        .child(SharedString::from(speech.text));
+
+    let info = div()
+        .id("bokka-node-toggle")
+        .flex_1()
+        .min_w_0()
+        .cursor_pointer()
+        .on_click(cx.listener(|shell, _ev, _win, cx| {
+            shell.world_panel.bokka_expanded = !shell.world_panel.bokka_expanded;
+            cx.notify();
+        }))
         .flex()
         .flex_col()
-        .gap(logical_px(tokens::SPACING_S))
-        .child(render_section_heading(
-            SECTION_BOKKA_BASE,
-            Some(heading_right),
-            theme,
+        .gap(logical_px(2.0))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(logical_px(tokens::SPACING_XS))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                                .font_weight(super::SESSION_TITLE_FONT_WEIGHT)
+                                .text_color(to_rgba(theme.text_primary))
+                                .truncate()
+                                .child(BOKKA_NODE_LABEL),
+                        )
+                        .child(PresenceDot::new("world-bokka-dot", resident_dot).diameter(7.0)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(logical_px(4.0))
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                                .text_color(to_rgba(theme.text_tertiary))
+                                .child(SharedString::from(resident_summary)),
+                        )
+                        .child(
+                            CreoIcon::new(if expanded {
+                                CreoIconName::ChevronDown
+                            } else {
+                                CreoIconName::ChevronRight
+                            })
+                            .size(CreoIconSize::Xs)
+                            .color(to_hsla(theme.text_tertiary)),
+                        ),
+                ),
+        )
+        .child(div().flex().min_w_0().child(bubble));
+
+    // ガターは行に引き伸ばされて高さを得るので、行は stretch（中身の揃えは内側の div で決める）
+    let row = div()
+        .w_full()
+        .flex()
+        .items_stretch()
+        .child(world_child_gutter(
+            TreeGuide::connector_to(
+                is_last,
+                WORLD_TREE_TRUNK_X_PX,
+                WORLD_CHILD_BRANCH_Y_PX,
+                WORLD_TREE_GUTTER_PX,
+            ),
+            world_branch_style(theme, tuning, false),
         ))
-        .child(card)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .px(logical_px(tokens::SPACING_XS))
+                .py(logical_px(WORLD_CHILD_ROW_PAD_Y_PX))
+                .rounded(logical_px(tokens::RADIUS_S))
+                .hover(move |s| s.bg(hover_bg))
+                .flex()
+                .items_start()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(avatar)
+                .child(info),
+        );
+
+    let mut node = div().w_full().flex().flex_col().child(row);
+    if expanded {
+        node = node.child(
+            div()
+                .w_full()
+                .flex()
+                .child(world_child_gutter(
+                    TreeGuide::continuation(!is_last, WORLD_TREE_TRUNK_X_PX),
+                    world_branch_style(theme, tuning, false),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .pb(logical_px(tokens::SPACING_XS))
+                        .child(render_bokka_detail_card(shell, overview, theme, cx)),
+                ),
+        );
+    }
+    node.into_any_element()
+}
+
+/// World の sub-lane の子ノード（将来の World 配下エージェントの席）。
+fn render_world_sub_lane_child(
+    shell: &VpShell,
+    world_path: &str,
+    lane_index: usize,
+    is_last: bool,
+    theme: &CreoTheme,
+    tuning: AmbientTuning,
+    cx: &mut Context<VpShell>,
+) -> Option<AnyElement> {
+    let state = &shell.ui.sidebar_state;
+    let lane = state.lanes_by_repo.get(world_path)?.get(lane_index)?;
+    let addr = lane.address.key();
+    let is_active = state.active_lane_address.as_deref() == Some(addr.as_str());
+    let awaiting = state.awaiting_input.get(&addr).copied().unwrap_or(false);
+    let click_path = world_path.to_string();
+    let click_addr = addr.clone();
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let row = div()
+        .w_full()
+        .flex()
+        .child(world_child_gutter(
+            TreeGuide::connector_to(
+                is_last,
+                WORLD_TREE_TRUNK_X_PX,
+                WORLD_CHILD_BRANCH_Y_PX,
+                WORLD_TREE_GUTTER_PX,
+            ),
+            world_branch_style(theme, tuning, is_active),
+        ))
+        .child(
+            div()
+                .id(SharedString::from(format!("world-sub-{lane_index}-{addr}")))
+                .flex_1()
+                .min_w_0()
+                .min_h(logical_px(
+                    bokka_bot::AVATAR_PX + WORLD_CHILD_ROW_PAD_Y_PX * 2.0,
+                ))
+                .px(logical_px(tokens::SPACING_XS))
+                .py(logical_px(WORLD_CHILD_ROW_PAD_Y_PX))
+                .rounded(logical_px(tokens::RADIUS_S))
+                .bg(if is_active {
+                    to_rgba(theme.brand_primary_subtle)
+                } else {
+                    to_rgba(theme.surface_surface).alpha(0.0)
+                })
+                .cursor_pointer()
+                .hover(move |s| if is_active { s } else { s.bg(hover_bg) })
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    shell.select_lane(click_path.clone(), click_addr.clone(), cx);
+                }))
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    PresenceDot::new(
+                        SharedString::from(format!("world-sub-dot-{lane_index}-{addr}")),
+                        lane_presence(lane, awaiting),
+                    )
+                    .diameter(7.0),
+                )
+                .child(
+                    div()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .font_weight(super::SESSION_TITLE_FONT_WEIGHT)
+                        .text_color(to_rgba(theme.text_primary))
+                        .truncate()
+                        .child(SharedString::from(lane.address.name.clone())),
+                ),
+        )
+        .into_any_element();
+    Some(row)
+}
+
+/// 上部の World ツリー: Lead（`World Agent`）のカードと、その下に枝でぶら下がる子供。
+fn render_world_tree_section(
+    shell: &VpShell,
+    overview: &BokkaOverview,
+    theme: &CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let metrics = super::editor_host::read_editor_metrics(&shell.editor_host, cx);
+    let tuning = AmbientTuning::from_metrics(&metrics, cx.creo_reduced_motion());
+    let lead = render_world_lead_card(shell, theme, cx);
+    let state = &shell.ui.sidebar_state;
+    let world_path = state.activity.world_path.clone().unwrap_or_default();
+
+    // 子供の行の間は詰めて並べる（隙間があると幹が途切れる）
+    let mut children = div().w_full().flex().flex_col();
+    for child in project_world_children(state) {
+        let el = match child.kind {
+            WorldChildKind::Bokka => {
+                render_bokka_child(shell, overview, child.is_last, theme, tuning, cx)
+            }
+            WorldChildKind::SubLane { lane_index, .. } => {
+                let Some(el) = render_world_sub_lane_child(
+                    shell,
+                    &world_path,
+                    lane_index,
+                    child.is_last,
+                    theme,
+                    tuning,
+                    cx,
+                ) else {
+                    continue;
+                };
+                el
+            }
+        };
+        children = children.child(el);
+    }
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(lead)
+        .child(children)
         .into_any_element()
 }
 
@@ -1602,7 +2115,7 @@ pub(crate) fn render_world_panel(shell: &VpShell, cx: &mut Context<VpShell>) -> 
                         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(to_rgba(theme.text_primary))
-                        .child("World"),
+                        .child(SECTION_WORLD),
                 ),
         )
         .child(
@@ -1612,8 +2125,7 @@ pub(crate) fn render_world_panel(shell: &VpShell, cx: &mut Context<VpShell>) -> 
         );
 
     let sections = vec![
-        render_world_agent_section(shell, &theme, cx),
-        render_bokka_base_section(shell, &bokka_overview, &theme, cx),
+        render_world_tree_section(shell, &bokka_overview, &theme, cx),
         render_hub_section(shell, &theme, cx),
     ];
 
@@ -1636,9 +2148,113 @@ pub(crate) fn render_world_panel(shell: &VpShell, cx: &mut Context<VpShell>) -> 
 mod tests {
     use super::*;
 
+    fn lane(name: &str) -> LaneInfo {
+        serde_json::from_value(serde_json::json!({
+            "address": {"repo": "world", "name": name, "key": format!("world/lane/{name}")}
+        }))
+        .unwrap()
+    }
+
     #[test]
-    fn canonical_three_sections_are_world_agent_bokka_base_and_hub() {
-        assert_eq!(WORLD_PANEL_SECTIONS, ["World Agent", "Bokka Base", "Hub"]);
+    fn world_peek_is_world_tree_over_hub_with_world_agent_lead() {
+        assert_eq!(WORLD_PANEL_SECTIONS, ["World", "Hub"]);
+        assert_eq!(WORLD_LEAD_LABEL, "World Agent");
+        assert_eq!(BOKKA_NODE_LABEL, "Bokka");
+    }
+
+    #[test]
+    fn world_tree_trunk_sits_under_lead_dot_and_keeps_lanes_branch_length() {
+        // 枠 1px + `SurfacePadding::S` 8px + dot 9px の半分
+        assert!((WORLD_TREE_TRUNK_X_PX - 13.5).abs() < 1e-3);
+        // 幹 → 子の左端の枝の長さは Lanes の sub-lane と同じ
+        assert!(
+            ((WORLD_TREE_GUTTER_PX - WORLD_TREE_TRUNK_X_PX)
+                - (TREE_LEVEL_GUTTER_PX - TREE_L2_TRUNK_X))
+                .abs()
+                < 1e-3
+        );
+        // 枝は子の行のアバター中心へ折れる
+        assert!(
+            (WORLD_CHILD_BRANCH_Y_PX - (WORLD_CHILD_ROW_PAD_Y_PX + bokka_bot::AVATAR_PX / 2.0))
+                .abs()
+                < 1e-3
+        );
+    }
+
+    #[test]
+    fn world_tree_hangs_bokka_first_then_world_sub_lanes() {
+        // World が未接続でも Bokka は居る（唯一の子 = 最後の子）
+        let mut state = SidebarState::default();
+        assert_eq!(
+            project_world_children(&state),
+            vec![WorldChildNode {
+                kind: WorldChildKind::Bokka,
+                is_last: true
+            }]
+        );
+
+        // lead だけなら子は Bokka のみ
+        state.activity.world_path = Some("/world".into());
+        state
+            .lanes_by_repo
+            .insert("/world".into(), vec![lane("lead")]);
+        assert_eq!(project_world_children(&state).len(), 1);
+
+        // sub-lane は Bokka の後ろに並び、最後の 1 つだけが `╰─`
+        state.lanes_by_repo.insert(
+            "/world".into(),
+            vec![lane("probe"), lane("lead"), lane("scout")],
+        );
+        let children = project_world_children(&state);
+        assert_eq!(
+            children,
+            vec![
+                WorldChildNode {
+                    kind: WorldChildKind::Bokka,
+                    is_last: false
+                },
+                WorldChildNode {
+                    kind: WorldChildKind::SubLane {
+                        lane_index: 0,
+                        key: "world/lane/probe".into()
+                    },
+                    is_last: false
+                },
+                WorldChildNode {
+                    kind: WorldChildKind::SubLane {
+                        lane_index: 2,
+                        key: "world/lane/scout".into()
+                    },
+                    is_last: true
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn bokka_poke_reacts_then_settles_back_after_react_duration() {
+        let mut wp = WorldPanelState::default();
+        let t0 = Instant::now();
+        assert!(!wp.is_bokka_poked(t0));
+        wp.bokka_beat = 7;
+        wp.poke_bokka(t0);
+        assert!(wp.is_bokka_poked(t0));
+        assert_eq!(wp.bokka_beat, 0, "跳ねる拍から数え直す");
+        assert_eq!(wp.bokka_poke_count, 1);
+        let gen_after_first = wp.bokka_tick_gen;
+
+        let mid = t0 + bokka_bot::REACT_DURATION / 2;
+        assert!(!wp.settle_bokka_poke(mid));
+        assert!(wp.is_bokka_poked(mid));
+
+        wp.poke_bokka(mid);
+        assert_eq!(wp.bokka_poke_count, 2, "つつくたびにひとことが巡回する");
+        assert_ne!(wp.bokka_tick_gen, gen_after_first, "古い tick は降りる");
+
+        let after = mid + bokka_bot::REACT_DURATION;
+        assert!(wp.settle_bokka_poke(after));
+        assert!(!wp.is_bokka_poked(after));
+        assert!(!wp.settle_bokka_poke(after), "一度戻れば何もしない");
     }
 
     #[test]
@@ -1648,15 +2264,9 @@ mod tests {
         assert!(resolve_world_root_lane(&state).is_none());
 
         state.activity.world_path = Some("/world".into());
-        let sub: LaneInfo = serde_json::from_value(serde_json::json!({
-            "address": {"repo": "world", "name": "probe", "key": "world/lane/probe"}
-        }))
-        .unwrap();
-        let root: LaneInfo = serde_json::from_value(serde_json::json!({
-            "address": {"repo": "world", "name": "lead", "key": "world/lane/lead"}
-        }))
-        .unwrap();
-        state.lanes_by_repo.insert("/world".into(), vec![sub, root]);
+        state
+            .lanes_by_repo
+            .insert("/world".into(), vec![lane("probe"), lane("lead")]);
 
         assert_eq!(world_lane_count(&state), 2);
         let (path, found) = resolve_world_root_lane(&state).expect("root lane found");

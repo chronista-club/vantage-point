@@ -13,9 +13,9 @@ use std::collections::BTreeMap;
 
 use creo_ui_gpui::{
     CreoButton, CreoButtonSize, CreoButtonVariant, CreoColorSwatch, CreoIcon, CreoIconSize,
-    CreoListGap, CreoPill, CreoPillShape, CreoPillSize, CreoPillVariant, CreoScrollList,
-    CreoSurface, CreoSwitch, CreoSwitchSize, CreoTheme, PresenceDot, PresenceState,
-    SurfaceElevation, SurfacePadding, logical_px, to_rgba, tokens,
+    CreoListGap, CreoPill, CreoPillSize, CreoPillVariant, CreoScrollList, CreoSurface, CreoSwitch,
+    CreoSwitchSize, CreoTheme, PresenceDot, PresenceState, SurfaceElevation, SurfacePadding,
+    logical_px, to_rgba, tokens,
 };
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
@@ -878,18 +878,8 @@ pub(crate) fn render_devices_panel(shell: &VpShell, cx: &mut Context<VpShell>) -
         );
     }
 
-    // 4. Lane Rack（nanoKONTROL2 = Lane & Session、#1..#8 ピンと双方向）
-    sections.push(super::lane_rack::render_lane_rack_section(
-        shell,
-        midi_view.as_ref(),
-        cx,
-    ));
-
-    // 5. MIDI Lane Pins (#1..#8)
-    sections.push(render_midi_pins_section(shell, cx));
-
-    // 6. Luau Scripts & Live Hardware Status
-    sections.push(render_hardware_and_scripts_section(
+    // 4〜6. Lane Rack / MIDI Lane Pins / Luau Scripts（R-Peek の HostSlot `vp.midi_navigation` と共有）
+    sections.extend(render_midi_navigation_sections(
         shell,
         midi_view.as_ref(),
         cx,
@@ -954,65 +944,30 @@ fn render_rich_gear_card(
             || gear.phase == "releasing"
             || shell.devices_panel.pending_request);
 
-    let mut meta_pills = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(logical_px(4.0))
-        .child(
-            CreoPill::new(SharedString::from(format!("rev {}", gear.revision)))
-                .variant(CreoPillVariant::Neutral)
-                .shape(CreoPillShape::Square)
-                .size(CreoPillSize::S),
-        );
-
-    if let Some(owner) = gear.client_id.as_deref() {
-        meta_pills = meta_pills.child(
-            CreoPill::new(SharedString::from(format!("owner:{owner}")))
-                .variant(if owner == "vp" {
-                    CreoPillVariant::Success
-                } else {
-                    CreoPillVariant::Warning
-                })
-                .size(CreoPillSize::S),
-        );
-    }
-
-    if let Some(a) = assets {
-        if a.has_glb {
-            meta_pills = meta_pills.child(
-                CreoPill::new(".glb")
-                    .variant(CreoPillVariant::Info)
-                    .size(CreoPillSize::S),
-            );
-        }
-        if a.has_json {
-            meta_pills = meta_pills.child(
-                CreoPill::new(".json")
-                    .variant(CreoPillVariant::Info)
-                    .size(CreoPillSize::S),
-            );
-        }
-    }
-
-    if let Some(sc) = script {
-        let (label, variant) = if let Some(ref err) = sc.error {
-            (format!("Luau err: {err}"), CreoPillVariant::Error)
+    // 2 行コンパクト: 2 行目は状態 + メタ情報を「 · 」で 1 行にまとめて truncate する。
+    // Luau のエラーだけは見落とさないよう、ある時に限り独立した追加行で出す。
+    let luau_error = script.and_then(|sc| sc.error.clone());
+    let luau_label = script.and_then(|sc| {
+        if sc.error.is_some() {
+            None
         } else if sc.source == "user" {
             let file = std::path::Path::new(&sc.path)
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("user");
-            (format!("Luau: {file}"), CreoPillVariant::Brand)
+            Some(format!("Luau: {file}"))
         } else {
-            ("Luau: builtin".to_string(), CreoPillVariant::Neutral)
-        };
-        meta_pills = meta_pills.child(
-            CreoPill::new(SharedString::from(label))
-                .variant(variant)
-                .size(CreoPillSize::S),
-        );
-    }
+            Some("Luau: builtin".to_string())
+        }
+    });
+    let subtitle = compact_gear_subtitle(
+        &status_text,
+        gear.revision,
+        gear.client_id.as_deref(),
+        assets.is_some_and(|a| a.has_glb),
+        assets.is_some_and(|a| a.has_json),
+        luau_label.as_deref(),
+    );
 
     // Takeover 確認は対象 Gear のカードの中だけに出す（エリア先頭には出さない）
     let takeover = active_takeover_for_gear(shell.devices_panel.pending_takeover.as_ref(), gear)
@@ -1088,11 +1043,22 @@ fn render_rich_gear_card(
         )
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                 .text_color(to_rgba(theme.text_secondary))
-                .child(SharedString::from(status_text)),
+                .truncate()
+                .child(SharedString::from(subtitle)),
         )
-        .child(meta_pills)
+        .children(luau_error.map(|err| {
+            div()
+                .w_full()
+                .min_w_0()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.semantic_error_text))
+                .truncate()
+                .child(SharedString::from(format!("Luau err: {err}")))
+        }))
         .children(inspect_only.then(|| {
             let (label, variant) = if release_needed {
                 ("VP から解放して Inspect へ渡す", CreoButtonVariant::Danger)
@@ -1117,6 +1083,32 @@ fn render_rich_gear_card(
         }))
         .children(takeover)
         .into_any_element()
+}
+
+/// Gear カード 2 行目の 1 行サブタイトル（状態 + メタ情報を「 · 」区切り）。
+#[must_use]
+fn compact_gear_subtitle(
+    status: &str,
+    revision: u64,
+    owner: Option<&str>,
+    has_glb: bool,
+    has_json: bool,
+    luau: Option<&str>,
+) -> String {
+    let mut parts = vec![status.to_string(), format!("rev {revision}")];
+    if let Some(o) = owner {
+        parts.push(format!("owner:{o}"));
+    }
+    if has_glb {
+        parts.push(".glb".into());
+    }
+    if has_json {
+        parts.push(".json".into());
+    }
+    if let Some(l) = luau {
+        parts.push(l.to_string());
+    }
+    parts.join(" · ")
 }
 
 /// Takeover 確認の文言。デバイス名はカード見出しにあるので owner だけを語る。
@@ -1411,6 +1403,21 @@ fn render_midi_pins_section(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyEl
         .into_any_element()
 }
 
+/// Devices パネルと R-Peek Plugin の `HostSlot { slot_id: "vp.midi_navigation" }` が共有する 3 セクション:
+/// Lane Rack（nanoKONTROL2 = Lane & Session、#1..#8 ピンと双方向）・MIDI Lane Pins (#1..#8)・
+/// Luau Scripts & Live Hardware Status。描画元は 1 つ（コードを複製しない）。
+pub(crate) fn render_midi_navigation_sections(
+    shell: &VpShell,
+    midi_view: Option<&MidiUseView>,
+    cx: &mut Context<VpShell>,
+) -> Vec<AnyElement> {
+    vec![
+        super::lane_rack::render_lane_rack_section(shell, midi_view, cx),
+        render_midi_pins_section(shell, cx),
+        render_hardware_and_scripts_section(shell, midi_view, cx),
+    ]
+}
+
 fn render_hardware_and_scripts_section(
     shell: &VpShell,
     midi_view: Option<&MidiUseView>,
@@ -1663,6 +1670,20 @@ impl VpShell {
 
 #[cfg(test)]
 mod tests {
+    use super::compact_gear_subtitle;
+
+    #[test]
+    fn compact_subtitle_joins_meta_on_one_line() {
+        assert_eq!(
+            compact_gear_subtitle("接続中", 3, Some("vp"), true, true, Some("Luau: builtin")),
+            "接続中 · rev 3 · owner:vp · .glb · .json · Luau: builtin"
+        );
+        assert_eq!(
+            compact_gear_subtitle("未接続", 1, None, false, false, None),
+            "未接続 · rev 1"
+        );
+    }
+
     use super::*;
     use serde_json::json;
 

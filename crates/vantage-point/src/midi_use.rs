@@ -45,16 +45,25 @@ impl MidiUseTask {
 }
 
 pub(crate) fn start(registry: Weak<RwLock<DeviceRegistry>>) -> MidiUseTask {
-    let path = Client::default_endpoint_path();
-    start_with_path(registry, path)
+    // endpoint.json の場所は再接続のたびに引き直す（lnx-server 再起動・App Group 切替への追従）。
+    start_with_resolver(registry, Client::default_endpoint_path)
 }
 
+#[cfg(test)]
 fn start_with_path(registry: Weak<RwLock<DeviceRegistry>>, path: Option<PathBuf>) -> MidiUseTask {
+    start_with_resolver(registry, move || path.clone())
+}
+
+fn start_with_resolver(
+    registry: Weak<RwLock<DeviceRegistry>>,
+    resolve_path: impl Fn() -> Option<PathBuf> + Send + 'static,
+) -> MidiUseTask {
     let shutdown = CancellationToken::new();
     let stop = shutdown.clone();
     let weak = registry.clone();
     let task = tokio::spawn(async move {
         while !stop.is_cancelled() {
+            let path = resolve_path();
             let result = run(&weak, path.as_deref(), &stop).await;
             if stop.is_cancelled() {
                 return result.ok().flatten();

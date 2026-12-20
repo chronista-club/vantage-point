@@ -5,7 +5,9 @@ mod activity;
 pub mod agent_skills;
 pub mod ambient_path;
 pub mod board_pane;
+pub mod bokka_bot;
 pub mod buffer;
+pub mod code_highlight;
 pub mod devices_panel;
 pub mod editor_host;
 pub mod lane_hud;
@@ -20,6 +22,7 @@ pub mod midi_navigation;
 pub mod observation;
 pub mod repo_icon;
 pub mod repo_icon_luau;
+pub(crate) mod rpeek_host;
 pub mod rrail;
 pub mod rrail_chains;
 pub mod rrail_inspector;
@@ -648,6 +651,8 @@ pub struct VpShell {
     pub(crate) lane_hud: lane_hud::LaneSwitchHudState,
     pub(crate) actions_panel: actions_panel::ActionsPanelState,
     pub(crate) devices_panel: devices_panel::DevicesPanelState,
+    /// R-Peek Plugin Host（`vp-rpeek` v1）の発見結果・接続・開閉状態。
+    pub(crate) rpeek_host: rpeek_host::RpeekHostState,
     pub(crate) settings_panel: settings_panel::SettingsPanelState,
     pub(crate) world_panel: world_panel::WorldPanelState,
     pub(crate) installed_fonts: Vec<String>,
@@ -881,6 +886,8 @@ impl VpShell {
             lane_hud: lane_hud::LaneSwitchHudState::default(),
             actions_panel,
             devices_panel: devices_panel::DevicesPanelState::default(),
+            // マニフェストは数個の小さな KDL なので起動時に同期で読む（接続は Plugins タブを開くまで始めない）
+            rpeek_host: rpeek_host::RpeekHostState::new(rpeek_host::discovery::scan_default()),
             settings_panel,
             world_panel: world_panel::WorldPanelState::default(),
             installed_fonts,
@@ -916,15 +923,41 @@ impl VpShell {
                 AppEvent::MidiUseResult { payload } => {
                     self.devices_panel.on_midi_use_result(payload);
                 }
-                AppEvent::CanvasMessage { message, .. } => {
+                AppEvent::CanvasMessage { repo_path, message } => {
+                    // 本文・並び・cursor が変わらない更新（Creo の参照・同期状態だけ）では、選択も
+                    // 通知も残す（同期の失敗通知が、その失敗を記録した broadcast で消えないように）。
+                    // dispatch は後なので、ここで見える snapshot は前回のもの。
                     if message.get("type").and_then(|v| v.as_str()) == Some("board_updated") {
-                        self.board_ui.selected_item_by_lane.clear();
-                        self.board_ui.notice = None;
+                        let prev = board_pane::board_snapshot_for_message(
+                            &self.ui.board_snapshots,
+                            repo_path,
+                            message,
+                        );
+                        if board_pane::board_update_changes_view(prev, message) {
+                            self.board_ui.selected_item_by_lane.clear();
+                            self.board_ui.notice = None;
+                        }
                     }
                 }
-                AppEvent::BoardMutateFailed { method, error } => {
-                    self.board_ui.notice =
-                        Some(format!("Board 操作（{method}）に失敗しました: {error}"));
+                AppEvent::BoardMutateFailed {
+                    method,
+                    item_id,
+                    error,
+                } => {
+                    if let Some(id) = item_id {
+                        board_pane::settle_creo_pending(
+                            &mut self.board_ui.creo_pending,
+                            method,
+                            id,
+                        );
+                    }
+                    self.board_ui.notice = Some(board_pane::board_failure_notice(method, error));
+                }
+                AppEvent::BoardMutateDone {
+                    method,
+                    item_id: Some(id),
+                } => {
+                    board_pane::settle_creo_pending(&mut self.board_ui.creo_pending, method, id);
                 }
                 AppEvent::BoardReadResult { .. } => {
                     self.board_ui.selected_item_by_lane.clear();
@@ -1066,8 +1099,10 @@ impl VpShell {
         self.ensure_active_board_loaded();
         self.reconcile_lane_rack_fold();
         self.sync_midi_feedback(cx);
+        // HostSlot `vp.midi_navigation`（R-Peek Plugins）も Devices と同じ LNX snapshot を描くので取り直す
         if saw_gears_event
-            && self.active_section == NavSection::Devices
+            && (self.active_section == NavSection::Devices
+                || self.rrail_ui.expanded(rrail::RrailTab::Plugins))
             && !self.devices_panel.pending_request
         {
             self.refresh_midi_devices(cx);
@@ -2019,7 +2054,10 @@ impl Render for VpShell {
             }))
             .on_action(cx.listener(|shell, _: &OpenSectionDevices, win, cx| {
                 shell.close_lane_switcher(win, cx);
-                shell.select_section(NavSection::Devices, cx);
+                // ⇧⌘D を名乗る R-Peek Plugin（Lnx）があればそちらを開く。無ければ従来どおり L-Rail Devices
+                if !shell.open_devices_shortcut_plugin(cx) {
+                    shell.select_section(NavSection::Devices, cx);
+                }
             }))
             .on_action(cx.listener(|shell, _: &OpenSectionSettings, win, cx| {
                 shell.close_lane_switcher(win, cx);

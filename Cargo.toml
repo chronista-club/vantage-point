@@ -6,7 +6,7 @@ members = ["crates/*"]
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.111.0"
+version = "0.112.0"
 edition = "2024"
 rust-version = "1.100.1" # = rust-toolchain.toml channel
 authors = ["Chronista Club"]
@@ -39,7 +39,7 @@ thiserror = "2"
 anyhow = "1"
 
 # HTTP client
-reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "blocking", "http2", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "blocking", "http2", "rustls", "multipart"] }
 
 # Async streams
 futures = "0.3"

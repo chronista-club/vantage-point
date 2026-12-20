@@ -1396,6 +1396,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn atlas_identity_resolves_entid_spec_against_uuid_catalog() {
+        let cat = vec![atlas(
+            "01a26cfe-2493-7394-93e7-a2c6b976a7d8",
+            "Field Club",
+            "/field-club",
+            true,
+        )];
+        let id = atlas_identity("atl_1ChxrBym7q9VjxrjgEgibR", &cat);
+        assert_eq!(id.name, "Field Club");
+        assert_eq!(id.key, "01a26cfe-2493-7394-93e7-a2c6b976a7d8");
+        assert_eq!(
+            atlas_keys_of(&strs(&["atl_1ChxrBym7q9VjxrjgEgibR", "Field Club"]), &cat),
+            strs(&["01a26cfe-2493-7394-93e7-a2c6b976a7d8"])
+        );
+    }
+
     /// 登録順: vp(running) / other(running) / portal(paused) / plugin(running) / misc(paused)
     fn sidebar() -> SidebarState {
         let mut s = SidebarState {

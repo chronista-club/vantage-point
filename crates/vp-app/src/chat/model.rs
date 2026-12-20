@@ -1044,7 +1044,10 @@ pub struct ActivitySummary {
     pub done_tools: usize,
     pub total_tools: usize,
     pub agents: usize,
-    pub any_error: bool,
+    /// `error == true` だったツールの件数。
+    pub error_tools: usize,
+    /// グループ内の最後のツールが `error == true` か（ツール 0 件なら `false`）。
+    pub last_tool_error: bool,
     pub liner: Option<String>,
 }
 
@@ -1107,7 +1110,8 @@ pub fn summarize_activity_group_with_max(
     let mut done_tools = 0;
     let mut total_tools = 0;
     let mut agents = 0;
-    let mut any_error = false;
+    let mut error_tools = 0;
+    let mut last_tool_error = false;
     let mut active_liner = None;
     let mut last_tool_liner = None;
 
@@ -1129,8 +1133,9 @@ pub fn summarize_activity_group_with_max(
                 active_liner = Some(liner.clone());
             }
             if *error {
-                any_error = true;
+                error_tools += 1;
             }
+            last_tool_error = *error;
             if AGENT_TOOL_NAMES.contains(&name.as_str()) {
                 agents += 1;
             }
@@ -1159,7 +1164,8 @@ pub fn summarize_activity_group_with_max(
         done_tools,
         total_tools,
         agents,
-        any_error,
+        error_tools,
+        last_tool_error,
         liner,
     }
 }
@@ -4613,6 +4619,43 @@ mod tests {
         assert!(!liner_wide.contains('\n'));
         assert!(liner_wide.chars().count() > 80);
         assert!(liner_wide.chars().count() <= 160);
+    }
+
+    #[test]
+    fn summarize_counts_error_tools_and_tracks_last_tool_error() {
+        let tool = |id: u64, error: bool| ChatItem::Tool {
+            id,
+            call_id: format!("c{id}"),
+            name: "Bash".to_string(),
+            done: true,
+            error,
+            input: json!({"command": "ls"}),
+            result: None,
+            subagent: Vec::new(),
+            task: None,
+            interrupted: false,
+        };
+        // 途中 1 件エラー・最終成功
+        let items = vec![tool(1, false), tool(2, true), tool(3, false)];
+        let s = summarize_activity_group_with_max(&items, &[0, 1, 2], false, 80);
+        assert_eq!((s.error_tools, s.last_tool_error), (1, false));
+        // 最終エラー（複数）
+        let items = vec![tool(1, true), tool(2, false), tool(3, true)];
+        let s = summarize_activity_group_with_max(&items, &[0, 1, 2], false, 80);
+        assert_eq!((s.error_tools, s.last_tool_error), (2, true));
+        // 末尾の Thinking は last_tool_error を上書きしない
+        let items = vec![
+            tool(1, true),
+            ChatItem::Thinking {
+                id: 2,
+                text: "考え中".to_string(),
+            },
+        ];
+        let s = summarize_activity_group_with_max(&items, &[0, 1], false, 80);
+        assert_eq!((s.error_tools, s.last_tool_error), (1, true));
+        // ツール 0 件
+        let s = summarize_activity_group_with_max(&[], &[], false, 80);
+        assert_eq!((s.error_tools, s.last_tool_error), (0, false));
     }
 
     // ── PillSettleTracker ──

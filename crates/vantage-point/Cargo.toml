@@ -41,8 +41,8 @@ vp-chains = { path = "../vp-chains" }
 vp-bokka = { path = "../vp-bokka" }
 
 # MIDI ランタイム制御プロトコル + 純粋計算 (GearProfile / GearInput / palette、 I/O なし)
-lnx-gear = { git = "https://github.com/chronista-club/lnx.git", tag = "v0.3.0", optional = true }
-lnx-client = { git = "https://github.com/chronista-club/lnx.git", tag = "v0.3.0", optional = true }
+lnx-gear = { git = "https://github.com/chronista-club/lnx.git", rev = "2de830f3fffe09641f1b56afb37929cdbcde93da", optional = true }
+lnx-client = { git = "https://github.com/chronista-club/lnx.git", rev = "2de830f3fffe09641f1b56afb37929cdbcde93da", optional = true }
 # MIDI Luau スクリプティング層（mlua を隔離）
 vp-midi-script = { path = "../vp-midi-script", optional = true }
 
@@ -98,6 +98,8 @@ regex = "1"
 rusqlite = "0.41"
 rand = "0.10"
 url = "2"
+# `.drawio.svg` から埋め込みの `<mxfile>` を取り出す（Creorize。vp-app の drawio.rs と同じ版）
+roxmltree = "0.21"
 webbrowser = "1"
 
 # Configuration

@@ -1968,8 +1968,8 @@ dependencies = [
  "futures-util",
  "gpui",
  "kdl",
- "lnx-client 0.4.1",
- "lnx-gear 0.4.1",
+ "lnx-client 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=f81ad29b70f306c23470c0c480961693b605035a)",
+ "lnx-gear 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=f81ad29b70f306c23470c0c480961693b605035a)",
  "midir",
  "mlua",
  "serde",
@@ -5609,12 +5609,13 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "lnx-client"
-version = "0.3.0"
-source = "git+https://github.com/chronista-club/lnx.git?tag=v0.3.0#7feeaf9f20f5455863ab37abec66fad8f53e4c81"
+version = "0.4.1"
+source = "git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da#2de830f3fffe09641f1b56afb37929cdbcde93da"
 dependencies = [
  "anyhow",
  "club-unison",
- "lnx-protocol 0.3.0",
+ "lnx-protocol 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da)",
+ "lnx-vp-plugin 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da)",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -5628,8 +5629,8 @@ source = "git+https://github.com/chronista-club/lnx.git?rev=f81ad29b70f306c23470
 dependencies = [
  "anyhow",
  "club-unison",
- "lnx-protocol 0.4.1",
- "lnx-vp-plugin",
+ "lnx-protocol 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=f81ad29b70f306c23470c0c480961693b605035a)",
+ "lnx-vp-plugin 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=f81ad29b70f306c23470c0c480961693b605035a)",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -5638,11 +5639,14 @@ dependencies = [
 
 [[package]]
 name = "lnx-gear"
-version = "0.3.0"
-source = "git+https://github.com/chronista-club/lnx.git?tag=v0.3.0#7feeaf9f20f5455863ab37abec66fad8f53e4c81"
+version = "0.4.1"
+source = "git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da#2de830f3fffe09641f1b56afb37929cdbcde93da"
 dependencies = [
+ "club-kdl",
  "serde",
+ "serde_json",
  "sha1 0.11.0",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5659,8 +5663,8 @@ dependencies = [
 
 [[package]]
 name = "lnx-protocol"
-version = "0.3.0"
-source = "git+https://github.com/chronista-club/lnx.git?tag=v0.3.0#7feeaf9f20f5455863ab37abec66fad8f53e4c81"
+version = "0.4.1"
+source = "git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da#2de830f3fffe09641f1b56afb37929cdbcde93da"
 dependencies = [
  "serde",
  "serde_json",
@@ -5680,11 +5684,37 @@ dependencies = [
 [[package]]
 name = "lnx-surface"
 version = "0.4.1"
+source = "git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da#2de830f3fffe09641f1b56afb37929cdbcde93da"
+dependencies = [
+ "club-kdl",
+ "lnx-gear 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da)",
+ "mlua",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "lnx-surface"
+version = "0.4.1"
 source = "git+https://github.com/chronista-club/lnx.git?rev=f81ad29b70f306c23470c0c480961693b605035a#f81ad29b70f306c23470c0c480961693b605035a"
 dependencies = [
  "club-kdl",
- "lnx-gear 0.4.1",
+ "lnx-gear 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=f81ad29b70f306c23470c0c480961693b605035a)",
  "mlua",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "lnx-vp-plugin"
+version = "0.4.1"
+source = "git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da#2de830f3fffe09641f1b56afb37929cdbcde93da"
+dependencies = [
+ "club-kdl",
+ "lnx-protocol 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da)",
+ "lnx-surface 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da)",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -5696,8 +5726,8 @@ version = "0.4.1"
 source = "git+https://github.com/chronista-club/lnx.git?rev=f81ad29b70f306c23470c0c480961693b605035a#f81ad29b70f306c23470c0c480961693b605035a"
 dependencies = [
  "club-kdl",
- "lnx-protocol 0.4.1",
- "lnx-surface",
+ "lnx-protocol 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=f81ad29b70f306c23470c0c480961693b605035a)",
+ "lnx-surface 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=f81ad29b70f306c23470c0c480961693b605035a)",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -8333,6 +8363,7 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
+ "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
@@ -11497,7 +11528,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vantage-point"
-version = "0.111.0"
+version = "0.112.0"
 dependencies = [
  "agent-chat-acp",
  "agent-chat-host",
@@ -11521,8 +11552,8 @@ dependencies = [
  "hostname",
  "image",
  "libc",
- "lnx-client 0.3.0",
- "lnx-gear 0.3.0",
+ "lnx-client 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da)",
+ "lnx-gear 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da)",
  "midir",
  "notify",
  "portable-pty",
@@ -11530,6 +11561,7 @@ dependencies = [
  "regex",
  "reqwest 0.13.5",
  "rmcp",
+ "roxmltree",
  "rusqlite",
  "rustls",
  "schemars 1.2.3",
@@ -11587,7 +11619,7 @@ checksum = "051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1"
 
 [[package]]
 name = "vp-app"
-version = "0.111.0"
+version = "0.112.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -11609,6 +11641,7 @@ dependencies = [
  "ignore",
  "image",
  "libc",
+ "lnx-client 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da)",
  "midir",
  "mlua",
  "muda",
@@ -11644,7 +11677,7 @@ dependencies = [
 
 [[package]]
 name = "vp-bokka"
-version = "0.111.0"
+version = "0.112.0"
 dependencies = [
  "axum",
  "chrono",
@@ -11668,7 +11701,7 @@ dependencies = [
 
 [[package]]
 name = "vp-chains"
-version = "0.111.0"
+version = "0.112.0"
 dependencies = [
  "club-kdl",
  "club-nostos",
@@ -11685,7 +11718,7 @@ dependencies = [
 
 [[package]]
 name = "vp-cli"
-version = "0.111.0"
+version = "0.112.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -11702,7 +11735,7 @@ dependencies = [
 
 [[package]]
 name = "vp-local-urls"
-version = "0.111.0"
+version = "0.112.0"
 dependencies = [
  "reqwest 0.13.5",
  "serde",
@@ -11713,7 +11746,7 @@ dependencies = [
 
 [[package]]
 name = "vp-midi-script"
-version = "0.111.0"
+version = "0.112.0"
 dependencies = [
  "mlua",
  "serde",
@@ -11725,7 +11758,7 @@ dependencies = [
 
 [[package]]
 name = "vp-paths"
-version = "0.111.0"
+version = "0.112.0"
 dependencies = [
  "club-kdl",
  "dirs",
@@ -11737,7 +11770,7 @@ dependencies = [
 
 [[package]]
 name = "vpw"
-version = "0.111.0"
+version = "0.112.0"
 dependencies = [
  "dunce",
  "tempfile",

@@ -39,6 +39,9 @@ struct SettingsDoc {
     /// `atlas-order "atl-creo" "atl-vp" "spec:plugins"` — Lanes `ATLASES` のグループの並び（1 行）。
     #[kdl(child, name = "atlas-order")]
     atlas_order: Option<AtlasOrderNode>,
+    /// `dismissed-failed-before-ms 1797708267318` — Bottom Edge の `×` で閉じた時刻（epoch ms）。
+    #[kdl(child, name = "dismissed-failed-before-ms", unwrap_arg)]
+    dismissed_failed_before_ms: Option<u64>,
 }
 
 #[derive(Debug, Default, KdlDeserialize, KdlSerialize)]
@@ -102,6 +105,7 @@ impl From<&Settings> for SettingsDoc {
             atlas_order: (!s.atlas_order.is_empty()).then(|| AtlasOrderNode {
                 keys: s.atlas_order.clone(),
             }),
+            dismissed_failed_before_ms: s.dismissed_failed_before_ms,
         }
     }
 }
@@ -122,6 +126,7 @@ impl From<SettingsDoc> for Settings {
                 .filter_map(|n| Some((n.tab?, n.px?.0)))
                 .collect(),
             atlas_order: d.atlas_order.map(|n| n.keys).unwrap_or_default(),
+            dismissed_failed_before_ms: d.dismissed_failed_before_ms,
         }
     }
 }
@@ -158,6 +163,10 @@ pub struct Settings {
     /// 正規化は [`Settings::normalized`]（trim・空除去・重複除去）。
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub atlas_order: Vec<String>,
+    /// Bottom Edge の Chain 失敗表示を `×` で閉じた時刻（epoch ms）。`finished_at_ms` がこれ以下の
+    /// `Failed` run は、再起動しても Bottom Edge に出さない（`None` = 閉じたことが無い）。
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub dismissed_failed_before_ms: Option<u64>,
 }
 
 /// `atlas_order` を正規化する（前後の空白・空要素・重複を落とす。鍵は大小文字を区別する —
@@ -512,6 +521,22 @@ mod tests {
     }
 
     #[test]
+    fn dismissed_failed_before_ms_round_trips_and_is_backward_compatible() {
+        let s = Settings {
+            dismissed_failed_before_ms: Some(1_797_708_267_318),
+            ..Default::default()
+        };
+        let kdl = s.to_kdl().unwrap();
+        assert!(kdl.contains("dismissed-failed-before-ms"));
+        let parsed = Settings::from_kdl(&kdl).unwrap();
+        assert_eq!(parsed.dismissed_failed_before_ms, Some(1_797_708_267_318));
+        // 既存設定（項目なし）は None のまま読める
+        let legacy = Settings::from_kdl("developer-mode #true\n").unwrap();
+        assert_eq!(legacy.dismissed_failed_before_ms, None);
+        assert!(!Settings::default().to_kdl().unwrap().contains("dismissed"));
+    }
+
+    #[test]
     fn rrail_tab_widths_round_trip_through_kdl() {
         let mut s = Settings::default();
         s.set_rrail_tab_width(RrailTab::Inspector, 520.0);
@@ -555,8 +580,10 @@ mod tests {
             theme: Some("sora-dark".to_string()),
             rrail_tab_widths: BTreeMap::new(),
             atlas_order: Vec::new(),
+            dismissed_failed_before_ms: Some(1_797_708_267_318),
         };
         let parsed = Settings::from_kdl(&s.to_kdl().unwrap()).unwrap();
+        assert_eq!(parsed.dismissed_failed_before_ms, Some(1_797_708_267_318));
         assert_eq!(parsed.developer_mode, Some(true));
         assert_eq!(
             parsed.default_repo_root.as_deref(),

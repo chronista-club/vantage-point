@@ -41,7 +41,7 @@ impl BokkaRole {
         }
     }
 
-    /// 人に見せる名前（World Peek の Bokka Base・`vp bokka status`）。
+    /// 人に見せる名前（World Peek の `Bokka` ノード・`vp bokka status`）。
     #[must_use]
     pub const fn label_ja(self) -> &'static str {
         match self {

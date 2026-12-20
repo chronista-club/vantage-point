@@ -207,7 +207,10 @@ impl VpDb {
                             title: $it.title,
                             createdAt: $it.createdAt,
                             updatedAt: $updated_at,
-                            sourcePath: $it.sourcePath
+                            sourcePath: $it.sourcePath,
+                            -- item を列挙で組み直すので、Creorize の参照と同期状態もここで運ぶ（書かないと落ちる）
+                            memoryId: $it.memoryId,
+                            memorySyncError: $it.memorySyncError
                         }
                         ELSE $it END),
                     content = IF stack.cursor = $item_id THEN $content ELSE content END,
@@ -228,6 +231,54 @@ impl VpDb {
             .map_err(|e| anyhow::anyhow!("board update 失敗: {}", e))?
             .check()
             .map_err(|e| anyhow::anyhow!("board update エラー: {}", e))?;
+        Ok(())
+    }
+
+    /// item の Creo 参照（`memoryId`）と同期状態（`memorySyncError`、None = 同期済み）を書く。
+    /// 本文・型・更新時刻には触らない（Creo 側の出来事で Board の「更新」表示を動かさない）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_board_item_creo(
+        &self,
+        repo_path: &str,
+        scope: &str,
+        lane_name: &str,
+        pane_id: &str,
+        item_id: &str,
+        memory_id: &str,
+        sync_error: Option<&str>,
+    ) -> Result<()> {
+        self.db
+            .query(
+                "UPDATE pane_contents SET
+                    stack.items = array::map(stack.items ?? [], |$it|
+                        IF $it.id = $item_id
+                        THEN {
+                            id: $it.id,
+                            content: $it.content,
+                            contentType: $it.contentType,
+                            title: $it.title,
+                            createdAt: $it.createdAt,
+                            updatedAt: $it.updatedAt,
+                            sourcePath: $it.sourcePath,
+                            memoryId: $memory_id,
+                            memorySyncError: $sync_error
+                        }
+                        ELSE $it END),
+                    updated_at = time::now()
+                 WHERE repo_path = $path AND scope = $scope
+                   AND lane_name = $lane AND pane_id = $pane_id",
+            )
+            .bind(("path", repo_path.to_string()))
+            .bind(("scope", scope.to_string()))
+            .bind(("lane", lane_name.to_string()))
+            .bind(("pane_id", pane_id.to_string()))
+            .bind(("item_id", item_id.to_string()))
+            .bind(("memory_id", memory_id.to_string()))
+            .bind(("sync_error", sync_error.map(str::to_string)))
+            .await
+            .map_err(|e| anyhow::anyhow!("board creo 状態の更新失敗: {}", e))?
+            .check()
+            .map_err(|e| anyhow::anyhow!("board creo 状態の更新エラー: {}", e))?;
         Ok(())
     }
 

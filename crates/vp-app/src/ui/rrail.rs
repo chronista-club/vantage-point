@@ -26,6 +26,8 @@ use super::agent_skills::{
     SkillsViewFilter, build_composer_skill_insertion, discover_agent_skills, filter_plugins,
     filter_skills, read_skill_preview_file, should_apply_scan_result, truncate_utf8_chars,
 };
+use super::buffer::{RichText, rich_text_from_highlights};
+use super::code_highlight;
 use super::workspace::find_active_lane_in;
 use crate::chat::markdown::SelectableTextCache;
 use crate::chat::model::SubagentListFilter;
@@ -67,6 +69,9 @@ pub enum RrailTab {
     Chains,
     Logs,
     Inspector,
+    /// R-Peek Plugin Host（`vp-rpeek` v1、`ui/rpeek_host/`）。発見した plugin が 1 つも無ければレールに出さない。
+    /// 見出しの title / icon は plugin のマニフェストに従う（[`VpShell::rrail_tab_label`]）。
+    Plugins,
 }
 
 impl RrailTab {
@@ -79,10 +84,11 @@ impl RrailTab {
             Self::Chains => CreoIconName::Link,
             Self::Logs => CreoIconName::Terminal,
             Self::Inspector => CreoIconName::Faders,
+            Self::Plugins => super::rpeek_host::model::FALLBACK_PLUGIN_ICON,
         }
     }
 
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Prs,
         Self::Code,
         Self::Skills,
@@ -90,6 +96,7 @@ impl RrailTab {
         Self::Chains,
         Self::Logs,
         Self::Inspector,
+        Self::Plugins,
     ];
 
     #[must_use]
@@ -102,6 +109,7 @@ impl RrailTab {
             Self::Chains => "Chains",
             Self::Logs => "Logs",
             Self::Inspector => "Inspect",
+            Self::Plugins => "Plugins",
         }
     }
 
@@ -115,6 +123,7 @@ impl RrailTab {
             Self::Chains => "rrail-drawer-tab-chains",
             Self::Logs => "rrail-drawer-tab-logs",
             Self::Inspector => "rrail-drawer-tab-inspector",
+            Self::Plugins => "rrail-drawer-tab-plugins",
         }
     }
 
@@ -128,6 +137,7 @@ impl RrailTab {
             Self::Chains => 4,
             Self::Logs => 5,
             Self::Inspector => 6,
+            Self::Plugins => 7,
         }
     }
 
@@ -142,6 +152,7 @@ impl RrailTab {
             Self::Chains => "chains",
             Self::Logs => "logs",
             Self::Inspector => "inspector",
+            Self::Plugins => "plugins",
         }
     }
 
@@ -160,7 +171,8 @@ impl RrailTab {
             3 => Self::Subagents,
             4 => Self::Chains,
             5 => Self::Logs,
-            _ => Self::Inspector,
+            6 => Self::Inspector,
+            _ => Self::Plugins,
         }
     }
 }
@@ -314,6 +326,9 @@ pub struct RrailUiState {
     /// Chains タブと Bottom Edge の地ステータスの状態。
     pub chains: super::rrail_chains::ChainsUiState,
     pub text_cache: SelectableTextCache,
+    /// Code ビューアの色分け済み本文（key = `rrail-code:<lane>:<path>`）。
+    /// Shell は毎フレーム描き直すので、本文が変わらない間は再トークナイズしない。
+    pub code_rich_cache: Option<(String, RichText)>,
     pub code_filter: Option<Entity<CreoInput>>,
     pub skills_filter: Option<Entity<CreoInput>>,
     pub skills_view_filter: SkillsViewFilter,
@@ -341,6 +356,21 @@ impl RrailUiState {
 
     pub fn new(initial_open: bool) -> Self {
         Self::new_with_width(initial_open, RRAIL_DRAWER_WIDTH_PX)
+    }
+
+    /// 開閉に依らず、スタックに入っているか（`contains` は閉じている間は常に false）。
+    pub(crate) fn in_stack(&self, tab: RrailTab) -> bool {
+        self.stack.mode(tab) != Mode::Hidden
+    }
+
+    /// 閉じている間にツールを外す（R-Peek を開きも閉じもしない）。フォーカスが外したツールなら、
+    /// 残りのツール（無ければ PRs）へ移す。次の `⌘]` で外したツールが入り直さないようにするため。
+    pub(crate) fn hide_while_closed(&mut self, tab: RrailTab) {
+        self.stack.hide(tab);
+        if self.active_tab == tab {
+            self.active_tab =
+                focus::focus_after_remove(&self.stack, tab, tab).unwrap_or(RrailTab::Prs);
+        }
     }
 
     pub fn new_with_width(initial_open: bool, initial_width: f32) -> Self {
@@ -375,6 +405,7 @@ impl RrailUiState {
             selected_subagent: None,
             chains: super::rrail_chains::ChainsUiState::default(),
             text_cache: SelectableTextCache::default(),
+            code_rich_cache: None,
             code_filter: None,
             skills_filter: None,
             skills_view_filter: SkillsViewFilter::All,
@@ -933,6 +964,9 @@ fn render_slim_bar(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
         .items_center()
         .gap(logical_px(tokens::SPACING_XS));
     for tab in RrailTab::ALL {
+        if tab == RrailTab::Plugins && !shell.rpeek_host.has_plugins() {
+            continue;
+        }
         let state = if shell.rrail_ui.expanded(tab) {
             "展開中"
         } else if shell.rrail_ui.contains(tab) {
@@ -945,7 +979,14 @@ fn render_slim_bar(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
             div()
                 .id(SharedString::from(format!("rrail-tab-{}", tab.slug())))
                 .role(Role::Button)
-                .aria_label(SharedString::from(format!("{} · {state}", tab.label())))
+                .aria_label(SharedString::from(
+                    match (tab, shell.rpeek_host.shortcut_hint()) {
+                        (RrailTab::Plugins, Some(hint)) => {
+                            format!("{} ({hint}) · {state}", shell.rrail_tab_label(tab))
+                        }
+                        _ => format!("{} · {state}", shell.rrail_tab_label(tab)),
+                    },
+                ))
                 .cursor_pointer()
                 .w(logical_px(28.))
                 .h(logical_px(30.))
@@ -955,10 +996,27 @@ fn render_slim_bar(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
                 .opacity(level)
                 .hover(move |s| s.opacity((level + 0.1).min(1.)))
                 .on_click(cx.listener(move |shell, _, _, cx| shell.select_rrail_tab(tab, cx)))
+                .relative()
                 .child(
-                    CreoIcon::new(tab.icon())
+                    CreoIcon::new(shell.rrail_tab_icon(tab))
                         .size(CreoIconSize::S)
                         .color(to_hsla(theme.text_primary)),
+                )
+                // R-Peek Plugin の `PaneBadge.presence`（接続中のみ）をアイコン右上に重ねる
+                .children(
+                    (tab == RrailTab::Plugins)
+                        .then(|| shell.rpeek_host.rail_badge())
+                        .flatten()
+                        .map(|(_, presence)| {
+                            div()
+                                .absolute()
+                                .top(logical_px(4.))
+                                .right(logical_px(4.))
+                                .child(
+                                    creo_ui_gpui::PresenceDot::new("rrail-plugins-badge", presence)
+                                        .diameter(6.0),
+                                )
+                        }),
                 ),
         );
     }
@@ -1073,6 +1131,7 @@ fn summary(shell: &VpShell, tab: RrailTab, lane: Option<&str>, b: &StackStatus) 
             None if b.inspector_lit => "On".into(),
             None => "Off".into(),
         },
+        RrailTab::Plugins => shell.rpeek_host.summary(),
     }
 }
 
@@ -1214,7 +1273,7 @@ fn render_peek_header(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement 
         let folded = !shell.rrail_ui.expanded(tab);
         let label = SharedString::from(format!(
             "{}{}",
-            tab.label(),
+            shell.rrail_tab_label(tab),
             if focused {
                 "（フォーカス中）"
             } else if folded {
@@ -1226,7 +1285,7 @@ fn render_peek_header(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement 
         tools = tools.child(
             ground_icon_button(
                 ("rpeek-header-tool", tab.index()),
-                tab.icon(),
+                shell.rrail_tab_icon(tab),
                 label,
                 focused,
                 &theme,
@@ -1358,7 +1417,7 @@ fn render_drawer(
                     arrow,
                     SharedString::from(format!(
                         "{} を{}",
-                        tab.label(),
+                        shell.rrail_tab_label(tab),
                         if full { "折りたたむ" } else { "展開" }
                     )),
                     false,
@@ -1372,7 +1431,7 @@ fn render_drawer(
                     .role(Role::Button)
                     .aria_label(SharedString::from(format!(
                         "{} {}{}",
-                        tab.label(),
+                        shell.rrail_tab_label(tab),
                         status,
                         if focused {
                             "（フォーカス中）"
@@ -1393,7 +1452,7 @@ fn render_drawer(
                     .hover(move |s| s.bg(to_rgba(theme.surface_bg_emphasis)))
                     .on_click(cx.listener(move |shell, _, _, cx| shell.reveal_tool(tab, cx)))
                     .child(
-                        CreoIcon::new(tab.icon())
+                        CreoIcon::new(shell.rrail_tab_icon(tab))
                             .size(CreoIconSize::Xs)
                             .color(to_hsla(title_color)),
                     )
@@ -1402,7 +1461,7 @@ fn render_drawer(
                             .text_size(logical_px(13.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(to_rgba(title_color))
-                            .child(tab.label()),
+                            .child(shell.rrail_tab_label(tab)),
                     )
                     .children(
                         (tab == RrailTab::Inspector)
@@ -1421,7 +1480,7 @@ fn render_drawer(
                 ground_icon_button(
                     ("rpeek-remove", tab.index()),
                     CreoIconName::Close,
-                    SharedString::from(format!("{} を外す", tab.label())),
+                    SharedString::from(format!("{} を外す", shell.rrail_tab_label(tab))),
                     false,
                     &theme,
                 )
@@ -1439,6 +1498,7 @@ fn render_drawer(
             RrailTab::Chains => super::rrail_chains::render_chains_tab(shell, cx),
             RrailTab::Logs => render_logs_tab(shell, cx),
             RrailTab::Inspector => shell.inspector_view.clone().into_any_element(),
+            RrailTab::Plugins => super::rpeek_host::render::render_plugins_tab(shell, cx),
         };
         let wrapper = div()
             .id(("rpeek-body", tab.index()))
@@ -1819,11 +1879,32 @@ fn render_code_tab(
         let (content_el, copy_text) =
             if let Some(text) = payload.get("text").and_then(Value::as_str) {
                 let key = format!("rrail-code:{lane}:{rel_path}");
-                let entity = shell.rrail_ui.text_cache.get_or_sync(
+                // 拡張子から言語を判定して `CreoTheme` 連動で色分けする（未知の拡張子は無着色）。
+                let cache_hit = shell
+                    .rrail_ui
+                    .code_rich_cache
+                    .as_ref()
+                    .is_some_and(|(k, r)| *k == key && r.text == text);
+                if !cache_hit {
+                    let lang = code_highlight::detect_lang(&rel_path);
+                    let highlights = code_highlight::highlight_document(lang, text);
+                    shell.rrail_ui.code_rich_cache =
+                        Some((key.clone(), rich_text_from_highlights(text, &highlights)));
+                }
+                let rich = &shell
+                    .rrail_ui
+                    .code_rich_cache
+                    .as_ref()
+                    .expect("cache は直前に設定済み")
+                    .1;
+                let entity = shell.rrail_ui.text_cache.get_or_sync_rich(
                     &key,
-                    text,
+                    rich,
                     tokens::TYPOGRAPHY_SIZE_XS,
                     true,
+                    false,
+                    gpui::TextAlign::Left,
+                    None,
                     None,
                     cx,
                 );
@@ -1863,6 +1944,14 @@ fn render_code_tab(
                     .text_color(to_rgba(theme.text_primary))
                     .child(SharedString::from(rel_path.clone())),
             );
+
+        // 未知拡張子のテキストは `unknown (.ext)` を控えめなバッジで残す（本文はプレーン表示）。
+        if copy_text.is_some()
+            && let Some(label) = payload.get("label").and_then(Value::as_str)
+        {
+            viewer_header = viewer_header
+                .child(CreoPill::new(SharedString::from(label.to_string())).size(CreoPillSize::S));
+        }
 
         // `.drawio` 系は図版への導線（Board に貼る / 外部の draw.io で開く）を Copy の隣に出す。
         if copy_text.is_some()
@@ -2717,9 +2806,29 @@ fn render_logs_tab(shell: &mut VpShell, cx: &mut Context<VpShell>) -> AnyElement
 // ---------------------------------------------------------------------------
 
 impl VpShell {
+    /// レール・見出しに出すタブ名。`Plugins` は発見した plugin のマニフェストの title。
+    pub(crate) fn rrail_tab_label(&self, tab: RrailTab) -> SharedString {
+        match tab {
+            RrailTab::Plugins => SharedString::from(self.rpeek_host.tab_presentation().0),
+            other => SharedString::from(other.label()),
+        }
+    }
+
+    /// レール・見出しのアイコン。`Plugins` はマニフェストの `icon`（creo-ui に無ければ既定）。
+    pub(crate) fn rrail_tab_icon(&self, tab: RrailTab) -> CreoIconName {
+        match tab {
+            RrailTab::Plugins => self.rpeek_host.tab_presentation().1,
+            other => other.icon(),
+        }
+    }
+
     // Cmd+] は並びを保持したままペイン全体を隠す。最後のツールを外した場合のみ空になる。
     pub(crate) fn toggle_rrail(&mut self, cx: &mut Context<Self>) {
         let was_open = self.rrail_ui.open;
+        if !was_open {
+            // 起動後に現れた / 消えた R-Peek Plugin をレールに反映する（数個の KDL を読むだけ）
+            self.rediscover_rpeek_plugins(cx);
+        }
         if !was_open && self.rrail_ui.stack.items().next().is_none() {
             self.rrail_ui.stack.show(self.rrail_ui.active_tab);
         }
@@ -2841,13 +2950,19 @@ impl VpShell {
             let shown = |tab| (!was_open || changed == Some(tab)) && self.rrail_ui.expanded(tab);
             let inspect = shown(RrailTab::Inspector);
             let chains = shown(RrailTab::Chains);
+            let plugins = shown(RrailTab::Plugins);
             if inspect {
                 self.on_inspector_tab_shown(cx);
             }
             if chains {
                 self.on_chains_tab_shown(cx);
             }
+            if plugins {
+                self.on_plugins_tab_shown(cx);
+            }
         }
+        // 見えていない Plugin の接続は畳む（PaneChanged ごとにルートを再描画させない。0 Idle CPU）
+        self.sync_rpeek_visibility();
         self.persist_rrail_layout();
         self.sync_rrail_subscriptions();
         self.fade_tools(cx);
@@ -3425,6 +3540,7 @@ mod tests {
                 "chains",
                 "logs",
                 "inspector",
+                "plugins",
             ]
         );
         for tab in RrailTab::ALL {
@@ -3549,13 +3665,40 @@ mod tests {
     }
 
     #[test]
+    fn hide_while_closed_drops_tool_without_reopening_and_moves_focus() {
+        // Plugins だけを出したまま閉じ、閉じている間に plugin が消えた
+        let mut ui = RrailUiState::new(false);
+        ui.stack.show(RrailTab::Plugins);
+        ui.active_tab = RrailTab::Plugins;
+        assert!(
+            !ui.contains(RrailTab::Plugins),
+            "閉じている間 contains は false"
+        );
+        assert!(ui.in_stack(RrailTab::Plugins));
+        ui.hide_while_closed(RrailTab::Plugins);
+        assert!(!ui.open);
+        assert!(!ui.in_stack(RrailTab::Plugins));
+        // 次の ⌘] が `stack.show(active_tab)` で入れ直すのは Plugins ではない
+        assert_eq!(ui.active_tab, RrailTab::Prs);
+
+        // 他のツールが残っていればそちらへ
+        let mut ui = RrailUiState::new(false);
+        ui.stack.show(RrailTab::Code);
+        ui.stack.show(RrailTab::Plugins);
+        ui.active_tab = RrailTab::Plugins;
+        ui.hide_while_closed(RrailTab::Plugins);
+        assert_eq!(ui.active_tab, RrailTab::Code);
+        assert!(ui.in_stack(RrailTab::Code));
+    }
+
+    #[test]
     fn rrail_tab_roundtrip_and_compact_labels() {
-        assert_eq!(RrailTab::ALL.len(), 7);
+        assert_eq!(RrailTab::ALL.len(), 8);
         let labels: Vec<&str> = RrailTab::ALL.iter().map(|t| t.label()).collect();
         assert_eq!(
             labels,
             vec![
-                "PRs", "Code", "Skills", "Agents", "Chains", "Logs", "Inspect"
+                "PRs", "Code", "Skills", "Agents", "Chains", "Logs", "Inspect", "Plugins"
             ]
         );
         assert_eq!(RrailTab::Chains.slug(), "chains");
@@ -3570,6 +3713,10 @@ mod tests {
         assert_eq!(
             RrailTab::Inspector.drawer_tab_id(),
             "rrail-drawer-tab-inspector"
+        );
+        assert_eq!(
+            RrailTab::Plugins.drawer_tab_id(),
+            "rrail-drawer-tab-plugins"
         );
     }
 

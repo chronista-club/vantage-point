@@ -22,6 +22,7 @@ use gpui::{
 };
 
 use super::LinkClickHandler;
+use crate::ui::code_highlight::TokenKind;
 
 /// [`RichSelectableText`] のキーコンテキスト名。
 pub const RICH_TEXT_KEY_CONTEXT: &str = "VpRichSelectableText";
@@ -50,6 +51,8 @@ pub struct InlineStyle {
     pub strikethrough: bool,
     pub code: bool,
     pub is_link: bool,
+    /// シンタックスハイライトのトークン種別（`code_highlight::TokenKind as u8`、0 = なし）。
+    pub token: u8,
 }
 
 /// `RichText.text` 上のバイト範囲に対応するスタイルスパン。
@@ -209,6 +212,67 @@ pub struct RichRunPalette {
     pub link_color: Hsla,
     pub code_bg: Hsla,
     pub selection_bg: Hsla,
+    /// `InlineStyle::token` で引くトークン色（index 0 は未使用）。
+    pub token_colors: [Hsla; TokenKind::COUNT],
+}
+
+/// ファイル本文 + ハイライトスパンから、本文を一切変えない [`RichText`] を組み立てる（pure）。
+///
+/// `highlights` は昇順・非重複・UTF-8 境界上（`code_highlight` の不変条件）。隙間は `Plain`。
+/// `RichTextBuilder::finish` のような末尾空白の削除はしない（Copy 結果と選択範囲を原文と一致させる）。
+#[must_use]
+pub fn rich_text_from_highlights(text: &str, highlights: &[(Range<usize>, TokenKind)]) -> RichText {
+    let mut spans: Vec<RichSpan> = Vec::with_capacity(highlights.len() * 2 + 1);
+    let mut cursor = 0usize;
+    let mut push = |range: Range<usize>, token: u8| {
+        if range.start >= range.end {
+            return;
+        }
+        let style = InlineStyle {
+            token,
+            ..Default::default()
+        };
+        if let Some(last) = spans.last_mut()
+            && last.range.end == range.start
+            && last.style == style
+        {
+            last.range.end = range.end;
+        } else {
+            spans.push(RichSpan { range, style });
+        }
+    };
+    for (range, kind) in highlights {
+        let start = range.start.max(cursor).min(text.len());
+        let end = range.end.min(text.len());
+        if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            continue;
+        }
+        push(cursor..start, 0);
+        push(start..end, *kind as u8);
+        cursor = end;
+    }
+    push(cursor..text.len(), 0);
+    RichText {
+        text: text.to_string(),
+        spans,
+        links: Vec::new(),
+    }
+}
+
+/// `TokenKind` → `CreoTheme` の色（pure calculation）。ハードコード色を使わず、
+/// ライト／ダーク両テーマで読めるよう `*_text` 系のセマンティックトークンを使う。
+#[must_use]
+pub fn syntax_token_color(kind: TokenKind, theme: &CreoTheme) -> Hsla {
+    match kind {
+        TokenKind::Plain => to_hsla(theme.text_primary),
+        TokenKind::Comment => to_hsla(theme.text_tertiary),
+        TokenKind::Keyword => Hsla::from(readable_brand_text(theme, theme.surface_surface)),
+        TokenKind::TypeOrNode => to_hsla(theme.semantic_info_text),
+        TokenKind::AttributeKey => to_hsla(theme.text_secondary),
+        TokenKind::String => to_hsla(theme.semantic_success_text),
+        TokenKind::NumberOrLiteral | TokenKind::MacroOrTag => to_hsla(theme.semantic_warning_text),
+        TokenKind::Punctuation => to_hsla(theme.text_secondary),
+    }
 }
 
 #[inline]
@@ -294,9 +358,18 @@ pub fn compose_text_runs(
 
         let color = if style.is_link {
             palette.link_color
+        } else if style.token != 0 {
+            palette
+                .token_colors
+                .get(style.token as usize)
+                .copied()
+                .unwrap_or(palette.base_color)
         } else {
             palette.base_color
         };
+        if style.token == TokenKind::AttributeKey as u8 {
+            font.weight = FontWeight::MEDIUM;
+        }
 
         let background_color = if in_selection {
             Some(palette.selection_bg)
@@ -729,6 +802,9 @@ fn build_palette(
         link_color,
         code_bg,
         selection_bg,
+        token_colors: std::array::from_fn(|i| {
+            syntax_token_color(TokenKind::from_index(i as u8), theme)
+        }),
     }
 }
 
@@ -1079,7 +1155,45 @@ mod tests {
             link_color: hsla(0.6, 0.8, 0.6, 1.0),
             code_bg: hsla(0.0, 0.0, 0.2, 1.0),
             selection_bg: hsla(0.55, 0.9, 0.5, 0.3),
+            token_colors: [hsla(0.0, 0.0, 0.9, 1.0); TokenKind::COUNT],
         }
+    }
+
+    #[test]
+    fn rich_text_from_highlights_covers_text_exactly_and_tints_tokens() {
+        let text = "fn あ() {} // 日本語 ";
+        let hl = crate::ui::code_highlight::highlight_document(
+            crate::ui::code_highlight::Lang::Rust,
+            text,
+        );
+        let rich = rich_text_from_highlights(text, &hl);
+        assert_eq!(rich.text, text, "本文は変えない（末尾空白も保持）");
+        let mut prev = 0;
+        for sp in &rich.spans {
+            assert_eq!(sp.range.start, prev, "隙間なく連続");
+            prev = sp.range.end;
+        }
+        assert_eq!(prev, text.len());
+        assert!(
+            rich.spans
+                .iter()
+                .any(|s| s.style.token == TokenKind::Keyword as u8)
+        );
+        assert!(
+            rich.spans
+                .iter()
+                .any(|s| s.style.token == TokenKind::Comment as u8)
+        );
+
+        let mut palette = test_palette();
+        palette.token_colors[TokenKind::Keyword as usize] = hsla(0.1, 1.0, 0.5, 1.0);
+        let runs = compose_text_runs(&rich, 0..0, &palette);
+        assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), text.len());
+        assert_eq!(
+            runs[0].color,
+            hsla(0.1, 1.0, 0.5, 1.0),
+            "`fn` はキーワード色"
+        );
     }
 
     #[test]
