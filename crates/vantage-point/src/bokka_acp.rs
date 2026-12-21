@@ -58,7 +58,6 @@ const THINK_CLOSE: &str = "</think>";
 
 const STOPPED_RESPONSE_MSG: &str = "応答を停止しました";
 const EMPTY_RESPONSE_MSG: &str = "空の応答が返されました（思考ブロックのみ、または出力なし）";
-const MAX_PREFILL_WAIT_BYTES: usize = 4 * 1024;
 
 pub const SYSTEM_PROMPT: &str = "あなたは歩荷くん（Vantage Point に常駐するローカルアシスタント）です。\
 簡潔で丁寧な日本語で応答してください。設計の相談・手順の整理・メモの要約など、\
@@ -593,29 +592,73 @@ pub enum StreamSegment {
     Message(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum ThinkState {
-    /// 応答冒頭（prefill 型の `</think>` を確実に検出する区間）
-    #[default]
-    StartOfTurn,
-    /// `<think>` の内側
-    InThink,
-    /// 通常本文の中（リテラル `</think>` はそのまま本文として通す。新規 `<think>` のみ `InThink` へ）
-    InMessage,
+/// モデル名から prefill 型 `<think>`（応答が思考本文から始まり `</think>` で閉じる）か判定する。
+#[must_use]
+pub fn model_uses_prefill_think(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.contains("deepseek-r1")
+        || lower.contains("qwq")
+        || (lower.contains("qwen3") && !lower.contains("instruct"))
 }
 
-/// 分割チャンク・ASCII 大文字小文字・prefill 型 `</think>` に耐える 3 状態ストリーミング分離器。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ThinkState {
+    /// 通常本文の中（既定。1 トークン目から遅延ゼロで emit。リテラル `</think>` は保持）
+    #[default]
+    InMessage,
+    /// `<think>` の内側（または `with_prefill_think(true)` の冒頭）
+    InThink,
+}
+
+/// 分割チャンク・ASCII 大文字小文字・prefill 型 `</think>` に耐える 2 状態ストリーミング分離器。
 #[derive(Debug, Default)]
 pub struct ThinkSplitter {
     pending: String,
     state: ThinkState,
+    /// `with_prefill_think(true)` 直後など、`InThink` の先頭で明示 `<think>` が来たときに二重タグとして剥がすためのフラグ。
+    awaiting_optional_open: bool,
     stripped_leading: bool,
+    reasoning_separated: bool,
 }
 
 impl ThinkSplitter {
+    /// 通常モデル向け（最初から `InMessage` で開始し、1 トークン目から遅延ゼロで emit する）。
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_prefill_think(false)
+    }
+
+    /// `prefill` が `true` のときだけ `InThink` から開始し、`</think>` 出現までリアルタイムに `Thought` を配信する。
+    #[must_use]
+    pub fn with_prefill_think(prefill: bool) -> Self {
+        Self {
+            pending: String::new(),
+            state: if prefill {
+                ThinkState::InThink
+            } else {
+                ThinkState::InMessage
+            },
+            awaiting_optional_open: prefill,
+            stripped_leading: false,
+            reasoning_separated: false,
+        }
+    }
+
+    /// `delta.reasoning_content` を受信したときに呼び、サーバー側で思考が分離済みとみなして
+    /// `InMessage` へ遷移する（残余 `pending` は `Thought` 化せず `Message` として flush）。
+    pub fn mark_reasoning_separated(&mut self) -> Vec<StreamSegment> {
+        if self.reasoning_separated {
+            return Vec::new();
+        }
+        self.reasoning_separated = true;
+        self.state = ThinkState::InMessage;
+        self.awaiting_optional_open = false;
+        let mut out = Vec::new();
+        if !self.pending.is_empty() {
+            let msg = std::mem::take(&mut self.pending);
+            self.emit_message(&mut out, msg);
+        }
+        out
     }
 
     pub fn push(&mut self, delta: &str) -> Vec<StreamSegment> {
@@ -638,6 +681,34 @@ impl ThinkSplitter {
             }
             match self.state {
                 ThinkState::InThink => {
+                    if self.awaiting_optional_open {
+                        let trimmed_len = self.pending.len() - self.pending.trim_start().len();
+                        let lead = &self.pending[trimmed_len..];
+                        if lead.is_empty() {
+                            if flush {
+                                let thought = std::mem::take(&mut self.pending);
+                                self.awaiting_optional_open = false;
+                                push_segment(&mut out, true, thought);
+                            }
+                            break;
+                        }
+                        if lead.len() >= THINK_OPEN.len()
+                            && lead.as_bytes()[..THINK_OPEN.len()]
+                                .eq_ignore_ascii_case(THINK_OPEN.as_bytes())
+                        {
+                            self.pending.drain(..trimmed_len + THINK_OPEN.len());
+                            self.awaiting_optional_open = false;
+                            continue;
+                        }
+                        if !flush
+                            && lead.len() < THINK_OPEN.len()
+                            && THINK_OPEN.as_bytes()[..lead.len()]
+                                .eq_ignore_ascii_case(lead.as_bytes())
+                        {
+                            break;
+                        }
+                        self.awaiting_optional_open = false;
+                    }
                     if let Some(close_pos) = find_ascii_ci(&self.pending, THINK_CLOSE) {
                         let thought = self.pending[..close_pos].to_string();
                         self.pending.drain(..close_pos + THINK_CLOSE.len());
@@ -659,49 +730,6 @@ impl ThinkSplitter {
                         push_segment(&mut out, true, thought);
                     }
                     break;
-                }
-                ThinkState::StartOfTurn => {
-                    let open_pos = find_ascii_ci(&self.pending, THINK_OPEN);
-                    let close_pos = find_ascii_ci(&self.pending, THINK_CLOSE);
-                    match (open_pos, close_pos) {
-                        // prefill 型モデル: 開始 `<think>` より前に `</think>` が来たら直前までを思考として扱う
-                        (None, Some(cp)) => {
-                            let thought = self.pending[..cp].to_string();
-                            self.pending.drain(..cp + THINK_CLOSE.len());
-                            self.state = ThinkState::InMessage;
-                            self.stripped_leading = true;
-                            push_segment(&mut out, true, thought);
-                            continue;
-                        }
-                        (Some(op), Some(cp)) if cp < op => {
-                            let thought = self.pending[..cp].to_string();
-                            self.pending.drain(..cp + THINK_CLOSE.len());
-                            self.state = ThinkState::InMessage;
-                            self.stripped_leading = true;
-                            push_segment(&mut out, true, thought);
-                            continue;
-                        }
-                        (Some(op), _) => {
-                            let msg = self.pending[..op].to_string();
-                            self.pending.drain(..op + THINK_OPEN.len());
-                            self.state = ThinkState::InThink;
-                            self.emit_message(&mut out, msg);
-                            continue;
-                        }
-                        (None, None) => {
-                            if flush {
-                                let msg = std::mem::take(&mut self.pending);
-                                self.state = ThinkState::InMessage;
-                                self.emit_message(&mut out, msg);
-                                break;
-                            }
-                            if self.pending.len() >= MAX_PREFILL_WAIT_BYTES {
-                                self.state = ThinkState::InMessage;
-                                continue;
-                            }
-                            break;
-                        }
-                    }
                 }
                 ThinkState::InMessage => {
                     if let Some(op) = find_ascii_ci(&self.pending, THINK_OPEN) {
@@ -1019,6 +1047,7 @@ enum PromptOutcome {
 async fn stream_chat_completion(
     url: &str,
     body: &serde_json::Value,
+    prefill_think: bool,
     cancel: &CancellationToken,
     mut on_segment: impl FnMut(StreamSegment) -> Result<(), Error>,
 ) -> PromptOutcome {
@@ -1082,7 +1111,7 @@ async fn stream_chat_completion(
     }
 
     let mut parser = SseParser::new();
-    let mut splitter = ThinkSplitter::new();
+    let mut splitter = ThinkSplitter::with_prefill_think(prefill_think);
     let mut assistant_text = String::new();
     let mut total_bytes = 0usize;
     let mut truncated = false;
@@ -1125,6 +1154,17 @@ async fn stream_chat_completion(
                         truncated = true;
                         done = true;
                         break;
+                    }
+                    for seg in splitter.mark_reasoning_separated() {
+                        if let StreamSegment::Message(ref m) = seg {
+                            assistant_text.push_str(m);
+                        }
+                        if let Err(e) = on_segment(seg) {
+                            return PromptOutcome::Failed {
+                                assistant_text,
+                                error: format!("ACP 通知送信失敗: {e}"),
+                            };
+                        }
                     }
                     if let Err(e) = on_segment(StreamSegment::Thought(text)) {
                         return PromptOutcome::Failed {
@@ -1173,6 +1213,17 @@ async fn stream_chat_completion(
         for ev in parser.finish() {
             match ev {
                 SseEvent::Reasoning(text) => {
+                    for seg in splitter.mark_reasoning_separated() {
+                        if let StreamSegment::Message(ref m) = seg {
+                            assistant_text.push_str(m);
+                        }
+                        if let Err(e) = on_segment(seg) {
+                            return PromptOutcome::Failed {
+                                assistant_text,
+                                error: format!("ACP 通知送信失敗: {e}"),
+                            };
+                        }
+                    }
                     if let Err(e) = on_segment(StreamSegment::Thought(text)) {
                         return PromptOutcome::Failed {
                             assistant_text,
@@ -1500,10 +1551,12 @@ pub async fn run_with_transport(
                     };
 
                     let body = build_chat_request_body(&model, &history_snapshot);
-                    let outcome = stream_chat_completion(&url, &body, &cancel, |segment| {
-                        send_chunk(&cx_task, &sid, segment)
-                    })
-                    .await;
+                    let prefill_think = model_uses_prefill_think(&model);
+                    let outcome =
+                        stream_chat_completion(&url, &body, prefill_think, &cancel, |segment| {
+                            send_chunk(&cx_task, &sid, segment)
+                        })
+                        .await;
 
                     let (assistant_msg, response) = if cancel.is_cancelled() {
                         let assistant_text = match outcome {
@@ -1776,8 +1829,17 @@ mod tests {
             ]
         );
 
-        // prefill 型（先頭 <think> なし、</think> のみ）
+        // 通常モデル（既定 InMessage）は 1 チャンク目から遅延ゼロで Message を即 emit する
         let mut s = ThinkSplitter::new();
+        let first = s.push("こんにちは");
+        assert_eq!(
+            first,
+            vec![StreamSegment::Message("こんにちは".to_string())]
+        );
+        assert!(s.finish().is_empty());
+
+        // prefill 型（with_prefill_think(true)）は先頭から InThink としてトークン分割・</think>・本文を分離
+        let mut s = ThinkSplitter::with_prefill_think(true);
         let mut segs = Vec::new();
         segs.extend(s.push("内部推論</TH"));
         segs.extend(s.push("INK>回答します"));
@@ -1790,8 +1852,8 @@ mod tests {
             ]
         );
 
-        // 実トークン単位分割（prefill 型 `</think>` — 冒頭でタグ無しトークンが続いてから `</think>`）
-        let mut s = ThinkSplitter::new();
+        // 実トークン単位分割（prefill 型 `</think>`）
+        let mut s = ThinkSplitter::with_prefill_think(true);
         let mut segs = Vec::new();
         for chunk in ["まず", "考える", "</think>", "結論"] {
             segs.extend(s.push(chunk));
@@ -1804,6 +1866,46 @@ mod tests {
                 StreamSegment::Message("結論".to_string()),
             ]
         );
+
+        // mark_reasoning_separated() 後は残余 pending を Message として flush し、以降の delta.content も即 Message
+        let mut s = ThinkSplitter::with_prefill_think(true);
+        let flushed = s.mark_reasoning_separated();
+        assert!(flushed.is_empty());
+        assert_eq!(
+            s.push("本文トークン"),
+            vec![StreamSegment::Message("本文トークン".to_string())]
+        );
+        let mut s2 = ThinkSplitter::with_prefill_think(true);
+        let _ = s2.push("</th");
+        let flushed2 = s2.mark_reasoning_separated();
+        assert_eq!(flushed2, vec![StreamSegment::Message("</th".to_string())]);
+        assert_eq!(
+            s2.push("続き"),
+            vec![StreamSegment::Message("続き".to_string())]
+        );
+
+        // prefill 型モデルが明示 `<think>` を付けても二重タグを剥がして Thought 化する
+        let mut s = ThinkSplitter::with_prefill_think(true);
+        let mut segs = Vec::new();
+        for chunk in ["<thi", "nk>考える</th", "ink>こんにちは"] {
+            segs.extend(s.push(chunk));
+        }
+        segs.extend(s.finish());
+        assert_eq!(
+            coalesce(segs),
+            vec![
+                StreamSegment::Thought("考える".to_string()),
+                StreamSegment::Message("こんにちは".to_string()),
+            ]
+        );
+
+        // model_uses_prefill_think 判定
+        assert!(!model_uses_prefill_think("plamo-3-8b-chat"));
+        assert!(!model_uses_prefill_think("qwen3-8b-instruct"));
+        assert!(!model_uses_prefill_think("Qwen3-Instruct"));
+        assert!(model_uses_prefill_think("deepseek-r1-distill-qwen-7b"));
+        assert!(model_uses_prefill_think("qwq-32b"));
+        assert!(model_uses_prefill_think("qwen3-8b"));
 
         // 通常本文（InMessage）に入った後のリテラル `</think>` は Thought にせずそのまま本文として通す
         let mut s = ThinkSplitter::new();
@@ -2137,7 +2239,7 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
                 .await;
             let _ = sock
-                .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"<think>start\"}}]}\n\n")
+                .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"start\"}}]}\n\n")
                 .await;
             let _ = sock.flush().await;
             // クライアント中断まで接続を維持する
