@@ -1,12 +1,12 @@
-//! Lanes sidebar panel — 4 層の空間モデル（design 97）:
-//! - ① `1×8` ピンストリップ + 1 行フォーカス帯（`#1..#8` ピン枠。`⌘1..8` / MIDI ジャンプ、空き枠 `+` 割当、ホバー時の `✕` 解除）
-//! - ② `ATLASES` 昇格層（位置固定・単一共通スクロール上段、0 件なら非表示）: Creo Atlas に紐付けた兄弟 Repo を
+//! Lanes sidebar panel — 3 層の空間モデル（design 97、Pin ストリップはタイトルバー中央に統合）:
+//! - ① `ATLASES` 昇格層（位置固定・単一共通スクロール上段、0 件なら非表示）: Creo Atlas に紐付けた兄弟 Repo を
 //!   稼働中 `●`（Selected 時はツリー展開、非選択は root 1 行）・停止中 `○`（1 行 + `▶`）の別なく同じグループ枠に束ね、
-//!   見出し右端の `Actions` からその場でインラインドロワーを開閉する
-//! - ③ `PROCs` 主リスト（単一共通スクロール下段・常時展開）: 未昇格の全稼働 Repo。ピン → needs_you →
+//!   最小 Pin 番号順 → `atlas-order` 順で並べる。見出し右端の `Actions` からその場でインラインドロワーを開閉し、
+//!   Sub レポは既定折りたたみ（`active` / `working` / `needs_you` は自動展開）
+//! - ② `PROCs` 主リスト（単一共通スクロール下段・常時展開）: 未昇格の全稼働 Repo。ピン → needs_you →
 //!   熱対流の順、ホバー中は並びを凍結し、席替えは vp-rhythm 半拍（既定 363ms、`rhythm.bpm` に連動）の
 //!   FLIP グライド。選択中の Repo は定位置のまま **Selected カード**として開き、非選択の Repo は root 行 1 本に畳む
-//! - ④ `PAUSED` 引き出し（既定は閉）: 未昇格の停止中 Repo
+//! - ③ `PAUSED` 引き出し（既定は閉）: 未昇格の停止中 Repo
 //!
 //! 全層で「選択中の 1 lane だけが通電して光る」（通電ネオン ON / 消灯ネオン管、[`super::lanes_layers`]）。
 
@@ -29,19 +29,15 @@ use gpui::{
 
 use super::VpShell;
 use super::ambient_path::{AmbientFlowActivity, AmbientTuning};
-use super::devices_panel::{
-    PIN_SLOT_COUNT, PinLaneTarget, PinSettings, resolve_assignable_lane, restore_pin_settings,
-};
+use super::devices_panel::{PIN_SLOT_COUNT, PinLaneTarget, PinSettings, restore_pin_settings};
 pub use super::devices_panel::{first_free_pin_slot, pin_number_of, pin_number_of_target};
 use super::editor_host::EditorMetrics;
 use super::lanes_layers::{
     CHILD_DOTS_MAX, ChildDotTone, ChildDotsSummary, DOT_SELECTION_RING_OUTSET_PX, FLIP_FRAME,
-    FlipTrack, MeasuredRow, NEON_OFF_FILL_ALPHA, NEON_OFF_META_ALPHA, NEON_OFF_OUTLINE_ALPHA,
-    NeonState, PinBorderTone, PinReadout, ProcessingSortKey, TailAlpha, VSpan, apply_frozen_order,
-    capped_count_and_overflow, child_dot_tone, compute_flip_starts, display_repo_name,
-    dot_ring_stub_drop, dot_selection_ring_diameter, lane_neon, lane_order_key,
-    next_hovered_pin_slot, order_processing_repos, pin_border_tone_alpha,
-    pin_deck_cell_border_tone, pin_icon_alpha, pin_monogram, pin_readout_word, resolve_pin_readout,
+    FlipTrack, MeasuredRow, NEON_OFF_FILL_ALPHA, NEON_OFF_OUTLINE_ALPHA, NeonState,
+    ProcessingSortKey, TailAlpha, VSpan, apply_frozen_order, capped_count_and_overflow,
+    child_dot_tone, compute_flip_starts, display_repo_name, dot_ring_stub_drop,
+    dot_selection_ring_diameter, lane_neon, lane_order_key, order_processing_repos, pin_monogram,
     reveal_scroll_offset, session_chips, sub_status_tokens, tail_alpha, visible_dots_and_overflow,
 };
 use super::lanes_tree::{
@@ -711,7 +707,7 @@ pub(crate) struct ProcessingOrderInputs<'a> {
 }
 
 /// Repo が持つピンの最小番号（`1..=8`）。
-fn min_pin_slot_of_repo(pins: &PinSettings, repo_path: &str) -> Option<usize> {
+pub(crate) fn min_pin_slot_of_repo(pins: &PinSettings, repo_path: &str) -> Option<usize> {
     pins.slots
         .iter()
         .take(PIN_SLOT_COUNT)
@@ -1109,8 +1105,8 @@ pub(crate) struct LanesPanelState {
     pending_local_url_reqs: HashMap<String, LocalUrlReqMeta>,
     next_local_url_req: u64,
     pub(crate) spatial: RefCell<LanesSpatialState>,
-    /// 1×8 ピンストリップでホバー中のスロット（0 始まり）。フォーカス帯と `✕` の出し分けに使う。
-    pub(crate) hovered_pin_slot: Option<usize>,
+    /// Atlas グループごとに手動展開している Sub レポ折りたたみ枠（グループ鍵の集合）。
+    pub(crate) expanded_sub_repo_groups: HashSet<String>,
 }
 
 impl LanesPanelState {
@@ -1178,15 +1174,19 @@ impl LanesPanelState {
             pending_local_url_reqs: HashMap::new(),
             next_local_url_req: 1,
             spatial: RefCell::new(LanesSpatialState::new()),
-            hovered_pin_slot: None,
+            expanded_sub_repo_groups: HashSet::new(),
         }
     }
 
-    /// ピンストリップのホバーを忘れる（action）。セクション切替・サイドバー開閉でデッキが描かれなくなると、
-    /// セルの `on_hover(false)` は届かない（gpui の hover は描かれている要素の出入りでしか発火しない）。
-    /// 残すと次に開いた時に `✕` が出たまま・フォーカス帯が古いスロットを指したままになる。
-    pub(crate) fn forget_pin_hover(&mut self) {
-        self.hovered_pin_slot = None;
+    pub(crate) fn toggle_sub_repo_group(&mut self, key: &str) {
+        if !self.expanded_sub_repo_groups.remove(key) {
+            self.expanded_sub_repo_groups.insert(key.to_string());
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn is_sub_repo_group_expanded(&self, key: &str) -> bool {
+        self.expanded_sub_repo_groups.contains(key)
     }
 
     pub(crate) fn clear_confirmations(&mut self) {
@@ -3219,7 +3219,7 @@ fn micro_ground_icon_btn(
     el
 }
 
-fn pin_shortcut_hint(number: usize) -> String {
+pub(crate) fn pin_shortcut_hint(number: usize) -> String {
     #[cfg(target_os = "macos")]
     {
         format!("⌘{number}")
@@ -3230,28 +3230,9 @@ fn pin_shortcut_hint(number: usize) -> String {
     }
 }
 
-/// ピン先の状態文字列（`live_status` の text。lane が無ければ `idle`）。セルの枠色とフォーカス帯の
-/// 状態語が同じ入力から決まるように 1 か所にまとめる。
-fn pin_slot_status_text(
-    shell: &VpShell,
-    target: &PinLaneTarget,
-    live_lane: Option<&LaneInfo>,
-) -> &'static str {
-    live_lane.map_or("idle", |lane| {
-        let awaiting = shell
-            .ui
-            .sidebar_state
-            .awaiting_input
-            .get(&target.address)
-            .copied()
-            .unwrap_or(false);
-        live_status(shell, lane, awaiting).text
-    })
-}
-
 /// ピン先の Repo 表示名（モノグラム用）。`.vp.kdl` の `name` があればそれ、無ければ
 /// [`pin_display_parts`] の Repo 側（root ピンは 1 つ目、sub-lane ピンは 2 つ目）。
-fn pin_repo_display_name(
+pub(crate) fn pin_repo_display_name(
     badge: &super::repo_icon::RepoBadge,
     parts: (String, Option<String>),
     is_root: bool,
@@ -3268,39 +3249,36 @@ fn pin_repo_display_name(
 }
 
 /// セル中央の Repo アイコン（`.vp.kdl` の画像 / 組み込み / Luau。無ければモノグラム）+ sub-lane の
-/// `S` バッジ。`alpha` は非選択時の控えめさ（[`pin_icon_alpha`]）。
-fn render_pin_cell_icon(
+/// `S` バッジ。`alpha` は選択状態に応じた控えめさ。
+pub(crate) fn render_pin_cell_icon(
     badge: &super::repo_icon::RepoBadge,
     monogram_source: &str,
     icon_ctx: &RepoIconCtx,
+    icon_px: f32,
     is_sub: bool,
     alpha: f32,
     theme: &creo_ui_gpui::CreoTheme,
 ) -> AnyElement {
-    let icon = repo_icon_element(
-        badge,
-        PIN_CELL_ICON_PX,
-        to_rgba(theme.text_secondary),
-        icon_ctx,
-    )
-    .unwrap_or_else(|| {
-        div()
-            .size(logical_px(PIN_CELL_ICON_PX))
-            .rounded(logical_px(tokens::RADIUS_XS))
-            .bg(to_rgba(theme.surface_bg_emphasis))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(logical_px(11.0))
-            .line_height(logical_px(12.0))
-            .font_weight(gpui::FontWeight::BOLD)
-            .text_color(to_rgba(theme.text_secondary))
-            .child(SharedString::from(pin_monogram(monogram_source)))
-            .into_any_element()
-    });
+    let monogram_font = (icon_px * 0.55).max(8.0);
+    let icon = repo_icon_element(badge, icon_px, to_rgba(theme.text_secondary), icon_ctx)
+        .unwrap_or_else(|| {
+            div()
+                .size(logical_px(icon_px))
+                .rounded(logical_px(tokens::RADIUS_XS))
+                .bg(to_rgba(theme.surface_bg_emphasis))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(logical_px(monogram_font))
+                .line_height(logical_px(monogram_font + 1.0))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(to_rgba(theme.text_secondary))
+                .child(SharedString::from(pin_monogram(monogram_source)))
+                .into_any_element()
+        });
     let mut holder = div()
         .relative()
-        .size(logical_px(PIN_CELL_ICON_PX))
+        .size(logical_px(icon_px))
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -3312,10 +3290,10 @@ fn render_pin_cell_icon(
         holder = holder.child(
             div()
                 .absolute()
-                .right(logical_px(-3.0))
-                .bottom(logical_px(-3.0))
-                .w(logical_px(9.0))
-                .h(logical_px(9.0))
+                .right(logical_px(-2.5))
+                .bottom(logical_px(-2.5))
+                .w(logical_px(8.0))
+                .h(logical_px(8.0))
                 .rounded(logical_px(2.0))
                 .bg(to_rgba(theme.surface_bg_emphasis))
                 .border_1()
@@ -3323,465 +3301,14 @@ fn render_pin_cell_icon(
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(logical_px(6.5))
-                .line_height(logical_px(7.0))
+                .text_size(logical_px(6.0))
+                .line_height(logical_px(6.5))
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(to_rgba(theme.text_primary))
                 .child("S"),
         );
     }
     holder.into_any_element()
-}
-
-/// `#1..#8` の 1×8 ストリップのセルの一辺のアイコン（pt）。
-const PIN_CELL_ICON_PX: f32 = 20.0;
-/// 1×8 ストリップのセルの高さ（下辺の 2px バーを含む）。
-const PIN_CELL_HEIGHT_PX: f32 = 36.0;
-
-/// 外枠の状態をテーマ色に写す。
-fn pin_border_color(
-    tone: PinBorderTone,
-    active: bool,
-    theme: &creo_ui_gpui::CreoTheme,
-) -> gpui::Rgba {
-    let base = match tone {
-        PinBorderTone::NeedsYou => theme.semantic_error,
-        PinBorderTone::Working => theme.semantic_info,
-        PinBorderTone::Ready => theme.semantic_success,
-        PinBorderTone::ActiveIdle => theme.surface_border,
-        PinBorderTone::InactiveIdle | PinBorderTone::Offline => theme.surface_border_subtle,
-    };
-    to_rgba(base).alpha(pin_border_tone_alpha(tone, active))
-}
-
-/// セルのホバー出入りで `hovered_pin_slot` を更新する（変わった時だけ再描画）。
-fn on_pin_cell_hover(shell: &mut VpShell, slot: usize, entered: bool, cx: &mut Context<VpShell>) {
-    let next = next_hovered_pin_slot(shell.lanes_panel.hovered_pin_slot, slot, entered);
-    if next != shell.lanes_panel.hovered_pin_slot {
-        shell.lanes_panel.hovered_pin_slot = next;
-        cx.notify();
-    }
-}
-
-/// 左上の極小トラック番号 `1..8`。
-fn render_pin_cell_number(number: usize, color: gpui::Rgba) -> gpui::Div {
-    div()
-        .absolute()
-        .top(logical_px(1.0))
-        .left(logical_px(3.0))
-        .text_size(logical_px(8.0))
-        .line_height(logical_px(10.0))
-        .font_weight(gpui::FontWeight::BOLD)
-        .text_color(color)
-        .child(SharedString::from(number.to_string()))
-}
-
-fn render_pin_deck_cell(
-    shell: &VpShell,
-    pins: &PinSettings,
-    slot: usize,
-    has_assignable: bool,
-    cx: &mut Context<VpShell>,
-) -> AnyElement {
-    let theme = cx.creo_theme();
-    let number = slot + 1;
-    let target = pins.slots.get(slot).and_then(Option::as_ref);
-    let slot_state = inspect_pin_deck_slot(
-        &shell.ui.sidebar_state,
-        &shell.ui.wire_unread_counts,
-        target,
-    );
-    let pin_hex = pins
-        .colors
-        .get(slot)
-        .map(String::as_str)
-        .unwrap_or("#3b82f6");
-    let pin_solid = parse_hex_rgba(pin_hex, 1.0);
-    let pin_dim = parse_hex_rgba(pin_hex, 0.28);
-    let hover_bg = to_rgba(theme.surface_bg_emphasis);
-    let is_hovered = shell.lanes_panel.hovered_pin_slot == Some(slot);
-    let bar = |color: gpui::Rgba| div().w_full().h(logical_px(2.0)).flex_shrink_0().bg(color);
-
-    match target {
-        Some(target) => {
-            let is_offline = slot_state.status == PinDeckSlotStatus::Offline;
-            let is_active = slot_state.is_active;
-            let parts =
-                pin_display_parts(&shell.ui.sidebar_state, &shell.ui_focused_session, target);
-            let aria_label_text =
-                pin_display_label(&shell.ui.sidebar_state, &shell.ui_focused_session, target);
-            let shortcut = pin_shortcut_hint(number);
-            let live_lane =
-                super::midi_navigation::find_available_pin_lane(&shell.ui.sidebar_state, target);
-            let wire_unread = shell
-                .ui
-                .wire_unread_counts
-                .get(&target.address)
-                .copied()
-                .unwrap_or(0);
-            let neon = lane_neon(is_active, slot_state.needs_you, wire_unread);
-            let status_text = pin_slot_status_text(shell, target, live_lane);
-            let state_word = pin_readout_word(
-                is_offline,
-                slot_state.needs_you,
-                slot_state.working,
-                status_text,
-            );
-            let border_tone = pin_deck_cell_border_tone(
-                is_offline,
-                slot_state.needs_you,
-                slot_state.working,
-                status_text,
-                neon.is_on(),
-            );
-            let is_root = lane_target_is_root(live_lane, &target.address);
-            let badge = shell.repo_badge(&target.path);
-            let monogram_source = pin_repo_display_name(&badge, parts, is_root);
-            let icon_state = if is_offline {
-                IconState::Paused
-            } else if slot_state.needs_you {
-                IconState::NeedsYou
-            } else if slot_state.working {
-                IconState::Working
-            } else {
-                IconState::Idle
-            };
-            // ストリップのアイコンは静止（拍は外枠・フォーカス帯に任せ、8 個が同時に脈打たないように）
-            let icon_ctx = RepoIconCtx::new(
-                &theme,
-                icon_state,
-                repo_sub_lane_count(&shell.ui.sidebar_state, &target.path),
-                neon.is_on(),
-                IconRhythm::STILL,
-            );
-            let icon = render_pin_cell_icon(
-                &badge,
-                &monogram_source,
-                &icon_ctx,
-                !is_root,
-                pin_icon_alpha(neon.is_on() || is_hovered),
-                &theme,
-            );
-
-            let mut jump_btn = div()
-                .id(SharedString::from(format!("pin-deck-slot-{number}")))
-                .role(Role::Button)
-                .aria_label(SharedString::from(if is_offline {
-                    format!("Pin #{number}: {aria_label_text} (offline)")
-                } else {
-                    format!("Pin #{number}: {aria_label_text} — {state_word} ({shortcut})")
-                }))
-                .flex_1()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon);
-            if !is_offline {
-                jump_btn =
-                    jump_btn
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                            shell
-                                .lanes_panel
-                                .spatial
-                                .borrow_mut()
-                                .cancel_pending_focus();
-                            shell.select_pin_by_number(number, cx);
-                        }));
-            }
-
-            let cell_bg = if neon.is_on() {
-                to_rgba(theme.surface_bg_emphasis)
-            } else {
-                to_rgba(theme.surface_bg_subtle).alpha(NEON_OFF_FILL_ALPHA)
-            };
-            let number_color = if neon.is_on() {
-                pin_solid
-            } else {
-                to_rgba(theme.text_tertiary).alpha(neon.meta_alpha())
-            };
-            let preheat_bg = to_rgba(theme.surface_bg_emphasis).alpha(NEON_PREHEAT_BG_ALPHA);
-            let mut cell = div()
-                .id(SharedString::from(format!("pin-deck-cell-{number}")))
-                .relative()
-                .flex_1()
-                .min_w_0()
-                .h(logical_px(PIN_CELL_HEIGHT_PX))
-                .rounded(logical_px(tokens::RADIUS_XS))
-                .overflow_hidden()
-                .bg(cell_bg)
-                .border_1()
-                .border_color(pin_border_color(border_tone, neon.is_on(), &theme))
-                .flex()
-                .flex_col()
-                .on_hover(cx.listener(move |shell, hovered: &bool, _win, cx| {
-                    on_pin_cell_hover(shell, slot, *hovered, cx);
-                }))
-                .child(jump_btn)
-                .child(bar(if is_offline || !neon.is_on() {
-                    pin_dim
-                } else {
-                    pin_solid
-                }))
-                .child(render_pin_cell_number(number, number_color));
-
-            // 解除 `✕` はホバー中だけ右上に出す（状態は外枠が担うので右上に常設の印は置かない）。
-            // occlude しない: ✕ に乗った時にセルの hover が外れて ✕ が消える、を起こさないため。
-            // jump への伝播は mouse down / click の stop_propagation で止める。
-            if is_hovered {
-                cell = cell.child(
-                    div()
-                        .id(SharedString::from(format!("pin-deck-clear-{number}")))
-                        .role(Role::Button)
-                        .aria_label(SharedString::from(format!("Unpin #{number}")))
-                        .absolute()
-                        .top(logical_px(1.0))
-                        .right(logical_px(1.0))
-                        .w(logical_px(12.0))
-                        .h(logical_px(12.0))
-                        .rounded(logical_px(2.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_size(logical_px(8.5))
-                        .line_height(logical_px(10.0))
-                        .text_color(to_rgba(theme.text_tertiary))
-                        .hover(move |s| s.bg(hover_bg).text_color(to_rgba(theme.text_primary)))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                            cx.stop_propagation();
-                            shell
-                                .lanes_panel
-                                .spatial
-                                .borrow_mut()
-                                .refresh_processings_order();
-                            shell.set_midi_pin(slot, None, cx);
-                        }))
-                        .child("✕"),
-                );
-            }
-            if !neon.is_on() && !is_offline {
-                // ホバーでガラス管が半段ふわっと予熱（枠は状態色のまま）
-                cell = cell.hover(move |s| s.bg(preheat_bg));
-            }
-            if is_offline {
-                cell = cell.opacity(0.45);
-            }
-            cell.into_any_element()
-        }
-        None => {
-            let mut empty_btn = div()
-                .id(SharedString::from(format!("pin-deck-empty-{number}")))
-                .role(Role::Button)
-                .aria_label(SharedString::from(format!(
-                    "Assign active lane to Pin #{number}"
-                )))
-                .flex_1()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .text_size(logical_px(12.0))
-                        .line_height(logical_px(14.0))
-                        .text_color(to_rgba(theme.text_tertiary))
-                        .child("+"),
-                );
-            if has_assignable {
-                empty_btn = empty_btn
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                        shell.assign_active_lane_to_pin(number, cx);
-                    }));
-            } else {
-                empty_btn = empty_btn.opacity(0.45);
-            }
-
-            div()
-                .id(SharedString::from(format!("pin-deck-cell-{number}")))
-                .relative()
-                .flex_1()
-                .min_w_0()
-                .h(logical_px(PIN_CELL_HEIGHT_PX))
-                .rounded(logical_px(tokens::RADIUS_XS))
-                .overflow_hidden()
-                .border_1()
-                .border_color(to_rgba(theme.surface_border_subtle))
-                .flex()
-                .flex_col()
-                .on_hover(cx.listener(move |shell, hovered: &bool, _win, cx| {
-                    on_pin_cell_hover(shell, slot, *hovered, cx);
-                }))
-                .child(empty_btn)
-                .child(bar(pin_dim))
-                .child(render_pin_cell_number(number, to_rgba(theme.text_tertiary)))
-                .into_any_element()
-        }
-    }
-}
-
-/// ストリップ直下の 1 行フォーカス帯。ホバー中のスロット → 選択中のピン → ガイドの順で 1 つだけ出す。
-/// ピンが無くホバーも無い時は `None`（帯ごと出さない）。
-fn render_pin_readout(
-    shell: &VpShell,
-    pins: &PinSettings,
-    has_assignable: bool,
-    cx: &mut Context<VpShell>,
-) -> Option<AnyElement> {
-    let theme = cx.creo_theme();
-    let slot_targets: Vec<Option<&PinLaneTarget>> = (0..PIN_SLOT_COUNT)
-        .map(|slot| pins.slots.get(slot).and_then(Option::as_ref))
-        .collect();
-    let filled: Vec<bool> = slot_targets.iter().map(Option::is_some).collect();
-    let active = slot_targets.iter().position(|target| {
-        target.is_some()
-            && inspect_pin_deck_slot(
-                &shell.ui.sidebar_state,
-                &shell.ui.wire_unread_counts,
-                *target,
-            )
-            .is_active
-    });
-    let readout = resolve_pin_readout(shell.lanes_panel.hovered_pin_slot, active, &filled);
-    let pin_color = |slot: usize| {
-        parse_hex_rgba(
-            pins.colors
-                .get(slot)
-                .map(String::as_str)
-                .unwrap_or("#3b82f6"),
-            1.0,
-        )
-    };
-    let row = || {
-        div()
-            .id("lanes-pin-readout")
-            .w_full()
-            .min_w_0()
-            .h(logical_px(16.0))
-            .px(logical_px(2.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(logical_px(4.0))
-            .text_size(logical_px(10.0))
-            .line_height(logical_px(14.0))
-    };
-    let number_el = |slot: usize, color: gpui::Rgba| {
-        div()
-            .flex_shrink_0()
-            .font_weight(gpui::FontWeight::BOLD)
-            .text_color(color)
-            .child(SharedString::from(format!("#{}", slot + 1)))
-    };
-    let label_el = |text: String, color: gpui::Rgba| {
-        div()
-            .flex_1()
-            .min_w_0()
-            .truncate()
-            .text_color(color)
-            .child(SharedString::from(text))
-    };
-
-    let el = match readout {
-        PinReadout::Hidden => return None,
-        PinReadout::Guide => row().child(label_el(
-            format!("{}–8 でジャンプ ・ ホバーで詳細", pin_shortcut_hint(1)),
-            to_rgba(theme.text_tertiary).alpha(NEON_OFF_META_ALPHA),
-        )),
-        PinReadout::EmptySlot { slot } => row()
-            .child(number_el(slot, to_rgba(theme.text_tertiary)))
-            .child(label_el(
-                if has_assignable {
-                    "アクティブ Lane をピン留め".to_string()
-                } else {
-                    "ピン留めできる Lane がありません".to_string()
-                },
-                to_rgba(theme.text_tertiary),
-            )),
-        PinReadout::Pinned { slot } => {
-            let target = slot_targets.get(slot).copied().flatten()?;
-            let slot_state = inspect_pin_deck_slot(
-                &shell.ui.sidebar_state,
-                &shell.ui.wire_unread_counts,
-                Some(target),
-            );
-            let is_offline = slot_state.status == PinDeckSlotStatus::Offline;
-            let live_lane =
-                super::midi_navigation::find_available_pin_lane(&shell.ui.sidebar_state, target);
-            let word = pin_readout_word(
-                is_offline,
-                slot_state.needs_you,
-                slot_state.working,
-                pin_slot_status_text(shell, target, live_lane),
-            );
-            let word_color = match word {
-                "you" => to_rgba(theme.semantic_error),
-                "run" => to_rgba(theme.semantic_info),
-                "ready" => to_rgba(theme.semantic_success),
-                _ => to_rgba(theme.text_tertiary),
-            };
-            let label =
-                pin_display_label(&shell.ui.sidebar_state, &shell.ui_focused_session, target);
-            row()
-                .child(number_el(slot, pin_color(slot)))
-                .child(label_el(
-                    label,
-                    if is_offline {
-                        to_rgba(theme.text_tertiary)
-                    } else {
-                        to_rgba(theme.text_primary)
-                    },
-                ))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(word_color)
-                        .child(SharedString::from(word)),
-                )
-        }
-    };
-    Some(el.into_any_element())
-}
-
-/// `#1..#8` のピンデッキ: nanoKONTROL2 の 8 トラックと左から 1:1 の 1×8 アイコンストリップ +
-/// 直下の 1 行フォーカス帯。
-fn render_pin_deck(shell: &VpShell, pins: &PinSettings, cx: &mut Context<VpShell>) -> AnyElement {
-    let theme = cx.creo_theme();
-    let has_assignable = resolve_assignable_lane(shell).is_some();
-
-    let strip = div()
-        .w_full()
-        .flex()
-        .flex_row()
-        .gap(logical_px(3.0))
-        .children(
-            (0..PIN_SLOT_COUNT)
-                .map(|slot| render_pin_deck_cell(shell, pins, slot, has_assignable, cx)),
-        );
-    let readout = render_pin_readout(shell, pins, has_assignable, cx);
-
-    div()
-        .id("lanes-pin-deck")
-        .w_full()
-        .flex_shrink_0()
-        .px(logical_px(tokens::SPACING_S))
-        .py(logical_px(tokens::SPACING_XS))
-        .border_b_1()
-        .border_color(to_rgba(theme.surface_border_subtle))
-        .flex()
-        .flex_col()
-        .gap(logical_px(3.0))
-        .child(strip)
-        .children(readout)
-        .into_any_element()
 }
 
 fn render_lane_pin_action(
@@ -7179,7 +6706,7 @@ fn render_atlas_group_card(
         }))
         .flex_1()
         .min_w_0()
-        .h(logical_px(26.0))
+        .h(logical_px(24.0))
         .px(logical_px(4.0))
         .rounded(logical_px(tokens::RADIUS_XS))
         .flex()
@@ -7201,10 +6728,10 @@ fn render_atlas_group_card(
         .child(
             div()
                 .min_w_0()
-                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                .line_height(logical_px(14.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(to_rgba(theme.text_primary))
+                .text_size(logical_px(11.0))
+                .line_height(logical_px(13.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(to_rgba(theme.text_secondary))
                 .truncate()
                 .child(SharedString::from(group.identity.name.clone())),
         )
@@ -7355,13 +6882,119 @@ fn render_atlas_group_card(
         ));
     }
 
-    let visible = super::lanes_atlases::visible_atlas_members(
-        group,
-        is_collapsed,
-        selected_path,
-        opts.expanded_key,
-    );
-    if !visible.is_empty() {
+    let render_member = |member_idx: usize,
+                         member: &super::lanes_atlases::AtlasMember,
+                         cx: &mut Context<VpShell>|
+     -> AnyElement {
+        let member_path = member.repo().path.clone();
+        let primary_hint = opts
+            .repo_specs
+            .get(&member_path)
+            .and_then(|specs| super::lanes_atlases::primary_atlas_hint(&key, specs, catalog));
+        let scope = RowScope {
+            scope: &member_id_scope,
+            primary_hint: primary_hint.as_deref(),
+            row_idx: member_idx,
+        };
+        let member_el = match member {
+            super::lanes_atlases::AtlasMember::Running(proc_group) => {
+                // Selected を開かない枠では、選択中の Repo も 1 行のコンパクト行
+                let view_selected = if expands_here { selected_path } else { None };
+                match (
+                    processings_group_view(proc_group, view_selected),
+                    opts.selected,
+                ) {
+                    (ProcessingGroupView::Selected, Some(focus)) => render_focus_repo_card(
+                        shell,
+                        focus,
+                        FocusCardRenderOpts {
+                            focus_gen: opts.focus_gen,
+                            tree_expanded: opts.tree_expanded,
+                            in_atlas: true,
+                            scope,
+                            pins: opts.pins,
+                            first_free_pin: opts.first_free_pin,
+                            metrics: opts.metrics,
+                            reduced_motion: opts.reduced_motion,
+                        },
+                        cx,
+                    ),
+                    (ProcessingGroupView::RootOnly(idx), _) => match proc_group.rows.get(idx) {
+                        Some(row) => render_flat_current_row(
+                            shell,
+                            scope,
+                            row,
+                            opts.pins,
+                            opts.first_free_pin,
+                            opts.metrics,
+                            cx,
+                        ),
+                        None => div().into_any_element(),
+                    },
+                    (ProcessingGroupView::Selected, None) => div().into_any_element(),
+                }
+            }
+            super::lanes_atlases::AtlasMember::Paused(paused_repo) => render_paused_repo_row(
+                shell,
+                scope,
+                &member_id_scope,
+                member_idx,
+                paused_repo,
+                opts.metrics.repo_icon_size,
+                cx,
+            ),
+        };
+        // この枠の中で Repo を選んだら、その枠で Selected を開く（行の on_click → select_lane の後に届く）
+        let click_key = key.clone();
+        let click_path = member_path.clone();
+        div()
+            .id(SharedString::from(format!(
+                "atlas-member-{key}-{member_path}"
+            )))
+            .w_full()
+            .min_w_0()
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                shell
+                    .lanes_panel
+                    .atlases
+                    .remember_frame_click(&click_key, &click_path);
+                cx.notify();
+            }))
+            .child(member_el)
+            .into_any_element()
+    };
+
+    if is_collapsed {
+        let visible = super::lanes_atlases::visible_atlas_members(
+            group,
+            true,
+            selected_path,
+            opts.expanded_key,
+        );
+        if !visible.is_empty() {
+            let mut body = div()
+                .w_full()
+                .min_w_0()
+                .px(logical_px(3.0))
+                .pb(logical_px(3.0))
+                .flex()
+                .flex_col()
+                .gap(logical_px(2.0));
+            for (member_idx, member) in visible.into_iter().enumerate() {
+                body = body.child(render_member(member_idx, member, cx));
+            }
+            frame = frame.child(body);
+        }
+    } else if !group.members.is_empty() {
+        let display = super::lanes_atlases::resolve_atlas_group_display(
+            group,
+            opts.pins,
+            selected_path,
+            expands_here,
+            shell.lanes_panel.is_sub_repo_group_expanded(&key),
+            &shell.ui.sidebar_state,
+            &shell.ui.wire_unread_counts,
+        );
         let mut body = div()
             .w_full()
             .min_w_0()
@@ -7370,84 +7003,114 @@ fn render_atlas_group_card(
             .flex()
             .flex_col()
             .gap(logical_px(2.0));
-        for (member_idx, member) in visible.into_iter().enumerate() {
-            let member_path = member.repo().path.clone();
-            let primary_hint = opts
-                .repo_specs
-                .get(&member_path)
-                .and_then(|specs| super::lanes_atlases::primary_atlas_hint(&key, specs, catalog));
-            let scope = RowScope {
-                scope: &member_id_scope,
-                primary_hint: primary_hint.as_deref(),
-                row_idx: member_idx,
-            };
-            let member_el = match member {
-                super::lanes_atlases::AtlasMember::Running(proc_group) => {
-                    // Selected を開かない枠では、選択中の Repo も 1 行のコンパクト行
-                    let view_selected = if expands_here { selected_path } else { None };
-                    match (
-                        processings_group_view(proc_group, view_selected),
-                        opts.selected,
-                    ) {
-                        (ProcessingGroupView::Selected, Some(focus)) => render_focus_repo_card(
-                            shell,
-                            focus,
-                            FocusCardRenderOpts {
-                                focus_gen: opts.focus_gen,
-                                tree_expanded: opts.tree_expanded,
-                                in_atlas: true,
-                                scope,
-                                pins: opts.pins,
-                                first_free_pin: opts.first_free_pin,
-                                metrics: opts.metrics,
-                                reduced_motion: opts.reduced_motion,
-                            },
-                            cx,
-                        ),
-                        (ProcessingGroupView::RootOnly(idx), _) => match proc_group.rows.get(idx) {
-                            Some(row) => render_flat_current_row(
-                                shell,
-                                scope,
-                                row,
-                                opts.pins,
-                                opts.first_free_pin,
-                                opts.metrics,
-                                cx,
-                            ),
-                            None => div().into_any_element(),
-                        },
-                        (ProcessingGroupView::Selected, None) => div().into_any_element(),
-                    }
-                }
-                super::lanes_atlases::AtlasMember::Paused(paused_repo) => render_paused_repo_row(
-                    shell,
-                    scope,
-                    &member_id_scope,
-                    member_idx,
-                    paused_repo,
-                    opts.metrics.repo_icon_size,
-                    cx,
-                ),
-            };
-            // この枠の中で Repo を選んだら、その枠で Selected を開く（行の on_click → select_lane の後に届く）
-            let click_key = key.clone();
-            let click_path = member_path.clone();
-            body = body.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "atlas-member-{key}-{member_path}"
+
+        let mut next_idx = 0usize;
+        for member in &display.primary {
+            body = body.child(render_member(next_idx, member, cx));
+            next_idx += 1;
+        }
+
+        if !display.sub.is_empty() {
+            let sub_count = display.sub.len();
+            let auto_expanded = display.auto_expanded;
+            let sub_expanded = display.sub_expanded;
+            let first_sub_name = display.sub.first().map(|m| {
+                let badge = shell.repo_badge(&m.repo().path);
+                badge.display_name(&m.repo().name)
+            });
+            let mut sub_toggle = div()
+                .id(SharedString::from(format!("atlas-sub-repos-toggle-{key}")))
+                .w_full()
+                .min_w_0()
+                .h(logical_px(20.0))
+                .px(logical_px(4.0))
+                .rounded(logical_px(tokens::RADIUS_XS))
+                .flex()
+                .items_center()
+                .gap(logical_px(4.0))
+                .child(
+                    CreoIcon::new(super::lanes_atlases::atlas_group_chevron_icon(
+                        !sub_expanded,
+                    ))
+                    .size(CreoIconSize::Xs)
+                    .color(to_hsla(theme.text_tertiary)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(logical_px(10.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .child(SharedString::from(format!("Sub repos ({sub_count})"))),
+                );
+            if auto_expanded {
+                // 自動展開中はクリックによる反転で状態が裏で汚染されないよう非対話にする
+                sub_toggle = sub_toggle
+                    .aria_label(SharedString::from(format!(
+                        "{sub_count} sub repos in {} (auto-expanded while active or working)",
+                        group.identity.name
                     )))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(logical_px(9.5))
+                            .text_color(to_rgba(theme.text_tertiary))
+                            .opacity(0.7)
+                            .child("· auto"),
+                    );
+            } else {
+                let sub_toggle_key = key.clone();
+                let hover_bg = to_rgba(theme.surface_bg_emphasis);
+                sub_toggle = sub_toggle
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(if sub_expanded {
+                        format!("Collapse {sub_count} sub repos in {}", group.identity.name)
+                    } else {
+                        format!("Expand {sub_count} sub repos in {}", group.identity.name)
+                    }))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell.lanes_panel.toggle_sub_repo_group(&sub_toggle_key);
+                        cx.notify();
+                    }));
+            }
+            if !sub_expanded && let Some(first_name) = first_sub_name {
+                sub_toggle = sub_toggle.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(logical_px(10.0))
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .opacity(0.7)
+                        .child(SharedString::from(first_name)),
+                );
+            }
+            body = body.child(sub_toggle);
+
+            if sub_expanded {
+                let mut sub_inner = div()
                     .w_full()
                     .min_w_0()
-                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                        shell
-                            .lanes_panel
-                            .atlases
-                            .remember_frame_click(&click_key, &click_path);
-                        cx.notify();
-                    }))
-                    .child(member_el),
-            );
+                    .pl(logical_px(6.0))
+                    .border_l_1()
+                    .border_color(to_rgba(theme.surface_border_subtle))
+                    .flex()
+                    .flex_col()
+                    .gap(logical_px(1.5));
+                for member in &display.sub {
+                    sub_inner = sub_inner.child(render_member(next_idx, member, cx));
+                    next_idx += 1;
+                }
+                // `w_full` + `ml` は Taffy で右端が 8px はみ出すため、外側ラッパーの `pl` でインデントする
+                body = body.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .pl(logical_px(8.0))
+                        .child(sub_inner),
+                );
+            }
         }
         frame = frame.child(body);
     }
@@ -7602,10 +7265,7 @@ fn render_processings_shelf(
             false,
             &theme,
         ));
-        let displayed_keys: Vec<String> = atlas_groups
-            .iter()
-            .map(|g| g.identity.key.clone())
-            .collect();
+        let displayed_keys = super::lanes_atlases::unpinned_atlas_keys(atlas_groups, pins);
         let atlas_opts = AtlasGroupRenderOpts {
             action_items,
             repo_specs: atlas_specs,
@@ -7771,6 +7431,7 @@ pub(crate) fn render_lanes_panel(
         &atlas_specs,
         &shell.ui.sidebar_state.activity.actions_atlases,
         &shell.ui.settings.atlas_order,
+        &pins,
     );
     // 各 Repo の所属鍵（先頭 = Primary）と、Repo を見せに行く枠（Selected を開く枠、ふだんは Primary）
     let atlas_keys: HashMap<String, Vec<String>> = atlas_specs
@@ -7837,11 +7498,17 @@ pub(crate) fn render_lanes_panel(
     let scroll_layout =
         super::lanes_atlases::compute_shared_scroll_layout(&atlas_groups, &atlas_home_keys);
     let atlas_layout_sig = super::lanes_atlases::atlas_layout_signature(
-        &atlas_groups,
-        &shell.lanes_panel.atlases,
-        selected_path.as_deref(),
-        atlas_expanded_key.as_deref(),
-        open_drawer_item_count,
+        &super::lanes_atlases::AtlasLayoutSignatureInputs {
+            atlas_groups: &atlas_groups,
+            view: &shell.lanes_panel.atlases,
+            selected_repo_path: selected_path.as_deref(),
+            expanded_key: atlas_expanded_key.as_deref(),
+            open_drawer_item_count,
+            expanded_sub_repos: &shell.lanes_panel.expanded_sub_repo_groups,
+            pins: &pins,
+            sidebar_state: &shell.ui.sidebar_state,
+            wire_unread_counts: &shell.ui.wire_unread_counts,
+        },
     );
     let (
         display_order,
@@ -7951,16 +7618,13 @@ pub(crate) fn render_lanes_panel(
                 })),
         );
 
-    // ① 1×8 ピンストリップ + フォーカス帯
-    let pin_deck = render_pin_deck(shell, &pins, cx);
-
     let empty_text = if total_repo_count == 0 {
         "登録済み Repo がありません（+ Repo でフォルダを追加）"
     } else {
         "稼働中の Repo はありません（下の PAUSED からワンクリックで再開）"
     };
 
-    // ② ATLASES + ③ PROCs（単一共通スクロール。選択中の Repo は定位置で Selected カード）
+    // ① ATLASES + ② PROCs（単一共通スクロール。選択中の Repo は定位置で Selected カード）
     let processings_shelf = render_processings_shelf(
         shell,
         ProcessingsShelfOpts {
@@ -8003,7 +7667,6 @@ pub(crate) fn render_lanes_panel(
         .flex()
         .flex_col()
         .child(header)
-        .child(pin_deck)
         .child(processings_shelf)
         .children(paused_shelf)
         .into_any_element()
