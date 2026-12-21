@@ -16,7 +16,19 @@ local function clamp(x: number, lo: number, hi: number): number
     return x
 end
 
+local function round_step(x: number, step: number): number
+    return math.floor(x / step + 0.5) * step
+end
+
 local macros = {
+    ["macro.center_width"] = function(val: number, app)
+        local t = clamp(tonumber(val) or 0.5, 0.0, 1.0)
+        local lpeak = round_step(440.0 - t * 240.0, 4.0)
+        local rpeak = round_step(540.0 - t * 220.0, 4.0)
+        app:set("shell.sidebar.width", lpeak)
+        app:set("shell.rrail.drawer_width", rpeak)
+        return true
+    end,
     ["macro.sidebar_density"] = function(val: number, app)
         local t = clamp(tonumber(val) or 0.5, 0.0, 1.0)
         app:set("sidebar.card.padding", 4.0 + t * 16.0)

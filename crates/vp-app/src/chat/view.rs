@@ -2515,7 +2515,9 @@ fn render_single_item(
                         cx.notify();
                     })
                     .with_on_link(on_link);
-                let body = MarkdownBuffer::parse(text).render(&mut buf_ctx, cx);
+                let body = MarkdownBuffer::parse(text)
+                    .with_font_size(editor_metrics.chat_font_size)
+                    .render(&mut buf_ctx, cx);
                 band = band.child(body);
                 band = band.children(super::media_view::render_media_shelf(
                     shell,
@@ -2579,7 +2581,9 @@ fn render_single_item(
                     cx.notify();
                 })
                 .with_on_link(on_link);
-            let md = MarkdownBuffer::parse(text).render(&mut buf_ctx, cx);
+            let md = MarkdownBuffer::parse(text)
+                .with_font_size(editor_metrics.chat_font_size)
+                .render(&mut buf_ctx, cx);
             let mut card = flat_trunk(&theme).child(header).child(md).children(
                 super::media_view::render_media_shelf(
                     shell,
@@ -3469,7 +3473,10 @@ fn render_plan_approval_card(
             cx.notify();
         })
         .with_on_link(on_link);
-    let body = MarkdownBuffer::parse(&plan_text).render(&mut buf_ctx, cx);
+    let editor_metrics = crate::ui::editor_host::read_editor_metrics(&shell.editor_host, cx);
+    let body = MarkdownBuffer::parse(&plan_text)
+        .with_font_size(editor_metrics.chat_font_size)
+        .render(&mut buf_ctx, cx);
 
     flat_figure(&theme, theme.brand_primary)
         .gap(logical_px(tokens::SPACING_S))

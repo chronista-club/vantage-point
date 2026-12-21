@@ -8,9 +8,10 @@ use std::path::PathBuf;
 
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
-    CreoIconSize, CreoInput, CreoListGap, CreoPill, CreoPillSize, CreoPillVariant, CreoScrollList,
-    CreoSegmentOption, CreoSegmented, CreoSegmentedSize, CreoSurface, SurfaceElevation,
-    SurfacePadding, logical_px, readable_brand_text, to_hsla, to_rgba, tokens,
+    CreoIconSize, CreoInput, CreoInspectableExt, CreoListGap, CreoPill, CreoPillSize,
+    CreoPillVariant, CreoScrollList, CreoSegmentOption, CreoSegmented, CreoSegmentedSize,
+    CreoSurface, SurfaceElevation, SurfacePadding, logical_px, readable_brand_text, to_hsla,
+    to_rgba, tokens,
 };
 use gpui::{
     AnyElement, AppContext, ClipboardItem, Context, CursorStyle, DispatchPhase, Entity, Focusable,
@@ -745,8 +746,13 @@ pub fn order_prs<'a>(
 // GPUI Rendering
 // ---------------------------------------------------------------------------
 
-/// Render the collapsible Right Drawer (when open) + slim 36px Right EdgeRail.
-pub(crate) fn render_rrail(shell: &mut VpShell, cx: &mut Context<VpShell>) -> AnyElement {
+/// Render the collapsible Right Drawer (when open) + live-resizable Right EdgeRail.
+pub(crate) fn render_rrail(
+    shell: &mut VpShell,
+    editor_metrics: super::editor_host::EditorMetrics,
+    window: &mut Window,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
     let theme = shell.creo_theme(cx);
     let active_lane = shell.ui.sidebar_state.active_lane_address.clone();
     let pr_count = active_lane
@@ -890,13 +896,20 @@ pub(crate) fn render_rrail(shell: &mut VpShell, cx: &mut Context<VpShell>) -> An
     container
         .child(
             div()
-                .w(logical_px(RRAIL_WIDTH_PX))
+                .w(logical_px(editor_metrics.rrail_width))
                 .h_full()
                 .flex_shrink_0()
                 .border_l_1()
                 .border_color(to_rgba(theme.surface_border_subtle))
                 .bg(to_rgba(theme.surface_bg_subtle))
-                .child(slim_bar),
+                .child(slim_bar)
+                .controls(
+                    "vp-rrail",
+                    "Rrail Navigation",
+                    &super::editor_host::vp_rrail_controls(),
+                    window,
+                    cx,
+                ),
         )
         .into_any_element()
 }
