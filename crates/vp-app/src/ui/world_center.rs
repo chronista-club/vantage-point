@@ -8,7 +8,7 @@
 //! - `WorldSelection::BokkaRole(role)`:
 //!   役割別ボッカ画面（パンくず + アバター + ON/OFF スイッチ + 担当モデル情報 + 実行履歴 / 待機状態）。
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::Instant;
 
 use creo_ui_gpui::{
@@ -21,20 +21,21 @@ use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
     SharedString, StatefulInteractiveElement, Styled, Window, div,
 };
-use vp_bokka::overview::{BokkaOverview, ModelRow};
+use vp_bokka::overview::{BokkaOverview, ModelPill, ModelRow};
 use vp_bokka::resident::{ResidentState, ResidentStatus};
 use vp_bokka::{BokkaRole, RoleStates, format_bytes};
 use vp_chains::{ChainRun, ChainRunState};
 
+use super::NavSection;
 use super::VpShell;
 use super::bokka_bot::{self, BokkaSignals, TitleOutcome, bokka_mood, bokka_pose, bokka_speech};
 use super::devices_panel::PinLaneTarget;
-use super::lanes_panel::is_sub_lane;
+use super::lanes_panel::{is_sub_lane, ordered_repos};
 use super::workspace::find_active_lane_in;
 use super::world_panel::{
-    bokka_model_pill_variant, bokka_resident_presence, bokka_resident_summary,
-    bokka_title_activity, ensure_bokka_overview_fresh, ensure_bokka_tick, ensure_title_outcomes,
-    resolve_world_root_lane, world_agent_status_label,
+    bokka_resident_presence, bokka_resident_summary, bokka_title_activity,
+    ensure_bokka_overview_fresh, ensure_bokka_tick, ensure_title_outcomes, resolve_world_root_lane,
+    world_agent_status_label,
 };
 use crate::pane::SidebarState;
 
@@ -56,20 +57,38 @@ pub(crate) enum WorldSelection {
 #[derive(Default)]
 pub(crate) struct WorldCenterState {
     pub(crate) base_scroll: ScrollHandle,
-    pub(crate) role_scroll: ScrollHandle,
+    pub(crate) role_scrolls: HashMap<BokkaRole, ScrollHandle>,
+}
+
+impl WorldCenterState {
+    /// 役割ごとの独立したスクロールハンドルを返す。
+    pub(crate) fn role_scroll(&mut self, role: BokkaRole) -> ScrollHandle {
+        self.role_scrolls.entry(role).or_default().clone()
+    }
 }
 
 /// `NavSection::World` と他セクションを行き来するときの状態遷移プラン（純粋）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct WorldTransitionPlan {
-    /// `lanes_last_active_lane` に新しく記憶すべき Repo lane。
-    pub(crate) save_lanes_last: Option<PinLaneTarget>,
+    /// `devices_panel.last_active_lane`（Repo 側の単一正本）に記憶すべき非 World lane。
+    pub(crate) save_last_repo_lane: Option<PinLaneTarget>,
     /// `lane:select` IPC で選択し直すべき対象 `(repo_path, address)`。
     pub(crate) select_lane: Option<PinLaneTarget>,
     /// 存在しない sub-lane を指していた場合などに補正する `WorldSelection`。
     pub(crate) corrected_selection: Option<WorldSelection>,
     /// `BokkaBase` / `BokkaRole` の履歴更新のため Chain runs を取り直すか。
     pub(crate) refresh_chains: bool,
+}
+
+/// モデルピルの表示バリアント（`World Center` のモデル棚専用）。
+#[must_use]
+pub(crate) const fn bokka_model_pill_variant(pill: ModelPill) -> CreoPillVariant {
+    match pill {
+        ModelPill::Active => CreoPillVariant::Success,
+        ModelPill::Synced => CreoPillVariant::Info,
+        ModelPill::NotInstalled => CreoPillVariant::Warning,
+        ModelPill::Unmanaged => CreoPillVariant::Neutral,
+    }
 }
 
 /// 役割ノードの短い英語表示名（3 段ツリー・Center 見出し用）。
@@ -232,25 +251,96 @@ pub(crate) fn world_center_matches_active_lane(
     }
 }
 
-/// `NavSection::World` への進入／離脱の遷移計画を計算する（純粋・テスト容易）。
+/// 存在する最初の非 World lane を返す（running を優先）。
+#[must_use]
+pub(crate) fn first_available_non_world_lane(state: &SidebarState) -> Option<PinLaneTarget> {
+    let mut fallback: Option<PinLaneTarget> = None;
+    for proc in ordered_repos(state) {
+        let Some(lanes) = state.lanes_by_repo.get(&proc.path) else {
+            continue;
+        };
+        for lane in lanes {
+            let addr = lane.address.key();
+            if is_world_lane_in(state, &proc.path, &addr) {
+                continue;
+            }
+            let target = PinLaneTarget {
+                path: proc.path.clone(),
+                address: addr,
+            };
+            if lane.pid.is_some() || lane.state == "running" {
+                return Some(target);
+            }
+            if fallback.is_none() {
+                fallback = Some(target);
+            }
+        }
+    }
+    if fallback.is_some() {
+        return fallback;
+    }
+    let mut repos: Vec<&String> = state.lanes_by_repo.keys().collect();
+    repos.sort();
+    for repo_path in repos {
+        if let Some(lanes) = state.lanes_by_repo.get(repo_path) {
+            for lane in lanes {
+                let addr = lane.address.key();
+                if is_world_lane_in(state, repo_path, &addr) {
+                    continue;
+                }
+                let target = PinLaneTarget {
+                    path: repo_path.clone(),
+                    address: addr,
+                };
+                if lane.pid.is_some() || lane.state == "running" {
+                    return Some(target);
+                }
+                if fallback.is_none() {
+                    fallback = Some(target);
+                }
+            }
+        }
+    }
+    fallback
+}
+
+/// 記憶していた非 World lane が有効ならそれを、無効/未記録なら存在する最初の非 World lane を返す。
+#[must_use]
+pub(crate) fn resolve_repo_restore_lane(
+    state: &SidebarState,
+    last_repo_lane: Option<&PinLaneTarget>,
+) -> Option<PinLaneTarget> {
+    if let Some(last) = last_repo_lane
+        && !is_world_lane_in(state, &last.path, &last.address)
+        && state
+            .lanes_by_repo
+            .get(&last.path)
+            .is_some_and(|lanes| lanes.iter().any(|l| l.address.key() == last.address))
+    {
+        return Some(last.clone());
+    }
+    first_available_non_world_lane(state)
+}
+
+/// `NavSection` 遷移時の World / Lanes 2 面分離プランを計算する（純粋・テスト容易）。
 #[must_use]
 pub(crate) fn plan_world_section_transition(
-    prev_is_world: bool,
-    prev_is_devices: bool,
-    next_is_world: bool,
-    next_is_lanes: bool,
+    prev: NavSection,
+    next: NavSection,
     state: &SidebarState,
     selection: &WorldSelection,
-    lanes_last_active: Option<&PinLaneTarget>,
+    last_repo_lane: Option<&PinLaneTarget>,
 ) -> WorldTransitionPlan {
     let mut plan = WorldTransitionPlan::default();
 
     // 非 World → World 進入
-    if !prev_is_world && next_is_world {
-        if !prev_is_devices && let Some((repo_path, lane)) = find_active_lane_in(state) {
+    if prev != NavSection::World && next == NavSection::World {
+        if prev != NavSection::Devices
+            && let Some((repo_path, lane)) = find_active_lane_in(state)
+        {
             let addr = lane.address.key();
             if !is_world_lane_in(state, repo_path, &addr) {
-                plan.save_lanes_last = Some(PinLaneTarget {
+                plan.save_last_repo_lane = Some(PinLaneTarget {
                     path: repo_path.to_string(),
                     address: addr,
                 });
@@ -259,8 +349,12 @@ pub(crate) fn plan_world_section_transition(
         match selection {
             WorldSelection::WorldAgent | WorldSelection::WorldSubLane(_) => {
                 let (target, corrected) = resolve_world_target_lane(state, selection);
-                plan.select_lane = target;
                 plan.corrected_selection = corrected;
+                if let Some(t) = target
+                    && state.active_lane_address.as_deref() != Some(t.address.as_str())
+                {
+                    plan.select_lane = Some(t);
+                }
             }
             WorldSelection::BokkaBase | WorldSelection::BokkaRole(_) => {
                 plan.refresh_chains = true;
@@ -269,21 +363,60 @@ pub(crate) fn plan_world_section_transition(
         return plan;
     }
 
-    // World → Lanes 復帰
-    if prev_is_world
-        && next_is_lanes
-        && let Some(last) = lanes_last_active
+    // World / Devices → Lanes / Actions 復帰（World lane を漏らさない）
+    if matches!(prev, NavSection::World | NavSection::Devices)
+        && matches!(next, NavSection::Lanes | NavSection::Actions)
     {
-        let exists = state
-            .lanes_by_repo
-            .get(&last.path)
-            .is_some_and(|lanes| lanes.iter().any(|l| l.address.key() == last.address));
-        let already_active = state.active_lane_address.as_deref() == Some(last.address.as_str());
-        if exists && !already_active {
-            plan.select_lane = Some(last.clone());
+        let active_is_world = find_active_lane_in(state).is_some_and(|(repo_path, lane)| {
+            is_world_lane_in(state, repo_path, &lane.address.key())
+        });
+        if (state.active_lane_address.is_none() || active_is_world)
+            && let Some(restore) = resolve_repo_restore_lane(state, last_repo_lane)
+        {
+            plan.save_last_repo_lane = Some(restore.clone());
+            plan.select_lane = Some(restore);
         }
     }
 
+    plan
+}
+
+/// `LanesLoaded` / `ActivityUpdate` 到着後に現在のセクションと active lane を整合させる（純粋）。
+#[must_use]
+pub(crate) fn reconcile_lanes_after_load(
+    active_section: NavSection,
+    state: &SidebarState,
+    selection: &WorldSelection,
+    last_repo_lane: Option<&PinLaneTarget>,
+) -> WorldTransitionPlan {
+    let mut plan = WorldTransitionPlan::default();
+    match active_section {
+        NavSection::World => match selection {
+            WorldSelection::WorldAgent | WorldSelection::WorldSubLane(_) => {
+                let (target, corrected) = resolve_world_target_lane(state, selection);
+                plan.corrected_selection = corrected;
+                let effective = plan.corrected_selection.as_ref().unwrap_or(selection);
+                if !world_center_matches_active_lane(state, effective)
+                    && let Some(t) = target
+                {
+                    plan.select_lane = Some(t);
+                }
+            }
+            WorldSelection::BokkaBase | WorldSelection::BokkaRole(_) => {}
+        },
+        NavSection::Lanes | NavSection::Actions => {
+            let active_is_world = find_active_lane_in(state).is_some_and(|(repo_path, lane)| {
+                is_world_lane_in(state, repo_path, &lane.address.key())
+            });
+            if active_is_world
+                && let Some(restore) = resolve_repo_restore_lane(state, last_repo_lane)
+            {
+                plan.save_last_repo_lane = Some(restore.clone());
+                plan.select_lane = Some(restore);
+            }
+        }
+        NavSection::Devices | NavSection::Settings => {}
+    }
     plan
 }
 
@@ -449,26 +582,28 @@ fn render_world_lane_empty(
     let theme = shell.creo_theme(cx);
     let state = &shell.ui.sidebar_state;
     let world_path = state.activity.world_path.clone().filter(|p| !p.is_empty());
-    let (title, target_address) = match selection {
-        WorldSelection::WorldSubLane(addr) => {
-            (find_world_sub_lane_name(state, addr), Some(addr.clone()))
-        }
-        _ => (
-            super::world_panel::WORLD_LEAD_LABEL.to_string(),
-            resolve_world_root_lane(state)
-                .map(|(_, l)| l.address.key())
-                .or_else(|| Some(format!("world/lane/{}", vp_paths::ROOT_LANE_NAME))),
-        ),
+    let (resolved_target, corrected) = resolve_world_target_lane(state, selection);
+    let is_sub_selection = matches!(selection, WorldSelection::WorldSubLane(_));
+    let sub_missing = is_sub_selection && corrected.is_some();
+    let title = match selection {
+        WorldSelection::WorldSubLane(addr) => find_world_sub_lane_name(state, addr),
+        _ => super::world_panel::WORLD_LEAD_LABEL.to_string(),
     };
 
     let description = if !state.activity.node_online {
         "Daemon に接続していないため、World Workspace を表示できません。"
     } else if world_path.is_none() {
         "World repo がまだ設定・接続されていません。接続が完了するとこの領域に World Agent が表示されます。"
-    } else if resolve_world_root_lane(state).is_none() {
-        "World Agent はまだ起動していません。下のボタンから起動リクエストを送信できます。"
+    } else if sub_missing {
+        "選択中の World sub-lane は見つかりません。World Agent へ戻れます。"
+    } else if resolved_target.is_some() {
+        if is_sub_selection {
+            "World sub-lane の表示を同期しています。"
+        } else {
+            "World Agent の表示を同期しています。"
+        }
     } else {
-        "World lane の読み込みを待っています…"
+        "World Agent はまだ起動していません。下のボタンから起動リクエストを送信できます。"
     };
 
     let mut actions = div()
@@ -476,7 +611,30 @@ fn render_world_lane_empty(
         .items_center()
         .gap(logical_px(tokens::SPACING_XS));
 
-    if let (Some(wp), Some(addr)) = (world_path, target_address) {
+    if sub_missing {
+        actions = actions.child(
+            CreoButton::new("world-center-back-agent", "World Agent へ戻る")
+                .variant(CreoButtonVariant::Primary)
+                .size(CreoButtonSize::S)
+                .on_click(cx.listener(|shell, _ev, _win, cx| {
+                    shell.select_world_target(WorldSelection::WorldAgent, cx);
+                })),
+        );
+    } else if resolved_target.is_some() {
+        let reopen = selection.clone();
+        actions = actions.child(
+            CreoButton::new("world-center-open-target", "開く")
+                .variant(CreoButtonVariant::Primary)
+                .size(CreoButtonSize::S)
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    shell.select_world_target(reopen.clone(), cx);
+                })),
+        );
+    } else if let Some(wp) = world_path
+        && !is_sub_selection
+        && resolve_world_root_lane(state).is_none()
+    {
+        let root_addr = format!("world/lane/{}", vp_paths::ROOT_LANE_NAME);
         actions = actions.child(
             CreoButton::new("world-center-start-agent", "World Agent を起動")
                 .variant(CreoButtonVariant::Primary)
@@ -485,7 +643,7 @@ fn render_world_lane_empty(
                     let msg = serde_json::json!({
                         "t": "lane:restart",
                         "path": wp,
-                        "address": addr,
+                        "address": root_addr,
                     })
                     .to_string();
                     shell.send_sidebar_ipc(&msg);
@@ -915,6 +1073,7 @@ fn render_bokka_base_page(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElem
         let weak = cx.weak_entity();
         let switch_id = SharedString::from(format!("world-center-role-switch-{}", role.id()));
         let card_id = SharedString::from(format!("world-center-role-card-{}", role.id()));
+        let chevron_id = SharedString::from(format!("world-center-role-open-{}", role.id()));
 
         let role_card = CreoSurface::new()
             .elevation(SurfaceElevation::Card)
@@ -1003,9 +1162,20 @@ fn render_bokka_base_page(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElem
                             }),
                     )
                     .child(
-                        CreoIcon::new(CreoIconName::ChevronRight)
-                            .size(CreoIconSize::Xs)
-                            .color(to_hsla(theme.text_tertiary)),
+                        div()
+                            .id(chevron_id)
+                            .p(logical_px(4.0))
+                            .rounded(logical_px(tokens::RADIUS_S))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                                shell.select_world_target(WorldSelection::BokkaRole(role), cx);
+                            }))
+                            .child(
+                                CreoIcon::new(CreoIconName::ChevronRight)
+                                    .size(CreoIconSize::Xs)
+                                    .color(to_hsla(theme.text_tertiary)),
+                            ),
                     ),
             );
         roles_grid = roles_grid.child(role_card);
@@ -1158,10 +1328,11 @@ fn render_bokka_base_page(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElem
 }
 
 fn render_bokka_role_page(
-    shell: &VpShell,
+    shell: &mut VpShell,
     role: BokkaRole,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
+    let role_scroll = shell.world_center.role_scroll(role);
     let theme = shell.creo_theme(cx);
     let overview = ensure_bokka_overview_fresh(shell, cx);
     ensure_title_outcomes(shell, cx);
@@ -1393,7 +1564,7 @@ fn render_bokka_role_page(
     CreoScrollList::new("world-center-bokka-role-scroll")
         .gap(CreoListGap::M)
         .padding(SurfacePadding::L)
-        .track_scroll(&shell.world_center.role_scroll)
+        .track_scroll(&role_scroll)
         .children(vec![
             breadcrumb.into_any_element(),
             header.into_any_element(),
@@ -1608,32 +1779,6 @@ fn render_topic_watch_standby_card(
         .into_any_element()
 }
 
-/// 履歴テーブル用にまだ未読の `session:title` 成功 run を抽出する（新しい順・最大 `limit` 件）。
-#[must_use]
-pub(crate) fn title_history_runs_needing_outcome<'a>(
-    runs: &'a [ChainRun],
-    known: &std::collections::HashMap<String, TitleOutcome>,
-    limit: usize,
-) -> Vec<&'a ChainRun> {
-    filter_session_title_runs(runs)
-        .into_iter()
-        .take(limit)
-        .filter(|r| matches!(r.state, ChainRunState::Succeeded))
-        .filter(|r| !known.contains_key(&r.run_id))
-        .collect()
-}
-
-/// 消えた run のキャッシュを捨てながら新しい結果を反映するための helper。
-pub(crate) fn retain_and_extend_title_outcomes(
-    outcomes: &mut std::collections::HashMap<String, TitleOutcome>,
-    live_runs: &[ChainRun],
-    found: Vec<(String, TitleOutcome)>,
-) {
-    let live: HashSet<&str> = live_runs.iter().map(|r| r.run_id.as_str()).collect();
-    outcomes.retain(|id, _| live.contains(id.as_str()));
-    outcomes.extend(found);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1756,21 +1901,17 @@ mod tests {
 
         // Lanes -> World (WorldAgent): Repo lane を記憶し、World root を選択
         let enter_agent = plan_world_section_transition(
-            false,
-            false,
-            true,
-            false,
+            NavSection::Lanes,
+            NavSection::World,
             &state,
             &WorldSelection::WorldAgent,
             None,
         );
-        assert_eq!(
-            enter_agent.save_lanes_last,
-            Some(PinLaneTarget {
-                path: "/repo-a".into(),
-                address: "repo-a/lane/feat".into(),
-            })
-        );
+        let saved_repo = PinLaneTarget {
+            path: "/repo-a".into(),
+            address: "repo-a/lane/feat".into(),
+        };
+        assert_eq!(enter_agent.save_last_repo_lane, Some(saved_repo.clone()));
         assert_eq!(
             enter_agent.select_lane,
             Some(PinLaneTarget {
@@ -1782,30 +1923,20 @@ mod tests {
 
         // Lanes -> World (BokkaBase): Repo lane を記憶し、lane:select は送らない
         let enter_base = plan_world_section_transition(
-            false,
-            false,
-            true,
-            false,
+            NavSection::Lanes,
+            NavSection::World,
             &state,
             &WorldSelection::BokkaBase,
             None,
         );
-        assert_eq!(
-            enter_base.save_lanes_last,
-            Some(PinLaneTarget {
-                path: "/repo-a".into(),
-                address: "repo-a/lane/feat".into(),
-            })
-        );
+        assert_eq!(enter_base.save_last_repo_lane, Some(saved_repo.clone()));
         assert!(enter_base.select_lane.is_none());
         assert!(enter_base.refresh_chains);
 
         // 消えた sub-lane を指していた場合は WorldAgent へ補正
         let enter_stale_sub = plan_world_section_transition(
-            false,
-            false,
-            true,
-            false,
+            NavSection::Lanes,
+            NavSection::World,
             &state,
             &WorldSelection::WorldSubLane("world/lane/gone".into()),
             None,
@@ -1824,33 +1955,205 @@ mod tests {
 
         // World -> Lanes: 記憶していた Repo lane に戻す
         state.active_lane_address = Some("world/lane/lead".into());
-        let saved_repo = PinLaneTarget {
-            path: "/repo-a".into(),
-            address: "repo-a/lane/feat".into(),
-        };
-        let back = plan_world_section_transition(
-            true,
-            false,
-            false,
-            true,
+        let back_lanes = plan_world_section_transition(
+            NavSection::World,
+            NavSection::Lanes,
             &state,
             &WorldSelection::WorldAgent,
             Some(&saved_repo),
         );
-        assert_eq!(back.select_lane, Some(saved_repo.clone()));
+        assert_eq!(back_lanes.select_lane, Some(saved_repo.clone()));
+
+        // World -> Actions: World lane を漏らさず Repo lane に戻す
+        let back_actions = plan_world_section_transition(
+            NavSection::World,
+            NavSection::Actions,
+            &state,
+            &WorldSelection::WorldAgent,
+            Some(&saved_repo),
+        );
+        assert_eq!(back_actions.select_lane, Some(saved_repo.clone()));
 
         // Devices -> World: active_lane_address が空でも記憶を上書きしない
         state.active_lane_address = None;
-        let from_devices = plan_world_section_transition(
-            false,
-            true,
-            true,
-            false,
+        let from_devices_to_world = plan_world_section_transition(
+            NavSection::Devices,
+            NavSection::World,
             &state,
             &WorldSelection::BokkaBase,
             Some(&saved_repo),
         );
-        assert!(from_devices.save_lanes_last.is_none());
+        assert!(from_devices_to_world.save_last_repo_lane.is_none());
+
+        // World -> Devices -> Lanes: Devices 離脱時にも Repo lane へ復帰
+        let back_from_devices = plan_world_section_transition(
+            NavSection::Devices,
+            NavSection::Lanes,
+            &state,
+            &WorldSelection::WorldAgent,
+            Some(&saved_repo),
+        );
+        assert_eq!(back_from_devices.select_lane, Some(saved_repo.clone()));
+
+        // 記憶が失効/None でも World lane が active なら最初の非 World lane にフォールバック
+        state.active_lane_address = Some("world/lane/lead".into());
+        let stale_repo = PinLaneTarget {
+            path: "/repo-deleted".into(),
+            address: "repo-deleted/lane/lead".into(),
+        };
+        let fallback = plan_world_section_transition(
+            NavSection::World,
+            NavSection::Lanes,
+            &state,
+            &WorldSelection::WorldAgent,
+            Some(&stale_repo),
+        );
+        assert_eq!(
+            fallback.select_lane,
+            Some(PinLaneTarget {
+                path: "/repo-a".into(),
+                address: "repo-a/lane/lead".into(),
+            })
+        );
+
+        // 起動直後 auto-select → Devices → World → Lanes
+        let mut boot_state = make_state_with_world_and_repo();
+        boot_state.active_lane_address = Some("repo-a/lane/feat".into());
+        // auto-select 後に Devices へ入る時点で非 World lane が保存されている想定
+        let saved_boot = PinLaneTarget {
+            path: "/repo-a".into(),
+            address: "repo-a/lane/feat".into(),
+        };
+        boot_state.active_lane_address = None;
+        let devices_to_world = plan_world_section_transition(
+            NavSection::Devices,
+            NavSection::World,
+            &boot_state,
+            &WorldSelection::WorldAgent,
+            Some(&saved_boot),
+        );
+        assert!(devices_to_world.save_last_repo_lane.is_none());
+        assert_eq!(
+            devices_to_world.select_lane,
+            Some(PinLaneTarget {
+                path: "/world".into(),
+                address: "world/lane/lead".into(),
+            })
+        );
+        boot_state.active_lane_address = Some("world/lane/lead".into());
+        let world_back_to_lanes = plan_world_section_transition(
+            NavSection::World,
+            NavSection::Lanes,
+            &boot_state,
+            &WorldSelection::WorldAgent,
+            Some(&saved_boot),
+        );
+        assert_eq!(world_back_to_lanes.select_lane, Some(saved_boot));
+    }
+
+    #[test]
+    fn reconcile_lanes_after_load_handles_delayed_world_deleted_sub_and_persisted_world() {
+        let mut state = SidebarState::default();
+        state.activity.world_path = Some("/world".into());
+        state.lanes_by_repo.insert(
+            "/repo-a".into(),
+            vec![make_lane("repo-a", "lead"), make_lane("repo-a", "feat")],
+        );
+        state.active_lane_address = Some("repo-a/lane/feat".into());
+
+        // World lane 到着前は何もしない
+        let before = reconcile_lanes_after_load(
+            NavSection::World,
+            &state,
+            &WorldSelection::WorldAgent,
+            None,
+        );
+        assert!(before.select_lane.is_none());
+
+        // 遅延到着したら自動で WorldAgent に同期
+        state.lanes_by_repo.insert(
+            "/world".into(),
+            vec![make_lane("world", "lead"), make_lane("world", "scout")],
+        );
+        let arrived = reconcile_lanes_after_load(
+            NavSection::World,
+            &state,
+            &WorldSelection::WorldAgent,
+            None,
+        );
+        assert_eq!(
+            arrived.select_lane,
+            Some(PinLaneTarget {
+                path: "/world".into(),
+                address: "world/lane/lead".into(),
+            })
+        );
+
+        // 既に一致していれば送らない
+        state.active_lane_address = Some("world/lane/lead".into());
+        let matched = reconcile_lanes_after_load(
+            NavSection::World,
+            &state,
+            &WorldSelection::WorldAgent,
+            None,
+        );
+        assert!(matched.select_lane.is_none());
+
+        // sub-lane が消失したら WorldAgent に戻して同期
+        state.active_lane_address = Some("world/lane/gone".into());
+        let removed = reconcile_lanes_after_load(
+            NavSection::World,
+            &state,
+            &WorldSelection::WorldSubLane("world/lane/gone".into()),
+            None,
+        );
+        assert_eq!(
+            removed.corrected_selection,
+            Some(WorldSelection::WorldAgent)
+        );
+        assert_eq!(
+            removed.select_lane,
+            Some(PinLaneTarget {
+                path: "/world".into(),
+                address: "world/lane/lead".into(),
+            })
+        );
+
+        // 起動直後に Persist から World lane が復元されても Lanes 表示中なら非 World lane へ戻す
+        state.active_lane_address = Some("world/lane/lead".into());
+        let persisted_world = reconcile_lanes_after_load(
+            NavSection::Lanes,
+            &state,
+            &WorldSelection::WorldAgent,
+            None,
+        );
+        assert_eq!(
+            persisted_world.select_lane,
+            Some(PinLaneTarget {
+                path: "/repo-a".into(),
+                address: "repo-a/lane/lead".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn bokka_model_pill_variant_maps_all_variants() {
+        assert_eq!(
+            bokka_model_pill_variant(ModelPill::Active),
+            CreoPillVariant::Success
+        );
+        assert_eq!(
+            bokka_model_pill_variant(ModelPill::Synced),
+            CreoPillVariant::Info
+        );
+        assert_eq!(
+            bokka_model_pill_variant(ModelPill::NotInstalled),
+            CreoPillVariant::Warning
+        );
+        assert_eq!(
+            bokka_model_pill_variant(ModelPill::Unmanaged),
+            CreoPillVariant::Neutral
+        );
     }
 
     #[test]

@@ -657,8 +657,6 @@ pub struct VpShell {
     pub(crate) settings_panel: settings_panel::SettingsPanelState,
     pub(crate) world_panel: world_panel::WorldPanelState,
     pub(crate) world_center: world_center::WorldCenterState,
-    /// Lanes 側で最後に選択していた Repo lane（World との 2 面分離で復帰に使う）。
-    pub(crate) lanes_last_active_lane: Option<devices_panel::PinLaneTarget>,
     pub(crate) installed_fonts: Vec<String>,
     pub(crate) focus_handle: FocusHandle,
 }
@@ -895,7 +893,6 @@ impl VpShell {
             settings_panel,
             world_panel: world_panel::WorldPanelState::default(),
             world_center: world_center::WorldCenterState::default(),
-            lanes_last_active_lane: None,
             installed_fonts,
             focus_handle,
         }
@@ -1099,6 +1096,9 @@ impl VpShell {
                 view.update(cx, |_, cx| cx.notify());
             }
         }
+        if saw_lanes_changed || saw_activity_update {
+            self.reconcile_section_lanes_after_load(cx);
+        }
         self.flush_pending_followups();
         self.sync_rrail_subscriptions();
         self.sync_inspector_active_lane(cx);
@@ -1117,11 +1117,15 @@ impl VpShell {
         cx.notify();
     }
 
-    pub(crate) fn select_section(&mut self, section: NavSection, cx: &mut Context<Self>) {
-        let prev = self.active_section;
-        self.active_section = section;
-        self.ui.viewing_lanes_section = section == NavSection::Lanes;
-        if section != NavSection::Lanes {
+    fn prepare_section_switch(
+        &mut self,
+        prev: NavSection,
+        next: NavSection,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_section = next;
+        self.ui.viewing_lanes_section = next == NavSection::Lanes;
+        if next != NavSection::Lanes {
             self.board_ui.clear_image_viewer(cx);
             self.board_ui.hide_webview();
             self.lane_hud.dismiss_now();
@@ -1130,56 +1134,32 @@ impl VpShell {
         self.lanes_panel.forget_pin_hover();
         self.actions_panel.scoped_repo_notice = None;
         self.settings_panel.confirm_daemon_restart = false;
-        if section == NavSection::Devices && prev != NavSection::Devices {
-            // Lane Rack の折りたたみの手動指定は Devices を表示している間だけ。開き直したら自動に戻す
-            // （表示していない間の抜き差しは LNX snapshot が更新されず、種別の変化を拾えないため）
-            self.devices_panel.lane_rack_fold_override = None;
-            self.remember_active_lane_for_devices();
-            self.send_sidebar_ipc(r#"{"t":"devices:select"}"#);
-            self.sync_inspector_active_lane(cx);
-            self.refresh_midi_devices(cx);
-        } else if prev == NavSection::Devices && section != NavSection::Devices {
+        if prev == NavSection::Devices && next != NavSection::Devices {
             self.devices_panel.pending_takeover = None;
             self.send_sidebar_ipc(r#"{"t":"devices:close"}"#);
-            if section == NavSection::Lanes
-                && self.ui.sidebar_state.active_lane_address.is_none()
-                && let Some(last) = self.devices_panel.last_active_lane.clone()
-            {
-                let exists = self
-                    .ui
-                    .sidebar_state
-                    .lanes_by_repo
-                    .get(&last.path)
-                    .is_some_and(|lanes| lanes.iter().any(|l| l.address.key() == last.address));
-                if exists {
-                    let msg = serde_json::json!({
-                        "t": "lane:select",
-                        "path": last.path,
-                        "address": last.address,
-                    })
-                    .to_string();
-                    self.send_sidebar_ipc(&msg);
-                    self.sync_rrail_subscriptions();
-                    self.sync_inspector_active_lane(cx);
-                }
-            }
         }
-        let world_plan = world_center::plan_world_section_transition(
-            prev == NavSection::World,
-            prev == NavSection::Devices,
-            section == NavSection::World,
-            section == NavSection::Lanes,
-            &self.ui.sidebar_state,
-            &self.world_panel.selection,
-            self.lanes_last_active_lane.as_ref(),
-        );
-        if let Some(save) = world_plan.save_lanes_last {
-            self.lanes_last_active_lane = Some(save);
+        if !self.sidebar_open {
+            self.sidebar_open = true;
+            self.lane_hud.dismiss_now();
+            self.sidebar_motion
+                .on_sidebar_visibility_change(false, true);
+        } else if prev != next {
+            self.sidebar_motion.on_section_change(prev, next);
         }
-        if let Some(corrected) = world_plan.corrected_selection {
+    }
+
+    fn apply_world_transition(
+        &mut self,
+        plan: world_center::WorldTransitionPlan,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(save) = plan.save_last_repo_lane {
+            self.devices_panel.last_active_lane = Some(save);
+        }
+        if let Some(corrected) = plan.corrected_selection {
             self.world_panel.selection = corrected;
         }
-        if let Some(target) = world_plan.select_lane {
+        if let Some(target) = plan.select_lane {
             let msg = serde_json::json!({
                 "t": "lane:select",
                 "path": target.path,
@@ -1190,22 +1170,46 @@ impl VpShell {
             self.sync_rrail_subscriptions();
             self.sync_inspector_active_lane(cx);
         }
-        if world_plan.refresh_chains {
+        if plan.refresh_chains {
             self.refresh_chain_runs(cx);
         }
+    }
+
+    fn reconcile_section_lanes_after_load(&mut self, cx: &mut Context<Self>) {
+        let plan = world_center::reconcile_lanes_after_load(
+            self.active_section,
+            &self.ui.sidebar_state,
+            &self.world_panel.selection,
+            self.devices_panel.last_active_lane.as_ref(),
+        );
+        self.apply_world_transition(plan, cx);
+    }
+
+    pub(crate) fn select_section(&mut self, section: NavSection, cx: &mut Context<Self>) {
+        let prev = self.active_section;
+        self.prepare_section_switch(prev, section, cx);
+        if section == NavSection::Devices && prev != NavSection::Devices {
+            // Lane Rack の折りたたみの手動指定は Devices を表示している間だけ。開き直したら自動に戻す
+            // （表示していない間の抜き差しは LNX snapshot が更新されず、種別の変化を拾えないため）
+            self.devices_panel.lane_rack_fold_override = None;
+            self.remember_active_lane_for_devices();
+            self.send_sidebar_ipc(r#"{"t":"devices:select"}"#);
+            self.sync_inspector_active_lane(cx);
+            self.refresh_midi_devices(cx);
+        }
+        let world_plan = world_center::plan_world_section_transition(
+            prev,
+            section,
+            &self.ui.sidebar_state,
+            &self.world_panel.selection,
+            self.devices_panel.last_active_lane.as_ref(),
+        );
+        self.apply_world_transition(world_plan, cx);
         if section == NavSection::Lanes && self.board_ui.open {
             if let Some(addr) = self.ui.sidebar_state.active_lane_address.clone() {
                 self.ui.sidebar_state.canvas_unread.remove(&addr);
             }
             self.ensure_active_board_loaded();
-        }
-        if !self.sidebar_open {
-            self.sidebar_open = true;
-            self.lane_hud.dismiss_now();
-            self.sidebar_motion
-                .on_sidebar_visibility_change(false, true);
-        } else {
-            self.sidebar_motion.on_section_change(prev, section);
         }
         self.sync_midi_feedback(cx);
         cx.notify();
@@ -1286,6 +1290,17 @@ impl VpShell {
             self.lane_switcher.selected_index = 0;
             self.lane_switcher.last_query.clear();
         }
+        if world_center::is_world_lane_in(&self.ui.sidebar_state, &repo_path, &address) {
+            let is_root = world_panel::resolve_world_root_lane(&self.ui.sidebar_state)
+                .is_some_and(|(_, root)| root.address.key() == address);
+            let sel = if is_root {
+                world_center::WorldSelection::WorldAgent
+            } else {
+                world_center::WorldSelection::WorldSubLane(address)
+            };
+            self.select_world_target(sel, cx);
+            return;
+        }
         let was_same_active = !self.ui.sidebar_state.devices_active
             && self.ui.sidebar_state.active_lane_address.as_deref() == Some(address.as_str());
         let prev = self.active_section;
@@ -1304,14 +1319,10 @@ impl VpShell {
         self.actions_panel.scoped_repo_notice = None;
         self.board_ui.confirm_clear = false;
         self.devices_panel.pending_takeover = None;
-        let target = devices_panel::PinLaneTarget {
+        self.devices_panel.last_active_lane = Some(devices_panel::PinLaneTarget {
             path: repo_path.clone(),
             address: address.clone(),
-        };
-        if !world_center::is_world_lane_in(&self.ui.sidebar_state, &repo_path, &address) {
-            self.lanes_last_active_lane = Some(target.clone());
-        }
-        self.devices_panel.last_active_lane = Some(target);
+        });
         let msg = serde_json::json!({
             "t": "lane:select",
             "path": repo_path,
@@ -1336,67 +1347,36 @@ impl VpShell {
     }
 
     /// `NavSection::World` を維持したまま World Center の選択対象を切り替える。
-    /// Lanes 側の最後選択（`lanes_last_active_lane`）や `active_section` を汚さない。
+    /// Repo 側の最後選択（`devices_panel.last_active_lane`）や `NavSection::Lanes` を汚さない。
     pub(crate) fn select_world_target(
         &mut self,
         selection: world_center::WorldSelection,
         cx: &mut Context<Self>,
     ) {
         let prev = self.active_section;
-        if prev != NavSection::Devices
-            && let Some((repo_path, lane)) = workspace::find_active_lane_in(&self.ui.sidebar_state)
-        {
-            let addr = lane.address.key();
-            if !world_center::is_world_lane_in(&self.ui.sidebar_state, repo_path, &addr) {
-                self.lanes_last_active_lane = Some(devices_panel::PinLaneTarget {
-                    path: repo_path.to_string(),
-                    address: addr,
-                });
-            }
-        }
-        self.active_section = NavSection::World;
-        self.ui.viewing_lanes_section = false;
-        self.lane_hud.dismiss_now();
-        self.lanes_panel.clear_confirmations();
-        self.lanes_panel.forget_pin_hover();
-        self.actions_panel.scoped_repo_notice = None;
-        self.settings_panel.confirm_daemon_restart = false;
-        if prev == NavSection::Devices {
-            self.devices_panel.pending_takeover = None;
-            self.send_sidebar_ipc(r#"{"t":"devices:close"}"#);
-        }
-        if prev != NavSection::World {
-            if !self.sidebar_open {
-                self.sidebar_open = true;
-                self.sidebar_motion
-                    .on_sidebar_visibility_change(false, true);
-            } else {
-                self.sidebar_motion
-                    .on_section_change(prev, NavSection::World);
-            }
-        }
-        let (target, corrected) =
-            world_center::resolve_world_target_lane(&self.ui.sidebar_state, &selection);
-        self.world_panel.selection = corrected.unwrap_or(selection);
-        match self.world_panel.selection {
-            world_center::WorldSelection::WorldAgent
-            | world_center::WorldSelection::WorldSubLane(_) => {
-                if let Some(target) = target {
-                    let msg = serde_json::json!({
-                        "t": "lane:select",
-                        "path": target.path,
-                        "address": target.address,
-                    })
-                    .to_string();
-                    self.send_sidebar_ipc(&msg);
-                    self.sync_rrail_subscriptions();
-                    self.sync_inspector_active_lane(cx);
-                }
-            }
-            world_center::WorldSelection::BokkaBase
-            | world_center::WorldSelection::BokkaRole(_) => {
-                self.board_ui.clear_image_viewer(cx);
-                self.board_ui.hide_webview();
+        self.world_panel.selection = selection;
+        self.prepare_section_switch(prev, NavSection::World, cx);
+        let plan = world_center::plan_world_section_transition(
+            prev,
+            NavSection::World,
+            &self.ui.sidebar_state,
+            &self.world_panel.selection,
+            self.devices_panel.last_active_lane.as_ref(),
+        );
+        self.apply_world_transition(plan, cx);
+        if prev == NavSection::World {
+            let rec = world_center::reconcile_lanes_after_load(
+                NavSection::World,
+                &self.ui.sidebar_state,
+                &self.world_panel.selection,
+                self.devices_panel.last_active_lane.as_ref(),
+            );
+            self.apply_world_transition(rec, cx);
+            if matches!(
+                self.world_panel.selection,
+                world_center::WorldSelection::BokkaBase
+                    | world_center::WorldSelection::BokkaRole(_)
+            ) {
                 self.refresh_chain_runs(cx);
             }
         }
@@ -1480,7 +1460,26 @@ impl VpShell {
         cx.notify();
     }
 
+    /// 現在 Center にアクティブな lane の Workspace が見えているか。
+    #[must_use]
+    pub(crate) fn is_workspace_lane_visible(&self) -> bool {
+        match self.active_section {
+            NavSection::Lanes | NavSection::Actions => {
+                !self.ui.sidebar_state.devices_active
+                    && workspace::find_active_lane_in(&self.ui.sidebar_state).is_some()
+            }
+            NavSection::World => world_center::world_center_matches_active_lane(
+                &self.ui.sidebar_state,
+                &self.world_panel.selection,
+            ),
+            NavSection::Devices | NavSection::Settings => false,
+        }
+    }
+
     pub(crate) fn promote_active_focused_session_to_lead(&mut self, cx: &mut Context<Self>) {
+        if !self.is_workspace_lane_visible() {
+            return;
+        }
         let Some((addr, focused_key)) = workspace::resolve_active_focused_promote_target(
             &self.ui.sidebar_state,
             &self.ui_focused_session,
@@ -1921,6 +1920,9 @@ impl VpShell {
     }
 
     fn on_toggle_board(&mut self, _: &ToggleBoard, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_section != NavSection::Lanes || !self.is_workspace_lane_visible() {
+            return;
+        }
         self.toggle_board(cx);
     }
 
@@ -1930,6 +1932,9 @@ impl VpShell {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
+        if !self.is_workspace_lane_visible() {
+            return;
+        }
         // ヘッダの Terminal アイコンと同じ — アクティブ lane の作業ディレクトリを外部 Terminal で開く
         if let Some((_, lane)) = workspace::find_active_lane_in(&self.ui.sidebar_state) {
             self.open_lane_in_terminal(lane.cwd.clone());
@@ -1942,6 +1947,9 @@ impl VpShell {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.is_workspace_lane_visible() {
+            return;
+        }
         observation::toggle(self, cx);
     }
 
@@ -1951,6 +1959,9 @@ impl VpShell {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.is_workspace_lane_visible() {
+            return;
+        }
         self.quick_new_pane(cx);
     }
 }

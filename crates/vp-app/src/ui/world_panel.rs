@@ -29,7 +29,7 @@ use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
     SharedString, StatefulInteractiveElement, Styled, div,
 };
-use vp_bokka::overview::{BokkaOverview, ModelPill, role_views};
+use vp_bokka::overview::{BokkaOverview, role_views};
 use vp_bokka::resident::{ResidentState, ResidentStatus};
 use vp_bokka::{BokkaRole, RoleStates};
 
@@ -49,7 +49,7 @@ use super::lanes_tree::{
 };
 use super::world_center::{
     WorldSelection, bokka_role_node_label, bokka_role_presence, bokka_role_status_label,
-    retain_and_extend_title_outcomes, title_history_runs_needing_outcome,
+    filter_session_title_runs,
 };
 use crate::chat::model::ChatState;
 use crate::daemon_wire::LaneInfo;
@@ -104,6 +104,23 @@ struct BokkaOverviewCache {
     fetched_at: Option<Instant>,
 }
 
+impl BokkaOverviewCache {
+    fn is_fresh(&self, now: Instant) -> bool {
+        self.fetched_at
+            .is_some_and(|at| now.saturating_duration_since(at) < BOKKA_OVERVIEW_TTL)
+    }
+
+    fn record_ok(&mut self, overview: BokkaOverview, now: Instant) {
+        self.snapshot = Some(overview);
+        self.fetched_at = Some(now);
+    }
+
+    /// 失敗時も TTL の間は再取得を抑止し、描画ごとの無限 spawn を防ぐ。
+    fn record_err(&mut self, now: Instant) {
+        self.fetched_at = Some(now);
+    }
+}
+
 pub(crate) struct WorldPanelState {
     pub(crate) scroll: ScrollHandle,
     /// World Center の現在の選択対象（Lanes 側とは完全分離）。
@@ -155,9 +172,9 @@ impl Default for WorldPanelState {
 
 impl WorldPanelState {
     pub(crate) fn set_overview(&self, overview: BokkaOverview) {
-        let mut guard = self.overview_cache.borrow_mut();
-        guard.snapshot = Some(overview);
-        guard.fetched_at = Some(Instant::now());
+        self.overview_cache
+            .borrow_mut()
+            .record_ok(overview, Instant::now());
     }
 
     pub(crate) fn title_outcome(&self, run_id: &str) -> Option<TitleOutcome> {
@@ -614,16 +631,6 @@ pub(crate) fn bokka_resident_summary(status: Option<&ResidentStatus>) -> String 
     }
 }
 
-#[must_use]
-pub(crate) const fn bokka_model_pill_variant(pill: ModelPill) -> CreoPillVariant {
-    match pill {
-        ModelPill::Active => CreoPillVariant::Success,
-        ModelPill::Synced => CreoPillVariant::Info,
-        ModelPill::NotInstalled => CreoPillVariant::Warning,
-        ModelPill::Unmanaged => CreoPillVariant::Neutral,
-    }
-}
-
 fn placeholder_bokka_overview() -> BokkaOverview {
     BokkaOverview {
         config_path: vp_paths::vp_config_dir().join("bokka.kdl"),
@@ -653,9 +660,7 @@ pub(crate) fn ensure_bokka_overview_fresh(
 ) -> BokkaOverview {
     let (cached, needs_refresh) = {
         let guard = shell.world_panel.overview_cache.borrow();
-        let fresh = guard
-            .fetched_at
-            .is_some_and(|at| at.elapsed() < BOKKA_OVERVIEW_TTL);
+        let fresh = guard.is_fresh(Instant::now());
         (guard.snapshot.clone(), !fresh)
     };
 
@@ -681,6 +686,11 @@ pub(crate) fn ensure_bokka_overview_fresh(
                         shell.world_panel.set_overview(ov);
                     }
                     Err(e) => {
+                        shell
+                            .world_panel
+                            .overview_cache
+                            .borrow_mut()
+                            .record_err(Instant::now());
                         shell.world_panel.last_bokka_error = Some(e);
                     }
                 }
@@ -1149,6 +1159,32 @@ pub(crate) fn ensure_title_outcomes(shell: &VpShell, cx: &mut Context<VpShell>) 
     .cloned()
     .collect();
     spawn_title_outcome_probe(shell, pending, cx);
+}
+
+/// 履歴テーブル用にまだ未読の `session:title` 成功 run を抽出する（新しい順・最大 `limit` 件）。
+#[must_use]
+pub(crate) fn title_history_runs_needing_outcome<'a>(
+    runs: &'a [vp_chains::ChainRun],
+    known: &HashMap<String, TitleOutcome>,
+    limit: usize,
+) -> Vec<&'a vp_chains::ChainRun> {
+    filter_session_title_runs(runs)
+        .into_iter()
+        .take(limit)
+        .filter(|r| matches!(r.state, vp_chains::ChainRunState::Succeeded))
+        .filter(|r| !known.contains_key(&r.run_id))
+        .collect()
+}
+
+/// 消えた run のキャッシュを捨てながら新しい結果を反映するための helper。
+pub(crate) fn retain_and_extend_title_outcomes(
+    outcomes: &mut HashMap<String, TitleOutcome>,
+    live_runs: &[vp_chains::ChainRun],
+    found: Vec<(String, TitleOutcome)>,
+) {
+    let live: HashSet<&str> = live_runs.iter().map(|r| r.run_id.as_str()).collect();
+    outcomes.retain(|id, _| live.contains(id.as_str()));
+    outcomes.extend(found);
 }
 
 /// 履歴テーブル向けに、直近の `session:title` 成功 run のうち未読分のログ末尾を裏で読む。
@@ -2379,23 +2415,78 @@ mod tests {
             bokka_resident_presence(Some(&disabled)),
             PresenceState::Offline
         );
+    }
 
-        assert_eq!(
-            bokka_model_pill_variant(ModelPill::Active),
-            CreoPillVariant::Success
+    #[test]
+    fn bokka_overview_cache_negative_caches_errors_for_ttl() {
+        let mut cache = BokkaOverviewCache::default();
+        let t0 = Instant::now();
+        assert!(!cache.is_fresh(t0));
+
+        cache.record_err(t0);
+        assert!(cache.is_fresh(t0));
+        assert!(cache.is_fresh(t0 + BOKKA_OVERVIEW_TTL / 2));
+        assert!(!cache.is_fresh(t0 + BOKKA_OVERVIEW_TTL));
+    }
+
+    #[test]
+    fn title_history_probe_helpers_select_recent_unread_successes_and_prune_stale() {
+        let make_run = |id: &str, state: vp_chains::ChainRunState, ts: u64| vp_chains::ChainRun {
+            version: 1,
+            run_id: id.into(),
+            chain_id: bokka_bot::TITLE_CHAIN_ID.into(),
+            label: "Session Title · repo/lane/lead#1".into(),
+            repo_root: PathBuf::from("/repo"),
+            slot: "s".into(),
+            detached: false,
+            phases: Vec::new(),
+            state,
+            created_at_ms: ts,
+            started_at_ms: Some(ts),
+            phase_started_at_ms: Some(ts),
+            finished_at_ms: Some(ts + 100),
+            worker_pid: None,
+            launchd_label: None,
+            log_path: None,
+            notify_to: None,
+            lease_until_ms: None,
+            links: Vec::new(),
+            resume_at: None,
+            resumed_at_ms: None,
+            link_depth: 0,
+            trace: Vec::new(),
+        };
+        let runs = vec![
+            make_run("r1", vp_chains::ChainRunState::Succeeded, 1_000),
+            make_run("r2", vp_chains::ChainRunState::Succeeded, 3_000),
+            make_run("r3", vp_chains::ChainRunState::Succeeded, 2_000),
+            make_run(
+                "r4",
+                vp_chains::ChainRunState::Failed {
+                    phase_index: None,
+                    round: None,
+                    exit_code: Some(1),
+                    error: "boom".into(),
+                },
+                4_000,
+            ),
+        ];
+        let mut known = HashMap::new();
+        known.insert("r2".into(), TitleOutcome::Applied("既読".into()));
+        known.insert("stale".into(), TitleOutcome::NotApplied);
+
+        let pending = title_history_runs_needing_outcome(&runs, &known, 3);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].run_id, "r3");
+
+        retain_and_extend_title_outcomes(
+            &mut known,
+            &runs,
+            vec![("r3".into(), TitleOutcome::Applied("新規".into()))],
         );
-        assert_eq!(
-            bokka_model_pill_variant(ModelPill::Synced),
-            CreoPillVariant::Info
-        );
-        assert_eq!(
-            bokka_model_pill_variant(ModelPill::NotInstalled),
-            CreoPillVariant::Warning
-        );
-        assert_eq!(
-            bokka_model_pill_variant(ModelPill::Unmanaged),
-            CreoPillVariant::Neutral
-        );
+        assert!(!known.contains_key("stale"));
+        assert_eq!(known.get("r2"), Some(&TitleOutcome::Applied("既読".into())));
+        assert_eq!(known.get("r3"), Some(&TitleOutcome::Applied("新規".into())));
     }
 
     #[test]
