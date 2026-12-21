@@ -1135,7 +1135,6 @@ impl VpShell {
             self.lane_hud.dismiss_now();
         }
         self.lanes_panel.clear_confirmations();
-        self.lanes_panel.forget_pin_hover();
         self.actions_panel.scoped_repo_notice = None;
         self.settings_panel.confirm_daemon_restart = false;
         if prev == NavSection::Devices && next != NavSection::Devices {
@@ -1226,7 +1225,6 @@ impl VpShell {
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         let was_open = self.sidebar_open;
         self.sidebar_open = !self.sidebar_open;
-        self.lanes_panel.forget_pin_hover();
         if self.sidebar_open {
             self.lane_hud.dismiss_now();
         }
