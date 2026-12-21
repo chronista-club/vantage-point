@@ -526,66 +526,10 @@ pub fn is_passive_console_bytes(bytes: &[u8]) -> bool {
     true
 }
 
-// ── 1×8 ストリップとフォーカス帯 ───────────────────────────────────────────────────────────
+// ── タイトルバー統合 Pin ストリップ共通 ──────────────────────────────────────────────────
 
-/// 1×8 ストリップで、選択中でもホバー中でもないセルの Repo アイコンの不透明度。
-pub const PIN_ICON_DIM_ALPHA: f32 = 0.72;
-
-/// ストリップ直下の 1 行フォーカス帯に何を出すか（data）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PinReadout {
-    /// ピンが 1 つも無く、ホバーも無い。帯ごと出さない（高さを使わない）。
-    Hidden,
-    /// ピンはあるが、ホバーも選択中のピンも無い。控えめな操作ガイドを出す。
-    Guide,
-    /// ピン留め済みのスロット（ホバー中、無ければ選択中のピン）。
-    Pinned { slot: usize },
-    /// ホバー中の空き枠。「アクティブ Lane をピン留め」の案内を出す。
-    EmptySlot { slot: usize },
-}
-
-/// フォーカス帯の対象を決める（calculation）。ホバー中のスロットが最優先、無ければ選択中のピン。
-/// `filled[i]` はスロット `i` がピン留め済みか。範囲外の `hovered` / `active` は無視する。
-#[must_use]
-pub fn resolve_pin_readout(
-    hovered: Option<usize>,
-    active: Option<usize>,
-    filled: &[bool],
-) -> PinReadout {
-    let is_filled = |slot: usize| filled.get(slot).copied().unwrap_or(false);
-    if let Some(slot) = hovered.filter(|slot| *slot < filled.len()) {
-        return if is_filled(slot) {
-            PinReadout::Pinned { slot }
-        } else {
-            PinReadout::EmptySlot { slot }
-        };
-    }
-    if let Some(slot) = active.filter(|slot| is_filled(*slot)) {
-        return PinReadout::Pinned { slot };
-    }
-    if filled.iter().any(|f| *f) {
-        PinReadout::Guide
-    } else {
-        PinReadout::Hidden
-    }
-}
-
-/// セルの `on_hover` を受けてホバー中のスロットを更新する（calculation）。入った時はそのスロット、
-/// 出た時は「今ホバー中として持っているのが自分」の時だけ外す（隣のセルへの移動で、先に来た
-/// 隣の enter を後から来た自分の leave が消さないように）。
-#[must_use]
-pub fn next_hovered_pin_slot(current: Option<usize>, slot: usize, entered: bool) -> Option<usize> {
-    if entered {
-        Some(slot)
-    } else if current == Some(slot) {
-        None
-    } else {
-        current
-    }
-}
-
-/// フォーカス帯の状態語（calculation）: `offline` → `you` → `run` → `ready` → `idle` の優先順。
-/// ストリップのセルは文字を持たないので、帯では短い 5 語に揃える（稼働の種類は出さない）。
+/// 状態語（calculation）: `offline` → `you` → `run` → `ready` → `idle` の優先順。
+/// コンパクトな Pin セルの tooltip 等では短い 5 語に揃える（稼働の種類は出さない）。
 #[must_use]
 pub fn pin_readout_word(
     offline: bool,
@@ -604,67 +548,6 @@ pub fn pin_readout_word(
     } else {
         "idle"
     }
-}
-
-/// 1×8 セルの外枠が表す状態（data）。色はテーマのトークンへ描画側で写す。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PinBorderTone {
-    /// 応答待ち: `semantic_error`（赤）。
-    NeedsYou,
-    /// 稼働中: `semantic_info`（青）。
-    Working,
-    /// 完了報告済み: `semantic_success`（緑）。
-    Ready,
-    /// 待機・選択中: `surface_border`。
-    ActiveIdle,
-    /// 待機・非選択: `surface_border_subtle`（消灯の輪郭）。
-    InactiveIdle,
-    /// lane が見つからない: `surface_border_subtle`（セルごと `opacity(0.45)`）。
-    Offline,
-}
-
-/// 外枠の状態を決める（calculation）。優先順: `offline` → `needs_you` → `working` → `ready` →
-/// 待機（選択中 / 非選択）。`ready` は `status_text == "ready"`。
-#[must_use]
-pub fn pin_deck_cell_border_tone(
-    offline: bool,
-    needs_you: bool,
-    working: bool,
-    status_text: &str,
-    active: bool,
-) -> PinBorderTone {
-    if offline {
-        PinBorderTone::Offline
-    } else if needs_you || status_text == "you" {
-        PinBorderTone::NeedsYou
-    } else if working {
-        PinBorderTone::Working
-    } else if status_text == "ready" {
-        PinBorderTone::Ready
-    } else if active {
-        PinBorderTone::ActiveIdle
-    } else {
-        PinBorderTone::InactiveIdle
-    }
-}
-
-/// 外枠の不透明度（calculation）。応答待ちは選択に関わらず 1.0、稼働中は選択 1.0 / 非選択 0.65、
-/// ready は 0.85 / 0.55、待機の非選択は消灯の輪郭（[`NEON_OFF_OUTLINE_ALPHA`]）。
-#[must_use]
-pub fn pin_border_tone_alpha(tone: PinBorderTone, active: bool) -> f32 {
-    match (tone, active) {
-        (PinBorderTone::Working, false) => 0.65,
-        (PinBorderTone::Ready, true) => 0.85,
-        (PinBorderTone::Ready, false) => 0.55,
-        (PinBorderTone::InactiveIdle, _) => NEON_OFF_OUTLINE_ALPHA,
-        _ => 1.0,
-    }
-}
-
-/// セルの Repo アイコンの不透明度（calculation）。選択中・ホバー中は 1.0、それ以外は控えめ。
-#[must_use]
-pub fn pin_icon_alpha(emphasized: bool) -> f32 {
-    if emphasized { 1.0 } else { PIN_ICON_DIM_ALPHA }
 }
 
 /// アイコンを持たない Repo のモノグラム（calculation）。表示名の最初の英数字（Unicode の文字・数字）を
@@ -1013,57 +896,6 @@ mod tests {
     }
 
     #[test]
-    fn pin_readout_prefers_hovered_slot_over_active_pin() {
-        let filled = [true, false, true, false, false, false, false, false];
-        assert_eq!(
-            resolve_pin_readout(Some(2), Some(0), &filled),
-            PinReadout::Pinned { slot: 2 }
-        );
-        // ホバーが空き枠なら、選択中のピンがあっても空き枠の案内
-        assert_eq!(
-            resolve_pin_readout(Some(1), Some(0), &filled),
-            PinReadout::EmptySlot { slot: 1 }
-        );
-    }
-
-    #[test]
-    fn pin_readout_falls_back_to_active_pin_then_guide_then_hidden() {
-        let filled = [true, false, true, false, false, false, false, false];
-        assert_eq!(
-            resolve_pin_readout(None, Some(2), &filled),
-            PinReadout::Pinned { slot: 2 }
-        );
-        // 選択中が空き枠を指していても（ありえないが）ピン扱いしない
-        assert_eq!(
-            resolve_pin_readout(None, Some(1), &filled),
-            PinReadout::Guide
-        );
-        assert_eq!(resolve_pin_readout(None, None, &filled), PinReadout::Guide);
-        let none = [false; 8];
-        assert_eq!(resolve_pin_readout(None, None, &none), PinReadout::Hidden);
-        // ピンが無くても空き枠のホバーは案内を出す
-        assert_eq!(
-            resolve_pin_readout(Some(4), None, &none),
-            PinReadout::EmptySlot { slot: 4 }
-        );
-        // 範囲外は無視
-        assert_eq!(
-            resolve_pin_readout(Some(9), Some(9), &filled),
-            PinReadout::Guide
-        );
-    }
-
-    #[test]
-    fn hovered_pin_slot_leave_only_clears_its_own_slot() {
-        assert_eq!(next_hovered_pin_slot(None, 3, true), Some(3));
-        assert_eq!(next_hovered_pin_slot(Some(2), 3, true), Some(3));
-        assert_eq!(next_hovered_pin_slot(Some(3), 3, false), None);
-        // 隣（3）の enter が先に来た後の、自分（2）の leave は 3 を消さない
-        assert_eq!(next_hovered_pin_slot(Some(3), 2, false), Some(3));
-        assert_eq!(next_hovered_pin_slot(None, 2, false), None);
-    }
-
-    #[test]
     fn pin_readout_word_uses_five_words_in_priority_order() {
         assert_eq!(pin_readout_word(true, true, true, "you"), "offline");
         assert_eq!(pin_readout_word(false, true, true, "ready"), "you");
@@ -1072,63 +904,6 @@ mod tests {
         assert_eq!(pin_readout_word(false, false, true, "ready"), "run");
         assert_eq!(pin_readout_word(false, false, false, "ready"), "ready");
         assert_eq!(pin_readout_word(false, false, false, "stopped"), "idle");
-    }
-
-    #[test]
-    fn pin_border_tone_priority_is_offline_you_working_ready_idle() {
-        use PinBorderTone as T;
-        assert_eq!(
-            pin_deck_cell_border_tone(true, true, true, "ready", true),
-            T::Offline
-        );
-        assert_eq!(
-            pin_deck_cell_border_tone(false, true, true, "ready", false),
-            T::NeedsYou
-        );
-        assert_eq!(
-            pin_deck_cell_border_tone(false, false, false, "you", false),
-            T::NeedsYou
-        );
-        assert_eq!(
-            pin_deck_cell_border_tone(false, false, true, "ready", true),
-            T::Working
-        );
-        assert_eq!(
-            pin_deck_cell_border_tone(false, false, false, "ready", false),
-            T::Ready
-        );
-        assert_eq!(
-            pin_deck_cell_border_tone(false, false, false, "idle", true),
-            T::ActiveIdle
-        );
-        assert_eq!(
-            pin_deck_cell_border_tone(false, false, false, "idle", false),
-            T::InactiveIdle
-        );
-    }
-
-    #[test]
-    fn pin_border_alpha_keeps_needs_you_bright_and_dims_inactive_states() {
-        use PinBorderTone as T;
-        let eq = |a: f32, b: f32| (a - b).abs() < f32::EPSILON;
-        assert!(eq(pin_border_tone_alpha(T::NeedsYou, false), 1.0));
-        assert!(eq(pin_border_tone_alpha(T::NeedsYou, true), 1.0));
-        assert!(eq(pin_border_tone_alpha(T::Working, true), 1.0));
-        assert!(eq(pin_border_tone_alpha(T::Working, false), 0.65));
-        assert!(eq(pin_border_tone_alpha(T::Ready, true), 0.85));
-        assert!(eq(pin_border_tone_alpha(T::Ready, false), 0.55));
-        assert!(eq(pin_border_tone_alpha(T::ActiveIdle, true), 1.0));
-        assert!(eq(
-            pin_border_tone_alpha(T::InactiveIdle, false),
-            NEON_OFF_OUTLINE_ALPHA
-        ));
-        assert!(eq(pin_border_tone_alpha(T::Offline, false), 1.0));
-    }
-
-    #[test]
-    fn pin_icon_alpha_dims_only_unemphasized_cells() {
-        assert!((pin_icon_alpha(true) - 1.0).abs() < f32::EPSILON);
-        assert!((pin_icon_alpha(false) - PIN_ICON_DIM_ALPHA).abs() < f32::EPSILON);
     }
 
     #[test]

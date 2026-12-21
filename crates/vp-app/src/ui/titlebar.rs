@@ -9,12 +9,13 @@
 use std::collections::HashMap;
 
 use creo_ui_gpui::{
-    CreoIcon, CreoIconName, CreoIconSize, CreoTitlebar, CreoTitlebarButton, creo_titlebar_options,
-    logical_px, to_rgba, tokens,
+    CreoAppThemeExt, CreoIcon, CreoIconName, CreoIconSize, CreoTitlebar, CreoTitlebarButton,
+    creo_titlebar_options, logical_px, to_rgba, tokens,
 };
 use gpui::{
-    AnyElement, Context, CursorStyle, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, TitlebarOptions, div,
+    AnyElement, AppContext, Context, CursorStyle, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled,
+    TitlebarOptions, Window, div,
 };
 
 use super::VpShell;
@@ -188,7 +189,29 @@ pub(crate) struct TitlebarPinSlotModel {
     pub(crate) repo_label: Option<String>,
     pub(crate) display_parts: (String, Option<String>),
     pub(crate) state_word: &'static str,
+    pub(crate) tooltip_text: String,
     pub(crate) aria_label: String,
+}
+
+struct TitlebarPinTooltip {
+    text: SharedString,
+}
+
+impl Render for TitlebarPinTooltip {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.creo_theme_for_window(window);
+        div()
+            .px(logical_px(6.0))
+            .py(logical_px(3.0))
+            .rounded(logical_px(tokens::RADIUS_XS))
+            .bg(to_rgba(theme.surface_surface))
+            .border_1()
+            .border_color(to_rgba(theme.surface_border))
+            .shadow_sm()
+            .text_size(logical_px(10.5))
+            .text_color(to_rgba(theme.text_primary))
+            .child(self.text.clone())
+    }
 }
 
 /// Pure view model for the integrated Option B pin deck centered in [`CreoTitlebar`].
@@ -213,6 +236,7 @@ pub(crate) fn resolve_titlebar_pin_deck(
     wire_unread_counts: &HashMap<String, usize>,
     pins: &PinSettings,
     last_active_lane: Option<&PinLaneTarget>,
+    workspace_lane_visible: bool,
     is_macos: bool,
 ) -> TitlebarPinDeckModel {
     let shortcut_hint = switcher_shortcut_hint(is_macos);
@@ -229,7 +253,8 @@ pub(crate) fn resolve_titlebar_pin_deck(
         let number = slot + 1;
         let slot_state = inspect_pin_deck_slot(state, wire_unread_counts, Some(target));
         let is_offline = slot_state.status == PinDeckSlotStatus::Offline;
-        let is_active = slot_state.is_active && !is_offline;
+        // 同一 Lane が万一複数スロットに重複登録されていても、最初の 1 スロットだけを展開する
+        let is_active = slot_state.is_active && !is_offline && !has_expanded_pin;
         if is_active {
             has_expanded_pin = true;
         }
@@ -296,6 +321,11 @@ pub(crate) fn resolve_titlebar_pin_deck(
             slot_state.working,
             status_text,
         );
+        let tooltip_identity = match repo_label.as_deref() {
+            Some(repo) => format!("{lane_label} ({repo})"),
+            None => lane_label.clone(),
+        };
+        let tooltip_text = format!("#{number} · {tooltip_identity} · {state_word}");
         let jump_hint = pin_shortcut_hint(number);
         let aria_label = if is_offline {
             format!("Pin #{number}: {label_text} (offline, right-click to unpin)")
@@ -324,16 +354,21 @@ pub(crate) fn resolve_titlebar_pin_deck(
             repo_label,
             display_parts,
             state_word,
+            tooltip_text,
             aria_label,
         });
     }
 
-    let next_free_pin_number = first_free_pin_slot(pins).and_then(|free_idx| {
-        let assignable = resolve_assignable_lane_in(state, last_active_lane)?;
-        pin_number_of_target(pins, &assignable.path, &assignable.address)
-            .is_none()
-            .then_some(free_idx + 1)
-    });
+    let next_free_pin_number = if workspace_lane_visible {
+        first_free_pin_slot(pins).and_then(|free_idx| {
+            let assignable = resolve_assignable_lane_in(state, last_active_lane)?;
+            pin_number_of_target(pins, &assignable.path, &assignable.address)
+                .is_none()
+                .then_some(free_idx + 1)
+        })
+    } else {
+        None
+    };
 
     TitlebarPinDeckModel {
         pins: pin_models,
@@ -450,7 +485,7 @@ fn render_titlebar_pin_cell(
                     .flex_shrink_0()
                     .text_size(logical_px(9.5))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(parse_hex_rgba(pin_hex, 0.95))
+                    .text_color(to_rgba(theme.text_primary))
                     .child(SharedString::from(format!("#{number}"))),
             )
             .child(icon);
@@ -501,7 +536,7 @@ fn render_titlebar_pin_cell(
         }
         content = content.child(label_row);
 
-        let mut cell = div()
+        let cell = div()
             .id(SharedString::from(format!("titlebar-pin-slot-{number}")))
             .role(Role::Button)
             .aria_label(SharedString::from(model.aria_label.clone()))
@@ -543,9 +578,6 @@ fn render_titlebar_pin_cell(
             }))
             .child(pin_top_accent_bar(top_bar_color))
             .child(content);
-        if model.is_offline {
-            cell = cell.opacity(0.45);
-        }
         return cell.into_any_element();
     }
 
@@ -580,7 +612,7 @@ fn render_titlebar_pin_cell(
                 .text_color(if model.is_offline {
                     to_rgba(theme.text_tertiary)
                 } else {
-                    parse_hex_rgba(pin_hex, 0.85)
+                    to_rgba(theme.text_secondary)
                 })
                 .child(SharedString::from(number.to_string())),
         )
@@ -590,6 +622,7 @@ fn render_titlebar_pin_cell(
     }
 
     let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let tooltip_text = model.tooltip_text.clone();
     let mut cell = div()
         .id(SharedString::from(format!("titlebar-pin-slot-{number}")))
         .role(Role::Button)
@@ -604,6 +637,13 @@ fn render_titlebar_pin_cell(
         .bg(to_rgba(theme.surface_bg_subtle).alpha(0.45))
         .flex()
         .flex_col()
+        .tooltip(move |_window, cx| {
+            let text = tooltip_text.clone();
+            cx.new(|_| TitlebarPinTooltip {
+                text: SharedString::from(text),
+            })
+            .into()
+        })
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
@@ -770,6 +810,7 @@ fn render_titlebar_pin_deck(
         &shell.ui.wire_unread_counts,
         &pins,
         shell.devices_panel.last_active_lane.as_ref(),
+        shell.is_workspace_lane_visible(),
         is_macos,
     );
     let switcher_open = shell.lane_switcher.open;
@@ -1085,18 +1126,28 @@ mod tests {
             (2, "/repos/vp", "vp/lane/feat-a"),
         ]);
 
-        let deck =
-            resolve_titlebar_pin_deck(&state, &HashMap::new(), &HashMap::new(), &pins, None, true);
+        let deck = resolve_titlebar_pin_deck(
+            &state,
+            &HashMap::new(),
+            &HashMap::new(),
+            &pins,
+            None,
+            true,
+            true,
+        );
         assert_eq!(deck.pins.len(), 2);
         assert_eq!(deck.pins[0].number, 1);
         assert!(!deck.pins[0].is_active);
         assert!(deck.pins[0].is_root_lane);
+        assert!(deck.pins[0].tooltip_text.contains("#1"));
+        assert!(deck.pins[0].tooltip_text.contains("idle"));
         assert_eq!(deck.pins[1].number, 3);
         assert!(deck.pins[1].is_active);
         assert!(!deck.pins[1].is_root_lane);
         assert!(deck.pins[1].working);
         assert_eq!(deck.pins[1].lane_label, "feat-a");
         assert_eq!(deck.pins[1].repo_label.as_deref(), Some("Vantage Point"));
+        assert!(deck.pins[1].tooltip_text.contains("run"));
         assert!(deck.has_expanded_pin);
         assert!(!deck.show_unpinned_pill);
         assert_eq!(
@@ -1104,6 +1155,38 @@ mod tests {
             "active lane is already pinned so '+' is hidden"
         );
         assert_eq!(deck.switcher_hint, "⌘K");
+    }
+
+    #[test]
+    fn resolve_titlebar_pin_deck_expands_only_first_slot_when_active_lane_is_duplicated() {
+        let mut state = SidebarState::default();
+        state.processes.push(RepoPaneState {
+            name: "vantage-point".into(),
+            path: "/repos/vp".into(),
+            expanded: true,
+            state: Some("running".into()),
+            atlas: None,
+        });
+        state
+            .lanes_by_repo
+            .insert("/repos/vp".into(), vec![make_lane("vp", "feat-a", None)]);
+        state.active_lane_address = Some("vp/lane/feat-a".into());
+        let dup_pins = make_pins(&[
+            (0, "/repos/vp", "vp/lane/feat-a"),
+            (2, "/repos/vp", "vp/lane/feat-a"),
+        ]);
+        let deck = resolve_titlebar_pin_deck(
+            &state,
+            &HashMap::new(),
+            &HashMap::new(),
+            &dup_pins,
+            None,
+            true,
+            true,
+        );
+        assert!(deck.pins[0].is_active);
+        assert!(!deck.pins[1].is_active);
+        assert_eq!(deck.pins.iter().filter(|p| p.is_active).count(), 1);
     }
 
     #[test]
@@ -1126,8 +1209,15 @@ mod tests {
         state.active_lane_address = Some("vp/lane/unpinned".into());
         let pins = make_pins(&[(0, "/repos/vp", "vp/lane/lead")]);
 
-        let deck =
-            resolve_titlebar_pin_deck(&state, &HashMap::new(), &HashMap::new(), &pins, None, false);
+        let deck = resolve_titlebar_pin_deck(
+            &state,
+            &HashMap::new(),
+            &HashMap::new(),
+            &pins,
+            None,
+            true,
+            false,
+        );
         assert_eq!(deck.pins.len(), 1);
         assert!(!deck.pins[0].is_active);
         assert!(!deck.has_expanded_pin);
@@ -1155,17 +1245,26 @@ mod tests {
         state.devices_active = true;
 
         let pins = make_pins(&[(0, "/repos/vp", "vp/lane/ghost")]);
-        let deck =
-            resolve_titlebar_pin_deck(&state, &HashMap::new(), &HashMap::new(), &pins, None, true);
+        // workspace_lane_visible=false (e.g. Devices / Settings / World) hides '+' button
+        let deck = resolve_titlebar_pin_deck(
+            &state,
+            &HashMap::new(),
+            &HashMap::new(),
+            &pins,
+            None,
+            false,
+            true,
+        );
         assert_eq!(deck.pins.len(), 1);
         assert!(deck.pins[0].is_offline);
         assert!(!deck.pins[0].is_active);
+        assert!(deck.pins[0].tooltip_text.contains("offline"));
         assert!(!deck.has_expanded_pin);
         assert!(deck.show_unpinned_pill);
         assert!(!deck.active_lane_pill.has_active_lane);
-        assert_eq!(deck.next_free_pin_number, Some(2));
+        assert_eq!(deck.next_free_pin_number, None);
 
-        // Full 8 slots -> no '+' button even when active lane is unpinned
+        // Full 8 slots -> no '+' button even when active lane is unpinned & visible
         state.devices_active = false;
         let full_pins = make_pins(&[
             (0, "/repos/vp", "vp/lane/a"),
@@ -1183,6 +1282,7 @@ mod tests {
             &HashMap::new(),
             &full_pins,
             None,
+            true,
             true,
         );
         assert_eq!(full_deck.pins.len(), 8);

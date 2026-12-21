@@ -3249,7 +3249,7 @@ pub(crate) fn pin_repo_display_name(
 }
 
 /// セル中央の Repo アイコン（`.vp.kdl` の画像 / 組み込み / Luau。無ければモノグラム）+ sub-lane の
-/// `S` バッジ。`alpha` は非選択時の控えめさ（[`super::lanes_layers::pin_icon_alpha`]）。
+/// `S` バッジ。`alpha` は選択状態に応じた控えめさ。
 pub(crate) fn render_pin_cell_icon(
     badge: &super::repo_icon::RepoBadge,
     monogram_source: &str,
@@ -6986,7 +6986,15 @@ fn render_atlas_group_card(
             frame = frame.child(body);
         }
     } else if !group.members.is_empty() {
-        let partitioned = super::lanes_atlases::partition_atlas_group_repos(group, opts.pins);
+        let display = super::lanes_atlases::resolve_atlas_group_display(
+            group,
+            opts.pins,
+            selected_path,
+            expands_here,
+            shell.lanes_panel.is_sub_repo_group_expanded(&key),
+            &shell.ui.sidebar_state,
+            &shell.ui.wire_unread_counts,
+        );
         let mut body = div()
             .w_full()
             .min_w_0()
@@ -6997,54 +7005,21 @@ fn render_atlas_group_card(
             .gap(logical_px(2.0));
 
         let mut next_idx = 0usize;
-        for member in &partitioned.primary {
+        for member in &display.primary {
             body = body.child(render_member(next_idx, member, cx));
             next_idx += 1;
         }
 
-        if !partitioned.sub.is_empty() {
-            let sub_count = partitioned.sub.len();
-            let sub_has_active = partitioned
-                .sub
-                .iter()
-                .any(|m| expands_here && selected_path == Some(m.repo().path.as_str()));
-            let sub_has_working = partitioned.sub.iter().any(|m| match m {
-                super::lanes_atlases::AtlasMember::Running(pg) => pg
-                    .rows
-                    .iter()
-                    .filter_map(|r| r.lane.as_ref())
-                    .any(is_lane_working),
-                super::lanes_atlases::AtlasMember::Paused(_) => false,
-            });
-            let sub_has_needs_you = partitioned.sub.iter().any(|m| match m {
-                super::lanes_atlases::AtlasMember::Running(pg) => {
-                    pg.rows.iter().filter_map(|r| r.lane.as_ref()).any(|l| {
-                        is_lane_needs_you(&shell.ui.sidebar_state, &shell.ui.wire_unread_counts, l)
-                    })
-                }
-                super::lanes_atlases::AtlasMember::Paused(_) => false,
-            });
-            let manually_expanded = shell.lanes_panel.is_sub_repo_group_expanded(&key);
-            let sub_expanded = super::lanes_atlases::should_expand_sub_repos(
-                manually_expanded,
-                sub_has_active,
-                sub_has_working,
-                sub_has_needs_you,
-            );
-            let first_sub_name = partitioned.sub.first().map(|m| {
+        if !display.sub.is_empty() {
+            let sub_count = display.sub.len();
+            let auto_expanded = display.auto_expanded;
+            let sub_expanded = display.sub_expanded;
+            let first_sub_name = display.sub.first().map(|m| {
                 let badge = shell.repo_badge(&m.repo().path);
                 badge.display_name(&m.repo().name)
             });
-            let sub_toggle_key = key.clone();
-            let hover_bg = to_rgba(theme.surface_bg_emphasis);
             let mut sub_toggle = div()
                 .id(SharedString::from(format!("atlas-sub-repos-toggle-{key}")))
-                .role(Role::Button)
-                .aria_label(SharedString::from(if sub_expanded {
-                    format!("Collapse {sub_count} sub repos in {}", group.identity.name)
-                } else {
-                    format!("Expand {sub_count} sub repos in {}", group.identity.name)
-                }))
                 .w_full()
                 .min_w_0()
                 .h(logical_px(20.0))
@@ -7053,12 +7028,6 @@ fn render_atlas_group_card(
                 .flex()
                 .items_center()
                 .gap(logical_px(4.0))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                    shell.lanes_panel.toggle_sub_repo_group(&sub_toggle_key);
-                    cx.notify();
-                }))
                 .child(
                     CreoIcon::new(super::lanes_atlases::atlas_group_chevron_icon(
                         !sub_expanded,
@@ -7074,6 +7043,38 @@ fn render_atlas_group_card(
                         .text_color(to_rgba(theme.text_tertiary))
                         .child(SharedString::from(format!("Sub repos ({sub_count})"))),
                 );
+            if auto_expanded {
+                // 自動展開中はクリックによる反転で状態が裏で汚染されないよう非対話にする
+                sub_toggle = sub_toggle
+                    .aria_label(SharedString::from(format!(
+                        "{sub_count} sub repos in {} (auto-expanded while active or working)",
+                        group.identity.name
+                    )))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(logical_px(9.5))
+                            .text_color(to_rgba(theme.text_tertiary))
+                            .opacity(0.7)
+                            .child("· auto"),
+                    );
+            } else {
+                let sub_toggle_key = key.clone();
+                let hover_bg = to_rgba(theme.surface_bg_emphasis);
+                sub_toggle = sub_toggle
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(if sub_expanded {
+                        format!("Collapse {sub_count} sub repos in {}", group.identity.name)
+                    } else {
+                        format!("Expand {sub_count} sub repos in {}", group.identity.name)
+                    }))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell.lanes_panel.toggle_sub_repo_group(&sub_toggle_key);
+                        cx.notify();
+                    }));
+            }
             if !sub_expanded && let Some(first_name) = first_sub_name {
                 sub_toggle = sub_toggle.child(
                     div()
@@ -7088,21 +7089,27 @@ fn render_atlas_group_card(
             body = body.child(sub_toggle);
 
             if sub_expanded {
-                let mut sub_list = div()
+                let mut sub_inner = div()
                     .w_full()
                     .min_w_0()
-                    .ml(logical_px(8.0))
                     .pl(logical_px(6.0))
                     .border_l_1()
                     .border_color(to_rgba(theme.surface_border_subtle))
                     .flex()
                     .flex_col()
                     .gap(logical_px(1.5));
-                for member in &partitioned.sub {
-                    sub_list = sub_list.child(render_member(next_idx, member, cx));
+                for member in &display.sub {
+                    sub_inner = sub_inner.child(render_member(next_idx, member, cx));
                     next_idx += 1;
                 }
-                body = body.child(sub_list);
+                // `w_full` + `ml` は Taffy で右端が 8px はみ出すため、外側ラッパーの `pl` でインデントする
+                body = body.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .pl(logical_px(8.0))
+                        .child(sub_inner),
+                );
             }
         }
         frame = frame.child(body);
@@ -7258,10 +7265,7 @@ fn render_processings_shelf(
             false,
             &theme,
         ));
-        let displayed_keys: Vec<String> = atlas_groups
-            .iter()
-            .map(|g| g.identity.key.clone())
-            .collect();
+        let displayed_keys = super::lanes_atlases::unpinned_atlas_keys(atlas_groups, pins);
         let atlas_opts = AtlasGroupRenderOpts {
             action_items,
             repo_specs: atlas_specs,
@@ -7494,12 +7498,17 @@ pub(crate) fn render_lanes_panel(
     let scroll_layout =
         super::lanes_atlases::compute_shared_scroll_layout(&atlas_groups, &atlas_home_keys);
     let atlas_layout_sig = super::lanes_atlases::atlas_layout_signature(
-        &atlas_groups,
-        &shell.lanes_panel.atlases,
-        selected_path.as_deref(),
-        atlas_expanded_key.as_deref(),
-        open_drawer_item_count,
-        &shell.lanes_panel.expanded_sub_repo_groups,
+        &super::lanes_atlases::AtlasLayoutSignatureInputs {
+            atlas_groups: &atlas_groups,
+            view: &shell.lanes_panel.atlases,
+            selected_repo_path: selected_path.as_deref(),
+            expanded_key: atlas_expanded_key.as_deref(),
+            open_drawer_item_count,
+            expanded_sub_repos: &shell.lanes_panel.expanded_sub_repo_groups,
+            pins: &pins,
+            sidebar_state: &shell.ui.sidebar_state,
+            wire_unread_counts: &shell.ui.wire_unread_counts,
+        },
     );
     let (
         display_order,
