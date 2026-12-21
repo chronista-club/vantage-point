@@ -3294,7 +3294,7 @@ mod tests {
             serde_json::json!({ "engine": "shell", "mode": "tui" })
         );
         assert_eq!(np["quick_default"], true);
-        assert_eq!(np["slots"].as_array().map(Vec::len), Some(13));
+        assert_eq!(np["slots"].as_array().map(Vec::len), Some(14));
     }
 
     #[test]
