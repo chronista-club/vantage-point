@@ -607,6 +607,7 @@ impl LanePool {
         match &slot.host {
             ChatHost::Agy(h) if kind == EngineKind::Agy => Ok(h.config_handle()),
             ChatHost::Muse(h) if kind == EngineKind::Muse => Ok(h.config_handle()),
+            ChatHost::Bokka(h) if kind == EngineKind::Bokka => Ok(h.config_handle()),
             _ => Err(format!(
                 "session {session} は {} ではありません",
                 kind.agent_name()
@@ -784,6 +785,11 @@ impl LanePool {
             anyhow::bail!(
                 "engine が未知の agent では console を立てられません（addr={addr}, agent={agent}）。\
                  engine を明示指定してください（conversation / codex / grok / opencode / shell）"
+            );
+        }
+        if EngineKind::from_agent(&agent) == Some(EngineKind::Bokka) {
+            anyhow::bail!(
+                "bokka は Chat（gui）専用のため console（tui）を作成できません（addr={addr}）"
             );
         }
         // focused と root は動かさない（PTY を持つ session に focused を向けると次の submit が排他で拒否される）。
@@ -1121,6 +1127,13 @@ impl LanePool {
                 "gui（chat）は gui host を持つ engine の session のみ（addr={addr}, session={session}, agent={session_agent}）"
             );
         }
+        if mode == SessionMode::Tui
+            && EngineKind::from_agent(&session_agent) == Some(EngineKind::Bokka)
+        {
+            anyhow::bail!(
+                "bokka は Chat（gui）専用のため console（tui）へ切り替えられません（addr={addr}, session={session}）"
+            );
+        }
 
         // 永続に失敗したら Err（成功を返すと次の reconcile で黙って戻る）。
         session_registry::set_session_mode(&addr.repo, &lane_label, &default_agent, session, mode)
@@ -1313,7 +1326,12 @@ impl LanePool {
                     lane_label: lane_label.clone(),
                     session_key: resolved.key,
                     session_id: resolved.conversation.clone(),
-                    config_intent: Vec::new(),
+                    config_intent: resolved
+                        .settings
+                        .as_ref()
+                        .and_then(crate::conversation::EngineSettings::bokka)
+                        .map(crate::conversation::bokka_settings::BokkaSettings::config_pairs)
+                        .unwrap_or_default(),
                 })
                 .map_err(spawn_error)?,
             ),

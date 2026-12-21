@@ -3101,6 +3101,7 @@ pub fn build_acp_settings_payload(
     let (key, allowed_keys): (&str, &[&str]) = match agent {
         "agy" => ("agy", &["model", "thought_level", "mode"]),
         "muse" => ("muse", &["model", "mode"]),
+        "bokka" => ("bokka", &["model"]),
         "grok" => ("grok", &["model", "reasoning_effort"]),
         _ => return None,
     };
@@ -3995,6 +3996,20 @@ mod tests {
         );
         assert_eq!(
             build_acp_settings_payload("grok", &grok_opts, "mode", "plan"),
+            None
+        );
+        let bokka_opts = vec![AcpConfigOption {
+            id: "model".into(),
+            name: "Model".into(),
+            current_value: "plamo-3-chat".into(),
+            choices: vec![],
+        }];
+        assert_eq!(
+            build_acp_settings_payload("bokka", &bokka_opts, "model", "qwen3-8b"),
+            Some(json!({"bokka": {"model": "qwen3-8b"}}))
+        );
+        assert_eq!(
+            build_acp_settings_payload("bokka", &bokka_opts, "mode", "plan"),
             None
         );
     }

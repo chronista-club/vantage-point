@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use vp_bokka::resident::{
     ResidentSettings, chat_model_rank, normalize_status_liveness, normalized_base, probe_models,
-    read_status, resolve_infer_base_url, select_chat_model, touch, validate_loopback_url,
+    read_status, resolve_infer_base_url, select_chat_model, validate_loopback_url,
 };
 
 pub const SESSIONS_REL_DIR: &str = "bokka-acp/sessions";
@@ -58,7 +58,7 @@ const THINK_CLOSE: &str = "</think>";
 
 const STOPPED_RESPONSE_MSG: &str = "応答を停止しました";
 const EMPTY_RESPONSE_MSG: &str = "空の応答が返されました（思考ブロックのみ、または出力なし）";
-const TRUNCATED_RESPONSE_MSG: &str = "応答が上限サイズ（128 KiB）に達したため切り上げました";
+const MAX_PREFILL_WAIT_BYTES: usize = 4 * 1024;
 
 pub const SYSTEM_PROMPT: &str = "あなたは歩荷くん（Vantage Point に常駐するローカルアシスタント）です。\
 簡潔で丁寧な日本語で応答してください。設計の相談・手順の整理・メモの要約など、\
@@ -172,14 +172,49 @@ fn ensure_dir_not_symlink(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// `bokka-acp` と `bokka-acp/sessions` の全中間ディレクトリを symlink 検査する。
+fn ensure_session_ancestors_not_symlink(dir: &Path) -> Result<(), String> {
+    if dir.file_name() == Some(std::ffi::OsStr::new("sessions"))
+        && let Some(parent) = dir.parent()
+        && parent.file_name() == Some(std::ffi::OsStr::new("bokka-acp"))
+    {
+        ensure_dir_not_symlink(parent)?;
+    }
+    ensure_dir_not_symlink(dir)
+}
+
+fn ensure_dir_0700(dir: &Path) -> Result<(), String> {
+    ensure_dir_not_symlink(dir)?;
+    if !dir.exists() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder
+            .create(dir)
+            .map_err(|e| format!("session ディレクトリ作成失敗 ({}): {e}", dir.display()))?;
+    }
+    ensure_dir_not_symlink(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("session ディレクトリ権限設定失敗 ({}): {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
 /// セッションファイルを読み込む。
 ///
-/// - 不正 ID / symlink / 非通常ファイルは `Err` で拒否する。
+/// - 不正 ID / symlink（中間ディレクトリ含む）/ 非通常ファイル / サイズ上限超過 /
+///   読込失敗 / 破損 JSON はすべて `Err` で拒否する（既存ファイルを空履歴で上書きしない）。
 /// - ファイルが存在しない場合は `Err(LoadError::NotFound)`。
-/// - 破損 JSON やサイズ上限超過は空セッションへ安全にフォールバックする。
 pub fn load_session_file(dir: &Path, id: &str) -> Result<SessionFile, LoadError> {
     let path = session_file_path(dir, id).map_err(LoadError::InvalidId)?;
-    ensure_dir_not_symlink(dir).map_err(LoadError::Rejected)?;
+    ensure_session_ancestors_not_symlink(dir).map_err(LoadError::Rejected)?;
 
     let meta = match std::fs::symlink_metadata(&path) {
         Ok(m) => m,
@@ -193,52 +228,48 @@ pub fn load_session_file(dir: &Path, id: &str) -> Result<SessionFile, LoadError>
         )));
     }
     if meta.len() > MAX_SESSION_FILE_BYTES {
-        tracing::warn!(
-            path = %path.display(),
-            bytes = meta.len(),
-            "bokka-acp session ファイルが上限サイズを超えているため空履歴で復元します"
-        );
-        return Ok(SessionFile::new(id, None));
+        return Err(LoadError::Rejected(format!(
+            "session ファイルが上限サイズ（{MAX_SESSION_FILE_BYTES} bytes）を超えています: {}",
+            meta.len()
+        )));
     }
-    let Ok(file) = std::fs::File::open(&path) else {
-        return Ok(SessionFile::new(id, None));
-    };
-    let mut bytes = Vec::new();
-    if file
-        .take(MAX_SESSION_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
-        || bytes.len() as u64 > MAX_SESSION_FILE_BYTES
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
     {
-        tracing::warn!(
-            path = %path.display(),
-            "bokka-acp session ファイルの読み込みに失敗したため空履歴で復元します"
-        );
-        return Ok(SessionFile::new(id, None));
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
-    match serde_json::from_slice::<SessionFile>(&bytes) {
-        Ok(mut parsed) => {
-            parsed.schema_version = SESSION_SCHEMA_VERSION;
-            parsed.id = id.to_string();
-            Ok(parsed)
-        }
-        Err(e) => {
-            tracing::warn!(
-                path = %path.display(),
-                "bokka-acp session JSON が破損しているため空履歴で復元します: {e}"
-            );
-            Ok(SessionFile::new(id, None))
-        }
+    let file = opts
+        .open(&path)
+        .map_err(|e| LoadError::Rejected(format!("session ファイルのオープン失敗: {e}")))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SESSION_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| LoadError::Rejected(format!("session ファイルの読み込み失敗: {e}")))?;
+    if bytes.len() as u64 > MAX_SESSION_FILE_BYTES {
+        return Err(LoadError::Rejected(format!(
+            "session ファイルが上限サイズ（{MAX_SESSION_FILE_BYTES} bytes）を超えています"
+        )));
     }
+    let mut parsed: SessionFile = serde_json::from_slice(&bytes)
+        .map_err(|e| LoadError::Rejected(format!("session JSON が破損しています: {e}")))?;
+    parsed.schema_version = SESSION_SCHEMA_VERSION;
+    parsed.id = id.to_string();
+    Ok(parsed)
 }
 
-/// セッションファイルを atomic write で保存する（symlink 拒否・サイズ上限チェック付き）。
+/// セッションファイルを atomic write で保存する（symlink 拒否・0700/0600 権限・サイズ上限付き）。
 pub fn save_session_file(dir: &Path, session: &SessionFile) -> Result<(), String> {
     let path = session_file_path(dir, &session.id)?;
-    ensure_dir_not_symlink(dir)?;
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("session ディレクトリ作成失敗 ({}): {e}", dir.display()))?;
-    ensure_dir_not_symlink(dir)?;
+    ensure_session_ancestors_not_symlink(dir)?;
+    if dir.file_name() == Some(std::ffi::OsStr::new("sessions"))
+        && let Some(parent) = dir.parent()
+        && parent.file_name() == Some(std::ffi::OsStr::new("bokka-acp"))
+    {
+        ensure_dir_0700(parent)?;
+    }
+    ensure_dir_0700(dir)?;
 
     if let Ok(meta) = std::fs::symlink_metadata(&path)
         && (meta.file_type().is_symlink() || !meta.is_file())
@@ -263,10 +294,14 @@ pub fn save_session_file(dir: &Path, session: &SessionFile) -> Result<(), String
     );
     let tmp_path = dir.join(tmp_name);
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
         Ok(())
@@ -558,11 +593,22 @@ pub enum StreamSegment {
     Message(String),
 }
 
-/// 分割チャンク・ASCII 大文字小文字・prefill 型 `</think>` に耐えるストリーミング分離器。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ThinkState {
+    /// 応答冒頭（prefill 型の `</think>` を確実に検出する区間）
+    #[default]
+    StartOfTurn,
+    /// `<think>` の内側
+    InThink,
+    /// 通常本文の中（リテラル `</think>` はそのまま本文として通す。新規 `<think>` のみ `InThink` へ）
+    InMessage,
+}
+
+/// 分割チャンク・ASCII 大文字小文字・prefill 型 `</think>` に耐える 3 状態ストリーミング分離器。
 #[derive(Debug, Default)]
 pub struct ThinkSplitter {
     pending: String,
-    in_think: bool,
+    state: ThinkState,
     stripped_leading: bool,
 }
 
@@ -590,74 +636,96 @@ impl ThinkSplitter {
             if self.pending.is_empty() {
                 break;
             }
-            if self.in_think {
-                if let Some(close_pos) = find_ascii_ci(&self.pending, THINK_CLOSE) {
-                    let thought = self.pending[..close_pos].to_string();
-                    self.pending.drain(..close_pos + THINK_CLOSE.len());
-                    self.in_think = false;
-                    self.stripped_leading = true;
-                    push_segment(&mut out, true, thought);
-                    continue;
-                }
-                if flush {
-                    let thought = std::mem::take(&mut self.pending);
-                    push_segment(&mut out, true, thought);
+            match self.state {
+                ThinkState::InThink => {
+                    if let Some(close_pos) = find_ascii_ci(&self.pending, THINK_CLOSE) {
+                        let thought = self.pending[..close_pos].to_string();
+                        self.pending.drain(..close_pos + THINK_CLOSE.len());
+                        self.state = ThinkState::InMessage;
+                        self.stripped_leading = true;
+                        push_segment(&mut out, true, thought);
+                        continue;
+                    }
+                    if flush {
+                        let thought = std::mem::take(&mut self.pending);
+                        push_segment(&mut out, true, thought);
+                        break;
+                    }
+                    let keep = trailing_tag_prefix_len(&self.pending, &[THINK_CLOSE]);
+                    let emit_len = self.pending.len() - keep;
+                    if emit_len > 0 {
+                        let thought = self.pending[..emit_len].to_string();
+                        self.pending.drain(..emit_len);
+                        push_segment(&mut out, true, thought);
+                    }
                     break;
                 }
-                let keep = trailing_tag_prefix_len(&self.pending, &[THINK_CLOSE]);
-                let emit_len = self.pending.len() - keep;
-                if emit_len > 0 {
-                    let thought = self.pending[..emit_len].to_string();
-                    self.pending.drain(..emit_len);
-                    push_segment(&mut out, true, thought);
+                ThinkState::StartOfTurn => {
+                    let open_pos = find_ascii_ci(&self.pending, THINK_OPEN);
+                    let close_pos = find_ascii_ci(&self.pending, THINK_CLOSE);
+                    match (open_pos, close_pos) {
+                        // prefill 型モデル: 開始 `<think>` より前に `</think>` が来たら直前までを思考として扱う
+                        (None, Some(cp)) => {
+                            let thought = self.pending[..cp].to_string();
+                            self.pending.drain(..cp + THINK_CLOSE.len());
+                            self.state = ThinkState::InMessage;
+                            self.stripped_leading = true;
+                            push_segment(&mut out, true, thought);
+                            continue;
+                        }
+                        (Some(op), Some(cp)) if cp < op => {
+                            let thought = self.pending[..cp].to_string();
+                            self.pending.drain(..cp + THINK_CLOSE.len());
+                            self.state = ThinkState::InMessage;
+                            self.stripped_leading = true;
+                            push_segment(&mut out, true, thought);
+                            continue;
+                        }
+                        (Some(op), _) => {
+                            let msg = self.pending[..op].to_string();
+                            self.pending.drain(..op + THINK_OPEN.len());
+                            self.state = ThinkState::InThink;
+                            self.emit_message(&mut out, msg);
+                            continue;
+                        }
+                        (None, None) => {
+                            if flush {
+                                let msg = std::mem::take(&mut self.pending);
+                                self.state = ThinkState::InMessage;
+                                self.emit_message(&mut out, msg);
+                                break;
+                            }
+                            if self.pending.len() >= MAX_PREFILL_WAIT_BYTES {
+                                self.state = ThinkState::InMessage;
+                                continue;
+                            }
+                            break;
+                        }
+                    }
                 }
-                break;
-            } else {
-                let open_pos = find_ascii_ci(&self.pending, THINK_OPEN);
-                let close_pos = find_ascii_ci(&self.pending, THINK_CLOSE);
-                match (open_pos, close_pos) {
-                    // prefill 型モデル: 開始 `<think>` より前に `</think>` が来たら直前までを思考として扱う
-                    (None, Some(cp)) => {
-                        let thought = self.pending[..cp].to_string();
-                        self.pending.drain(..cp + THINK_CLOSE.len());
-                        self.stripped_leading = true;
-                        push_segment(&mut out, true, thought);
-                        continue;
-                    }
-                    (Some(op), Some(cp)) if cp < op => {
-                        let thought = self.pending[..cp].to_string();
-                        self.pending.drain(..cp + THINK_CLOSE.len());
-                        self.stripped_leading = true;
-                        push_segment(&mut out, true, thought);
-                        continue;
-                    }
-                    (Some(op), _) => {
+                ThinkState::InMessage => {
+                    if let Some(op) = find_ascii_ci(&self.pending, THINK_OPEN) {
                         let msg = self.pending[..op].to_string();
                         self.pending.drain(..op + THINK_OPEN.len());
-                        self.in_think = true;
+                        self.state = ThinkState::InThink;
                         self.emit_message(&mut out, msg);
                         continue;
                     }
-                    (None, None) => {
-                        if flush {
-                            let msg = std::mem::take(&mut self.pending);
-                            self.emit_message(&mut out, msg);
-                            break;
-                        }
-                        // prefill 型 `</think>` が分割された場合、直前の本文まで Thought へ送るため
-                        // 末尾が `</think>` の部分一致なら pending 全体を保留する。
-                        if trailing_tag_prefix_len(&self.pending, &[THINK_CLOSE]) > 0 {
-                            break;
-                        }
-                        let keep = trailing_tag_prefix_len(&self.pending, &[THINK_OPEN]);
-                        let emit_len = self.pending.len() - keep;
-                        if emit_len > 0 {
-                            let msg = self.pending[..emit_len].to_string();
-                            self.pending.drain(..emit_len);
-                            self.emit_message(&mut out, msg);
-                        }
+                    if flush {
+                        let msg = std::mem::take(&mut self.pending);
+                        self.emit_message(&mut out, msg);
                         break;
                     }
+                    // 通常本文ではリテラル `</think>` を思考扱いせず、新規 `<think>` の末尾部分一致だけを残して
+                    // 前方の確定済み本文を即 emit する。
+                    let keep = trailing_tag_prefix_len(&self.pending, &[THINK_OPEN]);
+                    let emit_len = self.pending.len() - keep;
+                    if emit_len > 0 {
+                        let msg = self.pending[..emit_len].to_string();
+                        self.pending.drain(..emit_len);
+                        self.emit_message(&mut out, msg);
+                    }
+                    break;
                 }
             }
         }
@@ -1154,12 +1222,27 @@ async fn stream_chat_completion(
     }
 }
 
+/// 保存済み `session.model` を利用可能なチャットモデル一覧と同期する。
+/// 一覧が非空で保存済みモデルが含まれない場合は先頭（PLaMo 第一）へ切り替える。
+fn sync_selected_model(session: &mut SessionFile, models: &[String]) -> Option<String> {
+    let choices = sorted_chat_models(models);
+    if !choices.is_empty() {
+        let valid = session
+            .model
+            .as_deref()
+            .is_some_and(|m| choices.iter().any(|c| c == m));
+        if !valid {
+            session.model = choices.first().cloned();
+        }
+    }
+    session.model.clone()
+}
+
 /// 指定した transport で `vp-bokka` ACP サーバーを実行する。
 pub async fn run_with_transport(
     state: Arc<BokkaAcpState>,
     transport: impl ConnectTo<Agent> + 'static,
 ) -> Result<(), Error> {
-    let init_state = Arc::clone(&state);
     let new_state = Arc::clone(&state);
     let load_state = Arc::clone(&state);
     let config_state = Arc::clone(&state);
@@ -1171,7 +1254,6 @@ pub async fn run_with_transport(
         .name("vp-bokka")
         .on_receive_request(
             async move |req: InitializeRequest, responder, _cx| {
-                let _ = &init_state;
                 responder.respond(
                     InitializeResponse::new(req.protocol_version)
                         .agent_info(
@@ -1214,7 +1296,19 @@ pub async fn run_with_transport(
                 let cx = cx.clone();
                 cx.clone().spawn(async move {
                     let id = req.session_id.to_string();
-                    let session = match load_session_file(&state.sessions_dir, &id) {
+                    let busy = state
+                        .active_prompts
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .contains_key(&id);
+                    if busy {
+                        let _ = responder.respond_with_error(
+                            Error::invalid_request()
+                                .data("prompt already in progress for this session".to_string()),
+                        );
+                        return Ok(());
+                    }
+                    let mut session = match load_session_file(&state.sessions_dir, &id) {
                         Ok(s) => s,
                         Err(e) => {
                             let _ = responder
@@ -1223,16 +1317,25 @@ pub async fn run_with_transport(
                         }
                     };
                     let (_, models) = state.resolve_endpoint_and_models().await;
-                    let mut session = session;
-                    if session.model.is_none() {
-                        session.model = select_chat_model(&models);
+                    let synced = sync_selected_model(&mut session, &models);
+                    // probe 待ちの間に別 prompt が開始されていないか再確認
+                    let busy_now = state
+                        .active_prompts
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .contains_key(&id);
+                    if busy_now {
+                        let _ = responder.respond_with_error(
+                            Error::invalid_request()
+                                .data("prompt already in progress for this session".to_string()),
+                        );
+                        return Ok(());
                     }
                     if let Err(e) = replay_messages(&cx, &session) {
                         let _ = responder.respond_with_error(e);
                         return Ok(());
                     }
-                    let config_options =
-                        build_model_config_options(&models, session.model.as_deref());
+                    let config_options = build_model_config_options(&models, synced.as_deref());
                     state
                         .sessions
                         .lock()
@@ -1335,16 +1438,35 @@ pub async fn run_with_transport(
                     Ok(token) => token,
                     Err(e) => return responder.respond_with_error(e),
                 };
+                // spawn の外でガードを構築し、未 poll で drop されても active_prompts から必ず解放する。
+                let guard = ActivePromptGuard {
+                    state: Arc::clone(&state),
+                    session_id: sid.clone(),
+                };
 
                 let cx_task = cx.clone();
                 cx.spawn(async move {
-                    let _guard = ActivePromptGuard {
-                        state: Arc::clone(&state),
-                        session_id: sid.clone(),
+                    let _guard = guard;
+                    let user_msg = StoredMessage {
+                        role: MessageRole::User,
+                        content: prompt_text.clone(),
+                        created_at_ms: now_epoch_ms(),
+                        error: None,
                     };
-                    touch();
 
-                    let (base_url, models) = state.resolve_endpoint_and_models().await;
+                    let (base_url, models) = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            let _ = responder.respond(PromptResponse::new(StopReason::Cancelled));
+                            return Ok(());
+                        }
+                        res = state.resolve_endpoint_and_models() => res,
+                    };
+                    if cancel.is_cancelled() {
+                        let _ = responder.respond(PromptResponse::new(StopReason::Cancelled));
+                        return Ok(());
+                    }
+
                     let url = match build_chat_completions_url(&base_url) {
                         Ok(u) => u,
                         Err(msg) => {
@@ -1365,27 +1487,16 @@ pub async fn run_with_transport(
                             );
                             return Ok(());
                         };
-                        let model = session
-                            .model
-                            .clone()
-                            .filter(|m| !m.trim().is_empty())
-                            .or_else(|| select_chat_model(&models));
-                        let Some(model) = model else {
+                        let Some(model) = sync_selected_model(session, &models) else {
                             let _ = responder.respond_with_error(
                                 Error::internal_error()
                                     .data("利用可能なチャットモデルが見つかりません".to_string()),
                             );
                             return Ok(());
                         };
-                        session.model = Some(model.clone());
-                        session.messages.push(StoredMessage {
-                            role: MessageRole::User,
-                            content: prompt_text.clone(),
-                            created_at_ms: now_epoch_ms(),
-                            error: None,
-                        });
-                        session.updated_at_ms = now_epoch_ms();
-                        (model, session.messages.clone())
+                        let mut snapshot = session.messages.clone();
+                        snapshot.push(user_msg.clone());
+                        (model, snapshot)
                     };
 
                     let body = build_chat_request_body(&model, &history_snapshot);
@@ -1394,29 +1505,13 @@ pub async fn run_with_transport(
                     })
                     .await;
 
-                    let (assistant_msg, response) = match outcome {
-                        PromptOutcome::EndTurn {
-                            assistant_text,
-                            truncated,
-                        } => {
-                            let error = if assistant_text.trim().is_empty() {
-                                Some(EMPTY_RESPONSE_MSG.to_string())
-                            } else if truncated {
-                                Some(TRUNCATED_RESPONSE_MSG.to_string())
-                            } else {
-                                None
-                            };
-                            (
-                                StoredMessage {
-                                    role: MessageRole::Assistant,
-                                    content: assistant_text,
-                                    created_at_ms: now_epoch_ms(),
-                                    error,
-                                },
-                                Ok(PromptResponse::new(StopReason::EndTurn)),
-                            )
-                        }
-                        PromptOutcome::Cancelled { assistant_text } => (
+                    let (assistant_msg, response) = if cancel.is_cancelled() {
+                        let assistant_text = match outcome {
+                            PromptOutcome::Cancelled { assistant_text }
+                            | PromptOutcome::EndTurn { assistant_text, .. }
+                            | PromptOutcome::Failed { assistant_text, .. } => assistant_text,
+                        };
+                        (
                             StoredMessage {
                                 role: MessageRole::Assistant,
                                 content: assistant_text,
@@ -1424,27 +1519,83 @@ pub async fn run_with_transport(
                                 error: Some(STOPPED_RESPONSE_MSG.to_string()),
                             },
                             Ok(PromptResponse::new(StopReason::Cancelled)),
-                        ),
-                        PromptOutcome::Failed {
-                            assistant_text,
-                            error,
-                        } => (
-                            StoredMessage {
-                                role: MessageRole::Assistant,
-                                content: assistant_text,
-                                created_at_ms: now_epoch_ms(),
-                                error: Some(error.clone()),
-                            },
-                            Err(Error::internal_error().data(error)),
-                        ),
+                        )
+                    } else {
+                        match outcome {
+                            PromptOutcome::EndTurn {
+                                assistant_text,
+                                truncated,
+                            } => {
+                                if truncated {
+                                    // 切り詰め済みターンは StopReason::MaxTokens で返し、error は立てず次ターン履歴を保つ。
+                                    (
+                                        StoredMessage {
+                                            role: MessageRole::Assistant,
+                                            content: assistant_text,
+                                            created_at_ms: now_epoch_ms(),
+                                            error: None,
+                                        },
+                                        Ok(PromptResponse::new(StopReason::MaxTokens)),
+                                    )
+                                } else if assistant_text.trim().is_empty() {
+                                    let _ = send_chunk(
+                                        &cx_task,
+                                        &sid,
+                                        StreamSegment::Message(EMPTY_RESPONSE_MSG.to_string()),
+                                    );
+                                    (
+                                        StoredMessage {
+                                            role: MessageRole::Assistant,
+                                            content: EMPTY_RESPONSE_MSG.to_string(),
+                                            created_at_ms: now_epoch_ms(),
+                                            error: Some(EMPTY_RESPONSE_MSG.to_string()),
+                                        },
+                                        Ok(PromptResponse::new(StopReason::EndTurn)),
+                                    )
+                                } else {
+                                    (
+                                        StoredMessage {
+                                            role: MessageRole::Assistant,
+                                            content: assistant_text,
+                                            created_at_ms: now_epoch_ms(),
+                                            error: None,
+                                        },
+                                        Ok(PromptResponse::new(StopReason::EndTurn)),
+                                    )
+                                }
+                            }
+                            PromptOutcome::Cancelled { assistant_text } => (
+                                StoredMessage {
+                                    role: MessageRole::Assistant,
+                                    content: assistant_text,
+                                    created_at_ms: now_epoch_ms(),
+                                    error: Some(STOPPED_RESPONSE_MSG.to_string()),
+                                },
+                                Ok(PromptResponse::new(StopReason::Cancelled)),
+                            ),
+                            PromptOutcome::Failed {
+                                assistant_text,
+                                error,
+                            } => (
+                                StoredMessage {
+                                    role: MessageRole::Assistant,
+                                    content: assistant_text,
+                                    created_at_ms: now_epoch_ms(),
+                                    error: Some(error.clone()),
+                                },
+                                Err(Error::internal_error().data(error)),
+                            ),
+                        }
                     };
 
+                    // User + Assistant を 1 回のロックと atomic write で一貫保存する。
                     let saved = {
                         let mut guard = state
                             .sessions
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         guard.get_mut(&sid).map(|session| {
+                            session.messages.push(user_msg);
                             session.messages.push(assistant_msg);
                             session.updated_at_ms = now_epoch_ms();
                             session.clone()
@@ -1639,6 +1790,49 @@ mod tests {
             ]
         );
 
+        // 実トークン単位分割（prefill 型 `</think>` — 冒頭でタグ無しトークンが続いてから `</think>`）
+        let mut s = ThinkSplitter::new();
+        let mut segs = Vec::new();
+        for chunk in ["まず", "考える", "</think>", "結論"] {
+            segs.extend(s.push(chunk));
+        }
+        segs.extend(s.finish());
+        assert_eq!(
+            coalesce(segs),
+            vec![
+                StreamSegment::Thought("まず考える".to_string()),
+                StreamSegment::Message("結論".to_string()),
+            ]
+        );
+
+        // 通常本文（InMessage）に入った後のリテラル `</think>` は Thought にせずそのまま本文として通す
+        let mut s = ThinkSplitter::new();
+        let mut segs = Vec::new();
+        for chunk in ["<think>推論</think>", "例: </think> は閉じタグです"] {
+            segs.extend(s.push(chunk));
+        }
+        segs.extend(s.finish());
+        assert_eq!(
+            coalesce(segs),
+            vec![
+                StreamSegment::Thought("推論".to_string()),
+                StreamSegment::Message("例: </think> は閉じタグです".to_string()),
+            ]
+        );
+
+        // 通常本文末尾の `<` は pending 全体を詰まらせず、前方確定済み本文を即 emit する
+        let mut s = ThinkSplitter::new();
+        let mut segs = s.push("<think>ok</think>");
+        segs.extend(s.push("長い段落です a <"));
+        assert!(
+            segs.iter().any(
+                |seg| matches!(seg, StreamSegment::Message(m) if m.contains("長い段落です a "))
+            ),
+            "末尾 `<` の手前の本文が即 emit されるべき: {segs:?}"
+        );
+        let tail = s.finish();
+        assert_eq!(tail, vec![StreamSegment::Message("<".to_string())]);
+
         // 通常の不等号は flush で落とさない
         let mut s = ThinkSplitter::new();
         let mut segs = s.push("a < b");
@@ -1721,15 +1915,36 @@ mod tests {
             Err(LoadError::InvalidId(_))
         ));
 
-        // 破損 JSON フォールバック
+        // 破損 JSON / 超過サイズは空 Ok で上書き破壊させず Err で拒否する（LoadFallback::NewSession 発火用）
         std::fs::write(dir.join("corrupt-1.json"), b"{not json").unwrap();
-        let fallback = load_session_file(&dir, "corrupt-1").unwrap();
-        assert_eq!(fallback.id, "corrupt-1");
-        assert!(fallback.messages.is_empty());
+        assert!(matches!(
+            load_session_file(&dir, "corrupt-1"),
+            Err(LoadError::Rejected(_))
+        ));
 
-        // symlink 拒否
+        let oversized = dir.join("big-1.json");
+        std::fs::File::create(&oversized)
+            .unwrap()
+            .set_len(MAX_SESSION_FILE_BYTES + 1)
+            .unwrap();
+        assert!(matches!(
+            load_session_file(&dir, "big-1"),
+            Err(LoadError::Rejected(_))
+        ));
+
+        // Unix 権限（dir 0700 / file 0600）と中間ディレクトリ・ファイル symlink 拒否
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "sessions dir mode must be 0700");
+            let file_mode = std::fs::metadata(dir.join("sess-001.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600, "session file mode must be 0600");
+
             let target = tmp.path().join("outside.json");
             std::fs::write(&target, b"{}").unwrap();
             std::os::unix::fs::symlink(&target, dir.join("sym-1.json")).unwrap();
@@ -1740,6 +1955,18 @@ mod tests {
             let mut bad = SessionFile::new("sym-1", None);
             bad.model = Some("x".to_string());
             assert!(save_session_file(&dir, &bad).is_err());
+
+            // 中間ディレクトリ `bokka-acp` が symlink の場合も拒否する
+            let tmp2 = tempfile::tempdir().unwrap();
+            let real_dir = tmp2.path().join("real");
+            std::fs::create_dir_all(real_dir.join("sessions")).unwrap();
+            std::os::unix::fs::symlink(&real_dir, tmp2.path().join("bokka-acp")).unwrap();
+            let sym_sessions = sessions_dir(tmp2.path());
+            assert!(matches!(
+                load_session_file(&sym_sessions, "sess-001"),
+                Err(LoadError::Rejected(_))
+            ));
+            assert!(save_session_file(&sym_sessions, &session).is_err());
         }
     }
 
@@ -1910,7 +2137,7 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
                 .await;
             let _ = sock
-                .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"start\"}}]}\n\n")
+                .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"<think>start\"}}]}\n\n")
                 .await;
             let _ = sock.flush().await;
             // クライアント中断まで接続を維持する
@@ -1981,5 +2208,112 @@ mod tests {
         result.unwrap();
         let _ = agent_task.await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn acp_load_rejected_during_active_prompt_and_model_sync_fallback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requested_model = Arc::new(Mutex::new(String::new()));
+        let req_model_srv = Arc::clone(&requested_model);
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let raw = String::from_utf8_lossy(&buf[..n]);
+            if let Some((_, body)) = raw.split_once("\r\n\r\n")
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(body)
+                && let Some(m) = v["model"].as_str()
+            {
+                *req_model_srv.lock().unwrap() = m.to_string();
+            }
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                .await;
+            let _ = sock
+                .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"<think>wait\"}}]}\n\n")
+                .await;
+            let _ = sock.flush().await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = sock
+                .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"</think>ok\"}}]}\n\n")
+                .await;
+            let _ = sock.write_all(b"data: [DONE]\n\n").await;
+            let _ = sock.flush().await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        // 保存済みモデルが一覧に無い古い名前でも先頭モデル（plamo-3-chat）へ同期されること
+        let stale = SessionFile::new("stale-model-1", Some("removed-model".to_string()));
+        save_session_file(&sessions_dir(tmp.path()), &stale).unwrap();
+
+        let state = Arc::new(BokkaAcpState::with_override(
+            tmp.path().to_path_buf(),
+            format!("http://{addr}"),
+            Some(vec!["plamo-3-chat".to_string(), "qwen3-8b".to_string()]),
+        ));
+        let (client_ch, agent_ch) = Channel::duplex();
+        let agent_task = tokio::spawn(run_with_transport(Arc::clone(&state), agent_ch));
+
+        let (saw_chunk_tx, saw_chunk_rx) = tokio::sync::oneshot::channel::<()>();
+        let saw_chunk_tx = Arc::new(Mutex::new(Some(saw_chunk_tx)));
+
+        let result = Client
+            .v1()
+            .on_receive_notification(
+                async move |_notif: SessionNotification, _cx| {
+                    if let Some(tx) = saw_chunk_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(client_ch, async move |cx| {
+                let _init: InitializeResponse = cx
+                    .send_request(InitializeRequest::new(
+                        agent_client_protocol::schema::ProtocolVersion::V1,
+                    ))
+                    .block_task()
+                    .await?;
+                let loaded: LoadSessionResponse = cx
+                    .send_request(LoadSessionRequest::new("stale-model-1", tmp.path()))
+                    .block_task()
+                    .await?;
+                let cfg = serde_json::to_value(&loaded.config_options.unwrap()[0]).unwrap();
+                assert_eq!(cfg["currentValue"], "plamo-3-chat");
+
+                let cx_load = cx.clone();
+                let cwd = tmp.path().to_path_buf();
+                let load_during_prompt = tokio::spawn(async move {
+                    let _ = saw_chunk_rx.await;
+                    cx_load
+                        .send_request(LoadSessionRequest::new("stale-model-1", cwd))
+                        .block_task()
+                        .await
+                });
+
+                let resp: PromptResponse = cx
+                    .send_request(PromptRequest::new(
+                        "stale-model-1",
+                        vec![ContentBlock::Text(TextContent::new("hello"))],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(resp.stop_reason, StopReason::EndTurn);
+
+                let load_err = load_during_prompt.await.unwrap();
+                assert!(
+                    load_err.is_err(),
+                    "active prompt 中の load_session は拒否されるべき"
+                );
+                Ok(())
+            })
+            .await;
+
+        result.unwrap();
+        let _ = agent_task.await;
+        let _ = server.await;
+        assert_eq!(*requested_model.lock().unwrap(), "plamo-3-chat");
     }
 }

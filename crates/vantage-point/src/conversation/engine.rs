@@ -350,7 +350,11 @@ impl ChatHost {
                     );
                 }
                 match other {
-                    ChatHost::OpenCode(h) | ChatHost::Bokka(h) => h.submit(prompt).await,
+                    ChatHost::OpenCode(h) => h.submit(prompt).await,
+                    ChatHost::Bokka(h) => {
+                        vp_bokka::resident::touch();
+                        h.submit(prompt).await
+                    }
                     ChatHost::Vpcode(h) => h.submit(prompt).await,
                     ChatHost::Claude(_)
                     | ChatHost::Codex(_)

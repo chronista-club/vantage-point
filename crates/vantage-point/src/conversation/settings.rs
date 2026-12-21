@@ -1,4 +1,5 @@
 use super::agy_settings::AgySettings;
+use super::bokka_settings::BokkaSettings;
 use super::claude_settings::ClaudeSettings;
 use super::codex_settings::CodexSelection;
 use super::engine::EngineKind;
@@ -23,6 +24,7 @@ pub enum EngineSettings {
     Vpcode(VpcodeSettings),
     Agy(AgySettings),
     Muse(MuseSettings),
+    Bokka(BokkaSettings),
     Grok(GrokSettings),
 }
 
@@ -34,6 +36,7 @@ impl EngineSettings {
             Self::Vpcode(_) => EngineKind::Vpcode,
             Self::Agy(_) => EngineKind::Agy,
             Self::Muse(_) => EngineKind::Muse,
+            Self::Bokka(_) => EngineKind::Bokka,
             Self::Grok(_) => EngineKind::Grok,
         }
     }
@@ -45,6 +48,7 @@ impl EngineSettings {
             Self::Vpcode(s) => s.validate_shape(),
             Self::Agy(s) => s.validate_shape(),
             Self::Muse(s) => s.validate_shape(),
+            Self::Bokka(s) => s.validate_shape(),
             Self::Grok(s) => s.validate_shape(),
         }
     }
@@ -96,6 +100,13 @@ impl EngineSettings {
         }
     }
 
+    pub fn bokka(&self) -> Option<&BokkaSettings> {
+        match self {
+            Self::Bokka(s) => Some(s),
+            _ => None,
+        }
+    }
+
     pub fn agy(&self) -> Option<&AgySettings> {
         match self {
             Self::Agy(s) => Some(s),
@@ -107,6 +118,27 @@ impl EngineSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bokka_settings_roundtrip_and_validation() {
+        let wire = serde_json::json!({"bokka": {"model": "pfnet/plamo-3-8b:q4_k_m@v1+fp16"}});
+        let settings: EngineSettings =
+            serde_json::from_value(wire.clone()).expect("Bokka settings");
+        assert_eq!(settings.kind().agent_name(), "bokka");
+        assert!(settings.validate_shape().is_ok());
+        assert_eq!(serde_json::to_value(settings).unwrap(), wire);
+        for bad_model in [
+            "",
+            "x'; echo BAD",
+            "model with space",
+            "bad\nmodel",
+            &"a".repeat(257),
+        ] {
+            let bad: EngineSettings =
+                serde_json::from_value(serde_json::json!({"bokka": {"model": bad_model}})).unwrap();
+            assert!(bad.validate_shape().is_err(), "should reject {bad_model:?}");
+        }
+    }
 
     #[test]
     fn muse_settings_roundtrip_and_validation() {

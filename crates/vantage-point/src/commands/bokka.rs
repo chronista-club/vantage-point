@@ -141,9 +141,12 @@ pub async fn run(cmd: BokkaCommands) -> Result<()> {
     if let Err(e) = crate::observation::record_bokka(operation, "started") {
         tracing::warn!("bokka observation の記録に失敗: {e}");
     }
-    let result = match Bokka::from_env() {
-        Ok(bokka) => run_with(&bokka, cmd).await,
-        Err(error) => Err(error.into()),
+    let result = match cmd {
+        BokkaCommands::Acp { profile } => crate::bokka_acp::run_stdio(profile).await,
+        other => match Bokka::from_env() {
+            Ok(bokka) => run_with(&bokka, other).await,
+            Err(error) => Err(error.into()),
+        },
     };
     let outcome = if result.is_ok() {
         "succeeded"
