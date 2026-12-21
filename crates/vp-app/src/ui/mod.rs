@@ -2030,7 +2030,7 @@ impl Render for VpShell {
         } else {
             workspace::render_workspace(self, window, cx)
         };
-        let rrail = rrail::render_rrail(self, cx);
+        let rrail = rrail::render_rrail(self, editor_metrics, window, cx);
         let status_strip = status_strip::render_status_strip(self, editor_metrics, window, cx);
 
         let mut left_edge = div().h_full().flex().flex_row().child(

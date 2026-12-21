@@ -20,6 +20,7 @@ pub const VP_APP_DECK_LUAU: &str = include_str!("../../decks/vp-app.luau");
 pub const FIELD_LRAIL_WIDTH: &str = "shell.lrail.width";
 pub const FIELD_SIDEBAR_WIDTH: &str = "shell.sidebar.width";
 pub const FIELD_RRAIL_DRAWER_WIDTH: &str = "shell.rrail.drawer_width";
+pub const FIELD_RRAIL_WIDTH: &str = "shell.rrail.width";
 pub const FIELD_STATUS_HEIGHT: &str = "status.height";
 pub const FIELD_SIDEBAR_PADDING: &str = "sidebar.card.padding";
 pub const FIELD_SIDEBAR_GAP: &str = "sidebar.list.gap";
@@ -28,6 +29,7 @@ pub const FIELD_LRAIL_ICON_SIZE: &str = "lrail.icon.size";
 pub const FIELD_SHOW_NOW_LINE: &str = "sidebar.show.now_line";
 pub const FIELD_SHOW_BRANCH_META: &str = "sidebar.show.branch_meta";
 pub const FIELD_TERMINAL_FONT_SIZE: &str = "terminal.font_size";
+pub const FIELD_CHAT_FONT_SIZE: &str = "chat.font_size";
 pub const FIELD_CHAT_STATUS_MAX_CHARS: &str = "chat.status.max_chars";
 pub const FIELD_CHAT_ACTIVITY_MAX_CHARS: &str = "chat.activity.max_chars";
 pub const FIELD_RHYTHM_BPM: &str = "rhythm.bpm";
@@ -46,11 +48,13 @@ pub const FIELD_APP_VERSION: &str = "app.version";
 pub const DEFAULT_LRAIL_WIDTH_PX: f32 = 48.0;
 pub const DEFAULT_SIDEBAR_WIDTH_PX: f32 = 304.0;
 pub const DEFAULT_RRAIL_DRAWER_WIDTH_PX: f32 = 412.0;
+pub const DEFAULT_RRAIL_WIDTH_PX: f32 = super::rrail::RRAIL_WIDTH_PX;
 pub const DEFAULT_STATUS_HEIGHT_PX: f32 = 38.0;
 pub const DEFAULT_LRAIL_ICON_SIZE_PX: f32 = 20.0;
 pub const DEFAULT_SIDEBAR_GAP_PX: f32 = 6.0;
 pub const DEFAULT_SIDEBAR_REPO_ICON_SIZE_PX: f32 = 26.0;
 pub const DEFAULT_TERMINAL_FONT_SIZE_PX: f32 = crate::terminal::view::DEFAULT_TERMINAL_FONT_SIZE_PX;
+pub const DEFAULT_CHAT_FONT_SIZE_PX: f32 = tokens::TYPOGRAPHY_SIZE_M;
 pub const DEFAULT_CHAT_STATUS_MAX_CHARS: usize = 64;
 pub const DEFAULT_CHAT_ACTIVITY_MAX_CHARS: usize = 112;
 pub const DEFAULT_RHYTHM_BPM: f32 = 82.7;
@@ -72,6 +76,8 @@ pub const SIDEBAR_REPO_ICON_SIZE_MAX: f64 = 36.0;
 pub const RRAIL_DRAWER_WIDTH_MIN: f64 = 320.0;
 pub const RRAIL_DRAWER_WIDTH_MAX: f64 = 560.0;
 pub const RRAIL_DRAWER_WIDTH_STEP: f64 = 4.0;
+pub const RRAIL_WIDTH_MIN: f64 = 28.0;
+pub const RRAIL_WIDTH_MAX: f64 = 72.0;
 pub const STATUS_HEIGHT_MIN: f64 = 28.0;
 
 /// Snap an R-Peek drawer width onto the `FIELD_RRAIL_DRAWER_WIDTH` 4px step grid
@@ -91,6 +97,8 @@ pub fn snap_rrail_drawer_width(raw: f32) -> f32 {
 pub const STATUS_HEIGHT_MAX: f64 = 56.0;
 pub const TERMINAL_FONT_SIZE_MIN: f64 = crate::terminal::view::TERMINAL_FONT_SIZE_MIN;
 pub const TERMINAL_FONT_SIZE_MAX: f64 = crate::terminal::view::TERMINAL_FONT_SIZE_MAX;
+pub const CHAT_FONT_SIZE_MIN: f64 = 11.0;
+pub const CHAT_FONT_SIZE_MAX: f64 = 22.0;
 pub const CHAT_MAX_CHARS_MIN: f64 = 16.0;
 pub const CHAT_MAX_CHARS_MAX: f64 = 240.0;
 pub const RHYTHM_BPM_MIN: f64 = 30.0;
@@ -113,6 +121,7 @@ pub(crate) struct EditorMetrics {
     pub(crate) lrail_width: f32,
     pub(crate) sidebar_width: f32,
     pub(crate) rrail_drawer_width: f32,
+    pub(crate) rrail_width: f32,
     pub(crate) status_height: f32,
     pub(crate) card_padding: f32,
     pub(crate) list_gap: f32,
@@ -121,6 +130,7 @@ pub(crate) struct EditorMetrics {
     pub(crate) show_now_line: bool,
     pub(crate) show_branch_meta: bool,
     pub(crate) terminal_font_size: f32,
+    pub(crate) chat_font_size: f32,
     pub(crate) chat_status_max_chars: usize,
     pub(crate) chat_activity_max_chars: usize,
     pub(crate) rhythm_bpm: f32,
@@ -142,6 +152,7 @@ impl Default for EditorMetrics {
             lrail_width: DEFAULT_LRAIL_WIDTH_PX,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH_PX,
             rrail_drawer_width: DEFAULT_RRAIL_DRAWER_WIDTH_PX,
+            rrail_width: DEFAULT_RRAIL_WIDTH_PX,
             status_height: DEFAULT_STATUS_HEIGHT_PX,
             card_padding: tokens::SPACING_S,
             list_gap: DEFAULT_SIDEBAR_GAP_PX,
@@ -150,6 +161,7 @@ impl Default for EditorMetrics {
             show_now_line: true,
             show_branch_meta: true,
             terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE_PX,
+            chat_font_size: DEFAULT_CHAT_FONT_SIZE_PX,
             chat_status_max_chars: DEFAULT_CHAT_STATUS_MAX_CHARS,
             chat_activity_max_chars: DEFAULT_CHAT_ACTIVITY_MAX_CHARS,
             rhythm_bpm: DEFAULT_RHYTHM_BPM,
@@ -183,7 +195,7 @@ pub(crate) fn vp_editor_fields(initial_sidebar_width: f32) -> Vec<EditorFieldSpe
 }
 
 /// Typed `ControlSpec` definitions (SSOT for Physical Control Shape, range/step/unit,
-/// 12-char ASCII Mini LCD key, and hardware LED accent color across all 24 live VP controls).
+/// 12-char ASCII Mini LCD key, and hardware LED accent color across all 26 live VP controls).
 pub(crate) fn lrail_width_spec() -> ControlSpec<f32> {
     ControlSpec::fader(
         FIELD_LRAIL_WIDTH,
@@ -210,7 +222,7 @@ pub(crate) fn sidebar_width_spec(initial_sidebar_width: f32) -> ControlSpec<f32>
     )
     .step(4.0)
     .unit("px")
-    .lcd("SIDEBAR W")
+    .lcd("LPEAK W")
     .semantic_color(ControlSemanticColor::Info)
 }
 
@@ -224,6 +236,20 @@ pub(crate) fn rrail_drawer_width_spec(initial_rrail_drawer_width: f32) -> Contro
         RRAIL_DRAWER_WIDTH_MAX as f32,
     )
     .step(RRAIL_DRAWER_WIDTH_STEP)
+    .unit("px")
+    .lcd("RPEAK W")
+    .semantic_color(ControlSemanticColor::Info)
+}
+
+pub(crate) fn rrail_width_spec() -> ControlSpec<f32> {
+    ControlSpec::fader(
+        FIELD_RRAIL_WIDTH,
+        "Rrail Width",
+        DEFAULT_RRAIL_WIDTH_PX,
+        RRAIL_WIDTH_MIN as f32,
+        RRAIL_WIDTH_MAX as f32,
+    )
+    .step(2.0)
     .unit("px")
     .lcd("RRAIL W")
     .semantic_color(ControlSemanticColor::Info)
@@ -322,6 +348,20 @@ pub(crate) fn terminal_font_size_spec() -> ControlSpec<f32> {
     .step(0.5)
     .unit("px")
     .lcd("TERM FONT")
+    .semantic_color(ControlSemanticColor::Warning)
+}
+
+pub(crate) fn chat_font_size_spec() -> ControlSpec<f32> {
+    ControlSpec::knob(
+        FIELD_CHAT_FONT_SIZE,
+        "Chat Font Size",
+        DEFAULT_CHAT_FONT_SIZE_PX,
+        CHAT_FONT_SIZE_MIN as f32,
+        CHAT_FONT_SIZE_MAX as f32,
+    )
+    .step(0.5)
+    .unit("px")
+    .lcd("FONT SIZE")
     .semantic_color(ControlSemanticColor::Warning)
 }
 
@@ -497,7 +537,7 @@ pub(crate) fn ui_button_thickness_spec() -> ControlSpec<f32> {
     .color(ControlColor::rgb(59, 130, 246))
 }
 
-/// All 24 hardware-bindable [`ControlDef`]s with `(group, semantic, order)` metadata.
+/// All 26 hardware-bindable [`ControlDef`]s with `(group, semantic, order)` metadata.
 pub(crate) fn vp_control_entries(
     initial_sidebar_width: f32,
     initial_rrail_drawer_width: f32,
@@ -516,53 +556,59 @@ pub(crate) fn vp_control_entries(
             "layout",
             3,
         ),
-        (status_height_spec().def(), "status", "layout", 4),
-        (lrail_icon_size_spec().def(), "lrail", "typography", 5),
-        (sidebar_padding_spec().def(), "sidebar", "spacing", 6),
-        (sidebar_gap_spec().def(), "sidebar", "spacing", 7),
-        (sidebar_repo_icon_size_spec().def(), "sidebar", "layout", 8),
-        (show_now_line_spec().def(), "sidebar", "display", 9),
-        (show_branch_meta_spec().def(), "sidebar", "display", 10),
+        (rrail_width_spec().def(), "shell", "layout", 4),
+        (status_height_spec().def(), "status", "layout", 5),
+        (lrail_icon_size_spec().def(), "lrail", "typography", 6),
+        (sidebar_padding_spec().def(), "sidebar", "spacing", 7),
+        (sidebar_gap_spec().def(), "sidebar", "spacing", 8),
+        (sidebar_repo_icon_size_spec().def(), "sidebar", "layout", 9),
+        (show_now_line_spec().def(), "sidebar", "display", 10),
+        (show_branch_meta_spec().def(), "sidebar", "display", 11),
         (
             terminal_font_size_spec().def(),
             "terminal",
             "typography",
-            11,
+            12,
         ),
-        (chat_status_max_chars_spec().def(), "chat", "typography", 12),
+        (chat_status_max_chars_spec().def(), "chat", "typography", 13),
         (
             chat_activity_max_chars_spec().def(),
             "chat",
             "typography",
-            13,
+            14,
         ),
-        (rhythm_bpm_spec().def(), "rhythm", "motion", 14),
-        (rhythm_band_sweep_beats_spec().def(), "rhythm", "motion", 15),
-        (rhythm_band_rest_beats_spec().def(), "rhythm", "motion", 16),
+        (chat_font_size_spec().def(), "chat", "typography", 15),
+        (rhythm_bpm_spec().def(), "rhythm", "motion", 16),
+        (rhythm_band_sweep_beats_spec().def(), "rhythm", "motion", 17),
+        (rhythm_band_rest_beats_spec().def(), "rhythm", "motion", 18),
         (
             rhythm_branch_sweep_beats_spec().def(),
             "rhythm",
             "motion",
-            17,
+            19,
         ),
         (
             rhythm_branch_rest_beats_spec().def(),
             "rhythm",
             "motion",
-            18,
+            20,
         ),
-        (rhythm_gravity_spec().def(), "rhythm", "motion", 19),
-        (rhythm_direction_x_spec().def(), "rhythm", "motion", 20),
-        (rhythm_direction_y_spec().def(), "rhythm", "motion", 21),
-        (ambient_sweep_opacity_spec().def(), "rhythm", "display", 22),
-        (ambient_guide_opacity_spec().def(), "rhythm", "display", 23),
-        (ui_button_thickness_spec().def(), "button", "layout", 24),
+        (rhythm_gravity_spec().def(), "rhythm", "motion", 21),
+        (rhythm_direction_x_spec().def(), "rhythm", "motion", 22),
+        (rhythm_direction_y_spec().def(), "rhythm", "motion", 23),
+        (ambient_sweep_opacity_spec().def(), "rhythm", "display", 24),
+        (ambient_guide_opacity_spec().def(), "rhythm", "display", 25),
+        (ui_button_thickness_spec().def(), "button", "layout", 26),
     ]
 }
 
 /// Component-scoped `ControlDef` slices passed to `.controls(node_id, label, &defs, window, cx)`.
 pub(crate) fn vp_lrail_controls() -> [ControlDef; 2] {
     [lrail_width_spec().def(), lrail_icon_size_spec().def()]
+}
+
+pub(crate) fn vp_rrail_controls() -> [ControlDef; 1] {
+    [rrail_width_spec().def()]
 }
 
 pub(crate) fn vp_sidebar_controls() -> [ControlDef; 6] {
@@ -580,10 +626,11 @@ pub(crate) fn vp_terminal_controls() -> [ControlDef; 1] {
     [terminal_font_size_spec().def()]
 }
 
-pub(crate) fn vp_chat_controls() -> [ControlDef; 2] {
+pub(crate) fn vp_chat_controls() -> [ControlDef; 3] {
     [
         chat_status_max_chars_spec().def(),
         chat_activity_max_chars_spec().def(),
+        chat_font_size_spec().def(),
     ]
 }
 
@@ -618,7 +665,7 @@ pub(crate) fn vp_editor_fields_with_rrail(
         .short("APP VER")
         .group("app")
         .semantic("info")
-        .order(25),
+        .order(27),
     );
     fields
 }
@@ -643,12 +690,13 @@ pub(crate) fn vp_rhythm_field_ids() -> Vec<String> {
 pub(crate) fn vp_editor_tree() -> Vec<EditorTreeNode> {
     vec![
         EditorTreeNode::new("vp-shell", "shell", "Vantage Point Shell")
-            .knob_count(3)
+            .knob_count(4)
             .children(vec![
                 EditorTreeNode::new("vp-lrail", "lrail", "Lrail Navigation").knob_count(2),
                 EditorTreeNode::new("vp-sidebar", "sidebar", "Sidebar Panel").knob_count(6),
                 EditorTreeNode::new("vp-terminal", "terminal", "Terminal Console").knob_count(1),
-                EditorTreeNode::new("vp-chat", "chat", "Main Chat Status").knob_count(2),
+                EditorTreeNode::new("vp-chat", "chat", "Main Chat Status").knob_count(3),
+                EditorTreeNode::new("vp-rrail", "rrail", "Rrail Navigation").knob_count(1),
                 EditorTreeNode::new("vp-rhythm", "rhythm", "VP Rhythm & Ambient").knob_count(10),
                 EditorTreeNode::new("vp-status-strip", "status", "Status Strip").knob_count(1),
             ]),
@@ -670,12 +718,14 @@ fn vp_editor_node_bindings() -> Vec<(&'static str, Vec<String>)> {
                 FIELD_LRAIL_WIDTH.into(),
                 FIELD_SIDEBAR_WIDTH.into(),
                 FIELD_RRAIL_DRAWER_WIDTH.into(),
+                FIELD_RRAIL_WIDTH.into(),
             ],
         ),
         (
             "vp-lrail",
             vec![FIELD_LRAIL_WIDTH.into(), FIELD_LRAIL_ICON_SIZE.into()],
         ),
+        ("vp-rrail", vec![FIELD_RRAIL_WIDTH.into()]),
         (
             "vp-sidebar",
             vec![
@@ -693,6 +743,7 @@ fn vp_editor_node_bindings() -> Vec<(&'static str, Vec<String>)> {
             vec![
                 FIELD_CHAT_STATUS_MAX_CHARS.into(),
                 FIELD_CHAT_ACTIVITY_MAX_CHARS.into(),
+                FIELD_CHAT_FONT_SIZE.into(),
             ],
         ),
         ("vp-rhythm", vp_rhythm_field_ids()),
@@ -752,6 +803,12 @@ pub(crate) fn metrics_from_core(core: &creo_ui_gpui::EditorHostCore) -> EditorMe
             RRAIL_DRAWER_WIDTH_MIN,
             RRAIL_DRAWER_WIDTH_MAX,
         ),
+        rrail_width: clamp_knob(
+            core.get_f32(FIELD_RRAIL_WIDTH, defaults.rrail_width),
+            defaults.rrail_width,
+            RRAIL_WIDTH_MIN,
+            RRAIL_WIDTH_MAX,
+        ),
         status_height: core
             .get_f32(FIELD_STATUS_HEIGHT, defaults.status_height)
             .clamp(STATUS_HEIGHT_MIN as f32, STATUS_HEIGHT_MAX as f32),
@@ -775,6 +832,12 @@ pub(crate) fn metrics_from_core(core: &creo_ui_gpui::EditorHostCore) -> EditorMe
         terminal_font_size: core
             .get_f32(FIELD_TERMINAL_FONT_SIZE, defaults.terminal_font_size)
             .clamp(TERMINAL_FONT_SIZE_MIN as f32, TERMINAL_FONT_SIZE_MAX as f32),
+        chat_font_size: clamp_knob(
+            core.get_f32(FIELD_CHAT_FONT_SIZE, defaults.chat_font_size),
+            defaults.chat_font_size,
+            CHAT_FONT_SIZE_MIN,
+            CHAT_FONT_SIZE_MAX,
+        ),
         chat_status_max_chars: clamp_chat_max_chars(
             core.get_f32(
                 FIELD_CHAT_STATUS_MAX_CHARS,
@@ -1073,6 +1136,7 @@ mod tests {
             vec![
                 FIELD_CHAT_STATUS_MAX_CHARS.to_string(),
                 FIELD_CHAT_ACTIVITY_MAX_CHARS.to_string(),
+                FIELD_CHAT_FONT_SIZE.to_string(),
             ]
         );
 
@@ -1214,7 +1278,7 @@ mod tests {
 
         let tree = vp_editor_tree();
         assert_eq!(tree[0].id, "vp-shell");
-        assert_eq!(tree[0].knob_count, 3);
+        assert_eq!(tree[0].knob_count, 4);
 
         let mut core = EditorHostCore::new(fields);
         bind_vp_editor_tree_fields(&mut core);
@@ -1246,6 +1310,64 @@ mod tests {
             value: json!(900.0),
         });
         assert_eq!(metrics_from_core(&core).rrail_drawer_width, 560.0);
+    }
+
+    #[test]
+    fn rrail_width_knob_binds_to_vp_shell_and_vp_rrail_with_defaults_and_clamping() {
+        assert_eq!(FIELD_RRAIL_WIDTH, "shell.rrail.width");
+        assert_eq!(DEFAULT_RRAIL_WIDTH_PX, 36.0);
+        assert_eq!(RRAIL_WIDTH_MIN, 28.0);
+        assert_eq!(RRAIL_WIDTH_MAX, 72.0);
+        assert_eq!(EditorMetrics::default().rrail_width, 36.0);
+
+        let fields = vp_editor_fields(DEFAULT_SIDEBAR_WIDTH_PX);
+        let field = fields
+            .iter()
+            .find(|f| f.id == FIELD_RRAIL_WIDTH)
+            .expect("shell.rrail.width field");
+        assert_eq!(field.initial, json!(36.0));
+        assert_eq!(field.group.as_deref(), Some("shell"));
+        let constraints = field.constraints.as_ref().expect("constraints");
+        assert_eq!(constraints.min, Some(28.0));
+        assert_eq!(constraints.max, Some(72.0));
+        assert_eq!(constraints.step, Some(2.0));
+        assert_eq!(constraints.unit.as_deref(), Some("px"));
+
+        let mut core = EditorHostCore::new(fields);
+        bind_vp_editor_tree_fields(&mut core);
+        assert_eq!(metrics_from_core(&core).rrail_width, 36.0);
+
+        for node_id in ["vp-shell", "vp-rrail"] {
+            let _ = core.apply_inbound(SurfaceInbound::SelectNode { id: node_id.into() });
+            let sel = core.selection().expect("selection");
+            assert!(
+                sel.field_ids.contains(&FIELD_RRAIL_WIDTH.to_string()),
+                "{node_id} must expose FIELD_RRAIL_WIDTH"
+            );
+        }
+
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_RRAIL_WIDTH.into(),
+            value: json!(52.0),
+        });
+        assert_eq!(metrics_from_core(&core).rrail_width, 52.0);
+
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_RRAIL_WIDTH.into(),
+            value: json!(12.0),
+        });
+        assert_eq!(metrics_from_core(&core).rrail_width, 28.0);
+
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_RRAIL_WIDTH.into(),
+            value: json!(120.0),
+        });
+        assert_eq!(metrics_from_core(&core).rrail_width, 72.0);
+
+        let _ = core.apply_inbound(SurfaceInbound::Reset {
+            id: Some(FIELD_RRAIL_WIDTH.into()),
+        });
+        assert_eq!(metrics_from_core(&core).rrail_width, 36.0);
     }
 
     // mem_1Ci5w5Uyh1SYUADwfm2csG: Inspector >> UI >> ボタン >> 厚み（default: 3, min/max: 1..=16）
@@ -1432,25 +1554,91 @@ mod tests {
         assert_eq!(metrics_from_core(&core).repo_icon_size, 26.0);
     }
 
-    // mem_1Ci62hwDbuorcAr2GULnyS: 全 24 調整項目が Physical Control Shape・12文字以内 ASCII LCD 名・
-    // アクセント色を持ち、6 つの View Mixin `.controls(...)` が再登録なしで冪等一致する
     #[test]
-    fn all_24_tunable_controls_expose_physical_shapes_clear_12char_lcd_keys_and_mixin_parity() {
+    fn chat_font_size_knob_binds_to_vp_chat_with_defaults_and_clamping() {
+        assert_eq!(FIELD_CHAT_FONT_SIZE, "chat.font_size");
+        assert_eq!(DEFAULT_CHAT_FONT_SIZE_PX, tokens::TYPOGRAPHY_SIZE_M);
+        assert_eq!(CHAT_FONT_SIZE_MIN, 11.0);
+        assert_eq!(CHAT_FONT_SIZE_MAX, 22.0);
+        assert_eq!(
+            EditorMetrics::default().chat_font_size,
+            tokens::TYPOGRAPHY_SIZE_M
+        );
+
+        let fields = vp_editor_fields(DEFAULT_SIDEBAR_WIDTH_PX);
+        let field = fields
+            .iter()
+            .find(|f| f.id == FIELD_CHAT_FONT_SIZE)
+            .expect("chat.font_size field");
+        assert_eq!(field.initial, json!(tokens::TYPOGRAPHY_SIZE_M));
+        assert_eq!(field.short.as_deref(), Some("FONT SIZE"));
+        assert_eq!(field.group.as_deref(), Some("chat"));
+        assert_eq!(field.semantic, "typography");
+        let constraints = field.constraints.as_ref().expect("constraints");
+        assert_eq!(constraints.min, Some(11.0));
+        assert_eq!(constraints.max, Some(22.0));
+        assert_eq!(constraints.step, Some(0.5));
+        assert_eq!(constraints.unit.as_deref(), Some("px"));
+
+        let mut core = EditorHostCore::new(fields);
+        bind_vp_editor_tree_fields(&mut core);
+        assert_eq!(
+            metrics_from_core(&core).chat_font_size,
+            tokens::TYPOGRAPHY_SIZE_M
+        );
+
+        let _ = core.apply_inbound(SurfaceInbound::SelectNode {
+            id: "vp-chat".into(),
+        });
+        let sel = core.selection().expect("vp-chat selection");
+        assert!(sel.field_ids.contains(&FIELD_CHAT_FONT_SIZE.to_string()));
+
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_CHAT_FONT_SIZE.into(),
+            value: json!(16.5),
+        });
+        assert_eq!(metrics_from_core(&core).chat_font_size, 16.5);
+
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_CHAT_FONT_SIZE.into(),
+            value: json!(6.0),
+        });
+        assert_eq!(metrics_from_core(&core).chat_font_size, 11.0);
+
+        let _ = core.apply_inbound(SurfaceInbound::Set {
+            id: FIELD_CHAT_FONT_SIZE.into(),
+            value: json!(48.0),
+        });
+        assert_eq!(metrics_from_core(&core).chat_font_size, 22.0);
+
+        let _ = core.apply_inbound(SurfaceInbound::Reset {
+            id: Some(FIELD_CHAT_FONT_SIZE.into()),
+        });
+        assert_eq!(
+            metrics_from_core(&core).chat_font_size,
+            tokens::TYPOGRAPHY_SIZE_M
+        );
+    }
+
+    // mem_1Ci62hwDbuorcAr2GULnyS: 全 26 調整項目が Physical Control Shape・12文字以内 ASCII LCD 名・
+    // アクセント色を持ち、7 つの View Mixin `.controls(...)` が再登録なしで冪等一致する
+    #[test]
+    fn all_26_tunable_controls_expose_physical_shapes_clear_12char_lcd_keys_and_mixin_parity() {
         use creo_ui_gpui::{ControlShape, derive_mini_lcd_label, normalize_short_ascii_12};
         use std::collections::HashSet;
 
         let fields = vp_editor_fields(DEFAULT_SIDEBAR_WIDTH_PX);
         assert_eq!(
             fields.len(),
-            25,
-            "24 tunable controls + 1 readonly app.version"
+            27,
+            "26 tunable controls + 1 readonly app.version"
         );
 
         let tunable: Vec<&EditorFieldSpec> = fields
             .iter()
             .filter(|f| f.field_type != "readonly-text")
             .collect();
-        assert_eq!(tunable.len(), 24);
+        assert_eq!(tunable.len(), 26);
 
         let mut seen_shorts = HashSet::new();
         for (idx, field) in fields.iter().enumerate() {
@@ -1515,13 +1703,15 @@ mod tests {
             by_id(FIELD_LRAIL_WIDTH).control_shape,
             Some(ControlShape::Fader)
         );
-        assert_eq!(
-            by_id(FIELD_SIDEBAR_WIDTH).short.as_deref(),
-            Some("SIDEBAR W")
-        );
+        assert_eq!(by_id(FIELD_SIDEBAR_WIDTH).short.as_deref(), Some("LPEAK W"));
         assert_eq!(
             by_id(FIELD_RRAIL_DRAWER_WIDTH).short.as_deref(),
-            Some("RRAIL W")
+            Some("RPEAK W")
+        );
+        assert_eq!(by_id(FIELD_RRAIL_WIDTH).short.as_deref(), Some("RRAIL W"));
+        assert_eq!(
+            by_id(FIELD_RRAIL_WIDTH).control_shape,
+            Some(ControlShape::Fader)
         );
         assert_eq!(
             by_id(FIELD_STATUS_HEIGHT).short.as_deref(),
@@ -1545,16 +1735,25 @@ mod tests {
             Some(ControlShape::Toggle)
         );
         assert_eq!(
+            by_id(FIELD_CHAT_FONT_SIZE).short.as_deref(),
+            Some("FONT SIZE")
+        );
+        assert_eq!(
+            by_id(FIELD_CHAT_FONT_SIZE).control_shape,
+            Some(ControlShape::Knob)
+        );
+        assert_eq!(
             by_id(FIELD_RHYTHM_DIRECTION_X).control_shape,
             Some(ControlShape::Knob)
         );
 
-        // Verify all 6 `.controls(...)` View mixins are already registered with zero diff churn
+        // Verify all 7 `.controls(...)` View mixins are already registered with zero diff churn
         let mut core = EditorHostCore::new(fields);
         bind_vp_editor_tree_fields(&mut core);
         let theme = CreoTheme::MINT_DARK;
         for (node_id, label, defs) in [
             ("vp-lrail", "Lrail Navigation", vp_lrail_controls().to_vec()),
+            ("vp-rrail", "Rrail Navigation", vp_rrail_controls().to_vec()),
             (
                 "vp-sidebar",
                 "Sidebar Panel",
@@ -1580,10 +1779,10 @@ mod tests {
         }
     }
 
-    // mem_1Ci62hwDbuorcAr2GULnyS: 同梱 `vp-app.kdl` + `vp-app.luau` が全 24 フィールド（+ 2 マクロ = 26 コントロール）を
+    // mem_1Ci62hwDbuorcAr2GULnyS: 同梱 `vp-app.kdl` + `vp-app.luau` が全 26 フィールド（+ 3 マクロ = 29 コントロール）を
     // ROTO 1 Setup（4 ページ = 4 バンク、各 8 席以内）に収め、`~/.config/creo/decks/vp-app.kdl` ローカル上書きに対応する
     #[test]
-    fn bundled_vp_app_kdl_and_luau_deck_projects_all_24_controls_and_yields_to_local_override() {
+    fn bundled_vp_app_kdl_and_luau_deck_projects_all_26_controls_and_yields_to_local_override() {
         use creo_ui_inspector::{
             DeckManager, DeckSourceKind, DeckSpec,
             protocol::{
@@ -1619,19 +1818,19 @@ mod tests {
             .flat_map(|p| p.controls.iter())
             .map(|c| c.bind.as_deref().unwrap_or(c.id.as_str()))
             .collect();
-        // 26 コントロール = 24 実フィールド + 2 マクロ（`macro.*` は bind を持たず Luau が展開する）
-        assert_eq!(deck_bound_ids.len(), 26);
+        // 29 コントロール = 26 実フィールド + 3 マクロ（`macro.*` は bind を持たず Luau が展開する）
+        assert_eq!(deck_bound_ids.len(), 29);
         assert_eq!(
             deck_bound_ids
                 .iter()
                 .filter(|id| id.starts_with("macro."))
                 .count(),
-            2
+            3
         );
         assert_eq!(
             tunable_ids.len(),
-            24,
-            "24 real tunable fields must all be in the deck"
+            26,
+            "26 real tunable fields must all be in the deck"
         );
         for fid in &tunable_ids {
             assert!(
@@ -1678,9 +1877,81 @@ mod tests {
         let page_sizes: Vec<usize> = spec.pages.iter().map(|p| p.controls.len()).collect();
         assert_eq!(
             page_sizes,
-            vec![8, 6, 8, 4],
+            vec![8, 8, 8, 5],
             "Layout / View / Rhythm / Ambient"
         );
+        assert_eq!(
+            spec.pages[0]
+                .controls
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                FIELD_LRAIL_WIDTH,
+                FIELD_SIDEBAR_WIDTH,
+                "macro.center_width",
+                FIELD_RRAIL_DRAWER_WIDTH,
+                FIELD_RRAIL_WIDTH,
+                FIELD_CHAT_FONT_SIZE,
+                "macro.sidebar_density",
+                "macro.ambient_glow",
+            ],
+            "Layout bank matches 5-column left-to-right order + font/density/glow"
+        );
+        assert_eq!(
+            spec.pages[1]
+                .controls
+                .iter()
+                .skip(6)
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![FIELD_LRAIL_ICON_SIZE, FIELD_SIDEBAR_REPO_ICON_SIZE],
+            "View bank seats 7 & 8 hold icon size knobs"
+        );
+        assert_eq!(
+            spec.pages[3]
+                .controls
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                FIELD_AMBIENT_SWEEP_OPACITY,
+                FIELD_AMBIENT_GUIDE_OPACITY,
+                FIELD_STATUS_HEIGHT,
+                FIELD_SIDEBAR_PADDING,
+                FIELD_SIDEBAR_GAP,
+            ],
+            "Ambient bank holds opacity faders + status/card/list"
+        );
+
+        let center_mutations = mgr.route_set(&raw, "macro.center_width", json!(0.5));
+        assert_eq!(center_mutations.len(), 2);
+        assert!(center_mutations.contains(&InspectorInbound::Set {
+            id: FIELD_SIDEBAR_WIDTH.into(),
+            value: json!(320.0),
+        }));
+        assert!(center_mutations.contains(&InspectorInbound::Set {
+            id: FIELD_RRAIL_DRAWER_WIDTH.into(),
+            value: json!(432.0),
+        }));
+        let center_min = mgr.route_set(&raw, "macro.center_width", json!(0.0));
+        assert!(center_min.contains(&InspectorInbound::Set {
+            id: FIELD_SIDEBAR_WIDTH.into(),
+            value: json!(440.0),
+        }));
+        assert!(center_min.contains(&InspectorInbound::Set {
+            id: FIELD_RRAIL_DRAWER_WIDTH.into(),
+            value: json!(540.0),
+        }));
+        let center_max = mgr.route_set(&raw, "macro.center_width", json!(1.0));
+        assert!(center_max.contains(&InspectorInbound::Set {
+            id: FIELD_SIDEBAR_WIDTH.into(),
+            value: json!(200.0),
+        }));
+        assert!(center_max.contains(&InspectorInbound::Set {
+            id: FIELD_RRAIL_DRAWER_WIDTH.into(),
+            value: json!(320.0),
+        }));
 
         // 1:1 bound control passes through Luau (`return nil`) to declarative KDL bind
         let routed = mgr.route_set(&raw, FIELD_SIDEBAR_REPO_ICON_SIZE, json!(30.0));

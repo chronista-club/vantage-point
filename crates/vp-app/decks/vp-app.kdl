@@ -4,13 +4,13 @@
 deck "vp-app" title="Vantage Point" {
     page "layout" label="Layout" {
         fader "shell.lrail.width" bind="shell.lrail.width" lcd="LRAIL W" accent="cyan"
-        fader "shell.sidebar.width" bind="shell.sidebar.width" lcd="SIDEBAR W" accent="cyan"
-        fader "shell.rrail.drawer_width" bind="shell.rrail.drawer_width" lcd="RRAIL W" accent="cyan"
-        fader "status.height" bind="status.height" lcd="STATUS H" accent="cyan"
-        knob "lrail.icon.size" bind="lrail.icon.size" lcd="LRAIL ICON" accent="mint"
-        knob "sidebar.repo_icon.size" bind="sidebar.repo_icon.size" lcd="ICON SIZE" accent="mint"
-        fader "sidebar.card.padding" bind="sidebar.card.padding" lcd="CARD PAD" accent="mint"
-        fader "sidebar.list.gap" bind="sidebar.list.gap" lcd="LIST GAP" accent="mint"
+        fader "shell.sidebar.width" bind="shell.sidebar.width" lcd="LPEAK W" accent="cyan"
+        knob "macro.center_width" label="Center Width" lcd="CENTER W" accent="emerald" min=0.0 max=1.0 step=0.05 default=0.5
+        fader "shell.rrail.drawer_width" bind="shell.rrail.drawer_width" lcd="RPEAK W" accent="cyan"
+        fader "shell.rrail.width" bind="shell.rrail.width" lcd="RRAIL W" accent="cyan"
+        knob "chat.font_size" bind="chat.font_size" lcd="FONT SIZE" accent="amber"
+        knob "macro.sidebar_density" label="Sidebar Density" lcd="DENSITY" accent="mint" min=0.0 max=1.0 step=0.05 default=0.5
+        knob "macro.ambient_glow" label="Ambient Glow" lcd="GLOW" accent="violet" min=0.0 max=1.0 step=0.05 default=0.75
     }
     page "view" label="View" {
         knob "terminal.font_size" bind="terminal.font_size" lcd="TERM FONT" accent="amber"
@@ -19,6 +19,8 @@ deck "vp-app" title="Vantage Point" {
         toggle "sidebar.show.branch_meta" bind="sidebar.show.branch_meta" lcd="GIT META" accent="emerald"
         knob "chat.status.max_chars" bind="chat.status.max_chars" lcd="STATUS LEN" accent="amber"
         knob "chat.activity.max_chars" bind="chat.activity.max_chars" lcd="ACTVTY LEN" accent="amber"
+        knob "lrail.icon.size" bind="lrail.icon.size" lcd="LRAIL ICON" accent="mint"
+        knob "sidebar.repo_icon.size" bind="sidebar.repo_icon.size" lcd="ICON SIZE" accent="mint"
     }
     page "rhythm" label="Rhythm" {
         knob "rhythm.bpm" bind="rhythm.bpm" lcd="RHYTHM BPM" accent="rose"
@@ -31,9 +33,10 @@ deck "vp-app" title="Vantage Point" {
         knob "rhythm.branch.rest_beats" bind="rhythm.branch.rest_beats" lcd="BRCH REST" accent="rose"
     }
     page "ambient" label="Ambient" {
-        knob "macro.ambient_glow" label="Ambient Glow" lcd="GLOW" accent="violet" min=0.0 max=1.0 step=0.05 default=0.75
         fader "ambient.sweep.opacity" bind="ambient.sweep.opacity" lcd="SWEEP OPAC" accent="violet"
         fader "ambient.guide.opacity" bind="ambient.guide.opacity" lcd="GUIDE OPAC" accent="violet"
-        knob "macro.sidebar_density" label="Sidebar Density" lcd="DENSITY" accent="mint" min=0.0 max=1.0 step=0.05 default=0.5
+        fader "status.height" bind="status.height" lcd="STATUS H" accent="cyan"
+        fader "sidebar.card.padding" bind="sidebar.card.padding" lcd="CARD PAD" accent="mint"
+        fader "sidebar.list.gap" bind="sidebar.list.gap" lcd="LIST GAP" accent="mint"
     }
 }
