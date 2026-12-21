@@ -29,8 +29,8 @@ use gpui::{
 
 use super::guided_button::{GuidedButton, GuidedVariant};
 use super::interaction_cards::{
-    ChoiceIndicator, card_action_bar, card_detail_surface, choice_list_col, choice_option_row,
-    multi_select_hint, parse_choice_display,
+    ChoiceDisplay, ChoiceIndicator, card_action_bar, card_detail_surface, choice_list_col,
+    choice_option_row, effective_selected_count, multi_select_hint, parse_choice_display,
 };
 use super::markdown::SelectableTextCache;
 use super::model::{
@@ -3048,6 +3048,7 @@ fn render_question_prompt_card(
         if resolved.is_empty() {
             all_valid = false;
         }
+        let selected_count = effective_selected_count(&selected_labels, OTHER_LABEL, &other_text);
         resolved_map.insert(q.question.clone(), resolved);
 
         let indicator = if q.multi_select {
@@ -3071,6 +3072,7 @@ fn render_question_prompt_card(
                     Some(o_idx + 1),
                     &display,
                     is_sel,
+                    false,
                     &mono_font,
                     &theme,
                 )
@@ -3110,6 +3112,7 @@ fn render_question_prompt_card(
                     Some(q.options.len() + 1),
                     &other_display,
                     other_selected,
+                    false,
                     &mono_font,
                     &theme,
                 )
@@ -3139,49 +3142,43 @@ fn render_question_prompt_card(
             }
         }
 
-        let mut header_row = wrap_row(div())
-            .justify_between()
+        let header_row = wrap_row(div())
             .gap(logical_px(tokens::SPACING_XS))
             .child(
-                wrap_row(div())
-                    .flex_1()
-                    .min_w_0()
-                    .gap(logical_px(tokens::SPACING_XS))
-                    .child(
-                        header_pill_slot(div()).child(
-                            CreoPill::new(SharedString::from(if q.header.is_empty() {
-                                "質問".to_string()
-                            } else {
-                                q.header.clone()
-                            }))
-                            .variant(CreoPillVariant::Brand)
-                            .size(CreoPillSize::S),
-                        ),
-                    )
-                    .child(
-                        wrap_text_slot(div())
-                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(to_rgba(theme.text_primary))
-                            .child(SharedString::from(q.question.clone())),
-                    ),
+                header_pill_slot(div()).child(
+                    CreoPill::new(SharedString::from(if q.header.is_empty() {
+                        "質問".to_string()
+                    } else {
+                        q.header.clone()
+                    }))
+                    .variant(CreoPillVariant::Brand)
+                    .size(CreoPillSize::S),
+                ),
+            )
+            .child(
+                wrap_text_slot(div())
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(to_rgba(theme.text_primary))
+                    .child(SharedString::from(q.question.clone())),
             );
 
-        if q.multi_select {
-            header_row = header_row.child(
-                fixed_slot(div())
-                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                    .text_color(to_rgba(theme.text_tertiary))
-                    .child(SharedString::from(multi_select_hint(selected_labels.len()))),
-            );
-        }
-
-        let q_el = bounded_block(div())
+        let mut q_el = bounded_block(div())
             .flex()
             .flex_col()
             .gap(logical_px(tokens::SPACING_XS))
-            .child(header_row)
-            .child(opts_col);
+            .child(header_row);
+
+        if q.multi_select {
+            q_el = q_el.child(
+                bounded_block(div())
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(theme.text_tertiary))
+                    .child(SharedString::from(multi_select_hint(selected_count))),
+            );
+        }
+
+        q_el = q_el.child(opts_col);
 
         question_blocks.push(q_el);
     }
@@ -3771,10 +3768,14 @@ fn render_codex_interaction_card(
                         None,
                         &done_display,
                         completed,
+                        sending,
                         &mono_font,
                         &theme,
                     )
                     .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        if sending {
+                            return;
+                        }
                         shell.set_codex_draft(
                             &req_id,
                             "url-complete",
@@ -3931,7 +3932,10 @@ fn render_codex_interaction_card(
                     let selected_idx = usize::from(cur_scope == "session");
                     let weak = cx.weak_entity();
                     card = card.child(
-                        wrap_row(div())
+                        bounded_block(div())
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
                             .gap(logical_px(tokens::SPACING_S))
                             .child(
                                 fixed_slot(div())
@@ -3949,6 +3953,7 @@ fn render_codex_interaction_card(
                                     selected_idx,
                                 )
                                 .size(CreoSegmentedSize::S)
+                                .disabled(sending)
                                 .aria_label("適用範囲")
                                 .on_select(move |idx, _win, cx| {
                                     let value = if *idx == 1 { "session" } else { "turn" };
@@ -3961,7 +3966,13 @@ fn render_codex_interaction_card(
                 } else {
                     has_perm_rows = true;
                     let checked = drafts.get(&q.id).map(String::as_str) == Some("allow");
-                    let perm_display = parse_choice_display(&q.question, "");
+                    // Permission targets may be raw file paths containing " — " / " – ";
+                    // display them verbatim without parse_choice_display splitting or stripping.
+                    let perm_display = ChoiceDisplay {
+                        title: q.question.clone(),
+                        description: None,
+                        recommended: false,
+                    };
                     perm_rows = perm_rows.child(
                         choice_option_row(
                             SharedString::from(format!("cx-perm-{}-{}", req.request_id, q.id)),
@@ -3969,11 +3980,15 @@ fn render_codex_interaction_card(
                             None,
                             &perm_display,
                             checked,
+                            sending,
                             &mono_font,
                             &theme,
                         )
                         .on_click(cx.listener(
                             move |shell, _ev, _win, cx| {
+                                if sending {
+                                    return;
+                                }
                                 shell.set_codex_draft(
                                     &req_id,
                                     &q_id,
@@ -4020,11 +4035,15 @@ fn render_codex_interaction_card(
                                 Some(idx + 1),
                                 &display,
                                 is_sel,
+                                sending,
                                 &mono_font,
                                 &theme,
                             )
                             .on_click(cx.listener(
                                 move |shell, _ev, win, cx| {
+                                    if sending {
+                                        return;
+                                    }
                                     if let Some(ent) = shell
                                         .chat_ui
                                         .codex_field_inputs
