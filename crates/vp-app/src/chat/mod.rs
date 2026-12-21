@@ -12,6 +12,7 @@
 //!   engine 設定チップ + その場で上に開く選択肢）。
 //! - [`composer_input`]: Pattern B の 2 段デッキ上段（`CreoTextarea`）の高さ計算と動的 `max_rows` 適用。
 //! - [`guided_button`]: Pattern B の 2 段デッキ下段で使うアウトライン着地タクタイルボタン（中空アウトライン + 押せる本体）。
+//! - [`interaction_cards`]: Chat 対話カード 4 系統で共有する選択肢テキスト解析・縦選択肢行・アクションバー・詳細枠。
 //! - [`media`]: 本文のローカルファイル参照（`file://` / `![](path)`）の抽出・分類と、メディア棚・
 //!   ライトボックス・Board ピン・外部で開く、の計算と I/O。
 //! - [`thumb_cache`]: 添付画像の縮小サムネイル生成（展開爆弾ガード付き）と `scratch/chat-thumbs` 軽量キャッシュ。
@@ -19,6 +20,7 @@
 pub mod composer_input;
 pub mod engine_strip;
 pub mod guided_button;
+pub mod interaction_cards;
 pub mod markdown;
 pub mod media;
 pub mod media_view;
