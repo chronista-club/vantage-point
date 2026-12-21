@@ -6,6 +6,7 @@ pub mod agent_skills;
 pub mod ambient_path;
 pub mod board_pane;
 pub mod bokka_bot;
+pub mod bokka_chat;
 pub mod buffer;
 pub mod code_highlight;
 pub mod devices_panel;
@@ -657,6 +658,7 @@ pub struct VpShell {
     pub(crate) settings_panel: settings_panel::SettingsPanelState,
     pub(crate) world_panel: world_panel::WorldPanelState,
     pub(crate) world_center: world_center::WorldCenterState,
+    pub(crate) bokka_chat: bokka_chat::BokkaChatState,
     pub(crate) installed_fonts: Vec<String>,
     pub(crate) focus_handle: FocusHandle,
 }
@@ -770,6 +772,7 @@ impl VpShell {
         cx.observe(&actions_panel.capture_input, |_, _, cx| cx.notify())
             .detach();
         let settings_panel = settings_panel::SettingsPanelState::new(cx);
+        let bokka_chat = bokka_chat::BokkaChatState::new(cx);
 
         let focus_handle = cx.focus_handle();
         // Focus `VpShell` immediately on startup so top-level `on_action` handlers (`⌘1..8`,
@@ -893,6 +896,7 @@ impl VpShell {
             settings_panel,
             world_panel: world_panel::WorldPanelState::default(),
             world_center: world_center::WorldCenterState::default(),
+            bokka_chat,
             installed_fonts,
             focus_handle,
         }
