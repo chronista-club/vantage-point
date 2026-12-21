@@ -64,7 +64,7 @@ impl EngineSettings {
                 model: Some(model),
                 ..Default::default()
             })),
-            EngineKind::Codex | EngineKind::Grok | EngineKind::OpenCode => None,
+            EngineKind::Codex | EngineKind::Grok | EngineKind::OpenCode | EngineKind::Bokka => None,
         }
     }
 

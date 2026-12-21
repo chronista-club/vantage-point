@@ -3359,13 +3359,13 @@ mod tests {
         assert_eq!(
             user_settings_json(&settings)["new_pane"]["order"],
             serde_json::json!([
-                "shell", "agy", "claude", "codex", "grok", "opencode", "muse"
+                "shell", "agy", "claude", "codex", "grok", "opencode", "muse", "bokka"
             ])
         );
         apply_settings_set(
             &mut settings,
             &serde_json::json!({
-                "new_pane_order": ["claude", "codex", "grok", "opencode", "agy", "muse", "shell"]
+                "new_pane_order": ["claude", "codex", "grok", "opencode", "agy", "muse", "bokka", "shell"]
             }),
         )
         .unwrap();

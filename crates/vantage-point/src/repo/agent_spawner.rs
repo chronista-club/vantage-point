@@ -399,7 +399,9 @@ pub fn build_agent_command_for_session(
         Some(crate::conversation::EngineKind::Agy) => {
             Some(format!("{}\r", agy_command(conversation.as_deref())))
         }
-        Some(crate::conversation::EngineKind::Vpcode) => None,
+        Some(crate::conversation::EngineKind::Bokka | crate::conversation::EngineKind::Vpcode) => {
+            None
+        }
         None if effective_agent == "shell" => None,
         None => {
             tracing::warn!(

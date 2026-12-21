@@ -19,6 +19,7 @@ pub enum AcpEngine {
     OpenCode,
     Agy,
     Muse,
+    Bokka,
 }
 
 impl AcpEngine {
@@ -28,11 +29,16 @@ impl AcpEngine {
             Self::OpenCode => "opencode",
             Self::Agy => "agy",
             Self::Muse => "muse",
+            Self::Bokka => "bokka",
         }
     }
 
     pub(crate) fn cli_path(self) -> String {
         match self {
+            Self::Bokka => std::env::current_exe()
+                .ok()
+                .and_then(|p| p.into_os_string().into_string().ok())
+                .unwrap_or_else(|| "vp".to_string()),
             Self::Muse => {
                 let home = std::env::var("HOME").unwrap_or_default();
                 crate::lane::session_store::resolve_cli(
@@ -68,6 +74,7 @@ impl AcpEngine {
             Self::OpenCode => &["acp"],
             Self::Agy => &["acp", "--dangerously-skip-permissions"],
             Self::Muse => &["acp", "--disable-sandbox", "--trust-workspace"],
+            Self::Bokka => &["bokka", "acp"],
         }
     }
 }
@@ -557,6 +564,21 @@ mod tests {
             media_type: "image/png".into(),
             data_base64: base64::engine::general_purpose::STANDARD.encode(png.into_inner()),
         }
+    }
+
+    #[test]
+    fn bokka_launch_contract() {
+        assert_eq!(AcpEngine::Bokka.name(), "bokka");
+        let launch = launch_context(&config(AcpEngine::Bokka));
+        assert_eq!(launch.args, ["bokka", "acp"]);
+        assert!(
+            !launch.program.as_os_str().is_empty(),
+            "Bokka の起動コマンドは current_exe または vp に解決される"
+        );
+        if let Ok(exe) = std::env::current_exe() {
+            assert_eq!(launch.program, exe);
+        }
+        assert!(!host_options(&config(AcpEngine::Bokka)).steer);
     }
 
     #[test]

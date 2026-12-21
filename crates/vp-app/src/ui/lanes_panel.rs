@@ -1880,6 +1880,8 @@ pub(crate) enum BrandAgentIcon {
     Grok,
     /// Meta Muse（アズール）
     Muse,
+    /// Bokka（ローカル常駐 SLM — モノクロ Phosphor Cpu）
+    Bokka,
     OpenCode,
     VpCode,
     Shell,
@@ -1902,12 +1904,13 @@ enum BrandPaint {
 }
 
 impl BrandAgentIcon {
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Claude,
         Self::Antigravity,
         Self::Codex,
         Self::Grok,
         Self::Muse,
+        Self::Bokka,
         Self::OpenCode,
         Self::VpCode,
         Self::Shell,
@@ -1922,6 +1925,7 @@ impl BrandAgentIcon {
             Self::Codex => SVG_AGENT_CODEX_BYTES,
             Self::Grok => SVG_AGENT_GROK_BYTES,
             Self::Muse => SVG_AGENT_MUSE_BYTES,
+            Self::Bokka => CreoIconName::Cpu.svg_bytes(),
             Self::OpenCode => CreoIconName::Code.svg_bytes(),
             Self::VpCode => CreoIconName::Flask.svg_bytes(),
             Self::Shell => CreoIconName::Terminal.svg_bytes(),
@@ -1941,6 +1945,7 @@ impl BrandAgentIcon {
                 outline: "#3F3F46",
             },
             Self::Muse => BrandPaint::Linear(&["#0081FB", "#0064E0"]),
+            Self::Bokka => BrandPaint::Solid("#71717A"),
             Self::OpenCode => BrandPaint::Solid("#22D3EE"),
             Self::VpCode => BrandPaint::Solid("#34D399"),
             Self::Shell => BrandPaint::Solid("#94A3B8"),
@@ -2120,6 +2125,7 @@ pub(crate) fn brand_from_agent(agent: &str) -> Option<BrandAgentIcon> {
         "agy" => BrandAgentIcon::Antigravity,
         "grok" => BrandAgentIcon::Grok,
         "muse" => BrandAgentIcon::Muse,
+        "bokka" => BrandAgentIcon::Bokka,
         "opencode" => BrandAgentIcon::OpenCode,
         "vpcode" => BrandAgentIcon::VpCode,
         "shell" => BrandAgentIcon::Shell,
@@ -10059,7 +10065,7 @@ mod tests {
 
     #[test]
     fn brand_icon_svg_replaces_mask_fill_with_brand_colors() {
-        let expect_colors: [(BrandAgentIcon, &[&str]); 8] = [
+        let expect_colors: [(BrandAgentIcon, &[&str]); 9] = [
             (BrandAgentIcon::Claude, &["#D97757"]),
             (
                 BrandAgentIcon::Antigravity,
@@ -10068,6 +10074,7 @@ mod tests {
             (BrandAgentIcon::Codex, &["#3941FF", "#7A9DFF", "#B1A7FF"]),
             (BrandAgentIcon::Grok, &["#F4F4F6", "#18181B"]),
             (BrandAgentIcon::Muse, &["#0081FB", "#0064E0"]),
+            (BrandAgentIcon::Bokka, &["#71717A"]),
             (BrandAgentIcon::OpenCode, &["#22D3EE"]),
             (BrandAgentIcon::VpCode, &["#34D399"]),
             (BrandAgentIcon::Shell, &["#94A3B8"]),
@@ -10227,6 +10234,7 @@ mod tests {
             ("agy", "Antigravity"),
             ("GROK", "Grok"),
             ("muse ", "Muse"),
+            ("bokka", "Bokka"),
             ("OpenCode", "OpenCode"),
             ("vpcode", "VPCode"),
             ("  Shell", "Shell"),

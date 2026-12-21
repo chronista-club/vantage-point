@@ -16,17 +16,19 @@ pub enum EngineKind {
     OpenCode,
     Agy,
     Muse,
+    Bokka,
     Vpcode,
 }
 
 impl EngineKind {
-    pub const ALL: [EngineKind; 7] = [
+    pub const ALL: [EngineKind; 8] = [
         Self::Claude,
         Self::Codex,
         Self::Grok,
         Self::OpenCode,
         Self::Agy,
         Self::Muse,
+        Self::Bokka,
         Self::Vpcode,
     ];
 
@@ -38,6 +40,7 @@ impl EngineKind {
             "opencode" => Some(Self::OpenCode),
             "agy" => Some(Self::Agy),
             "muse" => Some(Self::Muse),
+            "bokka" => Some(Self::Bokka),
             "vpcode" => Some(Self::Vpcode),
             _ => None,
         }
@@ -51,6 +54,7 @@ impl EngineKind {
             Self::OpenCode => "opencode",
             Self::Agy => "agy",
             Self::Muse => "muse",
+            Self::Bokka => "bokka",
             Self::Vpcode => "vpcode",
         }
     }
@@ -65,6 +69,7 @@ impl EngineKind {
             }
             Self::Muse => "VP Agent: Muse — Meta Muse Code CLI（TUI / ACP chat）",
             Self::Agy => "VP Agent: Antigravity 🚀 — tui slot（login shell）+ agy 自動起動",
+            Self::Bokka => "VP Agent: Bokka — ローカル常駐 SLM（ACP chat 専用、loopback のみ）",
             Self::Vpcode => {
                 "VP Agent: vpcode 🔬 — VP 自前 engine（Chat 専用、local LLM。VCP 常駐）"
             }
@@ -80,6 +85,7 @@ impl EngineKind {
                 | Self::OpenCode
                 | Self::Agy
                 | Self::Muse
+                | Self::Bokka
                 | Self::Vpcode
         )
     }
@@ -89,7 +95,7 @@ impl EngineKind {
             Self::Claude | Self::Codex | Self::Grok | Self::OpenCode | Self::Agy | Self::Muse => {
                 true
             }
-            Self::Vpcode => false,
+            Self::Bokka | Self::Vpcode => false,
         }
     }
 
@@ -100,7 +106,7 @@ impl EngineKind {
         )
     }
 
-    // Codex の model は effort と組で扱い、Grok / OpenCode の model は engine 側で選ぶ。
+    // Codex の model は effort と組で扱い、Grok / OpenCode / Bokka の model は engine 側で選ぶ。
     pub fn takes_model_intent(self) -> bool {
         matches!(self, Self::Claude | Self::Vpcode | Self::Agy | Self::Muse)
     }
@@ -109,9 +115,13 @@ impl EngineKind {
         match self {
             Self::Vpcode => super::vpcode_catalog::choices(),
             // Claude は initialize の catalog から投影し、Codex / ACP 系も各 engine の live 設定を読む。
-            Self::Claude | Self::Codex | Self::Grok | Self::OpenCode | Self::Agy | Self::Muse => {
-                Vec::new()
-            }
+            Self::Claude
+            | Self::Codex
+            | Self::Grok
+            | Self::OpenCode
+            | Self::Agy
+            | Self::Muse
+            | Self::Bokka => Vec::new(),
         }
     }
 
@@ -124,6 +134,7 @@ impl EngineKind {
             | Self::OpenCode
             | Self::Agy
             | Self::Muse
+            | Self::Bokka
             | Self::Vpcode => Vec::new(),
         }
     }
@@ -139,7 +150,9 @@ impl EngineKind {
                 ("bypassPermissions", "bypass permissions"),
             ]),
             Self::Vpcode => Choice::list(&[("manual", "manual"), ("auto", "auto approve")]),
-            Self::Codex | Self::Grok | Self::OpenCode | Self::Agy | Self::Muse => Vec::new(),
+            Self::Codex | Self::Grok | Self::OpenCode | Self::Agy | Self::Muse | Self::Bokka => {
+                Vec::new()
+            }
         }
     }
 }
@@ -185,6 +198,7 @@ pub enum ChatHost {
     OpenCode(AcpAgentHost),
     Agy(AcpAgentHost),
     Muse(AcpAgentHost),
+    Bokka(AcpAgentHost),
     Vpcode(VpcodeHost),
 }
 
@@ -193,9 +207,11 @@ impl ChatHost {
         match self {
             ChatHost::Claude(h) => h.subscribe(),
             ChatHost::Codex(h) => h.subscribe(),
-            ChatHost::Grok(h) | ChatHost::OpenCode(h) | ChatHost::Agy(h) | ChatHost::Muse(h) => {
-                h.subscribe()
-            }
+            ChatHost::Grok(h)
+            | ChatHost::OpenCode(h)
+            | ChatHost::Agy(h)
+            | ChatHost::Muse(h)
+            | ChatHost::Bokka(h) => h.subscribe(),
             ChatHost::Vpcode(h) => h.subscribe(),
         }
     }
@@ -204,9 +220,11 @@ impl ChatHost {
         match self {
             ChatHost::Claude(h) => h.in_flight(),
             ChatHost::Codex(h) => h.in_flight(),
-            ChatHost::Grok(h) | ChatHost::OpenCode(h) | ChatHost::Agy(h) | ChatHost::Muse(h) => {
-                h.in_flight()
-            }
+            ChatHost::Grok(h)
+            | ChatHost::OpenCode(h)
+            | ChatHost::Agy(h)
+            | ChatHost::Muse(h)
+            | ChatHost::Bokka(h) => h.in_flight(),
             ChatHost::Vpcode(h) => h.in_flight(),
         }
     }
@@ -214,54 +232,66 @@ impl ChatHost {
     pub fn session_init(&self) -> Option<ConversationEvent> {
         match self {
             ChatHost::Claude(h) => h.session_init(),
-            ChatHost::Grok(h) | ChatHost::OpenCode(h) | ChatHost::Agy(h) | ChatHost::Muse(h) => {
-                h.session_init()
-            }
+            ChatHost::Grok(h)
+            | ChatHost::OpenCode(h)
+            | ChatHost::Agy(h)
+            | ChatHost::Muse(h)
+            | ChatHost::Bokka(h) => h.session_init(),
             ChatHost::Codex(_) | ChatHost::Vpcode(_) => None,
         }
     }
 
     pub fn acp_config(&self) -> Option<super::acp_config::AcpConfigView> {
         match self {
-            ChatHost::Grok(h) | ChatHost::OpenCode(h) | ChatHost::Agy(h) | ChatHost::Muse(h) => {
-                h.config_view()
-            }
+            ChatHost::Grok(h)
+            | ChatHost::OpenCode(h)
+            | ChatHost::Agy(h)
+            | ChatHost::Muse(h)
+            | ChatHost::Bokka(h) => h.config_view(),
             ChatHost::Claude(_) | ChatHost::Codex(_) | ChatHost::Vpcode(_) => None,
         }
     }
 
     pub fn exited(&self) -> bool {
         match self {
-            ChatHost::Grok(h) | ChatHost::OpenCode(h) | ChatHost::Agy(h) | ChatHost::Muse(h) => {
-                h.exited()
-            }
+            ChatHost::Grok(h)
+            | ChatHost::OpenCode(h)
+            | ChatHost::Agy(h)
+            | ChatHost::Muse(h)
+            | ChatHost::Bokka(h) => h.exited(),
             ChatHost::Claude(_) | ChatHost::Codex(_) | ChatHost::Vpcode(_) => false,
         }
     }
 
     pub fn take_replay_port(&self) -> Option<super::replay_source::ReplayPort> {
         match self {
-            ChatHost::Grok(h) | ChatHost::OpenCode(h) | ChatHost::Agy(h) | ChatHost::Muse(h) => {
-                h.take_replay_port()
-            }
+            ChatHost::Grok(h)
+            | ChatHost::OpenCode(h)
+            | ChatHost::Agy(h)
+            | ChatHost::Muse(h)
+            | ChatHost::Bokka(h) => h.take_replay_port(),
             ChatHost::Claude(_) | ChatHost::Codex(_) | ChatHost::Vpcode(_) => None,
         }
     }
 
     pub fn request_replay(&self) -> bool {
         match self {
-            ChatHost::Grok(h) | ChatHost::OpenCode(h) | ChatHost::Agy(h) | ChatHost::Muse(h) => {
-                h.request_replay()
-            }
+            ChatHost::Grok(h)
+            | ChatHost::OpenCode(h)
+            | ChatHost::Agy(h)
+            | ChatHost::Muse(h)
+            | ChatHost::Bokka(h) => h.request_replay(),
             ChatHost::Claude(_) | ChatHost::Codex(_) | ChatHost::Vpcode(_) => false,
         }
     }
 
     pub async fn restart_engine(&self) -> anyhow::Result<()> {
         match self {
-            ChatHost::Grok(h) | ChatHost::OpenCode(h) | ChatHost::Agy(h) | ChatHost::Muse(h) => {
-                h.restart().await.map_err(anyhow::Error::msg)
-            }
+            ChatHost::Grok(h)
+            | ChatHost::OpenCode(h)
+            | ChatHost::Agy(h)
+            | ChatHost::Muse(h)
+            | ChatHost::Bokka(h) => h.restart().await.map_err(anyhow::Error::msg),
             ChatHost::Claude(_) | ChatHost::Codex(_) | ChatHost::Vpcode(_) => {
                 anyhow::bail!("このエンジンは立て直しの口を持ちません")
             }
@@ -272,9 +302,11 @@ impl ChatHost {
         match self {
             ChatHost::Claude(h) => h.commit_seq(),
             ChatHost::Codex(h) => h.commit_seq(),
-            ChatHost::Grok(h) | ChatHost::OpenCode(h) | ChatHost::Agy(h) | ChatHost::Muse(h) => {
-                h.commit_seq()
-            }
+            ChatHost::Grok(h)
+            | ChatHost::OpenCode(h)
+            | ChatHost::Agy(h)
+            | ChatHost::Muse(h)
+            | ChatHost::Bokka(h) => h.commit_seq(),
             ChatHost::Vpcode(h) => h.commit_seq(),
         }
     }
@@ -283,9 +315,11 @@ impl ChatHost {
         match self {
             ChatHost::Claude(h) => h.pid(),
             ChatHost::Codex(h) => h.pid(),
-            ChatHost::Grok(h) | ChatHost::OpenCode(h) | ChatHost::Agy(h) | ChatHost::Muse(h) => {
-                h.pid()
-            }
+            ChatHost::Grok(h)
+            | ChatHost::OpenCode(h)
+            | ChatHost::Agy(h)
+            | ChatHost::Muse(h)
+            | ChatHost::Bokka(h) => h.pid(),
             ChatHost::Vpcode(h) => h.pid(),
         }
     }
@@ -316,7 +350,7 @@ impl ChatHost {
                     );
                 }
                 match other {
-                    ChatHost::OpenCode(h) => h.submit(prompt).await,
+                    ChatHost::OpenCode(h) | ChatHost::Bokka(h) => h.submit(prompt).await,
                     ChatHost::Vpcode(h) => h.submit(prompt).await,
                     ChatHost::Claude(_)
                     | ChatHost::Codex(_)
@@ -334,9 +368,11 @@ impl ChatHost {
         match self {
             ChatHost::Claude(h) => h.interrupt().await,
             ChatHost::Codex(h) => h.interrupt().await,
-            ChatHost::Grok(h) | ChatHost::OpenCode(h) | ChatHost::Agy(h) | ChatHost::Muse(h) => {
-                h.interrupt().await
-            }
+            ChatHost::Grok(h)
+            | ChatHost::OpenCode(h)
+            | ChatHost::Agy(h)
+            | ChatHost::Muse(h)
+            | ChatHost::Bokka(h) => h.interrupt().await,
             ChatHost::Vpcode(h) => h.interrupt().await,
         }
     }
@@ -346,9 +382,11 @@ impl ChatHost {
             // ClaudeHost の Child は kill_on_drop(true) なので host drop で停止する。
             ChatHost::Claude(_) => {}
             ChatHost::Codex(h) => h.stop(),
-            ChatHost::Grok(h) | ChatHost::OpenCode(h) | ChatHost::Agy(h) | ChatHost::Muse(h) => {
-                h.stop()
-            }
+            ChatHost::Grok(h)
+            | ChatHost::OpenCode(h)
+            | ChatHost::Agy(h)
+            | ChatHost::Muse(h)
+            | ChatHost::Bokka(h) => h.stop(),
             ChatHost::Vpcode(h) => h.stop(),
         }
     }
@@ -364,9 +402,11 @@ impl ChatHost {
             ChatHost::Vpcode(h) => h.respond_permission(request_id, decision).await,
             // ACP engine は構造化質問（`elicitation/create` → Question）への回答だけを運ぶ。
             // tool の承認は host の政策（`auto_allow`）が答えるので、PromptCard には来ない。
-            ChatHost::Grok(h) | ChatHost::OpenCode(h) | ChatHost::Agy(h) | ChatHost::Muse(h) => {
-                h.respond_permission(request_id, decision).await
-            }
+            ChatHost::Grok(h)
+            | ChatHost::OpenCode(h)
+            | ChatHost::Agy(h)
+            | ChatHost::Muse(h)
+            | ChatHost::Bokka(h) => h.respond_permission(request_id, decision).await,
         }
     }
 
@@ -378,7 +418,8 @@ impl ChatHost {
             | ChatHost::Grok(_)
             | ChatHost::OpenCode(_)
             | ChatHost::Agy(_)
-            | ChatHost::Muse(_) => {
+            | ChatHost::Muse(_)
+            | ChatHost::Bokka(_) => {
                 anyhow::bail!("このエンジンは対話承認/permission mode を持ちません")
             }
         }
@@ -513,7 +554,24 @@ mod tests {
             vec!["manual", "auto"],
         );
         for k in EngineKind::ALL {
-            assert_eq!(k.tui_agent_capable(), k != EngineKind::Vpcode);
+            assert_eq!(
+                k.tui_agent_capable(),
+                !matches!(k, EngineKind::Vpcode | EngineKind::Bokka)
+            );
         }
+    }
+
+    #[test]
+    fn bokka_registration_and_capabilities() {
+        let kind = EngineKind::from_agent("bokka").expect("Bokka must be registered");
+        assert!(EngineKind::ALL.contains(&kind));
+        assert_eq!(kind.agent_name(), "bokka");
+        assert!(kind.chat_capable());
+        assert!(!kind.tui_agent_capable());
+        assert!(!kind.image_capable());
+        assert!(!kind.takes_model_intent());
+        assert!(kind.model_choices().is_empty());
+        assert!(kind.effort_choices().is_empty());
+        assert!(kind.permission_choices().is_empty());
     }
 }

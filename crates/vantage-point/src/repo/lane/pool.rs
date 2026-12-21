@@ -1304,6 +1304,19 @@ impl LanePool {
                 })
                 .map_err(spawn_error)?,
             ),
+            Some(EngineKind::Bokka) => ChatHost::Bokka(
+                crate::conversation::AcpAgentHost::spawn(crate::conversation::AcpHostConfig {
+                    engine: crate::conversation::AcpEngine::Bokka,
+                    cwd: cwd.clone(),
+                    repo: addr.repo.clone(),
+                    lane: label.clone(),
+                    lane_label: lane_label.clone(),
+                    session_key: resolved.key,
+                    session_id: resolved.conversation.clone(),
+                    config_intent: Vec::new(),
+                })
+                .map_err(spawn_error)?,
+            ),
             Some(EngineKind::Vpcode) => ChatHost::Vpcode(
                 crate::conversation::VpcodeHost::spawn(crate::conversation::VpcodeHostConfig {
                     cwd: cwd.clone(),

@@ -97,14 +97,18 @@ pub fn default_quick_pane() -> PaneSlot {
     }
 }
 
-/// 選べる枠の一覧。源は `+` メニューと同じ `list_agents()`（vpcode は非公開、shell は Console のみ）。
+/// 選べる枠の一覧。源は `+` メニューと同じ `list_agents()`（vpcode は非公開、shell は Console のみ、bokka は Chat のみ）。
 pub fn new_pane_slots() -> Vec<PaneSlot> {
     let mut out = Vec::new();
     for a in crate::repo::agents::list_agents() {
-        out.push(PaneSlot {
-            engine: a.name.clone(),
-            mode: "tui".into(),
-        });
+        let tui_capable = crate::conversation::EngineKind::from_agent(&a.name)
+            .is_none_or(crate::conversation::EngineKind::tui_agent_capable);
+        if tui_capable {
+            out.push(PaneSlot {
+                engine: a.name.clone(),
+                mode: "tui".into(),
+            });
+        }
         if a.chat_capable {
             out.push(PaneSlot {
                 engine: a.name,
@@ -156,6 +160,12 @@ pub fn validate_pane_slot(engine: &str, mode: &str) -> Result<PaneSlot, String> 
     };
     if mode == "gui" && !agent.chat_capable {
         return Err(format!("{engine} は Chat（gui）を持ちません"));
+    }
+    if mode == "tui"
+        && crate::conversation::EngineKind::from_agent(engine)
+            .is_some_and(|k| !k.tui_agent_capable())
+    {
+        return Err(format!("{engine} は Console（tui）を持ちません"));
     }
     Ok(PaneSlot {
         engine: engine.to_string(),
@@ -582,11 +592,17 @@ mod tests {
     }
 
     #[test]
-    fn new_pane_slots_cover_seven_engines_and_thirteen_slots() {
+    fn new_pane_slots_cover_eight_engines_and_fourteen_slots() {
         let slots = new_pane_slots();
-        assert_eq!(slots.len(), 13, "shell は Console のみ: {slots:?}");
+        assert_eq!(
+            slots.len(),
+            14,
+            "shell は Console のみ・bokka は Chat のみ: {slots:?}"
+        );
         assert!(slots.contains(&slot("shell", "tui")));
         assert!(!slots.contains(&slot("shell", "gui")));
+        assert!(slots.contains(&slot("bokka", "gui")));
+        assert!(!slots.contains(&slot("bokka", "tui")));
         assert!(
             !slots.iter().any(|s| s.engine == "vpcode"),
             "list_agents() で非公開の vpcode は対象外"
@@ -675,7 +691,7 @@ mod tests {
         assert_eq!(
             default,
             vec![
-                "claude", "codex", "grok", "opencode", "agy", "muse", "shell"
+                "claude", "codex", "grok", "opencode", "agy", "muse", "bokka", "shell"
             ]
         );
         let partial = resolve_engine_order(&[
@@ -687,7 +703,7 @@ mod tests {
         assert_eq!(
             partial,
             vec![
-                "shell", "agy", "claude", "codex", "grok", "opencode", "muse"
+                "shell", "agy", "claude", "codex", "grok", "opencode", "muse", "bokka"
             ],
             "明示順 → 未知・重複は落とし → 残りは既定順で末尾補完"
         );
