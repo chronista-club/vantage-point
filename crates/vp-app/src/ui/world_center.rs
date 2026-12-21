@@ -74,6 +74,8 @@ pub(crate) struct WorldTransitionPlan {
     pub(crate) save_last_repo_lane: Option<PinLaneTarget>,
     /// `lane:select` IPC で選択し直すべき対象 `(repo_path, address)`。
     pub(crate) select_lane: Option<PinLaneTarget>,
+    /// 復元できる稼働中 Repo lane が無い場合に `active_lane_address` をクリアするか。
+    pub(crate) clear_active_lane: bool,
     /// 存在しない sub-lane を指していた場合などに補正する `WorldSelection`。
     pub(crate) corrected_selection: Option<WorldSelection>,
     /// `BokkaBase` / `BokkaRole` の履歴更新のため Chain runs を取り直すか。
@@ -251,11 +253,23 @@ pub(crate) fn world_center_matches_active_lane(
     }
 }
 
-/// 存在する最初の非 World lane を返す（running を優先）。
+/// `state.processes` 上で稼働中（`running`）の Repo かどうか。
+/// 停止（`PAUSED`）や削除後も `lanes_by_repo` にキャッシュが残るため必ずここで絞る。
+fn is_repo_running(state: &SidebarState, repo_path: &str) -> bool {
+    state
+        .processes
+        .iter()
+        .any(|proc| proc.path == repo_path && proc.state.as_deref() == Some("running"))
+}
+
+/// 稼働中 Repo に属する最初の非 World lane を返す（running lane を優先）。
 #[must_use]
 pub(crate) fn first_available_non_world_lane(state: &SidebarState) -> Option<PinLaneTarget> {
     let mut fallback: Option<PinLaneTarget> = None;
     for proc in ordered_repos(state) {
+        if proc.state.as_deref() != Some("running") {
+            continue;
+        }
         let Some(lanes) = state.lanes_by_repo.get(&proc.path) else {
             continue;
         };
@@ -276,35 +290,11 @@ pub(crate) fn first_available_non_world_lane(state: &SidebarState) -> Option<Pin
             }
         }
     }
-    if fallback.is_some() {
-        return fallback;
-    }
-    let mut repos: Vec<&String> = state.lanes_by_repo.keys().collect();
-    repos.sort();
-    for repo_path in repos {
-        if let Some(lanes) = state.lanes_by_repo.get(repo_path) {
-            for lane in lanes {
-                let addr = lane.address.key();
-                if is_world_lane_in(state, repo_path, &addr) {
-                    continue;
-                }
-                let target = PinLaneTarget {
-                    path: repo_path.clone(),
-                    address: addr,
-                };
-                if lane.pid.is_some() || lane.state == "running" {
-                    return Some(target);
-                }
-                if fallback.is_none() {
-                    fallback = Some(target);
-                }
-            }
-        }
-    }
     fallback
 }
 
-/// 記憶していた非 World lane が有効ならそれを、無効/未記録なら存在する最初の非 World lane を返す。
+/// 記憶していた非 World lane が稼働中 Repo に実在すればそれを、無効/停止/未記録なら
+/// 稼働中 Repo の最初の非 World lane を返す（全 Repo 停止中なら `None`）。
 #[must_use]
 pub(crate) fn resolve_repo_restore_lane(
     state: &SidebarState,
@@ -312,6 +302,7 @@ pub(crate) fn resolve_repo_restore_lane(
 ) -> Option<PinLaneTarget> {
     if let Some(last) = last_repo_lane
         && !is_world_lane_in(state, &last.path, &last.address)
+        && is_repo_running(state, &last.path)
         && state
             .lanes_by_repo
             .get(&last.path)
@@ -370,11 +361,13 @@ pub(crate) fn plan_world_section_transition(
         let active_is_world = find_active_lane_in(state).is_some_and(|(repo_path, lane)| {
             is_world_lane_in(state, repo_path, &lane.address.key())
         });
-        if (state.active_lane_address.is_none() || active_is_world)
-            && let Some(restore) = resolve_repo_restore_lane(state, last_repo_lane)
-        {
-            plan.save_last_repo_lane = Some(restore.clone());
-            plan.select_lane = Some(restore);
+        if state.active_lane_address.is_none() || active_is_world {
+            if let Some(restore) = resolve_repo_restore_lane(state, last_repo_lane) {
+                plan.save_last_repo_lane = Some(restore.clone());
+                plan.select_lane = Some(restore);
+            } else if active_is_world {
+                plan.clear_active_lane = true;
+            }
         }
     }
 
@@ -408,11 +401,13 @@ pub(crate) fn reconcile_lanes_after_load(
             let active_is_world = find_active_lane_in(state).is_some_and(|(repo_path, lane)| {
                 is_world_lane_in(state, repo_path, &lane.address.key())
             });
-            if active_is_world
-                && let Some(restore) = resolve_repo_restore_lane(state, last_repo_lane)
-            {
-                plan.save_last_repo_lane = Some(restore.clone());
-                plan.select_lane = Some(restore);
+            if active_is_world {
+                if let Some(restore) = resolve_repo_restore_lane(state, last_repo_lane) {
+                    plan.save_last_repo_lane = Some(restore.clone());
+                    plan.select_lane = Some(restore);
+                } else {
+                    plan.clear_active_lane = true;
+                }
             }
         }
         NavSection::Devices | NavSection::Settings => {}
@@ -1791,9 +1786,18 @@ mod tests {
         .unwrap()
     }
 
+    fn make_repo(path: &str, name: &str, status: &str) -> crate::pane::RepoPaneState {
+        let mut proc = crate::pane::RepoPaneState::new(path, name);
+        proc.state = Some(status.into());
+        proc
+    }
+
     fn make_state_with_world_and_repo() -> SidebarState {
         let mut state = SidebarState::default();
         state.activity.world_path = Some("/world".into());
+        state
+            .processes
+            .push(make_repo("/repo-a", "repo-a", "running"));
         state.lanes_by_repo.insert(
             "/world".into(),
             vec![make_lane("world", "lead"), make_lane("world", "scout")],
@@ -2055,6 +2059,9 @@ mod tests {
     fn reconcile_lanes_after_load_handles_delayed_world_deleted_sub_and_persisted_world() {
         let mut state = SidebarState::default();
         state.activity.world_path = Some("/world".into());
+        state
+            .processes
+            .push(make_repo("/repo-a", "repo-a", "running"));
         state.lanes_by_repo.insert(
             "/repo-a".into(),
             vec![make_lane("repo-a", "lead"), make_lane("repo-a", "feat")],
@@ -2134,6 +2141,112 @@ mod tests {
                 address: "repo-a/lane/lead".into(),
             })
         );
+    }
+
+    #[test]
+    fn restore_skips_stopped_and_deleted_repos_and_returns_none_when_all_stopped() {
+        let mut state = SidebarState::default();
+        state.activity.world_path = Some("/world".into());
+        state
+            .processes
+            .push(make_repo("/repo-stopped", "repo-stopped", "stopped"));
+        state
+            .processes
+            .push(make_repo("/repo-live", "repo-live", "running"));
+        state
+            .lanes_by_repo
+            .insert("/world".into(), vec![make_lane("world", "lead")]);
+        // 削除済み Repo（processes に無いが lanes_by_repo にキャッシュが残る）
+        state.lanes_by_repo.insert(
+            "/repo-deleted".into(),
+            vec![make_lane("repo-deleted", "lead")],
+        );
+        state.lanes_by_repo.insert(
+            "/repo-stopped".into(),
+            vec![make_lane("repo-stopped", "lead")],
+        );
+        state
+            .lanes_by_repo
+            .insert("/repo-live".into(), vec![make_lane("repo-live", "lead")]);
+
+        let stopped_last = PinLaneTarget {
+            path: "/repo-stopped".into(),
+            address: "repo-stopped/lane/lead".into(),
+        };
+        assert_eq!(
+            resolve_repo_restore_lane(&state, Some(&stopped_last)),
+            Some(PinLaneTarget {
+                path: "/repo-live".into(),
+                address: "repo-live/lane/lead".into(),
+            })
+        );
+
+        let deleted_last = PinLaneTarget {
+            path: "/repo-deleted".into(),
+            address: "repo-deleted/lane/lead".into(),
+        };
+        assert_eq!(
+            resolve_repo_restore_lane(&state, Some(&deleted_last)),
+            Some(PinLaneTarget {
+                path: "/repo-live".into(),
+                address: "repo-live/lane/lead".into(),
+            })
+        );
+
+        // 全 Repo が停止中になれば None（lanes_by_repo のキャッシュを拾わない）
+        state.processes[1].state = Some("stopped".into());
+        assert_eq!(resolve_repo_restore_lane(&state, Some(&stopped_last)), None);
+        assert_eq!(first_available_non_world_lane(&state), None);
+    }
+
+    #[test]
+    fn world_exit_clears_active_lane_when_no_repo_is_running() {
+        let mut state = SidebarState::default();
+        state.activity.world_path = Some("/world".into());
+        state
+            .processes
+            .push(make_repo("/repo-a", "repo-a", "stopped"));
+        state
+            .lanes_by_repo
+            .insert("/world".into(), vec![make_lane("world", "lead")]);
+        state
+            .lanes_by_repo
+            .insert("/repo-a".into(), vec![make_lane("repo-a", "lead")]);
+        state.active_lane_address = Some("world/lane/lead".into());
+
+        let saved = PinLaneTarget {
+            path: "/repo-a".into(),
+            address: "repo-a/lane/lead".into(),
+        };
+
+        let to_lanes = plan_world_section_transition(
+            NavSection::World,
+            NavSection::Lanes,
+            &state,
+            &WorldSelection::WorldAgent,
+            Some(&saved),
+        );
+        assert!(to_lanes.select_lane.is_none());
+        assert!(to_lanes.clear_active_lane);
+
+        let to_actions = plan_world_section_transition(
+            NavSection::World,
+            NavSection::Actions,
+            &state,
+            &WorldSelection::WorldAgent,
+            Some(&saved),
+        );
+        assert!(to_actions.select_lane.is_none());
+        assert!(to_actions.clear_active_lane);
+
+        let rec_lanes = reconcile_lanes_after_load(
+            NavSection::Lanes,
+            &state,
+            &WorldSelection::WorldAgent,
+            Some(&saved),
+        );
+        assert!(rec_lanes.select_lane.is_none());
+        assert!(rec_lanes.clear_active_lane);
     }
 
     #[test]

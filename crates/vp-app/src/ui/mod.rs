@@ -1169,6 +1169,10 @@ impl VpShell {
             self.send_sidebar_ipc(&msg);
             self.sync_rrail_subscriptions();
             self.sync_inspector_active_lane(cx);
+        } else if plan.clear_active_lane {
+            self.ui.sidebar_state.active_lane_address = None;
+            self.sync_rrail_subscriptions();
+            self.sync_inspector_active_lane(cx);
         }
         if plan.refresh_chains {
             self.refresh_chain_runs(cx);
@@ -1466,7 +1470,15 @@ impl VpShell {
         match self.active_section {
             NavSection::Lanes | NavSection::Actions => {
                 !self.ui.sidebar_state.devices_active
-                    && workspace::find_active_lane_in(&self.ui.sidebar_state).is_some()
+                    && workspace::find_active_lane_in(&self.ui.sidebar_state).is_some_and(
+                        |(repo_path, lane)| {
+                            !world_center::is_world_lane_in(
+                                &self.ui.sidebar_state,
+                                repo_path,
+                                &lane.address.key(),
+                            )
+                        },
+                    )
             }
             NavSection::World => world_center::world_center_matches_active_lane(
                 &self.ui.sidebar_state,

@@ -38,7 +38,14 @@ use crate::chat::view::{observe_status_pill, render_chat_view, render_settle_pil
 use crate::daemon_wire::{LaneInfo, LaneSessionEntryWire, LaneSessionsWire};
 
 fn find_active_lane(shell: &VpShell) -> Option<(&str, &LaneInfo)> {
-    find_active_lane_in(&shell.ui.sidebar_state)
+    find_active_lane_in(&shell.ui.sidebar_state).filter(|(repo_path, lane)| {
+        shell.active_section == super::NavSection::World
+            || !super::world_center::is_world_lane_in(
+                &shell.ui.sidebar_state,
+                repo_path,
+                &lane.address.key(),
+            )
+    })
 }
 
 pub(crate) fn find_active_lane_in(state: &crate::pane::SidebarState) -> Option<(&str, &LaneInfo)> {
