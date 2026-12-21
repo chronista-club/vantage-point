@@ -170,6 +170,7 @@ pub(crate) fn title_activity(
 pub(crate) struct BokkaSignals<'a> {
     pub(crate) resident: Option<&'a ResidentStatus>,
     pub(crate) sync_in_flight: bool,
+    pub(crate) chat_generating: bool,
     pub(crate) title: &'a TitleActivity,
     pub(crate) poked: bool,
     /// 直前の操作・設定の読み込みに失敗している。
@@ -194,7 +195,10 @@ pub(crate) enum BokkaMood {
 /// つつきを除いた気分（つつかれた後に何を話すかもこれで決める）。
 #[must_use]
 pub(crate) fn bokka_base_mood(signals: &BokkaSignals<'_>) -> BokkaMood {
-    if signals.sync_in_flight || matches!(signals.title, TitleActivity::Naming { .. }) {
+    if signals.sync_in_flight
+        || signals.chat_generating
+        || matches!(signals.title, TitleActivity::Naming { .. })
+    {
         return BokkaMood::Working;
     }
     match signals.resident.map(|s| s.state) {
@@ -404,6 +408,11 @@ pub(crate) fn bokka_speech(signals: &BokkaSignals<'_>, variant: u32) -> BokkaSpe
         } else {
             "モデルを荷揚げ中…".to_string()
         }),
+        BokkaMood::Working if signals.chat_generating => BokkaSpeech::status(if signals.poked {
+            pick(&["お返事を書いてます…", "もう少しで書けます…"], variant)
+        } else {
+            "お返事を書いてます…".to_string()
+        }),
         BokkaMood::Working => BokkaSpeech::status(if signals.poked {
             pick(&["あったまってきました…", "もうすぐ動けます…"], variant)
         } else {
@@ -556,6 +565,7 @@ mod tests {
         BokkaSignals {
             resident,
             sync_in_flight: sync,
+            chat_generating: false,
             title,
             poked,
             has_error: false,
@@ -873,5 +883,32 @@ mod tests {
         );
         assert_eq!(short_model_name("qwen3:4b").as_deref(), Some("qwen3"));
         assert_eq!(short_model_name("  ").as_deref(), None);
+    }
+
+    #[test]
+    fn chat_generating_drives_working_mood_and_speech_consistently() {
+        let ready = ready(Some(4), Some("plamo-3-8b"));
+        let sig = BokkaSignals {
+            resident: Some(&ready),
+            sync_in_flight: false,
+            chat_generating: true,
+            title: &TitleActivity::Quiet,
+            poked: false,
+            has_error: false,
+        };
+        assert_eq!(bokka_mood(&sig), BokkaMood::Working);
+        assert_eq!(bokka_speech(&sig, 0).text, "お返事を書いてます…");
+
+        let poked = BokkaSignals { poked: true, ..sig };
+        assert_eq!(bokka_mood(&poked), BokkaMood::Reacting);
+        assert_eq!(bokka_base_mood(&poked), BokkaMood::Working);
+        assert_eq!(bokka_speech(&poked, 0).text, "お返事を書いてます…");
+        assert_eq!(bokka_speech(&poked, 1).text, "もう少しで書けます…");
+
+        let sync_priority = BokkaSignals {
+            sync_in_flight: true,
+            ..sig
+        };
+        assert_eq!(bokka_speech(&sync_priority, 0).text, "モデルを荷揚げ中…");
     }
 }

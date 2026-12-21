@@ -49,6 +49,8 @@ pub(crate) enum WorldSelection {
     WorldSubLane(String),
     /// 常駐ローカル Agent 基地（`Bokka Base`）。
     BokkaBase,
+    /// 対話常駐型ローカル SLM チャット（`Bokka Chat`）。
+    BokkaChat,
     /// 役割別ボッカ画面（`Session Title` / `Topic Watch`）。
     BokkaRole(BokkaRole),
 }
@@ -196,7 +198,9 @@ pub(crate) fn resolve_world_target_lane(
     selection: &WorldSelection,
 ) -> (Option<PinLaneTarget>, Option<WorldSelection>) {
     match selection {
-        WorldSelection::BokkaBase | WorldSelection::BokkaRole(_) => (None, None),
+        WorldSelection::BokkaBase | WorldSelection::BokkaChat | WorldSelection::BokkaRole(_) => {
+            (None, None)
+        }
         WorldSelection::WorldAgent => {
             let target = resolve_world_root_lane(state).map(|(wp, lane)| PinLaneTarget {
                 path: wp.to_string(),
@@ -249,7 +253,9 @@ pub(crate) fn world_center_matches_active_lane(
             resolve_world_root_lane(state).is_some_and(|(_, root)| root.address.key() == addr)
         }
         WorldSelection::WorldSubLane(target_addr) => addr == *target_addr,
-        WorldSelection::BokkaBase | WorldSelection::BokkaRole(_) => false,
+        WorldSelection::BokkaBase | WorldSelection::BokkaChat | WorldSelection::BokkaRole(_) => {
+            false
+        }
     }
 }
 
@@ -350,6 +356,7 @@ pub(crate) fn plan_world_section_transition(
             WorldSelection::BokkaBase | WorldSelection::BokkaRole(_) => {
                 plan.refresh_chains = true;
             }
+            WorldSelection::BokkaChat => {}
         }
         return plan;
     }
@@ -395,7 +402,9 @@ pub(crate) fn reconcile_lanes_after_load(
                     plan.select_lane = Some(t);
                 }
             }
-            WorldSelection::BokkaBase | WorldSelection::BokkaRole(_) => {}
+            WorldSelection::BokkaBase
+            | WorldSelection::BokkaChat
+            | WorldSelection::BokkaRole(_) => {}
         },
         NavSection::Lanes | NavSection::Actions => {
             let active_is_world = find_active_lane_in(state).is_some_and(|(repo_path, lane)| {
@@ -555,6 +564,10 @@ pub(crate) fn render_world_center(
             hide_non_workspace_surfaces(shell, cx);
             render_bokka_base_page(shell, cx)
         }
+        WorldSelection::BokkaChat => {
+            hide_non_workspace_surfaces(shell, cx);
+            super::bokka_chat::render_bokka_chat_page(shell, window, cx)
+        }
         WorldSelection::BokkaRole(role) => {
             hide_non_workspace_surfaces(shell, cx);
             render_bokka_role_page(shell, role, cx)
@@ -707,13 +720,15 @@ fn render_world_lane_empty(
         .into_any_element()
 }
 
-fn render_bokka_avatar_with_bubble(
-    id: &'static str,
+pub(crate) fn bokka_avatar_state(
     shell: &VpShell,
     overview: &BokkaOverview,
-    theme: &CreoTheme,
     cx: &mut Context<VpShell>,
-) -> (AnyElement, AnyElement) {
+) -> (
+    bokka_bot::BokkaMood,
+    bokka_bot::BokkaPose,
+    bokka_bot::BokkaSpeech,
+) {
     let wp = &shell.world_panel;
     let now = Instant::now();
     let title = bokka_title_activity(shell);
@@ -721,6 +736,7 @@ fn render_bokka_avatar_with_bubble(
     let signals = BokkaSignals {
         resident: overview.resident.as_ref(),
         sync_in_flight: wp.sync_in_flight,
+        chat_generating: shell.bokka_chat.is_generating(),
         title: &title,
         poked: wp.is_bokka_poked(now),
         has_error,
@@ -731,6 +747,17 @@ fn render_bokka_avatar_with_bubble(
     let pose = bokka_pose(mood, pose_beat);
     let speech = bokka_speech(&signals, wp.bokka_poke_count.saturating_sub(1));
     ensure_bokka_tick(shell, mood, cx);
+    (mood, pose, speech)
+}
+
+pub(crate) fn render_bokka_avatar_with_bubble(
+    id: &'static str,
+    shell: &VpShell,
+    overview: &BokkaOverview,
+    theme: &CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> (AnyElement, AnyElement) {
+    let (mood, pose, speech) = bokka_avatar_state(shell, overview, cx);
 
     let avatar = div()
         .id(id)
@@ -1030,6 +1057,125 @@ fn render_bokka_base_page(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElem
         .flex()
         .flex_col()
         .gap(logical_px(tokens::SPACING_S));
+
+    // 対話常駐型 `Bokka Chat` カード（先頭）
+    let chat_generating = shell.bokka_chat.is_generating();
+    let chat_session_count = shell.bokka_chat.store.sessions().len();
+    let chat_model_label = resident
+        .and_then(|s| s.chat_model.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("未割当");
+    let chat_status_label = if chat_generating {
+        "生成中"
+    } else if resident.is_some_and(|s| s.state == ResidentState::Ready) {
+        "Ready"
+    } else {
+        "待機"
+    };
+    let chat_status_variant = if chat_generating {
+        CreoPillVariant::Info
+    } else if resident.is_some_and(|s| s.state == ResidentState::Ready) {
+        CreoPillVariant::Success
+    } else {
+        CreoPillVariant::Neutral
+    };
+    let chat_detail = if chat_generating {
+        "応答を生成中…".to_string()
+    } else if chat_session_count > 0 {
+        format!("会話 {chat_session_count} 件")
+    } else {
+        "対話セッションを開く".to_string()
+    };
+    let chat_card = CreoSurface::new()
+        .elevation(SurfaceElevation::Card)
+        .padding(SurfacePadding::M)
+        .map_div(|d| {
+            d.w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(logical_px(tokens::SPACING_M))
+                .hover(move |s| s.bg(hover_bg))
+        })
+        .child(
+            div()
+                .id("world-center-bokka-chat-card")
+                .flex_1()
+                .min_w_0()
+                .cursor_pointer()
+                .on_click(cx.listener(|shell, _ev, _win, cx| {
+                    shell.select_world_target(WorldSelection::BokkaChat, cx);
+                }))
+                .flex()
+                .flex_col()
+                .gap(logical_px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(logical_px(tokens::SPACING_XS))
+                        .child(
+                            PresenceDot::new(
+                                "world-center-bokka-chat-dot",
+                                if chat_generating {
+                                    PresenceState::Reconnecting
+                                } else {
+                                    resident_dot
+                                },
+                            )
+                            .diameter(8.0),
+                        )
+                        .child(
+                            div()
+                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(to_rgba(theme.text_primary))
+                                .child(super::bokka_chat::BOKKA_CHAT_NODE_LABEL),
+                        )
+                        .child(
+                            div()
+                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                                .text_color(to_rgba(theme.text_tertiary))
+                                .child("対話常駐"),
+                        )
+                        .child(
+                            CreoPill::new(chat_status_label)
+                                .variant(chat_status_variant)
+                                .size(CreoPillSize::S),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(logical_px(tokens::SPACING_S))
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .text_color(to_rgba(theme.text_secondary))
+                        .child(SharedString::from(format!("model: {chat_model_label}")))
+                        .child(SharedString::from("·"))
+                        .child(SharedString::from(chat_detail)),
+                ),
+        )
+        .child(
+            div()
+                .id("world-center-bokka-chat-open")
+                .flex_shrink_0()
+                .p(logical_px(4.0))
+                .rounded(logical_px(tokens::RADIUS_S))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(|shell, _ev, _win, cx| {
+                    shell.select_world_target(WorldSelection::BokkaChat, cx);
+                }))
+                .child(
+                    CreoIcon::new(CreoIconName::ChevronRight)
+                        .size(CreoIconSize::Xs)
+                        .color(to_hsla(theme.text_tertiary)),
+                ),
+        );
+    roles_grid = roles_grid.child(chat_card);
+
     for role in BokkaRole::ALL {
         let checked = role_states.is_enabled(role);
         let switch_disabled = role == BokkaRole::TopicShift && !naming_enabled;
@@ -1883,6 +2029,10 @@ mod tests {
         ));
         assert!(!world_center_matches_active_lane(
             &state,
+            &WorldSelection::BokkaChat
+        ));
+        assert!(!world_center_matches_active_lane(
+            &state,
             &WorldSelection::BokkaRole(BokkaRole::SessionNaming)
         ));
 
@@ -1936,6 +2086,23 @@ mod tests {
         assert_eq!(enter_base.save_last_repo_lane, Some(saved_repo.clone()));
         assert!(enter_base.select_lane.is_none());
         assert!(enter_base.refresh_chains);
+
+        // Lanes -> World (BokkaChat): Repo lane を記憶し、lane:select も refresh_chains も送らない
+        let enter_chat = plan_world_section_transition(
+            NavSection::Lanes,
+            NavSection::World,
+            &state,
+            &WorldSelection::BokkaChat,
+            None,
+        );
+        assert_eq!(enter_chat.save_last_repo_lane, Some(saved_repo.clone()));
+        assert!(enter_chat.select_lane.is_none());
+        assert!(!enter_chat.refresh_chains);
+        assert!(
+            resolve_world_target_lane(&state, &WorldSelection::BokkaChat)
+                .0
+                .is_none()
+        );
 
         // 消えた sub-lane を指していた場合は WorldAgent へ補正
         let enter_stale_sub = plan_world_section_transition(
