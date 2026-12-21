@@ -59,7 +59,6 @@ pub(crate) enum WorldSelection {
 #[derive(Default)]
 pub(crate) struct WorldCenterState {
     pub(crate) base_scroll: ScrollHandle,
-    pub(crate) chat_scroll: ScrollHandle,
     pub(crate) role_scrolls: HashMap<BokkaRole, ScrollHandle>,
 }
 
@@ -721,13 +720,15 @@ fn render_world_lane_empty(
         .into_any_element()
 }
 
-fn render_bokka_avatar_with_bubble(
-    id: &'static str,
+pub(crate) fn bokka_avatar_state(
     shell: &VpShell,
     overview: &BokkaOverview,
-    theme: &CreoTheme,
     cx: &mut Context<VpShell>,
-) -> (AnyElement, AnyElement) {
+) -> (
+    bokka_bot::BokkaMood,
+    bokka_bot::BokkaPose,
+    bokka_bot::BokkaSpeech,
+) {
     let wp = &shell.world_panel;
     let now = Instant::now();
     let title = bokka_title_activity(shell);
@@ -735,6 +736,7 @@ fn render_bokka_avatar_with_bubble(
     let signals = BokkaSignals {
         resident: overview.resident.as_ref(),
         sync_in_flight: wp.sync_in_flight,
+        chat_generating: shell.bokka_chat.is_generating(),
         title: &title,
         poked: wp.is_bokka_poked(now),
         has_error,
@@ -745,6 +747,17 @@ fn render_bokka_avatar_with_bubble(
     let pose = bokka_pose(mood, pose_beat);
     let speech = bokka_speech(&signals, wp.bokka_poke_count.saturating_sub(1));
     ensure_bokka_tick(shell, mood, cx);
+    (mood, pose, speech)
+}
+
+pub(crate) fn render_bokka_avatar_with_bubble(
+    id: &'static str,
+    shell: &VpShell,
+    overview: &BokkaOverview,
+    theme: &CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> (AnyElement, AnyElement) {
+    let (mood, pose, speech) = bokka_avatar_state(shell, overview, cx);
 
     let avatar = div()
         .id(id)

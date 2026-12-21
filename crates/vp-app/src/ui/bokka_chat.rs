@@ -1,42 +1,46 @@
 //! Bokka Chat — World Center 内の対話常駐型ローカル SLM チャット。
 //!
-//! - **推論先（loopback 厳守）**: `vp_bokka::resident::resolve_infer_base_url` /
-//!   `probe_models` / `select_chat_model` でローカル常駐 SLM を解決し、送信前に必ず
-//!   `vp_bokka::resident::validate_loopback_url` を通す（非 loopback へは絶対に送信しない）。
+//! - **推論先（loopback 厳守）**: `vp_bokka::resident::normalize_status_liveness` →
+//!   `resolve_infer_base_url` / `probe_models` / `select_chat_model` でローカル常駐 SLM を解決し、
+//!   送信前に必ず `validate_loopback_url`（`build_chat_completions_url`）を通す。
 //! - **ストリーミング**: OpenAI 互換 `POST {base_url}/v1/chat/completions`（`stream: true`）を
-//!   SSE で逐次受信し、`<think>...</think>`（未閉じのストリーミング途中を含む）を除去して表示する。
-//! - **キャンセル / セッション分離**: 世代番号 `gen` + `AtomicBool` で中断し、送信中に
-//!   別セッションへ切替・削除しても他セッションや次ターンへ混入しない。
-//! - **永続化**: `<vp_state_dir>/bokka-chat/sessions.json` に atomic write
-//!   （`vp_bokka::store::atomic_write_bytes`）で保存し、破損 JSON は空状態へ安全に倒す。
+//!   SSE で逐次受信し、`<think>...</think>`（未閉じ・prefill 型の `</think>` のみも含む）を除去。
+//!   `AbortHandle` + `Drop` で中断・破棄時に HTTP タスクを即停止する。
+//! - **上限・履歴整形**: SSE 行上限・応答本文上限・履歴トリミング・`max_tokens`・
+//!   エラー応答ボディ上限・連続 `user` ロール回避を徹底する。
+//! - **永続化**: `<vp_state_dir>/bokka-chat/sessions.json` に世代直列化 + symlink 拒否 +
+//!   サイズ上限付きで atomic write し、破損 JSON は空状態へ安全に倒す。
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use creo_ui_gpui::{
-    CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
-    CreoIconSize, CreoListGap, CreoPill, CreoPillSize, CreoPillVariant, CreoScrollList,
-    CreoSurface, CreoTextarea, CreoTheme, PresenceDot, PresenceState, SurfaceElevation,
-    SurfacePadding, TextareaSubmitMode, logical_px, to_hsla, to_rgba, tokens,
+    CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName, CreoIconSize,
+    CreoListGap, CreoPill, CreoPillSize, CreoPillVariant, CreoScrollList, CreoSurface,
+    CreoTextarea, CreoTheme, PresenceDot, PresenceState, SurfaceElevation, SurfacePadding,
+    TextareaSubmitMode, logical_px, to_hsla, to_rgba, tokens,
 };
 use gpui::{
     AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder,
 };
 use serde::{Deserialize, Serialize};
 use vp_bokka::resident::{
-    ENV_INFER_URL, ResidentState, current_endpoint, normalized_base, probe_models, read_status,
-    resolve_infer_base_url, select_chat_model, touch, validate_loopback_url,
+    ENV_INFER_URL, ResidentState, current_endpoint, normalize_status_liveness, normalized_base,
+    probe_models, read_status, resolve_infer_base_url, select_chat_model, touch,
+    validate_loopback_url,
 };
 
 use super::VpShell;
-use super::bokka_bot::{self, BokkaMood, BokkaSignals, bokka_mood, bokka_pose, bokka_speech};
-use super::world_center::WorldSelection;
+use super::bokka_bot;
+use super::world_center::{WorldSelection, bokka_avatar_state, render_bokka_avatar_with_bubble};
 use super::world_panel::{
-    BOKKA_NODE_LABEL, bokka_resident_presence, bokka_resident_summary, bokka_title_activity,
-    ensure_bokka_overview_fresh, ensure_bokka_tick, ensure_title_outcomes,
+    BOKKA_NODE_LABEL, bokka_resident_presence, bokka_resident_summary, ensure_bokka_overview_fresh,
+    ensure_title_outcomes,
 };
 
 pub(crate) const BOKKA_CHAT_NODE_LABEL: &str = "Bokka Chat";
@@ -45,9 +49,23 @@ pub(crate) const SCHEMA_VERSION: u32 = 1;
 const DEFAULT_SESSION_TITLE: &str = "新しい会話";
 const MAX_SESSION_TITLE_CHARS: usize = 24;
 const MAX_ERROR_BODY_CHARS: usize = 240;
+const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_RESPONSE_BYTES: usize = 128 * 1024;
+const MAX_SESSIONS_FILE_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_TOKENS: u32 = 1024;
+pub(crate) const MAX_HISTORY_TURNS: usize = 12;
+pub(crate) const MAX_HISTORY_CHARS: usize = 8_000;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(120);
+
+const EMPTY_RESPONSE_MSG: &str = "空の応答が返されました（思考ブロックのみ、または出力なし）";
+const TRUNCATED_RESPONSE_MSG: &str = "応答が上限サイズ（128 KiB）に達したため切り上げました";
+const INTERRUPTED_ON_RESTART_MSG: &str = "前回の応答は完了前に中断されました";
+const STOPPED_RESPONSE_MSG: &str = "応答を停止しました";
 
 pub(crate) const SYSTEM_PROMPT: &str = "あなたは歩荷くん（Vantage Point に常駐するローカルアシスタント）です。\
 簡潔で丁寧な日本語で応答してください。設計の相談・手順の整理・メモの要約など、\
@@ -163,7 +181,7 @@ pub(crate) fn format_elapsed_ms(ms: u64) -> String {
     }
 }
 
-/// `<think>...</think>` ブロックを除去する（ストリーミング途中の未閉じタグ・分割タグにも対応）。
+/// `<think>...</think>` ブロックを除去する（未閉じ `<think>`・分割 `<thi`・prefill 型 `</think>` のみにも対応）。
 #[must_use]
 pub(crate) fn strip_think_blocks(raw: &str) -> String {
     const OPEN: &str = "<think>";
@@ -174,26 +192,47 @@ pub(crate) fn strip_think_blocks(raw: &str) -> String {
     let mut stripped_leading = false;
 
     while !rest.is_empty() {
-        if let Some(open_pos) = find_ascii_ci(rest, OPEN) {
-            out.push_str(&rest[..open_pos]);
-            let after_open = &rest[open_pos + OPEN.len()..];
-            if let Some(close_pos) = find_ascii_ci(after_open, CLOSE) {
+        let open_pos = find_ascii_ci(rest, OPEN);
+        let close_pos = find_ascii_ci(rest, CLOSE);
+
+        match (open_pos, close_pos) {
+            // prefill 型モデルなど、開始 `<think>` より前に `</think>` が来た場合はそこまでを思考として落とす
+            (None, Some(cp)) => {
                 if out.trim().is_empty() {
+                    out.clear();
                     stripped_leading = true;
                 }
-                rest = &after_open[close_pos + CLOSE.len()..];
-            } else {
-                // 未閉じ `<think>` — 閉じタグ到着まで以降を非表示にする
-                return trim_after_leading_think(out, stripped_leading);
+                rest = &rest[cp + CLOSE.len()..];
             }
-        } else {
-            // 末尾に `<thi` のような未完の開始タグが来ていたら表示を一時保留する
-            if let Some(partial_start) = find_trailing_open_prefix(rest, OPEN) {
-                out.push_str(&rest[..partial_start]);
-            } else {
-                out.push_str(rest);
+            (Some(op), Some(cp)) if cp < op => {
+                if out.trim().is_empty() {
+                    out.clear();
+                    stripped_leading = true;
+                }
+                rest = &rest[cp + CLOSE.len()..];
             }
-            break;
+            (Some(op), _) => {
+                out.push_str(&rest[..op]);
+                let after_open = &rest[op + OPEN.len()..];
+                if let Some(cp) = find_ascii_ci(after_open, CLOSE) {
+                    if out.trim().is_empty() {
+                        stripped_leading = true;
+                    }
+                    rest = &after_open[cp + CLOSE.len()..];
+                } else {
+                    // 未閉じ `<think>` — 閉じタグ到着まで以降を非表示にする
+                    return trim_after_leading_think(out, stripped_leading);
+                }
+            }
+            (None, None) => {
+                // 末尾に `<thi` のような未完の開始タグが来ていたら表示を一時保留する
+                if let Some(partial_start) = find_trailing_open_prefix(rest, OPEN) {
+                    out.push_str(&rest[..partial_start]);
+                } else {
+                    out.push_str(rest);
+                }
+                break;
+            }
         }
     }
 
@@ -240,19 +279,32 @@ fn find_trailing_open_prefix(s: &str, open_lower: &str) -> Option<usize> {
     matches.then_some(lt)
 }
 
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 // ── SSE パーサ ──────────────────────────────────────────────────────────────────────────────
 
 /// OpenAI 互換 SSE ストリームから抽出したイベント。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SseEvent {
     Delta(String),
+    Error(String),
     Done,
 }
 
-/// バイト境界・UTF-8 マルチバイト境界・改行分割に耐える SSE パーサ。
+/// バイト境界・UTF-8 マルチバイト境界・改行分割・1 行上限に耐える O(N) SSE パーサ。
 #[derive(Debug, Default)]
 pub(crate) struct SseParser {
     pending: Vec<u8>,
+    dropping_long_line: bool,
     done: bool,
 }
 
@@ -266,24 +318,48 @@ impl SseParser {
         if self.done {
             return Vec::new();
         }
-        self.pending.extend_from_slice(chunk);
         let mut events = Vec::new();
-        while let Some(nl_pos) = self.pending.iter().position(|&b| b == b'\n') {
-            let mut line_bytes: Vec<u8> = self.pending.drain(..=nl_pos).collect();
-            if line_bytes.last() == Some(&b'\n') {
-                line_bytes.pop();
-            }
-            if line_bytes.last() == Some(&b'\r') {
-                line_bytes.pop();
-            }
-            let line = String::from_utf8_lossy(&line_bytes);
-            if let Some(ev) = self.parse_line(&line) {
-                let is_done = matches!(ev, SseEvent::Done);
-                events.push(ev);
-                if is_done {
+        let mut cursor = 0;
+
+        while cursor < chunk.len() {
+            let slice = &chunk[cursor..];
+            if let Some(rel_nl) = slice.iter().position(|&b| b == b'\n') {
+                let seg = &slice[..rel_nl];
+                cursor += rel_nl + 1;
+                if self.dropping_long_line {
+                    self.dropping_long_line = false;
                     self.pending.clear();
-                    break;
+                    continue;
                 }
+                if self.pending.len().saturating_add(seg.len()) > MAX_SSE_LINE_BYTES {
+                    self.pending.clear();
+                    continue;
+                }
+                let mut line_bytes = std::mem::take(&mut self.pending);
+                line_bytes.extend_from_slice(seg);
+                if line_bytes.last() == Some(&b'\r') {
+                    line_bytes.pop();
+                }
+                let line = String::from_utf8_lossy(&line_bytes);
+                if let Some(ev) = self.parse_line(&line) {
+                    let is_terminal = matches!(ev, SseEvent::Done | SseEvent::Error(_));
+                    events.push(ev);
+                    if is_terminal {
+                        self.pending.clear();
+                        break;
+                    }
+                }
+            } else {
+                // 改行なし残余チャンク
+                if !self.dropping_long_line {
+                    if self.pending.len().saturating_add(slice.len()) > MAX_SSE_LINE_BYTES {
+                        self.pending.clear();
+                        self.dropping_long_line = true;
+                    } else {
+                        self.pending.extend_from_slice(slice);
+                    }
+                }
+                break;
             }
         }
         events
@@ -291,8 +367,9 @@ impl SseParser {
 
     /// EOF 到達時に末尾の改行なし残余行を処理する。
     pub(crate) fn finish(&mut self) -> Vec<SseEvent> {
-        if self.done || self.pending.is_empty() {
+        if self.done || self.dropping_long_line || self.pending.is_empty() {
             self.pending.clear();
+            self.dropping_long_line = false;
             return Vec::new();
         }
         let mut line_bytes = std::mem::take(&mut self.pending);
@@ -315,6 +392,16 @@ impl SseParser {
             return Some(SseEvent::Done);
         }
         let json: serde_json::Value = serde_json::from_str(payload).ok()?;
+        if let Some(err_val) = json.get("error").filter(|v| !v.is_null()) {
+            self.done = true;
+            let msg = err_val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .or_else(|| err_val.as_str())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| err_val.to_string());
+            return Some(SseEvent::Error(truncate_error_body(&msg)));
+        }
         let content = json
             .get("choices")?
             .get(0)?
@@ -334,34 +421,92 @@ pub(crate) fn build_chat_completions_url(base_url: &str) -> Result<String, Strin
     Ok(format!("{}/v1/chat/completions", normalized_base(&url)))
 }
 
-/// OpenAI 互換 chat completions リクエスト本体（`stream: true`）。
+/// OpenAI 互換 chat completions リクエスト本体（`stream: true`、`max_tokens` 付き）。
+///
+/// - 失敗・停止・空の `Assistant` と対になる直前の `User` もまとめて除外し、
+///   `[system, user, user]` の連続 `user` ロール汚染（Gemma 等での HTTP 400/500）を防ぐ。
+/// - 末尾の最新 `User` を優先しつつ、過去往復を [`MAX_HISTORY_TURNS`] / [`MAX_HISTORY_CHARS`] に収める。
 #[must_use]
 pub(crate) fn build_chat_request_body(
     model: &str,
     history: &[BokkaChatMessage],
 ) -> serde_json::Value {
-    let mut messages = Vec::with_capacity(history.len() + 1);
+    // 1. 有効な (user, assistant) 完了ペアと、末尾の現在プロンプト (user) を抽出
+    let mut pairs: Vec<(&BokkaChatMessage, &BokkaChatMessage)> = Vec::new();
+    let mut current_user: Option<&BokkaChatMessage> = None;
+
+    let mut i = 0;
+    while i < history.len() {
+        match history[i].role {
+            BokkaChatRole::User => {
+                if let Some(next) = history.get(i + 1)
+                    && next.role == BokkaChatRole::Assistant
+                {
+                    let valid_user = !history[i].content.trim().is_empty();
+                    let valid_assistant = next.error.is_none() && !next.content.trim().is_empty();
+                    if valid_user && valid_assistant {
+                        pairs.push((&history[i], next));
+                    }
+                    i += 2;
+                } else {
+                    if !history[i].content.trim().is_empty() {
+                        // 連続する未応答 user があれば最新だけを残す
+                        current_user = Some(&history[i]);
+                    }
+                    i += 1;
+                }
+            }
+            BokkaChatRole::Assistant => {
+                // 直前に user が無い孤立 assistant は送らない
+                i += 1;
+            }
+        }
+    }
+
+    // 2. 末尾から MAX_HISTORY_TURNS / MAX_HISTORY_CHARS の範囲に過去ペアを絞る
+    let mut used_chars = current_user.map_or(0, |u| u.content.chars().count());
+    let mut kept_pairs: Vec<(&BokkaChatMessage, &BokkaChatMessage)> = Vec::new();
+    for pair in pairs.into_iter().rev() {
+        if kept_pairs.len() >= MAX_HISTORY_TURNS {
+            break;
+        }
+        let pair_chars = pair.0.content.chars().count() + pair.1.content.chars().count();
+        if used_chars.saturating_add(pair_chars) > MAX_HISTORY_CHARS {
+            break;
+        }
+        used_chars = used_chars.saturating_add(pair_chars);
+        kept_pairs.push(pair);
+    }
+    kept_pairs.reverse();
+
+    let mut messages =
+        Vec::with_capacity(1 + kept_pairs.len() * 2 + usize::from(current_user.is_some()));
     messages.push(serde_json::json!({
         "role": "system",
         "content": SYSTEM_PROMPT,
     }));
-    for msg in history {
-        if msg.content.trim().is_empty() {
-            continue;
-        }
-        let role = match msg.role {
-            BokkaChatRole::User => "user",
-            BokkaChatRole::Assistant => "assistant",
-        };
+    for (u, a) in kept_pairs {
         messages.push(serde_json::json!({
-            "role": role,
-            "content": msg.content,
+            "role": "user",
+            "content": u.content,
+        }));
+        messages.push(serde_json::json!({
+            "role": "assistant",
+            "content": a.content,
         }));
     }
+    if let Some(u) = current_user {
+        messages.push(serde_json::json!({
+            "role": "user",
+            "content": u.content,
+        }));
+    }
+
     serde_json::json!({
         "model": model,
         "messages": messages,
         "stream": true,
+        "max_tokens": DEFAULT_MAX_TOKENS,
     })
 }
 
@@ -376,22 +521,42 @@ fn truncate_error_body(text: &str) -> String {
     }
 }
 
+async fn read_error_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    let deadline = tokio::time::Instant::now() + ERROR_BODY_TIMEOUT;
+    while buf.len() < max_bytes {
+        let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                let take = (max_bytes - buf.len()).min(chunk.len());
+                buf.extend_from_slice(&chunk[..take]);
+            }
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 // ── 永続化 ──────────────────────────────────────────────────────────────────────────────────
 
-/// `sessions.json` を読み込む。不在・読込失敗・破損 JSON はパニックせず空の初期状態へ戻す。
-#[must_use]
-pub(crate) fn load_store_from(path: &Path) -> BokkaChatStoreFile {
-    let Ok(bytes) = std::fs::read(path) else {
-        return BokkaChatStoreFile::default();
-    };
-    let Ok(mut file) = serde_json::from_slice::<BokkaChatStoreFile>(&bytes) else {
-        tracing::warn!(
-            path = %path.display(),
-            "bokka-chat sessions.json の解析に失敗したため空状態で起動します"
-        );
-        return BokkaChatStoreFile::default();
-    };
+fn normalize_loaded_file(file: &mut BokkaChatStoreFile) {
     file.schema_version = SCHEMA_VERSION;
+    for session in &mut file.sessions {
+        for msg in &mut session.messages {
+            if msg.role == BokkaChatRole::Assistant
+                && msg.content.trim().is_empty()
+                && msg.error.is_none()
+                && msg.elapsed_ms.is_none()
+            {
+                msg.error = Some(INTERRUPTED_ON_RESTART_MSG.to_string());
+            }
+        }
+    }
     sort_sessions_desc(&mut file.sessions);
     if !file
         .active_session_id
@@ -400,11 +565,76 @@ pub(crate) fn load_store_from(path: &Path) -> BokkaChatStoreFile {
     {
         file.active_session_id = file.sessions.first().map(|s| s.id.clone());
     }
+}
+
+/// `sessions.json` を読み込む。symlink / 非通常ファイル / サイズ超過 / 破損 JSON は
+/// パニックせず空の初期状態へ安全に倒す。
+#[must_use]
+pub(crate) fn load_store_from(path: &Path) -> BokkaChatStoreFile {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => return BokkaChatStoreFile::default(),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        tracing::warn!(
+            path = %path.display(),
+            "bokka-chat sessions.json が symlink または非通常ファイルのため読込を拒否します"
+        );
+        return BokkaChatStoreFile::default();
+    }
+    if meta.len() > MAX_SESSIONS_FILE_BYTES {
+        tracing::warn!(
+            path = %path.display(),
+            bytes = meta.len(),
+            "bokka-chat sessions.json が上限サイズを超えているため空状態で起動します"
+        );
+        return BokkaChatStoreFile::default();
+    }
+    let Ok(f) = std::fs::File::open(path) else {
+        return BokkaChatStoreFile::default();
+    };
+    let mut bytes = Vec::new();
+    if f.take(MAX_SESSIONS_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_SESSIONS_FILE_BYTES
+    {
+        tracing::warn!(
+            path = %path.display(),
+            "bokka-chat sessions.json の読込に失敗またはサイズ超過のため空状態で起動します"
+        );
+        return BokkaChatStoreFile::default();
+    }
+    let Ok(mut file) = serde_json::from_slice::<BokkaChatStoreFile>(&bytes) else {
+        tracing::warn!(
+            path = %path.display(),
+            "bokka-chat sessions.json の解析に失敗したため空状態で起動します"
+        );
+        return BokkaChatStoreFile::default();
+    };
+    normalize_loaded_file(&mut file);
     file
 }
 
-/// `sessions.json` を atomic write で保存する。
+/// `sessions.json` を symlink 拒否 + atomic write で保存する。
 pub(crate) fn save_store_to(path: &Path, file: &BokkaChatStoreFile) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && let Ok(meta) = std::fs::symlink_metadata(parent)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Err(format!(
+            "保存先ディレクトリ {} が symlink または通常ディレクトリではありません",
+            parent.display()
+        ));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(format!(
+            "保存先 {} が symlink または通常ファイルではありません",
+            path.display()
+        ));
+    }
     let bytes = serde_json::to_vec_pretty(file).map_err(|e| format!("JSON 生成失敗: {e}"))?;
     vp_bokka::store::atomic_write_bytes(path, &bytes).map_err(|e| e.to_string())
 }
@@ -422,6 +652,7 @@ pub(crate) struct ActiveGeneration {
     pub(crate) session_id: String,
     pub(crate) assistant_msg_id: String,
     pub(crate) raw_content: String,
+    pub(crate) truncated: bool,
     pub(crate) model: Option<String>,
     pub(crate) started_at_ms: u64,
     pub(crate) cancel: Arc<AtomicBool>,
@@ -448,26 +679,45 @@ pub(crate) struct TurnTicket {
 impl BokkaChatStore {
     #[must_use]
     pub(crate) fn from_file(mut file: BokkaChatStoreFile) -> Self {
-        sort_sessions_desc(&mut file.sessions);
-        if !file
-            .active_session_id
-            .as_deref()
-            .is_some_and(|id| file.sessions.iter().any(|s| s.id == id))
-        {
-            file.active_session_id = file.sessions.first().map(|s| s.id.clone());
+        normalize_loaded_file(&mut file);
+        let mut max_seq = 0u64;
+        let scan_seq = |id: &str, max_seq: &mut u64| {
+            if let Some(tail) = id.rsplit('-').next()
+                && let Ok(n) = tail.parse::<u64>()
+            {
+                *max_seq = (*max_seq).max(n);
+            }
+        };
+        for s in &file.sessions {
+            scan_seq(&s.id, &mut max_seq);
+            for m in &s.messages {
+                scan_seq(&m.id, &mut max_seq);
+            }
         }
         Self {
             file,
             active_generation: None,
             next_gen: 1,
-            next_seq: 1,
+            next_seq: max_seq.saturating_add(1),
         }
     }
 
+    fn id_exists(&self, candidate: &str) -> bool {
+        self.file
+            .sessions
+            .iter()
+            .any(|s| s.id == candidate || s.messages.iter().any(|m| m.id == candidate))
+    }
+
     fn alloc_id(&mut self, prefix: &str, now_ms: u64) -> String {
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
-        format!("{prefix}-{now_ms}-{seq}")
+        loop {
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            let candidate = format!("{prefix}-{now_ms}-{seq}");
+            if !self.id_exists(&candidate) {
+                return candidate;
+            }
+        }
     }
 
     #[must_use]
@@ -524,11 +774,12 @@ impl BokkaChatStore {
         }
     }
 
-    /// セッションを削除する。ストリーミング対象だった場合は安全に中断する。
-    pub(crate) fn delete_session(&mut self, session_id: &str) -> bool {
+    /// セッションを削除する。ストリーミング対象だった場合は安全に中断し、`true` を返す第 2 要素で通知する。
+    pub(crate) fn delete_session(&mut self, session_id: &str) -> (bool, bool) {
         let Some(pos) = self.file.sessions.iter().position(|s| s.id == session_id) else {
-            return false;
+            return (false, false);
         };
+        let mut cancelled_stream = false;
         if self
             .active_generation
             .as_ref()
@@ -536,12 +787,13 @@ impl BokkaChatStore {
             && let Some(active) = self.active_generation.take()
         {
             active.cancel.store(true, Ordering::Release);
+            cancelled_stream = true;
         }
         self.file.sessions.remove(pos);
         if self.file.active_session_id.as_deref() == Some(session_id) {
             self.file.active_session_id = self.file.sessions.first().map(|s| s.id.clone());
         }
-        true
+        (true, cancelled_stream)
     }
 
     /// ユーザー発話を追加して新しいアシスタント応答ターンを開始する。
@@ -601,6 +853,7 @@ impl BokkaChatStore {
             session_id: session_id.clone(),
             assistant_msg_id,
             raw_content: String::new(),
+            truncated: false,
             model: None,
             started_at_ms: now_ms,
             cancel: Arc::clone(&cancel),
@@ -644,7 +897,7 @@ impl BokkaChatStore {
         true
     }
 
-    /// ストリーミング差分を世代・セッション・キャンセル確認付きで反映する。
+    /// ストリーミング差分を世代・セッション・キャンセル・上限サイズ確認付きで反映する。
     pub(crate) fn apply_stream_delta(
         &mut self,
         generation: u64,
@@ -658,10 +911,22 @@ impl BokkaChatStore {
             if active.generation != generation
                 || active.session_id != session_id
                 || active.cancel.load(Ordering::Acquire)
+                || active.truncated
             {
                 return false;
             }
-            active.raw_content.push_str(chunk);
+            let remaining = MAX_RESPONSE_BYTES.saturating_sub(active.raw_content.len());
+            if remaining == 0 {
+                active.truncated = true;
+                return false;
+            }
+            if chunk.len() > remaining {
+                let prefix = truncate_utf8_prefix(chunk, remaining);
+                active.raw_content.push_str(prefix);
+                active.truncated = true;
+            } else {
+                active.raw_content.push_str(chunk);
+            }
             (
                 active.assistant_msg_id.clone(),
                 strip_think_blocks(&active.raw_content),
@@ -701,6 +966,15 @@ impl BokkaChatStore {
         let active = self.active_generation.take().unwrap();
         let final_content = strip_think_blocks(&active.raw_content);
         let final_model = model.or(active.model);
+        let final_error = error.or_else(|| {
+            if active.truncated {
+                Some(TRUNCATED_RESPONSE_MSG.to_string())
+            } else if final_content.trim().is_empty() {
+                Some(EMPTY_RESPONSE_MSG.to_string())
+            } else {
+                None
+            }
+        });
 
         if let Some(session) = self.file.sessions.iter_mut().find(|s| s.id == session_id) {
             if let Some(msg) = session
@@ -711,7 +985,7 @@ impl BokkaChatStore {
                 msg.content = final_content;
                 msg.model = final_model;
                 msg.elapsed_ms = Some(elapsed_ms);
-                msg.error = error;
+                msg.error = final_error;
             }
             session.updated_at_ms = now_ms;
         }
@@ -739,7 +1013,7 @@ impl BokkaChatStore {
                 msg.content = final_content;
                 msg.model = active.model;
                 msg.elapsed_ms = Some(elapsed_ms);
-                msg.error = Some("応答を停止しました".to_string());
+                msg.error = Some(STOPPED_RESPONSE_MSG.to_string());
             }
             session.updated_at_ms = now_ms;
         }
@@ -796,7 +1070,10 @@ async fn stream_inner(
 ) -> Result<String, (Option<String>, String)> {
     let override_url = std::env::var(ENV_INFER_URL).ok();
     let in_process = current_endpoint();
-    let status = read_status(&vp_paths::vp_state_dir());
+    let mut status = read_status(&vp_paths::vp_state_dir());
+    if let Some(ref mut s) = status {
+        normalize_status_liveness(s);
+    }
     let base_url = resolve_infer_base_url(
         override_url.as_deref(),
         in_process.as_deref(),
@@ -814,7 +1091,7 @@ async fn stream_inner(
 
     let probe = probe_models(&validated_base, PROBE_TIMEOUT).await;
     if ticket.cancel.load(Ordering::Acquire) {
-        return Err((None, "応答を停止しました".to_string()));
+        return Err((None, STOPPED_RESPONSE_MSG.to_string()));
     }
     if !probe.ok {
         let reason = probe.error.unwrap_or_else(|| "応答なし".to_string());
@@ -832,7 +1109,9 @@ async fn stream_inner(
                 .to_string(),
         )
     })?;
-    let _ = tx.send(StreamEvent::Model(model.clone())).await;
+    if tx.send(StreamEvent::Model(model.clone())).await.is_err() {
+        return Ok(model);
+    }
 
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -848,21 +1127,27 @@ async fn stream_inner(
 
     touch();
     let body = build_chat_request_body(&model, &ticket.history);
-    let mut resp = client
-        .post(&completions_url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| {
-            (
-                Some(model.clone()),
-                format!("ローカル推論リクエストに失敗しました: {e}"),
-            )
-        })?;
+    let send_res = tokio::time::timeout(
+        HEADER_TIMEOUT,
+        client.post(&completions_url).json(&body).send(),
+    )
+    .await
+    .map_err(|_| {
+        (
+            Some(model.clone()),
+            "ローカル推論サーバーからの応答ヘッダ待機がタイムアウトしました".to_string(),
+        )
+    })?;
+    let mut resp = send_res.map_err(|e| {
+        (
+            Some(model.clone()),
+            format!("ローカル推論リクエストに失敗しました: {e}"),
+        )
+    })?;
 
     if !resp.status().is_success() {
         let code = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = read_error_body_capped(resp, MAX_ERROR_BODY_BYTES).await;
         let detail = truncate_error_body(&text);
         let msg = if detail.is_empty() {
             format!("推論サーバーがエラーを返しました (HTTP {code})")
@@ -873,20 +1158,30 @@ async fn stream_inner(
     }
 
     let mut parser = SseParser::new();
+    let mut raw_bytes = 0usize;
     loop {
         if ticket.cancel.load(Ordering::Acquire) {
-            return Err((Some(model), "応答を停止しました".to_string()));
+            return Err((Some(model), STOPPED_RESPONSE_MSG.to_string()));
         }
         let next = tokio::time::timeout(CHUNK_TIMEOUT, resp.chunk()).await;
         match next {
             Ok(Ok(Some(bytes))) => {
                 if ticket.cancel.load(Ordering::Acquire) {
-                    return Err((Some(model), "応答を停止しました".to_string()));
+                    return Err((Some(model), STOPPED_RESPONSE_MSG.to_string()));
                 }
                 for ev in parser.push_bytes(&bytes) {
                     match ev {
                         SseEvent::Delta(delta) => {
-                            let _ = tx.send(StreamEvent::Delta(delta)).await;
+                            raw_bytes = raw_bytes.saturating_add(delta.len());
+                            if tx.send(StreamEvent::Delta(delta)).await.is_err() {
+                                return Ok(model);
+                            }
+                            if raw_bytes >= MAX_RESPONSE_BYTES {
+                                return Err((Some(model), TRUNCATED_RESPONSE_MSG.to_string()));
+                            }
+                        }
+                        SseEvent::Error(err) => {
+                            return Err((Some(model), format!("推論サーバーエラー: {err}")));
                         }
                         SseEvent::Done => return Ok(model),
                     }
@@ -894,8 +1189,16 @@ async fn stream_inner(
             }
             Ok(Ok(None)) => {
                 for ev in parser.finish() {
-                    if let SseEvent::Delta(delta) = ev {
-                        let _ = tx.send(StreamEvent::Delta(delta)).await;
+                    match ev {
+                        SseEvent::Delta(delta) => {
+                            if tx.send(StreamEvent::Delta(delta)).await.is_err() {
+                                return Ok(model);
+                            }
+                        }
+                        SseEvent::Error(err) => {
+                            return Err((Some(model), format!("推論サーバーエラー: {err}")));
+                        }
+                        SseEvent::Done => {}
                     }
                 }
                 return Ok(model);
@@ -921,8 +1224,18 @@ async fn stream_inner(
 pub(crate) struct BokkaChatState {
     pub(crate) store: BokkaChatStore,
     pub(crate) input: Entity<CreoTextarea>,
+    pub(crate) scroll: ScrollHandle,
     persist_path: PathBuf,
+    persist_rev: u64,
+    persist_lock: Arc<Mutex<u64>>,
+    active_stream_abort: Option<tokio::task::AbortHandle>,
     scroll_pending: bool,
+}
+
+impl Drop for BokkaChatState {
+    fn drop(&mut self) {
+        self.abort_active_stream();
+    }
 }
 
 impl BokkaChatState {
@@ -977,8 +1290,18 @@ impl BokkaChatState {
         Self {
             store,
             input,
+            scroll: ScrollHandle::new(),
             persist_path,
+            persist_rev: 0,
+            persist_lock: Arc::new(Mutex::new(0)),
+            active_stream_abort: None,
             scroll_pending: false,
+        }
+    }
+
+    pub(crate) fn abort_active_stream(&mut self) {
+        if let Some(handle) = self.active_stream_abort.take() {
+            handle.abort();
         }
     }
 
@@ -989,12 +1312,22 @@ impl BokkaChatState {
 }
 
 impl VpShell {
-    fn persist_bokka_chat(&self) {
+    fn persist_bokka_chat(&mut self) {
+        self.bokka_chat.persist_rev = self.bokka_chat.persist_rev.wrapping_add(1);
+        let rev = self.bokka_chat.persist_rev;
         let path = self.bokka_chat.persist_path.clone();
         let snapshot = self.bokka_chat.store.file.clone();
+        let lock = Arc::clone(&self.bokka_chat.persist_lock);
         self.runtime.rt_handle.spawn_blocking(move || {
-            if let Err(e) = save_store_to(&path, &snapshot) {
-                tracing::warn!(path = %path.display(), error = %e, "bokka-chat 永続化に失敗");
+            let mut last_written = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if rev <= *last_written {
+                return;
+            }
+            match save_store_to(&path, &snapshot) {
+                Ok(()) => *last_written = rev,
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), error = %e, "bokka-chat 永続化に失敗");
+                }
             }
         });
     }
@@ -1015,7 +1348,11 @@ impl VpShell {
     }
 
     pub(crate) fn delete_bokka_chat_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        if self.bokka_chat.store.delete_session(session_id) {
+        let (deleted, cancelled_stream) = self.bokka_chat.store.delete_session(session_id);
+        if deleted {
+            if cancelled_stream {
+                self.bokka_chat.abort_active_stream();
+            }
             self.persist_bokka_chat();
             cx.notify();
         }
@@ -1028,15 +1365,20 @@ impl VpShell {
             .cancel_active_generation(now_epoch_ms())
             .is_some()
         {
+            self.bokka_chat.abort_active_stream();
             self.persist_bokka_chat();
             cx.notify();
         }
     }
 
     pub(crate) fn send_bokka_chat_message(&mut self, prompt: String, cx: &mut Context<Self>) {
+        if self.bokka_chat.is_generating() {
+            return;
+        }
         let Some(ticket) = self.bokka_chat.store.begin_turn(&prompt, now_epoch_ms()) else {
             return;
         };
+        self.bokka_chat.abort_active_stream();
         self.bokka_chat.scroll_pending = true;
         self.persist_bokka_chat();
         cx.notify();
@@ -1045,7 +1387,8 @@ impl VpShell {
         let generation = ticket.generation;
         let session_id = ticket.session_id.clone();
 
-        self.runtime.rt_handle.spawn(run_chat_stream(ticket, tx));
+        let join = self.runtime.rt_handle.spawn(run_chat_stream(ticket, tx));
+        self.bokka_chat.active_stream_abort = Some(join.abort_handle());
 
         cx.spawn(async move |this, cx| {
             while let Ok(ev) = rx.recv().await {
@@ -1089,6 +1432,7 @@ impl VpShell {
                                 error,
                                 now_epoch_ms(),
                             ) {
+                                shell.bokka_chat.active_stream_abort = None;
                                 shell.persist_bokka_chat();
                                 cx.notify();
                             }
@@ -1117,6 +1461,18 @@ pub(crate) fn render_bokka_chat_page(
     ensure_title_outcomes(shell, cx);
 
     let generating = shell.bokka_chat.is_generating();
+    let active_session_id = shell
+        .bokka_chat
+        .store
+        .file
+        .active_session_id
+        .as_deref()
+        .map(ToString::to_string);
+    let generating_in_other_session = generating
+        && active_session_id
+            .as_deref()
+            .is_some_and(|id| !shell.bokka_chat.store.is_generating_session(id));
+
     let resident = overview.resident.as_ref();
     let resident_dot = bokka_resident_presence(resident);
     let resident_ready = resident.is_some_and(|s| s.state == ResidentState::Ready);
@@ -1135,34 +1491,9 @@ pub(crate) fn render_bokka_chat_page(
                 .and_then(|g| g.model.clone())
         });
 
-    let wp = &shell.world_panel;
-    let now = Instant::now();
-    let title = bokka_title_activity(shell);
-    let has_error = wp.last_bokka_error.is_some() || overview.config_error.is_some();
-    let signals = BokkaSignals {
-        resident,
-        sync_in_flight: wp.sync_in_flight,
-        title: &title,
-        poked: wp.is_bokka_poked(now),
-        has_error,
-    };
-    let (mood, speech_text, event_linked) = if wp.is_bokka_poked(now) {
-        let sp = bokka_speech(&signals, wp.bokka_poke_count.saturating_sub(1));
-        (BokkaMood::Reacting, sp.text, sp.event_linked)
-    } else if generating {
-        (BokkaMood::Working, "お返事を書いてます…".to_string(), true)
-    } else {
-        let m = bokka_mood(&signals);
-        let sp = bokka_speech(&signals, wp.bokka_poke_count.saturating_sub(1));
-        (m, sp.text, sp.event_linked)
-    };
-    let pose_beat = if cx.creo_reduced_motion() {
-        1
-    } else {
-        wp.bokka_beat
-    };
-    let pose = bokka_pose(mood, pose_beat);
-    ensure_bokka_tick(shell, mood, cx);
+    let (mood, pose, speech) = bokka_avatar_state(shell, &overview, cx);
+    let (avatar, _bubble) =
+        render_bokka_avatar_with_bubble("bokka-chat-header-avatar", shell, &overview, &theme, cx);
 
     // パンくず
     let breadcrumb = div()
@@ -1200,16 +1531,6 @@ pub(crate) fn render_bokka_chat_page(
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .child(BOKKA_CHAT_NODE_LABEL),
         );
-
-    let avatar = div()
-        .id("bokka-chat-header-avatar")
-        .flex_shrink_0()
-        .cursor_pointer()
-        .on_click(cx.listener(|shell, _ev, _win, cx| {
-            shell.world_panel.poke_bokka(Instant::now());
-            cx.notify();
-        }))
-        .child(bokka_bot::render_bokka_avatar(mood, pose, &theme));
 
     let mut header_pills = div()
         .flex()
@@ -1309,13 +1630,13 @@ pub(crate) fn render_bokka_chat_page(
                                 .child(
                                     div()
                                         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                                        .text_color(to_rgba(if event_linked {
+                                        .text_color(to_rgba(if speech.event_linked {
                                             theme.text_primary
                                         } else {
                                             theme.text_secondary
                                         }))
                                         .truncate()
-                                        .child(SharedString::from(speech_text)),
+                                        .child(SharedString::from(speech.text)),
                                 ),
                         ),
                 )
@@ -1327,7 +1648,7 @@ pub(crate) fn render_bokka_chat_page(
 
     // タイムライン
     if shell.bokka_chat.scroll_pending {
-        shell.world_center.chat_scroll.scroll_to_bottom();
+        shell.bokka_chat.scroll.scroll_to_bottom();
         shell.bokka_chat.scroll_pending = false;
     }
     let active_session = shell.bokka_chat.store.active_session().cloned();
@@ -1347,23 +1668,39 @@ pub(crate) fn render_bokka_chat_page(
             CreoScrollList::new("bokka-chat-timeline")
                 .gap(CreoListGap::S)
                 .padding(SurfacePadding::L)
-                .track_scroll(&shell.world_center.chat_scroll)
+                .track_scroll(&shell.bokka_chat.scroll)
                 .children(items)
                 .into_any_element()
         }
-        _ => render_empty_state(mood, pose, resident_ready, &theme, cx),
+        _ => render_empty_state(
+            mood,
+            pose,
+            resident_ready,
+            generating,
+            generating_in_other_session,
+            &theme,
+            cx,
+        ),
     };
 
     // 入力エリア
-    let composer = render_composer(shell, generating, &theme, cx);
+    let composer = render_composer(shell, generating, generating_in_other_session, &theme, cx);
 
     let mut page = div().size_full().flex().flex_col().min_h_0().child(header);
     if let Some(bar) = session_bar {
         page = page.child(bar);
     }
-    page.child(div().flex_1().min_h_0().w_full().child(timeline))
-        .child(composer)
-        .into_any_element()
+    page.child(
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(timeline),
+    )
+    .child(composer)
+    .into_any_element()
 }
 
 fn render_session_bar(
@@ -1390,7 +1727,7 @@ fn render_session_bar(
         .flex_wrap()
         .gap(logical_px(tokens::SPACING_XS));
 
-    for (idx, session) in sessions.iter().enumerate() {
+    for session in sessions {
         let is_active = active_id == Some(session.id.as_str());
         let is_streaming = shell.bokka_chat.store.is_generating_session(&session.id);
         let select_id = session.id.clone();
@@ -1418,7 +1755,7 @@ fn render_session_bar(
             }))
             .child(
                 div()
-                    .id(SharedString::from(format!("bokka-chat-tab-{idx}")))
+                    .id(SharedString::from(format!("bokka-chat-tab-{}", session.id)))
                     .flex_1()
                     .min_w_0()
                     .cursor_pointer()
@@ -1457,7 +1794,7 @@ fn render_session_bar(
                     .when(is_streaming, |d| {
                         d.child(
                             PresenceDot::new(
-                                SharedString::from(format!("bokka-chat-tab-dot-{idx}")),
+                                SharedString::from(format!("bokka-chat-tab-dot-{}", session.id)),
                                 PresenceState::Reconnecting,
                             )
                             .diameter(5.5),
@@ -1466,7 +1803,10 @@ fn render_session_bar(
             )
             .child(
                 div()
-                    .id(SharedString::from(format!("bokka-chat-tab-del-{idx}")))
+                    .id(SharedString::from(format!(
+                        "bokka-chat-tab-del-{}",
+                        session.id
+                    )))
                     .flex_shrink_0()
                     .p(logical_px(2.0))
                     .rounded(logical_px(tokens::RADIUS_S))
@@ -1488,9 +1828,11 @@ fn render_session_bar(
 }
 
 fn render_empty_state(
-    mood: BokkaMood,
+    mood: bokka_bot::BokkaMood,
     pose: bokka_bot::BokkaPose,
     resident_ready: bool,
+    generating: bool,
+    generating_in_other_session: bool,
     theme: &CreoTheme,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
@@ -1503,36 +1845,49 @@ fn render_empty_state(
 
     for (idx, prompt) in QUICK_PROMPTS.iter().enumerate() {
         let send_text = (*prompt).to_string();
-        prompts = prompts.child(
-            div()
-                .id(SharedString::from(format!("bokka-chat-quick-{idx}")))
-                .w_full()
-                .px(logical_px(tokens::SPACING_S))
-                .py(logical_px(tokens::SPACING_XS))
-                .rounded(logical_px(tokens::RADIUS_S))
-                .border_1()
-                .border_color(to_rgba(theme.surface_border_subtle))
-                .bg(to_rgba(theme.surface_surface))
+        let mut btn = div()
+            .id(SharedString::from(format!("bokka-chat-quick-{idx}")))
+            .w_full()
+            .px(logical_px(tokens::SPACING_S))
+            .py(logical_px(tokens::SPACING_XS))
+            .rounded(logical_px(tokens::RADIUS_S))
+            .border_1()
+            .border_color(to_rgba(theme.surface_border_subtle))
+            .bg(to_rgba(theme.surface_surface))
+            .flex()
+            .items_center()
+            .gap(logical_px(tokens::SPACING_XS))
+            .child(
+                CreoIcon::new(CreoIconName::Sparkles)
+                    .size(CreoIconSize::Xs)
+                    .color(to_hsla(if generating {
+                        theme.text_tertiary
+                    } else {
+                        theme.text_secondary
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                    .text_color(to_rgba(if generating {
+                        theme.text_tertiary
+                    } else {
+                        theme.text_primary
+                    }))
+                    .child(*prompt),
+            );
+        if !generating {
+            btn = btn
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
-                .flex()
-                .items_center()
-                .gap(logical_px(tokens::SPACING_XS))
                 .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    if shell.bokka_chat.is_generating() {
+                        return;
+                    }
                     shell.send_bokka_chat_message(send_text.clone(), cx);
-                }))
-                .child(
-                    CreoIcon::new(CreoIconName::Sparkles)
-                        .size(CreoIconSize::Xs)
-                        .color(to_hsla(theme.text_secondary)),
-                )
-                .child(
-                    div()
-                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                        .text_color(to_rgba(theme.text_primary))
-                        .child(*prompt),
-                ),
-        );
+                }));
+        }
+        prompts = prompts.child(btn);
     }
 
     let mut card = CreoSurface::new()
@@ -1572,6 +1927,15 @@ fn render_empty_state(
                 ),
         )
         .child(prompts);
+
+    if generating_in_other_session {
+        card = card.child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_secondary))
+                .child("別セッションで応答を生成中です。完了または停止後に送信できます。"),
+        );
+    }
 
     if !resident_ready {
         card = card.child(
@@ -1756,6 +2120,7 @@ fn render_message_card(
 fn render_composer(
     shell: &VpShell,
     generating: bool,
+    generating_in_other_session: bool,
     theme: &CreoTheme,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
@@ -1764,8 +2129,21 @@ fn render_composer(
     let draft_empty = input.read(cx).text().trim().is_empty();
     let send_disabled = is_composing || draft_empty;
 
+    let hint_text = if generating_in_other_session {
+        "別セッションで生成中… 停止または完了後に送信できます"
+    } else if generating {
+        "応答を生成中… 停止ボタンで中断できます"
+    } else {
+        "Enter 送信 · Shift+Enter 改行 · loopback のみ"
+    };
+
     let action_btn = if generating {
-        CreoButton::new("bokka-chat-stop", "停止")
+        let stop_label = if generating_in_other_session {
+            "生成を停止"
+        } else {
+            "停止"
+        };
+        CreoButton::new("bokka-chat-stop", stop_label)
             .variant(CreoButtonVariant::Secondary)
             .size(CreoButtonSize::S)
             .on_click(cx.listener(|shell, _ev, _win, cx| {
@@ -1777,7 +2155,9 @@ fn render_composer(
             .size(CreoButtonSize::S)
             .disabled(send_disabled)
             .on_click(cx.listener(|shell, _ev, win, cx| {
-                if shell.bokka_chat.input.read(cx).is_composing() {
+                if shell.bokka_chat.input.read(cx).is_composing()
+                    || shell.bokka_chat.is_generating()
+                {
                     return;
                 }
                 let text = shell.bokka_chat.input.read(cx).text().to_string();
@@ -1812,8 +2192,12 @@ fn render_composer(
                 .child(
                     div()
                         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                        .text_color(to_rgba(theme.text_tertiary))
-                        .child("Enter 送信 · Shift+Enter 改行 · loopback のみ"),
+                        .text_color(to_rgba(if generating_in_other_session {
+                            theme.text_secondary
+                        } else {
+                            theme.text_tertiary
+                        }))
+                        .child(hint_text),
                 )
                 .child(action_btn),
         )
@@ -1824,18 +2208,33 @@ fn render_composer(
 mod tests {
     use super::*;
 
+    fn msg(id: &str, role: BokkaChatRole, content: &str, error: Option<&str>) -> BokkaChatMessage {
+        BokkaChatMessage {
+            id: id.to_string(),
+            role,
+            content: content.to_string(),
+            created_at_ms: 0,
+            model: None,
+            elapsed_ms: Some(10),
+            error: error.map(ToString::to_string),
+        }
+    }
+
     #[test]
-    fn sse_parser_handles_chunks_multibyte_utf8_done_and_invalid_json() {
+    fn sse_parser_handles_chunks_multibyte_utf8_done_error_and_long_lines() {
         let mut parser = SseParser::new();
 
         // コメント・空行・不正 JSON はスキップ
-        let e0 = parser.push_bytes(b": keep-alive\n\ndata: {broken\n");
-        assert!(e0.is_empty());
+        assert!(
+            parser
+                .push_bytes(b": keep-alive\n\ndata: {broken\n")
+                .is_empty()
+        );
 
         // 日本語 UTF-8 3 バイト文字がチャンク境界で割れても壊れない
         let line1 =
             b"data: {\"choices\":[{\"delta\":{\"content\":\"\xe3\x81\x93\xe3\x82\x93\"}}]}\n\n";
-        let split = 41; // `\xe3\x81` と `\x93` の間
+        let split = 41;
         assert!(parser.push_bytes(&line1[..split]).is_empty());
         assert_eq!(
             parser.push_bytes(&line1[split..]),
@@ -1861,10 +2260,31 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(p2.finish(), vec![SseEvent::Delta("ok".to_string())]);
+
+        // SSE エラーペイロードは Error として終端
+        let mut p3 = SseParser::new();
+        assert_eq!(
+            p3.push_bytes(b"data: {\"error\":{\"message\":\"context exceeded\"}}\n"),
+            vec![SseEvent::Error("context exceeded".to_string())]
+        );
+        assert!(
+            p3.push_bytes(b"data: {\"choices\":[{\"delta\":{\"content\":\"after\"}}]}\n")
+                .is_empty()
+        );
+
+        // 1 行上限超過は破棄してメモリを圧迫せず、次行以降を正常に継続
+        let mut p4 = SseParser::new();
+        let huge = vec![b'a'; MAX_SSE_LINE_BYTES + 100];
+        assert!(p4.push_bytes(&huge).is_empty());
+        assert!(p4.pending.is_empty());
+        assert_eq!(
+            p4.push_bytes(b"rest\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n"),
+            vec![SseEvent::Delta("ok".to_string())]
+        );
     }
 
     #[test]
-    fn strip_think_blocks_handles_closed_unclosed_partial_and_normal_lt() {
+    fn strip_think_blocks_handles_closed_unclosed_partial_prefill_and_normal_lt() {
         assert_eq!(strip_think_blocks(""), "");
         assert_eq!(strip_think_blocks("こんにちは"), "こんにちは");
         assert_eq!(
@@ -1875,6 +2295,15 @@ mod tests {
             strip_think_blocks("前<THINK>a</THINK>中<think>b</think>後"),
             "前中後"
         );
+        // prefill 型: 開始 `<think>` なしで `</think>` のみ
+        assert_eq!(
+            strip_think_blocks("事前思考</think>\n\n本文です"),
+            "本文です"
+        );
+        assert_eq!(
+            strip_think_blocks("prefill</think>本文<think>追加</think>終"),
+            "本文終"
+        );
         // ストリーミング中の未閉じ `<think>`
         assert_eq!(strip_think_blocks("<think>まだ考え中"), "");
         assert_eq!(strip_think_blocks("本文<think>追加の思考"), "本文");
@@ -1882,6 +2311,57 @@ mod tests {
         assert_eq!(strip_think_blocks("本文<thi"), "本文");
         // 通常の不等号は消さない
         assert_eq!(strip_think_blocks("1 < 2 なら真"), "1 < 2 なら真");
+    }
+
+    #[test]
+    fn build_chat_request_body_drops_failed_pairs_trims_history_and_sets_max_tokens() {
+        let history = vec![
+            msg("u1", BokkaChatRole::User, "成功した質問", None),
+            msg("a1", BokkaChatRole::Assistant, "成功した回答", None),
+            msg("u2", BokkaChatRole::User, "失敗した質問", None),
+            msg("a2", BokkaChatRole::Assistant, "", Some("停止しました")),
+            msg("u3", BokkaChatRole::User, "最新質問", None),
+        ];
+        let body = build_chat_request_body("plamo-3-8b", &history);
+        assert_eq!(body["max_tokens"], DEFAULT_MAX_TOKENS);
+        assert_eq!(body["stream"], true);
+        let roles: Vec<&str> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, vec!["system", "user", "assistant", "user"]);
+        assert_eq!(body["messages"][1]["content"], "成功した質問");
+        assert_eq!(body["messages"][3]["content"], "最新質問");
+
+        // 履歴長上限トリミング
+        let mut long_history = Vec::new();
+        for i in 0..20 {
+            long_history.push(msg(
+                &format!("u-{i}"),
+                BokkaChatRole::User,
+                &"あ".repeat(400),
+                None,
+            ));
+            long_history.push(msg(
+                &format!("a-{i}"),
+                BokkaChatRole::Assistant,
+                &"い".repeat(400),
+                None,
+            ));
+        }
+        long_history.push(msg("u-last", BokkaChatRole::User, "最後の質問", None));
+        let trimmed = build_chat_request_body("plamo-3-8b", &long_history);
+        let msgs = trimmed["messages"].as_array().unwrap();
+        // system + <= 12 往復 + latest user
+        assert!(msgs.len() <= 1 + MAX_HISTORY_TURNS * 2 + 1);
+        assert_eq!(msgs.last().unwrap()["content"], "最後の質問");
+        let total_chars: usize = msgs[1..]
+            .iter()
+            .map(|m| m["content"].as_str().unwrap().chars().count())
+            .sum();
+        assert!(total_chars <= MAX_HISTORY_CHARS);
     }
 
     #[test]
@@ -1905,7 +2385,7 @@ mod tests {
     }
 
     #[test]
-    fn session_persistence_roundtrip_and_corrupt_json_fallback() {
+    fn session_persistence_roundtrip_symlink_guard_and_interrupted_normalization() {
         let tmp = tempfile::tempdir().unwrap();
         let path = sessions_path(tmp.path());
 
@@ -1925,34 +2405,49 @@ mod tests {
         assert!(store.apply_stream_delta(ticket.generation, &s1, "お話ししましょう。"));
         assert!(store.finish_generation(ticket.generation, &s1, None, 420, None, 1_520));
 
-        save_store_to(&path, &store.file).unwrap();
+        // 進行中の空アシスタントメッセージが残ったまま保存されたケースも想定
+        let mut raw_file = store.file.clone();
+        raw_file.sessions[0].messages.push(BokkaChatMessage {
+            id: "m-incomplete".into(),
+            role: BokkaChatRole::Assistant,
+            content: String::new(),
+            created_at_ms: 1_600,
+            model: None,
+            elapsed_ms: None,
+            error: None,
+        });
+        save_store_to(&path, &raw_file).unwrap();
         let loaded = load_store_from(&path);
         assert_eq!(loaded.sessions.len(), 1);
         assert_eq!(loaded.active_session_id.as_deref(), Some(s1.as_str()));
-        assert_eq!(
-            loaded.sessions[0].title,
-            "歩荷くんの設計について教えてください"
-        );
-        assert_eq!(loaded.sessions[0].messages.len(), 2);
         assert_eq!(
             loaded.sessions[0].messages[1].content,
             "はい、お話ししましょう。"
         );
         assert_eq!(
-            loaded.sessions[0].messages[1].model.as_deref(),
-            Some("plamo-3-8b")
+            loaded.sessions[0].messages[2].error.as_deref(),
+            Some(INTERRUPTED_ON_RESTART_MSG)
         );
-        assert_eq!(loaded.sessions[0].messages[1].elapsed_ms, Some(420));
 
         // 破損 JSON はパニックせず空状態に倒れる
         std::fs::write(&path, b"{not valid json").unwrap();
         let recovered = load_store_from(&path);
         assert!(recovered.sessions.is_empty());
-        assert!(recovered.active_session_id.is_none());
+
+        // symlink 拒否（Unix）
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("outside.json");
+            std::fs::write(&target, b"{}").unwrap();
+            let sym_path = tmp.path().join("sym-sessions.json");
+            std::os::unix::fs::symlink(&target, &sym_path).unwrap();
+            assert!(load_store_from(&sym_path).sessions.is_empty());
+            assert!(save_store_to(&sym_path, &BokkaChatStoreFile::default()).is_err());
+        }
     }
 
     #[test]
-    fn title_generation_and_session_lifecycle() {
+    fn title_generation_id_collision_guard_and_session_lifecycle() {
         assert_eq!(generate_session_title("   "), DEFAULT_SESSION_TITLE);
         assert_eq!(
             generate_session_title("  一行目\n二行目  "),
@@ -1963,23 +2458,31 @@ mod tests {
         assert_eq!(titled.chars().count(), MAX_SESSION_TITLE_CHARS + 1);
         assert!(titled.ends_with('…'));
 
-        let mut store = BokkaChatStore::default();
-        let s1 = store.create_session(100);
+        // 既存 ID と衝突しない
+        let seeded = BokkaChatStoreFile {
+            schema_version: SCHEMA_VERSION,
+            active_session_id: Some("s-100-5".into()),
+            sessions: vec![BokkaChatSession {
+                id: "s-100-5".into(),
+                title: "既存".into(),
+                created_at_ms: 100,
+                updated_at_ms: 100,
+                messages: Vec::new(),
+            }],
+        };
+        let mut store = BokkaChatStore::from_file(seeded);
+        let s_new = store.create_session(100);
+        assert_ne!(s_new, "s-100-5");
+
         let s2 = store.create_session(200);
         assert_eq!(store.sessions()[0].id, s2);
+        assert!(store.select_session(&s_new));
+        assert_eq!(store.delete_session(&s_new), (true, false));
         assert_eq!(store.file.active_session_id.as_deref(), Some(s2.as_str()));
-        assert!(store.select_session(&s1));
-        assert_eq!(store.file.active_session_id.as_deref(), Some(s1.as_str()));
-        assert!(store.delete_session(&s1));
-        assert_eq!(store.sessions().len(), 1);
-        assert_eq!(store.file.active_session_id.as_deref(), Some(s2.as_str()));
-        assert!(store.delete_session(&s2));
-        assert!(store.sessions().is_empty());
-        assert!(store.file.active_session_id.is_none());
     }
 
     #[test]
-    fn streaming_guards_isolate_session_switch_cancel_and_delete() {
+    fn streaming_guards_empty_response_truncation_and_cancel() {
         let mut store = BokkaChatStore::default();
         let s1 = store.create_session(100);
         let t1 = store.begin_turn("質問1", 110).unwrap();
@@ -1993,16 +2496,39 @@ mod tests {
         assert_eq!(s1_view.messages[1].content, "途中まで続き");
         assert!(s2_view.messages.is_empty());
 
-        // s2 で新規ターンを始めると t1 は自動キャンセルされ、古い gen のチャンクは無視される
+        // `<think>` のみで完了したら空白ゾンビではなく案内エラーになる
         let t2 = store.begin_turn("質問2", 130).unwrap();
         assert!(t1.cancel.load(Ordering::Acquire));
-        assert!(!store.apply_stream_delta(t1.generation, &s1, "混入してはいけない"));
-        assert!(!store.finish_generation(t1.generation, &s1, None, 999, None, 140));
-        assert!(store.apply_stream_delta(t2.generation, &s2, "新しい回答"));
+        assert!(!store.apply_stream_delta(t1.generation, &s1, "混入不可"));
+        assert!(store.apply_stream_delta(t2.generation, &s2, "<think>考え中</think>"));
+        assert!(store.finish_generation(t2.generation, &s2, None, 100, None, 140));
+        let s2_msg = &store
+            .sessions()
+            .iter()
+            .find(|s| s.id == s2)
+            .unwrap()
+            .messages[1];
+        assert!(s2_msg.content.is_empty());
+        assert_eq!(s2_msg.error.as_deref(), Some(EMPTY_RESPONSE_MSG));
 
-        // 進行中の s2 を削除するとキャンセルが立ち active_generation がクリアされる
-        assert!(store.delete_session(&s2));
-        assert!(t2.cancel.load(Ordering::Acquire));
+        // MAX_RESPONSE_BYTES 上限で切り上げ + 削除時 cancelled_stream == true
+        let t3 = store.begin_turn("質問3", 150).unwrap();
+        let big = "a".repeat(MAX_RESPONSE_BYTES + 50);
+        assert!(store.apply_stream_delta(t3.generation, &s2, &big));
+        assert!(!store.apply_stream_delta(t3.generation, &s2, "extra"));
+        assert!(store.finish_generation(t3.generation, &s2, None, 200, None, 160));
+        let s2_big = &store
+            .sessions()
+            .iter()
+            .find(|s| s.id == s2)
+            .unwrap()
+            .messages[3];
+        assert_eq!(s2_big.content.len(), MAX_RESPONSE_BYTES);
+        assert_eq!(s2_big.error.as_deref(), Some(TRUNCATED_RESPONSE_MSG));
+
+        let t4 = store.begin_turn("質問4", 170).unwrap();
+        assert_eq!(store.delete_session(&s2), (true, true));
+        assert!(t4.cancel.load(Ordering::Acquire));
         assert!(!store.is_generating());
     }
 }

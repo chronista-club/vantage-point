@@ -427,14 +427,6 @@ pub(crate) struct WorldChildNode {
     pub(crate) is_last: bool,
 }
 
-/// 第 3 段（`Bokka Base` 配下の役割ボッカ）ノード 1 つ。
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct WorldRoleNode {
-    pub(crate) role: BokkaRole,
-    pub(crate) is_last: bool,
-}
-
 /// 第 3 段（`Bokka Base` 配下）の子の種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BokkaBaseChildKind {
@@ -465,21 +457,6 @@ pub(crate) fn project_bokka_base_children() -> Vec<BokkaBaseChildNode> {
         .enumerate()
         .map(|(i, kind)| BokkaBaseChildNode {
             kind,
-            is_last: i == last,
-        })
-        .collect()
-}
-
-/// `Bokka Base` の下にぶら下がる役割ノードを並べる（`Session Title` → `Topic Watch`）。
-#[cfg(test)]
-#[must_use]
-pub(crate) fn project_bokka_roles() -> Vec<WorldRoleNode> {
-    let last = BokkaRole::ALL.len().saturating_sub(1);
-    BokkaRole::ALL
-        .into_iter()
-        .enumerate()
-        .map(|(i, role)| WorldRoleNode {
-            role,
             is_last: i == last,
         })
         .collect()
@@ -1287,20 +1264,15 @@ fn spawn_title_outcome_probe(
 
 /// いまの shell から歩荷くんの気分を決める（tick の中で次の間合いを測るのに使う）。
 fn current_bokka_mood(shell: &VpShell, now: Instant) -> BokkaMood {
-    if shell.world_panel.is_bokka_poked(now) {
-        return BokkaMood::Reacting;
-    }
-    if shell.bokka_chat.is_generating() {
-        return BokkaMood::Working;
-    }
     let title = bokka_title_activity(shell);
     let guard = shell.world_panel.overview_cache.borrow();
     let resident = guard.snapshot.as_ref().and_then(|o| o.resident.as_ref());
     bokka_mood(&BokkaSignals {
         resident,
         sync_in_flight: shell.world_panel.sync_in_flight,
+        chat_generating: shell.bokka_chat.is_generating(),
         title: &title,
-        poked: false,
+        poked: shell.world_panel.is_bokka_poked(now),
         has_error: false,
     })
 }
@@ -1404,6 +1376,7 @@ fn render_bokka_child(
     let signals = BokkaSignals {
         resident: overview.resident.as_ref(),
         sync_in_flight: wp.sync_in_flight,
+        chat_generating: shell.bokka_chat.is_generating(),
         title: &title,
         poked: wp.is_bokka_poked(now),
         has_error,
@@ -1554,223 +1527,137 @@ fn render_bokka_child(
         let chat_generating = shell.bokka_chat.is_generating();
         let chat_session_count = shell.bokka_chat.store.sessions().len();
         for child in project_bokka_base_children() {
-            let child_row = match child.kind {
-                BokkaBaseChildKind::Chat => {
-                    let chat_selected = wp.selection == WorldSelection::BokkaChat;
-                    let chat_dot = if chat_generating {
-                        PresenceState::Reconnecting
-                    } else {
-                        resident_dot
-                    };
-                    let chat_badge = if chat_generating {
-                        "生成中".to_string()
-                    } else if chat_session_count > 0 {
-                        format!("{chat_session_count}")
-                    } else {
-                        "対話".to_string()
-                    };
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_stretch()
-                        .child(world_child_gutter(
-                            TreeGuide::continuation(!is_last, WORLD_TREE_TRUNK_X_PX),
-                            world_branch_style(theme, tuning, false),
-                        ))
-                        .child(render_sized_tree_gutter(
-                            SizedTreeGuide {
-                                width_px: WORLD_L3_GUTTER_PX,
-                                guide: TreeGuide::connector_to(
-                                    child.is_last,
-                                    WORLD_L3_TRUNK_X_PX,
-                                    WORLD_ROLE_BRANCH_Y_PX,
-                                    WORLD_L3_GUTTER_PX,
-                                ),
-                            },
-                            TreeGuideStyles::uniform(world_branch_style(
-                                theme,
-                                tuning,
-                                chat_selected,
-                            )),
-                        ))
-                        .child(
-                            div()
-                                .id("world-bokka-chat")
-                                .flex_1()
-                                .min_w_0()
-                                .min_h(logical_px(WORLD_ROLE_ROW_HEIGHT_PX))
-                                .px(logical_px(tokens::SPACING_XS))
-                                .py(logical_px(WORLD_ROLE_ROW_PAD_Y_PX))
-                                .rounded(logical_px(tokens::RADIUS_S))
-                                .bg(if chat_selected {
-                                    to_rgba(theme.brand_primary_subtle)
-                                } else {
-                                    to_rgba(theme.surface_surface).alpha(0.0)
-                                })
-                                .cursor_pointer()
-                                .hover(move |s| if chat_selected { s } else { s.bg(hover_bg) })
-                                .on_click(cx.listener(|shell, _ev, _win, cx| {
-                                    shell.select_world_target(WorldSelection::BokkaChat, cx);
-                                }))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(logical_px(tokens::SPACING_XS))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(logical_px(tokens::SPACING_XS))
-                                        .min_w_0()
-                                        .child(
-                                            PresenceDot::new("world-bokka-chat-dot", chat_dot)
-                                                .diameter(6.5),
-                                        )
-                                        .child(
-                                            CreoIcon::new(CreoIconName::Chat)
-                                                .size(CreoIconSize::Custom(logical_px(11.0)))
-                                                .color(to_hsla(if chat_selected {
-                                                    theme.brand_primary
-                                                } else {
-                                                    theme.text_secondary
-                                                })),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                                                .font_weight(super::SESSION_TITLE_FONT_WEIGHT)
-                                                .text_color(if chat_selected {
-                                                    readable_brand_text(
-                                                        theme,
-                                                        theme.brand_primary_subtle,
-                                                    )
-                                                } else {
-                                                    to_rgba(theme.text_primary)
-                                                })
-                                                .truncate()
-                                                .child(super::bokka_chat::BOKKA_CHAT_NODE_LABEL),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .text_size(logical_px(10.0))
-                                        .text_color(to_rgba(if chat_generating {
-                                            theme.text_primary
-                                        } else {
-                                            theme.text_tertiary
-                                        }))
-                                        .child(SharedString::from(chat_badge)),
-                                ),
-                        )
-                }
-                BokkaBaseChildKind::Role(role) => {
-                    let role_selected = wp.selection == WorldSelection::BokkaRole(role);
-                    let role_dot =
-                        bokka_role_presence(role, role_states, overview.resident.as_ref());
-                    let role_badge = match role {
-                        BokkaRole::SessionNaming => match title {
-                            TitleActivity::Naming { .. } => "命名中",
-                            TitleActivity::JustNamed { .. } => "命名済",
-                            TitleActivity::Quiet => bokka_role_status_label(role, role_states),
+            let (row_id, dot_id, selected, dot_state, icon, label, badge, badge_active, target) =
+                match child.kind {
+                    BokkaBaseChildKind::Chat => (
+                        SharedString::from("world-bokka-chat"),
+                        SharedString::from("world-bokka-chat-dot"),
+                        wp.selection == WorldSelection::BokkaChat,
+                        if chat_generating {
+                            PresenceState::Reconnecting
+                        } else {
+                            resident_dot
                         },
-                        BokkaRole::TopicShift => bokka_role_status_label(role, role_states),
-                    };
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_stretch()
-                        .child(world_child_gutter(
-                            TreeGuide::continuation(!is_last, WORLD_TREE_TRUNK_X_PX),
-                            world_branch_style(theme, tuning, false),
-                        ))
-                        .child(render_sized_tree_gutter(
-                            SizedTreeGuide {
-                                width_px: WORLD_L3_GUTTER_PX,
-                                guide: TreeGuide::connector_to(
-                                    child.is_last,
-                                    WORLD_L3_TRUNK_X_PX,
-                                    WORLD_ROLE_BRANCH_Y_PX,
-                                    WORLD_L3_GUTTER_PX,
-                                ),
+                        Some(CreoIconName::Chat),
+                        super::bokka_chat::BOKKA_CHAT_NODE_LABEL,
+                        if chat_generating {
+                            "生成中".to_string()
+                        } else if chat_session_count > 0 {
+                            format!("{chat_session_count}")
+                        } else {
+                            "対話".to_string()
+                        },
+                        chat_generating,
+                        WorldSelection::BokkaChat,
+                    ),
+                    BokkaBaseChildKind::Role(role) => {
+                        let badge = match role {
+                            BokkaRole::SessionNaming => match title {
+                                TitleActivity::Naming { .. } => "命名中",
+                                TitleActivity::JustNamed { .. } => "命名済",
+                                TitleActivity::Quiet => bokka_role_status_label(role, role_states),
                             },
-                            TreeGuideStyles::uniform(world_branch_style(
-                                theme,
-                                tuning,
-                                role_selected,
-                            )),
-                        ))
+                            BokkaRole::TopicShift => bokka_role_status_label(role, role_states),
+                        };
+                        (
+                            SharedString::from(format!("world-role-{}", role.id())),
+                            SharedString::from(format!("world-role-dot-{}", role.id())),
+                            wp.selection == WorldSelection::BokkaRole(role),
+                            bokka_role_presence(role, role_states, overview.resident.as_ref()),
+                            None,
+                            bokka_role_node_label(role),
+                            badge.to_string(),
+                            role_states.is_effective(role),
+                            WorldSelection::BokkaRole(role),
+                        )
+                    }
+                };
+            let mut left = div()
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_XS))
+                .min_w_0()
+                .child(PresenceDot::new(dot_id, dot_state).diameter(6.5));
+            if let Some(icon_name) = icon {
+                left = left.child(
+                    CreoIcon::new(icon_name)
+                        .size(CreoIconSize::Custom(logical_px(11.0)))
+                        .color(to_hsla(if selected {
+                            theme.brand_primary
+                        } else {
+                            theme.text_secondary
+                        })),
+                );
+            }
+            left = left.child(
+                div()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .font_weight(super::SESSION_TITLE_FONT_WEIGHT)
+                    .text_color(if selected {
+                        readable_brand_text(theme, theme.brand_primary_subtle)
+                    } else {
+                        to_rgba(theme.text_primary)
+                    })
+                    .truncate()
+                    .child(label),
+            );
+            let child_row = div()
+                .w_full()
+                .flex()
+                .items_stretch()
+                .child(world_child_gutter(
+                    TreeGuide::continuation(!is_last, WORLD_TREE_TRUNK_X_PX),
+                    world_branch_style(theme, tuning, false),
+                ))
+                .child(render_sized_tree_gutter(
+                    SizedTreeGuide {
+                        width_px: WORLD_L3_GUTTER_PX,
+                        guide: TreeGuide::connector_to(
+                            child.is_last,
+                            WORLD_L3_TRUNK_X_PX,
+                            WORLD_ROLE_BRANCH_Y_PX,
+                            WORLD_L3_GUTTER_PX,
+                        ),
+                    },
+                    TreeGuideStyles::uniform(world_branch_style(theme, tuning, selected)),
+                ))
+                .child(
+                    div()
+                        .id(row_id)
+                        .flex_1()
+                        .min_w_0()
+                        .min_h(logical_px(WORLD_ROLE_ROW_HEIGHT_PX))
+                        .px(logical_px(tokens::SPACING_XS))
+                        .py(logical_px(WORLD_ROLE_ROW_PAD_Y_PX))
+                        .rounded(logical_px(tokens::RADIUS_S))
+                        .bg(if selected {
+                            to_rgba(theme.brand_primary_subtle)
+                        } else {
+                            to_rgba(theme.surface_surface).alpha(0.0)
+                        })
+                        .cursor_pointer()
+                        .hover(move |s| if selected { s } else { s.bg(hover_bg) })
+                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                            shell.select_world_target(target.clone(), cx);
+                        }))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(logical_px(tokens::SPACING_XS))
+                        .child(left)
                         .child(
                             div()
-                                .id(SharedString::from(format!("world-role-{}", role.id())))
-                                .flex_1()
-                                .min_w_0()
-                                .min_h(logical_px(WORLD_ROLE_ROW_HEIGHT_PX))
-                                .px(logical_px(tokens::SPACING_XS))
-                                .py(logical_px(WORLD_ROLE_ROW_PAD_Y_PX))
-                                .rounded(logical_px(tokens::RADIUS_S))
-                                .bg(if role_selected {
-                                    to_rgba(theme.brand_primary_subtle)
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_size(logical_px(10.0))
+                                .text_color(to_rgba(if badge_active {
+                                    theme.text_secondary
                                 } else {
-                                    to_rgba(theme.surface_surface).alpha(0.0)
-                                })
-                                .cursor_pointer()
-                                .hover(move |s| if role_selected { s } else { s.bg(hover_bg) })
-                                .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                                    shell.select_world_target(WorldSelection::BokkaRole(role), cx);
+                                    theme.text_tertiary
                                 }))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(logical_px(tokens::SPACING_XS))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(logical_px(tokens::SPACING_XS))
-                                        .min_w_0()
-                                        .child(
-                                            PresenceDot::new(
-                                                SharedString::from(format!(
-                                                    "world-role-dot-{}",
-                                                    role.id()
-                                                )),
-                                                role_dot,
-                                            )
-                                            .diameter(6.5),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                                                .font_weight(super::SESSION_TITLE_FONT_WEIGHT)
-                                                .text_color(if role_selected {
-                                                    readable_brand_text(
-                                                        theme,
-                                                        theme.brand_primary_subtle,
-                                                    )
-                                                } else {
-                                                    to_rgba(theme.text_primary)
-                                                })
-                                                .truncate()
-                                                .child(bokka_role_node_label(role)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .text_size(logical_px(10.0))
-                                        .text_color(to_rgba(if role_states.is_effective(role) {
-                                            theme.text_secondary
-                                        } else {
-                                            theme.text_tertiary
-                                        }))
-                                        .child(role_badge),
-                                ),
-                        )
-                }
-            };
+                                .child(SharedString::from(badge)),
+                        ),
+                );
             node = node.child(child_row);
         }
     }
@@ -2296,20 +2183,6 @@ mod tests {
         assert_eq!(wp.selection, WorldSelection::WorldAgent);
         assert!(wp.bokka_base_expanded);
 
-        let roles = project_bokka_roles();
-        assert_eq!(
-            roles,
-            vec![
-                WorldRoleNode {
-                    role: BokkaRole::SessionNaming,
-                    is_last: false,
-                },
-                WorldRoleNode {
-                    role: BokkaRole::TopicShift,
-                    is_last: true,
-                },
-            ]
-        );
         let children = project_bokka_base_children();
         assert_eq!(
             children,

@@ -656,6 +656,9 @@ impl VpShell {
         slot_1_based: usize,
         cx: &mut Context<Self>,
     ) {
+        if !self.is_workspace_lane_visible() {
+            return;
+        }
         if !(1..=PIN_SLOT_COUNT).contains(&slot_1_based) {
             return;
         }
