@@ -3299,7 +3299,7 @@ impl VpShell {
     }
 
     pub(crate) fn ensure_active_board_loaded(&mut self) {
-        if !self.board_ui.open {
+        if !self.board_ui.open || self.active_section != super::NavSection::Lanes {
             return;
         }
         let Some((repo_path, lane)) = super::workspace::find_active_lane_in(&self.ui.sidebar_state)

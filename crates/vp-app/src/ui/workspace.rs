@@ -38,7 +38,14 @@ use crate::chat::view::{observe_status_pill, render_chat_view, render_settle_pil
 use crate::daemon_wire::{LaneInfo, LaneSessionEntryWire, LaneSessionsWire};
 
 fn find_active_lane(shell: &VpShell) -> Option<(&str, &LaneInfo)> {
-    find_active_lane_in(&shell.ui.sidebar_state)
+    find_active_lane_in(&shell.ui.sidebar_state).filter(|(repo_path, lane)| {
+        shell.active_section == super::NavSection::World
+            || !super::world_center::is_world_lane_in(
+                &shell.ui.sidebar_state,
+                repo_path,
+                &lane.address.key(),
+            )
+    })
 }
 
 pub(crate) fn find_active_lane_in(state: &crate::pane::SidebarState) -> Option<(&str, &LaneInfo)> {
@@ -557,9 +564,18 @@ pub(crate) fn render_workspace(
 
     // 1. Active Lane Header — 1 行フラットの図・地。図は Lane 名だけ、他（Repo / ブランチ / home dir）は地。
     let open_cwd = cwd.clone();
-    let board_open = shell.board_ui.open;
-    let board_unread = shell.active_lane_board_unread();
-    let board_count = shell.active_lane_board_count();
+    let board_allowed = shell.active_section == super::NavSection::Lanes;
+    let board_open = board_allowed && shell.board_ui.open;
+    let board_unread = if board_allowed {
+        shell.active_lane_board_unread()
+    } else {
+        0
+    };
+    let board_count = if board_allowed {
+        shell.active_lane_board_count()
+    } else {
+        0
+    };
     let board_btn_label = board_chip_label(board_unread, board_count);
 
     let home = dirs::home_dir();
@@ -813,16 +829,17 @@ pub(crate) fn render_workspace(
         .justify_between()
         .gap(logical_px(tokens::SPACING_M))
         .child(header_left)
-        .child(
-            div()
+        .child({
+            let mut right = div()
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(logical_px(2.0))
-                .child(board_chip)
-                .child(terminal_chip)
-                .child(lane_summary_chip),
-        );
+                .gap(logical_px(2.0));
+            if board_allowed {
+                right = right.child(board_chip);
+            }
+            right.child(terminal_chip).child(lane_summary_chip)
+        });
 
     // 2. 並列ペインの layout と UI の focus をライブな session 一覧に合わせる（クライアントが正本）
     let reg = lane.sessions.clone().filter(|reg| !reg.sessions.is_empty());
@@ -909,9 +926,10 @@ pub(crate) fn render_workspace(
     let new_pane_popover = menu_open.then(|| render_new_pane_popover(shell, &addr, cx));
 
     // 4. 本体: 表示中の session を CreoPaneContainer × CreoPane で並べる。
+    // Board は `NavSection::Lanes` でのみ描画する（Lanes 側で Maximized / Open にしても World Center を壊さない）。
     // Board 最大化中は組み立てない（`render_chat_view` の `ChatAutoScrollState::sync_frame` を、
     // `CreoScrollList` が実際に mount / prepaint されるフレームだけで回すため）。
-    let render_body = should_render_workspace_body(shell.board_ui.open, shell.board_ui.width_mode);
+    let render_body = should_render_workspace_body(board_open, shell.board_ui.width_mode);
     let visible_chat_keys: Vec<(String, u32)> = reg
         .as_ref()
         .map(|reg| {
@@ -950,7 +968,7 @@ pub(crate) fn render_workspace(
         Some(el)
     };
 
-    let main_content: AnyElement = if shell.board_ui.open {
+    let main_content: AnyElement = if board_open {
         let board_el = super::board_pane::render_board_pane(shell, &repo_path, &lane, cx);
         if let Some(body) = body {
             div()

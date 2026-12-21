@@ -1566,10 +1566,13 @@ impl VpShell {
         if let Some((repo_path, lane)) =
             super::workspace::find_active_lane_in(&self.ui.sidebar_state)
         {
-            self.devices_panel.last_active_lane = Some(PinLaneTarget {
-                path: repo_path.to_string(),
-                address: lane.address.key(),
-            });
+            let addr = lane.address.key();
+            if !super::world_center::is_world_lane_in(&self.ui.sidebar_state, repo_path, &addr) {
+                self.devices_panel.last_active_lane = Some(PinLaneTarget {
+                    path: repo_path.to_string(),
+                    address: addr,
+                });
+            }
         }
     }
 
