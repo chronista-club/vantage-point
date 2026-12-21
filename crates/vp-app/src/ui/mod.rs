@@ -33,6 +33,7 @@ pub mod status_strip;
 pub mod titlebar;
 pub mod workspace;
 pub mod workspace_panes;
+pub mod world_center;
 pub mod world_panel;
 
 use std::collections::HashMap;
@@ -655,6 +656,9 @@ pub struct VpShell {
     pub(crate) rpeek_host: rpeek_host::RpeekHostState,
     pub(crate) settings_panel: settings_panel::SettingsPanelState,
     pub(crate) world_panel: world_panel::WorldPanelState,
+    pub(crate) world_center: world_center::WorldCenterState,
+    /// Lanes 側で最後に選択していた Repo lane（World との 2 面分離で復帰に使う）。
+    pub(crate) lanes_last_active_lane: Option<devices_panel::PinLaneTarget>,
     pub(crate) installed_fonts: Vec<String>,
     pub(crate) focus_handle: FocusHandle,
 }
@@ -890,6 +894,8 @@ impl VpShell {
             rpeek_host: rpeek_host::RpeekHostState::new(rpeek_host::discovery::scan_default()),
             settings_panel,
             world_panel: world_panel::WorldPanelState::default(),
+            world_center: world_center::WorldCenterState::default(),
+            lanes_last_active_lane: None,
             installed_fonts,
             focus_handle,
         }
@@ -1158,6 +1164,35 @@ impl VpShell {
                 }
             }
         }
+        let world_plan = world_center::plan_world_section_transition(
+            prev == NavSection::World,
+            prev == NavSection::Devices,
+            section == NavSection::World,
+            section == NavSection::Lanes,
+            &self.ui.sidebar_state,
+            &self.world_panel.selection,
+            self.lanes_last_active_lane.as_ref(),
+        );
+        if let Some(save) = world_plan.save_lanes_last {
+            self.lanes_last_active_lane = Some(save);
+        }
+        if let Some(corrected) = world_plan.corrected_selection {
+            self.world_panel.selection = corrected;
+        }
+        if let Some(target) = world_plan.select_lane {
+            let msg = serde_json::json!({
+                "t": "lane:select",
+                "path": target.path,
+                "address": target.address,
+            })
+            .to_string();
+            self.send_sidebar_ipc(&msg);
+            self.sync_rrail_subscriptions();
+            self.sync_inspector_active_lane(cx);
+        }
+        if world_plan.refresh_chains {
+            self.refresh_chain_runs(cx);
+        }
         if section == NavSection::Lanes && self.board_ui.open {
             if let Some(addr) = self.ui.sidebar_state.active_lane_address.clone() {
                 self.ui.sidebar_state.canvas_unread.remove(&addr);
@@ -1269,10 +1304,14 @@ impl VpShell {
         self.actions_panel.scoped_repo_notice = None;
         self.board_ui.confirm_clear = false;
         self.devices_panel.pending_takeover = None;
-        self.devices_panel.last_active_lane = Some(devices_panel::PinLaneTarget {
+        let target = devices_panel::PinLaneTarget {
             path: repo_path.clone(),
             address: address.clone(),
-        });
+        };
+        if !world_center::is_world_lane_in(&self.ui.sidebar_state, &repo_path, &address) {
+            self.lanes_last_active_lane = Some(target.clone());
+        }
+        self.devices_panel.last_active_lane = Some(target);
         let msg = serde_json::json!({
             "t": "lane:select",
             "path": repo_path,
@@ -1293,6 +1332,75 @@ impl VpShell {
         ) {
             self.maybe_trigger_lane_switch_hud(&repo_path, &address, cx);
         }
+        cx.notify();
+    }
+
+    /// `NavSection::World` を維持したまま World Center の選択対象を切り替える。
+    /// Lanes 側の最後選択（`lanes_last_active_lane`）や `active_section` を汚さない。
+    pub(crate) fn select_world_target(
+        &mut self,
+        selection: world_center::WorldSelection,
+        cx: &mut Context<Self>,
+    ) {
+        let prev = self.active_section;
+        if prev != NavSection::Devices
+            && let Some((repo_path, lane)) = workspace::find_active_lane_in(&self.ui.sidebar_state)
+        {
+            let addr = lane.address.key();
+            if !world_center::is_world_lane_in(&self.ui.sidebar_state, repo_path, &addr) {
+                self.lanes_last_active_lane = Some(devices_panel::PinLaneTarget {
+                    path: repo_path.to_string(),
+                    address: addr,
+                });
+            }
+        }
+        self.active_section = NavSection::World;
+        self.ui.viewing_lanes_section = false;
+        self.lane_hud.dismiss_now();
+        self.lanes_panel.clear_confirmations();
+        self.lanes_panel.forget_pin_hover();
+        self.actions_panel.scoped_repo_notice = None;
+        self.settings_panel.confirm_daemon_restart = false;
+        if prev == NavSection::Devices {
+            self.devices_panel.pending_takeover = None;
+            self.send_sidebar_ipc(r#"{"t":"devices:close"}"#);
+        }
+        if prev != NavSection::World {
+            if !self.sidebar_open {
+                self.sidebar_open = true;
+                self.sidebar_motion
+                    .on_sidebar_visibility_change(false, true);
+            } else {
+                self.sidebar_motion
+                    .on_section_change(prev, NavSection::World);
+            }
+        }
+        let (target, corrected) =
+            world_center::resolve_world_target_lane(&self.ui.sidebar_state, &selection);
+        self.world_panel.selection = corrected.unwrap_or(selection);
+        match self.world_panel.selection {
+            world_center::WorldSelection::WorldAgent
+            | world_center::WorldSelection::WorldSubLane(_) => {
+                if let Some(target) = target {
+                    let msg = serde_json::json!({
+                        "t": "lane:select",
+                        "path": target.path,
+                        "address": target.address,
+                    })
+                    .to_string();
+                    self.send_sidebar_ipc(&msg);
+                    self.sync_rrail_subscriptions();
+                    self.sync_inspector_active_lane(cx);
+                }
+            }
+            world_center::WorldSelection::BokkaBase
+            | world_center::WorldSelection::BokkaRole(_) => {
+                self.board_ui.clear_image_viewer(cx);
+                self.board_ui.hide_webview();
+                self.refresh_chain_runs(cx);
+            }
+        }
+        self.sync_midi_feedback(cx);
         cx.notify();
     }
 
@@ -1890,7 +1998,11 @@ impl Render for VpShell {
                 }
             })
         });
-        let main_area = workspace::render_workspace(self, window, cx);
+        let main_area = if self.active_section == NavSection::World {
+            world_center::render_world_center(self, window, cx)
+        } else {
+            workspace::render_workspace(self, window, cx)
+        };
         let rrail = rrail::render_rrail(self, cx);
         let status_strip = status_strip::render_status_strip(self, editor_metrics, window, cx);
 

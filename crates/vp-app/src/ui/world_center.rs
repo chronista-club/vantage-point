@@ -1,0 +1,1954 @@
+//! World Center view (`NavSection::World`) — Lanes の Repo 作業面と完全に分離された World 側の Center。
+//!
+//! - `WorldSelection::WorldAgent` / `WorldSubLane(addr)`:
+//!   active lane が対象の World lane と一致しているときのみ既存の [`super::workspace::render_workspace`] を描画し、
+//!   未接続・未起動・同期待ちのときは Repo lane を漏らさず World 専用の案内・起動カードを出す。
+//! - `WorldSelection::BokkaBase`:
+//!   常駐ローカル Agent 基地（歩荷くんアバター + 常駐状態 + Sync + 配下ボッカ一覧カード + モデル棚）。
+//! - `WorldSelection::BokkaRole(role)`:
+//!   役割別ボッカ画面（パンくず + アバター + ON/OFF スイッチ + 担当モデル情報 + 実行履歴 / 待機状態）。
+
+use std::collections::HashSet;
+use std::time::Instant;
+
+use creo_ui_gpui::{
+    CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
+    CreoIconSize, CreoListGap, CreoPill, CreoPillSize, CreoPillVariant, CreoScrollList,
+    CreoSurface, CreoSwitch, CreoSwitchSize, CreoTheme, PresenceDot, PresenceState,
+    SurfaceElevation, SurfacePadding, logical_px, to_hsla, to_rgba, tokens,
+};
+use gpui::{
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Window, div,
+};
+use vp_bokka::overview::{BokkaOverview, ModelRow};
+use vp_bokka::resident::{ResidentState, ResidentStatus};
+use vp_bokka::{BokkaRole, RoleStates, format_bytes};
+use vp_chains::{ChainRun, ChainRunState};
+
+use super::VpShell;
+use super::bokka_bot::{self, BokkaSignals, TitleOutcome, bokka_mood, bokka_pose, bokka_speech};
+use super::devices_panel::PinLaneTarget;
+use super::lanes_panel::is_sub_lane;
+use super::workspace::find_active_lane_in;
+use super::world_panel::{
+    bokka_model_pill_variant, bokka_resident_presence, bokka_resident_summary,
+    bokka_title_activity, ensure_bokka_overview_fresh, ensure_bokka_tick, ensure_title_outcomes,
+    resolve_world_root_lane, world_agent_status_label,
+};
+use crate::pane::SidebarState;
+
+/// `World` セクション内で Center に表示する対象。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum WorldSelection {
+    /// World の root lane（`World Agent`）。
+    #[default]
+    WorldAgent,
+    /// World 配下の sub-lane（address key）。
+    WorldSubLane(String),
+    /// 常駐ローカル Agent 基地（`Bokka Base`）。
+    BokkaBase,
+    /// 役割別ボッカ画面（`Session Title` / `Topic Watch`）。
+    BokkaRole(BokkaRole),
+}
+
+/// Center 画面ごとのスクロールハンドル。
+#[derive(Default)]
+pub(crate) struct WorldCenterState {
+    pub(crate) base_scroll: ScrollHandle,
+    pub(crate) role_scroll: ScrollHandle,
+}
+
+/// `NavSection::World` と他セクションを行き来するときの状態遷移プラン（純粋）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct WorldTransitionPlan {
+    /// `lanes_last_active_lane` に新しく記憶すべき Repo lane。
+    pub(crate) save_lanes_last: Option<PinLaneTarget>,
+    /// `lane:select` IPC で選択し直すべき対象 `(repo_path, address)`。
+    pub(crate) select_lane: Option<PinLaneTarget>,
+    /// 存在しない sub-lane を指していた場合などに補正する `WorldSelection`。
+    pub(crate) corrected_selection: Option<WorldSelection>,
+    /// `BokkaBase` / `BokkaRole` の履歴更新のため Chain runs を取り直すか。
+    pub(crate) refresh_chains: bool,
+}
+
+/// 役割ノードの短い英語表示名（3 段ツリー・Center 見出し用）。
+#[must_use]
+pub(crate) const fn bokka_role_node_label(role: BokkaRole) -> &'static str {
+    match role {
+        BokkaRole::SessionNaming => "Session Title",
+        BokkaRole::TopicShift => "Topic Watch",
+    }
+}
+
+/// 役割ごとの説明文。
+#[must_use]
+pub(crate) const fn bokka_role_description(role: BokkaRole) -> &'static str {
+    match role {
+        BokkaRole::SessionNaming => {
+            "会話の内容を読み取り、日本語（15 文字以内・体言止め）でセッション名を自動で付けます。"
+        }
+        BokkaRole::TopicShift => {
+            "埋め込みモデルで会話の話題変化を検知し、必要になったときにセッション名の付け直しを促します。"
+        }
+    }
+}
+
+/// 役割ごとの担当モデルを `ResidentStatus` から選ぶ。
+#[must_use]
+pub(crate) fn bokka_role_assigned_model(
+    role: BokkaRole,
+    resident: Option<&ResidentStatus>,
+) -> Option<&str> {
+    let st = resident?;
+    match role {
+        BokkaRole::SessionNaming => st.chat_model.as_deref(),
+        BokkaRole::TopicShift => st.embed_model.as_deref(),
+    }
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+}
+
+/// 役割ごとのステータスラベル（3 段ツリー・一覧カード用）。
+#[must_use]
+pub(crate) const fn bokka_role_status_label(role: BokkaRole, states: RoleStates) -> &'static str {
+    if !states.is_enabled(role) {
+        "OFF"
+    } else if !states.is_effective(role) {
+        "休止"
+    } else {
+        "ON"
+    }
+}
+
+/// 役割ごとのステータス pill バリアント。
+#[must_use]
+pub(crate) const fn bokka_role_status_variant(
+    role: BokkaRole,
+    states: RoleStates,
+) -> CreoPillVariant {
+    if !states.is_enabled(role) {
+        CreoPillVariant::Neutral
+    } else if !states.is_effective(role) {
+        CreoPillVariant::Warning
+    } else {
+        CreoPillVariant::Success
+    }
+}
+
+/// 役割ノードの `PresenceDot` 状態。
+#[must_use]
+pub(crate) const fn bokka_role_presence(
+    role: BokkaRole,
+    states: RoleStates,
+    resident: Option<&ResidentStatus>,
+) -> PresenceState {
+    if !states.is_effective(role) {
+        return PresenceState::Offline;
+    }
+    bokka_resident_presence(resident)
+}
+
+/// `(repo_path, address)` が World repo の lane かどうか（純粋）。
+#[must_use]
+pub(crate) fn is_world_lane_in(state: &SidebarState, repo_path: &str, address: &str) -> bool {
+    let Some(world_path) = state
+        .activity
+        .world_path
+        .as_deref()
+        .filter(|p| !p.is_empty())
+    else {
+        return false;
+    };
+    repo_path == world_path
+        || state
+            .lanes_by_repo
+            .get(world_path)
+            .is_some_and(|lanes| lanes.iter().any(|l| l.address.key() == address))
+}
+
+/// `WorldSelection` に対応する World lane `(repo_path, address)` を解決する。
+/// `WorldSubLane` が既に消えていれば `WorldAgent`（root lane）へフォールバックする。
+#[must_use]
+pub(crate) fn resolve_world_target_lane(
+    state: &SidebarState,
+    selection: &WorldSelection,
+) -> (Option<PinLaneTarget>, Option<WorldSelection>) {
+    match selection {
+        WorldSelection::BokkaBase | WorldSelection::BokkaRole(_) => (None, None),
+        WorldSelection::WorldAgent => {
+            let target = resolve_world_root_lane(state).map(|(wp, lane)| PinLaneTarget {
+                path: wp.to_string(),
+                address: lane.address.key(),
+            });
+            (target, None)
+        }
+        WorldSelection::WorldSubLane(addr) => {
+            if let Some(world_path) = state
+                .activity
+                .world_path
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                && let Some(lanes) = state.lanes_by_repo.get(world_path)
+                && lanes.iter().any(|l| l.address.key() == *addr)
+            {
+                return (
+                    Some(PinLaneTarget {
+                        path: world_path.to_string(),
+                        address: addr.clone(),
+                    }),
+                    None,
+                );
+            }
+            let fallback = resolve_world_root_lane(state).map(|(wp, lane)| PinLaneTarget {
+                path: wp.to_string(),
+                address: lane.address.key(),
+            });
+            (fallback, Some(WorldSelection::WorldAgent))
+        }
+    }
+}
+
+/// World Center で `workspace::render_workspace` を安全に描画してよい状態か。
+/// active lane が World repo に属し、選択中の `WorldSelection` と一致しているときだけ `true`。
+#[must_use]
+pub(crate) fn world_center_matches_active_lane(
+    state: &SidebarState,
+    selection: &WorldSelection,
+) -> bool {
+    let Some((repo_path, lane)) = find_active_lane_in(state) else {
+        return false;
+    };
+    let addr = lane.address.key();
+    if !is_world_lane_in(state, repo_path, &addr) {
+        return false;
+    }
+    match selection {
+        WorldSelection::WorldAgent => {
+            resolve_world_root_lane(state).is_some_and(|(_, root)| root.address.key() == addr)
+        }
+        WorldSelection::WorldSubLane(target_addr) => addr == *target_addr,
+        WorldSelection::BokkaBase | WorldSelection::BokkaRole(_) => false,
+    }
+}
+
+/// `NavSection::World` への進入／離脱の遷移計画を計算する（純粋・テスト容易）。
+#[must_use]
+pub(crate) fn plan_world_section_transition(
+    prev_is_world: bool,
+    prev_is_devices: bool,
+    next_is_world: bool,
+    next_is_lanes: bool,
+    state: &SidebarState,
+    selection: &WorldSelection,
+    lanes_last_active: Option<&PinLaneTarget>,
+) -> WorldTransitionPlan {
+    let mut plan = WorldTransitionPlan::default();
+
+    // 非 World → World 進入
+    if !prev_is_world && next_is_world {
+        if !prev_is_devices && let Some((repo_path, lane)) = find_active_lane_in(state) {
+            let addr = lane.address.key();
+            if !is_world_lane_in(state, repo_path, &addr) {
+                plan.save_lanes_last = Some(PinLaneTarget {
+                    path: repo_path.to_string(),
+                    address: addr,
+                });
+            }
+        }
+        match selection {
+            WorldSelection::WorldAgent | WorldSelection::WorldSubLane(_) => {
+                let (target, corrected) = resolve_world_target_lane(state, selection);
+                plan.select_lane = target;
+                plan.corrected_selection = corrected;
+            }
+            WorldSelection::BokkaBase | WorldSelection::BokkaRole(_) => {
+                plan.refresh_chains = true;
+            }
+        }
+        return plan;
+    }
+
+    // World → Lanes 復帰
+    if prev_is_world
+        && next_is_lanes
+        && let Some(last) = lanes_last_active
+    {
+        let exists = state
+            .lanes_by_repo
+            .get(&last.path)
+            .is_some_and(|lanes| lanes.iter().any(|l| l.address.key() == last.address));
+        let already_active = state.active_lane_address.as_deref() == Some(last.address.as_str());
+        if exists && !already_active {
+            plan.select_lane = Some(last.clone());
+        }
+    }
+
+    plan
+}
+
+/// モデル一覧を Chat 系 / Embedding 系に分ける（表示用）。
+#[must_use]
+pub(crate) fn split_models_by_kind(models: &[ModelRow]) -> (Vec<&ModelRow>, Vec<&ModelRow>) {
+    let mut chat = Vec::new();
+    let mut embed = Vec::new();
+    for row in models {
+        let is_embed = row.name.to_ascii_lowercase().contains("embed")
+            || row
+                .repo_id
+                .as_deref()
+                .is_some_and(|id| id.to_ascii_lowercase().contains("embed"));
+        if is_embed {
+            embed.push(row);
+        } else {
+            chat.push(row);
+        }
+    }
+    (chat, embed)
+}
+
+/// `session:title` の実行履歴を新しい順に並べて返す。
+#[must_use]
+pub(crate) fn filter_session_title_runs(runs: &[ChainRun]) -> Vec<&ChainRun> {
+    let mut filtered: Vec<&ChainRun> = runs
+        .iter()
+        .filter(|r| r.chain_id == bokka_bot::TITLE_CHAIN_ID)
+        .collect();
+    filtered.sort_by_key(|r| {
+        std::cmp::Reverse(
+            r.finished_at_ms
+                .or(r.started_at_ms)
+                .unwrap_or(r.created_at_ms),
+        )
+    });
+    filtered
+}
+
+/// `session:title` 履歴の実行時間を短く整形する。
+#[must_use]
+pub(crate) fn format_run_duration_ms(run: &ChainRun) -> Option<String> {
+    let start = run.started_at_ms?;
+    let end = run.finished_at_ms?;
+    let ms = end.saturating_sub(start);
+    if ms < 1_000 {
+        Some(format!("{ms}ms"))
+    } else if ms < 60_000 {
+        let tenths = (ms + 50) / 100;
+        Some(format!("{}.{}s", tenths / 10, tenths % 10))
+    } else {
+        let secs = ms / 1_000;
+        Some(format!("{}m{}s", secs / 60, secs % 60))
+    }
+}
+
+/// `session:title` 履歴の経過時刻を短く整形する。
+#[must_use]
+pub(crate) fn format_run_age(run: &ChainRun, now_ms: u64) -> String {
+    let anchor = run
+        .finished_at_ms
+        .or(run.started_at_ms)
+        .unwrap_or(run.created_at_ms);
+    let age_ms = now_ms.saturating_sub(anchor);
+    if age_ms < 60_000 {
+        let secs = age_ms / 1_000;
+        if secs == 0 {
+            "now".to_string()
+        } else {
+            format!("{secs}s 前")
+        }
+    } else if age_ms < 3_600_000 {
+        format!("{}m 前", age_ms / 60_000)
+    } else if age_ms < 86_400_000 {
+        format!("{}h 前", age_ms / 3_600_000)
+    } else {
+        format!("{}d 前", age_ms / 86_400_000)
+    }
+}
+
+/// `ChainRunState` をラベルと pill バリアントへ変換する。
+#[must_use]
+pub(crate) const fn format_chain_state_label(
+    state: &ChainRunState,
+) -> (&'static str, CreoPillVariant) {
+    match state {
+        ChainRunState::Queued => ("Queued", CreoPillVariant::Neutral),
+        ChainRunState::Running { .. } => ("Running", CreoPillVariant::Info),
+        ChainRunState::Reborn { .. } => ("Reborn", CreoPillVariant::Warning),
+        ChainRunState::Succeeded => ("Done", CreoPillVariant::Success),
+        ChainRunState::Failed { .. } => ("Failed", CreoPillVariant::Error),
+        ChainRunState::Cancelled => ("Cancelled", CreoPillVariant::Neutral),
+    }
+}
+
+/// 履歴行の表示対象名（`"Session Title · "` 接頭辞を外す）。
+#[must_use]
+pub(crate) fn clean_title_run_target(label: &str) -> &str {
+    let trimmed = label.trim();
+    trimmed
+        .strip_prefix("Session Title · ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+}
+
+/// World sub-lane 名（表示用）を探す。
+fn find_world_sub_lane_name(state: &SidebarState, target_addr: &str) -> String {
+    if let Some(world_path) = state.activity.world_path.as_deref()
+        && let Some(lanes) = state.lanes_by_repo.get(world_path)
+        && let Some(lane) = lanes.iter().find(|l| l.address.key() == target_addr)
+    {
+        return if is_sub_lane(lane) {
+            lane.address.name.clone()
+        } else {
+            "World Agent".to_string()
+        };
+    }
+    target_addr.to_string()
+}
+
+// ── 描画 ────────────────────────────────────────────────────────────────────────────────────
+
+pub(crate) fn render_world_center(
+    shell: &mut VpShell,
+    window: &mut Window,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let selection = shell.world_panel.selection.clone();
+    match selection {
+        WorldSelection::WorldAgent | WorldSelection::WorldSubLane(_) => {
+            if world_center_matches_active_lane(&shell.ui.sidebar_state, &selection) {
+                super::workspace::render_workspace(shell, window, cx)
+            } else {
+                hide_non_workspace_surfaces(shell, cx);
+                render_world_lane_empty(shell, &selection, cx)
+            }
+        }
+        WorldSelection::BokkaBase => {
+            hide_non_workspace_surfaces(shell, cx);
+            render_bokka_base_page(shell, cx)
+        }
+        WorldSelection::BokkaRole(role) => {
+            hide_non_workspace_surfaces(shell, cx);
+            render_bokka_role_page(shell, role, cx)
+        }
+    }
+}
+
+fn hide_non_workspace_surfaces(shell: &mut VpShell, cx: &mut Context<VpShell>) {
+    shell.board_ui.clear_image_viewer(cx);
+    shell.board_ui.hide_webview();
+    shell.chat_ui.scrolls.sync_inactive(&[]);
+    shell.pane_drag = None;
+}
+
+fn render_world_lane_empty(
+    shell: &VpShell,
+    selection: &WorldSelection,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = shell.creo_theme(cx);
+    let state = &shell.ui.sidebar_state;
+    let world_path = state.activity.world_path.clone().filter(|p| !p.is_empty());
+    let (title, target_address) = match selection {
+        WorldSelection::WorldSubLane(addr) => {
+            (find_world_sub_lane_name(state, addr), Some(addr.clone()))
+        }
+        _ => (
+            super::world_panel::WORLD_LEAD_LABEL.to_string(),
+            resolve_world_root_lane(state)
+                .map(|(_, l)| l.address.key())
+                .or_else(|| Some(format!("world/lane/{}", vp_paths::ROOT_LANE_NAME))),
+        ),
+    };
+
+    let description = if !state.activity.node_online {
+        "Daemon に接続していないため、World Workspace を表示できません。"
+    } else if world_path.is_none() {
+        "World repo がまだ設定・接続されていません。接続が完了するとこの領域に World Agent が表示されます。"
+    } else if resolve_world_root_lane(state).is_none() {
+        "World Agent はまだ起動していません。下のボタンから起動リクエストを送信できます。"
+    } else {
+        "World lane の読み込みを待っています…"
+    };
+
+    let mut actions = div()
+        .flex()
+        .items_center()
+        .gap(logical_px(tokens::SPACING_XS));
+
+    if let (Some(wp), Some(addr)) = (world_path, target_address) {
+        actions = actions.child(
+            CreoButton::new("world-center-start-agent", "World Agent を起動")
+                .variant(CreoButtonVariant::Primary)
+                .size(CreoButtonSize::S)
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    let msg = serde_json::json!({
+                        "t": "lane:restart",
+                        "path": wp,
+                        "address": addr,
+                    })
+                    .to_string();
+                    shell.send_sidebar_ipc(&msg);
+                    cx.notify();
+                })),
+        );
+    }
+
+    actions = actions.child(
+        CreoButton::new("world-center-open-bokka", "Bokka Base を開く")
+            .variant(CreoButtonVariant::Secondary)
+            .size(CreoButtonSize::S)
+            .on_click(cx.listener(|shell, _ev, _win, cx| {
+                shell.select_world_target(WorldSelection::BokkaBase, cx);
+            })),
+    );
+
+    div()
+        .flex_1()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(logical_px(tokens::SPACING_XL))
+        .child(
+            CreoSurface::new()
+                .elevation(SurfaceElevation::Card)
+                .padding(SurfacePadding::L)
+                .map_div(|d| {
+                    d.max_w(logical_px(500.0))
+                        .flex()
+                        .flex_col()
+                        .gap(logical_px(tokens::SPACING_S))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(logical_px(tokens::SPACING_S))
+                        .child(
+                            CreoIcon::new(CreoIconName::Robot)
+                                .size(CreoIconSize::Custom(logical_px(20.0)))
+                                .color(to_hsla(theme.text_secondary)),
+                        )
+                        .child(
+                            div()
+                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_L))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(to_rgba(theme.text_primary))
+                                .child(SharedString::from(title)),
+                        )
+                        .child(
+                            CreoPill::new(world_agent_status_label(false))
+                                .variant(CreoPillVariant::Neutral)
+                                .size(CreoPillSize::S),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                        .text_color(to_rgba(theme.text_secondary))
+                        .child(description),
+                )
+                .child(actions),
+        )
+        .into_any_element()
+}
+
+fn render_bokka_avatar_with_bubble(
+    id: &'static str,
+    shell: &VpShell,
+    overview: &BokkaOverview,
+    theme: &CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> (AnyElement, AnyElement) {
+    let wp = &shell.world_panel;
+    let now = Instant::now();
+    let title = bokka_title_activity(shell);
+    let has_error = wp.last_bokka_error.is_some() || overview.config_error.is_some();
+    let signals = BokkaSignals {
+        resident: overview.resident.as_ref(),
+        sync_in_flight: wp.sync_in_flight,
+        title: &title,
+        poked: wp.is_bokka_poked(now),
+        has_error,
+    };
+    let mood = bokka_mood(&signals);
+    let reduced_motion = cx.creo_reduced_motion();
+    let pose_beat = if reduced_motion { 1 } else { wp.bokka_beat };
+    let pose = bokka_pose(mood, pose_beat);
+    let speech = bokka_speech(&signals, wp.bokka_poke_count.saturating_sub(1));
+    ensure_bokka_tick(shell, mood, cx);
+
+    let avatar = div()
+        .id(id)
+        .flex_shrink_0()
+        .cursor_pointer()
+        .on_click(cx.listener(|shell, _ev, _win, cx| {
+            shell.world_panel.poke_bokka(Instant::now());
+            cx.notify();
+        }))
+        .child(bokka_bot::render_bokka_avatar(mood, pose, theme))
+        .into_any_element();
+
+    let bubble = div()
+        .max_w_full()
+        .px(logical_px(8.0))
+        .py(logical_px(3.0))
+        .rounded(logical_px(tokens::RADIUS_S))
+        .bg(to_rgba(theme.surface_bg_subtle))
+        .border_1()
+        .border_color(to_rgba(if speech.event_linked {
+            theme.brand_primary
+        } else {
+            theme.surface_border_subtle
+        }))
+        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+        .text_color(to_rgba(if speech.event_linked {
+            theme.text_primary
+        } else {
+            theme.text_secondary
+        }))
+        .truncate()
+        .child(SharedString::from(speech.text))
+        .into_any_element();
+
+    (avatar, bubble)
+}
+
+fn render_model_row_card(id: String, row: &ModelRow, theme: &CreoTheme) -> AnyElement {
+    let size_text = if row.bytes > 0 {
+        format_bytes(row.bytes)
+    } else {
+        "—".to_string()
+    };
+    div()
+        .id(SharedString::from(id))
+        .w_full()
+        .px(logical_px(tokens::SPACING_S))
+        .py(logical_px(tokens::SPACING_XS))
+        .rounded(logical_px(tokens::RADIUS_S))
+        .border_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .bg(to_rgba(theme.surface_surface))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(logical_px(tokens::SPACING_S))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .gap(logical_px(1.0))
+                .child(
+                    div()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(to_rgba(theme.text_primary))
+                        .truncate()
+                        .child(SharedString::from(row.name.clone())),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(logical_px(tokens::SPACING_XS))
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .child(SharedString::from(format!("source: {}", row.source)))
+                        .child(SharedString::from("·"))
+                        .child(SharedString::from(size_text)),
+                ),
+        )
+        .child(
+            div().flex_shrink_0().child(
+                CreoPill::new(row.pill.label())
+                    .variant(bokka_model_pill_variant(row.pill))
+                    .size(CreoPillSize::S),
+            ),
+        )
+        .into_any_element()
+}
+
+fn render_bokka_base_page(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
+    let theme = shell.creo_theme(cx);
+    let overview = ensure_bokka_overview_fresh(shell, cx);
+    ensure_title_outcomes(shell, cx);
+    let (avatar, bubble) =
+        render_bokka_avatar_with_bubble("world-center-bokka-avatar", shell, &overview, &theme, cx);
+
+    let resident = overview.resident.as_ref();
+    let resident_dot = bokka_resident_presence(resident);
+    let resident_summary = bokka_resident_summary(resident);
+    let backend_label = resident
+        .map(|s| s.backend.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("none");
+    let sync_in_flight = shell.world_panel.sync_in_flight;
+
+    let header = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(logical_px(tokens::SPACING_M))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_S))
+                .min_w_0()
+                .child(avatar)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .gap(logical_px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(logical_px(tokens::SPACING_XS))
+                                .child(
+                                    div()
+                                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_L))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(to_rgba(theme.text_primary))
+                                        .child(super::world_panel::BOKKA_NODE_LABEL),
+                                )
+                                .child(
+                                    PresenceDot::new("world-center-bokka-dot", resident_dot)
+                                        .diameter(8.0),
+                                )
+                                .child(
+                                    CreoPill::new(SharedString::from(resident_summary))
+                                        .variant(match resident_dot {
+                                            PresenceState::Online => CreoPillVariant::Success,
+                                            PresenceState::Reconnecting => CreoPillVariant::Info,
+                                            PresenceState::Grace => CreoPillVariant::Warning,
+                                            PresenceState::Offline => CreoPillVariant::Neutral,
+                                        })
+                                        .size(CreoPillSize::S),
+                                )
+                                .child(
+                                    CreoPill::new(SharedString::from(format!(
+                                        "backend: {backend_label}"
+                                    )))
+                                    .variant(CreoPillVariant::Neutral)
+                                    .size(CreoPillSize::S),
+                                ),
+                        )
+                        .child(bubble),
+                ),
+        )
+        .child(
+            div().flex_shrink_0().child(
+                CreoButton::new(
+                    "world-center-bokka-sync",
+                    if sync_in_flight { "Sync…" } else { "Sync" },
+                )
+                .variant(if overview.pins_synced {
+                    CreoButtonVariant::Secondary
+                } else {
+                    CreoButtonVariant::Primary
+                })
+                .size(CreoButtonSize::S)
+                .disabled(sync_in_flight)
+                .on_click(cx.listener(|shell, _ev, _win, cx| {
+                    shell.trigger_bokka_sync(cx);
+                })),
+            ),
+        );
+
+    let mut summary_rows = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS));
+
+    let info_line = |label: &'static str, value: String| {
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(logical_px(tokens::SPACING_S))
+            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+            .child(
+                div()
+                    .w(logical_px(110.0))
+                    .flex_shrink_0()
+                    .text_color(to_rgba(theme.text_tertiary))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(to_rgba(theme.text_secondary))
+                    .child(SharedString::from(value)),
+            )
+    };
+
+    if let Some(st) = resident {
+        if let Some(ep) = st.endpoint.as_deref().filter(|s| !s.is_empty()) {
+            summary_rows = summary_rows.child(info_line("Endpoint", ep.to_string()));
+        }
+        if let Some(cm) = st.chat_model.as_deref().filter(|s| !s.is_empty()) {
+            summary_rows = summary_rows.child(info_line("Chat model", cm.to_string()));
+        }
+        if let Some(em) = st.embed_model.as_deref().filter(|s| !s.is_empty()) {
+            summary_rows = summary_rows.child(info_line("Embed model", em.to_string()));
+        }
+        if !st.message.trim().is_empty() {
+            summary_rows = summary_rows.child(info_line("Status message", st.message.clone()));
+        }
+    } else {
+        summary_rows = summary_rows.child(info_line("Endpoint", "未起動".to_string()));
+    }
+    summary_rows = summary_rows.child(info_line(
+        "Config",
+        overview.config_path.display().to_string(),
+    ));
+    if !overview.models_dir.as_os_str().is_empty() {
+        summary_rows = summary_rows.child(info_line(
+            "Models dir",
+            overview.models_dir.display().to_string(),
+        ));
+    }
+
+    let mut summary_card = CreoSurface::new()
+        .elevation(SurfaceElevation::Card)
+        .padding(SurfacePadding::M)
+        .map_div(|d| {
+            d.w_full()
+                .flex()
+                .flex_col()
+                .gap(logical_px(tokens::SPACING_XS))
+        })
+        .child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(to_rgba(theme.text_primary))
+                .child("基地ステータス"),
+        )
+        .child(summary_rows);
+
+    if let Some(err) = shell
+        .world_panel
+        .last_bokka_error
+        .as_deref()
+        .or(overview.config_error.as_deref())
+    {
+        summary_card = summary_card.child(
+            div()
+                .mt(logical_px(tokens::SPACING_XS))
+                .px(logical_px(tokens::SPACING_S))
+                .py(logical_px(tokens::SPACING_XS))
+                .rounded(logical_px(tokens::RADIUS_S))
+                .border_1()
+                .border_color(to_rgba(theme.surface_border_subtle))
+                .bg(to_rgba(theme.surface_bg_subtle))
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    CreoIcon::new(CreoIconName::Warning)
+                        .size(CreoIconSize::Xs)
+                        .color(to_hsla(theme.text_secondary)),
+                )
+                .child(
+                    div()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .text_color(to_rgba(theme.text_primary))
+                        .child(SharedString::from(err.to_string())),
+                ),
+        );
+    }
+
+    // 配下のボッカ一覧カード
+    let role_states = overview.role_states();
+    let naming_enabled = role_states.is_enabled(BokkaRole::SessionNaming);
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+
+    let mut roles_grid = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_S));
+    for role in BokkaRole::ALL {
+        let checked = role_states.is_enabled(role);
+        let switch_disabled = role == BokkaRole::TopicShift && !naming_enabled;
+        let status_label = bokka_role_status_label(role, role_states);
+        let status_variant = bokka_role_status_variant(role, role_states);
+        let role_dot = bokka_role_presence(role, role_states, resident);
+        let model_label = bokka_role_assigned_model(role, resident).unwrap_or("未割当");
+        let latest_line = match role {
+            BokkaRole::SessionNaming => match bokka_title_activity(shell) {
+                bokka_bot::TitleActivity::Naming { target } => format!("命名中: {target}"),
+                bokka_bot::TitleActivity::JustNamed {
+                    target,
+                    title,
+                    ago_secs,
+                } => format!("直近: {target} → 「{title}」（{ago_secs}s 前）"),
+                bokka_bot::TitleActivity::Quiet => {
+                    let count = filter_session_title_runs(&shell.rrail_ui.chains.runs).len();
+                    if count > 0 {
+                        format!("履歴 {count} 件")
+                    } else {
+                        "待機中".to_string()
+                    }
+                }
+            },
+            BokkaRole::TopicShift => {
+                if !naming_enabled && checked {
+                    "セッションの命名が OFF のため休止中".to_string()
+                } else if checked {
+                    "話題変化の検知待機中".to_string()
+                } else {
+                    "停止中".to_string()
+                }
+            }
+        };
+
+        let weak = cx.weak_entity();
+        let switch_id = SharedString::from(format!("world-center-role-switch-{}", role.id()));
+        let card_id = SharedString::from(format!("world-center-role-card-{}", role.id()));
+
+        let role_card = CreoSurface::new()
+            .elevation(SurfaceElevation::Card)
+            .padding(SurfacePadding::M)
+            .map_div(|d| {
+                d.w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(logical_px(tokens::SPACING_M))
+                    .hover(move |s| s.bg(hover_bg))
+            })
+            .child(
+                div()
+                    .id(card_id)
+                    .flex_1()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        shell.select_world_target(WorldSelection::BokkaRole(role), cx);
+                    }))
+                    .flex()
+                    .flex_col()
+                    .gap(logical_px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(logical_px(tokens::SPACING_XS))
+                            .child(
+                                PresenceDot::new(
+                                    SharedString::from(format!(
+                                        "world-center-role-dot-{}",
+                                        role.id()
+                                    )),
+                                    role_dot,
+                                )
+                                .diameter(8.0),
+                            )
+                            .child(
+                                div()
+                                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(to_rgba(theme.text_primary))
+                                    .child(bokka_role_node_label(role)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                                    .text_color(to_rgba(theme.text_tertiary))
+                                    .child(role.label_ja()),
+                            )
+                            .child(
+                                CreoPill::new(status_label)
+                                    .variant(status_variant)
+                                    .size(CreoPillSize::S),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(logical_px(tokens::SPACING_S))
+                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                            .text_color(to_rgba(theme.text_secondary))
+                            .child(SharedString::from(format!("model: {model_label}")))
+                            .child(SharedString::from("·"))
+                            .child(SharedString::from(latest_line)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(logical_px(tokens::SPACING_S))
+                    .child(
+                        CreoSwitch::new(switch_id, checked)
+                            .size(CreoSwitchSize::S)
+                            .disabled(switch_disabled)
+                            .on_change(move |next, _win, cx| {
+                                let next_val = *next;
+                                let _ = weak.update(cx, |shell, cx| {
+                                    shell.toggle_bokka_role(role, next_val, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        CreoIcon::new(CreoIconName::ChevronRight)
+                            .size(CreoIconSize::Xs)
+                            .color(to_hsla(theme.text_tertiary)),
+                    ),
+            );
+        roles_grid = roles_grid.child(role_card);
+    }
+
+    let roles_section = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(to_rgba(theme.text_primary))
+                .child("配下のボッカ"),
+        )
+        .child(roles_grid);
+
+    // モデル棚
+    let (chat_models, embed_models) = split_models_by_kind(&overview.models);
+    let mut shelf_body = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_S));
+    if overview.models.is_empty() {
+        shelf_body = shelf_body.child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child("モデルが未配置です（Sync で既定モデルを荷揚げします）"),
+        );
+    } else {
+        if !chat_models.is_empty() {
+            let mut group = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    div()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(to_rgba(theme.text_secondary))
+                        .child(SharedString::from(format!(
+                            "Chat モデル ({})",
+                            chat_models.len()
+                        ))),
+                );
+            for (idx, row) in chat_models.iter().enumerate() {
+                group = group.child(render_model_row_card(
+                    format!("world-center-model-chat-{idx}"),
+                    row,
+                    &theme,
+                ));
+            }
+            shelf_body = shelf_body.child(group);
+        }
+        if !embed_models.is_empty() {
+            let mut group = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    div()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(to_rgba(theme.text_secondary))
+                        .child(SharedString::from(format!(
+                            "Embedding モデル ({})",
+                            embed_models.len()
+                        ))),
+                );
+            for (idx, row) in embed_models.iter().enumerate() {
+                group = group.child(render_model_row_card(
+                    format!("world-center-model-embed-{idx}"),
+                    row,
+                    &theme,
+                ));
+            }
+            shelf_body = shelf_body.child(group);
+        }
+    }
+
+    let models_card = CreoSurface::new()
+        .elevation(SurfaceElevation::Card)
+        .padding(SurfacePadding::M)
+        .map_div(|d| {
+            d.w_full()
+                .flex()
+                .flex_col()
+                .gap(logical_px(tokens::SPACING_S))
+        })
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(logical_px(tokens::SPACING_XS))
+                        .child(
+                            CreoIcon::new(CreoIconName::Cpu)
+                                .size(CreoIconSize::S)
+                                .color(to_hsla(theme.text_secondary)),
+                        )
+                        .child(
+                            div()
+                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(to_rgba(theme.text_primary))
+                                .child(SharedString::from(format!(
+                                    "モデル棚 ({})",
+                                    overview.models.len()
+                                ))),
+                        ),
+                )
+                .child(
+                    CreoPill::new(if overview.pins_synced {
+                        "同期済み"
+                    } else {
+                        "未同期あり"
+                    })
+                    .variant(if overview.pins_synced {
+                        CreoPillVariant::Success
+                    } else {
+                        CreoPillVariant::Warning
+                    })
+                    .size(CreoPillSize::S),
+                ),
+        )
+        .child(shelf_body);
+
+    CreoScrollList::new("world-center-bokka-base-scroll")
+        .gap(CreoListGap::M)
+        .padding(SurfacePadding::L)
+        .track_scroll(&shell.world_center.base_scroll)
+        .children(vec![
+            header.into_any_element(),
+            summary_card.into_any_element(),
+            roles_section.into_any_element(),
+            models_card.into_any_element(),
+        ])
+        .into_any_element()
+}
+
+fn render_bokka_role_page(
+    shell: &VpShell,
+    role: BokkaRole,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = shell.creo_theme(cx);
+    let overview = ensure_bokka_overview_fresh(shell, cx);
+    ensure_title_outcomes(shell, cx);
+    if role == BokkaRole::SessionNaming {
+        super::world_panel::ensure_title_history_outcomes(shell, cx);
+    }
+
+    let role_states = overview.role_states();
+    let naming_enabled = role_states.is_enabled(BokkaRole::SessionNaming);
+    let checked = role_states.is_enabled(role);
+    let switch_disabled = role == BokkaRole::TopicShift && !naming_enabled;
+    let status_label = bokka_role_status_label(role, role_states);
+    let status_variant = bokka_role_status_variant(role, role_states);
+    let resident = overview.resident.as_ref();
+    let role_dot = bokka_role_presence(role, role_states, resident);
+    let model_label = bokka_role_assigned_model(role, resident).unwrap_or("未割当");
+    let latency_label = resident
+        .and_then(|s| s.latency_ms)
+        .map_or_else(|| "—".to_string(), |ms| format!("{ms}ms"));
+
+    let (avatar, bubble) =
+        render_bokka_avatar_with_bubble("world-center-role-avatar", shell, &overview, &theme, cx);
+
+    let breadcrumb = div()
+        .flex()
+        .items_center()
+        .gap(logical_px(tokens::SPACING_XS))
+        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+        .child(
+            div()
+                .id("world-center-breadcrumb-base")
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(logical_px(3.0))
+                .text_color(to_rgba(theme.text_secondary))
+                .hover(move |s| s.text_color(to_rgba(theme.text_primary)))
+                .on_click(cx.listener(|shell, _ev, _win, cx| {
+                    shell.select_world_target(WorldSelection::BokkaBase, cx);
+                }))
+                .child(
+                    CreoIcon::new(CreoIconName::ArrowLeft)
+                        .size(CreoIconSize::Xs)
+                        .color(to_hsla(theme.text_secondary)),
+                )
+                .child(super::world_panel::BOKKA_NODE_LABEL),
+        )
+        .child(
+            CreoIcon::new(CreoIconName::ChevronRight)
+                .size(CreoIconSize::Xs)
+                .color(to_hsla(theme.text_tertiary)),
+        )
+        .child(
+            div()
+                .text_color(to_rgba(theme.text_primary))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .child(bokka_role_node_label(role)),
+        );
+
+    let weak = cx.weak_entity();
+    let switch_id = SharedString::from(format!("world-center-detail-switch-{}", role.id()));
+    let header = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(logical_px(tokens::SPACING_M))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_S))
+                .min_w_0()
+                .child(avatar)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .gap(logical_px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(logical_px(tokens::SPACING_XS))
+                                .child(
+                                    div()
+                                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_L))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(to_rgba(theme.text_primary))
+                                        .child(bokka_role_node_label(role)),
+                                )
+                                .child(
+                                    PresenceDot::new("world-center-detail-dot", role_dot)
+                                        .diameter(8.0),
+                                )
+                                .child(
+                                    CreoPill::new(status_label)
+                                        .variant(status_variant)
+                                        .size(CreoPillSize::S),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                                .text_color(to_rgba(theme.text_tertiary))
+                                .child(role.label_ja()),
+                        )
+                        .child(bubble),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_S))
+                .child(
+                    div()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .text_color(to_rgba(theme.text_secondary))
+                        .child(if checked { "有効" } else { "無効" }),
+                )
+                .child(
+                    CreoSwitch::new(switch_id, checked)
+                        .size(CreoSwitchSize::S)
+                        .disabled(switch_disabled)
+                        .on_change(move |next, _win, cx| {
+                            let next_val = *next;
+                            let _ = weak.update(cx, |shell, cx| {
+                                shell.toggle_bokka_role(role, next_val, cx);
+                            });
+                        }),
+                ),
+        );
+
+    let mut info_card = CreoSurface::new()
+        .elevation(SurfaceElevation::Card)
+        .padding(SurfacePadding::M)
+        .map_div(|d| {
+            d.w_full()
+                .flex()
+                .flex_col()
+                .gap(logical_px(tokens::SPACING_S))
+        })
+        .child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                .text_color(to_rgba(theme.text_secondary))
+                .child(bokka_role_description(role)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(logical_px(tokens::SPACING_M))
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(logical_px(tokens::SPACING_XS))
+                        .child(
+                            div()
+                                .text_color(to_rgba(theme.text_tertiary))
+                                .child("担当モデル:"),
+                        )
+                        .child(
+                            div()
+                                .text_color(to_rgba(theme.text_primary))
+                                .child(SharedString::from(model_label.to_string())),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(logical_px(tokens::SPACING_XS))
+                        .child(
+                            div()
+                                .text_color(to_rgba(theme.text_tertiary))
+                                .child("レイテンシ:"),
+                        )
+                        .child(
+                            div()
+                                .text_color(to_rgba(theme.text_primary))
+                                .child(SharedString::from(latency_label)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(logical_px(tokens::SPACING_XS))
+                        .child(
+                            div()
+                                .text_color(to_rgba(theme.text_tertiary))
+                                .child("常駐状態:"),
+                        )
+                        .child(
+                            div()
+                                .text_color(to_rgba(theme.text_primary))
+                                .child(SharedString::from(bokka_resident_summary(resident))),
+                        ),
+                ),
+        );
+
+    if checked && !role_states.is_effective(role) {
+        info_card = info_card.child(
+            div()
+                .px(logical_px(tokens::SPACING_S))
+                .py(logical_px(tokens::SPACING_XS))
+                .rounded(logical_px(tokens::RADIUS_S))
+                .bg(to_rgba(theme.surface_bg_subtle))
+                .border_1()
+                .border_color(to_rgba(theme.surface_border_subtle))
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_secondary))
+                .child("セッションの命名（Session Title）が OFF のため、現在は休止中です。"),
+        );
+    }
+
+    let body_section = match role {
+        BokkaRole::SessionNaming => render_session_title_history_card(shell, &theme, cx),
+        BokkaRole::TopicShift => render_topic_watch_standby_card(role_states, resident, &theme),
+    };
+
+    CreoScrollList::new("world-center-bokka-role-scroll")
+        .gap(CreoListGap::M)
+        .padding(SurfacePadding::L)
+        .track_scroll(&shell.world_center.role_scroll)
+        .children(vec![
+            breadcrumb.into_any_element(),
+            header.into_any_element(),
+            info_card.into_any_element(),
+            body_section,
+        ])
+        .into_any_element()
+}
+
+fn render_session_title_history_card(
+    shell: &VpShell,
+    theme: &CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let now_ms = vp_chains::run::now_ms();
+    let runs = filter_session_title_runs(&shell.rrail_ui.chains.runs);
+    let shown: Vec<&ChainRun> = runs.into_iter().take(30).collect();
+
+    let mut list = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS));
+
+    if shown.is_empty() {
+        list = list.child(
+            div()
+                .py(logical_px(tokens::SPACING_M))
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child("session:title の実行履歴はまだありません。"),
+        );
+    } else {
+        for (idx, run) in shown.iter().enumerate() {
+            let (state_label, state_variant) = format_chain_state_label(&run.state);
+            let target = clean_title_run_target(&run.label).to_string();
+            let outcome_text = match shell.world_panel.title_outcome(&run.run_id) {
+                Some(TitleOutcome::Applied(t)) => format!("→ {t}"),
+                Some(TitleOutcome::NotApplied) => "変更なし / スキップ".to_string(),
+                None => match run.state {
+                    ChainRunState::Running { .. } => "命名中…".to_string(),
+                    ChainRunState::Reborn { .. } => "一時停止中".to_string(),
+                    ChainRunState::Queued => "待機中".to_string(),
+                    ChainRunState::Failed { ref error, .. } => error.clone(),
+                    _ => "—".to_string(),
+                },
+            };
+            let duration_text = format_run_duration_ms(run).unwrap_or_else(|| "—".to_string());
+            let age_text = format_run_age(run, now_ms);
+
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("bokka-title-run-{idx}")))
+                    .w_full()
+                    .px(logical_px(tokens::SPACING_S))
+                    .py(logical_px(tokens::SPACING_XS))
+                    .rounded(logical_px(tokens::RADIUS_S))
+                    .border_1()
+                    .border_color(to_rgba(theme.surface_border_subtle))
+                    .bg(to_rgba(theme.surface_surface))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(logical_px(tokens::SPACING_S))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(logical_px(tokens::SPACING_XS))
+                            .min_w_0()
+                            .child(
+                                CreoPill::new(state_label)
+                                    .variant(state_variant)
+                                    .size(CreoPillSize::S),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .gap(logical_px(1.0))
+                                    .child(
+                                        div()
+                                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(to_rgba(theme.text_primary))
+                                            .truncate()
+                                            .child(SharedString::from(target)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(logical_px(10.0))
+                                            .text_color(to_rgba(theme.text_secondary))
+                                            .truncate()
+                                            .child(SharedString::from(outcome_text)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(logical_px(tokens::SPACING_S))
+                            .text_size(logical_px(10.0))
+                            .text_color(to_rgba(theme.text_tertiary))
+                            .child(SharedString::from(duration_text))
+                            .child(SharedString::from(age_text)),
+                    ),
+            );
+        }
+    }
+
+    CreoSurface::new()
+        .elevation(SurfaceElevation::Card)
+        .padding(SurfacePadding::M)
+        .map_div(|d| {
+            d.w_full()
+                .flex()
+                .flex_col()
+                .gap(logical_px(tokens::SPACING_S))
+        })
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(to_rgba(theme.text_primary))
+                        .child(SharedString::from(format!(
+                            "稼働ログ / 実行履歴 ({})",
+                            shown.len()
+                        ))),
+                )
+                .child(
+                    CreoButton::new("world-center-title-refresh", "更新")
+                        .variant(CreoButtonVariant::Ghost)
+                        .size(CreoButtonSize::S)
+                        .on_click(cx.listener(|shell, _ev, _win, cx| {
+                            shell.refresh_chain_runs(cx);
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(list)
+        .into_any_element()
+}
+
+fn render_topic_watch_standby_card(
+    role_states: RoleStates,
+    resident: Option<&ResidentStatus>,
+    theme: &CreoTheme,
+) -> AnyElement {
+    let message = if !role_states.is_enabled(BokkaRole::TopicShift) {
+        "Topic Watch は OFF です。右上のスイッチを ON にすると、会話の話題変化の監視待機に戻ります。"
+    } else if !role_states.is_effective(BokkaRole::TopicShift) {
+        "Session Title が OFF のため、Topic Watch は現在休止中です。"
+    } else if resident.is_some_and(|s| s.state == ResidentState::Ready) {
+        "常駐推論が Ready です。会話の流れが大きく変わったタイミングで Session Title と連携します。"
+    } else {
+        "常駐推論の起動・準備待ちです。Bokka Base の Sync / 起動状態を確認してください。"
+    };
+
+    let embed_note = bokka_role_assigned_model(BokkaRole::TopicShift, resident).map_or_else(
+        || "埋め込みモデル: 未割当（Bokka Base のモデル棚で確認できます）".to_string(),
+        |m| format!("埋め込みモデル: {m}"),
+    );
+
+    CreoSurface::new()
+        .elevation(SurfaceElevation::Card)
+        .padding(SurfacePadding::M)
+        .map_div(|d| {
+            d.w_full()
+                .flex()
+                .flex_col()
+                .gap(logical_px(tokens::SPACING_XS))
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    CreoIcon::new(CreoIconName::Compass)
+                        .size(CreoIconSize::S)
+                        .color(to_hsla(theme.text_secondary)),
+                )
+                .child(
+                    div()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(to_rgba(theme.text_primary))
+                        .child("待機ステータス"),
+                ),
+        )
+        .child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                .text_color(to_rgba(theme.text_secondary))
+                .child(message),
+        )
+        .child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child(SharedString::from(embed_note)),
+        )
+        .into_any_element()
+}
+
+/// 履歴テーブル用にまだ未読の `session:title` 成功 run を抽出する（新しい順・最大 `limit` 件）。
+#[must_use]
+pub(crate) fn title_history_runs_needing_outcome<'a>(
+    runs: &'a [ChainRun],
+    known: &std::collections::HashMap<String, TitleOutcome>,
+    limit: usize,
+) -> Vec<&'a ChainRun> {
+    filter_session_title_runs(runs)
+        .into_iter()
+        .take(limit)
+        .filter(|r| matches!(r.state, ChainRunState::Succeeded))
+        .filter(|r| !known.contains_key(&r.run_id))
+        .collect()
+}
+
+/// 消えた run のキャッシュを捨てながら新しい結果を反映するための helper。
+pub(crate) fn retain_and_extend_title_outcomes(
+    outcomes: &mut std::collections::HashMap<String, TitleOutcome>,
+    live_runs: &[ChainRun],
+    found: Vec<(String, TitleOutcome)>,
+) {
+    let live: HashSet<&str> = live_runs.iter().map(|r| r.run_id.as_str()).collect();
+    outcomes.retain(|id, _| live.contains(id.as_str()));
+    outcomes.extend(found);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon_wire::LaneInfo;
+
+    fn make_lane(repo: &str, name: &str) -> LaneInfo {
+        serde_json::from_value(serde_json::json!({
+            "address": {"repo": repo, "name": name, "key": format!("{repo}/lane/{name}")}
+        }))
+        .unwrap()
+    }
+
+    fn make_state_with_world_and_repo() -> SidebarState {
+        let mut state = SidebarState::default();
+        state.activity.world_path = Some("/world".into());
+        state.lanes_by_repo.insert(
+            "/world".into(),
+            vec![make_lane("world", "lead"), make_lane("world", "scout")],
+        );
+        state.lanes_by_repo.insert(
+            "/repo-a".into(),
+            vec![make_lane("repo-a", "lead"), make_lane("repo-a", "feat")],
+        );
+        state
+    }
+
+    fn make_run(
+        id: &str,
+        chain_id: &str,
+        state: ChainRunState,
+        started: u64,
+        finished: u64,
+    ) -> ChainRun {
+        ChainRun {
+            version: 1,
+            run_id: id.into(),
+            chain_id: chain_id.into(),
+            label: "Session Title · repo/lane/feat#1".into(),
+            repo_root: std::path::PathBuf::from("/repo"),
+            slot: "s".into(),
+            detached: false,
+            phases: Vec::new(),
+            state,
+            created_at_ms: started,
+            started_at_ms: Some(started),
+            phase_started_at_ms: Some(started),
+            finished_at_ms: Some(finished),
+            worker_pid: None,
+            launchd_label: None,
+            log_path: None,
+            notify_to: None,
+            lease_until_ms: None,
+            links: Vec::new(),
+            resume_at: None,
+            resumed_at_ms: None,
+            link_depth: 0,
+            trace: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn world_selection_defaults_to_world_agent_and_role_labels_match_spec() {
+        assert_eq!(WorldSelection::default(), WorldSelection::WorldAgent);
+        assert_eq!(
+            bokka_role_node_label(BokkaRole::SessionNaming),
+            "Session Title"
+        );
+        assert_eq!(bokka_role_node_label(BokkaRole::TopicShift), "Topic Watch");
+    }
+
+    #[test]
+    fn is_world_lane_and_matching_prevent_repo_lane_leakage_into_world_center() {
+        let mut state = make_state_with_world_and_repo();
+        assert!(is_world_lane_in(&state, "/world", "world/lane/lead"));
+        assert!(is_world_lane_in(&state, "/world", "world/lane/scout"));
+        assert!(!is_world_lane_in(&state, "/repo-a", "repo-a/lane/feat"));
+
+        // Repo lane が active のまま WorldAgent を描いてはいけない
+        state.active_lane_address = Some("repo-a/lane/feat".into());
+        assert!(!world_center_matches_active_lane(
+            &state,
+            &WorldSelection::WorldAgent
+        ));
+
+        // World root が active なら WorldAgent と一致、sub-lane とは不一致
+        state.active_lane_address = Some("world/lane/lead".into());
+        assert!(world_center_matches_active_lane(
+            &state,
+            &WorldSelection::WorldAgent
+        ));
+        assert!(!world_center_matches_active_lane(
+            &state,
+            &WorldSelection::WorldSubLane("world/lane/scout".into())
+        ));
+        assert!(!world_center_matches_active_lane(
+            &state,
+            &WorldSelection::BokkaBase
+        ));
+        assert!(!world_center_matches_active_lane(
+            &state,
+            &WorldSelection::BokkaRole(BokkaRole::SessionNaming)
+        ));
+
+        // World sub-lane が active ならその WorldSubLane とだけ一致
+        state.active_lane_address = Some("world/lane/scout".into());
+        assert!(world_center_matches_active_lane(
+            &state,
+            &WorldSelection::WorldSubLane("world/lane/scout".into())
+        ));
+        assert!(!world_center_matches_active_lane(
+            &state,
+            &WorldSelection::WorldAgent
+        ));
+    }
+
+    #[test]
+    fn world_section_transition_separates_lanes_and_world_selections() {
+        let mut state = make_state_with_world_and_repo();
+        state.active_lane_address = Some("repo-a/lane/feat".into());
+
+        // Lanes -> World (WorldAgent): Repo lane を記憶し、World root を選択
+        let enter_agent = plan_world_section_transition(
+            false,
+            false,
+            true,
+            false,
+            &state,
+            &WorldSelection::WorldAgent,
+            None,
+        );
+        assert_eq!(
+            enter_agent.save_lanes_last,
+            Some(PinLaneTarget {
+                path: "/repo-a".into(),
+                address: "repo-a/lane/feat".into(),
+            })
+        );
+        assert_eq!(
+            enter_agent.select_lane,
+            Some(PinLaneTarget {
+                path: "/world".into(),
+                address: "world/lane/lead".into(),
+            })
+        );
+        assert!(enter_agent.corrected_selection.is_none());
+
+        // Lanes -> World (BokkaBase): Repo lane を記憶し、lane:select は送らない
+        let enter_base = plan_world_section_transition(
+            false,
+            false,
+            true,
+            false,
+            &state,
+            &WorldSelection::BokkaBase,
+            None,
+        );
+        assert_eq!(
+            enter_base.save_lanes_last,
+            Some(PinLaneTarget {
+                path: "/repo-a".into(),
+                address: "repo-a/lane/feat".into(),
+            })
+        );
+        assert!(enter_base.select_lane.is_none());
+        assert!(enter_base.refresh_chains);
+
+        // 消えた sub-lane を指していた場合は WorldAgent へ補正
+        let enter_stale_sub = plan_world_section_transition(
+            false,
+            false,
+            true,
+            false,
+            &state,
+            &WorldSelection::WorldSubLane("world/lane/gone".into()),
+            None,
+        );
+        assert_eq!(
+            enter_stale_sub.corrected_selection,
+            Some(WorldSelection::WorldAgent)
+        );
+        assert_eq!(
+            enter_stale_sub.select_lane,
+            Some(PinLaneTarget {
+                path: "/world".into(),
+                address: "world/lane/lead".into(),
+            })
+        );
+
+        // World -> Lanes: 記憶していた Repo lane に戻す
+        state.active_lane_address = Some("world/lane/lead".into());
+        let saved_repo = PinLaneTarget {
+            path: "/repo-a".into(),
+            address: "repo-a/lane/feat".into(),
+        };
+        let back = plan_world_section_transition(
+            true,
+            false,
+            false,
+            true,
+            &state,
+            &WorldSelection::WorldAgent,
+            Some(&saved_repo),
+        );
+        assert_eq!(back.select_lane, Some(saved_repo.clone()));
+
+        // Devices -> World: active_lane_address が空でも記憶を上書きしない
+        state.active_lane_address = None;
+        let from_devices = plan_world_section_transition(
+            false,
+            true,
+            true,
+            false,
+            &state,
+            &WorldSelection::BokkaBase,
+            Some(&saved_repo),
+        );
+        assert!(from_devices.save_lanes_last.is_none());
+    }
+
+    #[test]
+    fn role_status_and_presence_reflect_dependency_and_resident_state() {
+        let mut ready = ResidentStatus::new(ResidentState::Ready, "llama-server", "ok");
+        ready.chat_model = Some("plamo-2-1b".into());
+        ready.embed_model = Some("plamo-embed-1b".into());
+
+        let all_on = RoleStates::default();
+        assert_eq!(
+            bokka_role_status_label(BokkaRole::SessionNaming, all_on),
+            "ON"
+        );
+        assert_eq!(bokka_role_status_label(BokkaRole::TopicShift, all_on), "ON");
+        assert_eq!(
+            bokka_role_presence(BokkaRole::SessionNaming, all_on, Some(&ready)),
+            PresenceState::Online
+        );
+        assert_eq!(
+            bokka_role_assigned_model(BokkaRole::SessionNaming, Some(&ready)),
+            Some("plamo-2-1b")
+        );
+        assert_eq!(
+            bokka_role_assigned_model(BokkaRole::TopicShift, Some(&ready)),
+            Some("plamo-embed-1b")
+        );
+
+        let naming_off = RoleStates {
+            session_naming: false,
+            topic_shift: true,
+        };
+        assert_eq!(
+            bokka_role_status_label(BokkaRole::SessionNaming, naming_off),
+            "OFF"
+        );
+        assert_eq!(
+            bokka_role_status_label(BokkaRole::TopicShift, naming_off),
+            "休止"
+        );
+        assert_eq!(
+            bokka_role_presence(BokkaRole::TopicShift, naming_off, Some(&ready)),
+            PresenceState::Offline
+        );
+    }
+
+    #[test]
+    fn split_models_and_session_title_history_helpers_work_cleanly() {
+        use vp_bokka::overview::ModelPill;
+        let models = vec![
+            ModelRow {
+                name: "pfnet/plamo-2-1b".into(),
+                repo_id: Some("pfnet/plamo-2-1b".into()),
+                pill: ModelPill::Active,
+                bytes: 1_000,
+                source: "pin".into(),
+            },
+            ModelRow {
+                name: "pfnet/plamo-embedding-1b".into(),
+                repo_id: Some("pfnet/plamo-embedding-1b".into()),
+                pill: ModelPill::Synced,
+                bytes: 2_000,
+                source: "pin".into(),
+            },
+        ];
+        let (chat, embed) = split_models_by_kind(&models);
+        assert_eq!(chat.len(), 1);
+        assert_eq!(embed.len(), 1);
+        assert_eq!(chat[0].name, "pfnet/plamo-2-1b");
+        assert_eq!(embed[0].name, "pfnet/plamo-embedding-1b");
+
+        let runs = vec![
+            make_run(
+                "old",
+                bokka_bot::TITLE_CHAIN_ID,
+                ChainRunState::Succeeded,
+                1_000,
+                2_250,
+            ),
+            make_run("other", "app:swap", ChainRunState::Succeeded, 5_000, 6_000),
+            make_run(
+                "new",
+                bokka_bot::TITLE_CHAIN_ID,
+                ChainRunState::Succeeded,
+                10_000,
+                10_420,
+            ),
+        ];
+        let filtered = filter_session_title_runs(&runs);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].run_id, "new");
+        assert_eq!(filtered[1].run_id, "old");
+        assert_eq!(format_run_duration_ms(filtered[0]), Some("420ms".into()));
+        assert_eq!(format_run_duration_ms(filtered[1]), Some("1.3s".into()));
+        assert_eq!(format_run_age(filtered[0], 10_420), "now");
+        assert_eq!(format_run_age(filtered[0], 70_420), "1m 前");
+        assert_eq!(
+            clean_title_run_target("Session Title · vp/lane/lead#1"),
+            "vp/lane/lead#1"
+        );
+    }
+}
