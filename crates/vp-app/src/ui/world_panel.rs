@@ -8,7 +8,7 @@
 //!      - **`Bokka Chat`**（対話常駐型、`WorldSelection::BokkaChat`）
 //!      - **`Session Title`**（`BokkaRole::SessionNaming`）
 //!      - **`Topic Watch`**（`BokkaRole::TopicShift`）
-//!    - モデル棚・Sync・役割トグル・実行履歴は World Center（[`super::world_center`]）へ集約し、
+//!    - モデル一覧・Sync・役割トグル・実行履歴は World Center（[`super::world_center`]）へ集約し、
 //!      サイドバーは軽量なナビゲーションツリーに保つ。
 //! 2. **`Hub`**: Header right `接続数/総数` counter and a collapsible `@組織 → #場所 → 接続ノード`
 //!    ground-tone hierarchy tree (never guessing unauthorized org/place metadata).
@@ -94,8 +94,6 @@ pub(crate) const WORLD_TREE_GUTTER_PX: f32 =
     WORLD_TREE_TRUNK_X_PX + (TREE_LEVEL_GUTTER_PX - TREE_L2_TRUNK_X);
 
 const BOKKA_OVERVIEW_TTL: Duration = Duration::from_secs(4);
-const BOKKA_SYNC_CHAIN_ID: &str = "bokka:sync";
-const BOKKA_SYNC_LEASE_SECS: u64 = 600;
 const UNASSIGNED_ORG_LABEL: &str = "@未設定";
 const UNASSIGNED_PLACE_LABEL: &str = "#未設定";
 
@@ -176,6 +174,10 @@ impl WorldPanelState {
         self.overview_cache
             .borrow_mut()
             .record_ok(overview, Instant::now());
+    }
+
+    pub(crate) fn invalidate_overview(&self) {
+        self.overview_cache.borrow_mut().fetched_at = None;
     }
 
     pub(crate) fn title_outcome(&self, run_id: &str) -> Option<TitleOutcome> {
@@ -726,10 +728,12 @@ impl VpShell {
         cx: &mut Context<Self>,
     ) {
         let rt = self.runtime.rt_handle.clone();
+        let lock = Arc::clone(&self.bokka_models.config_write_lock);
         self.world_panel.last_bokka_error = None;
         cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn_blocking(move || -> Result<BokkaOverview, String> {
+            let res = async {
+                let _guard = lock.lock().await;
+                rt.spawn_blocking(move || -> Result<BokkaOverview, String> {
                     let env = vp_bokka::BokkaEnv::from_env().map_err(|e| e.to_string())?;
                     vp_bokka::set_role_enabled(&env.config_path, role, enabled)
                         .map_err(|e| e.to_string())?;
@@ -743,7 +747,9 @@ impl VpShell {
                 })
                 .await
                 .map_err(|e| e.to_string())
-                .and_then(|r| r);
+                .and_then(|r| r)
+            }
+            .await;
             let _ = this.update(cx, |shell, cx| {
                 match res {
                     Ok(ov) => shell.world_panel.set_overview(ov),
@@ -756,110 +762,7 @@ impl VpShell {
     }
 
     pub(crate) fn trigger_bokka_sync(&mut self, cx: &mut Context<Self>) {
-        if self.world_panel.sync_in_flight {
-            return;
-        }
-        self.world_panel.sync_in_flight = true;
-        self.world_panel.last_bokka_error = None;
-        let rt = self.runtime.rt_handle.clone();
-        let repo_root = self
-            .rrail_ui
-            .chains
-            .entries_repo
-            .clone()
-            .or_else(|| {
-                self.ui
-                    .sidebar_state
-                    .activity
-                    .world_path
-                    .as_deref()
-                    .map(PathBuf::from)
-            })
-            .unwrap_or_else(vp_paths::vp_state_dir);
-
-        cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn(async move {
-                    let bokka = vp_bokka::Bokka::from_env().map_err(|e| e.to_string())?;
-                    // pin がまだ 1 件も無ければ既定 4 モデルを初期化する（役割の ON/OFF は保持される）。
-                    let _ = bokka.init(false).map_err(|e| e.to_string())?;
-
-                    let store = vp_chains::ChainStore::from_env();
-                    let begun = vp_chains::driver::begin_external(
-                        &store,
-                        &repo_root,
-                        vp_chains::driver::BeginRequest {
-                            chain_id: BOKKA_SYNC_CHAIN_ID.to_string(),
-                            label: Some("Bokka Base · Sync".to_string()),
-                            phases: vec!["Check Pins".into(), "Sync Models".into()],
-                            slot: Some("bokka-sync".to_string()),
-                            ttl_secs: Some(BOKKA_SYNC_LEASE_SECS),
-                            notify_to: None,
-                            max_rounds: None,
-                        },
-                    )
-                    .ok();
-
-                    if let Some(ref run) = begun {
-                        let _ = vp_chains::driver::step_external(
-                            &store,
-                            &run.run_id,
-                            None,
-                            Some("pin 済みモデルを Bokka Base へ同期しています"),
-                            Some(BOKKA_SYNC_LEASE_SECS),
-                        );
-                    }
-
-                    match bokka.sync(false).await {
-                        Ok(report) => {
-                            let summary = format!("{} モデル同期完了", report.models.len());
-                            if let Some(ref run) = begun {
-                                let _ = vp_chains::driver::finish_external(
-                                    &store,
-                                    &run.run_id,
-                                    Some(&summary),
-                                );
-                            }
-                            let env = bokka.env().clone();
-                            let ov = tokio::task::spawn_blocking(move || {
-                                let state_dir = vp_paths::vp_state_dir();
-                                let home = dirs::home_dir();
-                                vp_bokka::overview::load_overview(&env, &state_dir, home.as_deref())
-                            })
-                            .await
-                            .map_err(|e| e.to_string())?;
-                            Ok(ov)
-                        }
-                        Err(e) => {
-                            let msg = e.to_string();
-                            if let Some(ref run) = begun {
-                                let _ = vp_chains::driver::fail_external(
-                                    &store,
-                                    &run.run_id,
-                                    &msg,
-                                    None,
-                                );
-                            }
-                            Err(msg)
-                        }
-                    }
-                })
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r);
-
-            let _ = this.update(cx, |shell, cx| {
-                shell.world_panel.sync_in_flight = false;
-                match res {
-                    Ok(ov) => shell.world_panel.set_overview(ov),
-                    Err(e) => shell.world_panel.last_bokka_error = Some(e),
-                }
-                shell.refresh_chain_runs(cx);
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+        self.trigger_bokka_sync_with_progress(cx);
     }
 }
 

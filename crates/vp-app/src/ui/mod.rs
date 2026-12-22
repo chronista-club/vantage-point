@@ -7,6 +7,7 @@ pub mod ambient_path;
 pub mod board_pane;
 pub mod bokka_bot;
 pub mod bokka_chat;
+pub mod bokka_models;
 pub mod buffer;
 pub mod code_highlight;
 pub mod devices_panel;
@@ -659,6 +660,7 @@ pub struct VpShell {
     pub(crate) world_panel: world_panel::WorldPanelState,
     pub(crate) world_center: world_center::WorldCenterState,
     pub(crate) bokka_chat: bokka_chat::BokkaChatState,
+    pub(crate) bokka_models: bokka_models::BokkaModelsState,
     pub(crate) installed_fonts: Vec<String>,
     pub(crate) focus_handle: FocusHandle,
 }
@@ -773,6 +775,7 @@ impl VpShell {
             .detach();
         let settings_panel = settings_panel::SettingsPanelState::new(cx);
         let bokka_chat = bokka_chat::BokkaChatState::new(cx);
+        let bokka_models = bokka_models::BokkaModelsState::new(cx);
 
         let focus_handle = cx.focus_handle();
         // Focus `VpShell` immediately on startup so top-level `on_action` handlers (`⌘1..8`,
@@ -897,6 +900,7 @@ impl VpShell {
             world_panel: world_panel::WorldPanelState::default(),
             world_center: world_center::WorldCenterState::default(),
             bokka_chat,
+            bokka_models,
             installed_fonts,
             focus_handle,
         }
@@ -1137,6 +1141,7 @@ impl VpShell {
         self.lanes_panel.clear_confirmations();
         self.actions_panel.scoped_repo_notice = None;
         self.settings_panel.confirm_daemon_restart = false;
+        self.bokka_models.core.cancel_rm();
         if prev == NavSection::Devices && next != NavSection::Devices {
             self.devices_panel.pending_takeover = None;
             self.send_sidebar_ipc(r#"{"t":"devices:close"}"#);
@@ -1325,6 +1330,7 @@ impl VpShell {
         self.actions_panel.scoped_repo_notice = None;
         self.board_ui.confirm_clear = false;
         self.devices_panel.pending_takeover = None;
+        self.bokka_models.core.cancel_rm();
         self.devices_panel.last_active_lane = Some(devices_panel::PinLaneTarget {
             path: repo_path.clone(),
             address: address.clone(),
@@ -1360,6 +1366,9 @@ impl VpShell {
         cx: &mut Context<Self>,
     ) {
         let prev = self.active_section;
+        if selection != world_center::WorldSelection::BokkaBase {
+            self.bokka_models.core.cancel_rm();
+        }
         self.world_panel.selection = selection;
         self.prepare_section_switch(prev, NavSection::World, cx);
         let plan = world_center::plan_world_section_transition(
