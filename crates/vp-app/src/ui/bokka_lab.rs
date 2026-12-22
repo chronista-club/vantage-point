@@ -378,152 +378,90 @@ fn parse_profile_node(
     })
 }
 
-/// KDL v2 文字列リテラルとして安全にエスケープする（引用符・バックスラッシュ・制御文字対応）。
+/// KDL v2 文字列リテラル生成を `club_kdl` 本体の formatter に委譲する。
 #[must_use]
-pub(crate) fn escape_kdl_string(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\x7f' => {
-                out.push_str(&format!("\\u{{{:x}}}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+fn kdl_string_literal(value: &str) -> String {
+    club_kdl::Value::String(std::borrow::Cow::Borrowed(value)).to_string()
 }
 
-/// ファイル保存用に既存 `bokka-profiles.kdl` の各 `profile` ノードを保持する表現。
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct StoredProfileEntry {
-    id: String,
-    label: Option<String>,
-    description: Option<String>,
-    model: Option<Option<String>>,
-    max_tokens: Option<Option<u32>>,
-    system: Option<String>,
-    system_as_child: bool,
+/// 行が単独の自動追記 `profile "<id>" model=<lit>` オーバーライド行であればその `id` を返す。
+fn parse_standalone_model_override_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") {
+        return None;
+    }
+    let doc = Document::parse(trimmed).ok()?;
+    let nodes = doc.nodes();
+    if nodes.len() != 1 {
+        return None;
+    }
+    let node = &nodes[0];
+    let entries = node.entries();
+    if node.name() != "profile" || !node.children().is_empty() || entries.len() != 2 {
+        return None;
+    }
+    let id = if entries[0].name().is_none() {
+        entries[0].value().as_string()?
+    } else {
+        return None;
+    };
+    if !is_valid_profile_id(id) || entries[1].name() != Some("model") {
+        return None;
+    }
+    let model_val = entries[1].value();
+    if model_val.as_string().is_none() && !model_val.is_null() {
+        return None;
+    }
+    Some(id.to_string())
 }
 
-impl StoredProfileEntry {
-    fn from_node(node: &Node<'_>, id: &str) -> Option<Self> {
-        let mut system = None;
-        let mut system_as_child = false;
-        if let Some(child) = node.child("system") {
-            let text = child.arg(0).and_then(|v| v.as_string())?;
-            if text.trim().is_empty() || text.trim().len() > MAX_SYSTEM_PROMPT_BYTES {
-                return None;
-            }
-            system = Some(text.to_string());
-            system_as_child = true;
-        } else if let Some(prop) = node.prop("system") {
-            let text = prop.as_string()?;
-            if text.trim().is_empty() || text.trim().len() > MAX_SYSTEM_PROMPT_BYTES {
-                return None;
-            }
-            system = Some(text.to_string());
-        }
-
-        let label = match node.prop("label") {
-            Some(v) => Some(v.as_string()?.to_string()),
-            None => None,
-        };
-        let description = match node.prop("description") {
-            Some(v) => Some(v.as_string()?.to_string()),
-            None => None,
-        };
-        let model = match node.prop("model") {
-            Some(v) if v.is_null() => Some(None),
-            Some(v) => {
-                let raw = v.as_string()?.trim();
-                if raw.is_empty() {
-                    Some(None)
-                } else if is_valid_model_hint(raw) {
-                    Some(Some(raw.to_string()))
-                } else {
-                    return None;
-                }
-            }
-            None => None,
-        };
-        let max_tokens = match node.prop("max-tokens") {
-            Some(v) if v.is_null() => Some(None),
-            Some(v) => {
-                let raw = v.as_integer()?;
-                let clamped = raw.clamp(
-                    i128::from(MIN_PROFILE_MAX_TOKENS),
-                    i128::from(MAX_PROFILE_MAX_TOKENS),
-                ) as u32;
-                Some(Some(clamped))
-            }
-            None => None,
-        };
-
-        Some(Self {
-            id: id.to_string(),
-            label,
-            description,
-            model,
-            max_tokens,
-            system,
-            system_as_child,
-        })
+/// 既存 KDL テキストを非破壊で更新し、末尾の自動追記オーバーライド行を差し替えるか 1 行追記する。
+///
+/// - 末尾から連続する単独の `profile "<id>" model=<lit>` 行の範囲内でのみ同一 ID の行を差し替えるため、
+///   コメント・`/-`・複数行文字列 `"""..."""`・ブロック内・未知ノード/属性を 1 バイトも壊さない。
+fn apply_model_override_nondestructive(
+    existing_text: &str,
+    profile_id: &str,
+    model_hint: &str,
+) -> String {
+    let override_line = format!(
+        "profile {} model={}",
+        kdl_string_literal(profile_id),
+        kdl_string_literal(model_hint)
+    );
+    if existing_text.is_empty() {
+        return format!("{override_line}\n");
     }
 
-    fn merge_from(&mut self, other: Self) {
-        if other.label.is_some() {
-            self.label = other.label;
+    // 末尾から連続する単独オーバーライド行だけを対象に、同一 profile_id の行を差し替える
+    let mut lines: Vec<&str> = existing_text.lines().collect();
+    let mut replace_idx: Option<usize> = None;
+    for (idx, line) in lines.iter().enumerate().rev() {
+        if line.trim().is_empty() {
+            continue;
         }
-        if other.description.is_some() {
-            self.description = other.description;
-        }
-        if other.model.is_some() {
-            self.model = other.model;
-        }
-        if other.max_tokens.is_some() {
-            self.max_tokens = other.max_tokens;
-        }
-        if other.system.is_some() {
-            self.system = other.system;
-            self.system_as_child = other.system_as_child;
+        let Some(line_id) = parse_standalone_model_override_line(line) else {
+            break;
+        };
+        if line_id == profile_id {
+            replace_idx = Some(idx);
+            break;
         }
     }
 
-    fn to_kdl_line(&self) -> String {
-        let mut line = format!("profile {}", escape_kdl_string(&self.id));
-        if let Some(ref label) = self.label {
-            line.push_str(&format!(" label={}", escape_kdl_string(label)));
+    if let Some(idx) = replace_idx {
+        lines[idx] = override_line.as_str();
+        let mut out = lines.join("\n");
+        out.push('\n');
+        out
+    } else {
+        let mut out = existing_text.to_string();
+        if !out.ends_with('\n') {
+            out.push('\n');
         }
-        if let Some(ref description) = self.description {
-            line.push_str(&format!(" description={}", escape_kdl_string(description)));
-        }
-        if let Some(ref model_opt) = self.model {
-            match model_opt {
-                Some(model) => line.push_str(&format!(" model={}", escape_kdl_string(model))),
-                None => line.push_str(" model=#null"),
-            }
-        }
-        if let Some(ref tok_opt) = self.max_tokens {
-            match tok_opt {
-                Some(tok) => line.push_str(&format!(" max-tokens={tok}")),
-                None => line.push_str(" max-tokens=#null"),
-            }
-        }
-        if let Some(ref sys) = self.system {
-            if self.system_as_child || sys.contains('\n') {
-                line.push_str(&format!(" {{\n    system {}\n}}", escape_kdl_string(sys)));
-            } else {
-                line.push_str(&format!(" system={}", escape_kdl_string(sys)));
-            }
-        }
-        line
+        out.push_str(&override_line);
+        out.push('\n');
+        out
     }
 }
 
@@ -683,11 +621,12 @@ fn atomic_write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// 指定プロファイルの `preferred_model` を `<path>`（`bokka-profiles.kdl`）へ安全に保存する。
+/// 指定プロファイルの `preferred_model` を `<path>`（`bokka-profiles.kdl`）へ非破壊で安全に保存する。
 ///
-/// - 既存の他プロファイルや `system` / `label` / `description` / `max-tokens` 定義を保持する。
+/// - 既存本文（コメント・`/-`・複数行 `"""..."""`・未知ノード/属性・他プロファイル）を壊さず、
+///   末尾の自動追記行を差し替えるか 1 行追記する。
 /// - 親ディレクトリ・保存先ファイルの symlink を拒否し、Unix では `0700` / `0600` 権限で atomic write する。
-/// - 既存ファイルが破損 KDL / 非 UTF-8 の場合は上書き破壊を防ぐため `Err` を返す。
+/// - 既存ファイルが破損 KDL / 非 UTF-8 の場合や、対象 `profile_id` が未定義の場合は `Err` を返す。
 pub(crate) fn update_profile_preferred_model(
     path: &Path,
     profile_id: &str,
@@ -703,66 +642,34 @@ pub(crate) fn update_profile_preferred_model(
         ));
     }
 
-    let existing_text = read_profiles_file_safe(path)?;
-    let mut entries: Vec<StoredProfileEntry> = Vec::new();
-    if let Some(ref text) = existing_text
-        && !text.trim().is_empty()
-    {
-        let doc = Document::parse(text).map_err(|e| {
-            format!("既存の bokka-profiles.kdl が破損しているため上書きを中止しました: {e}")
-        })?;
-        for node in doc.nodes() {
-            if node.name() != "profile" {
-                continue;
-            }
-            let Some(id) = node.arg(0).and_then(|v| v.as_string()) else {
-                continue;
-            };
-            if !is_valid_profile_id(id) {
-                continue;
-            }
-            let Some(entry) = StoredProfileEntry::from_node(node, id) else {
-                continue;
-            };
-            if let Some(slot) = entries.iter_mut().find(|e| e.id == id) {
-                slot.merge_from(entry);
-            } else {
-                entries.push(entry);
-            }
-        }
-    }
-
-    let is_builtin = builtin_profiles().iter().any(|p| p.id == profile_id);
-    if let Some(slot) = entries.iter_mut().find(|e| e.id == profile_id) {
-        slot.model = Some(Some(trimmed_model.to_string()));
-    } else if is_builtin {
-        entries.push(StoredProfileEntry {
-            id: profile_id.to_string(),
-            label: None,
-            description: None,
-            model: Some(Some(trimmed_model.to_string())),
-            max_tokens: None,
-            system: None,
-            system_as_child: false,
-        });
-    } else {
+    let existing_text = read_profiles_file_safe(path)?.unwrap_or_default();
+    let existing_registry = LabProfileRegistry::from_kdl(&existing_text).map_err(|e| {
+        format!("既存の bokka-profiles.kdl が破損しているため上書きを中止しました: {e}")
+    })?;
+    if existing_registry.get(profile_id).is_none() {
         return Err(format!(
             "プロファイル「{profile_id}」は組み込みまたは既存ファイルに存在しません"
         ));
     }
 
-    let mut kdl = String::new();
-    for entry in &entries {
-        kdl.push_str(&entry.to_kdl_line());
-        kdl.push('\n');
-    }
-    if kdl.len() as u64 > MAX_PROFILES_FILE_BYTES {
+    let next_kdl = apply_model_override_nondestructive(&existing_text, profile_id, trimmed_model);
+    if next_kdl.len() as u64 > MAX_PROFILES_FILE_BYTES {
         return Err("bokka-profiles.kdl のサイズが上限（256 KiB）を超えます".to_string());
     }
 
-    let registry = LabProfileRegistry::from_kdl(&kdl)?;
-    atomic_write_private_file(path, kdl.as_bytes())?;
-    Ok(registry)
+    let next_registry = LabProfileRegistry::from_kdl(&next_kdl)?;
+    if next_registry
+        .get(profile_id)
+        .and_then(|p| p.preferred_model.as_deref())
+        != Some(trimmed_model)
+    {
+        return Err(format!(
+            "更新後の bokka-profiles.kdl にプロファイル「{profile_id}」の推奨モデルが反映されませんでした"
+        ));
+    }
+
+    atomic_write_private_file(path, next_kdl.as_bytes())?;
+    Ok(next_registry)
 }
 
 // ── 実行モード・プリセット・バナー ──────────────────────────────────────────────────────────
@@ -942,30 +849,44 @@ pub(crate) fn split_think_and_content(raw_content: &str, raw_reasoning: &str) ->
     let mut content = String::with_capacity(raw_content.len());
     let mut rest = raw_content;
     let mut stripped_leading = false;
+    let mut saw_think = false;
 
     while !rest.is_empty() {
         let open_pos = find_ascii_ci(rest, OPEN);
         let close_pos = find_ascii_ci(rest, CLOSE);
 
         match (open_pos, close_pos) {
-            (None, Some(cp)) => {
+            // prefill 型（先頭に <think> 無しで </think> が来る）は最初の 1 回のみ思考として救済する
+            (None, Some(cp)) if !saw_think => {
                 push_thought_segment(&mut thought, &rest[..cp]);
+                saw_think = true;
                 if content.trim().is_empty() {
                     content.clear();
                     stripped_leading = true;
                 }
                 rest = &rest[cp + CLOSE.len()..];
             }
-            (Some(op), Some(cp)) if cp < op => {
+            (Some(op), Some(cp)) if !saw_think && cp < op => {
                 push_thought_segment(&mut thought, &rest[..cp]);
+                saw_think = true;
                 if content.trim().is_empty() {
                     content.clear();
                     stripped_leading = true;
                 }
+                rest = &rest[cp + CLOSE.len()..];
+            }
+            // 思考ブロック完了後に本文へリテラル出現する </think> はそのまま残す
+            (Some(op), Some(cp)) if saw_think && cp < op => {
+                content.push_str(&rest[..cp + CLOSE.len()]);
+                rest = &rest[cp + CLOSE.len()..];
+            }
+            (None, Some(cp)) => {
+                content.push_str(&rest[..cp + CLOSE.len()]);
                 rest = &rest[cp + CLOSE.len()..];
             }
             (Some(op), _) => {
                 content.push_str(&rest[..op]);
+                saw_think = true;
                 let after_open = &rest[op + OPEN.len()..];
                 if let Some(cp) = find_ascii_ci(after_open, CLOSE) {
                     push_thought_segment(&mut thought, &after_open[..cp]);
@@ -1181,32 +1102,36 @@ async fn read_error_body_capped(mut resp: reqwest::Response, max_bytes: usize) -
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LabMetrics {
     pub(crate) ttft_ms: Option<u64>,
+    pub(crate) last_token_ms: Option<u64>,
     pub(crate) elapsed_ms: Option<u64>,
     pub(crate) output_tokens: u64,
     pub(crate) exact_tokens: bool,
 }
 
 impl LabMetrics {
-    /// ゼロ除算・NaN・Inf 防御付きの tok/s を返す。
-    /// `ttft_ms` が計測済みで `elapsed_ms > ttft_ms` ならデコード時間ベースで算出する。
+    /// ゼロ除算・NaN・Inf・1 トークン/単一チャンクのスパイク防御付き tok/s。
+    ///
+    /// `output_tokens >= 2` かつ `last_token_ms > ttft_ms` のときのみデコード区間速度
+    /// `(output_tokens - 1) / (last_token_ms - ttft_ms)` を使い、それ以外は総時間ベースに倒す。
     #[must_use]
     pub(crate) fn tok_per_sec(&self) -> Option<f64> {
         if self.output_tokens == 0 {
             return None;
         }
-        let elapsed = self.elapsed_ms?;
-        if elapsed == 0 {
-            return None;
-        }
-        let window_ms = match self.ttft_ms {
-            Some(ttft) if elapsed > ttft => elapsed - ttft,
-            _ => elapsed,
+        let tps = if self.output_tokens >= 2
+            && let (Some(ttft), Some(last)) = (self.ttft_ms, self.last_token_ms)
+            && last > ttft
+        {
+            let secs = ((last - ttft) as f64) / 1000.0;
+            ((self.output_tokens - 1) as f64) / secs
+        } else {
+            let elapsed = self.elapsed_ms?;
+            if elapsed == 0 {
+                return None;
+            }
+            let secs = (elapsed as f64) / 1000.0;
+            (self.output_tokens as f64) / secs
         };
-        if window_ms == 0 {
-            return None;
-        }
-        let secs = (window_ms as f64) / 1000.0;
-        let tps = (self.output_tokens as f64) / secs;
         (tps.is_finite() && tps >= 0.0).then_some(tps)
     }
 
@@ -1523,6 +1448,7 @@ impl BokkaLabCore {
             col.raw_reasoning.push_str(chunk);
         }
         col.chunk_count = col.chunk_count.saturating_add(1);
+        col.metrics.last_token_ms = Some(elapsed_since_start_ms);
         col.metrics.elapsed_ms = Some(elapsed_since_start_ms);
         col.refresh_split();
         col.refresh_estimated_tokens();
@@ -1561,6 +1487,7 @@ impl BokkaLabCore {
             col.raw_content.push_str(chunk);
         }
         col.chunk_count = col.chunk_count.saturating_add(1);
+        col.metrics.last_token_ms = Some(elapsed_since_start_ms);
         col.metrics.elapsed_ms = Some(elapsed_since_start_ms);
         col.refresh_split();
         col.refresh_estimated_tokens();
@@ -1579,6 +1506,9 @@ impl BokkaLabCore {
         let Some(col) = self.columns.get_mut(idx) else {
             return false;
         };
+        if completion_tokens == 0 && col.total_raw_bytes() > 0 {
+            return false;
+        }
         col.metrics.output_tokens = completion_tokens;
         col.metrics.exact_tokens = true;
         true
@@ -1647,7 +1577,7 @@ impl BokkaLabCore {
         self.run_gen = self.run_gen.wrapping_add(1);
         self.running = false;
         for col in &mut self.columns {
-            if col.status == LabColumnStatus::Running {
+            if matches!(col.status, LabColumnStatus::Idle | LabColumnStatus::Running) {
                 col.status = LabColumnStatus::Stopped;
                 if col.error.is_none() {
                     col.error = Some(STOPPED_RESPONSE_MSG.to_string());
@@ -1682,6 +1612,7 @@ impl BokkaLabCore {
         self.run_gen = self.run_gen.wrapping_add(1);
         self.running = false;
         self.run_prompt.clear();
+        self.run_profile_id.clear();
         self.columns.clear();
         self.banner = None;
     }
@@ -2186,6 +2117,8 @@ pub(crate) struct BokkaLabState {
     pub(crate) core: BokkaLabCore,
     pub(crate) prompt_input: Entity<CreoTextarea>,
     pub(crate) profiles_write_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) profiles_save_rev: u64,
+    pub(crate) profiles_saving: bool,
     profiles_path: PathBuf,
     active_run_abort: Option<tokio::task::AbortHandle>,
 }
@@ -2243,6 +2176,8 @@ impl BokkaLabState {
             core: BokkaLabCore::with_profiles(profiles),
             prompt_input,
             profiles_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            profiles_save_rev: 0,
+            profiles_saving: false,
             profiles_path,
             active_run_abort: None,
         }
@@ -2443,14 +2378,28 @@ impl VpShell {
 
     pub(crate) fn save_bokka_lab_preferred_model(
         &mut self,
+        profile_id: String,
         model_key: String,
         cx: &mut Context<Self>,
     ) {
-        let profile = self.bokka_lab.core.active_profile().clone();
-        let profile_id = profile.id.clone();
+        if self.bokka_lab.profiles_saving {
+            return;
+        }
+        let Some(profile) = self.bokka_lab.core.profiles.get(&profile_id).cloned() else {
+            self.bokka_lab.core.banner = Some(LabBanner::error(format!(
+                "推奨モデルの保存失敗: プロファイル「{profile_id}」が見つかりません"
+            )));
+            cx.notify();
+            return;
+        };
         let profile_label = profile.label.clone();
         let path = self.bokka_lab.profiles_path.clone();
         let lock = Arc::clone(&self.bokka_lab.profiles_write_lock);
+
+        self.bokka_lab.profiles_save_rev = self.bokka_lab.profiles_save_rev.wrapping_add(1);
+        let save_rev = self.bokka_lab.profiles_save_rev;
+        self.bokka_lab.profiles_saving = true;
+        cx.notify();
 
         let saved_model_label = model_key.clone();
         let (tx, rx) = async_channel::bounded::<Result<LabProfileRegistry, String>>(1);
@@ -2473,6 +2422,10 @@ impl VpShell {
                 Err(_) => Err("保存タスクが結果を返さずに終了しました".to_string()),
             };
             let _ = this.update(cx, |shell, cx| {
+                if shell.bokka_lab.profiles_save_rev != save_rev {
+                    return;
+                }
+                shell.bokka_lab.profiles_saving = false;
                 match res {
                     Ok(registry) => {
                         shell.bokka_lab.core.set_profiles(registry);
@@ -3074,9 +3027,51 @@ fn render_comparison_grid(
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let core = &shell.bokka_lab.core;
-    let active_profile = core.active_profile();
-    let active_pref = active_profile.preferred_model.as_deref();
+    let run_gen = core.run_gen;
+    let target_profile_id = if core.run_profile_id.is_empty() {
+        core.active_profile().id.as_str()
+    } else {
+        core.run_profile_id.as_str()
+    };
+    let target_profile = core.profiles.resolve(Some(target_profile_id));
+    let target_profile_id_owned = target_profile.id.clone();
+    let target_profile_label = target_profile.label.clone();
+    let target_pref = target_profile.preferred_model.as_deref();
+    let profiles_saving = shell.bokka_lab.profiles_saving;
     let hover_bg = to_rgba(theme.surface_bg_emphasis);
+
+    let grid_header = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(logical_px(6.0))
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_secondary))
+                .child("比較結果")
+                .child(
+                    CreoPill::new(SharedString::from(format!(
+                        "実行プロファイル: {} ({})",
+                        target_profile_label, target_profile_id_owned
+                    )))
+                    .variant(CreoPillVariant::Neutral)
+                    .size(CreoPillSize::S),
+                ),
+        )
+        .when_some(target_pref, |d, pref| {
+            d.child(
+                div()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(theme.text_tertiary))
+                    .child(SharedString::from(format!("現在の推奨: {pref}"))),
+            )
+        });
 
     let mut grid = div()
         .w_full()
@@ -3087,7 +3082,13 @@ fn render_comparison_grid(
 
     for (idx, col) in core.columns.iter().enumerate() {
         let model_name = col.display_name().to_string();
-        let save_model_key = col.model_key.clone();
+        let save_model_key = col
+            .resolved_model
+            .as_deref()
+            .filter(|m| is_valid_model_hint(m))
+            .unwrap_or(&col.model_key)
+            .to_string();
+        let save_profile_id = target_profile_id_owned.clone();
         let chat_model = col
             .resolved_model
             .clone()
@@ -3096,12 +3097,17 @@ fn render_comparison_grid(
         let chat_response = col.content.clone();
         let chat_elapsed = col.metrics.elapsed_ms;
         let copy_text = col.content.clone();
-        let is_preferred = active_pref == Some(col.model_key.as_str());
-        let can_chat = col.status != LabColumnStatus::Running
+        let is_preferred = target_pref.is_some_and(|pref| {
+            Some(pref) == col.resolved_model.as_deref() || pref == col.model_key.as_str()
+        });
+        let can_chat = col.status == LabColumnStatus::Done
             && !chat_prompt.trim().is_empty()
             && !chat_response.trim().is_empty();
         let can_copy = !copy_text.is_empty();
-        let can_save_pref = !is_preferred && !col.model_key.trim().is_empty();
+        let can_save_pref = col.status == LabColumnStatus::Done
+            && !is_preferred
+            && !profiles_saving
+            && is_valid_model_hint(&save_model_key);
 
         let header = div()
             .w_full()
@@ -3231,7 +3237,9 @@ fn render_comparison_grid(
             if expanded {
                 thought_box = thought_box.child(
                     div()
-                        .id(SharedString::from(format!("bokka-lab-think-body-{idx}")))
+                        .id(SharedString::from(format!(
+                            "bokka-lab-think-body-{run_gen}-{idx}"
+                        )))
                         .w_full()
                         .max_h(logical_px(160.0))
                         .overflow_y_scroll()
@@ -3249,7 +3257,9 @@ fn render_comparison_grid(
         // 本文エリア（最大高さ付きスクロール）
         let body_element = if !col.content.is_empty() {
             div()
-                .id(SharedString::from(format!("bokka-lab-body-{idx}")))
+                .id(SharedString::from(format!(
+                    "bokka-lab-body-{run_gen}-{idx}"
+                )))
                 .w_full()
                 .flex_1()
                 .min_h(logical_px(100.0))
@@ -3341,7 +3351,11 @@ fn render_comparison_grid(
                 .size(CreoButtonSize::S)
                 .disabled(!can_save_pref)
                 .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                    shell.save_bokka_lab_preferred_model(save_model_key.clone(), cx);
+                    shell.save_bokka_lab_preferred_model(
+                        save_profile_id.clone(),
+                        save_model_key.clone(),
+                        cx,
+                    );
                 })),
             )
             .child(
@@ -3353,6 +3367,9 @@ fn render_comparison_grid(
                 .size(CreoButtonSize::S)
                 .disabled(!can_chat)
                 .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    if shell.bokka_lab.core.running {
+                        shell.stop_bokka_lab_run(cx);
+                    }
                     shell.start_session_from_lab_turn(
                         chat_prompt.clone(),
                         chat_response.clone(),
@@ -3382,7 +3399,14 @@ fn render_comparison_grid(
         grid = grid.child(card);
     }
 
-    grid.into_any_element()
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(grid_header)
+        .child(grid)
+        .into_any_element()
 }
 
 fn render_metric_item(label: &'static str, value: String, theme: &CreoTheme) -> AnyElement {
@@ -3444,6 +3468,20 @@ mod tests {
             split_think_and_content("<think>tag thought</think>答え", "delta thought");
         assert_eq!(thought6, "delta thought\ntag thought");
         assert_eq!(content6, "答え");
+
+        // 思考ブロック完了後の本文にリテラル出現する </think> は削除しない
+        let (thought7, content7) = split_think_and_content(
+            "<think>思考</think>回答: 閉じタグ </think> で区切ります",
+            "",
+        );
+        assert_eq!(thought7, "思考");
+        assert_eq!(content7, "回答: 閉じタグ </think> で区切ります");
+
+        // prefill 型先行 </think> 処理後の 2 回目のリテラル </think> も本文に残す
+        let (thought8, content8) =
+            split_think_and_content("先行</think>本文中の </think> リテラル", "");
+        assert_eq!(thought8, "先行");
+        assert_eq!(content8, "本文中の </think> リテラル");
     }
 
     #[test]
@@ -3486,29 +3524,44 @@ mod tests {
 
         let zero_elapsed = LabMetrics {
             ttft_ms: Some(0),
+            last_token_ms: Some(0),
             elapsed_ms: Some(0),
             output_tokens: 10,
             exact_tokens: true,
         };
         assert_eq!(zero_elapsed.tok_per_sec(), None);
 
-        let same_ttft_and_elapsed = LabMetrics {
+        // 1 トークン応答はスパイクさせず総時間ベースで算出する
+        let one_token = LabMetrics {
             ttft_ms: Some(500),
+            last_token_ms: Some(501),
+            elapsed_ms: Some(501),
+            output_tokens: 1,
+            exact_tokens: true,
+        };
+        let tps_one = one_token.tok_per_sec().unwrap();
+        assert!(tps_one < 5.0, "expected total-time rate, got {tps_one}");
+
+        // 単一チャンク応答（last_token_ms == ttft_ms）も総時間ベースで算出する
+        let single_chunk = LabMetrics {
+            ttft_ms: Some(500),
+            last_token_ms: Some(500),
             elapsed_ms: Some(500),
             output_tokens: 25,
             exact_tokens: false,
         };
-        // decode 時間 0 の場合は総時間フォールバックで 50.0 tok/s
-        assert_eq!(same_ttft_and_elapsed.format_tok_per_sec(), "~50.0 tok/s");
+        assert_eq!(single_chunk.format_tok_per_sec(), "~50.0 tok/s");
 
+        // 複数チャンク応答は (output_tokens - 1) / (last_token_ms - ttft_ms) で算出する
         let exact = LabMetrics {
             ttft_ms: Some(200),
-            elapsed_ms: Some(1_200),
-            output_tokens: 30,
+            last_token_ms: Some(1_200),
+            elapsed_ms: Some(1_500),
+            output_tokens: 31,
             exact_tokens: true,
         };
         assert_eq!(exact.format_ttft(), "200ms");
-        assert_eq!(exact.format_total(), "1.2s");
+        assert_eq!(exact.format_total(), "1.5s");
         assert_eq!(exact.format_tok_per_sec(), "30.0 tok/s");
     }
 
@@ -3535,9 +3588,13 @@ mod tests {
         assert!(core.set_column_resolved_model(gen1, 0, "m1-resolved".into()));
         assert!(core.apply_column_thought_delta(gen1, 0, "思考", 120));
         assert!(core.apply_column_content_delta(gen1, 0, "回答本文", 250));
+        // 本文受信後に completion_tokens == 0 が来ても exact_tokens を確定しない
+        assert!(!core.apply_column_usage(gen1, 0, 0));
+        assert!(!core.columns[0].metrics.exact_tokens);
         assert!(core.apply_column_usage(gen1, 0, 12));
         assert!(core.finish_column(gen1, 0, LabColumnStatus::Done, 620, None));
         assert_eq!(core.columns[0].metrics.ttft_ms, Some(120));
+        assert_eq!(core.columns[0].metrics.last_token_ms, Some(250));
         assert_eq!(core.columns[0].metrics.output_tokens, 12);
         assert!(core.columns[0].metrics.exact_tokens);
         assert_eq!(core.columns[0].status, LabColumnStatus::Done);
@@ -3568,9 +3625,15 @@ mod tests {
         assert!(!cancel1.load(Ordering::Acquire));
         assert!(!core.running);
         assert_eq!(core.columns[0].status, LabColumnStatus::Stopped);
+        // 直列停止後の未着手 Idle カラムも Stopped に遷移する
+        assert_eq!(core.columns[1].status, LabColumnStatus::Stopped);
 
         // 停止後の古い世代イベントは無視
         assert!(!core.apply_column_content_delta(gen2, 0, "late", 500));
+
+        // clear_results で run_profile_id もクリアされる
+        core.clear_results();
+        assert!(core.run_profile_id.is_empty());
     }
 
     #[test]
@@ -3602,7 +3665,7 @@ mod tests {
     }
 
     #[test]
-    fn update_profile_preferred_model_preserves_siblings_escapes_kdl_and_rejects_symlink() {
+    fn update_profile_preferred_model_is_nondestructive_and_rejects_invalid_and_symlink() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join(PROFILES_FILE_NAME);
 
@@ -3613,40 +3676,69 @@ mod tests {
             Some("qwen3-8b")
         );
 
-        // 既存プロファイル（カスタム＋改行・引用符入り system）を保持したまま writer を更新
-        let seed = r#"
-profile "my-helper" label="企画ボッカ" description="メモ \"整理\"" max-tokens=512 model="old-m" {
-    system "1行目\n\"2行目\"\\終"
-}
-profile "coder" model="qwen3-8b"
-"#;
+        // コメント・/-・複数行 """..."""・U+2028・未知属性を含む既存ファイル
+        let seed = concat!(
+            "// ユーザー設定コメント\n",
+            "/- disabled-node \"kept\"\n",
+            "custom-meta \"keep\" flag=#true\n",
+            "profile \"my-helper\" label=\"企画ボッカ\" description=\"メモ\\u{2028}整理\" extra=\"stay\" max-tokens=512 model=\"old-m\" {\n",
+            "    system \"\"\"\n",
+            "    1行目\n",
+            "    \"2行目\"\\\\終\n",
+            "    \"\"\"\n",
+            "}\n",
+            "profile \"coder\" model=\"qwen3-8b\"\n",
+        );
         std::fs::write(&path, seed).unwrap();
 
         let reg2 =
             update_profile_preferred_model(&path, "writer", "pfnet/plamo-3-0.8b-fin-instruct")
                 .unwrap();
-        let writer = reg2.get("writer").unwrap();
+        let saved2 = std::fs::read_to_string(&path).unwrap();
+        assert!(saved2.starts_with(seed), "existing bytes must be preserved");
         assert_eq!(
-            writer.preferred_model.as_deref(),
+            reg2.get("writer").unwrap().preferred_model.as_deref(),
             Some("pfnet/plamo-3-0.8b-fin-instruct")
         );
-        // coder と my-helper の全属性が壊れていないこと
         assert_eq!(
             reg2.get("coder").unwrap().preferred_model.as_deref(),
             Some("qwen3-8b")
         );
         let helper = reg2.get("my-helper").unwrap();
         assert_eq!(helper.label, "企画ボッカ");
-        assert_eq!(helper.description, "メモ \"整理\"");
+        assert_eq!(helper.description, "メモ 整理");
         assert_eq!(helper.max_tokens, Some(512));
         assert_eq!(helper.preferred_model.as_deref(), Some("old-m"));
         assert_eq!(helper.system_prompt, "1行目\n\"2行目\"\\終");
 
-        // ファイルから再読込しても一致する
-        let reloaded = LabProfileRegistry::load_from_path(&path);
-        assert_eq!(reloaded, reg2);
+        // 2 回連続更新で末尾追記行が肥大化せず差し替わる
+        let reg3 = update_profile_preferred_model(&path, "writer", "qwen3-4b").unwrap();
+        let saved3 = std::fs::read_to_string(&path).unwrap();
+        assert!(saved3.starts_with(seed));
+        assert_eq!(
+            saved3
+                .lines()
+                .filter(|l| parse_standalone_model_override_line(l).as_deref() == Some("writer"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            reg3.get("writer").unwrap().preferred_model.as_deref(),
+            Some("qwen3-4b")
+        );
+        assert_eq!(LabProfileRegistry::load_from_path(&path), reg3);
 
-        // 不正モデルヒントは保存拒否
+        // club_kdl リテラル経由の U+2028 ラウンドトリップ検証
+        let lit = kdl_string_literal("a\u{2028}b\u{2029}c\u{0085}d\u{feff}e");
+        let sample = format!("n {lit}");
+        let parsed = Document::parse(&sample).unwrap();
+        assert_eq!(
+            parsed.nodes()[0].arg(0).and_then(|v| v.as_string()),
+            Some("a\u{2028}b\u{2029}c\u{0085}d\u{feff}e")
+        );
+
+        // 未定義プロファイル ID と不正モデルヒントは拒否
+        assert!(update_profile_preferred_model(&path, "no-such-profile", "qwen3-8b").is_err());
         assert!(update_profile_preferred_model(&path, "writer", "bad model!").is_err());
 
         // 破損 KDL は上書き中止

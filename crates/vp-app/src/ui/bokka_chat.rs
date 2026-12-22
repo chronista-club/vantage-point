@@ -913,7 +913,7 @@ impl BokkaChatStore {
         now_ms: u64,
     ) -> Option<String> {
         let trimmed_prompt = prompt.trim();
-        if trimmed_prompt.is_empty() {
+        if trimmed_prompt.is_empty() || response.trim().is_empty() {
             return None;
         }
         let session_id = self.create_session(now_ms);
@@ -933,17 +933,15 @@ impl BokkaChatStore {
             elapsed_ms: None,
             error: None,
         });
-        if !response.trim().is_empty() {
-            session.messages.push(BokkaChatMessage {
-                id: assistant_msg_id,
-                role: BokkaChatRole::Assistant,
-                content: response.to_string(),
-                created_at_ms: now_ms,
-                model: cleaned_model,
-                elapsed_ms,
-                error: None,
-            });
-        }
+        session.messages.push(BokkaChatMessage {
+            id: assistant_msg_id,
+            role: BokkaChatRole::Assistant,
+            content: response.to_string(),
+            created_at_ms: now_ms,
+            model: cleaned_model,
+            elapsed_ms,
+            error: None,
+        });
         session.updated_at_ms = now_ms;
         sort_sessions_desc(&mut self.file.sessions);
         self.file.active_session_id = Some(session_id.clone());
@@ -1556,24 +1554,25 @@ impl VpShell {
         elapsed_ms: Option<u64>,
         cx: &mut Context<Self>,
     ) {
-        let cleaned_model = Some(model.trim().to_string()).filter(|s| !s.is_empty());
-        self.bokka_chat
-            .set_preferred_model_override(cleaned_model.clone());
-        if self
-            .bokka_chat
-            .store
-            .create_session_from_lab_turn(
-                &prompt,
-                &response,
-                cleaned_model,
-                elapsed_ms,
-                now_epoch_ms(),
-            )
-            .is_some()
-        {
-            self.bokka_chat.scroll_pending = true;
-            self.persist_bokka_chat();
+        if prompt.trim().is_empty() || response.trim().is_empty() {
+            return;
         }
+        let cleaned_model = Some(model.trim().to_string()).filter(|s| !s.is_empty());
+        if self.bokka_chat.is_generating() {
+            self.cancel_bokka_chat(cx);
+        }
+        let Some(_sid) = self.bokka_chat.store.create_session_from_lab_turn(
+            &prompt,
+            &response,
+            cleaned_model.clone(),
+            elapsed_ms,
+            now_epoch_ms(),
+        ) else {
+            return;
+        };
+        self.bokka_chat.set_preferred_model_override(cleaned_model);
+        self.bokka_chat.scroll_pending = true;
+        self.persist_bokka_chat();
         self.select_world_target(WorldSelection::BokkaChat, cx);
     }
 
@@ -2954,6 +2953,12 @@ mod tests {
                 .create_session_from_lab_turn("   ", "resp", Some("m1".into()), Some(100), 1_000)
                 .is_none()
         );
+        assert!(
+            store
+                .create_session_from_lab_turn("prompt", "   ", Some("m1".into()), Some(100), 1_000)
+                .is_none()
+        );
+        assert!(store.sessions().is_empty());
 
         let sid = store
             .create_session_from_lab_turn(
