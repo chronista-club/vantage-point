@@ -903,6 +903,51 @@ impl BokkaChatStore {
         id
     }
 
+    /// Lab 比較ラボの 1 ターン（プロンプト＋応答）を新規セッションへ引き継いで作成する。
+    pub(crate) fn create_session_from_lab_turn(
+        &mut self,
+        prompt: &str,
+        response: &str,
+        model: Option<String>,
+        elapsed_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Option<String> {
+        let trimmed_prompt = prompt.trim();
+        if trimmed_prompt.is_empty() || response.trim().is_empty() {
+            return None;
+        }
+        let session_id = self.create_session(now_ms);
+        let user_msg_id = self.alloc_id("m", now_ms);
+        let assistant_msg_id = self.alloc_id("m", now_ms);
+        let cleaned_model = model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let session = self.file.sessions.iter_mut().find(|s| s.id == session_id)?;
+        session.title = generate_session_title(trimmed_prompt);
+        session.messages.push(BokkaChatMessage {
+            id: user_msg_id,
+            role: BokkaChatRole::User,
+            content: trimmed_prompt.to_string(),
+            created_at_ms: now_ms,
+            model: None,
+            elapsed_ms: None,
+            error: None,
+        });
+        session.messages.push(BokkaChatMessage {
+            id: assistant_msg_id,
+            role: BokkaChatRole::Assistant,
+            content: response.to_string(),
+            created_at_ms: now_ms,
+            model: cleaned_model,
+            elapsed_ms,
+            error: None,
+        });
+        session.updated_at_ms = now_ms;
+        sort_sessions_desc(&mut self.file.sessions);
+        self.file.active_session_id = Some(session_id.clone());
+        Some(session_id)
+    }
+
     /// 既存セッションへ切り替える（ストリーミング中の他セッション状態は保持される）。
     pub(crate) fn select_session(&mut self, session_id: &str) -> bool {
         if self.file.sessions.iter().any(|s| s.id == session_id) {
@@ -1498,6 +1543,37 @@ impl VpShell {
         self.bokka_chat.scroll_pending = true;
         self.persist_bokka_chat();
         cx.notify();
+    }
+
+    /// Lab の比較結果を新規セッションへ引き継ぎ、対象モデルを優先指定して `Bokka Chat` へ遷移する。
+    pub(crate) fn start_session_from_lab_turn(
+        &mut self,
+        prompt: String,
+        response: String,
+        model: String,
+        elapsed_ms: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if prompt.trim().is_empty() || response.trim().is_empty() {
+            return;
+        }
+        let cleaned_model = Some(model.trim().to_string()).filter(|s| !s.is_empty());
+        if self.bokka_chat.is_generating() {
+            self.cancel_bokka_chat(cx);
+        }
+        let Some(_sid) = self.bokka_chat.store.create_session_from_lab_turn(
+            &prompt,
+            &response,
+            cleaned_model.clone(),
+            elapsed_ms,
+            now_epoch_ms(),
+        ) else {
+            return;
+        };
+        self.bokka_chat.set_preferred_model_override(cleaned_model);
+        self.bokka_chat.scroll_pending = true;
+        self.persist_bokka_chat();
+        self.select_world_target(WorldSelection::BokkaChat, cx);
     }
 
     pub(crate) fn select_bokka_chat_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
@@ -2867,5 +2943,41 @@ mod tests {
                 .and_then(|g| g.model.as_deref()),
             Some("pfnet/Qwen3-1.7B-pfn-qfin")
         );
+    }
+
+    #[test]
+    fn create_session_from_lab_turn_seeds_prompt_response_and_model() {
+        let mut store = BokkaChatStore::default();
+        assert!(
+            store
+                .create_session_from_lab_turn("   ", "resp", Some("m1".into()), Some(100), 1_000)
+                .is_none()
+        );
+        assert!(
+            store
+                .create_session_from_lab_turn("prompt", "   ", Some("m1".into()), Some(100), 1_000)
+                .is_none()
+        );
+        assert!(store.sessions().is_empty());
+
+        let sid = store
+            .create_session_from_lab_turn(
+                "要約してください",
+                "3 行の要約です。",
+                Some("  qwen3-8b ".into()),
+                Some(420),
+                2_000,
+            )
+            .expect("session created");
+        assert_eq!(store.file.active_session_id.as_deref(), Some(sid.as_str()));
+        let session = store.active_session().unwrap();
+        assert_eq!(session.title, "要約してください");
+        assert_eq!(session.messages.len(), 2);
+        assert_eq!(session.messages[0].role, BokkaChatRole::User);
+        assert_eq!(session.messages[0].content, "要約してください");
+        assert_eq!(session.messages[1].role, BokkaChatRole::Assistant);
+        assert_eq!(session.messages[1].content, "3 行の要約です。");
+        assert_eq!(session.messages[1].model.as_deref(), Some("qwen3-8b"));
+        assert_eq!(session.messages[1].elapsed_ms, Some(420));
     }
 }
