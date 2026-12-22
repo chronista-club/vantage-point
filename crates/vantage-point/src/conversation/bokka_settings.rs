@@ -36,17 +36,30 @@ impl BokkaSettings {
     }
 
     pub fn follow_engine(&self, options: &[super::acp_config::AcpConfigOption]) -> Self {
-        let follow = |id: &str, value: &Option<String>| -> Option<String> {
-            let value = value.as_ref()?;
-            match options.iter().find(|o| o.id == id) {
-                Some(o) if !o.current_value.is_empty() => Some(o.current_value.clone()),
-                _ => Some(value.clone()),
+        // `model: None` は「未明示（プロファイル追従）」を意味するため、
+        // engine 側の自動選択モデルで `Some(...)` に汚染しない。
+        // `model: Some(m)` は選択肢に `m` が残っている限り明示意図を守り、
+        // 消失した場合のみ engine の現在値へ追従（またはクリア）する。
+        let model = self.model.as_ref().and_then(|value| {
+            let Some(opt) = options.iter().find(|o| o.id == "model") else {
+                return Some(value.clone());
+            };
+            if opt.choices.is_empty() || opt.choices.iter().any(|c| c.value == *value) {
+                Some(value.clone())
+            } else if !opt.current_value.is_empty() {
+                Some(opt.current_value.clone())
+            } else {
+                None
             }
-        };
-        Self {
-            model: follow("model", &self.model),
-            profile: follow("profile", &self.profile),
-        }
+        });
+        let profile =
+            self.profile
+                .as_ref()
+                .map(|value| match options.iter().find(|o| o.id == "profile") {
+                    Some(o) if !o.current_value.is_empty() => o.current_value.clone(),
+                    _ => value.clone(),
+                });
+        Self { model, profile }
     }
 
     pub fn validate_shape(&self) -> Result<(), String> {
@@ -112,7 +125,7 @@ mod tests {
     }
 
     #[test]
-    fn follow_engine_tracks_model_and_profile_side_effects() {
+    fn follow_engine_preserves_unexplicit_none_and_explicit_valid_model() {
         let options: Vec<crate::conversation::acp_config::AcpConfigOption> =
             agent_chat_acp::config::parse_config_options(&serde_json::json!([
                 {"id": "model", "type": "select", "currentValue": "qwen3-8b",
@@ -124,13 +137,34 @@ mod tests {
             .into_iter()
             .map(Into::into)
             .collect();
+        // 明示 model="plamo-3" がまだ有効選択肢にあるなら、engine 側の別モデルで上書きしない
         assert_eq!(
             s(Some("plamo-3"), Some("default")).follow_engine(&options),
+            s(Some("plamo-3"), Some("coder"))
+        );
+        // 明示 model="removed" が選択肢から消えた場合のみ engine 現在値へ追従する
+        assert_eq!(
+            s(Some("removed"), Some("default")).follow_engine(&options),
             s(Some("qwen3-8b"), Some("coder"))
         );
+        // 未明示 model=None は engine の自動選択で汚染しない
         assert_eq!(
             s(None, Some("default")).follow_engine(&options),
             s(None, Some("coder"))
+        );
+        // 選択肢から消え、currentValue も空なら None にクリアする
+        let empty_current: Vec<crate::conversation::acp_config::AcpConfigOption> =
+            agent_chat_acp::config::parse_config_options(&serde_json::json!([
+                {"id": "model", "type": "select", "currentValue": "",
+                 "options": [{"value": "other-model"}]}
+            ]))
+            .unwrap()
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        assert_eq!(
+            s(Some("removed"), Some("default")).follow_engine(&empty_current),
+            s(None, Some("default"))
         );
     }
 

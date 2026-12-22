@@ -1156,6 +1156,20 @@ pub(crate) async fn handle_conversation_set_settings(
 }
 
 /// model の切替で thought_level が既定に戻ることがあるので、当てるたびに engine の現在値へ揃える。
+fn bokka_explicit_model_resync(
+    explicit_model: Option<&str>,
+    options: &[crate::conversation::acp_config::AcpConfigOption],
+) -> Option<String> {
+    let explicit = explicit_model?;
+    let model_opt = options.iter().find(|o| o.id == "model")?;
+    let still_available = model_opt.choices.iter().any(|c| c.value == explicit);
+    if still_available && model_opt.current_value != explicit {
+        Some(explicit.to_string())
+    } else {
+        None
+    }
+}
+
 async fn apply_acp_intent_settings(
     state: &RepoState,
     addr: &crate::repo::lane::LaneAddress,
@@ -1182,7 +1196,25 @@ async fn apply_acp_intent_settings(
         _ => return Err("ACP intent settings required".into()),
     };
     for (config_id, value) in pairs {
-        let options = handle.set(&config_id, &value).await?;
+        let mut options = handle.set(&config_id, &value).await?;
+        // Stage 1 SessionFile 復元直後等で engine 側の model_explicit が false のままだと、
+        // 単軸の profile 切替で preferred_model へ流れてしまう場合がある。
+        // session_registry 上に明示 model 意図があり有効候補に残っているなら再同期して守る。
+        if desired.bokka().is_some_and(|b| b.model.is_none()) && config_id == "profile" {
+            let explicit_model =
+                crate::lane::session_registry::load(&addr.repo, &lane_label, &default_agent)
+                    .sessions
+                    .iter()
+                    .find(|s| s.key == session)
+                    .and_then(|s| s.settings.as_ref())
+                    .and_then(EngineSettings::bokka)
+                    .and_then(|b| b.model.clone());
+            if let Some(model_to_restore) =
+                bokka_explicit_model_resync(explicit_model.as_deref(), &options)
+            {
+                options = handle.set("model", &model_to_restore).await?;
+            }
+        }
         crate::lane::session_registry::update_settings(
             &addr.repo,
             &lane_label,
@@ -4258,5 +4290,37 @@ done
         pool.remove(&mixed_addr);
         pool.remove(&model_addr);
         pool.remove(&err_addr);
+    }
+
+    #[test]
+    fn bokka_explicit_model_resync_only_restores_drifted_available_model() {
+        use super::bokka_explicit_model_resync;
+
+        let opts: Vec<crate::conversation::acp_config::AcpConfigOption> =
+            agent_chat_acp::config::parse_config_options(&serde_json::json!([
+                {"id": "model", "type": "select", "currentValue": "qwen3-8b",
+                 "options": [{"value": "plamo-3-chat"}, {"value": "qwen3-8b"}]},
+                {"id": "profile", "type": "select", "currentValue": "coder",
+                 "options": [{"value": "default"}, {"value": "coder"}]}
+            ]))
+            .unwrap()
+            .into_iter()
+            .map(Into::into)
+            .collect();
+
+        // 明示 model が候補に残り、engine の currentValue が別モデルへ流れた場合のみ再同期する
+        assert_eq!(
+            bokka_explicit_model_resync(Some("plamo-3-chat"), &opts).as_deref(),
+            Some("plamo-3-chat")
+        );
+        // 既に一致していれば再同期しない
+        assert_eq!(bokka_explicit_model_resync(Some("qwen3-8b"), &opts), None);
+        // 候補から消えていれば再同期しない
+        assert_eq!(
+            bokka_explicit_model_resync(Some("removed-model"), &opts),
+            None
+        );
+        // 明示 model が無ければ再同期しない
+        assert_eq!(bokka_explicit_model_resync(None, &opts), None);
     }
 }

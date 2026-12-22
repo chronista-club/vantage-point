@@ -3087,10 +3087,12 @@ fn value_to_display_string(v: &Value) -> String {
 // ---------------------------------------------------------------------------
 
 /// Build an `EngineSettings` JSON payload for an ACP engine (`agy`, `muse`, `grok`)
-/// updating a single option id (`model`, `thought_level`, `mode`, `reasoning_effort`).
+/// updating a single option id (`model`, `thought_level`, `mode`, `reasoning_effort`, `profile`).
 ///
 /// Only engine-accepted keys are emitted (crucial for `GrokSettings`, which has
 /// `#[serde(deny_unknown_fields)]` and accepts only `model` and `reasoning_effort`).
+/// For `grok` and `bokka`, only the changed axis is sent so daemon-side effort normalization
+/// (`grok`) and profile `preferred_model` / explicit `model` intent separation (`bokka`) work cleanly.
 #[must_use]
 pub fn build_acp_settings_payload(
     agent: &str,
@@ -3110,8 +3112,9 @@ pub fn build_acp_settings_payload(
     }
 
     let mut map = serde_json::Map::new();
-    if agent == "grok" {
-        // Send only the changed axis for Grok so daemon-side effort normalization works cleanly
+    if matches!(agent, "grok" | "bokka") {
+        // Send only the changed axis so daemon-side effort normalization (Grok) and
+        // profile preferred_model vs. explicit model intent separation (Bokka) stay clean,
         // and unknown ACP config options never trigger `deny_unknown_fields`.
         map.insert(
             changed_id.to_string(),
@@ -4014,11 +4017,11 @@ mod tests {
         ];
         assert_eq!(
             build_acp_settings_payload("bokka", &bokka_opts, "model", "qwen3-8b"),
-            Some(json!({"bokka": {"model": "qwen3-8b", "profile": "default"}}))
+            Some(json!({"bokka": {"model": "qwen3-8b"}}))
         );
         assert_eq!(
             build_acp_settings_payload("bokka", &bokka_opts, "profile", "namer"),
-            Some(json!({"bokka": {"model": "plamo-3-chat", "profile": "namer"}}))
+            Some(json!({"bokka": {"profile": "namer"}}))
         );
         assert_eq!(
             build_acp_settings_payload("bokka", &bokka_opts, "mode", "plan"),

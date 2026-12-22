@@ -253,6 +253,26 @@ impl BokkaProfileRegistry {
                 return Self::builtin();
             }
         };
+        match file.metadata() {
+            Ok(opened_meta)
+                if opened_meta.is_file() && opened_meta.len() <= MAX_PROFILES_FILE_BYTES => {}
+            Ok(opened_meta) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    size = opened_meta.len(),
+                    "bokka-profiles.kdl がオープン後に通常ファイル以外またはサイズ上限超過のため組み込み既定を使います"
+                );
+                return Self::builtin();
+            }
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "bokka-profiles.kdl のオープン後 metadata 取得失敗のため組み込み既定を使います"
+                );
+                return Self::builtin();
+            }
+        }
         let mut bytes = Vec::new();
         if let Err(e) = file
             .take(MAX_PROFILES_FILE_BYTES + 1)
@@ -368,6 +388,10 @@ impl BokkaProfileRegistry {
     }
 }
 
+fn normalize_single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn truncate_chars(text: &str, max_chars: usize, field: &str, id: &str) -> String {
     let mut chars = text.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
@@ -387,7 +411,7 @@ fn parse_profile_node(
     id: &str,
     existing: Option<&BokkaProfile>,
 ) -> Option<BokkaProfile> {
-    let system_raw = if let Some(child) = node.child("system") {
+    let system_prompt = if let Some(child) = node.child("system") {
         if node.prop("system").is_some() {
             tracing::warn!(
                 id = %id,
@@ -401,7 +425,24 @@ fn parse_profile_node(
             );
             return None;
         };
-        text
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            tracing::warn!(
+                id = %id,
+                "bokka-profiles.kdl: system プロンプトが空のためスキップします"
+            );
+            return None;
+        }
+        if trimmed.len() > MAX_SYSTEM_PROMPT_BYTES {
+            tracing::warn!(
+                id = %id,
+                bytes = trimmed.len(),
+                limit = MAX_SYSTEM_PROMPT_BYTES,
+                "bokka-profiles.kdl: system プロンプトが上限サイズ（16 KiB）を超えているためスキップします"
+            );
+            return None;
+        }
+        trimmed.to_string()
     } else if let Some(prop) = node.prop("system") {
         let Some(text) = prop.as_string() else {
             tracing::warn!(
@@ -410,7 +451,27 @@ fn parse_profile_node(
             );
             return None;
         };
-        text
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            tracing::warn!(
+                id = %id,
+                "bokka-profiles.kdl: system プロンプトが空のためスキップします"
+            );
+            return None;
+        }
+        if trimmed.len() > MAX_SYSTEM_PROMPT_BYTES {
+            tracing::warn!(
+                id = %id,
+                bytes = trimmed.len(),
+                limit = MAX_SYSTEM_PROMPT_BYTES,
+                "bokka-profiles.kdl: system プロンプトが上限サイズ（16 KiB）を超えているためスキップします"
+            );
+            return None;
+        }
+        trimmed.to_string()
+    } else if let Some(prev) = existing {
+        // 組み込み/先行定義への部分上書きで system 未指定なら既存値を継承する
+        prev.system_prompt.clone()
     } else {
         tracing::warn!(
             id = %id,
@@ -418,24 +479,6 @@ fn parse_profile_node(
         );
         return None;
     };
-
-    let system_prompt = system_raw.trim();
-    if system_prompt.is_empty() {
-        tracing::warn!(
-            id = %id,
-            "bokka-profiles.kdl: system プロンプトが空のためスキップします"
-        );
-        return None;
-    }
-    if system_prompt.len() > MAX_SYSTEM_PROMPT_BYTES {
-        tracing::warn!(
-            id = %id,
-            bytes = system_prompt.len(),
-            limit = MAX_SYSTEM_PROMPT_BYTES,
-            "bokka-profiles.kdl: system プロンプトが上限サイズ（16 KiB）を超えているためスキップします"
-        );
-        return None;
-    }
 
     let label = match node.prop("label") {
         Some(v) => {
@@ -446,11 +489,11 @@ fn parse_profile_node(
                 );
                 return None;
             };
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
+            let normalized = normalize_single_line(raw);
+            if normalized.is_empty() {
                 existing.map_or_else(|| id.to_string(), |p| p.label.clone())
             } else {
-                truncate_chars(trimmed, MAX_LABEL_CHARS, "label", id)
+                truncate_chars(&normalized, MAX_LABEL_CHARS, "label", id)
             }
         }
         None => existing.map_or_else(|| id.to_string(), |p| p.label.clone()),
@@ -465,7 +508,8 @@ fn parse_profile_node(
                 );
                 return None;
             };
-            truncate_chars(raw.trim(), MAX_DESCRIPTION_CHARS, "description", id)
+            let normalized = normalize_single_line(raw);
+            truncate_chars(&normalized, MAX_DESCRIPTION_CHARS, "description", id)
         }
         None => existing.map_or_else(String::new, |p| p.description.clone()),
     };
@@ -494,7 +538,7 @@ fn parse_profile_node(
                 return None;
             }
         }
-        None => None,
+        None => existing.and_then(|p| p.preferred_model.clone()),
     };
 
     let max_tokens = match node.prop("max-tokens") {
@@ -521,14 +565,14 @@ fn parse_profile_node(
             }
             Some(clamped)
         }
-        None => None,
+        None => existing.and_then(|p| p.max_tokens),
     };
 
     Some(BokkaProfile {
         id: id.to_string(),
         label,
         description,
-        system_prompt: system_prompt.to_string(),
+        system_prompt,
         preferred_model,
         max_tokens,
     })
@@ -639,6 +683,50 @@ profile "valid-one" label="有効" system="有効なプロンプト"
     #[test]
     fn from_kdl_rejects_broken_syntax() {
         assert!(BokkaProfileRegistry::from_kdl("profile \"oops\" {").is_err());
+    }
+
+    #[test]
+    fn from_kdl_partial_override_inherits_unspecified_fields_and_allows_null_reset() {
+        let kdl = r#"
+profile "coder" model="qwen3-8b" max-tokens=2048
+profile "coder" label="コード\n専任" description="一行目\n二行目"
+profile "writer" system=""
+profile "new-no-sys" label="新規"
+"#;
+        let reg = BokkaProfileRegistry::from_kdl(kdl).unwrap();
+        let builtin_coder = builtin_profiles()
+            .into_iter()
+            .find(|p| p.id == "coder")
+            .unwrap();
+        let coder = reg.get("coder").unwrap();
+        assert_eq!(coder.system_prompt, builtin_coder.system_prompt);
+        assert_eq!(coder.preferred_model.as_deref(), Some("qwen3-8b"));
+        assert_eq!(coder.max_tokens, Some(2048));
+        assert_eq!(coder.label, "コード 専任");
+        assert_eq!(coder.description, "一行目 二行目");
+
+        // 明示的な空 system="" は上書きでもスキップされ既存値を保つ
+        let builtin_writer = builtin_profiles()
+            .into_iter()
+            .find(|p| p.id == "writer")
+            .unwrap();
+        assert_eq!(
+            reg.get("writer").unwrap().system_prompt,
+            builtin_writer.system_prompt
+        );
+        // 新規 ID の system 未指定は引き続きスキップ
+        assert!(reg.get("new-no-sys").is_none());
+
+        // #null で明示的にリセットできる
+        let reset_kdl = r#"
+profile "coder" model="qwen3-8b" max-tokens=2048
+profile "coder" model=#null max-tokens=#null
+"#;
+        let reg_reset = BokkaProfileRegistry::from_kdl(reset_kdl).unwrap();
+        let coder_reset = reg_reset.get("coder").unwrap();
+        assert_eq!(coder_reset.preferred_model, None);
+        assert_eq!(coder_reset.max_tokens, None);
+        assert_eq!(coder_reset.system_prompt, builtin_coder.system_prompt);
     }
 
     #[test]

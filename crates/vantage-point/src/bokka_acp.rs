@@ -965,6 +965,7 @@ pub struct BokkaAcpState {
     endpoint_override: Option<String>,
     model_override: Option<Vec<String>>,
     sessions: Mutex<HashMap<String, SessionFile>>,
+    persist_lock: Arc<Mutex<()>>,
     active_prompts: Mutex<HashMap<String, CancellationToken>>,
 }
 
@@ -996,6 +997,7 @@ impl BokkaAcpState {
             endpoint_override: None,
             model_override: None,
             sessions: Mutex::new(HashMap::new()),
+            persist_lock: Arc::new(Mutex::new(())),
             active_prompts: Mutex::new(HashMap::new()),
         }
     }
@@ -1032,7 +1034,28 @@ impl BokkaAcpState {
             endpoint_override: Some(endpoint_override),
             model_override,
             sessions: Mutex::new(HashMap::new()),
+            persist_lock: Arc::new(Mutex::new(())),
             active_prompts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// `persist_lock` を保持したまま最新インメモリ状態をスナップショット保存し、
+    /// `prompt` 完了と設定変更の `rename` 逆転による Lost Update を防ぐ。
+    fn persist_session(&self, session_id: &str, context: &str) {
+        let _persist_guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snapshot = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .cloned();
+        if let Some(session) = snapshot
+            && let Err(e) = save_session_file(&self.sessions_dir, &session)
+        {
+            tracing::warn!("bokka-acp session {context} 保存失敗: {e}");
         }
     }
 
@@ -1402,7 +1425,11 @@ async fn stream_chat_completion(
 
 /// 保存済み `session.model` を利用可能なチャットモデル一覧と同期する。
 /// 一覧が非空で保存済みモデルが含まれない場合は先頭（PLaMo 第一）へ切り替える。
-fn sync_selected_model(session: &mut SessionFile, models: &[String]) -> Option<String> {
+fn sync_selected_model(
+    session: &mut SessionFile,
+    models: &[String],
+    profile: &BokkaProfile,
+) -> Option<String> {
     let choices = sorted_chat_models(models);
     if !choices.is_empty() {
         let valid = session
@@ -1410,7 +1437,9 @@ fn sync_selected_model(session: &mut SessionFile, models: &[String]) -> Option<S
             .as_deref()
             .is_some_and(|m| choices.iter().any(|c| c == m));
         if !valid {
-            session.model = choices.first().cloned();
+            session.model = profile
+                .resolve_preferred_model(&choices)
+                .or_else(|| choices.first().cloned());
             session.model_explicit = false;
         }
     }
@@ -1457,14 +1486,12 @@ pub async fn run_with_transport(
                         selected_model.clone(),
                         Some(profile_id.clone()),
                     );
-                    if let Err(e) = save_session_file(&state.sessions_dir, &session) {
-                        tracing::warn!("bokka-acp session 初期保存失敗: {e}");
-                    }
                     state
                         .sessions
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .insert(id.clone(), session);
+                    state.persist_session(&id, "初期");
                     let config_options = build_session_config_options(
                         &models,
                         selected_model.as_deref(),
@@ -1507,7 +1534,8 @@ pub async fn run_with_transport(
                     let (_, models) = state.resolve_endpoint_and_models().await;
                     let profile_id = state.resolve_profile_id_with_warn(session.profile.as_deref());
                     session.profile = Some(profile_id.clone());
-                    let synced = sync_selected_model(&mut session, &models);
+                    let active_profile = state.profiles.resolve(Some(&profile_id));
+                    let synced = sync_selected_model(&mut session, &models, active_profile);
                     // probe 待ちの間に別 prompt が開始されていないか再確認
                     let busy_now = state
                         .active_prompts
@@ -1595,9 +1623,7 @@ pub async fn run_with_transport(
                                 session.updated_at_ms = now_epoch_ms();
                                 session.clone()
                             };
-                            if let Err(e) = save_session_file(&state.sessions_dir, &updated) {
-                                tracing::warn!("bokka-acp session model 保存失敗: {e}");
-                            }
+                            state.persist_session(&id, "model");
                             let config_options = build_session_config_options(
                                 &models,
                                 Some(value.as_str()),
@@ -1642,9 +1668,7 @@ pub async fn run_with_transport(
                                 session.updated_at_ms = now_epoch_ms();
                                 session.clone()
                             };
-                            if let Err(e) = save_session_file(&state.sessions_dir, &updated) {
-                                tracing::warn!("bokka-acp session profile 保存失敗: {e}");
-                            }
+                            state.persist_session(&id, "profile");
                             let config_options = build_session_config_options(
                                 &models,
                                 updated.model.as_deref(),
@@ -1739,15 +1763,17 @@ pub async fn run_with_transport(
                             );
                             return Ok(());
                         };
-                        let Some(model) = sync_selected_model(session, &models) else {
+                        let profile_id =
+                            state.resolve_profile_id_with_warn(session.profile.as_deref());
+                        let active_profile = state.profiles.resolve(Some(&profile_id));
+                        let Some(model) = sync_selected_model(session, &models, active_profile)
+                        else {
                             let _ = responder.respond_with_error(
                                 Error::internal_error()
                                     .data("利用可能なチャットモデルが見つかりません".to_string()),
                             );
                             return Ok(());
                         };
-                        let profile_id =
-                            state.resolve_profile_id_with_warn(session.profile.as_deref());
                         let mut snapshot = session.messages.clone();
                         snapshot.push(user_msg.clone());
                         (model, profile_id, snapshot)
@@ -1849,23 +1875,23 @@ pub async fn run_with_transport(
                         }
                     };
 
-                    // User + Assistant を 1 回のロックと atomic write で一貫保存する。
-                    let saved = {
+                    // User + Assistant を 1 回のロックと persist_lock 下の atomic write で一貫保存する。
+                    let updated = {
                         let mut guard = state
                             .sessions
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.get_mut(&sid).map(|session| {
+                        if let Some(session) = guard.get_mut(&sid) {
                             session.messages.push(user_msg);
                             session.messages.push(assistant_msg);
                             session.updated_at_ms = now_epoch_ms();
-                            session.clone()
-                        })
+                            true
+                        } else {
+                            false
+                        }
                     };
-                    if let Some(session) = saved
-                        && let Err(e) = save_session_file(&state.sessions_dir, &session)
-                    {
-                        tracing::warn!("bokka-acp session 保存失敗: {e}");
+                    if updated {
+                        state.persist_session(&sid, "履歴");
                     }
 
                     match response {
@@ -2971,5 +2997,81 @@ profile "coder-qwen" label="コードQwen" model="qwen3-8b" system="CODER_QWEN"
 
         result.unwrap();
         let _ = agent_task.await;
+    }
+
+    #[test]
+    fn sync_selected_model_prefers_profile_model_when_current_is_missing() {
+        let registry =
+            BokkaProfileRegistry::from_kdl(r#"profile "coder" model="qwen3-8b""#).unwrap();
+        let coder = registry.get("coder").unwrap();
+        let models = vec!["plamo-3-chat".to_string(), "qwen3-8b".to_string()];
+
+        // 未設定または旧モデル消失時は preferred_model を選ぶ
+        let mut s = SessionFile::with_profile(
+            "s1",
+            Some("removed-model".to_string()),
+            Some("coder".to_string()),
+        );
+        s.model_explicit = true;
+        let chosen = sync_selected_model(&mut s, &models, coder);
+        assert_eq!(chosen.as_deref(), Some("qwen3-8b"));
+        assert!(!s.model_explicit);
+
+        // preferred_model が候補に無い場合は先頭（PLaMo 第一）にフォールバック
+        let mut s2 = SessionFile::with_profile("s2", None, Some("coder".to_string()));
+        let only_plamo = vec!["plamo-3-chat".to_string()];
+        assert_eq!(
+            sync_selected_model(&mut s2, &only_plamo, coder).as_deref(),
+            Some("plamo-3-chat")
+        );
+
+        // 既存モデルがまだ有効なら維持し、model_explicit も保つ
+        let mut s3 = SessionFile::with_profile(
+            "s3",
+            Some("plamo-3-chat".to_string()),
+            Some("coder".to_string()),
+        );
+        s3.model_explicit = true;
+        assert_eq!(
+            sync_selected_model(&mut s3, &models, coder).as_deref(),
+            Some("plamo-3-chat")
+        );
+        assert!(s3.model_explicit);
+    }
+
+    #[test]
+    fn persist_session_writes_latest_snapshot_under_persist_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = BokkaAcpState::with_override(
+            tmp.path().to_path_buf(),
+            "http://127.0.0.1:9".to_string(),
+            Some(vec!["plamo-3-chat".to_string()]),
+        );
+        let session = SessionFile::with_profile(
+            "persist-1",
+            Some("plamo-3-chat".to_string()),
+            Some("default".to_string()),
+        );
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .insert("persist-1".to_string(), session);
+        state.persist_session("persist-1", "初期");
+
+        // プロファイル更新をインメモリへ反映した後に persist_session すると最新値が保存される
+        {
+            let mut guard = state.sessions.lock().unwrap();
+            let s = guard.get_mut("persist-1").unwrap();
+            s.profile = Some("namer".to_string());
+            s.model = Some("qwen3-8b".to_string());
+            s.model_explicit = true;
+        }
+        state.persist_session("persist-1", "profile");
+
+        let loaded = load_session_file(&state.sessions_dir, "persist-1").unwrap();
+        assert_eq!(loaded.profile.as_deref(), Some("namer"));
+        assert_eq!(loaded.model.as_deref(), Some("qwen3-8b"));
+        assert!(loaded.model_explicit);
     }
 }

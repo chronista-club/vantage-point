@@ -88,7 +88,7 @@ pub enum BokkaCommands {
     Serve,
     /// 標準 ACP（Agent Client Protocol v1）stdio サーバーとして起動する（stdout は JSON-RPC 専用）
     Acp {
-        /// Stage 2 予約: 適用するプロファイル名
+        /// 起動時に適用するプロファイル ID（既定: default、bokka-profiles.kdl で上書き・追加可）
         #[arg(long)]
         profile: Option<String>,
     },
