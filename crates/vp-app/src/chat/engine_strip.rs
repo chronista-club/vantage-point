@@ -1187,4 +1187,38 @@ mod tests {
             Some(crate::ui::lanes_panel::BrandAgentIcon::Shell)
         );
     }
+
+    #[test]
+    fn bokka_acp_options_render_model_and_profile_chips() {
+        let mut e = entry("bokka");
+        e.acp_config = Some(serde_json::json!({
+            "options": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "current_value": "plamo-3-chat",
+                    "choices": [
+                        { "value": "plamo-3-chat", "name": "plamo-3-chat" },
+                        { "value": "qwen3-8b", "name": "qwen3-8b" }
+                    ]
+                },
+                {
+                    "id": "profile",
+                    "name": "Profile",
+                    "current_value": "namer",
+                    "choices": [
+                        { "value": "default", "name": "歩荷くん" },
+                        { "value": "namer", "name": "命名ボッカ" }
+                    ]
+                }
+            ]
+        }));
+        let m = build_engine_strip(Some(&e), &ChatState::default());
+        let ids: Vec<&str> = m.chips.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["acp:model", "acp:profile"]);
+        assert_eq!(m.chips[1].title, "Profile");
+        assert_eq!(m.chips[1].current, "命名ボッカ");
+        assert_eq!(m.chips[1].current_value.as_deref(), Some("namer"));
+        assert!(m.chips[1].is_interactive());
+    }
 }

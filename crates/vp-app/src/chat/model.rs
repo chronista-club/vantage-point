@@ -3101,7 +3101,7 @@ pub fn build_acp_settings_payload(
     let (key, allowed_keys): (&str, &[&str]) = match agent {
         "agy" => ("agy", &["model", "thought_level", "mode"]),
         "muse" => ("muse", &["model", "mode"]),
-        "bokka" => ("bokka", &["model"]),
+        "bokka" => ("bokka", &["model", "profile"]),
         "grok" => ("grok", &["model", "reasoning_effort"]),
         _ => return None,
     };
@@ -3998,15 +3998,27 @@ mod tests {
             build_acp_settings_payload("grok", &grok_opts, "mode", "plan"),
             None
         );
-        let bokka_opts = vec![AcpConfigOption {
-            id: "model".into(),
-            name: "Model".into(),
-            current_value: "plamo-3-chat".into(),
-            choices: vec![],
-        }];
+        let bokka_opts = vec![
+            AcpConfigOption {
+                id: "model".into(),
+                name: "Model".into(),
+                current_value: "plamo-3-chat".into(),
+                choices: vec![],
+            },
+            AcpConfigOption {
+                id: "profile".into(),
+                name: "Profile".into(),
+                current_value: "default".into(),
+                choices: vec![],
+            },
+        ];
         assert_eq!(
             build_acp_settings_payload("bokka", &bokka_opts, "model", "qwen3-8b"),
-            Some(json!({"bokka": {"model": "qwen3-8b"}}))
+            Some(json!({"bokka": {"model": "qwen3-8b", "profile": "default"}}))
+        );
+        assert_eq!(
+            build_acp_settings_payload("bokka", &bokka_opts, "profile", "namer"),
+            Some(json!({"bokka": {"model": "plamo-3-chat", "profile": "namer"}}))
         );
         assert_eq!(
             build_acp_settings_payload("bokka", &bokka_opts, "mode", "plan"),
