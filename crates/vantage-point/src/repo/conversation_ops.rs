@@ -955,7 +955,10 @@ pub(crate) async fn handle_conversation_set_settings(
     .await?;
 
     // 応答待ちの間 pool の lock を握らないよう、write lock を取る下の腕より前で分ける。
-    if let Some(desired @ (EngineSettings::Agy(_) | EngineSettings::Muse(_))) = &settings {
+    if let Some(
+        desired @ (EngineSettings::Agy(_) | EngineSettings::Muse(_) | EngineSettings::Bokka(_)),
+    ) = &settings
+    {
         let result = apply_acp_intent_settings(state, &addr, session, desired).await;
         super::lane::lifecycle::emit_lane_update(state, &addr).await;
         tracing::info!(
@@ -1085,7 +1088,12 @@ pub(crate) async fn handle_conversation_set_settings(
                 let config = pool.configure_codex(&addr, session, selection)?;
                 serde_json::json!({"status":"ok","codex_config":config})
             }
-            Some(EngineSettings::Agy(_) | EngineSettings::Muse(_) | EngineSettings::Grok(_)) => {
+            Some(
+                EngineSettings::Agy(_)
+                | EngineSettings::Muse(_)
+                | EngineSettings::Bokka(_)
+                | EngineSettings::Grok(_),
+            ) => {
                 unreachable!("ACP の設定は lock の前で処理済み")
             }
             Some(EngineSettings::Claude(_)) | Some(EngineSettings::Vpcode(_)) | None => {
@@ -1170,6 +1178,7 @@ async fn apply_acp_intent_settings(
     let pairs = match desired {
         EngineSettings::Agy(s) => s.config_pairs(),
         EngineSettings::Muse(s) => s.config_pairs(),
+        EngineSettings::Bokka(s) => s.config_pairs(),
         _ => return Err("ACP intent settings required".into()),
     };
     for (config_id, value) in pairs {
@@ -1180,6 +1189,16 @@ async fn apply_acp_intent_settings(
             &default_agent,
             session,
             |current| {
+                if matches!(desired, EngineSettings::Bokka(_)) {
+                    let intent = current
+                        .and_then(EngineSettings::bokka)
+                        .cloned()
+                        .unwrap_or_default();
+                    return intent
+                        .with_value(&config_id, &value)
+                        .map(|next| EngineSettings::Bokka(next.follow_engine(&options)))
+                        .or_else(|| current.cloned());
+                }
                 if matches!(desired, EngineSettings::Muse(_)) {
                     let intent = current
                         .and_then(EngineSettings::muse)

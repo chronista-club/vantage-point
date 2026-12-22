@@ -77,7 +77,7 @@ pub(crate) fn find_lane_sessions<'a>(
 pub(crate) fn is_promotable_session_agent(agent: &str) -> bool {
     matches!(
         agent,
-        "claude" | "codex" | "grok" | "opencode" | "agy" | "muse" | "vpcode"
+        "claude" | "codex" | "grok" | "opencode" | "agy" | "muse" | "bokka" | "vpcode"
     )
 }
 
@@ -2427,7 +2427,7 @@ mod tests {
     #[test]
     fn is_promotable_session_agent_matches_daemon_engine_kinds() {
         for engine in [
-            "claude", "codex", "grok", "opencode", "agy", "muse", "vpcode",
+            "claude", "codex", "grok", "opencode", "agy", "muse", "bokka", "vpcode",
         ] {
             assert!(
                 is_promotable_session_agent(engine),

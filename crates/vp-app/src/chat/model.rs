@@ -3101,6 +3101,7 @@ pub fn build_acp_settings_payload(
     let (key, allowed_keys): (&str, &[&str]) = match agent {
         "agy" => ("agy", &["model", "thought_level", "mode"]),
         "muse" => ("muse", &["model", "mode"]),
+        "bokka" => ("bokka", &["model"]),
         "grok" => ("grok", &["model", "reasoning_effort"]),
         _ => return None,
     };
@@ -3314,6 +3315,11 @@ pub fn default_pane_agents() -> Vec<PaneAgentSpec> {
             chat_capable: true,
         },
         PaneAgentSpec {
+            name: "bokka".into(),
+            label: "Bokka".into(),
+            chat_capable: true,
+        },
+        PaneAgentSpec {
             name: "shell".into(),
             label: "Shell".into(),
             chat_capable: false,
@@ -3391,7 +3397,8 @@ pub fn build_new_pane_choices(
         } else {
             agent.label.clone()
         };
-        if !is_hidden(&agent.name, "tui") {
+        let tui_capable = !matches!(agent.name.as_str(), "bokka" | "vpcode");
+        if tui_capable && !is_hidden(&agent.name, "tui") {
             out.push(NewPaneChoice {
                 engine: agent.name.clone(),
                 engine_label: label.clone(),
@@ -3991,6 +3998,20 @@ mod tests {
             build_acp_settings_payload("grok", &grok_opts, "mode", "plan"),
             None
         );
+        let bokka_opts = vec![AcpConfigOption {
+            id: "model".into(),
+            name: "Model".into(),
+            current_value: "plamo-3-chat".into(),
+            choices: vec![],
+        }];
+        assert_eq!(
+            build_acp_settings_payload("bokka", &bokka_opts, "model", "qwen3-8b"),
+            Some(json!({"bokka": {"model": "qwen3-8b"}}))
+        );
+        assert_eq!(
+            build_acp_settings_payload("bokka", &bokka_opts, "mode", "plan"),
+            None
+        );
     }
 
     #[test]
@@ -4194,7 +4215,7 @@ mod tests {
 
     #[test]
     fn non_steer_engines_queue_on_enter_and_flush_only_on_turn_completed_or_engine_exited() {
-        for agent in ["opencode", "muse", "vpcode"] {
+        for agent in ["opencode", "muse", "bokka", "vpcode"] {
             assert!(!supports_steer(agent), "{agent} must not support steer");
             let mut st = ChatState::new();
             st.fold_event(&json!({"kind": "message_chunk", "text": "working"}));

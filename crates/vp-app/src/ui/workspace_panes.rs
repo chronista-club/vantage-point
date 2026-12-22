@@ -276,6 +276,9 @@ pub(crate) fn session_mode_label(mode: &str) -> &'static str {
 
 /// 左から表示するモードと選択状態。切り替えられない場合は現在の面だけ示す。
 pub(crate) fn session_mode_icons(entry: &LaneSessionEntryWire) -> &'static [(&'static str, bool)] {
+    if entry.agent == "bokka" {
+        return &[("gui", true)];
+    }
     match (entry.chat_capable, entry.mode.as_str()) {
         (true, "gui") => &[("gui", true), ("tui", false)],
         (true, "tui") => &[("gui", false), ("tui", true)],
@@ -736,6 +739,14 @@ mod tests {
         assert_eq!(
             session_mode_icons(&entry(2, "shell", "tui", None)),
             &[("tui", true)]
+        );
+        assert_eq!(
+            session_mode_icons(&entry(3, "bokka", "gui", None)),
+            &[("gui", true)]
+        );
+        assert_eq!(
+            session_mode_icons(&entry(3, "bokka", "tui", None)),
+            &[("gui", true)]
         );
     }
 

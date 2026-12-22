@@ -86,6 +86,12 @@ pub enum BokkaCommands {
     },
     /// 常駐ローカル推論の supervisor を手元で回す（daemon が動いていない時の代役。Ctrl-C で停止）
     Serve,
+    /// 標準 ACP（Agent Client Protocol v1）stdio サーバーとして起動する（stdout は JSON-RPC 専用）
+    Acp {
+        /// Stage 2 予約: 適用するプロファイル名
+        #[arg(long)]
+        profile: Option<String>,
+    },
     /// 歩荷くんに任せる役割を表示・切り替える（session-naming / topic-shift）
     Role {
         /// 役割の id（session-naming / topic-shift）。省略時は一覧
@@ -129,14 +135,18 @@ pub async fn run(cmd: BokkaCommands) -> Result<()> {
         BokkaCommands::Rm { .. } => "rm",
         BokkaCommands::Status { .. } => "status",
         BokkaCommands::Serve => "serve",
+        BokkaCommands::Acp { .. } => "acp",
         BokkaCommands::Role { .. } => "role",
     };
     if let Err(e) = crate::observation::record_bokka(operation, "started") {
         tracing::warn!("bokka observation の記録に失敗: {e}");
     }
-    let result = match Bokka::from_env() {
-        Ok(bokka) => run_with(&bokka, cmd).await,
-        Err(error) => Err(error.into()),
+    let result = match cmd {
+        BokkaCommands::Acp { profile } => crate::bokka_acp::run_stdio(profile).await,
+        other => match Bokka::from_env() {
+            Ok(bokka) => run_with(&bokka, other).await,
+            Err(error) => Err(error.into()),
+        },
     };
     let outcome = if result.is_ok() {
         "succeeded"
@@ -160,6 +170,7 @@ pub async fn run_with(bokka: &Bokka, cmd: BokkaCommands) -> Result<()> {
             }
         }
         BokkaCommands::Serve => serve(bokka).await?,
+        BokkaCommands::Acp { profile } => crate::bokka_acp::run_stdio(profile).await?,
         BokkaCommands::Role { id, switch, json } => {
             let path = &bokka.env().config_path;
             let states = match (id.as_deref(), switch) {

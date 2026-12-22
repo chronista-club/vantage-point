@@ -58,6 +58,7 @@ const ENGINE_LABELS: &[(&str, &str)] = &[
     ("grok", "Grok"),
     ("opencode", "OpenCode"),
     ("muse", "Muse"),
+    ("bokka", "Bokka"),
     ("vpcode", "VPCode"),
     ("shell", "Shell"),
 ];

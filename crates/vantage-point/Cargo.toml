@@ -26,7 +26,7 @@ agent-chat-host = { path = "../../vendor/agent-chat/crates/host" }
 agent-chat-acp = { path = "../../vendor/agent-chat/crates/acp" }
 # agent-chat-acp と同じ SDK。permission の要求の型（注入する方針の引数）と、テストの偽の agent の接続に使う。
 # 版は agent-chat が検証した 5.6.1 に Cargo.lock で揃えてある（path 依存は相手の lock を連れてこない）。
-agent-client-protocol = "5.6.1"
+agent-client-protocol = { version = "5.6.1", features = ["stdio"] }
 agent-chat-protocol = { path = "../../vendor/agent-chat/crates/protocol" }
 vp-local-urls = { path = "../vp-local-urls" }
 # Async runtime

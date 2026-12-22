@@ -19,6 +19,7 @@ pub enum AcpEngine {
     OpenCode,
     Agy,
     Muse,
+    Bokka,
 }
 
 impl AcpEngine {
@@ -28,11 +29,17 @@ impl AcpEngine {
             Self::OpenCode => "opencode",
             Self::Agy => "agy",
             Self::Muse => "muse",
+            Self::Bokka => "bokka",
         }
     }
 
     pub(crate) fn cli_path(self) -> String {
         match self {
+            Self::Bokka => resolve_vp_binary_with(
+                |k| std::env::var(k).ok(),
+                std::env::current_exe().ok(),
+                |p| p.is_file(),
+            ),
             Self::Muse => {
                 let home = std::env::var("HOME").unwrap_or_default();
                 crate::lane::session_store::resolve_cli(
@@ -68,8 +75,40 @@ impl AcpEngine {
             Self::OpenCode => &["acp"],
             Self::Agy => &["acp", "--dangerously-skip-permissions"],
             Self::Muse => &["acp", "--disable-sandbox", "--trust-workspace"],
+            Self::Bokka => &["bokka", "acp"],
         }
     }
+}
+
+fn resolve_vp_binary_with<F, E>(env_get: F, current_exe: Option<PathBuf>, is_file: E) -> String
+where
+    F: Fn(&str) -> Option<String>,
+    E: Fn(&std::path::Path) -> bool,
+{
+    let exe_name = if cfg!(windows) { "vp.exe" } else { "vp" };
+    if let Some(raw) = env_get("VP_BINARY") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && is_file(std::path::Path::new(trimmed)) {
+            return trimmed.to_string();
+        }
+    }
+    if let Some(exe) = current_exe {
+        if exe
+            .file_name()
+            .is_some_and(|n| n == std::ffi::OsStr::new(exe_name))
+            && is_file(&exe)
+            && let Some(s) = exe.to_str()
+        {
+            return s.to_string();
+        }
+        if let Some(sibling) = exe.parent().map(|d| d.join(exe_name))
+            && is_file(&sibling)
+            && let Some(s) = sibling.to_str()
+        {
+            return s.to_string();
+        }
+    }
+    "vp".to_string()
 }
 
 #[derive(Debug, Clone)]
@@ -557,6 +596,65 @@ mod tests {
             media_type: "image/png".into(),
             data_base64: base64::engine::general_purpose::STANDARD.encode(png.into_inner()),
         }
+    }
+
+    #[test]
+    fn bokka_launch_contract() {
+        assert_eq!(AcpEngine::Bokka.name(), "bokka");
+        let launch = launch_context(&config(AcpEngine::Bokka));
+        assert_eq!(launch.args, ["bokka", "acp"]);
+        assert!(!host_options(&config(AcpEngine::Bokka)).steer);
+
+        let exe_name = if cfg!(windows) { "vp.exe" } else { "vp" };
+        let env_bin = if cfg!(windows) {
+            r"C:\custom\vp.exe"
+        } else {
+            "/custom/bin/vp"
+        };
+        let self_vp = PathBuf::from(if cfg!(windows) {
+            r"C:\app\vp.exe"
+        } else {
+            "/opt/vp/vp"
+        });
+        let test_bin = PathBuf::from(if cfg!(windows) {
+            r"C:\target\deps\vantage_point-abc.exe"
+        } else {
+            "/target/deps/vantage_point-abc"
+        });
+        let sibling_vp = test_bin.parent().unwrap().join(exe_name);
+
+        // 1. VP_BINARY を最優先
+        assert_eq!(
+            resolve_vp_binary_with(
+                |k| (k == "VP_BINARY").then(|| env_bin.to_string()),
+                Some(self_vp.clone()),
+                |p| p == std::path::Path::new(env_bin) || p == self_vp.as_path(),
+            ),
+            env_bin
+        );
+        // 2. current_exe が vp 自身なら採用
+        assert_eq!(
+            resolve_vp_binary_with(|_| None, Some(self_vp.clone()), |p| p == self_vp.as_path()),
+            self_vp.to_str().unwrap()
+        );
+        // 3. test binary 自身は誤採用せず、隣の vp があれば採用
+        assert_eq!(
+            resolve_vp_binary_with(
+                |_| None,
+                Some(test_bin.clone()),
+                |p| p == test_bin.as_path() || p == sibling_vp.as_path(),
+            ),
+            sibling_vp.to_str().unwrap()
+        );
+        // 4. test binary しか無ければ "vp" へフォールバック（test binary 自身は返さない）
+        assert_eq!(
+            resolve_vp_binary_with(
+                |_| None,
+                Some(test_bin.clone()),
+                |p| p == test_bin.as_path(),
+            ),
+            "vp"
+        );
     }
 
     #[test]
