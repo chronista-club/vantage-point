@@ -7,6 +7,7 @@ pub mod ambient_path;
 pub mod board_pane;
 pub mod bokka_bot;
 pub mod bokka_chat;
+pub mod bokka_lab;
 pub mod bokka_models;
 pub mod buffer;
 pub mod code_highlight;
@@ -660,6 +661,7 @@ pub struct VpShell {
     pub(crate) world_panel: world_panel::WorldPanelState,
     pub(crate) world_center: world_center::WorldCenterState,
     pub(crate) bokka_chat: bokka_chat::BokkaChatState,
+    pub(crate) bokka_lab: bokka_lab::BokkaLabState,
     pub(crate) bokka_models: bokka_models::BokkaModelsState,
     pub(crate) installed_fonts: Vec<String>,
     pub(crate) focus_handle: FocusHandle,
@@ -775,6 +777,7 @@ impl VpShell {
             .detach();
         let settings_panel = settings_panel::SettingsPanelState::new(cx);
         let bokka_chat = bokka_chat::BokkaChatState::new(cx);
+        let bokka_lab = bokka_lab::BokkaLabState::new(cx);
         let bokka_models = bokka_models::BokkaModelsState::new(cx);
 
         let focus_handle = cx.focus_handle();
@@ -900,6 +903,7 @@ impl VpShell {
             world_panel: world_panel::WorldPanelState::default(),
             world_center: world_center::WorldCenterState::default(),
             bokka_chat,
+            bokka_lab,
             bokka_models,
             installed_fonts,
             focus_handle,
